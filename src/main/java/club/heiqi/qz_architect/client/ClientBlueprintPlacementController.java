@@ -295,10 +295,6 @@ public final class ClientBlueprintPlacementController {
             notifyPlayer("qz_architect.placement.result.owner_only");
             return false;
         }
-        if (!minecraft.thePlayer.capabilities.isCreativeMode) {
-            notifyPlayer("qz_architect.placement.result.creative_required");
-            return false;
-        }
         return true;
     }
 
@@ -364,6 +360,10 @@ public final class ClientBlueprintPlacementController {
                 return "qz_architect.placement.result.unsupported_transform";
             case NOTHING_PLACEABLE:
                 return "qz_architect.placement.result.nothing_placeable";
+            case NOT_ENOUGH_ITEMS:
+                return "qz_architect.placement.result.not_enough_items";
+            case ADVENTURE_DENIED:
+                return "qz_architect.placement.result.adventure_denied";
             default:
                 return "qz_architect.placement.result.failed";
         }

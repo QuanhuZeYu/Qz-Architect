@@ -72,3 +72,5 @@ qz_architect.placement.result.failed=放置失败；服务端已完成回滚或�
 qz_architect.placement.result.rollback_failed=严重错误：放置回滚未完整完成，请立即查看服务端日志。
 qz_architect.placement.result.unsupported_transform=部分方块无法表达当前变换；可开启“只放置可放置方块”跳过完整不可放置结构。
 qz_architect.placement.result.nothing_placeable=当前变换后没有可放置方块。
+qz_architect.placement.result.not_enough_items=背包中缺少本次放置所需的物品（或缺少 NBT 匹配的物品）。
+qz_architect.placement.result.adventure_denied=冒险模式不允许编辑该位置。

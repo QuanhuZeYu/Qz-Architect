@@ -94,7 +94,20 @@ public class ClientPlacementWiringStructureTest {
         assertTrue(server.contains("TileEntity.createAndLoadEntity"));
         assertTrue(server.contains("rollbackFailed ? Status.ROLLBACK_FAILED : failureStatus"));
         assertTrue(server.contains("server.isSinglePlayer()"));
-        assertTrue(server.contains("player.capabilities.isCreativeMode"));
+        assertFalse(server.contains("player.capabilities.isCreativeMode"));
+        assertTrue(server.contains("PlacementModeAdapterFactory.forPlayer"));
+        assertTrue(server.contains("Status.NOT_ENOUGH_ITEMS"));
+        assertTrue(server.contains("Status.ADVENTURE_DENIED"));
+        int preflightInventory = server.indexOf("modeAdapter.preflightInventory(player, requiredItems)");
+        int snapshotStart = server.indexOf("stage = Stage.SNAPSHOT");
+        assertTrue(preflightInventory >= 0 && preflightInventory < snapshotStart);
+        int consumeCall = server.indexOf("modeAdapter.consume(player, requiredItems)");
+        int successComplete = server.indexOf("complete(Status.SUCCESS)");
+        assertTrue(consumeCall >= 0 && consumeCall < successComplete);
+        int restoreTileEntity = server.indexOf("modeAdapter.restoreTileEntityData(");
+        int applyTileEntityCall = server.indexOf("applyTileEntity(x, y, z, desiredTileEntity)");
+        assertTrue("FINALIZE must gate the NBT write behind the mode adapter",
+            restoreTileEntity >= 0 && applyTileEntityCall > restoreTileEntity);
         assertFalse(server.contains("net.minecraft.client"));
     }
 
@@ -113,6 +126,8 @@ public class ClientPlacementWiringStructureTest {
         assertEquals(english, chinese);
         assertTrue(english.contains("key.qz_architect.placement.open"));
         assertTrue(english.contains("qz_architect.placement.result.rollback_failed"));
+        assertTrue(english.contains("qz_architect.placement.result.not_enough_items"));
+        assertTrue(english.contains("qz_architect.placement.result.adventure_denied"));
     }
 
     @Test

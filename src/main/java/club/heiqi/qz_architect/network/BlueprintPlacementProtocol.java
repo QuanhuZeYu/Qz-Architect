@@ -10,10 +10,10 @@ import java.util.Objects;
 import club.heiqi.qz_architect.blueprint.placement.PlacementMode;
 import club.heiqi.qz_architect.blueprint.transform.OrthogonalTransform;
 
-/** Strict binary framing carried inside one Qz-UILib ordinary channel message. */
+/** 承载于单条 Qz-UILib 普通频道消息内的严格二进制帧格式。 */
 public final class BlueprintPlacementProtocol {
 
-    private static final int MAGIC = 0x515A504C; // QZPL
+    private static final int MAGIC = 0x515A504C; // 魔数 QZPL
     private static final int VERSION = 2;
     public static final int KIND_REQUEST = 1;
     public static final int KIND_RESULT = 2;
@@ -35,7 +35,8 @@ public final class BlueprintPlacementProtocol {
         PLACEMENT_FAILED(12),
         ROLLBACK_FAILED(13),
         UNSUPPORTED_TRANSFORM(14),
-        NOTHING_PLACEABLE(15);
+        NOTHING_PLACEABLE(15),
+        NOT_ENOUGH_ITEMS(16),
 
         private final int code;
 

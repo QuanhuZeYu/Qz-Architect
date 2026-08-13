@@ -1,0 +1,73 @@
+package club.heiqi.qz_architect.integration.minecraft;
+
+import java.util.List;
+import java.util.Objects;
+
+import club.heiqi.qz_architect.blueprint.model.TileEntityData;
+import net.minecraft.block.Block;
+import net.minecraft.entity.player.EntityPlayerMP;
+import net.minecraft.world.WorldServer;
+
+/**
+ * 蓝图放置事务的按 GameType 行为。
+ *
+ * <ul>
+ * <li>{@link #canEditAt}：PREFLIGHT 期间逐位置调用（只有 ADVENTURE 执行原版
+ * {@code canPlayerEdit} 规则）。</li>
+ * <li>{@link #preflightInventory}：PREFLIGHT 结束时针对聚合后的需求清单调用一次；
+ * 判定不充足时以 NOT_ENOUGH_ITEMS 使任务在产生任何世界写入之前失败。</li>
+ * <li>{@link #consume}：在 NOTIFY 遍历完成之后、complete(SUCCESS) 之前调用；实现必须在
+ * 扣减前重新校验完整需求，并在失败时还原已扣减的槽位（仅为防御性：PREFLIGHT 已保证
+ * 充足，且 consume 点之后不存在失败路径）。</li>
+ * <li>{@link #restoreTileEntityData}：FINALIZE 期间逐位置调用，决定该方块是否把蓝图的
+ * TileEntity NBT 克隆进世界。Creative 返回 true（完整克隆 NBT）；survival 和 adventure
+ * 对容器方块（{@link VanillaContainerBlocks}）返回 false，使刚创建的空容器 TileEntity
+ * 保持原样，蓝图物品栏内容永不写入世界。</li>
+ * </ul>
+ */
+public interface PlacementModeAdapter {
+
+    boolean canEditAt(EntityPlayerMP player, WorldServer world, int x, int y, int z);
+
+    InventoryVerdict preflightInventory(EntityPlayerMP player, List<RequiredItemStack> required);
+
+    void consume(EntityPlayerMP player, List<RequiredItemStack> required);
+
+    /**
+     * FINALIZE 逐位置调用：该模式是否把 {@code tileEntityData} 的蓝图 TileEntity NBT
+     * 克隆进世界中 {@code block} 处。返回 false 则保持该位置当前的 TileEntity 不变
+     *（APPLY 之后刚创建的空容器）。
+     */
+    boolean restoreTileEntityData(Block block, TileEntityData tileEntityData);
+
+    String modeName();
+
+    /** 物品栏预检的结果：充足，或一段人类可读的短缺描述。 */
+    final class InventoryVerdict {
+
+        private static final InventoryVerdict SUFFICIENT = new InventoryVerdict(null);
+
+        private final String description;
+
+        private InventoryVerdict(String description) {
+            this.description = description;
+        }
+
+        public static InventoryVerdict sufficient() {
+            return SUFFICIENT;
+        }
+
+        public static InventoryVerdict shortage(String description) {
+            return new InventoryVerdict(Objects.requireNonNull(description, "description"));
+        }
+
+        public boolean isSufficient() {
+            return description == null;
+        }
+
+        /** 短缺描述；充足时为 null。 */
+        public String getDescription() {
+            return description;
+        }
+    }
+}

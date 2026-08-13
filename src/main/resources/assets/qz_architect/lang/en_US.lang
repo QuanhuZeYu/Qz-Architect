@@ -72,3 +72,5 @@ qz_architect.placement.result.failed=Placement failed; the server rolled back or
 qz_architect.placement.result.rollback_failed=Fatal: placement rollback was incomplete. Check the server log immediately.
 qz_architect.placement.result.unsupported_transform=One or more blocks cannot represent this transform. Enable "Place only placeable blocks" to skip complete unsupported structures.
 qz_architect.placement.result.nothing_placeable=No transformable blocks remain to place.
+qz_architect.placement.result.not_enough_items=Your inventory lacks the required items (or NBT-matched items) for this placement.
+qz_architect.placement.result.adventure_denied=Adventure mode denies editing at this position.

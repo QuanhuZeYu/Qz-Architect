@@ -5,14 +5,22 @@ import java.util.ArrayList;
 import java.util.List;
 
 import club.heiqi.qz_architect.QzArchitect;
+import club.heiqi.qz_architect.blueprint.io.BlueprintTooLargeException;
+import club.heiqi.qz_architect.blueprint.io.MalformedBlueprintException;
 import club.heiqi.qz_architect.blueprint.model.Blueprint;
 import club.heiqi.qz_architect.blueprint.model.TileEntityData;
 import club.heiqi.qz_architect.blueprint.placement.PlacementBlueprints;
 import club.heiqi.qz_architect.blueprint.placement.PlacementBounds;
 import club.heiqi.qz_architect.blueprint.placement.PlacementMode;
+import club.heiqi.qz_architect.integration.ServerPlacementConfig;
 import club.heiqi.qz_architect.integration.minecraft.LegacyBlockStateAdapter;
 import club.heiqi.qz_architect.integration.minecraft.LegacyBlockStateAdapter.ResolvedState;
 import club.heiqi.qz_architect.integration.minecraft.MinecraftTileEntityDataAdapter;
+import club.heiqi.qz_architect.integration.minecraft.PlacementItemCostResolver;
+import club.heiqi.qz_architect.integration.minecraft.PlacementModeAdapter;
+import club.heiqi.qz_architect.integration.minecraft.PlacementModeAdapter.InventoryVerdict;
+import club.heiqi.qz_architect.integration.minecraft.PlacementModeAdapterFactory;
+import club.heiqi.qz_architect.integration.minecraft.RequiredItemStack;
 import club.heiqi.qz_architect.integration.minecraft.TransformedPlacementCursor;
 import club.heiqi.qz_architect.integration.minecraft.TransformedPlacementCursor.Slot;
 import club.heiqi.qz_architect.network.BlueprintPlacementNetwork;
@@ -29,7 +37,7 @@ import net.minecraft.server.MinecraftServer;
 import net.minecraft.tileentity.TileEntity;
 import net.minecraft.world.WorldServer;
 
-/** Owns the single owner-only placement transaction and advances it on the server thread. */
+/** 持有唯一的仅房主放置事务，并在服务端线程上推进它。 */
 public final class ServerBlueprintPlacementManager {
 
     private static final int PREFLIGHT_PER_TICK = 8192;
@@ -92,7 +100,9 @@ public final class ServerBlueprintPlacementManager {
                 cursor,
                 bounds,
                 stateAdapter,
-                tileEntityAdapter);
+                tileEntityAdapter,
+                PlacementModeAdapterFactory.forPlayer(player),
+                new PlacementItemCostResolver());
             BlueprintPlacementNetwork.sendResult(player, request.getRequestId(), Status.ACCEPTED, 0L);
         } catch (IOException | RuntimeException | LinkageError failure) {
             Status status = failure instanceof IllegalArgumentException
@@ -132,9 +142,6 @@ public final class ServerBlueprintPlacementManager {
             || owner == null
             || !owner.equalsIgnoreCase(player.getCommandSenderName())) {
             return Status.OWNER_ONLY;
-        }
-        if (!player.capabilities.isCreativeMode) {
-            return Status.CREATIVE_REQUIRED;
         }
         if (!(player.worldObj instanceof WorldServer)
             || player.dimension != requestedDimension
@@ -185,7 +192,10 @@ public final class ServerBlueprintPlacementManager {
         private final TransformedPlacementCursor cursor;
         private final LegacyBlockStateAdapter stateAdapter;
         private final MinecraftTileEntityDataAdapter tileEntityAdapter;
+        private final PlacementModeAdapter modeAdapter;
+        private final PlacementItemCostResolver itemCostResolver;
         private final List<OriginalBlockState> originals = new ArrayList<OriginalBlockState>();
+        private final List<RequiredItemStack> requiredItems = new ArrayList<RequiredItemStack>();
 
         private Stage stage = Stage.PREFLIGHT;
         private Status failureStatus;
@@ -203,7 +213,9 @@ public final class ServerBlueprintPlacementManager {
             TransformedPlacementCursor cursor,
             PlacementBounds bounds,
             LegacyBlockStateAdapter stateAdapter,
-            MinecraftTileEntityDataAdapter tileEntityAdapter) {
+            MinecraftTileEntityDataAdapter tileEntityAdapter,
+            PlacementModeAdapter modeAdapter,
+            PlacementItemCostResolver itemCostResolver) {
             this.player = player;
             this.request = request;
             this.world = world;
@@ -211,6 +223,8 @@ public final class ServerBlueprintPlacementManager {
             this.cursor = cursor;
             this.stateAdapter = stateAdapter;
             this.tileEntityAdapter = tileEntityAdapter;
+            this.modeAdapter = modeAdapter;
+            this.itemCostResolver = itemCostResolver;
         }
 
         private void step() {
@@ -305,13 +319,37 @@ public final class ServerBlueprintPlacementManager {
                 }
                 validateTileEntityData(slot);
                 if (request.isForce() || !slot.getState().isEmpty()) {
+                    if (!modeAdapter.canEditAt(player, world, x, y, z)) {
+                        fail(Status.ADVENTURE_DENIED, null);
+                        return;
+                    }
                     actionableSlots++;
+                    try {
+                        RequiredItemStack requiredItem =
+                            itemCostResolver.resolve(desired(slot), slot.getTileEntityData());
+                        // null 表示该位置没有物品形态：免费放置，无需求且不消耗
+                        //（所有游戏模式一致）。
+                        if (requiredItem != null) {
+                            requiredItems.add(requiredItem);
+                        }
+                    } catch (IOException failure) {
+                        throw new IllegalStateException("Could not resolve placement item cost", failure);
+                    }
                 }
                 positionIndex++;
             }
             if (positionIndex == cursor.getVolume()) {
                 if (actionableSlots == 0L) {
                     fail(Status.NOTHING_PLACEABLE, null);
+                    return;
+                }
+                InventoryVerdict inventoryVerdict = modeAdapter.preflightInventory(player, requiredItems);
+                if (!inventoryVerdict.isSufficient()) {
+                    QzArchitect.LOG.warn(
+                        "Blueprint placement {} rejected for missing items: {}",
+                        Long.valueOf(request.getRequestId()),
+                        inventoryVerdict.getDescription());
+                    fail(Status.NOT_ENOUGH_ITEMS, null);
                     return;
                 }
                 positionIndex = 0L;
@@ -416,8 +454,14 @@ public final class ServerBlueprintPlacementManager {
                     world.setBlockMetadataWithNotify(x, y, z, desired.getMetadata(), 0);
                 }
                 TileEntityData desiredTileEntity = slot.getTileEntityData();
-                if (!applyTileEntity(x, y, z, desiredTileEntity)
-                    || !matches(world, x, y, z, desired, desiredTileEntity)) {
+                if (modeAdapter.restoreTileEntityData(desired.getBlock(), desiredTileEntity)) {
+                    if (!applyTileEntity(x, y, z, desiredTileEntity)
+                        || !matches(world, x, y, z, desired, desiredTileEntity)) {
+                        fail(Status.PLACEMENT_FAILED, null);
+                        return;
+                    }
+                } else if (world.getBlock(x, y, z) != desired.getBlock()
+                    || world.getBlockMetadata(x, y, z) != desired.getMetadata()) {
                     fail(Status.PLACEMENT_FAILED, null);
                     return;
                 }
@@ -532,6 +576,9 @@ public final class ServerBlueprintPlacementManager {
                 return;
             }
             if (committed) {
+                // 此点之后不再存在失败路径：consume 抛出的异常在内部被还原，
+                // 并传播到 fail(PLACEMENT_FAILED) -> 回滚链。
+                modeAdapter.consume(player, requiredItems);
                 complete(Status.SUCCESS);
             } else {
                 complete(rollbackFailed ? Status.ROLLBACK_FAILED : failureStatus);
