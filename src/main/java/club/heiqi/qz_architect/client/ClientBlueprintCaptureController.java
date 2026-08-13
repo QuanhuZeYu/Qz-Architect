@@ -14,18 +14,21 @@ import org.lwjgl.input.Keyboard;
 import club.heiqi.qz_architect.QzArchitect;
 import club.heiqi.qz_architect.blueprint.capture.DenseBlueprintCellSource;
 import club.heiqi.qz_architect.blueprint.model.BlueprintHeader;
+import club.heiqi.qz_architect.blueprint.model.BlueprintNameRules;
 import club.heiqi.qz_architect.blueprint.model.BlueprintState;
 import club.heiqi.qz_architect.blueprint.model.ContentId;
 import club.heiqi.qz_architect.client.capture.AtomicBlueprintStore;
 import club.heiqi.qz_architect.client.capture.CapturePreview;
 import club.heiqi.qz_architect.client.capture.CapturePreviewSession;
 import club.heiqi.qz_architect.client.capture.CaptureRegion;
+import club.heiqi.qz_architect.client.screen.BlueprintNameScreen;
 import club.heiqi.qz_architect.integration.minecraft.LegacyBlockStateAdapter;
 import club.heiqi.qz_architect.integration.minecraft.MinecraftTileEntityDataAdapter;
 import club.heiqi.qz_architect.network.BlueprintCaptureNetwork;
 import club.heiqi.qz_architect.network.BlueprintCaptureNetwork.CaptureCall;
 import club.heiqi.qz_architect.network.BlueprintCaptureProtocol;
 import club.heiqi.qz_architect.network.BlueprintCaptureProtocol.Status;
+import club.heiqi.uilib.ui.screen.UiScreenManager;
 import cpw.mods.fml.client.registry.ClientRegistry;
 import cpw.mods.fml.common.FMLCommonHandler;
 import cpw.mods.fml.common.eventhandler.SubscribeEvent;
@@ -33,6 +36,7 @@ import cpw.mods.fml.common.gameevent.TickEvent;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ChunkProviderClient;
 import net.minecraft.client.multiplayer.WorldClient;
+import net.minecraft.client.resources.I18n;
 import net.minecraft.client.settings.KeyBinding;
 import net.minecraft.util.ChatComponentTranslation;
 import net.minecraft.util.MovingObjectPosition;
@@ -211,21 +215,46 @@ public final class ClientBlueprintCaptureController {
             return;
         }
         final CaptureRegion region = currentPreview.getRegion();
+        final int dimension = world.provider.dimensionId;
 
         if (pendingCapture != null) {
             notifyPlayer("qz_architect.capture.server_pending");
             return;
         }
-        CaptureIdentity identity = CaptureIdentity.create();
-        if (minecraft.isSingleplayer()) {
-            requestServerCapture(world, region, identity);
-        } else {
-            notifyPlayer("qz_architect.capture.client_fallback");
-            captureLocally(world, region, identity);
-        }
+        final CaptureIdentity identity = CaptureIdentity.create();
+        final String defaultName = BlueprintNameRules.defaultName(identity.displayTime);
+        UiScreenManager.getInstance().enqueue(new Runnable() {
+
+            @Override
+            public void run() {
+                if (minecraft.currentScreen != null) {
+                    return;
+                }
+                minecraft.displayGuiScreen(new BlueprintNameScreen(
+                    null,
+                    defaultName,
+                    I18n.format("qz_architect.name.use_default"),
+                    new BlueprintNameScreen.NameCallback() {
+
+                        @Override
+                        public void onConfirm(String name) {
+                            dispatchNamedCapture(world, region, dimension, identity, name);
+                        }
+
+                        @Override
+                        public void onSkip() {
+                            dispatchNamedCapture(world, region, dimension, identity, defaultName);
+                        }
+                    }));
+            }
+        });
     }
 
-    private void captureLocally(final WorldClient world, final CaptureRegion region, CaptureIdentity identity) {
+    private void captureLocally(
+        final WorldClient world,
+        final CaptureRegion region,
+        CaptureIdentity identity,
+        String name) {
         Path saved;
         try {
             if (!allChunksLoaded(world, region)) {
@@ -235,7 +264,7 @@ public final class ClientBlueprintCaptureController {
 
             final BlueprintHeader header = new BlueprintHeader(
                 new ContentId(QzArchitect.MODID, "capture/" + identity.token),
-                "Capture " + identity.displayTime,
+                name,
                 region.sizeX(),
                 region.sizeY(),
                 region.sizeZ());
@@ -275,7 +304,7 @@ public final class ClientBlueprintCaptureController {
         notifyPlayer("qz_architect.capture.saved", relativeDisplayPath(saved));
     }
 
-    private void requestServerCapture(WorldClient world, CaptureRegion region, CaptureIdentity identity) {
+    private void requestServerCapture(WorldClient world, CaptureRegion region, CaptureIdentity identity, String name) {
         long requestId = nextRequestId++;
         if (requestId <= 0) {
             nextRequestId = 2L;
@@ -298,7 +327,7 @@ public final class ClientBlueprintCaptureController {
                     region.maxY(),
                     region.maxZ(),
                     QzArchitect.MODID + ":capture/" + identity.token,
-                    "Capture " + identity.displayTime),
+                    name),
                 new BlueprintCaptureNetwork.Completion() {
 
                     @Override
@@ -353,6 +382,31 @@ public final class ClientBlueprintCaptureController {
         } catch (IOException | RuntimeException failureToSave) {
             QzArchitect.LOG.error("Could not save server-authoritative blueprint capture", failureToSave);
             notifyPlayer("qz_architect.capture.failed");
+        }
+    }
+
+    private void dispatchNamedCapture(
+        WorldClient world,
+        CaptureRegion region,
+        int dimension,
+        CaptureIdentity identity,
+        String name) {
+        CapturePreview preview = previewSession.getPreview();
+        if (preview == null
+            || world == null
+            || minecraft.theWorld != world
+            || world.provider == null
+            || world.provider.dimensionId != dimension
+            || !preview.belongsTo(world, dimension)) {
+            clearSelection();
+            notifyPlayer("qz_architect.capture.world_changed");
+            return;
+        }
+        if (minecraft.isSingleplayer()) {
+            requestServerCapture(world, region, identity, name);
+        } else {
+            notifyPlayer("qz_architect.capture.client_fallback");
+            captureLocally(world, region, identity, name);
         }
     }
 

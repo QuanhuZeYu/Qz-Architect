@@ -5,15 +5,21 @@ import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.OutputStream;
+import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.util.Objects;
 
 import club.heiqi.qz_architect.blueprint.io.QzbpCodec;
 import club.heiqi.qz_architect.blueprint.io.QzbpBinaryCodec;
+import club.heiqi.qz_architect.blueprint.model.Blueprint;
 import club.heiqi.qz_architect.blueprint.model.BlueprintHeader;
+import club.heiqi.qz_architect.blueprint.model.BlueprintNameRules;
+import club.heiqi.qz_architect.blueprint.placement.PlacementBlueprints;
 
 /** Persists one QZBP file without exposing a partial final file. */
 public final class AtomicBlueprintStore {
@@ -83,8 +89,85 @@ public final class AtomicBlueprintStore {
         }
     }
 
+    /**
+     * 原子重写既有 QZBP 文件的显示名（{@code BlueprintHeader.name}）：读全量 → 严格解码 →
+     * 重建同 id/同尺寸 header → 临时文件 + flush + fd.sync + 原子替换写回<b>同一文件名</b>。
+     * 文件名（fileStem/token）与 ContentId 保持不变；写回字节除 name 变长段外与来源等价（canonical 重编码）。
+     *
+     * @param target  待改名的 QZBP 文件，必须是蓝图目录的直属普通文件
+     * @param newName 新显示名（按 {@link BlueprintNameRules#validate} 校验规范化）
+     * @return 重写后的文件路径（与 {@code target} 相同）
+     * @throws IllegalArgumentException name 非法或 target 不在蓝图目录直属范围内
+     * @throws NoSuchFileException     target 不存在或不是直属普通文件
+     * @throws IOException             读取/解码/写入失败（原文件保持不变，原子性由替换保证）
+     */
+    public Path rename(Path target, String newName) throws IOException {
+        Objects.requireNonNull(target, "target");
+        String validatedName = BlueprintNameRules.validate(newName);
+
+        Path normalized = target.toAbsolutePath().normalize();
+        if (!directory.equals(normalized.getParent())) {
+            throw new IllegalArgumentException("Blueprint rename target must be a direct child of the blueprint directory");
+        }
+        if (Files.isSymbolicLink(normalized) || !Files.isRegularFile(normalized, LinkOption.NOFOLLOW_LINKS)) {
+            throw new NoSuchFileException(normalized.toString());
+        }
+
+        byte[] qzbp = Files.readAllBytes(normalized);
+        if (qzbp.length == 0) {
+            throw new IOException("Blueprint file is empty: " + normalized);
+        }
+        Blueprint blueprint;
+        try {
+            blueprint = PlacementBlueprints.decode(qzbp);
+        } catch (IOException | RuntimeException failure) {
+            throw new IOException("Could not decode blueprint for rename: " + normalized, failure);
+        }
+        BlueprintHeader header = blueprint.getHeader();
+        BlueprintHeader renamedHeader = new BlueprintHeader(
+            header.getId(),
+            validatedName,
+            header.getSizeX(),
+            header.getSizeY(),
+            header.getSizeZ());
+        return rewriteInPlace(normalized, renamedHeader, blueprint);
+    }
+
     public Path getDirectory() {
         return directory;
+    }
+
+    private Path rewriteInPlace(Path target, BlueprintHeader header, final Blueprint blueprint) throws IOException {
+        Files.createDirectories(directory);
+        Path temporary = Files.createTempFile(directory, ".qzbp-", ".tmp");
+        boolean moved = false;
+        try {
+            try (FileOutputStream fileOutput = new FileOutputStream(temporary.toFile());
+                OutputStream output = new BufferedOutputStream(fileOutput)) {
+                QzbpCodec.write(header, blueprint::getCell, output);
+                output.flush();
+                fileOutput.getFD().sync();
+            }
+            moveReplacing(temporary, target);
+            moved = true;
+            return target;
+        } finally {
+            if (!moved) {
+                try {
+                    Files.deleteIfExists(temporary);
+                } catch (IOException | RuntimeException ignored) {
+                    // The original rename failure remains authoritative.
+                }
+            }
+        }
+    }
+
+    private static void moveReplacing(Path temporary, Path target) throws IOException {
+        try {
+            Files.move(temporary, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+        } catch (AtomicMoveNotSupportedException failure) {
+            Files.move(temporary, target, StandardCopyOption.REPLACE_EXISTING);
+        }
     }
 
     private static void requireFileStem(String fileStem) {

@@ -12,6 +12,7 @@ import java.io.IOException;
 import java.nio.file.DirectoryStream;
 import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 
 import org.junit.Rule;
@@ -107,6 +108,83 @@ public class AtomicBlueprintStoreTest {
             IllegalArgumentException.class,
             () -> store.save(header(), index -> emptyCell(), "../outside"));
         assertFalse(Files.exists(store.getDirectory()));
+    }
+
+    @Test
+    public void renameRewritesOnlyTheDisplayNameInPlace() throws Exception {
+        File gameDirectory = temporaryFolder.newFolder("rename-game");
+        AtomicBlueprintStore store = new AtomicBlueprintStore(gameDirectory);
+        Path saved = store.save(header(), index -> emptyCell(), "capture-rename");
+
+        Path renamed = store.rename(saved, "  新名字 ");
+
+        assertEquals(saved, renamed);
+        assertTrue(Files.isRegularFile(saved));
+        assertEquals(1, countEntries(store.getDirectory(), "*.qzbp"));
+        assertEquals(0, countEntries(store.getDirectory(), "*.tmp"));
+        try (java.io.InputStream input = Files.newInputStream(saved)) {
+            Blueprint decoded = QzbpCodec.read(input, BlueprintDecodePolicy.permissive());
+            assertEquals("新名字", decoded.getHeader().getName());
+            assertEquals(header().getId(), decoded.getHeader().getId());
+            assertEquals(1L, decoded.getHeader().getSizeX());
+            assertEquals(1L, decoded.getHeader().getSizeY());
+            assertEquals(1L, decoded.getHeader().getSizeZ());
+            assertEquals(emptyCell(), decoded.getCell(0));
+        }
+    }
+
+    @Test
+    public void renamePreservesEveryCellAcrossReencoding() throws Exception {
+        File gameDirectory = temporaryFolder.newFolder("rename-cells-game");
+        AtomicBlueprintStore store = new AtomicBlueprintStore(gameDirectory);
+        BlueprintHeader header = new BlueprintHeader(
+            ContentId.parse("qz_architect:capture/cells"), "Capture", 2, 1, 1);
+        Path saved = store.save(header, index -> emptyCell(), "capture-rename-cells");
+
+        store.rename(saved, "改名后的蓝图");
+
+        try (java.io.InputStream input = Files.newInputStream(saved)) {
+            Blueprint decoded = QzbpCodec.read(input, BlueprintDecodePolicy.permissive());
+            assertEquals("改名后的蓝图", decoded.getHeader().getName());
+            assertEquals(2L, decoded.getHeader().getCellCount());
+            assertEquals(emptyCell(), decoded.getCell(0));
+            assertEquals(emptyCell(), decoded.getCell(1));
+        }
+    }
+
+    @Test
+    public void renameRejectsInvalidNamesBeforeTouchingTheFile() throws Exception {
+        File gameDirectory = temporaryFolder.newFolder("rename-invalid-game");
+        AtomicBlueprintStore store = new AtomicBlueprintStore(gameDirectory);
+        Path saved = store.save(header(), index -> emptyCell(), "capture-rename-invalid");
+        byte[] original = Files.readAllBytes(saved);
+
+        assertThrows(IllegalArgumentException.class, () -> store.rename(saved, "   "));
+        assertThrows(IllegalArgumentException.class, () -> store.rename(saved, "a\nb"));
+        assertThrows(IllegalArgumentException.class, () -> store.rename(saved, repeated('a', 65)));
+        assertArrayEquals(original, Files.readAllBytes(saved));
+        assertEquals(0, countEntries(store.getDirectory(), "*.tmp"));
+    }
+
+    @Test
+    public void renameMissingOrOutsideFileIsRejected() throws Exception {
+        File gameDirectory = temporaryFolder.newFolder("rename-missing-game");
+        AtomicBlueprintStore store = new AtomicBlueprintStore(gameDirectory);
+        assertThrows(
+            NoSuchFileException.class,
+            () -> store.rename(store.getDirectory().resolve("missing.qzbp"), "New Name"));
+
+        File otherDirectory = temporaryFolder.newFolder("rename-other-game");
+        Path outside = otherDirectory.toPath().resolve("capture-outside.qzbp");
+        assertThrows(IllegalArgumentException.class, () -> store.rename(outside, "New Name"));
+    }
+
+    private static String repeated(char character, int count) {
+        StringBuilder builder = new StringBuilder(count);
+        for (int index = 0; index < count; index++) {
+            builder.append(character);
+        }
+        return builder.toString();
     }
 
     private static BlueprintHeader header() {

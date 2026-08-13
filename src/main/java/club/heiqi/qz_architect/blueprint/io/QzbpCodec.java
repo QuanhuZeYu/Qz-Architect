@@ -47,6 +47,14 @@ public final class QzbpCodec {
         return header;
     }
 
+    /**
+     * 仅解析头部（MAGIC/version/id/name/尺寸），不消费 cell 区。用于浏览器列表等轻量显示名读取；
+     * 头部损坏或 name 非法时抛 {@link BlueprintFormatException}（调用方按需回退）。
+     */
+    public static BlueprintHeader readHeader(InputStream input, BlueprintDecodePolicy policy) throws IOException {
+        return QzbpBinaryCodec.readLatestHeader(input, policy);
+    }
+
     public static StreamingWriter streamingWriter(BlueprintHeader header, OutputStream output) throws IOException {
         return new StreamingWriter(header, output);
     }

@@ -209,6 +209,35 @@ public class ClientPlacementFilesAndSessionTest {
         assertArrayEquals(loaded.getQzbp(), session.getQzbp());
     }
 
+    @Test
+    public void loaderExposesHeaderDisplayNameAndFallsBackToFileName() throws Exception {
+        Path game = temporaryFolder.newFolder("display-game").toPath();
+        writeBlueprint(game, "named.qzbp", namedBlueprint("named", "我的房子", 1, 1, 1));
+        Files.write(blueprintDirectory(game).resolve("garbage.qzbp"), new byte[] { 1, 2, 3, 4 });
+
+        BlueprintFileLoader loader = new BlueprintFileLoader(game);
+        List<Entry> entries = loader.list();
+
+        assertEquals(2, entries.size());
+        assertEquals("garbage.qzbp", entries.get(0).getFileName());
+        assertEquals(null, entries.get(0).getDisplayName());
+        assertEquals("named.qzbp", entries.get(1).getFileName());
+        assertEquals("我的房子", entries.get(1).getDisplayName());
+    }
+
+    @Test
+    public void loaderDisplaysOversizedLegacyNamesWithoutRewritingThem() throws Exception {
+        Path game = temporaryFolder.newFolder("legacy-name-game").toPath();
+        String longName = repeat("名", 64);
+        writeBlueprint(game, "legacy.qzbp", namedBlueprint("legacy", longName, 1, 1, 1));
+
+        BlueprintFileLoader loader = new BlueprintFileLoader(game);
+        Entry entry = loader.list().get(0);
+
+        assertEquals(longName, entry.getDisplayName());
+        assertEquals(longName, loader.readHeaderName(entry.getPath()));
+    }
+
     private static Path writeBlueprint(Path game, String fileName, Blueprint blueprint) throws Exception {
         Path directory = blueprintDirectory(game);
         Files.createDirectories(directory);
@@ -247,8 +276,20 @@ public class ClientPlacementFilesAndSessionTest {
     }
 
     private static Blueprint emptyBlueprint(String path, long sizeX, long sizeY, long sizeZ) {
-        BlueprintHeader header = new BlueprintHeader(ContentId.parse("test:" + path), "Test", sizeX, sizeY, sizeZ);
+        return namedBlueprint(path, "Test", sizeX, sizeY, sizeZ);
+    }
+
+    private static Blueprint namedBlueprint(String path, String name, long sizeX, long sizeY, long sizeZ) {
+        BlueprintHeader header = new BlueprintHeader(ContentId.parse("test:" + path), name, sizeX, sizeY, sizeZ);
         return Blueprint.builder(header).append(emptyCell()).build();
+    }
+
+    private static String repeat(String value, int count) {
+        StringBuilder builder = new StringBuilder(value.length() * count);
+        for (int index = 0; index < count; index++) {
+            builder.append(value);
+        }
+        return builder.toString();
     }
 
     private static CubicCell emptyCell() {

@@ -1,6 +1,8 @@
 package club.heiqi.qz_architect.client.placement;
 
+import java.io.BufferedInputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
@@ -12,7 +14,9 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
 
+import club.heiqi.qz_architect.blueprint.io.QzbpCodec;
 import club.heiqi.qz_architect.blueprint.model.Blueprint;
+import club.heiqi.qz_architect.blueprint.model.BlueprintHeader;
 import club.heiqi.qz_architect.blueprint.placement.PlacementBlueprints;
 
 /** Lists and strictly reads direct QZBP children of the Architect blueprint directory. */
@@ -42,7 +46,7 @@ public final class BlueprintFileLoader {
                     || !Files.isRegularFile(normalized, LinkOption.NOFOLLOW_LINKS)) {
                     continue;
                 }
-                entries.add(new Entry(normalized, Files.size(normalized)));
+                entries.add(new Entry(normalized, Files.size(normalized), readHeaderNameOrNull(normalized)));
             }
         }
         Collections.sort(entries, new Comparator<Entry>() {
@@ -80,18 +84,46 @@ public final class BlueprintFileLoader {
         return new LoadedBlueprint(path, qzbp, blueprint);
     }
 
+    /**
+     * 轻量读取 QZBP 头部的显示名（只解析 MAGIC/version/id/name/尺寸，不消费 cell 区）。
+     * 头部损坏、name 非法或文件不再是直属普通文件时抛 {@link IOException}。
+     */
+    public String readHeaderName(Path path) throws IOException {
+        Objects.requireNonNull(path, "path");
+        Path normalized = path.toAbsolutePath().normalize();
+        if (!directory.equals(normalized.getParent())
+            || Files.isSymbolicLink(normalized)
+            || !Files.isRegularFile(normalized, LinkOption.NOFOLLOW_LINKS)) {
+            throw new IOException("Blueprint file is not a direct regular child of the blueprint directory");
+        }
+        try (InputStream input = new BufferedInputStream(Files.newInputStream(normalized))) {
+            BlueprintHeader header = QzbpCodec.readHeader(input, PlacementBlueprints.decodePolicy());
+            return header.getName();
+        }
+    }
+
     public Path getDirectory() {
         return directory;
+    }
+
+    private String readHeaderNameOrNull(Path path) {
+        try {
+            return readHeaderName(path);
+        } catch (IOException | RuntimeException ignored) {
+            return null;
+        }
     }
 
     public static final class Entry {
 
         private final Path path;
         private final long byteLength;
+        private final String displayName;
 
-        private Entry(Path path, long byteLength) {
+        private Entry(Path path, long byteLength, String displayName) {
             this.path = path;
             this.byteLength = byteLength;
+            this.displayName = displayName;
         }
 
         public Path getPath() {
@@ -104,6 +136,13 @@ public final class BlueprintFileLoader {
 
         public long getByteLength() {
             return byteLength;
+        }
+
+        /**
+         * 头部显示名（{@code BlueprintHeader.name}）；头部读取失败时为 {@code null}，UI 应回退文件名。
+         */
+        public String getDisplayName() {
+            return displayName;
         }
     }
 

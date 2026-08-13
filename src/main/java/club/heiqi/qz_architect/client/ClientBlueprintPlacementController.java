@@ -10,10 +10,12 @@ import club.heiqi.qz_architect.blueprint.model.BlueprintState;
 import club.heiqi.qz_architect.blueprint.model.CubicCell;
 import club.heiqi.qz_architect.blueprint.placement.PlacementBounds;
 import club.heiqi.qz_architect.blueprint.transform.OrthogonalTransform;
+import club.heiqi.qz_architect.client.capture.AtomicBlueprintStore;
 import club.heiqi.qz_architect.client.placement.BlueprintFileLoader;
 import club.heiqi.qz_architect.client.placement.ClientPlacementSession;
 import club.heiqi.qz_architect.client.placement.ClientPlacementSession.CameraAngles;
 import club.heiqi.qz_architect.client.screen.BlueprintBrowserScreen;
+import club.heiqi.qz_architect.client.screen.BlueprintNameScreen;
 import club.heiqi.qz_architect.client.screen.BlueprintPlacementScreen;
 import club.heiqi.qz_architect.integration.minecraft.LegacyBlockStateAdapter;
 import club.heiqi.qz_architect.network.BlueprintPlacementNetwork;
@@ -24,14 +26,17 @@ import cpw.mods.fml.common.FMLCommonHandler;
 import cpw.mods.fml.common.eventhandler.SubscribeEvent;
 import cpw.mods.fml.common.gameevent.TickEvent;
 import net.minecraft.client.Minecraft;
+import net.minecraft.client.gui.GuiScreen;
 import net.minecraft.client.multiplayer.WorldClient;
+import net.minecraft.client.resources.I18n;
 import net.minecraft.util.ChatComponentTranslation;
 
-/** Owns local file selection, placement preview state, camera lock and request/result wiring. */
+/** 持有本地文件选择、放置预览状态、相机锁定以及请求/结果接线。 */
 public final class ClientBlueprintPlacementController {
 
     private final Minecraft minecraft;
     private final BlueprintFileLoader fileLoader;
+    private final AtomicBlueprintStore blueprintStore;
     private final LegacyBlockStateAdapter stateAdapter = new LegacyBlockStateAdapter();
 
     private WorldClient sessionWorld;
@@ -42,6 +47,7 @@ public final class ClientBlueprintPlacementController {
     public ClientBlueprintPlacementController(Minecraft minecraft) {
         this.minecraft = Objects.requireNonNull(minecraft, "minecraft");
         fileLoader = new BlueprintFileLoader(minecraft.mcDataDir.toPath());
+        blueprintStore = new AtomicBlueprintStore(minecraft.mcDataDir);
     }
 
     public void register() {
@@ -97,6 +103,63 @@ public final class ClientBlueprintPlacementController {
         } catch (IOException | RuntimeException | LinkageError failure) {
             QzArchitect.LOG.error("Could not open blueprint for placement: " + entry.getPath(), failure);
             notifyPlayer("qz_architect.placement.file_invalid", entry.getFileName());
+        }
+    }
+
+    public void renameBlueprint(BlueprintFileLoader.Entry entry, GuiScreen returnScreen) {
+        if (entry == null || returnScreen == null || minecraft.currentScreen != returnScreen) {
+            return;
+        }
+        String currentName = entry.getDisplayName() != null ? entry.getDisplayName() : "";
+        final String skipLabel = I18n.format("qz_architect.placement.cancel");
+        UiScreenManager.getInstance().enqueue(new Runnable() {
+
+            @Override
+            public void run() {
+                minecraft.displayGuiScreen(new BlueprintNameScreen(
+                    returnScreen,
+                    currentName,
+                    skipLabel,
+                    new BlueprintNameScreen.NameCallback() {
+
+                        @Override
+                        public void onConfirm(String name) {
+                            performRename(entry, name);
+                        }
+
+                        @Override
+                        public void onSkip() {
+                        }
+                    }));
+            }
+        });
+    }
+
+    private void performRename(BlueprintFileLoader.Entry entry, String name) {
+        try {
+            blueprintStore.rename(entry.getPath(), name);
+            notifyPlayer("qz_architect.placement.rename.saved", entry.getFileName());
+        } catch (IOException | RuntimeException failure) {
+            QzArchitect.LOG.error("Could not rename blueprint " + entry.getPath(), failure);
+            notifyPlayer("qz_architect.placement.rename.failed", entry.getFileName());
+        }
+        refreshBrowser();
+    }
+
+    private void refreshBrowser() {
+        try {
+            final List<BlueprintFileLoader.Entry> entries = fileLoader.list();
+            UiScreenManager.getInstance().enqueue(new Runnable() {
+
+                @Override
+                public void run() {
+                    minecraft.displayGuiScreen(new BlueprintBrowserScreen(
+                        ClientBlueprintPlacementController.this, entries));
+                }
+            });
+        } catch (IOException | RuntimeException failure) {
+            QzArchitect.LOG.error("Could not refresh the local blueprint browser after rename", failure);
+            notifyPlayer("qz_architect.placement.files_failed");
         }
     }
 

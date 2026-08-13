@@ -105,15 +105,13 @@ public final class QzbpBinaryCodec {
         return readToVersion(input, policy, sink);
     }
 
-    private static BlueprintHeader readToVersion(
-        InputStream input,
-        BlueprintDecodePolicy policy,
-        CubicCellSink sink) throws IOException {
+    static BlueprintHeader readLatestHeader(InputStream input, BlueprintDecodePolicy policy) throws IOException {
         Objects.requireNonNull(input, "input");
         Objects.requireNonNull(policy, "policy");
-        Objects.requireNonNull(sink, "sink");
-        DecodeContext context = new DecodeContext(policy);
+        return readHeader(input, new DecodeContext(policy));
+    }
 
+    private static BlueprintHeader readHeader(InputStream input, DecodeContext context) throws IOException {
         for (int index = 0; index < MAGIC.length; index++) {
             int actual = readRequired(input, "QZBP magic");
             if (actual != (MAGIC[index] & 0xFF)) {
@@ -131,12 +129,22 @@ public final class QzbpBinaryCodec {
         long sizeY = readPositiveDimension(input, context, "sizeY");
         long sizeZ = readPositiveDimension(input, context, "sizeZ");
 
-        BlueprintHeader header;
         try {
-            header = new BlueprintHeader(id, name, sizeX, sizeY, sizeZ);
+            return new BlueprintHeader(id, name, sizeX, sizeY, sizeZ);
         } catch (IllegalArgumentException exception) {
             throw new BlueprintFormatException("Invalid QZBP blueprint header", exception);
         }
+    }
+
+    private static BlueprintHeader readToVersion(
+        InputStream input,
+        BlueprintDecodePolicy policy,
+        CubicCellSink sink) throws IOException {
+        Objects.requireNonNull(input, "input");
+        Objects.requireNonNull(policy, "policy");
+        Objects.requireNonNull(sink, "sink");
+        DecodeContext context = new DecodeContext(policy);
+        BlueprintHeader header = readHeader(input, context);
         context.requireCellCount(header.getCellCount());
 
         sink.begin(header, header.getCellCount());

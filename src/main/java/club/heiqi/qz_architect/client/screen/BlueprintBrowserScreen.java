@@ -42,6 +42,11 @@ public final class BlueprintBrowserScreen extends McScreenBridge {
     @Override
     public void drawScreen(int mouseX, int mouseY, float partialTicks) {
         super.drawScreen(mouseX, mouseY, partialTicks);
+        BlueprintFileLoader.Entry renameEntry = surface.consumeRenameRequest();
+        if (renameEntry != null) {
+            controller.renameBlueprint(renameEntry, this);
+            return;
+        }
         BlueprintFileLoader.Entry selected = surface.consumeSelection();
         if (selected != null) {
             controller.selectBlueprint(selected);
@@ -63,6 +68,7 @@ public final class BlueprintBrowserScreen extends McScreenBridge {
 
         private final SceneNode root;
         private final Signal<BlueprintFileLoader.Entry> selectedEntry = Signal.create(null);
+        private final Signal<BlueprintFileLoader.Entry> renameRequested = Signal.create(null);
         private final Signal<Boolean> closeRequested = Signal.create(Boolean.FALSE);
 
         private BrowserSurface(List<BlueprintFileLoader.Entry> entries) {
@@ -133,13 +139,34 @@ public final class BlueprintBrowserScreen extends McScreenBridge {
         }
 
         private void mountFile(SceneNode parent, final BlueprintFileLoader.Entry entry) {
-            String label = abbreviate(entry.getFileName(), 56) + "   [" + formatBytes(entry.getByteLength()) + ']';
-            MountHandle handle = runtime.mount(parent, SceneButton.create(runtime, new SceneButton.Props(
-                Signal.create(label),
+            SceneNode column = SceneNode.column(4);
+            SceneNode row = SceneNode.row(8);
+            row.setFillParentWidth(true);
+            row.setPreferredHeight(38);
+            String displayName = entry.getDisplayName();
+            String selectLabel = abbreviate(displayName != null ? displayName : entry.getFileName(), 40)
+                + "  [" + formatBytes(entry.getByteLength()) + ']';
+            MountHandle select = runtime.mount(row, SceneButton.create(runtime, new SceneButton.Props(
+                Signal.create(selectLabel),
                 Signal.create(Boolean.TRUE),
                 () -> selectedEntry.set(entry),
                 SceneButtonVariant.STANDARD)));
-            handle.getRoot().setPreferredHeight(42);
+            select.getRoot().setPreferredHeight(38);
+            select.getRoot().setFlexGrow(1);
+            MountHandle rename = runtime.mount(row, SceneButton.create(runtime, new SceneButton.Props(
+                Signal.create(I18n.format("qz_architect.placement.browser.rename")),
+                Signal.create(Boolean.TRUE),
+                () -> renameRequested.set(entry),
+                SceneButtonVariant.STANDARD)));
+            rename.getRoot().setPreferredWidth(96);
+            rename.getRoot().setPreferredHeight(38);
+            column.appendChild(row);
+            if (displayName != null) {
+                SceneNode fileLine = text(abbreviate(entry.getFileName(), 72), MUTED, 11, 16);
+                fileLine.setPadding(4);
+                column.appendChild(fileLine);
+            }
+            parent.appendChild(column);
         }
 
         private BlueprintFileLoader.Entry consumeSelection() {
@@ -149,6 +176,15 @@ public final class BlueprintBrowserScreen extends McScreenBridge {
                 runtime.flush();
             }
             return selected;
+        }
+
+        private BlueprintFileLoader.Entry consumeRenameRequest() {
+            BlueprintFileLoader.Entry entry = renameRequested.get();
+            if (entry != null) {
+                renameRequested.set(null);
+                runtime.flush();
+            }
+            return entry;
         }
 
         private boolean consumeCloseRequest() {

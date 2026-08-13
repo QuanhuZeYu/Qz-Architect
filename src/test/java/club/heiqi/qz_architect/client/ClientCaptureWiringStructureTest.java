@@ -96,13 +96,45 @@ public class ClientCaptureWiringStructureTest {
         String server = source("club/heiqi/qz_architect/server/ServerBlueprintCaptureManager.java");
 
         assertTrue(controller.contains("minecraft.isSingleplayer()"));
-        assertTrue(controller.contains("requestServerCapture(world, region, identity)"));
-        assertTrue(controller.contains("captureLocally(world, region, identity)"));
+        assertTrue(controller.contains("requestServerCapture(world, region, identity, name)"));
+        assertTrue(controller.contains("captureLocally(world, region, identity, name)"));
         assertTrue(controller.contains("store.saveBytes(qzbp"));
         assertTrue(network.contains("NetStreamEndpoint"));
         assertTrue(network.contains("runOnMainThread"));
         assertTrue(server.contains("tileEntityAdapter.capture"));
         assertFalse(server.contains("net.minecraft.client"));
+    }
+
+    @Test
+    public void namingPopupPrecedesSamplingAndBothPathsCarryTheName() throws Exception {
+        String controller = source("club/heiqi/qz_architect/client/ClientBlueprintCaptureController.java");
+        int confirmPreview = controller.indexOf("private void confirmPreview");
+        int captureLocally = controller.indexOf("private void captureLocally");
+        int requestServerCapture = controller.indexOf("private void requestServerCapture");
+        int dispatch = controller.indexOf("private void dispatchNamedCapture");
+        int targetedBlock = controller.indexOf("private MovingObjectPosition targetedBlock");
+
+        assertTrue(confirmPreview >= 0);
+        assertTrue(captureLocally > confirmPreview);
+        assertTrue(requestServerCapture > captureLocally);
+        assertTrue(dispatch > requestServerCapture);
+        assertTrue(targetedBlock > dispatch);
+
+        String confirmBody = controller.substring(confirmPreview, captureLocally);
+        assertTrue(confirmBody.contains("BlueprintNameScreen"));
+        assertTrue(confirmBody.contains("BlueprintNameRules.defaultName"));
+        assertTrue(confirmBody.contains("dispatchNamedCapture(world, region, dimension, identity"));
+        assertFalse(confirmBody.contains("requestServerCapture(world, region, identity"));
+        assertFalse(confirmBody.contains("captureLocally(world, region, identity"));
+        assertFalse(confirmBody.contains("stateAdapter.read"));
+        assertFalse(confirmBody.contains("store.save"));
+
+        String dispatchBody = controller.substring(dispatch, targetedBlock);
+        assertTrue(dispatchBody.contains("requestServerCapture(world, region, identity, name)"));
+        assertTrue(dispatchBody.contains("captureLocally(world, region, identity, name)"));
+        assertTrue(dispatchBody.contains("previewSession.getPreview()"));
+
+        assertFalse(controller.contains("\"Capture \" + identity.displayTime"));
     }
 
     private static String source(String relativePath) throws IOException {
