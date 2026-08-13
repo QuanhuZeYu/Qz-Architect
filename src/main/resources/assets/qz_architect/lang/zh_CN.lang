@@ -83,3 +83,5 @@ qz_architect.placement.result.unsupported_transform=部分方块无法表达当�
 qz_architect.placement.result.nothing_placeable=当前变换后没有可放置方块。
 qz_architect.placement.result.not_enough_items=背包中缺少本次放置所需的物品（或缺少 NBT 匹配的物品）。
 qz_architect.placement.result.adventure_denied=冒险模式不允许编辑该位置。
+qz_architect.placement.result.blueprint_too_large=蓝图超过服务器的大小或解码预算限制。请让服主调大 maxQzbpBytes/maxNbtDepth 配置，或改用更小的蓝图。
+qz_architect.placement.result.malformed_blueprint=服务端拒绝了畸形的蓝图数据。如果你是服主且服务器内存紧张，请调小 maxQzbpBytes/maxNbtDepth 配置。

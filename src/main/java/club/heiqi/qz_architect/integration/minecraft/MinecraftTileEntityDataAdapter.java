@@ -7,7 +7,9 @@ import java.io.DataOutputStream;
 import java.io.IOException;
 import java.util.Objects;
 
+import club.heiqi.qz_architect.blueprint.io.MalformedBlueprintException;
 import club.heiqi.qz_architect.blueprint.model.TileEntityData;
+import club.heiqi.qz_architect.integration.ServerPlacementConfig;
 import net.minecraft.nbt.CompressedStreamTools;
 import net.minecraft.nbt.NBTTagCompound;
 import net.minecraft.tileentity.TileEntity;
@@ -15,6 +17,26 @@ import net.minecraft.world.World;
 
 /** 在 Minecraft NBT 与平台无关的 TileEntity bytes 之间转换。 */
 public final class MinecraftTileEntityDataAdapter {
+
+    private final int maxNbtDepth;
+    private final int maxDecompressedBytes;
+
+    public MinecraftTileEntityDataAdapter() {
+        this(
+            ServerPlacementConfig.getMaxNbtDepth(),
+            ServerPlacementConfig.getMaxDecompressedTileEntityPayloadBytes());
+    }
+
+    public MinecraftTileEntityDataAdapter(int maxNbtDepth, int maxDecompressedBytes) {
+        if (maxNbtDepth < 1) {
+            throw new IllegalArgumentException("maxNbtDepth must be at least 1");
+        }
+        if (maxDecompressedBytes < 1) {
+            throw new IllegalArgumentException("maxDecompressedBytes must be at least 1");
+        }
+        this.maxNbtDepth = maxNbtDepth;
+        this.maxDecompressedBytes = maxDecompressedBytes;
+    }
 
     public TileEntityData capture(World world, int x, int y, int z) throws IOException {
         Objects.requireNonNull(world, "world");
@@ -81,7 +103,10 @@ public final class MinecraftTileEntityDataAdapter {
         if (data == null) {
             throw new IOException("Skull transform requires TileEntity NBT");
         }
-        NBTTagCompound nbt = decode(data);
+        NBTTagCompound nbt = decode(
+            data,
+            ServerPlacementConfig.getMaxNbtDepth(),
+            ServerPlacementConfig.getMaxDecompressedTileEntityPayloadBytes());
         if (!nbt.hasKey("id", 8) || !"Skull".equals(nbt.getString("id"))
             || !nbt.hasKey("SkullType", 1) || !nbt.hasKey("Rot", 1)) {
             throw new IOException("Skull TileEntity NBT is missing its canonical fields");
@@ -115,8 +140,25 @@ public final class MinecraftTileEntityDataAdapter {
         return bytes.toByteArray();
     }
 
-    private static NBTTagCompound decode(TileEntityData data) throws IOException {
-        DataInputStream input = new DataInputStream(new ByteArrayInputStream(data.getPayload()));
+    private NBTTagCompound decode(TileEntityData data) throws IOException {
+        return decode(data, maxNbtDepth, maxDecompressedBytes);
+    }
+
+    /**
+     * 受限解码：先把 payload 字节总量压入解压后字节上限（当前 QZBP wire 的 TE payload 为
+     * 未压缩 NBT，上限即为 payload 长度；若未来 wire 引入压缩，此处在解压流上逐段计数），
+     * 再做嵌套深度扫描，最后交给原版解析器。超限抛 {@link MalformedBlueprintException}。
+     */
+    private static NBTTagCompound decode(TileEntityData data, int maxNbtDepth, int maxDecompressedBytes)
+        throws IOException {
+        byte[] payload = data.getPayload();
+        if (payload.length > maxDecompressedBytes) {
+            throw new MalformedBlueprintException(
+                "TileEntity NBT payload is " + payload.length + " bytes and exceeds the decompressed limit of "
+                    + maxDecompressedBytes + "; lower maxDecompressedTileEntityPayloadBytes or shrink the blueprint");
+        }
+        NbtDepthScanner.requireDepth(payload, maxNbtDepth);
+        DataInputStream input = new DataInputStream(new ByteArrayInputStream(payload));
         NBTTagCompound nbt = CompressedStreamTools.read(input);
         if (input.read() != -1) {
             throw new IOException("TileEntity NBT has trailing bytes");

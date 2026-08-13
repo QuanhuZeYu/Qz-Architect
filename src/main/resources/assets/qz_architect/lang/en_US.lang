@@ -83,3 +83,5 @@ qz_architect.placement.result.unsupported_transform=One or more blocks cannot re
 qz_architect.placement.result.nothing_placeable=No transformable blocks remain to place.
 qz_architect.placement.result.not_enough_items=Your inventory lacks the required items (or NBT-matched items) for this placement.
 qz_architect.placement.result.adventure_denied=Adventure mode denies editing at this position.
+qz_architect.placement.result.blueprint_too_large=The blueprint exceeds the server size or decode budget. Ask the server owner to raise maxQzbpBytes/maxNbtDepth, or use a smaller blueprint.
+qz_architect.placement.result.malformed_blueprint=The server rejected a malformed blueprint payload. If you run the server and it is low on memory, lower maxQzbpBytes/maxNbtDepth.

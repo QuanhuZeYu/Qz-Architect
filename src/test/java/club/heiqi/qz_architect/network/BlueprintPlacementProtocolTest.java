@@ -48,6 +48,8 @@ public class BlueprintPlacementProtocolTest {
     public void everyResultStatusRoundTripsWithChangedCount() throws Exception {
         assertEquals(16, Status.NOT_ENOUGH_ITEMS.getCode());
         assertEquals(17, Status.ADVENTURE_DENIED.getCode());
+        assertEquals(18, Status.BLUEPRINT_TOO_LARGE.getCode());
+        assertEquals(19, Status.MALFORMED_BLUEPRINT.getCode());
         for (Status status : Status.values()) {
             Result result = new Result(91L, status, 1234L);
             byte[] frame = BlueprintPlacementProtocol.encodeResult(result);

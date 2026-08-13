@@ -77,8 +77,19 @@ public final class ServerBlueprintPlacementManager {
             return;
         }
 
+        byte[] qzbp = request.getQzbp();
+        if (ServerPlacementConfig.exceedsMaxQzbpBytes(qzbp.length)) {
+            QzArchitect.LOG.warn(
+                "Rejected blueprint placement request {}: qzbp is {} bytes, above the server maxQzbpBytes limit {}",
+                Long.valueOf(request.getRequestId()),
+                Integer.valueOf(qzbp.length),
+                Integer.valueOf(ServerPlacementConfig.getMaxQzbpBytes()));
+            BlueprintPlacementNetwork.sendResult(player, request.getRequestId(), Status.BLUEPRINT_TOO_LARGE, 0L);
+            return;
+        }
+
         try {
-            Blueprint blueprint = PlacementBlueprints.decode(request.getQzbp());
+            Blueprint blueprint = PlacementBlueprints.decode(qzbp, ServerPlacementConfig.decodePolicy());
             TransformedPlacementCursor cursor = new TransformedPlacementCursor(
                 blueprint, request.getTransform(), stateAdapter);
             PlacementBounds bounds = PlacementBounds.at(
@@ -104,6 +115,27 @@ public final class ServerBlueprintPlacementManager {
                 PlacementModeAdapterFactory.forPlayer(player),
                 new PlacementItemCostResolver());
             BlueprintPlacementNetwork.sendResult(player, request.getRequestId(), Status.ACCEPTED, 0L);
+        } catch (StackOverflowError failure) {
+            QzArchitect.LOG.warn(
+                "Rejected blueprint placement request {}: blueprint decoding blew the stack"
+                    + " (if the server runs low on memory, lower maxQzbpBytes / maxNbtDepth)",
+                Long.valueOf(request.getRequestId()),
+                failure);
+            BlueprintPlacementNetwork.sendResult(player, request.getRequestId(), Status.MALFORMED_BLUEPRINT, 0L);
+        } catch (BlueprintTooLargeException failure) {
+            QzArchitect.LOG.warn(
+                "Rejected blueprint placement request {}: exceeds the server decode budget"
+                    + " (if the server runs low on memory, lower maxQzbpBytes / maxNbtDepth)",
+                Long.valueOf(request.getRequestId()),
+                failure);
+            BlueprintPlacementNetwork.sendResult(player, request.getRequestId(), Status.BLUEPRINT_TOO_LARGE, 0L);
+        } catch (MalformedBlueprintException failure) {
+            QzArchitect.LOG.warn(
+                "Rejected blueprint placement request {}: malformed blueprint payload"
+                    + " (if the server runs low on memory, lower maxQzbpBytes / maxNbtDepth)",
+                Long.valueOf(request.getRequestId()),
+                failure);
+            BlueprintPlacementNetwork.sendResult(player, request.getRequestId(), Status.MALFORMED_BLUEPRINT, 0L);
         } catch (IOException | RuntimeException | LinkageError failure) {
             Status status = failure instanceof IllegalArgumentException
                 ? Status.OUT_OF_BOUNDS
@@ -285,9 +317,20 @@ public final class ServerBlueprintPlacementManager {
                     default:
                         throw new AssertionError(stage);
                 }
+            } catch (StackOverflowError failure) {
+                fail(Status.MALFORMED_BLUEPRINT, failure);
             } catch (RuntimeException | LinkageError failure) {
-                fail(Status.PLACEMENT_FAILED, failure);
+                fail(rejectionStatus(failure), failure);
             }
+        }
+
+        private static Status rejectionStatus(Throwable failure) {
+            for (Throwable current = failure; current != null; current = current.getCause()) {
+                if (current instanceof MalformedBlueprintException) {
+                    return Status.MALFORMED_BLUEPRINT;
+                }
+            }
+            return Status.PLACEMENT_FAILED;
         }
 
         private boolean isDone() {

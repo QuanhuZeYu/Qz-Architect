@@ -293,6 +293,7 @@ public final class QzbpBinaryCodec {
             if (payloadLength <= 0 || payloadLength > Integer.MAX_VALUE) {
                 throw new BlueprintFormatException("TileEntity payload length cannot fit in a Java byte array");
             }
+            context.requireTileEntityPayloadBytes(payloadLength);
             tileEntityIndices[entry] = localIndex;
             tileEntities[entry] = new TileEntityData(readBytes(input, (int) payloadLength, "TileEntity payload"));
             previousIndex = localIndex;
@@ -502,46 +503,52 @@ public final class QzbpBinaryCodec {
             this.policy = policy;
         }
 
-        private void requireDimension(long value, String name) throws BlueprintFormatException {
+        private void requireDimension(long value, String name) throws BlueprintTooLargeException {
             if (value > policy.getMaxDimension()) {
-                throw new BlueprintFormatException(name + " exceeds decode policy");
+                throw new BlueprintTooLargeException(name + " exceeds decode policy");
             }
         }
 
-        private void requireCellCount(long value) throws BlueprintFormatException {
+        private void requireCellCount(long value) throws BlueprintTooLargeException {
             if (value > policy.getMaxCellCount()) {
-                throw new BlueprintFormatException("Derived cell count exceeds decode policy");
+                throw new BlueprintTooLargeException("Derived cell count exceeds decode policy");
             }
         }
 
-        private void consumeStringBytes(long amount) throws BlueprintFormatException {
+        private void consumeStringBytes(long amount) throws BlueprintTooLargeException {
             if (amount > policy.getMaxStringBytes()) {
-                throw new BlueprintFormatException("String byte length exceeds decode policy");
+                throw new BlueprintTooLargeException("String byte length exceeds decode policy");
             }
             totalStringBytes = consume(totalStringBytes, amount, policy.getMaxTotalStringBytes(), "string bytes");
         }
 
-        private void consumeStates(long amount) throws BlueprintFormatException {
+        private void consumeStates(long amount) throws BlueprintTooLargeException {
             totalStates = consume(totalStates, amount, policy.getMaxTotalStates(), "states");
         }
 
-        private void consumeProperties(long amount) throws BlueprintFormatException {
+        private void consumeProperties(long amount) throws BlueprintTooLargeException {
             if (amount > policy.getMaxPropertiesPerState()) {
-                throw new BlueprintFormatException("State property count exceeds decode policy");
+                throw new BlueprintTooLargeException("State property count exceeds decode policy");
             }
             totalProperties = consume(totalProperties, amount, policy.getMaxTotalProperties(), "properties");
         }
 
-        private void requireYawSteps(long stepCount) throws BlueprintFormatException {
+        private void requireYawSteps(long stepCount) throws BlueprintTooLargeException {
             if (stepCount > policy.getMaxDiscreteYawSteps()) {
-                throw new BlueprintFormatException("Discrete yaw step count exceeds decode policy");
+                throw new BlueprintTooLargeException("Discrete yaw step count exceeds decode policy");
+            }
+        }
+
+        private void requireTileEntityPayloadBytes(long length) throws MalformedBlueprintException {
+            if (length > policy.getMaxTileEntityPayloadBytes()) {
+                throw new MalformedBlueprintException("TileEntity payload byte length exceeds decode policy");
             }
         }
 
         private static long consume(long current, long amount, long maximum, String name)
-            throws BlueprintFormatException {
+            throws BlueprintTooLargeException {
             if (current < 0 || current > maximum || amount < 0 || amount > maximum - current) {
-                throw new BlueprintFormatException("Total " + name + " exceed decode policy");
+                throw new BlueprintTooLargeException("Total " + name + " exceed decode policy");
             }
             return current + amount;
         }

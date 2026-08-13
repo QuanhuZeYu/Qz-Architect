@@ -15,12 +15,18 @@ public final class PlacementBlueprints {
     private PlacementBlueprints() {}
 
     public static Blueprint decode(byte[] qzbp) throws IOException {
+        return decode(qzbp, decodePolicy());
+    }
+
+    /** 服务器入口使用：传入由服务器配置构建的收紧 policy（多人服务器安全设计 N3）。 */
+    public static Blueprint decode(byte[] qzbp, BlueprintDecodePolicy policy) throws IOException {
         Objects.requireNonNull(qzbp, "qzbp");
+        Objects.requireNonNull(policy, "policy");
         if (qzbp.length == 0) {
             throw new BlueprintFormatException("Placement QZBP is empty");
         }
         ByteArrayInputStream input = new ByteArrayInputStream(qzbp);
-        Blueprint blueprint = QzbpCodec.read(input, decodePolicy());
+        Blueprint blueprint = QzbpCodec.read(input, policy);
         if (input.read() != -1) {
             throw new BlueprintFormatException("Placement QZBP has trailing bytes");
         }
@@ -28,7 +34,8 @@ public final class PlacementBlueprints {
         return blueprint;
     }
 
+    /** 严格默认限额（九项保守硬上限），替代 permissive；服务器可用配置覆盖放宽。 */
     public static BlueprintDecodePolicy decodePolicy() {
-        return BlueprintDecodePolicy.permissive();
+        return BlueprintDecodePolicy.strictDefaults();
     }
 }

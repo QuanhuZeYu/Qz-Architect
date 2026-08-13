@@ -98,6 +98,15 @@ public class ClientPlacementWiringStructureTest {
         assertTrue(server.contains("PlacementModeAdapterFactory.forPlayer"));
         assertTrue(server.contains("Status.NOT_ENOUGH_ITEMS"));
         assertTrue(server.contains("Status.ADVENTURE_DENIED"));
+        assertTrue(server.contains("Status.BLUEPRINT_TOO_LARGE"));
+        assertTrue(server.contains("Status.MALFORMED_BLUEPRINT"));
+        assertTrue(server.contains("ServerPlacementConfig.exceedsMaxQzbpBytes"));
+        assertTrue(server.contains("ServerPlacementConfig.decodePolicy()"));
+        assertTrue(server.contains("PlacementBlueprints.decode(qzbp, ServerPlacementConfig.decodePolicy())"));
+        assertTrue(server.contains("catch (StackOverflowError"));
+        int sizeGate = server.indexOf("ServerPlacementConfig.exceedsMaxQzbpBytes");
+        int decodeCall = server.indexOf("PlacementBlueprints.decode(qzbp");
+        assertTrue("the byte hard limit must run before any decode", sizeGate >= 0 && sizeGate < decodeCall);
         int preflightInventory = server.indexOf("modeAdapter.preflightInventory(player, requiredItems)");
         int snapshotStart = server.indexOf("stage = Stage.SNAPSHOT");
         assertTrue(preflightInventory >= 0 && preflightInventory < snapshotStart);
@@ -115,11 +124,13 @@ public class ClientPlacementWiringStructureTest {
     public void commonSideDoesNotImportClientOrGlAndLanguageKeysStayPaired() throws Exception {
         String common = source("club/heiqi/qz_architect/CommonProxy.java");
         String network = source("club/heiqi/qz_architect/network/BlueprintPlacementNetwork.java");
+        String controller = source("club/heiqi/qz_architect/client/ClientBlueprintPlacementController.java");
 
         assertFalse(common.contains("net.minecraft.client"));
         assertFalse(common.contains("org.lwjgl"));
         assertFalse(network.contains("net.minecraft.client"));
         assertFalse(network.contains("org.lwjgl"));
+        assertTrue(common.contains("ServerPlacementConfig.reload()"));
 
         Set<String> english = languageKeys("en_US.lang");
         Set<String> chinese = languageKeys("zh_CN.lang");
@@ -128,6 +139,10 @@ public class ClientPlacementWiringStructureTest {
         assertTrue(english.contains("qz_architect.placement.result.rollback_failed"));
         assertTrue(english.contains("qz_architect.placement.result.not_enough_items"));
         assertTrue(english.contains("qz_architect.placement.result.adventure_denied"));
+        assertTrue(english.contains("qz_architect.placement.result.blueprint_too_large"));
+        assertTrue(english.contains("qz_architect.placement.result.malformed_blueprint"));
+        assertTrue(controller.contains("\"qz_architect.placement.result.blueprint_too_large\""));
+        assertTrue(controller.contains("\"qz_architect.placement.result.malformed_blueprint\""));
     }
 
     @Test

@@ -37,6 +37,9 @@ public final class BlueprintPlacementProtocol {
         UNSUPPORTED_TRANSFORM(14),
         NOTHING_PLACEABLE(15),
         NOT_ENOUGH_ITEMS(16),
+        ADVENTURE_DENIED(17),
+        BLUEPRINT_TOO_LARGE(18),
+        MALFORMED_BLUEPRINT(19);
 
         private final int code;
 

@@ -427,6 +427,10 @@ public final class ClientBlueprintPlacementController {
                 return "qz_architect.placement.result.not_enough_items";
             case ADVENTURE_DENIED:
                 return "qz_architect.placement.result.adventure_denied";
+            case BLUEPRINT_TOO_LARGE:
+                return "qz_architect.placement.result.blueprint_too_large";
+            case MALFORMED_BLUEPRINT:
+                return "qz_architect.placement.result.malformed_blueprint";
             default:
                 return "qz_architect.placement.result.failed";
         }

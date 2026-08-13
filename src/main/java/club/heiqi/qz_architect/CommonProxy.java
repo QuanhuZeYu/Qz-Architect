@@ -1,5 +1,6 @@
 package club.heiqi.qz_architect;
 
+import club.heiqi.qz_architect.integration.ServerPlacementConfig;
 import club.heiqi.qz_architect.network.BlueprintCaptureNetwork;
 import club.heiqi.qz_architect.network.BlueprintPlacementNetwork;
 import club.heiqi.qz_architect.server.ServerBlueprintCaptureManager;
@@ -14,6 +15,7 @@ import cpw.mods.fml.common.event.FMLServerStoppingEvent;
 public class CommonProxy {
 
     public void preInit(FMLPreInitializationEvent event) {
+        ServerPlacementConfig.reload();
         BlueprintCaptureNetwork.register();
         BlueprintPlacementNetwork.register();
     }
