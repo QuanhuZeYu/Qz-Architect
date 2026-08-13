@@ -1,0 +1,103 @@
+package club.heiqi.qz_architect.blueprint.ghost;
+
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertThrows;
+import static org.junit.Assert.assertTrue;
+
+import java.util.BitSet;
+
+import org.junit.Test;
+
+import club.heiqi.qz_architect.blueprint.model.Blueprint;
+import club.heiqi.qz_architect.blueprint.model.BlueprintHeader;
+import club.heiqi.qz_architect.blueprint.model.BlueprintState;
+import club.heiqi.qz_architect.blueprint.model.ContentId;
+import club.heiqi.qz_architect.blueprint.model.CubicCell;
+import club.heiqi.qz_architect.blueprint.model.PaletteIdVolume;
+import club.heiqi.qz_architect.blueprint.model.StateValue;
+
+public class GhostMeshTest {
+
+    @Test
+    public void meshRequiresCompleteQuadsAndKeepsVertexComponents() {
+        GhostMesh.Builder builder = GhostMesh.builder();
+        builder.vertex(1, 2, 3, 4, 5, 0.1F, 0.2F, 0.3F, 0.4F);
+
+        assertThrows(IllegalStateException.class, builder::build);
+        builder.vertex(6, 7, 8, 9, 10, 0.5F, 0.6F, 0.7F, 0.8F)
+            .vertex(11, 12, 13, 14, 15, 0.2F, 0.3F, 0.4F, 0.5F)
+            .vertex(16, 17, 18, 19, 20, 0.6F, 0.7F, 0.8F, 0.9F);
+        GhostMesh mesh = builder.build();
+
+        assertEquals(4, mesh.getVertexCount());
+        assertEquals(1, mesh.getQuadCount());
+        assertEquals(18.0F, mesh.get(3, 2), 0.0F);
+        assertEquals(0.9F, mesh.get(3, 8), 0.0F);
+    }
+
+    @Test
+    public void voxelMesherRemovesTheSharedFaceInsideOneCell() {
+        BitSet one = new BitSet(CubicCell.VOLUME);
+        one.set(CubicCell.localIndex(0, 0, 0));
+        BitSet two = (BitSet) one.clone();
+        two.set(CubicCell.localIndex(1, 0, 0));
+
+        assertEquals(6, VoxelSurfaceMesher.mesh(one, 2, 1, 1, 0xFFFFFF, 1.0F).getQuadCount());
+        assertEquals(10, VoxelSurfaceMesher.mesh(two, 2, 1, 1, 0xFFFFFF, 1.0F).getQuadCount());
+    }
+
+    @Test
+    public void identityFrustumAcceptsTheClipCubeAndRejectsOutsideAabbs() {
+        float[] identity = {
+            1, 0, 0, 0,
+            0, 1, 0, 0,
+            0, 0, 1, 0,
+            0, 0, 0, 1
+        };
+        GhostFrustum frustum = GhostFrustum.from(identity, identity);
+
+        assertTrue(frustum.intersects(-0.5, -0.5, -0.5, 0.5, 0.5, 0.5));
+        assertFalse(frustum.intersects(2, -0.5, -0.5, 3, 0.5, 0.5));
+        assertThrows(IllegalArgumentException.class, () -> frustum.intersects(1, 0, 0, -1, 1, 1));
+    }
+
+    @Test
+    public void cellCompilerExcludesPaddingAndPreservesUnsupportedSlots() {
+        BlueprintState state = BlueprintState.content(
+            ContentId.parse("test:block"), new ContentId[0], new StateValue[0]);
+        Blueprint blueprint = Blueprint.builder(new BlueprintHeader(ContentId.parse("test:ghost"), "Ghost", 17, 1, 1))
+            .append(cellWith(state))
+            .append(cellWith(state))
+            .build();
+        CellGhostMeshCompiler compiler = new CellGhostMeshCompiler(blueprint);
+        GhostModelResolver resolver = (context, output) -> {
+            if (context.getLocalX() != 0) {
+                return false;
+            }
+            for (int vertex = 0; vertex < 4; vertex++) {
+                output.vertex(vertex, 0, 0, 0, 0, 1, 1, 1, 1);
+            }
+            return true;
+        };
+
+        CellGhostMeshCompiler.Result first = compiler.compile(0, resolver);
+        CellGhostMeshCompiler.Result second = compiler.compile(1, resolver);
+
+        assertEquals(1, first.getMesh().getQuadCount());
+        assertEquals(0, first.getUnsupportedCount());
+        assertEquals(16, first.getValidX());
+        assertEquals(0, second.getMesh().getQuadCount());
+        assertEquals(1, second.getUnsupportedCount());
+        assertEquals(1, second.getValidX());
+        assertEquals(1, second.getUnsupported().cardinality());
+    }
+
+    private static CubicCell cellWith(BlueprintState state) {
+        PaletteIdVolume.Builder ids = new PaletteIdVolume.Builder(CubicCell.VOLUME, 2);
+        for (int index = 0; index < CubicCell.VOLUME; index++) {
+            ids.append(index == 0 ? 1 : 0);
+        }
+        return new CubicCell(new BlueprintState[] { BlueprintState.empty(), state }, ids.freeze());
+    }
+}

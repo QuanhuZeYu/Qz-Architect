@@ -1,0 +1,184 @@
+package club.heiqi.qz_architect.network;
+
+import java.io.IOException;
+import java.time.Duration;
+
+import club.heiqi.qz_architect.QzArchitect;
+import club.heiqi.qz_architect.network.BlueprintCaptureProtocol.Request;
+import club.heiqi.qz_architect.network.BlueprintCaptureProtocol.Status;
+import club.heiqi.qz_architect.server.ServerBlueprintCaptureManager;
+import club.heiqi.uilib.net.api.NetBody;
+import club.heiqi.uilib.net.api.NetEndpointId;
+import club.heiqi.uilib.net.api.NetRequest;
+import club.heiqi.uilib.net.api.NetResponse;
+import club.heiqi.uilib.net.api.NetService;
+import club.heiqi.uilib.net.api.NetStreamCall;
+import club.heiqi.uilib.net.api.NetStreamEndpoint;
+import club.heiqi.uilib.net.transport.NetSide;
+import net.minecraft.entity.player.EntityPlayerMP;
+
+/** C2S capture request and streamed S2C authoritative QZBP response. */
+public final class BlueprintCaptureNetwork {
+
+    private static final long STREAM_API_MAX_BYTES = 1L << 30;
+    private static NetStreamEndpoint endpoint;
+
+    private BlueprintCaptureNetwork() {}
+
+    public static synchronized void register() {
+        if (endpoint != null) {
+            return;
+        }
+        endpoint = NetService.getInstance()
+            .stream(NetEndpointId.of(QzArchitect.MODID, "capture-v1"))
+            .timeout(Duration.ofMinutes(30L))
+            .maxBytes(STREAM_API_MAX_BYTES)
+            .onRequest(new NetStreamEndpoint.NetStreamHandler() {
+
+                @Override
+                public void onRequest(NetRequest request, NetStreamEndpoint.NetStreamRequestContext context) {
+                    handleRequest(request, context);
+                }
+            })
+            .register();
+    }
+
+    public static CaptureCall request(Request request, final Completion completion) {
+        if (endpoint == null) {
+            throw new IllegalStateException("Architect capture stream endpoint is not registered");
+        }
+        final long requestId = request.getRequestId();
+        final NetStreamCall call;
+        try {
+            call = endpoint.call(NetRequest.binary(BlueprintCaptureProtocol.encodeRequest(request)));
+        } catch (IOException failure) {
+            throw new IllegalStateException("Could not encode capture request", failure);
+        }
+        call.future().whenCompleteAsync((response, failure) -> {
+            if (failure != null) {
+                completion.complete(requestId, Status.NETWORK_FAILED, null, failure);
+                return;
+            }
+            try {
+                if (response.isOk() && response.getContentType().isBinary()) {
+                    completion.complete(requestId, Status.SUCCESS, response.getBody().getBytes(), null);
+                    return;
+                }
+                completion.complete(
+                    requestId,
+                    Status.fromWire(response.getBody().asUtf8String()),
+                    null,
+                    null);
+            } catch (IOException | RuntimeException invalidResponse) {
+                completion.complete(requestId, Status.NETWORK_FAILED, null, invalidResponse);
+            }
+        }, NetService.mainThreadExecutor(NetSide.CLIENT));
+        return new CaptureCall() {
+
+            @Override
+            public boolean cancel() {
+                return call.cancel();
+            }
+        };
+    }
+
+    private static void handleRequest(
+        NetRequest request,
+        final NetStreamEndpoint.NetStreamRequestContext context) {
+        if (request == null || context == null || !request.getContentType().isBinary()) {
+            replyFailure(context, Status.INVALID_REQUEST);
+            return;
+        }
+        final Request decoded;
+        try {
+            decoded = BlueprintCaptureProtocol.decodeRequest(request.getBody().getBytes());
+        } catch (IOException | RuntimeException failure) {
+            QzArchitect.LOG.warn("Discarding invalid Architect capture request", failure);
+            replyFailure(context, Status.INVALID_REQUEST);
+            return;
+        }
+        final Object sender = context.getReceiveContext().getSenderPlayer();
+        context.getReceiveContext().runOnMainThread(new Runnable() {
+
+            @Override
+            public void run() {
+                if (!(sender instanceof EntityPlayerMP)) {
+                    replyFailure(context, Status.OWNER_ONLY);
+                    return;
+                }
+                ServerBlueprintCaptureManager.getInstance().submit(
+                    (EntityPlayerMP) sender,
+                    decoded,
+                    STREAM_API_MAX_BYTES,
+                    new ServerBlueprintCaptureManager.Cancellation() {
+
+                        @Override
+                        public boolean isCancelled() {
+                            return context.isCancelled();
+                        }
+                    },
+                    new ServerBlueprintCaptureManager.Completion() {
+
+                        @Override
+                        public void complete(ServerBlueprintCaptureManager.Result result) {
+                            try {
+                                if (result.getStatus() == Status.SUCCESS) {
+                                    context.reply(NetResponse.binary(result.takeQzbp()));
+                                } else {
+                                    replyFailure(context, result.getStatus());
+                                }
+                            } catch (RuntimeException failure) {
+                                QzArchitect.LOG.error("Could not reply to server-authoritative capture "
+                                    + decoded.getRequestId(), failure);
+                                failContext(context, failure);
+                            }
+                        }
+                    });
+            }
+        });
+    }
+
+    private static void replyFailure(NetStreamEndpoint.NetStreamRequestContext context, Status status) {
+        try {
+            context.reply(NetResponse.of(errorCode(status), NetBody.text(status.name())));
+        } catch (RuntimeException failure) {
+            QzArchitect.LOG.error("Could not send server-authoritative capture failure " + status, failure);
+            failContext(context, failure);
+        }
+    }
+
+    private static void failContext(NetStreamEndpoint.NetStreamRequestContext context, RuntimeException failure) {
+        try {
+            context.fail(failure);
+        } catch (RuntimeException failFailure) {
+            QzArchitect.LOG.error("Could not terminate failed server-authoritative capture Stream", failFailure);
+        }
+    }
+
+    private static int errorCode(Status status) {
+        switch (status) {
+            case INVALID_REQUEST:
+                return 400;
+            case OWNER_ONLY:
+                return 403;
+            case WORLD_CHANGED:
+            case CHUNK_UNLOADED:
+                return 409;
+            case CAPTURE_FAILED:
+            case NETWORK_FAILED:
+                return 500;
+            default:
+                throw new IllegalArgumentException("Status is not a capture failure: " + status);
+        }
+    }
+
+    public interface Completion {
+
+        void complete(long requestId, Status status, byte[] qzbp, Throwable failure);
+    }
+
+    public interface CaptureCall {
+
+        boolean cancel();
+    }
+}

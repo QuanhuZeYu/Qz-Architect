@@ -1,0 +1,260 @@
+package club.heiqi.qz_architect.client.render;
+
+import java.nio.FloatBuffer;
+
+import org.lwjgl.BufferUtils;
+import org.lwjgl.opengl.GL11;
+import org.lwjgl.opengl.GL13;
+
+import club.heiqi.qz_architect.blueprint.ghost.GhostFrustum;
+import club.heiqi.qz_architect.blueprint.ghost.GhostMesh;
+import club.heiqi.qz_architect.blueprint.model.BlueprintHeader;
+import club.heiqi.qz_architect.blueprint.model.CubicCell;
+import cpw.mods.fml.relauncher.Side;
+import cpw.mods.fml.relauncher.SideOnly;
+
+/** 直接使用 LWJGL 管理 cell display list 的客户端 GL 适配器。 */
+@SideOnly(Side.CLIENT)
+public final class DirectGlGhostBackend {
+
+    private static final int MODEL = 0;
+    private static final int UNSUPPORTED = 1;
+    private static final int OCCUPIED = 2;
+    private static final int UNKNOWN = 3;
+    private static final int LAYERS = 4;
+    private static final double MODEL_MARGIN_XZ = 0.25D;
+    private static final double MODEL_MARGIN_DOWN = 0.201D;
+    private static final double MODEL_MARGIN_UP = 0.201D;
+    private static final float[] IDENTITY = {
+        1, 0, 0, 0,
+        0, 1, 0, 0,
+        0, 0, 1, 0,
+        0, 0, 0, 1
+    };
+
+    private final int[][] lists;
+    private final long[][] generations;
+    private final FloatBuffer modelViewBuffer = BufferUtils.createFloatBuffer(16);
+    private final FloatBuffer projectionBuffer = BufferUtils.createFloatBuffer(16);
+    private final float[] modelMatrix = new float[16];
+    private final float[] projectionMatrix = new float[16];
+    private final GhostFrustum frustum = GhostFrustum.from(IDENTITY, IDENTITY);
+    private final int[] visibleCells;
+    private final double[] visibleX;
+    private final double[] visibleY;
+    private final double[] visibleZ;
+
+    public DirectGlGhostBackend(long cellCount) {
+        if (cellCount < 1 || cellCount > Integer.MAX_VALUE) {
+            throw new IllegalArgumentException("Ghost cell count is outside int range");
+        }
+        lists = new int[(int) cellCount][LAYERS];
+        generations = new long[(int) cellCount][LAYERS];
+        visibleCells = new int[(int) cellCount];
+        visibleX = new double[(int) cellCount];
+        visibleY = new double[(int) cellCount];
+        visibleZ = new double[(int) cellCount];
+    }
+
+    public void compileModel(int cellIndex, GhostMesh model, GhostMesh unsupported, long generation) {
+        replace(cellIndex, MODEL, model, true, generation);
+        replace(cellIndex, UNSUPPORTED, unsupported, false, generation);
+    }
+
+    public void compileConflict(
+        int cellIndex,
+        GhostMesh occupied,
+        GhostMesh unknown,
+        long generation) {
+        replace(cellIndex, OCCUPIED, occupied, false, generation);
+        replace(cellIndex, UNKNOWN, unknown, false, generation);
+    }
+
+    public void render(
+        BlueprintHeader header,
+        int originX,
+        int originY,
+        int originZ,
+        double renderX,
+        double renderY,
+        double renderZ,
+        int atlasTexture,
+        boolean force,
+        long modelGeneration,
+        long conflictGeneration) {
+        modelViewBuffer.clear();
+        projectionBuffer.clear();
+        GL11.glGetFloat(GL11.GL_MODELVIEW_MATRIX, modelViewBuffer);
+        GL11.glGetFloat(GL11.GL_PROJECTION_MATRIX, projectionBuffer);
+        modelViewBuffer.rewind();
+        projectionBuffer.rewind();
+        modelViewBuffer.get(modelMatrix);
+        projectionBuffer.get(projectionMatrix);
+        frustum.update(modelMatrix, projectionMatrix);
+        int visibleCount = collectVisible(
+            header, originX, originY, originZ, renderX, renderY, renderZ);
+
+        int matrixMode = GL11.glGetInteger(GL11.GL_MATRIX_MODE);
+        GL11.glPushAttrib(GL11.GL_ALL_ATTRIB_BITS);
+        try {
+            int activeTexture = GL11.glGetInteger(GL13.GL_ACTIVE_TEXTURE);
+            try {
+                GL11.glMatrixMode(GL11.GL_MODELVIEW);
+                GL13.glActiveTexture(GL13.GL_TEXTURE0);
+                GL11.glDisable(GL11.GL_LIGHTING);
+                GL11.glDisable(GL11.GL_FOG);
+                GL11.glEnable(GL11.GL_CULL_FACE);
+                GL11.glFrontFace(GL11.GL_CCW);
+                GL11.glCullFace(GL11.GL_BACK);
+                GL11.glEnable(GL11.GL_DEPTH_TEST);
+                GL11.glDepthMask(false);
+                GL11.glEnable(GL11.GL_BLEND);
+                GL11.glBlendFunc(GL11.GL_SRC_ALPHA, GL11.GL_ONE_MINUS_SRC_ALPHA);
+                GL11.glEnable(GL11.GL_ALPHA_TEST);
+                GL11.glAlphaFunc(GL11.GL_GREATER, 0.05F);
+
+                if (atlasTexture > 0) {
+                    GL11.glPolygonMode(GL11.GL_FRONT_AND_BACK, GL11.GL_FILL);
+                    GL11.glEnable(GL11.GL_TEXTURE_2D);
+                    GL11.glBindTexture(GL11.GL_TEXTURE_2D, atlasTexture);
+                    GL11.glTexEnvi(GL11.GL_TEXTURE_ENV, GL11.GL_TEXTURE_ENV_MODE, GL11.GL_MODULATE);
+                    renderLayer(MODEL, modelGeneration, visibleCount, 1.0F, 1.0F, 1.0F, 1.0F);
+                }
+
+                GL11.glDisable(GL11.GL_TEXTURE_2D);
+                GL11.glDisable(GL11.GL_CULL_FACE);
+                GL11.glPolygonMode(GL11.GL_FRONT_AND_BACK, GL11.GL_LINE);
+                GL11.glLineWidth(1.8F);
+                renderLayer(UNSUPPORTED, modelGeneration, visibleCount, 1.0F, 0.05F, 0.8F, 0.9F);
+                renderLayer(OCCUPIED, conflictGeneration, visibleCount,
+                    1.0F, force ? 0.55F : 0.0F, 0.0F, 0.95F);
+                renderLayer(UNKNOWN, conflictGeneration, visibleCount, 1.0F, 0.85F, 0.0F, 0.8F);
+            } finally {
+                try {
+                    GL13.glActiveTexture(activeTexture);
+                } finally {
+                    GL11.glMatrixMode(matrixMode);
+                }
+            }
+        } finally {
+            GL11.glPopAttrib();
+        }
+    }
+
+    public void dispose() {
+        for (int cell = 0; cell < lists.length; cell++) {
+            for (int layer = 0; layer < LAYERS; layer++) {
+                delete(cell, layer);
+            }
+        }
+    }
+
+    private int collectVisible(
+        BlueprintHeader header,
+        int originX,
+        int originY,
+        int originZ,
+        double renderX,
+        double renderY,
+        double renderZ) {
+        int count = 0;
+        for (int cellIndex = 0; cellIndex < lists.length; cellIndex++) {
+            double x = originX + header.getCellX(cellIndex) * CubicCell.EDGE - renderX;
+            double y = originY + header.getCellY(cellIndex) * CubicCell.EDGE - renderY;
+            double z = originZ + header.getCellZ(cellIndex) * CubicCell.EDGE - renderZ;
+            if (!frustum.intersects(
+                x - MODEL_MARGIN_XZ,
+                y - MODEL_MARGIN_DOWN,
+                z - MODEL_MARGIN_XZ,
+                x + CubicCell.EDGE + MODEL_MARGIN_XZ,
+                y + CubicCell.EDGE + MODEL_MARGIN_UP,
+                z + CubicCell.EDGE + MODEL_MARGIN_XZ)) {
+                continue;
+            }
+            visibleCells[count] = cellIndex;
+            visibleX[count] = x;
+            visibleY[count] = y;
+            visibleZ[count] = z;
+            count++;
+        }
+        return count;
+    }
+
+    private void renderLayer(int layer, long generation, int visibleCount, float red, float green, float blue, float alpha) {
+        GL11.glColor4f(red, green, blue, alpha);
+        for (int visible = 0; visible < visibleCount; visible++) {
+            int list = lists[visibleCells[visible]][layer];
+            if (list == 0 || generations[visibleCells[visible]][layer] != generation) {
+                continue;
+            }
+            GL11.glPushMatrix();
+            try {
+                GL11.glTranslated(visibleX[visible], visibleY[visible], visibleZ[visible]);
+                GL11.glCallList(list);
+            } finally {
+                GL11.glPopMatrix();
+            }
+        }
+    }
+
+    private void replace(int cellIndex, int layer, GhostMesh mesh, boolean vertexColor, long generation) {
+        requireCell(cellIndex);
+        delete(cellIndex, layer);
+        if (mesh.getVertexCount() == 0) {
+            generations[cellIndex][layer] = generation;
+            return;
+        }
+        int list = GL11.glGenLists(1);
+        if (list == 0) {
+            throw new IllegalStateException("OpenGL could not allocate a ghost display list");
+        }
+        boolean compiled = false;
+        boolean listOpen = false;
+        try {
+            GL11.glNewList(list, GL11.GL_COMPILE);
+            listOpen = true;
+            try {
+                GL11.glBegin(GL11.GL_QUADS);
+                try {
+                    for (int vertex = 0; vertex < mesh.getVertexCount(); vertex++) {
+                        if (vertexColor) {
+                            GL11.glColor4f(mesh.get(vertex, 5), mesh.get(vertex, 6), mesh.get(vertex, 7), mesh.get(vertex, 8));
+                        }
+                        GL11.glTexCoord2f(mesh.get(vertex, 3), mesh.get(vertex, 4));
+                        GL11.glVertex3f(mesh.get(vertex, 0), mesh.get(vertex, 1), mesh.get(vertex, 2));
+                    }
+                } finally {
+                    GL11.glEnd();
+                }
+            } finally {
+                if (listOpen) {
+                    GL11.glEndList();
+                    listOpen = false;
+                }
+            }
+            compiled = true;
+        } finally {
+            if (!compiled) {
+                GL11.glDeleteLists(list, 1);
+            }
+        }
+        lists[cellIndex][layer] = list;
+        generations[cellIndex][layer] = generation;
+    }
+
+    private void delete(int cellIndex, int layer) {
+        int list = lists[cellIndex][layer];
+        if (list != 0) {
+            GL11.glDeleteLists(list, 1);
+            lists[cellIndex][layer] = 0;
+        }
+        generations[cellIndex][layer] = 0L;
+    }
+
+    private void requireCell(int cellIndex) {
+        if (cellIndex < 0 || cellIndex >= lists.length) {
+            throw new IndexOutOfBoundsException("Ghost cell index: " + cellIndex);
+        }
+    }
+
+}

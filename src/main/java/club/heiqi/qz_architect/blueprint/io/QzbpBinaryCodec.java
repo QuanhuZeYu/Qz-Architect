@@ -1,0 +1,572 @@
+package club.heiqi.qz_architect.blueprint.io;
+
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.nio.ByteBuffer;
+import java.nio.CharBuffer;
+import java.nio.charset.CharacterCodingException;
+import java.nio.charset.CodingErrorAction;
+import java.nio.charset.StandardCharsets;
+import java.util.HashSet;
+import java.util.Objects;
+import java.util.Set;
+
+import club.heiqi.qz_architect.blueprint.model.Blueprint;
+import club.heiqi.qz_architect.blueprint.model.BlueprintHeader;
+import club.heiqi.qz_architect.blueprint.model.BlueprintState;
+import club.heiqi.qz_architect.blueprint.model.ContentId;
+import club.heiqi.qz_architect.blueprint.model.CubicCell;
+import club.heiqi.qz_architect.blueprint.model.PaletteIdVolume;
+import club.heiqi.qz_architect.blueprint.model.StateValue;
+import club.heiqi.qz_architect.blueprint.model.TileEntityData;
+
+/** Deterministic object and streaming codec for the current QZBP v2 wire. */
+public final class QzbpBinaryCodec {
+
+    private static final byte[] MAGIC = { 'Q', 'Z', 'B', 'P' };
+    private static final long FORMAT_VERSION_V2 = 2;
+
+    private QzbpBinaryCodec() {}
+
+    public interface CubicCellSource {
+
+        CubicCell get(long cellIndex) throws IOException;
+    }
+
+    public interface CubicCellSink {
+
+        void begin(BlueprintHeader header, long cellCount) throws IOException;
+
+        void accept(long cellIndex, CubicCell cell) throws IOException;
+
+        void complete() throws IOException;
+    }
+
+    static void writeLatest(BlueprintHeader header, CubicCellSource source, OutputStream output) throws IOException {
+        writeVersion(header, source, output);
+    }
+
+    private static void writeVersion(
+        BlueprintHeader header,
+        CubicCellSource source,
+        OutputStream output) throws IOException {
+        Objects.requireNonNull(header, "header");
+        Objects.requireNonNull(source, "source");
+        Objects.requireNonNull(output, "output");
+
+        writeHeader(output, header);
+        for (long cellIndex = 0; cellIndex < header.getCellCount(); cellIndex++) {
+            CubicCell cell = source.get(cellIndex);
+            if (cell == null) {
+                throw new BlueprintFormatException("Cell source returned null at index " + cellIndex);
+            }
+            validatePadding(header, cellIndex, cell);
+            writeCell(output, cell);
+        }
+    }
+
+    private static void writeHeader(OutputStream output, BlueprintHeader header) throws IOException {
+        output.write(MAGIC);
+        VarInts.writeVarUInt63(output, FORMAT_VERSION_V2);
+        writeString(output, header.getId().toString());
+        writeString(output, header.getName());
+        VarInts.writeVarUInt63(output, header.getSizeX());
+        VarInts.writeVarUInt63(output, header.getSizeY());
+        VarInts.writeVarUInt63(output, header.getSizeZ());
+    }
+
+    static void writeLatestHeader(BlueprintHeader header, OutputStream output) throws IOException {
+        Objects.requireNonNull(header, "header");
+        Objects.requireNonNull(output, "output");
+        writeHeader(output, header);
+    }
+
+    static void writeLatestCell(BlueprintHeader header, long cellIndex, CubicCell cell, OutputStream output)
+        throws IOException {
+        Objects.requireNonNull(header, "header");
+        Objects.requireNonNull(cell, "cell");
+        Objects.requireNonNull(output, "output");
+        if (cellIndex < 0 || cellIndex >= header.getCellCount()) {
+            throw new BlueprintFormatException("Cell index is outside the blueprint header");
+        }
+        validatePadding(header, cellIndex, cell);
+        writeCell(output, cell);
+    }
+
+    static Blueprint readLatest(InputStream input, BlueprintDecodePolicy policy) throws IOException {
+        MaterializingSink sink = new MaterializingSink();
+        readLatestTo(input, policy, sink);
+        return sink.getBlueprint();
+    }
+
+    static BlueprintHeader readLatestTo(InputStream input, BlueprintDecodePolicy policy, CubicCellSink sink)
+        throws IOException {
+        return readToVersion(input, policy, sink);
+    }
+
+    private static BlueprintHeader readToVersion(
+        InputStream input,
+        BlueprintDecodePolicy policy,
+        CubicCellSink sink) throws IOException {
+        Objects.requireNonNull(input, "input");
+        Objects.requireNonNull(policy, "policy");
+        Objects.requireNonNull(sink, "sink");
+        DecodeContext context = new DecodeContext(policy);
+
+        for (int index = 0; index < MAGIC.length; index++) {
+            int actual = readRequired(input, "QZBP magic");
+            if (actual != (MAGIC[index] & 0xFF)) {
+                throw new BlueprintFormatException("Invalid QZBP magic");
+            }
+        }
+        long version = VarInts.readVarUInt63(input);
+        if (version != FORMAT_VERSION_V2) {
+            throw new BlueprintFormatException("Unsupported QZBP format version: " + version);
+        }
+
+        ContentId id = parseContentId(readString(input, context), "blueprint ContentId");
+        String name = readString(input, context);
+        long sizeX = readPositiveDimension(input, context, "sizeX");
+        long sizeY = readPositiveDimension(input, context, "sizeY");
+        long sizeZ = readPositiveDimension(input, context, "sizeZ");
+
+        BlueprintHeader header;
+        try {
+            header = new BlueprintHeader(id, name, sizeX, sizeY, sizeZ);
+        } catch (IllegalArgumentException exception) {
+            throw new BlueprintFormatException("Invalid QZBP blueprint header", exception);
+        }
+        context.requireCellCount(header.getCellCount());
+
+        sink.begin(header, header.getCellCount());
+        for (long cellIndex = 0; cellIndex < header.getCellCount(); cellIndex++) {
+            CubicCell cell = readCell(input, context);
+            validatePadding(header, cellIndex, cell);
+            sink.accept(cellIndex, cell);
+        }
+        sink.complete();
+        return header;
+    }
+
+    private static void writeCell(OutputStream output, CubicCell cell) throws IOException {
+        VarInts.writeVarUInt63(output, cell.getPaletteCount());
+        for (int paletteId = 1; paletteId < cell.getPaletteCount(); paletteId++) {
+            writeState(output, cell.getPaletteState(paletteId));
+        }
+        for (int localIndex = 0; localIndex < CubicCell.VOLUME; localIndex++) {
+            VarInts.writeVarUInt63(output, cell.getPaletteId(localIndex));
+        }
+        VarInts.writeVarUInt63(output, cell.getTileEntityCount());
+        for (int entry = 0; entry < cell.getTileEntityCount(); entry++) {
+            TileEntityData data = cell.getTileEntityByEntry(entry);
+            VarInts.writeVarUInt63(output, cell.getTileEntityLocalIndex(entry));
+            VarInts.writeVarUInt63(output, data.size());
+            output.write(data.getPayload());
+        }
+    }
+
+    private static void writeState(OutputStream output, BlueprintState state) throws IOException {
+        if (state == null || state.isEmpty()) {
+            throw new BlueprintFormatException("Only content states may have a QZBP state body");
+        }
+        writeString(output, state.getType().toString());
+        VarInts.writeVarUInt63(output, state.getPropertyCount());
+        ContentId previous = null;
+        for (int propertyIndex = 0; propertyIndex < state.getPropertyCount(); propertyIndex++) {
+            ContentId key = state.getPropertyKey(propertyIndex);
+            if (previous != null && previous.compareTo(key) >= 0) {
+                throw new BlueprintFormatException("State properties are not in canonical key order");
+            }
+            writeString(output, key.toString());
+            writeValue(output, state.getPropertyValue(propertyIndex));
+            previous = key;
+        }
+    }
+
+    private static void writeValue(OutputStream output, StateValue value) throws IOException {
+        Objects.requireNonNull(value, "value");
+        switch (value.getKind()) {
+            case DIRECTION:
+                output.write(1);
+                output.write(value.getDirection().getCode());
+                return;
+            case AXIS:
+                output.write(2);
+                output.write(value.getAxis().getCode());
+                return;
+            case DIRECTION_SET:
+                output.write(3);
+                output.write(value.getDirectionMask());
+                return;
+            case DISCRETE_YAW:
+                output.write(4);
+                VarInts.writeVarUInt63(output, value.getDiscreteYawStepCount());
+                VarInts.writeVarUInt63(output, value.getDiscreteYawIndex());
+                return;
+            case BOOLEAN:
+                output.write(5);
+                output.write(value.getBoolean() ? 1 : 0);
+                return;
+            case INTEGER:
+                output.write(6);
+                VarInts.writeZigZag32(output, value.getInteger());
+                return;
+            case TOKEN:
+                output.write(7);
+                writeString(output, value.getToken());
+                return;
+            default:
+                throw new AssertionError(value.getKind());
+        }
+    }
+
+    private static CubicCell readCell(InputStream input, DecodeContext context) throws IOException {
+        long paletteCountValue = VarInts.readVarUInt63(input);
+        if (paletteCountValue < 1 || paletteCountValue > PaletteIdVolume.MAX_PALETTE_COUNT) {
+            throw new BlueprintFormatException("CubicCell palette count is outside 1..4097");
+        }
+        int paletteCount = (int) paletteCountValue;
+        context.consumeStates(paletteCount - 1L);
+
+        BlueprintState[] palette = new BlueprintState[paletteCount];
+        palette[0] = BlueprintState.empty();
+        Set<BlueprintState> uniqueStates = new HashSet<BlueprintState>();
+        for (int paletteId = 1; paletteId < paletteCount; paletteId++) {
+            BlueprintState state = readState(input, context);
+            if (!uniqueStates.add(state)) {
+                throw new BlueprintFormatException("CubicCell palette contains a duplicate content state");
+            }
+            palette[paletteId] = state;
+        }
+
+        PaletteIdVolume.Builder ids = new PaletteIdVolume.Builder(CubicCell.VOLUME, paletteCount);
+        int[] decodedIds = new int[CubicCell.VOLUME];
+        boolean[] referenced = new boolean[paletteCount];
+        int nextFirstReference = 1;
+        for (int localIndex = 0; localIndex < CubicCell.VOLUME; localIndex++) {
+            long idValue = VarInts.readVarUInt63(input);
+            if (idValue >= paletteCount) {
+                throw new BlueprintFormatException("Local palette ID is outside the CubicCell palette");
+            }
+            int id = (int) idValue;
+            if (id != 0 && !referenced[id]) {
+                if (id != nextFirstReference) {
+                    throw new BlueprintFormatException("Local palette IDs do not follow first-reference order");
+                }
+                referenced[id] = true;
+                nextFirstReference++;
+            }
+            ids.append(id);
+            decodedIds[localIndex] = id;
+        }
+        if (nextFirstReference != paletteCount) {
+            throw new BlueprintFormatException("CubicCell palette contains an unreferenced content state");
+        }
+
+        long countValue = VarInts.readVarUInt63(input);
+        if (countValue > CubicCell.VOLUME) {
+            throw new BlueprintFormatException("CubicCell TileEntity count exceeds its slot count");
+        }
+        int count = (int) countValue;
+        int[] tileEntityIndices = new int[count];
+        TileEntityData[] tileEntities = new TileEntityData[count];
+        int previousIndex = -1;
+        for (int entry = 0; entry < count; entry++) {
+            long localIndexValue = VarInts.readVarUInt63(input);
+            if (localIndexValue >= CubicCell.VOLUME || localIndexValue <= previousIndex) {
+                throw new BlueprintFormatException("TileEntity local indices are not strictly increasing");
+            }
+            int localIndex = (int) localIndexValue;
+            if (decodedIds[localIndex] == 0) {
+                throw new BlueprintFormatException("EmptyState cannot carry TileEntity data");
+            }
+            long payloadLength = VarInts.readVarUInt63(input);
+            if (payloadLength <= 0 || payloadLength > Integer.MAX_VALUE) {
+                throw new BlueprintFormatException("TileEntity payload length cannot fit in a Java byte array");
+            }
+            tileEntityIndices[entry] = localIndex;
+            tileEntities[entry] = new TileEntityData(readBytes(input, (int) payloadLength, "TileEntity payload"));
+            previousIndex = localIndex;
+        }
+
+        try {
+            return new CubicCell(palette, ids.freeze(), tileEntityIndices, tileEntities);
+        } catch (IllegalArgumentException exception) {
+            throw new BlueprintFormatException("Invalid canonical CubicCell", exception);
+        }
+    }
+
+    private static BlueprintState readState(InputStream input, DecodeContext context) throws IOException {
+        ContentId type = parseContentId(readString(input, context), "state ContentId");
+        long propertyCountValue = VarInts.readVarUInt63(input);
+        context.consumeProperties(propertyCountValue);
+        if (propertyCountValue > Integer.MAX_VALUE) {
+            throw new BlueprintFormatException("State property count exceeds Java array capacity");
+        }
+        int propertyCount = (int) propertyCountValue;
+        ContentId[] keys = new ContentId[propertyCount];
+        StateValue[] values = new StateValue[propertyCount];
+        ContentId previous = null;
+        for (int propertyIndex = 0; propertyIndex < propertyCount; propertyIndex++) {
+            ContentId key = parseContentId(readString(input, context), "property ContentId");
+            if (previous != null && previous.compareTo(key) >= 0) {
+                throw new BlueprintFormatException("State property keys are not strictly increasing");
+            }
+            keys[propertyIndex] = key;
+            values[propertyIndex] = readValue(input, context);
+            previous = key;
+        }
+        try {
+            return BlueprintState.content(type, keys, values);
+        } catch (IllegalArgumentException exception) {
+            throw new BlueprintFormatException("Invalid content state", exception);
+        }
+    }
+
+    private static StateValue readValue(InputStream input, DecodeContext context) throws IOException {
+        int tag = readRequired(input, "state value tag");
+        try {
+            switch (tag) {
+                case 1:
+                    return StateValue.direction(StateValue.Direction.fromCode(readRequired(input, "direction code")));
+                case 2:
+                    return StateValue.axis(StateValue.Axis.fromCode(readRequired(input, "axis code")));
+                case 3:
+                    int mask = readRequired(input, "direction mask");
+                    if ((mask & 0xC0) != 0) {
+                        throw new BlueprintFormatException("Direction set uses reserved mask bits");
+                    }
+                    return StateValue.directionSet(mask);
+                case 4:
+                    long stepCount = VarInts.readVarUInt63(input);
+                    context.requireYawSteps(stepCount);
+                    if (stepCount <= 0 || stepCount % 4 != 0) {
+                        throw new BlueprintFormatException("Discrete yaw step count is not positive and divisible by four");
+                    }
+                    long index = VarInts.readVarUInt63(input);
+                    if (index >= stepCount) {
+                        throw new BlueprintFormatException("Discrete yaw index is outside the step count");
+                    }
+                    return StateValue.discreteYaw(stepCount, index);
+                case 5:
+                    int booleanCode = readRequired(input, "boolean code");
+                    if (booleanCode != 0 && booleanCode != 1) {
+                        throw new BlueprintFormatException("Boolean code must be zero or one");
+                    }
+                    return StateValue.booleanValue(booleanCode == 1);
+                case 6:
+                    return StateValue.integer(VarInts.readZigZag32(input));
+                case 7:
+                    return StateValue.token(readString(input, context));
+                default:
+                    throw new BlueprintFormatException("Unknown state value tag: " + tag);
+            }
+        } catch (IllegalArgumentException exception) {
+            throw new BlueprintFormatException("Invalid state value payload", exception);
+        }
+    }
+
+    private static void writeString(OutputStream output, String value) throws IOException {
+        Objects.requireNonNull(value, "value");
+        ByteBuffer encoded;
+        try {
+            encoded = StandardCharsets.UTF_8
+                .newEncoder()
+                .onMalformedInput(CodingErrorAction.REPORT)
+                .onUnmappableCharacter(CodingErrorAction.REPORT)
+                .encode(CharBuffer.wrap(value));
+        } catch (CharacterCodingException exception) {
+            throw new BlueprintFormatException("String is not well-formed Unicode", exception);
+        }
+        byte[] bytes = new byte[encoded.remaining()];
+        encoded.get(bytes);
+        VarInts.writeVarUInt63(output, bytes.length);
+        output.write(bytes);
+    }
+
+    private static String readString(InputStream input, DecodeContext context) throws IOException {
+        long byteLength = VarInts.readVarUInt63(input);
+        context.consumeStringBytes(byteLength);
+        if (byteLength > Integer.MAX_VALUE) {
+            throw new BlueprintFormatException("String byte length exceeds Java array capacity");
+        }
+        byte[] bytes = new byte[(int) byteLength];
+        int offset = 0;
+        while (offset < bytes.length) {
+            int count = input.read(bytes, offset, bytes.length - offset);
+            if (count < 0) {
+                throw new BlueprintFormatException("Unexpected end of stream while reading a string");
+            }
+            if (count == 0) {
+                bytes[offset++] = (byte) readRequired(input, "string");
+            } else {
+                offset += count;
+            }
+        }
+        try {
+            return StandardCharsets.UTF_8
+                .newDecoder()
+                .onMalformedInput(CodingErrorAction.REPORT)
+                .onUnmappableCharacter(CodingErrorAction.REPORT)
+                .decode(ByteBuffer.wrap(bytes))
+                .toString();
+        } catch (CharacterCodingException exception) {
+            throw new BlueprintFormatException("String is not strict UTF-8", exception);
+        }
+    }
+
+    private static byte[] readBytes(InputStream input, int length, String field) throws IOException {
+        byte[] bytes = new byte[length];
+        int offset = 0;
+        while (offset < length) {
+            int count = input.read(bytes, offset, length - offset);
+            if (count < 0) {
+                throw new BlueprintFormatException("Unexpected end of stream while reading " + field);
+            }
+            if (count == 0) {
+                bytes[offset++] = (byte) readRequired(input, field);
+            } else {
+                offset += count;
+            }
+        }
+        return bytes;
+    }
+
+    private static ContentId parseContentId(String value, String field) throws BlueprintFormatException {
+        try {
+            return ContentId.parse(value);
+        } catch (IllegalArgumentException exception) {
+            throw new BlueprintFormatException("Invalid " + field, exception);
+        }
+    }
+
+    private static long readPositiveDimension(InputStream input, DecodeContext context, String name) throws IOException {
+        long value = VarInts.readVarUInt63(input);
+        if (value <= 0) {
+            throw new BlueprintFormatException(name + " must be positive");
+        }
+        context.requireDimension(value, name);
+        return value;
+    }
+
+    private static int readRequired(InputStream input, String field) throws IOException {
+        int value = input.read();
+        if (value < 0) {
+            throw new BlueprintFormatException("Unexpected end of stream while reading " + field);
+        }
+        return value;
+    }
+
+    private static void validatePadding(BlueprintHeader header, long cellIndex, CubicCell cell)
+        throws BlueprintFormatException {
+        int validX = validLocalSize(header.getSizeX(), header.getCellX(cellIndex));
+        int validY = validLocalSize(header.getSizeY(), header.getCellY(cellIndex));
+        int validZ = validLocalSize(header.getSizeZ(), header.getCellZ(cellIndex));
+        if (validX == CubicCell.EDGE && validY == CubicCell.EDGE && validZ == CubicCell.EDGE) {
+            return;
+        }
+        for (int y = 0; y < CubicCell.EDGE; y++) {
+            for (int z = 0; z < CubicCell.EDGE; z++) {
+                for (int x = 0; x < CubicCell.EDGE; x++) {
+                    if ((x >= validX || y >= validY || z >= validZ) && cell.getPaletteId(x, y, z) != 0) {
+                        throw new BlueprintFormatException(
+                            "CubicCell has non-empty padding outside the blueprint AABB at cell " + cellIndex);
+                    }
+                }
+            }
+        }
+    }
+
+    private static int validLocalSize(long dimension, long cellCoordinate) {
+        long cellStart = cellCoordinate * CubicCell.EDGE;
+        return (int) Math.min(CubicCell.EDGE, dimension - cellStart);
+    }
+
+    private static final class DecodeContext {
+
+        private final BlueprintDecodePolicy policy;
+        private long totalStringBytes;
+        private long totalStates;
+        private long totalProperties;
+
+        private DecodeContext(BlueprintDecodePolicy policy) {
+            this.policy = policy;
+        }
+
+        private void requireDimension(long value, String name) throws BlueprintFormatException {
+            if (value > policy.getMaxDimension()) {
+                throw new BlueprintFormatException(name + " exceeds decode policy");
+            }
+        }
+
+        private void requireCellCount(long value) throws BlueprintFormatException {
+            if (value > policy.getMaxCellCount()) {
+                throw new BlueprintFormatException("Derived cell count exceeds decode policy");
+            }
+        }
+
+        private void consumeStringBytes(long amount) throws BlueprintFormatException {
+            if (amount > policy.getMaxStringBytes()) {
+                throw new BlueprintFormatException("String byte length exceeds decode policy");
+            }
+            totalStringBytes = consume(totalStringBytes, amount, policy.getMaxTotalStringBytes(), "string bytes");
+        }
+
+        private void consumeStates(long amount) throws BlueprintFormatException {
+            totalStates = consume(totalStates, amount, policy.getMaxTotalStates(), "states");
+        }
+
+        private void consumeProperties(long amount) throws BlueprintFormatException {
+            if (amount > policy.getMaxPropertiesPerState()) {
+                throw new BlueprintFormatException("State property count exceeds decode policy");
+            }
+            totalProperties = consume(totalProperties, amount, policy.getMaxTotalProperties(), "properties");
+        }
+
+        private void requireYawSteps(long stepCount) throws BlueprintFormatException {
+            if (stepCount > policy.getMaxDiscreteYawSteps()) {
+                throw new BlueprintFormatException("Discrete yaw step count exceeds decode policy");
+            }
+        }
+
+        private static long consume(long current, long amount, long maximum, String name)
+            throws BlueprintFormatException {
+            if (current < 0 || current > maximum || amount < 0 || amount > maximum - current) {
+                throw new BlueprintFormatException("Total " + name + " exceed decode policy");
+            }
+            return current + amount;
+        }
+    }
+
+    private static final class MaterializingSink implements CubicCellSink {
+
+        private Blueprint.Builder builder;
+        private Blueprint blueprint;
+
+        @Override
+        public void begin(BlueprintHeader header, long cellCount) {
+            builder = Blueprint.builder(header);
+        }
+
+        @Override
+        public void accept(long cellIndex, CubicCell cell) {
+            if (builder == null || builder.size() != cellIndex) {
+                throw new IllegalStateException("Materializing sink received a non-canonical cell index");
+            }
+            builder.append(cell);
+        }
+
+        @Override
+        public void complete() {
+            blueprint = builder.build();
+        }
+
+        private Blueprint getBlueprint() {
+            if (blueprint == null) {
+                throw new IllegalStateException("Materializing sink did not complete");
+            }
+            return blueprint;
+        }
+    }
+}

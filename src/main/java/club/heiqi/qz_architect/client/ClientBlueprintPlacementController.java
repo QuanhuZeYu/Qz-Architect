@@ -1,0 +1,371 @@
+package club.heiqi.qz_architect.client;
+
+import java.io.IOException;
+import java.util.List;
+import java.util.Objects;
+
+import club.heiqi.qz_architect.QzArchitect;
+import club.heiqi.qz_architect.blueprint.model.Blueprint;
+import club.heiqi.qz_architect.blueprint.model.BlueprintState;
+import club.heiqi.qz_architect.blueprint.model.CubicCell;
+import club.heiqi.qz_architect.blueprint.placement.PlacementBounds;
+import club.heiqi.qz_architect.blueprint.transform.OrthogonalTransform;
+import club.heiqi.qz_architect.client.placement.BlueprintFileLoader;
+import club.heiqi.qz_architect.client.placement.ClientPlacementSession;
+import club.heiqi.qz_architect.client.placement.ClientPlacementSession.CameraAngles;
+import club.heiqi.qz_architect.client.screen.BlueprintBrowserScreen;
+import club.heiqi.qz_architect.client.screen.BlueprintPlacementScreen;
+import club.heiqi.qz_architect.integration.minecraft.LegacyBlockStateAdapter;
+import club.heiqi.qz_architect.network.BlueprintPlacementNetwork;
+import club.heiqi.qz_architect.network.BlueprintPlacementProtocol;
+import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.Status;
+import club.heiqi.uilib.ui.screen.UiScreenManager;
+import cpw.mods.fml.common.FMLCommonHandler;
+import cpw.mods.fml.common.eventhandler.SubscribeEvent;
+import cpw.mods.fml.common.gameevent.TickEvent;
+import net.minecraft.client.Minecraft;
+import net.minecraft.client.multiplayer.WorldClient;
+import net.minecraft.util.ChatComponentTranslation;
+
+/** Owns local file selection, placement preview state, camera lock and request/result wiring. */
+public final class ClientBlueprintPlacementController {
+
+    private final Minecraft minecraft;
+    private final BlueprintFileLoader fileLoader;
+    private final LegacyBlockStateAdapter stateAdapter = new LegacyBlockStateAdapter();
+
+    private WorldClient sessionWorld;
+    private ClientPlacementSession session;
+    private BlueprintPlacementScreen placementScreen;
+    private long nextRequestId = 1L;
+
+    public ClientBlueprintPlacementController(Minecraft minecraft) {
+        this.minecraft = Objects.requireNonNull(minecraft, "minecraft");
+        fileLoader = new BlueprintFileLoader(minecraft.mcDataDir.toPath());
+    }
+
+    public void register() {
+        FMLCommonHandler.instance().bus().register(this);
+    }
+
+    public void openBrowser() {
+        if (!canStartPlacement()) {
+            return;
+        }
+        try {
+            final List<BlueprintFileLoader.Entry> entries = fileLoader.list();
+            UiScreenManager.getInstance().enqueue(new Runnable() {
+
+                @Override
+                public void run() {
+                    minecraft.displayGuiScreen(new BlueprintBrowserScreen(ClientBlueprintPlacementController.this, entries));
+                }
+            });
+        } catch (IOException | RuntimeException failure) {
+            QzArchitect.LOG.error("Could not list local blueprint files", failure);
+            notifyPlayer("qz_architect.placement.files_failed");
+        }
+    }
+
+    public void selectBlueprint(BlueprintFileLoader.Entry entry) {
+        if (!canStartPlacement()) {
+            return;
+        }
+        try {
+            BlueprintFileLoader.LoadedBlueprint loaded = fileLoader.load(entry);
+            validatePlaceableStates(loaded.getBlueprint());
+            PlacementBounds initialBounds = PlacementBounds.inFrontOf(
+                minecraft.thePlayer.posX,
+                minecraft.thePlayer.posY,
+                minecraft.thePlayer.posZ,
+                minecraft.thePlayer.rotationYaw,
+                loaded.getBlueprint().getHeader());
+            sessionWorld = minecraft.theWorld;
+            session = new ClientPlacementSession(loaded, sessionWorld.provider.dimensionId, initialBounds, stateAdapter);
+            placementScreen = new BlueprintPlacementScreen(this);
+            final BlueprintPlacementScreen screen = placementScreen;
+            UiScreenManager.getInstance().enqueue(new Runnable() {
+
+                @Override
+                public void run() {
+                    minecraft.displayGuiScreen(screen);
+                }
+            });
+        } catch (IllegalArgumentException failure) {
+            QzArchitect.LOG.warn("Could not create initial placement bounds for " + entry.getPath(), failure);
+            notifyPlayer("qz_architect.placement.result.out_of_bounds");
+        } catch (IOException | RuntimeException | LinkageError failure) {
+            QzArchitect.LOG.error("Could not open blueprint for placement: " + entry.getPath(), failure);
+            notifyPlayer("qz_architect.placement.file_invalid", entry.getFileName());
+        }
+    }
+
+    public void movePlayerSpace(int right, int up, int forward) {
+        if (session == null || minecraft.thePlayer == null) {
+            return;
+        }
+        try {
+            session.movePlayerSpace(right, up, forward, minecraft.thePlayer.rotationYaw);
+            refreshScreen("qz_architect.placement.status.ready");
+        } catch (IllegalArgumentException | IllegalStateException failure) {
+            refreshScreen("qz_architect.placement.status.out_of_bounds");
+        }
+    }
+
+    public void adjustYaw(float deltaDegrees) {
+        if (session != null) {
+            session.adjustYaw(deltaDegrees);
+            refreshScreen("qz_architect.placement.status.ready");
+        }
+    }
+
+    public void adjustPitch(float deltaDegrees) {
+        if (session != null) {
+            session.adjustPitch(deltaDegrees);
+            refreshScreen("qz_architect.placement.status.ready");
+        }
+    }
+
+    public void setForce(boolean force) {
+        if (session != null) {
+            session.setForce(force);
+            refreshScreen("qz_architect.placement.status.ready");
+        }
+    }
+
+    public void applyTransform(OrthogonalTransform operation) {
+        if (session == null) {
+            return;
+        }
+        try {
+            session.applyTransform(operation);
+            refreshScreen("qz_architect.placement.status.ready");
+        } catch (IOException | IllegalArgumentException | IllegalStateException failure) {
+            QzArchitect.LOG.warn("Could not update blueprint placement transform", failure);
+            refreshScreen("qz_architect.placement.status.out_of_bounds");
+        }
+    }
+
+    public void resetTransform() {
+        if (session == null) {
+            return;
+        }
+        try {
+            session.resetTransform();
+            refreshScreen("qz_architect.placement.status.ready");
+        } catch (IOException | IllegalArgumentException | IllegalStateException failure) {
+            QzArchitect.LOG.warn("Could not reset blueprint placement transform", failure);
+            refreshScreen("qz_architect.placement.status.out_of_bounds");
+        }
+    }
+
+    public void setSkipUnplaceable(boolean enabled) {
+        if (session != null) {
+            session.setSkipUnplaceable(enabled);
+            refreshScreen("qz_architect.placement.status.ready");
+        }
+    }
+
+    public void submitPlacement() {
+        if (session == null || session.isSubmitting()) {
+            return;
+        }
+        long requestId = nextRequestId++;
+        if (requestId <= 0) {
+            nextRequestId = 2L;
+            requestId = 1L;
+        }
+        session.beginSubmit(requestId);
+        refreshScreen("qz_architect.placement.status.submitting");
+        PlacementBounds bounds = session.getBounds();
+        try {
+            BlueprintPlacementNetwork.sendRequest(new BlueprintPlacementProtocol.Request(
+                requestId,
+                session.getDimension(),
+                bounds.minX(),
+                bounds.minY(),
+                bounds.minZ(),
+                session.isForce(),
+                session.getPlacementMode(),
+                session.getTransform(),
+                session.getQzbp()));
+        } catch (RuntimeException failure) {
+            session.endSubmit();
+            QzArchitect.LOG.error("Could not send blueprint placement request", failure);
+            refreshScreen("qz_architect.placement.status.send_failed");
+        }
+    }
+
+    public void cancelPlacement() {
+        clearSession();
+        minecraft.displayGuiScreen(null);
+    }
+
+    public void onPlacementScreenClosed(BlueprintPlacementScreen screen) {
+        if (placementScreen == screen) {
+            placementScreen = null;
+            clearSession();
+        }
+    }
+
+    public void onPlacementResult(long requestId, int statusCode, long changedBlocks) {
+        Status status;
+        try {
+            status = Status.fromCode(statusCode);
+        } catch (IOException failure) {
+            QzArchitect.LOG.warn("Received unknown placement result status " + statusCode, failure);
+            return;
+        }
+        if (session == null || session.getRequestId() != requestId) {
+            QzArchitect.LOG.warn("Ignoring stale placement result {} for request {}", status, Long.valueOf(requestId));
+            return;
+        }
+        if (status == Status.ACCEPTED) {
+            refreshScreen("qz_architect.placement.status.accepted");
+            return;
+        }
+        if (status == Status.SUCCESS) {
+            notifyPlayer("qz_architect.placement.result.success", changedBlocks);
+            clearSession();
+            minecraft.displayGuiScreen(null);
+            return;
+        }
+
+        session.endSubmit();
+        String key = statusTranslationKey(status);
+        notifyPlayer(key);
+        refreshScreen(key);
+        if (status == Status.ROLLBACK_FAILED) {
+            clearSession();
+            minecraft.displayGuiScreen(null);
+        }
+    }
+
+    @SubscribeEvent
+    public void onClientTick(TickEvent.ClientTickEvent event) {
+        if (event.phase != TickEvent.Phase.END || session == null) {
+            return;
+        }
+        if (minecraft.theWorld != sessionWorld
+            || minecraft.theWorld == null
+            || minecraft.thePlayer == null
+            || minecraft.theWorld.provider == null
+            || minecraft.theWorld.provider.dimensionId != session.getDimension()) {
+            notifyPlayer("qz_architect.placement.result.world_changed");
+            clearSession();
+            if (minecraft.currentScreen instanceof BlueprintPlacementScreen) {
+                minecraft.displayGuiScreen(null);
+            }
+            return;
+        }
+        if (minecraft.currentScreen == placementScreen) {
+            CameraAngles angles = session.lookAt(
+                minecraft.thePlayer.posX,
+                minecraft.thePlayer.posY + minecraft.thePlayer.getEyeHeight(),
+                minecraft.thePlayer.posZ);
+            minecraft.thePlayer.rotationYaw = angles.getYaw();
+            minecraft.thePlayer.prevRotationYaw = angles.getYaw();
+            minecraft.thePlayer.rotationPitch = angles.getPitch();
+            minecraft.thePlayer.prevRotationPitch = angles.getPitch();
+        }
+    }
+
+    public boolean hasPreviewFor(WorldClient world) {
+        return session != null
+            && world != null
+            && world == sessionWorld
+            && world.provider != null
+            && world.provider.dimensionId == session.getDimension();
+    }
+
+    public PlacementBounds getPreviewBounds() {
+        return session == null ? null : session.getBounds();
+    }
+
+    public ClientPlacementSession getSession() {
+        return session;
+    }
+
+    private boolean canStartPlacement() {
+        if (minecraft.theWorld == null || minecraft.thePlayer == null || minecraft.theWorld.provider == null) {
+            notifyPlayer("qz_architect.placement.result.world_changed");
+            return false;
+        }
+        if (!minecraft.isSingleplayer()) {
+            notifyPlayer("qz_architect.placement.result.owner_only");
+            return false;
+        }
+        if (!minecraft.thePlayer.capabilities.isCreativeMode) {
+            notifyPlayer("qz_architect.placement.result.creative_required");
+            return false;
+        }
+        return true;
+    }
+
+    private void validatePlaceableStates(Blueprint blueprint) throws IOException {
+        for (long cellIndex = 0; cellIndex < blueprint.getCellCount(); cellIndex++) {
+            CubicCell cell = blueprint.getCell(cellIndex);
+            for (int paletteId = 1; paletteId < cell.getPaletteCount(); paletteId++) {
+                BlueprintState state = cell.getPaletteState(paletteId);
+                stateAdapter.resolve(state);
+            }
+        }
+    }
+
+    private void refreshScreen(String statusKey) {
+        if (placementScreen != null) {
+            placementScreen.refresh(statusKey);
+        }
+    }
+
+    private void clearSession() {
+        session = null;
+        sessionWorld = null;
+        placementScreen = null;
+    }
+
+    private void notifyPlayer(String translationKey, Object... arguments) {
+        try {
+            if (minecraft.thePlayer != null) {
+                minecraft.thePlayer.addChatComponentMessage(new ChatComponentTranslation(translationKey, arguments));
+            }
+        } catch (RuntimeException | LinkageError failure) {
+            QzArchitect.LOG.warn("Could not show blueprint placement feedback: " + translationKey, failure);
+        }
+    }
+
+    private static String statusTranslationKey(Status status) {
+        switch (status) {
+            case INVALID_REQUEST:
+                return "qz_architect.placement.result.invalid_request";
+            case OWNER_ONLY:
+                return "qz_architect.placement.result.owner_only";
+            case CREATIVE_REQUIRED:
+                return "qz_architect.placement.result.creative_required";
+            case WORLD_CHANGED:
+                return "qz_architect.placement.result.world_changed";
+            case BUSY:
+                return "qz_architect.placement.result.busy";
+            case BLUEPRINT_INVALID:
+                return "qz_architect.placement.result.blueprint_invalid";
+            case UNSUPPORTED_BLOCK:
+                return "qz_architect.placement.result.unsupported_block";
+            case OUT_OF_BOUNDS:
+                return "qz_architect.placement.result.out_of_bounds";
+            case CHUNK_UNLOADED:
+                return "qz_architect.placement.result.chunk_unloaded";
+            case CONFLICT:
+                return "qz_architect.placement.result.conflict";
+            case PLACEMENT_FAILED:
+                return "qz_architect.placement.result.failed";
+            case ROLLBACK_FAILED:
+                return "qz_architect.placement.result.rollback_failed";
+            case UNSUPPORTED_TRANSFORM:
+                return "qz_architect.placement.result.unsupported_transform";
+            case NOTHING_PLACEABLE:
+                return "qz_architect.placement.result.nothing_placeable";
+            default:
+                return "qz_architect.placement.result.failed";
+        }
+    }
+}

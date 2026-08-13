@@ -1,0 +1,242 @@
+package club.heiqi.qz_architect.network;
+
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.DataInputStream;
+import java.io.DataOutputStream;
+import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.charset.CharacterCodingException;
+import java.nio.charset.CodingErrorAction;
+import java.nio.charset.StandardCharsets;
+import java.util.Objects;
+
+import club.heiqi.qz_architect.blueprint.model.ContentId;
+
+/** Strict framing for one server-authoritative blueprint capture request. */
+public final class BlueprintCaptureProtocol {
+
+    private static final int MAGIC = 0x515A4352; // QZCR
+    private static final int VERSION = 1;
+
+    private BlueprintCaptureProtocol() {}
+
+    public enum Status {
+        SUCCESS,
+        INVALID_REQUEST,
+        OWNER_ONLY,
+        WORLD_CHANGED,
+        CHUNK_UNLOADED,
+        CAPTURE_FAILED,
+        NETWORK_FAILED;
+
+        public static Status fromWire(String value) throws IOException {
+            try {
+                return valueOf(value);
+            } catch (IllegalArgumentException | NullPointerException failure) {
+                throw new IOException("Unknown capture status: " + value, failure);
+            }
+        }
+    }
+
+    public static final class Request {
+
+        private final long requestId;
+        private final int dimension;
+        private final int minX;
+        private final int minY;
+        private final int minZ;
+        private final int maxX;
+        private final int maxY;
+        private final int maxZ;
+        private final String blueprintId;
+        private final String blueprintName;
+
+        public Request(
+            long requestId,
+            int dimension,
+            int minX,
+            int minY,
+            int minZ,
+            int maxX,
+            int maxY,
+            int maxZ,
+            String blueprintId,
+            String blueprintName) {
+            if (requestId <= 0) {
+                throw new IllegalArgumentException("Capture request id must be positive");
+            }
+            if (minX > maxX || minY > maxY || minZ > maxZ) {
+                throw new IllegalArgumentException("Capture bounds are reversed");
+            }
+            this.requestId = requestId;
+            this.dimension = dimension;
+            this.minX = minX;
+            this.minY = minY;
+            this.minZ = minZ;
+            this.maxX = maxX;
+            this.maxY = maxY;
+            this.maxZ = maxZ;
+            this.blueprintId = ContentId.parse(requireText(blueprintId, "blueprintId")).toString();
+            this.blueprintName = requireText(blueprintName, "blueprintName");
+        }
+
+        public long getRequestId() {
+            return requestId;
+        }
+
+        public int getDimension() {
+            return dimension;
+        }
+
+        public int getMinX() {
+            return minX;
+        }
+
+        public int getMinY() {
+            return minY;
+        }
+
+        public int getMinZ() {
+            return minZ;
+        }
+
+        public int getMaxX() {
+            return maxX;
+        }
+
+        public int getMaxY() {
+            return maxY;
+        }
+
+        public int getMaxZ() {
+            return maxZ;
+        }
+
+        public String getBlueprintId() {
+            return blueprintId;
+        }
+
+        public String getBlueprintName() {
+            return blueprintName;
+        }
+    }
+
+    public static byte[] encodeRequest(Request request) throws IOException {
+        Objects.requireNonNull(request, "request");
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        DataOutputStream output = new DataOutputStream(bytes);
+        output.writeInt(MAGIC);
+        output.writeByte(VERSION);
+        output.writeLong(request.getRequestId());
+        output.writeInt(request.getDimension());
+        output.writeInt(request.getMinX());
+        output.writeInt(request.getMinY());
+        output.writeInt(request.getMinZ());
+        output.writeInt(request.getMaxX());
+        output.writeInt(request.getMaxY());
+        output.writeInt(request.getMaxZ());
+        writeString(output, request.getBlueprintId());
+        writeString(output, request.getBlueprintName());
+        output.flush();
+        return bytes.toByteArray();
+    }
+
+    public static Request decodeRequest(byte[] frame) throws IOException {
+        Objects.requireNonNull(frame, "frame");
+        DataInputStream input = new DataInputStream(new ByteArrayInputStream(frame));
+        if (input.readInt() != MAGIC) {
+            throw new IOException("Invalid capture request magic");
+        }
+        int version = input.readUnsignedByte();
+        if (version != VERSION) {
+            throw new IOException("Unsupported capture request version: " + version);
+        }
+        long requestId = input.readLong();
+        int dimension = input.readInt();
+        int minX = input.readInt();
+        int minY = input.readInt();
+        int minZ = input.readInt();
+        int maxX = input.readInt();
+        int maxY = input.readInt();
+        int maxZ = input.readInt();
+        String blueprintId = readString(input);
+        String blueprintName = readString(input);
+        if (input.read() != -1) {
+            throw new IOException("Capture request has trailing bytes");
+        }
+        try {
+            return new Request(
+                requestId,
+                dimension,
+                minX,
+                minY,
+                minZ,
+                maxX,
+                maxY,
+                maxZ,
+                blueprintId,
+                blueprintName);
+        } catch (IllegalArgumentException failure) {
+            throw new IOException("Invalid capture request", failure);
+        }
+    }
+
+    private static void writeString(DataOutputStream output, String value) throws IOException {
+        byte[] bytes = strictUtf8(value);
+        output.writeInt(bytes.length);
+        output.write(bytes);
+    }
+
+    private static String readString(DataInputStream input) throws IOException {
+        int length = input.readInt();
+        if (length <= 0 || length > input.available()) {
+            throw new IOException("Capture request string length is invalid");
+        }
+        byte[] bytes = new byte[length];
+        input.readFully(bytes);
+        try {
+            return StandardCharsets.UTF_8
+                .newDecoder()
+                .onMalformedInput(CodingErrorAction.REPORT)
+                .onUnmappableCharacter(CodingErrorAction.REPORT)
+                .decode(ByteBuffer.wrap(bytes))
+                .toString();
+        } catch (CharacterCodingException failure) {
+            throw new IOException("Capture request string is not strict UTF-8");
+        }
+    }
+
+    private static String requireText(String value, String label) {
+        Objects.requireNonNull(value, label);
+        if (value.isEmpty()) {
+            throw new IllegalArgumentException(label + " must not be empty");
+        }
+        for (int index = 0; index < value.length(); index++) {
+            char character = value.charAt(index);
+            if (Character.isHighSurrogate(character)) {
+                if (++index >= value.length() || !Character.isLowSurrogate(value.charAt(index))) {
+                    throw new IllegalArgumentException(label + " is not well-formed Unicode");
+                }
+            } else if (Character.isLowSurrogate(character)) {
+                throw new IllegalArgumentException(label + " is not well-formed Unicode");
+            }
+        }
+        return value;
+    }
+
+    private static byte[] strictUtf8(String value) throws IOException {
+        try {
+            ByteBuffer encoded = StandardCharsets.UTF_8
+                .newEncoder()
+                .onMalformedInput(CodingErrorAction.REPORT)
+                .onUnmappableCharacter(CodingErrorAction.REPORT)
+                .encode(java.nio.CharBuffer.wrap(value));
+            byte[] bytes = new byte[encoded.remaining()];
+            encoded.get(bytes);
+            return bytes;
+        } catch (CharacterCodingException failure) {
+            throw new IOException("Capture request string is not well-formed Unicode", failure);
+        }
+    }
+}

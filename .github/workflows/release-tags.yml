@@ -1,0 +1,13 @@
+name: Release (not configured)
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  release-not-configured:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Report release status
+        run: echo "Release automation is disabled until repository ownership and release channels are confirmed."

@@ -1,0 +1,261 @@
+package club.heiqi.qz_architect.client.placement;
+
+import static org.junit.Assert.assertArrayEquals;
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertThrows;
+import static org.junit.Assert.assertTrue;
+
+import java.io.OutputStream;
+import java.io.RandomAccessFile;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
+import java.util.List;
+
+import org.junit.Rule;
+import org.junit.Test;
+import org.junit.rules.TemporaryFolder;
+
+import club.heiqi.qz_architect.blueprint.io.QzbpCodec;
+import club.heiqi.qz_architect.blueprint.model.Blueprint;
+import club.heiqi.qz_architect.blueprint.model.BlueprintHeader;
+import club.heiqi.qz_architect.blueprint.model.BlueprintState;
+import club.heiqi.qz_architect.blueprint.model.ContentId;
+import club.heiqi.qz_architect.blueprint.model.CubicCell;
+import club.heiqi.qz_architect.blueprint.model.PaletteIdVolume;
+import club.heiqi.qz_architect.blueprint.placement.PlacementBounds;
+import club.heiqi.qz_architect.blueprint.placement.PlacementMode;
+import club.heiqi.qz_architect.blueprint.transform.OrthogonalTransform;
+import club.heiqi.qz_architect.client.placement.BlueprintFileLoader.Entry;
+import club.heiqi.qz_architect.client.placement.BlueprintFileLoader.LoadedBlueprint;
+
+public class ClientPlacementFilesAndSessionTest {
+
+    @Rule
+    public final TemporaryFolder temporaryFolder = new TemporaryFolder();
+
+    @Test
+    public void loaderListsOnlySortedDirectRegularQzbpFiles() throws Exception {
+        Path game = temporaryFolder.newFolder("list-game").toPath();
+        Blueprint blueprint = emptyBlueprint("list", 1, 1, 1);
+        Path directory = blueprintDirectory(game);
+        writeBlueprint(game, "zeta.qzbp", blueprint);
+        writeBlueprint(game, "Alpha.qzbp", blueprint);
+        Files.write(directory.resolve("ignored.txt"), new byte[] { 1 });
+        Files.createDirectory(directory.resolve("directory.qzbp"));
+        Path nested = Files.createDirectory(directory.resolve("nested"));
+        writeBlueprintAt(nested.resolve("nested.qzbp"), blueprint);
+
+        BlueprintFileLoader loader = new BlueprintFileLoader(game);
+        List<Entry> entries = loader.list();
+
+        assertEquals(directory.toAbsolutePath().normalize(), loader.getDirectory());
+        assertEquals(2, entries.size());
+        assertEquals("Alpha.qzbp", entries.get(0).getFileName());
+        assertEquals("zeta.qzbp", entries.get(1).getFileName());
+        assertEquals(Files.size(entries.get(0).getPath()), entries.get(0).getByteLength());
+        assertThrows(UnsupportedOperationException.class, () -> entries.clear());
+    }
+
+    @Test
+    public void loaderStrictlyDecodesAndDefendsReturnedBytes() throws Exception {
+        Path game = temporaryFolder.newFolder("load-game").toPath();
+        Blueprint blueprint = emptyBlueprint("valid", 2, 2, 2);
+        Path path = writeBlueprint(game, "valid.qzbp", blueprint);
+        BlueprintFileLoader loader = new BlueprintFileLoader(game);
+        LoadedBlueprint loaded = loader.load(loader.list().get(0));
+
+        assertEquals(path.toAbsolutePath().normalize(), loaded.getPath());
+        assertEquals("valid.qzbp", loaded.getFileName());
+        assertEquals(blueprint, loaded.getBlueprint());
+        byte[] first = loaded.getQzbp();
+        byte[] expected = first.clone();
+        first[0] ^= 1;
+        assertArrayEquals(expected, loaded.getQzbp());
+
+        Files.write(path, new byte[] { 0 }, StandardOpenOption.APPEND);
+        assertThrows(java.io.IOException.class, () -> loader.load(loader.list().get(0)));
+    }
+
+    @Test
+    public void loaderRejectsEmptyAndOversizedFilesBeforeDecode() throws Exception {
+        Path emptyGame = temporaryFolder.newFolder("empty-game").toPath();
+        Path emptyDirectory = blueprintDirectory(emptyGame);
+        Files.createDirectories(emptyDirectory);
+        Files.write(emptyDirectory.resolve("empty.qzbp"), new byte[0]);
+        BlueprintFileLoader emptyLoader = new BlueprintFileLoader(emptyGame);
+        assertThrows(java.io.IOException.class, () -> emptyLoader.load(emptyLoader.list().get(0)));
+
+        Path largeGame = temporaryFolder.newFolder("large-game").toPath();
+        Path largeDirectory = blueprintDirectory(largeGame);
+        Files.createDirectories(largeDirectory);
+        Path large = largeDirectory.resolve("large.qzbp");
+        try (RandomAccessFile file = new RandomAccessFile(large.toFile(), "rw")) {
+            file.setLength((long) Integer.MAX_VALUE + 1L);
+        }
+        BlueprintFileLoader largeLoader = new BlueprintFileLoader(largeGame);
+        assertThrows(java.io.IOException.class, () -> largeLoader.load(largeLoader.list().get(0)));
+    }
+
+    @Test
+    public void sessionKeepsTransientPlacementStateAndLocksDuringSubmit() throws Exception {
+        Path game = temporaryFolder.newFolder("session-game").toPath();
+        writeBlueprint(game, "session.qzbp", emptyBlueprint("session", 2, 2, 2));
+        LoadedBlueprint loaded = new BlueprintFileLoader(game).load(new BlueprintFileLoader(game).list().get(0));
+        ClientPlacementSession session = new ClientPlacementSession(
+            loaded,
+            7,
+            PlacementBounds.at(10, 20, 30, 2, 2, 2));
+
+        assertEquals(7, session.getDimension());
+        assertEquals("session.qzbp", session.getFileName());
+        assertFalse(session.isForce());
+        ClientPlacementSession.CameraAngles initial = session.lookAt(11.0D, 21.0D, 29.0D);
+        assertEquals(0.0F, initial.getYaw(), 0.0F);
+        assertEquals(0.0F, initial.getPitch(), 0.0F);
+
+        session.movePlayerSpace(1, 0, 0, 0.0F);
+        session.movePlayerSpace(0, -1, 0, 0.0F);
+        session.movePlayerSpace(0, 0, 1, 0.0F);
+        assertEquals(9, session.getBounds().minX());
+        assertEquals(19, session.getBounds().minY());
+        assertEquals(31, session.getBounds().minZ());
+        session.adjustYaw(365.0F);
+        session.adjustPitch(100.0F);
+        assertEquals(5.0F, session.getYawOffset(), 0.0F);
+        assertEquals(85.0F, session.getPitchOffset(), 0.0F);
+        session.setForce(true);
+        assertTrue(session.isForce());
+
+        session.beginSubmit(42L);
+        assertTrue(session.isSubmitting());
+        assertEquals(42L, session.getRequestId());
+        assertThrows(IllegalStateException.class, () -> session.movePlayerSpace(1, 0, 0, 0.0F));
+        assertThrows(IllegalStateException.class, () -> session.adjustYaw(5.0F));
+        assertThrows(IllegalStateException.class, () -> session.setForce(false));
+        assertThrows(IllegalStateException.class, () -> session.beginSubmit(43L));
+        session.endSubmit();
+        assertFalse(session.isSubmitting());
+        session.setForce(false);
+        assertFalse(session.isForce());
+    }
+
+    @Test
+    public void playerSpaceMovementUsesNearestHorizontalFacing() throws Exception {
+        Path game = temporaryFolder.newFolder("player-space-game").toPath();
+        writeBlueprint(game, "player-space.qzbp", emptyBlueprint("player-space", 2, 2, 2));
+        BlueprintFileLoader loader = new BlueprintFileLoader(game);
+        LoadedBlueprint loaded = loader.load(loader.list().get(0));
+
+        assertPlayerMove(loaded, 0.0F, 0, 0, 1, 10, 20, 31);
+        assertPlayerMove(loaded, 90.0F, 0, 0, 1, 9, 20, 30);
+        assertPlayerMove(loaded, 180.0F, 0, 0, 1, 10, 20, 29);
+        assertPlayerMove(loaded, -90.0F, 0, 0, 1, 11, 20, 30);
+        assertPlayerMove(loaded, 0.0F, 1, 0, 0, 9, 20, 30);
+        assertPlayerMove(loaded, 90.0F, 1, 0, 0, 10, 20, 29);
+        assertPlayerMove(loaded, 180.0F, 1, 0, 0, 11, 20, 30);
+        assertPlayerMove(loaded, -90.0F, 1, 0, 0, 10, 20, 31);
+        assertPlayerMove(loaded, 1350.0F, 0, 1, 0, 10, 21, 30);
+
+        ClientPlacementSession session = new ClientPlacementSession(
+            loaded,
+            0,
+            PlacementBounds.at(10, 20, 30, 2, 2, 2));
+        assertThrows(IllegalArgumentException.class, () -> session.movePlayerSpace(1, 0, 1, 0.0F));
+        assertThrows(IllegalArgumentException.class, () -> session.movePlayerSpace(1, 0, 0, Float.NaN));
+    }
+
+    @Test
+    public void sessionRequiresBoundsMatchingDecodedBlueprintDimensions() throws Exception {
+        Path game = temporaryFolder.newFolder("bounds-game").toPath();
+        writeBlueprint(game, "bounds.qzbp", emptyBlueprint("bounds", 2, 2, 2));
+        BlueprintFileLoader loader = new BlueprintFileLoader(game);
+        LoadedBlueprint loaded = loader.load(loader.list().get(0));
+
+        assertThrows(IllegalArgumentException.class, () -> new ClientPlacementSession(
+            loaded,
+            0,
+            PlacementBounds.at(0, 0, 0, 1, 2, 2)));
+    }
+
+    @Test
+    public void sessionComposesTransformsResizesBoundsAndKeepsModeTransient() throws Exception {
+        Path game = temporaryFolder.newFolder("transform-game").toPath();
+        writeBlueprint(game, "transform.qzbp", emptyBlueprint("transform", 2, 3, 4));
+        BlueprintFileLoader loader = new BlueprintFileLoader(game);
+        LoadedBlueprint loaded = loader.load(loader.list().get(0));
+        ClientPlacementSession session = new ClientPlacementSession(
+            loaded,
+            0,
+            PlacementBounds.at(10, 20, 30, 2, 3, 4));
+
+        session.applyTransform(OrthogonalTransform.quarterTurnY());
+        assertEquals(OrthogonalTransform.quarterTurnY(), session.getTransform());
+        assertEquals(4L, session.getBounds().sizeX());
+        assertEquals(3L, session.getBounds().sizeY());
+        assertEquals(2L, session.getBounds().sizeZ());
+        assertEquals(10, session.getBounds().minX());
+        assertEquals(20, session.getBounds().minY());
+        assertEquals(30, session.getBounds().minZ());
+
+        session.setSkipUnplaceable(true);
+        assertEquals(PlacementMode.SKIP_UNPLACEABLE, session.getPlacementMode());
+        session.resetTransform();
+        assertTrue(session.getTransform().isIdentity());
+        assertEquals(2L, session.getBounds().sizeX());
+        assertEquals(3L, session.getBounds().sizeY());
+        assertEquals(4L, session.getBounds().sizeZ());
+        assertArrayEquals(loaded.getQzbp(), session.getQzbp());
+    }
+
+    private static Path writeBlueprint(Path game, String fileName, Blueprint blueprint) throws Exception {
+        Path directory = blueprintDirectory(game);
+        Files.createDirectories(directory);
+        Path path = directory.resolve(fileName);
+        writeBlueprintAt(path, blueprint);
+        return path;
+    }
+
+    private static void writeBlueprintAt(Path path, Blueprint blueprint) throws Exception {
+        try (OutputStream output = Files.newOutputStream(path)) {
+            QzbpCodec.write(blueprint, output);
+        }
+    }
+
+    private static void assertPlayerMove(
+        LoadedBlueprint loaded,
+        float yaw,
+        int right,
+        int up,
+        int forward,
+        int expectedX,
+        int expectedY,
+        int expectedZ) {
+        ClientPlacementSession session = new ClientPlacementSession(
+            loaded,
+            0,
+            PlacementBounds.at(10, 20, 30, 2, 2, 2));
+        session.movePlayerSpace(right, up, forward, yaw);
+        assertEquals(expectedX, session.getBounds().minX());
+        assertEquals(expectedY, session.getBounds().minY());
+        assertEquals(expectedZ, session.getBounds().minZ());
+    }
+
+    private static Path blueprintDirectory(Path game) {
+        return game.resolve("qz_architect").resolve("blueprints");
+    }
+
+    private static Blueprint emptyBlueprint(String path, long sizeX, long sizeY, long sizeZ) {
+        BlueprintHeader header = new BlueprintHeader(ContentId.parse("test:" + path), "Test", sizeX, sizeY, sizeZ);
+        return Blueprint.builder(header).append(emptyCell()).build();
+    }
+
+    private static CubicCell emptyCell() {
+        PaletteIdVolume.Builder ids = new PaletteIdVolume.Builder(CubicCell.VOLUME, 1);
+        for (int index = 0; index < CubicCell.VOLUME; index++) {
+            ids.append(0);
+        }
+        return new CubicCell(new BlueprintState[] { BlueprintState.empty() }, ids.freeze());
+    }
+}
