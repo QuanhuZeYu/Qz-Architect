@@ -109,9 +109,14 @@ public class QzbpDecodeHardeningTest {
     }
 
     private static Blueprint blueprint(long sizeX, long sizeY, long sizeZ, String id, String name, TileEntityData data) {
-        return Blueprint.builder(new BlueprintHeader(ContentId.parse(id), name, sizeX, sizeY, sizeZ))
-            .append(cell(data))
-            .build();
+        BlueprintHeader header = new BlueprintHeader(ContentId.parse(id), name, sizeX, sizeY, sizeZ);
+        Blueprint.Builder builder = Blueprint.builder(header);
+        // 尺寸是世界方块数，派生 cell 数按 CubicCell.EDGE=16 向上取整；Builder 要求每个派生 cell 都已就位，
+        // 因此超限尺寸（sizeX=513 -> 33 个 cell）也要先构造出完整的合法蓝图，才能验证解码侧策略门。
+        for (long cellIndex = 0; cellIndex < header.getCellCount(); cellIndex++) {
+            builder.append(cell(data));
+        }
+        return builder.build();
     }
 
     private static CubicCell cell(TileEntityData data) {

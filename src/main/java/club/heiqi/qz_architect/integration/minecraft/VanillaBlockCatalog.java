@@ -9,7 +9,12 @@ import java.util.Set;
 import net.minecraft.block.Block;
 import net.minecraft.init.Blocks;
 
-/** Exact vanilla block classification used by the legacy metadata adapter. */
+/**
+ * Exact vanilla block classification used by the legacy metadata adapter.
+ *
+ * <p>目录由 {@code Blocks} 的已注册方块身份构成；注册表未初始化时目录只含 null 身份，因此分类结论
+ * 只能在实机或带注册表的构建里验证，纯 JVM 只覆盖“非注册表方块按 MOD_PASSTHROUGH 透传”。
+ */
 final class VanillaBlockCatalog {
 
     private static final Set<Block> VANILLA_BLOCKS = collectVanillaBlocks();

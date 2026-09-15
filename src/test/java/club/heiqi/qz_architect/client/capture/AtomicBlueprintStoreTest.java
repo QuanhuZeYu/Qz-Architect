@@ -137,8 +137,10 @@ public class AtomicBlueprintStoreTest {
     public void renamePreservesEveryCellAcrossReencoding() throws Exception {
         File gameDirectory = temporaryFolder.newFolder("rename-cells-game");
         AtomicBlueprintStore store = new AtomicBlueprintStore(gameDirectory);
+        // 尺寸是世界方块数，派生 cell 数按 CubicCell.EDGE=16 向上取整：sizeX=17 -> (17-1)/16+1 = 2 个 cell。
+        // 只有 sizeX >= 17 才走得到“多个 cell 重编码不丢 cell”的路径（sizeX=2 仍是 1 个 cell）。
         BlueprintHeader header = new BlueprintHeader(
-            ContentId.parse("qz_architect:capture/cells"), "Capture", 2, 1, 1);
+            ContentId.parse("qz_architect:capture/cells"), "Capture", 17, 1, 1);
         Path saved = store.save(header, index -> emptyCell(), "capture-rename-cells");
 
         store.rename(saved, "改名后的蓝图");

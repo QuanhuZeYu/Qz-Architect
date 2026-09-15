@@ -56,6 +56,8 @@ public final class BlueprintNameRules {
      *
      * @param rawName 原始输入（允许含首尾空白）
      * @return 规范化后的名字（首尾空白已去除）
+     * @throws NullPointerException     rawName 为 null；与 {@link #sanitize}、{@link #defaultName} 的入参契约一致
+     *                                  （纯判定入口 {@link #isValid} 对 null 返回 false，不参与“入参非空”契约）
      * @throws IllegalArgumentException 名字为空、纯空白、含控制字符、非合法 UTF-8 或超长
      */
     public static String validate(String rawName) {

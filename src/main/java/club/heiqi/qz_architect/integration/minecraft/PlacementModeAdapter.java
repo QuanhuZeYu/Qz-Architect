@@ -37,6 +37,9 @@ public interface PlacementModeAdapter {
      * FINALIZE 逐位置调用：该模式是否把 {@code tileEntityData} 的蓝图 TileEntity NBT
      * 克隆进世界中 {@code block} 处。返回 false 则保持该位置当前的 TileEntity 不变
      *（APPLY 之后刚创建的空容器）。
+     *
+     * <p>按模式的容器 NBT 门控当前无自动化证据：容器判定依赖已注册的原版方块，纯 JUnit JVM
+     * 无法初始化注册表；改动后需实机验证（见 {@link VanillaContainerBlocks}）。
      */
     boolean restoreTileEntityData(Block block, TileEntityData tileEntityData);
 

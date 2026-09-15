@@ -42,7 +42,8 @@ public class BlueprintNameRulesTest {
         assertThrows(IllegalArgumentException.class, () -> BlueprintNameRules.validate(""));
         assertThrows(IllegalArgumentException.class, () -> BlueprintNameRules.validate("   "));
         assertThrows(IllegalArgumentException.class, () -> BlueprintNameRules.validate("\t\r\n "));
-        assertThrows(IllegalArgumentException.class, () -> BlueprintNameRules.validate(null));
+        // null 入参按 sanitize/defaultName 同一契约抛 NullPointerException；纯判定入口 isValid(null) 返回 false。
+        assertThrows(NullPointerException.class, () -> BlueprintNameRules.validate(null));
         assertFalse(BlueprintNameRules.isValid(""));
         assertFalse(BlueprintNameRules.isValid("   "));
         assertFalse(BlueprintNameRules.isValid(null));
@@ -82,9 +83,11 @@ public class BlueprintNameRulesTest {
 
     @Test
     public void mixedWidthNamesCountBytesNotCharacters() {
-        // "中" ×20 = 60 字节 + "ab" = 62 字节（通过）；再加 "cd" = 66 字节（拒绝）。
+        // "中" ×20 = 60 字节：+ "ab" = 62（通过），+ "abcd" = 64（恰好等于上限，通过），
+        // + "abcde" = 65（越界，拒绝）。边界按 UTF-8 字节数而非字符数判定。
         assertTrue(BlueprintNameRules.isValid(repeat("中", 20) + "ab"));
-        assertFalse(BlueprintNameRules.isValid(repeat("中", 20) + "abcd"));
+        assertTrue(BlueprintNameRules.isValid(repeat("中", 20) + "abcd"));
+        assertFalse(BlueprintNameRules.isValid(repeat("中", 20) + "abcde"));
     }
 
     @Test

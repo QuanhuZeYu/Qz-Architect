@@ -10,24 +10,31 @@ import java.util.Map;
 
 import org.junit.Test;
 
-import net.minecraft.init.Blocks;
 import net.minecraft.item.Item;
 import net.minecraft.item.ItemStack;
 import net.minecraft.nbt.NBTTagCompound;
 
+/**
+ * {@link RequiredItemStack} 的匹配与身份键语义。
+ *
+ * <p>被测逻辑只使用 Item 身份、损害值与 NBT，不读原版注册表；纯 JUnit JVM 无法初始化原版
+ * 注册表（FML {@code GameData} 的注册路径要求 LaunchClassLoader），因此这里用两个自建 Item
+ * 实例承担“同物品 / 异物品”区分，而不是 {@code Blocks.stone} 之类的已注册方块物品。
+ */
 public class RequiredItemStackTest {
 
-    private static final Item STONE = Item.getItemFromBlock(Blocks.stone);
+    private static final Item ITEM = new Item().setUnlocalizedName("test:requirement");
+    private static final Item OTHER_ITEM = new Item().setUnlocalizedName("test:other");
 
     @Test
     public void matchesRequiresSameItemAndDamageAndIgnoresNbtWhenAbsent() {
-        RequiredItemStack plain = RequiredItemStack.of(STONE, 0, null);
+        RequiredItemStack plain = RequiredItemStack.of(ITEM, 0, null);
 
-        assertTrue(plain.matches(new ItemStack(STONE, 1, 0)));
-        assertFalse(plain.matches(new ItemStack(STONE, 1, 1)));
-        assertFalse(plain.matches(new ItemStack(Item.getItemFromBlock(Blocks.dirt), 1, 0)));
+        assertTrue(plain.matches(new ItemStack(ITEM, 1, 0)));
+        assertFalse(plain.matches(new ItemStack(ITEM, 1, 1)));
+        assertFalse(plain.matches(new ItemStack(OTHER_ITEM, 1, 0)));
         assertFalse(plain.matches(null));
-        ItemStack withNbt = new ItemStack(STONE, 1, 0);
+        ItemStack withNbt = new ItemStack(ITEM, 1, 0);
         withNbt.setTagInfo("SomeTag", new NBTTagCompound());
         assertTrue("requirement without NBT must ignore stack NBT", plain.matches(withNbt));
     }
@@ -36,16 +43,16 @@ public class RequiredItemStackTest {
     public void matchesWithNbtComparesTheBlockEntityTagCompound() {
         NBTTagCompound required = new NBTTagCompound();
         required.setString("id", "Chest");
-        RequiredItemStack chest = RequiredItemStack.of(STONE, 0, required);
+        RequiredItemStack chest = RequiredItemStack.of(ITEM, 0, required);
 
-        ItemStack plainStack = new ItemStack(STONE, 1, 0);
+        ItemStack plainStack = new ItemStack(ITEM, 1, 0);
         assertFalse(chest.matches(plainStack));
 
-        ItemStack matching = new ItemStack(STONE, 1, 0);
+        ItemStack matching = new ItemStack(ITEM, 1, 0);
         matching.setTagInfo(RequiredItemStack.BLOCK_ENTITY_TAG, required.copy());
         assertTrue(chest.matches(matching));
 
-        ItemStack different = new ItemStack(STONE, 1, 0);
+        ItemStack different = new ItemStack(ITEM, 1, 0);
         NBTTagCompound other = new NBTTagCompound();
         other.setString("id", "Furnace");
         different.setTagInfo(RequiredItemStack.BLOCK_ENTITY_TAG, other);
@@ -56,10 +63,10 @@ public class RequiredItemStackTest {
     public void identityKeyAggregatesEquivalentRequirements() {
         NBTTagCompound nbt = new NBTTagCompound();
         nbt.setString("id", "Chest");
-        RequiredItemStack first = RequiredItemStack.of(STONE, 0, nbt);
-        RequiredItemStack same = RequiredItemStack.of(STONE, 0, (NBTTagCompound) nbt.copy());
-        RequiredItemStack otherDamage = RequiredItemStack.of(STONE, 1, nbt);
-        RequiredItemStack noNbt = RequiredItemStack.of(STONE, 0, null);
+        RequiredItemStack first = RequiredItemStack.of(ITEM, 0, nbt);
+        RequiredItemStack same = RequiredItemStack.of(ITEM, 0, (NBTTagCompound) nbt.copy());
+        RequiredItemStack otherDamage = RequiredItemStack.of(ITEM, 1, nbt);
+        RequiredItemStack noNbt = RequiredItemStack.of(ITEM, 0, null);
 
         assertEquals(first.identityKey(), same.identityKey());
         assertEquals(first.identityKey().hashCode(), same.identityKey().hashCode());
@@ -80,7 +87,7 @@ public class RequiredItemStackTest {
     public void tileEntityNbtIsDefensivelyCopied() {
         NBTTagCompound nbt = new NBTTagCompound();
         nbt.setString("id", "Chest");
-        RequiredItemStack required = RequiredItemStack.of(STONE, 0, nbt);
+        RequiredItemStack required = RequiredItemStack.of(ITEM, 0, nbt);
         nbt.setString("id", "Tampered");
 
         assertEquals("Chest", required.getTileEntityNbt().getString("id"));

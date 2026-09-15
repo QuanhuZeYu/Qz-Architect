@@ -17,7 +17,14 @@ import net.minecraft.nbt.NBTTagCompound;
 import net.minecraft.tileentity.TileEntity;
 import net.minecraft.world.World;
 
-/** Reads the registry identity and raw metadata of a block without client-only types. */
+/**
+ * Reads the registry identity and raw metadata of a block without client-only types.
+ *
+ * <p>语义变换、复合配对与 resolve 往返都依赖已注册的原版方块：纯 JUnit JVM 里
+ * {@code Block.blockRegistry} 可访问但为空（方块注册要经 FML {@code GameData}，测试 JVM 没有
+ * LaunchClassLoader；未注册时 resolve 会如实抛 {@code IOException}）。这些行为当前无自动化证据，
+ * 需实机或带注册表的构建验证；纯 JVM 只覆盖非注册表方块的目录分类。
+ */
 public final class LegacyBlockStateAdapter {
 
     private static final String LOWER = "lower";

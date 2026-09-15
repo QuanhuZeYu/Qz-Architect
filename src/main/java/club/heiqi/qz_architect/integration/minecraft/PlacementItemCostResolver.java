@@ -37,6 +37,10 @@ import net.minecraft.nbt.NBTTagCompound;
  * <p>容器方块（{@link VanillaContainerBlocks}）在解析时不携带 TileEntity NBT：生存模式需求
  * 是普通的空容器物品（仅物品 + 损害值），因此蓝图物品栏内容永不进入需求堆匹配，
  * 也不可能通过反复放置被复制（见设计文档的容器 NBT 策略）。
+ *
+ * <p>整张映射表（草方块→泥土、台阶/原木/门/床/红石重映射、容器 NBT 剥离、隐藏 ItemBlock 计费……）
+ * 依赖已初始化的原版方块与物品注册表，当前无自动化证据（纯 JUnit JVM 无法初始化注册表）；
+ * 改动后需实机或带注册表的构建验证。纯 JVM 只覆盖“无物品形态即免费”这一条不依赖注册表的分支。
  */
 public final class PlacementItemCostResolver {
 
