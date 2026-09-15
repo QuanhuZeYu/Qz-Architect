@@ -12,17 +12,17 @@ import club.heiqi.config.runtime.ConfigManager;
 import club.heiqi.config.runtime.DraftBuffer;
 import club.heiqi.config.runtime.SaveOutcome;
 import club.heiqi.config.runtime.ValidationResult;
-import club.heiqi.config.schema.FieldConstraints;
 import club.heiqi.config.schema.FieldSpec;
 import club.heiqi.config.schema.FieldType;
 
 /**
  * 服务端指令对 YAML 权威的受限事务修改入口。
  *
- * <p>白名单 = {@link QzArchitectConfigSchema#paths()} 的 12 个 {@code server.*} 键，且只接受 NUMBER：
- * 未知键、非 NUMBER、非整数、越界都有明确回执，不静默失败。写入走 UILib 的
- * {@code openDraft → setDraft → save} 事务；事务成功后调 {@link ServerPlacementConfig#reload()}
- * 刷新运行态 static 快照，新值立即生效。</p>
+ * <p>白名单 = {@link QzArchitectConfigSchema#paths()} 的 12 个 {@code server.*} 键，且只接受 STRING：
+ * YAML 里这 12 个键是带引号的十进制整数字面量，指令侧同样只收十进制整数
+ * （非整数、超出 {@link QzArchitectConfigSchema#rangeOfPath(String)} 的整数域都有明确中文回执，
+ * 不静默失败）。写入走 UILib 的 {@code openDraft → setDraft → save} 事务；事务成功后调
+ * {@link ServerPlacementConfig#reload()} 刷新运行态 static 快照，新值立即生效。</p>
  */
 public final class ServerConfigMutationService {
 
@@ -86,14 +86,14 @@ public final class ServerConfigMutationService {
         return Result.success(Collections.singletonList(formatValue(path, manager.authority().get(path))));
     }
 
-    /** 严格按 schema FieldType / range 解析，并经 UILib draft/save 事务提交；成功后立即刷新运行态快照。 */
+    /** 严格按 schema STRING 类型 + {@link QzArchitectConfigSchema.Range} 解析，并经 UILib draft/save 事务提交；成功后立即刷新运行态快照。 */
     public Result set(String path, String rawValue) {
         String error = validatePath(path);
         if (error != null) {
             return Result.failure(error);
         }
         FieldSpec field = manager.schema().field(path);
-        ParseResult parsed = parseNumber(field, rawValue);
+        ParseResult parsed = parseInteger(field, rawValue);
         if (!parsed.success) {
             return Result.failure(parsed.error);
         }
@@ -108,7 +108,7 @@ public final class ServerConfigMutationService {
         Object current = manager.authority().get(path);
         applyToRuntime();
         return Result.success(Arrays.asList(
-                path + "：" + formatNumber(previous) + " → " + formatNumber(current),
+                path + "：" + display(previous) + " → " + display(current),
                 RESTART_COUPLED_PATHS.contains(path)
                         ? "已写入 config/" + QzArchitectConfigBootstrap.YAML_FILE_NAME
                                 + "；该键作用于已构造的 NBT 校验器，需重启服务端后生效"
@@ -144,42 +144,42 @@ public final class ServerConfigMutationService {
         if (field == null) {
             return "schema 中不存在该键：" + path;
         }
-        if (field.type() != FieldType.NUMBER) {
-            return "该键不是 NUMBER 类型，已拒绝写入：" + path;
+        if (field.type() != FieldType.STRING) {
+            return "该键不是 STRING 类型（十进制整数字面量），已拒绝写入：" + path;
         }
         return null;
     }
 
-    /** NUMBER 专属解析：有限、整数、且落在 schema range 内。 */
-    private static ParseResult parseNumber(FieldSpec field, String rawValue) {
+    /**
+     * STRING 键专属解析：十进制整数字面量，且落在 {@link QzArchitectConfigSchema#rangeOfPath(String)} 内。
+     *
+     * <p>写回草稿的是规范化后的十进制文本（去掉正号与前导零），保证指令写入与手改 YAML
+     * 在文件里呈现同一种形态；非整数、超出 long 域、越界各自给出明确中文回执。</p>
+     */
+    private static ParseResult parseInteger(FieldSpec field, String rawValue) {
         if (rawValue == null) {
             return ParseResult.failure("值不能为空");
         }
         String text = rawValue.trim();
-        double value;
-        try {
-            value = Double.parseDouble(text);
-        } catch (NumberFormatException e) {
-            return ParseResult.failure("不是有效数字：" + rawValue);
+        if (text.isEmpty()) {
+            return ParseResult.failure("值不能为空");
         }
-        if (!Double.isFinite(value)) {
-            return ParseResult.failure("数值必须是有限数字：" + rawValue);
+        QzArchitectConfigSchema.Range range = QzArchitectConfigSchema.rangeOfPath(field.path());
+        if (range == null) {
+            return ParseResult.failure("schema 未声明该键的整数取值域：" + field.path());
         }
-        if (value != Math.rint(value)) {
-            return ParseResult.failure("该键只接受整数：" + rawValue);
+        if (!QzArchitectConfigSchema.isIntegerLiteral(text)) {
+            return ParseResult.failure("该键只接受十进制整数（不接受小数点、科学计数法或进制前缀）：" + rawValue);
         }
-        FieldConstraints constraints = field.constraints();
-        if (constraints != null) {
-            if (value < constraints.min()) {
-                return ParseResult.failure(field.path() + " 的数值 " + formatNumber(Double.valueOf(value))
-                        + " 小于下限 " + formatNumber(Double.valueOf(constraints.min())));
-            }
-            if (value > constraints.max()) {
-                return ParseResult.failure(field.path() + " 的数值 " + formatNumber(Double.valueOf(value))
-                        + " 大于上限 " + formatNumber(Double.valueOf(constraints.max())));
-            }
+        Long parsed = QzArchitectConfigSchema.parseInteger(text);
+        if (parsed == null) {
+            return ParseResult.failure("数值超出 64 位整数域：" + rawValue);
         }
-        return ParseResult.success(Double.valueOf(value));
+        if (!range.contains(parsed.longValue())) {
+            return ParseResult.failure(field.path() + " 的数值 " + text + " 超出允许范围 ["
+                    + range.min() + ", " + range.max() + "]");
+        }
+        return ParseResult.success(Long.toString(parsed.longValue()));
     }
 
     private static String describe(SaveOutcome outcome) {
@@ -190,19 +190,24 @@ public final class ServerConfigMutationService {
         return "保存 " + outcome.status() + "：" + outcome.errorMessage();
     }
 
+    /** 读值展示：STRING 键回显文本；不可解释为合法整数时明确标注运行态回落内置默认。 */
     private static String formatValue(String path, Object value) {
-        return path + " = " + formatNumber(value);
+        String text = display(value);
+        return isEffective(path, text)
+                ? path + " = " + text
+                : path + " = " + text + "（非法值，运行态回落内置默认）";
     }
 
-    private static String formatNumber(Object value) {
-        if (value instanceof Number) {
-            double number = ((Number) value).doubleValue();
-            if (Double.isFinite(number) && number == Math.rint(number) && Math.abs(number) <= 9007199254740992.0D) {
-                return Long.toString((long) number);
-            }
-            return Double.toString(number);
-        }
-        return String.valueOf(value);
+    /** 文本能解析为整数且落在该键取值域内时为 true。 */
+    private static boolean isEffective(String path, String text) {
+        QzArchitectConfigSchema.Range range = QzArchitectConfigSchema.rangeOfPath(path);
+        Long parsed = QzArchitectConfigSchema.parseInteger(text);
+        return range != null && parsed != null && range.contains(parsed.longValue());
+    }
+
+    /** 提交前后值展示：STRING 键回显文本。 */
+    private static String display(Object value) {
+        return value == null ? "" : String.valueOf(value).trim();
     }
 
     private static String message(Throwable error) {

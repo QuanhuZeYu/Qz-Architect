@@ -9,7 +9,9 @@ import club.heiqi.qz_architect.blueprint.io.BlueprintDecodePolicy;
  * 键声明见 {@link QzArchitectConfigSchema}，运维写入口是原版指令 {@code /qz_architect config}）；
  * 本类只持有从配置层读出的 static 快照，由 {@link #reload()} 全量重读刷新。</p>
  *
- * <p>读取语义：正值且为整数才生效；非法、非正、非整数、超 int 域（两个 payload 键）一律回落内置默认。
+ * <p>读取语义：YAML 里 12 个键都是带引号的十进制整数字面量，文本能解析为整数且落在
+ * {@link QzArchitectConfigSchema#range(String)} 内才生效；读不到、为 null、非整数、非正、越界
+ * （含两个 payload 键与 maxQzbpBytes 的 int 域上限）一律回落内置默认，越界值另留一条 WARN 日志。
  * 类初始化早于 {@link QzArchitectConfigBootstrap#bootstrap(java.io.File)} 时配置层为空，
  * 全部键回落内置默认——既不会抛异常，也不会把「读不到」当成 0。</p>
  *
@@ -49,36 +51,37 @@ public final class ServerPlacementConfig {
     private ServerPlacementConfig() {}
 
     /**
-     * 从配置层全量重读并刷新 static 快照；非法或非正值回落内置默认。
+     * 从配置层全量重读并刷新 static 快照；读不到或非法值回落内置默认。
+     *
+     * <p>整数解析与取值域校验都在 {@link QzArchitectConfigBootstrap#longValue(String)} 内完成
+     * （真源是 {@link QzArchitectConfigSchema#range(String)}），这里只负责「没有合法值就用内置默认」。</p>
      *
      * <p>调用点：类初始化、{@code CommonProxy.preInit}（bootstrap 之后）与
      * {@code ServerConfigMutationService} 的 set/reload 成功路径。</p>
      */
     public static void reload() {
-        maxQzbpBytes = positiveInt(QzArchitectConfigSchema.MAX_QZBP_BYTES, DEFAULT_MAX_QZBP_BYTES);
-        // 深度上限与 schema 的 range 同源：手改 YAML 超 512 也回落内置默认
-        maxNbtDepth = positiveInt(QzArchitectConfigSchema.MAX_NBT_DEPTH, DEFAULT_MAX_NBT_DEPTH,
-            (int) QzArchitectConfigSchema.NBT_DEPTH_MAX);
-        maxDimension = positiveLong(QzArchitectConfigSchema.MAX_DIMENSION, BlueprintDecodePolicy.STRICT_MAX_DIMENSION);
-        maxCellCount = positiveLong(QzArchitectConfigSchema.MAX_CELL_COUNT, BlueprintDecodePolicy.STRICT_MAX_CELL_COUNT);
+        maxQzbpBytes = intOrDefault(QzArchitectConfigSchema.MAX_QZBP_BYTES, DEFAULT_MAX_QZBP_BYTES);
+        maxNbtDepth = intOrDefault(QzArchitectConfigSchema.MAX_NBT_DEPTH, DEFAULT_MAX_NBT_DEPTH);
+        maxDimension = longOrDefault(QzArchitectConfigSchema.MAX_DIMENSION, BlueprintDecodePolicy.STRICT_MAX_DIMENSION);
+        maxCellCount = longOrDefault(QzArchitectConfigSchema.MAX_CELL_COUNT, BlueprintDecodePolicy.STRICT_MAX_CELL_COUNT);
         maxStringBytes =
-            positiveLong(QzArchitectConfigSchema.MAX_STRING_BYTES, BlueprintDecodePolicy.STRICT_MAX_STRING_BYTES);
-        maxTotalStringBytes = positiveLong(
+            longOrDefault(QzArchitectConfigSchema.MAX_STRING_BYTES, BlueprintDecodePolicy.STRICT_MAX_STRING_BYTES);
+        maxTotalStringBytes = longOrDefault(
             QzArchitectConfigSchema.MAX_TOTAL_STRING_BYTES, BlueprintDecodePolicy.STRICT_MAX_TOTAL_STRING_BYTES);
         maxTotalStates =
-            positiveLong(QzArchitectConfigSchema.MAX_TOTAL_STATES, BlueprintDecodePolicy.STRICT_MAX_TOTAL_STATES);
-        maxPropertiesPerState = positiveLong(
+            longOrDefault(QzArchitectConfigSchema.MAX_TOTAL_STATES, BlueprintDecodePolicy.STRICT_MAX_TOTAL_STATES);
+        maxPropertiesPerState = longOrDefault(
             QzArchitectConfigSchema.MAX_PROPERTIES_PER_STATE, BlueprintDecodePolicy.STRICT_MAX_PROPERTIES_PER_STATE);
-        maxTotalProperties = positiveLong(
+        maxTotalProperties = longOrDefault(
             QzArchitectConfigSchema.MAX_TOTAL_PROPERTIES, BlueprintDecodePolicy.STRICT_MAX_TOTAL_PROPERTIES);
-        maxDiscreteYawSteps = positiveLong(
+        maxDiscreteYawSteps = longOrDefault(
             QzArchitectConfigSchema.MAX_DISCRETE_YAW_STEPS, BlueprintDecodePolicy.STRICT_MAX_DISCRETE_YAW_STEPS);
-        maxTileEntityPayloadBytes = positiveLong(
+        maxTileEntityPayloadBytes = longOrDefault(
             QzArchitectConfigSchema.MAX_TILE_ENTITY_PAYLOAD_BYTES,
-            BlueprintDecodePolicy.STRICT_MAX_TILE_ENTITY_PAYLOAD_BYTES, Integer.MAX_VALUE);
-        maxDecompressedTileEntityPayloadBytes = positiveLong(
+            BlueprintDecodePolicy.STRICT_MAX_TILE_ENTITY_PAYLOAD_BYTES);
+        maxDecompressedTileEntityPayloadBytes = longOrDefault(
             QzArchitectConfigSchema.MAX_DECOMPRESSED_TILE_ENTITY_PAYLOAD_BYTES,
-            BlueprintDecodePolicy.STRICT_MAX_DECOMPRESSED_TILE_ENTITY_PAYLOAD_BYTES, Integer.MAX_VALUE);
+            BlueprintDecodePolicy.STRICT_MAX_DECOMPRESSED_TILE_ENTITY_PAYLOAD_BYTES);
     }
 
     /** qzbp 字节硬上限：先于任何解码的快速失败闸，默认 16MB，可调大。 */
@@ -120,35 +123,28 @@ public final class ServerPlacementConfig {
         return qzbpLength > maxQzbpBytes;
     }
 
-    private static int positiveInt(String key, int fallback) {
-        return positiveInt(key, fallback, Integer.MAX_VALUE);
-    }
-
-    private static int positiveInt(String key, int fallback, int max) {
-        return (int) positiveLong(key, fallback, max);
-    }
-
-    private static long positiveLong(String key, long fallback) {
-        return positiveLong(key, fallback, Long.MAX_VALUE);
+    /**
+     * 读取一个 int 域键。
+     *
+     * @param key schema 键名
+     * @param fallback 读不到/非法时的内置默认
+     * @return 生效值或 fallback
+     */
+    private static int intOrDefault(String key, int fallback) {
+        Long configured = QzArchitectConfigBootstrap.longValue(key);
+        // 这些键的 schema Range 上限就是 Integer.MAX_VALUE，窄化不会截断
+        return configured == null ? fallback : configured.intValue();
     }
 
     /**
-     * 读配置层的一个正整数键。
+     * 读取一个 long 域键。
      *
-     * @param key schema 键名（不含区块前缀）
-     * @param fallback 缺失/非法时的内置默认
-     * @param max 可接受上限（含）；越界即视为非法
+     * @param key schema 键名
+     * @param fallback 读不到/非法时的内置默认
      * @return 生效值或 fallback
      */
-    private static long positiveLong(String key, long fallback, long max) {
-        Double configured = QzArchitectConfigBootstrap.numberValue(QzArchitectConfigSchema.path(key));
-        if (configured == null) {
-            return fallback;
-        }
-        double value = configured.doubleValue();
-        if (!(value > 0) || value != Math.rint(value) || value > max) {
-            return fallback;
-        }
-        return (long) value;
+    private static long longOrDefault(String key, long fallback) {
+        Long configured = QzArchitectConfigBootstrap.longValue(key);
+        return configured == null ? fallback : configured.longValue();
     }
 }
