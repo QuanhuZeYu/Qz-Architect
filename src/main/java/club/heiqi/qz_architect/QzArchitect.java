@@ -16,7 +16,7 @@ import cpw.mods.fml.common.event.FMLServerStoppingEvent;
     version = Tags.VERSION,
     name = QzArchitect.MOD_NAME,
     acceptedMinecraftVersions = "[1.7.10]",
-    dependencies = "required-after:qz_uilib@[4.6.2,5.0.0);")
+    dependencies = "required-after:qz_uilib@[4.10.0,5.0.0);")
 public final class QzArchitect {
 
     public static final String MODID = "qz_architect";

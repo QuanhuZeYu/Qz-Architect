@@ -34,13 +34,26 @@
  * For more details, see https://docs.gradle.org/8.0.1/userguide/java_library_plugin.html#sec:java_library_configurations_graph
  */
 dependencies {
+    // GTNH 基线唯一真源（对齐 Qz-UILib / Qz-Miner）：单值声明，不再经 gradle.properties 的 elytra.manifest.version
     elytraModpackVersion {
-        setGtnhVersion("2.9.0-beta-2")
+        setGtnhVersion("2.9.0-beta-3")
     }
 
-    // Qz-UILib is a hard runtime dependency of both client and dedicated server.
-    // The dev classifier is compile/runtime-only for development and is never embedded or published.
-    devOnlyNonPublishable("com.github.QuanhuZeYu:Qz-UILib:4.6.2:dev") { transitive = false }
+    // 运行时硬依赖 qz_uilib（@Mod required-after）；发布包不内嵌，由 modpack 安装。
+    // devOnlyNonPublishable = compileOnly + runtimeOnlyNonPublishable，不进入 test classpath。
+    // 4.10.0 起改用 libs 目录本地 devjar，不再经 JitPack 解析。
+    //
+    // 当前件 = Qz-UILib 4.10.0 正式 Release 资产（assets 中的 qz_uilib-4.10.0-dev.jar）：
+    //   https://github.com/QuanhuZeYu/Qz-UILib/releases/tag/4.10.0
+    //   jar 内 mcmod.info version=4.10.0，其自身 acceptableRemoteVersions 已含自身版本。
+    // 配对声明：@Mod 依赖下界与本件同源（required-after:qz_uilib@[4.10.0,5.0.0)）——两处改版必须同改，
+    //   否则会出现「声明下界低于实载件」的假兼容窗口。
+    // ⚠ 同名同版本内容漂移：4.10.0 存在过多个同名但内容不同的开发期构建件；本件与 Release 资产
+    //   逐字节一致。集成与发布一律以 Qz-UILib Release 页登记的资产哈希为准——哈希台账不进本文件。
+    // 回退方式：旧 dev jar 已从 libs/ 移除；回退需先从 Qz-UILib Release 取回对应件放回 libs/、
+    //   改回下面两行的文件名，并先确认源码未使用 4.10.0 才提供的 API（否则无法编译）。
+    devOnlyNonPublishable(project.files("libs/qz_uilib-4.10.0-dev.jar"))
+    testImplementation(project.files("libs/qz_uilib-4.10.0-dev.jar"))
 
     testImplementation("junit:junit:4.13.2")
 }

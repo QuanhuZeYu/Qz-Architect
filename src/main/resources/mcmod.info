@@ -3,7 +3,7 @@
 	"modList": [{
 		"modid": "${modId}",
 		"name": "${modName}",
-		"description": "Client-side two-corner blueprint preview and capture with an MC-free CubicCell model and QZBP v1 storage.",
+		"description": "Blueprint capture and placement for Minecraft 1.7.10: two-corner world capture into QZBP v2 files over an MC-free CubicCell model, plus a ghost-preview placement console with rotate/mirror transforms and server-authoritative transactional placement.",
 		"version": "${modVersion}",
 		"mcversion": "${minecraftVersion}",
 		"url": "",

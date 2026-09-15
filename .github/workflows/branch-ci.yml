@@ -1,0 +1,43 @@
+# 分支 CI：push 任意分支 + PR；验证定义唯一（./.github/actions/verify），与发布 workflow 共用同一份定义，两处不漂移
+# （工作站 发布流程.md §3）。不设 exact-SHA「分支 CI 已成功」硬门禁：发布由发布 workflow 自证。
+# 本文件是分支上唯一的构建定义（GTNH 复用 workflow build-and-test.yml 已删除，避免同一提交被两套定义重复构建）。
+#
+# VERSION 注入的依据与取舍（本仓特有，勿照抄其它仓）：
+# - 版本真值是 git tag（GTNH GitVersion，gtnh.modules.gitVersion = true），本仓不写手工版本常量；
+#   本仓尚无 tag，GitVersion 自己算不出可用版本（记 error 并把版本置为 NO-GIT-TAG-SET），
+#   因此分支 CI 必须显式注入 VERSION——GitVersionModule 消费的正是 `VERSION` 环境变量这一条官方 override 路径，
+#   它只改本次 run 的 project.version / modVersion，不构成第二套版本真值（tag 仍是发布真值）。
+# - 注入值 0.0.0-ci+<commit sha>：0.0.0 表示「未定档」，不冒充任何发布号，也不承诺发布血缘；
+#   <sha> 让构建产物与注入值可追溯到本次提交。定档后把前缀改为定档版本（Miner 在同一维护点保留 5.3.4 常量）。
+# - 生效前提：gradle.properties 的 gtnh.modules.gitVersion = true，且不得手工声明 modVersion
+#   （override 只写 project.version；modVersion 已存在则不被覆盖，注入值进不了 Tags.VERSION，verify 会直接报错）。
+name: Branch build
+
+on:
+  push:
+    branches: [ '**' ]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - name: Checkout mod repo
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 32
+          submodules: recursive
+
+      - name: Verify
+        uses: ./.github/actions/verify
+        with:
+          version: 0.0.0-ci+${{ github.sha }}

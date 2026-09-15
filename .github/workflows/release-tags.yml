@@ -1,13 +1,89 @@
+# 发布 workflow（当前为形态占位，不可用于真实发布）。
+#
+# 现状：本仓无 remote、无 Actions 运行史、未发布，发布渠道与仓库所有权均未确认 —— 因此这里不实现任何发布步骤，
+# 也不写任何 secret / 仓库名 / 渠道凭据（臆造的发布逻辑无法验证，只会冒充「已发布」）。
+#
+# 保留的形态（工作站 发布流程.md §3 两条硬约束）：
+# 1) 发布必须显式手动触发：workflow_dispatch + 输入 tag + 确认短语 `PUBLISH <tag>`；
+#    不使用 tag push 之类隐式触发，误打 tag 不产生任何发布副作用（§1 阶段 4、§6）。
+# 2) 发布必须自证：与分支 CI 共用 ./.github/actions/verify（setupCIWorkspace / test / check / build / 版本注入校验），
+#    不再要求 tag 提交恰好有一轮成功分支 CI（§3 D1），也不靠外部门禁背书。
+# tag 名即版本（无 v 前缀），与 GitVersion 的 tag 真值一致，故注入 VERSION = tag 名。被引用的 workflow 文件
+# 必须已包含在该 tag 指向的提交里。
+#
+# 待办（渠道与所有权确认后）：在 Verify 之后补真实发布步骤，并删除末尾「发布渠道未配置」守卫步骤。
 name: Release (not configured)
 
 on:
   workflow_dispatch:
+    inputs:
+      tag:
+        description: 目标 release tag（如 0.1.0）
+        required: true
+        type: string
+      confirmation:
+        description: 键入 `PUBLISH <tag>` 确认发布
+        required: true
+        type: string
 
-permissions: {}
+# 只读：本 workflow 当前不创建/更新 Release，也不向任何渠道推送制品。
+permissions:
+  contents: read
 
 jobs:
-  release-not-configured:
-    runs-on: ubuntu-latest
+  release:
+    name: Verify ${{ inputs.tag }}（发布渠道未配置）
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      TAG: ${{ inputs.tag }}
     steps:
-      - name: Report release status
-        run: echo "Release automation is disabled until repository ownership and release channels are confirmed."
+      - name: 校验确认短语与 tag 格式
+        shell: bash
+        env:
+          CONFIRMATION: ${{ inputs.confirmation }}
+        run: |
+          set -euo pipefail
+          test "${CONFIRMATION}" = "PUBLISH ${TAG}"
+          if [[ ! "${TAG}" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then
+            echo "invalid tag format: ${TAG}" >&2
+            exit 1
+          fi
+
+      - name: Checkout 指定 tag 的不可变代码
+        uses: actions/checkout@v5
+        with:
+          ref: refs/tags/${{ inputs.tag }}
+          fetch-depth: 0
+          submodules: recursive
+
+      - name: 校验 tag 为 annotated 且指向本次 checkout 的提交
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG_OBJECT="$(git rev-parse "refs/tags/${TAG}")"
+          TAG_COMMIT="$(git rev-parse "refs/tags/${TAG}^{}")"
+          test "$(git cat-file -t "${TAG_OBJECT}")" = "tag"
+          test "$(git rev-parse HEAD)" = "${TAG_COMMIT}"
+          echo "TAG_OBJECT=${TAG_OBJECT}" >> "${GITHUB_ENV}"
+          echo "TAG_COMMIT=${TAG_COMMIT}" >> "${GITHUB_ENV}"
+
+      - name: Verify
+        uses: ./.github/actions/verify
+        with:
+          version: ${{ inputs.tag }}
+
+      - name: 发布渠道未配置（守卫步骤）
+        # 刻意失败：本 run 只产出「该 tag 提交可构建」的验证证据，不代表已发布；
+        # 以失败收尾是为了避免把未发布的 run 读成发布成功。渠道确认后删除本步骤并补真实发布步骤。
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat >&2 <<'MSG'
+          发布渠道与仓库所有权尚未确认，本 workflow 不执行任何发布动作：
+          - 不创建 / 不更新 Release
+          - 不向任何分发渠道推送任何制品（渠道与凭据均未配置）
+          上面的 Verify 步骤已对 tag 指向的提交完成 setupCIWorkspace / test / check / build 与版本注入校验，
+          该证据只能证明「该提交可构建」。
+          MSG
+          exit 1
