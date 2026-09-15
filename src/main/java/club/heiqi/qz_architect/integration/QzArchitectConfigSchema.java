@@ -17,15 +17,18 @@ import club.heiqi.qz_architect.blueprint.io.BlueprintDecodePolicy;
  * <p>12 个键同属 {@value #SECTION} 区块，全路径为 {@code server.<key>}；label 用键名本身、
  * helper 写人类可读说明与单位（UILib 配置层无 i18n 通道，label/helper 只能是字面量，这是已知缺口）。</p>
  *
- * <p><b>12 个键为什么是 NUMBER</b>：限额全是整数计数（字节 / 层 / 个 / 格），而 UILib 的 NUMBER 字段
- * 底层是 double，落盘会出现 {@code 16.0}、{@code 1.6777216E7} 这类形式（换算口径写在 README）。
+ * <p><b>12 个键为什么是 INTEGER</b>：限额全是整数计数（字节 / 层 / 个 / 格），UILib 的 INTEGER 字段
+ * 值语义就是 64 位整数、落盘是十进制整数字面量（{@code 16777216}，不是 {@code 1.6777216E7}），与键语义同形。
  * 不选 STRING 的原因：UILib 的 disk 路径按字段类型做严格 NodeType 检查，手改 STRING 键时漏写引号
  * （{@code maxQzbpBytes: 16777216}）会被判为类型错误，进而触发整份文件的坏 YAML 恢复链、
- * 把运维其它手改值一起替换成默认值；NUMBER 键手写裸十进制整数能正常解析，代价只是文件里的浮点渲染，
- * 这个失败模式比「渲染难看」严重得多。整数与范围校验的真源是本类的 {@link #range(String)}
- * （UILib 侧不再声明 {@code range}，取舍见 {@link #create()}）：读值入口
- * {@link QzArchitectConfigBootstrap#longValue(String)} 越界即回落内置默认，
- * 指令写入口 {@link ServerConfigMutationService#set(String, String)} 越界即拒绝并给中文回执。</p>
+ * 把运维其它手改值一起替换成默认值；INTEGER 键手写裸十进制整数能正常解析。</p>
+ *
+ * <p><b>盘点值域的真源仍是本类的 {@link #range(String)}</b>（UILib 侧不声明 {@code range}，取舍见
+ * {@link #create()}）：读值入口 {@link QzArchitectConfigBootstrap#longValue(String)} 越界即回落内置默认，
+ * 指令写入口 {@link ServerConfigMutationService#set(String, String)} 越界即拒绝并给中文回执。
+ * 「是不是整数值」则不再由本仓判定——UILib 的 {@code IntegerCodec} 是唯一判读点：整数值形态
+ * （{@code 16777216} / {@code 1.6777216E7} / {@code 16.0}，历史 NUMBER 落盘留下的旧形态）读成同一
+ * {@code Long}，小数、非数、超出 64 位域一律判读失败（见 {@link #create()} 的失败去向）。</p>
  *
  * <p>默认值与 {@link ServerPlacementConfig} 的内置默认同源：maxQzbpBytes / maxNbtDepth 取该类的
  * {@code DEFAULT_*} 常量，九项 decode policy 取 {@link BlueprintDecodePolicy} 的 {@code STRICT_*}
@@ -69,14 +72,6 @@ public final class QzArchitectConfigSchema {
 
     /** 受 int 域限制的键上限：qzbp 总量与两个 payload 键最终都以 int 计数。 */
     public static final long INT_MAX = Integer.MAX_VALUE;
-
-    /**
-     * double 对 long 域的精确表示边界 2^63。
-     *
-     * <p>NUMBER 字段底层是 double，{@code (long)} 窄化对超过该边界或 NaN 的值会饱和/未定义，
-     * 因此 {@link #exactInteger(Object)} 只接受 {@code [-2^63, 2^63)} 内的整数值。</p>
-     */
-    private static final double LONG_RANGE_LIMIT = 9.223372036854776E18D;
 
     /** 12 个键名（保序）；白名单与 {@code list} 输出顺序以此为准。 */
     private static final List<String> KEYS = Collections.unmodifiableList(Arrays.asList(
@@ -125,6 +120,11 @@ public final class QzArchitectConfigSchema {
      * 劈成两种行为。取值范围真源因此仍是 {@link #range(String)}：读值入口回落、指令入口拒绝，
      * 两种语义各自明确。</p>
      *
+     * <p><b>磁盘上「不是整数值」的失败去向</b>：INTEGER 的 disk 读是严格 fail-closed（判读唯一实现是 UILib
+     * 的 {@code IntegerCodec}），小数、超出 64 位域、错型都判为加载失败。这类失败先经
+     * {@link ConfigDiskRepair#repairInvalidIntegers} 逐键换成默认值、同文件其它键原样保留，只有它修不了
+     * 才走整份恢复链——即「非法值逐键回落、不牵连其它键」这条读值语义在 INTEGER 下的落点。</p>
+     *
      * @return ConfigSchema
      */
     public static ConfigSchema create() {
@@ -132,67 +132,67 @@ public final class QzArchitectConfigSchema {
             .title("Qz Architect 服务器配置")
             .section(SECTION)
                 .title("服务端")
-                .number(MAX_QZBP_BYTES)
-                    .defaultValue(Double.valueOf(ServerPlacementConfig.DEFAULT_MAX_QZBP_BYTES))
+                .integer(MAX_QZBP_BYTES)
+                    .defaultValue(Long.valueOf(ServerPlacementConfig.DEFAULT_MAX_QZBP_BYTES))
                     .label(MAX_QZBP_BYTES)
                     .helper("qzbp 字节硬上限：先于任何解码的快速失败闸，超限回 BLUEPRINT_TOO_LARGE；"
                             + "默认 16777216（16MiB）。调大到超过 UILib 16MiB 逻辑消息上限时需同步放宽 UILib 侧，"
                             + "否则 UILib 会先行拒绝")
                     .build()
-                .number(MAX_NBT_DEPTH)
-                    .defaultValue(Double.valueOf(ServerPlacementConfig.DEFAULT_MAX_NBT_DEPTH))
+                .integer(MAX_NBT_DEPTH)
+                    .defaultValue(Long.valueOf(ServerPlacementConfig.DEFAULT_MAX_NBT_DEPTH))
                     .label(MAX_NBT_DEPTH)
                     .helper("TileEntity NBT 嵌套深度解析层数上限，默认 16；上限 512 对齐 1.7.10 原版 NBT 解析器"
                             + "硬深度，再深的结构原版先失败")
                     .build()
-                .number(MAX_DIMENSION)
-                    .defaultValue(Double.valueOf(BlueprintDecodePolicy.STRICT_MAX_DIMENSION))
+                .integer(MAX_DIMENSION)
+                    .defaultValue(Long.valueOf(BlueprintDecodePolicy.STRICT_MAX_DIMENSION))
                     .label(MAX_DIMENSION)
                     .helper("蓝图单轴尺寸上限（格），默认 512")
                     .build()
-                .number(MAX_CELL_COUNT)
-                    .defaultValue(Double.valueOf(BlueprintDecodePolicy.STRICT_MAX_CELL_COUNT))
+                .integer(MAX_CELL_COUNT)
+                    .defaultValue(Long.valueOf(BlueprintDecodePolicy.STRICT_MAX_CELL_COUNT))
                     .label(MAX_CELL_COUNT)
                     .helper("蓝图非空单元数量上限（个），默认 4096")
                     .build()
-                .number(MAX_STRING_BYTES)
-                    .defaultValue(Double.valueOf(BlueprintDecodePolicy.STRICT_MAX_STRING_BYTES))
+                .integer(MAX_STRING_BYTES)
+                    .defaultValue(Long.valueOf(BlueprintDecodePolicy.STRICT_MAX_STRING_BYTES))
                     .label(MAX_STRING_BYTES)
                     .helper("单个字符串字段的 UTF-8 字节上限，默认 65536")
                     .build()
-                .number(MAX_TOTAL_STRING_BYTES)
-                    .defaultValue(Double.valueOf(BlueprintDecodePolicy.STRICT_MAX_TOTAL_STRING_BYTES))
+                .integer(MAX_TOTAL_STRING_BYTES)
+                    .defaultValue(Long.valueOf(BlueprintDecodePolicy.STRICT_MAX_TOTAL_STRING_BYTES))
                     .label(MAX_TOTAL_STRING_BYTES)
                     .helper("蓝图全部字符串字段的 UTF-8 字节总量上限，默认 4194304（4MiB）")
                     .build()
-                .number(MAX_TOTAL_STATES)
-                    .defaultValue(Double.valueOf(BlueprintDecodePolicy.STRICT_MAX_TOTAL_STATES))
+                .integer(MAX_TOTAL_STATES)
+                    .defaultValue(Long.valueOf(BlueprintDecodePolicy.STRICT_MAX_TOTAL_STATES))
                     .label(MAX_TOTAL_STATES)
                     .helper("蓝图方块状态总数上限（个），默认 65536")
                     .build()
-                .number(MAX_PROPERTIES_PER_STATE)
-                    .defaultValue(Double.valueOf(BlueprintDecodePolicy.STRICT_MAX_PROPERTIES_PER_STATE))
+                .integer(MAX_PROPERTIES_PER_STATE)
+                    .defaultValue(Long.valueOf(BlueprintDecodePolicy.STRICT_MAX_PROPERTIES_PER_STATE))
                     .label(MAX_PROPERTIES_PER_STATE)
                     .helper("单个方块状态的属性数量上限（个），默认 64")
                     .build()
-                .number(MAX_TOTAL_PROPERTIES)
-                    .defaultValue(Double.valueOf(BlueprintDecodePolicy.STRICT_MAX_TOTAL_PROPERTIES))
+                .integer(MAX_TOTAL_PROPERTIES)
+                    .defaultValue(Long.valueOf(BlueprintDecodePolicy.STRICT_MAX_TOTAL_PROPERTIES))
                     .label(MAX_TOTAL_PROPERTIES)
                     .helper("蓝图全部方块状态的属性总量上限（个），默认 262144")
                     .build()
-                .number(MAX_DISCRETE_YAW_STEPS)
-                    .defaultValue(Double.valueOf(BlueprintDecodePolicy.STRICT_MAX_DISCRETE_YAW_STEPS))
+                .integer(MAX_DISCRETE_YAW_STEPS)
+                    .defaultValue(Long.valueOf(BlueprintDecodePolicy.STRICT_MAX_DISCRETE_YAW_STEPS))
                     .label(MAX_DISCRETE_YAW_STEPS)
                     .helper("离散朝向（yaw）步数上限，默认 64")
                     .build()
-                .number(MAX_TILE_ENTITY_PAYLOAD_BYTES)
-                    .defaultValue(Double.valueOf(BlueprintDecodePolicy.STRICT_MAX_TILE_ENTITY_PAYLOAD_BYTES))
+                .integer(MAX_TILE_ENTITY_PAYLOAD_BYTES)
+                    .defaultValue(Long.valueOf(BlueprintDecodePolicy.STRICT_MAX_TILE_ENTITY_PAYLOAD_BYTES))
                     .label(MAX_TILE_ENTITY_PAYLOAD_BYTES)
                     .helper("单个 TileEntity NBT 压缩载荷字节上限，默认 1048576（1MiB）；"
                             + "取值受 int 域限制，超 2147483647 会被拒绝")
                     .build()
-                .number(MAX_DECOMPRESSED_TILE_ENTITY_PAYLOAD_BYTES)
-                    .defaultValue(Double.valueOf(
+                .integer(MAX_DECOMPRESSED_TILE_ENTITY_PAYLOAD_BYTES)
+                    .defaultValue(Long.valueOf(
                             BlueprintDecodePolicy.STRICT_MAX_DECOMPRESSED_TILE_ENTITY_PAYLOAD_BYTES))
                     .label(MAX_DECOMPRESSED_TILE_ENTITY_PAYLOAD_BYTES)
                     .helper("单个 TileEntity NBT 解压后字节上限，默认 4194304（4MiB）；"
@@ -246,30 +246,6 @@ public final class QzArchitectConfigSchema {
             return null;
         }
         return range(path.substring(SECTION.length() + 1));
-    }
-
-    /**
-     * 把 NUMBER 字段读到的值收敛为精确整数。
-     *
-     * <p>NUMBER 底层是 double，而 12 个键都是整数计数：非 {@link Number}、NaN/Infinity、
-     * 超出 long 精确表示域、以及带小数的值一律返回 {@code null}，由读值入口按「非法值」回落内置默认并留
-     * WARN；不静默取整，也不把「读不到」当成 0。</p>
-     *
-     * @param value 配置层读到的值
-     * @return 精确整数；无法精确表示时返回 null
-     */
-    public static Long exactInteger(Object value) {
-        if (!(value instanceof Number)) {
-            return null;
-        }
-        double raw = ((Number) value).doubleValue();
-        if (Double.isNaN(raw) || raw < -LONG_RANGE_LIMIT || raw >= LONG_RANGE_LIMIT) {
-            return null;
-        }
-        if (raw != Math.rint(raw)) {
-            return null;
-        }
-        return Long.valueOf((long) raw);
     }
 
     /** 单键的整数取值域（闭区间），是 YAML 读值、指令写入的唯一范围真源。 */

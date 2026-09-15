@@ -2,10 +2,6 @@ package club.heiqi.qz_architect.integration;
 
 import java.io.File;
 import java.io.IOException;
-import java.nio.file.Files;
-import java.text.SimpleDateFormat;
-import java.util.Date;
-import java.util.Locale;
 
 import club.heiqi.config.ConfigException;
 import club.heiqi.config.runtime.ConfigManager;
@@ -26,6 +22,11 @@ import club.heiqi.qz_architect.QzArchitect;
  * 不静默覆盖运维写坏的配置。只有恢复链自身失败（备份改不动名、默认值落盘失败）才中断启动，
  * 异常文案同时说明两次失败。文件正常可读时不做任何多余读写。</p>
  *
+ * <p><b>整数值不合法时先逐键修复</b>：INTEGER 键在磁盘上被写成小数 / 超出 64 位域 / 错型时，
+ * UILib 的严格读会让整份文件加载失败。这种失败先交 {@link ConfigDiskRepair#repairInvalidIntegers}：
+ * 只把这些键换成默认值（改前同样备份原文件），同文件其它键的手改值原样保留；只有它修不了
+ * （语法错误、section 形态错、非 INTEGER 键错型等）才走上面的整份恢复链。</p>
+ *
  * <p>{@link ServerPlacementConfig} 的 {@code static { reload(); }} 早于本类 bootstrap 执行，
  * 此时 {@link #longValue(String)} 返回 null，由调用方回落内置默认——「读不到」不得当成 0。</p>
  */
@@ -33,9 +34,6 @@ public final class QzArchitectConfigBootstrap {
 
     /** 服务端 config 目录下的唯一 YAML 权威文件名。 */
     public static final String YAML_FILE_NAME = "qz_architect.yaml";
-
-    /** 坏 YAML 备份名的中缀；完整形态见 {@link #backupBrokenYaml(File)}。 */
-    private static final String BROKEN_BACKUP_INFIX = ".broken-";
 
     private static volatile ConfigManager manager;
     private static volatile File yamlFile;
@@ -94,10 +92,11 @@ public final class QzArchitectConfigBootstrap {
     /**
      * 读取一个 schema 键的当前整数值。
      *
-     * <p>配置层未 bootstrap、字段缺失、取值不是数字、不是精确整数（NaN / Infinity / 带小数 / 超出 long
-     * 精确表示域）、或落在 {@link QzArchitectConfigSchema#range(String)} 之外，一律返回 {@code null}，
-     * 由调用方回落内置默认。本方法不抛异常：{@link ServerPlacementConfig} 的类初始化路径依赖它静默回落，
-     * 且「读不到」不得当成 0。</p>
+     * <p>配置层未 bootstrap、字段缺失、取值不是 INTEGER 的 {@link Long}、或落在
+     * {@link QzArchitectConfigSchema#range(String)} 之外，一律返回 {@code null}，由调用方回落内置默认。
+     * 磁盘上的非整数值（小数 / 超出 64 位域）在加载期就被 UILib 的 INTEGER 严格读挡下，不会以非法形态出现在
+     * Authority 里（去向见 {@link QzArchitectConfigSchema#create()}）；这里仍按「读到的值不是 Long 就回落」
+     * 兜底，不把「读不到」当成 0。本方法不抛异常：{@link ServerPlacementConfig} 的类初始化路径依赖它静默回落。</p>
      *
      * @param key schema 键名（不含 {@code server.} 前缀）
      * @return 生效整数；不可用时返回 null
@@ -111,7 +110,7 @@ public final class QzArchitectConfigBootstrap {
         String path = QzArchitectConfigSchema.path(key);
         try {
             Object value = current.authority().get(path);
-            Long parsed = QzArchitectConfigSchema.exactInteger(value);
+            Long parsed = value instanceof Long ? (Long) value : null;
             if (parsed == null || !range.contains(parsed.longValue())) {
                 QzArchitect.LOG.warn("Config field {} value {} is not an exact integer within [{}, {}]; "
                         + "falling back to built-in default", path, value,
@@ -137,10 +136,15 @@ public final class QzArchitectConfigBootstrap {
      * @throws IllegalStateException 备份或重建失败；文案同时说明两次失败
      */
     private static ConfigManager recoverFromBrokenYaml(File yaml, ConfigException cause) {
+        // 先试逐键修复：只有 INTEGER 键的整数值形态问题可修，其它失败原因一律返回 null 走整份恢复链
+        ConfigManager repaired = ConfigDiskRepair.repairInvalidIntegers(yaml, QzArchitectConfigSchema.create());
+        if (repaired != null) {
+            return repaired;
+        }
         String reason = message(cause);
         File backup;
         try {
-            backup = backupBrokenYaml(yaml);
+            backup = ConfigDiskRepair.backup(yaml);
         } catch (IOException e) {
             QzArchitect.LOG.error("Server limit config {} failed to load ({}), and backing it up also failed",
                     yaml.getAbsolutePath(), reason, e);
@@ -159,26 +163,6 @@ public final class QzArchitectConfigBootstrap {
         } catch (RuntimeException e) {
             throw rebuildFailure(reason, backup, e);
         }
-    }
-
-    /**
-     * 把坏 YAML 改名为唯一备份：{@code qz_architect.yaml.broken-<yyyyMMdd-HHmmss>}，
-     * 同一秒内重名时追加 {@code -2}、{@code -3}。
-     *
-     * @param yaml 坏 YAML
-     * @return 备份文件
-     * @throws IOException 改名失败（源文件不是普通文件、磁盘或权限问题）
-     */
-    private static File backupBrokenYaml(File yaml) throws IOException {
-        String stamp = new SimpleDateFormat("yyyyMMdd-HHmmss", Locale.ROOT).format(new Date());
-        File parent = yaml.getAbsoluteFile().getParentFile();
-        String base = yaml.getName() + BROKEN_BACKUP_INFIX + stamp;
-        File target = new File(parent, base);
-        for (int index = 2; target.exists(); index++) {
-            target = new File(parent, base + "-" + index);
-        }
-        Files.move(yaml.toPath(), target.toPath());
-        return target;
     }
 
     /** 默认值重建失败：异常必须同时交代「原加载失败」与「重建失败」，并给出备份路径。 */

@@ -2,10 +2,6 @@ package club.heiqi.qz_architect.client.config;
 
 import java.io.File;
 import java.io.IOException;
-import java.nio.file.Files;
-import java.text.SimpleDateFormat;
-import java.util.Date;
-import java.util.Locale;
 
 import club.heiqi.config.ConfigChangeEvent;
 import club.heiqi.config.ConfigChangeListener;
@@ -14,7 +10,7 @@ import club.heiqi.config.runtime.ConfigManager;
 import club.heiqi.config.runtime.DraftBuffer;
 import club.heiqi.config.runtime.SaveOutcome;
 import club.heiqi.qz_architect.QzArchitect;
-import club.heiqi.qz_architect.integration.QzArchitectConfigSchema;
+import club.heiqi.qz_architect.integration.ConfigDiskRepair;
 import club.heiqi.uilib.ui.reactive.ReadableSignal;
 import club.heiqi.uilib.ui.reactive.Signal;
 
@@ -31,8 +27,10 @@ import club.heiqi.uilib.ui.reactive.Signal;
  * 12 键行为因此完全不受本次新增影响。</p>
  *
  * <h3>读值语义（与服务端 12 键同口径）</h3>
- * <p>取值范围真源是 {@link QzArchitectClientConfigSchema}：读不到、类型不对、带小数、越界一律<b>逐键</b>
- * 回落内置默认并留 WARN，不牵连同一文件里的其它键，也不把「读不到」当成 0 / false。</p>
+ * <p>取值范围真源是 {@link QzArchitectClientConfigSchema}：读不到、不是 INTEGER 的 {@link Long}、越界一律
+ * <b>逐键</b>回落内置默认并留 WARN，不牵连同一文件里的其它键，也不把「读不到」当成 0 / false。
+ * 磁盘上的非整数值（小数 / 超出 64 位域）在加载期就被 UILib 的 INTEGER 严格读挡下，不会以非法形态进入
+ * Authority；那种文件的去向见 {@link QzArchitectClientConfigSchema}。</p>
  *
  * <h3>变更通道（配置 → 信号 → 面板）</h3>
  * <p>布尔偏好、步长默认值与蓝图大小上限的运行时载体是本类的 volatile 快照（{@link #showCaptureHud()} /
@@ -42,7 +40,9 @@ import club.heiqi.uilib.ui.reactive.Signal;
  * 留死值。信号只表达「变过」，不承载值——值仍以快照为准，避免调度器尚未 flush 时读到旧值。</p>
  *
  * <h3>坏文件恢复链（客户端不因偏好文件中断启动）</h3>
- * <p>加载失败（语法错误、字段类型不符等）先把坏文件就地改名为
+ * <p>加载失败先试逐键修复（{@link ConfigDiskRepair#repairInvalidIntegers}）：只有 INTEGER 键被写成
+ * 小数 / 超出 64 位域 / 错型时，只把这些键换成默认值、同文件其它键原样保留（改前备份原文件）。
+ * 语法错误、section 形态错等修不了的情形才走整份重建：把坏文件就地改名为
  * {@code qz_architect_client.yaml.broken-<yyyyMMdd-HHmmss>}（重名追加序号），再用默认值重建一份可读 YAML，
  * 日志给出失败原因与备份绝对路径。恢复链自身失败时只记 ERROR 并让本次运行<b>全部走内置默认</b>：偏好只是
  * UI 行为开关，不该像服务端限额那样中断启动；此时配置页会明确报告权威不可用。</p>
@@ -51,9 +51,6 @@ public final class QzArchitectClientConfig {
 
     /** 客户端 config 目录下的唯一偏好文件名。 */
     public static final String YAML_FILE_NAME = "qz_architect_client.yaml";
-
-    /** 坏文件备份名的中缀；完整形态见 {@link #backupBrokenYaml(File)}。 */
-    private static final String BROKEN_BACKUP_INFIX = ".broken-";
 
     private static volatile ConfigManager manager;
     private static volatile File yamlFile;
@@ -262,14 +259,15 @@ public final class QzArchitectClientConfig {
         return fallback;
     }
 
-    /** 读一个整数步长键；读不到 / 非精确整数 / 越界逐键回落内置默认并留 WARN。 */
+    /** 读一个整数键；读不到 / 不是 Long / 越界逐键回落内置默认并留 WARN。 */
     private static int intOrDefault(String key, int min, int max, int fallback) {
         ConfigManager current = manager;
         if (current == null) {
             return fallback;
         }
-        // 整数收敛复用服务端 schema 的同一份判定（NUMBER 底层是 double），避免两条读值路径各写一套
-        Long parsed = QzArchitectConfigSchema.exactInteger(read(current, QzArchitectClientConfigSchema.path(key)));
+        // INTEGER 字段的合法内存形态就是 Long（UILib 契约）；不是 Long 即非法值，按「读不到」回落
+        Object raw = read(current, QzArchitectClientConfigSchema.path(key));
+        Long parsed = raw instanceof Long ? (Long) raw : null;
         if (parsed == null || parsed.longValue() < min || parsed.longValue() > max) {
             QzArchitect.LOG.warn("Client preference {} value is not an integer within [{}, {}]; "
                     + "falling back to {}", QzArchitectClientConfigSchema.path(key),
@@ -300,10 +298,16 @@ public final class QzArchitectClientConfig {
      * @return 已按默认值重建的 manager；恢复失败时为 null
      */
     private static ConfigManager recoverFromBrokenYaml(File yaml, ConfigException cause) {
+        // 先试逐键修复：只有 INTEGER 键的整数值形态问题可修，其它失败原因一律返回 null 走整份恢复链
+        ConfigManager repaired =
+                ConfigDiskRepair.repairInvalidIntegers(yaml, QzArchitectClientConfigSchema.create());
+        if (repaired != null) {
+            return repaired;
+        }
         String reason = message(cause);
         File backup = null;
         try {
-            backup = backupBrokenYaml(yaml);
+            backup = ConfigDiskRepair.backup(yaml);
         } catch (IOException e) {
             QzArchitect.LOG.error("Client preference config {} failed to load ({}) and backing it up also failed",
                     yaml.getAbsolutePath(), reason, e);
@@ -326,25 +330,6 @@ public final class QzArchitectClientConfig {
                     + "also failed; this run uses built-in defaults", yaml.getAbsolutePath(), reason, e);
             return null;
         }
-    }
-
-    /**
-     * 把坏文件改名为唯一备份：{@code qz_architect_client.yaml.broken-<yyyyMMdd-HHmmss>}，同秒重名追加序号。
-     *
-     * @param yaml 坏文件
-     * @return 备份文件
-     * @throws IOException 改名失败（源文件不是普通文件、磁盘或权限问题）
-     */
-    private static File backupBrokenYaml(File yaml) throws IOException {
-        String stamp = new SimpleDateFormat("yyyyMMdd-HHmmss", Locale.ROOT).format(new Date());
-        File parent = yaml.getAbsoluteFile().getParentFile();
-        String base = yaml.getName() + BROKEN_BACKUP_INFIX + stamp;
-        File target = new File(parent, base);
-        for (int index = 2; target.exists(); index++) {
-            target = new File(parent, base + "-" + index);
-        }
-        Files.move(yaml.toPath(), target.toPath());
-        return target;
     }
 
     /** 首启落默认：显式整表 save，并复验文件确实非空；失败只记 ERROR（偏好可丢，客户端不可不起）。 */

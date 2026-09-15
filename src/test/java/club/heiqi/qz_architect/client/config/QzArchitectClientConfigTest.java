@@ -6,6 +6,8 @@ import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
 
 import java.io.File;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.util.Arrays;
 
 import org.junit.BeforeClass;
@@ -16,9 +18,7 @@ import org.junit.rules.TemporaryFolder;
 import org.junit.runners.MethodSorters;
 
 import club.heiqi.config.Config;
-import club.heiqi.config.ConfigFormat;
 import club.heiqi.config.ConfigNode;
-import club.heiqi.config.MutableConfig;
 import club.heiqi.config.runtime.ConfigManager;
 import club.heiqi.config.runtime.DraftBuffer;
 
@@ -39,33 +39,40 @@ public class QzArchitectClientConfigTest {
     @ClassRule
     public static final TemporaryFolder temporaryFolder = new TemporaryFolder();
 
+    /**
+     * 手改现场：越界步长（99 > 16）、非整数步长（4.5，INTEGER 严格读拒绝该键）、
+     * 历史 NUMBER 落盘留下的指数形态（{@code 8.388608E6} = 8388608），其余三键是合法布尔值。
+     * 这种文件配置页写不出来（草稿校验会挡住），但手工编辑 YAML 可以。
+     */
+    private static final String HAND_EDITED_YAML = String.join("\n",
+        "client:",
+        "  defaultMoveStep: 99",
+        "  defaultAngleStep: 4.5",
+        "  showCaptureHud: true",
+        "  showToasts: false",
+        "  welcomeShown: false",
+        "  maxBlueprintBytes: 8.388608E6",
+        "") + "\n";
+
     private static File configDir;
     private static ConfigManager manager;
 
-    /**
-     * 建一份「玩家手改过」的偏好文件再启动权威。
-     *
-     * <p>两个步长键一个越界（99 > 16）、一个带小数（4.5），蓝图上限键取一个合法值，其余三键合法。这种文件
-     * 配置页写不出来（草稿校验会挡住），但手工编辑 YAML 可以；读值路径必须逐键回落内置默认，而不是整份
-     * 拒绝、也不是读出 0 / 45 之外的值。蓝图上限是本轮新增的第 6 键，用一个可区分的合法值落进手改现场，
-     * 用来证明它真的被读取路径接上（写错键名或漏接都会读到默认值）。</p>
-     */
     @BeforeClass
     public static void bootstrapFromAHandEditedFile() throws Exception {
         configDir = temporaryFolder.newFolder("config");
-        MutableConfig handEdited = Config.createMutable(clientYaml(), ConfigFormat.YAML);
-        handEdited.set(path(QzArchitectClientConfigSchema.DEFAULT_MOVE_STEP), Double.valueOf(99));
-        handEdited.set(path(QzArchitectClientConfigSchema.DEFAULT_ANGLE_STEP), Double.valueOf(4.5));
-        handEdited.set(path(QzArchitectClientConfigSchema.SHOW_CAPTURE_HUD), Boolean.TRUE);
-        handEdited.set(path(QzArchitectClientConfigSchema.SHOW_TOASTS), Boolean.FALSE);
-        handEdited.set(path(QzArchitectClientConfigSchema.WELCOME_SHOWN), Boolean.FALSE);
-        handEdited.set(path(QzArchitectClientConfigSchema.MAX_BLUEPRINT_BYTES), Double.valueOf(8388608));
-        handEdited.save();
+        Files.write(clientYaml().toPath(), HAND_EDITED_YAML.getBytes(StandardCharsets.UTF_8));
 
         manager = QzArchitectClientConfig.bootstrap(configDir);
         assertNotNull("干净的 config 目录上必须能建起客户端偏好权威", manager);
     }
 
+    /**
+     * 读值路径必须逐键回落内置默认，而不是整份拒绝、也不是读出 0 / 档位表外的值。
+     *
+     * <p>越界步长（99）是合法整数值，只在读值时被取值域挡下；非整数步长（4.5）在加载期就被 INTEGER 严格读
+     * 挡下，由 {@code ConfigDiskRepair} 只把该键换成默认值——两种失败都不能牵连 {@code showToasts: false}
+     * 这类同文件的合法键。{@code maxBlueprintBytes} 用指数形态落盘，读回必须是 8388608（跨版本迁移的成败点）。</p>
+     */
     @Test
     public void aHandEditedFileFallsBackPerKeyAndStaysSeparateFromServerLimits() throws Exception {
         assertTrue("客户端偏好写在独立文件里", clientYaml().isFile());
@@ -77,16 +84,21 @@ public class QzArchitectClientConfigTest {
         }
 
         assertEquals("越界步长回落内置默认", 8, QzArchitectClientConfig.moveStepDefault());
-        assertEquals("带小数的步长回落内置默认", 45, QzArchitectClientConfig.angleStepDefault());
+        assertEquals("非整数步长回落内置默认", 45, QzArchitectClientConfig.angleStepDefault());
         assertFalse("同文件里的合法键照常生效，不被非法键牵连", QzArchitectClientConfig.showToasts());
         assertTrue(QzArchitectClientConfig.showCaptureHud());
         assertFalse(QzArchitectClientConfig.welcomeShown());
-        assertEquals("蓝图上限键必须真的被读取路径接上", 8388608, QzArchitectClientConfig.maxBlueprintBytes());
+        assertEquals("历史指数形态必须读成整数 8388608", 8388608, QzArchitectClientConfig.maxBlueprintBytes());
+
+        String repaired = readRawYaml();
+        assertTrue("非整数键修复后必须落成十进制整数形态：" + repaired, repaired.contains("defaultAngleStep: 45"));
+        assertFalse("修复后不得再留下小数形态", repaired.contains("4.5"));
+        assertTrue("修复前必须留下原文件备份", hasBrokenBackup());
     }
 
     @Test
-    public void bConfigPageSaveAppliesValuesAndKeepsOffLadderStepSelectable() {
-        write(QzArchitectClientConfigSchema.DEFAULT_MOVE_STEP, Double.valueOf(4));
+    public void bConfigPageSaveAppliesValuesAndKeepsOffLadderStepSelectable() throws Exception {
+        write(QzArchitectClientConfigSchema.DEFAULT_MOVE_STEP, Long.valueOf(4));
         write(QzArchitectClientConfigSchema.SHOW_TOASTS, Boolean.TRUE);
 
         assertEquals("配置页保存后运行态立即跟随", 4, QzArchitectClientConfig.moveStepDefault());
@@ -97,6 +109,11 @@ public class QzArchitectClientConfigTest {
                 QzArchitectClientConfigSchema.MOVE_STEP_LADDER, QzArchitectClientConfig.moveStepDefault()));
         assertEquals(Arrays.asList("1", "8", "16"),
             QzArchitectClientConfigSchema.ladderWith(QzArchitectClientConfigSchema.MOVE_STEP_LADDER, 8));
+
+        String saved = readRawYaml();
+        assertTrue("保存必须落成十进制整数形态：" + saved, saved.contains("defaultMoveStep: 4"));
+        assertTrue("指数形态在首次保存后必须变成整数：" + saved, saved.contains("maxBlueprintBytes: 8388608"));
+        assertFalse(saved.contains("8.388608E6"));
     }
 
     @Test
@@ -114,7 +131,7 @@ public class QzArchitectClientConfigTest {
     @Test
     public void dRangeValidationRejectsOutOfRangeWritesFromTheConfigPage() {
         DraftBuffer draft = manager.openDraft();
-        draft.setDraft(path(QzArchitectClientConfigSchema.DEFAULT_MOVE_STEP), Double.valueOf(99));
+        draft.setDraft(path(QzArchitectClientConfigSchema.DEFAULT_MOVE_STEP), Long.valueOf(99));
 
         assertFalse("配置页的 range 校验必须挡住越界步长", manager.save(draft).isSuccess());
         assertEquals("被拒绝的写入不得改动生效值", 4, QzArchitectClientConfig.moveStepDefault());
@@ -132,5 +149,22 @@ public class QzArchitectClientConfigTest {
 
     private static File clientYaml() {
         return new File(configDir, QzArchitectClientConfig.YAML_FILE_NAME);
+    }
+
+    private static String readRawYaml() throws Exception {
+        return new String(Files.readAllBytes(clientYaml().toPath()), StandardCharsets.UTF_8);
+    }
+
+    private static boolean hasBrokenBackup() {
+        File[] files = configDir.listFiles();
+        if (files == null) {
+            return false;
+        }
+        for (File file : files) {
+            if (file.getName().startsWith(QzArchitectClientConfig.YAML_FILE_NAME + ".broken-")) {
+                return true;
+            }
+        }
+        return false;
     }
 }

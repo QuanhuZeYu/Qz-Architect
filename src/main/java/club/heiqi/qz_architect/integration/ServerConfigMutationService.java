@@ -14,18 +14,18 @@ import club.heiqi.config.runtime.SaveOutcome;
 import club.heiqi.config.runtime.ValidationResult;
 import club.heiqi.config.schema.FieldSpec;
 import club.heiqi.config.schema.FieldType;
+import club.heiqi.config.schema.IntegerCodec;
 import club.heiqi.qz_architect.server.ServerBlueprintLimitRegistry;
 
 /**
  * 服务端指令对 YAML 权威的受限事务修改入口。
  *
- * <p>白名单 = {@link QzArchitectConfigSchema#paths()} 的 12 个 {@code server.*} 键，且只接受 NUMBER：
- * YAML 里这 12 个键是数值（落盘为 double 形态），而指令参数永远是文本，因此指令侧只收十进制整数
- * ——非整数形态（小数点、科学计数法、进制前缀）、超出 long 域、超出
- * {@link QzArchitectConfigSchema#rangeOfPath(String)} 整数域都有明确中文回执，不静默失败、
- * 也不让 UILib 的 {@code Double.parseDouble} 把 {@code 16.5} 之类静默取整。写入走 UILib 的
- * {@code openDraft → setDraft → save} 事务；事务成功后调 {@link ServerPlacementConfig#reload()}
- * 刷新运行态 static 快照，新值立即生效。</p>
+ * <p>白名单 = {@link QzArchitectConfigSchema#paths()} 的 12 个 {@code server.*} 键，且只接受 INTEGER：
+ * YAML 里这 12 个键是十进制整数，而指令参数永远是文本，因此指令侧用 UILib 的 {@link IntegerCodec#parse}
+ * 把文本读成 {@link Long}——小数、科学计数法、进制前缀、超出 64 位域一律判读失败，不会静默取整；
+ * 判读失败与超出 {@link QzArchitectConfigSchema#rangeOfPath(String)} 整数域都有明确中文回执，
+ * 不静默失败。写入走 UILib 的 {@code openDraft → setDraft → save} 事务；事务成功后调
+ * {@link ServerPlacementConfig#reload()} 刷新运行态 static 快照，新值立即生效。</p>
  */
 public final class ServerConfigMutationService {
 
@@ -89,7 +89,7 @@ public final class ServerConfigMutationService {
         return Result.success(Collections.singletonList(formatValue(path, manager.authority().get(path))));
     }
 
-    /** 指令文本先按十进制整数解析并经 {@link QzArchitectConfigSchema.Range} 校验，再以 NUMBER 值提交 UILib draft/save 事务；成功后立即刷新运行态快照。 */
+    /** 指令文本先按十进制整数解析并经 {@link QzArchitectConfigSchema.Range} 校验，再以 {@link Long} 提交 UILib draft/save 事务；成功后立即刷新运行态快照。 */
     public Result set(String path, String rawValue) {
         String error = validatePath(path);
         if (error != null) {
@@ -111,7 +111,7 @@ public final class ServerConfigMutationService {
         Object current = manager.authority().get(path);
         applyToRuntime();
         return Result.success(Arrays.asList(
-                path + "：" + display(previous) + " → " + display(current),
+                path + "：" + IntegerCodec.textOf(previous) + " → " + IntegerCodec.textOf(current),
                 RESTART_COUPLED_PATHS.contains(path)
                         ? "已写入 config/" + QzArchitectConfigBootstrap.YAML_FILE_NAME
                                 + "；该键作用于已构造的 NBT 校验器，需重启服务端后生效"
@@ -155,67 +155,40 @@ public final class ServerConfigMutationService {
         if (field == null) {
             return "schema 中不存在该键：" + path;
         }
-        if (field.type() != FieldType.NUMBER) {
-            return "该键不是 NUMBER 类型（整数计数），已拒绝写入：" + path;
+        if (field.type() != FieldType.INTEGER) {
+            return "该键不是 INTEGER 类型（整数计数），已拒绝写入：" + path;
         }
         return null;
     }
 
     /**
-     * 指令参数文本 → NUMBER 值：只收十进制整数，且落在
+     * 指令参数文本 → {@link Long}：只收 64 位十进制整数，且落在
      * {@link QzArchitectConfigSchema#rangeOfPath(String)} 内。
      *
-     * <p>字段类型是 NUMBER，但指令参数永远是文本，所以这里必须自己做一次形态判定：
-     * 若直接把文本交给 UILib，它按 {@code Double.parseDouble} 收下 {@code 1e7}、{@code 16.5}
-     * 而不报格式错，运维写的小数会被静默取整或丢精度。写回草稿的是 {@link Double}，
-     * 与 schema 类型和落盘/回读形态一致；非整数形态、超出 long 域、越界各自给出明确中文回执。</p>
+     * <p>形态判定交给 UILib 的 {@link IntegerCodec#parse}——字段类型既已是 INTEGER，「什么算十进制整数」
+     * 就该只有 UILib 一个判读点：小数、科学计数法、进制前缀、超出 64 位域都返回 {@code null}。
+     * 本仓旧实现自己逐字符判形态、再单独兜一次 long 溢出，那两段判据已随类型切换删除。
+     * 带符号的负值形态合格，交给 {@link QzArchitectConfigSchema.Range#contains(long)} 按「越界」拒绝，
+     * 回执才能说明是超出下限而不是格式写错。</p>
      */
     private static ParseResult parseDecimalInteger(FieldSpec field, String rawValue) {
-        if (rawValue == null) {
-            return ParseResult.failure("值不能为空");
-        }
-        String text = rawValue.trim();
-        if (text.isEmpty()) {
+        if (rawValue == null || rawValue.trim().isEmpty()) {
             return ParseResult.failure("值不能为空");
         }
         QzArchitectConfigSchema.Range range = QzArchitectConfigSchema.rangeOfPath(field.path());
         if (range == null) {
             return ParseResult.failure("schema 未声明该键的整数取值域：" + field.path());
         }
-        if (!isDecimalInteger(text)) {
-            return ParseResult.failure("该键只接受十进制整数（不接受小数点、科学计数法或进制前缀）：" + rawValue);
-        }
-        Long parsed;
-        try {
-            parsed = Long.valueOf(text);
-        } catch (NumberFormatException e) {
-            return ParseResult.failure("数值超出 64 位整数域：" + rawValue);
+        Long parsed = IntegerCodec.parse(rawValue);
+        if (parsed == null) {
+            return ParseResult.failure("该键只接受 64 位十进制整数（不接受小数点、科学计数法、进制前缀，"
+                    + "也不接受超出 64 位整数域的值）：" + rawValue);
         }
         if (!range.contains(parsed.longValue())) {
-            return ParseResult.failure(field.path() + " 的数值 " + text + " 超出允许范围 ["
+            return ParseResult.failure(field.path() + " 的数值 " + parsed + " 超出允许范围 ["
                     + range.min() + ", " + range.max() + "]");
         }
-        return ParseResult.success(Double.valueOf(parsed.doubleValue()));
-    }
-
-    /**
-     * 十进制整数字面量形态判定：可选 {@code +} / {@code -} 号 + 至少一位十进制数字（调用前已 trim）。
-     *
-     * <p>带符号的负值算合格形态，交给 {@link QzArchitectConfigSchema.Range#contains(long)}
-     * 按「越界」拒绝，回执才能准确说明是超出下限而不是格式写错。</p>
-     */
-    private static boolean isDecimalInteger(String text) {
-        int start = text.charAt(0) == '+' || text.charAt(0) == '-' ? 1 : 0;
-        if (start == text.length()) {
-            return false;
-        }
-        for (int index = start; index < text.length(); index++) {
-            char digit = text.charAt(index);
-            if (digit < '0' || digit > '9') {
-                return false;
-            }
-        }
-        return true;
+        return ParseResult.success(parsed);
     }
 
     private static String describe(SaveOutcome outcome) {
@@ -226,31 +199,19 @@ public final class ServerConfigMutationService {
         return "保存 " + outcome.status() + "：" + outcome.errorMessage();
     }
 
-    /** 读值展示：回显数值；不能精确解释为合法整数时明确标注运行态回落内置默认。 */
+    /** 读值展示：回显整数形态（{@link IntegerCodec#textOf}，与手改 YAML 时的写法一致）；越界或非整数值明确标注运行态回落内置默认。 */
     private static String formatValue(String path, Object value) {
-        String text = display(value);
+        String text = IntegerCodec.textOf(value);
         return isEffective(path, value)
                 ? path + " = " + text
                 : path + " = " + text + "（非法值，运行态回落内置默认）";
     }
 
-    /** 值能精确解释为整数且落在该键取值域内时为 true。 */
+    /** 值能解释为整数且落在该键取值域内时为 true。 */
     private static boolean isEffective(String path, Object value) {
         QzArchitectConfigSchema.Range range = QzArchitectConfigSchema.rangeOfPath(path);
-        Long parsed = QzArchitectConfigSchema.exactInteger(value);
+        Long parsed = value instanceof Long ? (Long) value : null;
         return range != null && parsed != null && range.contains(parsed.longValue());
-    }
-
-    /**
-     * 数值展示：整数计数回显十进制整数形态（{@code 16777216}），而不是 double 的
-     * {@code 1.6777216E7}——回执给运维看，写法要跟手改 YAML 时用的一致；非数值按原样回显。
-     */
-    private static String display(Object value) {
-        Long integer = QzArchitectConfigSchema.exactInteger(value);
-        if (integer != null) {
-            return integer.toString();
-        }
-        return value == null ? "" : String.valueOf(value).trim();
     }
 
     private static String message(Throwable error) {

@@ -18,18 +18,15 @@ import club.heiqi.qz_architect.client.placement.ClientPlacementSession;
  * 无效副本呈现成可编辑的服务端限额；单机时集成服务端与客户端共用同一个 config 目录，分开存储同样更干净
  * （服务端只读自己的文件，客户端偏好改动不触碰限额文件）。理由的完整版见 {@link QzArchitectClientConfig}。</p>
  *
- * <p><b>键类型为什么是 NUMBER / BOOLEAN</b>：两个步长键的语义是「下一次打开放置面板时默认选中的步长值」，
- * 是数值而不是档位名，且 UILib 的 disk 路径按字段类型做严格 NodeType 检查——STRING / CHOICE 键在手改
+ * <p><b>键类型为什么是 INTEGER / BOOLEAN</b>：三个数值键的语义都是整数（格 / 度 / 字节），
+ * UILib 的 INTEGER 落盘就是十进制整数字面量（{@code 8}，不是历史 NUMBER 形态的 {@code 8.0}），与键语义同形。
+ * 不选 STRING / CHOICE 的原因：UILib 的 disk 路径按字段类型做严格 NodeType 检查——STRING / CHOICE 键在手改
  * YAML 时漏写引号（{@code defaultMoveStep: 8}）会被判为类型错误并触发整份文件的坏文件恢复链（服务端 12 键
- * 因此从 STRING 改回 NUMBER，取舍见 {@code QzArchitectConfigSchema}）。NUMBER 的代价只是落盘呈浮点形态
- * （{@code 8.0} / {@code 45.0}），手改时写裸十进制整数即可。面板的档位表由 {@link #ladderWith} 把配置值
+ * 与这里同规）。「是不是整数值」由 UILib 的 {@code IntegerCodec} 判读：整数值形态（{@code 8} / {@code 8.0}，
+ * 历史 NUMBER 落盘留下的旧形态）读成同一 {@link Long}，小数 / 超 64 位域判读失败。
+ * 面板的档位表由 {@link #ladderWith} 把配置值
  * 并入 {@link #MOVE_STEP_LADDER} / {@link #ANGLE_STEP_LADDER} 得到，因此配置了档位表外的合法步长（例如 4 格）
  * 也不会被静默改写成别的档位。</p>
- *
- * <p><b>蓝图大小上限为什么先声明成 NUMBER</b>：{@code client.maxBlueprintBytes} 的语义是整数字节数，
- * 但 UILib 配置层的整数字段类型仍在另一条线开发。在此之前沿用 NUMBER 加上
- * {@link QzArchitectClientConfig} 的逐键整数收敛判定，读取语义与服务端 12 键同口径。
- * <b>待切点</b>：UILib 整数字段类型落地后，本键与两个步长键一起切到整数字段类型，本段注释随之删除。</p>
  *
  * <p>label 用键名本身、helper 写人类可读说明：UILib 配置层没有 label/helper 的语言表通道（label/helper 是
  * 字面量），因此界面上的中英文本由 {@link QzArchitectConfigLocalization} 以代理渲染器覆盖，这里的字面量是
@@ -112,9 +109,9 @@ public final class QzArchitectClientConfigSchema {
     /**
      * 构建不可变配置 Schema。
      *
-     * <p>两个步长键声明 {@code range}：本文件的读取路径没有服务端那种「整表 reload 校验」，range 只被配置页
+     * <p>三个数值键声明 {@code range}：本文件的读取路径没有服务端那种「整表 reload 校验」，range 只被配置页
      * 的草稿校验消费（输入越界即时可见），读取路径另有同源的越界回落（{@link QzArchitectClientConfig}），
-     * 两条路径的边界值都取自本类常量。</p>
+     * 两条路径的边界值都取自本类常量。界都远小于 2^53，INTEGER 以 double 承载 range 不丢精度。</p>
      *
      * @return ConfigSchema
      */
@@ -123,16 +120,16 @@ public final class QzArchitectClientConfigSchema {
             .title("Qz Architect 客户端偏好")
             .section(SECTION)
                 .title("客户端")
-                .number(DEFAULT_MOVE_STEP)
-                    .defaultValue(Double.valueOf(DEFAULT_MOVE_STEP_VALUE))
+                .integer(DEFAULT_MOVE_STEP)
+                    .defaultValue(Long.valueOf(DEFAULT_MOVE_STEP_VALUE))
                     .range(MIN_MOVE_STEP, MAX_MOVE_STEP)
                     .label(DEFAULT_MOVE_STEP)
                     .helper("放置面板「移动步长」的默认档位（格，" + MIN_MOVE_STEP + ".." + MAX_MOVE_STEP
                             + "）。只决定下次打开面板时选中哪一档，面板内仍可临时改档；"
                             + "档位表外的合法值会作为额外一段并入档位表")
                     .build()
-                .number(DEFAULT_ANGLE_STEP)
-                    .defaultValue(Double.valueOf(DEFAULT_ANGLE_STEP_VALUE))
+                .integer(DEFAULT_ANGLE_STEP)
+                    .defaultValue(Long.valueOf(DEFAULT_ANGLE_STEP_VALUE))
                     .range(MIN_ANGLE_STEP, MAX_ANGLE_STEP)
                     .label(DEFAULT_ANGLE_STEP)
                     .helper("放置面板「视角步长」的默认档位（度，" + MIN_ANGLE_STEP + ".." + MAX_ANGLE_STEP
@@ -153,8 +150,8 @@ public final class QzArchitectClientConfigSchema {
                     .label(WELCOME_SHOWN)
                     .helper("一次性捕获提示是否已经显示过；取消勾选可在下次进入世界时再看一次")
                     .build()
-                .number(MAX_BLUEPRINT_BYTES)
-                    .defaultValue(Double.valueOf(DEFAULT_MAX_BLUEPRINT_BYTES))
+                .integer(MAX_BLUEPRINT_BYTES)
+                    .defaultValue(Long.valueOf(DEFAULT_MAX_BLUEPRINT_BYTES))
                     .range(MIN_MAX_BLUEPRINT_BYTES, MAX_MAX_BLUEPRINT_BYTES)
                     .label(MAX_BLUEPRINT_BYTES)
                     .helper("本机愿意发送给服务端的蓝图字节上限（" + MIN_MAX_BLUEPRINT_BYTES + "..）。"
