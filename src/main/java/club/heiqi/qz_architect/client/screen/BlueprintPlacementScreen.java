@@ -9,12 +9,14 @@ import club.heiqi.qz_architect.blueprint.placement.PlacementBounds;
 import club.heiqi.qz_architect.blueprint.transform.OrthogonalTransform;
 import club.heiqi.qz_architect.client.ClientBlueprintPlacementController;
 import club.heiqi.qz_architect.client.placement.ClientPlacementSession;
+import club.heiqi.qz_architect.client.placement.PlacementGhostStats;
 import club.heiqi.uilib.ui.reactive.Computed;
 import club.heiqi.uilib.ui.reactive.ReadableSignal;
 import club.heiqi.uilib.ui.reactive.Signal;
 import club.heiqi.uilib.ui.scene.control.SceneButton;
 import club.heiqi.uilib.ui.scene.control.SceneButtonVariant;
 import club.heiqi.uilib.ui.scene.control.SceneScrollContainer;
+import club.heiqi.uilib.ui.scene.control.SceneToast;
 import club.heiqi.uilib.ui.scene.control.SceneToggle;
 import club.heiqi.uilib.ui.scene.control.SceneTooltip;
 import club.heiqi.uilib.ui.scene.host.AbstractSceneHostWidget;
@@ -51,6 +53,8 @@ public final class BlueprintPlacementScreen extends McScreenBridge {
     @Override
     public void drawScreen(int mouseX, int mouseY, float partialTicks) {
         super.drawScreen(mouseX, mouseY, partialTicks);
+        // 只读预检读数每帧刷新：扫描由渲染器逐 tick 推进，面板不主动驱动它。
+        surface.updateGhostStats(controller.getGhostStats());
         UiAction action = surface.consumeAction();
         if (action == null) {
             return;
@@ -113,6 +117,11 @@ public final class BlueprintPlacementScreen extends McScreenBridge {
         surface.refresh(controller.getSession(), statusKey);
     }
 
+    /** 界面内反馈：错误用 ERROR toast、其余用 SUCCESS toast，不依赖聊天栏是否被顶走。 */
+    public void toast(boolean error, String message) {
+        surface.toast(error, message);
+    }
+
     private static final class PlacementSurface extends AbstractSceneHostWidget {
 
         private final SceneNode root;
@@ -125,6 +134,9 @@ public final class BlueprintPlacementScreen extends McScreenBridge {
         private final Signal<Boolean> skipSignal;
         private final Signal<Boolean> editableSignal;
         private final Signal<UiAction> actionSignal = Signal.create(null);
+        private final Signal<String> ghostSummarySignal = Signal.create("");
+        private final Signal<String> statusHintSignal = Signal.create("");
+        private PlacementGhostStats lastGhostStats;
 
         private PlacementSurface(ClientPlacementSession session) {
             super(new LwjglInputSource(new LwjglStateReader()));
@@ -184,7 +196,9 @@ public final class BlueprintPlacementScreen extends McScreenBridge {
                     I18n.format("qz_architect.placement.ghost.legend"),
                     SceneThemes.mutedForeground(runtime),
                     11,
-                    38));
+                    30));
+                content.appendChild(BlueprintUi.boundText(
+                    runtime, ghostSummarySignal, SceneThemes.foreground(runtime), 12, 34));
                 content.appendChild(movementButtons());
                 content.appendChild(sectionRule());
                 content.appendChild(section("qz_architect.placement.section.transform"));
@@ -209,6 +223,14 @@ public final class BlueprintPlacementScreen extends McScreenBridge {
         @Override
         protected SceneNode getRoot() {
             return root;
+        }
+
+        void toast(boolean error, String message) {
+            if (error) {
+                SceneToast.showError(runtime, message);
+            } else {
+                SceneToast.showSuccess(runtime, message);
+            }
         }
 
         private SceneNode movementButtons() {
@@ -393,6 +415,7 @@ public final class BlueprintPlacementScreen extends McScreenBridge {
                 11,
                 16));
             card.appendChild(boundText(statusSignal, SceneThemes.foreground(runtime), 13, 24));
+            card.appendChild(boundText(statusHintSignal, SceneThemes.warningText(runtime), 11, 30));
             return card;
         }
 
@@ -440,6 +463,24 @@ public final class BlueprintPlacementScreen extends McScreenBridge {
             handle.getRoot().setPreferredHeight(34);
         }
 
+        /**
+         * 刷新只读预检读数。
+         *
+         * <p>扫描由渲染器每 tick 推进，多数帧读数不变；先比值再写信号，避免每帧无谓的文本重排。</p>
+         */
+        void updateGhostStats(PlacementGhostStats stats) {
+            if (stats == null || stats.equals(lastGhostStats)) {
+                return;
+            }
+            lastGhostStats = stats;
+            ghostSummarySignal.set(I18n.format(
+                "qz_architect.placement.ghost.summary",
+                Long.valueOf(stats.getTotalCells()),
+                Long.valueOf(stats.getOccupiedCells()),
+                Long.valueOf(stats.getUnsupportedCells()),
+                Long.valueOf(stats.getUnknownCells())));
+        }
+
         private UiAction consumeAction() {
             UiAction action = actionSignal.get();
             if (action != null) {
@@ -471,6 +512,7 @@ public final class BlueprintPlacementScreen extends McScreenBridge {
                 Float.valueOf(session.getYawOffset()),
                 Float.valueOf(session.getPitchOffset())));
             statusSignal.set(I18n.format(statusKey));
+            statusHintSignal.set(statusHint(statusKey));
             forceSignal.set(Boolean.valueOf(session.isForce()));
             skipSignal.set(Boolean.valueOf(session.isSkipUnplaceable()));
             editableSignal.set(Boolean.valueOf(!session.isSubmitting()));
@@ -479,6 +521,42 @@ public final class BlueprintPlacementScreen extends McScreenBridge {
 
         private SceneNode rule(ReadableSignal<Integer> color) {
             return BlueprintUi.rule(runtime, color);
+        }
+
+        /**
+         * 状态 → 建议动作。
+         *
+         * <p>状态卡只说「失败了」不够，玩家需要知道下一步做什么。没有对应建议的状态返回空串
+         * （而不是给一句放之四海的废话）。</p>
+         */
+        private static String statusHint(String statusKey) {
+            if (statusKey == null) {
+                return "";
+            }
+            String hintKey;
+            switch (statusKey) {
+                case "qz_architect.placement.status.out_of_bounds":
+                    hintKey = "qz_architect.placement.status.out_of_bounds.hint";
+                    break;
+                case "qz_architect.placement.status.submitting":
+                    hintKey = "qz_architect.placement.status.submitting.hint";
+                    break;
+                case "qz_architect.placement.result.conflict":
+                    hintKey = "qz_architect.placement.result.conflict.hint";
+                    break;
+                case "qz_architect.placement.result.not_enough_items":
+                    hintKey = "qz_architect.placement.result.not_enough_items.hint";
+                    break;
+                case "qz_architect.placement.result.unsupported_transform":
+                    hintKey = "qz_architect.placement.result.unsupported_transform.hint";
+                    break;
+                case "qz_architect.placement.result.busy":
+                    hintKey = "qz_architect.placement.result.busy.hint";
+                    break;
+                default:
+                    return "";
+            }
+            return I18n.format(hintKey);
         }
     }
 

@@ -36,6 +36,9 @@ public final class PlacementGhostPreview {
     private final boolean[] conflictDirty;
     private final boolean[] conflictQueued;
     private final int[] unsupportedCounts;
+    /** 每 cell 的占用/未知计数（与 BitSet 同步维护，避免每帧遍历 4096 位）。 */
+    private final int[] occupiedCounts;
+    private final int[] unknownCounts;
     private final BitSet reportedScanFailures;
     private final Queue<Integer> conflictQueue = new ArrayDeque<Integer>();
     private long modelGeneration = 1L;
@@ -46,6 +49,8 @@ public final class PlacementGhostPreview {
     private int originY;
     private int originZ;
     private int totalUnsupported;
+    private long totalOccupied;
+    private long totalUnknown;
     private boolean conflictTurn = true;
 
     public PlacementGhostPreview(ClientPlacementSession session) {
@@ -60,6 +65,8 @@ public final class PlacementGhostPreview {
         conflictDirty = new boolean[count];
         conflictQueued = new boolean[count];
         unsupportedCounts = new int[count];
+        occupiedCounts = new int[count];
+        unknownCounts = new int[count];
         reportedScanFailures = new BitSet(count);
         PlacementBounds bounds = session.getBounds();
         originX = bounds.minX();
@@ -107,6 +114,12 @@ public final class PlacementGhostPreview {
             }
         }
         if (!nextOccupied.equals(occupied[cellIndex]) || !nextUnknown.equals(unknown[cellIndex])) {
+            totalOccupied -= occupiedCounts[cellIndex];
+            totalUnknown -= unknownCounts[cellIndex];
+            occupiedCounts[cellIndex] = nextOccupied.cardinality();
+            unknownCounts[cellIndex] = nextUnknown.cardinality();
+            totalOccupied += occupiedCounts[cellIndex];
+            totalUnknown += unknownCounts[cellIndex];
             occupied[cellIndex] = nextOccupied;
             unknown[cellIndex] = nextUnknown;
             markConflictDirty(cellIndex);
@@ -154,6 +167,17 @@ public final class PlacementGhostPreview {
 
     public int getUnsupportedCount() {
         return totalUnsupported;
+    }
+
+    /**
+     * 只读统计快照（本地预检读数）。
+     *
+     * <p>总数、占用数、未知数都是增量维护的计数，取快照不遍历 BitSet，
+     * 可以在每帧调用。</p>
+     */
+    public PlacementGhostStats stats() {
+        return new PlacementGhostStats(
+            totalVolume(), totalOccupied, totalUnknown, totalUnsupported);
     }
 
     private void compileConflict(int cell) {
@@ -208,16 +232,24 @@ public final class PlacementGhostPreview {
     }
 
     private void initializeUnknown() {
+        totalOccupied = 0L;
+        totalUnknown = 0L;
         for (int cell = 0; cell < unknown.length; cell++) {
             occupied[cell] = new BitSet(CubicCell.VOLUME);
             unknown[cell] = new BitSet(CubicCell.VOLUME);
-            fill(
-                unknown[cell],
-                validSize(header.getSizeX(), header.getCellX(cell)),
-                validSize(header.getSizeY(), header.getCellY(cell)),
-                validSize(header.getSizeZ(), header.getCellZ(cell)));
+            int validX = validSize(header.getSizeX(), header.getCellX(cell));
+            int validY = validSize(header.getSizeY(), header.getCellY(cell));
+            int validZ = validSize(header.getSizeZ(), header.getCellZ(cell));
+            fill(unknown[cell], validX, validY, validZ);
+            occupiedCounts[cell] = 0;
+            unknownCounts[cell] = validX * validY * validZ;
+            totalUnknown += unknownCounts[cell];
             markConflictDirty(cell);
         }
+    }
+
+    private long totalVolume() {
+        return header.getSizeX() * header.getSizeY() * header.getSizeZ();
     }
 
     private void markConflictDirty(int cell) {

@@ -5,6 +5,7 @@ import java.util.Objects;
 import org.lwjgl.input.Keyboard;
 
 import club.heiqi.qz_architect.blueprint.model.BlueprintNameRules;
+import club.heiqi.uilib.ui.reactive.ReadableSignal;
 import club.heiqi.uilib.ui.reactive.Signal;
 import club.heiqi.uilib.ui.scene.control.SceneButton;
 import club.heiqi.uilib.ui.scene.control.SceneButtonVariant;
@@ -143,8 +144,11 @@ public final class BlueprintNameScreen extends McScreenBridge {
                 })));
             input.getRoot().setPreferredHeight(40);
 
-            panel.appendChild(BlueprintUi.boundText(
-                runtime, errorSignal, SceneThemes.errorText(runtime), 12, 20));
+            // 长度口径错位修复（既有缺陷）：输入框的 maxLength 是码点/UTF-16 口径，而真正的约束是
+            // UTF-8 字节数。码点上界取 MAX_UTF8_BYTES 只会过宽、不会过严（1 字符 >= 1 字节），
+            // 真正的字节约束由下面这条实时计数与即时错误承载，不再等到点「确认」才报错。
+            panel.appendChild(byteCounter());
+            panel.appendChild(errorLine());
 
             SceneNode spacer = new SceneNode();
             spacer.setFlexGrow(1);
@@ -176,6 +180,50 @@ public final class BlueprintNameScreen extends McScreenBridge {
         @Override
         protected SceneNode getRoot() {
             return root;
+        }
+
+        /** 实时字节计数：超限时整行换警示色。 */
+        private SceneNode byteCounter() {
+            SceneNode counter = new SceneNode();
+            counter.setText("");
+            counter.setFontSize(11);
+            counter.setPreferredHeight(18);
+            counter.setHitTestable(false);
+            final ReadableSignal<Integer> normal = SceneThemes.mutedForeground(runtime);
+            final ReadableSignal<Integer> overflow = SceneThemes.errorText(runtime);
+            runtime.bindComputed(
+                () -> I18n.format(
+                    "qz_architect.name.byte_counter",
+                    Integer.valueOf(BlueprintNameRules.utf8Bytes(textSignal.get())),
+                    Integer.valueOf(BlueprintNameRules.MAX_UTF8_BYTES)),
+                counter::setText);
+            runtime.bindComputed(
+                () -> BlueprintNameRules.utf8Bytes(textSignal.get()) > BlueprintNameRules.MAX_UTF8_BYTES
+                    ? overflow.get()
+                    : normal.get(),
+                counter::setTextColor);
+            return counter;
+        }
+
+        /**
+         * 错误行：超限即时显示，或显示上一次提交被拒的原因。
+         *
+         * <p>两者汇成一条，避免同一行被两个写入者争用。</p>
+         */
+        private SceneNode errorLine() {
+            SceneNode error = new SceneNode();
+            error.setText("");
+            error.setFontSize(12);
+            error.setPreferredHeight(20);
+            error.setHitTestable(false);
+            runtime.bind(SceneThemes.errorText(runtime), error::setTextColor);
+            runtime.bindComputed(
+                () -> BlueprintNameRules.utf8Bytes(textSignal.get()) > BlueprintNameRules.MAX_UTF8_BYTES
+                    ? I18n.format(
+                        "qz_architect.name.invalid", Integer.valueOf(BlueprintNameRules.MAX_UTF8_BYTES))
+                    : errorSignal.get(),
+                error::setText);
+            return error;
         }
 
         private void requestSkip() {

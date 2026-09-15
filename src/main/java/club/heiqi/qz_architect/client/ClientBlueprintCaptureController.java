@@ -28,6 +28,8 @@ import club.heiqi.qz_architect.network.BlueprintCaptureNetwork;
 import club.heiqi.qz_architect.network.BlueprintCaptureNetwork.CaptureCall;
 import club.heiqi.qz_architect.network.BlueprintCaptureProtocol;
 import club.heiqi.qz_architect.network.BlueprintCaptureProtocol.Status;
+import club.heiqi.uilib.ui.reactive.ReadableSignal;
+import club.heiqi.uilib.ui.reactive.Signal;
 import club.heiqi.uilib.ui.screen.UiScreenManager;
 import cpw.mods.fml.client.registry.ClientRegistry;
 import cpw.mods.fml.common.FMLCommonHandler;
@@ -52,20 +54,23 @@ public final class ClientBlueprintCaptureController {
         .withZone(ZoneOffset.UTC);
 
     private final Minecraft minecraft;
-    private final KeyBinding firstCornerKey = new KeyBinding(
-        "key.qz_architect.capture.first",
-        Keyboard.KEY_NONE,
+    /**
+     * 唯一的捕获键：按一次设第一角 → 再按进入预览（设第二角）→ 再按保存；潜行 + 同键取消。
+     *
+     * <p>Q1 裁定「三键合并为一键」。绑定数从 3 降到 1 才是冲突面最小的形态，也才让「默认绑定」
+     * 这件事可接受——三个默认键要在 GTNH 拥挤的键位表里挑三个空闲键，冲突概率高一个量级。</p>
+     *
+     * <p>默认键 {@code V} 属「需用户拍板」项：GTNH 键位拥挤，真实冲突只能实机确认；换键只改这一行。
+     * 蓝图档案/放置面板的入口不在这里——那是「建筑师工具」物品（右键），见
+     * {@code club.heiqi.qz_architect.item.ArchitectItems}。</p>
+     */
+    private final KeyBinding advanceKey = new KeyBinding(
+        "key.qz_architect.capture.advance",
+        Keyboard.KEY_V,
         "key.categories.qz_architect");
-    private final KeyBinding secondCornerKey = new KeyBinding(
-        "key.qz_architect.capture.second",
-        Keyboard.KEY_NONE,
-        "key.categories.qz_architect");
-    private final KeyBinding placementKey = new KeyBinding(
-        "key.qz_architect.placement.open",
-        Keyboard.KEY_NONE,
-        "key.categories.qz_architect");
-    private final Runnable openPlacement;
     private final AtomicBlueprintStore store;
+    /** 捕获过程状态行（HUD 用）：空串表示没有进行中的选区，HUD 随之隐藏。 */
+    private final Signal<String> statusLine = Signal.create("");
     private final LegacyBlockStateAdapter stateAdapter = new LegacyBlockStateAdapter();
     private final MinecraftTileEntityDataAdapter tileEntityAdapter = new MinecraftTileEntityDataAdapter();
 
@@ -75,9 +80,8 @@ public final class ClientBlueprintCaptureController {
     private int firstY;
     private int firstZ;
     private final CapturePreviewSession previewSession = new CapturePreviewSession();
-    private boolean firstKeyWasPressed;
-    private boolean secondKeyWasPressed;
-    private boolean placementKeyWasPressed;
+    private boolean advanceKeyWasPressed;
+    private boolean welcomeShown;
     private long nextRequestId = 1L;
     private long pendingRequestId;
     private CaptureCall pendingCapture;
@@ -85,16 +89,13 @@ public final class ClientBlueprintCaptureController {
     private WorldClient pendingWorld;
     private int pendingDimension;
 
-    public ClientBlueprintCaptureController(Minecraft minecraft, Runnable openPlacement) {
+    public ClientBlueprintCaptureController(Minecraft minecraft) {
         this.minecraft = Objects.requireNonNull(minecraft, "minecraft");
-        this.openPlacement = Objects.requireNonNull(openPlacement, "openPlacement");
         store = new AtomicBlueprintStore(minecraft.mcDataDir);
     }
 
     public void register() {
-        ClientRegistry.registerKeyBinding(firstCornerKey);
-        ClientRegistry.registerKeyBinding(secondCornerKey);
-        ClientRegistry.registerKeyBinding(placementKey);
+        ClientRegistry.registerKeyBinding(advanceKey);
         FMLCommonHandler.instance().bus().register(this);
     }
 
@@ -110,39 +111,78 @@ public final class ClientBlueprintCaptureController {
             clearSelection();
         }
 
-        boolean firstPressed = firstCornerKey.getIsKeyPressed();
-        boolean secondPressed = secondCornerKey.getIsKeyPressed();
-        boolean placementPressed = placementKey.getIsKeyPressed();
-        boolean firstEdge = firstPressed && !firstKeyWasPressed;
-        boolean secondEdge = secondPressed && !secondKeyWasPressed;
-        boolean placementEdge = placementPressed && !placementKeyWasPressed;
-        firstKeyWasPressed = firstPressed;
-        secondKeyWasPressed = secondPressed;
-        placementKeyWasPressed = placementPressed;
+        boolean pressed = advanceKey.getIsKeyPressed();
+        boolean advanceEdge = pressed && !advanceKeyWasPressed;
+        advanceKeyWasPressed = pressed;
 
-        if (world == null || minecraft.thePlayer == null || minecraft.currentScreen != null) {
+        if (world == null || minecraft.thePlayer == null) {
             return;
         }
-        if (hasKeyConflict() && (firstEdge || secondEdge || placementEdge)) {
-            notifyPlayer("qz_architect.capture.keys_conflict");
+        announceOnce();
+        if (minecraft.currentScreen != null || !advanceEdge) {
             return;
         }
-        if (firstEdge) {
-            if (previewSession.isActive()) {
-                cancelPreview();
-            } else {
-                setFirstCorner(world);
-            }
-        } else if (secondEdge) {
-            if (previewSession.isActive()) {
-                confirmPreview(world);
-            } else {
-                enterPreview(world);
-            }
-        } else if (placementEdge) {
+        // 潜行 + 捕获键 = 唯一的中止入口，取代原先「第一角键在预览态兼任取消」的双义键位。
+        if (minecraft.thePlayer.isSneaking()) {
+            cancelSelection();
+        } else {
+            advanceCapture(world);
+        }
+    }
+
+    /** 单键状态机：无选区 → 设第一角；已有第一角 → 进入预览；预览中 → 确认保存。 */
+    private void advanceCapture(WorldClient world) {
+        if (previewSession.isActive()) {
+            confirmPreview(world);
+            return;
+        }
+        if (selectionWorld == null) {
+            setFirstCorner(world);
+            return;
+        }
+        enterPreview(world);
+    }
+
+    /** 潜行 + 捕获键：取消预览或清除已设的第一角。 */
+    private void cancelSelection() {
+        if (previewSession.isActive()) {
+            cancelPreview();
+            return;
+        }
+        if (selectionWorld != null) {
             clearSelection();
-            openPlacement.run();
+            notifyPlayer("qz_architect.capture.selection_cleared");
         }
+    }
+
+    /**
+     * 一次性可发现性提示（每次启动提示一次）。
+     *
+     * <p>Q1 的兜底可发现性：装完模组不按任何键，也要知道「模组装上了、当前键是哪个、在哪改」。</p>
+     *
+     * <p><b>已知边界</b>：真正「只提示一次」需要持久化宿主（配置文件或存档数据），属配置界面层
+     * （Q8）的范围；本批先做「每次启动一次」，不为一句提示新引入写盘面。</p>
+     */
+    private void announceOnce() {
+        if (welcomeShown) {
+            return;
+        }
+        welcomeShown = true;
+        int keyCode = advanceKey.getKeyCode();
+        if (keyCode == Keyboard.KEY_NONE) {
+            notifyPlayer("qz_architect.capture.welcome_unbound");
+            return;
+        }
+        notifyPlayer("qz_architect.capture.welcome", Keyboard.getKeyName(keyCode));
+    }
+
+    /**
+     * 捕获过程状态行（只读）。
+     *
+     * <p>HUD 是纯展示层，状态文本由本控制器在状态迁移点写入，读侧不做任何推断。</p>
+     */
+    public ReadableSignal<String> getStatusLine() {
+        return statusLine;
     }
 
     public boolean hasPreviewFor(WorldClient world) {
@@ -169,6 +209,12 @@ public final class ClientBlueprintCaptureController {
         firstZ = hit.blockZ;
         previewSession.clear();
         notifyPlayer("qz_architect.capture.first_set", firstX, firstY, firstZ);
+        setStatus(I18n.format(
+            "qz_architect.hud.corner1",
+            Integer.valueOf(firstX),
+            Integer.valueOf(firstY),
+            Integer.valueOf(firstZ),
+            keyName()));
     }
 
     private void enterPreview(WorldClient world) {
@@ -198,7 +244,15 @@ public final class ClientBlueprintCaptureController {
                 hit.blockZ);
             previewSession.begin(new CapturePreview(world, world.provider.dimensionId, region));
             notifyPlayer("qz_architect.capture.preview_ready", region.sizeX(), region.sizeY(), region.sizeZ());
+            setStatus(I18n.format(
+                "qz_architect.hud.preview",
+                Long.valueOf(region.sizeX()),
+                Long.valueOf(region.sizeY()),
+                Long.valueOf(region.sizeZ()),
+                keyName()));
+            return;
         } catch (RuntimeException failure) {
+            setStatus("");
             QzArchitect.LOG.error("Could not create blueprint capture preview", failure);
             notifyPlayer("qz_architect.capture.failed");
         }
@@ -223,6 +277,7 @@ public final class ClientBlueprintCaptureController {
         }
         final CaptureIdentity identity = CaptureIdentity.create();
         final String defaultName = BlueprintNameRules.defaultName(identity.displayTime);
+        setStatus(I18n.format("qz_architect.hud.saving"));
         UiScreenManager.getInstance().enqueue(new Runnable() {
 
             @Override
@@ -460,6 +515,20 @@ public final class ClientBlueprintCaptureController {
         clearPendingCapture(true);
         selectionWorld = null;
         previewSession.clear();
+        setStatus("");
+    }
+
+    /** 捕获键在界面上的显示名；未绑定时给明确文案而不是空白。 */
+    private String keyName() {
+        int keyCode = advanceKey.getKeyCode();
+        if (keyCode == Keyboard.KEY_NONE) {
+            return I18n.format("qz_architect.hud.key_unbound");
+        }
+        return Keyboard.getKeyName(keyCode);
+    }
+
+    private void setStatus(String text) {
+        statusLine.set(text == null ? "" : text);
     }
 
     private void clearPendingCapture(boolean cancel) {
@@ -477,14 +546,6 @@ public final class ClientBlueprintCaptureController {
     private void cancelPreview() {
         clearSelection();
         notifyPlayer("qz_architect.capture.preview_cancelled");
-    }
-
-    private boolean hasKeyConflict() {
-        int first = firstCornerKey.getKeyCode();
-        int second = secondCornerKey.getKeyCode();
-        int placement = placementKey.getKeyCode();
-        return first != Keyboard.KEY_NONE && (first == second || first == placement)
-            || second != Keyboard.KEY_NONE && second == placement;
     }
 
     private static final class CaptureIdentity {

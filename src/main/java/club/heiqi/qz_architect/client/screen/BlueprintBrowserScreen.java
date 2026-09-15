@@ -17,6 +17,7 @@ import club.heiqi.uilib.ui.reactive.Signal;
 import club.heiqi.uilib.ui.scene.control.SceneButton;
 import club.heiqi.uilib.ui.scene.control.SceneButtonPrimitive;
 import club.heiqi.uilib.ui.scene.control.SceneButtonVariant;
+import club.heiqi.uilib.ui.scene.control.SceneToast;
 import club.heiqi.uilib.ui.scene.control.SceneTooltip;
 import club.heiqi.uilib.ui.scene.host.AbstractSceneHostWidget;
 import club.heiqi.uilib.ui.scene.host.lwjgl.LwjglInputSource;
@@ -108,6 +109,11 @@ public final class BlueprintBrowserScreen extends McScreenBridge {
     @Override
     public void drawDefaultBackground() {}
 
+    /** 界面内反馈：错误用 ERROR toast、其余用 SUCCESS toast，不依赖聊天栏是否被顶走。 */
+    public void toast(boolean error, String message) {
+        surface.toast(error, message);
+    }
+
     private static final class BrowserSurface extends AbstractSceneHostWidget {
 
         /** 行高下限：字号很小时仍保证可点面积。 */
@@ -173,6 +179,14 @@ public final class BlueprintBrowserScreen extends McScreenBridge {
         @Override
         protected SceneNode getRoot() {
             return root;
+        }
+
+        void toast(boolean error, String message) {
+            if (error) {
+                SceneToast.showError(runtime, message);
+            } else {
+                SceneToast.showSuccess(runtime, message);
+            }
         }
 
         // ---------------------------------------------------------------- 构建

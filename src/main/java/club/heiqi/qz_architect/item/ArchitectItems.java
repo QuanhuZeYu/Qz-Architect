@@ -1,0 +1,85 @@
+package club.heiqi.qz_architect.item;
+
+import java.util.List;
+
+import club.heiqi.qz_architect.QzArchitect;
+import cpw.mods.fml.common.registry.GameRegistry;
+import net.minecraft.creativetab.CreativeTabs;
+import net.minecraft.entity.player.EntityPlayer;
+import net.minecraft.item.Item;
+import net.minecraft.item.ItemStack;
+import net.minecraft.util.StatCollector;
+import net.minecraft.world.World;
+
+/**
+ * 建筑师工具物品：装完模组之后可发现的入口。
+ *
+ * <h3>为什么需要一个物品</h3>
+ * <p>原先只有三个默认未绑定的热键——玩家装完模组找不到任何入口，后续所有界面改进都到不了面前。
+ * 物品是「可发现入口」与「当前正在做什么的可视载体」的既有解，也让「手持工具才能提交」这类闸门
+ * 有天然承载物。</p>
+ *
+ * <h3>闸门为何尚未落地</h3>
+ * <p>「提交时必须手持本物品」是产品范围开关，必须可关（否则玩家一旦把工具放进箱子就再也提交不了），
+ * 因此要等配置界面层（Q8）提供开关承载后再引入；本批只接入口，不引入硬闸门。</p>
+ *
+ * <h3>贴图</h3>
+ * <p>用同源缩放的 32x32 版本：1.7.10 物品槽位是 16x16 逻辑像素，256x256 母版直接上屏会被缩到
+ * 1/16 采样，细节容易糊。母版 {@code architect_tool_bead_256.png} 仍留在资源目录作为素材真源，
+ * 换成母版只需改一个常量。</p>
+ */
+public final class ArchitectItems {
+
+    /** 物品贴图（相对 {@code assets/qz_architect/textures/items/}）。 */
+    private static final String TOOL_TEXTURE = "qz_architect:architect_tool_32";
+
+    /** 建筑类物品的独立标签页，避免混进原版杂项里找不到。 */
+    private static final CreativeTabs TAB = new CreativeTabs("qz_architect") {
+
+        @Override
+        public Item getTabIconItem() {
+            return architectTool;
+        }
+    };
+
+    /** 唯一的建筑师工具实例。 */
+    public static final Item architectTool = new ArchitectTool();
+
+    private ArchitectItems() {
+    }
+
+    /** 注册物品；只能在 {@code FMLPreInitializationEvent} 期间调用一次。 */
+    public static void register() {
+        GameRegistry.registerItem(architectTool, "architect_tool");
+        QzArchitect.LOG.info("Registered the architect tool item");
+    }
+
+    /**
+     * 工具本体。
+     *
+     * <p>右键只在客户端触发开屏，服务端不做任何事——界面与档案都在客户端，服务端不参与。</p>
+     */
+    private static final class ArchitectTool extends Item {
+
+        private ArchitectTool() {
+            setMaxStackSize(1);
+            setTextureName(TOOL_TEXTURE);
+            setUnlocalizedName("qz_architect.architect_tool");
+            setCreativeTab(TAB);
+        }
+
+        @Override
+        public ItemStack onItemRightClick(ItemStack stack, World world, EntityPlayer player) {
+            if (world.isRemote) {
+                QzArchitect.proxy.onArchitectToolUsed();
+            }
+            return stack;
+        }
+
+        @SuppressWarnings({ "unchecked", "rawtypes" })
+        @Override
+        public void addInformation(ItemStack stack, EntityPlayer player, List lines, boolean advanced) {
+            lines.add(StatCollector.translateToLocal("item.qz_architect.architect_tool.tooltip"));
+        }
+    }
+}

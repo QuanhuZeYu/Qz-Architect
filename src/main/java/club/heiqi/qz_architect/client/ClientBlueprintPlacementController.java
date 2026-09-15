@@ -17,6 +17,7 @@ import club.heiqi.qz_architect.client.capture.AtomicBlueprintStore;
 import club.heiqi.qz_architect.client.placement.BlueprintFileLoader;
 import club.heiqi.qz_architect.client.placement.ClientPlacementSession;
 import club.heiqi.qz_architect.client.placement.ClientPlacementSession.CameraAngles;
+import club.heiqi.qz_architect.client.placement.PlacementGhostStats;
 import club.heiqi.qz_architect.client.screen.BlueprintBrowserScreen;
 import club.heiqi.qz_architect.client.screen.BlueprintNameScreen;
 import club.heiqi.qz_architect.client.screen.BlueprintPlacementScreen;
@@ -46,6 +47,7 @@ public final class ClientBlueprintPlacementController {
     private ClientPlacementSession session;
     private BlueprintPlacementScreen placementScreen;
     private BlueprintBrowserScreen browserScreen;
+    private PlacementGhostStats ghostStats = PlacementGhostStats.EMPTY;
     private long nextRequestId = 1L;
 
     public ClientBlueprintPlacementController(Minecraft minecraft) {
@@ -106,10 +108,10 @@ public final class ClientBlueprintPlacementController {
             });
         } catch (IllegalArgumentException failure) {
             QzArchitect.LOG.warn("Could not create initial placement bounds for " + entry.getPath(), failure);
-            notifyPlayer("qz_architect.placement.result.out_of_bounds");
+            notifyFeedback(true, "qz_architect.placement.result.out_of_bounds");
         } catch (IOException | RuntimeException | LinkageError failure) {
             QzArchitect.LOG.error("Could not open blueprint for placement: " + entry.getPath(), failure);
-            notifyPlayer("qz_architect.placement.file_invalid", entry.getFileName());
+            notifyFeedback(true, "qz_architect.placement.file_invalid", entry.getFileName());
         }
     }
 
@@ -145,10 +147,10 @@ public final class ClientBlueprintPlacementController {
     private void performRename(BlueprintFileLoader.Entry entry, String name) {
         try {
             blueprintStore.rename(entry.getPath(), name);
-            notifyPlayer("qz_architect.placement.rename.saved", entry.getFileName());
+            notifyFeedback(false, "qz_architect.placement.rename.saved", entry.getFileName());
         } catch (IOException | RuntimeException failure) {
             QzArchitect.LOG.error("Could not rename blueprint " + entry.getPath(), failure);
-            notifyPlayer("qz_architect.placement.rename.failed", entry.getFileName());
+            notifyFeedback(true, "qz_architect.placement.rename.failed", entry.getFileName());
         }
         refreshBrowser();
     }
@@ -175,7 +177,7 @@ public final class ClientBlueprintPlacementController {
             });
         } catch (IOException | RuntimeException failure) {
             QzArchitect.LOG.error("Could not refresh the local blueprint browser after rename", failure);
-            notifyPlayer("qz_architect.placement.files_failed");
+            notifyFeedback(true, "qz_architect.placement.files_failed");
         }
     }
 
@@ -190,21 +192,21 @@ public final class ClientBlueprintPlacementController {
             Files.createDirectories(directory);
         } catch (IOException | RuntimeException failure) {
             QzArchitect.LOG.error("Could not create the blueprint directory " + directory, failure);
-            notifyPlayer("qz_architect.placement.browser.folder_failed");
+            notifyFeedback(true, "qz_architect.placement.browser.folder_failed");
             return;
         }
         // 走 AWT Desktop 而不是原版 Util：1.7.10 的 Util.EnumOS 在本基线里不暴露打开文件的入口。
         // 无桌面环境（headless / 无 AWT）时明确失败，不静默什么都不做。
         if (!Desktop.isDesktopSupported()) {
             QzArchitect.LOG.warn("Desktop integration is unavailable; cannot open " + directory);
-            notifyPlayer("qz_architect.placement.browser.folder_failed");
+            notifyFeedback(true, "qz_architect.placement.browser.folder_failed");
             return;
         }
         try {
             Desktop.getDesktop().open(directory.toFile());
         } catch (IOException | RuntimeException | LinkageError failure) {
             QzArchitect.LOG.error("Could not open the blueprint directory " + directory, failure);
-            notifyPlayer("qz_architect.placement.browser.folder_failed");
+            notifyFeedback(true, "qz_architect.placement.browser.folder_failed");
         }
     }
 
@@ -373,7 +375,7 @@ public final class ClientBlueprintPlacementController {
             return;
         }
         if (status == Status.SUCCESS) {
-            notifyPlayer("qz_architect.placement.result.success", changedBlocks);
+            notifyFeedback(false, "qz_architect.placement.result.success", Long.valueOf(changedBlocks));
             clearSession();
             minecraft.displayGuiScreen(null);
             return;
@@ -381,7 +383,7 @@ public final class ClientBlueprintPlacementController {
 
         session.endSubmit();
         String key = statusTranslationKey(status);
-        notifyPlayer(key);
+        notifyFeedback(status != Status.ACCEPTED, key);
         refreshScreen(key);
         if (status == Status.ROLLBACK_FAILED) {
             clearSession();
@@ -399,7 +401,7 @@ public final class ClientBlueprintPlacementController {
             || minecraft.thePlayer == null
             || minecraft.theWorld.provider == null
             || minecraft.theWorld.provider.dimensionId != session.getDimension()) {
-            notifyPlayer("qz_architect.placement.result.world_changed");
+            notifyFeedback(true, "qz_architect.placement.result.world_changed");
             clearSession();
             if (minecraft.currentScreen instanceof BlueprintPlacementScreen) {
                 minecraft.displayGuiScreen(null);
@@ -424,6 +426,21 @@ public final class ClientBlueprintPlacementController {
             && world == sessionWorld
             && world.provider != null
             && world.provider.dimensionId == session.getDimension();
+    }
+
+    /**
+     * 幽灵预览的只读统计读数。
+     *
+     * <p>由 {@code BlueprintPreviewRenderer} 在扫描后投递；界面每帧读取并订阅，不反向依赖渲染器。</p>
+     */
+    public PlacementGhostStats getGhostStats() {
+        return ghostStats;
+    }
+
+    public void publishGhostStats(PlacementGhostStats stats) {
+        if (stats != null) {
+            ghostStats = stats;
+        }
     }
 
     public PlacementBounds getPreviewBounds() {
@@ -466,6 +483,26 @@ public final class ClientBlueprintPlacementController {
         session = null;
         sessionWorld = null;
         placementScreen = null;
+        ghostStats = PlacementGhostStats.EMPTY;
+    }
+
+    /**
+     * 反馈归属：界面在屏时走界面 toast，否则退回聊天栏——同一事件只出现一处。
+     *
+     * <p>同类工具的玩家诉求原话是「聊天在大面积覆盖层下很难读」，因此界面内事件不再只发聊天栏。</p>
+     */
+    private void notifyFeedback(boolean error, String translationKey, Object... arguments) {
+        GuiScreen current = minecraft.currentScreen;
+        String message = I18n.format(translationKey, arguments);
+        if (current instanceof BlueprintPlacementScreen) {
+            ((BlueprintPlacementScreen) current).toast(error, message);
+            return;
+        }
+        if (current instanceof BlueprintBrowserScreen) {
+            ((BlueprintBrowserScreen) current).toast(error, message);
+            return;
+        }
+        notifyPlayer(translationKey, arguments);
     }
 
     private void notifyPlayer(String translationKey, Object... arguments) {

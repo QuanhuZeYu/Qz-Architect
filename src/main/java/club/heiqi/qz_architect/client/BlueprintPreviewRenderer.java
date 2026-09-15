@@ -60,6 +60,8 @@ public final class BlueprintPreviewRenderer {
             && placementController.hasPreviewFor(minecraft.theWorld)) {
             try {
                 preview.scanNextCell(minecraft.theWorld);
+                // 把只读读数推到控制台：界面每帧读它，不反查渲染器内部状态（避免 UI 依赖渲染生命周期）。
+                placementController.publishGhostStats(preview.stats());
             } catch (RuntimeException | LinkageError failure) {
                 failGhostPreview(failure);
             }

@@ -98,8 +98,14 @@ public final class BlueprintNameRules {
         return utf8Bytes(name) <= MAX_UTF8_BYTES;
     }
 
-    /** 计算字符串的 UTF-8 编码字节数。 */
-    private static int utf8Bytes(String value) {
+    /**
+     * 计算字符串的 UTF-8 编码字节数——长度口径的唯一真源。
+     *
+     * <p>公开给 UI 用：命名界面要实时显示「已用 N / 64 字节」，若界面自己另算一份
+     * （例如按键位或按 {@code String.length()}），就会与 {@link #validate} 的拒绝口径错位，
+     * 表现成「输入框允许但提交报错」。中文 3 字节/字，故 1 字符 ≥ 1 字节。</p>
+     */
+    public static int utf8Bytes(String value) {
         return value.getBytes(StandardCharsets.UTF_8).length;
     }
 }
