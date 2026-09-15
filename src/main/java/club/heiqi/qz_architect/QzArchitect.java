@@ -16,6 +16,8 @@ import cpw.mods.fml.common.event.FMLServerStoppingEvent;
     version = Tags.VERSION,
     name = QzArchitect.MOD_NAME,
     acceptedMinecraftVersions = "[1.7.10]",
+    // Mods 列表 Config 按钮的反射入口；只存类名，工厂类本身只在客户端加载（见 QzArchitectConfigGuiFactory）
+    guiFactory = "club.heiqi.qz_architect.client.config.QzArchitectConfigGuiFactory",
     dependencies = "required-after:qz_uilib@[4.10.0,5.0.0);")
 public final class QzArchitect {
 

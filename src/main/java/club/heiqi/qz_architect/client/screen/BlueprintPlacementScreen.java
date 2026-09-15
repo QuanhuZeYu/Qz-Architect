@@ -1,6 +1,5 @@
 package club.heiqi.qz_architect.client.screen;
 
-import java.util.Arrays;
 import java.util.List;
 import java.util.Objects;
 
@@ -11,6 +10,8 @@ import club.heiqi.qz_architect.blueprint.placement.PlacementBounds;
 import club.heiqi.qz_architect.blueprint.transform.OrthogonalTransform;
 import club.heiqi.qz_architect.blueprint.transform.OrthogonalTransform;
 import club.heiqi.qz_architect.client.ClientBlueprintPlacementController;
+import club.heiqi.qz_architect.client.config.QzArchitectClientConfig;
+import club.heiqi.qz_architect.client.config.QzArchitectClientConfigSchema;
 import club.heiqi.qz_architect.client.placement.ClientPlacementSession;
 import club.heiqi.qz_architect.client.placement.PlacementGhostStats;
 import club.heiqi.uilib.ui.reactive.Computed;
@@ -132,10 +133,6 @@ public final class BlueprintPlacementScreen extends McScreenBridge {
 
     private static final class PlacementSurface extends AbstractSceneHostWidget {
 
-        /** 移动步长档位（格）。 */
-        private static final List<String> MOVE_STEP_OPTIONS = Arrays.asList("1", "8", "16");
-        /** 视角步长档位（度）。 */
-        private static final List<String> ANGLE_STEP_OPTIONS = Arrays.asList("5", "45", "90");
         /** 姿态读数里的本地轴标签（与语言无关）。 */
         private static final String[] AXIS_LABELS = { "X", "Y", "Z" };
         /** 方向文案：行 = 世界轴（X/Y/Z），列 = 正/负方向。 */
@@ -153,8 +150,25 @@ public final class BlueprintPlacementScreen extends McScreenBridge {
         private final Signal<String> statusSignal;
         private final Signal<String> poseSignal;
         private final Signal<Boolean> undoEnabledSignal;
-        private final Signal<Integer> moveStepSignal = Signal.create(Integer.valueOf(1));
-        private final Signal<Integer> angleStepSignal = Signal.create(Integer.valueOf(5));
+        /**
+         * 步进档位与默认选中项。
+         *
+         * <p>档位表真源是 {@link QzArchitectClientConfigSchema} 的梯子，配置的默认步长
+         * （{@code client.defaultMoveStep} / {@code client.defaultAngleStep}）不在表内时并入，保证默认选中项
+         * 一定就是配置值。{@link SceneSegmented} 的受控量是<b>下标</b>（{@code onSelect} 上抛下标、控件绝不自己
+         * 改值），所以信号持下标、取值经 {@link #stepValue} 换算——旧实现把下标当档位值用，会让「面板显示的档位」
+         * 与「实际步长」错位（选最小档时步长读成 0，被会话按非法步长拒绝）。</p>
+         */
+        private final int defaultMoveStep = QzArchitectClientConfig.moveStepDefault();
+        private final int defaultAngleStep = QzArchitectClientConfig.angleStepDefault();
+        private final List<String> moveStepOptions = QzArchitectClientConfigSchema.ladderWith(
+            QzArchitectClientConfigSchema.MOVE_STEP_LADDER, defaultMoveStep);
+        private final List<String> angleStepOptions = QzArchitectClientConfigSchema.ladderWith(
+            QzArchitectClientConfigSchema.ANGLE_STEP_LADDER, defaultAngleStep);
+        private final Signal<Integer> moveStepIndex =
+            Signal.create(Integer.valueOf(selectedIndex(moveStepOptions, defaultMoveStep)));
+        private final Signal<Integer> angleStepIndex =
+            Signal.create(Integer.valueOf(selectedIndex(angleStepOptions, defaultAngleStep)));
         private final Signal<Boolean> forceSignal;
         private final Signal<Boolean> skipSignal;
         private final Signal<Boolean> editableSignal;
@@ -227,7 +241,7 @@ public final class BlueprintPlacementScreen extends McScreenBridge {
                 content.appendChild(BlueprintUi.boundText(
                     runtime, ghostSummarySignal, SceneThemes.foreground(runtime), 12, 34));
                 content.appendChild(stepRow(
-                    "qz_architect.placement.step.move", moveStepSignal, MOVE_STEP_OPTIONS));
+                    "qz_architect.placement.step.move", moveStepIndex, moveStepOptions));
                 content.appendChild(movementButtons());
                 content.appendChild(sectionRule());
                 content.appendChild(section("qz_architect.placement.section.transform"));
@@ -237,7 +251,7 @@ public final class BlueprintPlacementScreen extends McScreenBridge {
                 content.appendChild(section("qz_architect.placement.section.camera"));
                 content.appendChild(readout(cameraSignal));
                 content.appendChild(stepRow(
-                    "qz_architect.placement.step.angle", angleStepSignal, ANGLE_STEP_OPTIONS));
+                    "qz_architect.placement.step.angle", angleStepIndex, angleStepOptions));
                 content.appendChild(cameraButtons());
                 content.appendChild(sectionRule());
                 content.appendChild(section("qz_architect.placement.section.policy"));
@@ -258,11 +272,21 @@ public final class BlueprintPlacementScreen extends McScreenBridge {
         }
 
         int moveStep() {
-            return moveStepSignal.get().intValue();
+            return stepValue(moveStepOptions, moveStepIndex);
         }
 
         int angleStep() {
-            return angleStepSignal.get().intValue();
+            return stepValue(angleStepOptions, angleStepIndex);
+        }
+
+        /** 档位值在档位表里的下标；档位表由 {@code ladderWith} 构造，配置值必在其中。 */
+        private static int selectedIndex(List<String> options, int value) {
+            return options.indexOf(Integer.toString(value));
+        }
+
+        /** 当前选中档位值：下标 → 档位表取值（换算是唯一的，面板与控制器不再各持一套语义）。 */
+        private static int stepValue(List<String> options, Signal<Integer> index) {
+            return Integer.parseInt(options.get(index.get().intValue()));
         }
 
         void toast(boolean error, String message) {

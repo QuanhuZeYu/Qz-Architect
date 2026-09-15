@@ -14,6 +14,7 @@ import club.heiqi.qz_architect.blueprint.model.CubicCell;
 import club.heiqi.qz_architect.blueprint.placement.PlacementBounds;
 import club.heiqi.qz_architect.blueprint.transform.OrthogonalTransform;
 import club.heiqi.qz_architect.client.capture.AtomicBlueprintStore;
+import club.heiqi.qz_architect.client.config.QzArchitectClientConfig;
 import club.heiqi.qz_architect.client.placement.BlueprintFileLoader;
 import club.heiqi.qz_architect.client.placement.ClientPlacementSession;
 import club.heiqi.qz_architect.client.placement.ClientPlacementSession.CameraAngles;
@@ -506,9 +507,16 @@ public final class ClientBlueprintPlacementController {
      * 反馈归属：界面在屏时走界面 toast，否则退回聊天栏——同一事件只出现一处。
      *
      * <p>同类工具的玩家诉求原话是「聊天在大面积覆盖层下很难读」，因此界面内事件不再只发聊天栏。</p>
+     *
+     * <p>玩家关掉 {@code client.showToasts} 后全部反馈都走聊天栏（包括界面在屏时）：这是「我不想要浮层提示」
+     * 的显式选择，不是「只在没有界面时才用聊天栏」。开关值每次事件时现读，改了立即生效。</p>
      */
     private void notifyFeedback(boolean error, String translationKey, Object... arguments) {
         GuiScreen current = minecraft.currentScreen;
+        if (!QzArchitectClientConfig.showToasts()) {
+            notifyPlayer(translationKey, arguments);
+            return;
+        }
         String message = I18n.format(translationKey, arguments);
         if (current instanceof BlueprintPlacementScreen) {
             ((BlueprintPlacementScreen) current).toast(error, message);

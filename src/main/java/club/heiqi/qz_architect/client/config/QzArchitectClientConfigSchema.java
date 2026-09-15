@@ -1,0 +1,188 @@
+package club.heiqi.qz_architect.client.config;
+
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.List;
+
+import club.heiqi.config.schema.ConfigSchema;
+import club.heiqi.qz_architect.client.placement.ClientPlacementSession;
+
+/**
+ * Qz-Architect 客户端偏好 Schema（纯配置层，零 MC / LWJGL / UILib UI 依赖）。
+ *
+ * <p>5 个键同属 {@value #SECTION} 区块，全路径为 {@code client.<key>}。落点是<b>独立文件</b>
+ * {@code config/qz_architect_client.yaml}，与承载 12 项服务端解码限额的 {@code config/qz_architect.yaml}
+ * 分开存储：配置页的保存是「整份草稿写回本文件」，若两个区块同文件，客户端界面的一次保存就会重写服务端
+ * 限额文件，既与「运维写入口只有指令 /qz_architect config」的既有契约冲突，也会在联机客户端上把本地那份
+ * 无效副本呈现成可编辑的服务端限额；单机时集成服务端与客户端共用同一个 config 目录，分开存储同样更干净
+ * （服务端只读自己的文件，客户端偏好改动不触碰限额文件）。理由的完整版见 {@link QzArchitectClientConfig}。</p>
+ *
+ * <p><b>键类型为什么是 NUMBER / BOOLEAN</b>：两个步长键的语义是「下一次打开放置面板时默认选中的步长值」，
+ * 是数值而不是档位名，且 UILib 的 disk 路径按字段类型做严格 NodeType 检查——STRING / CHOICE 键在手改
+ * YAML 时漏写引号（{@code defaultMoveStep: 8}）会被判为类型错误并触发整份文件的坏文件恢复链（服务端 12 键
+ * 因此从 STRING 改回 NUMBER，取舍见 {@code QzArchitectConfigSchema}）。NUMBER 的代价只是落盘呈浮点形态
+ * （{@code 8.0} / {@code 45.0}），手改时写裸十进制整数即可。面板的档位表由 {@link #ladderWith} 把配置值
+ * 并入 {@link #MOVE_STEP_LADDER} / {@link #ANGLE_STEP_LADDER} 得到，因此配置了档位表外的合法步长（例如 4 格）
+ * 也不会被静默改写成别的档位。</p>
+ *
+ * <p>label 用键名本身、helper 写人类可读说明：UILib 配置层没有 label/helper 的语言表通道（label/helper 是
+ * 字面量），因此界面上的中英文本由 {@link QzArchitectConfigLocalization} 以代理渲染器覆盖，这里的字面量是
+ * 语言键缺失时的兜底。</p>
+ */
+public final class QzArchitectClientConfigSchema {
+
+    /** 配置区块名；全路径为 {@code client.<key>}。 */
+    public static final String SECTION = "client";
+
+    /** 放置面板移动步长的默认档位键。 */
+    public static final String DEFAULT_MOVE_STEP = "defaultMoveStep";
+    /** 放置面板视角步长的默认档位键。 */
+    public static final String DEFAULT_ANGLE_STEP = "defaultAngleStep";
+    /** 捕获状态 HUD 开关键。 */
+    public static final String SHOW_CAPTURE_HUD = "showCaptureHud";
+    /** 界面内 toast 反馈开关键。 */
+    public static final String SHOW_TOASTS = "showToasts";
+    /** 「一次性捕获提示已显示」持久化标记键。 */
+    public static final String WELCOME_SHOWN = "welcomeShown";
+
+    /** 移动步长下限（格）。 */
+    public static final int MIN_MOVE_STEP = 1;
+    /**
+     * 移动步长上限（格）。
+     *
+     * <p>与 {@link ClientPlacementSession#MAX_MOVE_STEP} 同源：单轴移动是有界步长契约，超过该上界的值
+     * 会被会话直接拒绝，因此配置取值域必须与它一致（编译期常量引用，不触发对方类初始化）。</p>
+     */
+    public static final int MAX_MOVE_STEP = ClientPlacementSession.MAX_MOVE_STEP;
+    /** 视角步长下限（度）。 */
+    public static final int MIN_ANGLE_STEP = 1;
+    /** 视角步长上限（度）：半圈是单次点击可表达的最大有意义偏转，再大等于直接翻转朝向。 */
+    public static final int MAX_ANGLE_STEP = 180;
+
+    /** 移动步长内置默认（格）；档位表外的非法/越界配置值一律回落到它。 */
+    public static final int DEFAULT_MOVE_STEP_VALUE = 8;
+    /** 视角步长内置默认（度）；档位表外的非法/越界配置值一律回落到它。 */
+    public static final int DEFAULT_ANGLE_STEP_VALUE = 45;
+
+    /** 捕获状态 HUD 内置默认：开启（HUD 是捕获过程唯一的屏上状态通道）。 */
+    public static final boolean DEFAULT_SHOW_CAPTURE_HUD = true;
+    /** 界面内 toast 内置默认：开启；关闭后反馈回到聊天栏。 */
+    public static final boolean DEFAULT_SHOW_TOASTS = true;
+    /** 一次性提示标记内置默认：未提示过。 */
+    public static final boolean DEFAULT_WELCOME_SHOWN = false;
+
+    /** 放置面板的移动步长档位表（格），保序；配置值不在表内时由 {@link #ladderWith} 并入。 */
+    public static final List<String> MOVE_STEP_LADDER =
+        Collections.unmodifiableList(Arrays.asList("1", "8", "16"));
+    /** 放置面板的视角步长档位表（度），保序。 */
+    public static final List<String> ANGLE_STEP_LADDER =
+        Collections.unmodifiableList(Arrays.asList("5", "45", "90"));
+
+    /** 5 个键名（保序）；{@link #paths()} 与代理渲染器的覆盖集合以此为准。 */
+    private static final List<String> KEYS = Collections.unmodifiableList(Arrays.asList(
+        DEFAULT_MOVE_STEP,
+        DEFAULT_ANGLE_STEP,
+        SHOW_CAPTURE_HUD,
+        SHOW_TOASTS,
+        WELCOME_SHOWN));
+
+    private QzArchitectClientConfigSchema() {}
+
+    /**
+     * 构建不可变配置 Schema。
+     *
+     * <p>两个步长键声明 {@code range}：本文件的读取路径没有服务端那种「整表 reload 校验」，range 只被配置页
+     * 的草稿校验消费（输入越界即时可见），读取路径另有同源的越界回落（{@link QzArchitectClientConfig}），
+     * 两条路径的边界值都取自本类常量。</p>
+     *
+     * @return ConfigSchema
+     */
+    public static ConfigSchema create() {
+        return ConfigSchema.builder("qz_architect")
+            .title("Qz Architect 客户端偏好")
+            .section(SECTION)
+                .title("客户端")
+                .number(DEFAULT_MOVE_STEP)
+                    .defaultValue(Double.valueOf(DEFAULT_MOVE_STEP_VALUE))
+                    .range(MIN_MOVE_STEP, MAX_MOVE_STEP)
+                    .label(DEFAULT_MOVE_STEP)
+                    .helper("放置面板「移动步长」的默认档位（格，" + MIN_MOVE_STEP + ".." + MAX_MOVE_STEP
+                            + "）。只决定下次打开面板时选中哪一档，面板内仍可临时改档；"
+                            + "档位表外的合法值会作为额外一段并入档位表")
+                    .build()
+                .number(DEFAULT_ANGLE_STEP)
+                    .defaultValue(Double.valueOf(DEFAULT_ANGLE_STEP_VALUE))
+                    .range(MIN_ANGLE_STEP, MAX_ANGLE_STEP)
+                    .label(DEFAULT_ANGLE_STEP)
+                    .helper("放置面板「视角步长」的默认档位（度，" + MIN_ANGLE_STEP + ".." + MAX_ANGLE_STEP
+                            + "）。只决定下次打开面板时选中哪一档，面板内仍可临时改档")
+                    .build()
+                .bool(SHOW_CAPTURE_HUD)
+                    .defaultValue(Boolean.valueOf(DEFAULT_SHOW_CAPTURE_HUD))
+                    .label(SHOW_CAPTURE_HUD)
+                    .helper("关闭后不再显示捕获状态 HUD；捕获流程本身与其聊天栏反馈不受影响")
+                    .build()
+                .bool(SHOW_TOASTS)
+                    .defaultValue(Boolean.valueOf(DEFAULT_SHOW_TOASTS))
+                    .label(SHOW_TOASTS)
+                    .helper("关闭后放置 / 重命名等反馈不再走界面内 toast，改为聊天栏消息")
+                    .build()
+                .bool(WELCOME_SHOWN)
+                    .defaultValue(Boolean.valueOf(DEFAULT_WELCOME_SHOWN))
+                    .label(WELCOME_SHOWN)
+                    .helper("一次性捕获提示是否已经显示过；取消勾选可在下次进入世界时再看一次")
+                    .build()
+            .endSection()
+            .build();
+    }
+
+    /**
+     * 5 个键的全路径（保序，{@code client.<key>}）。
+     *
+     * @return 不可变全路径列表
+     */
+    public static List<String> paths() {
+        List<String> paths = new ArrayList<String>(KEYS.size());
+        for (String key : KEYS) {
+            paths.add(path(key));
+        }
+        return Collections.unmodifiableList(paths);
+    }
+
+    /**
+     * 键名转全路径。
+     *
+     * @param key 5 个键之一
+     * @return {@code client.<key>}
+     */
+    public static String path(String key) {
+        return SECTION + "." + key;
+    }
+
+    /**
+     * 把配置里的步长值并入档位表：已存在则原样返回，不存在则按升序插入，保证该值一定有一段可选中。
+     *
+     * @param ladder 现成档位表（升序十进制整数文本）
+     * @param value  配置值
+     * @return 不可变档位表（含 value）
+     */
+    public static List<String> ladderWith(List<String> ladder, int value) {
+        List<String> merged = new ArrayList<String>(ladder.size() + 1);
+        boolean inserted = false;
+        for (String option : ladder) {
+            int current = Integer.parseInt(option);
+            if (current == value) {
+                inserted = true;
+            } else if (!inserted && value < current) {
+                merged.add(Integer.toString(value));
+                inserted = true;
+            }
+            merged.add(option);
+        }
+        if (!inserted) {
+            merged.add(Integer.toString(value));
+        }
+        return Collections.unmodifiableList(merged);
+    }
+}

@@ -21,6 +21,7 @@ import club.heiqi.qz_architect.client.capture.AtomicBlueprintStore;
 import club.heiqi.qz_architect.client.capture.CapturePreview;
 import club.heiqi.qz_architect.client.capture.CapturePreviewSession;
 import club.heiqi.qz_architect.client.capture.CaptureRegion;
+import club.heiqi.qz_architect.client.config.QzArchitectClientConfig;
 import club.heiqi.qz_architect.client.screen.BlueprintNameScreen;
 import club.heiqi.qz_architect.integration.minecraft.LegacyBlockStateAdapter;
 import club.heiqi.qz_architect.integration.minecraft.MinecraftTileEntityDataAdapter;
@@ -81,7 +82,6 @@ public final class ClientBlueprintCaptureController {
     private int firstZ;
     private final CapturePreviewSession previewSession = new CapturePreviewSession();
     private boolean advanceKeyWasPressed;
-    private boolean welcomeShown;
     private long nextRequestId = 1L;
     private long pendingRequestId;
     private CaptureCall pendingCapture;
@@ -156,18 +156,19 @@ public final class ClientBlueprintCaptureController {
     }
 
     /**
-     * 一次性可发现性提示（每次启动提示一次）。
+     * 一次性可发现性提示（真正只提示一次，跨启动持久化）。
      *
      * <p>Q1 的兜底可发现性：装完模组不按任何键，也要知道「模组装上了、当前键是哪个、在哪改」。</p>
      *
-     * <p><b>已知边界</b>：真正「只提示一次」需要持久化宿主（配置文件或存档数据），属配置界面层
-     * （Q8）的范围；本批先做「每次启动一次」，不为一句提示新引入写盘面。</p>
+     * <p>标记落在客户端偏好文件 {@code client.welcomeShown}（配置界面层 Q8 的产物），因此不再像本批之前那样
+     * 「每次启动提示一次」。写盘失败只让下次启动再提示一次：调用点在 tick 内，{@code markWelcomeShown} 内部
+     * 吞掉异常并先把进程内快照置为已提示，同一会话不会重复刷屏。玩家想再看一次时，在配置页取消勾选该键即可。</p>
      */
     private void announceOnce() {
-        if (welcomeShown) {
+        if (QzArchitectClientConfig.welcomeShown()) {
             return;
         }
-        welcomeShown = true;
+        QzArchitectClientConfig.markWelcomeShown();
         int keyCode = advanceKey.getKeyCode();
         if (keyCode == Keyboard.KEY_NONE) {
             notifyPlayer("qz_architect.capture.welcome_unbound");

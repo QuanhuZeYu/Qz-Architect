@@ -4,8 +4,10 @@ import club.heiqi.qz_architect.client.BlueprintPreviewRenderer;
 import club.heiqi.qz_architect.client.CaptureStatusHud;
 import club.heiqi.qz_architect.client.ClientBlueprintCaptureController;
 import club.heiqi.qz_architect.client.ClientBlueprintPlacementController;
+import club.heiqi.qz_architect.client.config.QzArchitectClientConfig;
 import club.heiqi.uilib.ui.hud.api.HudRegistration;
 import cpw.mods.fml.common.event.FMLInitializationEvent;
+import cpw.mods.fml.common.event.FMLPreInitializationEvent;
 import net.minecraft.client.Minecraft;
 
 /** Client-side lifecycle boundary. */
@@ -14,6 +16,19 @@ public final class ClientProxy extends CommonProxy {
     private ClientBlueprintPlacementController placementController;
     /** HUD 注册句柄常驻：断线、换世界都不重注册，也不 close。 */
     private HudRegistration captureStatusHud;
+
+    /**
+     * 客户端偏好权威与公共初始化同批建立。
+     *
+     * <p>{@link CommonProxy#preInit} 先起服务端限额（{@code config/qz_architect.yaml}），随后本方法再起客户端
+     * 偏好（{@code config/qz_architect_client.yaml}）：两个文件、两个 manager，读写互不影响。放在 preInit 是因为
+     * 配置页随时可能被打开，且 HUD / 反馈开关在 init 注册 HUD 之前就必须可读。</p>
+     */
+    @Override
+    public void preInit(FMLPreInitializationEvent event) {
+        super.preInit(event);
+        QzArchitectClientConfig.bootstrap(event.getModConfigurationDirectory());
+    }
 
     @Override
     public void init(FMLInitializationEvent event) {

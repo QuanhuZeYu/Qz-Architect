@@ -1,5 +1,6 @@
 package club.heiqi.qz_architect.client;
 
+import club.heiqi.qz_architect.client.config.QzArchitectClientConfig;
 import club.heiqi.uilib.ui.hud.api.ClientHudService;
 import club.heiqi.uilib.ui.hud.api.HudAnchor;
 import club.heiqi.uilib.ui.hud.api.HudRegistration;
@@ -25,6 +26,11 @@ import club.heiqi.uilib.ui.scene.runtime.SceneRuntime;
  * <h3>空态即隐藏</h3>
  * <p>没有进行中的选区时不显示这条 HUD（{@code statusLine} 为空 → 内容不挂载 → 窗口尺寸为零
  * 即不绘制）。常驻一行「未开始」对不捕获的玩家是纯噪声；可发现性由首次进入世界的一次性提示承担。</p>
+ *
+ * <h3>可见性由客户端偏好驱动</h3>
+ * <p>玩家可在 Mods 列表的配置页关掉这条 HUD（{@code client.showCaptureHud}）。偏好的运行时载体是
+ * {@link QzArchitectClientConfig} 的静态快照，其 {@code preferenceRevision()} 是失效通道：派生体里读一次
+ * 即建立依赖边，配置页保存后由信号驱动重派生——不是每帧重算，也不是只在注册时判一次的静态开关。</p>
  */
 public final class CaptureStatusHud implements HudWindowFactory {
 
@@ -63,7 +69,7 @@ public final class CaptureStatusHud implements HudWindowFactory {
             root,
             Computed.create(
                 Boolean.FALSE,
-                () -> Boolean.valueOf(!statusLine.get().isEmpty())),
+                () -> Boolean.valueOf(isVisible())),
             () -> {
                 SceneNode line = new SceneNode();
                 line.setHitTestable(false);
@@ -73,5 +79,16 @@ public final class CaptureStatusHud implements HudWindowFactory {
                 return line;
             });
         return root;
+    }
+
+    /**
+     * 可见性：偏好开启且存在进行中的选区。
+     *
+     * <p>先读一次偏好变更信号：派生体因此订阅「偏好变过」，开关翻转后重派生；快照值本身取自
+     * {@link QzArchitectClientConfig}，不由信号承载，避免调度器尚未 flush 时读到旧值。</p>
+     */
+    private boolean isVisible() {
+        QzArchitectClientConfig.preferenceRevision().get();
+        return QzArchitectClientConfig.showCaptureHud() && !statusLine.get().isEmpty();
     }
 }
