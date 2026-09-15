@@ -1,11 +1,14 @@
 package club.heiqi.qz_architect.client.screen;
 
+import java.util.Arrays;
+import java.util.List;
 import java.util.Objects;
 
 import org.lwjgl.input.Keyboard;
 
 import club.heiqi.qz_architect.blueprint.model.BlueprintHeader;
 import club.heiqi.qz_architect.blueprint.placement.PlacementBounds;
+import club.heiqi.qz_architect.blueprint.transform.OrthogonalTransform;
 import club.heiqi.qz_architect.blueprint.transform.OrthogonalTransform;
 import club.heiqi.qz_architect.client.ClientBlueprintPlacementController;
 import club.heiqi.qz_architect.client.placement.ClientPlacementSession;
@@ -17,6 +20,7 @@ import club.heiqi.uilib.ui.scene.control.SceneButton;
 import club.heiqi.uilib.ui.scene.control.SceneButtonVariant;
 import club.heiqi.uilib.ui.scene.control.SceneScrollContainer;
 import club.heiqi.uilib.ui.scene.control.SceneToast;
+import club.heiqi.uilib.ui.scene.control.SceneSegmented;
 import club.heiqi.uilib.ui.scene.control.SceneToggle;
 import club.heiqi.uilib.ui.scene.control.SceneTooltip;
 import club.heiqi.uilib.ui.scene.host.AbstractSceneHostWidget;
@@ -61,13 +65,14 @@ public final class BlueprintPlacementScreen extends McScreenBridge {
         }
         switch (action.type) {
             case UiAction.MOVE:
-                controller.movePlayerSpace(action.first, action.second, action.third);
+                controller.movePlayerSpace(
+                    action.first, action.second, action.third, surface.moveStep());
                 return;
             case UiAction.YAW:
-                controller.adjustYaw(action.first);
+                controller.adjustYaw(action.first * surface.angleStep());
                 return;
             case UiAction.PITCH:
-                controller.adjustPitch(action.first);
+                controller.adjustPitch(action.first * surface.angleStep());
                 return;
             case UiAction.FORCE:
                 controller.setForce(action.force);
@@ -80,6 +85,9 @@ public final class BlueprintPlacementScreen extends McScreenBridge {
                 return;
             case UiAction.RESET_TRANSFORM:
                 controller.resetTransform();
+                return;
+            case UiAction.UNDO:
+                controller.undoTransform();
                 return;
             case UiAction.SUBMIT:
                 controller.submitPlacement();
@@ -124,12 +132,29 @@ public final class BlueprintPlacementScreen extends McScreenBridge {
 
     private static final class PlacementSurface extends AbstractSceneHostWidget {
 
+        /** 移动步长档位（格）。 */
+        private static final List<String> MOVE_STEP_OPTIONS = Arrays.asList("1", "8", "16");
+        /** 视角步长档位（度）。 */
+        private static final List<String> ANGLE_STEP_OPTIONS = Arrays.asList("5", "45", "90");
+        /** 姿态读数里的本地轴标签（与语言无关）。 */
+        private static final String[] AXIS_LABELS = { "X", "Y", "Z" };
+        /** 方向文案：行 = 世界轴（X/Y/Z），列 = 正/负方向。 */
+        private static final String[][] DIRECTION_KEYS = {
+            { "qz_architect.placement.pose.east", "qz_architect.placement.pose.west" },
+            { "qz_architect.placement.pose.up", "qz_architect.placement.pose.down" },
+            { "qz_architect.placement.pose.south", "qz_architect.placement.pose.north" },
+        };
+
         private final SceneNode root;
         private final Signal<String> fileSignal;
         private final Signal<String> boundsSignal;
         private final Signal<String> sizeSignal;
         private final Signal<String> cameraSignal;
         private final Signal<String> statusSignal;
+        private final Signal<String> poseSignal;
+        private final Signal<Boolean> undoEnabledSignal;
+        private final Signal<Integer> moveStepSignal = Signal.create(Integer.valueOf(1));
+        private final Signal<Integer> angleStepSignal = Signal.create(Integer.valueOf(5));
         private final Signal<Boolean> forceSignal;
         private final Signal<Boolean> skipSignal;
         private final Signal<Boolean> editableSignal;
@@ -149,6 +174,8 @@ public final class BlueprintPlacementScreen extends McScreenBridge {
             sizeSignal = Signal.create("");
             cameraSignal = Signal.create("");
             statusSignal = Signal.create("");
+            poseSignal = Signal.create("");
+            undoEnabledSignal = Signal.create(Boolean.FALSE);
             forceSignal = Signal.create(Boolean.FALSE);
             skipSignal = Signal.create(Boolean.FALSE);
             editableSignal = Signal.create(Boolean.TRUE);
@@ -199,13 +226,18 @@ public final class BlueprintPlacementScreen extends McScreenBridge {
                     30));
                 content.appendChild(BlueprintUi.boundText(
                     runtime, ghostSummarySignal, SceneThemes.foreground(runtime), 12, 34));
+                content.appendChild(stepRow(
+                    "qz_architect.placement.step.move", moveStepSignal, MOVE_STEP_OPTIONS));
                 content.appendChild(movementButtons());
                 content.appendChild(sectionRule());
                 content.appendChild(section("qz_architect.placement.section.transform"));
+                content.appendChild(readout(poseSignal));
                 content.appendChild(transformButtons());
                 content.appendChild(sectionRule());
                 content.appendChild(section("qz_architect.placement.section.camera"));
                 content.appendChild(readout(cameraSignal));
+                content.appendChild(stepRow(
+                    "qz_architect.placement.step.angle", angleStepSignal, ANGLE_STEP_OPTIONS));
                 content.appendChild(cameraButtons());
                 content.appendChild(sectionRule());
                 content.appendChild(section("qz_architect.placement.section.policy"));
@@ -223,6 +255,14 @@ public final class BlueprintPlacementScreen extends McScreenBridge {
         @Override
         protected SceneNode getRoot() {
             return root;
+        }
+
+        int moveStep() {
+            return moveStepSignal.get().intValue();
+        }
+
+        int angleStep() {
+            return angleStepSignal.get().intValue();
         }
 
         void toast(boolean error, String message) {
@@ -262,22 +302,38 @@ public final class BlueprintPlacementScreen extends McScreenBridge {
             column.setPreferredHeight(73);
             SceneNode yaw = controlRow();
             mountButton(yaw, "qz_architect.placement.camera.yaw_negative", editableSignal,
-                new UiAction(UiAction.YAW, -5, 0, 0), 0);
+                new UiAction(UiAction.YAW, -1, 0, 0), 0);
             mountButton(yaw, "qz_architect.placement.camera.yaw_positive", editableSignal,
-                new UiAction(UiAction.YAW, 5, 0, 0), 0);
+                new UiAction(UiAction.YAW, 1, 0, 0), 0);
             column.appendChild(yaw);
             SceneNode pitch = controlRow();
             mountButton(pitch, "qz_architect.placement.camera.pitch_negative", editableSignal,
-                new UiAction(UiAction.PITCH, -5, 0, 0), 0);
+                new UiAction(UiAction.PITCH, -1, 0, 0), 0);
             mountButton(pitch, "qz_architect.placement.camera.pitch_positive", editableSignal,
-                new UiAction(UiAction.PITCH, 5, 0, 0), 0);
+                new UiAction(UiAction.PITCH, 1, 0, 0), 0);
             column.appendChild(pitch);
             return column;
         }
 
+        /** 步长档位行：标签 + 分段控件（不摆「每档一个按钮」，那是同类工具一致避开的形态）。 */
+        private SceneNode stepRow(String labelKey, Signal<Integer> selected, List<String> options) {
+            SceneNode row = SceneNode.row(8);
+            row.setFillParentWidth(true);
+            row.setPreferredHeight(30);
+            row.setCrossAxisAlign(CrossAxisAlign.CENTER);
+            row.appendChild(BlueprintUi.text(
+                runtime, I18n.format(labelKey), SceneThemes.mutedForeground(runtime), 11, 16));
+            BlueprintUi.mount(runtime, row, SceneSegmented.create(runtime, new SceneSegmented.Props(
+                selected,
+                options,
+                editableSignal,
+                index -> selected.set(Integer.valueOf(index)))));
+            return row;
+        }
+
         private SceneNode transformButtons() {
             SceneNode column = SceneNode.column(5);
-            column.setPreferredHeight(112);
+            column.setPreferredHeight(151);
             SceneNode rotations = controlRow();
             mountButton(rotations, "qz_architect.placement.transform.rotate_x", editableSignal,
                 new UiAction(UiAction.TRANSFORM, 0, 0, 0), 104);
@@ -294,9 +350,12 @@ public final class BlueprintPlacementScreen extends McScreenBridge {
             mountButton(mirrors, "qz_architect.placement.transform.mirror_z", editableSignal,
                 new UiAction(UiAction.TRANSFORM, 5, 0, 0), 104);
             column.appendChild(mirrors);
-            SceneNode reset = controlRow();
+            SceneNode reset = SceneNode.row(6);
+            reset.setPreferredHeight(34);
             mountButton(reset, "qz_architect.placement.transform.reset", editableSignal,
-                new UiAction(UiAction.RESET_TRANSFORM, 0, 0, 0), 324);
+                new UiAction(UiAction.RESET_TRANSFORM, 0, 0, 0), 154);
+            mountButton(reset, "qz_architect.placement.transform.undo", undoEnabledSignal,
+                new UiAction(UiAction.UNDO, 0, 0, 0), 154);
             column.appendChild(reset);
             return column;
         }
@@ -513,6 +572,10 @@ public final class BlueprintPlacementScreen extends McScreenBridge {
                 Float.valueOf(session.getPitchOffset())));
             statusSignal.set(I18n.format(statusKey));
             statusHintSignal.set(statusHint(statusKey));
+            poseSignal.set(I18n.format(
+                "qz_architect.placement.readout.pose", describePose(session.getTransform())));
+            undoEnabledSignal.set(Boolean.valueOf(
+                !session.isSubmitting() && session.canUndoTransform()));
             forceSignal.set(Boolean.valueOf(session.isForce()));
             skipSignal.set(Boolean.valueOf(session.isSkipUnplaceable()));
             editableSignal.set(Boolean.valueOf(!session.isSubmitting()));
@@ -521,6 +584,39 @@ public final class BlueprintPlacementScreen extends McScreenBridge {
 
         private SceneNode rule(ReadableSignal<Integer> color) {
             return BlueprintUi.rule(runtime, color);
+        }
+
+        /**
+         * 姿态读数：三个本地轴各自映射到的世界方向 + 是否含镜像。
+         *
+         * <p>用轴映射而不是「Y 270°」这类角度：带符号置换矩阵分解成（轴, 角度）依赖旋转正方向的
+         * 约定，方向写反比不写更糟；轴映射是无歧义的完备描述。已穷举验证 48 个正交变换的读数
+         * 两两不同，不会把两个不同姿态显示成同一条。</p>
+         */
+        private static String describePose(OrthogonalTransform transform) {
+            StringBuilder builder = new StringBuilder();
+            for (int column = 0; column < 3; column++) {
+                if (column > 0) {
+                    builder.append(" · ");
+                }
+                builder.append(AXIS_LABELS[column]).append('→');
+                builder.append(directionLabel(transform, column));
+            }
+            builder.append(" · ").append(I18n.format(transform.determinant() < 0
+                ? "qz_architect.placement.pose.mirrored"
+                : "qz_architect.placement.pose.unmirrored"));
+            return builder.toString();
+        }
+
+        /** 第 column 个本地轴映射到的世界方向（符号置换矩阵每列恰有一个非零单位分量）。 */
+        private static String directionLabel(OrthogonalTransform transform, int column) {
+            for (int row = 0; row < 3; row++) {
+                int value = transform.get(row, column);
+                if (value != 0) {
+                    return I18n.format(DIRECTION_KEYS[row][value > 0 ? 0 : 1]);
+                }
+            }
+            throw new IllegalArgumentException("Orthogonal transform column has no unit component");
         }
 
         /**
@@ -583,6 +679,7 @@ public final class BlueprintPlacementScreen extends McScreenBridge {
         private static final int TRANSFORM = 7;
         private static final int RESET_TRANSFORM = 8;
         private static final int SKIP = 9;
+        private static final int UNDO = 10;
 
         private final int type;
         private final int first;

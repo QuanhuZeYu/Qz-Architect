@@ -213,6 +213,66 @@ public class ClientPlacementFilesAndSessionTest {
     }
 
     @Test
+    public void transformUndoStepsBackThroughTheAppliedSequence() throws Exception {
+        Path game = temporaryFolder.newFolder("undo-game").toPath();
+        writeBlueprint(game, "undo.qzbp", emptyBlueprint("undo", 2, 3, 4));
+        BlueprintFileLoader loader = new BlueprintFileLoader(game);
+        LoadedBlueprint loaded = loader.load(loader.list().get(0));
+        ClientPlacementSession session = new ClientPlacementSession(
+            loaded,
+            0,
+            PlacementBounds.at(10, 20, 30, 2, 3, 4));
+
+        assertFalse(session.canUndoTransform());
+        assertFalse(session.undoTransform());
+
+        session.applyTransform(OrthogonalTransform.quarterTurnY());
+        OrthogonalTransform afterOne = session.getTransform();
+        session.applyTransform(OrthogonalTransform.quarterTurnY());
+        assertTrue(session.canUndoTransform());
+        assertFalse(afterOne.equals(session.getTransform()));
+
+        assertTrue(session.undoTransform());
+        assertEquals(afterOne, session.getTransform());
+        assertEquals(4L, session.getBounds().sizeX());
+        assertEquals(3L, session.getBounds().sizeY());
+        assertEquals(2L, session.getBounds().sizeZ());
+
+        assertTrue(session.undoTransform());
+        assertTrue(session.getTransform().isIdentity());
+        assertEquals(2L, session.getBounds().sizeX());
+        assertFalse(session.canUndoTransform());
+    }
+
+    @Test
+    public void stepMoveAdvancesExactlyTheRequestedUnitsOnOneAxis() throws Exception {
+        Path game = temporaryFolder.newFolder("step-game").toPath();
+        writeBlueprint(game, "step.qzbp", emptyBlueprint("step", 2, 2, 2));
+        BlueprintFileLoader loader = new BlueprintFileLoader(game);
+        LoadedBlueprint loaded = loader.load(loader.list().get(0));
+        ClientPlacementSession session = new ClientPlacementSession(
+            loaded,
+            0,
+            PlacementBounds.at(10, 20, 30, 2, 2, 2));
+
+        // yaw 0 -> facing 0：right 轴映射到 -X，因此 right = -1 时 X 增大。
+        session.movePlayerSpace(-1, 0, 0, 16, 0.0F);
+        assertEquals(10 + 16, session.getBounds().minX());
+        session.movePlayerSpace(0, 1, 0, 8, 0.0F);
+        assertEquals(20 + 8, session.getBounds().minY());
+        assertEquals(30, session.getBounds().minZ());
+
+        assertThrows(
+            IllegalArgumentException.class, () -> session.movePlayerSpace(1, 0, 0, 0, 0.0F));
+        assertThrows(
+            IllegalArgumentException.class,
+            () -> session.movePlayerSpace(1, 0, 0, ClientPlacementSession.MAX_MOVE_STEP + 1, 0.0F));
+        // 方向仍然不许斜向：步长只放大幅度，不放宽单轴契约。
+        assertThrows(
+            IllegalArgumentException.class, () -> session.movePlayerSpace(1, 1, 0, 4, 0.0F));
+    }
+
+    @Test
     public void loaderExposesHeaderDisplayNameAndFallsBackToFileName() throws Exception {
         Path game = temporaryFolder.newFolder("display-game").toPath();
         writeBlueprint(game, "named.qzbp", namedBlueprint("named", "我的房子", 1, 1, 1));

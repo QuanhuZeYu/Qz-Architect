@@ -210,14 +210,30 @@ public final class ClientBlueprintPlacementController {
         }
     }
 
-    public void movePlayerSpace(int right, int up, int forward) {
+    /** 单轴有界步长移动；步长由界面给出，控制器不自行决定。 */
+    public void movePlayerSpace(int right, int up, int forward, int step) {
         if (session == null || minecraft.thePlayer == null) {
             return;
         }
         try {
-            session.movePlayerSpace(right, up, forward, minecraft.thePlayer.rotationYaw);
+            session.movePlayerSpace(right, up, forward, step, minecraft.thePlayer.rotationYaw);
             refreshScreen("qz_architect.placement.status.ready");
         } catch (IllegalArgumentException | IllegalStateException failure) {
+            refreshScreen("qz_architect.placement.status.out_of_bounds");
+        }
+    }
+
+    /** 撤销最近一次变换；没有历史时面板按钮本就是禁用的，这里只做防御。 */
+    public void undoTransform() {
+        if (session == null) {
+            return;
+        }
+        try {
+            if (session.undoTransform()) {
+                refreshScreen("qz_architect.placement.status.ready");
+            }
+        } catch (IOException | IllegalArgumentException | IllegalStateException failure) {
+            QzArchitect.LOG.warn("Could not undo blueprint placement transform", failure);
             refreshScreen("qz_architect.placement.status.out_of_bounds");
         }
     }

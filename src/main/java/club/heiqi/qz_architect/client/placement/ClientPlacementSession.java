@@ -1,5 +1,7 @@
 package club.heiqi.qz_architect.client.placement;
 
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Objects;
 
 import club.heiqi.qz_architect.blueprint.model.Blueprint;
@@ -16,6 +18,8 @@ public final class ClientPlacementSession {
 
     public static final float CAMERA_STEP_DEGREES = 5.0F;
     private static final float MAX_PITCH_OFFSET = 85.0F;
+    /** 单次移动的最大步长；有界步长是既有契约，不放开成任意向量。 */
+    public static final int MAX_MOVE_STEP = 16;
 
     private final BlueprintFileLoader.LoadedBlueprint loadedBlueprint;
     private final int dimension;
@@ -23,6 +27,14 @@ public final class ClientPlacementSession {
     private PlacementBounds bounds;
     private Blueprint previewBlueprint;
     private OrthogonalTransform transform = OrthogonalTransform.identity();
+    /**
+     * 已应用的变换操作序列。
+     *
+     * <p>姿态的唯一真源是这份序列（而不是累积结果 {@link #transform}）：正交变换群只有 48 个元素，
+     * 从原始蓝图重新物化的成本可忽略，因此「撤销一步」= 弹出栈顶后整份重算，不需要在预览上做逆变换。
+     * 这也让姿态可以被反查与显示，而不是只能靠累积结果反推。</p>
+     */
+    private final List<OrthogonalTransform> operations = new ArrayList<OrthogonalTransform>();
     private PlacementMode placementMode = PlacementMode.STRICT;
     private boolean force;
     private float yawOffset;
@@ -89,23 +101,45 @@ public final class ClientPlacementSession {
 
     public void applyTransform(OrthogonalTransform operation) throws java.io.IOException {
         requireEditable();
-        OrthogonalTransform next = transform.then(Objects.requireNonNull(operation, "operation"));
-        Blueprint nextPreview = TransformedBlueprintMaterializer.materialize(
-            loadedBlueprint.getBlueprint(), next, stateAdapter);
-        BlueprintHeader nextHeader = nextPreview.getHeader();
-        PlacementBounds nextBounds = PlacementBounds.at(
-            bounds.minX(), bounds.minY(), bounds.minZ(),
-            nextHeader.getSizeX(), nextHeader.getSizeY(), nextHeader.getSizeZ());
-        transform = next;
-        previewBlueprint = nextPreview;
-        bounds = nextBounds;
+        operations.add(Objects.requireNonNull(operation, "operation"));
+        applyAbsoluteTransform(composeOperations());
     }
 
     public void resetTransform() throws java.io.IOException {
         requireEditable();
+        operations.clear();
         if (!transform.isIdentity()) {
             applyAbsoluteTransform(OrthogonalTransform.identity());
         }
+    }
+
+    /** @return 是否还有可撤销的变换步骤。 */
+    public boolean canUndoTransform() {
+        return !operations.isEmpty();
+    }
+
+    /**
+     * 撤销最近一次变换。
+     *
+     * @return 是否真的撤销了一步（false = 没有可撤销的历史）
+     */
+    public boolean undoTransform() throws java.io.IOException {
+        requireEditable();
+        if (operations.isEmpty()) {
+            return false;
+        }
+        operations.remove(operations.size() - 1);
+        applyAbsoluteTransform(composeOperations());
+        return true;
+    }
+
+    /** 按应用顺序重放操作序列得到当前姿态（from scratch，不从预览结果累积）。 */
+    private OrthogonalTransform composeOperations() {
+        OrthogonalTransform accumulated = OrthogonalTransform.identity();
+        for (OrthogonalTransform operation : operations) {
+            accumulated = accumulated.then(operation);
+        }
+        return accumulated;
     }
 
     private void applyAbsoluteTransform(OrthogonalTransform next) throws java.io.IOException {
@@ -126,13 +160,29 @@ public final class ClientPlacementSession {
         return bounds;
     }
 
+    /** 单格移动（步长 1 的便捷重载）。 */
     public void movePlayerSpace(int right, int up, int forward, float playerYawDegrees) {
+        movePlayerSpace(right, up, forward, 1, playerYawDegrees);
+    }
+
+    /**
+     * 单轴有界步长移动。
+     *
+     * <p>方向仍然必须是「恰好一个轴上的单位向量」，只有幅度可以按步长放大——这是既有契约
+     * （bounds 校验语义依赖单轴），不放开成任意向量。</p>
+     *
+     * @param step 步长（1..{@link #MAX_MOVE_STEP}）
+     */
+    public void movePlayerSpace(int right, int up, int forward, int step, float playerYawDegrees) {
         requireEditable();
         if (right < -1 || right > 1
             || up < -1 || up > 1
             || forward < -1 || forward > 1
             || Math.abs(right) + Math.abs(up) + Math.abs(forward) != 1) {
             throw new IllegalArgumentException("Player-space movement must be one unit on exactly one axis");
+        }
+        if (step < 1 || step > MAX_MOVE_STEP) {
+            throw new IllegalArgumentException("Player-space movement step must be within 1..MAX_MOVE_STEP");
         }
         if (Float.isNaN(playerYawDegrees) || Float.isInfinite(playerYawDegrees)) {
             throw new IllegalArgumentException("Player yaw must be finite");
@@ -160,7 +210,7 @@ public final class ClientPlacementSession {
             default:
                 throw new AssertionError(facing);
         }
-        bounds = bounds.move(deltaX, up, deltaZ);
+        bounds = bounds.move(deltaX * step, up * step, deltaZ * step);
     }
 
     public boolean isForce() {
