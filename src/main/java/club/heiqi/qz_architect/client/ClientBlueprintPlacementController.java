@@ -1,6 +1,9 @@
 package club.heiqi.qz_architect.client;
 
+import java.awt.Desktop;
 import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.List;
 import java.util.Objects;
 
@@ -42,6 +45,7 @@ public final class ClientBlueprintPlacementController {
     private WorldClient sessionWorld;
     private ClientPlacementSession session;
     private BlueprintPlacementScreen placementScreen;
+    private BlueprintBrowserScreen browserScreen;
     private long nextRequestId = 1L;
 
     public ClientBlueprintPlacementController(Minecraft minecraft) {
@@ -64,7 +68,10 @@ public final class ClientBlueprintPlacementController {
 
                 @Override
                 public void run() {
-                    minecraft.displayGuiScreen(new BlueprintBrowserScreen(ClientBlueprintPlacementController.this, entries));
+                    BlueprintBrowserScreen screen =
+                        new BlueprintBrowserScreen(ClientBlueprintPlacementController.this, entries);
+                    browserScreen = screen;
+                    minecraft.displayGuiScreen(screen);
                 }
             });
         } catch (IOException | RuntimeException failure) {
@@ -146,20 +153,58 @@ public final class ClientBlueprintPlacementController {
         refreshBrowser();
     }
 
-    private void refreshBrowser() {
+    /**
+     * 列表增量刷新。
+     *
+     * <p>只把新数据写进已开界面的列表信号，不重建 {@code GuiScreen}——旧实现每次重命名都换一个
+     * 全新界面，分页位置与滚动状态随之丢失。行本身按 {@code Entry.path} 做 keyed 复用，
+     * 未变化的文件连节点都不动。</p>
+     */
+    public void refreshBrowser() {
         try {
             final List<BlueprintFileLoader.Entry> entries = fileLoader.list();
             UiScreenManager.getInstance().enqueue(new Runnable() {
 
                 @Override
                 public void run() {
-                    minecraft.displayGuiScreen(new BlueprintBrowserScreen(
-                        ClientBlueprintPlacementController.this, entries));
+                    BlueprintBrowserScreen screen = browserScreen;
+                    if (screen != null && minecraft.currentScreen == screen) {
+                        screen.updateEntries(entries);
+                    }
                 }
             });
         } catch (IOException | RuntimeException failure) {
             QzArchitect.LOG.error("Could not refresh the local blueprint browser after rename", failure);
             notifyPlayer("qz_architect.placement.files_failed");
+        }
+    }
+
+    /**
+     * 打开蓝图目录：交给操作系统文件管理器，目录不存在时先建出来。
+     *
+     * <p>档案空态的高热诉求是「文件到底在哪」，所以这条路径同时挂在空态与工具条上。</p>
+     */
+    public void openBlueprintDirectory() {
+        Path directory = fileLoader.getDirectory();
+        try {
+            Files.createDirectories(directory);
+        } catch (IOException | RuntimeException failure) {
+            QzArchitect.LOG.error("Could not create the blueprint directory " + directory, failure);
+            notifyPlayer("qz_architect.placement.browser.folder_failed");
+            return;
+        }
+        // 走 AWT Desktop 而不是原版 Util：1.7.10 的 Util.EnumOS 在本基线里不暴露打开文件的入口。
+        // 无桌面环境（headless / 无 AWT）时明确失败，不静默什么都不做。
+        if (!Desktop.isDesktopSupported()) {
+            QzArchitect.LOG.warn("Desktop integration is unavailable; cannot open " + directory);
+            notifyPlayer("qz_architect.placement.browser.folder_failed");
+            return;
+        }
+        try {
+            Desktop.getDesktop().open(directory.toFile());
+        } catch (IOException | RuntimeException | LinkageError failure) {
+            QzArchitect.LOG.error("Could not open the blueprint directory " + directory, failure);
+            notifyPlayer("qz_architect.placement.browser.folder_failed");
         }
     }
 
@@ -259,16 +304,56 @@ public final class ClientBlueprintPlacementController {
         }
     }
 
+    /**
+     * 「取消」按钮：用户显式丢弃会话。
+     *
+     * <p>这是唯一会丢弃会话的入口；ESC 不走这里（见 {@link #onPlacementScreenClosed}）。</p>
+     */
     public void cancelPlacement() {
         clearSession();
         minecraft.displayGuiScreen(null);
     }
 
+    /**
+     * 放置界面关闭（ESC / 界面切换）：<b>保留会话</b>，只摘掉界面引用。
+     *
+     * <p>ESC 一键丢弃整个会话会把「挪了 30 格、转好姿态」的成果直接清空，是最高频的误触损失；
+     * 重新按放置键即可回到同一会话继续调整。会话失效交给既有的世界/维度校验
+     * （{@link #onClientTick}），退出世界、切维度时照旧清空。</p>
+     */
     public void onPlacementScreenClosed(BlueprintPlacementScreen screen) {
         if (placementScreen == screen) {
             placementScreen = null;
-            clearSession();
         }
+    }
+
+    /**
+     * 放置入口键的统一落点：已有会话就回到同一会话，没有才开档案。
+     *
+     * <p>与「ESC 保留会话」配套——否则保留的会话没有任何回程入口。</p>
+     */
+    public void openPlacement() {
+        if (session == null) {
+            openBrowser();
+            return;
+        }
+        if (minecraft.theWorld == null
+            || minecraft.theWorld != sessionWorld
+            || minecraft.theWorld.provider == null
+            || minecraft.theWorld.provider.dimensionId != session.getDimension()) {
+            clearSession();
+            openBrowser();
+            return;
+        }
+        final BlueprintPlacementScreen screen = new BlueprintPlacementScreen(this);
+        placementScreen = screen;
+        UiScreenManager.getInstance().enqueue(new Runnable() {
+
+            @Override
+            public void run() {
+                minecraft.displayGuiScreen(screen);
+            }
+        });
     }
 
     public void onPlacementResult(long requestId, int statusCode, long changedBlocks) {

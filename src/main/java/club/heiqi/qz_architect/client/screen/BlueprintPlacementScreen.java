@@ -9,11 +9,14 @@ import club.heiqi.qz_architect.blueprint.placement.PlacementBounds;
 import club.heiqi.qz_architect.blueprint.transform.OrthogonalTransform;
 import club.heiqi.qz_architect.client.ClientBlueprintPlacementController;
 import club.heiqi.qz_architect.client.placement.ClientPlacementSession;
+import club.heiqi.uilib.ui.reactive.Computed;
+import club.heiqi.uilib.ui.reactive.ReadableSignal;
 import club.heiqi.uilib.ui.reactive.Signal;
 import club.heiqi.uilib.ui.scene.control.SceneButton;
 import club.heiqi.uilib.ui.scene.control.SceneButtonVariant;
 import club.heiqi.uilib.ui.scene.control.SceneScrollContainer;
 import club.heiqi.uilib.ui.scene.control.SceneToggle;
+import club.heiqi.uilib.ui.scene.control.SceneTooltip;
 import club.heiqi.uilib.ui.scene.host.AbstractSceneHostWidget;
 import club.heiqi.uilib.ui.scene.host.lwjgl.LwjglInputSource;
 import club.heiqi.uilib.ui.scene.host.lwjgl.LwjglStateReader;
@@ -21,6 +24,9 @@ import club.heiqi.uilib.ui.scene.layout.CrossAxisAlign;
 import club.heiqi.uilib.ui.scene.layout.MainAxisAlign;
 import club.heiqi.uilib.ui.scene.node.SceneNode;
 import club.heiqi.uilib.ui.scene.runtime.MountHandle;
+import club.heiqi.uilib.ui.scene.theme.SceneSurfaceStyle;
+import club.heiqi.uilib.ui.scene.theme.SceneTheme;
+import club.heiqi.uilib.ui.scene.theme.SceneThemes;
 import club.heiqi.uilib.ui.screen.McScreenBridge;
 import net.minecraft.client.resources.I18n;
 
@@ -109,14 +115,6 @@ public final class BlueprintPlacementScreen extends McScreenBridge {
 
     private static final class PlacementSurface extends AbstractSceneHostWidget {
 
-        private static final int PANEL_BG = 0xED0A1116;
-        private static final int PANEL_BORDER = 0xFF385563;
-        private static final int ACCENT = 0xFF72D9C8;
-        private static final int WARNING = 0xFFFFC857;
-        private static final int TITLE = 0xFFF3F7F6;
-        private static final int MUTED = 0xFF9BB0B7;
-        private static final int READOUT_BG = 0xCC172128;
-
         private final SceneNode root;
         private final Signal<String> fileSignal;
         private final Signal<String> boundsSignal;
@@ -151,52 +149,61 @@ public final class BlueprintPlacementScreen extends McScreenBridge {
             root.setPadding(18);
             root.setHitTestable(false);
 
+            // 整个面板在 mount 构建作用域内建立：Computed/Effect/Tooltip 的归属由当前 Owner 决定，
+            // 宿主构造函数里没有 Owner，在那里建派生会退化成全局调度器托管的独立 effect，
+            // 界面关闭后仍存活并拖住整棵 runtime。mount 的返回值已 append 到 root，不能再 appendChild。
+            runtime.mount(root, this::buildPanel);
+            refresh(session, "qz_architect.placement.status.ready");
+        }
+
+        private SceneNode buildPanel() {
             SceneNode panel = SceneNode.column(10);
-            panel.setPreferredWidth(388);
-            panel.setMaxWidth(420);
+            panel.setPercentWidth(30);
+            panel.setMinWidth(340);
+            panel.setMaxWidth(440);
             panel.setFillParentHeight(true);
             panel.setPadding(16);
-            panel.setBorderWidth(1);
-            panel.setBorderColor(PANEL_BORDER);
-            panel.setCornerRadius(5);
-            panel.setBackgroundColor(PANEL_BG);
             panel.setHitTestable(false);
-            root.appendChild(panel);
+            BlueprintUi.bindSurface(runtime, panel, SceneTheme.Role.PANEL);
 
-            SceneNode accent = new SceneNode();
+            SceneNode accent = BlueprintUi.rule(runtime, SceneThemes.accent(runtime));
             accent.setPreferredHeight(3);
-            accent.setBackgroundColor(ACCENT);
-            accent.setHitTestable(false);
             panel.appendChild(accent);
-            panel.appendChild(text(I18n.format("qz_architect.placement.title"), TITLE, 23, 30));
-            panel.appendChild(boundText(fileSignal, ACCENT, 14, 24));
-            panel.appendChild(rule(PANEL_BORDER));
+            panel.appendChild(BlueprintUi.text(
+                runtime, I18n.format("qz_architect.placement.title"),
+                SceneThemes.foreground(runtime), 23, 30));
+            panel.appendChild(boundText(fileSignal, SceneThemes.accent(runtime), 14, 24));
+            panel.appendChild(rule(SceneThemes.borderDefault(runtime)));
 
             SceneScrollContainer.attach(runtime, panel, 2, 10, 0x00000000, 0, content -> {
                 content.appendChild(section("qz_architect.placement.section.position"));
                 content.appendChild(readout(boundsSignal));
-                content.appendChild(boundText(sizeSignal, MUTED, 13, 22));
-                content.appendChild(text(I18n.format("qz_architect.placement.ghost.legend"), MUTED, 11, 38));
+                content.appendChild(boundText(sizeSignal, SceneThemes.mutedForeground(runtime), 13, 22));
+                content.appendChild(BlueprintUi.text(
+                    runtime,
+                    I18n.format("qz_architect.placement.ghost.legend"),
+                    SceneThemes.mutedForeground(runtime),
+                    11,
+                    38));
                 content.appendChild(movementButtons());
-                content.appendChild(rule(0xFF263A43));
+                content.appendChild(sectionRule());
                 content.appendChild(section("qz_architect.placement.section.transform"));
                 content.appendChild(transformButtons());
-                content.appendChild(rule(0xFF263A43));
+                content.appendChild(sectionRule());
                 content.appendChild(section("qz_architect.placement.section.camera"));
                 content.appendChild(readout(cameraSignal));
                 content.appendChild(cameraButtons());
-                content.appendChild(rule(0xFF263A43));
+                content.appendChild(sectionRule());
                 content.appendChild(section("qz_architect.placement.section.policy"));
                 mountForceToggle(content);
                 mountSkipToggle(content);
-                content.appendChild(text(
-                    I18n.format("qz_architect.placement.force_warning"), WARNING, 12, 34));
+                content.appendChild(policyHint());
                 content.appendChild(statusCard());
             });
 
-            panel.appendChild(rule(PANEL_BORDER));
+            panel.appendChild(rule(SceneThemes.borderDefault(runtime)));
             panel.appendChild(actionButtons());
-            refresh(session, "qz_architect.placement.status.ready");
+            return panel;
         }
 
         @Override
@@ -209,21 +216,21 @@ public final class BlueprintPlacementScreen extends McScreenBridge {
             column.setPreferredHeight(112);
             SceneNode horizontal = controlRow();
             mountButton(horizontal, "qz_architect.placement.direction.left", editableSignal,
-                new UiAction(UiAction.MOVE, -1, 0, 0), false, 0);
+                new UiAction(UiAction.MOVE, -1, 0, 0), 0);
             mountButton(horizontal, "qz_architect.placement.direction.right", editableSignal,
-                new UiAction(UiAction.MOVE, 1, 0, 0), false, 0);
+                new UiAction(UiAction.MOVE, 1, 0, 0), 0);
             column.appendChild(horizontal);
             SceneNode vertical = controlRow();
             mountButton(vertical, "qz_architect.placement.direction.down", editableSignal,
-                new UiAction(UiAction.MOVE, 0, -1, 0), false, 0);
+                new UiAction(UiAction.MOVE, 0, -1, 0), 0);
             mountButton(vertical, "qz_architect.placement.direction.up", editableSignal,
-                new UiAction(UiAction.MOVE, 0, 1, 0), false, 0);
+                new UiAction(UiAction.MOVE, 0, 1, 0), 0);
             column.appendChild(vertical);
             SceneNode depth = controlRow();
             mountButton(depth, "qz_architect.placement.direction.backward", editableSignal,
-                new UiAction(UiAction.MOVE, 0, 0, -1), false, 0);
+                new UiAction(UiAction.MOVE, 0, 0, -1), 0);
             mountButton(depth, "qz_architect.placement.direction.forward", editableSignal,
-                new UiAction(UiAction.MOVE, 0, 0, 1), false, 0);
+                new UiAction(UiAction.MOVE, 0, 0, 1), 0);
             column.appendChild(depth);
             return column;
         }
@@ -233,15 +240,15 @@ public final class BlueprintPlacementScreen extends McScreenBridge {
             column.setPreferredHeight(73);
             SceneNode yaw = controlRow();
             mountButton(yaw, "qz_architect.placement.camera.yaw_negative", editableSignal,
-                new UiAction(UiAction.YAW, -5, 0, 0), false, 0);
+                new UiAction(UiAction.YAW, -5, 0, 0), 0);
             mountButton(yaw, "qz_architect.placement.camera.yaw_positive", editableSignal,
-                new UiAction(UiAction.YAW, 5, 0, 0), false, 0);
+                new UiAction(UiAction.YAW, 5, 0, 0), 0);
             column.appendChild(yaw);
             SceneNode pitch = controlRow();
             mountButton(pitch, "qz_architect.placement.camera.pitch_negative", editableSignal,
-                new UiAction(UiAction.PITCH, -5, 0, 0), false, 0);
+                new UiAction(UiAction.PITCH, -5, 0, 0), 0);
             mountButton(pitch, "qz_architect.placement.camera.pitch_positive", editableSignal,
-                new UiAction(UiAction.PITCH, 5, 0, 0), false, 0);
+                new UiAction(UiAction.PITCH, 5, 0, 0), 0);
             column.appendChild(pitch);
             return column;
         }
@@ -251,23 +258,23 @@ public final class BlueprintPlacementScreen extends McScreenBridge {
             column.setPreferredHeight(112);
             SceneNode rotations = controlRow();
             mountButton(rotations, "qz_architect.placement.transform.rotate_x", editableSignal,
-                new UiAction(UiAction.TRANSFORM, 0, 0, 0), false, 104);
+                new UiAction(UiAction.TRANSFORM, 0, 0, 0), 104);
             mountButton(rotations, "qz_architect.placement.transform.rotate_y", editableSignal,
-                new UiAction(UiAction.TRANSFORM, 1, 0, 0), false, 104);
+                new UiAction(UiAction.TRANSFORM, 1, 0, 0), 104);
             mountButton(rotations, "qz_architect.placement.transform.rotate_z", editableSignal,
-                new UiAction(UiAction.TRANSFORM, 2, 0, 0), false, 104);
+                new UiAction(UiAction.TRANSFORM, 2, 0, 0), 104);
             column.appendChild(rotations);
             SceneNode mirrors = controlRow();
             mountButton(mirrors, "qz_architect.placement.transform.mirror_x", editableSignal,
-                new UiAction(UiAction.TRANSFORM, 3, 0, 0), false, 104);
+                new UiAction(UiAction.TRANSFORM, 3, 0, 0), 104);
             mountButton(mirrors, "qz_architect.placement.transform.mirror_y", editableSignal,
-                new UiAction(UiAction.TRANSFORM, 4, 0, 0), false, 104);
+                new UiAction(UiAction.TRANSFORM, 4, 0, 0), 104);
             mountButton(mirrors, "qz_architect.placement.transform.mirror_z", editableSignal,
-                new UiAction(UiAction.TRANSFORM, 5, 0, 0), false, 104);
+                new UiAction(UiAction.TRANSFORM, 5, 0, 0), 104);
             column.appendChild(mirrors);
             SceneNode reset = controlRow();
             mountButton(reset, "qz_architect.placement.transform.reset", editableSignal,
-                new UiAction(UiAction.RESET_TRANSFORM, 0, 0, 0), false, 324);
+                new UiAction(UiAction.RESET_TRANSFORM, 0, 0, 0), 324);
             column.appendChild(reset);
             return column;
         }
@@ -278,12 +285,40 @@ public final class BlueprintPlacementScreen extends McScreenBridge {
             return row;
         }
 
+        /**
+         * 策略提示行：force 未开时是中性说明，开启后整行换成警示文案与警示色。
+         *
+         * <p>破坏性开关必须当场可见——不能只靠玩家记得自己点过什么。</p>
+         */
+        private SceneNode policyHint() {
+            SceneNode hint = new SceneNode();
+            hint.setText("");
+            hint.setFontSize(12);
+            hint.setPreferredHeight(34);
+            hint.setHitTestable(false);
+            runtime.bindComputed(
+                () -> I18n.format(Boolean.TRUE.equals(forceSignal.get())
+                    ? "qz_architect.placement.force_warning"
+                    : "qz_architect.placement.policy.normal"),
+                hint::setText);
+            final ReadableSignal<Integer> normal = SceneThemes.mutedForeground(runtime);
+            final ReadableSignal<Integer> warning = SceneThemes.warningText(runtime);
+            runtime.bindComputed(
+                () -> Boolean.TRUE.equals(forceSignal.get()) ? warning.get() : normal.get(),
+                hint::setTextColor);
+            return hint;
+        }
+
         private void mountForceToggle(SceneNode parent) {
-            MountHandle handle = runtime.mount(parent, SceneToggle.create(runtime, new SceneToggle.Props(
-                forceSignal,
-                Signal.create(I18n.format("qz_architect.placement.force")),
-                editableSignal,
-                next -> actionSignal.set(UiAction.force(Boolean.TRUE.equals(next))))));
+            MountHandle handle = BlueprintUi.mountTooltipped(
+                runtime,
+                parent,
+                SceneToggle.create(runtime, new SceneToggle.Props(
+                    forceSignal,
+                    Signal.create(I18n.format("qz_architect.placement.force")),
+                    editableSignal,
+                    next -> actionSignal.set(UiAction.force(Boolean.TRUE.equals(next))))),
+                Signal.create(I18n.format("qz_architect.placement.force_tooltip")));
             handle.getRoot().setPreferredHeight(30);
         }
 
@@ -303,24 +338,61 @@ public final class BlueprintPlacementScreen extends McScreenBridge {
             spacer.setFlexGrow(1);
             spacer.setHitTestable(false);
             row.appendChild(spacer);
+            // 出口统一：submitting 期间「取消」与 ESC 走同一条路——都被 editableSignal 挡住，
+            // 不给在途请求留下第二种出口（旧实现是按钮禁用、ESC 静默忽略，两者语义不一致）。
             mountButton(row, "qz_architect.placement.cancel", editableSignal,
-                new UiAction(UiAction.CANCEL, 0, 0, 0), false, 100);
-            mountButton(row, "qz_architect.placement.submit", editableSignal,
-                new UiAction(UiAction.SUBMIT, 0, 0, 0), true, 110);
+                new UiAction(UiAction.CANCEL, 0, 0, 0), 100);
+            mountSubmitButton(row);
             return row;
+        }
+
+        /**
+         * 提交按钮：{@code force} 开启时整块配方从主操作角色换成危险角色，并挂破坏性后果 tooltip。
+         *
+         * <p>配方按角色信号取，切换只重派生材质、不重建节点，也不写死色值。</p>
+         */
+        private void mountSubmitButton(SceneNode parent) {
+            final ReadableSignal<SceneSurfaceStyle> normal =
+                SceneThemes.surface(runtime, SceneTheme.Role.BUTTON_PRIMARY);
+            final ReadableSignal<SceneSurfaceStyle> dangerous =
+                SceneThemes.surface(runtime, SceneTheme.Role.BUTTON_DANGER);
+            final ReadableSignal<SceneSurfaceStyle> submitSurface = Computed.create(
+                normal.get(),
+                () -> Boolean.TRUE.equals(forceSignal.get()) ? dangerous.get() : normal.get());
+            MountHandle handle = BlueprintUi.mount(
+                runtime,
+                parent,
+                SceneButton.create(runtime, new SceneButton.Props(
+                    Signal.create(I18n.format("qz_architect.placement.submit")),
+                    editableSignal,
+                    () -> actionSignal.set(new UiAction(UiAction.SUBMIT, 0, 0, 0)),
+                    SceneButtonVariant.PRIMARY,
+                    submitSurface)));
+            SceneNode node = handle.getRoot();
+            node.setPreferredWidth(110);
+            node.setPreferredHeight(34);
+            SceneTooltip.attach(runtime, new SceneTooltip.Props(
+                node,
+                Signal.create(I18n.format("qz_architect.placement.force_submit_tooltip")),
+                forceSignal,
+                200,
+                280,
+                3));
         }
 
         private SceneNode statusCard() {
             SceneNode card = SceneNode.column(4);
             card.setPreferredHeight(58);
             card.setPadding(9);
-            card.setBorderWidth(1);
-            card.setBorderColor(ACCENT);
-            card.setCornerRadius(4);
-            card.setBackgroundColor(READOUT_BG);
             card.setHitTestable(false);
-            card.appendChild(text(I18n.format("qz_architect.placement.section.status"), MUTED, 11, 16));
-            card.appendChild(boundText(statusSignal, TITLE, 13, 24));
+            BlueprintUi.bindSurface(runtime, card, SceneTheme.Role.GROUP);
+            card.appendChild(BlueprintUi.text(
+                runtime,
+                I18n.format("qz_architect.placement.section.status"),
+                SceneThemes.mutedForeground(runtime),
+                11,
+                16));
+            card.appendChild(boundText(statusSignal, SceneThemes.foreground(runtime), 13, 24));
             return card;
         }
 
@@ -328,23 +400,25 @@ public final class BlueprintPlacementScreen extends McScreenBridge {
             SceneNode card = SceneNode.column();
             card.setPreferredHeight(38);
             card.setPadding(8);
-            card.setBorderWidth(1);
-            card.setBorderColor(0xFF263A43);
-            card.setCornerRadius(3);
-            card.setBackgroundColor(READOUT_BG);
             card.setHitTestable(false);
-            card.appendChild(boundText(value, TITLE, 14, 22));
+            BlueprintUi.bindSurface(runtime, card, SceneTheme.Role.GROUP);
+            card.appendChild(boundText(value, SceneThemes.foreground(runtime), 14, 22));
             return card;
         }
 
         private SceneNode section(String translationKey) {
-            return text(I18n.format(translationKey), ACCENT, 12, 20);
+            return BlueprintUi.text(
+                runtime, I18n.format(translationKey), SceneThemes.accent(runtime), 12, 20);
         }
 
-        private SceneNode boundText(Signal<String> value, int color, int fontSize, int height) {
-            SceneNode node = text("", color, fontSize, height);
-            runtime.bind(value, node::setText);
-            return node;
+        /** 区块之间的弱分隔线：元素级装饰槽，颜色取主题默认边框色。 */
+        private SceneNode sectionRule() {
+            return rule(SceneThemes.borderDefault(runtime));
+        }
+
+        private SceneNode boundText(
+            Signal<String> value, ReadableSignal<Integer> color, int fontSize, int height) {
+            return BlueprintUi.boundText(runtime, value, color, fontSize, height);
         }
 
         private void mountButton(
@@ -352,13 +426,12 @@ public final class BlueprintPlacementScreen extends McScreenBridge {
             String translationKey,
             Signal<Boolean> enabled,
             final UiAction action,
-            boolean primary,
             int width) {
             MountHandle handle = runtime.mount(parent, SceneButton.create(runtime, new SceneButton.Props(
                 Signal.create(I18n.format(translationKey)),
                 enabled,
                 () -> actionSignal.set(action),
-                primary ? SceneButtonVariant.PRIMARY : SceneButtonVariant.STANDARD)));
+                SceneButtonVariant.STANDARD)));
             if (width > 0) {
                 handle.getRoot().setPreferredWidth(width);
             } else {
@@ -382,7 +455,7 @@ public final class BlueprintPlacementScreen extends McScreenBridge {
             }
             PlacementBounds bounds = session.getBounds();
             BlueprintHeader header = session.getBlueprint().getHeader();
-            fileSignal.set(abbreviate(session.getFileName(), 44));
+            fileSignal.set(BlueprintUi.abbreviate(session.getFileName(), 44));
             boundsSignal.set(I18n.format(
                 "qz_architect.placement.readout.origin",
                 Integer.valueOf(bounds.minX()),
@@ -404,30 +477,8 @@ public final class BlueprintPlacementScreen extends McScreenBridge {
             runtime.flush();
         }
 
-        private static SceneNode text(String value, int color, int fontSize, int height) {
-            SceneNode node = new SceneNode();
-            node.setText(value);
-            node.setTextColor(color);
-            node.setFontSize(fontSize);
-            node.setPreferredHeight(height);
-            node.setHitTestable(false);
-            return node;
-        }
-
-        private static SceneNode rule(int color) {
-            SceneNode node = new SceneNode();
-            node.setPreferredHeight(1);
-            node.setBackgroundColor(color);
-            node.setHitTestable(false);
-            return node;
-        }
-
-        private static String abbreviate(String value, int maxCodePoints) {
-            if (value.codePointCount(0, value.length()) <= maxCodePoints) {
-                return value;
-            }
-            int end = value.offsetByCodePoints(0, maxCodePoints - 3);
-            return value.substring(0, end) + "...";
+        private SceneNode rule(ReadableSignal<Integer> color) {
+            return BlueprintUi.rule(runtime, color);
         }
     }
 

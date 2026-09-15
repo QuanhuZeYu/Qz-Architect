@@ -17,7 +17,7 @@ public final class ClientProxy extends CommonProxy {
         placementController = new ClientBlueprintPlacementController(Minecraft.getMinecraft());
         placementController.register();
         ClientBlueprintCaptureController captureController = new ClientBlueprintCaptureController(
-            Minecraft.getMinecraft(), placementController::openBrowser);
+            Minecraft.getMinecraft(), placementController::openPlacement);
         captureController.register();
         new BlueprintPreviewRenderer(captureController, placementController).register();
     }

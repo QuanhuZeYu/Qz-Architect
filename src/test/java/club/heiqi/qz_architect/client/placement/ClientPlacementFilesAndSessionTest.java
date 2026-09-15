@@ -3,6 +3,7 @@ package club.heiqi.qz_architect.client.placement;
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
@@ -55,6 +56,8 @@ public class ClientPlacementFilesAndSessionTest {
         assertEquals("Alpha.qzbp", entries.get(0).getFileName());
         assertEquals("zeta.qzbp", entries.get(1).getFileName());
         assertEquals(Files.size(entries.get(0).getPath()), entries.get(0).getByteLength());
+        assertTrue(entries.get(0).getLastModifiedMillis() > 0L);
+        assertNotNull(entries.get(0).getHeader());
         assertThrows(UnsupportedOperationException.class, () -> entries.clear());
     }
 
@@ -235,7 +238,7 @@ public class ClientPlacementFilesAndSessionTest {
         Entry entry = loader.list().get(0);
 
         assertEquals(longName, entry.getDisplayName());
-        assertEquals(longName, loader.readHeaderName(entry.getPath()));
+        assertEquals(longName, loader.readHeader(entry.getPath()).getName());
     }
 
     private static Path writeBlueprint(Path game, String fileName, Blueprint blueprint) throws Exception {

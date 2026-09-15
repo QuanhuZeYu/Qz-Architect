@@ -7,6 +7,7 @@ import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
@@ -46,7 +47,11 @@ public final class BlueprintFileLoader {
                     || !Files.isRegularFile(normalized, LinkOption.NOFOLLOW_LINKS)) {
                     continue;
                 }
-                entries.add(new Entry(normalized, Files.size(normalized), readHeaderNameOrNull(normalized)));
+                BasicFileAttributes attributes = Files.readAttributes(
+                    normalized, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+                entries.add(new Entry(
+                    normalized, attributes.size(), attributes.lastModifiedTime().toMillis(),
+                    readHeaderOrNull(normalized)));
             }
         }
         Collections.sort(entries, new Comparator<Entry>() {
@@ -85,10 +90,14 @@ public final class BlueprintFileLoader {
     }
 
     /**
-     * 轻量读取 QZBP 头部的显示名（只解析 MAGIC/version/id/name/尺寸，不消费 cell 区）。
-     * 头部损坏、name 非法或文件不再是直属普通文件时抛 {@link IOException}。
+     * 轻量读取 QZBP 头部（只解析 MAGIC/version/id/name/尺寸，不消费 cell 区）。
+     *
+     * <p>档案列表需要尺寸列，故返回整个 header 而不是单个显示名；调用方拿到的 header 是
+     * 解码期快照，文件随后被改名/覆盖时它不会自动失效——列表刷新时重新 {@link #list()} 即可。</p>
+     *
+     * <p>头部损坏、name 非法或文件不再是直属普通文件时抛 {@link IOException}。</p>
      */
-    public String readHeaderName(Path path) throws IOException {
+    public BlueprintHeader readHeader(Path path) throws IOException {
         Objects.requireNonNull(path, "path");
         Path normalized = path.toAbsolutePath().normalize();
         if (!directory.equals(normalized.getParent())
@@ -97,8 +106,7 @@ public final class BlueprintFileLoader {
             throw new IOException("Blueprint file is not a direct regular child of the blueprint directory");
         }
         try (InputStream input = new BufferedInputStream(Files.newInputStream(normalized))) {
-            BlueprintHeader header = QzbpCodec.readHeader(input, PlacementBlueprints.decodePolicy());
-            return header.getName();
+            return QzbpCodec.readHeader(input, PlacementBlueprints.decodePolicy());
         }
     }
 
@@ -106,9 +114,9 @@ public final class BlueprintFileLoader {
         return directory;
     }
 
-    private String readHeaderNameOrNull(Path path) {
+    private BlueprintHeader readHeaderOrNull(Path path) {
         try {
-            return readHeaderName(path);
+            return readHeader(path);
         } catch (IOException | RuntimeException ignored) {
             return null;
         }
@@ -118,14 +126,22 @@ public final class BlueprintFileLoader {
 
         private final Path path;
         private final long byteLength;
-        private final String displayName;
+        private final long lastModifiedMillis;
+        private final BlueprintHeader header;
 
-        private Entry(Path path, long byteLength, String displayName) {
+        private Entry(Path path, long byteLength, long lastModifiedMillis, BlueprintHeader header) {
             this.path = path;
             this.byteLength = byteLength;
-            this.displayName = displayName;
+            this.lastModifiedMillis = lastModifiedMillis;
+            this.header = header;
         }
 
+        /**
+         * 稳定标识 = 绝对规范化路径。
+         *
+         * <p>列表行按本值做 keyed 复用：刷新后未变化的文件复用原行，只有增删改名才动节点，
+         * 因此「重命名后列表不跳」不依赖额外的位置记忆。</p>
+         */
         public Path getPath() {
             return path;
         }
@@ -138,11 +154,23 @@ public final class BlueprintFileLoader {
             return byteLength;
         }
 
+        /** 文件最后修改时间（epoch 毫秒，取自 {@code BasicFileAttributes}）。 */
+        public long getLastModifiedMillis() {
+            return lastModifiedMillis;
+        }
+
         /**
-         * 头部显示名（{@code BlueprintHeader.name}）；头部读取失败时为 {@code null}，UI 应回退文件名。
+         * 头部快照（含显示名与 {@code sizeX/Y/Z}）；头部读取失败时为 {@code null}。
+         *
+         * <p>为 null 时 UI 必须回退「文件名 + 未知尺寸」，不得把 null 当成空蓝图。</p>
          */
+        public BlueprintHeader getHeader() {
+            return header;
+        }
+
+        /** 头部显示名；头部读取失败时为 {@code null}，UI 应回退文件名。 */
         public String getDisplayName() {
-            return displayName;
+            return header == null ? null : header.getName();
         }
     }
 

@@ -17,6 +17,8 @@ import club.heiqi.uilib.ui.scene.layout.CrossAxisAlign;
 import club.heiqi.uilib.ui.scene.layout.MainAxisAlign;
 import club.heiqi.uilib.ui.scene.node.SceneNode;
 import club.heiqi.uilib.ui.scene.runtime.MountHandle;
+import club.heiqi.uilib.ui.scene.theme.SceneTheme;
+import club.heiqi.uilib.ui.scene.theme.SceneThemes;
 import club.heiqi.uilib.ui.screen.McScreenBridge;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.GuiScreen;
@@ -82,14 +84,8 @@ public final class BlueprintNameScreen extends McScreenBridge {
 
     private static final class NameSurface extends AbstractSceneHostWidget {
 
-        private static final int PANEL_BG = 0xF20B1116;
-        private static final int PANEL_BORDER = 0xFF35505D;
-        private static final int ACCENT = 0xFF72D9C8;
-        private static final int TITLE = 0xFFF3F7F6;
-        private static final int MUTED = 0xFF9BB0B7;
-        private static final int ERROR = 0xFFFF8A7A;
-
         private final SceneNode root;
+        private final String skipLabel;
         private final Signal<String> textSignal;
         private final Signal<String> errorSignal;
         private final Signal<Boolean> skipRequested = Signal.create(Boolean.FALSE);
@@ -98,7 +94,7 @@ public final class BlueprintNameScreen extends McScreenBridge {
         private NameSurface(String initialValue, String skipLabel) {
             super(new LwjglInputSource(new LwjglStateReader()));
             Objects.requireNonNull(initialValue, "initialValue");
-            Objects.requireNonNull(skipLabel, "skipLabel");
+            this.skipLabel = Objects.requireNonNull(skipLabel, "skipLabel");
             textSignal = Signal.create(initialValue);
             errorSignal = Signal.create("");
 
@@ -107,22 +103,32 @@ public final class BlueprintNameScreen extends McScreenBridge {
             root.setFillParentHeight(true);
             root.setCrossAxisAlign(CrossAxisAlign.CENTER);
             root.setMainAxisAlign(MainAxisAlign.CENTER);
-            root.setBackgroundColor(0x6603070A);
+            root.setBackgroundColor(BlueprintUi.SCRIM);
 
+            // 整个面板在 mount 构建作用域内建立：Computed/Effect/Tooltip 的归属由当前 Owner 决定，
+            // 宿主构造函数里没有 Owner，在那里建派生会退化成全局调度器托管的独立 effect，
+            // 界面关闭后仍存活并拖住整棵 runtime。mount 的返回值已 append 到 root，不能再 appendChild。
+            runtime.mount(root, this::buildPanel);
+            runtime.flush();
+        }
+
+        private SceneNode buildPanel() {
             SceneNode panel = SceneNode.column(10);
             panel.setPercentWidth(62);
+            panel.setMinWidth(320);
             panel.setMaxWidth(540);
             panel.setPreferredHeight(250);
             panel.setPadding(20);
-            panel.setBorderWidth(1);
-            panel.setBorderColor(PANEL_BORDER);
-            panel.setCornerRadius(6);
-            panel.setBackgroundColor(PANEL_BG);
-            root.appendChild(panel);
+            BlueprintUi.bindSurface(runtime, panel, SceneTheme.Role.PANEL);
 
-            panel.appendChild(text(I18n.format("qz_architect.name.title"), TITLE, 23, 32));
-            panel.appendChild(text(I18n.format(
-                "qz_architect.name.hint", Integer.valueOf(BlueprintNameRules.MAX_UTF8_BYTES)), MUTED, 12, 34));
+            panel.appendChild(BlueprintUi.text(
+                runtime, I18n.format("qz_architect.name.title"), SceneThemes.foreground(runtime), 23, 32));
+            panel.appendChild(BlueprintUi.text(
+                runtime,
+                I18n.format("qz_architect.name.hint", Integer.valueOf(BlueprintNameRules.MAX_UTF8_BYTES)),
+                SceneThemes.mutedForeground(runtime),
+                12,
+                34));
 
             MountHandle input = runtime.mount(panel, SceneTextInput.create(runtime, new SceneTextInput.Props(
                 textSignal,
@@ -137,16 +143,15 @@ public final class BlueprintNameScreen extends McScreenBridge {
                 })));
             input.getRoot().setPreferredHeight(40);
 
-            SceneNode error = text("", ERROR, 12, 20);
-            runtime.bind(errorSignal, error::setText);
-            panel.appendChild(error);
+            panel.appendChild(BlueprintUi.boundText(
+                runtime, errorSignal, SceneThemes.errorText(runtime), 12, 20));
 
             SceneNode spacer = new SceneNode();
             spacer.setFlexGrow(1);
             spacer.setHitTestable(false);
             panel.appendChild(spacer);
 
-            panel.appendChild(rule());
+            panel.appendChild(BlueprintUi.rule(runtime, SceneThemes.accent(runtime)));
 
             SceneNode footer = SceneNode.row(8);
             footer.setPreferredHeight(38);
@@ -165,8 +170,7 @@ public final class BlueprintNameScreen extends McScreenBridge {
                 SceneButtonVariant.PRIMARY)));
             confirm.getRoot().setPreferredWidth(150);
             confirm.getRoot().setPreferredHeight(36);
-
-            runtime.flush();
+            return panel;
         }
 
         @Override
@@ -199,23 +203,6 @@ public final class BlueprintNameScreen extends McScreenBridge {
             return null;
         }
 
-        private static SceneNode text(String value, int color, int fontSize, int height) {
-            SceneNode node = new SceneNode();
-            node.setText(value);
-            node.setTextColor(color);
-            node.setFontSize(fontSize);
-            node.setPreferredHeight(height);
-            node.setHitTestable(false);
-            return node;
-        }
-
-        private static SceneNode rule() {
-            SceneNode node = new SceneNode();
-            node.setPreferredHeight(1);
-            node.setBackgroundColor(ACCENT);
-            node.setHitTestable(false);
-            return node;
-        }
     }
 
     private static final class NameResult {
