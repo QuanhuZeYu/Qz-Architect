@@ -57,16 +57,16 @@ public final class ClientBlueprintCaptureController {
     /**
      * 唯一的捕获键：按一次设第一角 → 再按进入预览（设第二角）→ 再按保存；潜行 + 同键取消。
      *
-     * <p>Q1 裁定「三键合并为一键」。绑定数从 3 降到 1 才是冲突面最小的形态，也才让「默认绑定」
-     * 这件事可接受——三个默认键要在 GTNH 拥挤的键位表里挑三个空闲键，冲突概率高一个量级。</p>
+     * <p>Q1 裁定「三键合并为一键」：绑定数从 3 降到 1 是冲突面最小的形态。</p>
      *
-     * <p>默认键 {@code V} 属「需用户拍板」项：GTNH 键位拥挤，真实冲突只能实机确认；换键只改这一行。
-     * 蓝图档案/放置面板的入口不在这里——那是「建筑师工具」物品（右键），见
-     * {@code club.heiqi.qz_architect.item.ArchitectItems}。</p>
+     * <p><b>默认不绑定</b>（2026-09-16 用户裁定）：GTNH 键位表拥挤，任何默认键都可能与整合包冲突，
+     * 交给玩家自己在「选项 → 控制 → Qz Architect」里指定。代价是「装完就有入口」不能靠热键达成，
+     * 因此入口由两条不依赖键位的路径兜底：建筑师工具物品（右键，可合成）与进入世界时的一次性提示
+     * （见 {@link #announceOnce()}，未绑定时给专门的改键指引）。</p>
      */
     private final KeyBinding advanceKey = new KeyBinding(
         "key.qz_architect.capture.advance",
-        Keyboard.KEY_V,
+        Keyboard.KEY_NONE,
         "key.categories.qz_architect");
     private final AtomicBlueprintStore store;
     /** 捕获过程状态行（HUD 用）：空串表示没有进行中的选区，HUD 随之隐藏。 */

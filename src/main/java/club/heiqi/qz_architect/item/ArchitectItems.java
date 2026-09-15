@@ -6,6 +6,7 @@ import club.heiqi.qz_architect.QzArchitect;
 import cpw.mods.fml.common.registry.GameRegistry;
 import net.minecraft.creativetab.CreativeTabs;
 import net.minecraft.entity.player.EntityPlayer;
+import net.minecraft.init.Items;
 import net.minecraft.item.Item;
 import net.minecraft.item.ItemStack;
 import net.minecraft.util.StatCollector;
@@ -48,10 +49,34 @@ public final class ArchitectItems {
     private ArchitectItems() {
     }
 
-    /** 注册物品；只能在 {@code FMLPreInitializationEvent} 期间调用一次。 */
+    /** 注册物品与合成表；只能在 {@code FMLPreInitializationEvent} 期间调用一次。 */
     public static void register() {
         GameRegistry.registerItem(architectTool, "architect_tool");
+        registerRecipe();
         QzArchitect.LOG.info("Registered the architect tool item");
+    }
+
+    /**
+     * 合成表：图纸（纸）+ 定位（指南针）+ 手柄（木棍）。
+     *
+     * <p>没有配方时生存玩家拿不到档案入口——捕获键本身不受影响，但「打开蓝图档案/放置面板」会
+     * 变成创造模式专属能力。配方同时承担「这个东西是干什么的」的语义提示。</p>
+     *
+     * <pre>
+     * 纸 纸 纸
+     * .  指南针 .
+     * .  木棍   .
+     * </pre>
+     */
+    private static void registerRecipe() {
+        GameRegistry.addRecipe(
+            new ItemStack(architectTool),
+            "PPP",
+            " C ",
+            " S ",
+            'P', Items.paper,
+            'C', Items.compass,
+            'S', Items.stick);
     }
 
     /**
