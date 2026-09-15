@@ -9,18 +9,16 @@ import org.junit.Test;
 
 import club.heiqi.qz_architect.blueprint.io.BlueprintDecodePolicy;
 
-/** 服务器安全配置：默认值、系统属性覆盖与 decode policy 构建。 */
+/**
+ * 服务器安全配置：配置层未 bootstrap 时（纯 JVM 测试环境）全量回落内置默认，且不得读成 0。
+ *
+ * <p>配置层就绪后的 YAML 覆盖与指令写入口留待实机验证——两者的真源是
+ * {@link QzArchitectConfigSchema} 与 {@link ServerConfigMutationService}。</p>
+ */
 public class ServerPlacementConfigTest {
 
     @After
     public void restoreDefaults() {
-        for (String key : new String[] {
-            "maxQzbpBytes", "maxNbtDepth", "maxDimension", "maxCellCount", "maxTotalStates",
-            "maxTotalStringBytes", "maxStringBytes", "maxPropertiesPerState", "maxTotalProperties",
-            "maxDiscreteYawSteps", "maxTileEntityPayloadBytes", "maxDecompressedTileEntityPayloadBytes",
-        }) {
-            System.clearProperty(ServerPlacementConfig.PROPERTY_PREFIX + key);
-        }
         ServerPlacementConfig.reload();
     }
 
@@ -33,36 +31,5 @@ public class ServerPlacementConfigTest {
         assertEquals(BlueprintDecodePolicy.strictDefaults(), ServerPlacementConfig.decodePolicy());
         assertFalse(ServerPlacementConfig.exceedsMaxQzbpBytes(16 * 1024 * 1024));
         assertTrue(ServerPlacementConfig.exceedsMaxQzbpBytes(16 * 1024 * 1024 + 1));
-    }
-
-    @Test
-    public void systemPropertiesOverrideTheDefaultsAfterReload() {
-        System.setProperty(ServerPlacementConfig.PROPERTY_PREFIX + "maxQzbpBytes", "1000");
-        System.setProperty(ServerPlacementConfig.PROPERTY_PREFIX + "maxNbtDepth", "3");
-        System.setProperty(ServerPlacementConfig.PROPERTY_PREFIX + "maxDimension", "40");
-        ServerPlacementConfig.reload();
-
-        assertEquals(1000, ServerPlacementConfig.getMaxQzbpBytes());
-        assertEquals(3, ServerPlacementConfig.getMaxNbtDepth());
-        assertEquals(40L, ServerPlacementConfig.decodePolicy().getMaxDimension());
-        assertEquals(
-            BlueprintDecodePolicy.STRICT_MAX_CELL_COUNT,
-            ServerPlacementConfig.decodePolicy().getMaxCellCount());
-        assertTrue(ServerPlacementConfig.exceedsMaxQzbpBytes(1001));
-        assertFalse(ServerPlacementConfig.exceedsMaxQzbpBytes(1000));
-    }
-
-    @Test
-    public void invalidPropertiesFallBackToDefaults() {
-        System.setProperty(ServerPlacementConfig.PROPERTY_PREFIX + "maxQzbpBytes", "not-a-number");
-        System.setProperty(ServerPlacementConfig.PROPERTY_PREFIX + "maxNbtDepth", "0");
-        System.setProperty(ServerPlacementConfig.PROPERTY_PREFIX + "maxDimension", "-5");
-        ServerPlacementConfig.reload();
-
-        assertEquals(16 * 1024 * 1024, ServerPlacementConfig.getMaxQzbpBytes());
-        assertEquals(16, ServerPlacementConfig.getMaxNbtDepth());
-        assertEquals(
-            BlueprintDecodePolicy.STRICT_MAX_DIMENSION,
-            ServerPlacementConfig.decodePolicy().getMaxDimension());
     }
 }

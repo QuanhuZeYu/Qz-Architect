@@ -1,0 +1,266 @@
+package club.heiqi.qz_architect.integration;
+
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Set;
+
+import club.heiqi.config.ConfigException;
+import club.heiqi.config.runtime.ConfigManager;
+import club.heiqi.config.runtime.DraftBuffer;
+import club.heiqi.config.runtime.SaveOutcome;
+import club.heiqi.config.runtime.ValidationResult;
+import club.heiqi.config.schema.FieldConstraints;
+import club.heiqi.config.schema.FieldSpec;
+import club.heiqi.config.schema.FieldType;
+
+/**
+ * 服务端指令对 YAML 权威的受限事务修改入口。
+ *
+ * <p>白名单 = {@link QzArchitectConfigSchema#paths()} 的 12 个 {@code server.*} 键，且只接受 NUMBER：
+ * 未知键、非 NUMBER、非整数、越界都有明确回执，不静默失败。写入走 UILib 的
+ * {@code openDraft → setDraft → save} 事务；事务成功后调 {@link ServerPlacementConfig#reload()}
+ * 刷新运行态 static 快照，新值立即生效。</p>
+ */
+public final class ServerConfigMutationService {
+
+    private static final Set<String> WRITABLE_PATHS = Collections.unmodifiableSet(
+            new LinkedHashSet<String>(QzArchitectConfigSchema.paths()));
+
+    /**
+     * 运行期改动不会作用于已构造实例的键。
+     *
+     * <p>{@code MinecraftTileEntityDataAdapter} 的无参构造在实例创建时把这两个值固化成字段，
+     * 而 {@code ServerBlueprintPlacementManager} 持有的是类加载期构造的共享实例（设计稿把
+     * 「每 job 新建带参适配器」列为独立的快照化改造步骤，尚未落地）。刷新 static 快照不足以让
+     * 它们生效，因此回执必须说明需要重启——运维看回执做决策，回执说生效就必须真生效。</p>
+     */
+    private static final Set<String> RESTART_COUPLED_PATHS = Collections.unmodifiableSet(
+            new LinkedHashSet<String>(Arrays.asList(
+                    QzArchitectConfigSchema.path(QzArchitectConfigSchema.MAX_NBT_DEPTH),
+                    QzArchitectConfigSchema.path(
+                            QzArchitectConfigSchema.MAX_DECOMPRESSED_TILE_ENTITY_PAYLOAD_BYTES))));
+
+    private final ConfigManager manager;
+
+    /** @param manager 已启动且由 QzArchitectConfigBootstrap 持有的 Authority manager */
+    public ServerConfigMutationService(ConfigManager manager) {
+        if (manager == null) {
+            throw new IllegalArgumentException("manager must not be null");
+        }
+        this.manager = manager;
+    }
+
+    /** @return 当前 QzArchitectConfigBootstrap manager 对应的生产服务 */
+    public static ServerConfigMutationService fromBootstrap() {
+        ConfigManager manager = QzArchitectConfigBootstrap.manager();
+        if (manager == null) {
+            throw new IllegalStateException("QzArchitectConfigBootstrap.manager() is null");
+        }
+        return new ServerConfigMutationService(manager);
+    }
+
+    /** 列出 12 个 server 键当前值，可按完整 path 前缀过滤。 */
+    public Result list(String prefix) {
+        String filter = prefix == null ? "" : prefix;
+        List<String> lines = new ArrayList<String>();
+        for (String path : WRITABLE_PATHS) {
+            if (path.startsWith(filter)) {
+                lines.add(formatValue(path, manager.authority().get(path)));
+            }
+        }
+        if (lines.isEmpty()) {
+            lines.add("没有匹配 \"" + filter + "\" 的键，可用 /qz_architect config list 查看全部 12 键");
+        }
+        return Result.success(lines);
+    }
+
+    /** 读取白名单字段。 */
+    public Result get(String path) {
+        String error = validatePath(path);
+        if (error != null) {
+            return Result.failure(error);
+        }
+        return Result.success(Collections.singletonList(formatValue(path, manager.authority().get(path))));
+    }
+
+    /** 严格按 schema FieldType / range 解析，并经 UILib draft/save 事务提交；成功后立即刷新运行态快照。 */
+    public Result set(String path, String rawValue) {
+        String error = validatePath(path);
+        if (error != null) {
+            return Result.failure(error);
+        }
+        FieldSpec field = manager.schema().field(path);
+        ParseResult parsed = parseNumber(field, rawValue);
+        if (!parsed.success) {
+            return Result.failure(parsed.error);
+        }
+
+        Object previous = manager.authority().get(path);
+        DraftBuffer draft = manager.openDraft();
+        draft.setDraft(path, parsed.value);
+        SaveOutcome outcome = manager.save(draft);
+        if (!outcome.isSuccess()) {
+            return Result.failure(describe(outcome));
+        }
+        Object current = manager.authority().get(path);
+        applyToRuntime();
+        return Result.success(Arrays.asList(
+                path + "：" + formatNumber(previous) + " → " + formatNumber(current),
+                RESTART_COUPLED_PATHS.contains(path)
+                        ? "已写入 config/" + QzArchitectConfigBootstrap.YAML_FILE_NAME
+                                + "；该键作用于已构造的 NBT 校验器，需重启服务端后生效"
+                        : "已写入 config/" + QzArchitectConfigBootstrap.YAML_FILE_NAME + " 并立即生效"));
+    }
+
+    /** 从磁盘执行 UILib 三阶段 reload；失败时 Authority 与运行态均不推进。 */
+    public Result reload() {
+        try {
+            manager.reloadDraftFromDisk();
+        } catch (ConfigException e) {
+            return Result.failure("重载失败：" + message(e));
+        } catch (RuntimeException e) {
+            return Result.failure("重载失败：" + message(e));
+        }
+        applyToRuntime();
+        return Result.success(Arrays.asList(
+                "已从 config/" + QzArchitectConfigBootstrap.YAML_FILE_NAME + " 重载全部限额并刷新运行态",
+                "注意：" + String.join("、", RESTART_COUPLED_PATHS)
+                        + " 作用于已构造的 NBT 校验器，需重启服务端后生效"));
+    }
+
+    /** 让新值立即生效：全量重读配置层并刷新 {@link ServerPlacementConfig} 的 static 快照。 */
+    private static void applyToRuntime() {
+        ServerPlacementConfig.reload();
+    }
+
+    private String validatePath(String path) {
+        if (path == null || !WRITABLE_PATHS.contains(path)) {
+            return "不是可写的服务端限额键：" + path + "，可用 /qz_architect config list 查看全部 12 键";
+        }
+        FieldSpec field = manager.schema().field(path);
+        if (field == null) {
+            return "schema 中不存在该键：" + path;
+        }
+        if (field.type() != FieldType.NUMBER) {
+            return "该键不是 NUMBER 类型，已拒绝写入：" + path;
+        }
+        return null;
+    }
+
+    /** NUMBER 专属解析：有限、整数、且落在 schema range 内。 */
+    private static ParseResult parseNumber(FieldSpec field, String rawValue) {
+        if (rawValue == null) {
+            return ParseResult.failure("值不能为空");
+        }
+        String text = rawValue.trim();
+        double value;
+        try {
+            value = Double.parseDouble(text);
+        } catch (NumberFormatException e) {
+            return ParseResult.failure("不是有效数字：" + rawValue);
+        }
+        if (!Double.isFinite(value)) {
+            return ParseResult.failure("数值必须是有限数字：" + rawValue);
+        }
+        if (value != Math.rint(value)) {
+            return ParseResult.failure("该键只接受整数：" + rawValue);
+        }
+        FieldConstraints constraints = field.constraints();
+        if (constraints != null) {
+            if (value < constraints.min()) {
+                return ParseResult.failure(field.path() + " 的数值 " + formatNumber(Double.valueOf(value))
+                        + " 小于下限 " + formatNumber(Double.valueOf(constraints.min())));
+            }
+            if (value > constraints.max()) {
+                return ParseResult.failure(field.path() + " 的数值 " + formatNumber(Double.valueOf(value))
+                        + " 大于上限 " + formatNumber(Double.valueOf(constraints.max())));
+            }
+        }
+        return ParseResult.success(Double.valueOf(value));
+    }
+
+    private static String describe(SaveOutcome outcome) {
+        if (outcome.validation() != null) {
+            ValidationResult validation = outcome.validation();
+            return "保存 " + outcome.status() + "：" + validation.errors();
+        }
+        return "保存 " + outcome.status() + "：" + outcome.errorMessage();
+    }
+
+    private static String formatValue(String path, Object value) {
+        return path + " = " + formatNumber(value);
+    }
+
+    private static String formatNumber(Object value) {
+        if (value instanceof Number) {
+            double number = ((Number) value).doubleValue();
+            if (Double.isFinite(number) && number == Math.rint(number) && Math.abs(number) <= 9007199254740992.0D) {
+                return Long.toString((long) number);
+            }
+            return Double.toString(number);
+        }
+        return String.valueOf(value);
+    }
+
+    private static String message(Throwable error) {
+        String value = error.getMessage();
+        return value == null || value.isEmpty() ? error.getClass().getSimpleName() : value;
+    }
+
+    private static final class ParseResult {
+        private final boolean success;
+        private final Object value;
+        private final String error;
+
+        private ParseResult(boolean success, Object value, String error) {
+            this.success = success;
+            this.value = value;
+            this.error = error;
+        }
+
+        private static ParseResult success(Object value) {
+            return new ParseResult(true, value, null);
+        }
+
+        private static ParseResult failure(String error) {
+            return new ParseResult(false, null, error);
+        }
+    }
+
+    /** 命令层可直接呈现的不可变操作结果。 */
+    public static final class Result {
+        private final boolean success;
+        private final List<String> lines;
+
+        private Result(boolean success, List<String> lines) {
+            this.success = success;
+            this.lines = Collections.unmodifiableList(new ArrayList<String>(lines));
+        }
+
+        /** @return 成功时 true */
+        public boolean isSuccess() {
+            return success;
+        }
+
+        /** @return 面向命令发送者的输出行 */
+        public List<String> lines() {
+            return lines;
+        }
+
+        private static Result success(List<String> lines) {
+            return new Result(true, lines);
+        }
+
+        private static Result failure(String message) {
+            return new Result(false, Collections.singletonList(message));
+        }
+
+        /** 命令语法失败工厂，避免命令层伪造提交结果。 */
+        public static Result commandFailure(String message) {
+            return failure(message);
+        }
+    }
+}

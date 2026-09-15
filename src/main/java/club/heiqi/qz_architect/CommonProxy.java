@@ -1,5 +1,8 @@
 package club.heiqi.qz_architect;
 
+import club.heiqi.qz_architect.integration.QzArchitectCommand;
+import club.heiqi.qz_architect.integration.QzArchitectConfigBootstrap;
+import club.heiqi.qz_architect.integration.ServerConfigMutationService;
 import club.heiqi.qz_architect.integration.ServerPlacementConfig;
 import club.heiqi.qz_architect.item.ArchitectItems;
 import club.heiqi.qz_architect.network.BlueprintCaptureNetwork;
@@ -16,6 +19,8 @@ import cpw.mods.fml.common.event.FMLServerStoppingEvent;
 public class CommonProxy {
 
     public void preInit(FMLPreInitializationEvent event) {
+        // 服务端解码限额的唯一真源：config/qz_architect.yaml（UILib 配置层）；首启由 bootstrap 落默认值
+        QzArchitectConfigBootstrap.bootstrap(event.getModConfigurationDirectory());
         ServerPlacementConfig.reload();
         ArchitectItems.register();
         BlueprintCaptureNetwork.register();
@@ -29,7 +34,10 @@ public class CommonProxy {
 
     public void postInit(FMLPostInitializationEvent event) {}
 
-    public void serverStarting(FMLServerStartingEvent event) {}
+    /** 注册服务端限额运维指令；权限门槛由原版 getRequiredPermissionLevel() == 4 把关。 */
+    public void serverStarting(FMLServerStartingEvent event) {
+        event.registerServerCommand(new QzArchitectCommand(ServerConfigMutationService.fromBootstrap()));
+    }
 
     public void serverStopping(FMLServerStoppingEvent event) {
         ServerBlueprintCaptureManager.getInstance().onServerStopping();

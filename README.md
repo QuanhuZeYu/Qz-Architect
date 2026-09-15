@@ -71,13 +71,35 @@ Qz-Architect 是面向 `Minecraft 1.7.10 + Forge 10.13.4.1614 + GTNH` 的**蓝�
 
 ### 服务器解码限额
 
-服务器对收到的 qzbp 做严格结构校验与资源限额，解码失败按原因回 `BLUEPRINT_INVALID`、`BLUEPRINT_TOO_LARGE` 或 `MALFORMED_BLUEPRINT`：
+服务器对收到的 qzbp 做严格结构校验与资源限额，解码失败按原因回 `BLUEPRINT_INVALID`、`BLUEPRINT_TOO_LARGE` 或 `MALFORMED_BLUEPRINT`。
 
-- `maxQzbpBytes`：字节硬上限，默认 16MB。
-- `maxNbtDepth`：TileEntity NBT 嵌套深度上限，默认 16 层。
-- 九项 decode policy：尺寸 512、cell 数 4096、单串 65536 字节、总串 4MiB、状态总数 65536、单状态属性 64、总属性 262144、离散 yaw 步数 64、TE payload 1MiB（解压后 4MiB）。
+限额的唯一真源是服务端 `config/qz_architect.yaml`（Qz-UILib 配置层，区块 `server`），首次启动自动落一份默认值：
 
-现状**没有 Forge `Configuration` 文件层**，上述限额只能经 JVM 系统属性覆盖：`-Dqz_architect.<key>=<value>`（例如 `-Dqz_architect.maxQzbpBytes=33554432`），在类初始化与 `preInit` 各读一次。
+| 键 | 默认值 | 含义 |
+|----|--------|------|
+| `server.maxQzbpBytes` | 16777216 | qzbp 字节硬上限，解码前快速失败闸 |
+| `server.maxNbtDepth` | 16 | TileEntity NBT 嵌套深度上限（上限 512，对齐原版解析器硬深度） |
+| `server.maxDimension` | 512 | 蓝图单轴尺寸上限（格） |
+| `server.maxCellCount` | 4096 | 蓝图非空单元数量上限 |
+| `server.maxStringBytes` | 65536 | 单个字符串字段的 UTF-8 字节上限 |
+| `server.maxTotalStringBytes` | 4194304 | 蓝图字符串字节总量上限（4MiB） |
+| `server.maxTotalStates` | 65536 | 方块状态总数上限 |
+| `server.maxPropertiesPerState` | 64 | 单个方块状态的属性数量上限 |
+| `server.maxTotalProperties` | 262144 | 属性总量上限 |
+| `server.maxDiscreteYawSteps` | 64 | 离散朝向步数上限 |
+| `server.maxTileEntityPayloadBytes` | 1048576 | 单个 TileEntity NBT 压缩载荷字节上限 |
+| `server.maxDecompressedTileEntityPayloadBytes` | 4194304 | 单个 TileEntity NBT 解压后字节上限 |
+
+两条修改途径等效：直接编辑 YAML（重启生效，或不重启用 `/qz_architect config reload` 重读），或用原版指令在线改（改完立即生效）。指令门槛是原版权限等级 4——OP 玩家（ops 条目等级 ≥ 4）、服务端控制台与 RCON 可执行，非 OP 玩家不可执行：
+
+```
+/qz_architect config list                      列出 12 个键当前值（可跟 path 前缀过滤）
+/qz_architect config get server.maxQzbpBytes   读单个键
+/qz_architect config set server.maxQzbpBytes 33554432   写单个键并立即生效
+/qz_architect config reload                    从磁盘重读全部键并立即生效
+```
+
+12 个键都是整数计数，指令侧对未知键、非数字、非整数、越界一律拒绝并给出回执，不会静默失败。手工编辑 YAML 时：非整数值该键回落内置默认（不会变成 0），非正数与越界值在启动阶段同样回落内置默认、运行中的 `/qz_architect config reload` 则整份拒绝并保留原值；类型写错（例如给数字加引号）会让启动直接失败并在日志首行给出原因。`maxQzbpBytes` 调到超过 UILib 16MiB 逻辑消息上限时，还需同步放宽 UILib 侧，否则 UILib 会先行拒绝。
 
 ## 构建与运行
 
