@@ -11,6 +11,16 @@
 - 版本真值：GTNH GitVersion（`gtnh.modules.gitVersion` 默认开启，本仓不写手工 `version`/`modVersion`）。无 tag 时 GitVersion 记 error 并把版本置为 `NO-GIT-TAG-SET`，因此 CI 显式注入 `VERSION=0.0.0-ci+<sha>`（`.github/actions/verify` 会校验注入值是否真的进了生成源码与主 jar 常量池）；发布真值是 git tag。
 - 开始改动前先读本文件。实际行为与构建状态以当前源码、配置与验证结果为准；对外契约以源码注释与标记为现行规范的文档为准，实现与契约不一致时应指出偏差，而不是默认契约已变。
 
+## 实验阶段声明（2026-09-16 用户口径；正式发布时覆盖本条）
+
+当前项目处于**实验快速迭代阶段**：使用者只有实验人自己，没有第三方用户；正式发布时以发布口径覆盖本声明。
+
+本声明有效期内：
+
+- **不背兼容包袱**：破坏性变更、wire 协议重设计、资源与接口改名都可以直接做，不为「可能存在的旧用户」保留过渡层、弃用期或双轨实现；能简化就简化。
+- 上一条**只放宽「兼容 / 迁移 / 弃用」类约束**；以下保留权力与安全边界不受影响：不得自动执行 push、tag、release、生产操作、密钥与认证；不得修改历史、删除分支或丢弃提交。
+- **数据安全边界不因实验阶段放宽**：服务器信任边界、QZBP 解码限额、放置事务顺序、容器 NBT 门控照旧——实验阶段最容易改坏的是自己的存档，这些边界正是防这个的。
+
 ## 高影响安全边界
 
 - **Side 与类加载**：`CommonProxy` 及 common/server 公共 API 不得导入 `net.minecraft.client`、`org.lwjgl`、GL 或 UILib 类型；客户端专属实现只能从 `ClientProxy` 或 client-only 边界（`@SideOnly(Side.CLIENT)`）进入；dedicated server 类加载路径不得触发客户端初始化。
