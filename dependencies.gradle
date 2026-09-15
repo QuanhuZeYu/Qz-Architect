@@ -54,8 +54,9 @@ dependencies {
     //   把 @Mod 下界与 QzArchitect.java 的 required-after 一并抬到 [4.11.0-beta.1,5.0.0)、
     //   并删除本段临时说明与 libs/ 下的本地件。
     // 集成与发布一律以 Qz-UILib Release 页登记的资产哈希为准——哈希台账不进本文件。
-    // 回退方式：qz_uilib-4.10.0-dev.jar（Release 4.10.0 资产）仍保留在 libs/ 中，改回下面两行的
-    //   文件名即可回退；回退后源码不得使用 INTEGER 相关 API（否则无法编译）。
+    // 回退方式：从 Qz-UILib Release 页取回 4.10.0 资产（qz_uilib-4.10.0-dev.jar）放回 libs/、
+    //   改回下面两行的文件名；回退后源码不得使用 INTEGER 相关 API（否则无法编译）。
+    //   （4.10.0 资产已于本轮按用户确认从 libs/ 删除，故回退需先取件。）
     devOnlyNonPublishable(project.files("libs/qz_uilib-4.10.1-4-0.1+4407c6054d-dev.jar"))
     testImplementation(project.files("libs/qz_uilib-4.10.1-4-0.1+4407c6054d-dev.jar"))
 
