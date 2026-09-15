@@ -1,0 +1,85 @@
+# Qz-Architect
+
+Qz-Architect 是面向 `Minecraft 1.7.10 + Forge 10.13.4.1614 + GTNH` 的**蓝图捕获 / 预览 / 放置**模组：
+客户端框选两个角点，把世界区域采样成 QZBP v2 蓝图并原子落盘到本地；之后在本地蓝图档案中选择一份，
+用 Ghost 精确模型实时预览、调整位置与朝向，再提交给服务器权威事务放置。
+
+## 快速上手
+
+### 运行依赖
+
+- **Qz-UILib 4.10.0**：硬依赖，运行期由整合包提供，发布包不内嵌；`@Mod` 依赖声明为 `required-after:qz_uilib@[4.10.0,5.0.0)`，与开发期消费的 `libs/qz_uilib-4.10.0-dev.jar` 同源（两处改版必须同改）。
+- **Minecraft 1.7.10、Forge 10.13.4.1614、MCP stable_12、GTNH 2.9.0-beta-3**。
+- 开发 JDK 25 搭配 `enableModernJavaSyntax = jabel`，产物保持 Java 8 bytecode。
+- 依赖方向固定为 `Qz-Architect -> Qz-UILib`，不建立反向依赖。
+
+### 按键
+
+三个按键注册在「按键设置 → Qz Architect」分类下，**默认都未绑定**，需要玩家自行指定；任意两个键不能绑成同一个键，冲突时聊天栏会提示。
+
+| 作用 | 语言键 |
+|------|--------|
+| 设置第一角 / 取消预览 | `key.qz_architect.capture.first` |
+| 设置第二角 / 确认预览（确认后保存） | `key.qz_architect.capture.second` |
+| 打开蓝图放置 | `key.qz_architect.placement.open` |
+
+### 捕获一份蓝图
+
+1. 准星指向方块，按「设置第一角」记录起点，聊天栏回显坐标。
+2. 准星指向另一角，按「设置第二角」进入预览，聊天栏显示选区尺寸。
+3. 预览中再按一次「设置第二角」确认，或按「设置第一角」取消预览。
+4. 确认后弹出命名界面：预填默认名 `Capture yyyy-MM-dd HH:mm:ss UTC`，可改名，也可点「使用默认名」或用 ESC 跳过；名字不得为空、不得含控制字符，UTF-8 编码不超过 64 字节。
+5. 保存到 `<游戏目录>/qz_architect/blueprints/`，文件名形如 `capture-<token>.qzbp`（QZBP v2，临时文件 + `ATOMIC_MOVE` 原子落盘），聊天栏回显相对路径。
+
+捕获要求选区内的区块全部已加载；世界或维度变化会清除选区。
+
+### 单人与多人的捕获差异
+
+- 单人（integrated server）：由服务端权威采样，TileEntity NBT 完整。
+- 多人服务器：当前只有客户端本地捕获能力，TileEntity NBT 只包含客户端可见数据，聊天栏会明确提示。
+
+### 蓝图档案与放置
+
+- 「打开蓝图放置」进入**本地蓝图档案**：列出本机蓝图目录下的 `.qzbp`，显示蓝图显示名（读不到头部时回退文件名），每行提供「重命名」与选择进入放置控制台。
+- 重命名只改蓝图显示名（`BlueprintHeader.name`），不改文件名，也不动蓝图其它内容。
+- **放置控制台**提供：位置六向移动（前后左右按触发时的玩家朝向量化到水平四向，上/下保持世界 Y）、绕 X/Y/Z 旋转、X/Y/Z 镜像、重置变换、视角偏航/俯仰偏移、「强制覆盖完整 AABB」（开启后 EmptyState 会清除目标方块）与「只放置可放置方块」两个策略开关，以及取消/放置。
+- 提交后控制锁定；服务器以事务方式推进 `PREFLIGHT → SNAPSHOT → APPLY → FINALIZE → VERIFY → NOTIFY`，任一阶段失败按逆序回滚链还原，结果以状态码回执到客户端。
+- **放置当前只支持单人 integrated server 的 owner**：非单人环境在选择蓝图时即被拒绝（`OWNER_ONLY`），服务端做同样的校验。多人服务器的 qzbp 解码加固已经就位，但多人放置门禁尚未放开。
+
+### 放置模式
+
+| 模式 | 物品 | TileEntity NBT |
+|------|------|----------------|
+| 创造 | 不消耗 | 完整克隆（含容器内容） |
+| 生存 | PREFLIGHT 预检背包、成功后扣除；不足回 `NOT_ENOUGH_ITEMS` | 容器类方块跳过 NBT 恢复（保留新建的空容器），非容器 TE 按 NBT 匹配 |
+| 冒险 | 与生存一致 | 与生存一致，并按原版 `canPlayerEdit` 限制，拒绝回 `ADVENTURE_DENIED` |
+
+解析不出物品形态的方块（活塞头、空气等）免费放置：不计需求、不消耗、不拒绝。
+
+### 服务器解码限额
+
+服务器对收到的 qzbp 做严格结构校验与资源限额，解码失败按原因回 `BLUEPRINT_INVALID`、`BLUEPRINT_TOO_LARGE` 或 `MALFORMED_BLUEPRINT`：
+
+- `maxQzbpBytes`：字节硬上限，默认 16MB。
+- `maxNbtDepth`：TileEntity NBT 嵌套深度上限，默认 16 层。
+- 九项 decode policy：尺寸 512、cell 数 4096、单串 65536 字节、总串 4MiB、状态总数 65536、单状态属性 64、总属性 262144、离散 yaw 步数 64、TE payload 1MiB（解压后 4MiB）。
+
+现状**没有 Forge `Configuration` 文件层**，上述限额只能经 JVM 系统属性覆盖：`-Dqz_architect.<key>=<value>`（例如 `-Dqz_architect.maxQzbpBytes=33554432`），在类初始化与 `preInit` 各读一次。
+
+## 构建与运行
+
+```powershell
+./gradlew.bat build          # 完整构建（Windows）
+./gradlew.bat runClient      # 客户端实机运行（GTNH 约定任务）
+```
+
+- 经仓库自带 wrapper 执行，不使用系统 Gradle。
+- 本仓没有配置 git remote，`.github/workflows/` 下的工作流未在本仓实跑；构建结论以本机 `gradlew.bat build` 为准。
+- 实机运行与发布动作交用户或 CI 执行。
+
+## 文档导航
+
+- [文档分区与职责分工](docs/README.md)
+- [踩坑记录](docs/反馈层/踩坑记录.md)
+- [历史报告](docs/历史报告/README.md)
+- [协作规范](AGENTS.md)
