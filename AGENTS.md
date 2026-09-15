@@ -25,7 +25,7 @@
 
 - **Side 与类加载**：`CommonProxy` 及 common/server 公共 API 不得导入 `net.minecraft.client`、`org.lwjgl`、GL 或 UILib 类型；客户端专属实现只能从 `ClientProxy` 或 client-only 边界（`@SideOnly(Side.CLIENT)`）进入；dedicated server 类加载路径不得触发客户端初始化。
 - **Mixin 与注入关闭**：本仓保持 `usesMixins = false`；AT、Coremod、ASM 与渲染注入关闭，需要时另立任务并重新评估。
-- **服务器信任边界**：网络入包与 QZBP 解码只经 `BlueprintDecodePolicy` 的限额与 `NbtDepthScanner` 的深度扫描放行；不得依赖原版 NBT 解析器的深度检查（原版异常会被包成 `ReportedException` 而丢失类型）。解码失败必须按类型分类拒绝，不得把异常吞成空蓝图。限额的现行真源是 `BlueprintDecodePolicy` 常量与 `ServerPlacementConfig` 键（含系统属性覆盖）。
+- **服务器信任边界**：网络入包与 QZBP 解码只经 `BlueprintDecodePolicy` 的限额与 `NbtDepthScanner` 的深度扫描放行；不得依赖原版 NBT 解析器的深度检查（原版异常会被包成 `ReportedException` 而丢失类型）。解码失败必须按类型分类拒绝，不得把异常吞成空蓝图。限额的现行真源是服务端 `config/qz_architect.yaml`（UILib 配置层，键声明见 `QzArchitectConfigSchema`，读取语义见 `ServerPlacementConfig`）；运维写入口是原版指令 `/qz_architect config`（权限等级 4），**不再有 JVM 系统属性覆盖**。
 - **放置事务顺序**：世界写入只在服务端主线程推进，且只有一个在途放置事务；`setBlock(flags=0)` 仍会运行 `onBlockAdded`，因此先 APPLY 安装全部方块，再 FINALIZE 统一恢复精确 metadata 与 TileEntity NBT，之后才进入只读 VERIFY。
 - **容器 NBT 门控**：生存/冒险模式的容器类方块在需求侧丢弃 TileEntity NBT、写入侧跳过 NBT 恢复，避免同一份"装着物品的箱子"蓝图被反复放置复制物品；创造模式维持 NBT 克隆。
 - **绘制**：UI 一律走 Qz-UILib 自有抽象（scene 树与布局、`Signal` 状态驱动、PaintCommand 管线、通用控件），渲染提交走本仓自有 backend；严禁绕过自有抽象直连原版 GUI/渲染包装类（`Tessellator` 等，在 Angelica/lwjgl3ify 下行为不可控），或复制、移植原版实现。
