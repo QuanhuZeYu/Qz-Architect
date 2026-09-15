@@ -78,12 +78,15 @@ public final class ServerBlueprintPlacementManager {
         }
 
         byte[] qzbp = request.getQzbp();
-        if (ServerPlacementConfig.exceedsMaxQzbpBytes(qzbp.length)) {
+        // 受理点只认该玩家的生效上限（C2S 夹取结果）；从未提交过偏好的玩家回落服务端上限
+        int effectiveLimit = ServerBlueprintLimitRegistry.getInstance().effectiveLimitFor(player);
+        if (effectiveLimit <= 0 || qzbp.length > effectiveLimit) {
             QzArchitect.LOG.warn(
-                "Rejected blueprint placement request {}: qzbp is {} bytes, above the server maxQzbpBytes limit {}",
+                "Rejected blueprint placement request {}: qzbp is {} bytes, above the effective blueprint"
+                    + " limit {} (client preference clamped by the server maxQzbpBytes limit)",
                 Long.valueOf(request.getRequestId()),
                 Integer.valueOf(qzbp.length),
-                Integer.valueOf(ServerPlacementConfig.getMaxQzbpBytes()));
+                Integer.valueOf(effectiveLimit));
             BlueprintPlacementNetwork.sendResult(player, request.getRequestId(), Status.BLUEPRINT_TOO_LARGE, 0L);
             return;
         }

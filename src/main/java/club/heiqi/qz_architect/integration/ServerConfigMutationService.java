@@ -14,6 +14,7 @@ import club.heiqi.config.runtime.SaveOutcome;
 import club.heiqi.config.runtime.ValidationResult;
 import club.heiqi.config.schema.FieldSpec;
 import club.heiqi.config.schema.FieldType;
+import club.heiqi.qz_architect.server.ServerBlueprintLimitRegistry;
 
 /**
  * 服务端指令对 YAML 权威的受限事务修改入口。
@@ -133,9 +134,17 @@ public final class ServerConfigMutationService {
                         + " 作用于已构造的 NBT 校验器，需重启服务端后生效"));
     }
 
-    /** 让新值立即生效：全量重读配置层并刷新 {@link ServerPlacementConfig} 的 static 快照。 */
+    /**
+     * 让新值立即生效：全量重读配置层刷新 {@link ServerPlacementConfig} 的 static 快照，随后对在线玩家
+     * 重夹蓝图字节上限（第三条夹取，对齐 Qz-Miner 的 {@code revalidateOnlineAccepted}：只重算运行态并
+     * 重新下发，不写任何一侧的配置文件）。
+     *
+     * <p>set 与 reload 的成功路径共用本入口，因此「上限下调 → 在线生效值立即收紧」不需要额外指令；
+     * 失败路径不调用本方法，Authority 与运行态都不推进。</p>
+     */
     private static void applyToRuntime() {
         ServerPlacementConfig.reload();
+        ServerBlueprintLimitRegistry.getInstance().revalidateOnline();
     }
 
     private String validatePath(String path) {

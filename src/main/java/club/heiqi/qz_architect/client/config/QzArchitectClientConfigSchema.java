@@ -11,7 +11,7 @@ import club.heiqi.qz_architect.client.placement.ClientPlacementSession;
 /**
  * Qz-Architect 客户端偏好 Schema（纯配置层，零 MC / LWJGL / UILib UI 依赖）。
  *
- * <p>5 个键同属 {@value #SECTION} 区块，全路径为 {@code client.<key>}。落点是<b>独立文件</b>
+ * <p>6 个键同属 {@value #SECTION} 区块，全路径为 {@code client.<key>}。落点是<b>独立文件</b>
  * {@code config/qz_architect_client.yaml}，与承载 12 项服务端解码限额的 {@code config/qz_architect.yaml}
  * 分开存储：配置页的保存是「整份草稿写回本文件」，若两个区块同文件，客户端界面的一次保存就会重写服务端
  * 限额文件，既与「运维写入口只有指令 /qz_architect config」的既有契约冲突，也会在联机客户端上把本地那份
@@ -25,6 +25,11 @@ import club.heiqi.qz_architect.client.placement.ClientPlacementSession;
  * （{@code 8.0} / {@code 45.0}），手改时写裸十进制整数即可。面板的档位表由 {@link #ladderWith} 把配置值
  * 并入 {@link #MOVE_STEP_LADDER} / {@link #ANGLE_STEP_LADDER} 得到，因此配置了档位表外的合法步长（例如 4 格）
  * 也不会被静默改写成别的档位。</p>
+ *
+ * <p><b>蓝图大小上限为什么先声明成 NUMBER</b>：{@code client.maxBlueprintBytes} 的语义是整数字节数，
+ * 但 UILib 配置层的整数字段类型仍在另一条线开发。在此之前沿用 NUMBER 加上
+ * {@link QzArchitectClientConfig} 的逐键整数收敛判定，读取语义与服务端 12 键同口径。
+ * <b>待切点</b>：UILib 整数字段类型落地后，本键与两个步长键一起切到整数字段类型，本段注释随之删除。</p>
  *
  * <p>label 用键名本身、helper 写人类可读说明：UILib 配置层没有 label/helper 的语言表通道（label/helper 是
  * 字面量），因此界面上的中英文本由 {@link QzArchitectConfigLocalization} 以代理渲染器覆盖，这里的字面量是
@@ -45,6 +50,8 @@ public final class QzArchitectClientConfigSchema {
     public static final String SHOW_TOASTS = "showToasts";
     /** 「一次性捕获提示已显示」持久化标记键。 */
     public static final String WELCOME_SHOWN = "welcomeShown";
+    /** 客户端愿意发送的蓝图字节上限键（实际生效值还要与服务端 {@code maxQzbpBytes} 取更小者）。 */
+    public static final String MAX_BLUEPRINT_BYTES = "maxBlueprintBytes";
 
     /** 移动步长下限（格）。 */
     public static final int MIN_MOVE_STEP = 1;
@@ -72,6 +79,18 @@ public final class QzArchitectClientConfigSchema {
     /** 一次性提示标记内置默认：未提示过。 */
     public static final boolean DEFAULT_WELCOME_SHOWN = false;
 
+    /** 蓝图字节上限下限（字节）：非正数在客户端没有意义。 */
+    public static final int MIN_MAX_BLUEPRINT_BYTES = 1;
+    /** 蓝图字节上限上限（字节）：与服务端 {@code maxQzbpBytes} 的 int 域一致。 */
+    public static final int MAX_MAX_BLUEPRINT_BYTES = Integer.MAX_VALUE;
+    /**
+     * 蓝图字节上限内置默认（字节）：与服务端默认上限同值（16 MiB）。
+     *
+     * <p>「本机愿意发送」的默认不该比服务端默认更严，否则引入本键后，原本能放置的蓝图会在客户端被
+     * 新默认拦下——默认值必须保持与「只受服务端上限约束」时一致的行为。</p>
+     */
+    public static final int DEFAULT_MAX_BLUEPRINT_BYTES = 16 * 1024 * 1024;
+
     /** 放置面板的移动步长档位表（格），保序；配置值不在表内时由 {@link #ladderWith} 并入。 */
     public static final List<String> MOVE_STEP_LADDER =
         Collections.unmodifiableList(Arrays.asList("1", "8", "16"));
@@ -79,13 +98,14 @@ public final class QzArchitectClientConfigSchema {
     public static final List<String> ANGLE_STEP_LADDER =
         Collections.unmodifiableList(Arrays.asList("5", "45", "90"));
 
-    /** 5 个键名（保序）；{@link #paths()} 与代理渲染器的覆盖集合以此为准。 */
+    /** 6 个键名（保序）；{@link #paths()} 与代理渲染器的覆盖集合以此为准。 */
     private static final List<String> KEYS = Collections.unmodifiableList(Arrays.asList(
         DEFAULT_MOVE_STEP,
         DEFAULT_ANGLE_STEP,
         SHOW_CAPTURE_HUD,
         SHOW_TOASTS,
-        WELCOME_SHOWN));
+        WELCOME_SHOWN,
+        MAX_BLUEPRINT_BYTES));
 
     private QzArchitectClientConfigSchema() {}
 
@@ -133,12 +153,20 @@ public final class QzArchitectClientConfigSchema {
                     .label(WELCOME_SHOWN)
                     .helper("一次性捕获提示是否已经显示过；取消勾选可在下次进入世界时再看一次")
                     .build()
+                .number(MAX_BLUEPRINT_BYTES)
+                    .defaultValue(Double.valueOf(DEFAULT_MAX_BLUEPRINT_BYTES))
+                    .range(MIN_MAX_BLUEPRINT_BYTES, MAX_MAX_BLUEPRINT_BYTES)
+                    .label(MAX_BLUEPRINT_BYTES)
+                    .helper("本机愿意发送给服务端的蓝图字节上限（" + MIN_MAX_BLUEPRINT_BYTES + "..）。"
+                            + "实际生效值取它与服务端 maxQzbpBytes 的更小者，由服务端夹取后回发；"
+                            + "服务端上限本身仍只能用 /qz_architect config 修改")
+                    .build()
             .endSection()
             .build();
     }
 
     /**
-     * 5 个键的全路径（保序，{@code client.<key>}）。
+     * 6 个键的全路径（保序，{@code client.<key>}）。
      *
      * @return 不可变全路径列表
      */
@@ -153,7 +181,7 @@ public final class QzArchitectClientConfigSchema {
     /**
      * 键名转全路径。
      *
-     * @param key 5 个键之一
+     * @param key 6 个键之一
      * @return {@code client.<key>}
      */
     public static String path(String key) {

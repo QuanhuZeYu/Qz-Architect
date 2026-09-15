@@ -35,8 +35,8 @@ import club.heiqi.uilib.ui.reactive.Signal;
  * 回落内置默认并留 WARN，不牵连同一文件里的其它键，也不把「读不到」当成 0 / false。</p>
  *
  * <h3>变更通道（配置 → 信号 → 面板）</h3>
- * <p>布尔偏好与步长默认值的运行时载体是本类的 volatile 快照（{@link #showCaptureHud()} /
- * {@link #showToasts()} / {@link #welcomeShown()} / {@link #moveStepDefault()}），
+ * <p>布尔偏好、步长默认值与蓝图大小上限的运行时载体是本类的 volatile 快照（{@link #showCaptureHud()} /
+ * {@link #showToasts()} / {@link #welcomeShown()} / {@link #moveStepDefault()} / {@link #maxBlueprintBytes()}），
  * {@link #preferenceRevision()} 是给响应式消费方的<b>失效通道</b>：配置页保存 / 磁盘重载成功后由
  * {@link ConfigChangeListener} 同步刷新快照并推进该信号，HUD 由此重派生，既不逐帧轮询、也不在静态快照上
  * 留死值。信号只表达「变过」，不承载值——值仍以快照为准，避免调度器尚未 flush 时读到旧值。</p>
@@ -61,6 +61,7 @@ public final class QzArchitectClientConfig {
     private static volatile boolean showCaptureHud = QzArchitectClientConfigSchema.DEFAULT_SHOW_CAPTURE_HUD;
     private static volatile boolean showToasts = QzArchitectClientConfigSchema.DEFAULT_SHOW_TOASTS;
     private static volatile boolean welcomeShown = QzArchitectClientConfigSchema.DEFAULT_WELCOME_SHOWN;
+    private static volatile int maxBlueprintBytes = QzArchitectClientConfigSchema.DEFAULT_MAX_BLUEPRINT_BYTES;
 
     /** 偏好变更信号（失效通道，不承载值）；见类注释「变更通道」。 */
     private static final Signal<Integer> REVISION = Signal.create(Integer.valueOf(0));
@@ -183,6 +184,21 @@ public final class QzArchitectClientConfig {
     }
 
     /**
+     * 本机愿意发送的蓝图字节上限（读不到回落内置默认）。
+     *
+     * <p>这只是客户端意愿，不是生效值：服务端受理时夹到 {@code server.maxQzbpBytes} 以内并回发，
+     * 客户端预检与界面展示都用回发值（见 {@code ClientBlueprintLimitSync}）。</p>
+     *
+     * @return 客户端意愿上限（字节）
+     */
+    public static int maxBlueprintBytes() {
+        return intOrDefault(QzArchitectClientConfigSchema.MAX_BLUEPRINT_BYTES,
+                QzArchitectClientConfigSchema.MIN_MAX_BLUEPRINT_BYTES,
+                QzArchitectClientConfigSchema.MAX_MAX_BLUEPRINT_BYTES,
+                QzArchitectClientConfigSchema.DEFAULT_MAX_BLUEPRINT_BYTES);
+    }
+
+    /**
      * 持久化「一次性提示已显示」标记。
      *
      * <p>先把进程内快照置为已显示再写盘：调用点在客户端 tick 内，写盘失败只应让<b>下一次启动</b>再提示一次，
@@ -227,6 +243,10 @@ public final class QzArchitectClientConfig {
                 QzArchitectClientConfigSchema.DEFAULT_SHOW_TOASTS);
         welcomeShown = booleanOrDefault(current, QzArchitectClientConfigSchema.WELCOME_SHOWN,
                 QzArchitectClientConfigSchema.DEFAULT_WELCOME_SHOWN);
+        maxBlueprintBytes = intOrDefault(QzArchitectClientConfigSchema.MAX_BLUEPRINT_BYTES,
+                QzArchitectClientConfigSchema.MIN_MAX_BLUEPRINT_BYTES,
+                QzArchitectClientConfigSchema.MAX_MAX_BLUEPRINT_BYTES,
+                QzArchitectClientConfigSchema.DEFAULT_MAX_BLUEPRINT_BYTES);
         revision++;
         REVISION.set(Integer.valueOf(revision));
     }

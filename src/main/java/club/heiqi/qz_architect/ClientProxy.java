@@ -3,6 +3,7 @@ package club.heiqi.qz_architect;
 import club.heiqi.qz_architect.client.BlueprintPreviewRenderer;
 import club.heiqi.qz_architect.client.CaptureStatusHud;
 import club.heiqi.qz_architect.client.ClientBlueprintCaptureController;
+import club.heiqi.qz_architect.client.ClientBlueprintLimitSync;
 import club.heiqi.qz_architect.client.ClientBlueprintPlacementController;
 import club.heiqi.qz_architect.client.config.QzArchitectClientConfig;
 import club.heiqi.uilib.ui.hud.api.HudRegistration;
@@ -14,6 +15,7 @@ import net.minecraft.client.Minecraft;
 public final class ClientProxy extends CommonProxy {
 
     private ClientBlueprintPlacementController placementController;
+    private ClientBlueprintLimitSync limitSync;
     /** HUD 注册句柄常驻：断线、换世界都不重注册，也不 close。 */
     private HudRegistration captureStatusHud;
 
@@ -40,6 +42,8 @@ public final class ClientProxy extends CommonProxy {
         captureController.register();
         new BlueprintPreviewRenderer(captureController, placementController).register();
         captureStatusHud = CaptureStatusHud.register(captureController.getStatusLine());
+        limitSync = new ClientBlueprintLimitSync(Minecraft.getMinecraft());
+        limitSync.register();
     }
 
     @Override
@@ -53,6 +57,14 @@ public final class ClientProxy extends CommonProxy {
     public void onPlacementResult(long requestId, int statusCode, long changedBlocks) {
         if (placementController != null) {
             placementController.onPlacementResult(requestId, statusCode, changedBlocks);
+        }
+    }
+
+    @Override
+    public void onBlueprintLimitResult(int effectiveMaxBytes) {
+        ClientBlueprintLimitSync.acceptEffectiveLimit(effectiveMaxBytes);
+        if (placementController != null) {
+            placementController.onBlueprintLimitChanged();
         }
     }
 }

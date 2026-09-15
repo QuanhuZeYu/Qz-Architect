@@ -8,6 +8,7 @@ import club.heiqi.qz_architect.item.ArchitectItems;
 import club.heiqi.qz_architect.network.BlueprintCaptureNetwork;
 import club.heiqi.qz_architect.network.BlueprintPlacementNetwork;
 import club.heiqi.qz_architect.server.ServerBlueprintCaptureManager;
+import club.heiqi.qz_architect.server.ServerBlueprintLimitRegistry;
 import club.heiqi.qz_architect.server.ServerBlueprintPlacementManager;
 import cpw.mods.fml.common.event.FMLInitializationEvent;
 import cpw.mods.fml.common.event.FMLPostInitializationEvent;
@@ -30,6 +31,7 @@ public class CommonProxy {
     public void init(FMLInitializationEvent event) {
         ServerBlueprintCaptureManager.getInstance().register();
         ServerBlueprintPlacementManager.getInstance().register();
+        ServerBlueprintLimitRegistry.getInstance().register();
     }
 
     public void postInit(FMLPostInitializationEvent event) {}
@@ -42,9 +44,20 @@ public class CommonProxy {
     public void serverStopping(FMLServerStoppingEvent event) {
         ServerBlueprintCaptureManager.getInstance().onServerStopping();
         ServerBlueprintPlacementManager.getInstance().onServerStopping();
+        ServerBlueprintLimitRegistry.getInstance().clear();
     }
 
     public void onPlacementResult(long requestId, int statusCode, long changedBlocks) {}
+
+    /**
+     * 服务端下发本玩家的生效蓝图上限（S2C）。
+     *
+     * <p>common 侧是空实现：生效值的客户端缓存与界面刷新只在 {@code ClientProxy} 进入，
+     * 保证 dedicated server 的类加载路径不触碰客户端初始化。</p>
+     *
+     * @param effectiveMaxBytes 服务端夹取后的生效上限（字节）
+     */
+    public void onBlueprintLimitResult(int effectiveMaxBytes) {}
 
     /**
      * 建筑师工具被使用（右键）。

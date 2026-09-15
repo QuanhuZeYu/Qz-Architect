@@ -10,13 +10,28 @@ import java.util.Objects;
 import club.heiqi.qz_architect.blueprint.placement.PlacementMode;
 import club.heiqi.qz_architect.blueprint.transform.OrthogonalTransform;
 
-/** 承载于单条 Qz-UILib 普通频道消息内的严格二进制帧格式。 */
+/**
+ * 承载于单条 Qz-UILib 普通频道消息内的严格二进制帧格式。
+ *
+ * <p>帧头（{@link #MAGIC} / {@link #VERSION}）与 {@link Status} 数值错误码表是既有唯一一套 wire
+ * 约定：蓝图大小上限协商帧复用同一份帧头与错误码表，只新增两个 kind 编号，不新建第二套魔数、
+ * 版本号或错误码枚举。</p>
+ *
+ * <p><b>需用户确认的协议语义点</b>：① 新增 kind 编号 {@link #KIND_LIMIT_REQUEST} /
+ * {@link #KIND_LIMIT_RESULT} 的分配；② {@link #VERSION} 保持 2、不做版本提升（旧客户端不会发这两个
+ * kind，服务端也只对提交过请求的玩家回发，未知 kind 仍走既有的「方向不匹配」丢弃路径）；
+ * ③ 上限协商帧只带一个有符号 int，被夹取不算错误，因此不新增 {@link Status} 取值。</p>
+ */
 public final class BlueprintPlacementProtocol {
 
     private static final int MAGIC = 0x515A504C; // 魔数 QZPL
     private static final int VERSION = 2;
     public static final int KIND_REQUEST = 1;
     public static final int KIND_RESULT = 2;
+    /** C2S：客户端提交愿意发送的蓝图字节上限（帧体 = 一个有符号 int）。 */
+    public static final int KIND_LIMIT_REQUEST = 3;
+    /** S2C：服务端回发夹取后的生效上限（帧体 = 一个有符号 int）。 */
+    public static final int KIND_LIMIT_RESULT = 4;
     private BlueprintPlacementProtocol() {}
 
     public enum Status {
@@ -260,6 +275,64 @@ public final class BlueprintPlacementProtocol {
         }
     }
 
+    /**
+     * 编码客户端提交的蓝图字节上限意愿值。
+     *
+     * @param requestedMaxBytes 客户端愿意发送的字节上限
+     * @return 完整帧
+     * @throws IOException 写入失败（当前实现不会）
+     */
+    public static byte[] encodeLimitRequest(int requestedMaxBytes) throws IOException {
+        return encodeLimitFrame(KIND_LIMIT_REQUEST, requestedMaxBytes);
+    }
+
+    /**
+     * 编码服务端夹取后的生效上限。
+     *
+     * @param effectiveMaxBytes 生效字节上限
+     * @return 完整帧
+     * @throws IOException 写入失败（当前实现不会）
+     */
+    public static byte[] encodeLimitResult(int effectiveMaxBytes) throws IOException {
+        return encodeLimitFrame(KIND_LIMIT_RESULT, effectiveMaxBytes);
+    }
+
+    /**
+     * @param frame 上限协商请求帧
+     * @return 客户端意愿值
+     * @throws IOException 帧头、kind 或尾随字节不合法
+     */
+    public static int decodeLimitRequest(byte[] frame) throws IOException {
+        return decodeLimitFrame(frame, KIND_LIMIT_REQUEST);
+    }
+
+    /**
+     * @param frame 上限协商结果帧
+     * @return 服务端生效值
+     * @throws IOException 帧头、kind 或尾随字节不合法
+     */
+    public static int decodeLimitResult(byte[] frame) throws IOException {
+        return decodeLimitFrame(frame, KIND_LIMIT_RESULT);
+    }
+
+    private static byte[] encodeLimitFrame(int kind, int maxBlueprintBytes) throws IOException {
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream(10);
+        DataOutputStream output = new DataOutputStream(bytes);
+        writeHeader(output, kind);
+        output.writeInt(maxBlueprintBytes);
+        output.flush();
+        return bytes.toByteArray();
+    }
+
+    private static int decodeLimitFrame(byte[] frame, int expectedKind) throws IOException {
+        DataInputStream input = input(frame);
+        requireHeader(input);
+        requireKind(input, expectedKind);
+        int value = input.readInt();
+        requireEof(input);
+        return value;
+    }
+
     private static DataInputStream input(byte[] frame) throws IOException {
         Objects.requireNonNull(frame, "frame");
         if (frame.length < 6) {
@@ -286,7 +359,8 @@ public final class BlueprintPlacementProtocol {
 
     private static int readKind(DataInputStream input) throws IOException {
         int kind = input.readUnsignedByte();
-        if (kind != KIND_REQUEST && kind != KIND_RESULT) {
+        if (kind != KIND_REQUEST && kind != KIND_RESULT
+            && kind != KIND_LIMIT_REQUEST && kind != KIND_LIMIT_RESULT) {
             throw new IOException("Unknown placement message kind: " + kind);
         }
         return kind;

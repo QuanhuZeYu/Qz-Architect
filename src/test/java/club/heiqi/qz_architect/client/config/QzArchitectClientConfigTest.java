@@ -45,8 +45,10 @@ public class QzArchitectClientConfigTest {
     /**
      * 建一份「玩家手改过」的偏好文件再启动权威。
      *
-     * <p>两个步长键一个越界（99 > 16）、一个带小数（4.5），其余三键合法。这种文件配置页写不出来（草稿校验会
-     * 挡住），但手工编辑 YAML 可以；读值路径必须逐键回落内置默认，而不是整份拒绝、也不是读出 0 / 45 之外的值。</p>
+     * <p>两个步长键一个越界（99 > 16）、一个带小数（4.5），蓝图上限键取一个合法值，其余三键合法。这种文件
+     * 配置页写不出来（草稿校验会挡住），但手工编辑 YAML 可以；读值路径必须逐键回落内置默认，而不是整份
+     * 拒绝、也不是读出 0 / 45 之外的值。蓝图上限是本轮新增的第 6 键，用一个可区分的合法值落进手改现场，
+     * 用来证明它真的被读取路径接上（写错键名或漏接都会读到默认值）。</p>
      */
     @BeforeClass
     public static void bootstrapFromAHandEditedFile() throws Exception {
@@ -57,6 +59,7 @@ public class QzArchitectClientConfigTest {
         handEdited.set(path(QzArchitectClientConfigSchema.SHOW_CAPTURE_HUD), Boolean.TRUE);
         handEdited.set(path(QzArchitectClientConfigSchema.SHOW_TOASTS), Boolean.FALSE);
         handEdited.set(path(QzArchitectClientConfigSchema.WELCOME_SHOWN), Boolean.FALSE);
+        handEdited.set(path(QzArchitectClientConfigSchema.MAX_BLUEPRINT_BYTES), Double.valueOf(8388608));
         handEdited.save();
 
         manager = QzArchitectClientConfig.bootstrap(configDir);
@@ -78,6 +81,7 @@ public class QzArchitectClientConfigTest {
         assertFalse("同文件里的合法键照常生效，不被非法键牵连", QzArchitectClientConfig.showToasts());
         assertTrue(QzArchitectClientConfig.showCaptureHud());
         assertFalse(QzArchitectClientConfig.welcomeShown());
+        assertEquals("蓝图上限键必须真的被读取路径接上", 8388608, QzArchitectClientConfig.maxBlueprintBytes());
     }
 
     @Test

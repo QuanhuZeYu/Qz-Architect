@@ -13,6 +13,7 @@ import club.heiqi.qz_architect.blueprint.model.BlueprintState;
 import club.heiqi.qz_architect.blueprint.model.CubicCell;
 import club.heiqi.qz_architect.blueprint.placement.PlacementBounds;
 import club.heiqi.qz_architect.blueprint.transform.OrthogonalTransform;
+import club.heiqi.qz_architect.client.ClientBlueprintLimitSync;
 import club.heiqi.qz_architect.client.capture.AtomicBlueprintStore;
 import club.heiqi.qz_architect.client.config.QzArchitectClientConfig;
 import club.heiqi.qz_architect.client.placement.BlueprintFileLoader;
@@ -305,6 +306,15 @@ public final class ClientBlueprintPlacementController {
         session.beginSubmit(requestId);
         refreshScreen("qz_architect.placement.status.submitting");
         PlacementBounds bounds = session.getBounds();
+        byte[] qzbp = session.getQzbp();
+        // 客户端预检：服务端确认过的生效值优先，未确认时回落本地意愿；服务端仍独立做受理校验
+        int effectiveLimit = ClientBlueprintLimitSync.preflightMaxBytes();
+        if (qzbp.length > effectiveLimit) {
+            session.endSubmit();
+            notifyFeedback(true, "qz_architect.placement.result.blueprint_too_large");
+            refreshScreen("qz_architect.placement.result.blueprint_too_large");
+            return;
+        }
         try {
             BlueprintPlacementNetwork.sendRequest(new BlueprintPlacementProtocol.Request(
                 requestId,
@@ -315,7 +325,7 @@ public final class ClientBlueprintPlacementController {
                 session.isForce(),
                 session.getPlacementMode(),
                 session.getTransform(),
-                session.getQzbp()));
+                qzbp));
         } catch (RuntimeException failure) {
             session.endSubmit();
             QzArchitect.LOG.error("Could not send blueprint placement request", failure);
@@ -373,6 +383,17 @@ public final class ClientBlueprintPlacementController {
                 minecraft.displayGuiScreen(screen);
             }
         });
+    }
+
+    /**
+     * 服务端下发了新的生效上限：界面在屏时只刷新上限读数。
+     *
+     * <p>不覆盖状态行文本（状态由提交与结果流程独占），因此不走 {@code refreshScreen}。</p>
+     */
+    public void onBlueprintLimitChanged() {
+        if (placementScreen != null) {
+            placementScreen.refreshLimit();
+        }
     }
 
     public void onPlacementResult(long requestId, int statusCode, long changedBlocks) {

@@ -8,7 +8,7 @@ import org.lwjgl.input.Keyboard;
 import club.heiqi.qz_architect.blueprint.model.BlueprintHeader;
 import club.heiqi.qz_architect.blueprint.placement.PlacementBounds;
 import club.heiqi.qz_architect.blueprint.transform.OrthogonalTransform;
-import club.heiqi.qz_architect.blueprint.transform.OrthogonalTransform;
+import club.heiqi.qz_architect.client.ClientBlueprintLimitSync;
 import club.heiqi.qz_architect.client.ClientBlueprintPlacementController;
 import club.heiqi.qz_architect.client.config.QzArchitectClientConfig;
 import club.heiqi.qz_architect.client.config.QzArchitectClientConfigSchema;
@@ -126,6 +126,11 @@ public final class BlueprintPlacementScreen extends McScreenBridge {
         surface.refresh(controller.getSession(), statusKey);
     }
 
+    /** 只刷新「蓝图上限」读数：服务端下发新生效值时使用，不覆盖状态行。 */
+    public void refreshLimit() {
+        surface.refreshLimit();
+    }
+
     /** 界面内反馈：错误用 ERROR toast、其余用 SUCCESS toast，不依赖聊天栏是否被顶走。 */
     public void toast(boolean error, String message) {
         surface.toast(error, message);
@@ -175,6 +180,7 @@ public final class BlueprintPlacementScreen extends McScreenBridge {
         private final Signal<UiAction> actionSignal = Signal.create(null);
         private final Signal<String> ghostSummarySignal = Signal.create("");
         private final Signal<String> statusHintSignal = Signal.create("");
+        private final Signal<String> limitSignal = Signal.create("");
         private PlacementGhostStats lastGhostStats;
 
         private PlacementSurface(ClientPlacementSession session) {
@@ -258,6 +264,7 @@ public final class BlueprintPlacementScreen extends McScreenBridge {
                 mountForceToggle(content);
                 mountSkipToggle(content);
                 content.appendChild(policyHint());
+                content.appendChild(boundText(limitSignal, SceneThemes.mutedForeground(runtime), 11, 18));
                 content.appendChild(statusCard());
             });
 
@@ -573,10 +580,31 @@ public final class BlueprintPlacementScreen extends McScreenBridge {
             return action;
         }
 
+        /**
+         * 刷新「蓝图上限」读数：本机意愿与服务端生效值分列，未确认时明确标注。
+         *
+         * <p>先比值再写信号，避免重复文本重排（与 {@link #updateGhostStats} 同口径）。</p>
+         */
+        void refreshLimit() {
+            String effectiveText = ClientBlueprintLimitSync.effectiveMaxBytes() > 0
+                ? Integer.toString(ClientBlueprintLimitSync.effectiveMaxBytes())
+                : I18n.format("qz_architect.placement.readout.limit_unconfirmed");
+            String text = I18n.format(
+                "qz_architect.placement.readout.limit",
+                Integer.valueOf(QzArchitectClientConfig.maxBlueprintBytes()),
+                effectiveText);
+            if (text.equals(limitSignal.get())) {
+                return;
+            }
+            limitSignal.set(text);
+            runtime.flush();
+        }
+
         private void refresh(ClientPlacementSession session, String statusKey) {
             if (session == null) {
                 return;
             }
+            refreshLimit();
             PlacementBounds bounds = session.getBounds();
             BlueprintHeader header = session.getBlueprint().getHeader();
             fileSignal.set(BlueprintUi.abbreviate(session.getFileName(), 44));
