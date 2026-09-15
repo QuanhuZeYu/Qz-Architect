@@ -18,11 +18,13 @@ import club.heiqi.config.schema.FieldType;
 /**
  * 服务端指令对 YAML 权威的受限事务修改入口。
  *
- * <p>白名单 = {@link QzArchitectConfigSchema#paths()} 的 12 个 {@code server.*} 键，且只接受 STRING：
- * YAML 里这 12 个键是带引号的十进制整数字面量，指令侧同样只收十进制整数
- * （非整数、超出 {@link QzArchitectConfigSchema#rangeOfPath(String)} 的整数域都有明确中文回执，
- * 不静默失败）。写入走 UILib 的 {@code openDraft → setDraft → save} 事务；事务成功后调
- * {@link ServerPlacementConfig#reload()} 刷新运行态 static 快照，新值立即生效。</p>
+ * <p>白名单 = {@link QzArchitectConfigSchema#paths()} 的 12 个 {@code server.*} 键，且只接受 NUMBER：
+ * YAML 里这 12 个键是数值（落盘为 double 形态），而指令参数永远是文本，因此指令侧只收十进制整数
+ * ——非整数形态（小数点、科学计数法、进制前缀）、超出 long 域、超出
+ * {@link QzArchitectConfigSchema#rangeOfPath(String)} 整数域都有明确中文回执，不静默失败、
+ * 也不让 UILib 的 {@code Double.parseDouble} 把 {@code 16.5} 之类静默取整。写入走 UILib 的
+ * {@code openDraft → setDraft → save} 事务；事务成功后调 {@link ServerPlacementConfig#reload()}
+ * 刷新运行态 static 快照，新值立即生效。</p>
  */
 public final class ServerConfigMutationService {
 
@@ -86,14 +88,14 @@ public final class ServerConfigMutationService {
         return Result.success(Collections.singletonList(formatValue(path, manager.authority().get(path))));
     }
 
-    /** 严格按 schema STRING 类型 + {@link QzArchitectConfigSchema.Range} 解析，并经 UILib draft/save 事务提交；成功后立即刷新运行态快照。 */
+    /** 指令文本先按十进制整数解析并经 {@link QzArchitectConfigSchema.Range} 校验，再以 NUMBER 值提交 UILib draft/save 事务；成功后立即刷新运行态快照。 */
     public Result set(String path, String rawValue) {
         String error = validatePath(path);
         if (error != null) {
             return Result.failure(error);
         }
         FieldSpec field = manager.schema().field(path);
-        ParseResult parsed = parseInteger(field, rawValue);
+        ParseResult parsed = parseDecimalInteger(field, rawValue);
         if (!parsed.success) {
             return Result.failure(parsed.error);
         }
@@ -144,19 +146,22 @@ public final class ServerConfigMutationService {
         if (field == null) {
             return "schema 中不存在该键：" + path;
         }
-        if (field.type() != FieldType.STRING) {
-            return "该键不是 STRING 类型（十进制整数字面量），已拒绝写入：" + path;
+        if (field.type() != FieldType.NUMBER) {
+            return "该键不是 NUMBER 类型（整数计数），已拒绝写入：" + path;
         }
         return null;
     }
 
     /**
-     * STRING 键专属解析：十进制整数字面量，且落在 {@link QzArchitectConfigSchema#rangeOfPath(String)} 内。
+     * 指令参数文本 → NUMBER 值：只收十进制整数，且落在
+     * {@link QzArchitectConfigSchema#rangeOfPath(String)} 内。
      *
-     * <p>写回草稿的是规范化后的十进制文本（去掉正号与前导零），保证指令写入与手改 YAML
-     * 在文件里呈现同一种形态；非整数、超出 long 域、越界各自给出明确中文回执。</p>
+     * <p>字段类型是 NUMBER，但指令参数永远是文本，所以这里必须自己做一次形态判定：
+     * 若直接把文本交给 UILib，它按 {@code Double.parseDouble} 收下 {@code 1e7}、{@code 16.5}
+     * 而不报格式错，运维写的小数会被静默取整或丢精度。写回草稿的是 {@link Double}，
+     * 与 schema 类型和落盘/回读形态一致；非整数形态、超出 long 域、越界各自给出明确中文回执。</p>
      */
-    private static ParseResult parseInteger(FieldSpec field, String rawValue) {
+    private static ParseResult parseDecimalInteger(FieldSpec field, String rawValue) {
         if (rawValue == null) {
             return ParseResult.failure("值不能为空");
         }
@@ -168,18 +173,40 @@ public final class ServerConfigMutationService {
         if (range == null) {
             return ParseResult.failure("schema 未声明该键的整数取值域：" + field.path());
         }
-        if (!QzArchitectConfigSchema.isIntegerLiteral(text)) {
+        if (!isDecimalInteger(text)) {
             return ParseResult.failure("该键只接受十进制整数（不接受小数点、科学计数法或进制前缀）：" + rawValue);
         }
-        Long parsed = QzArchitectConfigSchema.parseInteger(text);
-        if (parsed == null) {
+        Long parsed;
+        try {
+            parsed = Long.valueOf(text);
+        } catch (NumberFormatException e) {
             return ParseResult.failure("数值超出 64 位整数域：" + rawValue);
         }
         if (!range.contains(parsed.longValue())) {
             return ParseResult.failure(field.path() + " 的数值 " + text + " 超出允许范围 ["
                     + range.min() + ", " + range.max() + "]");
         }
-        return ParseResult.success(Long.toString(parsed.longValue()));
+        return ParseResult.success(Double.valueOf(parsed.doubleValue()));
+    }
+
+    /**
+     * 十进制整数字面量形态判定：可选 {@code +} / {@code -} 号 + 至少一位十进制数字（调用前已 trim）。
+     *
+     * <p>带符号的负值算合格形态，交给 {@link QzArchitectConfigSchema.Range#contains(long)}
+     * 按「越界」拒绝，回执才能准确说明是超出下限而不是格式写错。</p>
+     */
+    private static boolean isDecimalInteger(String text) {
+        int start = text.charAt(0) == '+' || text.charAt(0) == '-' ? 1 : 0;
+        if (start == text.length()) {
+            return false;
+        }
+        for (int index = start; index < text.length(); index++) {
+            char digit = text.charAt(index);
+            if (digit < '0' || digit > '9') {
+                return false;
+            }
+        }
+        return true;
     }
 
     private static String describe(SaveOutcome outcome) {
@@ -190,23 +217,30 @@ public final class ServerConfigMutationService {
         return "保存 " + outcome.status() + "：" + outcome.errorMessage();
     }
 
-    /** 读值展示：STRING 键回显文本；不可解释为合法整数时明确标注运行态回落内置默认。 */
+    /** 读值展示：回显数值；不能精确解释为合法整数时明确标注运行态回落内置默认。 */
     private static String formatValue(String path, Object value) {
         String text = display(value);
-        return isEffective(path, text)
+        return isEffective(path, value)
                 ? path + " = " + text
                 : path + " = " + text + "（非法值，运行态回落内置默认）";
     }
 
-    /** 文本能解析为整数且落在该键取值域内时为 true。 */
-    private static boolean isEffective(String path, String text) {
+    /** 值能精确解释为整数且落在该键取值域内时为 true。 */
+    private static boolean isEffective(String path, Object value) {
         QzArchitectConfigSchema.Range range = QzArchitectConfigSchema.rangeOfPath(path);
-        Long parsed = QzArchitectConfigSchema.parseInteger(text);
+        Long parsed = QzArchitectConfigSchema.exactInteger(value);
         return range != null && parsed != null && range.contains(parsed.longValue());
     }
 
-    /** 提交前后值展示：STRING 键回显文本。 */
+    /**
+     * 数值展示：整数计数回显十进制整数形态（{@code 16777216}），而不是 double 的
+     * {@code 1.6777216E7}——回执给运维看，写法要跟手改 YAML 时用的一致；非数值按原样回显。
+     */
     private static String display(Object value) {
+        Long integer = QzArchitectConfigSchema.exactInteger(value);
+        if (integer != null) {
+            return integer.toString();
+        }
         return value == null ? "" : String.valueOf(value).trim();
     }
 

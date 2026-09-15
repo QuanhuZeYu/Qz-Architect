@@ -94,9 +94,10 @@ public final class QzArchitectConfigBootstrap {
     /**
      * 读取一个 schema 键的当前整数值。
      *
-     * <p>配置层未 bootstrap、字段缺失、取值不是十进制整数字面量、或落在
-     * {@link QzArchitectConfigSchema#range(String)} 之外，一律返回 {@code null}，
-     * 由调用方回落内置默认。本方法不抛异常：{@link ServerPlacementConfig} 的类初始化路径依赖它静默回落。</p>
+     * <p>配置层未 bootstrap、字段缺失、取值不是数字、不是精确整数（NaN / Infinity / 带小数 / 超出 long
+     * 精确表示域）、或落在 {@link QzArchitectConfigSchema#range(String)} 之外，一律返回 {@code null}，
+     * 由调用方回落内置默认。本方法不抛异常：{@link ServerPlacementConfig} 的类初始化路径依赖它静默回落，
+     * 且「读不到」不得当成 0。</p>
      *
      * @param key schema 键名（不含 {@code server.} 前缀）
      * @return 生效整数；不可用时返回 null
@@ -110,12 +111,9 @@ public final class QzArchitectConfigBootstrap {
         String path = QzArchitectConfigSchema.path(key);
         try {
             Object value = current.authority().get(path);
-            if (!(value instanceof String)) {
-                return null;
-            }
-            Long parsed = QzArchitectConfigSchema.parseInteger((String) value);
+            Long parsed = QzArchitectConfigSchema.exactInteger(value);
             if (parsed == null || !range.contains(parsed.longValue())) {
-                QzArchitect.LOG.warn("Config field {} value '{}' is not an integer within [{}, {}]; "
+                QzArchitect.LOG.warn("Config field {} value {} is not an exact integer within [{}, {}]; "
                         + "falling back to built-in default", path, value,
                         Long.valueOf(range.min()), Long.valueOf(range.max()));
                 return null;

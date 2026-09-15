@@ -9,9 +9,9 @@ import club.heiqi.qz_architect.blueprint.io.BlueprintDecodePolicy;
  * 键声明见 {@link QzArchitectConfigSchema}，运维写入口是原版指令 {@code /qz_architect config}）；
  * 本类只持有从配置层读出的 static 快照，由 {@link #reload()} 全量重读刷新。</p>
  *
- * <p>读取语义：YAML 里 12 个键都是带引号的十进制整数字面量，文本能解析为整数且落在
- * {@link QzArchitectConfigSchema#range(String)} 内才生效；读不到、为 null、非整数、非正、越界
- * （含两个 payload 键与 maxQzbpBytes 的 int 域上限）一律回落内置默认，越界值另留一条 WARN 日志。
+ * <p>读取语义：YAML 里 12 个键都是数值，取值须能精确解释为整数且落在
+ * {@link QzArchitectConfigSchema#range(String)} 内才生效；读不到、为 null、非数值、带小数、非正、越界
+ * （含两个 payload 键与 maxQzbpBytes 的 int 域上限）一律回落内置默认，非法值另留一条 WARN 日志。
  * 类初始化早于 {@link QzArchitectConfigBootstrap#bootstrap(java.io.File)} 时配置层为空，
  * 全部键回落内置默认——既不会抛异常，也不会把「读不到」当成 0。</p>
  *
