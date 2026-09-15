@@ -43,17 +43,21 @@ dependencies {
     // devOnlyNonPublishable = compileOnly + runtimeOnlyNonPublishable，不进入 test classpath。
     // 4.10.0 起改用 libs 目录本地 devjar，不再经 JitPack 解析。
     //
-    // 当前件 = Qz-UILib 4.10.0 正式 Release 资产（assets 中的 qz_uilib-4.10.0-dev.jar）：
-    //   https://github.com/QuanhuZeYu/Qz-UILib/releases/tag/4.10.0
-    //   jar 内 mcmod.info version=4.10.0，其自身 acceptableRemoteVersions 已含自身版本。
-    // 配对声明：@Mod 依赖下界与本件同源（required-after:qz_uilib@[4.10.0,5.0.0)）——两处改版必须同改，
-    //   否则会出现「声明下界低于实载件」的假兼容窗口。
-    // ⚠ 同名同版本内容漂移：4.10.0 存在过多个同名但内容不同的开发期构建件；本件与 Release 资产
-    //   逐字节一致。集成与发布一律以 Qz-UILib Release 页登记的资产哈希为准——哈希台账不进本文件。
-    // 回退方式：旧 dev jar 已从 libs/ 移除；回退需先从 Qz-UILib Release 取回对应件放回 libs/、
-    //   改回下面两行的文件名，并先确认源码未使用 4.10.0 才提供的 API（否则无法编译）。
-    devOnlyNonPublishable(project.files("libs/qz_uilib-4.10.0-dev.jar"))
-    testImplementation(project.files("libs/qz_uilib-4.10.0-dev.jar"))
+    // ⚠ 当前件是【本地开发构建件】，不是 Release 资产（用户裁定「暂不发布，继续本地开发」）：
+    //   来源 = Qz-UILib commit 4407c605 的本机构建（配置层新增 FieldType.INTEGER）。
+    //   jar 内 mcmod.info version = 4.10.1-4-0.1+4407c6054d（GitVersion 形态，非 tag 构建）。
+    // 为什么 @Mod 下界仍写 [4.10.0,5.0.0)：本件版本号落在该区间内，实机（runClient / runServer）
+    //   才能通过 FML 的依赖检查。但源码已开始使用 INTEGER（4.11.0-beta.1 才提供的 API），
+    //   因此当前构成一个【已知且刻意保留的临时假兼容窗口】：本版 Qz-Architect 配 4.10.0 的
+    //   UILib 会在运行期 NoClassDefFoundError。该窗口只存在于本地开发期——本版不发布。
+    // 【删除条件与时机】Qz-UILib 发布 4.11.0-beta.1 后：换用其 Release 资产（改下面两行文件名）、
+    //   把 @Mod 下界与 QzArchitect.java 的 required-after 一并抬到 [4.11.0-beta.1,5.0.0)、
+    //   并删除本段临时说明与 libs/ 下的本地件。
+    // 集成与发布一律以 Qz-UILib Release 页登记的资产哈希为准——哈希台账不进本文件。
+    // 回退方式：qz_uilib-4.10.0-dev.jar（Release 4.10.0 资产）仍保留在 libs/ 中，改回下面两行的
+    //   文件名即可回退；回退后源码不得使用 INTEGER 相关 API（否则无法编译）。
+    devOnlyNonPublishable(project.files("libs/qz_uilib-4.10.1-4-0.1+4407c6054d-dev.jar"))
+    testImplementation(project.files("libs/qz_uilib-4.10.1-4-0.1+4407c6054d-dev.jar"))
 
     testImplementation("junit:junit:4.13.2")
 }
