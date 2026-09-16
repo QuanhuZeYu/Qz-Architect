@@ -25,6 +25,7 @@ import club.heiqi.uilib.ui.scene.control.SceneTooltip;
 import club.heiqi.uilib.ui.scene.host.AbstractSceneHostWidget;
 import club.heiqi.uilib.ui.scene.host.lwjgl.LwjglInputSource;
 import club.heiqi.uilib.ui.scene.host.lwjgl.LwjglStateReader;
+import club.heiqi.uilib.ui.scene.input.SceneEventType;
 import club.heiqi.uilib.ui.scene.layout.CrossAxisAlign;
 import club.heiqi.uilib.ui.scene.layout.LayoutBox;
 import club.heiqi.uilib.ui.scene.layout.LogicalBox;
@@ -559,6 +560,10 @@ public final class BlueprintBrowserScreen extends McScreenBridge {
                     .fontSizePx(VALUE_FONT_SIZE)
                     .build()));
             SceneNode node = handle.getRoot();
+            // 按钮的 CLICK 必须止于按钮：CLICK 在按钮根执行后沿祖先链冒泡到行根，而行根承担「选中该行」，
+            // 同帧写入的选中信号会在下一帧被 drawScreen 消费 → 点「重命名/删除」的同时误入放置流程
+            // （删除：确认框弹出后紧接着进放置界面）。库内同款做法见 SceneSimpleList 的行删除按钮。
+            runtime.on(node, SceneEventType.CLICK, (event, ctx) -> ctx.stopPropagation());
             node.setFlexGrow(growWeight);
             node.setPreferredHeight(ACTION_BUTTON_HEIGHT);
         }
