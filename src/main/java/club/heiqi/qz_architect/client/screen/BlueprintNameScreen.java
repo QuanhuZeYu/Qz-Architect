@@ -186,7 +186,7 @@ public final class BlueprintNameScreen extends McScreenBridge {
         private SceneNode byteCounter() {
             SceneNode counter = new SceneNode();
             counter.setText("");
-            counter.setFontSize(11);
+            counter.setFontSize(12);
             counter.setPreferredHeight(18);
             counter.setHitTestable(false);
             final ReadableSignal<Integer> normal = SceneThemes.mutedForeground(runtime);

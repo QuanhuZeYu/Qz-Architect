@@ -255,18 +255,18 @@ public final class BlueprintPlacementScreen extends McScreenBridge {
             panel.appendChild(BlueprintUi.text(
                 runtime, I18n.format("qz_architect.placement.title"),
                 SceneThemes.foreground(runtime), 23, 30));
-            panel.appendChild(boundText(fileSignal, SceneThemes.accent(runtime), 14, 24));
+            panel.appendChild(boundText(fileSignal, SceneThemes.foreground(runtime), 14, 24));
             panel.appendChild(rule(SceneThemes.borderDefault(runtime)));
 
             SceneScrollContainer.attach(runtime, panel, 2, 10, 0x00000000, 0, content -> {
                 content.appendChild(section("qz_architect.placement.section.position"));
                 content.appendChild(readout(boundsSignal));
-                content.appendChild(boundText(sizeSignal, SceneThemes.mutedForeground(runtime), 13, 22));
+                content.appendChild(boundText(sizeSignal, SceneThemes.foreground(runtime), 13, 22));
                 content.appendChild(BlueprintUi.text(
                     runtime,
                     I18n.format("qz_architect.placement.ghost.legend"),
                     SceneThemes.mutedForeground(runtime),
-                    11,
+                    12,
                     30));
                 content.appendChild(BlueprintUi.boundText(
                     runtime, ghostSummarySignal, SceneThemes.foreground(runtime), 12, 34));
@@ -276,7 +276,7 @@ public final class BlueprintPlacementScreen extends McScreenBridge {
                     runtime,
                     I18n.format("qz_architect.placement.move_hint"),
                     SceneThemes.mutedForeground(runtime),
-                    11,
+                    12,
                     18));
                 content.appendChild(movementButtons());
                 content.appendChild(sectionRule());
@@ -294,7 +294,7 @@ public final class BlueprintPlacementScreen extends McScreenBridge {
                 mountForceToggle(content);
                 mountSkipToggle(content);
                 content.appendChild(policyHint());
-                content.appendChild(boundText(limitSignal, SceneThemes.mutedForeground(runtime), 11, 18));
+                content.appendChild(boundText(limitSignal, SceneThemes.foreground(runtime), 12, 18));
                 content.appendChild(statusCard());
             });
 
@@ -504,7 +504,7 @@ public final class BlueprintPlacementScreen extends McScreenBridge {
             row.setPreferredHeight(30);
             row.setCrossAxisAlign(CrossAxisAlign.CENTER);
             row.appendChild(BlueprintUi.text(
-                runtime, I18n.format(labelKey), SceneThemes.mutedForeground(runtime), 11, 16));
+                runtime, I18n.format(labelKey), SceneThemes.foreground(runtime), 12, 16));
             BlueprintUi.mount(runtime, row, SceneSegmented.create(runtime, new SceneSegmented.Props(
                 selected,
                 options,
@@ -652,11 +652,11 @@ public final class BlueprintPlacementScreen extends McScreenBridge {
             card.appendChild(BlueprintUi.text(
                 runtime,
                 I18n.format("qz_architect.placement.section.status"),
-                SceneThemes.mutedForeground(runtime),
-                11,
+                SceneThemes.foreground(runtime),
+                12,
                 16));
             card.appendChild(boundText(statusSignal, SceneThemes.foreground(runtime), 13, 24));
-            card.appendChild(boundText(statusHintSignal, SceneThemes.warningText(runtime), 11, 30));
+            card.appendChild(boundText(statusHintSignal, SceneThemes.warningText(runtime), 12, 30));
             return card;
         }
 
@@ -672,7 +672,7 @@ public final class BlueprintPlacementScreen extends McScreenBridge {
 
         private SceneNode section(String translationKey) {
             return BlueprintUi.text(
-                runtime, I18n.format(translationKey), SceneThemes.accent(runtime), 12, 20);
+                runtime, I18n.format(translationKey), SceneThemes.foreground(runtime), 12, 20);
         }
 
         /** 区块之间的弱分隔线：元素级装饰槽，颜色取主题默认边框色。 */

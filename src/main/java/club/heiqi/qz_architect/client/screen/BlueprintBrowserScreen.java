@@ -125,7 +125,7 @@ public final class BlueprintBrowserScreen extends McScreenBridge {
         private static final int ROW_GAP = 6;
         private static final int BUTTON_HEIGHT = 32;
         private static final int NAME_FONT_SIZE = 14;
-        private static final int SECONDARY_FONT_SIZE = 11;
+        private static final int SECONDARY_FONT_SIZE = 12;
         private static final int VALUE_FONT_SIZE = 12;
         /**
          * 每页行数下限 / 上限：下限保「极窄窗口仍能翻页」，上限保「超高窗口也不无限挂载」。
@@ -357,7 +357,7 @@ public final class BlueprintBrowserScreen extends McScreenBridge {
             cell.setPercentWidth(percentWidth);
             cell.setHitTestable(false);
             SceneNode label = BlueprintUi.text(
-                runtime, I18n.format(translationKey), SceneThemes.mutedForeground(runtime), 11, 16);
+                runtime, I18n.format(translationKey), SceneThemes.foreground(runtime), 12, 16);
             cell.appendChild(label);
             BlueprintUi.bindEllipsis(runtime, cell, label);
             return cell;
@@ -446,7 +446,7 @@ public final class BlueprintBrowserScreen extends McScreenBridge {
             SceneNode column = SceneNode.column();
             column.setPercentWidth(percentWidth);
             SceneNode label = BlueprintUi.text(
-                runtime, value, SceneThemes.mutedForeground(runtime), VALUE_FONT_SIZE, textHeight);
+                runtime, value, SceneThemes.foreground(runtime), VALUE_FONT_SIZE, textHeight);
             column.appendChild(label);
             BlueprintUi.bindEllipsis(runtime, column, label);
             return column;
@@ -557,7 +557,7 @@ public final class BlueprintBrowserScreen extends McScreenBridge {
                 Computed.create(
                     pageText(0, 1),
                     () -> pageText(pageIndex.get().intValue(), pageCount.get().intValue())),
-                SceneThemes.mutedForeground(runtime),
+                SceneThemes.foreground(runtime),
                 VALUE_FONT_SIZE,
                 runtime.lineHeight(VALUE_FONT_SIZE) + 4);
             label.setPadding(10);
