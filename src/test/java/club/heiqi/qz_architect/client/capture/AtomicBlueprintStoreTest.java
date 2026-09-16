@@ -181,6 +181,34 @@ public class AtomicBlueprintStoreTest {
         assertThrows(IllegalArgumentException.class, () -> store.rename(outside, "New Name"));
     }
 
+    @Test
+    public void deleteRemovesTheFinalFileAndLeavesNoTemporaryFile() throws Exception {
+        File gameDirectory = temporaryFolder.newFolder("delete-game");
+        AtomicBlueprintStore store = new AtomicBlueprintStore(gameDirectory);
+        Path saved = store.save(header(), index -> emptyCell(), "capture-delete");
+
+        store.delete(saved);
+
+        assertFalse(Files.exists(saved));
+        assertEquals(0, countEntries(store.getDirectory(), "*.qzbp"));
+        assertEquals(0, countEntries(store.getDirectory(), "*.tmp"));
+    }
+
+    @Test
+    public void deleteMissingOrOutsideFileIsRejected() throws Exception {
+        File gameDirectory = temporaryFolder.newFolder("delete-missing-game");
+        AtomicBlueprintStore store = new AtomicBlueprintStore(gameDirectory);
+        assertThrows(
+            NoSuchFileException.class,
+            () -> store.delete(store.getDirectory().resolve("missing.qzbp")));
+
+        File otherDirectory = temporaryFolder.newFolder("delete-other-game");
+        Path outside = otherDirectory.toPath().resolve("capture-outside.qzbp");
+        Files.write(outside, new byte[] { 1 });
+        assertThrows(IllegalArgumentException.class, () -> store.delete(outside));
+        assertTrue(Files.exists(outside));
+    }
+
     private static String repeated(char character, int count) {
         StringBuilder builder = new StringBuilder(count);
         for (int index = 0; index < count; index++) {

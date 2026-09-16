@@ -133,6 +133,30 @@ public final class AtomicBlueprintStore {
         return rewriteInPlace(normalized, renamedHeader, blueprint);
     }
 
+    /**
+     * 删除既有 QZBP 文件。
+     *
+     * <p>与 {@link #rename} 同一条路径守卫（蓝图目录直属、非符号链接、普通文件），落地是单次
+     * {@link Files#delete}：删除在文件系统层是全有或全无，不存在「半个文件」的中间态，故不需要
+     * 临时文件 + 原子替换那一套。</p>
+     *
+     * @param target 待删除的 QZBP 文件，必须是蓝图目录的直属普通文件
+     * @throws IllegalArgumentException target 不在蓝图目录直属范围内
+     * @throws NoSuchFileException      target 不存在或不是直属普通文件
+     * @throws IOException              删除失败（文件被占用、权限不足等；原文件保持不变）
+     */
+    public void delete(Path target) throws IOException {
+        Objects.requireNonNull(target, "target");
+        Path normalized = target.toAbsolutePath().normalize();
+        if (!directory.equals(normalized.getParent())) {
+            throw new IllegalArgumentException("Blueprint delete target must be a direct child of the blueprint directory");
+        }
+        if (Files.isSymbolicLink(normalized) || !Files.isRegularFile(normalized, LinkOption.NOFOLLOW_LINKS)) {
+            throw new NoSuchFileException(normalized.toString());
+        }
+        Files.delete(normalized);
+    }
+
     public Path getDirectory() {
         return directory;
     }

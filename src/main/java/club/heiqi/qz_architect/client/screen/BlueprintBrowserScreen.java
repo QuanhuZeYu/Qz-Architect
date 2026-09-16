@@ -4,6 +4,7 @@ import java.time.Instant;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Objects;
@@ -12,21 +13,26 @@ import club.heiqi.qz_architect.blueprint.model.BlueprintHeader;
 import club.heiqi.qz_architect.client.ClientBlueprintPlacementController;
 import club.heiqi.qz_architect.client.placement.BlueprintFileLoader;
 import club.heiqi.uilib.ui.reactive.Computed;
+import club.heiqi.uilib.ui.reactive.Effect;
 import club.heiqi.uilib.ui.reactive.ReadableSignal;
 import club.heiqi.uilib.ui.reactive.Signal;
 import club.heiqi.uilib.ui.scene.control.SceneButton;
 import club.heiqi.uilib.ui.scene.control.SceneButtonPrimitive;
 import club.heiqi.uilib.ui.scene.control.SceneButtonVariant;
+import club.heiqi.uilib.ui.scene.control.SceneDialog;
 import club.heiqi.uilib.ui.scene.control.SceneToast;
 import club.heiqi.uilib.ui.scene.control.SceneTooltip;
 import club.heiqi.uilib.ui.scene.host.AbstractSceneHostWidget;
 import club.heiqi.uilib.ui.scene.host.lwjgl.LwjglInputSource;
 import club.heiqi.uilib.ui.scene.host.lwjgl.LwjglStateReader;
 import club.heiqi.uilib.ui.scene.layout.CrossAxisAlign;
+import club.heiqi.uilib.ui.scene.layout.LayoutBox;
 import club.heiqi.uilib.ui.scene.layout.LogicalBox;
 import club.heiqi.uilib.ui.scene.layout.MainAxisAlign;
 import club.heiqi.uilib.ui.scene.node.SceneNode;
+import club.heiqi.uilib.ui.scene.paint.SceneChromeTokens;
 import club.heiqi.uilib.ui.scene.runtime.MountHandle;
+import club.heiqi.uilib.ui.scene.runtime.ScenePortalHandle;
 import club.heiqi.uilib.ui.scene.theme.SceneSurfaceBinder;
 import club.heiqi.uilib.ui.scene.theme.SceneTheme;
 import club.heiqi.uilib.ui.scene.theme.SceneThemes;
@@ -55,8 +61,15 @@ import net.minecraft.client.resources.I18n;
  * 失效通道，不做任何无失效来源的静态快照。</p>
  *
  * <h3>结构化列</h3>
- * <p>显示名 / 尺寸 / 大小 / 修改时间分列，列宽用百分比而非像素，随面板宽度伸缩；完整信息
- * （含绝对路径）走行 tooltip，不再挤进按钮标签。行主体只承担「选中」，重命名退为行内次级按钮。</p>
+ * <p>显示名 / 尺寸 / 大小 / 修改时间分列；尺寸 / 大小 / 时间用百分比随面板宽度伸缩，显示名是唯一
+ * 弹性列，操作列宽按两个行内按钮的实测标签宽派生。完整信息（含绝对路径）走行 tooltip，不再挤进
+ * 按钮标签。行主体只承担「选中」，重命名与删除是行内次级按钮。</p>
+ *
+ * <h3>百分比列与列间距为什么必须留一列弹性</h3>
+ * <p>百分比宽是相对<b>父内宽</b>算的，而 ROW 的 gap 在百分比之外逐列累加：五列占比合计 100 再叠
+ * 四个 gap，最后一列必然被顶出行背景（表头同款，只是它没有背景所以看不出来）。ROW 的 grow 求解
+ * 器会先扣掉百分比列、固定列与<b>全部 gap</b>再分配余量，因此「一列 flexGrow=1 吃余量」就能让
+ * 百分比列与 gap 共存：窗口变宽变窄、面板被 minWidth/maxWidth 夹住时都不会溢出。</p>
  */
 public final class BlueprintBrowserScreen extends McScreenBridge {
 
@@ -91,6 +104,18 @@ public final class BlueprintBrowserScreen extends McScreenBridge {
         if (renameEntry != null) {
             controller.renameBlueprint(renameEntry, this);
             return;
+        }
+        // 删除是「请求 → 二次确认 → 确认」两段式：确认对话框只写信号，真正的删除在这里落地。
+        // 放在消费路径而不是对话框按钮回调里，是因为回调执行时当前 Owner 是对话框的 portal 作用域，
+        // 失败 toast 会随对话框一起被回收——见 BrowserSurface#confirmDelete。
+        BlueprintFileLoader.Entry deleteEntry = surface.consumeDeleteRequest();
+        if (deleteEntry != null) {
+            surface.confirmDelete(deleteEntry);
+            return;
+        }
+        BlueprintFileLoader.Entry confirmedDelete = surface.consumeDeleteConfirmed();
+        if (confirmedDelete != null) {
+            controller.deleteBlueprint(confirmedDelete);
         }
         if (surface.consumeFolderRequest()) {
             controller.openBlueprintDirectory();
@@ -140,12 +165,27 @@ public final class BlueprintBrowserScreen extends McScreenBridge {
         private static final int PAGE_VIEWPORT_PERCENT = 55;
         /** 逻辑屏高尚未可用时的兜底行数。 */
         private static final int PAGE_FALLBACK_ROWS = 6;
-        /** 列宽占比：显示名 / 尺寸 / 大小 / 时间 / 操作，合计 100。 */
-        private static final int COL_NAME_PERCENT = 34;
-        private static final int COL_SIZE_PERCENT = 16;
-        private static final int COL_BYTES_PERCENT = 13;
-        private static final int COL_TIME_PERCENT = 17;
-        private static final int COL_ACTION_PERCENT = 20;
+        /** 行内列间距；表头与数据行必须同源，否则百分比基准与 gap 扣减对不上。 */
+        private static final int COLUMN_GAP = 8;
+        /** 行内操作按钮高度。 */
+        private static final int ACTION_BUTTON_HEIGHT = 30;
+        /** 行内两个操作按钮之间的间距。 */
+        private static final int ACTION_BUTTON_GAP = 6;
+        /**
+         * 列宽占比：尺寸 / 大小 / 时间。<b>显示名与操作列不占百分比</b>——前者是弹性列，余量全归它；
+         * 后者按两个按钮的实测标签宽派生，见 {@link #bindActionColumnWidth}。
+         */
+        private static final int COL_SIZE_PERCENT = 11;
+        private static final int COL_BYTES_PERCENT = 10;
+        private static final int COL_TIME_PERCENT = 15;
+        /**
+         * 操作列宽占行内容宽的上限（百分比）。
+         *
+         * <p>操作列宽按按钮实测标签宽派生，长文案语言或超大字号下会一路变宽；上限保证「百分比列 +
+         * 间距 + 操作列」永远不超过行内容宽——超限时两个按钮按权重一起收窄（标签由按钮自身的
+         * clipChildren 裁掉），而不是把列顶出行背景。</p>
+         */
+        private static final int COL_ACTION_MAX_PERCENT = 30;
 
         private static final DateTimeFormatter TIMESTAMP =
             DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm").withZone(ZoneId.systemDefault());
@@ -157,6 +197,12 @@ public final class BlueprintBrowserScreen extends McScreenBridge {
         private final Signal<Boolean> closeRequested = Signal.create(Boolean.FALSE);
         private final Signal<Boolean> folderRequested = Signal.create(Boolean.FALSE);
         private final Signal<Boolean> refreshRequested = Signal.create(Boolean.FALSE);
+        private final Signal<BlueprintFileLoader.Entry> deleteRequested = Signal.create(null);
+        private final Signal<BlueprintFileLoader.Entry> deleteConfirmed = Signal.create(null);
+        /** 操作列宽（像素）：两个按钮实测标签宽之和，按行内容宽封顶；表头与所有行同源。 */
+        private final Signal<Integer> actionColumnWidth = Signal.create(Integer.valueOf(0));
+        /** 当前删除确认对话框句柄；正文要带走文件名，故每次确认新建一个，上一个在这里回收。 */
+        private ScenePortalHandle deleteDialog;
         private final Signal<Integer> page = Signal.create(Integer.valueOf(0));
 
         private BrowserSurface(List<BlueprintFileLoader.Entry> entries) {
@@ -335,26 +381,41 @@ public final class BlueprintBrowserScreen extends McScreenBridge {
             node.setPreferredHeight(BUTTON_HEIGHT);
         }
 
-        /** 表头：与行内列宽同源占比，避免「表头与数据对不齐」这类静默漂移。 */
+        /**
+         * 表头：与行内列宽同源（百分比列同占比、弹性列同 flexGrow、操作列同实测宽），
+         * 避免「表头与数据对不齐」这类静默漂移。
+         *
+         * <p>外层 ROW 的水平内边距与行主体（{@code SceneButtonPrimitive} 根）同值：百分比与 gap
+         * 都相对<b>父内宽</b>算，表头少了这一层内边距，基准就比数据行宽 16px，越靠右偏得越多。</p>
+         */
         private SceneNode columnHeader(int textHeight) {
-            SceneNode row = SceneNode.row(8);
+            SceneNode row = SceneNode.row(COLUMN_GAP);
             row.setFillParentWidth(true);
             row.setPreferredHeight(textHeight);
+            row.setPadding(0, ROW_VERTICAL_PADDING, 0, ROW_VERTICAL_PADDING);
             row.setHitTestable(false);
-            row.appendChild(headerCell("qz_architect.placement.browser.column.name", COL_NAME_PERCENT));
-            row.appendChild(headerCell("qz_architect.placement.browser.column.size", COL_SIZE_PERCENT));
-            row.appendChild(headerCell("qz_architect.placement.browser.column.bytes", COL_BYTES_PERCENT));
-            row.appendChild(headerCell("qz_architect.placement.browser.column.time", COL_TIME_PERCENT));
-            SceneNode actionSpacer = SceneNode.column();
-            actionSpacer.setPercentWidth(COL_ACTION_PERCENT);
-            actionSpacer.setHitTestable(false);
-            row.appendChild(actionSpacer);
+            SceneNode content = SceneNode.row(COLUMN_GAP);
+            content.setFillParentWidth(true);
+            content.setHitTestable(false);
+            row.appendChild(content);
+            content.appendChild(headerCell("qz_architect.placement.browser.column.name", 0));
+            content.appendChild(headerCell("qz_architect.placement.browser.column.size", COL_SIZE_PERCENT));
+            content.appendChild(headerCell("qz_architect.placement.browser.column.bytes", COL_BYTES_PERCENT));
+            content.appendChild(headerCell("qz_architect.placement.browser.column.time", COL_TIME_PERCENT));
+            content.appendChild(actionSpacer());
+            // 操作列宽按表头行内容宽封顶：表头先于所有行建好，行与表头绑同一个宽度信号。
+            bindActionColumnWidth(content);
             return row;
         }
 
+        /** 表头单元格：占比 0 = 弹性列（与 {@link #nameColumn} 同款）。 */
         private SceneNode headerCell(String translationKey, int percentWidth) {
             SceneNode cell = SceneNode.column();
-            cell.setPercentWidth(percentWidth);
+            if (percentWidth > 0) {
+                cell.setPercentWidth(percentWidth);
+            } else {
+                cell.setFlexGrow(1);
+            }
             cell.setHitTestable(false);
             SceneNode label = BlueprintUi.text(
                 runtime, I18n.format(translationKey), SceneThemes.foreground(runtime), 12, 16);
@@ -390,7 +451,7 @@ public final class BlueprintBrowserScreen extends McScreenBridge {
             row.setPreferredHeight(rowHeight.get().intValue());
             runtime.bind(rowHeight, value -> row.setPreferredHeight(value.intValue()));
 
-            SceneNode content = SceneNode.row(8);
+            SceneNode content = SceneNode.row(COLUMN_GAP);
             content.setFillParentWidth(true);
             content.setCrossAxisAlign(CrossAxisAlign.CENTER);
             row.appendChild(content);
@@ -417,7 +478,8 @@ public final class BlueprintBrowserScreen extends McScreenBridge {
         private SceneNode nameColumn(
             BlueprintFileLoader.Entry entry, int primaryTextHeight, int secondaryTextHeight) {
             SceneNode column = SceneNode.column(NAME_GAP);
-            column.setPercentWidth(COL_NAME_PERCENT);
+            // 弹性列：行内容宽扣掉百分比列、间距与操作列之后的余量全归显示名（长名字优先于值列）。
+            column.setFlexGrow(1);
             String displayName = entry.getDisplayName();
             boolean hasName = displayName != null && !displayName.isEmpty();
             SceneNode primary = BlueprintUi.text(
@@ -452,21 +514,86 @@ public final class BlueprintBrowserScreen extends McScreenBridge {
             return column;
         }
 
-        /** 行内次级操作：只承担重命名，行主体留给「选中」。 */
+        /**
+         * 行内次级操作：重命名 / 删除并排，行主体留给「选中」。
+         *
+         * <p>两个按钮只按权重分操作列宽、不钉死外宽：列宽被上限压窄时两者一起收窄，标签由按钮
+         * 自身的 clipChildren 裁掉，不会顶出列外、压到行背景之外。</p>
+         */
         private SceneNode actionColumn(final BlueprintFileLoader.Entry entry) {
-            SceneNode host = SceneNode.column();
-            host.setPercentWidth(COL_ACTION_PERCENT);
-            host.setMainAxisAlign(MainAxisAlign.CENTER);
-            MountHandle handle = BlueprintUi.mount(
-                runtime,
-                host,
-                SceneButton.create(runtime, new SceneButton.Props(
-                    Signal.create(I18n.format("qz_architect.placement.browser.rename")),
-                    BlueprintUi.ALWAYS_ENABLED,
-                    () -> renameRequested.set(entry))));
-            handle.getRoot().setFillParentWidth(true);
-            handle.getRoot().setPreferredHeight(30);
+            SceneNode host = SceneNode.row(ACTION_BUTTON_GAP);
+            host.setCrossAxisAlign(CrossAxisAlign.CENTER);
+            host.setPreferredWidth(actionColumnWidth.get().intValue());
+            runtime.bind(actionColumnWidth, value -> host.setPreferredWidth(value.intValue()));
+            mountActionButton(host, "qz_architect.placement.browser.rename", 3,
+                () -> renameRequested.set(entry), SceneButtonVariant.STANDARD);
+            mountActionButton(host, "qz_architect.placement.browser.delete", 2,
+                () -> deleteRequested.set(entry), SceneButtonVariant.DANGER);
             return host;
+        }
+
+        /**
+         * 行内动作按钮。
+         *
+         * <p>字号钉在 {@link #VALUE_FONT_SIZE}，与 {@link #measuredActionColumnWidth} 的测量口径同源；
+         * 宽度只由权重决定（按标签字数分配，重命名 3 : 删除 2）。</p>
+         */
+        private void mountActionButton(SceneNode parent, String translationKey, int growWeight,
+                                       Runnable action, SceneButtonVariant variant) {
+            MountHandle handle = BlueprintUi.mount(runtime, parent, SceneButton.create(runtime,
+                SceneButton.Props.builder(Signal.create(I18n.format(translationKey)))
+                    .onClick(action)
+                    .variant(variant)
+                    .fontSizePx(VALUE_FONT_SIZE)
+                    .build()));
+            SceneNode node = handle.getRoot();
+            node.setFlexGrow(growWeight);
+            node.setPreferredHeight(ACTION_BUTTON_HEIGHT);
+        }
+
+        /** 表头末列占位：与行内操作列同宽（同一个宽度信号），只是没有按钮。 */
+        private SceneNode actionSpacer() {
+            SceneNode spacer = SceneNode.column();
+            spacer.setHitTestable(false);
+            spacer.setPreferredWidth(actionColumnWidth.get().intValue());
+            runtime.bind(actionColumnWidth, value -> spacer.setPreferredWidth(value.intValue()));
+            return spacer;
+        }
+
+        /**
+         * 操作列宽度信号：两个按钮的实测标签宽 + 各自内边距 + 按钮间距，并按行内容宽封顶。
+         *
+         * <p>测量口径与按钮一致（{@link #VALUE_FONT_SIZE} 定值字号、{@link SceneChromeTokens#PAD_MD}
+         * 内边距——{@code SceneButton} 的 padding 就取自该 token），因此列宽天然容得下两个按钮。</p>
+         *
+         * <p>上限的失效通道是布局纪元与字号纪元：行内容宽是布局结果而不是静态量，窗口缩放、面板被
+         * minWidth/maxWidth 夹住、换语言换字号都会重算；量不出内容宽时先用实测值，下一帧跟上。</p>
+         *
+         * @param headerContent 表头行内容节点：其缓存宽 = 行内容宽（表头与数据行同基准）
+         */
+        private void bindActionColumnWidth(final SceneNode headerContent) {
+            final Runnable apply = () -> {
+                int measured = measuredActionColumnWidth();
+                Object cached = headerContent.getCachedLayout();
+                int available = cached instanceof LayoutBox ? ((LayoutBox) cached).getWidth() : 0;
+                int width = available > 0
+                    ? Math.min(measured, Math.max(1, available * COL_ACTION_MAX_PERCENT / 100))
+                    : measured;
+                actionColumnWidth.set(Integer.valueOf(width));
+            };
+            apply.run();
+            runtime.bind(runtime.layoutDoneSignal(), epoch -> Effect.untrack(apply));
+            runtime.bind(runtime.fontEpochSignal(), epoch -> Effect.untrack(apply));
+        }
+
+        /** 两个行内按钮实测所需宽度：标签宽 + 按钮内边距（两侧）+ 按钮间距。 */
+        private int measuredActionColumnWidth() {
+            int padding = SceneChromeTokens.PAD_MD * 2;
+            return runtime.measureTextWidth(
+                    I18n.format("qz_architect.placement.browser.rename"), VALUE_FONT_SIZE) + padding
+                + ACTION_BUTTON_GAP
+                + runtime.measureTextWidth(
+                    I18n.format("qz_architect.placement.browser.delete"), VALUE_FONT_SIZE) + padding;
         }
 
         /** 尺寸列：头部不可读时给「未知」，而不是把 0 当成真实尺寸显示。 */
@@ -593,19 +720,62 @@ public final class BlueprintBrowserScreen extends McScreenBridge {
             runtime.flush();
         }
 
-        private BlueprintFileLoader.Entry consumeSelection() {
-            BlueprintFileLoader.Entry value = selectedEntry.get();
-            if (value != null) {
-                selectedEntry.set(null);
-                runtime.flush();
+        /**
+         * 删除二次确认：走 UILib 的 {@link SceneDialog}（portal/overlay 模态；ESC 与遮罩点击都按
+         * 「取消」处理，取消时什么都不发生）。
+         *
+         * <p>正文要带走当前条目的文件名，而 {@code SceneDialog.Props} 只接受定值文案，因此每次确认都
+         * 新建一个对话框；上一个句柄在这里显式回收，界面上最多留一个已关闭的句柄，随界面卸载一并清理。</p>
+         *
+         * <p><b>危险语义的边界</b>：主题里 {@code danger} 是<b>底色</b>角色（对 PANEL 名义底对比度
+         * 约 1.43:1，不能当文字色用；文字级危险角色是 {@code errorText}），而 {@code SceneDialog} 的
+         * 标题/正文前景由库内固定（正文取 mutedForeground）、本仓不改库；故危险语义落在「删除」按钮的
+         * {@link SceneDialog.ButtonKind#DANGER}（= 主题 BUTTON_DANGER 角色）与写明「无法恢复」的文案上。</p>
+         *
+         * <p>按钮回调只写信号：真正的删除在 {@code BlueprintBrowserScreen.drawScreen} 的消费路径落地，
+         * 那里不在本对话框的 portal builder 作用域内——否则删除失败的 toast 会挂在对话框的 Owner 上，
+         * 随对话框一起被回收。</p>
+         */
+        void confirmDelete(final BlueprintFileLoader.Entry entry) {
+            if (deleteDialog != null) {
+                deleteDialog.dispose();
             }
-            return value;
+            final Signal<Boolean> visible = Signal.create(Boolean.TRUE);
+            deleteDialog = SceneDialog.create(runtime, new SceneDialog.Props(
+                visible,
+                I18n.format("qz_architect.placement.browser.delete.confirm_title"),
+                I18n.format("qz_architect.placement.browser.delete.confirm_message", entry.getFileName()),
+                Arrays.asList(
+                    SceneDialog.Button.of(I18n.format("qz_architect.placement.cancel"), null),
+                    new SceneDialog.Button(
+                        I18n.format("qz_architect.placement.browser.delete"),
+                        SceneDialog.ButtonKind.DANGER,
+                        true,
+                        () -> deleteConfirmed.set(entry))),
+                () -> visible.set(Boolean.FALSE)));
+        }
+
+        private BlueprintFileLoader.Entry consumeSelection() {
+            return consumeEntry(selectedEntry);
         }
 
         private BlueprintFileLoader.Entry consumeRenameRequest() {
-            BlueprintFileLoader.Entry value = renameRequested.get();
+            return consumeEntry(renameRequested);
+        }
+
+        private BlueprintFileLoader.Entry consumeDeleteRequest() {
+            return consumeEntry(deleteRequested);
+        }
+
+        private BlueprintFileLoader.Entry consumeDeleteConfirmed() {
+            return consumeEntry(deleteConfirmed);
+        }
+
+        /** 出参：读一次并复位信号，避免同一请求在下一帧被重复消费。 */
+        private BlueprintFileLoader.Entry consumeEntry(Signal<BlueprintFileLoader.Entry> source) {
+            BlueprintFileLoader.Entry value = source.get();
             if (value != null) {
-                renameRequested.set(null);
+                source.set(null);
                 runtime.flush();
             }
             return value;

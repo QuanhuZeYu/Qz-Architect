@@ -158,11 +158,34 @@ public final class ClientBlueprintPlacementController {
     }
 
     /**
+     * 删除蓝图文件（界面二次确认后的落点）。
+     *
+     * <p>与重命名同一条落地路径：文件层是 {@link AtomicBlueprintStore#delete(Path)}（单次
+     * {@code Files.delete}，不会留下半个文件）；失败必须报给玩家——文件被占用、权限不足、IO 异常
+     * 都走 {@code notifyFeedback}，不静默吞掉。成功与失败都刷新列表，让界面上的行与磁盘保持一致。</p>
+     *
+     * @param entry 已由界面确认删除的条目；null 为无操作
+     */
+    public void deleteBlueprint(BlueprintFileLoader.Entry entry) {
+        if (entry == null) {
+            return;
+        }
+        try {
+            blueprintStore.delete(entry.getPath());
+            notifyFeedback(false, "qz_architect.placement.delete.done", entry.getFileName());
+        } catch (IOException | RuntimeException failure) {
+            QzArchitect.LOG.error("Could not delete blueprint " + entry.getPath(), failure);
+            notifyFeedback(true, "qz_architect.placement.delete.failed", entry.getFileName());
+        }
+        refreshBrowser();
+    }
+
+    /**
      * 列表增量刷新。
      *
      * <p>只把新数据写进已开界面的列表信号，不重建 {@code GuiScreen}——旧实现每次重命名都换一个
      * 全新界面，分页位置与滚动状态随之丢失。行本身按 {@code Entry.path} 做 keyed 复用，
-     * 未变化的文件连节点都不动。</p>
+     * 未变化的文件连节点都不动；重命名与删除都走这条路径。</p>
      */
     public void refreshBrowser() {
         try {
@@ -178,7 +201,7 @@ public final class ClientBlueprintPlacementController {
                 }
             });
         } catch (IOException | RuntimeException failure) {
-            QzArchitect.LOG.error("Could not refresh the local blueprint browser after rename", failure);
+            QzArchitect.LOG.error("Could not refresh the local blueprint browser after a file change", failure);
             notifyFeedback(true, "qz_architect.placement.files_failed");
         }
     }
