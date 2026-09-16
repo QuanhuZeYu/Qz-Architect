@@ -308,7 +308,8 @@ public final class BlueprintBrowserScreen extends McScreenBridge {
                 SceneThemes.mutedForeground(runtime),
                 13,
                 22));
-            panel.appendChild(BlueprintUi.rule(runtime, SceneThemes.accent(runtime)));
+            // 分隔线用中性边框色，不用 accent（理由见 BlueprintPlacementScreen 同处注释）。
+            panel.appendChild(BlueprintUi.rule(runtime, SceneThemes.borderDefault(runtime)));
 
             SceneNode toolbar = SceneNode.row(8);
             toolbar.setFillParentWidth(true);
@@ -354,7 +355,8 @@ public final class BlueprintBrowserScreen extends McScreenBridge {
                 this::emptyState);
 
             panel.appendChild(pager(pageIndex, pageCount));
-            panel.appendChild(BlueprintUi.rule(runtime, SceneThemes.accent(runtime)));
+            // 分隔线用中性边框色，不用 accent（理由见 BlueprintPlacementScreen 同处注释）。
+            panel.appendChild(BlueprintUi.rule(runtime, SceneThemes.borderDefault(runtime)));
             panel.appendChild(footer());
             return panel;
         }
