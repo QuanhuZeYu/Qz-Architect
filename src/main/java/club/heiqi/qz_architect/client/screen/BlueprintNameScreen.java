@@ -155,7 +155,8 @@ public final class BlueprintNameScreen extends McScreenBridge {
             spacer.setHitTestable(false);
             panel.appendChild(spacer);
 
-            panel.appendChild(BlueprintUi.rule(runtime, SceneThemes.accent(runtime)));
+            // 分隔线用中性边框色，不用 accent（理由见 BlueprintPlacementScreen 同处注释）。
+            panel.appendChild(BlueprintUi.rule(runtime, SceneThemes.borderDefault(runtime)));
 
             SceneNode footer = SceneNode.row(8);
             footer.setPreferredHeight(38);

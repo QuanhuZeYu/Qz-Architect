@@ -249,9 +249,11 @@ public final class BlueprintPlacementScreen extends McScreenBridge {
             panel.setHitTestable(false);
             BlueprintUi.bindSurface(runtime, panel, SceneTheme.Role.PANEL);
 
-            SceneNode accent = BlueprintUi.rule(runtime, SceneThemes.accent(runtime));
-            accent.setPreferredHeight(3);
-            panel.appendChild(accent);
+            // 分隔线一律走中性边框色，不用 accent：accent 是库内文档指定的「色点/徽标」强调色，
+            // 用作横贯面板的分隔线会在液态玻璃上显成扎眼的紫线，且与同页其它 borderDefault 分隔线不一致。
+            SceneNode topRule = BlueprintUi.rule(runtime, SceneThemes.borderDefault(runtime));
+            topRule.setPreferredHeight(3);
+            panel.appendChild(topRule);
             panel.appendChild(BlueprintUi.text(
                 runtime, I18n.format("qz_architect.placement.title"),
                 SceneThemes.foreground(runtime), 23, 30));
