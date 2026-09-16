@@ -446,7 +446,10 @@ public final class ClientBlueprintPlacementController {
             }
             return;
         }
-        if (minecraft.currentScreen == placementScreen) {
+        // placementScreen 在 ESC 关屏时被置 null（刻意保留会话，见 onPlacementScreenClosed），
+        // 此时 currentScreen 也是 null——若只比较两者相等，null == null 会让本分支在回到游戏后
+        // 仍然每 tick 覆盖玩家视角，表现为「退出后视角被锁在蓝图中心」。故必须显式排除未在屏态。
+        if (placementScreen != null && minecraft.currentScreen == placementScreen) {
             CameraAngles angles = session.lookAt(
                 minecraft.thePlayer.posX,
                 minecraft.thePlayer.posY + minecraft.thePlayer.getEyeHeight(),
