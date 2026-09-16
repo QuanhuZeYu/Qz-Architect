@@ -453,9 +453,13 @@ public final class BlueprintBrowserScreen extends McScreenBridge {
             row.setPreferredHeight(rowHeight.get().intValue());
             runtime.bind(rowHeight, value -> row.setPreferredHeight(value.intValue()));
 
+            // 行内布局容器一律退出叶命中候选：UILib 的 hover/pressed 只写「最深命中节点」、不向祖先链
+            // 回写（ui.scene.input.SceneInputRouter），容器参与命中会让行根永远拿不到 hover —— 表现为
+            // 行 tooltip 与行 hover 高亮只在行内边距带生效。契约见 UILib ui.scene.control package-info R6。
             SceneNode content = SceneNode.row(COLUMN_GAP);
             content.setFillParentWidth(true);
             content.setCrossAxisAlign(CrossAxisAlign.CENTER);
+            content.setHitTestable(false);
             row.appendChild(content);
             SceneSurfaceBinder.bind(
                 runtime,
@@ -482,6 +486,8 @@ public final class BlueprintBrowserScreen extends McScreenBridge {
             SceneNode column = SceneNode.column(NAME_GAP);
             // 弹性列：行内容宽扣掉百分比列、间距与操作列之后的余量全归显示名（长名字优先于值列）。
             column.setFlexGrow(1);
+            // 装饰列：命中穿透到行根（理由见 fileRow）。
+            column.setHitTestable(false);
             String displayName = entry.getDisplayName();
             boolean hasName = displayName != null && !displayName.isEmpty();
             SceneNode primary = BlueprintUi.text(
@@ -509,6 +515,8 @@ public final class BlueprintBrowserScreen extends McScreenBridge {
         private SceneNode valueColumn(int percentWidth, String value, int textHeight) {
             SceneNode column = SceneNode.column();
             column.setPercentWidth(percentWidth);
+            // 装饰列：命中穿透到行根（理由见 fileRow）。
+            column.setHitTestable(false);
             SceneNode label = BlueprintUi.text(
                 runtime, value, SceneThemes.foreground(runtime), VALUE_FONT_SIZE, textHeight);
             column.appendChild(label);
@@ -527,6 +535,8 @@ public final class BlueprintBrowserScreen extends McScreenBridge {
             host.setCrossAxisAlign(CrossAxisAlign.CENTER);
             host.setPreferredWidth(actionColumnWidth.get().intValue());
             runtime.bind(actionColumnWidth, value -> host.setPreferredWidth(value.intValue()));
+            // 列壳退出命中候选：列内留白归行根；两个按钮是独立交互单元，保持可命中（理由见 fileRow）。
+            host.setHitTestable(false);
             mountActionButton(host, "qz_architect.placement.browser.rename", 3,
                 () -> renameRequested.set(entry), SceneButtonVariant.STANDARD);
             mountActionButton(host, "qz_architect.placement.browser.delete", 2,
