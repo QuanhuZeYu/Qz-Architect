@@ -3,8 +3,6 @@ package club.heiqi.qz_architect.client.screen;
 import java.util.List;
 import java.util.Objects;
 
-import org.lwjgl.input.Keyboard;
-
 import club.heiqi.qz_architect.blueprint.model.BlueprintHeader;
 import club.heiqi.qz_architect.blueprint.placement.PlacementBounds;
 import club.heiqi.qz_architect.blueprint.transform.OrthogonalTransform;
@@ -14,9 +12,11 @@ import club.heiqi.qz_architect.client.config.QzArchitectClientConfig;
 import club.heiqi.qz_architect.client.config.QzArchitectClientConfigSchema;
 import club.heiqi.qz_architect.client.placement.ClientPlacementSession;
 import club.heiqi.qz_architect.client.placement.PlacementGhostStats;
+import club.heiqi.uilib.ui.event.UiKeyCodes;
 import club.heiqi.uilib.ui.reactive.Computed;
 import club.heiqi.uilib.ui.reactive.ReadableSignal;
 import club.heiqi.uilib.ui.reactive.Signal;
+import club.heiqi.uilib.ui.render.UiRenderBackend;
 import club.heiqi.uilib.ui.scene.control.SceneButton;
 import club.heiqi.uilib.ui.scene.control.SceneButtonVariant;
 import club.heiqi.uilib.ui.scene.control.SceneScrollContainer;
@@ -104,7 +104,12 @@ public final class BlueprintPlacementScreen extends McScreenBridge {
     @Override
     protected void keyTyped(char typedChar, int keyCode) {
         ClientPlacementSession session = controller.getSession();
-        if (keyCode == Keyboard.KEY_ESCAPE && session != null && session.isSubmitting()) {
+        if (keyCode == UiKeyCodes.KEY_ESCAPE && session != null && session.isSubmitting()) {
+            return;
+        }
+        // 移动键在文本通道之前消费（命中即离散步进一格，且不再进 surface.onKeyTyped）：本面板没有文本
+        // 输入控件，故不存在「键位与打字」的竞争；将来若给本面板加入文本输入，这里必须先判焦点归属。
+        if (surface.handleMovementKey(keyCode)) {
             return;
         }
         super.keyTyped(typedChar, keyCode);
@@ -182,9 +187,28 @@ public final class BlueprintPlacementScreen extends McScreenBridge {
         private final Signal<String> statusHintSignal = Signal.create("");
         private final Signal<String> limitSignal = Signal.create("");
         private PlacementGhostStats lastGhostStats;
+        /**
+         * 已按下、但尚未观测到释放的移动键位（位掩码，位序 = {@link #MOVEMENT_KEYS} 下标）。
+         *
+         * <p>只用于按下沿判定：MC 只在按下时回调 {@code keyTyped}，而本仓宿主开了键盘重复事件
+         * （{@code McScreenBridge.initGui} → {@code Keyboard.enableRepeatEvents}），按住不放会持续投递
+         * 重复事件——不去重就会连发。</p>
+         */
+        private int pressedMovementKeys;
+        /** 非破坏性键盘当前态读取器，与输入源共用同一实例；只用于判定移动键是否已松开。 */
+        private final LwjglStateReader keyStateReader;
 
         private PlacementSurface(ClientPlacementSession session) {
-            super(new LwjglInputSource(new LwjglStateReader()));
+            this(session, new LwjglStateReader());
+        }
+
+        /**
+         * @param keyStateReader 键盘当前态读取器；与 {@link LwjglInputSource} 共用（读取器无状态，
+         *                       共用只为让「谁在读键盘」只有一个实例）
+         */
+        private PlacementSurface(ClientPlacementSession session, LwjglStateReader keyStateReader) {
+            super(new LwjglInputSource(keyStateReader));
+            this.keyStateReader = keyStateReader;
             if (session == null) {
                 throw new IllegalStateException("Placement screen requires an active session");
             }
@@ -248,6 +272,12 @@ public final class BlueprintPlacementScreen extends McScreenBridge {
                     runtime, ghostSummarySignal, SceneThemes.foreground(runtime), 12, 34));
                 content.appendChild(stepRow(
                     "qz_architect.placement.step.move", moveStepIndex, moveStepOptions));
+                content.appendChild(BlueprintUi.text(
+                    runtime,
+                    I18n.format("qz_architect.placement.move_hint"),
+                    SceneThemes.mutedForeground(runtime),
+                    11,
+                    18));
                 content.appendChild(movementButtons());
                 content.appendChild(sectionRule());
                 content.appendChild(section("qz_architect.placement.section.transform"));
@@ -304,28 +334,149 @@ public final class BlueprintPlacementScreen extends McScreenBridge {
             }
         }
 
+        /**
+         * 方向按钮：保留点击入口（本仓可发现性的唯一来源），并在文案上标注等价键位。
+         *
+         * <p>三行排布（左右 / 下上 / 后前）与键位表的顺序无关——按钮各按键码取自己那一条，调整表不会错位。</p>
+         */
         private SceneNode movementButtons() {
             SceneNode column = SceneNode.column(5);
             column.setPreferredHeight(112);
             SceneNode horizontal = controlRow();
-            mountButton(horizontal, "qz_architect.placement.direction.left", editableSignal,
-                new UiAction(UiAction.MOVE, -1, 0, 0), 0);
-            mountButton(horizontal, "qz_architect.placement.direction.right", editableSignal,
-                new UiAction(UiAction.MOVE, 1, 0, 0), 0);
+            mountMovementButton(horizontal, UiKeyCodes.KEY_A);
+            mountMovementButton(horizontal, UiKeyCodes.KEY_D);
             column.appendChild(horizontal);
             SceneNode vertical = controlRow();
-            mountButton(vertical, "qz_architect.placement.direction.down", editableSignal,
-                new UiAction(UiAction.MOVE, 0, -1, 0), 0);
-            mountButton(vertical, "qz_architect.placement.direction.up", editableSignal,
-                new UiAction(UiAction.MOVE, 0, 1, 0), 0);
+            mountMovementButton(vertical, UiKeyCodes.KEY_NEXT);
+            mountMovementButton(vertical, UiKeyCodes.KEY_PRIOR);
             column.appendChild(vertical);
             SceneNode depth = controlRow();
-            mountButton(depth, "qz_architect.placement.direction.backward", editableSignal,
-                new UiAction(UiAction.MOVE, 0, 0, -1), 0);
-            mountButton(depth, "qz_architect.placement.direction.forward", editableSignal,
-                new UiAction(UiAction.MOVE, 0, 0, 1), 0);
+            mountMovementButton(depth, UiKeyCodes.KEY_S);
+            mountMovementButton(depth, UiKeyCodes.KEY_W);
             column.appendChild(depth);
             return column;
+        }
+
+        /** 带键位标注的方向按钮：文案 = 方向名 + 键名，键名与键盘拦截取自同一张键位表。 */
+        private void mountMovementButton(SceneNode parent, int keyCode) {
+            MovementKey key = movementKey(keyCode);
+            mountButton(parent, key.labelKey, key.keyLabel, editableSignal, key.action(), 0);
+        }
+
+        /**
+         * 移动键位表：按钮文案与键盘拦截的<b>唯一</b>真源，两者不可能漂移。
+         *
+         * <p>方向语义照抄会话契约的「玩家空间单轴单位向量」：{@code forward=+1} 是玩家面朝方向、
+         * {@code right=+1} 是玩家右手方向、{@code up=+1} 是世界 Y 正方向（俯仰不参与），见
+         * {@link ClientPlacementSession#movePlayerSpace}；单轴约束不因键盘入口放宽。</p>
+         *
+         * <p>W/S/A/D 是最直觉的相机相对方向；上下两向取 PageUp/PageDown——单键、物理位置自带上下语义，
+         * 且避开面板里已有归属的按键（Space/Enter 是 scene 控件的键盘激活键、Tab 是焦点遍历、ESC 是关屏）。
+         * 不取 Shift+空格这类组合键：组合键只能写进 tooltip，而本面板的键位要能直接标在按钮上。</p>
+         */
+        private static final MovementKey[] MOVEMENT_KEYS = {
+            new MovementKey(UiKeyCodes.KEY_W, "qz_architect.placement.direction.forward", "W", 0, 0, 1),
+            new MovementKey(UiKeyCodes.KEY_S, "qz_architect.placement.direction.backward", "S", 0, 0, -1),
+            new MovementKey(UiKeyCodes.KEY_A, "qz_architect.placement.direction.left", "A", -1, 0, 0),
+            new MovementKey(UiKeyCodes.KEY_D, "qz_architect.placement.direction.right", "D", 1, 0, 0),
+            new MovementKey(UiKeyCodes.KEY_PRIOR, "qz_architect.placement.direction.up", "PgUp", 0, 1, 0),
+            new MovementKey(UiKeyCodes.KEY_NEXT, "qz_architect.placement.direction.down", "PgDn", 0, -1, 0),
+        };
+
+        /** 一条移动键位：键码 + 方向文案语言键 + 键名字面量 + 该键在玩家空间里的单位轴。 */
+        private static final class MovementKey {
+
+            /** 键码（{@link UiKeyCodes}，与 MC {@code keyTyped} 传入值同源）。 */
+            private final int keyCode;
+            /** 方向名语言键（按钮文案与提示共用）。 */
+            private final String labelKey;
+            /** 键名字面量（键盘印字，语言无关）。 */
+            private final String keyLabel;
+            private final int right;
+            private final int up;
+            private final int forward;
+
+            private MovementKey(int keyCode, String labelKey, String keyLabel, int right, int up, int forward) {
+                this.keyCode = keyCode;
+                this.labelKey = labelKey;
+                this.keyLabel = keyLabel;
+                this.right = right;
+                this.up = up;
+                this.forward = forward;
+            }
+
+            /** 与按钮完全相同的移动动作：键盘与点击共用 {@code actionSignal} 通道，不另开控制路径。 */
+            private UiAction action() {
+                return new UiAction(UiAction.MOVE, right, up, forward);
+            }
+        }
+
+        private static int movementKeyIndex(int keyCode) {
+            for (int index = 0; index < MOVEMENT_KEYS.length; index++) {
+                if (MOVEMENT_KEYS[index].keyCode == keyCode) {
+                    return index;
+                }
+            }
+            return -1;
+        }
+
+        /** 按键码取键位；未知键码属编程错误（调用点只写具体常量）。 */
+        private static MovementKey movementKey(int keyCode) {
+            int index = movementKeyIndex(keyCode);
+            if (index < 0) {
+                throw new IllegalArgumentException("Unknown movement key code: " + keyCode);
+            }
+            return MOVEMENT_KEYS[index];
+        }
+
+        /**
+         * 宿主 {@code keyTyped} 转来的按键拦截入口（屏幕壳只做转发与消费判定）。
+         *
+         * <p><b>只认按下沿</b>：命中键位即记录，并按一次步长投递一个移动动作；同一按键的重复事件（按住不放）
+         * 直接丢弃——离散步进、不连发。提交中（{@code editableSignal} 为假）同样消费按键但不投递动作，
+         * 与按钮被禁用的语义一致。投递后由屏幕帧循环取走并走 {@code controller.movePlayerSpace(...)}，
+         * 与点击按钮完全同一条路径。</p>
+         *
+         * @param keyCode MC {@code keyTyped} 传入的原生键码
+         * @return true 表示该键属本面板移动键位并已被消费（不再进 scene 文本通道，也不会走到 ESC 关屏路径）
+         */
+        private boolean handleMovementKey(int keyCode) {
+            int index = movementKeyIndex(keyCode);
+            if (index < 0) {
+                return false;
+            }
+            int bit = 1 << index;
+            if ((pressedMovementKeys & bit) == 0) {
+                pressedMovementKeys |= bit;
+                if (Boolean.TRUE.equals(editableSignal.get())) {
+                    actionSignal.set(MOVEMENT_KEYS[index].action());
+                }
+            }
+            return true;
+        }
+
+        /**
+         * 清除已松开移动键的「按下」标记（每帧渲染前结算一次）。
+         *
+         * <p>MC 不回调释放，按下沿只能由「当前是否仍按着」补齐：{@link LwjglStateReader#__keyDown} 是 UILib 的
+         * 非破坏性当前态读取（不消费键盘事件队列，与宿主输入源共用同一 reader）。窗口失焦时平台会清空按键
+         * 状态，这里随之清除，不会留下「以为还按着」的死标记。</p>
+         */
+        private void releaseMovementKeys() {
+            for (int index = 0; index < MOVEMENT_KEYS.length; index++) {
+                int bit = 1 << index;
+                if ((pressedMovementKeys & bit) != 0
+                        && !keyStateReader.__keyDown(MOVEMENT_KEYS[index].keyCode)) {
+                    pressedMovementKeys &= ~bit;
+                }
+            }
+        }
+
+        @Override
+        public void render(int w, int h, UiRenderBackend ctx, int absX, int absY) {
+            // 输入状态先于本帧渲染结算：keyTyped 发生在帧之间的 tick 里，这里补齐按下沿的释放侧。
+            releaseMovementKeys();
+            super.render(w, h, ctx, absX, absY);
         }
 
         private SceneNode cameraButtons() {
@@ -540,8 +691,27 @@ public final class BlueprintPlacementScreen extends McScreenBridge {
             Signal<Boolean> enabled,
             final UiAction action,
             int width) {
+            mountButton(parent, translationKey, null, enabled, action, width);
+        }
+
+        /**
+         * 带键位标注的按钮：文案追加 {@code " (键名)"}，让「点按钮」与「按键盘」两种方式互相提示。
+         *
+         * @param keyLabel 键名字面量（键盘印字，语言无关）；null 表示该按钮没有键盘等价键
+         */
+        private void mountButton(
+            SceneNode parent,
+            String translationKey,
+            String keyLabel,
+            Signal<Boolean> enabled,
+            final UiAction action,
+            int width) {
+            String label = I18n.format(translationKey);
+            if (keyLabel != null) {
+                label = label + " (" + keyLabel + ")";
+            }
             MountHandle handle = runtime.mount(parent, SceneButton.create(runtime, new SceneButton.Props(
-                Signal.create(I18n.format(translationKey)),
+                Signal.create(label),
                 enabled,
                 () -> actionSignal.set(action),
                 SceneButtonVariant.STANDARD)));

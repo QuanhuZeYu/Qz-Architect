@@ -61,6 +61,7 @@ qz_architect.placement.direction.down=下
 qz_architect.placement.direction.up=上
 qz_architect.placement.direction.backward=后
 qz_architect.placement.direction.forward=前
+qz_architect.placement.move_hint=键盘可直接移动，键位标注在方向按钮上
 qz_architect.placement.camera.yaw_negative=偏航 -
 qz_architect.placement.camera.yaw_positive=偏航 +
 qz_architect.placement.camera.pitch_negative=俯仰 -

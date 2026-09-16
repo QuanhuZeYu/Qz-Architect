@@ -40,7 +40,7 @@ public class QzArchitectClientConfigTest {
     public static final TemporaryFolder temporaryFolder = new TemporaryFolder();
 
     /**
-     * 手改现场：越界步长（99 > 16）、非整数步长（4.5，INTEGER 严格读拒绝该键）、
+     * 手改现场：越界步长（99 > 16，回落内置默认 1）、非整数步长（4.5，INTEGER 严格读拒绝该键，逐键修复成 5）、
      * 历史 NUMBER 落盘留下的指数形态（{@code 8.388608E6} = 8388608），其余三键是合法布尔值。
      * 这种文件配置页写不出来（草稿校验会挡住），但手工编辑 YAML 可以。
      */
@@ -83,15 +83,15 @@ public class QzArchitectClientConfigTest {
             assertFalse("偏好文件里必须有 " + path, root.get(path).isNull());
         }
 
-        assertEquals("越界步长回落内置默认", 8, QzArchitectClientConfig.moveStepDefault());
-        assertEquals("非整数步长回落内置默认", 45, QzArchitectClientConfig.angleStepDefault());
+        assertEquals("越界步长回落内置默认", 1, QzArchitectClientConfig.moveStepDefault());
+        assertEquals("非整数步长回落内置默认", 5, QzArchitectClientConfig.angleStepDefault());
         assertFalse("同文件里的合法键照常生效，不被非法键牵连", QzArchitectClientConfig.showToasts());
         assertTrue(QzArchitectClientConfig.showCaptureHud());
         assertFalse(QzArchitectClientConfig.welcomeShown());
         assertEquals("历史指数形态必须读成整数 8388608", 8388608, QzArchitectClientConfig.maxBlueprintBytes());
 
         String repaired = readRawYaml();
-        assertTrue("非整数键修复后必须落成十进制整数形态：" + repaired, repaired.contains("defaultAngleStep: 45"));
+        assertTrue("非整数键修复后必须落成十进制整数形态：" + repaired, repaired.contains("defaultAngleStep: 5"));
         assertFalse("修复后不得再留下小数形态", repaired.contains("4.5"));
         assertTrue("修复前必须留下原文件备份", hasBrokenBackup());
     }

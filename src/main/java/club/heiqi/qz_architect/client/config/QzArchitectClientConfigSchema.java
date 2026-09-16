@@ -21,7 +21,7 @@ import club.heiqi.qz_architect.client.placement.ClientPlacementSession;
  * <p><b>键类型为什么是 INTEGER / BOOLEAN</b>：三个数值键的语义都是整数（格 / 度 / 字节），
  * UILib 的 INTEGER 落盘就是十进制整数字面量（{@code 8}，不是历史 NUMBER 形态的 {@code 8.0}），与键语义同形。
  * 不选 STRING / CHOICE 的原因：UILib 的 disk 路径按字段类型做严格 NodeType 检查——STRING / CHOICE 键在手改
- * YAML 时漏写引号（{@code defaultMoveStep: 8}）会被判为类型错误并触发整份文件的坏文件恢复链（服务端 12 键
+ * YAML 时漏写引号（{@code defaultMoveStep: 1}）会被判为类型错误并触发整份文件的坏文件恢复链（服务端 12 键
  * 与这里同规）。「是不是整数值」由 UILib 的 {@code IntegerCodec} 判读：整数值形态（{@code 8} / {@code 8.0}，
  * 历史 NUMBER 落盘留下的旧形态）读成同一 {@link Long}，小数 / 超 64 位域判读失败。
  * 面板的档位表由 {@link #ladderWith} 把配置值
@@ -64,10 +64,19 @@ public final class QzArchitectClientConfigSchema {
     /** 视角步长上限（度）：半圈是单次点击可表达的最大有意义偏转，再大等于直接翻转朝向。 */
     public static final int MAX_ANGLE_STEP = 180;
 
-    /** 移动步长内置默认（格）；档位表外的非法/越界配置值一律回落到它。 */
-    public static final int DEFAULT_MOVE_STEP_VALUE = 8;
-    /** 视角步长内置默认（度）；档位表外的非法/越界配置值一律回落到它。 */
-    public static final int DEFAULT_ANGLE_STEP_VALUE = 45;
+    /**
+     * 移动步长内置默认（格）：取 {@link #MOVE_STEP_LADDER} 最小档 1。
+     *
+     * <p>放置是精调动作，「对齐一格」是绝大多数场景，默认一步一格；需要粗调时面板内临时改档（面板仍给
+     * 1/8/16 三档，本值只决定打开时选中哪一档）。档位表外的非法/越界配置值同样按它回落。</p>
+     */
+    public static final int DEFAULT_MOVE_STEP_VALUE = 1;
+    /**
+     * 视角步长内置默认（度）：取 {@link #ANGLE_STEP_LADDER} 最小档 5。
+     *
+     * <p>45° 是一整块方块朝向的粗粒度，放置对位常要更细的偏转；需要大角度时面板内临时改档。</p>
+     */
+    public static final int DEFAULT_ANGLE_STEP_VALUE = 5;
 
     /** 捕获状态 HUD 内置默认：开启（HUD 是捕获过程唯一的屏上状态通道）。 */
     public static final boolean DEFAULT_SHOW_CAPTURE_HUD = true;

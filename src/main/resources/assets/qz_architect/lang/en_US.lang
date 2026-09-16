@@ -61,6 +61,7 @@ qz_architect.placement.direction.down=DOWN
 qz_architect.placement.direction.up=UP
 qz_architect.placement.direction.backward=BACK
 qz_architect.placement.direction.forward=FORWARD
+qz_architect.placement.move_hint=Keyboard works directly; key hints are on the buttons
 qz_architect.placement.camera.yaw_negative=Yaw -
 qz_architect.placement.camera.yaw_positive=Yaw +
 qz_architect.placement.camera.pitch_negative=Pitch -
