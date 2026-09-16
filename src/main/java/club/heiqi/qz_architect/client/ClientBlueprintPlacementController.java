@@ -20,12 +20,19 @@ import club.heiqi.qz_architect.client.placement.BlueprintFileLoader;
 import club.heiqi.qz_architect.client.placement.ClientPlacementSession;
 import club.heiqi.qz_architect.client.placement.ClientPlacementSession.CameraAngles;
 import club.heiqi.qz_architect.client.placement.PlacementGhostStats;
+import club.heiqi.qz_architect.client.placement.PlacementStatusKeys;
 import club.heiqi.qz_architect.client.screen.BlueprintBrowserScreen;
 import club.heiqi.qz_architect.client.screen.BlueprintNameScreen;
 import club.heiqi.qz_architect.client.screen.BlueprintPlacementScreen;
 import club.heiqi.qz_architect.integration.minecraft.LegacyBlockStateAdapter;
 import club.heiqi.qz_architect.network.BlueprintPlacementNetwork;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol;
+import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.Cancel;
+import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.LayerSpec;
+import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.PreflightDetail;
+import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.Progress;
+import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.Result;
+import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.ResultDetail;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.Status;
 import club.heiqi.uilib.ui.screen.UiScreenManager;
 import cpw.mods.fml.common.FMLCommonHandler;
@@ -50,7 +57,13 @@ public final class ClientBlueprintPlacementController {
     private BlueprintPlacementScreen placementScreen;
     private BlueprintBrowserScreen browserScreen;
     private PlacementGhostStats ghostStats = PlacementGhostStats.EMPTY;
+    private PreflightDetail preflightDetail;
+    private Progress placementProgress;
+    private ResultDetail lastFailureDetail = ResultDetail.none();
     private long nextRequestId = 1L;
+
+    /** 提交后收不到任何帧即判超时的阈值（I7 的本地兜底）。 */
+    private static final long SUBMIT_TIMEOUT_MILLIS = 30_000L;
 
     public ClientBlueprintPlacementController(Minecraft minecraft) {
         this.minecraft = Objects.requireNonNull(minecraft, "minecraft");
@@ -310,6 +323,41 @@ public final class ClientBlueprintPlacementController {
         }
     }
 
+    /**
+     * 设置层规格为单层（生存模式逐层放置的主用法）。
+     *
+     * <p>层规格只收缩服务端的遍历范围与事务边界；原点仍是完整蓝图原点，因此客户端预览的
+     * 位置读数不受影响。</p>
+     *
+     * @param axis  变换后轴（0=X / 1=Y / 2=Z）
+     * @param index 层号（0 起）
+     */
+    public void setLayerSingle(int axis, int index) {
+        if (session == null) {
+            return;
+        }
+        try {
+            session.setLayer(axis, index, index);
+            refreshScreen("qz_architect.placement.status.ready");
+        } catch (IllegalArgumentException | IllegalStateException failure) {
+            QzArchitect.LOG.warn("Could not set blueprint placement layer", failure);
+            refreshScreen("qz_architect.placement.status.out_of_bounds");
+        }
+    }
+
+    /** 清除层规格，回到整份蓝图。 */
+    public void clearLayer() {
+        if (session == null) {
+            return;
+        }
+        try {
+            session.clearLayer();
+            refreshScreen("qz_architect.placement.status.ready");
+        } catch (IllegalStateException failure) {
+            QzArchitect.LOG.warn("Could not clear blueprint placement layer", failure);
+        }
+    }
+
     public void setSkipUnplaceable(boolean enabled) {
         if (session != null) {
             session.setSkipUnplaceable(enabled);
@@ -327,6 +375,9 @@ public final class ClientBlueprintPlacementController {
             requestId = 1L;
         }
         session.beginSubmit(requestId);
+        preflightDetail = null;
+        placementProgress = null;
+        lastFailureDetail = ResultDetail.none();
         refreshScreen("qz_architect.placement.status.submitting");
         PlacementBounds bounds = session.getBounds();
         byte[] qzbp = session.getQzbp();
@@ -348,6 +399,9 @@ public final class ClientBlueprintPlacementController {
                 session.isForce(),
                 session.getPlacementMode(),
                 session.getTransform(),
+                session.hasLayer()
+                    ? new LayerSpec(session.getLayerAxis(), session.getLayerStart(), session.getLayerEnd())
+                    : null,
                 qzbp));
         } catch (RuntimeException failure) {
             session.endSubmit();
@@ -362,8 +416,23 @@ public final class ClientBlueprintPlacementController {
      * <p>这是唯一会丢弃会话的入口；ESC 不走这里（见 {@link #onPlacementScreenClosed}）。</p>
      */
     public void cancelPlacement() {
-        clearSession();
-        minecraft.displayGuiScreen(null);
+        if (session == null) {
+            return;
+        }
+        if (!session.isSubmitting()) {
+            clearSession();
+            minecraft.displayGuiScreen(null);
+            return;
+        }
+        // 提交中：请求服务端裁决（P2：只在写入边界前受理）；被拒时保持会话，作业仍在继续
+        session.markCancelRequested();
+        try {
+            BlueprintPlacementNetwork.sendCancel(new Cancel(session.getRequestId()));
+            refreshScreen("qz_architect.placement.status.cancelling");
+        } catch (RuntimeException failure) {
+            QzArchitect.LOG.warn("Could not send blueprint placement cancel", failure);
+            refreshScreen("qz_architect.placement.status.send_failed");
+        }
     }
 
     /**
@@ -419,37 +488,103 @@ public final class ClientBlueprintPlacementController {
         }
     }
 
-    public void onPlacementResult(long requestId, int statusCode, long changedBlocks) {
-        Status status;
-        try {
-            status = Status.fromCode(statusCode);
-        } catch (IOException failure) {
-            QzArchitect.LOG.warn("Received unknown placement result status " + statusCode, failure);
-            return;
-        }
+    /**
+     * 受理确认（S2C）：受理与终态分离（P6）。只刷新状态行，会话继续处于提交态。
+     *
+     * @param requestId 请求 id
+     */
+    public void onPlacementAccepted(long requestId) {
         if (session == null || session.getRequestId() != requestId) {
-            QzArchitect.LOG.warn("Ignoring stale placement result {} for request {}", status, Long.valueOf(requestId));
+            QzArchitect.LOG.warn("Ignoring stale placement acceptance for request " + requestId);
             return;
         }
-        if (status == Status.ACCEPTED) {
-            refreshScreen("qz_architect.placement.status.accepted");
+        refreshScreen("qz_architect.placement.status.accepted");
+    }
+
+    public void onPlacementResult(Result result) {
+        Status status = result.getStatus();
+        if (session == null || session.getRequestId() != result.getRequestId()) {
+            QzArchitect.LOG.warn(
+                "Ignoring stale placement result {} for request {}",
+                status,
+                Long.valueOf(result.getRequestId()));
             return;
         }
         if (status == Status.SUCCESS) {
-            notifyFeedback(false, "qz_architect.placement.result.success", Long.valueOf(changedBlocks));
+            notifyFeedback(false, PlacementStatusKeys.keyOf(status), Long.valueOf(result.getChangedBlocks()));
             clearSession();
             minecraft.displayGuiScreen(null);
             return;
         }
 
         session.endSubmit();
-        String key = statusTranslationKey(status);
-        notifyFeedback(status != Status.ACCEPTED, key);
+        lastFailureDetail = result.getDetail();
+        String key = PlacementStatusKeys.keyOf(status);
+        notifyFeedback(status != Status.CANCELLED, key);
         refreshScreen(key);
-        if (status == Status.ROLLBACK_FAILED) {
+        if (status == Status.ROLLBACK_FAILED || status == Status.CANCELLED) {
+            // 这两种终态之后没有可继续的作业：清会话，避免留下无法推进的提交态
             clearSession();
             minecraft.displayGuiScreen(null);
         }
+    }
+
+    /**
+     * 服务端预检明细快照（观测域）：只更新读数，不驱动状态迁移（I4）。
+     *
+     * @param detail 明细
+     */
+    public void onPlacementDetail(PreflightDetail detail) {
+        if (session == null || session.getRequestId() != detail.getRequestId()) {
+            return;
+        }
+        preflightDetail = detail;
+    }
+
+    /**
+     * 服务端阶段内进度（观测域）：丢帧、跳号、乱序都不影响作业正确性（I4）。
+     *
+     * @param requestId 请求 id
+     * @param stage     阶段序号
+     * @param done      已完成步数
+     * @param total     总步数
+     */
+    public void onPlacementProgress(long requestId, int stage, long done, long total) {
+        if (session == null || session.getRequestId() != requestId) {
+            return;
+        }
+        placementProgress = new Progress(requestId, stage, done, total);
+    }
+
+    /**
+     * 中止被拒（S2C）：作业仍在继续，会话保持。
+     *
+     * @param requestId 请求 id
+     * @param reason    原因码
+     */
+    public void onPlacementCancelRejected(long requestId, int reason) {
+        if (session == null || session.getRequestId() != requestId) {
+            return;
+        }
+        session.clearCancelRequested();
+        String key = PlacementStatusKeys.cancelReasonKey(reason);
+        notifyFeedback(true, key);
+        refreshScreen(key);
+    }
+
+    /** @return 最近一次服务端预检明细；无则 null */
+    public PreflightDetail getPreflightDetail() {
+        return preflightDetail;
+    }
+
+    /** @return 最近一次进度读数；无则 null */
+    public Progress getPlacementProgress() {
+        return placementProgress;
+    }
+
+    /** @return 最近一次终态的定位载荷 */
+    public ResultDetail getLastFailureDetail() {
+        return lastFailureDetail;
     }
 
     @SubscribeEvent
@@ -467,6 +602,14 @@ public final class ClientBlueprintPlacementController {
             if (minecraft.currentScreen instanceof BlueprintPlacementScreen) {
                 minecraft.displayGuiScreen(null);
             }
+            return;
+        }
+        if (session.isSubmitExpired(System.currentTimeMillis(), SUBMIT_TIMEOUT_MILLIS)) {
+            // I7：服务端可能因断线、异常被丢弃等原因永不回答；本地超时是唯一的闭环
+            session.endSubmit();
+            lastFailureDetail = ResultDetail.none();
+            notifyFeedback(true, "qz_architect.placement.result.submit_timeout");
+            refreshScreen("qz_architect.placement.result.submit_timeout");
             return;
         }
         // placementScreen 在 ESC 关屏时被置 null（刻意保留会话，见 onPlacementScreenClosed），
@@ -548,6 +691,9 @@ public final class ClientBlueprintPlacementController {
         sessionWorld = null;
         placementScreen = null;
         ghostStats = PlacementGhostStats.EMPTY;
+        preflightDetail = null;
+        placementProgress = null;
+        lastFailureDetail = ResultDetail.none();
     }
 
     /**
@@ -586,46 +732,4 @@ public final class ClientBlueprintPlacementController {
         }
     }
 
-    private static String statusTranslationKey(Status status) {
-        switch (status) {
-            case INVALID_REQUEST:
-                return "qz_architect.placement.result.invalid_request";
-            case OWNER_ONLY:
-                return "qz_architect.placement.result.owner_only";
-            case CREATIVE_REQUIRED:
-                return "qz_architect.placement.result.creative_required";
-            case WORLD_CHANGED:
-                return "qz_architect.placement.result.world_changed";
-            case BUSY:
-                return "qz_architect.placement.result.busy";
-            case BLUEPRINT_INVALID:
-                return "qz_architect.placement.result.blueprint_invalid";
-            case UNSUPPORTED_BLOCK:
-                return "qz_architect.placement.result.unsupported_block";
-            case OUT_OF_BOUNDS:
-                return "qz_architect.placement.result.out_of_bounds";
-            case CHUNK_UNLOADED:
-                return "qz_architect.placement.result.chunk_unloaded";
-            case CONFLICT:
-                return "qz_architect.placement.result.conflict";
-            case PLACEMENT_FAILED:
-                return "qz_architect.placement.result.failed";
-            case ROLLBACK_FAILED:
-                return "qz_architect.placement.result.rollback_failed";
-            case UNSUPPORTED_TRANSFORM:
-                return "qz_architect.placement.result.unsupported_transform";
-            case NOTHING_PLACEABLE:
-                return "qz_architect.placement.result.nothing_placeable";
-            case NOT_ENOUGH_ITEMS:
-                return "qz_architect.placement.result.not_enough_items";
-            case ADVENTURE_DENIED:
-                return "qz_architect.placement.result.adventure_denied";
-            case BLUEPRINT_TOO_LARGE:
-                return "qz_architect.placement.result.blueprint_too_large";
-            case MALFORMED_BLUEPRINT:
-                return "qz_architect.placement.result.malformed_blueprint";
-            default:
-                return "qz_architect.placement.result.failed";
-        }
-    }
 }

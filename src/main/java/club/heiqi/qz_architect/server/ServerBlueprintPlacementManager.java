@@ -11,7 +11,11 @@ import club.heiqi.qz_architect.blueprint.model.Blueprint;
 import club.heiqi.qz_architect.blueprint.model.TileEntityData;
 import club.heiqi.qz_architect.blueprint.placement.PlacementBlueprints;
 import club.heiqi.qz_architect.blueprint.placement.PlacementBounds;
+import club.heiqi.qz_architect.blueprint.placement.PlacementCancelPolicy;
 import club.heiqi.qz_architect.blueprint.placement.PlacementMode;
+import club.heiqi.qz_architect.blueprint.placement.PlacementScope;
+import club.heiqi.qz_architect.blueprint.placement.ScopedPlacementCursor;
+import club.heiqi.qz_architect.blueprint.transform.TransformedDimensions;
 import club.heiqi.qz_architect.integration.ServerPlacementConfig;
 import club.heiqi.qz_architect.integration.minecraft.LegacyBlockStateAdapter;
 import club.heiqi.qz_architect.integration.minecraft.LegacyBlockStateAdapter.ResolvedState;
@@ -24,7 +28,15 @@ import club.heiqi.qz_architect.integration.minecraft.RequiredItemStack;
 import club.heiqi.qz_architect.integration.minecraft.TransformedPlacementCursor;
 import club.heiqi.qz_architect.integration.minecraft.TransformedPlacementCursor.Slot;
 import club.heiqi.qz_architect.network.BlueprintPlacementNetwork;
+import club.heiqi.qz_architect.network.BlueprintPlacementProtocol;
+import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.Cancel;
+import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.CancelRejected;
+import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.LayerSpec;
+import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.PreflightDetail;
+import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.Progress;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.Request;
+import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.Result;
+import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.ResultDetail;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.Status;
 import cpw.mods.fml.common.FMLCommonHandler;
 import cpw.mods.fml.common.eventhandler.SubscribeEvent;
@@ -45,6 +57,9 @@ public final class ServerBlueprintPlacementManager {
     private static final int VERIFY_PER_TICK = 8192;
     private static final int ROLLBACK_PER_TICK = 2048;
     private static final int NOTIFY_PER_TICK = 8192;
+
+    /** 阶段未变化时的进度发送间隔（tick）；阶段变化必发。 */
+    private static final int PROGRESS_TICKS_PER_FRAME = 5;
     private static final ServerBlueprintPlacementManager INSTANCE = new ServerBlueprintPlacementManager();
 
     private final LegacyBlockStateAdapter stateAdapter = new LegacyBlockStateAdapter();
@@ -69,11 +84,11 @@ public final class ServerBlueprintPlacementManager {
     public void submit(EntityPlayerMP player, Request request) {
         Status scopeFailure = scopeFailure(player, request.getDimension());
         if (scopeFailure != null) {
-            BlueprintPlacementNetwork.sendResult(player, request.getRequestId(), scopeFailure, 0L);
+            reject(player, request.getRequestId(), scopeFailure);
             return;
         }
         if (activeJob != null) {
-            BlueprintPlacementNetwork.sendResult(player, request.getRequestId(), Status.BUSY, 0L);
+            reject(player, request.getRequestId(), Status.BUSY);
             return;
         }
 
@@ -87,24 +102,27 @@ public final class ServerBlueprintPlacementManager {
                 Long.valueOf(request.getRequestId()),
                 Integer.valueOf(qzbp.length),
                 Integer.valueOf(effectiveLimit));
-            BlueprintPlacementNetwork.sendResult(player, request.getRequestId(), Status.BLUEPRINT_TOO_LARGE, 0L);
+            reject(player, request.getRequestId(), Status.BLUEPRINT_TOO_LARGE);
             return;
         }
 
         try {
             Blueprint blueprint = PlacementBlueprints.decode(qzbp, ServerPlacementConfig.decodePolicy());
-            TransformedPlacementCursor cursor = new TransformedPlacementCursor(
+            TransformedPlacementCursor transformed = new TransformedPlacementCursor(
                 blueprint, request.getTransform(), stateAdapter);
+            // 层规格只收缩遍历范围与事务边界；origin 始终是完整变换后 AABB 的 min 角
+            PlacementScope scope = resolveScope(request.getLayer(), transformed.getDimensions());
+            ScopedPlacementCursor cursor = new ScopedPlacementCursor(transformed, scope);
             PlacementBounds bounds = PlacementBounds.at(
-                request.getOriginX(),
-                request.getOriginY(),
-                request.getOriginZ(),
+                request.getOriginX() + (int) scope.offsetX(),
+                request.getOriginY() + (int) scope.offsetY(),
+                request.getOriginZ() + (int) scope.offsetZ(),
                 cursor.getDimensions().getSizeX(),
                 cursor.getDimensions().getSizeY(),
                 cursor.getDimensions().getSizeZ());
             WorldServer world = (WorldServer) player.worldObj;
             if (!allChunksLoaded(world, bounds)) {
-                BlueprintPlacementNetwork.sendResult(player, request.getRequestId(), Status.CHUNK_UNLOADED, 0L);
+                reject(player, request.getRequestId(), Status.CHUNK_UNLOADED);
                 return;
             }
             activeJob = new PlacementJob(
@@ -117,35 +135,92 @@ public final class ServerBlueprintPlacementManager {
                 tileEntityAdapter,
                 PlacementModeAdapterFactory.forPlayer(player),
                 new PlacementItemCostResolver());
-            BlueprintPlacementNetwork.sendResult(player, request.getRequestId(), Status.ACCEPTED, 0L);
+            BlueprintPlacementNetwork.sendAccepted(player, request.getRequestId());
         } catch (StackOverflowError failure) {
             QzArchitect.LOG.warn(
                 "Rejected blueprint placement request {}: blueprint decoding blew the stack"
                     + " (if the server runs low on memory, lower maxQzbpBytes / maxNbtDepth)",
                 Long.valueOf(request.getRequestId()),
                 failure);
-            BlueprintPlacementNetwork.sendResult(player, request.getRequestId(), Status.MALFORMED_BLUEPRINT, 0L);
+            reject(player, request.getRequestId(), Status.MALFORMED_BLUEPRINT);
         } catch (BlueprintTooLargeException failure) {
             QzArchitect.LOG.warn(
                 "Rejected blueprint placement request {}: exceeds the server decode budget"
                     + " (if the server runs low on memory, lower maxQzbpBytes / maxNbtDepth)",
                 Long.valueOf(request.getRequestId()),
                 failure);
-            BlueprintPlacementNetwork.sendResult(player, request.getRequestId(), Status.BLUEPRINT_TOO_LARGE, 0L);
+            reject(player, request.getRequestId(), Status.BLUEPRINT_TOO_LARGE);
         } catch (MalformedBlueprintException failure) {
             QzArchitect.LOG.warn(
                 "Rejected blueprint placement request {}: malformed blueprint payload"
                     + " (if the server runs low on memory, lower maxQzbpBytes / maxNbtDepth)",
                 Long.valueOf(request.getRequestId()),
                 failure);
-            BlueprintPlacementNetwork.sendResult(player, request.getRequestId(), Status.MALFORMED_BLUEPRINT, 0L);
+            reject(player, request.getRequestId(), Status.MALFORMED_BLUEPRINT);
         } catch (IOException | RuntimeException | LinkageError failure) {
+            // 层规格越界同样落在这里：PlacementScope.of 抛 IllegalArgumentException -> OUT_OF_BOUNDS
             Status status = failure instanceof IllegalArgumentException
                 ? Status.OUT_OF_BOUNDS
                 : Status.BLUEPRINT_INVALID;
             QzArchitect.LOG.warn("Rejected blueprint placement request " + request.getRequestId(), failure);
-            BlueprintPlacementNetwork.sendResult(player, request.getRequestId(), status, 0L);
+            reject(player, request.getRequestId(), status);
         }
+    }
+
+    /**
+     * 客户端请求中止（C2S，控制域）。
+     *
+     * <p>判定顺序：无在途作业 / id 不符 / 已越过写入边界 → 回 CANCEL_REJECTED；否则标记取消，
+     * 由作业在下一个 {@code step} 开头以 CANCELLED 终结（零写入，符合 I2）。</p>
+     *
+     * @param player 发起玩家
+     * @param cancel 中止请求
+     */
+    public void cancel(EntityPlayerMP player, Cancel cancel) {
+        PlacementJob job = activeJob;
+        if (job == null) {
+            rejectCancel(player, cancel.getRequestId(), PlacementCancelPolicy.REASON_NO_JOB);
+            return;
+        }
+        if (!job.matchesRequest(cancel.getRequestId())) {
+            rejectCancel(player, cancel.getRequestId(), PlacementCancelPolicy.REASON_ID_MISMATCH);
+            return;
+        }
+        if (job.requestCancel()) {
+            return;
+        }
+        rejectCancel(player, cancel.getRequestId(), PlacementCancelPolicy.REASON_WRITTEN);
+    }
+
+    /**
+     * 解析层规格为服务端作用域。
+     *
+     * <p>wire 上不带尺寸：尺寸一律以服务端自己的变换结果为准；越界由 {@link PlacementScope#of}
+     * 抛 IllegalArgumentException，经 submit 的兜底分支映射为 OUT_OF_BOUNDS（请求级、零写入）。</p>
+     *
+     * @param layer      wire 层规格；null 表示未指定
+     * @param dimensions 服务端解析出的变换后尺寸
+     * @return 作用域
+     */
+    private static PlacementScope resolveScope(LayerSpec layer, TransformedDimensions dimensions) {
+        if (layer == null) {
+            return PlacementScope.full(dimensions.getSizeX(), dimensions.getSizeY(), dimensions.getSizeZ());
+        }
+        return PlacementScope.of(
+            layer.getAxis(),
+            layer.getStart(),
+            layer.getEnd(),
+            dimensions.getSizeX(),
+            dimensions.getSizeY(),
+            dimensions.getSizeZ());
+    }
+
+    private static void reject(EntityPlayerMP player, long requestId, Status status) {
+        BlueprintPlacementNetwork.sendResult(player, new Result(requestId, status, 0L));
+    }
+
+    private static void rejectCancel(EntityPlayerMP player, long requestId, int reason) {
+        BlueprintPlacementNetwork.sendCancelRejected(player, new CancelRejected(requestId, reason));
     }
 
     @SubscribeEvent
@@ -224,7 +299,7 @@ public final class ServerBlueprintPlacementManager {
         private final Request request;
         private final WorldServer world;
         private final PlacementBounds bounds;
-        private final TransformedPlacementCursor cursor;
+        private final ScopedPlacementCursor cursor;
         private final LegacyBlockStateAdapter stateAdapter;
         private final MinecraftTileEntityDataAdapter tileEntityAdapter;
         private final PlacementModeAdapter modeAdapter;
@@ -234,18 +309,24 @@ public final class ServerBlueprintPlacementManager {
 
         private Stage stage = Stage.PREFLIGHT;
         private Status failureStatus;
+        private Stage failureStage;
+        private ResultDetail failureDetail = ResultDetail.none();
         private long positionIndex;
         private int originalIndex;
         private long changedBlocks;
         private boolean writesStarted;
         private boolean rollbackFailed;
+        private boolean cancelRequested;
         private long actionableSlots;
+        private int unsupportedSkipped;
+        private Stage lastProgressStage;
+        private int progressTicks;
 
         private PlacementJob(
             EntityPlayerMP player,
             Request request,
             WorldServer world,
-            TransformedPlacementCursor cursor,
+            ScopedPlacementCursor cursor,
             PlacementBounds bounds,
             LegacyBlockStateAdapter stateAdapter,
             MinecraftTileEntityDataAdapter tileEntityAdapter,
@@ -264,6 +345,11 @@ public final class ServerBlueprintPlacementManager {
 
         private void step() {
             try {
+                if (cancelRequested) {
+                    // 受理点已确认未越过写入边界，且取消与 tick 同在服务端主线程：此处无需再判定
+                    complete(Status.CANCELLED);
+                    return;
+                }
                 if (stage != Stage.ROLLBACK
                     && stage != Stage.ROLLBACK_FINALIZE
                     && stage != Stage.ROLLBACK_VERIFY
@@ -284,47 +370,84 @@ public final class ServerBlueprintPlacementManager {
                     }
                 }
 
-                switch (stage) {
-                    case PREFLIGHT:
-                        preflight(PREFLIGHT_PER_TICK);
-                        return;
-                    case SNAPSHOT:
-                        snapshot(PREFLIGHT_PER_TICK);
-                        return;
-                    case APPLY:
-                        apply(APPLY_PER_TICK);
-                        return;
-                    case FINALIZE:
-                        finalizeStates(APPLY_PER_TICK);
-                        return;
-                    case VERIFY:
-                        verify(VERIFY_PER_TICK);
-                        return;
-                    case NOTIFY:
-                        notifyChanges(NOTIFY_PER_TICK, true);
-                        return;
-                    case ROLLBACK:
-                        rollback(ROLLBACK_PER_TICK);
-                        return;
-                    case ROLLBACK_FINALIZE:
-                        finalizeRollback(ROLLBACK_PER_TICK);
-                        return;
-                    case ROLLBACK_VERIFY:
-                        verifyRollback(VERIFY_PER_TICK);
-                        return;
-                    case ROLLBACK_NOTIFY:
-                        notifyChanges(NOTIFY_PER_TICK, false);
-                        return;
-                    case DONE:
-                        return;
-                    default:
-                        throw new AssertionError(stage);
-                }
+                advanceStage();
+                publishProgress();
             } catch (StackOverflowError failure) {
                 fail(Status.MALFORMED_BLUEPRINT, failure);
             } catch (RuntimeException | LinkageError failure) {
                 fail(rejectionStatus(failure), failure);
             }
+        }
+
+        private void advanceStage() {
+            switch (stage) {
+                case PREFLIGHT:
+                    preflight(PREFLIGHT_PER_TICK);
+                    return;
+                case SNAPSHOT:
+                    snapshot(PREFLIGHT_PER_TICK);
+                    return;
+                case APPLY:
+                    apply(APPLY_PER_TICK);
+                    return;
+                case FINALIZE:
+                    finalizeStates(APPLY_PER_TICK);
+                    return;
+                case VERIFY:
+                    verify(VERIFY_PER_TICK);
+                    return;
+                case NOTIFY:
+                    notifyChanges(NOTIFY_PER_TICK, true);
+                    return;
+                case ROLLBACK:
+                    rollback(ROLLBACK_PER_TICK);
+                    return;
+                case ROLLBACK_FINALIZE:
+                    finalizeRollback(ROLLBACK_PER_TICK);
+                    return;
+                case ROLLBACK_VERIFY:
+                    verifyRollback(VERIFY_PER_TICK);
+                    return;
+                case ROLLBACK_NOTIFY:
+                    notifyChanges(NOTIFY_PER_TICK, false);
+                    return;
+                case DONE:
+                    return;
+                default:
+                    throw new AssertionError(stage);
+            }
+        }
+
+        /**
+         * 观测域进度：阶段变化必发，阶段内每 {@code PROGRESS_TICKS_PER_FRAME} tick 发一次。
+         * 丢帧、跳号、乱序都不影响作业正确性（I4）：客户端只把它当读数。
+         */
+        private void publishProgress() {
+            if (stage == lastProgressStage) {
+                progressTicks++;
+                if (progressTicks < PROGRESS_TICKS_PER_FRAME) {
+                    return;
+                }
+            }
+            progressTicks = 0;
+            lastProgressStage = stage;
+            BlueprintPlacementNetwork.sendProgress(player, new Progress(
+                request.getRequestId(), stage.ordinal(), positionIndex, cursor.getVolume()));
+        }
+
+        private boolean matchesRequest(long requestId) {
+            return request.getRequestId() == requestId;
+        }
+
+        /**
+         * @return true 表示受理取消（作业将在下一个 step 开头以 CANCELLED 终结）
+         */
+        private boolean requestCancel() {
+            if (!PlacementCancelPolicy.accepts(writesStarted)) {
+                return false;
+            }
+            cancelRequested = true;
+            return true;
         }
 
         private static Status rejectionStatus(Throwable failure) {
@@ -344,29 +467,30 @@ public final class ServerBlueprintPlacementManager {
             long limit = Math.min(cursor.getVolume(), positionIndex + budget);
             while (positionIndex < limit) {
                 Slot slot = slot(positionIndex);
-                if (!slot.isSupported()) {
-                    if (request.getMode() == PlacementMode.STRICT) {
-                        fail(Status.UNSUPPORTED_TRANSFORM, null);
-                        return;
-                    }
-                    positionIndex++;
-                    continue;
-                }
                 int x = worldX(positionIndex);
                 int y = worldY(positionIndex);
                 int z = worldZ(positionIndex);
+                if (!slot.isSupported()) {
+                    if (request.getMode() == PlacementMode.STRICT) {
+                        failAt(Status.UNSUPPORTED_TRANSFORM, null, x, y, z);
+                        return;
+                    }
+                    unsupportedSkipped++;
+                    positionIndex++;
+                    continue;
+                }
                 if (!world.blockExists(x, y, z)) {
-                    fail(Status.CHUNK_UNLOADED, null);
+                    failAt(Status.CHUNK_UNLOADED, null, x, y, z);
                     return;
                 }
                 if (!request.isForce() && !world.isAirBlock(x, y, z)) {
-                    fail(Status.CONFLICT, null);
+                    failAt(Status.CONFLICT, null, x, y, z);
                     return;
                 }
                 validateTileEntityData(slot);
                 if (request.isForce() || !slot.getState().isEmpty()) {
                     if (!modeAdapter.canEditAt(player, world, x, y, z)) {
-                        fail(Status.ADVENTURE_DENIED, null);
+                        failAt(Status.ADVENTURE_DENIED, null, x, y, z);
                         return;
                     }
                     actionableSlots++;
@@ -390,6 +514,8 @@ public final class ServerBlueprintPlacementManager {
                     return;
                 }
                 InventoryVerdict inventoryVerdict = modeAdapter.preflightInventory(player, requiredItems);
+                // 明细与缺料判定同源同刻：两者用同一份 aggregate 与同一份物品栏快照
+                sendPreflightDetail();
                 if (!inventoryVerdict.isSufficient()) {
                     QzArchitect.LOG.warn(
                         "Blueprint placement {} rejected for missing items: {}",
@@ -403,6 +529,35 @@ public final class ServerBlueprintPlacementManager {
             }
         }
 
+        /**
+         * 发一次预检明细快照（观测域，一次性）。
+         *
+         * <p>只在预检遍历走完时调用：中途失败的快照是不完整的，会误导「缺什么」的判断；
+         * 那种情况下 RESULT 已带坐标。条目超过上限即截断并置 {@code truncated}。</p>
+         */
+        private void sendPreflightDetail() {
+            List<PreflightDetail.Entry> entries = new ArrayList<PreflightDetail.Entry>();
+            boolean truncated = false;
+            for (PlacementModeAdapter.MaterialLine line : modeAdapter.materialDetail(player, requiredItems)) {
+                if (entries.size() >= BlueprintPlacementProtocol.PREFLIGHT_DETAIL_MAX_ENTRIES) {
+                    truncated = true;
+                    break;
+                }
+                entries.add(new PreflightDetail.Entry(
+                    line.getName(),
+                    line.getDamage(),
+                    line.isNbtMatched(),
+                    line.getNeed(),
+                    line.getHave()));
+            }
+            BlueprintPlacementNetwork.sendPreflightDetail(player, new PreflightDetail(
+                request.getRequestId(),
+                (int) Math.min(actionableSlots, Integer.MAX_VALUE),
+                unsupportedSkipped,
+                truncated,
+                entries));
+        }
+
         private void snapshot(int budget) {
             long limit = Math.min(cursor.getVolume(), positionIndex + budget);
             while (positionIndex < limit) {
@@ -410,7 +565,7 @@ public final class ServerBlueprintPlacementManager {
                 int y = worldY(positionIndex);
                 int z = worldZ(positionIndex);
                 if (!world.blockExists(x, y, z)) {
-                    fail(Status.CHUNK_UNLOADED, null);
+                    failAt(Status.CHUNK_UNLOADED, null, x, y, z);
                     return;
                 }
                 originals.add(OriginalBlockState.capture(world, x, y, z));
@@ -439,11 +594,11 @@ public final class ServerBlueprintPlacementManager {
                 int y = worldY(positionIndex);
                 int z = worldZ(positionIndex);
                 if (!world.blockExists(x, y, z)) {
-                    fail(Status.CHUNK_UNLOADED, null);
+                    failAt(Status.CHUNK_UNLOADED, null, x, y, z);
                     return;
                 }
                 if (!request.isForce() && !world.isAirBlock(x, y, z)) {
-                    fail(Status.CONFLICT, null);
+                    failAt(Status.CONFLICT, null, x, y, z);
                     return;
                 }
 
@@ -632,6 +787,21 @@ public final class ServerBlueprintPlacementManager {
         }
 
         private void fail(Status status, Throwable failure) {
+            failWithDetail(status, failure, ResultDetail.none());
+        }
+
+        private void failAt(Status status, Throwable failure, int x, int y, int z) {
+            failWithDetail(status, failure, ResultDetail.position(request.getDimension(), x, y, z));
+        }
+
+        /**
+         * 失败收口：记录首个失败阶段与定位载荷，并按 I2 决定「未写入即终态」还是「回滚链」。
+         *
+         * @param status  失败码
+         * @param failure 原始异常（可为 null）
+         * @param detail  定位载荷；无定位时用 {@link ResultDetail#none()}
+         */
+        private void failWithDetail(Status status, Throwable failure, ResultDetail detail) {
             if (stage == Stage.DONE) {
                 return;
             }
@@ -645,6 +815,10 @@ public final class ServerBlueprintPlacementManager {
                 rollbackFailed = true;
                 return;
             }
+            if (failureStage == null) {
+                failureStage = stage;
+                failureDetail = detail;
+            }
             failureStatus = status;
             if (!writesStarted) {
                 complete(status);
@@ -655,8 +829,23 @@ public final class ServerBlueprintPlacementManager {
         }
 
         private void complete(Status status) {
-            BlueprintPlacementNetwork.sendResult(player, request.getRequestId(), status, changedBlocks);
+            BlueprintPlacementNetwork.sendResult(
+                player,
+                new Result(request.getRequestId(), status, changedBlocks, detailFor(status)));
             stage = Stage.DONE;
+        }
+
+        /**
+         * 终态级（PLACEMENT_FAILED / ROLLBACK_FAILED）给失败阶段；其余失败码沿用失败当时的定位载荷。
+         *
+         * @param status 终态码
+         * @return 定位载荷
+         */
+        private ResultDetail detailFor(Status status) {
+            if (status == Status.PLACEMENT_FAILED || status == Status.ROLLBACK_FAILED) {
+                return failureStage == null ? ResultDetail.none() : ResultDetail.stage(failureStage.ordinal());
+            }
+            return failureDetail;
         }
 
         private ResolvedState desired(Slot slot) {
@@ -682,15 +871,15 @@ public final class ServerBlueprintPlacementManager {
         }
 
         private int worldX(long index) {
-            return (int) ((long) bounds.minX() + cursor.localX(index));
+            return (int) ((long) bounds.minX() + cursor.domainX(index));
         }
 
         private int worldY(long index) {
-            return (int) ((long) bounds.minY() + cursor.localY(index));
+            return (int) ((long) bounds.minY() + cursor.domainY(index));
         }
 
         private int worldZ(long index) {
-            return (int) ((long) bounds.minZ() + cursor.localZ(index));
+            return (int) ((long) bounds.minZ() + cursor.domainZ(index));
         }
 
         private void rollbackImmediatelyForServerStop() {

@@ -1,5 +1,6 @@
 package club.heiqi.qz_architect.client.screen;
 
+import java.util.Arrays;
 import java.util.List;
 import java.util.Objects;
 
@@ -12,6 +13,10 @@ import club.heiqi.qz_architect.client.config.QzArchitectClientConfig;
 import club.heiqi.qz_architect.client.config.QzArchitectClientConfigSchema;
 import club.heiqi.qz_architect.client.placement.ClientPlacementSession;
 import club.heiqi.qz_architect.client.placement.PlacementGhostStats;
+import club.heiqi.qz_architect.client.placement.PlacementStatusKeys;
+import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.PreflightDetail;
+import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.Progress;
+import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.ResultDetail;
 import club.heiqi.uilib.ui.event.UiKeyCodes;
 import club.heiqi.uilib.ui.reactive.Computed;
 import club.heiqi.uilib.ui.reactive.ReadableSignal;
@@ -44,7 +49,7 @@ public final class BlueprintPlacementScreen extends McScreenBridge {
     private final PlacementSurface surface;
 
     public BlueprintPlacementScreen(ClientBlueprintPlacementController controller) {
-        this(controller, new PlacementSurface(controller.getSession()));
+        this(controller, new PlacementSurface(controller, controller.getSession()));
     }
 
     private BlueprintPlacementScreen(
@@ -60,6 +65,7 @@ public final class BlueprintPlacementScreen extends McScreenBridge {
         super.drawScreen(mouseX, mouseY, partialTicks);
         // 只读预检读数每帧刷新：扫描由渲染器逐 tick 推进，面板不主动驱动它。
         surface.updateGhostStats(controller.getGhostStats());
+        surface.updateServerReadouts(controller);
         UiAction action = surface.consumeAction();
         if (action == null) {
             return;
@@ -95,6 +101,15 @@ public final class BlueprintPlacementScreen extends McScreenBridge {
                 return;
             case UiAction.CANCEL:
                 controller.cancelPlacement();
+                return;
+            case UiAction.LAYER_AXIS:
+                surface.applyLayerAxis();
+                return;
+            case UiAction.LAYER_STEP:
+                surface.stepLayer(action.first);
+                return;
+            case UiAction.LAYER_ALL:
+                surface.clearLayer();
                 return;
             default:
                 throw new AssertionError(action.type);
@@ -186,6 +201,18 @@ public final class BlueprintPlacementScreen extends McScreenBridge {
         private final Signal<String> ghostSummarySignal = Signal.create("");
         private final Signal<String> statusHintSignal = Signal.create("");
         private final Signal<String> limitSignal = Signal.create("");
+    private final Signal<String> detailSignal = Signal.create("");
+    private final Signal<String> progressSignal = Signal.create("");
+    private final Signal<String> failureSignal = Signal.create("");
+
+    private final Signal<Integer> layerAxisIndex = Signal.create(Integer.valueOf(1));
+    private final Signal<String> layerSignal = Signal.create("");
+    private final List<String> layerAxisOptions = Arrays.asList("X", "Y", "Z");
+
+    /** 材料清单在面板里直接展开的条数；其余只报总数（面板不是清单页）。 */
+    private static final int DETAIL_LINES_SHOWN = 4;
+
+    private static final String[] LAYER_AXIS_LABELS = { "X", "Y", "Z" };
         private PlacementGhostStats lastGhostStats;
         /**
          * 已按下、但尚未观测到释放的移动键位（位掩码，位序 = {@link #MOVEMENT_KEYS} 下标）。
@@ -197,17 +224,23 @@ public final class BlueprintPlacementScreen extends McScreenBridge {
         private int pressedMovementKeys;
         /** 非破坏性键盘当前态读取器，与输入源共用同一实例；只用于判定移动键是否已松开。 */
         private final LwjglStateReader keyStateReader;
+        /** 面板的动作出口：分层控件等按钮回调需要直接驱动控制器。 */
+        private final ClientBlueprintPlacementController controller;
 
-        private PlacementSurface(ClientPlacementSession session) {
-            this(session, new LwjglStateReader());
+        private PlacementSurface(ClientBlueprintPlacementController controller, ClientPlacementSession session) {
+            this(controller, session, new LwjglStateReader());
         }
 
         /**
          * @param keyStateReader 键盘当前态读取器；与 {@link LwjglInputSource} 共用（读取器无状态，
          *                       共用只为让「谁在读键盘」只有一个实例）
          */
-        private PlacementSurface(ClientPlacementSession session, LwjglStateReader keyStateReader) {
+        private PlacementSurface(
+            ClientBlueprintPlacementController controller,
+            ClientPlacementSession session,
+            LwjglStateReader keyStateReader) {
             super(new LwjglInputSource(keyStateReader));
+            this.controller = controller;
             this.keyStateReader = keyStateReader;
             if (session == null) {
                 throw new IllegalStateException("Placement screen requires an active session");
@@ -297,6 +330,20 @@ public final class BlueprintPlacementScreen extends McScreenBridge {
                 mountSkipToggle(content);
                 content.appendChild(policyHint());
                 content.appendChild(boundText(limitSignal, SceneThemes.foreground(runtime), 12, 18));
+                content.appendChild(sectionRule());
+                content.appendChild(section("qz_architect.placement.section.layer"));
+                content.appendChild(layerControls());
+                content.appendChild(sectionRule());
+                content.appendChild(section("qz_architect.placement.section.server"));
+                content.appendChild(BlueprintUi.text(
+                    runtime,
+                    I18n.format("qz_architect.placement.detail.authority"),
+                    SceneThemes.mutedForeground(runtime),
+                    11,
+                    16));
+                content.appendChild(boundText(detailSignal, SceneThemes.foreground(runtime), 12, 40));
+                content.appendChild(boundText(progressSignal, SceneThemes.mutedForeground(runtime), 12, 18));
+                content.appendChild(boundText(failureSignal, SceneThemes.warningText(runtime), 12, 18));
                 content.appendChild(statusCard());
             });
 
@@ -743,6 +790,185 @@ public final class BlueprintPlacementScreen extends McScreenBridge {
                 Long.valueOf(stats.getUnknownCells())));
         }
 
+        /**
+         * 分层放置控件：轴选择 + 逐层步进 + 「全部层」。
+         *
+         * <p>生存模式的主用法是逐层放，因此默认档位是「单层」；层规格只收缩服务端的事务边界，
+         * 不改原点，所以位置读数与预览位置不受影响。</p>
+         */
+        private SceneNode layerControls() {
+            SceneNode column = SceneNode.column(5);
+            column.setPreferredHeight(78);
+            SceneNode axisRow = SceneNode.row(8);
+            axisRow.setFillParentWidth(true);
+            axisRow.setPreferredHeight(30);
+            axisRow.setCrossAxisAlign(CrossAxisAlign.CENTER);
+            axisRow.appendChild(BlueprintUi.text(
+                runtime, I18n.format("qz_architect.placement.layer.axis"),
+                SceneThemes.foreground(runtime), 12, 16));
+            BlueprintUi.mount(runtime, axisRow, SceneSegmented.create(runtime, new SceneSegmented.Props(
+                layerAxisIndex,
+                layerAxisOptions,
+                editableSignal,
+                index -> {
+                    layerAxisIndex.set(Integer.valueOf(index));
+                    applyLayerAxis();
+                })));
+            column.appendChild(axisRow);
+
+            SceneNode steps = SceneNode.row(6);
+            steps.setPreferredHeight(34);
+            mountButton(steps, "qz_architect.placement.layer.previous", editableSignal,
+                new UiAction(UiAction.LAYER_STEP, -1, 0, 0), 86);
+            mountButton(steps, "qz_architect.placement.layer.next", editableSignal,
+                new UiAction(UiAction.LAYER_STEP, 1, 0, 0), 86);
+            mountButton(steps, "qz_architect.placement.layer.all", editableSignal,
+                new UiAction(UiAction.LAYER_ALL, 0, 0, 0), 86);
+            column.appendChild(steps);
+            column.appendChild(boundText(layerSignal, SceneThemes.mutedForeground(runtime), 12, 18));
+            return column;
+        }
+
+        private void clearLayer() {
+            controller.clearLayer();
+            refreshLayerReadout(controller.getSession());
+        }
+
+        private void applyLayerAxis() {
+            ClientPlacementSession session = controller.getSession();
+            if (session == null) {
+                return;
+            }
+            int axis = layerAxisIndex.get().intValue();
+            int index = session.hasLayer() && session.getLayerAxis() == axis ? session.getLayerStart() : 0;
+            controller.setLayerSingle(axis, index);
+            refreshLayerReadout(controller.getSession());
+        }
+
+        private void stepLayer(int delta) {
+            ClientPlacementSession session = controller.getSession();
+            if (session == null) {
+                return;
+            }
+            int axis = session.hasLayer() ? session.getLayerAxis() : layerAxisIndex.get().intValue();
+            layerAxisIndex.set(Integer.valueOf(axis));
+            long size = axisSize(session, axis);
+            int current = session.hasLayer() ? session.getLayerStart() : 0;
+            int next = (int) Math.max(0L, Math.min(size - 1L, (long) current + delta));
+            controller.setLayerSingle(axis, next);
+            refreshLayerReadout(controller.getSession());
+        }
+
+        private void refreshLayerReadout(ClientPlacementSession session) {
+            if (session == null) {
+                setIfChanged(layerSignal, "");
+                return;
+            }
+            if (!session.hasLayer()) {
+                setIfChanged(layerSignal, I18n.format("qz_architect.placement.layer.readout_all"));
+                return;
+            }
+            setIfChanged(layerSignal, I18n.format(
+                "qz_architect.placement.layer.readout",
+                Integer.valueOf(session.getLayerStart() + 1),
+                Long.valueOf(axisSize(session, session.getLayerAxis())),
+                LAYER_AXIS_LABELS[session.getLayerAxis()]));
+        }
+
+        private static long axisSize(ClientPlacementSession session, int axis) {
+            BlueprintHeader header = session.getBlueprint().getHeader();
+            if (axis == 1) {
+                return header.getSizeY();
+            }
+            return axis == 2 ? header.getSizeZ() : header.getSizeX();
+        }
+
+        /**
+         * 服务端观测读数（材料明细 / 进度 / 终态定位）每帧刷新。
+         *
+         * <p>先比值再写信号，避免无谓文本重排（与 {@link #updateGhostStats} 同口径）。这些读数只反映
+         * 服务端权威数据，不参与任何控制流（I3 / I4）；进度可能丢帧跳变，属预期。</p>
+         *
+         * @param controller 放置控制器
+         */
+        void updateServerReadouts(ClientBlueprintPlacementController controller) {
+            setIfChanged(detailSignal, describeDetail(controller.getPreflightDetail()));
+            setIfChanged(progressSignal, describeProgress(controller.getPlacementProgress()));
+            setIfChanged(failureSignal, describeFailure(controller.getLastFailureDetail()));
+        }
+
+        private static void setIfChanged(Signal<String> signal, String text) {
+            if (!text.equals(signal.get())) {
+                signal.set(text);
+            }
+        }
+
+        private static String describeDetail(PreflightDetail detail) {
+            if (detail == null) {
+                return I18n.format("qz_architect.placement.detail.pending");
+            }
+            if (detail.getEntries().isEmpty()) {
+                return I18n.format(
+                    "qz_architect.placement.detail.free",
+                    Integer.valueOf(detail.getActionableSlots()));
+            }
+            StringBuilder builder = new StringBuilder();
+            int shown = 0;
+            for (PreflightDetail.Entry entry : detail.getEntries()) {
+                if (shown > 0) {
+                    builder.append(" · ");
+                }
+                builder.append(I18n.format(
+                    "qz_architect.placement.detail.line",
+                    entry.getName(),
+                    Integer.valueOf(entry.getNeed()),
+                    Integer.valueOf(entry.getHave()),
+                    Integer.valueOf(Math.max(0, entry.getNeed() - entry.getHave()))));
+                shown++;
+                if (shown >= DETAIL_LINES_SHOWN) {
+                    break;
+                }
+            }
+            int hidden = detail.getEntries().size() - shown;
+            if (hidden > 0 || detail.isTruncated()) {
+                builder.append(I18n.format("qz_architect.placement.detail.more", Integer.valueOf(hidden)));
+            }
+            if (detail.getUnsupportedSkipped() > 0) {
+                builder.append(I18n.format(
+                    "qz_architect.placement.detail.skipped",
+                    Integer.valueOf(detail.getUnsupportedSkipped())));
+            }
+            return builder.toString();
+        }
+
+        private static String describeProgress(Progress progress) {
+            if (progress == null) {
+                return I18n.format("qz_architect.placement.progress.idle");
+            }
+            return I18n.format(
+                "qz_architect.placement.progress.line",
+                I18n.format(PlacementStatusKeys.stageKey(progress.getStage())),
+                Long.valueOf(progress.getDone()),
+                Long.valueOf(progress.getTotal()));
+        }
+
+        private static String describeFailure(ResultDetail detail) {
+            if (detail == null || detail.getKind() == ResultDetail.Kind.NONE) {
+                return "";
+            }
+            if (detail.getKind() == ResultDetail.Kind.POSITION) {
+                return I18n.format(
+                    "qz_architect.placement.failure.position",
+                    Integer.valueOf(detail.getDimension()),
+                    Integer.valueOf(detail.getX()),
+                    Integer.valueOf(detail.getY()),
+                    Integer.valueOf(detail.getZ()));
+            }
+            return I18n.format(
+                "qz_architect.placement.failure.stage",
+                I18n.format(PlacementStatusKeys.stageKey(detail.getStage())));
+        }
+
         private UiAction consumeAction() {
             UiAction action = actionSignal.get();
             if (action != null) {
@@ -790,6 +1016,10 @@ public final class BlueprintPlacementScreen extends McScreenBridge {
                 Long.valueOf(header.getSizeX()),
                 Long.valueOf(header.getSizeY()),
                 Long.valueOf(header.getSizeZ())));
+            if (session.hasLayer()) {
+                layerAxisIndex.set(Integer.valueOf(session.getLayerAxis()));
+            }
+            refreshLayerReadout(session);
             cameraSignal.set(I18n.format(
                 "qz_architect.placement.readout.camera",
                 Float.valueOf(session.getYawOffset()),
@@ -904,6 +1134,9 @@ public final class BlueprintPlacementScreen extends McScreenBridge {
         private static final int RESET_TRANSFORM = 8;
         private static final int SKIP = 9;
         private static final int UNDO = 10;
+        private static final int LAYER_AXIS = 11;
+        private static final int LAYER_STEP = 12;
+        private static final int LAYER_ALL = 13;
 
         private final int type;
         private final int first;

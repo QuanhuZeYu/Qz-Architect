@@ -6,6 +6,7 @@ import club.heiqi.qz_architect.client.ClientBlueprintCaptureController;
 import club.heiqi.qz_architect.client.ClientBlueprintLimitSync;
 import club.heiqi.qz_architect.client.ClientBlueprintPlacementController;
 import club.heiqi.qz_architect.client.config.QzArchitectClientConfig;
+import club.heiqi.qz_architect.network.BlueprintPlacementProtocol;
 import club.heiqi.uilib.ui.hud.api.HudRegistration;
 import cpw.mods.fml.common.event.FMLInitializationEvent;
 import cpw.mods.fml.common.event.FMLPreInitializationEvent;
@@ -54,9 +55,37 @@ public final class ClientProxy extends CommonProxy {
     }
 
     @Override
-    public void onPlacementResult(long requestId, int statusCode, long changedBlocks) {
+    public void onPlacementAccepted(long requestId) {
         if (placementController != null) {
-            placementController.onPlacementResult(requestId, statusCode, changedBlocks);
+            placementController.onPlacementAccepted(requestId);
+        }
+    }
+
+    @Override
+    public void onPlacementResult(BlueprintPlacementProtocol.Result result) {
+        if (placementController != null) {
+            placementController.onPlacementResult(result);
+        }
+    }
+
+    @Override
+    public void onPlacementDetail(BlueprintPlacementProtocol.PreflightDetail detail) {
+        if (placementController != null) {
+            placementController.onPlacementDetail(detail);
+        }
+    }
+
+    @Override
+    public void onPlacementProgress(long requestId, int stage, long done, long total) {
+        if (placementController != null) {
+            placementController.onPlacementProgress(requestId, stage, done, total);
+        }
+    }
+
+    @Override
+    public void onPlacementCancelRejected(long requestId, int reason) {
+        if (placementController != null) {
+            placementController.onPlacementCancelRejected(requestId, reason);
         }
     }
 

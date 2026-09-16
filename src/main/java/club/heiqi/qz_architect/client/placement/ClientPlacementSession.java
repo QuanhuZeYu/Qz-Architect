@@ -40,6 +40,13 @@ public final class ClientPlacementSession {
     private float yawOffset;
     private float pitchOffset;
     private long requestId;
+    private long submitStartedMillis;
+    private boolean cancelRequested;
+
+    /** 层规格轴；-1 表示未指定（满域）。 */
+    private int layerAxis = -1;
+    private int layerStart;
+    private int layerEnd;
 
     public ClientPlacementSession(
         BlueprintFileLoader.LoadedBlueprint loadedBlueprint,
@@ -265,10 +272,95 @@ public final class ClientPlacementSession {
             throw new IllegalStateException("Placement request cannot enter submitting state");
         }
         this.requestId = requestId;
+        submitStartedMillis = System.currentTimeMillis();
+        cancelRequested = false;
     }
 
     public void endSubmit() {
         requestId = 0L;
+        submitStartedMillis = 0L;
+        cancelRequested = false;
+    }
+
+    /**
+     * 提交已持续多久。
+     *
+     * @param nowMillis 当前时刻
+     * @return 毫秒；未在提交中返回 0
+     */
+    public long submitElapsedMillis(long nowMillis) {
+        return isSubmitting() ? Math.max(0L, nowMillis - submitStartedMillis) : 0L;
+    }
+
+    /**
+     * 终态必达（I7）的本地兜底：提交后长时间收不到任何帧即判定超时。
+     *
+     * <p>库层超时不可依赖（其 tick 超时只随入站帧推进），判定因此放在客户端自己的 tick 里。</p>
+     *
+     * @param nowMillis     当前时刻
+     * @param timeoutMillis 超时阈值
+     * @return 是否判定超时
+     */
+    public boolean isSubmitExpired(long nowMillis, long timeoutMillis) {
+        return isSubmitting() && timeoutMillis > 0L && submitElapsedMillis(nowMillis) >= timeoutMillis;
+    }
+
+    /** 标记已请求中止（等待服务端裁决）。 */
+    public void markCancelRequested() {
+        if (isSubmitting()) {
+            cancelRequested = true;
+        }
+    }
+
+    /** @return 是否正在等待中止裁决 */
+    public boolean isCancelRequested() {
+        return cancelRequested;
+    }
+
+    public void clearCancelRequested() {
+        cancelRequested = false;
+    }
+
+    /** @return 是否指定了层规格 */
+    public boolean hasLayer() {
+        return layerAxis >= 0;
+    }
+
+    public int getLayerAxis() {
+        return layerAxis;
+    }
+
+    public int getLayerStart() {
+        return layerStart;
+    }
+
+    public int getLayerEnd() {
+        return layerEnd;
+    }
+
+    /**
+     * 设置层规格（沿一条变换后轴的闭区间）。
+     *
+     * @param axis  轴（0=X / 1=Y / 2=Z）
+     * @param start 起始局部坐标（含）
+     * @param end   结束局部坐标（含）
+     */
+    public void setLayer(int axis, int start, int end) {
+        if (axis < 0 || axis > 2 || start < 0 || end < start) {
+            throw new IllegalArgumentException("Placement layer range is invalid: " + start + ".." + end);
+        }
+        requireEditable();
+        layerAxis = axis;
+        layerStart = start;
+        layerEnd = end;
+    }
+
+    /** 清除层规格（回到满域）。 */
+    public void clearLayer() {
+        requireEditable();
+        layerAxis = -1;
+        layerStart = 0;
+        layerEnd = 0;
     }
 
     private void requireEditable() {

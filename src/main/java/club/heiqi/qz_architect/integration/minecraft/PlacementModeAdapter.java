@@ -1,5 +1,6 @@
 package club.heiqi.qz_architect.integration.minecraft;
 
+import java.util.Collections;
 import java.util.List;
 import java.util.Objects;
 
@@ -44,6 +45,59 @@ public interface PlacementModeAdapter {
     boolean restoreTileEntityData(Block block, TileEntityData tileEntityData);
 
     String modeName();
+
+    /**
+     * PREFLIGHT 结束时（与材料充足性判定同刻）调用一次，产出结构化材料清单。
+     *
+     * <p>默认返回空清单：不需要材料的模式与位置（创造 / 冒险 / 免费放置）没有明细可给。
+     * 明细里的名字必须是<b>注册名</b>；客户端只展示、不据此做任何判定或成本解析
+     *（阶段 B 计划 v2 的 I3）。</p>
+     *
+     * @param player   放置玩家
+     * @param required 预检聚合后的需求清单
+     * @return 服务端权威的材料明细
+     */
+    default List<MaterialLine> materialDetail(EntityPlayerMP player, List<RequiredItemStack> required) {
+        return Collections.emptyList();
+    }
+
+    /** 一条服务端权威的材料明细：注册名 + 损害值 + 是否 NBT 匹配 + 需要量 + 已有量。 */
+    final class MaterialLine {
+
+        private final String name;
+        private final int damage;
+        private final boolean nbtMatched;
+        private final int need;
+        private final int have;
+
+        public MaterialLine(String name, int damage, boolean nbtMatched, int need, int have) {
+            this.name = Objects.requireNonNull(name, "name");
+            this.damage = damage;
+            this.nbtMatched = nbtMatched;
+            this.need = need;
+            this.have = have;
+        }
+
+        public String getName() {
+            return name;
+        }
+
+        public int getDamage() {
+            return damage;
+        }
+
+        public boolean isNbtMatched() {
+            return nbtMatched;
+        }
+
+        public int getNeed() {
+            return need;
+        }
+
+        public int getHave() {
+            return have;
+        }
+    }
 
     /** 物品栏预检的结果：充足，或一段人类可读的短缺描述。 */
     final class InventoryVerdict {

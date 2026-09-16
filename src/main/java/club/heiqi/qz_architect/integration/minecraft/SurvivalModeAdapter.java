@@ -1,6 +1,7 @@
 package club.heiqi.qz_architect.integration.minecraft;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -9,6 +10,7 @@ import java.util.Objects;
 import club.heiqi.qz_architect.blueprint.model.TileEntityData;
 import net.minecraft.block.Block;
 import net.minecraft.entity.player.EntityPlayerMP;
+import net.minecraft.item.Item;
 import net.minecraft.item.ItemStack;
 import net.minecraft.world.WorldServer;
 
@@ -59,6 +61,41 @@ public final class SurvivalModeAdapter implements PlacementModeAdapter {
     @Override
     public String modeName() {
         return "survival";
+    }
+
+    /**
+     * 聚合后的需求与当前物品栏的对照。
+     *
+     * <p>与 {@link #preflightInventory} 同源同刻：同一份 {@code aggregate} 与同一份物品栏快照，
+     * 因此明细里的缺口与 NOT_ENOUGH_ITEMS 的判定不会互相矛盾。</p>
+     */
+    @Override
+    public List<MaterialLine> materialDetail(EntityPlayerMP player, List<RequiredItemStack> required) {
+        if (required.isEmpty()) {
+            return Collections.emptyList();
+        }
+        ConsumableInventory inventory = wrap(player.inventory.mainInventory);
+        List<MaterialLine> lines = new ArrayList<MaterialLine>();
+        for (Aggregate entry : aggregate(required).values()) {
+            lines.add(new MaterialLine(
+                registryName(entry.requirement),
+                entry.requirement.getDamage(),
+                entry.requirement.getTileEntityNbt() != null,
+                entry.count,
+                countAvailable(inventory, entry.requirement)));
+        }
+        return lines;
+    }
+
+    /**
+     * 物品注册名（不是本地化名）：只用于展示，客户端不据此判定。
+     *
+     * @param requirement 需求条目
+     * @return 注册名；物品未注册时回落未本地化名
+     */
+    private static String registryName(RequiredItemStack requirement) {
+        Object name = Item.itemRegistry.getNameForObject(requirement.getItem());
+        return name == null ? requirement.getItem().getUnlocalizedName() : name.toString();
     }
 
     static ConsumableInventory wrap(final ItemStack[] mainInventory) {

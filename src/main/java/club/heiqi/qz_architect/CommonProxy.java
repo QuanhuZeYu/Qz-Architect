@@ -7,6 +7,7 @@ import club.heiqi.qz_architect.integration.ServerPlacementConfig;
 import club.heiqi.qz_architect.item.ArchitectItems;
 import club.heiqi.qz_architect.network.BlueprintCaptureNetwork;
 import club.heiqi.qz_architect.network.BlueprintPlacementNetwork;
+import club.heiqi.qz_architect.network.BlueprintPlacementProtocol;
 import club.heiqi.qz_architect.server.ServerBlueprintCaptureManager;
 import club.heiqi.qz_architect.server.ServerBlueprintLimitRegistry;
 import club.heiqi.qz_architect.server.ServerBlueprintPlacementManager;
@@ -47,7 +48,44 @@ public class CommonProxy {
         ServerBlueprintLimitRegistry.getInstance().clear();
     }
 
-    public void onPlacementResult(long requestId, int statusCode, long changedBlocks) {}
+    /**
+     * 服务端受理确认（S2C）：受理与终态分离，收到它只表示作业已建立。
+     *
+     * @param requestId 请求 id
+     */
+    public void onPlacementAccepted(long requestId) {}
+
+    /**
+     * 服务端唯一终态（S2C）。
+     *
+     * @param result 终态（含定位载荷）
+     */
+    public void onPlacementResult(BlueprintPlacementProtocol.Result result) {}
+
+    /**
+     * 服务端预检明细快照（S2C，观测域）。
+     *
+     * @param detail 明细
+     */
+    public void onPlacementDetail(BlueprintPlacementProtocol.PreflightDetail detail) {}
+
+    /**
+     * 服务端阶段内进度（S2C，观测域，可丢弃）。
+     *
+     * @param requestId 请求 id
+     * @param stage     阶段序号
+     * @param done      已完成步数
+     * @param total     总步数
+     */
+    public void onPlacementProgress(long requestId, int stage, long done, long total) {}
+
+    /**
+     * 中止被拒（S2C，控制域）：作业仍在继续。
+     *
+     * @param requestId 请求 id
+     * @param reason    拒绝原因
+     */
+    public void onPlacementCancelRejected(long requestId, int reason) {}
 
     /**
      * 服务端下发本玩家的生效蓝图上限（S2C）。
