@@ -4,6 +4,7 @@ import java.awt.Desktop;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 
@@ -189,6 +190,35 @@ public final class ClientBlueprintPlacementController {
         } catch (IOException | RuntimeException failure) {
             QzArchitect.LOG.error("Could not delete blueprint " + entry.getPath(), failure);
             notifyFeedback(true, "qz_architect.placement.delete.failed", entry.getFileName());
+        }
+        refreshBrowser();
+    }
+
+    /**
+     * 批量删除（界面已二次确认）。
+     *
+     * <p>结果如实回报：全部成功报「已删除 N 份」，有失败报「已删除 N 份，M 份失败」并把首个失败原因
+     * 写进日志——不静默吞掉失败份，也不因为一份失败就把整批说成失败。</p>
+     *
+     * @param entries 已确认删除的条目；null 或空为无操作
+     */
+    public void deleteBlueprints(List<BlueprintFileLoader.Entry> entries) {
+        if (entries == null || entries.isEmpty()) {
+            return;
+        }
+        List<Path> targets = new ArrayList<Path>(entries.size());
+        for (BlueprintFileLoader.Entry entry : entries) {
+            targets.add(entry.getPath());
+        }
+        AtomicBlueprintStore.DeletionReport report = blueprintStore.deleteAll(targets);
+        if (report.isComplete()) {
+            notifyFeedback(false, "qz_architect.placement.delete.done_batch",
+                Integer.valueOf(report.getDeletedCount()));
+        } else {
+            QzArchitect.LOG.error("Blueprint batch delete left {} file(s) on disk; first failure: {}",
+                Integer.valueOf(report.getFailedCount()), report.getFirstFailure());
+            notifyFeedback(true, "qz_architect.placement.delete.partial_batch",
+                Integer.valueOf(report.getDeletedCount()), Integer.valueOf(report.getFailedCount()));
         }
         refreshBrowser();
     }

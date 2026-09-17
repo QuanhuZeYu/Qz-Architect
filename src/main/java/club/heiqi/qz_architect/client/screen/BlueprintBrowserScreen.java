@@ -1,5 +1,6 @@
 package club.heiqi.qz_architect.client.screen;
 
+import java.nio.file.Path;
 import java.time.Instant;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
@@ -20,6 +21,7 @@ import club.heiqi.uilib.ui.reactive.Signal;
 import club.heiqi.uilib.ui.scene.control.SceneButton;
 import club.heiqi.uilib.ui.scene.control.SceneButtonPrimitive;
 import club.heiqi.uilib.ui.scene.control.SceneButtonVariant;
+import club.heiqi.uilib.ui.scene.control.SceneCheckbox;
 import club.heiqi.uilib.ui.scene.control.SceneDialog;
 import club.heiqi.uilib.ui.scene.control.SceneInputType;
 import club.heiqi.uilib.ui.scene.control.SceneSegmented;
@@ -122,6 +124,16 @@ public final class BlueprintBrowserScreen extends McScreenBridge {
         if (confirmedDelete != null) {
             controller.deleteBlueprint(confirmedDelete);
         }
+        // 批量删除同样是两段式；确认后立即清空选中——被删的文件不该继续留在选中集合里。
+        if (surface.consumeDeleteSelectedRequest()) {
+            surface.confirmDeleteSelected();
+            return;
+        }
+        if (surface.consumeDeleteSelectedConfirmed()) {
+            controller.deleteBlueprints(surface.selectedEntries());
+            surface.clearSelection();
+            return;
+        }
         if (surface.consumeFolderRequest()) {
             controller.openBlueprintDirectory();
         }
@@ -200,6 +212,14 @@ public final class BlueprintBrowserScreen extends McScreenBridge {
          */
         private static final int SEARCH_MAX_LENGTH = 64;
 
+        /**
+         * 选择列宽（像素）。
+         *
+         * <p>勾选框本体 16px，这里给 20px：表头与数据行用同一个值，列宽才不会各算各的（既有
+         * 「表头比数据行宽 16px」的坑就是两处基准不同造成的）。</p>
+         */
+        private static final int SELECTION_COLUMN_WIDTH = 20;
+
         private static final DateTimeFormatter TIMESTAMP =
             DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm").withZone(ZoneId.systemDefault());
 
@@ -222,6 +242,15 @@ public final class BlueprintBrowserScreen extends McScreenBridge {
         /** 排序档位，与 {@link BlueprintEntryFilter} 的 {@code SORT_*} 一一对应。 */
         private final Signal<Integer> sortMode =
             Signal.create(Integer.valueOf(BlueprintEntryFilter.SORT_NAME));
+        /**
+         * 批量删除的选中集合（蓝图文件路径）。
+         *
+         * <p>存路径而不是 {@code Entry}：列表刷新后条目实例会换新，路径是稳定标识（行 keyed 复用
+         * 用的也是它）。用户按下确认后立即清空——被删的文件不该继续留在选中集合里。</p>
+         */
+        private final Signal<List<Path>> selection = Signal.create(Collections.<Path>emptyList());
+        private final Signal<Boolean> deleteSelectedRequested = Signal.create(Boolean.FALSE);
+        private final Signal<Boolean> deleteSelectedConfirmed = Signal.create(Boolean.FALSE);
 
         private BrowserSurface(List<BlueprintFileLoader.Entry> entries) {
             super(new LwjglInputSource(new LwjglStateReader()));
@@ -326,8 +355,14 @@ public final class BlueprintBrowserScreen extends McScreenBridge {
             panel.appendChild(BlueprintUi.boundText(
                 runtime,
                 Computed.create(
-                    subtitleText(entriesSignal.get().size(), entryCount.get().intValue()),
-                    () -> subtitleText(entriesSignal.get().size(), entryCount.get().intValue())),
+                    subtitleText(
+                        entriesSignal.get().size(),
+                        entryCount.get().intValue(),
+                        selection.get().size()),
+                    () -> subtitleText(
+                        entriesSignal.get().size(),
+                        entryCount.get().intValue(),
+                        selection.get().size())),
                 SceneThemes.mutedForeground(runtime),
                 13,
                 22));
@@ -341,6 +376,12 @@ public final class BlueprintBrowserScreen extends McScreenBridge {
             mountLabeledButton(toolbar, "qz_architect.placement.browser.refresh",
                 BlueprintUi.ALWAYS_ENABLED,
                 () -> refreshRequested.set(Boolean.TRUE), SceneButtonVariant.STANDARD);
+            // 批量删除是破坏性操作：按钮常驻但无选中时禁用，避免「点了没反应」的困惑。
+            mountLabeledButton(toolbar, "qz_architect.placement.browser.delete_selected",
+                Computed.create(
+                    Boolean.valueOf(!selection.get().isEmpty()),
+                    () -> Boolean.valueOf(!selection.get().isEmpty())),
+                () -> deleteSelectedRequested.set(Boolean.TRUE), SceneButtonVariant.DANGER);
             SceneNode spacer = new SceneNode();
             spacer.setFlexGrow(1);
             spacer.setHitTestable(false);
@@ -352,7 +393,7 @@ public final class BlueprintBrowserScreen extends McScreenBridge {
             panel.appendChild(searchRow());
             panel.appendChild(sortRow());
 
-            panel.appendChild(columnHeader(valueTextHeight));
+            panel.appendChild(columnHeader(valueTextHeight, pageEntries));
 
             SceneNode listArea = SceneNode.column(ROW_GAP);
             listArea.setFillParentWidth(true);
@@ -386,15 +427,21 @@ public final class BlueprintBrowserScreen extends McScreenBridge {
             return panel;
         }
 
-        /** 副标题：无过滤时报总数；有过滤时报「匹配 N / 共 M」，让「列表变短了」有解释。 */
-        private static String subtitleText(int total, int visible) {
-            if (visible == total) {
-                return I18n.format("qz_architect.placement.browser.subtitle", Integer.valueOf(total));
-            }
-            return I18n.format(
-                "qz_architect.placement.browser.subtitle_filtered",
-                Integer.valueOf(visible),
-                Integer.valueOf(total));
+        /**
+         * 副标题：无过滤时报总数；有过滤时报「匹配 N / 共 M」，让「列表变短了」有解释；
+         * 有勾选时再追加「已选 K」——批量删除按钮不带计数，选中规模得有个可见出处。
+         */
+        private static String subtitleText(int total, int visible, int selected) {
+            String base = visible == total
+                ? I18n.format("qz_architect.placement.browser.subtitle", Integer.valueOf(total))
+                : I18n.format(
+                    "qz_architect.placement.browser.subtitle_filtered",
+                    Integer.valueOf(visible),
+                    Integer.valueOf(total));
+            return selected > 0
+                ? base + I18n.format(
+                    "qz_architect.placement.browser.selection_count", Integer.valueOf(selected))
+                : base;
         }
 
         /**
@@ -477,7 +524,7 @@ public final class BlueprintBrowserScreen extends McScreenBridge {
          * <p>外层 ROW 的水平内边距与行主体（{@code SceneButtonPrimitive} 根）同值：百分比与 gap
          * 都相对<b>父内宽</b>算，表头少了这一层内边距，基准就比数据行宽 16px，越靠右偏得越多。</p>
          */
-        private SceneNode columnHeader(int textHeight) {
+        private SceneNode columnHeader(int textHeight, ReadableSignal<List<BlueprintFileLoader.Entry>> pageEntries) {
             SceneNode row = SceneNode.row(COLUMN_GAP);
             row.setFillParentWidth(true);
             row.setPreferredHeight(textHeight);
@@ -487,6 +534,7 @@ public final class BlueprintBrowserScreen extends McScreenBridge {
             content.setFillParentWidth(true);
             content.setHitTestable(false);
             row.appendChild(content);
+            content.appendChild(headerSelectionCell(pageEntries));
             content.appendChild(headerCell("qz_architect.placement.browser.column.name", 0));
             content.appendChild(headerCell("qz_architect.placement.browser.column.size", COL_SIZE_PERCENT));
             content.appendChild(headerCell("qz_architect.placement.browser.column.bytes", COL_BYTES_PERCENT));
@@ -556,6 +604,7 @@ public final class BlueprintBrowserScreen extends McScreenBridge {
                 BlueprintUi.ALWAYS_ENABLED,
                 primitive.interaction());
 
+            content.appendChild(selectionCell(entry));
             content.appendChild(nameColumn(entry, primaryTextHeight, secondaryTextHeight));
             content.appendChild(valueColumn(COL_SIZE_PERCENT, sizeText(entry), valueTextHeight));
             content.appendChild(valueColumn(
@@ -566,6 +615,56 @@ public final class BlueprintBrowserScreen extends McScreenBridge {
             SceneTooltip.attach(runtime, new SceneTooltip.Props(
                 row, Signal.create(detailTooltip(entry)), null, 400, 360, 6));
             return row;
+        }
+
+        /**
+         * 行首勾选框（批量删除的选择载体）。
+         *
+         * <p>受控双向：勾选态由 {@code selection} 派生，控件自己不翻转，切换经回调写回信号。
+         * 外层 cell 退出命中候选（理由见 {@link #fileRow}），命中落在复选框根上。</p>
+         */
+        private SceneNode selectionCell(final BlueprintFileLoader.Entry entry) {
+            SceneNode cell = SceneNode.row();
+            cell.setPreferredWidth(SELECTION_COLUMN_WIDTH);
+            cell.setHitTestable(false);
+            ReadableSignal<Boolean> checked = Computed.create(
+                Boolean.valueOf(selection.get().contains(entry.getPath())),
+                () -> Boolean.valueOf(selection.get().contains(entry.getPath())));
+            BlueprintUi.mount(runtime, cell, SceneCheckbox.create(runtime, new SceneCheckbox.Props(
+                checked,
+                Signal.create(""),
+                BlueprintUi.ALWAYS_ENABLED,
+                value -> setSelected(entry, value.booleanValue()))));
+            return cell;
+        }
+
+        /**
+         * 表头勾选框：全选 / 取消全选<b>当前页</b>。
+         *
+         * <p>刻意不做「全选所有页」：删除是破坏性操作，一键跨页选中几十份的误触代价远大于省下的点击。</p>
+         */
+        private SceneNode headerSelectionCell(ReadableSignal<List<BlueprintFileLoader.Entry>> pageEntries) {
+            SceneNode cell = SceneNode.row();
+            cell.setPreferredWidth(SELECTION_COLUMN_WIDTH);
+            cell.setHitTestable(false);
+            ReadableSignal<Boolean> allSelected = Computed.create(
+                Boolean.FALSE,
+                () -> Boolean.valueOf(
+                    !pageEntries.get().isEmpty() && selection.get().containsAll(pathsOf(pageEntries.get()))));
+            BlueprintUi.mount(runtime, cell, SceneCheckbox.create(runtime, new SceneCheckbox.Props(
+                allSelected,
+                Signal.create(""),
+                BlueprintUi.ALWAYS_ENABLED,
+                value -> setSelectionFor(pageEntries.get(), value.booleanValue()))));
+            return cell;
+        }
+
+        private static List<Path> pathsOf(List<BlueprintFileLoader.Entry> entries) {
+            List<Path> paths = new ArrayList<Path>(entries.size());
+            for (BlueprintFileLoader.Entry entry : entries) {
+                paths.add(entry.getPath());
+            }
+            return paths;
         }
 
         private SceneNode nameColumn(
@@ -865,6 +964,36 @@ public final class BlueprintBrowserScreen extends McScreenBridge {
                 () -> visible.set(Boolean.FALSE)));
         }
 
+        /**
+         * 批量删除二次确认：与单份删除同一条路径，差别只在正文报出**份数**（「将永久删除选中的 N 份」）。
+         *
+         * <p>对话框按钮只写信号，真正的删除在 {@code drawScreen} 的消费路径落地——理由同
+         * {@link #confirmDelete}（回调作用域是对话框 portal，失败 toast 会随它被回收）。</p>
+         */
+        void confirmDeleteSelected() {
+            List<BlueprintFileLoader.Entry> selected = selectedEntries();
+            if (selected.isEmpty()) {
+                return;
+            }
+            if (deleteDialog != null) {
+                deleteDialog.dispose();
+            }
+            final Signal<Boolean> visible = Signal.create(Boolean.TRUE);
+            deleteDialog = SceneDialog.create(runtime, new SceneDialog.Props(
+                visible,
+                I18n.format("qz_architect.placement.browser.delete.selected_title"),
+                I18n.format("qz_architect.placement.browser.delete.selected_message",
+                    Integer.valueOf(selected.size())),
+                Arrays.asList(
+                    SceneDialog.Button.of(I18n.format("qz_architect.placement.cancel"), null),
+                    new SceneDialog.Button(
+                        I18n.format("qz_architect.placement.browser.delete"),
+                        SceneDialog.ButtonKind.DANGER,
+                        true,
+                        () -> deleteSelectedConfirmed.set(Boolean.TRUE))),
+                () -> visible.set(Boolean.FALSE)));
+        }
+
         private BlueprintFileLoader.Entry consumeSelection() {
             return consumeEntry(selectedEntry);
         }
@@ -879,6 +1008,61 @@ public final class BlueprintBrowserScreen extends McScreenBridge {
 
         private BlueprintFileLoader.Entry consumeDeleteConfirmed() {
             return consumeEntry(deleteConfirmed);
+        }
+
+        private boolean consumeDeleteSelectedRequest() {
+            return consumeFlag(deleteSelectedRequested);
+        }
+
+        private boolean consumeDeleteSelectedConfirmed() {
+            return consumeFlag(deleteSelectedConfirmed);
+        }
+
+        /** @return 选中的条目（按列表顺序，只含当前仍在列表里的） */
+        List<BlueprintFileLoader.Entry> selectedEntries() {
+            List<Path> paths = selection.get();
+            if (paths.isEmpty()) {
+                return Collections.emptyList();
+            }
+            List<BlueprintFileLoader.Entry> result = new ArrayList<BlueprintFileLoader.Entry>();
+            for (BlueprintFileLoader.Entry entry : entriesSignal.get()) {
+                if (paths.contains(entry.getPath())) {
+                    result.add(entry);
+                }
+            }
+            return Collections.unmodifiableList(result);
+        }
+
+        /** 删除落地后清空选中：被删的文件不该继续留在选中集合里。 */
+        void clearSelection() {
+            selection.set(Collections.<Path>emptyList());
+        }
+
+        private void setSelected(BlueprintFileLoader.Entry entry, boolean selected) {
+            List<Path> next = new ArrayList<Path>(selection.get());
+            if (selected) {
+                if (!next.contains(entry.getPath())) {
+                    next.add(entry.getPath());
+                }
+            } else {
+                next.remove(entry.getPath());
+            }
+            selection.set(Collections.unmodifiableList(next));
+        }
+
+        private void setSelectionFor(List<BlueprintFileLoader.Entry> entries, boolean selected) {
+            List<Path> next = new ArrayList<Path>(selection.get());
+            for (BlueprintFileLoader.Entry entry : entries) {
+                Path path = entry.getPath();
+                if (selected) {
+                    if (!next.contains(path)) {
+                        next.add(path);
+                    }
+                } else {
+                    next.remove(path);
+                }
+            }
+            selection.set(Collections.unmodifiableList(next));
         }
 
         /** 出参：读一次并复位信号，避免同一请求在下一帧被重复消费。 */

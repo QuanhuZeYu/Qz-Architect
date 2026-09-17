@@ -12,6 +12,7 @@ import java.nio.file.LinkOption;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.util.List;
 import java.util.Objects;
 
 import club.heiqi.qz_architect.blueprint.io.QzbpCodec;
@@ -155,6 +156,66 @@ public final class AtomicBlueprintStore {
             throw new NoSuchFileException(normalized.toString());
         }
         Files.delete(normalized);
+    }
+
+    /**
+     * 批量删除：逐份走 {@link #delete(Path)}，<b>不因单份失败中止</b>，结果如实回报。
+     *
+     * <p>批量删除的语义是「尽力删掉能删的」，不是事务：一份文件被占用不该让其余几十份留在盘上。
+     * 但失败必须报出来——调用方据此如实反馈（「已删除 N 份，M 份失败」），不能只说「删除完成」。</p>
+     *
+     * @param targets 待删除目标（按给定顺序逐份尝试）
+     * @return 结果报告
+     */
+    public DeletionReport deleteAll(List<Path> targets) {
+        Objects.requireNonNull(targets, "targets");
+        int deleted = 0;
+        int failed = 0;
+        String firstFailure = null;
+        for (Path target : targets) {
+            try {
+                delete(target);
+                deleted++;
+            } catch (IOException | RuntimeException failure) {
+                failed++;
+                if (firstFailure == null) {
+                    firstFailure = target + " -> " + failure;
+                }
+            }
+        }
+        return new DeletionReport(deleted, failed, firstFailure);
+    }
+
+    /** 批量删除的结果报告（不可变）。 */
+    public static final class DeletionReport {
+
+        private final int deleted;
+        private final int failed;
+        private final String firstFailure;
+
+        private DeletionReport(int deleted, int failed, String firstFailure) {
+            this.deleted = deleted;
+            this.failed = failed;
+            this.firstFailure = firstFailure;
+        }
+
+        public int getDeletedCount() {
+            return deleted;
+        }
+
+        public int getFailedCount() {
+            return failed;
+        }
+
+        /** @return 是否全部删除成功 */
+        public boolean isComplete() {
+            return failed == 0;
+        }
+
+        /** @return 首个失败目标的描述；全部成功时为 {@code null}（详情进日志，不直接给玩家看） */
+        public String getFirstFailure() {
+            return firstFailure;
+        }
     }
 
     public Path getDirectory() {

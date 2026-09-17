@@ -14,6 +14,7 @@ import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
+import java.util.Arrays;
 
 import org.junit.Rule;
 import org.junit.Test;
@@ -206,6 +207,41 @@ public class AtomicBlueprintStoreTest {
         Path outside = otherDirectory.toPath().resolve("capture-outside.qzbp");
         Files.write(outside, new byte[] { 1 });
         assertThrows(IllegalArgumentException.class, () -> store.delete(outside));
+        assertTrue(Files.exists(outside));
+    }
+
+    @Test
+    public void deleteAllRemovesEveryTargetAndReportsCompletion() throws Exception {
+        AtomicBlueprintStore store = new AtomicBlueprintStore(temporaryFolder.newFolder("batch-game"));
+        Path first = store.save(header(), index -> emptyCell(), "batch-a");
+        Path second = store.save(header(), index -> emptyCell(), "batch-b");
+        Path third = store.save(header(), index -> emptyCell(), "batch-c");
+
+        AtomicBlueprintStore.DeletionReport report = store.deleteAll(Arrays.asList(first, second, third));
+
+        assertTrue(report.isComplete());
+        assertEquals(3, report.getDeletedCount());
+        assertEquals(0, report.getFailedCount());
+        assertEquals(null, report.getFirstFailure());
+        assertEquals(0, countEntries(store.getDirectory(), "*.qzbp"));
+        assertEquals(0, countEntries(store.getDirectory(), "*.tmp"));
+    }
+
+    @Test
+    public void deleteAllKeepsGoingAndReportsPartialFailure() throws Exception {
+        AtomicBlueprintStore store = new AtomicBlueprintStore(temporaryFolder.newFolder("partial-game"));
+        Path kept = store.save(header(), index -> emptyCell(), "partial-a");
+        Path missing = store.getDirectory().resolve("partial-missing.qzbp");
+        Path outside = temporaryFolder.newFile("outside.qzbp").toPath();
+
+        AtomicBlueprintStore.DeletionReport report = store.deleteAll(Arrays.asList(kept, missing, outside));
+
+        // 一份失败不中止：能删的照删，失败份数与首个失败原因如实回报，界面上不会说成「删除完成」。
+        assertFalse(report.isComplete());
+        assertEquals(1, report.getDeletedCount());
+        assertEquals(2, report.getFailedCount());
+        assertTrue(report.getFirstFailure() != null && !report.getFirstFailure().isEmpty());
+        assertFalse(Files.exists(kept));
         assertTrue(Files.exists(outside));
     }
 
