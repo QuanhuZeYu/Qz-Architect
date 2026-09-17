@@ -52,8 +52,9 @@ import net.minecraft.client.resources.I18n;
  * <h3>为什么是「keyed 行复用 + 分页」而不是全量挂载</h3>
  * <p>旧实现每次开屏把整目录一次性建成节点、且重命名后重建整个 Screen：挂载节点数与文件数成正比
  * （用户偏好验收口径第 3 条明确禁止），分页位置也无法保留。这里改用库的
- * {@code SceneRuntime.forEach}——按 {@code Entry.path} 做 key，只订阅列表信号，增删改名才动节点；
- * 分页把「同时挂载的行数」钉在可视行数上。真虚拟化（{@code SceneVirtualGrid}）是网格语义，
+ * {@code SceneRuntime.forEach}——key 取「行的内容指纹」（路径 + 显示名 + 字节数 + 修改时间，
+ * 见 {@code BrowserSurface#rowKey}），内容没变的行原地复用、变了才重建，分页把「同时挂载的行数」
+ * 钉在可视行数上。真虚拟化（{@code SceneVirtualGrid}）是网格语义，
  * 单列列表要走它就得接受固定 cellHeight 轨道，故本批不做。</p>
  *
  * <h3>整棵树建在 mount 构建作用域内</h3>
@@ -113,28 +114,53 @@ public final class BlueprintBrowserScreen extends McScreenBridge {
     }
 
     /**
+     * toast 里最多列几个分组名：数量已经单独报出，名字只是帮玩家定位，多到撑爆宽度反而看不清。
+     */
+    private static final int MAX_LISTED_GROUPS = 3;
+
+    /**
      * @param listing 一次列举的结果
-     * @return 「有分组读不出来」的提示文案；全部读出来时为 {@code null}
+     * @return 「有内容没列出来」的提示文案；全部列出时为 {@code null}
      *
-     * <p>分组读不出来必须说出来：界面上只会看到「文件少了」，而玩家的第一反应是文件丢了或没保存。
-     * 把读不出来的分组名讲清楚，才能把「读取失败」与「本来就不在」分开。</p>
+     * <p>两类跳过必须分开说，且都不许静默：读失败（打开目录流失败，或迭代途中失败——后者意味着该组
+     * <b>可能</b>已有部分条目进了列表，故文案留余地）与「看起来是分组、其实是符号链接 / junction，
+     * 内容在别处」。界面上只会看到「文件少了」，而玩家的第一反应是文件丢了或没保存。</p>
      */
     private static String listingNotice(BlueprintFileLoader.Listing listing) {
         List<String> unreadable = listing.getUnreadableGroups();
-        if (unreadable.isEmpty()) {
-            return null;
+        List<String> skipped = listing.getSkippedGroups();
+        StringBuilder notice = new StringBuilder();
+        if (!unreadable.isEmpty()) {
+            notice.append(I18n.format(
+                "qz_architect.placement.browser.groups_unreadable",
+                Integer.valueOf(unreadable.size()),
+                groupNames(unreadable)));
         }
+        if (!skipped.isEmpty()) {
+            if (notice.length() > 0) {
+                notice.append('\n');
+            }
+            notice.append(I18n.format(
+                "qz_architect.placement.browser.groups_skipped",
+                Integer.valueOf(skipped.size()),
+                groupNames(skipped)));
+        }
+        return notice.length() == 0 ? null : notice.toString();
+    }
+
+    private static String groupNames(List<String> groups) {
         StringBuilder names = new StringBuilder();
-        for (String group : unreadable) {
+        int shown = Math.min(groups.size(), MAX_LISTED_GROUPS);
+        for (int index = 0; index < shown; index++) {
             if (names.length() > 0) {
                 names.append(", ");
             }
-            names.append(group);
+            names.append(groups.get(index));
         }
-        return I18n.format(
-            "qz_architect.placement.browser.groups_unreadable",
-            Integer.valueOf(unreadable.size()),
-            names.toString());
+        if (groups.size() > shown) {
+            names.append(", …");
+        }
+        return names.toString();
     }
 
     @Override

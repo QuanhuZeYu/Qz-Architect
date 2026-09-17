@@ -252,8 +252,8 @@ public final class ClientBlueprintPlacementController {
      * 列表增量刷新。
      *
      * <p>只把新数据写进已开界面的列表信号，不重建 {@code GuiScreen}——旧实现每次重命名都换一个
-     * 全新界面，分页位置与滚动状态随之丢失。行本身按 {@code Entry.path} 做 keyed 复用，
-     * 未变化的文件连节点都不动；重命名与删除都走这条路径。</p>
+     * 全新界面，分页位置与滚动状态随之丢失。行按**内容指纹**（路径 + 显示名 + 字节数 + 修改时间）做
+     * keyed 复用：内容没变的行连节点都不动，变了的才重建。重命名与删除都走这条路径。</p>
      */
     public void refreshBrowser() {
         try {

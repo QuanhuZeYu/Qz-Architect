@@ -15,8 +15,8 @@ import club.heiqi.qz_architect.blueprint.model.BlueprintHeader;
  * <p>列表数据是文件系统快照（{@link BlueprintFileLoader#list()}），因此搜索与排序都是对内存快照的
  * 纯变换：过滤按 <b>文件名 / 显示名 / 分组名</b>不区分大小写匹配（分组名可搜，否则「按组找蓝图」就只能
  * 靠肉眼扫）；排序给出四档「最有用的顺序」——名称升序、
- * 尺寸 / 字节 / 时间降序。同一主键时一律以文件名升序兜底：列表行按路径做 keyed 复用，顺序不稳定
- * 会让界面看起来在跳。</p>
+ * 尺寸 / 字节 / 时间降序。同一主键时以文件名升序、再以绝对路径升序兜底：列表行按**内容指纹**做
+ * keyed 复用（见 {@code BlueprintBrowserScreen}），顺序不稳定会让界面看起来在跳。</p>
  */
 public final class BlueprintEntryFilter {
 
@@ -122,7 +122,14 @@ public final class BlueprintEntryFilter {
      */
     private static int byFileName(BlueprintFileLoader.Entry first, BlueprintFileLoader.Entry second) {
         int compare = sortName(first).compareTo(sortName(second));
-        return compare != 0 ? compare : first.getFileName().compareTo(second.getFileName());
+        if (compare != 0) {
+            return compare;
+        }
+        // 兜底键必须落到绝对路径：一层分组之后「城堡/tower.qzbp」与「村庄/tower.qzbp」显示名与文件名
+        // 都相同，只比文件名会返回 0，相对顺序就交给输入顺序——而列表行按内容指纹 keyed 复用，
+        // 顺序不稳定会表现成行在跳。
+        compare = first.getFileName().compareTo(second.getFileName());
+        return compare != 0 ? compare : first.getPath().toString().compareTo(second.getPath().toString());
     }
 
     private static String sortName(BlueprintFileLoader.Entry entry) {

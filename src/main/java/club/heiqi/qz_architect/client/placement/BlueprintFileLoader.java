@@ -30,8 +30,8 @@ import club.heiqi.qz_architect.client.capture.BlueprintPaths;
  * <p>列举范围 = 根目录直属文件 + <b>一层</b>分组子目录内的文件（路径规则见 {@link BlueprintPaths}）：
  * 玩家手工把蓝图归进子目录之后，档案界面照样列得出来、管得了。</p>
  *
- * <p>{@link #list()} 返回 {@link Listing} 而不是裸列表：分组可能读不出来，界面必须能区分
- * 「文件本来就不在」与「那个分组没读出来」，不能把读取失败静默说成正常。</p>
+ * <p>{@link #list()} 返回 {@link Listing} 而不是裸列表：分组可能读不出来、也可能根本不是根下的真实
+ * 目录（符号链接 / junction），界面必须能区分「文件本来就不在」与这两种情况，不能把跳过静默说成正常。</p>
  */
 public final class BlueprintFileLoader {
 
@@ -44,8 +44,16 @@ public final class BlueprintFileLoader {
 
     public Listing list() throws IOException {
         if (!Files.exists(directory, LinkOption.NOFOLLOW_LINKS)) {
-            return new Listing(Collections.<Entry>emptyList(), Collections.<String>emptyList());
+            return new Listing(
+                Collections.<Entry>emptyList(),
+                Collections.<String>emptyList(),
+                Collections.<String>emptyList());
         }
+        // 根目录**不做**重解析点判定：根就是「档案在哪」的定义，它指向哪里档案就在哪里（把档案搬去
+        // 另一块盘正是不需要权限的 junction 的常规用法）。受管的只有根之下的一层分组——那里的重解析点
+        // 才会把一次操作悄悄重定向到根之外。符号链接根仍按既有行为直接拒绝（本行第二个条件）：它的
+        // 身份不影响「根之外」的定义，只是符号链接根更常意味着误配置；两种形态对玩家的可见差别记在
+        // docs/使用文档/功能现状.md 的能力边界里。
         if (!Files.isDirectory(directory, LinkOption.NOFOLLOW_LINKS) || Files.isSymbolicLink(directory)) {
             throw new IOException("Blueprint path is not a regular directory: " + directory);
         }
@@ -55,16 +63,24 @@ public final class BlueprintFileLoader {
         // 一层分组：只下探「真实的一层子目录」——符号链接与 Windows junction 都不算（见
         // BlueprintPaths#isRealGroup），也不再更深：分组刻意不做嵌套。
         List<String> unreadableGroups = new ArrayList<String>();
+        List<String> skippedGroups = new ArrayList<String>();
         try (DirectoryStream<Path> groups = Files.newDirectoryStream(directory)) {
             for (Path group : groups) {
-                if (!BlueprintPaths.isRealGroup(group)) {
+                // 跟随链接判断「看起来是不是一个分组」：符号链接与 junction 都算，于是它们能进
+                // skippedGroups 而不是像普通文件那样被默默忽略——把分组用 junction 放到别的盘的玩家
+                // 必须看到「这些文件为什么不在列表里」，而不是发现蓝图凭空少了。
+                if (!Files.isDirectory(group)) {
+                    continue;
+                }
+                if (!BlueprintPaths.isRealGroup(directory, group)) {
+                    skippedGroups.add(nameOf(group));
                     continue;
                 }
                 collectGroup(entries, group, unreadableGroups);
             }
         }
         Collections.sort(entries, ENTRY_ORDER);
-        return new Listing(entries, unreadableGroups);
+        return new Listing(entries, unreadableGroups, skippedGroups);
     }
 
     /**
@@ -72,7 +88,7 @@ public final class BlueprintFileLoader {
      *
      * <p>兜底键必须落到<b>路径</b>：一层分组之后 {@code 城堡/tower.qzbp} 与 {@code 村庄/tower.qzbp}
      * 的文件名完全相同，只比文件名会返回 0，相对顺序就交给目录枚举顺序（JDK 未定义）——而界面行按
-     * 路径 keyed 复用，「同一份内容两次刷新顺序不同」会表现成行在跳。</p>
+     * 内容指纹 keyed 复用，「同一份内容两次刷新顺序不同」会表现成行在跳。</p>
      */
     private static final Comparator<Entry> ENTRY_ORDER = new Comparator<Entry>() {
 
@@ -106,10 +122,14 @@ public final class BlueprintFileLoader {
         try {
             collectInto(entries, group);
         } catch (IOException | DirectoryIteratorException failure) {
-            Path name = group.getFileName();
-            unreadableGroups.add(name == null ? group.toString() : name.toString());
+            unreadableGroups.add(nameOf(group));
             QzArchitect.LOG.warn("Skipping unreadable blueprint group: {}", group, failure);
         }
+    }
+
+    private static String nameOf(Path directory) {
+        Path name = directory.getFileName();
+        return name == null ? directory.toString() : name.toString();
     }
 
     /**
@@ -205,10 +225,12 @@ public final class BlueprintFileLoader {
 
         private final List<Entry> entries;
         private final List<String> unreadableGroups;
+        private final List<String> skippedGroups;
 
-        private Listing(List<Entry> entries, List<String> unreadableGroups) {
+        private Listing(List<Entry> entries, List<String> unreadableGroups, List<String> skippedGroups) {
             this.entries = Collections.unmodifiableList(new ArrayList<Entry>(entries));
             this.unreadableGroups = Collections.unmodifiableList(new ArrayList<String>(unreadableGroups));
+            this.skippedGroups = Collections.unmodifiableList(new ArrayList<String>(skippedGroups));
         }
 
         /** @return 不可变条目列表（根目录直属 + 一层分组内） */
@@ -216,14 +238,26 @@ public final class BlueprintFileLoader {
             return entries;
         }
 
-        /** @return 读失败而被跳过的分组名（按发现顺序） */
+        /**
+         * @return 读失败而被跳过的分组名（按发现顺序）；失败可发生在打开目录流时，也可发生在迭代途中，
+         *         后者意味着该分组<b>可能</b>已有部分条目进了列表——文案必须留这个余地，不能断言
+         *         「其中的蓝图未列出」。
+         */
         public List<String> getUnreadableGroups() {
             return unreadableGroups;
         }
 
-        /** @return 是否所有分组都读出来了 */
+        /**
+         * @return 看起来是分组、但不是根目录下真实一层子目录而跳过的名字（符号链接 / junction 等）。
+         *         它们不是「读失败」，而是「内容在别处」——同样必须让玩家看见，否则就是文件凭空消失。
+         */
+        public List<String> getSkippedGroups() {
+            return skippedGroups;
+        }
+
+        /** @return 是否所有分组都被读取并列出了 */
         public boolean isComplete() {
-            return unreadableGroups.isEmpty();
+            return unreadableGroups.isEmpty() && skippedGroups.isEmpty();
         }
     }
 
@@ -252,8 +286,8 @@ public final class BlueprintFileLoader {
         /**
          * 稳定标识 = 绝对规范化路径。
          *
-         * <p>列表行按本值做 keyed 复用：刷新后未变化的文件复用原行，只有增删改名才动节点，
-         * 因此「重命名后列表不跳」不依赖额外的位置记忆。</p>
+         * <p>列表行按**内容指纹**（本值 + 显示名 + 字节数 + 修改时间）做 keyed 复用：刷新后内容未变
+         * 的文件复用原行，增删改名或内容变化才动节点，因此「重命名后列表不跳」不依赖额外的位置记忆。</p>
          */
         public Path getPath() {
             return path;

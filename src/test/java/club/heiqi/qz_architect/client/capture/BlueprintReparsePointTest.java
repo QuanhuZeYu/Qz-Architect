@@ -44,9 +44,10 @@ public class BlueprintReparsePointTest {
         Path junction = root.resolve("link");
         Assume.assumeTrue("本环境无法创建目录 junction", createJunction(junction, outside));
         try {
-            // 判据本身：junction 不是符号链接、却是「其它重解析点」，只有 isOther 能把它与真实目录分开。
-            assertFalse(BlueprintPaths.isRealGroup(junction));
-            assertTrue(BlueprintPaths.isRealGroup(Files.createDirectory(root.resolve("real"))));
+            // 判据本身：分组的**真实路径**必须正好是「根的真实路径 + 分组名」——junction 的真实路径
+            // 指向目标，对不上；真实子目录对得上。
+            assertFalse(BlueprintPaths.isRealGroup(root, junction));
+            assertTrue(BlueprintPaths.isRealGroup(root, Files.createDirectory(root.resolve("real"))));
 
             // isInside 是纯词法判定（内部只做路径运算），junction 在它眼里「位置像一层分组」——
             // 所以真正的把关必须落在 isRealGroup 上，两者叠加才是最终结论。
@@ -74,11 +75,14 @@ public class BlueprintReparsePointTest {
             BlueprintFileLoader.Listing listing = new BlueprintFileLoader(game).list();
             List<BlueprintFileLoader.Entry> entries = listing.getEntries();
 
-            // 根外目录里的文件一个都不许出现，也不该被当成「读不出来的分组」（它不是分组）。
+            // 根外目录里的文件一个都不许出现；junction 不算「读不出来」，而是「不是真实分组」，
+            // 两类都要如实回报，玩家才不至于以为文件凭空消失。
             assertEquals(1, entries.size());
             assertEquals("tower.qzbp", entries.get(0).getFileName());
             assertEquals("castle", entries.get(0).getGroup());
-            assertTrue(listing.isComplete());
+            assertEquals(java.util.Arrays.asList("link"), listing.getSkippedGroups());
+            assertTrue(listing.getUnreadableGroups().isEmpty());
+            assertFalse(listing.isComplete());
             for (BlueprintFileLoader.Entry entry : entries) {
                 assertFalse(entry.getPath().startsWith(junction));
             }
@@ -103,7 +107,7 @@ public class BlueprintReparsePointTest {
         Path outside = temporaryFolder.newFolder("symmetry-outside").toPath().toAbsolutePath().normalize();
         Files.write(outside.resolve("outside.qzbp"), new byte[] { 1 });
         Path junction = root.resolve("link");
-        boolean junctionReady = createJunction(junction, outside);
+        Assume.assumeTrue("本环境无法创建目录 junction", createJunction(junction, outside));
         try {
             BlueprintFileLoader.Listing listing = new BlueprintFileLoader(game).list();
             List<BlueprintFileLoader.Entry> entries = listing.getEntries();
@@ -115,9 +119,7 @@ public class BlueprintReparsePointTest {
             assertEquals(direct, entries.get(0).getPath());
             assertEquals(grouped, entries.get(1).getPath());
         } finally {
-            if (junctionReady) {
-                Files.deleteIfExists(junction);
-            }
+            Files.deleteIfExists(junction);
         }
     }
 

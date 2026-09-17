@@ -5,7 +5,6 @@ import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
-import java.nio.file.attribute.BasicFileAttributes;
 import java.util.Objects;
 
 /**
@@ -17,9 +16,19 @@ import java.util.Objects;
  * <p><b>分组必须是「真实的一层子目录」</b>（{@link #isRealGroup}）。这里最容易漏掉的是 Windows 的
  * <b>目录 junction</b>（{@code mklink /J}，<b>不需要</b>管理员或开发者模式）：Java 既不把它当符号
  * 链接（{@code Files.isSymbolicLink} 为 {@code false}），又把它当目录
- * （{@code isDirectory(NOFOLLOW_LINKS)} 为 {@code true}），只有
- * {@code BasicFileAttributes.isOther()}——重解析点标记——能把它与真实目录区分开。不查这一项，
- * 「一层分组」就能被重定向到根目录之外，本类承诺的「档案目录之外的文件一个字节都不许动」当场作废。</p>
+ * （{@code isDirectory(NOFOLLOW_LINKS)} 为 {@code true}）。判定刻意用<b>正向</b>比对而不是属性否定：
+ * 分组的真实路径必须正好等于「根的真实路径 + 分组名」。{@code BasicFileAttributes.isOther()} 在
+ * Windows 上确实对 junction 为真，但那是「目录同时算 other」的非契约行为（OpenJDK 已按缺陷跟踪
+ * JDK-8364277 并在新版本改动），一旦它的取值变化，靠属性否定写成的守卫会静默失效。真实路径比对不
+ * 依赖任何实现细节：junction 的 {@code toRealPath()} 指向目标、真实目录指向自己，两者一比即分。</p>
+ *
+ * <p><b>根目录自身不做重解析点判定</b>：根就是「档案在哪」的定义，它指向哪里，档案就在哪里
+ * （把档案搬去另一块盘正是不需要权限的 junction 的常规用法）。受管的是根<b>之下</b>的一层分组：
+ * 那里出现重解析点才会把一次操作悄悄重定向到根之外。</p>
+ *
+ * <p><b>已知边界</b>：本类做的是检查—使用式守卫（Windows 无 {@code SecureDirectoryStream}），无法
+ * 防御「校验通过之后、写落地之前」由<b>并发</b>动作把分组换成 junction 的竞态；写路径在落地前会再
+ * 复核一次父目录，把窗口压到一次系统调用级，残余风险与理由见 {@code AtomicBlueprintStore}。</p>
  *
  * <p><b>一律拒绝</b>：根目录之外的路径、不是真实一层子目录的分组父目录、符号链接目标、非普通文件
  * 目标。{@code ..} 由 {@code normalize()} 先消解再判定，所以 {@code dir/group/../a.qzbp} 等价于
@@ -45,6 +54,29 @@ public final class BlueprintPaths {
      * @throws NoSuchFileException      目标不是存在的普通文件（含符号链接）
      */
     public static Path requireInside(Path directory, Path target, String what) throws IOException {
+        Path normalized = requireAllowedParent(directory, target, what);
+        if (Files.isSymbolicLink(normalized) || !Files.isRegularFile(normalized, LinkOption.NOFOLLOW_LINKS)) {
+            throw new NoSuchFileException(normalized.toString());
+        }
+        return normalized;
+    }
+
+    /**
+     * 只校验「位置允许」这一半（词法范围 + 分组必须是真实一层子目录），不要求目标已存在。
+     *
+     * <p>给两类调用方用：一是 {@link #requireInside} 自身，二是<b>写落地前的复核</b>——写入目标此刻
+     * 还不存在（复制品/新文件），只有父目录可查。写路径在守卫通过之后还要读全量字节、解码，窗口内
+     * 分组若被并发换成指向根外的 junction，写入就会落到根外；复核在同一条规则上再查一次，把窗口压到
+     * 一次系统调用级（Windows 无 {@code SecureDirectoryStream}，竞态无法真正消除，残余风险见
+     * {@code AtomicBlueprintStore#revalidateParent}）。</p>
+     *
+     * @param directory 蓝图根目录（绝对规范化）
+     * @param target    待校验路径（可以尚不存在）
+     * @param what      出现在异常消息里的角色名
+     * @return 规范化后的绝对路径
+     * @throws IllegalArgumentException 落在允许范围之外，或分组父目录不是真实的一层子目录
+     */
+    public static Path requireAllowedParent(Path directory, Path target, String what) {
         Objects.requireNonNull(directory, "directory");
         Objects.requireNonNull(target, "target");
         Path normalized = target.toAbsolutePath().normalize();
@@ -53,11 +85,8 @@ public final class BlueprintPaths {
                 what + " must be inside the blueprint directory, directly or in one group: " + target);
         }
         Path parent = normalized.getParent();
-        if (parent != null && !directory.equals(parent) && !isRealGroup(parent)) {
+        if (parent != null && !directory.equals(parent) && !isRealGroup(directory, parent)) {
             throw new IllegalArgumentException(what + " group must be a real directory: " + parent);
-        }
-        if (Files.isSymbolicLink(normalized) || !Files.isRegularFile(normalized, LinkOption.NOFOLLOW_LINKS)) {
-            throw new NoSuchFileException(normalized.toString());
         }
         return normalized;
     }
@@ -81,26 +110,34 @@ public final class BlueprintPaths {
     }
 
     /**
-     * 分组目录是不是「真实的一层子目录」：不是符号链接、不是任何其它重解析点（Windows junction /
-     * 卷挂载点）、并且确实是目录。
+     * 分组目录是不是「真实的一层子目录」——它的真实路径必须正好是「根的真实路径 + 分组名」。
      *
-     * <p>三者缺一，一层分组就能被重定向到根目录之外；读取侧用它决定下探哪些目录，写入侧用它决定
-     * 放行哪些路径，两侧同源才不会出现「列得出来却删不掉」或反过来的缝。</p>
+     * <p>这一条同时挡掉符号链接、Windows junction、卷挂载点与任何其它重解析点：它们的真实路径指向
+     * 别处，与「根下的同名子目录」对不上。反过来，根路径里含链接（例如整个 {@code .minecraft}
+     * 是个 junction）不影响判定——两侧都用真实路径比。</p>
      *
-     * @param group 候选分组目录
-     * @return 是否可以作为一个分组使用；读不到属性（不存在、权限不足）一律为 {@code false}
+     * <p>读取侧用它决定下探哪些目录，写入侧用它决定放行哪些路径：两侧同源，才不会出现「列得出来却
+     * 操作不了」或反过来的缝。</p>
+     *
+     * @param directory 蓝图根目录
+     * @param group     候选分组目录
+     * @return 是否可以作为一个分组使用；根不可达、分组不存在或指向别处一律为 {@code false}
      */
-    public static boolean isRealGroup(Path group) {
+    public static boolean isRealGroup(Path directory, Path group) {
+        Objects.requireNonNull(directory, "directory");
+        Objects.requireNonNull(group, "group");
         if (Files.isSymbolicLink(group)) {
             return false;
         }
-        BasicFileAttributes attributes;
+        Path name = group.getFileName();
+        if (name == null) {
+            return false;
+        }
         try {
-            attributes = Files.readAttributes(group, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+            return group.toRealPath().equals(directory.toRealPath().resolve(name));
         } catch (IOException notReadable) {
             return false;
         }
-        return attributes.isDirectory() && !attributes.isOther();
     }
 
     /**

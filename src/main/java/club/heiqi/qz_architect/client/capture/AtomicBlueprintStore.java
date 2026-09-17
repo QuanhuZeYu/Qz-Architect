@@ -71,6 +71,7 @@ public final class AtomicBlueprintStore {
 
         Files.createDirectories(targetDirectory);
         Path target = targetDirectory.resolve(fileStem + ".qzbp");
+        revalidateParent(target);
         // 原子占位：createFile 在目标已存在时抛 FileAlreadyExistsException，把「不覆盖」从「预检」
         // 升级为文件系统层的保证——预检与 rename 之间在 Windows 上会被 MOVEFILE_REPLACE_EXISTING
         // 静默替换。占位文件随即被原子替换，读者最多在极窄窗口看到一个空文件。
@@ -298,6 +299,7 @@ public final class AtomicBlueprintStore {
         // 「原文件保持不变，原子性由替换保证」相悖。
         Path parent = target.getParent();
         Files.createDirectories(parent == null ? directory : parent);
+        revalidateParent(target);
         Path temporary = Files.createTempFile(parent == null ? directory : parent, ".qzbp-", ".tmp");
         boolean moved = false;
         try {
@@ -319,6 +321,25 @@ public final class AtomicBlueprintStore {
                 }
             }
         }
+    }
+
+    /**
+     * 写落地前的父目录复核。
+     *
+     * <p>守卫是检查—使用式的：{@code requireInside} 通过之后还要读全量字节、解码，窗口内分组目录若被
+     * 并发替换成指向根外的 junction / 符号链接，写入就会落到档案目录之外。Windows 没有
+     * {@code SecureDirectoryStream}，该竞态无法真正消除；这里用同一套规则再查一次，把窗口压到一次
+     * 系统调用级。</p>
+     *
+     * <p><b>残余风险与为何不再加码</b>：窗口不为零，且只有在「另一个进程在同一时刻改写档案目录结构」
+     * 时才谈得上——那种情况下该进程本就能以同一身份读写用户的任何文件，不在本仓的防护目标内。写完后
+     * 再复验落盘物、不在根内就删掉，只会把一次失败换成一次「静默删除用户刚生成的产物」，故不做。</p>
+     */
+    private void revalidateParent(Path target) {
+        if (directory.equals(target.toAbsolutePath().normalize().getParent())) {
+            return;
+        }
+        BlueprintPaths.requireAllowedParent(directory, target, "Blueprint write target");
     }
 
     private static void moveReplacing(Path temporary, Path target) throws IOException {
