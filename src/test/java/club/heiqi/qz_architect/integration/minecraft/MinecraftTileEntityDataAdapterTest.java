@@ -42,9 +42,10 @@ import net.minecraft.world.WorldType;
  *   <li><b>限额先于插件</b>——字节上限与嵌套深度是对不可信输入的裁决，插件看不到超限输入，
  *       也就无法"绕过预算"；<b>两个方向的字节预算不是同一个数</b>：读入只按解码上限
  *       （{@code requireWithinDecodeLimit}），写出取运行态 wire / 存储上限与解码上限的较小者
- *       （{@code requireWithinStorageBudget}），报错各自点名。{@code p}（产出 8 MiB：解码放行、
- *       写出预算拒收）与 {@code pp}（产出 6 MiB：读入期就被解码上限拒）是一对对照组，
- *       把这条口径差钉住；</li>
+ *       （{@code requireWithinStorageBudget}），报错各自点名。这对口径差由三条用例分工钉住：
+ *       {@code p}（插件产出 8 MiB ⇒ 写出预算拒收）、{@code pp}（输入自带超限字节 ⇒ 读入层拒收）、
+ *       {@code ss}（输入落在 (wire, decode] 区间 ⇒ 读入必须<b>放行</b>，这条才真正压住"读入阈值不许
+ *       取两键较小者"）；</li>
  *   <li><b>实体 id 不变</b>——payload 的 id 决定它是谁，采集侧改 id 直接拒绝；</li>
  *   <li><b>插件只在 NBT 层</b>——拿到的是已解析的 compound，返回值被用作规范形态，null 一律拒绝。</li>
  * </ol>
@@ -81,6 +82,13 @@ public class MinecraftTileEntityDataAdapterTest {
     private static long entryDecodeLimit;
 
     /**
+     * 快照是否已完整取到。<b>取不到就绝不还原</b>——JUnit 在 {@code @BeforeClass} 抛异常后<b>仍会执行</b>
+     * {@code @AfterClass}，若不设这道门，还原会把未初始化的 0 写进进程级运行态（独立审查实测：
+     * 快照中途失败后 after = wire 正常 / decode 0，此后同 JVM 的解码判据全被 0 拒）。
+     */
+    private static boolean entryCaptured;
+
+    /**
      * 进门把两个 payload 限额键钉到出厂默认：本类的字节边界用例（{@code p} / {@code pp} / {@code q} / {@code ee}）
      * 都建立在"wire=1 MiB、解码=4 MiB"上，而这两个是进程级静态量、同 JVM 别的用例会改。
      *
@@ -88,8 +96,12 @@ public class MinecraftTileEntityDataAdapterTest {
      */
     @BeforeClass
     public static void pinRuntimePayloadLimits() throws Exception {
-        entryWireLimit = runtimeLongField("maxTileEntityPayloadBytes");
-        entryDecodeLimit = runtimeLongField("maxDecompressedTileEntityPayloadBytes");
+        // 先把两个键都取到再钉：任何一个取失败都不留下"半个快照"，@AfterClass 也不会去还原半份状态
+        long wire = runtimeLongField("maxTileEntityPayloadBytes");
+        long decode = runtimeLongField("maxDecompressedTileEntityPayloadBytes");
+        entryWireLimit = wire;
+        entryDecodeLimit = decode;
+        entryCaptured = true;
         setRuntimeLongField("maxTileEntityPayloadBytes", DEFAULT_WIRE_LIMIT);
         setRuntimeLongField("maxDecompressedTileEntityPayloadBytes", DEFAULT_DECODE_LIMIT);
     }
@@ -97,6 +109,10 @@ public class MinecraftTileEntityDataAdapterTest {
     /** 出门把两个键原样还回（不动别的键，也不假设进门时它们就是出厂默认）。 */
     @AfterClass
     public static void restoreRuntimePayloadLimits() throws Exception {
+        if (!entryCaptured) {
+            // 快照没取全：什么都不写。写"半份快照"比不还原更糟——会把 0 这类未初始化值灌进运行态
+            return;
+        }
         setRuntimeLongField("maxTileEntityPayloadBytes", entryWireLimit);
         setRuntimeLongField("maxDecompressedTileEntityPayloadBytes", entryDecodeLimit);
     }
@@ -247,10 +263,10 @@ public class MinecraftTileEntityDataAdapterTest {
         MalformedBlueprintException failure = assertThrows(
             "超限载荷必须在存储之前被拒（否则产出本端读不回的蓝图）",
             MalformedBlueprintException.class, () -> FIXED.encodeForStorage(huge));
-        assertTrue("报错要说清是写出侧的字节预算（两键取较小者）：" + failure.getMessage(),
-            failure.getMessage().contains("exceeds the payload byte limit")
-                && failure.getMessage().contains("min of maxTileEntityPayloadBytes"
-                    + " and maxDecompressedTileEntityPayloadBytes"));
+        // FIXED 的解码上限是 4096，低于运行态 wire 键 ⇒ 被绑住的是构造器给的那个值，报错必须点名它
+        assertTrue("报错要说清是写出侧的字节预算，并点名被谁绑住：" + failure.getMessage(),
+            failure.getMessage().contains("payload byte limit of 4096")
+                && failure.getMessage().contains("bound by the adapter's fixed decode limit"));
 
         assertTrue("同一判据不得误伤正常载荷",
             FIXED.encodeForStorage(sample("test:te_small")).getPayload().length > 0);
@@ -314,11 +330,10 @@ public class MinecraftTileEntityDataAdapterTest {
     /**
      * 变换产出同样过<b>写出预算</b>：否则插件能借变换路径造出本端读不回的 payload。
      *
-     * <p><b>载荷必须落在"解码放行、写出预算拒收"的区间里</b>，否则这条用例挡的不是写出预算这一层：
-     * 独立审查的变异实测过——产出 6 MiB（&gt; 解码上限 4 MiB）时，把 {@code transformSkull} 里那一行
-     * 预算判定整段删掉，用例<b>照样通过</b>，因为 6 MiB 在读入（{@code decodeWithin}）就先被解码上限拒了，
-     * 断言看不出差别。因此这里改用 8 MiB 的产出：大于运行态 wire/存储上限（1 MiB）、小于解码上限（4 MiB，
-     * 且运行态 wire 为出厂默认时解码上限恒大于它），所以"被拒"只可能来自写出预算那一行。</p>
+     * <p><b>关键是"被拒发生在哪一层"</b>：解码上限判的是<b>入参 payload</b>（本例只有几十字节），
+     * 插件产出 8 MiB 之后才轮到写出预算那一行；因此把 {@code transformSkull} 里那一行删掉，本用例必失败
+     * （独立审查把它作为变异 M-C 复现过）。删掉后就没有任何判据拦得住 8 MiB 产出——既超出本端 wire 1 MiB，
+     * 也超出解码上限 4 MiB，落盘就是一份读不回的档案。</p>
      */
     @Test
     public void pTransformRejectsPayloadsPushedOverTheBudgetByPlugins() throws IOException {
@@ -341,7 +356,11 @@ public class MinecraftTileEntityDataAdapterTest {
      *
      * <p><b>输入必须自带超限字节</b>：靠插件在 {@code onApply} 里吹大是在<b>变换产出</b>那一步发生的，
      * 读入时输入还很小（实测：触发字段本身只有 52 字节，一整套"读入期拒收"的断言会落到写出分支上）。
-     * 因此这里用一份自带大填充的输入，不靠插件造字节。</p>
+     * 因此这里用一份自带大填充的输入（填充量 = 运行态解码上限 + 4096），不靠插件造字节。</p>
+     *
+     * <p><b>本条只钉"层"与"消息不许提 wire 键"</b>：断言除了要求点出解码判据，还<b>反面</b>要求消息里不出现
+     * {@code maxTileEntityPayloadBytes}、不出现 "min of"（读入侧根本没读 wire 键）。把读入<b>阈值</b>改成
+     * 两键较小者而消息不动，本条仍不会失败——那条口径差由 {@code ss} 的正向断言负责。</p>
      */
     @Test
     public void ppTransformRejectsPayloadsBeyondTheDecodeLimitAtReadTime() throws IOException {
@@ -358,9 +377,13 @@ public class MinecraftTileEntityDataAdapterTest {
         MalformedBlueprintException failure = assertThrows("解码上限之外的输入必须在读入期就被拒",
             MalformedBlueprintException.class,
             () -> MinecraftTileEntityDataAdapter.transformSkull(new TileEntityData(payload(oversized)), 0, 1));
-        assertTrue("读入侧的消息只点名解码上限（不得声称是两键的较小者）：" + failure.getMessage(),
+        assertTrue("读入侧的消息只点名解码上限：" + failure.getMessage(),
             failure.getMessage().contains("exceeds the decode limit of")
                 && failure.getMessage().contains("maxDecompressedTileEntityPayloadBytes"));
+        // 反面断言：读入侧根本没读 wire 键，消息里不得出现它、更不得声称"两键取较小者"
+        assertFalse("读入侧不得把 wire / 存储键说成绑定项：" + failure.getMessage(),
+            failure.getMessage().contains("maxTileEntityPayloadBytes")
+                || failure.getMessage().contains("min of"));
     }
 
     /**
@@ -387,7 +410,8 @@ public class MinecraftTileEntityDataAdapterTest {
             "超过 wire / 存储上限的载荷必须被拒（否则采得下、读不回）",
             MalformedBlueprintException.class, () -> generousDecode.encodeForStorage(overWire));
         assertTrue("写出侧报出的预算是两键里的较小者（此处即运行态 wire 上限）：" + overWireFailure.getMessage(),
-            overWireFailure.getMessage().contains("payload byte limit of " + wireLimit));
+            overWireFailure.getMessage().contains("payload byte limit of " + wireLimit)
+                && overWireFailure.getMessage().contains("bound by maxTileEntityPayloadBytes"));
 
         // 解码上限压到 4096 以下时，较小者换成解码上限这一侧：同一个实例的预算必须跟着变，
         // 否则「取较小者」退化成了「只取一个键」
@@ -397,8 +421,11 @@ public class MinecraftTileEntityDataAdapterTest {
         MalformedBlueprintException tightFailure = assertThrows(
             "解码上限更小时必须按解码上限判",
             MalformedBlueprintException.class, () -> tightDecode.encodeForStorage(mid));
-        assertTrue("此时较小者是解码上限 2048：" + tightFailure.getMessage(),
-            tightFailure.getMessage().contains("payload byte limit of 2048"));
+        assertTrue("此时较小者是实例的解码上限 2048，且报错必须点名它是构造器给的（不是配置键）："
+                + tightFailure.getMessage(),
+            tightFailure.getMessage().contains("payload byte limit of 2048")
+                && tightFailure.getMessage().contains("bound by the adapter's fixed decode limit")
+                && !tightFailure.getMessage().contains("min of maxTileEntityPayloadBytes"));
 
         NBTTagCompound withinWire = sample("test:te_within_wire");
         withinWire.setByteArray("Pad", new byte[Math.max(1, wireLimit / 2)]);
@@ -407,6 +434,47 @@ public class MinecraftTileEntityDataAdapterTest {
             accepted.getPayload().length <= ServerPlacementConfig.getMaxTileEntityPayloadBytes()
                 && accepted.getPayload().length
                     <= ServerPlacementConfig.decodePolicy().getMaxTileEntityPayloadBytes());
+    }
+
+    /**
+     * <b>读入的阈值只按解码上限，不按两键较小者</b>——这条口径差的<b>正向</b>防线。
+     *
+     * <p>为什么需要它：{@code p}/{@code pp} 只钉住了"被拒时在哪一层、消息怎么写"，把读入阈值改成
+     * {@code min(wire, decode)}（消息不动）时它们<b>全绿</b>——独立审查的变异实测（全量 296 用例存活）。
+     * 那条改动的真实后果是：本端能写出、也能被 wire 键接受、只是在解码上限内的 payload，读回端会
+     * 拒收（wire 键只管存储，不该管解码）。唯一能把它抓住的断言是<b>放行</b>一个落在 (wire, decode]
+     * 区间里的合法 payload。</p>
+     *
+     * <p>用 {@code encodeForStorage} 造这份输入：它的预算是 {@code min(wire, decode)} = 1 MiB，所以输入
+     * 会被拒——这也正面钉住"写出侧确实取较小者"（该调用在变异 M-D3 下会抛异常）。随后
+     * {@code validate} 必须放行：读入阈值若被改成两键 min，本次校验会以 1 MiB 为界拒收 2 MiB 载荷。</p>
+     */
+    @Test
+    public void ssReadPathAdmitsPayloadsBetweenTheWireAndDecodeLimits() throws IOException {
+        int wireLimit = ServerPlacementConfig.getMaxTileEntityPayloadBytes();
+        int decodeLimit = ServerPlacementConfig.getMaxDecompressedTileEntityPayloadBytes();
+        assertTrue("前提：两个键必须不同（wire " + wireLimit + " / decode " + decodeLimit + "），否则本条无意义",
+            wireLimit < decodeLimit);
+
+        int target = (int) ((wireLimit + (long) decodeLimit) / 2);
+        NBTTagCompound between = paddedSkull(target);
+        int actual = payload(between).length;
+        assertTrue("前置：载荷要落在 (wire, decode] 之间，实际 " + actual,
+            actual > wireLimit && actual <= decodeLimit);
+
+        assertThrows("写出侧取两键较小者：落在 (wire, decode] 的载荷写不出去",
+            MalformedBlueprintException.class, () -> FIXED.encodeForStorage(between));
+        ADAPTER.validate(new TileEntityData(payload(between)));
+    }
+
+    /** 头颅 NBT + 大填充（不带任何触发字段，插件不会动它）。 */
+    private static NBTTagCompound paddedSkull(int padBytes) {
+        NBTTagCompound nbt = new NBTTagCompound();
+        nbt.setString("id", "Skull");
+        nbt.setByte("SkullType", (byte) 1);
+        nbt.setByte("Rot", (byte) 0);
+        nbt.setByteArray("Pad", new byte[padBytes]);
+        return nbt;
     }
 
     /**
@@ -431,8 +499,9 @@ public class MinecraftTileEntityDataAdapterTest {
             MalformedBlueprintException failure = assertThrows(
                 "运行态 wire 上限调小后，写出预算必须立刻跟着收紧（否则运维改了键却不见效）",
                 MalformedBlueprintException.class, () -> generousDecode.encodeForStorage(payload));
-            assertTrue("报出的预算就是运行态那个值：" + failure.getMessage(),
-                failure.getMessage().contains("payload byte limit of 1024"));
+            assertTrue("报出的预算就是运行态那个值，且点名该配置键：" + failure.getMessage(),
+                failure.getMessage().contains("payload byte limit of 1024")
+                    && failure.getMessage().contains("bound by maxTileEntityPayloadBytes"));
 
             setRuntimeWireLimit(4096L);
             assertTrue("运行态放宽后同一实例必须立刻放行",
