@@ -29,7 +29,7 @@
 3. **`蓝图命名GUI设计.md` 的类名与最终实现不同**：设计稿写 `BlueprintNamingScreen`，实现为 `BlueprintNameScreen`；设计稿建议独立的 `BlueprintFileRewriter`，实现把整文件原子重写并入 `AtomicBlueprintStore.rename`；设计稿第七节的三项待确认最终定为「UTF-8 ≤ 64 字节」「显式拒绝控制字符」「ESC 等价使用默认名」。
 4. **`生存创造模式适配器设计.md` 的部分现状行号已漂移**：该文以 `HEAD = 779d8f7` 为基线，此后经过放置适配器、命名 GUI、解码加固等提交，文中引用 `ServerBlueprintPlacementManager`/`ClientBlueprintPlacementController` 的行号不再对应实时源码。**行为结论与现行代码一致**，仅行号需要按源码重新定位。
 5. **`服务端配置热修改设计.md` 的「现状」章节同样以旧基线书写**：其 2.1/2.2 的行号与「工作树 clean」前提对应当前历史提交，之后仓库新增了解码加固与命名 GUI 提交。该文描述**目标态**的部分仍未实施（见上表）。
-6. **`蓝图命名GUI设计.md` 的依赖接入表述已过时**：该文按撰写时的事实写「依赖 JitPack `Qz-UILib:4.6.2:dev`」，并围绕它设了三条待确认项。现行接入已改为本地件 `libs/qz_uilib-4.10.0-dev.jar`（Qz-UILib 4.10.0 正式 Release 资产），`@Mod` 下界为 `[4.10.0,5.0.0)`，两处改版必须同改；该文担心的 `SceneTextInput` / `SceneLwjgl3ifyTextBridge` 可直接以该件编译确认。**现行真源**：`dependencies.gradle` 的 UILib 段与 `QzArchitect` 的 `@Mod` 依赖声明。
+6. **`蓝图命名GUI设计.md` 的依赖接入表述已过时**：该文按撰写时的事实写「依赖 JitPack `Qz-UILib:4.6.2:dev`」，并围绕它设了三条待确认项。现行接入已改为本地件 `libs/qz_uilib-4.10.1-4-0.1+4407c6054d-dev.jar`（Qz-UILib 4.10.1 的 dev 资产）（Qz-UILib 4.10.0 正式 Release 资产），`@Mod` 下界为 `[4.10.0,5.0.0)`，两处改版必须同改；该文担心的 `SceneTextInput` / `SceneLwjgl3ifyTextBridge` 可直接以该件编译确认。**现行真源**：`dependencies.gradle` 的 UILib 段与 `QzArchitect` 的 `@Mod` 依赖声明。
 
 ## 使用约定
 

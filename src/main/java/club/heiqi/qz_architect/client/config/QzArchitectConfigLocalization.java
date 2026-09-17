@@ -40,7 +40,8 @@ public final class QzArchitectConfigLocalization {
     private QzArchitectConfigLocalization() {}
 
     /**
-     * 为 5 个客户端偏好键注册本地化代理渲染器。
+     * 为客户端偏好 schema 的**全部**键注册本地化代理渲染器（数量由 schema 决定，不在这里写死，
+     * 避免新增键时注释与实现再次漂移）。
      *
      * @param registry 配置页字段渲染器注册表
      */
