@@ -133,6 +133,9 @@ public class ScopedCellRangesTest {
         BlueprintHeader header = header(16, 16, 16);
         assertThrows(IllegalArgumentException.class, () -> ScopedCellRanges.of(
             PlacementScope.of(PlacementScope.AXIS_Y, 0, 0, 32, 16, 16), header));
+        // 非作用轴更小也必须拒绝：否则 volume() 取作用域、range() 按 header 铺开，两边对不上。
+        assertThrows(IllegalArgumentException.class, () -> ScopedCellRanges.of(
+            PlacementScope.of(PlacementScope.AXIS_Y, 0, 0, 8, 16, 8), header));
     }
 
     /**
@@ -143,7 +146,7 @@ public class ScopedCellRangesTest {
      * 成蓝图局部坐标集合逐一比对——它是「预览读数与服务端事务边界同域」最直接的证据。</p>
      */
     @Test
-    public void clientCellRangesCoverExactlyTheServerCursorDomain() {
+    public void clientCellRangesCoverExactlyTheServerCursorDomain() throws Exception {
         long sizeX = 17L;
         long sizeY = 33L;
         long sizeZ = 17L;
@@ -158,6 +161,8 @@ public class ScopedCellRangesTest {
         assertEquals(sizeX * sizeZ, serverCursor.getVolume());
         Set<Long> serverDomain = new HashSet<Long>();
         for (long index = 0L; index < serverCursor.getVolume(); index++) {
+            // 同时走一遍服务端的取槽位路径：域内索引必须都能映射回源蓝图（空蓝图处处可表达）。
+            assertTrue(serverCursor.get(index).isSupported());
             serverDomain.add(Long.valueOf(index(
                 scope.offsetX() + serverCursor.domainX(index),
                 scope.offsetY() + serverCursor.domainY(index),

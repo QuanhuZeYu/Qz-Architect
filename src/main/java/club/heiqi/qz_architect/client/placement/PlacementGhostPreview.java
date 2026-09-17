@@ -156,7 +156,7 @@ public final class PlacementGhostPreview {
     public void scanUntil(WorldClient world, long deadlineNanos) {
         do {
             scanNextCell(world);
-        } while (System.nanoTime() < deadlineNanos);
+        } while (System.nanoTime() - deadlineNanos < 0L);
     }
 
     /**
@@ -170,7 +170,9 @@ public final class PlacementGhostPreview {
      */
     public void compileUntil(long deadlineNanos) {
         boolean advanced = compileNextCell();
-        while (advanced && System.nanoTime() < deadlineNanos) {
+        // 截止判定一律用「差值 < 0」，不用「当前 < 截止」：System.nanoTime() 可以回绕（其 javadoc
+        // 明确要求用差值比较），差值形式在有符号回绕下仍然正确。
+        while (advanced && System.nanoTime() - deadlineNanos < 0L) {
             advanced = compileNextCell();
         }
     }
@@ -222,10 +224,6 @@ public final class PlacementGhostPreview {
 
     public void dispose() {
         backend.dispose();
-    }
-
-    public int getUnsupportedCount() {
-        return totalUnsupported;
     }
 
     /**

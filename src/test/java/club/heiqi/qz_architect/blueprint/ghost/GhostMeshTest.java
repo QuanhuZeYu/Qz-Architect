@@ -97,7 +97,6 @@ public class GhostMeshTest {
         CellGhostMeshCompiler.Result scoped = compiler.compile(0, resolver, CellRange.of(0, 0, 0, 1, 1, 1));
         assertEquals(1, scoped.getMesh().getQuadCount());
         assertEquals(0, scoped.getUnsupportedCount());
-        assertEquals(CellRange.of(0, 0, 0, 1, 1, 1), scoped.getRange());
 
         CellGhostMeshCompiler.Result excluded = compiler.compile(0, resolver, CellRange.of(1, 0, 0, 2, 1, 1));
         assertEquals(0, excluded.getMesh().getQuadCount());

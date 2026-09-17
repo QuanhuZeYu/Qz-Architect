@@ -14,7 +14,8 @@ import club.heiqi.qz_architect.blueprint.model.CubicCell;
  * 各说各话——这正是本类存在的理由：作用域 → cell 局部范围的映射只有这一处实现。</p>
  *
  * <p>作用域只沿一条轴截取，因此域外 cell 整体跳过，域内 cell 只有作用轴上的范围被收窄；
- * 其余两轴仍按 header 尺寸裁到 cell 的 {@code validSize}（末列 cell 可能不足 16）。</p>
+ * 其余两轴仍按 header 尺寸裁到 cell 的 {@code validSize}（末列 cell 可能不足 16）。作用域的三轴全长
+ * 必须等于 header 的三轴尺寸——非作用轴的尺寸就是蓝图尺寸，「更小」会让读数总格数与实际遍历格数对不上。</p>
  */
 public final class ScopedCellRanges {
 
@@ -27,19 +28,36 @@ public final class ScopedCellRanges {
     }
 
     /**
-     * @param scope  作用域；尺寸必须不超过 header 的尺寸（同源尺寸）
+     * @param scope  作用域；三轴<b>全长</b>必须等于 header 的三轴尺寸（作用域只沿一条轴截取，
+     *               非作用轴的尺寸就是蓝图尺寸）
      * @param header 变换后蓝图的 header
      * @return 映射
      */
     public static ScopedCellRanges of(PlacementScope scope, BlueprintHeader header) {
         Objects.requireNonNull(scope, "scope");
         Objects.requireNonNull(header, "header");
-        if (scope.sizeX() > header.getSizeX() || scope.sizeY() > header.getSizeY()
-            || scope.sizeZ() > header.getSizeZ()) {
+        // fail-closed：只挡「更大」会让「非作用轴更小」静默通过——那时 range() 仍按 header 铺开、
+        // 而 volume() 取作用域体积，两边对不上（读数总格数 < 实际遍历格数）。
+        // 注意作用轴上要用 axisSize()（该轴全长）而不是 sizeX/Y/Z()（那是子域尺寸）。
+        if (fullSizeX(scope) != header.getSizeX()
+            || fullSizeY(scope) != header.getSizeY()
+            || fullSizeZ(scope) != header.getSizeZ()) {
             throw new IllegalArgumentException(
-                "Placement scope " + scope + " is larger than the blueprint " + header);
+                "Placement scope " + scope + " does not match the blueprint " + header);
         }
         return new ScopedCellRanges(scope, header);
+    }
+
+    private static long fullSizeX(PlacementScope scope) {
+        return scope.getAxis() == PlacementScope.AXIS_X ? scope.axisSize() : scope.sizeX();
+    }
+
+    private static long fullSizeY(PlacementScope scope) {
+        return scope.getAxis() == PlacementScope.AXIS_Y ? scope.axisSize() : scope.sizeY();
+    }
+
+    private static long fullSizeZ(PlacementScope scope) {
+        return scope.getAxis() == PlacementScope.AXIS_Z ? scope.axisSize() : scope.sizeZ();
     }
 
     public PlacementScope getScope() {
@@ -96,7 +114,7 @@ public final class ScopedCellRanges {
         return range(cellIndex) != null;
     }
 
-    /** @return 作用域内格数（作用域与 header 同源尺寸，故等于作用域体积） */
+    /** @return 作用域内格数（构造已保证作用域与 header 同尺寸，故等于作用域体积） */
     public long volume() {
         return scope.volume();
     }
