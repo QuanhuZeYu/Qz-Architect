@@ -20,6 +20,12 @@ import net.minecraft.world.WorldServer;
 /**
  * 放置回滚依据的<b>有界存储</b>：整页溢出到临时文件，内存占用与作用域体积解耦。
  *
+ * <p><b>"有界"的准确含义（不要读成"占用很小"）</b>：解耦的是<b>记录本体</b>——驻留量由
+ * {@code 驻留页数 × 每页记录数 × 单条字节数} 决定，与记录总数无关（见
+ * {@link #residentBytesUpperBound(int)}，可复算）。但<b>单条字节数里含整份 TE NBT，而它不受
+ * 任何解码限额约束</b>（限额只管蓝图里的 TE 载荷）。因此实际上界随世界里的 TE 大小浮动：
+ * 单条 TE 数十 KB 时驻留可达数十 MB。索引表另计（两张按页下标的数组，约 12 字节/页）。</p>
+ *
  * <p><b>为什么必须溢出</b>：回滚依据是"每格原始状态"，<b>必须为整个作用域保留</b>（它是回滚链条
  * 的唯一数据来源，不像解码产物那样用过即可丢）。逐格一个对象在巨构下是最主要的驻留内存
  * （设计稿 2.9），因此这里用 {@link PagedRecordStore} 分页 + 溢出。</p>
@@ -42,6 +48,43 @@ public final class RollbackLedger implements AutoCloseable {
 
     /** 内存中最多驻留的页数；与 {@link #PAGE_SIZE} 相乘即本账本的内存上界。 */
     private static final int MAX_RESIDENT_PAGES = 4;
+
+    /**
+     * 按下标存放"每页字节长度"的可增长数组。
+     *
+     * <p>0 表示"该页从未写过"——页长不可能为 0（每页至少一条记录、每条至少几字节），
+     * 因此用它作哨兵不需要额外的存在标记数组。</p>
+     *
+     * <p>用可变对象而不是裸数组：扩容必须能把新数组交回给调用方，而 {@code final} 局部数组
+     * 做不到（写这个方法的第一版就踩了——扩容后没回写，读回时仍看旧数组、长度恒为 0）。</p>
+     */
+    private static final class PageLengths {
+
+        private int[] lengths = new int[16];
+
+        private void set(long pageIndex, int length) {
+            if (pageIndex >= lengths.length) {
+                long capacity = lengths.length;
+                while (capacity <= pageIndex) {
+                    capacity = capacity > (Long.MAX_VALUE / 2) ? Long.MAX_VALUE : capacity * 2;
+                }
+                int target = (int) Math.min(capacity, Integer.MAX_VALUE - 8);
+                int[] grown = new int[target];
+                System.arraycopy(lengths, 0, grown, 0, lengths.length);
+                lengths = grown;
+            }
+            lengths[(int) pageIndex] = length;
+        }
+
+        private int get(long pageIndex) {
+            return pageIndex < lengths.length ? lengths[(int) pageIndex] : 0;
+        }
+    }
+
+    /**
+     * 单条记录除 TE NBT 之外的固定开销：3×int 坐标 + 注册名（writeUTF，约 30 B）+ metadata + 标记。
+     */
+    private static final int RECORD_FIXED_OVERHEAD_BYTES = 50;
 
     /** 溢出临时件的前缀 / 后缀；启动清理按它识别"上一次运行留下的孤儿件"。 */
     private static final String SPILL_PREFIX = "rollback-ledger-";
@@ -107,8 +150,11 @@ public final class RollbackLedger implements AutoCloseable {
         Files.createDirectories(directory);
         spillFile = Files.createTempFile(directory, SPILL_PREFIX, SPILL_SUFFIX);
         final RandomAccessFile file = new RandomAccessFile(spillFile.toFile(), "rw");
-        // 页长由本载体自己记账：页是变长的（每条记录的字节数不定），只有写下它的那一刻知道长度
-        final java.util.Map<Long, Integer> pageLengths = new java.util.HashMap<Long, Integer>();
+        // 页长由本载体自己记账：页是变长的（每条记录的字节数不定），只有写下它的那一刻知道长度。
+        // 用**按下标增长的 int 数组**而不是 HashMap：页索引条目数与"记录数 / 页大小"同阶，
+        // 而记录数可以极大——按新立的"内存门槛须给可复算证据"口径实算，两张 HashMap 在字节墙上限
+        // （2.15e9 格）下约 768 MB，换成每页 4 字节的数组后约 32 MB。索引不该先于数据撞墙。
+        final PageLengths pageLengths = new PageLengths();
         store = new PagedRecordStore<Record>(PAGE_SIZE, MAX_RESIDENT_PAGES, new PagedRecordStore.PageSink() {
 
             @Override
@@ -117,7 +163,7 @@ public final class RollbackLedger implements AutoCloseable {
                     long offset = file.length();
                     file.seek(offset);
                     file.write(page);
-                    pageLengths.put(Long.valueOf(pageIndex), Integer.valueOf(page.length));
+                    pageLengths.set(pageIndex, page.length);
                     return offset;
                 }
             }
@@ -125,11 +171,11 @@ public final class RollbackLedger implements AutoCloseable {
             @Override
             public byte[] read(long pageIndex, long offset) throws IOException {
                 synchronized (file) {
-                    Integer length = pageLengths.get(Long.valueOf(pageIndex));
-                    if (length == null) {
+                    int length = pageLengths.get(pageIndex);
+                    if (length == 0) {
                         throw new IOException("Rollback ledger page " + pageIndex + " has no recorded length");
                     }
-                    byte[] page = new byte[length.intValue()];
+                    byte[] page = new byte[length];
                     file.seek(offset);
                     file.readFully(page);
                     return page;
@@ -165,6 +211,28 @@ public final class RollbackLedger implements AutoCloseable {
      */
     public void capture(WorldServer world, int x, int y, int z) throws IOException {
         store.add(Record.capture(world, x, y, z));
+    }
+
+    /**
+     * 本账本的内存上界（字节），<b>可复算</b>——按本仓新立的"内存门槛须给可复算证据"口径。
+     *
+     * <p>算式 = {@code 驻留页数 × 每页记录数 × (单条固定开销 + 单条 TE NBT 字节数)}
+     * ＋ 两张按下标索引表的开销。其中<b>单条 TE NBT 不受解码限额约束</b>（那些限额只管蓝图里的
+     * TE 载荷，不管世界里实际 TE 的大小），因此这个值<b>不是常数</b>：GTNH 下单个 TE NBT
+     * 数十 KB 很常见。</p>
+     *
+     * <p>实算（{@code temp} 复算脚本，页 256 / 驻留 4 页）：单条 TE 0/1 KiB/4 KiB/16 KiB/40 KiB
+     * 分别对应驻留上界约 0/1/4/16/40 MB。调用方据此判断本账本的量级，而不是相信一个"很小"的印象。</p>
+     *
+     * @param maxTileEntityNbtBytes 单条记录里 TE NBT 的字节上界估计
+     * @return 驻留记录本体的字节上界（不含索引表；索引表约 12 字节/页）
+     */
+    public static long residentBytesUpperBound(int maxTileEntityNbtBytes) {
+        if (maxTileEntityNbtBytes < 0) {
+            throw new IllegalArgumentException("maxTileEntityNbtBytes must not be negative");
+        }
+        long perRecord = RECORD_FIXED_OVERHEAD_BYTES + maxTileEntityNbtBytes;
+        return (long) MAX_RESIDENT_PAGES * PAGE_SIZE * perRecord;
     }
 
     /**

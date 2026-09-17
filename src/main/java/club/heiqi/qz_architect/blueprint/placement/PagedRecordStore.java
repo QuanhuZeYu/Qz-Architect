@@ -80,11 +80,25 @@ public final class PagedRecordStore<T> implements AutoCloseable {
     private final PageSink sink;
     private final Codec<T> codec;
     private final Map<Long, Object[]> resident;
-    private final Map<Long, Long> spilledOffsets;
+
+    /**
+     * 已溢出页的载体偏移，按<b>页号下标</b>存放；{@link #NO_SPILL} 表示该页尚未溢出。
+     *
+     * <p><b>为什么不是 HashMap</b>：页索引的条目数与"记录总数 / 页大小"同阶，而记录总数可以极大。
+     * 按本仓新立的"内存门槛须给可复算证据"口径实算：现上限（16.7M 格）下两张 HashMap 约 6 MB、
+     * 字节墙上限（2.15e9 格）下约 <b>768 MB</b>——这个常数会先于记录本体撞墙。换成下标数组后
+     * 同规模约 <b>0.8 MB / 96 MB</b>（8 字节/页），量级降一个数量级。</p>
+     *
+     * <p>数组按下标增长，容量取"当前页数 + 少量余量"，扩容摊还 O(1)。</p>
+     */
+    private long[] spilledOffsets = new long[16];
 
     private long size;
     private long spilledBytes;
     private boolean closed;
+
+    /** {@link #spilledOffsets} 中"该页尚未溢出"的标记（偏移 0 是合法偏移，故用 -1）。 */
+    private static final long NO_SPILL = -1L;
 
     /**
      * @param pageSize         每页记录数（≥1）
@@ -107,7 +121,8 @@ public final class PagedRecordStore<T> implements AutoCloseable {
         this.sink = sink;
         this.codec = codec;
         this.resident = new LinkedHashMap<Long, Object[]>(maxResidentPages + 1, 0.75F, true);
-        this.spilledOffsets = new HashMap<Long, Long>();
+        java.util.Arrays.fill(spilledOffsets, NO_SPILL);
+
     }
 
     /**
@@ -128,7 +143,7 @@ public final class PagedRecordStore<T> implements AutoCloseable {
             // **必须先查"这一页是否已溢出"**：被溢出的页可以是尚未写满的最新页
             // （get 路径的腾位就可能选中它）。若这里直接 new 空页，前面已写的记录会丢失，
             // 且再次溢出会覆盖旧偏移、让旧副本永久不可达——这是数据丢失，不是性能问题。
-            page = spilledOffsets.containsKey(Long.valueOf(pageIndex))
+            page = isSpilled(pageIndex)
                 ? loadSpilledPage(pageIndex)
                 : new Object[pageSize];
             makeRoomFor(pageIndex);
@@ -188,7 +203,7 @@ public final class PagedRecordStore<T> implements AutoCloseable {
         }
         closed = true;
         resident.clear();
-        spilledOffsets.clear();
+
         sink.close();
     }
 
@@ -223,16 +238,16 @@ public final class PagedRecordStore<T> implements AutoCloseable {
     private void spill(long pageIndex, Object[] page) throws IOException {
         byte[] encoded = encodePage(page);
         long offset = sink.append(pageIndex, encoded);
-        spilledOffsets.put(Long.valueOf(pageIndex), Long.valueOf(offset));
+        setSpilledOffset(pageIndex, offset);
         spilledBytes += encoded.length;
     }
 
     private Object[] loadSpilledPage(long pageIndex) throws IOException {
-        Long offset = spilledOffsets.get(Long.valueOf(pageIndex));
-        if (offset == null) {
+        long offset = spilledOffset(pageIndex);
+        if (offset == NO_SPILL) {
             throw new IllegalStateException("Page " + pageIndex + " is neither resident nor spilled");
         }
-        return decodePage(sink.read(pageIndex, offset.longValue()));
+        return decodePage(sink.read(pageIndex, offset));
     }
 
     /** 整页序列化：每槽位「4 字节长度 + 字节体」，长度 -1 表示该槽位为空。 */
@@ -266,6 +281,30 @@ public final class PagedRecordStore<T> implements AutoCloseable {
             page[offset] = codec.decode(record);
         }
         return page;
+    }
+
+    private boolean isSpilled(long pageIndex) {
+        return pageIndex < spilledOffsets.length && spilledOffsets[(int) pageIndex] != NO_SPILL;
+    }
+
+    private long spilledOffset(long pageIndex) {
+        return pageIndex < spilledOffsets.length ? spilledOffsets[(int) pageIndex] : NO_SPILL;
+    }
+
+    private void setSpilledOffset(long pageIndex, long offset) {
+        if (pageIndex >= spilledOffsets.length) {
+            // 按下标增长（容量翻倍）：摊还 O(1)，且每页只占 8 字节
+            long capacity = spilledOffsets.length;
+            while (capacity <= pageIndex) {
+                capacity = capacity > (Long.MAX_VALUE / 2) ? Long.MAX_VALUE : capacity * 2;
+            }
+            int target = (int) Math.min(capacity, Integer.MAX_VALUE - 8);
+            long[] grown = new long[target];
+            java.util.Arrays.fill(grown, NO_SPILL);
+            System.arraycopy(spilledOffsets, 0, grown, 0, spilledOffsets.length);
+            spilledOffsets = grown;
+        }
+        spilledOffsets[(int) pageIndex] = offset;
     }
 
     private void requireOpen() {

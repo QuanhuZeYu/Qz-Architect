@@ -235,6 +235,33 @@ public class PagedRecordStoreTest {
         store.close();
     }
 
+    /**
+     * 回归防线：溢出索引必须<b>跨扩容</b>仍然正确。
+     *
+     * <p>索引改成按下标增长的数组后，扩容本身成了新的出错面——写这个方法的第一版就漏了"把新数组
+     * 交回调用方"，读回时仍看旧数组、长度恒为 0。这里用远超初始容量（16 页）的规模把它压出来：
+     * 1000 条 / 每页 2 条 = 500 页，扩容要发生多次，且每一页都要能被正序与逆序读回。</p>
+     */
+    @Test
+    public void spillIndexSurvivesManyArrayGrowths() throws Exception {
+        MemorySink sink = new MemorySink();
+        PagedRecordStore<String> store = new PagedRecordStore<String>(2, 3, sink, strings());
+        for (int index = 0; index < 1000; index++) {
+            store.add("v" + index);
+        }
+
+        assertEquals(1000L, store.size());
+        for (int index = 0; index < 1000; index++) {
+            assertEquals("正序第 " + index + " 条", "v" + index, store.get(index));
+        }
+        for (int index = 999; index >= 0; index--) {
+            assertEquals("逆序第 " + index + " 条", "v" + index, store.get(index));
+        }
+        assertTrue("必须真的发生过溢出，否则本用例压不到扩容路径", store.getSpilledBytes() > 0);
+        assertTrue("驻留页数仍必须有界", store.getResidentPageCount() <= 3);
+        store.close();
+    }
+
     @Test
     public void byteArraysSurvivePageEncoding() throws Exception {
         MemorySink sink = new MemorySink();
