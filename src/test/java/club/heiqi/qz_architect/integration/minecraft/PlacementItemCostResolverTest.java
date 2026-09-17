@@ -16,7 +16,11 @@ import net.minecraft.block.material.Material;
  * <p>其余用例（草方块→泥土、台阶/原木/门/床/重映射表、容器 NBT 剥离、隐藏 ItemBlock 计费等）都要求
  * 原版方块与物品注册表已初始化：纯 JUnit JVM 里注册表可访问但为空（注册要经 FML {@code GameData}，
  * 而测试 JVM 没有 LaunchClassLoader），这些用例已删除；相关映射表当前只能由实机或带注册表的构建
- * 验证，见 {@link PlacementItemCostResolver} 类注释。
+ * 验证，见 {@link PlacementItemCostResolver} 类注释。</p>
+ *
+ * <p><b>容器 NBT 剥离那一支的承重用例在 {@code ...minecraft.gate.ContainerGateAdaptersTest}</b>：
+ * 它经 {@link CostSeamTestBridge} 压包内可见的判据（本类在纯 JVM 里到不了门控那一行——
+ * {@code resolve} 会因"无物品形态即免费"更早 return）。</p>
  */
 public class PlacementItemCostResolverTest {
 

@@ -1,7 +1,7 @@
 package club.heiqi.qz_architect.integration.minecraft.gate;
 
-import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
@@ -9,10 +9,16 @@ import org.junit.FixMethodOrder;
 import org.junit.Test;
 import org.junit.runners.MethodSorters;
 
+import club.heiqi.qz_architect.blueprint.model.TileEntityData;
+import club.heiqi.qz_architect.integration.minecraft.AdventureModeAdapter;
+import club.heiqi.qz_architect.integration.minecraft.CostSeamTestBridge;
 import club.heiqi.qz_architect.integration.minecraft.CreativeModeAdapter;
 import club.heiqi.qz_architect.integration.minecraft.SurvivalModeAdapter;
+import club.heiqi.qz_architect.integration.minecraft.VanillaContainerBlocks;
 import net.minecraft.block.Block;
 import net.minecraft.block.material.Material;
+import net.minecraft.nbt.CompressedStreamTools;
+import net.minecraft.nbt.NBTTagCompound;
 
 /**
  * 容器门控扩展点的契约：<b>并集语义</b>（任一贡献者认为是容器即受门控）+ <b>接线</b>
@@ -65,7 +71,10 @@ public class ContainerGateAdaptersTest {
         assertTrue("先注册的贡献者仍然有效（不能被后注册的盖掉）",
             ContainerGateAdapters.isContainer(MODDED_CHEST, 0));
         assertTrue("后注册的贡献者同样有效", ContainerGateAdapters.isContainer(PLAIN, 0));
-        assertEquals("诊断快照应列出全部贡献者", 2, ContainerGateAdapters.describe().size());
+        // 不断言总数：门控注册表是进程级单例，同 JVM 的其它测试类也可能注册贡献者
+        java.util.List<String> described = ContainerGateAdapters.describe();
+        assertTrue("诊断快照应列出本类注册的两个贡献者：" + described,
+            described.contains("test:modded_chests") && described.contains("test:plain_gate"));
     }
 
     @Test
@@ -101,6 +110,24 @@ public class ContainerGateAdaptersTest {
         assertTrue("创造模式不承担防复制职责：门控对它不生效",
             CreativeModeAdapter.INSTANCE.restoreTileEntityData(
                 MODDED_MACHINE, MACHINE_CONTAINER_METADATA, null));
+        assertFalse("冒险模式与生存一致（委托路径也要有防线）",
+            AdventureModeAdapter.INSTANCE.restoreTileEntityData(
+                MODDED_MACHINE, MACHINE_CONTAINER_METADATA, null));
+        assertTrue("冒险模式在同一方块未受门控的 metadata 上照常恢复",
+            AdventureModeAdapter.INSTANCE.restoreTileEntityData(
+                MODDED_MACHINE, MACHINE_CONTAINER_METADATA + 1, null));
+    }
+
+    /**
+     * 原版清单自己的 null 判据（hub 在问贡献者之前就挡掉了 null，所以这条判据只在直接调用时承重）。
+     *
+     * <p>注册表未初始化时 {@code Blocks.*} 全为 null，没有这条判据的旧实现会把 null 判成"是容器"
+     * （null == 每个未初始化的原版容器）。</p>
+     */
+    @Test
+    public void fVanillaListTreatsNullAsNotAContainer() {
+        assertFalse("原版清单：null 不是容器", VanillaContainerBlocks.isVanillaContainer(null));
+        assertFalse("内置贡献者同样如此", VanillaContainerGate.INSTANCE.isContainer(null, 0));
     }
 
     /**
@@ -132,6 +159,40 @@ public class ContainerGateAdaptersTest {
         assertFalse("null 方块永远不是容器（即使有贡献者对任何输入都返回 true）",
             ContainerGateAdapters.isContainer(null, 0));
         assertTrue("而真实方块此时一律受门控", ContainerGateAdapters.isContainer(PLAIN, 0));
+    }
+
+    /**
+     * 计价侧的门控接线（独立审查 F-3）：{@code PlacementItemCostResolver} 必须问扩展点，且带着 metadata。
+     *
+     * <p>为什么在本类：门控注册表是进程级单例、冻结不可重开，只有本类能在 {@code zFreeze} 之前注册
+     * 贡献者；判据本身在 {@code integration.minecraft} 包里可见，经测试源内的
+     * {@link CostSeamTestBridge} 调用（不为测试放宽生产 API）。变异实测过：把该行改回直接问原版清单类，
+     * 当时全量用例全绿。</p>
+     */
+    @Test
+    public void gCostResolverSeamConsultsTheGateWithMetadata() throws Exception {
+        ContainerGateAdapters.register(
+            new MetadataGate("test:cost_seam_gate", MODDED_MACHINE, MACHINE_CONTAINER_METADATA));
+        TileEntityData data = new TileEntityData(encode(sampleTileEntity()));
+
+        assertNull("受门控的格：需求堆不带 TE NBT（否则蓝图物品栏内容会进入匹配）",
+            CostSeamTestBridge.tileEntityNbtForCost(MODDED_MACHINE, MACHINE_CONTAINER_METADATA, data));
+        assertTrue("同一方块别的 metadata：照常带 NBT",
+            CostSeamTestBridge.tileEntityNbtForCost(MODDED_MACHINE, MACHINE_CONTAINER_METADATA + 1, data) != null);
+    }
+
+    private static NBTTagCompound sampleTileEntity() {
+        NBTTagCompound nbt = new NBTTagCompound();
+        nbt.setString("id", "test:gate_seam_te");
+        return nbt;
+    }
+
+    private static byte[] encode(NBTTagCompound nbt) throws Exception {
+        java.io.ByteArrayOutputStream bytes = new java.io.ByteArrayOutputStream();
+        java.io.DataOutputStream output = new java.io.DataOutputStream(bytes);
+        CompressedStreamTools.write(nbt, output);
+        output.flush();
+        return bytes.toByteArray();
     }
 
     /** 冻结必须关闭注册窗口；放在最后执行（z 前缀 + 名字序）。 */

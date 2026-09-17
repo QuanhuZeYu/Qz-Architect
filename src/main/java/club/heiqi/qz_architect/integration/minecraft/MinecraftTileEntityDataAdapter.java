@@ -40,8 +40,10 @@ import net.minecraft.world.World;
  * 与恢复（{@code apply}）看到的是同一形态；<b>坐标始终由核心在解析之后写入</b>，插件改写不了目标格。
  * 但这条路径<b>不是唯一解 NBT 的地方</b>，同一份 payload 在三处口径不同：</p>
  * <ul>
- *   <li>{@link #transformSkull}（语义变换）：过限额，<b>不过</b>插件规范形态——变换只改朝向字段，
- *       不做 schema 迁移；</li>
+ *   <li>{@link #transformSkull}（语义变换）：过限额，<b>也过</b>插件规范形态（它复用的
+ *       {@link #decodeWithin} 末尾就是 {@link #canonical}，因此插件的 {@code onApply} 在这条路径上
+ *       确实会被调用——此前注释写成"不过"，与实现相反，独立审查用注入探针实测纠正）；差别只在
+ *       产出：变换结果会被重新编码并<b>再过一次预算</b>后落成 payload；</li>
  *   <li>{@code PlacementItemCostResolver.decodeTileEntity}（计价）：<b>两样都不过</b>，成立前提是
  *       放置作业同格先校验再计价（见该方法的注释）；</li>
  *   <li>本类的读入路径：两样都过。</li>
@@ -89,20 +91,24 @@ public final class MinecraftTileEntityDataAdapter {
     }
 
     /**
-     * 采集期封装：编码后<b>按当下运行态限额裁决</b>，超限抛 {@link MalformedBlueprintException}。
+     * 采集期封装：编码后<b>按本实例生效的限额裁决</b>，超限抛 {@link MalformedBlueprintException}。
      *
      * <p><b>为什么采集侧也要判</b>：限额是对"会被存储、会被另一端读回"的数据的裁决，不是只对读入
      * 的裁决。少了这一步，插件（或一个特别大的实体）能造出<b>本端读不回</b>的蓝图——用户拿到的
      * 是一份注定放不下的档案，而错误在采集时本可立刻报出（与受理期尺寸预检同一取向：不产出注定
-     * 被拒的废件）。包内可见以便同包用例直接压这条不变量（走 {@code capture} 全路径需要世界对象）。</p>
+     * 被拒的废件）。包内可见以便同包用例直接压这条不变量。</p>
+     *
+     * <p><b>用 {@link #effectiveLimits()} 而不是直接读运行态</b>：固定限额实例（测试与嵌入方）
+     * 的构造契约是"本次实例的所有调用都用给定值"，采集方向此前直接读运行态，与那条契约相反
+     * （独立审查实测：固定 1 MiB 的实例报的是运行态 4 MiB）。</p>
      *
      * <p><b>已知代价（如实登记）</b>：本端限额可能<b>低于</b>目标端的限额（各自运行态配置），因此
      * 一次"本端拒、对端本可接受"的采集会被拦下。取舍是"宁可早报错，也不产出本端读不回的文件"；
      * 需要跨端放宽时，调大本端限额即可（配置真源在运行态，改完即生效）。</p>
      */
-    static TileEntityData encodeForStorage(NBTTagCompound nbt) throws IOException {
+    TileEntityData encodeForStorage(NBTTagCompound nbt) throws IOException {
         byte[] payload = encode(nbt);
-        int[] limits = DecodeLimits.current();
+        int[] limits = effectiveLimits();
         requireWithinBudget(payload, limits[0], limits[1]);
         return new TileEntityData(payload);
     }
@@ -170,9 +176,12 @@ public final class MinecraftTileEntityDataAdapter {
     /**
      * 头颅朝向的语义变换（唯一的原版 TE 特例，也是第三条 NBT 解码路径）。
      *
-     * <p>本路径判限额（走 {@link #decodeWithin} 的字节 + 深度 + 尾随校验）但<b>不</b>做扩展点的
-     * 规范形态：变换只改 {@code Rot} 字段，不承担 schema 迁移——迁移属于"读入世界"那一刻
-     * （{@link #canonical}），不属于"改写蓝图坐标语义"。</p>
+     * <p><b>口径（独立审查实测纠正过一次）</b>：本路径复用 {@link #decodeWithin}，因此
+     * <b>既</b>判限额（字节 + 深度 + 尾随）<b>也</b>执行插件读入期处理（{@link #canonical}，
+     * 即 {@code TileEntityCodec.onApply}）。也就是说"变换不做 schema 迁移"这个曾经写在注释里的
+     * 说法与实现相反：插件若在 {@code onApply} 里迁移 schema，变换路径同样会迁移。要求不变——
+     * 钩子必须<b>确定且幂等</b>（同一 payload 重复经过得到同一结果）。
+     * 产出侧额外做一件事：重新编码后<b>再过一次预算</b>，避免变换把 payload 推出限额。</p>
      */
     static TileEntityData transformSkull(
         TileEntityData data,
@@ -206,7 +215,12 @@ public final class MinecraftTileEntityDataAdapter {
         if (target < 0 || target > 15) throw new IOException("Skull target rotation is outside 0..15");
         if (target == expectedSource) return data;
         nbt.setByte("Rot", (byte) target);
-        return new TileEntityData(encode(nbt));
+        // 变换产出的 payload 同样要过预算：少了这一步，插件（onApply 在这条路径上确实会被调用，
+        // 见方法注释）或字段长度变化都能造出本端读不回的结果（独立审查实测：注入 5 MB 后直接落成
+        // payload，超限却无人拦）。
+        byte[] payload = encode(nbt);
+        requireWithinBudget(payload, limits[0], limits[1]);
+        return new TileEntityData(payload);
     }
 
     private static byte[] encode(NBTTagCompound nbt) throws IOException {
@@ -314,8 +328,10 @@ public final class MinecraftTileEntityDataAdapter {
      * <p>读入路径（{@code validate} / {@code apply} / {@code matches} 的 payload 侧）统一经过这里，
      * 因此"校验放行"与"恢复写入"看到的是同一形态。包内可见以便同包用例直接断言。</p>
      *
-     * <p><b>失败范围</b>：这里抛异常 = <b>该格放置失败</b>；放置作业按 cause 链认成
-     * {@code MALFORMED_BLUEPRINT(6)}（整次作业失败并回滚已写入部分），不是"跳过该槽"。</p>
+     * <p><b>失败范围</b>：这里抛异常 = <b>该格放置失败</b>（整次作业失败并回滚已写入部分），
+     * 不是"跳过该槽"。状态码分两支：抛 {@link MalformedBlueprintException}（缺实体 id）时按 cause
+     * 链认成 {@code MALFORMED_BLUEPRINT(6)}；贡献者返回 null 抛的是普通 {@code IOException}，
+     * 会落到 {@code PLACEMENT_FAILED}。</p>
      *
      * @param nbt 已过限额与结构校验的实体 NBT
      * @return 处理后的实体 NBT

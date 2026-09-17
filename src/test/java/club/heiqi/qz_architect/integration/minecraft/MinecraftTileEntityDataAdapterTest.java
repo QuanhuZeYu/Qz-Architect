@@ -1,11 +1,14 @@
 package club.heiqi.qz_architect.integration.minecraft;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
+import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
+import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
 import java.util.Collections;
@@ -16,8 +19,16 @@ import club.heiqi.qz_architect.blueprint.io.MalformedBlueprintException;
 import club.heiqi.qz_architect.blueprint.model.TileEntityData;
 import club.heiqi.qz_architect.integration.minecraft.te.TileEntityCodec;
 import club.heiqi.qz_architect.integration.minecraft.te.TileEntityCodecs;
+import net.minecraft.entity.Entity;
 import net.minecraft.nbt.CompressedStreamTools;
 import net.minecraft.nbt.NBTTagCompound;
+import net.minecraft.profiler.Profiler;
+import net.minecraft.tileentity.TileEntity;
+import net.minecraft.world.chunk.IChunkProvider;
+import net.minecraft.world.World;
+import net.minecraft.world.WorldProvider;
+import net.minecraft.world.WorldSettings;
+import net.minecraft.world.WorldType;
 
 /**
  * 核侧不变量（扩展点接进 {@code MinecraftTileEntityDataAdapter} 之后必须仍然成立）：
@@ -47,6 +58,12 @@ public class MinecraftTileEntityDataAdapterTest {
     private static final int LIMIT_DEPTH = 16;
 
     private static final int LIMIT_BYTES = 1024 * 1024;
+
+    /**
+     * 固定限额实例：采集与变换方向的判据都用它 ⇒ 这些用例不依赖进程级运行态（同 JVM 的其它用例会改它）。
+     * 顺带固定住「固定限额实例在采集方向同样生效」这条构造契约（此前采集侧直接读运行态，与契约相反）。
+     */
+    private static final MinecraftTileEntityDataAdapter FIXED = new MinecraftTileEntityDataAdapter(16, 4096);
 
     @Test
     public void aWithoutContributorTheBehaviourIsUnchanged() throws IOException {
@@ -173,12 +190,12 @@ public class MinecraftTileEntityDataAdapterTest {
 
         MalformedBlueprintException failure = assertThrows(
             "超限载荷必须在存储之前被拒（否则产出本端读不回的蓝图）",
-            MalformedBlueprintException.class, () -> MinecraftTileEntityDataAdapter.encodeForStorage(huge));
+            MalformedBlueprintException.class, () -> FIXED.encodeForStorage(huge));
         assertTrue("报错要说清是字节上限：" + failure.getMessage(),
             failure.getMessage().contains("exceeds the decompressed limit"));
 
         assertTrue("同一判据不得误伤正常载荷",
-            MinecraftTileEntityDataAdapter.encodeForStorage(sample("test:te_small")).getPayload().length > 0);
+            FIXED.encodeForStorage(sample("test:te_small")).getPayload().length > 0);
     }
 
     /** 插件产出同样过这条判据：扩展点不能成为绕过预算的通道。 */
@@ -190,7 +207,7 @@ public class MinecraftTileEntityDataAdapterTest {
         NBTTagCompound captured = MinecraftTileEntityDataAdapter.applyCaptureCodec(sample("test:te_inflate"));
 
         assertThrows("插件产出必须过同一条预算判据",
-            MalformedBlueprintException.class, () -> MinecraftTileEntityDataAdapter.encodeForStorage(captured));
+            MalformedBlueprintException.class, () -> FIXED.encodeForStorage(captured));
     }
 
     /** 深度判据同样在采集侧生效（小载荷、深嵌套：字节上限不会先触发）。 */
@@ -198,8 +215,88 @@ public class MinecraftTileEntityDataAdapterTest {
     public void mDeepPayloadIsRejectedBeforeStorage() {
         NBTTagCompound deep = deep("test:te_deep_storage", 30);
 
-        assertThrows(MalformedBlueprintException.class,
-            () -> MinecraftTileEntityDataAdapter.encodeForStorage(deep));
+        assertThrows(MalformedBlueprintException.class, () -> FIXED.encodeForStorage(deep));
+    }
+
+    /**
+     * 采集<b>全路径</b>接线：{@code capture} 必须把载荷交给 {@code encodeForStorage}。
+     *
+     * <p>独立审查的变异实测指出过：把 {@code capture} 里那一行改回 {@code new TileEntityData(encode(...))}，
+     * 当时全量用例全绿——判据本体有测试、<b>接线</b>没有。本用例用只实现 3 个抽象方法的 {@code World}
+     * 桩 + 已映射的探针实体跑真实 {@code capture}（纯 JVM 可行）。</p>
+     */
+    @Test
+    public void nCaptureGoesThroughTheBudgetCheckAndStripsCoordinates() throws IOException {
+        ProbeTileEntity small = new ProbeTileEntity(8);
+        TileEntityData captured = FIXED.capture(new StubWorld(small), 4, 5, 6);
+
+        NBTTagCompound decoded = readNbt(captured.getPayload());
+        assertEquals("实体 id 必须留在载荷里（否则读入端无法判定它是谁）",
+            PROBE_ENTITY_ID, decoded.getString("id"));
+        assertFalse("坐标由核心剥离：蓝图里的 TE 载荷不带目标格坐标", decoded.hasKey("x"));
+
+        ProbeTileEntity big = new ProbeTileEntity(8192);
+        assertThrows("超限实体必须在采集时就被拒（接线到 encodeForStorage）",
+            MalformedBlueprintException.class, () -> FIXED.capture(new StubWorld(big), 0, 0, 0));
+    }
+
+    /**
+     * 变换路径的<b>真实口径</b>：它复用 {@code decodeWithin}，因此插件读入期处理<b>会</b>被调用
+     * （旧注释写"不过插件规范形态"，与实现相反，独立审查用注入探针纠正）。
+     */
+    @Test
+    public void oTransformAppliesPluginMigrationToTheProducedPayload() throws IOException {
+        TileEntityData transformed =
+            MinecraftTileEntityDataAdapter.transformSkull(new TileEntityData(payload(markedSkull())), 0, 1);
+
+        assertTrue("插件的迁移结果必须出现在变换产出里（证明这条路径确实过 canonical）",
+            readNbt(transformed.getPayload()).hasKey("Marker"));
+    }
+
+    /** 变换产出同样过预算：否则插件能借变换路径造出本端读不回的 payload。 */
+    @Test
+    public void pTransformRejectsPayloadsPushedOverTheBudgetByPlugins() throws IOException {
+        assertThrows("变换产出的 payload 必须过预算判据",
+            MalformedBlueprintException.class,
+            () -> MinecraftTileEntityDataAdapter.transformSkull(
+                new TileEntityData(payload(inflatedSkull())), 0, 1));
+    }
+
+    private static final String PROBE_ENTITY_ID = "qz_architect:test_probe_te";
+
+    static {
+        // writeToNBT 要求实体类已映射（未映射时原版直接抛 RuntimeException）
+        TileEntity.addMapping(ProbeTileEntity.class, PROBE_ENTITY_ID);
+        // 同一实体 id 上同优先级只允许一个贡献者（注册表 fail-fast），因此两个变换用例共用一个插件，
+        // 按载荷里的触发字段区分行为
+        TileEntityCodecs.register(Collections.singletonList("Skull"), new SkullTestCodec());
+    }
+
+    private static NBTTagCompound markedSkull() {
+        return skullNbt(true, false);
+    }
+
+    private static NBTTagCompound inflatedSkull() {
+        return skullNbt(false, true);
+    }
+
+    private static NBTTagCompound skullNbt(boolean migrate, boolean inflate) {
+        NBTTagCompound nbt = new NBTTagCompound();
+        nbt.setString("id", "Skull");
+        nbt.setByte("SkullType", (byte) 1);
+        nbt.setByte("Rot", (byte) 0);
+        if (migrate) {
+            nbt.setInteger("QzMigrate", 1);
+        }
+        if (inflate) {
+            nbt.setInteger("QzInflate", 1);
+        }
+        return nbt;
+    }
+
+    private static NBTTagCompound readNbt(byte[] payload) throws IOException {
+        DataInputStream input = new DataInputStream(new ByteArrayInputStream(payload));
+        return CompressedStreamTools.read(input);
     }
 
     private static NBTTagCompound sample(String entityId) {
@@ -338,6 +435,98 @@ public class MinecraftTileEntityDataAdapterTest {
         @Override
         public String toString() {
             return name;
+        }
+    }
+
+    /**
+     * 探针实体：原版 {@code writeToNBT} 写 id/x/y/z，本类再加一段可控大小的填充。
+     *
+     * <p>映射在静态块里做一次（原版 {@code writeToNBT} 对未映射的类直接抛异常）。</p>
+     */
+    public static final class ProbeTileEntity extends TileEntity {
+
+        private final int padding;
+
+        ProbeTileEntity(int padding) {
+            this.padding = padding;
+        }
+
+        @Override
+        public void writeToNBT(NBTTagCompound compound) {
+            super.writeToNBT(compound);
+            compound.setByteArray("Pad", new byte[padding]);
+        }
+    }
+
+    /**
+     * 只实现 {@code World} 的三个抽象方法的桩：采集路径只需要"取到实体"。
+     *
+     * <p>用客户端侧构造器（它只填字段、造 WorldInfo），因此不需要保存处理器、区块提供者或 profiler。</p>
+     */
+    private static final class StubWorld extends World {
+
+        private final TileEntity tileEntity;
+
+        private StubWorld(TileEntity tileEntity) {
+            super(null, "qz_architect_test_world", (WorldProvider) null,
+                new WorldSettings(0L, WorldSettings.GameType.CREATIVE, false, false, WorldType.FLAT),
+                (Profiler) null);
+            this.tileEntity = tileEntity;
+        }
+
+        @Override
+        public TileEntity getTileEntity(int x, int y, int z) {
+            return tileEntity;
+        }
+
+        @Override
+        protected IChunkProvider createChunkProvider() {
+            throw new UnsupportedOperationException("桩不支持区块");
+        }
+
+        @Override
+        protected int func_152379_p() {
+            return 0;
+        }
+
+        @Override
+        public Entity getEntityByID(int id) {
+            return null;
+        }
+    }
+
+    /**
+     * 头颅载荷的测试插件：<b>只在载荷带触发字段时才动手</b>。
+     *
+     * <p>注册按实体 id（{@code Skull}）索引且是进程级单例：不做条件判断就会连带影响同 JVM 其它测试类
+     * 里的头颅载荷；两个变换用例（迁移被固化 / 产出超限被拒）因此共用一个实例。</p>
+     */
+    private static final class SkullTestCodec implements TileEntityCodec {
+
+        @Override
+        public String id() {
+            return "test:skull-codec";
+        }
+
+        @Override
+        public NBTTagCompound onCapture(NBTTagCompound nbt) {
+            return nbt;
+        }
+
+        @Override
+        public NBTTagCompound onApply(NBTTagCompound nbt) {
+            if (nbt.hasKey("QzMigrate")) {
+                nbt.setInteger("Marker", 1);
+            }
+            if (nbt.hasKey("QzInflate")) {
+                nbt.setByteArray("InflatedByPlugin", new byte[6 * 1024 * 1024]);
+            }
+            return nbt;
+        }
+
+        @Override
+        public String toString() {
+            return id();
         }
     }
 

@@ -85,7 +85,9 @@ public final class AdapterRegistry<T> {
      * @param adapter       插件实例
      * @param priority      越大越优先；同 ID 上取最高者
      * @throws IllegalStateException    注册表已冻结，或同一 ID 上已有同优先级贡献者
-     * @throws IllegalArgumentException 入参为空
+     * @throws IllegalArgumentException 入参为空、{@code acceptedTypes} 为 null、或同一次注册里
+     *                                  重复列了同一个内容 ID（批内自冲突，显式报错而不是伪装成
+     *                                  "已有同优先级贡献者"）
      */
     public void register(Iterable<String> acceptedTypes, T adapter, int priority) {
         requireNotFrozen();
@@ -111,9 +113,11 @@ public final class AdapterRegistry<T> {
         if (types.isEmpty()) {
             throw new IllegalArgumentException("Indexed adapter must accept at least one content id");
         }
-        // **两阶段：先全量校验，再提交。** 边校验边写会在中途冲突时留下"半注册"条目——那些 ID
-        // 在 describe 里看得见、在 lookup 里看不见（索引还是旧快照），正是本类要消灭的"注册了却
-        // 没生效"，只是换了触发路径（一次多 ID 注册中途失败）。校验阶段只读，异常时状态不变。
+        // **两阶段：先全量校验，再提交。** 边校验边写会在中途冲突时留下"半注册"条目。旧实现有
+        // 两种表现（后者更严重，独立审查探针实测）：① 索引此前已构建时——半注册条目 describe 看得见、
+        // lookup 看不见（索引还是旧快照）；② 索引尚未构建时——**失败的注册直接生效**（下一次 lookup
+        // 重建索引就把半注册条目算了进去）。两种都归到"注册了却没生效／没成功却生效"，同属本类要
+        // 消灭的"时好时坏"。校验阶段只读，异常时状态不变。
         for (String type : types) {
             List<Entry<T>> existingEntries = byType.get(type);
             if (existingEntries == null) {

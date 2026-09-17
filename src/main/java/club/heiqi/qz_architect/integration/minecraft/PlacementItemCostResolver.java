@@ -87,11 +87,7 @@ public final class PlacementItemCostResolver {
             damage = itemDamageForPlacement(block, metadata);
         }
 
-        NBTTagCompound tileEntityNbt = club.heiqi.qz_architect.integration.minecraft.gate.ContainerGateAdapters
-            .isContainer(block, metadata)
-            ? null
-            : decodeTileEntity(tileEntityData);
-        return RequiredItemStack.of(item, damage, tileEntityNbt);
+        return RequiredItemStack.of(item, damage, tileEntityNbtForCost(block, metadata, tileEntityData));
     }
 
     /**
@@ -233,6 +229,27 @@ public final class PlacementItemCostResolver {
      * 一定已经过限额。若将来调整这段顺序、或让本方法在别处被调用，<b>必须</b>补上同样的限额判定，
      * 否则这里会变成绕过加固层的入口。</p>
      */
+    /**
+     * 计价用的 TE NBT：受容器门控的格<b>不带</b> NBT，其余按原样解码。
+     *
+     * <p>包内可见以便同包用例直接压这条判据（走 {@code resolve} 全路径需要已初始化的物品注册表，
+     * 纯 JVM 到不了这里——独立审查的变异实测：把本行改回直接问原版清单类，全量用例曾全绿）。</p>
+     *
+     * @param block    目标方块
+     * @param metadata 目标 metadata（门控判定要它，见 {@code ContainerGateAdapter}）
+     * @param data     蓝图里的 TE NBT（可为 null）
+     * @return 需求堆要带的 NBT；受门控时为 null
+     * @throws IOException NBT 结构不合法
+     */
+    static NBTTagCompound tileEntityNbtForCost(Block block, int metadata, TileEntityData data)
+        throws IOException {
+        if (club.heiqi.qz_architect.integration.minecraft.gate.ContainerGateAdapters
+            .isContainer(block, metadata)) {
+            return null;
+        }
+        return decodeTileEntity(data);
+    }
+
     private static NBTTagCompound decodeTileEntity(TileEntityData data) throws IOException {
         if (data == null) {
             return null;
