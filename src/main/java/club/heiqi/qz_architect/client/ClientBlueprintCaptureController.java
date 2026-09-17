@@ -275,28 +275,41 @@ public final class ClientBlueprintCaptureController {
      * @return 是否继续进入预览
      */
     private boolean acceptsSelectionSize(CaptureRegion region) {
-        if (!minecraft.isSingleplayer()) {
-            return true;
-        }
-        BlueprintDecodePolicy policy = ServerPlacementConfig.decodePolicy();
+        // 尺寸 / 单元上限只有单人时才知道（服务端解码策略就在本机配置文件里）；多人读不到对端配置，
+        // 用 permissive 跳过这两项——把服务端放宽过的选区误拒，比「多采样一轮」更糟。
+        BlueprintDecodePolicy policy = minecraft.isSingleplayer()
+            ? ServerPlacementConfig.decodePolicy()
+            : BlueprintDecodePolicy.permissive();
+        // 字节上限走既有的「本地意愿与服务端生效值取更严」口径：它不依赖对端配置也能给出保守值。
+        long maxBytes = ClientBlueprintLimitSync.preflightMaxBytes();
         CaptureSelectionLimits.Verdict verdict = CaptureSelectionLimits.check(
-            region.sizeX(), region.sizeY(), region.sizeZ(), policy);
+            region.sizeX(), region.sizeY(), region.sizeZ(), maxBytes, policy);
         if (verdict == CaptureSelectionLimits.Verdict.ACCEPTED) {
             return true;
         }
         setStatus("");
-        if (verdict == CaptureSelectionLimits.Verdict.TOO_LARGE_DIMENSION) {
-            notifyPlayer(
-                "qz_architect.capture.limit_dimension",
-                Long.valueOf(CaptureSelectionLimits.largestDimension(
-                    region.sizeX(), region.sizeY(), region.sizeZ())),
-                Long.valueOf(policy.getMaxDimension()));
-        } else {
-            notifyPlayer(
-                "qz_architect.capture.limit_cells",
-                Long.valueOf(CaptureSelectionLimits.cellCount(
-                    region.sizeX(), region.sizeY(), region.sizeZ())),
-                Long.valueOf(policy.getMaxCellCount()));
+        long cellCount = CaptureSelectionLimits.cellCount(
+            region.sizeX(), region.sizeY(), region.sizeZ());
+        switch (verdict) {
+            case TOO_LARGE_DIMENSION:
+                notifyPlayer(
+                    "qz_architect.capture.limit_dimension",
+                    Long.valueOf(CaptureSelectionLimits.largestDimension(
+                        region.sizeX(), region.sizeY(), region.sizeZ())),
+                    Long.valueOf(policy.getMaxDimension()));
+                break;
+            case TOO_MANY_CELLS:
+                notifyPlayer(
+                    "qz_architect.capture.limit_cells",
+                    Long.valueOf(cellCount),
+                    Long.valueOf(policy.getMaxCellCount()));
+                break;
+            default:
+                notifyPlayer(
+                    "qz_architect.capture.limit_bytes",
+                    Long.valueOf(CaptureSelectionLimits.minimumBytes(cellCount)),
+                    Long.valueOf(maxBytes));
+                break;
         }
         return false;
     }
@@ -523,6 +536,11 @@ public final class ClientBlueprintCaptureController {
         ChunkProviderClient provider = (ChunkProviderClient) world.getChunkProvider();
         for (long chunkX = region.minChunkX(); chunkX <= region.maxChunkX(); chunkX++) {
             for (long chunkZ = region.minChunkZ(); chunkZ <= region.maxChunkZ(); chunkZ++) {
+                // 先 chunkExists 再取：provideChunk 在缺失时会**创建**一个空 chunk 并写进 chunkMapping，
+                // 于是「校验选区是否已加载」这个只读判断会顺手污染客户端的区块表。
+                if (!provider.chunkExists((int) chunkX, (int) chunkZ)) {
+                    return false;
+                }
                 Chunk chunk = provider.provideChunk((int) chunkX, (int) chunkZ);
                 if (chunk == null
                     || chunk.isEmpty()
