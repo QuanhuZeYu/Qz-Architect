@@ -404,7 +404,12 @@ public final class ServerBlueprintPlacementManager {
         private Stage failureStage;
         private ResultDetail failureDetail = ResultDetail.none();
         private long positionIndex;
-        private int originalIndex;
+        /**
+         * 回滚/校验游标。**必须是 long**：账本 `size()` 是 long，而作用域格数可以超过 int 域
+         * （巨构下 2^31 格并非天文数字）。用 int 会在超过 2^31 格时静默回绕成负数、
+         * 让回滚在半途“结束”——这是数据安全缺陷，不是性能问题。
+         */
+        private long originalIndex;
         private long changedBlocks;
         private boolean writesStarted;
         private boolean rollbackFailed;
@@ -820,7 +825,7 @@ public final class ServerBlueprintPlacementManager {
 
         private void rollback(int budget) throws IOException {
             int processed = 0;
-            while (originalIndex >= 0 && processed < budget) {
+            while (originalIndex >= 0L && processed < budget) {
                 RollbackLedger.Record original = originals.get(originalIndex--);
                 try {
                     if (!original.restoreBlock(world)) {
@@ -833,14 +838,14 @@ public final class ServerBlueprintPlacementManager {
                 processed++;
             }
             if (originalIndex < 0) {
-                originalIndex = Math.toIntExact(originals.size()) - 1;
+                originalIndex = originals.size() - 1;
                 stage = Stage.ROLLBACK_FINALIZE;
             }
         }
 
         private void finalizeRollback(int budget) throws IOException {
             int processed = 0;
-            while (originalIndex >= 0 && processed < budget) {
+            while (originalIndex >= 0L && processed < budget) {
                 RollbackLedger.Record original = originals.get(originalIndex--);
                 try {
                     if (!original.restoreData(world)) {
@@ -859,7 +864,7 @@ public final class ServerBlueprintPlacementManager {
         }
 
         private void verifyRollback(int budget) throws IOException {
-            int limit = (int) Math.min(originals.size(), (long) originalIndex + budget);
+            long limit = Math.min(originals.size(), originalIndex + budget);
             while (originalIndex < limit) {
                 RollbackLedger.Record original = originals.get(originalIndex++);
                 try {
@@ -879,7 +884,7 @@ public final class ServerBlueprintPlacementManager {
         }
 
         private void notifyChanges(int budget, boolean committed) throws IOException {
-            int limit = (int) Math.min(originals.size(), (long) originalIndex + budget);
+            long limit = Math.min(originals.size(), originalIndex + budget);
             while (originalIndex < limit) {
                 RollbackLedger.Record original = originals.get(originalIndex++);
                 try {
@@ -946,7 +951,7 @@ public final class ServerBlueprintPlacementManager {
                 complete(status);
                 return;
             }
-            originalIndex = Math.toIntExact(originals.size()) - 1;
+            originalIndex = originals.size() - 1;
             stage = Stage.ROLLBACK;
         }
 
@@ -1040,7 +1045,7 @@ public final class ServerBlueprintPlacementManager {
             }
             // 按索引遍历（而不是 for-each）：有界账本不提供迭代器——它只承诺"按下标顺序读"，
             // 因为整页可能在两次取值之间被溢出/回读，迭代器的语义在这里没有意义
-            for (int index = 0; index < originals.size(); index++) {
+            for (long index = 0; index < originals.size(); index++) {
                 RollbackLedger.Record original = originals.get(index);
                 try {
                     if (!original.matchesStable(world)) {
