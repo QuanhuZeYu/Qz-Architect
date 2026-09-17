@@ -1,5 +1,6 @@
 package club.heiqi.qz_architect.server;
 
+import java.io.File;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
@@ -25,6 +26,7 @@ import club.heiqi.qz_architect.integration.minecraft.PlacementModeAdapter;
 import club.heiqi.qz_architect.integration.minecraft.PlacementModeAdapter.InventoryVerdict;
 import club.heiqi.qz_architect.integration.minecraft.PlacementModeAdapterFactory;
 import club.heiqi.qz_architect.integration.minecraft.RequiredItemStack;
+import club.heiqi.qz_architect.integration.minecraft.RollbackNoticeStore;
 import club.heiqi.qz_architect.integration.minecraft.TransformedPlacementCursor;
 import club.heiqi.qz_architect.integration.minecraft.TransformedPlacementCursor.Slot;
 import club.heiqi.qz_architect.network.BlueprintPlacementNetwork;
@@ -40,6 +42,7 @@ import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.ResultDetail;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.Status;
 import cpw.mods.fml.common.FMLCommonHandler;
 import cpw.mods.fml.common.eventhandler.SubscribeEvent;
+import cpw.mods.fml.common.gameevent.PlayerEvent;
 import cpw.mods.fml.common.gameevent.TickEvent;
 import net.minecraft.block.Block;
 import net.minecraft.entity.player.EntityPlayerMP;
@@ -47,6 +50,7 @@ import net.minecraft.init.Blocks;
 import net.minecraft.nbt.NBTTagCompound;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.tileentity.TileEntity;
+import net.minecraft.util.ChatComponentTranslation;
 import net.minecraft.world.WorldServer;
 
 /** 持有唯一的仅房主放置事务，并在服务端线程上推进它。 */
@@ -234,12 +238,56 @@ public final class ServerBlueprintPlacementManager {
         }
     }
 
+    /**
+     * 停机：同步回滚在途作业，并把「发生过回滚」留痕到世界目录。
+     *
+     * <p>回滚本身只写日志，而发起作业的玩家此刻多半已经离线；留痕在玩家下次登录时按名字匹配告知
+     * （见 {@link #onPlayerLoggedIn(PlayerEvent.PlayerLoggedInEvent)}），否则玩家只会看到地形被改
+     * 回去过而不知道原因。</p>
+     */
     public void onServerStopping() {
-        if (activeJob == null) {
+        PlacementJob job = activeJob;
+        if (job == null) {
             return;
         }
-        activeJob.rollbackImmediatelyForServerStop();
+        File worldDirectory = job.worldDirectory();
+        RollbackNotice notice = job.rollbackImmediatelyForServerStop();
         activeJob = null;
+        if (notice != null) {
+            RollbackNoticeStore.append(worldDirectory, notice);
+        }
+    }
+
+    /**
+     * 登录：取走该玩家名下的停服回滚留痕并告知。
+     *
+     * <p>存的是世界目录下的独立 NBT（见 {@link RollbackNoticeStore}），与存档保存时机无关；
+     * 通知属尽力而为，失败只在日志留痕，不挡登录。</p>
+     */
+    @SubscribeEvent
+    public void onPlayerLoggedIn(PlayerEvent.PlayerLoggedInEvent event) {
+        if (!(event.player instanceof EntityPlayerMP)) {
+            return;
+        }
+        EntityPlayerMP player = (EntityPlayerMP) event.player;
+        WorldServer world = player.mcServer == null ? null : player.mcServer.worldServerForDimension(0);
+        if (world == null) {
+            return;
+        }
+        for (RollbackNotice notice : RollbackNoticeStore.drainFor(
+            world.getSaveHandler().getWorldDirectory(), player.getCommandSenderName())) {
+            player.addChatComponentMessage(new ChatComponentTranslation(
+                notice.isIncomplete()
+                    ? "qz_architect.placement.rollback.notice_incomplete"
+                    : "qz_architect.placement.rollback.notice",
+                Integer.valueOf(notice.getMinX()),
+                Integer.valueOf(notice.getMinY()),
+                Integer.valueOf(notice.getMinZ()),
+                Integer.valueOf(notice.getMaxX()),
+                Integer.valueOf(notice.getMaxY()),
+                Integer.valueOf(notice.getMaxZ()),
+                Long.valueOf(notice.getRestoredBlocks())));
+        }
     }
 
     private static Status scopeFailure(EntityPlayerMP player, int requestedDimension) {
@@ -882,10 +930,15 @@ public final class ServerBlueprintPlacementManager {
             return (int) ((long) bounds.minZ() + cursor.domainZ(index));
         }
 
-        private void rollbackImmediatelyForServerStop() {
+        /**
+         * 停机时的同步回滚。
+         *
+         * @return 需要留给玩家的回滚留痕；未写入过方块（无需回滚）时返回 {@code null}
+         */
+        private RollbackNotice rollbackImmediatelyForServerStop() {
             if (!writesStarted) {
                 stage = Stage.DONE;
-                return;
+                return null;
             }
             boolean failed = false;
             for (int index = originals.size() - 1; index >= 0; index--) {
@@ -928,8 +981,29 @@ public final class ServerBlueprintPlacementManager {
             if (failed) {
                 QzArchitect.LOG.error("Server-stop rollback for blueprint placement {} was incomplete",
                     Long.valueOf(request.getRequestId()));
+            } else {
+                QzArchitect.LOG.info("Server-stop rollback restored {} blocks for blueprint placement {}",
+                    Integer.valueOf(originals.size()), Long.valueOf(request.getRequestId()));
             }
             stage = Stage.DONE;
+            // 留痕带作用域 AABB（与事务 bounds 同义）与尝试还原的格数，incomplete 如实透出。
+            return new RollbackNotice(
+                player.getCommandSenderName(),
+                request.getDimension(),
+                bounds.minX(),
+                bounds.minY(),
+                bounds.minZ(),
+                bounds.maxX(),
+                bounds.maxY(),
+                bounds.maxZ(),
+                originals.size(),
+                failed,
+                System.currentTimeMillis());
+        }
+
+        /** @return 该作业所在世界的存档目录（回滚留痕落在其下的 qz_architect/） */
+        private File worldDirectory() {
+            return world.getSaveHandler().getWorldDirectory();
         }
 
         private boolean matches(

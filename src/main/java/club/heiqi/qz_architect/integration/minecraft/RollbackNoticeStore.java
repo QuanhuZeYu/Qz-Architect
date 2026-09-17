@@ -1,0 +1,195 @@
+package club.heiqi.qz_architect.integration.minecraft;
+
+import java.io.File;
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
+
+import club.heiqi.qz_architect.QzArchitect;
+import club.heiqi.qz_architect.server.RollbackNotice;
+import net.minecraft.nbt.CompressedStreamTools;
+import net.minecraft.nbt.NBTTagCompound;
+import net.minecraft.nbt.NBTTagList;
+
+/**
+ * 停服回滚留痕的世界存档级存储。
+ *
+ * <p><b>为什么是独立文件而不是 {@code WorldSavedData}</b>：停服回滚发生在 {@code FMLServerStoppingEvent}
+ * 里，此时世界数据多半已经保存过一轮，挂到 {@code MapStorage} 上的改动不保证再落盘；写进世界目录下的
+ * 独立 NBT 文件则与存档保存时机无关，写完即生效。</p>
+ *
+ * <p>路径：{@code <worldDirectory>/qz_architect/rollback-notices.nbt}。读取失败按「没有留痕」处理并记
+ * WARN——通知是尽力而为的补充信息，不能因为它的存储损坏而挡住玩家登录。</p>
+ */
+public final class RollbackNoticeStore {
+
+    private static final String DIRECTORY_NAME = "qz_architect";
+    private static final String FILE_NAME = "rollback-notices.nbt";
+    private static final String TAG_NOTICES = "notices";
+    private static final String TAG_PLAYER = "player";
+    private static final String TAG_DIMENSION = "dimension";
+    private static final String TAG_MIN_X = "minX";
+    private static final String TAG_MIN_Y = "minY";
+    private static final String TAG_MIN_Z = "minZ";
+    private static final String TAG_MAX_X = "maxX";
+    private static final String TAG_MAX_Y = "maxY";
+    private static final String TAG_MAX_Z = "maxZ";
+    private static final String TAG_RESTORED = "restored";
+    private static final String TAG_INCOMPLETE = "incomplete";
+    private static final String TAG_TIME = "time";
+
+    private RollbackNoticeStore() {}
+
+    /** @return 当前留痕（不可变）；无文件或读取失败时为空列表 */
+    public static List<RollbackNotice> read(File worldDirectory) {
+        Path file = fileOf(worldDirectory);
+        if (file == null || !Files.isRegularFile(file)) {
+            return Collections.emptyList();
+        }
+        try {
+            NBTTagCompound root = CompressedStreamTools.read(file.toFile());
+            return decode(root);
+        } catch (IOException | RuntimeException | LinkageError failure) {
+            QzArchitect.LOG.warn("Could not read blueprint rollback notices from " + file, failure);
+            return Collections.emptyList();
+        }
+    }
+
+    /**
+     * 追加一条留痕。
+     *
+     * @return 是否写盘成功
+     */
+    public static boolean append(File worldDirectory, RollbackNotice notice) {
+        List<RollbackNotice> notices = new ArrayList<RollbackNotice>(read(worldDirectory));
+        notices.add(notice);
+        return write(worldDirectory, notices);
+    }
+
+    /**
+     * 取走该玩家名下的全部留痕（并从存储中移除）。
+     *
+     * @return 该玩家的留痕；无则空列表
+     */
+    public static List<RollbackNotice> drainFor(File worldDirectory, String playerName) {
+        List<RollbackNotice> notices = new ArrayList<RollbackNotice>(read(worldDirectory));
+        if (notices.isEmpty()) {
+            return Collections.emptyList();
+        }
+        List<RollbackNotice> matched = new ArrayList<RollbackNotice>();
+        List<RollbackNotice> remaining = new ArrayList<RollbackNotice>(notices.size());
+        for (RollbackNotice notice : notices) {
+            if (notice.getPlayerName().equalsIgnoreCase(playerName)) {
+                matched.add(notice);
+            } else {
+                remaining.add(notice);
+            }
+        }
+        if (matched.isEmpty()) {
+            return Collections.emptyList();
+        }
+        // 先摘除再告知：告知重复一次不致命，但「已经看过却每次登录都再报一次」会变成噪音。
+        if (remaining.isEmpty()) {
+            delete(worldDirectory);
+        } else {
+            write(worldDirectory, remaining);
+        }
+        return Collections.unmodifiableList(matched);
+    }
+
+    /** @return 是否写盘成功 */
+    public static boolean write(File worldDirectory, List<RollbackNotice> notices) {
+        Path file = fileOf(worldDirectory);
+        if (file == null) {
+            return false;
+        }
+        try {
+            Path directory = file.getParent();
+            Files.createDirectories(directory);
+            NBTTagCompound root = new NBTTagCompound();
+            NBTTagList list = new NBTTagList();
+            for (RollbackNotice notice : notices) {
+                list.appendTag(encode(notice));
+            }
+            root.setTag(TAG_NOTICES, list);
+            // 原子替换：先写同目录临时文件再 move，避免停机途中留下半截 NBT。
+            Path temporary = directory.resolve(FILE_NAME + ".tmp");
+            CompressedStreamTools.write(root, temporary.toFile());
+            try {
+                Files.move(temporary, file, StandardCopyOption.ATOMIC_MOVE);
+            } catch (IOException atomicFailure) {
+                Files.move(temporary, file, StandardCopyOption.REPLACE_EXISTING);
+            }
+            return true;
+        } catch (IOException | RuntimeException | LinkageError failure) {
+            QzArchitect.LOG.warn("Could not write blueprint rollback notices to " + file, failure);
+            return false;
+        }
+    }
+
+    private static void delete(File worldDirectory) {
+        Path file = fileOf(worldDirectory);
+        if (file == null) {
+            return;
+        }
+        try {
+            Files.deleteIfExists(file);
+        } catch (IOException failure) {
+            QzArchitect.LOG.warn("Could not delete blueprint rollback notices at " + file, failure);
+        }
+    }
+
+    private static Path fileOf(File worldDirectory) {
+        if (worldDirectory == null) {
+            return null;
+        }
+        return worldDirectory.toPath().resolve(DIRECTORY_NAME).resolve(FILE_NAME);
+    }
+
+    private static NBTTagCompound encode(RollbackNotice notice) {
+        NBTTagCompound tag = new NBTTagCompound();
+        tag.setString(TAG_PLAYER, notice.getPlayerName());
+        tag.setInteger(TAG_DIMENSION, notice.getDimensionId());
+        tag.setInteger(TAG_MIN_X, notice.getMinX());
+        tag.setInteger(TAG_MIN_Y, notice.getMinY());
+        tag.setInteger(TAG_MIN_Z, notice.getMinZ());
+        tag.setInteger(TAG_MAX_X, notice.getMaxX());
+        tag.setInteger(TAG_MAX_Y, notice.getMaxY());
+        tag.setInteger(TAG_MAX_Z, notice.getMaxZ());
+        tag.setLong(TAG_RESTORED, notice.getRestoredBlocks());
+        tag.setBoolean(TAG_INCOMPLETE, notice.isIncomplete());
+        tag.setLong(TAG_TIME, notice.getTimestampMillis());
+        return tag;
+    }
+
+    private static List<RollbackNotice> decode(NBTTagCompound root) {
+        if (root == null || !root.hasKey(TAG_NOTICES)) {
+            return Collections.emptyList();
+        }
+        NBTTagList list = root.getTagList(TAG_NOTICES, 10);
+        List<RollbackNotice> notices = new ArrayList<RollbackNotice>(list.tagCount());
+        for (int index = 0; index < list.tagCount(); index++) {
+            NBTTagCompound tag = list.getCompoundTagAt(index);
+            if (!tag.hasKey(TAG_PLAYER)) {
+                continue;
+            }
+            notices.add(new RollbackNotice(
+                tag.getString(TAG_PLAYER),
+                tag.getInteger(TAG_DIMENSION),
+                tag.getInteger(TAG_MIN_X),
+                tag.getInteger(TAG_MIN_Y),
+                tag.getInteger(TAG_MIN_Z),
+                tag.getInteger(TAG_MAX_X),
+                tag.getInteger(TAG_MAX_Y),
+                tag.getInteger(TAG_MAX_Z),
+                tag.getLong(TAG_RESTORED),
+                tag.getBoolean(TAG_INCOMPLETE),
+                tag.getLong(TAG_TIME)));
+        }
+        return Collections.unmodifiableList(notices);
+    }
+}
