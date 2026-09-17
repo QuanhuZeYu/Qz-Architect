@@ -126,7 +126,14 @@ public final class ServerPlacementConfig {
             .build();
     }
 
-    /** qzbp 字节总量是否超过服务器硬上限（对应 BLUEPRINT_TOO_LARGE）。 */
+    /**
+     * qzbp 字节总量是否超过服务器硬上限。
+     *
+     * <p><b>本判据当前没有 main 调用者</b>：受理期的真闸在 {@code ServerBlueprintLimitRegistry} 与
+     * {@code ServerBlueprintPlacementManager:124} 的尺寸预检（回 {@code BLUEPRINT_TOO_LARGE(5)}）。
+     * 保留它是为了让"读当下运行态值"这件事有一个可断言的入口（{@code ServerPlacementConfigTest} 压的
+     * 就是它与运行态一致），因此<b>不要</b>据此认为它是防线。</p>
+     */
     public static boolean exceedsMaxQzbpBytes(int qzbpLength) {
         return qzbpLength > maxQzbpBytes;
     }

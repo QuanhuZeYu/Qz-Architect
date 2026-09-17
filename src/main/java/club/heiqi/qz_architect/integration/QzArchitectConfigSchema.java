@@ -59,9 +59,19 @@ public final class QzArchitectConfigSchema {
     public static final String MAX_TOTAL_PROPERTIES = "maxTotalProperties";
     /** 离散朝向步数上限键。 */
     public static final String MAX_DISCRETE_YAW_STEPS = "maxDiscreteYawSteps";
-    /** 单个 TileEntity 压缩载荷字节上限键。 */
+    /**
+     * 单个 TileEntity 载荷的存储字节上限键（wire 上限）。
+     *
+     * <p>与 {@link #MAX_DECOMPRESSED_TILE_ENTITY_PAYLOAD_BYTES} 作用在<b>同一份字节</b>上：当前 QZBP wire
+     * 里的 TE payload 是<b>未压缩</b> NBT，因此两个键不是"压缩前 / 解压后"的关系；写出侧取两者较小者。</p>
+     */
     public static final String MAX_TILE_ENTITY_PAYLOAD_BYTES = "maxTileEntityPayloadBytes";
-    /** 单个 TileEntity 解压后载荷字节上限键。 */
+    /**
+     * 单个 TileEntity 载荷的解码字节上限键。
+     *
+     * <p>键名里的 "decompressed" 是 wire 引入压缩前的历史命名；当前 payload 未压缩，它与
+     * {@link #MAX_TILE_ENTITY_PAYLOAD_BYTES} 作用在同一份字节上。</p>
+     */
     public static final String MAX_DECOMPRESSED_TILE_ENTITY_PAYLOAD_BYTES = "maxDecompressedTileEntityPayloadBytes";
 
     /** 全部键共用的取值下限：限额是计数，必须为正。 */
@@ -188,14 +198,16 @@ public final class QzArchitectConfigSchema {
                 .integer(MAX_TILE_ENTITY_PAYLOAD_BYTES)
                     .defaultValue(Long.valueOf(BlueprintDecodePolicy.STRICT_MAX_TILE_ENTITY_PAYLOAD_BYTES))
                     .label(MAX_TILE_ENTITY_PAYLOAD_BYTES)
-                    .helper("单个 TileEntity NBT 压缩载荷字节上限，默认 1048576（1MiB）；"
+                    .helper("单个 TileEntity 载荷的存储字节上限（未压缩 NBT），默认 1048576（1MiB）；"
+                            + "与 maxDecompressedTileEntityPayloadBytes 作用在同一份字节上，两者取较小者生效；"
                             + "取值受 int 域限制，超 2147483647 会被拒绝")
                     .build()
                 .integer(MAX_DECOMPRESSED_TILE_ENTITY_PAYLOAD_BYTES)
                     .defaultValue(Long.valueOf(
                             BlueprintDecodePolicy.STRICT_MAX_DECOMPRESSED_TILE_ENTITY_PAYLOAD_BYTES))
                     .label(MAX_DECOMPRESSED_TILE_ENTITY_PAYLOAD_BYTES)
-                    .helper("单个 TileEntity NBT 解压后字节上限，默认 4194304（4MiB）；"
+                    .helper("单个 TileEntity 载荷的解码字节上限（当前 payload 未压缩，故与存储字节同量），"
+                            + "默认 4194304（4MiB）；与 maxTileEntityPayloadBytes 取较小者生效；"
                             + "取值受 int 域限制，超 2147483647 会被拒绝")
                     .build()
             .endSection()

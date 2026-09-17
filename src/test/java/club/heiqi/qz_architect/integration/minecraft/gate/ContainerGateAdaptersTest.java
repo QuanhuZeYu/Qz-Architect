@@ -1,11 +1,14 @@
 package club.heiqi.qz_architect.integration.minecraft.gate;
 
+import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
+import org.junit.AfterClass;
+import org.junit.BeforeClass;
 import org.junit.FixMethodOrder;
 import org.junit.Test;
 import org.junit.runners.MethodSorters;
@@ -36,11 +39,16 @@ import net.minecraft.nbt.NBTTagCompound;
  *
  * <p>进程级单例且冻结不可重开，故用 {@link FixMethodOrder} 把冻结用例压到最后。</p>
  *
- * <p><b>隐含前提（如实登记）</b>：本类<b>假定</b>自己之前没有别的类往门控注册表里注册"对任何输入都
- * 说是容器"的贡献者、也没有冻结它——那样 {@code b}（PLAIN 不是容器）、{@code e}/{@code g}
- * （metadata+1 不受门控）与整类都会失败（独立审查的污染/顺序探针复现过）。当前 46 个测试类里没有
- * 这样的消费者，八种执行顺序实测均绿；要根治需给测试任务加 {@code forkEvery} 或把 fixture 改成
- * "登记前后取增量"的形态，本轮不做，先把前提写在这里。</p>
+ * <p><b>入站前提</b>：本类<b>假定</b>自己之前没有别的类往门控注册表里注册"对任何输入都说是容器"的贡献者、
+ * 也没有冻结它——那样 {@code b}（PLAIN 不是容器）、{@code e}/{@code g}（metadata+1 不受门控）与整类都会
+ * 失败。当前 46 个测试类里没有这样的消费者，十五种执行顺序实测均绿。</p>
+ *
+ * <p><b>出站后果（本类必须自己收尾）</b>：{@code y} 注册的正是"对任何输入都说是容器"的贡献者、
+ * {@code z} 会冻结注册表，两者都是<b>进程级、不可逆</b>的。少了收尾，同一 JVM 里此后的门控判定会认为
+ * 任何方块都是容器、模式适配器一律不恢复 TE、注册表也不可再注册——独立审查的探针实测过：消费者单独跑
+ * 2/2 绿，紧跟本类之后 2/2 失败。因此 {@code @AfterClass} 经 {@link GateStateTestBridge} 把注册表清空、
+ * 冻结标志复位（{@code test} 任务无 {@code forkEvery}，全部用例共用一个 JVM）。这是<b>夹具清场</b>，
+ * 不改生产可见性：注册窗口只能关一次是刻意语义，回滚只存在于测试源。</p>
  */
 @FixMethodOrder(MethodSorters.NAME_ASCENDING)
 public class ContainerGateAdaptersTest {
@@ -52,6 +60,41 @@ public class ContainerGateAdaptersTest {
     private static final Block MODDED_MACHINE = new Block(Material.iron) {};
     /** 该机器方块<b>只有这一个 metadata</b> 带物品栏（模组里很常见）。 */
     private static final int MACHINE_CONTAINER_METADATA = 3;
+
+    /** 进门时的进程级门控状态（{@code @BeforeClass} 取，{@code @AfterClass} 原样还回）。 */
+    private static GateStateTestBridge.Snapshot entryState;
+
+    /**
+     * 进门取快照：本类会往进程级注册表里加"对任何输入都说是容器"的贡献者并冻结它，出门必须还回去。
+     *
+     * <p>放在 {@code @BeforeClass} / {@code @AfterClass} 而不是每个方法前后：{@code b}→{@code c}→
+     * {@code e}→{@code g} 之间<b>依赖</b>先前注册的贡献者仍在（并集语义的用例链），逐方法回滚会把它们
+     * 全部打散。</p>
+     */
+    @BeforeClass
+    public static void captureProcessWideGateState() {
+        entryState = GateStateTestBridge.snapshot();
+        assertTrue("前提：进门时门控注册表未被冻结（本类的注册用例依赖这一点）",
+            !entryState.frozen());
+    }
+
+    /**
+     * 出门还原：见类注释「出站后果」——{@code y} 注册的"对任何输入都说是容器"贡献者与 {@code z} 的冻结
+     * 都会污染同一 JVM 里此后的用例（独立审查的探针实测：消费者单独跑 2/2 绿，紧跟本类之后 2/2 失败）。
+     *
+     * <p>还原的是<b>进门时的快照</b>，不是"空注册表 + 未冻结"：本类只还回自己借走的那一份，不会替别的类
+     * 顺手解冻或清空（当前没有别的类碰门控，但那是执行顺序的巧合，不是契约）。</p>
+     */
+    @AfterClass
+    public static void restoreProcessWideGateState() {
+        GateStateTestBridge.restore(entryState);
+        assertEquals("收尾后贡献者数量必须与进门时一致",
+            entryState.contributorCount(), GateStateTestBridge.contributors().size());
+        assertEquals("收尾后冻结标志必须与进门时一致",
+            entryState.frozen(), ContainerGateAdapters.isFrozen());
+        assertFalse("收尾后不得再有对所有输入都说是容器的贡献者（PLAIN 应回到「不是容器」）",
+            ContainerGateAdapters.isContainer(PLAIN, 0));
+    }
 
     @Test
     public void aNullBlockIsNeverAContainer() {

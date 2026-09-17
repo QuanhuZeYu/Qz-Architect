@@ -41,9 +41,12 @@ import net.minecraft.nbt.NBTTagCompound;
  * 判定走扩展点（{@code ContainerGateAdapters.isContainer(block, metadata)}，含第三方模组容器），
  * <b>不是</b>原版清单类 {@link VanillaContainerBlocks}——直接问清单会绕过插件注册的容器。
  *
- * <p>整张映射表（草方块→泥土、台阶/原木/门/床/红石重映射、容器 NBT 剥离、隐藏 ItemBlock 计费……）
- * 依赖已初始化的原版方块与物品注册表，当前无自动化证据（纯 JUnit JVM 无法初始化注册表）；
- * 改动后需实机或带注册表的构建验证。纯 JVM 只覆盖“无物品形态即免费”这一条不依赖注册表的分支。
+ * <p>整张映射表（草方块→泥土、台阶/原木/门/床/红石重映射、隐藏 ItemBlock 计费……）依赖已初始化
+ * 的原版方块与物品注册表，当前无自动化证据（纯 JUnit JVM 无法初始化注册表）；改动后需实机或带注册表的
+ * 构建验证。纯 JVM 可覆盖的除“无物品形态即免费”之外，还有<b>其后半段</b>——门控剥离与需求堆组装：
+ * {@link #PlacementItemCostResolver(ItemLookup)} 这个包内注入口让“方块 → 物品形态”由调用方给定，
+ * 于是整条 {@link #resolve} 在无注册表时也能跑通（独立审查的变异实测：把调用点的 metadata 写死、
+ * 或整段绕开判据，全量用例曾全绿）。
  */
 public final class PlacementItemCostResolver {
 
@@ -249,8 +252,9 @@ public final class PlacementItemCostResolver {
     /**
      * 计价用的 TE NBT：受容器门控的格<b>不带</b> NBT，其余按原样解码。
      *
-     * <p>包内可见以便同包用例直接压这条判据（走 {@code resolve} 全路径需要已初始化的物品注册表，
-     * 纯 JVM 到不了这里——独立审查的变异实测：把本行改回直接问原版清单类，全量用例曾全绿）。</p>
+     * <p>包内可见以便同包用例直接压这条判据，另一条路径是经 {@link PlacementItemCostResolver(ItemLookup)}
+     * 注入物品形态后跑<b>完整</b> {@code resolve}（两条都属纯 JVM 可达，不需要已初始化的物品注册表）。
+     * 独立审查的变异实测：把本行改回直接问原版清单类、或在调用点把 metadata 写死，全量用例曾全绿。</p>
      *
      * @param block    目标方块
      * @param metadata 目标 metadata（门控判定要它，见 {@code ContainerGateAdapter}）

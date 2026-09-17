@@ -26,6 +26,11 @@ import net.minecraft.world.World;
  * 裁定：配置真源在运行内存，改完立即生效）。构造器仍接受显式值，用于需要「一次调用内一致」或测试固定的
  * 场景；显式值只作用于<b>本次构造的那一个实例</b>，不改变运行态。</p>
  *
+ * <p><b>但写出预算不因此只由实例说了算</b>：{@link #storageByteBudget} 里的 wire / 存储上限是<b>本端
+ * 运行态</b>的值——写出的字节必须能被本端 QZBP 读回，这条约束与"实例想把上限钉成多少"无关。因此固定
+ * 限额实例的写出预算是 {@code min(运行态 wire 上限, 实例/运行态解压上限)}（独立审查实测：运行态 wire
+ * 改成 300 后，固定 {@code (16, 4096)} 的实例对 2045 字节载荷同样拒收）。</p>
+ *
  * <p><b>模组知识走 {@link TileEntityCodecs} 扩展点，不变量留在本类</b>（用户裁定②）：某个实体 id
  * 的字段级处理（版本迁移、净化不该复制的字段、补 {@code writeToNBT} 漏掉的信息）只有模组自己知道，
  * 因此交给按实体 id 索引的插件；而<b>字节封装、限额（字节 + 嵌套深度）、尾随字节与实体 id 校验一律
@@ -63,10 +68,17 @@ public final class MinecraftTileEntityDataAdapter {
     }
 
     /**
-     * 固定限额的适配器：本次实例的所有调用都用给定值。
+     * 固定限额的适配器：<b>解码方向</b>（深度与字节）的所有调用都用给定值，不随运行态改值而变。
+     *
+     * <p><b>写出方向的字节预算例外，且必须例外</b>：{@link #storageByteBudget} 还要与<b>本端运行态的
+     * wire / 存储上限</b>取较小者——写出的字节由本端 QZBP 读回，运行态 wire 上限是读回侧的硬约束，
+     * 实例把它"钉高"只会产出本端读不回的档案。因此 {@code maxDecompressedBytes} 是写出预算的<b>上界</b>，
+     * 实际预算是它与运行态 wire 上限的较小者（独立审查实测：运行态 wire=300 时，固定 {@code (16, 4096)}
+     * 的实例拒收 2045 字节载荷）。</p>
      *
      * @param maxNbtDepth          NBT 嵌套深度上限（≥1）
-     * @param maxDecompressedBytes 单条 TE payload 的字节上限（≥1）
+     * @param maxDecompressedBytes 解码方向的单条 TE payload 字节上限（≥1）；写出方向取它与运行态
+     *                             wire 上限的较小者
      * @throws IllegalArgumentException 任一参数小于 1
      */
     public MinecraftTileEntityDataAdapter(int maxNbtDepth, int maxDecompressedBytes) {
@@ -100,9 +112,10 @@ public final class MinecraftTileEntityDataAdapter {
      * 是一份注定放不下的档案，而错误在采集时本可立刻报出（与受理期尺寸预检同一取向：不产出注定
      * 被拒的废件）。包内可见以便同包用例直接压这条不变量。</p>
      *
-     * <p><b>用 {@link #effectiveLimits()} 而不是直接读运行态</b>：固定限额实例（测试与嵌入方）
-     * 的构造契约是"本次实例的所有调用都用给定值"，采集方向此前直接读运行态，与那条契约相反
-     * （独立审查实测：固定 1 MiB 的实例报的是运行态 4 MiB）。</p>
+     * <p><b>字节预算用 {@link #effectiveLimits()} 加 {@link #storageByteBudget}</b>：深度与解压上限取
+     * 本实例生效值（固定实例即构造期给定值，此前采集侧直接读运行态、与契约相反，独立审查实测过：
+     * 固定 1 MiB 的实例报的是运行态 4 MiB）；wire / 存储上限只能取运行态——它是读回侧的实际约束，
+     * 见构造器 javadoc。</p>
      *
      * <p><b>已知代价（如实登记）</b>：本端限额可能<b>低于</b>目标端的限额（各自运行态配置），因此
      * 一次"本端拒、对端本可接受"的采集会被拦下。取舍是"宁可早报错，也不产出本端读不回的文件"；
@@ -111,22 +124,24 @@ public final class MinecraftTileEntityDataAdapter {
     TileEntityData encodeForStorage(NBTTagCompound nbt) throws IOException {
         byte[] payload = encode(nbt);
         int[] limits = effectiveLimits();
-        requireWithinBudget(payload, limits[0], storageByteBudget(limits[1]));
+        requireWithinStorageBudget(payload, limits[0], storageByteBudget(limits[1]));
         return new TileEntityData(payload);
     }
 
     /**
-     * 写出侧的字节预算：<b>wire / 存储上限与解压上限取较小者</b>。
+     * 写出侧的字节预算：<b>运行态 wire / 存储上限与解码字节上限取较小者</b>。
      *
      * <p>当前 QZBP wire 的 TE payload <b>未压缩</b>，同一份字节因此同时受两个键约束：读回时的
      * wire 上限 {@code maxTileEntityPayloadBytes}（默认 1 MiB，由 {@code QzbpBinaryCodec} 判）
      * 与解码时的解压上限 {@code maxDecompressedTileEntityPayloadBytes}（默认 4 MiB，由本类判）。
      * 只按后者判会让 (1 MiB, 4 MiB] 区间的 payload「<b>采得下、读不回</b>」——独立审查用探针实测
      * 1,052,710 字节正是这种情形（采集与 {@code validate} 都放行，落盘后读回被拒）。</p>
+     *
+     * <p><b>两个取值的来源刻意不同</b>：{@code decodeByteLimit} 由调用方给（固定限额实例给构造期值），
+     * wire 上限<b>只能</b>读运行态——它是本端读回侧的硬约束，实例给不了更高保证。</p>
      */
     static int storageByteBudget(int decodeByteLimit) {
-        return Math.min(club.heiqi.qz_architect.integration.ServerPlacementConfig
-            .getMaxTileEntityPayloadBytes(), decodeByteLimit);
+        return Math.min(ServerPlacementConfig.getMaxTileEntityPayloadBytes(), decodeByteLimit);
     }
 
     /**
@@ -237,7 +252,7 @@ public final class MinecraftTileEntityDataAdapter {
         // 见方法注释）或字段长度变化都能造出本端读不回的结果（独立审查实测：注入 5 MB 后直接落成
         // payload，超限却无人拦）。
         byte[] payload = encode(nbt);
-        requireWithinBudget(payload, limits[0], storageByteBudget(limits[1]));
+        requireWithinStorageBudget(payload, limits[0], storageByteBudget(limits[1]));
         return new TileEntityData(payload);
     }
 
@@ -293,7 +308,7 @@ public final class MinecraftTileEntityDataAdapter {
     private static NBTTagCompound decodeWithin(TileEntityData data, int maxNbtDepth, int maxDecompressedBytes)
         throws IOException {
         byte[] payload = data.getPayload();
-        requireWithinBudget(payload, maxNbtDepth, maxDecompressedBytes);
+        requireWithinDecodeLimit(payload, maxNbtDepth, maxDecompressedBytes);
         DataInputStream input = new DataInputStream(new ByteArrayInputStream(payload));
         NBTTagCompound nbt = CompressedStreamTools.read(input);
         if (input.read() != -1) {
@@ -375,18 +390,36 @@ public final class MinecraftTileEntityDataAdapter {
     }
 
     /**
-     * 一份 payload 是否在给定预算内：先字节上限、再嵌套深度。<b>读入与采集共用同一条判据</b>
-     *（两个方向口径必须一致，否则会出现"采得下、读不回"或反过来的自相矛盾）。
+     * 读入侧的字节判据：只按解码上限（{@code maxDecompressedTileEntityPayloadBytes}）判。
+     *
+     * <p>wire / 存储上限由 {@code QzbpBinaryCodec} 在读回时判，这里不必也不该重复——报错要点名到底是谁
+     * 挡下的，否则运维会去调错键。</p>
      */
-    static void requireWithinBudget(byte[] payload, int maxNbtDepth, int maxDecompressedBytes)
+    static void requireWithinDecodeLimit(byte[] payload, int maxNbtDepth, int maxDecompressedBytes)
         throws MalformedBlueprintException {
         if (payload.length > maxDecompressedBytes) {
-            // 读入侧只判解压上限（wire 上限由 QzbpBinaryCodec 在读回时判）；写出侧传进来的是两者较小者，
-            // 因此这条消息对两个方向都成立：它就是本次判定的字节预算
+            throw new MalformedBlueprintException(
+                "TileEntity NBT payload is " + payload.length + " bytes and exceeds the decode limit of "
+                    + maxDecompressedBytes + " (maxDecompressedTileEntityPayloadBytes)"
+                    + "; raise the limit or shrink the blueprint");
+        }
+        NbtDepthScanner.requireDepth(payload, maxNbtDepth);
+    }
+
+    /**
+     * 写出侧的字节判据：按 {@link #storageByteBudget} 得到的预算判，报错点名这个预算的构成。
+     *
+     * <p><b>为什么与读入侧分成两条</b>：两个方向的字节预算不是同一个数——读入只受解码上限约束，写出还要
+     * 受<b>运行态</b> wire / 存储上限约束。此前两处共用一条判据、消息里恒写"两个键取较小者"，读入侧报出的
+     * "较小者"其实是它没读过的那个键（独立审查实测：wire=1048576 时，读入侧消息说 4194304 是两个键的
+     * 较小者）。分成两条后口径与实现一致：<b>写出取较小者、读入只按解压上限</b>，消息各自点名。</p>
+     */
+    static void requireWithinStorageBudget(byte[] payload, int maxNbtDepth, int budget)
+        throws MalformedBlueprintException {
+        if (payload.length > budget) {
             throw new MalformedBlueprintException(
                 "TileEntity NBT payload is " + payload.length + " bytes and exceeds the payload byte limit of "
-                    + maxDecompressedBytes
-                    + " (maxTileEntityPayloadBytes / maxDecompressedTileEntityPayloadBytes, whichever is smaller)"
+                    + budget + " (min of maxTileEntityPayloadBytes and maxDecompressedTileEntityPayloadBytes)"
                     + "; raise the limit or shrink the blueprint");
         }
         NbtDepthScanner.requireDepth(payload, maxNbtDepth);
