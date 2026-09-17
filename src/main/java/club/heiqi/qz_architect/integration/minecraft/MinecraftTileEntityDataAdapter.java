@@ -34,7 +34,10 @@ import net.minecraft.world.World;
  *   <li>无参实例：{@code min(1 MiB, 4 MiB)} = 1 MiB，被 {@code maxTileEntityPayloadBytes} 绑住；</li>
  *   <li>固定 {@code (16, 2048)}：{@code min(1 MiB, 2048)} = 2048，被<b>构造器给的那个值</b>绑住
  *       （它不是配置键，所以报错不能说"两键的较小者"）；</li>
- *   <li>固定 {@code (16, 8 MiB)}：{@code min(1 MiB, 8 MiB)} = 1 MiB，仍被运行态 wire 键绑住。</li>
+ *   <li>固定 {@code (16, 8 MiB)}：{@code min(1 MiB, 8 MiB)} = 1 MiB，仍被运行态 wire 键绑住；</li>
+ *   <li><b>无参实例 + 运行态把解码键调到比 wire 键更小</b>：被运行态<b>解码键</b>绑住——无参实例根本没有
+ *       构造期限额，报错不得说成"本实例的固定解码上限"（来源由 {@link EffectiveLimits} 显式带出，
+ *       不从限额值反推；独立审查实测过这条误判）。</li>
  * </ul>
  *
  * <p><b>模组知识走 {@link TileEntityCodecs} 扩展点，不变量留在本类</b>（用户裁定②）：某个实体 id
@@ -130,10 +133,10 @@ public final class MinecraftTileEntityDataAdapter {
      */
     TileEntityData encodeForStorage(NBTTagCompound nbt) throws IOException {
         byte[] payload = encode(nbt);
-        int[] limits = effectiveLimits();
-        String[] binding = new String[1];
-        int budget = storageByteBudget(limits, binding);
-        requireWithinStorageBudget(payload, limits[0], budget, binding[0]);
+        EffectiveLimits limits = effectiveLimits();
+        String binding = bindingLimit(limits);
+        int budget = storageByteBudget(limits);
+        requireWithinStorageBudget(payload, limits.depth, budget, binding);
         return new TileEntityData(payload);
     }
 
@@ -149,25 +152,45 @@ public final class MinecraftTileEntityDataAdapter {
      * <p><b>两个取值的来源刻意不同</b>：{@code limits[1]} 由调用方给（固定限额实例给构造期值），
      * wire 上限<b>只能</b>读运行态——它是本端读回侧的硬约束，实例给不了更高保证。</p>
      *
-     * <p><b>为什么要把"被谁绑住"也报出来</b>：固定限额实例的解码上限来自构造器，<b>不是任何一个配置键
-     * 的值</b>，因此"上限 = 两键取较小者"这句话对固定实例并不成立（独立审查实测：实例上限 2048、运行态
-     * 两键 1048576/4194304 ⇒ 被绑住的是构造器给的值，而消息曾写成"两键的 min 2048"）。报错必须点名真正
-     * 生效的来源，否则运维会去调一个与本次判定无关的键。</p>
+     * <p><b>为什么要把"被谁绑住"也报出来</b>：预算可能是运行态 wire 键、运行态解码键，也可能是固定实例
+     * 构造器给的值——三者中只有前两者是运维能调的键。曾经两次写错这条文案：先是恒写"两键的 min"（对固定
+     * 实例是假话），改成按 {@code limits[0] > 0} 反推来源后又把<b>无参实例 / 静态变换路径</b>误判成固定实例
+     * （运行态深度恒为正，那个判据分不开两者；独立审查实测：运行态 wire=8 MiB / decode=1 MiB 时，无参实例
+     * 的报错指向"本实例的固定解码上限"这个不存在的旋钮）。因此来源现在由 {@link EffectiveLimits} 显式带出，
+     * 见 {@link #bindingLimit(EffectiveLimits)}。</p>
      *
-     * @param limits       {@link #effectiveLimits()} 的返回值：{@code [maxNbtDepth, decodeByteLimit]}
-     * @param bindingLimit 长度 1 的出参：写入起约束作用的那个上限的<b>来源描述</b>；可为 null（不写出参）
+     * @param limits 本次调用生效的限额（含来源，见 {@link EffectiveLimits}）
      * @return 本次写出允许的最大字节数
      */
-    static int storageByteBudget(int[] limits, String[] bindingLimit) {
-        int decodeByteLimit = limits[1];
+    static int storageByteBudget(EffectiveLimits limits) {
+        return Math.min(ServerPlacementConfig.getMaxTileEntityPayloadBytes(), limits.bytes);
+    }
+
+    /**
+     * 写出预算<b>被谁绑住</b>的来源描述，直接进报错文案。
+     *
+     * <p>三个来源如实区分（此处是唯一判定点，文案不可能与判据脱节）：</p>
+     * <ul>
+     *   <li>运行态 wire 键更小 ⇒ {@code maxTileEntityPayloadBytes}；</li>
+     *   <li>运行态解码键更小（<b>无参实例与静态变换路径都会落到这里</b>）⇒
+     *       {@code maxDecompressedTileEntityPayloadBytes}——它同样是配置键，不是"实例固定值"；</li>
+     *   <li>固定限额实例的解码上限更小 ⇒ 点名<b>构造器</b>（它不是任何配置键，运维没有这个旋钮）。</li>
+     * </ul>
+     *
+     * <p>两键相等时点名两侧（照任一侧调大都不会立刻改变预算，必须说清这一点）。</p>
+     */
+    static String bindingLimit(EffectiveLimits limits) {
         int wireLimit = ServerPlacementConfig.getMaxTileEntityPayloadBytes();
-        if (limits[0] > 0 && bindingLimit != null) {
-            // 固定限额实例：解码上限由构造器给定，它不是任何配置键；被绑住时如实点名构造器
-            bindingLimit[0] = decodeByteLimit < wireLimit
-                ? "the adapter's fixed decode limit (" + decodeByteLimit + " bytes per instance)"
-                : "maxTileEntityPayloadBytes (" + wireLimit + ")";
+        if (limits.bytes < wireLimit) {
+            return limits.fixedInstance
+                ? "the adapter's fixed decode limit (" + limits.bytes + " bytes per instance)"
+                : "maxDecompressedTileEntityPayloadBytes (" + limits.bytes + ")";
         }
-        return Math.min(wireLimit, decodeByteLimit);
+        if (limits.bytes == wireLimit) {
+            return "maxTileEntityPayloadBytes and maxDecompressedTileEntityPayloadBytes (both " + wireLimit
+                + "; raising either one alone does not raise the budget)";
+        }
+        return "maxTileEntityPayloadBytes (" + wireLimit + ")";
     }
 
     /**
@@ -278,9 +301,10 @@ public final class MinecraftTileEntityDataAdapter {
         // 见方法注释）或字段长度变化都能造出本端读不回的结果（独立审查实测：注入 5 MB 后直接落成
         // payload，超限却无人拦）。
         byte[] payload = encode(nbt);
-        String[] binding = new String[1];
-        int budget = storageByteBudget(limits, binding);
-        requireWithinStorageBudget(payload, limits[0], budget, binding[0]);
+        // 本方法是静态入口，取到的一定是运行态值：来源显式为"非固定实例"
+        EffectiveLimits effective = new EffectiveLimits(limits[0], limits[1], false);
+        requireWithinStorageBudget(payload, effective.depth, storageByteBudget(effective),
+            bindingLimit(effective));
         return new TileEntityData(payload);
     }
 
@@ -301,16 +325,42 @@ public final class MinecraftTileEntityDataAdapter {
      *
      * @return 长度为 2 的数组：{@code [maxNbtDepth, maxDecompressedBytes]}
      */
-    private int[] effectiveLimits() {
+    private EffectiveLimits effectiveLimits() {
         if (fixedMaxNbtDepth > 0 && fixedMaxDecompressedBytes > 0) {
-            return new int[] { fixedMaxNbtDepth, fixedMaxDecompressedBytes };
+            return new EffectiveLimits(fixedMaxNbtDepth, fixedMaxDecompressedBytes, true);
         }
-        return DecodeLimits.current();
+        return new EffectiveLimits(DecodeLimits.current(), false);
     }
 
     private NBTTagCompound decode(TileEntityData data) throws IOException {
-        int[] limits = effectiveLimits();
-        return decodeWithin(data, limits[0], limits[1]);
+        EffectiveLimits limits = effectiveLimits();
+        return decodeWithin(data, limits.depth, limits.bytes);
+    }
+
+    /**
+     * 本次调用生效的限额<b>以及它的来源</b>。
+     *
+     * <p><b>为什么来源必须显式带出来</b>：报错要点名"被哪个上限绑住"，而"是不是构造期固定"这件事
+     * <b>不能</b>从限额值反推——运行态路径下深度同样恒为正（默认 16、schema 下限 1），因此曾出现
+     * 「无参实例（=生产路径）在运行态解码上限更小时，报错称那是"本实例的固定解码上限"」这种指向不存在的
+     * 旋钮的文案（独立审查用探针把运行态调成 wire=8 MiB / decode=1 MiB 复现）。这里把来源作为字段带出来，
+     * 判据与文案共用同一个事实。</p>
+     */
+    private static final class EffectiveLimits {
+
+        private final int depth;
+        private final int bytes;
+        private final boolean fixedInstance;
+
+        private EffectiveLimits(int depth, int bytes, boolean fixedInstance) {
+            this.depth = depth;
+            this.bytes = bytes;
+            this.fixedInstance = fixedInstance;
+        }
+
+        private EffectiveLimits(int[] runtimeLimits, boolean fixedInstance) {
+            this(runtimeLimits[0], runtimeLimits[1], fixedInstance);
+        }
     }
 
     /**
