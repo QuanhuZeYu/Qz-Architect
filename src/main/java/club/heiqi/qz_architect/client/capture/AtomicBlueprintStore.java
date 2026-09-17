@@ -6,7 +6,6 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.nio.file.AtomicMoveNotSupportedException;
-import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.NoSuchFileException;
@@ -24,6 +23,11 @@ import club.heiqi.qz_architect.blueprint.placement.PlacementBlueprints;
 
 /** Persists one QZBP file without exposing a partial final file. */
 public final class AtomicBlueprintStore {
+
+    /** 文件名词干长度上限（保存 / 重命名 / 复制共用同一条口径）。 */
+    static final int MAX_FILE_STEM_LENGTH = 128;
+    /** 复制品词干后缀。 */
+    private static final String COPY_SUFFIX = "-copy";
 
     private final Path directory;
 
@@ -64,9 +68,10 @@ public final class AtomicBlueprintStore {
 
         Files.createDirectories(directory);
         Path target = directory.resolve(fileStem + ".qzbp");
-        if (Files.exists(target)) {
-            throw new FileAlreadyExistsException(target.toString());
-        }
+        // 原子占位：createFile 在目标已存在时抛 FileAlreadyExistsException，把「不覆盖」从「预检」
+        // 升级为文件系统层的保证——预检与 rename 之间在 Windows 上会被 MOVEFILE_REPLACE_EXISTING
+        // 静默替换。占位文件随即被原子替换，读者最多在极窄窗口看到一个空文件。
+        Files.createFile(target);
         Path temporary = Files.createTempFile(directory, ".qzbp-", ".tmp");
         boolean moved = false;
         try {
@@ -76,7 +81,7 @@ public final class AtomicBlueprintStore {
                 output.flush();
                 fileOutput.getFD().sync();
             }
-            Files.move(temporary, target, StandardCopyOption.ATOMIC_MOVE);
+            moveReplacing(temporary, target);
             moved = true;
             return target;
         } finally {
@@ -85,6 +90,11 @@ public final class AtomicBlueprintStore {
                     Files.deleteIfExists(temporary);
                 } catch (IOException | RuntimeException ignored) {
                     // The original capture failure remains authoritative.
+                }
+                try {
+                    Files.deleteIfExists(target);
+                } catch (IOException | RuntimeException ignored) {
+                    // 占位回收失败不再覆盖原始失败结论。
                 }
             }
         }
@@ -166,8 +176,11 @@ public final class AtomicBlueprintStore {
      * 顺延到第一个未占用的名字，**绝不覆盖**已有文件。</p>
      *
      * <p>守卫与 {@link #rename}/{@link #delete} 同款（目录直属、非符号链接、普通文件）；落盘复用
-     * {@link #saveBytes} 的临时文件 + {@code ATOMIC_MOVE} 路径。来源文件名若不在 {@code fileStem}
-     * 白名单内（用户在资源管理器里改过名），按既有规则拒绝，不做隐式改名。</p>
+     * {@link #saveBytes} 的路径（先原子占位再替换，故「绝不覆盖」由文件系统保证）。来源文件名若不在
+     * {@code fileStem} 白名单内（用户在资源管理器里改过名），按既有规则拒绝，不做隐式改名。</p>
+     *
+     * <p><b>刻意不校验内容</b>：复制是纯字节搬运，不解释蓝图——与 {@link #rename}（必须严格解码才能
+     * 重写 header）不同。头部已损坏但用户仍想留一份的文件因此照样能复制。</p>
      *
      * @param source 来源文件，必须是蓝图目录的直属普通文件
      * @return 新文件路径
@@ -199,12 +212,21 @@ public final class AtomicBlueprintStore {
             : fileName;
     }
 
-    /** @return 第一个未被占用的 {@code <stem>-copy[-N]} 词干 */
+    /**
+     * @return 第一个未被占用的 {@code <stem>-copy[-N]} 词干
+     *
+     * <p>来源词干可能已经贴着 {@link #MAX_FILE_STEM_LENGTH}，直接追加后缀会越过上限、让一份**合法
+     * 保存过**的蓝图复制不出来；因此先给后缀（{@code -copy} + 序号）预留位置再截断。</p>
+     */
     private String uniqueCopyStem(String stem) {
-        String candidate = stem + "-copy";
+        int reserved = COPY_SUFFIX.length() + 4;
+        String base = stem.length() > MAX_FILE_STEM_LENGTH - reserved
+            ? stem.substring(0, MAX_FILE_STEM_LENGTH - reserved)
+            : stem;
+        String candidate = base + COPY_SUFFIX;
         int suffix = 2;
         while (Files.exists(directory.resolve(candidate + ".qzbp"))) {
-            candidate = stem + "-copy-" + suffix;
+            candidate = base + COPY_SUFFIX + "-" + suffix;
             suffix++;
         }
         return candidate;
@@ -309,8 +331,9 @@ public final class AtomicBlueprintStore {
 
     private static void requireFileStem(String fileStem) {
         Objects.requireNonNull(fileStem, "fileStem");
-        if (fileStem.isEmpty() || fileStem.length() > 128) {
-            throw new IllegalArgumentException("Blueprint file stem length must be between 1 and 128");
+        if (fileStem.isEmpty() || fileStem.length() > MAX_FILE_STEM_LENGTH) {
+            throw new IllegalArgumentException(
+                "Blueprint file stem length must be between 1 and " + MAX_FILE_STEM_LENGTH);
         }
         for (int index = 0; index < fileStem.length(); index++) {
             char character = fileStem.charAt(index);

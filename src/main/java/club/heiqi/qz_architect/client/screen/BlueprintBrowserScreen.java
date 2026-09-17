@@ -525,6 +525,12 @@ public final class BlueprintBrowserScreen extends McScreenBridge {
             return row;
         }
 
+        /**
+         * 标签按钮（工具条 / 页脚 / 空态共用）。
+         *
+         * <p>挂载点若不是行内容器，无需 {@link BlueprintUi#stopRowClickBubble}；一旦按钮被放进行内
+         * （祖先链上有承担语义的 CLICK 处理器），必须补上，否则点击会连带触发祖先的动作。</p>
+         */
         private void mountLabeledButton(
             SceneNode parent,
             String translationKey,

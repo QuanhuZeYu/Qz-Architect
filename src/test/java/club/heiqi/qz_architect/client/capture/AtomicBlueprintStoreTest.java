@@ -260,7 +260,12 @@ public class AtomicBlueprintStoreTest {
         assertArrayEquals(original, Files.readAllBytes(first));
         assertArrayEquals(original, Files.readAllBytes(second));
         assertArrayEquals(original, Files.readAllBytes(source));
-        assertEquals(3, countEntries(store.getDirectory(), "*.qzbp"));
+        // 以复制品为来源时词干继续顺延（copy-copy），不会与原件命名空间冲突。
+        Path third = store.duplicate(first);
+        assertEquals("copy-source-copy-copy.qzbp", third.getFileName().toString());
+        assertArrayEquals(original, Files.readAllBytes(third));
+
+        assertEquals(4, countEntries(store.getDirectory(), "*.qzbp"));
         assertEquals(0, countEntries(store.getDirectory(), "*.tmp"));
     }
 
