@@ -159,6 +159,58 @@ public final class AtomicBlueprintStore {
     }
 
     /**
+     * 在蓝图目录内复制一份蓝图。
+     *
+     * <p>复制品与来源<b>字节等价</b>：不重编码、不改显示名——列表里显示名会与来源相同，靠文件名
+     * （行次级行与 tooltip）区分。文件名自动唯一化：{@code <stem>-copy}、{@code <stem>-copy-2}…，
+     * 顺延到第一个未占用的名字，**绝不覆盖**已有文件。</p>
+     *
+     * <p>守卫与 {@link #rename}/{@link #delete} 同款（目录直属、非符号链接、普通文件）；落盘复用
+     * {@link #saveBytes} 的临时文件 + {@code ATOMIC_MOVE} 路径。来源文件名若不在 {@code fileStem}
+     * 白名单内（用户在资源管理器里改过名），按既有规则拒绝，不做隐式改名。</p>
+     *
+     * @param source 来源文件，必须是蓝图目录的直属普通文件
+     * @return 新文件路径
+     * @throws IllegalArgumentException source 不在蓝图目录直属范围内，或来源文件名不合法
+     * @throws NoSuchFileException      source 不存在或不是直属普通文件
+     * @throws IOException              读取 / 写入失败（来源保持不变）
+     */
+    public Path duplicate(Path source) throws IOException {
+        Objects.requireNonNull(source, "source");
+        Path normalized = source.toAbsolutePath().normalize();
+        if (!directory.equals(normalized.getParent())) {
+            throw new IllegalArgumentException(
+                "Blueprint duplicate source must be a direct child of the blueprint directory");
+        }
+        if (Files.isSymbolicLink(normalized) || !Files.isRegularFile(normalized, LinkOption.NOFOLLOW_LINKS)) {
+            throw new NoSuchFileException(normalized.toString());
+        }
+        byte[] bytes = Files.readAllBytes(normalized);
+        if (bytes.length == 0) {
+            throw new IOException("Blueprint file is empty: " + normalized);
+        }
+        return saveBytes(bytes, uniqueCopyStem(fileStemOf(normalized.getFileName().toString())));
+    }
+
+    private static String fileStemOf(String fileName) {
+        String suffix = ".qzbp";
+        return fileName.endsWith(suffix)
+            ? fileName.substring(0, fileName.length() - suffix.length())
+            : fileName;
+    }
+
+    /** @return 第一个未被占用的 {@code <stem>-copy[-N]} 词干 */
+    private String uniqueCopyStem(String stem) {
+        String candidate = stem + "-copy";
+        int suffix = 2;
+        while (Files.exists(directory.resolve(candidate + ".qzbp"))) {
+            candidate = stem + "-copy-" + suffix;
+            suffix++;
+        }
+        return candidate;
+    }
+
+    /**
      * 批量删除：逐份走 {@link #delete(Path)}，<b>不因单份失败中止</b>，结果如实回报。
      *
      * <p>批量删除的语义是「尽力删掉能删的」，不是事务：一份文件被占用不该让其余几十份留在盘上。

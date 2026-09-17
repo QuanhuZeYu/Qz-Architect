@@ -123,6 +123,11 @@ public final class BlueprintBrowserScreen extends McScreenBridge {
         if (confirmedDelete != null) {
             controller.deleteBlueprint(confirmedDelete);
         }
+        BlueprintFileLoader.Entry duplicateEntry = surface.consumeDuplicateRequest();
+        if (duplicateEntry != null) {
+            controller.duplicateBlueprint(duplicateEntry);
+            return;
+        }
         // 批量删除同样是两段式；确认后立即清空选中——被删的文件不该继续留在选中集合里。
         if (surface.consumeDeleteSelectedRequest()) {
             surface.confirmDeleteSelected();
@@ -249,6 +254,8 @@ public final class BlueprintBrowserScreen extends McScreenBridge {
          * 用的也是它）。用户按下确认后立即清空——被删的文件不该继续留在选中集合里。</p>
          */
         private final Signal<List<Path>> selection = Signal.create(Collections.<Path>emptyList());
+        /** 复制请求携带来源条目（与单份删除同款的「请求 → 消费」模式）。 */
+        private final Signal<BlueprintFileLoader.Entry> duplicateRequested = Signal.create(null);
         private final Signal<Boolean> deleteSelectedRequested = Signal.create(Boolean.FALSE);
         private final Signal<Boolean> deleteSelectedConfirmed = Signal.create(Boolean.FALSE);
 
@@ -378,6 +385,17 @@ public final class BlueprintBrowserScreen extends McScreenBridge {
             mountLabeledButton(toolbar, "qz_architect.placement.browser.refresh",
                 BlueprintUi.ALWAYS_ENABLED,
                 () -> refreshRequested.set(Boolean.TRUE), SceneButtonVariant.STANDARD);
+            // 复制不破坏数据，但一次只复制一份：选中恰好 1 项时可用，避免「批量复制出一堆副本」。
+            mountLabeledButton(toolbar, "qz_architect.placement.browser.duplicate_selected",
+                Computed.create(
+                    Boolean.FALSE,
+                    () -> Boolean.valueOf(selectedEntries().size() == 1)),
+                () -> {
+                    List<BlueprintFileLoader.Entry> selected = selectedEntries();
+                    if (selected.size() == 1) {
+                        duplicateRequested.set(selected.get(0));
+                    }
+                }, SceneButtonVariant.STANDARD);
             // 批量删除是破坏性操作：按钮常驻但无选中时禁用，避免「点了没反应」的困惑。
             mountLabeledButton(toolbar, "qz_architect.placement.browser.delete_selected",
                 Computed.create(
@@ -1057,6 +1075,10 @@ public final class BlueprintBrowserScreen extends McScreenBridge {
 
         private BlueprintFileLoader.Entry consumeDeleteConfirmed() {
             return consumeEntry(deleteConfirmed);
+        }
+
+        private BlueprintFileLoader.Entry consumeDuplicateRequest() {
+            return consumeEntry(duplicateRequested);
         }
 
         private boolean consumeDeleteSelectedRequest() {

@@ -224,6 +224,28 @@ public final class ClientBlueprintPlacementController {
     }
 
     /**
+     * 复制一份蓝图。
+     *
+     * <p>复制不破坏数据，因此不做二次确认；反馈里带上**新文件名**，让用户知道复制品叫什么
+     * （显示名与来源相同，文件名才是区分点）。</p>
+     *
+     * @param entry 复制来源；null 为无操作
+     */
+    public void duplicateBlueprint(BlueprintFileLoader.Entry entry) {
+        if (entry == null) {
+            return;
+        }
+        try {
+            Path target = blueprintStore.duplicate(entry.getPath());
+            notifyFeedback(false, "qz_architect.placement.duplicate.done", target.getFileName().toString());
+        } catch (IOException | RuntimeException failure) {
+            QzArchitect.LOG.error("Could not duplicate blueprint " + entry.getPath(), failure);
+            notifyFeedback(true, "qz_architect.placement.duplicate.failed", entry.getFileName());
+        }
+        refreshBrowser();
+    }
+
+    /**
      * 列表增量刷新。
      *
      * <p>只把新数据写进已开界面的列表信号，不重建 {@code GuiScreen}——旧实现每次重命名都换一个

@@ -245,6 +245,38 @@ public class AtomicBlueprintStoreTest {
         assertTrue(Files.exists(outside));
     }
 
+    @Test
+    public void duplicateCopiesBytesAndNeverOverwrites() throws Exception {
+        AtomicBlueprintStore store = new AtomicBlueprintStore(temporaryFolder.newFolder("copy-game"));
+        Path source = store.save(header(), index -> emptyCell(), "copy-source");
+        byte[] original = Files.readAllBytes(source);
+
+        Path first = store.duplicate(source);
+        Path second = store.duplicate(source);
+
+        // 字节等价（不重编码）、来源不变、文件名唯一并顺延，绝不覆盖已有文件。
+        assertEquals("copy-source-copy.qzbp", first.getFileName().toString());
+        assertEquals("copy-source-copy-2.qzbp", second.getFileName().toString());
+        assertArrayEquals(original, Files.readAllBytes(first));
+        assertArrayEquals(original, Files.readAllBytes(second));
+        assertArrayEquals(original, Files.readAllBytes(source));
+        assertEquals(3, countEntries(store.getDirectory(), "*.qzbp"));
+        assertEquals(0, countEntries(store.getDirectory(), "*.tmp"));
+    }
+
+    @Test
+    public void duplicateRejectsMissingOrOutsideSource() throws Exception {
+        AtomicBlueprintStore store = new AtomicBlueprintStore(temporaryFolder.newFolder("copy-guard-game"));
+        store.save(header(), index -> emptyCell(), "copy-guard");
+        Path outside = temporaryFolder.newFile("outside-copy.qzbp").toPath();
+
+        assertThrows(NoSuchFileException.class,
+            () -> store.duplicate(store.getDirectory().resolve("missing.qzbp")));
+        assertThrows(IllegalArgumentException.class, () -> store.duplicate(outside));
+        // 目录外的文件必须原封不动。
+        assertTrue(Files.exists(outside));
+    }
+
     private static String repeated(char character, int count) {
         StringBuilder builder = new StringBuilder(count);
         for (int index = 0; index < count; index++) {
