@@ -158,6 +158,7 @@ qz_architect.placement.layer.next=Next layer
 qz_architect.placement.layer.all=All layers
 qz_architect.placement.layer.readout=Layer %s of %s (%s axis)
 qz_architect.placement.layer.readout_all=Whole blueprint (no layer)
+qz_architect.placement.layer.cleared=The transform changed the blueprint size, so the previous layer selection no longer fits; it was reset to "All layers".
 qz_architect.placement.section.server=SERVER READOUTS // AUTHORITATIVE
 qz_architect.placement.detail.authority=Server preflight snapshot: materials cover this placement only and do not promise success.
 qz_architect.placement.detail.pending=Server preflight detail: waiting for the server...

@@ -291,13 +291,27 @@ public final class ClientBlueprintPlacementController {
         }
     }
 
+    /**
+     * 变换改变蓝图尺寸后，原层规格可能越界失效（见 {@link ClientPlacementSession#scope()} 的失效通道）。
+     *
+     * <p>失效不能静默：层读数会回落成「全部层」，但用户会以为是自己点错了。因此在变换路径上显式告知，
+     * 并说明原因（尺寸变了），而不是让面板数字悄悄改掉。</p>
+     */
+    private void notifyLayerClearedIfNeeded(boolean hadLayer) {
+        if (hadLayer && session != null && !session.hasLayer()) {
+            notifyFeedback(false, "qz_architect.placement.layer.cleared");
+        }
+    }
+
     /** 撤销最近一次变换；没有历史时面板按钮本就是禁用的，这里只做防御。 */
     public void undoTransform() {
         if (session == null) {
             return;
         }
+        boolean hadLayer = session.hasLayer();
         try {
             if (session.undoTransform()) {
+                notifyLayerClearedIfNeeded(hadLayer);
                 refreshScreen("qz_architect.placement.status.ready");
             }
         } catch (IOException | IllegalArgumentException | IllegalStateException failure) {
@@ -331,8 +345,10 @@ public final class ClientBlueprintPlacementController {
         if (session == null) {
             return;
         }
+        boolean hadLayer = session.hasLayer();
         try {
             session.applyTransform(operation);
+            notifyLayerClearedIfNeeded(hadLayer);
             refreshScreen("qz_architect.placement.status.ready");
         } catch (IOException | IllegalArgumentException | IllegalStateException failure) {
             QzArchitect.LOG.warn("Could not update blueprint placement transform", failure);
@@ -344,8 +360,10 @@ public final class ClientBlueprintPlacementController {
         if (session == null) {
             return;
         }
+        boolean hadLayer = session.hasLayer();
         try {
             session.resetTransform();
+            notifyLayerClearedIfNeeded(hadLayer);
             refreshScreen("qz_architect.placement.status.ready");
         } catch (IOException | IllegalArgumentException | IllegalStateException failure) {
             QzArchitect.LOG.warn("Could not reset blueprint placement transform", failure);

@@ -158,6 +158,7 @@ qz_architect.placement.layer.next=下一层
 qz_architect.placement.layer.all=全部层
 qz_architect.placement.layer.readout=第 %s / %s 层（%s 轴）
 qz_architect.placement.layer.readout_all=整份蓝图（未分层）
+qz_architect.placement.layer.cleared=变换改变了蓝图尺寸，原层规格已超出新范围，已重置为「全部层」。
 qz_architect.placement.section.server=服务端读数（权威）
 qz_architect.placement.detail.authority=以下为服务端预检快照：材料只统计本次放置所需，不承诺最终成功。
 qz_architect.placement.detail.pending=服务端预检明细：等待服务端返回…
