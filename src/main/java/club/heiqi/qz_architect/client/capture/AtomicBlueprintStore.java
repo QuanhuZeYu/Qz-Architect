@@ -16,6 +16,7 @@ import java.util.Objects;
 import club.heiqi.qz_architect.blueprint.io.QzbpCodec;
 import club.heiqi.qz_architect.blueprint.io.QzbpBinaryCodec;
 import club.heiqi.qz_architect.blueprint.model.Blueprint;
+import club.heiqi.qz_architect.blueprint.model.BlueprintGroupNames;
 import club.heiqi.qz_architect.blueprint.model.BlueprintHeader;
 import club.heiqi.qz_architect.blueprint.model.BlueprintNameRules;
 import club.heiqi.qz_architect.blueprint.placement.PlacementBlueprints;
@@ -281,6 +282,139 @@ public final class AtomicBlueprintStore {
         }
 
         /** @return 是否全部删除成功 */
+        public boolean isComplete() {
+            return failed == 0;
+        }
+
+        /** @return 首个失败目标的描述；全部成功时为 {@code null}（详情进日志，不直接给玩家看） */
+        public String getFirstFailure() {
+            return firstFailure;
+        }
+    }
+
+    /**
+     * 把一份蓝图移到指定分组（{@code null} = 移回根目录）。
+     *
+     * <p><b>语义</b>：只换目录，不改内容、不改文件名——与「重命名只改显示名」互补。分组还不存在时按
+     * 给定名字建出来：「新建分组」就是「移进一个尚不存在的名字」，名字按 {@link BlueprintGroupNames}
+     * 校验（用户可见的目录名口径，与显示名内容规则同源，另叠文件系统安全的一半）。</p>
+     *
+     * <p><b>绝不覆盖</b>：用不带 {@code REPLACE_EXISTING} 的 {@link Files#move}。JDK 契约明确「目标已
+     * 存在则抛 {@code FileAlreadyExistsException}」，与 {@code ATOMIC_MOVE} 在目标已存在时「替换或
+     * 失败」的实现留白不同，这里不需要「先占位再替换」那套技巧。</p>
+     *
+     * <p>守卫与其它路径操作同源：来源走 {@link BlueprintPaths#requireInside}；目标父目录在<b>建目录
+     * 之后</b>走 {@link BlueprintPaths#requireAllowedParent} 复核，因此「同名处其实是个 junction /
+     * 符号链接」这类形态不会把文件搬到档案目录之外。</p>
+     *
+     * @param source      来源文件，必须是蓝图目录直属或一层分组内的普通文件
+     * @param targetGroup 目标分组名；{@code null} 表示根目录（未分组）
+     * @return 移动后的文件路径
+     * @throws IllegalArgumentException   来源越界、分组名非法，或目标分组不是真实的一层子目录
+     * @throws NoSuchFileException        来源不存在或不是普通文件
+     * @throws FileAlreadyExistsException 目标分组里已有同名文件（绝不覆盖）；分组名被普通文件或悬空
+     *                                    重解析点占用时，建目录同样抛本异常
+     * @throws IOException                建目录或移动失败（若分组是本次新建的，失败后回收该空目录）
+     */
+    public Path move(Path source, String targetGroup) throws IOException {
+        Objects.requireNonNull(source, "source");
+        Path normalized = BlueprintPaths.requireInside(directory, source, "Blueprint move source");
+        Path targetDirectory = directory;
+        boolean createdGroup = false;
+        if (targetGroup != null) {
+            targetDirectory = directory.resolve(BlueprintGroupNames.validate(targetGroup));
+            createdGroup = Files.notExists(targetDirectory);
+            Files.createDirectories(targetDirectory);
+        }
+        Path target = targetDirectory.resolve(normalized.getFileName());
+        BlueprintPaths.requireAllowedParent(directory, target, "Blueprint move target");
+        if (target.equals(normalized)) {
+            // 已经在目标分组里：移动是幂等的空操作，不该报成「同名冲突」。
+            return normalized;
+        }
+        try {
+            Files.move(normalized, target);
+            return target;
+        } catch (IOException | RuntimeException failure) {
+            discardCreatedGroup(targetDirectory, createdGroup);
+            throw failure;
+        }
+    }
+
+    /**
+     * 移动失败时回收「本次才建出来的」空分组目录。
+     *
+     * <p>不回收的话，档案根里会留下一个空目录：分组在界面上只由<b>条目</b>呈现（列举与「现有分组」提示
+     * 都只看条目），这个空目录在游戏里既看不见也删不掉，只能去资源管理器清——与本类「失败不留痕」的
+     * 既有约定（见 {@code saveFile} 的 finally 清理）不一致。</p>
+     *
+     * <p>只删「本次新建 + 现在仍为空」的目录：别人（用户或另一个进程）在同一个名字下已有内容时一律
+     * 不动；清理本身失败也不再覆盖原始失败结论。</p>
+     */
+    private static void discardCreatedGroup(Path targetDirectory, boolean createdGroup) {
+        if (!createdGroup) {
+            return;
+        }
+        try {
+            if (Files.isDirectory(targetDirectory)) {
+                Files.delete(targetDirectory);
+            }
+        } catch (IOException | RuntimeException ignored) {
+            // 目录非空或删不掉：原始移动失败仍是权威结论。
+        }
+    }
+
+    /**
+     * 批量移动：逐份走 {@link #move(Path, String)}，<b>不因单份失败中止</b>，结果如实回报。
+     *
+     * <p>与 {@link #deleteAll} 同一条口径：批量操作是「尽力移走能移的」，不是事务——一份挪不动不该让
+     * 其余几十份留在原处；但失败必须报出来（「已移动 N 份，M 份失败」），不能只说「移动完成」。</p>
+     *
+     * @param sources     待移动来源（按给定顺序逐份尝试）
+     * @param targetGroup 目标分组名；{@code null} 表示根目录
+     * @return 结果报告
+     */
+    public MoveReport moveAll(List<Path> sources, String targetGroup) {
+        Objects.requireNonNull(sources, "sources");
+        int moved = 0;
+        int failed = 0;
+        String firstFailure = null;
+        for (Path source : sources) {
+            try {
+                move(source, targetGroup);
+                moved++;
+            } catch (IOException | RuntimeException failure) {
+                failed++;
+                if (firstFailure == null) {
+                    firstFailure = source + " -> " + failure;
+                }
+            }
+        }
+        return new MoveReport(moved, failed, firstFailure);
+    }
+
+    /** 批量移动的结果报告（不可变）。 */
+    public static final class MoveReport {
+
+        private final int moved;
+        private final int failed;
+        private final String firstFailure;
+
+        private MoveReport(int moved, int failed, String firstFailure) {
+            this.moved = moved;
+            this.failed = failed;
+            this.firstFailure = firstFailure;
+        }
+
+        public int getMovedCount() {
+            return moved;
+        }
+
+        public int getFailedCount() {
+            return failed;
+        }
+
+        /** @return 是否全部移动成功 */
         public boolean isComplete() {
             return failed == 0;
         }

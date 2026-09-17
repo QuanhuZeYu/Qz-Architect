@@ -108,6 +108,17 @@ public final class BlueprintBrowserScreen extends McScreenBridge {
      *
      * <p>重命名后走这条路径，不再像旧实现那样 {@code displayGuiScreen} 一个全新实例。</p>
      */
+    /**
+     * 清空批量选择。
+     *
+     * <p>供「移到分组」落地后调用：被移动的条目已不在原路径上，而移动发生在另一个界面里，档案界面拿不到
+     * 那个时点。显式清掉、不依赖随后的刷新是否成功——刷新失败时列表与选中会一起陈旧，副标题还报着
+     * 「已选 N」、按钮仍可点。</p>
+     */
+    public void clearSelection() {
+        surface.clearSelection();
+    }
+
     public void updateEntries(BlueprintFileLoader.Listing listing) {
         surface.updateEntries(listing.getEntries());
         pendingListingNotice = listingNotice(listing);
@@ -193,6 +204,11 @@ public final class BlueprintBrowserScreen extends McScreenBridge {
         BlueprintFileLoader.Entry duplicateEntry = surface.consumeDuplicateRequest();
         if (duplicateEntry != null) {
             controller.duplicateBlueprint(duplicateEntry);
+            return;
+        }
+        List<BlueprintFileLoader.Entry> moveEntries = surface.consumeMoveRequest();
+        if (moveEntries != null && !moveEntries.isEmpty()) {
+            controller.moveBlueprintsToGroup(moveEntries, this);
             return;
         }
         // 批量删除同样是两段式；确认后立即清空选中——被删的文件不该继续留在选中集合里。
@@ -323,6 +339,8 @@ public final class BlueprintBrowserScreen extends McScreenBridge {
         private final Signal<List<Path>> selection = Signal.create(Collections.<Path>emptyList());
         /** 复制请求携带来源条目（与单份删除同款的「请求 → 消费」模式）。 */
         private final Signal<BlueprintFileLoader.Entry> duplicateRequested = Signal.create(null);
+        /** 「移到分组」请求携带当前选中项（与删除选中同款的「请求 → 消费」模式）。 */
+        private final Signal<List<BlueprintFileLoader.Entry>> moveRequested = Signal.create(null);
         private final Signal<Boolean> deleteSelectedRequested = Signal.create(Boolean.FALSE);
         private final Signal<Boolean> deleteSelectedConfirmed = Signal.create(Boolean.FALSE);
 
@@ -463,19 +481,18 @@ public final class BlueprintBrowserScreen extends McScreenBridge {
                         duplicateRequested.set(selected.get(0));
                     }
                 }, SceneButtonVariant.STANDARD);
+            // 移到分组同样作用于选中项：无选中时禁用，避免「点了没反应」的困惑。
+            mountLabeledButton(toolbar, "qz_architect.placement.browser.move_selected",
+                Computed.create(
+                    Boolean.valueOf(!selection.get().isEmpty()),
+                    () -> Boolean.valueOf(!selection.get().isEmpty())),
+                () -> moveRequested.set(selectedEntries()), SceneButtonVariant.STANDARD);
             // 批量删除是破坏性操作：按钮常驻但无选中时禁用，避免「点了没反应」的困惑。
             mountLabeledButton(toolbar, "qz_architect.placement.browser.delete_selected",
                 Computed.create(
                     Boolean.valueOf(!selection.get().isEmpty()),
                     () -> Boolean.valueOf(!selection.get().isEmpty())),
                 () -> deleteSelectedRequested.set(Boolean.TRUE), SceneButtonVariant.DANGER);
-            SceneNode spacer = new SceneNode();
-            spacer.setFlexGrow(1);
-            spacer.setHitTestable(false);
-            toolbar.appendChild(spacer);
-            mountLabeledButton(toolbar, "qz_architect.placement.browser.open_folder",
-                BlueprintUi.ALWAYS_ENABLED,
-                () -> folderRequested.set(Boolean.TRUE), SceneButtonVariant.STANDARD);
             panel.appendChild(toolbar);
             panel.appendChild(searchRow());
             panel.appendChild(sortRow());
@@ -1019,11 +1036,23 @@ public final class BlueprintBrowserScreen extends McScreenBridge {
                 Integer.valueOf(Math.max(1, total)));
         }
 
+        /**
+         * 页脚：出口类动作。工具条只放**作用于选中项**的操作，打开文件夹与关闭同属「离开这一屏」，
+         * 因此放在一起。
+         *
+         * <p>这不只是归类问题：工具条按按钮实测标签宽钉死外宽，而面板有最小宽度——按 UILib 的度量
+         * 口径（字号 16、中文一字宽 = 字号、按钮内边距 {@code PAD_MD*2}、行间距 8）算，工具条在最小
+         * 面板宽度下的内宽只有 380px，「刷新 + 复制选中 + 移到分组 + 删除选中」已占 320px，再加
+         * 「打开蓝图文件夹」（128px）就顶出面板了。</p>
+         */
         private SceneNode footer() {
             SceneNode row = SceneNode.row(8);
             row.setFillParentWidth(true);
             row.setPreferredHeight(BUTTON_HEIGHT + 4);
             row.setMainAxisAlign(MainAxisAlign.END);
+            mountLabeledButton(row, "qz_architect.placement.browser.open_folder",
+                BlueprintUi.ALWAYS_ENABLED,
+                () -> folderRequested.set(Boolean.TRUE), SceneButtonVariant.STANDARD);
             mountLabeledButton(row, "qz_architect.placement.cancel",
                 BlueprintUi.ALWAYS_ENABLED,
                 () -> closeRequested.set(Boolean.TRUE), SceneButtonVariant.STANDARD);
@@ -1159,6 +1188,15 @@ public final class BlueprintBrowserScreen extends McScreenBridge {
 
         private BlueprintFileLoader.Entry consumeDuplicateRequest() {
             return consumeEntry(duplicateRequested);
+        }
+
+        private List<BlueprintFileLoader.Entry> consumeMoveRequest() {
+            List<BlueprintFileLoader.Entry> value = moveRequested.get();
+            if (value != null) {
+                moveRequested.set(null);
+                runtime.flush();
+            }
+            return value;
         }
 
         private boolean consumeDeleteSelectedRequest() {

@@ -5,8 +5,11 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Objects;
+import java.util.Set;
+import java.util.TreeSet;
 
 import club.heiqi.qz_architect.QzArchitect;
 import club.heiqi.qz_architect.blueprint.model.Blueprint;
@@ -23,6 +26,7 @@ import club.heiqi.qz_architect.client.placement.ClientPlacementSession.CameraAng
 import club.heiqi.qz_architect.client.placement.PlacementGhostStats;
 import club.heiqi.qz_architect.client.placement.PlacementStatusKeys;
 import club.heiqi.qz_architect.client.screen.BlueprintBrowserScreen;
+import club.heiqi.qz_architect.client.screen.BlueprintGroupScreen;
 import club.heiqi.qz_architect.client.screen.BlueprintNameScreen;
 import club.heiqi.qz_architect.client.screen.BlueprintPlacementScreen;
 import club.heiqi.qz_architect.integration.minecraft.LegacyBlockStateAdapter;
@@ -158,6 +162,90 @@ public final class ClientBlueprintPlacementController {
                     }));
             }
         });
+    }
+
+    /**
+     * 打开「移到分组」界面（作用于档案界面里已勾选的条目）。
+     *
+     * <p>与重命名同款：先 {@code displayGuiScreen(returnScreen)} 再回调，保证移动落地后的刷新与反馈
+     * 挂在档案界面上而不是分组界面的作用域里。</p>
+     *
+     * @param entries      待移动条目；null 或空为无操作
+     * @param returnScreen 返回界面（档案界面）
+     */
+    public void moveBlueprintsToGroup(final List<BlueprintFileLoader.Entry> entries, GuiScreen returnScreen) {
+        if (entries == null || entries.isEmpty() || returnScreen == null || minecraft.currentScreen != returnScreen) {
+            return;
+        }
+        final List<BlueprintFileLoader.Entry> targets =
+            Collections.unmodifiableList(new ArrayList<BlueprintFileLoader.Entry>(entries));
+        final List<String> groups = knownGroupNames();
+        UiScreenManager.getInstance().enqueue(new Runnable() {
+
+            @Override
+            public void run() {
+                minecraft.displayGuiScreen(new BlueprintGroupScreen(
+                    returnScreen,
+                    targets,
+                    groups,
+                    new BlueprintGroupScreen.GroupCallback() {
+
+                        @Override
+                        public void onConfirm(String group) {
+                            performMove(targets, group);
+                        }
+                    }));
+            }
+        });
+    }
+
+    /**
+     * @return 当前列举到的分组名（去重、按名字升序）；列举失败时返回空列表
+     *
+     * <p>分组界面把它作为「已有哪些分组」的提示展示。这里刻意不为此单独扫一遍目录：直接用档案列举的
+     * 结果聚合，列举失败就当作「没有已知分组」，不让提示本身变成新的失败点。</p>
+     */
+    private List<String> knownGroupNames() {
+        try {
+            Set<String> groups = new TreeSet<String>();
+            for (BlueprintFileLoader.Entry entry : fileLoader.list().getEntries()) {
+                if (entry.getGroup() != null) {
+                    groups.add(entry.getGroup());
+                }
+            }
+            return Collections.unmodifiableList(new ArrayList<String>(groups));
+        } catch (IOException | RuntimeException failure) {
+            QzArchitect.LOG.warn("Could not list blueprint groups for the move screen", failure);
+            return Collections.emptyList();
+        }
+    }
+
+    /**
+     * 批量移动落地：结果如实回报（全部成功报份数，有失败报「已移动 N 份，M 份失败」并把首个失败原因
+     * 写进日志），随后增量刷新档案列表。
+     *
+     * @param entries 待移动条目
+     * @param group   目标分组名；{@code null} 表示移回根目录
+     */
+    private void performMove(List<BlueprintFileLoader.Entry> entries, String group) {
+        List<Path> sources = new ArrayList<Path>(entries.size());
+        for (BlueprintFileLoader.Entry entry : entries) {
+            sources.add(entry.getPath());
+        }
+        AtomicBlueprintStore.MoveReport report = blueprintStore.moveAll(sources, group);
+        if (report.getMovedCount() > 0 && browserScreen != null) {
+            // 被移动的条目已不在原路径上：立刻清选中，不等刷新（刷新失败时选中会陈旧）。
+            browserScreen.clearSelection();
+        }
+        if (report.isComplete()) {
+            notifyFeedback(false, "qz_architect.placement.move.done", Integer.valueOf(report.getMovedCount()));
+        } else {
+            QzArchitect.LOG.error("Blueprint move left {} file(s) in place; first failure: {}",
+                Integer.valueOf(report.getFailedCount()), report.getFirstFailure());
+            notifyFeedback(true, "qz_architect.placement.move.partial",
+                Integer.valueOf(report.getMovedCount()), Integer.valueOf(report.getFailedCount()));
+        }
+        refreshBrowser();
     }
 
     private void performRename(BlueprintFileLoader.Entry entry, String name) {

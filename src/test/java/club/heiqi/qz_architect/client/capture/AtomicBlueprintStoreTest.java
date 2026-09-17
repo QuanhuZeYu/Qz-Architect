@@ -335,6 +335,66 @@ public class AtomicBlueprintStoreTest {
             () -> store.delete(store.getDirectory().resolve("..").resolve("outside.qzbp")));
     }
 
+    @Test
+    public void moveRelocatesTheFileAndCreatesTheGroupOnDemand() throws Exception {
+        AtomicBlueprintStore store = new AtomicBlueprintStore(temporaryFolder.newFolder("move-game"));
+        Path source = store.save(header(), index -> emptyCell(), "move-source");
+        byte[] original = Files.readAllBytes(source);
+
+        Path moved = store.move(source, "城堡");
+
+        assertEquals(store.getDirectory().resolve("城堡").resolve("move-source.qzbp"), moved);
+        assertFalse(Files.exists(source));
+        assertArrayEquals(original, Files.readAllBytes(moved));
+
+        // 移回根目录：分组目录留着（那是用户建的分组，不随文件走），且已在原处时是幂等的空操作。
+        Path back = store.move(moved, null);
+        assertEquals(store.getDirectory().resolve("move-source.qzbp"), back);
+        assertTrue(Files.isDirectory(store.getDirectory().resolve("城堡")));
+        assertEquals(back, store.move(back, null));
+    }
+
+    @Test
+    public void moveRefusesToOverwriteAnExistingNameAndRejectsBadInput() throws Exception {
+        AtomicBlueprintStore store = new AtomicBlueprintStore(temporaryFolder.newFolder("move-guard-game"));
+        Path rootFile = store.save(header(), index -> emptyCell(), "dup-name");
+        Path grouped = store.save(header(), index -> emptyCell(), "other-name");
+        store.move(grouped, "castle");
+        writeBlueprint(store.getDirectory().resolve("castle").resolve("dup-name.qzbp"));
+
+        // 目标分组里已有同名文件：绝不覆盖（不带 REPLACE_EXISTING 的 move 由文件系统保证）。
+        assertThrows(FileAlreadyExistsException.class, () -> store.move(rootFile, "castle"));
+        assertTrue(Files.exists(rootFile));
+        // 分组里仍是原来那两份（被移进去的 other-name + 先摆好的 dup-name），一份都没被覆盖。
+        assertEquals(2, countEntries(store.getDirectory().resolve("castle"), "*.qzbp"));
+
+        // 分组名非法一律在碰文件之前拒绝。
+        assertThrows(IllegalArgumentException.class, () -> store.move(rootFile, "../outside"));
+        assertThrows(IllegalArgumentException.class, () -> store.move(rootFile, "a/b"));
+        assertThrows(IllegalArgumentException.class, () -> store.move(rootFile, "CON"));
+        assertThrows(IllegalArgumentException.class, () -> store.move(rootFile, "  "));
+        assertTrue(Files.exists(rootFile));
+    }
+
+    @Test
+    public void moveAllKeepsGoingAndReportsPartialFailure() throws Exception {
+        AtomicBlueprintStore store = new AtomicBlueprintStore(temporaryFolder.newFolder("move-batch-game"));
+        Path first = store.save(header(), index -> emptyCell(), "batch-move-a");
+        Path second = store.save(header(), index -> emptyCell(), "batch-move-b");
+        Path missing = store.getDirectory().resolve("batch-move-missing.qzbp");
+
+        AtomicBlueprintStore.MoveReport report =
+            store.moveAll(Arrays.asList(first, second, missing), "group");
+
+        // 一份失败不中止：能移的照移，失败份数与首个失败原因如实回报。
+        assertFalse(report.isComplete());
+        assertEquals(2, report.getMovedCount());
+        assertEquals(1, report.getFailedCount());
+        assertTrue(report.getFirstFailure() != null && !report.getFirstFailure().isEmpty());
+        assertEquals(2, countEntries(store.getDirectory().resolve("group"), "*.qzbp"));
+        assertEquals(0, countEntries(store.getDirectory(), "*.qzbp"));
+    }
+
     private static void writeBlueprint(Path path) throws IOException {
         try (OutputStream output = Files.newOutputStream(path)) {
             QzbpCodec.write(Blueprint.builder(header()).append(emptyCell()).build(), output);
