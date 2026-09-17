@@ -9,6 +9,8 @@ import club.heiqi.qz_architect.blueprint.model.ContentId;
 import club.heiqi.qz_architect.blueprint.model.StateValue;
 import club.heiqi.qz_architect.blueprint.model.TileEntityData;
 import club.heiqi.qz_architect.blueprint.transform.OrthogonalTransform;
+import club.heiqi.qz_architect.integration.minecraft.state.BlockStateAdapter;
+import club.heiqi.qz_architect.integration.minecraft.state.BlockStateAdapters;
 import net.minecraft.block.Block;
 import net.minecraft.block.BlockDoor;
 import net.minecraft.block.BlockDoublePlant;
@@ -120,8 +122,39 @@ public final class LegacyBlockStateAdapter {
         }
     }
 
-    /** Resolves either an old opaque state or a semantic state emitted by this adapter. */
+    /**
+     * 解析一个蓝图状态（原版语义）。
+     *
+     * <p><b>插件优先</b>：本类是状态适配扩展点的<b>内置默认实现</b>
+     * （扩展点见 {@code integration.minecraft.state.BlockStateAdapters}）——先问注册表里有没有插件
+     * 按内容 ID 接管了这个状态，有就交给它；插件明确说不支持时如实回报 {@code null}
+     * （<b>不</b>回落原版语义，否则"我接管这个 ID 但处理不了"会被静默变成"按原版放"）；
+     * 只有<b>没有任何插件接管</b>时才走本类的原版语义。这样第三方插件能逐个 ID 扩展，
+     * 而不会把其余方块一并接管掉。</p>
+     *
+     * <p><b>为什么原版语义不放进注册表</b>：它需要的是"注册表里任意方块"这一类无法预先枚举的输入，
+     * 属兜底而非索引项；{@link club.heiqi.qz_architect.blueprint.adapter.AdapterRegistry#registerFallback}
+     * 的兜底槽位留给第三方（本类不占用它，避免"原版必须先注册才能工作"的隐式依赖）。</p>
+     *
+     * @param state 蓝图状态；空态解析为空气
+     * @return 解析结果；注册表里的插件明确不支持时为 {@code null}
+     * @throws IOException 状态损坏，或没有插件接管且原版语义不成立
+     */
     public ResolvedState resolve(BlueprintState state) throws IOException {
+        Objects.requireNonNull(state, "state");
+        if (!state.isEmpty()) {
+            BlockStateAdapter.Result plugin = BlockStateAdapters.resolveIfRegistered(state);
+            if (plugin != null) {
+                return plugin.isSupported()
+                    ? new ResolvedState(plugin.getBlock(), plugin.getMetadata())
+                    : null;
+            }
+        }
+        return resolveVanilla(state);
+    }
+
+    /** 原版语义解析：本类的兜底路径，只处理没有插件接管的状态。 */
+    private ResolvedState resolveVanilla(BlueprintState state) throws IOException {
         Objects.requireNonNull(state, "state");
         if (state.isEmpty()) {
             return new ResolvedState(Blocks.air, 0);
@@ -160,6 +193,15 @@ public final class LegacyBlockStateAdapter {
         return new ResolvedState(block, metadata);
     }
 
+    /**
+     * 语义变换：把状态按正交变换映射到新姿态，或明确判为不可表达。
+     *
+     * <p><b>只处理原版语义</b>：变换的正确性依赖 {@link LegacyBlockStateEncoding} 那套语义属性
+     * （朝向、轴、连接位等），而插件接管的内容 ID 是否带这些属性、如何变换，本类无从得知。
+     * 因此插件提供的状态若没有原版语义，会在变换后落到"不可表达"（fail-closed、如实计数），
+     * <b>不会</b>被错误地旋转成一个语义不同的方块。插件若要参与变换，需自行提供语义属性
+     * （见 {@code LegacyBlockStateEncoding} 的键集）——这是本层当前的明确边界。</p>
+     */
     public TransformResult transform(
         BlueprintState state,
         TileEntityData tileEntityData,
@@ -173,7 +215,7 @@ public final class LegacyBlockStateAdapter {
         if (opaque == null || opaque.getKind() != StateValue.Kind.BOOLEAN) {
             return TransformResult.unsupported();
         }
-        ResolvedState source = resolve(state);
+        ResolvedState source = resolveVanilla(state);
         if (opaque.getBoolean()) {
             if (VanillaBlockCatalog.canPassOpaque(source.getBlock(), source.getMetadata())) {
                 return TransformResult.supported(state, tileEntityData);
@@ -210,7 +252,7 @@ public final class LegacyBlockStateAdapter {
             return TransformResult.unsupported();
         }
         try {
-            resolve(transformed);
+            resolveVanilla(transformed);
             if (sourceKind == VanillaBlockCatalog.Kind.SKULL) {
                 StateValue targetYaw = property(transformed, LegacyBlockStateEncoding.YAW);
                 validatedTileEntity = MinecraftTileEntityDataAdapter.transformSkull(
@@ -226,7 +268,7 @@ public final class LegacyBlockStateAdapter {
 
     public int[] compositePartnerOffset(BlueprintState state) throws IOException {
         if (state.isEmpty()) return null;
-        ResolvedState resolved = resolve(state);
+        ResolvedState resolved = resolveVanilla(state);
         VanillaBlockCatalog.Kind kind = VanillaBlockCatalog.kindOf(resolved.getBlock());
         if (kind == VanillaBlockCatalog.Kind.DOOR || kind == VanillaBlockCatalog.Kind.DOUBLE_PLANT) {
             String part = required(state, LegacyBlockStateEncoding.PART, StateValue.Kind.TOKEN).getToken();
@@ -257,8 +299,8 @@ public final class LegacyBlockStateAdapter {
     }
 
     public boolean isCompatibleCompositePair(BlueprintState first, BlueprintState second) throws IOException {
-        ResolvedState firstResolved = resolve(first);
-        ResolvedState secondResolved = resolve(second);
+        ResolvedState firstResolved = resolveVanilla(first);
+        ResolvedState secondResolved = resolveVanilla(second);
         VanillaBlockCatalog.Kind firstKind = VanillaBlockCatalog.kindOf(firstResolved.getBlock());
         VanillaBlockCatalog.Kind secondKind = VanillaBlockCatalog.kindOf(secondResolved.getBlock());
         if (firstKind == VanillaBlockCatalog.Kind.DOOR || firstKind == VanillaBlockCatalog.Kind.DOUBLE_PLANT) {
