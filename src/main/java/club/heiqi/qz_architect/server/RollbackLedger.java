@@ -190,7 +190,15 @@ public final class RollbackLedger implements AutoCloseable {
             return new Record(x, y, z, block, name.toString(), metadata, nbt);
         }
 
-        private byte[] encode() throws IOException {
+        /**
+         * 编码为字节（页溢出用）。
+         *
+         * <p>包内可见而非 private：{@code decode} 的失败语义（注册名解不出必须抛，不得静默变空气）
+         * 是数据安全防线，需要能被直接测到——见 {@code RollbackLedgerTest}。完整的编码↔解码往返
+         * 需要真实方块注册表（纯 JUnit JVM 里 {@code Block.blockRegistry} 为空且注册要经 FML
+         * {@code GameData}），故那一条只能由实机覆盖。</p>
+         */
+        byte[] encode() throws IOException {
             ByteArrayOutputStream bytes = new ByteArrayOutputStream();
             DataOutputStream output = new DataOutputStream(bytes);
             output.writeInt(x);
@@ -208,7 +216,7 @@ public final class RollbackLedger implements AutoCloseable {
             return bytes.toByteArray();
         }
 
-        private static Record decode(byte[] data) throws IOException {
+        static Record decode(byte[] data) throws IOException {
             DataInputStream input = new DataInputStream(new ByteArrayInputStream(data));
             int x = input.readInt();
             int y = input.readInt();
