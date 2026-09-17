@@ -38,6 +38,7 @@ public final class AdventureModeAdapter implements PlacementModeAdapter {
 
     @Override
     public boolean restoreTileEntityData(Block block, TileEntityData tileEntityData) {
+        // 委托给生存实现：容器门控与生存一致（问扩展点，含第三方模组容器）
         return inventoryDelegate.restoreTileEntityData(block, tileEntityData);
     }
 

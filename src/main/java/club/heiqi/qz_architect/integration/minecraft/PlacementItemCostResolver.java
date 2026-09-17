@@ -86,7 +86,8 @@ public final class PlacementItemCostResolver {
             damage = itemDamageForPlacement(block, metadata);
         }
 
-        NBTTagCompound tileEntityNbt = VanillaContainerBlocks.isContainer(block)
+        NBTTagCompound tileEntityNbt = club.heiqi.qz_architect.integration.minecraft.gate.ContainerGateAdapters
+            .isContainer(block)
             ? null
             : decodeTileEntity(tileEntityData);
         return RequiredItemStack.of(item, damage, tileEntityNbt);

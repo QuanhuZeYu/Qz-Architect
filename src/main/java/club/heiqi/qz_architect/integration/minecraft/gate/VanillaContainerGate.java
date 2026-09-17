@@ -1,0 +1,34 @@
+package club.heiqi.qz_architect.integration.minecraft.gate;
+
+import club.heiqi.qz_architect.integration.minecraft.VanillaContainerBlocks;
+import net.minecraft.block.Block;
+
+/**
+ * 内置的原版容器门控贡献者：把既有 11 个原版容器清单接进扩展点。
+ *
+ * <p>它<b>不占用任何特权</b>——与第三方插件走同一条注册与查询路径。清单本体仍在
+ * {@link VanillaContainerBlocks}（那里有"为什么是这些方块"的说明），本类只做接线，
+ * 避免把清单复制成两份。</p>
+ */
+public final class VanillaContainerGate implements ContainerGateAdapter {
+
+    /** 单例：清单无状态。 */
+    public static final VanillaContainerGate INSTANCE = new VanillaContainerGate();
+
+    private VanillaContainerGate() {}
+
+    @Override
+    public boolean isContainer(Block block) {
+        return VanillaContainerBlocks.isVanillaContainer(block);
+    }
+
+    @Override
+    public String id() {
+        return "qz_architect:vanilla_containers";
+    }
+
+    @Override
+    public String toString() {
+        return id();
+    }
+}

@@ -27,6 +27,11 @@ public class CommonProxy {
         ArchitectItems.register();
         BlueprintCaptureNetwork.register();
         BlueprintPlacementNetwork.register();
+        // 扩展点的内置贡献者在这里注册（preInit = 第三方仍有机会注册之前）。
+        // 容器门控尤其重要：它决定"模组容器的物品栏内容是否会被克隆进世界"，
+        // 漏掉内置清单会让原版容器也开始复制物品——这是数据安全边界，不是体验问题。
+        club.heiqi.qz_architect.integration.minecraft.gate.ContainerGateAdapters.register(
+            club.heiqi.qz_architect.integration.minecraft.gate.VanillaContainerGate.INSTANCE);
     }
 
     public void init(FMLInitializationEvent event) {

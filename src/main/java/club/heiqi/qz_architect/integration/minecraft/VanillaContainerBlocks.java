@@ -11,13 +11,27 @@ import net.minecraft.init.Blocks;
  * 判定用方块枚举（注册表身份），不读世界 TileEntity；但身份来自已注册的原版方块，纯 JUnit JVM 里
  * 注册表可访问但为空（{@code Blocks} 的方块字段全为 null；注册要经 FML {@code GameData}，测试 JVM
  * 没有 LaunchClassLoader），因此本清单与
- * 生存/冒险丢弃、创造保留的 NBT 门控当前无自动化证据，改动后需实机验证。
+ * 生存/冒险丢弃、创造保留的 NBT 门控当前无自动化证据，改动后需实机验证。</p>
+ *
+ * <p><b>查询入口不是本类</b>：门控是可扩展的（模组容器遍地都是，见
+ * {@link club.heiqi.qz_architect.integration.minecraft.gate.ContainerGateAdapters}），
+ * 本类只是"原版清单"这一份内置贡献者的实现。调用方应当问扩展点，而不是直接问本类——
+ * 直接问会绕过第三方注册的模组容器，把它们的内容照旧克隆进世界（物品复制路径）。</p>
  */
 public final class VanillaContainerBlocks {
 
     private VanillaContainerBlocks() {}
 
-    public static boolean isContainer(Block block) {
+    /**
+     * 原版清单判定。
+     *
+     * <p>只应由 {@code VanillaContainerGate} 调用；其它调用点请改用
+     * {@code ContainerGateAdapters.isContainer}（并集语义，含第三方贡献者）。</p>
+     *
+     * @param block 方块
+     * @return 是否属于原版容器清单
+     */
+    public static boolean isVanillaContainer(Block block) {
         return block == Blocks.chest
             || block == Blocks.trapped_chest
             || block == Blocks.furnace
