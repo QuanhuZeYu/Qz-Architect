@@ -32,9 +32,11 @@ import net.minecraft.world.World;
  * 留在本类</b>——它们是对不可信输入的裁决，外包出去等于把数据安全防线交给插件（见
  * {@link TileEntityCodec} 的类注释）。无人接管时逐位等于原版行为（回归用例固定）。</p>
  *
- * <p><b>两个方向都判限额</b>：读入侧在把字节交给插件之前判（{@link #decodeWithin}），采集侧在把
- * payload 落成蓝图之前判（{@link #encodeForStorage}）——少了采集侧那一半，插件能造出<b>本端读不回</b>
- * 的档案（独立审查实测过：插件产出 6 MB payload 被原样接受，读回时超限）。</p>
+ * <p><b>两个方向都判限额，且写出侧取两个键的较小者</b>：读入侧在把字节交给插件之前判
+ * （{@link #decodeWithin}），采集与变换侧在把 payload 落成蓝图之前判（{@link #encodeForStorage}、
+ * {@link #transformSkull}）——少了写出侧那一半，插件能造出<b>本端读不回</b>的档案（独立审查实测过：
+ * 插件产出 6 MB payload 被原样接受）。而写出侧若只按解压上限判，(1 MiB, 4 MiB] 区间仍会「采得下、
+ * 读不回」（wire 上限由 {@code QzbpBinaryCodec} 判），因此 {@link #storageByteBudget} 取两者较小者。</p>
  *
  * <p><b>规范形态</b>：读入路径为"限额 + 结构校验 → {@link #canonical}"，因此比较（{@code matches}）
  * 与恢复（{@code apply}）看到的是同一形态；<b>坐标始终由核心在解析之后写入</b>，插件改写不了目标格。
@@ -109,8 +111,22 @@ public final class MinecraftTileEntityDataAdapter {
     TileEntityData encodeForStorage(NBTTagCompound nbt) throws IOException {
         byte[] payload = encode(nbt);
         int[] limits = effectiveLimits();
-        requireWithinBudget(payload, limits[0], limits[1]);
+        requireWithinBudget(payload, limits[0], storageByteBudget(limits[1]));
         return new TileEntityData(payload);
+    }
+
+    /**
+     * 写出侧的字节预算：<b>wire / 存储上限与解压上限取较小者</b>。
+     *
+     * <p>当前 QZBP wire 的 TE payload <b>未压缩</b>，同一份字节因此同时受两个键约束：读回时的
+     * wire 上限 {@code maxTileEntityPayloadBytes}（默认 1 MiB，由 {@code QzbpBinaryCodec} 判）
+     * 与解码时的解压上限 {@code maxDecompressedTileEntityPayloadBytes}（默认 4 MiB，由本类判）。
+     * 只按后者判会让 (1 MiB, 4 MiB] 区间的 payload「<b>采得下、读不回</b>」——独立审查用探针实测
+     * 1,052,710 字节正是这种情形（采集与 {@code validate} 都放行，落盘后读回被拒）。</p>
+     */
+    static int storageByteBudget(int decodeByteLimit) {
+        return Math.min(club.heiqi.qz_architect.integration.ServerPlacementConfig
+            .getMaxTileEntityPayloadBytes(), decodeByteLimit);
     }
 
     /**
@@ -181,7 +197,9 @@ public final class MinecraftTileEntityDataAdapter {
      * 即 {@code TileEntityCodec.onApply}）。也就是说"变换不做 schema 迁移"这个曾经写在注释里的
      * 说法与实现相反：插件若在 {@code onApply} 里迁移 schema，变换路径同样会迁移。要求不变——
      * 钩子必须<b>确定且幂等</b>（同一 payload 重复经过得到同一结果）。
-     * 产出侧额外做一件事：重新编码后<b>再过一次预算</b>，避免变换把 payload 推出限额。</p>
+     * 产出侧额外做一件事：<b>需要改写时</b>重新编码后过一次写出预算，避免变换把 payload 推出限额；
+     * 两个提前返回分支（无需变换 / 目标与源相同）返回的是<b>刚过完读入限额的原 payload</b>，
+     * 不再重复判定。</p>
      */
     static TileEntityData transformSkull(
         TileEntityData data,
@@ -219,7 +237,7 @@ public final class MinecraftTileEntityDataAdapter {
         // 见方法注释）或字段长度变化都能造出本端读不回的结果（独立审查实测：注入 5 MB 后直接落成
         // payload，超限却无人拦）。
         byte[] payload = encode(nbt);
-        requireWithinBudget(payload, limits[0], limits[1]);
+        requireWithinBudget(payload, limits[0], storageByteBudget(limits[1]));
         return new TileEntityData(payload);
     }
 
@@ -363,9 +381,13 @@ public final class MinecraftTileEntityDataAdapter {
     static void requireWithinBudget(byte[] payload, int maxNbtDepth, int maxDecompressedBytes)
         throws MalformedBlueprintException {
         if (payload.length > maxDecompressedBytes) {
+            // 读入侧只判解压上限（wire 上限由 QzbpBinaryCodec 在读回时判）；写出侧传进来的是两者较小者，
+            // 因此这条消息对两个方向都成立：它就是本次判定的字节预算
             throw new MalformedBlueprintException(
-                "TileEntity NBT payload is " + payload.length + " bytes and exceeds the decompressed limit of "
-                    + maxDecompressedBytes + "; lower maxDecompressedTileEntityPayloadBytes or shrink the blueprint");
+                "TileEntity NBT payload is " + payload.length + " bytes and exceeds the payload byte limit of "
+                    + maxDecompressedBytes
+                    + " (maxTileEntityPayloadBytes / maxDecompressedTileEntityPayloadBytes, whichever is smaller)"
+                    + "; raise the limit or shrink the blueprint");
         }
         NbtDepthScanner.requireDepth(payload, maxNbtDepth);
     }

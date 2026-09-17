@@ -1,18 +1,20 @@
 package club.heiqi.qz_architect.integration.minecraft;
 
 import java.io.IOException;
+import java.lang.reflect.Constructor;
 
 import club.heiqi.qz_architect.blueprint.model.TileEntityData;
+import club.heiqi.qz_architect.integration.minecraft.LegacyBlockStateAdapter.ResolvedState;
 import net.minecraft.block.Block;
+import net.minecraft.item.Item;
 import net.minecraft.nbt.NBTTagCompound;
 
 /**
- * 测试源内的桥：把包内可见的「计价门控判据」暴露给 {@code ...minecraft.gate} 包的用例。
+ * 测试源内的桥：把「计价链路里包内可见的接缝」暴露给 {@code ...minecraft.gate} 包的用例。
  *
- * <p><b>为什么需要它</b>：门控接线（{@code PlacementItemCostResolver.tileEntityNbtForCost}）是
- * 包内可见的，而门控注册表是进程级单例、冻结不可重开——只有 {@code ContainerGateAdaptersTest}
- * 能在冻结前注册贡献者，可它不在同一个包里。把判据改成 public 等于为测试放宽生产 API，
- * 因此在测试源里放一层桥：生产可见性不变，接线仍可被承重用例覆盖。</p>
+ * <p><b>为什么需要它</b>：门控注册表是进程级单例、冻结不可重开——只有 {@code ContainerGateAdaptersTest}
+ * 能在冻结前注册贡献者，可它不在同一个包里。把生产判据改成 public 等于为测试放宽 API，因此在测试源里
+ * 放一层桥：生产可见性不变，链路仍可被承重用例覆盖。</p>
  */
 public final class CostSeamTestBridge {
 
@@ -22,5 +24,29 @@ public final class CostSeamTestBridge {
     public static NBTTagCompound tileEntityNbtForCost(Block block, int metadata, TileEntityData data)
         throws IOException {
         return PlacementItemCostResolver.tileEntityNbtForCost(block, metadata, data);
+    }
+
+    /**
+     * 跑<b>完整的</b> {@code resolve} 并把结果里的 TE NBT 取出来（没有需求时为 null）。
+     *
+     * <p>物品形态由调用方注入（{@link PlacementItemCostResolver.ItemLookup}），因此不需要已初始化的
+     * 原版物品注册表；这样"状态 → metadata → 门控 → 需求堆"这条<b>调用点</b>链路才有防线——独立审查
+     * 的变异实测过：在调用点把 metadata 写死、或整段绕开判据，全量用例曾全绿。</p>
+     *
+     * @param block    目标方块
+     * @param metadata 目标 metadata
+     * @param item     注入的物品形态（非 null，否则提前返回免费分支）
+     * @param data     蓝图 TE NBT
+     * @return 需求堆携带的 TE NBT；受门控 / 无需求时为 null
+     */
+    public static NBTTagCompound resolveTileEntityNbt(Block block, int metadata, Item item, TileEntityData data)
+        throws Exception {
+        PlacementItemCostResolver resolver = new PlacementItemCostResolver((queried, queriedMetadata) -> item);
+        Constructor<ResolvedState> constructor =
+            ResolvedState.class.getDeclaredConstructor(Block.class, int.class);
+        constructor.setAccessible(true);
+        ResolvedState state = constructor.newInstance(block, Integer.valueOf(metadata));
+        RequiredItemStack required = resolver.resolve(state, data);
+        return required == null ? null : required.getTileEntityNbt();
     }
 }

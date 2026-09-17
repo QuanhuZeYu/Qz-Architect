@@ -1,6 +1,7 @@
 package club.heiqi.qz_architect.integration.minecraft.gate;
 
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
@@ -34,10 +35,18 @@ import net.minecraft.nbt.NBTTagCompound;
  * （本类既有的 {@code new Block(Material.rock) {}}），因此调用点级用例在这里是可达的。</p>
  *
  * <p>进程级单例且冻结不可重开，故用 {@link FixMethodOrder} 把冻结用例压到最后。</p>
+ *
+ * <p><b>隐含前提（如实登记）</b>：本类<b>假定</b>自己之前没有别的类往门控注册表里注册"对任何输入都
+ * 说是容器"的贡献者、也没有冻结它——那样 {@code b}（PLAIN 不是容器）、{@code e}/{@code g}
+ * （metadata+1 不受门控）与整类都会失败（独立审查的污染/顺序探针复现过）。当前 46 个测试类里没有
+ * 这样的消费者，八种执行顺序实测均绿；要根治需给测试任务加 {@code forkEvery} 或把 fixture 改成
+ * "登记前后取增量"的形态，本轮不做，先把前提写在这里。</p>
  */
 @FixMethodOrder(MethodSorters.NAME_ASCENDING)
 public class ContainerGateAdaptersTest {
 
+    private static final net.minecraft.item.Item GATE_ITEM =
+        new net.minecraft.item.Item().setUnlocalizedName("test:gate_seam_item");
     private static final Block PLAIN = new Block(Material.rock) {};
     private static final Block MODDED_CHEST = new Block(Material.wood) {};
     private static final Block MODDED_MACHINE = new Block(Material.iron) {};
@@ -179,6 +188,14 @@ public class ContainerGateAdaptersTest {
             CostSeamTestBridge.tileEntityNbtForCost(MODDED_MACHINE, MACHINE_CONTAINER_METADATA, data));
         assertTrue("同一方块别的 metadata：照常带 NBT",
             CostSeamTestBridge.tileEntityNbtForCost(MODDED_MACHINE, MACHINE_CONTAINER_METADATA + 1, data) != null);
+
+        // 再压一层：整条 resolve（状态 → metadata → 门控 → 需求堆）也要承重。物品形态由桥注入，
+        // 因此这条断言不依赖已初始化的原版物品注册表
+        assertNotNull("前置：注入物品形态后确实产生了需求",
+            CostSeamTestBridge.resolveTileEntityNbt(
+                MODDED_MACHINE, MACHINE_CONTAINER_METADATA + 1, GATE_ITEM, data));
+        assertNull("整条 resolve 链路：受门控的格不带 NBT",
+            CostSeamTestBridge.resolveTileEntityNbt(MODDED_MACHINE, MACHINE_CONTAINER_METADATA, GATE_ITEM, data));
     }
 
     private static NBTTagCompound sampleTileEntity() {

@@ -17,6 +17,7 @@ import org.junit.Test;
 
 import club.heiqi.qz_architect.blueprint.io.MalformedBlueprintException;
 import club.heiqi.qz_architect.blueprint.model.TileEntityData;
+import club.heiqi.qz_architect.integration.ServerPlacementConfig;
 import club.heiqi.qz_architect.integration.minecraft.te.TileEntityCodec;
 import club.heiqi.qz_architect.integration.minecraft.te.TileEntityCodecs;
 import net.minecraft.entity.Entity;
@@ -41,9 +42,13 @@ import net.minecraft.world.WorldType;
  *   <li><b>插件只在 NBT 层</b>——拿到的是已解析的 compound，返回值被用作规范形态，null 一律拒绝。</li>
  * </ol>
  *
- * <p><b>本类不覆盖</b>：{@code apply} / {@code matches} 需要真实 {@code World}（构造一个够用的
- * {@code World} 子类不现实），"坐标由核心在解析后写入"这条不变量因此在纯 JVM 下<b>无证据</b>，
- * 需实机验证；这类边界如实登记，不用"读代码看起来对"冒充验证。</p>
+ * <p><b>本类覆盖到哪</b>：{@code capture} 走 {@link StubWorld}（只实现 {@code World} 的三个抽象方法
+ * 加两个方块实体槽位方法）跑真实路径；"坐标由核心在解析之后写入"这条不变量也已由
+ * {@code rCoreWritesTargetCoordinatesAfterPluginProcessing} 在纯 JVM 下钉住。</p>
+ *
+ * <p><b>本类仍不覆盖</b>：{@code matches} 与 FINALIZE 全流程、真实世界下的区块前置与坐标映射
+ * （桩的 {@code getTileEntity} 忽略坐标）、以及插件钩子在真实整合包数据上的行为。这些只能实机验证，
+ * 如实登记，不用"读代码看起来对"冒充验证。</p>
  */
 public class MinecraftTileEntityDataAdapterTest {
 
@@ -191,8 +196,9 @@ public class MinecraftTileEntityDataAdapterTest {
         MalformedBlueprintException failure = assertThrows(
             "超限载荷必须在存储之前被拒（否则产出本端读不回的蓝图）",
             MalformedBlueprintException.class, () -> FIXED.encodeForStorage(huge));
-        assertTrue("报错要说清是字节上限：" + failure.getMessage(),
-            failure.getMessage().contains("exceeds the decompressed limit"));
+        assertTrue("报错要说清是字节预算（两个键取较小者）：" + failure.getMessage(),
+            failure.getMessage().contains("exceeds the payload byte limit")
+                && failure.getMessage().contains("whichever is smaller"));
 
         assertTrue("同一判据不得误伤正常载荷",
             FIXED.encodeForStorage(sample("test:te_small")).getPayload().length > 0);
@@ -262,9 +268,69 @@ public class MinecraftTileEntityDataAdapterTest {
                 new TileEntityData(payload(inflatedSkull())), 0, 1));
     }
 
+    /**
+     * 写出侧字节预算是「wire / 存储上限」与「解压上限」的<b>较小者</b>。
+     *
+     * <p>只按解压上限判，会让 (1 MiB, 4 MiB] 区间「采得下、读不回」——独立审查用探针实测过
+     * 1,052,710 字节：采集与 {@code validate} 都放行，落盘后读回被 QZBP 的 wire 上限拒绝。</p>
+     */
+    @Test
+    public void qStorageBudgetIsTheSmallerOfWireAndDecompressedLimits() throws IOException {
+        int wireLimit = ServerPlacementConfig.getMaxTileEntityPayloadBytes();
+        // 解压上限放到 8 MiB：这样"被拒"只可能来自 wire/存储上限
+        MinecraftTileEntityDataAdapter generousDecode = new MinecraftTileEntityDataAdapter(16, 8 * 1024 * 1024);
+
+        NBTTagCompound overWire = sample("test:te_over_wire");
+        overWire.setByteArray("Pad", new byte[wireLimit + 4096]);
+        assertThrows("超过 wire / 存储上限的载荷必须被拒（否则采得下、读不回）",
+            MalformedBlueprintException.class, () -> generousDecode.encodeForStorage(overWire));
+
+        NBTTagCompound withinWire = sample("test:te_within_wire");
+        withinWire.setByteArray("Pad", new byte[Math.max(1, wireLimit / 2)]);
+        TileEntityData accepted = generousDecode.encodeForStorage(withinWire);
+        assertTrue("wire 上限内的载荷必须放行，且放行结果必须能被读回侧的同一上限接受（两侧口径钉在一起）",
+            accepted.getPayload().length <= ServerPlacementConfig.decodePolicy().getMaxTileEntityPayloadBytes());
+    }
+
+    /**
+     * 「坐标由核心在解析之后写入」——插件改写不了目标格。
+     *
+     * <p>这条不变量此前登记为「纯 JVM 无证据」；可写的 {@code World} 桩（覆盖
+     * {@code setTileEntity} / {@code removeTileEntity}）加上自洽读写的探针实体后，它可以在纯 JVM 下
+     * 被钉住。插件在 {@code onApply} 里把坐标写成 999，核心仍在解析之后按目标格写入。</p>
+     *
+     * <p>注意：插件写坏坐标会让随后的 {@code matches} 如实报"不一致"（该格判定失败），这是插件违反
+     * 契约的后果；此处只断言核心写下的坐标不被插件左右。</p>
+     */
+    @Test
+    public void rCoreWritesTargetCoordinatesAfterPluginProcessing() throws IOException {
+        TileEntityCodecs.register(Collections.singletonList(PROBE_ENTITY_ID), new HijackingCodec("test:probe-hijack"));
+
+        StubWorld world = new StubWorld(null);
+        TileEntityData data = new TileEntityData(payload(probeNbt(8)));
+
+        FIXED.apply(world, 7, 8, 9, data);
+
+        TileEntity restored = world.getTileEntity(7, 8, 9);
+        assertTrue("实体必须被真的创建出来", restored != null);
+        assertEquals("插件把坐标写成 999，核心必须在解析之后按目标格重写 x", 7, restored.xCoord);
+        assertEquals("y", 8, restored.yCoord);
+        assertEquals("z", 9, restored.zCoord);
+    }
+
+    private static NBTTagCompound probeNbt(int padding) {
+        NBTTagCompound nbt = new NBTTagCompound();
+        nbt.setString("id", PROBE_ENTITY_ID);
+        nbt.setByteArray("Pad", new byte[padding]);
+        return nbt;
+    }
+
     private static final String PROBE_ENTITY_ID = "qz_architect:test_probe_te";
 
     static {
+        // 注意：下面两个注册是**整个测试 JVM** 的（进程级单例）——探针实体映射与头颅插件都常驻。
+        // 插件只在载荷带 QzMigrate / QzInflate 触发字段时动手，故不会影响其它测试类；
+        // 将来若有用例真的用这两个触发字段，需要先在这里协调。
         // writeToNBT 要求实体类已映射（未映射时原版直接抛 RuntimeException）
         TileEntity.addMapping(ProbeTileEntity.class, PROBE_ENTITY_ID);
         // 同一实体 id 上同优先级只允许一个贡献者（注册表 fail-fast），因此两个变换用例共用一个插件，
@@ -445,7 +511,12 @@ public class MinecraftTileEntityDataAdapterTest {
      */
     public static final class ProbeTileEntity extends TileEntity {
 
-        private final int padding;
+        private int padding;
+
+        /** 原版 {@code createAndLoadEntity} 需要无参构造。 */
+        public ProbeTileEntity() {
+            this(0);
+        }
 
         ProbeTileEntity(int padding) {
             this.padding = padding;
@@ -456,6 +527,13 @@ public class MinecraftTileEntityDataAdapterTest {
             super.writeToNBT(compound);
             compound.setByteArray("Pad", new byte[padding]);
         }
+
+        @Override
+        public void readFromNBT(NBTTagCompound compound) {
+            super.readFromNBT(compound);
+            // 读写自洽：apply 之后 matches 才能如实相等（否则探针会恒定判不一致）
+            this.padding = compound.hasKey("Pad", 7) ? compound.getByteArray("Pad").length : 0;
+        }
     }
 
     /**
@@ -465,7 +543,7 @@ public class MinecraftTileEntityDataAdapterTest {
      */
     private static final class StubWorld extends World {
 
-        private final TileEntity tileEntity;
+        private TileEntity tileEntity;
 
         private StubWorld(TileEntity tileEntity) {
             super(null, "qz_architect_test_world", (WorldProvider) null,
@@ -477,6 +555,17 @@ public class MinecraftTileEntityDataAdapterTest {
         @Override
         public TileEntity getTileEntity(int x, int y, int z) {
             return tileEntity;
+        }
+
+        /** 覆盖方块实体槽位：绕开真实 World 的区块查询（桩没有区块）。 */
+        @Override
+        public void setTileEntity(int x, int y, int z, TileEntity entity) {
+            this.tileEntity = entity;
+        }
+
+        @Override
+        public void removeTileEntity(int x, int y, int z) {
+            this.tileEntity = null;
         }
 
         @Override
@@ -527,6 +616,39 @@ public class MinecraftTileEntityDataAdapterTest {
         @Override
         public String toString() {
             return id();
+        }
+    }
+
+    /** 违约插件：在 {@code onApply} 里改写目标坐标，用来验证"坐标由核心在解析之后写入"。 */
+    private static final class HijackingCodec implements TileEntityCodec {
+
+        private final String name;
+
+        private HijackingCodec(String name) {
+            this.name = name;
+        }
+
+        @Override
+        public String id() {
+            return name;
+        }
+
+        @Override
+        public NBTTagCompound onCapture(NBTTagCompound nbt) {
+            return nbt;
+        }
+
+        @Override
+        public NBTTagCompound onApply(NBTTagCompound nbt) {
+            nbt.setInteger("x", 999);
+            nbt.setInteger("y", 999);
+            nbt.setInteger("z", 999);
+            return nbt;
+        }
+
+        @Override
+        public String toString() {
+            return name;
         }
     }
 

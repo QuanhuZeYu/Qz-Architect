@@ -47,6 +47,33 @@ import net.minecraft.nbt.NBTTagCompound;
  */
 public final class PlacementItemCostResolver {
 
+    private final ItemLookup itemLookup;
+
+    /** 生产路径：物品形态来自原版映射表（{@link #placementItem}）。 */
+    public PlacementItemCostResolver() {
+        this(null);
+    }
+
+    /**
+     * 注入口（包内可见）：把"方块 → 物品形态"换成调用方给的答案，从而**不依赖已初始化的原版
+     * 物品注册表**跑通整条计价链路。
+     *
+     * <p>存在的理由是可验证性：{@code resolve} 的后半段（门控 + TE NBT 组装）原本在纯 JVM 里
+     * 到不了——{@code Item.getItemFromBlock} 恒 null，于是"无物品形态即免费"提前返回，门控那一行
+     * 永远不执行（独立审查的变异实测：把调用点的 metadata 写死或整段绕开判据，全量用例曾全绿）。
+     * 生产代码仍只用无参构造；本入口不改变任何默认语义。</p>
+     */
+    PlacementItemCostResolver(ItemLookup itemLookup) {
+        this.itemLookup = itemLookup;
+    }
+
+    /** 物品形态查询入口；默认实现是原版映射表。 */
+    interface ItemLookup {
+
+        /** @return 该方块的放置物品；没有物品形态时返回 null */
+        Item itemFor(Block block, int metadata);
+    }
+
     /**
      * 返回该位置所需的物品；当位置免费时返回 null（空气、成对方块的上半部分、
      * 没有任何已注册物品形态的方块）。
@@ -79,7 +106,7 @@ public final class PlacementItemCostResolver {
             item = priced.getItem();
             damage = priced.getDamage();
         } else {
-            item = placementItem(block);
+            item = itemLookup == null ? placementItem(block) : itemLookup.itemFor(block, metadata);
             if (item == null) {
                 // 完全没有物品形态：免费放置，无需求且不消耗。
                 return null;
@@ -220,16 +247,6 @@ public final class PlacementItemCostResolver {
     }
 
     /**
-     * 计价只关心"这一格里有没有容器内容"，因此这里独立解一次 NBT。
-     *
-     * <p><b>这是第二条解码路径，与 {@code MinecraftTileEntityDataAdapter} 的口径不同</b>：本方法
-     * <b>不做</b>限额判定、也<b>不</b>经过 TE 编解码扩展点的规范形态。当前成立的前提是调用顺序——
-     * 放置作业在同一个格子上先 {@code validateTileEntityData}（按运行态限额校验）再调
-     * {@code resolve}（{@code ServerBlueprintPlacementManager:713 → 722}），所以到达这里的 payload
-     * 一定已经过限额。若将来调整这段顺序、或让本方法在别处被调用，<b>必须</b>补上同样的限额判定，
-     * 否则这里会变成绕过加固层的入口。</p>
-     */
-    /**
      * 计价用的 TE NBT：受容器门控的格<b>不带</b> NBT，其余按原样解码。
      *
      * <p>包内可见以便同包用例直接压这条判据（走 {@code resolve} 全路径需要已初始化的物品注册表，
@@ -250,6 +267,16 @@ public final class PlacementItemCostResolver {
         return decodeTileEntity(data);
     }
 
+    /**
+     * 计价只关心"这一格里有没有容器内容"，因此这里独立解一次 NBT。
+     *
+     * <p><b>本方法不做限额判定，也不经过 TE 编解码扩展点的规范形态</b>——它是第二条解码路径，
+     * 与 {@code MinecraftTileEntityDataAdapter} 的口径不同。当前成立的前提是调用顺序：放置作业在
+     * 同一个格子上先 {@code validateTileEntityData}（按运行态限额校验）再调 {@code resolve}
+     * （{@code ServerBlueprintPlacementManager:713 → 722}），所以到达这里的 payload 一定已经过限额。
+     * 若将来调整这段顺序、或让本方法在别处被调用，<b>必须</b>补上同样的限额判定，否则这里会变成
+     * 绕过加固层的入口。</p>
+     */
     private static NBTTagCompound decodeTileEntity(TileEntityData data) throws IOException {
         if (data == null) {
             return null;

@@ -175,6 +175,16 @@ public final class QzbpBinaryCodec {
         return header;
     }
 
+    /**
+     * 写一个 cell（含其 TE payload）。
+     *
+     * <p><b>本方法不复核单条 payload 的字节限额</b>：写出侧的上限由数据来源保证——捕获与语义变换都
+     * 在落成 payload 之前按「wire / 存储上限与解压上限取较小者」判过（
+     * {@code MinecraftTileEntityDataAdapter.encodeForStorage}），读入侧另有
+     * {@link #readCell} 路径上的 wire 上限判定。因此这里只做字节搬运。
+     * 若将来新增"不经过那条判据"的来源（例如直接把外部字节塞进 {@code CubicCell}），
+     * <b>必须</b>在这一层补判，否则会写出自己读不回的档案（独立审查登记备查项）。</p>
+     */
     private static void writeCell(OutputStream output, CubicCell cell) throws IOException {
         VarInts.writeVarUInt63(output, cell.getPaletteCount());
         for (int paletteId = 1; paletteId < cell.getPaletteCount(); paletteId++) {

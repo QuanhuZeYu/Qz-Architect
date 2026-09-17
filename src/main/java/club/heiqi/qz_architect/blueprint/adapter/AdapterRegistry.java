@@ -61,7 +61,8 @@ public final class AdapterRegistry<T> {
      * @param acceptedTypes 该插件声明负责的内容 ID
      * @param adapter       插件实例
      * @throws IllegalStateException    注册表已冻结，或同一 ID 上已有<b>同优先级</b>贡献者
-     * @throws IllegalArgumentException 入参为空
+     * @throws IllegalArgumentException 入参为空、{@code acceptedTypes} 为 null、或同一次注册里重复列了
+     *                                  同一个内容 ID（与三参重载同一条判据）
      */
     public void register(Iterable<String> acceptedTypes, T adapter) {
         register(acceptedTypes, adapter, DEFAULT_PRIORITY);
