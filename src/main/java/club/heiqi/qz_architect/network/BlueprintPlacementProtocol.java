@@ -401,7 +401,8 @@ public final class BlueprintPlacementProtocol {
         /**
          * @param requestId     请求 id
          * @param status        终态码
-         * @param changedBlocks 已写入方块数
+         * @param changedBlocks 需要改变的格数（SNAPSHOT 阶段判定；失败与回滚路径也回执同一个数，
+         *                      不代表实际写入量）
          */
         public Result(long requestId, Status status, long changedBlocks) {
             this(requestId, status, changedBlocks, ResultDetail.none());
@@ -410,7 +411,8 @@ public final class BlueprintPlacementProtocol {
         /**
          * @param requestId     请求 id
          * @param status        终态码
-         * @param changedBlocks 已写入方块数
+         * @param changedBlocks 需要改变的格数（SNAPSHOT 阶段判定；失败与回滚路径也回执同一个数，
+         *                      不代表实际写入量）
          * @param detail        定位载荷
          */
         public Result(long requestId, Status status, long changedBlocks, ResultDetail detail) {

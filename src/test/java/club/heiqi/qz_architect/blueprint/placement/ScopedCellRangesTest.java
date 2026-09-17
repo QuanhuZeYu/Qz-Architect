@@ -11,10 +11,16 @@ import java.util.Set;
 
 import org.junit.Test;
 
+import club.heiqi.qz_architect.blueprint.model.Blueprint;
 import club.heiqi.qz_architect.blueprint.model.BlueprintHeader;
+import club.heiqi.qz_architect.blueprint.model.BlueprintState;
 import club.heiqi.qz_architect.blueprint.model.CellRange;
 import club.heiqi.qz_architect.blueprint.model.ContentId;
 import club.heiqi.qz_architect.blueprint.model.CubicCell;
+import club.heiqi.qz_architect.blueprint.model.PaletteIdVolume;
+import club.heiqi.qz_architect.blueprint.transform.OrthogonalTransform;
+import club.heiqi.qz_architect.integration.minecraft.LegacyBlockStateAdapter;
+import club.heiqi.qz_architect.integration.minecraft.TransformedPlacementCursor;
 
 /**
  * 作用域 → cell 网格的映射。
@@ -130,6 +136,86 @@ public class ScopedCellRangesTest {
     }
 
     /**
+     * 「客户端域 == 服务端域」的交叉断言。
+     *
+     * <p>服务端遍历用的是 {@link ScopedPlacementCursor}（域内索引 → 域内坐标 → 源 cursor），客户端预览用的是
+     * {@link ScopedCellRanges}（作用域 → 每 cell 局部范围）。两条路径必须落在同一组格上：这里把两边各自展开
+     * 成蓝图局部坐标集合逐一比对——它是「预览读数与服务端事务边界同域」最直接的证据。</p>
+     */
+    @Test
+    public void clientCellRangesCoverExactlyTheServerCursorDomain() {
+        long sizeX = 17L;
+        long sizeY = 33L;
+        long sizeZ = 17L;
+        Blueprint blueprint = emptyBlueprint(sizeX, sizeY, sizeZ);
+        TransformedPlacementCursor source = new TransformedPlacementCursor(
+            blueprint, OrthogonalTransform.identity(), new LegacyBlockStateAdapter());
+        PlacementScope scope = PlacementScope.of(
+            PlacementScope.AXIS_Y, 10, 10, sizeX, sizeY, sizeZ);
+        ScopedPlacementCursor serverCursor = new ScopedPlacementCursor(source, scope);
+        ScopedCellRanges clientRanges = ScopedCellRanges.of(scope, blueprint.getHeader());
+
+        assertEquals(sizeX * sizeZ, serverCursor.getVolume());
+        Set<Long> serverDomain = new HashSet<Long>();
+        for (long index = 0L; index < serverCursor.getVolume(); index++) {
+            serverDomain.add(Long.valueOf(index(
+                scope.offsetX() + serverCursor.domainX(index),
+                scope.offsetY() + serverCursor.domainY(index),
+                scope.offsetZ() + serverCursor.domainZ(index),
+                sizeX, sizeZ)));
+        }
+
+        Set<Long> clientDomain = new HashSet<Long>();
+        for (long cell = 0L; cell < blueprint.getHeader().getCellCount(); cell++) {
+            CellRange range = clientRanges.range(cell);
+            if (range == null) {
+                continue;
+            }
+            long cellStartX = blueprint.getHeader().getCellX(cell) * CubicCell.EDGE;
+            long cellStartY = blueprint.getHeader().getCellY(cell) * CubicCell.EDGE;
+            long cellStartZ = blueprint.getHeader().getCellZ(cell) * CubicCell.EDGE;
+            for (int y = range.minY(); y < range.maxY(); y++) {
+                for (int z = range.minZ(); z < range.maxZ(); z++) {
+                    for (int x = range.minX(); x < range.maxX(); x++) {
+                        clientDomain.add(Long.valueOf(index(
+                            cellStartX + x, cellStartY + y, cellStartZ + z, sizeX, sizeZ)));
+                    }
+                }
+            }
+        }
+        assertEquals(serverDomain, clientDomain);
+        assertEquals(sizeX * sizeZ, clientDomain.size());
+    }
+
+    /** 作用域描述的是一段子体积：偏移、尺寸与体积是服务端事务 bounds 的输入。 */
+    @Test
+    public void scopeOffsetsAndSizesDescribeTheSubVolume() {
+        PlacementScope scope = PlacementScope.of(PlacementScope.AXIS_Y, 5, 40, 4, 48, 4);
+
+        assertFalse(scope.isFull());
+        assertEquals(0L, scope.offsetX());
+        assertEquals(5L, scope.offsetY());
+        assertEquals(0L, scope.offsetZ());
+        assertEquals(4L, scope.sizeX());
+        assertEquals(36L, scope.sizeY());
+        assertEquals(4L, scope.sizeZ());
+        assertEquals(36L * 4L * 4L, scope.volume());
+        assertTrue(scope.contains(0, 5, 0));
+        assertTrue(scope.contains(3, 40, 3));
+        assertFalse(scope.contains(0, 4, 0));
+        assertFalse(scope.contains(0, 41, 0));
+
+        PlacementScope full = PlacementScope.full(4, 48, 4);
+        assertTrue(full.isFull());
+        assertEquals(4L * 48L * 4L, full.volume());
+
+        assertThrows(IllegalArgumentException.class,
+            () -> PlacementScope.of(PlacementScope.AXIS_Y, 0, 48, 4, 48, 4));
+        assertThrows(IllegalArgumentException.class,
+            () -> PlacementScope.of(3, 0, 0, 4, 48, 4));
+    }
+
+    /**
      * 「客户端域 == 作用域」这条不变量本身。
      *
      * <p>逐 cell 的字面期望只能钉住算得出来的那几个用例；这里改成性质断言：把各 cell 的局部范围映射回
@@ -199,6 +285,24 @@ public class ScopedCellRangesTest {
     /** 蓝图局部坐标 → 线性索引（X 内层、Z 中层、Y 外层）。 */
     private static long index(long x, long y, long z, long sizeX, long sizeZ) {
         return (y * sizeZ + z) * sizeX + x;
+    }
+
+    /** 覆盖全部派生 cell 的空蓝图（跨 16 边界的尺寸需要多个 cell）。 */
+    private static Blueprint emptyBlueprint(long sizeX, long sizeY, long sizeZ) {
+        BlueprintHeader header = new BlueprintHeader(ContentId.parse("test:cross"), "Cross", sizeX, sizeY, sizeZ);
+        Blueprint.Builder builder = Blueprint.builder(header);
+        for (long cell = 0L; cell < header.getCellCount(); cell++) {
+            builder.append(emptyCell());
+        }
+        return builder.build();
+    }
+
+    private static CubicCell emptyCell() {
+        PaletteIdVolume.Builder ids = new PaletteIdVolume.Builder(CubicCell.VOLUME, 1);
+        for (int index = 0; index < CubicCell.VOLUME; index++) {
+            ids.append(0);
+        }
+        return new CubicCell(new BlueprintState[] { BlueprintState.empty() }, ids.freeze());
     }
 
     private static BlueprintHeader header(long sizeX, long sizeY, long sizeZ) {
