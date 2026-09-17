@@ -113,6 +113,10 @@ public final class AdapterRegistry<T> {
             }
             entries.add(new Entry<T>(adapter, type, priority));
         }
+        // **必须让惰性索引失效**：索引是"该 ID 上优先级最高者"的快照，新注册（尤其是更高优先级的
+        // 覆盖注册）会改变胜者。漏掉这一步的后果是"注册了却没生效"——而且只在索引此前已被查询过时
+        // 出现，属于典型的"时好时坏"。（本行由 MaterialCostAdaptersTest 的优先级用例抓出来。）
+        index = null;
         revision++;
     }
 
@@ -133,6 +137,8 @@ public final class AdapterRegistry<T> {
             }
         }
         unindexed.add(new Entry<T>(adapter, null, DEFAULT_PRIORITY));
+        // 兜底不参与索引，但失效一次无害且更安全（将来若把兜底也纳入索引不会漏）
+        index = null;
         revision++;
     }
 

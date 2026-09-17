@@ -7,6 +7,8 @@ import java.util.Objects;
 
 import club.heiqi.qz_architect.blueprint.model.TileEntityData;
 import club.heiqi.qz_architect.integration.minecraft.LegacyBlockStateAdapter.ResolvedState;
+import club.heiqi.qz_architect.integration.minecraft.material.MaterialCostAdapter;
+import club.heiqi.qz_architect.integration.minecraft.material.MaterialCostAdapters;
 import net.minecraft.block.Block;
 import net.minecraft.init.Blocks;
 import net.minecraft.init.Items;
@@ -60,16 +62,45 @@ public final class PlacementItemCostResolver {
             return null;
         }
 
-        Item item = placementItem(block);
-        if (item == null) {
-            // 完全没有物品形态：免费放置，无需求且不消耗。
-            return null;
+        // 先问扩展点：按方块注册名命中的插件优先；无人接管才回落下面的原版计价表。
+        // NBT 策略不交给插件（容器剥离属信任边界，见 MaterialCostAdapter 的类注释）。
+        Item item;
+        int damage;
+        MaterialCostAdapter adapter = lookupAdapter(block);
+        if (adapter != null) {
+            MaterialCostAdapter.Result priced = adapter.resolve(state);
+            if (priced == null) {
+                throw new IOException("Material cost adapter returned null for " + block);
+            }
+            if (priced.isFree()) {
+                return null;
+            }
+            item = priced.getItem();
+            damage = priced.getDamage();
+        } else {
+            item = placementItem(block);
+            if (item == null) {
+                // 完全没有物品形态：免费放置，无需求且不消耗。
+                return null;
+            }
+            damage = itemDamageForPlacement(block, metadata);
         }
 
         NBTTagCompound tileEntityNbt = VanillaContainerBlocks.isContainer(block)
             ? null
             : decodeTileEntity(tileEntityData);
-        return RequiredItemStack.of(item, itemDamageForPlacement(block, metadata), tileEntityNbt);
+        return RequiredItemStack.of(item, damage, tileEntityNbt);
+    }
+
+    /**
+     * 按方块注册名查计价插件。
+     *
+     * <p>方块在注册表里没有名字时返回 null（回落原版）——那种方块本来就无法被插件按名声明，
+     * 而"没有注册名"在正常加载的整合包里不可达。</p>
+     */
+    private static MaterialCostAdapter lookupAdapter(Block block) {
+        Object name = Block.blockRegistry.getNameForObject(block);
+        return name == null ? null : MaterialCostAdapters.lookup(name.toString());
     }
 
     /**
