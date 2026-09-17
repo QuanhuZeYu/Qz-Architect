@@ -97,8 +97,78 @@ public class AdapterRegistryTest {
         registry.register(Collections.singletonList("mod:a"), "plugin");
         assertTrue("注册必须自增版本号", registry.revision() > before);
 
+        long afterRegister = registry.revision();
         registry.invalidate();
+        assertTrue("失效同样推进版本号（javadoc 承诺；此前只清索引不推进）",
+            registry.revision() > afterRegister);
         assertSame("失效后重建仍能查到", "plugin", registry.lookup("mod:a"));
+    }
+
+    /**
+     * 回归防线：多 ID 注册中途冲突时<b>不能留下半注册条目</b>。
+     *
+     * <p>曾经的形态：边校验边写，第 N 个 ID 冲突抛异常后，前 N-1 个已写进 {@code byType}，但
+     * {@code index = null} 那行在循环之后、被异常跳过——于是这些条目"describe 看得见、lookup 看不见"
+     * （索引仍是旧快照），表现为"注册了却没生效"。这正是本类要消灭的"时好时坏"换了个触发路径
+     * （第三方用容错循环一次注册多个 ID 时）。</p>
+     */
+    @Test
+    public void failedMultiIdRegistrationLeavesNoHalfRegisteredEntries() {
+        AdapterRegistry<String> registry = AdapterRegistry.create("test");
+        registry.register(Collections.singletonList("mod:existing"), "first");
+        // 先构建一次索引，让"索引是旧快照"这条路径真的可达
+        assertSame("first", registry.lookup("mod:existing"));
+
+        assertThrows(IllegalStateException.class,
+            () -> registry.register(Arrays.asList("mod:fresh", "mod:existing"), "mixed"));
+
+        assertNull("冲突后新 ID 不得留下任何痕迹（半注册）", registry.lookup("mod:fresh"));
+        assertFalse("诊断快照同样不该出现它：" + registry.describe(),
+            registry.describe().containsKey("mod:fresh"));
+        assertSame("既有贡献者不受影响", "first", registry.lookup("mod:existing"));
+    }
+
+    /** 同一次注册里重复列同一个 ID：批内自冲突，必须是清晰的入参错误而不是"已有同优先级贡献者"。 */
+    @Test
+    public void duplicateTypeWithinOneRegistrationIsRejected() {
+        AdapterRegistry<String> registry = AdapterRegistry.create("test");
+
+        IllegalArgumentException failure = assertThrows(IllegalArgumentException.class,
+            () -> registry.register(Arrays.asList("mod:a", "mod:a"), "plugin"));
+
+        assertTrue("报错要说清是批内重复：" + failure.getMessage(),
+            failure.getMessage().contains("listed twice"));
+        assertNull("被拒的注册不得留下任何条目", registry.lookup("mod:a"));
+    }
+
+    @Test
+    public void nullAcceptedTypesIsRejectedAsIllegalArgument() {
+        AdapterRegistry<String> registry = AdapterRegistry.create("test");
+        assertThrows("null 列表必须是 IllegalArgumentException（此前抛 NPE）",
+            IllegalArgumentException.class, () -> registry.register(null, "plugin"));
+    }
+
+    /**
+     * 多条兜底：{@code lookup} 只用<b>第一个</b>，而诊断快照要把<b>全部</b>按序列出。
+     *
+     * <p>曾经 {@code describe()} 用 {@code put("<fallback>", ...)} 逐条覆盖，结果只留下最后一条
+     * ——排查者盯着一个根本不会被使用的对象。需要"第一个兜底拒绝后继续问下一个"的调用方应改用
+     * {@link AdapterRegistry#fallbacks()}。</p>
+     */
+    @Test
+    public void multipleFallbacksAreAllListedAndOnlyTheFirstIsUsed() {
+        AdapterRegistry<String> registry = AdapterRegistry.create("test");
+        registry.registerFallback("first-fallback");
+        registry.registerFallback("second-fallback");
+
+        assertSame("lookup 只用第一个兜底", "first-fallback", registry.lookup("mod:unknown"));
+        assertEquals("fallbacks() 给出全序表", Arrays.asList("first-fallback", "second-fallback"),
+            registry.fallbacks());
+        String described = registry.describe().get("<fallback>");
+        assertTrue("诊断快照必须同时看得见两个兜底：" + described,
+            described.contains("first-fallback") && described.contains("second-fallback"));
+        assertTrue("顺序要能看出谁是生效的那个：" + described,
+            described.indexOf("first-fallback") < described.indexOf("second-fallback"));
     }
 
     @Test
@@ -112,7 +182,7 @@ public class AdapterRegistryTest {
         assertEquals(2, described.size());
         assertTrue("诊断快照带优先级：" + described.get("mod:a"),
             described.get("mod:a").startsWith("plugin (priority 0)"));
-        assertEquals("vanilla", described.get("<fallback>"));
+        assertEquals("兜底也要带优先级（与索引项同一列法）", "vanilla (priority 0)", described.get("<fallback>"));
         assertThrows(UnsupportedOperationException.class, () -> described.put("x", "y"));
     }
 

@@ -32,8 +32,20 @@ import net.minecraft.world.World;
  * 留在本类</b>——它们是对不可信输入的裁决，外包出去等于把数据安全防线交给插件（见
  * {@link TileEntityCodec} 的类注释）。无人接管时逐位等于原版行为（回归用例固定）。</p>
  *
- * <p><b>规范形态</b>：读入路径统一为"限额 + 结构校验 → {@link #canonical} "，因此比较（{@code matches}）
- * 与恢复（{@code apply}）看到的是同一形态；<b>坐标始终由核心在解析之后写入</b>，插件改写不了目标格。</p>
+ * <p><b>两个方向都判限额</b>：读入侧在把字节交给插件之前判（{@link #decodeWithin}），采集侧在把
+ * payload 落成蓝图之前判（{@link #encodeForStorage}）——少了采集侧那一半，插件能造出<b>本端读不回</b>
+ * 的档案（独立审查实测过：插件产出 6 MB payload 被原样接受，读回时超限）。</p>
+ *
+ * <p><b>规范形态</b>：读入路径为"限额 + 结构校验 → {@link #canonical}"，因此比较（{@code matches}）
+ * 与恢复（{@code apply}）看到的是同一形态；<b>坐标始终由核心在解析之后写入</b>，插件改写不了目标格。
+ * 但这条路径<b>不是唯一解 NBT 的地方</b>，同一份 payload 在三处口径不同：</p>
+ * <ul>
+ *   <li>{@link #transformSkull}（语义变换）：过限额，<b>不过</b>插件规范形态——变换只改朝向字段，
+ *       不做 schema 迁移；</li>
+ *   <li>{@code PlacementItemCostResolver.decodeTileEntity}（计价）：<b>两样都不过</b>，成立前提是
+ *       放置作业同格先校验再计价（见该方法的注释）；</li>
+ *   <li>本类的读入路径：两样都过。</li>
+ * </ul>
  */
 public final class MinecraftTileEntityDataAdapter {
 
@@ -73,7 +85,26 @@ public final class MinecraftTileEntityDataAdapter {
         NBTTagCompound nbt = new NBTTagCompound();
         tileEntity.writeToNBT(nbt);
         removeCoordinates(nbt);
-        return new TileEntityData(encode(applyCaptureCodec(nbt)));
+        return encodeForStorage(applyCaptureCodec(nbt));
+    }
+
+    /**
+     * 采集期封装：编码后<b>按当下运行态限额裁决</b>，超限抛 {@link MalformedBlueprintException}。
+     *
+     * <p><b>为什么采集侧也要判</b>：限额是对"会被存储、会被另一端读回"的数据的裁决，不是只对读入
+     * 的裁决。少了这一步，插件（或一个特别大的实体）能造出<b>本端读不回</b>的蓝图——用户拿到的
+     * 是一份注定放不下的档案，而错误在采集时本可立刻报出（与受理期尺寸预检同一取向：不产出注定
+     * 被拒的废件）。包内可见以便同包用例直接压这条不变量（走 {@code capture} 全路径需要世界对象）。</p>
+     *
+     * <p><b>已知代价（如实登记）</b>：本端限额可能<b>低于</b>目标端的限额（各自运行态配置），因此
+     * 一次"本端拒、对端本可接受"的采集会被拦下。取舍是"宁可早报错，也不产出本端读不回的文件"；
+     * 需要跨端放宽时，调大本端限额即可（配置真源在运行态，改完即生效）。</p>
+     */
+    static TileEntityData encodeForStorage(NBTTagCompound nbt) throws IOException {
+        byte[] payload = encode(nbt);
+        int[] limits = DecodeLimits.current();
+        requireWithinBudget(payload, limits[0], limits[1]);
+        return new TileEntityData(payload);
     }
 
     /**
@@ -136,6 +167,13 @@ public final class MinecraftTileEntityDataAdapter {
         return matches(world, x, y, z, data);
     }
 
+    /**
+     * 头颅朝向的语义变换（唯一的原版 TE 特例，也是第三条 NBT 解码路径）。
+     *
+     * <p>本路径判限额（走 {@link #decodeWithin} 的字节 + 深度 + 尾随校验）但<b>不</b>做扩展点的
+     * 规范形态：变换只改 {@code Rot} 字段，不承担 schema 迁移——迁移属于"读入世界"那一刻
+     * （{@link #canonical}），不属于"改写蓝图坐标语义"。</p>
+     */
     static TileEntityData transformSkull(
         TileEntityData data,
         Integer sourceRotation,
@@ -223,12 +261,7 @@ public final class MinecraftTileEntityDataAdapter {
     private static NBTTagCompound decodeWithin(TileEntityData data, int maxNbtDepth, int maxDecompressedBytes)
         throws IOException {
         byte[] payload = data.getPayload();
-        if (payload.length > maxDecompressedBytes) {
-            throw new MalformedBlueprintException(
-                "TileEntity NBT payload is " + payload.length + " bytes and exceeds the decompressed limit of "
-                    + maxDecompressedBytes + "; lower maxDecompressedTileEntityPayloadBytes or shrink the blueprint");
-        }
-        NbtDepthScanner.requireDepth(payload, maxNbtDepth);
+        requireWithinBudget(payload, maxNbtDepth, maxDecompressedBytes);
         DataInputStream input = new DataInputStream(new ByteArrayInputStream(payload));
         NBTTagCompound nbt = CompressedStreamTools.read(input);
         if (input.read() != -1) {
@@ -246,6 +279,9 @@ public final class MinecraftTileEntityDataAdapter {
      * <p><b>实体 id 不变是硬约束</b>：payload 的 id 决定"这份数据是谁写的"，也是读入端选择贡献者的
      * 键。插件改动 id 会让 payload 声称自己是另一种实体（读入端据此建出错误的实体类型），因此这里
      * 直接拒绝——跨版本改名属于读入侧（{@link TileEntityCodec#onApply}）。</p>
+     *
+     * <p><b>失败范围</b>：这里抛异常 = <b>整份捕获失败</b>（调用方记为 {@code CAPTURE_FAILED}），
+     * 不是"跳过这一格"。</p>
      *
      * @param nbt 已剥离坐标的实体 NBT
      * @return 处理后的同一实体 NBT；无贡献者时原样返回
@@ -278,6 +314,9 @@ public final class MinecraftTileEntityDataAdapter {
      * <p>读入路径（{@code validate} / {@code apply} / {@code matches} 的 payload 侧）统一经过这里，
      * 因此"校验放行"与"恢复写入"看到的是同一形态。包内可见以便同包用例直接断言。</p>
      *
+     * <p><b>失败范围</b>：这里抛异常 = <b>该格放置失败</b>；放置作业按 cause 链认成
+     * {@code MALFORMED_BLUEPRINT(6)}（整次作业失败并回滚已写入部分），不是"跳过该槽"。</p>
+     *
      * @param nbt 已过限额与结构校验的实体 NBT
      * @return 处理后的实体 NBT
      * @throws IOException 无实体 id，或贡献者返回 null
@@ -299,6 +338,20 @@ public final class MinecraftTileEntityDataAdapter {
             throw new IOException("TileEntity codec " + codec.id() + " returned null from onApply: " + entityId);
         }
         return processed;
+    }
+
+    /**
+     * 一份 payload 是否在给定预算内：先字节上限、再嵌套深度。<b>读入与采集共用同一条判据</b>
+     *（两个方向口径必须一致，否则会出现"采得下、读不回"或反过来的自相矛盾）。
+     */
+    static void requireWithinBudget(byte[] payload, int maxNbtDepth, int maxDecompressedBytes)
+        throws MalformedBlueprintException {
+        if (payload.length > maxDecompressedBytes) {
+            throw new MalformedBlueprintException(
+                "TileEntity NBT payload is " + payload.length + " bytes and exceeds the decompressed limit of "
+                    + maxDecompressedBytes + "; lower maxDecompressedTileEntityPayloadBytes or shrink the blueprint");
+        }
+        NbtDepthScanner.requireDepth(payload, maxNbtDepth);
     }
 
     private static void removeCoordinates(NBTTagCompound nbt) {

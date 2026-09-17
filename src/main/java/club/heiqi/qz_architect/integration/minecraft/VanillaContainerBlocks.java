@@ -32,6 +32,11 @@ public final class VanillaContainerBlocks {
      * @return 是否属于原版容器清单
      */
     public static boolean isVanillaContainer(Block block) {
+        if (block == null) {
+            // 注册表未初始化时 Blocks.* 全为 null，若不显式挡掉，null 会"等于"每个未初始化的
+            // 原版容器——纯 JVM 下曾因此返回 true（生产环境注册表已初始化，不可达，但判据不该靠这个）
+            return false;
+        }
         return block == Blocks.chest
             || block == Blocks.trapped_chest
             || block == Blocks.furnace

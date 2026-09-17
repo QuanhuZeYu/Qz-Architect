@@ -11,8 +11,10 @@ import net.minecraft.block.Block;
  * <p><b>与其它扩展点的关键差别：这里是"或"关系，不是"覆盖"关系。</b>
  * 状态适配 / 材料成本 / 模型解析都是"同一 ID 上取优先级最高者"（一个胜者说了算）；
  * 而容器门控的语义是<b>并集</b>——只要<b>任一</b>贡献者认为是容器，它就受门控。
- * 理由是不对称的代价：漏判的后果是物品可被复制（数据安全），误判的后果只是容器放下去是空的。
- * 因此这里<b>不用优先级挑选胜者，而是问遍所有贡献者</b>；原版清单只是其中一个贡献者。</p>
+ * 理由是判定必须<b>保守</b>：门控为真时该方块的 TE 数据整体不进世界（宁可丢配置），为假时
+ * 蓝图 TE 可能被恢复、也可能因需求 NBT 匹配而放不下来——但两条路径都不是"静默复制物品"
+ * （见 {@link ContainerGateAdapter} 的实测订正）。因此这里<b>不用优先级挑选胜者，而是问遍所有
+ * 贡献者</b>；原版清单只是其中一个贡献者。</p>
  *
  * <p><b>与原版清单的关系</b>：原版判定由 {@link VanillaContainerGate} 作为内置贡献者提供，
  * 与第三方插件并列注册——它不再享有"写死在判定函数里"的隐藏特权；整合包若认为某个原版方块
@@ -62,10 +64,11 @@ public final class ContainerGateAdapters {
     /**
      * 该方块是否受容器门控：<b>问遍所有贡献者，任一认为是即认为</b>。
      *
-     * @param block 方块；null 时返回 false（没有方块就没有容器）
+     * @param block    方块；null 时返回 false（没有方块就没有容器）
+     * @param metadata 放置目标格的 metadata（0..15；原版清单不看它，模组方块常靠它区分机器）
      * @return true 表示按容器处理
      */
-    public static boolean isContainer(Block block) {
+    public static boolean isContainer(Block block, int metadata) {
         if (block == null) {
             return false;
         }
@@ -75,7 +78,7 @@ public final class ContainerGateAdapters {
             snapshot = new ArrayList<ContainerGateAdapter>(CONTRIBUTORS);
         }
         for (ContainerGateAdapter adapter : snapshot) {
-            if (adapter.isContainer(block)) {
+            if (adapter.isContainer(block, metadata)) {
                 return true;
             }
         }

@@ -160,6 +160,48 @@ public class MinecraftTileEntityDataAdapterTest {
             () -> MinecraftTileEntityDataAdapter.applyCaptureCodec(anonymous));
     }
 
+    /**
+     * 采集侧限额：核心把 payload 落成蓝图之前必须按当下运行态限额裁决。
+     *
+     * <p>少了这一条，插件（或一个特别大的实体）能造出<b>本端读不回</b>的档案——独立审查实测过：
+     * 插件产出 6 MB payload 被原样接受（当时采集侧没有任何上限判定）。</p>
+     */
+    @Test
+    public void kOversizedPayloadIsRejectedBeforeStorage() throws IOException {
+        NBTTagCompound huge = sample("test:te_huge");
+        huge.setByteArray("Pad", new byte[5 * 1024 * 1024]);
+
+        MalformedBlueprintException failure = assertThrows(
+            "超限载荷必须在存储之前被拒（否则产出本端读不回的蓝图）",
+            MalformedBlueprintException.class, () -> MinecraftTileEntityDataAdapter.encodeForStorage(huge));
+        assertTrue("报错要说清是字节上限：" + failure.getMessage(),
+            failure.getMessage().contains("exceeds the decompressed limit"));
+
+        assertTrue("同一判据不得误伤正常载荷",
+            MinecraftTileEntityDataAdapter.encodeForStorage(sample("test:te_small")).getPayload().length > 0);
+    }
+
+    /** 插件产出同样过这条判据：扩展点不能成为绕过预算的通道。 */
+    @Test
+    public void lPluginProducedPayloadIsCheckedBeforeStorage() throws IOException {
+        TileEntityCodecs.register(Collections.singletonList("test:te_inflate"),
+            new InflatingCodec("test:te-inflate-plugin"));
+
+        NBTTagCompound captured = MinecraftTileEntityDataAdapter.applyCaptureCodec(sample("test:te_inflate"));
+
+        assertThrows("插件产出必须过同一条预算判据",
+            MalformedBlueprintException.class, () -> MinecraftTileEntityDataAdapter.encodeForStorage(captured));
+    }
+
+    /** 深度判据同样在采集侧生效（小载荷、深嵌套：字节上限不会先触发）。 */
+    @Test
+    public void mDeepPayloadIsRejectedBeforeStorage() {
+        NBTTagCompound deep = deep("test:te_deep_storage", 30);
+
+        assertThrows(MalformedBlueprintException.class,
+            () -> MinecraftTileEntityDataAdapter.encodeForStorage(deep));
+    }
+
     private static NBTTagCompound sample(String entityId) {
         NBTTagCompound nbt = new NBTTagCompound();
         nbt.setString("id", entityId);
@@ -285,6 +327,37 @@ public class MinecraftTileEntityDataAdapterTest {
         @Override
         public NBTTagCompound onCapture(NBTTagCompound nbt) {
             nbt.setString("id", "test:te_somewhere_else");
+            return nbt;
+        }
+
+        @Override
+        public NBTTagCompound onApply(NBTTagCompound nbt) {
+            return nbt;
+        }
+
+        @Override
+        public String toString() {
+            return name;
+        }
+    }
+
+    /** 采集期把载荷吹大：用来验证"插件产出也要过预算判据"。 */
+    private static final class InflatingCodec implements TileEntityCodec {
+
+        private final String name;
+
+        private InflatingCodec(String name) {
+            this.name = name;
+        }
+
+        @Override
+        public String id() {
+            return name;
+        }
+
+        @Override
+        public NBTTagCompound onCapture(NBTTagCompound nbt) {
+            nbt.setByteArray("Inflated", new byte[5 * 1024 * 1024]);
             return nbt;
         }
 

@@ -31,7 +31,9 @@ public final class CreativeModeAdapter implements PlacementModeAdapter {
     }
 
     @Override
-    public boolean restoreTileEntityData(Block block, TileEntityData tileEntityData) {
+    public boolean restoreTileEntityData(Block block, int metadata, TileEntityData tileEntityData) {
+        // 创造模式完整克隆 TE NBT（含容器内容）：这是明文设计——创造本就能凭空生成物品，
+        // 门控在创造模式下不承担防复制职责。
         return true;
     }
 

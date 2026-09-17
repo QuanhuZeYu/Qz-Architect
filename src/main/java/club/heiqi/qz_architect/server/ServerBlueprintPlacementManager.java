@@ -878,7 +878,8 @@ public final class ServerBlueprintPlacementManager {
                     world.setBlockMetadataWithNotify(x, y, z, desired.getMetadata(), 0);
                 }
                 TileEntityData desiredTileEntity = slot.getTileEntityData();
-                if (modeAdapter.restoreTileEntityData(desired.getBlock(), desiredTileEntity)) {
+                if (modeAdapter.restoreTileEntityData(
+                    desired.getBlock(), desired.getMetadata(), desiredTileEntity)) {
                     if (!applyTileEntity(x, y, z, desiredTileEntity)
                         || !matches(world, x, y, z, desired, desiredTileEntity)) {
                         fail(Status.PLACEMENT_FAILED, null);

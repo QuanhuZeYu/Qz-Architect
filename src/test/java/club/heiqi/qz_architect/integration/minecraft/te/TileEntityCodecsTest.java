@@ -60,6 +60,11 @@ public class TileEntityCodecsTest {
             Arrays.asList("test:te_null", null), new NamedCodec("test:te-null")));
         assertThrows(IllegalArgumentException.class, () -> TileEntityCodecs.register(
             Collections.singletonList("test:te_ok"), null));
+        assertThrows("null 列表必须是 IllegalArgumentException（此前抛 NPE，与 javadoc 不符）",
+            IllegalArgumentException.class, () -> TileEntityCodecs.register(null, new NamedCodec("test:te-null-list")));
+        assertThrows("同一次注册里重复列同一个实体 id 是入参错误",
+            IllegalArgumentException.class, () -> TileEntityCodecs.register(
+                Arrays.asList("test:te_twice", "test:te_twice"), new NamedCodec("test:te-twice")));
     }
 
     /** 只关心注册表语义的插件：钩子原样返回。 */

@@ -11,10 +11,15 @@ import cpw.mods.fml.relauncher.SideOnly;
  * <p><b>分层</b>：注册机制在 core（{@link GhostModelResolvers}，零 MC 依赖），本类只负责把
  * <b>内置的原版形状适配</b>装成兜底贡献者，并把注册入口暴露给第三方。</p>
  *
- * <p><b>冻结时机</b>：<b>首次查询时冻结</b>——注册必须在第一次渲染预览之前完成（实践上就是加载期，
- * 第三方在自己的 preInit/init/postInit 或 IMC 处理器里注册都在窗口内）。选"首次查询"而不是某个
- * Forge 事件，是因为本仓的加载期入口在 {@code ClientProxy}，而把 freeze 锚死在某个事件上会让
- * "窗口什么时候关"依赖加载顺序——那正是扩展点要避免的"时好时坏"。</p>
+ * <p><b>冻结时机</b>：<b>首次查询时冻结</b>——注册必须在第一次渲染预览之前完成。</p>
+ *
+ * <p><b>这是一条刻意保留的宽松窗口，不以 fail-fast 为目标（2026-09-17 独立审查订正）</b>：
+ * 真实关闭时刻是"玩家第一次拥有放置会话"（唯一查询点在 {@code PlacementGhostPreview} 的字段
+ * 初始化处，由 {@code BlueprintPreviewRenderer} 在客户端 tick / 渲染且已有会话时进入）——比加载期
+ * 锚点更宽松，因此不存在"第三方注册被挤掉"的风险。理由是客户端模型 / 资源相关的注册（例如贴图
+ * 拼接阶段）可能发生在加载完成之后，锚死事件会让这类注册永远无法完成。本类此前写的理由
+ * （"锚死事件会让窗口依赖加载顺序，首次查询才不依赖"）与事实相反：与模组顺序无关的确定点恰恰是
+ * {@code FMLLoadCompleteEvent}，而"首次查询"才取决于加载与玩家操作顺序。</p>
  */
 @SideOnly(Side.CLIENT)
 public final class ClientGhostModels {

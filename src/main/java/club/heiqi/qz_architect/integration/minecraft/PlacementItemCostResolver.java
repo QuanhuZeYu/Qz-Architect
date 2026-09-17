@@ -36,9 +36,10 @@ import net.minecraft.nbt.NBTTagCompound;
  * <p>映射消费蓝图的 {@link ResolvedState} 与原始 TileEntity NBT，从不读取写入后的世界状态
  *（见设计文档与踩坑 2 的交互）。
  *
- * <p>容器方块（{@link VanillaContainerBlocks}）在解析时不携带 TileEntity NBT：生存模式需求
+ * <p>被容器门控判定为容器的方块在解析时<b>不携带</b> TileEntity NBT：生存模式需求
  * 是普通的空容器物品（仅物品 + 损害值），因此蓝图物品栏内容永不进入需求堆匹配，
- * 也不可能通过反复放置被复制（见设计文档的容器 NBT 策略）。
+ * 判定走扩展点（{@code ContainerGateAdapters.isContainer(block, metadata)}，含第三方模组容器），
+ * <b>不是</b>原版清单类 {@link VanillaContainerBlocks}——直接问清单会绕过插件注册的容器。
  *
  * <p>整张映射表（草方块→泥土、台阶/原木/门/床/红石重映射、容器 NBT 剥离、隐藏 ItemBlock 计费……）
  * 依赖已初始化的原版方块与物品注册表，当前无自动化证据（纯 JUnit JVM 无法初始化注册表）；
@@ -87,7 +88,7 @@ public final class PlacementItemCostResolver {
         }
 
         NBTTagCompound tileEntityNbt = club.heiqi.qz_architect.integration.minecraft.gate.ContainerGateAdapters
-            .isContainer(block)
+            .isContainer(block, metadata)
             ? null
             : decodeTileEntity(tileEntityData);
         return RequiredItemStack.of(item, damage, tileEntityNbt);

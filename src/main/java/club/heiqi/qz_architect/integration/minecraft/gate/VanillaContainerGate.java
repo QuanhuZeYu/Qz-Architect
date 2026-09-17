@@ -17,8 +17,12 @@ public final class VanillaContainerGate implements ContainerGateAdapter {
 
     private VanillaContainerGate() {}
 
+    /**
+     * 原版清单按<b>方块身份</b>判定，不看 metadata——11 个原版容器都是"整个方块即容器"，
+     * 没有"同方块只有某个 meta 带物品栏"的情形（模组方块才常见，那正是 metadata 参数存在的理由）。
+     */
     @Override
-    public boolean isContainer(Block block) {
+    public boolean isContainer(Block block, int metadata) {
         return VanillaContainerBlocks.isVanillaContainer(block);
     }
 

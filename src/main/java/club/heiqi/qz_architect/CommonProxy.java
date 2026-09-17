@@ -50,18 +50,24 @@ public class CommonProxy {
     /**
      * 加载完成：关闭全部扩展点的注册窗口（设计稿 §3.3 的锚点 ③）。
      *
-     * <p><b>为什么是这个事件</b>：Forge 的顺序是"各模组的 preInit/init/postInit → IMC 消息处理 →
-     * {@code FMLLoadCompleteEvent} → {@code GameData.freezeData()}"（{@code Loader.java:744-746}）。
-     * 锚在这里 = 第三方仍能通过 ①三个初始化阶段 与 ②{@code FMLInterModComms} 注册，而<b>加载期之后
-     * 的注册一律 fail-fast</b>；锚在 {@code init} 会把 IMC 整条通道关掉，锚在更晚则等于没有窗口边界
-     * ——"什么时候还能注册"必须是代码里看得见的一行，而不是靠加载顺序恰好没到。</p>
+     * <p><b>为什么是这个事件</b>：Forge 的顺序是 preInit → init → <b>IMC 消息处理</b> → postInit →
+     * {@code FMLLoadCompleteEvent} → {@code GameData.freezeData()}（{@code Loader.java:733-746}，
+     * 注意 IMC 在 postInit <b>之前</b>，早期版本的本注释把两者写反了）。锚在这里 = 第三方仍能通过
+     * ①三个初始化阶段 与 ②{@code FMLInterModComms} 注册，而<b>加载期之后的注册一律 fail-fast</b>；
+     * 锚在 {@code init} 会把 IMC 整条通道关掉，锚在更晚则等于没有窗口边界——"什么时候还能注册"
+     * 必须是代码里看得见的一行，而不是靠加载顺序恰好没到。</p>
+     *
+     * <p><b>②目前是预留通道</b>：本仓<b>没有</b> {@code FMLInterModComms.IMCEvent} 处理器，第三方走
+     * IMC 只是"窗口开着"而没有接收方；要真正开放这条通道需另加处理器（设计稿 §3.3 同样把它列为
+     * 可用时机之一）。</p>
      *
      * <p><b>为什么必须冻结</b>：不冻结时，同一内容 ID 上"后注册者"会随加载顺序带来不同结果（同一份
      * 蓝图在不同整合包里行为不同），且完全没有线索指向冲突双方——这正是扩展点要消灭的"时好时坏"。
      * 冻结把"我还想接管"变成加载期就暴露的显式冲突。</p>
      *
-     * <p>客户端幽灵模型扩展点<b>不在此列</b>：它按设计选"首次查询时冻结"（见
-     * {@code ClientGhostModels}），把 freeze 锚死在事件上反而会让窗口依赖加载顺序。</p>
+     * <p>客户端幽灵模型扩展点<b>不在此列</b>：它刻意保留一个更宽松的窗口（首次查询时冻结），
+     * 原因是客户端模型 / 资源相关的注册可能发生在加载完成之后；它不以 fail-fast 为目标，
+     * 详见 {@code ClientGhostModels} 的类注释。</p>
      */
     public void loadComplete(FMLLoadCompleteEvent event) {
         BlockStateAdapters.freeze();

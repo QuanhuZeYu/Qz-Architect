@@ -20,6 +20,11 @@ import java.util.Map;
  * <p><b>动态化边界</b>：内容 ID 的集合来自运行时注册表（方块/物品都可能被模组增删），因此索引是
  * 按需构建的、可失效重建的快照（见 {@link #invalidate()}}），而不是一次性写死的表。</p>
  *
+ * <p><b>诊断与报错文本用的是适配器的 {@code toString()}</b>：本类对契约类型没有任何结构要求
+ * （{@code T} 是任意类型），拿不到各扩展点各自的 {@code id()}。因此契约里的 {@code id()}
+ * 只是给实现者的稳定标识，<b>要让它出现在诊断快照与冲突报错里，实现必须同时覆写
+ * {@code toString()}</b>——否则日志里只会看到 {@code Foo@1a2b3c}。</p>
+ *
  * @param <T> 扩展点契约类型
  */
 public final class AdapterRegistry<T> {
@@ -87,29 +92,47 @@ public final class AdapterRegistry<T> {
         if (adapter == null) {
             throw new IllegalArgumentException("Adapter must not be null");
         }
+        if (acceptedTypes == null) {
+            throw new IllegalArgumentException("Accepted types must not be null");
+        }
         List<String> types = new ArrayList<String>();
         for (String type : acceptedTypes) {
             if (type == null || type.isEmpty()) {
                 throw new IllegalArgumentException("Accepted type must not be empty");
+            }
+            if (types.contains(type)) {
+                // 同一次注册里重复列同一个 ID：批内自己和自己冲突，必须显式报错，
+                // 否则会以"该 ID 上已有同优先级贡献者"的形式报出来，指向的是同一个适配器，无法理解
+                throw new IllegalArgumentException(
+                    "Accepted type is listed twice in the same registration: " + type);
             }
             types.add(type);
         }
         if (types.isEmpty()) {
             throw new IllegalArgumentException("Indexed adapter must accept at least one content id");
         }
+        // **两阶段：先全量校验，再提交。** 边校验边写会在中途冲突时留下"半注册"条目——那些 ID
+        // 在 describe 里看得见、在 lookup 里看不见（索引还是旧快照），正是本类要消灭的"注册了却
+        // 没生效"，只是换了触发路径（一次多 ID 注册中途失败）。校验阶段只读，异常时状态不变。
         for (String type : types) {
-            List<Entry<T>> entries = byType.get(type);
-            if (entries == null) {
-                entries = new ArrayList<Entry<T>>(1);
-                byType.put(type, entries);
+            List<Entry<T>> existingEntries = byType.get(type);
+            if (existingEntries == null) {
+                continue;
             }
-            for (Entry<T> existing : entries) {
+            for (Entry<T> existing : existingEntries) {
                 if (existing.priority == priority) {
                     throw new IllegalStateException(
                         "Extension point '" + extensionPoint + "' already has a contributor for '" + type
                             + "' at priority " + priority + ": " + existing.adapter
                             + " (new one: " + adapter + "; use a higher priority to override explicitly)");
                 }
+            }
+        }
+        for (String type : types) {
+            List<Entry<T>> entries = byType.get(type);
+            if (entries == null) {
+                entries = new ArrayList<Entry<T>>(1);
+                byType.put(type, entries);
             }
             entries.add(new Entry<T>(adapter, type, priority));
         }
@@ -125,6 +148,14 @@ public final class AdapterRegistry<T> {
      *
      * <p>兜底是显式的、有数的：它不参与索引，只在 {@link #lookup(String)} 未命中时按注册顺序询问。
      * 原版适配之所以是兜底而不是索引项，是因为它的输入是"注册表里任意方块"，无法预先枚举。</p>
+     *
+     * <p><b>可以有多个兜底，但 {@link #lookup(String)} 只返回第一个</b>；需要"第一个兜底拒绝后
+     * 继续问下一个"的调用方用 {@link #fallbacks()} 拿全序表（幽灵模型解析就是这么用的）。
+     * 多个兜底时 {@link #describe()} 会把它们<b>全部按注册顺序</b>列出。</p>
+     *
+     * <p><b>兜底会吃掉该扩展点的全部回落语义</b>：以材料成本为例，原版映射表不在本注册表里，
+     * 因此一旦有人注册兜底，"无人接管就回落原版表"这条路径对<b>所有</b>方块都不再成立
+     * （见 {@code MaterialCostAdapters.registerFallback} 的说明）。</p>
      */
     public void registerFallback(T adapter) {
         requireNotFrozen();
@@ -190,9 +221,10 @@ public final class AdapterRegistry<T> {
         return frozen;
     }
 
-    /** 让惰性索引失效，下次查询重建（内容 ID 集合变化后调用）。 */
+    /** 让惰性索引失效，下次查询重建（内容 ID 集合变化后调用）；与注册一样推进 {@link #revision()}。 */
     public void invalidate() {
         index = null;
+        revision++;
     }
 
     /** @return 当前注册版本号；每次注册或失效自增，供缓存判断是否需要重建 */
@@ -220,8 +252,17 @@ public final class AdapterRegistry<T> {
             }
             described.put(entry.getKey(), line.toString());
         }
-        for (Entry<T> entry : unindexed) {
-            described.put("<fallback>", entry.adapter.toString());
+        if (!unindexed.isEmpty()) {
+            // 兜底要**全部按注册顺序**列出：lookup 只用第一个，而"诊断里只显示最后一个"会让
+            // 排查者盯着一个根本不会被使用的对象（曾如此）。同一 ID 上多个贡献者的列法与本行同构。
+            StringBuilder fallbacks = new StringBuilder();
+            for (Entry<T> entry : unindexed) {
+                if (fallbacks.length() > 0) {
+                    fallbacks.append(", ");
+                }
+                fallbacks.append(entry.adapter).append(" (priority ").append(entry.priority).append(')');
+            }
+            described.put("<fallback>", fallbacks.toString());
         }
         return Collections.unmodifiableMap(described);
     }

@@ -16,7 +16,8 @@ import net.minecraft.item.Item;
  *
  * <p><b>只决定"物品 + 损害值"，不决定 NBT 策略</b>：容器方块的 NBT 剥离属于<b>信任边界</b>
  * （防止反复放置复制容器内容，见 {@code VanillaContainerBlocks} 与模式适配器），不是计价问题，
- * 因此仍由核心统一处理。插件若也想改 NBT 语义，应通过模式与门控扩展点，而不是在这里开口子。</p>
+ * 因此仍由核心统一处理。插件若也想改 NBT 语义，应通过模式与门控扩展点（容器门控的查询入口是
+ * {@code ContainerGateAdapters}，不是 {@code VanillaContainerBlocks}），而不是在这里开口子。</p>
  *
  * <p><b>没有"不支持"第三态</b>：注册即代表"这个内容 ID 的计价我负责"。想对某些方块保持原版行为，
  * 就不要为它们注册——这与状态适配扩展点（插件可明确说不支持）刻意不同，因为计价不需要"我接管了
@@ -33,7 +34,7 @@ public interface MaterialCostAdapter {
      */
     Result resolve(ResolvedState state) throws IOException;
 
-    /** @return 适配器的稳定标识（诊断与重复注册报错用） */
+    /** @return 适配器的稳定标识；<b>请同时覆写 {@code toString()} 返回同一个值</b>（诊断快照与冲突报错读的是 {@code toString()}，见 {@code AdapterRegistry} 的类注释） */
     String id();
 
     /** 一次计价的结果：免费，或"物品 + 损害值"。 */

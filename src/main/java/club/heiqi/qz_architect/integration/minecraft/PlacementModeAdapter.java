@@ -21,9 +21,11 @@ import net.minecraft.world.WorldServer;
  * 扣减前重新校验完整需求，并在失败时还原已扣减的槽位（仅为防御性：PREFLIGHT 已保证
  * 充足，且 consume 点之后不存在失败路径）。</li>
  * <li>{@link #restoreTileEntityData}：FINALIZE 期间逐位置调用，决定该方块是否把蓝图的
- * TileEntity NBT 克隆进世界。Creative 返回 true（完整克隆 NBT）；survival 和 adventure
- * 对容器方块（{@link VanillaContainerBlocks}）返回 false，使刚创建的空容器 TileEntity
- * 保持原样，蓝图物品栏内容永不写入世界。</li>
+ * TileEntity NBT 恢复进世界。Creative 返回 true（完整克隆 NBT）；survival 和 adventure
+ * 对<b>被容器门控扩展点判定为容器</b>的方块返回 false，使刚创建的 TileEntity 保持默认，
+ * 蓝图物品栏内容不写入世界。<b>门控的查询入口是
+ * {@link club.heiqi.qz_architect.integration.minecraft.gate.ContainerGateAdapters}</b>
+ * （含第三方贡献者），不是原版清单类。</li>
  * </ul>
  */
 public interface PlacementModeAdapter {
@@ -36,13 +38,20 @@ public interface PlacementModeAdapter {
 
     /**
      * FINALIZE 逐位置调用：该模式是否把 {@code tileEntityData} 的蓝图 TileEntity NBT
-     * 克隆进世界中 {@code block} 处。返回 false 则保持该位置当前的 TileEntity 不变
-     *（APPLY 之后刚创建的空容器）。
+     * 恢复进世界中 {@code block} 处。返回 false 则保持该位置当前的 TileEntity 不变
+     *（APPLY 之后刚创建的默认实体）。
      *
-     * <p>按模式的容器 NBT 门控当前无自动化证据：容器判定依赖已注册的原版方块，纯 JUnit JVM
-     * 无法初始化注册表；改动后需实机验证（见 {@link VanillaContainerBlocks}）。
+     * <p><b>返回 false 的代价是整份 TE 数据</b>（配置 / 模式 / 能量 / 自定义名，不只物品栏）；
+     * 容器门控据此刻意保守，见 {@code ContainerGateAdapter} 的方向与后果说明。</p>
+     *
+     * <p>metadata 必须向下传：模组的机器方块常靠它区分"哪个 meta 带物品栏"，
+     * 只给 Block 会让门控对整类方块一刀切。</p>
+     *
+     * @param block          目标方块
+     * @param metadata       放置目标格的 metadata（0..15）
+     * @param tileEntityData 蓝图里的 TE NBT（可为 null = 蓝图没有该格的 TE 数据）
      */
-    boolean restoreTileEntityData(Block block, TileEntityData tileEntityData);
+    boolean restoreTileEntityData(Block block, int metadata, TileEntityData tileEntityData);
 
     String modeName();
 

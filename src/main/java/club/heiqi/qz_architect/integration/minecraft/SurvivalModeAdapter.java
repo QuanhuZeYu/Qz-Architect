@@ -52,10 +52,11 @@ public final class SurvivalModeAdapter implements PlacementModeAdapter {
     }
 
     @Override
-    public boolean restoreTileEntityData(Block block, TileEntityData tileEntityData) {
-        // 生存模式从不克隆容器物品栏 NBT：放置的容器保留 APPLY 期间创建的空
-        // TileEntity，因此蓝图内容无法被复制。
-        return !club.heiqi.qz_architect.integration.minecraft.gate.ContainerGateAdapters.isContainer(block);
+    public boolean restoreTileEntityData(Block block, int metadata, TileEntityData tileEntityData) {
+        // 生存模式不恢复容器方块的 TE NBT：放置的容器保留 APPLY 期间创建的默认
+        // TileEntity，因此蓝图内容不会随放置写进世界。判定问扩展点（含第三方模组容器）。
+        return !club.heiqi.qz_architect.integration.minecraft.gate.ContainerGateAdapters
+            .isContainer(block, metadata);
     }
 
     @Override

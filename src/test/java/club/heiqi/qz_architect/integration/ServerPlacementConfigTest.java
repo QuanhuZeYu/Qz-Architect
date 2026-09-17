@@ -144,8 +144,9 @@ public class ServerPlacementConfigTest {
         adapter.validate(data);
 
         // 回写现场值：运行态是**进程级静态量**，不还原会让同 JVM 的其它用例读到被本用例改小的限额
-        //（本文件既有口径，见 writeBackStringBytes 的注释）。这一条曾漏掉，表现为"另一批用例莫名其妙
-        // 报 payload 超限"，且只在执行顺序恰好如此时出现。
+        //（本文件既有口径，见 writeBackStringBytes 的注释）。独立审查实测：当前测试集合里删掉这两行
+        // 依然全绿，所以它保护的是"未来读者 / 未来用例"的状态泄漏风险，不是当前某条防线——如实标注，
+        // 免得后来者以为它是承重结构。
         setRuntimeInteger(manager, QzArchitectConfigSchema.MAX_DECOMPRESSED_TILE_ENTITY_PAYLOAD_BYTES, original);
         assertEquals("恢复后回到原值", original, ServerPlacementConfig.getMaxDecompressedTileEntityPayloadBytes());
     }

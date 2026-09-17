@@ -9,8 +9,7 @@ import net.minecraft.nbt.NBTTagCompound;
  * 知识从核心交出去（用户裁定②：模组方块走插件注入通道、尽可能多的动态化）。
  *
  * <p><b>契约边界：只在已解析的 NBT 层工作。</b>字节封装（未压缩 NBT）、限额（单条字节上限 +
- * 嵌套深度）、结构校验（空 payload / 尾随字节 / 实体 id）与 wire 形态一律留在核心——本契约拿到的
- * 永远是已经过完限额与结构校验的 {@link NBTTagCompound}。三条理由：</p>
+ * 嵌套深度）、结构校验（空 payload / 尾随字节 / 实体 id）与 wire 形态一律留在核心。三条理由：</p>
  * <ol>
  *   <li><b>数据安全</b>：限额是对<b>不可信输入</b>的裁决。把"解压炸弹 / 深层嵌套 / 超长 payload"的
  *       判定交给插件，等于把防线本身外包出去。</li>
@@ -20,6 +19,15 @@ import net.minecraft.nbt.NBTTagCompound;
  *   <li><b>不做假动态</b>（设计稿 §3.6）：模组真正需要的是字段级处理——版本迁移、净化不该被复制的
  *       字段、补 {@code writeToNBT} 漏掉的信息——而不是换一套封装。</li>
  * </ol>
+ *
+ * <p><b>两个方向拿到的输入不同（独立审查订正过的口径）</b>：</p>
+ * <ul>
+ *   <li>{@link #onApply}（读入）：拿到的 NBT <b>已经过完</b>字节上限、嵌套深度、尾随字节与实体 id
+ *       校验——限额是"不可信输入"的裁决，必须发生在把数据交给插件之前。</li>
+ *   <li>{@link #onCapture}（采集）：拿到的 NBT 来自本世界实体的 {@code writeToNBT}（已剥离坐标），
+ *       <b>没有</b>限额前置判定——它是本地受信数据，不是不可信输入。但<b>产出会被判定</b>：
+ *       核心把返回值编码后按当下运行态限额复核，超限即拒（否则插件能造出本端读不回的档案）。</li>
+ * </ul>
  *
  * <p><b>按实体 id 索引，且没有内置贡献者</b>：索引键是 payload 里原版 {@code id} 字段（由
  * {@code TileEntity.addMapping} 建立）。无人接管时核心按原版行为直接处理——这里<b>不</b>设内置
@@ -32,14 +40,16 @@ import net.minecraft.nbt.NBTTagCompound;
  */
 public interface TileEntityCodec {
 
-    /** @return 稳定标识（诊断快照与重复注册报错用） */
+    /** @return 稳定标识；<b>请同时覆写 {@code toString()} 返回同一个值</b>（诊断快照与冲突报错读的是 {@code toString()}） */
     String id();
 
     /**
      * 采集期（写出）的字段级处理：核心已调过 {@code writeToNBT} 并<b>剥离坐标之后</b>调用。
      *
-     * <p>返回值会被核心封装成 payload 存储。<b>不得改动实体 id</b>——改了会让 payload 声称自己是
-     * 另一种实体，核心会拒绝（跨版本改名请放 {@link #onApply}：蓝图是历史数据，改名是读入侧的事）。</p>
+     * <p>返回值会被核心封装成 payload 存储，并在存储前按当下运行态限额复核（超限抛
+     * {@code MalformedBlueprintException}，<b>整份捕获失败</b>）。<b>不得改动实体 id</b>——改了会让
+     * payload 声称自己是另一种实体，核心会拒绝（跨版本改名请放 {@link #onApply}：蓝图是历史数据，
+     * 改名是读入侧的事）。</p>
      *
      * @param nbt 已剥离坐标的实体 NBT（可变，可直接改后返回）
      * @return 处理后的 NBT；不得为 null
