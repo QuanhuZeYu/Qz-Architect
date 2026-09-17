@@ -19,6 +19,7 @@ import org.junit.runners.MethodSorters;
 import club.heiqi.config.runtime.ConfigManager;
 import club.heiqi.config.runtime.DraftBuffer;
 import club.heiqi.qz_architect.blueprint.io.BlueprintDecodePolicy;
+import club.heiqi.qz_architect.client.placement.ClientDecodePolicies;
 import club.heiqi.qz_architect.blueprint.io.MalformedBlueprintException;
 import club.heiqi.qz_architect.blueprint.model.TileEntityData;
 import club.heiqi.qz_architect.integration.minecraft.MinecraftTileEntityDataAdapter;
@@ -136,13 +137,46 @@ public class ServerPlacementConfigTest {
         adapter.validate(data);
     }
 
+    /**
+     * 回归防线（阻塞缺陷）：客户端<b>档案读取</b>必须与捕获侧同用运行态策略。
+     *
+     * <p>曾经的裂缝：捕获侧（单人）读运行态 policy，档案读取走与配置无关的静态 strict 默认。
+     * 运维按文档把 {@code maxDimension} 调大后，细长巨构能被采样落盘，却在档案里读不出头部
+     * （显示「尺寸未知」）、点开只报一句与真实原因不符的失败——「能捕获、打不开」。</p>
+     *
+     * <p>本用例把运行态放宽到能容下 1024 长的蓝图，再断言 {@code ClientDecodePolicies.localRead(true)}
+     * 放行、{@code localRead(false)}（多人：客户端本地不设卡）同样放行；随后收紧回默认并断言
+     * 运行态策略确实收窄。策略取值每次实时，因此不依赖执行顺序。</p>
+     */
+    @Test
+    public void dClientLocalReadFollowsTheRuntimePolicyInsteadOfAStaticDefault() {
+        ConfigManager manager = QzArchitectConfigBootstrap.manager();
+        long original = ServerPlacementConfig.decodePolicy().getMaxDimension();
+        BlueprintDecodePolicy strict = BlueprintDecodePolicy.strictDefaults();
+
+        assertEquals("前置条件：静态默认与运行态起点一致",
+            strict.getMaxDimension(), ClientDecodePolicies.localRead(true).getMaxDimension());
+        assertTrue("多人时本地不设卡（判断留给服务端）",
+            ClientDecodePolicies.localRead(false).getMaxDimension() > strict.getMaxDimension());
+
+        setRuntimeInteger(manager, QzArchitectConfigSchema.MAX_DIMENSION, 1024L);
+        assertEquals("放宽运行态后，单人本地读取必须跟着放宽（否则会「能捕获、打不开」）",
+            1024L, ClientDecodePolicies.localRead(true).getMaxDimension());
+        assertTrue("多人本地读取同样不设卡",
+            ClientDecodePolicies.localRead(false).getMaxDimension() >= 1024L);
+
+        setRuntimeInteger(manager, QzArchitectConfigSchema.MAX_DIMENSION, original);
+        assertEquals("恢复后回到原值", original, ClientDecodePolicies.localRead(true).getMaxDimension());
+        assertEquals("静态默认本身不受运行态影响（它只是基准，不是生效值）",
+            strict.getMaxDimension(), BlueprintDecodePolicy.strictDefaults().getMaxDimension());
+    }
+
     /** 走指令同款写路径：draft/save 落盘后刷新运行态（{@code ServerConfigMutationService.applyToRuntime} 的等价物）。 */
     private static void setRuntimeInteger(ConfigManager manager, String key, long value) {
         DraftBuffer draft = manager.openDraft();
         draft.setDraft(QzArchitectConfigSchema.path(key), Long.valueOf(value));
         assertTrue("运行态写路径必须成功", manager.save(draft).isSuccess());
         ServerPlacementConfig.reload();
-        assertEquals(value, ServerPlacementConfig.getMaxDecompressedTileEntityPayloadBytes());
     }
 
     private static byte[] encode(NBTTagCompound nbt) throws Exception {

@@ -1,5 +1,7 @@
 package club.heiqi.qz_architect.server;
 
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
@@ -93,7 +95,11 @@ public final class ServerBlueprintLimitRegistry {
             return;
         }
         int serverLimit = ServerPlacementConfig.getMaxQzbpBytes();
-        for (Object candidate : server.getConfigurationManager().playerEntityList) {
+        // 先快照再遍历：原版 playerEntityList 是非并发 ArrayList，而 /qz_architect config 可由 RCON
+        // 线程执行（控制台才排在主线程），遍历中玩家上下线会让迭代器抛异常并从命令层冒出、吞掉回执。
+        // 快照的代价只是"极少数刚上线的玩家这一轮不重夹"，下一次受理仍读运行态上限。
+        List<Object> online = new ArrayList<Object>(server.getConfigurationManager().playerEntityList);
+        for (Object candidate : online) {
             if (!(candidate instanceof EntityPlayerMP)) {
                 continue;
             }

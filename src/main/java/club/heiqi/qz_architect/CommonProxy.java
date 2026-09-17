@@ -21,7 +21,7 @@ import cpw.mods.fml.common.event.FMLServerStoppingEvent;
 public class CommonProxy {
 
     public void preInit(FMLPreInitializationEvent event) {
-        // 服务端解码限额的唯一真源：config/qz_architect.yaml（UILib 配置层）；首启由 bootstrap 落默认值
+        // 限额运行态真源是 ServerPlacementConfig 的 static 字段；此处把 config/qz_architect.yaml（持久化副本）读进运行态
         QzArchitectConfigBootstrap.bootstrap(event.getModConfigurationDirectory());
         ServerPlacementConfig.reload();
         ArchitectItems.register();

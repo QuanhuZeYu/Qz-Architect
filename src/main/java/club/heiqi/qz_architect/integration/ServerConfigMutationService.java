@@ -126,7 +126,7 @@ public final class ServerConfigMutationService {
         applyToRuntime();
         return Result.success(Arrays.asList(
                 "已从 config/" + QzArchitectConfigBootstrap.YAML_FILE_NAME + " 重载全部限额并刷新运行态",
-                "12 个键全部立即生效（适配器按调用实时读运行态，无重启耦合键）"));
+                "12 个键全部立即生效（无重启耦合键；在线玩家的每玩家生效值已尽力重夹）"));
     }
 
     /**

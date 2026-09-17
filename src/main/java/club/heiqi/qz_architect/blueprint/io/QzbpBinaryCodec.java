@@ -21,16 +21,19 @@ import club.heiqi.qz_architect.blueprint.model.PaletteIdVolume;
 import club.heiqi.qz_architect.blueprint.model.StateValue;
 import club.heiqi.qz_architect.blueprint.model.TileEntityData;
 
-/** Deterministic object and streaming codec for the current QZBP v2 wire. */
+/** Deterministic object and streaming codec for the current QZBP v3 wire. */
 public final class QzbpBinaryCodec {
 
     private static final byte[] MAGIC = { 'Q', 'Z', 'B', 'P' };
     /**
      * 当前格式版本。
      *
-     * <p><b>为什么升到 3</b>：header 增加了放置原点三个字段（{@code originX/Y/Z}，VarUInt63 有符号 ZigZag）。
-     * 实验阶段不背兼容包袱（Qz-Architect AGENTS.md）：<b>不提供 v2 解码入口</b>——旧件读到版本 2 时
-     * 明确报「不支持的格式版本」，而不是猜一个原点出来。原点是「蓝图自身的锚点」，缺失时按 AABB min
+     * <p><b>为什么升到 3</b>：header 增加了放置原点三个字段（{@code originX/Y/Z}，各以
+     * {@link VarInts#readVarUInt63} / {@link VarInts#writeVarUInt63} 的<b>无符号</b> LEB128 承载，
+     * 值取「局部坐标 + 1」以避开 0；解码端减 1 并把域校验交给
+     * {@link club.heiqi.qz_architect.blueprint.model.BlueprintHeader}）。实验阶段不背兼容包袱
+     * （Qz-Architect AGENTS.md）：<b>不提供 v1/v2 解码入口</b>——旧件读到版本 2 时明确报
+     * 「不支持的格式版本」，而不是猜一个原点出来。原点是「蓝图自身的锚点」，缺失时按 AABB min
      * 解释虽可行，但那会让同一个文件在不同版本下产生不同的放置锚点，属静默行为分叉，故拒绝。</p>
      */
     private static final long FORMAT_VERSION = 3;

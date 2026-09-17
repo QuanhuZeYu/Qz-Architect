@@ -37,10 +37,23 @@ import club.heiqi.qz_architect.client.capture.BlueprintPaths;
 public final class BlueprintFileLoader {
 
     private final Path directory;
+    private final boolean singleplayer;
 
+    /**
+     * @param gameDirectory 游戏目录（档案根为 {@code <gameDirectory>/qz_architect/blueprints}）
+     */
     public BlueprintFileLoader(Path gameDirectory) {
+        this(gameDirectory, true);
+    }
+
+    /**
+     * @param gameDirectory 游戏目录
+     * @param singleplayer  是否单人集成服务器；决定本地读取用的解码策略（见 {@link ClientDecodePolicies}）
+     */
+    public BlueprintFileLoader(Path gameDirectory, boolean singleplayer) {
         Objects.requireNonNull(gameDirectory, "gameDirectory");
         directory = gameDirectory.resolve("qz_architect").resolve("blueprints").toAbsolutePath().normalize();
+        this.singleplayer = singleplayer;
     }
 
     public Listing list() throws IOException {
@@ -227,7 +240,7 @@ public final class BlueprintFileLoader {
         if (qzbp.length != size) {
             throw new IOException("Blueprint file changed while it was being read");
         }
-        Blueprint blueprint = PlacementBlueprints.decode(qzbp);
+        Blueprint blueprint = PlacementBlueprints.decode(qzbp, ClientDecodePolicies.localRead(singleplayer));
         return new LoadedBlueprint(path, qzbp, blueprint);
     }
 
@@ -248,7 +261,7 @@ public final class BlueprintFileLoader {
             throw new IOException("Blueprint file is not a regular file inside the blueprint directory", failure);
         }
         try (InputStream input = new BufferedInputStream(Files.newInputStream(normalized))) {
-            return QzbpCodec.readHeader(input, PlacementBlueprints.decodePolicy());
+            return QzbpCodec.readHeader(input, ClientDecodePolicies.localRead(singleplayer));
         }
     }
 

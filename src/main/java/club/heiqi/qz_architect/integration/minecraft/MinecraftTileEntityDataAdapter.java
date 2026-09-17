@@ -157,6 +157,10 @@ public final class MinecraftTileEntityDataAdapter {
     /**
      * 本实例生效的限额：无参构造（生产路径）时每次调用实时读运行态，固定实例读构造期给定值。
      *
+     * <p><b>每次调用各读一次</b>：不存在"同一次校验内冻结"的语义，也不该有——用户口径是改内存
+     * 即生效，同一作业的前后两次调用取到不同限额是<b>预期行为</b>（设计稿 §4.3）。需要"一次调用内
+     * 一致"的调用方自己取一次并向下传（见 {@link #validate(TileEntityData, int, int)}）。</p>
+     *
      * @return 长度为 2 的数组：{@code [maxNbtDepth, maxDecompressedBytes]}
      */
     private int[] effectiveLimits() {

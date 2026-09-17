@@ -70,7 +70,9 @@ public final class ClientBlueprintPlacementController {
 
     public ClientBlueprintPlacementController(Minecraft minecraft) {
         this.minecraft = Objects.requireNonNull(minecraft, "minecraft");
-        fileLoader = new BlueprintFileLoader(minecraft.mcDataDir.toPath());
+        // 单人时本地读取用运行态解码策略（与捕获侧同源）：否则「按文档调大 maxDimension 后
+        // 能捕获、能落盘，却在档案里打不开」这条裂缝会一直存在（见 ClientDecodePolicies）
+        fileLoader = new BlueprintFileLoader(minecraft.mcDataDir.toPath(), minecraft.isSingleplayer());
         blueprintStore = new AtomicBlueprintStore(minecraft.mcDataDir);
     }
 

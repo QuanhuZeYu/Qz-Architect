@@ -9,8 +9,8 @@ package club.heiqi.qz_architect.server;
  * <b>绝不因客户端请求放大上限</b>；请求缺失或非正（尚未提交、或线上畸形帧解出的非正数）
  * 一律回落服务端上限，等价于引入本通道前的既有行为。</p>
  *
- * <p>限额的唯一真源仍是服务端 {@code config/qz_architect.yaml} 的 {@code server.maxQzbpBytes}
- * （见 {@code ServerPlacementConfig}）；夹取结果不写回任何一侧的配置文件。</p>
+ * <p>限额的运行态真源是 {@code ServerPlacementConfig} 的 {@code static} 字段（YAML 只是持久化副本，
+ * 见该类 javadoc）；夹取结果不写回任何一侧的配置文件。</p>
  */
 public final class BlueprintLimitClamp {
 

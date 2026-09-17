@@ -10,7 +10,10 @@ import java.util.Objects;
  * 也<b>不是</b> AABB min（那是几何零点，不是意图锚点）。捕获时记录为「玩家 / 指向方块在选区局部坐标
  * 中的位置」，放置时默认对齐到「视线前方 3 格」或「指向的方块」（用户 2026-09-17 裁定）。</p>
  *
- * <p>原点不参与变换：变换作用于内容，原点只是锚点标签。</p>
+ * <p><b>原点必须随变换一起映射</b>：变换后蓝图处在一个新的局部坐标系里，源锚点格的内容出现在
+ * 「同一正交变换作用于该局部坐标」的结果处（见
+ * {@code TransformedBlueprintMaterializer}，它用 {@code OrthogonalTransform#transformPosition} 映射原点）。
+ * 若只映射内容而不映射原点，「以原点对齐锚点」在旋转/镜像后会指向蓝图内完全不同的位置。</p>
  */
 public final class BlueprintHeader {
 

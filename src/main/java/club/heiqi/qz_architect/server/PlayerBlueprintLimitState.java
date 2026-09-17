@@ -17,7 +17,18 @@ import java.util.UUID;
 public final class PlayerBlueprintLimitState {
 
     private final UUID playerId;
+    /**
+     * 玩家意愿值（C2S 提交）。<b>不是</b>配置值的副本，而是玩家自己的输入，故长期持有是正确的。
+     */
     private volatile int requestedMaxBytes;
+    /**
+     * 夹取后的生效值 = {@code min(意愿, 服务端运行态上限)}。
+     *
+     * <p>这是全仓唯一<b>允许</b>长期持有"配置派生值"的地方，因为它是夹取结果而不是配置本身；
+     * 代价是必须有失效通道——服务端上限改动后由 {@link ServerBlueprintLimitRegistry#revalidateOnline()}
+     * 重算并下发（见 {@code ServerConfigMutationService} 的 set/reload 成功路径）；
+     * 未提交过请求的玩家不受影响，受理点直接读运行态上限。</p>
+     */
     private volatile int effectiveMaxBytes;
 
     /**
@@ -34,7 +45,7 @@ public final class PlayerBlueprintLimitState {
      * 受理一次 C2S 请求：记录意愿值并按服务端上限夹取。
      *
      * @param requestedMaxBytes 客户端请求的蓝图字节上限
-     * @param serverLimitBytes  服务端 YAML 上限
+     * @param serverLimitBytes  服务端运行态上限
      */
     public void acceptRequest(int requestedMaxBytes, int serverLimitBytes) {
         this.requestedMaxBytes = requestedMaxBytes;
@@ -44,7 +55,7 @@ public final class PlayerBlueprintLimitState {
     /**
      * 服务端上限变更后的重夹：意愿值不变，只重算生效值。
      *
-     * @param serverLimitBytes 新的服务端 YAML 上限
+     * @param serverLimitBytes 新的服务端运行态上限
      * @return 重夹后的生效值
      */
     public int revalidate(int serverLimitBytes) {

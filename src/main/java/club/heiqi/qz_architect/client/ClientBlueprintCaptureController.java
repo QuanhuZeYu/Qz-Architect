@@ -425,8 +425,10 @@ public final class ClientBlueprintCaptureController {
      * 亲手指定的参考点（另一角只是拉出的范围），因此它天然就是意图锚点；把它记进蓝图后，
      * 放置时默认对齐「视线前方 3 格 / 指向的方块」才不会每次都落在 AABB 的角上。</p>
      *
-     * <p>{@link CaptureRegion#worldX(long)} 会把局部坐标夹到 {@code [0, size)}，所以即使选区在
-     * 两角之间被反向拉出，这里也能得到合法原点。</p>
+     * <p><b>反向拉出也成立</b>：{@link CaptureRegion#between} 对两角取 min/max 归一化，而第一角的
+     * 局部坐标恒为 {@code first − min ∈ [0, size)}（第一角必落在 AABB 的某一角），因此无论用户先点哪一角、
+     * 另一个角往哪个方向拉，这里都得到合法原点；不需要任何夹取（{@link CaptureRegion#worldX(long)}
+     * 反而是越界即抛的实现）。</p>
      */
     private long originX(CaptureRegion region) {
         return (long) firstX - region.minX();

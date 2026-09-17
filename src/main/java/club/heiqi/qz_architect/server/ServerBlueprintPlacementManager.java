@@ -1035,8 +1035,9 @@ public final class ServerBlueprintPlacementManager {
         private void validateTileEntityData(Slot slot) {
             try {
                 TileEntityData data = slot.getTileEntityData();
-                // 限额在此按当下运行态取一次并向下传（用户口径：改内存即生效）；
-                // 下游 apply/matches 是同一次校验的延续，沿用同一份限额，避免同格内前后阈值不同
+                // 限额在此按当下运行态取一次，供本次 validate 内部使用（用户口径：改内存即生效）；
+                // 后续 apply/matches 是**另外的调用**，各自再读当下运行态——同一格前后取到不同限额是
+                // 预期行为（设计稿 §4.3），这里刻意不为它们冻结一份快照
                 int[] limits = DecodeLimits.current();
                 tileEntityAdapter.validate(data, limits[0], limits[1]);
                 ResolvedState state = desired(slot);
