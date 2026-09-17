@@ -289,9 +289,19 @@ public final class ServerBlueprintPlacementManager {
         try {
             notice = job.rollbackImmediatelyForServerStop();
         } catch (IOException failure) {
-            // 停机路径不能抛：抛出会让"停服"本身失败。回滚依据读不回来是**不完整回滚**，
-            // 必须如实进日志，并且仍要留下"发生过回滚"的痕（notice 为 null 时下面补一条）
-            QzArchitect.LOG.error("Server-stop rollback could not read its ledger", failure);
+            // 停机路径不能抛：抛出会让"停服"本身失败。回滚依据读不回来是**不完整回滚**：
+            // 此时前面若干格可能已经真的被还原，作业却没能走到收口——必须①如实进日志
+            // （带 requestId 与作用域，否则运维定位不到是哪次放置）、②**补一条留痕**，
+            // 否则玩家下次登录看到地形被改回去过却收不到任何告知，属静默数据变更。
+            QzArchitect.LOG.error(
+                "Server-stop rollback for blueprint placement {} could not read its ledger"
+                    + " (scope {}..{}); marking the rollback as incomplete",
+                new Object[] {
+                    Long.valueOf(job.requestId()),
+                    job.scopeDescription(),
+                    failure
+                });
+            notice = job.incompleteRollbackNotice();
         } finally {
             job.closeLedger();
             activeJob = null;
@@ -1137,6 +1147,41 @@ public final class ServerBlueprintPlacementManager {
         }
 
         /** @return 该作业所在世界的存档目录（回滚留痕落在其下的 qz_architect/） */
+        /** @return 本次作业的请求 id（停机日志用：没有它就无法定位是哪次放置） */
+        private long requestId() {
+            return request.getRequestId();
+        }
+
+        /** @return 作用域 AABB 的可读描述（停机日志用） */
+        private String scopeDescription() {
+            return bounds.minX() + "," + bounds.minY() + "," + bounds.minZ()
+                + " .. " + bounds.maxX() + "," + bounds.maxY() + "," + bounds.maxZ();
+        }
+
+        /**
+         * 记账本读不回来时的**不完整回滚留痕**。
+         *
+         * <p>用于停机回滚中途因账本 I/O 失败而中断的分支：此时可能已经还原了若干格，但作业
+         * 没走到收口，因此没有正常留痕。这条记录的价值不是"报告成功"，而是让玩家下次登录
+         * 知道世界被改回去过、且**回滚不完整**（{@code incomplete=true}），可以自行核对。</p>
+         *
+         * @return 标记为不完整的留痕
+         */
+        private RollbackNotice incompleteRollbackNotice() {
+            return new RollbackNotice(
+                player.getCommandSenderName(),
+                request.getDimension(),
+                bounds.minX(),
+                bounds.minY(),
+                bounds.minZ(),
+                bounds.maxX(),
+                bounds.maxY(),
+                bounds.maxZ(),
+                changedBlocks,
+                true,
+                System.currentTimeMillis());
+        }
+
         private File worldDirectory() {
             return world.getSaveHandler().getWorldDirectory();
         }

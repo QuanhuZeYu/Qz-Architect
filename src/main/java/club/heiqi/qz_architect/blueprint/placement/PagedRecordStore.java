@@ -17,9 +17,14 @@ import java.util.Map;
  * 「段账本 prepared / 作业 committed / 作业 aborted」三态与孤账本处理规则。本类刻意不抢跑那条
  * 语义：它只解决内存，不改变任何持久化承诺。</p>
  *
- * <p><b>页的生命周期</b>：记录顺序追加，一页写满就转下一页，<b>永不复写已满页</b>——因此"整页
- * 溢出"是一次性动作，不需要回写一致性。驻留页被挤出时整页序列化后追加到文件尾，并把页号 → 文件
- * 偏移记进一张内存索引（每页一条，规模 = 记录数 / 页大小）。再被访问时整页读回。</p>
+ * <p><b>页的生命周期</b>：记录顺序追加，一页写满就转下一页。驻留页被挤出时整页序列化后追加到
+ * 文件尾，并把页号 → 文件偏移记进一张内存索引（每页一条，规模 = 记录数 / 页大小）；再被访问时整页
+ * 读回。</p>
+ *
+ * <p><b>溢出过的页可能被再次写入</b>：最新页在写满之前就可能被挤出（读路径的腾位会选"最久未访问"，
+ * 而它可能正是当前正在追加的那一页）。因此 {@code add} 在重建页之前**必须**先查该页是否已溢出：
+ * 已溢出则先读回整页再续写。漏掉这一步会让前面已写的记录丢失、并让旧偏移被覆盖
+ * （旧副本永久不可达）——这是数据丢失类缺陷，<b>且只在"边写边读"的用法下才暴露</b>。</p>
  *
  * @param <T> 记录类型
  */
@@ -120,7 +125,12 @@ public final class PagedRecordStore<T> implements AutoCloseable {
         int offset = (int) (size % pageSize);
         Object[] page = resident.get(Long.valueOf(pageIndex));
         if (page == null) {
-            page = new Object[pageSize];
+            // **必须先查"这一页是否已溢出"**：被溢出的页可以是尚未写满的最新页
+            // （get 路径的腾位就可能选中它）。若这里直接 new 空页，前面已写的记录会丢失，
+            // 且再次溢出会覆盖旧偏移、让旧副本永久不可达——这是数据丢失，不是性能问题。
+            page = spilledOffsets.containsKey(Long.valueOf(pageIndex))
+                ? loadSpilledPage(pageIndex)
+                : new Object[pageSize];
             makeRoomFor(pageIndex);
             resident.put(Long.valueOf(pageIndex), page);
         }

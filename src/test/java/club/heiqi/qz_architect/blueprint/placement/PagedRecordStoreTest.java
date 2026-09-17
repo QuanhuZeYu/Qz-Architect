@@ -206,6 +206,35 @@ public class PagedRecordStoreTest {
         store.close();
     }
 
+    /**
+     * 回归防线（数据丢失）：<b>"边写边读"下，未写满就被溢出的页必须能续写</b>。
+     *
+     * <p>审查者给出的复现路径：部分填充的最新页会被 get 路径的腾位选中并溢出；此后同一页号上
+     * 的 add 若直接 new 空页，前面已写的记录就丢了，且再次溢出会覆盖旧偏移、让旧副本永久不可达。
+     * 这里按同一序列复现：pageSize=2 / maxResident=2 下 add r0..r4 → get(3) → get(0) → add r5，
+     * 然后必须能读回 r4。</p>
+     */
+    @Test
+    public void partiallyFilledPageCanBeSpilledAndThenAppendedToAgain() throws Exception {
+        MemorySink sink = new MemorySink();
+        PagedRecordStore<String> store = new PagedRecordStore<String>(2, 2, sink, strings());
+        for (int index = 0; index <= 4; index++) {
+            store.add("r" + index);
+        }
+
+        assertEquals("r3", store.get(3L));
+        assertEquals("r0", store.get(0L));
+
+        store.add("r5");
+
+        assertEquals("溢出过的部分页续写后，原有记录不得丢失", "r4", store.get(4L));
+        assertEquals("r5", store.get(5L));
+        for (int index = 0; index <= 5; index++) {
+            assertEquals("r" + index, store.get(index));
+        }
+        store.close();
+    }
+
     @Test
     public void byteArraysSurvivePageEncoding() throws Exception {
         MemorySink sink = new MemorySink();

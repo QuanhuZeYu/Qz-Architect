@@ -11,7 +11,6 @@ import java.nio.file.Path;
 
 import club.heiqi.qz_architect.blueprint.placement.PagedRecordStore;
 import net.minecraft.block.Block;
-import net.minecraft.init.Blocks;
 import net.minecraft.nbt.CompressedStreamTools;
 import net.minecraft.nbt.NBTTagCompound;
 import net.minecraft.tileentity.TileEntity;
@@ -221,13 +220,27 @@ public final class RollbackLedger implements AutoCloseable {
             return new Record(x, y, z, block, blockName, metadata, nbt);
         }
 
+        /**
+         * 按注册名解出方块。
+         *
+         * <p><b>不能靠 {@code instanceof Block} 判失败</b>：{@code Block.blockRegistry} 是 FML 的
+         * {@code FMLControlledNamespacedRegistry}，其 {@code getObject(name)} 在名字不存在时返回
+         * {@code optionalDefaultObject}——<b>对方块而言就是空气</b>。所以"解不出"不会表现为类型不符，
+         * 而会表现为<b>静默拿到空气</b>：那一格会被"还原"成空气，且 {@code restoreBlock} 拿到空气后
+         * 照样返回 true（报告成功）。这是回滚报告与实际结果不一致，属数据安全类缺陷。</p>
+         *
+         * <p>因此先 {@code containsKey} 判存在（与 {@code LegacyBlockStateAdapter} 的既有写法一致），
+         * 解不出即抛——回滚无法进行必须如实上报，绝不能悄悄把方块换成空气。</p>
+         */
         private static Block resolveBlock(String blockName, int x, int y, int z) {
-            Object resolved = Block.blockRegistry.getObject(blockName);
-            if (!(resolved instanceof Block)) {
-                // 回滚依据解不出方块等于回滚无法进行：抛出去让上层记 rollbackFailed，
-                // 而不是悄悄跳过这一格（跳过会让"回滚成功"的回执变成假话）
+            if (!Block.blockRegistry.containsKey(blockName)) {
                 throw new IllegalStateException(
                     "Rollback ledger cannot resolve block " + blockName + " at " + x + ", " + y + ", " + z);
+            }
+            Object resolved = Block.blockRegistry.getObject(blockName);
+            if (!(resolved instanceof Block)) {
+                throw new IllegalStateException(
+                    "Rollback ledger resolved " + blockName + " to a non-block at " + x + ", " + y + ", " + z);
             }
             return (Block) resolved;
         }
@@ -323,9 +336,4 @@ public final class RollbackLedger implements AutoCloseable {
         }
     }
 
-    /** 供诊断：空气方块的注册名（用于确认注册表可用）。 */
-    static String airName() {
-        Object name = Block.blockRegistry.getNameForObject(Blocks.air);
-        return name == null ? "minecraft:air" : name.toString();
-    }
 }
