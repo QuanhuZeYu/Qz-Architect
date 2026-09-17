@@ -247,65 +247,6 @@ public final class QzbpBinaryCodec {
         }
     }
 
-    /**
-     * 打开一个流式解码会话：读掉头部后返回上下文，之后用 {@link #readNextCell} 逐格推进。
-     *
-     * <p>给按需解码用（见 {@link LazyBlueprint}）。限额语义与整份解码完全一致：同一个上下文一路推进，
-     * 累计计数照常累加；重开流即重开上下文，因此"重扫"不会绕过或放宽限额。</p>
-     *
-     * @param input  从头开始的输入流
-     * @param policy 解码限额
-     * @return 会话上下文（供 {@link #readNextCell} 传入）
-     * @throws IOException 头部损坏或 cell 数超限
-     */
-    public static DecodeContextHolder openStream(InputStream input, BlueprintDecodePolicy policy)
-        throws IOException {
-        Objects.requireNonNull(input, "input");
-        Objects.requireNonNull(policy, "policy");
-        DecodeContext context = new DecodeContext(policy);
-        BlueprintHeader header = readHeader(input, context);
-        context.requireCellCount(header.getCellCount());
-        return new DecodeContextHolder(header, context);
-    }
-
-    /**
-     * 读下一格（配合 {@link #openStream}）。
-     *
-     * @param input   同一输入流
-     * @param session {@link #openStream} 返回的会话
-     * @return 读到的 cell
-     * @throws IOException 数据损坏或超限
-     */
-    public static CubicCell readNextCell(InputStream input, DecodeContextHolder session) throws IOException {
-        Objects.requireNonNull(input, "input");
-        Objects.requireNonNull(session, "session");
-        if (session.read >= session.header.getCellCount()) {
-            throw new IllegalStateException("Streaming QZBP has no more cells");
-        }
-        CubicCell cell = readCell(input, session.context);
-        validatePadding(session.header, session.read, cell);
-        session.read++;
-        return cell;
-    }
-
-    /** 流式解码会话：头部 + 解码上下文 + 已读格数。 */
-    public static final class DecodeContextHolder {
-
-        private final BlueprintHeader header;
-        private final DecodeContext context;
-        private long read;
-
-        private DecodeContextHolder(BlueprintHeader header, DecodeContext context) {
-            this.header = header;
-            this.context = context;
-        }
-
-        /** @return 头部 */
-        public BlueprintHeader getHeader() {
-            return header;
-        }
-    }
-
     private static CubicCell readCell(InputStream input, DecodeContext context) throws IOException {
         long paletteCountValue = VarInts.readVarUInt63(input);
         if (paletteCountValue < 1 || paletteCountValue > PaletteIdVolume.MAX_PALETTE_COUNT) {

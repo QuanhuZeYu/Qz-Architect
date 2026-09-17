@@ -6,9 +6,10 @@ import java.util.ArrayList;
 import java.util.List;
 
 import club.heiqi.qz_architect.QzArchitect;
+import club.heiqi.qz_architect.blueprint.io.BlueprintFormatException;
 import club.heiqi.qz_architect.blueprint.io.BlueprintTooLargeException;
-import club.heiqi.qz_architect.blueprint.io.LazyBlueprint;
 import club.heiqi.qz_architect.blueprint.io.MalformedBlueprintException;
+import club.heiqi.qz_architect.blueprint.model.Blueprint;
 import club.heiqi.qz_architect.blueprint.model.TileEntityData;
 import club.heiqi.qz_architect.blueprint.placement.PlacementBlueprints;
 import club.heiqi.qz_architect.blueprint.placement.PlacementBounds;
@@ -113,9 +114,17 @@ public final class ServerBlueprintPlacementManager {
         }
 
         try {
-            // 按需解码：不物化全部 cell（每 cell 4–8 KiB，上限约 16–32 MiB），
-            // 峰值内存不再随总体积线性增长；头部与限额仍在此刻校验，失败时机与整份解码一致
-            LazyBlueprint blueprint = PlacementBlueprints.open(qzbp, ServerPlacementConfig.decodePolicy());
+            // 这里必须用**整份物化**解码，不能用按需解码（LazyBlueprint）——原因见下：
+            //
+            // 放置的五阶段都按「变换后线性序」推进，而 cell 在 QZBP 里的存储序与之不同构
+            // （变换还会把该序进一步打乱）。按需解码只向前扫、回退即重开流，在这种访问模式下
+            // 会退化成"每个 cell 都可能触发一次从头重扫"：独立审查实测 256×32×256 蓝图
+            // 从 65 ms 放大到 102.5 s（约 4000×），256³ 外推 8.8–140 小时，单 tick 冻结 0.4–3 s。
+            //
+            // 本仓取向是「框架正确 > 动态化 > 运行效率 > 内存占用」：用 4000× 的时间换 32 MiB
+            // 内存是本末倒置。按需解码的正确用法是「段内顺序消费」（设计稿 2.9 的段流水线），
+            // 在段划分落地之前，放置路径继续整份解码。
+            Blueprint blueprint = PlacementBlueprints.decode(qzbp, ServerPlacementConfig.decodePolicy());
             TransformedPlacementCursor transformed = new TransformedPlacementCursor(
                 blueprint, request.getTransform(), stateAdapter);
             // 层规格只收缩遍历范围与事务边界；origin 始终是完整变换后 AABB 的 min 角
@@ -548,10 +557,25 @@ public final class ServerBlueprintPlacementManager {
             return true;
         }
 
+        /**
+         * 把作业期异常归类成状态码。
+         *
+         * <p><b>必须与 {@code submit} 的 catch 链同源</b>：同一个异常在"受理期解码"与"作业期解码"
+         * 两个时点抛出，不能给出两种状态码。此前只认 {@link MalformedBlueprintException}，
+         * 于是 {@link BlueprintTooLargeException}（调大限额可解决）在作业期被降级成
+         * {@code PLACEMENT_FAILED}，玩家看到的文案从"蓝图超限"变成"放置失败/已回滚"——
+         * 与受理期对同一份蓝图给出的结论自相矛盾。</p>
+         */
         private static Status rejectionStatus(Throwable failure) {
             for (Throwable current = failure; current != null; current = current.getCause()) {
                 if (current instanceof MalformedBlueprintException) {
                     return Status.MALFORMED_BLUEPRINT;
+                }
+                if (current instanceof BlueprintTooLargeException) {
+                    return Status.BLUEPRINT_TOO_LARGE;
+                }
+                if (current instanceof BlueprintFormatException) {
+                    return Status.BLUEPRINT_INVALID;
                 }
             }
             return Status.PLACEMENT_FAILED;
