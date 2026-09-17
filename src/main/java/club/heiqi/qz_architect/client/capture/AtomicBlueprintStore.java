@@ -7,7 +7,6 @@ import java.io.IOException;
 import java.io.OutputStream;
 import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
-import java.nio.file.LinkOption;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
@@ -39,7 +38,7 @@ public final class AtomicBlueprintStore {
     public Path save(BlueprintHeader header, QzbpBinaryCodec.CubicCellSource source, String fileStem) throws IOException {
         Objects.requireNonNull(header, "header");
         Objects.requireNonNull(source, "source");
-        return saveFile(fileStem, new ContentWriter() {
+        return saveFile(directory, fileStem, new ContentWriter() {
 
             @Override
             public void write(OutputStream output) throws IOException {
@@ -49,12 +48,16 @@ public final class AtomicBlueprintStore {
     }
 
     public Path saveBytes(byte[] qzbp, String fileStem) throws IOException {
+        return saveBytesInto(directory, qzbp, fileStem);
+    }
+
+    private Path saveBytesInto(Path targetDirectory, byte[] qzbp, String fileStem) throws IOException {
         Objects.requireNonNull(qzbp, "qzbp");
         if (qzbp.length == 0) {
             throw new IllegalArgumentException("QZBP bytes must not be empty");
         }
         final byte[] bytes = qzbp.clone();
-        return saveFile(fileStem, new ContentWriter() {
+        return saveFile(targetDirectory, fileStem, new ContentWriter() {
 
             @Override
             public void write(OutputStream output) throws IOException {
@@ -63,16 +66,16 @@ public final class AtomicBlueprintStore {
         });
     }
 
-    private Path saveFile(String fileStem, ContentWriter writer) throws IOException {
+    private Path saveFile(Path targetDirectory, String fileStem, ContentWriter writer) throws IOException {
         requireFileStem(fileStem);
 
-        Files.createDirectories(directory);
-        Path target = directory.resolve(fileStem + ".qzbp");
+        Files.createDirectories(targetDirectory);
+        Path target = targetDirectory.resolve(fileStem + ".qzbp");
         // 原子占位：createFile 在目标已存在时抛 FileAlreadyExistsException，把「不覆盖」从「预检」
         // 升级为文件系统层的保证——预检与 rename 之间在 Windows 上会被 MOVEFILE_REPLACE_EXISTING
         // 静默替换。占位文件随即被原子替换，读者最多在极窄窗口看到一个空文件。
         Files.createFile(target);
-        Path temporary = Files.createTempFile(directory, ".qzbp-", ".tmp");
+        Path temporary = Files.createTempFile(targetDirectory, ".qzbp-", ".tmp");
         boolean moved = false;
         try {
             try (FileOutputStream fileOutput = new FileOutputStream(temporary.toFile());
@@ -105,24 +108,18 @@ public final class AtomicBlueprintStore {
      * 重建同 id/同尺寸 header → 临时文件 + flush + fd.sync + 原子替换写回<b>同一文件名</b>。
      * 文件名（fileStem/token）与 ContentId 保持不变；写回字节除 name 变长段外与来源等价（canonical 重编码）。
      *
-     * @param target  待改名的 QZBP 文件，必须是蓝图目录的直属普通文件
+     * @param target  待改名的 QZBP 文件，必须是蓝图目录直属或一层分组内的普通文件
      * @param newName 新显示名（按 {@link BlueprintNameRules#validate} 校验规范化）
      * @return 重写后的文件路径（与 {@code target} 相同）
-     * @throws IllegalArgumentException name 非法或 target 不在蓝图目录直属范围内
-     * @throws NoSuchFileException     target 不存在或不是直属普通文件
+     * @throws IllegalArgumentException name 非法或 target 不在允许范围内（直属或一层分组）
+     * @throws NoSuchFileException     target 不存在或不是允许范围内的普通文件
      * @throws IOException             读取/解码/写入失败（原文件保持不变，原子性由替换保证）
      */
     public Path rename(Path target, String newName) throws IOException {
         Objects.requireNonNull(target, "target");
         String validatedName = BlueprintNameRules.validate(newName);
 
-        Path normalized = target.toAbsolutePath().normalize();
-        if (!directory.equals(normalized.getParent())) {
-            throw new IllegalArgumentException("Blueprint rename target must be a direct child of the blueprint directory");
-        }
-        if (Files.isSymbolicLink(normalized) || !Files.isRegularFile(normalized, LinkOption.NOFOLLOW_LINKS)) {
-            throw new NoSuchFileException(normalized.toString());
-        }
+        Path normalized = BlueprintPaths.requireInside(directory, target, "Blueprint rename target");
 
         byte[] qzbp = Files.readAllBytes(normalized);
         if (qzbp.length == 0) {
@@ -147,25 +144,18 @@ public final class AtomicBlueprintStore {
     /**
      * 删除既有 QZBP 文件。
      *
-     * <p>与 {@link #rename} 同一条路径守卫（蓝图目录直属、非符号链接、普通文件），落地是单次
+     * <p>与 {@link #rename} 同一条路径守卫（蓝图目录直属或一层分组、非符号链接、普通文件），落地是单次
      * {@link Files#delete}：删除在文件系统层是全有或全无，不存在「半个文件」的中间态，故不需要
      * 临时文件 + 原子替换那一套。</p>
      *
-     * @param target 待删除的 QZBP 文件，必须是蓝图目录的直属普通文件
-     * @throws IllegalArgumentException target 不在蓝图目录直属范围内
-     * @throws NoSuchFileException      target 不存在或不是直属普通文件
+     * @param target 待删除的 QZBP 文件，必须是蓝图目录直属或一层分组内的普通文件
+     * @throws IllegalArgumentException target 不在允许范围内（直属或一层分组）
+     * @throws NoSuchFileException      target 不存在或不是允许范围内的普通文件
      * @throws IOException              删除失败（文件被占用、权限不足等；原文件保持不变）
      */
     public void delete(Path target) throws IOException {
         Objects.requireNonNull(target, "target");
-        Path normalized = target.toAbsolutePath().normalize();
-        if (!directory.equals(normalized.getParent())) {
-            throw new IllegalArgumentException("Blueprint delete target must be a direct child of the blueprint directory");
-        }
-        if (Files.isSymbolicLink(normalized) || !Files.isRegularFile(normalized, LinkOption.NOFOLLOW_LINKS)) {
-            throw new NoSuchFileException(normalized.toString());
-        }
-        Files.delete(normalized);
+        Files.delete(BlueprintPaths.requireInside(directory, target, "Blueprint delete target"));
     }
 
     /**
@@ -175,34 +165,32 @@ public final class AtomicBlueprintStore {
      * （行次级行与 tooltip）区分。文件名自动唯一化：{@code <stem>-copy}、{@code <stem>-copy-2}…，
      * 顺延到第一个未占用的名字，**绝不覆盖**已有文件。</p>
      *
-     * <p>守卫与 {@link #rename}/{@link #delete} 同款（目录直属、非符号链接、普通文件）；落盘复用
+     * <p>守卫与 {@link #rename}/{@link #delete} 同款（直属或一层分组、非符号链接、普通文件）；落盘复用
      * {@link #saveBytes} 的路径（先原子占位再替换，故「绝不覆盖」由文件系统保证）。来源文件名若不在
      * {@code fileStem} 白名单内（用户在资源管理器里改过名），按既有规则拒绝，不做隐式改名。</p>
      *
      * <p><b>刻意不校验内容</b>：复制是纯字节搬运，不解释蓝图——与 {@link #rename}（必须严格解码才能
      * 重写 header）不同。头部已损坏但用户仍想留一份的文件因此照样能复制。</p>
      *
-     * @param source 来源文件，必须是蓝图目录的直属普通文件
-     * @return 新文件路径
-     * @throws IllegalArgumentException source 不在蓝图目录直属范围内，或来源文件名不合法
-     * @throws NoSuchFileException      source 不存在或不是直属普通文件
+     * @param source 来源文件，必须是蓝图目录直属或一层分组内的普通文件
+     * @return 新文件路径（与来源同目录：分组内的蓝图复制出的副本留在该分组）
+     * @throws IllegalArgumentException source 不在允许范围内（直属或一层分组），或来源文件名不合法
+     * @throws NoSuchFileException      source 不存在或不是允许范围内的普通文件
      * @throws IOException              读取 / 写入失败（来源保持不变）
      */
     public Path duplicate(Path source) throws IOException {
         Objects.requireNonNull(source, "source");
-        Path normalized = source.toAbsolutePath().normalize();
-        if (!directory.equals(normalized.getParent())) {
-            throw new IllegalArgumentException(
-                "Blueprint duplicate source must be a direct child of the blueprint directory");
-        }
-        if (Files.isSymbolicLink(normalized) || !Files.isRegularFile(normalized, LinkOption.NOFOLLOW_LINKS)) {
-            throw new NoSuchFileException(normalized.toString());
-        }
+        Path normalized = BlueprintPaths.requireInside(directory, source, "Blueprint duplicate source");
         byte[] bytes = Files.readAllBytes(normalized);
         if (bytes.length == 0) {
             throw new IOException("Blueprint file is empty: " + normalized);
         }
-        return saveBytes(bytes, uniqueCopyStem(fileStemOf(normalized.getFileName().toString())));
+        // 复制品留在来源所在的目录：分组内的蓝图复制后仍在同一分组。
+        Path targetDirectory = normalized.getParent();
+        return saveBytesInto(
+            targetDirectory,
+            bytes,
+            uniqueCopyStem(targetDirectory, fileStemOf(normalized.getFileName().toString())));
     }
 
     private static String fileStemOf(String fileName) {
@@ -218,14 +206,14 @@ public final class AtomicBlueprintStore {
      * <p>来源词干可能已经贴着 {@link #MAX_FILE_STEM_LENGTH}，直接追加后缀会越过上限、让一份**合法
      * 保存过**的蓝图复制不出来；因此先给后缀（{@code -copy} + 序号）预留位置再截断。</p>
      */
-    private String uniqueCopyStem(String stem) {
+    private String uniqueCopyStem(Path targetDirectory, String stem) {
         int reserved = COPY_SUFFIX.length() + 4;
         String base = stem.length() > MAX_FILE_STEM_LENGTH - reserved
             ? stem.substring(0, MAX_FILE_STEM_LENGTH - reserved)
             : stem;
         String candidate = base + COPY_SUFFIX;
         int suffix = 2;
-        while (Files.exists(directory.resolve(candidate + ".qzbp"))) {
+        while (Files.exists(targetDirectory.resolve(candidate + ".qzbp"))) {
             candidate = base + COPY_SUFFIX + "-" + suffix;
             suffix++;
         }

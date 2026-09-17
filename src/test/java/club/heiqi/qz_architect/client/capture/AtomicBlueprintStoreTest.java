@@ -9,6 +9,7 @@ import static org.junit.Assert.assertTrue;
 
 import java.io.File;
 import java.io.IOException;
+import java.io.OutputStream;
 import java.nio.file.DirectoryStream;
 import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
@@ -280,6 +281,56 @@ public class AtomicBlueprintStoreTest {
         assertThrows(IllegalArgumentException.class, () -> store.duplicate(outside));
         // 目录外的文件必须原封不动。
         assertTrue(Files.exists(outside));
+    }
+
+    @Test
+    public void groupFilesStayEditableAndDuplicatesStayInTheirOwnGroup() throws Exception {
+        AtomicBlueprintStore store = new AtomicBlueprintStore(temporaryFolder.newFolder("group-game"));
+        // 蓝图目录由 store 在使用时按需创建，这里连同分组一起建出来。
+        Path group = Files.createDirectories(store.getDirectory().resolve("城堡"));
+        Path source = group.resolve("tower.qzbp");
+        writeBlueprint(source);
+
+        // 重命名改的是显示名，路径（含分组）不动。
+        assertEquals(source, store.rename(source, "塔"));
+        byte[] renamed = Files.readAllBytes(source);
+
+        // 复制品落在来源所在的分组里，而不是被拽回根目录。
+        Path copy = store.duplicate(source);
+        assertEquals(group, copy.getParent());
+        assertEquals("tower-copy.qzbp", copy.getFileName().toString());
+        assertArrayEquals(renamed, Files.readAllBytes(copy));
+
+        store.delete(copy);
+        assertFalse(Files.exists(copy));
+        assertTrue(Files.exists(source));
+        assertEquals(1, countEntries(group, "*.qzbp"));
+        assertEquals(0, countEntries(group, "*.tmp"));
+    }
+
+    @Test
+    public void groupSupportDoesNotWidenTheBoundaryBeyondOneLevel() throws Exception {
+        AtomicBlueprintStore store = new AtomicBlueprintStore(temporaryFolder.newFolder("deep-game"));
+        Path deep = Files.createDirectories(store.getDirectory().resolve("a").resolve("b"))
+            .resolve("deep.qzbp");
+        writeBlueprint(deep);
+
+        // 二级分组：位置越界，三种操作都要在碰文件之前拒绝。
+        assertThrows(IllegalArgumentException.class, () -> store.delete(deep));
+        assertThrows(IllegalArgumentException.class, () -> store.rename(deep, "Deep"));
+        assertThrows(IllegalArgumentException.class, () -> store.duplicate(deep));
+        assertTrue(Files.exists(deep));
+
+        // 越界是纯粹的「位置」判定，不需要目标存在：dir/../x 同样按位置拒绝。
+        assertThrows(
+            IllegalArgumentException.class,
+            () -> store.delete(store.getDirectory().resolve("..").resolve("outside.qzbp")));
+    }
+
+    private static void writeBlueprint(Path path) throws IOException {
+        try (OutputStream output = Files.newOutputStream(path)) {
+            QzbpCodec.write(Blueprint.builder(header()).append(emptyCell()).build(), output);
+        }
     }
 
     private static String repeated(char character, int count) {

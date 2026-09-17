@@ -74,6 +74,27 @@ public class BlueprintEntryFilterTest {
         assertOrder(BlueprintEntryFilter.apply(entries, "", 99), "tower.qzbp", "Captured_House.qzbp");
     }
 
+    @Test
+    public void searchAlsoMatchesTheGroupName() throws Exception {
+        Path game = temporaryFolder.newFolder("group-search-game").toPath();
+        Path group = Files.createDirectories(blueprintDirectory(game).resolve("城堡"));
+        try (OutputStream output = Files.newOutputStream(group.resolve("tower.qzbp"))) {
+            QzbpCodec.write(namedBlueprint("tower", "Tower", 1, 1, 1), output);
+        }
+        List<Entry> entries = new BlueprintFileLoader(game).list();
+
+        assertEquals(1, entries.size());
+        assertEquals("城堡", entries.get(0).getGroup());
+        // 关键词只出现在分组名里：不搜分组就一份都匹配不到，这正是本条要防住的回归。
+        assertEquals(1, BlueprintEntryFilter.apply(entries, "城堡", BlueprintEntryFilter.SORT_NAME).size());
+        assertEquals(1, BlueprintEntryFilter.apply(entries, "TOWER", BlueprintEntryFilter.SORT_NAME).size());
+        assertTrue(BlueprintEntryFilter.apply(entries, "我的房子", BlueprintEntryFilter.SORT_NAME).isEmpty());
+    }
+
+    private static Path blueprintDirectory(Path game) {
+        return game.resolve("qz_architect").resolve("blueprints");
+    }
+
     private static void assertOrder(List<Entry> entries, String... fileNames) {
         assertEquals(fileNames.length, entries.size());
         for (int index = 0; index < fileNames.length; index++) {

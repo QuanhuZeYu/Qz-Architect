@@ -13,7 +13,8 @@ import club.heiqi.qz_architect.blueprint.model.BlueprintHeader;
  * 档案列表的搜索与排序。
  *
  * <p>列表数据是文件系统快照（{@link BlueprintFileLoader#list()}），因此搜索与排序都是对内存快照的
- * 纯变换：过滤按 <b>文件名 / 显示名</b>不区分大小写匹配；排序给出四档「最有用的顺序」——名称升序、
+ * 纯变换：过滤按 <b>文件名 / 显示名 / 分组名</b>不区分大小写匹配（分组名可搜，否则「按组找蓝图」就只能
+ * 靠肉眼扫）；排序给出四档「最有用的顺序」——名称升序、
  * 尺寸 / 字节 / 时间降序。同一主键时一律以文件名升序兜底：列表行按路径做 keyed 复用，顺序不稳定
  * 会让界面看起来在跳。</p>
  */
@@ -57,10 +58,14 @@ public final class BlueprintEntryFilter {
     /**
      * @param entry            条目
      * @param lowerCaseNeedle  已 trim + 小写化的关键词（调用方保证非空）
-     * @return 文件名或显示名是否包含关键词
+     * @return 文件名、显示名或分组名是否包含关键词
      */
     static boolean matches(BlueprintFileLoader.Entry entry, String lowerCaseNeedle) {
         if (entry.getFileName().toLowerCase(Locale.ROOT).contains(lowerCaseNeedle)) {
+            return true;
+        }
+        String group = entry.getGroup();
+        if (group != null && group.toLowerCase(Locale.ROOT).contains(lowerCaseNeedle)) {
             return true;
         }
         BlueprintHeader header = entry.getHeader();

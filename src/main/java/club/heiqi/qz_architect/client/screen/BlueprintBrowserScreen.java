@@ -71,6 +71,11 @@ import net.minecraft.client.resources.I18n;
  * 弹性列，操作列宽按两个行内按钮的实测标签宽派生。完整信息（含绝对路径）走行 tooltip，不再挤进
  * 按钮标签。行主体只承担「选中」，重命名与删除是行内次级按钮。</p>
  *
+ * <h3>分组不单独占列</h3>
+ * <p>一层分组（{@link club.heiqi.qz_architect.client.capture.BlueprintPaths}）用「名字」列的次级行
+ * 与行 tooltip 表达，不切独立列：多一列就要从弹性列里再拿走宽度，而窄窗口下最先被牺牲的正是名字。
+ * 列表仍是一列平铺，分组只改变「这一行在哪」的显示。</p>
+ *
  * <h3>百分比列与列间距为什么必须留一列弹性</h3>
  * <p>百分比宽是相对<b>父内宽</b>算的，而 ROW 的 gap 在百分比之外逐列累加：五列占比合计 100 再叠
  * 四个 gap，最后一列必然被顶出行背景（表头同款，只是它没有背景所以看不出来）。ROW 的 grow 求解
@@ -721,10 +726,14 @@ public final class BlueprintBrowserScreen extends McScreenBridge {
                 NAME_FONT_SIZE,
                 primaryTextHeight);
             column.appendChild(primary);
-            if (hasName) {
+            // 次级行回答「这份蓝图在哪儿」：有显示名时主行是显示名，次级行给「分组/文件名」；头部不可读
+            // 时主行已经是文件名，次级行只补分组名（否则同一行把文件名写两遍）。直属且无显示名时没有
+            // 次级行可写，退化成单行。
+            String secondaryText = hasName ? locationText(entry) : entry.getGroup();
+            if (secondaryText != null) {
                 SceneNode secondary = BlueprintUi.text(
                     runtime,
-                    entry.getFileName(),
+                    secondaryText,
                     SceneThemes.mutedForeground(runtime),
                     SECONDARY_FONT_SIZE,
                     secondaryTextHeight);
@@ -734,6 +743,16 @@ public final class BlueprintBrowserScreen extends McScreenBridge {
                 BlueprintUi.bindEllipsis(runtime, column, primary);
             }
             return column;
+        }
+
+        /**
+         * 条目的位置标签：分组内为 {@code 分组/文件名}，直属为文件名。
+         *
+         * <p>名字列次级行与行 tooltip 共用本方法，两处口径不会各写一遍后漂开。</p>
+         */
+        private static String locationText(BlueprintFileLoader.Entry entry) {
+            String group = entry.getGroup();
+            return group == null ? entry.getFileName() : group + "/" + entry.getFileName();
         }
 
         private SceneNode valueColumn(int percentWidth, String value, int textHeight) {
@@ -854,7 +873,7 @@ public final class BlueprintBrowserScreen extends McScreenBridge {
                 builder.append(displayName).append('\n');
             }
             builder.append(I18n.format("qz_architect.placement.browser.tooltip.file"))
-                .append(' ').append(entry.getFileName()).append('\n');
+                .append(' ').append(locationText(entry)).append('\n');
             builder.append(I18n.format("qz_architect.placement.browser.column.size"))
                 .append(' ').append(sizeText(entry)).append('\n');
             builder.append(I18n.format("qz_architect.placement.browser.column.bytes"))

@@ -4,6 +4,7 @@ import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
@@ -39,7 +40,7 @@ public class ClientPlacementFilesAndSessionTest {
     public final TemporaryFolder temporaryFolder = new TemporaryFolder();
 
     @Test
-    public void loaderListsOnlySortedDirectRegularQzbpFiles() throws Exception {
+    public void loaderListsRootPlusExactlyOneGroupLevelOfRegularQzbpFiles() throws Exception {
         Path game = temporaryFolder.newFolder("list-game").toPath();
         Blueprint blueprint = emptyBlueprint("list", 1, 1, 1);
         Path directory = blueprintDirectory(game);
@@ -47,20 +48,48 @@ public class ClientPlacementFilesAndSessionTest {
         writeBlueprint(game, "Alpha.qzbp", blueprint);
         Files.write(directory.resolve("ignored.txt"), new byte[] { 1 });
         Files.createDirectory(directory.resolve("directory.qzbp"));
-        Path nested = Files.createDirectory(directory.resolve("nested"));
-        writeBlueprintAt(nested.resolve("nested.qzbp"), blueprint);
+        // 一层分组进列表；二级分组不进——分组刻意不做嵌套（BlueprintPaths）。
+        Path group = Files.createDirectory(directory.resolve("castle"));
+        writeBlueprintAt(group.resolve("tower.qzbp"), blueprint);
+        Path secondLevel = Files.createDirectories(group.resolve("inner"));
+        writeBlueprintAt(secondLevel.resolve("deep.qzbp"), blueprint);
 
         BlueprintFileLoader loader = new BlueprintFileLoader(game);
         List<Entry> entries = loader.list();
 
         assertEquals(directory.toAbsolutePath().normalize(), loader.getDirectory());
-        assertEquals(2, entries.size());
+        assertEquals(3, entries.size());
         assertEquals("Alpha.qzbp", entries.get(0).getFileName());
-        assertEquals("zeta.qzbp", entries.get(1).getFileName());
-        assertEquals(Files.size(entries.get(0).getPath()), entries.get(0).getByteLength());
-        assertTrue(entries.get(0).getLastModifiedMillis() > 0L);
-        assertNotNull(entries.get(0).getHeader());
+        assertNull(entries.get(0).getGroup());
+        assertEquals("tower.qzbp", entries.get(1).getFileName());
+        assertEquals("castle", entries.get(1).getGroup());
+        assertEquals("zeta.qzbp", entries.get(2).getFileName());
+        assertEquals(Files.size(entries.get(1).getPath()), entries.get(1).getByteLength());
+        assertTrue(entries.get(1).getLastModifiedMillis() > 0L);
+        assertNotNull(entries.get(1).getHeader());
+        assertTrue(Files.exists(secondLevel.resolve("deep.qzbp")));
         assertThrows(UnsupportedOperationException.class, () -> entries.clear());
+    }
+
+    @Test
+    public void groupedFilesLoadAndReadHeadersThroughTheSameGuards() throws Exception {
+        Path game = temporaryFolder.newFolder("group-load-game").toPath();
+        Path group = Files.createDirectories(blueprintDirectory(game).resolve("城堡"));
+        Path grouped = group.resolve("tower.qzbp");
+        writeBlueprintAt(grouped, namedBlueprint("tower", "塔", 2, 2, 2));
+
+        BlueprintFileLoader loader = new BlueprintFileLoader(game);
+        Entry entry = loader.list().get(0);
+
+        assertEquals("城堡", entry.getGroup());
+        assertEquals("塔", entry.getDisplayName());
+        assertEquals("塔", loader.readHeader(grouped).getName());
+        assertEquals("塔", loader.load(entry).getBlueprint().getHeader().getName());
+
+        // 二级分组下的文件即使内容合法也读不进来：读取侧的守卫与列举侧同源。
+        Path deep = Files.createDirectories(group.resolve("inner")).resolve("deep.qzbp");
+        writeBlueprintAt(deep, namedBlueprint("deep", "Deep", 1, 1, 1));
+        assertThrows(java.io.IOException.class, () -> loader.readHeader(deep));
     }
 
     @Test
