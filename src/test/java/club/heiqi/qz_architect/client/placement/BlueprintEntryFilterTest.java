@@ -1,0 +1,114 @@
+package club.heiqi.qz_architect.client.placement;
+
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertTrue;
+
+import java.io.OutputStream;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.attribute.FileTime;
+import java.util.List;
+
+import org.junit.Rule;
+import org.junit.Test;
+import org.junit.rules.TemporaryFolder;
+
+import club.heiqi.qz_architect.blueprint.io.QzbpCodec;
+import club.heiqi.qz_architect.blueprint.model.Blueprint;
+import club.heiqi.qz_architect.blueprint.model.BlueprintHeader;
+import club.heiqi.qz_architect.blueprint.model.BlueprintState;
+import club.heiqi.qz_architect.blueprint.model.ContentId;
+import club.heiqi.qz_architect.blueprint.model.CubicCell;
+import club.heiqi.qz_architect.blueprint.model.PaletteIdVolume;
+import club.heiqi.qz_architect.client.placement.BlueprintFileLoader.Entry;
+
+public class BlueprintEntryFilterTest {
+
+    @Rule
+    public final TemporaryFolder temporaryFolder = new TemporaryFolder();
+
+    @Test
+    public void sortModesOrderByNameSizeBytesAndTime() throws Exception {
+        Path game = temporaryFolder.newFolder("filter-game").toPath();
+        write(game, "alpha.qzbp", namedBlueprint("alpha", "Alpha", 2, 2, 2), 1_000L);
+        write(game, "beta.qzbp", namedBlueprint("beta", "Beta", 17, 1, 1), 3_000L);
+        write(game, "gamma.qzbp", namedBlueprint("gamma", "Gamma", 1, 1, 1), 2_000L);
+        List<Entry> entries = new BlueprintFileLoader(game).list();
+        assertEquals(3, entries.size());
+
+        // 名称升序按显示名（Alpha / Beta / Gamma）。
+        assertOrder(BlueprintEntryFilter.apply(entries, "", BlueprintEntryFilter.SORT_NAME),
+            "alpha.qzbp", "beta.qzbp", "gamma.qzbp");
+        // 尺寸降序：beta 17 格 > alpha 4 格 > gamma 1 格。
+        assertOrder(BlueprintEntryFilter.apply(entries, null, BlueprintEntryFilter.SORT_SIZE),
+            "beta.qzbp", "alpha.qzbp", "gamma.qzbp");
+        // 字节降序：beta 有 2 个 cell，一定最大；alpha / gamma 都是 1 个 cell 且名称等长，按文件名升序兜底。
+        assertOrder(BlueprintEntryFilter.apply(entries, "   ", BlueprintEntryFilter.SORT_BYTES),
+            "beta.qzbp", "alpha.qzbp", "gamma.qzbp");
+        // 时间降序：beta(3000) > gamma(2000) > alpha(1000)。
+        assertOrder(BlueprintEntryFilter.apply(entries, "", BlueprintEntryFilter.SORT_TIME),
+            "beta.qzbp", "gamma.qzbp", "alpha.qzbp");
+    }
+
+    @Test
+    public void searchMatchesDisplayNameAndFileNameIgnoringCase() throws Exception {
+        Path game = temporaryFolder.newFolder("search-game").toPath();
+        write(game, "Captured_House.qzbp", namedBlueprint("house", "我的房子", 2, 2, 2), 0L);
+        write(game, "tower.qzbp", namedBlueprint("tower", "Tower", 1, 1, 1), 0L);
+        List<Entry> entries = new BlueprintFileLoader(game).list();
+
+        assertEquals(2, BlueprintEntryFilter.apply(entries, "", BlueprintEntryFilter.SORT_NAME).size());
+        assertEquals(2, BlueprintEntryFilter.apply(entries, "  ", BlueprintEntryFilter.SORT_NAME).size());
+
+        List<Entry> byFileName = BlueprintEntryFilter.apply(entries, "HOUSE", BlueprintEntryFilter.SORT_NAME);
+        assertEquals(1, byFileName.size());
+        assertEquals("Captured_House.qzbp", byFileName.get(0).getFileName());
+
+        List<Entry> byDisplayName = BlueprintEntryFilter.apply(entries, "房子", BlueprintEntryFilter.SORT_NAME);
+        assertEquals(1, byDisplayName.size());
+        assertEquals("Captured_House.qzbp", byDisplayName.get(0).getFileName());
+
+        assertTrue(BlueprintEntryFilter.apply(entries, "missing", BlueprintEntryFilter.SORT_NAME).isEmpty());
+        // 未知档位回落名称升序：不抛异常、也不原样返回文件系统顺序。名称比较是 Unicode 码点序
+        // （不做本地化 collation），因此 "Tower" 排在「我的房子」之前。
+        assertOrder(BlueprintEntryFilter.apply(entries, "", 99), "tower.qzbp", "Captured_House.qzbp");
+    }
+
+    private static void assertOrder(List<Entry> entries, String... fileNames) {
+        assertEquals(fileNames.length, entries.size());
+        for (int index = 0; index < fileNames.length; index++) {
+            assertEquals(fileNames[index], entries.get(index).getFileName());
+        }
+    }
+
+    private static java.nio.file.Path write(
+        java.nio.file.Path game, String fileName, Blueprint blueprint, long modifiedMillis) throws Exception {
+        java.nio.file.Path directory = game.resolve("qz_architect").resolve("blueprints");
+        Files.createDirectories(directory);
+        java.nio.file.Path path = directory.resolve(fileName);
+        try (OutputStream output = Files.newOutputStream(path)) {
+            QzbpCodec.write(blueprint, output);
+        }
+        if (modifiedMillis > 0L) {
+            Files.setLastModifiedTime(path, FileTime.fromMillis(modifiedMillis));
+        }
+        return path;
+    }
+
+    private static Blueprint namedBlueprint(String path, String name, long sizeX, long sizeY, long sizeZ) {
+        BlueprintHeader header = new BlueprintHeader(ContentId.parse("test:" + path), name, sizeX, sizeY, sizeZ);
+        Blueprint.Builder builder = Blueprint.builder(header);
+        for (long cell = 0L; cell < header.getCellCount(); cell++) {
+            builder.append(emptyCell());
+        }
+        return builder.build();
+    }
+
+    private static CubicCell emptyCell() {
+        PaletteIdVolume.Builder ids = new PaletteIdVolume.Builder(CubicCell.VOLUME, 1);
+        for (int index = 0; index < CubicCell.VOLUME; index++) {
+            ids.append(0);
+        }
+        return new CubicCell(new BlueprintState[] { BlueprintState.empty() }, ids.freeze());
+    }
+}

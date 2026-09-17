@@ -11,6 +11,7 @@ import java.util.Objects;
 
 import club.heiqi.qz_architect.blueprint.model.BlueprintHeader;
 import club.heiqi.qz_architect.client.ClientBlueprintPlacementController;
+import club.heiqi.qz_architect.client.placement.BlueprintEntryFilter;
 import club.heiqi.qz_architect.client.placement.BlueprintFileLoader;
 import club.heiqi.uilib.ui.reactive.Computed;
 import club.heiqi.uilib.ui.reactive.Effect;
@@ -20,6 +21,9 @@ import club.heiqi.uilib.ui.scene.control.SceneButton;
 import club.heiqi.uilib.ui.scene.control.SceneButtonPrimitive;
 import club.heiqi.uilib.ui.scene.control.SceneButtonVariant;
 import club.heiqi.uilib.ui.scene.control.SceneDialog;
+import club.heiqi.uilib.ui.scene.control.SceneInputType;
+import club.heiqi.uilib.ui.scene.control.SceneSegmented;
+import club.heiqi.uilib.ui.scene.control.SceneTextInput;
 import club.heiqi.uilib.ui.scene.control.SceneToast;
 import club.heiqi.uilib.ui.scene.control.SceneTooltip;
 import club.heiqi.uilib.ui.scene.host.AbstractSceneHostWidget;
@@ -188,6 +192,14 @@ public final class BlueprintBrowserScreen extends McScreenBridge {
          */
         private static final int COL_ACTION_MAX_PERCENT = 30;
 
+        /**
+         * 搜索框的输入上界。
+         *
+         * <p>这是码点口径的防爆上限（与命名框同理：真正的约束不在长度上），关键词只用于内存过滤，
+         * 不落盘、不上线。</p>
+         */
+        private static final int SEARCH_MAX_LENGTH = 64;
+
         private static final DateTimeFormatter TIMESTAMP =
             DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm").withZone(ZoneId.systemDefault());
 
@@ -205,6 +217,11 @@ public final class BlueprintBrowserScreen extends McScreenBridge {
         /** 当前删除确认对话框句柄；正文要带走文件名，故每次确认新建一个，上一个在这里回收。 */
         private ScenePortalHandle deleteDialog;
         private final Signal<Integer> page = Signal.create(Integer.valueOf(0));
+        /** 搜索关键词；空串 = 不过滤（只作用于内存快照，不重新列目录）。 */
+        private final Signal<String> searchQuery = Signal.create("");
+        /** 排序档位，与 {@link BlueprintEntryFilter} 的 {@code SORT_*} 一一对应。 */
+        private final Signal<Integer> sortMode =
+            Signal.create(Integer.valueOf(BlueprintEntryFilter.SORT_NAME));
 
         private BrowserSurface(List<BlueprintFileLoader.Entry> entries) {
             super(new LwjglInputSource(new LwjglStateReader()));
@@ -270,11 +287,16 @@ public final class BlueprintBrowserScreen extends McScreenBridge {
                     return Integer.valueOf(BlueprintUi.clamp(
                         budget / rowPixels, PAGE_ROW_MIN, PAGE_ROW_MAX));
                 });
+            // 搜索 / 排序只变换内存快照：文件系统列表由 entriesSignal 承载，视图派生全部走 visibleEntries。
+            final ReadableSignal<List<BlueprintFileLoader.Entry>> visibleEntries = Computed.create(
+                BlueprintEntryFilter.apply(entriesSignal.get(), searchQuery.get(), sortMode.get().intValue()),
+                () -> BlueprintEntryFilter.apply(
+                    entriesSignal.get(), searchQuery.get(), sortMode.get().intValue()));
             final ReadableSignal<Integer> entryCount = Computed.create(
-                Integer.valueOf(entriesSignal.get().size()),
-                () -> Integer.valueOf(entriesSignal.get().size()));
+                Integer.valueOf(visibleEntries.get().size()),
+                () -> Integer.valueOf(visibleEntries.get().size()));
             final ReadableSignal<Integer> pageCount = Computed.create(
-                Integer.valueOf(pageCountOf(entriesSignal.get().size(), rowsPerPage.get().intValue())),
+                Integer.valueOf(pageCountOf(visibleEntries.get().size(), rowsPerPage.get().intValue())),
                 () -> Integer.valueOf(pageCountOf(
                     entryCount.get().intValue(), rowsPerPage.get().intValue())));
             final ReadableSignal<Integer> pageIndex = Computed.create(
@@ -282,9 +304,9 @@ public final class BlueprintBrowserScreen extends McScreenBridge {
                 () -> Integer.valueOf(BlueprintUi.clamp(
                     page.get().intValue(), 0, pageCount.get().intValue() - 1)));
             final ReadableSignal<List<BlueprintFileLoader.Entry>> pageEntries = Computed.create(
-                pageSlice(entriesSignal.get(), 0, rowsPerPage.get().intValue()),
+                pageSlice(visibleEntries.get(), 0, rowsPerPage.get().intValue()),
                 () -> pageSlice(
-                    entriesSignal.get(), pageIndex.get().intValue(), rowsPerPage.get().intValue()));
+                    visibleEntries.get(), pageIndex.get().intValue(), rowsPerPage.get().intValue()));
 
             SceneNode panel = SceneNode.column(12);
             panel.setPercentWidth(86);
@@ -304,8 +326,8 @@ public final class BlueprintBrowserScreen extends McScreenBridge {
             panel.appendChild(BlueprintUi.boundText(
                 runtime,
                 Computed.create(
-                    subtitleText(entryCount.get().intValue()),
-                    () -> subtitleText(entryCount.get().intValue())),
+                    subtitleText(entriesSignal.get().size(), entryCount.get().intValue()),
+                    () -> subtitleText(entriesSignal.get().size(), entryCount.get().intValue())),
                 SceneThemes.mutedForeground(runtime),
                 13,
                 22));
@@ -327,6 +349,8 @@ public final class BlueprintBrowserScreen extends McScreenBridge {
                 BlueprintUi.ALWAYS_ENABLED,
                 () -> folderRequested.set(Boolean.TRUE), SceneButtonVariant.STANDARD);
             panel.appendChild(toolbar);
+            panel.appendChild(searchRow());
+            panel.appendChild(sortRow());
 
             panel.appendChild(columnHeader(valueTextHeight));
 
@@ -351,8 +375,8 @@ public final class BlueprintBrowserScreen extends McScreenBridge {
             runtime.show(
                 emptyHost,
                 Computed.create(
-                    Boolean.valueOf(entriesSignal.get().isEmpty()),
-                    () -> Boolean.valueOf(entriesSignal.get().isEmpty())),
+                    Boolean.valueOf(visibleEntries.get().isEmpty()),
+                    () -> Boolean.valueOf(visibleEntries.get().isEmpty())),
                 this::emptyState);
 
             panel.appendChild(pager(pageIndex, pageCount));
@@ -362,8 +386,70 @@ public final class BlueprintBrowserScreen extends McScreenBridge {
             return panel;
         }
 
-        private static String subtitleText(int count) {
-            return I18n.format("qz_architect.placement.browser.subtitle", Integer.valueOf(count));
+        /** 副标题：无过滤时报总数；有过滤时报「匹配 N / 共 M」，让「列表变短了」有解释。 */
+        private static String subtitleText(int total, int visible) {
+            if (visible == total) {
+                return I18n.format("qz_architect.placement.browser.subtitle", Integer.valueOf(total));
+            }
+            return I18n.format(
+                "qz_architect.placement.browser.subtitle_filtered",
+                Integer.valueOf(visible),
+                Integer.valueOf(total));
+        }
+
+        /**
+         * 搜索框。
+         *
+         * <p>关键词只作用于当前内存快照（不重新列目录）；输入变化时把页码拨回第 1 页——否则用户会停在
+         * 一个对过滤后结果并不存在的页上（{@code pageIndex} 虽有 clamp 兜底，「回到开头」更直观）。</p>
+         */
+        private SceneNode searchRow() {
+            SceneNode row = SceneNode.row(8);
+            row.setFillParentWidth(true);
+            row.setPreferredHeight(BUTTON_HEIGHT + 4);
+            row.setCrossAxisAlign(CrossAxisAlign.CENTER);
+            MountHandle input = runtime.mount(row, SceneTextInput.create(runtime, new SceneTextInput.Props(
+                searchQuery,
+                BlueprintUi.ALWAYS_ENABLED,
+                Signal.create(Boolean.FALSE),
+                I18n.format("qz_architect.placement.browser.search_placeholder"),
+                SEARCH_MAX_LENGTH,
+                SceneInputType.TEXT,
+                next -> {
+                    searchQuery.set(next);
+                    page.set(Integer.valueOf(0));
+                })));
+            input.getRoot().setFlexGrow(1);
+            input.getRoot().setPreferredHeight(BUTTON_HEIGHT);
+            return row;
+        }
+
+        /** 排序档位：与 {@link BlueprintEntryFilter} 的四档一一对应，切换后回到第 1 页。 */
+        private SceneNode sortRow() {
+            SceneNode row = SceneNode.row(8);
+            row.setFillParentWidth(true);
+            row.setPreferredHeight(BUTTON_HEIGHT + 2);
+            row.setCrossAxisAlign(CrossAxisAlign.CENTER);
+            row.appendChild(BlueprintUi.text(
+                runtime,
+                I18n.format("qz_architect.placement.browser.sort"),
+                SceneThemes.foreground(runtime),
+                VALUE_FONT_SIZE,
+                18));
+            List<String> options = Arrays.asList(
+                I18n.format("qz_architect.placement.browser.sort.name"),
+                I18n.format("qz_architect.placement.browser.sort.size"),
+                I18n.format("qz_architect.placement.browser.sort.bytes"),
+                I18n.format("qz_architect.placement.browser.sort.time"));
+            BlueprintUi.mount(runtime, row, SceneSegmented.create(runtime, new SceneSegmented.Props(
+                sortMode,
+                options,
+                BlueprintUi.ALWAYS_ENABLED,
+                index -> {
+                    sortMode.set(Integer.valueOf(index));
+                    page.set(Integer.valueOf(0));
+                })));
+            return row;
         }
 
         private void mountLabeledButton(
@@ -654,19 +740,26 @@ public final class BlueprintBrowserScreen extends McScreenBridge {
          * 「打开蓝图文件夹」按钮。</p>
          */
         private SceneNode emptyState() {
+            // 目录里有文件但可见为空 = 搜索无匹配：两条出路不同（一个讲「蓝图从哪来」，一个指向
+            // 「清掉关键词」），因此文案与提示必须分开，不能共用「没有蓝图文件」。
+            boolean noMatch = !entriesSignal.get().isEmpty();
             SceneNode card = SceneNode.column(8);
             card.setFillParentWidth(true);
             card.setPadding(14);
             BlueprintUi.bindSurface(runtime, card, SceneTheme.Role.GROUP);
             card.appendChild(BlueprintUi.text(
                 runtime,
-                I18n.format("qz_architect.placement.browser.empty"),
+                I18n.format(noMatch
+                    ? "qz_architect.placement.browser.no_match"
+                    : "qz_architect.placement.browser.empty"),
                 SceneThemes.warningText(runtime),
                 14,
                 22));
             card.appendChild(BlueprintUi.text(
                 runtime,
-                I18n.format("qz_architect.placement.browser.empty_hint"),
+                I18n.format(noMatch
+                    ? "qz_architect.placement.browser.no_match_hint"
+                    : "qz_architect.placement.browser.empty_hint"),
                 SceneThemes.mutedForeground(runtime),
                 12,
                 20));
