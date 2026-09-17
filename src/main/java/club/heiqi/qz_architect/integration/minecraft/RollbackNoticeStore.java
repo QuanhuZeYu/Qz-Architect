@@ -22,8 +22,12 @@ import net.minecraft.nbt.NBTTagList;
  * 里，此时世界数据多半已经保存过一轮，挂到 {@code MapStorage} 上的改动不保证再落盘；写进世界目录下的
  * 独立 NBT 文件则与存档保存时机无关，写完即生效。</p>
  *
- * <p>路径：{@code <worldDirectory>/qz_architect/rollback-notices.nbt}。读取失败按「没有留痕」处理并记
- * WARN——通知是尽力而为的补充信息，不能因为它的存储损坏而挡住玩家登录。</p>
+ * <p>路径：{@code <worldDirectory>/qz_architect/rollback-notices.nbt}。目录取自作业所在世界的
+ * {@code ISaveHandler#getWorldDirectory()}：1.7.10 里所有维度共用同一个 saveHandler，因此作业发生在
+ * 哪个维度、玩家登录时从哪个维度读，都是同一份文件。</p>
+ *
+ * <p>读取失败按「没有留痕」处理并记 WARN——通知是尽力而为的补充信息，不能因为它的存储损坏而挡住
+ * 玩家登录。</p>
  */
 public final class RollbackNoticeStore {
 
@@ -92,7 +96,8 @@ public final class RollbackNoticeStore {
         if (matched.isEmpty()) {
             return Collections.emptyList();
         }
-        // 先摘除再告知：告知重复一次不致命，但「已经看过却每次登录都再报一次」会变成噪音。
+        // 先摘除再告知：告知只是入队一条聊天消息、几乎不可能失败，而「已经看过却每次登录再报一次」
+        // 会变成噪音——用「最坏丢一次播报」换「绝不重复播报」。
         if (remaining.isEmpty()) {
             delete(worldDirectory);
         } else {
