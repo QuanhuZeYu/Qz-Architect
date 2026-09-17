@@ -18,6 +18,7 @@ import club.heiqi.qz_architect.blueprint.placement.PlacementScope;
 import club.heiqi.qz_architect.blueprint.placement.ScopedPlacementCursor;
 import club.heiqi.qz_architect.blueprint.transform.TransformedDimensions;
 import club.heiqi.qz_architect.integration.ServerPlacementConfig;
+import club.heiqi.qz_architect.integration.minecraft.DecodeLimits;
 import club.heiqi.qz_architect.integration.minecraft.LegacyBlockStateAdapter;
 import club.heiqi.qz_architect.integration.minecraft.LegacyBlockStateAdapter.ResolvedState;
 import club.heiqi.qz_architect.integration.minecraft.MinecraftTileEntityDataAdapter;
@@ -1034,7 +1035,10 @@ public final class ServerBlueprintPlacementManager {
         private void validateTileEntityData(Slot slot) {
             try {
                 TileEntityData data = slot.getTileEntityData();
-                tileEntityAdapter.validate(data);
+                // 限额在此按当下运行态取一次并向下传（用户口径：改内存即生效）；
+                // 下游 apply/matches 是同一次校验的延续，沿用同一份限额，避免同格内前后阈值不同
+                int[] limits = DecodeLimits.current();
+                tileEntityAdapter.validate(data, limits[0], limits[1]);
                 ResolvedState state = desired(slot);
                 if (data == null && state.getBlock().hasTileEntity(state.getMetadata())) {
                     throw new IllegalArgumentException("Blueprint omits required TileEntity NBT");

@@ -5,9 +5,16 @@ import club.heiqi.qz_architect.blueprint.io.BlueprintDecodePolicy;
 /**
  * 多人服务器安全设计的服务器配置入口（多人服务器安全设计.md 第七节）。
  *
- * <p>限额的唯一真源是服务端 config 目录下的 UILib 配置层 YAML（{@code config/qz_architect.yaml}，
- * 键声明见 {@link QzArchitectConfigSchema}，运维写入口是原版指令 {@code /qz_architect config}）；
- * 本类只持有从配置层读出的 static 快照，由 {@link #reload()} 全量重读刷新。</p>
+ * <p><b>限额的运行态真源是本类的 {@code static volatile} 字段</b>（不是 YAML）：YAML
+ * （{@code config/qz_architect.yaml}，键声明见 {@link QzArchitectConfigSchema}）是持久化副本，由
+ * {@code CommonProxy.preInit} 的 bootstrap 与 {@link #reload()} 读入运行态；运维写入口是原版指令
+ * {@code /qz_architect config}，set/reload 成功后立即 {@link #reload()} 刷新运行态，因此**不存在
+ * 「需重启才生效」的键**。</p>
+ *
+ * <p><b>读取契约</b>：所有 getter 都是「取当下的运行态值」，不缓存、不要求重启。任何长期存活的对象
+ * 都<b>不得</b>把限额复制进自己的字段——那样会在指令改值后继续用旧值，把已经生效的运行态改动静默地
+ * 变成「需重启」（用户 2026-09-17 裁定：配置的正确形态是运行内存为权威，指令 / 游戏内操作直接改运行态
+ * 并即时生效）。需要「一次调用内一致」的场景，应在一次调用内取一次并向下传参，而不是存字段。</p>
  *
  * <p>读取语义：YAML 里 12 个键都是数值，取值须能精确解释为整数且落在
  * {@link QzArchitectConfigSchema#range(String)} 内才生效；读不到、为 null、非数值、带小数、非正、越界
@@ -26,6 +33,7 @@ import club.heiqi.qz_architect.blueprint.io.BlueprintDecodePolicy;
  */
 public final class ServerPlacementConfig {
 
+    /** 运行态快照的读写单位：getter 每次直接读 volatile 字段（无缓存、无快照对象）。 */
     public static final int DEFAULT_MAX_QZBP_BYTES = 16 * 1024 * 1024;
     public static final int DEFAULT_MAX_NBT_DEPTH = 16;
 

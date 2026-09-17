@@ -15,18 +15,33 @@ import net.minecraft.nbt.NBTTagCompound;
 import net.minecraft.tileentity.TileEntity;
 import net.minecraft.world.World;
 
-/** 在 Minecraft NBT 与平台无关的 TileEntity bytes 之间转换。 */
+/**
+ * 在 Minecraft NBT 与平台无关的 TileEntity bytes 之间转换。
+ *
+ * <p><b>限额按每次调用从运行态读取</b>（{@link ServerPlacementConfig} 的 {@code static volatile} 字段）：
+ * 本类不把 {@code maxNbtDepth} / {@code maxDecompressedBytes} 存进字段。原因见该类 javadoc 的读取契约
+ * ——存字段 = 构造期固化 = 指令改值后继续用旧值，把已经生效的改动静默变成「需重启」（用户 2026-09-17
+ * 裁定：配置真源在运行内存，改完立即生效）。构造器仍接受显式值，用于需要「一次调用内一致」或测试固定的
+ * 场景；显式值只作用于<b>本次构造的那一个实例</b>，不改变运行态。</p>
+ */
 public final class MinecraftTileEntityDataAdapter {
 
-    private final int maxNbtDepth;
-    private final int maxDecompressedBytes;
+    private final int fixedMaxNbtDepth;
+    private final int fixedMaxDecompressedBytes;
 
+    /** 每次调用实时读运行态的适配器（仓内生产路径默认用这个）。 */
     public MinecraftTileEntityDataAdapter() {
-        this(
-            ServerPlacementConfig.getMaxNbtDepth(),
-            ServerPlacementConfig.getMaxDecompressedTileEntityPayloadBytes());
+        this.fixedMaxNbtDepth = 0;
+        this.fixedMaxDecompressedBytes = 0;
     }
 
+    /**
+     * 固定限额的适配器：本次实例的所有调用都用给定值。
+     *
+     * @param maxNbtDepth          NBT 嵌套深度上限（≥1）
+     * @param maxDecompressedBytes 单条 TE payload 的字节上限（≥1）
+     * @throws IllegalArgumentException 任一参数小于 1
+     */
     public MinecraftTileEntityDataAdapter(int maxNbtDepth, int maxDecompressedBytes) {
         if (maxNbtDepth < 1) {
             throw new IllegalArgumentException("maxNbtDepth must be at least 1");
@@ -34,8 +49,8 @@ public final class MinecraftTileEntityDataAdapter {
         if (maxDecompressedBytes < 1) {
             throw new IllegalArgumentException("maxDecompressedBytes must be at least 1");
         }
-        this.maxNbtDepth = maxNbtDepth;
-        this.maxDecompressedBytes = maxDecompressedBytes;
+        this.fixedMaxNbtDepth = maxNbtDepth;
+        this.fixedMaxDecompressedBytes = maxDecompressedBytes;
     }
 
     public TileEntityData capture(World world, int x, int y, int z) throws IOException {
@@ -103,10 +118,9 @@ public final class MinecraftTileEntityDataAdapter {
         if (data == null) {
             throw new IOException("Skull transform requires TileEntity NBT");
         }
-        NBTTagCompound nbt = decode(
-            data,
-            ServerPlacementConfig.getMaxNbtDepth(),
-            ServerPlacementConfig.getMaxDecompressedTileEntityPayloadBytes());
+        // 静态入口没有实例字段可用，故显式取一次运行态值；与实例路径同源同语义
+        int[] limits = DecodeLimits.current();
+        NBTTagCompound nbt = decodeWithin(data, limits[0], limits[1]);
         if (!nbt.hasKey("id", 8) || !"Skull".equals(nbt.getString("id"))
             || !nbt.hasKey("SkullType", 1) || !nbt.hasKey("Rot", 1)) {
             throw new IOException("Skull TileEntity NBT is missing its canonical fields");
@@ -140,8 +154,36 @@ public final class MinecraftTileEntityDataAdapter {
         return bytes.toByteArray();
     }
 
+    /**
+     * 本实例生效的限额：无参构造（生产路径）时每次调用实时读运行态，固定实例读构造期给定值。
+     *
+     * @return 长度为 2 的数组：{@code [maxNbtDepth, maxDecompressedBytes]}
+     */
+    private int[] effectiveLimits() {
+        if (fixedMaxNbtDepth > 0 && fixedMaxDecompressedBytes > 0) {
+            return new int[] { fixedMaxNbtDepth, fixedMaxDecompressedBytes };
+        }
+        return DecodeLimits.current();
+    }
+
     private NBTTagCompound decode(TileEntityData data) throws IOException {
-        return decode(data, maxNbtDepth, maxDecompressedBytes);
+        int[] limits = effectiveLimits();
+        return decodeWithin(data, limits[0], limits[1]);
+    }
+
+    /**
+     * 按<b>显式</b>限额校验并解析：用于「同一格内校验与比较/恢复必须同阈值」的调用方
+     * （放置作业按格取一次运行态值后向下传）。
+     *
+     * @param data                 待校验的 TileEntity NBT
+     * @param maxNbtDepth          NBT 嵌套深度上限
+     * @param maxDecompressedBytes 单条 payload 字节上限
+     * @throws IOException 超限或结构不合法
+     */
+    public void validate(TileEntityData data, int maxNbtDepth, int maxDecompressedBytes) throws IOException {
+        if (data != null) {
+            decodeWithin(data, maxNbtDepth, maxDecompressedBytes);
+        }
     }
 
     /**
@@ -149,7 +191,7 @@ public final class MinecraftTileEntityDataAdapter {
      * 未压缩 NBT，上限即为 payload 长度；若未来 wire 引入压缩，此处在解压流上逐段计数），
      * 再做嵌套深度扫描，最后交给原版解析器。超限抛 {@link MalformedBlueprintException}。
      */
-    private static NBTTagCompound decode(TileEntityData data, int maxNbtDepth, int maxDecompressedBytes)
+    private static NBTTagCompound decodeWithin(TileEntityData data, int maxNbtDepth, int maxDecompressedBytes)
         throws IOException {
         byte[] payload = data.getPayload();
         if (payload.length > maxDecompressedBytes) {

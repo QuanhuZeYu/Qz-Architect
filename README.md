@@ -95,7 +95,7 @@ YAML 加载失败（语法错误、字段类型写错等）不再中断启动：
 
 INTEGER 键被手改坏成非整数值（`maxNbtDepth: 16.5`）或超出 64 位域时，先走**逐键修复**而不是整份重建：只把这些键换成默认值、同文件其它键的手改值原样保留（改前同样备份成 `qz_architect.yaml.broken-<yyyyMMdd-HHmmss>`，日志逐键打印「原值 → 默认值」），再重新加载。语法错误、section 形态写坏等修不了的情形才走上面的整份恢复链。
 
-两条修改途径等效：直接编辑 YAML（重启生效，或不重启用 `/qz_architect config reload` 重读），或用原版指令在线改（改完立即生效；`maxNbtDepth` 与 `maxDecompressedTileEntityPayloadBytes` 例外——它们作用于已构造的 NBT 校验器，改动需重启服务端才生效，回执会如实说明）。指令门槛是原版权限等级 4——OP 玩家（ops 条目等级 ≥ 4）、服务端控制台与 RCON 可执行，非 OP 玩家不可执行：
+两条修改途径等效：直接编辑 YAML（重启生效，或不重启用 `/qz_architect config reload` 重读），或用原版指令在线改（改完立即生效）。**12 个键全部立即生效**——限额的运行态真源是内存，适配器每次调用读运行态，不存在「需重启」的键。指令门槛是原版权限等级 4——OP 玩家（ops 条目等级 ≥ 4）、服务端控制台与 RCON 可执行，非 OP 玩家不可执行：
 
 ```
 /qz_architect config list                      列出 12 个键当前值（可跟 path 前缀过滤）

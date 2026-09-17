@@ -18,33 +18,27 @@ import club.heiqi.config.schema.IntegerCodec;
 import club.heiqi.qz_architect.server.ServerBlueprintLimitRegistry;
 
 /**
- * 服务端指令对 YAML 权威的受限事务修改入口。
+ * 服务端指令对限额权威的受限事务修改入口。
+ *
+ * <p><b>权威模型（用户 2026-09-17 裁定）</b>：限额的运行态真源是 {@link ServerPlacementConfig} 的
+ * {@code static volatile} 字段——「配置热改不作为正确行为，一般路径就是内存修改」；YAML 是持久化副本。
+ * {@code set} 的实际顺序是：解析校验 → UILib 的 {@code openDraft/setDraft/save}（写盘 + Authority）
+ * → {@link #applyToRuntime()}（运行态立即生效）。落盘失败即整体失败：不改运行态、不谎称已生效；
+ * 落盘成功但运行态刷新异常同样上抛，不吞成「已生效」。</p>
  *
  * <p>白名单 = {@link QzArchitectConfigSchema#paths()} 的 12 个 {@code server.*} 键，且只接受 INTEGER：
  * YAML 里这 12 个键是十进制整数，而指令参数永远是文本，因此指令侧用 UILib 的 {@link IntegerCodec#parse}
  * 把文本读成 {@link Long}——小数、科学计数法、进制前缀、超出 64 位域一律判读失败，不会静默取整；
  * 判读失败与超出 {@link QzArchitectConfigSchema#rangeOfPath(String)} 整数域都有明确中文回执，
- * 不静默失败。写入走 UILib 的 {@code openDraft → setDraft → save} 事务；事务成功后调
- * {@link ServerPlacementConfig#reload()} 刷新运行态 static 快照，新值立即生效。</p>
+ * 不静默失败。</p>
+ *
+ * <p><b>不存在「需重启才生效」的键</b>：改运行态即生效；原先写「需重启」的那条分支随
+ * {@code MinecraftTileEntityDataAdapter} 去掉构造期固化限额一并删除（适配器现在每次调用实时读运行态）。</p>
  */
 public final class ServerConfigMutationService {
 
     private static final Set<String> WRITABLE_PATHS = Collections.unmodifiableSet(
             new LinkedHashSet<String>(QzArchitectConfigSchema.paths()));
-
-    /**
-     * 运行期改动不会作用于已构造实例的键。
-     *
-     * <p>{@code MinecraftTileEntityDataAdapter} 的无参构造在实例创建时把这两个值固化成字段，
-     * 而 {@code ServerBlueprintPlacementManager} 持有的是类加载期构造的共享实例（设计稿把
-     * 「每 job 新建带参适配器」列为独立的快照化改造步骤，尚未落地）。刷新 static 快照不足以让
-     * 它们生效，因此回执必须说明需要重启——运维看回执做决策，回执说生效就必须真生效。</p>
-     */
-    private static final Set<String> RESTART_COUPLED_PATHS = Collections.unmodifiableSet(
-            new LinkedHashSet<String>(Arrays.asList(
-                    QzArchitectConfigSchema.path(QzArchitectConfigSchema.MAX_NBT_DEPTH),
-                    QzArchitectConfigSchema.path(
-                            QzArchitectConfigSchema.MAX_DECOMPRESSED_TILE_ENTITY_PAYLOAD_BYTES))));
 
     private final ConfigManager manager;
 
@@ -89,7 +83,12 @@ public final class ServerConfigMutationService {
         return Result.success(Collections.singletonList(formatValue(path, manager.authority().get(path))));
     }
 
-    /** 指令文本先按十进制整数解析并经 {@link QzArchitectConfigSchema.Range} 校验，再以 {@link Long} 提交 UILib draft/save 事务；成功后立即刷新运行态快照。 */
+    /**
+     * 指令文本先按十进制整数解析并经 {@link QzArchitectConfigSchema.Range} 校验，再以 {@link Long} 提交
+     * UILib draft/save（落盘 + Authority），成功后 {@link #applyToRuntime()} 刷新运行态——新值立即生效。
+     *
+     * <p>落盘失败即返回失败且不动运行态；运行态刷新抛异常时不吞异常（不把未生效说成已生效）。</p>
+     */
     public Result set(String path, String rawValue) {
         String error = validatePath(path);
         if (error != null) {
@@ -112,10 +111,7 @@ public final class ServerConfigMutationService {
         applyToRuntime();
         return Result.success(Arrays.asList(
                 path + "：" + IntegerCodec.textOf(previous) + " → " + IntegerCodec.textOf(current),
-                RESTART_COUPLED_PATHS.contains(path)
-                        ? "已写入 config/" + QzArchitectConfigBootstrap.YAML_FILE_NAME
-                                + "；该键作用于已构造的 NBT 校验器，需重启服务端后生效"
-                        : "已写入 config/" + QzArchitectConfigBootstrap.YAML_FILE_NAME + " 并立即生效"));
+                "已写入 config/" + QzArchitectConfigBootstrap.YAML_FILE_NAME + " 并立即生效"));
     }
 
     /** 从磁盘执行 UILib 三阶段 reload；失败时 Authority 与运行态均不推进。 */
@@ -130,8 +126,7 @@ public final class ServerConfigMutationService {
         applyToRuntime();
         return Result.success(Arrays.asList(
                 "已从 config/" + QzArchitectConfigBootstrap.YAML_FILE_NAME + " 重载全部限额并刷新运行态",
-                "注意：" + String.join("、", RESTART_COUPLED_PATHS)
-                        + " 作用于已构造的 NBT 校验器，需重启服务端后生效"));
+                "12 个键全部立即生效（适配器按调用实时读运行态，无重启耦合键）"));
     }
 
     /**

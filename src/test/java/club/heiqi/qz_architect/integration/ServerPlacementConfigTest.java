@@ -2,6 +2,7 @@ package club.heiqi.qz_architect.integration;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
 import java.io.File;
@@ -18,6 +19,11 @@ import org.junit.runners.MethodSorters;
 import club.heiqi.config.runtime.ConfigManager;
 import club.heiqi.config.runtime.DraftBuffer;
 import club.heiqi.qz_architect.blueprint.io.BlueprintDecodePolicy;
+import club.heiqi.qz_architect.blueprint.io.MalformedBlueprintException;
+import club.heiqi.qz_architect.blueprint.model.TileEntityData;
+import club.heiqi.qz_architect.integration.minecraft.MinecraftTileEntityDataAdapter;
+import net.minecraft.nbt.CompressedStreamTools;
+import net.minecraft.nbt.NBTTagCompound;
 
 /**
  * 服务器安全配置：未 bootstrap 时全量回落内置默认且不得读成 0；bootstrap 后验证 12 键从历史 NUMBER 落盘形态
@@ -102,6 +108,49 @@ public class ServerPlacementConfigTest {
         assertFalse("不得再出现小数点形态", saved.contains("16.5"));
 
         writeBackStringBytes(manager);
+    }
+
+    /**
+     * 回归防线：限额适配器必须<b>每次调用读运行态</b>，不得在构造期固化。
+     *
+     * <p>曾经的缺陷形态是「{@code MinecraftTileEntityDataAdapter} 无参构造把两个限额存进 final 字段」，
+     * 于是指令改了运行态、回执却说「需重启」——用户 2026-09-17 裁定配置真源在运行内存，改完必须立即生效。
+     * 本用例先造一个适配器，再经由与 {@code /qz_architect config set} 同一条路径（draft/save + reload）
+     * 收紧与放开运行态，断言<b>同一个实例</b>的判定随之改变。</p>
+     */
+    @Test
+    public void cTileEntityAdaptersFollowRuntimeChangesMadeAfterConstruction() throws Exception {
+        ConfigManager manager = QzArchitectConfigBootstrap.manager();
+        MinecraftTileEntityDataAdapter adapter = new MinecraftTileEntityDataAdapter();
+        TileEntityData data = new TileEntityData(encode(new NBTTagCompound()));
+
+        assertEquals("前置条件：运行态上限应远大于本例载荷",
+            4 * 1024 * 1024, ServerPlacementConfig.getMaxDecompressedTileEntityPayloadBytes());
+        adapter.validate(data);
+
+        setRuntimeInteger(manager, QzArchitectConfigSchema.MAX_DECOMPRESSED_TILE_ENTITY_PAYLOAD_BYTES, 1L);
+        assertThrows("构造之后收紧运行态，同一实例必须立即拒绝",
+            MalformedBlueprintException.class, () -> adapter.validate(data));
+
+        setRuntimeInteger(manager, QzArchitectConfigSchema.MAX_DECOMPRESSED_TILE_ENTITY_PAYLOAD_BYTES, 8L);
+        adapter.validate(data);
+    }
+
+    /** 走指令同款写路径：draft/save 落盘后刷新运行态（{@code ServerConfigMutationService.applyToRuntime} 的等价物）。 */
+    private static void setRuntimeInteger(ConfigManager manager, String key, long value) {
+        DraftBuffer draft = manager.openDraft();
+        draft.setDraft(QzArchitectConfigSchema.path(key), Long.valueOf(value));
+        assertTrue("运行态写路径必须成功", manager.save(draft).isSuccess());
+        ServerPlacementConfig.reload();
+        assertEquals(value, ServerPlacementConfig.getMaxDecompressedTileEntityPayloadBytes());
+    }
+
+    private static byte[] encode(NBTTagCompound nbt) throws Exception {
+        java.io.ByteArrayOutputStream bytes = new java.io.ByteArrayOutputStream();
+        java.io.DataOutputStream output = new java.io.DataOutputStream(bytes);
+        CompressedStreamTools.write(nbt, output);
+        output.flush();
+        return bytes.toByteArray();
     }
 
     /** 把非默认的现场值写回默认，避免同 JVM 内的其它测试读到被本用例改过的运行态快照。 */
