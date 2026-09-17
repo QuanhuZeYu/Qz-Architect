@@ -209,6 +209,7 @@ qz_architect.placement.stage.unknown=未知阶段
 qz_architect.placement.result.cancelled=已取消放置；未写入任何方块。
 qz_architect.placement.world_mode.enter=已进入世界内放置模式：WASD 移动蓝图（屏幕平面上下左右），滚轮调整进深，再右键建筑师工具返回面板。
 qz_architect.placement.world_mode.exit=已退出世界内放置模式。
+qz_architect.placement.world_mode.layer=第 %s 层
 qz_architect.placement.result.server_storage_unavailable=服务端无法建立放置回滚依据（存档目录不可写或磁盘已满），本次放置未开始；请检查服务端存储，这不是蓝图的问题。
 qz_architect.placement.result.submit_timeout=提交后长时间没有收到服务端回应，已解除锁定；可重试或查看服务端日志。
 qz_architect.placement.status.cancelling=正在请求取消…

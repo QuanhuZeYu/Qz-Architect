@@ -2,6 +2,7 @@ package club.heiqi.qz_architect;
 
 import club.heiqi.qz_architect.client.BlueprintPreviewRenderer;
 import club.heiqi.qz_architect.client.CaptureStatusHud;
+import club.heiqi.qz_architect.client.WorldModeHud;
 import club.heiqi.qz_architect.client.ClientBlueprintCaptureController;
 import club.heiqi.qz_architect.client.ClientBlueprintLimitSync;
 import club.heiqi.qz_architect.client.ClientBlueprintPlacementController;
@@ -19,6 +20,8 @@ public final class ClientProxy extends CommonProxy {
     private ClientBlueprintLimitSync limitSync;
     /** HUD 注册句柄常驻：断线、换世界都不重注册，也不 close。 */
     private HudRegistration captureStatusHud;
+    /** 世界内模式读数 HUD 的注册句柄（同上，常驻不重注册）。 */
+    private HudRegistration worldModeHud;
 
     /**
      * 客户端偏好权威与公共初始化同批建立。
@@ -43,6 +46,8 @@ public final class ClientProxy extends CommonProxy {
         captureController.register();
         new BlueprintPreviewRenderer(captureController, placementController).register();
         captureStatusHud = CaptureStatusHud.register(captureController.getStatusLine());
+        // 世界内模式的常驻读数：该模式不打开面板，坐标/尺寸/层只能从这里看
+        worldModeHud = WorldModeHud.register(placementController.getWorldModeLine());
         limitSync = new ClientBlueprintLimitSync(Minecraft.getMinecraft());
         limitSync.register();
     }

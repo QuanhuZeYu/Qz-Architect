@@ -11,6 +11,7 @@ import java.util.Objects;
 
 import club.heiqi.qz_architect.QzArchitect;
 import club.heiqi.qz_architect.blueprint.model.Blueprint;
+import club.heiqi.qz_architect.blueprint.model.BlueprintHeader;
 import club.heiqi.qz_architect.blueprint.model.BlueprintState;
 import club.heiqi.qz_architect.blueprint.model.CubicCell;
 import club.heiqi.qz_architect.blueprint.placement.PlacementBounds;
@@ -26,6 +27,7 @@ import club.heiqi.qz_architect.client.placement.PlacementStatusKeys;
 import club.heiqi.qz_architect.client.placement.PlayerMovementSuppressor;
 import club.heiqi.qz_architect.client.placement.WorldModeController;
 import club.heiqi.qz_architect.client.placement.WorldModeInputMap;
+import club.heiqi.qz_architect.client.placement.WorldModeReadout;
 import club.heiqi.qz_architect.client.screen.BlueprintBrowserScreen;
 import club.heiqi.qz_architect.client.screen.BlueprintGroupScreen;
 import club.heiqi.qz_architect.client.screen.BlueprintNameScreen;
@@ -75,6 +77,15 @@ public final class ClientBlueprintPlacementController {
      * 原来的界面，而不是留下一个既没面板也不接受输入的空档。</p>
      */
     private final WorldModeController worldMode = new WorldModeController(1);
+
+    /**
+     * 世界内模式的常驻读数行（HUD 消费）：空串即"不在世界内模式"，HUD 随之隐藏。
+     *
+     * <p>世界内模式不打开面板，面板上那些读数（锚点 / 尺寸 / 层）必须另找出口，否则玩家
+     * 会处在"能把蓝图移来移去、却不知道移到了哪"的状态。</p>
+     */
+    private final club.heiqi.uilib.ui.reactive.Signal<String> worldModeLine =
+        club.heiqi.uilib.ui.reactive.Signal.create("");
 
     /** 提交后收不到任何帧即判超时的阈值（I7 的本地兜底）。 */
     private static final long SUBMIT_TIMEOUT_MILLIS = 30_000L;
@@ -699,6 +710,52 @@ public final class ClientBlueprintPlacementController {
         return worldMode.isActive();
     }
 
+    /** @return 世界内模式的读数行信号（HUD 消费；空串表示不在模式态） */
+    public club.heiqi.uilib.ui.reactive.ReadableSignal<String> getWorldModeLine() {
+        return worldModeLine;
+    }
+
+    /**
+     * 刷新世界内模式读数：坐标 + 尺寸 + 层。
+     *
+     * <p>只在模式态写；离开模式立即清空（HUD 据此隐藏）。文本先比值再写信号，避免每 tick 无谓的
+     * 文本重排——与面板读数同一口径。</p>
+     */
+    /** 先比值再写信号：读数多数 tick 不变，无谓写入会让文本层每帧重排。 */
+    private static void setIfChanged(club.heiqi.uilib.ui.reactive.Signal<String> signal, String value) {
+        if (!value.equals(signal.get())) {
+            signal.set(value);
+        }
+    }
+
+    private void refreshWorldModeLine() {
+        if (!worldMode.isActive() || session == null) {
+            setIfChanged(worldModeLine, "");
+            return;
+        }
+        PlacementBounds bounds = session.getBounds();
+        BlueprintHeader header = session.getBlueprint().getHeader();
+        // 层总数取**作用轴**上的变换后尺寸，不是 sizeY：层规格可以沿 X/Y/Z 任一轴
+        // （见 PlacementScope 的 axis 语义），写死 Y 会在横向分层时报错数
+        String layerText = "";
+        if (session.hasLayer()) {
+            long axisSize = session.getLayerAxis() == 0
+                ? header.getSizeX()
+                : session.getLayerAxis() == 1 ? header.getSizeY() : header.getSizeZ();
+            layerText = I18n.format(
+                "qz_architect.placement.world_mode.layer",
+                WorldModeReadout.layerPair(session.getLayerStart(), (int) axisSize));
+        }
+        setIfChanged(worldModeLine, WorldModeReadout.build(
+            bounds.minX(),
+            bounds.minY(),
+            bounds.minZ(),
+            header.getSizeX(),
+            header.getSizeY(),
+            header.getSizeZ(),
+            layerText));
+    }
+
     /**
      * 服务端下发了新的生效上限：界面在屏时只刷新上限读数。
      *
@@ -864,6 +921,7 @@ public final class ClientBlueprintPlacementController {
      * 也不会残留"被禁用"的按键状态。</p>
      */
     private void applyWorldModeInput() {
+        refreshWorldModeLine();
         // 玩家移动的抑制**不能**靠"tick 末尾清零字段"：EntityPlayerSP 每 tick 都会用
         // updatePlayerMoveState() 按当前按键重算，清零会被下一 tick 覆盖。改为安装装饰器，
         // 在"重算"那一步就按住移动分量（1.7.10 没有玩家输入更新事件，这是最小可行接法）。

@@ -209,6 +209,7 @@ qz_architect.placement.stage.unknown=unknown stage
 qz_architect.placement.result.cancelled=Placement cancelled; nothing was written.
 qz_architect.placement.world_mode.enter=World placement mode: WASD moves the blueprint (screen plane), the wheel adjusts depth. Right-click the architect tool again to return to the panel.
 qz_architect.placement.world_mode.exit=Left world placement mode.
+qz_architect.placement.world_mode.layer=layer %s
 qz_architect.placement.result.server_storage_unavailable=The server could not create the rollback ledger (world directory not writable, or disk full); this placement did not start. Check server storage - the blueprint is not at fault.
 qz_architect.placement.result.submit_timeout=No server response for a long time after submitting; the lock was released. Retry or check the server log.
 qz_architect.placement.status.cancelling=Requesting cancellation...
