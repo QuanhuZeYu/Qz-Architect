@@ -2,7 +2,16 @@ package club.heiqi.qz_architect.blueprint.model;
 
 import java.util.Objects;
 
-/** Immutable local-AABB blueprint metadata and derived cell dimensions. */
+/**
+ * 不可变的蓝图局部 AABB 元数据、派生 cell 尺寸与<b>放置原点</b>。
+ *
+ * <p><b>放置原点是什么</b>：蓝图局部坐标系里的一个锚点格，表示「这份蓝图希望以自身哪个格子对齐到
+ * 放置锚点」。它<b>不是</b>世界坐标（蓝图必须可跨存档迁移，坐标属于放置实例而不属于定义），
+ * 也<b>不是</b> AABB min（那是几何零点，不是意图锚点）。捕获时记录为「玩家 / 指向方块在选区局部坐标
+ * 中的位置」，放置时默认对齐到「视线前方 3 格」或「指向的方块」（用户 2026-09-17 裁定）。</p>
+ *
+ * <p>原点不参与变换：变换作用于内容，原点只是锚点标签。</p>
+ */
 public final class BlueprintHeader {
 
     private final ContentId id;
@@ -10,12 +19,41 @@ public final class BlueprintHeader {
     private final long sizeX;
     private final long sizeY;
     private final long sizeZ;
+    private final long originX;
+    private final long originY;
+    private final long originZ;
     private final long cellCountX;
     private final long cellCountY;
     private final long cellCountZ;
     private final long cellCount;
 
+    /**
+     * 以 AABB min 为原点的构造器（原点 = 局部 (0,0,0)）。
+     *
+     * <p>保留它是为了让「原点未知」的调用点显式表达该事实：默认取 AABB min 是**几何零点**语义，
+     * 不是从文件里读出来的意图锚点。新代码若知道真实锚点，应使用八参构造器。</p>
+     */
     public BlueprintHeader(ContentId id, String name, long sizeX, long sizeY, long sizeZ) {
+        this(id, name, sizeX, sizeY, sizeZ, 0L, 0L, 0L);
+    }
+
+    /**
+     * 全参构造器。
+     *
+     * @param originX 放置原点的局部 X（必须落在 {@code [0, sizeX)} 内）
+     * @param originY 放置原点的局部 Y（必须落在 {@code [0, sizeY)} 内）
+     * @param originZ 放置原点的局部 Z（必须落在 {@code [0, sizeZ)} 内）
+     * @throws IllegalArgumentException 尺寸非正、名字非法或原点越界
+     */
+    public BlueprintHeader(
+        ContentId id,
+        String name,
+        long sizeX,
+        long sizeY,
+        long sizeZ,
+        long originX,
+        long originY,
+        long originZ) {
         this.id = Objects.requireNonNull(id, "id");
         StateValue.requireStrictUnicode(name, "name");
         if (name.isEmpty()) {
@@ -24,10 +62,16 @@ public final class BlueprintHeader {
         if (sizeX <= 0 || sizeY <= 0 || sizeZ <= 0) {
             throw new IllegalArgumentException("Blueprint dimensions must be positive");
         }
+        requireOriginWithin(originX, sizeX, "originX");
+        requireOriginWithin(originY, sizeY, "originY");
+        requireOriginWithin(originZ, sizeZ, "originZ");
         this.name = name;
         this.sizeX = sizeX;
         this.sizeY = sizeY;
         this.sizeZ = sizeZ;
+        this.originX = originX;
+        this.originY = originY;
+        this.originZ = originZ;
         cellCountX = cellCountForDimension(sizeX);
         cellCountY = cellCountForDimension(sizeY);
         cellCountZ = cellCountForDimension(sizeZ);
@@ -56,6 +100,21 @@ public final class BlueprintHeader {
 
     public long getSizeZ() {
         return sizeZ;
+    }
+
+    /** @return 放置原点的局部 X（0 ≤ originX &lt; sizeX） */
+    public long getOriginX() {
+        return originX;
+    }
+
+    /** @return 放置原点的局部 Y（0 ≤ originY &lt; sizeY） */
+    public long getOriginY() {
+        return originY;
+    }
+
+    /** @return 放置原点的局部 Z（0 ≤ originZ &lt; sizeZ） */
+    public long getOriginZ() {
+        return originZ;
     }
 
     public long getCellCountX() {
@@ -101,6 +160,9 @@ public final class BlueprintHeader {
         return sizeX == that.sizeX
             && sizeY == that.sizeY
             && sizeZ == that.sizeZ
+            && originX == that.originX
+            && originY == that.originY
+            && originZ == that.originZ
             && id.equals(that.id)
             && name.equals(that.name);
     }
@@ -111,12 +173,23 @@ public final class BlueprintHeader {
         result = 31 * result + hashLong(sizeX);
         result = 31 * result + hashLong(sizeY);
         result = 31 * result + hashLong(sizeZ);
+        result = 31 * result + hashLong(originX);
+        result = 31 * result + hashLong(originY);
+        result = 31 * result + hashLong(originZ);
         return result;
     }
 
     @Override
     public String toString() {
-        return id + " (" + sizeX + 'x' + sizeY + 'x' + sizeZ + ')';
+        return id + " (" + sizeX + 'x' + sizeY + 'x' + sizeZ + ')'
+            + " origin(" + originX + ", " + originY + ", " + originZ + ')';
+    }
+
+    private static void requireOriginWithin(long origin, long size, String name) {
+        if (origin < 0 || origin >= size) {
+            throw new IllegalArgumentException(
+                name + " must be within [0, " + size + ") but was " + origin);
+        }
     }
 
     private static long cellCountForDimension(long size) {

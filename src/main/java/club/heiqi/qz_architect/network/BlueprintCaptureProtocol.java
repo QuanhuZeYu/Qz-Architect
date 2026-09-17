@@ -17,7 +17,14 @@ import club.heiqi.qz_architect.blueprint.model.ContentId;
 public final class BlueprintCaptureProtocol {
 
     private static final int MAGIC = 0x515A4352; // QZCR
-    private static final int VERSION = 1;
+
+    /**
+     * 捕获请求的帧版本。
+     *
+     * <p>2 = 请求携带放置原点（局部坐标，三个 int64）。实验阶段不背兼容包袱（本仓 AGENTS.md）：
+     * 不提供 v1 解码入口，旧客户端与本版服务端配对时直接报「不支持的捕获请求版本」。</p>
+     */
+    private static final int VERSION = 2;
 
     private BlueprintCaptureProtocol() {}
 
@@ -51,7 +58,17 @@ public final class BlueprintCaptureProtocol {
         private final int maxZ;
         private final String blueprintId;
         private final String blueprintName;
+        private final long originX;
+        private final long originY;
+        private final long originZ;
 
+        /**
+         * 全参构造器。
+         *
+         * @param originX 放置原点的局部 X（落在 {@code [0, maxX - minX]} 内）
+         * @param originY 放置原点的局部 Y
+         * @param originZ 放置原点的局部 Z
+         */
         public Request(
             long requestId,
             int dimension,
@@ -62,13 +79,22 @@ public final class BlueprintCaptureProtocol {
             int maxY,
             int maxZ,
             String blueprintId,
-            String blueprintName) {
+            String blueprintName,
+            long originX,
+            long originY,
+            long originZ) {
             if (requestId <= 0) {
                 throw new IllegalArgumentException("Capture request id must be positive");
             }
             if (minX > maxX || minY > maxY || minZ > maxZ) {
                 throw new IllegalArgumentException("Capture bounds are reversed");
             }
+            requireOriginWithin(originX, (long) maxX - minX + 1L, "originX");
+            requireOriginWithin(originY, (long) maxY - minY + 1L, "originY");
+            requireOriginWithin(originZ, (long) maxZ - minZ + 1L, "originZ");
+            this.originX = originX;
+            this.originY = originY;
+            this.originZ = originZ;
             this.requestId = requestId;
             this.dimension = dimension;
             this.minX = minX;
@@ -120,6 +146,21 @@ public final class BlueprintCaptureProtocol {
         public String getBlueprintName() {
             return blueprintName;
         }
+
+        /** @return 放置原点的局部 X */
+        public long getOriginX() {
+            return originX;
+        }
+
+        /** @return 放置原点的局部 Y */
+        public long getOriginY() {
+            return originY;
+        }
+
+        /** @return 放置原点的局部 Z */
+        public long getOriginZ() {
+            return originZ;
+        }
     }
 
     public static byte[] encodeRequest(Request request) throws IOException {
@@ -138,6 +179,9 @@ public final class BlueprintCaptureProtocol {
         output.writeInt(request.getMaxZ());
         writeString(output, request.getBlueprintId());
         writeString(output, request.getBlueprintName());
+        output.writeLong(request.getOriginX());
+        output.writeLong(request.getOriginY());
+        output.writeLong(request.getOriginZ());
         output.flush();
         return bytes.toByteArray();
     }
@@ -162,6 +206,9 @@ public final class BlueprintCaptureProtocol {
         int maxZ = input.readInt();
         String blueprintId = readString(input);
         String blueprintName = readString(input);
+        long originX = input.readLong();
+        long originY = input.readLong();
+        long originZ = input.readLong();
         if (input.read() != -1) {
             throw new IOException("Capture request has trailing bytes");
         }
@@ -176,7 +223,10 @@ public final class BlueprintCaptureProtocol {
                 maxY,
                 maxZ,
                 blueprintId,
-                blueprintName);
+                blueprintName,
+                originX,
+                originY,
+                originZ);
         } catch (IllegalArgumentException failure) {
             throw new IOException("Invalid capture request", failure);
         }
@@ -204,6 +254,12 @@ public final class BlueprintCaptureProtocol {
                 .toString();
         } catch (CharacterCodingException failure) {
             throw new IOException("Capture request string is not strict UTF-8");
+        }
+    }
+
+    private static void requireOriginWithin(long origin, long size, String label) {
+        if (origin < 0 || origin >= size) {
+            throw new IllegalArgumentException(label + " must be within [0, " + size + ") but was " + origin);
         }
     }
 

@@ -29,7 +29,7 @@ public class QzbpV2CodecTest {
 
         QzbpCodec.write(blueprint, output);
         byte[] encoded = output.toByteArray();
-        assertEquals(2, encoded[4]);
+        assertEquals("第 5 字节是格式版本（magic 之后）", 3, encoded[4]);
         Blueprint decoded = QzbpCodec.read(
             new ByteArrayInputStream(encoded),
             BlueprintDecodePolicy.permissive());
@@ -43,17 +43,51 @@ public class QzbpV2CodecTest {
             new ByteArrayInputStream(trailing), BlueprintDecodePolicy.permissive()));
     }
 
+    /**
+     * 旧格式版本必须被明确拒绝（实验阶段不背兼容包袱）：v1/v2 都没有放置原点字段，
+     * 读进来只能"猜"一个锚点，那是静默行为分叉，所以直接报不支持的版本。
+     */
     @Test
-    public void currentReaderRejectsV1() throws Exception {
+    public void currentReaderRejectsOlderFormatVersions() throws Exception {
         Blueprint blueprint = blueprint(cell(null));
         ByteArrayOutputStream output = new ByteArrayOutputStream();
         QzbpCodec.write(blueprint, output);
-        byte[] oldVersion = output.toByteArray();
-        oldVersion[4] = 1;
+        byte[] current = output.toByteArray();
 
-        assertThrows(BlueprintFormatException.class, () -> QzbpCodec.read(
-            new ByteArrayInputStream(oldVersion),
-            BlueprintDecodePolicy.permissive()));
+        for (byte older : new byte[] { 1, 2 }) {
+            byte[] oldVersion = Arrays.copyOf(current, current.length);
+            oldVersion[4] = older;
+            assertThrows("版本 " + older + " 必须被拒绝", BlueprintFormatException.class, () -> QzbpCodec.read(
+                new ByteArrayInputStream(oldVersion),
+                BlueprintDecodePolicy.permissive()));
+        }
+    }
+
+    /** 放置原点必须原样往返，且不影响 cell 区（只有 header 变长）。 */
+    @Test
+    public void headerRoundTripsPlacementOrigin() throws Exception {
+        BlueprintHeader header = new BlueprintHeader(
+            ContentId.parse("test:origin"), "Origin", 5, 6, 7, 4L, 5L, 6L);
+        Blueprint blueprint = Blueprint.builder(header).append(emptyCell()).build();
+        ByteArrayOutputStream output = new ByteArrayOutputStream();
+
+        QzbpCodec.write(blueprint, output);
+        Blueprint decoded = QzbpCodec.read(
+            new ByteArrayInputStream(output.toByteArray()),
+            BlueprintDecodePolicy.permissive());
+
+        assertEquals(4L, decoded.getHeader().getOriginX());
+        assertEquals(5L, decoded.getHeader().getOriginY());
+        assertEquals(6L, decoded.getHeader().getOriginZ());
+        assertEquals(blueprint, decoded);
+    }
+
+    private static CubicCell emptyCell() {
+        PaletteIdVolume.Builder ids = new PaletteIdVolume.Builder(CubicCell.VOLUME, 1);
+        for (int index = 0; index < CubicCell.VOLUME; index++) {
+            ids.append(0);
+        }
+        return new CubicCell(new BlueprintState[] { BlueprintState.empty() }, ids.freeze());
     }
 
     @Test

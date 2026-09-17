@@ -30,12 +30,24 @@ public final class TransformedBlueprintMaterializer {
         final TransformedPlacementCursor cursor = new TransformedPlacementCursor(source, transform, stateAdapter);
         TransformedDimensions dimensions = cursor.getDimensions();
         BlueprintHeader sourceHeader = source.getHeader();
+        // 原点随内容一起变换（同一正交变换映射局部坐标），否则旋转/镜像后"以原点对齐锚点"会指向
+        // 蓝图内的另一个位置；{@code transformPosition} 已保证结果落在新尺寸内
+        long[] mappedOrigin = transform.transformPosition(
+            sourceHeader.getOriginX(),
+            sourceHeader.getOriginY(),
+            sourceHeader.getOriginZ(),
+            sourceHeader.getSizeX(),
+            sourceHeader.getSizeY(),
+            sourceHeader.getSizeZ());
         BlueprintHeader targetHeader = new BlueprintHeader(
             sourceHeader.getId(),
             sourceHeader.getName(),
             dimensions.getSizeX(),
             dimensions.getSizeY(),
-            dimensions.getSizeZ());
+            dimensions.getSizeZ(),
+            mappedOrigin[0],
+            mappedOrigin[1],
+            mappedOrigin[2]);
         final CachedSlot cached = new CachedSlot(cursor, dimensions);
         DenseBlueprintCellSource cells = new DenseBlueprintCellSource(
             targetHeader,

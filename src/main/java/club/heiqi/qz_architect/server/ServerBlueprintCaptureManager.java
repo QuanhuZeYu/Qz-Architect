@@ -138,7 +138,11 @@ public final class ServerBlueprintCaptureManager {
                 request.getBlueprintName(),
                 size(request.getMinX(), request.getMaxX()),
                 size(request.getMinY(), request.getMaxY()),
-                size(request.getMinZ(), request.getMaxZ()));
+                size(request.getMinZ(), request.getMaxZ()),
+                // 原点来自捕获请求（客户端第一角的局部坐标），服务端只做域校验不重算
+                request.getOriginX(),
+                request.getOriginY(),
+                request.getOriginZ());
             source = new DenseBlueprintCellSource(
                 header,
                 new DenseBlueprintCellSource.LocalStateSource() {

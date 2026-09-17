@@ -378,7 +378,10 @@ public final class ClientBlueprintCaptureController {
                 name,
                 region.sizeX(),
                 region.sizeY(),
-                region.sizeZ());
+                region.sizeZ(),
+                originX(region),
+                originY(region),
+                originZ(region));
             DenseBlueprintCellSource source = new DenseBlueprintCellSource(
                 header,
                 new DenseBlueprintCellSource.LocalStateSource() {
@@ -415,6 +418,30 @@ public final class ClientBlueprintCaptureController {
         notifyPlayer("qz_architect.capture.saved", relativeDisplayPath(saved));
     }
 
+    /**
+     * 第一角在选区内的局部 X，即「放置原点」的 X。
+     *
+     * <p>原点语义（用户 2026-09-17 裁定）：蓝图希望以自身哪个格子对齐到放置锚点。第一角是捕获者
+     * 亲手指定的参考点（另一角只是拉出的范围），因此它天然就是意图锚点；把它记进蓝图后，
+     * 放置时默认对齐「视线前方 3 格 / 指向的方块」才不会每次都落在 AABB 的角上。</p>
+     *
+     * <p>{@link CaptureRegion#worldX(long)} 会把局部坐标夹到 {@code [0, size)}，所以即使选区在
+     * 两角之间被反向拉出，这里也能得到合法原点。</p>
+     */
+    private long originX(CaptureRegion region) {
+        return (long) firstX - region.minX();
+    }
+
+    /** 第一角在选区内的局部 Y，即放置原点的 Y（见 {@link #originX}）。 */
+    private long originY(CaptureRegion region) {
+        return (long) firstY - region.minY();
+    }
+
+    /** 第一角在选区内的局部 Z，即放置原点的 Z（见 {@link #originX}）。 */
+    private long originZ(CaptureRegion region) {
+        return (long) firstZ - region.minZ();
+    }
+
     private void requestServerCapture(WorldClient world, CaptureRegion region, CaptureIdentity identity, String name) {
         long requestId = nextRequestId++;
         if (requestId <= 0) {
@@ -438,7 +465,10 @@ public final class ClientBlueprintCaptureController {
                     region.maxY(),
                     region.maxZ(),
                     QzArchitect.MODID + ":capture/" + identity.token,
-                    name),
+                    name,
+                    originX(region),
+                    originY(region),
+                    originZ(region)),
                 new BlueprintCaptureNetwork.Completion() {
 
                     @Override

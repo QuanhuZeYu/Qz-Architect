@@ -141,7 +141,10 @@ public final class AtomicBlueprintStore {
             validatedName,
             header.getSizeX(),
             header.getSizeY(),
-            header.getSizeZ());
+            header.getSizeZ(),
+            header.getOriginX(),
+            header.getOriginY(),
+            header.getOriginZ());
         return rewriteInPlace(normalized, renamedHeader, blueprint);
     }
 

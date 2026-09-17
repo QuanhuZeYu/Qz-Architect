@@ -237,6 +237,29 @@ public class BlueprintModelTest {
             () -> new BlueprintHeader(id, "Huge", Long.MAX_VALUE, Long.MAX_VALUE, 1));
     }
 
+    /**
+     * 放置原点的边界语义：默认构造器把原点放在 AABB min（几何零点），全参构造器只接受落在蓝图内部的
+     * 锚点；越界原点必须当场拒绝——它会以原点对齐锚点，等于把蓝图放到锚点之外。
+     */
+    @Test
+    public void headerKeepsPlacementOriginInsideTheBlueprint() {
+        ContentId id = ContentId.parse("test:origin");
+        BlueprintHeader defaulted = new BlueprintHeader(id, "Origin", 5, 6, 7);
+        assertEquals(0L, defaulted.getOriginX());
+        assertEquals(0L, defaulted.getOriginY());
+        assertEquals(0L, defaulted.getOriginZ());
+
+        BlueprintHeader anchored = new BlueprintHeader(id, "Origin", 5, 6, 7, 4L, 5L, 6L);
+        assertEquals(4L, anchored.getOriginX());
+        assertEquals(5L, anchored.getOriginY());
+        assertEquals(6L, anchored.getOriginZ());
+        assertNotEquals("原点不同的两份 header 不相等", defaulted, anchored);
+
+        assertThrows(IllegalArgumentException.class, () -> new BlueprintHeader(id, "Origin", 5, 6, 7, 5L, 0L, 0L));
+        assertThrows(IllegalArgumentException.class, () -> new BlueprintHeader(id, "Origin", 5, 6, 7, 0L, 6L, 0L));
+        assertThrows(IllegalArgumentException.class, () -> new BlueprintHeader(id, "Origin", 5, 6, 7, 0L, 0L, -1L));
+    }
+
     @Test
     public void blueprintEnforcesBoundaryPaddingAndValueEquality() {
         BlueprintHeader header = new BlueprintHeader(ContentId.parse("test:padding"), "Padding", 17, 16, 16);

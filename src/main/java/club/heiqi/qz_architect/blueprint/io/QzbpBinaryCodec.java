@@ -25,7 +25,15 @@ import club.heiqi.qz_architect.blueprint.model.TileEntityData;
 public final class QzbpBinaryCodec {
 
     private static final byte[] MAGIC = { 'Q', 'Z', 'B', 'P' };
-    private static final long FORMAT_VERSION_V2 = 2;
+    /**
+     * 当前格式版本。
+     *
+     * <p><b>为什么升到 3</b>：header 增加了放置原点三个字段（{@code originX/Y/Z}，VarUInt63 有符号 ZigZag）。
+     * 实验阶段不背兼容包袱（Qz-Architect AGENTS.md）：<b>不提供 v2 解码入口</b>——旧件读到版本 2 时
+     * 明确报「不支持的格式版本」，而不是猜一个原点出来。原点是「蓝图自身的锚点」，缺失时按 AABB min
+     * 解释虽可行，但那会让同一个文件在不同版本下产生不同的放置锚点，属静默行为分叉，故拒绝。</p>
+     */
+    private static final long FORMAT_VERSION = 3;
 
     private QzbpBinaryCodec() {}
 
@@ -68,12 +76,16 @@ public final class QzbpBinaryCodec {
 
     private static void writeHeader(OutputStream output, BlueprintHeader header) throws IOException {
         output.write(MAGIC);
-        VarInts.writeVarUInt63(output, FORMAT_VERSION_V2);
+        VarInts.writeVarUInt63(output, FORMAT_VERSION);
         writeString(output, header.getId().toString());
         writeString(output, header.getName());
         VarInts.writeVarUInt63(output, header.getSizeX());
         VarInts.writeVarUInt63(output, header.getSizeY());
         VarInts.writeVarUInt63(output, header.getSizeZ());
+        // 放置原点（局部坐标）：锚点必须落在蓝图 AABB 内，故用"减一"编码成非负量
+        VarInts.writeVarUInt63(output, header.getOriginX() + 1L);
+        VarInts.writeVarUInt63(output, header.getOriginY() + 1L);
+        VarInts.writeVarUInt63(output, header.getOriginZ() + 1L);
     }
 
     static void writeLatestHeader(BlueprintHeader header, OutputStream output) throws IOException {
@@ -119,7 +131,7 @@ public final class QzbpBinaryCodec {
             }
         }
         long version = VarInts.readVarUInt63(input);
-        if (version != FORMAT_VERSION_V2) {
+        if (version != FORMAT_VERSION) {
             throw new BlueprintFormatException("Unsupported QZBP format version: " + version);
         }
 
@@ -128,9 +140,12 @@ public final class QzbpBinaryCodec {
         long sizeX = readPositiveDimension(input, context, "sizeX");
         long sizeY = readPositiveDimension(input, context, "sizeY");
         long sizeZ = readPositiveDimension(input, context, "sizeZ");
+        long originX = readOrigin(input, "originX");
+        long originY = readOrigin(input, "originY");
+        long originZ = readOrigin(input, "originZ");
 
         try {
-            return new BlueprintHeader(id, name, sizeX, sizeY, sizeZ);
+            return new BlueprintHeader(id, name, sizeX, sizeY, sizeZ, originX, originY, originZ);
         } catch (IllegalArgumentException exception) {
             throw new BlueprintFormatException("Invalid QZBP blueprint header", exception);
         }
@@ -457,6 +472,22 @@ public final class QzbpBinaryCodec {
         }
         context.requireDimension(value, name);
         return value;
+    }
+
+    /**
+     * 读一个放置原点分量。
+     *
+     * <p>编码是「局部坐标 + 1」的非负量，因此这里减 1 还原。原点必须落在对应轴的 {@code [0, size)} 内，
+     * 由 {@link club.heiqi.qz_architect.blueprint.model.BlueprintHeader} 构造器统一校验——越界原点会让
+     * "以原点对齐锚点"把蓝图放到锚点之外，属必须 fail-fast 的损坏件，故不做静默截断。</p>
+     */
+    private static long readOrigin(InputStream input, String name) throws IOException {
+        long encoded = VarInts.readVarUInt63(input);
+        if (encoded == 0) {
+            throw new BlueprintFormatException(name + " is encoded as zero, which has no local coordinate");
+        }
+        // 越界（>= 该轴尺寸）由 BlueprintHeader 构造器按同一次解析出的尺寸校验，这里不做第二套判据
+        return encoded - 1L;
     }
 
     private static int readRequired(InputStream input, String field) throws IOException {

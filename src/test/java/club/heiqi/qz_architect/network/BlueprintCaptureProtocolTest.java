@@ -24,7 +24,10 @@ public class BlueprintCaptureProtocolTest {
             200,
             70,
             "qz_architect:capture/test",
-            "Capture test")));
+            "Capture test",
+            5L,
+            2L,
+            3L)));
 
         assertEquals(7L, decoded.getRequestId());
         assertEquals(-1, decoded.getDimension());
@@ -36,17 +39,22 @@ public class BlueprintCaptureProtocolTest {
         assertEquals(70, decoded.getMaxZ());
         assertEquals("qz_architect:capture/test", decoded.getBlueprintId());
         assertEquals("Capture test", decoded.getBlueprintName());
+        assertEquals("原点必须原样往返", 5L, decoded.getOriginX());
+        assertEquals(2L, decoded.getOriginY());
+        assertEquals(3L, decoded.getOriginZ());
     }
 
     @Test
     public void decoderRejectsTrailingBytesAndReversedBounds() throws Exception {
         byte[] encoded = BlueprintCaptureProtocol.encodeRequest(new Request(
-            1L, 0, 0, 0, 0, 1, 1, 1, "qz_architect:capture/test", "Capture"));
+            1L, 0, 0, 0, 0, 1, 1, 1, "qz_architect:capture/test", "Capture", 0L, 0L, 0L));
         byte[] trailing = Arrays.copyOf(encoded, encoded.length + 1);
 
         assertThrows(IOException.class, () -> BlueprintCaptureProtocol.decodeRequest(trailing));
         assertThrows(IllegalArgumentException.class, () -> new Request(
-            1L, 0, 2, 0, 0, 1, 1, 1, "qz_architect:capture/test", "Capture"));
+            1L, 0, 2, 0, 0, 1, 1, 1, "qz_architect:capture/test", "Capture", 0L, 0L, 0L));
+        assertThrows("原点越出选区必须当场拒绝", IllegalArgumentException.class, () -> new Request(
+            1L, 0, 0, 0, 0, 1, 1, 1, "qz_architect:capture/test", "Capture", 2L, 0L, 0L));
     }
 
     @Test
@@ -57,8 +65,8 @@ public class BlueprintCaptureProtocolTest {
     @Test
     public void requestRejectsInvalidContentIdsAndMalformedUnicode() {
         assertThrows(IllegalArgumentException.class, () -> new Request(
-            1L, 0, 0, 0, 0, 0, 0, 0, "not-an-id", "Capture"));
+            1L, 0, 0, 0, 0, 0, 0, 0, "not-an-id", "Capture", 0L, 0L, 0L));
         assertThrows(IllegalArgumentException.class, () -> new Request(
-            1L, 0, 0, 0, 0, 0, 0, 0, "qz_architect:capture/test", "\uD800"));
+            1L, 0, 0, 0, 0, 0, 0, 0, "qz_architect:capture/test", "\uD800", 0L, 0L, 0L));
     }
 }
