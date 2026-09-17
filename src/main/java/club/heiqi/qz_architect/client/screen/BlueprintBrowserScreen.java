@@ -104,10 +104,17 @@ public final class BlueprintBrowserScreen extends McScreenBridge {
     }
 
     /**
-     * 列表增量刷新：只改数据信号，重建的是行而不是屏，因此分页位置不跳。
+     * 标记列表已过期（上一次刷新失败）。
      *
-     * <p>重命名后走这条路径，不再像旧实现那样 {@code displayGuiScreen} 一个全新实例。</p>
+     * <p>过期状态必须看得见，而且不能只靠一次 toast：toast 一闪而过之后，界面看上去仍是一份正常列表，
+     * 玩家会据此做批量删除 / 移动。这里挂一条常驻提示（下一次成功刷新时自动消失），并在过期期间**禁用
+     * 批量删除与移到分组**——用户跨页勾的选中项刻意保留（一次瞬时失败不该抹掉他的勾选），被拦下的是
+     * 「在一份不确定是否还在原处的清单上做批量改动」。</p>
      */
+    public void markListingFailed() {
+        surface.markListingFailed();
+    }
+
     /**
      * 清空批量选择。
      *
@@ -119,6 +126,11 @@ public final class BlueprintBrowserScreen extends McScreenBridge {
         surface.clearSelection();
     }
 
+    /**
+     * 列表增量刷新：只改数据信号，重建的是行而不是屏，因此分页位置不跳。
+     *
+     * <p>重命名后走这条路径，不再像旧实现那样 {@code displayGuiScreen} 一个全新实例。</p>
+     */
     public void updateEntries(BlueprintFileLoader.Listing listing) {
         surface.updateEntries(listing.getEntries());
         pendingListingNotice = listingNotice(listing);
@@ -322,6 +334,8 @@ public final class BlueprintBrowserScreen extends McScreenBridge {
         private final Signal<BlueprintFileLoader.Entry> deleteConfirmed = Signal.create(null);
         /** 操作列宽（像素）：两个按钮实测标签宽之和，按行内容宽封顶；表头与所有行同源。 */
         private final Signal<Integer> actionColumnWidth = Signal.create(Integer.valueOf(0));
+        /** 上一次刷新是否失败（true = 屏幕上这份列表可能已过期）。 */
+        private final Signal<Boolean> listingFailed = Signal.create(Boolean.FALSE);
         /** 当前删除确认对话框句柄；正文要带走文件名，故每次确认新建一个，上一个在这里回收。 */
         private ScenePortalHandle deleteDialog;
         private final Signal<Integer> page = Signal.create(Integer.valueOf(0));
@@ -460,6 +474,11 @@ public final class BlueprintBrowserScreen extends McScreenBridge {
                 SceneThemes.mutedForeground(runtime),
                 13,
                 22));
+            // 过期提示：条件渲染，只在刷新失败后挂载（列表回到最新时自动卸载）。
+            runtime.show(
+                panel,
+                Computed.create(Boolean.FALSE, () -> listingFailed.get()),
+                this::staleBanner);
             // 分隔线用中性边框色，不用 accent（理由见 BlueprintPlacementScreen 同处注释）。
             panel.appendChild(BlueprintUi.rule(runtime, SceneThemes.borderDefault(runtime)));
 
@@ -482,16 +501,17 @@ public final class BlueprintBrowserScreen extends McScreenBridge {
                     }
                 }, SceneButtonVariant.STANDARD);
             // 移到分组同样作用于选中项：无选中时禁用，避免「点了没反应」的困惑。
+            // 过期期间禁用批量改动：列表可能不是当前事实，批量操作要等一次成功刷新。
             mountLabeledButton(toolbar, "qz_architect.placement.browser.move_selected",
                 Computed.create(
-                    Boolean.valueOf(!selection.get().isEmpty()),
-                    () -> Boolean.valueOf(!selection.get().isEmpty())),
+                    Boolean.FALSE,
+                    () -> Boolean.valueOf(!selection.get().isEmpty() && !listingFailed.get())),
                 () -> moveRequested.set(selectedEntries()), SceneButtonVariant.STANDARD);
             // 批量删除是破坏性操作：按钮常驻但无选中时禁用，避免「点了没反应」的困惑。
             mountLabeledButton(toolbar, "qz_architect.placement.browser.delete_selected",
                 Computed.create(
-                    Boolean.valueOf(!selection.get().isEmpty()),
-                    () -> Boolean.valueOf(!selection.get().isEmpty())),
+                    Boolean.FALSE,
+                    () -> Boolean.valueOf(!selection.get().isEmpty() && !listingFailed.get())),
                 () -> deleteSelectedRequested.set(Boolean.TRUE), SceneButtonVariant.DANGER);
             panel.appendChild(toolbar);
             panel.appendChild(searchRow());
@@ -958,6 +978,35 @@ public final class BlueprintBrowserScreen extends McScreenBridge {
         // ---------------------------------------------------------------- 空态 / 分页 / 页脚
 
         /**
+         * 列表过期提示：刷新失败后常驻，下一次成功刷新时卸载。
+         *
+         * <p>用 GROUP 底色 + 警示文字色，与空态卡同款「这是一条状态说明，不是可操作内容」的表达。</p>
+         */
+        private SceneNode staleBanner() {
+            SceneNode card = SceneNode.column(4);
+            card.setFillParentWidth(true);
+            card.setPadding(8);
+            // 固定兄弟必须给出高度：panel 里有 flexGrow 的列表区，而 COLUMN 的 grow 求解器要先扣掉
+            // 全部固定兄弟的高度——一个「没有 preferredHeight 的容器兄弟」会让它无法先验，直接放弃
+            // grow 分配（回退 shrink-to-fit）并每次布局刷一条 WARN。文本高 20 + 上下内边距 8*2。
+            card.setPreferredHeight(20 + 8 * 2);
+            BlueprintUi.bindSurface(runtime, card, SceneTheme.Role.GROUP);
+            card.appendChild(BlueprintUi.text(
+                runtime,
+                I18n.format("qz_architect.placement.browser.stale"),
+                SceneThemes.warningText(runtime),
+                12,
+                20));
+            return card;
+        }
+
+        void markListingFailed() {
+            // 只置过期标记：批量删除与移到分组由 listingFailed 直接禁用（见工具条 enabled 条件），
+            // 选中本身保留——一次瞬时失败（网络盘抖动、文件正被外部进程占用）不该抹掉用户跨页勾的 N 项。
+            listingFailed.set(Boolean.TRUE);
+        }
+
+        /**
          * 空态：不只说「没有文件」，要给操作路径与出口。
          *
          * <p>同类工具的高热问题是「玩家找不到蓝图文件到底在哪」，因此这里同时给出捕获路径说明与
@@ -1063,6 +1112,8 @@ public final class BlueprintBrowserScreen extends McScreenBridge {
 
         void updateEntries(List<BlueprintFileLoader.Entry> entries) {
             List<BlueprintFileLoader.Entry> fresh = immutableCopy(entries);
+            // 拿到一份新的列举结果 = 列表重新可信：过期提示随之消失。
+            listingFailed.set(Boolean.FALSE);
             entriesSignal.set(fresh);
             convergeSelection(fresh);
             runtime.flush();

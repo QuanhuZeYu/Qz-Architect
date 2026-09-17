@@ -20,6 +20,7 @@ import java.util.Objects;
 import club.heiqi.qz_architect.QzArchitect;
 import club.heiqi.qz_architect.blueprint.io.QzbpCodec;
 import club.heiqi.qz_architect.blueprint.model.Blueprint;
+import club.heiqi.qz_architect.blueprint.model.BlueprintGroupNames;
 import club.heiqi.qz_architect.blueprint.model.BlueprintHeader;
 import club.heiqi.qz_architect.blueprint.placement.PlacementBlueprints;
 import club.heiqi.qz_architect.client.capture.BlueprintPaths;
@@ -88,6 +89,47 @@ public final class BlueprintFileLoader {
         Collections.sort(unreadableGroups);
         Collections.sort(skippedGroups);
         return new Listing(entries, unreadableGroups, skippedGroups);
+    }
+
+    /**
+     * 列出当前存在的分组名（含<b>空分组</b>），按名字升序。
+     *
+     * <p>与 {@link #list()} 的分组判定同源（{@link BlueprintPaths#isRealGroup}）：符号链接、junction
+     * 等重解析点不算分组，二级目录也不在列。之所以不能只从条目里聚合分组名——「移到分组」界面要能让
+     * 用户选中一个<b>刚建好、还没放东西</b>的分组，而那样的分组在列举结果里一个条目都没有，只聚合条目
+     * 就会让界面说「还没有分组」而资源管理器里明明有。</p>
+     *
+     * <p>这里比 {@link #list()} 多一层过滤：名字还要能被 {@link BlueprintGroupNames#isValid} 接受。
+     * 手工在资源管理器里建出「30 个汉字」这类超出可用口径的目录时，列举照旧会列出其中的蓝图，但界面
+     * 既写不回这个名字、也移不进去——把它列进「可以选的分组」只会让人白试一次。界面的这份提示回答的是
+     * 「你能用哪些分组名」，不是「磁盘上有哪些目录」。</p>
+     *
+     * @return 分组名（不可变、已排序）；蓝图目录不存在时为空列表
+     * @throws IOException 蓝图目录存在但不是可读目录（与 {@link #list()} 同一条判定）
+     */
+    public List<String> listGroupNames() throws IOException {
+        if (!Files.exists(directory, LinkOption.NOFOLLOW_LINKS)) {
+            return Collections.emptyList();
+        }
+        if (!Files.isDirectory(directory, LinkOption.NOFOLLOW_LINKS) || Files.isSymbolicLink(directory)) {
+            throw new IOException("Blueprint path is not a regular directory: " + directory);
+        }
+        List<String> groups = new ArrayList<String>();
+        try (DirectoryStream<Path> stream = Files.newDirectoryStream(directory)) {
+            for (Path candidate : stream) {
+                if (!Files.isDirectory(candidate, LinkOption.NOFOLLOW_LINKS)
+                    || !BlueprintPaths.isRealGroup(directory, candidate)) {
+                    continue;
+                }
+                String name = nameOf(candidate);
+                if (!BlueprintGroupNames.isValid(name)) {
+                    continue;
+                }
+                groups.add(name);
+            }
+        }
+        Collections.sort(groups);
+        return Collections.unmodifiableList(groups);
     }
 
     /**

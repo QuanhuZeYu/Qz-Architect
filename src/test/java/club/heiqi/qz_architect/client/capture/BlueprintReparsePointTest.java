@@ -95,6 +95,8 @@ public class BlueprintReparsePointTest {
             assertEquals(java.util.Arrays.asList("link"), listing.getSkippedGroups());
             assertTrue(listing.getUnreadableGroups().isEmpty());
             assertFalse(listing.isComplete());
+            // 分组名清单与列举同源：junction 不是分组，真实分组照常在列。
+            assertEquals(java.util.Arrays.asList("castle"), new BlueprintFileLoader(game).listGroupNames());
             for (BlueprintFileLoader.Entry entry : entries) {
                 assertFalse(entry.getPath().startsWith(junction));
             }

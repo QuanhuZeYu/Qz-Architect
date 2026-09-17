@@ -8,8 +8,6 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Objects;
-import java.util.Set;
-import java.util.TreeSet;
 
 import club.heiqi.qz_architect.QzArchitect;
 import club.heiqi.qz_architect.blueprint.model.Blueprint;
@@ -200,20 +198,15 @@ public final class ClientBlueprintPlacementController {
     }
 
     /**
-     * @return 当前列举到的分组名（去重、按名字升序）；列举失败时返回空列表
+     * @return 当前存在的分组名（含<b>空分组</b>，按名字升序）；扫不动时返回空列表
      *
-     * <p>分组界面把它作为「已有哪些分组」的提示展示。这里刻意不为此单独扫一遍目录：直接用档案列举的
-     * 结果聚合，列举失败就当作「没有已知分组」，不让提示本身变成新的失败点。</p>
+     * <p>直接问目录，而不是从列举条目里聚合分组名：刚建好、还没放东西的分组在列举结果里一个条目都没有，
+     * 只聚合条目会让分组界面说「还没有分组」而资源管理器里明明有——而那正是「新建分组」之后的常见状态。
+     * 失败时退化成「没有已知分组」，不让提示本身变成新的失败点。</p>
      */
     private List<String> knownGroupNames() {
         try {
-            Set<String> groups = new TreeSet<String>();
-            for (BlueprintFileLoader.Entry entry : fileLoader.list().getEntries()) {
-                if (entry.getGroup() != null) {
-                    groups.add(entry.getGroup());
-                }
-            }
-            return Collections.unmodifiableList(new ArrayList<String>(groups));
+            return fileLoader.listGroupNames();
         } catch (IOException | RuntimeException failure) {
             QzArchitect.LOG.warn("Could not list blueprint groups for the move screen", failure);
             return Collections.emptyList();
@@ -358,8 +351,29 @@ public final class ClientBlueprintPlacementController {
             });
         } catch (IOException | RuntimeException failure) {
             QzArchitect.LOG.error("Could not refresh the local blueprint browser after a file change", failure);
+            markBrowserStale();
             notifyFeedback(true, "qz_architect.placement.files_failed");
         }
+    }
+
+    /**
+     * 标记档案列表已过期（刷新失败）。
+     *
+     * <p>只弹一次 toast 不够：toast 闪过去之后界面看上去仍是一份正常列表，玩家会据此做批量删除 /
+     * 移动。让界面挂一条常驻提示（下一次成功刷新自动消失）并清空选中，把「这份列表可能不准」这件事
+     * 摆在眼前。</p>
+     */
+    private void markBrowserStale() {
+        UiScreenManager.getInstance().enqueue(new Runnable() {
+
+            @Override
+            public void run() {
+                BlueprintBrowserScreen screen = browserScreen;
+                if (screen != null && minecraft.currentScreen == screen) {
+                    screen.markListingFailed();
+                }
+            }
+        });
     }
 
     /**

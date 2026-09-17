@@ -94,6 +94,36 @@ public class ClientPlacementFilesAndSessionTest {
     }
 
     @Test
+    public void groupNamesComeFromDirectoriesSoEmptyGroupsAreListed() throws Exception {
+        Path game = temporaryFolder.newFolder("group-names-game").toPath();
+        Path root = blueprintDirectory(game);
+        Files.createDirectories(root.resolve("空分组"));
+        Path castle = Files.createDirectories(root.resolve("castle"));
+        writeBlueprintAt(castle.resolve("tower.qzbp"), emptyBlueprint("tower", 1, 1, 1));
+        // 二级目录不是分组；普通文件也不是。
+        Files.createDirectories(castle.resolve("inner"));
+        Files.write(root.resolve("notes.txt"), new byte[] { 1 });
+        // 名字超出可用口径的分组（22 个汉字 = 66 字节）不进提示：界面既写不回这个名字、也移不进去，
+        // 列出来只会让人白试一次（其中的蓝图照旧由 list() 列出）。
+        StringBuilder oversized = new StringBuilder();
+        for (int index = 0; index < 22; index++) {
+            oversized.append('城');
+        }
+        Files.createDirectories(root.resolve(oversized.toString()));
+
+        BlueprintFileLoader loader = new BlueprintFileLoader(game);
+        List<String> groups = loader.listGroupNames();
+
+        // 空分组也要在列：刚新建完还没放东西的分组正是这种状态，只从条目聚合会让界面说「还没有分组」。
+        assertEquals(java.util.Arrays.asList("castle", "空分组"), groups);
+        assertThrows(UnsupportedOperationException.class, () -> groups.add("x"));
+
+        // 蓝图目录还不存在时是空列表，而不是抛异常。
+        Path fresh = temporaryFolder.newFolder("group-names-fresh").toPath();
+        assertTrue(new BlueprintFileLoader(fresh).listGroupNames().isEmpty());
+    }
+
+    @Test
     public void groupedFilesLoadAndReadHeadersThroughTheSameGuards() throws Exception {
         Path game = temporaryFolder.newFolder("group-load-game").toPath();
         Path group = Files.createDirectories(blueprintDirectory(game).resolve("城堡"));

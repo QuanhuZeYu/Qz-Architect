@@ -43,6 +43,7 @@ qz_architect.placement.browser.empty_hint=To create your first blueprint: aim at
 qz_architect.placement.browser.subtitle_filtered=%s of %s QZBP files match (one group level) | local only
 qz_architect.placement.browser.search_placeholder=Search display name, file name or group
 qz_architect.placement.browser.groups_unreadable=%s group(s) could not be read (%s); some blueprints inside them may be missing. See the client log.
+qz_architect.placement.browser.stale=This list may be out of date: the last refresh failed, so it still shows an earlier result. Press Refresh to retry; batch delete / move are disabled until then.
 qz_architect.placement.browser.move_selected=Move to group
 qz_architect.group.title=Move to group
 qz_architect.group.selected=%s blueprint(s) selected
