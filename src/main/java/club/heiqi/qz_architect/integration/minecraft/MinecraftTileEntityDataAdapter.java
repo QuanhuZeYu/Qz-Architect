@@ -10,6 +10,8 @@ import java.util.Objects;
 import club.heiqi.qz_architect.blueprint.io.MalformedBlueprintException;
 import club.heiqi.qz_architect.blueprint.model.TileEntityData;
 import club.heiqi.qz_architect.integration.ServerPlacementConfig;
+import club.heiqi.qz_architect.integration.minecraft.te.TileEntityCodec;
+import club.heiqi.qz_architect.integration.minecraft.te.TileEntityCodecs;
 import net.minecraft.nbt.CompressedStreamTools;
 import net.minecraft.nbt.NBTTagCompound;
 import net.minecraft.tileentity.TileEntity;
@@ -23,6 +25,15 @@ import net.minecraft.world.World;
  * ——存字段 = 构造期固化 = 指令改值后继续用旧值，把已经生效的改动静默变成「需重启」（用户 2026-09-17
  * 裁定：配置真源在运行内存，改完立即生效）。构造器仍接受显式值，用于需要「一次调用内一致」或测试固定的
  * 场景；显式值只作用于<b>本次构造的那一个实例</b>，不改变运行态。</p>
+ *
+ * <p><b>模组知识走 {@link TileEntityCodecs} 扩展点，不变量留在本类</b>（用户裁定②）：某个实体 id
+ * 的字段级处理（版本迁移、净化不该复制的字段、补 {@code writeToNBT} 漏掉的信息）只有模组自己知道，
+ * 因此交给按实体 id 索引的插件；而<b>字节封装、限额（字节 + 嵌套深度）、尾随字节与实体 id 校验一律
+ * 留在本类</b>——它们是对不可信输入的裁决，外包出去等于把数据安全防线交给插件（见
+ * {@link TileEntityCodec} 的类注释）。无人接管时逐位等于原版行为（回归用例固定）。</p>
+ *
+ * <p><b>规范形态</b>：读入路径统一为"限额 + 结构校验 → {@link #canonical} "，因此比较（{@code matches}）
+ * 与恢复（{@code apply}）看到的是同一形态；<b>坐标始终由核心在解析之后写入</b>，插件改写不了目标格。</p>
  */
 public final class MinecraftTileEntityDataAdapter {
 
@@ -62,9 +73,17 @@ public final class MinecraftTileEntityDataAdapter {
         NBTTagCompound nbt = new NBTTagCompound();
         tileEntity.writeToNBT(nbt);
         removeCoordinates(nbt);
-        return new TileEntityData(encode(nbt));
+        return new TileEntityData(encode(applyCaptureCodec(nbt)));
     }
 
+    /**
+     * 判定目标格<b>当前实体</b>是否已经是 payload 的规范形态。
+     *
+     * <p><b>两侧口径刻意不同</b>：payload 侧过 {@link #canonical}（插件读入期处理），世界侧取原样
+     * {@code writeToNBT}。<b>不</b>把世界侧也过一遍插件的理由：规范形态的定义是"世界应该长成的样子"
+     * ——{@code apply} 写入的就是规范形态，所以"世界 == canonical(payload)"才是正确判据；反过来把
+     * 世界侧也规范化，会让"规范化后再规范化结果不同"的实现（非幂等迁移）判出假失败。</p>
+     */
     public boolean matches(World world, int x, int y, int z, TileEntityData data) throws IOException {
         if (data == null) {
             return world.getTileEntity(x, y, z) == null;
@@ -85,6 +104,12 @@ public final class MinecraftTileEntityDataAdapter {
         }
     }
 
+    /**
+     * 把 payload 的规范形态写回目标格。
+     *
+     * <p><b>坐标由核心写</b>：{@code x / y / z} 在解析（含插件读入期处理）之后由本方法写入，插件
+     * 改写不了目标格——否则"插件的字段处理"就变成了"把实体搬到别处"。</p>
+     */
     public boolean apply(World world, int x, int y, int z, TileEntityData data) throws IOException {
         if (data == null) {
             if (world.getTileEntity(x, y, z) != null) {
@@ -209,7 +234,71 @@ public final class MinecraftTileEntityDataAdapter {
         if (input.read() != -1) {
             throw new IOException("TileEntity NBT has trailing bytes");
         }
-        return nbt;
+        return canonical(nbt);
+    }
+
+    /**
+     * 采集期的插件落点：按实体 id 找贡献者做字段级处理。
+     *
+     * <p>包内可见以便同包用例直接压这条不变量（需要一个世界对象才能走 {@code capture} 全路径，
+     * 而这里才是关键语义所在）。</p>
+     *
+     * <p><b>实体 id 不变是硬约束</b>：payload 的 id 决定"这份数据是谁写的"，也是读入端选择贡献者的
+     * 键。插件改动 id 会让 payload 声称自己是另一种实体（读入端据此建出错误的实体类型），因此这里
+     * 直接拒绝——跨版本改名属于读入侧（{@link TileEntityCodec#onApply}）。</p>
+     *
+     * @param nbt 已剥离坐标的实体 NBT
+     * @return 处理后的同一实体 NBT；无贡献者时原样返回
+     * @throws IOException 无实体 id、贡献者返回 null 或改了实体 id
+     */
+    static NBTTagCompound applyCaptureCodec(NBTTagCompound nbt) throws IOException {
+        String entityId = nbt.getString("id");
+        if (entityId.isEmpty()) {
+            throw new MalformedBlueprintException(
+                "TileEntity NBT has no entity id; cannot tell which codec contributes to it");
+        }
+        TileEntityCodec codec = TileEntityCodecs.lookup(entityId);
+        if (codec == null) {
+            return nbt;
+        }
+        NBTTagCompound processed = codec.onCapture(nbt);
+        if (processed == null) {
+            throw new IOException("TileEntity codec " + codec.id() + " returned null from onCapture: " + entityId);
+        }
+        if (!entityId.equals(processed.getString("id"))) {
+            throw new IOException("TileEntity codec " + codec.id() + " changed the entity id from " + entityId
+                + " to " + processed.getString("id") + "; entity identity must be preserved on capture");
+        }
+        return processed;
+    }
+
+    /**
+     * 实体的<b>规范形态</b>：按实体 id 找贡献者做读入期处理，无贡献者时原样返回（= 原版行为）。
+     *
+     * <p>读入路径（{@code validate} / {@code apply} / {@code matches} 的 payload 侧）统一经过这里，
+     * 因此"校验放行"与"恢复写入"看到的是同一形态。包内可见以便同包用例直接断言。</p>
+     *
+     * @param nbt 已过限额与结构校验的实体 NBT
+     * @return 处理后的实体 NBT
+     * @throws IOException 无实体 id，或贡献者返回 null
+     */
+    static NBTTagCompound canonical(NBTTagCompound nbt) throws IOException {
+        if (nbt == null) {
+            throw new MalformedBlueprintException("TileEntity NBT root tag is missing");
+        }
+        String entityId = nbt.getString("id");
+        if (entityId.isEmpty()) {
+            throw new MalformedBlueprintException("TileEntity NBT has no entity id");
+        }
+        TileEntityCodec codec = TileEntityCodecs.lookup(entityId);
+        if (codec == null) {
+            return nbt;
+        }
+        NBTTagCompound processed = codec.onApply(nbt);
+        if (processed == null) {
+            throw new IOException("TileEntity codec " + codec.id() + " returned null from onApply: " + entityId);
+        }
+        return processed;
     }
 
     private static void removeCoordinates(NBTTagCompound nbt) {

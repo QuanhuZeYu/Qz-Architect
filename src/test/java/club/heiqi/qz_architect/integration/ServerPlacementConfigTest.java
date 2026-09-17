@@ -123,18 +123,31 @@ public class ServerPlacementConfigTest {
     public void cTileEntityAdaptersFollowRuntimeChangesMadeAfterConstruction() throws Exception {
         ConfigManager manager = QzArchitectConfigBootstrap.manager();
         MinecraftTileEntityDataAdapter adapter = new MinecraftTileEntityDataAdapter();
-        TileEntityData data = new TileEntityData(encode(new NBTTagCompound()));
+        // 载荷是"有实体 id 的最小 NBT"：真实 payload 一定有 id（原版 writeToNBT 写入），
+        // 而解码加固层拒绝没有 id 的 payload。放开上限时按本例载荷实际长度给值，避免把
+        // 用例的成败押在某个 NBT 编码长度上。
+        NBTTagCompound payload = new NBTTagCompound();
+        payload.setString("id", "test:config_te");
+        TileEntityData data = new TileEntityData(encode(payload));
+        int payloadLength = data.getPayload().length;
+        long original = ServerPlacementConfig.getMaxDecompressedTileEntityPayloadBytes();
 
         assertEquals("前置条件：运行态上限应远大于本例载荷",
             4 * 1024 * 1024, ServerPlacementConfig.getMaxDecompressedTileEntityPayloadBytes());
         adapter.validate(data);
 
-        setRuntimeInteger(manager, QzArchitectConfigSchema.MAX_DECOMPRESSED_TILE_ENTITY_PAYLOAD_BYTES, 1L);
+        setRuntimeInteger(manager, QzArchitectConfigSchema.MAX_DECOMPRESSED_TILE_ENTITY_PAYLOAD_BYTES, (long) payloadLength - 1);
         assertThrows("构造之后收紧运行态，同一实例必须立即拒绝",
             MalformedBlueprintException.class, () -> adapter.validate(data));
 
-        setRuntimeInteger(manager, QzArchitectConfigSchema.MAX_DECOMPRESSED_TILE_ENTITY_PAYLOAD_BYTES, 8L);
+        setRuntimeInteger(manager, QzArchitectConfigSchema.MAX_DECOMPRESSED_TILE_ENTITY_PAYLOAD_BYTES, (long) payloadLength);
         adapter.validate(data);
+
+        // 回写现场值：运行态是**进程级静态量**，不还原会让同 JVM 的其它用例读到被本用例改小的限额
+        //（本文件既有口径，见 writeBackStringBytes 的注释）。这一条曾漏掉，表现为"另一批用例莫名其妙
+        // 报 payload 超限"，且只在执行顺序恰好如此时出现。
+        setRuntimeInteger(manager, QzArchitectConfigSchema.MAX_DECOMPRESSED_TILE_ENTITY_PAYLOAD_BYTES, original);
+        assertEquals("恢复后回到原值", original, ServerPlacementConfig.getMaxDecompressedTileEntityPayloadBytes());
     }
 
     /**

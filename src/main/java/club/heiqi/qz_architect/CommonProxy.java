@@ -4,6 +4,10 @@ import club.heiqi.qz_architect.integration.QzArchitectCommand;
 import club.heiqi.qz_architect.integration.QzArchitectConfigBootstrap;
 import club.heiqi.qz_architect.integration.ServerConfigMutationService;
 import club.heiqi.qz_architect.integration.ServerPlacementConfig;
+import club.heiqi.qz_architect.integration.minecraft.gate.ContainerGateAdapters;
+import club.heiqi.qz_architect.integration.minecraft.material.MaterialCostAdapters;
+import club.heiqi.qz_architect.integration.minecraft.state.BlockStateAdapters;
+import club.heiqi.qz_architect.integration.minecraft.te.TileEntityCodecs;
 import club.heiqi.qz_architect.item.ArchitectItems;
 import club.heiqi.qz_architect.network.BlueprintCaptureNetwork;
 import club.heiqi.qz_architect.network.BlueprintPlacementNetwork;
@@ -12,6 +16,7 @@ import club.heiqi.qz_architect.server.ServerBlueprintCaptureManager;
 import club.heiqi.qz_architect.server.ServerBlueprintLimitRegistry;
 import club.heiqi.qz_architect.server.ServerBlueprintPlacementManager;
 import cpw.mods.fml.common.event.FMLInitializationEvent;
+import cpw.mods.fml.common.event.FMLLoadCompleteEvent;
 import cpw.mods.fml.common.event.FMLPostInitializationEvent;
 import cpw.mods.fml.common.event.FMLPreInitializationEvent;
 import cpw.mods.fml.common.event.FMLServerStartingEvent;
@@ -41,6 +46,30 @@ public class CommonProxy {
     }
 
     public void postInit(FMLPostInitializationEvent event) {}
+
+    /**
+     * 加载完成：关闭全部扩展点的注册窗口（设计稿 §3.3 的锚点 ③）。
+     *
+     * <p><b>为什么是这个事件</b>：Forge 的顺序是"各模组的 preInit/init/postInit → IMC 消息处理 →
+     * {@code FMLLoadCompleteEvent} → {@code GameData.freezeData()}"（{@code Loader.java:744-746}）。
+     * 锚在这里 = 第三方仍能通过 ①三个初始化阶段 与 ②{@code FMLInterModComms} 注册，而<b>加载期之后
+     * 的注册一律 fail-fast</b>；锚在 {@code init} 会把 IMC 整条通道关掉，锚在更晚则等于没有窗口边界
+     * ——"什么时候还能注册"必须是代码里看得见的一行，而不是靠加载顺序恰好没到。</p>
+     *
+     * <p><b>为什么必须冻结</b>：不冻结时，同一内容 ID 上"后注册者"会随加载顺序带来不同结果（同一份
+     * 蓝图在不同整合包里行为不同），且完全没有线索指向冲突双方——这正是扩展点要消灭的"时好时坏"。
+     * 冻结把"我还想接管"变成加载期就暴露的显式冲突。</p>
+     *
+     * <p>客户端幽灵模型扩展点<b>不在此列</b>：它按设计选"首次查询时冻结"（见
+     * {@code ClientGhostModels}），把 freeze 锚死在事件上反而会让窗口依赖加载顺序。</p>
+     */
+    public void loadComplete(FMLLoadCompleteEvent event) {
+        BlockStateAdapters.freeze();
+        MaterialCostAdapters.freeze();
+        ContainerGateAdapters.freeze();
+        TileEntityCodecs.freeze();
+        QzArchitect.LOG.info("扩展点注册窗口已关闭：状态适配 / 材料成本 / 容器门控 / TE 编解码");
+    }
 
     /** 注册服务端限额运维指令；权限门槛由原版 getRequiredPermissionLevel() == 4 把关。 */
     public void serverStarting(FMLServerStartingEvent event) {

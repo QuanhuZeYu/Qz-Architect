@@ -222,6 +222,16 @@ public final class PlacementItemCostResolver {
         return block.damageDropped(metadata);
     }
 
+    /**
+     * 计价只关心"这一格里有没有容器内容"，因此这里独立解一次 NBT。
+     *
+     * <p><b>这是第二条解码路径，与 {@code MinecraftTileEntityDataAdapter} 的口径不同</b>：本方法
+     * <b>不做</b>限额判定、也<b>不</b>经过 TE 编解码扩展点的规范形态。当前成立的前提是调用顺序——
+     * 放置作业在同一个格子上先 {@code validateTileEntityData}（按运行态限额校验）再调
+     * {@code resolve}（{@code ServerBlueprintPlacementManager:713 → 722}），所以到达这里的 payload
+     * 一定已经过限额。若将来调整这段顺序、或让本方法在别处被调用，<b>必须</b>补上同样的限额判定，
+     * 否则这里会变成绕过加固层的入口。</p>
+     */
     private static NBTTagCompound decodeTileEntity(TileEntityData data) throws IOException {
         if (data == null) {
             return null;

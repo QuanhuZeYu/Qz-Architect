@@ -68,8 +68,16 @@ public class NbtDepthGuardTest {
         assertThrows(IllegalArgumentException.class, () -> new MinecraftTileEntityDataAdapter(16, 0));
     }
 
+    /**
+     * 造一个指定嵌套深度的 NBT。
+     *
+     * <p>根上带一个 {@code id}：真实 payload 一定有条目 id（原版 {@code TileEntity.writeToNBT}
+     * 写入），而解码加固层现在会拒绝"没有实体 id"的 payload——它无法判定这份数据是谁写的。带 id
+     * 不影响嵌套深度（标量字段不计层）。</p>
+     */
     private static NBTTagCompound nestedCompound(int depth) {
         NBTTagCompound root = new NBTTagCompound();
+        root.setString("id", "test:depth_guard_te");
         NBTTagCompound cursor = root;
         for (int level = 1; level < depth; level++) {
             NBTTagCompound inner = new NBTTagCompound();
