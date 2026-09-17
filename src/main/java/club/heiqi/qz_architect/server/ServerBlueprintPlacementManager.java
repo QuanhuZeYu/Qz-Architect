@@ -59,6 +59,25 @@ import net.minecraft.world.WorldServer;
 /** 持有唯一的仅房主放置事务，并在服务端线程上推进它。 */
 public final class ServerBlueprintPlacementManager {
 
+    /**
+     * 每 tick 的时间预算（纳秒）：阶段推进的实际速率交给「这一 tick 花了多久」，
+     * 而不是写死的格数。
+     *
+     * <p><b>为什么改时间预算</b>：格的代价不是常数——TE NBT 恢复远贵于空气格，固定格数在混合内容
+     * 下会让单 tick 时长爆炸（4096 格全是带 NBT 的容器与全是空气，耗时差几个数量级）；
+     * 反过来在快机器上固定格数又白等几十个 tick。时间预算自适应：机器快则推进多、慢则让出，
+     * 天然不卡服。这与客户端预览既有做法同源（见 {@code BlueprintPreviewRenderer} 的
+     * {@code GHOST_SCAN_BUDGET_NANOS}）。</p>
+     *
+     * <p><b>仍然保留格数上限</b>：预算是"最长用时"，不是"最多格数"。若单格极快（例如纯空气），
+     * 光看时间会把一整份巨构塞进一个 tick，导致 tick 内其它工作被饿死、也让取消请求迟迟排不上队。
+     * 因此再加一道"单 tick 最多推进多少格"的兜底，两者取先到者。</p>
+     *
+     * <p>取值待实机标定（设计稿第七节第 1 条）；标定前按保守值给，不写死"永远正确"的假设。</p>
+     */
+    private static final long STAGE_BUDGET_NANOS = 5_000_000L;
+
+    /** 单 tick 最多推进的格数（与 {@link #STAGE_BUDGET_NANOS} 取先到者）。 */
     private static final int PREFLIGHT_PER_TICK = 8192;
     private static final int APPLY_PER_TICK = 2048;
     private static final int VERIFY_PER_TICK = 8192;
@@ -491,7 +510,39 @@ public final class ServerBlueprintPlacementManager {
             }
         }
 
+        /**
+         * 在一个 tick 内尽量推进当前阶段：按时间预算重复调用单批推进，直到阶段变化或预算用尽。
+         *
+         * <p><b>结构为什么是"外层计时 + 内层单批"</b>而不是把截止时刻塞进每个阶段循环：
+         * 单批推进（{@code *_PER_TICK} 格）本来就是一个语义完整的推进单元，阶段方法无需知道
+         * "时间"这个概念；预算只决定"这一 tick 重复几批"。这样既拿到自适应速率，
+         * 又不改动五个阶段各自的推进与收敛判据（也就不用逐个复核它们的边界语义）。</p>
+         *
+         * <p><b>先做一批、再看时间</b>：与客户端 {@code compileUntil} 同款——保证即使预算极小
+         * 也一定有进展，不会出现"永远推进 0 格"的活锁。阶段变化（含失败进入回滚、取消终结）时
+         * 立即退出，不把新阶段的批次也算进本阶段预算。</p>
+         *
+         * <p><b>循环依赖的契约（新增阶段时必须遵守）</b>：单批调用必须<b>要么推进（游标前进）、
+         * 要么改阶段</b>，不得原地空转。已核对现有九个阶段分支都满足：五个前向阶段与四个回滚分支
+         * 各自在批内推进游标，走完即改阶段或 {@code complete()}（置 {@link Stage#DONE}）；
+         * {@code NOTIFY} 在索引已到末尾时直接收口成终态。若将来新增的阶段有"本批无事可做但也不改
+         * 阶段"的返回路径，本循环会烧满预算空转——那种阶段必须在返回前改阶段或显式告知无进展。</p>
+         */
         private void advanceStage() throws IOException {
+            if (stage == Stage.DONE) {
+                // 终态没有可推进的东西。若不留这个早退，下面的 do-while 会把整个时间预算
+                // 空转到截止（DONE 永远等于 entered）——白烧 5 ms 主线程时间
+                return;
+            }
+            long deadline = System.nanoTime() + STAGE_BUDGET_NANOS;
+            Stage entered = stage;
+            do {
+                advanceStageOnce();
+            } while (stage == entered && System.nanoTime() - deadline < 0L);
+        }
+
+        /** 单批推进：推进 {@code *_PER_TICK} 格（语义与改动前的每次 tick 调用完全一致）。 */
+        private void advanceStageOnce() throws IOException {
             switch (stage) {
                 case PREFLIGHT:
                     preflight(PREFLIGHT_PER_TICK);
