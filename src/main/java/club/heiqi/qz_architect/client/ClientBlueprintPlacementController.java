@@ -23,6 +23,9 @@ import club.heiqi.qz_architect.client.placement.ClientPlacementSession;
 import club.heiqi.qz_architect.client.placement.ClientPlacementSession.CameraAngles;
 import club.heiqi.qz_architect.client.placement.PlacementGhostStats;
 import club.heiqi.qz_architect.client.placement.PlacementStatusKeys;
+import club.heiqi.qz_architect.client.placement.PlayerMovementSuppressor;
+import club.heiqi.qz_architect.client.placement.WorldModeController;
+import club.heiqi.qz_architect.client.placement.WorldModeInputMap;
 import club.heiqi.qz_architect.client.screen.BlueprintBrowserScreen;
 import club.heiqi.qz_architect.client.screen.BlueprintGroupScreen;
 import club.heiqi.qz_architect.client.screen.BlueprintNameScreen;
@@ -64,6 +67,14 @@ public final class ClientBlueprintPlacementController {
     private Progress placementProgress;
     private ResultDetail lastFailureDetail = ResultDetail.none();
     private long nextRequestId = 1L;
+
+    /**
+     * 世界内放置模式（裁定④）：WASD 屏幕平面、滚轮视线进深，**唯一入口是建筑师工具物品**。
+     *
+     * <p>该模式只是"把输入借给蓝图"，会话本身仍由既有打开/关闭流程管理；因此退出模式要回到
+     * 原来的界面，而不是留下一个既没面板也不接受输入的空档。</p>
+     */
+    private final WorldModeController worldMode = new WorldModeController(1);
 
     /** 提交后收不到任何帧即判超时的阈值（I7 的本地兜底）。 */
     private static final long SUBMIT_TIMEOUT_MILLIS = 30_000L;
@@ -655,6 +666,40 @@ public final class ClientBlueprintPlacementController {
     }
 
     /**
+     * 切换世界内模式（裁定④：**唯一入口是建筑师工具物品**，不设指令与快捷键）。
+     *
+     * <p>进入前必须有可用会话：没有会话时先按既有流程打开档案界面，而不是进入一个"借了输入
+     * 却没有蓝图"的空模式。退出时把面板放回屏幕——模式的语义是"把输入借给蓝图"，
+     * 退出后玩家应当回到原来的精确输入通道。</p>
+     */
+    public void toggleWorldMode() {
+        if (worldMode.isActive()) {
+            worldMode.exit();
+            PlayerMovementSuppressor.uninstall(minecraft.thePlayer);
+            notifyFeedback(false, "qz_architect.placement.world_mode.exit");
+            if (session != null && placementScreen != null) {
+                openPlacement();
+            }
+            return;
+        }
+        if (session == null) {
+            // 没有会话就退回既有入口（打开档案），不进入空模式
+            openBrowser();
+            return;
+        }
+        worldMode.enter();
+        PlayerMovementSuppressor.install(minecraft.thePlayer);
+        // 进入即关屏：世界内模式的定义就是"不打开 Screen"
+        minecraft.displayGuiScreen(null);
+        notifyFeedback(false, "qz_architect.placement.world_mode.enter");
+    }
+
+    /** @return 是否处于世界内模式 */
+    public boolean isWorldModeActive() {
+        return worldMode.isActive();
+    }
+
+    /**
      * 服务端下发了新的生效上限：界面在屏时只刷新上限读数。
      *
      * <p>不覆盖状态行文本（状态由提交与结果流程独占），因此不走 {@code refreshScreen}。</p>
@@ -792,6 +837,12 @@ public final class ClientBlueprintPlacementController {
         // placementScreen 在 ESC 关屏时被置 null（刻意保留会话，见 onPlacementScreenClosed），
         // 此时 currentScreen 也是 null——若只比较两者相等，null == null 会让本分支在回到游戏后
         // 仍然每 tick 覆盖玩家视角，表现为「退出后视角被锁在蓝图中心」。故必须显式排除未在屏态。
+        if (worldMode.isActive()) {
+            // 世界内模式：玩家的视角由玩家自己控制（与面板模式相反，这里**不**锁视角），
+            // WASD/滚轮借给蓝图，并把本 tick 的玩家移动意图清零——否则人会一边走一边推蓝图
+            applyWorldModeInput();
+            return;
+        }
         if (placementScreen != null && minecraft.currentScreen == placementScreen) {
             CameraAngles angles = session.lookAt(
                 minecraft.thePlayer.posX,
@@ -802,6 +853,40 @@ public final class ClientBlueprintPlacementController {
             minecraft.thePlayer.rotationPitch = angles.getPitch();
             minecraft.thePlayer.prevRotationPitch = angles.getPitch();
         }
+    }
+
+    /**
+     * 读一次输入快照、判定并施加：位移交给会话，玩家移动按判定结果清零。
+     *
+     * <p><b>为什么"抑制"要做在 {@code movementInput} 上</b>：1.7.10 的玩家移动来自
+     * {@code EntityPlayerSP.movementInput} 每 tick 的更新结果（{@code moveForward}/{@code moveStrafe}），
+     * 把这两个分量清零即"这一 tick 不动"，松开即恢复——不必改键位、不必新增状态机，
+     * 也不会残留"被禁用"的按键状态。</p>
+     */
+    private void applyWorldModeInput() {
+        // 玩家移动的抑制**不能**靠"tick 末尾清零字段"：EntityPlayerSP 每 tick 都会用
+        // updatePlayerMoveState() 按当前按键重算，清零会被下一 tick 覆盖。改为安装装饰器，
+        // 在"重算"那一步就按住移动分量（1.7.10 没有玩家输入更新事件，这是最小可行接法）。
+        PlayerMovementSuppressor.install(minecraft.thePlayer);
+        WorldModeController.Decision decision = worldMode.decide(new WorldModeController.Snapshot(
+            org.lwjgl.input.Keyboard.isKeyDown(minecraft.gameSettings.keyBindForward.getKeyCode()),
+            org.lwjgl.input.Keyboard.isKeyDown(minecraft.gameSettings.keyBindBack.getKeyCode()),
+            org.lwjgl.input.Keyboard.isKeyDown(minecraft.gameSettings.keyBindLeft.getKeyCode()),
+            org.lwjgl.input.Keyboard.isKeyDown(minecraft.gameSettings.keyBindRight.getKeyCode()),
+            org.lwjgl.input.Mouse.getDWheel() == 0 ? 0 : (org.lwjgl.input.Mouse.getDWheel() > 0 ? 1 : -1),
+            minecraft.thePlayer.rotationYaw,
+            minecraft.thePlayer.rotationPitch,
+            org.lwjgl.input.Keyboard.isKeyDown(minecraft.gameSettings.keyBindJump.getKeyCode())));
+        if (decision == null) {
+            return;
+        }
+        WorldModeInputMap.Move move = decision.getMove();
+        if (move != null) {
+            // 三个分量恰好一个为 ±1（单轴契约），步长取模式自带值
+            movePlayerSpace(move.getRight(), move.getUp(), move.getForward(), worldMode.getMoveStep());
+        }
+        // decision.isSuppressMovement() 为 true 时抑制已由上面安装的装饰器生效；
+        // 这里不再重复写字段（那样看着像生效，实际会被下一 tick 的重算覆盖）
     }
 
     public boolean hasPreviewFor(WorldClient world) {
@@ -865,6 +950,10 @@ public final class ClientBlueprintPlacementController {
     }
 
     private void clearSession() {
+        // 会话结束必须一并退出世界内模式并**解除移动抑制**：否则玩家会带着"被按住的 WASD"留在世界里
+        // （退世界、切维度、提交成功、回滚失败等所有清会话路径都会走到这里，是最可靠的收口点）
+        worldMode.exit();
+        PlayerMovementSuppressor.uninstall(minecraft.thePlayer);
         session = null;
         sessionWorld = null;
         placementScreen = null;

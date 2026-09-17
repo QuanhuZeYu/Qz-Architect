@@ -47,10 +47,17 @@ public final class ClientProxy extends CommonProxy {
         limitSync.register();
     }
 
+    /**
+     * 建筑师工具右键。
+     *
+     * <p>裁定④：世界内模式的**唯一入口是这个物品**（指令与快捷键都不保留）。已有会话时右键
+     * 切换"世界内模式 ↔ 面板"；没有会话时按既有流程打开档案——这样第一次右键是"选蓝图"，
+     * 选完之后再右键才进世界内模式，不需要第二个入口。</p>
+     */
     @Override
     public void onArchitectToolUsed() {
         if (placementController != null) {
-            placementController.openPlacement();
+            placementController.toggleWorldMode();
         }
     }
 
