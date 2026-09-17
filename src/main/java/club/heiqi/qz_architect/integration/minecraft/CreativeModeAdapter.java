@@ -1,7 +1,5 @@
 package club.heiqi.qz_architect.integration.minecraft;
 
-import java.util.List;
-
 import club.heiqi.qz_architect.blueprint.model.TileEntityData;
 import net.minecraft.block.Block;
 import net.minecraft.entity.player.EntityPlayerMP;
@@ -23,12 +21,12 @@ public final class CreativeModeAdapter implements PlacementModeAdapter {
     }
 
     @Override
-    public InventoryVerdict preflightInventory(EntityPlayerMP player, List<RequiredItemStack> required) {
+    public InventoryVerdict preflightInventory(EntityPlayerMP player, MaterialRequirements required) {
         return InventoryVerdict.sufficient();
     }
 
     @Override
-    public void consume(EntityPlayerMP player, List<RequiredItemStack> required) {
+    public void consume(EntityPlayerMP player, MaterialRequirements required) {
         // no-op：创造模式不消耗任何物品。
     }
 

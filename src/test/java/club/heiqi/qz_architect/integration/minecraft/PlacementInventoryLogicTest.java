@@ -6,10 +6,6 @@ import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
-import java.util.ArrayList;
-import java.util.Arrays;
-import java.util.List;
-
 import org.junit.Test;
 
 import club.heiqi.qz_architect.integration.minecraft.PlacementModeAdapter.InventoryVerdict;
@@ -22,7 +18,11 @@ import net.minecraft.nbt.NBTTagCompound;
  *
  * <p>被测逻辑只使用 Item 身份、损害值、堆大小与 NBT 匹配，不读原版注册表；纯 JUnit JVM 无法
  * 初始化原版注册表（FML {@code GameData} 的注册路径要求 LaunchClassLoader），因此这里用两个
- * 自建 Item 实例承担两种物品身份，而不是 {@code Blocks.stone}/{@code Blocks.chest}。
+ * 自建 Item 实例承担两种物品身份，而不是 {@code Blocks.stone}/{@code Blocks.chest}。</p>
+ *
+ * <p>需求以 {@link MaterialRequirements} 表达：<b>聚合发生在集合内部</b>，消费方拿到的就是
+ * "每身份一条 + 数量"。这正是"与体积同阶的逐格对象"被拆掉的地方——巨构下每格一个新对象，
+ * 而三处消费方本来就只用聚合结果。</p>
  */
 public class PlacementInventoryLogicTest {
 
@@ -35,14 +35,13 @@ public class PlacementInventoryLogicTest {
         stacks[0] = new ItemStack(PLAIN_ITEM, 2, 0);
         SurvivalModeAdapter.ConsumableInventory inventory = SurvivalModeAdapter.wrap(stacks);
 
-        List<RequiredItemStack> threeStone = Arrays.asList(
-            RequiredItemStack.of(PLAIN_ITEM, 0, null),
-            RequiredItemStack.of(PLAIN_ITEM, 0, null),
-            RequiredItemStack.of(PLAIN_ITEM, 0, null));
+        MaterialRequirements threeStone = requirements(PLAIN_ITEM, 0, null, 3);
 
         // 3 条相同需求必须先合并成“共需 3 个”再与库存总量比较：逐条独立比较（各需 1 个、库存 2 个）
         // 会误判为充足，因此这里断言的是“总量不足”这一可区分行为。
         assertFalse(SurvivalModeAdapter.verifyInventory(inventory, threeStone).isSufficient());
+        assertEquals("三条相同需求必须合并成一条", 1, threeStone.size());
+        assertEquals(3, threeStone.entries().get(0).getCount());
     }
 
     @Test
@@ -52,8 +51,7 @@ public class PlacementInventoryLogicTest {
         SurvivalModeAdapter.ConsumableInventory inventory = SurvivalModeAdapter.wrap(stacks);
 
         InventoryVerdict verdict = SurvivalModeAdapter.verifyInventory(
-            inventory,
-            Arrays.asList(RequiredItemStack.of(PLAIN_ITEM, 0, null), RequiredItemStack.of(PLAIN_ITEM, 0, null)));
+            inventory, requirements(PLAIN_ITEM, 0, null, 2));
         assertFalse(verdict.isSufficient());
         assertTrue(verdict.getDescription().contains("1"));
     }
@@ -67,13 +65,11 @@ public class PlacementInventoryLogicTest {
         SurvivalModeAdapter.ConsumableInventory inventory = SurvivalModeAdapter.wrap(stacks);
 
         assertFalse(SurvivalModeAdapter.verifyInventory(
-            inventory,
-            Arrays.asList(RequiredItemStack.of(TAGGED_ITEM, 0, requiredNbt))).isSufficient());
+            inventory, requirements(TAGGED_ITEM, 0, requiredNbt, 1)).isSufficient());
 
         stacks[0].setTagInfo(RequiredItemStack.BLOCK_ENTITY_TAG, requiredNbt.copy());
         assertTrue(SurvivalModeAdapter.verifyInventory(
-            inventory,
-            Arrays.asList(RequiredItemStack.of(TAGGED_ITEM, 0, requiredNbt))).isSufficient());
+            inventory, requirements(TAGGED_ITEM, 0, requiredNbt, 1)).isSufficient());
     }
 
     @Test
@@ -82,7 +78,7 @@ public class PlacementInventoryLogicTest {
         stacks[0] = new ItemStack(TAGGED_ITEM, 1, 0);
         SurvivalModeAdapter.ConsumableInventory inventory = SurvivalModeAdapter.wrap(stacks);
 
-        List<RequiredItemStack> required = Arrays.asList(RequiredItemStack.of(TAGGED_ITEM, 0, null));
+        MaterialRequirements required = requirements(TAGGED_ITEM, 0, null, 1);
         assertTrue(SurvivalModeAdapter.verifyInventory(inventory, required).isSufficient());
         SurvivalModeAdapter.decrementInventory(inventory, required);
         assertNull(stacks[0]);
@@ -99,11 +95,13 @@ public class PlacementInventoryLogicTest {
         stacks[2].setTagInfo(RequiredItemStack.BLOCK_ENTITY_TAG, requiredNbt.copy());
         stacks[3] = new ItemStack(TAGGED_ITEM, 5, 0);
 
+        MaterialRequirements required = new MaterialRequirements();
+        required.add(RequiredItemStack.of(PLAIN_ITEM, 0, null));
+        required.add(RequiredItemStack.of(PLAIN_ITEM, 0, null));
+        required.add(RequiredItemStack.of(TAGGED_ITEM, 0, requiredNbt));
+
         SurvivalModeAdapter.ConsumableInventory inventory = SurvivalModeAdapter.wrap(stacks);
-        SurvivalModeAdapter.decrementInventory(inventory, Arrays.asList(
-            RequiredItemStack.of(PLAIN_ITEM, 0, null),
-            RequiredItemStack.of(PLAIN_ITEM, 0, null),
-            RequiredItemStack.of(TAGGED_ITEM, 0, requiredNbt)));
+        SurvivalModeAdapter.decrementInventory(inventory, required);
 
         assertEquals(1, stacks[0].stackSize);
         assertEquals(1, stacks[1].stackSize);
@@ -118,8 +116,7 @@ public class PlacementInventoryLogicTest {
         SurvivalModeAdapter.ConsumableInventory inventory = SurvivalModeAdapter.wrap(stacks);
 
         assertThrows(IllegalStateException.class, () -> SurvivalModeAdapter.decrementInventory(
-            inventory,
-            Arrays.asList(RequiredItemStack.of(PLAIN_ITEM, 0, null), RequiredItemStack.of(PLAIN_ITEM, 0, null))));
+            inventory, requirements(PLAIN_ITEM, 0, null, 2)));
         assertEquals(1, stacks[0].stackSize);
     }
 
@@ -152,21 +149,37 @@ public class PlacementInventoryLogicTest {
         };
 
         assertThrows(IllegalStateException.class, () -> SurvivalModeAdapter.decrementInventory(
-            inventory,
-            Arrays.asList(RequiredItemStack.of(PLAIN_ITEM, 0, null), RequiredItemStack.of(PLAIN_ITEM, 0, null))));
+            inventory, requirements(PLAIN_ITEM, 0, null, 2)));
 
         assertEquals("failed decrement must restore the consumed slot", 1, stacks[0].stackSize);
         assertEquals(1, stacks[1].stackSize);
     }
 
+    /**
+     * 回归防线：需求集合的内部条目数只与<b>物品身份数</b>同阶，与"记入格数"无关。
+     *
+     * <p>这条挡住的正是本次拆掉的那类内存——"每格一个对象再聚合"。若哪天有人把聚合挪回消费处，
+     * 这个用例会以"条目数随格数增长"失败。</p>
+     */
     @Test
-    public void aggregateMergesCountsPerIdentity() {
-        List<RequiredItemStack> required = new ArrayList<RequiredItemStack>();
-        for (int i = 0; i < 3; i++) {
-            required.add(RequiredItemStack.of(PLAIN_ITEM, 0, null));
+    public void requirementsStayBoundedByItemIdentitiesNotByPlacedSlots() {
+        MaterialRequirements required = new MaterialRequirements();
+        for (int index = 0; index < 10_000; index++) {
+            required.add(RequiredItemStack.of(index % 2 == 0 ? PLAIN_ITEM : TAGGED_ITEM, 0, null));
         }
         required.add(RequiredItemStack.of(PLAIN_ITEM, 1, null));
 
-        assertEquals(2, SurvivalModeAdapter.aggregate(required).size());
+        assertEquals("一万格只应留下 3 条身份条目", 3, required.size());
+        assertEquals("格数照常累计", 10_001L, required.getTotalCount());
+        MaterialRequirements.Entry first = required.entries().get(0);
+        assertEquals("首条按首次出现顺序，数量正确", 5_000, first.getCount());
+    }
+
+    private static MaterialRequirements requirements(Item item, int damage, NBTTagCompound nbt, int count) {
+        MaterialRequirements required = new MaterialRequirements();
+        for (int index = 0; index < count; index++) {
+            required.add(RequiredItemStack.of(item, damage, nbt));
+        }
+        return required;
     }
 }

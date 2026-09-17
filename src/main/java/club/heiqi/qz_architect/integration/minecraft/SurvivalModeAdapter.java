@@ -41,12 +41,12 @@ public final class SurvivalModeAdapter implements PlacementModeAdapter {
     }
 
     @Override
-    public InventoryVerdict preflightInventory(EntityPlayerMP player, List<RequiredItemStack> required) {
+    public InventoryVerdict preflightInventory(EntityPlayerMP player, MaterialRequirements required) {
         return verifyInventory(wrap(player.inventory.mainInventory), required);
     }
 
     @Override
-    public void consume(EntityPlayerMP player, List<RequiredItemStack> required) {
+    public void consume(EntityPlayerMP player, MaterialRequirements required) {
         decrementInventory(wrap(player.inventory.mainInventory), required);
         player.inventory.markDirty();
     }
@@ -70,19 +70,20 @@ public final class SurvivalModeAdapter implements PlacementModeAdapter {
      * 因此明细里的缺口与 NOT_ENOUGH_ITEMS 的判定不会互相矛盾。</p>
      */
     @Override
-    public List<MaterialLine> materialDetail(EntityPlayerMP player, List<RequiredItemStack> required) {
+    public List<MaterialLine> materialDetail(EntityPlayerMP player, MaterialRequirements required) {
         if (required.isEmpty()) {
             return Collections.emptyList();
         }
         ConsumableInventory inventory = wrap(player.inventory.mainInventory);
         List<MaterialLine> lines = new ArrayList<MaterialLine>();
-        for (Aggregate entry : aggregate(required).values()) {
+        for (MaterialRequirements.Entry entry : required.entries()) {
+            RequiredItemStack requirement = entry.getRequirement();
             lines.add(new MaterialLine(
-                registryName(entry.requirement),
-                entry.requirement.getDamage(),
-                entry.requirement.getTileEntityNbt() != null,
-                entry.count,
-                countAvailable(inventory, entry.requirement)));
+                registryName(requirement),
+                requirement.getDamage(),
+                entry.isNbtMatched(),
+                entry.getCount(),
+                countAvailable(inventory, requirement)));
         }
         return lines;
     }
@@ -119,13 +120,12 @@ public final class SurvivalModeAdapter implements PlacementModeAdapter {
         };
     }
 
-    static InventoryVerdict verifyInventory(ConsumableInventory inventory, List<RequiredItemStack> required) {
-        Map<Object, Aggregate> aggregated = aggregate(required);
+    static InventoryVerdict verifyInventory(ConsumableInventory inventory, MaterialRequirements required) {
         List<String> shortages = new ArrayList<String>();
-        for (Aggregate entry : aggregated.values()) {
-            int available = countAvailable(inventory, entry.requirement);
-            if (available < entry.count) {
-                shortages.add(describe(entry.requirement, entry.count - available));
+        for (MaterialRequirements.Entry entry : required.entries()) {
+            int available = countAvailable(inventory, entry.getRequirement());
+            if (available < entry.getCount()) {
+                shortages.add(describe(entry.getRequirement(), entry.getCount() - available));
             }
         }
         if (shortages.isEmpty()) {
@@ -145,22 +145,22 @@ public final class SurvivalModeAdapter implements PlacementModeAdapter {
      * 从物品栏扣减聚合后的需求。在触碰任何槽位之前重新校验完整需求；
      * 中途失败时，已扣减的槽位先还原为调用前的快照，再传播失败。
      */
-    static void decrementInventory(ConsumableInventory inventory, List<RequiredItemStack> required) {
-        Map<Object, Aggregate> aggregated = aggregate(required);
-        for (Aggregate entry : aggregated.values()) {
-            if (countAvailable(inventory, entry.requirement) < entry.count) {
+    static void decrementInventory(ConsumableInventory inventory, MaterialRequirements required) {
+        for (MaterialRequirements.Entry entry : required.entries()) {
+            if (countAvailable(inventory, entry.getRequirement()) < entry.getCount()) {
                 throw new IllegalStateException(
-                    "Placement item requirement is no longer satisfied: " + describe(entry.requirement, entry.count));
+                    "Placement item requirement is no longer satisfied: "
+                        + describe(entry.getRequirement(), entry.getCount()));
             }
         }
 
         List<Decrement> decrements = new ArrayList<Decrement>();
         try {
-            for (Aggregate entry : aggregated.values()) {
-                int remaining = entry.count;
+            for (MaterialRequirements.Entry entry : required.entries()) {
+                int remaining = entry.getCount();
                 for (int index = 0; index < inventory.size() && remaining > 0; index++) {
                     ItemStack stack = inventory.slot(index);
-                    if (entry.requirement.matches(stack)) {
+                    if (entry.getRequirement().matches(stack)) {
                         int take = Math.min(remaining, stack.stackSize);
                         decrements.add(new Decrement(index, ItemStack.copyItemStack(stack)));
                         stack.stackSize -= take;
@@ -180,19 +180,6 @@ public final class SurvivalModeAdapter implements PlacementModeAdapter {
         }
     }
 
-    static Map<Object, Aggregate> aggregate(List<RequiredItemStack> required) {
-        Map<Object, Aggregate> aggregated = new LinkedHashMap<Object, Aggregate>();
-        for (RequiredItemStack entry : required) {
-            Aggregate group = aggregated.get(entry.identityKey());
-            if (group == null) {
-                group = new Aggregate(entry);
-                aggregated.put(entry.identityKey(), group);
-            }
-            group.count++;
-        }
-        return aggregated;
-    }
-
     private static int countAvailable(ConsumableInventory inventory, RequiredItemStack requirement) {
         int available = 0;
         for (int index = 0; index < inventory.size(); index++) {
@@ -210,16 +197,6 @@ public final class SurvivalModeAdapter implements PlacementModeAdapter {
             return missing + "x " + name + " (NBT-matched)";
         }
         return missing + "x " + name + ":" + requirement.getDamage();
-    }
-
-    private static final class Aggregate {
-
-        private final RequiredItemStack requirement;
-        private int count;
-
-        private Aggregate(RequiredItemStack requirement) {
-            this.requirement = requirement;
-        }
     }
 
     private static final class Decrement {

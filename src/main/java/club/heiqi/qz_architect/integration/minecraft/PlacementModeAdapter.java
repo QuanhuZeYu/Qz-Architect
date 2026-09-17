@@ -30,9 +30,9 @@ public interface PlacementModeAdapter {
 
     boolean canEditAt(EntityPlayerMP player, WorldServer world, int x, int y, int z);
 
-    InventoryVerdict preflightInventory(EntityPlayerMP player, List<RequiredItemStack> required);
+    InventoryVerdict preflightInventory(EntityPlayerMP player, MaterialRequirements required);
 
-    void consume(EntityPlayerMP player, List<RequiredItemStack> required);
+    void consume(EntityPlayerMP player, MaterialRequirements required);
 
     /**
      * FINALIZE 逐位置调用：该模式是否把 {@code tileEntityData} 的蓝图 TileEntity NBT
@@ -57,7 +57,7 @@ public interface PlacementModeAdapter {
      * @param required 预检聚合后的需求清单
      * @return 服务端权威的材料明细
      */
-    default List<MaterialLine> materialDetail(EntityPlayerMP player, List<RequiredItemStack> required) {
+    default List<MaterialLine> materialDetail(EntityPlayerMP player, MaterialRequirements required) {
         return Collections.emptyList();
     }
 

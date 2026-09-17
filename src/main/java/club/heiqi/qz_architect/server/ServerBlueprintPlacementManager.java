@@ -20,6 +20,7 @@ import club.heiqi.qz_architect.blueprint.transform.TransformedDimensions;
 import club.heiqi.qz_architect.integration.ServerPlacementConfig;
 import club.heiqi.qz_architect.integration.minecraft.DecodeLimits;
 import club.heiqi.qz_architect.integration.minecraft.LegacyBlockStateAdapter;
+import club.heiqi.qz_architect.integration.minecraft.MaterialRequirements;
 import club.heiqi.qz_architect.integration.minecraft.LegacyBlockStateAdapter.ResolvedState;
 import club.heiqi.qz_architect.integration.minecraft.MinecraftTileEntityDataAdapter;
 import club.heiqi.qz_architect.integration.minecraft.PlacementItemCostResolver;
@@ -359,7 +360,14 @@ public final class ServerBlueprintPlacementManager {
         private final PlacementModeAdapter modeAdapter;
         private final PlacementItemCostResolver itemCostResolver;
         private final List<OriginalBlockState> originals = new ArrayList<OriginalBlockState>();
-        private final List<RequiredItemStack> requiredItems = new ArrayList<RequiredItemStack>();
+        /**
+         * 材料需求：<b>按身份聚合</b>，条目数与物品种类同阶，与可放置格数无关。
+         *
+         * <p>原实现是"每格一个 {@code RequiredItemStack}"再在消费处聚合——巨构下那是与体积同阶的
+         * 对象数（设计稿 2.9 点名的同阶内存之一）。需求的三处消费方（物品栏预检、材料明细、扣减）
+         * 本来就只用聚合结果，因此没有理由先攒逐格对象。</p>
+         */
+        private final MaterialRequirements requiredItems = new MaterialRequirements();
 
         private Stage stage = Stage.PREFLIGHT;
         private Status failureStatus;
@@ -552,7 +560,7 @@ public final class ServerBlueprintPlacementManager {
                         RequiredItemStack requiredItem =
                             itemCostResolver.resolve(desired(slot), slot.getTileEntityData());
                         // null 表示该位置没有物品形态：免费放置，无需求且不消耗
-                        //（所有游戏模式一致）。
+                        //（所有游戏模式一致）。注意这里直接进聚合集合：逐格对象会与体积同阶
                         if (requiredItem != null) {
                             requiredItems.add(requiredItem);
                         }
