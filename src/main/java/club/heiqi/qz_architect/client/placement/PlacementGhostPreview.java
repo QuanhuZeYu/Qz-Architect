@@ -162,23 +162,30 @@ public final class PlacementGhostPreview {
     /**
      * 在时间预算内尽量推进网格编译（至少推进一个 cell）。
      *
-     * <p>与 {@link #scanUntil(WorldClient, long)} 同口径：编译（网格化 + GL 显示列表）比扫描贵得多，
-     * 因此预算更小，且它跑在渲染阶段——超支直接表现为掉帧。</p>
+     * <p>与 {@link #scanUntil(WorldClient, long)} 同为时间预算，但编译（网格化 + GL 显示列表）单次更贵、
+     * 且跑在渲染阶段——超支直接表现为掉帧，因此每次推进的数量天然更少。稳态（模型编完、冲突队列空）下
+     * 立即返回，不白烧预算。</p>
      *
      * @param deadlineNanos {@link System#nanoTime()} 语义的截止时刻
      */
     public void compileUntil(long deadlineNanos) {
-        do {
-            compileNextCell();
-        } while (System.nanoTime() < deadlineNanos);
+        boolean advanced = compileNextCell();
+        while (advanced && System.nanoTime() < deadlineNanos) {
+            advanced = compileNextCell();
+        }
     }
 
-    public void compileNextCell() {
+    /**
+     * 推进一个 cell 的网格编译。
+     *
+     * @return 是否真的推进了一次（{@code false} = 模型已全部编译且冲突队列为空，本轮无事可做）
+     */
+    public boolean compileNextCell() {
         syncOrigin();
         syncScope();
         if (conflictTurn && compileQueuedConflict()) {
             conflictTurn = false;
-            return;
+            return true;
         }
         while (nextModelCell < occupied.length && ranges.range(nextModelCell) == null) {
             nextModelCell++;
@@ -193,9 +200,9 @@ public final class PlacementGhostPreview {
             unsupportedCounts[cell] = result.getUnsupportedCount();
             totalUnsupported += unsupportedCounts[cell];
             conflictTurn = true;
-            return;
+            return true;
         }
-        compileQueuedConflict();
+        return compileQueuedConflict();
     }
 
     public void render(double renderX, double renderY, double renderZ, int atlasTexture) {
@@ -290,10 +297,17 @@ public final class PlacementGhostPreview {
         nextScanCell = 0;
         conflictQueue.clear();
         reportedScanFailures.clear();
+        // 作用域变化让全部模型失效（invalidateModels），域内 cell 会按新范围重编并重新累计「不可表达」，
+        // 所以**按 cell 维护的全部状态**都要在这里清零：漏掉任何一项，读数就会把域外 cell 的历史贡献
+        // 一直算进去（例如收窄到单层后「无法表达 N 格」仍显示整份蓝图的累计值）。
+        // 不能只放进 initializeUnknown()——它也被 syncOrigin() 调用，而原点变化不使模型失效、
+        // 内容仍有效，在那里归零会让读数在重扫完成前假性归零。
+        totalUnsupported = 0;
         for (int cell = 0; cell < occupied.length; cell++) {
             if (!ranges.isInScope(cell)) {
                 backend.clearCell(cell);
             }
+            unsupportedCounts[cell] = 0;
             conflictDirty[cell] = false;
             conflictQueued[cell] = false;
         }

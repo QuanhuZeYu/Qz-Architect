@@ -6,11 +6,15 @@ import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
+import java.util.HashSet;
+import java.util.Set;
+
 import org.junit.Test;
 
 import club.heiqi.qz_architect.blueprint.model.BlueprintHeader;
 import club.heiqi.qz_architect.blueprint.model.CellRange;
 import club.heiqi.qz_architect.blueprint.model.ContentId;
+import club.heiqi.qz_architect.blueprint.model.CubicCell;
 
 /**
  * 作用域 → cell 网格的映射。
@@ -123,6 +127,78 @@ public class ScopedCellRangesTest {
         BlueprintHeader header = header(16, 16, 16);
         assertThrows(IllegalArgumentException.class, () -> ScopedCellRanges.of(
             PlacementScope.of(PlacementScope.AXIS_Y, 0, 0, 32, 16, 16), header));
+    }
+
+    /**
+     * 「客户端域 == 作用域」这条不变量本身。
+     *
+     * <p>逐 cell 的字面期望只能钉住算得出来的那几个用例；这里改成性质断言：把各 cell 的局部范围映射回
+     * 蓝图局部坐标后，必须<b>无重叠、无空洞</b>，且恰好等于按作用域定义直接枚举的格集合——服务端
+     * {@code ScopedPlacementCursor} 遍历的正是后者，因此这条断言就是「预览读数与服务端事务边界同域」的
+     * 直接证据。</p>
+     */
+    @Test
+    public void cellRangesCoverExactlyTheScopeWithoutOverlapOrGaps() {
+        assertScopeCoverage(17, 33, 17, PlacementScope.AXIS_X, 0, 16);
+        assertScopeCoverage(17, 33, 17, PlacementScope.AXIS_X, 16, 16);
+        assertScopeCoverage(17, 33, 17, PlacementScope.AXIS_Y, 0, 32);
+        assertScopeCoverage(17, 33, 17, PlacementScope.AXIS_Z, 16, 16);
+        assertScopeCoverage(48, 4, 4, PlacementScope.AXIS_X, 5, 40);
+        assertScopeCoverage(4, 4, 33, PlacementScope.AXIS_Z, 30, 32);
+    }
+
+    private static void assertScopeCoverage(
+        long sizeX, long sizeY, long sizeZ, int axis, int start, int end) {
+        BlueprintHeader header = header(sizeX, sizeY, sizeZ);
+        ScopedCellRanges ranges = ScopedCellRanges.of(
+            PlacementScope.of(axis, start, end, sizeX, sizeY, sizeZ), header);
+
+        Set<Long> covered = new HashSet<Long>();
+        for (long cell = 0L; cell < header.getCellCount(); cell++) {
+            CellRange range = ranges.range(cell);
+            if (range == null) {
+                continue;
+            }
+            long cellStartX = header.getCellX(cell) * CubicCell.EDGE;
+            long cellStartY = header.getCellY(cell) * CubicCell.EDGE;
+            long cellStartZ = header.getCellZ(cell) * CubicCell.EDGE;
+            for (int y = range.minY(); y < range.maxY(); y++) {
+                for (int z = range.minZ(); z < range.maxZ(); z++) {
+                    for (int x = range.minX(); x < range.maxX(); x++) {
+                        long localX = cellStartX + x;
+                        long localY = cellStartY + y;
+                        long localZ = cellStartZ + z;
+                        assertTrue("cell 范围重叠于 " + localX + "," + localY + "," + localZ,
+                            covered.add(Long.valueOf(index(localX, localY, localZ, sizeX, sizeZ))));
+                    }
+                }
+            }
+        }
+
+        Set<Long> expected = new HashSet<Long>();
+        for (long y = 0L; y < sizeY; y++) {
+            for (long z = 0L; z < sizeZ; z++) {
+                for (long x = 0L; x < sizeX; x++) {
+                    if (axis == PlacementScope.AXIS_X && (x < start || x > end)) {
+                        continue;
+                    }
+                    if (axis == PlacementScope.AXIS_Y && (y < start || y > end)) {
+                        continue;
+                    }
+                    if (axis == PlacementScope.AXIS_Z && (z < start || z > end)) {
+                        continue;
+                    }
+                    expected.add(Long.valueOf(index(x, y, z, sizeX, sizeZ)));
+                }
+            }
+        }
+        assertEquals("作用域 " + axis + " " + start + ".." + end + " 于 " + sizeX + "x" + sizeY + "x" + sizeZ,
+            expected, covered);
+    }
+
+    /** 蓝图局部坐标 → 线性索引（X 内层、Z 中层、Y 外层）。 */
+    private static long index(long x, long y, long z, long sizeX, long sizeZ) {
+        return (y * sizeZ + z) * sizeX + x;
     }
 
     private static BlueprintHeader header(long sizeX, long sizeY, long sizeZ) {
