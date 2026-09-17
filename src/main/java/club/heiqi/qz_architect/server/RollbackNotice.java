@@ -90,7 +90,10 @@ public final class RollbackNotice {
         return maxZ;
     }
 
-    /** @return 尝试还原的格数（不是「已确认还原」的格数；完整性看 {@link #isIncomplete()}） */
+    /**
+     * @return 尝试还原的格数 = 作业在 SNAPSHOT 阶段统计的「需要改变的格数」（不是快照覆盖的作用域体积，
+     *         也不是「已确认还原」的格数；完整性看 {@link #isIncomplete()}）
+     */
     public long getRestoredBlocks() {
         return restoredBlocks;
     }

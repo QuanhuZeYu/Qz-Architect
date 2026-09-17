@@ -31,7 +31,6 @@ import club.heiqi.uilib.ui.scene.control.SceneTooltip;
 import club.heiqi.uilib.ui.scene.host.AbstractSceneHostWidget;
 import club.heiqi.uilib.ui.scene.host.lwjgl.LwjglInputSource;
 import club.heiqi.uilib.ui.scene.host.lwjgl.LwjglStateReader;
-import club.heiqi.uilib.ui.scene.input.SceneEventType;
 import club.heiqi.uilib.ui.scene.layout.CrossAxisAlign;
 import club.heiqi.uilib.ui.scene.layout.LayoutBox;
 import club.heiqi.uilib.ui.scene.layout.LogicalBox;
@@ -215,10 +214,11 @@ public final class BlueprintBrowserScreen extends McScreenBridge {
         /**
          * 选择列宽（像素）。
          *
-         * <p>勾选框本体 16px，这里给 20px：表头与数据行用同一个值，列宽才不会各算各的（既有
-         * 「表头比数据行宽 16px」的坑就是两处基准不同造成的）。</p>
+         * <p>取 {@code SceneCheckbox} 根节点的实占宽：方块 16px + 与空 label 之间的 {@code GAP_MD} 8px
+         * = 24px。此前按「本体 16px + 余量」给 20px，比实占宽少 4px（溢出到列间距里，看着不齐）。
+         * 表头与数据行共用本值，列基准才不会各算各的。</p>
          */
-        private static final int SELECTION_COLUMN_WIDTH = 20;
+        private static final int SELECTION_COLUMN_WIDTH = 24;
 
         private static final DateTimeFormatter TIMESTAMP =
             DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm").withZone(ZoneId.systemDefault());
@@ -638,11 +638,17 @@ public final class BlueprintBrowserScreen extends McScreenBridge {
             ReadableSignal<Boolean> checked = Computed.create(
                 Boolean.valueOf(selection.get().contains(entry.getPath())),
                 () -> Boolean.valueOf(selection.get().contains(entry.getPath())));
-            BlueprintUi.mount(runtime, cell, SceneCheckbox.create(runtime, new SceneCheckbox.Props(
-                checked,
-                Signal.create(""),
-                BlueprintUi.ALWAYS_ENABLED,
-                value -> setSelected(entry, value.booleanValue()))));
+            MountHandle checkbox = BlueprintUi.mount(
+                runtime,
+                cell,
+                SceneCheckbox.create(runtime, new SceneCheckbox.Props(
+                    checked,
+                    Signal.create(""),
+                    BlueprintUi.ALWAYS_ENABLED,
+                    value -> setSelected(entry, value.booleanValue()))));
+            // 勾选框同样必须止冒泡：否则点一下既勾上、又触发行选中 → 下一帧被消费成「进放置界面」，
+            // 批量选择根本用不起来（与 7ac79be 的行内按钮同款缺陷）。
+            BlueprintUi.stopRowClickBubble(runtime, checkbox.getRoot());
             return cell;
         }
 
@@ -753,10 +759,8 @@ public final class BlueprintBrowserScreen extends McScreenBridge {
                     .fontSizePx(VALUE_FONT_SIZE)
                     .build()));
             SceneNode node = handle.getRoot();
-            // 按钮的 CLICK 必须止于按钮：CLICK 在按钮根执行后沿祖先链冒泡到行根，而行根承担「选中该行」，
-            // 同帧写入的选中信号会在下一帧被 drawScreen 消费 → 点「重命名/删除」的同时误入放置流程
-            // （删除：确认框弹出后紧接着进放置界面）。库内同款做法见 SceneSimpleList 的行删除按钮。
-            runtime.on(node, SceneEventType.CLICK, (event, ctx) -> ctx.stopPropagation());
+            // 按钮的 CLICK 必须止于按钮：否则点「重命名/删除」的同时会选中该行、下一帧被消费成「进放置界面」。
+            BlueprintUi.stopRowClickBubble(runtime, node);
             node.setFlexGrow(growWeight);
             node.setPreferredHeight(ACTION_BUTTON_HEIGHT);
         }
@@ -933,8 +937,33 @@ public final class BlueprintBrowserScreen extends McScreenBridge {
         // ---------------------------------------------------------------- 增量刷新与出参
 
         void updateEntries(List<BlueprintFileLoader.Entry> entries) {
-            entriesSignal.set(immutableCopy(entries));
+            List<BlueprintFileLoader.Entry> fresh = immutableCopy(entries);
+            entriesSignal.set(fresh);
+            convergeSelection(fresh);
             runtime.flush();
+        }
+
+        /**
+         * 把选中集合收敛到当前列表里仍然存在的路径。
+         *
+         * <p>只求交、不做别的：跨页与跨搜索的选中刻意保留（那是用户主动勾的），被移出列表的条目才丢。
+         * 否则会出现「幽灵选中」——副标题报「已选 3」、屏幕上却一行都没勾、点删除还没反应。</p>
+         */
+        private void convergeSelection(List<BlueprintFileLoader.Entry> entries) {
+            List<Path> paths = selection.get();
+            if (paths.isEmpty()) {
+                return;
+            }
+            List<Path> existing = pathsOf(entries);
+            List<Path> next = new ArrayList<Path>(paths.size());
+            for (Path path : paths) {
+                if (existing.contains(path)) {
+                    next.add(path);
+                }
+            }
+            if (next.size() != paths.size()) {
+                selection.set(Collections.unmodifiableList(next));
+            }
         }
 
         /**

@@ -22,9 +22,14 @@ import net.minecraft.nbt.NBTTagList;
 /**
  * 停服回滚留痕的世界存档级存储。
  *
- * <p><b>为什么是独立文件而不是 {@code WorldSavedData}</b>：停服回滚发生在 {@code FMLServerStoppingEvent}
- * 里，此时世界数据多半已经保存过一轮，挂到 {@code MapStorage} 上的改动不保证再落盘；写进世界目录下的
- * 独立 NBT 文件则与存档保存时机无关，写完即生效。</p>
+ * <p><b>为什么是独立文件而不是 {@code WorldSavedData}</b>：独立文件在写入当刻即落盘，不依赖随后是否
+ * 真的走到世界保存（{@code MinecraftServer.stopServer} 里的 {@code saveAllWorlds} 可能因异常、
+ * {@code deleteWorldAndStopServer} 等路径被跳过），也不依赖 {@code MapStorage} 的装载、脏标记与存档
+ * 格式。代价是多一份自有文件——这是本仓可接受的取舍。</p>
+ *
+ * <p>已核实的顺序（mc 1.7.10 {@code MinecraftServer}）：{@code handleServerStopping()}（run() 的
+ * try 段末尾）<b>早于</b> {@code stopServer()}（finally）里的 {@code saveAllWorlds()}。也就是说停机
+ * 回滚发生在世界保存<b>之前</b>，回滚结果会被随后那次保存写盘——留痕里说「已回滚」与磁盘结果一致。</p>
  *
  * <p>路径：{@code <worldDirectory>/qz_architect/rollback-notices.nbt}。目录取自作业所在世界的
  * {@code ISaveHandler#getWorldDirectory()}：1.7.10 里所有维度共用同一个 saveHandler，因此作业发生在
@@ -55,7 +60,11 @@ public final class RollbackNoticeStore {
     /** @return 当前留痕（不可变）；无文件或读取失败时为空列表 */
     public static List<RollbackNotice> read(File worldDirectory) {
         Path file = fileOf(worldDirectory);
-        if (file == null || !Files.isRegularFile(file)) {
+        if (file == null) {
+            QzArchitect.LOG.warn("Blueprint rollback notices have no world directory to read from");
+            return Collections.emptyList();
+        }
+        if (!Files.isRegularFile(file)) {
             return Collections.emptyList();
         }
         try {
@@ -134,6 +143,7 @@ public final class RollbackNoticeStore {
     public static boolean write(File worldDirectory, List<RollbackNotice> notices) {
         Path file = fileOf(worldDirectory);
         if (file == null) {
+            QzArchitect.LOG.warn("Blueprint rollback notices have no world directory to write to");
             return false;
         }
         try {

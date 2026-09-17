@@ -999,7 +999,9 @@ public final class ServerBlueprintPlacementManager {
                 bounds.maxX(),
                 bounds.maxY(),
                 bounds.maxZ(),
-                originals.size(),
+                // 取 SNAPSHOT 阶段统计的「需要改变的格数」，而不是 originals.size()（= 作用域体积）：
+                // 快照对每个位置都记录，体积远大于真正动过的方块数，读起来像「还原了 N 格」。
+                changedBlocks,
                 failed,
                 System.currentTimeMillis());
         }

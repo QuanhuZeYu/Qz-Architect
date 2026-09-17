@@ -8,6 +8,7 @@ import club.heiqi.uilib.ui.reactive.Effect;
 import club.heiqi.uilib.ui.reactive.ReadableSignal;
 import club.heiqi.uilib.ui.reactive.Signal;
 import club.heiqi.uilib.ui.scene.control.SceneTooltip;
+import club.heiqi.uilib.ui.scene.input.SceneEventType;
 import club.heiqi.uilib.ui.scene.input.SceneInteractionState;
 import club.heiqi.uilib.ui.scene.layout.LayoutBox;
 import club.heiqi.uilib.ui.scene.node.SceneNode;
@@ -80,6 +81,21 @@ final class BlueprintUi {
         interaction.pressed();
         interaction.focused();
         return interaction;
+    }
+
+    /**
+     * 行内次级交互单元：挂载后截断 CLICK 冒泡。
+     *
+     * <p>CLICK 由 Router 合成后沿祖先链冒泡，而承载「选中该行」的容器根（{@code SceneButtonPrimitive}）
+     * 就在链上——行内控件不止冒泡的话，一次点击既触发自身动作、又选中整行，下游会在下一帧把「选中」
+     * 消费成「进入放置界面」。库的 {@code SceneButton.Props#stopClickPropagation} 只覆盖按钮族，
+     * 复选框等控件仍须显式注册，故把这条约定收敛在这里。本仓已在行内重命名/删除按钮（7ac79be）与
+     * 行首批量勾选框上各踩一次，第三个行内控件不该再踩第三次。</p>
+     *
+     * @param node 行内交互单元的根节点（按钮根 / 复选框根 …）
+     */
+    static void stopRowClickBubble(SceneRuntime rt, SceneNode node) {
+        rt.on(node, SceneEventType.CLICK, (event, context) -> context.stopPropagation());
     }
 
     /** 在构建作用域内挂载控件工厂产出的节点。 */
