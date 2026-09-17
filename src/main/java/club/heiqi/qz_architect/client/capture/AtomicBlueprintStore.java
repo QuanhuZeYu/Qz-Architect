@@ -85,6 +85,8 @@ public final class AtomicBlueprintStore {
                 output.flush();
                 fileOutput.getFD().sync();
             }
+            // 紧贴原子替换再复核一次：这是守卫到落盘之间最后一段窗口。
+            revalidateParent(target);
             moveReplacing(temporary, target);
             moved = true;
             return target;
@@ -309,6 +311,8 @@ public final class AtomicBlueprintStore {
                 output.flush();
                 fileOutput.getFD().sync();
             }
+            // 紧贴原子替换再复核一次：这是守卫到落盘之间最后一段窗口。
+            revalidateParent(target);
             moveReplacing(temporary, target);
             moved = true;
             return target;
@@ -328,12 +332,17 @@ public final class AtomicBlueprintStore {
      *
      * <p>守卫是检查—使用式的：{@code requireInside} 通过之后还要读全量字节、解码，窗口内分组目录若被
      * 并发替换成指向根外的 junction / 符号链接，写入就会落到档案目录之外。Windows 没有
-     * {@code SecureDirectoryStream}，该竞态无法真正消除；这里用同一套规则再查一次，把窗口压到一次
-     * 系统调用级。</p>
+     * {@code SecureDirectoryStream}，该竞态无法真正消除；这里用同一套规则在<b>两处</b>复核——建临时
+     * 文件/占位文件之前一次（避免在根外留下中间产物），紧贴原子替换之前再一次（把最后一段窗口压到
+     * 「复核 → replace」之间）。</p>
      *
-     * <p><b>残余风险与为何不再加码</b>：窗口不为零，且只有在「另一个进程在同一时刻改写档案目录结构」
-     * 时才谈得上——那种情况下该进程本就能以同一身份读写用户的任何文件，不在本仓的防护目标内。写完后
-     * 再复验落盘物、不在根内就删掉，只会把一次失败换成一次「静默删除用户刚生成的产物」，故不做。</p>
+     * <p><b>残余风险与为何不再加码</b>：最后那段窗口仍不为零（replace 本身不受保护），且只有在「另一个
+     * 进程在同一时刻改写档案目录结构」时才谈得上——那种情况下该进程本就能以同一身份读写用户的任何
+     * 文件，不在本仓的防护目标内。写完后复验落盘物、不在根内就删掉，只会把一次失败换成一次「静默删除
+     * 用户刚生成的产物」，故不做。</p>
+     *
+     * <p>根目录直属的写入直接返回：那种情况下父目录就是根，「分组是不是真实目录」这一问不成立
+     * （{@code BlueprintPaths#requireAllowedParent} 同样会跳过），复核只会白跑。</p>
      */
     private void revalidateParent(Path target) {
         if (directory.equals(target.toAbsolutePath().normalize().getParent())) {

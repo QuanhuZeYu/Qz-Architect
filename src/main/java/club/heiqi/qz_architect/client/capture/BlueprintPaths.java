@@ -27,8 +27,9 @@ import java.util.Objects;
  * 那里出现重解析点才会把一次操作悄悄重定向到根之外。</p>
  *
  * <p><b>已知边界</b>：本类做的是检查—使用式守卫（Windows 无 {@code SecureDirectoryStream}），无法
- * 防御「校验通过之后、写落地之前」由<b>并发</b>动作把分组换成 junction 的竞态；写路径在落地前会再
- * 复核一次父目录，把窗口压到一次系统调用级，残余风险与理由见 {@code AtomicBlueprintStore}。</p>
+ * 防御「校验通过之后、写落地之前」由<b>并发</b>动作把分组换成 junction 的竞态；写路径在建立临时文件/
+ * 占位文件之前与<b>紧贴原子替换之前</b>各复核一次父目录，把窗口压到「最后一次复核到 replace 之间」，
+ * 但残余窗口不为零，理由见 {@code AtomicBlueprintStore#revalidateParent}。</p>
  *
  * <p><b>一律拒绝</b>：根目录之外的路径、不是真实一层子目录的分组父目录、符号链接目标、非普通文件
  * 目标。{@code ..} 由 {@code normalize()} 先消解再判定，所以 {@code dir/group/../a.qzbp} 等价于
@@ -119,6 +120,10 @@ public final class BlueprintPaths {
      * <p>读取侧用它决定下探哪些目录，写入侧用它决定放行哪些路径：两侧同源，才不会出现「列得出来却
      * 操作不了」或反过来的缝。</p>
      *
+     * <p>判定只认<b>规范拼法</b>：8.3 短名（{@code VERYLO~1}）与尾随点（{@code castle.}）这类 OS 层
+     * 别名会被拒（fail-closed，偏严不偏松）。分组名只来自目录列举，产生不出这些拼法；将来若加「用户
+     * 输入分组名 / 持久化路径」的入口，需要在这里换成真实路径比对而非词法名字。</p>
+     *
      * @param directory 蓝图根目录
      * @param group     候选分组目录
      * @return 是否可以作为一个分组使用；根不可达、分组不存在或指向别处一律为 {@code false}
@@ -126,7 +131,9 @@ public final class BlueprintPaths {
     public static boolean isRealGroup(Path directory, Path group) {
         Objects.requireNonNull(directory, "directory");
         Objects.requireNonNull(group, "group");
-        if (Files.isSymbolicLink(group)) {
+        // 先要「确实是目录」：只比真实路径的话，根目录下一个普通文件
+        // （{@code root/plain.txt}）的真实路径同样等于「根的真实路径 + 名字」，会被当成合法分组父目录。
+        if (Files.isSymbolicLink(group) || !Files.isDirectory(group, LinkOption.NOFOLLOW_LINKS)) {
             return false;
         }
         Path name = group.getFileName();

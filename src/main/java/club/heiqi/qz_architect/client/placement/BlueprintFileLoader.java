@@ -66,10 +66,13 @@ public final class BlueprintFileLoader {
         List<String> skippedGroups = new ArrayList<String>();
         try (DirectoryStream<Path> groups = Files.newDirectoryStream(directory)) {
             for (Path group : groups) {
-                // 跟随链接判断「看起来是不是一个分组」：符号链接与 junction 都算，于是它们能进
-                // skippedGroups 而不是像普通文件那样被默默忽略——把分组用 junction 放到别的盘的玩家
-                // 必须看到「这些文件为什么不在列表里」，而不是发现蓝图凭空少了。
-                if (!Files.isDirectory(group)) {
+                // 「看起来是不是一个分组」三种判据任一成立即算：真实目录（NOFOLLOW 为真）、跟随
+                // 链接后是目录、以及本身就是链接。这样符号链接、junction 与<b>悬空</b>的重解析点都会
+                // 进 skippedGroups，而不是像普通文件那样被默默忽略——把分组用 junction 放到别的盘、
+                // 而盘没挂载的玩家，必须看到「这些文件为什么不在列表里」，而不是发现蓝图凭空少了。
+                if (!Files.isDirectory(group, LinkOption.NOFOLLOW_LINKS)
+                    && !Files.isDirectory(group)
+                    && !Files.isSymbolicLink(group)) {
                     continue;
                 }
                 if (!BlueprintPaths.isRealGroup(directory, group)) {
@@ -80,6 +83,10 @@ public final class BlueprintFileLoader {
             }
         }
         Collections.sort(entries, ENTRY_ORDER);
+        // 两类名单排序后再交出：枚举顺序 JDK 未定义，而界面只列前几个名字——不排序的话，同一状态
+        // 两次刷新可能报出不同的名字。
+        Collections.sort(unreadableGroups);
+        Collections.sort(skippedGroups);
         return new Listing(entries, unreadableGroups, skippedGroups);
     }
 
@@ -239,7 +246,7 @@ public final class BlueprintFileLoader {
         }
 
         /**
-         * @return 读失败而被跳过的分组名（按发现顺序）；失败可发生在打开目录流时，也可发生在迭代途中，
+         * @return 读失败而被跳过的分组名（按名字排序）；失败可发生在打开目录流时，也可发生在迭代途中，
          *         后者意味着该分组<b>可能</b>已有部分条目进了列表——文案必须留这个余地，不能断言
          *         「其中的蓝图未列出」。
          */
@@ -248,8 +255,9 @@ public final class BlueprintFileLoader {
         }
 
         /**
-         * @return 看起来是分组、但不是根目录下真实一层子目录而跳过的名字（符号链接 / junction 等）。
-         *         它们不是「读失败」，而是「内容在别处」——同样必须让玩家看见，否则就是文件凭空消失。
+         * @return 看起来是分组、但不是根目录下真实一层子目录而跳过的名字（符号链接 / junction，含目标
+         *         已被删或盘未挂载的悬空链接；按名字排序）。它们不是「读失败」，而是「内容在别处」——
+         *         同样必须让玩家看见，否则就是文件凭空消失。
          */
         public List<String> getSkippedGroups() {
             return skippedGroups;

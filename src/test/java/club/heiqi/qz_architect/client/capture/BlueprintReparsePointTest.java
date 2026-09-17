@@ -36,6 +36,18 @@ public class BlueprintReparsePointTest {
     public final TemporaryFolder temporaryFolder = new TemporaryFolder();
 
     @Test
+    public void plainFilesAreNotRealGroups() throws Exception {
+        Path root = root("plain-file-root");
+        Path file = write(root.resolve("plain.txt"));
+
+        // 只比真实路径的话，普通文件的真实路径同样等于「根的真实路径 + 名字」，会被当成合法分组父目录。
+        assertFalse(BlueprintPaths.isRealGroup(root, file));
+        assertThrows(
+            IllegalArgumentException.class,
+            () -> BlueprintPaths.requireAllowedParent(root, file.resolve("new.qzbp"), "target"));
+    }
+
+    @Test
     public void junctionIsNotARealGroupAndItsFilesAreRejected() throws Exception {
         Path root = root("guard-root");
         Path outside = temporaryFolder.newFolder("guard-outside").toPath().toAbsolutePath().normalize();
@@ -86,6 +98,29 @@ public class BlueprintReparsePointTest {
             for (BlueprintFileLoader.Entry entry : entries) {
                 assertFalse(entry.getPath().startsWith(junction));
             }
+        } finally {
+            Files.deleteIfExists(junction);
+        }
+    }
+
+    @Test
+    public void danglingReparsePointGroupsAreReportedInsteadOfVanishing() throws Exception {
+        Path game = temporaryFolder.newFolder("dangling-game").toPath();
+        Path root = game.resolve("qz_architect").resolve("blueprints");
+        Files.createDirectories(root);
+        Path target = Files.createDirectory(root.resolve("backing"));
+        Path junction = root.resolve("link");
+        Assume.assumeTrue("本环境无法创建目录 junction", createJunction(junction, target));
+        try {
+            // 目标被删（等价于「盘没挂载」）：链接悬空，跟随判定看不到目录，但它正是最需要解释的
+            // 一类——玩家的蓝图会直接从列表里消失。
+            Files.delete(target);
+            BlueprintFileLoader.Listing listing = new BlueprintFileLoader(game).list();
+
+            assertTrue(listing.getEntries().isEmpty());
+            assertEquals(java.util.Arrays.asList("link"), listing.getSkippedGroups());
+            assertTrue(listing.getUnreadableGroups().isEmpty());
+            assertFalse(listing.isComplete());
         } finally {
             Files.deleteIfExists(junction);
         }
