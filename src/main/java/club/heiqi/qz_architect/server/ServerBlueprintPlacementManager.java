@@ -238,6 +238,8 @@ public final class ServerBlueprintPlacementManager {
         }
         activeJob.step();
         if (activeJob.isDone()) {
+            // 作业终结即释放溢出件：它不是持久账本，留着只会积累垃圾文件
+            activeJob.closeLedger();
             activeJob = null;
         }
     }
@@ -255,8 +257,17 @@ public final class ServerBlueprintPlacementManager {
             return;
         }
         File worldDirectory = job.worldDirectory();
-        RollbackNotice notice = job.rollbackImmediatelyForServerStop();
-        activeJob = null;
+        RollbackNotice notice = null;
+        try {
+            notice = job.rollbackImmediatelyForServerStop();
+        } catch (IOException failure) {
+            // 停机路径不能抛：抛出会让"停服"本身失败。回滚依据读不回来是**不完整回滚**，
+            // 必须如实进日志，并且仍要留下"发生过回滚"的痕（notice 为 null 时下面补一条）
+            QzArchitect.LOG.error("Server-stop rollback could not read its ledger", failure);
+        } finally {
+            job.closeLedger();
+            activeJob = null;
+        }
         if (notice != null) {
             RollbackNoticeStore.append(worldDirectory, notice);
         }
@@ -359,7 +370,17 @@ public final class ServerBlueprintPlacementManager {
         private final MinecraftTileEntityDataAdapter tileEntityAdapter;
         private final PlacementModeAdapter modeAdapter;
         private final PlacementItemCostResolver itemCostResolver;
-        private final List<OriginalBlockState> originals = new ArrayList<OriginalBlockState>();
+        /**
+         * 回滚依据：<b>有界存储</b>（整页溢出到临时文件），内存与作用域体积解耦。
+         *
+         * <p>它必须为整个作用域保留（回滚的唯一数据来源），因此不能像解码产物那样"用过即丢"；
+         * 唯一可行的做法是分页 + 溢出（见 {@link RollbackLedger}）。本作业对该账本的每一次使用都是
+         * <b>整段顺序遍历</b>，与有界存储的访问模式一致。</p>
+         *
+         * <p>构造期创建：世界目录取不到或临时件建不出来时，作业压根不该开始（回滚依据缺失 =
+         * 失败事务无法还原），因此这一失败必须挡在受理点。</p>
+         */
+        private final RollbackLedger originals;
         /**
          * 材料需求：<b>按身份聚合</b>，条目数与物品种类同阶，与可放置格数无关。
          *
@@ -393,7 +414,7 @@ public final class ServerBlueprintPlacementManager {
             LegacyBlockStateAdapter stateAdapter,
             MinecraftTileEntityDataAdapter tileEntityAdapter,
             PlacementModeAdapter modeAdapter,
-            PlacementItemCostResolver itemCostResolver) {
+            PlacementItemCostResolver itemCostResolver) throws IOException {
             this.player = player;
             this.request = request;
             this.world = world;
@@ -403,6 +424,17 @@ public final class ServerBlueprintPlacementManager {
             this.tileEntityAdapter = tileEntityAdapter;
             this.modeAdapter = modeAdapter;
             this.itemCostResolver = itemCostResolver;
+            // 回滚依据的溢出件在作业建立时就创建：拿不到世界目录或建不出临时件时**不该开始作业**
+            // （回滚依据缺失 = 失败事务无法还原），这一失败挡在受理点，由 submit 的兜底映射成状态码
+            this.originals = new RollbackLedger(world.getSaveHandler().getWorldDirectory().toPath());
+        }
+
+        private void closeLedger() {
+            try {
+                originals.close();
+            } catch (IOException failure) {
+                QzArchitect.LOG.warn("Could not release the blueprint rollback ledger", failure);
+            }
         }
 
         private void step() {
@@ -436,12 +468,16 @@ public final class ServerBlueprintPlacementManager {
                 publishProgress();
             } catch (StackOverflowError failure) {
                 fail(Status.MALFORMED_BLUEPRINT, failure);
+            } catch (IOException failure) {
+                // 回滚依据的读写在快照与回滚链上都会发生；两者失败都必须变成可解释的终态，
+                // 而不是让异常逃出 tick 循环（那会让作业卡在中间阶段、无人清理临时件）
+                fail(Status.PLACEMENT_FAILED, failure);
             } catch (RuntimeException | LinkageError failure) {
                 fail(rejectionStatus(failure), failure);
             }
         }
 
-        private void advanceStage() {
+        private void advanceStage() throws IOException {
             switch (stage) {
                 case PREFLIGHT:
                     preflight(PREFLIGHT_PER_TICK);
@@ -620,7 +656,7 @@ public final class ServerBlueprintPlacementManager {
                 entries));
         }
 
-        private void snapshot(int budget) {
+        private void snapshot(int budget) throws IOException {
             long limit = Math.min(cursor.getVolume(), positionIndex + budget);
             while (positionIndex < limit) {
                 int x = worldX(positionIndex);
@@ -630,7 +666,7 @@ public final class ServerBlueprintPlacementManager {
                     failAt(Status.CHUNK_UNLOADED, null, x, y, z);
                     return;
                 }
-                originals.add(OriginalBlockState.capture(world, x, y, z));
+                originals.capture(world, x, y, z);
                 Slot slot = slot(positionIndex);
                 if (slot.isSupported() && !matchesDesired(slot, x, y, z, true)) {
                     changedBlocks++;
@@ -736,7 +772,7 @@ public final class ServerBlueprintPlacementManager {
             }
         }
 
-        private void verify(int budget) {
+        private void verify(int budget) throws IOException {
             long limit = Math.min(cursor.getVolume(), positionIndex + budget);
             while (positionIndex < limit) {
                 int x = worldX(positionIndex);
@@ -758,10 +794,10 @@ public final class ServerBlueprintPlacementManager {
             }
         }
 
-        private void rollback(int budget) {
+        private void rollback(int budget) throws IOException {
             int processed = 0;
             while (originalIndex >= 0 && processed < budget) {
-                OriginalBlockState original = originals.get(originalIndex--);
+                RollbackLedger.Record original = originals.get(originalIndex--);
                 try {
                     if (!original.restoreBlock(world)) {
                         rollbackFailed = true;
@@ -773,15 +809,15 @@ public final class ServerBlueprintPlacementManager {
                 processed++;
             }
             if (originalIndex < 0) {
-                originalIndex = originals.size() - 1;
+                originalIndex = Math.toIntExact(originals.size()) - 1;
                 stage = Stage.ROLLBACK_FINALIZE;
             }
         }
 
-        private void finalizeRollback(int budget) {
+        private void finalizeRollback(int budget) throws IOException {
             int processed = 0;
             while (originalIndex >= 0 && processed < budget) {
-                OriginalBlockState original = originals.get(originalIndex--);
+                RollbackLedger.Record original = originals.get(originalIndex--);
                 try {
                     if (!original.restoreData(world)) {
                         rollbackFailed = true;
@@ -798,10 +834,10 @@ public final class ServerBlueprintPlacementManager {
             }
         }
 
-        private void verifyRollback(int budget) {
-            int limit = Math.min(originals.size(), originalIndex + budget);
+        private void verifyRollback(int budget) throws IOException {
+            int limit = (int) Math.min(originals.size(), (long) originalIndex + budget);
             while (originalIndex < limit) {
-                OriginalBlockState original = originals.get(originalIndex++);
+                RollbackLedger.Record original = originals.get(originalIndex++);
                 try {
                     if (!original.matchesStable(world)) {
                         rollbackFailed = true;
@@ -818,13 +854,13 @@ public final class ServerBlueprintPlacementManager {
             }
         }
 
-        private void notifyChanges(int budget, boolean committed) {
-            int limit = Math.min(originals.size(), originalIndex + budget);
+        private void notifyChanges(int budget, boolean committed) throws IOException {
+            int limit = (int) Math.min(originals.size(), (long) originalIndex + budget);
             while (originalIndex < limit) {
-                OriginalBlockState original = originals.get(originalIndex++);
+                RollbackLedger.Record original = originals.get(originalIndex++);
                 try {
-                    if (world.getChunkProvider().chunkExists(original.x >> 4, original.z >> 4)) {
-                        world.markBlockForUpdate(original.x, original.y, original.z);
+                    if (world.getChunkProvider().chunkExists(original.getX() >> 4, original.getZ() >> 4)) {
+                        world.markBlockForUpdate(original.getX(), original.getY(), original.getZ());
                     } else if (!committed) {
                         rollbackFailed = true;
                     }
@@ -886,7 +922,7 @@ public final class ServerBlueprintPlacementManager {
                 complete(status);
                 return;
             }
-            originalIndex = originals.size() - 1;
+            originalIndex = Math.toIntExact(originals.size()) - 1;
             stage = Stage.ROLLBACK;
         }
 
@@ -949,14 +985,14 @@ public final class ServerBlueprintPlacementManager {
          *
          * @return 需要留给玩家的回滚留痕；未写入过方块（无需回滚）时返回 {@code null}
          */
-        private RollbackNotice rollbackImmediatelyForServerStop() {
+        private RollbackNotice rollbackImmediatelyForServerStop() throws IOException {
             if (!writesStarted) {
                 stage = Stage.DONE;
                 return null;
             }
             boolean failed = false;
-            for (int index = originals.size() - 1; index >= 0; index--) {
-                OriginalBlockState original = originals.get(index);
+            for (int index = (int) originals.size() - 1; index >= 0; index--) {
+                RollbackLedger.Record original = originals.get(index);
                 try {
                     if (!original.restoreBlock(world)) {
                         failed = true;
@@ -966,8 +1002,8 @@ public final class ServerBlueprintPlacementManager {
                     QzArchitect.LOG.error("Server-stop blueprint rollback threw at " + original.coordinates(), failure);
                 }
             }
-            for (int index = originals.size() - 1; index >= 0; index--) {
-                OriginalBlockState original = originals.get(index);
+            for (int index = (int) originals.size() - 1; index >= 0; index--) {
+                RollbackLedger.Record original = originals.get(index);
                 try {
                     if (!original.restoreData(world)) {
                         failed = true;
@@ -978,13 +1014,16 @@ public final class ServerBlueprintPlacementManager {
                         + original.coordinates(), failure);
                 }
             }
-            for (OriginalBlockState original : originals) {
+            // 按索引遍历（而不是 for-each）：有界账本不提供迭代器——它只承诺"按下标顺序读"，
+            // 因为整页可能在两次取值之间被溢出/回读，迭代器的语义在这里没有意义
+            for (int index = 0; index < originals.size(); index++) {
+                RollbackLedger.Record original = originals.get(index);
                 try {
                     if (!original.matchesStable(world)) {
                         failed = true;
                     }
-                    if (world.getChunkProvider().chunkExists(original.x >> 4, original.z >> 4)) {
-                        world.markBlockForUpdate(original.x, original.y, original.z);
+                    if (world.getChunkProvider().chunkExists(original.getX() >> 4, original.getZ() >> 4)) {
+                        world.markBlockForUpdate(original.getX(), original.getY(), original.getZ());
                     }
                 } catch (RuntimeException | LinkageError failure) {
                     failed = true;
@@ -997,7 +1036,7 @@ public final class ServerBlueprintPlacementManager {
                     Long.valueOf(request.getRequestId()));
             } else {
                 QzArchitect.LOG.info("Server-stop rollback restored {} blocks for blueprint placement {}",
-                    Integer.valueOf(originals.size()), Long.valueOf(request.getRequestId()));
+                    Integer.valueOf(Math.toIntExact(originals.size())), Long.valueOf(request.getRequestId()));
             }
             stage = Stage.DONE;
             // 留痕带作用域 AABB（与事务 bounds 同义）与尝试还原的格数，incomplete 如实透出。
@@ -1075,117 +1114,4 @@ public final class ServerBlueprintPlacementManager {
             }
         }
     }
-
-    private static final class OriginalBlockState {
-
-        private final int x;
-        private final int y;
-        private final int z;
-        private final Block block;
-        private final int metadata;
-        private final NBTTagCompound tileEntityNbt;
-
-        private OriginalBlockState(
-            int x,
-            int y,
-            int z,
-            Block block,
-            int metadata,
-            NBTTagCompound tileEntityNbt) {
-            this.x = x;
-            this.y = y;
-            this.z = z;
-            this.block = block;
-            this.metadata = metadata;
-            this.tileEntityNbt = tileEntityNbt;
-        }
-
-        private static OriginalBlockState capture(WorldServer world, int x, int y, int z) {
-            Block block = world.getBlock(x, y, z);
-            int metadata = world.getBlockMetadata(x, y, z);
-            TileEntity tileEntity = world.getTileEntity(x, y, z);
-            NBTTagCompound nbt = null;
-            if (tileEntity != null) {
-                nbt = new NBTTagCompound();
-                tileEntity.writeToNBT(nbt);
-            }
-            return new OriginalBlockState(x, y, z, block, metadata, nbt);
-        }
-
-        private boolean restoreBlock(WorldServer world) {
-            if (!world.getChunkProvider().chunkExists(x >> 4, z >> 4)) {
-                return false;
-            }
-            if (world.getBlock(x, y, z) != block) {
-                boolean changed = world.setBlock(x, y, z, block, metadata, 0);
-                if (!changed && world.getBlock(x, y, z) != block) {
-                    return false;
-                }
-            }
-            return world.getBlock(x, y, z) == block;
-        }
-
-        private boolean restoreData(WorldServer world) {
-            if (!world.getChunkProvider().chunkExists(x >> 4, z >> 4) || world.getBlock(x, y, z) != block) {
-                return false;
-            }
-            if (world.getBlockMetadata(x, y, z) != metadata) {
-                world.setBlockMetadataWithNotify(x, y, z, metadata, 0);
-            }
-            TileEntity current = world.getTileEntity(x, y, z);
-            if (tileEntityNbt == null) {
-                if (current != null) {
-                    world.removeTileEntity(x, y, z);
-                }
-            } else {
-                NBTTagCompound copy = copyNbt(tileEntityNbt);
-                if (current == null) {
-                    current = TileEntity.createAndLoadEntity(copy);
-                    if (current == null) {
-                        return false;
-                    }
-                    world.setTileEntity(x, y, z, current);
-                } else {
-                    current.readFromNBT(copy);
-                    current.validate();
-                }
-                current.markDirty();
-            }
-            return matchesExact(world);
-        }
-
-        private boolean matchesExact(WorldServer world) {
-            if (!world.getChunkProvider().chunkExists(x >> 4, z >> 4)
-                || world.getBlock(x, y, z) != block
-                || world.getBlockMetadata(x, y, z) != metadata) {
-                return false;
-            }
-            TileEntity current = world.getTileEntity(x, y, z);
-            if (tileEntityNbt == null) {
-                return current == null;
-            }
-            if (current == null) {
-                return false;
-            }
-            NBTTagCompound currentNbt = new NBTTagCompound();
-            current.writeToNBT(currentNbt);
-            return tileEntityNbt.equals(currentNbt);
-        }
-
-        private boolean matchesStable(WorldServer world) {
-            return world.getChunkProvider().chunkExists(x >> 4, z >> 4)
-                && world.getBlock(x, y, z) == block
-                && world.getBlockMetadata(x, y, z) == metadata
-                && (world.getTileEntity(x, y, z) != null) == (tileEntityNbt != null);
-        }
-
-        private String coordinates() {
-            return x + ", " + y + ", " + z;
-        }
-
-        private static NBTTagCompound copyNbt(NBTTagCompound nbt) {
-            return (NBTTagCompound) nbt.copy();
-        }
-    }
-
 }
