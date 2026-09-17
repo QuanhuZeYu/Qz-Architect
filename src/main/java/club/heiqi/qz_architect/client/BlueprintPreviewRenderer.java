@@ -30,6 +30,19 @@ public final class BlueprintPreviewRenderer {
     private static final float RED = 0.10F;
     private static final float GREEN = 0.78F;
     private static final float BLUE = 1.00F;
+    /**
+     * 每 tick 冲突扫描的时间预算（纳秒）。
+     *
+     * <p>预算是主线程耗时的硬上限，不假定机器快慢：定得过小只会让大蓝图的扫描慢下来，
+     * 定得过大则表现为客户端卡顿。2 ms 相当于 50 TPS 下 10% 的 tick 预算，先按此值实机校准。</p>
+     */
+    private static final long GHOST_SCAN_BUDGET_NANOS = 2_000_000L;
+    /**
+     * 每帧网格编译的时间预算（纳秒）。
+     *
+     * <p>编译跑在渲染阶段且含 GL 显示列表构建，比扫描贵；同样先取 2 ms 再按实机帧时校准。</p>
+     */
+    private static final long GHOST_COMPILE_BUDGET_NANOS = 2_000_000L;
 
     private final ClientBlueprintCaptureController controller;
     private final ClientBlueprintPlacementController placementController;
@@ -59,7 +72,7 @@ public final class BlueprintPreviewRenderer {
         if (preview != null && minecraft != null && minecraft.theWorld != null
             && placementController.hasPreviewFor(minecraft.theWorld)) {
             try {
-                preview.scanNextCell(minecraft.theWorld);
+                preview.scanUntil(minecraft.theWorld, System.nanoTime() + GHOST_SCAN_BUDGET_NANOS);
                 // 把只读读数推到控制台：界面每帧读它，不反查渲染器内部状态（避免 UI 依赖渲染生命周期）。
                 placementController.publishGhostStats(preview.stats());
             } catch (RuntimeException | LinkageError failure) {
@@ -99,7 +112,7 @@ public final class BlueprintPreviewRenderer {
                 PlacementGhostPreview preview = ensureGhostPreview();
                 if (preview != null) {
                     try {
-                        preview.compileNextCell();
+                        preview.compileUntil(System.nanoTime() + GHOST_COMPILE_BUDGET_NANOS);
                         preview.render(
                             RenderManager.renderPosX,
                             RenderManager.renderPosY,

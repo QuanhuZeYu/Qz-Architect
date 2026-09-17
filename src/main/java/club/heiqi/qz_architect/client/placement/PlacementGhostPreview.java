@@ -140,6 +140,39 @@ public final class PlacementGhostPreview {
         }
     }
 
+    /**
+     * 在时间预算内尽量推进冲突扫描（至少推进一个 cell）。
+     *
+     * <p>扫描单个 cell 是 O(16³) 的工作量，固定「每 tick 一个 cell」会让大蓝图的预检读数按
+     * 20 cell/s 爬行（4096 cell ≈ 205 s），而机器快慢并不写死在代码里。预算把速率交给实际耗时，
+     * 同时用调用方给的截止时刻兜住主线程开销。</p>
+     *
+     * <p>单 cell 是最小推进单位（cell 内部不可中断）；轮转式重扫是既有语义——世界会变，
+     * 因此扫描永远在域内轮转，预算只决定这一 tick 推进到哪。</p>
+     *
+     * @param world         客户端世界
+     * @param deadlineNanos {@link System#nanoTime()} 语义的截止时刻
+     */
+    public void scanUntil(WorldClient world, long deadlineNanos) {
+        do {
+            scanNextCell(world);
+        } while (System.nanoTime() < deadlineNanos);
+    }
+
+    /**
+     * 在时间预算内尽量推进网格编译（至少推进一个 cell）。
+     *
+     * <p>与 {@link #scanUntil(WorldClient, long)} 同口径：编译（网格化 + GL 显示列表）比扫描贵得多，
+     * 因此预算更小，且它跑在渲染阶段——超支直接表现为掉帧。</p>
+     *
+     * @param deadlineNanos {@link System#nanoTime()} 语义的截止时刻
+     */
+    public void compileUntil(long deadlineNanos) {
+        do {
+            compileNextCell();
+        } while (System.nanoTime() < deadlineNanos);
+    }
+
     public void compileNextCell() {
         syncOrigin();
         syncScope();
