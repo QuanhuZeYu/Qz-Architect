@@ -280,6 +280,9 @@ public final class ServerBlueprintPlacementManager {
                 notice.isIncomplete()
                     ? "qz_architect.placement.rollback.notice_incomplete"
                     : "qz_architect.placement.rollback.notice",
+                // 维度要进文案：跨维度建造时只说坐标，玩家无法判断这组范围属于哪个世界
+                // （该字段若只落盘不显示，就是「存了不用」）。
+                Integer.valueOf(notice.getDimensionId()),
                 Integer.valueOf(notice.getMinX()),
                 Integer.valueOf(notice.getMinY()),
                 Integer.valueOf(notice.getMinZ()),

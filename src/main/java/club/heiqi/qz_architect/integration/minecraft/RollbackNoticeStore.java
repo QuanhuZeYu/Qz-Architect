@@ -2,12 +2,16 @@ package club.heiqi.qz_architect.integration.minecraft;
 
 import java.io.File;
 import java.io.IOException;
+import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Date;
 import java.util.List;
+import java.util.Locale;
 
 import club.heiqi.qz_architect.QzArchitect;
 import club.heiqi.qz_architect.server.RollbackNotice;
@@ -59,7 +63,26 @@ public final class RollbackNoticeStore {
             return decode(root);
         } catch (IOException | RuntimeException | LinkageError failure) {
             QzArchitect.LOG.warn("Could not read blueprint rollback notices from " + file, failure);
+            quarantine(file);
             return Collections.emptyList();
+        }
+    }
+
+    /**
+     * 把读不动的留痕文件改名隔离。
+     *
+     * <p>与配置层的坏 YAML 恢复链同风格：既然已经降级为「无留痕」，就不能让损坏文件留在原位——
+     * 否则每次登录都会重读同一个坏文件、刷同一条 WARN，而它永远不会被修复。</p>
+     */
+    private static void quarantine(Path file) {
+        String stamp = new SimpleDateFormat("yyyyMMdd-HHmmss", Locale.ROOT).format(new Date());
+        try {
+            Files.move(
+                file,
+                file.resolveSibling(FILE_NAME + ".broken-" + stamp),
+                StandardCopyOption.REPLACE_EXISTING);
+        } catch (IOException | RuntimeException failure) {
+            QzArchitect.LOG.warn("Could not quarantine the unreadable rollback notice file " + file, failure);
         }
     }
 
@@ -97,7 +120,8 @@ public final class RollbackNoticeStore {
             return Collections.emptyList();
         }
         // 先摘除再告知：告知只是入队一条聊天消息、几乎不可能失败，而「已经看过却每次登录再报一次」
-        // 会变成噪音——用「最坏丢一次播报」换「绝不重复播报」。
+        // 会变成噪音。代价有二，都如实认下：① 摘除之后告知若失败，这次播报就丢了（at-most-once）；
+        // ② 摘除本身若写盘失败（只记 WARN），留痕仍在盘上，下次登录会再播报一次。
         if (remaining.isEmpty()) {
             delete(worldDirectory);
         } else {
@@ -123,16 +147,33 @@ public final class RollbackNoticeStore {
             root.setTag(TAG_NOTICES, list);
             // 原子替换：先写同目录临时文件再 move，避免停机途中留下半截 NBT。
             Path temporary = directory.resolve(FILE_NAME + ".tmp");
-            CompressedStreamTools.write(root, temporary.toFile());
+            boolean moved = false;
             try {
-                Files.move(temporary, file, StandardCopyOption.ATOMIC_MOVE);
-            } catch (IOException atomicFailure) {
-                Files.move(temporary, file, StandardCopyOption.REPLACE_EXISTING);
+                CompressedStreamTools.write(root, temporary.toFile());
+                moveReplacing(temporary, file);
+                moved = true;
+                return true;
+            } finally {
+                if (!moved) {
+                    try {
+                        Files.deleteIfExists(temporary);
+                    } catch (IOException | RuntimeException ignored) {
+                        // 写失败本身仍是权威结论（外层 catch 会记 WARN），清理失败不再覆盖它。
+                    }
+                }
             }
-            return true;
         } catch (IOException | RuntimeException | LinkageError failure) {
             QzArchitect.LOG.warn("Could not write blueprint rollback notices to " + file, failure);
             return false;
+        }
+    }
+
+    /** 原子替换；平台不支持原子移动时退回普通替换（与 {@code AtomicBlueprintStore} 同款）。 */
+    private static void moveReplacing(Path temporary, Path target) throws IOException {
+        try {
+            Files.move(temporary, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+        } catch (AtomicMoveNotSupportedException failure) {
+            Files.move(temporary, target, StandardCopyOption.REPLACE_EXISTING);
         }
     }
 
@@ -182,7 +223,10 @@ public final class RollbackNoticeStore {
             if (!tag.hasKey(TAG_PLAYER)) {
                 continue;
             }
-            notices.add(new RollbackNotice(
+            // 单条坏只损失它自己：整份降级为空会在下一次 append（read + add + write）时
+            // 连带抹掉同文件里其它有效留痕。
+            try {
+                notices.add(new RollbackNotice(
                 tag.getString(TAG_PLAYER),
                 tag.getInteger(TAG_DIMENSION),
                 tag.getInteger(TAG_MIN_X),
@@ -191,9 +235,12 @@ public final class RollbackNoticeStore {
                 tag.getInteger(TAG_MAX_X),
                 tag.getInteger(TAG_MAX_Y),
                 tag.getInteger(TAG_MAX_Z),
-                tag.getLong(TAG_RESTORED),
-                tag.getBoolean(TAG_INCOMPLETE),
-                tag.getLong(TAG_TIME)));
+                    tag.getLong(TAG_RESTORED),
+                    tag.getBoolean(TAG_INCOMPLETE),
+                    tag.getLong(TAG_TIME)));
+            } catch (RuntimeException failure) {
+                QzArchitect.LOG.warn("Skipped a malformed blueprint rollback notice entry", failure);
+            }
         }
         return Collections.unmodifiableList(notices);
     }

@@ -358,11 +358,13 @@ public final class BlueprintBrowserScreen extends McScreenBridge {
                     subtitleText(
                         entriesSignal.get().size(),
                         entryCount.get().intValue(),
-                        selection.get().size()),
+                        selection.get().size(),
+                        hiddenSelectionCount()),
                     () -> subtitleText(
                         entriesSignal.get().size(),
                         entryCount.get().intValue(),
-                        selection.get().size())),
+                        selection.get().size(),
+                        hiddenSelectionCount())),
                 SceneThemes.mutedForeground(runtime),
                 13,
                 22));
@@ -431,17 +433,23 @@ public final class BlueprintBrowserScreen extends McScreenBridge {
          * 副标题：无过滤时报总数；有过滤时报「匹配 N / 共 M」，让「列表变短了」有解释；
          * 有勾选时再追加「已选 K」——批量删除按钮不带计数，选中规模得有个可见出处。
          */
-        private static String subtitleText(int total, int visible, int selected) {
+        private static String subtitleText(int total, int visible, int selected, int hidden) {
             String base = visible == total
                 ? I18n.format("qz_architect.placement.browser.subtitle", Integer.valueOf(total))
                 : I18n.format(
                     "qz_architect.placement.browser.subtitle_filtered",
                     Integer.valueOf(visible),
                     Integer.valueOf(total));
-            return selected > 0
-                ? base + I18n.format(
-                    "qz_architect.placement.browser.selection_count", Integer.valueOf(selected))
-                : base;
+            if (selected <= 0) {
+                return base;
+            }
+            String counted = base + I18n.format(
+                "qz_architect.placement.browser.selection_count", Integer.valueOf(selected));
+            // 勾选后又被搜索/过滤隐藏的项**仍会被删除**，必须在计数处就说清楚，不能只报总数。
+            return hidden > 0
+                ? counted + I18n.format(
+                    "qz_architect.placement.browser.selection_hidden", Integer.valueOf(hidden))
+                : counted;
         }
 
         /**
@@ -973,17 +981,29 @@ public final class BlueprintBrowserScreen extends McScreenBridge {
         void confirmDeleteSelected() {
             List<BlueprintFileLoader.Entry> selected = selectedEntries();
             if (selected.isEmpty()) {
+                // 选中项已经不在列表里（外部改动、或上次删除只删掉了一部分）：清掉并如实说一句，
+                // 不能表现成「点了删除没反应」。
+                clearSelection();
+                toast(true, I18n.format("qz_architect.placement.delete.selection_stale"));
                 return;
             }
             if (deleteDialog != null) {
                 deleteDialog.dispose();
             }
+            final int hidden = hiddenSelectionCount();
+            String message = I18n.format(
+                "qz_architect.placement.browser.delete.selected_message",
+                Integer.valueOf(selected.size()));
+            if (hidden > 0) {
+                message = message + "\n" + I18n.format(
+                    "qz_architect.placement.browser.delete.selected_hidden_message",
+                    Integer.valueOf(hidden));
+            }
             final Signal<Boolean> visible = Signal.create(Boolean.TRUE);
             deleteDialog = SceneDialog.create(runtime, new SceneDialog.Props(
                 visible,
                 I18n.format("qz_architect.placement.browser.delete.selected_title"),
-                I18n.format("qz_architect.placement.browser.delete.selected_message",
-                    Integer.valueOf(selected.size())),
+                message,
                 Arrays.asList(
                     SceneDialog.Button.of(I18n.format("qz_architect.placement.cancel"), null),
                     new SceneDialog.Button(
@@ -1016,6 +1036,33 @@ public final class BlueprintBrowserScreen extends McScreenBridge {
 
         private boolean consumeDeleteSelectedConfirmed() {
             return consumeFlag(deleteSelectedConfirmed);
+        }
+
+        /** @return 与列表渲染同一口径的可见条目（搜索 + 排序）。 */
+        private List<BlueprintFileLoader.Entry> visibleEntries() {
+            return BlueprintEntryFilter.apply(
+                entriesSignal.get(), searchQuery.get(), sortMode.get().intValue());
+        }
+
+        /**
+         * @return 选中项里不在当前过滤结果内的数量。
+         *
+         * <p>它们仍会被删除——用户先勾选再搜索时，看不见的选中项照样进批量删除。计数与确认文案都要
+         * 把这个数量报出来，否则「已选 3」而屏幕上只有 1 行被勾，破坏性操作就失去了可核对性。</p>
+         */
+        private int hiddenSelectionCount() {
+            List<Path> paths = selection.get();
+            if (paths.isEmpty()) {
+                return 0;
+            }
+            List<Path> visible = pathsOf(visibleEntries());
+            int hidden = 0;
+            for (Path path : paths) {
+                if (!visible.contains(path)) {
+                    hidden++;
+                }
+            }
+            return hidden;
         }
 
         /** @return 选中的条目（按列表顺序，只含当前仍在列表里的） */

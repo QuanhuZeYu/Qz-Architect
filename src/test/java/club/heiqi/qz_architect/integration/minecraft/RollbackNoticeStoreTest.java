@@ -31,8 +31,41 @@ public class RollbackNoticeStoreTest {
 
         List<RollbackNotice> notices = RollbackNoticeStore.read(world);
         assertEquals(2, notices.size());
-        assertNotice(first, notices.get(0));
-        assertNotice(second, notices.get(1));
+        assertEquals(first, notices.get(0));
+        assertEquals(second, notices.get(1));
+    }
+
+    @Test
+    public void malformedEntriesOnlyLoseThemselves() throws Exception {
+        File world = temporaryFolder.newFolder("malformed-world");
+        RollbackNoticeStore.append(world, notice("Alice", 0, 1, 2, 3, 4, 5, 6, 7L, false, 8L));
+
+        // 手工往同一文件塞一条坏条目（player 键在、但为空串 → 构造器拒绝）。
+        Path file = world.toPath().resolve("qz_architect").resolve("rollback-notices.nbt");
+        net.minecraft.nbt.NBTTagCompound root = net.minecraft.nbt.CompressedStreamTools.read(file.toFile());
+        net.minecraft.nbt.NBTTagList list = root.getTagList("notices", 10);
+        net.minecraft.nbt.NBTTagCompound broken = new net.minecraft.nbt.NBTTagCompound();
+        broken.setString("player", "");
+        list.appendTag(broken);
+        net.minecraft.nbt.CompressedStreamTools.write(root, file.toFile());
+
+        // 一条坏只损失它自己：修复前整份降级为空，而下一次 append（read + add + write）会把它覆盖掉。
+        List<RollbackNotice> notices = RollbackNoticeStore.read(world);
+        assertEquals(1, notices.size());
+        assertEquals("Alice", notices.get(0).getPlayerName());
+    }
+
+    @Test
+    public void multipleNoticesForOnePlayerKeepAppendOrder() throws Exception {
+        File world = temporaryFolder.newFolder("order-world");
+        RollbackNoticeStore.append(world, notice("Alice", 0, 1, 0, 0, 1, 0, 0, 1L, false, 10L));
+        RollbackNoticeStore.append(world, notice("Alice", -1, 2, 0, 0, 2, 0, 0, 2L, true, 20L));
+
+        List<RollbackNotice> drained = RollbackNoticeStore.drainFor(world, "Alice");
+        assertEquals(2, drained.size());
+        assertEquals(10L, drained.get(0).getTimestampMillis());
+        assertEquals(20L, drained.get(1).getTimestampMillis());
+        assertTrue(RollbackNoticeStore.read(world).isEmpty());
     }
 
     @Test
@@ -91,20 +124,6 @@ public class RollbackNoticeStoreTest {
     @Test
     public void appendRejectsNullWorldDirectory() {
         assertFalse(RollbackNoticeStore.append(null, notice("Alice", 0, 0, 0, 0, 0, 0, 0, 1L, false, 1L)));
-    }
-
-    private static void assertNotice(RollbackNotice expected, RollbackNotice actual) {
-        assertEquals(expected.getPlayerName(), actual.getPlayerName());
-        assertEquals(expected.getDimensionId(), actual.getDimensionId());
-        assertEquals(expected.getMinX(), actual.getMinX());
-        assertEquals(expected.getMinY(), actual.getMinY());
-        assertEquals(expected.getMinZ(), actual.getMinZ());
-        assertEquals(expected.getMaxX(), actual.getMaxX());
-        assertEquals(expected.getMaxY(), actual.getMaxY());
-        assertEquals(expected.getMaxZ(), actual.getMaxZ());
-        assertEquals(expected.getRestoredBlocks(), actual.getRestoredBlocks());
-        assertEquals(expected.isIncomplete(), actual.isIncomplete());
-        assertEquals(expected.getTimestampMillis(), actual.getTimestampMillis());
     }
 
     private static RollbackNotice notice(

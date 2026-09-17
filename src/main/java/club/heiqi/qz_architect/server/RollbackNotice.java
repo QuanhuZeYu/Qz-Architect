@@ -105,6 +105,44 @@ public final class RollbackNotice {
     }
 
     @Override
+    public boolean equals(Object other) {
+        if (this == other) {
+            return true;
+        }
+        if (!(other instanceof RollbackNotice)) {
+            return false;
+        }
+        RollbackNotice that = (RollbackNotice) other;
+        return dimensionId == that.dimensionId
+            && minX == that.minX
+            && minY == that.minY
+            && minZ == that.minZ
+            && maxX == that.maxX
+            && maxY == that.maxY
+            && maxZ == that.maxZ
+            && restoredBlocks == that.restoredBlocks
+            && incomplete == that.incomplete
+            && timestampMillis == that.timestampMillis
+            && playerName.equals(that.playerName);
+    }
+
+    @Override
+    public int hashCode() {
+        int result = playerName.hashCode();
+        result = 31 * result + dimensionId;
+        result = 31 * result + minX;
+        result = 31 * result + minY;
+        result = 31 * result + minZ;
+        result = 31 * result + maxX;
+        result = 31 * result + maxY;
+        result = 31 * result + maxZ;
+        result = 31 * result + Long.hashCode(restoredBlocks);
+        result = 31 * result + (incomplete ? 1 : 0);
+        result = 31 * result + Long.hashCode(timestampMillis);
+        return result;
+    }
+
+    @Override
     public String toString() {
         return "RollbackNotice{player=" + playerName + ", dimension=" + dimensionId
             + ", range=(" + minX + "," + minY + "," + minZ + ")-(" + maxX + "," + maxY + "," + maxZ
