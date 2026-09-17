@@ -161,16 +161,27 @@ public final class ServerBlueprintPlacementManager {
                 reject(player, request.getRequestId(), Status.CHUNK_UNLOADED);
                 return;
             }
-            activeJob = new PlacementJob(
-                player,
-                request,
-                world,
-                cursor,
-                bounds,
-                stateAdapter,
-                tileEntityAdapter,
-                PlacementModeAdapterFactory.forPlayer(player),
-                new PlacementItemCostResolver());
+            try {
+                activeJob = new PlacementJob(
+                    player,
+                    request,
+                    world,
+                    cursor,
+                    bounds,
+                    stateAdapter,
+                    tileEntityAdapter,
+                    PlacementModeAdapterFactory.forPlayer(player),
+                    new PlacementItemCostResolver());
+            } catch (IOException failure) {
+                // 回滚依据（溢出账本）建不出来 = 这次放置没有安全网，**必须拒绝**。
+                // 单独状态码：文案指向"服务端存储"而不是"蓝图无效"，否则玩家会反复缩小蓝图重试
+                QzArchitect.LOG.error(
+                    "Rejected blueprint placement request " + request.getRequestId()
+                        + ": could not create the rollback ledger under the world directory",
+                    failure);
+                reject(player, request.getRequestId(), Status.SERVER_STORAGE_UNAVAILABLE);
+                return;
+            }
             BlueprintPlacementNetwork.sendAccepted(player, request.getRequestId());
         } catch (StackOverflowError failure) {
             QzArchitect.LOG.warn(
@@ -269,6 +280,30 @@ public final class ServerBlueprintPlacementManager {
             // 作业终结即释放溢出件：它不是持久账本，留着只会积累垃圾文件
             activeJob.closeLedger();
             activeJob = null;
+        }
+    }
+
+    /**
+     * 服务端启动时清扫上一次运行残留的账本临时件（见 {@link RollbackLedger#cleanOrphanedSpillFiles}）。
+     *
+     * <p>此时进程内不可能有活跃作业（账本生命周期是"作业建立到终结"），因此凡是匹配前缀的
+     * 临时件都可安全删除。取不到世界目录时静默跳过——启动清扫是卫生工作，不该挡开服。</p>
+     *
+     * @param server 当前服务端；为 null 时不做任何事
+     */
+    public void cleanOrphanedLedgers(MinecraftServer server) {
+        if (server == null) {
+            return;
+        }
+        try {
+            java.io.File worldDirectory = server.worldServers == null || server.worldServers.length == 0
+                ? null
+                : server.worldServers[0].getSaveHandler().getWorldDirectory();
+            if (worldDirectory != null) {
+                RollbackLedger.cleanOrphanedSpillFiles(worldDirectory.toPath());
+            }
+        } catch (RuntimeException | LinkageError failure) {
+            QzArchitect.LOG.warn("Could not clean orphaned rollback ledgers at server start", failure);
         }
     }
 

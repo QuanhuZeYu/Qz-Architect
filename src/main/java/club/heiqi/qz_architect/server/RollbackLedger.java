@@ -9,6 +9,7 @@ import java.io.RandomAccessFile;
 import java.nio.file.Files;
 import java.nio.file.Path;
 
+import club.heiqi.qz_architect.QzArchitect;
 import club.heiqi.qz_architect.blueprint.placement.PagedRecordStore;
 import net.minecraft.block.Block;
 import net.minecraft.nbt.CompressedStreamTools;
@@ -42,6 +43,58 @@ public final class RollbackLedger implements AutoCloseable {
     /** 内存中最多驻留的页数；与 {@link #PAGE_SIZE} 相乘即本账本的内存上界。 */
     private static final int MAX_RESIDENT_PAGES = 4;
 
+    /** 溢出临时件的前缀 / 后缀；启动清理按它识别"上一次运行留下的孤儿件"。 */
+    private static final String SPILL_PREFIX = "rollback-ledger-";
+    private static final String SPILL_SUFFIX = ".tmp";
+
+    /**
+     * 清理上一次运行残留的溢出临时件。
+     *
+     * <p><b>为什么需要</b>：临时件只在 {@link #close()} 里删除，而崩溃 / 强杀不会走到那里；
+     * 它的体积与作用域同阶（现上限下一次失败放置约 600 MB 级），留着就是纯垃圾。
+     * 同一目录里的 {@code rollback-notices.nbt} 有坏文件隔离机制，这里对应的是"启动清扫"。</p>
+     *
+     * <p><b>安全性</b>：进程内账本全部是"作业建立到终结"的短生命周期对象，服务端启动时
+     * 不可能有活跃账本，因此凡是匹配前缀的都可安全删除；删除失败只记 WARN，不影响启动
+     * （文件锁等 Windows 常见情形不该挡住开服）。</p>
+     *
+     * @param worldDirectory 世界存档目录
+     * @return 实际删除的文件数
+     */
+    public static int cleanOrphanedSpillFiles(Path worldDirectory) {
+        if (worldDirectory == null) {
+            return 0;
+        }
+        Path directory = worldDirectory.resolve("qz_architect");
+        if (!Files.isDirectory(directory)) {
+            return 0;
+        }
+        int removed = 0;
+        try (java.util.stream.Stream<Path> files = Files.list(directory)) {
+            java.util.Iterator<Path> iterator = files.iterator();
+            while (iterator.hasNext()) {
+                Path candidate = iterator.next();
+                String name = candidate.getFileName().toString();
+                if (!name.startsWith(SPILL_PREFIX) || !name.endsWith(SPILL_SUFFIX)) {
+                    continue;
+                }
+                try {
+                    if (Files.deleteIfExists(candidate)) {
+                        removed++;
+                    }
+                } catch (IOException failure) {
+                    QzArchitect.LOG.warn("Could not delete an orphaned rollback ledger " + candidate, failure);
+                }
+            }
+        } catch (IOException failure) {
+            QzArchitect.LOG.warn("Could not scan for orphaned rollback ledgers under " + directory, failure);
+        }
+        if (removed > 0) {
+            QzArchitect.LOG.info("Removed {} orphaned rollback ledger file(s) left by a previous run", removed);
+        }
+        return removed;
+    }
+
     private final Path spillFile;
     private final PagedRecordStore<Record> store;
 
@@ -52,7 +105,7 @@ public final class RollbackLedger implements AutoCloseable {
     public RollbackLedger(Path worldDirectory) throws IOException {
         Path directory = worldDirectory.resolve("qz_architect");
         Files.createDirectories(directory);
-        spillFile = Files.createTempFile(directory, "rollback-ledger-", ".tmp");
+        spillFile = Files.createTempFile(directory, SPILL_PREFIX, SPILL_SUFFIX);
         final RandomAccessFile file = new RandomAccessFile(spillFile.toFile(), "rw");
         // 页长由本载体自己记账：页是变长的（每条记录的字节数不定），只有写下它的那一刻知道长度
         final java.util.Map<Long, Integer> pageLengths = new java.util.HashMap<Long, Integer>();

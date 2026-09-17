@@ -207,6 +207,7 @@ qz_architect.placement.stage.rollback_notify=rollback notify
 qz_architect.placement.stage.done=done
 qz_architect.placement.stage.unknown=unknown stage
 qz_architect.placement.result.cancelled=Placement cancelled; nothing was written.
+qz_architect.placement.result.server_storage_unavailable=The server could not create the rollback ledger (world directory not writable, or disk full); this placement did not start. Check server storage - the blueprint is not at fault.
 qz_architect.placement.result.submit_timeout=No server response for a long time after submitting; the lock was released. Retry or check the server log.
 qz_architect.placement.status.cancelling=Requesting cancellation...
 qz_architect.placement.cancel.written=The server has started writing; cancellation is no longer possible and the job will finish.

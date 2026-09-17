@@ -52,6 +52,8 @@ public final class PlacementStatusKeys {
                 return "qz_architect.placement.result.rollback_failed";
             case CANCELLED:
                 return "qz_architect.placement.result.cancelled";
+            case SERVER_STORAGE_UNAVAILABLE:
+                return "qz_architect.placement.result.server_storage_unavailable";
             default:
                 return "qz_architect.placement.result.failed";
         }

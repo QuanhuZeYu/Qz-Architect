@@ -96,7 +96,16 @@ public final class BlueprintPlacementProtocol {
         NOTHING_PLACEABLE(13),
         PLACEMENT_FAILED(14),
         ROLLBACK_FAILED(15),
-        CANCELLED(16);
+        CANCELLED(16),
+        /**
+         * 服务端存储不可用：回滚依据（溢出账本）建不出来 / 写不下去。
+         *
+         * <p><b>为什么需要独立码</b>：此前这种失败落在 {@link #BLUEPRINT_INVALID}，
+         * 文案是"蓝图无效或超出解码预算"——玩家会以为是自己的蓝图有问题、反复缩小重试，
+         * 而真因在服务端（存档目录不可写、磁盘满）。错误提示即操作指南：码错了，
+         * 玩家就会朝错误方向排查。</p>
+         */
+        SERVER_STORAGE_UNAVAILABLE(17);
 
         private final int code;
 

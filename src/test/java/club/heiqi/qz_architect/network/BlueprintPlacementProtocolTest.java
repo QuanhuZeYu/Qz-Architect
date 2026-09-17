@@ -89,7 +89,9 @@ public class BlueprintPlacementProtocolTest {
         assertEquals(0, Status.SUCCESS.getCode());
         assertEquals(12, Status.NOT_ENOUGH_ITEMS.getCode());
         assertEquals(16, Status.CANCELLED.getCode());
-        assertEquals(17, Status.values().length);
+        assertEquals("新增码必须追加在末尾（不复用旧码，避免旧端把新语义读成旧语义）",
+            17, Status.SERVER_STORAGE_UNAVAILABLE.getCode());
+        assertEquals(18, Status.values().length);
         for (Status status : Status.values()) {
             Result result = new Result(91L, status, 1234L);
             byte[] frame = BlueprintPlacementProtocol.encodeResult(result);

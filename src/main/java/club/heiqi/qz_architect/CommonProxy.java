@@ -40,6 +40,9 @@ public class CommonProxy {
     /** 注册服务端限额运维指令；权限门槛由原版 getRequiredPermissionLevel() == 4 把关。 */
     public void serverStarting(FMLServerStartingEvent event) {
         event.registerServerCommand(new QzArchitectCommand(ServerConfigMutationService.fromBootstrap()));
+        // 清扫上一次运行崩溃 / 强杀留下的溢出账本临时件：它们只在正常终结时删除，
+        // 体积与作用域同阶（现上限下约 600 MB 级），留着就是纯垃圾
+        ServerBlueprintPlacementManager.getInstance().cleanOrphanedLedgers(event.getServer());
     }
 
     public void serverStopping(FMLServerStoppingEvent event) {
