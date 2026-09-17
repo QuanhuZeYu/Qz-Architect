@@ -43,6 +43,37 @@ public class AdapterRegistryTest {
         assertSame("失败后原有贡献者不变", "first", registry.lookup("mod:a"));
     }
 
+    /**
+     * 回归防线：同一个内容 ID 必须能被<b>更高优先级</b>的插件显式接管。
+     *
+     * <p>这条挡住的是一类需求：整合包要给某个<b>已被内置实现占用的原版方块</b>换行为。若"同 ID 即冲突"，
+     * 这条通道就只对内置实现没碰过的 ID 开放——正是用户裁定"原版的也做成插件、尽可能多的动态化"要避免的。</p>
+     */
+    @Test
+    public void higherPriorityExplicitlyOverridesTheSameContentId() {
+        AdapterRegistry<String> registry = AdapterRegistry.create("test");
+        registry.register(Collections.singletonList("minecraft:chest"), "builtin");
+        registry.register(Collections.singletonList("minecraft:chest"), "plugin", 100);
+
+        assertSame("高优先级必须接管", "plugin", registry.lookup("minecraft:chest"));
+        assertTrue("诊断快照要同时看得见被覆盖者与其优先级：" + registry.describe(),
+            registry.describe().get("minecraft:chest").contains("builtin"));
+        assertTrue("也要看得见接管者：", registry.describe().get("minecraft:chest").contains("plugin"));
+    }
+
+    /** 同 ID 同优先级仍然 fail-fast：静默覆盖在同一整合包里表现为"时好时坏"。 */
+    @Test
+    public void samePriorityOnTheSameIdStillFailsFast() {
+        AdapterRegistry<String> registry = AdapterRegistry.create("test");
+        registry.register(Collections.singletonList("mod:a"), "first", 5);
+
+        IllegalStateException failure = assertThrows(IllegalStateException.class,
+            () -> registry.register(Collections.singletonList("mod:a"), "second", 5));
+
+        assertTrue(failure.getMessage().contains("first") && failure.getMessage().contains("second"));
+        assertSame("冲突后原贡献者不变", "first", registry.lookup("mod:a"));
+    }
+
     @Test
     public void freezeClosesTheRegistrationWindowAndIsIdempotent() {
         AdapterRegistry<String> registry = AdapterRegistry.create("test");
@@ -79,7 +110,8 @@ public class AdapterRegistryTest {
         Map<String, String> described = registry.describe();
 
         assertEquals(2, described.size());
-        assertEquals("plugin", described.get("mod:a"));
+        assertTrue("诊断快照带优先级：" + described.get("mod:a"),
+            described.get("mod:a").startsWith("plugin (priority 0)"));
         assertEquals("vanilla", described.get("<fallback>"));
         assertThrows(UnsupportedOperationException.class, () -> described.put("x", "y"));
     }

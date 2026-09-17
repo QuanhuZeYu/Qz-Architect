@@ -40,6 +40,27 @@ public final class BlockStateAdapters {
     }
 
     /**
+     * 注册一个按内容 ID 索引的状态适配插件，并声明优先级。
+     *
+     * <p><b>接管原版方块就走这个入口</b>：整合包常见诉求是"给某个<b>原版</b>方块换行为"（箱子 /
+     * 熔炉的 TE 处理等）。同 ID 默认优先级下不允许两个贡献者（避免静默覆盖导致"时好时坏"），
+     * 但显式声明的更高优先级就是"我要接管这个 ID"的明示意图——不写优先级就接管不了，写了才算说清楚。</p>
+     *
+     * @param acceptedTypes 该插件负责的内容 ID（注册名形态，非空）
+     * @param adapter       插件实例
+     * @param priority      越大越优先；同 ID 上取最高者
+     * @throws IllegalStateException 同一 ID 上已有同优先级贡献者，或注册窗口已关闭
+     */
+    public static void register(Iterable<String> acceptedTypes, BlockStateAdapter adapter, int priority) {
+        REGISTRY.register(acceptedTypes, adapter, priority);
+    }
+
+    /** @return 默认优先级（不写优先级即用这个） */
+    public static int defaultPriority() {
+        return club.heiqi.qz_architect.blueprint.adapter.AdapterRegistry.DEFAULT_PRIORITY;
+    }
+
+    /**
      * 注册一个兜底状态适配插件（没有更具体贡献者时使用）。
      *
      * @param adapter 插件实例

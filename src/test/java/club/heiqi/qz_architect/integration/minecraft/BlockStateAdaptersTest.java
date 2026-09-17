@@ -45,8 +45,8 @@ public class BlockStateAdaptersTest {
 
         BlockStateAdapter.Result claimed = BlockStateAdapters.resolve(state("test:claimed"));
         assertFalse("插件明确不支持时不得回落原版语义", claimed.isSupported());
-        assertTrue("诊断快照必须能看见这个贡献者",
-            BlockStateAdapters.describe().contains("test:claimed -> test:plugin"));
+        assertTrue("诊断快照必须能看见这个贡献者（含优先级）：" + BlockStateAdapters.describe(),
+            BlockStateAdapters.describe().contains("test:claimed -> test:plugin (priority 0)"));
     }
 
     @Test

@@ -47,15 +47,42 @@ public final class AdapterRegistry<T> {
         return new AdapterRegistry<T>(extensionPoint);
     }
 
+    /** 默认优先级：内置实现用它注册，第三方不写优先级时也落在这里。 */
+    public static final int DEFAULT_PRIORITY = 0;
+
     /**
-     * 注册一个<b>按内容 ID 索引</b>的插件。
+     * 注册一个<b>按内容 ID 索引</b>的插件（默认优先级）。
      *
-     * @param acceptedTypes 该插件声明负责的内容 ID；空集合表示它是"通配"插件（见 {@link #registerFallback}）
+     * @param acceptedTypes 该插件声明负责的内容 ID
      * @param adapter       插件实例
-     * @throws IllegalStateException    注册表已冻结
-     * @throws IllegalArgumentException 同一 ID 已有贡献者（不静默覆盖）
+     * @throws IllegalStateException    注册表已冻结，或同一 ID 上已有<b>同优先级</b>贡献者
+     * @throws IllegalArgumentException 入参为空
      */
     public void register(Iterable<String> acceptedTypes, T adapter) {
+        register(acceptedTypes, adapter, DEFAULT_PRIORITY);
+    }
+
+    /**
+     * 注册一个按内容 ID 索引的插件，并声明优先级。
+     *
+     * <p><b>为什么需要优先级</b>：整合包最常见的诉求之一就是"给某个<b>原版</b>方块换行为"
+     * （箱子 / 熔炉的 TE 处理等）。用户 2026-09-17 的裁定明确要求"原版的也做成插件、尽可能多的
+     * 动态化"——如果同一内容 ID 一律不许第二个贡献者，这条通道就对"已被内置实现占用的 ID"
+     * 彻底关闭，插件只能接管内置实现没碰过的 ID。因此冲突判据是<b>同 ID 且同优先级</b>：
+     * 想覆盖内置实现就声明更高优先级，想并行贡献同一个 ID（且互不覆盖）就留默认优先级——
+     * 但那会冲突，必须显式选一个。</p>
+     *
+     * <p><b>仍然不静默覆盖</b>：同 ID 同优先级的第二个贡献者照样 fail-fast，并把冲突双方与
+     * 各自优先级一起报出来——静默覆盖在同一整合包里表现为"时好时坏"，且没有线索指向冲突双方。
+     * 高优先级覆盖则是<b>显式声明</b>：写代码的人明确说了"我要接管这个 ID"。</p>
+     *
+     * @param acceptedTypes 该插件声明负责的内容 ID
+     * @param adapter       插件实例
+     * @param priority      越大越优先；同 ID 上取最高者
+     * @throws IllegalStateException    注册表已冻结，或同一 ID 上已有同优先级贡献者
+     * @throws IllegalArgumentException 入参为空
+     */
+    public void register(Iterable<String> acceptedTypes, T adapter, int priority) {
         requireNotFrozen();
         if (adapter == null) {
             throw new IllegalArgumentException("Adapter must not be null");
@@ -77,11 +104,14 @@ public final class AdapterRegistry<T> {
                 byType.put(type, entries);
             }
             for (Entry<T> existing : entries) {
-                throw new IllegalStateException(
-                    "Extension point '" + extensionPoint + "' already has a contributor for '" + type
-                        + "': " + existing.adapter + " (new one: " + adapter + ")");
+                if (existing.priority == priority) {
+                    throw new IllegalStateException(
+                        "Extension point '" + extensionPoint + "' already has a contributor for '" + type
+                            + "' at priority " + priority + ": " + existing.adapter
+                            + " (new one: " + adapter + "; use a higher priority to override explicitly)");
+                }
             }
-            entries.add(new Entry<T>(adapter, type));
+            entries.add(new Entry<T>(adapter, type, priority));
         }
         revision++;
     }
@@ -102,14 +132,15 @@ public final class AdapterRegistry<T> {
                 throw new IllegalStateException("Fallback adapter is already registered: " + adapter);
             }
         }
-        unindexed.add(new Entry<T>(adapter, null));
+        unindexed.add(new Entry<T>(adapter, null, DEFAULT_PRIORITY));
         revision++;
     }
 
     /**
      * 查出该内容 ID 的贡献者。
      *
-     * <p>顺序：索引命中者优先（同一 ID 只可能有一个，见 {@link #register}），否则按注册顺序返回兜底。
+     * <p>顺序：索引命中者优先（同一 ID 上可能有多个贡献者，取<b>优先级最高</b>者；
+     * 同优先级不允许共存，见 {@link #register(Iterable, Object, int)}），否则按注册顺序返回第一个兜底。
      * 索引是惰性构建的快照，{@link #invalidate()} 后重建。</p>
      *
      * @param type 内容 ID
@@ -123,10 +154,24 @@ public final class AdapterRegistry<T> {
         if (indexed != null) {
             return indexed.adapter;
         }
+        return unindexed.isEmpty() ? null : unindexed.get(0).adapter;
+    }
+
+    /**
+     * 当前兜底贡献者的快照（按注册顺序）。
+     *
+     * <p>{@link #lookup} 只返回第一个兜底——对"给我一个就行"的调用方足够；需要在第一个兜底拒绝后
+     * <b>继续问下一个</b>的调用方（例如幽灵模型解析要在内置原版兜底之后继续问第三方兜底）必须拿到全部。
+     * 返回的是拷贝：查询过程中注册不会让遍历抛 {@code ConcurrentModificationException}。</p>
+     *
+     * @return 不可变的兜底顺序表
+     */
+    public List<T> fallbacks() {
+        List<T> ordered = new ArrayList<T>(unindexed.size());
         for (Entry<T> entry : unindexed) {
-            return entry.adapter;
+            ordered.add(entry.adapter);
         }
-        return null;
+        return Collections.unmodifiableList(ordered);
     }
 
     /** 冻结注册窗口；之后任何注册都抛错。幂等。 */
@@ -158,7 +203,16 @@ public final class AdapterRegistry<T> {
     public Map<String, String> describe() {
         Map<String, String> described = new LinkedHashMap<String, String>();
         for (Map.Entry<String, List<Entry<T>>> entry : byType.entrySet()) {
-            described.put(entry.getKey(), entry.getValue().get(0).adapter.toString());
+            // 诊断快照列出该 ID 上的全部贡献者与各自优先级：被高优先级覆盖的那个也要看得见，
+            // 否则"我注册了却没生效"会变成只能读代码才能解释的现象
+            StringBuilder line = new StringBuilder();
+            for (Entry<T> candidate : entry.getValue()) {
+                if (line.length() > 0) {
+                    line.append(", ");
+                }
+                line.append(candidate.adapter).append(" (priority ").append(candidate.priority).append(')');
+            }
+            described.put(entry.getKey(), line.toString());
         }
         for (Entry<T> entry : unindexed) {
             described.put("<fallback>", entry.adapter.toString());
@@ -173,7 +227,13 @@ public final class AdapterRegistry<T> {
         }
         Map<String, Entry<T>> built = new HashMap<String, Entry<T>>();
         for (Map.Entry<String, List<Entry<T>>> entry : byType.entrySet()) {
-            built.put(entry.getKey(), entry.getValue().get(0));
+            Entry<T> winner = entry.getValue().get(0);
+            for (Entry<T> candidate : entry.getValue()) {
+                if (candidate.priority > winner.priority) {
+                    winner = candidate;
+                }
+            }
+            built.put(entry.getKey(), winner);
         }
         index = built;
         return built;
@@ -190,10 +250,12 @@ public final class AdapterRegistry<T> {
 
         private final T adapter;
         private final String type;
+        private final int priority;
 
-        private Entry(T adapter, String type) {
+        private Entry(T adapter, String type, int priority) {
             this.adapter = adapter;
             this.type = type;
+            this.priority = priority;
         }
 
         @Override

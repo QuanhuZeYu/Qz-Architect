@@ -17,7 +17,7 @@ import club.heiqi.qz_architect.blueprint.placement.PlacementBounds;
 import club.heiqi.qz_architect.blueprint.placement.PlacementScope;
 import club.heiqi.qz_architect.blueprint.placement.ScopedCellRanges;
 import club.heiqi.qz_architect.client.render.DirectGlGhostBackend;
-import club.heiqi.qz_architect.integration.minecraft.client.MinecraftGhostModelResolver;
+import club.heiqi.qz_architect.integration.minecraft.client.ClientGhostModels;
 import cpw.mods.fml.relauncher.Side;
 import cpw.mods.fml.relauncher.SideOnly;
 import net.minecraft.client.multiplayer.ChunkProviderClient;
@@ -39,7 +39,8 @@ public final class PlacementGhostPreview {
     private final Blueprint blueprint;
     private final BlueprintHeader header;
     private final CellGhostMeshCompiler compiler;
-    private final MinecraftGhostModelResolver resolver = new MinecraftGhostModelResolver();
+    /** 模型解析走扩展点：内置原版形状适配是兜底贡献者，插件按内容 ID 注册即可优先命中。 */
+    private final club.heiqi.qz_architect.blueprint.ghost.GhostModelResolver resolver = ClientGhostModels.resolvers();
     private final DirectGlGhostBackend backend;
     private final BitSet[] occupied;
     private final BitSet[] unknown;
