@@ -69,7 +69,7 @@ public class PlacementPrimitivesTest {
     }
 
     @Test
-    public void cursorUsesXThenZThenYAndNeverNeedsCellPadding() {
+    public void cursorUsesXThenZThenYAndNeverNeedsCellPadding() throws Exception {
         BlueprintHeader header = new BlueprintHeader(ContentId.parse("test:cursor"), "Cursor", 17, 2, 17);
         BlueprintState first = state("first");
         BlueprintState second = state("second");

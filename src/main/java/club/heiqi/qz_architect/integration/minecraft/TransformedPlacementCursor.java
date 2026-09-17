@@ -3,8 +3,8 @@ package club.heiqi.qz_architect.integration.minecraft;
 import java.io.IOException;
 import java.util.Objects;
 
-import club.heiqi.qz_architect.blueprint.model.Blueprint;
 import club.heiqi.qz_architect.blueprint.model.BlueprintHeader;
+import club.heiqi.qz_architect.blueprint.model.CellSource;
 import club.heiqi.qz_architect.blueprint.model.BlueprintState;
 import club.heiqi.qz_architect.blueprint.model.TileEntityData;
 import club.heiqi.qz_architect.blueprint.placement.BlueprintStateCursor;
@@ -58,7 +58,7 @@ public final class TransformedPlacementCursor {
     private final long volume;
 
     public TransformedPlacementCursor(
-        Blueprint blueprint,
+        CellSource blueprint,
         OrthogonalTransform transform,
         LegacyBlockStateAdapter stateAdapter) {
         source = new BlueprintStateCursor(Objects.requireNonNull(blueprint, "blueprint"));

@@ -5,8 +5,14 @@ import java.util.HashMap;
 import java.util.Map;
 import java.util.Objects;
 
-/** A materialized blueprint with paged cells and long-indexed random access. */
-public final class Blueprint {
+/**
+ * A <b>fully materialized</b> blueprint with paged cells and long-indexed random access.
+ *
+ * <p>它实现 {@link CellSource}，因此放置 / 预览的消费方可以只依赖那个接口；本类保留给
+ * "确实需要整份在内存"的场景（小蓝图、测试、需要遍历全部 cell 的比对）。大蓝图请用
+ * {@code blueprint.io.LazyBlueprint}——它按需解码、内存有界。</p>
+ */
+public final class Blueprint implements CellSource {
 
     private static final int CELL_PAGE_SIZE = 256;
 
@@ -22,14 +28,17 @@ public final class Blueprint {
         return new Builder(header);
     }
 
+    @Override
     public BlueprintHeader getHeader() {
         return header;
     }
 
+    @Override
     public long getCellCount() {
         return header.getCellCount();
     }
 
+    @Override
     public CubicCell getCell(long cellIndex) {
         if (cellIndex < 0 || cellIndex >= header.getCellCount()) {
             throw new IndexOutOfBoundsException("Cell index: " + cellIndex);

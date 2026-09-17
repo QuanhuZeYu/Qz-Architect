@@ -7,8 +7,8 @@ import java.util.List;
 
 import club.heiqi.qz_architect.QzArchitect;
 import club.heiqi.qz_architect.blueprint.io.BlueprintTooLargeException;
+import club.heiqi.qz_architect.blueprint.io.LazyBlueprint;
 import club.heiqi.qz_architect.blueprint.io.MalformedBlueprintException;
-import club.heiqi.qz_architect.blueprint.model.Blueprint;
 import club.heiqi.qz_architect.blueprint.model.TileEntityData;
 import club.heiqi.qz_architect.blueprint.placement.PlacementBlueprints;
 import club.heiqi.qz_architect.blueprint.placement.PlacementBounds;
@@ -112,7 +112,9 @@ public final class ServerBlueprintPlacementManager {
         }
 
         try {
-            Blueprint blueprint = PlacementBlueprints.decode(qzbp, ServerPlacementConfig.decodePolicy());
+            // 按需解码：不物化全部 cell（每 cell 4–8 KiB，上限约 16–32 MiB），
+            // 峰值内存不再随总体积线性增长；头部与限额仍在此刻校验，失败时机与整份解码一致
+            LazyBlueprint blueprint = PlacementBlueprints.open(qzbp, ServerPlacementConfig.decodePolicy());
             TransformedPlacementCursor transformed = new TransformedPlacementCursor(
                 blueprint, request.getTransform(), stateAdapter);
             // 层规格只收缩遍历范围与事务边界；origin 始终是完整变换后 AABB 的 min 角
