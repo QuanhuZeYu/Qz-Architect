@@ -8,6 +8,7 @@ import club.heiqi.qz_architect.blueprint.model.Blueprint;
 import club.heiqi.qz_architect.blueprint.model.BlueprintHeader;
 import club.heiqi.qz_architect.blueprint.placement.PlacementBounds;
 import club.heiqi.qz_architect.blueprint.placement.PlacementMode;
+import club.heiqi.qz_architect.blueprint.placement.PlacementScope;
 import club.heiqi.qz_architect.blueprint.transform.OrthogonalTransform;
 import club.heiqi.qz_architect.blueprint.transform.TransformedDimensions;
 import club.heiqi.qz_architect.integration.minecraft.LegacyBlockStateAdapter;
@@ -161,10 +162,55 @@ public final class ClientPlacementSession {
             dimensions.getSizeX(), dimensions.getSizeY(), dimensions.getSizeZ());
         transform = next;
         previewBlueprint = nextPreview;
+        // 层规格按变换后尺寸解释：变换可能缩短作用轴，越界即失效（静态快照必须有失效通道），
+        // 否则 scope() 会构造出越界作用域并在预览路径抛异常。
+        if (layerAxis >= 0 && layerEnd >= axisSize(previewBlueprint.getHeader(), layerAxis)) {
+            clearLayer();
+        }
     }
 
     public PlacementBounds getBounds() {
         return bounds;
+    }
+
+    /**
+     * 当前放置作用域。
+     *
+     * <p>层规格沿<b>变换后</b>轴截取，尺寸取变换后蓝图尺寸——与服务端把 {@code LayerSpec} 解析成
+     * {@code PlacementScope} 的口径同源。预览的扫描范围、可表达性判定、冲突读数与外框都以本作用域
+     * 裁剪，否则客户端给出的读数会覆盖服务端根本不会写入的格。</p>
+     *
+     * @return 有层规格时为子域，否则为满域
+     */
+    public PlacementScope scope() {
+        BlueprintHeader header = previewBlueprint.getHeader();
+        if (hasLayer()) {
+            return PlacementScope.of(layerAxis, layerStart, layerEnd,
+                header.getSizeX(), header.getSizeY(), header.getSizeZ());
+        }
+        return PlacementScope.full(header.getSizeX(), header.getSizeY(), header.getSizeZ());
+    }
+
+    /**
+     * 作用域在世界坐标下的 AABB。
+     *
+     * <p>满域时与 {@link #getBounds()} 相同；子域时原点按作用域偏移推移、尺寸为子域尺寸——与服务端
+     * 放置事务的 bounds（子体积 AABB）同义。</p>
+     *
+     * @return 作用域 AABB
+     */
+    public PlacementBounds scopedBounds() {
+        PlacementScope scope = scope();
+        if (scope.isFull()) {
+            return bounds;
+        }
+        return PlacementBounds.at(
+            bounds.minX() + (int) scope.offsetX(),
+            bounds.minY() + (int) scope.offsetY(),
+            bounds.minZ() + (int) scope.offsetZ(),
+            scope.sizeX(),
+            scope.sizeY(),
+            scope.sizeZ());
     }
 
     /** 单格移动（步长 1 的便捷重载）。 */
@@ -350,6 +396,11 @@ public final class ClientPlacementSession {
             throw new IllegalArgumentException("Placement layer range is invalid: " + start + ".." + end);
         }
         requireEditable();
+        long axisLength = axisSize(previewBlueprint.getHeader(), axis);
+        if (end >= axisLength) {
+            throw new IllegalArgumentException(
+                "Placement layer is outside the transformed blueprint: " + end + " of " + axisLength);
+        }
         layerAxis = axis;
         layerStart = start;
         layerEnd = end;
@@ -367,6 +418,13 @@ public final class ClientPlacementSession {
         if (isSubmitting()) {
             throw new IllegalStateException("Placement session is submitting");
         }
+    }
+
+    private static long axisSize(BlueprintHeader header, int axis) {
+        if (axis == PlacementScope.AXIS_X) {
+            return header.getSizeX();
+        }
+        return axis == PlacementScope.AXIS_Y ? header.getSizeY() : header.getSizeZ();
     }
 
     private static float normalizeDegrees(float degrees) {

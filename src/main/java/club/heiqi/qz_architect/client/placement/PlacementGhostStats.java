@@ -27,7 +27,7 @@ public final class PlacementGhostStats {
         this.unsupportedCells = unsupportedCells;
     }
 
-    /** 目标 AABB 总格数。 */
+    /** 当前放置作用域内的总格数（无层规格时即整份蓝图体积）。 */
     public long getTotalCells() {
         return totalCells;
     }

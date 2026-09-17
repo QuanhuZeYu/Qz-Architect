@@ -326,8 +326,8 @@ public final class ClientBlueprintPlacementController {
     /**
      * 设置层规格为单层（生存模式逐层放置的主用法）。
      *
-     * <p>层规格只收缩服务端的遍历范围与事务边界；原点仍是完整蓝图原点，因此客户端预览的
-     * 位置读数不受影响。</p>
+     * <p>层规格收缩服务端的遍历范围与事务边界，客户端预览、本地预检读数与外框也按同一作用域收敛
+     * （见 {@link ClientPlacementSession#scope()}）；原点仍是完整蓝图原点，因此位置读数不受影响。</p>
      *
      * @param axis  变换后轴（0=X / 1=Y / 2=Z）
      * @param index 层号（0 起）
@@ -650,8 +650,9 @@ public final class ClientBlueprintPlacementController {
         }
     }
 
+    /** @return 幽灵预览外框的 AABB；有层规格时是作用域 AABB（与服务端事务边界同义） */
     public PlacementBounds getPreviewBounds() {
-        return session == null ? null : session.getBounds();
+        return session == null ? null : session.scopedBounds();
     }
 
     public ClientPlacementSession getSession() {

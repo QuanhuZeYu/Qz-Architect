@@ -793,8 +793,9 @@ public final class BlueprintPlacementScreen extends McScreenBridge {
         /**
          * 分层放置控件：轴选择 + 逐层步进 + 「全部层」。
          *
-         * <p>生存模式的主用法是逐层放，因此默认档位是「单层」；层规格只收缩服务端的事务边界，
-         * 不改原点，所以位置读数与预览位置不受影响。</p>
+         * <p>生存模式的主用法是逐层放，因此默认档位是「单层」；层规格只收缩事务边界——服务端遍历范围
+         * 与客户端预览、本地预检读数、外框同域（见 {@code ClientPlacementSession#scope()}）——不改原点，
+         * 所以位置读数不受影响。</p>
          */
         private SceneNode layerControls() {
             SceneNode column = SceneNode.column(5);

@@ -141,11 +141,24 @@ public final class DirectGlGhostBackend {
         }
     }
 
+    /**
+     * 释放某个 cell 的全部显示列表。
+     *
+     * <p>作用域裁剪后域外 cell 不再被编译；若只递增 generation，旧列表会一直留在 GPU 上，
+     * 因此域外 cell 必须显式释放（缓存纪律：有界、可释放）。</p>
+     *
+     * @param cellIndex cell 线性索引
+     */
+    public void clearCell(int cellIndex) {
+        requireCell(cellIndex);
+        for (int layer = 0; layer < LAYERS; layer++) {
+            delete(cellIndex, layer);
+        }
+    }
+
     public void dispose() {
         for (int cell = 0; cell < lists.length; cell++) {
-            for (int layer = 0; layer < LAYERS; layer++) {
-                delete(cell, layer);
-            }
+            clearCell(cell);
         }
     }
 

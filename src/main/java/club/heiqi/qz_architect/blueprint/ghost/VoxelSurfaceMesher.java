@@ -3,6 +3,7 @@ package club.heiqi.qz_architect.blueprint.ghost;
 import java.util.BitSet;
 import java.util.Objects;
 
+import club.heiqi.qz_architect.blueprint.model.CellRange;
 import club.heiqi.qz_architect.blueprint.model.CubicCell;
 
 /** 从 cell-local 体素掩码生成诊断或冲突表面。 */
@@ -11,36 +12,54 @@ public final class VoxelSurfaceMesher {
     private VoxelSurfaceMesher() {}
 
     public static GhostMesh mesh(BitSet mask, int validX, int validY, int validZ, int rgb, float alpha) {
-        Objects.requireNonNull(mask, "mask");
         requireSize(validX, "x");
         requireSize(validY, "y");
         requireSize(validZ, "z");
+        return mesh(mask, CellRange.of(0, 0, 0, validX, validY, validZ), rgb, alpha);
+    }
+
+    /**
+     * 只在给定 cell-local 范围内生成表面。
+     *
+     * <p>范围来自放置作用域（见 {@link club.heiqi.qz_architect.blueprint.placement.ScopedCellRanges}）。
+     * 掩码本身仍是整个 cell 的 16³ 位图，范围只决定遍历范围与「相邻格」的判定边界——因此域边界会作为
+     * 表面的一部分被画出来，而不是被当成 cell 的实心边界。</p>
+     *
+     * @param mask  整个 cell 的体素掩码（cell-local 索引）
+     * @param range 遍历范围（半开）
+     * @param rgb   面色
+     * @param alpha 面透明度
+     * @return 网格
+     */
+    public static GhostMesh mesh(BitSet mask, CellRange range, int rgb, float alpha) {
+        Objects.requireNonNull(mask, "mask");
+        Objects.requireNonNull(range, "range");
         float red = (rgb >> 16 & 255) / 255.0F;
         float green = (rgb >> 8 & 255) / 255.0F;
         float blue = (rgb & 255) / 255.0F;
         GhostMesh.Builder output = GhostMesh.builder();
-        for (int y = 0; y < validY; y++) {
-            for (int z = 0; z < validZ; z++) {
-                for (int x = 0; x < validX; x++) {
-                    if (!occupied(mask, x, y, z, validX, validY, validZ)) {
+        for (int y = range.minY(); y < range.maxY(); y++) {
+            for (int z = range.minZ(); z < range.maxZ(); z++) {
+                for (int x = range.minX(); x < range.maxX(); x++) {
+                    if (!occupied(mask, x, y, z, range)) {
                         continue;
                     }
-                    if (!occupied(mask, x, y - 1, z, validX, validY, validZ)) {
+                    if (!occupied(mask, x, y - 1, z, range)) {
                         faceY(output, x, y, z, false, red, green, blue, alpha);
                     }
-                    if (!occupied(mask, x, y + 1, z, validX, validY, validZ)) {
+                    if (!occupied(mask, x, y + 1, z, range)) {
                         faceY(output, x, y + 1, z, true, red, green, blue, alpha);
                     }
-                    if (!occupied(mask, x, y, z - 1, validX, validY, validZ)) {
+                    if (!occupied(mask, x, y, z - 1, range)) {
                         faceZ(output, x, y, z, false, red, green, blue, alpha);
                     }
-                    if (!occupied(mask, x, y, z + 1, validX, validY, validZ)) {
+                    if (!occupied(mask, x, y, z + 1, range)) {
                         faceZ(output, x, y, z + 1, true, red, green, blue, alpha);
                     }
-                    if (!occupied(mask, x - 1, y, z, validX, validY, validZ)) {
+                    if (!occupied(mask, x - 1, y, z, range)) {
                         faceX(output, x, y, z, false, red, green, blue, alpha);
                     }
-                    if (!occupied(mask, x + 1, y, z, validX, validY, validZ)) {
+                    if (!occupied(mask, x + 1, y, z, range)) {
                         faceX(output, x + 1, y, z, true, red, green, blue, alpha);
                     }
                 }
@@ -49,8 +68,10 @@ public final class VoxelSurfaceMesher {
         return output.build();
     }
 
-    private static boolean occupied(BitSet mask, int x, int y, int z, int validX, int validY, int validZ) {
-        return x >= 0 && x < validX && y >= 0 && y < validY && z >= 0 && z < validZ
+    private static boolean occupied(BitSet mask, int x, int y, int z, CellRange range) {
+        return x >= range.minX() && x < range.maxX()
+            && y >= range.minY() && y < range.maxY()
+            && z >= range.minZ() && z < range.maxZ()
             && mask.get(CubicCell.localIndex(x, y, z));
     }
 

@@ -11,8 +11,11 @@ import club.heiqi.qz_architect.blueprint.ghost.GhostMesh;
 import club.heiqi.qz_architect.blueprint.ghost.VoxelSurfaceMesher;
 import club.heiqi.qz_architect.blueprint.model.Blueprint;
 import club.heiqi.qz_architect.blueprint.model.BlueprintHeader;
+import club.heiqi.qz_architect.blueprint.model.CellRange;
 import club.heiqi.qz_architect.blueprint.model.CubicCell;
 import club.heiqi.qz_architect.blueprint.placement.PlacementBounds;
+import club.heiqi.qz_architect.blueprint.placement.PlacementScope;
+import club.heiqi.qz_architect.blueprint.placement.ScopedCellRanges;
 import club.heiqi.qz_architect.client.render.DirectGlGhostBackend;
 import club.heiqi.qz_architect.integration.minecraft.client.MinecraftGhostModelResolver;
 import cpw.mods.fml.relauncher.Side;
@@ -21,7 +24,14 @@ import net.minecraft.client.multiplayer.ChunkProviderClient;
 import net.minecraft.client.multiplayer.WorldClient;
 import net.minecraft.world.chunk.Chunk;
 
-/** 持有一个 placement 会话的 cell mesh、冲突扫描和 GPU generation。 */
+/**
+ * 持有一个 placement 会话的 cell mesh、冲突扫描和 GPU generation。
+ *
+ * <p><b>作用域裁剪</b>：会话的层规格（{@link PlacementScope}）是「服务端实际会遍历与写入的范围」，
+ * 因此扫描、可表达性判定、冲突读数与渲染都必须落在同一个域内——域外 cell 不扫描、不编译、不渲染，
+ * 读数（{@link PlacementGhostStats}）也只统计域内格。否则面板上的「本地预检」会覆盖服务端根本不会
+ * 触碰的格，给出与事务边界不一致的数字。</p>
+ */
 @SideOnly(Side.CLIENT)
 public final class PlacementGhostPreview {
 
@@ -41,6 +51,7 @@ public final class PlacementGhostPreview {
     private final int[] unknownCounts;
     private final BitSet reportedScanFailures;
     private final Queue<Integer> conflictQueue = new ArrayDeque<Integer>();
+    private ScopedCellRanges ranges;
     private long modelGeneration = 1L;
     private long conflictGeneration = 1L;
     private int nextModelCell;
@@ -58,6 +69,7 @@ public final class PlacementGhostPreview {
         blueprint = session.getBlueprint();
         header = blueprint.getHeader();
         compiler = new CellGhostMeshCompiler(blueprint);
+        ranges = ScopedCellRanges.of(session.scope(), header);
         int count = Math.toIntExact(header.getCellCount());
         backend = new DirectGlGhostBackend(count);
         occupied = new BitSet[count];
@@ -81,36 +93,38 @@ public final class PlacementGhostPreview {
 
     public void scanNextCell(WorldClient world) {
         syncOrigin();
+        syncScope();
         int cellIndex = nextScanCell;
         nextScanCell = (nextScanCell + 1) % occupied.length;
-        int validX = validSize(header.getSizeX(), header.getCellX(cellIndex));
-        int validY = validSize(header.getSizeY(), header.getCellY(cellIndex));
-        int validZ = validSize(header.getSizeZ(), header.getCellZ(cellIndex));
-        int worldX = originX + (int) header.getCellX(cellIndex) * CubicCell.EDGE;
-        int worldY = originY + (int) header.getCellY(cellIndex) * CubicCell.EDGE;
-        int worldZ = originZ + (int) header.getCellZ(cellIndex) * CubicCell.EDGE;
+        CellRange range = ranges.range(cellIndex);
         BitSet nextOccupied = new BitSet(CubicCell.VOLUME);
         BitSet nextUnknown = new BitSet(CubicCell.VOLUME);
-        try {
-            if (!chunksLoaded(world, worldX, worldZ, validX, validZ)) {
-                fill(nextUnknown, validX, validY, validZ);
-            } else {
-                for (int y = 0; y < validY; y++) {
-                    for (int z = 0; z < validZ; z++) {
-                        for (int x = 0; x < validX; x++) {
-                            if (!world.isAirBlock(worldX + x, worldY + y, worldZ + z)) {
-                                nextOccupied.set(CubicCell.localIndex(x, y, z));
+        if (range != null) {
+            int cellX = originX + (int) header.getCellX(cellIndex) * CubicCell.EDGE;
+            int cellY = originY + (int) header.getCellY(cellIndex) * CubicCell.EDGE;
+            int cellZ = originZ + (int) header.getCellZ(cellIndex) * CubicCell.EDGE;
+            try {
+                if (!chunksLoaded(
+                    world, cellX + range.minX(), cellZ + range.minZ(), range.widthX(), range.widthZ())) {
+                    fill(nextUnknown, range);
+                } else {
+                    for (int y = range.minY(); y < range.maxY(); y++) {
+                        for (int z = range.minZ(); z < range.maxZ(); z++) {
+                            for (int x = range.minX(); x < range.maxX(); x++) {
+                                if (!world.isAirBlock(cellX + x, cellY + y, cellZ + z)) {
+                                    nextOccupied.set(CubicCell.localIndex(x, y, z));
+                                }
                             }
                         }
                     }
                 }
-            }
-            reportedScanFailures.clear(cellIndex);
-        } catch (RuntimeException | LinkageError failure) {
-            fill(nextUnknown, validX, validY, validZ);
-            if (!reportedScanFailures.get(cellIndex)) {
-                reportedScanFailures.set(cellIndex);
-                QzArchitect.LOG.warn("Ghost conflict scan marked cell " + cellIndex + " as unknown", failure);
+                reportedScanFailures.clear(cellIndex);
+            } catch (RuntimeException | LinkageError failure) {
+                fill(nextUnknown, range);
+                if (!reportedScanFailures.get(cellIndex)) {
+                    reportedScanFailures.set(cellIndex);
+                    QzArchitect.LOG.warn("Ghost conflict scan marked cell " + cellIndex + " as unknown", failure);
+                }
             }
         }
         if (!nextOccupied.equals(occupied[cellIndex]) || !nextUnknown.equals(unknown[cellIndex])) {
@@ -128,15 +142,19 @@ public final class PlacementGhostPreview {
 
     public void compileNextCell() {
         syncOrigin();
+        syncScope();
         if (conflictTurn && compileQueuedConflict()) {
             conflictTurn = false;
             return;
         }
+        while (nextModelCell < occupied.length && ranges.range(nextModelCell) == null) {
+            nextModelCell++;
+        }
         if (nextModelCell < occupied.length) {
             int cell = nextModelCell++;
-            Result result = compiler.compile(cell, resolver);
-            GhostMesh diagnostic = VoxelSurfaceMesher.mesh(
-                result.getUnsupported(), result.getValidX(), result.getValidY(), result.getValidZ(), 0xFF26D9, 1.0F);
+            CellRange range = ranges.range(cell);
+            Result result = compiler.compile(cell, resolver, range);
+            GhostMesh diagnostic = VoxelSurfaceMesher.mesh(result.getUnsupported(), result.getRange(), 0xFF26D9, 1.0F);
             backend.compileModel(cell, result.getMesh(), diagnostic, modelGeneration);
             totalUnsupported -= unsupportedCounts[cell];
             unsupportedCounts[cell] = result.getUnsupportedCount();
@@ -149,6 +167,7 @@ public final class PlacementGhostPreview {
 
     public void render(double renderX, double renderY, double renderZ, int atlasTexture) {
         syncOrigin();
+        syncScope();
         backend.render(header, originX, originY, originZ, renderX, renderY, renderZ,
             atlasTexture, session.isForce(), modelGeneration, conflictGeneration);
     }
@@ -172,24 +191,24 @@ public final class PlacementGhostPreview {
     /**
      * 只读统计快照（本地预检读数）。
      *
-     * <p>总数、占用数、未知数都是增量维护的计数，取快照不遍历 BitSet，
-     * 可以在每帧调用。</p>
+     * <p>总数、占用数、未知数都是增量维护的计数，取快照不遍历 BitSet，可以在每帧调用；
+     * 口径是<b>当前作用域内</b>的格数（层规格下不等于整份蓝图体积）。</p>
      */
     public PlacementGhostStats stats() {
-        return new PlacementGhostStats(
-            totalVolume(), totalOccupied, totalUnknown, totalUnsupported);
+        return new PlacementGhostStats(ranges.volume(), totalOccupied, totalUnknown, totalUnsupported);
     }
 
     private void compileConflict(int cell) {
-        int validX = validSize(header.getSizeX(), header.getCellX(cell));
-        int validY = validSize(header.getSizeY(), header.getCellY(cell));
-        int validZ = validSize(header.getSizeZ(), header.getCellZ(cell));
+        CellRange range = ranges.range(cell);
+        if (range == null) {
+            return;
+        }
         BitSet occupiedMask = occupied[cell] == null ? new BitSet(CubicCell.VOLUME) : occupied[cell];
         BitSet unknownMask = unknown[cell] == null ? new BitSet(CubicCell.VOLUME) : unknown[cell];
         backend.compileConflict(
             cell,
-            VoxelSurfaceMesher.mesh(occupiedMask, validX, validY, validZ, 0xFFFFFF, 1.0F),
-            VoxelSurfaceMesher.mesh(unknownMask, validX, validY, validZ, 0xFFFFFF, 1.0F),
+            VoxelSurfaceMesher.mesh(occupiedMask, range, 0xFFFFFF, 1.0F),
+            VoxelSurfaceMesher.mesh(unknownMask, range, 0xFFFFFF, 1.0F),
             conflictGeneration);
     }
 
@@ -217,6 +236,37 @@ public final class PlacementGhostPreview {
         initializeUnknown();
     }
 
+    /**
+     * 作用域（层规格）变化时重建。
+     *
+     * <p>与 {@link #syncOrigin()} 分开：原点变化不改域，作用域变化会改变哪些 cell 有效，且必须释放
+     * 域外 cell 已编译的显示列表——否则旧模型会留在 GPU 上继续被渲染（内容是对的，但属于用户已经
+     * 排除的层）。</p>
+     */
+    private void syncScope() {
+        PlacementScope next = session.scope();
+        if (next.equals(ranges.getScope())) {
+            return;
+        }
+        ranges = ScopedCellRanges.of(next, header);
+        invalidateModels();
+        conflictGeneration++;
+        if (conflictGeneration == 0L) {
+            conflictGeneration = 1L;
+        }
+        nextScanCell = 0;
+        conflictQueue.clear();
+        reportedScanFailures.clear();
+        for (int cell = 0; cell < occupied.length; cell++) {
+            if (!ranges.isInScope(cell)) {
+                backend.clearCell(cell);
+            }
+            conflictDirty[cell] = false;
+            conflictQueued[cell] = false;
+        }
+        initializeUnknown();
+    }
+
     private boolean compileQueuedConflict() {
         Integer queued = conflictQueue.poll();
         if (queued == null) {
@@ -237,19 +287,19 @@ public final class PlacementGhostPreview {
         for (int cell = 0; cell < unknown.length; cell++) {
             occupied[cell] = new BitSet(CubicCell.VOLUME);
             unknown[cell] = new BitSet(CubicCell.VOLUME);
-            int validX = validSize(header.getSizeX(), header.getCellX(cell));
-            int validY = validSize(header.getSizeY(), header.getCellY(cell));
-            int validZ = validSize(header.getSizeZ(), header.getCellZ(cell));
-            fill(unknown[cell], validX, validY, validZ);
             occupiedCounts[cell] = 0;
-            unknownCounts[cell] = validX * validY * validZ;
+            CellRange range = ranges.range(cell);
+            if (range == null) {
+                unknownCounts[cell] = 0;
+                conflictDirty[cell] = false;
+                conflictQueued[cell] = false;
+                continue;
+            }
+            fill(unknown[cell], range);
+            unknownCounts[cell] = (int) range.volume();
             totalUnknown += unknownCounts[cell];
             markConflictDirty(cell);
         }
-    }
-
-    private long totalVolume() {
-        return header.getSizeX() * header.getSizeY() * header.getSizeZ();
     }
 
     private void markConflictDirty(int cell) {
@@ -280,14 +330,10 @@ public final class PlacementGhostPreview {
         return true;
     }
 
-    private static int validSize(long total, long cellCoordinate) {
-        return (int) Math.min(CubicCell.EDGE, total - cellCoordinate * CubicCell.EDGE);
-    }
-
-    private static void fill(BitSet target, int validX, int validY, int validZ) {
-        for (int y = 0; y < validY; y++) {
-            for (int z = 0; z < validZ; z++) {
-                for (int x = 0; x < validX; x++) {
+    private static void fill(BitSet target, CellRange range) {
+        for (int y = range.minY(); y < range.maxY(); y++) {
+            for (int z = range.minZ(); z < range.maxZ(); z++) {
+                for (int x = range.minX(); x < range.maxX(); x++) {
                     target.set(CubicCell.localIndex(x, y, z));
                 }
             }

@@ -4,6 +4,7 @@ import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
@@ -27,6 +28,7 @@ import club.heiqi.qz_architect.blueprint.model.CubicCell;
 import club.heiqi.qz_architect.blueprint.model.PaletteIdVolume;
 import club.heiqi.qz_architect.blueprint.placement.PlacementBounds;
 import club.heiqi.qz_architect.blueprint.placement.PlacementMode;
+import club.heiqi.qz_architect.blueprint.placement.PlacementScope;
 import club.heiqi.qz_architect.blueprint.transform.OrthogonalTransform;
 import club.heiqi.qz_architect.client.placement.BlueprintFileLoader.Entry;
 import club.heiqi.qz_architect.client.placement.BlueprintFileLoader.LoadedBlueprint;
@@ -180,6 +182,69 @@ public class ClientPlacementFilesAndSessionTest {
             loaded,
             0,
             PlacementBounds.at(0, 0, 0, 1, 2, 2)));
+    }
+
+    @Test
+    public void sessionScopeAndScopedBoundsFollowTheLayerSpec() throws Exception {
+        Path game = temporaryFolder.newFolder("scope-game").toPath();
+        writeBlueprint(game, "scope.qzbp", fullBlueprint("scope", 17, 17, 17));
+        BlueprintFileLoader loader = new BlueprintFileLoader(game);
+        LoadedBlueprint loaded = loader.load(loader.list().get(0));
+        ClientPlacementSession session = new ClientPlacementSession(
+            loaded,
+            0,
+            PlacementBounds.at(10, 20, 30, 17, 17, 17));
+
+        // 无层规格即满域：作用域就是整份蓝图，外框保持同一个 bounds 实例。
+        assertEquals(PlacementScope.full(17, 17, 17), session.scope());
+        assertSame(session.getBounds(), session.scopedBounds());
+
+        // 层 16 落在作用轴上：作用域原点按层偏移推移，尺寸收缩为该层。
+        session.setLayer(PlacementScope.AXIS_Y, 16, 16);
+        assertEquals(PlacementScope.of(PlacementScope.AXIS_Y, 16, 16, 17, 17, 17), session.scope());
+        PlacementBounds scoped = session.scopedBounds();
+        assertEquals(10, scoped.minX());
+        assertEquals(36, scoped.minY());
+        assertEquals(30, scoped.minZ());
+        assertEquals(17L, scoped.sizeX());
+        assertEquals(1L, scoped.sizeY());
+        assertEquals(17L, scoped.sizeZ());
+
+        // 层号必须落在变换后尺寸内，越界在入口就拒绝（而不是留到预览路径抛异常）。
+        assertThrows(IllegalArgumentException.class, () -> session.setLayer(PlacementScope.AXIS_Y, 17, 17));
+
+        session.clearLayer();
+        assertEquals(PlacementScope.full(17, 17, 17), session.scope());
+        assertSame(session.getBounds(), session.scopedBounds());
+    }
+
+    @Test
+    public void layerSpecIsDroppedWhenATransformShortensTheAxis() throws Exception {
+        Path game = temporaryFolder.newFolder("layer-transform-game").toPath();
+        writeBlueprint(game, "layer-transform.qzbp", emptyBlueprint("layer-transform", 2, 3, 4));
+        BlueprintFileLoader loader = new BlueprintFileLoader(game);
+        LoadedBlueprint loaded = loader.load(loader.list().get(0));
+        ClientPlacementSession session = new ClientPlacementSession(
+            loaded,
+            0,
+            PlacementBounds.at(10, 20, 30, 2, 3, 4));
+
+        session.setLayer(PlacementScope.AXIS_Y, 2, 2);
+        assertTrue(session.hasLayer());
+
+        // 绕 Y 旋转：Y 尺寸仍为 3，层 2 仍合法，层规格保留。
+        session.applyTransform(OrthogonalTransform.quarterTurnY());
+        assertTrue(session.hasLayer());
+        assertEquals(3L, session.getBounds().sizeY());
+
+        // 绕 Z 旋转：原 X 尺寸成为新 Y 高度（3 -> 2），层 2 越界即失效——静态的层规格必须有失效通道，
+        // 否则 scope() 会构造出越界作用域并在预览路径抛异常。
+        session.resetTransform();
+        session.setLayer(PlacementScope.AXIS_Y, 2, 2);
+        session.applyTransform(OrthogonalTransform.quarterTurnZ());
+        assertFalse(session.hasLayer());
+        assertEquals(PlacementScope.full(3, 2, 4), session.scope());
+        assertSame(session.getBounds(), session.scopedBounds());
     }
 
     @Test
@@ -340,6 +405,16 @@ public class ClientPlacementFilesAndSessionTest {
 
     private static Blueprint emptyBlueprint(String path, long sizeX, long sizeY, long sizeZ) {
         return namedBlueprint(path, "Test", sizeX, sizeY, sizeZ);
+    }
+
+    /** 覆盖全部派生 cell 的空蓝图（跨 16 边界的尺寸需要多个 cell）。 */
+    private static Blueprint fullBlueprint(String path, long sizeX, long sizeY, long sizeZ) {
+        BlueprintHeader header = new BlueprintHeader(ContentId.parse("test:" + path), "Test", sizeX, sizeY, sizeZ);
+        Blueprint.Builder builder = Blueprint.builder(header);
+        for (long cell = 0L; cell < header.getCellCount(); cell++) {
+            builder.append(emptyCell());
+        }
+        return builder.build();
     }
 
     private static Blueprint namedBlueprint(String path, String name, long sizeX, long sizeY, long sizeZ) {

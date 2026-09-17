@@ -6,6 +6,7 @@ import java.util.Objects;
 import club.heiqi.qz_architect.blueprint.model.Blueprint;
 import club.heiqi.qz_architect.blueprint.model.BlueprintHeader;
 import club.heiqi.qz_architect.blueprint.model.BlueprintState;
+import club.heiqi.qz_architect.blueprint.model.CellRange;
 import club.heiqi.qz_architect.blueprint.model.CubicCell;
 
 /** 编译一个逻辑 CubicCell，并保留未支持状态的位置。 */
@@ -20,24 +21,39 @@ public final class CellGhostMeshCompiler {
         header = blueprint.getHeader();
     }
 
+    /** 编译整个 cell 的有效范围（无作用域裁剪时的入口）。 */
     public Result compile(long cellIndex, GhostModelResolver resolver) {
+        return compile(cellIndex, resolver, fullRange(cellIndex));
+    }
+
+    /**
+     * 编译 cell 的指定局部范围。
+     *
+     * <p>范围来自放置作用域（见 {@link club.heiqi.qz_architect.blueprint.placement.ScopedCellRanges}）：
+     * 域内 cell 只有作用轴上的范围被收窄，域外格既不进网格也不进不可表达计数——客户端预览因此与
+     * 服务端实际遍历的槽位同域。</p>
+     *
+     * @param cellIndex cell 线性索引
+     * @param resolver  模型解析器
+     * @param range     cell-local 半开范围
+     * @return 编译结果
+     */
+    public Result compile(long cellIndex, GhostModelResolver resolver, CellRange range) {
         Objects.requireNonNull(resolver, "resolver");
+        Objects.requireNonNull(range, "range");
         long cellX = header.getCellX(cellIndex);
         long cellY = header.getCellY(cellIndex);
         long cellZ = header.getCellZ(cellIndex);
         long startX = cellX * CubicCell.EDGE;
         long startY = cellY * CubicCell.EDGE;
         long startZ = cellZ * CubicCell.EDGE;
-        int validX = validSize(header.getSizeX(), startX);
-        int validY = validSize(header.getSizeY(), startY);
-        int validZ = validSize(header.getSizeZ(), startZ);
         CubicCell cell = blueprint.getCell(cellIndex);
         GhostMesh.Builder mesh = GhostMesh.builder();
         BitSet unsupported = new BitSet(CubicCell.VOLUME);
 
-        for (int y = 0; y < validY; y++) {
-            for (int z = 0; z < validZ; z++) {
-                for (int x = 0; x < validX; x++) {
+        for (int y = range.minY(); y < range.maxY(); y++) {
+            for (int z = range.minZ(); z < range.maxZ(); z++) {
+                for (int x = range.minX(); x < range.maxX(); x++) {
                     BlueprintState state = cell.getState(x, y, z);
                     if (state.isEmpty()) {
                         continue;
@@ -49,7 +65,15 @@ public final class CellGhostMeshCompiler {
                 }
             }
         }
-        return new Result(mesh.build(), unsupported, validX, validY, validZ);
+        return new Result(mesh.build(), unsupported, range);
+    }
+
+    /** cell 的全部有效范围（末列 cell 可能不足 16）。 */
+    private CellRange fullRange(long cellIndex) {
+        return CellRange.of(0, 0, 0,
+            validSize(header.getSizeX(), header.getCellX(cellIndex) * CubicCell.EDGE),
+            validSize(header.getSizeY(), header.getCellY(cellIndex) * CubicCell.EDGE),
+            validSize(header.getSizeZ(), header.getCellZ(cellIndex) * CubicCell.EDGE));
     }
 
     private static int validSize(long total, long start) {
@@ -60,16 +84,12 @@ public final class CellGhostMeshCompiler {
 
         private final GhostMesh mesh;
         private final BitSet unsupported;
-        private final int validX;
-        private final int validY;
-        private final int validZ;
+        private final CellRange range;
 
-        private Result(GhostMesh mesh, BitSet unsupported, int validX, int validY, int validZ) {
+        private Result(GhostMesh mesh, BitSet unsupported, CellRange range) {
             this.mesh = mesh;
             this.unsupported = (BitSet) unsupported.clone();
-            this.validX = validX;
-            this.validY = validY;
-            this.validZ = validZ;
+            this.range = range;
         }
 
         public GhostMesh getMesh() {
@@ -84,16 +104,9 @@ public final class CellGhostMeshCompiler {
             return unsupported.cardinality();
         }
 
-        public int getValidX() {
-            return validX;
-        }
-
-        public int getValidY() {
-            return validY;
-        }
-
-        public int getValidZ() {
-            return validZ;
+        /** @return 本次编译的范围（作用域裁剪后的 cell-local 半开范围） */
+        public CellRange getRange() {
+            return range;
         }
     }
 

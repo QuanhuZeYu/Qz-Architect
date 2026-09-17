@@ -12,6 +12,7 @@ import org.junit.Test;
 import club.heiqi.qz_architect.blueprint.model.Blueprint;
 import club.heiqi.qz_architect.blueprint.model.BlueprintHeader;
 import club.heiqi.qz_architect.blueprint.model.BlueprintState;
+import club.heiqi.qz_architect.blueprint.model.CellRange;
 import club.heiqi.qz_architect.blueprint.model.ContentId;
 import club.heiqi.qz_architect.blueprint.model.CubicCell;
 import club.heiqi.qz_architect.blueprint.model.PaletteIdVolume;
@@ -86,11 +87,21 @@ public class GhostMeshTest {
 
         assertEquals(1, first.getMesh().getQuadCount());
         assertEquals(0, first.getUnsupportedCount());
-        assertEquals(16, first.getValidX());
+        assertEquals(16, first.getRange().widthX());
         assertEquals(0, second.getMesh().getQuadCount());
         assertEquals(1, second.getUnsupportedCount());
-        assertEquals(1, second.getValidX());
+        assertEquals(1, second.getRange().widthX());
         assertEquals(1, second.getUnsupported().cardinality());
+
+        // 作用域裁剪：同一次编译按 cell-local 范围收窄，范围外的格既不进网格也不进不可表达计数。
+        CellGhostMeshCompiler.Result scoped = compiler.compile(0, resolver, CellRange.of(0, 0, 0, 1, 1, 1));
+        assertEquals(1, scoped.getMesh().getQuadCount());
+        assertEquals(0, scoped.getUnsupportedCount());
+        assertEquals(CellRange.of(0, 0, 0, 1, 1, 1), scoped.getRange());
+
+        CellGhostMeshCompiler.Result excluded = compiler.compile(0, resolver, CellRange.of(1, 0, 0, 2, 1, 1));
+        assertEquals(0, excluded.getMesh().getQuadCount());
+        assertEquals(0, excluded.getUnsupportedCount());
     }
 
     private static CubicCell cellWith(BlueprintState state) {
