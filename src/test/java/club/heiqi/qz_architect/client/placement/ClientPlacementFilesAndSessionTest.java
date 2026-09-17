@@ -55,7 +55,7 @@ public class ClientPlacementFilesAndSessionTest {
         writeBlueprintAt(secondLevel.resolve("deep.qzbp"), blueprint);
 
         BlueprintFileLoader loader = new BlueprintFileLoader(game);
-        List<Entry> entries = loader.list();
+        List<Entry> entries = loader.list().getEntries();
 
         assertEquals(directory.toAbsolutePath().normalize(), loader.getDirectory());
         assertEquals(3, entries.size());
@@ -67,8 +67,30 @@ public class ClientPlacementFilesAndSessionTest {
         assertEquals(Files.size(entries.get(1).getPath()), entries.get(1).getByteLength());
         assertTrue(entries.get(1).getLastModifiedMillis() > 0L);
         assertNotNull(entries.get(1).getHeader());
-        assertTrue(Files.exists(secondLevel.resolve("deep.qzbp")));
+        assertEquals("castle/tower.qzbp", entries.get(1).getLocationLabel());
+        assertEquals("Alpha.qzbp", entries.get(0).getLocationLabel());
+        // 二级分组里的文件必须不在列表里（断言「没被列出来」，而不是断言刚写进去的文件存在）。
+        Path deepFile = secondLevel.resolve("deep.qzbp").toAbsolutePath().normalize();
+        for (Entry listed : entries) {
+            assertFalse("二级分组的文件不该被列出：" + listed.getPath(), deepFile.equals(listed.getPath()));
+        }
         assertThrows(UnsupportedOperationException.class, () -> entries.clear());
+    }
+
+    @Test
+    public void groupEntriesSkipDirectoriesNamedLikeBlueprintsAndReportCompleteness() throws Exception {
+        Path game = temporaryFolder.newFolder("group-shape-game").toPath();
+        Path group = Files.createDirectories(blueprintDirectory(game).resolve("castle"));
+        writeBlueprintAt(group.resolve("tower.qzbp"), emptyBlueprint("tower", 1, 1, 1));
+        // 分组里一个名字像蓝图的**目录**：不是普通文件，不该进列表（根目录那份同名用例见既有测试）。
+        Files.createDirectory(group.resolve("directory.qzbp"));
+
+        BlueprintFileLoader.Listing listing = new BlueprintFileLoader(game).list();
+
+        assertEquals(1, listing.getEntries().size());
+        assertEquals("tower.qzbp", listing.getEntries().get(0).getFileName());
+        assertTrue(listing.isComplete());
+        assertTrue(listing.getUnreadableGroups().isEmpty());
     }
 
     @Test
@@ -79,7 +101,7 @@ public class ClientPlacementFilesAndSessionTest {
         writeBlueprintAt(grouped, namedBlueprint("tower", "塔", 2, 2, 2));
 
         BlueprintFileLoader loader = new BlueprintFileLoader(game);
-        Entry entry = loader.list().get(0);
+        Entry entry = loader.list().getEntries().get(0);
 
         assertEquals("城堡", entry.getGroup());
         assertEquals("塔", entry.getDisplayName());
@@ -98,7 +120,7 @@ public class ClientPlacementFilesAndSessionTest {
         Blueprint blueprint = emptyBlueprint("valid", 2, 2, 2);
         Path path = writeBlueprint(game, "valid.qzbp", blueprint);
         BlueprintFileLoader loader = new BlueprintFileLoader(game);
-        LoadedBlueprint loaded = loader.load(loader.list().get(0));
+        LoadedBlueprint loaded = loader.load(loader.list().getEntries().get(0));
 
         assertEquals(path.toAbsolutePath().normalize(), loaded.getPath());
         assertEquals("valid.qzbp", loaded.getFileName());
@@ -109,7 +131,7 @@ public class ClientPlacementFilesAndSessionTest {
         assertArrayEquals(expected, loaded.getQzbp());
 
         Files.write(path, new byte[] { 0 }, StandardOpenOption.APPEND);
-        assertThrows(java.io.IOException.class, () -> loader.load(loader.list().get(0)));
+        assertThrows(java.io.IOException.class, () -> loader.load(loader.list().getEntries().get(0)));
     }
 
     @Test
@@ -119,7 +141,7 @@ public class ClientPlacementFilesAndSessionTest {
         Files.createDirectories(emptyDirectory);
         Files.write(emptyDirectory.resolve("empty.qzbp"), new byte[0]);
         BlueprintFileLoader emptyLoader = new BlueprintFileLoader(emptyGame);
-        assertThrows(java.io.IOException.class, () -> emptyLoader.load(emptyLoader.list().get(0)));
+        assertThrows(java.io.IOException.class, () -> emptyLoader.load(emptyLoader.list().getEntries().get(0)));
 
         Path largeGame = temporaryFolder.newFolder("large-game").toPath();
         Path largeDirectory = blueprintDirectory(largeGame);
@@ -129,14 +151,14 @@ public class ClientPlacementFilesAndSessionTest {
             file.setLength((long) Integer.MAX_VALUE + 1L);
         }
         BlueprintFileLoader largeLoader = new BlueprintFileLoader(largeGame);
-        assertThrows(java.io.IOException.class, () -> largeLoader.load(largeLoader.list().get(0)));
+        assertThrows(java.io.IOException.class, () -> largeLoader.load(largeLoader.list().getEntries().get(0)));
     }
 
     @Test
     public void sessionKeepsTransientPlacementStateAndLocksDuringSubmit() throws Exception {
         Path game = temporaryFolder.newFolder("session-game").toPath();
         writeBlueprint(game, "session.qzbp", emptyBlueprint("session", 2, 2, 2));
-        LoadedBlueprint loaded = new BlueprintFileLoader(game).load(new BlueprintFileLoader(game).list().get(0));
+        LoadedBlueprint loaded = new BlueprintFileLoader(game).load(new BlueprintFileLoader(game).list().getEntries().get(0));
         ClientPlacementSession session = new ClientPlacementSession(
             loaded,
             7,
@@ -180,7 +202,7 @@ public class ClientPlacementFilesAndSessionTest {
         Path game = temporaryFolder.newFolder("player-space-game").toPath();
         writeBlueprint(game, "player-space.qzbp", emptyBlueprint("player-space", 2, 2, 2));
         BlueprintFileLoader loader = new BlueprintFileLoader(game);
-        LoadedBlueprint loaded = loader.load(loader.list().get(0));
+        LoadedBlueprint loaded = loader.load(loader.list().getEntries().get(0));
 
         assertPlayerMove(loaded, 0.0F, 0, 0, 1, 10, 20, 31);
         assertPlayerMove(loaded, 90.0F, 0, 0, 1, 9, 20, 30);
@@ -205,7 +227,7 @@ public class ClientPlacementFilesAndSessionTest {
         Path game = temporaryFolder.newFolder("bounds-game").toPath();
         writeBlueprint(game, "bounds.qzbp", emptyBlueprint("bounds", 2, 2, 2));
         BlueprintFileLoader loader = new BlueprintFileLoader(game);
-        LoadedBlueprint loaded = loader.load(loader.list().get(0));
+        LoadedBlueprint loaded = loader.load(loader.list().getEntries().get(0));
 
         assertThrows(IllegalArgumentException.class, () -> new ClientPlacementSession(
             loaded,
@@ -218,7 +240,7 @@ public class ClientPlacementFilesAndSessionTest {
         Path game = temporaryFolder.newFolder("scope-game").toPath();
         writeBlueprint(game, "scope.qzbp", fullBlueprint("scope", 17, 17, 17));
         BlueprintFileLoader loader = new BlueprintFileLoader(game);
-        LoadedBlueprint loaded = loader.load(loader.list().get(0));
+        LoadedBlueprint loaded = loader.load(loader.list().getEntries().get(0));
         ClientPlacementSession session = new ClientPlacementSession(
             loaded,
             0,
@@ -252,7 +274,7 @@ public class ClientPlacementFilesAndSessionTest {
         Path game = temporaryFolder.newFolder("layer-transform-game").toPath();
         writeBlueprint(game, "layer-transform.qzbp", emptyBlueprint("layer-transform", 2, 3, 4));
         BlueprintFileLoader loader = new BlueprintFileLoader(game);
-        LoadedBlueprint loaded = loader.load(loader.list().get(0));
+        LoadedBlueprint loaded = loader.load(loader.list().getEntries().get(0));
         ClientPlacementSession session = new ClientPlacementSession(
             loaded,
             0,
@@ -281,7 +303,7 @@ public class ClientPlacementFilesAndSessionTest {
         Path game = temporaryFolder.newFolder("transform-game").toPath();
         writeBlueprint(game, "transform.qzbp", emptyBlueprint("transform", 2, 3, 4));
         BlueprintFileLoader loader = new BlueprintFileLoader(game);
-        LoadedBlueprint loaded = loader.load(loader.list().get(0));
+        LoadedBlueprint loaded = loader.load(loader.list().getEntries().get(0));
         ClientPlacementSession session = new ClientPlacementSession(
             loaded,
             0,
@@ -311,7 +333,7 @@ public class ClientPlacementFilesAndSessionTest {
         Path game = temporaryFolder.newFolder("undo-game").toPath();
         writeBlueprint(game, "undo.qzbp", emptyBlueprint("undo", 2, 3, 4));
         BlueprintFileLoader loader = new BlueprintFileLoader(game);
-        LoadedBlueprint loaded = loader.load(loader.list().get(0));
+        LoadedBlueprint loaded = loader.load(loader.list().getEntries().get(0));
         ClientPlacementSession session = new ClientPlacementSession(
             loaded,
             0,
@@ -343,7 +365,7 @@ public class ClientPlacementFilesAndSessionTest {
         Path game = temporaryFolder.newFolder("step-game").toPath();
         writeBlueprint(game, "step.qzbp", emptyBlueprint("step", 2, 2, 2));
         BlueprintFileLoader loader = new BlueprintFileLoader(game);
-        LoadedBlueprint loaded = loader.load(loader.list().get(0));
+        LoadedBlueprint loaded = loader.load(loader.list().getEntries().get(0));
         ClientPlacementSession session = new ClientPlacementSession(
             loaded,
             0,
@@ -373,7 +395,7 @@ public class ClientPlacementFilesAndSessionTest {
         Files.write(blueprintDirectory(game).resolve("garbage.qzbp"), new byte[] { 1, 2, 3, 4 });
 
         BlueprintFileLoader loader = new BlueprintFileLoader(game);
-        List<Entry> entries = loader.list();
+        List<Entry> entries = loader.list().getEntries();
 
         assertEquals(2, entries.size());
         assertEquals("garbage.qzbp", entries.get(0).getFileName());
@@ -389,7 +411,7 @@ public class ClientPlacementFilesAndSessionTest {
         writeBlueprint(game, "legacy.qzbp", namedBlueprint("legacy", longName, 1, 1, 1));
 
         BlueprintFileLoader loader = new BlueprintFileLoader(game);
-        Entry entry = loader.list().get(0);
+        Entry entry = loader.list().getEntries().get(0);
 
         assertEquals(longName, entry.getDisplayName());
         assertEquals(longName, loader.readHeader(entry.getPath()).getName());

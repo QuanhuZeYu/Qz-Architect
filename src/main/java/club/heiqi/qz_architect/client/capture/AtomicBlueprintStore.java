@@ -193,11 +193,19 @@ public final class AtomicBlueprintStore {
             uniqueCopyStem(targetDirectory, fileStemOf(normalized.getFileName().toString())));
     }
 
+    /**
+     * 去掉 {@code .qzbp} 后缀。
+     *
+     * <p>大小写不敏感地比对后缀：Windows 上目录列举的 {@code *.qzbp} 通配本身不区分大小写，
+     * {@code HOUSE.QZBP} 会被列出来、也能读能改名，若这里按 {@code endsWith(".qzbp")} 严格匹配，
+     * 复制就会把它当「没有后缀」再判词干非法——同一种文件读允许、写拒绝。</p>
+     */
     private static String fileStemOf(String fileName) {
         String suffix = ".qzbp";
-        return fileName.endsWith(suffix)
-            ? fileName.substring(0, fileName.length() - suffix.length())
-            : fileName;
+        return fileName.length() > suffix.length()
+            && fileName.regionMatches(true, fileName.length() - suffix.length(), suffix, 0, suffix.length())
+                ? fileName.substring(0, fileName.length() - suffix.length())
+                : fileName;
     }
 
     /**
@@ -285,8 +293,12 @@ public final class AtomicBlueprintStore {
     }
 
     private Path rewriteInPlace(Path target, BlueprintHeader header, final Blueprint blueprint) throws IOException {
-        Files.createDirectories(directory);
-        Path temporary = Files.createTempFile(directory, ".qzbp-", ".tmp");
+        // 临时文件建在**目标所在目录**而不是根目录：同目录才保证 ATOMIC_MOVE 可用，否则会退化成
+        // Files.move 的非原子分支（先删目标再复制，中途失败原件不保），与 javadoc 承诺的
+        // 「原文件保持不变，原子性由替换保证」相悖。
+        Path parent = target.getParent();
+        Files.createDirectories(parent == null ? directory : parent);
+        Path temporary = Files.createTempFile(parent == null ? directory : parent, ".qzbp-", ".tmp");
         boolean moved = false;
         try {
             try (FileOutputStream fileOutput = new FileOutputStream(temporary.toFile());

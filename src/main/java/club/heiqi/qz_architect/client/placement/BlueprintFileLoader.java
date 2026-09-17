@@ -3,6 +3,7 @@ package club.heiqi.qz_architect.client.placement;
 import java.io.BufferedInputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.nio.file.DirectoryIteratorException;
 import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
@@ -28,6 +29,9 @@ import club.heiqi.qz_architect.client.capture.BlueprintPaths;
  *
  * <p>列举范围 = 根目录直属文件 + <b>一层</b>分组子目录内的文件（路径规则见 {@link BlueprintPaths}）：
  * 玩家手工把蓝图归进子目录之后，档案界面照样列得出来、管得了。</p>
+ *
+ * <p>{@link #list()} 返回 {@link Listing} 而不是裸列表：分组可能读不出来，界面必须能区分
+ * 「文件本来就不在」与「那个分组没读出来」，不能把读取失败静默说成正常。</p>
  */
 public final class BlueprintFileLoader {
 
@@ -38,9 +42,9 @@ public final class BlueprintFileLoader {
         directory = gameDirectory.resolve("qz_architect").resolve("blueprints").toAbsolutePath().normalize();
     }
 
-    public List<Entry> list() throws IOException {
+    public Listing list() throws IOException {
         if (!Files.exists(directory, LinkOption.NOFOLLOW_LINKS)) {
-            return Collections.emptyList();
+            return new Listing(Collections.<Entry>emptyList(), Collections.<String>emptyList());
         }
         if (!Files.isDirectory(directory, LinkOption.NOFOLLOW_LINKS) || Files.isSymbolicLink(directory)) {
             throw new IOException("Blueprint path is not a regular directory: " + directory);
@@ -48,38 +52,62 @@ public final class BlueprintFileLoader {
 
         List<Entry> entries = new ArrayList<Entry>();
         collectInto(entries, directory);
-        // 一层分组：只下探真实目录（符号链接不算），不再更深——分组刻意不做嵌套。
+        // 一层分组：只下探「真实的一层子目录」——符号链接与 Windows junction 都不算（见
+        // BlueprintPaths#isRealGroup），也不再更深：分组刻意不做嵌套。
+        List<String> unreadableGroups = new ArrayList<String>();
         try (DirectoryStream<Path> groups = Files.newDirectoryStream(directory)) {
             for (Path group : groups) {
-                if (Files.isSymbolicLink(group) || !Files.isDirectory(group, LinkOption.NOFOLLOW_LINKS)) {
+                if (!BlueprintPaths.isRealGroup(group)) {
                     continue;
                 }
-                collectGroup(entries, group);
+                collectGroup(entries, group, unreadableGroups);
             }
         }
-        Collections.sort(entries, new Comparator<Entry>() {
-
-            @Override
-            public int compare(Entry first, Entry second) {
-                int insensitive = first.getFileName().toLowerCase(Locale.ROOT)
-                    .compareTo(second.getFileName().toLowerCase(Locale.ROOT));
-                return insensitive != 0 ? insensitive : first.getFileName().compareTo(second.getFileName());
-            }
-        });
-        return Collections.unmodifiableList(entries);
+        Collections.sort(entries, ENTRY_ORDER);
+        return new Listing(entries, unreadableGroups);
     }
+
+    /**
+     * 列表顺序：文件名（不区分大小写）升序，同名再按文件名大小写序，最后按绝对路径升序。
+     *
+     * <p>兜底键必须落到<b>路径</b>：一层分组之后 {@code 城堡/tower.qzbp} 与 {@code 村庄/tower.qzbp}
+     * 的文件名完全相同，只比文件名会返回 0，相对顺序就交给目录枚举顺序（JDK 未定义）——而界面行按
+     * 路径 keyed 复用，「同一份内容两次刷新顺序不同」会表现成行在跳。</p>
+     */
+    private static final Comparator<Entry> ENTRY_ORDER = new Comparator<Entry>() {
+
+        @Override
+        public int compare(Entry first, Entry second) {
+            int insensitive = first.getFileName().toLowerCase(Locale.ROOT)
+                .compareTo(second.getFileName().toLowerCase(Locale.ROOT));
+            if (insensitive != 0) {
+                return insensitive;
+            }
+            int sensitive = first.getFileName().compareTo(second.getFileName());
+            return sensitive != 0
+                ? sensitive
+                : first.getPath().toString().compareTo(second.getPath().toString());
+        }
+    };
 
     /**
      * 收集一个分组内的蓝图。
      *
-     * <p>分组不可读（权限、I/O 错误、列举途中被删）只跳过该分组。加分组之前根目录下的子目录根本
-     * 不会被打开，所以「某个子目录读不了」从来不挡档案界面；下探之后若让异常一路上抛，一个坏分组
-     * 就会让整份档案打不开——那是本批新引入的可用性回归。根目录自身列举失败仍照旧上抛。</p>
+     * <p>分组不可读（权限、I/O 错误、列举途中被删）只跳过该分组，并把分组名记进
+     * {@code unreadableGroups} 让界面如实告知。加分组之前根目录下的子目录根本不会被打开，所以
+     * 「某个子目录读不了」从来不挡档案界面；下探之后若让异常一路上抛，一个坏分组就会让整份档案打不开
+     * ——这是下探带来的新失败面。根目录自身列举失败仍照旧上抛。</p>
+     *
+     * <p>捕获面必须包含 {@link DirectoryIteratorException}：{@code DirectoryStream} <b>迭代途中</b>
+     * 的 I/O 错误抛的是它，而它继承 {@code ConcurrentModificationException}、是 RuntimeException，
+     * 只 catch {@code IOException} 接不住——那正好是本方法要挡的那一类。</p>
      */
-    private void collectGroup(List<Entry> entries, Path group) {
+    private void collectGroup(List<Entry> entries, Path group, List<String> unreadableGroups) {
         try {
             collectInto(entries, group);
-        } catch (IOException failure) {
+        } catch (IOException | DirectoryIteratorException failure) {
+            Path name = group.getFileName();
+            unreadableGroups.add(name == null ? group.toString() : name.toString());
             QzArchitect.LOG.warn("Skipping unreadable blueprint group: {}", group, failure);
         }
     }
@@ -167,6 +195,38 @@ public final class BlueprintFileLoader {
         }
     }
 
+    /**
+     * 一次列举的结果：条目 + <b>没能读出来的分组名</b>。
+     *
+     * <p>「有分组没读出来」放在返回值里而不是只写日志：玩家看到文件变少时，必须能区分「文件本来就
+     * 不在」与「那个分组读不了」，否则界面会把读取失败静默说成正常。</p>
+     */
+    public static final class Listing {
+
+        private final List<Entry> entries;
+        private final List<String> unreadableGroups;
+
+        private Listing(List<Entry> entries, List<String> unreadableGroups) {
+            this.entries = Collections.unmodifiableList(new ArrayList<Entry>(entries));
+            this.unreadableGroups = Collections.unmodifiableList(new ArrayList<String>(unreadableGroups));
+        }
+
+        /** @return 不可变条目列表（根目录直属 + 一层分组内） */
+        public List<Entry> getEntries() {
+            return entries;
+        }
+
+        /** @return 读失败而被跳过的分组名（按发现顺序） */
+        public List<String> getUnreadableGroups() {
+            return unreadableGroups;
+        }
+
+        /** @return 是否所有分组都读出来了 */
+        public boolean isComplete() {
+            return unreadableGroups.isEmpty();
+        }
+    }
+
     public static final class Entry {
 
         private final Path path;
@@ -201,6 +261,26 @@ public final class BlueprintFileLoader {
 
         public String getFileName() {
             return path.getFileName().toString();
+        }
+
+        /**
+         * 档案内的位置标签：分组内为 {@code 分组/文件名}，直属为文件名。
+         *
+         * <p>名字列次级行、行 tooltip 与所有「对某一份蓝图做了什么」的反馈（重命名 / 删除 / 复制的
+         * toast、单份删除的确认正文）共用这一个口径：分组之后光报文件名会有歧义——{@code a.qzbp}
+         * 可能同时在根目录与某个分组里存在，破坏性确认尤其不能有歧义。</p>
+         */
+        public String getLocationLabel() {
+            return locationLabel(group, getFileName());
+        }
+
+        /**
+         * @param group    分组名；直属为 {@code null}
+         * @param fileName 文件名
+         * @return 位置标签（{@code 分组/文件名} 或文件名）
+         */
+        public static String locationLabel(String group, String fileName) {
+            return group == null ? fileName : group + "/" + fileName;
         }
 
         public long getByteLength() {

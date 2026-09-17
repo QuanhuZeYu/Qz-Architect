@@ -81,13 +81,13 @@ public final class ClientBlueprintPlacementController {
             return;
         }
         try {
-            final List<BlueprintFileLoader.Entry> entries = fileLoader.list();
+            final BlueprintFileLoader.Listing listing = fileLoader.list();
             UiScreenManager.getInstance().enqueue(new Runnable() {
 
                 @Override
                 public void run() {
                     BlueprintBrowserScreen screen =
-                        new BlueprintBrowserScreen(ClientBlueprintPlacementController.this, entries);
+                        new BlueprintBrowserScreen(ClientBlueprintPlacementController.this, listing);
                     browserScreen = screen;
                     minecraft.displayGuiScreen(screen);
                 }
@@ -163,10 +163,10 @@ public final class ClientBlueprintPlacementController {
     private void performRename(BlueprintFileLoader.Entry entry, String name) {
         try {
             blueprintStore.rename(entry.getPath(), name);
-            notifyFeedback(false, "qz_architect.placement.rename.saved", entry.getFileName());
+            notifyFeedback(false, "qz_architect.placement.rename.saved", entry.getLocationLabel());
         } catch (IOException | RuntimeException failure) {
             QzArchitect.LOG.error("Could not rename blueprint " + entry.getPath(), failure);
-            notifyFeedback(true, "qz_architect.placement.rename.failed", entry.getFileName());
+            notifyFeedback(true, "qz_architect.placement.rename.failed", entry.getLocationLabel());
         }
         refreshBrowser();
     }
@@ -186,10 +186,10 @@ public final class ClientBlueprintPlacementController {
         }
         try {
             blueprintStore.delete(entry.getPath());
-            notifyFeedback(false, "qz_architect.placement.delete.done", entry.getFileName());
+            notifyFeedback(false, "qz_architect.placement.delete.done", entry.getLocationLabel());
         } catch (IOException | RuntimeException failure) {
             QzArchitect.LOG.error("Could not delete blueprint " + entry.getPath(), failure);
-            notifyFeedback(true, "qz_architect.placement.delete.failed", entry.getFileName());
+            notifyFeedback(true, "qz_architect.placement.delete.failed", entry.getLocationLabel());
         }
         refreshBrowser();
     }
@@ -237,10 +237,13 @@ public final class ClientBlueprintPlacementController {
         }
         try {
             Path target = blueprintStore.duplicate(entry.getPath());
-            notifyFeedback(false, "qz_architect.placement.duplicate.done", target.getFileName().toString());
+            // 复制品落在来源所在分组，故位置标签用来源分组 + 新文件名拼。
+            notifyFeedback(false, "qz_architect.placement.duplicate.done",
+                BlueprintFileLoader.Entry.locationLabel(
+                    entry.getGroup(), target.getFileName().toString()));
         } catch (IOException | RuntimeException failure) {
             QzArchitect.LOG.error("Could not duplicate blueprint " + entry.getPath(), failure);
-            notifyFeedback(true, "qz_architect.placement.duplicate.failed", entry.getFileName());
+            notifyFeedback(true, "qz_architect.placement.duplicate.failed", entry.getLocationLabel());
         }
         refreshBrowser();
     }
@@ -254,14 +257,14 @@ public final class ClientBlueprintPlacementController {
      */
     public void refreshBrowser() {
         try {
-            final List<BlueprintFileLoader.Entry> entries = fileLoader.list();
+            final BlueprintFileLoader.Listing listing = fileLoader.list();
             UiScreenManager.getInstance().enqueue(new Runnable() {
 
                 @Override
                 public void run() {
                     BlueprintBrowserScreen screen = browserScreen;
                     if (screen != null && minecraft.currentScreen == screen) {
-                        screen.updateEntries(entries);
+                        screen.updateEntries(listing);
                     }
                 }
             });

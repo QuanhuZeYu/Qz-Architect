@@ -86,11 +86,14 @@ public final class BlueprintBrowserScreen extends McScreenBridge {
 
     private final ClientBlueprintPlacementController controller;
     private final BrowserSurface surface;
+    /** 下一次 {@link #drawScreen} 要弹的「分组读不出来」提示；无提示为 {@code null}。 */
+    private String pendingListingNotice;
 
     public BlueprintBrowserScreen(
         ClientBlueprintPlacementController controller,
-        List<BlueprintFileLoader.Entry> entries) {
-        this(controller, new BrowserSurface(entries));
+        BlueprintFileLoader.Listing listing) {
+        this(controller, new BrowserSurface(listing.getEntries()));
+        pendingListingNotice = listingNotice(listing);
     }
 
     private BlueprintBrowserScreen(ClientBlueprintPlacementController controller, BrowserSurface surface) {
@@ -104,13 +107,46 @@ public final class BlueprintBrowserScreen extends McScreenBridge {
      *
      * <p>重命名后走这条路径，不再像旧实现那样 {@code displayGuiScreen} 一个全新实例。</p>
      */
-    public void updateEntries(List<BlueprintFileLoader.Entry> entries) {
-        surface.updateEntries(entries);
+    public void updateEntries(BlueprintFileLoader.Listing listing) {
+        surface.updateEntries(listing.getEntries());
+        pendingListingNotice = listingNotice(listing);
+    }
+
+    /**
+     * @param listing 一次列举的结果
+     * @return 「有分组读不出来」的提示文案；全部读出来时为 {@code null}
+     *
+     * <p>分组读不出来必须说出来：界面上只会看到「文件少了」，而玩家的第一反应是文件丢了或没保存。
+     * 把读不出来的分组名讲清楚，才能把「读取失败」与「本来就不在」分开。</p>
+     */
+    private static String listingNotice(BlueprintFileLoader.Listing listing) {
+        List<String> unreadable = listing.getUnreadableGroups();
+        if (unreadable.isEmpty()) {
+            return null;
+        }
+        StringBuilder names = new StringBuilder();
+        for (String group : unreadable) {
+            if (names.length() > 0) {
+                names.append(", ");
+            }
+            names.append(group);
+        }
+        return I18n.format(
+            "qz_architect.placement.browser.groups_unreadable",
+            Integer.valueOf(unreadable.size()),
+            names.toString());
     }
 
     @Override
     public void drawScreen(int mouseX, int mouseY, float partialTicks) {
         super.drawScreen(mouseX, mouseY, partialTicks);
+        // 列举结果里的提示留到界面真正在屏时才弹：构造函数里弹 toast 时界面还没被 displayGuiScreen
+        // 接管，浮层挂在哪个 runtime 上并不确定。
+        if (pendingListingNotice != null) {
+            String notice = pendingListingNotice;
+            pendingListingNotice = null;
+            toast(true, notice);
+        }
         BlueprintFileLoader.Entry renameEntry = surface.consumeRenameRequest();
         if (renameEntry != null) {
             controller.renameBlueprint(renameEntry, this);
@@ -431,7 +467,7 @@ public final class BlueprintBrowserScreen extends McScreenBridge {
             runtime.forEach(
                 rowsHost,
                 pageEntries,
-                entry -> entry.getPath(),
+                BlueprintBrowserScreen.BrowserSurface::rowKey,
                 entry -> fileRow(
                     entry, rowHeight, primaryTextHeight, secondaryTextHeight, valueTextHeight));
 
@@ -719,18 +755,19 @@ public final class BlueprintBrowserScreen extends McScreenBridge {
             column.setHitTestable(false);
             String displayName = entry.getDisplayName();
             boolean hasName = displayName != null && !displayName.isEmpty();
+            String primaryText = hasName ? displayName : entry.getFileName();
             SceneNode primary = BlueprintUi.text(
                 runtime,
-                hasName ? displayName : entry.getFileName(),
+                primaryText,
                 hasName ? SceneThemes.foreground(runtime) : SceneThemes.mutedForeground(runtime),
                 NAME_FONT_SIZE,
                 primaryTextHeight);
             column.appendChild(primary);
             // 次级行回答「这份蓝图在哪儿」：有显示名时主行是显示名，次级行给「分组/文件名」；头部不可读
-            // 时主行已经是文件名，次级行只补分组名（否则同一行把文件名写两遍）。直属且无显示名时没有
-            // 次级行可写，退化成单行。
-            String secondaryText = hasName ? locationText(entry) : entry.getGroup();
-            if (secondaryText != null) {
+            // 时主行已经是文件名，次级行只补分组名。与主行逐字相同的串不再重复显示（用户完全可以把显示名
+            // 起成与文件名一样），直属且无显示名时没有次级行可写，退化成单行。
+            String secondaryText = hasName ? entry.getLocationLabel() : entry.getGroup();
+            if (secondaryText != null && !secondaryText.equals(primaryText)) {
                 SceneNode secondary = BlueprintUi.text(
                     runtime,
                     secondaryText,
@@ -743,16 +780,6 @@ public final class BlueprintBrowserScreen extends McScreenBridge {
                 BlueprintUi.bindEllipsis(runtime, column, primary);
             }
             return column;
-        }
-
-        /**
-         * 条目的位置标签：分组内为 {@code 分组/文件名}，直属为文件名。
-         *
-         * <p>名字列次级行与行 tooltip 共用本方法，两处口径不会各写一遍后漂开。</p>
-         */
-        private static String locationText(BlueprintFileLoader.Entry entry) {
-            String group = entry.getGroup();
-            return group == null ? entry.getFileName() : group + "/" + entry.getFileName();
         }
 
         private SceneNode valueColumn(int percentWidth, String value, int textHeight) {
@@ -873,7 +900,7 @@ public final class BlueprintBrowserScreen extends McScreenBridge {
                 builder.append(displayName).append('\n');
             }
             builder.append(I18n.format("qz_architect.placement.browser.tooltip.file"))
-                .append(' ').append(locationText(entry)).append('\n');
+                .append(' ').append(entry.getLocationLabel()).append('\n');
             builder.append(I18n.format("qz_architect.placement.browser.column.size"))
                 .append(' ').append(sizeText(entry)).append('\n');
             builder.append(I18n.format("qz_architect.placement.browser.column.bytes"))
@@ -1033,7 +1060,9 @@ public final class BlueprintBrowserScreen extends McScreenBridge {
             deleteDialog = SceneDialog.create(runtime, new SceneDialog.Props(
                 visible,
                 I18n.format("qz_architect.placement.browser.delete.confirm_title"),
-                I18n.format("qz_architect.placement.browser.delete.confirm_message", entry.getFileName()),
+                // 确认正文必须带位置：分组之后「a.qzbp」可能同时在根目录与某个分组里，破坏性确认
+                // 不能有歧义（与行 tooltip、重命名 / 删除 toast 同一口径）。
+                I18n.format("qz_architect.placement.browser.delete.confirm_message", entry.getLocationLabel()),
                 Arrays.asList(
                     SceneDialog.Button.of(I18n.format("qz_architect.placement.cancel"), null),
                     new SceneDialog.Button(
@@ -1154,6 +1183,18 @@ public final class BlueprintBrowserScreen extends McScreenBridge {
                 }
             }
             return Collections.unmodifiableList(result);
+        }
+
+        /**
+         * 行 key：路径 + 行上真正会被显示的内容（显示名 / 字节数 / 修改时间）。
+         *
+         * <p>{@code runtime.forEach} 同 key 直接复用已挂载的行、<b>不再调用</b>构建函数，所以 key 就是
+         * 「这一行的内容指纹」：只取路径的话，刷新后同名文件的字节数 / 修改时间变了、或重命名改了显示名，
+         * 已挂载的行会一直停在旧值上——看起来像「刷新没用」「改名没生效」。</p>
+         */
+        private static String rowKey(BlueprintFileLoader.Entry entry) {
+            return entry.getPath() + "\u0000" + entry.getDisplayName() + "\u0000"
+                + entry.getByteLength() + "\u0000" + entry.getLastModifiedMillis();
         }
 
         /** 删除落地后清空选中：被删的文件不该继续留在选中集合里。 */

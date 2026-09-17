@@ -301,11 +301,19 @@ public class AtomicBlueprintStoreTest {
         assertEquals("tower-copy.qzbp", copy.getFileName().toString());
         assertArrayEquals(renamed, Files.readAllBytes(copy));
 
+        // 第二次复制继续顺延，且同样落在本分组。
+        Path second = store.duplicate(source);
+        assertEquals(group, second.getParent());
+        assertEquals("tower-copy-2.qzbp", second.getFileName().toString());
+
         store.delete(copy);
         assertFalse(Files.exists(copy));
         assertTrue(Files.exists(source));
-        assertEquals(1, countEntries(group, "*.qzbp"));
+        assertEquals(2, countEntries(group, "*.qzbp"));
+        // 重命名的临时文件建在**目标所在目录**（否则跨卷会退化成非原子替换），故这里查分组内；
+        // 根目录也一并查，确保没有临时文件残留在任何一侧。
         assertEquals(0, countEntries(group, "*.tmp"));
+        assertEquals(0, countEntries(store.getDirectory(), "*.tmp"));
     }
 
     @Test

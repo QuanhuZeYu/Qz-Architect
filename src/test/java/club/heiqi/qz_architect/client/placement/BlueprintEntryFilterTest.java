@@ -5,6 +5,8 @@ import static org.junit.Assert.assertTrue;
 
 import java.io.OutputStream;
 import java.nio.file.Files;
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.nio.file.Path;
 import java.nio.file.attribute.FileTime;
 import java.util.List;
@@ -33,7 +35,7 @@ public class BlueprintEntryFilterTest {
         write(game, "alpha.qzbp", namedBlueprint("alpha", "Alpha", 2, 2, 2), 1_000L);
         write(game, "beta.qzbp", namedBlueprint("beta", "Beta", 17, 1, 1), 3_000L);
         write(game, "gamma.qzbp", namedBlueprint("gamma", "Gamma", 1, 1, 1), 2_000L);
-        List<Entry> entries = new BlueprintFileLoader(game).list();
+        List<Entry> entries = new BlueprintFileLoader(game).list().getEntries();
         assertEquals(3, entries.size());
 
         // 名称升序按显示名（Alpha / Beta / Gamma）。
@@ -55,7 +57,7 @@ public class BlueprintEntryFilterTest {
         Path game = temporaryFolder.newFolder("search-game").toPath();
         write(game, "Captured_House.qzbp", namedBlueprint("house", "我的房子", 2, 2, 2), 0L);
         write(game, "tower.qzbp", namedBlueprint("tower", "Tower", 1, 1, 1), 0L);
-        List<Entry> entries = new BlueprintFileLoader(game).list();
+        List<Entry> entries = new BlueprintFileLoader(game).list().getEntries();
 
         assertEquals(2, BlueprintEntryFilter.apply(entries, "", BlueprintEntryFilter.SORT_NAME).size());
         assertEquals(2, BlueprintEntryFilter.apply(entries, "  ", BlueprintEntryFilter.SORT_NAME).size());
@@ -81,7 +83,7 @@ public class BlueprintEntryFilterTest {
         try (OutputStream output = Files.newOutputStream(group.resolve("tower.qzbp"))) {
             QzbpCodec.write(namedBlueprint("tower", "Tower", 1, 1, 1), output);
         }
-        List<Entry> entries = new BlueprintFileLoader(game).list();
+        List<Entry> entries = new BlueprintFileLoader(game).list().getEntries();
 
         assertEquals(1, entries.size());
         assertEquals("城堡", entries.get(0).getGroup());
@@ -89,6 +91,47 @@ public class BlueprintEntryFilterTest {
         assertEquals(1, BlueprintEntryFilter.apply(entries, "城堡", BlueprintEntryFilter.SORT_NAME).size());
         assertEquals(1, BlueprintEntryFilter.apply(entries, "TOWER", BlueprintEntryFilter.SORT_NAME).size());
         assertTrue(BlueprintEntryFilter.apply(entries, "我的房子", BlueprintEntryFilter.SORT_NAME).isEmpty());
+    }
+
+    @Test
+    public void sameFileNameInDifferentGroupsIsOrderedByPathNotByEnumeration() throws Exception {
+        Path game = temporaryFolder.newFolder("tie-game").toPath();
+        Path root = blueprintDirectory(game);
+        write(game, "tower.qzbp", namedBlueprint("root-tower", "Tower", 1, 1, 1), 0L);
+        writeInto(Files.createDirectories(root.resolve("b-group")), "tower.qzbp",
+            namedBlueprint("b-tower", "Tower", 1, 1, 1));
+        writeInto(Files.createDirectories(root.resolve("a-group")), "tower.qzbp",
+            namedBlueprint("a-tower", "Tower", 1, 1, 1));
+
+        List<Entry> entries = new BlueprintFileLoader(game).list().getEntries();
+
+        // 三份的显示名与文件名完全相同，比较器的兜底键必须落到路径：顺序确定、可预期，不受
+        // Files.newDirectoryStream 的枚举顺序影响。按绝对路径升序，分组路径排在根目录同名文件之前。
+        assertEquals(3, entries.size());
+        List<String> labels = new ArrayList<String>();
+        for (Entry entry : entries) {
+            labels.add(entry.getLocationLabel());
+        }
+        assertEquals(
+            Arrays.asList("a-group/tower.qzbp", "b-group/tower.qzbp", "tower.qzbp"), labels);
+        // 视图侧同一套兜底：过滤排序后的顺序与文件系统列举顺序一致。
+        assertEquals(
+            labels,
+            labelsOf(BlueprintEntryFilter.apply(entries, "", BlueprintEntryFilter.SORT_NAME)));
+    }
+
+    private static List<String> labelsOf(List<Entry> entries) {
+        List<String> labels = new ArrayList<String>(entries.size());
+        for (Entry entry : entries) {
+            labels.add(entry.getLocationLabel());
+        }
+        return labels;
+    }
+
+    private static void writeInto(Path directory, String fileName, Blueprint blueprint) throws Exception {
+        try (OutputStream output = Files.newOutputStream(directory.resolve(fileName))) {
+            QzbpCodec.write(blueprint, output);
+        }
     }
 
     private static Path blueprintDirectory(Path game) {
