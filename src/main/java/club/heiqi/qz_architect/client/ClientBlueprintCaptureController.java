@@ -12,7 +12,9 @@ import java.util.UUID;
 import org.lwjgl.input.Keyboard;
 
 import club.heiqi.qz_architect.QzArchitect;
+import club.heiqi.qz_architect.blueprint.capture.CaptureSelectionLimits;
 import club.heiqi.qz_architect.blueprint.capture.DenseBlueprintCellSource;
+import club.heiqi.qz_architect.blueprint.io.BlueprintDecodePolicy;
 import club.heiqi.qz_architect.blueprint.model.BlueprintHeader;
 import club.heiqi.qz_architect.blueprint.model.BlueprintNameRules;
 import club.heiqi.qz_architect.blueprint.model.BlueprintState;
@@ -23,6 +25,7 @@ import club.heiqi.qz_architect.client.capture.CapturePreviewSession;
 import club.heiqi.qz_architect.client.capture.CaptureRegion;
 import club.heiqi.qz_architect.client.config.QzArchitectClientConfig;
 import club.heiqi.qz_architect.client.screen.BlueprintNameScreen;
+import club.heiqi.qz_architect.integration.ServerPlacementConfig;
 import club.heiqi.qz_architect.integration.minecraft.LegacyBlockStateAdapter;
 import club.heiqi.qz_architect.integration.minecraft.MinecraftTileEntityDataAdapter;
 import club.heiqi.qz_architect.network.BlueprintCaptureNetwork;
@@ -243,6 +246,9 @@ public final class ClientBlueprintCaptureController {
                 hit.blockX,
                 hit.blockY,
                 hit.blockZ);
+            if (!acceptsSelectionSize(region)) {
+                return;
+            }
             previewSession.begin(new CapturePreview(world, world.provider.dimensionId, region));
             notifyPlayer("qz_architect.capture.preview_ready", region.sizeX(), region.sizeY(), region.sizeZ());
             setStatus(I18n.format(
@@ -257,6 +263,42 @@ public final class ClientBlueprintCaptureController {
             QzArchitect.LOG.error("Could not create blueprint capture preview", failure);
             notifyPlayer("qz_architect.capture.failed");
         }
+    }
+
+    /**
+     * 受理期尺寸预检。
+     *
+     * <p>只在<b>单人集成服务器</b>下判定：那时服务端解码策略就是本机配置里的那一份，可以准确拒绝，
+     * 免得用户白等一轮采样、还留下一份永远放不下的蓝图。多人服务器读不到对端配置，这里不猜——
+     * 留给服务端在放置受理时按它自己的限额拒绝（客户端读数已标注「以服务端为准」）。</p>
+     *
+     * @return 是否继续进入预览
+     */
+    private boolean acceptsSelectionSize(CaptureRegion region) {
+        if (!minecraft.isSingleplayer()) {
+            return true;
+        }
+        BlueprintDecodePolicy policy = ServerPlacementConfig.decodePolicy();
+        CaptureSelectionLimits.Verdict verdict = CaptureSelectionLimits.check(
+            region.sizeX(), region.sizeY(), region.sizeZ(), policy);
+        if (verdict == CaptureSelectionLimits.Verdict.ACCEPTED) {
+            return true;
+        }
+        setStatus("");
+        if (verdict == CaptureSelectionLimits.Verdict.TOO_LARGE_DIMENSION) {
+            notifyPlayer(
+                "qz_architect.capture.limit_dimension",
+                Long.valueOf(CaptureSelectionLimits.largestDimension(
+                    region.sizeX(), region.sizeY(), region.sizeZ())),
+                Long.valueOf(policy.getMaxDimension()));
+        } else {
+            notifyPlayer(
+                "qz_architect.capture.limit_cells",
+                Long.valueOf(CaptureSelectionLimits.cellCount(
+                    region.sizeX(), region.sizeY(), region.sizeZ())),
+                Long.valueOf(policy.getMaxCellCount()));
+        }
+        return false;
     }
 
     private void confirmPreview(final WorldClient world) {
