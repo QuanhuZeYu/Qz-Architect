@@ -1,13 +1,19 @@
 package club.heiqi.qz_architect.integration.minecraft;
 
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.DataInputStream;
+import java.io.DataOutputStream;
+import java.io.IOException;
+import java.util.Base64;
+
 import club.heiqi.qz_architect.QzArchitect;
 import club.heiqi.qz_architect.blueprint.projection.MaterialKey;
 import club.heiqi.qz_architect.blueprint.projection.MaterialManifest;
 import net.minecraft.item.Item;
 import net.minecraft.item.ItemStack;
-import net.minecraft.nbt.JsonToNBT;
+import net.minecraft.nbt.CompressedStreamTools;
 import net.minecraft.nbt.NBTBase;
-import net.minecraft.nbt.NBTException;
 import net.minecraft.nbt.NBTTagCompound;
 
 /**
@@ -17,8 +23,10 @@ import net.minecraft.nbt.NBTTagCompound;
  * <p><b>为什么口径必须唯一</b>：容器是"玩家材料的托管账"。同一件东西在登记（填充）与查询（建造扣减）
  * 时必须落到同一个身份上，否则会出现"填进去了却扣不动"。取名、指纹、损害值三个口径都只在本类定义一次。</p>
  *
- * <p><b>指纹用 TE NBT 的文本形式</b>：与"相同内容 ⇒ 相同身份"完全等价（哈希会碰撞），并且是可持久化、
- * 可人工核对的字符串。</p>
+ * <p><b>指纹是 TE NBT 的二进制 Base64</b>：与"相同内容 ⇒ 相同身份"等价且可无损反解。早先用过
+ * {@code NBTTagCompound.toString()}，独立审查实测它<b>既非无损也非单射</b>——字节数组被写成
+ * {@code [3 bytes]} 导致两份不同内容指纹相同、含引号的字符串反解抛异常、{@code [3 bytes]} 还能被反解成
+ * 错误 NBT 而不报错。历史值一律视为"无法还原"（降级为无 NBT 物品并记 WARN），不做兼容。</p>
  *
  * <p><b>身份取需求侧</b>：不带 NBT 的需求匹配任何同物品同损害值的堆（见 {@link RequiredItemStack#matches}），
  * 因此容器条目按<b>该条需求</b>的身份记账，而不是按堆的自然身份。<b>代价</b>：堆上多余的 NBT
@@ -27,6 +35,10 @@ import net.minecraft.nbt.NBTTagCompound;
  * 必须一并决定是接受这个降级、还是把容器记账改成记堆侧身份。</p>
  */
 public final class MaterialIdentities {
+
+    /** 指纹编解码：Base64 让 NBT 二进制能以文本形态进存档与协议。 */
+    private static final Base64.Encoder FINGERPRINT_ENCODER = Base64.getEncoder();
+    private static final Base64.Decoder FINGERPRINT_DECODER = Base64.getDecoder();
 
     private MaterialIdentities() {}
 
@@ -43,7 +55,7 @@ public final class MaterialIdentities {
         return new MaterialKey(
             registryName(requirement.getItem()),
             requirement.getDamage(),
-            nbt == null ? null : nbt.toString());
+            nbt == null ? null : fingerprintOf(nbt));
     }
 
     /**
@@ -124,11 +136,39 @@ public final class MaterialIdentities {
         return stack;
     }
 
-    private static NBTTagCompound parseFingerprint(String fingerprint) {
+    /**
+     * NBT → 指纹（二进制 Base64）。
+     *
+     * @param nbt TE NBT（非 null）
+     * @return Base64 指纹
+     */
+    public static String fingerprintOf(NBTTagCompound nbt) {
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
         try {
-            NBTBase parsed = JsonToNBT.func_150315_a(fingerprint);
+            // write(NBTTagCompound, DataOutput)：不压缩的二进制形式，与 read 成对且无损
+            CompressedStreamTools.write(nbt, new DataOutputStream(bytes));
+        } catch (IOException failure) {
+            // 写内存流不会因 I/O 失败；走到这里只可能是 NBT 自身损坏
+            throw new IllegalStateException("Could not encode a blueprint material fingerprint", failure);
+        }
+        return FINGERPRINT_ENCODER.encodeToString(bytes.toByteArray());
+    }
+
+    /**
+     * 指纹 → NBT。
+     *
+     * <p>包内可见而非私有：它是"指纹契约"的另一半（可逆性），而契约要靠用例钉住——这种编码错误
+     * 不给安全网，就只能等玩家丢材料来发现。</p>
+     *
+     * @param fingerprint Base64 指纹
+     * @return NBT；指纹损坏、不是复合标签、或来自已废弃的文本形态时返回 null（调用方按"无法还原"处理）
+     */
+    static NBTTagCompound parseFingerprint(String fingerprint) {
+        try {
+            byte[] raw = FINGERPRINT_DECODER.decode(fingerprint);
+            NBTBase parsed = CompressedStreamTools.read(new DataInputStream(new ByteArrayInputStream(raw)));
             return parsed instanceof NBTTagCompound ? (NBTTagCompound) parsed : null;
-        } catch (NBTException | RuntimeException | LinkageError failure) {
+        } catch (IOException | RuntimeException | LinkageError failure) {
             return null;
         }
     }

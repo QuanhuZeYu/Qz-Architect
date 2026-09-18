@@ -41,8 +41,16 @@ public final class ProjectionCodec {
      */
     private static final int VERSION_WITHOUT_MANIFEST = 0;
     private static final Charset UTF_8 = Charset.forName("UTF-8");
-    /** 单段文本（注册名 / UUID / 显示名 / NBT 指纹）的 UTF-8 字节上限。 */
+    /** 单段文本（注册名 / UUID / 显示名）的 UTF-8 字节上限。 */
     private static final int MAX_TEXT_BYTES = 4096;
+    /**
+     * NBT 指纹的字节上限。
+     *
+     * <p>指纹是 NBT 二进制的 Base64（比原文大约 1/3），因此比普通文本字段长得多——用
+     * {@link #MAX_TEXT_BYTES} 会把"带大 TE 的方块"直接判成损坏存档。上界取无符号 short 的满量程：
+     * 长度字段本身就是 short，写侧超过它连编码都做不到。</p>
+     */
+    private static final int MAX_FINGERPRINT_BYTES = 65535;
     /** 材料表（容器 / 清单）的条目数上限（防损坏文件把内存撑爆）。 */
     private static final int MAX_BUFFER_ENTRIES = 8192;
 
@@ -288,7 +296,7 @@ public final class ProjectionCodec {
             return;
         }
         byte[] raw = fingerprint.getBytes(UTF_8);
-        if (raw.length > MAX_TEXT_BYTES) {
+        if (raw.length > MAX_FINGERPRINT_BYTES) {
             throw new IOException("Projection material NBT fingerprint is too long: " + raw.length);
         }
         output.writeByte(1);
@@ -304,7 +312,7 @@ public final class ProjectionCodec {
         if (flag != 0 && flag != 1) {
             throw new IOException("Projection material NBT flag must be 0 or 1");
         }
-        String fingerprint = flag == 1 ? readShortText(input) : null;
+        String fingerprint = flag == 1 ? readFingerprint(input) : null;
         return new MaterialKey(name, damage, fingerprint);
     }
 
@@ -327,11 +335,9 @@ public final class ProjectionCodec {
         return new String(raw, UTF_8);
     }
 
-    private static String readShortText(DataInputStream input) throws IOException {
+    /** 读指纹：长度字段是 unsigned short，本身已封顶 {@link #MAX_FINGERPRINT_BYTES}，无需再判。 */
+    private static String readFingerprint(DataInputStream input) throws IOException {
         int length = input.readUnsignedShort();
-        if (length > MAX_TEXT_BYTES) {
-            throw new IOException("Projection NBT fingerprint is too long: " + length);
-        }
         byte[] raw = new byte[length];
         input.readFully(raw);
         return new String(raw, UTF_8);
