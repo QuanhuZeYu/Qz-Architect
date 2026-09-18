@@ -9,6 +9,7 @@ import java.io.IOException;
 
 import org.junit.Test;
 
+import club.heiqi.qz_architect.integration.minecraft.MinecraftBlockIdentity;
 import club.heiqi.qz_architect.server.RollbackLedger.Record;
 import net.minecraft.nbt.CompressedStreamTools;
 import net.minecraft.nbt.NBTTagCompound;
@@ -47,7 +48,7 @@ public class RollbackLedgerTest {
         IllegalStateException failure = assertThrows(
             "注册名解不出必须抛（否则该格会被静默还原成空气并报成功）",
             IllegalStateException.class,
-            () -> Record.decode(encoded));
+            () -> Record.decode(encoded, MinecraftBlockIdentity.INSTANCE));
 
         assertTrue("报错要点出注册名，便于定位是哪一条账本记录：" + failure.getMessage(),
             failure.getMessage().contains(ABSENT));
@@ -60,7 +61,7 @@ public class RollbackLedgerTest {
 
         // 负载能被当成合法 NBT 结构读出来（我们手工写的就是合法结构），
         // 因此上面的失败只可能来自"注册名解不出"这一步
-        assertThrows(IllegalStateException.class, () -> Record.decode(encoded));
+        assertThrows(IllegalStateException.class, () -> Record.decode(encoded, MinecraftBlockIdentity.INSTANCE));
     }
 
     /** 手工构造一条记录负载：坐标 + 注册名 + metadata + 无 TE。与 {@code Record.encode} 同布局。 */

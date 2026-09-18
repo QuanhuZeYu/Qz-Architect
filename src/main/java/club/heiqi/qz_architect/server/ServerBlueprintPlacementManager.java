@@ -22,7 +22,9 @@ import club.heiqi.qz_architect.blueprint.placement.ScopedPlacementCursor;
 import club.heiqi.qz_architect.blueprint.transform.TransformedDimensions;
 import club.heiqi.qz_architect.integration.ServerPlacementConfig;
 import club.heiqi.qz_architect.integration.minecraft.DecodeLimits;
+import club.heiqi.qz_architect.integration.minecraft.BlockIdentityResolver;
 import club.heiqi.qz_architect.integration.minecraft.LegacyBlockStateAdapter;
+import club.heiqi.qz_architect.integration.minecraft.MinecraftBlockIdentity;
 import club.heiqi.qz_architect.integration.minecraft.MaterialRequirements;
 import club.heiqi.qz_architect.integration.minecraft.LegacyBlockStateAdapter.ResolvedState;
 import club.heiqi.qz_architect.integration.minecraft.MinecraftTileEntityDataAdapter;
@@ -171,6 +173,7 @@ public final class ServerBlueprintPlacementManager {
                     world,
                     cursor,
                     bounds,
+                    MinecraftBlockIdentity.INSTANCE,
                     stateAdapter,
                     tileEntityAdapter,
                     PlacementModeAdapterFactory.forPlayer(player),
@@ -573,6 +576,8 @@ public final class ServerBlueprintPlacementManager {
         private final PlacementBounds bounds;
         private final ScopedPlacementCursor cursor;
         private final PlacementStateResolver stateAdapter;
+        /** 账本的方块身份解析（计账要用稳定注册名，见 {@link BlockIdentityResolver}）。 */
+        private final BlockIdentityResolver blockIdentity;
         private final MinecraftTileEntityDataAdapter tileEntityAdapter;
         private final PlacementModeAdapter modeAdapter;
         private final PlacementItemCostResolver itemCostResolver;
@@ -627,6 +632,7 @@ public final class ServerBlueprintPlacementManager {
             WorldServer world,
             ScopedPlacementCursor cursor,
             PlacementBounds bounds,
+            BlockIdentityResolver blockIdentity,
             PlacementStateResolver stateAdapter,
             MinecraftTileEntityDataAdapter tileEntityAdapter,
             PlacementModeAdapter modeAdapter,
@@ -635,6 +641,7 @@ public final class ServerBlueprintPlacementManager {
             this.request = request;
             this.world = world;
             this.bounds = bounds;
+            this.blockIdentity = blockIdentity;
             this.cursor = cursor;
             this.stateAdapter = stateAdapter;
             this.tileEntityAdapter = tileEntityAdapter;
@@ -642,7 +649,7 @@ public final class ServerBlueprintPlacementManager {
             this.itemCostResolver = itemCostResolver;
             // 回滚依据的溢出件在作业建立时就创建：拿不到世界目录或建不出临时件时**不该开始作业**
             // （回滚依据缺失 = 失败事务无法还原），这一失败挡在受理点，由 submit 的兜底映射成状态码
-            this.originals = new RollbackLedger(world.getSaveHandler().getWorldDirectory().toPath());
+            this.originals = new RollbackLedger(world.getSaveHandler().getWorldDirectory().toPath(), blockIdentity);
             // 作业一建好就进入读世界阶段（与捕获侧同形：CREATED 不停留）
             lifecycle.advanceTo(BlueprintJobStage.SCANNING);
         }

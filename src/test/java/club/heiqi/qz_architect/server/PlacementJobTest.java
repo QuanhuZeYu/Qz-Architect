@@ -32,6 +32,7 @@ import club.heiqi.qz_architect.blueprint.placement.PlacementScope;
 import club.heiqi.qz_architect.blueprint.placement.ScopedPlacementCursor;
 import club.heiqi.qz_architect.blueprint.transform.OrthogonalTransform;
 import club.heiqi.qz_architect.blueprint.transform.TransformedDimensions;
+import club.heiqi.qz_architect.integration.minecraft.BlockIdentityResolver;
 import club.heiqi.qz_architect.integration.minecraft.LegacyBlockStateAdapter;
 import club.heiqi.qz_architect.integration.minecraft.LegacyBlockStateAdapter.ResolvedState;
 import club.heiqi.qz_architect.integration.minecraft.MinecraftTileEntityDataAdapter;
@@ -81,6 +82,9 @@ import sun.misc.Unsafe;
 public class PlacementJobTest {
 
     private static final Unsafe U = unsafe();
+
+    /** 账本用的方块身份替身（纯 JVM 里没有方块注册表；生产实现仍走注册表，见端口 javadoc）。 */
+    private static final BlockIdentityResolver FAKE_IDENTITY = new FakeBlockIdentity();
 
     /** 空世界里的方块替身：只为让「解析结果」非空，不参与任何注册表查询。 */
     private static final Block SHELL_BLOCK = shellBlock();
@@ -162,21 +166,15 @@ public class PlacementJobTest {
     }
 
     /**
-     * <b>游标契约上提后，放置流水线第一次越过预检</b>——假游标下作业真的推进到 SNAPSHOT 相位。
+     * <b>强制放置走完「写入 → 校验 → 成功」</b>——放置流水线首次在仓内跑完整条链。
      *
-     * <p>为什么值得单独钉住：独立审查实测，从 SNAPSHOT 起的全部相位此前在仓内<b>从未被执行过一次</b>
-     * （把 snapshot / apply / verify / notifyChanges / rollback 任一相位改成「进入即抛」，全仓用例照样全绿）。
-     * 这条用例把「预检之后确实会被执行」变成可观测事实，也是本批契约上提的直接证据。</p>
-     *
-     * <p><b>为什么止步于 SNAPSHOT（环境限制，实测）</b>：快照第一件事是记账（{@code originals.capture}），
-     * 而 {@code RollbackLedger.Record.capture} 直接查 {@code Block.blockRegistry.getNameForObject}——纯 JVM 里
-     * 方块注册表为空、注册又要经 FML {@code GameData}，于是<b>如实</b>抛
-     * {@code IllegalStateException: Block has no registry name at 0, 64, 0}，被作业收成 {@code PLACEMENT_FAILED}
-     * 且失败定位在 SNAPSHOT。因此「写入 → 校验 → 成功」与整条回滚链仍只能由实机覆盖；下一个结构性缺口是
-     * <b>「账本的方块身份查询也需要一个端口」</b>（已登记，账本端口落地后本用例应改写成成功路径用例）。</p>
+     * <p>独立审查实测：从 SNAPSHOT 起（含整条回滚链）此前在仓内从未被执行过一次——把 snapshot / apply /
+     * verify / notifyChanges / rollback 任一相位改成「进入即抛」，全仓用例照样全绿。批次 87 把游标契约上提、
+     * 批次 89 又给账本抽了方块身份端口，两个「纯 JVM 不可达」的阻碍都已移除，于是本用例能断言：空状态在
+     * force 模式下真的被写进世界、账本真的记账、校验通过、成功收口到统一终态 DONE。</p>
      */
     @Test
-    public void fakeCursorAdvancesTheJobBeyondPreflight() throws Exception {
+    public void forcedPlacementWritesVerifiesAndSucceeds() throws Exception {
         File dir = Files.createTempDirectory("placement-job-test").toFile();
         ShellServer server = server("tester");
         ShellWorld world = world(0, dir);
@@ -186,16 +184,53 @@ public class PlacementJobTest {
 
         PlacementJob job = job(player, world, forcedRequest(), new FakeCursor(2, 2, 2),
             state -> new ResolvedState(SHELL_BLOCK, 0));
+        drive(job, 64);
 
-        job.step();
-        assertEquals("假游标必须让作业越过预检", "SNAPSHOT", String.valueOf(readField(job, "stage")));
+        assertEquals("写入 → 校验 → 通知必须真的走完", true, isDone(job));
+        assertNull("成功路径不得留下失败码", readField(job, "failureStatus"));
+        assertEquals("成功收口必须落到统一终态 DONE", BlueprintJobStage.DONE, lifecycleStage(job));
+        assertEquals("八格都要被算作改动", 8L, readField(job, "changedBlocks"));
+        assertEquals("空壳世界必须真的收到八次写入", 8, world.blocks.size());
+        assertTrue("写入就必须有回滚依据", ledgerSize(job) > 0L);
+        job.closeLedger();
+    }
 
-        drive(job, 8);
+    /**
+     * <b>写入后失败必须走完整条回滚链</b>，且回滚<b>成功</b>时终态沿用原始失败码。
+     *
+     * <p>空壳世界把写入丢掉（返回成功但世界不变）⇒ apply 复查失败 ⇒ 进回滚；此时世界里其实没有被改过，
+     * 回滚能完整还原 ⇒ 终态是原始失败码 {@code PLACEMENT_FAILED}。**这一点是我第一版写错的地方**：
+     * {@code ROLLBACK_FAILED} 只在回滚<b>自己</b>失败时用（那时世界停在中间态，必须如实告警）——实测把它
+     * 纠正过来了。因此本条钉住两件事：相位序列里确实出现回滚相位（而不是直接落终态），以及回滚完整时的
+     * 失败码口径。</p>
+     */
+    @Test
+    public void failedWriteRunsTheRollbackChainAndKeepsTheOriginalFailureCode() throws Exception {
+        File dir = Files.createTempDirectory("placement-job-test").toFile();
+        ShellServer server = server("tester");
+        ShellWorld world = world(0, dir);
+        world.ignoreWrites = true;
+        ShellPlayer player = player(server, world, "tester", 0);
+        ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
+        installDummyChannel();
+
+        PlacementJob job = job(player, world, forcedRequest(), new FakeCursor(2, 2, 2),
+            state -> new ResolvedState(SHELL_BLOCK, 0));
+
+        List<String> phases = new ArrayList<String>();
+        for (int tick = 0; tick < 64 && !isDone(job); tick++) {
+            job.step();
+            String phase = String.valueOf(readField(job, "stage"));
+            if (phases.isEmpty() || !phases.get(phases.size() - 1).equals(phase)) {
+                phases.add(phase);
+            }
+        }
+
         assertEquals(true, isDone(job));
-        assertEquals("账本记账需要方块注册名，纯 JVM 里如实失败", "PLACEMENT_FAILED",
+        assertTrue("写入后失败必须经过回滚链，实测相位序列 " + phases, phases.contains("ROLLBACK"));
+        assertEquals("世界里没被改过，所以回滚完整、终态沿用原始失败码", "PLACEMENT_FAILED",
             String.valueOf(readField(job, "failureStatus")));
-        assertEquals("失败必须定位在快照相位", "SNAPSHOT", String.valueOf(readField(job, "failureStage")));
-        assertEquals("记账先于写入，所以还没有任何改动", 0L, readField(job, "changedBlocks"));
+        assertEquals("失败收口", BlueprintJobStage.FAILED, lifecycleStage(job));
         job.closeLedger();
     }
 
@@ -210,6 +245,30 @@ public class PlacementJobTest {
     private static long ledgerSize(PlacementJob job) throws Exception {
         Object ledger = readField(job, "originals");
         return ((Number) ledger.getClass().getMethod("size").invoke(ledger)).longValue();
+    }
+
+    /**
+     * 账本用的方块身份替身：纯 JVM 里没有方块注册表，用合成名顶上。
+     *
+     * <p>生产实现 {@code MinecraftBlockIdentity} 仍走 {@code Block.blockRegistry}；这条替身只让「记账 → 回滚」
+     * 这段可以在仓内被驱动——独立审查实测此前整条写入链因为记账抛错而从未执行过。</p>
+     */
+    private static final class FakeBlockIdentity implements BlockIdentityResolver {
+
+        @Override
+        public String nameOf(Block block) {
+            return block == null ? "qz_architect:air" : "qz_architect:shell";
+        }
+
+        @Override
+        public boolean knows(String blockName) {
+            return true;
+        }
+
+        @Override
+        public Block blockOf(String blockName) {
+            return "qz_architect:shell".equals(blockName) ? SHELL_BLOCK : null;
+        }
     }
 
     /** 不碰方块注册表的假游标：所有格都是「可放置的空状态」。 */
@@ -295,7 +354,7 @@ public class PlacementJobTest {
             PlacementBounds bounds = PlacementBounds.at(
                 0, 64, 0, cursor.getDimensions().getSizeX(), cursor.getDimensions().getSizeY(),
                 cursor.getDimensions().getSizeZ());
-            return new PlacementJob(player, request, world, cursor, bounds, resolver,
+            return new PlacementJob(player, request, world, cursor, bounds, FAKE_IDENTITY, resolver,
                 new MinecraftTileEntityDataAdapter(), PlacementModeAdapterFactory.forPlayer(player),
                 new PlacementItemCostResolver());
         }
@@ -317,6 +376,7 @@ public class PlacementJobTest {
             world,
             cursor,
             bounds,
+            FAKE_IDENTITY,
             resolver,
             new MinecraftTileEntityDataAdapter(),
             PlacementModeAdapterFactory.forPlayer(player),

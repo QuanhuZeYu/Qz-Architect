@@ -8,9 +8,11 @@ import java.io.IOException;
 import java.io.RandomAccessFile;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Objects;
 
 import club.heiqi.qz_architect.QzArchitect;
 import club.heiqi.qz_architect.blueprint.placement.PagedRecordStore;
+import club.heiqi.qz_architect.integration.minecraft.BlockIdentityResolver;
 import net.minecraft.block.Block;
 import net.minecraft.nbt.CompressedStreamTools;
 import net.minecraft.nbt.NBTTagCompound;
@@ -140,12 +142,15 @@ public final class RollbackLedger implements AutoCloseable {
 
     private final Path spillFile;
     private final PagedRecordStore<Record> store;
+    private final BlockIdentityResolver blockIdentity;
 
     /**
      * @param worldDirectory 世界存档目录（溢出文件落在其下的 {@code qz_architect/}）
+     * @param blockIdentity  方块身份解析（平台侧查注册表；用例可注入合成名实现，见端口说明）
      * @throws IOException 溢出文件无法创建
      */
-    public RollbackLedger(Path worldDirectory) throws IOException {
+    public RollbackLedger(Path worldDirectory, BlockIdentityResolver blockIdentity) throws IOException {
+        this.blockIdentity = Objects.requireNonNull(blockIdentity, "blockIdentity");
         Path directory = worldDirectory.resolve("qz_architect");
         Files.createDirectories(directory);
         spillFile = Files.createTempFile(directory, SPILL_PREFIX, SPILL_SUFFIX);
@@ -195,7 +200,7 @@ public final class RollbackLedger implements AutoCloseable {
 
             @Override
             public Record decode(byte[] data) throws IOException {
-                return Record.decode(data);
+                return Record.decode(data, blockIdentity);
             }
         });
     }
@@ -210,7 +215,7 @@ public final class RollbackLedger implements AutoCloseable {
      * @throws IOException 溢出写失败（<b>必须传播</b>：静默丢记录会让回滚还原不回去）
      */
     public void capture(WorldServer world, int x, int y, int z) throws IOException {
-        store.add(Record.capture(world, x, y, z));
+        store.add(Record.capture(world, x, y, z, blockIdentity));
     }
 
     /**
@@ -295,9 +300,14 @@ public final class RollbackLedger implements AutoCloseable {
             this.tileEntityNbt = nbt;
         }
 
-        private static Record capture(WorldServer world, int x, int y, int z) {
+        private static Record capture(
+            WorldServer world,
+            int x,
+            int y,
+            int z,
+            BlockIdentityResolver blockIdentity) {
             Block block = world.getBlock(x, y, z);
-            Object name = Block.blockRegistry.getNameForObject(block);
+            String name = blockIdentity.nameOf(block);
             if (name == null) {
                 throw new IllegalStateException("Block has no registry name at " + x + ", " + y + ", " + z);
             }
@@ -337,7 +347,7 @@ public final class RollbackLedger implements AutoCloseable {
             return bytes.toByteArray();
         }
 
-        static Record decode(byte[] data) throws IOException {
+        static Record decode(byte[] data, BlockIdentityResolver blockIdentity) throws IOException {
             DataInputStream input = new DataInputStream(new ByteArrayInputStream(data));
             int x = input.readInt();
             int y = input.readInt();
@@ -345,7 +355,7 @@ public final class RollbackLedger implements AutoCloseable {
             String blockName = input.readUTF();
             int metadata = input.readInt();
             NBTTagCompound nbt = input.readBoolean() ? CompressedStreamTools.read(input) : null;
-            Block block = resolveBlock(blockName, x, y, z);
+            Block block = resolveBlock(blockName, x, y, z, blockIdentity);
             return new Record(x, y, z, block, blockName, metadata, nbt);
         }
 
@@ -361,17 +371,22 @@ public final class RollbackLedger implements AutoCloseable {
          * <p>因此先 {@code containsKey} 判存在（与 {@code LegacyBlockStateAdapter} 的既有写法一致），
          * 解不出即抛——回滚无法进行必须如实上报，绝不能悄悄把方块换成空气。</p>
          */
-        private static Block resolveBlock(String blockName, int x, int y, int z) {
-            if (!Block.blockRegistry.containsKey(blockName)) {
+        private static Block resolveBlock(
+            String blockName,
+            int x,
+            int y,
+            int z,
+            BlockIdentityResolver blockIdentity) {
+            if (!blockIdentity.knows(blockName)) {
                 throw new IllegalStateException(
                     "Rollback ledger cannot resolve block " + blockName + " at " + x + ", " + y + ", " + z);
             }
-            Object resolved = Block.blockRegistry.getObject(blockName);
-            if (!(resolved instanceof Block)) {
+            Block resolved = blockIdentity.blockOf(blockName);
+            if (resolved == null) {
                 throw new IllegalStateException(
                     "Rollback ledger resolved " + blockName + " to a non-block at " + x + ", " + y + ", " + z);
             }
-            return (Block) resolved;
+            return resolved;
         }
 
         /** @return 该格是否与记录一致（方块 + metadata + TE 有无）。 */
