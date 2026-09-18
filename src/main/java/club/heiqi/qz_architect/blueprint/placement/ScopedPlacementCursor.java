@@ -4,18 +4,16 @@ import java.io.IOException;
 import java.util.Objects;
 
 import club.heiqi.qz_architect.blueprint.transform.TransformedDimensions;
-import club.heiqi.qz_architect.integration.minecraft.TransformedPlacementCursor;
-import club.heiqi.qz_architect.integration.minecraft.TransformedPlacementCursor.Slot;
 
 /**
- * 把 {@link TransformedPlacementCursor} 限定到 {@link PlacementScope} 的域内只读视图。
+ * 把 {@link PlacementCursorSource} 限定到 {@link PlacementScope} 的域内只读视图。
  *
  * <p>域内索引与源 cursor 同构（X 内层、Z 中层、Y 外层），{@code domain*} 返回<b>域内局部坐标</b>，
  * 与源 cursor 的 {@code local*}（蓝图局部坐标）刻意不同名，避免同名不同义（计划 v2 的 D2）。</p>
  */
 public final class ScopedPlacementCursor {
 
-    private final TransformedPlacementCursor source;
+    private final PlacementCursorSource source;
     private final PlacementScope scope;
     private final TransformedDimensions dimensions;
     private final long sizeX;
@@ -27,7 +25,7 @@ public final class ScopedPlacementCursor {
      * @param source 变换后蓝图 cursor
      * @param scope  作用域；尺寸必须不超过 source 的变换后尺寸
      */
-    public ScopedPlacementCursor(TransformedPlacementCursor source, PlacementScope scope) {
+    public ScopedPlacementCursor(PlacementCursorSource source, PlacementScope scope) {
         this.source = Objects.requireNonNull(source, "source");
         this.scope = Objects.requireNonNull(scope, "scope");
         TransformedDimensions full = source.getDimensions();
@@ -91,7 +89,7 @@ public final class ScopedPlacementCursor {
      * @return 槽位
      * @throws IOException 蓝图读取失败
      */
-    public Slot get(long index) throws IOException {
+    public PlacementSlot get(long index) throws IOException {
         return source.get(sourceIndex(index));
     }
 

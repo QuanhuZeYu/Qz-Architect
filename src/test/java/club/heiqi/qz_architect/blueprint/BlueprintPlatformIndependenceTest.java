@@ -92,6 +92,17 @@ public class BlueprintPlatformIndependenceTest {
         "(?<![\\w$.])net\\s*\\.\\s*minecraft(?:forge)?(?:\\s*\\.|\\b)");
 
     /**
+     * 平台<b>包</b>的引用：{@code club.heiqi.qz_architect.integration}（依赖方向判据，不是 MC 标识符）。
+     *
+     * <p>为什么单列：本守卫此前只扫 {@code net.minecraft} 标识符，查不到「核心 import 平台包」这条
+     * ——而 {@code ScopedPlacementCursor} 曾直接依赖 {@code integration.minecraft.TransformedPlacementCursor}，
+     * 那是核心目录里唯一一条反向依赖；它同时让放置流水线在纯 JVM 里注入不了替身（独立审查实测十余条
+     * 真实回归因此在仓内无防线）。依赖方向归位后，把「核心只依赖核心契约，实现留在平台侧」补进守卫。</p>
+     */
+    private static final Pattern PLATFORM_PACKAGE_REFERENCE = Pattern.compile(
+        "(?<![\\w$.])club\\s*\\.\\s*heiqi\\s*\\.\\s*qz_architect\\s*\\.\\s*integration(?:\\s*\\.|\\b)");
+
+    /**
      * Java 源码里的 Unicode 转义（反斜杠 ＋ 一个或多个 u ＋ 四位十六进制），词法阶段就等价于对应字符。
      *
      * <p><b>写法说明（含一次事实订正）</b>：Java 的 Unicode 转义预处理器对<b>注释与字符串一律生效</b>
@@ -104,6 +115,25 @@ public class BlueprintPlatformIndependenceTest {
 
     @Test
     public void blueprintDoesNotDependOnThePlatform() throws IOException {
+        assertNoViolations(PLATFORM_REFERENCE,
+            "核心包的代码位置不得出现平台标识符（用户口径：与 MC 无关非常重要）——"
+                + "注释里的提及不算；若这里是一条新端口，请把实现放到 integration/minecraft 侧、契约留在核心：");
+    }
+
+    /**
+     * <b>核心不得依赖平台包</b>：平台实现核心契约，方向不能反过来。
+     *
+     * <p>这条判据是「可注入才可测」的前提——核心一旦 import 平台具体类，放置流水线就只能在实机里驱动，
+     * 写入/校验/回滚这些最危险的路径永远拿不到仓内防线。</p>
+     */
+    @Test
+    public void blueprintDoesNotDependOnThePlatformPackage() throws IOException {
+        assertNoViolations(PLATFORM_PACKAGE_REFERENCE,
+            "核心不得 import 平台包（依赖方向：平台实现核心契约，不是反过来）——"
+                + "若这里真的需要平台能力，请把契约上提到核心、实现留在 integration：");
+    }
+
+    private void assertNoViolations(Pattern pattern, String message) throws IOException {
         Path root = Paths.get(System.getProperty(ROOT_PROPERTY, DEFAULT_ROOT)).toAbsolutePath();
         assertTrue("核心源根必须存在（本测试依赖测试工作目录 ＝ 仓库根，可用 -D" + ROOT_PROPERTY
             + " 指向副本）：" + root, Files.isDirectory(root));
@@ -120,7 +150,7 @@ public class BlueprintPlatformIndependenceTest {
             List<String> lines = Files.readAllLines(source, StandardCharsets.UTF_8);   // 读失败即失败，不跳过
             String code = codeOf(lines);
             List<String> codeLines = Arrays.asList(code.split("\n", -1));
-            Matcher matcher = PLATFORM_REFERENCE.matcher(code);
+            Matcher matcher = pattern.matcher(code);
             while (matcher.find()) {
                 int line = lineOf(code, matcher.start());
                 // 打印**解码后**文本的对应行：不能用物理行 lines（行号来自解码后文本，两者行数可能不同；
@@ -130,10 +160,7 @@ public class BlueprintPlatformIndependenceTest {
                 violations.add(root.relativize(source) + ":" + line + ": " + shown);
             }
         }
-        assertEquals("核心包的代码位置不得出现平台标识符（用户口径：与 MC 无关非常重要）——"
-                + "注释里的提及不算；若这里是一条新端口，请把实现放到 integration/minecraft 侧、契约留在核心："
-                + violations,
-            new ArrayList<String>(), violations);
+        assertEquals(message + violations, new ArrayList<String>(), violations);
     }
 
     /**

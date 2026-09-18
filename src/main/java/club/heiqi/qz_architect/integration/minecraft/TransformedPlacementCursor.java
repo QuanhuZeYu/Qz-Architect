@@ -8,47 +8,14 @@ import club.heiqi.qz_architect.blueprint.model.CellSource;
 import club.heiqi.qz_architect.blueprint.model.BlueprintState;
 import club.heiqi.qz_architect.blueprint.model.TileEntityData;
 import club.heiqi.qz_architect.blueprint.placement.BlueprintStateCursor;
+import club.heiqi.qz_architect.blueprint.placement.PlacementCursorSource;
+import club.heiqi.qz_architect.blueprint.placement.PlacementSlot;
 import club.heiqi.qz_architect.blueprint.transform.OrthogonalTransform;
 import club.heiqi.qz_architect.blueprint.transform.TransformedDimensions;
 import club.heiqi.qz_architect.integration.minecraft.LegacyBlockStateAdapter.TransformResult;
 
 /** Target-canonical random access over an original blueprint and a Qz orthogonal transform. */
-public final class TransformedPlacementCursor {
-
-    public static final class Slot {
-
-        private static final Slot UNSUPPORTED = new Slot(null, null);
-        private final BlueprintState state;
-        private final TileEntityData tileEntityData;
-
-        private Slot(BlueprintState state, TileEntityData tileEntityData) {
-            this.state = state;
-            this.tileEntityData = tileEntityData;
-        }
-
-        public static Slot supported(BlueprintState state, TileEntityData tileEntityData) {
-            return new Slot(Objects.requireNonNull(state, "state"), tileEntityData);
-        }
-
-        public static Slot unsupported() {
-            return UNSUPPORTED;
-        }
-
-        public boolean isSupported() {
-            return state != null;
-        }
-
-        public BlueprintState getState() {
-            if (!isSupported()) {
-                throw new IllegalStateException("Unsupported placement slot has no state");
-            }
-            return state;
-        }
-
-        public TileEntityData getTileEntityData() {
-            return tileEntityData;
-        }
-    }
+public final class TransformedPlacementCursor implements PlacementCursorSource {
 
     private final BlueprintStateCursor source;
     private final BlueprintHeader sourceHeader;
@@ -94,7 +61,7 @@ public final class TransformedPlacementCursor {
         return linearIndex / dimensions.getSizeX() / dimensions.getSizeZ();
     }
 
-    public Slot get(long linearIndex) throws IOException {
+    public PlacementSlot get(long linearIndex) throws IOException {
         long targetX = localX(linearIndex);
         long targetY = localY(linearIndex);
         long targetZ = localZ(linearIndex);
@@ -112,13 +79,13 @@ public final class TransformedPlacementCursor {
         if (partnerOffset != null) {
             if (!hasCompletePair(sourcePosition, sourceState, sourceTileEntity, partnerOffset)
                 || !partnerTransformIsSupported(sourcePosition, partnerOffset)) {
-                return Slot.unsupported();
+                return PlacementSlot.unsupported();
             }
         }
         TransformResult result = stateAdapter.transform(sourceState, sourceTileEntity, transform);
         return result.isSupported()
-            ? Slot.supported(result.getState(), result.getTileEntityData())
-            : Slot.unsupported();
+            ? PlacementSlot.supported(result.getState(), result.getTileEntityData())
+            : PlacementSlot.unsupported();
     }
 
     private boolean hasCompletePair(

@@ -5,7 +5,7 @@ package club.heiqi.qz_architect.blueprint.placement;
  *
  * <p>语义（阶段 B 计划 v2 的 D1/D2）：{@code axis} 是变换后（目标）轴，{@code start}/{@code end} 是
  * 变换后蓝图局部坐标。作用域只决定服务端的遍历范围与事务边界，不改
- * {@link club.heiqi.qz_architect.integration.minecraft.TransformedPlacementCursor} 的既有坐标语义。</p>
+ * {@link PlacementCursorSource} 的既有坐标语义。</p>
  */
 public final class PlacementScope {
 

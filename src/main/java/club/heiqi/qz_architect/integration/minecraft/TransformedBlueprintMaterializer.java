@@ -11,7 +11,7 @@ import club.heiqi.qz_architect.blueprint.model.StateValue;
 import club.heiqi.qz_architect.blueprint.model.TileEntityData;
 import club.heiqi.qz_architect.blueprint.transform.OrthogonalTransform;
 import club.heiqi.qz_architect.blueprint.transform.TransformedDimensions;
-import club.heiqi.qz_architect.integration.minecraft.TransformedPlacementCursor.Slot;
+import club.heiqi.qz_architect.blueprint.placement.PlacementSlot;
 
 /** Materializes a client preview; unsupported slots become an explicit diagnostic state. */
 public final class TransformedBlueprintMaterializer {
@@ -52,11 +52,11 @@ public final class TransformedBlueprintMaterializer {
         DenseBlueprintCellSource cells = new DenseBlueprintCellSource(
             targetHeader,
             (x, y, z) -> {
-                Slot slot = cached.get(x, y, z);
+                PlacementSlot slot = cached.get(x, y, z);
                 return slot.isSupported() ? slot.getState() : UNSUPPORTED;
             },
             (x, y, z) -> {
-                Slot slot = cached.get(x, y, z);
+                PlacementSlot slot = cached.get(x, y, z);
                 return slot.isSupported() ? slot.getTileEntityData() : null;
             });
         Blueprint.Builder builder = Blueprint.builder(targetHeader);
@@ -73,14 +73,14 @@ public final class TransformedBlueprintMaterializer {
         private long x = -1L;
         private long y = -1L;
         private long z = -1L;
-        private Slot slot;
+        private PlacementSlot slot;
 
         private CachedSlot(TransformedPlacementCursor cursor, TransformedDimensions dimensions) {
             this.cursor = cursor;
             this.dimensions = dimensions;
         }
 
-        private Slot get(long nextX, long nextY, long nextZ) throws IOException {
+        private PlacementSlot get(long nextX, long nextY, long nextZ) throws IOException {
             if (slot == null || x != nextX || y != nextY || z != nextZ) {
                 x = nextX;
                 y = nextY;

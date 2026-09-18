@@ -34,7 +34,7 @@ import club.heiqi.qz_architect.integration.minecraft.PlacementModeAdapterFactory
 import club.heiqi.qz_architect.integration.minecraft.RequiredItemStack;
 import club.heiqi.qz_architect.integration.minecraft.RollbackNoticeStore;
 import club.heiqi.qz_architect.integration.minecraft.TransformedPlacementCursor;
-import club.heiqi.qz_architect.integration.minecraft.TransformedPlacementCursor.Slot;
+import club.heiqi.qz_architect.blueprint.placement.PlacementSlot;
 import club.heiqi.qz_architect.network.BlueprintPlacementNetwork;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.Cancel;
@@ -829,7 +829,7 @@ public final class ServerBlueprintPlacementManager {
         private void preflight(int budget) {
             long limit = Math.min(cursor.getVolume(), positionIndex + budget);
             while (positionIndex < limit) {
-                Slot slot = slot(positionIndex);
+                PlacementSlot slot = slot(positionIndex);
                 int x = worldX(positionIndex);
                 int y = worldY(positionIndex);
                 int z = worldZ(positionIndex);
@@ -932,7 +932,7 @@ public final class ServerBlueprintPlacementManager {
                     return;
                 }
                 originals.capture(world, x, y, z);
-                Slot slot = slot(positionIndex);
+                PlacementSlot slot = slot(positionIndex);
                 if (slot.isSupported() && !matchesDesired(slot, x, y, z, true)) {
                     changedBlocks++;
                 }
@@ -948,7 +948,7 @@ public final class ServerBlueprintPlacementManager {
             writesStarted = true;
             long limit = Math.min(cursor.getVolume(), positionIndex + budget);
             while (positionIndex < limit) {
-                Slot slot = slot(positionIndex);
+                PlacementSlot slot = slot(positionIndex);
                 if (!slot.isSupported()) {
                     positionIndex++;
                     continue;
@@ -996,7 +996,7 @@ public final class ServerBlueprintPlacementManager {
         private void finalizeStates(int budget) {
             long limit = Math.min(cursor.getVolume(), positionIndex + budget);
             while (positionIndex < limit) {
-                Slot slot = slot(positionIndex);
+                PlacementSlot slot = slot(positionIndex);
                 if (!slot.isSupported()) {
                     positionIndex++;
                     continue;
@@ -1044,7 +1044,7 @@ public final class ServerBlueprintPlacementManager {
                 int x = worldX(positionIndex);
                 int y = worldY(positionIndex);
                 int z = worldZ(positionIndex);
-                Slot slot = slot(positionIndex);
+                PlacementSlot slot = slot(positionIndex);
                 boolean matches = slot.isSupported()
                     ? matchesDesired(slot, x, y, z, false)
                     : originals.get(Math.toIntExact(positionIndex)).matchesStable(world);
@@ -1267,7 +1267,7 @@ public final class ServerBlueprintPlacementManager {
             return failureDetail;
         }
 
-        private ResolvedState desired(Slot slot) {
+        private ResolvedState desired(PlacementSlot slot) {
             try {
                 return stateAdapter.resolve(slot.getState());
             } catch (IOException failure) {
@@ -1275,7 +1275,7 @@ public final class ServerBlueprintPlacementManager {
             }
         }
 
-        private boolean matchesDesired(Slot slot, int x, int y, int z, boolean exactTileEntity) {
+        private boolean matchesDesired(PlacementSlot slot, int x, int y, int z, boolean exactTileEntity) {
             club.heiqi.qz_architect.blueprint.model.BlueprintState targetState = slot.getState();
             if (!request.isForce() && targetState.isEmpty()) {
                 return world.isAirBlock(x, y, z) && world.getTileEntity(x, y, z) == null;
@@ -1429,7 +1429,7 @@ public final class ServerBlueprintPlacementManager {
                 && matchesTileEntity(x, y, z, tileEntityData);
         }
 
-        private Slot slot(long index) {
+        private PlacementSlot slot(long index) {
             try {
                 return cursor.get(index);
             } catch (IOException failure) {
@@ -1437,7 +1437,7 @@ public final class ServerBlueprintPlacementManager {
             }
         }
 
-        private void validateTileEntityData(Slot slot) {
+        private void validateTileEntityData(PlacementSlot slot) {
             try {
                 TileEntityData data = slot.getTileEntityData();
                 // 限额在此按当下运行态取一次，供本次 validate 内部使用（用户口径：改内存即生效）；
