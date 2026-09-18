@@ -378,19 +378,28 @@ public class MinecraftTileEntityDataAdapterTest {
      * <p>为什么单列：读入侧深度与写出侧深度的消息文本<b>完全一样</b>，所以 {@code oo}（写出侧）无法证明
      * 读入侧那行也对——独立审查的变异实测：把静态路径读入侧深度来源改成 "the server limit of N"，
      * 全类 26 用例<b>存活</b>。这里用一份"入参自带深嵌套"的载荷把读入侧那一行单独压住。</p>
+     *
+     * <p><b>走"提前返回"支才叫单独压住</b>：{@code transformSkull(data, null, null)} 在读入后直接原样返回
+     * 入参、<b>不经过写出预算</b>，因此这里的异常只可能来自读入侧——独立审查的变异实测：把读入判据的阈值
+     * 放宽成 {@code Integer.MAX_VALUE}（文案不动），走 {@code (0,1)} 的断言仍会被<b>写出侧深度</b>接住而
+     * 全绿；换成提前返回支后该变异才被杀。同一份载荷、同样的报错文本，只有这条路径能把层分开。</p>
      */
     @Test
     public void oo2StaticTransformReadPathDepthNamesTheRuntimeKey() throws IOException {
         int depthLimit = ServerPlacementConfig.getMaxNbtDepth();
         NBTTagCompound deepInput = plainSkull();
         appendLevels(deepInput, depthLimit + 6);
-        assertTrue("前置：入参深度必须真的超限（且字节远小于写出预算）",
+        assertTrue("前置：入参字节远小于写出预算，异常只可能来自深度判据",
             payload(deepInput).length < 128 * 1024);
+        assertThrows("前置：这份入参的深度必须真的超限——走提前返回支时同样必须被拒（证明它不看写出预算）",
+            MalformedBlueprintException.class,
+            () -> MinecraftTileEntityDataAdapter.transformSkull(
+                new TileEntityData(payload(deepInput)), null, null));
 
         MalformedBlueprintException failure = assertThrows("静态路径读入侧深度超限必须被拒",
             MalformedBlueprintException.class,
             () -> MinecraftTileEntityDataAdapter.transformSkull(
-                new TileEntityData(payload(deepInput)), 0, 1));
+                new TileEntityData(payload(deepInput)), null, null));
         assertTrue("读入侧深度必须点名运行态键、且以判据段结尾：" + failure.getMessage(),
             failure.getMessage().trim().endsWith(
                 "exceeds the depth limit of " + depthLimit + " (bound by maxNbtDepth (" + depthLimit + "))"
@@ -597,10 +606,11 @@ public class MinecraftTileEntityDataAdapterTest {
             MalformedBlueprintException failure = assertThrows(
                 "运行态解码键更小时必须按它判",
                 MalformedBlueprintException.class, () -> ADAPTER.encodeForStorage(payload));
-            assertTrue("报错要点名运行态解码键、且不得声称是实例固定值：" + failure.getMessage(),
-                failure.getMessage().contains("payload byte limit of 262144")
-                    && failure.getMessage().contains("bound by maxDecompressedTileEntityPayloadBytes")
-                    && !failure.getMessage().contains("fixed decode limit"));
+            // 这一支（非固定实例 + 运行态解码键绑住）此前只有 contains，段后追加假话能存活
+            assertTrue("运行态解码键支同样要有结尾契约：" + failure.getMessage(),
+                failure.getMessage().trim().endsWith(
+                    "payload byte limit of 262144 (bound by maxDecompressedTileEntityPayloadBytes (262144))"
+                        + "; raise the limit or shrink the blueprint"));
         } finally {
             setRuntimeWireLimit(originalWire);
             setRuntimeLongField("maxDecompressedTileEntityPayloadBytes", originalDecode);
@@ -671,6 +681,41 @@ public class MinecraftTileEntityDataAdapterTest {
                     + "; lower that limit to tighten it or shrink the blueprint"));
         assertFalse("写出侧深度报错不得把构造器值说成 maxNbtDepth：" + writeDepth.getMessage(),
             writeDepth.getMessage().contains("maxNbtDepth"));
+    }
+
+    /**
+     * <b>无参实例（=仓内三条生产构造点用的形态）路径的来源与深度判据</b>。
+     *
+     * <p>为什么需要它：本类此前的来源断言只盖住固定实例、显式重载与两条静态路径，<b>无参实例路径是空的</b>
+     * ——独立审查实测：把 `decode()` / `encodeForStorage()` 的运行态来源改掉、或把无参实例的写出侧深度判据
+     * 放宽，全类 27 用例<b>全绿</b>（M10/M11/M12/M17）。这里用无参实例各压一侧：读入侧用 `validate`、
+     * 写出侧用 `capture`（`encodeForStorage` 是包内可见，从公开入口走更贴近生产）。</p>
+     */
+    @Test
+    public void xxNoArgInstancePathsNameTheRuntimeKeysAndEnforceDepth() throws IOException {
+        int depthLimit = ServerPlacementConfig.getMaxNbtDepth();
+
+        // 读入侧：来源 + 深度判据
+        NBTTagCompound deepInput = plainSkull();
+        appendLevels(deepInput, depthLimit + 6);
+        MalformedBlueprintException readFailure = assertThrows("无参实例的读入侧深度超限必须被拒",
+            MalformedBlueprintException.class,
+            () -> ADAPTER.validate(new TileEntityData(payload(deepInput))));
+        assertTrue("无参实例读入侧必须点名运行态深度键且以判据段结尾：" + readFailure.getMessage(),
+            readFailure.getMessage().trim().endsWith(
+                "exceeds the depth limit of " + depthLimit + " (bound by maxNbtDepth (" + depthLimit + "))"
+                    + "; lower that limit to tighten it or shrink the blueprint"));
+
+        // 写出侧：深度判据 + 来源（探针实体把给定 NBT 原样 writeToNBT 出来）
+        NBTTagCompound deepEntityNbt = plainSkull();
+        appendLevels(deepEntityNbt, depthLimit + 6);
+        MalformedBlueprintException writeFailure = assertThrows("无参实例采集时的深度上限必须生效",
+            MalformedBlueprintException.class,
+            () -> ADAPTER.capture(new StubWorld(new NbtBackedTileEntity(deepEntityNbt)), 0, 0, 0));
+        assertTrue("无参实例写出侧必须点名运行态深度键且以判据段结尾：" + writeFailure.getMessage(),
+            writeFailure.getMessage().trim().endsWith(
+                "exceeds the depth limit of " + depthLimit + " (bound by maxNbtDepth (" + depthLimit + "))"
+                    + "; lower that limit to tighten it or shrink the blueprint"));
     }
 
     /**
@@ -850,12 +895,16 @@ public class MinecraftTileEntityDataAdapterTest {
 
     private static final String PROBE_ENTITY_ID = "qz_architect:test_probe_te";
 
+    /** 「原样吐出给定 NBT」的探针实体 id（供无参实例的写出侧用例）。 */
+    private static final String NBT_BACKED_ENTITY_ID = "qz_architect:test_nbt_backed_te";
+
     static {
         // 注意：下面两个注册是**整个测试 JVM** 的（进程级单例）——探针实体映射与头颅插件都常驻。
         // 插件只在载荷带 QzMigrate / QzInflateOverWire 触发字段时动手，故不会影响其它测试类；
         // 将来若有用例真的用这两个触发字段，需要先在这里协调。
         // writeToNBT 要求实体类已映射（未映射时原版直接抛 RuntimeException）
         TileEntity.addMapping(ProbeTileEntity.class, PROBE_ENTITY_ID);
+        TileEntity.addMapping(NbtBackedTileEntity.class, NBT_BACKED_ENTITY_ID);
         // 同一实体 id 上同优先级只允许一个贡献者（注册表 fail-fast），因此两个变换用例共用一个插件，
         // 按载荷里的触发字段区分行为
         TileEntityCodecs.register(Collections.singletonList("Skull"), new SkullTestCodec());
@@ -1111,6 +1160,34 @@ public class MinecraftTileEntityDataAdapterTest {
             super.readFromNBT(compound);
             // 读写自洽：apply 之后 matches 才能如实相等（否则探针会恒定判不一致）
             this.padding = compound.hasKey("Pad", 7) ? compound.getByteArray("Pad").length : 0;
+        }
+    }
+
+    /**
+     * 原样吐出构造期给定 NBT 的探针实体（映射到 {@link #NBT_BACKED_ENTITY_ID}）。
+     *
+     * <p>用它而不是改 {@link ProbeTileEntity}：后者用固定字段生成载荷，{@code writeToNBT} 由基类实现，
+     * 想在采集侧造出"深嵌套"就得改它的字段结构；这里直接持有 NBT，语义最直白。</p>
+     */
+    public static final class NbtBackedTileEntity extends TileEntity {
+
+        private final NBTTagCompound stored;
+
+        private NbtBackedTileEntity(NBTTagCompound stored) {
+            this.stored = stored;
+        }
+
+        @Override
+        public void writeToNBT(NBTTagCompound target) {
+            for (Object key : stored.func_150296_c()) {
+                String name = (String) key;
+                target.setTag(name, stored.getTag(name).copy());
+            }
+        }
+
+        @Override
+        public void readFromNBT(NBTTagCompound source) {
+            // 本用例只用写出方向
         }
     }
 

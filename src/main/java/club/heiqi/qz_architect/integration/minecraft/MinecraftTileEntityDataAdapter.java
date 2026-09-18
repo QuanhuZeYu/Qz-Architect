@@ -542,7 +542,6 @@ public final class MinecraftTileEntityDataAdapter {
      *
      * <p>wire / 存储上限由 {@code QzbpBinaryCodec} 在读回时判，这里不必也不该重复——报错要点名到底是谁
      * 挡下的，否则运维会去调错键。<b>两个判据都按"来源"报</b>：字节上限的来源由 {@code bytesBinding} 给出
-
      * （运行态解码键 / 实例固定值 / 调用方传参），深度上限由 {@code depthBinding} 给出——此前的实现把键名
      * 硬编码进消息，于是固定实例与显式重载会报出一个与本次判定无关的键（独立审查实测：固定 {@code (16,4096)}
      * 时消息称"解码上限 4096 是 maxDecompressedTileEntityPayloadBytes"，而该键当时是 4194304）。</p>
