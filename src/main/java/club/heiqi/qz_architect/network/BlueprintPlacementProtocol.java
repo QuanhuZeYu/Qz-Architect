@@ -624,12 +624,17 @@ public final class BlueprintPlacementProtocol {
         private final int originX;
         private final int originY;
         private final int originZ;
+        private final OrthogonalTransform transform;
+        private final LayerSpan layer;
         private final long done;
         private final long total;
         private final boolean truncated;
         private final List<MaterialLine> materials;
 
         /**
+         * @param transform 投影当前的姿态——客户端发起「移动投影」时要原样回传（移动只改位置，
+         *                  姿态与层规格保持不动），因此必须随视图暴露
+         * @param layer     投影当前的层规格（同上；null ＝ 全层）
          * @param materials 材料读数（调用方保证条数不超过 {@link #VIEW_MAX_MATERIAL_ENTRIES}）
          * @param truncated 材料读数是否被截断
          */
@@ -641,6 +646,8 @@ public final class BlueprintPlacementProtocol {
             int originX,
             int originY,
             int originZ,
+            OrthogonalTransform transform,
+            LayerSpan layer,
             long done,
             long total,
             boolean truncated,
@@ -652,6 +659,8 @@ public final class BlueprintPlacementProtocol {
             this.originX = originX;
             this.originY = originY;
             this.originZ = originZ;
+            this.transform = Objects.requireNonNull(transform, "transform");
+            this.layer = layer;
             this.done = done;
             this.total = total;
             this.truncated = truncated;
@@ -684,6 +693,15 @@ public final class BlueprintPlacementProtocol {
 
         public int getOriginZ() {
             return originZ;
+        }
+
+        public OrthogonalTransform getTransform() {
+            return transform;
+        }
+
+        /** @return 层规格；null ＝ 全层 */
+        public LayerSpan getLayer() {
+            return layer;
         }
 
         public long getDone() {
@@ -982,6 +1000,9 @@ public final class BlueprintPlacementProtocol {
             output.writeInt(readout.getOriginX());
             output.writeInt(readout.getOriginY());
             output.writeInt(readout.getOriginZ());
+            // 姿态与层规格：客户端发起「移动投影」时要原样回传（移动只改位置）
+            output.write(readout.getTransform().toByteArray());
+            writeLayer(output, readout.getLayer());
             output.writeLong(readout.getDone());
             output.writeLong(readout.getTotal());
             output.writeByte(readout.isTruncated() ? 1 : 0);
@@ -1024,6 +1045,16 @@ public final class BlueprintPlacementProtocol {
             int originX = input.readInt();
             int originY = input.readInt();
             int originZ = input.readInt();
+            // 3x3 正交矩阵 = 9 个元素（与 encodeCreate / encodeMove 里的 toByteArray() 同长）
+            byte[] matrix = new byte[9];
+            input.readFully(matrix);
+            OrthogonalTransform transform;
+            try {
+                transform = OrthogonalTransform.decode(matrix);
+            } catch (IllegalArgumentException failure) {
+                throw new IOException("Projection view carries an invalid transform", failure);
+            }
+            LayerSpan layer = readLayer(input);
             long done = input.readLong();
             long total = input.readLong();
             boolean truncated = readFlag(input, "material truncated flag") == 1;
@@ -1042,7 +1073,8 @@ public final class BlueprintPlacementProtocol {
                     input.readLong()));
             }
             projections.add(new ProjectionReadout(
-                id, ownerName, state, dimension, originX, originY, originZ, done, total, truncated, materials));
+                id, ownerName, state, dimension, originX, originY, originZ,
+                transform, layer, done, total, truncated, materials));
         }
         requireEof(input);
         return new View(projections);

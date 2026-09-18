@@ -1088,6 +1088,8 @@ public final class ServerProjectionRegistry {
             projection.getOriginX(),
             projection.getOriginY(),
             projection.getOriginZ(),
+            projection.getTransform(),
+            projection.getLayer(),
             projection.getDone(),
             projection.getTotal(),
             truncated,

@@ -15,6 +15,7 @@ import org.junit.Test;
 
 import club.heiqi.qz_architect.blueprint.placement.LayerSpan;
 import club.heiqi.qz_architect.blueprint.placement.PlacementMode;
+import club.heiqi.qz_architect.blueprint.transform.OrthogonalTransform;
 import club.heiqi.qz_architect.blueprint.projection.ProjectionState;
 import club.heiqi.qz_architect.blueprint.transform.OrthogonalTransform;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.CreateRequest;
@@ -268,7 +269,8 @@ public class BlueprintPlacementProtocolTest {
         materials.add(new ProjectionReadout.MaterialLine("minecraft:stone", 0, false, 3L, 5L));
         materials.add(new ProjectionReadout.MaterialLine("minecraft:chest", 3, true, 1L, 0L));
         View view = new View(java.util.Collections.singletonList(new ProjectionReadout(
-            12L, "tester", ProjectionState.BUILDING, 0, 10, 64, -20, 128L, 4096L, true, materials)));
+            12L, "tester", ProjectionState.BUILDING, 0, 10, 64, -20, OrthogonalTransform.identity(), null,
+                128L, 4096L, true, materials)));
 
         byte[] frame = BlueprintPlacementProtocol.encodeView(view);
         assertEquals(BlueprintPlacementProtocol.KIND_PROJECTION_VIEW, BlueprintPlacementProtocol.messageKind(frame));
@@ -308,7 +310,8 @@ public class BlueprintPlacementProtocolTest {
             materials.add(new ProjectionReadout.MaterialLine("minecraft:stone", 0, false, 1L, 1L));
         }
         View view = new View(java.util.Collections.singletonList(new ProjectionReadout(
-            1L, "tester", ProjectionState.MARKED, 0, 0, 0, 0, 0L, 0L, false, materials)));
+            1L, "tester", ProjectionState.MARKED, 0, 0, 0, 0, OrthogonalTransform.identity(), null,
+                0L, 0L, false, materials)));
         assertThrows(IOException.class, () -> BlueprintPlacementProtocol.encodeView(view));
     }
 

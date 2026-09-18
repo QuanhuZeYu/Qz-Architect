@@ -9,6 +9,7 @@ import java.util.List;
 
 import org.junit.Test;
 
+import club.heiqi.qz_architect.blueprint.transform.OrthogonalTransform;
 import club.heiqi.qz_architect.blueprint.projection.ProjectionState;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.ProjectionReadout;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.View;
@@ -90,6 +91,7 @@ public class ProjectionConsoleTest {
     private static ProjectionReadout readout(
         long id, String owner, ProjectionState state, long done, long total,
         List<ProjectionReadout.MaterialLine> materials) {
-        return new ProjectionReadout(id, owner, state, 0, 0, 64, 0, done, total, false, materials);
+        return new ProjectionReadout(id, owner, state, 0, 0, 64, 0,
+            OrthogonalTransform.identity(), null, done, total, false, materials);
     }
 }
