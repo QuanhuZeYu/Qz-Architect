@@ -444,6 +444,14 @@ public final class MinecraftTileEntityDataAdapter {
      * 受限解码：先把 payload 字节总量压入解压后字节上限（当前 QZBP wire 的 TE payload 为
      * 未压缩 NBT，上限即为 payload 长度；若未来 wire 引入压缩，此处在解压流上逐段计数），
      * 再做嵌套深度扫描，最后交给原版解析器。超限抛 {@link MalformedBlueprintException}。
+     *
+     * @param data                 待解码载荷
+     * @param maxNbtDepth          本次生效的嵌套深度上限
+     * @param maxDecompressedBytes 本次生效的字节上限
+     * @param depthBinding         深度上限的来源描述（进报错文案）
+     * @param bytesBinding         字节上限的来源描述（进报错文案）
+     * @return 规范形态的实体 NBT
+     * @throws IOException 超限、结构不合法或插件拒绝
      */
     private static NBTTagCompound decodeWithin(TileEntityData data, int maxNbtDepth, int maxDecompressedBytes,
         String depthBinding, String bytesBinding) throws IOException {
@@ -534,9 +542,17 @@ public final class MinecraftTileEntityDataAdapter {
      *
      * <p>wire / 存储上限由 {@code QzbpBinaryCodec} 在读回时判，这里不必也不该重复——报错要点名到底是谁
      * 挡下的，否则运维会去调错键。<b>两个判据都按"来源"报</b>：字节上限的来源由 {@code bytesBinding} 给出
+
      * （运行态解码键 / 实例固定值 / 调用方传参），深度上限由 {@code depthBinding} 给出——此前的实现把键名
      * 硬编码进消息，于是固定实例与显式重载会报出一个与本次判定无关的键（独立审查实测：固定 {@code (16,4096)}
      * 时消息称"解码上限 4096 是 maxDecompressedTileEntityPayloadBytes"，而该键当时是 4194304）。</p>
+     *
+     * @param payload             待判定载荷
+     * @param maxNbtDepth         本次生效的嵌套深度上限
+     * @param maxDecompressedBytes 本次生效的字节上限
+     * @param depthBinding        深度上限的来源描述（进报错文案）
+     * @param bytesBinding        字节上限的来源描述（进报错文案）
+     * @throws MalformedBlueprintException 字节或深度超限
      */
     static void requireWithinDecodeLimit(byte[] payload, int maxNbtDepth, int maxDecompressedBytes,
         String depthBinding, String bytesBinding) throws MalformedBlueprintException {
@@ -566,6 +582,7 @@ public final class MinecraftTileEntityDataAdapter {
      * @param budget        本次判定的字节预算（由 {@link #storageByteBudget} 算出）
      * @param bindingLimit  该预算的来源描述（同一处算出），直接进报错文案
      * @param depthBinding  深度上限的来源描述（同样由来源对象给出），深度超限时进报错文案
+     * @throws MalformedBlueprintException 字节或深度超限
      */
     static void requireWithinStorageBudget(byte[] payload, int maxNbtDepth, int budget, String bindingLimit,
         String depthBinding) throws MalformedBlueprintException {
