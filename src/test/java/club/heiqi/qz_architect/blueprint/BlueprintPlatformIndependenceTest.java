@@ -18,25 +18,33 @@ import org.junit.Test;
 
 /**
  * <b>核心零平台依赖守卫</b>——用户 2026-09-17 裁定「确保核心可以与 MC 无关，与 MC 无关是非常重要的事项」，
- * 落在本仓 {@code AGENTS.md} §设计取向的第一条（那条同时写明：本测试属 S10 批次，在它存在之前不要把它读成
- * 已具备的能力）。
+ * 落在本仓 {@code AGENTS.md} §设计取向的第一条；本测试就是那条里的守卫（S10 已落地，不再是「待实施」）。
  *
- * <p><b>它断言的是「依赖方向」，不是某段实现文本</b>：{@code blueprint/**}（模型 / IO / 变换 / 游标 /
- * 扩展点契约）不得出现 {@code net.minecraft} 或 {@code net.minecraftforge} 依赖；平台差异一律经端口契约
- * 下沉到 {@code integration/minecraft/**}。本仓此前删除过「读源码文本」的假防线（见 {@code AGENTS.md}
- * 测试从简口径），所以这里刻意只判 import 行，不判任何实现细节。</p>
+ * <p><b>它判什么</b>：{@code blueprint/**}（模型 / IO / 变换 / 游标 / 扩展点契约）的<b>代码位置</b>不得出现
+ * 平台标识符——覆盖三种形态：{@code import} 行、全限定名用法、以及写在字符串里的反射目标名。
+ * <b>注释与 javadoc 里的提及不算</b>：本包多处 javadoc 用「不得出现 net.minecraft 类型」这类表述说明口径，
+ * 把它们算违规会让守卫变成噪声。第一版只判 {@code ^\s*import} 行，独立审查实测出两个形态缺陷——
+ * 全限定名与反射字符串漏报、块注释里顶格的 import 行反而假阳性——本版用「剥离注释后判标识符」一并修掉。</p>
  *
- * <p><b>两条防恒真的门</b>：① 源根必须存在，否则直接失败（本测试依赖测试工作目录 ＝ 仓库根，
- * Gradle 的 {@code Test} 任务默认如此）；② 扫描到的文件数不得少于 {@link #MIN_EXPECTED_FILES}
- * ——否则「扫到空目录」会静默变成「零命中 ＝ 通过」，这正是依赖方向守卫最容易退化的方式。
- * 违规时打印「相对路径:行号: 原文」，便于直接定位。</p>
+ * <p><b>判据是「依赖方向」，不是某段实现文本</b>：本仓此前删除过「读源码文本」的假防线（见 {@code AGENTS.md}
+ * 测试从简口径），所以这里只判标识符是否出现在代码位置，不判任何实现细节。注释剥离是<b>逐行状态机</b>
+ * （块注释跨行跟踪，见 {@link #codePartOf(String, boolean[])}），刻意保持简单：字符串里出现 {@code //} 会把
+ * 该行后半当注释丢掉——这个方向的误差只会<b>少报</b>，不会把正常代码误判成依赖。</p>
  *
- * <p><b>可用系统属性指向临时副本</b>（{@code -Dqz.architect.core.source.root=<dir>}）：这是给独立审查的
- * 变异实验用的——往副本里注入一条平台 import 后，本测试必须失败；不设该属性时走仓库默认路径。</p>
+ * <p><b>三条防恒真的门</b>：① 源根必须存在，否则直接失败（本测试依赖测试工作目录 ＝ 仓库根，Gradle 的
+ * {@code Test} 任务实测 {@code workingDir} 即项目根）；② 扫描到的文件数不得少于 {@link #MIN_EXPECTED_FILES}
+ * ——否则「扫到空目录」会静默变成「零命中 ＝ 通过」，独立审查实测把该下界改成 0 后空目录确实 PASS，
+ * 证明它是这条退化路径的<b>唯一</b>防线；③ 每个文件都必须真的读到内容（读失败即测试失败，不是跳过）。</p>
+ *
+ * <p><b>已知边界（如实登记，独立审查逐条实测过）</b>：① 逃逸阀 {@code -Dqz.architect.core.source.root}
+ * 指向任何干净目录即可让守卫<b>完全不检查真实源根</b>——它只给变异实验用，<b>CI 与常规测试都不得设置</b>；
+ * ② 下界 25 是「防扫错目录」用的（现状 43）；若核心将来合法缩到 25 个文件以下，要同时改这个常量并把新值
+ * 写进提交信息；③ 被测文件若不是 UTF-8，会以编码异常失败（那是编码问题、不是依赖违规）；
+ * ④ 工作目录不是仓库根、又恰好存在同名干净树时会静默通过（工作目录假设的边界，已被构造复现）。</p>
  */
 public class BlueprintPlatformIndependenceTest {
 
-    /** 指向核心源根的覆盖开关（仅用于变异实验；生产与常规测试都不设它）。 */
+    /** 指向核心源根的覆盖开关（仅用于变异实验；CI 与常规测试都不得设置）。 */
     private static final String ROOT_PROPERTY = "qz.architect.core.source.root";
 
     /** 仓库默认的核心源根，相对测试工作目录（Gradle 默认＝仓库根）。 */
@@ -44,13 +52,12 @@ public class BlueprintPlatformIndependenceTest {
 
     /**
      * 文件数下界：只用来识别「扫错目录 / 目录为空」，因此取一个明显低于现状（43）又不至于随正常重构失效的值。
-     * 调低它等于关掉第 ② 道门，别为了让测试变绿而调。
+     * 调低它等于关掉第 ② 道门（审查实测：改成 0 后空目录 PASS）；核心合法缩到 25 以下时<b>改它并写明新值</b>。
      */
     private static final int MIN_EXPECTED_FILES = 25;
 
-    private static final Pattern PLATFORM_IMPORT = Pattern.compile(
-        "^\\s*import\\s+(?:static\\s+)?(net\\.minecraft|net\\.minecraftforge)\\.",
-        Pattern.MULTILINE);
+    /** 平台标识符：出现在<b>代码位置</b>的任何 {@code net.minecraft} / {@code net.minecraftforge} 引用。 */
+    private static final Pattern PLATFORM_REFERENCE = Pattern.compile("net\\.minecraft(?:forge)?(?:\\.|\\b)");
 
     @Test
     public void blueprintDoesNotDependOnThePlatform() throws IOException {
@@ -66,17 +73,59 @@ public class BlueprintPlatformIndependenceTest {
             + "），守卫可能扫错了目录：" + root, sources.size() >= MIN_EXPECTED_FILES);
 
         List<String> violations = new ArrayList<String>();
+        boolean[] inBlockComment = new boolean[1];
         for (Path source : sources) {
+            inBlockComment[0] = false;   // 每个文件重置：块注释不跨文件
             List<String> lines = Files.readAllLines(source, StandardCharsets.UTF_8);
             for (int index = 0; index < lines.size(); index++) {
-                Matcher matcher = PLATFORM_IMPORT.matcher(lines.get(index));
+                String code = codePartOf(lines.get(index), inBlockComment);
+                Matcher matcher = PLATFORM_REFERENCE.matcher(code);
                 if (matcher.find()) {
                     violations.add(root.relativize(source) + ":" + (index + 1) + ": " + lines.get(index).trim());
                 }
             }
         }
-        assertEquals("核心包不得依赖平台类型（用户口径：与 MC 无关非常重要）——"
-                + "若这里是一条新端口，请把实现放到 integration/minecraft 侧，契约留在核心：" + violations,
+        assertEquals("核心包的代码位置不得出现平台标识符（用户口径：与 MC 无关非常重要）——"
+                + "注释里的提及不算；若这里是一条新端口，请把实现放到 integration/minecraft 侧、契约留在核心："
+                + violations,
             new ArrayList<String>(), violations);
+    }
+
+    /**
+     * 取出一行里属于<b>代码</b>的部分：丢掉 {@code //} 之后的内容与整段块注释，并跨行跟踪块注释状态。
+     *
+     * <p>简化之处（有意为之）：不识别字符串字面量里的 {@code //} 与 {@code /*}，因此那种行会把后半当注释丢掉。
+     * 该误差方向只会<b>少报</b>依赖，不会把正常代码误判成依赖——对一个「零命中才算通过」的守卫来说，
+     * 少报的代价可由代码审查补，误报的代价是让守卫失去可信度。</p>
+     *
+     * @param line           待处理的行
+     * @param inBlockComment 长度为 1 的状态位：进入块注释置 true，遇到结束标记置回 false
+     * @return 该行的代码部分
+     */
+    private static String codePartOf(String line, boolean[] inBlockComment) {
+        StringBuilder code = new StringBuilder();
+        int index = 0;
+        while (index < line.length()) {
+            if (inBlockComment[0]) {
+                int end = line.indexOf("*/", index);
+                if (end < 0) {
+                    return code.toString();
+                }
+                inBlockComment[0] = false;
+                index = end + 2;
+                continue;
+            }
+            if (line.startsWith("//", index)) {
+                break;
+            }
+            if (line.startsWith("/*", index)) {
+                inBlockComment[0] = true;
+                index += 2;
+                continue;
+            }
+            code.append(line.charAt(index));
+            index++;
+        }
+        return code.toString();
     }
 }
