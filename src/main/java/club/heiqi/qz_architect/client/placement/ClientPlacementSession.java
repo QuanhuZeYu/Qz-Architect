@@ -412,14 +412,23 @@ public final class ClientPlacementSession {
      * <p>未设层、步长为 0、或平移会越出变换后轴范围时**一律不动**（不做隐式裁剪）：层是事务边界的一部分，
      * 静默把范围改成别的值比「这次没动」难排查得多。</p>
      *
+     * <p><b>与面板的 {@code setLayerSingle} 是两套语义</b>（第 51 路审查 O-5）：面板那条是「设定某一层」，
+     * 本条是「在既有区间上平移」——原型期并存，等 P2-1 第二步定了输入模型再决定是否合并。</p>
+     *
+     * <p>可编辑性检查对<b>所有会走到这里</b>的调用生效（含 {@code step == 0}）：提交中的会话不该接受任何
+     * 层操作，与 {@link #clearLayer()} 同一口径；未设层则直接返回（没有状态可动，不必打扰提交态）。</p>
+     *
      * @param step 平移格数（正 = 沿轴正向）
      * @return 是否真的移动了
      */
     public boolean stepLayer(int step) {
-        if (step == 0 || layerAxis < 0) {
+        if (layerAxis < 0) {
             return false;
         }
         requireEditable();
+        if (step == 0) {
+            return false;
+        }
         long axisLength = axisSize(previewBlueprint.getHeader(), layerAxis);
         long nextStart = (long) layerStart + step;
         long nextEnd = (long) layerEnd + step;

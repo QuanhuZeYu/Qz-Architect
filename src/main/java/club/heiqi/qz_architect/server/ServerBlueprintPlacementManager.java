@@ -258,7 +258,7 @@ public final class ServerBlueprintPlacementManager {
                 // 越权取消：对外仍回「没有在途作业」（不泄露别人正在放置），但服务端必须留痕
                 // ——信任边界拒绝若静默，运维在日志里看不到有人在试探别人的作业（第 50 路审查 O-5）。
                 QzArchitect.LOG.warn("Rejected a cancel for blueprint placement job " + job.requestId()
-                    + " from a player who does not own it");
+                    + " from " + player.getCommandSenderName() + " (not the owner)");
             }
             rejection.rejected(new CancelRejected(cancel.getRequestId(), PlacementCancelPolicy.REASON_NO_JOB));
             return;

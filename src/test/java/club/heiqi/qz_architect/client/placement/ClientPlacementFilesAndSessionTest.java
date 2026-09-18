@@ -549,5 +549,9 @@ public class ClientPlacementFilesAndSessionTest {
         assertEquals(0, session.getLayerStart());
 
         assertFalse("步长为 0 不动", session.stepLayer(0));
+
+        // 提交态一律不接受层操作（含步长 0）——与 clearLayer 同一口径（第 51 路审查 O-3）
+        session.beginSubmit(1L);
+        assertThrows(IllegalStateException.class, () -> session.stepLayer(0));
     }
 }

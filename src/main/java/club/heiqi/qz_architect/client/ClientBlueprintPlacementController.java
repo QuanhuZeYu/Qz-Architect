@@ -688,7 +688,11 @@ public final class ClientBlueprintPlacementController {
             worldMode.exit();
             PlayerMovementSuppressor.uninstall(minecraft.thePlayer);
             notifyFeedback(false, "qz_architect.placement.world_mode.exit");
-            if (session != null && placementScreen != null) {
+            if (session != null) {
+                // **不能用 placementScreen != null 作前提**：进入世界内模式时面板已被关掉
+                // （displayGuiScreen(null) → onPlacementScreenClosed 置 null），该条件永远不成立，
+                // 于是「退出回面板」从不发生、层只能从面板设置 ⇒ Ctrl+滚轮只有一次设定机会
+                // （第 51 路审查 IMP-3 实测：openPlacement 全仓仅此一个调用点）。
                 openPlacement();
             }
             return;
@@ -913,6 +917,26 @@ public final class ClientBlueprintPlacementController {
     }
 
     /**
+     * 读取本 tick 的滚轮增量并归一成 -1 / 0 / +1（<b>全仓唯一读取点</b>）。
+     *
+     * <p>{@code Mouse.getDWheel()} 是<b>消费型</b> API：LWJGL 2.9.4 反汇编为
+     * {@code getstatic dwheel; istore_1; iconst_0; putstatic dwheel; iload_1; ireturn}（读到即清零），
+     * GTNH 默认的 lwjgl3ify 实现同义。此前接线写成
+     * {@code getDWheel() == 0 ? 0 : (getDWheel() > 0 ? 1 : -1)}——同一表达式读两次，第二次恒为 0，
+     * 于是<b>任何方向</b>的滚轮都被判成 -1（第 51 路审查 BLOCK-1 用反射预置 {@code Mouse.dwheel} 实测：
+     * ±1/±3/±120 全部得到 -1）。把读取收敛到这里之后，「只读一次」由<b>结构</b>保证（全仓唯一读取点），
+     * 并由探针验证：把 LWJGL 加进 classpath、反射预置 {@code Mouse.dwheel} 再调本方法（第 51 路审查的
+     * 复现方法）。<b>这条纪律没法用仓内用例钉住</b>——CI 的 test runtime 没有 LWJGL，实测
+     * {@code NoClassDefFoundError: org/lwjgl/input/Mouse}；纯函数侧 {@code WorldModeInputMap.wheelDelta}
+     * 有独立用例覆盖符号归一。</p>
+     *
+     * @return 归一后的滚轮步进：-1 / 0 / +1
+     */
+    static int readWheelStep() {
+        return WorldModeInputMap.wheelDelta(org.lwjgl.input.Mouse.getDWheel());
+    }
+
+    /**
      * 读一次输入快照、判定并施加：位移交给会话，玩家移动按判定结果清零。
      *
      * <p><b>为什么"抑制"要做在 {@code movementInput} 上</b>：1.7.10 的玩家移动来自
@@ -931,19 +955,28 @@ public final class ClientBlueprintPlacementController {
             org.lwjgl.input.Keyboard.isKeyDown(minecraft.gameSettings.keyBindBack.getKeyCode()),
             org.lwjgl.input.Keyboard.isKeyDown(minecraft.gameSettings.keyBindLeft.getKeyCode()),
             org.lwjgl.input.Keyboard.isKeyDown(minecraft.gameSettings.keyBindRight.getKeyCode()),
-            org.lwjgl.input.Mouse.getDWheel() == 0 ? 0 : (org.lwjgl.input.Mouse.getDWheel() > 0 ? 1 : -1),
+            // 滚轮**只读一次**：读取点收敛到 readWheelStep()，见其 javadoc（第 51 路审查 BLOCK-1）
+            readWheelStep(),
             minecraft.thePlayer.rotationYaw,
             minecraft.thePlayer.rotationPitch,
             org.lwjgl.input.Keyboard.isKeyDown(minecraft.gameSettings.keyBindJump.getKeyCode()),
-            // 层高微调修饰键：Ctrl（左右任一）。世界内模式下玩家移动本就被抑制，Ctrl 不承担冲刺语义
+            // 层高微调修饰键：Ctrl（左右任一）。**注意 Ctrl 在本构建默认就是冲刺键**
+            // （keyBindSprint 默认码 29 = KEY_LCONTROL）：当前因世界内模式抑制了玩家移动而无害，
+            // 但 P2-1 第二步一旦放开移动就会正面冲突——那时必须换键或改为可配置（第 51 路审查 IMP-2）。
             org.lwjgl.input.Keyboard.isKeyDown(org.lwjgl.input.Keyboard.KEY_LCONTROL)
                 || org.lwjgl.input.Keyboard.isKeyDown(org.lwjgl.input.Keyboard.KEY_RCONTROL)));
         if (decision == null) {
             return;
         }
+        // 存量（第 51 路 O-4）：世界内模式下滚轮仍会切快捷栏（currentScreen == null 时是原版行为）。
+        // 本原型不改它：数字键仍可切槽，每 tick 回写 currentItem 会与玩家操作打架，留待 P2-1 第二步
+        // 与输入焦点模型一起定。
         if (decision.getLayerStep() != 0 && session != null) {
             // 层读数由下一 tick 的 refreshWorldModeLine 反映（HUD 只读、不做二次推断）
-            session.stepLayer(decision.getLayerStep());
+            if (!session.stepLayer(decision.getLayerStep())) {
+                // 未设层或已顶到轴端：给一次界面内反馈，避免「滚了没反应」（第 51 路审查 O-2）
+                notifyFeedback(false, "qz_architect.placement.layer.edge");
+            }
         }
         WorldModeInputMap.Move move = decision.getMove();
         if (move != null) {

@@ -143,8 +143,9 @@ public final class BlueprintPlacementNetwork {
             // 这里此前调 requireRegistered() —— 于是「通道没就绪」会把预检相位直接炸成 PLACEMENT_FAILED，
             // 即观测域帧的缺失改变了作业结果（违反 I4）。实测依据：删掉该守卫会让 PlacementJobTest 的
             // **绝大多数**用例在 PREFLIGHT 变成 DONE/PLACEMENT_FAILED（其余用例本来就在更早的预检分支收口，
-            // 掩盖了它）。**刻意不写条数**——同一处已三次因写死数字过期（第 48 路 I5、第 49/50 路复核）；
-            // 需要具体数字时现场跑一次等价变异即可：删掉本方法首行的 channel == null 守卫再跑该测试类。
+            // 掩盖了它）。**刻意不写条数**——同一处已三次因写死数字过期（第 48 路 I5、第 49/50 路复核）。
+            // 复现方法（第 51 路审查 IMP-1 订正过一版错配方）：必须把本方法首行的 channel == null 提前返回
+            // **换回** requireRegistered()；**只删守卫测不出来**——异常会被 sendSafely 自己吞成一条 WARN。
             return;
         }
         sendSafely(player, "preflight detail", detail.getRequestId(), new FrameEncoder() {
