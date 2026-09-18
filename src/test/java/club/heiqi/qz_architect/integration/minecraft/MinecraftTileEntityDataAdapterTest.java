@@ -974,8 +974,11 @@ public class MinecraftTileEntityDataAdapterTest {
      *
      * <p>为什么需要它：本类此前的读入字节断言只盖住固定实例（{@code uu(a)}）、显式重载（{@code uu(c)}）、
      * 静态变换（{@code pp}）与"(wire, decode] 区间必须放行"（{@code ss}），<b>无参实例这一格是空的</b>——
-     * 独立审查实测：把 {@code decode()} 传给读入判据的字节上限换成常量、或换成"无参实例直接不判"
-     * （阈值与来源各一个窄变异），全类 28 用例<b>全绿</b>。</p>
+     * 独立审查实测：把 {@code decode()} 里<b>仅无参分支</b>的字节上限改成"直接不判"
+     * （{@code limits.fixedInstance ? limits.bytes : Integer.MAX_VALUE}）或改成
+     * {@code limits.bytes - 1}（消息数字不动），父提交全类 28 用例<b>全绿</b>；HEAD 下两个变异都由本条杀掉。
+     * <b>作用域必须写清</b>：把 {@code decode()} 的字节上限整体换成常量（例如 4 MiB）属<b>宽变异</b>，
+     * 它会同时打中固定实例支——父提交下由 {@code uu(a)} 杀掉；那种写法不能用来证明"这一格曾是空的"。</p>
      *
      * <p>同时压住<b>相等边界</b>：{@code payload.length == 上限} 必须放行。做法是先把载荷长度测出来，
      * 再把运行态解码键设成它本身——把 {@code >} 改成 {@code >=} 时这条放行断言失败。</p>
@@ -1042,13 +1045,17 @@ public class MinecraftTileEntityDataAdapterTest {
     }
 
     /**
-     * <b>深度判据的相等边界是包含的</b>：{@code depth == maxDepth} 必须放行、{@code depth == maxDepth + 1}
-     * 必须拒收。
+     * <b>深度判据的相等边界是包含的</b>：{@code depth == maxDepth} 必须放行、少一层必须拒收；
+     * 能到达该判据的两个入口（显式重载与固定实例）各钉一次。
      *
      * <p>为什么需要它：把 {@code NbtDepthScanner} 的 {@code depth > maxDepth} 改成 {@code >=}（收紧）
      * 或 {@code depth > maxDepth + 1}（放宽）此前<b>两代都无人响应</b>（独立审查实测 28 用例全绿），
      * 改变的是"上限含不含等于"这个对外可见的语义。深度口径见 {@code NbtDepthScanner}：根 tag 为第 1 层，
      * 每进一层 compound / list 加 1，因此 {@code deep(id, L)} 的深度是 {@code L + 1}。</p>
+     *
+     * <p><b>刻意不写"多一层必须放行"</b>：独立审查的删除实验指出它是结构性恒真——任何会拒
+     * {@code depth + 1} 的过度收紧必然先拒 {@code depth}，已被第一条断言接住；留着只会让用例看起来
+     * 比实际更能鉴别。</p>
      */
     @Test
     public void aaaDepthLimitIsInclusiveNotOffByOne() throws IOException {
@@ -1057,11 +1064,18 @@ public class MinecraftTileEntityDataAdapterTest {
         byte[] deepPayload = payload(deep("test:te_depth_edge", levels));
         assertTrue("前置：本例只压深度，载荷字节远小于字节上限", deepPayload.length < 4096);
 
+        // 显式重载入口（调用方传参）
         ADAPTER.validate(new TileEntityData(deepPayload), depth, 1024 * 1024);
         assertThrows("上限比真实深度少一层必须拒收（否则放行断言可能是空跑）",
             MalformedBlueprintException.class,
             () -> ADAPTER.validate(new TileEntityData(deepPayload), depth - 1, 1024 * 1024));
-        ADAPTER.validate(new TileEntityData(deepPayload), depth + 1, 1024 * 1024);
+
+        // 固定实例入口：同一份载荷、同一口径（独立审查的 RD13 变异只改这一支，两代皆存活）
+        new MinecraftTileEntityDataAdapter(depth, 1024 * 1024).validate(new TileEntityData(deepPayload));
+        assertThrows("固定实例的深度上限少一层同样必须拒收",
+            MalformedBlueprintException.class,
+            () -> new MinecraftTileEntityDataAdapter(depth - 1, 1024 * 1024)
+                .validate(new TileEntityData(deepPayload)));
     }
 
     /**
@@ -1086,6 +1100,115 @@ public class MinecraftTileEntityDataAdapterTest {
         assertEquals("插件在采集期的产出必须出现在载荷里（否则 capture 没接上扩展点）",
             1, decoded.getInteger("Normalized"));
         assertEquals("实体身份不得被核心改变", CAPTURE_WIRING_ENTITY_ID, decoded.getString("id"));
+    }
+
+    /**
+     * <b>读入字节的相等边界在每个入口都包含，且读入侧不看运行态 wire 键</b>。
+     *
+     * <p>为什么需要它：{@code yy} 只钉住"无参实例 + 收紧侧"（{@code >} 改 {@code >=}），独立审查的矩阵里
+     * 仍有四个空格子——① 放宽侧（{@code payload.length - 1 > max}：多放行 1 字节）两代全绿；
+     * ② 固定实例 × 相等边界（只把该支的读入阈值 -1）两代全绿；③ 显式重载 × 相等边界（传
+     * {@code max - 1} 而消息仍打原值）两代全绿；④ 显式重载 × 错误绑定运行态 wire（在调用方传参上再取
+     * {@code min(wire, …)}）两代全绿。读入侧的口径是"只按解码上限、不看 wire"（{@code ss} 从放行侧钉过
+     * 一半），这里把四个格子一次补齐：每个入口都断言"相等放行、多一字节拒收"，再把 wire 压到远小于载荷。</p>
+     */
+    @Test
+    public void cccReadByteLimitIsInclusiveOnEveryEntryAndIgnoresWire() throws Exception {
+        byte[] probe = payload(paddedSkull(4096));
+        int limit = probe.length;
+        long originalDecode = runtimeLongField("maxDecompressedTileEntityPayloadBytes");
+        long originalWire = runtimeWireLimit();
+        try {
+            // ① 无参实例：相等放行、多一字节拒收（放宽侧边界）
+            setRuntimeLongField("maxDecompressedTileEntityPayloadBytes", (long) limit);
+            ADAPTER.validate(new TileEntityData(probe));
+            setRuntimeLongField("maxDecompressedTileEntityPayloadBytes", (long) limit - 1);
+            assertThrows("比上限多一字节必须拒收（放宽侧边界：payload.length - 1 > max 会放行它）",
+                MalformedBlueprintException.class, () -> ADAPTER.validate(new TileEntityData(probe)));
+
+            // ② 固定实例：相等放行、多一字节拒收（"只把该支阈值 -1"的变异在这里被接住）
+            new MinecraftTileEntityDataAdapter(16, limit).validate(new TileEntityData(probe));
+            assertThrows("固定实例的读入上限多一字节必须拒收",
+                MalformedBlueprintException.class,
+                () -> new MinecraftTileEntityDataAdapter(16, limit - 1).validate(new TileEntityData(probe)));
+
+            // ③ 显式重载：相等放行、多一字节拒收
+            ADAPTER.validate(new TileEntityData(probe), 16, limit);
+            assertThrows("调用方传参的读入上限多一字节必须拒收",
+                MalformedBlueprintException.class,
+                () -> ADAPTER.validate(new TileEntityData(probe), 16, limit - 1));
+
+            // ④ 读入侧不看运行态 wire 键：把它压到远小于载荷，显式重载与大阈值仍必须放行
+            setRuntimeWireLimit(64L);
+            setRuntimeLongField("maxDecompressedTileEntityPayloadBytes", (long) limit);
+            ADAPTER.validate(new TileEntityData(probe), 16, limit);
+        } finally {
+            setRuntimeLongField("maxDecompressedTileEntityPayloadBytes", originalDecode);
+            setRuntimeWireLimit(originalWire);
+            assertEquals("本用例改过运行态解码键，finally 必须还原", originalDecode,
+                runtimeLongField("maxDecompressedTileEntityPayloadBytes"));
+            assertEquals("本用例改过运行态 wire，finally 必须还原", originalWire, runtimeWireLimit());
+        }
+    }
+
+    /**
+     * <b>静态变换路径的写出字节预算：按运行态的 wire 与解码两个键、相等边界包含、来源文案如实</b>。
+     *
+     * <p>为什么需要它：{@code p} 只钉住"8 MiB 产出被拒"这一个结果，独立审查的矩阵里静态变换这一行有
+     * 四个空格子——① wire 键读取被换成常量（WB9）两代全绿；② 丢掉 {@code min} 里解码键那一半（WB21）
+     * 两代全绿；③ 预算 -1（WB6）两代全绿；④ 绑定制被换成假的"固定实例"文案（WB10）两代全绿。
+     * 这里用两种产出量级补齐：可控产出（{@code paddedSkull} 经变换只改 Rot 的字节值、长度与入参同阶）
+     * 压 wire 键 / 相等边界 / 文案，8 MiB 产出（{@code overWireSkull}）压 {@code min} 的解码键那一半。</p>
+     */
+    @Test
+    public void eeeStaticTransformWriteBudgetFollowsTheRuntimeKeysAtItsBoundary() throws Exception {
+        long originalWire = runtimeWireLimit();
+        long originalDecode = runtimeLongField("maxDecompressedTileEntityPayloadBytes");
+        NBTTagCompound input = paddedSkull(64 * 1024);
+        try {
+            // 先让两侧都宽松，量出这条静态路径的真实产出长度
+            setRuntimeWireLimit(8L * 1024 * 1024);
+            setRuntimeLongField("maxDecompressedTileEntityPayloadBytes", 8L * 1024 * 1024);
+            int produced = MinecraftTileEntityDataAdapter
+                .transformSkull(new TileEntityData(payload(input)), 0, 1).getPayload().length;
+            assertTrue("前置：产出与入参同阶且远小于两侧上限",
+                produced > 64 * 1024 && produced < 8 * 1024 * 1024);
+
+            // ① 相等边界：预算恰好等于产出时必须放行（"预算 -1"的变异在这里被接住）
+            setRuntimeWireLimit(produced);
+            assertEquals("静态路径的写出预算恰好等于产出时必须放行", produced,
+                MinecraftTileEntityDataAdapter.transformSkull(new TileEntityData(payload(input)), 0, 1)
+                    .getPayload().length);
+
+            // ② wire 键收紧：按运行态 wire 拒，且文案点名该键（"wire 读改成常量"的变异在这里被接住）
+            setRuntimeWireLimit((long) produced - 4096);
+            MalformedBlueprintException overWire = assertThrows("静态路径必须在运行态 wire 之下拒收",
+                MalformedBlueprintException.class,
+                () -> MinecraftTileEntityDataAdapter.transformSkull(new TileEntityData(payload(input)), 0, 1));
+            assertTrue("静态路径写出侧必须点名运行态 wire 键且以判据段结尾：" + overWire.getMessage(),
+                overWire.getMessage().trim().endsWith(
+                    "payload byte limit of " + (produced - 4096) + " (bound by maxTileEntityPayloadBytes ("
+                        + (produced - 4096) + ")); raise the limit or shrink the blueprint"));
+
+            // ③ 丢掉 min 里解码键那一半：wire 放宽、解码键更小 ⇒ 必须按两键较小者拒（8 MiB 产出）
+            setRuntimeWireLimit(16L * 1024 * 1024);
+            setRuntimeLongField("maxDecompressedTileEntityPayloadBytes", 4L * 1024 * 1024);
+            MalformedBlueprintException overDecode = assertThrows("静态路径必须按两键较小者拒收",
+                MalformedBlueprintException.class,
+                () -> MinecraftTileEntityDataAdapter.transformSkull(
+                    new TileEntityData(payload(overWireSkull())), 0, 1));
+            assertTrue("此时绑定项应是运行态解码键：" + overDecode.getMessage(),
+                overDecode.getMessage().trim().endsWith(
+                    "payload byte limit of 4194304"
+                        + " (bound by maxDecompressedTileEntityPayloadBytes (4194304))"
+                        + "; raise the limit or shrink the blueprint"));
+        } finally {
+            setRuntimeWireLimit(originalWire);
+            setRuntimeLongField("maxDecompressedTileEntityPayloadBytes", originalDecode);
+            assertEquals("本用例改过运行态 wire，finally 必须还原", originalWire, runtimeWireLimit());
+            assertEquals("本用例改过运行态解码键，finally 必须还原", originalDecode,
+                runtimeLongField("maxDecompressedTileEntityPayloadBytes"));
+        }
     }
 
     /**
@@ -1309,9 +1432,12 @@ public class MinecraftTileEntityDataAdapterTest {
         private NBTTagCompound stored = new NBTTagCompound();
 
         /**
-         * 原版 {@code createAndLoadEntity} 要求已映射的实体类有无参构造——本类在静态块里映射过，缺了它
-         * 会让"从 id 建实体"的代码路径在该 id 上抛 {@code NoSuchMethodException}（当前用例只用写出方向，
-         * 独立审查把它登记为可选风险，这里顺手补齐）。
+         * 原版 {@code createAndLoadEntity} 要求已映射的实体类有无参构造——本类在静态块里映射过。
+         *
+         * <p><b>机制如实写法</b>（独立审查探针实测）：缺无参构造时 {@code Class.newInstance()} 抛的是
+         * {@code InstantiationException}（{@code NoSuchMethodException} 只是它的 cause），而
+         * {@code createAndLoadEntity} <b>内部捕获后打 WARN 并返回 null</b>、不向上抛——也就是说
+         * "从 id 建实体"在该 id 上会<b>静默失败</b>。补齐它是为了消除这个陷阱；当前用例只用写出方向。</p>
          */
         public NbtBackedTileEntity() {}
 
