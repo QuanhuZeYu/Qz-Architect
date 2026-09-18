@@ -216,7 +216,6 @@ public final class BlueprintPlacementScreen extends McScreenBridge {
         private final Signal<String> ghostSummarySignal = Signal.create("");
         private final Signal<String> statusHintSignal = Signal.create("");
         private final Signal<String> limitSignal = Signal.create("");
-    private final Signal<String> detailSignal = Signal.create("");
     private final Signal<String> progressSignal = Signal.create("");
     private final Signal<String> failureSignal = Signal.create("");
     /** 投影控制台列表的数据源：key = 投影 id（keyed reconcile 据此复用行节点）。 */
@@ -229,8 +228,6 @@ public final class BlueprintPlacementScreen extends McScreenBridge {
     private final Signal<String> layerSignal = Signal.create("");
     private final List<String> layerAxisOptions = Arrays.asList("X", "Y", "Z");
 
-    /** 材料清单在面板里直接展开的条数；其余只报总数（面板不是清单页）。 */
-    private static final int DETAIL_LINES_SHOWN = 4;
 
     /** 投影控制台列表：单列网格的单元尺寸与可见行数（行文本是单行读数）。 */
     private static final int CONSOLE_CELL_WIDTH = 260;
@@ -375,7 +372,6 @@ public final class BlueprintPlacementScreen extends McScreenBridge {
                     SceneThemes.mutedForeground(runtime),
                     11,
                     16));
-                content.appendChild(boundText(detailSignal, SceneThemes.foreground(runtime), 12, 40));
                 content.appendChild(boundText(progressSignal, SceneThemes.mutedForeground(runtime), 12, 18));
                 content.appendChild(boundText(failureSignal, SceneThemes.warningText(runtime), 12, 18));
                 content.appendChild(statusCard());
@@ -992,8 +988,6 @@ public final class BlueprintPlacementScreen extends McScreenBridge {
          * @param controller 放置控制器
          */
         void updateServerReadouts(ClientBlueprintPlacementController controller) {
-            setIfChanged(detailSignal, describeProjections(
-                controller.getProjectionView(), controller.getCurrentProjectionId()));
             setIfChanged(progressSignal, describeProgress(controller.getPlacementProgress()));
             setIfChanged(failureSignal, describeFailure(controller.getLastFailureDetail()));
             syncConsole(controller.getProjectionView(), controller.getCurrentProjectionId());
@@ -1018,56 +1012,17 @@ public final class BlueprintPlacementScreen extends McScreenBridge {
             if (!rows.equals(consoleItems.get())) {
                 consoleItems.set(rows);
             }
-            consoleHighlight.set(Integer.valueOf(
-                ProjectionConsole.selectedIndex(view, currentProjectionId)));
+            int highlight = ProjectionConsole.selectedIndex(view, currentProjectionId);
+            if (consoleHighlight.get().intValue() != highlight) {
+                // 与列表内容同口径：值没变就不写信号，免得每帧都触发一次重排检查
+                consoleHighlight.set(Integer.valueOf(highlight));
+            }
         }
 
         private static void setIfChanged(Signal<String> signal, String text) {
             if (!text.equals(signal.get())) {
                 signal.set(text);
             }
-        }
-
-        /**
-         * 投影列表读数（服务端权威，投影是唯一真源）。
-         *
-         * <p>当前操作目标用一段后缀标出来：面板上的「填充建造 / 取消投影」作用于它，
-         * 不标的话多投影并存时玩家无从知道按下去会动哪一份。</p>
-         */
-        private static String describeProjections(View view, long currentProjectionId) {
-            if (view == null) {
-                return I18n.format("qz_architect.placement.detail.pending");
-            }
-            if (view.getProjections().isEmpty()) {
-                return I18n.format("qz_architect.placement.projection.none");
-            }
-            StringBuilder builder = new StringBuilder();
-            int shown = 0;
-            for (ProjectionReadout readout : view.getProjections()) {
-                if (shown > 0) {
-                    builder.append(" · ");
-                }
-                builder.append(I18n.format(
-                    "qz_architect.placement.projection.line",
-                    Long.valueOf(readout.getId()),
-                    readout.getOwnerName(),
-                    I18n.format(PlacementStatusKeys.projectionStateKey(readout.getState())),
-                    Long.valueOf(readout.getDone()),
-                    Long.valueOf(readout.getTotal())));
-                if (readout.getId() == currentProjectionId) {
-                    builder.append(I18n.format("qz_architect.placement.projection.current"));
-                    builder.append(materialsText(readout));
-                }
-                shown++;
-                if (shown >= DETAIL_LINES_SHOWN) {
-                    break;
-                }
-            }
-            int hidden = view.getProjections().size() - shown;
-            if (hidden > 0) {
-                builder.append(I18n.format("qz_architect.placement.detail.more", Integer.valueOf(hidden)));
-            }
-            return builder.toString();
         }
 
         /**
