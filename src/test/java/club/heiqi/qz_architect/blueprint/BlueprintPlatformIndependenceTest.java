@@ -115,9 +115,10 @@ public class BlueprintPlatformIndependenceTest {
             Matcher matcher = PLATFORM_REFERENCE.matcher(code);
             while (matcher.find()) {
                 int line = lineOf(code, matcher.start());
-                // 打印解码后的那一行；line 理论上不会越界，这里仍然防一手——
-                // 独立审查实测过"行号越界导致报告机制崩溃"（IndexOutOfBoundsException，测试直接 error）
-                String shown = line <= codeLines.size() ? codeLines.get(line - 1).trim() : "";
+                // 打印**解码后**文本的对应行：不能用物理行 lines（行号来自解码后文本，两者行数可能不同；
+                // 独立审查实测：改回物理行会 IndexOutOfBounds，测试直接 error 并把违规清单吞掉）。
+                // 这里不需要"上限保护"——line 与 codeLines 同源，该条件恒真（审查指出后已删）
+                String shown = codeLines.get(line - 1).trim();
                 violations.add(root.relativize(source) + ":" + line + ": " + shown);
             }
         }
@@ -136,7 +137,13 @@ public class BlueprintPlatformIndependenceTest {
      * 与物理行不一致（见类 javadoc 的偏差登记）。</p>
      */
     private static String codeOf(List<String> lines) {
-        String decoded = decodeUnicodeEscapes(String.join("\n", lines));
+        // javac 的行终止符是 LF / CR / CRLF：解码出的孤立 CR 也要切行，否则「行注释 + 反斜杠 u 形式的
+        // CR 转义 + 真实依赖」会被整段当注释丢掉（独立审查给出的 javac 合法漏报路径）。
+        // 注意：本注释里不能写出那个转义的字面形式——Java 的 Unicode 预处理对注释同样生效，
+        // 写了会把注释就地截断、编译报非法字符（本批首跑 2 个错误即此）
+        String decoded = decodeUnicodeEscapes(String.join("\n", lines))
+            .replace("\r\n", "\n")
+            .replace('\r', '\n');
         StringBuilder code = new StringBuilder();
         boolean[] inBlockComment = new boolean[1];
         boolean[] inTextBlock = new boolean[1];

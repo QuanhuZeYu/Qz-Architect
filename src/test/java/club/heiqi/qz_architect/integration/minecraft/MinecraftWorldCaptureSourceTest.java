@@ -33,11 +33,15 @@ public class MinecraftWorldCaptureSourceTest {
     @Test
     public void mapsLocalCoordinatesBeforeReadingBothKinds() throws IOException {
         Recorder recorder = new Recorder();
+        StubWorld world = new StubWorld();
         MinecraftWorldCaptureSource source = new MinecraftWorldCaptureSource(
-            new StubWorld(), recorder::readState, recorder::captureTileEntity, offset(1000, 2000, 3000));
+            world, recorder::readState, recorder::captureTileEntity, offset(1000, 2000, 3000));
 
         source.stateSource().get(1, 2, 3);
         source.tileEntitySource().get(4, 5, 6);
+
+        assertSame("世界实例必须原样传给状态读取器（不得替换成别的世界）", world, recorder.stateWorld);
+        assertSame("TE 读取同样必须收到同一个世界实例", world, recorder.tileWorld);
 
         assertEquals("状态读取必须收到映射后的世界坐标 x", 1001, recorder.stateX.get(0).intValue());
         assertEquals("状态读取必须收到映射后的世界坐标 y", 2002, recorder.stateY.get(0).intValue());
@@ -67,8 +71,12 @@ public class MinecraftWorldCaptureSourceTest {
         assertThrows("world 不得为 null", NullPointerException.class,
             () -> new MinecraftWorldCaptureSource(null, recorder::readState, recorder::captureTileEntity,
                 offset(0, 0, 0)));
-        assertThrows("读取器不得为 null", NullPointerException.class,
+        assertThrows("状态读取器不得为 null", NullPointerException.class,
             () -> new MinecraftWorldCaptureSource(world, null, recorder::captureTileEntity, offset(0, 0, 0)));
+        assertThrows("TE 读取器不得为 null", NullPointerException.class,
+            () -> new MinecraftWorldCaptureSource(world, recorder::readState, null, offset(0, 0, 0)));
+        assertThrows("坐标映射不得为 null", NullPointerException.class,
+            () -> new MinecraftWorldCaptureSource(world, recorder::readState, recorder::captureTileEntity, null));
     }
 
     /** 世界坐标偏移版本的映射（服务端与客户端各自的真实语义由调用方实现，这里只验「先映射再读」）。 */
@@ -101,12 +109,15 @@ public class MinecraftWorldCaptureSourceTest {
         private final List<Integer> tileX = new ArrayList<Integer>();
         private final List<Integer> tileY = new ArrayList<Integer>();
         private final List<Integer> tileZ = new ArrayList<Integer>();
+        private World stateWorld;
+        private World tileWorld;
         private IOException stateFailure;
 
         private BlueprintState readState(World world, int x, int y, int z) throws IOException {
             if (stateFailure != null) {
                 throw stateFailure;
             }
+            stateWorld = world;
             stateX.add(x);
             stateY.add(y);
             stateZ.add(z);
@@ -114,6 +125,7 @@ public class MinecraftWorldCaptureSourceTest {
         }
 
         private TileEntityData captureTileEntity(World world, int x, int y, int z) {
+            tileWorld = world;
             tileX.add(x);
             tileY.add(y);
             tileZ.add(z);

@@ -21,10 +21,10 @@ import net.minecraft.world.World;
  * <b>不能顺手统一</b>（那会改变行为），因此映射由调用方以 {@link LocalToWorld} 传入；本类只负责
  * 「先映射、再读」。这条差异是搬迁时逐字保留下来的，不是遗留物。</p>
  *
- * <p><b>为什么不是"一个类实现两个接口"</b>：{@code LocalStateSource.get} 与 {@code LocalTileEntitySource.get}",
- * 是<b>同名不同返回类型</b>的方法，Java 不允许一个类同时实现（本类首版就栽在这里，编译期直接报重复方法），",
- * 因此暴露 {@link #stateSource()} 与 {@link #tileEntitySource()} 两个视图；构造入口仍是一个。</p>",
- *",
+ * <p><b>为什么不是「一个类实现两个接口」</b>：{@code LocalStateSource.get} 与 {@code LocalTileEntitySource.get}
+ * 是<b>同名不同返回类型</b>的方法，Java 不允许一个类同时实现（本类首版就栽在这里，编译期直接报重复方法），
+ * 因此暴露 {@link #stateSource()} 与 {@link #tileEntitySource()} 两个视图；构造入口仍是一个。</p>
+ *
  * <p><b>读取器用函数式接口而不是具体适配器类</b>：调用方传 {@code LegacyBlockStateAdapter::read} 与
  * {@code MinecraftTileEntityDataAdapter::capture}，本类不绑死具体实现；同包用例可注入桩来验证
  * 「映射与转发」这段搬迁逻辑（真实方块读取在纯 JVM 里需要方块注册表，测不了）。</p>
