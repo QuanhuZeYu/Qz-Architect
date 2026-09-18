@@ -9,6 +9,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -27,21 +28,24 @@ import org.junit.Test;
  * 把它们算违规会让守卫变成噪声。</p>
  *
  * <p><b>判据是「依赖方向」，不是某段实现文本</b>：本仓此前删除过「读源码文本」的假防线（见 {@code AGENTS.md}
- * 测试从简口径），所以这里只判标识符是否出现在代码位置，不判任何实现细节。处理链是：逐行剥离注释
- * （{@link #codePartOf(String, boolean[], boolean[])}，跟踪块注释、字符串 / 字符字面量与文本块）→ 拼接成全文件代码文本
- * （跨行写法因此可见）→ 解码反斜杠 u 形式的 Unicode 转义（{@link #decodeUnicodeEscapes(String)}）→ 正则匹配
- * （{@link #PLATFORM_REFERENCE}）→ 用匹配偏移换回行号并打印原文行。</p>
+ * 测试从简口径），所以这里只判标识符是否出现在代码位置，不判任何实现细节。处理链是：
+ * <b>先解码反斜杠 u 形式的 Unicode 转义</b>（{@link #decodeUnicodeEscapes(String)}）→ 逐行剥离注释
+ * （{@link #codePartOf(String, boolean[], boolean[])}，跟踪块注释、字符串 / 字符字面量与文本块）→
+ * 拼接成全文件代码文本（跨行写法因此可见）→ 正则匹配（{@link #PLATFORM_REFERENCE}）→ 用匹配偏移换回行号。
+ * <b>顺序与 javac 一致</b>：javac 的预处理器也在词法之前解码；反过来的话，用转义拼出的文本块分隔符与
+ * 注释标记会骗过剥离器（独立审查实测过两条漏报与一条误报）。</p>
  *
  * <p><b>已知不覆盖（如实登记，独立审查逐条实测过）</b>：① <b>跨字面量拼接</b>——
  * {@code "net." + "minecraft.X"} 这类把包名拆到多个字面量的写法不报（要抓它需要跨 token 语义分析，
  * 真实代码里极罕见，收益不抵复杂度）；② <b>只认 {@code net.minecraft} / {@code net.minecraftforge} 前缀</b>
- * ——其它平台入口（例如 {@code cpw.mods.fml}，全仓 61 处）不在判据内，核心若将来依赖它们需要显式扩前缀表；
+ * ——其它平台入口（例如 {@code cpw.mods.fml}）不在判据内，核心若将来依赖它们需要显式扩前缀表
+ * （此处不写"共几处"这类会随代码变化的数字：写死过一次 61，实测全仓已是 63、口径也不同）；
  * ③ <b>只扫 {@code .java}</b>——非 Java 文件（说明、配置）里的平台名不属依赖方向问题。</p>
  *
- * <p><b>处理链顺序带来的两类偏差（审查实测，登记不修）</b>：本类<b>先剥注释、后解码</b> Unicode 转义，
- * 而 javac 的预处理器是<b>先解码</b>——因此 ① 用转义形式拼出的注释标记会被当成代码（<b>误报</b>，
- * 只会报多不会漏报）；② 解码出的换行会让报错行号偏移（只影响定位文本，不影响检出）。
- * 真实代码不会这么写，不为此增加复杂度。</p>
+ * <p><b>仍然存在的两类偏差（审查实测，登记不修）</b>：① 行号按<b>解码后</b>的文本计算，源码里的换行类
+ * 转义会让行号与物理行不一致（此前还会因此越界、把测试打成 error 并吞掉违规清单，现已加上限保护）；
+ * ② 表示"一个字面反斜杠"的转义后面的 u 序列会被误解码成字符——本类未实现 javac 的"连续反斜杠奇偶"规则。
+ * 两条都只在极端写法下出现，真实代码不受影响。</p>
  *
  * <p>另：字符串字面量与<b>文本块</b>里的平台名<b>会</b>被报（反射目标名就是依赖），这是有意为之；
  * {@code net.minecraft$Helper} 这种用 {@code $} 接在后面、实际不属于平台包的写法会被误报
@@ -107,10 +111,14 @@ public class BlueprintPlatformIndependenceTest {
         for (Path source : sources) {
             List<String> lines = Files.readAllLines(source, StandardCharsets.UTF_8);   // 读失败即失败，不跳过
             String code = codeOf(lines);
+            List<String> codeLines = Arrays.asList(code.split("\n", -1));
             Matcher matcher = PLATFORM_REFERENCE.matcher(code);
             while (matcher.find()) {
                 int line = lineOf(code, matcher.start());
-                violations.add(root.relativize(source) + ":" + line + ": " + lines.get(line - 1).trim());
+                // 打印解码后的那一行；line 理论上不会越界，这里仍然防一手——
+                // 独立审查实测过"行号越界导致报告机制崩溃"（IndexOutOfBoundsException，测试直接 error）
+                String shown = line <= codeLines.size() ? codeLines.get(line - 1).trim() : "";
+                violations.add(root.relativize(source) + ":" + line + ": " + shown);
             }
         }
         assertEquals("核心包的代码位置不得出现平台标识符（用户口径：与 MC 无关非常重要）——"
@@ -119,15 +127,23 @@ public class BlueprintPlatformIndependenceTest {
             new ArrayList<String>(), violations);
     }
 
-    /** 把若干物理行拼成「整文件代码文本」：逐行剥离注释，跨行写法在拼接后可见。 */
+    /**
+     * 把整份源码规范成「代码文本」：<b>先解码 Unicode 转义</b>，再逐行剥离注释，最后拼接（跨行写法因此可见）。
+     *
+     * <p><b>顺序很要紧</b>：javac 的预处理器在词法之前就把转义换成字符，所以「先剥注释、后解码」会让
+     * 转义拼出的文本块分隔符与注释标记骗过剥离器（独立审查实测过两条漏报与一条误报）。改成先解码后，
+     * 这两类形态与 javac 的判断一致。代价是行号按<b>解码后</b>的文本计算——源码里的换行类转义会让行号
+     * 与物理行不一致（见类 javadoc 的偏差登记）。</p>
+     */
     private static String codeOf(List<String> lines) {
+        String decoded = decodeUnicodeEscapes(String.join("\n", lines));
         StringBuilder code = new StringBuilder();
         boolean[] inBlockComment = new boolean[1];
         boolean[] inTextBlock = new boolean[1];
-        for (String line : lines) {
+        for (String line : decoded.split("\n", -1)) {
             code.append(codePartOf(line, inBlockComment, inTextBlock)).append('\n');
         }
-        return decodeUnicodeEscapes(code.toString());
+        return code.toString();
     }
 
     /**
@@ -139,8 +155,9 @@ public class BlueprintPlatformIndependenceTest {
      * （项目工具链接受文本块，故不是纯理论面）。字面量内容<b>保留</b>在返回值里（反射目标名要判），
      * 只是不在其中识别注释标记。</p>
      *
-     * <p>文本块的简化之处：不处理块内的转义引号与 {@code ""} 连续引号，遇到下一组 {@code """} 即认为结束
-     * ——极端构造下会多留/少留几行内容，但不会因此放过平台标识符（内容始终参与判定）。</p>
+     * <p>文本块的处理与简化：<b>块内要处理反斜杠转义</b>——否则 {@code \} 加三个引号会被误判成结束、
+     * 后续内容按代码扫描，其中的 {@code /*} 就能打开块注释吞掉整个文件（独立审查实测的漏报路径）；
+     * 不处理 {@code ""} 连续引号，遇到下一组三引号即认为结束。</p>
      *
      * @param line           待处理的行
      * @param inBlockComment 长度为 1 的状态位：进入块注释置 true，遇到结束标记置回 false（跨行）
@@ -165,6 +182,13 @@ public class BlueprintPlatformIndependenceTest {
             }
             if (inTextBlock[0]) {
                 code.append(current);
+                // 文本块内的反斜杠转义：不处理它，块内的 \""" 会被误判成结束、后续内容按代码扫描，
+                // 其中的 /* 就能打开块注释吞掉整个文件（独立审查实测的漏报路径）
+                if (current == '\\' && index + 1 < line.length()) {
+                    code.append(line.charAt(index + 1));
+                    index += 2;
+                    continue;
+                }
                 if (line.startsWith("\"\"\"", index)) {
                     code.append("\"\"");
                     inTextBlock[0] = false;
