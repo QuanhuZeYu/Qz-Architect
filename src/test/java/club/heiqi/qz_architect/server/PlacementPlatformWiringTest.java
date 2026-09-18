@@ -664,6 +664,44 @@ public class PlacementPlatformWiringTest {
         assertEquals("移除必须如实收口成成功", Status.SUCCESS, terminal.receipt.getStatus());
     }
 
+    /**
+     * <b>移除成功但删档失败时，投影必须留在表里</b>——不能出现"表里没有、磁盘上还有"的复活体。
+     *
+     * <p>做法：受理之后把投影存档目录摘掉，于是终态那次删档必然失败。此时世界已被清扫、材料已掉落，
+     * 投影只能退回"待填充"并如实告知玩家。变异实测：把顺序反过来（先移出表再删档）本条会看到
+     * 投影表为空——而磁盘上的文件会在下次启动时把它复活成一份"块已经被清掉"的投影。</p>
+     */
+    @Test
+    public void removalKeepsTheProjectionWhenTheArchiveCannotBeDeleted() throws Exception {
+        File dir = temporaryDirectory();
+        ShellWorld world = world(0, dir);
+        ShellPlayer player = player(server("tester"), world, "tester", 0);
+        ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
+        useWorldDirectory(dir);
+        TerminalRecorder terminal = new TerminalRecorder();
+        setTerminalReceipt(terminal);
+
+        ReceiptRecorder created = new ReceiptRecorder();
+        manager().create(player, createRequest(0, false), created);
+        long id = created.receipt.getProjectionId();
+
+        ReceiptRecorder removed = new ReceiptRecorder();
+        manager().operate(player, OperationRequest.of(id, Operation.REMOVE), removed);
+        assertEquals("前置：移除必须被受理", Status.SUCCESS, removed.status());
+
+        // 摘掉存档目录：终态那次删档必然失败（生产里对应目录不可写 / 磁盘故障）
+        useWorldDirectory(null);
+        for (int tick = 0; tick < 64; tick++) {
+            manager().onServerTick(tick());
+        }
+
+        assertNotNull("必须有终态回执", terminal.receipt);
+        assertEquals("删档失败必须如实成码", Status.SERVER_STORAGE_UNAVAILABLE, terminal.receipt.getStatus());
+        assertEquals("投影必须留在表里", 1, projectionsOf(manager()).size());
+        assertEquals("投影退回待填充", ProjectionState.MARKED,
+            projectionsOf(manager()).get(Long.valueOf(id)).getState());
+    }
+
     /** 终态回执端口的记录器。 */
     private static final class TerminalRecorder implements ServerProjectionRegistry.TerminalReceipt {
 
