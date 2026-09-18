@@ -3,6 +3,7 @@ package club.heiqi.qz_architect.server;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertTrue;
 
 import java.io.ByteArrayOutputStream;
 import java.io.File;
@@ -267,12 +268,14 @@ public class PlacementPlatformWiringTest {
         Recorder recorder = new Recorder();
 
         manager().submit(player, request(0, true, qzbp()), recorder);
-        manager().cancel(player, new Cancel(11L), new RejectionRecorder());
+        RejectionRecorder rejections = new RejectionRecorder();
+        manager().cancel(player, new Cancel(11L), rejections);
 
         for (int tick = 0; tick < 64 && recorder.calls == 0; tick++) {
             manager().onServerTick(tick());
         }
 
+        assertEquals("受理成功的取消不得发拒绝回执", 0, rejections.calls);
         assertEquals("取消必须收口成一次终态", 1, recorder.calls);
         assertEquals("受理过的取消必须以 CANCELLED 收口", Status.CANCELLED, recorder.result.getStatus());
         assertNull("取消后必须释放作业", readField(manager(), "activeJob"));
@@ -323,8 +326,22 @@ public class PlacementPlatformWiringTest {
         manager().onPlayerLoggedIn(new PlayerEvent.PlayerLoggedInEvent(player));
 
         // 两条都要写回：只把 try/catch 套在循环外的话，第一条失败会让第二条一起丢
-        assertEquals("投递失败必须把每条留痕都写回，不能静默丢掉", 2,
-            RollbackNoticeStore.read(dir).size());
+        List<RollbackNotice> kept = RollbackNoticeStore.read(dir);
+        assertEquals("投递失败必须把每条留痕都写回，不能静默丢掉", 2, kept.size());
+        // 内容必须原样保留（只断条数会放过「写回了一条空/串味的留痕」）
+        boolean sawIncomplete = false;
+        boolean sawComplete = false;
+        for (RollbackNotice notice : kept) {
+            assertEquals("留痕必须仍记在发起玩家名下", "tester", notice.getPlayerName());
+            if (notice.isIncomplete()) {
+                sawIncomplete = true;
+                assertEquals("不完整那条的作用域不能被改写", 2, notice.getMinX());
+            } else {
+                sawComplete = true;
+                assertEquals("完整那条的作用域不能被改写", 0, notice.getMinX());
+            }
+        }
+        assertTrue("两条留痕的完整性标记必须各自保留", sawIncomplete && sawComplete);
     }
 
     /**
@@ -384,6 +401,38 @@ public class PlacementPlatformWiringTest {
         assertEquals("id 不符必须当场拒绝", 1, rejections.calls);
         assertEquals("原因码必须是「id 不符」", PlacementCancelPolicy.REASON_ID_MISMATCH,
             rejections.rejected.getReason());
+    }
+
+    /**
+     * <b>非发起者不得取消别人的在途作业</b>（第 49 路审查 I-3：既有越权缺陷）。
+     *
+     * <p>做法：房主 tester 受理一条请求，另一个玩家 bob 用同一个 requestId 发取消。修复前 bob 的取消会被
+     * 受理（审查探针实测 rejectionCalls=0、终态 CANCELLED）；修复后 bob 拿到「无作业」拒绝，而房主的作业
+     * 照原样收口（不是 CANCELLED）。</p>
+     */
+    @Test
+    public void foreignPlayerCannotCancelSomeoneElsesJob() throws Exception {
+        installChannel();
+        ShellWorld world = world(0, temporaryDirectory());
+        ShellServer server = server("tester");
+        ShellPlayer owner = player(server, world, "tester", 0);
+        ShellPlayer intruder = player(server, world, "bob", 0);
+        ServerBlueprintLimitRegistry.getInstance().acceptRequest(owner, 1 << 20);
+        Recorder ownerReports = new Recorder();
+        manager().submit(owner, request(0, true, qzbp()), ownerReports);
+        RejectionRecorder rejections = new RejectionRecorder();
+
+        manager().cancel(intruder, new Cancel(11L), rejections);
+
+        assertEquals("非发起者的取消必须被拒绝", 1, rejections.calls);
+        assertEquals("对外口径就是「没有在途作业」（不泄露别人有作业）",
+            PlacementCancelPolicy.REASON_NO_JOB, rejections.rejected.getReason());
+
+        for (int tick = 0; tick < 64 && ownerReports.calls == 0; tick++) {
+            manager().onServerTick(tick());
+        }
+        assertEquals("房主的作业必须照原样收口，不能被越权取消", Status.PLACEMENT_FAILED,
+            ownerReports.result.getStatus());
     }
 
     // ------------------------------------------------------------------ 装配

@@ -142,9 +142,9 @@ public final class BlueprintPlacementNetwork {
             // 观测域快照：通道缺失时静默丢弃，与 sendProgress / sendLimitResult 同一条既有规则。
             // 这里此前调 requireRegistered() —— 于是「通道没就绪」会把预检相位直接炸成 PLACEMENT_FAILED，
             // 即观测域帧的缺失改变了作业结果（违反 I4）。实测依据（数字随用例数变化，引用时以当次实测为准）：
-            // 2da31ff 口径 10 条里 8 条、0c4c86a 口径 14 条里 11 条在 PREFLIGHT 变成 DONE/PLACEMENT_FAILED
-            // （其余用例本来就在更早的预检分支收口，掩盖了它）。第 48 路审查 I5 指出此前写死的「10 条里 8 条」
-            // 在用例数增长后已过期。
+            // HEAD 等价变异让 PlacementJobTest 15 条里 12 条在 PREFLIGHT 变成 DONE/PLACEMENT_FAILED
+            // （其余用例本来就在更早的预检分支收口，掩盖了它）；历史口径 2da31ff 10/8、0c4c86a 14/11 记在批次台账。
+            // 第 48 路审查 I5 指出写死数字会过期，第 49 路审查复核了量级方向。
             return;
         }
         sendSafely(player, "preflight detail", detail.getRequestId(), new FrameEncoder() {

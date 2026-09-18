@@ -270,6 +270,43 @@ public class PlacementJobTest {
         job.closeLedger();
     }
 
+    /**
+     * <b>兜底留痕必须真的接在停服入口上</b>（第 49 路审查 I-1：此前用例只直调静态方法，把
+     * {@code onServerStopping} catch 里那次调用改成 {@code null} 后全仓 393 用例零失败）。
+     *
+     * <p>做法：造一个写过 8 格的作业挂到单例 {@code activeJob}，再把它的 {@code lifecycle} 字段注入为
+     * {@code null}——停机回滚走到 {@code abandonForServerStop} 时会 NPE，正好落在 {@code onServerStopping}
+     * 的兜底分支上（真实触发条件是「停机回滚抛出意料之外的运行时错误」，仓内无法自然构造）。断言留痕
+     * 真的落了盘并标记为不完整。</p>
+     */
+    @Test
+    public void serverStopFallbackIsWiredIntoTheStopEntryPoint() throws Exception {
+        File dir = Files.createTempDirectory("placement-job-test").toFile();
+        ShellServer server = server("tester");
+        ShellWorld world = world(0, dir);
+        ShellPlayer player = player(server, world, "tester", 0);
+        ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
+        PlacementJob job = job(player, world, forcedRequest(), new FakeCursor(2, 2, 2),
+            state -> new ResolvedState(SHELL_BLOCK, 0));
+        drive(job, 64);
+        assertEquals("前置：作业必须真的写过世界", 8, world.blocks.size());
+
+        setField(job, PlacementJob.class, "lifecycle", null);
+        ServerBlueprintPlacementManager manager = ServerBlueprintPlacementManager.getInstance();
+        setField(manager, ServerBlueprintPlacementManager.class, "activeJob", job);
+        try {
+            manager.onServerStopping();
+        } finally {
+            setField(manager, ServerBlueprintPlacementManager.class, "activeJob", null);
+        }
+
+        assertNull("停机后必须释放作业", readField(manager, "activeJob"));
+        List<RollbackNotice> notices = RollbackNoticeStore.read(dir);
+        assertEquals("兜底分支必须真的产出并落盘一条留痕", 1, notices.size());
+        assertEquals("兜底留痕必须标记回滚不完整", true, notices.get(0).isIncomplete());
+        job.closeLedger();
+    }
+
     /** 读作业的统一生命周期阶段（接线的可观测结果）。 */
     private static BlueprintJobStage lifecycleStage(PlacementJob job) throws Exception {
         Object lifecycle = readField(job, "lifecycle");

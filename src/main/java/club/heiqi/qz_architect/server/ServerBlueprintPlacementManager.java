@@ -250,7 +250,10 @@ public final class ServerBlueprintPlacementManager {
      */
     public void cancel(EntityPlayerMP player, Cancel cancel, CancelRejection rejection) {
         PlacementJob job = activeJob;
-        if (job == null) {
+        if (job == null || !job.matchesOwner(player)) {
+            // 非发起者从自己的视角就是「没有在途作业」：既堵住越权取消，也不把「别人正在放置」泄露给他。
+            // 第 49 路审查 I-3 实测：此前只比 requestId，局域网里任何玩家都能用自增 id 取消房主的在途作业
+            // （canceller=bob / owner=tester 时 rejectionCalls=0、终态 CANCELLED），而 submit 有 OWNER_ONLY 闸门。
             rejection.rejected(new CancelRejected(cancel.getRequestId(), PlacementCancelPolicy.REASON_NO_JOB));
             return;
         }
@@ -399,29 +402,31 @@ public final class ServerBlueprintPlacementManager {
                 // 该条留痕就永久静默丢失、且循环中断会让后面几条一起丢。这里只记 WARN 并写回，下次登录再试。
                 QzArchitect.LOG.warn("Could not deliver the rollback notice to "
                     + player.getCommandSenderName(), failure);
-                RollbackNoticeStore.append(world.getSaveHandler().getWorldDirectory(), notice);
+                if (!RollbackNoticeStore.append(world.getSaveHandler().getWorldDirectory(), notice)) {
+                    // 写回也失败 = 这条留痕永久丢失：必须留 ERROR（此前忽略返回值，只剩一条 WARN）
+                    QzArchitect.LOG.error("Could not keep the undelivered rollback notice for the next login;"
+                        + " it is lost for " + player.getCommandSenderName());
+                }
             }
         }
     }
 
     /** 单条停服回滚留痕的投递（文案里带维度与作用域 AABB，见 {@link #onPlayerLoggedIn}）。 */
     private static void deliverRollbackNotice(EntityPlayerMP player, RollbackNotice notice) {
-        {
-            player.addChatComponentMessage(new ChatComponentTranslation(
-                notice.isIncomplete()
-                    ? "qz_architect.placement.rollback.notice_incomplete"
-                    : "qz_architect.placement.rollback.notice",
-                // 维度要进文案：跨维度建造时只说坐标，玩家无法判断这组范围属于哪个世界
-                // （该字段若只落盘不显示，就是「存了不用」）。
-                Integer.valueOf(notice.getDimensionId()),
-                Integer.valueOf(notice.getMinX()),
-                Integer.valueOf(notice.getMinY()),
-                Integer.valueOf(notice.getMinZ()),
-                Integer.valueOf(notice.getMaxX()),
-                Integer.valueOf(notice.getMaxY()),
-                Integer.valueOf(notice.getMaxZ()),
-                Long.valueOf(notice.getRestoredBlocks())));
-        }
+        player.addChatComponentMessage(new ChatComponentTranslation(
+            notice.isIncomplete()
+                ? "qz_architect.placement.rollback.notice_incomplete"
+                : "qz_architect.placement.rollback.notice",
+            // 维度要进文案：跨维度建造时只说坐标，玩家无法判断这组范围属于哪个世界
+            // （该字段若只落盘不显示，就是「存了不用」）。
+            Integer.valueOf(notice.getDimensionId()),
+            Integer.valueOf(notice.getMinX()),
+            Integer.valueOf(notice.getMinY()),
+            Integer.valueOf(notice.getMinZ()),
+            Integer.valueOf(notice.getMaxX()),
+            Integer.valueOf(notice.getMaxY()),
+            Integer.valueOf(notice.getMaxZ()),
+            Long.valueOf(notice.getRestoredBlocks())));
     }
 
     private static Status scopeFailure(EntityPlayerMP player, int requestedDimension) {
@@ -1545,6 +1550,17 @@ public final class ServerBlueprintPlacementManager {
 
         /** @return 该作业所在世界的存档目录（回滚留痕落在其下的 qz_architect/） */
         /** @return 本次作业的请求 id（停机日志用：没有它就无法定位是哪次放置） */
+        /**
+         * @return 该作业是否属于这个发起者（取消归属判定）。
+         *
+         * <p>按 UUID 比而不是按名字：名字比较大小写不敏感、且依赖服务端设置的名字字符串；UUID 是登录握手
+         * 给出的稳定身份（与 {@code ServerBlueprintLimitRegistry} 的按玩家状态同一口径）。</p>
+         */
+        boolean matchesOwner(EntityPlayerMP requester) {
+            return requester != null && player != null
+                && player.getUniqueID() != null && player.getUniqueID().equals(requester.getUniqueID());
+        }
+
         private long requestId() {
             return request.getRequestId();
         }
