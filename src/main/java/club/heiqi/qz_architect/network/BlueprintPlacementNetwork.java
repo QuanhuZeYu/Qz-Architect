@@ -141,8 +141,9 @@ public final class BlueprintPlacementNetwork {
         if (player == null || detail == null || channel == null) {
             // 观测域快照：通道缺失时静默丢弃，与 sendProgress / sendLimitResult 同一条既有规则。
             // 这里此前调 requireRegistered() —— 于是「通道没就绪」会把预检相位直接炸成 PLACEMENT_FAILED，
-            // 即观测域帧的缺失改变了作业结果（违反 I4）。实测依据：仓内用例不注册任何通道，
-            // 该守卫缺失时全部 9 条放置流水线用例都在 PREFLIGHT 变成 DONE/PLACEMENT_FAILED。
+            // 即观测域帧的缺失改变了作业结果（违反 I4）。实测依据（第 47 路审查复核实测，订正此前写错的
+            // 「9 条里 7 条」）：该守卫缺失时 PlacementJobTest 10 条用例里 8 条在 PREFLIGHT 变成
+            // DONE/PLACEMENT_FAILED（另 2 条本来就在更早的预检分支收口，掩盖了它）。
             return;
         }
         sendSafely(player, "preflight detail", detail.getRequestId(), new FrameEncoder() {
@@ -288,8 +289,12 @@ public final class BlueprintPlacementNetwork {
                     QzArchitect.LOG.warn("Discarding placement request without EntityPlayerMP sender");
                     return;
                 }
+                EntityPlayerMP requester = (EntityPlayerMP) sender;
                 ServerBlueprintPlacementManager.getInstance()
-                    .submit((EntityPlayerMP) sender, BlueprintPlacementProtocol.decodeRequest(frame));
+                    .submit(
+                        requester,
+                        BlueprintPlacementProtocol.decodeRequest(frame),
+                        result -> sendResult(requester, result));
                 return;
             }
             if (side == NetSide.SERVER && kind == BlueprintPlacementProtocol.KIND_CONTROL_CANCEL) {

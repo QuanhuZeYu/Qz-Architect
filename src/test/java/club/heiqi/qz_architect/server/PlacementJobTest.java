@@ -1,6 +1,8 @@
 package club.heiqi.qz_architect.server;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
@@ -137,6 +139,10 @@ public class PlacementJobTest {
         assertEquals("没有内容可放必须如实成码", "NOTHING_PLACEABLE",
             String.valueOf(readField(job, "failureStatus")));
         assertEquals("失败收口必须落到统一终态", BlueprintJobStage.FAILED, lifecycleStage(job));
+        // 用例名与 javadoc 声称「不写世界、不记账」，这里补上对应断言（第 47 路审查 F6：此前叙事大于断言）
+        assertEquals("没有可放置内容时不得写世界", 0, world.blocks.size());
+        assertEquals("没有可放置内容时不得记账", 0L, ledgerSize(job));
+        assertEquals("回报的终态码", Status.NOTHING_PLACEABLE, recorder.result.getStatus());
         job.closeLedger();
     }
 
@@ -163,14 +169,23 @@ public class PlacementJobTest {
         PlacementJob job = job(player, world, request(allAirBlueprint(16)),
             state -> new ResolvedState(SHELL_BLOCK, 0));
 
+        List<String> phases = new ArrayList<String>();
         for (int tick = 0; tick < 16 && !isDone(job); tick++) {
             job.step();
+            String phase = String.valueOf(readField(job, "stage"));
+            if (phases.isEmpty() || !phases.get(phases.size() - 1).equals(phase)) {
+                phases.add(phase);
+            }
         }
 
         assertTrue("作业必须终结", isDone(job));
         assertEquals("冲突必须如实成码", "CONFLICT", String.valueOf(readField(job, "failureStatus")));
         assertEquals("失败必须定位在预检相位", "PREFLIGHT", String.valueOf(readField(job, "failureStage")));
         assertEquals("失败收口同样落到统一终态", BlueprintJobStage.FAILED, lifecycleStage(job));
+        // 用例 javadoc 声称「不得进入回滚」，这里补上对应断言（第 47 路审查 F6）
+        assertFalse("未写入即终态，不得进入回滚链，实测相位序列 " + phases, phases.contains("ROLLBACK"));
+        assertEquals("未写入时不得记账", 0L, ledgerSize(job));
+        assertEquals("回报的终态码", Status.CONFLICT, recorder.result.getStatus());
         job.closeLedger();
     }
 
@@ -443,6 +458,37 @@ public class PlacementJobTest {
         assertEquals("账本读失败不得把回滚链拖成每条记录一个 tick（也不能卡死）", true, isDone(job));
         assertEquals("读失败要如实报成回滚失败", Status.ROLLBACK_FAILED, recorder.result.getStatus());
         assertEquals("终态必须只回报一次", 1, recorder.calls);
+    }
+
+    /**
+     * <b>停机路径的账本读失败不得穿出停服流程</b>：必须变成「回滚不完整 + 如实留痕 + 失败收口」。
+     *
+     * <p>做法：作业推进到回滚链（写入已开始、账本已有记录），关掉账本后直接调停机回滚。修复前
+     * {@code originals.get(...)} 在 try 外，关闭账本后的异常会直接抛给调用方——真实路径上那就是
+     * 「停服失败」；修复后它与还原失败同等对待：留痕标记 {@code incomplete=true}，统一终态按失败收口。</p>
+     */
+    @Test
+    public void serverStopRollbackTreatsLedgerReadFailureAsIncomplete() throws Exception {
+        File dir = Files.createTempDirectory("placement-job-test").toFile();
+        ShellServer server = server("tester");
+        ShellWorld world = world(0, dir);
+        world.ignoreWrites = true;
+        ShellPlayer player = player(server, world, "tester", 0);
+        ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
+        PlacementJob job = job(player, world, forcedRequest(), new FakeCursor(2, 2, 2),
+            state -> new ResolvedState(SHELL_BLOCK, 0));
+        for (int tick = 0; tick < 32 && !"ROLLBACK".equals(String.valueOf(readField(job, "stage"))); tick++) {
+            job.step();
+        }
+        assertEquals("必须进入回滚链（写入已开始）", "ROLLBACK", String.valueOf(readField(job, "stage")));
+
+        job.closeLedger();
+        RollbackNotice notice = job.rollbackImmediatelyForServerStop();
+
+        assertNotNull("停机回滚必须留下留痕", notice);
+        assertEquals("账本读不回来时必须如实标记回滚不完整", true, notice.isIncomplete());
+        assertEquals("不完整回滚按失败收口", BlueprintJobStage.FAILED, lifecycleStage(job));
+        assertEquals("相位必须已落定", true, isDone(job));
     }
 
     /** 推着作业跑到终态（上限只用于防止活锁把测试挂死）。 */
