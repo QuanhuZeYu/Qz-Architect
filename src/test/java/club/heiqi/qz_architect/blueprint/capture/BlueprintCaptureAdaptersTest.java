@@ -1,13 +1,16 @@
 package club.heiqi.qz_architect.blueprint.capture;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertThrows;
+import static org.junit.Assert.assertTrue;
 
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Map;
 
 import org.junit.Test;
 
@@ -22,9 +25,14 @@ import club.heiqi.qz_architect.blueprint.model.CubicCell;
  * 「第三方可接管」完全是顺序的产物——顺序一旦被改动（例如有人把内置提到最前），第三方注册了也永远
  * 轮不到，而那种退化在日常使用里表现为「我的插件没生效」，很难归因。这里把顺序与短路钉住。</p>
  *
- * <p><b>本类会向进程级注册表添加常驻条目</b>（该注册表没有 unregister 通道），因此断言不依赖
- * 「链是空的」：只断言新注册者在链上的相对顺序。另有一处如实登记——「链全空时返回 null」这条分支
- * 在进程内注册之后不可复现（内置贡献者注册后它也不会再发生），故不单独断言。</p>
+ * <p><b>本类会向进程级注册表添加常驻条目</b>（该注册表没有 unregister 通道），且留下的条目里有两个
+ * 「总是接管」——因此断言<b>依赖「本类是本 JVM 内第一次注册捕获链」</b>：同一 JVM 里把本类跑第二遍必然
+ * 失败（第二遍注册的第三方排在遗留的「总是接管」者之后，永远轮不到）。Gradle 一个类只跑一次，不受影响；
+ * 将来若有别的测试类要在捕获链上断言，必须先考虑这份残留。独立审查实测：本类给进程级链留下 4 个条目，
+ * 其中 2 个总是接管。</p>
+ *
+ * <p>另有一处如实登记：「链全空时返回 null」这条分支在进程内注册之后不可复现（内置贡献者注册后它也不会
+ * 再发生），故不单独断言——独立审查的对应变异在这一点上存活，属登记内的已知空缺，不是假防线。</p>
  */
 public class BlueprintCaptureAdaptersTest {
 
@@ -67,6 +75,19 @@ public class BlueprintCaptureAdaptersTest {
             () -> BlueprintCaptureAdapters.register(once));
     }
 
+    @Test
+    public void describeAndRegisteredExposeTheChain() {
+        BlueprintCaptureAdapters.register(adapter("test:described", new ArrayList<String>(), null));
+
+        Map<String, String> snapshot = BlueprintCaptureAdapters.describe();
+
+        assertTrue("诊断快照必须列出本扩展点的适配器：" + snapshot,
+            snapshot.toString().contains("test:described"));
+        assertTrue("registered() 必须包含刚注册的适配器：" + BlueprintCaptureAdapters.registered(),
+            BlueprintCaptureAdapters.registered().toString().contains("test:described"));
+        assertFalse("冻结之前 isFrozen 必须为 false", BlueprintCaptureAdapters.isFrozen());
+    }
+
     /** 记录被问过的 id；{@code result} 为 null 表示「不接管」。 */
     private static BlueprintCaptureAdapter adapter(
         final String id, final List<String> asked, final QzbpBinaryCodec.CubicCellSource result) {
@@ -83,6 +104,12 @@ public class BlueprintCaptureAdaptersTest {
 
             @Override
             public String id() {
+                return id;
+            }
+
+            @Override
+            public String toString() {
+                // 诊断快照与重复注册报错读的是 toString（契约 javadoc 已写明），桩按同口径覆写
                 return id;
             }
         };
