@@ -12,7 +12,11 @@ import club.heiqi.qz_architect.integration.minecraft.LegacyBlockStateAdapter.Res
  * 「作业能不能跑」与「平台能不能解析方块」绑死在一起——纯 JVM 里 {@code Block.blockRegistry} 为空（见
  * {@link LegacyBlockStateAdapter} 的类注释），作业连第一个阶段都进不去，整条放置流水线因此在仓内没有任何
  * 端到端证据。抽成端口后平台实现仍是同一个 {@code LegacyBlockStateAdapter}（生产行为零变化），而用例可以
- * 注入一个不依赖注册表的解析器，把「受理 → 预检 → 快照 → 写入 → 终局化 → 校验 → 通知 → 终态」整条链驱动起来。</p>
+ * 注入一个不依赖注册表的解析器，把作业驱动到<b>预检相位</b>的终态（{@code NOTHING_PLACEABLE} / {@code CONFLICT}）——
+ * 「写入 → 校验 → 成功」那一段仍要经生产变换链（依赖原版注册表），纯 JVM 走不通。</p>
+ *
+ * <p><b>可空返回</b>：{@code resolve} 允许返回 {@code null}（插件明确不支持该状态时不回落原版语义），调用方必须
+ * 自己处理——放置作业当前把 null 透传下去，最终由异常路径收成 {@code PLACEMENT_FAILED}。</p>
  *
  * <p><b>边界</b>：端口只有解析这一个职责；写世界、读回滚账本、发回执都不在这里——它们各自的依赖是世界
  * 与网络，不构成「必须先注册方块才能跑」的耦合。</p>

@@ -10,6 +10,7 @@ import club.heiqi.qz_architect.blueprint.io.BlueprintFormatException;
 import club.heiqi.qz_architect.blueprint.io.BlueprintTooLargeException;
 import club.heiqi.qz_architect.blueprint.io.MalformedBlueprintException;
 import club.heiqi.qz_architect.blueprint.job.BlueprintJobStage;
+import club.heiqi.qz_architect.blueprint.job.JobLifecycle;
 import club.heiqi.qz_architect.blueprint.model.Blueprint;
 import club.heiqi.qz_architect.blueprint.model.TileEntityData;
 import club.heiqi.qz_architect.blueprint.placement.PlacementBlueprints;
@@ -421,6 +422,20 @@ public final class ServerBlueprintPlacementManager {
     }
 
     /**
+     * 结果码 → 终止语义。相位 {@code DONE} 只负责「结束了」，方式由这张映射定；
+     * 取消与停机放弃在统一终态上同为 {@code CANCELLED}，但语义不同（见 {@link Settlement}）。
+     */
+    static Settlement settlementOf(Status status) {
+        if (status == Status.SUCCESS) {
+            return Settlement.SUCCESS;
+        }
+        if (status == Status.CANCELLED) {
+            return Settlement.CANCELLED;
+        }
+        return Settlement.FAILURE;
+    }
+
+    /**
      * <b>作业的终止语义</b>——相位 {@code DONE} 只说明「结束了」，说明不了「以什么方式结束」。
      *
      * <p>为什么要单独命名：{@code complete(Status)} 一个入口承担了三种语义（成功收口 / 失败收口 / 取消），
@@ -439,7 +454,12 @@ public final class ServerBlueprintPlacementManager {
         /** 取消：受理过的取消请求（受理点已保证未越过写入边界）。 */
         CANCELLED,
 
-        /** 停机放弃：服务端停止时的同步回滚，不回报执、只落留痕。 */
+        /**
+         * 停机放弃：服务端停止时同步回滚，不回报执、只落留痕。
+         *
+         * <p><b>回滚不完整时不用本语义</b>：那种情况世界停在中间态，按 {@link #FAILURE} 收口（见
+         * {@code PlacementJob.abandonForServerStop(boolean)}）——「已还原、只是没回执」与「没还原」不能混为一谈。</p>
+         */
         ABANDONED;
     }
 
@@ -577,6 +597,8 @@ public final class ServerBlueprintPlacementManager {
         private final MaterialRequirements requiredItems = new MaterialRequirements();
 
         private Stage stage = Stage.PREFLIGHT;
+        /** 迁移的唯一控制面：相位是给客户端看的细粒度读数，见 {@link Stage#unifiedProgress()}。 */
+        private final JobLifecycle lifecycle = new JobLifecycle(BlueprintJobStage.CREATED);
         private Status failureStatus;
         private Stage failureStage;
         private ResultDetail failureDetail = ResultDetail.none();
@@ -621,6 +643,8 @@ public final class ServerBlueprintPlacementManager {
             // 回滚依据的溢出件在作业建立时就创建：拿不到世界目录或建不出临时件时**不该开始作业**
             // （回滚依据缺失 = 失败事务无法还原），这一失败挡在受理点，由 submit 的兜底映射成状态码
             this.originals = new RollbackLedger(world.getSaveHandler().getWorldDirectory().toPath());
+            // 作业一建好就进入读世界阶段（与捕获侧同形：CREATED 不停留）
+            lifecycle.advanceTo(BlueprintJobStage.SCANNING);
         }
 
         void closeLedger() {
@@ -864,7 +888,7 @@ public final class ServerBlueprintPlacementManager {
                     return;
                 }
                 positionIndex = 0L;
-                stage = Stage.SNAPSHOT;
+                enterPhase(Stage.SNAPSHOT);
             }
         }
 
@@ -916,7 +940,7 @@ public final class ServerBlueprintPlacementManager {
             }
             if (positionIndex == cursor.getVolume()) {
                 positionIndex = 0L;
-                stage = Stage.APPLY;
+                enterPhase(Stage.APPLY);
             }
         }
 
@@ -965,7 +989,7 @@ public final class ServerBlueprintPlacementManager {
             }
             if (positionIndex == cursor.getVolume()) {
                 positionIndex = 0L;
-                stage = Stage.FINALIZE;
+                enterPhase(Stage.FINALIZE);
             }
         }
 
@@ -1010,7 +1034,7 @@ public final class ServerBlueprintPlacementManager {
             }
             if (positionIndex == cursor.getVolume()) {
                 positionIndex = 0L;
-                stage = Stage.VERIFY;
+                enterPhase(Stage.VERIFY);
             }
         }
 
@@ -1032,7 +1056,7 @@ public final class ServerBlueprintPlacementManager {
             }
             if (positionIndex == cursor.getVolume()) {
                 originalIndex = 0;
-                stage = Stage.NOTIFY;
+                enterPhase(Stage.NOTIFY);
             }
         }
 
@@ -1052,7 +1076,7 @@ public final class ServerBlueprintPlacementManager {
             }
             if (originalIndex < 0) {
                 originalIndex = originals.size() - 1;
-                stage = Stage.ROLLBACK_FINALIZE;
+                enterPhase(Stage.ROLLBACK_FINALIZE);
             }
         }
 
@@ -1072,7 +1096,7 @@ public final class ServerBlueprintPlacementManager {
             }
             if (originalIndex < 0) {
                 originalIndex = 0;
-                stage = Stage.ROLLBACK_VERIFY;
+                enterPhase(Stage.ROLLBACK_VERIFY);
             }
         }
 
@@ -1092,7 +1116,7 @@ public final class ServerBlueprintPlacementManager {
             }
             if (originalIndex == originals.size()) {
                 originalIndex = 0;
-                stage = Stage.ROLLBACK_NOTIFY;
+                enterPhase(Stage.ROLLBACK_NOTIFY);
             }
         }
 
@@ -1165,7 +1189,61 @@ public final class ServerBlueprintPlacementManager {
                 return;
             }
             originalIndex = originals.size() - 1;
-            stage = Stage.ROLLBACK;
+            enterPhase(Stage.ROLLBACK);
+        }
+
+
+        /**
+         * 进入一个推进相位：相位照常记录给客户端，同时把统一生命周期推到对应阶段。
+         *
+         * <p>终态相位（{@code DONE}）不从这里进——它只说明「结束了」，以什么方式结束由 {@link Settlement} 决定
+         * （独立审查实测：把 DONE 当普通相位投影会在停机路径上抛非法迁移）。</p>
+         */
+        private void enterPhase(Stage next) {
+            if (next.isTerminalPhase()) {
+                throw new IllegalStateException("Terminal phase must be settled, not entered: " + next);
+            }
+            stage = next;
+            BlueprintJobStage unified = next.unifiedProgress();
+            if (lifecycle.stage() != unified) {
+                lifecycle.advanceTo(unified);
+            }
+        }
+
+        /**
+         * 终止语义 → 统一终态。同一语义重复结算是幂等的；<b>语义不一致则如实报错</b>
+         * （静默覆盖会让「这次到底是怎么结束的」永远查不出来）。
+         */
+        private void settle(Settlement settlement) {
+            BlueprintJobStage terminal = ServerBlueprintPlacementManager.terminalStage(settlement);
+            if (lifecycle.isTerminal()) {
+                if (lifecycle.stage() != terminal) {
+                    throw new IllegalStateException(
+                        "Job already settled as " + lifecycle.stage() + ", cannot settle as " + settlement);
+                }
+                return;
+            }
+            if (terminal == BlueprintJobStage.DONE) {
+                lifecycle.finish(true);
+            } else if (terminal == BlueprintJobStage.FAILED) {
+                lifecycle.finish(false);
+            } else {
+                lifecycle.advanceTo(terminal);
+            }
+        }
+
+        /**
+         * 停机放弃：世界已被同步回滚、玩家拿不到回执。
+         *
+         * <p><b>回滚不完整时不能记成「放弃」</b>：{@code worldRestored == false} 意味着世界停在中间态，
+         * 那与「已还原、只是没回执」是两回事——前者按失败收口才诚实。</p>
+         */
+        private void abandonForServerStop(boolean worldRestored) {
+            stage = Stage.DONE;
+            if (lifecycle.isTerminal()) {
+                return;
+            }
+            settle(worldRestored ? Settlement.ABANDONED : Settlement.FAILURE);
         }
 
         private void complete(Status status) {
@@ -1173,6 +1251,7 @@ public final class ServerBlueprintPlacementManager {
                 player,
                 new Result(request.getRequestId(), status, changedBlocks, detailFor(status)));
             stage = Stage.DONE;
+            settle(settlementOf(status));
         }
 
         /**
@@ -1229,7 +1308,7 @@ public final class ServerBlueprintPlacementManager {
          */
         private RollbackNotice rollbackImmediatelyForServerStop() throws IOException {
             if (!writesStarted) {
-                stage = Stage.DONE;
+                abandonForServerStop(true);
                 return null;
             }
             boolean failed = false;
@@ -1280,7 +1359,7 @@ public final class ServerBlueprintPlacementManager {
                 QzArchitect.LOG.info("Server-stop rollback restored {} blocks for blueprint placement {}",
                     Integer.valueOf(Math.toIntExact(originals.size())), Long.valueOf(request.getRequestId()));
             }
-            stage = Stage.DONE;
+            abandonForServerStop(!failed);
             // 留痕带作用域 AABB（与事务 bounds 同义）与尝试还原的格数，incomplete 如实透出。
             return new RollbackNotice(
                 player.getCommandSenderName(),

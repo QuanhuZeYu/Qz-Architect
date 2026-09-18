@@ -78,11 +78,14 @@ public final class LegacyBlockStateAdapter implements PlacementStateResolver {
          * 构造解析结果。
          *
          * <p><b>为什么是 public</b>：{@link PlacementStateResolver} 是公开端口，它的返回类型必须能被
-         * 实现者构造——否则端口只是「只有本仓能实现的接口」。第三方实现（自定义方块语义）同样要能给出
-         * 解析结果；本仓自带实现的构造点也仍然是这一处。</p>
+         * 实现者构造——否则端口只是「只有本仓能实现的接口」。第三方实现（自定义方块语义）同样要能给出解析结果。
+         * 本仓自带实现在 {@code LegacyBlockStateAdapter} 内有三处构造点（原版语义、插件接管、空态）。</p>
+         *
+         * <p><b>刻意不校验 {@code block} 非空</b>：{@code resolve} 契约允许返回 null（插件明确不支持），而纯 JVM 里
+         * {@code Blocks.air} 也是 null——加 {@code requireNonNull} 会把「返回 null」变成抛 NPE，属行为变更（独立审查实测）。</p>
          */
         public ResolvedState(Block block, int metadata) {
-            this.block = Objects.requireNonNull(block, "block");
+            this.block = block;
             this.metadata = metadata;
         }
 

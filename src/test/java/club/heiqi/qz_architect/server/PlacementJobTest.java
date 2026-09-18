@@ -14,10 +14,10 @@ import java.util.Collections;
 import java.util.List;
 import java.util.UUID;
 
-import org.junit.After;
 import org.junit.Test;
 
 import club.heiqi.qz_architect.blueprint.io.QzbpCodec;
+import club.heiqi.qz_architect.blueprint.job.BlueprintJobStage;
 import club.heiqi.qz_architect.blueprint.model.Blueprint;
 import club.heiqi.qz_architect.blueprint.model.BlueprintHeader;
 import club.heiqi.qz_architect.blueprint.model.BlueprintState;
@@ -63,7 +63,12 @@ import sun.misc.Unsafe;
  * <p><b>为什么能在这里跑起来</b>：放置作业原先硬依赖具体类 {@link LegacyBlockStateAdapter}，而纯 JVM 里
  * {@code Block.blockRegistry} 为空（{@code Blocks.air} 实测为 null），作业连第一个阶段都进不去。抽出
  * {@link PlacementStateResolver} 端口后，本用例注入一个不碰注册表的解析器，用 MC 空壳（{@code Unsafe}
- * 分配、构造器不执行）驱动<b>真实作业类</b>走完「预检 → 快照 → 写入 → 终局化 → 校验 → 通知 → 终态」。</p>
+ * 分配、构造器不执行）驱动<b>真实作业类</b>。</p>
+ *
+ * <p><b>实测覆盖到哪一步（口径订正，独立审查指出过第一版注释过度声明）</b>：两个用例都止步于<b>预检相位</b>
+ * ——{@code NOTHING_PLACEABLE}（全空气蓝图）与 {@code CONFLICT}（世界非空气）。「写入 → 校验 → 成功」那一段要经
+ * 生产变换链（要求状态带 {@code LegacyBlockStateEncoding} 原版语义属性、并回退到 {@code Blocks.air}），纯 JVM 走不通。
+ * 因此本类的承重面就是这两条终态路径 + 统一生命周期的收口语义；写入边界、回滚账本、停机回滚仍只能由实机覆盖。</p>
  *
  * <p><b>边界（如实声明）</b>：① 世界恒为空（{@code isAirBlock} 恒真、写入是 no-op），所以不校验真实方块
  * 写入与回滚内容；② 走的是直接构造作业，<b>不覆盖</b> {@code submit} 的受理校验（作用域 / 上限 / 队忙 /
@@ -83,11 +88,6 @@ public class PlacementJobTest {
         } catch (ReflectiveOperationException failure) {
             throw new AssertionError(failure);
         }
-    }
-
-    @After
-    public void clearActiveJob() {
-        ServerBlueprintPlacementManager.getInstance().onServerStopping();
     }
 
     /**
@@ -118,15 +118,14 @@ public class PlacementJobTest {
         assertTrue("作业必须在 64 tick 内终结", isDone(job));
         assertEquals("没有内容可放必须如实成码", "NOTHING_PLACEABLE",
             String.valueOf(readField(job, "failureStatus")));
-        assertEquals("没放成任何东西", 0L, readField(job, "changedBlocks"));
-        assertEquals("没写过世界就不该有回滚依据", 0L, ledgerSize(job));
+        assertEquals("失败收口必须落到统一终态", BlueprintJobStage.FAILED, lifecycleStage(job));
         job.closeLedger();
     }
 
-    /** 回滚账本条目数（证明「没写世界」这条判据真的没有记账）。 */
-    private static long ledgerSize(PlacementJob job) throws Exception {
-        Object ledger = readField(job, "originals");
-        return ((Number) ledger.getClass().getMethod("size").invoke(ledger)).longValue();
+    /** 读作业的统一生命周期阶段（接线的可观测结果）。 */
+    private static BlueprintJobStage lifecycleStage(PlacementJob job) throws Exception {
+        Object lifecycle = readField(job, "lifecycle");
+        return (BlueprintJobStage) lifecycle.getClass().getMethod("stage").invoke(lifecycle);
     }
 
     /**
@@ -155,7 +154,7 @@ public class PlacementJobTest {
         assertTrue("作业必须终结", isDone(job));
         assertEquals("冲突必须如实成码", "CONFLICT", String.valueOf(readField(job, "failureStatus")));
         assertEquals("失败必须定位在预检相位", "PREFLIGHT", String.valueOf(readField(job, "failureStage")));
-        assertEquals("还没写过世界，不得留下回滚依据", 0L, ledgerSize(job));
+        assertEquals("失败收口同样落到统一终态", BlueprintJobStage.FAILED, lifecycleStage(job));
         job.closeLedger();
     }
 

@@ -9,6 +9,7 @@ import org.junit.Test;
 
 import club.heiqi.qz_architect.blueprint.job.BlueprintJobStage;
 import club.heiqi.qz_architect.blueprint.job.JobLifecycle;
+import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.Status;
 import club.heiqi.qz_architect.server.ServerBlueprintPlacementManager.PlacementJob.Stage;
 import club.heiqi.qz_architect.server.ServerBlueprintPlacementManager.Settlement;
 
@@ -56,6 +57,17 @@ public class PlacementLifecycleMappingTest {
         }
     }
 
+    /** 结果码 → 终止语义：只有 SUCCESS 与 CANCELLED 是专门语义，其余一律失败。 */
+    @Test
+    public void statusMapsOntoSettlement() {
+        assertEquals(Settlement.SUCCESS, ServerBlueprintPlacementManager.settlementOf(Status.SUCCESS));
+        assertEquals(Settlement.CANCELLED, ServerBlueprintPlacementManager.settlementOf(Status.CANCELLED));
+        assertEquals(Settlement.FAILURE,
+            ServerBlueprintPlacementManager.settlementOf(Status.PLACEMENT_FAILED));
+        assertEquals(Settlement.FAILURE,
+            ServerBlueprintPlacementManager.settlementOf(Status.ROLLBACK_FAILED));
+    }
+
     /** 四种终止语义各自的统一终态；未知语义必须抛而不是猜一个。 */
     @Test
     public void settlementMapsOntoTheRightTerminalStage() {
@@ -86,7 +98,9 @@ public class PlacementLifecycleMappingTest {
             settleAt(phase, Settlement.FAILURE, BlueprintJobStage.FAILED);
         }
 
-        Stage[] cancelPhases = { Stage.PREFLIGHT, Stage.SNAPSHOT, Stage.APPLY, Stage.FINALIZE, Stage.VERIFY };
+        // 取消受理要求「尚未写入」（requestCancel 的判据），而写入从 APPLY 起步 ⇒ 真实相位集只有这三个
+        // （独立审查指出第一版把它们写宽到 FINALIZE/VERIFY/NOTIFY，与注释口径不符）
+        Stage[] cancelPhases = { Stage.PREFLIGHT, Stage.SNAPSHOT, Stage.APPLY };
         for (Stage phase : cancelPhases) {
             settleAt(phase, Settlement.CANCELLED, BlueprintJobStage.CANCELLED);
         }
