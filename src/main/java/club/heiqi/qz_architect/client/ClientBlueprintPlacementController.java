@@ -953,11 +953,15 @@ public final class ClientBlueprintPlacementController {
      * 携带，本方法只累积，取走交给 {@link #readWheelStep()}。同族先例：Qz-Miner 的
      * {@code KeyListener#onMouseWheel} + {@code WheelChordPolicy}。</p>
      *
-     * <p><b>为什么是 {@code HIGH} 而不是 {@code HIGHEST}</b>（第 52 路审查 F-2）：Forge 的
-     * {@code receiveCanceled} 默认 false，同优先级下先注册者取消后、后者处理器被整个跳过 ⇒ 与同装的
-     * Qz-Miner（其连锁手势也用 {@code HIGHEST} 取消）会变成"取决于 mod 加载顺序"的静默失效。
-     * 降到 {@code HIGH} 把这件事变成<b>确定性的让位</b>：显式手势（按住连锁键 + 滚轮）优先，
-     * 世界内模式的层微调只是模式内的辅助手势（面板同样能设层）；别人不取消时我们照常收到事件。</p>
+     * <p><b>为什么是 {@code HIGH} 而不是 {@code HIGHEST}</b>（第 52 路审查 F-2）：两边都想接管同一个
+     * 滚轮时（冲突区间很窄——Qz-Miner 的连锁手势<b>必须按住连锁键</b>才触发，见其
+     * {@code WheelChordPolicy.shouldConsume} 的 {@code chainKeyPressed} 前提），同优先级下先注册者
+     * 取消后、后者（{@code receiveCanceled} 默认 false）被整个跳过 ⇒ 胜负取决于 mod 加载顺序。
+     * 降到 {@code HIGH} 把"取决于顺序"变成<b>确定性的让位</b>：按住连锁键的显式手势优先，
+     * 世界内层微调（模式内的辅助手势，面板同样能设层）让位；对方不接管时事件照常传到我们这里。</p>
+     *
+     * <p>刻意<b>不</b>在判据里写"某个键没按下才接管"：那要求本仓知道别的 mod 的键位，属跨 mod 耦合；
+     * 优先级让位不需要知道对方是谁，效果等价于"按住连锁键时让对方赢"。</p>
      *
      * <p>只在模式激活、会话可编辑时接管：其余情况直接返回、<b>不取消</b>，滚轮的原版语义保持不变。</p>
      */
