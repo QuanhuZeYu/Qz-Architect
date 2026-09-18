@@ -91,6 +91,21 @@ public final class PlacementStatusKeys {
     }
 
     /**
+     * <b>终态</b>回执的成功文案按操作取。
+     *
+     * <p>只有填充会走到这里需要区别对待：它的受理答复已经是"已受理填充"，
+     * 终态再报同一句会让玩家以为建造完成。其余操作的成功答复就是 {@link #operationKey} 那一句。</p>
+     *
+     * @param operation 操作码
+     * @return 语言键
+     */
+    public static String settledKey(Operation operation) {
+        return operation == Operation.FILL
+            ? "qz_architect.placement.result.fill_done"
+            : operationKey(operation);
+    }
+
+    /**
      * @param state 投影状态
      * @return 语言键
      */

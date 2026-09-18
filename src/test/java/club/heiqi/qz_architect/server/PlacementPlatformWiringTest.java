@@ -28,11 +28,13 @@ import club.heiqi.qz_architect.blueprint.model.ContentId;
 import club.heiqi.qz_architect.blueprint.model.CubicCell;
 import club.heiqi.qz_architect.blueprint.model.PaletteIdVolume;
 import club.heiqi.qz_architect.blueprint.placement.PlacementMode;
+import club.heiqi.qz_architect.blueprint.projection.MaterialKey;
 import club.heiqi.qz_architect.blueprint.projection.Projection;
 import club.heiqi.qz_architect.blueprint.projection.ProjectionState;
 import club.heiqi.qz_architect.blueprint.transform.OrthogonalTransform;
 import club.heiqi.qz_architect.integration.minecraft.RollbackNoticeStore;
 import club.heiqi.qz_architect.network.BlueprintPlacementNetwork;
+import club.heiqi.qz_architect.network.BlueprintPlacementProtocol;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.CreateRequest;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.Operation;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.OperationRequest;
@@ -433,6 +435,90 @@ public class PlacementPlatformWiringTest {
             ServerProjectionRegistry.class.getDeclaredMethod("loadProjections");
         method.setAccessible(true);
         method.invoke(manager());
+    }
+
+    /**
+     * <b>视图里的材料读数：清单与容器按身份取并集</b>。
+     *
+     * <p>只列清单会让"需求变小之后容器里多出来的存量"在界面上凭空消失——而它恰恰是玩家取消投影时
+     * 能拿回来的东西；只列容器则看不出还缺多少。两条都要出现，且清单里的条目排在前面。</p>
+     */
+    @Test
+    public void viewPairsManifestNeedsWithContainerAmounts() throws Exception {
+        useWorldDirectory(temporaryDirectory());
+        Projection projection = new Projection(
+            6L, "owner", "Owner", 0, 0, 64, 0,
+            OrthogonalTransform.identity(), null, PlacementMode.STRICT, false, qzbp(), 0L);
+        MaterialKey stone = new MaterialKey("minecraft:stone", 0, null);
+        MaterialKey leftover = new MaterialKey("minecraft:dirt", 0, null);
+        projection.getManifest().record(stone, 128L);
+        projection.getBuffer().deposit(stone, 64L);
+        projection.getBuffer().deposit(leftover, 5L);
+        projectionsOf(manager()).put(Long.valueOf(6L), projection);
+
+        ProjectionReadout readout = manager().buildView().getProjections().get(0);
+        List<ProjectionReadout.MaterialLine> lines = readout.getMaterials();
+
+        assertEquals("清单 1 条 + 容器独有 1 条", 2, lines.size());
+        assertEquals("minecraft:stone", lines.get(0).getName());
+        assertEquals("需求来自清单", 128L, lines.get(0).getNeed());
+        assertEquals("存量来自容器", 64L, lines.get(0).getHave());
+        assertEquals("minecraft:dirt", lines.get(1).getName());
+        assertEquals("清单里没有的身份需求量为 0", 0L, lines.get(1).getNeed());
+        assertEquals(5L, lines.get(1).getHave());
+        assertFalse("没有超界就不该置截断位", readout.isTruncated());
+    }
+
+    /**
+     * <b>材料读数有条数上界</b>：超过 {@code VIEW_MAX_MATERIAL_ENTRIES} 时截断并如实置位，
+     * 而不是把一帧撑到客户端接不住。
+     */
+    @Test
+    public void viewTruncatesOversizedMaterialReadouts() throws Exception {
+        useWorldDirectory(temporaryDirectory());
+        Projection projection = new Projection(
+            7L, "owner", "Owner", 0, 0, 64, 0,
+            OrthogonalTransform.identity(), null, PlacementMode.STRICT, false, qzbp(), 0L);
+        int oversized = BlueprintPlacementProtocol.VIEW_MAX_MATERIAL_ENTRIES + 3;
+        for (int index = 0; index < oversized; index++) {
+            projection.getManifest().record(new MaterialKey("test:item" + index, 0, null), 1L);
+        }
+        projectionsOf(manager()).put(Long.valueOf(7L), projection);
+
+        ProjectionReadout readout = manager().buildView().getProjections().get(0);
+
+        assertEquals("必须截到上界", BlueprintPlacementProtocol.VIEW_MAX_MATERIAL_ENTRIES,
+            readout.getMaterials().size());
+        assertTrue("截断必须如实置位", readout.isTruncated());
+    }
+
+    /**
+     * <b>材料还不出去了也不能阻止取消</b>：取消的成立只取决于磁盘上的删档，退还材料是尽力而为。
+     *
+     * <p>纯 JVM 里物品注册表查不到物品（{@code MaterialIdentities} 的还原入口返回 null），
+     * 走的正是"还原失败"这条真实分支：投影必须照常消失、回执照常成功。</p>
+     */
+    @Test
+    public void cancelSucceedsEvenWhenTheContainerCannotBeReturned() throws Exception {
+        File dir = temporaryDirectory();
+        ShellWorld world = world(0, dir);
+        ShellPlayer player = player(server("tester"), world, "tester", 0);
+        ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
+        useWorldDirectory(dir);
+
+        ReceiptRecorder created = new ReceiptRecorder();
+        manager().create(player, createRequest(0, false), created);
+        long id = created.receipt.getProjectionId();
+        Projection stored = projectionsOf(manager()).get(Long.valueOf(id));
+        assertNotNull("前置：投影必须在表里", stored);
+        stored.getBuffer().deposit(new MaterialKey("test:unresolvable", 0, null), 3L);
+
+        ReceiptRecorder cancelled = new ReceiptRecorder();
+        manager().operate(player, OperationRequest.of(id, Operation.CANCEL), cancelled);
+
+        assertEquals("退还失败不得改变取消结论", Status.SUCCESS, cancelled.status());
+        assertTrue("取消后投影必须离开投影表", projectionsOf(manager()).isEmpty());
+        assertTrue("取消后存档文件必须消失", ProjectionStore.loadAll(dir).isEmpty());
     }
 
     // ------------------------------------------------------------------ 装配

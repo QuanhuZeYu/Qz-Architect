@@ -40,7 +40,9 @@ import club.heiqi.qz_architect.blueprint.model.TileEntityData;
 import club.heiqi.qz_architect.integration.minecraft.BlockIdentityResolver;
 import club.heiqi.qz_architect.integration.minecraft.LegacyBlockStateAdapter;
 import club.heiqi.qz_architect.integration.minecraft.LegacyBlockStateAdapter.ResolvedState;
+import club.heiqi.qz_architect.integration.minecraft.MaterialIdentities;
 import club.heiqi.qz_architect.integration.minecraft.MaterialRequirements;
+import club.heiqi.qz_architect.integration.minecraft.RequiredItemStack;
 import club.heiqi.qz_architect.integration.minecraft.MinecraftTileEntityDataAdapter;
 import club.heiqi.qz_architect.integration.minecraft.PlacementModeAdapter;
 import club.heiqi.qz_architect.integration.minecraft.PlacementModeAdapter.InventoryVerdict;
@@ -49,10 +51,12 @@ import club.heiqi.qz_architect.integration.minecraft.PlacementItemCostResolver;
 import club.heiqi.qz_architect.integration.minecraft.PlacementModeAdapterFactory;
 import club.heiqi.qz_architect.integration.minecraft.PlacementStateResolver;
 import club.heiqi.qz_architect.integration.minecraft.TransformedPlacementCursor;
+import club.heiqi.qz_architect.blueprint.projection.MaterialBuffer;
 import club.heiqi.qz_architect.blueprint.projection.Projection;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.ResultDetail;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.Status;
 import club.heiqi.qz_architect.server.ServerProjectionRegistry.BuildSettled;
+import club.heiqi.qz_architect.server.ServerProjectionRegistry.MaterialEscrow;
 import club.heiqi.qz_architect.server.ServerProjectionRegistry.BuildJob;
 import club.heiqi.qz_architect.server.ServerProjectionRegistry.BuildJob.Stage;
 import cpw.mods.fml.common.gameevent.TickEvent;
@@ -60,6 +64,7 @@ import net.minecraft.block.Block;
 import net.minecraft.entity.Entity;
 import net.minecraft.entity.player.EntityPlayerMP;
 import net.minecraft.entity.player.InventoryPlayer;
+import net.minecraft.item.Item;
 import net.minecraft.item.ItemStack;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.management.ItemInWorldManager;
@@ -182,40 +187,53 @@ public class PlacementJobTest {
     }
 
     /**
-     * <b>成功收口前必须恰好扣一次材料</b>——{@code PlacementModeAdapter.consume} 是唯一真正扣物品的地方，
-     * 也是审查 46 的存活变异 {@code M24「成功不扣材料」} 的落点。
+     * <b>材料在预检末尾托管一次、在提交点从容器扣光</b>——这是容器接管材料流后的完整材料账。
      *
      * <p>做法：注入记录型模式适配器替身（生产实现按 GameType 选创造/生存/冒险），推着强制放置走完
-     * 写入 → 校验 → 通知。删掉 {@code notifyChanges} 里的 {@code consume} 调用后本条看到 0 次扣减而失败。</p>
+     * 写入 → 校验 → 通知。删掉托管调用会看到 0 次托管；删掉收口扣减会看到容器里材料留着没动。</p>
+     *
+     * <p><b>为什么要手工注入一条需求</b>：纯 JVM 里没有可用的物品注册表，替身方块解析不出物品形态，
+     * 需求恒为空——容器恒空的链路上"收口扣减"是零覆盖。注入一条真实需求后，托管与扣减都必须真的发生。</p>
      */
     @Test
-    public void successPathDeductsMaterialExactlyOnceThroughTheAdapter() throws Exception {
+    public void successPathEscrowsMaterialThenConsumesItAtCommit() throws Exception {
         File dir = Files.createTempDirectory("placement-job-test").toFile();
         ShellServer server = server("tester");
         ShellWorld world = world(0, dir);
         ShellPlayer player = player(server, world, "tester", 0);
         ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
         RecordingModeAdapter adapter = new RecordingModeAdapter();
+        Projection projection = forcedProjection();
+        RequiredItemStack escrowed = RequiredItemStack.of(
+            new Item().setUnlocalizedName("test:escrow"), 0, null);
 
-        BuildJob job = job(player, world, forcedProjection(), new FakeCursor(2, 2, 2),
+        BuildJob job = job(player, world, projection, new FakeCursor(2, 2, 2),
             state -> new ResolvedState(SHELL_BLOCK, 0), adapter);
+        MaterialRequirements required = (MaterialRequirements) readField(job, "requiredItems");
+        required.add(escrowed);
         drive(job, 64);
 
         assertEquals("必须成功收口", Status.SUCCESS, recorder.status);
-        assertEquals("成功路径必须恰好扣一次材料", 1, adapter.consumeCalls);
-        assertSame("扣减必须带上作业自己聚合出的需求清单（不是另造一份空清单）",
-            readField(job, "requiredItems"), adapter.consumed);
+        assertEquals("填充只托管一次材料", 1, adapter.escrowCalls);
+        assertSame("托管必须带上作业自己聚合出的需求清单（不是另造一份空清单）",
+            required, adapter.escrowed);
+        assertTrue("收口必须把容器扣光", projection.getBuffer().isEmpty());
+        assertEquals("材料清单必须留下来（玩家重登后要看需要什么）",
+            1, projection.getManifest().size());
+        assertEquals("清单里的需求量必须与需求一致",
+            1L, projection.getManifest().needOf(MaterialIdentities.keyOf(escrowed)));
         job.closeLedger();
     }
 
     /**
-     * <b>失败路径一次都不能扣</b>：扣减点必须留在「终局化 + 校验都通过之后」。
+     * <b>失败路径不得消耗容器材料</b>：扣减点必须留在「终局化 + 校验都通过之后」，
+     * 而托管发生在写入之前——失败时材料留在容器里等玩家补齐后重填（玩家不能从容器取物）。
      *
      * <p>做法同 {@code failedWriteRunsTheRollbackChain...}：写入被世界丢掉 ⇒ 写后复查失败 ⇒ 回滚链。
-     * 把 {@code consume} 提前到 APPLY/FINALIZE（或让回滚路径也扣）后，本条会看到扣减次数 &gt; 0。</p>
+     * 把扣减提前到 APPLY/FINALIZE（或让回滚路径也扣）后，本条会看到容器被扣空。</p>
      */
     @Test
-    public void failedPlacementNeverDeductsMaterial() throws Exception {
+    public void failedPlacementKeepsTheEscrowedMaterialInTheContainer() throws Exception {
         File dir = Files.createTempDirectory("placement-job-test").toFile();
         ShellServer server = server("tester");
         ShellWorld world = world(0, dir);
@@ -223,13 +241,20 @@ public class PlacementJobTest {
         ShellPlayer player = player(server, world, "tester", 0);
         ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
         RecordingModeAdapter adapter = new RecordingModeAdapter();
+        Projection projection = forcedProjection();
+        RequiredItemStack escrowed = RequiredItemStack.of(
+            new Item().setUnlocalizedName("test:escrow"), 0, null);
 
-        BuildJob job = job(player, world, forcedProjection(), new FakeCursor(2, 2, 2),
+        BuildJob job = job(player, world, projection, new FakeCursor(2, 2, 2),
             state -> new ResolvedState(SHELL_BLOCK, 0), adapter);
+        MaterialRequirements required = (MaterialRequirements) readField(job, "requiredItems");
+        required.add(escrowed);
         drive(job, 64);
 
         assertEquals("失败必须如实成码", Status.PLACEMENT_FAILED, recorder.status);
-        assertEquals("失败路径不得扣材料", 0, adapter.consumeCalls);
+        assertEquals("托管发生在写入之前，因此失败路径上它已经发生过一次", 1, adapter.escrowCalls);
+        assertEquals("失败路径不得消耗容器材料",
+            1L, projection.getBuffer().amountOf(MaterialIdentities.keyOf(escrowed)));
         job.closeLedger();
     }
 
@@ -844,7 +869,23 @@ public class PlacementJobTest {
         return job(player, world, projection, fakeCursor, resolver, PlacementModeAdapterFactory.forPlayer(player));
     }
 
-    /** 同上，但注入指定的模式适配器（材料扣减口径要按适配器断言）。 */
+    /**
+     * 材料托管端口替身：与生产实现（{@code ServerProjectionRegistry.fill} 里的匿名端口）同形——
+     * 先记清单，再让模式适配器把差额搬进容器。落盘不在这里做（纯 JVM 没有可用的世界存档语义）。
+     */
+    private static MaterialEscrow escrowPort(
+        final ShellPlayer player, final PlacementModeAdapter modeAdapter) {
+        return new MaterialEscrow() {
+
+            @Override
+            public InventoryVerdict escrow(Projection projection, MaterialRequirements required) {
+                MaterialIdentities.recordManifest(projection.getManifest(), required);
+                return modeAdapter.escrowMaterials(player, required, projection.getBuffer());
+            }
+        };
+    }
+
+    /** 同上，但注入指定的模式适配器（材料托管口径要按适配器断言）。 */
     private BuildJob job(
         ShellPlayer player,
         ShellWorld world,
@@ -863,7 +904,7 @@ public class PlacementJobTest {
                 cursor.getDimensions().getSizeZ());
             return new BuildJob(player, projection, world, cursor, bounds, FAKE_IDENTITY, resolver,
                 new MinecraftTileEntityDataAdapter(), modeAdapter,
-                new PlacementItemCostResolver(), recorder);
+                new PlacementItemCostResolver(), escrowPort(player, modeAdapter), recorder);
         }
         Blueprint blueprint = club.heiqi.qz_architect.blueprint.placement.PlacementBlueprints
             .decode(projection.getQzbp(), club.heiqi.qz_architect.integration.ServerPlacementConfig.decodePolicy());
@@ -886,8 +927,9 @@ public class PlacementJobTest {
             FAKE_IDENTITY,
             resolver,
             new MinecraftTileEntityDataAdapter(),
-            PlacementModeAdapterFactory.forPlayer(player),
+            modeAdapter,
             new PlacementItemCostResolver(),
+            escrowPort(player, modeAdapter),
             recorder);
     }
 
@@ -924,17 +966,18 @@ public class PlacementJobTest {
     }
 
     /**
-     * 记录材料扣减的模式适配器替身。
+     * 记录材料托管的模式适配器替身。
      *
-     * <p>生产实现按 GameType 分创造 / 生存 / 冒险（{@code PlacementModeAdapterFactory}）；本替身只做两件事：
-     * 报告「预检充足」并记下 {@code consume} 被调用的次数与需求清单——纯 JVM 里没有物品注册表，
-     * 真实扣减动作（{@code PlacementInventoryLogic}）无法在这里跑，那部分由
+     * <p>生产实现按 GameType 分创造 / 生存 / 冒险（{@code PlacementModeAdapterFactory}）；本替身做两件事：
+     * 报告「托管充足」、记下 {@code escrowMaterials} 被调用的次数与需求清单，并<b>真的把材料记进容器</b>
+     * ——收口是从容器扣的，容器空空如也时这条链会在提交点抛「does not cover」，
+     * 那是替身造假而不是被测代码的问题。真实的物品栏搬运（{@code SurvivalModeAdapter.escrow}）由
      * {@code PlacementInventoryLogicTest} 覆盖。</p>
      */
     private static final class RecordingModeAdapter implements PlacementModeAdapter {
 
-        private int consumeCalls;
-        private MaterialRequirements consumed;
+        private int escrowCalls;
+        private MaterialRequirements escrowed;
 
         @Override
         public boolean canEditAt(EntityPlayerMP player, WorldServer world, int x, int y, int z) {
@@ -942,14 +985,14 @@ public class PlacementJobTest {
         }
 
         @Override
-        public InventoryVerdict preflightInventory(EntityPlayerMP player, MaterialRequirements required) {
+        public InventoryVerdict escrowMaterials(
+            EntityPlayerMP player, MaterialRequirements required, MaterialBuffer buffer) {
+            escrowCalls++;
+            escrowed = required;
+            for (MaterialRequirements.Entry entry : required.entries()) {
+                buffer.deposit(MaterialIdentities.keyOf(entry.getRequirement()), entry.getCount());
+            }
             return InventoryVerdict.sufficient();
-        }
-
-        @Override
-        public void consume(EntityPlayerMP player, MaterialRequirements required) {
-            consumeCalls++;
-            consumed = required;
         }
 
         @Override

@@ -2,6 +2,7 @@ package club.heiqi.qz_architect.network;
 
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
@@ -167,6 +168,29 @@ public class BlueprintPlacementProtocolTest {
         assertEquals(77L, decoded.getProjectionId());
         assertEquals(42L, decoded.getRequestId());
         assertEquals(ResultDetail.Kind.NONE, decoded.getDetail().getKind());
+        assertFalse("裸构造的回执是受理帧", decoded.isSettled());
+    }
+
+    /**
+     * <b>受理帧与终态帧必须可区分</b>：填充是唯一有两帧的操作（受理 / 终态）。
+     *
+     * <p>没有这个标志时两帧都是"操作 + SUCCESS"的回执，客户端无法区分"已经受理"和"已经建好"——
+     * 玩家会在按下按钮的瞬间看到完成提示，而真正的失败结论随后被当成重复帧丢掉。</p>
+     */
+    @Test
+    public void receiptDistinguishesAcceptanceFromTerminal() throws Exception {
+        assertFalse("填充的受理回执不是终态", receiptOf(
+            Receipt.operated(Operation.FILL, Status.SUCCESS, 9L)).isSettled());
+        assertTrue("填充的终态回执必须标记为终态", receiptOf(
+            Receipt.settled(Operation.FILL, Status.NOT_ENOUGH_ITEMS, 9L, ResultDetail.none())).isSettled());
+        assertTrue("创建只有一帧，它就是终态", receiptOf(
+            Receipt.created(Status.SUCCESS, 9L, 3L)).isSettled());
+        assertTrue("即时操作（取消）的答复就是终态", receiptOf(
+            Receipt.settled(Operation.CANCEL, Status.SUCCESS, 9L, ResultDetail.none())).isSettled());
+    }
+
+    private static Receipt receiptOf(Receipt receipt) throws IOException {
+        return BlueprintPlacementProtocol.decodeReceipt(BlueprintPlacementProtocol.encodeReceipt(receipt));
     }
 
     /** 位置级定位必须逐字回来：它是玩家唯一能自己去核对的信息。 */

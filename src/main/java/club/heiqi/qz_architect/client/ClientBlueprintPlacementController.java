@@ -893,7 +893,11 @@ public final class ClientBlueprintPlacementController {
         String key = PlacementStatusKeys.keyOf(receipt.getStatus());
         if (receipt.getStatus() == Status.SUCCESS) {
             lastFailureDetail = ResultDetail.none();
-            notifyFeedback(false, PlacementStatusKeys.operationKey(receipt.getOperation()));
+            // 受理帧与终态帧的成功不是同一件事：前者是"请求已接下"，后者是"这次填充建成了"。
+            // 混为一谈会让玩家在按下按钮的瞬间就看到"完成"，而真正的失败结论随后被当成重复帧丢掉。
+            notifyFeedback(false, receipt.isSettled()
+                ? PlacementStatusKeys.settledKey(receipt.getOperation())
+                : PlacementStatusKeys.operationKey(receipt.getOperation()));
         } else {
             lastFailureDetail = receipt.getDetail();
             notifyFeedback(true, key);

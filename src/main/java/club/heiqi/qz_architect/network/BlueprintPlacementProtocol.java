@@ -474,6 +474,17 @@ public final class BlueprintPlacementProtocol {
         private final long projectionId;
         private final long requestId;
         private final ResultDetail detail;
+        /**
+         * 这一帧是<b>受理答复</b>还是<b>终态答复</b>。
+         *
+         * <p>只有填充有两帧：受理帧说明"请求已被接下并开始执行"（此时材料还没搬、世界还没写），
+         * 终态帧说明"这次填充最终怎么了"（建成 / 材料不足 / 冲突 / 回滚失败）。没有这个标志时，
+         * 两帧都是 {@code SUCCESS} 的操作回执，客户端无法区分"已经受理"和"已经建好"——
+         * 玩家会在受理瞬间看到"完成"提示，而实际的失败结论被当成重复的成功帧丢掉。</p>
+         *
+         * <p>取消 / 移除 / 再编辑 / 移动是即时操作，只有一帧（终态），该标志恒为 true。</p>
+         */
+        private final boolean settled;
 
         /**
          * @param operation    被答复的操作（创建用 {@link Operation#CREATE}）
@@ -488,21 +499,42 @@ public final class BlueprintPlacementProtocol {
             long projectionId,
             long requestId,
             ResultDetail detail) {
+            this(operation, status, projectionId, requestId, detail, false);
+        }
+
+        private Receipt(
+            Operation operation,
+            Status status,
+            long projectionId,
+            long requestId,
+            ResultDetail detail,
+            boolean settled) {
             this.operation = Objects.requireNonNull(operation, "operation");
             this.status = Objects.requireNonNull(status, "status");
             this.projectionId = projectionId;
             this.requestId = requestId;
             this.detail = detail == null ? ResultDetail.none() : detail;
+            this.settled = settled;
         }
 
         /** 创建回执的便捷构造。 */
         public static Receipt created(Status status, long projectionId, long requestId) {
-            return new Receipt(Operation.CREATE, status, projectionId, requestId, ResultDetail.none());
+            return new Receipt(Operation.CREATE, status, projectionId, requestId, ResultDetail.none(), true);
         }
 
-        /** 操作回执的便捷构造。 */
+        /** 操作受理回执的便捷构造（即时操作请用 {@link #settled}）。 */
         public static Receipt operated(Operation operation, Status status, long projectionId) {
-            return new Receipt(operation, status, projectionId, 0L, ResultDetail.none());
+            return new Receipt(operation, status, projectionId, 0L, ResultDetail.none(), false);
+        }
+
+        /**
+         * 操作终态回执的便捷构造：这次填充最终是什么结果。
+         *
+         * @param detail 定位载荷；无定位时用 {@link ResultDetail#none()}
+         */
+        public static Receipt settled(
+            Operation operation, Status status, long projectionId, ResultDetail detail) {
+            return new Receipt(operation, status, projectionId, 0L, detail, true);
         }
 
         public Operation getOperation() {
@@ -523,6 +555,11 @@ public final class BlueprintPlacementProtocol {
 
         public ResultDetail getDetail() {
             return detail;
+        }
+
+        /** @return 是否终态答复（false = 受理答复，见 {@link #settled} 字段） */
+        public boolean isSettled() {
+            return settled;
         }
     }
 
@@ -888,6 +925,7 @@ public final class BlueprintPlacementProtocol {
         output.writeInt(receipt.getDetail().getX());
         output.writeInt(receipt.getDetail().getY());
         output.writeInt(receipt.getDetail().getZ());
+        output.writeByte(receipt.isSettled() ? 1 : 0);
         output.flush();
         return bytes.toByteArray();
     }
@@ -909,8 +947,10 @@ public final class BlueprintPlacementProtocol {
         int x = input.readInt();
         int y = input.readInt();
         int z = input.readInt();
+        boolean settled = readFlag(input, "receipt settled flag") == 1;
         requireEof(input);
-        return new Receipt(operation, status, projectionId, requestId, detailKindOf(detailKind, x, y, z));
+        return new Receipt(
+            operation, status, projectionId, requestId, detailKindOf(detailKind, x, y, z), settled);
     }
 
     /**

@@ -96,6 +96,38 @@ public class ProjectionModelTest {
         assertEquals(2, buffer.size());
     }
 
+    // ------------------------------------------------------------------ 材料清单
+
+    /**
+     * 清单是"需要多少"的快照：重复登记同一身份<b>只改数量、不累加</b>。
+     *
+     * <p>累加形态在"重新算一次需求"（再编辑 / 移动后重新填充）时会翻倍，而那是个静默错误：
+     * 玩家会看到需求量凭空变两倍。</p>
+     */
+    @Test
+    public void manifestRecordsNeedsAsASnapshot() {
+        MaterialManifest manifest = new MaterialManifest();
+        MaterialKey stone = new MaterialKey("minecraft:stone", 0, null);
+
+        manifest.record(stone, 10L);
+        manifest.record(stone, 10L);
+
+        assertEquals(10L, manifest.needOf(stone));
+        assertEquals(1, manifest.size());
+        assertEquals(10L, manifest.totalNeed());
+        assertEquals(0L, manifest.needOf(new MaterialKey("minecraft:dirt", 0, null)));
+    }
+
+    /** 非正需求量属于调用方的编程错误：静默接受会掩盖"需求算成 0 了"。 */
+    @Test
+    public void manifestRejectsNonPositiveNeeds() {
+        MaterialManifest manifest = new MaterialManifest();
+        MaterialKey stone = new MaterialKey("minecraft:stone", 0, null);
+        assertThrows(IllegalArgumentException.class, () -> manifest.record(stone, 0L));
+        assertThrows(IllegalArgumentException.class, () -> manifest.record(stone, -1L));
+        assertEquals(0L, manifest.needOf(stone));
+    }
+
     // ------------------------------------------------------------------ 存档
 
     /** 存档往返：所有字段逐字回来（这是"重启后投影还在"的全部依据）。 */
@@ -107,6 +139,8 @@ public class ProjectionModelTest {
         projection.setLastBatchId(99L);
         projection.getBuffer().deposit(new MaterialKey("minecraft:stone", 0, null), 64L);
         projection.getBuffer().deposit(new MaterialKey("minecraft:chest", 3, "{Items:[]}"), 2L);
+        projection.getManifest().record(new MaterialKey("minecraft:stone", 0, null), 128L);
+        projection.getManifest().record(new MaterialKey("minecraft:chest", 3, "{Items:[]}"), 4L);
 
         Projection decoded = ProjectionCodec.decode(ProjectionCodec.encode(projection));
 
@@ -129,6 +163,72 @@ public class ProjectionModelTest {
         assertArrayEquals(QZBP, decoded.getQzbp());
         assertEquals(64L, decoded.getBuffer().amountOf(new MaterialKey("minecraft:stone", 0, null)));
         assertEquals(2L, decoded.getBuffer().amountOf(new MaterialKey("minecraft:chest", 3, "{Items:[]}")));
+        assertEquals("材料清单必须逐条往返（玩家重登后要看需要什么）",
+            128L, decoded.getManifest().needOf(new MaterialKey("minecraft:stone", 0, null)));
+        assertEquals(4L, decoded.getManifest().needOf(new MaterialKey("minecraft:chest", 3, "{Items:[]}")));
+        assertEquals(2, decoded.getManifest().size());
+    }
+
+    /**
+     * <b>旧版本（没有材料清单那一段）的存档必须照旧读得回来</b>。
+     *
+     * <p>投影是玩家资产，存档格式只做加法：{@code VERSION 1} 在容器表之后追加了清单表，
+     * {@code VERSION 0} 的文件里没有这一段。这里按 v0 的字节布局合成一份最小存档——布局就是契约本身，
+     * 因此这条用例与实现的字段顺序耦合是<b>故意的</b>（顺序变了它就必须一起改，而那正是要拦住的改动）。</p>
+     */
+    @Test
+    public void codecReadsVersionZeroFilesWithoutManifest() throws Exception {
+        Projection decoded = ProjectionCodec.decode(versionZeroFile());
+
+        assertEquals(5L, decoded.getId());
+        assertEquals("owner", decoded.getOwnerId());
+        assertEquals(0, decoded.getOriginY());
+        assertEquals("容器内容必须照旧读回",
+            7L, decoded.getBuffer().amountOf(new MaterialKey("minecraft:stone", 0, null)));
+        assertTrue("v0 里没有清单：读出来必须是空的（第一次填充会重新算出来并写回）",
+            decoded.getManifest().isEmpty());
+    }
+
+    /** 按 {@code VERSION 0} 的布局合成一份最小存档（字段顺序与 {@link ProjectionCodec} 的 v0 分支一一对应）。 */
+    private static byte[] versionZeroFile() throws Exception {
+        java.io.ByteArrayOutputStream bytes = new java.io.ByteArrayOutputStream(128);
+        java.io.DataOutputStream output = new java.io.DataOutputStream(bytes);
+        output.writeInt(0x515A504A);
+        output.writeByte(0);
+        output.writeLong(5L);
+        writeVersionZeroText(output, "owner");
+        writeVersionZeroText(output, "Owner");
+        output.writeInt(0);
+        output.writeInt(7);
+        output.writeInt(0);
+        output.writeInt(-3);
+        output.write(OrthogonalTransform.identity().toByteArray());
+        output.writeByte(0);
+        output.writeByte(0);
+        output.writeInt(0);
+        output.writeInt(0);
+        output.writeByte(PlacementMode.STRICT.getCode());
+        output.writeByte(0);
+        output.writeByte(0);
+        output.writeLong(0L);
+        output.writeLong(0L);
+        output.writeLong(0L);
+        output.writeLong(11L);
+        output.writeInt(1);
+        writeVersionZeroText(output, "minecraft:stone");
+        output.writeInt(0);
+        output.writeByte(0);
+        output.writeLong(7L);
+        output.writeInt(QZBP.length);
+        output.write(QZBP);
+        output.flush();
+        return bytes.toByteArray();
+    }
+
+    private static void writeVersionZeroText(java.io.DataOutputStream output, String text) throws Exception {
+        byte[] raw = text.getBytes("UTF-8");
+        output.writeShort(raw.length);
+        output.write(raw);
     }
 
 

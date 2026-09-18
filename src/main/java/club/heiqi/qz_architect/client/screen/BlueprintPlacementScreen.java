@@ -948,6 +948,7 @@ public final class BlueprintPlacementScreen extends McScreenBridge {
                     Long.valueOf(readout.getTotal())));
                 if (readout.getId() == currentProjectionId) {
                     builder.append(I18n.format("qz_architect.placement.projection.current"));
+                    builder.append(describeMaterials(readout));
                 }
                 shown++;
                 if (shown >= DETAIL_LINES_SHOWN) {
@@ -959,6 +960,34 @@ public final class BlueprintPlacementScreen extends McScreenBridge {
                 builder.append(I18n.format("qz_architect.placement.detail.more", Integer.valueOf(hidden)));
             }
             return builder.toString();
+        }
+
+        /**
+         * 当前操作目标的材料读数：只报"已备齐 / 还缺几种 / 未统计"，<b>不报汇总数字</b>。
+         *
+         * <p>把不同物品的数量相加得出"材料 128/512"是个没有意义的数（石头与钻石不能相加），
+         * 而逐条列出在这行读数里放不下。玩家真正要判断的只有一件事：现在按填充能不能建成。</p>
+         */
+        private static String describeMaterials(ProjectionReadout readout) {
+            List<ProjectionReadout.MaterialLine> materials = readout.getMaterials();
+            if (materials.isEmpty()) {
+                return I18n.format("qz_architect.placement.projection.materials_unknown");
+            }
+            int missing = 0;
+            for (ProjectionReadout.MaterialLine line : materials) {
+                if (line.getHave() < line.getNeed()) {
+                    missing++;
+                }
+            }
+            StringBuilder text = new StringBuilder();
+            text.append(missing == 0
+                ? I18n.format("qz_architect.placement.projection.materials_ready")
+                : I18n.format(
+                    "qz_architect.placement.projection.materials_short", Integer.valueOf(missing)));
+            if (readout.isTruncated()) {
+                text.append(I18n.format("qz_architect.placement.projection.materials_truncated"));
+            }
+            return text.toString();
         }
 
         private static String describeProgress(Progress progress) {

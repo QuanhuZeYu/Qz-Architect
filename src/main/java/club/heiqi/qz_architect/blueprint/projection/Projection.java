@@ -37,6 +37,8 @@ public final class Projection {
     private final PlacementMode mode;
     private final boolean force;
     private final MaterialBuffer buffer = new MaterialBuffer();
+    /** 材料清单（需要多少）：填充算出需求时一次写定，见 {@link MaterialManifest}。 */
+    private final MaterialManifest manifest = new MaterialManifest();
     private final long createdAtMillis;
     private ProjectionState state = ProjectionState.MARKED;
     private long done;
@@ -155,6 +157,10 @@ public final class Projection {
 
     public MaterialBuffer getBuffer() {
         return buffer;
+    }
+
+    public MaterialManifest getManifest() {
+        return manifest;
     }
 
     public long getDone() {

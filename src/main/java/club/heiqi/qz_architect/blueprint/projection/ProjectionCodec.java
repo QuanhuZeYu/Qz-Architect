@@ -32,7 +32,14 @@ public final class ProjectionCodec {
 
     private static final int MAGIC = 0x515A504A; // QZPJ
     /** 存档格式版本。<b>与协议版本无关</b>：未发布期间协议可以整族推翻，存档格式只做加法。 */
-    private static final int VERSION = 0;
+    private static final int VERSION = 1;
+    /**
+     * 只带容器、不带材料清单的旧版本。
+     *
+     * <p>投影是玩家资产，格式只做加法：{@code VERSION 1} 追加了材料清单表，旧文件（0）照旧能读——
+     * 读出来的投影清单为空，第一次填充会重新算出来并写回。不兼容旧文件等于让玩家在升级后丢掉投影。</p>
+     */
+    private static final int VERSION_WITHOUT_MANIFEST = 0;
     private static final Charset UTF_8 = Charset.forName("UTF-8");
     /** 单段文本（注册名 / UUID / 显示名 / NBT 指纹）的 UTF-8 字节上限。 */
     private static final int MAX_TEXT_BYTES = 4096;
@@ -80,26 +87,18 @@ public final class ProjectionCodec {
         output.writeLong(projection.getLastBatchId());
         output.writeLong(projection.getCreatedAtMillis());
         List<MaterialBuffer.Entry> entries = projection.getBuffer().entries();
-        output.writeInt(entries.size());
+        writeMaterialCount(output, entries.size(), "container");
         for (MaterialBuffer.Entry entry : entries) {
-            MaterialKey key = entry.getKey();
-            writeText(output, key.getName());
-            output.writeInt(key.getDamage());
-            String fingerprint = key.getNbtFingerprint();
-            if (fingerprint == null) {
-                // 只写标志位：多写一个占位 short 会让解码侧少跳 2 字节，后续字段全部错位
-                // （往返用例实测：容器数量被读成 0，触发"数量必须为正"）
-                output.writeByte(0);
-            } else {
-                byte[] raw = fingerprint.getBytes(UTF_8);
-                if (raw.length > MAX_TEXT_BYTES) {
-                    throw new IOException("Projection material NBT fingerprint is too long: " + raw.length);
-                }
-                output.writeByte(1);
-                output.writeShort(raw.length);
-                output.write(raw);
-            }
+            writeKey(output, entry.getKey());
             output.writeLong(entry.getAmount());
+        }
+        // 材料清单（需要多少）与容器一起落盘：它只取决于蓝图与投影参数，是投影的静态属性。
+        // 不落盘的话，玩家重登后视图里的需求量会全部回到 0，而容器存量还在（见 MaterialManifest）。
+        List<MaterialManifest.Entry> needs = projection.getManifest().entries();
+        writeMaterialCount(output, needs.size(), "manifest");
+        for (MaterialManifest.Entry need : needs) {
+            writeKey(output, need.getKey());
+            output.writeLong(need.getNeed());
         }
         output.writeInt(qzbp.length);
         output.write(qzbp);
@@ -118,7 +117,7 @@ public final class ProjectionCodec {
             throw new IOException("Projection file magic does not match");
         }
         int version = input.readUnsignedByte();
-        if (version != VERSION) {
+        if (version != VERSION && version != VERSION_WITHOUT_MANIFEST) {
             throw new IOException("Unsupported projection file version: " + version);
         }
         long id = input.readLong();
@@ -151,22 +150,28 @@ public final class ProjectionCodec {
         long total = input.readLong();
         long lastBatchId = input.readLong();
         long createdAt = input.readLong();
-        int bufferCount = input.readInt();
-        if (bufferCount < 0 || bufferCount > MAX_BUFFER_ENTRIES) {
-            throw new IOException("Projection material entry count is out of range: " + bufferCount);
-        }
+        int bufferCount = readMaterialCount(input, "container");
         List<MaterialBuffer.Entry> entries = new ArrayList<MaterialBuffer.Entry>(bufferCount);
         for (int index = 0; index < bufferCount; index++) {
-            String materialName = readText(input);
-            int materialDamage = input.readInt();
-            boolean hasFingerprint = input.readUnsignedByte() == 1;
-            String fingerprint = hasFingerprint ? readShortText(input) : null;
-            MaterialKey key = new MaterialKey(materialName, materialDamage, fingerprint);
+            MaterialKey key = readKey(input);
             long amount = input.readLong();
             if (amount <= 0L) {
                 throw new IOException("Projection material amount must be positive: " + amount);
             }
             entries.add(new MaterialBuffer.Entry(key, amount));
+        }
+        List<MaterialManifest.Entry> needs = new ArrayList<MaterialManifest.Entry>(0);
+        if (version != VERSION_WITHOUT_MANIFEST) {
+            int manifestCount = readMaterialCount(input, "manifest");
+            needs = new ArrayList<MaterialManifest.Entry>(manifestCount);
+            for (int index = 0; index < manifestCount; index++) {
+                MaterialKey key = readKey(input);
+                long need = input.readLong();
+                if (need <= 0L) {
+                    throw new IOException("Projection material need must be positive: " + need);
+                }
+                needs.add(new MaterialManifest.Entry(key, need));
+            }
         }
         int qzbpLength = input.readInt();
         if (qzbpLength <= 0 || qzbpLength != input.available()) {
@@ -183,6 +188,10 @@ public final class ProjectionCodec {
         MaterialBuffer buffer = projection.getBuffer();
         for (MaterialBuffer.Entry entry : entries) {
             buffer.deposit(entry.getKey(), entry.getAmount());
+        }
+        MaterialManifest manifest = projection.getManifest();
+        for (MaterialManifest.Entry need : needs) {
+            manifest.record(need.getKey(), need.getNeed());
         }
         return projection;
     }
@@ -240,6 +249,52 @@ public final class ProjectionCodec {
         } catch (IllegalArgumentException failure) {
             throw new IOException("Unknown projection placement mode: " + code, failure);
         }
+    }
+
+    /** 写一张材料表的条目数（带上限校验）。 */
+    private static void writeMaterialCount(DataOutputStream output, int count, String what) throws IOException {
+        if (count > MAX_BUFFER_ENTRIES) {
+            throw new IOException("Projection " + what + " entry count is too large: " + count);
+        }
+        output.writeInt(count);
+    }
+
+    /** 读一张材料表的条目数（带上限校验）。 */
+    private static int readMaterialCount(DataInputStream input, String what) throws IOException {
+        int count = input.readInt();
+        if (count < 0 || count > MAX_BUFFER_ENTRIES) {
+            throw new IOException("Projection " + what + " entry count is out of range: " + count);
+        }
+        return count;
+    }
+
+    /** 写一条物品身份（注册名 + 损害值 + 可选 NBT 指纹）。 */
+    private static void writeKey(DataOutputStream output, MaterialKey key) throws IOException {
+        writeText(output, key.getName());
+        output.writeInt(key.getDamage());
+        String fingerprint = key.getNbtFingerprint();
+        if (fingerprint == null) {
+            // 只写标志位：多写一个占位 short 会让解码侧少跳 2 字节，后续字段全部错位
+            // （往返用例实测：容器数量被读成 0，触发"数量必须为正"）
+            output.writeByte(0);
+            return;
+        }
+        byte[] raw = fingerprint.getBytes(UTF_8);
+        if (raw.length > MAX_TEXT_BYTES) {
+            throw new IOException("Projection material NBT fingerprint is too long: " + raw.length);
+        }
+        output.writeByte(1);
+        output.writeShort(raw.length);
+        output.write(raw);
+    }
+
+    /** 读一条物品身份。 */
+    private static MaterialKey readKey(DataInputStream input) throws IOException {
+        String name = readText(input);
+        int damage = input.readInt();
+        boolean hasFingerprint = input.readUnsignedByte() == 1;
+        String fingerprint = hasFingerprint ? readShortText(input) : null;
+        return new MaterialKey(name, damage, fingerprint);
     }
 
     private static void writeText(DataOutputStream output, String text) throws IOException {

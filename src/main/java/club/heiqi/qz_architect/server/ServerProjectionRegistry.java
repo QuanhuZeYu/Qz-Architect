@@ -27,6 +27,7 @@ import club.heiqi.qz_architect.integration.minecraft.DecodeLimits;
 import club.heiqi.qz_architect.integration.minecraft.BlockIdentityResolver;
 import club.heiqi.qz_architect.integration.minecraft.LegacyBlockStateAdapter;
 import club.heiqi.qz_architect.integration.minecraft.MinecraftBlockIdentity;
+import club.heiqi.qz_architect.integration.minecraft.MaterialIdentities;
 import club.heiqi.qz_architect.integration.minecraft.MaterialRequirements;
 import club.heiqi.qz_architect.integration.minecraft.LegacyBlockStateAdapter.ResolvedState;
 import club.heiqi.qz_architect.integration.minecraft.MinecraftTileEntityDataAdapter;
@@ -42,6 +43,9 @@ import club.heiqi.qz_architect.blueprint.placement.PlacementSlot;
 import club.heiqi.qz_architect.network.BlueprintPlacementNetwork;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol;
 import club.heiqi.qz_architect.blueprint.placement.LayerSpan;
+import club.heiqi.qz_architect.blueprint.projection.MaterialBuffer;
+import club.heiqi.qz_architect.blueprint.projection.MaterialKey;
+import club.heiqi.qz_architect.blueprint.projection.MaterialManifest;
 import club.heiqi.qz_architect.blueprint.projection.Projection;
 import club.heiqi.qz_architect.blueprint.projection.ProjectionState;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.CreateRequest;
@@ -353,7 +357,8 @@ public final class ServerProjectionRegistry {
     public void operate(EntityPlayerMP player, OperationRequest request, ReceiptSink sink) {
         Projection projection = projections.get(Long.valueOf(request.getProjectionId()));
         if (projection == null) {
-            receiptQuietly(sink, Receipt.operated(request.getOperation(), Status.PROJECTION_NOT_FOUND, request.getProjectionId()));
+            receiptQuietly(sink, operationReceipt(
+                request.getOperation(), Status.PROJECTION_NOT_FOUND, request.getProjectionId()));
             return;
         }
         switch (request.getOperation()) {
@@ -368,7 +373,8 @@ public final class ServerProjectionRegistry {
             case MOVE:
                 // 批 B（移除投影 + 掉落）与批 A2（再编辑 / 移动）落地前，这里如实回"未实现"。
                 // 静默成功会让客户端以为操作生效，而世界与投影都没有变化。
-                receiptQuietly(sink, Receipt.operated(request.getOperation(), Status.NOT_IMPLEMENTED, projection.getId()));
+                receiptQuietly(sink, operationReceipt(
+                    request.getOperation(), Status.NOT_IMPLEMENTED, projection.getId()));
                 return;
             default:
                 throw new AssertionError(request.getOperation());
@@ -422,6 +428,10 @@ public final class ServerProjectionRegistry {
                 receiptQuietly(sink, Receipt.operated(Operation.FILL, Status.CHUNK_UNLOADED, projectionId));
                 return;
             }
+            // 适配器取一次并显式传给两处（托管端口与执行器）：同一份作业必须用同一个模式口径，
+            // 靠"工厂返回单例"来保证只是巧合。
+            final PlacementModeAdapter modeAdapter = PlacementModeAdapterFactory.forPlayer(player);
+            final long batchId = request.getBatchId();
             BuildJob job = new BuildJob(
                 player,
                 projection,
@@ -431,13 +441,29 @@ public final class ServerProjectionRegistry {
                 MinecraftBlockIdentity.INSTANCE,
                 stateAdapter,
                 tileEntityAdapter,
-                PlacementModeAdapterFactory.forPlayer(player),
+                modeAdapter,
                 new PlacementItemCostResolver(),
+                new MaterialEscrow() {
+
+                    @Override
+                    public InventoryVerdict escrow(Projection target, MaterialRequirements required) {
+                        // 清单先记：它表达"这份投影需要什么"，与这次是否搬得动无关——
+                        // 缺料时玩家正是靠它在面板上看到还差多少
+                        MaterialIdentities.recordManifest(target.getManifest(), required);
+                        InventoryVerdict verdict =
+                            modeAdapter.escrowMaterials(player, required, target.getBuffer());
+                        if (!verdict.isSufficient()) {
+                            return verdict;
+                        }
+                        persist(target, "escrowing the materials of fill " + batchId);
+                        return verdict;
+                    }
+                },
                 new BuildSettled() {
 
                     @Override
                     public void settled(Status status, long changedBlocks, ResultDetail detail) {
-                        onBuildSettled(projectionId, status, changedBlocks, detail);
+                        onBuildSettled(player, projectionId, status, changedBlocks, detail);
                     }
                 });
             // 回滚依据（溢出账本）建不出来 = 这次建造没有安全网，**必须拒绝**。
@@ -487,14 +513,15 @@ public final class ServerProjectionRegistry {
         if (!projection.getOwnerId().equals(ownerIdOf(player))) {
             QzArchitect.LOG.warn("Rejected a projection cancel for " + projection.getId() + " from "
                 + player.getCommandSenderName() + " (not the owner)");
-            receiptQuietly(sink, Receipt.operated(Operation.CANCEL, Status.OWNER_ONLY, projection.getId()));
+            receiptQuietly(sink, operationReceipt(Operation.CANCEL, Status.OWNER_ONLY, projection.getId()));
             return;
         }
         // **先删档，再拔执行器**：反过来的话，删档失败时执行器已经拔掉、投影却还在表里且仍是 BUILDING
         // ——又一种僵尸（既没人推进、也过不了填充的状态闸门），玩家得多点一次取消才能脱身。
         // 先删档则失败路径前后一致：投影、执行器、磁盘三者都原样保留。
         if (!ProjectionStore.delete(worldDirectory, projection.getId())) {
-            receiptQuietly(sink, Receipt.operated(Operation.CANCEL, Status.SERVER_STORAGE_UNAVAILABLE, projection.getId()));
+            receiptQuietly(sink, operationReceipt(
+                Operation.CANCEL, Status.SERVER_STORAGE_UNAVAILABLE, projection.getId()));
             return;
         }
         BuildJob job = jobs.remove(Long.valueOf(projection.getId()));
@@ -502,9 +529,33 @@ public final class ServerProjectionRegistry {
             job.abortForProjectionCancel();
             job.closeLedger();
         }
+        // 容器里的材料必须**归还归属者**：投影一消失，它既没有归属、也再取不出来（不变量 P5），
+        // 留在一份即将被删除的存档里等于静默销毁玩家资产。退回背包、放不下就掉在脚下。
+        // 退还在删档**之后**：取消已经在磁盘上成立，退还失败不能让玩家困在"删不掉也取消不了"里
+        //（第 53 路审查 I4 修掉的正是这一类半死态），失败只记 ERROR。
+        long refunded = refundQuietly(player, projection);
+        if (refunded > 0L) {
+            QzArchitect.LOG.info("Returned " + refunded + " item(s) from blueprint projection "
+                + projection.getId() + " to " + player.getCommandSenderName());
+        }
         projections.remove(Long.valueOf(projection.getId()));
-        receiptQuietly(sink, Receipt.operated(Operation.CANCEL, Status.SUCCESS, projection.getId()));
+        receiptQuietly(sink, operationReceipt(Operation.CANCEL, Status.SUCCESS, projection.getId()));
         broadcastView();
+    }
+
+    /**
+     * 退还容器材料，<b>失败只记 ERROR、不改变取消结论</b>（理由见调用点）。
+     *
+     * @return 实际退还的物品数；失败时为 0
+     */
+    private static long refundQuietly(EntityPlayerMP player, Projection projection) {
+        try {
+            return MaterialIdentities.refund(player, projection.getBuffer());
+        } catch (RuntimeException | LinkageError failure) {
+            QzArchitect.LOG.error("Could not return the materials of blueprint projection "
+                + projection.getId() + " to " + player.getCommandSenderName(), failure);
+            return 0L;
+        }
     }
 
     /**
@@ -513,7 +564,8 @@ public final class ServerProjectionRegistry {
      * <p>失败与中止都把状态退回 {@link ProjectionState#MARKED}——投影本身没被销毁（不变量 P1），
      * 玩家可以再填充一次重试，而不是被迫重新标记。</p>
      */
-    private void onBuildSettled(long projectionId, Status status, long changedBlocks, ResultDetail detail) {
+    private void onBuildSettled(
+        EntityPlayerMP player, long projectionId, Status status, long changedBlocks, ResultDetail detail) {
         BuildJob job = jobs.remove(Long.valueOf(projectionId));
         if (job != null) {
             job.closeLedger();
@@ -531,6 +583,28 @@ public final class ServerProjectionRegistry {
         projection.setState(status == Status.SUCCESS ? ProjectionState.COMPLETE : ProjectionState.MARKED);
         persist(projection, "settling a build as " + status);
         broadcastView();
+        notifyBuildSettled(player, projectionId, status, detail);
+    }
+
+    /**
+     * 把一次建造的终态回执发给发起填充的玩家。
+     *
+     * <p><b>为什么视图广播不够</b>：视图是观测域，它只表达"这份投影回到了待填充"；而终态回执带<b>原因</b>
+     * （材料不足 / 冲突 / 回滚失败）。受理回执在 {@code fill} 里已经发过一帧——那是"已受理"，
+     * 不是"建好了"，没有这第二帧玩家就只能看到一个退回待填充的投影和一条服务端日志。</p>
+     *
+     * <p>发送失败不回退业务结论（受理已经成立、世界已经改完），但必须留 ERROR：
+     * 否则玩家只能等客户端本地超时，服务端零痕迹（与 {@code receiptQuietly} 同一条口径）。</p>
+     */
+    private static void notifyBuildSettled(
+        EntityPlayerMP player, long projectionId, Status status, ResultDetail detail) {
+        try {
+            BlueprintPlacementNetwork.sendReceipt(
+                player, Receipt.settled(Operation.FILL, status, projectionId, detail));
+        } catch (RuntimeException | LinkageError failure) {
+            QzArchitect.LOG.error("Could not deliver the terminal receipt for the build of projection "
+                + projectionId + " (" + status + ")", failure);
+        }
     }
 
     /** 广播当前投影视图（观测域；通道未就绪时静默丢弃，见 {@link BlueprintPlacementNetwork#broadcastView}）。 */
@@ -542,22 +616,61 @@ public final class ServerProjectionRegistry {
     View buildView() {
         List<ProjectionReadout> readouts = new ArrayList<ProjectionReadout>(projections.size());
         for (Projection projection : projections.values()) {
-            readouts.add(new ProjectionReadout(
-                projection.getId(),
-                projection.getOwnerName(),
-                projection.getState(),
-                projection.getDimension(),
-                projection.getOriginX(),
-                projection.getOriginY(),
-                projection.getOriginZ(),
-                projection.getDone(),
-                projection.getTotal(),
-                false,
-                // 材料读数（需求 / 容器存量）随虚拟容器在批 A2 落地；在此之前材料流仍按
-                // "预检玩家背包"的旧语义走，容器里没有可报的数——发空表比发假数诚实
-                Collections.<ProjectionReadout.MaterialLine>emptyList()));
+            readouts.add(readoutOf(projection));
         }
         return new View(readouts);
+    }
+
+    /**
+     * 一份投影的读数：状态、进度与<b>材料读数</b>（需求 / 容器存量逐身份配对）。
+     *
+     * <p><b>材料行按身份取并集</b>：清单里有而容器空的条目表示"还缺"；容器里有而清单没有再列出的条目
+     * （需求变更后留下的存量）也必须让玩家看到——只列清单会让这部分材料在界面上凭空消失，
+     * 而它恰恰是玩家取消投影时能拿回来的东西。</p>
+     *
+     * <p>超过 {@link BlueprintPlacementProtocol#VIEW_MAX_MATERIAL_ENTRIES} 时截断并置 truncated：
+     * 条目数与物品种类同阶（不是格数），但跨端帧必须有一个上界。</p>
+     */
+    private static ProjectionReadout readoutOf(Projection projection) {
+        MaterialManifest manifest = projection.getManifest();
+        MaterialBuffer buffer = projection.getBuffer();
+        Map<MaterialKey, Long> needs = new LinkedHashMap<MaterialKey, Long>();
+        for (MaterialManifest.Entry entry : manifest.entries()) {
+            needs.put(entry.getKey(), Long.valueOf(entry.getNeed()));
+        }
+        for (MaterialBuffer.Entry entry : buffer.entries()) {
+            if (!needs.containsKey(entry.getKey())) {
+                needs.put(entry.getKey(), Long.valueOf(0L));
+            }
+        }
+        List<ProjectionReadout.MaterialLine> lines =
+            new ArrayList<ProjectionReadout.MaterialLine>(needs.size());
+        boolean truncated = false;
+        for (Map.Entry<MaterialKey, Long> entry : needs.entrySet()) {
+            if (lines.size() >= BlueprintPlacementProtocol.VIEW_MAX_MATERIAL_ENTRIES) {
+                truncated = true;
+                break;
+            }
+            MaterialKey key = entry.getKey();
+            lines.add(new ProjectionReadout.MaterialLine(
+                key.getName(),
+                key.getDamage(),
+                key.getNbtFingerprint() != null,
+                entry.getValue().longValue(),
+                buffer.amountOf(key)));
+        }
+        return new ProjectionReadout(
+            projection.getId(),
+            projection.getOwnerName(),
+            projection.getState(),
+            projection.getDimension(),
+            projection.getOriginX(),
+            projection.getOriginY(),
+            projection.getOriginZ(),
+            projection.getDone(),
+            projection.getTotal(),
+            truncated,
+            lines);
     }
 
     /**
@@ -568,6 +681,18 @@ public final class ServerProjectionRegistry {
      * 代价：假拒绝 + 服务端零日志 + 真实终态重复下发。这里吞掉异常但必须留 ERROR，
      * 否则玩家只能等客户端超时而服务端毫无痕迹。</p>
      */
+    /**
+     * 操作回执的<b>帧种类</b>：只有填充有受理帧。
+     *
+     * <p>填充是长事务（受理与终态之间隔着几十个 tick），玩家按下按钮的瞬间需要一个即时答复；
+     * 其余四个操作即时完成，它们的首帧就是终态帧。帧种类由操作码决定，调用点不必各自判断。</p>
+     */
+    private static Receipt operationReceipt(Operation operation, Status status, long projectionId) {
+        return operation == Operation.FILL
+            ? Receipt.operated(operation, status, projectionId)
+            : Receipt.settled(operation, status, projectionId, ResultDetail.none());
+    }
+
     private static void receiptQuietly(ReceiptSink sink, Receipt receipt) {
         try {
             sink.receipt(receipt);
@@ -873,6 +998,25 @@ public final class ServerProjectionRegistry {
         void settled(Status status, long changedBlocks, ResultDetail detail);
     }
 
+    /**
+     * 材料托管端口：需求要等 PREFLIGHT 扫完才全知，材料因此只能在那时搬进容器。
+     *
+     * <p>端口由受理点（{@code fill}）提供而不是执行器自己做，因为它同时要负责<b>写材料清单并落盘</b>：
+     * 容器内容一变就必须落盘，否则崩服会留下"已经从背包扣走、却不在存档里"的材料——
+     * 玩家背包少了一份，投影这边什么都没有。</p>
+     */
+    interface MaterialEscrow {
+
+        /**
+         * 把「需求 − 容器已有」的差额托管进容器。
+         *
+         * @param projection 目标投影（容器与清单都在它身上）
+         * @param required   需求（按身份聚合）
+         * @return 充足，或短缺描述
+         */
+        InventoryVerdict escrow(Projection projection, MaterialRequirements required);
+    }
+
     // 可见性为包内：同包用例（而非 private）：同包用例要驱动真实的建造阶段机（注入状态解析端口），
     // 才能在没有方块注册表的纯 JVM 里跑完整条流水线。生产代码只有 fill 一个构造点；
     static final class BuildJob {
@@ -952,6 +1096,8 @@ public final class ServerProjectionRegistry {
         private final MinecraftTileEntityDataAdapter tileEntityAdapter;
         private final PlacementModeAdapter modeAdapter;
         private final PlacementItemCostResolver itemCostResolver;
+        /** 材料托管端口（见 {@link MaterialEscrow}）。 */
+        private final MaterialEscrow escrow;
         /** 终态端口；生产侧接注册表（更新投影状态），用例侧接记录器（见 {@link BuildSettled}）。 */
         private final BuildSettled settled;
         /**
@@ -1022,6 +1168,7 @@ public final class ServerProjectionRegistry {
             MinecraftTileEntityDataAdapter tileEntityAdapter,
             PlacementModeAdapter modeAdapter,
             PlacementItemCostResolver itemCostResolver,
+            MaterialEscrow escrow,
             BuildSettled settled) throws IOException {
             this.player = player;
             this.projection = projection;
@@ -1033,6 +1180,7 @@ public final class ServerProjectionRegistry {
             this.tileEntityAdapter = tileEntityAdapter;
             this.modeAdapter = modeAdapter;
             this.itemCostResolver = itemCostResolver;
+            this.escrow = escrow;
             this.settled = settled;
             // 回滚依据的溢出件在作业建立时就创建：拿不到世界目录或建不出临时件时**不该开始作业**
             // （回滚依据缺失 = 失败事务无法还原），这一失败挡在受理点，由 fill 的兜底映射成状态码
@@ -1287,12 +1435,15 @@ public final class ServerProjectionRegistry {
                     fail(Status.NOTHING_PLACEABLE, null);
                     return;
                 }
-                InventoryVerdict inventoryVerdict = modeAdapter.preflightInventory(player, requiredItems);
-                if (!inventoryVerdict.isSufficient()) {
+                // 需求到这里才全知：材料在这一刻被托管进投影容器（不变量 P5 的唯一入口）。
+                // 短缺时整份拒绝，且此时**还没有写世界**（writesStarted 仍为 false），因此不需要回滚链——
+                // 投影退回待填充，材料留在物品栏，玩家补足后可以原样重来。
+                InventoryVerdict escrowVerdict = escrow.escrow(projection, requiredItems);
+                if (!escrowVerdict.isSufficient()) {
                     QzArchitect.LOG.warn(
-                        "Blueprint placement {} rejected for missing items: {}",
+                        "Blueprint projection {} was not filled: {}",
                         Long.valueOf(projection.getId()),
-                        inventoryVerdict.getDescription());
+                        escrowVerdict.getDescription());
                     fail(Status.NOT_ENOUGH_ITEMS, null);
                     return;
                 }
@@ -1579,12 +1730,29 @@ public final class ServerProjectionRegistry {
                 return;
             }
             if (committed) {
-                // 此点之后不再存在失败路径：consume 抛出的异常在内部被还原，
-                // 并传播到 fail(PLACEMENT_FAILED) -> 回滚链。
-                modeAdapter.consume(player, requiredItems);
+                // 此点之后不再存在失败路径：扣减失败会传播到 fail(PLACEMENT_FAILED) -> 回滚链。
+                withdrawMaterials();
                 complete(Status.SUCCESS);
             } else {
                 complete(rollbackFailed ? Status.ROLLBACK_FAILED : failureStatus);
+            }
+        }
+
+        /**
+         * 收口扣减：把这份投影的需求从虚拟容器里扣掉（<b>提交路径上唯一的材料动作</b>）。
+         *
+         * <p>材料在 PREFLIGHT 就被托管进容器，这里不再回看物品栏——材料离开玩家只发生在填充那一次。
+         * 扣不动说明容器与需求对不上（例如同一份投影被并发改过），必须抛出去走失败链：
+         * 世界此时已经写好一部分，回滚会连它一起还原；静默吞掉会留下"建好了但账不平"的存档。</p>
+         */
+        private void withdrawMaterials() {
+            MaterialBuffer buffer = projection.getBuffer();
+            for (MaterialRequirements.Entry entry : requiredItems.entries()) {
+                MaterialKey key = MaterialIdentities.keyOf(entry.getRequirement());
+                if (!buffer.withdraw(key, entry.getCount())) {
+                    throw new IllegalStateException("Projection material buffer does not cover "
+                        + entry.getCount() + "x " + key + " at the commit point");
+                }
             }
         }
 

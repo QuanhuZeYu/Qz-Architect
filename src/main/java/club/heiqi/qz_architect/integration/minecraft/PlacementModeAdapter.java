@@ -3,21 +3,21 @@ package club.heiqi.qz_architect.integration.minecraft;
 import java.util.Objects;
 
 import club.heiqi.qz_architect.blueprint.model.TileEntityData;
+import club.heiqi.qz_architect.blueprint.projection.MaterialBuffer;
 import net.minecraft.block.Block;
 import net.minecraft.entity.player.EntityPlayerMP;
 import net.minecraft.world.WorldServer;
 
 /**
- * 蓝图放置事务的按 GameType 行为。
+ * 投影材料流的按 GameType 行为。
  *
  * <ul>
  * <li>{@link #canEditAt}：PREFLIGHT 期间逐位置调用（只有 ADVENTURE 执行原版
  * {@code canPlayerEdit} 规则）。</li>
- * <li>{@link #preflightInventory}：PREFLIGHT 结束时针对聚合后的需求清单调用一次；
- * 判定不充足时以 NOT_ENOUGH_ITEMS 使任务在产生任何世界写入之前失败。</li>
- * <li>{@link #consume}：在 NOTIFY 遍历完成之后、complete(SUCCESS) 之前调用；实现必须在
- * 扣减前重新校验完整需求，并在失败时还原已扣减的槽位（仅为防御性：PREFLIGHT 已保证
- * 充足，且 consume 点之后不存在失败路径）。</li>
+ * <li>{@link #escrowMaterials}：PREFLIGHT 结束时针对聚合后的需求清单调用一次，
+ * 把「需求 − 容器已有」的差额<b>托管进投影虚拟容器</b>（不变量 P5：材料只能经填充进入、经建造消耗）。
+ * 这是材料离开玩家的<b>唯一</b>入口；建造收口时从容器扣减，不再回看物品栏。短缺时整份拒绝、
+ * 不做部分搬运——半份材料留在容器里既过不了需求，也退不出（玩家不能从容器取物）。</li>
  * <li>{@link #restoreTileEntityData}：FINALIZE 期间逐位置调用，决定该方块是否把蓝图的
  * TileEntity NBT 恢复进世界。Creative 返回 true（完整克隆 NBT）；survival 和 adventure
  * 对<b>被容器门控扩展点判定为容器</b>的方块返回 false，使刚创建的 TileEntity 保持默认，
@@ -30,9 +30,18 @@ public interface PlacementModeAdapter {
 
     boolean canEditAt(EntityPlayerMP player, WorldServer world, int x, int y, int z);
 
-    InventoryVerdict preflightInventory(EntityPlayerMP player, MaterialRequirements required);
-
-    void consume(EntityPlayerMP player, MaterialRequirements required);
+    /**
+     * 把差额材料托管进投影容器。
+     *
+     * <p>实现必须<b>原子</b>：不足时物品栏与容器都保持调用前状态；中途失败必须还原已扣槽位与已记条目
+     * （调用方不为此回滚）。</p>
+     *
+     * @param player   发起填充的玩家
+     * @param required 需求（按身份聚合）
+     * @param buffer   投影虚拟容器（就地写入差额）
+     * @return 充足，或一段人类可读的短缺描述
+     */
+    InventoryVerdict escrowMaterials(EntityPlayerMP player, MaterialRequirements required, MaterialBuffer buffer);
 
     /**
      * FINALIZE 逐位置调用：该模式是否把 {@code tileEntityData} 的蓝图 TileEntity NBT
@@ -53,7 +62,7 @@ public interface PlacementModeAdapter {
 
     String modeName();
 
-    /** 物品栏预检的结果：充足，或一段人类可读的短缺描述。 */
+    /** 材料托管的结果：充足，或一段人类可读的短缺描述。 */
     final class InventoryVerdict {
 
         private static final InventoryVerdict SUFFICIENT = new InventoryVerdict(null);

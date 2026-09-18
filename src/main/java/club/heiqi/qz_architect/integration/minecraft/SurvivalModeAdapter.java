@@ -5,16 +5,18 @@ import java.util.List;
 import java.util.Objects;
 
 import club.heiqi.qz_architect.blueprint.model.TileEntityData;
+import club.heiqi.qz_architect.blueprint.projection.MaterialBuffer;
+import club.heiqi.qz_architect.blueprint.projection.MaterialKey;
 import net.minecraft.block.Block;
 import net.minecraft.entity.player.EntityPlayerMP;
-import net.minecraft.item.Item;
 import net.minecraft.item.ItemStack;
 import net.minecraft.world.WorldServer;
 
 /**
- * 生存模式物品栏语义：无限制编辑、真实的物品栏预检与消耗。
- * 计数/扣减逻辑保留在包私有的 {@link ConsumableInventory} 接缝上，
- * 从而无需 EntityPlayerMP 即可单元测试。
+ * 生存模式物品栏语义：材料以"从背包托管进投影容器"的方式离开玩家。
+ *
+ * <p>计数与搬运逻辑保留在包私有的 {@link ConsumableInventory} 接缝上，从而无需 EntityPlayerMP
+ * 即可单元测试。</p>
  */
 public final class SurvivalModeAdapter implements PlacementModeAdapter {
 
@@ -38,14 +40,13 @@ public final class SurvivalModeAdapter implements PlacementModeAdapter {
     }
 
     @Override
-    public InventoryVerdict preflightInventory(EntityPlayerMP player, MaterialRequirements required) {
-        return verifyInventory(wrap(player.inventory.mainInventory), required);
-    }
-
-    @Override
-    public void consume(EntityPlayerMP player, MaterialRequirements required) {
-        decrementInventory(wrap(player.inventory.mainInventory), required);
-        player.inventory.markDirty();
+    public InventoryVerdict escrowMaterials(
+        EntityPlayerMP player, MaterialRequirements required, MaterialBuffer buffer) {
+        InventoryVerdict verdict = escrow(wrap(player.inventory.mainInventory), required, buffer);
+        if (verdict.isSufficient()) {
+            player.inventory.markDirty();
+        }
+        return verdict;
     }
 
     @Override
@@ -62,25 +63,50 @@ public final class SurvivalModeAdapter implements PlacementModeAdapter {
     }
 
     /**
-     * 从物品栏扣减聚合后的需求。在触碰任何槽位之前重新校验完整需求；
-     * 中途失败时，已扣减的槽位先还原为调用前的快照，再传播失败。
+     * 把「需求 − 容器已有」的差额从物品栏搬进容器。
+     *
+     * <p><b>为什么按差额</b>：容器是跨会话的托管账。建造失败退回待填充时材料<b>留在容器里</b>
+     * （玩家不能从容器取物），玩家再次填充只需要补差额；按完整需求再搬一次会把同一份材料收两遍。</p>
+     *
+     * <p><b>为什么先校验后施加</b>：物品栏与容器必须一起原子移动。先扣后校验会在"中途发现不够"时
+     * 留下已经搬走的半份材料——它既过不了需求（投影仍待填充），也回不到玩家手里。
+     * 施加阶段若仍抛异常（槽位写入失败），已扣槽位按调用前快照还原、已记条目从容器撤回。</p>
+     *
+     * @param inventory 物品栏接缝
+     * @param required  聚合后的需求
+     * @param buffer    投影虚拟容器
+     * @return 充足，或短缺描述
      */
-    static void decrementInventory(ConsumableInventory inventory, MaterialRequirements required) {
+    static InventoryVerdict escrow(
+        ConsumableInventory inventory, MaterialRequirements required, MaterialBuffer buffer) {
+        List<Pending> pendings = new ArrayList<Pending>();
+        List<String> shortages = new ArrayList<String>();
         for (MaterialRequirements.Entry entry : required.entries()) {
-            if (countAvailable(inventory, entry.getRequirement()) < entry.getCount()) {
-                throw new IllegalStateException(
-                    "Placement item requirement is no longer satisfied: "
-                        + describe(entry.getRequirement(), entry.getCount()));
+            MaterialKey key = MaterialIdentities.keyOf(entry.getRequirement());
+            long missing = (long) entry.getCount() - buffer.amountOf(key);
+            if (missing <= 0L) {
+                // 容器里已经有（上一次建造失败留下的存量）：不重复搬运
+                continue;
             }
+            long available = countAvailable(inventory, entry.getRequirement());
+            if (available < missing) {
+                shortages.add(describe(entry.getRequirement(), (int) (missing - available)));
+                continue;
+            }
+            pendings.add(new Pending(entry.getRequirement(), key, (int) missing));
+        }
+        if (!shortages.isEmpty()) {
+            return InventoryVerdict.shortage(join(shortages));
         }
 
         List<Decrement> decrements = new ArrayList<Decrement>();
+        List<Deposit> deposits = new ArrayList<Deposit>();
         try {
-            for (MaterialRequirements.Entry entry : required.entries()) {
-                int remaining = entry.getCount();
+            for (Pending pending : pendings) {
+                int remaining = pending.count;
                 for (int index = 0; index < inventory.size() && remaining > 0; index++) {
                     ItemStack stack = inventory.slot(index);
-                    if (entry.getRequirement().matches(stack)) {
+                    if (pending.requirement.matches(stack)) {
                         int take = Math.min(remaining, stack.stackSize);
                         decrements.add(new Decrement(index, ItemStack.copyItemStack(stack)));
                         stack.stackSize -= take;
@@ -90,25 +116,22 @@ public final class SurvivalModeAdapter implements PlacementModeAdapter {
                         remaining -= take;
                     }
                 }
+                buffer.deposit(pending.key, pending.count);
+                deposits.add(new Deposit(pending.key, pending.count));
             }
         } catch (RuntimeException | LinkageError failure) {
             for (int index = decrements.size() - 1; index >= 0; index--) {
                 Decrement decrement = decrements.get(index);
                 inventory.setSlot(decrement.slot, decrement.original);
             }
+            for (int index = deposits.size() - 1; index >= 0; index--) {
+                Deposit deposit = deposits.get(index);
+                // 撤回自己刚记的条目：这里的失败必须发生在同一个栈帧内可逆
+                buffer.withdraw(deposit.key, deposit.amount);
+            }
             throw failure;
         }
-    }
-
-    /**
-     * 物品注册名（不是本地化名）：只用于展示，客户端不据此判定。
-     *
-     * @param requirement 需求条目
-     * @return 注册名；物品未注册时回落未本地化名
-     */
-    private static String registryName(RequiredItemStack requirement) {
-        Object name = Item.itemRegistry.getNameForObject(requirement.getItem());
-        return name == null ? requirement.getItem().getUnlocalizedName() : name.toString();
+        return InventoryVerdict.sufficient();
     }
 
     static ConsumableInventory wrap(final ItemStack[] mainInventory) {
@@ -132,29 +155,8 @@ public final class SurvivalModeAdapter implements PlacementModeAdapter {
         };
     }
 
-    static InventoryVerdict verifyInventory(ConsumableInventory inventory, MaterialRequirements required) {
-        List<String> shortages = new ArrayList<String>();
-        for (MaterialRequirements.Entry entry : required.entries()) {
-            int available = countAvailable(inventory, entry.getRequirement());
-            if (available < entry.getCount()) {
-                shortages.add(describe(entry.getRequirement(), entry.getCount() - available));
-            }
-        }
-        if (shortages.isEmpty()) {
-            return InventoryVerdict.sufficient();
-        }
-        StringBuilder description = new StringBuilder();
-        for (String shortage : shortages) {
-            if (description.length() > 0) {
-                description.append("; ");
-            }
-            description.append(shortage);
-        }
-        return InventoryVerdict.shortage(description.toString());
-    }
-
-    private static int countAvailable(ConsumableInventory inventory, RequiredItemStack requirement) {
-        int available = 0;
+    private static long countAvailable(ConsumableInventory inventory, RequiredItemStack requirement) {
+        long available = 0L;
         for (int index = 0; index < inventory.size(); index++) {
             ItemStack stack = inventory.slot(index);
             if (requirement.matches(stack)) {
@@ -162,6 +164,17 @@ public final class SurvivalModeAdapter implements PlacementModeAdapter {
             }
         }
         return available;
+    }
+
+    private static String join(List<String> shortages) {
+        StringBuilder description = new StringBuilder();
+        for (String shortage : shortages) {
+            if (description.length() > 0) {
+                description.append("; ");
+            }
+            description.append(shortage);
+        }
+        return description.toString();
     }
 
     private static String describe(RequiredItemStack requirement, int missing) {
@@ -172,6 +185,21 @@ public final class SurvivalModeAdapter implements PlacementModeAdapter {
         return missing + "x " + name + ":" + requirement.getDamage();
     }
 
+    /** 一条待搬运的需求：身份 + 差额。 */
+    private static final class Pending {
+
+        private final RequiredItemStack requirement;
+        private final MaterialKey key;
+        private final int count;
+
+        private Pending(RequiredItemStack requirement, MaterialKey key, int count) {
+            this.requirement = requirement;
+            this.key = key;
+            this.count = count;
+        }
+    }
+
+    /** 已扣减的槽位快照（还原用）。 */
     private static final class Decrement {
 
         private final int slot;
@@ -180,6 +208,18 @@ public final class SurvivalModeAdapter implements PlacementModeAdapter {
         private Decrement(int slot, ItemStack original) {
             this.slot = slot;
             this.original = original;
+        }
+    }
+
+    /** 已写入容器的条目（撤回用）。 */
+    private static final class Deposit {
+
+        private final MaterialKey key;
+        private final long amount;
+
+        private Deposit(MaterialKey key, long amount) {
+            this.key = key;
+            this.amount = amount;
         }
     }
 }
