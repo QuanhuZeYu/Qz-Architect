@@ -451,7 +451,7 @@ public final class ClientBlueprintPlacementController {
 
     /** 单轴有界步长移动；步长由界面给出，控制器不自行决定。 */
     public void movePlayerSpace(int right, int up, int forward, int step) {
-        if (session == null || minecraft.thePlayer == null) {
+        if (minecraft.thePlayer == null || !requireEditableSession()) {
             return;
         }
         try {
@@ -476,7 +476,7 @@ public final class ClientBlueprintPlacementController {
 
     /** 撤销最近一次变换；没有历史时面板按钮本就是禁用的，这里只做防御。 */
     public void undoTransform() {
-        if (session == null) {
+        if (!requireEditableSession()) {
             return;
         }
         boolean hadLayer = session.hasLayer();
@@ -492,28 +492,31 @@ public final class ClientBlueprintPlacementController {
     }
 
     public void adjustYaw(float deltaDegrees) {
-        if (session != null) {
-            session.adjustYaw(deltaDegrees);
-            refreshScreen("qz_architect.placement.status.ready");
+        if (!requireEditableSession()) {
+            return;
         }
+        session.adjustYaw(deltaDegrees);
+        refreshScreen("qz_architect.placement.status.ready");
     }
 
     public void adjustPitch(float deltaDegrees) {
-        if (session != null) {
-            session.adjustPitch(deltaDegrees);
-            refreshScreen("qz_architect.placement.status.ready");
+        if (!requireEditableSession()) {
+            return;
         }
+        session.adjustPitch(deltaDegrees);
+        refreshScreen("qz_architect.placement.status.ready");
     }
 
     public void setForce(boolean force) {
-        if (session != null) {
-            session.setForce(force);
-            refreshScreen("qz_architect.placement.status.ready");
+        if (!requireEditableSession()) {
+            return;
         }
+        session.setForce(force);
+        refreshScreen("qz_architect.placement.status.ready");
     }
 
     public void applyTransform(OrthogonalTransform operation) {
-        if (session == null) {
+        if (!requireEditableSession()) {
             return;
         }
         boolean hadLayer = session.hasLayer();
@@ -528,7 +531,7 @@ public final class ClientBlueprintPlacementController {
     }
 
     public void resetTransform() {
-        if (session == null) {
+        if (!requireEditableSession()) {
             return;
         }
         boolean hadLayer = session.hasLayer();
@@ -552,7 +555,7 @@ public final class ClientBlueprintPlacementController {
      * @param index 层号（0 起）
      */
     public void setLayerSingle(int axis, int index) {
-        if (session == null) {
+        if (!requireEditableSession()) {
             return;
         }
         try {
@@ -566,7 +569,7 @@ public final class ClientBlueprintPlacementController {
 
     /** 清除层规格，回到整份蓝图。 */
     public void clearLayer() {
-        if (session == null) {
+        if (!requireEditableSession()) {
             return;
         }
         try {
@@ -578,10 +581,11 @@ public final class ClientBlueprintPlacementController {
     }
 
     public void setSkipUnplaceable(boolean enabled) {
-        if (session != null) {
-            session.setSkipUnplaceable(enabled);
-            refreshScreen("qz_architect.placement.status.ready");
+        if (!requireEditableSession()) {
+            return;
         }
+        session.setSkipUnplaceable(enabled);
+        refreshScreen("qz_architect.placement.status.ready");
     }
 
     public void submitPlacement() {
@@ -723,6 +727,10 @@ public final class ClientBlueprintPlacementController {
         if (session == null) {
             // 没有会话就退回既有入口（打开档案），不进入空模式
             openBrowser();
+            return;
+        }
+        if (!requireEditableSession()) {
+            // 提交中的蓝图已移交服务端：不进入编辑态（第 52 路 F-1 就是从这条入口进来的）
             return;
         }
         worldMode.enter();
@@ -953,19 +961,17 @@ public final class ClientBlueprintPlacementController {
      * 携带，本方法只累积，取走交给 {@link #readWheelStep()}。同族先例：Qz-Miner 的
      * {@code KeyListener#onMouseWheel} + {@code WheelChordPolicy}。</p>
      *
-     * <p><b>为什么是 {@code HIGH} 而不是 {@code HIGHEST}</b>（第 52 路审查 F-2）：两边都想接管同一个
-     * 滚轮时（冲突区间很窄——Qz-Miner 的连锁手势<b>必须按住连锁键</b>才触发，见其
-     * {@code WheelChordPolicy.shouldConsume} 的 {@code chainKeyPressed} 前提），同优先级下先注册者
-     * 取消后、后者（{@code receiveCanceled} 默认 false）被整个跳过 ⇒ 胜负取决于 mod 加载顺序。
-     * 降到 {@code HIGH} 把"取决于顺序"变成<b>确定性的让位</b>：按住连锁键的显式手势优先，
-     * 世界内层微调（模式内的辅助手势，面板同样能设层）让位；对方不接管时事件照常传到我们这里。</p>
-     *
-     * <p>刻意<b>不</b>在判据里写"某个键没按下才接管"：那要求本仓知道别的 mod 的键位，属跨 mod 耦合；
-     * 优先级让位不需要知道对方是谁，效果等价于"按住连锁键时让对方赢"。</p>
+     * <p><b>已知风险（第 52 路 F-2，用户裁定"不刻意避让、注释标注即可"）</b>：同装的 Qz-Miner
+     * 连锁手势（{@code KeyListener#onMouseWheel}）也在这条总线上用 {@code HIGHEST} 取消事件，而 Forge 的
+     * {@code receiveCanceled} 默认 false ⇒ 在<b>"世界内模式 + 按住连锁键 + 滚轮"这个窄区间</b>里，
+     * 两边谁赢取决于 mod 加载顺序（先注册者取消后，后者被整个跳过，且没有任何日志）。
+     * 这里刻意不做避让：区间很窄（对方必须按住连锁键才触发，见其 {@code WheelChordPolicy} 的
+     * {@code chainKeyPressed} 前提），而避让要么要求本仓知道别的 mod 的键位（跨 mod 耦合），
+     * 要么依赖优先级语义做隐式仲裁。若实机在该区间观察到不符合预期的行为，再决定降优先级或跨 mod 仲裁。</p>
      *
      * <p>只在模式激活、会话可编辑时接管：其余情况直接返回、<b>不取消</b>，滚轮的原版语义保持不变。</p>
      */
-    @SubscribeEvent(priority = EventPriority.HIGH)
+    @SubscribeEvent(priority = EventPriority.HIGHEST)
     public void onMouseWheel(MouseEvent event) {
         if (event == null) {
             return;
@@ -1010,7 +1016,7 @@ public final class ClientBlueprintPlacementController {
      * 约每 tick 一条）。改为"撞端提示一次、成功移动后重新武装"——玩家只在真正撞上边界时看到一条。</p>
      */
     private void stepLayerQuietly(int step) {
-        if (session == null) {
+        if (!requireEditableSession()) {
             return;
         }
         try {
@@ -1105,6 +1111,29 @@ public final class ClientBlueprintPlacementController {
 
     public ClientPlacementSession getSession() {
         return session;
+    }
+
+    /**
+     * 编辑屏障：所有会改会话状态的入口都要先过这里。
+     *
+     * <p><b>为什么把屏障放在业务侧</b>（第 52 路审查 F-1 ＋ 用户 2026-09-18 裁定）：此前
+     * "提交中不可编辑"只表达在两处——面板按钮的禁用（UI 侧）与会话内部的异常（最后防线），
+     * 两者之间是空的。世界内模式的滚轮就从这条缝里走过去，异常经 FML 事件总线重抛、
+     * 最终变成客户端崩溃报告。屏障上移之后任何入口（面板、世界内模式、将来新增的交互）
+     * 都走同一条判据，UI 只负责显示它。</p>
+     *
+     * @return 是否允许继续；false 表示已被拦下（本方法负责给出反馈）
+     */
+    private boolean requireEditableSession() {
+        if (session == null) {
+            return false;
+        }
+        if (session.isEditable()) {
+            return true;
+        }
+        // 提交中：拦下并说明原因。"点了没反应"比"明确说正在提交"难排查得多
+        notifyFeedback(false, "qz_architect.placement.edit.locked");
+        return false;
     }
 
     private boolean canStartPlacement() {

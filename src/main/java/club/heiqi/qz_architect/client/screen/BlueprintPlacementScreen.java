@@ -1033,7 +1033,8 @@ public final class BlueprintPlacementScreen extends McScreenBridge {
                 !session.isSubmitting() && session.canUndoTransform()));
             forceSignal.set(Boolean.valueOf(session.isForce()));
             skipSignal.set(Boolean.valueOf(session.isSkipUnplaceable()));
-            editableSignal.set(Boolean.valueOf(!session.isSubmitting()));
+            // 与业务侧同一判据（会话自己说了算），UI 不复制判断
+            editableSignal.set(Boolean.valueOf(session.isEditable()));
             runtime.flush();
         }
 

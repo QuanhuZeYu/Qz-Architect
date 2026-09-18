@@ -448,8 +448,22 @@ public final class ClientPlacementSession {
         layerEnd = 0;
     }
 
+    /**
+     * 会话当前是否可编辑（业务侧<b>唯一</b>的可编辑判据）。
+     *
+     * <p><b>提交即移交</b>（用户 2026-09-18 的业务语义）：蓝图发出后由服务端接管，玩家不再拥有编辑权。
+     * 所有会改会话状态的入口——面板按钮、世界内模式的滚轮与位移、将来新增的交互——都必须查询本方法，
+     * 而不是各自复制 {@code isSubmitting()} 判断，更不能依赖下面的异常兜底：屏障的意义是
+     * "在任意位置都拦住非法操作"，不是"在某一层崩掉"（第 52 路审查 F-1：世界内模式滚轮是唯一裸露的
+     * 写入点，异常被事件总线重抛后直接进了崩溃报告）。</p>
+     */
+    public boolean isEditable() {
+        return !isSubmitting();
+    }
+
+    /** 最后一道防线：万一有入口漏了 {@link #isEditable()} 查询，至少不能带着非法状态继续写。 */
     private void requireEditable() {
-        if (isSubmitting()) {
+        if (!isEditable()) {
             throw new IllegalStateException("Placement session is submitting");
         }
     }
