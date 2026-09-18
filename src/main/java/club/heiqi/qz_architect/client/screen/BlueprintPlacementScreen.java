@@ -109,6 +109,9 @@ public final class BlueprintPlacementScreen extends McScreenBridge {
             case UiAction.CANCEL_PROJECTION:
                 controller.cancelProjection();
                 return;
+            case UiAction.REEDIT:
+                controller.reeditProjection();
+                return;
             case UiAction.LAYER_AXIS:
                 surface.applyLayerAxis();
                 return;
@@ -667,6 +670,8 @@ public final class BlueprintPlacementScreen extends McScreenBridge {
             // 一个投影操作都做不了——那正是这一批要打通的链路。
             mountButton(row, "qz_architect.placement.projection.cancel_button", Signal.create(Boolean.TRUE),
                 new UiAction(UiAction.CANCEL_PROJECTION, 0, 0, 0), 110);
+            mountButton(row, "qz_architect.placement.projection.reedit_button", Signal.create(Boolean.TRUE),
+                new UiAction(UiAction.REEDIT, 0, 0, 0), 110);
             mountButton(row, "qz_architect.placement.projection.fill_button", Signal.create(Boolean.TRUE),
                 new UiAction(UiAction.FILL, 0, 0, 0), 110);
             mountSubmitButton(row);
@@ -1182,6 +1187,7 @@ public final class BlueprintPlacementScreen extends McScreenBridge {
         private static final int FILL = 14;
         /** 投影级操作：取消投影（对当前投影）。 */
         private static final int CANCEL_PROJECTION = 15;
+        private static final int REEDIT = 16;
 
         private final int type;
         private final int first;

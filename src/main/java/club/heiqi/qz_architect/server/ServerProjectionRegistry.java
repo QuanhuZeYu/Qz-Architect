@@ -374,7 +374,9 @@ public final class ServerProjectionRegistry {
      * 投影操作（C2S 指令域）。
      *
      * <p>五个操作码在协议里一次定义完整（蓝图 §3.2）；执行体随批次落地——尚未实现的操作
-     * <b>明确回 {@link Status#NOT_IMPLEMENTED}</b>，不静默丢弃（拒绝必须带原因）。</p>
+     * <b>明确回 {@link Status#NOT_IMPLEMENTED}</b>，不静默丢弃（拒绝必须带原因）。
+     * 当前已落地：填充建造、取消投影、再编辑；「移除投影」与「移动」随批 B 一起做
+     *（两者共用"流式匹配遍历作用域"机制：服务端不追踪已放置的块）。</p>
      *
      * @param player  发起玩家
      * @param request 操作请求
@@ -394,10 +396,13 @@ public final class ServerProjectionRegistry {
             case CANCEL:
                 cancelProjection(player, projection, sink);
                 return;
-            case REMOVE:
             case REEDIT:
+                reedit(player, projection, sink);
+                return;
+            case REMOVE:
             case MOVE:
-                // 批 B（移除投影 + 掉落）与批 A2（再编辑 / 移动）落地前，这里如实回"未实现"。
+                // 「移除投影」（清块 + 掉落返还）与「移动」（投影连同已放置的块一起移动）共用
+                // "流式匹配遍历作用域"机制，作为批 B 一起落地；在此之前如实回"未实现"——
                 // 静默成功会让客户端以为操作生效，而世界与投影都没有变化。
                 receiptQuietly(sink, operationReceipt(
                     request.getOperation(), Status.NOT_IMPLEMENTED, projection.getId()));
@@ -556,7 +561,7 @@ public final class ServerProjectionRegistry {
         }
         BuildJob job = jobs.remove(Long.valueOf(projection.getId()));
         if (job != null) {
-            job.abortForProjectionCancel();
+            job.abortWithoutRollback();
             job.closeLedger();
         }
         // **容器里的材料不退还**（蓝图 §1.2 定案：取消投影对材料"不动"）。取消是"我不要了"，
@@ -566,6 +571,42 @@ public final class ServerProjectionRegistry {
         // 记账，不记提供者）。要让材料收得回来，走「移除投影」而不是「取消投影」。
         projections.remove(Long.valueOf(projection.getId()));
         receiptQuietly(sink, operationReceipt(Operation.CANCEL, Status.SUCCESS, projection.getId()));
+        broadcastView();
+    }
+
+    /**
+     * 再编辑：把投影取回为可编辑（蓝图 §1.2）。
+     *
+     * <p><b>对世界与材料都"不动"</b>：已建造的方块留在原处，容器里的材料原样留着——再编辑只改投影
+     * 自身的状态（建造中 / 已完成 → 待填充），让玩家可以重新调整位置与姿态（位置调整走「移动」），
+     * 然后再次填充建造。</p>
+     *
+     * <p><b>建造中必须先停执行器</b>：执行器不跨调用存活，若只把状态改回 {@code MARKED} 而让它继续跑，
+     * 它会一边写世界一边推进一份"已退回待填充"的投影——状态与事实分叉。中止与取消同口径：
+     * 已放置的块不回滚（蓝图明确定案"不管"）。</p>
+     *
+     * <p><b>归属者专属</b>：与取消同级。再编辑改的是投影定义（位置 / 姿态 / 层规格），会影响正在
+     * 参与建造的其他人；权限默认开放指的是"可以填充、可以参与建造"，不是"可以改别人的投影"。</p>
+     */
+    private void reedit(EntityPlayerMP player, Projection projection, ReceiptSink sink) {
+        if (!projection.getOwnerId().equals(ownerIdOf(player))) {
+            QzArchitect.LOG.warn("Rejected a projection re-edit for " + projection.getId() + " from "
+                + player.getCommandSenderName() + " (not the owner)");
+            receiptQuietly(sink, operationReceipt(Operation.REEDIT, Status.OWNER_ONLY, projection.getId()));
+            return;
+        }
+        BuildJob job = jobs.remove(Long.valueOf(projection.getId()));
+        if (job != null) {
+            job.abortWithoutRollback();
+            job.closeLedger();
+        }
+        if (projection.getState() != ProjectionState.MARKED) {
+            projection.setState(ProjectionState.MARKED);
+            // 进度是运行态读数：没有执行器在推进了，留着上一轮的数字只会误导
+            projection.setProgress(0L, 0L);
+            persist(projection, "re-editing");
+        }
+        receiptQuietly(sink, operationReceipt(Operation.REEDIT, Status.SUCCESS, projection.getId()));
         broadcastView();
     }
 
@@ -1254,13 +1295,14 @@ public final class ServerProjectionRegistry {
         }
 
         /**
-         * 投影被取消：立即中止推进，<b>不回滚</b>已放置的块。
+         * 立即中止推进，<b>不回滚</b>已放置的块。
          *
          * <p><b>与"取消作业"的区别</b>：旧模型的取消要求尚未越过写入边界，越过了就拒绝——它的目标是
-         * "这次放置当作没发生"。取消投影是<b>投影级终态</b>，蓝图 §1.2 明确定案"已建造的块留在原地"，
-         * 因此这里直接落终态，不经过 fail/rollback 链。回滚的依据（溢出账本）由调用方随后释放。</p>
+         * "这次放置当作没发生"。投影级的中止（取消投影 / 再编辑）是另一回事：蓝图 §1.2 明确定案
+         * "已建造的块留在原地"，因此这里直接落终态，不经过 fail/rollback 链。
+         * 回滚的依据（溢出账本）由调用方随后释放。</p>
          */
-        void abortForProjectionCancel() {
+        void abortWithoutRollback() {
             if (stage == Stage.DONE) {
                 return;
             }

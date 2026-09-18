@@ -307,10 +307,6 @@ public class PlacementPlatformWiringTest {
         manager().operate(player, OperationRequest.of(id, Operation.REMOVE), remove);
         assertEquals(Status.NOT_IMPLEMENTED, remove.status());
 
-        ReceiptRecorder reedit = new ReceiptRecorder();
-        manager().operate(player, OperationRequest.of(id, Operation.REEDIT), reedit);
-        assertEquals(Status.NOT_IMPLEMENTED, reedit.status());
-
         // MOVE 带参数，因此用它的专用构造：协议层要求"移动必须给出新姿态"，
         // 想用一个无参操作码糊过去会在编码前就被拒
         ReceiptRecorder move = new ReceiptRecorder();
@@ -537,6 +533,55 @@ public class PlacementPlatformWiringTest {
         //（「全空气 ⇒ 没有可放置内容」由 PlacementJobTest 注入状态解析端口覆盖）
         assertEquals("建造失败必须以真实失败码收口到终态帧",
             Status.PLACEMENT_FAILED, terminal.receipt.getStatus());
+    }
+
+    /**
+     * <b>再编辑：投影退回待填充，世界与材料都不动</b>（蓝图 §1.2）。
+     *
+     * <p>它同时钉住"建造中要先停执行器"：只把状态改回待填充而不拔执行器，执行器会继续写世界，
+     * 而投影已经对外显示为"待填充"——状态与事实分叉。</p>
+     */
+    @Test
+    public void reeditReturnsTheProjectionToMarkedAndStopsTheBuild() throws Exception {
+        File dir = temporaryDirectory();
+        ShellWorld world = world(0, dir);
+        ShellPlayer player = player(server("tester"), world, "tester", 0);
+        ShellPlayer stranger = player(server("tester"), world, "stranger", 0);
+        ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
+        ServerBlueprintLimitRegistry.getInstance().acceptRequest(stranger, 1 << 20);
+        useWorldDirectory(dir);
+
+        ReceiptRecorder created = new ReceiptRecorder();
+        manager().create(player, createRequest(0, false), created);
+        long id = created.receipt.getProjectionId();
+
+        ReceiptRecorder accepted = new ReceiptRecorder();
+        manager().operate(player, OperationRequest.fill(id, 3L), accepted);
+        assertEquals("前置：填充必须被受理", Status.SUCCESS, accepted.status());
+        assertEquals("前置：投影进入建造中", ProjectionState.BUILDING,
+            projectionsOf(manager()).get(Long.valueOf(id)).getState());
+        assertFalse("前置：在途执行器必须存在", jobsOf(manager()).isEmpty());
+
+        ReceiptRecorder foreign = new ReceiptRecorder();
+        manager().operate(stranger, OperationRequest.of(id, Operation.REEDIT), foreign);
+        assertEquals("再编辑是归属者专属", Status.OWNER_ONLY, foreign.status());
+
+        int blocksBefore = world.blocks.size();
+        ReceiptRecorder reedit = new ReceiptRecorder();
+        manager().operate(player, OperationRequest.of(id, Operation.REEDIT), reedit);
+
+        assertEquals(Status.SUCCESS, reedit.status());
+        assertTrue("再编辑是即时操作：它的答复就是终态帧", reedit.receipt.isSettled());
+        assertEquals("投影必须退回待填充", ProjectionState.MARKED,
+            projectionsOf(manager()).get(Long.valueOf(id)).getState());
+        assertTrue("在途执行器必须被拔掉（否则它会继续写世界）", jobsOf(manager()).isEmpty());
+        assertEquals("世界必须零改动", blocksBefore, world.blocks.size());
+        assertEquals("投影必须留在表里", 1, projectionsOf(manager()).size());
+        assertTrue("存档文件必须还在", !ProjectionStore.loadAll(dir).isEmpty());
+
+        ReceiptRecorder again = new ReceiptRecorder();
+        manager().operate(player, OperationRequest.of(id, Operation.REEDIT), again);
+        assertEquals("已经待填充时再编辑是幂等成功", Status.SUCCESS, again.status());
     }
 
     /** 终态回执端口的记录器。 */

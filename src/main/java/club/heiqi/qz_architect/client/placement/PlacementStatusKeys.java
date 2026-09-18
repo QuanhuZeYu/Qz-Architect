@@ -82,8 +82,9 @@ public final class PlacementStatusKeys {
                 return "qz_architect.placement.result.fill_accepted";
             case CANCEL:
                 return "qz_architect.placement.result.projection_cancelled";
-            case REMOVE:
             case REEDIT:
+                return "qz_architect.placement.result.reedit_ok";
+            case REMOVE:
             case MOVE:
             default:
                 return "qz_architect.placement.result.operation_ok";

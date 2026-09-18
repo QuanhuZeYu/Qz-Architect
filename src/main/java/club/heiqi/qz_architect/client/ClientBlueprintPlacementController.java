@@ -692,6 +692,27 @@ public final class ClientBlueprintPlacementController {
     }
 
     /**
+     * 「再编辑」按钮：把当前投影取回为可编辑（蓝图 §1.2）。
+     *
+     * <p>它不改世界也不动材料：已建造的方块留在原处、容器里的材料原样保留，只是把投影退回
+     * "待填充"并停掉在途执行器。归属者专属，非归属者会被服务端拒绝成 {@code OWNER_ONLY}。</p>
+     */
+    public void reeditProjection() {
+        if (currentProjectionId <= 0L) {
+            notifyFeedback(true, "qz_architect.placement.projection.none");
+            return;
+        }
+        try {
+            BlueprintPlacementNetwork.sendOperation(
+                OperationRequest.of(currentProjectionId, Operation.REEDIT));
+            refreshScreen("qz_architect.placement.status.reediting");
+        } catch (RuntimeException failure) {
+            QzArchitect.LOG.error("Could not send the projection re-edit request", failure);
+            refreshScreen("qz_architect.placement.status.send_failed");
+        }
+    }
+
+    /**
      * 「取消」按钮：用户显式丢弃会话。
      *
      * <p>这是唯一会丢弃会话的入口；ESC 不走这里（见 {@link #onPlacementScreenClosed}）。</p>
