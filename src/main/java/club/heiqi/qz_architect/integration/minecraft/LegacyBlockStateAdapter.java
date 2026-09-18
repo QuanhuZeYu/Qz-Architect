@@ -27,7 +27,7 @@ import net.minecraft.world.World;
  * LaunchClassLoader；未注册时 resolve 会如实抛 {@code IOException}）。这些行为当前无自动化证据，
  * 需实机或带注册表的构建验证；纯 JVM 只覆盖非注册表方块的目录分类。
  */
-public final class LegacyBlockStateAdapter {
+public final class LegacyBlockStateAdapter implements PlacementStateResolver {
 
     private static final String LOWER = "lower";
     private static final String UPPER = "upper";
@@ -74,8 +74,15 @@ public final class LegacyBlockStateAdapter {
         private final Block block;
         private final int metadata;
 
-        private ResolvedState(Block block, int metadata) {
-            this.block = block;
+        /**
+         * 构造解析结果。
+         *
+         * <p><b>为什么是 public</b>：{@link PlacementStateResolver} 是公开端口，它的返回类型必须能被
+         * 实现者构造——否则端口只是「只有本仓能实现的接口」。第三方实现（自定义方块语义）同样要能给出
+         * 解析结果；本仓自带实现的构造点也仍然是这一处。</p>
+         */
+        public ResolvedState(Block block, int metadata) {
+            this.block = Objects.requireNonNull(block, "block");
             this.metadata = metadata;
         }
 

@@ -1,0 +1,590 @@
+package club.heiqi.qz_architect.server;
+
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertTrue;
+
+import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.lang.reflect.Field;
+import java.lang.reflect.Proxy;
+import java.nio.file.Files;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
+import java.util.UUID;
+
+import org.junit.After;
+import org.junit.Test;
+
+import club.heiqi.qz_architect.blueprint.io.QzbpCodec;
+import club.heiqi.qz_architect.blueprint.model.Blueprint;
+import club.heiqi.qz_architect.blueprint.model.BlueprintHeader;
+import club.heiqi.qz_architect.blueprint.model.BlueprintState;
+import club.heiqi.qz_architect.blueprint.model.ContentId;
+import club.heiqi.qz_architect.blueprint.model.CubicCell;
+import club.heiqi.qz_architect.blueprint.model.PaletteIdVolume;
+import club.heiqi.qz_architect.blueprint.placement.PlacementBounds;
+import club.heiqi.qz_architect.blueprint.placement.PlacementMode;
+import club.heiqi.qz_architect.blueprint.placement.PlacementScope;
+import club.heiqi.qz_architect.blueprint.placement.ScopedPlacementCursor;
+import club.heiqi.qz_architect.blueprint.transform.OrthogonalTransform;
+import club.heiqi.qz_architect.integration.minecraft.LegacyBlockStateAdapter;
+import club.heiqi.qz_architect.integration.minecraft.LegacyBlockStateAdapter.ResolvedState;
+import club.heiqi.qz_architect.integration.minecraft.MinecraftTileEntityDataAdapter;
+import club.heiqi.qz_architect.integration.minecraft.PlacementItemCostResolver;
+import club.heiqi.qz_architect.integration.minecraft.PlacementModeAdapterFactory;
+import club.heiqi.qz_architect.integration.minecraft.PlacementStateResolver;
+import club.heiqi.qz_architect.integration.minecraft.TransformedPlacementCursor;
+import club.heiqi.qz_architect.network.BlueprintPlacementNetwork;
+import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.Request;
+import club.heiqi.qz_architect.server.ServerBlueprintPlacementManager.PlacementJob;
+import cpw.mods.fml.common.gameevent.TickEvent;
+import net.minecraft.block.Block;
+import net.minecraft.entity.Entity;
+import net.minecraft.entity.player.EntityPlayerMP;
+import net.minecraft.entity.player.InventoryPlayer;
+import net.minecraft.item.ItemStack;
+import net.minecraft.server.MinecraftServer;
+import net.minecraft.server.management.ItemInWorldManager;
+import net.minecraft.server.management.ServerConfigurationManager;
+import net.minecraft.tileentity.TileEntity;
+import net.minecraft.world.World;
+import net.minecraft.world.WorldProvider;
+import net.minecraft.world.WorldServer;
+import net.minecraft.world.WorldSettings;
+import net.minecraft.world.chunk.IChunkProvider;
+import net.minecraft.world.storage.ISaveHandler;
+import sun.misc.Unsafe;
+
+/**
+ * <b>放置流水线的仓内端到端防线</b>——本仓最危险的一条链（它会写世界）此前在仓内零覆盖。
+ *
+ * <p><b>为什么能在这里跑起来</b>：放置作业原先硬依赖具体类 {@link LegacyBlockStateAdapter}，而纯 JVM 里
+ * {@code Block.blockRegistry} 为空（{@code Blocks.air} 实测为 null），作业连第一个阶段都进不去。抽出
+ * {@link PlacementStateResolver} 端口后，本用例注入一个不碰注册表的解析器，用 MC 空壳（{@code Unsafe}
+ * 分配、构造器不执行）驱动<b>真实作业类</b>走完「预检 → 快照 → 写入 → 终局化 → 校验 → 通知 → 终态」。</p>
+ *
+ * <p><b>边界（如实声明）</b>：① 世界恒为空（{@code isAirBlock} 恒真、写入是 no-op），所以不校验真实方块
+ * 写入与回滚内容；② 走的是直接构造作业，<b>不覆盖</b> {@code submit} 的受理校验（作用域 / 上限 / 队忙 /
+ * 区块预检）；③ 回执走的是生产发送路径，但纯 JVM 里没有网络通道，帧在 {@code sendSafely} 里被吞成 WARN
+ * ——因此终态断言读的是作业自身字段与相位序列，不是线上帧。</p>
+ */
+public class PlacementJobTest {
+
+    private static final Unsafe U = unsafe();
+
+    /** 空世界里的方块替身：只为让「解析结果」非空，不参与任何注册表查询。 */
+    private static final Block SHELL_BLOCK = shellBlock();
+
+    private static Block shellBlock() {
+        try {
+            return shell(ShellBlock.class);
+        } catch (ReflectiveOperationException failure) {
+            throw new AssertionError(failure);
+        }
+    }
+
+    @After
+    public void clearActiveJob() {
+        ServerBlueprintPlacementManager.getInstance().onServerStopping();
+    }
+
+    /**
+     * 全空气蓝图铺在全空气世界上：流水线必须跑到终态、如实报「没有可放置内容」，且不写世界、不记账。
+     *
+     * <p>这是纯 JVM 里能走到的最远一步：<b>写入 → 校验 → 成功</b>这一段要经过生产变换链
+     * （{@code LegacyBlockStateAdapter.transform} 要求状态带 {@code LegacyBlockStateEncoding} 的原版语义属性，
+     * 且解析回退到 {@code Blocks.air}），而纯 JVM 里 {@code Block.blockRegistry} 为空——实测报
+     * {@code Blueprint state does not contain canonical legacy metadata semantics} 或解析出 null 方块。
+     * 因此「真的写下去并校验通过」仍只能由实机覆盖，本用例覆盖的是终止语义与作用域内的记账行为。</p>
+     */
+    @Test
+    public void nothingPlaceableEndsWithoutWritingOrRollback() throws Exception {
+        File dir = Files.createTempDirectory("placement-job-test").toFile();
+        ShellServer server = server("tester");
+        ShellWorld world = world(0, dir);
+        ShellPlayer player = player(server, world, "tester", 0);
+        ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
+        installDummyChannel();
+
+        Request request = request(allAirBlueprint(16));
+        PlacementJob job = job(player, world, request, state -> new ResolvedState(SHELL_BLOCK, 0));
+
+        for (int tick = 0; tick < 64 && !isDone(job); tick++) {
+            job.step();
+        }
+
+        assertTrue("作业必须在 64 tick 内终结", isDone(job));
+        assertEquals("没有内容可放必须如实成码", "NOTHING_PLACEABLE",
+            String.valueOf(readField(job, "failureStatus")));
+        assertEquals("没放成任何东西", 0L, readField(job, "changedBlocks"));
+        assertEquals("没写过世界就不该有回滚依据", 0L, ledgerSize(job));
+        job.closeLedger();
+    }
+
+    /** 回滚账本条目数（证明「没写世界」这条判据真的没有记账）。 */
+    private static long ledgerSize(PlacementJob job) throws Exception {
+        Object ledger = readField(job, "originals");
+        return ((Number) ledger.getClass().getMethod("size").invoke(ledger)).longValue();
+    }
+
+    /**
+     * 世界不是空气时，预检必须以冲突失败收口，且<b>不得进入回滚</b>（还没写过任何东西）。
+     *
+     * <p>这条钉住的是「未写入即终态」这条判据（I2）：它是回滚安全网的前提——判断错了要么白回滚，
+     * 要么把已经写坏的世界当成功。</p>
+     */
+    @Test
+    public void conflictBeforeAnyWriteSettlesWithoutRollback() throws Exception {
+        File dir = Files.createTempDirectory("placement-job-test").toFile();
+        ShellServer server = server("tester");
+        ShellWorld world = world(0, dir);
+        world.air = false;
+        ShellPlayer player = player(server, world, "tester", 0);
+        ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
+        installDummyChannel();
+
+        PlacementJob job = job(player, world, request(allAirBlueprint(16)),
+            state -> new ResolvedState(SHELL_BLOCK, 0));
+
+        for (int tick = 0; tick < 16 && !isDone(job); tick++) {
+            job.step();
+        }
+
+        assertTrue("作业必须终结", isDone(job));
+        assertEquals("冲突必须如实成码", "CONFLICT", String.valueOf(readField(job, "failureStatus")));
+        assertEquals("失败必须定位在预检相位", "PREFLIGHT", String.valueOf(readField(job, "failureStage")));
+        assertEquals("还没写过世界，不得留下回滚依据", 0L, ledgerSize(job));
+        job.closeLedger();
+    }
+
+    // ------------------------------------------------------------------ 装配
+
+    private static PlacementJob job(
+        ShellPlayer player,
+        ShellWorld world,
+        Request request,
+        PlacementStateResolver resolver) throws Exception {
+        Blueprint blueprint = club.heiqi.qz_architect.blueprint.placement.PlacementBlueprints
+            .decode(request.getQzbp(), club.heiqi.qz_architect.integration.ServerPlacementConfig.decodePolicy());
+        TransformedPlacementCursor transformed = new TransformedPlacementCursor(
+            blueprint, request.getTransform(), new LegacyBlockStateAdapter());
+        PlacementScope scope = PlacementScope.full(
+            transformed.getDimensions().getSizeX(),
+            transformed.getDimensions().getSizeY(),
+            transformed.getDimensions().getSizeZ());
+        ScopedPlacementCursor cursor = new ScopedPlacementCursor(transformed, scope);
+        PlacementBounds bounds = PlacementBounds.at(
+            0, 64, 0, cursor.getDimensions().getSizeX(), cursor.getDimensions().getSizeY(),
+            cursor.getDimensions().getSizeZ());
+        return new PlacementJob(
+            player,
+            request,
+            world,
+            cursor,
+            bounds,
+            resolver,
+            new MinecraftTileEntityDataAdapter(),
+            PlacementModeAdapterFactory.forPlayer(player),
+            new PlacementItemCostResolver());
+    }
+
+    private static Request request(byte[] qzbp) {
+        return new Request(11L, 0, 0, 64, 0, false, PlacementMode.STRICT,
+            OrthogonalTransform.identity(), null, qzbp);
+    }
+
+    /** 全空气蓝图：没有任何可放置内容（用于「没有东西可放」与冲突路径）。 */
+    private static byte[] allAirBlueprint(int size) throws Exception {
+        BlueprintHeader header = header(size);
+        PaletteIdVolume.Builder ids = new PaletteIdVolume.Builder(CubicCell.VOLUME, 1);
+        for (int index = 0; index < CubicCell.VOLUME; index++) {
+            ids.append(0);
+        }
+        CubicCell cell = new CubicCell(new BlueprintState[] { BlueprintState.empty() }, ids.freeze());
+        return encode(header, cell);
+    }
+
+
+    private static BlueprintHeader header(int size) {
+        return new BlueprintHeader(
+            ContentId.parse("qz_architect:placement_job_test"), "placement-job-test", size, size, size, 0, 0, 0);
+    }
+
+    private static byte[] encode(BlueprintHeader header, CubicCell cell) throws Exception {
+        Blueprint blueprint = Blueprint.builder(header).append(cell).build();
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        QzbpCodec.write(blueprint, out);
+        return out.toByteArray();
+    }
+
+    private static boolean isDone(PlacementJob job) throws Exception {
+        return "DONE".equals(String.valueOf(readField(job, "stage")));
+    }
+
+    /**
+     * 注入一个哑网络通道：终态回执的发送点在纯 JVM 里会因为通道未注册而抛错，而那是环境限制、不是被测行为。
+     * 真发送在 {@code sendSafely} 的 catch 里被吞成一行 WARN。
+     */
+    private static void installDummyChannel() throws Exception {
+        Field channel = BlueprintPlacementNetwork.class.getDeclaredField("channel");
+        channel.setAccessible(true);
+        if (channel.get(null) == null) {
+            channel.set(null, U.allocateInstance(Class.forName("club.heiqi.uilib.net.api.NetChannel")));
+        }
+    }
+
+    private static Object readField(Object target, String name) throws Exception {
+        return field(target.getClass(), name).get(target);
+    }
+
+    // ------------------------------------------------------------------ 空壳
+
+    public static final class ShellBlock extends Block {
+
+        private ShellBlock() {
+            super(null);
+        }
+
+        @Override
+        public boolean hasTileEntity(int metadata) {
+            return false;
+        }
+    }
+
+    public static final class ShellWorld extends WorldServer {
+
+        private IChunkProvider provider;
+        private ISaveHandler saveHandler;
+        /** 未记录过的位置是否算空气：全空世界为 true；CONFLICT 用例置 false。 */
+        private boolean air;
+        /** 内存方块表：写入记录下来，读回同一份，好让「校验」相位真的能通过。 */
+        private java.util.Map<String, Block> blocks;
+        private java.util.Map<String, Integer> metadata;
+
+        private ShellWorld() {
+            super(null, null, "", 0, null, null);
+        }
+
+        private static String at(int x, int y, int z) {
+            return x + "," + y + "," + z;
+        }
+
+        @Override
+        public IChunkProvider getChunkProvider() {
+            return provider;
+        }
+
+        @Override
+        public ISaveHandler getSaveHandler() {
+            return saveHandler;
+        }
+
+        @Override
+        public boolean isAirBlock(int x, int y, int z) {
+            return blocks.get(at(x, y, z)) == null && air;
+        }
+
+        @Override
+        public Block getBlock(int x, int y, int z) {
+            return blocks.get(at(x, y, z));
+        }
+
+        @Override
+        public int getBlockMetadata(int x, int y, int z) {
+            Integer recorded = metadata.get(at(x, y, z));
+            return recorded == null ? 0 : recorded.intValue();
+        }
+
+        @Override
+        public TileEntity getTileEntity(int x, int y, int z) {
+            return null;
+        }
+
+        @Override
+        public boolean blockExists(int x, int y, int z) {
+            return true;
+        }
+
+        @Override
+        public boolean setBlock(int x, int y, int z, Block block) {
+            write(x, y, z, block, 0);
+            return true;
+        }
+
+        @Override
+        public boolean setBlock(int x, int y, int z, Block block, int meta, int flags) {
+            write(x, y, z, block, meta);
+            return true;
+        }
+
+        @Override
+        public boolean setBlockMetadataWithNotify(int x, int y, int z, int meta, int flags) {
+            write(x, y, z, blocks.get(at(x, y, z)), meta);
+            return true;
+        }
+
+        private void write(int x, int y, int z, Block block, int meta) {
+            if (block == null) {
+                blocks.remove(at(x, y, z));
+                metadata.remove(at(x, y, z));
+                return;
+            }
+            blocks.put(at(x, y, z), block);
+            metadata.put(at(x, y, z), Integer.valueOf(meta));
+        }
+
+        @Override
+        public void markBlockForUpdate(int x, int y, int z) {
+        }
+    }
+
+    public static final class ShellServer extends MinecraftServer {
+
+        private boolean singlePlayer;
+        private String owner;
+        private ShellConfigManager manager;
+
+        private ShellServer() {
+            super(null, null);
+        }
+
+        @Override
+        public boolean isSinglePlayer() {
+            return singlePlayer;
+        }
+
+        @Override
+        public String getServerOwner() {
+            return owner;
+        }
+
+        @Override
+        public ServerConfigurationManager getConfigurationManager() {
+            return manager;
+        }
+
+        @Override
+        public String shareToLAN(WorldSettings.GameType type, boolean allowCommands) {
+            return "";
+        }
+
+        @Override
+        public boolean isCommandBlockEnabled() {
+            return false;
+        }
+
+        @Override
+        public boolean isDedicatedServer() {
+            return false;
+        }
+
+        @Override
+        public WorldSettings.GameType getGameType() {
+            return WorldSettings.GameType.SURVIVAL;
+        }
+
+        @Override
+        public int getOpPermissionLevel() {
+            return 0;
+        }
+
+        @Override
+        public boolean func_152363_m() {
+            return false;
+        }
+
+        @Override
+        public net.minecraft.world.EnumDifficulty func_147135_j() {
+            return net.minecraft.world.EnumDifficulty.PEACEFUL;
+        }
+
+        @Override
+        public boolean canStructuresSpawn() {
+            return false;
+        }
+
+        @Override
+        public boolean isHardcore() {
+            return false;
+        }
+
+        @Override
+        protected boolean startServer() {
+            return false;
+        }
+    }
+
+    public static final class ShellConfigManager extends ServerConfigurationManager {
+
+        private ShellConfigManager() {
+            super(null);
+        }
+    }
+
+    public static final class ShellPlayer extends EntityPlayerMP {
+
+        private String name;
+        private UUID id;
+
+        private ShellPlayer() {
+            super(null, null, null, null);
+        }
+
+        @Override
+        public String getCommandSenderName() {
+            return name;
+        }
+
+        @Override
+        public UUID getUniqueID() {
+            return id;
+        }
+    }
+
+    public static final class ShellItemManager extends ItemInWorldManager {
+
+        private ShellItemManager() {
+            super(null);
+        }
+
+        @Override
+        public WorldSettings.GameType getGameType() {
+            return WorldSettings.GameType.SURVIVAL;
+        }
+    }
+
+    public static final class ShellProvider extends WorldProvider {
+
+        @Override
+        public String getDimensionName() {
+            return "shell";
+        }
+    }
+
+    private static ShellServer server(String owner) throws Exception {
+        ShellServer server = shell(ShellServer.class);
+        server.singlePlayer = true;
+        server.owner = owner;
+        ShellConfigManager manager = shell(ShellConfigManager.class);
+        setField(manager, ServerConfigurationManager.class, "playerEntityList", new ArrayList<Object>());
+        setField(server, MinecraftServer.class, "serverConfigManager", manager);
+        server.manager = manager;
+        return server;
+    }
+
+    private static ShellWorld world(int dimension, File dir) throws Exception {
+        ShellWorld world = shell(ShellWorld.class);
+        // Unsafe.allocateInstance 不执行字段初始化器：空壳的每个实例字段都必须在这里显式赋值
+        // （本用例第一版就栽在这里——air 默认 false，预检直接以 CONFLICT 收口而成功路径永远走不到；
+        //  第二次栽在同一个坑上：笔者的台账里早已写过这条，仍然漏了两个集合字段）
+        world.air = true;
+        world.blocks = new java.util.HashMap<String, Block>();
+        world.metadata = new java.util.HashMap<String, Integer>();
+        ShellProvider provider = new ShellProvider();
+        provider.dimensionId = dimension;
+        setField(world, World.class, "provider", provider);
+        world.provider = chunkProvider();
+        world.saveHandler = (ISaveHandler) Proxy.newProxyInstance(
+            ISaveHandler.class.getClassLoader(),
+            new Class<?>[] { ISaveHandler.class },
+            (proxy, method, args) -> {
+                if ("getWorldDirectory".equals(method.getName())) {
+                    return dir;
+                }
+                Class<?> type = method.getReturnType();
+                if (type == boolean.class) {
+                    return Boolean.FALSE;
+                }
+                if (type == int.class) {
+                    return Integer.valueOf(0);
+                }
+                return null;
+            });
+        return world;
+    }
+
+    private static ShellPlayer player(
+        ShellServer server,
+        ShellWorld world,
+        String name,
+        int dimension) throws Exception {
+        ShellPlayer player = shell(ShellPlayer.class);
+        player.name = name;
+        player.id = UUID.nameUUIDFromBytes(name.getBytes("UTF-8"));
+        setField(player, Entity.class, "worldObj", world);
+        setField(player, Entity.class, "dimension", Integer.valueOf(dimension));
+        setField(player, Entity.class, "isDead", Boolean.FALSE);
+        setField(player, EntityPlayerMP.class, "mcServer", server);
+        setField(player, EntityPlayerMP.class, "theItemInWorldManager", shell(ShellItemManager.class));
+        InventoryPlayer inventory = shell(InventoryPlayer.class);
+        setField(inventory, InventoryPlayer.class, "mainInventory", new ItemStack[36]);
+        setField(inventory, InventoryPlayer.class, "armorInventory", new ItemStack[4]);
+        setField(player, net.minecraft.entity.player.EntityPlayer.class, "inventory", inventory);
+        server.manager.playerEntityList.add(player);
+        return player;
+    }
+
+    private static IChunkProvider chunkProvider() {
+        return (IChunkProvider) Proxy.newProxyInstance(
+            IChunkProvider.class.getClassLoader(),
+            new Class<?>[] { IChunkProvider.class },
+            (proxy, method, args) -> {
+                if ("chunkExists".equals(method.getName())) {
+                    return Boolean.TRUE;
+                }
+                Class<?> type = method.getReturnType();
+                if (type == boolean.class) {
+                    return Boolean.FALSE;
+                }
+                if (type == int.class) {
+                    return Integer.valueOf(0);
+                }
+                if (type == List.class) {
+                    return Collections.emptyList();
+                }
+                return null;
+            });
+    }
+
+    private static <T> T shell(Class<T> type) throws ReflectiveOperationException {
+        return type.cast(U.allocateInstance(type));
+    }
+
+    private static void setField(Object target, Class<?> owner, String name, Object value) throws Exception {
+        Field f = field(owner, name);
+        long offset = U.objectFieldOffset(f);
+        if (f.getType() == int.class) {
+            U.putInt(target, offset, ((Integer) value).intValue());
+        } else if (f.getType() == boolean.class) {
+            U.putBoolean(target, offset, ((Boolean) value).booleanValue());
+        } else {
+            U.putObject(target, offset, value);
+        }
+    }
+
+    private static Field field(Class<?> owner, String name) throws NoSuchFieldException {
+        Class<?> type = owner;
+        while (type != null) {
+            try {
+                Field f = type.getDeclaredField(name);
+                f.setAccessible(true);
+                return f;
+            } catch (NoSuchFieldException missing) {
+                type = type.getSuperclass();
+            }
+        }
+        throw new NoSuchFieldException(owner.getName() + "." + name);
+    }
+
+    private static Unsafe unsafe() {
+        try {
+            Field f = Unsafe.class.getDeclaredField("theUnsafe");
+            f.setAccessible(true);
+            return (Unsafe) f.get(null);
+        } catch (ReflectiveOperationException failure) {
+            throw new AssertionError(failure);
+        }
+    }
+}

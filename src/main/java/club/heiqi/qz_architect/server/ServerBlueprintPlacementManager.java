@@ -27,6 +27,7 @@ import club.heiqi.qz_architect.integration.minecraft.LegacyBlockStateAdapter.Res
 import club.heiqi.qz_architect.integration.minecraft.MinecraftTileEntityDataAdapter;
 import club.heiqi.qz_architect.integration.minecraft.PlacementItemCostResolver;
 import club.heiqi.qz_architect.integration.minecraft.PlacementModeAdapter;
+import club.heiqi.qz_architect.integration.minecraft.PlacementStateResolver;
 import club.heiqi.qz_architect.integration.minecraft.PlacementModeAdapter.InventoryVerdict;
 import club.heiqi.qz_architect.integration.minecraft.PlacementModeAdapterFactory;
 import club.heiqi.qz_architect.integration.minecraft.RequiredItemStack;
@@ -495,7 +496,7 @@ public final class ServerBlueprintPlacementManager {
         private final WorldServer world;
         private final PlacementBounds bounds;
         private final ScopedPlacementCursor cursor;
-        private final LegacyBlockStateAdapter stateAdapter;
+        private final PlacementStateResolver stateAdapter;
         private final MinecraftTileEntityDataAdapter tileEntityAdapter;
         private final PlacementModeAdapter modeAdapter;
         private final PlacementItemCostResolver itemCostResolver;
@@ -539,13 +540,16 @@ public final class ServerBlueprintPlacementManager {
         private Stage lastProgressStage;
         private int progressTicks;
 
-        private PlacementJob(
+        // 可见性为包内（而非 private）：同包的 PlacementJobTest 要构造真实作业并注入状态解析端口，
+        // 才能在没有方块注册表的纯 JVM 里驱动整条流水线。生产代码只有 submit 一个构造点；
+        // 同包新增调用点必须走评审——绕过 submit 就绕过了作用域 / 上限 / 队忙 / 区块预检。
+        PlacementJob(
             EntityPlayerMP player,
             Request request,
             WorldServer world,
             ScopedPlacementCursor cursor,
             PlacementBounds bounds,
-            LegacyBlockStateAdapter stateAdapter,
+            PlacementStateResolver stateAdapter,
             MinecraftTileEntityDataAdapter tileEntityAdapter,
             PlacementModeAdapter modeAdapter,
             PlacementItemCostResolver itemCostResolver) throws IOException {
@@ -563,7 +567,7 @@ public final class ServerBlueprintPlacementManager {
             this.originals = new RollbackLedger(world.getSaveHandler().getWorldDirectory().toPath());
         }
 
-        private void closeLedger() {
+        void closeLedger() {
             try {
                 originals.close();
             } catch (IOException failure) {
@@ -571,7 +575,7 @@ public final class ServerBlueprintPlacementManager {
             }
         }
 
-        private void step() {
+        void step() {
             try {
                 if (cancelRequested) {
                     // 受理点已确认未越过写入边界，且取消与 tick 同在服务端主线程：此处无需再判定
