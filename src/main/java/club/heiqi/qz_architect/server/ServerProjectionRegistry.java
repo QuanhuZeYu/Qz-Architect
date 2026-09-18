@@ -38,6 +38,7 @@ import club.heiqi.qz_architect.integration.minecraft.PlacementItemCostResolver;
 import club.heiqi.qz_architect.integration.minecraft.PlacementModeAdapter;
 import club.heiqi.qz_architect.integration.minecraft.PlacementStateResolver;
 import club.heiqi.qz_architect.integration.minecraft.PlacementModeAdapterFactory;
+import club.heiqi.qz_architect.integration.minecraft.material.MaterialSources;
 import club.heiqi.qz_architect.integration.minecraft.RequiredItemStack;
 import club.heiqi.qz_architect.integration.minecraft.RollbackNoticeStore;
 import club.heiqi.qz_architect.integration.minecraft.TransformedPlacementCursor;
@@ -131,7 +132,7 @@ public final class ServerProjectionRegistry {
     }
 
     /** 生产出口：走已注册的网络通道。 */
-    private static final TerminalReceipt DEFAULT_TERMINAL_RECEIPT = new TerminalReceipt() {
+    private static final TerminalReceipt NETWORK_TERMINAL_RECEIPT = new TerminalReceipt() {
 
         @Override
         public void send(EntityPlayerMP player, Receipt receipt) {
@@ -139,8 +140,28 @@ public final class ServerProjectionRegistry {
         }
     };
 
-    /** 终态回执出口；同包用例可替换（生产路径恒为默认实现）。 */
-    private TerminalReceipt terminalReceipt = DEFAULT_TERMINAL_RECEIPT;
+    /**
+     * 终态回执出口；同包用例可替换。<b>null ＝ 未注入</b>（此时由
+     * {@link #effectiveTerminalReceipt()} 回落网络层出口）。
+     *
+     * <p><b>为什么默认实现不是字段初值</b>：{@link #INSTANCE} 是静态字段，它在任何"默认实例字段"
+     * 之前构造，那一刻读到的值还是 null——生产因此拿到一个 null 端口，每一次终态收口都抛 NPE 并被
+     * {@link #notifySettled} 吞成 ERROR（独立审查实测：{@code terminalReceipt=null
+     * DEFAULT=...@b9b00e0 same=false}）。所有用例都靠注入记录器，因此两边都全绿。
+     * 现在改成"取值时回落"，与初始化顺序无关。</p>
+     */
+    private TerminalReceipt terminalReceipt;
+
+    /**
+     * @return 当前生效的终态回执出口：注入口优先，未注入时回落网络层出口——<b>恒不为 null</b>
+     *
+     * <p>包内可见是为了让用例能直接钉住"不注入时也一定有出口"：这条缺陷的形态是"用例全绿而生产
+     * 每次收口都失败"，光靠"调用不抛"抓不到（异常在 {@link #notifySettled} 内部就被吞了）。</p>
+     */
+    TerminalReceipt effectiveTerminalReceipt() {
+        TerminalReceipt port = terminalReceipt;
+        return port != null ? port : NETWORK_TERMINAL_RECEIPT;
+    }
 
     private final LegacyBlockStateAdapter stateAdapter = new LegacyBlockStateAdapter();
     private final MinecraftTileEntityDataAdapter tileEntityAdapter = new MinecraftTileEntityDataAdapter();
@@ -489,7 +510,14 @@ public final class ServerProjectionRegistry {
                         return escrowAndPersist(
                             target,
                             required,
-                            modeAdapter,
+                            (escrowPlayer, escrowRequired, escrowBuffer) -> {
+                                // 材料来源扩展点优先：接管的来源排在默认物品栏语义之前
+                                //（蓝图 §3 第 7 项；全部来源都不接管时才回落当前 GameType）
+                                PlacementModeAdapter.Escrow provided = MaterialSources.provide(
+                                    escrowPlayer, escrowRequired, escrowBuffer);
+                                return provided != null ? provided : modeAdapter.escrowMaterials(
+                                    escrowPlayer, escrowRequired, escrowBuffer);
+                            },
                             player,
                             new PersistSink() {
 
@@ -985,7 +1013,8 @@ public final class ServerProjectionRegistry {
     private void notifySettled(
         EntityPlayerMP player, Operation operation, long projectionId, Status status, ResultDetail detail) {
         try {
-            terminalReceipt.send(player, Receipt.settled(operation, status, projectionId, detail));
+            effectiveTerminalReceipt().send(
+                player, Receipt.settled(operation, status, projectionId, detail));
         } catch (RuntimeException | LinkageError failure) {
             QzArchitect.LOG.error("Could not deliver the terminal receipt of " + operation
                 + " for projection " + projectionId + " (" + status + ")", failure);
@@ -1441,6 +1470,18 @@ public final class ServerProjectionRegistry {
         Status escrow(Projection projection, MaterialRequirements required);
     }
 
+    /**
+     * 材料托管入口：把差额材料搬进容器并给出撤销凭据。
+     *
+     * <p>它把"材料从哪来"抽成一个函数面：默认实现是当前 GameType 的物品栏语义；材料来源扩展点
+     *（{@link MaterialSources}）接管的则是别的来源（箱子 / 抽屉 / ME 网络，蓝图 §3 第 7 项）。</p>
+     */
+    interface MaterialProvider {
+
+        PlacementModeAdapter.Escrow provide(
+            EntityPlayerMP player, MaterialRequirements required, MaterialBuffer buffer);
+    }
+
     /** 落盘入口：生产实现写世界存档目录；用例可注入恒定失败以覆盖撤销分支。 */
     interface PersistSink {
 
@@ -1459,22 +1500,22 @@ public final class ServerProjectionRegistry {
      *
      * @param projection  目标投影（容器与清单都在它身上）
      * @param required    需求（按身份聚合）
-     * @param modeAdapter 模式适配器（决定材料从哪来、怎么搬）
-     * @param player      发起填充的玩家
-     * @param persist     落盘入口
+     * @param provider 材料来源（默认物品栏语义，或扩展点接管的来源）
+     * @param player   发起填充的玩家
+     * @param persist  落盘入口
      * @return null 表示托管成立；否则是让本次填充失败的状态码
      */
     static Status escrowAndPersist(
         Projection projection,
         MaterialRequirements required,
-        PlacementModeAdapter modeAdapter,
+        MaterialProvider provider,
         EntityPlayerMP player,
         PersistSink persist) {
         // 清单先记：它表达"这份投影需要什么"，与这次是否搬得动无关——
         // 缺料时玩家正是靠它在面板上看到还差多少
         MaterialIdentities.recordManifest(projection.getManifest(), required);
         PlacementModeAdapter.Escrow outcome =
-            modeAdapter.escrowMaterials(player, required, projection.getBuffer());
+            provider.provide(player, required, projection.getBuffer());
         if (!outcome.getVerdict().isSufficient()) {
             QzArchitect.LOG.warn(
                 "Blueprint projection {} was not filled: {}",

@@ -324,7 +324,12 @@ public class PlacementJobTest {
 
         // 玩家参数传 null：替身不碰物品栏（真实搬运由 PlacementInventoryLogicTest 覆盖）
         Status failed = ServerProjectionRegistry.escrowAndPersist(
-            projection, required, adapter, null, new PersistSink() {
+            projection,
+            required,
+            (escrowPlayer, escrowRequired, escrowBuffer) ->
+                adapter.escrowMaterials(escrowPlayer, escrowRequired, escrowBuffer),
+            null,
+            new PersistSink() {
 
                 @Override
                 public boolean persist(Projection ignored) {
@@ -339,7 +344,12 @@ public class PlacementJobTest {
 
         // 对照：落盘成功时容器必须保留——否则"退回"这条断言可能只是因为托管压根没写进去
         Status accepted = ServerProjectionRegistry.escrowAndPersist(
-            projection, required, adapter, null, new PersistSink() {
+            projection,
+            required,
+            (escrowPlayer, escrowRequired, escrowBuffer) ->
+                adapter.escrowMaterials(escrowPlayer, escrowRequired, escrowBuffer),
+            null,
+            new PersistSink() {
 
                 @Override
                 public boolean persist(Projection ignored) {
@@ -1009,7 +1019,12 @@ public class PlacementJobTest {
                 // 直接复用生产实现：清单登记、短缺判定与落盘撤销都在 escrowAndPersist 里，
                 // 替身只提供一个"落盘恒成功"的入口
                 return ServerProjectionRegistry.escrowAndPersist(
-                    projection, required, modeAdapter, player, new PersistSink() {
+                    projection,
+                    required,
+                    (escrowPlayer, escrowRequired, escrowBuffer) ->
+                        modeAdapter.escrowMaterials(escrowPlayer, escrowRequired, escrowBuffer),
+                    player,
+                    new PersistSink() {
 
                         @Override
                         public boolean persist(Projection ignored) {

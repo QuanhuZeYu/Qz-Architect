@@ -40,6 +40,7 @@ import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.Operation;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.OperationRequest;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.ProjectionReadout;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.Receipt;
+import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.ResultDetail;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.Status;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.View;
 import club.heiqi.qz_architect.server.ServerProjectionRegistry.ReceiptSink;
@@ -798,9 +799,24 @@ public class PlacementPlatformWiringTest {
     }
 
     private static void resetTerminalReceipt() throws Exception {
-        Field defaults = ServerProjectionRegistry.class.getDeclaredField("DEFAULT_TERMINAL_RECEIPT");
-        defaults.setAccessible(true);
-        setTerminalReceipt((ServerProjectionRegistry.TerminalReceipt) defaults.get(null));
+        // null ＝ 生产状态（不注入，走网络层兜底）
+        setTerminalReceipt(null);
+    }
+
+    /**
+     * <b>不注入时也一定有一个终态出口</b>。
+     *
+     * <p>独立审查实测：静态初始化顺序让注册表实例先构造，那一刻"默认出口"字段还是 null——生产里
+     * 每次终态收口都抛 NPE 并被吞成 ERROR（材料不足 / 冲突 / 回滚失败永远到不了玩家），而所有用例
+     * 都靠注入记录器，因此全绿。这条换一个可断言的形态：出口由
+     * {@code effectiveTerminalReceipt()} 解析，未注入时回落网络层，恒不为 null。</p>
+     */
+    @Test
+    public void theEffectiveTerminalReceiptIsNeverNull() throws Exception {
+        resetTerminalReceipt();
+
+        assertNotNull("不注入时也必须有一个出口：端口为 null 时每次终态收口都会抛 NPE 被吞成 ERROR",
+            manager().effectiveTerminalReceipt());
     }
 
     // ------------------------------------------------------------------ 装配

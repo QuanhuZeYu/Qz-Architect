@@ -9,6 +9,7 @@ import club.heiqi.qz_architect.integration.minecraft.VanillaWorldCaptureAdapter;
 import club.heiqi.qz_architect.integration.minecraft.gate.ContainerGateAdapters;
 import club.heiqi.qz_architect.integration.minecraft.material.MaterialCostAdapters;
 import club.heiqi.qz_architect.integration.minecraft.state.BlockStateAdapters;
+import club.heiqi.qz_architect.integration.minecraft.material.MaterialSources;
 import club.heiqi.qz_architect.integration.minecraft.te.TileEntityCodecs;
 import club.heiqi.qz_architect.item.ArchitectItems;
 import club.heiqi.qz_architect.network.BlueprintCaptureNetwork;
@@ -76,6 +77,7 @@ public class CommonProxy {
         MaterialCostAdapters.freeze();
         ContainerGateAdapters.freeze();
         TileEntityCodecs.freeze();
+        MaterialSources.freeze();
         // 创建扩展点的内置贡献者**最后注册**：询问顺序 ＝ 注册顺序，因此第三方（preInit/init 注册）
         // 排在它前面 —— 「第三方可接管、原版兜底」是顺序的产物，不是特权（同 VanillaContainerGate 形态）
         BlueprintCaptureAdapters.register(VanillaWorldCaptureAdapter.INSTANCE);
