@@ -9,6 +9,8 @@ import club.heiqi.qz_architect.blueprint.capture.BlueprintCaptureAdapters;
 import club.heiqi.qz_architect.blueprint.capture.DenseBlueprintCellSource;
 import club.heiqi.qz_architect.blueprint.io.QzbpBinaryCodec;
 import club.heiqi.qz_architect.blueprint.io.QzbpCodec;
+import club.heiqi.qz_architect.blueprint.job.BlueprintJobStage;
+import club.heiqi.qz_architect.blueprint.job.JobLifecycle;
 import club.heiqi.qz_architect.blueprint.model.BlueprintHeader;
 import club.heiqi.qz_architect.blueprint.model.BlueprintState;
 import club.heiqi.qz_architect.blueprint.model.ContentId;
@@ -100,11 +102,7 @@ public final class ServerBlueprintCaptureManager {
 
     private final class CaptureJob {
 
-        private enum Stage {
-            CHUNKS,
-            CELLS,
-            DONE
-        }
+        // 阶段改由统一生命周期枚举表达（捕获侧只有 SCANNING / ENCODING / 终态三种取值）
 
         private final EntityPlayerMP player;
         private final Request request;
@@ -120,7 +118,7 @@ public final class ServerBlueprintCaptureManager {
         private final int minChunkZ;
         private final int maxChunkZ;
 
-        private Stage stage = Stage.CHUNKS;
+        private final JobLifecycle lifecycle = new JobLifecycle(BlueprintJobStage.CREATED);
         private int chunkX;
         private int chunkZ;
         private long cellIndex;
@@ -185,14 +183,18 @@ public final class ServerBlueprintCaptureManager {
             maxChunkZ = request.getMaxZ() >> 4;
             chunkX = minChunkX;
             chunkZ = minChunkZ;
+            // 作业一建好就进入扫描阶段（CREATED 不停留）；此后每次状态迁移都是取消的受理点
+            lifecycle.advanceTo(BlueprintJobStage.SCANNING);
         }
 
         private void step() {
-            if (stage == Stage.DONE) {
+            if (lifecycle.isTerminal()) {
                 return;
             }
             if (cancellation.isCancelled()) {
-                stage = Stage.DONE;
+                // 迁移点受理取消：仍是静默结束（不回报终态）——本批只把「阶段」换成显式生命周期，
+                // 行为不变；「取消必须回报终态」属协议面，留给后续批次与 wire 一起改
+                lifecycle.advanceTo(BlueprintJobStage.CANCELLED);
                 return;
             }
             Status scopeFailure = scopeFailure(player, request);
@@ -201,7 +203,7 @@ public final class ServerBlueprintCaptureManager {
                 return;
             }
             try {
-                if (stage == Stage.CHUNKS) {
+                if (lifecycle.stage() == BlueprintJobStage.SCANNING) {
                     checkChunks();
                 } else {
                     captureCell();
@@ -233,7 +235,7 @@ public final class ServerBlueprintCaptureManager {
                 processed++;
             }
             if (chunkX > maxChunkX) {
-                stage = Stage.CELLS;
+                lifecycle.advanceTo(BlueprintJobStage.ENCODING);
             }
         }
 
@@ -274,21 +276,24 @@ public final class ServerBlueprintCaptureManager {
         }
 
         private void stop() {
-            if (stage != Stage.DONE) {
+            if (!lifecycle.isTerminal()) {
                 finish(Result.failure(Status.CAPTURE_FAILED));
             }
         }
 
         private void finish(Result result) {
-            if (stage == Stage.DONE) {
+            if (lifecycle.isTerminal()) {
                 return;
             }
-            stage = Stage.DONE;
+            // 成功与失败分别落到两个终态（此前都写成 DONE，区分不开——生命周期枚举顺手把这件事说清了）
+            lifecycle.advanceTo(result.getStatus() == Status.SUCCESS
+                ? BlueprintJobStage.DONE
+                : BlueprintJobStage.FAILED);
             completion.complete(result);
         }
 
         private boolean isDone() {
-            return stage == Stage.DONE;
+            return lifecycle.isTerminal();
         }
     }
 
