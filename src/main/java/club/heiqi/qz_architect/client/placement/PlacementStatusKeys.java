@@ -1,31 +1,40 @@
 package club.heiqi.qz_architect.client.placement;
 
+import club.heiqi.qz_architect.blueprint.projection.ProjectionState;
+import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.Operation;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.Status;
 
 /**
- * 放置终态 / 中止原因 / 作业阶段到语言键的映射。
+ * 回执结果码 / 投影状态 / 操作码到语言键的映射。
  *
- * <p>集中为纯类，使「每个状态码都有文案键」可被单测遍历验证；controller 不再持有 private switch
- *（阶段 B 计划 v2 的 D6）。键必须与 {@code assets/qz_architect/lang/*.lang} 一一对应。</p>
+ * <p>集中为纯类，使「每个取值都有文案键」可被单测遍历验证（形参是枚举，遍历即覆盖）；
+ * 键必须与 {@code assets/qz_architect/lang/*.lang} 一一对应。</p>
+ *
+ * <p><b>作业阶段码映射已下线</b>：投影模型不再向客户端发"作业阶段"——投影状态加进度已经表达
+ * "建到哪了"，多一张阶段码表就多一处需要两端同步的契约（且它已经没有任何产生点）。</p>
  */
 public final class PlacementStatusKeys {
 
     private PlacementStatusKeys() {}
 
     /**
-     * @param status 终态码
+     * @param status 回执结果码
      * @return 语言键
      */
     public static String keyOf(Status status) {
         switch (status) {
             case SUCCESS:
                 return "qz_architect.placement.result.success";
+            case PROJECTION_NOT_FOUND:
+                return "qz_architect.placement.result.projection_not_found";
             case OWNER_ONLY:
                 return "qz_architect.placement.result.owner_only";
-            case WORLD_CHANGED:
-                return "qz_architect.placement.result.world_changed";
-            case BUSY:
-                return "qz_architect.placement.result.busy";
+            case STATE_NOT_ALLOWED:
+                return "qz_architect.placement.result.state_not_allowed";
+            case STALE_BATCH:
+                return "qz_architect.placement.result.stale_batch";
+            case NOT_IMPLEMENTED:
+                return "qz_architect.placement.result.not_implemented";
             case BLUEPRINT_INVALID:
                 return "qz_architect.placement.result.blueprint_invalid";
             case BLUEPRINT_TOO_LARGE:
@@ -50,8 +59,8 @@ public final class PlacementStatusKeys {
                 return "qz_architect.placement.result.failed";
             case ROLLBACK_FAILED:
                 return "qz_architect.placement.result.rollback_failed";
-            case CANCELLED:
-                return "qz_architect.placement.result.cancelled";
+            case WORLD_CHANGED:
+                return "qz_architect.placement.result.world_changed";
             case SERVER_STORAGE_UNAVAILABLE:
                 return "qz_architect.placement.result.server_storage_unavailable";
             default:
@@ -60,50 +69,41 @@ public final class PlacementStatusKeys {
     }
 
     /**
-     * @param reason 中止被拒原因码（见 PlacementCancelPolicy）
+     * 成功回执的文案按<b>操作</b>取（"创建成功"与"填充已受理"是两句不同的话）。
+     *
+     * @param operation 操作码
      * @return 语言键
      */
-    public static String cancelReasonKey(int reason) {
-        switch (reason) {
-            case 1:
-                return "qz_architect.placement.cancel.written";
-            case 3:
-                return "qz_architect.placement.cancel.id_mismatch";
+    public static String operationKey(Operation operation) {
+        switch (operation) {
+            case CREATE:
+                return "qz_architect.placement.result.projection_created";
+            case FILL:
+                return "qz_architect.placement.result.fill_accepted";
+            case CANCEL:
+                return "qz_architect.placement.result.projection_cancelled";
+            case REMOVE:
+            case REEDIT:
+            case MOVE:
             default:
-                return "qz_architect.placement.cancel.no_job";
+                return "qz_architect.placement.result.operation_ok";
         }
     }
 
     /**
-     * @param stageCode    服务端作业阶段码（{@code Stage.wireCode()}：显式稳定码，不再等于枚举序号）
+     * @param state 投影状态
      * @return 语言键
      */
-    public static String stageKey(int stageCode) {
-        switch (stageCode) {
-            case 0:
-                return "qz_architect.placement.stage.preflight";
-            case 1:
-                return "qz_architect.placement.stage.snapshot";
-            case 2:
-                return "qz_architect.placement.stage.apply";
-            case 3:
-                return "qz_architect.placement.stage.finalize";
-            case 4:
-                return "qz_architect.placement.stage.verify";
-            case 5:
-                return "qz_architect.placement.stage.notify";
-            case 6:
-                return "qz_architect.placement.stage.rollback";
-            case 7:
-                return "qz_architect.placement.stage.rollback_finalize";
-            case 8:
-                return "qz_architect.placement.stage.rollback_verify";
-            case 9:
-                return "qz_architect.placement.stage.rollback_notify";
-            case 10:
-                return "qz_architect.placement.stage.done";
+    public static String projectionStateKey(ProjectionState state) {
+        switch (state) {
+            case MARKED:
+                return "qz_architect.placement.projection.state.marked";
+            case BUILDING:
+                return "qz_architect.placement.projection.state.building";
+            case COMPLETE:
+                return "qz_architect.placement.projection.state.complete";
             default:
-                return "qz_architect.placement.stage.unknown";
+                return "qz_architect.placement.projection.state.unknown";
         }
     }
 }

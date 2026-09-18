@@ -67,37 +67,23 @@ public final class ClientProxy extends CommonProxy {
     }
 
     @Override
-    public void onPlacementAccepted(long requestId) {
+    public void onProjectionReceipt(BlueprintPlacementProtocol.Receipt receipt) {
         if (placementController != null) {
-            placementController.onPlacementAccepted(requestId);
+            placementController.onProjectionReceipt(receipt);
         }
     }
 
     @Override
-    public void onPlacementResult(BlueprintPlacementProtocol.Result result) {
+    public void onProjectionView(BlueprintPlacementProtocol.View view) {
         if (placementController != null) {
-            placementController.onPlacementResult(result);
+            placementController.onProjectionView(view);
         }
     }
 
     @Override
-    public void onPlacementDetail(BlueprintPlacementProtocol.PreflightDetail detail) {
+    public void onProjectionProgress(long projectionId, long done, long total) {
         if (placementController != null) {
-            placementController.onPlacementDetail(detail);
-        }
-    }
-
-    @Override
-    public void onPlacementProgress(long requestId, int stage, long done, long total) {
-        if (placementController != null) {
-            placementController.onPlacementProgress(requestId, stage, done, total);
-        }
-    }
-
-    @Override
-    public void onPlacementCancelRejected(long requestId, int reason) {
-        if (placementController != null) {
-            placementController.onPlacementCancelRejected(requestId, reason);
+            placementController.onProjectionProgress(projectionId, done, total);
         }
     }
 

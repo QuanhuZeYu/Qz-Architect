@@ -42,7 +42,6 @@ public final class ClientPlacementSession {
     private float pitchOffset;
     private long requestId;
     private long submitStartedMillis;
-    private boolean cancelRequested;
 
     /** 层规格轴；-1 表示未指定（满域）。 */
     private int layerAxis = -1;
@@ -319,13 +318,11 @@ public final class ClientPlacementSession {
         }
         this.requestId = requestId;
         submitStartedMillis = System.currentTimeMillis();
-        cancelRequested = false;
     }
 
     public void endSubmit() {
         requestId = 0L;
         submitStartedMillis = 0L;
-        cancelRequested = false;
     }
 
     /**
@@ -349,22 +346,6 @@ public final class ClientPlacementSession {
      */
     public boolean isSubmitExpired(long nowMillis, long timeoutMillis) {
         return isSubmitting() && timeoutMillis > 0L && submitElapsedMillis(nowMillis) >= timeoutMillis;
-    }
-
-    /** 标记已请求中止（等待服务端裁决）。 */
-    public void markCancelRequested() {
-        if (isSubmitting()) {
-            cancelRequested = true;
-        }
-    }
-
-    /** @return 是否正在等待中止裁决 */
-    public boolean isCancelRequested() {
-        return cancelRequested;
-    }
-
-    public void clearCancelRequested() {
-        cancelRequested = false;
     }
 
     /** @return 是否指定了层规格 */

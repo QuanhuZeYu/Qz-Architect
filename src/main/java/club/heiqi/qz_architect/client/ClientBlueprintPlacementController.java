@@ -37,11 +37,14 @@ import club.heiqi.qz_architect.client.screen.BlueprintPlacementScreen;
 import club.heiqi.qz_architect.integration.minecraft.LegacyBlockStateAdapter;
 import club.heiqi.qz_architect.network.BlueprintPlacementNetwork;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol;
-import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.Cancel;
-import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.LayerSpec;
-import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.PreflightDetail;
+import club.heiqi.qz_architect.blueprint.placement.LayerSpan;
+import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.CreateRequest;
+import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.Operation;
+import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.OperationRequest;
+import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.ProjectionReadout;
+import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.Receipt;
+import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.View;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.Progress;
-import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.Result;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.ResultDetail;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.Status;
 import club.heiqi.uilib.ui.screen.UiScreenManager;
@@ -70,9 +73,20 @@ public final class ClientBlueprintPlacementController {
     private BlueprintPlacementScreen placementScreen;
     private BlueprintBrowserScreen browserScreen;
     private PlacementGhostStats ghostStats = PlacementGhostStats.EMPTY;
-    private PreflightDetail preflightDetail;
+    /** 服务端权威的投影视图（观测域；只读，不驱动状态迁移）。 */
+    private View projectionView;
     private Progress placementProgress;
     private ResultDetail lastFailureDetail = ResultDetail.none();
+    /**
+     * 当前投影 id：面板上的「填充建造 / 取消投影」作用于它。
+     *
+     * <p>取值来源是"最近创建或最近操作过的那一份"；批 A2 的投影控制台面板会把它换成列表选择。
+     * 视图刷新时若这份投影已不在服务端列表里（被别人取消 / 移除），这里会随之为 0——
+     * 面板因此不会对着一个已经不存在的投影发指令。</p>
+     */
+    private long currentProjectionId;
+    /** 最近一次填充使用的批次号（单调递增，见 {@link #fillProjection()}）。 */
+    private long lastFillBatchId;
     private long nextRequestId = 1L;
 
     /**
@@ -598,9 +612,12 @@ public final class ClientBlueprintPlacementController {
             requestId = 1L;
         }
         session.beginSubmit(requestId);
-        preflightDetail = null;
+        projectionView = null;
+        currentProjectionId = 0L;
         placementProgress = null;
         lastFailureDetail = ResultDetail.none();
+        projectionView = null;
+        currentProjectionId = 0L;
         refreshScreen("qz_architect.placement.status.submitting");
         PlacementBounds bounds = session.getBounds();
         byte[] qzbp = session.getQzbp();
@@ -613,7 +630,7 @@ public final class ClientBlueprintPlacementController {
             return;
         }
         try {
-            BlueprintPlacementNetwork.sendRequest(new BlueprintPlacementProtocol.Request(
+            BlueprintPlacementNetwork.sendCreate(new CreateRequest(
                 requestId,
                 session.getDimension(),
                 bounds.minX(),
@@ -623,12 +640,55 @@ public final class ClientBlueprintPlacementController {
                 session.getPlacementMode(),
                 session.getTransform(),
                 session.hasLayer()
-                    ? new LayerSpec(session.getLayerAxis(), session.getLayerStart(), session.getLayerEnd())
+                    ? new LayerSpan(session.getLayerAxis(), session.getLayerStart(), session.getLayerEnd())
                     : null,
                 qzbp));
         } catch (RuntimeException failure) {
             session.endSubmit();
-            QzArchitect.LOG.error("Could not send blueprint placement request", failure);
+            QzArchitect.LOG.error("Could not send the projection create request", failure);
+            refreshScreen("qz_architect.placement.status.send_failed");
+        }
+    }
+
+    /**
+     * 「填充建造」按钮：给当前投影发一次填充。
+     *
+     * <p>批次号必须<b>严格递增</b>（幂等键 = 投影 id + 批次号）：重复投递同一批次会被服务端回
+     * {@code STALE_BATCH}，不产生第二次建造。用毫秒时间戳并按本地记录抬升，既单调又跨会话不回退。</p>
+     */
+    public void fillProjection() {
+        if (currentProjectionId <= 0L) {
+            notifyFeedback(true, "qz_architect.placement.projection.none");
+            return;
+        }
+        long batchId = Math.max(System.currentTimeMillis(), lastFillBatchId + 1L);
+        try {
+            BlueprintPlacementNetwork.sendOperation(OperationRequest.fill(currentProjectionId, batchId));
+            lastFillBatchId = batchId;
+            refreshScreen("qz_architect.placement.status.filling");
+        } catch (RuntimeException failure) {
+            QzArchitect.LOG.error("Could not send the projection fill request", failure);
+            refreshScreen("qz_architect.placement.status.send_failed");
+        }
+    }
+
+    /**
+     * 「取消投影」按钮：终结当前投影。
+     *
+     * <p>取消<b>不动世界</b>（不变量 P4）：已建成的块留在原地，材料不退。归属者专属，非归属者会被
+     * 服务端拒绝成 {@code OWNER_ONLY}。</p>
+     */
+    public void cancelProjection() {
+        if (currentProjectionId <= 0L) {
+            notifyFeedback(true, "qz_architect.placement.projection.none");
+            return;
+        }
+        try {
+            BlueprintPlacementNetwork.sendOperation(
+                OperationRequest.of(currentProjectionId, Operation.CANCEL));
+            refreshScreen("qz_architect.placement.status.cancelling");
+        } catch (RuntimeException failure) {
+            QzArchitect.LOG.error("Could not send the projection cancel request", failure);
             refreshScreen("qz_architect.placement.status.send_failed");
         }
     }
@@ -642,20 +702,14 @@ public final class ClientBlueprintPlacementController {
         if (session == null) {
             return;
         }
-        if (!session.isSubmitting()) {
-            clearSession();
-            minecraft.displayGuiScreen(null);
+        if (session.isSubmitting()) {
+            // 创建请求已发出、回执未到：此刻丢弃会话会让"服务端已经建好投影、客户端却以为自己没提交"
+            // 两边不一致。等回执（本地超时是兜底，见 onClientTick）。
+            refreshScreen("qz_architect.placement.status.submitting");
             return;
         }
-        // 提交中：请求服务端裁决（P2：只在写入边界前受理）；被拒时保持会话，作业仍在继续
-        session.markCancelRequested();
-        try {
-            BlueprintPlacementNetwork.sendCancel(new Cancel(session.getRequestId()));
-            refreshScreen("qz_architect.placement.status.cancelling");
-        } catch (RuntimeException failure) {
-            QzArchitect.LOG.warn("Could not send blueprint placement cancel", failure);
-            refreshScreen("qz_architect.placement.status.send_failed");
-        }
+        clearSession();
+        minecraft.displayGuiScreen(null);
     }
 
     /**
@@ -803,92 +857,108 @@ public final class ClientBlueprintPlacementController {
     }
 
     /**
-     * 受理确认（S2C）：受理与终态分离（P6）。只刷新状态行，会话继续处于提交态。
+     * 投影回执（S2C 指令域）：创建与五个操作的统一答复。
      *
-     * @param requestId 请求 id
-     */
-    public void onPlacementAccepted(long requestId) {
-        if (session == null || session.getRequestId() != requestId) {
-            QzArchitect.LOG.warn("Ignoring stale placement acceptance for request " + requestId);
-            return;
-        }
-        refreshScreen("qz_architect.placement.status.accepted");
-    }
-
-    public void onPlacementResult(Result result) {
-        Status status = result.getStatus();
-        if (session == null || session.getRequestId() != result.getRequestId()) {
-            QzArchitect.LOG.warn(
-                "Ignoring stale placement result {} for request {}",
-                status,
-                Long.valueOf(result.getRequestId()));
-            return;
-        }
-        if (status == Status.SUCCESS) {
-            notifyFeedback(false, PlacementStatusKeys.keyOf(status), Long.valueOf(result.getChangedBlocks()));
-            clearSession();
-            minecraft.displayGuiScreen(null);
-            return;
-        }
-
-        session.endSubmit();
-        lastFailureDetail = result.getDetail();
-        String key = PlacementStatusKeys.keyOf(status);
-        notifyFeedback(status != Status.CANCELLED, key);
-        refreshScreen(key);
-        if (status == Status.ROLLBACK_FAILED || status == Status.CANCELLED) {
-            // 这两种终态之后没有可继续的作业：清会话，避免留下无法推进的提交态
-            clearSession();
-            minecraft.displayGuiScreen(null);
-        }
-    }
-
-    /**
-     * 服务端预检明细快照（观测域）：只更新读数，不驱动状态迁移（I4）。
+     * <p><b>创建成功 = 提交结束</b>：投影已经移交给服务端（用户 2026-09-18 语义「提交即移交」），
+     * 玩家不再拥有编辑权，本地会话随之关闭；要改必须走「再编辑」（批 A2）。</p>
      *
-     * @param detail 明细
+     * @param receipt 回执
      */
-    public void onPlacementDetail(PreflightDetail detail) {
-        if (session == null || session.getRequestId() != detail.getRequestId()) {
+    public void onProjectionReceipt(Receipt receipt) {
+        if (receipt.getOperation() == Operation.CREATE) {
+            if (session == null || session.getRequestId() != receipt.getRequestId()) {
+                QzArchitect.LOG.warn(
+                    "Ignoring stale projection create receipt for request " + receipt.getRequestId());
+                return;
+            }
+            if (receipt.getStatus() == Status.SUCCESS) {
+                currentProjectionId = receipt.getProjectionId();
+                lastFailureDetail = ResultDetail.none();
+                session.endSubmit();
+                notifyFeedback(
+                    false,
+                    "qz_architect.placement.result.projection_created",
+                    Long.valueOf(receipt.getProjectionId()));
+                clearSession();
+                minecraft.displayGuiScreen(null);
+                return;
+            }
+            session.endSubmit();
+            lastFailureDetail = receipt.getDetail();
+            String failureKey = PlacementStatusKeys.keyOf(receipt.getStatus());
+            notifyFeedback(true, failureKey);
+            refreshScreen(failureKey);
             return;
         }
-        preflightDetail = detail;
-    }
 
-    /**
-     * 服务端阶段内进度（观测域）：丢帧、跳号、乱序都不影响作业正确性（I4）。
-     *
-     * @param requestId 请求 id
-     * @param stage     阶段码（服务端 {@code Stage.wireCode()}：显式稳定码）
-     * @param done      已完成步数
-     * @param total     总步数
-     */
-    public void onPlacementProgress(long requestId, int stage, long done, long total) {
-        if (session == null || session.getRequestId() != requestId) {
-            return;
+        // 操作回执：只做反馈，不改会话（会话在创建成功时就结束了）
+        String key = PlacementStatusKeys.keyOf(receipt.getStatus());
+        if (receipt.getStatus() == Status.SUCCESS) {
+            lastFailureDetail = ResultDetail.none();
+            notifyFeedback(false, PlacementStatusKeys.operationKey(receipt.getOperation()));
+        } else {
+            lastFailureDetail = receipt.getDetail();
+            notifyFeedback(true, key);
         }
-        placementProgress = new Progress(requestId, stage, done, total);
-    }
-
-    /**
-     * 中止被拒（S2C）：作业仍在继续，会话保持。
-     *
-     * @param requestId 请求 id
-     * @param reason    原因码
-     */
-    public void onPlacementCancelRejected(long requestId, int reason) {
-        if (session == null || session.getRequestId() != requestId) {
-            return;
-        }
-        session.clearCancelRequested();
-        String key = PlacementStatusKeys.cancelReasonKey(reason);
-        notifyFeedback(true, key);
         refreshScreen(key);
     }
 
-    /** @return 最近一次服务端预检明细；无则 null */
-    public PreflightDetail getPreflightDetail() {
-        return preflightDetail;
+    /**
+     * 投影视图同步（S2C 观测域）：只更新读数，不驱动状态迁移。
+     *
+     * <p>「当前投影」随视图收敛：视图里没有它了（被取消 / 移除 / 是别的服务端建的）就换一个，
+     * 避免面板对着已经不存在的投影发指令。</p>
+     *
+     * @param view 投影视图
+     */
+    public void onProjectionView(View view) {
+        if (view == null) {
+            return;
+        }
+        projectionView = view;
+        if (currentProjectionId > 0L && !containsProjection(view, currentProjectionId)) {
+            currentProjectionId = 0L;
+        }
+        if (currentProjectionId <= 0L && !view.getProjections().isEmpty()) {
+            // 本地没有"当前投影"时（刚登录、或投影是别人建的），取服务端列表的第一项作为默认目标；
+            // 批 A2 的投影控制台面板会把它换成显式列表选择
+            currentProjectionId = view.getProjections().get(0).getId();
+        }
+    }
+
+    /**
+     * 建造进度（S2C realtime 通道）：丢帧、跳号、乱序都不影响正确性。
+     *
+     * <p>只接受当前投影的进度：多投影并存时，别的投影的读数不该覆盖面板上那一行。</p>
+     *
+     * @param projectionId 投影 id
+     * @param done         已推进格数
+     * @param total        作用域总格数
+     */
+    public void onProjectionProgress(long projectionId, long done, long total) {
+        if (projectionId != currentProjectionId) {
+            return;
+        }
+        placementProgress = new Progress(projectionId, done, total);
+    }
+
+    private static boolean containsProjection(View view, long projectionId) {
+        for (ProjectionReadout readout : view.getProjections()) {
+            if (readout.getId() == projectionId) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** @return 最近一次服务端投影视图；无则 null */
+    public View getProjectionView() {
+        return projectionView;
+    }
+
+    /** @return 面板操作的目标投影 id；0 表示当前没有可操作的投影 */
+    public long getCurrentProjectionId() {
+        return currentProjectionId;
     }
 
     /** @return 最近一次进度读数；无则 null */
@@ -896,7 +966,7 @@ public final class ClientBlueprintPlacementController {
         return placementProgress;
     }
 
-    /** @return 最近一次终态的定位载荷 */
+    /** @return 最近一次回执的定位载荷 */
     public ResultDetail getLastFailureDetail() {
         return lastFailureDetail;
     }
@@ -1177,9 +1247,12 @@ public final class ClientBlueprintPlacementController {
         sessionWorld = null;
         placementScreen = null;
         ghostStats = PlacementGhostStats.EMPTY;
-        preflightDetail = null;
+        projectionView = null;
+        currentProjectionId = 0L;
         placementProgress = null;
         lastFailureDetail = ResultDetail.none();
+        projectionView = null;
+        currentProjectionId = 0L;
     }
 
     /**

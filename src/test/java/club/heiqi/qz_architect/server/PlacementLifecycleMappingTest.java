@@ -10,8 +10,8 @@ import org.junit.Test;
 import club.heiqi.qz_architect.blueprint.job.BlueprintJobStage;
 import club.heiqi.qz_architect.blueprint.job.JobLifecycle;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.Status;
-import club.heiqi.qz_architect.server.ServerBlueprintPlacementManager.PlacementJob.Stage;
-import club.heiqi.qz_architect.server.ServerBlueprintPlacementManager.Settlement;
+import club.heiqi.qz_architect.server.ServerProjectionRegistry.BuildJob.Stage;
+import club.heiqi.qz_architect.server.ServerProjectionRegistry.Settlement;
 
 /**
  * <b>放置相位 → 统一生命周期的映射必须与真实流水线自洽</b>（S9-2 的纯逻辑那一半）。
@@ -57,35 +57,40 @@ public class PlacementLifecycleMappingTest {
         }
     }
 
-    /** 结果码 → 终止语义：只有 SUCCESS 与 CANCELLED 是专门语义，其余一律失败。 */
+    /**
+     * 结果码 → 终止语义：只有 SUCCESS 是成功语义，其余一律失败。
+     *
+     * <p><b>取消语义在投影模型里消失了</b>：旧模型的"取消作业"要求尚未越过写入边界，越过了就拒绝，
+     * 因此结果码里有一个专门的 CANCELLED；投影模型里"取消投影"是投影级终态（已建成的块留在原地），
+     * 执行器走的是"中止不回滚"，与结果码无关。删掉这条断言是因为它断言的对象已经不存在，
+     * 而不是因为它不成立。</p>
+     */
     @Test
     public void statusMapsOntoSettlement() {
-        assertEquals(Settlement.SUCCESS, ServerBlueprintPlacementManager.settlementOf(Status.SUCCESS));
-        assertEquals(Settlement.CANCELLED, ServerBlueprintPlacementManager.settlementOf(Status.CANCELLED));
+        assertEquals(Settlement.SUCCESS, ServerProjectionRegistry.settlementOf(Status.SUCCESS));
         assertEquals(Settlement.FAILURE,
-            ServerBlueprintPlacementManager.settlementOf(Status.PLACEMENT_FAILED));
+            ServerProjectionRegistry.settlementOf(Status.PLACEMENT_FAILED));
         assertEquals(Settlement.FAILURE,
-            ServerBlueprintPlacementManager.settlementOf(Status.ROLLBACK_FAILED));
+            ServerProjectionRegistry.settlementOf(Status.ROLLBACK_FAILED));
     }
 
-    /** 四种终止语义各自的统一终态；未知语义必须抛而不是猜一个。 */
+    /** 三种终止语义各自的统一终态；未知语义必须抛而不是猜一个。 */
     @Test
     public void settlementMapsOntoTheRightTerminalStage() {
-        assertEquals(BlueprintJobStage.DONE, ServerBlueprintPlacementManager.terminalStage(Settlement.SUCCESS));
-        assertEquals(BlueprintJobStage.FAILED, ServerBlueprintPlacementManager.terminalStage(Settlement.FAILURE));
-        assertEquals(BlueprintJobStage.CANCELLED, ServerBlueprintPlacementManager.terminalStage(Settlement.CANCELLED));
-        assertEquals("停机放弃与取消同终态：世界已被同步回滚、玩家没拿到回执",
-            BlueprintJobStage.CANCELLED, ServerBlueprintPlacementManager.terminalStage(Settlement.ABANDONED));
+        assertEquals(BlueprintJobStage.DONE, ServerProjectionRegistry.terminalStage(Settlement.SUCCESS));
+        assertEquals(BlueprintJobStage.FAILED, ServerProjectionRegistry.terminalStage(Settlement.FAILURE));
+        assertEquals("停机放弃与投影取消同终态：世界没有被还原成\u300c没发生过\u300d，玩家也没拿到回执",
+            BlueprintJobStage.CANCELLED, ServerProjectionRegistry.terminalStage(Settlement.ABANDONED));
         assertThrows("空语义必须抛", IllegalArgumentException.class,
-            () -> ServerBlueprintPlacementManager.terminalStage(null));
+            () -> ServerProjectionRegistry.terminalStage(null));
     }
 
     /**
      * <b>真实流水线的每一条终止边都必须能走通矩阵</b>——这是第一版缺的那一半。
      *
      * <p>覆盖的是真实可发生的组合：成功只在通知相位结算；失败在预检/快照/写入/收口/回滚链都能结算；
-     * 取消只在未写入的相位（受理点保证不越过写入边界）；<b>停机放弃可发生在任何相位</b>（服务端停止时
-     * 同步回滚，不经过 {@code complete()}），包括回滚链中途。</p>
+     * <b>停机放弃与投影取消都可发生在任何相位</b>——停机放弃是服务端停止时同步回滚（不经过
+     * {@code complete()}），投影取消是投影级终态（中止但不回滚）。</p>
      */
     @Test
     public void everyRealSettlementSettlesLegally() {
@@ -96,13 +101,6 @@ public class PlacementLifecycleMappingTest {
             Stage.ROLLBACK, Stage.ROLLBACK_FINALIZE, Stage.ROLLBACK_VERIFY, Stage.ROLLBACK_NOTIFY };
         for (Stage phase : failurePhases) {
             settleAt(phase, Settlement.FAILURE, BlueprintJobStage.FAILED);
-        }
-
-        // 取消受理要求「尚未写入」（requestCancel 的判据），而写入从 APPLY 起步 ⇒ 真实相位集只有这三个
-        // （独立审查指出第一版把它们写宽到 FINALIZE/VERIFY/NOTIFY，与注释口径不符）
-        Stage[] cancelPhases = { Stage.PREFLIGHT, Stage.SNAPSHOT, Stage.APPLY };
-        for (Stage phase : cancelPhases) {
-            settleAt(phase, Settlement.CANCELLED, BlueprintJobStage.CANCELLED);
         }
 
         Stage[] abandonedPhases = {
@@ -125,7 +123,7 @@ public class PlacementLifecycleMappingTest {
         JobLifecycle lifecycle = projecting(Stage.PREFLIGHT, Stage.SNAPSHOT, Stage.APPLY, Stage.ROLLBACK);
         assertEquals(BlueprintJobStage.ROLLING_BACK, lifecycle.stage());
 
-        lifecycle.advanceTo(ServerBlueprintPlacementManager.terminalStage(Settlement.ABANDONED));
+        lifecycle.advanceTo(ServerProjectionRegistry.terminalStage(Settlement.ABANDONED));
 
         assertEquals(BlueprintJobStage.CANCELLED, lifecycle.stage());
     }
@@ -177,7 +175,7 @@ public class PlacementLifecycleMappingTest {
     /** 按流水线的投影语义推进到某个相位，再按该终止语义收口并断言终态。 */
     private static void settleAt(Stage phase, Settlement settlement, BlueprintJobStage expected) {
         JobLifecycle lifecycle = projecting(pathTo(phase));
-        BlueprintJobStage terminal = ServerBlueprintPlacementManager.terminalStage(settlement);
+        BlueprintJobStage terminal = ServerProjectionRegistry.terminalStage(settlement);
         assertEquals(settlement + " 的统一终态", expected, terminal);
         if (terminal == BlueprintJobStage.DONE) {
             lifecycle.finish(true);

@@ -16,7 +16,7 @@ import club.heiqi.qz_architect.network.BlueprintPlacementNetwork;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol;
 import club.heiqi.qz_architect.server.ServerBlueprintCaptureManager;
 import club.heiqi.qz_architect.server.ServerBlueprintLimitRegistry;
-import club.heiqi.qz_architect.server.ServerBlueprintPlacementManager;
+import club.heiqi.qz_architect.server.ServerProjectionRegistry;
 import cpw.mods.fml.common.event.FMLInitializationEvent;
 import cpw.mods.fml.common.event.FMLLoadCompleteEvent;
 import cpw.mods.fml.common.event.FMLPostInitializationEvent;
@@ -43,7 +43,7 @@ public class CommonProxy {
 
     public void init(FMLInitializationEvent event) {
         ServerBlueprintCaptureManager.getInstance().register();
-        ServerBlueprintPlacementManager.getInstance().register();
+        ServerProjectionRegistry.getInstance().register();
         ServerBlueprintLimitRegistry.getInstance().register();
     }
 
@@ -88,53 +88,42 @@ public class CommonProxy {
         event.registerServerCommand(new QzArchitectCommand(ServerConfigMutationService.fromBootstrap()));
         // 清扫上一次运行崩溃 / 强杀留下的溢出账本临时件：它们只在正常终结时删除，
         // 体积与作用域同阶（现上限下约 600 MB 级），留着就是纯垃圾
-        ServerBlueprintPlacementManager.getInstance().cleanOrphanedLedgers(event.getServer());
+        ServerProjectionRegistry.getInstance().onServerStarted(event.getServer());
     }
 
     public void serverStopping(FMLServerStoppingEvent event) {
         ServerBlueprintCaptureManager.getInstance().onServerStopping();
-        ServerBlueprintPlacementManager.getInstance().onServerStopping();
+        ServerProjectionRegistry.getInstance().onServerStopping();
         ServerBlueprintLimitRegistry.getInstance().clear();
     }
 
     /**
-     * 服务端受理确认（S2C）：受理与终态分离，收到它只表示作业已建立。
+     * 投影回执（S2C，指令域）：创建与五个操作的唯一答复。
      *
-     * @param requestId 请求 id
+     * <p><b>为什么创建与操作共用一条回执</b>：客户端需要把答复对上是"哪一次的什么请求"，
+     * 而创建时还没有投影 id。回执里同时带操作码、结果码、投影 id 与创建请求 id，一张表就能对上。</p>
+     *
+     * @param receipt 回执
      */
-    public void onPlacementAccepted(long requestId) {}
+    public void onProjectionReceipt(BlueprintPlacementProtocol.Receipt receipt) {}
 
     /**
-     * 服务端唯一终态（S2C）。
+     * 投影视图同步（S2C，观测域）。
      *
-     * @param result 终态（含定位载荷）
+     * <p>读数一律以它为准（蓝图 §5：投影是唯一真源，客户端不自行推断）。</p>
+     *
+     * @param view 投影视图
      */
-    public void onPlacementResult(BlueprintPlacementProtocol.Result result) {}
+    public void onProjectionView(BlueprintPlacementProtocol.View view) {}
 
     /**
-     * 服务端预检明细快照（S2C，观测域）。
+     * 建造进度（S2C，realtime，可丢弃）。
      *
-     * @param detail 明细
+     * @param projectionId 投影 id
+     * @param done         已推进格数
+     * @param total        作用域总格数
      */
-    public void onPlacementDetail(BlueprintPlacementProtocol.PreflightDetail detail) {}
-
-    /**
-     * 服务端阶段内进度（S2C，观测域，可丢弃）。
-     *
-     * @param requestId 请求 id
-     * @param stage     阶段码（服务端 {@code Stage.wireCode()}：显式稳定码）
-     * @param done      已完成步数
-     * @param total     总步数
-     */
-    public void onPlacementProgress(long requestId, int stage, long done, long total) {}
-
-    /**
-     * 中止被拒（S2C，控制域）：作业仍在继续。
-     *
-     * @param requestId 请求 id
-     * @param reason    拒绝原因
-     */
-    public void onPlacementCancelRejected(long requestId, int reason) {}
+    public void onProjectionProgress(long projectionId, long done, long total) {}
 
     /**
      * 服务端下发本玩家的生效蓝图上限（S2C）。

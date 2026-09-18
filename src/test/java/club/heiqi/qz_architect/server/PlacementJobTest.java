@@ -15,6 +15,7 @@ import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 
 import org.junit.Test;
@@ -48,12 +49,12 @@ import club.heiqi.qz_architect.integration.minecraft.PlacementItemCostResolver;
 import club.heiqi.qz_architect.integration.minecraft.PlacementModeAdapterFactory;
 import club.heiqi.qz_architect.integration.minecraft.PlacementStateResolver;
 import club.heiqi.qz_architect.integration.minecraft.TransformedPlacementCursor;
-import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.Request;
-import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.Result;
+import club.heiqi.qz_architect.blueprint.projection.Projection;
+import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.ResultDetail;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.Status;
-import club.heiqi.qz_architect.server.ServerBlueprintPlacementManager.Completion;
-import club.heiqi.qz_architect.server.ServerBlueprintPlacementManager.PlacementJob;
-import club.heiqi.qz_architect.server.ServerBlueprintPlacementManager.PlacementJob.Stage;
+import club.heiqi.qz_architect.server.ServerProjectionRegistry.BuildSettled;
+import club.heiqi.qz_architect.server.ServerProjectionRegistry.BuildJob;
+import club.heiqi.qz_architect.server.ServerProjectionRegistry.BuildJob.Stage;
 import cpw.mods.fml.common.gameevent.TickEvent;
 import net.minecraft.block.Block;
 import net.minecraft.entity.Entity;
@@ -88,7 +89,7 @@ import sun.misc.Unsafe;
  *
  * <p><b>边界（如实声明）</b>：① 世界是空壳（{@code isAirBlock} 默认恒真、写入可按开关丢弃，用来制造「写失败」），
  * 所以不校验真实方块写入与回滚内容；② 走的是直接构造作业，<b>不覆盖</b> {@code submit} 的受理校验
- * （作用域 / 上限 / 队忙 / 区块预检）；③ 终态断言读的是作业的终态回报端口（{@link Completion}）——那正是生产侧接
+ * （作用域 / 上限 / 队忙 / 区块预检）；③ 终态断言读的是作业的终态回报端口（{@link BuildSettled}）——那正是生产侧接
  * 网络层的同一个端口，因此「作业报了什么终态」被真实覆盖，「这一帧怎么编码上线」不在本类覆盖面内。</p>
  */
 public class PlacementJobTest {
@@ -134,8 +135,8 @@ public class PlacementJobTest {
         ShellWorld world = world(0, dir);
         ShellPlayer player = player(server, world, "tester", 0);
         ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
-        Request request = request(allAirBlueprint(16));
-        PlacementJob job = job(player, world, request, state -> new ResolvedState(SHELL_BLOCK, 0));
+        Projection target = blueprintProjection(allAirBlueprint(16));
+        BuildJob job = job(player, world, target, state -> new ResolvedState(SHELL_BLOCK, 0));
 
         for (int tick = 0; tick < 64 && !isDone(job); tick++) {
             job.step();
@@ -148,7 +149,7 @@ public class PlacementJobTest {
         // 用例名与 javadoc 声称「不写世界、不记账」，这里补上对应断言（第 47 路审查 F6：此前叙事大于断言）
         assertEquals("没有可放置内容时不得写世界", 0, world.blocks.size());
         assertEquals("没有可放置内容时不得记账", 0L, ledgerSize(job));
-        assertEquals("回报的终态码", Status.NOTHING_PLACEABLE, recorder.result.getStatus());
+        assertEquals("回报的终态码", Status.NOTHING_PLACEABLE, recorder.status);
         job.closeLedger();
     }
 
@@ -168,11 +169,11 @@ public class PlacementJobTest {
         ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
         RecordingModeAdapter adapter = new RecordingModeAdapter();
 
-        PlacementJob job = job(player, world, forcedRequest(), new FakeCursor(2, 2, 2),
+        BuildJob job = job(player, world, forcedProjection(), new FakeCursor(2, 2, 2),
             state -> new ResolvedState(SHELL_BLOCK, 0), adapter);
         drive(job, 64);
 
-        assertEquals("必须成功收口", Status.SUCCESS, recorder.result.getStatus());
+        assertEquals("必须成功收口", Status.SUCCESS, recorder.status);
         assertEquals("成功路径必须恰好扣一次材料", 1, adapter.consumeCalls);
         assertSame("扣减必须带上作业自己聚合出的需求清单（不是另造一份空清单）",
             readField(job, "requiredItems"), adapter.consumed);
@@ -195,11 +196,11 @@ public class PlacementJobTest {
         ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
         RecordingModeAdapter adapter = new RecordingModeAdapter();
 
-        PlacementJob job = job(player, world, forcedRequest(), new FakeCursor(2, 2, 2),
+        BuildJob job = job(player, world, forcedProjection(), new FakeCursor(2, 2, 2),
             state -> new ResolvedState(SHELL_BLOCK, 0), adapter);
         drive(job, 64);
 
-        assertEquals("失败必须如实成码", Status.PLACEMENT_FAILED, recorder.result.getStatus());
+        assertEquals("失败必须如实成码", Status.PLACEMENT_FAILED, recorder.status);
         assertEquals("失败路径不得扣材料", 0, adapter.consumeCalls);
         job.closeLedger();
     }
@@ -218,20 +219,23 @@ public class PlacementJobTest {
         ShellWorld world = world(0, dir);
         ShellPlayer player = player(server, world, "tester", 0);
         ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
-        PlacementJob job = job(player, world, forcedRequest(), new FakeCursor(2, 2, 2),
+        BuildJob job = job(player, world, forcedProjection(), new FakeCursor(2, 2, 2),
             state -> new ResolvedState(SHELL_BLOCK, 0));
         drive(job, 64);
         assertEquals("前置：作业必须真的写过世界", 8, world.blocks.size());
 
-        ServerBlueprintPlacementManager manager = ServerBlueprintPlacementManager.getInstance();
-        setField(manager, ServerBlueprintPlacementManager.class, "activeJob", job);
+        ServerProjectionRegistry manager = ServerProjectionRegistry.getInstance();
+        // 旧模型只有一个 activeJob 字段；投影模型是在途执行器的表（投影 id -> 执行器）。
+        // 注入方式随之改为"往表里放一份"——jobs 是 final 字段，读引用后 put，不替换字段本身。
+        Map<Long, BuildJob> jobs = jobsOf(manager);
+        jobs.put(Long.valueOf(job.requestId()), job);
         try {
             manager.onServerStopping();
+            // 断言必须在 try 内：finally 会清表，放在它之后就恒真了（第 50 路审查 O-1）
+            assertTrue("停机后必须释放执行器", jobs.isEmpty());
         } finally {
-            setField(manager, ServerBlueprintPlacementManager.class, "activeJob", null);
+            jobs.clear();
         }
-
-        assertNull("停机后必须释放作业", readField(manager, "activeJob"));
         assertEquals("停机回滚必须把写入的格还原", 0, world.blocks.size());
         List<RollbackNotice> notices = RollbackNoticeStore.read(dir);
         assertEquals("停机路径必须留下一条留痕", 1, notices.size());
@@ -255,12 +259,12 @@ public class PlacementJobTest {
         ShellWorld world = world(0, dir);
         ShellPlayer player = player(server, world, "tester", 0);
         ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
-        PlacementJob job = job(player, world, forcedRequest(), new FakeCursor(2, 2, 2),
+        BuildJob job = job(player, world, forcedProjection(), new FakeCursor(2, 2, 2),
             state -> new ResolvedState(SHELL_BLOCK, 0));
         drive(job, 64);
         assertEquals("前置：作业必须真的写过世界", 8, world.blocks.size());
 
-        RollbackNotice notice = ServerBlueprintPlacementManager.incompleteStopNotice(
+        RollbackNotice notice = ServerProjectionRegistry.incompleteStopNotice(
             job, new IllegalStateException("停机回滚抛出"));
 
         assertNotNull("兜底分支必须仍然产出留痕，不能是 null", notice);
@@ -286,20 +290,21 @@ public class PlacementJobTest {
         ShellWorld world = world(0, dir);
         ShellPlayer player = player(server, world, "tester", 0);
         ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
-        PlacementJob job = job(player, world, forcedRequest(), new FakeCursor(2, 2, 2),
+        BuildJob job = job(player, world, forcedProjection(), new FakeCursor(2, 2, 2),
             state -> new ResolvedState(SHELL_BLOCK, 0));
         drive(job, 64);
         assertEquals("前置：作业必须真的写过世界", 8, world.blocks.size());
 
-        setField(job, PlacementJob.class, "lifecycle", null);
-        ServerBlueprintPlacementManager manager = ServerBlueprintPlacementManager.getInstance();
-        setField(manager, ServerBlueprintPlacementManager.class, "activeJob", job);
+        setField(job, BuildJob.class, "lifecycle", null);
+        ServerProjectionRegistry manager = ServerProjectionRegistry.getInstance();
+        Map<Long, BuildJob> jobs = jobsOf(manager);
+        jobs.put(Long.valueOf(job.requestId()), job);
         try {
             manager.onServerStopping();
-            // 断言必须在 try 内：finally 会把 activeJob 清掉，放在它之后就恒真了（第 50 路审查 O-1）
-            assertNull("停机后必须释放作业", readField(manager, "activeJob"));
+            // 断言必须在 try 内：finally 会清表，放在它之后就恒真了（第 50 路审查 O-1）
+            assertTrue("停机后必须释放执行器", jobs.isEmpty());
         } finally {
-            setField(manager, ServerBlueprintPlacementManager.class, "activeJob", null);
+            jobs.clear();
         }
 
         List<RollbackNotice> notices = RollbackNoticeStore.read(dir);
@@ -308,8 +313,16 @@ public class PlacementJobTest {
         job.closeLedger();
     }
 
+    /** 读注册表的在途执行器表（final 字段，读引用后由调用方 put/clear）。 */
+    @SuppressWarnings("unchecked")
+    private static Map<Long, BuildJob> jobsOf(ServerProjectionRegistry manager) throws Exception {
+        Field field = ServerProjectionRegistry.class.getDeclaredField("jobs");
+        field.setAccessible(true);
+        return (Map<Long, BuildJob>) field.get(manager);
+    }
+
     /** 读作业的统一生命周期阶段（接线的可观测结果）。 */
-    private static BlueprintJobStage lifecycleStage(PlacementJob job) throws Exception {
+    private static BlueprintJobStage lifecycleStage(BuildJob job) throws Exception {
         Object lifecycle = readField(job, "lifecycle");
         return (BlueprintJobStage) lifecycle.getClass().getMethod("stage").invoke(lifecycle);
     }
@@ -328,7 +341,7 @@ public class PlacementJobTest {
         world.air = false;
         ShellPlayer player = player(server, world, "tester", 0);
         ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
-        PlacementJob job = job(player, world, request(allAirBlueprint(16)),
+        BuildJob job = job(player, world, blueprintProjection(allAirBlueprint(16)),
             state -> new ResolvedState(SHELL_BLOCK, 0));
 
         List<String> phases = new ArrayList<String>();
@@ -347,7 +360,7 @@ public class PlacementJobTest {
         // 用例 javadoc 声称「不得进入回滚」，这里补上对应断言（第 47 路审查 F6）
         assertFalse("未写入即终态，不得进入回滚链，实测相位序列 " + phases, phases.contains("ROLLBACK"));
         assertEquals("未写入时不得记账", 0L, ledgerSize(job));
-        assertEquals("回报的终态码", Status.CONFLICT, recorder.result.getStatus());
+        assertEquals("回报的终态码", Status.CONFLICT, recorder.status);
         job.closeLedger();
     }
 
@@ -366,14 +379,14 @@ public class PlacementJobTest {
         ShellWorld world = world(0, dir);
         ShellPlayer player = player(server, world, "tester", 0);
         ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
-        PlacementJob job = job(player, world, forcedRequest(), new FakeCursor(2, 2, 2),
+        BuildJob job = job(player, world, forcedProjection(), new FakeCursor(2, 2, 2),
             state -> new ResolvedState(SHELL_BLOCK, 0));
         drive(job, 64);
 
         assertEquals("写入 → 校验 → 通知必须真的走完", true, isDone(job));
         assertNull("成功路径不得留下失败码", readField(job, "failureStatus"));
         assertEquals("成功必须恰好回报一次终态", 1, recorder.calls);
-        assertEquals("回报的终态码必须是 SUCCESS", Status.SUCCESS, recorder.result.getStatus());
+        assertEquals("回报的终态码必须是 SUCCESS", Status.SUCCESS, recorder.status);
         assertEquals("成功收口必须落到统一终态 DONE", BlueprintJobStage.DONE, lifecycleStage(job));
         assertEquals("八格都要被算作改动", 8L, readField(job, "changedBlocks"));
         assertEquals("空壳世界必须真的收到八次写入", 8, world.blocks.size());
@@ -398,7 +411,7 @@ public class PlacementJobTest {
         world.ignoreWrites = true;
         ShellPlayer player = player(server, world, "tester", 0);
         ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
-        PlacementJob job = job(player, world, forcedRequest(), new FakeCursor(2, 2, 2),
+        BuildJob job = job(player, world, forcedProjection(), new FakeCursor(2, 2, 2),
             state -> new ResolvedState(SHELL_BLOCK, 0));
 
         List<String> phases = new ArrayList<String>();
@@ -416,7 +429,7 @@ public class PlacementJobTest {
             String.valueOf(readField(job, "failureStage")));
         assertEquals("世界里没被改过，所以回滚完整、终态沿用原始失败码", "PLACEMENT_FAILED",
             String.valueOf(readField(job, "failureStatus")));
-        assertEquals("回报的终态码必须与回滚结论一致", Status.PLACEMENT_FAILED, recorder.result.getStatus());
+        assertEquals("回报的终态码必须与回滚结论一致", Status.PLACEMENT_FAILED, recorder.status);
         assertEquals("失败收口", BlueprintJobStage.FAILED, lifecycleStage(job));
         job.closeLedger();
     }
@@ -436,7 +449,7 @@ public class PlacementJobTest {
         world.ignoreMetadata = true;
         ShellPlayer player = player(server, world, "tester", 0);
         ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
-        PlacementJob job = job(player, world, forcedRequest(), new FakeCursor(2, 2, 2),
+        BuildJob job = job(player, world, forcedProjection(), new FakeCursor(2, 2, 2),
             state -> new ResolvedState(SHELL_BLOCK, 1));
 
         List<String> phases = new ArrayList<String>();
@@ -471,9 +484,8 @@ public class PlacementJobTest {
         ShellWorld world = world(0, dir);
         ShellPlayer player = player(server, world, "tester", 0);
         ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
-        Request request = new Request(13L, 0, 0, 64, 0, false, PlacementMode.STRICT,
-            OrthogonalTransform.identity(), null, allAirBlueprintQuietly(16));
-        PlacementJob job = job(player, world, request, new FakeCursor(2, 2, 2, true),
+        Projection target = projection(13L, false, allAirBlueprintQuietly(16));
+        BuildJob job = job(player, world, target, new FakeCursor(2, 2, 2, true),
             state -> new ResolvedState(SHELL_BLOCK, 0));
 
         job.step();
@@ -500,7 +512,7 @@ public class PlacementJobTest {
         ShellWorld world = world(0, dir);
         ShellPlayer player = player(server, world, "tester", 0);
         ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
-        PlacementJob job = job(player, world, forcedRequest(), new FakeCursor(2, 2, 2),
+        BuildJob job = job(player, world, forcedProjection(), new FakeCursor(2, 2, 2),
             state -> new ResolvedState(SHELL_BLOCK, 0));
         for (int tick = 0; tick < 64 && !"VERIFY".equals(String.valueOf(readField(job, "stage"))); tick++) {
             job.step();
@@ -514,9 +526,10 @@ public class PlacementJobTest {
         assertEquals("校验必须抓到世界被改动", "PLACEMENT_FAILED",
             String.valueOf(readField(job, "failureStatus")));
         assertEquals("失败必须定位在校验相位", "VERIFY", String.valueOf(readField(job, "failureStage")));
-        assertEquals("回报的终态码", Status.PLACEMENT_FAILED, recorder.result.getStatus());
-        assertEquals("回报的定位载荷必须指向校验相位", Integer.valueOf(Stage.VERIFY.wireCode()),
-            Integer.valueOf(recorder.result.getDetail().getStage()));
+        assertEquals("回报的终态码", Status.PLACEMENT_FAILED, recorder.status);
+        // 阶段码已下线（见 BuildJob.Stage 的说明）：校验相位的失败没有可指的位置，
+        // 定位载荷只能是"无定位"；相位本身仍可从作业内部读到（failureStage）
+        assertEquals("校验失败不能凭空造出一个位置", ResultDetail.Kind.NONE, recorder.detail.getKind());
         job.closeLedger();
     }
 
@@ -539,14 +552,14 @@ public class PlacementJobTest {
         world.ignoreAirWrites = true;
         ShellPlayer player = player(server, world, "tester", 0);
         ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
-        PlacementJob job = job(player, world, forcedRequest(), new FakeCursor(2, 2, 2),
+        BuildJob job = job(player, world, forcedProjection(), new FakeCursor(2, 2, 2),
             state -> new ResolvedState(SHELL_BLOCK, 1));
         drive(job, 64);
 
         assertEquals(true, isDone(job));
         assertEquals("回滚没还原就必须恰好回报一次终态", 1, recorder.calls);
         assertEquals("回滚没还原就必须如实报 ROLLBACK_FAILED", Status.ROLLBACK_FAILED,
-            recorder.result.getStatus());
+            recorder.status);
         assertEquals("世界仍留着写入的格", 8, world.blocks.size());
         job.closeLedger();
     }
@@ -571,7 +584,7 @@ public class PlacementJobTest {
         ShellPlayer player = player(server, world, "tester", 0);
         ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
 
-        PlacementJob job = job(player, world, forcedRequest(), new FakeCursor(2, 2, 2),
+        BuildJob job = job(player, world, forcedProjection(), new FakeCursor(2, 2, 2),
             state -> new ResolvedState(SHELL_BLOCK, 0));
         for (int tick = 0; tick < 64 && !"ROLLBACK_VERIFY".equals(String.valueOf(readField(job, "stage"))); tick++) {
             job.step();
@@ -585,7 +598,7 @@ public class PlacementJobTest {
 
         assertEquals(true, isDone(job));
         assertEquals("还原之后世界又变了，必须如实报回滚失败", Status.ROLLBACK_FAILED,
-            recorder.result.getStatus());
+            recorder.status);
         job.closeLedger();
     }
 
@@ -606,7 +619,7 @@ public class PlacementJobTest {
         world.ignoreWrites = true;
         ShellPlayer player = player(server, world, "tester", 0);
         ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
-        PlacementJob job = job(player, world, forcedRequest(), new FakeCursor(4, 4, 4),
+        BuildJob job = job(player, world, forcedProjection(), new FakeCursor(4, 4, 4),
             state -> new ResolvedState(SHELL_BLOCK, 0));
         for (int tick = 0; tick < 32 && !"ROLLBACK".equals(String.valueOf(readField(job, "stage"))); tick++) {
             job.step();
@@ -618,7 +631,7 @@ public class PlacementJobTest {
         drive(job, 32);
 
         assertEquals("账本读失败不得把回滚链拖成每条记录一个 tick（也不能卡死）", true, isDone(job));
-        assertEquals("读失败要如实报成回滚失败", Status.ROLLBACK_FAILED, recorder.result.getStatus());
+        assertEquals("读失败要如实报成回滚失败", Status.ROLLBACK_FAILED, recorder.status);
         assertEquals("终态必须只回报一次", 1, recorder.calls);
     }
 
@@ -637,7 +650,7 @@ public class PlacementJobTest {
         world.ignoreWrites = true;
         ShellPlayer player = player(server, world, "tester", 0);
         ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
-        PlacementJob job = job(player, world, forcedRequest(), new FakeCursor(2, 2, 2),
+        BuildJob job = job(player, world, forcedProjection(), new FakeCursor(2, 2, 2),
             state -> new ResolvedState(SHELL_BLOCK, 0));
         for (int tick = 0; tick < 32 && !"ROLLBACK".equals(String.valueOf(readField(job, "stage"))); tick++) {
             job.step();
@@ -654,14 +667,14 @@ public class PlacementJobTest {
     }
 
     /** 推着作业跑到终态（上限只用于防止活锁把测试挂死）。 */
-    private static void drive(PlacementJob job, int maxTicks) throws Exception {
+    private static void drive(BuildJob job, int maxTicks) throws Exception {
         for (int tick = 0; tick < maxTicks && !isDone(job); tick++) {
             job.step();
         }
     }
 
     /** 回滚账本条目数：证明 snapshot 真的记了账（审查的 M02 变异就活在这里）。 */
-    private static long ledgerSize(PlacementJob job) throws Exception {
+    private static long ledgerSize(BuildJob job) throws Exception {
         Object ledger = readField(job, "originals");
         return ((Number) ledger.getClass().getMethod("size").invoke(ledger)).longValue();
     }
@@ -747,10 +760,32 @@ public class PlacementJobTest {
         }
     }
 
-    /** 强制模式请求：空状态也会被真的写下去。 */
-    private static Request forcedRequest() {
-        return new Request(12L, 0, 0, 64, 0, true, PlacementMode.STRICT,
-            OrthogonalTransform.identity(), null, allAirBlueprintQuietly(16));
+    /** 强制模式投影：空状态也会被真的写下去。 */
+    private static Projection forcedProjection() {
+        return projection(12L, true, allAirBlueprintQuietly(16));
+    }
+
+    /**
+     * 投影替身。
+     *
+     * <p>阶段机只关心"锚点 / 姿态 / 强制位 / 蓝图"这四件事，因此归属者 / 维度 / 层规格固定成常量；
+     * 投影 id 由调用方给，用于把日志与断言对上同一份投影。</p>
+     */
+    private static Projection projection(long id, boolean force, byte[] qzbp) {
+        return new Projection(
+            id,
+            "00000000-0000-0000-0000-0000000000aa",
+            "Tester",
+            0,
+            0,
+            64,
+            0,
+            OrthogonalTransform.identity(),
+            null,
+            PlacementMode.STRICT,
+            force,
+            qzbp,
+            0L);
     }
 
     private static byte[] allAirBlueprintQuietly(int size) {
@@ -764,28 +799,28 @@ public class PlacementJobTest {
     // ------------------------------------------------------------------ 装配
 
     /** 非 static：终态记录器（{@link #recorder}）是每用例一份的实例状态。 */
-    private PlacementJob job(
+    private BuildJob job(
         ShellPlayer player,
         ShellWorld world,
-        Request request,
+        Projection projection,
         PlacementStateResolver resolver) throws Exception {
-        return job(player, world, request, null, resolver);
+        return job(player, world, projection, null, resolver);
     }
 
-    private PlacementJob job(
+    private BuildJob job(
         ShellPlayer player,
         ShellWorld world,
-        Request request,
+        Projection projection,
         PlacementCursorSource fakeCursor,
         PlacementStateResolver resolver) throws Exception {
-        return job(player, world, request, fakeCursor, resolver, PlacementModeAdapterFactory.forPlayer(player));
+        return job(player, world, projection, fakeCursor, resolver, PlacementModeAdapterFactory.forPlayer(player));
     }
 
     /** 同上，但注入指定的模式适配器（材料扣减口径要按适配器断言）。 */
-    private PlacementJob job(
+    private BuildJob job(
         ShellPlayer player,
         ShellWorld world,
-        Request request,
+        Projection projection,
         PlacementCursorSource fakeCursor,
         PlacementStateResolver resolver,
         PlacementModeAdapter modeAdapter) throws Exception {
@@ -798,14 +833,14 @@ public class PlacementJobTest {
             PlacementBounds bounds = PlacementBounds.at(
                 0, 64, 0, cursor.getDimensions().getSizeX(), cursor.getDimensions().getSizeY(),
                 cursor.getDimensions().getSizeZ());
-            return new PlacementJob(player, request, world, cursor, bounds, FAKE_IDENTITY, resolver,
+            return new BuildJob(player, projection, world, cursor, bounds, FAKE_IDENTITY, resolver,
                 new MinecraftTileEntityDataAdapter(), modeAdapter,
                 new PlacementItemCostResolver(), recorder);
         }
         Blueprint blueprint = club.heiqi.qz_architect.blueprint.placement.PlacementBlueprints
-            .decode(request.getQzbp(), club.heiqi.qz_architect.integration.ServerPlacementConfig.decodePolicy());
+            .decode(projection.getQzbp(), club.heiqi.qz_architect.integration.ServerPlacementConfig.decodePolicy());
         TransformedPlacementCursor transformed = new TransformedPlacementCursor(
-            blueprint, request.getTransform(), new LegacyBlockStateAdapter());
+            blueprint, projection.getTransform(), new LegacyBlockStateAdapter());
         PlacementScope scope = PlacementScope.full(
             transformed.getDimensions().getSizeX(),
             transformed.getDimensions().getSizeY(),
@@ -814,9 +849,9 @@ public class PlacementJobTest {
         PlacementBounds bounds = PlacementBounds.at(
             0, 64, 0, cursor.getDimensions().getSizeX(), cursor.getDimensions().getSizeY(),
             cursor.getDimensions().getSizeZ());
-        return new PlacementJob(
+        return new BuildJob(
             player,
-            request,
+            projection,
             world,
             cursor,
             bounds,
@@ -828,9 +863,8 @@ public class PlacementJobTest {
             recorder);
     }
 
-    private static Request request(byte[] qzbp) {
-        return new Request(11L, 0, 0, 64, 0, false, PlacementMode.STRICT,
-            OrthogonalTransform.identity(), null, qzbp);
+    private static Projection blueprintProjection(byte[] qzbp) {
+        return projection(11L, false, qzbp);
     }
 
     /** 全空气蓝图：没有任何可放置内容（用于「没有东西可放」与冲突路径）。 */
@@ -857,7 +891,7 @@ public class PlacementJobTest {
         return out.toByteArray();
     }
 
-    private static boolean isDone(PlacementJob job) throws Exception {
+    private static boolean isDone(BuildJob job) throws Exception {
         return "DONE".equals(String.valueOf(readField(job, "stage")));
     }
 
@@ -901,15 +935,19 @@ public class PlacementJobTest {
         }
     }
 
-    /** 终态回报端口的记录器（见 {@link #recorder}）。 */
-    private static final class Recorder implements Completion {
+    /** 终态端口的记录器（见 {@link #recorder}）。 */
+    private static final class Recorder implements BuildSettled {
 
-        private Result result;
+        private Status status;
+        private long changedBlocks;
+        private ResultDetail detail = ResultDetail.none();
         private int calls;
 
         @Override
-        public void complete(Result result) {
-            this.result = result;
+        public void settled(Status status, long changedBlocks, ResultDetail detail) {
+            this.status = status;
+            this.changedBlocks = changedBlocks;
+            this.detail = detail;
             this.calls++;
         }
     }

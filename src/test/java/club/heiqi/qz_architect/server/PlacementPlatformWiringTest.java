@@ -1,6 +1,7 @@
 package club.heiqi.qz_architect.server;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
@@ -26,18 +27,20 @@ import club.heiqi.qz_architect.blueprint.model.BlueprintState;
 import club.heiqi.qz_architect.blueprint.model.ContentId;
 import club.heiqi.qz_architect.blueprint.model.CubicCell;
 import club.heiqi.qz_architect.blueprint.model.PaletteIdVolume;
-import club.heiqi.qz_architect.blueprint.placement.PlacementCancelPolicy;
 import club.heiqi.qz_architect.blueprint.placement.PlacementMode;
+import club.heiqi.qz_architect.blueprint.projection.Projection;
+import club.heiqi.qz_architect.blueprint.projection.ProjectionState;
 import club.heiqi.qz_architect.blueprint.transform.OrthogonalTransform;
-import club.heiqi.qz_architect.network.BlueprintPlacementNetwork;
-import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.Cancel;
-import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.Request;
-import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.Result;
-import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.Status;
 import club.heiqi.qz_architect.integration.minecraft.RollbackNoticeStore;
-import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.CancelRejected;
-import club.heiqi.qz_architect.server.ServerBlueprintPlacementManager.CancelRejection;
-import club.heiqi.qz_architect.server.ServerBlueprintPlacementManager.Completion;
+import club.heiqi.qz_architect.network.BlueprintPlacementNetwork;
+import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.CreateRequest;
+import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.Operation;
+import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.OperationRequest;
+import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.ProjectionReadout;
+import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.Receipt;
+import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.Status;
+import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.View;
+import club.heiqi.qz_architect.server.ServerProjectionRegistry.ReceiptSink;
 import cpw.mods.fml.common.gameevent.PlayerEvent;
 import cpw.mods.fml.common.gameevent.TickEvent;
 import net.minecraft.block.Block;
@@ -58,18 +61,19 @@ import net.minecraft.world.storage.ISaveHandler;
 import sun.misc.Unsafe;
 
 /**
- * <b>放置受理级接线的仓内防线</b>——覆盖 {@code ServerBlueprintPlacementManager.submit} 的受理/拒绝语义。
+ * <b>投影受理级接线的仓内防线</b>——覆盖 {@code ServerProjectionRegistry.create} / {@code operate} 的
+ * 受理、拒绝与投影表语义。
  *
- * <p><b>为什么必须有它</b>：受理级此前在仓内<b>零覆盖</b>——回执（含拒绝码）全部在 {@code submit} 内部直连
- * 网络层，纯 JVM 里既没有通道也没有接缝，于是「作用域不符 / 队忙 / 超限 / 区块未加载 / 账本建不出来」
- * 这五条判据怎么改都不会有用例反应，而真实后果是「不该开工的请求被受理了」或「该拒绝的没拒绝」。
- * 捕获侧早就有同形的 {@code CapturePlatformWiringTest}，本类补上放置侧那一半。</p>
+ * <p><b>为什么必须有它</b>：受理级此前在仓内<b>零覆盖</b>——回执（含拒绝码）全部在受理方法内部直连
+ * 网络层，纯 JVM 里既没有通道也没有接缝，于是「作用域不符 / 超限 / 解码失败 / 投影不存在 / 非归属者 /
+ * 批次过期」这些判据怎么改都不会有用例反应，而真实后果是「不该创建的创建了」或「该拒绝的没拒绝」。
+ * 本类同时钉住<b>投影表</b>本身：多投影并存、取消后世界零变动、取消后文件真的消失。</p>
  *
  * <p><b>边界（如实声明）</b>：① 空壳世界一律空气、无 TE，因此不校验真实方块语义；② 纯 JVM 无方块注册表，
- * 生产状态解析器解不出目标状态 ⇒ 受理成功后的作业只会以 {@code PLACEMENT_FAILED} 收口，成功路径的终态码
- * 由 {@code PlacementJobTest}（注入解析端口）覆盖；③ 覆盖取消的「受理生效」与「id 不符不动作业」两条分支，**不覆盖**「越过写入边界后的取消拒绝」
- * （纯 JVM 走不到写入边界）与停机路径（后者由 {@code PlacementJobTest} 覆盖）；④ 空壳按本仓既有做法<b>每个
- * 接线用例自带一套</b>（{@code CapturePlatformWiringTest} 同款），不与作业级用例共享夹具。</p>
+ * 生产状态解析器解不出目标状态 ⇒ 填充后的建造只会以失败收口并让投影退回"待填充"（成功路径由
+ * {@code PlacementJobTest} 注入解析端口覆盖）；③ <b>不覆盖</b>网络收发本身（通道在纯 JVM 里不存在，
+ * 这里注入哑通道只为走通生产发送路径）；④ 空壳按本仓既有做法<b>每个接线用例自带一套</b>，
+ * 不与作业级用例共享夹具。</p>
  */
 public class PlacementPlatformWiringTest {
 
@@ -79,374 +83,363 @@ public class PlacementPlatformWiringTest {
     @Before
     public void captureChannel() throws Exception {
         channelBefore = channelField().get(null);
+        worldDirectoryBefore = registryWorldDirectory();
     }
 
-    /** 每个用例结束都还原静态通道并释放在途作业与账本，避免状态串场。 */
+    /** 每个用例结束都还原静态通道、投影表与在途执行器，避免状态串场。 */
     @After
     public void releaseActiveJob() throws Exception {
         channelField().set(null, channelBefore);
         manager().onServerStopping();
+        projectionsOf(manager()).clear();
+        jobsOf(manager()).clear();
+        setField(manager(), ServerProjectionRegistry.class, "worldDirectory", worldDirectoryBefore);
+        setField(manager(), ServerProjectionRegistry.class, "nextProjectionId", Long.valueOf(1L));
     }
 
     /**
-     * 作用域不符必须在<b>建作业之前</b>拒绝：同步回执，且不留下占用的作业。
+     * 作用域不符必须在<b>建投影之前</b>拒绝：同步回执，且投影表里不留东西。
      *
-     * <p>删掉 {@code submit} 里那次作用域预检后，本条会看到回执为 0 次或 {@code activeJob} 非空。</p>
+     * <p>删掉 {@code create} 里那次作用域预检后，本条会看到回执不是 WORLD_CHANGED、或投影表非空。</p>
      */
     @Test
-    public void rejectsOutOfScopeRequestBeforeCreatingJob() throws Exception {
-        ShellWorld world = world(0, temporaryDirectory());
+    public void rejectsOutOfScopeCreateBeforeCreatingAProjection() throws Exception {
+        File dir = temporaryDirectory();
+        ShellWorld world = world(0, dir);
         ShellPlayer player = player(server("tester"), world, "tester", 1);   // 请求维度 0、玩家维度 1
         ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
-        Recorder recorder = new Recorder();
+        useWorldDirectory(dir);
 
-        manager().submit(player, request(0, false, qzbp()), recorder);
+        ReceiptRecorder recorder = new ReceiptRecorder();
+        manager().create(player, createRequest(0, false), recorder);
 
-        assertEquals("拒绝必须同步回执", 1, recorder.calls);
-        assertEquals("维度不符", Status.WORLD_CHANGED, recorder.result.getStatus());
-        assertNull("被拒绝的请求不得留下在途作业", readField(manager(), "activeJob"));
+        assertEquals("维度不符必须回 WORLD_CHANGED", Status.WORLD_CHANGED, recorder.status());
+        assertTrue("被拒绝的请求不得留下投影", projectionsOf(manager()).isEmpty());
+        assertEquals("被拒绝的请求只回一帧", 1, recorder.calls);
     }
 
     /**
-     * 队忙：一个在途作业期间必须拒绝第二条请求，且第一条真的被受理（不是「谁都没开工」）。
+     * 超过该玩家生效上限的蓝图必须在<b>解码之前</b>拒绝。
      *
-     * <p>删掉队忙判据后，第二条会覆盖 {@code activeJob}——在途事务被顶掉，第一条的回滚依据再没人管。</p>
+     * <p>这条同时是"错误提示即操作指南"的落点：超限与"蓝图损坏"对玩家的下一步动作完全不同。</p>
      */
     @Test
-    public void rejectsBusyWhileAJobIsInFlight() throws Exception {
-        installChannel();
-        ShellWorld world = world(0, temporaryDirectory());
+    public void rejectsOversizedCreateBeforeDecoding() throws Exception {
+        File dir = temporaryDirectory();
+        ShellWorld world = world(0, dir);
         ShellPlayer player = player(server("tester"), world, "tester", 0);
-        ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
+        ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 8);   // 远小于蓝图
+        useWorldDirectory(dir);
 
-        Recorder first = new Recorder();
-        manager().submit(player, request(0, true, qzbp()), first);
-        assertNotNull("第一条请求必须真的被受理", readField(manager(), "activeJob"));
-        assertEquals("受理本身不产生终态", 0, first.calls);
+        ReceiptRecorder recorder = new ReceiptRecorder();
+        manager().create(player, createRequest(0, false), recorder);
 
-        Recorder second = new Recorder();
-        manager().submit(player, request(0, true, qzbp()), second);
-
-        assertEquals("队忙必须当场拒绝", 1, second.calls);
-        assertEquals(Status.BUSY, second.result.getStatus());
+        assertEquals(Status.BLUEPRINT_TOO_LARGE, recorder.status());
+        assertTrue("超限请求不得留下投影", projectionsOf(manager()).isEmpty());
     }
 
-    /** 超过该玩家生效上限的载荷必须拒绝，且不得先建作业。 */
-    @Test
-    public void rejectsOversizedRequestBeforeCreatingJob() throws Exception {
-        ShellWorld world = world(0, temporaryDirectory());
-        ShellPlayer player = player(server("tester"), world, "tester", 0);
-        ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 16);
-        Recorder recorder = new Recorder();
-
-        manager().submit(player, request(0, true, qzbp()), recorder);
-
-        assertEquals("超过生效上限必须拒绝", Status.BLUEPRINT_TOO_LARGE, recorder.result.getStatus());
-        assertNull("被拒绝的请求不得留下在途作业", readField(manager(), "activeJob"));
-    }
-
-    /**
-     * 解不开的载荷必须被拒绝，不得吞成空蓝图、更不得开工（服务器信任边界）。
-     *
-     * <p>实测口径：四个垃圾字节走的是解码器的通用失败路径 ⇒ {@code BLUEPRINT_INVALID}；
-     * {@code MALFORMED_BLUEPRINT} 留给「头部能读、结构层判定畸形」的载荷（如 TE 载荷越界）。</p>
-     */
+    /** 解不开的蓝图载荷必须如实成码，而不是落成"内部错误"。 */
     @Test
     public void rejectsUndecodablePayload() throws Exception {
-        ShellWorld world = world(0, temporaryDirectory());
+        File dir = temporaryDirectory();
+        ShellWorld world = world(0, dir);
         ShellPlayer player = player(server("tester"), world, "tester", 0);
         ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
-        Recorder recorder = new Recorder();
+        useWorldDirectory(dir);
 
-        manager().submit(player, request(0, true, new byte[] { 1, 2, 3, 4 }), recorder);
+        ReceiptRecorder recorder = new ReceiptRecorder();
+        manager().create(player, createRequest(0, false, new byte[] { 1, 2, 3, 4, 5, 6, 7, 8 }), recorder);
 
-        assertEquals("解不开的载荷必须被拒绝", Status.BLUEPRINT_INVALID, recorder.result.getStatus());
-        assertNull("被拒绝的请求不得留下在途作业", readField(manager(), "activeJob"));
-    }
-
-    /** 区块没确认就不得开工：拒绝码必须是 CHUNK_UNLOADED。 */
-    @Test
-    public void rejectsWhenChunksAreNotLoaded() throws Exception {
-        ShellWorld world = world(0, temporaryDirectory(), false);
-        ShellPlayer player = player(server("tester"), world, "tester", 0);
-        ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
-        Recorder recorder = new Recorder();
-
-        manager().submit(player, request(0, true, qzbp()), recorder);
-
-        assertEquals("区块没确认不得开工", Status.CHUNK_UNLOADED, recorder.result.getStatus());
-        assertNull("被拒绝的请求不得留下在途作业", readField(manager(), "activeJob"));
+        // 解不开的载荷落 BLUEPRINT_INVALID：MalformedBlueprintException 只覆盖"结构合法但内容非法"，
+        // 魔数不符属格式级失败（与旧受理口径一致，本次整族替换刻意不改这条分类）
+        assertEquals(Status.BLUEPRINT_INVALID, recorder.status());
+        assertTrue(projectionsOf(manager()).isEmpty());
     }
 
     /**
-     * 回滚账本建不出来必须拒绝，并单独成码——此前它会被报成「蓝图无效」，玩家会反复缩小蓝图重试。
+     * 创建成功：投影进入投影表、回执带上新 id、<b>并且真的落了盘</b>。
      *
-     * <p>做法：把「世界目录」给成一个普通文件 ⇒ {@code qz_architect/} 建不出来 ⇒ 受理点必须拦下。</p>
+     * <p>落盘断言是这条用例的重点：创建的全部意义就是"服务端持久化标记"。把 {@code ProjectionStore.save}
+     * 换成 {@code true} 之后，本条会看到世界目录下没有投影文件。</p>
      */
     @Test
-    public void rejectsWhenTheRollbackLedgerCannotBeCreated() throws Exception {
-        File notADirectory = File.createTempFile("placement-wiring", ".not-a-directory");
-        ShellWorld world = world(0, notADirectory);
+    public void createdProjectionIsPersistedAndReported() throws Exception {
+        File dir = temporaryDirectory();
+        ShellWorld world = world(0, dir);
         ShellPlayer player = player(server("tester"), world, "tester", 0);
         ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
-        Recorder recorder = new Recorder();
+        useWorldDirectory(dir);
 
-        manager().submit(player, request(0, true, qzbp()), recorder);
+        ReceiptRecorder recorder = new ReceiptRecorder();
+        manager().create(player, createRequest(0, false), recorder);
 
-        assertEquals("没有回滚依据就必须拒绝，且单独成码", Status.SERVER_STORAGE_UNAVAILABLE,
-            recorder.result.getStatus());
-        assertNull("被拒绝的请求不得留下在途作业", readField(manager(), "activeJob"));
+        assertEquals(Status.SUCCESS, recorder.status());
+        assertTrue("回执必须带上新投影 id", recorder.receipt.getProjectionId() > 0L);
+        assertEquals("创建回执必须能对上发起请求", 11L, recorder.receipt.getRequestId());
+        Projection created = projectionsOf(manager()).get(Long.valueOf(recorder.receipt.getProjectionId()));
+        assertNotNull("投影必须进入投影表", created);
+        assertEquals(ProjectionState.MARKED, created.getState());
+        assertEquals("投影必须记下归属者", player.getCommandSenderName(), created.getOwnerName());
+        assertEquals("投影必须落盘", 1, ProjectionStore.loadAll(dir).size());
+
+        View view = manager().buildView();
+        assertEquals("视图必须包含这份投影", 1, view.getProjections().size());
+        assertEquals(recorder.receipt.getProjectionId(), view.getProjections().get(0).getId());
     }
 
     /**
-     * 受理后的终态必须经<b>调用方给的端口</b>回来，并且作业被释放。
+     * <b>多投影并存</b>：两个玩家各建一份，互不覆盖（旧模型的全局唯一 activeJob 正是在这里退场）。
      *
-     * <p>本条钉的是「受理 → tick → 终态 → 端口 → 释放」这条接线：把 {@code submit} 里的端口绑定写错
-     * （退回直连网络层、或忘了把它交给作业），本条会看到 0 次回执或作业不释放。终态码在纯 JVM 里只能是
-     * {@code PLACEMENT_FAILED}（生产解析器要方块注册表，见类 javadoc 边界②），成功路径的终态码由
-     * {@code PlacementJobTest} 覆盖。</p>
+     * <p>把投影表换回"单字段"后本条会看到第二份覆盖第一份。</p>
      */
     @Test
-    public void acceptedRequestReportsItsTerminalThroughThePort() throws Exception {
-        installChannel();
-        ShellWorld world = world(0, temporaryDirectory());
-        ShellPlayer player = player(server("tester"), world, "tester", 0);
-        ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
-        Recorder recorder = new Recorder();
+    public void multipleProjectionsCoexist() throws Exception {
+        File dir = temporaryDirectory();
+        ShellWorld world = world(0, dir);
+        ShellPlayer first = player(server("tester"), world, "tester", 0);
+        ShellPlayer second = player(server("tester"), world, "other", 0);
+        ServerBlueprintLimitRegistry.getInstance().acceptRequest(first, 1 << 20);
+        ServerBlueprintLimitRegistry.getInstance().acceptRequest(second, 1 << 20);
+        useWorldDirectory(dir);
 
-        manager().submit(player, request(0, true, qzbp()), recorder);
-        assertNotNull("受理必须建起真实作业", readField(manager(), "activeJob"));
+        ReceiptRecorder firstRecorder = new ReceiptRecorder();
+        manager().create(first, createRequest(0, false), firstRecorder);
+        ReceiptRecorder secondRecorder = new ReceiptRecorder();
+        manager().create(second, createRequest(0, false), secondRecorder);
 
-        for (int tick = 0; tick < 64 && recorder.calls == 0; tick++) {
-            manager().onServerTick(tick());
-        }
-
-        assertEquals("终态必须恰好回报一次", 1, recorder.calls);
-        assertEquals(Status.PLACEMENT_FAILED, recorder.result.getStatus());
-        assertNull("终态后必须释放作业与账本", readField(manager(), "activeJob"));
+        assertEquals(Status.SUCCESS, firstRecorder.status());
+        assertEquals(Status.SUCCESS, secondRecorder.status());
+        assertTrue("两份投影的 id 必须不同",
+            firstRecorder.receipt.getProjectionId() != secondRecorder.receipt.getProjectionId());
+        assertEquals("两份投影必须同时在表里", 2, projectionsOf(manager()).size());
+        assertEquals("两份投影都要落盘", 2, ProjectionStore.loadAll(dir).size());
     }
 
     /**
-     * <b>回报端口抛异常不得改变作业终态，也不得让同一次作业重复回报。</b>
+     * <b>取消投影：投影消失，世界里一个方块都不动</b>（不变量 P4）。
      *
-     * <p>钉的是收口顺序（先落定终态、再回报）：把 {@code complete()} 里的回报提到 {@code stage = DONE}
-     * 之前，端口异常会逃进 {@code step()} 的兜底、被当成失败再走一遍收口 ⇒ 本例会看到多次回报或异常穿出
-     * tick 循环。真实后果是「玩家回执通道抖动，服务端把已收口的作业当成失败重做」。</p>
+     * <p>本条同时钉住"文件也删了"：只从内存表里移除会让投影在下次启动时复活。</p>
      */
     @Test
-    public void throwingCompletionPortDoesNotResurrectTheJob() throws Exception {
-        installChannel();
-        ShellWorld world = world(0, temporaryDirectory());
+    public void cancelRemovesTheProjectionWithoutTouchingTheWorld() throws Exception {
+        File dir = temporaryDirectory();
+        ShellWorld world = world(0, dir);
         ShellPlayer player = player(server("tester"), world, "tester", 0);
         ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
-        ThrowingRecorder recorder = new ThrowingRecorder();
+        useWorldDirectory(dir);
 
-        manager().submit(player, request(0, true, qzbp()), recorder);
-        for (int tick = 0; tick < 64 && recorder.calls == 0; tick++) {
-            manager().onServerTick(tick());
-        }
-        for (int tick = 0; tick < 8; tick++) {
-            manager().onServerTick(tick());
-        }
+        ReceiptRecorder created = new ReceiptRecorder();
+        manager().create(player, createRequest(0, false), created);
+        long id = created.receipt.getProjectionId();
+        int blocksBefore = world.blocks.size();
 
-        assertEquals("终态只能回报一次", 1, recorder.calls);
-        assertNull("回报端口抛异常不得把作业留在服务端", readField(manager(), "activeJob"));
+        ReceiptRecorder cancelled = new ReceiptRecorder();
+        manager().operate(player, OperationRequest.of(id, Operation.CANCEL), cancelled);
+
+        assertEquals(Status.SUCCESS, cancelled.status());
+        assertTrue("取消后投影必须离开投影表", projectionsOf(manager()).isEmpty());
+        assertEquals("取消后世界必须零改动", blocksBefore, world.blocks.size());
+        assertTrue("取消后存档文件必须消失（否则重启会复活）", ProjectionStore.loadAll(dir).isEmpty());
+    }
+
+    /** 非归属者不能取消别人的投影：默认开放的权限也不包括"终结别人的投影"。 */
+    @Test
+    public void foreignPlayerCannotCancelSomeoneElsesProjection() throws Exception {
+        File dir = temporaryDirectory();
+        ShellWorld world = world(0, dir);
+        ShellPlayer owner = player(server("tester"), world, "tester", 0);
+        ShellPlayer stranger = player(server("tester"), world, "stranger", 0);
+        ServerBlueprintLimitRegistry.getInstance().acceptRequest(owner, 1 << 20);
+        ServerBlueprintLimitRegistry.getInstance().acceptRequest(stranger, 1 << 20);
+        useWorldDirectory(dir);
+
+        ReceiptRecorder created = new ReceiptRecorder();
+        manager().create(owner, createRequest(0, false), created);
+
+        ReceiptRecorder rejected = new ReceiptRecorder();
+        manager().operate(stranger, OperationRequest.of(created.receipt.getProjectionId(), Operation.CANCEL), rejected);
+
+        assertEquals(Status.OWNER_ONLY, rejected.status());
+        assertEquals("被拒绝后投影必须还在", 1, projectionsOf(manager()).size());
+    }
+
+    /** 未知投影 id 必须回 PROJECTION_NOT_FOUND，而不是静默成功。 */
+    @Test
+    public void unknownProjectionIsRejectedWithAReason() throws Exception {
+        File dir = temporaryDirectory();
+        ShellWorld world = world(0, dir);
+        ShellPlayer player = player(server("tester"), world, "tester", 0);
+        useWorldDirectory(dir);
+
+        ReceiptRecorder recorder = new ReceiptRecorder();
+        manager().operate(player, OperationRequest.of(4242L, Operation.CANCEL), recorder);
+
+        assertEquals(Status.PROJECTION_NOT_FOUND, recorder.status());
     }
 
     /**
-     * <b>受理过的取消必须在迁移点生效，并以 CANCELLED 经回报端口收口。</b>
+     * 协议里已定义、执行体尚未落地的操作必须<b>明确回"未实现"</b>，不得静默成功。
      *
-     * <p>控制域此前在仓内零覆盖：把 {@code cancel} 的受理分支写坏（例如恒走「已写入」拒绝），
-     * 或让作业忽略 {@code cancelRequested}，本条都会看到作业照原样跑完（终态不是 CANCELLED）。</p>
+     * <p>分批实施期间这是唯一的诚实做法：沉默会让客户端以为操作生效，而世界与投影都没变。</p>
      */
     @Test
-    public void acceptedCancelEndsTheJobAsCancelledThroughThePort() throws Exception {
-        installChannel();
-        ShellWorld world = world(0, temporaryDirectory());
+    public void unimplementedOperationsReportNotImplemented() throws Exception {
+        File dir = temporaryDirectory();
+        ShellWorld world = world(0, dir);
         ShellPlayer player = player(server("tester"), world, "tester", 0);
         ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
-        Recorder recorder = new Recorder();
+        useWorldDirectory(dir);
 
-        manager().submit(player, request(0, true, qzbp()), recorder);
-        RejectionRecorder rejections = new RejectionRecorder();
-        manager().cancel(player, new Cancel(11L), rejections);
+        ReceiptRecorder created = new ReceiptRecorder();
+        manager().create(player, createRequest(0, false), created);
+        long id = created.receipt.getProjectionId();
 
-        for (int tick = 0; tick < 64 && recorder.calls == 0; tick++) {
-            manager().onServerTick(tick());
-        }
+        ReceiptRecorder remove = new ReceiptRecorder();
+        manager().operate(player, OperationRequest.of(id, Operation.REMOVE), remove);
+        assertEquals(Status.NOT_IMPLEMENTED, remove.status());
 
-        assertEquals("受理成功的取消不得发拒绝回执", 0, rejections.calls);
-        assertEquals("取消必须收口成一次终态", 1, recorder.calls);
-        assertEquals("受理过的取消必须以 CANCELLED 收口", Status.CANCELLED, recorder.result.getStatus());
-        assertNull("取消后必须释放作业", readField(manager(), "activeJob"));
+        ReceiptRecorder reedit = new ReceiptRecorder();
+        manager().operate(player, OperationRequest.of(id, Operation.REEDIT), reedit);
+        assertEquals(Status.NOT_IMPLEMENTED, reedit.status());
+
+        // MOVE 带参数，因此用它的专用构造：协议层要求"移动必须给出新姿态"，
+        // 想用一个无参操作码糊过去会在编码前就被拒
+        ReceiptRecorder move = new ReceiptRecorder();
+        manager().operate(player, OperationRequest.move(
+            id, 1, 2, 3, OrthogonalTransform.identity(), null), move);
+        assertEquals(Status.NOT_IMPLEMENTED, move.status());
+        assertEquals("未实现的操作不得改变投影表", 1, projectionsOf(manager()).size());
     }
 
     /**
-     * <b>id 不符的取消不得动到在途作业</b>：作业必须照原样收口（不是 CANCELLED）。
+     * 填充批次号必须严格递增：重复投递的旧批次不产生第二次建造。
      *
-     * <p>删掉 {@code cancel} 里的 id 判据后，任何一条取消都会命中在途作业 ⇒ 本条会看到 CANCELLED。</p>
+     * <p>幂等键是"投影 id + 批次号"，网络层不保证去重，因此这条只能在业务侧钉。</p>
      */
     @Test
-    public void mismatchedCancelIdDoesNotCancelTheRunningJob() throws Exception {
-        installChannel();
-        ShellWorld world = world(0, temporaryDirectory());
+    public void staleFillBatchIsRejected() throws Exception {
+        File dir = temporaryDirectory();
+        ShellWorld world = world(0, dir);
         ShellPlayer player = player(server("tester"), world, "tester", 0);
         ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
-        Recorder recorder = new Recorder();
+        useWorldDirectory(dir);
 
-        manager().submit(player, request(0, true, qzbp()), recorder);
-        manager().cancel(player, new Cancel(12L), new RejectionRecorder());   // 请求 id 是 11L
+        ReceiptRecorder created = new ReceiptRecorder();
+        manager().create(player, createRequest(0, false), created);
+        long id = created.receipt.getProjectionId();
 
-        for (int tick = 0; tick < 64 && recorder.calls == 0; tick++) {
+        ReceiptRecorder first = new ReceiptRecorder();
+        manager().operate(player, OperationRequest.fill(id, 7L), first);
+        assertEquals(Status.SUCCESS, first.status());
+
+        // 纯 JVM 里没有方块注册表，建造必定以"没有可放置内容"失败收口，投影因此退回待填充。
+        // 这正好是本条需要的复现前置：只有回到 MARKED，同批次的重复投递撞上的才是幂等判据，
+        // 而不是"建造中的投影不能再填充"这条状态判据。
+        for (int tick = 0; tick < 64; tick++) {
             manager().onServerTick(tick());
+            Projection current = projectionsOf(manager()).get(Long.valueOf(id));
+            if (current != null && current.getState() == ProjectionState.MARKED && jobsOf(manager()).isEmpty()) {
+                break;
+            }
         }
+        assertEquals("前置：建造必须已收口并让投影退回待填充", ProjectionState.MARKED,
+            projectionsOf(manager()).get(Long.valueOf(id)).getState());
 
-        assertEquals("id 不符的取消不得改变作业结论", Status.PLACEMENT_FAILED, recorder.result.getStatus());
+        ReceiptRecorder replay = new ReceiptRecorder();
+        manager().operate(player, OperationRequest.fill(id, 7L), replay);
+        assertEquals("同一批次不得二次受理", Status.STALE_BATCH, replay.status());
+    }
+
+    /** 回执端口的异常不得改变业务结论（受理已经成立，端口只是通知）。 */
+    @Test
+    public void throwingReceiptSinkDoesNotBreakTheCreate() throws Exception {
+        File dir = temporaryDirectory();
+        ShellWorld world = world(0, dir);
+        ShellPlayer player = player(server("tester"), world, "tester", 0);
+        ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
+        useWorldDirectory(dir);
+
+        try {
+            manager().create(player, createRequest(0, false), new ReceiptSink() {
+
+                @Override
+                public void receipt(Receipt receipt) {
+                    throw new IllegalStateException("回执通道抖了一下");
+                }
+            });
+        } catch (RuntimeException failure) {
+            throw new AssertionError("回执端口的异常不得穿出受理点", failure);
+        }
+        assertEquals("端口抛异常也必须先把投影建好", 1, projectionsOf(manager()).size());
     }
 
     /**
-     * <b>留痕投递失败不得把留痕弄丢</b>：{@code drainFor} 一取即从盘上删除，投递再失败就是永久静默。
+     * <b>投递不出去的停机留痕必须留在盘上等下次登录</b>（第 50 路审查 O-2 的定点防线）。
      *
-     * <p>做法：往世界目录写一条留痕，用「网络处理器为 null」的空壳玩家触发投递异常（真实路径上是断线 /
-     * 发包失败），调真实登录入口 {@code onPlayerLoggedIn}。修复前异常直接穿出 FML 事件处理器，且该条留痕
-     * 已被取走、玩家永远收不到；修复后单条失败只记 WARN 并写回，下次登录再试。</p>
+     * <p>渠道：登录处理器逐个投递留痕，投递抛异常时把它写回存储；把写回换成丢弃，本条会看到
+     * 存储里少了那一条——玩家永远收不到"地形被改回去过"的告知。</p>
      */
     @Test
     public void undeliverableRollbackNoticeIsKeptForTheNextLogin() throws Exception {
         File dir = temporaryDirectory();
         ShellWorld world = world(0, dir);
-        ShellServer server = server("tester");
-        ShellPlayer player = player(server, world, "tester", 0);
-        server.overrideWorld = world;
-        RollbackNoticeStore.append(dir,
-            new RollbackNotice("tester", 0, 0, 64, 0, 1, 65, 1, 8L, false, 1L));
-        RollbackNoticeStore.append(dir,
-            new RollbackNotice("tester", 0, 2, 64, 2, 3, 65, 3, 4L, true, 2L));
+        ShellPlayer player = player(server("tester"), world, "tester", 0);
+        useWorldDirectory(dir);
 
+        RollbackNoticeStore.append(dir, new RollbackNotice("tester", 0, 0, 64, 0, 1, 64, 1, 1L, false, 0L));
+
+        // 让投递必定失败：玩家是 Unsafe 造出来的空壳，addChatComponentMessage 会 NPE
         manager().onPlayerLoggedIn(new PlayerEvent.PlayerLoggedInEvent(player));
 
-        // 两条都要写回：只把 try/catch 套在循环外的话，第一条失败会让第二条一起丢
-        List<RollbackNotice> kept = RollbackNoticeStore.read(dir);
-        assertEquals("投递失败必须把每条留痕都写回，不能静默丢掉", 2, kept.size());
-        // 内容必须原样保留（只断条数会放过「写回了一条空/串味的留痕」）
-        boolean sawIncomplete = false;
-        boolean sawComplete = false;
-        for (RollbackNotice notice : kept) {
-            assertEquals("留痕必须仍记在发起玩家名下", "tester", notice.getPlayerName());
-            if (notice.isIncomplete()) {
-                sawIncomplete = true;
-                assertEquals("不完整那条的作用域不能被改写", 2, notice.getMinX());
-            } else {
-                sawComplete = true;
-                assertEquals("完整那条的作用域不能被改写", 0, notice.getMinX());
-            }
-        }
-        assertTrue("两条留痕的完整性标记必须各自保留", sawIncomplete && sawComplete);
-    }
-
-    /**
-     * <b>受理回执失败不得把请求变成「假拒绝」</b>（第 48 路审查 I1）。
-     *
-     * <p>做法：清掉静态通道（模拟通道未就绪）后提交一条合法请求。修复前 {@code sendAccepted} 的异常会被
-     * submit 的兜底捕获成 {@code BLUEPRINT_INVALID}——玩家看到「蓝图无效」的假拒绝，而作业其实已经在队列里
-     * 跑，随后还会再收到一条终态回执（审查实测 reports=[BLUEPRINT_INVALID, PLACEMENT_FAILED]、activeJob 非空）。
-     * 修复后受理回执失败只记 ERROR，请求结论不变：没有拒绝回执、作业照常在队列里。</p>
-     */
-    @Test
-    public void acceptanceFrameFailureDoesNotFakeARejection() throws Exception {
-        removeChannel();
-        ShellWorld world = world(0, temporaryDirectory());
-        ShellPlayer player = player(server("tester"), world, "tester", 0);
-        ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
-        Recorder recorder = new Recorder();
-
-        manager().submit(player, request(0, true, qzbp()), recorder);
-
-        assertEquals("受理回执失败不得产生拒绝回执", 0, recorder.calls);
-        assertNotNull("作业必须照常受理（否则玩家等不到任何东西）", readField(manager(), "activeJob"));
-    }
-
-    /**
-     * <b>没有在途作业时的取消必须报「无作业」</b>（第 48 路审查 I3：原因码此前零覆盖）。
-     *
-     * <p>把 {@code REASON_NO_JOB} 换成别的码后本条失败——真实后果是客户端按错误原因提示玩家。</p>
-     */
-    @Test
-    public void cancelWithoutAJobReportsNoJobReason() throws Exception {
-        ShellWorld world = world(0, temporaryDirectory());
-        ShellPlayer player = player(server("tester"), world, "tester", 0);
-        RejectionRecorder rejections = new RejectionRecorder();
-
-        manager().cancel(player, new Cancel(11L), rejections);
-
-        assertEquals("无在途作业必须当场拒绝", 1, rejections.calls);
-        assertEquals("原因码必须是「无作业」", PlacementCancelPolicy.REASON_NO_JOB,
-            rejections.rejected.getReason());
-    }
-
-    /**
-     * <b>id 不符的取消必须报「id 不符」而不是「无作业」</b>——两者对玩家的下一步动作完全不同。
-     */
-    @Test
-    public void mismatchedCancelIdReportsIdMismatchReason() throws Exception {
-        installChannel();
-        ShellWorld world = world(0, temporaryDirectory());
-        ShellPlayer player = player(server("tester"), world, "tester", 0);
-        ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
-        manager().submit(player, request(0, true, qzbp()), new Recorder());
-        RejectionRecorder rejections = new RejectionRecorder();
-
-        manager().cancel(player, new Cancel(12L), rejections);   // 请求 id 是 11L
-
-        assertEquals("id 不符必须当场拒绝", 1, rejections.calls);
-        assertEquals("原因码必须是「id 不符」", PlacementCancelPolicy.REASON_ID_MISMATCH,
-            rejections.rejected.getReason());
-    }
-
-    /**
-     * <b>非发起者不得取消别人的在途作业</b>（第 49 路审查 I-3：既有越权缺陷）。
-     *
-     * <p>做法：房主 tester 受理一条请求，另一个玩家 bob 用同一个 requestId 发取消。修复前 bob 的取消会被
-     * 受理（审查探针实测 rejectionCalls=0、终态 CANCELLED）；修复后 bob 拿到「无作业」拒绝，而房主的作业
-     * 照原样收口（不是 CANCELLED）。</p>
-     */
-    @Test
-    public void foreignPlayerCannotCancelSomeoneElsesJob() throws Exception {
-        installChannel();
-        ShellWorld world = world(0, temporaryDirectory());
-        ShellServer server = server("tester");
-        ShellPlayer owner = player(server, world, "tester", 0);
-        ShellPlayer intruder = player(server, world, "bob", 0);
-        ServerBlueprintLimitRegistry.getInstance().acceptRequest(owner, 1 << 20);
-        Recorder ownerReports = new Recorder();
-        manager().submit(owner, request(0, true, qzbp()), ownerReports);
-        RejectionRecorder rejections = new RejectionRecorder();
-
-        manager().cancel(intruder, new Cancel(11L), rejections);
-
-        assertEquals("非发起者的取消必须被拒绝", 1, rejections.calls);
-        assertEquals("对外口径就是「没有在途作业」（不泄露别人有作业）",
-            PlacementCancelPolicy.REASON_NO_JOB, rejections.rejected.getReason());
-
-        for (int tick = 0; tick < 64 && ownerReports.calls == 0; tick++) {
-            manager().onServerTick(tick());
-        }
-        assertEquals("房主的作业必须照原样收口，不能被越权取消", Status.PLACEMENT_FAILED,
-            ownerReports.result.getStatus());
+        List<RollbackNotice> remaining = RollbackNoticeStore.read(dir);
+        assertEquals("投递失败后必须把留痕写回，等下次登录", 1, remaining.size());
+        assertEquals("tester", remaining.get(0).getPlayerName());
     }
 
     // ------------------------------------------------------------------ 装配
 
-    private static ServerBlueprintPlacementManager manager() {
-        return ServerBlueprintPlacementManager.getInstance();
+    private static ServerProjectionRegistry manager() {
+        return ServerProjectionRegistry.getInstance();
+    }
+
+    private File worldDirectoryBefore;
+
+    private static File registryWorldDirectory() throws Exception {
+        Field field = ServerProjectionRegistry.class.getDeclaredField("worldDirectory");
+        field.setAccessible(true);
+        return (File) field.get(manager());
+    }
+
+    /** 把投影存档目录指向本用例自己的临时目录（生产侧由 {@code onServerStarted} 装填）。 */
+    private void useWorldDirectory(File directory) throws Exception {
+        setField(manager(), ServerProjectionRegistry.class, "worldDirectory", directory);
+    }
+
+    @SuppressWarnings("unchecked")
+    private static java.util.Map<Long, Projection> projectionsOf(ServerProjectionRegistry registry) throws Exception {
+        Field field = ServerProjectionRegistry.class.getDeclaredField("projections");
+        field.setAccessible(true);
+        return (java.util.Map<Long, Projection>) field.get(registry);
+    }
+
+    @SuppressWarnings("unchecked")
+    private static java.util.Map<Long, ServerProjectionRegistry.BuildJob> jobsOf(ServerProjectionRegistry registry)
+        throws Exception {
+        Field field = ServerProjectionRegistry.class.getDeclaredField("jobs");
+        field.setAccessible(true);
+        return (java.util.Map<Long, ServerProjectionRegistry.BuildJob>) field.get(registry);
     }
 
     private static File temporaryDirectory() throws Exception {
-        return Files.createTempDirectory("placement-wiring").toFile();
+        return Files.createTempDirectory("projection-wiring").toFile();
     }
 
-    private static Request request(int dimension, boolean force, byte[] qzbp) {
-        return new Request(11L, dimension, 0, 64, 0, force, PlacementMode.STRICT,
+    private static CreateRequest createRequest(int dimension, boolean force) throws Exception {
+        return createRequest(dimension, force, qzbp());
+    }
+
+    private static CreateRequest createRequest(int dimension, boolean force, byte[] qzbp) {
+        return new CreateRequest(11L, dimension, 0, 64, 0, force, PlacementMode.STRICT,
             OrthogonalTransform.identity(), null, qzbp);
     }
 
@@ -474,20 +467,6 @@ public class PlacementPlatformWiringTest {
         return channel;
     }
 
-    /**
-     * 注入一个哑网络通道：受理成功后 {@code sendAccepted} 会走生产发送路径，而纯 JVM 里没有通道。
-     * 真发送在 {@code sendSafely} 的 catch 里被吞成一行 WARN。**用完必须还原**——它是进程级静态字段，
-     * 不还原会让后面的用例（例如「通道未就绪」的假拒绝用例）读到别的用例留下的通道。
-     */
-    private static void installChannel() throws Exception {
-        channelField().set(null, U.allocateInstance(Class.forName("club.heiqi.uilib.net.api.NetChannel")));
-    }
-
-    /** 模拟「通道未就绪」（未注册）：{@code requireRegistered()} 会抛。 */
-    private static void removeChannel() throws Exception {
-        channelField().set(null, null);
-    }
-
     private static Object readField(Object target, String name) throws Exception {
         return field(target.getClass(), name).get(target);
     }
@@ -496,41 +475,20 @@ public class PlacementPlatformWiringTest {
         return new TickEvent.ServerTickEvent(TickEvent.Phase.START);
     }
 
-    /** 控制域拒绝回执的记录器（原因码可断言）。 */
-    private static final class RejectionRecorder implements CancelRejection {
+    /** 回执记录器：结果码、投影 id 与调用次数都可断言。 */
+    private static final class ReceiptRecorder implements ReceiptSink {
 
-        private CancelRejected rejected;
+        private Receipt receipt;
         private int calls;
 
         @Override
-        public void rejected(CancelRejected rejected) {
-            this.rejected = rejected;
+        public void receipt(Receipt receipt) {
+            this.receipt = receipt;
             this.calls++;
         }
-    }
 
-    /** 记录之后抛异常的回报端口：验证「端口异常不得改变作业终态」。 */
-    private static final class ThrowingRecorder implements Completion {
-
-        private int calls;
-
-        @Override
-        public void complete(Result result) {
-            calls++;
-            throw new IllegalStateException("回执通道抖了一下");
-        }
-    }
-
-    /** 终态记录器（见 {@link Completion}）。 */
-    private static final class Recorder implements Completion {
-
-        private Result result;
-        private int calls;
-
-        @Override
-        public void complete(Result result) {
-            this.result = result;
-            this.calls++;
+        private Status status() {
+            return receipt == null ? null : receipt.getStatus();
         }
     }
 

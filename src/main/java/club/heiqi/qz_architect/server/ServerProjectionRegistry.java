@@ -3,7 +3,10 @@ package club.heiqi.qz_architect.server;
 import java.io.File;
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 
 import club.heiqi.qz_architect.QzArchitect;
 import club.heiqi.qz_architect.blueprint.io.BlueprintFormatException;
@@ -15,7 +18,6 @@ import club.heiqi.qz_architect.blueprint.model.Blueprint;
 import club.heiqi.qz_architect.blueprint.model.TileEntityData;
 import club.heiqi.qz_architect.blueprint.placement.PlacementBlueprints;
 import club.heiqi.qz_architect.blueprint.placement.PlacementBounds;
-import club.heiqi.qz_architect.blueprint.placement.PlacementCancelPolicy;
 import club.heiqi.qz_architect.blueprint.placement.PlacementMode;
 import club.heiqi.qz_architect.blueprint.placement.PlacementScope;
 import club.heiqi.qz_architect.blueprint.placement.ScopedPlacementCursor;
@@ -39,15 +41,18 @@ import club.heiqi.qz_architect.integration.minecraft.TransformedPlacementCursor;
 import club.heiqi.qz_architect.blueprint.placement.PlacementSlot;
 import club.heiqi.qz_architect.network.BlueprintPlacementNetwork;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol;
-import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.Cancel;
-import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.CancelRejected;
-import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.LayerSpec;
-import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.PreflightDetail;
+import club.heiqi.qz_architect.blueprint.placement.LayerSpan;
+import club.heiqi.qz_architect.blueprint.projection.Projection;
+import club.heiqi.qz_architect.blueprint.projection.ProjectionState;
+import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.CreateRequest;
+import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.Operation;
+import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.OperationRequest;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.Progress;
-import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.Request;
-import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.Result;
+import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.ProjectionReadout;
+import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.Receipt;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.ResultDetail;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.Status;
+import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.View;
 import cpw.mods.fml.common.FMLCommonHandler;
 import cpw.mods.fml.common.eventhandler.SubscribeEvent;
 import cpw.mods.fml.common.gameevent.PlayerEvent;
@@ -61,8 +66,18 @@ import net.minecraft.tileentity.TileEntity;
 import net.minecraft.util.ChatComponentTranslation;
 import net.minecraft.world.WorldServer;
 
-/** 持有唯一的仅房主放置事务，并在服务端线程上推进它。 */
-public final class ServerBlueprintPlacementManager {
+/**
+ * 服务端投影表：持有全部已创建投影，并在服务端线程上推进它们。
+ *
+ * <p><b>为什么不再是"唯一的仅房主放置事务"</b>：业务语义已改为"蓝图放下 = 创建一份跨会话持久的投影"
+ * （用户 2026-09-18 裁定）。一份投影有归属者、有虚拟容器、有独立生命周期，多份投影并存互不干扰——
+ * 因此旧模型里的全局唯一 {@code activeJob} 与"仅房主可放置"的限制一起取消，取而代之的是以投影 id
+ * 为键的投影表 + 每份投影各自的建造执行器。</p>
+ *
+ * <p><b>线程模型</b>：全部状态只在服务端主线程读写（{@code create} / {@code operate} 由网络层
+ * {@code runOnMainThread} 投递，{@code onServerTick} 也在主线程），因此投影与执行器都不做同步。</p>
+ */
+public final class ServerProjectionRegistry {
 
     /**
      * 每 tick 的时间预算（纳秒）：阶段推进的实际速率交给「这一 tick 花了多久」，
@@ -89,19 +104,79 @@ public final class ServerBlueprintPlacementManager {
     private static final int ROLLBACK_PER_TICK = 2048;
     private static final int NOTIFY_PER_TICK = 8192;
 
+    /** 多投影并存时单个执行器的预算下限（纳秒）：低于 1 ms 时分片推进几乎不动。 */
+    private static final long MIN_STAGE_BUDGET_NANOS = 1_000_000L;
+
     /** 阶段未变化时的进度发送间隔（tick）；阶段变化必发。 */
     private static final int PROGRESS_TICKS_PER_FRAME = 5;
-    private static final ServerBlueprintPlacementManager INSTANCE = new ServerBlueprintPlacementManager();
+    private static final ServerProjectionRegistry INSTANCE = new ServerProjectionRegistry();
 
     private final LegacyBlockStateAdapter stateAdapter = new LegacyBlockStateAdapter();
     private final MinecraftTileEntityDataAdapter tileEntityAdapter = new MinecraftTileEntityDataAdapter();
     private boolean registered;
-    private PlacementJob activeJob;
+    /**
+     * 投影表：以投影 id 为键（蓝图 §4.1）。
+     *
+     * <p>{@code LinkedHashMap} 保持插入顺序，视图同步因此天然稳定——同一批投影的次序不随
+     * {@code HashMap} 的内部布局抖动，客户端面板不会每次刷新都重排。</p>
+     */
+    private final Map<Long, Projection> projections = new LinkedHashMap<Long, Projection>();
+    /** 在途建造执行器：只有 {@link ProjectionState#BUILDING} 的投影会出现在这里。 */
+    private final Map<Long, BuildJob> jobs = new LinkedHashMap<Long, BuildJob>();
+    /**
+     * 下一个投影 id。
+     *
+     * <p>启动装载时取"已用最大值 + 1"。<b>已知取舍</b>：若某次运行删光了全部投影再重启，id 会从 1 重新
+     * 开始分配——旧 id 的投影此时已不存在于任何一端（客户端每次收到视图都是全量替换），因此不会与
+     * 残留引用混淆。真要做"永不重用"需要一个额外的 id 计数器文件，当前不值得。</p>
+     */
+    private long nextProjectionId = 1L;
+    /** 投影存档所在的世界目录；服务端启动时装填。 */
+    private File worldDirectory;
 
-    private ServerBlueprintPlacementManager() {}
+    private ServerProjectionRegistry() {}
 
-    public static ServerBlueprintPlacementManager getInstance() {
+    public static ServerProjectionRegistry getInstance() {
         return INSTANCE;
+    }
+
+    /**
+     * 服务端启动：定位世界目录、清扫上一次运行残留的账本临时件、装载投影。
+     *
+     * <p>投影跨会话持久（不变量 P1）：断线、重登、重启都不销毁投影，只有显式的取消/移除才终结它。</p>
+     *
+     * @param server 当前服务端；为 null 时不做任何事
+     */
+    public void onServerStarted(MinecraftServer server) {
+        if (server == null) {
+            return;
+        }
+        try {
+            worldDirectory = server.worldServers == null || server.worldServers.length == 0
+                ? null
+                : server.worldServers[0].getSaveHandler().getWorldDirectory();
+        } catch (RuntimeException | LinkageError failure) {
+            QzArchitect.LOG.error("Could not locate the world directory for blueprint projections", failure);
+            worldDirectory = null;
+        }
+        if (worldDirectory != null) {
+            RollbackLedger.cleanOrphanedSpillFiles(worldDirectory.toPath());
+        }
+        loadProjections();
+    }
+
+    /** 从世界目录装载投影表（损坏文件按既有"隔离旧文件"口径处理，见 {@link ProjectionStore}）。 */
+    private void loadProjections() {
+        projections.clear();
+        long highest = 0L;
+        for (Projection projection : ProjectionStore.loadAll(worldDirectory)) {
+            projections.put(Long.valueOf(projection.getId()), projection);
+            highest = Math.max(highest, projection.getId());
+        }
+        nextProjectionId = highest + 1L;
+        if (!projections.isEmpty()) {
+            QzArchitect.LOG.info("Loaded " + projections.size() + " blueprint projection(s) from the world save");
+        }
     }
 
     public synchronized void register() {
@@ -113,22 +188,23 @@ public final class ServerBlueprintPlacementManager {
     }
 
     /**
-     * 受理一次放置请求。
+     * 创建一份投影（C2S 指令域）。
      *
-     * <p>终态与拒绝都经 {@code completion} 回报（与捕获侧 {@code ServerBlueprintCaptureManager.submit}
-     * 同形）：服务端层只产出结果，怎么送由调用方决定。此前这些回执在方法内部直连网络层，仓内因此
-     * 拿不到任何受理级证据——受理/拒绝语义（作用域、队忙、上限、区块、账本建立失败）全是空白。</p>
+     * <p><b>创建 ≠ 建造</b>：这一步只解析蓝图、算出变换后作用域，然后把投影<b>持久化成标记</b>；
+     * 真正的建造由「填充」驱动（蓝图 §1.1）。因此这里<b>不校验区块是否加载</b>：标记是纯数据操作，
+     * 玩家在别处也能标记；区块校验属于填充（那时才碰世界）。</p>
      *
-     * @param completion 终态回报端口（调用方接网络层；用例接记录器）
+     * <p>回执经 {@code sink} 回报：服务端层只产出结论，怎么送由网络层决定（与捕获侧
+     * {@code ServerBlueprintCaptureManager} 同形），仓内用例因此能直接断言受理语义。</p>
+     *
+     * @param player  创建者（即投影归属者）
+     * @param request 创建请求
+     * @param sink    回执端口
      */
-    public void submit(EntityPlayerMP player, Request request, Completion completion) {
+    public void create(EntityPlayerMP player, CreateRequest request, ReceiptSink sink) {
         Status scopeFailure = scopeFailure(player, request.getDimension());
         if (scopeFailure != null) {
-            completion.complete(new Result(request.getRequestId(), scopeFailure, 0L));
-            return;
-        }
-        if (activeJob != null) {
-            completion.complete(new Result(request.getRequestId(), Status.BUSY, 0L));
+            receiptQuietly(sink, Receipt.created(scopeFailure, 0L, request.getRequestId()));
             return;
         }
 
@@ -137,141 +213,329 @@ public final class ServerBlueprintPlacementManager {
         int effectiveLimit = ServerBlueprintLimitRegistry.getInstance().effectiveLimitFor(player);
         if (effectiveLimit <= 0 || qzbp.length > effectiveLimit) {
             QzArchitect.LOG.warn(
-                "Rejected blueprint placement request {}: qzbp is {} bytes, above the effective blueprint"
+                "Rejected projection create {}: qzbp is {} bytes, above the effective blueprint"
                     + " limit {} (client preference clamped by the server maxQzbpBytes limit)",
                 Long.valueOf(request.getRequestId()),
                 Integer.valueOf(qzbp.length),
                 Integer.valueOf(effectiveLimit));
-            completion.complete(new Result(request.getRequestId(), Status.BLUEPRINT_TOO_LARGE, 0L));
+            receiptQuietly(sink, Receipt.created(Status.BLUEPRINT_TOO_LARGE, 0L, request.getRequestId()));
             return;
         }
 
         try {
             // 这里必须用**整份物化**解码，不能用按需解码（LazyBlueprint）——原因见下：
             //
-            // 放置的五阶段都按「变换后线性序」推进，而 cell 在 QZBP 里的存储序与之不同构
+            // 建造的五阶段都按「变换后线性序」推进，而 cell 在 QZBP 里的存储序与之不同构
             // （变换还会把该序进一步打乱）。按需解码只向前扫、回退即重开流，在这种访问模式下
             // 会退化成"每个 cell 都可能触发一次从头重扫"：独立审查实测 256×32×256 蓝图
-            // 从 65 ms 放大到 102.5 s（约 4000×），256³ 外推 8.8–140 小时，单 tick 冻结 0.4–3 s。
-            //
-            // 本仓取向是「框架正确 > 动态化 > 运行效率 > 内存占用」：用 4000× 的时间换 32 MiB
-            // 内存是本末倒置。按需解码的正确用法是「段内顺序消费」（设计稿 2.9 的段流水线），
-            // 在段划分落地之前，放置路径继续整份解码。
+            // 从 65 ms 放大到 102.5 s（约 4000×）。按需解码的正确用法是「段内顺序消费」，
+            // 在段划分落地之前，创建路径继续整份解码。
             Blueprint blueprint = PlacementBlueprints.decode(qzbp, ServerPlacementConfig.decodePolicy());
             TransformedPlacementCursor transformed = new TransformedPlacementCursor(
                 blueprint, request.getTransform(), stateAdapter);
-            // 层规格只收缩遍历范围与事务边界；origin 始终是完整变换后 AABB 的 min 角
+            // 层规格只收缩作用域；origin 始终是完整变换后 AABB 的 min 角。
+            // 越界由 PlacementScope.of 抛 IllegalArgumentException，落到下面的兜底分支映射成 OUT_OF_BOUNDS。
             PlacementScope scope = resolveScope(request.getLayer(), transformed.getDimensions());
-            ScopedPlacementCursor cursor = new ScopedPlacementCursor(transformed, scope);
             PlacementBounds bounds = PlacementBounds.at(
                 request.getOriginX() + (int) scope.offsetX(),
                 request.getOriginY() + (int) scope.offsetY(),
                 request.getOriginZ() + (int) scope.offsetZ(),
-                cursor.getDimensions().getSizeX(),
-                cursor.getDimensions().getSizeY(),
-                cursor.getDimensions().getSizeZ());
-            WorldServer world = (WorldServer) player.worldObj;
-            if (!allChunksLoaded(world, bounds)) {
-                completion.complete(new Result(request.getRequestId(), Status.CHUNK_UNLOADED, 0L));
+                scope.sizeX(),
+                scope.sizeY(),
+                scope.sizeZ());
+            // AABB 本身要能算出来才谈得上"标记"：坐标溢出（加偏移后越界）在这里就会抛，
+            // 由兜底分支拒绝，而不是等到填充时才发现这份投影根本摆不下
+            if (bounds.sizeX() <= 0 || bounds.sizeY() <= 0 || bounds.sizeZ() <= 0) {
+                receiptQuietly(sink, Receipt.created(Status.OUT_OF_BOUNDS, 0L, request.getRequestId()));
                 return;
             }
-            try {
-                activeJob = new PlacementJob(
-                    player,
-                    request,
-                    world,
-                    cursor,
-                    bounds,
-                    MinecraftBlockIdentity.INSTANCE,
-                    stateAdapter,
-                    tileEntityAdapter,
-                    PlacementModeAdapterFactory.forPlayer(player),
-                    new PlacementItemCostResolver(),
-                    completion);
-            } catch (IOException failure) {
-                // 回滚依据（溢出账本）建不出来 = 这次放置没有安全网，**必须拒绝**。
-                // 单独状态码：文案指向"服务端存储"而不是"蓝图无效"，否则玩家会反复缩小蓝图重试
-                QzArchitect.LOG.error(
-                    "Rejected blueprint placement request " + request.getRequestId()
-                        + ": could not create the rollback ledger under the world directory",
-                    failure);
-                completion.complete(new Result(request.getRequestId(), Status.SERVER_STORAGE_UNAVAILABLE, 0L));
+
+            Projection projection = new Projection(
+                nextProjectionId,
+                ownerIdOf(player),
+                player.getCommandSenderName(),
+                request.getDimension(),
+                request.getOriginX(),
+                request.getOriginY(),
+                request.getOriginZ(),
+                request.getTransform(),
+                request.getLayer(),
+                request.getMode(),
+                request.isForce(),
+                qzbp,
+                System.currentTimeMillis());
+            if (!ProjectionStore.save(worldDirectory, projection)) {
+                // 落盘失败 = 投影没有跨会话保障，受理就是撒谎：必须拒绝，且用独立状态码，
+                // 否则玩家会以为是自己的蓝图有问题而反复重试（真因在服务端存储）
+                receiptQuietly(sink, Receipt.created(Status.SERVER_STORAGE_UNAVAILABLE, 0L, request.getRequestId()));
                 return;
             }
-            // 受理回执是控制域的一帧，但**它的失败不得改变请求结论**：此前它直连网络层，通道未就绪时
-            // requireRegistered() 抛出的异常会被 submit 的兜底捕获成 BLUEPRINT_INVALID——玩家看到
-            // 「蓝图无效」的假拒绝，而作业其实已经在队列里跑，随后还会再收到一条终态回执
-            // （第 48 路审查 I1 实测：reports=[BLUEPRINT_INVALID, PLACEMENT_FAILED]、activeJob 非空）。
-            try {
-                BlueprintPlacementNetwork.sendAccepted(player, request.getRequestId());
-            } catch (RuntimeException | LinkageError failure) {
-                QzArchitect.LOG.error("Could not send the placement acceptance for request "
-                    + request.getRequestId() + "; the job keeps running", failure);
-            }
+            nextProjectionId++;
+            projections.put(Long.valueOf(projection.getId()), projection);
+            receiptQuietly(sink, Receipt.created(Status.SUCCESS, projection.getId(), request.getRequestId()));
+            broadcastView();
         } catch (StackOverflowError failure) {
             QzArchitect.LOG.warn(
-                "Rejected blueprint placement request {}: blueprint decoding blew the stack"
+                "Rejected projection create {}: blueprint decoding blew the stack"
                     + " (if the server runs low on memory, lower maxQzbpBytes / maxNbtDepth)",
                 Long.valueOf(request.getRequestId()),
                 failure);
-            completion.complete(new Result(request.getRequestId(), Status.MALFORMED_BLUEPRINT, 0L));
+            receiptQuietly(sink, Receipt.created(Status.MALFORMED_BLUEPRINT, 0L, request.getRequestId()));
         } catch (BlueprintTooLargeException failure) {
-            QzArchitect.LOG.warn(
-                "Rejected blueprint placement request {}: exceeds the server decode budget"
-                    + " (if the server runs low on memory, lower maxQzbpBytes / maxNbtDepth)",
-                Long.valueOf(request.getRequestId()),
-                failure);
-            completion.complete(new Result(request.getRequestId(), Status.BLUEPRINT_TOO_LARGE, 0L));
+            QzArchitect.LOG.warn("Rejected projection create {}: exceeds the server decode budget",
+                Long.valueOf(request.getRequestId()), failure);
+            receiptQuietly(sink, Receipt.created(Status.BLUEPRINT_TOO_LARGE, 0L, request.getRequestId()));
         } catch (MalformedBlueprintException failure) {
-            QzArchitect.LOG.warn(
-                "Rejected blueprint placement request {}: malformed blueprint payload"
-                    + " (if the server runs low on memory, lower maxQzbpBytes / maxNbtDepth)",
-                Long.valueOf(request.getRequestId()),
-                failure);
-            completion.complete(new Result(request.getRequestId(), Status.MALFORMED_BLUEPRINT, 0L));
+            QzArchitect.LOG.warn("Rejected projection create {}: malformed blueprint payload",
+                Long.valueOf(request.getRequestId()), failure);
+            receiptQuietly(sink, Receipt.created(Status.MALFORMED_BLUEPRINT, 0L, request.getRequestId()));
         } catch (IOException | RuntimeException | LinkageError failure) {
             // 层规格越界同样落在这里：PlacementScope.of 抛 IllegalArgumentException -> OUT_OF_BOUNDS
             Status status = failure instanceof IllegalArgumentException
                 ? Status.OUT_OF_BOUNDS
                 : Status.BLUEPRINT_INVALID;
-            QzArchitect.LOG.warn("Rejected blueprint placement request " + request.getRequestId(), failure);
-            completion.complete(new Result(request.getRequestId(), status, 0L));
+            QzArchitect.LOG.warn("Rejected projection create " + request.getRequestId(), failure);
+            receiptQuietly(sink, Receipt.created(status, 0L, request.getRequestId()));
         }
     }
 
     /**
-     * 客户端请求中止（C2S，控制域）。
+     * 投影操作（C2S 指令域）。
      *
-     * <p>判定顺序：<b>无在途作业或非发起者</b> / id 不符 / 已越过写入边界 → 回 CANCEL_REJECTED；
-     * 否则标记取消，由作业在下一个 {@code step} 开头以 CANCELLED 终结（零写入，符合 I2）。</p>
+     * <p>五个操作码在协议里一次定义完整（蓝图 §3.2）；执行体随批次落地——尚未实现的操作
+     * <b>明确回 {@link Status#NOT_IMPLEMENTED}</b>，不静默丢弃（拒绝必须带原因）。</p>
      *
-     * <p><b>为什么「非发起者」与「无作业」合并成同一回执</b>：对外既不越权、也不泄露「别人正在放置」；
-     * 服务端另记一条 WARN 供运维观察试探行为。归属判据见 {@code PlacementJob.matchesOwner}。</p>
-     *
-     * @param player 发起玩家
-     * @param cancel 中止请求
+     * @param player  发起玩家
+     * @param request 操作请求
+     * @param sink    回执端口
      */
-    public void cancel(EntityPlayerMP player, Cancel cancel, CancelRejection rejection) {
-        PlacementJob job = activeJob;
-        if (job == null || !job.matchesOwner(player)) {
-            if (job != null) {
-                // 越权取消：对外仍回「没有在途作业」（不泄露别人正在放置），但服务端必须留痕
-                // ——信任边界拒绝若静默，运维在日志里看不到有人在试探别人的作业（第 50 路审查 O-5）。
-                QzArchitect.LOG.warn("Rejected a cancel for blueprint placement job " + job.requestId()
-                    + " from " + player.getCommandSenderName() + " (not the owner)");
+    public void operate(EntityPlayerMP player, OperationRequest request, ReceiptSink sink) {
+        Projection projection = projections.get(Long.valueOf(request.getProjectionId()));
+        if (projection == null) {
+            receiptQuietly(sink, Receipt.operated(request.getOperation(), Status.PROJECTION_NOT_FOUND, request.getProjectionId()));
+            return;
+        }
+        switch (request.getOperation()) {
+            case FILL:
+                fill(player, projection, request, sink);
+                return;
+            case CANCEL:
+                cancelProjection(player, projection, sink);
+                return;
+            case REMOVE:
+            case REEDIT:
+            case MOVE:
+                // 批 B（移除投影 + 掉落）与批 A2（再编辑 / 移动）落地前，这里如实回"未实现"。
+                // 静默成功会让客户端以为操作生效，而世界与投影都没有变化。
+                receiptQuietly(sink, Receipt.operated(request.getOperation(), Status.NOT_IMPLEMENTED, projection.getId()));
+                return;
+            default:
+                throw new AssertionError(request.getOperation());
+        }
+    }
+
+    /**
+     * 填充建造：给这份投影启动一次建造执行。
+     *
+     * <p><b>批 A1 的已知边界</b>：虚拟容器尚未落地，材料仍按旧的"预检玩家背包并直接扣减"语义
+     * （{@code PlacementModeAdapter}）。批 A2 会把材料流改成「玩家背包 → 投影虚拟容器 → 世界」，
+     * 那时填充才真正成为"把材料托管进投影"的动作。这一步先把<b>投影级操作</b>与建造执行打通，
+     * 让协议、投影表、持久化、多投影并存四条一起可用。</p>
+     *
+     * <p>幂等键 = 投影 id + 递增批次号：重复投递的旧批次回 {@link Status#STALE_BATCH}，
+     * 不产生第二次建造。</p>
+     */
+    private void fill(EntityPlayerMP player, Projection projection, OperationRequest request, ReceiptSink sink) {
+        if (projection.getState() != ProjectionState.MARKED) {
+            receiptQuietly(sink, Receipt.operated(Operation.FILL, Status.STATE_NOT_ALLOWED, projection.getId()));
+            return;
+        }
+        if (request.getBatchId() <= projection.getLastBatchId()) {
+            receiptQuietly(sink, Receipt.operated(Operation.FILL, Status.STALE_BATCH, projection.getId()));
+            return;
+        }
+        if (player.worldObj == null
+            || player.dimension != projection.getDimension()
+            || !(player.worldObj instanceof WorldServer)) {
+            receiptQuietly(sink, Receipt.operated(Operation.FILL, Status.WORLD_CHANGED, projection.getId()));
+            return;
+        }
+        final WorldServer world = (WorldServer) player.worldObj;
+        final long projectionId = projection.getId();
+        try {
+            Blueprint blueprint = PlacementBlueprints.decode(projection.getQzbp(), ServerPlacementConfig.decodePolicy());
+            TransformedPlacementCursor transformed = new TransformedPlacementCursor(
+                blueprint, projection.getTransform(), stateAdapter);
+            PlacementScope scope = resolveScope(projection.getLayer(), transformed.getDimensions());
+            ScopedPlacementCursor cursor = new ScopedPlacementCursor(transformed, scope);
+            PlacementBounds bounds = PlacementBounds.at(
+                projection.getOriginX() + (int) scope.offsetX(),
+                projection.getOriginY() + (int) scope.offsetY(),
+                projection.getOriginZ() + (int) scope.offsetZ(),
+                cursor.getDimensions().getSizeX(),
+                cursor.getDimensions().getSizeY(),
+                cursor.getDimensions().getSizeZ());
+            if (!allChunksLoaded(world, bounds)) {
+                // 区块没加载就没法开始写世界。在这里拒绝而不是让执行器跑起来再失败：
+                // 玩家立刻拿到原因与定位，而不是看到投影变成"建造中"然后原地失败
+                receiptQuietly(sink, Receipt.operated(Operation.FILL, Status.CHUNK_UNLOADED, projectionId));
+                return;
             }
-            rejection.rejected(new CancelRejected(cancel.getRequestId(), PlacementCancelPolicy.REASON_NO_JOB));
+            BuildJob job = new BuildJob(
+                player,
+                projection,
+                world,
+                cursor,
+                bounds,
+                MinecraftBlockIdentity.INSTANCE,
+                stateAdapter,
+                tileEntityAdapter,
+                PlacementModeAdapterFactory.forPlayer(player),
+                new PlacementItemCostResolver(),
+                new BuildSettled() {
+
+                    @Override
+                    public void settled(Status status, long changedBlocks, ResultDetail detail) {
+                        onBuildSettled(projectionId, status, changedBlocks, detail);
+                    }
+                });
+            // 回滚依据（溢出账本）建不出来 = 这次建造没有安全网，**必须拒绝**。
+            // 独立状态码：文案指向"服务端存储"而不是"蓝图无效"，否则玩家会反复缩小蓝图重试
+            jobs.put(Long.valueOf(projectionId), job);
+            projection.setLastBatchId(request.getBatchId());
+            projection.setState(ProjectionState.BUILDING);
+            if (!ProjectionStore.save(worldDirectory, projection)) {
+                jobs.remove(Long.valueOf(projectionId));
+                job.closeLedger();
+                projection.setState(ProjectionState.MARKED);
+                receiptQuietly(sink, Receipt.operated(Operation.FILL, Status.SERVER_STORAGE_UNAVAILABLE, projectionId));
+                return;
+            }
+            receiptQuietly(sink, Receipt.operated(Operation.FILL, Status.SUCCESS, projectionId));
+            broadcastView();
+        } catch (StackOverflowError failure) {
+            QzArchitect.LOG.warn("Rejected fill for projection " + projectionId + ": decoding blew the stack", failure);
+            receiptQuietly(sink, Receipt.operated(Operation.FILL, Status.MALFORMED_BLUEPRINT, projectionId));
+        } catch (IOException | RuntimeException | LinkageError failure) {
+            // 账本建不出来（IOException）与层规格越界（IllegalArgumentException）都在这里收口：
+            // 前者是服务端存储问题，后者是投影自己的参数问题，两者的玩家动作完全不同
+            if (failure instanceof IllegalArgumentException) {
+                receiptQuietly(sink, Receipt.operated(Operation.FILL, Status.OUT_OF_BOUNDS, projectionId));
+                return;
+            }
+            QzArchitect.LOG.error("Rejected fill for projection " + projectionId, failure);
+            receiptQuietly(sink, Receipt.operated(Operation.FILL, Status.SERVER_STORAGE_UNAVAILABLE, projectionId));
+        }
+    }
+
+    /**
+     * 取消投影：投影消失，<b>世界里一个方块都不动</b>（不变量 P4）。
+     *
+     * <p>建造进行中取消时，已放置的块<b>留在原地</b>（蓝图 §1.2 明确定案）——因此这里只把执行器停掉
+     * 并释放回滚账本，<b>不走回滚链</b>：回滚会把已经建好的部分还原，那是"取消作业"的语义，不是
+     * "取消投影"的语义。</p>
+     *
+     * <p>归属者专属：权限默认开放指的是"参与建造/填充"，终结一份投影是破坏性操作，
+     * 只能由归属者发起（不变量 P2 的另一面）。</p>
+     */
+    private void cancelProjection(EntityPlayerMP player, Projection projection, ReceiptSink sink) {
+        if (!projection.getOwnerId().equals(ownerIdOf(player))) {
+            QzArchitect.LOG.warn("Rejected a projection cancel for " + projection.getId() + " from "
+                + player.getCommandSenderName() + " (not the owner)");
+            receiptQuietly(sink, Receipt.operated(Operation.CANCEL, Status.OWNER_ONLY, projection.getId()));
             return;
         }
-        if (!job.matchesRequest(cancel.getRequestId())) {
-            rejection.rejected(
-                new CancelRejected(cancel.getRequestId(), PlacementCancelPolicy.REASON_ID_MISMATCH));
+        BuildJob job = jobs.remove(Long.valueOf(projection.getId()));
+        if (job != null) {
+            job.abortForProjectionCancel();
+            job.closeLedger();
+        }
+        projections.remove(Long.valueOf(projection.getId()));
+        if (!ProjectionStore.delete(worldDirectory, projection.getId())) {
+            // 文件删不掉 = 下次启动会把它读回来（投影"复活"）。如实回执，并把它放回表里保持一致
+            projections.put(Long.valueOf(projection.getId()), projection);
+            receiptQuietly(sink, Receipt.operated(Operation.CANCEL, Status.SERVER_STORAGE_UNAVAILABLE, projection.getId()));
             return;
         }
-        if (job.requestCancel()) {
+        receiptQuietly(sink, Receipt.operated(Operation.CANCEL, Status.SUCCESS, projection.getId()));
+        broadcastView();
+    }
+
+    /**
+     * 一次建造执行的终态：更新投影状态、落盘、刷新视图。
+     *
+     * <p>失败与中止都把状态退回 {@link ProjectionState#MARKED}——投影本身没被销毁（不变量 P1），
+     * 玩家可以再填充一次重试，而不是被迫重新标记。</p>
+     */
+    private void onBuildSettled(long projectionId, Status status, long changedBlocks, ResultDetail detail) {
+        BuildJob job = jobs.remove(Long.valueOf(projectionId));
+        if (job != null) {
+            job.closeLedger();
+        }
+        Projection projection = projections.get(Long.valueOf(projectionId));
+        if (projection == null || projection.getState() != ProjectionState.BUILDING) {
             return;
         }
-        rejection.rejected(new CancelRejected(cancel.getRequestId(), PlacementCancelPolicy.REASON_WRITTEN));
+        if (status != Status.SUCCESS && detail.getKind() == ResultDetail.Kind.POSITION) {
+            // 失败位置只在这里留痕：回执已在受理点发出，投影状态只表达"退回待填充"，
+            // 没有第三个通道能告诉玩家"是哪一格出问题"——不记日志就等于这条信息彻底消失
+            QzArchitect.LOG.warn("Blueprint build for projection " + projectionId + " ended with " + status
+                + " at " + detail.getX() + "," + detail.getY() + "," + detail.getZ());
+        }
+        projection.setState(status == Status.SUCCESS ? ProjectionState.COMPLETE : ProjectionState.MARKED);
+        ProjectionStore.save(worldDirectory, projection);
+        broadcastView();
+    }
+
+    /** 广播当前投影视图（观测域；通道未就绪时静默丢弃，见 {@link BlueprintPlacementNetwork#broadcastView}）。 */
+    private void broadcastView() {
+        BlueprintPlacementNetwork.broadcastView(buildView());
+    }
+
+    /** @return 服务端权威的投影视图（投影是唯一真源，客户端不自行推断） */
+    View buildView() {
+        List<ProjectionReadout> readouts = new ArrayList<ProjectionReadout>(projections.size());
+        for (Projection projection : projections.values()) {
+            readouts.add(new ProjectionReadout(
+                projection.getId(),
+                projection.getOwnerName(),
+                projection.getState(),
+                projection.getDimension(),
+                projection.getOriginX(),
+                projection.getOriginY(),
+                projection.getOriginZ(),
+                projection.getDone(),
+                projection.getTotal(),
+                false,
+                // 材料读数（需求 / 容器存量）随虚拟容器在批 A2 落地；在此之前材料流仍按
+                // "预检玩家背包"的旧语义走，容器里没有可报的数——发空表比发假数诚实
+                Collections.<ProjectionReadout.MaterialLine>emptyList()));
+        }
+        return new View(readouts);
+    }
+
+    /**
+     * 送一帧回执，<b>端口的异常不得改变业务结论</b>。
+     *
+     * <p>回执只是通知：受理已经成立（投影已建好 / 已取消 / 已开始建造）。让端口的异常穿出受理点，
+     * 会把"成功"变成"看起来失败"，而玩家随后还会收到一帧真实回执——第 47/48 路审查实测过这条链的
+     * 代价：假拒绝 + 服务端零日志 + 真实终态重复下发。这里吞掉异常但必须留 ERROR，
+     * 否则玩家只能等客户端超时而服务端毫无痕迹。</p>
+     */
+    private static void receiptQuietly(ReceiptSink sink, Receipt receipt) {
+        try {
+            sink.receipt(receipt);
+        } catch (RuntimeException | LinkageError failure) {
+            QzArchitect.LOG.error("Could not deliver the projection receipt "
+                + receipt.getOperation() + "/" + receipt.getStatus()
+                + " for projection " + receipt.getProjectionId(), failure);
+        }
+    }
+
+    private static String ownerIdOf(EntityPlayerMP player) {
+        return player.getUniqueID() == null
+            ? player.getCommandSenderName()
+            : player.getUniqueID().toString();
     }
 
     /**
@@ -280,11 +544,11 @@ public final class ServerBlueprintPlacementManager {
      * <p>wire 上不带尺寸：尺寸一律以服务端自己的变换结果为准；越界由 {@link PlacementScope#of}
      * 抛 IllegalArgumentException，经 submit 的兜底分支映射为 OUT_OF_BOUNDS（请求级、零写入）。</p>
      *
-     * @param layer      wire 层规格；null 表示未指定
+     * @param layer      层规格；null 表示满域
      * @param dimensions 服务端解析出的变换后尺寸
      * @return 作用域
      */
-    private static PlacementScope resolveScope(LayerSpec layer, TransformedDimensions dimensions) {
+    private static PlacementScope resolveScope(LayerSpan layer, TransformedDimensions dimensions) {
         if (layer == null) {
             return PlacementScope.full(dimensions.getSizeX(), dimensions.getSizeY(), dimensions.getSizeZ());
         }
@@ -297,16 +561,24 @@ public final class ServerBlueprintPlacementManager {
             dimensions.getSizeZ());
     }
 
+    /**
+     * 推进全部在途建造。
+     *
+     * <p><b>多投影下的预算分配</b>：单投影的预算（{@link #STAGE_BUDGET_NANOS}）是"这一 tick 最多花多久"，
+     * 若 N 份投影各拿满额，一 tick 的最坏总耗时就是 N 倍——投影越多越卡服，与"无上限受理"直接矛盾。
+     * 因此把总预算按在途数量均分，并设 1 ms 下限（低于 1 ms 时"先做一批再看时间"的循环仍有进展，
+     * 只是每 tick 推进得更少）。<b>已知取舍</b>：这是均分而不是按剩余量加权，巨构与小投影并存时
+     * 小投影会分到多余的预算；等实机暴露了再定（蓝图 R3 记录的风险）。</p>
+     */
     @SubscribeEvent
     public void onServerTick(TickEvent.ServerTickEvent event) {
-        if (event.phase != TickEvent.Phase.START || activeJob == null) {
+        if (event.phase != TickEvent.Phase.START || jobs.isEmpty()) {
             return;
         }
-        activeJob.step();
-        if (activeJob.isDone()) {
-            // 作业终结即释放溢出件：它不是持久账本，留着只会积累垃圾文件
-            activeJob.closeLedger();
-            activeJob = null;
+        long share = Math.max(MIN_STAGE_BUDGET_NANOS, STAGE_BUDGET_NANOS / jobs.size());
+        for (BuildJob job : new ArrayList<BuildJob>(jobs.values())) {
+            job.setStageBudgetNanos(share);
+            job.step();
         }
     }
 
@@ -320,7 +592,7 @@ public final class ServerBlueprintPlacementManager {
      * <p>抽成独立方法是为了让这条兜底分支<b>可被仓内用例直接驱动</b>：第 48 路审查 I2 实测，把
      * {@code incompleteRollbackNotice()} 换成 {@code null} 后全仓用例零反应——分支零覆盖就等于没有防线。</p>
      */
-    static RollbackNotice incompleteStopNotice(PlacementJob job, Throwable failure) {
+    static RollbackNotice incompleteStopNotice(BuildJob job, Throwable failure) {
         QzArchitect.LOG.error(
             "Server-stop rollback for blueprint placement {} threw (scope {}..{});"
                 + " marking the rollback as incomplete",
@@ -333,30 +605,6 @@ public final class ServerBlueprintPlacementManager {
     }
 
     /**
-     * 服务端启动时清扫上一次运行残留的账本临时件（见 {@link RollbackLedger#cleanOrphanedSpillFiles}）。
-     *
-     * <p>此时进程内不可能有活跃作业（账本生命周期是"作业建立到终结"），因此凡是匹配前缀的
-     * 临时件都可安全删除。取不到世界目录时静默跳过——启动清扫是卫生工作，不该挡开服。</p>
-     *
-     * @param server 当前服务端；为 null 时不做任何事
-     */
-    public void cleanOrphanedLedgers(MinecraftServer server) {
-        if (server == null) {
-            return;
-        }
-        try {
-            java.io.File worldDirectory = server.worldServers == null || server.worldServers.length == 0
-                ? null
-                : server.worldServers[0].getSaveHandler().getWorldDirectory();
-            if (worldDirectory != null) {
-                RollbackLedger.cleanOrphanedSpillFiles(worldDirectory.toPath());
-            }
-        } catch (RuntimeException | LinkageError failure) {
-            QzArchitect.LOG.warn("Could not clean orphaned rollback ledgers at server start", failure);
-        }
-    }
-
-    /**
      * 停机：同步回滚在途作业，并把「发生过回滚」留痕到世界目录。
      *
      * <p>回滚本身只写日志，而发起作业的玩家此刻多半已经离线；留痕在玩家下次登录时按名字匹配告知
@@ -364,11 +612,24 @@ public final class ServerBlueprintPlacementManager {
      * 回去过而不知道原因。</p>
      */
     public void onServerStopping() {
-        PlacementJob job = activeJob;
-        if (job == null) {
-            return;
+        for (BuildJob job : new ArrayList<BuildJob>(jobs.values())) {
+            rollbackOnServerStop(job);
         }
-        File worldDirectory = job.worldDirectory();
+        jobs.clear();
+    }
+
+    /**
+     * 停机时回滚一份在途建造，并把"发生过回滚"留痕到世界目录。
+     *
+     * <p>回滚本身只写日志，而发起建造的玩家此刻多半已经离线；留痕在玩家下次登录时按名字匹配告知
+     * （见 {@link #onPlayerLoggedIn(PlayerEvent.PlayerLoggedInEvent)}），否则玩家只会看到地形被改回去过
+     * 而不知道原因。</p>
+     *
+     * <p><b>投影不随停机消亡</b>（不变量 P1）：世界已被同步回滚，因此状态退回"待填充"——玩家下次登录
+     * 看到的是同一份投影，可以重新填充，而不是一份"建造中"却永远不会再动的僵尸投影。</p>
+     */
+    private void rollbackOnServerStop(BuildJob job) {
+        File directory = job.worldDirectory();
         RollbackNotice notice = null;
         try {
             notice = job.rollbackImmediatelyForServerStop();
@@ -376,11 +637,15 @@ public final class ServerBlueprintPlacementManager {
             notice = incompleteStopNotice(job, failure);
         } finally {
             job.closeLedger();
-            activeJob = null;
         }
-        if (notice != null && !RollbackNoticeStore.append(worldDirectory, notice)) {
+        Projection projection = projections.get(Long.valueOf(job.requestId()));
+        if (projection != null && projection.getState() == ProjectionState.BUILDING) {
+            projection.setState(ProjectionState.MARKED);
+            ProjectionStore.save(worldDirectory, projection);
+        }
+        if (notice != null && !RollbackNoticeStore.append(directory, notice)) {
             // 留痕写不进去 = 玩家下次登录收不到告知（属静默数据变更），必须留 ERROR（第 50 路审查 O-2）
-            QzArchitect.LOG.error("Could not persist the server-stop rollback notice under " + worldDirectory
+            QzArchitect.LOG.error("Could not persist the server-stop rollback notice under " + directory
                 + "; the affected player will not be told");
         }
     }
@@ -419,6 +684,9 @@ public final class ServerBlueprintPlacementManager {
                 }
             }
         }
+        // 登录即同步一次投影视图：投影跨会话持久（不变量 P1），客户端刚上线时本地没有任何投影读数，
+        // 而它需要立刻知道"世界上还有哪些我（或别人）标记过的投影"
+        BlueprintPlacementNetwork.sendView(player, buildView());
     }
 
     /** 单条停服回滚留痕的投递（文案里带维度与作用域 AABB，见 {@link #onPlayerLoggedIn}）。 */
@@ -439,17 +707,21 @@ public final class ServerBlueprintPlacementManager {
             Long.valueOf(notice.getRestoredBlocks())));
     }
 
+    /**
+     * 作用域预检：这名玩家此刻能不能对这个维度发起投影操作。
+     *
+     * <p><b>为什么不再要求"单人游戏的房主"</b>：用户 2026-09-18 裁定的权限口径是"默认开放"，批次 A 的
+     * 定点验收也明确要求"两个玩家各一个投影互不干扰"。旧模型的"仅房主可放置"是单机原型期的限制，
+     * 在多人服务端上会让除房主以外的所有人连投影都建不了。</p>
+     *
+     * <p><b>归属者判据不在这里</b>：它是"能不能动<b>这一份</b>投影"，属于投影级判定
+     * （见 {@code cancelProjection}），与"能不能在这个维度操作"是两件事。</p>
+     */
     private static Status scopeFailure(EntityPlayerMP player, int requestedDimension) {
         if (player == null || player.mcServer == null) {
-            return Status.OWNER_ONLY;
+            return Status.WORLD_CHANGED;
         }
         MinecraftServer server = player.mcServer;
-        String owner = server.getServerOwner();
-        if (!server.isSinglePlayer()
-            || owner == null
-            || !owner.equalsIgnoreCase(player.getCommandSenderName())) {
-            return Status.OWNER_ONLY;
-        }
         if (!(player.worldObj instanceof WorldServer)
             || player.dimension != requestedDimension
             || player.worldObj.provider == null
@@ -481,13 +753,7 @@ public final class ServerBlueprintPlacementManager {
      * 取消与停机放弃在统一终态上同为 {@code CANCELLED}，但语义不同（见 {@link Settlement}）。
      */
     static Settlement settlementOf(Status status) {
-        if (status == Status.SUCCESS) {
-            return Settlement.SUCCESS;
-        }
-        if (status == Status.CANCELLED) {
-            return Settlement.CANCELLED;
-        }
-        return Settlement.FAILURE;
+        return status == Status.SUCCESS ? Settlement.SUCCESS : Settlement.FAILURE;
     }
 
     /**
@@ -506,14 +772,11 @@ public final class ServerBlueprintPlacementManager {
         /** 失败收口：预检 / 写入 / 回滚链的失败。 */
         FAILURE,
 
-        /** 取消：受理过的取消请求（受理点已保证未越过写入边界）。 */
-        CANCELLED,
-
         /**
          * 停机放弃：服务端停止时同步回滚，不回报执、只落留痕。
          *
          * <p><b>回滚不完整时不用本语义</b>：那种情况世界停在中间态，按 {@link #FAILURE} 收口（见
-         * {@code PlacementJob.abandonForServerStop(boolean)}）——「已还原、只是没回执」与「没还原」不能混为一谈。</p>
+         * {@code BuildJob.abandonForServerStop(boolean)}）——「已还原、只是没回执」与「没还原」不能混为一谈。</p>
          */
         ABANDONED;
     }
@@ -534,7 +797,6 @@ public final class ServerBlueprintPlacementManager {
                 return BlueprintJobStage.DONE;
             case FAILURE:
                 return BlueprintJobStage.FAILED;
-            case CANCELLED:
             case ABANDONED:
                 return BlueprintJobStage.CANCELLED;
             default:
@@ -543,71 +805,52 @@ public final class ServerBlueprintPlacementManager {
     }
 
     /**
-     * 终态回报端口：作业只<b>产出</b>终态，怎么送由服务端层决定（与捕获侧
-     * {@code ServerBlueprintCaptureManager.Completion} 同形）。
+     * 回执端口：注册表只<b>产出</b>结论（创建成功的新投影 id / 操作结果码），怎么送由网络层决定
+     * （与捕获侧 {@code ServerBlueprintCaptureManager.Completion} 同形）。
      *
-     * <p>为什么必须把它从作业里抽出来：此前作业收口时直接调
-     * {@code BlueprintPlacementNetwork.sendResult}，终态码只活在那个 S2C 包里，仓内纯 JVM 用例只能读到
-     * 「回滚前的失败码」{@code failureStatus}——于是「回滚没还原时如实报 {@link Status#ROLLBACK_FAILED}」
-     * 这条分支在仓内<b>无法被断言</b>（独立审查实测：把终态码写死成 {@code failureStatus}，全仓用例零反应）。
-     * 抽出端口后，用例把真实作业接进真实消费链读终态，接回网络层仍由 {@code submit} 一步完成。</p>
+     * <p>把它抽出来的理由与捕获侧一致：回执此前只活在发往客户端的那一帧里，仓内纯 JVM 用例无法断言
+     * 受理语义（无权限 / 投影不存在 / 状态不允许 / 材料不足 / 参数非法各自回什么码）。</p>
      */
-    public interface Completion {
+    public interface ReceiptSink {
 
-        void complete(Result result);
+        void receipt(Receipt receipt);
     }
 
     /**
-     * 控制域拒绝回执端口：与 {@link Completion} 同形——受理层只产出「拒绝结论 + 原因码」，
-     * 怎么送由调用方决定。
+     * 一次建造执行的终态端口：注册表据此更新投影状态（完成 / 退回待填充）、落盘并刷新视图。
      *
-     * <p>为什么必须抽出来：{@code CANCEL_REJECTED} 的原因码此前只活在发往客户端的那一帧里，
-     * 仓内没有任何用例能断言三条分支（无在途作业 / id 不符 / 已越过写入边界）各自报的是哪个码——
-     * 第 48 路审查 I3 实测：把 {@code REASON_ID_MISMATCH} 换成 {@code REASON_NO_JOB}、
-     * {@code REASON_NO_JOB} 换成 {@code REASON_WRITTEN}，全仓用例零反应，而真实后果是客户端按错误原因
-     * 给玩家提示（「没有在途作业」与「id 不符」对玩家的下一步动作完全不同）。</p>
+     * <p>建造执行器<b>不直接改投影状态</b>：状态跃迁是投影表的职责，执行器只报告"这次推进以什么方式
+     * 结束"。这样同一份执行器可以服务于将来的重试、分段与并发调度，而不必知道投影表的组织方式。</p>
      */
-    public interface CancelRejection {
+    interface BuildSettled {
 
-        void rejected(CancelRejected rejected);
+        void settled(Status status, long changedBlocks, ResultDetail detail);
     }
 
     // 可见性为包内：同包用例（PlacementStageWireCodeTest）要按名字核对线上码表，
     // 那是跨端契约，必须能被独立核对（同包新增调用点仍需评审，生产代码不要绕开 submit 入口）
-    static final class PlacementJob {
+    static final class BuildJob {
 
         /**
-         * 放置作业的阶段。
+         * 建造执行的相位（内部状态机）。
          *
-         * <p><b>线上码是跨端契约，因此不再用 {@code ordinal()}</b>：阶段码会以字节发给客户端
-         * （{@code Progress.stage} 与 {@code ResultDetail.STAGE}），客户端再用
-         * {@code PlacementStatusKeys.stageKey(code)} 映射成语言键。用 {@code ordinal()} 意味着
-         * 「将来在枚举中间插入一个阶段」会静默改变所有跨端取值——线上契约不该由声明顺序决定。
-         * 每个阶段现在显式声明自己的码，且<b>取值与既有线上值逐一相同</b>（本类不改协议）。</p>
+         * <p><b>相位码已下线</b>：投影模型不再向客户端发"作业阶段"——投影状态（待填充 / 建造中 /
+         * 已完成）加进度（已推进格数 / 总格数）已经表达"建到哪了"。此前每个相位带一个显式线上码
+         * 是因为它会随进度帧与终态定位载荷发给客户端；现在两条通道都不再带它，留着码表只会是一张
+         * 没有产生点的跨端契约（还要求客户端同步维护文案键）。相位本身仍是内部推进的唯一控制面。</p>
          */
         enum Stage {
-            PREFLIGHT(0),
-            SNAPSHOT(1),
-            APPLY(2),
-            FINALIZE(3),
-            VERIFY(4),
-            NOTIFY(5),
-            ROLLBACK(6),
-            ROLLBACK_FINALIZE(7),
-            ROLLBACK_VERIFY(8),
-            ROLLBACK_NOTIFY(9),
-            DONE(10);
-
-            private final int wireCode;
-
-            Stage(int wireCode) {
-                this.wireCode = wireCode;
-            }
-
-            /** @return 发给客户端的稳定阶段码；与 {@code PlacementStatusKeys.stageKey} 一一对应 */
-            int wireCode() {
-                return wireCode;
-            }
+            PREFLIGHT,
+            SNAPSHOT,
+            APPLY,
+            FINALIZE,
+            VERIFY,
+            NOTIFY,
+            ROLLBACK,
+            ROLLBACK_FINALIZE,
+            ROLLBACK_VERIFY,
+            ROLLBACK_NOTIFY,
+            DONE;
 
             /** @return 是否是终态相位（只有 {@link #DONE}） */
             boolean isTerminalPhase() {
@@ -617,8 +860,8 @@ public final class ServerBlueprintPlacementManager {
             /**
              * <b>推进相位</b>投影到统一生命周期的哪个阶段。
              *
-             * <p><b>相位 ≠ 阶段</b>：相位是给客户端看的细粒度读数（跨端契约，见 {@link #wireCode()}），统一
-             * 阶段是流水线迁移的唯一控制面。放置的推进相位按语义收拢——预检/快照是「读世界」、写入是
+             * <p><b>相位 ≠ 统一阶段</b>：相位是建造执行内部的细粒度推进单位，统一阶段
+             * （{@link BlueprintJobStage}）是流水线迁移的唯一控制面。放置的推进相位按语义收拢——预检/快照是「读世界」、写入是
              * 「产出数据」、终局化/校验/通知都是「收口」、四个 {@code ROLLBACK_*} 都是回滚。</p>
              *
              * <p><b>为什么 {@link #DONE} 不在这张表里</b>：独立审查实测，按「每个相位都投影成它的统一阶段」
@@ -653,7 +896,7 @@ public final class ServerBlueprintPlacementManager {
         }
 
         private final EntityPlayerMP player;
-        private final Request request;
+        private final Projection projection;
         private final WorldServer world;
         private final PlacementBounds bounds;
         private final ScopedPlacementCursor cursor;
@@ -663,8 +906,8 @@ public final class ServerBlueprintPlacementManager {
         private final MinecraftTileEntityDataAdapter tileEntityAdapter;
         private final PlacementModeAdapter modeAdapter;
         private final PlacementItemCostResolver itemCostResolver;
-        /** 终态回报端口；生产侧接网络层，用例侧接记录器（见 {@link Completion}）。 */
-        private final Completion completion;
+        /** 终态端口；生产侧接注册表（更新投影状态），用例侧接记录器（见 {@link BuildSettled}）。 */
+        private final BuildSettled settled;
         /**
          * 回滚依据：<b>有界存储</b>（整页溢出到临时文件），内存与作用域体积解耦。
          *
@@ -689,6 +932,12 @@ public final class ServerBlueprintPlacementManager {
         /** 迁移的唯一控制面：相位是给客户端看的细粒度读数，见 {@link Stage#unifiedProgress()}。 */
         private final JobLifecycle lifecycle = new JobLifecycle(BlueprintJobStage.CREATED);
         private Status failureStatus;
+        /**
+         * 首个失败相位：<b>只用于日志与用例诊断</b>。
+         *
+         * <p>它不再发给客户端（阶段码已下线，见 {@link Stage}），但服务端排障需要它——
+         * 同一条 {@code PLACEMENT_FAILED} 出在读世界、写世界还是收口，运维的动作完全不同。</p>
+         */
         private Stage failureStage;
         private ResultDetail failureDetail = ResultDetail.none();
         private long positionIndex;
@@ -701,18 +950,24 @@ public final class ServerBlueprintPlacementManager {
         private long changedBlocks;
         private boolean writesStarted;
         private boolean rollbackFailed;
-        private boolean cancelRequested;
+        /** 投影被取消：终态已在 {@link #abortForProjectionCancel()} 落定，推进不再继续。 */
+        private boolean aborted;
+        /**
+         * 本执行器这一 tick 的时间预算（纳秒）。默认 {@link #STAGE_BUDGET_NANOS}，多投影并存时由注册表
+         * 按在途数量均分后写进来（见 {@code onServerTick}）。
+         */
+        private long stageBudgetNanos = STAGE_BUDGET_NANOS;
         private long actionableSlots;
         private int unsupportedSkipped;
         private Stage lastProgressStage;
         private int progressTicks;
 
-        // 可见性为包内（而非 private）：同包的 PlacementJobTest 要构造真实作业并注入状态解析端口，
+        // 可见性为包内（而非 private）：同包的 BuildJobTest 要构造真实作业并注入状态解析端口，
         // 才能在没有方块注册表的纯 JVM 里驱动整条流水线。生产代码只有 submit 一个构造点；
         // 同包新增调用点必须走评审——绕过 submit 就绕过了作用域 / 上限 / 队忙 / 区块预检。
-        PlacementJob(
+        BuildJob(
             EntityPlayerMP player,
-            Request request,
+            Projection projection,
             WorldServer world,
             ScopedPlacementCursor cursor,
             PlacementBounds bounds,
@@ -721,9 +976,9 @@ public final class ServerBlueprintPlacementManager {
             MinecraftTileEntityDataAdapter tileEntityAdapter,
             PlacementModeAdapter modeAdapter,
             PlacementItemCostResolver itemCostResolver,
-            Completion completion) throws IOException {
+            BuildSettled settled) throws IOException {
             this.player = player;
-            this.request = request;
+            this.projection = projection;
             this.world = world;
             this.bounds = bounds;
             this.blockIdentity = blockIdentity;
@@ -732,12 +987,38 @@ public final class ServerBlueprintPlacementManager {
             this.tileEntityAdapter = tileEntityAdapter;
             this.modeAdapter = modeAdapter;
             this.itemCostResolver = itemCostResolver;
-            this.completion = completion;
+            this.settled = settled;
             // 回滚依据的溢出件在作业建立时就创建：拿不到世界目录或建不出临时件时**不该开始作业**
             // （回滚依据缺失 = 失败事务无法还原），这一失败挡在受理点，由 submit 的兜底映射成状态码
             this.originals = new RollbackLedger(world.getSaveHandler().getWorldDirectory().toPath(), blockIdentity);
             // 作业一建好就进入读世界阶段（与捕获侧同形：CREATED 不停留）
             lifecycle.advanceTo(BlueprintJobStage.SCANNING);
+        }
+
+        /** 写入本 tick 的时间预算（注册表按在途投影数均分后调用）。 */
+        void setStageBudgetNanos(long budgetNanos) {
+            this.stageBudgetNanos = Math.max(MIN_STAGE_BUDGET_NANOS, budgetNanos);
+        }
+
+        /**
+         * 投影被取消：立即中止推进，<b>不回滚</b>已放置的块。
+         *
+         * <p><b>与"取消作业"的区别</b>：旧模型的取消要求尚未越过写入边界，越过了就拒绝——它的目标是
+         * "这次放置当作没发生"。取消投影是<b>投影级终态</b>，蓝图 §1.2 明确定案"已建造的块留在原地"，
+         * 因此这里直接落终态，不经过 fail/rollback 链。回滚的依据（溢出账本）由调用方随后释放。</p>
+         */
+        void abortForProjectionCancel() {
+            if (stage == Stage.DONE) {
+                return;
+            }
+            stage = Stage.DONE;
+            aborted = true;
+            try {
+                settle(Settlement.ABANDONED);
+            } catch (RuntimeException | LinkageError failure) {
+                QzArchitect.LOG.error("Blueprint build job " + projection.getId()
+                    + " could not project its cancellation onto the unified lifecycle", failure);
+            }
         }
 
         void closeLedger() {
@@ -750,9 +1031,8 @@ public final class ServerBlueprintPlacementManager {
 
         void step() {
             try {
-                if (cancelRequested) {
-                    // 受理点已确认未越过写入边界，且取消与 tick 同在服务端主线程：此处无需再判定
-                    complete(Status.CANCELLED);
+                if (aborted) {
+                    // 投影已取消：终态在 abortForProjectionCancel() 里落定，这里不再推进
                     return;
                 }
                 if (stage != Stage.ROLLBACK
@@ -760,7 +1040,7 @@ public final class ServerBlueprintPlacementManager {
                     && stage != Stage.ROLLBACK_VERIFY
                     && stage != Stage.ROLLBACK_NOTIFY
                     && stage != Stage.DONE) {
-                    Status scopeFailure = ServerBlueprintPlacementManager.scopeFailure(player, request.getDimension());
+                    Status scopeFailure = ServerProjectionRegistry.scopeFailure(player, projection.getDimension());
                     if (scopeFailure != null) {
                         fail(scopeFailure, null);
                         return;
@@ -769,7 +1049,7 @@ public final class ServerBlueprintPlacementManager {
                         fail(Status.WORLD_CHANGED, null);
                         return;
                     }
-                    if (!ServerBlueprintPlacementManager.allChunksLoaded(world, bounds)) {
+                    if (!ServerProjectionRegistry.allChunksLoaded(world, bounds)) {
                         fail(Status.CHUNK_UNLOADED, null);
                         return;
                     }
@@ -812,7 +1092,7 @@ public final class ServerBlueprintPlacementManager {
                 // 空转到截止（DONE 永远等于 entered）——白烧 5 ms 主线程时间
                 return;
             }
-            long deadline = System.nanoTime() + STAGE_BUDGET_NANOS;
+            long deadline = System.nanoTime() + stageBudgetNanos;
             Stage entered = stage;
             do {
                 advanceStageOnce();
@@ -872,23 +1152,11 @@ public final class ServerBlueprintPlacementManager {
             }
             progressTicks = 0;
             lastProgressStage = stage;
-            BlueprintPlacementNetwork.sendProgress(player, new Progress(
-                request.getRequestId(), stage.wireCode(), positionIndex, cursor.getVolume()));
-        }
-
-        private boolean matchesRequest(long requestId) {
-            return request.getRequestId() == requestId;
-        }
-
-        /**
-         * @return true 表示受理取消（作业将在下一个 step 开头以 CANCELLED 终结）
-         */
-        private boolean requestCancel() {
-            if (!PlacementCancelPolicy.accepts(writesStarted)) {
-                return false;
-            }
-            cancelRequested = true;
-            return true;
+            // 进度按**投影**上报（不再是"作业请求 id + 阶段"）：多投影并存时，读数必须能归属到
+            // 具体投影，客户端面板才能把进度画到正确的那一行。阶段码不再上线——投影状态与总格数
+            // 足以表达"建到哪了"，多一个跨端阶段枚举只会多一处需要同步的契约。
+            BlueprintPlacementNetwork.broadcastProgress(new Progress(
+                projection.getId(), positionIndex, cursor.getVolume()));
         }
 
         /**
@@ -927,7 +1195,7 @@ public final class ServerBlueprintPlacementManager {
                 int y = worldY(positionIndex);
                 int z = worldZ(positionIndex);
                 if (!slot.isSupported()) {
-                    if (request.getMode() == PlacementMode.STRICT) {
+                    if (projection.getMode() == PlacementMode.STRICT) {
                         failAt(Status.UNSUPPORTED_TRANSFORM, null, x, y, z);
                         return;
                     }
@@ -939,12 +1207,12 @@ public final class ServerBlueprintPlacementManager {
                     failAt(Status.CHUNK_UNLOADED, null, x, y, z);
                     return;
                 }
-                if (!request.isForce() && !world.isAirBlock(x, y, z)) {
+                if (!projection.isForce() && !world.isAirBlock(x, y, z)) {
                     failAt(Status.CONFLICT, null, x, y, z);
                     return;
                 }
                 validateTileEntityData(slot);
-                if (request.isForce() || !slot.getState().isEmpty()) {
+                if (projection.isForce() || !slot.getState().isEmpty()) {
                     if (!modeAdapter.canEditAt(player, world, x, y, z)) {
                         failAt(Status.ADVENTURE_DENIED, null, x, y, z);
                         return;
@@ -970,12 +1238,10 @@ public final class ServerBlueprintPlacementManager {
                     return;
                 }
                 InventoryVerdict inventoryVerdict = modeAdapter.preflightInventory(player, requiredItems);
-                // 明细与缺料判定同源同刻：两者用同一份 aggregate 与同一份物品栏快照
-                sendPreflightDetail();
                 if (!inventoryVerdict.isSufficient()) {
                     QzArchitect.LOG.warn(
                         "Blueprint placement {} rejected for missing items: {}",
-                        Long.valueOf(request.getRequestId()),
+                        Long.valueOf(projection.getId()),
                         inventoryVerdict.getDescription());
                     fail(Status.NOT_ENOUGH_ITEMS, null);
                     return;
@@ -983,35 +1249,6 @@ public final class ServerBlueprintPlacementManager {
                 positionIndex = 0L;
                 enterPhase(Stage.SNAPSHOT);
             }
-        }
-
-        /**
-         * 发一次预检明细快照（观测域，一次性）。
-         *
-         * <p>只在预检遍历走完时调用：中途失败的快照是不完整的，会误导「缺什么」的判断；
-         * 那种情况下 RESULT 已带坐标。条目超过上限即截断并置 {@code truncated}。</p>
-         */
-        private void sendPreflightDetail() {
-            List<PreflightDetail.Entry> entries = new ArrayList<PreflightDetail.Entry>();
-            boolean truncated = false;
-            for (PlacementModeAdapter.MaterialLine line : modeAdapter.materialDetail(player, requiredItems)) {
-                if (entries.size() >= BlueprintPlacementProtocol.PREFLIGHT_DETAIL_MAX_ENTRIES) {
-                    truncated = true;
-                    break;
-                }
-                entries.add(new PreflightDetail.Entry(
-                    line.getName(),
-                    line.getDamage(),
-                    line.isNbtMatched(),
-                    line.getNeed(),
-                    line.getHave()));
-            }
-            BlueprintPlacementNetwork.sendPreflightDetail(player, new PreflightDetail(
-                request.getRequestId(),
-                (int) Math.min(actionableSlots, Integer.MAX_VALUE),
-                unsupportedSkipped,
-                truncated,
-                entries));
         }
 
         private void snapshot(int budget) throws IOException {
@@ -1053,13 +1290,13 @@ public final class ServerBlueprintPlacementManager {
                     failAt(Status.CHUNK_UNLOADED, null, x, y, z);
                     return;
                 }
-                if (!request.isForce() && !world.isAirBlock(x, y, z)) {
+                if (!projection.isForce() && !world.isAirBlock(x, y, z)) {
                     failAt(Status.CONFLICT, null, x, y, z);
                     return;
                 }
 
                 club.heiqi.qz_architect.blueprint.model.BlueprintState targetState = slot.getState();
-                if (!request.isForce() && targetState.isEmpty()) {
+                if (!projection.isForce() && targetState.isEmpty()) {
                     positionIndex++;
                     continue;
                 }
@@ -1098,7 +1335,7 @@ public final class ServerBlueprintPlacementManager {
                 int y = worldY(positionIndex);
                 int z = worldZ(positionIndex);
                 club.heiqi.qz_architect.blueprint.model.BlueprintState targetState = slot.getState();
-                if (!request.isForce() && targetState.isEmpty()) {
+                if (!projection.isForce() && targetState.isEmpty()) {
                     positionIndex++;
                     continue;
                 }
@@ -1306,7 +1543,7 @@ public final class ServerBlueprintPlacementManager {
         }
 
         private void failAt(Status status, Throwable failure, int x, int y, int z) {
-            failWithDetail(status, failure, ResultDetail.position(request.getDimension(), x, y, z));
+            failWithDetail(status, failure, ResultDetail.position(x, y, z));
         }
 
         /**
@@ -1321,7 +1558,8 @@ public final class ServerBlueprintPlacementManager {
                 return;
             }
             if (failure != null) {
-                QzArchitect.LOG.error("Blueprint placement job " + request.getRequestId() + " failed", failure);
+                QzArchitect.LOG.error("Blueprint build job " + projection.getId() + " failed at phase "
+                    + (failureStage == null ? stage : failureStage), failure);
             }
             if (stage == Stage.ROLLBACK
                 || stage == Stage.ROLLBACK_FINALIZE
@@ -1331,6 +1569,8 @@ public final class ServerBlueprintPlacementManager {
                 return;
             }
             if (failureStage == null) {
+                // 首次失败才是根因：后续失败（尤其是回滚链上的）会覆盖掉它，
+                // 无论定位还是相位，玩家/运维要看的都是"第一处出问题的地方"
                 failureStage = stage;
                 failureDetail = detail;
             }
@@ -1366,7 +1606,7 @@ public final class ServerBlueprintPlacementManager {
          * （静默覆盖会让「这次到底是怎么结束的」永远查不出来）。
          */
         private void settle(Settlement settlement) {
-            BlueprintJobStage terminal = ServerBlueprintPlacementManager.terminalStage(settlement);
+            BlueprintJobStage terminal = ServerProjectionRegistry.terminalStage(settlement);
             if (lifecycle.isTerminal()) {
                 if (lifecycle.stage() != terminal) {
                     throw new IllegalStateException(
@@ -1409,7 +1649,7 @@ public final class ServerBlueprintPlacementManager {
             try {
                 settle(settlementOf(status));
             } catch (RuntimeException | LinkageError failure) {
-                QzArchitect.LOG.error("Blueprint placement job " + request.getRequestId()
+                QzArchitect.LOG.error("Blueprint placement job " + projection.getId()
                     + " could not project " + status + " onto the unified lifecycle", failure);
             }
             reportQuietly(status);
@@ -1423,10 +1663,13 @@ public final class ServerBlueprintPlacementManager {
          */
         private void reportQuietly(Status status) {
             try {
-                completion.complete(new Result(request.getRequestId(), status, changedBlocks, detailFor(status)));
+                // 定位载荷不再随回执走：回执在**受理点**已经发出（填充/取消都是即时的），
+                // 建造过程是受理之后的事。失败位置因此交给终态端口，由投影表写进日志——
+                // 这是"投影是唯一真源"的直接后果：客户端不再等一条"这次作业的终态帧"。
+                settled.settled(status, changedBlocks, detailFor(status));
             } catch (RuntimeException | LinkageError failure) {
-                QzArchitect.LOG.error("Could not report the terminal state of blueprint placement job "
-                    + request.getRequestId() + " (" + status + ")", failure);
+                QzArchitect.LOG.error("Could not report the terminal state of blueprint build job "
+                    + projection.getId() + " (" + status + ")", failure);
             }
         }
 
@@ -1438,7 +1681,10 @@ public final class ServerBlueprintPlacementManager {
          */
         private ResultDetail detailFor(Status status) {
             if (status == Status.PLACEMENT_FAILED || status == Status.ROLLBACK_FAILED) {
-                return failureStage == null ? ResultDetail.none() : ResultDetail.stage(failureStage.wireCode());
+                // 终态级失败没有可指的位置，只能给"无定位"。
+                // （阶段码不再上线：投影状态与总格数已经表达"建到哪了"，多一个跨端阶段枚举
+                // 只会多一处需要同步的契约。）
+                return ResultDetail.none();
             }
             return failureDetail;
         }
@@ -1453,7 +1699,7 @@ public final class ServerBlueprintPlacementManager {
 
         private boolean matchesDesired(PlacementSlot slot, int x, int y, int z, boolean exactTileEntity) {
             club.heiqi.qz_architect.blueprint.model.BlueprintState targetState = slot.getState();
-            if (!request.isForce() && targetState.isEmpty()) {
+            if (!projection.isForce() && targetState.isEmpty()) {
                 return world.isAirBlock(x, y, z) && world.getTileEntity(x, y, z) == null;
             }
             TileEntityData data = slot.getTileEntityData();
@@ -1535,16 +1781,16 @@ public final class ServerBlueprintPlacementManager {
             }
             if (failed) {
                 QzArchitect.LOG.error("Server-stop rollback for blueprint placement {} was incomplete",
-                    Long.valueOf(request.getRequestId()));
+                    Long.valueOf(projection.getId()));
             } else {
                 QzArchitect.LOG.info("Server-stop rollback restored {} blocks for blueprint placement {}",
-                    Integer.valueOf(Math.toIntExact(originals.size())), Long.valueOf(request.getRequestId()));
+                    Integer.valueOf(Math.toIntExact(originals.size())), Long.valueOf(projection.getId()));
             }
             abandonForServerStop(!failed);
             // 留痕带作用域 AABB（与事务 bounds 同义）与尝试还原的格数，incomplete 如实透出。
             return new RollbackNotice(
                 player.getCommandSenderName(),
-                request.getDimension(),
+                projection.getDimension(),
                 bounds.minX(),
                 bounds.minY(),
                 bounds.minZ(),
@@ -1577,8 +1823,14 @@ public final class ServerBlueprintPlacementManager {
                 && player.getUniqueID() != null && player.getUniqueID().equals(requester.getUniqueID());
         }
 
-        private long requestId() {
-            return request.getRequestId();
+        /**
+         * 本执行器服务的投影 id。
+         *
+         * <p>可见性为包内（而非 private）：同包用例要按投影 id 把"停机回滚时账本归谁"核对清楚
+         * （见 {@code PlacementJobTest}）。生产代码只有注册表一个调用点。</p>
+         */
+        long requestId() {
+            return projection.getId();
         }
 
         /** @return 作用域 AABB 的可读描述（停机日志用） */
@@ -1599,7 +1851,7 @@ public final class ServerBlueprintPlacementManager {
         private RollbackNotice incompleteRollbackNotice() {
             return new RollbackNotice(
                 player.getCommandSenderName(),
-                request.getDimension(),
+                projection.getDimension(),
                 bounds.minX(),
                 bounds.minY(),
                 bounds.minZ(),

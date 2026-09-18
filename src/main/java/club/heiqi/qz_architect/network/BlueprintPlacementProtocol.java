@@ -11,101 +11,156 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Objects;
 
+import club.heiqi.qz_architect.blueprint.placement.LayerSpan;
 import club.heiqi.qz_architect.blueprint.placement.PlacementMode;
+import club.heiqi.qz_architect.blueprint.projection.ProjectionState;
 import club.heiqi.qz_architect.blueprint.transform.OrthogonalTransform;
 
 /**
- * 承载于单条 Qz-UILib 消息内的严格二进制帧格式（阶段 B 作业层协议 v2）。
+ * 投影操作协议（承载于单条 Qz-UILib 消息内的严格二进制帧格式）。
  *
- * <p>帧头 {@code [int32 MAGIC][uint8 VERSION][uint8 kind]} 固定 6 字节；五道校验（魔数、版本、kind 白名单、
- * 长度匹配、尾随字节拒绝）逐条保持。kind 按语义域分段：{@code 1x} 作业、{@code 2x} 观测、{@code 3x} 控制、
+ * <p><b>整族替换（用户 2026-09-18 裁定）</b>：旧的一次性 Request / Accepted / Result / Cancel /
+ * CancelRejected / PreflightDetail / Progress 定义被<b>整族推翻</b>——不保留兼容分支、不写迁移说明、
+ * 不做双版本分派。原因是业务语义变了：蓝图放下不再是一次"作业"，而是创建一份<b>跨会话持久的投影</b>，
+ * 之后由投影级操作（填充 / 取消投影 / 移除投影 / 再编辑 / 移动）驱动它。</p>
+ *
+ * <p><b>{@link #VERSION} 保持 0</b>：本仓尚未发布，未发布期间版本常量不递增（见 AGENTS.md
+ * "协议版本号与发布绑定"）。用户拍板执行发布后才置 1。</p>
+ *
+ * <p><b>帧头</b> {@code [int32 MAGIC][uint8 VERSION][uint8 kind]} 固定 6 字节；四道校验（魔数、版本、
+ * kind 白名单、尾随字节拒绝）逐条保持。kind 按语义域分段：{@code 1x} 投影指令与回执、{@code 2x} 观测、
  * {@code 4x} 协商。</p>
  *
- * <p>{@link #VERSION} 在发布前固定为 {@code 0}：试验阶段一律破坏式更新，不保留兼容分支、旧字段或弃用期；
- * 正式发布时一次性置 {@code 1}。</p>
+ * <p><b>五个操作码一次定义完整</b>（蓝图 §3.2）：即使移除投影（批 B）与再编辑/移动（批 A2）的执行体
+ * 后落地，操作码本身也不再改第二遍——协议只被推翻这一次。</p>
  *
- * <p>{@code PROGRESS} 走 realtime 通道，载荷<b>不含帧头</b>（见 {@link #encodeProgressPayload}），长度固定
- * {@link #PROGRESS_PAYLOAD_BYTES} 字节；其余消息一律带帧头。</p>
+ * <p><b>进度走 realtime 通道</b>，载荷<b>不含帧头</b>（见 {@link #encodeProgressPayload}）。</p>
  */
 public final class BlueprintPlacementProtocol {
 
     private static final int MAGIC = 0x515A504C; // 魔数 QZPL
-
-    /** 发布前恒为 0（阶段 B 裁定 P1）。 */
+    /** 发布前恒为 0（未发布 ⇒ 直接推翻旧定义，不递增）。 */
     private static final int VERSION = 0;
 
-    /** C2S：提交放置作业（含可选层规格）。 */
-    public static final int KIND_JOB_REQUEST = 11;
+    /** C2S：创建投影（提交蓝图 → 服务端持久化标记）。 */
+    public static final int KIND_PROJECTION_CREATE = 10;
+    /** C2S：投影操作（填充 / 取消投影 / 移除投影 / 再编辑 / 移动）。 */
+    public static final int KIND_PROJECTION_OPERATION = 11;
+    /** S2C：创建或操作的唯一回执（不与观测帧混用）。 */
+    public static final int KIND_PROJECTION_RECEIPT = 12;
 
-    /** S2C：受理确认（独立消息，不与终态混用）。 */
-    public static final int KIND_JOB_ACCEPTED = 12;
-
-    /** S2C：唯一终态。 */
-    public static final int KIND_JOB_RESULT = 13;
-
-    /** S2C：预检明细快照（材料 / 计数），一次性。 */
-    public static final int KIND_OBSERVATION_PREFLIGHT_DETAIL = 21;
-
-    /** C2S：请求中止。 */
-    public static final int KIND_CONTROL_CANCEL = 31;
-
-    /** S2C：中止被拒（作业继续）。 */
-    public static final int KIND_CONTROL_CANCEL_REJECTED = 32;
+    /** S2C：投影视图同步（列表 + 每项读数）。 */
+    public static final int KIND_PROJECTION_VIEW = 21;
 
     /** C2S：客户端愿意发送的蓝图字节上限（帧体 = 一个有符号 int）。 */
     public static final int KIND_LIMIT_REQUEST = 41;
-
     /** S2C：服务端回发夹取后的生效上限（帧体 = 一个有符号 int）。 */
     public static final int KIND_LIMIT_RESULT = 42;
 
-    /** 预检明细条目上限；超出即截断并置 truncated。 */
-    public static final int PREFLIGHT_DETAIL_MAX_ENTRIES = 512;
-
+    /** 视图里单份投影的材料条目上限；超出即截断并置 truncated。 */
+    public static final int VIEW_MAX_MATERIAL_ENTRIES = 512;
+    /** 视图里单份投影的条目上限（防一次同步把客户端撑爆）。 */
+    public static final int VIEW_MAX_PROJECTIONS = 256;
     /** 明细条目名的 UTF-8 字节上限。 */
     public static final int MATERIAL_NAME_MAX_BYTES = 128;
+    /** 归属者显示名的 UTF-8 字节上限。 */
+    public static final int OWNER_NAME_MAX_BYTES = 64;
 
-    /** realtime 进度载荷的固定字节数。 */
-    public static final int PROGRESS_PAYLOAD_BYTES = 25;
-
-    /** 层规格区间的 wire 上限（uint16）。 */
-    private static final int LAYER_COORDINATE_MAX = 0xFFFF;
+    /** realtime 进度载荷的固定字节数：投影 id + 已完成 + 总量。 */
+    public static final int PROGRESS_PAYLOAD_BYTES = 24;
 
     private static final Charset UTF_8 = Charset.forName("UTF-8");
 
     private BlueprintPlacementProtocol() {}
 
     /**
-     * 终态与拒绝码表。
+     * 投影操作码。
      *
-     * <p>每个取值都必须有产生点：无产生点的码一律不保留（阶段 B 计划 v2 的 D5）。</p>
+     * <p>{@link #CREATE} 不是"对已有投影的操作"（那时还没有投影 id），它的存在只是为了让<b>回执自描述</b>：
+     * 回执必须能回答"这是对哪条请求的答复"，否则创建与操作要拆成两种回执帧。</p>
+     */
+    public enum Operation {
+        /** 创建投影（仅回执使用；C2S 方向由 {@link #KIND_PROJECTION_CREATE} 承载）。 */
+        CREATE(0),
+        /** 填充建造：把材料填进虚拟容器并启动分片建造。 */
+        FILL(1),
+        /** 取消投影：投影消失，世界里一个方块都不动（不变量 P4）。 */
+        CANCEL(2),
+        /** 移除投影：投影消失，已建造的块被清掉，材料掉落返还。 */
+        REMOVE(3),
+        /** 再编辑：把投影取回为可编辑（移动位置；已放置的块不动）。 */
+        REEDIT(4),
+        /** 移动：投影与已放置的块一起移动（批 A2）。 */
+        MOVE(5);
+
+        private final int code;
+
+        Operation(int code) {
+            this.code = code;
+        }
+
+        public int getCode() {
+            return code;
+        }
+
+        /**
+         * @param code wire 码
+         * @return 操作码
+         * @throws IOException 未知码
+         */
+        public static Operation fromCode(int code) throws IOException {
+            for (Operation operation : values()) {
+                if (operation.code == code) {
+                    return operation;
+                }
+            }
+            throw new IOException("Unknown projection operation code: " + code);
+        }
+    }
+
+    /**
+     * 回执码表：成功，或<b>带原因</b>的拒绝（蓝图 §3.3：拒绝不得静默丢弃）。
+     *
+     * <p>码值在未发布期间可以重排（协议被整族推翻），但<b>每个取值都必须有产生点</b>：
+     * 没有产生点的码一律不保留。</p>
      */
     public enum Status {
         SUCCESS(0),
-        OWNER_ONLY(1),
-        WORLD_CHANGED(2),
-        BUSY(3),
-        BLUEPRINT_INVALID(4),
-        BLUEPRINT_TOO_LARGE(5),
-        MALFORMED_BLUEPRINT(6),
-        OUT_OF_BOUNDS(7),
-        CHUNK_UNLOADED(8),
-        CONFLICT(9),
-        UNSUPPORTED_TRANSFORM(10),
-        ADVENTURE_DENIED(11),
-        NOT_ENOUGH_ITEMS(12),
-        NOTHING_PLACEABLE(13),
-        PLACEMENT_FAILED(14),
-        ROLLBACK_FAILED(15),
-        CANCELLED(16),
+        /** 投影不存在（id 未知，或已被取消/移除）。 */
+        PROJECTION_NOT_FOUND(1),
+        /** 该操作仅限归属者（权限默认开放，但归属者永远能编辑自己的投影）。 */
+        OWNER_ONLY(2),
+        /** 当前状态不允许该操作（例：建造中的投影不能再次填充）。 */
+        STATE_NOT_ALLOWED(3),
+        /** 填充批次号不递增：重复投递的旧批次，不产生第二次材料搬运。 */
+        STALE_BATCH(4),
+        /** 该操作码已在协议里定义，但执行体尚未落地（分批实施期间的明确拒绝，不静默丢弃）。 */
+        NOT_IMPLEMENTED(5),
+        BLUEPRINT_INVALID(6),
+        BLUEPRINT_TOO_LARGE(7),
+        MALFORMED_BLUEPRINT(8),
+        /** 层规格越界（尺寸一律由服务端按自己的变换结果解析）。 */
+        OUT_OF_BOUNDS(9),
+        CHUNK_UNLOADED(10),
+        /** 目标位置已有非 air 方块且未开启强制覆盖。 */
+        CONFLICT(11),
+        UNSUPPORTED_TRANSFORM(12),
+        /** 冒险模式的原版 canPlayerEdit 规则拒绝。 */
+        ADVENTURE_DENIED(13),
+        /** 材料不足（填充后虚拟容器仍不满足需求）。 */
+        NOT_ENOUGH_ITEMS(14),
+        NOTHING_PLACEABLE(15),
+        PLACEMENT_FAILED(16),
+        ROLLBACK_FAILED(17),
+        /** 玩家换了维度（跨维度接管同一份投影不受支持）。 */
+        WORLD_CHANGED(18),
         /**
-         * 服务端存储不可用：回滚依据（溢出账本）建不出来 / 写不下去。
+         * 服务端存储不可用：投影落盘失败 / 存档目录不可写。
          *
-         * <p><b>为什么需要独立码</b>：此前这种失败落在 {@link #BLUEPRINT_INVALID}，
-         * 文案是"蓝图无效或超出解码预算"——玩家会以为是自己的蓝图有问题、反复缩小重试，
-         * 而真因在服务端（存档目录不可写、磁盘满）。错误提示即操作指南：码错了，
-         * 玩家就会朝错误方向排查。</p>
+         * <p><b>为什么与 {@link #BLUEPRINT_INVALID} 分开</b>：真因在服务端（磁盘满、目录只读），
+         * 玩家看到的文案若说是"蓝图无效"，就会反复缩小蓝图重试——错误提示即操作指南。</p>
          */
-        SERVER_STORAGE_UNAVAILABLE(17);
+        SERVER_STORAGE_UNAVAILABLE(19);
 
         private final int code;
 
@@ -128,79 +183,12 @@ public final class BlueprintPlacementProtocol {
                     return status;
                 }
             }
-            throw new IOException("Unknown placement result status: " + code);
+            throw new IOException("Unknown projection receipt status: " + code);
         }
     }
 
-    /**
-     * 层规格：沿一条变换后轴截取的闭区间（变换后蓝图局部坐标）。
-     *
-     * <p>wire 上不含尺寸——尺寸由服务端按自己的变换结果解析，客户端无法借此越界。</p>
-     */
-    public static final class LayerSpec {
-
-        public static final int AXIS_X = 0;
-        public static final int AXIS_Y = 1;
-        public static final int AXIS_Z = 2;
-
-        private final int axis;
-        private final int start;
-        private final int end;
-
-        /**
-         * @param axis  轴（0/1/2）
-         * @param start 起始局部坐标（含）
-         * @param end   结束局部坐标（含）
-         */
-        public LayerSpec(int axis, int start, int end) {
-            if (axis != AXIS_X && axis != AXIS_Y && axis != AXIS_Z) {
-                throw new IllegalArgumentException("Placement layer axis must be 0, 1 or 2: " + axis);
-            }
-            if (start < 0 || end < start || end > LAYER_COORDINATE_MAX) {
-                throw new IllegalArgumentException("Placement layer range is invalid: " + start + ".." + end);
-            }
-            this.axis = axis;
-            this.start = start;
-            this.end = end;
-        }
-
-        public int getAxis() {
-            return axis;
-        }
-
-        public int getStart() {
-            return start;
-        }
-
-        public int getEnd() {
-            return end;
-        }
-
-        @Override
-        public boolean equals(Object other) {
-            if (this == other) {
-                return true;
-            }
-            if (!(other instanceof LayerSpec)) {
-                return false;
-            }
-            LayerSpec that = (LayerSpec) other;
-            return axis == that.axis && start == that.start && end == that.end;
-        }
-
-        @Override
-        public int hashCode() {
-            return (axis * 31 + start) * 31 + end;
-        }
-
-        @Override
-        public String toString() {
-            return "LayerSpec{axis=" + axis + ", range=" + start + ".." + end + "}";
-        }
-    }
-
-    /** 提交作业的一次请求。 */
-    public static final class Request {
+    /** 创建投影的一次请求。 */
+    public static final class CreateRequest {
 
         private final long requestId;
         private final int dimension;
@@ -210,11 +198,11 @@ public final class BlueprintPlacementProtocol {
         private final boolean force;
         private final PlacementMode mode;
         private final OrthogonalTransform transform;
-        private final LayerSpec layer;
+        private final LayerSpan layer;
         private final byte[] qzbp;
 
         /**
-         * @param requestId 客户端生成的请求 id（正数）
+         * @param requestId 客户端生成的请求 id（正数，只用于把回执对上是哪次创建）
          * @param dimension 目标维度
          * @param originX   完整变换后蓝图 AABB 的 min X
          * @param originY   完整变换后蓝图 AABB 的 min Y
@@ -225,7 +213,7 @@ public final class BlueprintPlacementProtocol {
          * @param layer     层规格；null 表示未指定（满域）
          * @param qzbp      蓝图字节
          */
-        public Request(
+        public CreateRequest(
             long requestId,
             int dimension,
             int originX,
@@ -234,14 +222,10 @@ public final class BlueprintPlacementProtocol {
             boolean force,
             PlacementMode mode,
             OrthogonalTransform transform,
-            LayerSpec layer,
+            LayerSpan layer,
             byte[] qzbp) {
-            if (requestId <= 0) {
-                throw new IllegalArgumentException("Placement request id must be positive");
-            }
-            Objects.requireNonNull(qzbp, "qzbp");
-            if (qzbp.length == 0) {
-                throw new IllegalArgumentException("Placement QZBP must not be empty");
+            if (requestId <= 0L) {
+                throw new IllegalArgumentException("Create request id must be positive: " + requestId);
             }
             this.requestId = requestId;
             this.dimension = dimension;
@@ -252,7 +236,7 @@ public final class BlueprintPlacementProtocol {
             this.mode = Objects.requireNonNull(mode, "mode");
             this.transform = Objects.requireNonNull(transform, "transform");
             this.layer = layer;
-            this.qzbp = qzbp.clone();
+            this.qzbp = Objects.requireNonNull(qzbp, "qzbp").clone();
         }
 
         public long getRequestId() {
@@ -287,8 +271,8 @@ public final class BlueprintPlacementProtocol {
             return transform;
         }
 
-        /** @return 层规格；null 表示未指定（满域） */
-        public LayerSpec getLayer() {
+        /** @return 层规格；null 表示满域 */
+        public LayerSpan getLayer() {
             return layer;
         }
 
@@ -297,54 +281,157 @@ public final class BlueprintPlacementProtocol {
         }
     }
 
-    /** 受理确认。 */
-    public static final class Accepted {
+    /**
+     * 一次投影操作。
+     *
+     * <p>参数按操作码取用：{@link Operation#FILL} 带批次号；{@link Operation#MOVE} 带新锚点与姿态；
+     * 其余无参数。<b>不用"万能参数块"</b>：每个操作该带什么由业务定，多带的字段只会让"服务端是否该读它"
+     * 变成没人能回答的问题。</p>
+     */
+    public static final class OperationRequest {
 
-        private final long requestId;
+        private final long projectionId;
+        private final Operation operation;
+        private final long batchId;
+        private final int originX;
+        private final int originY;
+        private final int originZ;
+        private final OrthogonalTransform transform;
+        private final LayerSpan layer;
 
-        public Accepted(long requestId) {
-            if (requestId <= 0) {
-                throw new IllegalArgumentException("Placement request id must be positive");
+        /**
+         * @param projectionId 投影 id
+         * @param operation    操作码（不得为 {@link Operation#CREATE}）
+         * @param batchId      填充批次号（仅 FILL 使用，调用方必须严格递增）
+         * @param originX      新锚点 X（仅 MOVE 使用）
+         * @param originY      新锚点 Y（仅 MOVE 使用）
+         * @param originZ      新锚点 Z（仅 MOVE 使用）
+         * @param transform    新姿态（仅 MOVE 使用）
+         * @param layer        新层规格（仅 MOVE 使用；null 表示满域）
+         */
+        public OperationRequest(
+            long projectionId,
+            Operation operation,
+            long batchId,
+            int originX,
+            int originY,
+            int originZ,
+            OrthogonalTransform transform,
+            LayerSpan layer) {
+            if (projectionId <= 0L) {
+                throw new IllegalArgumentException("Projection id must be positive: " + projectionId);
             }
-            this.requestId = requestId;
+            this.projectionId = projectionId;
+            this.operation = Objects.requireNonNull(operation, "operation");
+            if (operation == Operation.CREATE) {
+                throw new IllegalArgumentException("CREATE is not a projection operation");
+            }
+            if (operation == Operation.FILL && batchId <= 0L) {
+                throw new IllegalArgumentException("Fill batch id must be positive: " + batchId);
+            }
+            if (operation == Operation.MOVE && transform == null) {
+                throw new IllegalArgumentException("Move requires the new transform");
+            }
+            this.batchId = batchId;
+            this.originX = originX;
+            this.originY = originY;
+            this.originZ = originZ;
+            this.transform = transform;
+            this.layer = layer;
         }
 
-        public long getRequestId() {
-            return requestId;
+        /** 无参操作的便捷构造。 */
+        public static OperationRequest of(long projectionId, Operation operation) {
+            return new OperationRequest(
+                projectionId, operation, 0L, 0, 0, 0, null, null);
+        }
+
+        /**
+         * 填充操作的便捷构造。
+         *
+         * @param batchId 批次号（同一投影内严格递增）
+         */
+        public static OperationRequest fill(long projectionId, long batchId) {
+            return new OperationRequest(
+                projectionId, Operation.FILL, batchId, 0, 0, 0, null, null);
+        }
+
+        /**
+         * 移动操作的便捷构造。
+         *
+         * @param layer 新层规格；null 表示满域
+         */
+        public static OperationRequest move(
+            long projectionId,
+            int originX,
+            int originY,
+            int originZ,
+            OrthogonalTransform transform,
+            LayerSpan layer) {
+            return new OperationRequest(
+                projectionId, Operation.MOVE, 0L, originX, originY, originZ, transform, layer);
+        }
+
+        public long getProjectionId() {
+            return projectionId;
+        }
+
+        public Operation getOperation() {
+            return operation;
+        }
+
+        public long getBatchId() {
+            return batchId;
+        }
+
+        public int getOriginX() {
+            return originX;
+        }
+
+        public int getOriginY() {
+            return originY;
+        }
+
+        public int getOriginZ() {
+            return originZ;
+        }
+
+        public OrthogonalTransform getTransform() {
+            return transform;
+        }
+
+        /** @return 新层规格；null 表示满域 */
+        public LayerSpan getLayer() {
+            return layer;
         }
     }
 
     /**
      * 终态定位载荷。
      *
-     * <p>形态由失败类别决定：位置级给维度与坐标，终态级给阶段码（服务端 {@code Stage.wireCode()}），其余不给
-     * （阶段 B 计划 v2 的 §1.5 / §3.3）。</p>
+     * <p>形态由失败类别决定：位置级给坐标（哪一格的放置被判失败），其余不给。
+     * 位置级定位是玩家唯一能自己去核对的信息，因此保留；阶段级定位随旧作业阶段机一起删除。</p>
      */
     public static final class ResultDetail {
 
         /** 定位载荷形态。 */
         public enum Kind {
             NONE,
-            POSITION,
-            STAGE
+            POSITION
         }
 
-        private static final ResultDetail NONE = new ResultDetail(Kind.NONE, 0, 0, 0, 0, 0);
+        private static final ResultDetail NONE = new ResultDetail(Kind.NONE, 0, 0, 0);
 
         private final Kind kind;
-        private final int dimension;
         private final int x;
         private final int y;
         private final int z;
-        private final int stage;
 
-        private ResultDetail(Kind kind, int dimension, int x, int y, int z, int stage) {
+        private ResultDetail(Kind kind, int x, int y, int z) {
             this.kind = kind;
-            this.dimension = dimension;
             this.x = x;
             this.y = y;
             this.z = z;
-            this.stage = stage;
         }
 
         /** @return 无定位载荷 */
@@ -353,33 +440,17 @@ public final class BlueprintPlacementProtocol {
         }
 
         /**
-         * @param dimension 维度
-         * @param x         X
-         * @param y         Y
-         * @param z         Z
+         * @param x X
+         * @param y Y
+         * @param z Z
          * @return 位置级定位载荷
          */
-        public static ResultDetail position(int dimension, int x, int y, int z) {
-            return new ResultDetail(Kind.POSITION, dimension, x, y, z, 0);
-        }
-
-        /**
-         * @param stage 阶段码（服务端 {@code Stage.wireCode()}：显式稳定码，不再等于枚举序号）
-         * @return 终态级定位载荷
-         */
-        public static ResultDetail stage(int stage) {
-            if (stage < 0 || stage > 255) {
-                throw new IllegalArgumentException("Placement stage ordinal is out of range: " + stage);
-            }
-            return new ResultDetail(Kind.STAGE, 0, 0, 0, 0, stage);
+        public static ResultDetail position(int x, int y, int z) {
+            return new ResultDetail(Kind.POSITION, x, y, z);
         }
 
         public Kind getKind() {
             return kind;
-        }
-
-        public int getDimension() {
-            return dimension;
         }
 
         public int getX() {
@@ -393,60 +464,61 @@ public final class BlueprintPlacementProtocol {
         public int getZ() {
             return z;
         }
-
-        public int getStage() {
-            return stage;
-        }
     }
 
-    /** 唯一终态。 */
-    public static final class Result {
+    /** 创建或操作的唯一回执。 */
+    public static final class Receipt {
 
-        private final long requestId;
+        private final Operation operation;
         private final Status status;
-        private final long changedBlocks;
+        private final long projectionId;
+        private final long requestId;
         private final ResultDetail detail;
 
         /**
-         * @param requestId     请求 id
-         * @param status        终态码
-         * @param changedBlocks 需要改变的格数（SNAPSHOT 阶段判定；失败与回滚路径也回执同一个数，
-         *                      不代表实际写入量）
+         * @param operation    被答复的操作（创建用 {@link Operation#CREATE}）
+         * @param status       结果码
+         * @param projectionId 投影 id；创建失败时为 0
+         * @param requestId    创建请求的 id；操作回执为 0
+         * @param detail       定位载荷；无定位时用 {@link ResultDetail#none()}
          */
-        public Result(long requestId, Status status, long changedBlocks) {
-            this(requestId, status, changedBlocks, ResultDetail.none());
-        }
-
-        /**
-         * @param requestId     请求 id
-         * @param status        终态码
-         * @param changedBlocks 需要改变的格数（SNAPSHOT 阶段判定；失败与回滚路径也回执同一个数，
-         *                      不代表实际写入量）
-         * @param detail        定位载荷
-         */
-        public Result(long requestId, Status status, long changedBlocks, ResultDetail detail) {
-            if (requestId <= 0) {
-                throw new IllegalArgumentException("Placement request id must be positive");
-            }
-            if (changedBlocks < 0) {
-                throw new IllegalArgumentException("Changed block count must be non-negative");
-            }
-            this.requestId = requestId;
+        public Receipt(
+            Operation operation,
+            Status status,
+            long projectionId,
+            long requestId,
+            ResultDetail detail) {
+            this.operation = Objects.requireNonNull(operation, "operation");
             this.status = Objects.requireNonNull(status, "status");
-            this.changedBlocks = changedBlocks;
-            this.detail = Objects.requireNonNull(detail, "detail");
+            this.projectionId = projectionId;
+            this.requestId = requestId;
+            this.detail = detail == null ? ResultDetail.none() : detail;
         }
 
-        public long getRequestId() {
-            return requestId;
+        /** 创建回执的便捷构造。 */
+        public static Receipt created(Status status, long projectionId, long requestId) {
+            return new Receipt(Operation.CREATE, status, projectionId, requestId, ResultDetail.none());
+        }
+
+        /** 操作回执的便捷构造。 */
+        public static Receipt operated(Operation operation, Status status, long projectionId) {
+            return new Receipt(operation, status, projectionId, 0L, ResultDetail.none());
+        }
+
+        public Operation getOperation() {
+            return operation;
         }
 
         public Status getStatus() {
             return status;
         }
 
-        public long getChangedBlocks() {
-            return changedBlocks;
+        public long getProjectionId() {
+            return projectionId;
+        }
+
+        public long getRequestId() {
+            return requestId;
         }
 
         public ResultDetail getDetail() {
@@ -454,38 +526,27 @@ public final class BlueprintPlacementProtocol {
         }
     }
 
-    /**
-     * 预检明细快照（服务端权威的一次性观测帧）。
-     *
-     * <p>条目按需截断到 {@link #PREFLIGHT_DETAIL_MAX_ENTRIES}；截断时 {@code truncated} 为真。</p>
-     */
-    public static final class PreflightDetail {
+    /** 一份投影的读数（视图里的一项）。 */
+    public static final class ProjectionReadout {
 
-        /** 一条材料需求：注册名 + 损害值 + 是否参与 NBT 匹配 + 需要量 + 已有量。 */
-        public static final class Entry {
+        /** 一条材料读数：注册名 + 损害值 + 是否 NBT 匹配 + 需要量 + 容器存量。 */
+        public static final class MaterialLine {
 
             private final String name;
             private final int damage;
             private final boolean nbtMatched;
-            private final int need;
-            private final int have;
+            private final long need;
+            private final long have;
 
             /**
              * @param name       注册名
              * @param damage     损害值
-             * @param nbtMatched 是否需要 NBT 匹配
+             * @param nbtMatched 是否按 NBT 匹配
              * @param need       需要量
-             * @param have       已有量
+             * @param have       虚拟容器存量
              */
-            public Entry(String name, int damage, boolean nbtMatched, int need, int have) {
-                Objects.requireNonNull(name, "name");
-                if (name.isEmpty()) {
-                    throw new IllegalArgumentException("Placement material name must not be empty");
-                }
-                if (need < 0 || have < 0) {
-                    throw new IllegalArgumentException("Placement material counts must be non-negative");
-                }
-                this.name = name;
+            public MaterialLine(String name, int damage, boolean nbtMatched, long need, long have) {
+                this.name = Objects.requireNonNull(name, "name");
                 this.damage = damage;
                 this.nbtMatched = nbtMatched;
                 this.need = need;
@@ -504,109 +565,82 @@ public final class BlueprintPlacementProtocol {
                 return nbtMatched;
             }
 
-            public int getNeed() {
+            public long getNeed() {
                 return need;
             }
 
-            public int getHave() {
+            public long getHave() {
                 return have;
             }
         }
 
-        private final long requestId;
-        private final int actionableSlots;
-        private final int unsupportedSkipped;
-        private final boolean truncated;
-        private final List<Entry> entries;
-
-        /**
-         * @param requestId          请求 id
-         * @param actionableSlots    需要写的位置数
-         * @param unsupportedSkipped 被跳过的不可表达槽数
-         * @param truncated          条目是否被截断
-         * @param entries            材料条目
-         */
-        public PreflightDetail(
-            long requestId,
-            int actionableSlots,
-            int unsupportedSkipped,
-            boolean truncated,
-            List<Entry> entries) {
-            if (requestId <= 0) {
-                throw new IllegalArgumentException("Placement request id must be positive");
-            }
-            if (actionableSlots < 0 || unsupportedSkipped < 0) {
-                throw new IllegalArgumentException("Placement preflight counters must be non-negative");
-            }
-            Objects.requireNonNull(entries, "entries");
-            if (entries.size() > PREFLIGHT_DETAIL_MAX_ENTRIES) {
-                throw new IllegalArgumentException(
-                    "Placement preflight detail exceeds " + PREFLIGHT_DETAIL_MAX_ENTRIES + " entries");
-            }
-            this.requestId = requestId;
-            this.actionableSlots = actionableSlots;
-            this.unsupportedSkipped = unsupportedSkipped;
-            this.truncated = truncated;
-            this.entries = Collections.unmodifiableList(new ArrayList<Entry>(entries));
-        }
-
-        public long getRequestId() {
-            return requestId;
-        }
-
-        public int getActionableSlots() {
-            return actionableSlots;
-        }
-
-        public int getUnsupportedSkipped() {
-            return unsupportedSkipped;
-        }
-
-        public boolean isTruncated() {
-            return truncated;
-        }
-
-        public List<Entry> getEntries() {
-            return entries;
-        }
-    }
-
-    /** 阶段内进度（realtime 载荷，无帧头）。 */
-    public static final class Progress {
-
-        private final long requestId;
-        private final int stage;
+        private final long id;
+        private final String ownerName;
+        private final ProjectionState state;
+        private final int dimension;
+        private final int originX;
+        private final int originY;
+        private final int originZ;
         private final long done;
         private final long total;
+        private final boolean truncated;
+        private final List<MaterialLine> materials;
 
         /**
-         * @param requestId 请求 id
-         * @param stage     阶段码（服务端 {@code Stage.wireCode()}：显式稳定码）
-         * @param done      已完成步数
-         * @param total     总步数
+         * @param materials 材料读数（调用方保证条数不超过 {@link #VIEW_MAX_MATERIAL_ENTRIES}）
+         * @param truncated 材料读数是否被截断
          */
-        public Progress(long requestId, int stage, long done, long total) {
-            if (requestId <= 0) {
-                throw new IllegalArgumentException("Placement request id must be positive");
-            }
-            if (stage < 0 || stage > 255) {
-                throw new IllegalArgumentException("Placement stage ordinal is out of range: " + stage);
-            }
-            if (done < 0L || total < 0L) {
-                throw new IllegalArgumentException("Placement progress counters must be non-negative");
-            }
-            this.requestId = requestId;
-            this.stage = stage;
+        public ProjectionReadout(
+            long id,
+            String ownerName,
+            ProjectionState state,
+            int dimension,
+            int originX,
+            int originY,
+            int originZ,
+            long done,
+            long total,
+            boolean truncated,
+            List<MaterialLine> materials) {
+            this.id = id;
+            this.ownerName = Objects.requireNonNull(ownerName, "ownerName");
+            this.state = Objects.requireNonNull(state, "state");
+            this.dimension = dimension;
+            this.originX = originX;
+            this.originY = originY;
+            this.originZ = originZ;
             this.done = done;
             this.total = total;
+            this.truncated = truncated;
+            this.materials = Collections.unmodifiableList(new ArrayList<MaterialLine>(materials));
         }
 
-        public long getRequestId() {
-            return requestId;
+        public long getId() {
+            return id;
         }
 
-        public int getStage() {
-            return stage;
+        public String getOwnerName() {
+            return ownerName;
+        }
+
+        public ProjectionState getState() {
+            return state;
+        }
+
+        public int getDimension() {
+            return dimension;
+        }
+
+        public int getOriginX() {
+            return originX;
+        }
+
+        public int getOriginY() {
+            return originY;
+        }
+
+        public int getOriginZ() {
+            return originZ;
         }
 
         public long getDone() {
@@ -616,52 +650,66 @@ public final class BlueprintPlacementProtocol {
         public long getTotal() {
             return total;
         }
-    }
 
-    /** 中止请求。 */
-    public static final class Cancel {
-
-        private final long requestId;
-
-        public Cancel(long requestId) {
-            if (requestId <= 0) {
-                throw new IllegalArgumentException("Placement request id must be positive");
-            }
-            this.requestId = requestId;
+        public boolean isTruncated() {
+            return truncated;
         }
 
-        public long getRequestId() {
-            return requestId;
+        public List<MaterialLine> getMaterials() {
+            return materials;
         }
     }
 
-    /** 中止被拒（作业继续）。 */
-    public static final class CancelRejected {
+    /**
+     * 投影视图同步：服务端权威的投影列表。
+     *
+     * <p>读数一律来自这里（蓝图 §5：投影是唯一真源，客户端不自行推断）。列表按投影 id 升序，
+     * 天然稳定，不依赖服务端容器顺序。</p>
+     */
+    public static final class View {
 
-        private final long requestId;
-        private final int reason;
+        private final List<ProjectionReadout> projections;
 
         /**
-         * @param requestId 请求 id
-         * @param reason    拒绝原因（见 PlacementCancelPolicy）
+         * @param projections 投影读数（调用方保证条数不超过 {@link #VIEW_MAX_PROJECTIONS}）
          */
-        public CancelRejected(long requestId, int reason) {
-            if (requestId <= 0) {
-                throw new IllegalArgumentException("Placement request id must be positive");
-            }
-            if (reason <= 0 || reason > 255) {
-                throw new IllegalArgumentException("Placement cancel rejection reason is out of range: " + reason);
-            }
-            this.requestId = requestId;
-            this.reason = reason;
+        public View(List<ProjectionReadout> projections) {
+            this.projections = Collections.unmodifiableList(new ArrayList<ProjectionReadout>(projections));
         }
 
-        public long getRequestId() {
-            return requestId;
+        public List<ProjectionReadout> getProjections() {
+            return projections;
+        }
+    }
+
+    /** 建造进度（realtime 载荷，无帧头，可丢弃）。 */
+    public static final class Progress {
+
+        private final long projectionId;
+        private final long done;
+        private final long total;
+
+        /**
+         * @param projectionId 投影 id
+         * @param done         已推进格数
+         * @param total        作用域总格数
+         */
+        public Progress(long projectionId, long done, long total) {
+            this.projectionId = projectionId;
+            this.done = done;
+            this.total = total;
         }
 
-        public int getReason() {
-            return reason;
+        public long getProjectionId() {
+            return projectionId;
+        }
+
+        public long getDone() {
+            return done;
+        }
+
+        public long getTotal() {
+            return total;
         }
     }
 
@@ -679,16 +727,29 @@ public final class BlueprintPlacementProtocol {
     }
 
     /**
-     * @param request 提交请求
-     * @return 完整帧
-     * @throws IOException 编码失败（当前实现不会）
+     * @param kind kind 是否属于本协议<b>允许出现在线上</b>的集合
+     * @return 是否合法
      */
-    public static byte[] encodeRequest(Request request) throws IOException {
+    public static boolean isKnownKind(int kind) {
+        return kind == KIND_PROJECTION_CREATE
+            || kind == KIND_PROJECTION_OPERATION
+            || kind == KIND_PROJECTION_RECEIPT
+            || kind == KIND_PROJECTION_VIEW
+            || kind == KIND_LIMIT_REQUEST
+            || kind == KIND_LIMIT_RESULT;
+    }
+
+    /**
+     * @param request 创建请求
+     * @return 完整帧
+     * @throws IOException 编码失败（字段超界）
+     */
+    public static byte[] encodeCreate(CreateRequest request) throws IOException {
         Objects.requireNonNull(request, "request");
         byte[] qzbp = request.getQzbp();
-        ByteArrayOutputStream bytes = new ByteArrayOutputStream(qzbp.length + 32);
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream(qzbp.length + 48);
         DataOutputStream output = new DataOutputStream(bytes);
-        writeHeader(output, KIND_JOB_REQUEST);
+        writeHeader(output, KIND_PROJECTION_CREATE);
         output.writeLong(request.getRequestId());
         output.writeInt(request.getDimension());
         output.writeInt(request.getOriginX());
@@ -697,15 +758,7 @@ public final class BlueprintPlacementProtocol {
         output.writeByte(request.isForce() ? 1 : 0);
         output.writeByte(request.getMode().getCode());
         output.write(request.getTransform().toByteArray());
-        LayerSpec layer = request.getLayer();
-        if (layer == null) {
-            output.writeByte(0);
-        } else {
-            output.writeByte(1);
-            output.writeByte(layer.getAxis());
-            output.writeShort(layer.getStart());
-            output.writeShort(layer.getEnd());
-        }
+        writeLayer(output, request.getLayer());
         output.writeInt(qzbp.length);
         output.write(qzbp);
         output.flush();
@@ -714,211 +767,198 @@ public final class BlueprintPlacementProtocol {
 
     /**
      * @param frame 完整帧
-     * @return 提交请求
+     * @return 创建请求
      * @throws IOException 帧损坏
      */
-    public static Request decodeRequest(byte[] frame) throws IOException {
+    public static CreateRequest decodeCreate(byte[] frame) throws IOException {
         DataInputStream input = input(frame);
         requireHeader(input);
-        requireKind(input, KIND_JOB_REQUEST);
+        requireKind(input, KIND_PROJECTION_CREATE);
         long requestId = input.readLong();
         int dimension = input.readInt();
         int originX = input.readInt();
         int originY = input.readInt();
         int originZ = input.readInt();
-        int forceCode = input.readUnsignedByte();
-        if (forceCode != 0 && forceCode != 1) {
-            throw new IOException("Placement force flag must be 0 or 1");
-        }
-        PlacementMode mode;
-        OrthogonalTransform transform;
-        LayerSpec layer = null;
+        int forceCode = readFlag(input, "create force flag");
         try {
-            mode = PlacementMode.fromCode(input.readUnsignedByte());
+            PlacementMode mode = PlacementMode.fromCode(input.readUnsignedByte());
             byte[] matrix = new byte[9];
             input.readFully(matrix);
-            transform = OrthogonalTransform.decode(matrix);
-            int hasLayer = input.readUnsignedByte();
-            if (hasLayer == 1) {
-                layer = new LayerSpec(input.readUnsignedByte(), input.readUnsignedShort(), input.readUnsignedShort());
-            } else if (hasLayer != 0) {
-                throw new IOException("Placement layer flag must be 0 or 1");
+            OrthogonalTransform transform = OrthogonalTransform.decode(matrix);
+            LayerSpan layer = readLayer(input);
+            int qzbpLength = input.readInt();
+            if (qzbpLength <= 0 || qzbpLength != input.available()) {
+                throw new IOException("Projection blueprint byte length does not match the create frame");
             }
-        } catch (IllegalArgumentException exception) {
-            throw new IOException("Placement transform, mode or layer is invalid", exception);
-        }
-        int qzbpLength = input.readInt();
-        if (qzbpLength <= 0 || qzbpLength != input.available()) {
-            throw new IOException("Placement QZBP byte length does not match the request frame");
-        }
-        byte[] qzbp = new byte[qzbpLength];
-        input.readFully(qzbp);
-        requireEof(input);
-        try {
-            return new Request(
+            byte[] qzbp = new byte[qzbpLength];
+            input.readFully(qzbp);
+            requireEof(input);
+            return new CreateRequest(
                 requestId, dimension, originX, originY, originZ, forceCode == 1, mode, transform, layer, qzbp);
-        } catch (IllegalArgumentException exception) {
-            throw new IOException("Invalid placement request", exception);
+        } catch (IllegalArgumentException failure) {
+            throw new IOException("Projection create frame carries an invalid transform, mode or layer", failure);
         }
     }
 
     /**
-     * @param accepted 受理确认
+     * @param request 投影操作
      * @return 完整帧
-     * @throws IOException 编码失败（当前实现不会）
+     * @throws IOException 编码失败
      */
-    public static byte[] encodeAccepted(Accepted accepted) throws IOException {
-        Objects.requireNonNull(accepted, "accepted");
-        return encodeRequestIdFrame(KIND_JOB_ACCEPTED, accepted.getRequestId());
-    }
-
-    /**
-     * @param frame 完整帧
-     * @return 受理确认
-     * @throws IOException 帧损坏
-     */
-    public static Accepted decodeAccepted(byte[] frame) throws IOException {
-        return new Accepted(decodeRequestIdFrame(frame, KIND_JOB_ACCEPTED));
-    }
-
-    /**
-     * @param cancel 中止请求
-     * @return 完整帧
-     * @throws IOException 编码失败（当前实现不会）
-     */
-    public static byte[] encodeCancel(Cancel cancel) throws IOException {
-        Objects.requireNonNull(cancel, "cancel");
-        return encodeRequestIdFrame(KIND_CONTROL_CANCEL, cancel.getRequestId());
-    }
-
-    /**
-     * @param frame 完整帧
-     * @return 中止请求
-     * @throws IOException 帧损坏
-     */
-    public static Cancel decodeCancel(byte[] frame) throws IOException {
-        return new Cancel(decodeRequestIdFrame(frame, KIND_CONTROL_CANCEL));
-    }
-
-    /**
-     * @param rejected 中止被拒
-     * @return 完整帧
-     * @throws IOException 编码失败（当前实现不会）
-     */
-    public static byte[] encodeCancelRejected(CancelRejected rejected) throws IOException {
-        Objects.requireNonNull(rejected, "rejected");
-        ByteArrayOutputStream bytes = new ByteArrayOutputStream(15);
+    public static byte[] encodeOperation(OperationRequest request) throws IOException {
+        Objects.requireNonNull(request, "request");
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream(48);
         DataOutputStream output = new DataOutputStream(bytes);
-        writeHeader(output, KIND_CONTROL_CANCEL_REJECTED);
-        output.writeLong(rejected.getRequestId());
-        output.writeByte(rejected.getReason());
+        writeHeader(output, KIND_PROJECTION_OPERATION);
+        output.writeLong(request.getProjectionId());
+        output.writeByte(request.getOperation().getCode());
+        switch (request.getOperation()) {
+            case FILL:
+                output.writeLong(request.getBatchId());
+                break;
+            case MOVE:
+                output.writeInt(request.getOriginX());
+                output.writeInt(request.getOriginY());
+                output.writeInt(request.getOriginZ());
+                output.write(request.getTransform().toByteArray());
+                writeLayer(output, request.getLayer());
+                break;
+            default:
+                break;
+        }
         output.flush();
         return bytes.toByteArray();
     }
 
     /**
      * @param frame 完整帧
-     * @return 中止被拒
+     * @return 投影操作
      * @throws IOException 帧损坏
      */
-    public static CancelRejected decodeCancelRejected(byte[] frame) throws IOException {
+    public static OperationRequest decodeOperation(byte[] frame) throws IOException {
         DataInputStream input = input(frame);
         requireHeader(input);
-        requireKind(input, KIND_CONTROL_CANCEL_REJECTED);
-        long requestId = input.readLong();
-        int reason = input.readUnsignedByte();
-        requireEof(input);
+        requireKind(input, KIND_PROJECTION_OPERATION);
+        long projectionId = input.readLong();
+        Operation operation = Operation.fromCode(input.readUnsignedByte());
         try {
-            return new CancelRejected(requestId, reason);
-        } catch (IllegalArgumentException exception) {
-            throw new IOException("Invalid placement cancel rejection", exception);
+            switch (operation) {
+                case FILL:
+                    long batchId = input.readLong();
+                    requireEof(input);
+                    return OperationRequest.fill(projectionId, batchId);
+                case MOVE:
+                    int originX = input.readInt();
+                    int originY = input.readInt();
+                    int originZ = input.readInt();
+                    byte[] matrix = new byte[9];
+                    input.readFully(matrix);
+                    OrthogonalTransform transform = OrthogonalTransform.decode(matrix);
+                    LayerSpan layer = readLayer(input);
+                    requireEof(input);
+                    return OperationRequest.move(projectionId, originX, originY, originZ, transform, layer);
+                case CANCEL:
+                case REMOVE:
+                case REEDIT:
+                    requireEof(input);
+                    return OperationRequest.of(projectionId, operation);
+                default:
+                    throw new IOException("Projection operation code cannot be sent by a client: " + operation);
+            }
+        } catch (IllegalArgumentException failure) {
+            throw new IOException("Projection operation frame carries invalid parameters", failure);
         }
     }
 
     /**
-     * @param result 终态
+     * @param receipt 回执
      * @return 完整帧
-     * @throws IOException 编码失败（当前实现不会）
+     * @throws IOException 编码失败
      */
-    public static byte[] encodeResult(Result result) throws IOException {
-        Objects.requireNonNull(result, "result");
+    public static byte[] encodeReceipt(Receipt receipt) throws IOException {
+        Objects.requireNonNull(receipt, "receipt");
         ByteArrayOutputStream bytes = new ByteArrayOutputStream(32);
         DataOutputStream output = new DataOutputStream(bytes);
-        writeHeader(output, KIND_JOB_RESULT);
-        output.writeLong(result.getRequestId());
-        output.writeByte(result.getStatus().getCode());
-        output.writeLong(result.getChangedBlocks());
-        ResultDetail detail = result.getDetail();
-        output.writeByte(detail.getKind().ordinal());
-        if (detail.getKind() == ResultDetail.Kind.POSITION) {
-            output.writeInt(detail.getDimension());
-            output.writeInt(detail.getX());
-            output.writeInt(detail.getY());
-            output.writeInt(detail.getZ());
-        } else if (detail.getKind() == ResultDetail.Kind.STAGE) {
-            output.writeByte(detail.getStage());
-        }
+        writeHeader(output, KIND_PROJECTION_RECEIPT);
+        output.writeByte(receipt.getOperation().getCode());
+        output.writeInt(receipt.getStatus().getCode());
+        output.writeLong(receipt.getProjectionId());
+        output.writeLong(receipt.getRequestId());
+        output.writeByte(receipt.getDetail().getKind().ordinal());
+        output.writeInt(receipt.getDetail().getX());
+        output.writeInt(receipt.getDetail().getY());
+        output.writeInt(receipt.getDetail().getZ());
         output.flush();
         return bytes.toByteArray();
     }
 
     /**
      * @param frame 完整帧
-     * @return 终态
+     * @return 回执
      * @throws IOException 帧损坏
      */
-    public static Result decodeResult(byte[] frame) throws IOException {
+    public static Receipt decodeReceipt(byte[] frame) throws IOException {
         DataInputStream input = input(frame);
         requireHeader(input);
-        requireKind(input, KIND_JOB_RESULT);
+        requireKind(input, KIND_PROJECTION_RECEIPT);
+        Operation operation = Operation.fromCode(input.readUnsignedByte());
+        Status status = Status.fromCode(input.readInt());
+        long projectionId = input.readLong();
         long requestId = input.readLong();
-        Status status = Status.fromCode(input.readUnsignedByte());
-        long changedBlocks = input.readLong();
-        ResultDetail detail;
         int detailKind = input.readUnsignedByte();
+        int x = input.readInt();
+        int y = input.readInt();
+        int z = input.readInt();
+        requireEof(input);
+        ResultDetail detail;
         if (detailKind == ResultDetail.Kind.NONE.ordinal()) {
             detail = ResultDetail.none();
         } else if (detailKind == ResultDetail.Kind.POSITION.ordinal()) {
-            detail = ResultDetail.position(input.readInt(), input.readInt(), input.readInt(), input.readInt());
-        } else if (detailKind == ResultDetail.Kind.STAGE.ordinal()) {
-            detail = ResultDetail.stage(input.readUnsignedByte());
+            detail = ResultDetail.position(x, y, z);
         } else {
-            throw new IOException("Unknown placement result detail kind: " + detailKind);
+            throw new IOException("Unknown projection receipt detail kind: " + detailKind);
         }
-        requireEof(input);
-        try {
-            return new Result(requestId, status, changedBlocks, detail);
-        } catch (IllegalArgumentException exception) {
-            throw new IOException("Invalid placement result", exception);
-        }
+        return new Receipt(operation, status, projectionId, requestId, detail);
     }
 
     /**
-     * @param detail 预检明细
+     * @param view 投影视图
      * @return 完整帧
-     * @throws IOException 条目名超长或编码失败
+     * @throws IOException 条目数或文本超界
      */
-    public static byte[] encodePreflightDetail(PreflightDetail detail) throws IOException {
-        Objects.requireNonNull(detail, "detail");
-        ByteArrayOutputStream bytes = new ByteArrayOutputStream(64 + detail.getEntries().size() * 32);
+    public static byte[] encodeView(View view) throws IOException {
+        Objects.requireNonNull(view, "view");
+        List<ProjectionReadout> projections = view.getProjections();
+        if (projections.size() > VIEW_MAX_PROJECTIONS) {
+            throw new IOException("Projection view carries too many entries: " + projections.size());
+        }
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream(256);
         DataOutputStream output = new DataOutputStream(bytes);
-        writeHeader(output, KIND_OBSERVATION_PREFLIGHT_DETAIL);
-        output.writeLong(detail.getRequestId());
-        output.writeInt(detail.getActionableSlots());
-        output.writeInt(detail.getUnsupportedSkipped());
-        output.writeByte(detail.isTruncated() ? 1 : 0);
-        output.writeShort(detail.getEntries().size());
-        for (PreflightDetail.Entry entry : detail.getEntries()) {
-            byte[] name = entry.getName().getBytes(UTF_8);
-            if (name.length > MATERIAL_NAME_MAX_BYTES) {
-                throw new IOException("Placement material name exceeds " + MATERIAL_NAME_MAX_BYTES + " bytes");
+        writeHeader(output, KIND_PROJECTION_VIEW);
+        output.writeInt(projections.size());
+        for (ProjectionReadout readout : projections) {
+            output.writeLong(readout.getId());
+            writeText(output, readout.getOwnerName(), OWNER_NAME_MAX_BYTES, "owner name");
+            output.writeByte(projectionStateCode(readout.getState()));
+            output.writeInt(readout.getDimension());
+            output.writeInt(readout.getOriginX());
+            output.writeInt(readout.getOriginY());
+            output.writeInt(readout.getOriginZ());
+            output.writeLong(readout.getDone());
+            output.writeLong(readout.getTotal());
+            output.writeByte(readout.isTruncated() ? 1 : 0);
+            List<ProjectionReadout.MaterialLine> materials = readout.getMaterials();
+            if (materials.size() > VIEW_MAX_MATERIAL_ENTRIES) {
+                throw new IOException("Projection readout carries too many material lines: " + materials.size());
             }
-            output.writeShort(name.length);
-            output.write(name);
-            output.writeInt(entry.getDamage());
-            output.writeByte(entry.isNbtMatched() ? 1 : 0);
-            output.writeInt(entry.getNeed());
-            output.writeInt(entry.getHave());
+            output.writeInt(materials.size());
+            for (ProjectionReadout.MaterialLine line : materials) {
+                writeText(output, line.getName(), MATERIAL_NAME_MAX_BYTES, "material name");
+                output.writeInt(line.getDamage());
+                output.writeByte(line.isNbtMatched() ? 1 : 0);
+                output.writeLong(line.getNeed());
+                output.writeLong(line.getHave());
+            }
         }
         output.flush();
         return bytes.toByteArray();
@@ -926,47 +966,48 @@ public final class BlueprintPlacementProtocol {
 
     /**
      * @param frame 完整帧
-     * @return 预检明细
+     * @return 投影视图
      * @throws IOException 帧损坏
      */
-    public static PreflightDetail decodePreflightDetail(byte[] frame) throws IOException {
+    public static View decodeView(byte[] frame) throws IOException {
         DataInputStream input = input(frame);
         requireHeader(input);
-        requireKind(input, KIND_OBSERVATION_PREFLIGHT_DETAIL);
-        long requestId = input.readLong();
-        int actionableSlots = input.readInt();
-        int unsupportedSkipped = input.readInt();
-        int truncatedCode = input.readUnsignedByte();
-        if (truncatedCode != 0 && truncatedCode != 1) {
-            throw new IOException("Placement preflight truncated flag must be 0 or 1");
+        requireKind(input, KIND_PROJECTION_VIEW);
+        int count = input.readInt();
+        if (count < 0 || count > VIEW_MAX_PROJECTIONS) {
+            throw new IOException("Projection view entry count is out of range: " + count);
         }
-        int itemCount = input.readUnsignedShort();
-        if (itemCount > PREFLIGHT_DETAIL_MAX_ENTRIES) {
-            throw new IOException("Placement preflight detail exceeds " + PREFLIGHT_DETAIL_MAX_ENTRIES + " entries");
-        }
-        List<PreflightDetail.Entry> entries = new ArrayList<PreflightDetail.Entry>(itemCount);
-        for (int index = 0; index < itemCount; index++) {
-            int nameLength = input.readUnsignedShort();
-            if (nameLength <= 0 || nameLength > MATERIAL_NAME_MAX_BYTES) {
-                throw new IOException("Placement material name length is invalid: " + nameLength);
+        List<ProjectionReadout> projections = new ArrayList<ProjectionReadout>(count);
+        for (int index = 0; index < count; index++) {
+            long id = input.readLong();
+            String ownerName = readText(input, OWNER_NAME_MAX_BYTES);
+            ProjectionState state = projectionStateOf(input.readUnsignedByte());
+            int dimension = input.readInt();
+            int originX = input.readInt();
+            int originY = input.readInt();
+            int originZ = input.readInt();
+            long done = input.readLong();
+            long total = input.readLong();
+            boolean truncated = readFlag(input, "material truncated flag") == 1;
+            int materialCount = input.readInt();
+            if (materialCount < 0 || materialCount > VIEW_MAX_MATERIAL_ENTRIES) {
+                throw new IOException("Projection material line count is out of range: " + materialCount);
             }
-            byte[] name = new byte[nameLength];
-            input.readFully(name);
-            int damage = input.readInt();
-            int nbtCode = input.readUnsignedByte();
-            if (nbtCode != 0 && nbtCode != 1) {
-                throw new IOException("Placement material NBT flag must be 0 or 1");
+            List<ProjectionReadout.MaterialLine> materials =
+                new ArrayList<ProjectionReadout.MaterialLine>(materialCount);
+            for (int line = 0; line < materialCount; line++) {
+                materials.add(new ProjectionReadout.MaterialLine(
+                    readText(input, MATERIAL_NAME_MAX_BYTES),
+                    input.readInt(),
+                    readFlag(input, "material nbt flag") == 1,
+                    input.readLong(),
+                    input.readLong()));
             }
-            entries.add(new PreflightDetail.Entry(
-                new String(name, UTF_8), damage, nbtCode == 1, input.readInt(), input.readInt()));
+            projections.add(new ProjectionReadout(
+                id, ownerName, state, dimension, originX, originY, originZ, done, total, truncated, materials));
         }
         requireEof(input);
-        try {
-            return new PreflightDetail(
-                requestId, actionableSlots, unsupportedSkipped, truncatedCode == 1, entries);
-        } catch (IllegalArgumentException exception) {
-            throw new IOException("Invalid placement preflight detail", exception);
-        }
+        return new View(projections);
     }
 
     /**
@@ -980,12 +1021,15 @@ public final class BlueprintPlacementProtocol {
         Objects.requireNonNull(progress, "progress");
         ByteArrayOutputStream bytes = new ByteArrayOutputStream(PROGRESS_PAYLOAD_BYTES);
         DataOutputStream output = new DataOutputStream(bytes);
-        output.writeLong(progress.getRequestId());
-        output.writeByte(progress.getStage());
+        output.writeLong(progress.getProjectionId());
         output.writeLong(progress.getDone());
         output.writeLong(progress.getTotal());
         output.flush();
-        return bytes.toByteArray();
+        byte[] payload = bytes.toByteArray();
+        if (payload.length != PROGRESS_PAYLOAD_BYTES) {
+            throw new IOException("Projection progress payload must be " + PROGRESS_PAYLOAD_BYTES + " bytes");
+        }
+        return payload;
     }
 
     /**
@@ -993,19 +1037,17 @@ public final class BlueprintPlacementProtocol {
      *
      * @param payload 载荷
      * @return 进度
-     * @throws IOException 长度或内容非法
+     * @throws IOException 长度非法
      */
     public static Progress decodeProgressPayload(byte[] payload) throws IOException {
-        Objects.requireNonNull(payload, "payload");
-        if (payload.length != PROGRESS_PAYLOAD_BYTES) {
-            throw new IOException("Placement progress payload must be " + PROGRESS_PAYLOAD_BYTES + " bytes");
+        if (payload == null || payload.length != PROGRESS_PAYLOAD_BYTES) {
+            throw new IOException("Projection progress payload must be " + PROGRESS_PAYLOAD_BYTES + " bytes");
         }
         DataInputStream input = new DataInputStream(new ByteArrayInputStream(payload));
-        try {
-            return new Progress(input.readLong(), input.readUnsignedByte(), input.readLong(), input.readLong());
-        } catch (IllegalArgumentException exception) {
-            throw new IOException("Invalid placement progress payload", exception);
-        }
+        long projectionId = input.readLong();
+        long done = input.readLong();
+        long total = input.readLong();
+        return new Progress(projectionId, done, total);
     }
 
     /**
@@ -1048,26 +1090,45 @@ public final class BlueprintPlacementProtocol {
         return decodeLimitFrame(frame, KIND_LIMIT_RESULT);
     }
 
-    private static byte[] encodeRequestIdFrame(int kind, long requestId) throws IOException {
-        ByteArrayOutputStream bytes = new ByteArrayOutputStream(14);
-        DataOutputStream output = new DataOutputStream(bytes);
-        writeHeader(output, kind);
-        output.writeLong(requestId);
-        output.flush();
-        return bytes.toByteArray();
+    /**
+     * 投影状态 → 线上码。<b>显式映射</b>，不由枚举声明顺序决定。
+     *
+     * @param state 状态
+     * @return 线上码
+     */
+    public static int projectionStateCode(ProjectionState state) {
+        switch (state) {
+            case MARKED:
+                return 0;
+            case BUILDING:
+                return 1;
+            case COMPLETE:
+                return 2;
+            default:
+                throw new IllegalArgumentException("Unmapped projection state: " + state);
+        }
     }
 
-    private static long decodeRequestIdFrame(byte[] frame, int expectedKind) throws IOException {
-        DataInputStream input = input(frame);
-        requireHeader(input);
-        requireKind(input, expectedKind);
-        long requestId = input.readLong();
-        requireEof(input);
-        return requestId;
+    /**
+     * @param code 线上码
+     * @return 投影状态
+     * @throws IOException 未知码
+     */
+    public static ProjectionState projectionStateOf(int code) throws IOException {
+        switch (code) {
+            case 0:
+                return ProjectionState.MARKED;
+            case 1:
+                return ProjectionState.BUILDING;
+            case 2:
+                return ProjectionState.COMPLETE;
+            default:
+                throw new IOException("Unknown projection state code: " + code);
+        }
     }
 
     private static byte[] encodeLimitFrame(int kind, int maxBlueprintBytes) throws IOException {
-        ByteArrayOutputStream bytes = new ByteArrayOutputStream(10);
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream(16);
         DataOutputStream output = new DataOutputStream(bytes);
         writeHeader(output, kind);
         output.writeInt(maxBlueprintBytes);
@@ -1084,10 +1145,65 @@ public final class BlueprintPlacementProtocol {
         return value;
     }
 
+    private static void writeLayer(DataOutputStream output, LayerSpan layer) throws IOException {
+        if (layer == null) {
+            output.writeByte(0);
+            output.writeByte(0);
+            output.writeInt(0);
+            output.writeInt(0);
+            return;
+        }
+        output.writeByte(1);
+        output.writeByte(layer.getAxis());
+        output.writeInt(layer.getStart());
+        output.writeInt(layer.getEnd());
+    }
+
+    private static LayerSpan readLayer(DataInputStream input) throws IOException {
+        int hasLayer = input.readUnsignedByte();
+        int axis = input.readUnsignedByte();
+        int start = input.readInt();
+        int end = input.readInt();
+        if (hasLayer == 0) {
+            return null;
+        }
+        if (hasLayer != 1) {
+            throw new IOException("Projection layer flag must be 0 or 1");
+        }
+        return new LayerSpan(axis, start, end);
+    }
+
+    private static int readFlag(DataInputStream input, String what) throws IOException {
+        int value = input.readUnsignedByte();
+        if (value != 0 && value != 1) {
+            throw new IOException("Projection " + what + " must be 0 or 1");
+        }
+        return value;
+    }
+
+    private static void writeText(DataOutputStream output, String text, int maxBytes, String what)
+        throws IOException {
+        byte[] raw = text.getBytes(UTF_8);
+        if (raw.length > maxBytes) {
+            throw new IOException("Projection " + what + " is too long: " + raw.length);
+        }
+        output.writeShort(raw.length);
+        output.write(raw);
+    }
+
+    private static String readText(DataInputStream input, int maxBytes) throws IOException {
+        int length = input.readUnsignedShort();
+        if (length > maxBytes) {
+            throw new IOException("Projection text field is too long: " + length);
+        }
+        byte[] raw = new byte[length];
+        input.readFully(raw);
+        return new String(raw, UTF_8);
+    }
+
     private static DataInputStream input(byte[] frame) throws IOException {
-        Objects.requireNonNull(frame, "frame");
-        if (frame.length < 6) {
-            throw new IOException("Placement frame is truncated");
+        if (frame == null || frame.length < 6) {
+            throw new IOException("Projection frame is shorter than its header");
         }
         return new DataInputStream(new ByteArrayInputStream(frame));
     }
@@ -1100,35 +1216,32 @@ public final class BlueprintPlacementProtocol {
 
     private static void requireHeader(DataInputStream input) throws IOException {
         if (input.readInt() != MAGIC) {
-            throw new IOException("Invalid placement protocol magic");
+            throw new IOException("Projection frame magic does not match");
         }
         int version = input.readUnsignedByte();
         if (version != VERSION) {
-            throw new IOException("Unsupported placement protocol version: " + version);
+            throw new IOException("Unsupported projection protocol version: " + version);
         }
     }
 
     private static int readKind(DataInputStream input) throws IOException {
         int kind = input.readUnsignedByte();
-        if (kind != KIND_JOB_REQUEST && kind != KIND_JOB_ACCEPTED && kind != KIND_JOB_RESULT
-            && kind != KIND_OBSERVATION_PREFLIGHT_DETAIL && kind != KIND_CONTROL_CANCEL
-            && kind != KIND_CONTROL_CANCEL_REJECTED && kind != KIND_LIMIT_REQUEST
-            && kind != KIND_LIMIT_RESULT) {
-            throw new IOException("Unknown placement message kind: " + kind);
+        if (!isKnownKind(kind)) {
+            throw new IOException("Unknown projection message kind: " + kind);
         }
         return kind;
     }
 
     private static void requireKind(DataInputStream input, int expected) throws IOException {
-        int actual = readKind(input);
-        if (actual != expected) {
-            throw new IOException("Unexpected placement message kind: " + actual);
+        int kind = readKind(input);
+        if (kind != expected) {
+            throw new IOException("Projection message kind " + kind + " does not match " + expected);
         }
     }
 
     private static void requireEof(DataInputStream input) throws IOException {
-        if (input.read() != -1) {
-            throw new IOException("Placement protocol frame has trailing bytes");
+        if (input.available() != 0) {
+            throw new IOException("Projection frame carries " + input.available() + " trailing bytes");
         }
     }
 }

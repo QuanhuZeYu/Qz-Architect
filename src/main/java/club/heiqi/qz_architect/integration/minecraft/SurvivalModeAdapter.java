@@ -1,10 +1,7 @@
 package club.heiqi.qz_architect.integration.minecraft;
 
 import java.util.ArrayList;
-import java.util.Collections;
-import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.Map;
 import java.util.Objects;
 
 import club.heiqi.qz_architect.blueprint.model.TileEntityData;
@@ -65,28 +62,42 @@ public final class SurvivalModeAdapter implements PlacementModeAdapter {
     }
 
     /**
-     * 聚合后的需求与当前物品栏的对照。
-     *
-     * <p>与 {@link #preflightInventory} 同源同刻：同一份 {@code aggregate} 与同一份物品栏快照，
-     * 因此明细里的缺口与 NOT_ENOUGH_ITEMS 的判定不会互相矛盾。</p>
+     * 从物品栏扣减聚合后的需求。在触碰任何槽位之前重新校验完整需求；
+     * 中途失败时，已扣减的槽位先还原为调用前的快照，再传播失败。
      */
-    @Override
-    public List<MaterialLine> materialDetail(EntityPlayerMP player, MaterialRequirements required) {
-        if (required.isEmpty()) {
-            return Collections.emptyList();
-        }
-        ConsumableInventory inventory = wrap(player.inventory.mainInventory);
-        List<MaterialLine> lines = new ArrayList<MaterialLine>();
+    static void decrementInventory(ConsumableInventory inventory, MaterialRequirements required) {
         for (MaterialRequirements.Entry entry : required.entries()) {
-            RequiredItemStack requirement = entry.getRequirement();
-            lines.add(new MaterialLine(
-                registryName(requirement),
-                requirement.getDamage(),
-                entry.isNbtMatched(),
-                entry.getCount(),
-                countAvailable(inventory, requirement)));
+            if (countAvailable(inventory, entry.getRequirement()) < entry.getCount()) {
+                throw new IllegalStateException(
+                    "Placement item requirement is no longer satisfied: "
+                        + describe(entry.getRequirement(), entry.getCount()));
+            }
         }
-        return lines;
+
+        List<Decrement> decrements = new ArrayList<Decrement>();
+        try {
+            for (MaterialRequirements.Entry entry : required.entries()) {
+                int remaining = entry.getCount();
+                for (int index = 0; index < inventory.size() && remaining > 0; index++) {
+                    ItemStack stack = inventory.slot(index);
+                    if (entry.getRequirement().matches(stack)) {
+                        int take = Math.min(remaining, stack.stackSize);
+                        decrements.add(new Decrement(index, ItemStack.copyItemStack(stack)));
+                        stack.stackSize -= take;
+                        if (stack.stackSize <= 0) {
+                            inventory.setSlot(index, null);
+                        }
+                        remaining -= take;
+                    }
+                }
+            }
+        } catch (RuntimeException | LinkageError failure) {
+            for (int index = decrements.size() - 1; index >= 0; index--) {
+                Decrement decrement = decrements.get(index);
+                inventory.setSlot(decrement.slot, decrement.original);
+            }
+            throw failure;
+        }
     }
 
     /**
@@ -140,45 +151,6 @@ public final class SurvivalModeAdapter implements PlacementModeAdapter {
             description.append(shortage);
         }
         return InventoryVerdict.shortage(description.toString());
-    }
-
-    /**
-     * 从物品栏扣减聚合后的需求。在触碰任何槽位之前重新校验完整需求；
-     * 中途失败时，已扣减的槽位先还原为调用前的快照，再传播失败。
-     */
-    static void decrementInventory(ConsumableInventory inventory, MaterialRequirements required) {
-        for (MaterialRequirements.Entry entry : required.entries()) {
-            if (countAvailable(inventory, entry.getRequirement()) < entry.getCount()) {
-                throw new IllegalStateException(
-                    "Placement item requirement is no longer satisfied: "
-                        + describe(entry.getRequirement(), entry.getCount()));
-            }
-        }
-
-        List<Decrement> decrements = new ArrayList<Decrement>();
-        try {
-            for (MaterialRequirements.Entry entry : required.entries()) {
-                int remaining = entry.getCount();
-                for (int index = 0; index < inventory.size() && remaining > 0; index++) {
-                    ItemStack stack = inventory.slot(index);
-                    if (entry.getRequirement().matches(stack)) {
-                        int take = Math.min(remaining, stack.stackSize);
-                        decrements.add(new Decrement(index, ItemStack.copyItemStack(stack)));
-                        stack.stackSize -= take;
-                        if (stack.stackSize <= 0) {
-                            inventory.setSlot(index, null);
-                        }
-                        remaining -= take;
-                    }
-                }
-            }
-        } catch (RuntimeException | LinkageError failure) {
-            for (int index = decrements.size() - 1; index >= 0; index--) {
-                Decrement decrement = decrements.get(index);
-                inventory.setSlot(decrement.slot, decrement.original);
-            }
-            throw failure;
-        }
     }
 
     private static int countAvailable(ConsumableInventory inventory, RequiredItemStack requirement) {

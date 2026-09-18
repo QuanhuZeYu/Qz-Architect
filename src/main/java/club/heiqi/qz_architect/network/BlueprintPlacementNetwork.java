@@ -1,18 +1,18 @@
 package club.heiqi.qz_architect.network;
 
 import java.io.IOException;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import club.heiqi.qz_architect.QzArchitect;
-import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.Accepted;
-import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.Cancel;
-import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.CancelRejected;
-import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.PreflightDetail;
+import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.CreateRequest;
+import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.OperationRequest;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.Progress;
-import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.Request;
-import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.Result;
+import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.Receipt;
+import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.View;
 import club.heiqi.qz_architect.server.ServerBlueprintLimitRegistry;
-import club.heiqi.qz_architect.server.ServerBlueprintPlacementManager;
+import club.heiqi.qz_architect.server.ServerProjectionRegistry;
 import club.heiqi.uilib.net.api.NetChannel;
 import club.heiqi.uilib.net.api.NetChannelId;
 import club.heiqi.uilib.net.api.NetMessage;
@@ -23,12 +23,14 @@ import club.heiqi.uilib.net.api.NetReceiveContext;
 import club.heiqi.uilib.net.api.NetService;
 import club.heiqi.uilib.net.transport.NetSide;
 import net.minecraft.entity.player.EntityPlayerMP;
+import net.minecraft.server.MinecraftServer;
 
 /**
- * Side-neutral Architect placement route over the already bootstrapped Qz-UILib transport.
+ * Side-neutral Architect projection route over the already bootstrapped Qz-UILib transport.
  *
- * <p>作业 / 观测 / 控制 / 协商四个语义域共用一条可靠通道（{@code placement-v1}）；只有进度走独立的
- * realtime 通道（{@code placement-progress-v1}）——它可丢弃、要新鲜度，不能阻塞作业帧。</p>
+ * <p>投影指令与回执共用一条可靠通道（{@code placement-v1}）；视图同步是同一条通道上的低频观测帧；
+ * 只有建造进度走独立的 realtime 通道（{@code placement-progress-v1}）——它可丢弃、要新鲜度，
+ * 不能阻塞指令帧。</p>
  */
 public final class BlueprintPlacementNetwork {
 
@@ -68,117 +70,130 @@ public final class BlueprintPlacementNetwork {
             .register();
     }
 
-    public static void sendRequest(Request request) {
+    /**
+     * 客户端创建投影（C2S）。
+     *
+     * @param request 创建请求
+     */
+    public static void sendCreate(CreateRequest request) {
         requireRegistered();
         try {
-            channel.toServer().sendBinary(BlueprintPlacementProtocol.encodeRequest(request));
+            channel.toServer().sendBinary(BlueprintPlacementProtocol.encodeCreate(request));
         } catch (IOException exception) {
-            throw new IllegalStateException("Could not encode placement request", exception);
+            throw new IllegalStateException("Could not encode projection create request", exception);
         }
     }
 
     /**
-     * 客户端请求中止在途作业（C2S）。
+     * 客户端发起投影操作（C2S）。
      *
-     * @param cancel 中止请求
+     * @param request 操作请求
      */
-    public static void sendCancel(Cancel cancel) {
+    public static void sendOperation(OperationRequest request) {
         requireRegistered();
         try {
-            channel.toServer().sendBinary(BlueprintPlacementProtocol.encodeCancel(cancel));
+            channel.toServer().sendBinary(BlueprintPlacementProtocol.encodeOperation(request));
         } catch (IOException exception) {
-            throw new IllegalStateException("Could not encode placement cancel", exception);
+            throw new IllegalStateException("Could not encode projection operation", exception);
         }
     }
 
     /**
-     * 服务端受理确认（S2C）。
+     * 服务端回执（S2C）。
      *
-     * @param player    接收玩家
-     * @param requestId 请求 id
+     * <p>回执是<b>指令域</b>帧：调用方（注册表）已在业务上做出结论，这里只负责送。送达失败不回退结论，
+     * 但必须留 ERROR——否则玩家只能等客户端超时，服务端零日志。</p>
+     *
+     * @param player  接收玩家
+     * @param receipt 回执
      */
-    public static void sendAccepted(EntityPlayerMP player, long requestId) {
-        if (player == null) {
+    public static void sendReceipt(EntityPlayerMP player, Receipt receipt) {
+        if (player == null || receipt == null) {
             return;
         }
         requireRegistered();
-        sendSafely(player, "accepted", requestId, new FrameEncoder() {
+        sendSafely(player, "receipt " + receipt.getOperation() + "/" + receipt.getStatus(), new FrameEncoder() {
 
             @Override
             public byte[] encode() throws IOException {
-                return BlueprintPlacementProtocol.encodeAccepted(new Accepted(requestId));
+                return BlueprintPlacementProtocol.encodeReceipt(receipt);
             }
         });
     }
 
     /**
-     * 服务端唯一终态（S2C）。
+     * 服务端投影视图同步（S2C，观测域，一对一）。
+     *
+     * <p>观测帧的缺失<b>不得</b>改变业务结论：通道未就绪时静默丢弃（与既有 sendLimitResult 同一条规则）。</p>
      *
      * @param player 接收玩家
-     * @param result 终态
+     * @param view   视图
      */
-    public static void sendResult(EntityPlayerMP player, Result result) {
-        if (player == null || result == null) {
+    public static void sendView(EntityPlayerMP player, View view) {
+        if (player == null || view == null || channel == null) {
             return;
         }
-        requireRegistered();
-        sendSafely(player, "result " + result.getStatus(), result.getRequestId(), new FrameEncoder() {
+        sendSafely(player, "projection view", new FrameEncoder() {
 
             @Override
             public byte[] encode() throws IOException {
-                return BlueprintPlacementProtocol.encodeResult(result);
+                return BlueprintPlacementProtocol.encodeView(view);
             }
         });
     }
 
     /**
-     * 服务端预检明细快照（S2C，观测域）。
+     * 把投影视图广播给全部在线玩家。
      *
-     * @param player 接收玩家
-     * @param detail 明细
-     */
-    public static void sendPreflightDetail(EntityPlayerMP player, PreflightDetail detail) {
-        if (player == null || detail == null || channel == null) {
-            // 观测域快照：通道缺失时静默丢弃，与 sendProgress / sendLimitResult 同一条既有规则。
-            // 这里此前调 requireRegistered() —— 于是「通道没就绪」会把预检相位直接炸成 PLACEMENT_FAILED，
-            // 即观测域帧的缺失改变了作业结果（违反 I4）。实测依据：删掉该守卫会让 PlacementJobTest 的
-            // **绝大多数**用例在 PREFLIGHT 变成 DONE/PLACEMENT_FAILED（其余用例本来就在更早的预检分支收口，
-            // 掩盖了它）。**刻意不写条数**——同一处已三次因写死数字过期（第 48 路 I5、第 49/50 路复核）。
-            // 复现方法（第 51 路审查 IMP-1 订正过一版错配方）：必须把本方法首行的 channel == null 提前返回
-            // **换回** requireRegistered()；**只删守卫测不出来**——异常会被 sendSafely 自己吞成一条 WARN。
-            return;
-        }
-        sendSafely(player, "preflight detail", detail.getRequestId(), new FrameEncoder() {
-
-            @Override
-            public byte[] encode() throws IOException {
-                return BlueprintPlacementProtocol.encodePreflightDetail(detail);
-            }
-        });
-    }
-
-    /**
-     * 服务端中止被拒（S2C，控制域）。
+     * <p>权限默认开放（蓝图 §1.4），因此视图不按归属者过滤；面板上显示归属者名字由视图内容承担。</p>
      *
-     * @param player   接收玩家
-     * @param rejected 被拒载荷
+     * @param view 视图；调用方负责只构造一次
      */
-    public static void sendCancelRejected(EntityPlayerMP player, CancelRejected rejected) {
-        if (player == null || rejected == null) {
+    public static void broadcastView(View view) {
+        if (view == null || channel == null) {
             return;
         }
-        requireRegistered();
-        sendSafely(player, "cancel rejection", rejected.getRequestId(), new FrameEncoder() {
-
-            @Override
-            public byte[] encode() throws IOException {
-                return BlueprintPlacementProtocol.encodeCancelRejected(rejected);
-            }
-        });
+        for (Object entry : onlinePlayers()) {
+            sendView((EntityPlayerMP) entry, view);
+        }
     }
 
     /**
-     * 服务端阶段内进度（S2C，realtime，可丢弃）。
+     * @return 当前在线玩家列表；服务端未就绪时返回空列表（观测帧宁可不发，也不能抛）
+     */
+    private static List<EntityPlayerMP> onlinePlayers() {
+        MinecraftServer server = MinecraftServer.getServer();
+        if (server == null || server.getConfigurationManager() == null) {
+            return java.util.Collections.emptyList();
+        }
+        List<EntityPlayerMP> players = new ArrayList<EntityPlayerMP>();
+        for (Object entry : server.getConfigurationManager().playerEntityList) {
+            if (entry instanceof EntityPlayerMP) {
+                players.add((EntityPlayerMP) entry);
+            }
+        }
+        return players;
+    }
+
+    /**
+     * 把建造进度广播给全部在线玩家。
+     *
+     * <p>与视图同步同一条理由：权限默认开放，进度不是归属者的私有读数；多投影并存时，
+     * 每帧都带投影 id，客户端据此把进度画到正确的投影上（见 {@code Progress}）。</p>
+     *
+     * @param progress 进度
+     */
+    public static void broadcastProgress(Progress progress) {
+        if (progress == null || progressChannel == null) {
+            return;
+        }
+        for (Object entry : onlinePlayers()) {
+            sendProgress((EntityPlayerMP) entry, progress);
+        }
+    }
+
+    /**
+     * 服务端建造进度（S2C，realtime，可丢弃）。
      *
      * @param player   接收玩家
      * @param progress 进度
@@ -191,13 +206,13 @@ public final class BlueprintPlacementNetwork {
             byte[] payload = BlueprintPlacementProtocol.encodeProgressPayload(progress);
             progressChannel.toPlayer(player)
                 .sendFrame(
-                    progress.getRequestId(),
+                    progress.getProjectionId(),
                     nextProgressSequence(),
                     System.currentTimeMillis(),
                     payload);
         } catch (IOException | RuntimeException failure) {
             QzArchitect.LOG.warn(
-                "Could not send blueprint placement progress for " + progress.getRequestId(),
+                "Could not send blueprint projection progress for " + progress.getProjectionId(),
                 failure);
         }
     }
@@ -241,7 +256,7 @@ public final class BlueprintPlacementNetwork {
 
     private static void handleInbound(NetMessage message, NetReceiveContext context) {
         if (message == null || context == null || !message.getContentType().isBinary()) {
-            QzArchitect.LOG.warn("Discarding non-binary Architect placement message");
+            QzArchitect.LOG.warn("Discarding non-binary Architect projection message");
             return;
         }
         final byte[] frame = message.getBody().getBytes();
@@ -273,43 +288,36 @@ public final class BlueprintPlacementNetwork {
     private static void dispatchProgress(byte[] payload) {
         try {
             Progress progress = BlueprintPlacementProtocol.decodeProgressPayload(payload);
-            QzArchitect.proxy.onPlacementProgress(
-                progress.getRequestId(),
-                progress.getStage(),
+            QzArchitect.proxy.onProjectionProgress(
+                progress.getProjectionId(),
                 progress.getDone(),
                 progress.getTotal());
         } catch (IOException | RuntimeException failure) {
-            QzArchitect.LOG.warn("Discarding invalid Architect placement progress frame", failure);
+            QzArchitect.LOG.warn("Discarding invalid Architect projection progress frame", failure);
         }
     }
 
     private static void dispatchOnMainThread(byte[] frame, NetSide side, Object sender) {
         try {
             int kind = BlueprintPlacementProtocol.messageKind(frame);
-            if (side == NetSide.SERVER && kind == BlueprintPlacementProtocol.KIND_JOB_REQUEST) {
+            if (side == NetSide.SERVER && kind == BlueprintPlacementProtocol.KIND_PROJECTION_CREATE) {
                 if (!(sender instanceof EntityPlayerMP)) {
-                    QzArchitect.LOG.warn("Discarding placement request without EntityPlayerMP sender");
+                    QzArchitect.LOG.warn("Discarding projection create without EntityPlayerMP sender");
                     return;
                 }
-                EntityPlayerMP requester = (EntityPlayerMP) sender;
-                ServerBlueprintPlacementManager.getInstance()
-                    .submit(
-                        requester,
-                        BlueprintPlacementProtocol.decodeRequest(frame),
-                        result -> sendResult(requester, result));
+                final EntityPlayerMP requester = (EntityPlayerMP) sender;
+                ServerProjectionRegistry.getInstance()
+                    .create(requester, BlueprintPlacementProtocol.decodeCreate(frame), receipt -> sendReceipt(requester, receipt));
                 return;
             }
-            if (side == NetSide.SERVER && kind == BlueprintPlacementProtocol.KIND_CONTROL_CANCEL) {
+            if (side == NetSide.SERVER && kind == BlueprintPlacementProtocol.KIND_PROJECTION_OPERATION) {
                 if (!(sender instanceof EntityPlayerMP)) {
-                    QzArchitect.LOG.warn("Discarding placement cancel without EntityPlayerMP sender");
+                    QzArchitect.LOG.warn("Discarding projection operation without EntityPlayerMP sender");
                     return;
                 }
-                EntityPlayerMP requester = (EntityPlayerMP) sender;
-                ServerBlueprintPlacementManager.getInstance()
-                    .cancel(
-                        requester,
-                        BlueprintPlacementProtocol.decodeCancel(frame),
-                        rejected -> sendCancelRejected(requester, rejected));
+                final EntityPlayerMP requester = (EntityPlayerMP) sender;
+                ServerProjectionRegistry.getInstance()
+                    .operate(requester, BlueprintPlacementProtocol.decodeOperation(frame), receipt -> sendReceipt(requester, receipt));
                 return;
             }
             if (side == NetSide.SERVER && kind == BlueprintPlacementProtocol.KIND_LIMIT_REQUEST) {
@@ -321,43 +329,29 @@ public final class BlueprintPlacementNetwork {
                     .acceptRequest((EntityPlayerMP) sender, BlueprintPlacementProtocol.decodeLimitRequest(frame));
                 return;
             }
-            if (side == NetSide.CLIENT && kind == BlueprintPlacementProtocol.KIND_JOB_ACCEPTED) {
-                Accepted accepted = BlueprintPlacementProtocol.decodeAccepted(frame);
-                QzArchitect.proxy.onPlacementAccepted(accepted.getRequestId());
+            if (side == NetSide.CLIENT && kind == BlueprintPlacementProtocol.KIND_PROJECTION_RECEIPT) {
+                QzArchitect.proxy.onProjectionReceipt(BlueprintPlacementProtocol.decodeReceipt(frame));
                 return;
             }
-            if (side == NetSide.CLIENT && kind == BlueprintPlacementProtocol.KIND_JOB_RESULT) {
-                Result result = BlueprintPlacementProtocol.decodeResult(frame);
-                QzArchitect.proxy.onPlacementResult(result);
-                return;
-            }
-            if (side == NetSide.CLIENT && kind == BlueprintPlacementProtocol.KIND_OBSERVATION_PREFLIGHT_DETAIL) {
-                PreflightDetail detail = BlueprintPlacementProtocol.decodePreflightDetail(frame);
-                QzArchitect.proxy.onPlacementDetail(detail);
-                return;
-            }
-            if (side == NetSide.CLIENT && kind == BlueprintPlacementProtocol.KIND_CONTROL_CANCEL_REJECTED) {
-                CancelRejected rejected = BlueprintPlacementProtocol.decodeCancelRejected(frame);
-                QzArchitect.proxy.onPlacementCancelRejected(rejected.getRequestId(), rejected.getReason());
+            if (side == NetSide.CLIENT && kind == BlueprintPlacementProtocol.KIND_PROJECTION_VIEW) {
+                QzArchitect.proxy.onProjectionView(BlueprintPlacementProtocol.decodeView(frame));
                 return;
             }
             if (side == NetSide.CLIENT && kind == BlueprintPlacementProtocol.KIND_LIMIT_RESULT) {
                 QzArchitect.proxy.onBlueprintLimitResult(BlueprintPlacementProtocol.decodeLimitResult(frame));
                 return;
             }
-            QzArchitect.LOG.warn("Discarding placement message with invalid direction: side={} kind={}", side, kind);
+            QzArchitect.LOG.warn("Discarding projection message with invalid direction: side={} kind={}", side, kind);
         } catch (IOException | RuntimeException failure) {
-            QzArchitect.LOG.warn("Discarding invalid Architect placement message", failure);
+            QzArchitect.LOG.warn("Discarding invalid Architect projection message", failure);
         }
     }
 
-    private static void sendSafely(EntityPlayerMP player, String what, long requestId, FrameEncoder encoder) {
+    private static void sendSafely(EntityPlayerMP player, String what, FrameEncoder encoder) {
         try {
             channel.toPlayer(player).sendBinary(encoder.encode());
         } catch (IOException | RuntimeException failure) {
-            QzArchitect.LOG.warn(
-                "Could not send blueprint placement " + what + " for " + requestId,
-                failure);
+            QzArchitect.LOG.error("Could not send blueprint projection " + what, failure);
         }
     }
 
@@ -367,7 +361,7 @@ public final class BlueprintPlacementNetwork {
 
     private static void requireRegistered() {
         if (channel == null) {
-            throw new IllegalStateException("Architect placement network channel is not registered");
+            throw new IllegalStateException("Architect projection network channel is not registered");
         }
     }
 

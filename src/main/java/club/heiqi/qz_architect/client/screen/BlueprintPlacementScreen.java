@@ -14,9 +14,10 @@ import club.heiqi.qz_architect.client.config.QzArchitectClientConfigSchema;
 import club.heiqi.qz_architect.client.placement.ClientPlacementSession;
 import club.heiqi.qz_architect.client.placement.PlacementGhostStats;
 import club.heiqi.qz_architect.client.placement.PlacementStatusKeys;
-import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.PreflightDetail;
+import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.ProjectionReadout;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.Progress;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.ResultDetail;
+import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.View;
 import club.heiqi.uilib.ui.event.UiKeyCodes;
 import club.heiqi.uilib.ui.reactive.Computed;
 import club.heiqi.uilib.ui.reactive.ReadableSignal;
@@ -101,6 +102,12 @@ public final class BlueprintPlacementScreen extends McScreenBridge {
                 return;
             case UiAction.CANCEL:
                 controller.cancelPlacement();
+                return;
+            case UiAction.FILL:
+                controller.fillProjection();
+                return;
+            case UiAction.CANCEL_PROJECTION:
+                controller.cancelProjection();
                 return;
             case UiAction.LAYER_AXIS:
                 surface.applyLayerAxis();
@@ -654,6 +661,14 @@ public final class BlueprintPlacementScreen extends McScreenBridge {
             // 不给在途请求留下第二种出口（旧实现是按钮禁用、ESC 静默忽略，两者语义不一致）。
             mountButton(row, "qz_architect.placement.cancel", editableSignal,
                 new UiAction(UiAction.CANCEL, 0, 0, 0), 100);
+            // 投影级操作作用于"当前投影"（最近创建的那一份，或服务端列表首项）。
+            // 它们**刻意不受 editableSignal 约束**：投影一旦创建就移交服务端，本地会话在不在编辑态
+            // 与"能不能填充/取消这份投影"毫无关系。反过来用可编辑信号禁用，会让面板停在非编辑态时
+            // 一个投影操作都做不了——那正是这一批要打通的链路。
+            mountButton(row, "qz_architect.placement.projection.cancel_button", Signal.create(Boolean.TRUE),
+                new UiAction(UiAction.CANCEL_PROJECTION, 0, 0, 0), 110);
+            mountButton(row, "qz_architect.placement.projection.fill_button", Signal.create(Boolean.TRUE),
+                new UiAction(UiAction.FILL, 0, 0, 0), 110);
             mountSubmitButton(row);
             return row;
         }
@@ -893,7 +908,8 @@ public final class BlueprintPlacementScreen extends McScreenBridge {
          * @param controller 放置控制器
          */
         void updateServerReadouts(ClientBlueprintPlacementController controller) {
-            setIfChanged(detailSignal, describeDetail(controller.getPreflightDetail()));
+            setIfChanged(detailSignal, describeProjections(
+                controller.getProjectionView(), controller.getCurrentProjectionId()));
             setIfChanged(progressSignal, describeProgress(controller.getPlacementProgress()));
             setIfChanged(failureSignal, describeFailure(controller.getLastFailureDetail()));
         }
@@ -904,40 +920,43 @@ public final class BlueprintPlacementScreen extends McScreenBridge {
             }
         }
 
-        private static String describeDetail(PreflightDetail detail) {
-            if (detail == null) {
+        /**
+         * 投影列表读数（服务端权威，投影是唯一真源）。
+         *
+         * <p>当前操作目标用一段后缀标出来：面板上的「填充建造 / 取消投影」作用于它，
+         * 不标的话多投影并存时玩家无从知道按下去会动哪一份。</p>
+         */
+        private static String describeProjections(View view, long currentProjectionId) {
+            if (view == null) {
                 return I18n.format("qz_architect.placement.detail.pending");
             }
-            if (detail.getEntries().isEmpty()) {
-                return I18n.format(
-                    "qz_architect.placement.detail.free",
-                    Integer.valueOf(detail.getActionableSlots()));
+            if (view.getProjections().isEmpty()) {
+                return I18n.format("qz_architect.placement.projection.none");
             }
             StringBuilder builder = new StringBuilder();
             int shown = 0;
-            for (PreflightDetail.Entry entry : detail.getEntries()) {
+            for (ProjectionReadout readout : view.getProjections()) {
                 if (shown > 0) {
                     builder.append(" · ");
                 }
                 builder.append(I18n.format(
-                    "qz_architect.placement.detail.line",
-                    entry.getName(),
-                    Integer.valueOf(entry.getNeed()),
-                    Integer.valueOf(entry.getHave()),
-                    Integer.valueOf(Math.max(0, entry.getNeed() - entry.getHave()))));
+                    "qz_architect.placement.projection.line",
+                    Long.valueOf(readout.getId()),
+                    readout.getOwnerName(),
+                    I18n.format(PlacementStatusKeys.projectionStateKey(readout.getState())),
+                    Long.valueOf(readout.getDone()),
+                    Long.valueOf(readout.getTotal())));
+                if (readout.getId() == currentProjectionId) {
+                    builder.append(I18n.format("qz_architect.placement.projection.current"));
+                }
                 shown++;
                 if (shown >= DETAIL_LINES_SHOWN) {
                     break;
                 }
             }
-            int hidden = detail.getEntries().size() - shown;
-            if (hidden > 0 || detail.isTruncated()) {
+            int hidden = view.getProjections().size() - shown;
+            if (hidden > 0) {
                 builder.append(I18n.format("qz_architect.placement.detail.more", Integer.valueOf(hidden)));
-            }
-            if (detail.getUnsupportedSkipped() > 0) {
-                builder.append(I18n.format(
-                    "qz_architect.placement.detail.skipped",
-                    Integer.valueOf(detail.getUnsupportedSkipped())));
             }
             return builder.toString();
         }
@@ -948,7 +967,7 @@ public final class BlueprintPlacementScreen extends McScreenBridge {
             }
             return I18n.format(
                 "qz_architect.placement.progress.line",
-                I18n.format(PlacementStatusKeys.stageKey(progress.getStage())),
+                Long.valueOf(progress.getProjectionId()),
                 Long.valueOf(progress.getDone()),
                 Long.valueOf(progress.getTotal()));
         }
@@ -957,17 +976,11 @@ public final class BlueprintPlacementScreen extends McScreenBridge {
             if (detail == null || detail.getKind() == ResultDetail.Kind.NONE) {
                 return "";
             }
-            if (detail.getKind() == ResultDetail.Kind.POSITION) {
-                return I18n.format(
-                    "qz_architect.placement.failure.position",
-                    Integer.valueOf(detail.getDimension()),
-                    Integer.valueOf(detail.getX()),
-                    Integer.valueOf(detail.getY()),
-                    Integer.valueOf(detail.getZ()));
-            }
             return I18n.format(
-                "qz_architect.placement.failure.stage",
-                I18n.format(PlacementStatusKeys.stageKey(detail.getStage())));
+                "qz_architect.placement.failure.position",
+                Integer.valueOf(detail.getX()),
+                Integer.valueOf(detail.getY()),
+                Integer.valueOf(detail.getZ()));
         }
 
         private UiAction consumeAction() {
@@ -1102,9 +1115,6 @@ public final class BlueprintPlacementScreen extends McScreenBridge {
                 case "qz_architect.placement.result.unsupported_transform":
                     hintKey = "qz_architect.placement.result.unsupported_transform.hint";
                     break;
-                case "qz_architect.placement.result.busy":
-                    hintKey = "qz_architect.placement.result.busy.hint";
-                    break;
                 default:
                     return "";
             }
@@ -1139,6 +1149,10 @@ public final class BlueprintPlacementScreen extends McScreenBridge {
         private static final int LAYER_AXIS = 11;
         private static final int LAYER_STEP = 12;
         private static final int LAYER_ALL = 13;
+        /** 投影级操作：填充建造（对当前投影）。 */
+        private static final int FILL = 14;
+        /** 投影级操作：取消投影（对当前投影）。 */
+        private static final int CANCEL_PROJECTION = 15;
 
         private final int type;
         private final int first;
