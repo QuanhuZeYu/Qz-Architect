@@ -122,7 +122,8 @@ public class JobLifecycleTest {
     public void everyActiveStageReachesCancelAndFailureThroughTheMachine() {
         BlueprintJobStage[] active = {
             BlueprintJobStage.CREATED, BlueprintJobStage.SCANNING, BlueprintJobStage.ENCODING,
-            BlueprintJobStage.TRANSFERRING, BlueprintJobStage.FINALIZING, BlueprintJobStage.PAUSED };
+            BlueprintJobStage.TRANSFERRING, BlueprintJobStage.FINALIZING, BlueprintJobStage.ROLLING_BACK,
+            BlueprintJobStage.PAUSED };
         for (BlueprintJobStage stage : active) {
             JobLifecycle cancelled = lifecycleAt(stage);
             cancelled.advanceTo(BlueprintJobStage.CANCELLED);
@@ -208,6 +209,11 @@ public class JobLifecycleTest {
                 lifecycle.advanceTo(BlueprintJobStage.SCANNING);
                 lifecycle.advanceTo(BlueprintJobStage.ENCODING);
                 lifecycle.advanceTo(BlueprintJobStage.FINALIZING);
+                break;
+            case ROLLING_BACK:
+                lifecycle.advanceTo(BlueprintJobStage.SCANNING);
+                lifecycle.advanceTo(BlueprintJobStage.ENCODING);
+                lifecycle.advanceTo(BlueprintJobStage.ROLLING_BACK);
                 break;
             case PAUSED:
                 lifecycle.advanceTo(BlueprintJobStage.SCANNING);

@@ -39,6 +39,18 @@ public enum BlueprintJobStage {
      */
     FINALIZING,
 
+    /**
+     * <b>回滚阶段</b>：作业已经写过世界，失败后必须先把已写入的格还原（放置侧的 ROLLBACK /
+     * ROLLBACK_FINALIZE / ROLLBACK_VERIFY / ROLLBACK_NOTIFY 四个相位都投影到本阶段）。
+     *
+     * <p><b>为什么它是一个阶段而不是「失败的子状态」</b>：回滚会跨多个 tick、要读回滚账本、还可能再失败——
+     * 它是一个真正的推进阶段，必须能被取消/观测；把它塞进终态会让「作业还在动」这件事在状态上消失。</p>
+     *
+     * <p>本阶段<b>不可暂停</b>（回滚要么一次做完、要么如实报告不完整），也<b>不回到成功终态</b>——回滚链的出口
+     * 只有失败或取消。</p>
+     */
+    ROLLING_BACK,
+
     /** 成功终态。 */
     DONE,
 
@@ -60,13 +72,19 @@ public enum BlueprintJobStage {
     private static final Set<BlueprintJobStage> FROM_SCANNING =
         Collections.unmodifiableSet(EnumSet.of(ENCODING, TRANSFERRING, FINALIZING, PAUSED, CANCELLED, FAILED));
     private static final Set<BlueprintJobStage> FROM_ENCODING =
-        Collections.unmodifiableSet(EnumSet.of(TRANSFERRING, FINALIZING, PAUSED, CANCELLED, FAILED));
+        Collections.unmodifiableSet(EnumSet.of(TRANSFERRING, FINALIZING, ROLLING_BACK, PAUSED, CANCELLED, FAILED));
     private static final Set<BlueprintJobStage> FROM_TRANSFERRING =
-        Collections.unmodifiableSet(EnumSet.of(FINALIZING, PAUSED, CANCELLED, FAILED));
+        Collections.unmodifiableSet(EnumSet.of(FINALIZING, ROLLING_BACK, PAUSED, CANCELLED, FAILED));
     private static final Set<BlueprintJobStage> FROM_FINALIZING =
-        Collections.unmodifiableSet(EnumSet.of(DONE, PAUSED, CANCELLED, FAILED));
+        Collections.unmodifiableSet(EnumSet.of(DONE, ROLLING_BACK, PAUSED, CANCELLED, FAILED));
     private static final Set<BlueprintJobStage> FROM_PAUSED =
-        Collections.unmodifiableSet(EnumSet.of(SCANNING, ENCODING, TRANSFERRING, FINALIZING, CANCELLED, FAILED));
+        Collections.unmodifiableSet(EnumSet.of(
+            SCANNING, ENCODING, TRANSFERRING, FINALIZING, ROLLING_BACK, CANCELLED, FAILED));
+    // 回滚只能来自「已经写过世界」的阶段：SCANNING 阶段失败时还没有任何东西需要还原，直接落终态
+    // （放置侧的判据是 writesStarted，不是阶段名）。出口只有两个：回滚链结束一律是失败码；
+    // 而「取消在回滚开始前就被受理」这种既有情形仍要以取消收口，否则回执会从取消变成异常。
+    private static final Set<BlueprintJobStage> FROM_ROLLING_BACK =
+        Collections.unmodifiableSet(EnumSet.of(CANCELLED, FAILED));
     private static final Set<BlueprintJobStage> NO_TRANSITIONS =
         Collections.unmodifiableSet(EnumSet.noneOf(BlueprintJobStage.class));
 
@@ -81,7 +99,7 @@ public enum BlueprintJobStage {
      * <p>推进态都可以取消 / 失败；终态集合为空。<b>暂停不是每个阶段都允许</b>：{@link #CREATED} 明确不允许
      * （还没开始，暂停没有意义，调用 {@code JobLifecycle.pause()} 会抛错）；{@link #SCANNING} / {@link #ENCODING} /
      * {@link #TRANSFERRING} / {@link #FINALIZING} 都可暂停，暂停后由 {@code JobLifecycle.resume()} 还原到暂停前
-     * 的那个阶段。</p>
+     * 的那个阶段。<b>回滚阶段不可暂停</b>（回滚要么一次做完，要么如实报告不完整）。</p>
      *
      * @return 允许的目标集合（终态返回空集）
      */
@@ -97,6 +115,8 @@ public enum BlueprintJobStage {
                 return FROM_TRANSFERRING;
             case FINALIZING:
                 return FROM_FINALIZING;
+            case ROLLING_BACK:
+                return FROM_ROLLING_BACK;
             case PAUSED:
                 return FROM_PAUSED;
             default:

@@ -9,6 +9,7 @@ import club.heiqi.qz_architect.QzArchitect;
 import club.heiqi.qz_architect.blueprint.io.BlueprintFormatException;
 import club.heiqi.qz_architect.blueprint.io.BlueprintTooLargeException;
 import club.heiqi.qz_architect.blueprint.io.MalformedBlueprintException;
+import club.heiqi.qz_architect.blueprint.job.BlueprintJobStage;
 import club.heiqi.qz_architect.blueprint.model.Blueprint;
 import club.heiqi.qz_architect.blueprint.model.TileEntityData;
 import club.heiqi.qz_architect.blueprint.placement.PlacementBlueprints;
@@ -453,6 +454,39 @@ public final class ServerBlueprintPlacementManager {
             /** @return 发给客户端的稳定阶段码；与 {@code PlacementStatusKeys.stageKey} 一一对应 */
             int wireCode() {
                 return wireCode;
+            }
+
+            /**
+             * 本相位投影到统一生命周期的哪个阶段。
+             *
+             * <p><b>相位 ≠ 阶段</b>：相位是给客户端看的细粒度读数（跨端契约，见 {@link #wireCode()}），统一
+             * 阶段是流水线迁移的唯一控制面。放置的 11 个相位按语义收拢——预检/快照是「读世界」、写入是
+             * 「产出数据」、终局化/校验/通知都是「收口」、四个 {@code ROLLBACK_*} 都是回滚。</p>
+             *
+             * <p><b>为什么映射写在相位上而不是散在流水线里</b>：接线的正确性就是这张表；做成纯函数后，
+             * 「相位序列能不能走通统一矩阵」可以在纯 JVM 用例里穷举验证，不必等放置侧的世界夹具就位。</p>
+             */
+            BlueprintJobStage unified() {
+                switch (this) {
+                    case PREFLIGHT:
+                    case SNAPSHOT:
+                        return BlueprintJobStage.SCANNING;
+                    case APPLY:
+                        return BlueprintJobStage.ENCODING;
+                    case FINALIZE:
+                    case VERIFY:
+                    case NOTIFY:
+                        return BlueprintJobStage.FINALIZING;
+                    case ROLLBACK:
+                    case ROLLBACK_FINALIZE:
+                    case ROLLBACK_VERIFY:
+                    case ROLLBACK_NOTIFY:
+                        return BlueprintJobStage.ROLLING_BACK;
+                    case DONE:
+                        return BlueprintJobStage.DONE;
+                    default:
+                        throw new IllegalStateException("Unmapped placement phase: " + this);
+                }
             }
         }
 
