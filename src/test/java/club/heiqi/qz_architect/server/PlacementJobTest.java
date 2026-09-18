@@ -25,10 +25,13 @@ import club.heiqi.qz_architect.blueprint.model.ContentId;
 import club.heiqi.qz_architect.blueprint.model.CubicCell;
 import club.heiqi.qz_architect.blueprint.model.PaletteIdVolume;
 import club.heiqi.qz_architect.blueprint.placement.PlacementBounds;
+import club.heiqi.qz_architect.blueprint.placement.PlacementCursorSource;
 import club.heiqi.qz_architect.blueprint.placement.PlacementMode;
+import club.heiqi.qz_architect.blueprint.placement.PlacementSlot;
 import club.heiqi.qz_architect.blueprint.placement.PlacementScope;
 import club.heiqi.qz_architect.blueprint.placement.ScopedPlacementCursor;
 import club.heiqi.qz_architect.blueprint.transform.OrthogonalTransform;
+import club.heiqi.qz_architect.blueprint.transform.TransformedDimensions;
 import club.heiqi.qz_architect.integration.minecraft.LegacyBlockStateAdapter;
 import club.heiqi.qz_architect.integration.minecraft.LegacyBlockStateAdapter.ResolvedState;
 import club.heiqi.qz_architect.integration.minecraft.MinecraftTileEntityDataAdapter;
@@ -158,6 +161,115 @@ public class PlacementJobTest {
         job.closeLedger();
     }
 
+    /**
+     * <b>游标契约上提后，放置流水线第一次越过预检</b>——假游标下作业真的推进到 SNAPSHOT 相位。
+     *
+     * <p>为什么值得单独钉住：独立审查实测，从 SNAPSHOT 起的全部相位此前在仓内<b>从未被执行过一次</b>
+     * （把 snapshot / apply / verify / notifyChanges / rollback 任一相位改成「进入即抛」，全仓用例照样全绿）。
+     * 这条用例把「预检之后确实会被执行」变成可观测事实，也是本批契约上提的直接证据。</p>
+     *
+     * <p><b>为什么止步于 SNAPSHOT（环境限制，实测）</b>：快照第一件事是记账（{@code originals.capture}），
+     * 而 {@code RollbackLedger.Record.capture} 直接查 {@code Block.blockRegistry.getNameForObject}——纯 JVM 里
+     * 方块注册表为空、注册又要经 FML {@code GameData}，于是<b>如实</b>抛
+     * {@code IllegalStateException: Block has no registry name at 0, 64, 0}，被作业收成 {@code PLACEMENT_FAILED}
+     * 且失败定位在 SNAPSHOT。因此「写入 → 校验 → 成功」与整条回滚链仍只能由实机覆盖；下一个结构性缺口是
+     * <b>「账本的方块身份查询也需要一个端口」</b>（已登记，账本端口落地后本用例应改写成成功路径用例）。</p>
+     */
+    @Test
+    public void fakeCursorAdvancesTheJobBeyondPreflight() throws Exception {
+        File dir = Files.createTempDirectory("placement-job-test").toFile();
+        ShellServer server = server("tester");
+        ShellWorld world = world(0, dir);
+        ShellPlayer player = player(server, world, "tester", 0);
+        ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
+        installDummyChannel();
+
+        PlacementJob job = job(player, world, forcedRequest(), new FakeCursor(2, 2, 2),
+            state -> new ResolvedState(SHELL_BLOCK, 0));
+
+        job.step();
+        assertEquals("假游标必须让作业越过预检", "SNAPSHOT", String.valueOf(readField(job, "stage")));
+
+        drive(job, 8);
+        assertEquals(true, isDone(job));
+        assertEquals("账本记账需要方块注册名，纯 JVM 里如实失败", "PLACEMENT_FAILED",
+            String.valueOf(readField(job, "failureStatus")));
+        assertEquals("失败必须定位在快照相位", "SNAPSHOT", String.valueOf(readField(job, "failureStage")));
+        assertEquals("记账先于写入，所以还没有任何改动", 0L, readField(job, "changedBlocks"));
+        job.closeLedger();
+    }
+
+    /** 推着作业跑到终态（上限只用于防止活锁把测试挂死）。 */
+    private static void drive(PlacementJob job, int maxTicks) throws Exception {
+        for (int tick = 0; tick < maxTicks && !isDone(job); tick++) {
+            job.step();
+        }
+    }
+
+    /** 回滚账本条目数：证明 snapshot 真的记了账（审查的 M02 变异就活在这里）。 */
+    private static long ledgerSize(PlacementJob job) throws Exception {
+        Object ledger = readField(job, "originals");
+        return ((Number) ledger.getClass().getMethod("size").invoke(ledger)).longValue();
+    }
+
+    /** 不碰方块注册表的假游标：所有格都是「可放置的空状态」。 */
+    private static final class FakeCursor implements PlacementCursorSource {
+
+        private final long sizeX;
+        private final long sizeY;
+        private final long sizeZ;
+
+        private FakeCursor(long sizeX, long sizeY, long sizeZ) {
+            this.sizeX = sizeX;
+            this.sizeY = sizeY;
+            this.sizeZ = sizeZ;
+        }
+
+        @Override
+        public TransformedDimensions getDimensions() {
+            return new TransformedDimensions(sizeX, sizeY, sizeZ);
+        }
+
+        @Override
+        public long getVolume() {
+            return sizeX * sizeY * sizeZ;
+        }
+
+        @Override
+        public long localX(long index) {
+            return index % sizeX;
+        }
+
+        @Override
+        public long localZ(long index) {
+            return (index / sizeX) % sizeZ;
+        }
+
+        @Override
+        public long localY(long index) {
+            return index / (sizeX * sizeZ);
+        }
+
+        @Override
+        public PlacementSlot get(long index) {
+            return PlacementSlot.supported(BlueprintState.empty(), null);
+        }
+    }
+
+    /** 强制模式请求：空状态也会被真的写下去。 */
+    private static Request forcedRequest() {
+        return new Request(12L, 0, 0, 64, 0, true, PlacementMode.STRICT,
+            OrthogonalTransform.identity(), null, allAirBlueprintQuietly(16));
+    }
+
+    private static byte[] allAirBlueprintQuietly(int size) {
+        try {
+            return allAirBlueprint(size);
+        } catch (Exception failure) {
+            throw new AssertionError(failure);
+        }
+    }
+
     // ------------------------------------------------------------------ 装配
 
     private static PlacementJob job(
@@ -165,6 +277,28 @@ public class PlacementJobTest {
         ShellWorld world,
         Request request,
         PlacementStateResolver resolver) throws Exception {
+        return job(player, world, request, null, resolver);
+    }
+
+    private static PlacementJob job(
+        ShellPlayer player,
+        ShellWorld world,
+        Request request,
+        PlacementCursorSource fakeCursor,
+        PlacementStateResolver resolver) throws Exception {
+        if (fakeCursor != null) {
+            PlacementScope fakeScope = PlacementScope.full(
+                fakeCursor.getDimensions().getSizeX(),
+                fakeCursor.getDimensions().getSizeY(),
+                fakeCursor.getDimensions().getSizeZ());
+            ScopedPlacementCursor cursor = new ScopedPlacementCursor(fakeCursor, fakeScope);
+            PlacementBounds bounds = PlacementBounds.at(
+                0, 64, 0, cursor.getDimensions().getSizeX(), cursor.getDimensions().getSizeY(),
+                cursor.getDimensions().getSizeZ());
+            return new PlacementJob(player, request, world, cursor, bounds, resolver,
+                new MinecraftTileEntityDataAdapter(), PlacementModeAdapterFactory.forPlayer(player),
+                new PlacementItemCostResolver());
+        }
         Blueprint blueprint = club.heiqi.qz_architect.blueprint.placement.PlacementBlueprints
             .decode(request.getQzbp(), club.heiqi.qz_architect.integration.ServerPlacementConfig.decodePolicy());
         TransformedPlacementCursor transformed = new TransformedPlacementCursor(
@@ -258,6 +392,8 @@ public class PlacementJobTest {
         private ISaveHandler saveHandler;
         /** 未记录过的位置是否算空气：全空世界为 true；CONFLICT 用例置 false。 */
         private boolean air;
+        /** 写入是否被世界忽略（false ＝ 正常记录）：用于制造写入后失败、驱动回滚链。 */
+        private boolean ignoreWrites;
         /** 内存方块表：写入记录下来，读回同一份，好让「校验」相位真的能通过。 */
         private java.util.Map<String, Block> blocks;
         private java.util.Map<String, Integer> metadata;
@@ -325,6 +461,10 @@ public class PlacementJobTest {
         }
 
         private void write(int x, int y, int z, Block block, int meta) {
+            if (ignoreWrites) {
+                // 制造「写下去了但世界没变」：apply 会因此以 PLACEMENT_FAILED 收口并进入回滚链
+                return;
+            }
             if (block == null) {
                 blocks.remove(at(x, y, z));
                 metadata.remove(at(x, y, z));
