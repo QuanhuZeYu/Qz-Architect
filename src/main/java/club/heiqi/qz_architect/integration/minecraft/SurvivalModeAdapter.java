@@ -4,9 +4,12 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 
+import club.heiqi.qz_architect.QzArchitect;
 import club.heiqi.qz_architect.blueprint.model.TileEntityData;
 import club.heiqi.qz_architect.blueprint.projection.MaterialBuffer;
 import club.heiqi.qz_architect.blueprint.projection.MaterialKey;
+import club.heiqi.qz_architect.integration.minecraft.PlacementModeAdapter.Escrow;
+import club.heiqi.qz_architect.integration.minecraft.PlacementModeAdapter.InventoryVerdict;
 import net.minecraft.block.Block;
 import net.minecraft.entity.player.EntityPlayerMP;
 import net.minecraft.item.ItemStack;
@@ -30,6 +33,15 @@ public final class SurvivalModeAdapter implements PlacementModeAdapter {
         void setSlot(int index, ItemStack stack);
     }
 
+    /** 没有可撤销内容的托管（短缺时一件都没搬）。 */
+    private static final Runnable NOTHING_ESCROWED = new Runnable() {
+
+        @Override
+        public void run() {
+            // 短缺路径不产生任何改动，撤销是空操作
+        }
+    };
+
     public static final SurvivalModeAdapter INSTANCE = new SurvivalModeAdapter();
 
     private SurvivalModeAdapter() {}
@@ -40,13 +52,13 @@ public final class SurvivalModeAdapter implements PlacementModeAdapter {
     }
 
     @Override
-    public InventoryVerdict escrowMaterials(
+    public Escrow escrowMaterials(
         EntityPlayerMP player, MaterialRequirements required, MaterialBuffer buffer) {
-        InventoryVerdict verdict = escrow(wrap(player.inventory.mainInventory), required, buffer);
-        if (verdict.isSufficient()) {
+        Escrow outcome = escrow(wrap(player.inventory.mainInventory), required, buffer);
+        if (outcome.getVerdict().isSufficient()) {
             player.inventory.markDirty();
         }
-        return verdict;
+        return outcome;
     }
 
     @Override
@@ -75,9 +87,9 @@ public final class SurvivalModeAdapter implements PlacementModeAdapter {
      * @param inventory 物品栏接缝
      * @param required  聚合后的需求
      * @param buffer    投影虚拟容器
-     * @return 充足，或短缺描述
+     * @return 托管凭据；撤销会把物品栏与容器一起还原到调用前
      */
-    static InventoryVerdict escrow(
+    static Escrow escrow(
         ConsumableInventory inventory, MaterialRequirements required, MaterialBuffer buffer) {
         List<Pending> pendings = new ArrayList<Pending>();
         List<String> shortages = new ArrayList<String>();
@@ -96,11 +108,11 @@ public final class SurvivalModeAdapter implements PlacementModeAdapter {
             pendings.add(new Pending(entry.getRequirement(), key, (int) missing));
         }
         if (!shortages.isEmpty()) {
-            return InventoryVerdict.shortage(join(shortages));
+            return new Escrow(InventoryVerdict.shortage(join(shortages)), NOTHING_ESCROWED);
         }
 
-        List<Decrement> decrements = new ArrayList<Decrement>();
-        List<Deposit> deposits = new ArrayList<Deposit>();
+        final List<Decrement> decrements = new ArrayList<Decrement>();
+        final List<Deposit> deposits = new ArrayList<Deposit>();
         try {
             for (Pending pending : pendings) {
                 int remaining = pending.count;
@@ -120,18 +132,40 @@ public final class SurvivalModeAdapter implements PlacementModeAdapter {
                 deposits.add(new Deposit(pending.key, pending.count));
             }
         } catch (RuntimeException | LinkageError failure) {
-            for (int index = decrements.size() - 1; index >= 0; index--) {
-                Decrement decrement = decrements.get(index);
-                inventory.setSlot(decrement.slot, decrement.original);
-            }
-            for (int index = deposits.size() - 1; index >= 0; index--) {
-                Deposit deposit = deposits.get(index);
-                // 撤回自己刚记的条目：这里的失败必须发生在同一个栈帧内可逆
-                buffer.withdraw(deposit.key, deposit.amount);
-            }
+            rollback(inventory, buffer, decrements, deposits);
             throw failure;
         }
-        return InventoryVerdict.sufficient();
+        return new Escrow(InventoryVerdict.sufficient(), new Runnable() {
+
+            @Override
+            public void run() {
+                rollback(inventory, buffer, decrements, deposits);
+            }
+        });
+    }
+
+    /**
+     * 撤销一次搬运：已扣槽位按快照还原、已记条目从容器撤回。
+     *
+     * <p>两件事必须一起做——只还原背包会留下"玩家拿回了材料、容器里还记着一份"的账；
+     * 只撤容器则材料凭空消失。撤回失败说明记账被并发改过（不该发生），如实记 ERROR。</p>
+     */
+    private static void rollback(
+        ConsumableInventory inventory,
+        MaterialBuffer buffer,
+        List<Decrement> decrements,
+        List<Deposit> deposits) {
+        for (int index = decrements.size() - 1; index >= 0; index--) {
+            Decrement decrement = decrements.get(index);
+            inventory.setSlot(decrement.slot, decrement.original);
+        }
+        for (int index = deposits.size() - 1; index >= 0; index--) {
+            Deposit deposit = deposits.get(index);
+            if (!buffer.withdraw(deposit.key, deposit.amount)) {
+                QzArchitect.LOG.error("Could not roll back the escrowed material " + deposit.key
+                    + " (" + deposit.amount + "); the projection container is ahead of the player inventory");
+            }
+        }
     }
 
     static ConsumableInventory wrap(final ItemStack[] mainInventory) {

@@ -9,7 +9,7 @@ import org.junit.Test;
 
 import club.heiqi.qz_architect.blueprint.projection.MaterialBuffer;
 import club.heiqi.qz_architect.blueprint.projection.MaterialKey;
-import club.heiqi.qz_architect.integration.minecraft.PlacementModeAdapter.InventoryVerdict;
+import club.heiqi.qz_architect.integration.minecraft.PlacementModeAdapter.Escrow;
 import net.minecraft.item.Item;
 import net.minecraft.item.ItemStack;
 import net.minecraft.nbt.NBTTagCompound;
@@ -39,10 +39,10 @@ public class PlacementInventoryLogicTest {
         MaterialKey stone = key(PLAIN_ITEM, 0, null);
         buffer.deposit(stone, 1L);
 
-        InventoryVerdict verdict = SurvivalModeAdapter.escrow(
+        Escrow outcome = SurvivalModeAdapter.escrow(
             SurvivalModeAdapter.wrap(stacks), requirements(PLAIN_ITEM, 0, null, 3), buffer);
 
-        assertTrue(verdict.isSufficient());
+        assertTrue(outcome.getVerdict().isSufficient());
         assertEquals("容器必须补到需求为止", 3L, buffer.amountOf(stone));
         assertEquals("只从背包搬走差额", 3, stacks[0].stackSize);
     }
@@ -57,7 +57,8 @@ public class PlacementInventoryLogicTest {
         buffer.deposit(stone, 4L);
 
         assertTrue(SurvivalModeAdapter.escrow(
-            SurvivalModeAdapter.wrap(stacks), requirements(PLAIN_ITEM, 0, null, 3), buffer).isSufficient());
+            SurvivalModeAdapter.wrap(stacks), requirements(PLAIN_ITEM, 0, null, 3), buffer)
+            .getVerdict().isSufficient());
         assertEquals("存量已够：一件都不搬", 2, stacks[0].stackSize);
         assertEquals(4L, buffer.amountOf(stone));
     }
@@ -72,13 +73,36 @@ public class PlacementInventoryLogicTest {
         stacks[0] = new ItemStack(PLAIN_ITEM, 2, 0);
         MaterialBuffer buffer = new MaterialBuffer();
 
-        InventoryVerdict verdict = SurvivalModeAdapter.escrow(
+        Escrow outcome = SurvivalModeAdapter.escrow(
             SurvivalModeAdapter.wrap(stacks), requirements(PLAIN_ITEM, 0, null, 3), buffer);
 
-        assertFalse(verdict.isSufficient());
-        assertTrue("短缺描述必须带缺多少", verdict.getDescription().contains("1"));
+        assertFalse(outcome.getVerdict().isSufficient());
+        assertTrue("短缺描述必须带缺多少", outcome.getVerdict().getDescription().contains("1"));
         assertEquals("短缺时一件都不能扣", 2, stacks[0].stackSize);
         assertTrue("短缺时容器必须保持原样", buffer.isEmpty());
+    }
+
+    /**
+     * <b>撤销把两侧一起还原</b>：托管的最后一步（容器状态落盘）在调用方那一侧，它失败时材料
+     * 必须能原样退回——只撤容器会让玩家凭空拿到材料，只还原背包会让容器里留着一份无人认领的账。
+     */
+    @Test
+    public void escrowUndoRestoresBothSides() {
+        ItemStack[] stacks = new ItemStack[36];
+        stacks[0] = new ItemStack(PLAIN_ITEM, 5, 0);
+        MaterialKey stone = key(PLAIN_ITEM, 0, null);
+        MaterialBuffer buffer = new MaterialBuffer();
+        buffer.deposit(stone, 1L);
+
+        Escrow outcome = SurvivalModeAdapter.escrow(
+            SurvivalModeAdapter.wrap(stacks), requirements(PLAIN_ITEM, 0, null, 3), buffer);
+        assertEquals("前置：差额已搬", 3L, buffer.amountOf(stone));
+        assertEquals("前置：背包已扣", 3, stacks[0].stackSize);
+
+        outcome.undo();
+
+        assertEquals("撤销后容器必须回到调用前", 1L, buffer.amountOf(stone));
+        assertEquals("撤销后背包必须回到调用前", 5, stacks[0].stackSize);
     }
 
     /** 带 NBT 的需求只认带对应 {@code BlockEntityTag} 的堆。 */
@@ -91,12 +115,12 @@ public class PlacementInventoryLogicTest {
         MaterialBuffer buffer = new MaterialBuffer();
 
         assertFalse(SurvivalModeAdapter.escrow(SurvivalModeAdapter.wrap(stacks),
-            requirements(TAGGED_ITEM, 0, requiredNbt, 1), buffer).isSufficient());
+            requirements(TAGGED_ITEM, 0, requiredNbt, 1), buffer).getVerdict().isSufficient());
         assertTrue(buffer.isEmpty());
 
         stacks[0].setTagInfo(RequiredItemStack.BLOCK_ENTITY_TAG, requiredNbt.copy());
         assertTrue(SurvivalModeAdapter.escrow(SurvivalModeAdapter.wrap(stacks),
-            requirements(TAGGED_ITEM, 0, requiredNbt, 1), buffer).isSufficient());
+            requirements(TAGGED_ITEM, 0, requiredNbt, 1), buffer).getVerdict().isSufficient());
         assertEquals(1L, buffer.amountOf(key(TAGGED_ITEM, 0, requiredNbt)));
     }
 
@@ -116,7 +140,7 @@ public class PlacementInventoryLogicTest {
         MaterialBuffer buffer = new MaterialBuffer();
 
         assertTrue(SurvivalModeAdapter.escrow(SurvivalModeAdapter.wrap(stacks),
-            requirements(TAGGED_ITEM, 0, null, 1), buffer).isSufficient());
+            requirements(TAGGED_ITEM, 0, null, 1), buffer).getVerdict().isSufficient());
         assertEquals("身份必须取需求那一侧（无 NBT）",
             1L, buffer.amountOf(key(TAGGED_ITEM, 0, null)));
         assertEquals(0L, buffer.amountOf(key(TAGGED_ITEM, 0, stackNbt)));

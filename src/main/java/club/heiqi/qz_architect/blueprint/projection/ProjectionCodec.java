@@ -43,7 +43,7 @@ public final class ProjectionCodec {
     private static final Charset UTF_8 = Charset.forName("UTF-8");
     /** 单段文本（注册名 / UUID / 显示名 / NBT 指纹）的 UTF-8 字节上限。 */
     private static final int MAX_TEXT_BYTES = 4096;
-    /** 容器条目数上限（防损坏文件把内存撑爆）。 */
+    /** 材料表（容器 / 清单）的条目数上限（防损坏文件把内存撑爆）。 */
     private static final int MAX_BUFFER_ENTRIES = 8192;
 
     private ProjectionCodec() {}
@@ -288,12 +288,15 @@ public final class ProjectionCodec {
         output.write(raw);
     }
 
-    /** 读一条物品身份。 */
+    /** 读一条物品身份。指纹标志位与 layer / force 同口径：取值非法即按数据损坏拒绝。 */
     private static MaterialKey readKey(DataInputStream input) throws IOException {
         String name = readText(input);
         int damage = input.readInt();
-        boolean hasFingerprint = input.readUnsignedByte() == 1;
-        String fingerprint = hasFingerprint ? readShortText(input) : null;
+        int flag = input.readUnsignedByte();
+        if (flag != 0 && flag != 1) {
+            throw new IOException("Projection material NBT flag must be 0 or 1");
+        }
+        String fingerprint = flag == 1 ? readShortText(input) : null;
         return new MaterialKey(name, damage, fingerprint);
     }
 

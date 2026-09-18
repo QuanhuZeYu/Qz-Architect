@@ -43,7 +43,6 @@ public class ProjectionModelTest {
 
         assertEquals(7L, buffer.amountOf(new MaterialKey("minecraft:stone", 0, null)));
         assertEquals(1L, buffer.amountOf(new MaterialKey("minecraft:stone", 3, null)));
-        assertEquals(8L, buffer.totalAmount());
         assertEquals(2, buffer.size());
     }
 
@@ -114,7 +113,7 @@ public class ProjectionModelTest {
 
         assertEquals(10L, manifest.needOf(stone));
         assertEquals(1, manifest.size());
-        assertEquals(10L, manifest.totalNeed());
+        assertFalse("只有清单为空才轮到短路分支", manifest.isEmpty());
         assertEquals(0L, manifest.needOf(new MaterialKey("minecraft:dirt", 0, null)));
     }
 
@@ -250,6 +249,41 @@ public class ProjectionModelTest {
         assertThrows(IOException.class, () -> ProjectionCodec.decode(wrongVersion));
 
         assertThrows(IOException.class, () -> ProjectionCodec.decode(new byte[] { 1, 2, 3 }));
+    }
+
+    /**
+     * 材料身份的指纹标志位取值非法时按<b>数据损坏</b>拒绝，与 layer / force 标志同口径。
+     *
+     * <p>不校验的后果不是"读不出来"，而是<b>静默降级</b>：非法位被当成"无 NBT"，投影以少了 NBT 的
+     * 身份加载——文件既不抛异常也不被隔离，资产降级没有任何痕迹。</p>
+     */
+    @Test
+    public void codecRejectsAnInvalidMaterialFingerprintFlag() throws Exception {
+        Projection projection = sample();
+        projection.getBuffer().deposit(new MaterialKey("minecraft:stone", 0, null), 1L);
+        byte[] encoded = ProjectionCodec.encode(projection);
+
+        int flagAt = fingerprintFlagOffset(encoded);
+        assertEquals("前置：该偏移处应当是合法的 0", 0, encoded[flagAt]);
+        encoded[flagAt] = 7;
+
+        assertThrows(IOException.class, () -> ProjectionCodec.decode(encoded));
+    }
+
+    /** 按存档布局定位「第一条容器条目的指纹标志位」（布局即契约，见 {@link #versionZeroFile()}）。 */
+    private static int fingerprintFlagOffset(byte[] encoded) {
+        int at = 4 + 1 + 8;
+        at += 2 + "00000000-0000-0000-0000-0000000000aa".length();
+        at += 2 + "Tester".length();
+        at += 4 * 4;
+        at += 9;
+        at += 1 + 1 + 4 + 4;
+        at += 1 + 1 + 1;
+        at += 8 * 4;
+        at += 4;
+        int nameLength = ((encoded[at] & 0xFF) << 8) | (encoded[at + 1] & 0xFF);
+        at += 2 + nameLength + 4;
+        return at;
     }
 
     /** 状态码是持久化契约：显式映射、可逆，且不由枚举声明顺序决定。 */

@@ -2,6 +2,7 @@ package club.heiqi.qz_architect.integration.minecraft;
 
 import club.heiqi.qz_architect.blueprint.model.TileEntityData;
 import club.heiqi.qz_architect.blueprint.projection.MaterialBuffer;
+import club.heiqi.qz_architect.integration.minecraft.PlacementModeAdapter.Escrow;
 import net.minecraft.block.Block;
 import net.minecraft.entity.player.EntityPlayerMP;
 import net.minecraft.world.WorldServer;
@@ -28,7 +29,7 @@ public final class AdventureModeAdapter implements PlacementModeAdapter {
     }
 
     @Override
-    public InventoryVerdict escrowMaterials(
+    public Escrow escrowMaterials(
         EntityPlayerMP player, MaterialRequirements required, MaterialBuffer buffer) {
         return inventoryDelegate.escrowMaterials(player, required, buffer);
     }

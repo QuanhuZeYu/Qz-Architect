@@ -1,8 +1,13 @@
 package club.heiqi.qz_architect.integration.minecraft;
 
+import java.util.ArrayList;
+import java.util.List;
+
 import club.heiqi.qz_architect.blueprint.model.TileEntityData;
 import club.heiqi.qz_architect.blueprint.projection.MaterialBuffer;
 import club.heiqi.qz_architect.blueprint.projection.MaterialKey;
+import club.heiqi.qz_architect.integration.minecraft.PlacementModeAdapter.Escrow;
+import club.heiqi.qz_architect.integration.minecraft.PlacementModeAdapter.InventoryVerdict;
 import net.minecraft.block.Block;
 import net.minecraft.entity.player.EntityPlayerMP;
 import net.minecraft.world.WorldServer;
@@ -27,16 +32,29 @@ public final class CreativeModeAdapter implements PlacementModeAdapter {
     }
 
     @Override
-    public InventoryVerdict escrowMaterials(
+    public Escrow escrowMaterials(
         EntityPlayerMP player, MaterialRequirements required, MaterialBuffer buffer) {
+        final List<MaterialKey> filled = new ArrayList<MaterialKey>();
+        final List<Long> amounts = new ArrayList<Long>();
         for (MaterialRequirements.Entry entry : required.entries()) {
             MaterialKey key = MaterialIdentities.keyOf(entry.getRequirement());
             long missing = (long) entry.getCount() - buffer.amountOf(key);
             if (missing > 0L) {
                 buffer.deposit(key, missing);
+                filled.add(key);
+                amounts.add(Long.valueOf(missing));
             }
         }
-        return InventoryVerdict.sufficient();
+        return new Escrow(InventoryVerdict.sufficient(), new Runnable() {
+
+            @Override
+            public void run() {
+                // 撤销凭空补齐的部分（玩家物品栏本来就没动过）
+                for (int index = filled.size() - 1; index >= 0; index--) {
+                    buffer.withdraw(filled.get(index), amounts.get(index).longValue());
+                }
+            }
+        });
     }
 
     @Override

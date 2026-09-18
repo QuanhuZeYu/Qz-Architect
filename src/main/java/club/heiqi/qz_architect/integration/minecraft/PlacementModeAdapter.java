@@ -33,15 +33,16 @@ public interface PlacementModeAdapter {
     /**
      * 把差额材料托管进投影容器。
      *
-     * <p>实现必须<b>原子</b>：不足时物品栏与容器都保持调用前状态；中途失败必须还原已扣槽位与已记条目
-     * （调用方不为此回滚）。</p>
+     * <p>实现必须<b>原子</b>：不足时物品栏与容器都保持调用前状态；中途失败也由实现自己还原
+     * （调用方不为此回滚）。返回的 {@link Escrow} 带上撤销入口，供调用方在<b>后续步骤失败</b>时
+     * 使用——托管的落盘发生在调用方一侧，那一步失败必须能把材料原样退回给玩家。</p>
      *
      * @param player   发起填充的玩家
      * @param required 需求（按身份聚合）
      * @param buffer   投影虚拟容器（就地写入差额）
-     * @return 充足，或一段人类可读的短缺描述
+     * @return 托管凭据（结论 + 撤销入口）
      */
-    InventoryVerdict escrowMaterials(EntityPlayerMP player, MaterialRequirements required, MaterialBuffer buffer);
+    Escrow escrowMaterials(EntityPlayerMP player, MaterialRequirements required, MaterialBuffer buffer);
 
     /**
      * FINALIZE 逐位置调用：该模式是否把 {@code tileEntityData} 的蓝图 TileEntity NBT
@@ -88,6 +89,37 @@ public interface PlacementModeAdapter {
         /** 短缺描述；充足时为 null。 */
         public String getDescription() {
             return description;
+        }
+    }
+
+    /**
+     * 一次托管的凭据：结论 + 撤销入口。
+     *
+     * <p><b>为什么需要撤销</b>：托管把材料从物品栏移进了容器，而"这次填充能否成立"的最后一步
+     * （容器状态落盘）在调用方那一侧。没有撤销入口时，落盘失败只能让材料留在内存容器里——
+     * 崩服后重启按磁盘重建，材料既不在背包也不在容器里，玩家凭空损失。</p>
+     */
+    final class Escrow {
+
+        private final InventoryVerdict verdict;
+        private final Runnable undo;
+
+        /**
+         * @param verdict 托管结论
+         * @param undo    撤销入口（把物品栏与容器一起还原到调用前）
+         */
+        public Escrow(InventoryVerdict verdict, Runnable undo) {
+            this.verdict = Objects.requireNonNull(verdict, "verdict");
+            this.undo = Objects.requireNonNull(undo, "undo");
+        }
+
+        public InventoryVerdict getVerdict() {
+            return verdict;
+        }
+
+        /** 撤销这次托管；<b>不可重复调用</b>（第二次是空操作还是还原旧快照由实现决定，调用方只调一次）。 */
+        public void undo() {
+            undo.run();
         }
     }
 }

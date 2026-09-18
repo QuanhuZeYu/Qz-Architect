@@ -86,15 +86,6 @@ public final class MaterialBuffer {
         return amounts.size();
     }
 
-    /** @return 全部存量之和（可能溢出 long 的极端场景由填充方封顶规避） */
-    public long totalAmount() {
-        long total = 0L;
-        for (Long amount : amounts.values()) {
-            total += amount.longValue();
-        }
-        return total;
-    }
-
     /** @return 按首次存入顺序排列的不可变快照 */
     public List<Entry> entries() {
         List<Entry> snapshot = new ArrayList<Entry>(amounts.size());

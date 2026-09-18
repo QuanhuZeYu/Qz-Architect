@@ -12,7 +12,7 @@ import java.util.Objects;
  *
  * <p><b>为什么与容器分开</b>：容器回答"已经托管了多少"，清单回答"总共需要多少"。面板要同时给出两者，
  * 玩家才知道还差什么——只报容器存量（"石头 128"）时，玩家无法判断这是够还是不够。清单在填充算出需求
- * 时一次写定，视图同步与下一次填充的差额计算都读它。</p>
+ * 时一次写定，<b>服务视图同步</b>；填充的差额计算读的是容器（需求 − 容器已有），不读清单。</p>
  *
  * <p><b>为什么持久化</b>：清单是投影的<b>静态</b>属性（只取决于蓝图 + 变换 + 层规格 + 模式），与运行态无关。
  * 不落盘的话，玩家重登后视图里的需求量会全部回到 0，而容器存量还在——两边对不上比两个都空更容易误导
@@ -56,15 +56,6 @@ public final class MaterialManifest {
     /** @return 条目数（= 不同物品身份数） */
     public int size() {
         return needs.size();
-    }
-
-    /** @return 全部需求量之和 */
-    public long totalNeed() {
-        long total = 0L;
-        for (Long need : needs.values()) {
-            total += need.longValue();
-        }
-        return total;
     }
 
     /** @return 按首次登记顺序排列的不可变快照 */

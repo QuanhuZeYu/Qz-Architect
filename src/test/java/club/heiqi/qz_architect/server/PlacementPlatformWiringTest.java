@@ -81,17 +81,24 @@ public class PlacementPlatformWiringTest {
 
     private static final Unsafe U = unsafe();
 
-    /** 每个用例开始前记下静态通道的原值（哑通道注入后必须还原，第 48 路审查 O4）。 */
+    /**
+     * 每个用例开始前记下静态通道与存档目录的原值。
+     *
+     * <p><b>口径订正</b>：这里不再"注入哑通道"——纯 JVM 里拿不到 {@code NetChannel} 的实现
+     *（它是类不是接口，Proxy 代理不了），静默发送路径一律靠 {@code channel == null} 短路。
+     * 需要断言发送内容的链路走各自的端口（如终态回执的 {@code TerminalReceipt}）。</p>
+     */
     @Before
     public void captureChannel() throws Exception {
         channelBefore = channelField().get(null);
         worldDirectoryBefore = registryWorldDirectory();
     }
 
-    /** 每个用例结束都还原静态通道、投影表与在途执行器，避免状态串场。 */
+    /** 每个用例结束都还原静态通道、终态回执端口、投影表与在途执行器，避免状态串场。 */
     @After
     public void releaseActiveJob() throws Exception {
         channelField().set(null, channelBefore);
+        resetTerminalReceipt();
         manager().onServerStopping();
         projectionsOf(manager()).clear();
         jobsOf(manager()).clear();
@@ -493,32 +500,66 @@ public class PlacementPlatformWiringTest {
     }
 
     /**
-     * <b>材料还不出去了也不能阻止取消</b>：取消的成立只取决于磁盘上的删档，退还材料是尽力而为。
+     * <b>终态回执必须真的发出去</b>：受理帧只说"已请求"，玩家要知道这次填充最终怎么了
+     *（建成 / 材料不足 / 没有可放置内容 / 回滚失败），只能靠这一帧。
      *
-     * <p>纯 JVM 里物品注册表查不到物品（{@code MaterialIdentities} 的还原入口返回 null），
-     * 走的正是"还原失败"这条真实分支：投影必须照常消失、回执照常成功。</p>
+     * <p>纯 JVM 里没有网络通道，生产出口会抛异常并被吞掉。变异实测：把发送那一行删掉，
+     * 全仓用例全绿——出口做成端口后这条链路才可断言。</p>
      */
     @Test
-    public void cancelSucceedsEvenWhenTheContainerCannotBeReturned() throws Exception {
+    public void terminalReceiptCarriesTheFillOutcome() throws Exception {
         File dir = temporaryDirectory();
         ShellWorld world = world(0, dir);
         ShellPlayer player = player(server("tester"), world, "tester", 0);
         ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
         useWorldDirectory(dir);
+        TerminalRecorder terminal = new TerminalRecorder();
+        setTerminalReceipt(terminal);
 
         ReceiptRecorder created = new ReceiptRecorder();
         manager().create(player, createRequest(0, false), created);
         long id = created.receipt.getProjectionId();
-        Projection stored = projectionsOf(manager()).get(Long.valueOf(id));
-        assertNotNull("前置：投影必须在表里", stored);
-        stored.getBuffer().deposit(new MaterialKey("test:unresolvable", 0, null), 3L);
 
-        ReceiptRecorder cancelled = new ReceiptRecorder();
-        manager().operate(player, OperationRequest.of(id, Operation.CANCEL), cancelled);
+        ReceiptRecorder accepted = new ReceiptRecorder();
+        manager().operate(player, OperationRequest.fill(id, 9L), accepted);
+        assertEquals("前置：填充必须被受理", Status.SUCCESS, accepted.status());
+        assertFalse("受理帧不是终态帧", accepted.receipt.isSettled());
 
-        assertEquals("退还失败不得改变取消结论", Status.SUCCESS, cancelled.status());
-        assertTrue("取消后投影必须离开投影表", projectionsOf(manager()).isEmpty());
-        assertTrue("取消后存档文件必须消失", ProjectionStore.loadAll(dir).isEmpty());
+        for (int tick = 0; tick < 64; tick++) {
+            manager().onServerTick(tick());
+        }
+
+        assertNotNull("建造跑到终态必须回一帧", terminal.receipt);
+        assertTrue("必须是终态帧", terminal.receipt.isSettled());
+        assertEquals(Operation.FILL, terminal.receipt.getOperation());
+        assertEquals("终态帧必须指向这次填充的投影", id, terminal.receipt.getProjectionId());
+        // 纯 JVM 里没有方块注册表：逐格状态解析解不出目标状态，建造只能以解析失败收口
+        //（「全空气 ⇒ 没有可放置内容」由 PlacementJobTest 注入状态解析端口覆盖）
+        assertEquals("建造失败必须以真实失败码收口到终态帧",
+            Status.PLACEMENT_FAILED, terminal.receipt.getStatus());
+    }
+
+    /** 终态回执端口的记录器。 */
+    private static final class TerminalRecorder implements ServerProjectionRegistry.TerminalReceipt {
+
+        private Receipt receipt;
+
+        @Override
+        public void send(EntityPlayerMP player, Receipt receipt) {
+            this.receipt = receipt;
+        }
+    }
+
+    private static void setTerminalReceipt(ServerProjectionRegistry.TerminalReceipt receipt) throws Exception {
+        Field field = ServerProjectionRegistry.class.getDeclaredField("terminalReceipt");
+        field.setAccessible(true);
+        field.set(manager(), receipt);
+    }
+
+    private static void resetTerminalReceipt() throws Exception {
+        Field defaults = ServerProjectionRegistry.class.getDeclaredField("DEFAULT_TERMINAL_RECEIPT");
+        defaults.setAccessible(true);
+        setTerminalReceipt((ServerProjectionRegistry.TerminalReceipt) defaults.get(null));
     }
 
     // ------------------------------------------------------------------ 装配

@@ -45,6 +45,7 @@ import club.heiqi.qz_architect.integration.minecraft.MaterialRequirements;
 import club.heiqi.qz_architect.integration.minecraft.RequiredItemStack;
 import club.heiqi.qz_architect.integration.minecraft.MinecraftTileEntityDataAdapter;
 import club.heiqi.qz_architect.integration.minecraft.PlacementModeAdapter;
+import club.heiqi.qz_architect.integration.minecraft.PlacementModeAdapter.Escrow;
 import club.heiqi.qz_architect.integration.minecraft.PlacementModeAdapter.InventoryVerdict;
 import club.heiqi.qz_architect.integration.minecraft.RollbackNoticeStore;
 import club.heiqi.qz_architect.integration.minecraft.PlacementItemCostResolver;
@@ -52,11 +53,13 @@ import club.heiqi.qz_architect.integration.minecraft.PlacementModeAdapterFactory
 import club.heiqi.qz_architect.integration.minecraft.PlacementStateResolver;
 import club.heiqi.qz_architect.integration.minecraft.TransformedPlacementCursor;
 import club.heiqi.qz_architect.blueprint.projection.MaterialBuffer;
+import club.heiqi.qz_architect.blueprint.projection.MaterialKey;
 import club.heiqi.qz_architect.blueprint.projection.Projection;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.ResultDetail;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.Status;
 import club.heiqi.qz_architect.server.ServerProjectionRegistry.BuildSettled;
 import club.heiqi.qz_architect.server.ServerProjectionRegistry.MaterialEscrow;
+import club.heiqi.qz_architect.server.ServerProjectionRegistry.PersistSink;
 import club.heiqi.qz_architect.server.ServerProjectionRegistry.BuildJob;
 import club.heiqi.qz_architect.server.ServerProjectionRegistry.BuildJob.Stage;
 import cpw.mods.fml.common.gameevent.TickEvent;
@@ -223,6 +226,55 @@ public class PlacementJobTest {
         assertEquals("清单里的需求量必须与需求一致",
             1L, projection.getManifest().needOf(MaterialIdentities.keyOf(escrowed)));
         job.closeLedger();
+    }
+
+    /**
+     * <b>托管成功但容器落盘失败时，材料必须原样退回</b>。
+     *
+     * <p>材料在这两步之间已经离开玩家背包。落盘失败若不撤销，崩服或断电后重启按磁盘重建会得到
+     * "材料既不在容器、也不在背包"的结果——玩家凭空损失。变异实测：把撤销那一行删掉，
+     * 本条会看到容器里留着一份没落盘的材料。</p>
+     *
+     * <p>清单仍然要留下：它表达"这份投影需要什么"，与这次能不能搬动无关（缺料时玩家正是靠它
+     * 在面板上看到还差多少）。</p>
+     */
+    @Test
+    public void escrowPersistFailureUndoesTheTransferAndFailsTheFill() {
+        Projection projection = forcedProjection();
+        MaterialRequirements required = new MaterialRequirements();
+        RequiredItemStack escrowed = RequiredItemStack.of(
+            new Item().setUnlocalizedName("test:escrow"), 0, null);
+        required.add(escrowed);
+        RecordingModeAdapter adapter = new RecordingModeAdapter();
+
+        // 玩家参数传 null：替身不碰物品栏（真实搬运由 PlacementInventoryLogicTest 覆盖）
+        Status failed = ServerProjectionRegistry.escrowAndPersist(
+            projection, required, adapter, null, new PersistSink() {
+
+                @Override
+                public boolean persist(Projection ignored) {
+                    return false;
+                }
+            });
+
+        assertEquals(Status.SERVER_STORAGE_UNAVAILABLE, failed);
+        assertEquals("托管必须真的发生过（否则撤销断言恒真）", 1, adapter.escrowCalls);
+        assertTrue("材料必须原样退回", projection.getBuffer().isEmpty());
+        assertEquals("清单必须留下", 1, projection.getManifest().size());
+
+        // 对照：落盘成功时容器必须保留——否则"退回"这条断言可能只是因为托管压根没写进去
+        Status accepted = ServerProjectionRegistry.escrowAndPersist(
+            projection, required, adapter, null, new PersistSink() {
+
+                @Override
+                public boolean persist(Projection ignored) {
+                    return true;
+                }
+            });
+
+        assertNull("落盘成功必须放行", accepted);
+        assertEquals("落盘成功时材料留在容器里",
+            1L, projection.getBuffer().amountOf(MaterialIdentities.keyOf(escrowed)));
     }
 
     /**
@@ -878,9 +930,17 @@ public class PlacementJobTest {
         return new MaterialEscrow() {
 
             @Override
-            public InventoryVerdict escrow(Projection projection, MaterialRequirements required) {
-                MaterialIdentities.recordManifest(projection.getManifest(), required);
-                return modeAdapter.escrowMaterials(player, required, projection.getBuffer());
+            public Status escrow(Projection projection, MaterialRequirements required) {
+                // 直接复用生产实现：清单登记、短缺判定与落盘撤销都在 escrowAndPersist 里，
+                // 替身只提供一个"落盘恒成功"的入口
+                return ServerProjectionRegistry.escrowAndPersist(
+                    projection, required, modeAdapter, player, new PersistSink() {
+
+                        @Override
+                        public boolean persist(Projection ignored) {
+                            return true;
+                        }
+                    });
             }
         };
     }
@@ -985,14 +1045,29 @@ public class PlacementJobTest {
         }
 
         @Override
-        public InventoryVerdict escrowMaterials(
-            EntityPlayerMP player, MaterialRequirements required, MaterialBuffer buffer) {
+        public Escrow escrowMaterials(
+            final EntityPlayerMP player,
+            MaterialRequirements required,
+            final MaterialBuffer buffer) {
             escrowCalls++;
             escrowed = required;
+            final List<MaterialKey> keys = new ArrayList<MaterialKey>();
+            final List<Long> amounts = new ArrayList<Long>();
             for (MaterialRequirements.Entry entry : required.entries()) {
-                buffer.deposit(MaterialIdentities.keyOf(entry.getRequirement()), entry.getCount());
+                MaterialKey key = MaterialIdentities.keyOf(entry.getRequirement());
+                buffer.deposit(key, entry.getCount());
+                keys.add(key);
+                amounts.add(Long.valueOf(entry.getCount()));
             }
-            return InventoryVerdict.sufficient();
+            return new Escrow(InventoryVerdict.sufficient(), new Runnable() {
+
+                @Override
+                public void run() {
+                    for (int index = keys.size() - 1; index >= 0; index--) {
+                        buffer.withdraw(keys.get(index), amounts.get(index).longValue());
+                    }
+                }
+            });
         }
 
         @Override
