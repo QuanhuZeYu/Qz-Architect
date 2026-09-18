@@ -18,29 +18,37 @@ import org.junit.Test;
 
 /**
  * <b>核心零平台依赖守卫</b>——用户 2026-09-17 裁定「确保核心可以与 MC 无关，与 MC 无关是非常重要的事项」，
- * 落在本仓 {@code AGENTS.md} §设计取向的第一条；本测试就是那条里的守卫（S10 已落地，不再是「待实施」）。
+ * 落在本仓 {@code AGENTS.md} §设计取向的第一条；本测试就是那条里的守卫（S10 的守卫项已落地）。
  *
- * <p><b>它判什么</b>：{@code blueprint/**}（模型 / IO / 变换 / 游标 / 扩展点契约）的<b>代码位置</b>不得出现
- * 平台标识符——覆盖三种形态：{@code import} 行、全限定名用法、以及写在字符串里的反射目标名。
+ * <p><b>它判什么</b>：{@code blueprint/**} 下每个 {@code .java} 文件的<b>代码位置</b>不得出现
+ * {@code net.minecraft} / {@code net.minecraftforge} 标识符——覆盖 import 行、全限定名（含点号两侧带空格、
+ * 跨行书写、以及用反斜杠 u 形式的 Unicode 转义拼出的写法）、以及字符串里的反射目标名。
  * <b>注释与 javadoc 里的提及不算</b>：本包多处 javadoc 用「不得出现 net.minecraft 类型」这类表述说明口径，
- * 把它们算违规会让守卫变成噪声。第一版只判 {@code ^\s*import} 行，独立审查实测出两个形态缺陷——
- * 全限定名与反射字符串漏报、块注释里顶格的 import 行反而假阳性——本版用「剥离注释后判标识符」一并修掉。</p>
+ * 把它们算违规会让守卫变成噪声。</p>
  *
  * <p><b>判据是「依赖方向」，不是某段实现文本</b>：本仓此前删除过「读源码文本」的假防线（见 {@code AGENTS.md}
- * 测试从简口径），所以这里只判标识符是否出现在代码位置，不判任何实现细节。注释剥离是<b>逐行状态机</b>
- * （块注释跨行跟踪，见 {@link #codePartOf(String, boolean[])}），刻意保持简单：字符串里出现 {@code //} 会把
- * 该行后半当注释丢掉——这个方向的误差只会<b>少报</b>，不会把正常代码误判成依赖。</p>
+ * 测试从简口径），所以这里只判标识符是否出现在代码位置，不判任何实现细节。处理链是：逐行剥离注释
+ * （{@link #codePartOf(String, boolean[])}，跟踪块注释与字符串 / 字符字面量）→ 拼接成全文件代码文本
+ * （跨行写法因此可见）→ 解码反斜杠 u 形式的 Unicode 转义（{@link #decodeUnicodeEscapes(String)}）→ 正则匹配
+ * （{@link #PLATFORM_REFERENCE}）→ 用匹配偏移换回行号并打印原文行。</p>
+ *
+ * <p><b>已知不覆盖（如实登记，独立审查逐条实测过）</b>：① <b>跨字面量拼接</b>——
+ * {@code "net." + "minecraft.X"} 这类把包名拆到多个字面量的写法不报（要抓它需要跨 token 语义分析，
+ * 真实代码里极罕见，收益不抵复杂度）；② <b>只认 {@code net.minecraft} / {@code net.minecraftforge} 前缀</b>
+ * ——其它平台入口（例如 {@code cpw.mods.fml}）不在判据内，核心若将来依赖它们需要显式扩这个前缀表；
+ * ③ <b>只扫 {@code .java}</b>——非 Java 文件（说明、配置）里的平台名不属依赖方向问题。
+ * 另：字符串字面量里的平台名<b>会</b>被报（反射目标名就是依赖），这是有意为之，不是误报。</p>
  *
  * <p><b>三条防恒真的门</b>：① 源根必须存在，否则直接失败（本测试依赖测试工作目录 ＝ 仓库根，Gradle 的
  * {@code Test} 任务实测 {@code workingDir} 即项目根）；② 扫描到的文件数不得少于 {@link #MIN_EXPECTED_FILES}
  * ——否则「扫到空目录」会静默变成「零命中 ＝ 通过」，独立审查实测把该下界改成 0 后空目录确实 PASS，
  * 证明它是这条退化路径的<b>唯一</b>防线；③ 每个文件都必须真的读到内容（读失败即测试失败，不是跳过）。</p>
  *
- * <p><b>已知边界（如实登记，独立审查逐条实测过）</b>：① 逃逸阀 {@code -Dqz.architect.core.source.root}
- * 指向任何干净目录即可让守卫<b>完全不检查真实源根</b>——它只给变异实验用，<b>CI 与常规测试都不得设置</b>；
- * ② 下界 25 是「防扫错目录」用的（现状 43）；若核心将来合法缩到 25 个文件以下，要同时改这个常量并把新值
- * 写进提交信息；③ 被测文件若不是 UTF-8，会以编码异常失败（那是编码问题、不是依赖违规）；
- * ④ 工作目录不是仓库根、又恰好存在同名干净树时会静默通过（工作目录假设的边界，已被构造复现）。</p>
+ * <p><b>其余已知边界</b>：① 逃逸阀 {@code -Dqz.architect.core.source.root} 指向任何干净目录即可让守卫
+ * <b>完全不检查真实源根</b>——它只给变异实验用，<b>CI 与常规测试都不得设置</b>；② 下界 25 是「防扫错目录」
+ * 用的（现状 43）；若核心将来合法缩到 25 个文件以下，要同时改这个常量并把新值写进提交信息；
+ * ③ 被测文件若不是 UTF-8，会以编码异常失败（那是编码问题、不是依赖违规）；④ 工作目录不是仓库根、
+ * 又恰好存在同名干净树时会静默通过（工作目录假设的边界，已被构造复现）。</p>
  */
 public class BlueprintPlatformIndependenceTest {
 
@@ -56,8 +64,21 @@ public class BlueprintPlatformIndependenceTest {
      */
     private static final int MIN_EXPECTED_FILES = 25;
 
-    /** 平台标识符：出现在<b>代码位置</b>的任何 {@code net.minecraft} / {@code net.minecraftforge} 引用。 */
-    private static final Pattern PLATFORM_REFERENCE = Pattern.compile("net\\.minecraft(?:forge)?(?:\\.|\\b)");
+    /**
+     * 平台标识符：{@code net} ＋ 点号（两侧允许空白，因此跨行写法也命中）＋ {@code minecraft[MODFORGE]}。
+     * 前导负向断言排除 {@code subnet.minecraft} / {@code a.net.minecraft} 这类同形子串。
+     */
+    private static final Pattern PLATFORM_REFERENCE = Pattern.compile(
+        "(?<![\\w$.])net\\s*\\.\\s*minecraft(?:forge)?(?:\\s*\\.|\\b)");
+
+    /**
+     * Java 源码里的 Unicode 转义（反斜杠 ＋ 一个或多个 u ＋ 四位十六进制），词法阶段就等价于对应字符。
+     *
+     * <p><b>写法坑（本批踩到过）</b>：Java 的 Unicode 转义预处理器对<b>注释与字符串一律生效</b>，
+     * 因此这个正则的字面反斜杠不能与 {@code u} 写在一起（会构成非法的 Unicode 转义、直接编译失败），
+     * 必须拆成两个字符串拼接。</p>
+     */
+    private static final Pattern UNICODE_ESCAPE = Pattern.compile("\\\\" + "u+([0-9a-fA-F]{4})");
 
     @Test
     public void blueprintDoesNotDependOnThePlatform() throws IOException {
@@ -73,16 +94,13 @@ public class BlueprintPlatformIndependenceTest {
             + "），守卫可能扫错了目录：" + root, sources.size() >= MIN_EXPECTED_FILES);
 
         List<String> violations = new ArrayList<String>();
-        boolean[] inBlockComment = new boolean[1];
         for (Path source : sources) {
-            inBlockComment[0] = false;   // 每个文件重置：块注释不跨文件
-            List<String> lines = Files.readAllLines(source, StandardCharsets.UTF_8);
-            for (int index = 0; index < lines.size(); index++) {
-                String code = codePartOf(lines.get(index), inBlockComment);
-                Matcher matcher = PLATFORM_REFERENCE.matcher(code);
-                if (matcher.find()) {
-                    violations.add(root.relativize(source) + ":" + (index + 1) + ": " + lines.get(index).trim());
-                }
+            List<String> lines = Files.readAllLines(source, StandardCharsets.UTF_8);   // 读失败即失败，不跳过
+            String code = codeOf(lines);
+            Matcher matcher = PLATFORM_REFERENCE.matcher(code);
+            while (matcher.find()) {
+                int line = lineOf(code, matcher.start());
+                violations.add(root.relativize(source) + ":" + line + ": " + lines.get(line - 1).trim());
             }
         }
         assertEquals("核心包的代码位置不得出现平台标识符（用户口径：与 MC 无关非常重要）——"
@@ -91,21 +109,34 @@ public class BlueprintPlatformIndependenceTest {
             new ArrayList<String>(), violations);
     }
 
+    /** 把若干物理行拼成「整文件代码文本」：逐行剥离注释，跨行写法在拼接后可见。 */
+    private static String codeOf(List<String> lines) {
+        StringBuilder code = new StringBuilder();
+        boolean[] inBlockComment = new boolean[1];
+        for (String line : lines) {
+            code.append(codePartOf(line, inBlockComment)).append('\n');
+        }
+        return decodeUnicodeEscapes(code.toString());
+    }
+
     /**
      * 取出一行里属于<b>代码</b>的部分：丢掉 {@code //} 之后的内容与整段块注释，并跨行跟踪块注释状态。
      *
-     * <p>简化之处（有意为之）：不识别字符串字面量里的 {@code //} 与 {@code /*}，因此那种行会把后半当注释丢掉。
-     * 该误差方向只会<b>少报</b>依赖，不会把正常代码误判成依赖——对一个「零命中才算通过」的守卫来说，
-     * 少报的代价可由代码审查补，误报的代价是让守卫失去可信度。</p>
+     * <p><b>字符串与字符字面量必须被识别</b>（本版新增）：否则一个字面量里的 {@code /*} 会打开块注释状态、
+     * <b>吞掉该文件后续所有行</b>——独立审查实测过这条：一个普通字符串常量就能让余下真实依赖对守卫免疫。
+     * 字面量内容<b>保留</b>在返回值里（反射目标名要判），只是不在其中识别注释标记。</p>
      *
      * @param line           待处理的行
-     * @param inBlockComment 长度为 1 的状态位：进入块注释置 true，遇到结束标记置回 false
+     * @param inBlockComment 长度为 1 的状态位：进入块注释置 true，遇到结束标记置回 false（跨行）
      * @return 该行的代码部分
      */
     private static String codePartOf(String line, boolean[] inBlockComment) {
         StringBuilder code = new StringBuilder();
+        boolean inString = false;
+        boolean inChar = false;
         int index = 0;
         while (index < line.length()) {
+            char current = line.charAt(index);
             if (inBlockComment[0]) {
                 int end = line.indexOf("*/", index);
                 if (end < 0) {
@@ -113,6 +144,32 @@ public class BlueprintPlatformIndependenceTest {
                 }
                 inBlockComment[0] = false;
                 index = end + 2;
+                continue;
+            }
+            if (inString || inChar) {
+                code.append(current);
+                if (current == '\\' && index + 1 < line.length()) {
+                    code.append(line.charAt(index + 1));
+                    index += 2;
+                    continue;
+                }
+                if (current == (inString ? '"' : '\'')) {
+                    inString = false;
+                    inChar = false;
+                }
+                index++;
+                continue;
+            }
+            if (current == '"') {
+                inString = true;
+                code.append(current);
+                index++;
+                continue;
+            }
+            if (current == '\'') {
+                inChar = true;
+                code.append(current);
+                index++;
                 continue;
             }
             if (line.startsWith("//", index)) {
@@ -123,9 +180,35 @@ public class BlueprintPlatformIndependenceTest {
                 index += 2;
                 continue;
             }
-            code.append(line.charAt(index));
+            code.append(current);
             index++;
         }
         return code.toString();
+    }
+
+    /**
+     * 解码反斜杠 u 形式的 Unicode 转义：Java 在词法阶段就把它们换成字符，因此用转义拼出的包名
+     * 与直写完全等价（独立审查用 {@code javac} 证明过）——不解码就会漏报。
+     */
+    private static String decodeUnicodeEscapes(String code) {
+        Matcher matcher = UNICODE_ESCAPE.matcher(code);
+        StringBuffer decoded = new StringBuffer();
+        while (matcher.find()) {
+            String replacement = String.valueOf((char) Integer.parseInt(matcher.group(1), 16));
+            matcher.appendReplacement(decoded, Matcher.quoteReplacement(replacement));
+        }
+        matcher.appendTail(decoded);
+        return decoded.toString();
+    }
+
+    /** 把「整文件代码文本」里的字符偏移换回 1 起的行号。 */
+    private static int lineOf(String code, int offset) {
+        int line = 1;
+        for (int index = 0; index < offset; index++) {
+            if (code.charAt(index) == '\n') {
+                line++;
+            }
+        }
+        return line;
     }
 }
