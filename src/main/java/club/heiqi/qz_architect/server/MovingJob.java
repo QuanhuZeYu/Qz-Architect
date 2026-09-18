@@ -44,6 +44,12 @@ import net.minecraft.world.WorldServer;
  * <p><b>与 {@link RemovalJob} 的关系</b>：两者共用"匹配式遍历 + 边搬边记账本"的骨架，
  * 差别只在收尾动作（清空 vs 写新位）。第三类此类作业出现时应把骨架提取成公共基类。</p>
  */
+/**
+ * <p><b>剩余重复与抽取时机</b>：与 {@link RemovalJob} 的<b>整份还原</b>（停机回滚与接管中止）已抽到
+ * {@link TraversalRestore}；阶段机、时间预算与终态端口仍是各自一份。完整骨架抽取需要同时重写两个约
+ * 500 行的类，而当前纯 JVM 覆盖不到执行体内部（空壳世界覆写了 {@code setBlock}，走不到真实 Chunk 逻辑），
+ * 重构缺少验证手段——等有了实机回归手段再做，届时把本类与 {@link RemovalJob} 一起改。</p>
+ */
 final class MovingJob implements ProjectionJob {
 
     enum Stage {
@@ -399,7 +405,7 @@ final class MovingJob implements ProjectionJob {
         if (stage == Stage.DONE) {
             return null;
         }
-        boolean failed = restoreEverything();
+        boolean failed = TraversalRestore.restoreAll(world, originals);
         stage = Stage.DONE;
         aborted = true;
         if (!moveStarted) {
@@ -409,38 +415,6 @@ final class MovingJob implements ProjectionJob {
             + " has been restored", new Object[] { getClass().getSimpleName(),
                 Long.valueOf(projection.getId()) });
         return buildNotice(failed);
-    }
-
-    /** @return 整份还原是否失败（true ＝ 世界可能停在中间态） */
-    private boolean restoreEverything() {
-        if (!moveStarted) {
-            return false;
-        }
-        boolean failed = false;
-        for (long index = originals.size() - 1L; index >= 0L; index--) {
-            try {
-                RollbackLedger.Record original = originals.get(index);
-                if (!original.restoreBlock(world)) {
-                    failed = true;
-                }
-                world.markBlockForUpdate(original.getX(), original.getY(), original.getZ());
-            } catch (IOException | RuntimeException | LinkageError failure) {
-                failed = true;
-                QzArchitect.LOG.error("Takeover abort could not restore ledger record " + index, failure);
-            }
-        }
-        for (long index = originals.size() - 1L; index >= 0L; index--) {
-            try {
-                RollbackLedger.Record original = originals.get(index);
-                if (!original.restoreData(world)) {
-                    failed = true;
-                }
-            } catch (IOException | RuntimeException | LinkageError failure) {
-                failed = true;
-                QzArchitect.LOG.error("Takeover abort finalization failed at " + index, failure);
-            }
-        }
-        return failed;
     }
 
     @Override
@@ -484,30 +458,7 @@ final class MovingJob implements ProjectionJob {
             stage = Stage.DONE;
             return null;
         }
-        boolean failed = false;
-        for (long index = originals.size() - 1L; index >= 0L; index--) {
-            try {
-                RollbackLedger.Record original = originals.get(index);
-                if (!original.restoreBlock(world)) {
-                    failed = true;
-                }
-                world.markBlockForUpdate(original.getX(), original.getY(), original.getZ());
-            } catch (IOException | RuntimeException | LinkageError failure) {
-                failed = true;
-                QzArchitect.LOG.error("Server-stop move rollback could not process record " + index, failure);
-            }
-        }
-        for (long index = originals.size() - 1L; index >= 0L; index--) {
-            try {
-                RollbackLedger.Record original = originals.get(index);
-                if (!original.restoreData(world)) {
-                    failed = true;
-                }
-            } catch (IOException | RuntimeException | LinkageError failure) {
-                failed = true;
-                QzArchitect.LOG.error("Server-stop move rollback finalization failed at " + index, failure);
-            }
-        }
+        boolean failed = TraversalRestore.restoreAll(world, originals);
         stage = Stage.DONE;
         if (failed) {
             QzArchitect.LOG.error("Server-stop move rollback for projection {} was incomplete",
