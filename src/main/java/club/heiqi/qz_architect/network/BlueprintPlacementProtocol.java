@@ -160,7 +160,15 @@ public final class BlueprintPlacementProtocol {
          * <p><b>为什么与 {@link #BLUEPRINT_INVALID} 分开</b>：真因在服务端（磁盘满、目录只读），
          * 玩家看到的文案若说是"蓝图无效"，就会反复缩小蓝图重试——错误提示即操作指南。</p>
          */
-        SERVER_STORAGE_UNAVAILABLE(19);
+        SERVER_STORAGE_UNAVAILABLE(19),
+        /**
+         * 移动的目标作用域与投影当前作用域重叠。
+         *
+         * <p><b>为什么重叠移动不被受理</b>：搬运是逐格进行的，重叠时"先搬哪一格"会改变结果
+         *（把 A 格搬到 B 格、而 B 格还没搬走 ⇒ B 的内容被覆盖，且两格此后都只留下一份）。
+         * 给不出单一正确解的操作不该被受理——玩家可以分几步移到不相交的位置。</p>
+         */
+        MOVE_OVERLAP(20);
 
         private final int code;
 
@@ -1138,6 +1146,8 @@ public final class BlueprintPlacementProtocol {
                 return 2;
             case REMOVING:
                 return 3;
+            case MOVING:
+                return 4;
             default:
                 throw new IllegalArgumentException("Unmapped projection state: " + state);
         }
@@ -1158,6 +1168,8 @@ public final class BlueprintPlacementProtocol {
                 return ProjectionState.COMPLETE;
             case 3:
                 return ProjectionState.REMOVING;
+            case 4:
+                return ProjectionState.MOVING;
             default:
                 throw new IOException("Unknown projection state code: " + code);
         }

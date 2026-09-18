@@ -1,0 +1,462 @@
+package club.heiqi.qz_architect.server;
+
+import java.io.File;
+import java.io.IOException;
+
+import club.heiqi.qz_architect.QzArchitect;
+import club.heiqi.qz_architect.blueprint.model.TileEntityData;
+import club.heiqi.qz_architect.blueprint.placement.PlacementBounds;
+import club.heiqi.qz_architect.blueprint.placement.PlacementSlot;
+import club.heiqi.qz_architect.blueprint.placement.ScopedPlacementCursor;
+import club.heiqi.qz_architect.blueprint.projection.Projection;
+import club.heiqi.qz_architect.integration.minecraft.BlockIdentityResolver;
+import club.heiqi.qz_architect.integration.minecraft.LegacyBlockStateAdapter.ResolvedState;
+import club.heiqi.qz_architect.integration.minecraft.MinecraftTileEntityDataAdapter;
+import club.heiqi.qz_architect.integration.minecraft.PlacementStateResolver;
+import club.heiqi.qz_architect.network.BlueprintPlacementNetwork;
+import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.Progress;
+import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.ResultDetail;
+import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.Status;
+import club.heiqi.qz_architect.server.ServerProjectionRegistry.ProjectionJob;
+import club.heiqi.qz_architect.server.ServerProjectionRegistry.ProjectionSettled;
+import net.minecraft.block.Block;
+import net.minecraft.entity.player.EntityPlayerMP;
+import net.minecraft.world.WorldServer;
+
+/**
+ * 移动执行器：把这份投影<b>连同它已经建造出来的块</b>一起搬到新位置（蓝图 §1.2）。
+ *
+ * <p><b>谁算"它建造出来的块"</b>：与移除同一套判据——服务端不追踪已放置的块（用户裁定），
+ * 因此按匹配式遍历：源格当前状态与蓝图期望一致即视为这份投影建的。代价同样已由用户裁定接受
+ *（玩家手放的、恰好与蓝图相同的方块也会被一起搬走）。</p>
+ *
+ * <p><b>相位</b>：</p>
+ * <ol>
+ * <li>{@code CHECK}：逐格预检——源格与目标格都要在已加载区块里；{@code force} 关闭时目标格必须是空气。
+ * 预检放在执行器里而不是受理点，是因为逐格遍历可能几十万格，放在受理点会卡住主线程；</li>
+ * <li>{@code MOVE}：逐格搬运——读源格（方块 + metadata + TE）→ 写目标格 → 清源格。
+ * <b>每一格都先记两份回滚依据</b>（源格原状 + 目标格原状），失败时逆序还原；</li>
+ * <li>{@code ROLLBACK}：逆序还原。搬运失败绝不留半搬状态——那会让玩家得到"一半在新位置、
+ * 一半在旧位置"的建筑，而且投影锚点只能指向其中一个。</li>
+ * </ol>
+ *
+ * <p><b>与 {@link RemovalJob} 的关系</b>：两者共用"匹配式遍历 + 边搬边记账本"的骨架，
+ * 差别只在收尾动作（清空 vs 写新位）。第三类此类作业出现时应把骨架提取成公共基类。</p>
+ */
+final class MovingJob implements ProjectionJob {
+
+    enum Stage {
+        /** 逐格预检（不写世界）。 */
+        CHECK,
+        /** 逐格搬运。 */
+        MOVE,
+        /** 失败回滚。 */
+        ROLLBACK,
+        /** 终态。 */
+        DONE
+    }
+
+    private final EntityPlayerMP player;
+    private final Projection projection;
+    private final WorldServer world;
+    /** 源作用域（投影当前的位置）。 */
+    private final PlacementBounds sourceBounds;
+    private final ScopedPlacementCursor sourceCursor;
+    /** 目标作用域（这次要搬到的位置）。 */
+    private final PlacementBounds targetBounds;
+    private final ScopedPlacementCursor targetCursor;
+    private final PlacementStateResolver stateAdapter;
+    private final MinecraftTileEntityDataAdapter tileEntityAdapter;
+    private final ProjectionSettled settled;
+    private final RollbackLedger originals;
+
+    private Stage stage = Stage.CHECK;
+    private Status failureStatus;
+    private ResultDetail failureDetail = ResultDetail.none();
+    private boolean aborted;
+    private boolean moveStarted;
+    private boolean rollbackFailed;
+    private long positionIndex;
+    private long movedBlocks;
+    private long stageBudgetNanos = ServerProjectionRegistry.STAGE_BUDGET_NANOS;
+
+    MovingJob(
+        EntityPlayerMP player,
+        Projection projection,
+        WorldServer world,
+        PlacementBounds sourceBounds,
+        ScopedPlacementCursor sourceCursor,
+        PlacementBounds targetBounds,
+        ScopedPlacementCursor targetCursor,
+        BlockIdentityResolver blockIdentity,
+        PlacementStateResolver stateAdapter,
+        MinecraftTileEntityDataAdapter tileEntityAdapter,
+        ProjectionSettled settled) throws IOException {
+        this.player = player;
+        this.projection = projection;
+        this.world = world;
+        this.sourceBounds = sourceBounds;
+        this.sourceCursor = sourceCursor;
+        this.targetBounds = targetBounds;
+        this.targetCursor = targetCursor;
+        this.stateAdapter = stateAdapter;
+        this.tileEntityAdapter = tileEntityAdapter;
+        this.settled = settled;
+        // 账本在受理点就要能建出来：建不出来 = 这次搬运没有安全网
+        this.originals = new RollbackLedger(world.getSaveHandler().getWorldDirectory().toPath(), blockIdentity);
+    }
+
+    @Override
+    public void setStageBudgetNanos(long budgetNanos) {
+        this.stageBudgetNanos = Math.max(ServerProjectionRegistry.MIN_STAGE_BUDGET_NANOS, budgetNanos);
+    }
+
+    @Override
+    public void step() {
+        try {
+            if (aborted || stage == Stage.DONE) {
+                return;
+            }
+            if (stage != Stage.ROLLBACK) {
+                Status scopeFailure = ServerProjectionRegistry.scopeFailure(player, projection.getDimension());
+                if (scopeFailure != null) {
+                    fail(scopeFailure, ResultDetail.none());
+                    return;
+                }
+                if (player.worldObj != world) {
+                    fail(Status.WORLD_CHANGED, ResultDetail.none());
+                    return;
+                }
+            }
+            long deadline = System.nanoTime() + stageBudgetNanos;
+            Stage entered = stage;
+            do {
+                advanceStageOnce();
+            } while (stage == entered && System.nanoTime() - deadline < 0L);
+            publishProgress();
+        } catch (IOException failure) {
+            QzArchitect.LOG.error("Move of projection " + projection.getId()
+                + " failed on rollback-ledger I/O", failure);
+            fail(Status.SERVER_STORAGE_UNAVAILABLE, ResultDetail.none());
+        } catch (RuntimeException | LinkageError failure) {
+            QzArchitect.LOG.error("Move of projection " + projection.getId() + " failed", failure);
+            fail(Status.PLACEMENT_FAILED, ResultDetail.none());
+        }
+    }
+
+    private void advanceStageOnce() throws IOException {
+        switch (stage) {
+            case CHECK:
+                check(ServerProjectionRegistry.VERIFY_PER_TICK);
+                return;
+            case MOVE:
+                move(ServerProjectionRegistry.APPLY_PER_TICK);
+                return;
+            case ROLLBACK:
+                rollback(ServerProjectionRegistry.ROLLBACK_PER_TICK);
+                return;
+            default:
+                return;
+        }
+    }
+
+    /**
+     * 逐格预检：不写世界，只回答"这次搬运能不能整份做成"。
+     *
+     * <p>判据放在执行器里而不是受理点：逐格遍历可能几十万格，放受理点会卡住主线程——
+     * 这与建造把逐格冲突检查放在 PREFLIGHT 相位是同一条理由。</p>
+     */
+    private void check(long budget) throws IOException {
+        long limit = Math.min(sourceCursor.getVolume(), positionIndex + budget);
+        while (positionIndex < limit) {
+            int sx = sourceX(positionIndex);
+            int sy = sourceY(positionIndex);
+            int sz = sourceZ(positionIndex);
+            int tx = targetX(positionIndex);
+            int ty = targetY(positionIndex);
+            int tz = targetZ(positionIndex);
+            if (!world.blockExists(sx, sy, sz) || !world.blockExists(tx, ty, tz)) {
+                failAt(Status.CHUNK_UNLOADED, sx, sy, sz);
+                return;
+            }
+            PlacementSlot slot = slot(positionIndex);
+            if (slot.isSupported() && matchesDesired(slot, sx, sy, sz) && !projection.isForce()
+                && !world.isAirBlock(tx, ty, tz)) {
+                // 目标位置已有东西：与建造同码（玩家可以先清出场地，或开启强制覆盖）
+                failAt(Status.CONFLICT, tx, ty, tz);
+                return;
+            }
+            positionIndex++;
+        }
+        if (positionIndex == sourceCursor.getVolume()) {
+            positionIndex = 0L;
+            stage = Stage.MOVE;
+        }
+    }
+
+    /**
+     * 逐格搬运：读源格 → 写目标格 → 清源格。
+     *
+     * <p><b>回滚依据是两份</b>：源格原状（要还原回去）与目标格原状（要还原成空的/原来的东西）。
+     * 逆序还原时先还原目标格再还原源格，顺序天然正确。</p>
+     */
+    private void move(long budget) throws IOException {
+        moveStarted = true;
+        long limit = Math.min(sourceCursor.getVolume(), positionIndex + budget);
+        while (positionIndex < limit) {
+            PlacementSlot slot = slot(positionIndex);
+            int sx = sourceX(positionIndex);
+            int sy = sourceY(positionIndex);
+            int sz = sourceZ(positionIndex);
+            int tx = targetX(positionIndex);
+            int ty = targetY(positionIndex);
+            int tz = targetZ(positionIndex);
+            if (!world.blockExists(sx, sy, sz) || !world.blockExists(tx, ty, tz)) {
+                failAt(Status.CHUNK_UNLOADED, sx, sy, sz);
+                return;
+            }
+            if (slot.isSupported() && matchesDesired(slot, sx, sy, sz)) {
+                Block block = world.getBlock(sx, sy, sz);
+                int metadata = world.getBlockMetadata(sx, sy, sz);
+                // TE 必须在源格被清空之前读
+                TileEntityData data = tileEntityAdapter.capture(world, sx, sy, sz);
+                originals.capture(world, sx, sy, sz);
+                originals.capture(world, tx, ty, tz);
+                world.setBlock(tx, ty, tz, block, metadata, 0);
+                if (world.getBlock(tx, ty, tz) != block) {
+                    failAt(Status.PLACEMENT_FAILED, tx, ty, tz);
+                    return;
+                }
+                if (data != null && !tileEntityAdapter.apply(world, tx, ty, tz, data)) {
+                    failAt(Status.PLACEMENT_FAILED, tx, ty, tz);
+                    return;
+                }
+                world.setBlockToAir(sx, sy, sz);
+                movedBlocks++;
+            }
+            positionIndex++;
+        }
+        if (positionIndex == sourceCursor.getVolume()) {
+            complete(Status.SUCCESS);
+        }
+    }
+
+    /** 逆序还原：先还原目标格（清掉刚搬过去的东西），再还原源格。 */
+    private void rollback(long budget) throws IOException {
+        long restored = 0L;
+        for (long index = originals.size() - 1L; index >= 0L; index--) {
+            try {
+                RollbackLedger.Record original = originals.get(index);
+                if (!original.restoreBlock(world)) {
+                    rollbackFailed = true;
+                }
+            } catch (IOException | RuntimeException | LinkageError failure) {
+                rollbackFailed = true;
+                QzArchitect.LOG.error("Move rollback could not process ledger record " + index, failure);
+            }
+            restored++;
+        }
+        for (long index = originals.size() - 1L; index >= 0L; index--) {
+            try {
+                RollbackLedger.Record original = originals.get(index);
+                if (!original.restoreData(world)) {
+                    rollbackFailed = true;
+                }
+            } catch (IOException | RuntimeException | LinkageError failure) {
+                rollbackFailed = true;
+                QzArchitect.LOG.error("Move rollback finalization failed at record " + index, failure);
+            }
+        }
+        QzArchitect.LOG.info("Move rollback restored {} ledger record(s) for projection {}",
+            Long.valueOf(restored), Long.valueOf(projection.getId()));
+        complete(rollbackFailed ? Status.ROLLBACK_FAILED : failureStatus);
+    }
+
+    private void publishProgress() {
+        projection.setProgress(positionIndex, sourceCursor.getVolume());
+        BlueprintPlacementNetwork.broadcastProgress(new Progress(
+            projection.getId(), positionIndex, sourceCursor.getVolume()));
+    }
+
+    private boolean matchesDesired(PlacementSlot slot, int x, int y, int z) {
+        club.heiqi.qz_architect.blueprint.model.BlueprintState targetState = slot.getState();
+        if (targetState.isEmpty()) {
+            // 蓝图这里是空的：空气不是"投影建出来的块"，没有东西可搬
+            return false;
+        }
+        ResolvedState target = desired(slot);
+        if (world.getBlock(x, y, z) != target.getBlock()
+            || world.getBlockMetadata(x, y, z) != target.getMetadata()) {
+            return false;
+        }
+        TileEntityData data = slot.getTileEntityData();
+        // 宽松档：只比对"有没有 TE"，不比 NBT（箱子被装过东西也仍是这份投影建的）
+        return (world.getTileEntity(x, y, z) != null) == (data != null);
+    }
+
+    private ResolvedState desired(PlacementSlot slot) {
+        try {
+            return stateAdapter.resolve(slot.getState());
+        } catch (IOException failure) {
+            throw new IllegalStateException("Move target state cannot be resolved", failure);
+        }
+    }
+
+    private PlacementSlot slot(long index) {
+        try {
+            return sourceCursor.get(index);
+        } catch (IOException failure) {
+            throw new IllegalStateException("Move cursor cannot read slot " + index, failure);
+        }
+    }
+
+    private int sourceX(long index) {
+        return (int) ((long) sourceBounds.minX() + sourceCursor.domainX(index));
+    }
+
+    private int sourceY(long index) {
+        return (int) ((long) sourceBounds.minY() + sourceCursor.domainY(index));
+    }
+
+    private int sourceZ(long index) {
+        return (int) ((long) sourceBounds.minZ() + sourceCursor.domainZ(index));
+    }
+
+    private int targetX(long index) {
+        return (int) ((long) targetBounds.minX() + targetCursor.domainX(index));
+    }
+
+    private int targetY(long index) {
+        return (int) ((long) targetBounds.minY() + targetCursor.domainY(index));
+    }
+
+    private int targetZ(long index) {
+        return (int) ((long) targetBounds.minZ() + targetCursor.domainZ(index));
+    }
+
+    private void failAt(Status status, int x, int y, int z) {
+        fail(status, ResultDetail.position(x, y, z));
+    }
+
+    private void fail(Status status, ResultDetail detail) {
+        if (stage == Stage.DONE || stage == Stage.ROLLBACK) {
+            return;
+        }
+        failureStatus = status;
+        failureDetail = detail;
+        if (moveStarted) {
+            stage = Stage.ROLLBACK;
+            return;
+        }
+        complete(status);
+    }
+
+    private void complete(Status status) {
+        stage = Stage.DONE;
+        try {
+            settled.settled(status, movedBlocks, failureDetail);
+        } catch (RuntimeException | LinkageError failure) {
+            QzArchitect.LOG.error("Could not report the terminal state of the move for projection "
+                + projection.getId() + " (" + status + ")", failure);
+        }
+    }
+
+    @Override
+    public void abortWithoutRollback() {
+        if (stage == Stage.DONE) {
+            return;
+        }
+        stage = Stage.DONE;
+        aborted = true;
+    }
+
+    @Override
+    public void closeLedger() {
+        try {
+            originals.close();
+        } catch (IOException failure) {
+            QzArchitect.LOG.warn("Could not release the move rollback ledger", failure);
+        }
+    }
+
+    @Override
+    public long requestId() {
+        return projection.getId();
+    }
+
+    @Override
+    public String scopeDescription() {
+        return sourceBounds.minX() + "," + sourceBounds.minY() + "," + sourceBounds.minZ()
+            + ".." + sourceBounds.maxX() + "," + sourceBounds.maxY() + "," + sourceBounds.maxZ();
+    }
+
+    @Override
+    public File worldDirectory() {
+        return world.getSaveHandler().getWorldDirectory();
+    }
+
+    /** 停机回滚：没开始搬就不需要回滚。 */
+    @Override
+    public RollbackNotice rollbackImmediatelyForServerStop() {
+        if (!moveStarted) {
+            stage = Stage.DONE;
+            return null;
+        }
+        boolean failed = false;
+        for (long index = originals.size() - 1L; index >= 0L; index--) {
+            try {
+                RollbackLedger.Record original = originals.get(index);
+                if (!original.restoreBlock(world)) {
+                    failed = true;
+                }
+            } catch (IOException | RuntimeException | LinkageError failure) {
+                failed = true;
+                QzArchitect.LOG.error("Server-stop move rollback could not process record " + index, failure);
+            }
+        }
+        for (long index = originals.size() - 1L; index >= 0L; index--) {
+            try {
+                RollbackLedger.Record original = originals.get(index);
+                if (!original.restoreData(world)) {
+                    failed = true;
+                }
+            } catch (IOException | RuntimeException | LinkageError failure) {
+                failed = true;
+                QzArchitect.LOG.error("Server-stop move rollback finalization failed at " + index, failure);
+            }
+        }
+        stage = Stage.DONE;
+        if (failed) {
+            QzArchitect.LOG.error("Server-stop move rollback for projection {} was incomplete",
+                Long.valueOf(projection.getId()));
+        }
+        return new RollbackNotice(
+            player.getCommandSenderName(),
+            projection.getDimension(),
+            sourceBounds.minX(),
+            sourceBounds.minY(),
+            sourceBounds.minZ(),
+            sourceBounds.maxX(),
+            sourceBounds.maxY(),
+            sourceBounds.maxZ(),
+            movedBlocks,
+            failed,
+            System.currentTimeMillis());
+    }
+
+    @Override
+    public RollbackNotice incompleteRollbackNotice() {
+        return new RollbackNotice(
+            player.getCommandSenderName(),
+            projection.getDimension(),
+            sourceBounds.minX(),
+            sourceBounds.minY(),
+            sourceBounds.minZ(),
+            sourceBounds.maxX(),
+            sourceBounds.maxY(),
+            sourceBounds.maxZ(),
+            movedBlocks,
+            false,
+            System.currentTimeMillis());
+    }
+}

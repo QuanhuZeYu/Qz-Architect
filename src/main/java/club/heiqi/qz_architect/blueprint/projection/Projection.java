@@ -185,6 +185,21 @@ public final class Projection {
         this.total = total;
     }
 
+    /**
+     * 把投影搬到新位置（蓝图 §1.2 的「移动」）：锚点、姿态、层规格一起换。
+     *
+     * <p><b>为什么是一个方法而不是三个 setter</b>：三者共同决定作用域，分开设置会让作用域在两次调用
+     * 之间短暂自相矛盾（改了锚点还没改姿态时，它既不是旧位置也不是新位置）。落盘与视图同步都读作用域，
+     * 因此必须一次性换掉。</p>
+     */
+    public void moveTo(int originX, int originY, int originZ, OrthogonalTransform transform, LayerSpan layer) {
+        this.originX = originX;
+        this.originY = originY;
+        this.originZ = originZ;
+        this.transform = Objects.requireNonNull(transform, "transform");
+        this.layer = layer;
+    }
+
     public long getLastBatchId() {
         return lastBatchId;
     }

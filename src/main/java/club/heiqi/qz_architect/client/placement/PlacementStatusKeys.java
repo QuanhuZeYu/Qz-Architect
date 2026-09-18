@@ -63,6 +63,8 @@ public final class PlacementStatusKeys {
                 return "qz_architect.placement.result.world_changed";
             case SERVER_STORAGE_UNAVAILABLE:
                 return "qz_architect.placement.result.server_storage_unavailable";
+            case MOVE_OVERLAP:
+                return "qz_architect.placement.result.move_overlap";
             default:
                 return "qz_architect.placement.result.failed";
         }
@@ -120,6 +122,8 @@ public final class PlacementStatusKeys {
                 return "qz_architect.placement.projection.state.complete";
             case REMOVING:
                 return "qz_architect.placement.projection.state.removing";
+            case MOVING:
+                return "qz_architect.placement.projection.state.moving";
             default:
                 return "qz_architect.placement.projection.state.unknown";
         }

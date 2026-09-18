@@ -685,7 +685,8 @@ public final class BlueprintPlacementScreen extends McScreenBridge {
          * 只能靠猜。</p>
          *
          * <p><b>「移动」不在这一排</b>：它是世界内交互（像放置时那样拖动投影），与「移除投影」共用
-         * "流式匹配遍历作用域"机制但尚未落地——面板上不给一个按下去什么都不会发生的按钮。</p>
+         * 同一套遍历机制、服务端执行体已就绪；缺的是拖动交互，因此面板上暂不给这个按钮——
+         * 给一个按下去什么都不会发生的按钮比不给更糟。</p>
          */
         private SceneNode projectionConsole() {
             SceneNode column = SceneNode.column(8);

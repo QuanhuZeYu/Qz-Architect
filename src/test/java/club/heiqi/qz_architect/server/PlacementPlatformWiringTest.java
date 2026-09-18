@@ -291,26 +291,6 @@ public class PlacementPlatformWiringTest {
      *
      * <p>分批实施期间这是唯一的诚实做法：沉默会让客户端以为操作生效，而世界与投影都没变。</p>
      */
-    @Test
-    public void unimplementedOperationsReportNotImplemented() throws Exception {
-        File dir = temporaryDirectory();
-        ShellWorld world = world(0, dir);
-        ShellPlayer player = player(server("tester"), world, "tester", 0);
-        ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
-        useWorldDirectory(dir);
-
-        ReceiptRecorder created = new ReceiptRecorder();
-        manager().create(player, createRequest(0, false), created);
-        long id = created.receipt.getProjectionId();
-
-        // MOVE 带参数，因此用它的专用构造：协议层要求"移动必须给出新姿态"，
-        // 想用一个无参操作码糊过去会在编码前就被拒
-        ReceiptRecorder move = new ReceiptRecorder();
-        manager().operate(player, OperationRequest.move(
-            id, 1, 2, 3, OrthogonalTransform.identity(), null), move);
-        assertEquals(Status.NOT_IMPLEMENTED, move.status());
-        assertEquals("未实现的操作不得改变投影表", 1, projectionsOf(manager()).size());
-    }
 
     /**
      * 填充批次号必须严格递增：重复投递的旧批次不产生第二次建造。
@@ -700,6 +680,76 @@ public class PlacementPlatformWiringTest {
         assertEquals("投影必须留在表里", 1, projectionsOf(manager()).size());
         assertEquals("投影退回待填充", ProjectionState.MARKED,
             projectionsOf(manager()).get(Long.valueOf(id)).getState());
+    }
+
+    /**
+     * <b>移动投影：不重叠的目标必须被受理，并在跑完后更新锚点</b>（蓝图 §1.2）。
+     *
+     * <p>纯 JVM 里没有格"匹配"（状态解析要方块注册表），因此搬运体不动——本用例钉的是受理、
+     * `MOVING` 状态、以及终态把新锚点写回投影表。</p>
+     */
+    @Test
+    public void moveIsAcceptedToANonOverlappingTargetAndUpdatesTheAnchor() throws Exception {
+        File dir = temporaryDirectory();
+        ShellWorld world = world(0, dir);
+        ShellPlayer player = player(server("tester"), world, "tester", 0);
+        ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
+        useWorldDirectory(dir);
+        TerminalRecorder terminal = new TerminalRecorder();
+        setTerminalReceipt(terminal);
+
+        ReceiptRecorder created = new ReceiptRecorder();
+        manager().create(player, createRequest(0, false), created);
+        long id = created.receipt.getProjectionId();
+
+        ReceiptRecorder moved = new ReceiptRecorder();
+        manager().operate(player, OperationRequest.move(
+            id, 64, 64, 64, OrthogonalTransform.identity(), null), moved);
+        assertEquals("不重叠的移动必须被受理", Status.SUCCESS, moved.status());
+        assertEquals("受理后投影进入移动中", ProjectionState.MOVING,
+            projectionsOf(manager()).get(Long.valueOf(id)).getState());
+
+        for (int tick = 0; tick < 64; tick++) {
+            manager().onServerTick(tick());
+        }
+
+        Projection after = projectionsOf(manager()).get(Long.valueOf(id));
+        assertNotNull("移动成功后投影必须留在表里", after);
+        assertEquals("移动成功后锚点必须更新", 64, after.getOriginX());
+        assertEquals("移动前是待填充，移动后仍是待填充", ProjectionState.MARKED, after.getState());
+        assertNotNull("必须有终态回执", terminal.receipt);
+        assertEquals(Operation.MOVE, terminal.receipt.getOperation());
+        assertEquals(Status.SUCCESS, terminal.receipt.getStatus());
+    }
+
+    /**
+     * <b>重叠的移动必须被拒绝，且不动投影</b>。
+     *
+     * <p>搬运是逐格进行的：重叠时"先搬哪一格"会改变结果（把 A 格搬到 B 格、而 B 格还没搬走 ⇒ B 的
+     * 内容被覆盖）。给不出单一正确解的操作不该被受理——拒绝比"随便选一种顺序"诚实。</p>
+     */
+    @Test
+    public void moveIsRejectedWhenTheTargetOverlaps() throws Exception {
+        File dir = temporaryDirectory();
+        ShellWorld world = world(0, dir);
+        ShellPlayer player = player(server("tester"), world, "tester", 0);
+        ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
+        useWorldDirectory(dir);
+
+        ReceiptRecorder created = new ReceiptRecorder();
+        manager().create(player, createRequest(0, false), created);
+        long id = created.receipt.getProjectionId();
+
+        ReceiptRecorder overlap = new ReceiptRecorder();
+        manager().operate(player, OperationRequest.move(
+            id, 8, 64, 8, OrthogonalTransform.identity(), null), overlap);
+
+        assertEquals("重叠必须如实拒绝", Status.MOVE_OVERLAP, overlap.status());
+        assertEquals("被拒绝的移动不得改变投影状态", ProjectionState.MARKED,
+            projectionsOf(manager()).get(Long.valueOf(id)).getState());
+        assertEquals("被拒绝的移动不得改变锚点", 0,
+            projectionsOf(manager()).get(Long.valueOf(id)).getOriginX());
+        assertTrue("被拒绝的移动不得留下在途作业", jobsOf(manager()).isEmpty());
     }
 
     /** 终态回执端口的记录器。 */

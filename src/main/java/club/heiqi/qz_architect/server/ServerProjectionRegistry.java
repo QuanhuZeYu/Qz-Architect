@@ -23,6 +23,7 @@ import club.heiqi.qz_architect.blueprint.placement.PlacementBounds;
 import club.heiqi.qz_architect.blueprint.placement.PlacementMode;
 import club.heiqi.qz_architect.blueprint.placement.PlacementScope;
 import club.heiqi.qz_architect.blueprint.placement.ScopedPlacementCursor;
+import club.heiqi.qz_architect.blueprint.transform.OrthogonalTransform;
 import club.heiqi.qz_architect.blueprint.transform.TransformedDimensions;
 import club.heiqi.qz_architect.integration.ServerPlacementConfig;
 import club.heiqi.qz_architect.integration.minecraft.DecodeLimits;
@@ -403,11 +404,7 @@ public final class ServerProjectionRegistry {
                 remove(player, projection, sink);
                 return;
             case MOVE:
-                // 「移动」（投影连同已放置的块一起移动）与「移除投影」共用"流式匹配遍历作用域"机制，
-                // 但它还要求把已放置的块搬到新位置；在它落地之前如实回"未实现"——
-                // 静默成功会让客户端以为投影动了，而世界与投影都没有变化。
-                receiptQuietly(sink, operationReceipt(
-                    request.getOperation(), Status.NOT_IMPLEMENTED, projection.getId()));
+                move(player, projection, request, sink);
                 return;
             default:
                 throw new AssertionError(request.getOperation());
@@ -710,6 +707,177 @@ public final class ServerProjectionRegistry {
             receiptQuietly(sink, operationReceipt(
                 Operation.REMOVE, Status.SERVER_STORAGE_UNAVAILABLE, projectionId));
         }
+    }
+
+    /**
+     * 移动投影：把投影连同它已经建造出来的块一起搬到新位置（蓝图 §1.2）。
+     *
+     * <p><b>逐格冲突检查不在这里</b>：那是几十万格的遍历，放在受理点会卡住主线程——它属于执行器的
+     * 预检相位（与建造把逐格冲突检查放进 PREFLIGHT 同一条理由）。受理点只做三件便宜的事：
+     * 重叠检测（两次 AABB 相交判断）、新区块加载、以及把状态落盘。</p>
+     *
+     * <p><b>重叠为什么直接拒绝</b>：搬运逐格进行，重叠时"先搬哪一格"会改变结果——把 A 格搬到 B 格
+     * 而 B 格还没搬走，B 的内容就被覆盖了。给不出单一正确解的操作不该被受理；玩家可以分几步移。</p>
+     */
+    private void move(
+        EntityPlayerMP player, Projection projection, OperationRequest request, ReceiptSink sink) {
+        if (!projection.getOwnerId().equals(ownerIdOf(player))) {
+            QzArchitect.LOG.warn("Rejected a projection move for " + projection.getId() + " from "
+                + player.getCommandSenderName() + " (not the owner)");
+            receiptQuietly(sink, operationReceipt(Operation.MOVE, Status.OWNER_ONLY, projection.getId()));
+            return;
+        }
+        ProjectionJob running = jobs.remove(Long.valueOf(projection.getId()));
+        if (running != null) {
+            running.abortWithoutRollback();
+            running.closeLedger();
+        }
+        if (player.worldObj == null
+            || player.dimension != projection.getDimension()
+            || !(player.worldObj instanceof WorldServer)) {
+            receiptQuietly(sink, operationReceipt(Operation.MOVE, Status.WORLD_CHANGED, projection.getId()));
+            return;
+        }
+        final WorldServer world = (WorldServer) player.worldObj;
+        final long projectionId = projection.getId();
+        final ProjectionState previousState = projection.getState();
+        try {
+            Blueprint blueprint = PlacementBlueprints.decode(projection.getQzbp(), ServerPlacementConfig.decodePolicy());
+            // 源作用域：投影当前的位置
+            TransformedPlacementCursor sourceTransformed = new TransformedPlacementCursor(
+                blueprint, projection.getTransform(), stateAdapter);
+            PlacementScope sourceScope = resolveScope(projection.getLayer(), sourceTransformed.getDimensions());
+            ScopedPlacementCursor sourceCursor = new ScopedPlacementCursor(sourceTransformed, sourceScope);
+            PlacementBounds sourceBounds = PlacementBounds.at(
+                projection.getOriginX() + (int) sourceScope.offsetX(),
+                projection.getOriginY() + (int) sourceScope.offsetY(),
+                projection.getOriginZ() + (int) sourceScope.offsetZ(),
+                sourceCursor.getDimensions().getSizeX(),
+                sourceCursor.getDimensions().getSizeY(),
+                sourceCursor.getDimensions().getSizeZ());
+            // 目标作用域：请求给的位置（尺寸一律以服务端自己的变换结果为准）
+            TransformedPlacementCursor targetTransformed = new TransformedPlacementCursor(
+                blueprint, request.getTransform(), stateAdapter);
+            PlacementScope targetScope = resolveScope(request.getLayer(), targetTransformed.getDimensions());
+            ScopedPlacementCursor targetCursor = new ScopedPlacementCursor(targetTransformed, targetScope);
+            PlacementBounds targetBounds = PlacementBounds.at(
+                request.getOriginX() + (int) targetScope.offsetX(),
+                request.getOriginY() + (int) targetScope.offsetY(),
+                request.getOriginZ() + (int) targetScope.offsetZ(),
+                targetCursor.getDimensions().getSizeX(),
+                targetCursor.getDimensions().getSizeY(),
+                targetCursor.getDimensions().getSizeZ());
+            if (intersects(sourceBounds, targetBounds)) {
+                receiptQuietly(sink, operationReceipt(Operation.MOVE, Status.MOVE_OVERLAP, projectionId));
+                return;
+            }
+            if (!allChunksLoaded(world, targetBounds)) {
+                receiptQuietly(sink, operationReceipt(Operation.MOVE, Status.CHUNK_UNLOADED, projectionId));
+                return;
+            }
+            MovingJob job = new MovingJob(
+                player,
+                projection,
+                world,
+                sourceBounds,
+                sourceCursor,
+                targetBounds,
+                targetCursor,
+                MinecraftBlockIdentity.INSTANCE,
+                stateAdapter,
+                tileEntityAdapter,
+                new ProjectionSettled() {
+
+                    @Override
+                    public void settled(Status status, long movedBlocks, ResultDetail detail) {
+                        onMoveSettled(
+                            player,
+                            projectionId,
+                            status,
+                            movedBlocks,
+                            detail,
+                            request.getOriginX(),
+                            request.getOriginY(),
+                            request.getOriginZ(),
+                            request.getTransform(),
+                            request.getLayer(),
+                            previousState);
+                    }
+                });
+            jobs.put(Long.valueOf(projectionId), job);
+            projection.setState(ProjectionState.MOVING);
+            if (!persist(projection, "accepting a move")) {
+                jobs.remove(Long.valueOf(projectionId));
+                job.closeLedger();
+                projection.setState(previousState);
+                receiptQuietly(sink, operationReceipt(
+                    Operation.MOVE, Status.SERVER_STORAGE_UNAVAILABLE, projectionId));
+                return;
+            }
+            receiptQuietly(sink, operationReceipt(Operation.MOVE, Status.SUCCESS, projectionId));
+            broadcastView();
+        } catch (StackOverflowError failure) {
+            QzArchitect.LOG.warn("Rejected move of projection " + projectionId + ": decoding blew the stack",
+                failure);
+            receiptQuietly(sink, operationReceipt(Operation.MOVE, Status.MALFORMED_BLUEPRINT, projectionId));
+        } catch (IOException | RuntimeException | LinkageError failure) {
+            if (failure instanceof IllegalArgumentException) {
+                receiptQuietly(sink, operationReceipt(Operation.MOVE, Status.OUT_OF_BOUNDS, projectionId));
+                return;
+            }
+            QzArchitect.LOG.error("Rejected move of projection " + projectionId, failure);
+            receiptQuietly(sink, operationReceipt(
+                Operation.MOVE, Status.SERVER_STORAGE_UNAVAILABLE, projectionId));
+        }
+    }
+
+    /**
+     * 一次移动执行的终态。
+     *
+     * <p><b>成功 = 块已在新位置 ⇒ 更新投影的锚点 / 姿态 / 层规格并落盘</b>，状态回到移动前那一档
+     *（已建成的仍是已完成，待填充的仍是待填充）。</p>
+     *
+     * <p><b>失败 = 世界已回滚 ⇒ 投影参数一个字都不改</b>，状态退回"待填充"：块还在原处，
+     * 玩家可以重试或改走别的操作。</p>
+     */
+    private void onMoveSettled(
+        EntityPlayerMP player,
+        long projectionId,
+        Status status,
+        long movedBlocks,
+        ResultDetail detail,
+        int originX,
+        int originY,
+        int originZ,
+        OrthogonalTransform transform,
+        LayerSpan layer,
+        ProjectionState previousState) {
+        ProjectionJob job = jobs.remove(Long.valueOf(projectionId));
+        if (job != null) {
+            job.closeLedger();
+        }
+        Projection projection = projections.get(Long.valueOf(projectionId));
+        if (projection == null || projection.getState() != ProjectionState.MOVING) {
+            return;
+        }
+        if (status == Status.SUCCESS) {
+            projection.moveTo(originX, originY, originZ, transform, layer);
+            projection.setState(previousState);
+        } else {
+            QzArchitect.LOG.warn("Move of projection " + projectionId + " ended with " + status);
+            projection.setState(ProjectionState.MARKED);
+        }
+        projection.setProgress(0L, 0L);
+        persist(projection, "settling a move as " + status);
+        broadcastView();
+        notifySettled(player, Operation.MOVE, projectionId, status, detail);
+    }
+
+    /** 两个作用域 AABB 是否相交（含边界相接——相接时搬运同样会自我覆盖）。 */
+    private static boolean intersects(PlacementBounds first, PlacementBounds second) {
+        return first.minX() <= second.maxX() && second.minX() <= first.maxX()
+            && first.minY() <= second.maxY() && second.minY() <= first.maxY()
+            && first.minZ() <= second.maxZ() && second.minZ() <= first.maxZ();
     }
 
     /**
