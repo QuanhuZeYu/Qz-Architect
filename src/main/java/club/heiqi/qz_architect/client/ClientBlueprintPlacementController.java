@@ -612,12 +612,10 @@ public final class ClientBlueprintPlacementController {
             requestId = 1L;
         }
         session.beginSubmit(requestId);
-        projectionView = null;
-        currentProjectionId = 0L;
+        // 只清"这一次提交"的读数：投影视图与"当前投影"是服务端投影表的镜像，不属于本地会话
+        // （清了会让刚创建的投影被忘掉，见 clearSession 的说明）
         placementProgress = null;
         lastFailureDetail = ResultDetail.none();
-        projectionView = null;
-        currentProjectionId = 0L;
         refreshScreen("qz_architect.placement.status.submitting");
         PlacementBounds bounds = session.getBounds();
         byte[] qzbp = session.getQzbp();
@@ -919,11 +917,34 @@ public final class ClientBlueprintPlacementController {
         if (currentProjectionId > 0L && !containsProjection(view, currentProjectionId)) {
             currentProjectionId = 0L;
         }
-        if (currentProjectionId <= 0L && !view.getProjections().isEmpty()) {
-            // 本地没有"当前投影"时（刚登录、或投影是别人建的），取服务端列表的第一项作为默认目标；
-            // 批 A2 的投影控制台面板会把它换成显式列表选择
-            currentProjectionId = view.getProjections().get(0).getId();
+        if (currentProjectionId <= 0L) {
+            currentProjectionId = pickOwnProjection(view);
         }
+    }
+
+    /**
+     * 本地没有"当前投影"时挑一个默认目标：<b>只挑自己的</b>（归属者名 == 本机玩家名），
+     * 多个里取 id 最大的那个（最新创建）。
+     *
+     * <p><b>为什么不取列表第一项</b>：多投影并存时第一项可能是别人最旧的投影，而权限默认开放——
+     * 面板上的「填充建造」会拿自己的材料去打别人的投影。目标错位比"没有目标"难排查得多，
+     * 因此宁可留空（面板显示"当前没有投影"、按钮点了给提示）也不替玩家猜一个不是他的。
+     * 批 A2 的投影控制台面板会把它换成显式列表选择。</p>
+     *
+     * @return 当前玩家自己最新的投影 id；没有则 0
+     */
+    private long pickOwnProjection(View view) {
+        String self = minecraft.thePlayer == null ? null : minecraft.thePlayer.getCommandSenderName();
+        if (self == null) {
+            return 0L;
+        }
+        long latest = 0L;
+        for (ProjectionReadout readout : view.getProjections()) {
+            if (self.equals(readout.getOwnerName()) && readout.getId() > latest) {
+                latest = readout.getId();
+            }
+        }
+        return latest;
     }
 
     /**
@@ -1247,12 +1268,12 @@ public final class ClientBlueprintPlacementController {
         sessionWorld = null;
         placementScreen = null;
         ghostStats = PlacementGhostStats.EMPTY;
-        projectionView = null;
-        currentProjectionId = 0L;
         placementProgress = null;
         lastFailureDetail = ResultDetail.none();
-        projectionView = null;
-        currentProjectionId = 0L;
+        // **不清投影视图与"当前投影"**：它们是服务端投影表的本地镜像，不是本地会话状态。
+        // 清掉的话，刚创建成功的投影会立刻被自己忘掉，面板只能靠"视图第一项"重新猜一个目标
+        // （第 53 路审查 I5：多投影并存时会猜中别人最旧的那份）。视图由服务端同步持续刷新，
+        // 里面没有的投影会自动被 onProjectionView 校正掉。
     }
 
     /**

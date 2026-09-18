@@ -165,18 +165,59 @@ public final class ServerProjectionRegistry {
         loadProjections();
     }
 
-    /** 从世界目录装载投影表（损坏文件按既有"隔离旧文件"口径处理，见 {@link ProjectionStore}）。 */
+    /**
+     * 从世界目录装载投影表（损坏文件按既有"隔离旧文件"口径处理，见 {@link ProjectionStore}）。
+     *
+     * <p><b>装载时必须把 {@code BUILDING} 退回 {@code MARKED}</b>：建造执行器<b>不跨重启</b>——它绑着
+     * 世界、回滚账本与发起玩家，进程一停就没了。磁盘上的 {@code BUILDING} 因此只说明"上次没走正常停机"；
+     * 若原样装载，那份投影既没有执行器推进、又过不了 {@link #fill} 的状态闸门，玩家只能取消它
+     * （而取消按不变量 P4 保留已放置的方块、不退材料）。退回待填充后可以重新填充：建造会按蓝图重放，
+     * 已经摆对的格子由 {@code matchesDesired} 跳过。</p>
+     *
+     * <p>进度读数（done/total）同时归零：它是<b>运行态</b>读数，重启后没有可续的执行位置。
+     * 留着一个上一轮的数字比清零更容易误导——面板会显示"建造中 128/4096"，而其实什么都没在跑。</p>
+     */
     private void loadProjections() {
         projections.clear();
         long highest = 0L;
+        int interrupted = 0;
         for (Projection projection : ProjectionStore.loadAll(worldDirectory)) {
+            if (projection.getState() == ProjectionState.BUILDING) {
+                projection.setState(ProjectionState.MARKED);
+                projection.setProgress(0L, 0L);
+                interrupted++;
+                persist(projection, "resetting an interrupted build on load");
+            }
             projections.put(Long.valueOf(projection.getId()), projection);
             highest = Math.max(highest, projection.getId());
         }
         nextProjectionId = highest + 1L;
+        if (interrupted > 0) {
+            QzArchitect.LOG.warn("Reset " + interrupted + " blueprint projection(s) that were still BUILDING"
+                + " when the server last stopped; they are back to awaiting fill");
+        }
         if (!projections.isEmpty()) {
             QzArchitect.LOG.info("Loaded " + projections.size() + " blueprint projection(s) from the world save");
         }
+    }
+
+    /**
+     * 落盘一份投影，失败时如实记 ERROR。
+     *
+     * <p><b>返回值必须检查</b>：落盘失败意味着内存与磁盘分叉——内存里已经 COMPLETE/MARKED，
+     * 磁盘上还停在 BUILDING，下次启动会按 {@link #loadProjections()} 的口径把它退回"待填充"。
+     * 不记日志的话这次分叉在服务端毫无痕迹（{@link ProjectionStore} 内部那条 ERROR 说明不了
+     * 它影响的是哪一份投影、发生在哪一步）。</p>
+     *
+     * @return 是否写盘成功
+     */
+    private boolean persist(Projection projection, String what) {
+        if (ProjectionStore.save(worldDirectory, projection)) {
+            return true;
+        }
+        QzArchitect.LOG.error("Could not persist blueprint projection " + projection.getId()
+            + " after " + what + "; the in-memory state is ahead of the world save");
+        return false;
     }
 
     public synchronized void register() {
@@ -264,9 +305,9 @@ public final class ServerProjectionRegistry {
                 request.isForce(),
                 qzbp,
                 System.currentTimeMillis());
-            if (!ProjectionStore.save(worldDirectory, projection)) {
-                // 落盘失败 = 投影没有跨会话保障，受理就是撒谎：必须拒绝，且用独立状态码，
-                // 否则玩家会以为是自己的蓝图有问题而反复重试（真因在服务端存储）
+            // 落盘失败 = 投影没有跨会话保障，受理就是撒谎：必须拒绝，且用独立状态码，
+            // 否则玩家会以为是自己的蓝图有问题而反复重试（真因在服务端存储）
+            if (!persist(projection, "create")) {
                 receiptQuietly(sink, Receipt.created(Status.SERVER_STORAGE_UNAVAILABLE, 0L, request.getRequestId()));
                 return;
             }
@@ -402,12 +443,16 @@ public final class ServerProjectionRegistry {
             // 回滚依据（溢出账本）建不出来 = 这次建造没有安全网，**必须拒绝**。
             // 独立状态码：文案指向"服务端存储"而不是"蓝图无效"，否则玩家会反复缩小蓝图重试
             jobs.put(Long.valueOf(projectionId), job);
+            long previousBatchId = projection.getLastBatchId();
             projection.setLastBatchId(request.getBatchId());
             projection.setState(ProjectionState.BUILDING);
-            if (!ProjectionStore.save(worldDirectory, projection)) {
+            if (!persist(projection, "accepting fill " + request.getBatchId())) {
+                // 回退必须是**整份**的：只退 state 不退幂等键会留下部分提交——
+                // 磁盘上没有这次填充，内存里却记着"这个批次已经受理过"
                 jobs.remove(Long.valueOf(projectionId));
                 job.closeLedger();
                 projection.setState(ProjectionState.MARKED);
+                projection.setLastBatchId(previousBatchId);
                 receiptQuietly(sink, Receipt.operated(Operation.FILL, Status.SERVER_STORAGE_UNAVAILABLE, projectionId));
                 return;
             }
@@ -445,18 +490,19 @@ public final class ServerProjectionRegistry {
             receiptQuietly(sink, Receipt.operated(Operation.CANCEL, Status.OWNER_ONLY, projection.getId()));
             return;
         }
+        // **先删档，再拔执行器**：反过来的话，删档失败时执行器已经拔掉、投影却还在表里且仍是 BUILDING
+        // ——又一种僵尸（既没人推进、也过不了填充的状态闸门），玩家得多点一次取消才能脱身。
+        // 先删档则失败路径前后一致：投影、执行器、磁盘三者都原样保留。
+        if (!ProjectionStore.delete(worldDirectory, projection.getId())) {
+            receiptQuietly(sink, Receipt.operated(Operation.CANCEL, Status.SERVER_STORAGE_UNAVAILABLE, projection.getId()));
+            return;
+        }
         BuildJob job = jobs.remove(Long.valueOf(projection.getId()));
         if (job != null) {
             job.abortForProjectionCancel();
             job.closeLedger();
         }
         projections.remove(Long.valueOf(projection.getId()));
-        if (!ProjectionStore.delete(worldDirectory, projection.getId())) {
-            // 文件删不掉 = 下次启动会把它读回来（投影"复活"）。如实回执，并把它放回表里保持一致
-            projections.put(Long.valueOf(projection.getId()), projection);
-            receiptQuietly(sink, Receipt.operated(Operation.CANCEL, Status.SERVER_STORAGE_UNAVAILABLE, projection.getId()));
-            return;
-        }
         receiptQuietly(sink, Receipt.operated(Operation.CANCEL, Status.SUCCESS, projection.getId()));
         broadcastView();
     }
@@ -483,7 +529,7 @@ public final class ServerProjectionRegistry {
                 + " at " + detail.getX() + "," + detail.getY() + "," + detail.getZ());
         }
         projection.setState(status == Status.SUCCESS ? ProjectionState.COMPLETE : ProjectionState.MARKED);
-        ProjectionStore.save(worldDirectory, projection);
+        persist(projection, "settling a build as " + status);
         broadcastView();
     }
 
@@ -542,7 +588,7 @@ public final class ServerProjectionRegistry {
      * 解析层规格为服务端作用域。
      *
      * <p>wire 上不带尺寸：尺寸一律以服务端自己的变换结果为准；越界由 {@link PlacementScope#of}
-     * 抛 IllegalArgumentException，经 submit 的兜底分支映射为 OUT_OF_BOUNDS（请求级、零写入）。</p>
+     * 抛 IllegalArgumentException，经 create / fill 的兜底分支映射为 OUT_OF_BOUNDS（请求级、零写入）。</p>
      *
      * @param layer      层规格；null 表示满域
      * @param dimensions 服务端解析出的变换后尺寸
@@ -641,7 +687,7 @@ public final class ServerProjectionRegistry {
         Projection projection = projections.get(Long.valueOf(job.requestId()));
         if (projection != null && projection.getState() == ProjectionState.BUILDING) {
             projection.setState(ProjectionState.MARKED);
-            ProjectionStore.save(worldDirectory, projection);
+            persist(projection, "the server-stop rollback");
         }
         if (notice != null && !RollbackNoticeStore.append(directory, notice)) {
             // 留痕写不进去 = 玩家下次登录收不到告知（属静默数据变更），必须留 ERROR（第 50 路审查 O-2）
@@ -827,8 +873,8 @@ public final class ServerProjectionRegistry {
         void settled(Status status, long changedBlocks, ResultDetail detail);
     }
 
-    // 可见性为包内：同包用例（PlacementStageWireCodeTest）要按名字核对线上码表，
-    // 那是跨端契约，必须能被独立核对（同包新增调用点仍需评审，生产代码不要绕开 submit 入口）
+    // 可见性为包内：同包用例（而非 private）：同包用例要驱动真实的建造阶段机（注入状态解析端口），
+    // 才能在没有方块注册表的纯 JVM 里跑完整条流水线。生产代码只有 fill 一个构造点；
     static final class BuildJob {
 
         /**
@@ -963,8 +1009,8 @@ public final class ServerProjectionRegistry {
         private int progressTicks;
 
         // 可见性为包内（而非 private）：同包的 BuildJobTest 要构造真实作业并注入状态解析端口，
-        // 才能在没有方块注册表的纯 JVM 里驱动整条流水线。生产代码只有 submit 一个构造点；
-        // 同包新增调用点必须走评审——绕过 submit 就绕过了作用域 / 上限 / 队忙 / 区块预检。
+        // 才能在没有方块注册表的纯 JVM 里驱动整条流水线。生产代码只有 fill 一个构造点；
+        // 同包新增调用点必须走评审——绕过 fill 就绕过了投影表 / 状态闸门 / 幂等键 / 区块预检。
         BuildJob(
             EntityPlayerMP player,
             Projection projection,
@@ -989,7 +1035,7 @@ public final class ServerProjectionRegistry {
             this.itemCostResolver = itemCostResolver;
             this.settled = settled;
             // 回滚依据的溢出件在作业建立时就创建：拿不到世界目录或建不出临时件时**不该开始作业**
-            // （回滚依据缺失 = 失败事务无法还原），这一失败挡在受理点，由 submit 的兜底映射成状态码
+            // （回滚依据缺失 = 失败事务无法还原），这一失败挡在受理点，由 fill 的兜底映射成状态码
             this.originals = new RollbackLedger(world.getSaveHandler().getWorldDirectory().toPath(), blockIdentity);
             // 作业一建好就进入读世界阶段（与捕获侧同形：CREATED 不停留）
             lifecycle.advanceTo(BlueprintJobStage.SCANNING);
@@ -1152,6 +1198,10 @@ public final class ServerProjectionRegistry {
             }
             progressTicks = 0;
             lastProgressStage = stage;
+            // 进度**同时**写回投影与广播 realtime 帧，两条通道各管一段：realtime 帧要求新鲜度、可丢；
+            // 投影表里的 done/total 是视图同步的内容，玩家重登或任何一次视图刷新后看到的就是它。
+            // 只广播不写回的话，视图里的进度永远是 0（第 53 路审查 I2 实测：面板恒显示 0/0）。
+            projection.setProgress(positionIndex, cursor.getVolume());
             // 进度按**投影**上报（不再是"作业请求 id + 阶段"）：多投影并存时，读数必须能归属到
             // 具体投影，客户端面板才能把进度画到正确的那一行。阶段码不再上线——投影状态与总格数
             // 足以表达"建到哪了"，多一个跨端阶段枚举只会多一处需要同步的契约。
@@ -1162,7 +1212,7 @@ public final class ServerProjectionRegistry {
         /**
          * 把作业期异常归类成状态码。
          *
-         * <p><b>必须与 {@code submit} 的 catch 链同源</b>：同一个异常在"受理期解码"与"作业期解码"
+         * <p><b>必须与 {@code create} / {@code fill} 的 catch 链同源</b>：同一个异常在"受理期解码"与"作业期解码"
          * 两个时点抛出，不能给出两种状态码。此前只认 {@link MalformedBlueprintException}，
          * 于是 {@link BlueprintTooLargeException}（调大限额可解决）在作业期被降级成
          * {@code PLACEMENT_FAILED}，玩家看到的文案从"蓝图超限"变成"放置失败/已回滚"——
@@ -1806,23 +1856,6 @@ public final class ServerProjectionRegistry {
 
         /** @return 该作业所在世界的存档目录（回滚留痕落在其下的 qz_architect/） */
         /** @return 本次作业的请求 id（停机日志用：没有它就无法定位是哪次放置） */
-        /**
-         * @return 该作业是否属于这个发起者（取消归属判定）。
-         *
-         * <p>按 UUID 比而不是按名字：名字比较大小写不敏感、且依赖服务端设置的名字字符串；UUID 是登录握手
-         * 给出的稳定身份（与 {@code ServerBlueprintLimitRegistry} 的按玩家状态同一口径）。</p>
-         *
-         * <p><b>与 {@code submit} 的口径差（第 50 路审查 O-3 要求写明）</b>：{@code submit} 的 OWNER_ONLY
-         * 闸门比的是<b>房主显示名</b>（{@code equalsIgnoreCase}），这里比的是<b>账号 UUID</b>。二者在
-         * 1.7.10 的生产路径上不会打架——{@code getUniqueID()} 恒非 null 且同一账号稳定（审查已按源码核实），
-         * 因此不存在「能提交却取消不了」的现实组合；唯一理论组合是离线模式下的同名不同大小写，那种情况下
-         * 提交会先被队忙挡下、作业下一 tick 又因 {@code WORLD_CHANGED} 自愈。</p>
-         */
-        boolean matchesOwner(EntityPlayerMP requester) {
-            return requester != null && player != null
-                && player.getUniqueID() != null && player.getUniqueID().equals(requester.getUniqueID());
-        }
-
         /**
          * 本执行器服务的投影 id。
          *

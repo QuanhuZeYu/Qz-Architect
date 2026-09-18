@@ -154,6 +154,34 @@ public class PlacementJobTest {
     }
 
     /**
+     * <b>建造进度必须写回投影</b>（第 53 路审查 I2 的定点防线）。
+     *
+     * <p>进度有两条通道：realtime 帧（可丢、要新鲜度）与投影表里的 done/total（视图同步的内容）。
+     * 只发帧不写回的话，视图里的进度永远是 0——玩家重登或任何一次视图刷新后，面板显示 0/0。</p>
+     */
+    @Test
+    public void progressIsWrittenBackToTheProjection() throws Exception {
+        File dir = Files.createTempDirectory("placement-job-test").toFile();
+        ShellServer server = server("tester");
+        ShellWorld world = world(0, dir);
+        ShellPlayer player = player(server, world, "tester", 0);
+        ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
+        Projection target = forcedProjection();
+        BuildJob job = job(player, world, target, new FakeCursor(2, 2, 2),
+            state -> new ResolvedState(SHELL_BLOCK, 0));
+
+        job.step();
+
+        // 判据取"总量被写回 + 已完成格数与执行器游标一致"，不取"done > 0"：
+        // 相位切换时执行器会把游标归零（PREFLIGHT 走完进 SNAPSHOT 就是这种情况），
+        // 那一刻写回本来就是 0——用 done > 0 断言会把"相位边界"误判成"没写回"
+        assertEquals("进度必须写回投影：总量 = 作用域体积", 8L, target.getTotal());
+        assertEquals("写回的已完成格数必须与执行器游标同一时刻一致",
+            ((Long) readField(job, "positionIndex")).longValue(), target.getDone());
+        job.closeLedger();
+    }
+
+    /**
      * <b>成功收口前必须恰好扣一次材料</b>——{@code PlacementModeAdapter.consume} 是唯一真正扣物品的地方，
      * 也是审查 46 的存活变异 {@code M24「成功不扣材料」} 的落点。
      *

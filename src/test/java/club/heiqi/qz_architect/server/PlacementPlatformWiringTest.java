@@ -396,6 +396,45 @@ public class PlacementPlatformWiringTest {
         assertEquals("tester", remaining.get(0).getPlayerName());
     }
 
+    /**
+     * <b>装载时把"建造中"退回"待填充"</b>（第 53 路审查 I1 的定点防线）。
+     *
+     * <p>建造执行器<b>不跨重启</b>（它绑着世界、回滚账本与发起玩家），所以磁盘上的 BUILDING 只说明
+     * "上次没走正常停机"。若原样装载，那份投影既没有执行器推进、又过不了 fill 的状态闸门，
+     * 玩家只能取消它——而取消按不变量 P4 保留已放置的方块、不退材料。</p>
+     *
+     * <p>用反射直调 {@code loadProjections} 而不是 {@code onServerStarted}：后者还要从
+     * {@code MinecraftServer.worldServers} 取世界目录，空壳服务端上那条路依赖更多夹具；
+     * 本用例要钉的是装载这一步的降级判据本身。</p>
+     */
+    @Test
+    public void interruptedBuildsAreResetToMarkedOnLoad() throws Exception {
+        File dir = temporaryDirectory();
+        Projection projection = new Projection(
+            5L, "00000000-0000-0000-0000-0000000000aa", "Tester", 0, 0, 64, 0,
+            OrthogonalTransform.identity(), null, PlacementMode.STRICT, false, qzbp(), 0L);
+        projection.setState(ProjectionState.BUILDING);
+        projection.setProgress(128L, 4096L);
+        assertTrue("前置：磁盘上要有一份建造中的投影", ProjectionStore.save(dir, projection));
+        useWorldDirectory(dir);
+
+        invokeLoadProjections();
+
+        Projection loaded = projectionsOf(manager()).get(Long.valueOf(5L));
+        assertNotNull("投影必须被装载", loaded);
+        assertEquals("建造中必须退回待填充", ProjectionState.MARKED, loaded.getState());
+        assertEquals("运行态进度必须归零", 0L, loaded.getDone());
+        assertEquals("重写后的状态必须落盘", ProjectionState.MARKED,
+            ProjectionStore.loadAll(dir).get(0).getState());
+    }
+
+    private static void invokeLoadProjections() throws Exception {
+        java.lang.reflect.Method method =
+            ServerProjectionRegistry.class.getDeclaredMethod("loadProjections");
+        method.setAccessible(true);
+        method.invoke(manager());
+    }
+
     // ------------------------------------------------------------------ 装配
 
     private static ServerProjectionRegistry manager() {

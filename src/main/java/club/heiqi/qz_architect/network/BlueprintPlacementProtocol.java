@@ -884,7 +884,7 @@ public final class BlueprintPlacementProtocol {
         output.writeInt(receipt.getStatus().getCode());
         output.writeLong(receipt.getProjectionId());
         output.writeLong(receipt.getRequestId());
-        output.writeByte(receipt.getDetail().getKind().ordinal());
+        output.writeByte(detailKindCode(receipt.getDetail().getKind()));
         output.writeInt(receipt.getDetail().getX());
         output.writeInt(receipt.getDetail().getY());
         output.writeInt(receipt.getDetail().getZ());
@@ -910,15 +910,7 @@ public final class BlueprintPlacementProtocol {
         int y = input.readInt();
         int z = input.readInt();
         requireEof(input);
-        ResultDetail detail;
-        if (detailKind == ResultDetail.Kind.NONE.ordinal()) {
-            detail = ResultDetail.none();
-        } else if (detailKind == ResultDetail.Kind.POSITION.ordinal()) {
-            detail = ResultDetail.position(x, y, z);
-        } else {
-            throw new IOException("Unknown projection receipt detail kind: " + detailKind);
-        }
-        return new Receipt(operation, status, projectionId, requestId, detail);
+        return new Receipt(operation, status, projectionId, requestId, detailKindOf(detailKind, x, y, z));
     }
 
     /**
@@ -1124,6 +1116,42 @@ public final class BlueprintPlacementProtocol {
                 return ProjectionState.COMPLETE;
             default:
                 throw new IOException("Unknown projection state code: " + code);
+        }
+    }
+
+    /**
+     * 定位载荷形态 → 线上码。
+     *
+     * <p><b>显式映射</b>，与结果码 / 操作码 / 投影状态码同一条原则：跨端取值不由枚举声明顺序决定
+     * （在枚举中间插入一个形态会让所有旧端的解析静默错位，且错位方向取决于插入位置）。</p>
+     */
+    private static int detailKindCode(ResultDetail.Kind kind) {
+        switch (kind) {
+            case NONE:
+                return 0;
+            case POSITION:
+                return 1;
+            default:
+                throw new IllegalArgumentException("Unmapped receipt detail kind: " + kind);
+        }
+    }
+
+    /**
+     * @param code 线上码
+     * @param x    X（仅位置级使用）
+     * @param y    Y（仅位置级使用）
+     * @param z    Z（仅位置级使用）
+     * @return 定位载荷
+     * @throws IOException 未知码
+     */
+    private static ResultDetail detailKindOf(int code, int x, int y, int z) throws IOException {
+        switch (code) {
+            case 0:
+                return ResultDetail.none();
+            case 1:
+                return ResultDetail.position(x, y, z);
+            default:
+                throw new IOException("Unknown projection receipt detail kind: " + code);
         }
     }
 

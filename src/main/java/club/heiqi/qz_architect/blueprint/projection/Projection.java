@@ -165,7 +165,15 @@ public final class Projection {
         return total;
     }
 
-    /** 更新进度读数（建造执行器每个阶段批次调用一次）。 */
+    /**
+     * 更新进度读数（建造执行器每次上报进度时写回一次）。
+     *
+     * <p>它服务的是<b>视图同步</b>（列表里的 done/total）；realtime 进度帧另有一条通道、不经过这里。
+     * 只发帧不写回的话，任何一次视图刷新（含玩家重登）都会让面板回到 0/0。</p>
+     *
+     * <p>不落盘：进度是运行态读数，重启后没有可续的执行位置（装载时归零，见
+     * {@code ServerProjectionRegistry#loadProjections}）。</p>
+     */
     public void setProgress(long done, long total) {
         this.done = done;
         this.total = total;
