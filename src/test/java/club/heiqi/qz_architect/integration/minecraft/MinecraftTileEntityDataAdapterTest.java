@@ -382,19 +382,21 @@ public class MinecraftTileEntityDataAdapterTest {
      * <p><b>走"提前返回"支才叫单独压住</b>：{@code transformSkull(data, null, null)} 在读入后直接原样返回
      * 入参、<b>不经过写出预算</b>，因此这里的异常只可能来自读入侧——独立审查的变异实测：把读入判据的阈值
      * 放宽成 {@code Integer.MAX_VALUE}（文案不动），走 {@code (0,1)} 的断言仍会被<b>写出侧深度</b>接住而
-     * 全绿；换成提前返回支后该变异才被杀。同一份载荷、同样的报错文本，只有这条路径能把层分开。</p>
+     * 全绿；换成提前返回支后该变异才被杀。<b>准确边界</b>：同一份载荷、同样的报错文本，
+     * <b>静态变换入口内</b>只有这条路径能把读入层与写出层分开（{@code validate} / {@code i} /
+     * {@code uu(c)} 同样只走读入侧，但它们是别的入口——独立审查实测放宽读入深度阈值的全局变异被这四条
+     * 一起杀掉，所以别把本条读成"全仓唯一的分层手段"）。</p>
      */
     @Test
     public void oo2StaticTransformReadPathDepthNamesTheRuntimeKey() throws IOException {
         int depthLimit = ServerPlacementConfig.getMaxNbtDepth();
         NBTTagCompound deepInput = plainSkull();
         appendLevels(deepInput, depthLimit + 6);
-        assertTrue("前置：入参字节远小于写出预算，异常只可能来自深度判据",
+        // 前置只声明"字节很小"：提前返回支根本不查写出预算，这条路径上兜字节的是解码上限，
+        // 而本用例要钉的是深度层。原先这里还有一条与主断言逐字相同的 assertThrows——独立审查实测它
+        // 不提供任何鉴别力（删掉后，放宽读入深度阈值的变异仍被主断言杀掉），故删。
+        assertTrue("前置：入参字节很小（异常只可能来自读入深度判据，与写出预算无关）",
             payload(deepInput).length < 128 * 1024);
-        assertThrows("前置：这份入参的深度必须真的超限——走提前返回支时同样必须被拒（证明它不看写出预算）",
-            MalformedBlueprintException.class,
-            () -> MinecraftTileEntityDataAdapter.transformSkull(
-                new TileEntityData(payload(deepInput)), null, null));
 
         MalformedBlueprintException failure = assertThrows("静态路径读入侧深度超限必须被拒",
             MalformedBlueprintException.class,
@@ -725,6 +727,17 @@ public class MinecraftTileEntityDataAdapterTest {
      * 但它只是<b>结构约定</b>——把 {@code storageByteBudget} 或 {@code bindingLimit} 内部改回自己读运行态，
      * 全量用例<b>无一响应</b>（独立审查实测两个变异都存活，同时竞态复现率 4.05%）。这里直接传一个与运行态
      * <b>明显不同</b>的 wire 值，断言预算与文案都跟着参数走：内部一旦重读，两个断言立刻失败。</p>
+     *
+     * <p><b>这条防线的边界（如实登记，勿高估）</b>：它只覆盖 {@code storageByteBudget} /
+     * {@code bindingLimit} 两个<b>方法体内部</b>的重读。<b>生产调用点</b>（{@code encodeForStorage} /
+     * {@code transformSkull}）若被改回在调用处再读一次运行态，本用例<b>无法察觉</b>——单线程下重读取到
+     * 同一个值、文案依旧自洽，只有并发窗口才重现矛盾文案（独立审查的对照：调用点重读的变异下 40 万次
+     * 尝试出现 58 条自相矛盾文案，基线 0 条）。调用点的"读一次向下传"由结构事实（读取点唯一）与代码审查
+     * 保证，不用"接缝被压住"冒充"调用点被压住"。</p>
+     *
+     * <p><b>已知的不可分辨项（免下轮重复排查）</b>：静态变换路径与无参实例的深度来源文案<b>逐字相同</b>
+     * （两侧都是 {@code maxNbtDepth (N)}），因此把这两处来源"互换"在结构上无法用文案区分；能分辨的是任一侧
+     * 被换成"固定实例 / server limit"口径（独立审查实测这两种变异都被杀）。</p>
      */
     @Test
     public void vvStorageBudgetAndBindingComeFromThePassedWireLimitNotAReread() throws Exception {
@@ -793,7 +806,7 @@ public class MinecraftTileEntityDataAdapterTest {
             MalformedBlueprintException failure = assertThrows(
                 "运行态 wire 上限调小后，写出预算必须立刻跟着收紧（否则运维改了键却不见效）",
                 MalformedBlueprintException.class, () -> generousDecode.encodeForStorage(payload));
-            assertTrue("运行态解码键分支同样要有结尾契约：" + failure.getMessage(),
+            assertTrue("运行态 wire 键绑住预算时同样要有结尾契约：" + failure.getMessage(),
                 failure.getMessage().trim().endsWith(
                     "payload byte limit of 1024 (bound by maxTileEntityPayloadBytes (1024))"
                         + "; raise the limit or shrink the blueprint"));
@@ -898,6 +911,9 @@ public class MinecraftTileEntityDataAdapterTest {
     /** 「原样吐出给定 NBT」的探针实体 id（供无参实例的写出侧用例）。 */
     private static final String NBT_BACKED_ENTITY_ID = "qz_architect:test_nbt_backed_te";
 
+    /** 采集期插件接线用例专用的实体 id（{@code TileEntityCodecs} 按 id fail-fast，故必须独立）。 */
+    private static final String CAPTURE_WIRING_ENTITY_ID = "qz_architect:test_capture_wiring_te";
+
     static {
         // 注意：下面两个注册是**整个测试 JVM** 的（进程级单例）——探针实体映射与头颅插件都常驻。
         // 插件只在载荷带 QzMigrate / QzInflateOverWire 触发字段时动手，故不会影响其它测试类；
@@ -951,6 +967,125 @@ public class MinecraftTileEntityDataAdapterTest {
             setRuntimeWireLimit(originalWire);
             assertEquals("本用例改过运行态，finally 必须还原", originalWire, runtimeWireLimit());
         }
+    }
+
+    /**
+     * <b>无参实例（=仓内三条生产构造点用的形态）的读入字节判据既按运行态解码键、也按它的当前值</b>。
+     *
+     * <p>为什么需要它：本类此前的读入字节断言只盖住固定实例（{@code uu(a)}）、显式重载（{@code uu(c)}）、
+     * 静态变换（{@code pp}）与"(wire, decode] 区间必须放行"（{@code ss}），<b>无参实例这一格是空的</b>——
+     * 独立审查实测：把 {@code decode()} 传给读入判据的字节上限换成常量、或换成"无参实例直接不判"
+     * （阈值与来源各一个窄变异），全类 28 用例<b>全绿</b>。</p>
+     *
+     * <p>同时压住<b>相等边界</b>：{@code payload.length == 上限} 必须放行。做法是先把载荷长度测出来，
+     * 再把运行态解码键设成它本身——把 {@code >} 改成 {@code >=} 时这条放行断言失败。</p>
+     */
+    @Test
+    public void yyNoArgReadByteLimitFollowsTheRuntimeDecodeKeyAtItsBoundary() throws Exception {
+        long originalDecode = runtimeLongField("maxDecompressedTileEntityPayloadBytes");
+        try {
+            byte[] overLimit = payload(paddedSkull(64 * 1024));
+            setRuntimeLongField("maxDecompressedTileEntityPayloadBytes", 8192L);
+            MalformedBlueprintException failure = assertThrows(
+                "无参实例的读入字节上限必须按运行态解码键判",
+                MalformedBlueprintException.class, () -> ADAPTER.validate(new TileEntityData(overLimit)));
+            assertTrue("无参实例读入侧必须点名运行态解码键、且以判据段结尾：" + failure.getMessage(),
+                failure.getMessage().trim().endsWith(
+                    "exceeds the decode limit of 8192 (bound by maxDecompressedTileEntityPayloadBytes (8192))"
+                        + "; raise the limit or shrink the blueprint"));
+
+            // 阈值必须真的跟着运行态走（不是"总能拒"）：放宽到恰好等于载荷长度 ⇒ 相等边界必须放行
+            setRuntimeLongField("maxDecompressedTileEntityPayloadBytes", (long) overLimit.length);
+            ADAPTER.validate(new TileEntityData(overLimit));
+        } finally {
+            setRuntimeLongField("maxDecompressedTileEntityPayloadBytes", originalDecode);
+            assertEquals("本用例改过运行态解码键，finally 必须还原", originalDecode,
+                runtimeLongField("maxDecompressedTileEntityPayloadBytes"));
+        }
+    }
+
+    /**
+     * <b>写出侧字节预算的相等边界是包含的</b>：{@code payload.length == budget} 必须放行。
+     *
+     * <p>为什么需要它：把 {@code requireWithinStorageBudget} 的 {@code >} 改成 {@code >=} 此前
+     * <b>无人响应</b>——独立审查实测全类 28 用例全绿，而语义已经移位（恰好卡在预算上的载荷从"放行"
+     * 变成"拒收"）。预算的两个来源各压一次：构造器（固定实例）与运行态 wire 键。</p>
+     */
+    @Test
+    public void zzWriteByteBudgetAdmitsPayloadsExactlyAtTheLimit() throws Exception {
+        NBTTagCompound nbt = sample("test:te_exact_budget");
+        nbt.setByteArray("Pad", new byte[4096]);
+        int exact = payload(nbt).length;
+
+        // (a) 预算由构造器绑住（运行态 wire 远大于它）
+        assertEquals("固定实例的写出预算恰好等于载荷长度时必须放行",
+            exact, new MinecraftTileEntityDataAdapter(16, exact).encodeForStorage(nbt).getPayload().length);
+        assertThrows("少一字节必须拒收（否则上面的放行断言可能是空跑）",
+            MalformedBlueprintException.class,
+            () -> new MinecraftTileEntityDataAdapter(16, exact - 1).encodeForStorage(nbt));
+
+        // (b) 预算由运行态 wire 键绑住（实例给足解码上限）
+        long originalWire = runtimeWireLimit();
+        try {
+            setRuntimeWireLimit(exact);
+            assertEquals("运行态 wire 恰好等于载荷长度时必须放行",
+                exact, new MinecraftTileEntityDataAdapter(16, 8 * 1024 * 1024)
+                    .encodeForStorage(nbt).getPayload().length);
+            setRuntimeWireLimit(exact - 1L);
+            assertThrows("运行态 wire 少一字节必须拒收",
+                MalformedBlueprintException.class,
+                () -> new MinecraftTileEntityDataAdapter(16, 8 * 1024 * 1024).encodeForStorage(nbt));
+        } finally {
+            setRuntimeWireLimit(originalWire);
+            assertEquals("本用例改过运行态 wire，finally 必须还原", originalWire, runtimeWireLimit());
+        }
+    }
+
+    /**
+     * <b>深度判据的相等边界是包含的</b>：{@code depth == maxDepth} 必须放行、{@code depth == maxDepth + 1}
+     * 必须拒收。
+     *
+     * <p>为什么需要它：把 {@code NbtDepthScanner} 的 {@code depth > maxDepth} 改成 {@code >=}（收紧）
+     * 或 {@code depth > maxDepth + 1}（放宽）此前<b>两代都无人响应</b>（独立审查实测 28 用例全绿），
+     * 改变的是"上限含不含等于"这个对外可见的语义。深度口径见 {@code NbtDepthScanner}：根 tag 为第 1 层，
+     * 每进一层 compound / list 加 1，因此 {@code deep(id, L)} 的深度是 {@code L + 1}。</p>
+     */
+    @Test
+    public void aaaDepthLimitIsInclusiveNotOffByOne() throws IOException {
+        int levels = 12;
+        int depth = levels + 1;
+        byte[] deepPayload = payload(deep("test:te_depth_edge", levels));
+        assertTrue("前置：本例只压深度，载荷字节远小于字节上限", deepPayload.length < 4096);
+
+        ADAPTER.validate(new TileEntityData(deepPayload), depth, 1024 * 1024);
+        assertThrows("上限比真实深度少一层必须拒收（否则放行断言可能是空跑）",
+            MalformedBlueprintException.class,
+            () -> ADAPTER.validate(new TileEntityData(deepPayload), depth - 1, 1024 * 1024));
+        ADAPTER.validate(new TileEntityData(deepPayload), depth + 1, 1024 * 1024);
+    }
+
+    /**
+     * <b>采集全路径必须真的调用采集期插件</b>——{@code capture} 里 {@code applyCaptureCodec(nbt)} 这行接线。
+     *
+     * <p>为什么需要它：{@code b} 只直接调接缝、{@code l} 只压"插件产出过预算"、{@code n} 只压
+     * capture → encodeForStorage 的预算接线；把 {@code capture} 里那一行换回 {@code nbt} 时全类 28 用例
+     * <b>全绿</b>（独立审查实测）——"插件在采集期被调用"在生产入口上没有任何防线，插件可以静默失效。</p>
+     */
+    @Test
+    public void bbbCapturePathRunsTheCaptureCodec() throws IOException {
+        TileEntityCodecs.register(Collections.singletonList(CAPTURE_WIRING_ENTITY_ID),
+            new RecordingCodec("test:te-capture-wiring-plugin", true, false));
+
+        NBTTagCompound stored = new NBTTagCompound();
+        stored.setString("id", CAPTURE_WIRING_ENTITY_ID);
+        stored.setInteger("Payload", 7);
+        TileEntityData captured = new MinecraftTileEntityDataAdapter()
+            .capture(new StubWorld(new NbtBackedTileEntity(stored)), 1, 2, 3);
+
+        NBTTagCompound decoded = readNbt(captured.getPayload());
+        assertEquals("插件在采集期的产出必须出现在载荷里（否则 capture 没接上扩展点）",
+            1, decoded.getInteger("Normalized"));
+        assertEquals("实体身份不得被核心改变", CAPTURE_WIRING_ENTITY_ID, decoded.getString("id"));
     }
 
     /**
@@ -1171,7 +1306,14 @@ public class MinecraftTileEntityDataAdapterTest {
      */
     public static final class NbtBackedTileEntity extends TileEntity {
 
-        private final NBTTagCompound stored;
+        private NBTTagCompound stored = new NBTTagCompound();
+
+        /**
+         * 原版 {@code createAndLoadEntity} 要求已映射的实体类有无参构造——本类在静态块里映射过，缺了它
+         * 会让"从 id 建实体"的代码路径在该 id 上抛 {@code NoSuchMethodException}（当前用例只用写出方向，
+         * 独立审查把它登记为可选风险，这里顺手补齐）。
+         */
+        public NbtBackedTileEntity() {}
 
         private NbtBackedTileEntity(NBTTagCompound stored) {
             this.stored = stored;
