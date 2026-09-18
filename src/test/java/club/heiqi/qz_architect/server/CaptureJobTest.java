@@ -1,0 +1,199 @@
+package club.heiqi.qz_architect.server;
+
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNull;
+
+import java.io.ByteArrayInputStream;
+import java.io.IOException;
+import java.util.concurrent.atomic.AtomicBoolean;
+
+import org.junit.Test;
+
+import club.heiqi.qz_architect.blueprint.capture.DenseBlueprintCellSource;
+import club.heiqi.qz_architect.blueprint.io.BlueprintDecodePolicy;
+import club.heiqi.qz_architect.blueprint.io.QzbpBinaryCodec;
+import club.heiqi.qz_architect.blueprint.io.QzbpCodec;
+import club.heiqi.qz_architect.blueprint.job.BlueprintJobStage;
+import club.heiqi.qz_architect.blueprint.model.Blueprint;
+import club.heiqi.qz_architect.blueprint.model.BlueprintHeader;
+import club.heiqi.qz_architect.blueprint.model.BlueprintState;
+import club.heiqi.qz_architect.network.BlueprintCaptureProtocol.Request;
+import club.heiqi.qz_architect.network.BlueprintCaptureProtocol.Status;
+import club.heiqi.qz_architect.server.ServerBlueprintCaptureManager.CaptureJob;
+import club.heiqi.qz_architect.server.ServerBlueprintCaptureManager.Completion;
+import club.heiqi.qz_architect.server.ServerBlueprintCaptureManager.Environment;
+import club.heiqi.qz_architect.server.ServerBlueprintCaptureManager.Result;
+
+/**
+ * <b>真实捕获作业的端到端防线</b>——本类的存在理由是独立审查实测出的一条硬事实：
+ * S9-1 的回归（成功路径 {@code ENCODING -> DONE} 被迁移矩阵拒绝、异常被 {@code step()} 的 catch 吞成
+ * CAPTURE_FAILED、蓝图一行字节都不产出）在<b>全仓 329 个用例下全绿漏过</b>。原因是当时作业直接摸
+ * {@code WorldServer}，仓内没有任何用例能驱动它；只有仓库外的探针（Unsafe 造 MC 空壳）看得见。
+ *
+ * <p>把世界依赖收成 {@link Environment} 端口后，本类<b>不碰任何 MC 类</b>即可推着真实的
+ * {@link CaptureJob} 走完「扫描 → 逐格编码 → 收尾 → 终态」，并把回报的字节用生产解码器读回来。
+ * 于是「接线把成功路径打断」这类回归会当场失败，而不再需要外部探针。</p>
+ *
+ * <p><b>覆盖面与边界（如实声明）</b>：覆盖状态迁移、终态、区块可用性分支、取消分支、作用域失败分支、
+ * QZBP 字节产出与解码；<b>不覆盖</b> {@code ServerBlueprintCaptureManager.submit} 的玩家/世界作用域校验与
+ * 平台端口实现（{@code environmentFor}）——那部分仍需真实服务端跑一次捕获。世界读取内容由桩来源给出
+ * （全空气 cell），因此本类也不校验真实方块/TE 的采集口径。</p>
+ */
+public class CaptureJobTest {
+
+    /** 与内置原版创建贡献者同形的稠密来源：只吃 header，不碰世界。 */
+    private static final class StubEnvironment implements Environment {
+
+        private boolean providerAvailable = true;
+        private boolean chunksLoaded = true;
+        private Status scopeFailure;
+        private BlueprintHeader sourceHeader;
+
+        @Override
+        public Status scopeFailure() {
+            return scopeFailure;
+        }
+
+        @Override
+        public boolean chunkProviderAvailable() {
+            return providerAvailable;
+        }
+
+        @Override
+        public boolean chunkExists(int chunkX, int chunkZ) {
+            return chunksLoaded;
+        }
+
+        @Override
+        public QzbpBinaryCodec.CubicCellSource source(BlueprintHeader header) {
+            sourceHeader = header;
+            return new DenseBlueprintCellSource(header, (x, y, z) -> BlueprintState.empty());
+        }
+    }
+
+    private static final class Recorder implements Completion {
+
+        private Result result;
+        private int calls;
+
+        @Override
+        public void complete(Result result) {
+            this.result = result;
+            calls++;
+        }
+    }
+
+    /**
+     * <b>成功路径必须真的产出字节</b>——S9-1 回归的定点防线。
+     *
+     * <p>把 {@code CaptureJob.finish} 里那次 {@code lifecycle.finish(...)} 换回直接
+     * {@code advanceTo(DONE/FAILED)}（即 87418c3 的写法），本用例会以
+     * {@code CAPTURE_FAILED / qzbp=null} 失败——独立审查已用真实生产类端到端验证过同一变异。</p>
+     */
+    @Test
+    public void realJobProducesDecodableBlueprintAndEndsDone() throws IOException {
+        StubEnvironment environment = new StubEnvironment();
+        Recorder recorder = new Recorder();
+        CaptureJob job = new CaptureJob(request(16), 1L << 20, () -> false, recorder, environment);
+
+        drive(job, 64);
+
+        assertEquals("真实作业必须以 DONE 终结", BlueprintJobStage.DONE, job.stage());
+        assertEquals("完成回调必须恰好触发一次", 1, recorder.calls);
+        assertEquals(Status.SUCCESS, recorder.result.getStatus());
+        byte[] qzbp = recorder.result.takeQzbp();
+        assertNotNull("成功回执必须带蓝图字节", qzbp);
+        assertNotNull("创建扩展点必须收到作业构造的 header", environment.sourceHeader);
+
+        Blueprint decoded = QzbpCodec.read(new ByteArrayInputStream(qzbp), BlueprintDecodePolicy.permissive());
+        assertEquals("解码尺寸必须与请求一致", 16L, decoded.getHeader().getSizeX());
+        assertEquals("16 立方体恰是一个 cell", 1L, decoded.getCellCount());
+    }
+
+    /** 区块未加载：以 CHUNK_UNLOADED 终结，且不产出字节（既有行为，不因端口化而变）。 */
+    @Test
+    public void unloadedChunkFailsWithoutBytes() throws IOException {
+        StubEnvironment environment = new StubEnvironment();
+        environment.chunksLoaded = false;
+        Recorder recorder = new Recorder();
+        CaptureJob job = new CaptureJob(request(16), 1L << 20, () -> false, recorder, environment);
+
+        drive(job, 8);
+
+        assertEquals(BlueprintJobStage.FAILED, job.stage());
+        assertEquals(Status.CHUNK_UNLOADED, recorder.result.getStatus());
+        assertNull("失败回执不得带字节", recorder.result.takeQzbp());
+    }
+
+    /** 区块提供者缺失：同样落 CHUNK_UNLOADED（与「查询不到区块」区分在端口内部，行为与既有实现一致）。 */
+    @Test
+    public void missingChunkProviderFailsWithoutBytes() throws IOException {
+        StubEnvironment environment = new StubEnvironment();
+        environment.providerAvailable = false;
+        Recorder recorder = new Recorder();
+        CaptureJob job = new CaptureJob(request(16), 1L << 20, () -> false, recorder, environment);
+
+        drive(job, 8);
+
+        assertEquals(BlueprintJobStage.FAILED, job.stage());
+        assertEquals(Status.CHUNK_UNLOADED, recorder.result.getStatus());
+    }
+
+    /** 作用域在推进中失效：按端口给出的状态码终结，不吞成通用失败码。 */
+    @Test
+    public void scopeFailureEndsJobWithThatStatus() throws IOException {
+        StubEnvironment environment = new StubEnvironment();
+        environment.scopeFailure = Status.WORLD_CHANGED;
+        Recorder recorder = new Recorder();
+        CaptureJob job = new CaptureJob(request(16), 1L << 20, () -> false, recorder, environment);
+
+        drive(job, 8);
+
+        assertEquals(BlueprintJobStage.FAILED, job.stage());
+        assertEquals(Status.WORLD_CHANGED, recorder.result.getStatus());
+    }
+
+    /**
+     * 取消：在迁移点受理，ending 于 CANCELLED，且<b>当前不回报终态</b>（completion 不触发）。
+     *
+     * <p>这条用例把「不回报」钉成<b>已知现状</b>而不是遗漏：协议面的「取消必须回报终态」要与 wire 一起改，
+     * 改动时本用例必须一起改——它同时也是那次改动的提醒。</p>
+     */
+    @Test
+    public void cancelIsAcceptedAtTransitionPointAndReportsNothing() throws IOException {
+        StubEnvironment environment = new StubEnvironment();
+        Recorder recorder = new Recorder();
+        AtomicBoolean cancelled = new AtomicBoolean(true);
+        CaptureJob job = new CaptureJob(request(16), 1L << 20, cancelled::get, recorder, environment);
+
+        drive(job, 8);
+
+        assertEquals(BlueprintJobStage.CANCELLED, job.stage());
+        assertEquals("当前口径：取消不回报终态（留待协议批次）", 0, recorder.calls);
+    }
+
+    /** 推着真实作业跑到终态；上限只用于防止「永远推进不了」把测试挂死。 */
+    private static void drive(CaptureJob job, int maxTicks) {
+        for (int tick = 0; tick < maxTicks && !job.stage().isTerminal(); tick++) {
+            job.step();
+        }
+    }
+
+    private static Request request(int size) {
+        return new Request(
+            1L,
+            0,
+            0,
+            0,
+            0,
+            size - 1,
+            size - 1,
+            size - 1,
+            "qz_architect:capture_job_test",
+            "capture-job-test",
+            0L,
+            0L,
+            0L);
+    }
+}

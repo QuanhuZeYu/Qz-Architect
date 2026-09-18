@@ -12,7 +12,7 @@ import java.util.Set;
  * 答案还不一样。统一枚举把这些问题收成一个地方：<b>迁移矩阵是本枚举的唯一真源</b>，流水线只能沿矩阵走。</p>
  *
  * <p><b>阶段对应的现状</b>（对内允许更细，对外只有这一套）：捕获侧<b>已接入</b>——区块检查 ＝ {@link #SCANNING}、
- * 逐 cell 编码 ＝ {@link #ENCODING}、收口与落盘 ＝ {@link #FINALIZING}；放置侧的<b>目标映射</b>是预检 / 快照 ＝ {@link #SCANNING}、
+ * 逐 cell 编码 ＝ {@link #ENCODING}。<b>{@link #FINALIZING} 在捕获侧只是收尾规则内部的一次瞬时过渡</b>（`JobLifecycle.finish(true)` 从当前阶段跳到 FINALIZING 再落 DONE）：真正的收口动作（`writer.complete()` ＋ 交出整份字节）发生在 {@link #ENCODING} 阶段的逐格推进里，捕获侧也<b>不落盘</b>（字节直接交给网络层）——独立审查实测：作业的逐 tick 阶段序列里从未出现过 FINALIZING，外部不可观测。放置侧的<b>目标映射</b>是预检 / 快照 ＝ {@link #SCANNING}、
  * 写入 ＝ {@link #ENCODING}、终局化与校验 ＝ {@link #FINALIZING}，但放置<b>尚未接入</b>（仍是私有的 11 值阶段枚举，含 4 个回滚
  * 阶段），接入是 S9-2。{@link #TRANSFERRING} 预留给跨端分片传输（取向文档 §2.10，待 S7）。</p>
  *

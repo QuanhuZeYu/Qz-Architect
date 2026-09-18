@@ -75,11 +75,78 @@ public final class ServerBlueprintCaptureManager {
             return;
         }
         try {
-            activeJob = new CaptureJob(player, request, maxResponseBytes, cancellation, completion);
+            activeJob = new CaptureJob(
+                request,
+                maxResponseBytes,
+                cancellation,
+                completion,
+                environmentFor(player, request));
         } catch (IOException | RuntimeException failure) {
             QzArchitect.LOG.error("Could not start server-authoritative capture " + request.getRequestId(), failure);
             completion.complete(Result.failure(Status.CAPTURE_FAILED));
         }
+    }
+
+    /**
+     * 平台侧端口实现：<b>世界读取 / 区块可用性 / 作用域校验 / 采集口径唯一的 MC 触点</b>。
+     *
+     * <p>作业本身不再直接摸 {@code WorldServer}（见 {@link Environment}），因此仓内纯 JVM 用例可以推着
+     * <b>真实作业类</b>跑完扫描→编码→终态；这里保留的 MC 依赖只做「把世界包成端口」这一件事。</p>
+     */
+    private Environment environmentFor(final EntityPlayerMP player, final Request request) {
+        final WorldServer world = (WorldServer) player.worldObj;
+        return new Environment() {
+
+            @Override
+            public Status scopeFailure() {
+                return ServerBlueprintCaptureManager.scopeFailure(player, request);
+            }
+
+            @Override
+            public boolean chunkProviderAvailable() {
+                return world.getChunkProvider() != null;
+            }
+
+            @Override
+            public boolean chunkExists(int chunkX, int chunkZ) {
+                return world.getChunkProvider().chunkExists(chunkX, chunkZ);
+            }
+
+            @Override
+            public QzbpBinaryCodec.CubicCellSource source(BlueprintHeader header) throws IOException {
+                // 平台侧读取收拢到 MinecraftWorldCaptureSource（此前是与客户端逐字重复的匿名实现）；
+                // 坐标语义仍由本处给：服务端只做 int 溢出检查，客户端那版还带区域范围检查
+                MinecraftWorldCaptureSource captureSource = new MinecraftWorldCaptureSource(
+                    world,
+                    stateAdapter::read,
+                    tileEntityAdapter::capture,
+                    new MinecraftWorldCaptureSource.LocalToWorld() {
+
+                        @Override
+                        public int x(long localX) {
+                            return coordinate(request.getMinX(), localX);
+                        }
+
+                        @Override
+                        public int y(long localY) {
+                            return coordinate(request.getMinY(), localY);
+                        }
+
+                        @Override
+                        public int z(long localZ) {
+                            return coordinate(request.getMinZ(), localZ);
+                        }
+                    });
+                // 采集口径交给创建扩展点决定（第三方可接管；无人接管才回落内置的原版实现）
+                QzbpBinaryCodec.CubicCellSource cells = BlueprintCaptureAdapters.capture(
+                    header, captureSource.stateSource(), captureSource.tileEntitySource());
+                if (cells == null) {
+                    // 冻结后内置实现总在链上，取不到只可能是加载期没接上——如实报错，不猜一个来源
+                    throw new IOException("No blueprint capture adapter accepted the capture request");
+                }
+                return cells;
+            }
+        };
     }
 
     @SubscribeEvent
@@ -100,15 +167,38 @@ public final class ServerBlueprintCaptureManager {
         }
     }
 
-    private final class CaptureJob {
+    /**
+     * 捕获作业与平台之间的<b>最小端口</b>（用户取向：核心与 MC 无关；可注入才可被仓内用例驱动）。
+     *
+     * <p><b>为什么要有这个端口</b>：作业最贵的失败模式是「成功路径被接线错误打断」——S9-1 的回归
+     * （{@code ENCODING -> DONE} 被迁移矩阵拒绝、异常被 {@code step()} 的 catch 吞成 CAPTURE_FAILED）
+     * 就是这样：状态机单测全绿，真实业务一行字节都不产出，而仓内没有任何用例能驱动作业本身。把
+     * 「作用域校验 / 区块可用性 / 世界读取」收成四个方法后，纯 JVM 用例即可推动<b>真实作业类</b>走完
+     * 扫描→逐格编码→收尾→终态，接线再被改坏会当场失败。</p>
+     */
+    interface Environment {
+
+        /** @return null 表示作用域仍然有效；否则是应当终结作业的状态码 */
+        Status scopeFailure();
+
+        /** @return 区块提供者是否可用（不可用按 {@code CHUNK_UNLOADED} 失败，与既有行为一致） */
+        boolean chunkProviderAvailable();
+
+        /** 查询区块是否已加载；调用方已确认提供者可用 */
+        boolean chunkExists(int chunkX, int chunkZ);
+
+        /** 按采集口径产出 cell 来源（创建扩展点；无人接管时抛 {@link IOException}） */
+        QzbpBinaryCodec.CubicCellSource source(BlueprintHeader header) throws IOException;
+    }
+
+    static final class CaptureJob {
 
         // 阶段改由统一生命周期枚举表达（捕获侧只有 SCANNING / ENCODING / 终态三种取值）
 
-        private final EntityPlayerMP player;
         private final Request request;
         private final Cancellation cancellation;
         private final Completion completion;
-        private final WorldServer world;
+        private final Environment environment;
         private final BlueprintHeader header;
         private final QzbpBinaryCodec.CubicCellSource source;
         private final LimitedOutputStream output;
@@ -123,17 +213,18 @@ public final class ServerBlueprintCaptureManager {
         private int chunkZ;
         private long cellIndex;
 
-        private CaptureJob(
-            EntityPlayerMP player,
+        // 可见性为包内（而非 private）：同包的 CaptureJobTest 要驱动真实作业跑完整流程
+        // ——这是「接线回归能否在仓内被发现」的前提，见 Environment 的注释
+        CaptureJob(
             final Request request,
             long maxResponseBytes,
             Cancellation cancellation,
-            Completion completion) throws IOException {
-            this.player = player;
+            Completion completion,
+            Environment environment) throws IOException {
             this.request = request;
             this.cancellation = cancellation;
             this.completion = completion;
-            world = (WorldServer) player.worldObj;
+            this.environment = environment;
             header = new BlueprintHeader(
                 ContentId.parse(request.getBlueprintId()),
                 request.getBlueprintName(),
@@ -144,37 +235,8 @@ public final class ServerBlueprintCaptureManager {
                 request.getOriginX(),
                 request.getOriginY(),
                 request.getOriginZ());
-            // 平台侧读取收拢到 MinecraftWorldCaptureSource（此前是与客户端逐字重复的匿名实现）；
-            // 坐标语义仍由本处给：服务端只做 int 溢出检查，客户端那版还带区域范围检查
-            MinecraftWorldCaptureSource captureSource = new MinecraftWorldCaptureSource(
-                world,
-                stateAdapter::read,
-                tileEntityAdapter::capture,
-                new MinecraftWorldCaptureSource.LocalToWorld() {
-
-                    @Override
-                    public int x(long localX) {
-                        return coordinate(request.getMinX(), localX);
-                    }
-
-                    @Override
-                    public int y(long localY) {
-                        return coordinate(request.getMinY(), localY);
-                    }
-
-                    @Override
-                    public int z(long localZ) {
-                        return coordinate(request.getMinZ(), localZ);
-                    }
-                });
-            // 采集口径交给创建扩展点决定（第三方可接管；无人接管才回落内置的原版实现）
-            QzbpBinaryCodec.CubicCellSource cells = BlueprintCaptureAdapters.capture(
-                header, captureSource.stateSource(), captureSource.tileEntitySource());
-            if (cells == null) {
-                // 冻结后内置实现总在链上，取不到只可能是加载期没接上——如实报错，不猜一个来源
-                throw new IOException("No blueprint capture adapter accepted the capture request");
-            }
-            source = cells;
+            // 采集口径由端口给出（平台侧＝创建扩展点；第三方可接管、无人接管才回落内置实现）
+            source = environment.source(header);
             output = new LimitedOutputStream(maxResponseBytes);
             writer = QzbpCodec.streamingWriter(header, output);
             minChunkX = request.getMinX() >> 4;
@@ -187,7 +249,7 @@ public final class ServerBlueprintCaptureManager {
             lifecycle.advanceTo(BlueprintJobStage.SCANNING);
         }
 
-        private void step() {
+        void step() {
             if (lifecycle.isTerminal()) {
                 return;
             }
@@ -197,16 +259,24 @@ public final class ServerBlueprintCaptureManager {
                 lifecycle.advanceTo(BlueprintJobStage.CANCELLED);
                 return;
             }
-            Status scopeFailure = scopeFailure(player, request);
+            Status scopeFailure = environment.scopeFailure();
             if (scopeFailure != null) {
                 finish(Result.failure(scopeFailure));
                 return;
             }
             try {
-                if (lifecycle.stage() == BlueprintJobStage.SCANNING) {
-                    checkChunks();
-                } else {
-                    captureCell();
+                // 穷尽分派：捕获侧只可能停在 SCANNING 或 ENCODING。写成 if/else 时，将来若有作业真的
+                // 停在 FINALIZING/TRANSFERRING，会被当成「再编码一格」静默做错事；这里让它当场炸成可解释的
+                // 终态（异常由下面的 catch 收成 CAPTURE_FAILED）
+                switch (lifecycle.stage()) {
+                    case SCANNING:
+                        checkChunks();
+                        break;
+                    case ENCODING:
+                        captureCell();
+                        break;
+                    default:
+                        throw new IllegalStateException("Unhandled capture stage: " + lifecycle.stage());
                 }
             } catch (IOException | RuntimeException | LinkageError failure) {
                 QzArchitect.LOG.error("Server-authoritative blueprint capture failed for request "
@@ -216,13 +286,13 @@ public final class ServerBlueprintCaptureManager {
         }
 
         private void checkChunks() {
-            if (world.getChunkProvider() == null) {
+            if (!environment.chunkProviderAvailable()) {
                 finish(Result.failure(Status.CHUNK_UNLOADED));
                 return;
             }
             int processed = 0;
             while (processed < CHUNKS_PER_TICK && chunkX <= maxChunkX) {
-                if (!world.getChunkProvider().chunkExists(chunkX, chunkZ)) {
+                if (!environment.chunkExists(chunkX, chunkZ)) {
                     finish(Result.failure(Status.CHUNK_UNLOADED));
                     return;
                 }
@@ -267,7 +337,7 @@ public final class ServerBlueprintCaptureManager {
                 Math.min(header.getSizeZ() - 1L, localMinZ + CubicCell.EDGE - 1L));
             for (int x = worldMinX >> 4; x <= worldMaxX >> 4; x++) {
                 for (int z = worldMinZ >> 4; z <= worldMaxZ >> 4; z++) {
-                    if (!world.getChunkProvider().chunkExists(x, z)) {
+                    if (!environment.chunkExists(x, z)) {
                         return false;
                     }
                 }
@@ -285,16 +355,25 @@ public final class ServerBlueprintCaptureManager {
             if (lifecycle.isTerminal()) {
                 return;
             }
-            // 成功与失败分别落到两个终态（此前都写成 DONE，从状态上区分不开）；成功必经 FINALIZING 收口
-            // （本作业的收口点是 writer.complete() ＋ 交出整份字节）。这条规则由 JobLifecycle.finish 持有：
-            // S9-1 首版把收口写在调用方、漏掉后成功路径 100% 失败（异常被 step 的 catch 吞成 CAPTURE_FAILED）
-            // 而单测全绿——留在调用方就只能靠端到端复现才发现。
+            // 成功与失败分别落到两个终态（此前都写成 DONE，从状态上区分不开）；成功必经 FINALIZING 收口。
+            // 这条规则由 JobLifecycle.finish 持有：S9-1 首版把收口写在调用方、漏掉后成功路径 100% 失败
+            // （异常被 step 的 catch 吞成 CAPTURE_FAILED）而单测全绿——留在调用方就只能靠端到端复现才发现。
+            //
+            // 注意口径：FINALIZING 是状态机层面的收口<b>阶段</b>，不代表数据完整性被校验。独立审查实测：
+            // 删掉 captureCell 里的 writer.complete() 后字节与终态都不变（逐格 append 早已写完、输出流是
+            // 内存流，那次调用只是 flush ＋ 自检 cellIndex）。真正保证字节完整的是「cellIndex 必须走满才
+            // 允许收尾」这条推进判据，不是这一跳。
             lifecycle.finish(result.getStatus() == Status.SUCCESS);
             completion.complete(result);
         }
 
         private boolean isDone() {
             return lifecycle.isTerminal();
+        }
+
+        /** @return 当前阶段（观测用；仓内用例也靠它断言真实作业的终态） */
+        BlueprintJobStage stage() {
+            return lifecycle.stage();
         }
     }
 

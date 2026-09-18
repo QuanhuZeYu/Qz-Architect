@@ -112,12 +112,17 @@ public class JobLifecycleTest {
         assertEquals("捕获成功路径必须能走到 DONE", BlueprintJobStage.DONE, lifecycle.stage());
     }
 
-    /** 每个推进态都要能<b>经状态机</b>走到取消与失败（此前只断言了矩阵 allowedNext，没走状态机）。 */
+    /**
+     * <b>所有非终态</b>都要能经状态机走到取消与失败（此前只断言矩阵 allowedNext，没走状态机）。
+     *
+     * <p>{@link BlueprintJobStage#CREATED} 也在内：作业还没开始也必须能被取消 / 失败（矩阵允许）。
+     * 独立审查指出旧版只遍历 5 个态却叫「每个推进态」，名实不符。</p>
+     */
     @Test
     public void everyActiveStageReachesCancelAndFailureThroughTheMachine() {
         BlueprintJobStage[] active = {
-            BlueprintJobStage.SCANNING, BlueprintJobStage.ENCODING, BlueprintJobStage.TRANSFERRING,
-            BlueprintJobStage.FINALIZING, BlueprintJobStage.PAUSED };
+            BlueprintJobStage.CREATED, BlueprintJobStage.SCANNING, BlueprintJobStage.ENCODING,
+            BlueprintJobStage.TRANSFERRING, BlueprintJobStage.FINALIZING, BlueprintJobStage.PAUSED };
         for (BlueprintJobStage stage : active) {
             JobLifecycle cancelled = lifecycleAt(stage);
             cancelled.advanceTo(BlueprintJobStage.CANCELLED);
@@ -137,9 +142,13 @@ public class JobLifecycleTest {
         finalizing.resume();
         assertEquals("恢复必须回到 FINALIZING", BlueprintJobStage.FINALIZING, finalizing.stage());
 
+        // 断言消息而不只是异常类型：CREATED 上「显式守卫」与「矩阵拒绝」抛的是同一种异常，
+        // 只断言类型时把守卫删掉用例照样通过（独立审查实测 M4 存活）。消息是唯一能区分两者的可观测差异，
         JobLifecycle created = new JobLifecycle(BlueprintJobStage.CREATED);
-        assertThrows("尚未开始的作业不允许暂停（抛错而不是静默忽略）", IllegalStateException.class,
-            created::pause);
+        IllegalStateException paused = assertThrows("尚未开始的作业不允许暂停（抛错而不是静默忽略）",
+            IllegalStateException.class, created::pause);
+        assertTrue("必须是「该阶段不可暂停」而不是笼统的非法迁移：" + paused.getMessage(),
+            paused.getMessage() != null && paused.getMessage().contains("cannot be paused"));
     }
 
     /**
@@ -166,7 +175,11 @@ public class JobLifecycleTest {
         scanning.finish(false);
         assertEquals("失败直接落 FAILED", BlueprintJobStage.FAILED, scanning.stage());
 
-        assertThrows("已终态不得二次收尾", IllegalStateException.class, () -> encoding.finish(true));
+        // 同 pause：删掉「已是终态」守卫后仍会经矩阵抛同类型异常，只有消息能区分（独立审查实测 M3 存活）
+        IllegalStateException twice = assertThrows("已终态不得二次收尾", IllegalStateException.class,
+            () -> encoding.finish(true));
+        assertTrue("必须是「作业已收尾」而不是笼统的非法迁移：" + twice.getMessage(),
+            twice.getMessage() != null && twice.getMessage().contains("already finished"));
 
         JobLifecycle created = new JobLifecycle(BlueprintJobStage.CREATED);
         assertThrows("尚未开始的作业不能成功收尾（无法收口）", IllegalStateException.class,
@@ -177,6 +190,8 @@ public class JobLifecycleTest {
     private static JobLifecycle lifecycleAt(BlueprintJobStage target) {
         JobLifecycle lifecycle = new JobLifecycle(BlueprintJobStage.CREATED);
         switch (target) {
+            case CREATED:
+                break;
             case SCANNING:
                 lifecycle.advanceTo(BlueprintJobStage.SCANNING);
                 break;
