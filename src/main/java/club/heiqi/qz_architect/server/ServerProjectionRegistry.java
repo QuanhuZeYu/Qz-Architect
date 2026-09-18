@@ -604,7 +604,14 @@ public final class ServerProjectionRegistry {
             projection.setState(ProjectionState.MARKED);
             // 进度是运行态读数：没有执行器在推进了，留着上一轮的数字只会误导
             projection.setProgress(0L, 0L);
-            persist(projection, "re-editing");
+            if (!persist(projection, "re-editing")) {
+                // 这里的落盘失败没有实际后果：磁盘上仍是 BUILDING，而重启装载本来就会把
+                // BUILDING 退回 MARKED——两条路殊途同归。但分叉本身要留痕，否则它会掩盖别的问题。
+                QzArchitect.LOG.error("Blueprint projection " + projection.getId()
+                    + " was re-edited in memory but the world save still holds the building state;"
+                    + " a restart resolves it the same way (BUILDING is reset to awaiting fill),"
+                    + " but the divergence itself is worth investigating");
+            }
         }
         receiptQuietly(sink, operationReceipt(Operation.REEDIT, Status.SUCCESS, projection.getId()));
         broadcastView();
@@ -633,7 +640,16 @@ public final class ServerProjectionRegistry {
                 + " at " + detail.getX() + "," + detail.getY() + "," + detail.getZ());
         }
         projection.setState(status == Status.SUCCESS ? ProjectionState.COMPLETE : ProjectionState.MARKED);
-        persist(projection, "settling a build as " + status);
+        if (!persist(projection, "settling a build as " + status)) {
+            // 这一步没有可用补偿：世界已经写完、材料已经按收口扣完，回滚链也不能用
+            //（它会把建好的部分还原，而这次建造本身已经有结论）。磁盘上因此仍是 BUILDING 与
+            // 扣减前的容器，重启时 loadProjections 会把它退回"待填充"——玩家再填充一次，
+            // 收口就会**再扣一次**材料。如实记 ERROR，让这次分叉可被定位。
+            QzArchitect.LOG.error("Blueprint projection " + projectionId + " settled as " + status
+                + " but the world save still holds the pre-build state; after a restart it returns to"
+                + " 'awaiting fill' with the container intact, and filling it again charges the"
+                + " materials a second time");
+        }
         broadcastView();
         notifyBuildSettled(player, projectionId, status, detail);
     }

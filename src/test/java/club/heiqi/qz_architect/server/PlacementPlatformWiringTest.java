@@ -584,6 +584,40 @@ public class PlacementPlatformWiringTest {
         assertEquals("已经待填充时再编辑是幂等成功", Status.SUCCESS, again.status());
     }
 
+    /**
+     * <b>建造终态必须落盘</b>：磁盘上停在 {@code BUILDING} 的投影，重启时会按
+     * {@code loadProjections} 的口径退回"待填充"——世界已经建好而投影显示还在建造中，玩家会再填充
+     * 一次，收口就再扣一次材料。变异实测：把终态那次落盘删掉，本条会看到文件仍是 BUILDING。
+     */
+    @Test
+    public void settlingABuildPersistsTheTerminalState() throws Exception {
+        File dir = temporaryDirectory();
+        ShellWorld world = world(0, dir);
+        ShellPlayer player = player(server("tester"), world, "tester", 0);
+        ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
+        useWorldDirectory(dir);
+
+        ReceiptRecorder created = new ReceiptRecorder();
+        manager().create(player, createRequest(0, false), created);
+        long id = created.receipt.getProjectionId();
+
+        ReceiptRecorder accepted = new ReceiptRecorder();
+        manager().operate(player, OperationRequest.fill(id, 4L), accepted);
+        assertEquals("前置：填充必须被受理", Status.SUCCESS, accepted.status());
+        assertEquals("前置：受理时把 BUILDING 落盘", ProjectionState.BUILDING,
+            ProjectionStore.loadAll(dir).get(0).getState());
+
+        for (int tick = 0; tick < 64; tick++) {
+            manager().onServerTick(tick());
+        }
+
+        ProjectionState inMemory = projectionsOf(manager()).get(Long.valueOf(id)).getState();
+        assertFalse("前置：建造必须以失败收口（纯 JVM 无方块注册表）",
+            inMemory == ProjectionState.BUILDING);
+        assertEquals("终态必须落盘：磁盘状态要与内存一致",
+            inMemory, ProjectionStore.loadAll(dir).get(0).getState());
+    }
+
     /** 终态回执端口的记录器。 */
     private static final class TerminalRecorder implements ServerProjectionRegistry.TerminalReceipt {
 
