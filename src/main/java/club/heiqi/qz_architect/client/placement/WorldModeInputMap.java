@@ -109,14 +109,15 @@ public final class WorldModeInputMap {
     /**
      * 把<b>一次</b>滚轮读取归一成 -1 / 0 / +1。
      *
-     * <p><b>调用方必须先把 {@code Mouse.getDWheel()} 读进局部变量再传进来</b>：该 API 是<b>消费型</b>的
-     * ——LWJGL 2.9.4 反汇编为 {@code getstatic dwheel; istore_1; iconst_0; putstatic dwheel; iload_1; ireturn}
-     * （读到即清零），GTNH 默认的 lwjgl3ify 实现同义。此前写成
-     * {@code getDWheel() == 0 ? 0 : (getDWheel() > 0 ? 1 : -1)}：第二次读取恒为 0，于是<b>任何方向</b>的滚轮
-     * 都被判成 -1（第 51 路审查 BLOCK-1 用真实 LWJGL 反射预置 dwheel 实测：preset=±1/±3/±120 全部得到 -1）。
-     * 这是「同一表达式里读两次消费型 API」的典型陷阱，故把判符号抽成纯函数、读取只留一处。</p>
+     * <p>入参是<b>单次事件</b>的原始增量：世界内模式下由 Forge 的 {@code MouseEvent.dwheel} 携带
+     * （见 {@code ClientBlueprintPlacementController#onMouseWheel}）。<b>不要</b>把
+     * {@code Mouse.getDWheel()} 塞进来——那是全局累积值的<b>消费型</b>读取（LWJGL 2.9.4 反汇编为
+     * {@code getstatic dwheel; istore_1; iconst_0; putstatic dwheel; iload_1; ireturn}，读到即清零），
+     * 同一表达式读两次会让<b>任何方向</b>都判成 -1（第 51 路审查 BLOCK-1 用真实 LWJGL 反射预置 dwheel
+     * 实测：preset=±1/±3/±120 全部得到 -1），而且它与"滚轮切快捷栏"共用同一个全局量、无法按手势归属。
+     * 判符号留在这里当纯函数，是为了让这条边界可离线穷举。</p>
      *
-     * @param rawWheelDelta 单次读取到的原始滚轮增量
+     * @param rawWheelDelta 单次事件的原始滚轮增量
      * @return -1 / 0 / +1
      */
     public static int wheelDelta(int rawWheelDelta) {

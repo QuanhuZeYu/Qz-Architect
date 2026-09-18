@@ -28,6 +28,7 @@ import club.heiqi.qz_architect.client.placement.PlayerMovementSuppressor;
 import club.heiqi.qz_architect.client.placement.WorldModeController;
 import club.heiqi.qz_architect.client.placement.WorldModeInputMap;
 import club.heiqi.qz_architect.client.placement.WorldModeReadout;
+import club.heiqi.qz_architect.client.placement.WorldModeWheelPolicy;
 import club.heiqi.qz_architect.client.screen.BlueprintBrowserScreen;
 import club.heiqi.qz_architect.client.screen.BlueprintGroupScreen;
 import club.heiqi.qz_architect.client.screen.BlueprintNameScreen;
@@ -44,6 +45,7 @@ import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.ResultDetail;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.Status;
 import club.heiqi.uilib.ui.screen.UiScreenManager;
 import cpw.mods.fml.common.FMLCommonHandler;
+import cpw.mods.fml.common.eventhandler.EventPriority;
 import cpw.mods.fml.common.eventhandler.SubscribeEvent;
 import cpw.mods.fml.common.gameevent.TickEvent;
 import net.minecraft.client.Minecraft;
@@ -51,6 +53,8 @@ import net.minecraft.client.gui.GuiScreen;
 import net.minecraft.client.multiplayer.WorldClient;
 import net.minecraft.client.resources.I18n;
 import net.minecraft.util.ChatComponentTranslation;
+import net.minecraftforge.client.event.MouseEvent;
+import net.minecraftforge.common.MinecraftForge;
 
 /** 持有本地文件选择、放置预览状态、相机锁定以及请求/结果接线。 */
 public final class ClientBlueprintPlacementController {
@@ -87,6 +91,15 @@ public final class ClientBlueprintPlacementController {
     private final club.heiqi.uilib.ui.reactive.Signal<String> worldModeLine =
         club.heiqi.uilib.ui.reactive.Signal.create("");
 
+    /**
+     * 本 tick 由 Forge 鼠标事件累积的滚轮增量（原始值，未归一）。
+     *
+     * <p>事件是<b>推送</b>的（{@code Minecraft.runTick} 的 {@code Mouse.next()} 循环里每事件一次），
+     * 而决策流水线每 tick 采一次输入快照，故这里只累积，由 {@link #readWheelStep()} 一次取走；
+     * 仅在模式激活时累积（见 {@link #onMouseWheel}），不激活时保持为 0。</p>
+     */
+    private int pendingWheelDelta;
+
     /** 提交后收不到任何帧即判超时的阈值（I7 的本地兜底）。 */
     private static final long SUBMIT_TIMEOUT_MILLIS = 30_000L;
 
@@ -100,6 +113,9 @@ public final class ClientBlueprintPlacementController {
 
     public void register() {
         FMLCommonHandler.instance().bus().register(this);
+        // 滚轮走 Forge 总线：{@code MouseEvent} 由 {@code ForgeHooksClient.postMouseEvent()} 发布，
+        // 同仓先例是 BlueprintPreviewRenderer（同样两条总线都注册）。
+        MinecraftForge.EVENT_BUS.register(this);
     }
 
     public void openBrowser() {
@@ -686,6 +702,8 @@ public final class ClientBlueprintPlacementController {
     public void toggleWorldMode() {
         if (worldMode.isActive()) {
             worldMode.exit();
+            // 丢弃本 tick 未消费的滚动残值：模式已退出，残值不该影响下次进入后的第一次决策
+            pendingWheelDelta = 0;
             PlayerMovementSuppressor.uninstall(minecraft.thePlayer);
             notifyFeedback(false, "qz_architect.placement.world_mode.exit");
             if (session != null) {
@@ -917,23 +935,52 @@ public final class ClientBlueprintPlacementController {
     }
 
     /**
-     * 读取本 tick 的滚轮增量并归一成 -1 / 0 / +1（<b>全仓唯一读取点</b>）。
+     * 世界内模式<b>独占滚轮</b>：取消 Forge 鼠标事件，让原版不再把这次滚动当成快捷栏切换。
      *
-     * <p>{@code Mouse.getDWheel()} 是<b>消费型</b> API：LWJGL 2.9.4 反汇编为
-     * {@code getstatic dwheel; istore_1; iconst_0; putstatic dwheel; iload_1; ireturn}（读到即清零），
-     * GTNH 默认的 lwjgl3ify 实现同义。此前接线写成
-     * {@code getDWheel() == 0 ? 0 : (getDWheel() > 0 ? 1 : -1)}——同一表达式读两次，第二次恒为 0，
-     * 于是<b>任何方向</b>的滚轮都被判成 -1（第 51 路审查 BLOCK-1 用反射预置 {@code Mouse.dwheel} 实测：
-     * ±1/±3/±120 全部得到 -1）。把读取收敛到这里之后，「只读一次」由<b>结构</b>保证（全仓唯一读取点），
-     * 并由探针验证：把 LWJGL 加进 classpath、反射预置 {@code Mouse.dwheel} 再调本方法（第 51 路审查的
-     * 复现方法）。<b>这条纪律没法用仓内用例钉住</b>——CI 的 test runtime 没有 LWJGL，实测
-     * {@code NoClassDefFoundError: org/lwjgl/input/Mouse}；纯函数侧 {@code WorldModeInputMap.wheelDelta}
-     * 有独立用例覆盖符号归一。</p>
+     * <p><b>为什么取消就够</b>：1.7.10 的 {@code Minecraft.runTick} 在鼠标事件循环开头调用
+     * {@code ForgeHooksClient.postMouseEvent()}，返回真（事件已取消）时直接 {@code continue}，
+     * 原版紧随其后的 {@code Mouse.getEventDWheel()} → {@code inventory.changeCurrentItem(i)} 整段被跳过
+     * （RFG 反编译源码 {@code build/rfg/srg_patched_minecraft-sources.jar} 实测该顺序）。</p>
+     *
+     * <p><b>为什么不再自读 {@code Mouse.getDWheel()}</b>：那是全局累积值的消费型读取（读到即清零），
+     * 与事件队列无关；第 51 路审查 BLOCK-1 实测同一表达式读两次会让<b>任何方向</b>都判成 -1，
+     * 且它与"滚轮切快捷栏"共用同一个全局量，无法按手势归属。事件通道下增量由 {@code event.dwheel}
+     * 携带，本方法只累积，取走交给 {@link #readWheelStep()}。同族先例：Qz-Miner 的
+     * {@code KeyListener#onMouseWheel} + {@code WheelChordPolicy}。</p>
+     *
+     * <p>只在模式激活时累积：未激活时直接返回、<b>不取消</b>，滚轮的原版语义（切快捷栏）保持不变。</p>
+     */
+    @SubscribeEvent(priority = EventPriority.HIGHEST)
+    public void onMouseWheel(MouseEvent event) {
+        if (event == null) {
+            return;
+        }
+        if (!WorldModeWheelPolicy.shouldConsume(
+            event.dwheel,
+            worldMode.isActive(),
+            minecraft.currentScreen == null,
+            minecraft.theWorld != null,
+            minecraft.thePlayer != null,
+            session != null)) {
+            return;
+        }
+        event.setCanceled(true);
+        pendingWheelDelta += event.dwheel;
+    }
+
+    /**
+     * 取走本 tick 累积的滚轮增量并归一成 -1 / 0 / +1。
+     *
+     * <p>取走即清零（一次消费）：事件可能在一个 tick 内到达多次，而模式决策每 tick 只采一次输入快照，
+     * 故"本 tick 有没有滚、往哪边滚"由这里一次回答；同 tick 内多次滚动<b>不叠加格数</b>
+     * ——20Hz 下逐格手感已经连续，叠加反而会在卡顿时跳格。</p>
      *
      * @return 归一后的滚轮步进：-1 / 0 / +1
      */
-    static int readWheelStep() {
-        return WorldModeInputMap.wheelDelta(org.lwjgl.input.Mouse.getDWheel());
+    private int readWheelStep() {
+        int pending = pendingWheelDelta;
+        pendingWheelDelta = 0;
+        return WorldModeInputMap.wheelDelta(pending);
     }
 
     /**
@@ -955,7 +1002,7 @@ public final class ClientBlueprintPlacementController {
             org.lwjgl.input.Keyboard.isKeyDown(minecraft.gameSettings.keyBindBack.getKeyCode()),
             org.lwjgl.input.Keyboard.isKeyDown(minecraft.gameSettings.keyBindLeft.getKeyCode()),
             org.lwjgl.input.Keyboard.isKeyDown(minecraft.gameSettings.keyBindRight.getKeyCode()),
-            // 滚轮**只读一次**：读取点收敛到 readWheelStep()，见其 javadoc（第 51 路审查 BLOCK-1）
+            // 滚轮增量来自 Forge 鼠标事件的本 tick 累积，一次取走并归一（见 readWheelStep）
             readWheelStep(),
             minecraft.thePlayer.rotationYaw,
             minecraft.thePlayer.rotationPitch,
@@ -968,9 +1015,8 @@ public final class ClientBlueprintPlacementController {
         if (decision == null) {
             return;
         }
-        // 存量（第 51 路 O-4）：世界内模式下滚轮仍会切快捷栏（currentScreen == null 时是原版行为）。
-        // 本原型不改它：数字键仍可切槽，每 tick 回写 currentItem 会与玩家操作打架，留待 P2-1 第二步
-        // 与输入焦点模型一起定。
+        // 滚轮已由 onMouseWheel 在事件层取消，原版那次 changeCurrentItem 被 postMouseEvent 的取消分支
+        // 跳过——世界内滚动不再切快捷栏（第 51 路 O-4 的存量项由此关闭）；数字键仍照常切槽。
         if (decision.getLayerStep() != 0 && session != null) {
             // 层读数由下一 tick 的 refreshWorldModeLine 反映（HUD 只读、不做二次推断）
             if (!session.stepLayer(decision.getLayerStep())) {

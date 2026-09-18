@@ -144,13 +144,13 @@ public class WorldModeInputMapTest {
     }
 
     /**
-     * <b>滚轮符号归一</b>：消费型 {@code Mouse.getDWheel()} 只能读一次，归一这一步必须落在纯函数里。
+     * <b>滚轮符号归一</b>：原始增量 → ±1/0 这一步落在纯函数里，接线侧不再自读任何消费型 API。
      *
-     * <p>第 51 路审查 BLOCK-1：接线把 {@code getDWheel()} 读两次（第二次恒为 0）⇒ 任何方向都判成 -1。
-     * 本用例钉住「原始值 → ±1/0」；「接线只读一次」由结构保证（唯一读取点
-     * {@code ClientBlueprintPlacementController.readWheelStep()}）——**仓内 CI 的 test runtime 没有 LWJGL**
-     * （实测 NoClassDefFoundError），那条纪律只能靠探针验证：把 LWJGL 加进 classpath、反射预置
-     * {@code Mouse.dwheel} 再调读取点（第 51 路审查的复现方法，见批次台账）。</p>
+     * <p>第 51 路审查 BLOCK-1 的原始缺陷是接线把 {@code Mouse.getDWheel()} 读两次（第二次恒为 0）
+     * ⇒ 任何方向都判成 -1。根治不是"只读一次"的纪律，而是<b>换通道</b>：世界内模式的滚轮改由
+     * Forge 的 {@code MouseEvent.dwheel} 携带（见 {@code WorldModeWheelPolicy}），既没有消费型读取，
+     * 又能取消事件阻止原版切快捷栏。本用例钉住归一本身，通道归属由
+     * {@link WorldModeWheelPolicyTest} 钉住。</p>
      */
     @Test
     public void wheelDeltaNormalisesSign() {
