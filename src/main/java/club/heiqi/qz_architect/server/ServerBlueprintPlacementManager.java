@@ -420,6 +420,53 @@ public final class ServerBlueprintPlacementManager {
         return true;
     }
 
+    /**
+     * <b>作业的终止语义</b>——相位 {@code DONE} 只说明「结束了」，说明不了「以什么方式结束」。
+     *
+     * <p>为什么要单独命名：{@code complete(Status)} 一个入口承担了三种语义（成功收口 / 失败收口 / 取消），
+     * 而<b>停机路径根本不经过它</b>（服务端停止时同步回滚、不回报执，直接置相位 DONE）。独立审查实测：
+     * 若不把这四种语义拆开，映射表会把停机路径投影成 {@code SCANNING/ENCODING/ROLLING_BACK -> DONE}，
+     * 在真实路径上抛非法迁移。四种语义与统一终态的对应关系由 {@link #terminalStage(Settlement)} 给出并有用例钉住。</p>
+     */
+    enum Settlement {
+
+        /** 成功收口：走完通知相位、材料已扣减。 */
+        SUCCESS,
+
+        /** 失败收口：预检 / 写入 / 回滚链的失败。 */
+        FAILURE,
+
+        /** 取消：受理过的取消请求（受理点已保证未越过写入边界）。 */
+        CANCELLED,
+
+        /** 停机放弃：服务端停止时的同步回滚，不回报执、只落留痕。 */
+        ABANDONED;
+    }
+
+    /**
+     * 终止语义 → 统一终态。
+     *
+     * <p>成功与失败走 {@link club.heiqi.qz_architect.blueprint.job.JobLifecycle#finish(boolean)}（成功必经收口
+     * 阶段）；取消与停机放弃都是 {@code CANCELLED}——停机时世界已被同步回滚，玩家没拿到回执，把它记成「失败」
+     * 会与真实失败混淆。放置侧的取消在统一语义里只有一种终态，这里不额外发明状态码。</p>
+     */
+    static BlueprintJobStage terminalStage(Settlement settlement) {
+        if (settlement == null) {
+            throw new IllegalArgumentException("Settlement must not be null");
+        }
+        switch (settlement) {
+            case SUCCESS:
+                return BlueprintJobStage.DONE;
+            case FAILURE:
+                return BlueprintJobStage.FAILED;
+            case CANCELLED:
+            case ABANDONED:
+                return BlueprintJobStage.CANCELLED;
+            default:
+                throw new IllegalStateException("Unmapped settlement: " + settlement);
+        }
+    }
+
     // 可见性为包内：同包用例（PlacementStageWireCodeTest）要按名字核对线上码表，
     // 那是跨端契约，必须能被独立核对（同包新增调用点仍需评审，生产代码不要绕开 submit 入口）
     static final class PlacementJob {
@@ -457,17 +504,25 @@ public final class ServerBlueprintPlacementManager {
                 return wireCode;
             }
 
+            /** @return 是否是终态相位（只有 {@link #DONE}） */
+            boolean isTerminalPhase() {
+                return this == DONE;
+            }
+
             /**
-             * 本相位投影到统一生命周期的哪个阶段。
+             * <b>推进相位</b>投影到统一生命周期的哪个阶段。
              *
              * <p><b>相位 ≠ 阶段</b>：相位是给客户端看的细粒度读数（跨端契约，见 {@link #wireCode()}），统一
-             * 阶段是流水线迁移的唯一控制面。放置的 11 个相位按语义收拢——预检/快照是「读世界」、写入是
+             * 阶段是流水线迁移的唯一控制面。放置的推进相位按语义收拢——预检/快照是「读世界」、写入是
              * 「产出数据」、终局化/校验/通知都是「收口」、四个 {@code ROLLBACK_*} 都是回滚。</p>
              *
-             * <p><b>为什么映射写在相位上而不是散在流水线里</b>：接线的正确性就是这张表；做成纯函数后，
-             * 「相位序列能不能走通统一矩阵」可以在纯 JVM 用例里穷举验证，不必等放置侧的世界夹具就位。</p>
+             * <p><b>为什么 {@link #DONE} 不在这张表里</b>：独立审查实测，按「每个相位都投影成它的统一阶段」
+             * 接线会在真实路径上抛 10 处非法迁移（{@code SCANNING -> DONE} / {@code ENCODING -> DONE} /
+             * {@code ROLLING_BACK -> DONE}）——因为 {@code DONE} 只说明「结束了」，<b>不说明以什么方式结束</b>。
+             * 终止方式由 {@link Settlement} 表达（成功收口 / 失败收口 / 取消 / 停机放弃），停机路径甚至不经过
+             * {@code complete()}，无法靠相位特判。因此终态相位在这里显式拒绝，逼接线方去想「这次是怎么结束的」。</p>
              */
-            BlueprintJobStage unified() {
+            BlueprintJobStage unifiedProgress() {
                 switch (this) {
                     case PREFLIGHT:
                     case SNAPSHOT:
@@ -484,7 +539,8 @@ public final class ServerBlueprintPlacementManager {
                     case ROLLBACK_NOTIFY:
                         return BlueprintJobStage.ROLLING_BACK;
                     case DONE:
-                        return BlueprintJobStage.DONE;
+                        throw new IllegalStateException(
+                            "DONE is a terminal phase: settle with a Settlement instead of projecting it");
                     default:
                         throw new IllegalStateException("Unmapped placement phase: " + this);
                 }

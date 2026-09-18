@@ -82,7 +82,8 @@ public enum BlueprintJobStage {
             SCANNING, ENCODING, TRANSFERRING, FINALIZING, ROLLING_BACK, CANCELLED, FAILED));
     // 回滚只能来自「已经写过世界」的阶段：SCANNING 阶段失败时还没有任何东西需要还原，直接落终态
     // （放置侧的判据是 writesStarted，不是阶段名）。出口只有两个：回滚链结束一律是失败码；
-    // 而「取消在回滚开始前就被受理」这种既有情形仍要以取消收口，否则回执会从取消变成异常。
+    // 服务端停机时（放置侧 Settlement.ABANDONED，不经过 complete()）必须能从回滚中途收口，
+    // 否则「停机」这条真实路径会在统一矩阵上抛非法迁移（独立审查实测）。
     private static final Set<BlueprintJobStage> FROM_ROLLING_BACK =
         Collections.unmodifiableSet(EnumSet.of(CANCELLED, FAILED));
     private static final Set<BlueprintJobStage> NO_TRANSITIONS =
