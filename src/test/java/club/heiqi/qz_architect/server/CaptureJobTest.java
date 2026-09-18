@@ -6,6 +6,8 @@ import static org.junit.Assert.assertNull;
 
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
+import java.util.HashSet;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 import org.junit.Test;
@@ -48,6 +50,8 @@ public class CaptureJobTest {
 
         private boolean providerAvailable = true;
         private boolean chunksLoaded = true;
+        private final Set<Long> missingChunks = new HashSet<Long>();
+        private int sourceReads;
         private Status scopeFailure;
         private BlueprintHeader sourceHeader;
 
@@ -63,13 +67,16 @@ public class CaptureJobTest {
 
         @Override
         public boolean chunkExists(int chunkX, int chunkZ) {
-            return chunksLoaded;
+            return chunksLoaded && !missingChunks.contains(key(chunkX, chunkZ));
         }
 
         @Override
         public QzbpBinaryCodec.CubicCellSource source(BlueprintHeader header) {
             sourceHeader = header;
-            return new DenseBlueprintCellSource(header, (x, y, z) -> BlueprintState.empty());
+            return new DenseBlueprintCellSource(header, (x, y, z) -> {
+                sourceReads++;
+                return BlueprintState.empty();
+            });
         }
     }
 
@@ -133,6 +140,38 @@ public class CaptureJobTest {
 
         assertEquals(BlueprintJobStage.FAILED, job.stage());
         assertEquals(Status.CHUNK_UNLOADED, recorder.result.getStatus());
+        assertNull("不得产出残缺蓝图", recorder.result.takeQzbp());
+    }
+
+    /**
+     * <b>一格跨到相邻区块时，两块都必须查</b>——区域起点不对齐 16 时 cell 的世界范围会跨块。
+     *
+     * <p>为什么单列：独立审查实测，把 {@code cellChunksLoaded} 的范围末端从 {@code EDGE - 1} 改成
+     * {@code EDGE - 2}（差一格）后，全仓用例零反应——真实后果是「跨出去那块区块丢了也不报错」，
+     * 回执 SUCCESS、世界照读 4096 格，产出残缺蓝图。此前所有用例都只用 {@code min=(0,0,0)} 的 16³ 请求，
+     * 永远落在同一区块内，这个边界从未被走到。</p>
+     *
+     * <p>同时钉住<b>读世界的顺序</b>：区块没确认之前不得向来源取 cell（独立审查的对应变异「先读世界、
+     * 后查区块」会让丢失区块那一 tick 照样读满 4096 格——客户端注释早已写明对缺失区块读取会创建空 chunk
+     * 并污染 chunkMapping）。</p>
+     */
+    @Test
+    public void cellSpanningTwoChunksChecksBothAndReadsOnlyAfterwards() throws IOException {
+        StubEnvironment environment = new StubEnvironment();
+        Recorder recorder = new Recorder();
+        CaptureJob job = new CaptureJob(unalignedRequest(), 1L << 20, () -> false, recorder, environment);
+
+        job.step();
+        assertEquals("扫描通过后进入逐格编码", BlueprintJobStage.ENCODING, job.stage());
+
+        // 只让「跨出去的那一块」在编码期丢失：正确的范围检查会查它，少查一格的实现查不到
+        environment.missingChunks.add(key(1, 1));
+        int readsBefore = environment.sourceReads;
+        job.step();
+
+        assertEquals(BlueprintJobStage.FAILED, job.stage());
+        assertEquals(Status.CHUNK_UNLOADED, recorder.result.getStatus());
+        assertEquals("区块未确认前不得读世界", readsBefore, environment.sourceReads);
         assertNull("不得产出残缺蓝图", recorder.result.takeQzbp());
     }
 
@@ -203,6 +242,28 @@ public class CaptureJobTest {
         for (int tick = 0; tick < maxTicks && !job.stage().isTerminal(); tick++) {
             job.step();
         }
+    }
+
+    /** 起点不对齐 16 的 16³ 请求：世界范围 1..16，横跨区块 0 与 1（cell 会跨块）。 */
+    private static Request unalignedRequest() {
+        return new Request(
+            3L,
+            0,
+            1,
+            0,
+            1,
+            16,
+            15,
+            16,
+            "qz_architect:capture_job_unaligned",
+            "capture-job-unaligned",
+            0L,
+            0L,
+            0L);
+    }
+
+    private static long key(int chunkX, int chunkZ) {
+        return ((long) chunkX << 32) ^ (chunkZ & 0xffffffffL);
     }
 
     private static Request request(int size) {

@@ -5,6 +5,7 @@ import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
+import java.io.ByteArrayInputStream;
 import java.lang.reflect.Field;
 import java.lang.reflect.Proxy;
 import java.net.Proxy.Type;
@@ -17,6 +18,12 @@ import java.util.Set;
 import org.junit.After;
 import org.junit.Test;
 
+import club.heiqi.qz_architect.blueprint.capture.BlueprintCaptureAdapter;
+import club.heiqi.qz_architect.blueprint.capture.BlueprintCaptureAdapters;
+import club.heiqi.qz_architect.blueprint.io.BlueprintDecodePolicy;
+import club.heiqi.qz_architect.blueprint.io.QzbpCodec;
+import club.heiqi.qz_architect.blueprint.model.Blueprint;
+import club.heiqi.qz_architect.integration.minecraft.VanillaWorldCaptureAdapter;
 import club.heiqi.qz_architect.network.BlueprintCaptureProtocol.Request;
 import cpw.mods.fml.common.gameevent.TickEvent;
 import club.heiqi.qz_architect.network.BlueprintCaptureProtocol.Status;
@@ -45,14 +52,19 @@ import sun.misc.Unsafe;
  * 后果是「区块没加载也照样读世界并产出蓝图」「推进中维度被改也照样完成」。那三个实现体是端口化之后
  * 唯一的 MC 触点，也是仓内唯一够不到的地方。</p>
  *
- * <p><b>怎么做到不跑 MC</b>：用 {@link Unsafe#allocateInstance} 分配 MC 空壳（构造器不执行），只覆写捕获
- * 链真正读到的方法（区块提供者、是否空气、方块、TE），并用 {@code Proxy} 造 {@code IChunkProvider} 接口实现，
+ * <p><b>怎么做到不跑 MC</b>：用 {@link Unsafe#allocateInstance} 分配 MC 空壳（构造器不执行），覆写捕获链
+ * 会读到的方法（区块提供者、是否空气、方块、TE），并用 {@code Proxy} 造 {@code IChunkProvider} 接口实现，
  * 再通过字段偏移注入 {@code worldObj}/{@code dimension}/{@code isDead}/{@code mcServer}/{@code provider}/
- * {@code playerEntityList}。于是真实生产类 {@code submit}/ {@code environmentFor} 被原样执行。</p>
+ * {@code playerEntityList}。于是真实生产类 {@code submit}/ {@code environmentFor} 被原样执行；成功路径注册的是
+ * <b>生产内置适配器</b> {@code VanillaWorldCaptureAdapter}，世界读取链（{@code MinecraftWorldCaptureSource} →
+ * {@code LegacyBlockStateAdapter.read} → 空壳的 {@code isAirBlock}）因此真的被走到，那四个覆写不是死代码。</p>
  *
- * <p><b>边界（如实声明）</b>：世界读取内容恒为空（全空气），因此不校验真实方块 / TE 的采集口径；
- * {@code submit} 的<b>成功</b>路径仍需创建扩展点注册表可用（该注册表是进程级、且被其它用例冻结过），
- * 本类只断言拒绝路径与端口语义，成功路径由同包 {@code CaptureJobTest} 用桩端口覆盖。</p>
+ * <p><b>边界（如实声明）</b>：空壳世界一律回答「空气 / 无 TE」，因此不校验真实方块与 TE 的采集口径，
+ * 也不覆盖真实注册表里「第三方先于内置被询问」的顺序（那条由 {@code BlueprintCaptureAdaptersTest} 覆盖）；
+ * 捕获链是<b>进程级单例</b>且被其它用例填充过，本类用 {@link CaptureRegistry} 夹具先清空再还原，
+ * 使成功路径断言与测试执行顺序无关。若 JDK 26 起 {@code sun.misc.Unsafe} 内存访问默认 deny，本类会
+ * <b>响亮失败</b>（3 条用例全红），而不是静默变成空测试——届时应给 test 任务加
+ * {@code --sun-misc-unsafe-memory-access=allow} 或改用其它分配手段。</p>
  */
 public class CapturePlatformWiringTest {
 
@@ -135,6 +147,229 @@ public class CapturePlatformWiringTest {
             server.manager().playerEntityList.clear();
         }
         return ServerBlueprintCaptureManager.getInstance().environmentFor(player, request()).scopeFailure();
+    }
+
+    /**
+     * <b>注册表里一个创建适配器都没有时必须如实失败</b>，不得静默回落一个「全空气来源」。
+     *
+     * <p>独立审查实测：把平台 {@code source()} 里那句 {@code throw new IOException("No blueprint capture
+     * adapter accepted the capture request")} 换成静默回落，全仓用例零反应——而契约写的是「如实报错，
+     * 不猜一个来源」。静默回落的后果是玩家拿到一份全空气蓝图却以为捕获成功。</p>
+     */
+    @Test
+    public void submitWithoutAnyAdapterReportsHonestFailure() throws Exception {
+        CaptureRegistry registry = new CaptureRegistry();
+        try {
+            Recorder recorder = new Recorder();
+            ServerBlueprintCaptureManager.getInstance()
+                .submit(validPlayer(), request(), 1L << 20, () -> false, recorder);
+
+            assertEquals("必须同步给出回执", 1, recorder.calls);
+            assertEquals("无人接管必须如实失败", Status.CAPTURE_FAILED, recorder.result.getStatus());
+        } finally {
+            registry.restore();
+        }
+    }
+
+    /**
+     * <b>成功路径端到端</b>：注册生产内置适配器后，真实 {@code submit} 必须把作业推完成并交出可解码字节。
+     *
+     * <p>顺带钉住两件事：① 扫描按 {@code CHUNKS_PER_TICK} 批量推进——把常量改成 1 会让 32³（16 区块）
+     * 区域慢一个数量级，本条以「必须在上限 tick 内完成」把这条吞吐下限钉住（审查实测该变异可存活）；
+     * ② 终态后必须清空作业（再 tick 不二次回执）。</p>
+     */
+    @Test
+    public void registeredAdapterDrivesJobToSuccessWithinBoundedTicks() throws Exception {
+        CaptureRegistry registry = new CaptureRegistry();
+        try {
+            registry.register(VanillaWorldCaptureAdapter.INSTANCE);
+            Recorder recorder = new Recorder();
+            ServerBlueprintCaptureManager manager = ServerBlueprintCaptureManager.getInstance();
+
+            manager.submit(validPlayer(), request(32), 1L << 20, () -> false, recorder);
+            assertEquals("受理后不得同步回执", 0, recorder.calls);
+
+            int ticks = 0;
+            while (recorder.calls == 0 && ticks < 64) {
+                manager.onServerTick(tick(TickEvent.Phase.START));
+                ticks++;
+            }
+
+            assertEquals(Status.SUCCESS, recorder.result.getStatus());
+            assertTrue("32³（16 区块 + 8 cell）必须在上限 tick 内完成，实测 " + ticks, ticks <= 12);
+
+            byte[] qzbp = recorder.result.takeQzbp();
+            Blueprint decoded = QzbpCodec.read(
+                new ByteArrayInputStream(qzbp), BlueprintDecodePolicy.permissive());
+            assertEquals("解码尺寸必须与请求一致", 32L, decoded.getHeader().getSizeX());
+            assertEquals("32 立方体是 8 个 cell", 8L, decoded.getCellCount());
+
+            manager.onServerTick(tick(TickEvent.Phase.START));
+            assertEquals("终态后不得二次回执", 1, recorder.calls);
+        } finally {
+            registry.restore();
+        }
+    }
+
+    /**
+     * <b>非 START 相位不得推进作业</b>——作业每 tick 只在服务端 tick 的开头走一步。
+     *
+     * <p>为什么用 16³：这么小的作业三步就能完成，所以「连喂 3 个 END tick 也没有任何回执」足以证明
+     * END 相位确实被忽略（审查实测：去掉相位判定后 END tick 也能推进，而只喂 1 个 END tick 是看不出来的）。</p>
+     */
+    @Test
+    public void onServerTickIgnoresNonStartPhase() throws Exception {
+        CaptureRegistry registry = new CaptureRegistry();
+        try {
+            registry.register(VanillaWorldCaptureAdapter.INSTANCE);
+            Recorder recorder = new Recorder();
+            ServerBlueprintCaptureManager manager = ServerBlueprintCaptureManager.getInstance();
+
+            manager.submit(validPlayer(), request(), 1L << 20, () -> false, recorder);
+            for (int i = 0; i < 3; i++) {
+                manager.onServerTick(tick(TickEvent.Phase.END));
+            }
+            assertEquals("END 相位不得推进作业", 0, recorder.calls);
+
+            for (int i = 0; i < 8 && recorder.calls == 0; i++) {
+                manager.onServerTick(tick(TickEvent.Phase.START));
+            }
+            assertEquals("START 相位必须正常推进", Status.SUCCESS, recorder.result.getStatus());
+        } finally {
+            registry.restore();
+        }
+    }
+
+    /**
+     * <b>服务器停止必须给在飞作业一个终态回执</b>。
+     *
+     * <p>独立审查实测：把 {@code CaptureJob.stop()} 改成空方法后全仓用例零反应，而真实后果是玩家等到流超时
+     * 都拿不到任何回执。</p>
+     */
+    @Test
+    public void serverStoppingReportsFailureForJobInFlight() throws Exception {
+        CaptureRegistry registry = new CaptureRegistry();
+        try {
+            registry.register(VanillaWorldCaptureAdapter.INSTANCE);
+            Recorder recorder = new Recorder();
+            ServerBlueprintCaptureManager manager = ServerBlueprintCaptureManager.getInstance();
+
+            manager.submit(validPlayer(), request(), 1L << 20, () -> false, recorder);
+            assertEquals("受理后不得同步回执", 0, recorder.calls);
+
+            manager.onServerStopping();
+
+            assertEquals("停止必须回报终态", 1, recorder.calls);
+            assertEquals(Status.CAPTURE_FAILED, recorder.result.getStatus());
+        } finally {
+            registry.restore();
+        }
+    }
+
+    /** 同时越界且作用域不符时，必须报<b>作用域</b>码（审查实测：调换判据顺序可让回执从 WORLD_CHANGED 变 INVALID_REQUEST）。 */
+    @Test
+    public void submitChecksScopeBeforeBounds() throws Exception {
+        CaptureRegistry registry = new CaptureRegistry();
+        try {
+            ShellServer server = server(true, "tester");
+            ShellWorld world = world(0, chunkProvider(new HashSet<Long>()));
+            EntityPlayerMP player = player(server, world, "tester", 1, false);
+            Recorder recorder = new Recorder();
+
+            ServerBlueprintCaptureManager.getInstance()
+                .submit(player, bounds(0, 0, 0, 30_000_000, 15, 15), 1L << 20, () -> false, recorder);
+
+            assertEquals(Status.WORLD_CHANGED, recorder.result.getStatus());
+        } finally {
+            registry.restore();
+        }
+    }
+
+    /** 越界请求必须报 INVALID_REQUEST（此前全仓没有任何用例产生过这个状态码）。 */
+    @Test
+    public void submitRejectsOutOfBoundsRequestWithInvalidRequest() throws Exception {
+        CaptureRegistry registry = new CaptureRegistry();
+        try {
+            Recorder recorder = new Recorder();
+            ServerBlueprintCaptureManager.getInstance()
+                .submit(validPlayer(), bounds(0, 0, 0, 30_000_000, 15, 15), 1L << 20, () -> false, recorder);
+
+            assertEquals(Status.INVALID_REQUEST, recorder.result.getStatus());
+        } finally {
+            registry.restore();
+        }
+    }
+
+    /**
+     * {@code minY == 0} 是合法起点（审查实测：把界判据从 {@code >= 0} 改成 {@code > 0} 可静默拒掉整层 y=0 的请求）。
+     *
+     * <p>空注册表下继续走到「无人接管」即为通过界判据的证据——被界判据拦住会得到 INVALID_REQUEST。</p>
+     */
+    @Test
+    public void submitAcceptsRequestStartingAtYZero() throws Exception {
+        CaptureRegistry registry = new CaptureRegistry();
+        try {
+            Recorder recorder = new Recorder();
+            ServerBlueprintCaptureManager.getInstance()
+                .submit(validPlayer(), bounds(0, 0, 0, 15, 15, 15), 1L << 20, () -> false, recorder);
+
+            assertEquals("y=0 起点必须被受理", Status.CAPTURE_FAILED, recorder.result.getStatus());
+        } finally {
+            registry.restore();
+        }
+    }
+
+    /** 房主名比对忽略大小写（审查实测：改成 {@code equals} 会让单人房主大小写不同时被 OWNER_ONLY 拒掉）。 */
+    @Test
+    public void submitTreatsServerOwnerCaseInsensitively() throws Exception {
+        CaptureRegistry registry = new CaptureRegistry();
+        try {
+            ShellServer server = server(true, "Tester");
+            ShellWorld world = world(0, chunkProvider(new HashSet<Long>()));
+            EntityPlayerMP player = player(server, world, "tester", 0, false);
+            Recorder recorder = new Recorder();
+
+            ServerBlueprintCaptureManager.getInstance()
+                .submit(player, request(), 1L << 20, () -> false, recorder);
+
+            assertEquals("房主名比对必须忽略大小写", Status.CAPTURE_FAILED, recorder.result.getStatus());
+        } finally {
+            registry.restore();
+        }
+    }
+
+    private static EntityPlayerMP validPlayer() {
+        return player(server(true, "tester"), world(0, chunkProvider(new HashSet<Long>())), "tester", 0, false);
+    }
+
+    /**
+     * 捕获链夹具：清空进程级注册表，用完把快照原样写回。
+     *
+     * <p>为什么需要：注册表是进程级单例，{@code BlueprintCaptureAdaptersTest} 会往里塞「总是接管」的测试
+     * 适配器；不隔离的话本类的成功路径断言会取决于测试执行顺序（顺序敏感的用例等于没有用例）。
+     * 夹具只借用注册表的兜底列表并原样还原，与仓内「改全局状态必须回写」的既有口径一致。</p>
+     */
+    private static final class CaptureRegistry {
+
+        private final List<Object> live;
+        private final List<Object> snapshot;
+
+        @SuppressWarnings("unchecked")
+        private CaptureRegistry() throws Exception {
+            Object registry = field(BlueprintCaptureAdapters.class, "REGISTRY").get(null);
+            live = (List<Object>) field(registry.getClass(), "unindexed").get(registry);
+            snapshot = new ArrayList<Object>(live);
+            live.clear();
+        }
+
+        private void register(BlueprintCaptureAdapter adapter) {
+            BlueprintCaptureAdapters.register(adapter);
+        }
+
+        private void restore() {
+            live.clear();
+            live.addAll(snapshot);
+        }
     }
 
     // ------------------------------------------------------------------ 空壳
@@ -352,15 +587,23 @@ public class CapturePlatformWiringTest {
     }
 
     private static Request request() {
+        return request(16);
+    }
+
+    private static Request request(int size) {
+        return bounds(0, 0, 0, size - 1, size - 1, size - 1);
+    }
+
+    private static Request bounds(int minX, int minY, int minZ, int maxX, int maxY, int maxZ) {
         return new Request(
             7L,
             0,
-            0,
-            0,
-            0,
-            15,
-            15,
-            15,
+            minX,
+            minY,
+            minZ,
+            maxX,
+            maxY,
+            maxZ,
             "qz_architect:platform_wiring_test",
             "platform-wiring-test",
             0L,
@@ -369,7 +612,11 @@ public class CapturePlatformWiringTest {
     }
 
     private static TickEvent.ServerTickEvent tick() {
-        return new TickEvent.ServerTickEvent(TickEvent.Phase.START);
+        return tick(TickEvent.Phase.START);
+    }
+
+    private static TickEvent.ServerTickEvent tick(TickEvent.Phase phase) {
+        return new TickEvent.ServerTickEvent(phase);
     }
 
     private static long key(int chunkX, int chunkZ) {

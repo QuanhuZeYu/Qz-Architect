@@ -286,8 +286,10 @@ public final class ServerBlueprintCaptureManager {
                         captureCell();
                         break;
                     default:
-                        // 今天不可达（捕获侧只停在 SCANNING/ENCODING）：这行是给「将来新增阶段」的编译期
-                        // 与运行期双重提醒，不是当前行为的防线——独立审查指出退回 if/else 也无人能发现
+                        // 今天不可达（捕获侧只停在 SCANNING/ENCODING）。**注意口径**：独立审查实测，这条
+                        // default 既不产生编译期提醒（javac 对新增枚举常量不报警），今天也没有用例能观测到
+                        // ——退回 if/else 全仓照样全绿。它的价值只在「将来真的停到新阶段时炸成可解释终态」
+                        // 这一条，别把它当成当前行为的防线。
                         throw new IllegalStateException("Unhandled capture stage: " + lifecycle.stage());
                 }
             } catch (IOException | RuntimeException | LinkageError failure) {
@@ -387,7 +389,8 @@ public final class ServerBlueprintCaptureManager {
          * @return 当前阶段（观测用；仓内用例也靠它断言真实作业的终态）
          *
          * <p>本类与 {@link Environment} 的包内可见性只服务于同包用例；生产代码请走
-         * {@link ServerBlueprintCaptureManager#submit}，不要直接构造作业。</p>
+         * {@link ServerBlueprintCaptureManager#submit}，不要直接构造作业。同包还有若干生产类（放置管理器、限额登记等）
+         * 在可见性上够得着它，因此<b>同包新增调用点必须走评审</b>——绕过 {@code submit} 就绕过了作用域与边界校验。</p>
          */
         BlueprintJobStage stage() {
             return lifecycle.stage();
