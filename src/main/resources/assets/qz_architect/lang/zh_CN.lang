@@ -241,3 +241,4 @@ qz_architect.placement.projection.move_cancel_button=取消移动
 qz_architect.placement.projection.move_confirm_button=确认移动
 qz_architect.placement.status.moving=移动中：用方向键调整目标，确认后提交
 qz_architect.placement.status.moving_sent=已提交移动请求
+qz_architect.placement.console.move_target=移动目标：%s, %s, %s

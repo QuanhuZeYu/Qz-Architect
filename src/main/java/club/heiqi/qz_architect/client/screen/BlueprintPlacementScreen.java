@@ -232,6 +232,8 @@ public final class BlueprintPlacementScreen extends McScreenBridge {
         java.util.Collections.<SceneVirtualGrid.Item>emptyList());
     /** 列表的受控高亮：当前操作目标在列表中的下标，-1 表示没有目标。 */
     private final Signal<Integer> consoleHighlight = Signal.create(Integer.valueOf(-1));
+    /** 移动模式的目标读数（空串 ＝ 没有在移动）。玩家拨的是<b>偏移量</b>，得让他看见它落到哪个坐标。 */
+    private final Signal<String> moveTargetSignal = Signal.create("");
 
     private final Signal<Integer> layerAxisIndex = Signal.create(Integer.valueOf(1));
     private final Signal<String> layerSignal = Signal.create("");
@@ -726,7 +728,11 @@ public final class BlueprintPlacementScreen extends McScreenBridge {
                 null));
             SceneNode root = grid.root();
             root.setPreferredHeight(CONSOLE_CELL_HEIGHT * CONSOLE_VISIBLE_ROWS);
-            return root;
+            // 目标读数挂在列表下面：移动模式下它是唯一的"我要搬到哪"的反馈（列表只显示投影当前位置）
+            SceneNode column = SceneNode.column(4);
+            column.appendChild(root);
+            column.appendChild(boundText(moveTargetSignal, SceneThemes.foreground(runtime), 12, 18));
+            return column;
         }
 
         /** 四个操作入口：填充建造 / 再编辑 / 移除投影 / 取消投影，作用于列表里选中的那一份。 */
@@ -1032,6 +1038,16 @@ public final class BlueprintPlacementScreen extends McScreenBridge {
                 // 与列表内容同口径：值没变就不写信号，免得每帧都触发一次重排检查
                 consoleHighlight.set(Integer.valueOf(highlight));
             }
+            // 移动模式的目标坐标：列表显示的是投影<b>现在</b>在哪，目标只有这里能看到
+            String target = "";
+            if (controller.isMoving()) {
+                target = I18n.format(
+                    "qz_architect.placement.console.move_target",
+                    Integer.valueOf(controller.getMoveTargetX()),
+                    Integer.valueOf(controller.getMoveTargetY()),
+                    Integer.valueOf(controller.getMoveTargetZ()));
+            }
+            setIfChanged(moveTargetSignal, target);
         }
 
         private static void setIfChanged(Signal<String> signal, String text) {

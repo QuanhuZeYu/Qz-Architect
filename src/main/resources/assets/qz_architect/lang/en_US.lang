@@ -241,3 +241,4 @@ qz_architect.placement.projection.move_cancel_button=Cancel move
 qz_architect.placement.projection.move_confirm_button=Confirm move
 qz_architect.placement.status.moving=Moving: adjust the target with the arrow keys, then confirm
 qz_architect.placement.status.moving_sent=Move request sent
+qz_architect.placement.console.move_target=Move target: %s, %s, %s
