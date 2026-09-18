@@ -34,10 +34,15 @@ import club.heiqi.qz_architect.blueprint.placement.PlacementScope;
 import club.heiqi.qz_architect.blueprint.placement.ScopedPlacementCursor;
 import club.heiqi.qz_architect.blueprint.transform.OrthogonalTransform;
 import club.heiqi.qz_architect.blueprint.transform.TransformedDimensions;
+import club.heiqi.qz_architect.blueprint.model.TileEntityData;
 import club.heiqi.qz_architect.integration.minecraft.BlockIdentityResolver;
 import club.heiqi.qz_architect.integration.minecraft.LegacyBlockStateAdapter;
 import club.heiqi.qz_architect.integration.minecraft.LegacyBlockStateAdapter.ResolvedState;
+import club.heiqi.qz_architect.integration.minecraft.MaterialRequirements;
 import club.heiqi.qz_architect.integration.minecraft.MinecraftTileEntityDataAdapter;
+import club.heiqi.qz_architect.integration.minecraft.PlacementModeAdapter;
+import club.heiqi.qz_architect.integration.minecraft.PlacementModeAdapter.InventoryVerdict;
+import club.heiqi.qz_architect.integration.minecraft.RollbackNoticeStore;
 import club.heiqi.qz_architect.integration.minecraft.PlacementItemCostResolver;
 import club.heiqi.qz_architect.integration.minecraft.PlacementModeAdapterFactory;
 import club.heiqi.qz_architect.integration.minecraft.PlacementStateResolver;
@@ -143,6 +148,93 @@ public class PlacementJobTest {
         assertEquals("没有可放置内容时不得写世界", 0, world.blocks.size());
         assertEquals("没有可放置内容时不得记账", 0L, ledgerSize(job));
         assertEquals("回报的终态码", Status.NOTHING_PLACEABLE, recorder.result.getStatus());
+        job.closeLedger();
+    }
+
+    /**
+     * <b>成功收口前必须恰好扣一次材料</b>——{@code PlacementModeAdapter.consume} 是唯一真正扣物品的地方，
+     * 也是审查 46 的存活变异 {@code M24「成功不扣材料」} 的落点。
+     *
+     * <p>做法：注入记录型模式适配器替身（生产实现按 GameType 选创造/生存/冒险），推着强制放置走完
+     * 写入 → 校验 → 通知。删掉 {@code notifyChanges} 里的 {@code consume} 调用后本条看到 0 次扣减而失败。</p>
+     */
+    @Test
+    public void successPathDeductsMaterialExactlyOnceThroughTheAdapter() throws Exception {
+        File dir = Files.createTempDirectory("placement-job-test").toFile();
+        ShellServer server = server("tester");
+        ShellWorld world = world(0, dir);
+        ShellPlayer player = player(server, world, "tester", 0);
+        ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
+        RecordingModeAdapter adapter = new RecordingModeAdapter();
+
+        PlacementJob job = job(player, world, forcedRequest(), new FakeCursor(2, 2, 2),
+            state -> new ResolvedState(SHELL_BLOCK, 0), adapter);
+        drive(job, 64);
+
+        assertEquals("必须成功收口", Status.SUCCESS, recorder.result.getStatus());
+        assertEquals("成功路径必须恰好扣一次材料", 1, adapter.consumeCalls);
+        assertNotNull("扣减必须带上预检聚合出来的需求清单", adapter.consumed);
+        job.closeLedger();
+    }
+
+    /**
+     * <b>失败路径一次都不能扣</b>：扣减点必须留在「终局化 + 校验都通过之后」。
+     *
+     * <p>做法同 {@code failedWriteRunsTheRollbackChain...}：写入被世界丢掉 ⇒ 写后复查失败 ⇒ 回滚链。
+     * 把 {@code consume} 提前到 APPLY/FINALIZE（或让回滚路径也扣）后，本条会看到扣减次数 &gt; 0。</p>
+     */
+    @Test
+    public void failedPlacementNeverDeductsMaterial() throws Exception {
+        File dir = Files.createTempDirectory("placement-job-test").toFile();
+        ShellServer server = server("tester");
+        ShellWorld world = world(0, dir);
+        world.ignoreWrites = true;
+        ShellPlayer player = player(server, world, "tester", 0);
+        ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
+        RecordingModeAdapter adapter = new RecordingModeAdapter();
+
+        PlacementJob job = job(player, world, forcedRequest(), new FakeCursor(2, 2, 2),
+            state -> new ResolvedState(SHELL_BLOCK, 0), adapter);
+        drive(job, 64);
+
+        assertEquals("失败必须如实成码", Status.PLACEMENT_FAILED, recorder.result.getStatus());
+        assertEquals("失败路径不得扣材料", 0, adapter.consumeCalls);
+        job.closeLedger();
+    }
+
+    /**
+     * <b>停机路径必须回滚、留痕并释放作业</b>——审查 46 记为缺口的「停机留痕」那一类。
+     *
+     * <p>做法：把已经写过 8 格的作业挂到单例的 {@code activeJob} 上（字段注入），再调真实停服入口
+     * {@code onServerStopping()}：它逐行执行同步回滚 → {@code RollbackNoticeStore.append} → 释放账本与
+     * {@code activeJob}。断言世界被还原、留痕真的落了盘（{@code incomplete=false}）、作业被释放。</p>
+     */
+    @Test
+    public void serverStopRollsBackPersistsANoticeAndReleasesTheJob() throws Exception {
+        File dir = Files.createTempDirectory("placement-job-test").toFile();
+        ShellServer server = server("tester");
+        ShellWorld world = world(0, dir);
+        ShellPlayer player = player(server, world, "tester", 0);
+        ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
+        PlacementJob job = job(player, world, forcedRequest(), new FakeCursor(2, 2, 2),
+            state -> new ResolvedState(SHELL_BLOCK, 0));
+        drive(job, 64);
+        assertEquals("前置：作业必须真的写过世界", 8, world.blocks.size());
+
+        ServerBlueprintPlacementManager manager = ServerBlueprintPlacementManager.getInstance();
+        setField(manager, ServerBlueprintPlacementManager.class, "activeJob", job);
+        try {
+            manager.onServerStopping();
+        } finally {
+            setField(manager, ServerBlueprintPlacementManager.class, "activeJob", null);
+        }
+
+        assertNull("停机后必须释放作业", readField(manager, "activeJob"));
+        assertEquals("停机回滚必须把写入的格还原", 0, world.blocks.size());
+        List<RollbackNotice> notices = RollbackNoticeStore.read(dir);
+        assertEquals("停机路径必须留下一条留痕", 1, notices.size());
+        assertEquals("回滚完整时留痕不得标记不完整", false, notices.get(0).isIncomplete());
+        assertEquals("留痕必须记在发起玩家名下", "tester", notices.get(0).getPlayerName());
         job.closeLedger();
     }
 
@@ -616,6 +708,17 @@ public class PlacementJobTest {
         Request request,
         PlacementCursorSource fakeCursor,
         PlacementStateResolver resolver) throws Exception {
+        return job(player, world, request, fakeCursor, resolver, PlacementModeAdapterFactory.forPlayer(player));
+    }
+
+    /** 同上，但注入指定的模式适配器（材料扣减口径要按适配器断言）。 */
+    private PlacementJob job(
+        ShellPlayer player,
+        ShellWorld world,
+        Request request,
+        PlacementCursorSource fakeCursor,
+        PlacementStateResolver resolver,
+        PlacementModeAdapter modeAdapter) throws Exception {
         if (fakeCursor != null) {
             PlacementScope fakeScope = PlacementScope.full(
                 fakeCursor.getDimensions().getSizeX(),
@@ -626,7 +729,7 @@ public class PlacementJobTest {
                 0, 64, 0, cursor.getDimensions().getSizeX(), cursor.getDimensions().getSizeY(),
                 cursor.getDimensions().getSizeZ());
             return new PlacementJob(player, request, world, cursor, bounds, FAKE_IDENTITY, resolver,
-                new MinecraftTileEntityDataAdapter(), PlacementModeAdapterFactory.forPlayer(player),
+                new MinecraftTileEntityDataAdapter(), modeAdapter,
                 new PlacementItemCostResolver(), recorder);
         }
         Blueprint blueprint = club.heiqi.qz_architect.blueprint.placement.PlacementBlueprints
@@ -686,6 +789,46 @@ public class PlacementJobTest {
 
     private static boolean isDone(PlacementJob job) throws Exception {
         return "DONE".equals(String.valueOf(readField(job, "stage")));
+    }
+
+    /**
+     * 记录材料扣减的模式适配器替身。
+     *
+     * <p>生产实现按 GameType 分创造 / 生存 / 冒险（{@code PlacementModeAdapterFactory}）；本替身只做两件事：
+     * 报告「预检充足」并记下 {@code consume} 被调用的次数与需求清单——纯 JVM 里没有物品注册表，
+     * 真实扣减动作（{@code PlacementInventoryLogic}）无法在这里跑，那部分由
+     * {@code PlacementInventoryLogicTest} 覆盖。</p>
+     */
+    private static final class RecordingModeAdapter implements PlacementModeAdapter {
+
+        private int consumeCalls;
+        private MaterialRequirements consumed;
+
+        @Override
+        public boolean canEditAt(EntityPlayerMP player, WorldServer world, int x, int y, int z) {
+            return true;
+        }
+
+        @Override
+        public InventoryVerdict preflightInventory(EntityPlayerMP player, MaterialRequirements required) {
+            return InventoryVerdict.sufficient();
+        }
+
+        @Override
+        public void consume(EntityPlayerMP player, MaterialRequirements required) {
+            consumeCalls++;
+            consumed = required;
+        }
+
+        @Override
+        public boolean restoreTileEntityData(Block block, int metadata, TileEntityData tileEntityData) {
+            return true;
+        }
+
+        @Override
+        public String modeName() {
+            return "recording";
+        }
     }
 
     /** 终态回报端口的记录器（见 {@link #recorder}）。 */
