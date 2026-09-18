@@ -14,6 +14,7 @@ import club.heiqi.qz_architect.blueprint.model.CubicCell;
 import club.heiqi.qz_architect.blueprint.model.TileEntityData;
 import club.heiqi.qz_architect.integration.minecraft.LegacyBlockStateAdapter;
 import club.heiqi.qz_architect.integration.minecraft.MinecraftTileEntityDataAdapter;
+import club.heiqi.qz_architect.integration.minecraft.MinecraftWorldCaptureSource;
 import club.heiqi.qz_architect.network.BlueprintCaptureProtocol.Request;
 import club.heiqi.qz_architect.network.BlueprintCaptureProtocol.Status;
 import cpw.mods.fml.common.FMLCommonHandler;
@@ -143,30 +144,31 @@ public final class ServerBlueprintCaptureManager {
                 request.getOriginX(),
                 request.getOriginY(),
                 request.getOriginZ());
-            source = new DenseBlueprintCellSource(
-                header,
-                new DenseBlueprintCellSource.LocalStateSource() {
+            // 平台侧读取收拢到 MinecraftWorldCaptureSource（此前是与客户端逐字重复的匿名实现）；
+            // 坐标语义仍由本处给：服务端只做 int 溢出检查，客户端那版还带区域范围检查
+            MinecraftWorldCaptureSource captureSource = new MinecraftWorldCaptureSource(
+                world,
+                stateAdapter::read,
+                tileEntityAdapter::capture,
+                new MinecraftWorldCaptureSource.LocalToWorld() {
 
                     @Override
-                    public BlueprintState get(long x, long y, long z) throws IOException {
-                        return stateAdapter.read(
-                            world,
-                            coordinate(request.getMinX(), x),
-                            coordinate(request.getMinY(), y),
-                            coordinate(request.getMinZ(), z));
+                    public int x(long localX) {
+                        return coordinate(request.getMinX(), localX);
                     }
-                },
-                new DenseBlueprintCellSource.LocalTileEntitySource() {
 
                     @Override
-                    public TileEntityData get(long x, long y, long z) throws IOException {
-                        return tileEntityAdapter.capture(
-                            world,
-                            coordinate(request.getMinX(), x),
-                            coordinate(request.getMinY(), y),
-                            coordinate(request.getMinZ(), z));
+                    public int y(long localY) {
+                        return coordinate(request.getMinY(), localY);
+                    }
+
+                    @Override
+                    public int z(long localZ) {
+                        return coordinate(request.getMinZ(), localZ);
                     }
                 });
+            source = new DenseBlueprintCellSource(
+                header, captureSource.stateSource(), captureSource.tileEntitySource());
             output = new LimitedOutputStream(maxResponseBytes);
             writer = QzbpCodec.streamingWriter(header, output);
             minChunkX = request.getMinX() >> 4;

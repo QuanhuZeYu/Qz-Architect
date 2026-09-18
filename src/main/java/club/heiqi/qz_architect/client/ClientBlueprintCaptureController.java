@@ -28,6 +28,7 @@ import club.heiqi.qz_architect.client.screen.BlueprintNameScreen;
 import club.heiqi.qz_architect.integration.ServerPlacementConfig;
 import club.heiqi.qz_architect.integration.minecraft.LegacyBlockStateAdapter;
 import club.heiqi.qz_architect.integration.minecraft.MinecraftTileEntityDataAdapter;
+import club.heiqi.qz_architect.integration.minecraft.MinecraftWorldCaptureSource;
 import club.heiqi.qz_architect.network.BlueprintCaptureNetwork;
 import club.heiqi.qz_architect.network.BlueprintCaptureNetwork.CaptureCall;
 import club.heiqi.qz_architect.network.BlueprintCaptureProtocol;
@@ -382,27 +383,30 @@ public final class ClientBlueprintCaptureController {
                 originX(region),
                 originY(region),
                 originZ(region));
-            DenseBlueprintCellSource source = new DenseBlueprintCellSource(
-                header,
-                new DenseBlueprintCellSource.LocalStateSource() {
+            // 与服务端共用同一个平台实现；坐标仍用带区域范围检查的 region 版本（两端语义有意不同）
+            MinecraftWorldCaptureSource captureSource = new MinecraftWorldCaptureSource(
+                world,
+                stateAdapter::read,
+                tileEntityAdapter::capture,
+                new MinecraftWorldCaptureSource.LocalToWorld() {
 
                     @Override
-                    public BlueprintState get(long x, long y, long z) throws IOException {
-                        return stateAdapter.read(world, region.worldX(x), region.worldY(y), region.worldZ(z));
+                    public int x(long localX) {
+                        return region.worldX(localX);
                     }
-                },
-                new DenseBlueprintCellSource.LocalTileEntitySource() {
 
                     @Override
-                    public club.heiqi.qz_architect.blueprint.model.TileEntityData get(long x, long y, long z)
-                        throws IOException {
-                        return tileEntityAdapter.capture(
-                            world,
-                            region.worldX(x),
-                            region.worldY(y),
-                            region.worldZ(z));
+                    public int y(long localY) {
+                        return region.worldY(localY);
+                    }
+
+                    @Override
+                    public int z(long localZ) {
+                        return region.worldZ(localZ);
                     }
                 });
+            DenseBlueprintCellSource source = new DenseBlueprintCellSource(
+                header, captureSource.stateSource(), captureSource.tileEntitySource());
             saved = store.save(header, source, "capture-" + identity.token);
         } catch (IOException | RuntimeException failure) {
             QzArchitect.LOG.error("Blueprint capture failed", failure);
