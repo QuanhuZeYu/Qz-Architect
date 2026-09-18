@@ -28,16 +28,24 @@ import org.junit.Test;
  *
  * <p><b>判据是「依赖方向」，不是某段实现文本</b>：本仓此前删除过「读源码文本」的假防线（见 {@code AGENTS.md}
  * 测试从简口径），所以这里只判标识符是否出现在代码位置，不判任何实现细节。处理链是：逐行剥离注释
- * （{@link #codePartOf(String, boolean[])}，跟踪块注释与字符串 / 字符字面量）→ 拼接成全文件代码文本
+ * （{@link #codePartOf(String, boolean[], boolean[])}，跟踪块注释、字符串 / 字符字面量与文本块）→ 拼接成全文件代码文本
  * （跨行写法因此可见）→ 解码反斜杠 u 形式的 Unicode 转义（{@link #decodeUnicodeEscapes(String)}）→ 正则匹配
  * （{@link #PLATFORM_REFERENCE}）→ 用匹配偏移换回行号并打印原文行。</p>
  *
  * <p><b>已知不覆盖（如实登记，独立审查逐条实测过）</b>：① <b>跨字面量拼接</b>——
  * {@code "net." + "minecraft.X"} 这类把包名拆到多个字面量的写法不报（要抓它需要跨 token 语义分析，
  * 真实代码里极罕见，收益不抵复杂度）；② <b>只认 {@code net.minecraft} / {@code net.minecraftforge} 前缀</b>
- * ——其它平台入口（例如 {@code cpw.mods.fml}）不在判据内，核心若将来依赖它们需要显式扩这个前缀表；
- * ③ <b>只扫 {@code .java}</b>——非 Java 文件（说明、配置）里的平台名不属依赖方向问题。
- * 另：字符串字面量里的平台名<b>会</b>被报（反射目标名就是依赖），这是有意为之，不是误报。</p>
+ * ——其它平台入口（例如 {@code cpw.mods.fml}，全仓 61 处）不在判据内，核心若将来依赖它们需要显式扩前缀表；
+ * ③ <b>只扫 {@code .java}</b>——非 Java 文件（说明、配置）里的平台名不属依赖方向问题。</p>
+ *
+ * <p><b>处理链顺序带来的两类偏差（审查实测，登记不修）</b>：本类<b>先剥注释、后解码</b> Unicode 转义，
+ * 而 javac 的预处理器是<b>先解码</b>——因此 ① 用转义形式拼出的注释标记会被当成代码（<b>误报</b>，
+ * 只会报多不会漏报）；② 解码出的换行会让报错行号偏移（只影响定位文本，不影响检出）。
+ * 真实代码不会这么写，不为此增加复杂度。</p>
+ *
+ * <p>另：字符串字面量与<b>文本块</b>里的平台名<b>会</b>被报（反射目标名就是依赖），这是有意为之；
+ * {@code net.minecraft$Helper} 这种用 {@code $} 接在后面、实际不属于平台包的写法会被误报
+ * （{@code $} 是非单词字符，边界断言成立）——同属极端构造，登记不修。</p>
  *
  * <p><b>三条防恒真的门</b>：① 源根必须存在，否则直接失败（本测试依赖测试工作目录 ＝ 仓库根，Gradle 的
  * {@code Test} 任务实测 {@code workingDir} 即项目根）；② 扫描到的文件数不得少于 {@link #MIN_EXPECTED_FILES}
@@ -74,9 +82,11 @@ public class BlueprintPlatformIndependenceTest {
     /**
      * Java 源码里的 Unicode 转义（反斜杠 ＋ 一个或多个 u ＋ 四位十六进制），词法阶段就等价于对应字符。
      *
-     * <p><b>写法坑（本批踩到过）</b>：Java 的 Unicode 转义预处理器对<b>注释与字符串一律生效</b>，
-     * 因此这个正则的字面反斜杠不能与 {@code u} 写在一起（会构成非法的 Unicode 转义、直接编译失败），
-     * 必须拆成两个字符串拼接。</p>
+     * <p><b>写法说明（含一次事实订正）</b>：Java 的 Unicode 转义预处理器对<b>注释与字符串一律生效</b>
+     * ——本类首版 javadoc 里写了占位符形式的转义，编译直接失败（首跑 8 个错误即此）。但首版接着写的
+     * 「字面反斜杠必须与 {@code u} 拆开」是<b>错的</b>：独立审查用 {@code javac} 对单字面量写法与拆开写法
+     * 各编译一次，<b>两种都通过</b>；真正会失败的是「转义后不是四位十六进制」或「解码结果改变了词法结构」
+     * （例如解出注释结束标记，把注释提前闭合）。本处拆开写只是为了可读。</p>
      */
     private static final Pattern UNICODE_ESCAPE = Pattern.compile("\\\\" + "u+([0-9a-fA-F]{4})");
 
@@ -113,8 +123,9 @@ public class BlueprintPlatformIndependenceTest {
     private static String codeOf(List<String> lines) {
         StringBuilder code = new StringBuilder();
         boolean[] inBlockComment = new boolean[1];
+        boolean[] inTextBlock = new boolean[1];
         for (String line : lines) {
-            code.append(codePartOf(line, inBlockComment)).append('\n');
+            code.append(codePartOf(line, inBlockComment, inTextBlock)).append('\n');
         }
         return decodeUnicodeEscapes(code.toString());
     }
@@ -122,15 +133,21 @@ public class BlueprintPlatformIndependenceTest {
     /**
      * 取出一行里属于<b>代码</b>的部分：丢掉 {@code //} 之后的内容与整段块注释，并跨行跟踪块注释状态。
      *
-     * <p><b>字符串与字符字面量必须被识别</b>（本版新增）：否则一个字面量里的 {@code /*} 会打开块注释状态、
-     * <b>吞掉该文件后续所有行</b>——独立审查实测过这条：一个普通字符串常量就能让余下真实依赖对守卫免疫。
-     * 字面量内容<b>保留</b>在返回值里（反射目标名要判），只是不在其中识别注释标记。</p>
+     * <p><b>字符串、字符字面量与文本块都必须被识别</b>：否则其中的 {@code /*} 会打开块注释状态、
+     * <b>吞掉该文件后续所有行</b>——独立审查实测过两条：先是普通字符串常量让余下真实依赖免疫，
+     * 修好后又发现<b>文本块</b>（{@code """}）第二行起按普通代码扫描、同样的 {@code /*} 仍能劫持整个文件
+     * （项目工具链接受文本块，故不是纯理论面）。字面量内容<b>保留</b>在返回值里（反射目标名要判），
+     * 只是不在其中识别注释标记。</p>
+     *
+     * <p>文本块的简化之处：不处理块内的转义引号与 {@code ""} 连续引号，遇到下一组 {@code """} 即认为结束
+     * ——极端构造下会多留/少留几行内容，但不会因此放过平台标识符（内容始终参与判定）。</p>
      *
      * @param line           待处理的行
      * @param inBlockComment 长度为 1 的状态位：进入块注释置 true，遇到结束标记置回 false（跨行）
+     * @param inTextBlock    长度为 1 的状态位：进入文本块置 true，遇到下一组三引号置回 false（跨行）
      * @return 该行的代码部分
      */
-    private static String codePartOf(String line, boolean[] inBlockComment) {
+    private static String codePartOf(String line, boolean[] inBlockComment, boolean[] inTextBlock) {
         StringBuilder code = new StringBuilder();
         boolean inString = false;
         boolean inChar = false;
@@ -146,6 +163,17 @@ public class BlueprintPlatformIndependenceTest {
                 index = end + 2;
                 continue;
             }
+            if (inTextBlock[0]) {
+                code.append(current);
+                if (line.startsWith("\"\"\"", index)) {
+                    code.append("\"\"");
+                    inTextBlock[0] = false;
+                    index += 3;
+                    continue;
+                }
+                index++;
+                continue;
+            }
             if (inString || inChar) {
                 code.append(current);
                 if (current == '\\' && index + 1 < line.length()) {
@@ -158,6 +186,12 @@ public class BlueprintPlatformIndependenceTest {
                     inChar = false;
                 }
                 index++;
+                continue;
+            }
+            if (line.startsWith("\"\"\"", index)) {
+                inTextBlock[0] = true;
+                code.append("\"\"\"");
+                index += 3;
                 continue;
             }
             if (current == '"') {
