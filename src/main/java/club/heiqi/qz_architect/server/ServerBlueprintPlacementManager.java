@@ -418,20 +418,42 @@ public final class ServerBlueprintPlacementManager {
         return true;
     }
 
-    private static final class PlacementJob {
+    // 可见性为包内：同包用例（PlacementStageWireCodeTest）要按名字核对线上码表，
+    // 那是跨端契约，必须能被独立核对（同包新增调用点仍需评审，生产代码不要绕开 submit 入口）
+    static final class PlacementJob {
 
-        private enum Stage {
-            PREFLIGHT,
-            SNAPSHOT,
-            APPLY,
-            FINALIZE,
-            VERIFY,
-            NOTIFY,
-            ROLLBACK,
-            ROLLBACK_FINALIZE,
-            ROLLBACK_VERIFY,
-            ROLLBACK_NOTIFY,
-            DONE
+        /**
+         * 放置作业的阶段。
+         *
+         * <p><b>线上码是跨端契约，因此不再用 {@code ordinal()}</b>：阶段码会以字节发给客户端
+         * （{@code Progress.stage} 与 {@code ResultDetail.STAGE}），客户端再用
+         * {@code PlacementStatusKeys.stageKey(code)} 映射成语言键。用 {@code ordinal()} 意味着
+         * 「将来在枚举中间插入一个阶段」会静默改变所有跨端取值——线上契约不该由声明顺序决定。
+         * 每个阶段现在显式声明自己的码，且<b>取值与既有线上值逐一相同</b>（本类不改协议）。</p>
+         */
+        enum Stage {
+            PREFLIGHT(0),
+            SNAPSHOT(1),
+            APPLY(2),
+            FINALIZE(3),
+            VERIFY(4),
+            NOTIFY(5),
+            ROLLBACK(6),
+            ROLLBACK_FINALIZE(7),
+            ROLLBACK_VERIFY(8),
+            ROLLBACK_NOTIFY(9),
+            DONE(10);
+
+            private final int wireCode;
+
+            Stage(int wireCode) {
+                this.wireCode = wireCode;
+            }
+
+            /** @return 发给客户端的稳定阶段码；与 {@code PlacementStatusKeys.stageKey} 一一对应 */
+            int wireCode() {
+                return wireCode;
+            }
         }
 
         private final EntityPlayerMP player;
@@ -640,7 +662,7 @@ public final class ServerBlueprintPlacementManager {
             progressTicks = 0;
             lastProgressStage = stage;
             BlueprintPlacementNetwork.sendProgress(player, new Progress(
-                request.getRequestId(), stage.ordinal(), positionIndex, cursor.getVolume()));
+                request.getRequestId(), stage.wireCode(), positionIndex, cursor.getVolume()));
         }
 
         private boolean matchesRequest(long requestId) {
@@ -1067,7 +1089,7 @@ public final class ServerBlueprintPlacementManager {
          */
         private ResultDetail detailFor(Status status) {
             if (status == Status.PLACEMENT_FAILED || status == Status.ROLLBACK_FAILED) {
-                return failureStage == null ? ResultDetail.none() : ResultDetail.stage(failureStage.ordinal());
+                return failureStage == null ? ResultDetail.none() : ResultDetail.stage(failureStage.wireCode());
             }
             return failureDetail;
         }

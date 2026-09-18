@@ -364,7 +364,7 @@ public final class BlueprintPlacementProtocol {
         }
 
         /**
-         * @param stage 阶段序号（服务端 Stage.ordinal()）
+         * @param stage 阶段码（服务端 {@code Stage.wireCode()}：显式稳定码，不再等于枚举序号）
          * @return 终态级定位载荷
          */
         public static ResultDetail stage(int stage) {
