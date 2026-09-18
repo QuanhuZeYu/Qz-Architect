@@ -38,6 +38,7 @@ import club.heiqi.qz_architect.blueprint.transform.OrthogonalTransform;
 import club.heiqi.qz_architect.blueprint.transform.TransformedDimensions;
 import club.heiqi.qz_architect.blueprint.model.TileEntityData;
 import club.heiqi.qz_architect.integration.minecraft.BlockIdentityResolver;
+import club.heiqi.qz_architect.integration.minecraft.CostSeamTestBridge;
 import club.heiqi.qz_architect.integration.minecraft.LegacyBlockStateAdapter;
 import club.heiqi.qz_architect.integration.minecraft.LegacyBlockStateAdapter.ResolvedState;
 import club.heiqi.qz_architect.integration.minecraft.MaterialIdentities;
@@ -116,6 +117,8 @@ public class PlacementJobTest {
      * 端口化之后，这里读到的就是生产路径上真实回报的那一份 {@link Result}。</p>
      */
     private final Recorder recorder = new Recorder();
+    /** 作业用的计价器；用例可换成「每个方块都有物品形态」的版本（纯 JVM 里生产版对一切都是免费）。 */
+    private PlacementItemCostResolver jobCostResolver = new PlacementItemCostResolver();
 
     /** 空世界里的方块替身：只为让「解析结果」非空，不参与任何注册表查询。 */
     private static final Block SHELL_BLOCK = shellBlock();
@@ -226,6 +229,39 @@ public class PlacementJobTest {
             1, projection.getManifest().size());
         assertEquals("清单里的需求量必须与需求一致",
             1L, projection.getManifest().needOf(MaterialIdentities.keyOf(escrowed)));
+        job.closeLedger();
+    }
+
+    /**
+     * <b>已经与蓝图一致的格子不再计费</b>（蓝图 §1.2：填充建造对已建造的块是「按蓝图新增」）。
+     *
+     * <p>独立审查实测：建造成功 → 再编辑 → 再次填充，玩家会为同一份结构付两次材料，而世界里一个
+     * 新方块都没多。判据与 snapshot() 统计 changedBlocks 用的那条一致（matchesDesired，精确比对 TE）。</p>
+     *
+     * <p>做法：把作用域里的两格预置成「已经与蓝图一致」，再用「每个方块都有物品形态」的计价器驱动
+     * PREFLIGHT——需求只该覆盖剩下六格。</p>
+     */
+    @Test
+    public void slotsAlreadyMatchingTheBlueprintAreNotCharged() throws Exception {
+        File dir = Files.createTempDirectory("placement-job-test").toFile();
+        ShellServer server = server("tester");
+        ShellWorld world = world(0, dir);
+        ShellPlayer player = player(server, world, "tester", 0);
+        ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
+        RecordingModeAdapter adapter = new RecordingModeAdapter();
+        Projection projection = forcedProjection();
+        Item item = new Item().setUnlocalizedName("test:costed");
+        jobCostResolver = CostSeamTestBridge.resolverWithItem(item);
+        world.blocks.put("0,64,0", SHELL_BLOCK);
+        world.blocks.put("1,64,0", SHELL_BLOCK);
+
+        BuildJob job = job(player, world, projection, new FakeCursor(2, 2, 2),
+            state -> new ResolvedState(SHELL_BLOCK, 0), adapter);
+        drive(job, 64);
+
+        MaterialRequirements required = (MaterialRequirements) readField(job, "requiredItems");
+        assertEquals("八格里有两格已经建好：只该为其余六格计费", 6L, required.getTotalCount());
+        jobCostResolver = new PlacementItemCostResolver();
         job.closeLedger();
     }
 
@@ -1003,7 +1039,7 @@ public class PlacementJobTest {
                 cursor.getDimensions().getSizeZ());
             return new BuildJob(player, projection, world, cursor, bounds, FAKE_IDENTITY, resolver,
                 new MinecraftTileEntityDataAdapter(), modeAdapter,
-                new PlacementItemCostResolver(), escrowPort(player, modeAdapter), recorder);
+                jobCostResolver, escrowPort(player, modeAdapter), recorder);
         }
         Blueprint blueprint = club.heiqi.qz_architect.blueprint.placement.PlacementBlueprints
             .decode(projection.getQzbp(), club.heiqi.qz_architect.integration.ServerPlacementConfig.decodePolicy());
@@ -1027,7 +1063,7 @@ public class PlacementJobTest {
             resolver,
             new MinecraftTileEntityDataAdapter(),
             modeAdapter,
-            new PlacementItemCostResolver(),
+            jobCostResolver,
             escrowPort(player, modeAdapter),
             recorder);
     }

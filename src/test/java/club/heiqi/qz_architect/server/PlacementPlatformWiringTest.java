@@ -329,6 +329,8 @@ public class PlacementPlatformWiringTest {
         ReceiptRecorder replay = new ReceiptRecorder();
         manager().operate(player, OperationRequest.fill(id, 7L), replay);
         assertEquals("同一批次不得二次受理", Status.STALE_BATCH, replay.status());
+        assertTrue("被拒绝的填充必须是终态帧——受理帧只留给「已接下并开始执行」那一帧",
+            replay.receipt.isSettled());
     }
 
     /** 回执端口的异常不得改变业务结论（受理已经成立，端口只是通知）。 */

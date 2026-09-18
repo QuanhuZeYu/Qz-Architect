@@ -25,6 +25,19 @@ public final class CostSeamTestBridge {
 
     private CostSeamTestBridge() {}
 
+    /**
+     * 构造一个"每个方块都有该物品形态"的计价器。
+     *
+     * <p>纯 JVM 里没有物品注册表，生产计价器对任何方块都返回 null（免费），于是"要不要为这一格计费"
+     * 这类判据在仓内根本走不到——把物品形态交给调用方注入，判据才有防线。</p>
+     *
+     * @param item 所有方块的物品形态（非 null）
+     * @return 计价器
+     */
+    public static PlacementItemCostResolver resolverWithItem(Item item) {
+        return new PlacementItemCostResolver((block, metadata) -> item);
+    }
+
     /** @see PlacementItemCostResolver#tileEntityNbtForCost(Block, int, TileEntityData) */
     public static NBTTagCompound tileEntityNbtForCost(Block block, int metadata, TileEntityData data)
         throws IOException {

@@ -433,17 +433,17 @@ public final class ServerProjectionRegistry {
      */
     private void fill(EntityPlayerMP player, Projection projection, OperationRequest request, ReceiptSink sink) {
         if (projection.getState() != ProjectionState.MARKED) {
-            receiptQuietly(sink, Receipt.operated(Operation.FILL, Status.STATE_NOT_ALLOWED, projection.getId()));
+            receiptQuietly(sink, operationReceipt(Operation.FILL, Status.STATE_NOT_ALLOWED, projection.getId()));
             return;
         }
         if (request.getBatchId() <= projection.getLastBatchId()) {
-            receiptQuietly(sink, Receipt.operated(Operation.FILL, Status.STALE_BATCH, projection.getId()));
+            receiptQuietly(sink, operationReceipt(Operation.FILL, Status.STALE_BATCH, projection.getId()));
             return;
         }
         if (player.worldObj == null
             || player.dimension != projection.getDimension()
             || !(player.worldObj instanceof WorldServer)) {
-            receiptQuietly(sink, Receipt.operated(Operation.FILL, Status.WORLD_CHANGED, projection.getId()));
+            receiptQuietly(sink, operationReceipt(Operation.FILL, Status.WORLD_CHANGED, projection.getId()));
             return;
         }
         final WorldServer world = (WorldServer) player.worldObj;
@@ -464,7 +464,7 @@ public final class ServerProjectionRegistry {
             if (!allChunksLoaded(world, bounds)) {
                 // 区块没加载就没法开始写世界。在这里拒绝而不是让执行器跑起来再失败：
                 // 玩家立刻拿到原因与定位，而不是看到投影变成"建造中"然后原地失败
-                receiptQuietly(sink, Receipt.operated(Operation.FILL, Status.CHUNK_UNLOADED, projectionId));
+                receiptQuietly(sink, operationReceipt(Operation.FILL, Status.CHUNK_UNLOADED, projectionId));
                 return;
             }
             // 适配器取一次并显式传给两处（托管端口与执行器）：同一份作业必须用同一个模式口径，
@@ -522,23 +522,23 @@ public final class ServerProjectionRegistry {
                 job.closeLedger();
                 projection.setState(ProjectionState.MARKED);
                 projection.setLastBatchId(previousBatchId);
-                receiptQuietly(sink, Receipt.operated(Operation.FILL, Status.SERVER_STORAGE_UNAVAILABLE, projectionId));
+                receiptQuietly(sink, operationReceipt(Operation.FILL, Status.SERVER_STORAGE_UNAVAILABLE, projectionId));
                 return;
             }
             receiptQuietly(sink, Receipt.operated(Operation.FILL, Status.SUCCESS, projectionId));
             broadcastView();
         } catch (StackOverflowError failure) {
             QzArchitect.LOG.warn("Rejected fill for projection " + projectionId + ": decoding blew the stack", failure);
-            receiptQuietly(sink, Receipt.operated(Operation.FILL, Status.MALFORMED_BLUEPRINT, projectionId));
+            receiptQuietly(sink, operationReceipt(Operation.FILL, Status.MALFORMED_BLUEPRINT, projectionId));
         } catch (IOException | RuntimeException | LinkageError failure) {
             // 账本建不出来（IOException）与层规格越界（IllegalArgumentException）都在这里收口：
             // 前者是服务端存储问题，后者是投影自己的参数问题，两者的玩家动作完全不同
             if (failure instanceof IllegalArgumentException) {
-                receiptQuietly(sink, Receipt.operated(Operation.FILL, Status.OUT_OF_BOUNDS, projectionId));
+                receiptQuietly(sink, operationReceipt(Operation.FILL, Status.OUT_OF_BOUNDS, projectionId));
                 return;
             }
             QzArchitect.LOG.error("Rejected fill for projection " + projectionId, failure);
-            receiptQuietly(sink, Receipt.operated(Operation.FILL, Status.SERVER_STORAGE_UNAVAILABLE, projectionId));
+            receiptQuietly(sink, operationReceipt(Operation.FILL, Status.SERVER_STORAGE_UNAVAILABLE, projectionId));
         }
     }
 
@@ -1889,16 +1889,22 @@ public final class ServerProjectionRegistry {
                         return;
                     }
                     actionableSlots++;
-                    try {
-                        RequiredItemStack requiredItem =
-                            itemCostResolver.resolve(desired(slot), slot.getTileEntityData());
-                        // null 表示该位置没有物品形态：免费放置，无需求且不消耗
-                        //（所有游戏模式一致）。注意这里直接进聚合集合：逐格对象会与体积同阶
-                        if (requiredItem != null) {
-                            requiredItems.add(requiredItem);
+                    // **已经与蓝图一致的格子不计费**：蓝图 §1.2 把「填充建造」对已建造的块定义为
+                    // "按蓝图新增"，而不是"整份重建"。独立审查实测：建造成功 → 再编辑 → 再次填充，
+                    // 玩家会为同一份结构付两次材料，而世界里一个新方块都没多。判据与 snapshot() 统计
+                    // changedBlocks 用的那条一致（matchesDesired，精确比对 TE）。
+                    if (!matchesDesired(slot, x, y, z, true)) {
+                        try {
+                            RequiredItemStack requiredItem =
+                                itemCostResolver.resolve(desired(slot), slot.getTileEntityData());
+                            // null 表示该位置没有物品形态：免费放置，无需求且不消耗
+                            //（所有游戏模式一致）。注意这里直接进聚合集合：逐格对象会与体积同阶
+                            if (requiredItem != null) {
+                                requiredItems.add(requiredItem);
+                            }
+                        } catch (IOException failure) {
+                            throw new IllegalStateException("Could not resolve placement item cost", failure);
                         }
-                    } catch (IOException failure) {
-                        throw new IllegalStateException("Could not resolve placement item cost", failure);
                     }
                 }
                 positionIndex++;
