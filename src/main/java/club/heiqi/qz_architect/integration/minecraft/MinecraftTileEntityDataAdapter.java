@@ -149,8 +149,10 @@ public final class MinecraftTileEntityDataAdapter {
         // 运行态 wire 上限只读一次：预算与"被谁绑住"必须来自同一次读取，否则并发改值时会报出自相矛盾的文案
         //（独立审查的竞态探针实测：27,025 次尝试里 5,643 次出现"limit of 1048576 (bound by … (2097152))"）
         int wireLimit = ServerPlacementConfig.getMaxTileEntityPayloadBytes();
+        // 深度上限同样按来源报：固定实例/调用方给的值不是配置键（独立审查实测过漏传这一处的后果——
+        // 写出侧报 "bound by maxNbtDepth (8)" 而运行态该键是 16）
         requireWithinStorageBudget(payload, limits.depth, storageByteBudget(wireLimit, limits),
-            bindingLimit(wireLimit, limits));
+            bindingLimit(wireLimit, limits), limits.depthBinding());
         return new TileEntityData(payload);
     }
 
@@ -201,18 +203,6 @@ public final class MinecraftTileEntityDataAdapter {
      *
      * <p>两键相等时点名两侧（照任一侧调大都不会立刻改变预算，必须说清这一点）。</p>
      */
-    /**
-     * 验证接缝：返回"当前运行态路径"的限额对象，供测试源直接压
-     * {@link #storageByteBudget(int, EffectiveLimits)} / {@link #bindingLimit(int, EffectiveLimits)}。
-     *
-     * <p>存在的理由：这两个方法是包内 static，外部看不到；而"预算与绑定项必须用同一个传入值、不得内部重读
-     * 运行态"这条不变量在实现里改回去时全量用例不会有任何反应（独立审查实测）。给测试一个能直接传值调用的
-     * 入口，才能把这条结构约定变成可判定断言。生产调用方仍走 {@link #encodeForStorage}。</p>
-     */
-    static EffectiveLimits runtimeLimitsForTest() {
-        return new EffectiveLimits(DecodeLimits.current(), false);
-    }
-
     static String bindingLimit(int wireLimit, EffectiveLimits limits) {
         // 预算由哪个下限产生（两值相等时两者都成立，故并列报出）
         String byteSource = limits.bytesBinding();
@@ -340,7 +330,7 @@ public final class MinecraftTileEntityDataAdapter {
         EffectiveLimits effective = new EffectiveLimits(limits[0], limits[1], false);
         int wireLimit = ServerPlacementConfig.getMaxTileEntityPayloadBytes();
         requireWithinStorageBudget(payload, effective.depth, storageByteBudget(wireLimit, effective),
-            bindingLimit(wireLimit, effective));
+            bindingLimit(wireLimit, effective), effective.depthBinding());
         return new TileEntityData(payload);
     }
 
@@ -366,6 +356,20 @@ public final class MinecraftTileEntityDataAdapter {
             return new EffectiveLimits(fixedMaxNbtDepth, fixedMaxDecompressedBytes, true);
         }
         return new EffectiveLimits(DecodeLimits.current(), false);
+    }
+
+    /**
+     * 验证接缝：把本实例生效的限额（含来源）交给测试源。
+     *
+     * <p><b>它是对 {@link #effectiveLimits()} 的直接委托，不含第二份构造逻辑</b>——测试要压的两条不变量是
+     * "预算与绑定项必须用同一个传入值、不得内部重读运行态"与"接缝口径与生产一致"；后者若靠另写一份构造
+     * 逻辑就永远测不出偏差（独立审查实测：把接缝改成返回硬编码或口径写反，全量用例一律不响应）。
+     * 包内可见、只给同包用例用；生产调用方一律走 {@link #encodeForStorage}。</p>
+     *
+     * @return 本实例本次调用生效的限额及来源
+     */
+    EffectiveLimits effectiveLimitsForTest() {
+        return effectiveLimits();
     }
 
     private NBTTagCompound decode(TileEntityData data) throws IOException {
@@ -394,14 +398,14 @@ public final class MinecraftTileEntityDataAdapter {
          * <p>来源不可从限额值反推（运行态深度默认 16、固定实例也可能恰好给 16），因此与 {@link #bytes}
          * 一样显式带出。</p>
          */
-        private String depthBinding() {
+        String depthBinding() {
             return fixedInstance
                 ? "the adapter's fixed depth limit (" + depth + " levels per instance)"
                 : "maxNbtDepth (" + depth + ")";
         }
 
         /** 字节上限的来源描述（不含 wire 键那一层，那由 {@link #bindingLimit(int, EffectiveLimits)} 决定）。 */
-        private String bytesBinding() {
+        String bytesBinding() {
             return fixedInstance
                 ? "the adapter's fixed decode limit (" + bytes + " bytes per instance)"
                 : "maxDecompressedTileEntityPayloadBytes (" + bytes + ")";
@@ -560,15 +564,15 @@ public final class MinecraftTileEntityDataAdapter {
      * @param budget       本次判定的字节预算（由 {@link #storageByteBudget} 算出）
      * @param bindingLimit 该预算的来源描述（同一处算出），直接进报错文案
      */
-    static void requireWithinStorageBudget(byte[] payload, int maxNbtDepth, int budget, String bindingLimit)
-        throws MalformedBlueprintException {
+    static void requireWithinStorageBudget(byte[] payload, int maxNbtDepth, int budget, String bindingLimit,
+        String depthBinding) throws MalformedBlueprintException {
         if (payload.length > budget) {
             throw new MalformedBlueprintException(
                 "TileEntity NBT payload is " + payload.length + " bytes and exceeds the payload byte limit of "
                     + budget + " (bound by " + bindingLimit + ")"
                     + "; raise the limit or shrink the blueprint");
         }
-        NbtDepthScanner.requireDepth(payload, maxNbtDepth);
+        NbtDepthScanner.requireDepth(payload, maxNbtDepth, depthBinding);
     }
 
     private static void removeCoordinates(NBTTagCompound nbt) {

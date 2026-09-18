@@ -375,11 +375,11 @@ public class MinecraftTileEntityDataAdapterTest {
      * 读入时输入还很小（实测：触发字段本身只有 52 字节，一整套"读入期拒收"的断言会落到写出分支上）。
      * 因此这里用一份自带大填充的输入（填充量 = 运行态解码上限 + 4096），不靠插件造字节。</p>
      *
-     * <p><b>本条钉"层"与<b>消息原文</b></b>：断言要求消息里出现完整的那一段
-     * {@code exceeds the decode limit of <上限> (maxDecompressedTileEntityPayloadBytes)}——只查"提到某个键"
-     * 太松（审查的变异实测：把消息改成 {@code (maxDecompressedTileEntityPayloadBytes; the smaller of the two
-     * payload keys)} 这类隐蔽改写时，"含某键名 + 不含 min of"的断言<b>全量存活</b>）。把读入<b>阈值</b>改成
-     * 两键较小者而消息不动，本条仍不会失败——那条口径差由 {@code ss} 的正向断言负责。</p>
+     * <p><b>本条钉"层"与<b>消息原文</b></b>：断言要求消息<b>以</b>完整判据段结尾——
+     * {@code exceeds the decode limit of <上限> (bound by maxDecompressedTileEntityPayloadBytes (<上限>));
+     * raise the limit or shrink the blueprint}。只查"含某个子串"太松（审查实测：段后追加
+     * {@code ; this is the smaller of the two payload keys} 这类假话，含子串的写法<b>全量存活</b>）。
+     * 把读入<b>阈值</b>改成两键较小者而消息不动，本条仍不会失败——那条口径差由 {@code ss} 的正向断言负责。</p>
      */
     @Test
     public void ppTransformRejectsPayloadsBeyondTheDecodeLimitAtReadTime() throws IOException {
@@ -592,6 +592,19 @@ public class MinecraftTileEntityDataAdapterTest {
             () -> ADAPTER.validate(new TileEntityData(payload(deep("test:te_caller_depth", 6))), 4, 1024 * 1024));
         assertTrue("深度上限必须点名调用方传参：" + callerDepth.getMessage(),
             callerDepth.getMessage().contains("bound by the per-call depth limit (4 levels, passed by the caller)"));
+
+        // (d) 写出侧深度：同一条判据也必须按来源报。审查实测过这里漏传来源的后果——固定 (8, …) 的写出
+        //     报 "bound by maxNbtDepth (8)"，而运行态该键是 16（运维照它调不会改变实例行为）。
+        //     断言用 endsWith：段后追加任何说法都算失败（深度消息此前没有等价防线）。
+        MalformedBlueprintException writeDepth = assertThrows("写出侧深度上限必须生效",
+            MalformedBlueprintException.class,
+            () -> shallow.encodeForStorage(deep("test:te_write_depth", 12)));
+        assertTrue("写出侧深度报错必须以判据段结尾，且点名构造器：" + writeDepth.getMessage(),
+            writeDepth.getMessage().trim().endsWith(
+                "exceeds the depth limit of 8 (bound by the adapter's fixed depth limit (8 levels per instance))"
+                    + "; lower that limit to tighten it or shrink the blueprint"));
+        assertFalse("写出侧深度报错不得把构造器值说成 maxNbtDepth：" + writeDepth.getMessage(),
+            writeDepth.getMessage().contains("maxNbtDepth"));
     }
 
     /**
@@ -603,18 +616,47 @@ public class MinecraftTileEntityDataAdapterTest {
      * <b>明显不同</b>的 wire 值，断言预算与文案都跟着参数走：内部一旦重读，两个断言立刻失败。</p>
      */
     @Test
-    public void vvStorageBudgetAndBindingComeFromThePassedWireLimitNotAReread() {
+    public void vvStorageBudgetAndBindingComeFromThePassedWireLimitNotAReread() throws Exception {
         int runtimeWire = ServerPlacementConfig.getMaxTileEntityPayloadBytes();
-        int passedWire = runtimeWire + 12345;
-        Object runtimeLimits = AdapterSeamTestBridge.runtimeLimits();
         int decodeLimit = ServerPlacementConfig.getMaxDecompressedTileEntityPayloadBytes();
+        assertTrue("前提：本条只在运行态 wire 小于解码上限时有分辨力（wire " + runtimeWire
+                + " / decode " + decodeLimit + "），否则两条断言都会退化",
+            runtimeWire < decodeLimit);
+        int passedWire = runtimeWire + 12345;
+        Object limits = ADAPTER.effectiveLimitsForTest();
 
         assertEquals("预算必须按传入的 wire 值算，不得内部重读运行态",
             Math.min(passedWire, decodeLimit),
-            AdapterSeamTestBridge.storageByteBudget(passedWire, runtimeLimits));
-        assertTrue("绑定项必须点名传入的那个值：" + AdapterSeamTestBridge.bindingLimit(passedWire, runtimeLimits),
-            AdapterSeamTestBridge.bindingLimit(passedWire, runtimeLimits)
+            AdapterSeamTestBridge.storageByteBudget(passedWire, limits));
+        assertTrue("绑定项必须点名传入的那个值：" + AdapterSeamTestBridge.bindingLimit(passedWire, limits),
+            AdapterSeamTestBridge.bindingLimit(passedWire, limits)
                 .contains("maxTileEntityPayloadBytes (" + passedWire + ")"));
+
+        // 接缝必须与生产口径一致：固定实例的接缝要返回它自己的两个上限与"固定实例"来源
+        MinecraftTileEntityDataAdapter fixed = new MinecraftTileEntityDataAdapter(7, 1024);
+        Object fixedLimits = fixed.effectiveLimitsForTest();
+        assertEquals("接缝必须返回该实例自己的字节上限（不得写死运行态值）",
+            1024, AdapterSeamTestBridge.storageByteBudget(999999, fixedLimits));
+        assertTrue("接缝也必须带上固定实例的来源：" + AdapterSeamTestBridge.bindingLimit(999999, fixedLimits),
+            AdapterSeamTestBridge.bindingLimit(999999, fixedLimits)
+                .contains("the adapter's fixed decode limit (1024 bytes per instance)"));
+
+        // 来源标志本身也要可分辨：无参实例的接缝必须报"运行态"，固定实例的接缝必须报"固定实例"。
+        // （此前这里只调 validate 看文案，等于没压接缝——把接缝改成恒报固定实例，用例照样全绿。）
+        Number originalDepth = runtimeNumberField("maxNbtDepth");
+        try {
+            setRuntimeNumberField("maxNbtDepth", 7L);
+            Object noArgLimits = new MinecraftTileEntityDataAdapter().effectiveLimitsForTest();
+            Object fixedLimitsForDepth = new MinecraftTileEntityDataAdapter(7, 8 * 1024 * 1024)
+                .effectiveLimitsForTest();
+            assertEquals("无参实例的接缝必须按运行态值报深度来源（运行态深度此刻是 7）",
+                "maxNbtDepth (7)", AdapterSeamTestBridge.depthBinding(noArgLimits));
+            assertEquals("固定实例的接缝必须按构造器报深度来源",
+                "the adapter's fixed depth limit (7 levels per instance)",
+                AdapterSeamTestBridge.depthBinding(fixedLimitsForDepth));
+        } finally {
+            setRuntimeNumberField("maxNbtDepth", originalDepth.longValue());
+        }
     }
 
     /**
@@ -668,15 +710,37 @@ public class MinecraftTileEntityDataAdapterTest {
      * 因此直接改静态字段，由 {@code @BeforeClass} / {@code @AfterClass} 与各用例的 finally 负责还原。</p>
      */
     private static long runtimeLongField(String name) throws Exception {
+        return runtimeNumberField(name).longValue();
+    }
+
+    /**
+     * 读写运行态字段（按字段<b>实际类型</b>分派）。
+     *
+     * <p>注意两个 payload 限额键是 {@code long}、{@code maxNbtDepth} 是 {@code int}：对 int 字段调
+     * {@code Field.setLong} 会抛 {@code IllegalArgumentException}（实测踩过），因此这里按类型分派。</p>
+     */
+    private static Number runtimeNumberField(String name) throws Exception {
         Field field = ServerPlacementConfig.class.getDeclaredField(name);
         field.setAccessible(true);
-        return field.getLong(null);
+        Object value = field.get(null);
+        return (Number) value;
     }
 
     private static void setRuntimeLongField(String name, long value) throws Exception {
+        setRuntimeNumberField(name, value);
+    }
+
+    private static void setRuntimeNumberField(String name, long value) throws Exception {
         Field field = ServerPlacementConfig.class.getDeclaredField(name);
         field.setAccessible(true);
-        field.setLong(null, value);
+        Class<?> type = field.getType();
+        if (type == int.class) {
+            field.setInt(null, (int) value);
+        } else if (type == long.class) {
+            field.setLong(null, value);
+        } else {
+            throw new IllegalArgumentException("unsupported runtime field type: " + type);
+        }
     }
 
     /**
