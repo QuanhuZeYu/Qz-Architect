@@ -100,17 +100,17 @@ public final class ServerProjectionRegistry {
      *
      * <p>取值待实机标定（设计稿第七节第 1 条）；标定前按保守值给，不写死"永远正确"的假设。</p>
      */
-    private static final long STAGE_BUDGET_NANOS = 5_000_000L;
+    static final long STAGE_BUDGET_NANOS = 5_000_000L;
 
     /** 单 tick 最多推进的格数（与 {@link #STAGE_BUDGET_NANOS} 取先到者）。 */
     private static final int PREFLIGHT_PER_TICK = 8192;
-    private static final int APPLY_PER_TICK = 2048;
-    private static final int VERIFY_PER_TICK = 8192;
-    private static final int ROLLBACK_PER_TICK = 2048;
+    static final int APPLY_PER_TICK = 2048;
+    static final int VERIFY_PER_TICK = 8192;
+    static final int ROLLBACK_PER_TICK = 2048;
     private static final int NOTIFY_PER_TICK = 8192;
 
     /** 多投影并存时单个执行器的预算下限（纳秒）：低于 1 ms 时分片推进几乎不动。 */
-    private static final long MIN_STAGE_BUDGET_NANOS = 1_000_000L;
+    static final long MIN_STAGE_BUDGET_NANOS = 1_000_000L;
 
     /** 阶段未变化时的进度发送间隔（tick）；阶段变化必发。 */
     private static final int PROGRESS_TICKS_PER_FRAME = 5;
@@ -152,7 +152,7 @@ public final class ServerProjectionRegistry {
      */
     private final Map<Long, Projection> projections = new LinkedHashMap<Long, Projection>();
     /** 在途建造执行器：只有 {@link ProjectionState#BUILDING} 的投影会出现在这里。 */
-    private final Map<Long, BuildJob> jobs = new LinkedHashMap<Long, BuildJob>();
+    private final Map<Long, ProjectionJob> jobs = new LinkedHashMap<Long, ProjectionJob>();
     /**
      * 下一个投影 id。
      *
@@ -400,10 +400,12 @@ public final class ServerProjectionRegistry {
                 reedit(player, projection, sink);
                 return;
             case REMOVE:
+                remove(player, projection, sink);
+                return;
             case MOVE:
-                // 「移除投影」（清块 + 掉落返还）与「移动」（投影连同已放置的块一起移动）共用
-                // "流式匹配遍历作用域"机制，作为批 B 一起落地；在此之前如实回"未实现"——
-                // 静默成功会让客户端以为操作生效，而世界与投影都没有变化。
+                // 「移动」（投影连同已放置的块一起移动）与「移除投影」共用"流式匹配遍历作用域"机制，
+                // 但它还要求把已放置的块搬到新位置；在它落地之前如实回"未实现"——
+                // 静默成功会让客户端以为投影动了，而世界与投影都没有变化。
                 receiptQuietly(sink, operationReceipt(
                     request.getOperation(), Status.NOT_IMPLEMENTED, projection.getId()));
                 return;
@@ -463,7 +465,7 @@ public final class ServerProjectionRegistry {
             // 靠"工厂返回单例"来保证只是巧合。
             final PlacementModeAdapter modeAdapter = PlacementModeAdapterFactory.forPlayer(player);
             final long batchId = request.getBatchId();
-            BuildJob job = new BuildJob(
+            ProjectionJob job = new BuildJob(
                 player,
                 projection,
                 world,
@@ -494,7 +496,7 @@ public final class ServerProjectionRegistry {
                             });
                     }
                 },
-                new BuildSettled() {
+                new ProjectionSettled() {
 
                     @Override
                     public void settled(Status status, long changedBlocks, ResultDetail detail) {
@@ -559,7 +561,7 @@ public final class ServerProjectionRegistry {
                 Operation.CANCEL, Status.SERVER_STORAGE_UNAVAILABLE, projection.getId()));
             return;
         }
-        BuildJob job = jobs.remove(Long.valueOf(projection.getId()));
+        ProjectionJob job = jobs.remove(Long.valueOf(projection.getId()));
         if (job != null) {
             job.abortWithoutRollback();
             job.closeLedger();
@@ -595,7 +597,7 @@ public final class ServerProjectionRegistry {
             receiptQuietly(sink, operationReceipt(Operation.REEDIT, Status.OWNER_ONLY, projection.getId()));
             return;
         }
-        BuildJob job = jobs.remove(Long.valueOf(projection.getId()));
+        ProjectionJob job = jobs.remove(Long.valueOf(projection.getId()));
         if (job != null) {
             job.abortWithoutRollback();
             job.closeLedger();
@@ -618,6 +620,134 @@ public final class ServerProjectionRegistry {
     }
 
     /**
+     * 移除投影：清扫已建造的块并把材料掉落返还（蓝图 §1.2 / §1.5）。
+     *
+     * <p><b>与取消投影的区别</b>：取消是"投影消失、世界不动、材料不返还"；移除是"投影消失、
+     * 匹配到的块被清掉、材料掉落返还"。两者都是终结操作，都归归属者（破坏性操作，见不变量 P2 的另一面）。</p>
+     *
+     * <p><b>先停执行器再清扫</b>：建造中直接清扫会让执行器一边摆块一边被拆——状态与事实分叉，
+     * 且账本里的回滚依据会指向已经被清掉的位置。</p>
+     */
+    private void remove(EntityPlayerMP player, Projection projection, ReceiptSink sink) {
+        if (!projection.getOwnerId().equals(ownerIdOf(player))) {
+            QzArchitect.LOG.warn("Rejected a projection removal for " + projection.getId() + " from "
+                + player.getCommandSenderName() + " (not the owner)");
+            receiptQuietly(sink, operationReceipt(Operation.REMOVE, Status.OWNER_ONLY, projection.getId()));
+            return;
+        }
+        ProjectionJob running = jobs.remove(Long.valueOf(projection.getId()));
+        if (running != null) {
+            running.abortWithoutRollback();
+            running.closeLedger();
+        }
+        if (player.worldObj == null
+            || player.dimension != projection.getDimension()
+            || !(player.worldObj instanceof WorldServer)) {
+            receiptQuietly(sink, operationReceipt(Operation.REMOVE, Status.WORLD_CHANGED, projection.getId()));
+            return;
+        }
+        final WorldServer world = (WorldServer) player.worldObj;
+        final long projectionId = projection.getId();
+        try {
+            Blueprint blueprint = PlacementBlueprints.decode(projection.getQzbp(), ServerPlacementConfig.decodePolicy());
+            TransformedPlacementCursor transformed = new TransformedPlacementCursor(
+                blueprint, projection.getTransform(), stateAdapter);
+            PlacementScope scope = resolveScope(projection.getLayer(), transformed.getDimensions());
+            ScopedPlacementCursor cursor = new ScopedPlacementCursor(transformed, scope);
+            PlacementBounds bounds = PlacementBounds.at(
+                projection.getOriginX() + (int) scope.offsetX(),
+                projection.getOriginY() + (int) scope.offsetY(),
+                projection.getOriginZ() + (int) scope.offsetZ(),
+                cursor.getDimensions().getSizeX(),
+                cursor.getDimensions().getSizeY(),
+                cursor.getDimensions().getSizeZ());
+            if (!allChunksLoaded(world, bounds)) {
+                // 区块没加载就扫不了：在这里拒绝而不是让执行器跑起来才失败
+                receiptQuietly(sink, operationReceipt(Operation.REMOVE, Status.CHUNK_UNLOADED, projectionId));
+                return;
+            }
+            RemovalJob job = new RemovalJob(
+                player,
+                projection,
+                world,
+                cursor,
+                bounds,
+                MinecraftBlockIdentity.INSTANCE,
+                stateAdapter,
+                tileEntityAdapter,
+                new PlacementItemCostResolver(),
+                new ProjectionSettled() {
+
+                    @Override
+                    public void settled(Status status, long changedBlocks, ResultDetail detail) {
+                        onRemovalSettled(player, projectionId, status, changedBlocks, detail);
+                    }
+                });
+            jobs.put(Long.valueOf(projectionId), job);
+            ProjectionState previous = projection.getState();
+            projection.setState(ProjectionState.REMOVING);
+            if (!persist(projection, "accepting a removal")) {
+                // 回退必须整份：只退 jobs 会把"移除中"留在磁盘上，重启后装载逻辑无从判断它是否还在跑
+                jobs.remove(Long.valueOf(projectionId));
+                job.closeLedger();
+                projection.setState(previous);
+                receiptQuietly(sink, operationReceipt(
+                    Operation.REMOVE, Status.SERVER_STORAGE_UNAVAILABLE, projectionId));
+                return;
+            }
+            receiptQuietly(sink, operationReceipt(Operation.REMOVE, Status.SUCCESS, projectionId));
+            broadcastView();
+        } catch (StackOverflowError failure) {
+            QzArchitect.LOG.warn("Rejected removal of projection " + projectionId + ": decoding blew the stack",
+                failure);
+            receiptQuietly(sink, operationReceipt(Operation.REMOVE, Status.MALFORMED_BLUEPRINT, projectionId));
+        } catch (IOException | RuntimeException | LinkageError failure) {
+            if (failure instanceof IllegalArgumentException) {
+                receiptQuietly(sink, operationReceipt(Operation.REMOVE, Status.OUT_OF_BOUNDS, projectionId));
+                return;
+            }
+            QzArchitect.LOG.error("Rejected removal of projection " + projectionId, failure);
+            receiptQuietly(sink, operationReceipt(
+                Operation.REMOVE, Status.SERVER_STORAGE_UNAVAILABLE, projectionId));
+        }
+    }
+
+    /**
+     * 一次移除执行的终态。
+     *
+     * <p><b>成功 = 清扫完成、材料已掉落 ⇒ 投影消失</b>。删档在移出表之前：反过来的话，删档失败会留下
+     * "表里没有、磁盘上还有"的复活体——下次启动它又回来了，而块已经被清掉、材料已经掉过。</p>
+     *
+     * <p><b>失败 = 世界已回滚 ⇒ 投影退回"待填充"</b>：块还在原处，玩家可以重试或改走别的操作。</p>
+     */
+    private void onRemovalSettled(
+        EntityPlayerMP player, long projectionId, Status status, long changedBlocks, ResultDetail detail) {
+        ProjectionJob job = jobs.remove(Long.valueOf(projectionId));
+        if (job != null) {
+            job.closeLedger();
+        }
+        Projection projection = projections.get(Long.valueOf(projectionId));
+        if (projection == null || projection.getState() != ProjectionState.REMOVING) {
+            return;
+        }
+        if (status == Status.SUCCESS && ProjectionStore.delete(worldDirectory, projectionId)) {
+            projections.remove(Long.valueOf(projectionId));
+            broadcastView();
+            notifySettled(player, Operation.REMOVE, projectionId, status, detail);
+            return;
+        }
+        Status reported = status == Status.SUCCESS ? Status.SERVER_STORAGE_UNAVAILABLE : status;
+        if (status != Status.SUCCESS) {
+            QzArchitect.LOG.warn("Removal of projection " + projectionId + " ended with " + status);
+        }
+        projection.setState(ProjectionState.MARKED);
+        projection.setProgress(0L, 0L);
+        persist(projection, "a removal that did not complete");
+        broadcastView();
+        notifySettled(player, Operation.REMOVE, projectionId, reported, detail);
+    }
+
+    /**
      * 一次建造执行的终态：更新投影状态、落盘、刷新视图。
      *
      * <p>失败与中止都把状态退回 {@link ProjectionState#MARKED}——投影本身没被销毁（不变量 P1），
@@ -625,7 +755,7 @@ public final class ServerProjectionRegistry {
      */
     private void onBuildSettled(
         EntityPlayerMP player, long projectionId, Status status, long changedBlocks, ResultDetail detail) {
-        BuildJob job = jobs.remove(Long.valueOf(projectionId));
+        ProjectionJob job = jobs.remove(Long.valueOf(projectionId));
         if (job != null) {
             job.closeLedger();
         }
@@ -651,7 +781,7 @@ public final class ServerProjectionRegistry {
                 + " materials a second time");
         }
         broadcastView();
-        notifyBuildSettled(player, projectionId, status, detail);
+        notifySettled(player, Operation.FILL, projectionId, status, detail);
     }
 
     /**
@@ -664,13 +794,13 @@ public final class ServerProjectionRegistry {
      * <p>发送失败不回退业务结论（受理已经成立、世界已经改完），但必须留 ERROR：
      * 否则玩家只能等客户端本地超时，服务端零痕迹（与 {@code receiptQuietly} 同一条口径）。</p>
      */
-    private void notifyBuildSettled(
-        EntityPlayerMP player, long projectionId, Status status, ResultDetail detail) {
+    private void notifySettled(
+        EntityPlayerMP player, Operation operation, long projectionId, Status status, ResultDetail detail) {
         try {
-            terminalReceipt.send(player, Receipt.settled(Operation.FILL, status, projectionId, detail));
+            terminalReceipt.send(player, Receipt.settled(operation, status, projectionId, detail));
         } catch (RuntimeException | LinkageError failure) {
-            QzArchitect.LOG.error("Could not deliver the terminal receipt for the build of projection "
-                + projectionId + " (" + status + ")", failure);
+            QzArchitect.LOG.error("Could not deliver the terminal receipt of " + operation
+                + " for projection " + projectionId + " (" + status + ")", failure);
         }
     }
 
@@ -814,7 +944,7 @@ public final class ServerProjectionRegistry {
             return;
         }
         long share = Math.max(MIN_STAGE_BUDGET_NANOS, STAGE_BUDGET_NANOS / jobs.size());
-        for (BuildJob job : new ArrayList<BuildJob>(jobs.values())) {
+        for (ProjectionJob job : new ArrayList<ProjectionJob>(jobs.values())) {
             job.setStageBudgetNanos(share);
             job.step();
         }
@@ -830,7 +960,7 @@ public final class ServerProjectionRegistry {
      * <p>抽成独立方法是为了让这条兜底分支<b>可被仓内用例直接驱动</b>：第 48 路审查 I2 实测，把
      * {@code incompleteRollbackNotice()} 换成 {@code null} 后全仓用例零反应——分支零覆盖就等于没有防线。</p>
      */
-    static RollbackNotice incompleteStopNotice(BuildJob job, Throwable failure) {
+    static RollbackNotice incompleteStopNotice(ProjectionJob job, Throwable failure) {
         QzArchitect.LOG.error(
             "Server-stop rollback for blueprint placement {} threw (scope {}..{});"
                 + " marking the rollback as incomplete",
@@ -850,7 +980,7 @@ public final class ServerProjectionRegistry {
      * 回去过而不知道原因。</p>
      */
     public void onServerStopping() {
-        for (BuildJob job : new ArrayList<BuildJob>(jobs.values())) {
+        for (ProjectionJob job : new ArrayList<ProjectionJob>(jobs.values())) {
             rollbackOnServerStop(job);
         }
         jobs.clear();
@@ -866,7 +996,7 @@ public final class ServerProjectionRegistry {
      * <p><b>投影不随停机消亡</b>（不变量 P1）：世界已被同步回滚，因此状态退回"待填充"——玩家下次登录
      * 看到的是同一份投影，可以重新填充，而不是一份"建造中"却永远不会再动的僵尸投影。</p>
      */
-    private void rollbackOnServerStop(BuildJob job) {
+    private void rollbackOnServerStop(ProjectionJob job) {
         File directory = job.worldDirectory();
         RollbackNotice notice = null;
         try {
@@ -955,7 +1085,7 @@ public final class ServerProjectionRegistry {
      * <p><b>归属者判据不在这里</b>：它是"能不能动<b>这一份</b>投影"，属于投影级判定
      * （见 {@code cancelProjection}），与"能不能在这个维度操作"是两件事。</p>
      */
-    private static Status scopeFailure(EntityPlayerMP player, int requestedDimension) {
+    static Status scopeFailure(EntityPlayerMP player, int requestedDimension) {
         if (player == null || player.mcServer == null) {
             return Status.WORLD_CHANGED;
         }
@@ -1060,7 +1190,45 @@ public final class ServerProjectionRegistry {
      * <p>建造执行器<b>不直接改投影状态</b>：状态跃迁是投影表的职责，执行器只报告"这次推进以什么方式
      * 结束"。这样同一份执行器可以服务于将来的重试、分段与并发调度，而不必知道投影表的组织方式。</p>
      */
-    interface BuildSettled {
+    /**
+     * 在途投影作业的公共面：注册表的推进、取消与停机回滚都只经这里。
+     *
+     * <p><b>为什么要有它</b>：投影作业已经有两类——建造（{@link BuildJob}）与移除
+     * （{@link RemovalJob}）——而注册表对"在途作业"做的事与作业种类无关：按预算推进、取消时中止、
+     * 停机时同步回滚并留痕。让 {@code jobs} 表存这个接口，注册表就不必为每种作业各写一份调度代码
+     *（那也是"第三类作业出现时"最容易长歪的地方）。</p>
+     */
+    interface ProjectionJob {
+
+        /** 推进一步（注册表每 tick 调用）。 */
+        void step();
+
+        /** 写入本 tick 的时间预算（注册表按在途作业数均分后调用）。 */
+        void setStageBudgetNanos(long budgetNanos);
+
+        /** 中止推进且<b>不回滚</b>已写入的世界（取消投影 / 再编辑时调用）。 */
+        void abortWithoutRollback();
+
+        /** 释放回滚账本的临时件。 */
+        void closeLedger();
+
+        /** @return 作业的请求 id（停机日志用） */
+        long requestId();
+
+        /** @return 作用域的可读描述（停机日志用） */
+        String scopeDescription();
+
+        /** 停机时的同步回滚；没有写过世界时返回 null。 */
+        RollbackNotice rollbackImmediatelyForServerStop();
+
+        /** @return 停机回滚不完整时的留痕 */
+        RollbackNotice incompleteRollbackNotice();
+
+        /** @return 该作业所在世界的存档目录（停机留痕落在其下的 qz_architect/） */
+        File worldDirectory();
+    }
+
+    interface ProjectionSettled {
 
         void settled(Status status, long changedBlocks, ResultDetail detail);
     }
@@ -1135,7 +1303,7 @@ public final class ServerProjectionRegistry {
 
     // 可见性为包内：同包用例（而非 private）：同包用例要驱动真实的建造阶段机（注入状态解析端口），
     // 才能在没有方块注册表的纯 JVM 里跑完整条流水线。生产代码只有 fill 一个构造点；
-    static final class BuildJob {
+    static final class BuildJob implements ProjectionJob {
 
         /**
          * 建造执行的相位（内部状态机）。
@@ -1214,8 +1382,8 @@ public final class ServerProjectionRegistry {
         private final PlacementItemCostResolver itemCostResolver;
         /** 材料托管端口（见 {@link MaterialEscrow}）。 */
         private final MaterialEscrow escrow;
-        /** 终态端口；生产侧接注册表（更新投影状态），用例侧接记录器（见 {@link BuildSettled}）。 */
-        private final BuildSettled settled;
+        /** 终态端口；生产侧接注册表（更新投影状态），用例侧接记录器（见 {@link ProjectionSettled}）。 */
+        private final ProjectionSettled settled;
         /**
          * 回滚依据：<b>有界存储</b>（整页溢出到临时文件），内存与作用域体积解耦。
          *
@@ -1285,7 +1453,7 @@ public final class ServerProjectionRegistry {
             PlacementModeAdapter modeAdapter,
             PlacementItemCostResolver itemCostResolver,
             MaterialEscrow escrow,
-            BuildSettled settled) throws IOException {
+            ProjectionSettled settled) throws IOException {
             this.player = player;
             this.projection = projection;
             this.world = world;
@@ -1306,7 +1474,7 @@ public final class ServerProjectionRegistry {
         }
 
         /** 写入本 tick 的时间预算（注册表按在途投影数均分后调用）。 */
-        void setStageBudgetNanos(long budgetNanos) {
+        public void setStageBudgetNanos(long budgetNanos) {
             this.stageBudgetNanos = Math.max(MIN_STAGE_BUDGET_NANOS, budgetNanos);
         }
 
@@ -1318,7 +1486,7 @@ public final class ServerProjectionRegistry {
          * "已建造的块留在原地"，因此这里直接落终态，不经过 fail/rollback 链。
          * 回滚的依据（溢出账本）由调用方随后释放。</p>
          */
-        void abortWithoutRollback() {
+        public void abortWithoutRollback() {
             if (stage == Stage.DONE) {
                 return;
             }
@@ -1332,7 +1500,7 @@ public final class ServerProjectionRegistry {
             }
         }
 
-        void closeLedger() {
+        public void closeLedger() {
             try {
                 originals.close();
             } catch (IOException failure) {
@@ -1340,7 +1508,7 @@ public final class ServerProjectionRegistry {
             }
         }
 
-        void step() {
+        public void step() {
             try {
                 if (aborted) {
                     // 投影已取消：终态在 abortForProjectionCancel() 里落定，这里不再推进
@@ -2069,7 +2237,7 @@ public final class ServerProjectionRegistry {
          *
          * @return 需要留给玩家的回滚留痕；未写入过方块（无需回滚）时返回 {@code null}
          */
-        RollbackNotice rollbackImmediatelyForServerStop() {
+        public RollbackNotice rollbackImmediatelyForServerStop() {
             if (!writesStarted) {
                 abandonForServerStop(true);
                 return null;
@@ -2153,12 +2321,12 @@ public final class ServerProjectionRegistry {
          * <p>可见性为包内（而非 private）：同包用例要按投影 id 把"停机回滚时账本归谁"核对清楚
          * （见 {@code PlacementJobTest}）。生产代码只有注册表一个调用点。</p>
          */
-        long requestId() {
+        public long requestId() {
             return projection.getId();
         }
 
         /** @return 作用域 AABB 的可读描述（停机日志用） */
-        private String scopeDescription() {
+        public String scopeDescription() {
             return bounds.minX() + "," + bounds.minY() + "," + bounds.minZ()
                 + " .. " + bounds.maxX() + "," + bounds.maxY() + "," + bounds.maxZ();
         }
@@ -2172,7 +2340,7 @@ public final class ServerProjectionRegistry {
          *
          * @return 标记为不完整的留痕
          */
-        private RollbackNotice incompleteRollbackNotice() {
+        public RollbackNotice incompleteRollbackNotice() {
             return new RollbackNotice(
                 player.getCommandSenderName(),
                 projection.getDimension(),
@@ -2187,7 +2355,7 @@ public final class ServerProjectionRegistry {
                 System.currentTimeMillis());
         }
 
-        private File worldDirectory() {
+        public File worldDirectory() {
             return world.getSaveHandler().getWorldDirectory();
         }
 

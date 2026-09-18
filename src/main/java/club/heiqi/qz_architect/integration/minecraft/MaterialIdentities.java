@@ -4,6 +4,10 @@ import club.heiqi.qz_architect.QzArchitect;
 import club.heiqi.qz_architect.blueprint.projection.MaterialKey;
 import club.heiqi.qz_architect.blueprint.projection.MaterialManifest;
 import net.minecraft.item.Item;
+import net.minecraft.item.ItemStack;
+import net.minecraft.nbt.JsonToNBT;
+import net.minecraft.nbt.NBTBase;
+import net.minecraft.nbt.NBTException;
 import net.minecraft.nbt.NBTTagCompound;
 
 /**
@@ -75,5 +79,57 @@ public final class MaterialIdentities {
                 + " falling back to the unlocalized name", failure);
         }
         return item.getUnlocalizedName();
+    }
+
+    /**
+     * 容器身份 → 物品堆（移除投影时把剩余材料掉落返还用）。
+     *
+     * <p><b>NBT 反解失败时降级为不带 NBT 的堆并如实记 WARN</b>：把带内容的容器退成空容器是信息损失，
+     * 但整条材料丢掉更糟。两种结果都要能从日志里看到发生过什么——静默降级比丢失更难排查。</p>
+     *
+     * <p><b>已知降级</b>：容器按<b>需求侧</b>身份记账（见 {@link #keyOf}），因此"无 NBT 需求 + 玩家交了
+     * 带 NBT 的堆"这条路会退成无 NBT 的物品。它是托管语义的直接后果，不是本方法能补救的——
+     * 要精确到堆，得让容器记堆侧身份。</p>
+     *
+     * @param key   容器身份
+     * @param count 数量（&gt; 0）
+     * @return 物品堆；身份无法还原成物品时返回 null（本方法已记 ERROR）
+     */
+    public static ItemStack toStack(MaterialKey key, long count) {
+        Object resolved;
+        try {
+            resolved = Item.itemRegistry.getObject(key.getName());
+        } catch (RuntimeException | LinkageError failure) {
+            QzArchitect.LOG.error("Item registry is unavailable while restoring blueprint material "
+                + key.getName(), failure);
+            return null;
+        }
+        if (!(resolved instanceof Item)) {
+            QzArchitect.LOG.error("Blueprint material " + key.getName() + "@" + key.getDamage()
+                + " does not resolve to an item; " + count + "x cannot be returned");
+            return null;
+        }
+        ItemStack stack = new ItemStack(
+            (Item) resolved, (int) Math.min(count, (long) Integer.MAX_VALUE), key.getDamage());
+        String fingerprint = key.getNbtFingerprint();
+        if (fingerprint != null) {
+            NBTTagCompound tag = parseFingerprint(fingerprint);
+            if (tag == null) {
+                QzArchitect.LOG.warn("Blueprint material " + key.getName()
+                    + " carried NBT that could not be parsed back; returning the plain item");
+            } else {
+                stack.setTagInfo(RequiredItemStack.BLOCK_ENTITY_TAG, tag);
+            }
+        }
+        return stack;
+    }
+
+    private static NBTTagCompound parseFingerprint(String fingerprint) {
+        try {
+            NBTBase parsed = JsonToNBT.func_150315_a(fingerprint);
+            return parsed instanceof NBTTagCompound ? (NBTTagCompound) parsed : null;
+        } catch (NBTException | RuntimeException | LinkageError failure) {
+            return null;
+        }
     }
 }

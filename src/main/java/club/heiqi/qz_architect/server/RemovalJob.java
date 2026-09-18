@@ -1,0 +1,499 @@
+package club.heiqi.qz_architect.server;
+
+import java.io.File;
+import java.io.IOException;
+import java.util.ArrayList;
+import java.util.List;
+
+import club.heiqi.qz_architect.QzArchitect;
+import club.heiqi.qz_architect.blueprint.model.TileEntityData;
+import club.heiqi.qz_architect.blueprint.placement.PlacementBounds;
+import club.heiqi.qz_architect.blueprint.placement.PlacementSlot;
+import club.heiqi.qz_architect.blueprint.placement.ScopedPlacementCursor;
+import club.heiqi.qz_architect.blueprint.projection.MaterialBuffer;
+import club.heiqi.qz_architect.blueprint.projection.MaterialKey;
+import club.heiqi.qz_architect.blueprint.projection.Projection;
+import club.heiqi.qz_architect.blueprint.projection.ProjectionState;
+import club.heiqi.qz_architect.integration.minecraft.BlockIdentityResolver;
+import club.heiqi.qz_architect.integration.minecraft.LegacyBlockStateAdapter.ResolvedState;
+import club.heiqi.qz_architect.integration.minecraft.MaterialIdentities;
+import club.heiqi.qz_architect.integration.minecraft.MaterialRequirements;
+import club.heiqi.qz_architect.integration.minecraft.MinecraftTileEntityDataAdapter;
+import club.heiqi.qz_architect.integration.minecraft.PlacementItemCostResolver;
+import club.heiqi.qz_architect.integration.minecraft.PlacementStateResolver;
+import club.heiqi.qz_architect.integration.minecraft.RequiredItemStack;
+import club.heiqi.qz_architect.network.BlueprintPlacementNetwork;
+import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.Progress;
+import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.ResultDetail;
+import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.Status;
+import club.heiqi.qz_architect.server.ServerProjectionRegistry.ProjectionJob;
+import club.heiqi.qz_architect.server.ServerProjectionRegistry.ProjectionSettled;
+import net.minecraft.entity.item.EntityItem;
+import net.minecraft.entity.player.EntityPlayerMP;
+import net.minecraft.item.ItemStack;
+import net.minecraft.world.WorldServer;
+
+/**
+ * 移除执行器：按匹配式遍历清扫这份投影已建造的块，并把材料掉落返还（蓝图 §1.2 / §1.5）。
+ *
+ * <p><b>为什么是"匹配式遍历"</b>：服务端不追踪"哪些块是这份投影放的"（用户 2026-09-18 裁定）。
+ * 判据因此是「这一格当前的状态与蓝图期望一致」——与建造收口用的同一条判据。<b>代价</b>：玩家手放的、
+ * 恰好与蓝图相同的方块也会被清掉并计入返还；用户明确裁定这个代价可以接受（匹配式判定），
+ * 因此不引入弱追踪。</p>
+ *
+ * <p><b>两个相位 + 交付</b>：</p>
+ * <ol>
+ * <li>{@code SWEEP}：逐格判定匹配 → <b>只对确定要清扫的格子</b>记回滚依据 → 解析物品成本并累加 →
+ * 置空；</li>
+ * <li>{@code DELIVER}：把累加到的物品按身份合并，<b>每种一个堆</b>（允许超过组上限，用户裁定），
+ * 掉在发起者当时的位置；容器里剩余的材料一并返还（投影马上消失，留着就是销毁）。</li>
+ * </ol>
+ *
+ * <p><b>回滚依据为什么"边扫边记"而不是先全量快照</b>：移除只动匹配到的格子，其余格子从头到尾不变，
+ * 给它们记账本是纯浪费——而且空气格在部分环境里根本取不到注册名（实测：全量快照会在空气格上抛
+ * "Block has no registry name" 并让整次移除失败）。建造之所以要全量快照，是因为它在 force 模式下
+ * 可能改动任意格。</p>
+ *
+ * <p><b>失败即回滚，掉落物一件不发</b>：清扫到一半失败会把已清扫的格子按账本逆序还原。
+ * 先发一半再回滚等于凭空造物品——那是数据安全缺陷，不是体验问题。</p>
+ *
+ * <p><b>与 {@link ServerProjectionRegistry.BuildJob} 的关系</b>：本类是它的逆操作，骨架同构
+ *（阶段机、时间预算、终态端口、回滚链），但<b>不接</b> {@code JobLifecycle}——那条统一生命周期目前
+ * 只服务建造的对外读数，为对称而接会让它多背一个没有消费方的契约。第三类作业出现时，应把阶段机
+ * 骨架提取成公共基类，而不是复制第三份。</p>
+ */
+final class RemovalJob implements ProjectionJob {
+
+    /**
+     * 相位。
+     *
+     * <p>比建造少得多：移除没有"预检/终局化/校验"的必要——它把匹配到的格子置空，
+     * 置空是否成功由随后的复查决定，不需要额外相位。</p>
+     */
+    enum Stage {
+        /** 清扫匹配的格子：记回滚依据 → 置空（可失败，失败走回滚链）。 */
+        SWEEP,
+        /** 交付掉落物（一次性）。 */
+        DELIVER,
+        /** 失败回滚。 */
+        ROLLBACK,
+        /** 终态。 */
+        DONE
+    }
+
+    private final EntityPlayerMP player;
+    private final Projection projection;
+    private final WorldServer world;
+    private final PlacementBounds bounds;
+    private final ScopedPlacementCursor cursor;
+    private final PlacementStateResolver stateAdapter;
+    private final MinecraftTileEntityDataAdapter tileEntityAdapter;
+    private final PlacementItemCostResolver itemCostResolver;
+    private final ProjectionSettled settled;
+    /** 回滚依据：整页溢出到临时文件的有界存储（与建造共用同一实现）。 */
+    private final RollbackLedger originals;
+
+    /** 累加到的掉落物（按身份聚合：与"每种物品合并成一个堆"直接对应）。 */
+    private final MaterialRequirements dropped = new MaterialRequirements();
+
+    private Stage stage = Stage.SWEEP;
+    private Status failureStatus;
+    private boolean aborted;
+    private boolean sweepStarted;
+    private boolean rollbackFailed;
+    private long positionIndex;
+    private long originalIndex;
+    private long sweptBlocks;
+    private long stageBudgetNanos = ServerProjectionRegistry.STAGE_BUDGET_NANOS;
+
+    RemovalJob(
+        EntityPlayerMP player,
+        Projection projection,
+        WorldServer world,
+        ScopedPlacementCursor cursor,
+        PlacementBounds bounds,
+        BlockIdentityResolver blockIdentity,
+        PlacementStateResolver stateAdapter,
+        MinecraftTileEntityDataAdapter tileEntityAdapter,
+        PlacementItemCostResolver itemCostResolver,
+        ProjectionSettled settled) throws IOException {
+        this.player = player;
+        this.projection = projection;
+        this.world = world;
+        this.cursor = cursor;
+        this.bounds = bounds;
+        this.stateAdapter = stateAdapter;
+        this.tileEntityAdapter = tileEntityAdapter;
+        this.itemCostResolver = itemCostResolver;
+        this.settled = settled;
+        // 账本必须在受理点就能建出来：建不出来 = 这次移除没有安全网（清掉的块还原不了）
+        this.originals = new RollbackLedger(world.getSaveHandler().getWorldDirectory().toPath(), blockIdentity);
+    }
+
+    @Override
+    public void setStageBudgetNanos(long budgetNanos) {
+        this.stageBudgetNanos = Math.max(ServerProjectionRegistry.MIN_STAGE_BUDGET_NANOS, budgetNanos);
+    }
+
+    @Override
+    public void step() {
+        try {
+            if (aborted || stage == Stage.DONE) {
+                return;
+            }
+            if (stage != Stage.ROLLBACK) {
+                Status scopeFailure = ServerProjectionRegistry.scopeFailure(player, projection.getDimension());
+                if (scopeFailure != null) {
+                    fail(scopeFailure, null);
+                    return;
+                }
+                if (player.worldObj != world) {
+                    fail(Status.WORLD_CHANGED, null);
+                    return;
+                }
+            }
+            long deadline = System.nanoTime() + stageBudgetNanos;
+            Stage entered = stage;
+            do {
+                advanceStageOnce();
+            } while (stage == entered && System.nanoTime() - deadline < 0L);
+            publishProgress();
+        } catch (IOException failure) {
+            QzArchitect.LOG.error("Removal of projection " + projection.getId()
+                + " failed on rollback-ledger I/O", failure);
+            fail(Status.SERVER_STORAGE_UNAVAILABLE, ResultDetail.none());
+        } catch (RuntimeException | LinkageError failure) {
+            QzArchitect.LOG.error("Removal of projection " + projection.getId() + " failed", failure);
+            fail(Status.PLACEMENT_FAILED, ResultDetail.none());
+        }
+    }
+
+    private void advanceStageOnce() throws IOException {
+        switch (stage) {
+            case SWEEP:
+                sweep(ServerProjectionRegistry.APPLY_PER_TICK);
+                return;
+            case DELIVER:
+                deliver();
+                return;
+            case ROLLBACK:
+                rollback(ServerProjectionRegistry.ROLLBACK_PER_TICK);
+                return;
+            default:
+                return;
+        }
+    }
+
+    /**
+     * 清扫：只动"当前状态与蓝图期望一致"的格子。
+     *
+     * <p>判据用<b>宽松档</b>（方块 + metadata + TE 存在性），不比 NBT：玩家往投影建出来的箱子里装了东西
+     * 之后，那口箱子仍然该被移除——按内容比对会让它永远拆不掉。</p>
+     */
+    private void sweep(long budget) throws IOException {
+        sweepStarted = true;
+        long limit = Math.min(cursor.getVolume(), positionIndex + budget);
+        while (positionIndex < limit) {
+            PlacementSlot slot = slot(positionIndex);
+            int x = worldX(positionIndex);
+            int y = worldY(positionIndex);
+            int z = worldZ(positionIndex);
+            if (!world.blockExists(x, y, z)) {
+                failAt(Status.CHUNK_UNLOADED, x, y, z);
+                return;
+            }
+            if (slot.isSupported() && matchesDesired(slot, x, y, z)) {
+                // 只对确定要清扫的格子记依据：不动的格子不需要回滚依据（见类注释）
+                originals.capture(world, x, y, z);
+                RequiredItemStack cost = itemCostResolver.resolve(desired(slot), slot.getTileEntityData());
+                if (cost != null) {
+                    // 这一格当初是收过费的：清掉就要还（按格累计，最后按身份合并成每种一堆）
+                    dropped.add(cost);
+                }
+                world.setBlockToAir(x, y, z);
+                if (!world.isAirBlock(x, y, z)) {
+                    failAt(Status.PLACEMENT_FAILED, x, y, z);
+                    return;
+                }
+                sweptBlocks++;
+            }
+            positionIndex++;
+        }
+        if (positionIndex == cursor.getVolume()) {
+            stage = Stage.DELIVER;
+        }
+    }
+
+    /**
+     * 交付：把累计到的物品按身份合并成<b>每种一个堆</b>（允许超过单堆上限），掉在发起者位置。
+     *
+     * <p>容器里剩余的材料一并返还：投影马上要从表里消失，留着就是销毁——而玩家在它身上花过材料。</p>
+     */
+    private void deliver() {
+        for (MaterialRequirements.Entry entry : dropped.entries()) {
+            RequiredItemStack requirement = entry.getRequirement();
+            ItemStack stack = new ItemStack(requirement.getItem(), entry.getCount(), requirement.getDamage());
+            if (requirement.getTileEntityNbt() != null) {
+                stack.setTagInfo(RequiredItemStack.BLOCK_ENTITY_TAG, requirement.getTileEntityNbt());
+            }
+            spawnDrop(stack);
+        }
+        for (MaterialBuffer.Entry entry : projection.getBuffer().entries()) {
+            ItemStack stack = MaterialIdentities.toStack(entry.getKey(), entry.getAmount());
+            if (stack != null) {
+                spawnDrop(stack);
+            }
+        }
+        complete(Status.SUCCESS);
+    }
+
+    /**
+     * 把一堆物品放到发起者脚下。
+     *
+     * <p><b>为什么允许超过单堆上限</b>：用户 2026-09-18 裁定「每种物品合并成一个堆，允许超过组上限」
+     *（与 QzMiner 的掉落处理同形）。按 maxStackSize 拆堆会让巨构的返还变成几百个实体，
+     * 而玩家要的是"材料回来了"，不是"地上躺了一片"。</p>
+     */
+    private void spawnDrop(ItemStack stack) {
+        if (stack == null || stack.stackSize <= 0) {
+            return;
+        }
+        try {
+            // 玩家位置优先；玩家已离线或位置不可用时落投影中心（蓝图 §1.5 的兜底）
+            EntityItem entity = player.entityDropItem(stack, 0.0F);
+            if (entity == null) {
+                dropAtProjectionCenter(stack);
+            }
+        } catch (RuntimeException | LinkageError failure) {
+            QzArchitect.LOG.warn("Could not drop the removed materials at the player;"
+                + " falling back to the projection center", failure);
+            dropAtProjectionCenter(stack);
+        }
+    }
+
+    private void dropAtProjectionCenter(ItemStack stack) {
+        EntityItem entity = new EntityItem(
+            world,
+            (bounds.minX() + bounds.maxX() + 1) / 2.0D,
+            bounds.minY(),
+            (bounds.minZ() + bounds.maxZ() + 1) / 2.0D,
+            stack);
+        world.spawnEntityInWorld(entity);
+    }
+
+    /** 逆序还原已清扫的格子。掉落物不发（发了再回滚 = 凭空造物品）。 */
+    private void rollback(long budget) throws IOException {
+        int processed = 0;
+        while (originalIndex >= 0L && processed < budget) {
+            long readIndex = originalIndex--;
+            try {
+                RollbackLedger.Record original = originals.get(readIndex);
+                if (!original.restoreBlock(world)) {
+                    rollbackFailed = true;
+                }
+            } catch (IOException | RuntimeException | LinkageError failure) {
+                rollbackFailed = true;
+                QzArchitect.LOG.error("Removal rollback could not process ledger record " + readIndex, failure);
+            }
+            processed++;
+        }
+        if (originalIndex < 0L) {
+            originalIndex = originals.size() - 1L;
+            long restored = 0L;
+            while (originalIndex >= 0L) {
+                try {
+                    RollbackLedger.Record original = originals.get(originalIndex--);
+                    if (!original.restoreData(world)) {
+                        rollbackFailed = true;
+                    }
+                } catch (IOException | RuntimeException | LinkageError failure) {
+                    rollbackFailed = true;
+                    QzArchitect.LOG.error("Removal rollback finalization failed at record " + originalIndex, failure);
+                }
+                restored++;
+            }
+            QzArchitect.LOG.info("Removal rollback restored {} block(s) for projection {}",
+                Long.valueOf(restored), Long.valueOf(projection.getId()));
+            complete(rollbackFailed ? Status.ROLLBACK_FAILED : failureStatus);
+        }
+    }
+
+    /** 观测域进度：与建造同一条 realtime 通道、同一个投影读数。 */
+    private void publishProgress() {
+        projection.setProgress(positionIndex, cursor.getVolume());
+        BlueprintPlacementNetwork.broadcastProgress(new Progress(
+            projection.getId(), positionIndex, cursor.getVolume()));
+    }
+
+    private boolean matchesDesired(PlacementSlot slot, int x, int y, int z) {
+        club.heiqi.qz_architect.blueprint.model.BlueprintState targetState = slot.getState();
+        if (targetState.isEmpty()) {
+            // 蓝图这里是空的：空气不是"投影建出来的块"，没有东西可清——
+            // 这条判据与 force 无关（force 管的是"能不能覆盖非 air"，不是"要不要清空气"）
+            return false;
+        }
+        ResolvedState target = desired(slot);
+        if (world.getBlock(x, y, z) != target.getBlock()
+            || world.getBlockMetadata(x, y, z) != target.getMetadata()) {
+            return false;
+        }
+        TileEntityData data = slot.getTileEntityData();
+        // 宽松档：只比对"有没有 TE"，不比 NBT（箱子被装过东西仍然该被移除）
+        return (world.getTileEntity(x, y, z) != null) == (data != null);
+    }
+
+    private ResolvedState desired(PlacementSlot slot) {
+        try {
+            return stateAdapter.resolve(slot.getState());
+        } catch (IOException failure) {
+            throw new IllegalStateException("Removal target state cannot be resolved", failure);
+        }
+    }
+
+    private PlacementSlot slot(long index) {
+        try {
+            return cursor.get(index);
+        } catch (IOException failure) {
+            throw new IllegalStateException("Removal cursor cannot read slot " + index, failure);
+        }
+    }
+
+    private int worldX(long index) {
+        return (int) ((long) bounds.minX() + cursor.domainX(index));
+    }
+
+    private int worldY(long index) {
+        return (int) ((long) bounds.minY() + cursor.domainY(index));
+    }
+
+    private int worldZ(long index) {
+        return (int) ((long) bounds.minZ() + cursor.domainZ(index));
+    }
+
+    private void failAt(Status status, int x, int y, int z) {
+        fail(status, ResultDetail.position(x, y, z));
+    }
+
+    private void fail(Status status, ResultDetail detail) {
+        if (stage == Stage.DONE || stage == Stage.ROLLBACK) {
+            return;
+        }
+        failureStatus = status;
+        if (sweepStarted) {
+            // 已经动过世界：必须回滚（先区块收尾，再逐条还原）
+            originalIndex = originals.size() - 1L;
+            stage = Stage.ROLLBACK;
+            return;
+        }
+        complete(status);
+    }
+
+    /** 终态：投影表由注册表处理（成功 → 删档并移出表；失败 → 退回待填充）。 */
+    private void complete(Status status) {
+        stage = Stage.DONE;
+        try {
+            settled.settled(status, sweptBlocks, ResultDetail.none());
+        } catch (RuntimeException | LinkageError failure) {
+            QzArchitect.LOG.error("Could not report the terminal state of the removal job for projection "
+                + projection.getId() + " (" + status + ")", failure);
+        }
+    }
+
+    @Override
+    public void abortWithoutRollback() {
+        if (stage == Stage.DONE) {
+            return;
+        }
+        stage = Stage.DONE;
+        aborted = true;
+        // 中止不落终态：调用方（取消 / 再编辑）自己负责投影的状态与告知
+    }
+
+    @Override
+    public void closeLedger() {
+        try {
+            originals.close();
+        } catch (IOException failure) {
+            QzArchitect.LOG.warn("Could not release the removal rollback ledger", failure);
+        }
+    }
+
+    @Override
+    public long requestId() {
+        return projection.getId();
+    }
+
+    @Override
+    public String scopeDescription() {
+        return bounds.minX() + "," + bounds.minY() + "," + bounds.minZ()
+            + ".." + bounds.maxX() + "," + bounds.maxY() + "," + bounds.maxZ();
+    }
+
+    @Override
+    public File worldDirectory() {
+        return world.getSaveHandler().getWorldDirectory();
+    }
+
+    /**
+     * 停机时的同步回滚：清扫过的格子逐条还原。<b>没有清扫过就不需要回滚</b>（返回 null）。
+     *
+     * <p>掉落物在 {@code DELIVER} 之前不会产生，因此停机回滚不需要"收回物品"——这正是把交付放在
+     * 最后一个相位的意义。</p>
+     */
+    @Override
+    public RollbackNotice rollbackImmediatelyForServerStop() {
+        if (!sweepStarted) {
+            stage = Stage.DONE;
+            return null;
+        }
+        boolean failed = false;
+        for (long index = originals.size() - 1L; index >= 0L; index--) {
+            try {
+                RollbackLedger.Record original = originals.get(index);
+                if (!original.restoreBlock(world)) {
+                    failed = true;
+                }
+            } catch (IOException | RuntimeException | LinkageError failure) {
+                failed = true;
+                QzArchitect.LOG.error("Server-stop removal rollback could not process record " + index, failure);
+            }
+        }
+        for (long index = originals.size() - 1L; index >= 0L; index--) {
+            try {
+                RollbackLedger.Record original = originals.get(index);
+                if (!original.restoreData(world)) {
+                    failed = true;
+                }
+            } catch (IOException | RuntimeException | LinkageError failure) {
+                failed = true;
+                QzArchitect.LOG.error("Server-stop removal rollback finalization failed at " + index, failure);
+            }
+        }
+        stage = Stage.DONE;
+        if (failed) {
+            QzArchitect.LOG.error("Server-stop removal rollback for projection {} was incomplete",
+                Long.valueOf(projection.getId()));
+        }
+        return incompleteRollbackNotice(failed);
+    }
+
+    @Override
+    public RollbackNotice incompleteRollbackNotice() {
+        return incompleteRollbackNotice(false);
+    }
+
+    private RollbackNotice incompleteRollbackNotice(boolean incomplete) {
+        return new RollbackNotice(
+            player.getCommandSenderName(),
+            projection.getDimension(),
+            bounds.minX(),
+            bounds.minY(),
+            bounds.minZ(),
+            bounds.maxX(),
+            bounds.maxY(),
+            bounds.maxZ(),
+            sweptBlocks,
+            incomplete,
+            System.currentTimeMillis());
+    }
+}

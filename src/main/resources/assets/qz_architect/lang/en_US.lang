@@ -217,6 +217,7 @@ qz_architect.placement.projection.current= (current target)
 qz_architect.placement.projection.state.marked=awaiting fill
 qz_architect.placement.projection.state.building=building
 qz_architect.placement.projection.state.complete=complete
+qz_architect.placement.projection.state.removing=removing
 qz_architect.placement.projection.state.unknown=unknown
 qz_architect.placement.projection.materials_unknown= - materials not counted yet
 qz_architect.placement.projection.materials_ready= - materials ready

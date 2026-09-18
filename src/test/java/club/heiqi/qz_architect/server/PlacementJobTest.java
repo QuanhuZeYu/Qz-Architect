@@ -57,7 +57,8 @@ import club.heiqi.qz_architect.blueprint.projection.MaterialKey;
 import club.heiqi.qz_architect.blueprint.projection.Projection;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.ResultDetail;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.Status;
-import club.heiqi.qz_architect.server.ServerProjectionRegistry.BuildSettled;
+import club.heiqi.qz_architect.server.ServerProjectionRegistry.ProjectionJob;
+import club.heiqi.qz_architect.server.ServerProjectionRegistry.ProjectionSettled;
 import club.heiqi.qz_architect.server.ServerProjectionRegistry.MaterialEscrow;
 import club.heiqi.qz_architect.server.ServerProjectionRegistry.PersistSink;
 import club.heiqi.qz_architect.server.ServerProjectionRegistry.BuildJob;
@@ -97,7 +98,7 @@ import sun.misc.Unsafe;
  *
  * <p><b>边界（如实声明）</b>：① 世界是空壳（{@code isAirBlock} 默认恒真、写入可按开关丢弃，用来制造「写失败」），
  * 所以不校验真实方块写入与回滚内容；② 走的是直接构造作业，<b>不覆盖</b> {@code submit} 的受理校验
- * （作用域 / 上限 / 队忙 / 区块预检）；③ 终态断言读的是作业的终态回报端口（{@link BuildSettled}）——那正是生产侧接
+ * （作用域 / 上限 / 队忙 / 区块预检）；③ 终态断言读的是作业的终态回报端口（{@link ProjectionSettled}）——那正是生产侧接
  * 网络层的同一个端口，因此「作业报了什么终态」被真实覆盖，「这一帧怎么编码上线」不在本类覆盖面内。</p>
  */
 public class PlacementJobTest {
@@ -332,7 +333,7 @@ public class PlacementJobTest {
         ServerProjectionRegistry manager = ServerProjectionRegistry.getInstance();
         // 旧模型只有一个 activeJob 字段；投影模型是在途执行器的表（投影 id -> 执行器）。
         // 注入方式随之改为"往表里放一份"——jobs 是 final 字段，读引用后 put，不替换字段本身。
-        Map<Long, BuildJob> jobs = jobsOf(manager);
+        Map<Long, ProjectionJob> jobs = jobsOf(manager);
         jobs.put(Long.valueOf(job.requestId()), job);
         try {
             manager.onServerStopping();
@@ -402,7 +403,7 @@ public class PlacementJobTest {
 
         setField(job, BuildJob.class, "lifecycle", null);
         ServerProjectionRegistry manager = ServerProjectionRegistry.getInstance();
-        Map<Long, BuildJob> jobs = jobsOf(manager);
+        Map<Long, ProjectionJob> jobs = jobsOf(manager);
         jobs.put(Long.valueOf(job.requestId()), job);
         try {
             manager.onServerStopping();
@@ -420,10 +421,10 @@ public class PlacementJobTest {
 
     /** 读注册表的在途执行器表（final 字段，读引用后由调用方 put/clear）。 */
     @SuppressWarnings("unchecked")
-    private static Map<Long, BuildJob> jobsOf(ServerProjectionRegistry manager) throws Exception {
+    private static Map<Long, ProjectionJob> jobsOf(ServerProjectionRegistry manager) throws Exception {
         Field field = ServerProjectionRegistry.class.getDeclaredField("jobs");
         field.setAccessible(true);
-        return (Map<Long, BuildJob>) field.get(manager);
+        return (Map<Long, ProjectionJob>) field.get(manager);
     }
 
     /** 读作业的统一生命周期阶段（接线的可观测结果）。 */
@@ -1082,7 +1083,7 @@ public class PlacementJobTest {
     }
 
     /** 终态端口的记录器（见 {@link #recorder}）。 */
-    private static final class Recorder implements BuildSettled {
+    private static final class Recorder implements ProjectionSettled {
 
         private Status status;
         private long changedBlocks;

@@ -217,6 +217,7 @@ qz_architect.placement.projection.current=（当前操作目标）
 qz_architect.placement.projection.state.marked=待填充
 qz_architect.placement.projection.state.building=建造中
 qz_architect.placement.projection.state.complete=已完成
+qz_architect.placement.projection.state.removing=移除中
 qz_architect.placement.projection.state.unknown=未知状态
 qz_architect.placement.projection.materials_unknown= · 材料未统计
 qz_architect.placement.projection.materials_ready= · 材料已备齐

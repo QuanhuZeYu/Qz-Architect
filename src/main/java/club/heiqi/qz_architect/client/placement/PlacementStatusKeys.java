@@ -118,6 +118,8 @@ public final class PlacementStatusKeys {
                 return "qz_architect.placement.projection.state.building";
             case COMPLETE:
                 return "qz_architect.placement.projection.state.complete";
+            case REMOVING:
+                return "qz_architect.placement.projection.state.removing";
             default:
                 return "qz_architect.placement.projection.state.unknown";
         }

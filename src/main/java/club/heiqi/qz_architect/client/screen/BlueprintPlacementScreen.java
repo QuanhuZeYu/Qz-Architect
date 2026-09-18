@@ -684,8 +684,8 @@ public final class BlueprintPlacementScreen extends McScreenBridge {
          * 此前靠"最近创建的那一份"兜底，别人的投影与自己的混在同一行读数里，按下去动的是哪一份
          * 只能靠猜。</p>
          *
-         * <p><b>「移动」不在这一排</b>：它是世界内交互（像放置时那样拖动投影），与「移除投影」一起
-         * 属批 B——两者共用"流式匹配遍历作用域"机制（服务端不追踪已放置的块）。</p>
+         * <p><b>「移动」不在这一排</b>：它是世界内交互（像放置时那样拖动投影），与「移除投影」共用
+         * "流式匹配遍历作用域"机制但尚未落地——面板上不给一个按下去什么都不会发生的按钮。</p>
          */
         private SceneNode projectionConsole() {
             SceneNode column = SceneNode.column(8);

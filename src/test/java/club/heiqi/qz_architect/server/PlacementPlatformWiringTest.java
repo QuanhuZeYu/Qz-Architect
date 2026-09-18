@@ -303,10 +303,6 @@ public class PlacementPlatformWiringTest {
         manager().create(player, createRequest(0, false), created);
         long id = created.receipt.getProjectionId();
 
-        ReceiptRecorder remove = new ReceiptRecorder();
-        manager().operate(player, OperationRequest.of(id, Operation.REMOVE), remove);
-        assertEquals(Status.NOT_IMPLEMENTED, remove.status());
-
         // MOVE 带参数，因此用它的专用构造：协议层要求"移动必须给出新姿态"，
         // 想用一个无参操作码糊过去会在编码前就被拒
         ReceiptRecorder move = new ReceiptRecorder();
@@ -618,6 +614,56 @@ public class PlacementPlatformWiringTest {
             inMemory, ProjectionStore.loadAll(dir).get(0).getState());
     }
 
+    /**
+     * <b>移除投影：投影消失、材料掉落返还</b>（蓝图 §1.2 / §1.5），且归属者专属。
+     *
+     * <p><b>纯 JVM 的能力边界</b>：没有方块注册表 ⇒ 逐格状态解析解不出目标状态 ⇒ 没有任何格
+     * "匹配"，因此这次移除清 0 格、只把容器里剩余的材料交给掉落（而回到物品同样要注册表，
+     * 于是连掉落也走空）。本用例因此钉的是<b>受理、状态跃迁、执行器接线与终态消除</b>；
+     * "真的清掉匹配的块"那一段与建造同属实机覆盖。</p>
+     */
+    @Test
+    public void removalClearsTheProjectionAndReturnsItsMaterials() throws Exception {
+        File dir = temporaryDirectory();
+        ShellWorld world = world(0, dir);
+        ShellPlayer player = player(server("tester"), world, "tester", 0);
+        ShellPlayer stranger = player(server("tester"), world, "stranger", 0);
+        ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
+        ServerBlueprintLimitRegistry.getInstance().acceptRequest(stranger, 1 << 20);
+        useWorldDirectory(dir);
+        TerminalRecorder terminal = new TerminalRecorder();
+        setTerminalReceipt(terminal);
+
+        ReceiptRecorder created = new ReceiptRecorder();
+        manager().create(player, createRequest(0, false), created);
+        long id = created.receipt.getProjectionId();
+        Projection stored = projectionsOf(manager()).get(Long.valueOf(id));
+        assertNotNull("前置：投影必须在表里", stored);
+        stored.getBuffer().deposit(new MaterialKey("test:escrowed", 0, null), 3L);
+
+        ReceiptRecorder foreign = new ReceiptRecorder();
+        manager().operate(stranger, OperationRequest.of(id, Operation.REMOVE), foreign);
+        assertEquals("移除是归属者专属（破坏性操作）", Status.OWNER_ONLY, foreign.status());
+
+        ReceiptRecorder removed = new ReceiptRecorder();
+        manager().operate(player, OperationRequest.of(id, Operation.REMOVE), removed);
+        assertEquals("移除必须被受理", Status.SUCCESS, removed.status());
+        assertEquals("受理后投影进入移除中", ProjectionState.REMOVING,
+            projectionsOf(manager()).get(Long.valueOf(id)).getState());
+        assertFalse("受理后必须有在途作业", jobsOf(manager()).isEmpty());
+
+        for (int tick = 0; tick < 64; tick++) {
+            manager().onServerTick(tick());
+        }
+
+        assertTrue("移除完成后投影必须离开投影表", projectionsOf(manager()).isEmpty());
+        assertTrue("存档文件必须消失（否则重启会让它复活）", ProjectionStore.loadAll(dir).isEmpty());
+        assertTrue("在途作业必须被释放", jobsOf(manager()).isEmpty());
+        assertNotNull("必须有终态回执", terminal.receipt);
+        assertEquals(Operation.REMOVE, terminal.receipt.getOperation());
+        assertEquals("移除必须如实收口成成功", Status.SUCCESS, terminal.receipt.getStatus());
+    }
+
     /** 终态回执端口的记录器。 */
     private static final class TerminalRecorder implements ServerProjectionRegistry.TerminalReceipt {
 
@@ -668,11 +714,11 @@ public class PlacementPlatformWiringTest {
     }
 
     @SuppressWarnings("unchecked")
-    private static java.util.Map<Long, ServerProjectionRegistry.BuildJob> jobsOf(ServerProjectionRegistry registry)
+    private static java.util.Map<Long, ServerProjectionRegistry.ProjectionJob> jobsOf(ServerProjectionRegistry registry)
         throws Exception {
         Field field = ServerProjectionRegistry.class.getDeclaredField("jobs");
         field.setAccessible(true);
-        return (java.util.Map<Long, ServerProjectionRegistry.BuildJob>) field.get(registry);
+        return (java.util.Map<Long, ServerProjectionRegistry.ProjectionJob>) field.get(registry);
     }
 
     private static File temporaryDirectory() throws Exception {

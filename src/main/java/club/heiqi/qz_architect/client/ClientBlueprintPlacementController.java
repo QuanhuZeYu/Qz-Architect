@@ -712,9 +712,8 @@ public final class ClientBlueprintPlacementController {
     /**
      * 「移除投影」按钮：清掉已建造的块并把材料掉落返还（蓝图 §1.2）。
      *
-     * <p>执行体与「移动」一起属批 B（两者共用"流式匹配遍历作用域"机制：服务端不追踪已放置的块）；
-     * 在此之前服务端如实回 {@code NOT_IMPLEMENTED}，面板会显示成"该功能尚未实现"——按钮存在是为了
-     * 让玩家看得见完整操作面，而不是静默无所事事。</p>
+     * <p>执行体走"流式匹配遍历作用域"（服务端不追踪已放置的块）：清扫与蓝图一致的格并置空，
+     * 材料按每种一堆掉在玩家位置。「移动」与它共用这套遍历机制，但还没落地——那个按钮暂不在面板上。</p>
      */
     public void removeProjection() {
         if (currentProjectionId <= 0L) {

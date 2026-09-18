@@ -210,6 +210,8 @@ public final class ProjectionCodec {
                 return 1;
             case COMPLETE:
                 return 2;
+            case REMOVING:
+                return 3;
             default:
                 throw new IllegalArgumentException("Unmapped projection state: " + state);
         }
@@ -228,6 +230,8 @@ public final class ProjectionCodec {
                 return ProjectionState.BUILDING;
             case 2:
                 return ProjectionState.COMPLETE;
+            case 3:
+                return ProjectionState.REMOVING;
             default:
                 throw new IOException("Unknown projection state code: " + code);
         }
