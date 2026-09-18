@@ -16,22 +16,24 @@ public class WorldModeWheelPolicyTest {
 
     @Test
     public void consumesOnlyWhenWorldModeIsActiveAndEnvironmentIsComplete() {
-        assertTrue("模式激活且环境齐全时应独占滚轮",
-            WorldModeWheelPolicy.shouldConsume(120, true, true, true, true, true));
-        assertTrue("反向滚动同样独占",
-            WorldModeWheelPolicy.shouldConsume(-120, true, true, true, true, true));
+        assertTrue("模式激活且环境齐全时应接管滚轮",
+            WorldModeWheelPolicy.shouldConsume(120, true, true, true, true, true, true));
+        assertTrue("反向滚动同样接管",
+            WorldModeWheelPolicy.shouldConsume(-120, true, true, true, true, true, true));
 
         assertFalse("滚轮没动就不该取消事件",
-            WorldModeWheelPolicy.shouldConsume(0, true, true, true, true, true));
+            WorldModeWheelPolicy.shouldConsume(0, true, true, true, true, true, true));
         assertFalse("模式未激活时必须保持原版语义（切快捷栏）",
-            WorldModeWheelPolicy.shouldConsume(120, false, true, true, true, true));
+            WorldModeWheelPolicy.shouldConsume(120, false, true, true, true, true, true));
         assertFalse("有界面打开时不吞（滚轮归界面）",
-            WorldModeWheelPolicy.shouldConsume(120, true, false, true, true, true));
+            WorldModeWheelPolicy.shouldConsume(120, true, false, true, true, true, true));
         assertFalse("世界不可用时不吞",
-            WorldModeWheelPolicy.shouldConsume(120, true, true, false, true, true));
+            WorldModeWheelPolicy.shouldConsume(120, true, true, false, true, true, true));
         assertFalse("玩家不可用时不吞",
-            WorldModeWheelPolicy.shouldConsume(120, true, true, true, false, true));
+            WorldModeWheelPolicy.shouldConsume(120, true, true, true, false, true, true));
         assertFalse("会话不存在时不吞（模式与会话是两件事）",
-            WorldModeWheelPolicy.shouldConsume(120, true, true, true, true, false));
+            WorldModeWheelPolicy.shouldConsume(120, true, true, true, true, false, true));
+        assertFalse("提交中的会话不可编辑：不接管（否则层写入抛异常会被事件总线重抛成崩溃，第 52 路 F-1）",
+            WorldModeWheelPolicy.shouldConsume(120, true, true, true, true, true, false));
     }
 }

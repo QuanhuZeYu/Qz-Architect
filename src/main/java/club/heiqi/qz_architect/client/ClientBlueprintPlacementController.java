@@ -28,6 +28,7 @@ import club.heiqi.qz_architect.client.placement.PlayerMovementSuppressor;
 import club.heiqi.qz_architect.client.placement.WorldModeController;
 import club.heiqi.qz_architect.client.placement.WorldModeInputMap;
 import club.heiqi.qz_architect.client.placement.WorldModeReadout;
+import club.heiqi.qz_architect.client.placement.WorldModeWheelGesture;
 import club.heiqi.qz_architect.client.placement.WorldModeWheelPolicy;
 import club.heiqi.qz_architect.client.screen.BlueprintBrowserScreen;
 import club.heiqi.qz_architect.client.screen.BlueprintGroupScreen;
@@ -92,13 +93,16 @@ public final class ClientBlueprintPlacementController {
         club.heiqi.uilib.ui.reactive.Signal.create("");
 
     /**
-     * 本 tick 由 Forge 鼠标事件累积的滚轮增量（原始值，未归一）。
+     * 本 tick 的滚轮手势累积（事件推送 → 每 tick 一步）。
      *
      * <p>事件是<b>推送</b>的（{@code Minecraft.runTick} 的 {@code Mouse.next()} 循环里每事件一次），
-     * 而决策流水线每 tick 采一次输入快照，故这里只累积，由 {@link #readWheelStep()} 一次取走；
-     * 仅在模式激活时累积（见 {@link #onMouseWheel}），不激活时保持为 0。</p>
+     * 而决策流水线每 tick 采一次输入快照；累积与清零的语义都在 {@link WorldModeWheelGesture} 里，
+     * 本类只负责接线（加、取、复位三处）。</p>
      */
-    private int pendingWheelDelta;
+    private final WorldModeWheelGesture wheelGesture = new WorldModeWheelGesture();
+
+    /** 层平移撞到轴端时是否已提示过（边沿触发，避免按住滚轮时刷屏——第 52 路审查 F-4）。 */
+    private boolean layerEdgeNotified;
 
     /** 提交后收不到任何帧即判超时的阈值（I7 的本地兜底）。 */
     private static final long SUBMIT_TIMEOUT_MILLIS = 30_000L;
@@ -703,7 +707,8 @@ public final class ClientBlueprintPlacementController {
         if (worldMode.isActive()) {
             worldMode.exit();
             // 丢弃本 tick 未消费的滚动残值：模式已退出，残值不该影响下次进入后的第一次决策
-            pendingWheelDelta = 0;
+            wheelGesture.reset();
+            layerEdgeNotified = false;
             PlayerMovementSuppressor.uninstall(minecraft.thePlayer);
             notifyFeedback(false, "qz_architect.placement.world_mode.exit");
             if (session != null) {
@@ -935,7 +940,7 @@ public final class ClientBlueprintPlacementController {
     }
 
     /**
-     * 世界内模式<b>独占滚轮</b>：取消 Forge 鼠标事件，让原版不再把这次滚动当成快捷栏切换。
+     * 世界内模式<b>接管滚轮</b>：取消 Forge 鼠标事件，让原版不再把这次滚动当成快捷栏切换。
      *
      * <p><b>为什么取消就够</b>：1.7.10 的 {@code Minecraft.runTick} 在鼠标事件循环开头调用
      * {@code ForgeHooksClient.postMouseEvent()}，返回真（事件已取消）时直接 {@code continue}，
@@ -948,9 +953,15 @@ public final class ClientBlueprintPlacementController {
      * 携带，本方法只累积，取走交给 {@link #readWheelStep()}。同族先例：Qz-Miner 的
      * {@code KeyListener#onMouseWheel} + {@code WheelChordPolicy}。</p>
      *
-     * <p>只在模式激活时累积：未激活时直接返回、<b>不取消</b>，滚轮的原版语义（切快捷栏）保持不变。</p>
+     * <p><b>为什么是 {@code HIGH} 而不是 {@code HIGHEST}</b>（第 52 路审查 F-2）：Forge 的
+     * {@code receiveCanceled} 默认 false，同优先级下先注册者取消后、后者处理器被整个跳过 ⇒ 与同装的
+     * Qz-Miner（其连锁手势也用 {@code HIGHEST} 取消）会变成"取决于 mod 加载顺序"的静默失效。
+     * 降到 {@code HIGH} 把这件事变成<b>确定性的让位</b>：显式手势（按住连锁键 + 滚轮）优先，
+     * 世界内模式的层微调只是模式内的辅助手势（面板同样能设层）；别人不取消时我们照常收到事件。</p>
+     *
+     * <p>只在模式激活、会话可编辑时接管：其余情况直接返回、<b>不取消</b>，滚轮的原版语义保持不变。</p>
      */
-    @SubscribeEvent(priority = EventPriority.HIGHEST)
+    @SubscribeEvent(priority = EventPriority.HIGH)
     public void onMouseWheel(MouseEvent event) {
         if (event == null) {
             return;
@@ -961,26 +972,55 @@ public final class ClientBlueprintPlacementController {
             minecraft.currentScreen == null,
             minecraft.theWorld != null,
             minecraft.thePlayer != null,
-            session != null)) {
+            session != null,
+            session != null && !session.isSubmitting())) {
             return;
         }
         event.setCanceled(true);
-        pendingWheelDelta += event.dwheel;
+        wheelGesture.add(event.dwheel);
     }
 
     /**
-     * 取走本 tick 累积的滚轮增量并归一成 -1 / 0 / +1。
+     * 取走本 tick 累积的滚轮步进（-1 / 0 / +1）。
      *
-     * <p>取走即清零（一次消费）：事件可能在一个 tick 内到达多次，而模式决策每 tick 只采一次输入快照，
-     * 故"本 tick 有没有滚、往哪边滚"由这里一次回答；同 tick 内多次滚动<b>不叠加格数</b>
-     * ——20Hz 下逐格手感已经连续，叠加反而会在卡顿时跳格。</p>
+     * <p>累积与清零语义都在 {@link WorldModeWheelGesture#takeStep()}：事件可能在一个 tick 内到达多次，
+     * 而模式决策每 tick 只采一次输入快照，故"本 tick 有没有滚、往哪边滚"由它一次回答；
+     * 同 tick 内多次滚动<b>不叠加格数</b>——20Hz 下逐格手感已经连续，叠加反而会在卡顿时跳格。</p>
      *
      * @return 归一后的滚轮步进：-1 / 0 / +1
      */
     private int readWheelStep() {
-        int pending = pendingWheelDelta;
-        pendingWheelDelta = 0;
-        return WorldModeInputMap.wheelDelta(pending);
+        return wheelGesture.takeStep();
+    }
+
+    /**
+     * 施加一次层平移，并把失败收成"界面内反馈 + 边沿触发"。
+     *
+     * <p><b>为什么必须有 try/catch</b>（第 52 路审查 F-1 阻塞）：提交中的会话对层写入抛
+     * {@code IllegalStateException}，而滚轮事件跑在 FML 事件总线上——异常逃出去会被
+     * {@code EventBus.post} 原样重抛，最终落到 {@code Minecraft.run()} 的 {@code catch (Throwable)}
+     * 变成崩溃报告。同类写入（{@code movePlayerSpace} / {@code clearLayer} / {@code setLayerSingle}）
+     * 本来都有守卫，这里是唯一的裸露点，现补齐：判据管"不接管"，这里管"接管后仍失败"。</p>
+     *
+     * <p><b>为什么提示要边沿触发</b>（同审查 F-4）：轴端每次滚动都发一条会变成刷屏（按住滚轮时
+     * 约每 tick 一条）。改为"撞端提示一次、成功移动后重新武装"——玩家只在真正撞上边界时看到一条。</p>
+     */
+    private void stepLayerQuietly(int step) {
+        if (session == null) {
+            return;
+        }
+        try {
+            if (session.stepLayer(step)) {
+                layerEdgeNotified = false;
+                return;
+            }
+        } catch (IllegalStateException failure) {
+            QzArchitect.LOG.warn("World mode layer step rejected while submitting", failure);
+        }
+        if (!layerEdgeNotified) {
+            layerEdgeNotified = true;
+            notifyFeedback(false, "qz_architect.placement.layer.edge");
+        }
     }
 
     /**
@@ -1017,12 +1057,10 @@ public final class ClientBlueprintPlacementController {
         }
         // 滚轮已由 onMouseWheel 在事件层取消，原版那次 changeCurrentItem 被 postMouseEvent 的取消分支
         // 跳过——世界内滚动不再切快捷栏（第 51 路 O-4 的存量项由此关闭）；数字键仍照常切槽。
-        if (decision.getLayerStep() != 0 && session != null) {
-            // 层读数由下一 tick 的 refreshWorldModeLine 反映（HUD 只读、不做二次推断）
-            if (!session.stepLayer(decision.getLayerStep())) {
-                // 未设层或已顶到轴端：给一次界面内反馈，避免「滚了没反应」（第 51 路审查 O-2）
-                notifyFeedback(false, "qz_architect.placement.layer.edge");
-            }
+        if (decision.getLayerStep() != 0) {
+            // 层读数由下一 tick 的 refreshWorldModeLine 反映（HUD 只读、不做二次推断）；
+            // 施加与失败反馈都在 stepLayerQuietly 里（含提交态兜底与边沿触发提示）
+            stepLayerQuietly(decision.getLayerStep());
         }
         WorldModeInputMap.Move move = decision.getMove();
         if (move != null) {
@@ -1098,6 +1136,10 @@ public final class ClientBlueprintPlacementController {
         // （退世界、切维度、提交成功、回滚失败等所有清会话路径都会走到这里，是最可靠的收口点）
         worldMode.exit();
         PlayerMovementSuppressor.uninstall(minecraft.thePlayer);
+        // 会话没了，模式的输入残值也必须一起清（第 52 路审查 F-3：此前只在退出模式那条路径清，
+        // 「提交成功 / 退世界 / 切维度」这些直接清会话的路径会把残值留到下一次进入）
+        wheelGesture.reset();
+        layerEdgeNotified = false;
         session = null;
         sessionWorld = null;
         placementScreen = null;
