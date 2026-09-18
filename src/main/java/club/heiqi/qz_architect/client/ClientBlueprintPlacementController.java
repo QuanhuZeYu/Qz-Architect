@@ -824,7 +824,7 @@ public final class ClientBlueprintPlacementController {
      * 服务端阶段内进度（观测域）：丢帧、跳号、乱序都不影响作业正确性（I4）。
      *
      * @param requestId 请求 id
-     * @param stage     阶段序号
+     * @param stage     阶段码（服务端 {@code Stage.wireCode()}：显式稳定码）
      * @param done      已完成步数
      * @param total     总步数
      */

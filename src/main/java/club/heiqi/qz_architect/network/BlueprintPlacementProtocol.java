@@ -317,7 +317,7 @@ public final class BlueprintPlacementProtocol {
     /**
      * 终态定位载荷。
      *
-     * <p>形态由失败类别决定：位置级给维度与坐标，终态级给阶段序号，其余不给
+     * <p>形态由失败类别决定：位置级给维度与坐标，终态级给阶段码（服务端 {@code Stage.wireCode()}），其余不给
      * （阶段 B 计划 v2 的 §1.5 / §3.3）。</p>
      */
     public static final class ResultDetail {
@@ -581,7 +581,7 @@ public final class BlueprintPlacementProtocol {
 
         /**
          * @param requestId 请求 id
-         * @param stage     阶段序号
+         * @param stage     阶段码（服务端 {@code Stage.wireCode()}：显式稳定码）
          * @param done      已完成步数
          * @param total     总步数
          */

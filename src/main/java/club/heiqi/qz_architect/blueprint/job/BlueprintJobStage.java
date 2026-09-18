@@ -13,8 +13,12 @@ import java.util.Set;
  *
  * <p><b>阶段对应的现状</b>（对内允许更细，对外只有这一套）：捕获侧<b>已接入</b>——区块检查 ＝ {@link #SCANNING}、
  * 逐 cell 编码 ＝ {@link #ENCODING}。<b>{@link #FINALIZING} 在捕获侧只是收尾规则内部的一次瞬时过渡</b>（`JobLifecycle.finish(true)` 从当前阶段跳到 FINALIZING 再落 DONE）：真正的收口动作（`writer.complete()` ＋ 交出整份字节）发生在 {@link #ENCODING} 阶段的逐格推进里，捕获侧也<b>不落盘</b>（字节直接交给网络层）——独立审查实测：作业的逐 tick 阶段序列里从未出现过 FINALIZING，外部不可观测。放置侧的<b>目标映射</b>是预检 / 快照 ＝ {@link #SCANNING}、
- * 写入 ＝ {@link #ENCODING}、终局化与校验 ＝ {@link #FINALIZING}，但放置<b>尚未接入</b>（仍是私有的 11 值阶段枚举，含 4 个回滚
- * 阶段），接入是 S9-2。{@link #TRANSFERRING} 预留给跨端分片传输（取向文档 §2.10，待 S7）。</p>
+ * 写入 ＝ {@link #ENCODING}、终局化与校验 ＝ {@link #FINALIZING}。放置侧另有一套 <b>11 个相位</b>（跨端读数，
+ * 仍走自己的稳定码），与统一阶段的对应关系是显式的两张表：推进相位用 {@code Stage.unifiedProgress()} 投影，
+ * 终态用 {@code Settlement}（成功 / 失败 / 取消 / 停机放弃）决定——{@link #DONE} 只说明「结束了」，不说明「以什么
+ * 方式结束」，因此<b>不参与推进投影</b>；流水线接线本身待 S9-2 收尾。回滚在统一枚举里是 {@link #ROLLING_BACK}：
+ * 它是真正的推进阶段（跨 tick、要读回滚账本、还可能再失败），出口只有失败与取消。{@link #TRANSFERRING} 预留给
+ * 跨端分片传输（取向文档 §2.10，待 S7）。</p>
  *
  * <p><b>终态不可再迁移</b>：{@link #DONE} / {@link #CANCELLED} / {@link #FAILED} 的 {@link #allowedNext()}
  * 为空集——「失败之后又推进」是流水线最危险的状态，必须在类型层面就不允许。</p>

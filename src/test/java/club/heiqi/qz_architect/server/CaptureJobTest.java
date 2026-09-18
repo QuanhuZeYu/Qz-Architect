@@ -175,6 +175,50 @@ public class CaptureJobTest {
         assertNull("不得产出残缺蓝图", recorder.result.takeQzbp());
     }
 
+    /**
+     * <b>起点一侧的区块边界同样必须查</b>——末端补齐之后，起点一侧仍是无防线的同类回归。
+     *
+     * <p>独立审查用镜像用例证明：请求 {@code min=(15,0,15)} size 16 时起点格横跨区块 0/1，把起点世界坐标
+     * 多推一格（{@code localMinX + 1L}）就会漏掉区块 0——缺失它照样读世界、继续编码，回执还是 SUCCESS。
+     * 与末端那条合起来，cell 世界范围的两端才都被钉住。</p>
+     */
+    @Test
+    public void cellSpanStartChunkIsCheckedDuringEncoding() throws IOException {
+        StubEnvironment environment = new StubEnvironment();
+        Recorder recorder = new Recorder();
+        CaptureJob job = new CaptureJob(startAlignedRequest(), 1L << 20, () -> false, recorder, environment);
+
+        job.step();
+        assertEquals("扫描通过后进入逐格编码", BlueprintJobStage.ENCODING, job.stage());
+
+        environment.missingChunks.add(key(0, 0));
+        int readsBefore = environment.sourceReads;
+        job.step();
+
+        assertEquals(BlueprintJobStage.FAILED, job.stage());
+        assertEquals(Status.CHUNK_UNLOADED, recorder.result.getStatus());
+        assertEquals("区块未确认前不得读世界", readsBefore, environment.sourceReads);
+        assertNull("不得产出残缺蓝图", recorder.result.takeQzbp());
+    }
+
+    /** 起点落在区块边界的 16³ 请求：世界范围 15..30，起点格横跨区块 0 与 1。 */
+    private static Request startAlignedRequest() {
+        return new Request(
+            4L,
+            0,
+            15,
+            0,
+            15,
+            30,
+            15,
+            30,
+            "qz_architect:capture_job_start_aligned",
+            "capture-job-start-aligned",
+            0L,
+            0L,
+            0L);
+    }
+
     /** 区块未加载：以 CHUNK_UNLOADED 终结，且不产出字节（既有行为，不因端口化而变）。 */
     @Test
     public void unloadedChunkFailsWithoutBytes() throws IOException {

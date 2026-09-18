@@ -174,8 +174,8 @@ public class CapturePlatformWiringTest {
     /**
      * <b>成功路径端到端</b>：注册生产内置适配器后，真实 {@code submit} 必须把作业推完成并交出可解码字节。
      *
-     * <p>顺带钉住两件事：① 扫描按 {@code CHUNKS_PER_TICK} 批量推进——把常量改成 1 会让 32³（16 区块）
-     * 区域慢一个数量级，本条以「必须在上限 tick 内完成」把这条吞吐下限钉住（审查实测该变异可存活）；
+     * <p>顺带钉住两件事：① 扫描按 {@code CHUNKS_PER_TICK} 批量推进——审查实测该常量降到 4 仍能全绿，
+     * 所以本条实际上只把吞吐下限钉在「≥4 个区块/tick」（32³ ＝ 16 区块 ＋ 8 cell，上限 12 tick）；
      * ② 终态后必须清空作业（再 tick 不二次回执）。</p>
      */
     @Test
@@ -261,6 +261,44 @@ public class CapturePlatformWiringTest {
 
             assertEquals("停止必须回报终态", 1, recorder.calls);
             assertEquals(Status.CAPTURE_FAILED, recorder.result.getStatus());
+        } finally {
+            registry.restore();
+        }
+    }
+
+    /**
+     * y=255 顶层必须被受理（审查实测：界判据收紧一格会静默拒掉整层合法请求）。
+     *
+     * <p>空注册表下继续走到「无人接管」即为通过界判据的证据——被界判据拦住会得到 INVALID_REQUEST。</p>
+     */
+    @Test
+    public void submitAcceptsRequestAtTopLayer() throws Exception {
+        CaptureRegistry registry = new CaptureRegistry();
+        try {
+            Recorder recorder = new Recorder();
+            ServerBlueprintCaptureManager.getInstance().submit(
+                validPlayer(), bounds(0, 255, 0, 0, 255, 0), 1L << 20, () -> false, recorder);
+
+            assertEquals("y=255 必须被受理", Status.CAPTURE_FAILED, recorder.result.getStatus());
+        } finally {
+            registry.restore();
+        }
+    }
+
+    /** 世界坐标下界（-30,000,000）必须被受理（收紧一格会把世界西/北边缘的合法请求全部拒掉）。 */
+    @Test
+    public void submitAcceptsRequestAtWorldCoordinateEdge() throws Exception {
+        CaptureRegistry registry = new CaptureRegistry();
+        try {
+            Recorder recorder = new Recorder();
+            ServerBlueprintCaptureManager.getInstance().submit(
+                validPlayer(),
+                bounds(-30_000_000, 0, -30_000_000, -30_000_000, 0, -30_000_000),
+                1L << 20,
+                () -> false,
+                recorder);
+
+            assertEquals("世界坐标下界必须被受理", Status.CAPTURE_FAILED, recorder.result.getStatus());
         } finally {
             registry.restore();
         }

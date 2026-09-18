@@ -122,7 +122,7 @@ public class CommonProxy {
      * 服务端阶段内进度（S2C，观测域，可丢弃）。
      *
      * @param requestId 请求 id
-     * @param stage     阶段序号
+     * @param stage     阶段码（服务端 {@code Stage.wireCode()}：显式稳定码）
      * @param done      已完成步数
      * @param total     总步数
      */

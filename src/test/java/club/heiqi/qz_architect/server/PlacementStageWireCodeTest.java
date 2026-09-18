@@ -48,13 +48,31 @@ public class PlacementStageWireCodeTest {
         assertEquals("阶段码表就是跨端契约：改它等于改协议，必须同步客户端语言键", expected, actual);
     }
 
-    /** 每个阶段码都必须在客户端有文案键，否则玩家看到的是「未知阶段」。 */
+    /**
+     * 每个阶段码都必须在客户端映射到<b>它自己</b>的文案键。
+     *
+     * <p>只断言「不是 .unknown」是不够的：一个恒返回 preflight 键的实现照样通过，而那正是本表要防的
+     * 「服务端发写入、客户端显示预检」——独立审查实测该常量实现能让全仓全绿。</p>
+     */
     @Test
-    public void everyWireCodeHasAClientLanguageKey() {
-        for (Stage stage : Stage.values()) {
-            String key = PlacementStatusKeys.stageKey(stage.wireCode());
-            assertFalse(stage + "（码 " + stage.wireCode() + "）在客户端未登记文案键：" + key,
-                key.endsWith(".unknown"));
+    public void everyWireCodeMapsToItsOwnClientKey() {
+        String[][] expected = {
+            { "PREFLIGHT", "qz_architect.placement.stage.preflight" },
+            { "SNAPSHOT", "qz_architect.placement.stage.snapshot" },
+            { "APPLY", "qz_architect.placement.stage.apply" },
+            { "FINALIZE", "qz_architect.placement.stage.finalize" },
+            { "VERIFY", "qz_architect.placement.stage.verify" },
+            { "NOTIFY", "qz_architect.placement.stage.notify" },
+            { "ROLLBACK", "qz_architect.placement.stage.rollback" },
+            { "ROLLBACK_FINALIZE", "qz_architect.placement.stage.rollback_finalize" },
+            { "ROLLBACK_VERIFY", "qz_architect.placement.stage.rollback_verify" },
+            { "ROLLBACK_NOTIFY", "qz_architect.placement.stage.rollback_notify" },
+            { "DONE", "qz_architect.placement.stage.done" },
+        };
+        assertEquals("阶段数必须与表一致", expected.length, Stage.values().length);
+        for (String[] pair : expected) {
+            Stage stage = Stage.valueOf(pair[0]);
+            assertEquals(stage + " 的客户端文案键", pair[1], PlacementStatusKeys.stageKey(stage.wireCode()));
         }
     }
 }

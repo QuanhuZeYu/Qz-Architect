@@ -75,11 +75,11 @@ public final class PlacementStatusKeys {
     }
 
     /**
-     * @param stageOrdinal 服务端作业阶段序号
+     * @param stageCode    服务端作业阶段码（{@code Stage.wireCode()}：显式稳定码，不再等于枚举序号）
      * @return 语言键
      */
-    public static String stageKey(int stageOrdinal) {
-        switch (stageOrdinal) {
+    public static String stageKey(int stageCode) {
+        switch (stageCode) {
             case 0:
                 return "qz_architect.placement.stage.preflight";
             case 1:
