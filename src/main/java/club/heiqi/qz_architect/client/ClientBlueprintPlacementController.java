@@ -692,6 +692,46 @@ public final class ClientBlueprintPlacementController {
     }
 
     /**
+     * 把某份投影选为面板的当前操作目标（投影控制台列表点击）。
+     *
+     * <p>与 {@link #onProjectionView} 的自动挑选是两条路：自动挑选只在"本地还没有目标"时兜底，
+     * 这里则是玩家的显式选择，必须无条件生效——包括选中别人的投影（权限默认开放，
+     * 填充他人的投影是允许的）。</p>
+     *
+     * @param projectionId 投影 id；&lt;= 0 或与当前目标相同则不做任何事
+     */
+    public void selectProjection(long projectionId) {
+        if (projectionId <= 0L || projectionId == currentProjectionId) {
+            return;
+        }
+        currentProjectionId = projectionId;
+        // 进度是"当前投影"的读数：换了目标之后旧的进度不再适用，下一次 realtime 帧会补上新的
+        placementProgress = null;
+    }
+
+    /**
+     * 「移除投影」按钮：清掉已建造的块并把材料掉落返还（蓝图 §1.2）。
+     *
+     * <p>执行体与「移动」一起属批 B（两者共用"流式匹配遍历作用域"机制：服务端不追踪已放置的块）；
+     * 在此之前服务端如实回 {@code NOT_IMPLEMENTED}，面板会显示成"该功能尚未实现"——按钮存在是为了
+     * 让玩家看得见完整操作面，而不是静默无所事事。</p>
+     */
+    public void removeProjection() {
+        if (currentProjectionId <= 0L) {
+            notifyFeedback(true, "qz_architect.placement.projection.none");
+            return;
+        }
+        try {
+            BlueprintPlacementNetwork.sendOperation(
+                OperationRequest.of(currentProjectionId, Operation.REMOVE));
+            refreshScreen("qz_architect.placement.status.removing");
+        } catch (RuntimeException failure) {
+            QzArchitect.LOG.error("Could not send the projection remove request", failure);
+            refreshScreen("qz_architect.placement.status.send_failed");
+        }
+    }
+
+    /**
      * 「再编辑」按钮：把当前投影取回为可编辑（蓝图 §1.2）。
      *
      * <p>它不改世界也不动材料：已建造的方块留在原处、容器里的材料原样保留，只是把投影退回
