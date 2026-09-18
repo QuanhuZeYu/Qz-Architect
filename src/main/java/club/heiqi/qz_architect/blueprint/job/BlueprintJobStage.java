@@ -33,7 +33,10 @@ public enum BlueprintJobStage {
     /** 跨端传输阶段（分片发送 / 接收；待 S7 落地后接入）。 */
     TRANSFERRING,
 
-    /** 收口阶段：放置的终局化与校验、捕获的完整性与落盘。 */
+    /**
+     * 收口阶段：放置的终局化与校验；<b>捕获侧只作一次瞬时过渡</b>（真正的收口动作在 {@link #ENCODING} 的逐格
+     * 推进里，捕获也不落盘）——独立审查实测：作业逐 tick 的阶段序列里从不出现本阶段，外部不可观测。
+     */
     FINALIZING,
 
     /** 成功终态。 */
@@ -77,8 +80,8 @@ public enum BlueprintJobStage {
      *
      * <p>推进态都可以取消 / 失败；终态集合为空。<b>暂停不是每个阶段都允许</b>：{@link #CREATED} 明确不允许
      * （还没开始，暂停没有意义，调用 {@code JobLifecycle.pause()} 会抛错）；{@link #SCANNING} / {@link #ENCODING} /
-     * {@link #TRANSFERRING} / {@link #FINALIZING} 都可暂停，暂停后由 {@code JobLifecycle.resume()} 还原到暂停前的阶段。
-     * 由 {@code JobLifecycle.resume()} 还原到暂停前的那个阶段。</p>
+     * {@link #TRANSFERRING} / {@link #FINALIZING} 都可暂停，暂停后由 {@code JobLifecycle.resume()} 还原到暂停前
+     * 的那个阶段。</p>
      *
      * @return 允许的目标集合（终态返回空集）
      */

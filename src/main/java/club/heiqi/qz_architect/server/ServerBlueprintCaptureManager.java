@@ -92,8 +92,12 @@ public final class ServerBlueprintCaptureManager {
      *
      * <p>作业本身不再直接摸 {@code WorldServer}（见 {@link Environment}），因此仓内纯 JVM 用例可以推着
      * <b>真实作业类</b>跑完扫描→编码→终态；这里保留的 MC 依赖只做「把世界包成端口」这一件事。</p>
+     *
+     * <p><b>可见性为包内</b>：唯一的包外调用者是 {@link #submit}；放宽是为了让同包用例能用 MC 空壳
+     * （{@code CapturePlatformWiringTest}）直接验证这四个返回语义——独立审查实测过：把它们改坏
+     * （区块恒可用 / 作用域恒通过）曾能在全仓用例下存活，而真实后果是「区块没加载也照样产出蓝图」。</p>
      */
-    private Environment environmentFor(final EntityPlayerMP player, final Request request) {
+    Environment environmentFor(final EntityPlayerMP player, final Request request) {
         final WorldServer world = (WorldServer) player.worldObj;
         return new Environment() {
 
@@ -184,7 +188,13 @@ public final class ServerBlueprintCaptureManager {
         /** @return 区块提供者是否可用（不可用按 {@code CHUNK_UNLOADED} 失败，与既有行为一致） */
         boolean chunkProviderAvailable();
 
-        /** 查询区块是否已加载；调用方已确认提供者可用 */
+        /**
+         * 查询区块是否已加载。
+         *
+         * <p><b>调用方不保证先问过 {@link #chunkProviderAvailable()}</b>：逐格推进（编码阶段）会直接调用
+         * 本方法复查区块，因此实现必须自己容忍「提供者中途消失」——平台实现此时会 NPE，被作业的 catch
+         * 收成 {@code CAPTURE_FAILED}（与端口化之前逐字一致，独立审查实测两版同码）。</p>
+         */
         boolean chunkExists(int chunkX, int chunkZ);
 
         /** 按采集口径产出 cell 来源（创建扩展点；无人接管时抛 {@link IOException}） */
@@ -276,6 +286,8 @@ public final class ServerBlueprintCaptureManager {
                         captureCell();
                         break;
                     default:
+                        // 今天不可达（捕获侧只停在 SCANNING/ENCODING）：这行是给「将来新增阶段」的编译期
+                        // 与运行期双重提醒，不是当前行为的防线——独立审查指出退回 if/else 也无人能发现
                         throw new IllegalStateException("Unhandled capture stage: " + lifecycle.stage());
                 }
             } catch (IOException | RuntimeException | LinkageError failure) {
@@ -371,7 +383,12 @@ public final class ServerBlueprintCaptureManager {
             return lifecycle.isTerminal();
         }
 
-        /** @return 当前阶段（观测用；仓内用例也靠它断言真实作业的终态） */
+        /**
+         * @return 当前阶段（观测用；仓内用例也靠它断言真实作业的终态）
+         *
+         * <p>本类与 {@link Environment} 的包内可见性只服务于同包用例；生产代码请走
+         * {@link ServerBlueprintCaptureManager#submit}，不要直接构造作业。</p>
+         */
         BlueprintJobStage stage() {
             return lifecycle.stage();
         }

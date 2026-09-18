@@ -36,8 +36,9 @@ import club.heiqi.qz_architect.server.ServerBlueprintCaptureManager.Result;
  * 于是「接线把成功路径打断」这类回归会当场失败，而不再需要外部探针。</p>
  *
  * <p><b>覆盖面与边界（如实声明）</b>：覆盖状态迁移、终态、区块可用性分支、取消分支、作用域失败分支、
- * QZBP 字节产出与解码；<b>不覆盖</b> {@code ServerBlueprintCaptureManager.submit} 的玩家/世界作用域校验与
- * 平台端口实现（{@code environmentFor}）——那部分仍需真实服务端跑一次捕获。世界读取内容由桩来源给出
+ * QZBP 字节产出与解码、以及「阶段相关」的区块可用性（扫描通过后编码期丢失）；<b>不覆盖</b>
+ * {@code ServerBlueprintCaptureManager.submit} 的玩家/世界作用域校验与
+ * 平台端口实现（{@code environmentFor}）——那部分由同包的 {@code CapturePlatformWiringTest} 用 MC 空壳覆盖。世界读取内容由桩来源给出
  * （全空气 cell），因此本类也不校验真实方块/TE 的采集口径。</p>
  */
 public class CaptureJobTest {
@@ -109,6 +110,30 @@ public class CaptureJobTest {
         Blueprint decoded = QzbpCodec.read(new ByteArrayInputStream(qzbp), BlueprintDecodePolicy.permissive());
         assertEquals("解码尺寸必须与请求一致", 16L, decoded.getHeader().getSizeX());
         assertEquals("16 立方体恰是一个 cell", 1L, decoded.getCellCount());
+    }
+
+    /**
+     * <b>编码期区块丢失必须被发现</b>——逐格推进时每格都复查区块。
+     *
+     * <p>为什么单列：桩此前只能表达「全局可用／不可用」，扫描期一旦通过就再没机会表达「之后才丢失」；
+     * 独立审查实测把 {@code cellChunksLoaded} 改成恒真后全仓用例零反应，而真实后果是「捕获到一半区块被
+     * 卸载会静默产出残缺蓝图」。本条靠<b>在两次 step 之间改变桩状态</b>表达阶段相关的世界状态。</p>
+     */
+    @Test
+    public void chunkLostDuringEncodingIsDetected() throws IOException {
+        StubEnvironment environment = new StubEnvironment();
+        Recorder recorder = new Recorder();
+        CaptureJob job = new CaptureJob(request(16), 1L << 20, () -> false, recorder, environment);
+
+        job.step();
+        assertEquals("扫描通过后进入逐格编码", BlueprintJobStage.ENCODING, job.stage());
+
+        environment.chunksLoaded = false;
+        job.step();
+
+        assertEquals(BlueprintJobStage.FAILED, job.stage());
+        assertEquals(Status.CHUNK_UNLOADED, recorder.result.getStatus());
+        assertNull("不得产出残缺蓝图", recorder.result.takeQzbp());
     }
 
     /** 区块未加载：以 CHUNK_UNLOADED 终结，且不产出字节（既有行为，不因端口化而变）。 */
