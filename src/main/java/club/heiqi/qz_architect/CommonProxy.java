@@ -1,9 +1,11 @@
 package club.heiqi.qz_architect;
 
+import club.heiqi.qz_architect.blueprint.capture.BlueprintCaptureAdapters;
 import club.heiqi.qz_architect.integration.QzArchitectCommand;
 import club.heiqi.qz_architect.integration.QzArchitectConfigBootstrap;
 import club.heiqi.qz_architect.integration.ServerConfigMutationService;
 import club.heiqi.qz_architect.integration.ServerPlacementConfig;
+import club.heiqi.qz_architect.integration.minecraft.VanillaWorldCaptureAdapter;
 import club.heiqi.qz_architect.integration.minecraft.gate.ContainerGateAdapters;
 import club.heiqi.qz_architect.integration.minecraft.material.MaterialCostAdapters;
 import club.heiqi.qz_architect.integration.minecraft.state.BlockStateAdapters;
@@ -74,7 +76,11 @@ public class CommonProxy {
         MaterialCostAdapters.freeze();
         ContainerGateAdapters.freeze();
         TileEntityCodecs.freeze();
-        QzArchitect.LOG.info("扩展点注册窗口已关闭：状态适配 / 材料成本 / 容器门控 / TE 编解码");
+        // 创建扩展点的内置贡献者**最后注册**：询问顺序 ＝ 注册顺序，因此第三方（preInit/init 注册）
+        // 排在它前面 —— 「第三方可接管、原版兜底」是顺序的产物，不是特权（同 VanillaContainerGate 形态）
+        BlueprintCaptureAdapters.register(VanillaWorldCaptureAdapter.INSTANCE);
+        BlueprintCaptureAdapters.freeze();
+        QzArchitect.LOG.info("扩展点注册窗口已关闭：状态适配 / 材料成本 / 容器门控 / TE 编解码 / 蓝图创建");
     }
 
     /** 注册服务端限额运维指令；权限门槛由原版 getRequiredPermissionLevel() == 4 把关。 */

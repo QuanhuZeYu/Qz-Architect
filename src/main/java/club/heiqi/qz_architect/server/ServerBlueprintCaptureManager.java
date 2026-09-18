@@ -5,7 +5,9 @@ import java.io.IOException;
 import java.io.OutputStream;
 
 import club.heiqi.qz_architect.QzArchitect;
+import club.heiqi.qz_architect.blueprint.capture.BlueprintCaptureAdapters;
 import club.heiqi.qz_architect.blueprint.capture.DenseBlueprintCellSource;
+import club.heiqi.qz_architect.blueprint.io.QzbpBinaryCodec;
 import club.heiqi.qz_architect.blueprint.io.QzbpCodec;
 import club.heiqi.qz_architect.blueprint.model.BlueprintHeader;
 import club.heiqi.qz_architect.blueprint.model.BlueprintState;
@@ -110,7 +112,7 @@ public final class ServerBlueprintCaptureManager {
         private final Completion completion;
         private final WorldServer world;
         private final BlueprintHeader header;
-        private final DenseBlueprintCellSource source;
+        private final QzbpBinaryCodec.CubicCellSource source;
         private final LimitedOutputStream output;
         private final QzbpCodec.StreamingWriter writer;
         private final int minChunkX;
@@ -167,8 +169,14 @@ public final class ServerBlueprintCaptureManager {
                         return coordinate(request.getMinZ(), localZ);
                     }
                 });
-            source = new DenseBlueprintCellSource(
+            // 采集口径交给创建扩展点决定（第三方可接管；无人接管才回落内置的原版实现）
+            QzbpBinaryCodec.CubicCellSource cells = BlueprintCaptureAdapters.capture(
                 header, captureSource.stateSource(), captureSource.tileEntitySource());
+            if (cells == null) {
+                // 冻结后内置实现总在链上，取不到只可能是加载期没接上——如实报错，不猜一个来源
+                throw new IOException("No blueprint capture adapter accepted the capture request");
+            }
+            source = cells;
             output = new LimitedOutputStream(maxResponseBytes);
             writer = QzbpCodec.streamingWriter(header, output);
             minChunkX = request.getMinX() >> 4;

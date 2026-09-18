@@ -12,9 +12,11 @@ import java.util.UUID;
 import org.lwjgl.input.Keyboard;
 
 import club.heiqi.qz_architect.QzArchitect;
+import club.heiqi.qz_architect.blueprint.capture.BlueprintCaptureAdapters;
 import club.heiqi.qz_architect.blueprint.capture.CaptureSelectionLimits;
 import club.heiqi.qz_architect.blueprint.capture.DenseBlueprintCellSource;
 import club.heiqi.qz_architect.blueprint.io.BlueprintDecodePolicy;
+import club.heiqi.qz_architect.blueprint.io.QzbpBinaryCodec;
 import club.heiqi.qz_architect.blueprint.model.BlueprintHeader;
 import club.heiqi.qz_architect.blueprint.model.BlueprintNameRules;
 import club.heiqi.qz_architect.blueprint.model.BlueprintState;
@@ -405,8 +407,12 @@ public final class ClientBlueprintCaptureController {
                         return region.worldZ(localZ);
                     }
                 });
-            DenseBlueprintCellSource source = new DenseBlueprintCellSource(
+            // 与服务端同一条链：创建扩展点决定采集口径，无人接管才回落内置原版实现
+            QzbpBinaryCodec.CubicCellSource source = BlueprintCaptureAdapters.capture(
                 header, captureSource.stateSource(), captureSource.tileEntitySource());
+            if (source == null) {
+                throw new IOException("No blueprint capture adapter accepted the capture request");
+            }
             saved = store.save(header, source, "capture-" + identity.token);
         } catch (IOException | RuntimeException failure) {
             QzArchitect.LOG.error("Blueprint capture failed", failure);
