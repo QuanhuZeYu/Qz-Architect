@@ -117,6 +117,15 @@ public final class BlueprintPlacementScreen extends McScreenBridge {
             case UiAction.REMOVE_PROJECTION:
                 controller.removeProjection();
                 return;
+            case UiAction.BEGIN_MOVE:
+                controller.beginMove();
+                return;
+            case UiAction.SUBMIT_MOVE:
+                controller.submitMove();
+                return;
+            case UiAction.CANCEL_MOVE:
+                controller.cancelMove();
+                return;
             case UiAction.LAYER_AXIS:
                 surface.applyLayerAxis();
                 return;
@@ -730,6 +739,12 @@ public final class BlueprintPlacementScreen extends McScreenBridge {
                 new UiAction(UiAction.REEDIT, 0, 0, 0), 96);
             mountButton(row, "qz_architect.placement.projection.remove_button", Signal.create(Boolean.TRUE),
                 new UiAction(UiAction.REMOVE_PROJECTION, 0, 0, 0), 96);
+            mountButton(row, "qz_architect.placement.projection.move_button", Signal.create(Boolean.TRUE),
+                new UiAction(UiAction.BEGIN_MOVE, 0, 0, 0), 96);
+            mountButton(row, "qz_architect.placement.projection.move_confirm_button",
+                Signal.create(Boolean.TRUE), new UiAction(UiAction.SUBMIT_MOVE, 0, 0, 0), 96);
+            mountButton(row, "qz_architect.placement.projection.move_cancel_button",
+                Signal.create(Boolean.TRUE), new UiAction(UiAction.CANCEL_MOVE, 0, 0, 0), 96);
             mountButton(row, "qz_architect.placement.projection.cancel_button", Signal.create(Boolean.TRUE),
                 new UiAction(UiAction.CANCEL_PROJECTION, 0, 0, 0), 96);
             return row;
@@ -1259,6 +1274,12 @@ public final class BlueprintPlacementScreen extends McScreenBridge {
         private static final int CANCEL_PROJECTION = 15;
         private static final int REEDIT = 16;
         private static final int REMOVE_PROJECTION = 17;
+        /** 投影级操作：进入移动模式（d-pad 改为拨动目标偏移）。 */
+        private static final int BEGIN_MOVE = 18;
+        /** 投影级操作：提交移动（把目标锚点与投影原姿态 / 层规格一起发给服务端）。 */
+        private static final int SUBMIT_MOVE = 19;
+        /** 投影级操作：退出移动模式（不发请求、世界不动）。 */
+        private static final int CANCEL_MOVE = 20;
 
         private final int type;
         private final int first;

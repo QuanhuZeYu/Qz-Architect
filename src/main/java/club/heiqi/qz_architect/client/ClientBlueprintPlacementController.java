@@ -465,6 +465,16 @@ public final class ClientBlueprintPlacementController {
 
     /** 单轴有界步长移动；步长由界面给出，控制器不自行决定。 */
     public void movePlayerSpace(int right, int up, int forward, int step) {
+        if (isMoving()) {
+            // 移动模式下 d-pad 拨动的是**目标偏移**（见 beginMove）：世界此刻还没动，玩家可以反复
+            // 调整再提交。换算取轴对齐而非按朝向——移动的目标坐标是绝对量，玩家看着读数调比"按朝向猜"
+            // 更可控；朝向换算留给后续的拖动交互。
+            moveOffsetX += right * step;
+            moveOffsetY += up * step;
+            moveOffsetZ += forward * step;
+            refreshScreen("qz_architect.placement.status.moving");
+            return;
+        }
         if (minecraft.thePlayer == null || !requireEditableSession()) {
             return;
         }
@@ -709,13 +719,128 @@ public final class ClientBlueprintPlacementController {
         placementProgress = null;
     }
 
+    // ------------------------------------------------------------------ 移动投影
+
+    /** 正在移动的投影 id（0 ＝ 没有移动会话）。 */
+    private long movingProjectionId;
+    /** 发起移动时投影的锚点（视图下发）。 */
+    private int moveBaseX;
+    private int moveBaseY;
+    private int moveBaseZ;
+    /** 发起移动时投影的姿态与层规格：移动只改位置，这两个必须原样回传给服务端。 */
+    private OrthogonalTransform moveTransform;
+    private LayerSpan moveLayer;
+    /** 玩家已经拨动的目标偏移。 */
+    private int moveOffsetX;
+    private int moveOffsetY;
+    private int moveOffsetZ;
+
+    /**
+     * 「移动」按钮：进入移动模式（蓝图 §1.2：投影<b>连同已建造的块</b>一起搬）。
+     *
+     * <p><b>为什么以视图里的锚点/姿态/层为基准</b>：移动只改位置——姿态与层规格原样回传，
+     * 否则"移动"会顺带把投影转个方向。这三样都由视图下发（{@code ProjectionReadout}）。</p>
+     *
+     * <p><b>为什么复用 d-pad</b>：进入移动模式后方向键与移动按钮拨动的是<b>目标偏移</b>，
+     * 世界在提交前不会变；玩家不必学第二套操作。提交走与其它投影级操作同一条请求通道。</p>
+     */
+    public void beginMove() {
+        ProjectionReadout target = selectedReadout();
+        if (target == null) {
+            notifyFeedback(true, "qz_architect.placement.projection.none");
+            return;
+        }
+        movingProjectionId = target.getId();
+        moveBaseX = target.getOriginX();
+        moveBaseY = target.getOriginY();
+        moveBaseZ = target.getOriginZ();
+        moveTransform = target.getTransform();
+        moveLayer = target.getLayer();
+        moveOffsetX = 0;
+        moveOffsetY = 0;
+        moveOffsetZ = 0;
+        refreshScreen("qz_architect.placement.status.moving");
+    }
+
+    /** @return 当前操作目标的视图读数；没有目标、或视图里找不到它时返回 null。 */
+    private ProjectionReadout selectedReadout() {
+        View view = getProjectionView();
+        if (view == null || currentProjectionId <= 0L) {
+            return null;
+        }
+        for (ProjectionReadout readout : view.getProjections()) {
+            if (readout.getId() == currentProjectionId) {
+                return readout;
+            }
+        }
+        return null;
+    }
+
+    /** @return 是否正在移动投影 */
+    public boolean isMoving() {
+        return movingProjectionId > 0L;
+    }
+
+    /** @return 移动目标锚点 X */
+    public int getMoveTargetX() {
+        return moveBaseX + moveOffsetX;
+    }
+
+    /** @return 移动目标锚点 Y */
+    public int getMoveTargetY() {
+        return moveBaseY + moveOffsetY;
+    }
+
+    /** @return 移动目标锚点 Z */
+    public int getMoveTargetZ() {
+        return moveBaseZ + moveOffsetZ;
+    }
+
+    /** 「确认移动」：把目标锚点发给服务端（姿态与层规格原样带回）。 */
+    public void submitMove() {
+        if (!isMoving()) {
+            return;
+        }
+        long projectionId = movingProjectionId;
+        try {
+            BlueprintPlacementNetwork.sendOperation(OperationRequest.move(
+                projectionId, getMoveTargetX(), getMoveTargetY(), getMoveTargetZ(),
+                moveTransform, moveLayer));
+            clearMoveSession();
+            refreshScreen("qz_architect.placement.status.moving_sent");
+        } catch (RuntimeException failure) {
+            QzArchitect.LOG.error("Could not send the projection move request", failure);
+            refreshScreen("qz_architect.placement.status.send_failed");
+        }
+    }
+
+    /** 「取消移动」：退出移动模式，不发任何请求、世界不动。 */
+    public void cancelMove() {
+        if (!isMoving()) {
+            return;
+        }
+        clearMoveSession();
+        refreshScreen("qz_architect.placement.status.ready");
+    }
+
+    private void clearMoveSession() {
+        movingProjectionId = 0L;
+        moveBaseX = 0;
+        moveBaseY = 0;
+        moveBaseZ = 0;
+        moveTransform = null;
+        moveLayer = null;
+        moveOffsetX = 0;
+        moveOffsetY = 0;
+        moveOffsetZ = 0;
+    }
+
     /**
      * 「移除投影」按钮：清掉已建造的块并把材料掉落返还（蓝图 §1.2）。
      *
      * <p>执行体走"流式匹配遍历作用域"（服务端不追踪已放置的块）：清扫与蓝图一致的格并置空，
-     * 材料按每种一堆掉在玩家位置。「移动」与它共用同一套遍历机制、服务端执行体也已就绪，
-     * 但移动的交互形态是<b>世界内拖动投影</b>（改锚点与姿态），客户端入口还没做——面板上暂不给
-     * 这个按钮，而不是给一个按下去什么都不发生的按钮。</p>
+     * 材料按每种一堆掉在玩家位置。「移动」与它共用同一套匹配遍历机制；移动的入口见
+     * {@link #beginMove()}（进入移动模式 → d-pad 拨目标 → {@link #submitMove()} 提交）。</p>
      */
     public void removeProjection() {
         if (currentProjectionId <= 0L) {
