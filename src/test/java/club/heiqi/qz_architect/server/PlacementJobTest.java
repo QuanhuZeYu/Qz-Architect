@@ -296,11 +296,12 @@ public class PlacementJobTest {
         setField(manager, ServerBlueprintPlacementManager.class, "activeJob", job);
         try {
             manager.onServerStopping();
+            // 断言必须在 try 内：finally 会把 activeJob 清掉，放在它之后就恒真了（第 50 路审查 O-1）
+            assertNull("停机后必须释放作业", readField(manager, "activeJob"));
         } finally {
             setField(manager, ServerBlueprintPlacementManager.class, "activeJob", null);
         }
 
-        assertNull("停机后必须释放作业", readField(manager, "activeJob"));
         List<RollbackNotice> notices = RollbackNoticeStore.read(dir);
         assertEquals("兜底分支必须真的产出并落盘一条留痕", 1, notices.size());
         assertEquals("兜底留痕必须标记回滚不完整", true, notices.get(0).isIncomplete());

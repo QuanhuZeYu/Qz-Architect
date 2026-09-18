@@ -242,8 +242,11 @@ public final class ServerBlueprintPlacementManager {
     /**
      * 客户端请求中止（C2S，控制域）。
      *
-     * <p>判定顺序：无在途作业 / id 不符 / 已越过写入边界 → 回 CANCEL_REJECTED；否则标记取消，
-     * 由作业在下一个 {@code step} 开头以 CANCELLED 终结（零写入，符合 I2）。</p>
+     * <p>判定顺序：<b>无在途作业或非发起者</b> / id 不符 / 已越过写入边界 → 回 CANCEL_REJECTED；
+     * 否则标记取消，由作业在下一个 {@code step} 开头以 CANCELLED 终结（零写入，符合 I2）。</p>
+     *
+     * <p><b>为什么「非发起者」与「无作业」合并成同一回执</b>：对外既不越权、也不泄露「别人正在放置」；
+     * 服务端另记一条 WARN 供运维观察试探行为。归属判据见 {@code PlacementJob.matchesOwner}。</p>
      *
      * @param player 发起玩家
      * @param cancel 中止请求
@@ -251,9 +254,12 @@ public final class ServerBlueprintPlacementManager {
     public void cancel(EntityPlayerMP player, Cancel cancel, CancelRejection rejection) {
         PlacementJob job = activeJob;
         if (job == null || !job.matchesOwner(player)) {
-            // 非发起者从自己的视角就是「没有在途作业」：既堵住越权取消，也不把「别人正在放置」泄露给他。
-            // 第 49 路审查 I-3 实测：此前只比 requestId，局域网里任何玩家都能用自增 id 取消房主的在途作业
-            // （canceller=bob / owner=tester 时 rejectionCalls=0、终态 CANCELLED），而 submit 有 OWNER_ONLY 闸门。
+            if (job != null) {
+                // 越权取消：对外仍回「没有在途作业」（不泄露别人正在放置），但服务端必须留痕
+                // ——信任边界拒绝若静默，运维在日志里看不到有人在试探别人的作业（第 50 路审查 O-5）。
+                QzArchitect.LOG.warn("Rejected a cancel for blueprint placement job " + job.requestId()
+                    + " from a player who does not own it");
+            }
             rejection.rejected(new CancelRejected(cancel.getRequestId(), PlacementCancelPolicy.REASON_NO_JOB));
             return;
         }
@@ -372,8 +378,10 @@ public final class ServerBlueprintPlacementManager {
             job.closeLedger();
             activeJob = null;
         }
-        if (notice != null) {
-            RollbackNoticeStore.append(worldDirectory, notice);
+        if (notice != null && !RollbackNoticeStore.append(worldDirectory, notice)) {
+            // 留痕写不进去 = 玩家下次登录收不到告知（属静默数据变更），必须留 ERROR（第 50 路审查 O-2）
+            QzArchitect.LOG.error("Could not persist the server-stop rollback notice under " + worldDirectory
+                + "; the affected player will not be told");
         }
     }
 
@@ -403,7 +411,9 @@ public final class ServerBlueprintPlacementManager {
                 QzArchitect.LOG.warn("Could not deliver the rollback notice to "
                     + player.getCommandSenderName(), failure);
                 if (!RollbackNoticeStore.append(world.getSaveHandler().getWorldDirectory(), notice)) {
-                    // 写回也失败 = 这条留痕永久丢失：必须留 ERROR（此前忽略返回值，只剩一条 WARN）
+                    // 写回**报告失败**时必须留 ERROR。口径（第 50 路审查 O-2）：append 返回 true 只代表
+                    // NBT 原子换名成功——内部 read 失败会隔离旧文件、旧条目随之消失，而且没有 fsync。
+                    // 所以这里的增益是「失败可见」，不是「数据一定不丢」。
                     QzArchitect.LOG.error("Could not keep the undelivered rollback notice for the next login;"
                         + " it is lost for " + player.getCommandSenderName());
                 }
@@ -1555,6 +1565,12 @@ public final class ServerBlueprintPlacementManager {
          *
          * <p>按 UUID 比而不是按名字：名字比较大小写不敏感、且依赖服务端设置的名字字符串；UUID 是登录握手
          * 给出的稳定身份（与 {@code ServerBlueprintLimitRegistry} 的按玩家状态同一口径）。</p>
+         *
+         * <p><b>与 {@code submit} 的口径差（第 50 路审查 O-3 要求写明）</b>：{@code submit} 的 OWNER_ONLY
+         * 闸门比的是<b>房主显示名</b>（{@code equalsIgnoreCase}），这里比的是<b>账号 UUID</b>。二者在
+         * 1.7.10 的生产路径上不会打架——{@code getUniqueID()} 恒非 null 且同一账号稳定（审查已按源码核实），
+         * 因此不存在「能提交却取消不了」的现实组合；唯一理论组合是离线模式下的同名不同大小写，那种情况下
+         * 提交会先被队忙挡下、作业下一 tick 又因 {@code WORLD_CHANGED} 自愈。</p>
          */
         boolean matchesOwner(EntityPlayerMP requester) {
             return requester != null && player != null

@@ -406,6 +406,31 @@ public final class ClientPlacementSession {
         layerEnd = end;
     }
 
+    /**
+     * 把已设的层区间沿其轴整体平移（P2-1 原型的「修饰键 + 滚轮」微调）。
+     *
+     * <p>未设层、步长为 0、或平移会越出变换后轴范围时**一律不动**（不做隐式裁剪）：层是事务边界的一部分，
+     * 静默把范围改成别的值比「这次没动」难排查得多。</p>
+     *
+     * @param step 平移格数（正 = 沿轴正向）
+     * @return 是否真的移动了
+     */
+    public boolean stepLayer(int step) {
+        if (step == 0 || layerAxis < 0) {
+            return false;
+        }
+        requireEditable();
+        long axisLength = axisSize(previewBlueprint.getHeader(), layerAxis);
+        long nextStart = (long) layerStart + step;
+        long nextEnd = (long) layerEnd + step;
+        if (nextStart < 0L || nextEnd >= axisLength) {
+            return false;
+        }
+        layerStart = (int) nextStart;
+        layerEnd = (int) nextEnd;
+        return true;
+    }
+
     /** 清除层规格（回到满域）。 */
     public void clearLayer() {
         requireEditable();

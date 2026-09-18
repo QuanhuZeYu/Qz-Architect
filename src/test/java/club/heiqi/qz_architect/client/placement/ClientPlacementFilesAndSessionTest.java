@@ -518,4 +518,36 @@ public class ClientPlacementFilesAndSessionTest {
         }
         return new CubicCell(new BlueprintState[] { BlueprintState.empty() }, ids.freeze());
     }
+
+    /**
+     * <b>层区间平移：整体移动并夹在轴范围内；越界/未设层一律不动</b>（P2-1 原型的滚轮微调语义）。
+     *
+     * <p>去掉越界判据后，越界调用会把层推到轴外（或裁剪成别的范围）⇒ 本条失败。</p>
+     */
+    @Test
+    public void stepLayerShiftsTheRangeAndRefusesToLeaveTheAxis() throws Exception {
+        Path game = temporaryFolder.newFolder("layer-step-game").toPath();
+        writeBlueprint(game, "layer-step.qzbp", fullBlueprint("layer-step", 4, 4, 4));
+        BlueprintFileLoader loader = new BlueprintFileLoader(game);
+        LoadedBlueprint loaded = loader.load(loader.list().getEntries().get(0));
+        ClientPlacementSession session = new ClientPlacementSession(
+            loaded, 0, PlacementBounds.at(0, 64, 0, 4, 4, 4));
+
+        assertFalse("未设层时不动", session.stepLayer(1));
+
+        session.setLayer(PlacementScope.AXIS_Y, 1, 2);
+        assertTrue("设层后应能平移", session.stepLayer(1));
+        assertEquals(2, session.getLayerStart());
+        assertEquals(3, session.getLayerEnd());
+
+        assertFalse("顶到轴末端不得再往上推", session.stepLayer(1));
+        assertEquals("越界时范围必须原样保留", 2, session.getLayerStart());
+        assertEquals(3, session.getLayerEnd());
+
+        session.setLayer(PlacementScope.AXIS_Y, 0, 0);
+        assertFalse("顶到轴起点不得再往下推", session.stepLayer(-1));
+        assertEquals(0, session.getLayerStart());
+
+        assertFalse("步长为 0 不动", session.stepLayer(0));
+    }
 }

@@ -934,9 +934,16 @@ public final class ClientBlueprintPlacementController {
             org.lwjgl.input.Mouse.getDWheel() == 0 ? 0 : (org.lwjgl.input.Mouse.getDWheel() > 0 ? 1 : -1),
             minecraft.thePlayer.rotationYaw,
             minecraft.thePlayer.rotationPitch,
-            org.lwjgl.input.Keyboard.isKeyDown(minecraft.gameSettings.keyBindJump.getKeyCode())));
+            org.lwjgl.input.Keyboard.isKeyDown(minecraft.gameSettings.keyBindJump.getKeyCode()),
+            // 层高微调修饰键：Ctrl（左右任一）。世界内模式下玩家移动本就被抑制，Ctrl 不承担冲刺语义
+            org.lwjgl.input.Keyboard.isKeyDown(org.lwjgl.input.Keyboard.KEY_LCONTROL)
+                || org.lwjgl.input.Keyboard.isKeyDown(org.lwjgl.input.Keyboard.KEY_RCONTROL)));
         if (decision == null) {
             return;
+        }
+        if (decision.getLayerStep() != 0 && session != null) {
+            // 层读数由下一 tick 的 refreshWorldModeLine 反映（HUD 只读、不做二次推断）
+            session.stepLayer(decision.getLayerStep());
         }
         WorldModeInputMap.Move move = decision.getMove();
         if (move != null) {

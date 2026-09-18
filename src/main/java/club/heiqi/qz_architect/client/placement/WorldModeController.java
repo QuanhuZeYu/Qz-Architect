@@ -30,6 +30,7 @@ public final class WorldModeController {
         private final float yawDegrees;
         private final float pitchDegrees;
         private final boolean jump;
+        private final boolean layerModifier;
 
         /**
          * @param forward       W
@@ -49,7 +50,8 @@ public final class WorldModeController {
             int wheelDelta,
             float yawDegrees,
             float pitchDegrees,
-            boolean jump) {
+            boolean jump,
+            boolean layerModifier) {
             this.forward = forward;
             this.back = back;
             this.left = left;
@@ -58,6 +60,7 @@ public final class WorldModeController {
             this.yawDegrees = yawDegrees;
             this.pitchDegrees = pitchDegrees;
             this.jump = jump;
+            this.layerModifier = layerModifier;
         }
 
         /** @return W 是否按下 */
@@ -99,6 +102,15 @@ public final class WorldModeController {
         public boolean isJump() {
             return jump;
         }
+
+        /**
+         * @return 层高微调修饰键（Ctrl）是否按下。按住它滚轮<b>不再移动蓝图</b>，而是把已设的层区间
+         *     沿其轴整体平移一格——P2-1 非模态化原型的第二步（只读 HUD 层读数已存在，见
+         *     {@code refreshWorldModeLine}），不动宿主输入边界（Q3 已批准的形态见工作站已裁定建议件 §P2-1）。
+         */
+        public boolean isLayerModifier() {
+            return layerModifier;
+        }
     }
 
     /** 一次判定的结果：要不要位移、以及是否应抑制玩家移动。 */
@@ -106,10 +118,12 @@ public final class WorldModeController {
 
         private final WorldModeInputMap.Move move;
         private final boolean suppressMovement;
+        private final int layerStep;
 
-        private Decision(WorldModeInputMap.Move move, boolean suppressMovement) {
+        private Decision(WorldModeInputMap.Move move, boolean suppressMovement, int layerStep) {
             this.move = move;
             this.suppressMovement = suppressMovement;
+            this.layerStep = layerStep;
         }
 
         /** @return 蓝图位移；无位移时为 null */
@@ -120,6 +134,11 @@ public final class WorldModeController {
         /** @return 是否应把玩家本 tick 的移动意图清零 */
         public boolean isSuppressMovement() {
             return suppressMovement;
+        }
+
+        /** @return 层区间平移步数（0 = 本次不调层）；与 {@link #getMove()} 互斥 */
+        public int getLayerStep() {
+            return layerStep;
         }
     }
 
@@ -182,12 +201,20 @@ public final class WorldModeController {
         if (!active) {
             return null;
         }
+        // 修饰键 + 滚轮 = 层高微调（滚轮这一格借给层，不再借给蓝图位移：一次 tick 只做一件事）
+        if (snapshot.isLayerModifier()) {
+            if (snapshot.getWheelDelta() != 0) {
+                return new Decision(null, true, snapshot.getWheelDelta() > 0 ? 1 : -1);
+            }
+            // 只按修饰键不滚轮：不位移也不调层，但仍抑制玩家移动——与世界内模式的既有语义一致
+            return new Decision(null, true, 0);
+        }
         // 滚轮优先于 WASD：一次 tick 里通常只有一个来源有变化，而滚轮是"移动一次"的离散事件，
         // 若被同时按下的 WASD 吃掉，快速滚动会被吞掉
         WorldModeInputMap.Move wheel = WorldModeInputMap.wheel(
             snapshot.getWheelDelta(), snapshot.getYawDegrees(), snapshot.getPitchDegrees());
         if (wheel != null) {
-            return new Decision(wheel, true);
+            return new Decision(wheel, true, 0);
         }
         WorldModeInputMap.Move wasd = WorldModeInputMap.wasd(
             snapshot.isForward(),
@@ -196,6 +223,6 @@ public final class WorldModeController {
             snapshot.isRight(),
             snapshot.getYawDegrees(),
             snapshot.getPitchDegrees());
-        return new Decision(wasd, true);
+        return new Decision(wasd, true, 0);
     }
 }
