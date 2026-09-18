@@ -227,24 +227,65 @@ final class RemovalJob implements ProjectionJob {
     /**
      * 交付：把累计到的物品按身份合并成<b>每种一个堆</b>（允许超过单堆上限），掉在发起者位置。
      *
-     * <p>容器里剩余的材料一并返还：投影马上要从表里消失，留着就是销毁——而玩家在它身上花过材料。</p>
+     * <p><b>先对账再发</b>：容器只在建造成功收口时被扣。中止（取消 / 再编辑）与失败回滚路径上，
+     * 已经建成的那批方块的材料账<b>还挂在容器里</b>，而清扫又把它们的成本算了一遍——两份都发就是
+     * 同一批材料发两遍。{@link #reconcileRefund} 负责把这两份并成一份，容器剩下的余额也一并返还
+     *（投影马上要从表里消失，留着就是销毁）。</p>
      */
     private void deliver() {
-        for (MaterialRequirements.Entry entry : dropped.entries()) {
-            RequiredItemStack requirement = entry.getRequirement();
-            ItemStack stack = new ItemStack(requirement.getItem(), entry.getCount(), requirement.getDamage());
-            if (requirement.getTileEntityNbt() != null) {
-                stack.setTagInfo(RequiredItemStack.BLOCK_ENTITY_TAG, requirement.getTileEntityNbt());
-            }
-            spawnDrop(stack);
+        MaterialBuffer buffer = projection.getBuffer();
+        MaterialRequirements extra = reconcileRefund(dropped, buffer);
+        for (MaterialRequirements.Entry entry : extra.entries()) {
+            spawnDrop(stackOf(entry.getRequirement(), entry.getCount()));
         }
-        for (MaterialBuffer.Entry entry : projection.getBuffer().entries()) {
+        for (MaterialBuffer.Entry entry : buffer.entries()) {
             ItemStack stack = MaterialIdentities.toStack(entry.getKey(), entry.getAmount());
             if (stack != null) {
                 spawnDrop(stack);
             }
         }
         complete(Status.SUCCESS);
+    }
+
+    /**
+     * 算出「本次清扫掉的方块成本」里<b>容器覆盖不到、需要额外发放</b>的那一部分。
+     *
+     * <p><b>为什么必须对账</b>：容器只在建造成功收口时被扣减（{@code withdrawMaterials}）；
+     * 中止（取消 / 再编辑）与失败回滚路径都不扣，因此"已经建成的那批方块"的材料账<b>仍挂在容器里</b>，
+     * 而清扫又按格把它们的成本累加进 {@code dropped}。两份都发 = 同一批材料发两遍——独立审查实测：
+     * 建造中止后移除投影会凭空造出一份与已建方块等量的材料。</p>
+     *
+     * <p><b>口径</b>：容器存量与已清扫方块成本是<b>同一批材料的两种形态</b>（后者是前者的一部分花出去
+     * 的结果），因此两者取较大者返还：容器余额照发，另发 {@code max(0, 清扫成本 − 容器存量)} 的差额。
+     * 于是返还总量 = max(容器存量, 清扫成本) ≤ 玩家实付量。</p>
+     *
+     * <p><b>本方法不改动容器</b>：余额要原样发给玩家——第一次实现写成"先从容器冲抵"，用例立刻抓到
+     * 它会把余额销毁（持有 7 个、清扫 20 个时只发 13 个）。</p>
+     *
+     * @param swept  本次清扫掉的方块成本（按身份聚合）
+     * @param buffer 投影容器（只读）
+     * @return 容器覆盖不到、需要额外发放的部分
+     */
+    static MaterialRequirements reconcileRefund(MaterialRequirements swept, MaterialBuffer buffer) {
+        MaterialRequirements extra = new MaterialRequirements();
+        for (MaterialRequirements.Entry entry : swept.entries()) {
+            MaterialKey key = MaterialIdentities.keyOf(entry.getRequirement());
+            long held = buffer.amountOf(key);
+            for (long index = held; index < entry.getCount(); index++) {
+                extra.add(entry.getRequirement());
+            }
+        }
+        return extra;
+    }
+
+    /** 把一条需求还原成可掉落的堆（数量允许超过单堆上限，用户裁定）。 */
+    private static ItemStack stackOf(RequiredItemStack requirement, long count) {
+        ItemStack stack = new ItemStack(
+            requirement.getItem(), (int) Math.min(count, (long) Integer.MAX_VALUE), requirement.getDamage());
+        if (requirement.getTileEntityNbt() != null) {
+            stack.setTagInfo(RequiredItemStack.BLOCK_ENTITY_TAG, requirement.getTileEntityNbt());
+        }
+        return stack;
     }
 
     /**

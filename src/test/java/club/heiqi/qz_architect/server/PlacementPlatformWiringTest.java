@@ -752,6 +752,32 @@ public class PlacementPlatformWiringTest {
         assertTrue("被拒绝的移动不得留下在途作业", jobsOf(manager()).isEmpty());
     }
 
+    /**
+     * <b>装载时在途态一律退回待填充</b>：执行器不跨重启，磁盘上的 {@code BUILDING} /
+     * {@code REMOVING} / {@code MOVING} 只说明"上次没走正常停机"。原样装载会让投影停在一个
+     * 既没有执行器推进、又过不了填充闸门的状态上（独立审查探针实测：REMOVING 装载后仍 REMOVING、
+     * 在途作业 0、填充被拒）。
+     */
+    @Test
+    public void inFlightStatesAreResetToMarkedOnLoad() throws Exception {
+        File dir = temporaryDirectory();
+        useWorldDirectory(dir);
+        for (ProjectionState state : new ProjectionState[] {
+            ProjectionState.BUILDING, ProjectionState.REMOVING, ProjectionState.MOVING }) {
+            Projection projection = new Projection(
+                5L, "00000000-0000-0000-0000-0000000000aa", "Tester", 0, 0, 64, 0,
+                OrthogonalTransform.identity(), null, PlacementMode.STRICT, false, qzbp(), 0L);
+            projection.setState(state);
+            assertTrue("前置：磁盘上要有一份在途态投影", ProjectionStore.save(dir, projection));
+
+            invokeLoadProjections();
+
+            Projection loaded = projectionsOf(manager()).get(Long.valueOf(5L));
+            assertNotNull("投影必须被装载", loaded);
+            assertEquals("在途态必须退回待填充：" + state, ProjectionState.MARKED, loaded.getState());
+        }
+    }
+
     /** 终态回执端口的记录器。 */
     private static final class TerminalRecorder implements ServerProjectionRegistry.TerminalReceipt {
 

@@ -83,6 +83,33 @@ public class PlacementInventoryLogicTest {
     }
 
     /**
+     * <b>两条需求指着同一堆时，只能有一条拿到货</b>，容器也必须按实际扣到的量记账。
+     *
+     * <p>预检是<b>逐条</b>数可用量的：背包里只有 1 个带 NBT 的箱子时，"无 NBT 需求"（匹配任何同物品堆）
+     * 与"带 NBT 需求"（只匹配那一个堆）都会看到"可用 1 个"而各自通过。施加阶段先满足第一条，
+     * 第二条就拿不到——若仍按整份入账，容器会凭空多记一份材料（独立审查探针实测：实搬 1 件、记账 2 件）。</p>
+     */
+    @Test
+    public void sharedStackCannotSatisfyTwoRequirementsAtOnce() {
+        NBTTagCompound requiredNbt = new NBTTagCompound();
+        requiredNbt.setString("id", "Chest");
+        ItemStack[] stacks = new ItemStack[36];
+        stacks[0] = new ItemStack(TAGGED_ITEM, 1, 0);
+        stacks[0].setTagInfo(RequiredItemStack.BLOCK_ENTITY_TAG, requiredNbt.copy());
+        MaterialBuffer buffer = new MaterialBuffer();
+        MaterialRequirements required = new MaterialRequirements();
+        required.add(RequiredItemStack.of(TAGGED_ITEM, 0, null));
+        required.add(RequiredItemStack.of(TAGGED_ITEM, 0, requiredNbt));
+
+        Escrow outcome = SurvivalModeAdapter.escrow(
+            SurvivalModeAdapter.wrap(stacks), required, buffer);
+
+        assertFalse("同一堆不可能满足两条需求：必须如实短缺", outcome.getVerdict().isSufficient());
+        assertTrue("整份拒绝，容器不得留下任何记账", buffer.isEmpty());
+        assertEquals("背包必须原样（一件都不能少）", 1, stacks[0].stackSize);
+    }
+
+    /**
      * <b>撤销把两侧一起还原</b>：托管的最后一步（容器状态落盘）在调用方那一侧，它失败时材料
      * 必须能原样退回——只撤容器会让玩家凭空拿到材料，只还原背包会让容器里留着一份无人认领的账。
      */

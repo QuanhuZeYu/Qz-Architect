@@ -128,6 +128,18 @@ public final class SurvivalModeAdapter implements PlacementModeAdapter {
                         remaining -= take;
                     }
                 }
+                int taken = pending.count - remaining;
+                if (taken < pending.count) {
+                    // 预检是**逐条**数可用量的，而物理上同一堆只能被一条需求消费：
+                    // "无 NBT 需求 + 带 NBT 需求"并存时两条都能通过预检，施加阶段第二条却拿不到货。
+                    // 这里按实际扣到的量入账并整份失败——整份入账会让容器凭空多记材料
+                    //（独立审查探针实测：实搬 1 件、容器记 2 件）。
+                    rollback(inventory, buffer, decrements, deposits);
+                    return new Escrow(
+                        InventoryVerdict.shortage(
+                            describe(pending.requirement, pending.count - taken)),
+                        NOTHING_ESCROWED);
+                }
                 buffer.deposit(pending.key, pending.count);
                 deposits.add(new Deposit(pending.key, pending.count));
             }

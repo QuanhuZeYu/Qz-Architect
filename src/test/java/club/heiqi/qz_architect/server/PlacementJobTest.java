@@ -230,6 +230,44 @@ public class PlacementJobTest {
     }
 
     /**
+     * <b>收口扣减必须先全量预检：容器不足时一件都不扣</b>。
+     *
+     * <p>半扣的账既对不上整份需求，也说不清玩家还剩多少——而失败路径的语义是"材料留在容器里"。
+     * 变异实测：删掉预检后逐条扣减会先把第一条扣掉，本条会看到容器从 1 变成 0。</p>
+     *
+     * <p>做法：让托管替身只把每个身份的一件记进容器（模拟"容器与需求不一致"），于是收口预检必然失败。</p>
+     */
+    @Test
+    public void commitWithdrawalNeverHalfChargesTheContainer() throws Exception {
+        File dir = Files.createTempDirectory("placement-job-test").toFile();
+        ShellServer server = server("tester");
+        ShellWorld world = world(0, dir);
+        ShellPlayer player = player(server, world, "tester", 0);
+        ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
+        RecordingModeAdapter adapter = new RecordingModeAdapter();
+        RequiredItemStack held = RequiredItemStack.of(
+            new Item().setUnlocalizedName("test:escrow"), 0, null);
+        RequiredItemStack missing = RequiredItemStack.of(
+            new Item().setUnlocalizedName("test:second-material"), 0, null);
+        MaterialKey heldKey = MaterialIdentities.keyOf(held);
+        // 容器里只备齐了第一条需求，第二条故意缺货
+        adapter.skippedKey = MaterialIdentities.keyOf(missing);
+        Projection projection = forcedProjection();
+
+        BuildJob job = job(player, world, projection, new FakeCursor(2, 2, 2),
+            state -> new ResolvedState(SHELL_BLOCK, 0), adapter);
+        MaterialRequirements required = (MaterialRequirements) readField(job, "requiredItems");
+        required.add(held);
+        required.add(missing);
+        drive(job, 64);
+
+        assertEquals("容器不足必须以失败收口", Status.PLACEMENT_FAILED, recorder.status);
+        assertEquals("预检失败时连已经备齐的那条也不能被扣（半扣的账对不上任何东西）",
+            1L, projection.getBuffer().amountOf(heldKey));
+        job.closeLedger();
+    }
+
+    /**
      * <b>托管成功但容器落盘失败时，材料必须原样退回</b>。
      *
      * <p>材料在这两步之间已经离开玩家背包。落盘失败若不撤销，崩服或断电后重启按磁盘重建会得到
@@ -1039,6 +1077,10 @@ public class PlacementJobTest {
 
         private int escrowCalls;
         private MaterialRequirements escrowed;
+        /** 每个身份最多记进容器的量（用于构造"收口时容器不足"的场景）。 */
+        private long bufferCap = Long.MAX_VALUE;
+        /** 故意不记进容器的身份（用于构造"多条需求里有一条缺货"的场景）。 */
+        private MaterialKey skippedKey;
 
         @Override
         public boolean canEditAt(EntityPlayerMP player, WorldServer world, int x, int y, int z) {
@@ -1056,9 +1098,15 @@ public class PlacementJobTest {
             final List<Long> amounts = new ArrayList<Long>();
             for (MaterialRequirements.Entry entry : required.entries()) {
                 MaterialKey key = MaterialIdentities.keyOf(entry.getRequirement());
-                buffer.deposit(key, entry.getCount());
-                keys.add(key);
-                amounts.add(Long.valueOf(entry.getCount()));
+                if (skippedKey != null && skippedKey.equals(key)) {
+                    continue;
+                }
+                long amount = Math.min(entry.getCount(), bufferCap);
+                if (amount > 0L) {
+                    buffer.deposit(key, amount);
+                    keys.add(key);
+                    amounts.add(Long.valueOf(amount));
+                }
             }
             return new Escrow(InventoryVerdict.sufficient(), new Runnable() {
 

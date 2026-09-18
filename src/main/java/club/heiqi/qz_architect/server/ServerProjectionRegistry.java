@@ -199,11 +199,13 @@ public final class ServerProjectionRegistry {
     /**
      * 从世界目录装载投影表（损坏文件按既有"隔离旧文件"口径处理，见 {@link ProjectionStore}）。
      *
-     * <p><b>装载时必须把 {@code BUILDING} 退回 {@code MARKED}</b>：建造执行器<b>不跨重启</b>——它绑着
-     * 世界、回滚账本与发起玩家，进程一停就没了。磁盘上的 {@code BUILDING} 因此只说明"上次没走正常停机"；
-     * 若原样装载，那份投影既没有执行器推进、又过不了 {@link #fill} 的状态闸门，玩家只能取消它
-     * （而取消按不变量 P4 保留已放置的方块、不退材料）。退回待填充后可以重新填充：建造会按蓝图重放，
-     * 已经摆对的格子由 {@code matchesDesired} 跳过。</p>
+     * <p><b>装载时必须把在途态退回 {@code MARKED}</b>：执行器<b>不跨重启</b>——它绑着世界、回滚账本与
+     * 发起玩家，进程一停就没了。磁盘上的 {@code BUILDING} / {@code REMOVING} / {@code MOVING} 因此只说明
+     * "上次没走正常停机"；若原样装载，那份投影既没有执行器推进、又过不了 {@link #fill} 的状态闸门，
+     * 玩家只能取消它（而取消按不变量 P4 保留已放置的方块、不退材料）。退回待填充后可以重新操作。</p>
+     *
+     * <p>三种在途态用同一判据收口（{@link #isInFlight}）：它们表达的都是"有执行器正在动它"，
+     * 而执行器一个都不跨重启。</p>
      *
      * <p>进度读数（done/total）同时归零：它是<b>运行态</b>读数，重启后没有可续的执行位置。
      * 留着一个上一轮的数字比清零更容易误导——面板会显示"建造中 128/4096"，而其实什么都没在跑。</p>
@@ -213,11 +215,11 @@ public final class ServerProjectionRegistry {
         long highest = 0L;
         int interrupted = 0;
         for (Projection projection : ProjectionStore.loadAll(worldDirectory)) {
-            if (projection.getState() == ProjectionState.BUILDING) {
+            if (isInFlight(projection.getState())) {
                 projection.setState(ProjectionState.MARKED);
                 projection.setProgress(0L, 0L);
                 interrupted++;
-                persist(projection, "resetting an interrupted build on load");
+                persist(projection, "resetting an interrupted job on load");
             }
             projections.put(Long.valueOf(projection.getId()), projection);
             highest = Math.max(highest, projection.getId());
@@ -230,6 +232,13 @@ public final class ServerProjectionRegistry {
         if (!projections.isEmpty()) {
             QzArchitect.LOG.info("Loaded " + projections.size() + " blueprint projection(s) from the world save");
         }
+    }
+
+    /** @return 该状态是否表示"有执行器正在动这份投影"（这类状态都不跨重启） */
+    private static boolean isInFlight(ProjectionState state) {
+        return state == ProjectionState.BUILDING
+            || state == ProjectionState.REMOVING
+            || state == ProjectionState.MOVING;
     }
 
     /**
@@ -868,7 +877,12 @@ public final class ServerProjectionRegistry {
             projection.setState(ProjectionState.MARKED);
         }
         projection.setProgress(0L, 0L);
-        persist(projection, "settling a move as " + status);
+        if (!persist(projection, "settling a move as " + status)) {
+            QzArchitect.LOG.error("Projection " + projectionId + " settled a move as " + status
+                + " but the world save still holds the in-flight state; a restart resolves it the same"
+                + " way (in-flight states are reset to awaiting fill), but the divergence is worth"
+                + " investigating");
+        }
         broadcastView();
         notifySettled(player, Operation.MOVE, projectionId, status, detail);
     }
@@ -910,7 +924,13 @@ public final class ServerProjectionRegistry {
         }
         projection.setState(ProjectionState.MARKED);
         projection.setProgress(0L, 0L);
-        persist(projection, "a removal that did not complete");
+        if (!persist(projection, "a removal that did not complete")) {
+            // 磁盘上仍停在 REMOVING（+ 未扣的容器）：重启装载会把它退回待填充，因此后果有限，
+            // 但分叉要留痕——与建造终态同一条口径。
+            QzArchitect.LOG.error("Removal of projection " + projectionId
+                + " did not complete and the fallback state could not be written; the world save"
+                + " still holds the in-flight state");
+        }
         broadcastView();
         notifySettled(player, Operation.REMOVE, projectionId, reported, detail);
     }
@@ -1594,7 +1614,7 @@ public final class ServerProjectionRegistry {
         private long changedBlocks;
         private boolean writesStarted;
         private boolean rollbackFailed;
-        /** 投影被取消：终态已在 {@link #abortForProjectionCancel()} 落定，推进不再继续。 */
+        /** 投影被取消：终态已在 {@link #abortWithoutRollback()} 落定，推进不再继续。 */
         private boolean aborted;
         /**
          * 本执行器这一 tick 的时间预算（纳秒）。默认 {@link #STAGE_BUDGET_NANOS}，多投影并存时由注册表
