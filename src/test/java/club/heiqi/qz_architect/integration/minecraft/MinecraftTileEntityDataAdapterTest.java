@@ -14,6 +14,7 @@ import java.io.IOException;
 import java.lang.reflect.Field;
 import java.util.Collections;
 
+import org.junit.After;
 import org.junit.AfterClass;
 import org.junit.BeforeClass;
 import org.junit.Test;
@@ -104,6 +105,22 @@ public class MinecraftTileEntityDataAdapterTest {
         entryCaptured = true;
         setRuntimeLongField("maxTileEntityPayloadBytes", DEFAULT_WIRE_LIMIT);
         setRuntimeLongField("maxDecompressedTileEntityPayloadBytes", DEFAULT_DECODE_LIMIT);
+    }
+
+    /**
+     * 每个方法之后核对：运行态两个键必须仍在本类钉住的出厂默认上。
+     *
+     * <p>为什么要有它：{@code ee} / {@code rr} 会临时改运行态并在 {@code finally} 里还原，但"还原了没有"
+     * 此前<b>没有防线</b>——独立审查的变异实测：把 {@code rr} 的 finally 整段删掉，全量用例仍然全绿
+     * （污染只在本类内可见，最终由 {@code @AfterClass} 兜回）。逐方法核对能在<b>出事的那个用例</b>上失败，
+     * 而不是等整类跑完才发现状态早就脏了。</p>
+     */
+    @After
+    public void runtimePayloadLimitsStayPinnedBetweenMethods() throws Exception {
+        assertEquals("上一个用例把运行态 wire 键改脏了（必须在 finally 里还原）",
+            DEFAULT_WIRE_LIMIT, runtimeWireLimit());
+        assertEquals("上一个用例把运行态解码键改脏了（必须在 finally 里还原）",
+            DEFAULT_DECODE_LIMIT, runtimeLongField("maxDecompressedTileEntityPayloadBytes"));
     }
 
     /** 出门把两个键原样还回（不动别的键，也不假设进门时它们就是出厂默认）。 */
@@ -358,8 +375,10 @@ public class MinecraftTileEntityDataAdapterTest {
      * 读入时输入还很小（实测：触发字段本身只有 52 字节，一整套"读入期拒收"的断言会落到写出分支上）。
      * 因此这里用一份自带大填充的输入（填充量 = 运行态解码上限 + 4096），不靠插件造字节。</p>
      *
-     * <p><b>本条只钉"层"与"消息不许提 wire 键"</b>：断言除了要求点出解码判据，还<b>反面</b>要求消息里不出现
-     * {@code maxTileEntityPayloadBytes}、不出现 "min of"（读入侧根本没读 wire 键）。把读入<b>阈值</b>改成
+     * <p><b>本条钉"层"与<b>消息原文</b></b>：断言要求消息里出现完整的那一段
+     * {@code exceeds the decode limit of <上限> (maxDecompressedTileEntityPayloadBytes)}——只查"提到某个键"
+     * 太松（审查的变异实测：把消息改成 {@code (maxDecompressedTileEntityPayloadBytes; the smaller of the two
+     * payload keys)} 这类隐蔽改写时，"含某键名 + 不含 min of"的断言<b>全量存活</b>）。把读入<b>阈值</b>改成
      * 两键较小者而消息不动，本条仍不会失败——那条口径差由 {@code ss} 的正向断言负责。</p>
      */
     @Test
@@ -367,9 +386,7 @@ public class MinecraftTileEntityDataAdapterTest {
         int decodeLimit = ServerPlacementConfig.getMaxDecompressedTileEntityPayloadBytes();
         // 造一份自带超限字节的输入：填充量按解码上限给足（不要"精确到字节"——NBT 字节数组的长度前缀
         // 宽度会随填充量跨过 65535/16777215 这两档而变化，按目标长度倒推填充量是不稳的）
-        NBTTagCompound oversized = sample("Skull");
-        oversized.setByte("SkullType", (byte) 1);
-        oversized.setByte("Rot", (byte) 0);
+        NBTTagCompound oversized = plainSkull();
         oversized.setByteArray("Pad", new byte[decodeLimit + 4096]);
         assertTrue("前置：输入必须真的超限",
             payload(oversized).length > decodeLimit);
@@ -377,14 +394,13 @@ public class MinecraftTileEntityDataAdapterTest {
         MalformedBlueprintException failure = assertThrows("解码上限之外的输入必须在读入期就被拒",
             MalformedBlueprintException.class,
             () -> MinecraftTileEntityDataAdapter.transformSkull(new TileEntityData(payload(oversized)), 0, 1));
-        assertTrue("读入侧的消息只点名解码上限：" + failure.getMessage(),
-            failure.getMessage().contains("exceeds the decode limit of")
-                && failure.getMessage().contains("maxDecompressedTileEntityPayloadBytes"));
-        // 反面断言：读入侧根本没读 wire 键，消息不得<b>声称</b>它是绑定项。
-        // 只查"声称"的组合，不查单纯提及——把 wire 键当交叉引用提一句属良性（独立审查提醒过宽断言会误伤）
-        assertFalse("读入侧不得声称wire键是绑定项：" + failure.getMessage(),
-            failure.getMessage().contains("min of maxTileEntityPayloadBytes")
-                || failure.getMessage().contains("bound by maxTileEntityPayloadBytes"));
+        // 断言消息的完整判据段：读入侧只说解码上限、只点它的键名。这样"换一种说法把 wire 键扯进来"的
+        // 隐蔽改写同样会被抓住（只查子串的写法抓不住，独立审查实测过）
+        assertTrue("读入侧消息必须完整写成「解码上限 + 该键名」：" + failure.getMessage(),
+            failure.getMessage().contains(
+                "exceeds the decode limit of " + decodeLimit + " (maxDecompressedTileEntityPayloadBytes)"));
+        assertFalse("读入侧不得把 wire 键说成绑定项：" + failure.getMessage(),
+            failure.getMessage().contains("maxTileEntityPayloadBytes"));
     }
 
     /**
@@ -452,7 +468,9 @@ public class MinecraftTileEntityDataAdapterTest {
      *
      * <p><b>放行断言必须配反向对照</b>：单靠"大载荷 validate 通过"，在 {@code validate} 被改成空实现时
      * 也是绿的（审查实测 M-VALIDATE-NOOP 单类 21/21 全绿）。因此同一份载荷再补一条<b>带尾随字节</b>的
-     * 负例——尾随字节判定在位 ⇒ 说明这条路径确实在校验，而不是空跑。</p>
+     * 负例，并断言报的就是<b>尾随字节</b>——不是"随便抛个 IOException 就算数"：<b>反向对照的载荷必须留
+     * 足余量</b>，否则 +1 字节会先被解码上限拦下、尾随判定根本没执行（审查实测：载荷恰好顶到解码上限时，
+     * 报的是 "exceeds the decode limit"，尾随判据不承重）。这里用固定的 1 MiB 填充并显式断言余量。</p>
      */
     @Test
     public void ssReadPathAdmitsPayloadsBetweenTheWireAndDecodeLimits() throws IOException {
@@ -468,10 +486,16 @@ public class MinecraftTileEntityDataAdapterTest {
 
         ADAPTER.validate(new TileEntityData(between));
 
-        byte[] withTrailing = new byte[between.length + 1];
-        System.arraycopy(between, 0, withTrailing, 0, between.length);
-        assertThrows("反向对照：同一份载荷加一个尾随字节必须被拒——否则上面的放行断言可能是空跑",
+        // 反向对照：填充固定 1 MiB 且必须离解码上限足够远（本例默认 4 MiB），这样 +1 字节只会撞上尾随判定
+        byte[] control = payload(paddedSkull(1024 * 1024));
+        assertTrue("前置：对照载荷必须离解码上限留有余量，实际 " + control.length + " / 上限 " + decodeLimit,
+            control.length + 2 < decodeLimit);
+        byte[] withTrailing = new byte[control.length + 1];
+        System.arraycopy(control, 0, withTrailing, 0, control.length);
+        IOException failure = assertThrows("反向对照：加一个尾随字节必须被拒——否则上面的放行断言可能是空跑",
             IOException.class, () -> ADAPTER.validate(new TileEntityData(withTrailing)));
+        assertTrue("而且必须报的是尾随字节（不是被解码上限拦下）：" + failure.getMessage(),
+            failure.getMessage().contains("trailing bytes"));
     }
 
     /** 头颅 NBT + 大填充（不带任何触发字段，插件不会动它）。 */
@@ -513,6 +537,11 @@ public class MinecraftTileEntityDataAdapterTest {
         } finally {
             setRuntimeWireLimit(originalWire);
             setRuntimeLongField("maxDecompressedTileEntityPayloadBytes", originalDecode);
+            // 还原本身也要承重：审查的变异实测——把 finally 整段删掉，全量用例仍然全绿（污染只在本类内可见，
+            // 最终由 @AfterClass 兜回），也就是说"还原"当时没有任何防线
+            assertEquals("本用例改过运行态 wire，finally 必须还原", originalWire, runtimeWireLimit());
+            assertEquals("本用例改过运行态 decode，finally 必须还原", originalDecode,
+                runtimeLongField("maxDecompressedTileEntityPayloadBytes"));
         }
     }
 
@@ -615,7 +644,7 @@ public class MinecraftTileEntityDataAdapterTest {
 
     static {
         // 注意：下面两个注册是**整个测试 JVM** 的（进程级单例）——探针实体映射与头颅插件都常驻。
-        // 插件只在载荷带 QzMigrate / QzInflate 触发字段时动手，故不会影响其它测试类；
+        // 插件只在载荷带 QzMigrate / QzInflateOverWire 触发字段时动手，故不会影响其它测试类；
         // 将来若有用例真的用这两个触发字段，需要先在这里协调。
         // writeToNBT 要求实体类已映射（未映射时原版直接抛 RuntimeException）
         TileEntity.addMapping(ProbeTileEntity.class, PROBE_ENTITY_ID);
@@ -628,8 +657,38 @@ public class MinecraftTileEntityDataAdapterTest {
         return skullNbt(true, false);
     }
 
-    private static NBTTagCompound inflatedSkull() {
-        return skullNbt(false, true);
+    /** 无触发字段的头颅载荷（插件不动它）。 */
+    private static NBTTagCompound plainSkull() {
+        return skullNbt(false, false);
+    }
+
+    /**
+     * <b>两键相等</b>时文案必须同时点名两侧，且"固定实例"这一侧不能被写成运行态解码键。
+     *
+     * <p>为什么需要它：相等分支曾只报运行态两键（把<b>构造器</b>给的 1048576 说成运行态解码键，而该键实际是
+     * 4 MiB、对本实例无效）。独立审查的变异实测：把相等分支改成只报 wire 键，全量 298 用例<b>存活</b>。
+     * 本用例把运行态 wire 临时压到与固定实例解码上限相等（4096），从而把那条分支钉住。</p>
+     */
+    @Test
+    public void ttEqualLimitsNameBothSidesIncludingTheFixedInstanceSource() throws Exception {
+        long originalWire = runtimeWireLimit();
+        try {
+            setRuntimeWireLimit(4096L);
+            NBTTagCompound payload = sample("test:te_equal_limits");
+            payload.setByteArray("Pad", new byte[8192]);
+            MalformedBlueprintException failure = assertThrows(
+                "两键相等时同样要拒收",
+                MalformedBlueprintException.class, () -> FIXED.encodeForStorage(payload));
+            assertTrue("必须同时点名运行态 wire 键：" + failure.getMessage(),
+                failure.getMessage().contains("bound by maxTileEntityPayloadBytes (4096)"));
+            assertTrue("固定实例那一侧必须点名构造器，不得写成运行态解码键：" + failure.getMessage(),
+                failure.getMessage().contains("the adapter's fixed decode limit (4096 bytes per instance)")
+                    && !failure.getMessage().contains(
+                        "maxDecompressedTileEntityPayloadBytes (4096)"));
+        } finally {
+            setRuntimeWireLimit(originalWire);
+            assertEquals("本用例改过运行态，finally 必须还原", originalWire, runtimeWireLimit());
+        }
     }
 
     /**
@@ -637,23 +696,16 @@ public class MinecraftTileEntityDataAdapterTest {
      * 但解码判据只看<b>入参</b> payload（几十字节），所以这份产出只可能被写出预算那一行拦下。
      */
     private static NBTTagCompound overWireSkull() {
-        return skullNbt(false, false, true);
+        return skullNbt(false, true);
     }
 
-    private static NBTTagCompound skullNbt(boolean migrate, boolean inflate) {
-        return skullNbt(migrate, inflate, false);
-    }
-
-    private static NBTTagCompound skullNbt(boolean migrate, boolean inflate, boolean inflateOverWire) {
+    private static NBTTagCompound skullNbt(boolean migrate, boolean inflateOverWire) {
         NBTTagCompound nbt = new NBTTagCompound();
         nbt.setString("id", "Skull");
         nbt.setByte("SkullType", (byte) 1);
         nbt.setByte("Rot", (byte) 0);
         if (migrate) {
             nbt.setInteger("QzMigrate", 1);
-        }
-        if (inflate) {
-            nbt.setInteger("QzInflate", 1);
         }
         if (inflateOverWire) {
             nbt.setInteger("QzInflateOverWire", 1);
@@ -907,10 +959,6 @@ public class MinecraftTileEntityDataAdapterTest {
         public NBTTagCompound onApply(NBTTagCompound nbt) {
             if (nbt.hasKey("QzMigrate")) {
                 nbt.setInteger("Marker", 1);
-            }
-            if (nbt.hasKey("QzInflate")) {
-                // 6 MiB：同时超解码上限（4 MiB）与运行态 wire 上限（默认 1 MiB）⇒ 读入期就被拒
-                nbt.setByteArray("InflatedByPlugin", new byte[6 * 1024 * 1024]);
             }
             if (nbt.hasKey("QzInflateOverWire")) {
                 // 8 MiB：超运行态 wire / 存储上限（默认 1 MiB），也超解码上限（4 MiB）——但解码判据

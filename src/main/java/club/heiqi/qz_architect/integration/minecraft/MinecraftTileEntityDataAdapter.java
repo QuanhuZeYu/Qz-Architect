@@ -46,7 +46,8 @@ import net.minecraft.world.World;
  * 留在本类</b>——它们是对不可信输入的裁决，外包出去等于把数据安全防线交给插件（见
  * {@link TileEntityCodec} 的类注释）。无人接管时逐位等于原版行为（回归用例固定）。</p>
  *
- * <p><b>两个方向都判限额，且写出侧取两个键的较小者</b>：读入侧在把字节交给插件之前判
+ * <p><b>两个方向都判限额，且写出侧取「本端存储上限」与「本次解码上限」的较小者</b>：读入侧在把字节交给
+ * 插件之前判
  * （{@link #decodeWithin}），采集与变换侧在把 payload 落成蓝图之前判（{@link #encodeForStorage}、
  * {@link #transformSkull}）——少了写出侧那一半，插件能造出<b>本端读不回</b>的档案（独立审查实测过：
  * 插件产出 6 MB payload 被原样接受）。而写出侧若只按解压上限判，(1 MiB, 4 MiB] 区间仍会「采得下、
@@ -134,9 +135,11 @@ public final class MinecraftTileEntityDataAdapter {
     TileEntityData encodeForStorage(NBTTagCompound nbt) throws IOException {
         byte[] payload = encode(nbt);
         EffectiveLimits limits = effectiveLimits();
-        String binding = bindingLimit(limits);
-        int budget = storageByteBudget(limits);
-        requireWithinStorageBudget(payload, limits.depth, budget, binding);
+        // 运行态 wire 上限只读一次：预算与"被谁绑住"必须来自同一次读取，否则并发改值时会报出自相矛盾的文案
+        //（独立审查的竞态探针实测：27,025 次尝试里 5,643 次出现"limit of 1048576 (bound by … (2097152))"）
+        int wireLimit = ServerPlacementConfig.getMaxTileEntityPayloadBytes();
+        requireWithinStorageBudget(payload, limits.depth, storageByteBudget(wireLimit, limits),
+            bindingLimit(wireLimit, limits));
         return new TileEntityData(payload);
     }
 
@@ -149,27 +152,34 @@ public final class MinecraftTileEntityDataAdapter {
      * 只按后者判会让 (1 MiB, 4 MiB] 区间的 payload「<b>采得下、读不回</b>」——独立审查用探针实测
      * 1,052,710 字节正是这种情形（采集与 {@code validate} 都放行，落盘后读回被拒）。</p>
      *
-     * <p><b>两个取值的来源刻意不同</b>：{@code limits[1]} 由调用方给（固定限额实例给构造期值），
-     * wire 上限<b>只能</b>读运行态——它是本端读回侧的硬约束，实例给不了更高保证。</p>
+     * <p><b>两个取值的来源刻意不同</b>：{@code limits.bytes} 由 {@link #effectiveLimits()} 给（固定限额
+     * 实例给构造期值、无参实例给运行态解码键），wire 上限<b>只能</b>读运行态——它是本端读回侧的硬约束，
+     * 实例给不了更高保证。</p>
+     *
+     * <p><b>wire 上限由调用方读一次后传进来</b>：{@link #storageByteBudget} 与
+     * {@link #bindingLimit} 必须基于<b>同一次</b>读取，否则并发改值（指令改运行态即生效）时会报出
+     * "预算 1048576 / 绑定项 2097152" 这类自相矛盾的文案——独立审查的竞态探针实测过。</p>
      *
      * <p><b>为什么要把"被谁绑住"也报出来</b>：预算可能是运行态 wire 键、运行态解码键，也可能是固定实例
      * 构造器给的值——三者中只有前两者是运维能调的键。曾经两次写错这条文案：先是恒写"两键的 min"（对固定
      * 实例是假话），改成按 {@code limits[0] > 0} 反推来源后又把<b>无参实例 / 静态变换路径</b>误判成固定实例
      * （运行态深度恒为正，那个判据分不开两者；独立审查实测：运行态 wire=8 MiB / decode=1 MiB 时，无参实例
      * 的报错指向"本实例的固定解码上限"这个不存在的旋钮）。因此来源现在由 {@link EffectiveLimits} 显式带出，
-     * 见 {@link #bindingLimit(EffectiveLimits)}。</p>
+     * 见 {@link #bindingLimit(int, EffectiveLimits)}。</p>
      *
      * @param limits 本次调用生效的限额（含来源，见 {@link EffectiveLimits}）
      * @return 本次写出允许的最大字节数
      */
-    static int storageByteBudget(EffectiveLimits limits) {
-        return Math.min(ServerPlacementConfig.getMaxTileEntityPayloadBytes(), limits.bytes);
+    static int storageByteBudget(int wireLimit, EffectiveLimits limits) {
+        return Math.min(wireLimit, limits.bytes);
     }
 
     /**
      * 写出预算<b>被谁绑住</b>的来源描述，直接进报错文案。
      *
-     * <p>三个来源如实区分（此处是唯一判定点，文案不可能与判据脱节）：</p>
+     * <p>三个来源如实区分。<b>判据与文案共用同一次读取</b>：{@code wireLimit} 由调用方读一次后传进来，
+     * 因此不存在"预算取一次、绑定项再取一次"造成的自相矛盾文案（独立审查的竞态探针实测过：两次独立读取时
+     * 27,025 次尝试里 5,643 次报出"预算 1048576 / 绑定项 2097152"）。</p>
      * <ul>
      *   <li>运行态 wire 键更小 ⇒ {@code maxTileEntityPayloadBytes}；</li>
      *   <li>运行态解码键更小（<b>无参实例与静态变换路径都会落到这里</b>）⇒
@@ -179,16 +189,17 @@ public final class MinecraftTileEntityDataAdapter {
      *
      * <p>两键相等时点名两侧（照任一侧调大都不会立刻改变预算，必须说清这一点）。</p>
      */
-    static String bindingLimit(EffectiveLimits limits) {
-        int wireLimit = ServerPlacementConfig.getMaxTileEntityPayloadBytes();
+    static String bindingLimit(int wireLimit, EffectiveLimits limits) {
+        // 预算由哪个下限产生（两值相等时两者都成立，故并列报出）
+        String byteSource = limits.fixedInstance
+            ? "the adapter's fixed decode limit (" + limits.bytes + " bytes per instance)"
+            : "maxDecompressedTileEntityPayloadBytes (" + limits.bytes + ")";
         if (limits.bytes < wireLimit) {
-            return limits.fixedInstance
-                ? "the adapter's fixed decode limit (" + limits.bytes + " bytes per instance)"
-                : "maxDecompressedTileEntityPayloadBytes (" + limits.bytes + ")";
+            return byteSource;
         }
         if (limits.bytes == wireLimit) {
-            return "maxTileEntityPayloadBytes and maxDecompressedTileEntityPayloadBytes (both " + wireLimit
-                + "; raising either one alone does not raise the budget)";
+            return "maxTileEntityPayloadBytes (" + wireLimit + ") and " + byteSource
+                + " — both are " + wireLimit + "; raising either one alone does not raise the budget";
         }
         return "maxTileEntityPayloadBytes (" + wireLimit + ")";
     }
@@ -301,10 +312,11 @@ public final class MinecraftTileEntityDataAdapter {
         // 见方法注释）或字段长度变化都能造出本端读不回的结果（独立审查实测：注入 5 MB 后直接落成
         // payload，超限却无人拦）。
         byte[] payload = encode(nbt);
-        // 本方法是静态入口，取到的一定是运行态值：来源显式为"非固定实例"
+        // 本方法是静态入口，取到的一定是运行态值：来源显式为"非固定实例"；wire 上限同样只读一次
         EffectiveLimits effective = new EffectiveLimits(limits[0], limits[1], false);
-        requireWithinStorageBudget(payload, effective.depth, storageByteBudget(effective),
-            bindingLimit(effective));
+        int wireLimit = ServerPlacementConfig.getMaxTileEntityPayloadBytes();
+        requireWithinStorageBudget(payload, effective.depth, storageByteBudget(wireLimit, effective),
+            bindingLimit(wireLimit, effective));
         return new TileEntityData(payload);
     }
 
@@ -323,7 +335,7 @@ public final class MinecraftTileEntityDataAdapter {
      * 即生效，同一作业的前后两次调用取到不同限额是<b>预期行为</b>（设计稿 §4.3）。需要"一次调用内
      * 一致"的调用方自己取一次并向下传（见 {@link #validate(TileEntityData, int, int)}）。</p>
      *
-     * @return 长度为 2 的数组：{@code [maxNbtDepth, maxDecompressedBytes]}
+     * @return 本次调用生效的限额及来源
      */
     private EffectiveLimits effectiveLimits() {
         if (fixedMaxNbtDepth > 0 && fixedMaxDecompressedBytes > 0) {
