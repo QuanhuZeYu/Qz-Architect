@@ -228,9 +228,81 @@ public class PlacementJobTest {
 
         assertEquals(true, isDone(job));
         assertTrue("写入后失败必须经过回滚链，实测相位序列 " + phases, phases.contains("ROLLBACK"));
+        assertEquals("写后复查必须当场发现世界没变（不是拖到收口相位）", "APPLY",
+            String.valueOf(readField(job, "failureStage")));
         assertEquals("世界里没被改过，所以回滚完整、终态沿用原始失败码", "PLACEMENT_FAILED",
             String.valueOf(readField(job, "failureStatus")));
         assertEquals("失败收口", BlueprintJobStage.FAILED, lifecycleStage(job));
+        job.closeLedger();
+    }
+
+    /**
+     * <b>世界「照记方块、忽略元数据」时，收口相位必须抓到不一致并回滚，回滚必须真的还原。</b>
+     *
+     * <p>为什么单列：审查实测「回滚不还原方块」（把 {@code restoreBlock} 的返回值直接当成功）在全仓用例下
+     * 存活——因为此前的回滚用例里世界根本没被改过，还原与否看不出来。本用例让 apply 真的写下去（写后复查
+     * 只看方块，所以通过），再由终局化相位发现元数据对不上 ⇒ 失败 ⇒ 回滚把已写入的格还原成空。</p>
+     */
+    @Test
+    public void metadataMismatchIsCaughtAtFinalizeAndRolledBack() throws Exception {
+        File dir = Files.createTempDirectory("placement-job-test").toFile();
+        ShellServer server = server("tester");
+        ShellWorld world = world(0, dir);
+        world.ignoreMetadata = true;
+        ShellPlayer player = player(server, world, "tester", 0);
+        ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
+        installDummyChannel();
+
+        PlacementJob job = job(player, world, forcedRequest(), new FakeCursor(2, 2, 2),
+            state -> new ResolvedState(SHELL_BLOCK, 1));
+
+        List<String> phases = new ArrayList<String>();
+        for (int tick = 0; tick < 64 && !isDone(job); tick++) {
+            job.step();
+            String phase = String.valueOf(readField(job, "stage"));
+            if (phases.isEmpty() || !phases.get(phases.size() - 1).equals(phase)) {
+                phases.add(phase);
+            }
+        }
+
+        assertEquals(true, isDone(job));
+        assertEquals("元数据对不上必须在终局化相位被发现", "FINALIZE",
+            String.valueOf(readField(job, "failureStage")));
+        assertTrue("失败后必须走回滚链，实测相位序列 " + phases, phases.contains("ROLLBACK"));
+        assertTrue("回滚必须把写下去的格真的还原掉，实测残留 " + world.blocks.size() + " 格",
+            world.blocks.isEmpty());
+        job.closeLedger();
+    }
+
+    /**
+     * <b>预检通过后世界变成非空气：写入相位必须重新判定并以 CONFLICT 收口。</b>
+     *
+     * <p>为什么单列：审查实测「删掉 apply 的冲突判定」在全仓用例下存活——两个既有用例都跑在 force 模式
+     * （该判据被短路）。本用例用非 force ＋ 首格有内容，并在预检之后才把世界置为非空气，才真正走到 apply
+     * 的那条判据。</p>
+     */
+    @Test
+    public void conflictAppearingAfterPreflightIsCaughtAtApply() throws Exception {
+        File dir = Files.createTempDirectory("placement-job-test").toFile();
+        ShellServer server = server("tester");
+        ShellWorld world = world(0, dir);
+        ShellPlayer player = player(server, world, "tester", 0);
+        ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
+        installDummyChannel();
+
+        Request request = new Request(13L, 0, 0, 64, 0, false, PlacementMode.STRICT,
+            OrthogonalTransform.identity(), null, allAirBlueprintQuietly(16));
+        PlacementJob job = job(player, world, request, new FakeCursor(2, 2, 2, true),
+            state -> new ResolvedState(SHELL_BLOCK, 0));
+
+        job.step();
+        assertEquals("预检必须先在空气世界里通过", "SNAPSHOT", String.valueOf(readField(job, "stage")));
+        world.air = false;
+
+        drive(job, 8);
+        assertEquals(true, isDone(job));
+        assertEquals("写入相位必须重新判定冲突", "CONFLICT", String.valueOf(readField(job, "failureStatus")));
+        assertEquals("冲突定位在写入相位", "APPLY", String.valueOf(readField(job, "failureStage")));
         job.closeLedger();
     }
 
@@ -277,11 +349,17 @@ public class PlacementJobTest {
         private final long sizeX;
         private final long sizeY;
         private final long sizeZ;
+        private final boolean firstSlotHasContent;
 
         private FakeCursor(long sizeX, long sizeY, long sizeZ) {
+            this(sizeX, sizeY, sizeZ, false);
+        }
+
+        private FakeCursor(long sizeX, long sizeY, long sizeZ, boolean firstSlotHasContent) {
             this.sizeX = sizeX;
             this.sizeY = sizeY;
             this.sizeZ = sizeZ;
+            this.firstSlotHasContent = firstSlotHasContent;
         }
 
         @Override
@@ -311,6 +389,13 @@ public class PlacementJobTest {
 
         @Override
         public PlacementSlot get(long index) {
+            if (firstSlotHasContent && index == 0L) {
+                // 非 force 模式下只有非空格才算「可放置内容」；解析交给注入的假解析器，不碰注册表
+                return PlacementSlot.supported(
+                    BlueprintState.content(ContentId.parse("qz_architect:probe"), new ContentId[0],
+                        new club.heiqi.qz_architect.blueprint.model.StateValue[0]),
+                    null);
+            }
             return PlacementSlot.supported(BlueprintState.empty(), null);
         }
     }
@@ -454,6 +539,8 @@ public class PlacementJobTest {
         private boolean air;
         /** 写入是否被世界忽略（false ＝ 正常记录）：用于制造写入后失败、驱动回滚链。 */
         private boolean ignoreWrites;
+        /** 元数据是否被世界忽略（方块照记、元数据始终为 0）：用于让「写后复查」通过而让收口相位抓到不一致。 */
+        private boolean ignoreMetadata;
         /** 内存方块表：写入记录下来，读回同一份，好让「校验」相位真的能通过。 */
         private java.util.Map<String, Block> blocks;
         private java.util.Map<String, Integer> metadata;
@@ -531,7 +618,7 @@ public class PlacementJobTest {
                 return;
             }
             blocks.put(at(x, y, z), block);
-            metadata.put(at(x, y, z), Integer.valueOf(meta));
+            metadata.put(at(x, y, z), Integer.valueOf(ignoreMetadata ? 0 : meta));
         }
 
         @Override
