@@ -28,21 +28,47 @@ final class NbtDepthScanner {
 
     private final byte[] bytes;
     private final int maxDepth;
+    private final String binding;
     private int offset;
 
-    private NbtDepthScanner(byte[] bytes, int maxDepth) {
+    private NbtDepthScanner(byte[] bytes, int maxDepth, String binding) {
         this.bytes = bytes;
         this.maxDepth = maxDepth;
+        this.binding = binding;
     }
 
+    /**
+     * 默认入口：把深度上限当成运行态的 {@code maxNbtDepth} 来报（无参适配器与静态路径都是这个来源）。
+     *
+     * @param nbt      未压缩 NBT 字节
+     * @param maxDepth 嵌套深度上限
+     * @throws MalformedBlueprintException 超深或结构不合法
+     */
     static void requireDepth(byte[] nbt, int maxDepth) throws MalformedBlueprintException {
+        requireDepth(nbt, maxDepth,
+            MinecraftTileEntityDataAdapter.RUNTIME_DEPTH_LIMIT_NAME + " (" + maxDepth + ")");
+    }
+
+    /**
+     * 带来源的入口：报错点名<b>这个深度上限到底是谁给的</b>。
+     *
+     * <p>此前消息恒写 {@code "exceeds the server limit of N; lower maxNbtDepth"}，但 N 可能来自固定限额
+     * 实例的构造器或调用方显式传参——那时"调 maxNbtDepth"这条指引对该次判定无效（独立审查实测：
+     * 固定 {@code (8, 4096)} 且运行态深度 16 时，消息称 8 是 "server limit"）。</p>
+     *
+     * @param nbt      未压缩 NBT 字节
+     * @param maxDepth 嵌套深度上限
+     * @param binding  该上限的来源描述，直接进报错文案
+     * @throws MalformedBlueprintException 超深或结构不合法
+     */
+    static void requireDepth(byte[] nbt, int maxDepth, String binding) throws MalformedBlueprintException {
         if (nbt == null || nbt.length == 0) {
             throw new MalformedBlueprintException("TileEntity NBT payload is empty");
         }
         if (maxDepth < 1) {
             throw new IllegalArgumentException("maxNbtDepth must be at least 1");
         }
-        NbtDepthScanner scanner = new NbtDepthScanner(nbt, maxDepth);
+        NbtDepthScanner scanner = new NbtDepthScanner(nbt, maxDepth, binding);
         scanner.scanRoot();
     }
 
@@ -58,8 +84,8 @@ final class NbtDepthScanner {
     private void scanPayload(int type, int depth) throws MalformedBlueprintException {
         if (depth > maxDepth) {
             throw new MalformedBlueprintException(
-                "TileEntity NBT nesting depth " + depth + " exceeds the server limit of " + maxDepth
-                    + "; lower maxNbtDepth to tighten this limit or shrink the blueprint");
+                "TileEntity NBT nesting depth " + depth + " exceeds the depth limit of " + maxDepth
+                    + " (bound by " + binding + "); lower that limit to tighten it or shrink the blueprint");
         }
         switch (type) {
             case TAG_BYTE:

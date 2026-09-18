@@ -394,11 +394,13 @@ public class MinecraftTileEntityDataAdapterTest {
         MalformedBlueprintException failure = assertThrows("解码上限之外的输入必须在读入期就被拒",
             MalformedBlueprintException.class,
             () -> MinecraftTileEntityDataAdapter.transformSkull(new TileEntityData(payload(oversized)), 0, 1));
-        // 断言消息的完整判据段：读入侧只说解码上限、只点它的键名。这样"换一种说法把 wire 键扯进来"的
-        // 隐蔽改写同样会被抓住（只查子串的写法抓不住，独立审查实测过）
-        assertTrue("读入侧消息必须完整写成「解码上限 + 该键名」：" + failure.getMessage(),
-            failure.getMessage().contains(
-                "exceeds the decode limit of " + decodeLimit + " (maxDecompressedTileEntityPayloadBytes)"));
+        // 判据段必须是消息的**结尾**：只查子串时，在其后追加"两键取较小者"这类假话仍会通过
+        //（独立审查实测 M-READ-MSG-TRAILING-MIN 全量存活）。要求 endsWith 把"段后追加说法"一并封住。
+        String expectedTail = "exceeds the decode limit of " + decodeLimit
+            + " (bound by maxDecompressedTileEntityPayloadBytes (" + decodeLimit + "))"
+            + "; raise the limit or shrink the blueprint";
+        assertTrue("读入侧消息必须以判据段结尾（不得在段后追加任何说法）：" + failure.getMessage(),
+            failure.getMessage().trim().endsWith(expectedTail));
         assertFalse("读入侧不得把 wire 键说成绑定项：" + failure.getMessage(),
             failure.getMessage().contains("maxTileEntityPayloadBytes"));
     }
@@ -543,6 +545,76 @@ public class MinecraftTileEntityDataAdapterTest {
             assertEquals("本用例改过运行态 decode，finally 必须还原", originalDecode,
                 runtimeLongField("maxDecompressedTileEntityPayloadBytes"));
         }
+    }
+
+    /**
+     * 读入侧的字节报错也必须<b>点名真正的来源</b>：固定实例给的值与调用方传参都不是配置键。
+     *
+     * <p>为什么需要它：写出侧三源如实区分修好后，读入侧仍把键名硬编码进消息——固定 {@code (16,4096)} 且
+     * 运行态解码键为 4 MiB 时，消息称"解码上限 4096 是 maxDecompressedTileEntityPayloadBytes"（该键当时
+     * 是 4194304，且对这个实例无效）；显式重载 {@code validate(data, 16, 1234)} 同理。独立审查实测这两条
+     * 文案<b>两个方向都没有防线</b>（连"改成正确写法"的变异都全量存活）。</p>
+     */
+    @Test
+    public void uuReadPathNamesTheRealSourceOfItsLimits() throws IOException {
+        // (a) 固定实例：字节上限来自构造器
+        MinecraftTileEntityDataAdapter small = new MinecraftTileEntityDataAdapter(16, 4096);
+        MalformedBlueprintException fixedByte = assertThrows("固定实例的字节上限必须被拒",
+            MalformedBlueprintException.class,
+            () -> small.validate(new TileEntityData(payload(paddedSkull(8192)))));
+        assertTrue("字节上限必须点名构造器：" + fixedByte.getMessage(),
+            fixedByte.getMessage().contains("bound by the adapter's fixed decode limit (4096 bytes per instance)"));
+        assertFalse("不得把这个值说成配置键：" + fixedByte.getMessage(),
+            fixedByte.getMessage().contains("maxDecompressedTileEntityPayloadBytes"));
+
+        // (b) 固定实例：深度上限来自构造器
+        MinecraftTileEntityDataAdapter shallow = new MinecraftTileEntityDataAdapter(8, 1024 * 1024);
+        MalformedBlueprintException fixedDepth = assertThrows("固定实例的深度上限必须被拒",
+            MalformedBlueprintException.class,
+            () -> shallow.validate(new TileEntityData(payload(deep("test:te_fixed_depth", 12)))));
+        assertTrue("深度上限必须点名构造器：" + fixedDepth.getMessage(),
+            fixedDepth.getMessage().contains("bound by the adapter's fixed depth limit (8 levels per instance)"));
+        assertFalse("不得把这个值说成 server limit / maxNbtDepth：" + fixedDepth.getMessage(),
+            fixedDepth.getMessage().contains("server limit")
+                || fixedDepth.getMessage().contains("maxNbtDepth"));
+
+        // (c) 显式重载：两个上限都来自调用方传参
+        int payloadBytes = 4096;
+        NBTTagCompound big = paddedSkull(payloadBytes);
+        MalformedBlueprintException callerByte = assertThrows("调用方给的字节上限必须生效",
+            MalformedBlueprintException.class,
+            () -> ADAPTER.validate(new TileEntityData(payload(big)), 16, 1234));
+        assertTrue("字节上限必须点名调用方传参：" + callerByte.getMessage(),
+            callerByte.getMessage().contains("bound by the per-call decode limit (1234 bytes, passed by the caller)"));
+
+        MalformedBlueprintException callerDepth = assertThrows("调用方给的深度上限必须生效",
+            MalformedBlueprintException.class,
+            () -> ADAPTER.validate(new TileEntityData(payload(deep("test:te_caller_depth", 6))), 4, 1024 * 1024));
+        assertTrue("深度上限必须点名调用方传参：" + callerDepth.getMessage(),
+            callerDepth.getMessage().contains("bound by the per-call depth limit (4 levels, passed by the caller)"));
+    }
+
+    /**
+     * <b>写出预算与绑定项必须来自"读一次传进来"的那一个值</b>——不允许内部重读运行态。
+     *
+     * <p>为什么需要它：这条不变量是上一批为消除竞态（预算读一次、绑定项再读一次⇒文案自相矛盾）而立的，
+     * 但它只是<b>结构约定</b>——把 {@code storageByteBudget} 或 {@code bindingLimit} 内部改回自己读运行态，
+     * 全量用例<b>无一响应</b>（独立审查实测两个变异都存活，同时竞态复现率 4.05%）。这里直接传一个与运行态
+     * <b>明显不同</b>的 wire 值，断言预算与文案都跟着参数走：内部一旦重读，两个断言立刻失败。</p>
+     */
+    @Test
+    public void vvStorageBudgetAndBindingComeFromThePassedWireLimitNotAReread() {
+        int runtimeWire = ServerPlacementConfig.getMaxTileEntityPayloadBytes();
+        int passedWire = runtimeWire + 12345;
+        Object runtimeLimits = AdapterSeamTestBridge.runtimeLimits();
+        int decodeLimit = ServerPlacementConfig.getMaxDecompressedTileEntityPayloadBytes();
+
+        assertEquals("预算必须按传入的 wire 值算，不得内部重读运行态",
+            Math.min(passedWire, decodeLimit),
+            AdapterSeamTestBridge.storageByteBudget(passedWire, runtimeLimits));
+        assertTrue("绑定项必须点名传入的那个值：" + AdapterSeamTestBridge.bindingLimit(passedWire, runtimeLimits),
+            AdapterSeamTestBridge.bindingLimit(passedWire, runtimeLimits)
+                .contains("maxTileEntityPayloadBytes (" + passedWire + ")"));
     }
 
     /**

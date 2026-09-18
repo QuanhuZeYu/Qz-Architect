@@ -68,6 +68,17 @@ import net.minecraft.world.World;
  */
 public final class MinecraftTileEntityDataAdapter {
 
+    /**
+     * 运行态解码与深度上限的<b>来源描述</b>（静态路径与无参实例共用同一套说法）。
+     *
+     * <p>带上具体值的理由：报错的两条判据（存储上限 / 解码上限）用的是同一个"值 + 来源"形状
+     * （{@code name (value)}），读入侧的消息才对得上——此前静态路径只给键名，消息里读入侧的判据段
+     * 与写出侧不同形，断言与读者都要分辨两种写法。值在拼消息处补上（{@code name + " (" + value + ")"}）。</p>
+     */
+    static final String RUNTIME_DEPTH_LIMIT_NAME = "maxNbtDepth";
+
+    static final String RUNTIME_DECODE_LIMIT_NAME = "maxDecompressedTileEntityPayloadBytes";
+
     private final int fixedMaxNbtDepth;
     private final int fixedMaxDecompressedBytes;
 
@@ -167,7 +178,8 @@ public final class MinecraftTileEntityDataAdapter {
      * 的报错指向"本实例的固定解码上限"这个不存在的旋钮）。因此来源现在由 {@link EffectiveLimits} 显式带出，
      * 见 {@link #bindingLimit(int, EffectiveLimits)}。</p>
      *
-     * @param limits 本次调用生效的限额（含来源，见 {@link EffectiveLimits}）
+     * @param wireLimit 本次调用读取到的运行态 wire / 存储上限（由调用方读一次后传入，见上文）
+     * @param limits    本次调用生效的限额（含来源，见 {@link EffectiveLimits}）
      * @return 本次写出允许的最大字节数
      */
     static int storageByteBudget(int wireLimit, EffectiveLimits limits) {
@@ -189,11 +201,21 @@ public final class MinecraftTileEntityDataAdapter {
      *
      * <p>两键相等时点名两侧（照任一侧调大都不会立刻改变预算，必须说清这一点）。</p>
      */
+    /**
+     * 验证接缝：返回"当前运行态路径"的限额对象，供测试源直接压
+     * {@link #storageByteBudget(int, EffectiveLimits)} / {@link #bindingLimit(int, EffectiveLimits)}。
+     *
+     * <p>存在的理由：这两个方法是包内 static，外部看不到；而"预算与绑定项必须用同一个传入值、不得内部重读
+     * 运行态"这条不变量在实现里改回去时全量用例不会有任何反应（独立审查实测）。给测试一个能直接传值调用的
+     * 入口，才能把这条结构约定变成可判定断言。生产调用方仍走 {@link #encodeForStorage}。</p>
+     */
+    static EffectiveLimits runtimeLimitsForTest() {
+        return new EffectiveLimits(DecodeLimits.current(), false);
+    }
+
     static String bindingLimit(int wireLimit, EffectiveLimits limits) {
         // 预算由哪个下限产生（两值相等时两者都成立，故并列报出）
-        String byteSource = limits.fixedInstance
-            ? "the adapter's fixed decode limit (" + limits.bytes + " bytes per instance)"
-            : "maxDecompressedTileEntityPayloadBytes (" + limits.bytes + ")";
+        String byteSource = limits.bytesBinding();
         if (limits.bytes < wireLimit) {
             return byteSource;
         }
@@ -285,7 +307,9 @@ public final class MinecraftTileEntityDataAdapter {
         }
         // 静态入口没有实例字段可用，故显式取一次运行态值；与实例路径同源同语义
         int[] limits = DecodeLimits.current();
-        NBTTagCompound nbt = decodeWithin(data, limits[0], limits[1]);
+        NBTTagCompound nbt = decodeWithin(data, limits[0], limits[1],
+            RUNTIME_DEPTH_LIMIT_NAME + " (" + limits[0] + ")",
+            RUNTIME_DECODE_LIMIT_NAME + " (" + limits[1] + ")");
         if (!nbt.hasKey("id", 8) || !"Skull".equals(nbt.getString("id"))
             || !nbt.hasKey("SkullType", 1) || !nbt.hasKey("Rot", 1)) {
             throw new IOException("Skull TileEntity NBT is missing its canonical fields");
@@ -346,7 +370,7 @@ public final class MinecraftTileEntityDataAdapter {
 
     private NBTTagCompound decode(TileEntityData data) throws IOException {
         EffectiveLimits limits = effectiveLimits();
-        return decodeWithin(data, limits.depth, limits.bytes);
+        return decodeWithin(data, limits.depth, limits.bytes, limits.depthBinding(), limits.bytesBinding());
     }
 
     /**
@@ -358,11 +382,30 @@ public final class MinecraftTileEntityDataAdapter {
      * 旋钮的文案（独立审查用探针把运行态调成 wire=8 MiB / decode=1 MiB 复现）。这里把来源作为字段带出来，
      * 判据与文案共用同一个事实。</p>
      */
-    private static final class EffectiveLimits {
+    static final class EffectiveLimits {
 
         private final int depth;
         private final int bytes;
         private final boolean fixedInstance;
+
+        /**
+         * 深度上限的来源描述：固定实例点名构造器，运行态路径点名 {@code maxNbtDepth} 配置键。
+         *
+         * <p>来源不可从限额值反推（运行态深度默认 16、固定实例也可能恰好给 16），因此与 {@link #bytes}
+         * 一样显式带出。</p>
+         */
+        private String depthBinding() {
+            return fixedInstance
+                ? "the adapter's fixed depth limit (" + depth + " levels per instance)"
+                : "maxNbtDepth (" + depth + ")";
+        }
+
+        /** 字节上限的来源描述（不含 wire 键那一层，那由 {@link #bindingLimit(int, EffectiveLimits)} 决定）。 */
+        private String bytesBinding() {
+            return fixedInstance
+                ? "the adapter's fixed decode limit (" + bytes + " bytes per instance)"
+                : "maxDecompressedTileEntityPayloadBytes (" + bytes + ")";
+        }
 
         private EffectiveLimits(int depth, int bytes, boolean fixedInstance) {
             this.depth = depth;
@@ -386,7 +429,10 @@ public final class MinecraftTileEntityDataAdapter {
      */
     public void validate(TileEntityData data, int maxNbtDepth, int maxDecompressedBytes) throws IOException {
         if (data != null) {
-            decodeWithin(data, maxNbtDepth, maxDecompressedBytes);
+            // 两个限额由调用方给定，它们既不是配置键的值、也不是构造期固定值，报错必须如实点名这一点
+            decodeWithin(data, maxNbtDepth, maxDecompressedBytes,
+                "the per-call depth limit (" + maxNbtDepth + " levels, passed by the caller)",
+                "the per-call decode limit (" + maxDecompressedBytes + " bytes, passed by the caller)");
         }
     }
 
@@ -395,10 +441,10 @@ public final class MinecraftTileEntityDataAdapter {
      * 未压缩 NBT，上限即为 payload 长度；若未来 wire 引入压缩，此处在解压流上逐段计数），
      * 再做嵌套深度扫描，最后交给原版解析器。超限抛 {@link MalformedBlueprintException}。
      */
-    private static NBTTagCompound decodeWithin(TileEntityData data, int maxNbtDepth, int maxDecompressedBytes)
-        throws IOException {
+    private static NBTTagCompound decodeWithin(TileEntityData data, int maxNbtDepth, int maxDecompressedBytes,
+        String depthBinding, String bytesBinding) throws IOException {
         byte[] payload = data.getPayload();
-        requireWithinDecodeLimit(payload, maxNbtDepth, maxDecompressedBytes);
+        requireWithinDecodeLimit(payload, maxNbtDepth, maxDecompressedBytes, depthBinding, bytesBinding);
         DataInputStream input = new DataInputStream(new ByteArrayInputStream(payload));
         NBTTagCompound nbt = CompressedStreamTools.read(input);
         if (input.read() != -1) {
@@ -483,17 +529,20 @@ public final class MinecraftTileEntityDataAdapter {
      * 读入侧的字节判据：只按解码上限（{@code maxDecompressedTileEntityPayloadBytes}）判。
      *
      * <p>wire / 存储上限由 {@code QzbpBinaryCodec} 在读回时判，这里不必也不该重复——报错要点名到底是谁
-     * 挡下的，否则运维会去调错键。</p>
+     * 挡下的，否则运维会去调错键。<b>两个判据都按"来源"报</b>：字节上限的来源由 {@code bytesBinding} 给出
+     * （运行态解码键 / 实例固定值 / 调用方传参），深度上限由 {@code depthBinding} 给出——此前的实现把键名
+     * 硬编码进消息，于是固定实例与显式重载会报出一个与本次判定无关的键（独立审查实测：固定 {@code (16,4096)}
+     * 时消息称"解码上限 4096 是 maxDecompressedTileEntityPayloadBytes"，而该键当时是 4194304）。</p>
      */
-    static void requireWithinDecodeLimit(byte[] payload, int maxNbtDepth, int maxDecompressedBytes)
-        throws MalformedBlueprintException {
+    static void requireWithinDecodeLimit(byte[] payload, int maxNbtDepth, int maxDecompressedBytes,
+        String depthBinding, String bytesBinding) throws MalformedBlueprintException {
         if (payload.length > maxDecompressedBytes) {
             throw new MalformedBlueprintException(
                 "TileEntity NBT payload is " + payload.length + " bytes and exceeds the decode limit of "
-                    + maxDecompressedBytes + " (maxDecompressedTileEntityPayloadBytes)"
+                    + maxDecompressedBytes + " (bound by " + bytesBinding + ")"
                     + "; raise the limit or shrink the blueprint");
         }
-        NbtDepthScanner.requireDepth(payload, maxNbtDepth);
+        NbtDepthScanner.requireDepth(payload, maxNbtDepth, depthBinding);
     }
 
     /**
