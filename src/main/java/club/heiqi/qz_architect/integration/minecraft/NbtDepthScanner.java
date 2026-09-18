@@ -38,12 +38,12 @@ final class NbtDepthScanner {
     }
 
     /**
-     * 无来源信息的入口：一律按运行态 {@code maxNbtDepth (值)} 来报。
+     * 无来源信息的便捷入口：一律按运行态 {@code maxNbtDepth (值)} 来报。
      *
-     * <p>只应给<b>来源确实是运行态该键</b>的调用方用（无参适配器与静态 {@code transformSkull}）。若限额来自
-     * 固定实例构造器或调用方传参，请走 {@link #requireDepth(byte[], int, String)} 并给出对应来源——否则报错
-     * 会指向一个对该次判定无效的键（独立审查实测过这条漏用：固定 {@code (8, …)} 的写出路径报
-     * "bound by maxNbtDepth (8)"，而该键当时是 16）。</p>
+     * <p><b>当前生产路径已全部改走 {@link #requireDepth(byte[], int, String)}</b>（适配器的读入、写出与
+     * 静态变换三处都会带上来源），本重载只剩测试直接压扫描器时使用。若限额来自固定实例构造器或调用方
+     * 传参，请务必走带来源的重载——否则报错会指向一个对该次判定无效的键（独立审查实测过这条漏用：
+     * 固定 {@code (8, …)} 的写出路径报 "bound by maxNbtDepth (8)"，而该键当时是 16）。</p>
      *
      * @param nbt      未压缩 NBT 字节
      * @param maxDepth 嵌套深度上限

@@ -405,7 +405,7 @@ public final class MinecraftTileEntityDataAdapter {
         }
 
         /** 字节上限的来源描述（不含 wire 键那一层，那由 {@link #bindingLimit(int, EffectiveLimits)} 决定）。 */
-        String bytesBinding() {
+        private String bytesBinding() {
             return fixedInstance
                 ? "the adapter's fixed decode limit (" + bytes + " bytes per instance)"
                 : "maxDecompressedTileEntityPayloadBytes (" + bytes + ")";
@@ -561,8 +561,11 @@ public final class MinecraftTileEntityDataAdapter {
      * 是假话（审查实测：实例上限 2048 时消息曾称 2048 是两键的 min，而两键 min 实为 1048576）。
      * 因此这里直接报 {@code bindingLimit}——写出侧预算被谁绑住就报谁，运维照名字调。</p>
      *
-     * @param budget       本次判定的字节预算（由 {@link #storageByteBudget} 算出）
-     * @param bindingLimit 该预算的来源描述（同一处算出），直接进报错文案
+     * @param payload       待判定载荷
+     * @param maxNbtDepth   本次生效的嵌套深度上限
+     * @param budget        本次判定的字节预算（由 {@link #storageByteBudget} 算出）
+     * @param bindingLimit  该预算的来源描述（同一处算出），直接进报错文案
+     * @param depthBinding  深度上限的来源描述（同样由来源对象给出），深度超限时进报错文案
      */
     static void requireWithinStorageBudget(byte[] payload, int maxNbtDepth, int budget, String bindingLimit,
         String depthBinding) throws MalformedBlueprintException {

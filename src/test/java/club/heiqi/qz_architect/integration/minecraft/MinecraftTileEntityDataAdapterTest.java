@@ -82,6 +82,8 @@ public class MinecraftTileEntityDataAdapterTest {
 
     private static long entryDecodeLimit;
 
+    private static long entryDepthLimit;
+
     /**
      * 快照是否已完整取到。<b>取不到就绝不还原</b>——JUnit 在 {@code @BeforeClass} 抛异常后<b>仍会执行</b>
      * {@code @AfterClass}，若不设这道门，还原会把未初始化的 0 写进进程级运行态（独立审查实测：
@@ -100,11 +102,14 @@ public class MinecraftTileEntityDataAdapterTest {
         // 先把两个键都取到再钉：任何一个取失败都不留下"半个快照"，@AfterClass 也不会去还原半份状态
         long wire = runtimeLongField("maxTileEntityPayloadBytes");
         long decode = runtimeLongField("maxDecompressedTileEntityPayloadBytes");
+        long depth = runtimeNumberField("maxNbtDepth").longValue();
         entryWireLimit = wire;
         entryDecodeLimit = decode;
+        entryDepthLimit = depth;
         entryCaptured = true;
         setRuntimeLongField("maxTileEntityPayloadBytes", DEFAULT_WIRE_LIMIT);
         setRuntimeLongField("maxDecompressedTileEntityPayloadBytes", DEFAULT_DECODE_LIMIT);
+        setRuntimeNumberField("maxNbtDepth", ServerPlacementConfig.DEFAULT_MAX_NBT_DEPTH);
     }
 
     /**
@@ -121,6 +126,8 @@ public class MinecraftTileEntityDataAdapterTest {
             DEFAULT_WIRE_LIMIT, runtimeWireLimit());
         assertEquals("上一个用例把运行态解码键改脏了（必须在 finally 里还原）",
             DEFAULT_DECODE_LIMIT, runtimeLongField("maxDecompressedTileEntityPayloadBytes"));
+        assertEquals("上一个用例把运行态深度键改脏了（必须在 finally 里还原）",
+            ServerPlacementConfig.DEFAULT_MAX_NBT_DEPTH, runtimeNumberField("maxNbtDepth").longValue());
     }
 
     /** 出门把两个键原样还回（不动别的键，也不假设进门时它们就是出厂默认）。 */
@@ -132,6 +139,7 @@ public class MinecraftTileEntityDataAdapterTest {
         }
         setRuntimeLongField("maxTileEntityPayloadBytes", entryWireLimit);
         setRuntimeLongField("maxDecompressedTileEntityPayloadBytes", entryDecodeLimit);
+        setRuntimeNumberField("maxNbtDepth", entryDepthLimit);
     }
 
     /**
@@ -345,6 +353,26 @@ public class MinecraftTileEntityDataAdapterTest {
     }
 
     /**
+     * 变换产出同样过<b>写出侧深度</b>：插件把产出加深到超过上限时，静态路径必须按来源报错。
+     *
+     * <p>为什么单列：读入侧的深度判据只看<b>入参</b>（触发字段本身很浅），所以"产出被加深"这件事只有
+     * 写出侧能拦；而写出侧深度来源在静态路径上此前没有任何用例（独立审查的变异实测：把那条消息的
+     * 来源改成 "the server limit of N"，全量 301 用例<b>存活</b>）。</p>
+     */
+    @Test
+    public void ooTransformRejectsPluginDeepenedOutputAndNamesTheRuntimeKey() throws IOException {
+        MalformedBlueprintException failure = assertThrows("变换产出超过深度上限必须被拒",
+            MalformedBlueprintException.class,
+            () -> MinecraftTileEntityDataAdapter.transformSkull(
+                new TileEntityData(payload(deepenedSkull())), 0, 1));
+        assertTrue("静态路径的深度来源必须是运行态键、且以判据段结尾：" + failure.getMessage(),
+            failure.getMessage().trim().endsWith(
+                "exceeds the depth limit of " + ServerPlacementConfig.getMaxNbtDepth()
+                    + " (bound by maxNbtDepth (" + ServerPlacementConfig.getMaxNbtDepth() + "))"
+                    + "; lower that limit to tighten it or shrink the blueprint"));
+    }
+
+    /**
      * 变换产出同样过<b>写出预算</b>：否则插件能借变换路径造出本端读不回的 payload。
      *
      * <p><b>关键是"被拒发生在哪一层"</b>：解码上限判的是<b>入参 payload</b>（本例只有几十字节），
@@ -428,9 +456,11 @@ public class MinecraftTileEntityDataAdapterTest {
         MalformedBlueprintException overWireFailure = assertThrows(
             "超过 wire / 存储上限的载荷必须被拒（否则采得下、读不回）",
             MalformedBlueprintException.class, () -> generousDecode.encodeForStorage(overWire));
-        assertTrue("写出侧报出的预算是两键里的较小者（此处即运行态 wire 上限）：" + overWireFailure.getMessage(),
-            overWireFailure.getMessage().contains("payload byte limit of " + wireLimit)
-                && overWireFailure.getMessage().contains("bound by maxTileEntityPayloadBytes"));
+        assertTrue("写出侧报出的预算是两键里的较小者（此处即运行态 wire 上限），且必须以判据段结尾："
+                + overWireFailure.getMessage(),
+            overWireFailure.getMessage().trim().endsWith(
+                "payload byte limit of " + wireLimit + " (bound by maxTileEntityPayloadBytes (" + wireLimit + "))"
+                    + "; raise the limit or shrink the blueprint"));
 
         // 解码上限压到 4096 以下时，较小者换成解码上限这一侧：同一个实例的预算必须跟着变，
         // 否则「取较小者」退化成了「只取一个键」
@@ -548,7 +578,8 @@ public class MinecraftTileEntityDataAdapterTest {
     }
 
     /**
-     * 读入侧的字节报错也必须<b>点名真正的来源</b>：固定实例给的值与调用方传参都不是配置键。
+     * <b>字节与深度的报错都必须点名真正的来源</b>（读入侧与写出侧都在内）：固定实例给的值与调用方传参
+     * 都不是配置键。
      *
      * <p>为什么需要它：写出侧三源如实区分修好后，读入侧仍把键名硬编码进消息——固定 {@code (16,4096)} 且
      * 运行态解码键为 4 MiB 时，消息称"解码上限 4096 是 maxDecompressedTileEntityPayloadBytes"（该键当时
@@ -556,7 +587,7 @@ public class MinecraftTileEntityDataAdapterTest {
      * 文案<b>两个方向都没有防线</b>（连"改成正确写法"的变异都全量存活）。</p>
      */
     @Test
-    public void uuReadPathNamesTheRealSourceOfItsLimits() throws IOException {
+    public void uuPayloadLimitErrorsNameTheirRealSource() throws IOException {
         // (a) 固定实例：字节上限来自构造器
         MinecraftTileEntityDataAdapter small = new MinecraftTileEntityDataAdapter(16, 4096);
         MalformedBlueprintException fixedByte = assertThrows("固定实例的字节上限必须被拒",
@@ -642,7 +673,8 @@ public class MinecraftTileEntityDataAdapterTest {
                 .contains("the adapter's fixed decode limit (1024 bytes per instance)"));
 
         // 来源标志本身也要可分辨：无参实例的接缝必须报"运行态"，固定实例的接缝必须报"固定实例"。
-        // （此前这里只调 validate 看文案，等于没压接缝——把接缝改成恒报固定实例，用例照样全绿。）
+        // （此前这段只断言了公开 validate() 的**文案**，接缝的返回值没人看——把接缝改成"值不变、只把来源
+        // 标志写死成固定实例"，用例照样全绿。公开路径正确不等于接缝正确，这条补的就是那个空洞。）
         Number originalDepth = runtimeNumberField("maxNbtDepth");
         try {
             setRuntimeNumberField("maxNbtDepth", 7L);
@@ -735,6 +767,10 @@ public class MinecraftTileEntityDataAdapterTest {
         field.setAccessible(true);
         Class<?> type = field.getType();
         if (type == int.class) {
+            // 显式范围校验：直接 (int) 转换会静默截断（实测 2^32+5 → 5），把"写错值"伪装成"写成功"
+            if (value < Integer.MIN_VALUE || value > Integer.MAX_VALUE) {
+                throw new IllegalArgumentException(name + " value out of int range: " + value);
+            }
             field.setInt(null, (int) value);
         } else if (type == long.class) {
             field.setLong(null, value);
@@ -832,10 +868,19 @@ public class MinecraftTileEntityDataAdapterTest {
      * 但解码判据只看<b>入参</b> payload（几十字节），所以这份产出只可能被写出预算那一行拦下。
      */
     private static NBTTagCompound overWireSkull() {
-        return skullNbt(false, true);
+        return skullNbt(false, true, false);
+    }
+
+    /** 入参很浅、插件产出被加深到超限：专压静态路径的写出侧深度来源。 */
+    private static NBTTagCompound deepenedSkull() {
+        return skullNbt(false, false, true);
     }
 
     private static NBTTagCompound skullNbt(boolean migrate, boolean inflateOverWire) {
+        return skullNbt(migrate, inflateOverWire, false);
+    }
+
+    private static NBTTagCompound skullNbt(boolean migrate, boolean inflateOverWire, boolean deepen) {
         NBTTagCompound nbt = new NBTTagCompound();
         nbt.setString("id", "Skull");
         nbt.setByte("SkullType", (byte) 1);
@@ -845,6 +890,9 @@ public class MinecraftTileEntityDataAdapterTest {
         }
         if (inflateOverWire) {
             nbt.setInteger("QzInflateOverWire", 1);
+        }
+        if (deepen) {
+            nbt.setInteger("QzDeepen", 1);
         }
         return nbt;
     }
@@ -1095,6 +1143,15 @@ public class MinecraftTileEntityDataAdapterTest {
         public NBTTagCompound onApply(NBTTagCompound nbt) {
             if (nbt.hasKey("QzMigrate")) {
                 nbt.setInteger("Marker", 1);
+            }
+            if (nbt.hasKey("QzDeepen")) {
+                // 产出加深到超过任何正常深度上限：入参只有 2 层，所以读入侧不会先拒
+                NBTTagCompound current = nbt;
+                for (int i = 0; i < 40; i++) {
+                    NBTTagCompound nested = new NBTTagCompound();
+                    current.setTag("Deep", nested);
+                    current = nested;
+                }
             }
             if (nbt.hasKey("QzInflateOverWire")) {
                 // 8 MiB：超运行态 wire / 存储上限（默认 1 MiB），也超解码上限（4 MiB）——但解码判据
