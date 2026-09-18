@@ -961,10 +961,14 @@ public final class ServerProjectionRegistry {
         }
         QzArchitect.LOG.warn("Projection " + projection.getId() + " had an in-flight job ("
             + running.getClass().getSimpleName() + ", scope " + running.scopeDescription()
-            + ", request " + running.requestId() + ") aborted without rollback by a new operation;"
-            + " the world may be left partly written");
-        running.abortWithoutRollback();
+            + ", request " + running.requestId() + ") aborted by a new operation");
+        RollbackNotice notice = running.abortForTakeover();
         running.closeLedger();
+        if (notice != null && !RollbackNoticeStore.append(worldDirectory, notice)) {
+            // 留痕写不进去 = 玩家收不到告知（属静默数据变更），与停机留痕同一条口径
+            QzArchitect.LOG.error("Could not persist the takeover-abort notice under " + worldDirectory
+                + "; the affected player will not be told");
+        }
     }
 
     /**
@@ -1427,8 +1431,19 @@ public final class ServerProjectionRegistry {
         /** 写入本 tick 的时间预算（注册表按在途作业数均分后调用）。 */
         void setStageBudgetNanos(long budgetNanos);
 
-        /** 中止推进且<b>不回滚</b>已写入的世界（取消 / 再编辑 / 移除 / 移动四个入口都会调）。 */
+        /** 中止推进且<b>不回滚</b>已写入的世界（作业内部使用；接管中止走 {@link #abortForTakeover()}）。 */
         void abortWithoutRollback();
+
+        /**
+         * 被另一个投影级操作接管时中止：<b>已完成的部分要不要回滚由作业自己决定</b>。
+         *
+         * <p>建造保留已写的块（用户裁定「取消投影不动世界」）；移除与移动<b>必须回滚</b>——它们中止时
+         * 世界停在"清扫 / 搬运了一半"的中间态，那不是任何人想要的终局，而投影随后还会被别的操作改写
+         * 锚点（独立审查实测：REMOVING 中受理 MOVE 会留下"锚点已改、状态仍在移除中"的投影）。</p>
+         *
+         * @return 需要留给玩家的留痕；null 表示这次中止不必告知（例如世界从头到尾没被碰过）
+         */
+        RollbackNotice abortForTakeover();
 
         /** 释放回滚账本的临时件。 */
         void closeLedger();
@@ -1731,6 +1746,14 @@ public final class ServerProjectionRegistry {
                 QzArchitect.LOG.error("Blueprint build job " + projection.getId()
                     + " could not project its cancellation onto the unified lifecycle", failure);
             }
+        }
+
+        @Override
+        public RollbackNotice abortForTakeover() {
+            // 建造的中止是既定裁定：已建造的块留在原地、材料留在容器里，世界不需要回滚；
+            // 玩家那边投影已经退回待填充，也没有新消息要补。
+            abortWithoutRollback();
+            return null;
         }
 
         public void closeLedger() {

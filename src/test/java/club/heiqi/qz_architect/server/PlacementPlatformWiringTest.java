@@ -807,6 +807,42 @@ public class PlacementPlatformWiringTest {
         assertTrue("被拒绝的移动不得留在途作业", jobsOf(manager()).isEmpty());
     }
 
+    /**
+     * <b>在途作业被另一个投影级操作接管：投影退回可操作态，作业被作废</b>。
+     *
+     * <p>独立审查实测过：REMOVING 中受理 MOVE 会留下"锚点已改、状态仍是移除中、作业为空"的投影，
+     * 而 fill 又被状态闸门拒掉，玩家只能靠再编辑脱身。现在中止走 abortForTakeover()：动过世界的作业
+     * 同步回滚并落一条留痕（移除与移动），建造则按既定裁定保留已写的部分。</p>
+     */
+    @Test
+    public void reeditTakesOverARemovalInFlight() throws Exception {
+        File dir = temporaryDirectory();
+        ShellWorld world = world(0, dir);
+        ShellPlayer player = player(server("tester"), world, "tester", 0);
+        ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
+        useWorldDirectory(dir);
+
+        ReceiptRecorder created = new ReceiptRecorder();
+        manager().create(player, createRequest(0, false), created);
+        long id = created.receipt.getProjectionId();
+
+        ReceiptRecorder removed = new ReceiptRecorder();
+        manager().operate(player, OperationRequest.of(id, Operation.REMOVE), removed);
+        assertEquals("前置：移除必须被受理", Status.SUCCESS, removed.status());
+        assertEquals("前置：投影进入移除中", ProjectionState.REMOVING,
+            projectionsOf(manager()).get(Long.valueOf(id)).getState());
+        assertFalse("前置：必须有在途作业", jobsOf(manager()).isEmpty());
+
+        ReceiptRecorder reedit = new ReceiptRecorder();
+        manager().operate(player, OperationRequest.of(id, Operation.REEDIT), reedit);
+
+        assertEquals("接管必须成功", Status.SUCCESS, reedit.status());
+        assertEquals("投影必须退回可操作态（此后 fill 不再被状态闸门拒绝）", ProjectionState.MARKED,
+            projectionsOf(manager()).get(Long.valueOf(id)).getState());
+        assertTrue("被接管的作业必须移出在途表", jobsOf(manager()).isEmpty());
+        assertEquals("投影必须留在表里", 1, projectionsOf(manager()).size());
+    }
+
     /** 终态回执端口的记录器。 */
     private static final class TerminalRecorder implements ServerProjectionRegistry.TerminalReceipt {
 

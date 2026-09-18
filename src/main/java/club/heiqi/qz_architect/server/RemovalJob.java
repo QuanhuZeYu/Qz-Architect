@@ -473,6 +473,65 @@ final class RemovalJob implements ProjectionJob {
         }
     }
 
+    /**
+     * 被另一个投影级操作接管：<b>把已经动过的格子整份还原</b>并留下一条留痕。
+     *
+     * <p><b>为什么与建造不同</b>：建造中止时"已建造的块留在原地"是用户裁定；本作业中止时世界停在
+     * "做了一半"的中间态——半清 / 半搬既不是任何人的目标状态，投影随后还会被别的操作改写锚点。
+     * 因此接管中止必须回滚。</p>
+     *
+     * <p>回滚是<b>同步</b>的（与停机回滚同一条路径）：中止是低频的人工操作，代价可接受；
+     * 异步分片回滚会让"作业已被移出 jobs 表"与"世界还在回滚"两件事同时成立。</p>
+     */
+    @Override
+    public RollbackNotice abortForTakeover() {
+        if (stage == Stage.DONE) {
+            return null;
+        }
+        boolean failed = restoreEverything();
+        stage = Stage.DONE;
+        aborted = true;
+        if (!sweepStarted) {
+            return null;
+        }
+        QzArchitect.LOG.warn("{} aborted by a new operation for projection {}; the swept/moved part"
+            + " has been restored", new Object[] { getClass().getSimpleName(),
+                Long.valueOf(projection.getId()) });
+        return buildNotice(failed);
+    }
+
+    /** @return 整份还原是否失败（true ＝ 世界可能停在中间态） */
+    private boolean restoreEverything() {
+        if (!sweepStarted) {
+            return false;
+        }
+        boolean failed = false;
+        for (long index = originals.size() - 1L; index >= 0L; index--) {
+            try {
+                RollbackLedger.Record original = originals.get(index);
+                if (!original.restoreBlock(world)) {
+                    failed = true;
+                }
+                world.markBlockForUpdate(original.getX(), original.getY(), original.getZ());
+            } catch (IOException | RuntimeException | LinkageError failure) {
+                failed = true;
+                QzArchitect.LOG.error("Takeover abort could not restore ledger record " + index, failure);
+            }
+        }
+        for (long index = originals.size() - 1L; index >= 0L; index--) {
+            try {
+                RollbackLedger.Record original = originals.get(index);
+                if (!original.restoreData(world)) {
+                    failed = true;
+                }
+            } catch (IOException | RuntimeException | LinkageError failure) {
+                failed = true;
+                QzArchitect.LOG.error("Takeover abort finalization failed at " + index, failure);
+            }
+        }
+        return failed;
+    }
+
     @Override
     public void abortWithoutRollback() {
         if (stage == Stage.DONE) {
@@ -549,15 +608,16 @@ final class RemovalJob implements ProjectionJob {
             QzArchitect.LOG.error("Server-stop removal rollback for projection {} was incomplete",
                 Long.valueOf(projection.getId()));
         }
-        return incompleteRollbackNotice(failed);
+        return buildNotice(failed);
     }
 
     @Override
     public RollbackNotice incompleteRollbackNotice() {
-        return incompleteRollbackNotice(false);
+        return buildNotice(false);
     }
 
-    private RollbackNotice incompleteRollbackNotice(boolean incomplete) {
+    /** 构造一条留痕（停机回滚、接管中止与兜底都走这里，口径一致）。 */
+    private RollbackNotice buildNotice(boolean incomplete) {
         return new RollbackNotice(
             player.getCommandSenderName(),
             projection.getDimension(),
