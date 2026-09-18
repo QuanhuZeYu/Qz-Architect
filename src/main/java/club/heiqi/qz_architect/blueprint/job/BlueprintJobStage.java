@@ -1,5 +1,6 @@
 package club.heiqi.qz_architect.blueprint.job;
 
+import java.util.Collections;
 import java.util.EnumSet;
 import java.util.Set;
 
@@ -10,9 +11,10 @@ import java.util.Set;
  * 放置是把阶段名散在作业推进里），于是「取消在哪里受理」「失败后还能不能推进」这类问题每处都要单独回答一次，
  * 答案还不一样。统一枚举把这些问题收成一个地方：<b>迁移矩阵是本枚举的唯一真源</b>，流水线只能沿矩阵走。</p>
  *
- * <p><b>阶段与既有实现的对应</b>（对内允许更细，对外只有这一套）：捕获的区块检查 ＝ {@link #SCANNING}、
- * 逐 cell 编码 ＝ {@link #ENCODING}；放置的预检 / 快照 ＝ {@link #SCANNING}、写入 ＝ {@link #ENCODING}、
- * 终局化与校验 ＝ {@link #FINALIZING}；{@link #TRANSFERRING} 预留给跨端分片传输（取向文档 §2.10，待 S7）。</p>
+ * <p><b>阶段对应的现状</b>（对内允许更细，对外只有这一套）：捕获侧<b>已接入</b>——区块检查 ＝ {@link #SCANNING}、
+ * 逐 cell 编码 ＝ {@link #ENCODING}、收口与落盘 ＝ {@link #FINALIZING}；放置侧的<b>目标映射</b>是预检 / 快照 ＝ {@link #SCANNING}、
+ * 写入 ＝ {@link #ENCODING}、终局化与校验 ＝ {@link #FINALIZING}，但放置<b>尚未接入</b>（仍是私有的 11 值阶段枚举，含 4 个回滚
+ * 阶段），接入是 S9-2。{@link #TRANSFERRING} 预留给跨端分片传输（取向文档 §2.10，待 S7）。</p>
  *
  * <p><b>终态不可再迁移</b>：{@link #DONE} / {@link #CANCELLED} / {@link #FAILED} 的 {@link #allowedNext()}
  * 为空集——「失败之后又推进」是流水线最危险的状态，必须在类型层面就不允许。</p>
@@ -48,6 +50,23 @@ public enum BlueprintJobStage {
 
     private static final Set<BlueprintJobStage> TERMINAL = EnumSet.of(DONE, CANCELLED, FAILED);
 
+    // 迁移矩阵的各个分支做成不可变常量：既避免每次迁移都分配一个可被调用方改动的集合，
+    // 也让「矩阵是只读真源」在类型上成立
+    private static final Set<BlueprintJobStage> FROM_CREATED =
+        Collections.unmodifiableSet(EnumSet.of(SCANNING, CANCELLED, FAILED));
+    private static final Set<BlueprintJobStage> FROM_SCANNING =
+        Collections.unmodifiableSet(EnumSet.of(ENCODING, TRANSFERRING, FINALIZING, PAUSED, CANCELLED, FAILED));
+    private static final Set<BlueprintJobStage> FROM_ENCODING =
+        Collections.unmodifiableSet(EnumSet.of(TRANSFERRING, FINALIZING, PAUSED, CANCELLED, FAILED));
+    private static final Set<BlueprintJobStage> FROM_TRANSFERRING =
+        Collections.unmodifiableSet(EnumSet.of(FINALIZING, PAUSED, CANCELLED, FAILED));
+    private static final Set<BlueprintJobStage> FROM_FINALIZING =
+        Collections.unmodifiableSet(EnumSet.of(DONE, PAUSED, CANCELLED, FAILED));
+    private static final Set<BlueprintJobStage> FROM_PAUSED =
+        Collections.unmodifiableSet(EnumSet.of(SCANNING, ENCODING, TRANSFERRING, FINALIZING, CANCELLED, FAILED));
+    private static final Set<BlueprintJobStage> NO_TRANSITIONS =
+        Collections.unmodifiableSet(EnumSet.noneOf(BlueprintJobStage.class));
+
     /** @return 是否终态（终态之后不得再迁移） */
     public boolean isTerminal() {
         return TERMINAL.contains(this);
@@ -56,7 +75,9 @@ public enum BlueprintJobStage {
     /**
      * 该阶段允许迁移到的目标集合（<b>迁移矩阵的唯一真源</b>）。
      *
-     * <p>推进态都可以取消 / 失败；暂停只能从推进态进入；终态集合为空。暂停后允许恢复到任一推进态，
+     * <p>推进态都可以取消 / 失败；终态集合为空。<b>暂停不是每个阶段都允许</b>：{@link #CREATED} 明确不允许
+     * （还没开始，暂停没有意义，调用 {@code JobLifecycle.pause()} 会抛错）；{@link #SCANNING} / {@link #ENCODING} /
+     * {@link #TRANSFERRING} / {@link #FINALIZING} 都可暂停，暂停后由 {@code JobLifecycle.resume()} 还原到暂停前的阶段。
      * 由 {@code JobLifecycle.resume()} 还原到暂停前的那个阶段。</p>
      *
      * @return 允许的目标集合（终态返回空集）
@@ -64,19 +85,19 @@ public enum BlueprintJobStage {
     public Set<BlueprintJobStage> allowedNext() {
         switch (this) {
             case CREATED:
-                return EnumSet.of(SCANNING, CANCELLED, FAILED);
+                return FROM_CREATED;
             case SCANNING:
-                return EnumSet.of(ENCODING, TRANSFERRING, FINALIZING, PAUSED, CANCELLED, FAILED);
+                return FROM_SCANNING;
             case ENCODING:
-                return EnumSet.of(TRANSFERRING, FINALIZING, PAUSED, CANCELLED, FAILED);
+                return FROM_ENCODING;
             case TRANSFERRING:
-                return EnumSet.of(FINALIZING, PAUSED, CANCELLED, FAILED);
+                return FROM_TRANSFERRING;
             case FINALIZING:
-                return EnumSet.of(DONE, CANCELLED, FAILED);
+                return FROM_FINALIZING;
             case PAUSED:
-                return EnumSet.of(SCANNING, ENCODING, TRANSFERRING, FINALIZING, CANCELLED, FAILED);
+                return FROM_PAUSED;
             default:
-                return EnumSet.noneOf(BlueprintJobStage.class);
+                return NO_TRANSITIONS;
         }
     }
 }

@@ -63,12 +63,48 @@ public final class JobLifecycle {
         stage = next;
     }
 
-    /** 暂停；已暂停或已终态时是 no-op（幂等，便于在多个迁移点重复调用）。 */
+    /**
+     * 请求暂停。
+     *
+     * <p><b>语义边界（独立审查实测过）</b>：已暂停或已终态时是 <b>no-op</b>（幂等，便于在多个迁移点重复
+     * 调用）；但按矩阵不允许暂停的阶段（例如尚未开始的 {@link BlueprintJobStage#CREATED}）会抛
+     * {@link IllegalStateException}——不静默忽略：静默忽略会让调用方以为作业已暂停。</p>
+     *
+     * @throws IllegalStateException 当前阶段不允许暂停
+     */
     public void pause() {
         if (isTerminal() || isPaused()) {
             return;
         }
+        if (!stage.allowedNext().contains(BlueprintJobStage.PAUSED)) {
+            throw new IllegalStateException("Stage cannot be paused: " + stage);
+        }
         advanceTo(BlueprintJobStage.PAUSED);
+    }
+
+    /**
+     * 结束作业：成功必须<b>先收口再落终态</b>，失败直接落 {@link BlueprintJobStage#FAILED}。
+     *
+     * <p><b>为什么把「收口」写进状态机而不是留给调用方</b>：捕获侧的成功路径原本由调用方自己从
+     * {@link BlueprintJobStage#ENCODING} 直接跳 {@link BlueprintJobStage#DONE}，而矩阵不含这条边 ⇒ 抛出的
+     * {@link IllegalStateException} 被流水线的 catch 吞成失败回执、蓝图字节根本不产出，单测却全绿（S9-1 回归）。
+     * 「作业如何结束」是状态机的语义，放在这里纯 JVM 用例就能钉住；留在调用方则只能靠真实世界端到端复现。</p>
+     *
+     * @param success 是否成功
+     * @throws IllegalStateException 已是终态，或当前阶段无法收口（例如尚未开始的 {@link BlueprintJobStage#CREATED}）
+     */
+    public void finish(boolean success) {
+        if (isTerminal()) {
+            throw new IllegalStateException("Job already finished as " + stage);
+        }
+        if (success) {
+            if (stage != BlueprintJobStage.FINALIZING) {
+                advanceTo(BlueprintJobStage.FINALIZING);
+            }
+            advanceTo(BlueprintJobStage.DONE);
+        } else {
+            advanceTo(BlueprintJobStage.FAILED);
+        }
     }
 
     /**

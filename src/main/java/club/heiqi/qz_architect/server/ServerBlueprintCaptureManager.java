@@ -285,10 +285,11 @@ public final class ServerBlueprintCaptureManager {
             if (lifecycle.isTerminal()) {
                 return;
             }
-            // 成功与失败分别落到两个终态（此前都写成 DONE，区分不开——生命周期枚举顺手把这件事说清了）
-            lifecycle.advanceTo(result.getStatus() == Status.SUCCESS
-                ? BlueprintJobStage.DONE
-                : BlueprintJobStage.FAILED);
+            // 成功与失败分别落到两个终态（此前都写成 DONE，从状态上区分不开）；成功必经 FINALIZING 收口
+            // （本作业的收口点是 writer.complete() ＋ 交出整份字节）。这条规则由 JobLifecycle.finish 持有：
+            // S9-1 首版把收口写在调用方、漏掉后成功路径 100% 失败（异常被 step 的 catch 吞成 CAPTURE_FAILED）
+            // 而单测全绿——留在调用方就只能靠端到端复现才发现。
+            lifecycle.finish(result.getStatus() == Status.SUCCESS);
             completion.complete(result);
         }
 
