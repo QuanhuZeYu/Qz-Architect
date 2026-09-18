@@ -4,6 +4,7 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
 
 import java.io.ByteArrayOutputStream;
@@ -173,7 +174,8 @@ public class PlacementJobTest {
 
         assertEquals("必须成功收口", Status.SUCCESS, recorder.result.getStatus());
         assertEquals("成功路径必须恰好扣一次材料", 1, adapter.consumeCalls);
-        assertNotNull("扣减必须带上预检聚合出来的需求清单", adapter.consumed);
+        assertSame("扣减必须带上作业自己聚合出的需求清单（不是另造一份空清单）",
+            readField(job, "requiredItems"), adapter.consumed);
         job.closeLedger();
     }
 
@@ -235,6 +237,36 @@ public class PlacementJobTest {
         assertEquals("停机路径必须留下一条留痕", 1, notices.size());
         assertEquals("回滚完整时留痕不得标记不完整", false, notices.get(0).isIncomplete());
         assertEquals("留痕必须记在发起玩家名下", "tester", notices.get(0).getPlayerName());
+        job.closeLedger();
+    }
+
+    /**
+     * <b>停机回滚抛出时的兜底留痕不得被吞成 null</b>（第 48 路审查 I2：该分支此前零覆盖——
+     * 把 {@code incompleteRollbackNotice()} 换成 {@code null} 后全仓用例零反应）。
+     *
+     * <p>做法：造一个已经写过 8 格的作业（停机回滚的典型前置），直接调兜底方法本身。真实触发条件是
+     * 「停机回滚抛出意料之外的运行时错误」，仓内无法自然构造（读取失败已被三处 try 兜住），因此这里
+     * 驱动的是抽出来的那一步：它的产物必须是**标记为不完整**的留痕，而不是 null。</p>
+     */
+    @Test
+    public void serverStopFallbackStillProducesAnIncompleteNotice() throws Exception {
+        File dir = Files.createTempDirectory("placement-job-test").toFile();
+        ShellServer server = server("tester");
+        ShellWorld world = world(0, dir);
+        ShellPlayer player = player(server, world, "tester", 0);
+        ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
+        PlacementJob job = job(player, world, forcedRequest(), new FakeCursor(2, 2, 2),
+            state -> new ResolvedState(SHELL_BLOCK, 0));
+        drive(job, 64);
+        assertEquals("前置：作业必须真的写过世界", 8, world.blocks.size());
+
+        RollbackNotice notice = ServerBlueprintPlacementManager.incompleteStopNotice(
+            job, new IllegalStateException("停机回滚抛出"));
+
+        assertNotNull("兜底分支必须仍然产出留痕，不能是 null", notice);
+        assertEquals("兜底留痕必须如实标记回滚不完整", true, notice.isIncomplete());
+        assertEquals("留痕必须记在发起玩家名下", "tester", notice.getPlayerName());
+        assertEquals("留痕必须带上作用域坐标", 0, notice.getMinX());
         job.closeLedger();
     }
 

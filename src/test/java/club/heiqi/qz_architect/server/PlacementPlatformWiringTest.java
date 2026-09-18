@@ -15,6 +15,7 @@ import java.util.List;
 import java.util.UUID;
 
 import org.junit.After;
+import org.junit.Before;
 import org.junit.Test;
 
 import club.heiqi.qz_architect.blueprint.io.QzbpCodec;
@@ -24,6 +25,7 @@ import club.heiqi.qz_architect.blueprint.model.BlueprintState;
 import club.heiqi.qz_architect.blueprint.model.ContentId;
 import club.heiqi.qz_architect.blueprint.model.CubicCell;
 import club.heiqi.qz_architect.blueprint.model.PaletteIdVolume;
+import club.heiqi.qz_architect.blueprint.placement.PlacementCancelPolicy;
 import club.heiqi.qz_architect.blueprint.placement.PlacementMode;
 import club.heiqi.qz_architect.blueprint.transform.OrthogonalTransform;
 import club.heiqi.qz_architect.network.BlueprintPlacementNetwork;
@@ -31,7 +33,11 @@ import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.Cancel;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.Request;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.Result;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.Status;
+import club.heiqi.qz_architect.integration.minecraft.RollbackNoticeStore;
+import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.CancelRejected;
+import club.heiqi.qz_architect.server.ServerBlueprintPlacementManager.CancelRejection;
 import club.heiqi.qz_architect.server.ServerBlueprintPlacementManager.Completion;
+import cpw.mods.fml.common.gameevent.PlayerEvent;
 import cpw.mods.fml.common.gameevent.TickEvent;
 import net.minecraft.block.Block;
 import net.minecraft.entity.Entity;
@@ -60,16 +66,24 @@ import sun.misc.Unsafe;
  *
  * <p><b>边界（如实声明）</b>：① 空壳世界一律空气、无 TE，因此不校验真实方块语义；② 纯 JVM 无方块注册表，
  * 生产状态解析器解不出目标状态 ⇒ 受理成功后的作业只会以 {@code PLACEMENT_FAILED} 收口，成功路径的终态码
- * 由 {@code PlacementJobTest}（注入解析端口）覆盖；③ 不覆盖取消与停机路径；④ 空壳按本仓既有做法<b>每个
+ * 由 {@code PlacementJobTest}（注入解析端口）覆盖；③ 覆盖取消的「受理生效」与「id 不符不动作业」两条分支，**不覆盖**「越过写入边界后的取消拒绝」
+ * （纯 JVM 走不到写入边界）与停机路径（后者由 {@code PlacementJobTest} 覆盖）；④ 空壳按本仓既有做法<b>每个
  * 接线用例自带一套</b>（{@code CapturePlatformWiringTest} 同款），不与作业级用例共享夹具。</p>
  */
 public class PlacementPlatformWiringTest {
 
     private static final Unsafe U = unsafe();
 
-    /** 每个用例结束都释放在途作业与账本，避免受理状态串场。 */
+    /** 每个用例开始前记下静态通道的原值（哑通道注入后必须还原，第 48 路审查 O4）。 */
+    @Before
+    public void captureChannel() throws Exception {
+        channelBefore = channelField().get(null);
+    }
+
+    /** 每个用例结束都还原静态通道并释放在途作业与账本，避免状态串场。 */
     @After
-    public void releaseActiveJob() {
+    public void releaseActiveJob() throws Exception {
+        channelField().set(null, channelBefore);
         manager().onServerStopping();
     }
 
@@ -253,7 +267,7 @@ public class PlacementPlatformWiringTest {
         Recorder recorder = new Recorder();
 
         manager().submit(player, request(0, true, qzbp()), recorder);
-        manager().cancel(player, new Cancel(11L));
+        manager().cancel(player, new Cancel(11L), new RejectionRecorder());
 
         for (int tick = 0; tick < 64 && recorder.calls == 0; tick++) {
             manager().onServerTick(tick());
@@ -278,13 +292,98 @@ public class PlacementPlatformWiringTest {
         Recorder recorder = new Recorder();
 
         manager().submit(player, request(0, true, qzbp()), recorder);
-        manager().cancel(player, new Cancel(12L));   // 请求 id 是 11L
+        manager().cancel(player, new Cancel(12L), new RejectionRecorder());   // 请求 id 是 11L
 
         for (int tick = 0; tick < 64 && recorder.calls == 0; tick++) {
             manager().onServerTick(tick());
         }
 
         assertEquals("id 不符的取消不得改变作业结论", Status.PLACEMENT_FAILED, recorder.result.getStatus());
+    }
+
+    /**
+     * <b>留痕投递失败不得把留痕弄丢</b>：{@code drainFor} 一取即从盘上删除，投递再失败就是永久静默。
+     *
+     * <p>做法：往世界目录写一条留痕，用「网络处理器为 null」的空壳玩家触发投递异常（真实路径上是断线 /
+     * 发包失败），调真实登录入口 {@code onPlayerLoggedIn}。修复前异常直接穿出 FML 事件处理器，且该条留痕
+     * 已被取走、玩家永远收不到；修复后单条失败只记 WARN 并写回，下次登录再试。</p>
+     */
+    @Test
+    public void undeliverableRollbackNoticeIsKeptForTheNextLogin() throws Exception {
+        File dir = temporaryDirectory();
+        ShellWorld world = world(0, dir);
+        ShellServer server = server("tester");
+        ShellPlayer player = player(server, world, "tester", 0);
+        server.overrideWorld = world;
+        RollbackNoticeStore.append(dir,
+            new RollbackNotice("tester", 0, 0, 64, 0, 1, 65, 1, 8L, false, 1L));
+        RollbackNoticeStore.append(dir,
+            new RollbackNotice("tester", 0, 2, 64, 2, 3, 65, 3, 4L, true, 2L));
+
+        manager().onPlayerLoggedIn(new PlayerEvent.PlayerLoggedInEvent(player));
+
+        // 两条都要写回：只把 try/catch 套在循环外的话，第一条失败会让第二条一起丢
+        assertEquals("投递失败必须把每条留痕都写回，不能静默丢掉", 2,
+            RollbackNoticeStore.read(dir).size());
+    }
+
+    /**
+     * <b>受理回执失败不得把请求变成「假拒绝」</b>（第 48 路审查 I1）。
+     *
+     * <p>做法：清掉静态通道（模拟通道未就绪）后提交一条合法请求。修复前 {@code sendAccepted} 的异常会被
+     * submit 的兜底捕获成 {@code BLUEPRINT_INVALID}——玩家看到「蓝图无效」的假拒绝，而作业其实已经在队列里
+     * 跑，随后还会再收到一条终态回执（审查实测 reports=[BLUEPRINT_INVALID, PLACEMENT_FAILED]、activeJob 非空）。
+     * 修复后受理回执失败只记 ERROR，请求结论不变：没有拒绝回执、作业照常在队列里。</p>
+     */
+    @Test
+    public void acceptanceFrameFailureDoesNotFakeARejection() throws Exception {
+        removeChannel();
+        ShellWorld world = world(0, temporaryDirectory());
+        ShellPlayer player = player(server("tester"), world, "tester", 0);
+        ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
+        Recorder recorder = new Recorder();
+
+        manager().submit(player, request(0, true, qzbp()), recorder);
+
+        assertEquals("受理回执失败不得产生拒绝回执", 0, recorder.calls);
+        assertNotNull("作业必须照常受理（否则玩家等不到任何东西）", readField(manager(), "activeJob"));
+    }
+
+    /**
+     * <b>没有在途作业时的取消必须报「无作业」</b>（第 48 路审查 I3：原因码此前零覆盖）。
+     *
+     * <p>把 {@code REASON_NO_JOB} 换成别的码后本条失败——真实后果是客户端按错误原因提示玩家。</p>
+     */
+    @Test
+    public void cancelWithoutAJobReportsNoJobReason() throws Exception {
+        ShellWorld world = world(0, temporaryDirectory());
+        ShellPlayer player = player(server("tester"), world, "tester", 0);
+        RejectionRecorder rejections = new RejectionRecorder();
+
+        manager().cancel(player, new Cancel(11L), rejections);
+
+        assertEquals("无在途作业必须当场拒绝", 1, rejections.calls);
+        assertEquals("原因码必须是「无作业」", PlacementCancelPolicy.REASON_NO_JOB,
+            rejections.rejected.getReason());
+    }
+
+    /**
+     * <b>id 不符的取消必须报「id 不符」而不是「无作业」</b>——两者对玩家的下一步动作完全不同。
+     */
+    @Test
+    public void mismatchedCancelIdReportsIdMismatchReason() throws Exception {
+        installChannel();
+        ShellWorld world = world(0, temporaryDirectory());
+        ShellPlayer player = player(server("tester"), world, "tester", 0);
+        ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
+        manager().submit(player, request(0, true, qzbp()), new Recorder());
+        RejectionRecorder rejections = new RejectionRecorder();
+
+        manager().cancel(player, new Cancel(12L), rejections);   // 请求 id 是 11L
+
+        assertEquals("id 不符必须当场拒绝", 1, rejections.calls);
+        assertEquals("原因码必须是「id 不符」", PlacementCancelPolicy.REASON_ID_MISMATCH,
+            rejections.rejected.getReason());
     }
 
     // ------------------------------------------------------------------ 装配
@@ -317,17 +416,27 @@ public class PlacementPlatformWiringTest {
         return out.toByteArray();
     }
 
-    /**
-     * 注入一个哑网络通道：受理成功后 {@code sendAccepted} 会走生产发送路径，而纯 JVM 里没有通道
-     * （未注册时它抛错、异常还会被 submit 的兜底捕获成拒绝码）。真发送在 {@code sendSafely} 的 catch 里
-     * 被吞成一行 WARN。
-     */
-    private static void installChannel() throws Exception {
+    /** 进程级静态通道字段；用例前后由 {@link #captureChannel()} / {@link #releaseActiveJob()} 快照还原。 */
+    private Object channelBefore;
+
+    private static Field channelField() throws Exception {
         Field channel = BlueprintPlacementNetwork.class.getDeclaredField("channel");
         channel.setAccessible(true);
-        if (channel.get(null) == null) {
-            channel.set(null, U.allocateInstance(Class.forName("club.heiqi.uilib.net.api.NetChannel")));
-        }
+        return channel;
+    }
+
+    /**
+     * 注入一个哑网络通道：受理成功后 {@code sendAccepted} 会走生产发送路径，而纯 JVM 里没有通道。
+     * 真发送在 {@code sendSafely} 的 catch 里被吞成一行 WARN。**用完必须还原**——它是进程级静态字段，
+     * 不还原会让后面的用例（例如「通道未就绪」的假拒绝用例）读到别的用例留下的通道。
+     */
+    private static void installChannel() throws Exception {
+        channelField().set(null, U.allocateInstance(Class.forName("club.heiqi.uilib.net.api.NetChannel")));
+    }
+
+    /** 模拟「通道未就绪」（未注册）：{@code requireRegistered()} 会抛。 */
+    private static void removeChannel() throws Exception {
+        channelField().set(null, null);
     }
 
     private static Object readField(Object target, String name) throws Exception {
@@ -336,6 +445,19 @@ public class PlacementPlatformWiringTest {
 
     private static TickEvent.ServerTickEvent tick() {
         return new TickEvent.ServerTickEvent(TickEvent.Phase.START);
+    }
+
+    /** 控制域拒绝回执的记录器（原因码可断言）。 */
+    private static final class RejectionRecorder implements CancelRejection {
+
+        private CancelRejected rejected;
+        private int calls;
+
+        @Override
+        public void rejected(CancelRejected rejected) {
+            this.rejected = rejected;
+            this.calls++;
+        }
     }
 
     /** 记录之后抛异常的回报端口：验证「端口异常不得改变作业终态」。 */
@@ -479,9 +601,16 @@ public class PlacementPlatformWiringTest {
         private boolean singlePlayer;
         private String owner;
         private ShellConfigManager manager;
+        /** 覆写 worldServerForDimension 的返回值：纯 JVM 里 FML 的 DimensionManager 没有已加载维度。 */
+        private WorldServer overrideWorld;
 
         private ShellServer() {
             super(null, null);
+        }
+
+        @Override
+        public WorldServer worldServerForDimension(int dimension) {
+            return overrideWorld;
         }
 
         @Override

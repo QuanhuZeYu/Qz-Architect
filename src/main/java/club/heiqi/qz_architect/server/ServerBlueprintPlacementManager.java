@@ -198,7 +198,16 @@ public final class ServerBlueprintPlacementManager {
                 completion.complete(new Result(request.getRequestId(), Status.SERVER_STORAGE_UNAVAILABLE, 0L));
                 return;
             }
-            BlueprintPlacementNetwork.sendAccepted(player, request.getRequestId());
+            // 受理回执是控制域的一帧，但**它的失败不得改变请求结论**：此前它直连网络层，通道未就绪时
+            // requireRegistered() 抛出的异常会被 submit 的兜底捕获成 BLUEPRINT_INVALID——玩家看到
+            // 「蓝图无效」的假拒绝，而作业其实已经在队列里跑，随后还会再收到一条终态回执
+            // （第 48 路审查 I1 实测：reports=[BLUEPRINT_INVALID, PLACEMENT_FAILED]、activeJob 非空）。
+            try {
+                BlueprintPlacementNetwork.sendAccepted(player, request.getRequestId());
+            } catch (RuntimeException | LinkageError failure) {
+                QzArchitect.LOG.error("Could not send the placement acceptance for request "
+                    + request.getRequestId() + "; the job keeps running", failure);
+            }
         } catch (StackOverflowError failure) {
             QzArchitect.LOG.warn(
                 "Rejected blueprint placement request {}: blueprint decoding blew the stack"
@@ -239,20 +248,21 @@ public final class ServerBlueprintPlacementManager {
      * @param player 发起玩家
      * @param cancel 中止请求
      */
-    public void cancel(EntityPlayerMP player, Cancel cancel) {
+    public void cancel(EntityPlayerMP player, Cancel cancel, CancelRejection rejection) {
         PlacementJob job = activeJob;
         if (job == null) {
-            rejectCancel(player, cancel.getRequestId(), PlacementCancelPolicy.REASON_NO_JOB);
+            rejection.rejected(new CancelRejected(cancel.getRequestId(), PlacementCancelPolicy.REASON_NO_JOB));
             return;
         }
         if (!job.matchesRequest(cancel.getRequestId())) {
-            rejectCancel(player, cancel.getRequestId(), PlacementCancelPolicy.REASON_ID_MISMATCH);
+            rejection.rejected(
+                new CancelRejected(cancel.getRequestId(), PlacementCancelPolicy.REASON_ID_MISMATCH));
             return;
         }
         if (job.requestCancel()) {
             return;
         }
-        rejectCancel(player, cancel.getRequestId(), PlacementCancelPolicy.REASON_WRITTEN);
+        rejection.rejected(new CancelRejected(cancel.getRequestId(), PlacementCancelPolicy.REASON_WRITTEN));
     }
 
     /**
@@ -278,10 +288,6 @@ public final class ServerBlueprintPlacementManager {
             dimensions.getSizeZ());
     }
 
-    private static void rejectCancel(EntityPlayerMP player, long requestId, int reason) {
-        BlueprintPlacementNetwork.sendCancelRejected(player, new CancelRejected(requestId, reason));
-    }
-
     @SubscribeEvent
     public void onServerTick(TickEvent.ServerTickEvent event) {
         if (event.phase != TickEvent.Phase.START || activeJob == null) {
@@ -293,6 +299,28 @@ public final class ServerBlueprintPlacementManager {
             activeJob.closeLedger();
             activeJob = null;
         }
+    }
+
+    /**
+     * 停机回滚抛出时的兜底留痕。
+     *
+     * <p>停机路径不能抛——抛出会让"停服"本身失败；同时必须①如实进日志（带 requestId 与作用域，
+     * 否则运维定位不到是哪次放置）、②**补一条留痕**，否则玩家下次登录看到地形被改回去过却收不到任何
+     * 告知，属静默数据变更。</p>
+     *
+     * <p>抽成独立方法是为了让这条兜底分支<b>可被仓内用例直接驱动</b>：第 48 路审查 I2 实测，把
+     * {@code incompleteRollbackNotice()} 换成 {@code null} 后全仓用例零反应——分支零覆盖就等于没有防线。</p>
+     */
+    static RollbackNotice incompleteStopNotice(PlacementJob job, Throwable failure) {
+        QzArchitect.LOG.error(
+            "Server-stop rollback for blueprint placement {} threw (scope {}..{});"
+                + " marking the rollback as incomplete",
+            new Object[] {
+                Long.valueOf(job.requestId()),
+                job.scopeDescription(),
+                failure
+            });
+        return job.incompleteRollbackNotice();
     }
 
     /**
@@ -336,19 +364,7 @@ public final class ServerBlueprintPlacementManager {
         try {
             notice = job.rollbackImmediatelyForServerStop();
         } catch (RuntimeException | LinkageError failure) {
-            // 最后一道兜底：账本读失败已在 rollbackImmediatelyForServerStop 内部按「回滚不完整」处置，
-            // 这里只兜住意料之外的运行时错误。停机路径不能抛——抛出会让"停服"本身失败；同时必须
-            // ①如实进日志（带 requestId 与作用域，否则运维定位不到是哪次放置）、②**补一条留痕**，
-            // 否则玩家下次登录看到地形被改回去过却收不到任何告知，属静默数据变更。
-            QzArchitect.LOG.error(
-                "Server-stop rollback for blueprint placement {} threw (scope {}..{});"
-                    + " marking the rollback as incomplete",
-                new Object[] {
-                    Long.valueOf(job.requestId()),
-                    job.scopeDescription(),
-                    failure
-                });
-            notice = job.incompleteRollbackNotice();
+            notice = incompleteStopNotice(job, failure);
         } finally {
             job.closeLedger();
             activeJob = null;
@@ -376,6 +392,21 @@ public final class ServerBlueprintPlacementManager {
         }
         for (RollbackNotice notice : RollbackNoticeStore.drainFor(
             world.getSaveHandler().getWorldDirectory(), player.getCommandSenderName())) {
+            try {
+                deliverRollbackNotice(player, notice);
+            } catch (RuntimeException | LinkageError failure) {
+                // 通知是尽力而为（见方法 javadoc），但 drainFor **一取即从盘上删除**：投递失败若逃出去，
+                // 该条留痕就永久静默丢失、且循环中断会让后面几条一起丢。这里只记 WARN 并写回，下次登录再试。
+                QzArchitect.LOG.warn("Could not deliver the rollback notice to "
+                    + player.getCommandSenderName(), failure);
+                RollbackNoticeStore.append(world.getSaveHandler().getWorldDirectory(), notice);
+            }
+        }
+    }
+
+    /** 单条停服回滚留痕的投递（文案里带维度与作用域 AABB，见 {@link #onPlayerLoggedIn}）。 */
+    private static void deliverRollbackNotice(EntityPlayerMP player, RollbackNotice notice) {
+        {
             player.addChatComponentMessage(new ChatComponentTranslation(
                 notice.isIncomplete()
                     ? "qz_architect.placement.rollback.notice_incomplete"
@@ -509,6 +540,21 @@ public final class ServerBlueprintPlacementManager {
     public interface Completion {
 
         void complete(Result result);
+    }
+
+    /**
+     * 控制域拒绝回执端口：与 {@link Completion} 同形——受理层只产出「拒绝结论 + 原因码」，
+     * 怎么送由调用方决定。
+     *
+     * <p>为什么必须抽出来：{@code CANCEL_REJECTED} 的原因码此前只活在发往客户端的那一帧里，
+     * 仓内没有任何用例能断言三条分支（无在途作业 / id 不符 / 已越过写入边界）各自报的是哪个码——
+     * 第 48 路审查 I3 实测：把 {@code REASON_ID_MISMATCH} 换成 {@code REASON_NO_JOB}、
+     * {@code REASON_NO_JOB} 换成 {@code REASON_WRITTEN}，全仓用例零反应，而真实后果是客户端按错误原因
+     * 给玩家提示（「没有在途作业」与「id 不符」对玩家的下一步动作完全不同）。</p>
+     */
+    public interface CancelRejection {
+
+        void rejected(CancelRejected rejected);
     }
 
     // 可见性为包内：同包用例（PlacementStageWireCodeTest）要按名字核对线上码表，
@@ -1106,7 +1152,7 @@ public final class ServerBlueprintPlacementManager {
         private static void logSkippedLedgerRecords(String what, int unreadable) {
             if (unreadable > 1) {
                 QzArchitect.LOG.error("Blueprint " + what + " skipped " + (unreadable - 1)
-                    + " further unreadable ledger record(s) in this batch");
+                    + " further unreadable ledger record(s) in this batch (total " + unreadable + ")");
             }
         }
 
@@ -1114,7 +1160,7 @@ public final class ServerBlueprintPlacementManager {
         private static void logUnnotifiedBlocks(int unnotified) {
             if (unnotified > 1) {
                 QzArchitect.LOG.warn("Skipped " + (unnotified - 1)
-                    + " further blueprint block update notification(s) in this batch");
+                    + " further blueprint block update notification(s) in this batch (total " + unnotified + ")");
             }
         }
 
@@ -1338,9 +1384,12 @@ public final class ServerBlueprintPlacementManager {
 
         private void complete(Status status) {
             // 终态先落定，再投影到统一生命周期，最后回报。两件事解耦（第 47 路审查 F2/F4）：
-            // 生命周期投影是内部记账、回报是作业结论，任何一方失败都不该吞掉另一方，更不该让异常
-            // 穿出 tick 循环——一旦穿出，onServerTick 里「释放账本 + 清空 activeJob」那段就被跳过，
-            // 作业已是终态却仍占着队列（永久 BUSY），账本临时件也一起泄漏。
+            // 生命周期投影是内部记账、回报是作业结论，任何一方失败都不该吞掉另一方。
+            // **口径订正（第 48 路审查 I4 实测）**：不吞回报异常时，异常只穿出**当前这一个 tick**——
+            // 下一 tick 的 onServerTick 照常 closeLedger + 释放 activeJob（实测 escaped=1、firstEscapeTick=0、
+            // activeJob=NULL），所以此前写的「永久 BUSY + 账本临时件泄漏」是把后果说满了。真实代价是
+            // ①服务端零日志（玩家只能等客户端 30 s 本地超时）、②那一帧终态回执永久丢失、
+            // ③异常穿进 tick 循环本身就不该发生。
             stage = Stage.DONE;
             try {
                 settle(settlementOf(status));
