@@ -134,8 +134,6 @@ public final class BlueprintPlacementProtocol {
         STATE_NOT_ALLOWED(3),
         /** 填充批次号不递增：重复投递的旧批次，不产生第二次材料搬运。 */
         STALE_BATCH(4),
-        /** 该操作码已在协议里定义，但执行体尚未落地（分批实施期间的明确拒绝，不静默丢弃）。 */
-        NOT_IMPLEMENTED(5),
         BLUEPRINT_INVALID(6),
         BLUEPRINT_TOO_LARGE(7),
         MALFORMED_BLUEPRINT(8),

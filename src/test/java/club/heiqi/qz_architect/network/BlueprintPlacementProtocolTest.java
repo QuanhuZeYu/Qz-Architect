@@ -218,7 +218,6 @@ public class BlueprintPlacementProtocolTest {
         assertEquals(2, Status.OWNER_ONLY.getCode());
         assertEquals(3, Status.STATE_NOT_ALLOWED.getCode());
         assertEquals(4, Status.STALE_BATCH.getCode());
-        assertEquals(5, Status.NOT_IMPLEMENTED.getCode());
         List<Integer> seen = new ArrayList<Integer>();
         for (Status status : Status.values()) {
             assertTrue("结果码不得重复：" + status, !seen.contains(Integer.valueOf(status.getCode())));

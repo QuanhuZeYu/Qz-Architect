@@ -18,7 +18,6 @@ import club.heiqi.qz_architect.integration.minecraft.BlockIdentityResolver;
 import club.heiqi.qz_architect.integration.minecraft.LegacyBlockStateAdapter.ResolvedState;
 import club.heiqi.qz_architect.integration.minecraft.MaterialIdentities;
 import club.heiqi.qz_architect.integration.minecraft.MaterialRequirements;
-import club.heiqi.qz_architect.integration.minecraft.MinecraftTileEntityDataAdapter;
 import club.heiqi.qz_architect.integration.minecraft.PlacementItemCostResolver;
 import club.heiqi.qz_architect.integration.minecraft.PlacementStateResolver;
 import club.heiqi.qz_architect.integration.minecraft.RequiredItemStack;
@@ -30,6 +29,7 @@ import club.heiqi.qz_architect.server.ServerProjectionRegistry.ProjectionJob;
 import club.heiqi.qz_architect.server.ServerProjectionRegistry.ProjectionSettled;
 import net.minecraft.entity.item.EntityItem;
 import net.minecraft.entity.player.EntityPlayerMP;
+import net.minecraft.init.Blocks;
 import net.minecraft.item.ItemStack;
 import net.minecraft.world.WorldServer;
 
@@ -87,7 +87,6 @@ final class RemovalJob implements ProjectionJob {
     private final PlacementBounds bounds;
     private final ScopedPlacementCursor cursor;
     private final PlacementStateResolver stateAdapter;
-    private final MinecraftTileEntityDataAdapter tileEntityAdapter;
     private final PlacementItemCostResolver itemCostResolver;
     private final ProjectionSettled settled;
     /** 回滚依据：整页溢出到临时文件的有界存储（与建造共用同一实现）。 */
@@ -100,11 +99,15 @@ final class RemovalJob implements ProjectionJob {
     private Status failureStatus;
     private boolean aborted;
     private boolean sweepStarted;
+    /** 交付是否已经开始（开始了就不再回滚世界，见 deliver 与 fail）。 */
+    private boolean deliverStarted;
     private boolean rollbackFailed;
     private long positionIndex;
     private long originalIndex;
     private long sweptBlocks;
     private long stageBudgetNanos = ServerProjectionRegistry.STAGE_BUDGET_NANOS;
+    /** 进度帧节流计数（阶段未变化时每 PROGRESS_TICKS_PER_FRAME tick 才广播一次）。 */
+    private int progressTicks;
 
     RemovalJob(
         EntityPlayerMP player,
@@ -114,7 +117,6 @@ final class RemovalJob implements ProjectionJob {
         PlacementBounds bounds,
         BlockIdentityResolver blockIdentity,
         PlacementStateResolver stateAdapter,
-        MinecraftTileEntityDataAdapter tileEntityAdapter,
         PlacementItemCostResolver itemCostResolver,
         ProjectionSettled settled) throws IOException {
         this.player = player;
@@ -123,7 +125,6 @@ final class RemovalJob implements ProjectionJob {
         this.cursor = cursor;
         this.bounds = bounds;
         this.stateAdapter = stateAdapter;
-        this.tileEntityAdapter = tileEntityAdapter;
         this.itemCostResolver = itemCostResolver;
         this.settled = settled;
         // 账本必须在受理点就能建出来：建不出来 = 这次移除没有安全网（清掉的块还原不了）
@@ -210,7 +211,14 @@ final class RemovalJob implements ProjectionJob {
                     // 这一格当初是收过费的：清掉就要还（按格累计，最后按身份合并成每种一堆）
                     dropped.add(cost);
                 }
-                world.setBlockToAir(x, y, z);
+                // 先摘 TE 再置空：直接置空会走原版 breakBlock（箱子 / 熔炉…）把容器内容物掉出来，
+                // 而这类方块的材料成本已经计进本次返还 —— 等于多给玩家一份
+                //（独立审查 javap 实证：Chunk.func_150807_a 先 breakBlock 再 removeTileEntity）。
+                world.removeTileEntity(x, y, z);
+                // flags=0：不触发邻居级联——火把 / 沙 / 流体被连带破坏后不在账本里，回滚不回来
+                world.setBlock(x, y, z, Blocks.air, 0, 0);
+                // flags=0 同时不通知客户端，因此按本仓既有做法（BuildJob 有专门的 notify 相位）补通知
+                world.markBlockForUpdate(x, y, z);
                 if (!world.isAirBlock(x, y, z)) {
                     failAt(Status.PLACEMENT_FAILED, x, y, z);
                     return;
@@ -227,12 +235,19 @@ final class RemovalJob implements ProjectionJob {
     /**
      * 交付：把累计到的物品按身份合并成<b>每种一个堆</b>（允许超过单堆上限），掉在发起者位置。
      *
+     * <p><b>返还的是什么</b>：每格发的是<b>蓝图侧</b>的 TE NBT（{@code slot.getTileEntityData()}），
+     * 不是世界容器的当前内容——判定取宽松档（只比"有没有 TE"），因此玩家改装过的容器照样会被清扫，
+     * 箱子里玩家自己放的东西由原版 {@code breakBlock} 掉落（见清扫处的说明），两者是不同的两批。</p>
+     *
      * <p><b>先对账再发</b>：容器只在建造成功收口时被扣。中止（取消 / 再编辑）与失败回滚路径上，
      * 已经建成的那批方块的材料账<b>还挂在容器里</b>，而清扫又把它们的成本算了一遍——两份都发就是
      * 同一批材料发两遍。{@link #reconcileRefund} 负责把这两份并成一份，容器剩下的余额也一并返还
      *（投影马上要从表里消失，留着就是销毁）。</p>
      */
     private void deliver() {
+        // **过点不回滚**：交付一旦开始，已发出的物品收不回来；此时若因中途异常去回滚世界，
+        // 结果就是"物品发了、世界还原"——凭空造物。fail() 据此不再进回滚链。
+        deliverStarted = true;
         MaterialBuffer buffer = projection.getBuffer();
         MaterialRequirements extra = reconcileRefund(dropped, buffer);
         for (MaterialRequirements.Entry entry : extra.entries()) {
@@ -332,6 +347,8 @@ final class RemovalJob implements ProjectionJob {
                 if (!original.restoreBlock(world)) {
                     rollbackFailed = true;
                 }
+                // 还原走的是 flags=0：不补通知的话，客户端会一直显示"被清掉"的样子
+                world.markBlockForUpdate(original.getX(), original.getY(), original.getZ());
             } catch (IOException | RuntimeException | LinkageError failure) {
                 rollbackFailed = true;
                 QzArchitect.LOG.error("Removal rollback could not process ledger record " + readIndex, failure);
@@ -360,8 +377,15 @@ final class RemovalJob implements ProjectionJob {
     }
 
     /** 观测域进度：与建造同一条 realtime 通道、同一个投影读数。 */
+    /**
+     * 观测域进度：阶段变化必发，阶段内每 {@link ServerProjectionRegistry#PROGRESS_TICKS_PER_FRAME}
+     * tick 发一次——逐 tick 广播会把包量顶到 20/s，而进度是可丢的观测事件（与 BuildJob 同口径）。
+     */
     private void publishProgress() {
         projection.setProgress(positionIndex, cursor.getVolume());
+        if (progressTicks++ % ServerProjectionRegistry.PROGRESS_TICKS_PER_FRAME != 0) {
+            return;
+        }
         BlueprintPlacementNetwork.broadcastProgress(new Progress(
             projection.getId(), positionIndex, cursor.getVolume()));
     }
@@ -420,6 +444,15 @@ final class RemovalJob implements ProjectionJob {
             return;
         }
         failureStatus = status;
+        if (deliverStarted) {
+            // 交付已经开始：已发出的物品收不回来，此时回滚世界等于"物品发了、世界却还原"（凭空造物）。
+            // 如实留 ERROR 并按失败码收口，让运维能定位这次不完全的收尾。
+            QzArchitect.LOG.error("Removal of projection " + projection.getId()
+                + " failed after the delivery had started (" + status
+                + "); the swept world stays swept and the already dropped items stay dropped");
+            complete(status);
+            return;
+        }
         if (sweepStarted) {
             // 已经动过世界：必须回滚（先区块收尾，再逐条还原）
             originalIndex = originals.size() - 1L;
@@ -494,6 +527,7 @@ final class RemovalJob implements ProjectionJob {
                 if (!original.restoreBlock(world)) {
                     failed = true;
                 }
+                world.markBlockForUpdate(original.getX(), original.getY(), original.getZ());
             } catch (IOException | RuntimeException | LinkageError failure) {
                 failed = true;
                 QzArchitect.LOG.error("Server-stop removal rollback could not process record " + index, failure);

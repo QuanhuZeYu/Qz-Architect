@@ -21,6 +21,7 @@ import club.heiqi.qz_architect.server.ServerProjectionRegistry.ProjectionJob;
 import club.heiqi.qz_architect.server.ServerProjectionRegistry.ProjectionSettled;
 import net.minecraft.block.Block;
 import net.minecraft.entity.player.EntityPlayerMP;
+import net.minecraft.init.Blocks;
 import net.minecraft.world.WorldServer;
 
 /**
@@ -79,6 +80,8 @@ final class MovingJob implements ProjectionJob {
     private long positionIndex;
     private long movedBlocks;
     private long stageBudgetNanos = ServerProjectionRegistry.STAGE_BUDGET_NANOS;
+    /** 进度帧节流计数（阶段未变化时每 PROGRESS_TICKS_PER_FRAME tick 才广播一次）。 */
+    private int progressTicks;
 
     MovingJob(
         EntityPlayerMP player,
@@ -222,6 +225,11 @@ final class MovingJob implements ProjectionJob {
                 TileEntityData data = tileEntityAdapter.capture(world, sx, sy, sz);
                 originals.capture(world, sx, sy, sz);
                 originals.capture(world, tx, ty, tz);
+                // 摘掉目标格原有的 TE（force 覆盖时）：方块替换同样会走原版 breakBlock 把原内容物
+                // 掉出来，而回滚又会按账本把容器连内容一起还原 —— 掉落物与还原内容是同一批。
+                world.removeTileEntity(tx, ty, tz);
+                // flags=0：不触发邻居级联。级联破坏（火把 / 沙 / 流体）不在账本里，回滚不回来，
+                // 因此搬运主动把级联关掉，客户端通知在下面补。
                 world.setBlock(tx, ty, tz, block, metadata, 0);
                 if (world.getBlock(tx, ty, tz) != block) {
                     failAt(Status.PLACEMENT_FAILED, tx, ty, tz);
@@ -231,7 +239,13 @@ final class MovingJob implements ProjectionJob {
                     failAt(Status.PLACEMENT_FAILED, tx, ty, tz);
                     return;
                 }
-                world.setBlockToAir(sx, sy, sz);
+                world.markBlockForUpdate(tx, ty, tz);
+                // 源格：**先摘 TE 再置空**。直接置空会让原版 breakBlock（箱子 / 熔炉…）把容器内容物
+                // 掉出来，而内容物刚刚已经复制到目标格 —— 一次搬运等于复制一份
+                //（独立审查 javap 实证：Chunk.func_150807_a 先 breakBlock 再 removeTileEntity）。
+                world.removeTileEntity(sx, sy, sz);
+                world.setBlock(sx, sy, sz, Blocks.air, 0, 0);
+                world.markBlockForUpdate(sx, sy, sz);
                 movedBlocks++;
             }
             positionIndex++;
@@ -250,6 +264,8 @@ final class MovingJob implements ProjectionJob {
                 if (!original.restoreBlock(world)) {
                     rollbackFailed = true;
                 }
+                // 还原走的是 flags=0：不补通知的话，客户端会一直显示"已搬走"的样子
+                world.markBlockForUpdate(original.getX(), original.getY(), original.getZ());
             } catch (IOException | RuntimeException | LinkageError failure) {
                 rollbackFailed = true;
                 QzArchitect.LOG.error("Move rollback could not process ledger record " + index, failure);
@@ -272,8 +288,15 @@ final class MovingJob implements ProjectionJob {
         complete(rollbackFailed ? Status.ROLLBACK_FAILED : failureStatus);
     }
 
+    /**
+     * 观测域进度：阶段变化必发，阶段内每 {@link ServerProjectionRegistry#PROGRESS_TICKS_PER_FRAME}
+     * tick 发一次——逐 tick 广播会把包量顶到 20/s，而进度是可丢的观测事件（与 BuildJob 同口径）。
+     */
     private void publishProgress() {
         projection.setProgress(positionIndex, sourceCursor.getVolume());
+        if (progressTicks++ % ServerProjectionRegistry.PROGRESS_TICKS_PER_FRAME != 0) {
+            return;
+        }
         BlueprintPlacementNetwork.broadcastProgress(new Progress(
             projection.getId(), positionIndex, sourceCursor.getVolume()));
     }
@@ -409,6 +432,7 @@ final class MovingJob implements ProjectionJob {
                 if (!original.restoreBlock(world)) {
                     failed = true;
                 }
+                world.markBlockForUpdate(original.getX(), original.getY(), original.getZ());
             } catch (IOException | RuntimeException | LinkageError failure) {
                 failed = true;
                 QzArchitect.LOG.error("Server-stop move rollback could not process record " + index, failure);

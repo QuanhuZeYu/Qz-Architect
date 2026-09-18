@@ -288,12 +288,6 @@ public class PlacementPlatformWiringTest {
     }
 
     /**
-     * 协议里已定义、执行体尚未落地的操作必须<b>明确回"未实现"</b>，不得静默成功。
-     *
-     * <p>分批实施期间这是唯一的诚实做法：沉默会让客户端以为操作生效，而世界与投影都没变。</p>
-     */
-
-    /**
      * 填充批次号必须严格递增：重复投递的旧批次不产生第二次建造。
      *
      * <p>幂等键是"投影 id + 批次号"，网络层不保证去重，因此这条只能在业务侧钉。</p>
@@ -779,6 +773,38 @@ public class PlacementPlatformWiringTest {
             assertNotNull("投影必须被装载", loaded);
             assertEquals("在途态必须退回待填充：" + state, ProjectionState.MARKED, loaded.getState());
         }
+    }
+
+    /**
+     * <b>移动是归属者专属</b>——与移除同形的判定。
+     *
+     * <p>此前这条没有任何防线：独立审查变异实测，删掉移动的归属判定后全仓用例全绿（移除的那条有防线）。
+     * 破坏性操作限归属者是不变量 P2 的另一面，缺防线意味着它可以被静默改掉。</p>
+     */
+    @Test
+    public void moveIsRejectedForNonOwners() throws Exception {
+        File dir = temporaryDirectory();
+        ShellWorld world = world(0, dir);
+        ShellPlayer player = player(server("tester"), world, "tester", 0);
+        ShellPlayer stranger = player(server("tester"), world, "stranger", 0);
+        ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
+        ServerBlueprintLimitRegistry.getInstance().acceptRequest(stranger, 1 << 20);
+        useWorldDirectory(dir);
+
+        ReceiptRecorder created = new ReceiptRecorder();
+        manager().create(player, createRequest(0, false), created);
+        long id = created.receipt.getProjectionId();
+
+        ReceiptRecorder foreign = new ReceiptRecorder();
+        manager().operate(stranger, OperationRequest.move(
+            id, 64, 64, 64, OrthogonalTransform.identity(), null), foreign);
+
+        assertEquals("移动只限归属者", Status.OWNER_ONLY, foreign.status());
+        assertEquals("被拒绝的移动不得改变锚点", 0,
+            projectionsOf(manager()).get(Long.valueOf(id)).getOriginX());
+        assertEquals("被拒绝的移动不得改变状态", ProjectionState.MARKED,
+            projectionsOf(manager()).get(Long.valueOf(id)).getState());
+        assertTrue("被拒绝的移动不得留在途作业", jobsOf(manager()).isEmpty());
     }
 
     /** 终态回执端口的记录器。 */

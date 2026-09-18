@@ -115,7 +115,7 @@ public final class ServerProjectionRegistry {
     static final long MIN_STAGE_BUDGET_NANOS = 1_000_000L;
 
     /** 阶段未变化时的进度发送间隔（tick）；阶段变化必发。 */
-    private static final int PROGRESS_TICKS_PER_FRAME = 5;
+    static final int PROGRESS_TICKS_PER_FRAME = 5;
     private static final ServerProjectionRegistry INSTANCE = new ServerProjectionRegistry();
 
     /**
@@ -404,10 +404,9 @@ public final class ServerProjectionRegistry {
     /**
      * 投影操作（C2S 指令域）。
      *
-     * <p>五个操作码在协议里一次定义完整（蓝图 §3.2）；执行体随批次落地——尚未实现的操作
-     * <b>明确回 {@link Status#NOT_IMPLEMENTED}</b>，不静默丢弃（拒绝必须带原因）。
-     * 当前已落地：填充建造、取消投影、再编辑；「移除投影」与「移动」随批 B 一起做
-     *（两者共用"流式匹配遍历作用域"机制：服务端不追踪已放置的块）。</p>
+     * <p>五个操作码在协议里一次定义完整（蓝图 §3.2），<b>执行体已全部落地</b>：填充建造、取消投影、
+     * 移除投影（匹配式遍历清扫 + 材料掉落返还）、再编辑、移动（投影连同已建造的块一起搬）。
+     * 拒绝一律带原因，不静默丢弃。</p>
      *
      * @param player  发起玩家
      * @param request 操作请求
@@ -595,11 +594,7 @@ public final class ServerProjectionRegistry {
                 Operation.CANCEL, Status.SERVER_STORAGE_UNAVAILABLE, projection.getId()));
             return;
         }
-        ProjectionJob job = jobs.remove(Long.valueOf(projection.getId()));
-        if (job != null) {
-            job.abortWithoutRollback();
-            job.closeLedger();
-        }
+        abortInFlight(projection);
         // **容器里的材料不退还**（蓝图 §1.2 定案：取消投影对材料"不动"）。取消是"我不要了"，
         // 返还材料属于「移除投影」的语义（批 B）。这里如实销毁，并在回执文案里写明，不让玩家
         // 以为材料还在。已知取舍：权限默认开放意味着任何玩家都能用自己的材料填充他人的投影，
@@ -631,11 +626,7 @@ public final class ServerProjectionRegistry {
             receiptQuietly(sink, operationReceipt(Operation.REEDIT, Status.OWNER_ONLY, projection.getId()));
             return;
         }
-        ProjectionJob job = jobs.remove(Long.valueOf(projection.getId()));
-        if (job != null) {
-            job.abortWithoutRollback();
-            job.closeLedger();
-        }
+        abortInFlight(projection);
         if (projection.getState() != ProjectionState.MARKED) {
             projection.setState(ProjectionState.MARKED);
             // 进度是运行态读数：没有执行器在推进了，留着上一轮的数字只会误导
@@ -669,11 +660,7 @@ public final class ServerProjectionRegistry {
             receiptQuietly(sink, operationReceipt(Operation.REMOVE, Status.OWNER_ONLY, projection.getId()));
             return;
         }
-        ProjectionJob running = jobs.remove(Long.valueOf(projection.getId()));
-        if (running != null) {
-            running.abortWithoutRollback();
-            running.closeLedger();
-        }
+        abortInFlight(projection);
         if (player.worldObj == null
             || player.dimension != projection.getDimension()
             || !(player.worldObj instanceof WorldServer)) {
@@ -708,7 +695,6 @@ public final class ServerProjectionRegistry {
                 bounds,
                 MinecraftBlockIdentity.INSTANCE,
                 stateAdapter,
-                tileEntityAdapter,
                 new PlacementItemCostResolver(),
                 new ProjectionSettled() {
 
@@ -764,11 +750,7 @@ public final class ServerProjectionRegistry {
             receiptQuietly(sink, operationReceipt(Operation.MOVE, Status.OWNER_ONLY, projection.getId()));
             return;
         }
-        ProjectionJob running = jobs.remove(Long.valueOf(projection.getId()));
-        if (running != null) {
-            running.abortWithoutRollback();
-            running.closeLedger();
-        }
+        abortInFlight(projection);
         if (player.worldObj == null
             || player.dimension != projection.getDimension()
             || !(player.worldObj instanceof WorldServer)) {
@@ -961,6 +943,28 @@ public final class ServerProjectionRegistry {
         }
         broadcastView();
         notifySettled(player, Operation.REMOVE, projectionId, reported, detail);
+    }
+
+    /**
+     * 中止一份在途作业（被另一个投影级操作接管时）。
+     *
+     * <p><b>为什么不回滚</b>：这是既定裁定——取消投影不动世界、已建造的块留在原地。</p>
+     *
+     * <p><b>为什么必须留痕</b>：中止不回滚也不发终态回执，若连日志都没有，"移动被中途打断"留下的
+     * 半搬世界、"移除被中途打断"留下的已清扫区块就没有任何记录（独立审查把这列为重要项）。
+     * 这里至少把作业种类、作用域与请求 id 记进日志，让运维能定位停在中间态的那一次操作。</p>
+     */
+    private void abortInFlight(Projection projection) {
+        ProjectionJob running = jobs.remove(Long.valueOf(projection.getId()));
+        if (running == null) {
+            return;
+        }
+        QzArchitect.LOG.warn("Projection " + projection.getId() + " had an in-flight job ("
+            + running.getClass().getSimpleName() + ", scope " + running.scopeDescription()
+            + ", request " + running.requestId() + ") aborted without rollback by a new operation;"
+            + " the world may be left partly written");
+        running.abortWithoutRollback();
+        running.closeLedger();
     }
 
     /**
@@ -1410,10 +1414,10 @@ public final class ServerProjectionRegistry {
     /**
      * 在途投影作业的公共面：注册表的推进、取消与停机回滚都只经这里。
      *
-     * <p><b>为什么要有它</b>：投影作业已经有两类——建造（{@link BuildJob}）与移除
-     * （{@link RemovalJob}）——而注册表对"在途作业"做的事与作业种类无关：按预算推进、取消时中止、
-     * 停机时同步回滚并留痕。让 {@code jobs} 表存这个接口，注册表就不必为每种作业各写一份调度代码
-     *（那也是"第三类作业出现时"最容易长歪的地方）。</p>
+     * <p><b>为什么要有它</b>：投影作业已有三类——建造（{@link BuildJob}）、移除（{@link RemovalJob}）
+     * 与移动（{@link MovingJob}）——而注册表对"在途作业"做的事与作业种类无关：按预算推进、
+     * 被别的投影级操作接管时中止、停机时同步回滚并留痕。让 {@code jobs} 表存这个接口，
+     * 注册表就不必为每种作业各写一份调度代码。</p>
      */
     interface ProjectionJob {
 
@@ -1423,7 +1427,7 @@ public final class ServerProjectionRegistry {
         /** 写入本 tick 的时间预算（注册表按在途作业数均分后调用）。 */
         void setStageBudgetNanos(long budgetNanos);
 
-        /** 中止推进且<b>不回滚</b>已写入的世界（取消投影 / 再编辑时调用）。 */
+        /** 中止推进且<b>不回滚</b>已写入的世界（取消 / 再编辑 / 移除 / 移动四个入口都会调）。 */
         void abortWithoutRollback();
 
         /** 释放回滚账本的临时件。 */
