@@ -138,10 +138,13 @@ public final class BlueprintPlacementNetwork {
      * @param detail 明细
      */
     public static void sendPreflightDetail(EntityPlayerMP player, PreflightDetail detail) {
-        if (player == null || detail == null) {
+        if (player == null || detail == null || channel == null) {
+            // 观测域快照：通道缺失时静默丢弃，与 sendProgress / sendLimitResult 同一条既有规则。
+            // 这里此前调 requireRegistered() —— 于是「通道没就绪」会把预检相位直接炸成 PLACEMENT_FAILED，
+            // 即观测域帧的缺失改变了作业结果（违反 I4）。实测依据：仓内用例不注册任何通道，
+            // 该守卫缺失时全部 9 条放置流水线用例都在 PREFLIGHT 变成 DONE/PLACEMENT_FAILED。
             return;
         }
-        requireRegistered();
         sendSafely(player, "preflight detail", detail.getRequestId(), new FrameEncoder() {
 
             @Override

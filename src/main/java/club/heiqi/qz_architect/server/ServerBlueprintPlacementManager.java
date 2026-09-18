@@ -177,7 +177,8 @@ public final class ServerBlueprintPlacementManager {
                     stateAdapter,
                     tileEntityAdapter,
                     PlacementModeAdapterFactory.forPlayer(player),
-                    new PlacementItemCostResolver());
+                    new PlacementItemCostResolver(),
+                    result -> BlueprintPlacementNetwork.sendResult(player, result));
             } catch (IOException failure) {
                 // 回滚依据（溢出账本）建不出来 = 这次放置没有安全网，**必须拒绝**。
                 // 单独状态码：文案指向"服务端存储"而不是"蓝图无效"，否则玩家会反复缩小蓝图重试
@@ -490,6 +491,21 @@ public final class ServerBlueprintPlacementManager {
         }
     }
 
+    /**
+     * 终态回报端口：作业只<b>产出</b>终态，怎么送由服务端层决定（与捕获侧
+     * {@code ServerBlueprintCaptureManager.Completion} 同形）。
+     *
+     * <p>为什么必须把它从作业里抽出来：此前作业收口时直接调
+     * {@code BlueprintPlacementNetwork.sendResult}，终态码只活在那个 S2C 包里，仓内纯 JVM 用例只能读到
+     * 「回滚前的失败码」{@code failureStatus}——于是「回滚没还原时如实报 {@link Status#ROLLBACK_FAILED}」
+     * 这条分支在仓内<b>无法被断言</b>（独立审查实测：把终态码写死成 {@code failureStatus}，全仓用例零反应）。
+     * 抽出端口后，用例把真实作业接进真实消费链读终态，接回网络层仍由 {@code submit} 一步完成。</p>
+     */
+    interface Completion {
+
+        void complete(Result result);
+    }
+
     // 可见性为包内：同包用例（PlacementStageWireCodeTest）要按名字核对线上码表，
     // 那是跨端契约，必须能被独立核对（同包新增调用点仍需评审，生产代码不要绕开 submit 入口）
     static final class PlacementJob {
@@ -581,6 +597,8 @@ public final class ServerBlueprintPlacementManager {
         private final MinecraftTileEntityDataAdapter tileEntityAdapter;
         private final PlacementModeAdapter modeAdapter;
         private final PlacementItemCostResolver itemCostResolver;
+        /** 终态回报端口；生产侧接网络层，用例侧接记录器（见 {@link Completion}）。 */
+        private final Completion completion;
         /**
          * 回滚依据：<b>有界存储</b>（整页溢出到临时文件），内存与作用域体积解耦。
          *
@@ -636,7 +654,8 @@ public final class ServerBlueprintPlacementManager {
             PlacementStateResolver stateAdapter,
             MinecraftTileEntityDataAdapter tileEntityAdapter,
             PlacementModeAdapter modeAdapter,
-            PlacementItemCostResolver itemCostResolver) throws IOException {
+            PlacementItemCostResolver itemCostResolver,
+            Completion completion) throws IOException {
             this.player = player;
             this.request = request;
             this.world = world;
@@ -647,6 +666,7 @@ public final class ServerBlueprintPlacementManager {
             this.tileEntityAdapter = tileEntityAdapter;
             this.modeAdapter = modeAdapter;
             this.itemCostResolver = itemCostResolver;
+            this.completion = completion;
             // 回滚依据的溢出件在作业建立时就创建：拿不到世界目录或建不出临时件时**不该开始作业**
             // （回滚依据缺失 = 失败事务无法还原），这一失败挡在受理点，由 submit 的兜底映射成状态码
             this.originals = new RollbackLedger(world.getSaveHandler().getWorldDirectory().toPath(), blockIdentity);
@@ -1070,14 +1090,21 @@ public final class ServerBlueprintPlacementManager {
         private void rollback(int budget) throws IOException {
             int processed = 0;
             while (originalIndex >= 0L && processed < budget) {
-                RollbackLedger.Record original = originals.get(originalIndex--);
+                // **账本读取必须在 try 内**（审查报的 P9）。读失败若逃出本方法，会撞上 step() 的 catch
+                // → failWithDetail 的回滚系早退：它只置 rollbackFailed 就返回，本 tick 到此为止。游标虽靠
+                // originalIndex-- 前进了一格，但**本方法的批次预算被彻底绕过**——回滚链退化成每条记录各烧
+                // 一个 tick（实测 8 条记录 32 个 tick / 32 条异常栈，即 4N tick；巨构下与永不终结等价）。
+                // 移进 try 后，读失败与还原失败同等对待：如实记 rollbackFailed 并在批内走完。
+                long readIndex = originalIndex--;
                 try {
+                    RollbackLedger.Record original = originals.get(readIndex);
                     if (!original.restoreBlock(world)) {
                         rollbackFailed = true;
                     }
-                } catch (RuntimeException | LinkageError failure) {
+                } catch (IOException | RuntimeException | LinkageError failure) {
                     rollbackFailed = true;
-                    QzArchitect.LOG.error("Blueprint rollback threw at " + original.coordinates(), failure);
+                    QzArchitect.LOG.error("Blueprint rollback could not process ledger record " + readIndex,
+                        failure);
                 }
                 processed++;
             }
@@ -1090,14 +1117,16 @@ public final class ServerBlueprintPlacementManager {
         private void finalizeRollback(int budget) throws IOException {
             int processed = 0;
             while (originalIndex >= 0L && processed < budget) {
-                RollbackLedger.Record original = originals.get(originalIndex--);
+                long readIndex = originalIndex--;   // 同上（P9）：读失败必须在批内处理，别让预算被绕过
                 try {
+                    RollbackLedger.Record original = originals.get(readIndex);
                     if (!original.restoreData(world)) {
                         rollbackFailed = true;
                     }
-                } catch (RuntimeException | LinkageError failure) {
+                } catch (IOException | RuntimeException | LinkageError failure) {
                     rollbackFailed = true;
-                    QzArchitect.LOG.error("Blueprint rollback finalization threw at " + original.coordinates(), failure);
+                    QzArchitect.LOG.error("Blueprint rollback finalization could not process ledger record "
+                        + readIndex, failure);
                 }
                 processed++;
             }
@@ -1110,15 +1139,17 @@ public final class ServerBlueprintPlacementManager {
         private void verifyRollback(int budget) throws IOException {
             long limit = Math.min(originals.size(), originalIndex + budget);
             while (originalIndex < limit) {
-                RollbackLedger.Record original = originals.get(originalIndex++);
+                long readIndex = originalIndex++;
                 try {
+                    RollbackLedger.Record original = originals.get(readIndex);
                     if (!original.matchesStable(world)) {
                         rollbackFailed = true;
                         QzArchitect.LOG.error("Blueprint rollback verification failed at " + original.coordinates());
                     }
-                } catch (RuntimeException | LinkageError failure) {
+                } catch (IOException | RuntimeException | LinkageError failure) {
                     rollbackFailed = true;
-                    QzArchitect.LOG.error("Blueprint rollback verification threw at " + original.coordinates(), failure);
+                    QzArchitect.LOG.error("Blueprint rollback verification could not process ledger record "
+                        + readIndex, failure);
                 }
             }
             if (originalIndex == originals.size()) {
@@ -1130,18 +1161,24 @@ public final class ServerBlueprintPlacementManager {
         private void notifyChanges(int budget, boolean committed) throws IOException {
             long limit = Math.min(originals.size(), originalIndex + budget);
             while (originalIndex < limit) {
-                RollbackLedger.Record original = originals.get(originalIndex++);
+                // 本相位的读取同样必须在 try 内（P9 的第四个也是最后一个点，独立收尾时实测漏在这里）：
+                // 读失败逃出去会撞上 step() 的 catch——成功路径上它会**把一个已成功的放置拖进回滚链**
+                // （failWithDetail 在 NOTIFY 相位不早退），回滚路径上则退化成每条记录一个 tick。
+                // 语义上通知相位只做 markBlockForUpdate：本相位既有的容错口径就是「提交路径容忍通知失败、
+                // 回滚路径记为回滚不完整」，读取失败沿用同一口径，不再影响终态选择。
+                long readIndex = originalIndex++;
                 try {
+                    RollbackLedger.Record original = originals.get(readIndex);
                     if (world.getChunkProvider().chunkExists(original.getX() >> 4, original.getZ() >> 4)) {
                         world.markBlockForUpdate(original.getX(), original.getY(), original.getZ());
                     } else if (!committed) {
                         rollbackFailed = true;
                     }
-                } catch (RuntimeException | LinkageError failure) {
+                } catch (IOException | RuntimeException | LinkageError failure) {
                     if (!committed) {
                         rollbackFailed = true;
                     }
-                    QzArchitect.LOG.warn("Could not notify blueprint block update at " + original.coordinates(), failure);
+                    QzArchitect.LOG.warn("Could not notify blueprint block update at record " + readIndex, failure);
                 }
             }
             if (originalIndex != originals.size()) {
@@ -1254,11 +1291,11 @@ public final class ServerBlueprintPlacementManager {
         }
 
         private void complete(Status status) {
-            BlueprintPlacementNetwork.sendResult(
-                player,
-                new Result(request.getRequestId(), status, changedBlocks, detailFor(status)));
+            // 先落定终态、再回报（与捕获侧 finish 同序）：回报端口即使抛异常，作业也已经是终态，
+            // 不会卡在中间相位等不到清理
             stage = Stage.DONE;
             settle(settlementOf(status));
+            completion.complete(new Result(request.getRequestId(), status, changedBlocks, detailFor(status)));
         }
 
         /**

@@ -40,9 +40,12 @@ import club.heiqi.qz_architect.integration.minecraft.PlacementItemCostResolver;
 import club.heiqi.qz_architect.integration.minecraft.PlacementModeAdapterFactory;
 import club.heiqi.qz_architect.integration.minecraft.PlacementStateResolver;
 import club.heiqi.qz_architect.integration.minecraft.TransformedPlacementCursor;
-import club.heiqi.qz_architect.network.BlueprintPlacementNetwork;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.Request;
+import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.Result;
+import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.Status;
+import club.heiqi.qz_architect.server.ServerBlueprintPlacementManager.Completion;
 import club.heiqi.qz_architect.server.ServerBlueprintPlacementManager.PlacementJob;
+import club.heiqi.qz_architect.server.ServerBlueprintPlacementManager.PlacementJob.Stage;
 import cpw.mods.fml.common.gameevent.TickEvent;
 import net.minecraft.block.Block;
 import net.minecraft.entity.Entity;
@@ -69,15 +72,16 @@ import sun.misc.Unsafe;
  * {@link PlacementStateResolver} 端口后，本用例注入一个不碰注册表的解析器，用 MC 空壳（{@code Unsafe}
  * 分配、构造器不执行）驱动<b>真实作业类</b>。</p>
  *
- * <p><b>实测覆盖到哪一步（口径订正，独立审查指出过第一版注释过度声明）</b>：两个用例都止步于<b>预检相位</b>
- * ——{@code NOTHING_PLACEABLE}（全空气蓝图）与 {@code CONFLICT}（世界非空气）。「写入 → 校验 → 成功」那一段要经
- * 生产变换链（要求状态带 {@code LegacyBlockStateEncoding} 原版语义属性、并回退到 {@code Blocks.air}），纯 JVM 走不通。
- * 因此本类的承重面就是这两条终态路径 + 统一生命周期的收口语义；写入边界、回滚账本、停机回滚仍只能由实机覆盖。</p>
+ * <p><b>实测覆盖到哪一步（口径随能力订正过一次，以实测为准）</b>：第一版只有预检相位的两条终态路径；
+ * 记账端口（{@link BlockIdentityResolver}）与游标端口（{@link PlacementCursorSource}）落地后，本类已能推着真实作业
+ * 走完「预检 → 快照 → 写入 → 终局化 → 校验 → 通知 → 成功」，以及三条失败路径（写后冲突、终局化元数据不符、
+ * 校验相位抓到世界又被改动）与整条回滚链（含回滚不完整、账本读失败）。<b>仍不由本类覆盖</b>：真实方块注册表 /
+ * TE 语义（用 {@code FakeBlockIdentity} 与合成方块顶上）、{@code submit} 的受理校验、以及真实世界的持久化行为。</p>
  *
- * <p><b>边界（如实声明）</b>：① 世界恒为空（{@code isAirBlock} 恒真、写入是 no-op），所以不校验真实方块
- * 写入与回滚内容；② 走的是直接构造作业，<b>不覆盖</b> {@code submit} 的受理校验（作用域 / 上限 / 队忙 /
- * 区块预检）；③ 回执走的是生产发送路径，但纯 JVM 里没有网络通道，帧在 {@code sendSafely} 里被吞成 WARN
- * ——因此终态断言读的是作业自身字段与相位序列，不是线上帧。</p>
+ * <p><b>边界（如实声明）</b>：① 世界是空壳（{@code isAirBlock} 默认恒真、写入可按开关丢弃，用来制造「写失败」），
+ * 所以不校验真实方块写入与回滚内容；② 走的是直接构造作业，<b>不覆盖</b> {@code submit} 的受理校验
+ * （作用域 / 上限 / 队忙 / 区块预检）；③ 终态断言读的是作业的终态回报端口（{@link Completion}）——那正是生产侧接
+ * 网络层的同一个端口，因此「作业报了什么终态」被真实覆盖，「这一帧怎么编码上线」不在本类覆盖面内。</p>
  */
 public class PlacementJobTest {
 
@@ -85,6 +89,15 @@ public class PlacementJobTest {
 
     /** 账本用的方块身份替身（纯 JVM 里没有方块注册表；生产实现仍走注册表，见端口 javadoc）。 */
     private static final BlockIdentityResolver FAKE_IDENTITY = new FakeBlockIdentity();
+
+    /**
+     * 终态记录器：接在作业的终态回报端口上，每个用例一份。
+     *
+     * <p>为什么要有它：终态码此前只出现在发往玩家的那一帧里，而纯 JVM 没有网络通道——仓内因此只能读
+     * 「回滚前的失败码」{@code failureStatus}，{@code ROLLBACK_FAILED} 这条分支怎么改都没反应。
+     * 端口化之后，这里读到的就是生产路径上真实回报的那一份 {@link Result}。</p>
+     */
+    private final Recorder recorder = new Recorder();
 
     /** 空世界里的方块替身：只为让「解析结果」非空，不参与任何注册表查询。 */
     private static final Block SHELL_BLOCK = shellBlock();
@@ -113,8 +126,6 @@ public class PlacementJobTest {
         ShellWorld world = world(0, dir);
         ShellPlayer player = player(server, world, "tester", 0);
         ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
-        installDummyChannel();
-
         Request request = request(allAirBlueprint(16));
         PlacementJob job = job(player, world, request, state -> new ResolvedState(SHELL_BLOCK, 0));
 
@@ -149,8 +160,6 @@ public class PlacementJobTest {
         world.air = false;
         ShellPlayer player = player(server, world, "tester", 0);
         ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
-        installDummyChannel();
-
         PlacementJob job = job(player, world, request(allAirBlueprint(16)),
             state -> new ResolvedState(SHELL_BLOCK, 0));
 
@@ -180,14 +189,14 @@ public class PlacementJobTest {
         ShellWorld world = world(0, dir);
         ShellPlayer player = player(server, world, "tester", 0);
         ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
-        installDummyChannel();
-
         PlacementJob job = job(player, world, forcedRequest(), new FakeCursor(2, 2, 2),
             state -> new ResolvedState(SHELL_BLOCK, 0));
         drive(job, 64);
 
         assertEquals("写入 → 校验 → 通知必须真的走完", true, isDone(job));
         assertNull("成功路径不得留下失败码", readField(job, "failureStatus"));
+        assertEquals("成功必须恰好回报一次终态", 1, recorder.calls);
+        assertEquals("回报的终态码必须是 SUCCESS", Status.SUCCESS, recorder.result.getStatus());
         assertEquals("成功收口必须落到统一终态 DONE", BlueprintJobStage.DONE, lifecycleStage(job));
         assertEquals("八格都要被算作改动", 8L, readField(job, "changedBlocks"));
         assertEquals("空壳世界必须真的收到八次写入", 8, world.blocks.size());
@@ -212,8 +221,6 @@ public class PlacementJobTest {
         world.ignoreWrites = true;
         ShellPlayer player = player(server, world, "tester", 0);
         ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
-        installDummyChannel();
-
         PlacementJob job = job(player, world, forcedRequest(), new FakeCursor(2, 2, 2),
             state -> new ResolvedState(SHELL_BLOCK, 0));
 
@@ -232,6 +239,7 @@ public class PlacementJobTest {
             String.valueOf(readField(job, "failureStage")));
         assertEquals("世界里没被改过，所以回滚完整、终态沿用原始失败码", "PLACEMENT_FAILED",
             String.valueOf(readField(job, "failureStatus")));
+        assertEquals("回报的终态码必须与回滚结论一致", Status.PLACEMENT_FAILED, recorder.result.getStatus());
         assertEquals("失败收口", BlueprintJobStage.FAILED, lifecycleStage(job));
         job.closeLedger();
     }
@@ -251,8 +259,6 @@ public class PlacementJobTest {
         world.ignoreMetadata = true;
         ShellPlayer player = player(server, world, "tester", 0);
         ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
-        installDummyChannel();
-
         PlacementJob job = job(player, world, forcedRequest(), new FakeCursor(2, 2, 2),
             state -> new ResolvedState(SHELL_BLOCK, 1));
 
@@ -288,8 +294,6 @@ public class PlacementJobTest {
         ShellWorld world = world(0, dir);
         ShellPlayer player = player(server, world, "tester", 0);
         ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
-        installDummyChannel();
-
         Request request = new Request(13L, 0, 0, 64, 0, false, PlacementMode.STRICT,
             OrthogonalTransform.identity(), null, allAirBlueprintQuietly(16));
         PlacementJob job = job(player, world, request, new FakeCursor(2, 2, 2, true),
@@ -304,6 +308,141 @@ public class PlacementJobTest {
         assertEquals("写入相位必须重新判定冲突", "CONFLICT", String.valueOf(readField(job, "failureStatus")));
         assertEquals("冲突定位在写入相位", "APPLY", String.valueOf(readField(job, "failureStage")));
         job.closeLedger();
+    }
+
+    /**
+     * <b>校验相位必须抓到「终局化之后世界又被改动」</b>（审查的 M11「校验全关」就活在这里）。
+     *
+     * <p>做法：推到 VERIFY 相位后清空空壳世界——终局化已经通过，只有校验相位能发现不一致。
+     * 关掉校验后本用例会看到作业以成功收口，从而失败。</p>
+     */
+    @Test
+    public void verifyCatchesWorldChangesMadeAfterFinalize() throws Exception {
+        File dir = Files.createTempDirectory("placement-job-test").toFile();
+        ShellServer server = server("tester");
+        ShellWorld world = world(0, dir);
+        ShellPlayer player = player(server, world, "tester", 0);
+        ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
+        PlacementJob job = job(player, world, forcedRequest(), new FakeCursor(2, 2, 2),
+            state -> new ResolvedState(SHELL_BLOCK, 0));
+        for (int tick = 0; tick < 64 && !"VERIFY".equals(String.valueOf(readField(job, "stage"))); tick++) {
+            job.step();
+        }
+        assertEquals("必须到达校验相位", "VERIFY", String.valueOf(readField(job, "stage")));
+
+        world.blocks.clear();
+        drive(job, 16);
+
+        assertEquals(true, isDone(job));
+        assertEquals("校验必须抓到世界被改动", "PLACEMENT_FAILED",
+            String.valueOf(readField(job, "failureStatus")));
+        assertEquals("失败必须定位在校验相位", "VERIFY", String.valueOf(readField(job, "failureStage")));
+        assertEquals("回报的终态码", Status.PLACEMENT_FAILED, recorder.result.getStatus());
+        assertEquals("回报的定位载荷必须指向校验相位", Integer.valueOf(Stage.VERIFY.wireCode()),
+            Integer.valueOf(recorder.result.getDetail().getStage()));
+        job.closeLedger();
+    }
+
+    /**
+     * <b>世界停在中间态时必须以 ROLLBACK_FAILED 如实收口</b>，不得报成「回滚成功」的原失败码。
+     *
+     * <p>做法：写入被世界丢掉（{@code ignoreWrites}）⇒ 写后复查当场失败并进入回滚；同时让世界忽略
+     * 「写空气」⇒ 回滚的还原动作返回「写了但世界没变」。<b>抓到它的是还原段自己</b>（{@code restoreBlock}
+     * 写完复读方块、{@code restoreData} 末尾复读 metadata 与 TE，见 {@code RollbackLedger.Record.matchesExact}），
+     * 回滚校验相位在这里只是一次冗余复查——「只有校验相位能发现」是我写第一版时想当然的口径。
+     * 本用例钉的是<b>整条链的诚实收口</b>（终态码 + 世界确实停在写着 8 格的中间态）；只把校验相位关掉与否
+     * 由下一条 {@code rollbackVerificationCatches...} 单独钉。</p>
+     */
+    @Test
+    public void incompleteRollbackIsReportedAsRollbackFailed() throws Exception {
+        File dir = Files.createTempDirectory("placement-job-test").toFile();
+        ShellServer server = server("tester");
+        ShellWorld world = world(0, dir);
+        world.ignoreMetadata = true;
+        world.ignoreAirWrites = true;
+        ShellPlayer player = player(server, world, "tester", 0);
+        ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
+        PlacementJob job = job(player, world, forcedRequest(), new FakeCursor(2, 2, 2),
+            state -> new ResolvedState(SHELL_BLOCK, 1));
+        drive(job, 64);
+
+        assertEquals(true, isDone(job));
+        assertEquals("回滚没还原就必须恰好回报一次终态", 1, recorder.calls);
+        assertEquals("回滚没还原就必须如实报 ROLLBACK_FAILED", Status.ROLLBACK_FAILED,
+            recorder.result.getStatus());
+        assertEquals("世界仍留着写入的格", 8, world.blocks.size());
+        job.closeLedger();
+    }
+
+    /**
+     * <b>回滚校验相位必须抓到「还原之后世界又被改动」</b>（审查的 M26「回滚校验置假」的定点防线）。
+     *
+     * <p>为什么单列一条：{@code restoreBlock} / {@code restoreData} 自己都会复读世界，所以「还原失败」
+     * 类缺陷在还原段就爆了（上一条用例）；校验相位真正独占的价值是<b>还原走完之后、收口之前的最后一次
+     * 全量复查</b>——期间世界若被外部改动（别的玩家、别的模组、区块重载），只有它看得见。</p>
+     *
+     * <p>做法：写入被世界丢掉 ⇒ 回滚链在「世界本来就没被改过」的干净状态下推进到校验相位；此时恢复写入
+     * 再往作用域里塞一格，随后驱动到终态。关掉校验相位后本用例会看到作业以原始失败码收口（实测过），
+     * 因为其余相位都在校验相位之前就跑完了。</p>
+     */
+    @Test
+    public void rollbackVerificationCatchesChangesMadeAfterRestore() throws Exception {
+        File dir = Files.createTempDirectory("placement-job-test").toFile();
+        ShellServer server = server("tester");
+        ShellWorld world = world(0, dir);
+        world.ignoreWrites = true;
+        ShellPlayer player = player(server, world, "tester", 0);
+        ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
+
+        PlacementJob job = job(player, world, forcedRequest(), new FakeCursor(2, 2, 2),
+            state -> new ResolvedState(SHELL_BLOCK, 0));
+        for (int tick = 0; tick < 64 && !"ROLLBACK_VERIFY".equals(String.valueOf(readField(job, "stage"))); tick++) {
+            job.step();
+        }
+        assertEquals("必须到达回滚校验相位", "ROLLBACK_VERIFY", String.valueOf(readField(job, "stage")));
+
+        // 还原已经走完（世界里本来就没被改过），此刻出现外部改动：只有校验相位能发现
+        world.ignoreWrites = false;
+        world.setBlock(0, 64, 0, SHELL_BLOCK);
+        drive(job, 32);
+
+        assertEquals(true, isDone(job));
+        assertEquals("还原之后世界又变了，必须如实报回滚失败", Status.ROLLBACK_FAILED,
+            recorder.result.getStatus());
+        job.closeLedger();
+    }
+
+    /**
+     * <b>回滚期账本读取失败必须在批内处理，不得让回滚链退化成「每条记录一个 tick」</b>（P9 的定点防线）。
+     *
+     * <p>做法：进入回滚链后关掉账本，之后每次 {@code originals.get(...)} 都抛错（{@code PagedRecordStore}
+     * 关掉后抛 {@code IllegalStateException}）。修复前该异常逃出相位方法、撞上 {@code step()} 的 catch →
+     * {@code failWithDetail} 的回滚系早退，只置 {@code rollbackFailed} 就返回：游标虽前进一格，但相位方法的
+     * 批次预算被彻底绕过。实测：8 条记录要 32 个 tick（4N）；本条用 <b>64 格作用域 + 32 tick 上限</b>
+     * 把这条退化钉死——批内处理时整条回滚链在几个 tick 内走完，逐条退化的写法 64 tick 都到不了终态。</p>
+     */
+    @Test
+    public void ledgerReadFailureDuringRollbackStillTerminatesTheJob() throws Exception {
+        File dir = Files.createTempDirectory("placement-job-test").toFile();
+        ShellServer server = server("tester");
+        ShellWorld world = world(0, dir);
+        world.ignoreWrites = true;
+        ShellPlayer player = player(server, world, "tester", 0);
+        ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
+        PlacementJob job = job(player, world, forcedRequest(), new FakeCursor(4, 4, 4),
+            state -> new ResolvedState(SHELL_BLOCK, 0));
+        for (int tick = 0; tick < 32 && !"ROLLBACK".equals(String.valueOf(readField(job, "stage"))); tick++) {
+            job.step();
+        }
+        assertEquals("必须进入回滚链", "ROLLBACK", String.valueOf(readField(job, "stage")));
+        assertEquals("账本是 64 格", 64L, ledgerSize(job));
+
+        job.closeLedger();
+        drive(job, 32);
+
+        assertEquals("账本读失败不得把回滚链拖成每条记录一个 tick（也不能卡死）", true, isDone(job));
+        assertEquals("读失败要如实报成回滚失败", Status.ROLLBACK_FAILED, recorder.result.getStatus());
+        assertEquals("终态必须只回报一次", 1, recorder.calls);
     }
 
     /** 推着作业跑到终态（上限只用于防止活锁把测试挂死）。 */
@@ -416,7 +555,8 @@ public class PlacementJobTest {
 
     // ------------------------------------------------------------------ 装配
 
-    private static PlacementJob job(
+    /** 非 static：终态记录器（{@link #recorder}）是每用例一份的实例状态。 */
+    private PlacementJob job(
         ShellPlayer player,
         ShellWorld world,
         Request request,
@@ -424,7 +564,7 @@ public class PlacementJobTest {
         return job(player, world, request, null, resolver);
     }
 
-    private static PlacementJob job(
+    private PlacementJob job(
         ShellPlayer player,
         ShellWorld world,
         Request request,
@@ -441,7 +581,7 @@ public class PlacementJobTest {
                 cursor.getDimensions().getSizeZ());
             return new PlacementJob(player, request, world, cursor, bounds, FAKE_IDENTITY, resolver,
                 new MinecraftTileEntityDataAdapter(), PlacementModeAdapterFactory.forPlayer(player),
-                new PlacementItemCostResolver());
+                new PlacementItemCostResolver(), recorder);
         }
         Blueprint blueprint = club.heiqi.qz_architect.blueprint.placement.PlacementBlueprints
             .decode(request.getQzbp(), club.heiqi.qz_architect.integration.ServerPlacementConfig.decodePolicy());
@@ -465,7 +605,8 @@ public class PlacementJobTest {
             resolver,
             new MinecraftTileEntityDataAdapter(),
             PlacementModeAdapterFactory.forPlayer(player),
-            new PlacementItemCostResolver());
+            new PlacementItemCostResolver(),
+            recorder);
     }
 
     private static Request request(byte[] qzbp) {
@@ -501,15 +642,16 @@ public class PlacementJobTest {
         return "DONE".equals(String.valueOf(readField(job, "stage")));
     }
 
-    /**
-     * 注入一个哑网络通道：终态回执的发送点在纯 JVM 里会因为通道未注册而抛错，而那是环境限制、不是被测行为。
-     * 真发送在 {@code sendSafely} 的 catch 里被吞成一行 WARN。
-     */
-    private static void installDummyChannel() throws Exception {
-        Field channel = BlueprintPlacementNetwork.class.getDeclaredField("channel");
-        channel.setAccessible(true);
-        if (channel.get(null) == null) {
-            channel.set(null, U.allocateInstance(Class.forName("club.heiqi.uilib.net.api.NetChannel")));
+    /** 终态回报端口的记录器（见 {@link #recorder}）。 */
+    private static final class Recorder implements Completion {
+
+        private Result result;
+        private int calls;
+
+        @Override
+        public void complete(Result result) {
+            this.result = result;
+            this.calls++;
         }
     }
 
@@ -541,6 +683,8 @@ public class PlacementJobTest {
         private boolean ignoreWrites;
         /** 元数据是否被世界忽略（方块照记、元数据始终为 0）：用于让「写后复查」通过而让收口相位抓到不一致。 */
         private boolean ignoreMetadata;
+        /** 是否忽略「写空气」（回滚的还原动作）：用于制造「回滚跑了但世界没还原」。 */
+        private boolean ignoreAirWrites;
         /** 内存方块表：写入记录下来，读回同一份，好让「校验」相位真的能通过。 */
         private java.util.Map<String, Block> blocks;
         private java.util.Map<String, Integer> metadata;
@@ -608,7 +752,7 @@ public class PlacementJobTest {
         }
 
         private void write(int x, int y, int z, Block block, int meta) {
-            if (ignoreWrites) {
+            if (ignoreWrites || (ignoreAirWrites && block == null)) {
                 // 制造「写下去了但世界没变」：apply 会因此以 PLACEMENT_FAILED 收口并进入回滚链
                 return;
             }
