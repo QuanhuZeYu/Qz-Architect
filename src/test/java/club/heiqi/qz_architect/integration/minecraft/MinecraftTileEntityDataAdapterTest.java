@@ -67,6 +67,15 @@ import net.minecraft.world.WorldType;
  * <p><b>本类仍不覆盖</b>：{@code matches} 与 FINALIZE 全流程、真实世界下的区块前置与坐标映射
  * （桩的 {@code getTileEntity} 忽略坐标）、以及插件钩子在真实整合包数据上的行为。这些只能实机验证，
  * 如实登记，不用"读代码看起来对"冒充验证。</p>
+ *
+ * <p><b>已知的结构性覆盖空缺（独立审查的"伪造型"变异实测，免下轮重复排查）</b>：把<b>某一条路径</b>的
+ * 比较移位 ±1 而报错文案仍打印真值这一类变异，在下列格子两代都存活——深度相等边界 × 无参读入 /
+ * 静态读入（收紧与放宽）；写出字节相等边界 × 无参实例（两侧）与静态变换（放宽侧）；
+ * 写出深度相等边界 × 采集写出（收紧）与静态写出（两侧）。
+ * <b>限定（重要）</b>：同族的<b>自然变异</b>（阈值与文案一起漂移、共享判据改运算符、常量替换）在 HEAD
+ * 全部被杀（独立审查实测 36 条自然窄变异 ＋ 3 条常量变异全灭）。也就是说这些格子反映的是
+ * 「判据对'比较与文案分离'这一实现形状没有分辨力」，不是当前代码里可实现的缺陷；
+ * 补它们要在每个入口复制同一组断言，按「测试从简」判据暂不补——出现真实回归时再补。</p>
  */
 public class MinecraftTileEntityDataAdapterTest {
 
@@ -921,7 +930,9 @@ public class MinecraftTileEntityDataAdapterTest {
         //
         // 进程级副作用清单（独立审查实测；注册表没有 unregister 通道，跑完不还原）：
         //   · 实体映射：nameToClassMap 20 → 22（本类两个探针实体 id）；
-        //   · TileEntityCodecs：入口 0 项 → 出口 12 项（内置头颅插件 + 各用例注册的 11 个测试 id）。
+        //   · TileEntityCodecs：入口 0 项 → 出口 12 项（本静态块注册的 SkullTestCodec ＋ 各用例注册的
+        //     11 个测试 id）——注意 src/main 在该扩展点上<b>没有任何内置贡献者</b>（只有 freeze），
+        //     这 12 项全部来自测试源；别把它读成"仓内已有的内置插件"。
         //   实测 6 种执行顺序（含本类最前 / 最后）下全量 46 类 310 用例 0 失败，当前不构成冲突。
         // writeToNBT 要求实体类已映射（未映射时原版直接抛 RuntimeException）
         TileEntity.addMapping(ProbeTileEntity.class, PROBE_ENTITY_ID);
@@ -981,8 +992,10 @@ public class MinecraftTileEntityDataAdapterTest {
      * 静态变换（{@code pp}）与"(wire, decode] 区间必须放行"（{@code ss}），<b>无参实例这一格是空的</b>——
      * 独立审查实测：把 {@code decode()} 里<b>仅无参分支</b>的字节上限改成"直接不判"
      * （{@code limits.fixedInstance ? limits.bytes : Integer.MAX_VALUE}）或改成 {@code limits.bytes - 1}
-     * （消息数字不动），<b>引入本条之前的提交（49d1298，28 用例）全绿</b>；HEAD 下这两个变异由本条与
-     * {@code ccc} 一起杀掉（两者都含读入字节边界断言，属重叠覆盖，不是各杀一个）。
+     * （消息数字不动），<b>引入本条之前的提交（{@code 868d9e7}，28 用例）全绿</b>；
+     * HEAD 下这两个变异由本条与 {@code ccc} 一起杀掉（两者都含读入字节边界断言，属重叠覆盖，不是各杀一个）。
+     * <b>提交号别写错</b>：{@code 49d1298} 是本条引入前的<b>再前一个</b>提交（27 用例），把它当对照会得出
+     * 不同的用例数——独立审查逐版本实跑过这三个数（27 / 28 / 32），别凭印象填。
      * <b>作用域必须写清</b>：把 {@code decode()} 的字节上限整体换成常量（例如 4 MiB）属<b>宽变异</b>，
      * 它会同时打中固定实例支——同一基点（49d1298）下由 {@code uu(a)} 杀掉；那种写法不能用来证明
      * "这一格曾是空的"。<b>措辞坑</b>：本类里的"父提交"要写成"引入本条之前的提交"——{@code yy} 由
@@ -1229,6 +1242,10 @@ public class MinecraftTileEntityDataAdapterTest {
      * 响应；{@code pp} 只能抓"阈值 ≠ 运行态值"（消息里的数字），抓不到"相等时该放行却拒"。
      * 这里走提前返回支（{@code transformSkull(data, null, null)}），与 {@code oo2} 同一条分层路径：
      * 该支在读入之后直接返回、不经过写出预算，因此异常只可能来自读入判据。</p>
+     *
+     * <p><b>重叠覆盖（不要读成唯一防线）</b>：函数体里"把运行态 wire 压到 64"只证明该入口不看 wire；
+     * 独立审查的隔离变异实测，同一个变异在<b>引入本条之前的提交</b>上已被 {@code eee} 杀掉。
+     * 本条真正<b>唯一承重</b>的是"相等放行"与"多一字节拒收"那两块（两块互不替代，已逐块删除验证）。</p>
      */
     @Test
     public void fffStaticTransformReadByteLimitIsInclusiveAtItsBoundary() throws Exception {
@@ -1263,6 +1280,13 @@ public class MinecraftTileEntityDataAdapterTest {
      *
      * <p>顺带压住<b>写出深度 × 固定实例 × 相等边界</b>（独立审查记为 G8：此前没有任何用例构造过
      * "写出深度恰等于上限"的场景，{@code uu(d)} 是 12 对 8 的超限用例）。</p>
+     *
+     * <p><b>承重与重叠（独立审查的定点删除实验）</b>：(a)(b)(c)(d) 四块<b>各自唯一承重</b>，
+     * (d) 更是 G8 的唯一防线；但三条路径上的<b>文案断言</b>与 {@code xx}/{@code oo}/{@code uu}/{@code vv}
+     * 重叠（把深度来源改成 {@code the server limit of N} 时那些用例同样失败），两条 {@code finally}
+     * 还原断言则与类级 {@code @After} 重叠（本地诊断价值仍在，不是假防线）。
+     * 另：本批提交信息里"G3→aaa+ggg+uu"是<b>宽形状</b>常量替换（{@code decode()} 整体恒 16）的杀手集合；
+     * 写成逐路径窄变异时，三条常量变异<b>各只被本条对应的那一块杀</b>（aaa/uu 不响应）。</p>
      */
     @Test
     public void gggDepthLimitSourceIsDistinguishableFromTheDefaultAndFixedWriteEdge() throws Exception {
@@ -1319,6 +1343,40 @@ public class MinecraftTileEntityDataAdapterTest {
     }
 
     /**
+     * <b>写出字节 × 无参实例（＝仓内三条生产构造点用的形态）× 相等边界</b>。
+     *
+     * <p>为什么需要它：{@code zz} 覆盖的是"固定实例"与"固定实例 ＋ 运行态 wire 绑住"两种预算来源；
+     * 无参实例的写出方向此前只有 {@code rr}/{@code q} 的超限用例，<b>没有"恰好等于预算"的断言</b>——
+     * 独立审查的伪造型变异（只把<b>非固定实例</b>那一支的比较移位 ±1 字节、报错文案仍打印真值）
+     * 在 HEAD 与引入前的提交上都存活。本条的"相等放行"与"少一字节拒收"即为此而设。</p>
+     */
+    @Test
+    public void hhhNoArgWriteByteBudgetIsInclusiveAtItsBoundary() throws Exception {
+        long originalWire = runtimeWireLimit();
+        long originalDecode = runtimeLongField("maxDecompressedTileEntityPayloadBytes");
+        NBTTagCompound nbt = sample("test:te_noarg_write_edge");
+        nbt.setByteArray("Pad", new byte[4096]);
+        int exact = payload(nbt).length;
+        try {
+            // 预算由运行态 wire 绑住（解码键给足，避免"两键较小者"落在别处）
+            setRuntimeWireLimit(exact);
+            setRuntimeLongField("maxDecompressedTileEntityPayloadBytes", 8L * 1024 * 1024);
+            assertEquals("无参实例的写出预算恰好等于载荷长度时必须放行", exact,
+                ADAPTER.encodeForStorage(nbt).getPayload().length);
+
+            setRuntimeWireLimit((long) exact - 1);
+            assertThrows("无参实例的写出预算少一字节必须拒收",
+                MalformedBlueprintException.class, () -> ADAPTER.encodeForStorage(nbt));
+        } finally {
+            setRuntimeWireLimit(originalWire);
+            setRuntimeLongField("maxDecompressedTileEntityPayloadBytes", originalDecode);
+            assertEquals("本用例改过运行态 wire，finally 必须还原", originalWire, runtimeWireLimit());
+            assertEquals("本用例改过运行态解码键，finally 必须还原", originalDecode,
+                runtimeLongField("maxDecompressedTileEntityPayloadBytes"));
+        }
+    }
+
+    /**
      * 产出 8 MiB：超出运行态 wire / 存储上限（默认 1 MiB），<b>也</b>超出解码上限（默认 4 MiB）——
      * 但解码判据只看<b>入参</b> payload（几十字节），所以这份产出只可能被写出预算那一行拦下。
      */
@@ -1353,9 +1411,14 @@ public class MinecraftTileEntityDataAdapterTest {
     }
 
     /**
-     * 带"参数化加深"触发字段的头颅载荷：插件按 {@code QzDeepenTo} 的值加那么多层 compound
-     * （产出深度 = 值 + 1）。用来构造落在"运行态深度键（非默认值）"与"出厂默认 16"之间的产出——
-     * 把阈值写成常量 16 的变异会因放宽而放行，从而被抓住。
+     * 带"参数化加深"触发字段的头颅载荷：插件按 {@code QzDeepenTo} 的值加那么多层 compound。
+     *
+     * <p><b>深度口径（独立审查探针逐值实测）</b>：取值 ≥ 1 时产出深度 = 取值 + 1（0→2 不成立，
+     * 因为载荷本身已有根层与字段层）；取值 0 或缺该字段时产出深度恒为 <b>2</b>（与不带触发字段的
+     * 头颅载荷相同）。调用方按"取值 ≥ 1"使用即可——本类只用 {@code tight + 3} 这种正值。</p>
+     *
+     * <p>用途：构造落在"运行态深度键（非默认值）"与"出厂默认 16"之间的产出——把阈值写成常量 16
+     * 的变异会因放宽而放行，从而被抓住。</p>
      */
     private static NBTTagCompound skullNbt(int deepenLevels) {
         NBTTagCompound nbt = skullNbt(false, false, false);
