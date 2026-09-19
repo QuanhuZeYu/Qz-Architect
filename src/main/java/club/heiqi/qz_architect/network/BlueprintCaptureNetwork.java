@@ -1,16 +1,25 @@
 package club.heiqi.qz_architect.network;
 
+import java.io.File;
 import java.io.IOException;
 import java.time.Duration;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ThreadFactory;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 
 import club.heiqi.qz_architect.QzArchitect;
+import club.heiqi.qz_architect.client.capture.CaptureReception;
+import club.heiqi.qz_architect.client.capture.ShardReceptionDriver;
+import club.heiqi.qz_architect.client.config.QzArchitectClientConfig;
 import club.heiqi.qz_architect.network.BlueprintCaptureProtocol.Request;
 import club.heiqi.qz_architect.network.BlueprintCaptureProtocol.Status;
 import club.heiqi.qz_architect.server.ServerBlueprintCaptureManager;
 import club.heiqi.uilib.net.api.NetBody;
 import club.heiqi.uilib.net.api.NetEndpointId;
 import club.heiqi.uilib.net.api.NetRequest;
-import club.heiqi.qz_architect.blueprint.transfer.ShardHeader;
 import club.heiqi.uilib.net.api.NetResponse;
 import club.heiqi.uilib.net.api.NetService;
 import club.heiqi.uilib.net.api.NetStreamCall;
@@ -22,6 +31,19 @@ import net.minecraft.entity.player.EntityPlayerMP;
 public final class BlueprintCaptureNetwork {
 
     private static final long STREAM_API_MAX_BYTES = 1L << 30;
+
+    /** 片级重试的延迟调度：单线程 daemon；任务内部再投递到客户端主线程执行器。 */
+    private static final ScheduledExecutorService RETRY_SCHEDULER =
+        Executors.newSingleThreadScheduledExecutor(new ThreadFactory() {
+
+            @Override
+            public Thread newThread(Runnable runnable) {
+                Thread thread = new Thread(runnable, "qz-architect-shard-retry");
+                thread.setDaemon(true);
+                return thread;
+            }
+        });
+
     private static NetStreamEndpoint endpoint;
 
     private BlueprintCaptureNetwork() {}
@@ -44,11 +66,33 @@ public final class BlueprintCaptureNetwork {
             .register();
     }
 
-    public static CaptureCall request(Request request, final Completion completion) {
+    /**
+     * 发起一次服务端权威捕获（S7-3 / S7-4）。
+     *
+     * <p><b>接收侧是「暂存会话 + 缺片补齐」而不是一次性拼装</b>：片一旦收到就落进 {@code gameDirectory}
+     * 下的暂存目录（{@link CaptureReception}），同一 requestId 重开会从已落盘的片重建进度，只请求缺失片；
+     * 片级失败按 {@link QzArchitectClientConfig#shardRetryPolicy()} 退避重试。</p>
+     *
+     * <p><b>收口语义</b>：全部片到齐 → 整体摘要（SHA-256）校验 → 通过才交付整份字节并删除暂存；摘要不符
+     * 或拼接失败 → 暂存整体丢弃，绝不交付半成品；重试用尽 → 保留暂存（同一 requestId 可续收），以
+     * {@code NETWORK_FAILED} 收口。</p>
+     *
+     * @param request       捕获请求
+     * @param gameDirectory 客户端游戏目录（暂存会话落在其 {@code qz_architect/capture-pending} 下）
+     * @param completion    终态回调
+     * @return 可取消句柄；取消会停止后续片请求并删除暂存
+     */
+    public static CaptureCall request(Request request, File gameDirectory, final Completion completion) {
         if (endpoint == null) {
             throw new IllegalStateException("Architect capture stream endpoint is not registered");
         }
+        if (gameDirectory == null) {
+            throw new IllegalArgumentException("gameDirectory must not be null");
+        }
         final long requestId = request.getRequestId();
+        final AtomicBoolean cancelled = new AtomicBoolean(false);
+        final AtomicReference<CaptureReception> receptionRef = new AtomicReference<CaptureReception>();
+        final AtomicReference<ShardReceptionDriver> driverRef = new AtomicReference<ShardReceptionDriver>();
         final NetStreamCall call;
         try {
             call = endpoint.call(NetRequest.binary(BlueprintCaptureProtocol.encodeRequest(request)));
@@ -56,6 +100,9 @@ public final class BlueprintCaptureNetwork {
             throw new IllegalStateException("Could not encode capture request", failure);
         }
         call.future().whenCompleteAsync((response, failure) -> {
+            if (cancelled.get()) {
+                return;
+            }
             if (failure != null) {
                 completion.complete(requestId, Status.NETWORK_FAILED, null, failure);
                 return;
@@ -76,7 +123,45 @@ public final class BlueprintCaptureNetwork {
                         new IOException("Capture metadata request id mismatch"));
                     return;
                 }
-                fetchShard(metadata, 0, assembledBuffer(metadata), completion);
+                if (metadata.getShardCount() <= 0) {
+                    finishEmptyReception(metadata, completion);
+                    return;
+                }
+                final CaptureReception reception =
+                    CaptureReception.open(gameDirectory, requestId, metadata.getShardCount());
+                receptionRef.set(reception);
+                driverRef.set(ShardReceptionDriver.start(
+                    reception,
+                    metadata.getHeaderBytes(),
+                    metadata.getDigest(),
+                    QzArchitectClientConfig.shardRetryPolicy(),
+                    new ShardReceptionDriver.Channel() {
+
+                        @Override
+                        public void request(int shardIndex, ShardReceptionDriver.Reply reply) {
+                            requestShardFrame(requestId, shardIndex, reply);
+                        }
+                    },
+                    new ShardReceptionDriver.Delay() {
+
+                        @Override
+                        public void schedule(long delayMillis, Runnable task) {
+                            scheduleOnClientThread(delayMillis, task);
+                        }
+                    },
+                    new ShardReceptionDriver.Outcome() {
+
+                        @Override
+                        public void assembled(byte[] bytes) {
+                            // 整体摘要校验与暂存删除都在 driver 里完成（digest 是它的输入）；这里只回报终态
+                            completion.complete(requestId, Status.SUCCESS, bytes, null);
+                        }
+
+                        @Override
+                        public void failed(Throwable failure) {
+                            completion.complete(requestId, Status.NETWORK_FAILED, null, failure);
+                        }
+                    }));
             } catch (IOException | RuntimeException invalidResponse) {
                 completion.complete(requestId, Status.NETWORK_FAILED, null, invalidResponse);
             }
@@ -85,74 +170,69 @@ public final class BlueprintCaptureNetwork {
 
             @Override
             public boolean cancel() {
+                cancelled.set(true);
+                ShardReceptionDriver driver = driverRef.getAndSet(null);
+                if (driver != null) {
+                    driver.cancel();
+                }
+                CaptureReception reception = receptionRef.getAndSet(null);
+                if (reception != null) {
+                    reception.discard();
+                }
                 return call.cancel();
             }
         };
     }
 
-    /**
-     * 组装缓冲：QZBP header 在前，其后逐片追加 cell 字节（S7-3）。
-     *
-     * <p>整份字节不再一次送达——用户 2026-09-19 裁定「每片一次 request/response」；全部片到齐后
-     * 按元数据里的整份摘要（SHA-256）做整体校验，不一致整体丢弃，不产出半成品档案。</p>
-     */
-    private static java.io.ByteArrayOutputStream assembledBuffer(
-        BlueprintCaptureProtocol.CaptureMetadata metadata) {
-        java.io.ByteArrayOutputStream assembled = new java.io.ByteArrayOutputStream();
-        byte[] headerBytes = metadata.getHeaderBytes();
-        assembled.write(headerBytes, 0, headerBytes.length);
-        return assembled;
-    }
-
-    /**
-     * 拉取第 {@code shardIndex} 片；到齐后整体校验并回报。
-     *
-     * <p>片级重传与退避、断点续收属 S7-4；本批先把"逐片 + 组装 + 整体校验"跑通。任一环节失败都
-     * 以 {@code NETWORK_FAILED} 收口，不把半成品交给上层。</p>
-     */
-    private static void fetchShard(
-        final BlueprintCaptureProtocol.CaptureMetadata metadata,
-        final int shardIndex,
-        final java.io.ByteArrayOutputStream assembled,
-        final Completion completion) {
-        final long requestId = metadata.getRequestId();
-        if (shardIndex >= metadata.getShardCount()) {
-            byte[] bytes = assembled.toByteArray();
-            if (!java.util.Arrays.equals(sha256(bytes), metadata.getDigest())) {
-                completion.complete(requestId, Status.NETWORK_FAILED, null,
-                    new IOException("Assembled blueprint digest does not match"));
-                return;
-            }
-            completion.complete(requestId, Status.SUCCESS, bytes, null);
-            return;
-        }
+    /** 片请求的薄适配：把 UILib 端点的一次往返翻译成 {@link ShardReceptionDriver.Reply}。 */
+    private static void requestShardFrame(
+        long requestId, int shardIndex, final ShardReceptionDriver.Reply reply) {
         final NetStreamCall shardCall;
         try {
             shardCall = endpoint.call(NetRequest.binary(BlueprintCaptureProtocol.encodeShardRequest(
                 new BlueprintCaptureProtocol.ShardRequest(requestId, shardIndex))));
         } catch (IOException failure) {
-            completion.complete(requestId, Status.NETWORK_FAILED, null, failure);
+            reply.failure(failure);
             return;
         }
         shardCall.future().whenCompleteAsync((response, failure) -> {
             if (failure != null) {
-                completion.complete(requestId, Status.NETWORK_FAILED, null, failure);
+                reply.failure(failure);
                 return;
             }
             try {
                 if (!response.isOk() || !response.getContentType().isBinary()) {
-                    completion.complete(requestId, Status.NETWORK_FAILED, null,
-                        new IOException("Capture shard " + shardIndex + " was rejected"));
-                    return;
+                    throw new IOException("Capture shard " + shardIndex + " was rejected");
                 }
-                byte[] payload = ShardHeader.payloadOf(response.getBody().getBytes());
-                assembled.write(payload, 0, payload.length);
-            } catch (IOException | RuntimeException invalidShard) {
-                completion.complete(requestId, Status.NETWORK_FAILED, null, invalidShard);
-                return;
+                reply.frame(response.getBody().getBytes());
+            } catch (IOException | RuntimeException rejected) {
+                reply.failure(rejected);
             }
-            fetchShard(metadata, shardIndex + 1, assembled, completion);
         }, NetService.mainThreadExecutor(NetSide.CLIENT));
+    }
+
+    /** 退避等待的薄适配：定时器线程等待，任务回到客户端主线程执行。 */
+    private static void scheduleOnClientThread(long delayMillis, final Runnable task) {
+        RETRY_SCHEDULER.schedule(new Runnable() {
+
+            @Override
+            public void run() {
+                NetService.mainThreadExecutor(NetSide.CLIENT).execute(task);
+            }
+        }, delayMillis, TimeUnit.MILLISECONDS);
+    }
+
+    /** 空蓝图（0 片）：只有 header，仍按整份摘要校验。 */
+    private static void finishEmptyReception(
+        BlueprintCaptureProtocol.CaptureMetadata metadata, Completion completion) {
+        long requestId = metadata.getRequestId();
+        byte[] bytes = metadata.getHeaderBytes();
+        if (!java.util.Arrays.equals(sha256(bytes), metadata.getDigest())) {
+            completion.complete(requestId, Status.NETWORK_FAILED, null,
+                new IOException("Assembled blueprint digest does not match"));
+            return;
+        }
+        completion.complete(requestId, Status.SUCCESS, bytes, null);
     }
 
     private static byte[] sha256(byte[] bytes) {

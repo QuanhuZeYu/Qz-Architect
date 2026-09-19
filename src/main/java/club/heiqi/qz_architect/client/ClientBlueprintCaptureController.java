@@ -481,6 +481,8 @@ public final class ClientBlueprintCaptureController {
                     originX(region),
                     originY(region),
                     originZ(region)),
+                // S7-3/S7-4：接收侧暂存会话落在游戏目录下，断线续收据此重建进度
+                Minecraft.getMinecraft().mcDataDir,
                 new BlueprintCaptureNetwork.Completion() {
 
                     @Override
