@@ -4,6 +4,7 @@ import java.io.File;
 
 import club.heiqi.qz_architect.server.ChunkSupplyPlatform;
 import net.minecraft.world.WorldServer;
+import net.minecraft.world.chunk.IChunkProvider;
 import net.minecraft.world.chunk.storage.AnvilChunkLoader;
 import net.minecraft.world.chunk.storage.IChunkLoader;
 import net.minecraft.world.gen.ChunkProviderServer;
@@ -55,18 +56,20 @@ public final class MinecraftChunkSupplyPlatform implements ChunkSupplyPlatform {
 
     @Override
     public boolean loaded(int chunkX, int chunkZ) {
-        // 只查内存哈希表（chunkExists 的全部实现），因此可以被逐格推进路径高频调用
-        return provider().chunkExists(chunkX, chunkZ);
+        // 只查内存哈希表（ChunkProviderServer.chunkExists 的全部实现），因此可以被逐格推进路径
+        // 高频调用。这里刻意走 IChunkProvider 接口：查「在不在内存」是接口承诺的能力，不该假设实现类型
+        IChunkProvider provider = world.getChunkProvider();
+        return provider != null && provider.chunkExists(chunkX, chunkZ);
     }
 
     @Override
     public boolean generated(int chunkX, int chunkZ) {
-        IChunkLoader loader = provider().currentChunkLoader;
-        if (!(loader instanceof AnvilChunkLoader)) {
+        ChunkProviderServer server = serverProvider();
+        if (server == null || !(server.currentChunkLoader instanceof AnvilChunkLoader)) {
             // 非 Anvil（例如自研或转换期加载器）没有「磁盘上有没有」这个查询，按未生成处理
             return false;
         }
-        AnvilChunkLoader anvil = (AnvilChunkLoader) loader;
+        AnvilChunkLoader anvil = (AnvilChunkLoader) server.currentChunkLoader;
         if (!regionFile(anvil, chunkX, chunkZ).isFile()) {
             return false;
         }
@@ -75,23 +78,41 @@ public final class MinecraftChunkSupplyPlatform implements ChunkSupplyPlatform {
 
     @Override
     public void load(int chunkX, int chunkZ) {
-        // 同步：已生成走 syncChunkLoad 读盘，未生成走 provideChunk 当场生成并级联邻居
-        provider().loadChunk(chunkX, chunkZ);
+        IChunkProvider provider = world.getChunkProvider();
+        if (provider == null) {
+            throw new IllegalStateException("Chunk provider is unavailable");
+        }
+        // 同步：已生成走读盘，未生成走 provideChunk 当场生成并级联邻居；且 loadChunk 会撤销待卸载标记
+        provider.loadChunk(chunkX, chunkZ);
     }
 
     @Override
     public void markUnload(int chunkX, int chunkZ) {
+        ChunkProviderServer server = serverProvider();
+        if (server == null) {
+            // 非 ChunkProviderServer 的世界没有「标记卸载」这个入口；不标记比乱标记安全
+            return;
+        }
         // 只是标记；真正卸载在原版每 tick 的 unloadQueuedChunks，且 spawn 128 格内不会被卸
-        provider().unloadChunksIfNotNearSpawn(chunkX, chunkZ);
+        server.unloadChunksIfNotNearSpawn(chunkX, chunkZ);
     }
 
     @Override
     public int residentChunks() {
-        return provider().loadedChunks.size();
+        ChunkProviderServer server = serverProvider();
+        return server == null ? 0 : server.loadedChunks.size();
     }
 
-    private ChunkProviderServer provider() {
-        return (ChunkProviderServer) world.getChunkProvider();
+    /**
+     * @return 世界的提供者，仅当它确实是 {@code ChunkProviderServer} 时给出；否则 null
+     *
+     * <p>「磁盘判据 / 标记卸载 / 驻留观测」这三件事是 {@code ChunkProviderServer} 独有的能力，
+     * 只能按类型取；取不到时各自退化成「未生成 / 不标记 / 0」——都是安全方向（不写盘、不污染、
+     * 只影响观测），不会把「类型不认识」变成一次错误的写入。</p>
+     */
+    private ChunkProviderServer serverProvider() {
+        IChunkProvider provider = world.getChunkProvider();
+        return provider instanceof ChunkProviderServer ? (ChunkProviderServer) provider : null;
     }
 
     private static File regionFile(AnvilChunkLoader loader, int chunkX, int chunkZ) {

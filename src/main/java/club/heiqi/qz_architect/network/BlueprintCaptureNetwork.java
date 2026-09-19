@@ -13,6 +13,7 @@ import club.heiqi.qz_architect.client.capture.CaptureReception;
 import club.heiqi.qz_architect.client.capture.ShardReceptionDriver;
 import club.heiqi.qz_architect.client.config.QzArchitectClientConfig;
 import club.heiqi.qz_architect.network.BlueprintCaptureProtocol.Request;
+import club.heiqi.qz_architect.network.BlueprintCaptureProtocol.ResultDetail;
 import club.heiqi.qz_architect.network.BlueprintCaptureProtocol.Status;
 import club.heiqi.qz_architect.server.ServerBlueprintCaptureManager;
 import club.heiqi.uilib.net.api.NetBody;
@@ -107,22 +108,22 @@ public final class BlueprintCaptureNetwork {
                 return;
             }
             if (failure != null) {
-                completion.complete(requestId, Status.NETWORK_FAILED, null, failure);
+                completion.complete(requestId, Status.NETWORK_FAILED, ResultDetail.none(), null, failure);
                 return;
             }
             try {
                 if (!response.isOk() || !response.getContentType().isBinary()) {
-                    completion.complete(
-                        requestId,
-                        Status.fromWire(response.getBody().asUtf8String()),
-                        null,
-                        null);
+                    // 失败回执是「状态名 + 可选区块坐标」（批次 157 的 wire 变更）：精确原因与位置
+                    // 都要送到玩家面前，不能只写日志（实机那次只能翻日志才知道是 CHUNK_UNLOADED）
+                    BlueprintCaptureProtocol.FailureReply reply =
+                        BlueprintCaptureProtocol.decodeFailure(response.getBody().asUtf8String());
+                    completion.complete(requestId, reply.getStatus(), reply.getDetail(), null, null);
                     return;
                 }
                 BlueprintCaptureProtocol.CaptureMetadata metadata =
                     BlueprintCaptureProtocol.decodeMetadata(response.getBody().getBytes());
                 if (metadata.getRequestId() != requestId) {
-                    completion.complete(requestId, Status.NETWORK_FAILED, null,
+                    completion.complete(requestId, Status.NETWORK_FAILED, ResultDetail.none(), null,
                         new IOException("Capture metadata request id mismatch"));
                     return;
                 }
@@ -173,17 +174,17 @@ public final class BlueprintCaptureNetwork {
                         @Override
                         public void assembled(byte[] bytes) {
                             // 整体摘要校验与暂存删除都在 driver 里完成（digest 是它的输入）；这里只回报终态
-                            completion.complete(requestId, Status.SUCCESS, bytes, null);
+                            completion.complete(requestId, Status.SUCCESS, ResultDetail.none(), bytes, null);
                         }
 
                         @Override
                         public void failed(Throwable failure) {
-                            completion.complete(requestId, Status.NETWORK_FAILED, null, failure);
+                            completion.complete(requestId, Status.NETWORK_FAILED, ResultDetail.none(), null, failure);
                         }
                     },
                     progressAdapter));
             } catch (IOException | RuntimeException invalidResponse) {
-                completion.complete(requestId, Status.NETWORK_FAILED, null, invalidResponse);
+                completion.complete(requestId, Status.NETWORK_FAILED, ResultDetail.none(), null, invalidResponse);
             }
         }, NetService.mainThreadExecutor(NetSide.CLIENT));
         return new CaptureCall() {
@@ -262,7 +263,7 @@ public final class BlueprintCaptureNetwork {
                                             entry.digestBytes(),
                                             entry.headerBytes()))));
                                 } else {
-                                    replyFailure(context, result.getStatus());
+                                    replyFailure(context, result.getStatus(), result.getDetail());
                                 }
                             } catch (IOException | RuntimeException failure) {
                                 QzArchitect.LOG.error("Could not reply to server-authoritative capture "
@@ -278,8 +279,17 @@ public final class BlueprintCaptureNetwork {
     }
 
     private static void replyFailure(NetStreamEndpoint.NetStreamRequestContext context, Status status) {
+        replyFailure(context, status, ResultDetail.none());
+    }
+
+    private static void replyFailure(
+        NetStreamEndpoint.NetStreamRequestContext context,
+        Status status,
+        ResultDetail detail) {
         try {
-            context.reply(NetResponse.of(errorCode(status), NetBody.text(status.name())));
+            context.reply(NetResponse.of(
+                errorCode(status),
+                NetBody.text(BlueprintCaptureProtocol.encodeFailure(status, detail))));
         } catch (RuntimeException failure) {
             QzArchitect.LOG.error("Could not send server-authoritative capture failure " + status, failure);
             failContext(context, failure);
@@ -302,6 +312,9 @@ public final class BlueprintCaptureNetwork {
                 return 403;
             case WORLD_CHANGED:
             case CHUNK_UNLOADED:
+            case CHUNK_LOAD_TIMEOUT:
+            case CHUNK_READ_FAILED:
+            case CHUNK_BUDGET_EXCEEDED:
                 return 409;
             case CAPTURE_FAILED:
             case NETWORK_FAILED:
@@ -324,7 +337,14 @@ public final class BlueprintCaptureNetwork {
 
     public interface Completion {
 
-        void complete(long requestId, Status status, byte[] qzbp, Throwable failure);
+        /**
+         * @param requestId 一次性请求 id（只用于回执配对）
+         * @param status 终态
+         * @param detail 失败定位载荷（区块供给失败时带区块坐标）；无定位时为 {@code ResultDetail.none()}
+         * @param qzbp 组装好的整份字节；失败时为 null
+         * @param failure 网络 / 本地失败原因；服务端拒绝时为 null
+         */
+        void complete(long requestId, Status status, ResultDetail detail, byte[] qzbp, Throwable failure);
     }
 
     public interface CaptureCall {

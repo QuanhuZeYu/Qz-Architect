@@ -95,23 +95,30 @@ public class CapturePlatformWiringTest {
         ServerBlueprintCaptureManager.getInstance().onServerStopping();
     }
 
-    /** 端口的区块语义必须照抄世界：提供者缺失 → 不可用；区块缺失 → 该区块不可用。 */
+    /**
+     * 供给层的<b>平台端口</b>必须照抄世界：提供者缺失 → 不可用；区块缺失 → 该区块不可读。
+     *
+     * <p>批次 157 起「区块可用性」不再直接挂在作业端口上，而是由供给层通过
+     * {@link ChunkSupplyPlatform} 询问世界；这条用例守的就是那次搬迁之后接线还在。</p>
+     */
     @Test
-    public void portMirrorsWorldChunkAvailability() {
+    public void supplyPlatformMirrorsWorldChunkAvailability() {
         Set<Long> missing = new HashSet<Long>();
         ShellWorld world = world(0, chunkProvider(missing));
         Environment environment = ServerBlueprintCaptureManager.getInstance()
             .environmentFor(player(server(true, "tester"), world, "tester", 0, false), request());
 
-        assertTrue("区块提供者在位时必须报告可用", environment.chunkProviderAvailable());
-        assertTrue(environment.chunkExists(0, 0));
+        ChunkSupplyPlatform platform = environment.chunkSupplyPlatform();
+        assertNotNull("作业端口必须给出供给层平台（区块可用性的唯一 MC 触点）", platform);
+        assertTrue("区块提供者在位时必须报告可用", platform.providerAvailable());
+        assertTrue(platform.loaded(0, 0));
 
         missing.add(key(0, 0));
-        assertFalse("世界说区块不在，端口就必须说不在", environment.chunkExists(0, 0));
-        assertTrue("别的区块不受影响", environment.chunkExists(1, 0));
+        assertFalse("世界说区块不在，端口就必须说不在", platform.loaded(0, 0));
+        assertTrue("别的区块不受影响", platform.loaded(1, 0));
 
         world.withholdChunkProvider();
-        assertFalse("提供者缺失必须报告不可用", environment.chunkProviderAvailable());
+        assertFalse("提供者缺失必须报告不可用", platform.providerAvailable());
     }
 
     /** 作用域判定必须逐条照抄：合法返回 null，非法必须给出对应状态码而不是静默通过。 */
@@ -218,7 +225,10 @@ public class CapturePlatformWiringTest {
             }
 
             assertEquals(Status.SUCCESS, recorder.result.getStatus());
-            assertTrue("32³（16 区块 + 8 cell）必须在上限 tick 内完成，实测 " + ticks, ticks <= 12);
+            // 上限从 12 放宽到 20（批次 157）：按需供给下每换一批区块列要多花一个 tick——advance() 在
+            // 读取之前跑，本 tick 刚登记的需求要等下一 tick 才被加载。这条断言守的是「有界 tick 内完成」，
+            // 不是「和旧实现一样快」；实测 14。
+            assertTrue("32³（16 区块 + 8 cell）必须在上限 tick 内完成，实测 " + ticks, ticks <= 20);
 
             byte[] qzbp = assemble(player, manager, recorder.result.takeHeaderBytes());
             Blueprint decoded = QzbpCodec.read(
@@ -521,7 +531,10 @@ public class CapturePlatformWiringTest {
 
             drive(manager, recorder, 64);
 
-            assertEquals(Status.CHUNK_UNLOADED, recorder.result.getStatus());
+            // 状态码随批次 157 的语义变化：区块「不在内存」不再是失败（供给层会去准备它），
+            // 桩世界里 loadChunk 永远不改变「在不在」，于是重试耗尽后落 CHUNK_READ_FAILED。
+            // 本用例守的是失败路径的临时件回收，状态码取哪一个是次要的。
+            assertEquals(Status.CHUNK_READ_FAILED, recorder.result.getStatus());
             assertEquals("失败必须回收片存储临时件", 0, shardTempFiles(player));
         } finally {
             registry.restore();

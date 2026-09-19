@@ -3,6 +3,11 @@ package club.heiqi.qz_architect.server;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.nio.file.Path;
+import java.util.HashSet;
+import java.util.Iterator;
+import java.util.LinkedHashMap;
+import java.util.Map;
+import java.util.Set;
 
 import club.heiqi.qz_architect.QzArchitect;
 import club.heiqi.qz_architect.blueprint.capture.BlueprintCaptureAdapters;
@@ -21,9 +26,11 @@ import club.heiqi.qz_architect.blueprint.transfer.ShardPlan;
 import club.heiqi.qz_architect.blueprint.transfer.ShardStore;
 import club.heiqi.qz_architect.integration.ServerPlacementConfig;
 import club.heiqi.qz_architect.integration.minecraft.LegacyBlockStateAdapter;
+import club.heiqi.qz_architect.integration.minecraft.MinecraftChunkSupplyPlatform;
 import club.heiqi.qz_architect.integration.minecraft.MinecraftTileEntityDataAdapter;
 import club.heiqi.qz_architect.integration.minecraft.MinecraftWorldCaptureSource;
 import club.heiqi.qz_architect.network.BlueprintCaptureProtocol.Request;
+import club.heiqi.qz_architect.network.BlueprintCaptureProtocol.ResultDetail;
 import club.heiqi.qz_architect.network.BlueprintCaptureProtocol.Status;
 import cpw.mods.fml.common.FMLCommonHandler;
 import cpw.mods.fml.common.eventhandler.SubscribeEvent;
@@ -37,7 +44,6 @@ public final class ServerBlueprintCaptureManager {
 
     private static final int MIN_WORLD_XZ = -30_000_000;
     private static final int MAX_WORLD_XZ_EXCLUSIVE = 30_000_000;
-    private static final int CHUNKS_PER_TICK = 1024;
     private static final ServerBlueprintCaptureManager INSTANCE = new ServerBlueprintCaptureManager();
 
     private final LegacyBlockStateAdapter stateAdapter = new LegacyBlockStateAdapter();
@@ -141,6 +147,8 @@ public final class ServerBlueprintCaptureManager {
      */
     Environment environmentFor(final EntityPlayerMP player, final Request request) {
         final WorldServer world = (WorldServer) player.worldObj;
+        // 供给层的平台端口接一次即可（它只持有世界引用，无自己的状态）
+        final ChunkSupplyPlatform supplyPlatform = new MinecraftChunkSupplyPlatform(world);
         return new Environment() {
 
             @Override
@@ -149,13 +157,8 @@ public final class ServerBlueprintCaptureManager {
             }
 
             @Override
-            public boolean chunkProviderAvailable() {
-                return world.getChunkProvider() != null;
-            }
-
-            @Override
-            public boolean chunkExists(int chunkX, int chunkZ) {
-                return world.getChunkProvider().chunkExists(chunkX, chunkZ);
+            public ChunkSupplyPlatform chunkSupplyPlatform() {
+                return supplyPlatform;
             }
 
             @Override
@@ -240,25 +243,22 @@ public final class ServerBlueprintCaptureManager {
      * <p><b>为什么要有这个端口</b>：作业最贵的失败模式是「成功路径被接线错误打断」——S9-1 的回归
      * （{@code ENCODING -> DONE} 被迁移矩阵拒绝、异常被 {@code step()} 的 catch 吞成 CAPTURE_FAILED）
      * 就是这样：状态机单测全绿，真实业务一行字节都不产出，而仓内没有任何用例能驱动作业本身。把
-     * 「作用域校验 / 区块可用性 / 世界读取」收成四个方法后，纯 JVM 用例即可推动<b>真实作业类</b>走完
+     * 「作用域校验 / 区块供给 / 世界读取」收成方法后，纯 JVM 用例即可推动<b>真实作业类</b>走完
      * 扫描→逐格编码→收尾→终态，接线再被改坏会当场失败。</p>
+     *
+     * <p><b>为什么「区块可用性」不再直接挂在这里</b>（批次 157）：它已被<b>区块供给层</b>整体承接
+     * （{@link ChunkSupply} + {@link ChunkSupplyPlatform}），创建侧与放置侧共用同一份语义
+     * （用户 2026-09-19 裁定 ②）。旧的 {@code chunkProviderAvailable()} / {@code chunkExists(int,int)}
+     * 两个方法因此删除——它们的能力成了平台端口的 {@code providerAvailable()} / {@code loaded(...)}，
+     * 留在作业端口上只会是一对没人再看的旁路。</p>
      */
     interface Environment {
 
         /** @return null 表示作用域仍然有效；否则是应当终结作业的状态码 */
         Status scopeFailure();
 
-        /** @return 区块提供者是否可用（不可用按 {@code CHUNK_UNLOADED} 失败，与既有行为一致） */
-        boolean chunkProviderAvailable();
-
-        /**
-         * 查询区块是否已加载。
-         *
-         * <p><b>调用方不保证先问过 {@link #chunkProviderAvailable()}</b>：逐格推进（编码阶段）会直接调用
-         * 本方法复查区块，因此实现必须自己容忍「提供者中途消失」——平台实现此时会 NPE，被作业的 catch
-         * 收成 {@code CAPTURE_FAILED}（与端口化之前逐字一致，独立审查实测两版同码）。</p>
-         */
-        boolean chunkExists(int chunkX, int chunkZ);
+        /** @return 区块供给层的平台端口（唯一的世界触点；供给层本身不 import 任何 MC 类型） */
+        ChunkSupplyPlatform chunkSupplyPlatform();
 
         /** 按采集口径产出 cell 来源（创建扩展点；无人接管时抛 {@link IOException}） */
         QzbpBinaryCodec.CubicCellSource source(BlueprintHeader header) throws IOException;
@@ -281,14 +281,17 @@ public final class ServerBlueprintCaptureManager {
         private final byte[] headerBytes;
         /** 片存储（S7-2a）：逐 cell 落盘，内存与档案体积解耦；片可重传、可乱序读。 */
         private final ShardStore shards;
-        private final int minChunkX;
-        private final int maxChunkX;
-        private final int minChunkZ;
-        private final int maxChunkZ;
+        /** 区块按需供给：缺区块不再是失败，而是「本 tick 让出」（用户 2026-09-19 裁定 ①）。 */
+        private final ChunkSupply supply;
+        /** 当前 cell 覆盖的区块列 → 需求。引用计数严格配对：登记一次、释放一次。 */
+        private final Map<Long, ChunkSupply.Demand> activeColumns =
+            new LinkedHashMap<Long, ChunkSupply.Demand>();
+        /** 当前 cell 覆盖的区块列（每换一格重算，用来与 {@link #activeColumns} 做差分）。 */
+        private final Set<Long> cellColumns = new HashSet<Long>();
 
         private final JobLifecycle lifecycle = new JobLifecycle(BlueprintJobStage.CREATED);
-        private int chunkX;
-        private int chunkZ;
+        /** 已经为哪一格登记过需求（同一格让出过 tick 后再回来时不得重复 demand）。 */
+        private long activatedCell = -1L;
         private long cellIndex;
 
         // 可见性为包内（而非 private）：同包的 CaptureJobTest 要驱动真实作业跑完整流程
@@ -322,12 +325,15 @@ public final class ServerBlueprintCaptureManager {
                 environment.shardDirectory(),
                 ShardPlan.of(header.getCellCount(), cellsPerShard),
                 headerBytes);
-            minChunkX = request.getMinX() >> 4;
-            maxChunkX = request.getMaxX() >> 4;
-            minChunkZ = request.getMinZ() >> 4;
-            maxChunkZ = request.getMaxZ() >> 4;
-            chunkX = minChunkX;
-            chunkZ = minChunkZ;
+            // 供给层的选区 = 本次捕获要触碰的区块列范围（含端点）；真正的准备是按需的，
+            // 这里只把范围告诉它，好让 HUD 的「总数」在作业开始时就有值
+            supply = new ChunkSupply(
+                environment.chunkSupplyPlatform(),
+                request.getMinX() >> 4,
+                request.getMaxX() >> 4,
+                request.getMinZ() >> 4,
+                request.getMaxZ() >> 4,
+                System::currentTimeMillis);
             // 作业一建好就进入扫描阶段（CREATED 不停留）；此后每次状态迁移都是取消的受理点
             lifecycle.advanceTo(BlueprintJobStage.SCANNING);
         }
@@ -342,6 +348,7 @@ public final class ServerBlueprintCaptureManager {
                 // 片存储必须在这里就地回收：取消走的是终态迁移而不是 finish()，漏掉 close() 会让世界
                 // 存档目录每次取消（客户端 cancel / 流超时）留下一个 .qzshards-*.tmp，文件句柄滞留到
                 // GC（第 64 路 R64-I1 实测：失败路径无残留，取消路径有）。
+                releaseActiveColumns();
                 closeShardsQuietly();
                 lifecycle.advanceTo(BlueprintJobStage.CANCELLED);
                 return;
@@ -352,12 +359,16 @@ public final class ServerBlueprintCaptureManager {
                 return;
             }
             try {
+                // 每 tick 恰好推进一次：限额（chunksPerTick）是按 tick 计的，重复调用会把限额放大
+                supply.advance(ChunkSupplyLimits.fromConfig());
                 // 穷尽分派：捕获侧只可能停在 SCANNING 或 ENCODING。写成 if/else 时，将来若有作业真的
                 // 停在 FINALIZING/TRANSFERRING，会被当成「再编码一格」静默做错事；这里让它当场炸成可解释的
                 // 终态（异常由下面的 catch 收成 CAPTURE_FAILED）
                 switch (lifecycle.stage()) {
                     case SCANNING:
-                        checkChunks();
+                        // 供给层按需登记，没有「预扫全选区」这一步——旧实现的 checkChunks() 要求所有区块
+                        // 先全部加载完才准进编码，正是实机 501×93×501 当场失败的原因（裁定 ①）
+                        lifecycle.advanceTo(BlueprintJobStage.ENCODING);
                         break;
                     case ENCODING:
                         captureCell();
@@ -376,39 +387,25 @@ public final class ServerBlueprintCaptureManager {
             }
         }
 
-        private void checkChunks() {
-            if (!environment.chunkProviderAvailable()) {
-                finish(Result.failure(Status.CHUNK_UNLOADED));
-                return;
-            }
-            int processed = 0;
-            while (processed < CHUNKS_PER_TICK && chunkX <= maxChunkX) {
-                if (!environment.chunkExists(chunkX, chunkZ)) {
-                    finish(Result.failure(Status.CHUNK_UNLOADED));
-                    return;
-                }
-                if (chunkZ == maxChunkZ) {
-                    chunkX++;
-                    chunkZ = minChunkZ;
-                } else {
-                    chunkZ++;
-                }
-                processed++;
-            }
-            if (chunkX > maxChunkX) {
-                lifecycle.advanceTo(BlueprintJobStage.ENCODING);
-            }
-        }
-
         private void captureCell() throws IOException {
             if (cellIndex == header.getCellCount()) {
                 shards.complete();
                 finish(Result.success(shards, headerBytes));
                 return;
             }
-            if (!cellChunksLoaded(cellIndex)) {
-                finish(Result.failure(Status.CHUNK_UNLOADED));
-                return;
+            // 先把这一格要读的区块列登记成需求（差分：新需要的登记、不再需要的释放）
+            activateCellColumns(cellIndex);
+            // 供给层的三类结论：失败带位置收口；未就绪<b>让出本 tick</b>（不是失败）；全就绪才读
+            for (ChunkSupply.Demand demand : activeColumns.values()) {
+                if (demand.conclusion() == ChunkSupply.Conclusion.FAILED) {
+                    finish(Result.failure(chunkFailureStatus(demand.failure()), chunkPosition(demand, cellIndex)));
+                    return;
+                }
+            }
+            for (ChunkSupply.Demand demand : activeColumns.values()) {
+                if (demand.conclusion() != ChunkSupply.Conclusion.READY) {
+                    return;
+                }
             }
             // S7-3：整份收集路径已退役——逐格编码后只喂片存储（峰值内存与档案体积解耦）
             CubicCell cell = source.get(cellIndex);
@@ -418,7 +415,23 @@ public final class ServerBlueprintCaptureManager {
             cellIndex++;
         }
 
-        private boolean cellChunksLoaded(long index) {
+        /**
+         * 把「这一格要读的区块列」登记成需求，并把上一格不再需要的列释放掉。
+         *
+         * <p><b>为什么做差分而不是每格全量重登记</b>：{@link ChunkSupply} 的 demand/release 是引用计数
+         * 语义，而相邻 cell 通常共用 1~4 个区块列；全量重登记会把共用列反复释放又登记，凭空多出
+         * 「标记卸载 → 撤销卸载」的往返。差分只动真正变化的列。</p>
+         *
+         * <p><b>同一格可能回来多次</b>：供给层没就绪时本格会让出 tick，下一 tick 再进 {@code captureCell}。
+         * 需求早就登记过了，再 demand 一次会把引用计数钉住（第 77 路处置时踩过的坑：demand 是计数语义，
+         * 不能当查询用），所以用 {@link #activatedCell} 挡住。</p>
+         */
+        private void activateCellColumns(long index) {
+            if (activatedCell == index) {
+                return;
+            }
+            activatedCell = index;
+            cellColumns.clear();
             long localMinX = header.getCellX(index) * CubicCell.EDGE;
             long localMinZ = header.getCellZ(index) * CubicCell.EDGE;
             int worldMinX = coordinate(request.getMinX(), localMinX);
@@ -431,12 +444,78 @@ public final class ServerBlueprintCaptureManager {
                 Math.min(header.getSizeZ() - 1L, localMinZ + CubicCell.EDGE - 1L));
             for (int x = worldMinX >> 4; x <= worldMaxX >> 4; x++) {
                 for (int z = worldMinZ >> 4; z <= worldMaxZ >> 4; z++) {
-                    if (!environment.chunkExists(x, z)) {
-                        return false;
-                    }
+                    cellColumns.add(Long.valueOf(columnKey(x, z)));
                 }
             }
-            return true;
+            for (Iterator<Map.Entry<Long, ChunkSupply.Demand>> iterator = activeColumns.entrySet().iterator();
+                iterator.hasNext();) {
+                Map.Entry<Long, ChunkSupply.Demand> entry = iterator.next();
+                if (!cellColumns.contains(entry.getKey())) {
+                    supply.release(columnX(entry.getKey().longValue()), columnZ(entry.getKey().longValue()));
+                    iterator.remove();
+                }
+            }
+            for (Long key : cellColumns) {
+                if (!activeColumns.containsKey(key)) {
+                    activeColumns.put(key, supply.demand(columnX(key.longValue()), columnZ(key.longValue())));
+                }
+            }
+        }
+
+        /** 作业结束时释放还持有的区块列（成功与失败都要做：释放即标记卸载，不污染世界）。 */
+        private void releaseActiveColumns() {
+            for (Map.Entry<Long, ChunkSupply.Demand> entry : activeColumns.entrySet()) {
+                supply.release(columnX(entry.getKey().longValue()), columnZ(entry.getKey().longValue()));
+            }
+            activeColumns.clear();
+            cellColumns.clear();
+            activatedCell = -1L;
+        }
+
+        /**
+         * 把供给层的失败原因翻成协议状态码。
+         *
+         * <p>细分码是裁定 ③「需要报告失败和原因，追踪它」的落点：旧的 {@code CHUNK_UNLOADED} 一个粗码
+         * 同时兼任「没加载」「没生成」「加载失败」三种语义，玩家只能翻日志才知道是哪一种。</p>
+         */
+        private static Status chunkFailureStatus(ChunkSupply.Failure failure) {
+            switch (failure) {
+                case PROVIDER_UNAVAILABLE:
+                    return Status.CHUNK_UNLOADED;
+                case READ_FAILED:
+                    return Status.CHUNK_READ_FAILED;
+                case TIMEOUT:
+                    return Status.CHUNK_LOAD_TIMEOUT;
+                case BUDGET_EXCEEDED:
+                    return Status.CHUNK_BUDGET_EXCEEDED;
+                default:
+                    throw new IllegalStateException("Unhandled chunk supply failure: " + failure);
+            }
+        }
+
+        /**
+         * 失败位置：区块中心的世界 X/Z + 触发这次读取的 cell 底面的世界 Y。
+         *
+         * <p>Y 取 cell 底面而不是区块中心高度：区块列是整列，玩家要对照的是「我读这一格时卡在哪」，
+         * 不是空中某个点。</p>
+         */
+        private ResultDetail chunkPosition(ChunkSupply.Demand demand, long index) {
+            return ResultDetail.position(
+                demand.chunkX() * CubicCell.EDGE + CubicCell.EDGE / 2,
+                coordinate(request.getMinY(), header.getCellY(index) * CubicCell.EDGE),
+                demand.chunkZ() * CubicCell.EDGE + CubicCell.EDGE / 2);
+        }
+
+        private static long columnKey(int chunkX, int chunkZ) {
+            return ((long) chunkX << 32) ^ (chunkZ & 0xFFFFFFFFL);
+        }
+
+        private static int columnX(long key) {
+            return (int) (key >> 32);
+        }
+
+        private static int columnZ(long key) {
+            return (int) key;
         }
 
         private void stop() {
@@ -457,6 +536,8 @@ public final class ServerBlueprintCaptureManager {
             // 删掉 captureCell 里的 writer.complete() 后字节与终态都不变（逐格 append 早已写完、输出流是
             // 内存流，那次调用只是 flush ＋ 自检 cellIndex）。真正保证字节完整的是「cellIndex 必须走满才
             // 允许收尾」这条推进判据，不是这一跳。
+            // 无论成功失败，作业一结束就不再持有任何区块列：释放即标记卸载，世界原本加载的一概不碰
+            releaseActiveColumns();
             lifecycle.finish(result.getStatus() == Status.SUCCESS);
             if (result.getStatus() != Status.SUCCESS) {
                 // 失败 / 取消路径不留片存储临时件（成功路径的所有权随 Result 移交出去）
@@ -544,26 +625,43 @@ public final class ServerBlueprintCaptureManager {
         private final Status status;
         private ShardStore shards;
         private final byte[] headerBytes;
+        /** 失败定位载荷（哪一块、哪一层出的问题）；成功或无定位时为 {@link ResultDetail#none()}。 */
+        private final ResultDetail detail;
 
-        private Result(Status status, ShardStore shards, byte[] headerBytes) {
+        private Result(Status status, ShardStore shards, byte[] headerBytes, ResultDetail detail) {
             this.status = status;
             this.shards = shards;
             this.headerBytes = headerBytes;
+            this.detail = detail == null ? ResultDetail.none() : detail;
         }
 
         public static Result success(ShardStore shards, byte[] headerBytes) {
-            return new Result(Status.SUCCESS, shards, headerBytes);
+            return new Result(Status.SUCCESS, shards, headerBytes, ResultDetail.none());
         }
 
         public static Result failure(Status status) {
+            return failure(status, ResultDetail.none());
+        }
+
+        /**
+         * @param status 失败状态码
+         * @param detail 定位载荷（区块供给失败时带区块坐标）
+         * @return 带定位的失败结果
+         */
+        public static Result failure(Status status, ResultDetail detail) {
             if (status == Status.SUCCESS) {
                 throw new IllegalArgumentException("Failure result cannot use SUCCESS");
             }
-            return new Result(status, null, null);
+            return new Result(status, null, null, detail);
         }
 
         public Status getStatus() {
             return status;
+        }
+
+        /** @return 失败定位载荷；无定位时为 {@link ResultDetail#none()}（不是 null，调用方不必判空） */
+        public ResultDetail getDetail() {
+            return detail;
         }
 
         /**

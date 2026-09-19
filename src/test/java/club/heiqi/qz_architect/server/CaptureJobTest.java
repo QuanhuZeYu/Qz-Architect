@@ -22,9 +22,11 @@ import club.heiqi.qz_architect.blueprint.transfer.ShardHeader;
 import club.heiqi.qz_architect.blueprint.transfer.ShardStore;
 import club.heiqi.qz_architect.blueprint.job.BlueprintJobStage;
 import club.heiqi.qz_architect.blueprint.model.Blueprint;
+import club.heiqi.qz_architect.blueprint.model.CubicCell;
 import club.heiqi.qz_architect.blueprint.model.BlueprintHeader;
 import club.heiqi.qz_architect.blueprint.model.BlueprintState;
 import club.heiqi.qz_architect.network.BlueprintCaptureProtocol.Request;
+import club.heiqi.qz_architect.network.BlueprintCaptureProtocol.ResultDetail;
 import club.heiqi.qz_architect.network.BlueprintCaptureProtocol.Status;
 import club.heiqi.qz_architect.server.ServerBlueprintCaptureManager.CaptureJob;
 import club.heiqi.qz_architect.server.ServerBlueprintCaptureManager.Completion;
@@ -53,8 +55,11 @@ public class CaptureJobTest {
     private static final class StubEnvironment implements Environment {
 
         private boolean providerAvailable = true;
-        private boolean chunksLoaded = true;
-        private final Set<Long> missingChunks = new HashSet<Long>();
+        /** true = 世界里本来就有需要的区块（旧用例的「已加载」口径）。 */
+        private boolean chunksPreloaded = true;
+        /** 「就是拿不到」的区块：加载调用返回了，但它依然不可读。 */
+        private final Set<Long> unreachableChunks = new HashSet<Long>();
+        private final Set<Long> loadedByJob = new HashSet<Long>();
         private int sourceReads;
         private Status scopeFailure;
         private BlueprintHeader sourceHeader;
@@ -65,14 +70,54 @@ public class CaptureJobTest {
         }
 
         @Override
-        public boolean chunkProviderAvailable() {
-            return providerAvailable;
+        public ChunkSupplyPlatform chunkSupplyPlatform() {
+            return platform;
         }
 
-        @Override
-        public boolean chunkExists(int chunkX, int chunkZ) {
-            return chunksLoaded && !missingChunks.contains(key(chunkX, chunkZ));
-        }
+        /**
+         * 桩平台：把「区块可读性」变成可编排的开关。
+         *
+         * <p>批次 157 之前这里是 {@code chunkExists} 一个方法，「区块不在」就等于作业失败；现在区块可用性
+         * 归供给层管，作业只负责「拿不到就报哪一块」。所以桩要能表达两种现实：{@code chunksPreloaded}
+         * （世界里本来就有）与 {@code unreachableChunks}（怎么调用都拿不到）。</p>
+         */
+        private final ChunkSupplyPlatform platform = new ChunkSupplyPlatform() {
+
+            @Override
+            public boolean providerAvailable() {
+                return providerAvailable;
+            }
+
+            @Override
+            public boolean loaded(int chunkX, int chunkZ) {
+                long key = key(chunkX, chunkZ);
+                if (unreachableChunks.contains(Long.valueOf(key))) {
+                    return false;
+                }
+                return loadedByJob.contains(Long.valueOf(key)) || chunksPreloaded;
+            }
+
+            @Override
+            public boolean generated(int chunkX, int chunkZ) {
+                // 桩一律按「磁盘已生成」处理：生成路径由 ChunkSupplyTest 覆盖，作业侧用例不该被迫走它
+                return true;
+            }
+
+            @Override
+            public void load(int chunkX, int chunkZ) {
+                loadedByJob.add(Long.valueOf(key(chunkX, chunkZ)));
+            }
+
+            @Override
+            public void markUnload(int chunkX, int chunkZ) {
+                // 桩没有世界可污染：卸载纪律由 ChunkSupplyTest 用卸载记账覆盖
+            }
+
+            @Override
+            public int residentChunks() {
+                return loadedByJob.size();
+            }
+        };
 
         @Override
         public QzbpBinaryCodec.CubicCellSource source(BlueprintHeader header) {
@@ -188,13 +233,16 @@ public class CaptureJobTest {
         CaptureJob job = new CaptureJob(request(16), 64, () -> false, recorder, environment);
 
         job.step();
-        assertEquals("扫描通过后进入逐格编码", BlueprintJobStage.ENCODING, job.stage());
+        assertEquals("第一 tick 就进编码（不再预扫全选区区块）", BlueprintJobStage.ENCODING, job.stage());
 
-        environment.chunksLoaded = false;
-        job.step();
+        // 编码期这一格要读的区块变得拿不到：供给层重试耗尽后才失败，且失败必须带位置与精确原因
+        environment.unreachableChunks.add(Long.valueOf(key(0, 0)));
+        drive(job, 8);
 
         assertEquals(BlueprintJobStage.FAILED, job.stage());
-        assertEquals(Status.CHUNK_UNLOADED, recorder.result.getStatus());
+        assertEquals(Status.CHUNK_READ_FAILED, recorder.result.getStatus());
+        assertEquals("失败必须带定位载荷", ResultDetail.Kind.POSITION, recorder.result.getDetail().getKind());
+        assertEquals("定位必须指向卡住的那一块", 8, recorder.result.getDetail().getX());
         assertNull("不得产出残缺蓝图", recorder.result.takeShards());
     }
 
@@ -217,16 +265,18 @@ public class CaptureJobTest {
         CaptureJob job = new CaptureJob(unalignedRequest(), 64, () -> false, recorder, environment);
 
         job.step();
-        assertEquals("扫描通过后进入逐格编码", BlueprintJobStage.ENCODING, job.stage());
+        assertEquals("第一 tick 就进编码（不再预扫全选区区块）", BlueprintJobStage.ENCODING, job.stage());
 
-        // 只让「跨出去的那一块」在编码期丢失：正确的范围检查会查它，少查一格的实现查不到
-        environment.missingChunks.add(key(1, 1));
+        // 只让「跨出去的那一块」拿不到：正确的范围检查会登记它，少查一格的实现登记不到
+        environment.unreachableChunks.add(Long.valueOf(key(1, 1)));
         int readsBefore = environment.sourceReads;
-        job.step();
+        drive(job, 8);
 
         assertEquals(BlueprintJobStage.FAILED, job.stage());
-        assertEquals(Status.CHUNK_UNLOADED, recorder.result.getStatus());
-        assertEquals("区块未确认前不得读世界", readsBefore, environment.sourceReads);
+        assertEquals(Status.CHUNK_READ_FAILED, recorder.result.getStatus());
+        assertEquals("失败位置必须指向跨出去的那一块",
+            1 * CubicCell.EDGE + CubicCell.EDGE / 2, recorder.result.getDetail().getX());
+        assertEquals("区块确认不了就绝不能读世界", readsBefore, environment.sourceReads);
         assertNull("不得产出残缺蓝图", recorder.result.takeShards());
     }
 
@@ -244,15 +294,17 @@ public class CaptureJobTest {
         CaptureJob job = new CaptureJob(startAlignedRequest(), 64, () -> false, recorder, environment);
 
         job.step();
-        assertEquals("扫描通过后进入逐格编码", BlueprintJobStage.ENCODING, job.stage());
+        assertEquals("第一 tick 就进编码（不再预扫全选区区块）", BlueprintJobStage.ENCODING, job.stage());
 
-        environment.missingChunks.add(key(0, 0));
+        environment.unreachableChunks.add(Long.valueOf(key(0, 0)));
         int readsBefore = environment.sourceReads;
-        job.step();
+        drive(job, 8);
 
         assertEquals(BlueprintJobStage.FAILED, job.stage());
-        assertEquals(Status.CHUNK_UNLOADED, recorder.result.getStatus());
-        assertEquals("区块未确认前不得读世界", readsBefore, environment.sourceReads);
+        assertEquals(Status.CHUNK_READ_FAILED, recorder.result.getStatus());
+        assertEquals("失败位置必须指向起点一侧的区块 0",
+            0 * CubicCell.EDGE + CubicCell.EDGE / 2, recorder.result.getDetail().getX());
+        assertEquals("区块确认不了就绝不能读世界", readsBefore, environment.sourceReads);
         assertNull("不得产出残缺蓝图", recorder.result.takeShards());
     }
 
@@ -274,18 +326,23 @@ public class CaptureJobTest {
             0L);
     }
 
-    /** 区块未加载：以 CHUNK_UNLOADED 终结，且不产出字节（既有行为，不因端口化而变）。 */
+    /**
+     * 区块<b>就是拿不到</b>：重试耗尽后以 {@code CHUNK_READ_FAILED} 终结，且不产出字节。
+     *
+     * <p>注意语义变化（批次 157）：旧口径「区块没加载」直接等于作业失败，现在是供给层按需准备、
+     * 拿不到才失败，而且失败带原因与坐标——这就是用户 2026-09-19 裁定 ①③ 的落点。</p>
+     */
     @Test
-    public void unloadedChunkFailsWithoutBytes() throws IOException {
+    public void unreachableChunkFailsWithoutBytes() throws IOException {
         StubEnvironment environment = new StubEnvironment();
-        environment.chunksLoaded = false;
+        environment.unreachableChunks.add(Long.valueOf(key(0, 0)));
         Recorder recorder = new Recorder();
         CaptureJob job = new CaptureJob(request(16), 64, () -> false, recorder, environment);
 
         drive(job, 8);
 
         assertEquals(BlueprintJobStage.FAILED, job.stage());
-        assertEquals(Status.CHUNK_UNLOADED, recorder.result.getStatus());
+        assertEquals(Status.CHUNK_READ_FAILED, recorder.result.getStatus());
         assertNull("失败回执不得带片存储", recorder.result.takeShards());
     }
 

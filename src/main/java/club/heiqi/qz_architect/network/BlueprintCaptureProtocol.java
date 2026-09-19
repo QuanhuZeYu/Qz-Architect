@@ -42,7 +42,20 @@ public final class BlueprintCaptureProtocol {
         INVALID_REQUEST,
         OWNER_ONLY,
         WORLD_CHANGED,
+        /**
+         * 区块提供者不可用（<b>保留原义</b>）。
+         *
+         * <p>批次 157 起它<b>不再表示「区块没加载」</b>：缺区块已由区块供给层按需准备（用户 2026-09-19
+         * 裁定 ①「允许生成，带进度、限额、可中断」），不再是失败。这个码如今只剩「世界的区块提供者没了」
+         * 这一条防御分支——经仓内唯一实现不可达（第 77 路 F8），但端口契约必须完整。</p>
+         */
         CHUNK_UNLOADED,
+        /** 某个区块在 {@code chunkLoadTimeoutMillis} 内没能准备好；回执带该区块的位置。 */
+        CHUNK_LOAD_TIMEOUT,
+        /** 某个区块反复准备不成（生成期抛异常，或加载调用返回后仍不可读）；回执带该区块的位置。 */
+        CHUNK_READ_FAILED,
+        /** 本次捕获新生成的区块数超出 {@code maxGeneratedChunks}；回执带该区块的位置。 */
+        CHUNK_BUDGET_EXCEEDED,
         CAPTURE_FAILED,
         NETWORK_FAILED;
 
@@ -52,6 +65,154 @@ public final class BlueprintCaptureProtocol {
             } catch (IllegalArgumentException | NullPointerException failure) {
                 throw new IOException("Unknown capture status: " + value, failure);
             }
+        }
+    }
+
+    /**
+     * 终态定位载荷：告诉玩家「是哪一块出的问题」。
+     *
+     * <p><b>为什么在捕获协议里另立一个而不是复用放置协议的</b>：两个协议各自演进（版本、编解码、
+     * 失败语义都不同），共用一个类型会造出跨协议耦合——放置协议改一次形态，捕获侧得跟着改。形态
+     * 刻意与 {@code BlueprintPlacementProtocol.ResultDetail} 保持一致，读代码的人不必学两套。</p>
+     */
+    public static final class ResultDetail {
+
+        /** 定位载荷形态。 */
+        public enum Kind {
+            NONE,
+            POSITION
+        }
+
+        private static final ResultDetail NONE = new ResultDetail(Kind.NONE, 0, 0, 0);
+
+        private final Kind kind;
+        private final int x;
+        private final int y;
+        private final int z;
+
+        private ResultDetail(Kind kind, int x, int y, int z) {
+            this.kind = kind;
+            this.x = x;
+            this.y = y;
+            this.z = z;
+        }
+
+        /** @return 无定位载荷 */
+        public static ResultDetail none() {
+            return NONE;
+        }
+
+        /**
+         * @param x 世界坐标 X
+         * @param y 世界坐标 Y
+         * @param z 世界坐标 Z
+         * @return 位置级定位载荷
+         */
+        public static ResultDetail position(int x, int y, int z) {
+            return new ResultDetail(Kind.POSITION, x, y, z);
+        }
+
+        public Kind getKind() {
+            return kind;
+        }
+
+        public int getX() {
+            return x;
+        }
+
+        public int getY() {
+            return y;
+        }
+
+        public int getZ() {
+            return z;
+        }
+
+        @Override
+        public String toString() {
+            return kind == Kind.POSITION ? "ResultDetail[position=" + x + "," + y + "," + z + "]" : "ResultDetail[none]";
+        }
+    }
+
+    /**
+     * 失败回执：状态码 + 定位载荷。
+     *
+     * <p>wire 形态是<b>纯文本</b>：{@code <STATUS>} 或 {@code <STATUS> <x> <y> <z>}。这是批次 157 的
+     * wire 变更（用户 2026-09-19 裁定 ⑦「一起升级协议」）——状态按名字上 wire，新增成员与新增坐标段
+     * 都要求双端成对升级；旧客户端遇到新状态的正文会解析失败并收成 {@code NETWORK_FAILED}，
+     * 不会崩，但看不到具体原因。</p>
+     */
+    public static final class FailureReply {
+
+        private final Status status;
+        private final ResultDetail detail;
+
+        public FailureReply(Status status, ResultDetail detail) {
+            if (status == Status.SUCCESS) {
+                throw new IllegalArgumentException("Failure reply cannot use SUCCESS");
+            }
+            this.status = status;
+            this.detail = detail == null ? ResultDetail.none() : detail;
+        }
+
+        public Status getStatus() {
+            return status;
+        }
+
+        public ResultDetail getDetail() {
+            return detail;
+        }
+
+        @Override
+        public String toString() {
+            return "FailureReply[" + encodeFailure(status, detail) + "]";
+        }
+    }
+
+    /**
+     * 编码失败回执正文。
+     *
+     * @param status 失败状态码（不得为 {@link Status#SUCCESS}）
+     * @param detail 定位载荷；null 或 {@link ResultDetail#none()} 时正文只含状态名
+     * @return 正文文本
+     */
+    public static String encodeFailure(Status status, ResultDetail detail) {
+        if (status == Status.SUCCESS) {
+            throw new IllegalArgumentException("Failure reply cannot use SUCCESS");
+        }
+        if (detail == null || detail.getKind() == ResultDetail.Kind.NONE) {
+            return status.name();
+        }
+        return status.name() + " " + detail.getX() + " " + detail.getY() + " " + detail.getZ();
+    }
+
+    /**
+     * 解析失败回执正文。
+     *
+     * @param body 正文（{@code <STATUS>} 或 {@code <STATUS> <x> <y> <z>}）
+     * @return 解析结果
+     * @throws IOException 正文为空、状态名未知、段数不是 1 或 4，或坐标不是整数
+     */
+    public static FailureReply decodeFailure(String body) throws IOException {
+        if (body == null) {
+            throw new IOException("Missing capture failure body");
+        }
+        String[] parts = body.trim().split("\\s+");
+        if (parts.length == 0 || parts[0].isEmpty()) {
+            throw new IOException("Empty capture failure body");
+        }
+        Status status = Status.fromWire(parts[0]);
+        if (parts.length == 1) {
+            return new FailureReply(status, ResultDetail.none());
+        }
+        if (parts.length != 4) {
+            throw new IOException("Malformed capture failure body: " + body);
+        }
+        try {
+            return new FailureReply(status, ResultDetail.position(
+                Integer.parseInt(parts[1]), Integer.parseInt(parts[2]), Integer.parseInt(parts[3])));
+        } catch (NumberFormatException failure) {
+            throw new IOException("Malformed capture failure coordinates: " + body, failure);
         }
     }
 

@@ -9,9 +9,57 @@ import java.util.Arrays;
 
 import org.junit.Test;
 
+import club.heiqi.qz_architect.network.BlueprintCaptureProtocol.FailureReply;
 import club.heiqi.qz_architect.network.BlueprintCaptureProtocol.Request;
+import club.heiqi.qz_architect.network.BlueprintCaptureProtocol.ResultDetail;
+import club.heiqi.qz_architect.network.BlueprintCaptureProtocol.Status;
 
 public class BlueprintCaptureProtocolTest {
+
+    /**
+     * 失败回执的 wire 形态（批次 157）：无位置时就是状态名，有位置时是「状态名 + 三个整数」。
+     *
+     * <p>这是玩家能看到「是哪一块出的问题」的<b>唯一通道</b>——回执正文写错，客户端就只剩通用兜底
+     * 文案，实机那次「只能翻日志才知道是 CHUNK_UNLOADED」会原样复发。</p>
+     */
+    @Test
+    public void failureReplyRoundTripsWithAndWithoutPosition() throws Exception {
+        assertEquals("CHUNK_READ_FAILED",
+            BlueprintCaptureProtocol.encodeFailure(Status.CHUNK_READ_FAILED, ResultDetail.none()));
+
+        FailureReply plain = BlueprintCaptureProtocol.decodeFailure("CHUNK_READ_FAILED");
+        assertEquals(Status.CHUNK_READ_FAILED, plain.getStatus());
+        assertEquals(ResultDetail.Kind.NONE, plain.getDetail().getKind());
+
+        assertEquals("CHUNK_LOAD_TIMEOUT 1200 64 -340",
+            BlueprintCaptureProtocol.encodeFailure(
+                Status.CHUNK_LOAD_TIMEOUT, ResultDetail.position(1200, 64, -340)));
+
+        FailureReply positioned = BlueprintCaptureProtocol.decodeFailure("CHUNK_LOAD_TIMEOUT 1200 64 -340");
+        assertEquals(Status.CHUNK_LOAD_TIMEOUT, positioned.getStatus());
+        assertEquals(ResultDetail.Kind.POSITION, positioned.getDetail().getKind());
+        assertEquals(1200, positioned.getDetail().getX());
+        assertEquals(64, positioned.getDetail().getY());
+        assertEquals(-340, positioned.getDetail().getZ());
+    }
+
+    /** 畸形正文必须响亮拒绝：宁可收成网络失败，也不要把半截坐标当成有效位置显示给玩家。 */
+    @Test
+    public void failureReplyRejectsMalformedBodies() {
+        assertThrows(IOException.class, () -> BlueprintCaptureProtocol.decodeFailure(null));
+        assertThrows(IOException.class, () -> BlueprintCaptureProtocol.decodeFailure("   "));
+        assertThrows(IOException.class, () -> BlueprintCaptureProtocol.decodeFailure("NOT_A_STATUS"));
+        assertThrows(IOException.class, () -> BlueprintCaptureProtocol.decodeFailure("CHUNK_READ_FAILED 1 2"));
+        assertThrows(IOException.class, () -> BlueprintCaptureProtocol.decodeFailure("CHUNK_READ_FAILED 1 2 3 4"));
+        assertThrows(IOException.class, () -> BlueprintCaptureProtocol.decodeFailure("CHUNK_READ_FAILED a b c"));
+    }
+
+    /** SUCCESS 不能当失败回执：它没有失败语义，编码出来会让客户端把成功读成失败。 */
+    @Test
+    public void successIsNeverEncodedAsAFailureReply() {
+        assertThrows(IllegalArgumentException.class,
+            () -> BlueprintCaptureProtocol.encodeFailure(Status.SUCCESS, ResultDetail.none()));
+    }
 
     @Test
     public void requestRoundTripsAllAuthorityAndIdentityFields() throws Exception {

@@ -31,6 +31,7 @@ import club.heiqi.qz_architect.integration.minecraft.MinecraftWorldCaptureSource
 import club.heiqi.qz_architect.network.BlueprintCaptureNetwork;
 import club.heiqi.qz_architect.network.BlueprintCaptureNetwork.CaptureCall;
 import club.heiqi.qz_architect.network.BlueprintCaptureProtocol;
+import club.heiqi.qz_architect.network.BlueprintCaptureProtocol.ResultDetail;
 import club.heiqi.qz_architect.network.BlueprintCaptureProtocol.Status;
 import club.heiqi.uilib.ui.reactive.ReadableSignal;
 import club.heiqi.uilib.ui.reactive.Signal;
@@ -464,8 +465,13 @@ public final class ClientBlueprintCaptureController {
                 new BlueprintCaptureNetwork.Completion() {
 
                     @Override
-                    public void complete(long completedRequestId, Status status, byte[] qzbp, Throwable failure) {
-                        onServerCaptureResult(completedRequestId, status, qzbp, failure);
+                    public void complete(
+                        long completedRequestId,
+                        Status status,
+                        ResultDetail detail,
+                        byte[] qzbp,
+                        Throwable failure) {
+                        onServerCaptureResult(completedRequestId, status, detail, qzbp, failure);
                     }
                 });
             notifyPlayer("qz_architect.capture.server_pending");
@@ -477,7 +483,12 @@ public final class ClientBlueprintCaptureController {
         }
     }
 
-    private void onServerCaptureResult(long requestId, Status status, byte[] qzbp, Throwable failure) {
+    private void onServerCaptureResult(
+        long requestId,
+        Status status,
+        ResultDetail detail,
+        byte[] qzbp,
+        Throwable failure) {
         if (requestId != pendingRequestId) {
             return;
         }
@@ -494,7 +505,7 @@ public final class ClientBlueprintCaptureController {
                 QzArchitect.LOG.warn("Server-authoritative blueprint capture request {} returned {}",
                     Long.valueOf(requestId), status);
             }
-            notifyPlayer("qz_architect.capture.server_failed");
+            notifyCaptureFailure(status, detail);
             return;
         }
         CapturePreview preview = previewSession.getPreview();
@@ -517,6 +528,46 @@ public final class ClientBlueprintCaptureController {
         } catch (IOException | RuntimeException failureToSave) {
             QzArchitect.LOG.error("Could not save server-authoritative blueprint capture", failureToSave);
             notifyPlayer("qz_architect.capture.failed");
+        }
+    }
+
+    /**
+     * 服务端拒绝时按<b>原因</b>出文案，而不是一律「失败了请重试」。
+     *
+     * <p>实机那次 501×93×501 捕获失败，聊天栏只有通用文案、精确状态码只进了客户端 WARN 日志，
+     * 只能靠翻日志才知道是 {@code CHUNK_UNLOADED}。细分原因 + 区块坐标是裁定 ③
+     * 「需要报告失败和原因，追踪它」的落点。</p>
+     */
+    private void notifyCaptureFailure(Status status, ResultDetail detail) {
+        String key = failureMessageKey(status);
+        if (detail != null && detail.getKind() == ResultDetail.Kind.POSITION) {
+            notifyPlayer(key,
+                Integer.valueOf(detail.getX()), Integer.valueOf(detail.getY()), Integer.valueOf(detail.getZ()));
+        } else {
+            notifyPlayer(key);
+        }
+    }
+
+    /**
+     * 服务端拒绝原因 → 玩家文案键。
+     *
+     * <p>逐个列全而不是「default 兜底一类」：新增状态码时编译器不会提醒，但<b>审查会</b>——留一个
+     * default 只会让新码静默退化成通用文案，正是这次要修掉的东西。</p>
+     */
+    private static String failureMessageKey(Status status) {
+        switch (status) {
+            case CHUNK_UNLOADED:
+                return "qz_architect.capture.chunk_unavailable";
+            case CHUNK_LOAD_TIMEOUT:
+                return "qz_architect.capture.chunk_load_timeout";
+            case CHUNK_READ_FAILED:
+                return "qz_architect.capture.chunk_read_failed";
+            case CHUNK_BUDGET_EXCEEDED:
+                return "qz_architect.capture.chunk_budget_exceeded";
+            case WORLD_CHANGED:
+                return "qz_architect.capture.world_changed";
+            default:
+                return "qz_architect.capture.server_failed";
         }
     }
 
