@@ -4,6 +4,7 @@ import java.io.File;
 import java.io.IOException;
 import java.time.Duration;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 import club.heiqi.qz_architect.QzArchitect;
@@ -16,8 +17,13 @@ import club.heiqi.qz_architect.network.BlueprintCaptureProtocol.Request;
 import club.heiqi.qz_architect.network.BlueprintCaptureProtocol.ResultDetail;
 import club.heiqi.qz_architect.network.BlueprintCaptureProtocol.Status;
 import club.heiqi.qz_architect.server.ServerBlueprintCaptureManager;
+import club.heiqi.qz_architect.network.BlueprintCaptureProtocol.SupplyProgress;
 import club.heiqi.uilib.net.api.NetBody;
 import club.heiqi.uilib.net.api.NetEndpointId;
+import club.heiqi.uilib.net.api.NetRealtimeChannel;
+import club.heiqi.uilib.net.api.NetRealtimeChannelId;
+import club.heiqi.uilib.net.api.NetRealtimeMessage;
+import club.heiqi.uilib.net.api.NetReceiveContext;
 import club.heiqi.uilib.net.api.NetRequest;
 import club.heiqi.uilib.net.api.NetResponse;
 import club.heiqi.uilib.net.api.NetService;
@@ -46,7 +52,17 @@ public final class BlueprintCaptureNetwork {
 
     private static final long STREAM_API_MAX_BYTES = 1L << 30;
 
+    /**
+     * 供给进度的 realtime 通道名。
+     *
+     * <p>与放置侧 {@code placement-progress-v1} 同一条理由：进度是<b>观测域</b>帧——可丢弃、要新鲜度，
+     * 不能挤占承载捕获请求与逐片回包的 {@code capture-v1} 可靠通道（那条通道上每个字节都在关键路径上）。</p>
+     */
+    private static final String PROGRESS_CHANNEL_NAME = "capture-progress-v1";
+
     private static NetStreamEndpoint endpoint;
+    private static NetRealtimeChannel progressChannel;
+    private static final AtomicInteger progressSequence = new AtomicInteger();
 
     private BlueprintCaptureNetwork() {}
 
@@ -66,6 +82,45 @@ public final class BlueprintCaptureNetwork {
                 }
             })
             .register();
+        progressChannel = NetService.getInstance()
+            .realtime(NetRealtimeChannelId.of(QzArchitect.MODID, PROGRESS_CHANNEL_NAME))
+            .onReceive(new NetRealtimeChannel.NetRealtimeHandler() {
+
+                @Override
+                public void onReceive(NetRealtimeMessage message, NetReceiveContext context) {
+                    handleProgress(message, context);
+                }
+            })
+            .register();
+    }
+
+    /**
+     * 服务端推送区块供给进度（S2C，realtime，可丢弃）。
+     *
+     * <p>只发给<b>作业所有者</b>：供给读数里带选区列数与读取格数，是本次捕获的过程信息；且一次只有
+     * 一个活动作业，广播等于把别人的作业读数画到所有人屏上。</p>
+     *
+     * <p>失败不回退业务结论：通道未就绪时静默丢弃（观测帧的缺失不得改变结论，与
+     * {@code sendView} / {@code sendLimitResult} 同一条规则）；发送本身抛异常才记 WARN。</p>
+     *
+     * @param player   作业所有者
+     * @param progress 供给进度
+     */
+    public static void sendSupplyProgress(EntityPlayerMP player, SupplyProgress progress) {
+        if (player == null || progress == null || progressChannel == null) {
+            return;
+        }
+        try {
+            progressChannel.toPlayer(player)
+                .sendFrame(
+                    progress.getRequestId(),
+                    nextProgressSequence(),
+                    System.currentTimeMillis(),
+                    BlueprintCaptureProtocol.encodeProgressPayload(progress));
+        } catch (IOException | RuntimeException failure) {
+            QzArchitect.LOG.warn(
+                "Could not send capture supply progress for request " + progress.getRequestId(), failure);
+        }
     }
 
     /**
@@ -203,6 +258,29 @@ public final class BlueprintCaptureNetwork {
                 return call.cancel();
             }
         };
+    }
+
+    private static void handleProgress(NetRealtimeMessage message, NetReceiveContext context) {
+        if (message == null || context == null) {
+            return;
+        }
+        final byte[] payload = message.getPayload();
+        context.runOnMainThread(new Runnable() {
+
+            @Override
+            public void run() {
+                try {
+                    QzArchitect.proxy.onCaptureSupplyProgress(
+                        BlueprintCaptureProtocol.decodeProgressPayload(payload));
+                } catch (IOException | RuntimeException failure) {
+                    QzArchitect.LOG.warn("Discarding invalid capture supply progress frame", failure);
+                }
+            }
+        });
+    }
+
+    private static int nextProgressSequence() {
+        return progressSequence.updateAndGet(value -> value >= Integer.MAX_VALUE ? 0 : value + 1);
     }
 
     private static void handleRequest(

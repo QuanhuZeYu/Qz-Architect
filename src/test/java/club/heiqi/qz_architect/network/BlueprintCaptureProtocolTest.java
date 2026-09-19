@@ -3,6 +3,7 @@ package club.heiqi.qz_architect.network;
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertThrows;
+import static org.junit.Assert.assertTrue;
 
 import java.io.IOException;
 import java.util.Arrays;
@@ -13,8 +14,97 @@ import club.heiqi.qz_architect.network.BlueprintCaptureProtocol.FailureReply;
 import club.heiqi.qz_architect.network.BlueprintCaptureProtocol.Request;
 import club.heiqi.qz_architect.network.BlueprintCaptureProtocol.ResultDetail;
 import club.heiqi.qz_architect.network.BlueprintCaptureProtocol.Status;
+import club.heiqi.qz_architect.network.BlueprintCaptureProtocol.SupplyProgress;
+import club.heiqi.qz_architect.network.BlueprintCaptureProtocol.SupplyStage;
 
 public class BlueprintCaptureProtocolTest {
+
+    /**
+     * 供给进度载荷必须原样往返（批次 157b 的 HUD 读数通道）。
+     *
+     * <p>这是「已加载 / 未加载 / 正在加载 / 总数 + 已生成 + 已读格数 + 阶段」到玩家眼前的唯一通道：
+     * 字段错位在屏上只表现为数字有点怪，玩家不会报 bug——所以这里逐字段断言，并且断言<b>长度随阶段名
+     * 变化</b>（载荷是变长的，写死长度就会在换阶段名时静默截断）。</p>
+     */
+    @Test
+    public void supplyProgressRoundTripsEveryReadout() throws Exception {
+        SupplyProgress progress =
+            new SupplyProgress(7L, SupplyStage.GENERATING, 40L, 12L, 3L, 25L, 5L, 32L, 64L);
+        byte[] payload = BlueprintCaptureProtocol.encodeProgressPayload(progress);
+        assertEquals("载荷 = 8 字节 requestId + 4 字节名长 + 名 + 7×8 字节读数",
+            8 + 4 + SupplyStage.GENERATING.name().length() + 56, payload.length);
+
+        SupplyProgress decoded = BlueprintCaptureProtocol.decodeProgressPayload(payload);
+        assertEquals(7L, decoded.getRequestId());
+        assertEquals(SupplyStage.GENERATING, decoded.getStage());
+        assertEquals(40L, decoded.getTotal());
+        assertEquals(12L, decoded.getReady());
+        assertEquals(3L, decoded.getLoading());
+        assertEquals(25L, decoded.getWaiting());
+        assertEquals(5L, decoded.getGeneratedChunks());
+        assertEquals(32L, decoded.getCellsDone());
+        assertEquals(64L, decoded.getCellsTotal());
+
+        SupplyProgress reading = BlueprintCaptureProtocol.decodeProgressPayload(
+            BlueprintCaptureProtocol.encodeProgressPayload(
+                new SupplyProgress(1L, SupplyStage.READING_EXISTING, 1L, 0L, 0L, 1L, 0L, 0L, 1L)));
+        assertEquals(SupplyStage.READING_EXISTING, reading.getStage());
+        assertTrue("阶段名长度不同 ⇒ 载荷长度必须不同（写死长度会静默截断）",
+            payload.length != BlueprintCaptureProtocol.encodeProgressPayload(reading).length);
+    }
+
+    /** 阶段名按名字上 wire：新增阶段时旧客户端必须解析失败，而不是把它猜成某一个已知阶段。 */
+    @Test
+    public void supplyStageRejectsUnknownWireValues() {
+        assertThrows(IOException.class, () -> SupplyStage.fromWire("NOT_A_STAGE"));
+        assertThrows(IOException.class, () -> SupplyStage.fromWire(null));
+    }
+
+    /** 畸形载荷必须响亮拒绝：截断、尾随字节、未知阶段名都不能被当成一次有效读数画到 HUD 上。 */
+    @Test
+    public void supplyProgressRejectsMalformedPayloads() throws Exception {
+        byte[] payload = BlueprintCaptureProtocol.encodeProgressPayload(
+            new SupplyProgress(1L, SupplyStage.READING_EXISTING, 4L, 0L, 0L, 4L, 0L, 0L, 4L));
+        byte[] truncated = Arrays.copyOf(payload, payload.length - 1);
+        assertThrows(IOException.class, () -> BlueprintCaptureProtocol.decodeProgressPayload(null));
+        assertThrows(IOException.class, () -> BlueprintCaptureProtocol.decodeProgressPayload(truncated));
+
+        byte[] trailing = Arrays.copyOf(payload, payload.length + 1);
+        assertThrows(IOException.class, () -> BlueprintCaptureProtocol.decodeProgressPayload(trailing));
+
+        byte[] renamed = renameStage(payload, "NOT_A_STAGE");
+        assertThrows(IOException.class, () -> BlueprintCaptureProtocol.decodeProgressPayload(renamed));
+    }
+
+    /** 负读数必须被构造器拒绝：它们是「记账出错」的信号，不该被当成一次有效进度发出去。 */
+    @Test
+    public void supplyProgressRejectsNegativeCountersAndMissingStage() {
+        assertThrows(IllegalArgumentException.class, () -> new SupplyProgress(
+            1L, SupplyStage.GENERATING, 4L, -1L, 0L, 4L, 0L, 0L, 4L));
+        assertThrows(IllegalArgumentException.class, () -> new SupplyProgress(
+            1L, null, 4L, 0L, 0L, 4L, 0L, 0L, 4L));
+    }
+
+    /**
+     * 把载荷里的阶段名换成另一个名字（只用于畸形帧用例）。
+     *
+     * <p>重新拼一遍而不是改字节：阶段名带长度前缀，改字节长度就得改前缀，直接重建更不容易写错。</p>
+     */
+    private static byte[] renameStage(byte[] payload, String name) throws IOException {
+        java.io.ByteArrayOutputStream bytes = new java.io.ByteArrayOutputStream();
+        java.io.DataOutputStream output = new java.io.DataOutputStream(bytes);
+        java.io.DataInputStream input = new java.io.DataInputStream(new java.io.ByteArrayInputStream(payload));
+        output.writeLong(input.readLong());
+        int nameLength = input.readInt();
+        byte[] nameBytes = name.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        output.writeInt(nameBytes.length);
+        output.write(nameBytes);
+        byte[] rest = new byte[payload.length - 12 - nameLength];
+        input.readFully(rest);
+        output.write(rest);
+        output.flush();
+        return bytes.toByteArray();
+    }
 
     /**
      * 失败回执的 wire 形态（批次 157）：无位置时就是状态名，有位置时是「状态名 + 三个整数」。

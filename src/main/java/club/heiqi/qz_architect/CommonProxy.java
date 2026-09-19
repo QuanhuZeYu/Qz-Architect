@@ -13,6 +13,7 @@ import club.heiqi.qz_architect.integration.minecraft.material.MaterialSources;
 import club.heiqi.qz_architect.integration.minecraft.te.TileEntityCodecs;
 import club.heiqi.qz_architect.item.ArchitectItems;
 import club.heiqi.qz_architect.network.BlueprintCaptureNetwork;
+import club.heiqi.qz_architect.network.BlueprintCaptureProtocol;
 import club.heiqi.qz_architect.network.BlueprintLibraryNetwork;
 import club.heiqi.qz_architect.network.BlueprintPlacementNetwork;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol;
@@ -128,6 +129,16 @@ public class CommonProxy {
      * @param total        作用域总格数
      */
     public void onProjectionProgress(long projectionId, long done, long total) {}
+
+    /**
+     * 区块供给进度（S2C，realtime，可丢弃）。
+     *
+     * <p>读数语义见 {@code BlueprintCaptureProtocol.SupplyProgress}：这是<b>单调进度</b>（读过的列不退数），
+     * 与作业「这一列现在能不能读」的可用性判定是两回事——第 77 路 F1 的教训，设计稿 §九.6。</p>
+     *
+     * @param progress 供给进度
+     */
+    public void onCaptureSupplyProgress(BlueprintCaptureProtocol.SupplyProgress progress) {}
 
     /**
      * 服务端下发本玩家的生效蓝图上限（S2C）。

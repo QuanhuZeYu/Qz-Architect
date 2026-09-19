@@ -11,6 +11,7 @@ import club.heiqi.qz_architect.client.ArchitectToolIntent;
 import club.heiqi.qz_architect.client.ClientBlueprintPlacementController;
 import club.heiqi.qz_architect.client.capture.CaptureReception;
 import club.heiqi.qz_architect.client.config.QzArchitectClientConfig;
+import club.heiqi.qz_architect.network.BlueprintCaptureProtocol;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol;
 import club.heiqi.uilib.ui.hud.api.HudRegistration;
 import cpw.mods.fml.common.event.FMLInitializationEvent;
@@ -75,7 +76,8 @@ public final class ClientProxy extends CommonProxy {
         captureController = new ClientBlueprintCaptureController(Minecraft.getMinecraft());
         captureController.register();
         new BlueprintPreviewRenderer(captureController, placementController).register();
-        captureStatusHud = CaptureStatusHud.register(captureController.getStatusLine());
+        captureStatusHud = CaptureStatusHud.register(
+            captureController.getStatusLine(), captureController.getSupplyLine());
         // 世界内模式的常驻读数：该模式不打开面板，坐标/尺寸/层只能从这里看
         worldModeHud = WorldModeHud.register(placementController.getWorldModeLine());
         limitSync = new ClientBlueprintLimitSync(Minecraft.getMinecraft());
@@ -145,6 +147,13 @@ public final class ClientProxy extends CommonProxy {
     public void onProjectionProgress(long projectionId, long done, long total) {
         if (placementController != null) {
             placementController.onProjectionProgress(projectionId, done, total);
+        }
+    }
+
+    @Override
+    public void onCaptureSupplyProgress(BlueprintCaptureProtocol.SupplyProgress progress) {
+        if (captureController != null) {
+            captureController.onSupplyProgress(progress);
         }
     }
 

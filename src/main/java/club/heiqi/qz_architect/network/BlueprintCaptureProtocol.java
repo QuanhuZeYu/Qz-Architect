@@ -35,6 +35,14 @@ public final class BlueprintCaptureProtocol {
     private static final int META_MAGIC = 0x515A434D;
     private static final int META_VERSION = 2;
 
+    /**
+     * 供给进度载荷的字节上限（realtime 通道单帧业务负载上限 1200，留足余量）。
+     *
+     * <p>本载荷是<b>定长</b>的（64 + 阶段名长度），上限只用于拒绝畸形帧：不设上限的话，一个超大载荷会
+     * 在 realtime 通道上被丢掉，而调用方只能看到「进度不动了」。</p>
+     */
+    public static final int PROGRESS_PAYLOAD_MAX_BYTES = 120;
+
     private BlueprintCaptureProtocol() {}
 
     public enum Status {
@@ -248,6 +256,205 @@ public final class BlueprintCaptureProtocol {
                 Integer.parseInt(parts[1]), Integer.parseInt(parts[2]), Integer.parseInt(parts[3])));
         } catch (NumberFormatException failure) {
             throw new IOException("Malformed capture failure coordinates: " + body, failure);
+        }
+    }
+
+    /**
+     * 供给阶段（HUD 的「当前阶段」读数，设计稿 §七）。
+     *
+     * <p>阶段名<b>按名字上 wire</b>（与 {@link Status} 同款）：双端成对升级，旧客户端遇到不认识的阶段名
+     * 会解析失败并丢弃该帧。观测帧可丢弃，不影响业务结论。</p>
+     */
+    public enum SupplyStage {
+
+        /** 读已经生成过的地形：视距内或磁盘上已有、只差加载的区块。 */
+        READING_EXISTING,
+
+        /** 需要新生成地形：GTNH 下单区块可能数秒且级联，这是耗时最长的一档。 */
+        GENERATING;
+
+        /**
+         * @param value wire 上的阶段名
+         * @return 阶段
+         * @throws IOException 名字未知（新增阶段的旧客户端走这条路）
+         */
+        public static SupplyStage fromWire(String value) throws IOException {
+            try {
+                return valueOf(value);
+            } catch (IllegalArgumentException | NullPointerException failure) {
+                throw new IOException("Unknown capture supply stage: " + value, failure);
+            }
+        }
+    }
+
+    /**
+     * 区块供给进度（realtime 载荷，可丢弃、要新鲜度）。
+     *
+     * <p><b>为什么这些读数不能只靠回执</b>：用户 2026-09-19 裁定 ① 要求「允许生成，带进度、限额、
+     * 可中断」，裁定 ⑤/A2 点名要「已加载 / 未加载 / 正在加载 / 总数」四项读数，A5(c) 再加「预计剩余 +
+     * 当前阶段」。生成新地形是整次捕获里唯一可能长到分钟级的一步，没有屏上读数玩家只能以为卡死。</p>
+     *
+     * <p><b>读数语义是「单调进度」而不是「当下可用性」</b>（第 77 路 F1 的教训，设计稿 §九.6）：
+     * {@code ready} 是<b>读过的</b>区块列数，不会因为列被释放而回退；作业能不能读某一列是另一回事，
+     * 由 {@code ChunkSupply.Demand.conclusion()} 表达。两者合成一个字段会同时失真。</p>
+     *
+     * <p><b>为什么不带 failed</b>：供给层一旦判定失败，作业当场收口、HUD 随即被回执清空——这个字段
+     * 永远来不及显示。失败归因走失败回执（细分状态码 + 区块位置），那是唯一会被玩家真正看到的地方。</p>
+     */
+    public static final class SupplyProgress {
+
+        private final long requestId;
+        private final SupplyStage stage;
+        private final long total;
+        private final long ready;
+        private final long loading;
+        private final long waiting;
+        private final long generatedChunks;
+        private final long cellsDone;
+        private final long cellsTotal;
+
+        /**
+         * @param requestId       一次性请求 id（客户端据此丢弃上一次捕获的迟到帧）
+         * @param stage           当前阶段
+         * @param total           本次作业需要触碰的区块列总数
+         * @param ready           已读过的区块列数（单调）
+         * @param loading         已登记、正在准备的区块列数
+         * @param waiting         还没轮到的区块列数
+         * @param generatedChunks 本次捕获真正触发过生成的区块数
+         * @param cellsDone       已编码的 CubicCell 数
+         * @param cellsTotal      选区总 CubicCell 数
+         */
+        public SupplyProgress(
+            long requestId,
+            SupplyStage stage,
+            long total,
+            long ready,
+            long loading,
+            long waiting,
+            long generatedChunks,
+            long cellsDone,
+            long cellsTotal) {
+            if (stage == null) {
+                throw new IllegalArgumentException("Supply progress stage must not be null");
+            }
+            if (total < 0L || ready < 0L || loading < 0L || waiting < 0L
+                || generatedChunks < 0L || cellsDone < 0L || cellsTotal < 0L) {
+                throw new IllegalArgumentException("Supply progress counters must not be negative");
+            }
+            this.requestId = requestId;
+            this.stage = stage;
+            this.total = total;
+            this.ready = ready;
+            this.loading = loading;
+            this.waiting = waiting;
+            this.generatedChunks = generatedChunks;
+            this.cellsDone = cellsDone;
+            this.cellsTotal = cellsTotal;
+        }
+
+        public long getRequestId() {
+            return requestId;
+        }
+
+        public SupplyStage getStage() {
+            return stage;
+        }
+
+        public long getTotal() {
+            return total;
+        }
+
+        public long getReady() {
+            return ready;
+        }
+
+        public long getLoading() {
+            return loading;
+        }
+
+        public long getWaiting() {
+            return waiting;
+        }
+
+        public long getGeneratedChunks() {
+            return generatedChunks;
+        }
+
+        public long getCellsDone() {
+            return cellsDone;
+        }
+
+        public long getCellsTotal() {
+            return cellsTotal;
+        }
+
+        @Override
+        public String toString() {
+            return "SupplyProgress[request=" + requestId + ", stage=" + stage + ", ready=" + ready
+                + ", loading=" + loading + ", waiting=" + waiting + ", total=" + total
+                + ", generated=" + generatedChunks + ", cells=" + cellsDone + "/" + cellsTotal + "]";
+        }
+    }
+
+    /**
+     * 编码供给进度载荷（<b>不含帧头</b>；realtime 通道的帧头由 UILib 承载）。
+     *
+     * @param progress 进度
+     * @return 载荷
+     * @throws IOException 载荷超过 {@link #PROGRESS_PAYLOAD_MAX_BYTES}
+     */
+    public static byte[] encodeProgressPayload(SupplyProgress progress) throws IOException {
+        Objects.requireNonNull(progress, "progress");
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream(96);
+        DataOutputStream output = new DataOutputStream(bytes);
+        output.writeLong(progress.getRequestId());
+        writeString(output, progress.getStage().name());
+        output.writeLong(progress.getTotal());
+        output.writeLong(progress.getReady());
+        output.writeLong(progress.getLoading());
+        output.writeLong(progress.getWaiting());
+        output.writeLong(progress.getGeneratedChunks());
+        output.writeLong(progress.getCellsDone());
+        output.writeLong(progress.getCellsTotal());
+        output.flush();
+        byte[] payload = bytes.toByteArray();
+        if (payload.length > PROGRESS_PAYLOAD_MAX_BYTES) {
+            throw new IOException("Capture supply progress payload exceeds "
+                + PROGRESS_PAYLOAD_MAX_BYTES + " bytes");
+        }
+        return payload;
+    }
+
+    /**
+     * 解码供给进度载荷。
+     *
+     * @param payload 载荷
+     * @return 进度
+     * @throws IOException 载荷过长、阶段名未知、字段截断或存在尾随字节
+     */
+    public static SupplyProgress decodeProgressPayload(byte[] payload) throws IOException {
+        if (payload == null || payload.length > PROGRESS_PAYLOAD_MAX_BYTES) {
+            throw new IOException("Capture supply progress payload exceeds "
+                + PROGRESS_PAYLOAD_MAX_BYTES + " bytes");
+        }
+        DataInputStream input = new DataInputStream(new ByteArrayInputStream(payload));
+        try {
+            long requestId = input.readLong();
+            SupplyStage stage = SupplyStage.fromWire(readString(input));
+            long total = input.readLong();
+            long ready = input.readLong();
+            long loading = input.readLong();
+            long waiting = input.readLong();
+            long generatedChunks = input.readLong();
+            long cellsDone = input.readLong();
+            long cellsTotal = input.readLong();
+            if (input.read() != -1) {
+                throw new IOException("Capture supply progress has trailing bytes");
+            }
+            return new SupplyProgress(
+                requestId, stage, total, ready, loading, waiting, generatedChunks, cellsDone, cellsTotal);
+        } catch (IllegalArgumentException failure) {
+            throw new IOException("Invalid capture supply progress", failure);
         }
     }
 

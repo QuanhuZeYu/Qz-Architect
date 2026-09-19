@@ -27,6 +27,14 @@ import club.heiqi.uilib.ui.scene.runtime.SceneRuntime;
  * <p>没有进行中的选区时不显示这条 HUD（{@code statusLine} 为空 → 内容不挂载 → 窗口尺寸为零
  * 即不绘制）。常驻一行「未开始」对不捕获的玩家是纯噪声；可发现性由首次进入世界的一次性提示承担。</p>
  *
+ * <h3>两段内容：主状态行与服务端供给读数</h3>
+ * <p>主状态行由客户端控制器在状态迁移点写入（角点 / 预览 / 下载）；供给读数是<b>服务端每秒推送</b>的
+ * 观测帧（{@code capture-progress-v1}）。两者各自独立挂载：捕获提交后选区已清、下载还没开始，主状态行
+ * 是空的，而供给阶段恰恰是整次捕获里最长的一段——把读数并进主状态行就会在这段时间整段消失。</p>
+ *
+ * <p>为什么读数不由客户端自己推：区块在服务端加载，客户端看不到「未加载 / 正在加载」；
+ * 而且 1.7.10 的 {@code loadChunk} 是同步阻塞的，只有服务端自己知道它卡在哪一列上。</p>
+ *
  * <h3>可见性由客户端偏好驱动</h3>
  * <p>玩家可在 Mods 列表的配置页关掉这条 HUD（{@code client.showCaptureHud}）。偏好的运行时载体是
  * {@link QzArchitectClientConfig} 的静态快照，其 {@code preferenceRevision()} 是失效通道：派生体里读一次
@@ -41,9 +49,11 @@ public final class CaptureStatusHud implements HudWindowFactory {
     private static final int FONT_SIZE = 12;
 
     private final ReadableSignal<String> statusLine;
+    private final ReadableSignal<String> supplyLine;
 
-    private CaptureStatusHud(ReadableSignal<String> statusLine) {
+    private CaptureStatusHud(ReadableSignal<String> statusLine, ReadableSignal<String> supplyLine) {
         this.statusLine = statusLine;
+        this.supplyLine = supplyLine;
     }
 
     /**
@@ -51,25 +61,45 @@ public final class CaptureStatusHud implements HudWindowFactory {
      *
      * <p>返回句柄必须常驻静态字段：断线、换世界、切维度都不重新注册也不 close，
      * 只在退出时释放。</p>
+     *
+     * @param statusLine 主状态行（选区阶段 / 下载阶段）
+     * @param supplyLine 服务端供给读数行（捕获提交后由服务端每秒推送；空串表示没有读数）
      */
-    public static HudRegistration register(ReadableSignal<String> statusLine) {
+    public static HudRegistration register(
+        ReadableSignal<String> statusLine,
+        ReadableSignal<String> supplyLine) {
         return ClientHudService.getInstance().register(
             HudSpec.builder(HUD_ID)
                 .anchor(HudAnchor.TOP_LEFT)
                 .margin(MARGIN_PX)
                 .build(),
-            new CaptureStatusHud(statusLine));
+            new CaptureStatusHud(statusLine, supplyLine));
     }
 
     @Override
     public SceneNode build(SceneRuntime rt) {
         SceneNode root = SceneNode.column();
         root.setHitTestable(false);
+        // 服务端供给读数单独一段：主状态行在捕获提交后是空的（选区已清、下载还没开始），
+        // 而供给阶段恰恰是整次捕获里最长的一段，读数必须能独立存在
         rt.show(
             root,
             Computed.create(
                 Boolean.FALSE,
-                () -> Boolean.valueOf(isVisible())),
+                () -> Boolean.valueOf(hasSupplyLine())),
+            () -> {
+                SceneNode supply = new SceneNode();
+                supply.setHitTestable(false);
+                supply.setFontSize(FONT_SIZE);
+                supply.setTextColor(SceneChromeTokens.HUD_TEXT_INFO);
+                rt.bindText(supply, supplyLine);
+                return supply;
+            });
+        rt.show(
+            root,
+            Computed.create(
+                Boolean.FALSE,
+                () -> Boolean.valueOf(hasStatusLine())),
             () -> {
                 SceneNode line = new SceneNode();
                 line.setHitTestable(false);
@@ -81,14 +111,24 @@ public final class CaptureStatusHud implements HudWindowFactory {
         return root;
     }
 
+    /** @return 主状态行是否要显示（偏好开启且有文本） */
+    private boolean hasStatusLine() {
+        return isEnabled() && !statusLine.get().isEmpty();
+    }
+
+    /** @return 供给读数段是否要显示（偏好开启且有读数） */
+    private boolean hasSupplyLine() {
+        return isEnabled() && !supplyLine.get().isEmpty();
+    }
+
     /**
-     * 可见性：偏好开启且存在进行中的选区。
+     * 偏好开关。
      *
      * <p>先读一次偏好变更信号：派生体因此订阅「偏好变过」，开关翻转后重派生；快照值本身取自
      * {@link QzArchitectClientConfig}，不由信号承载，避免调度器尚未 flush 时读到旧值。</p>
      */
-    private boolean isVisible() {
+    private boolean isEnabled() {
         QzArchitectClientConfig.preferenceRevision().get();
-        return QzArchitectClientConfig.showCaptureHud() && !statusLine.get().isEmpty();
+        return QzArchitectClientConfig.showCaptureHud();
     }
 }

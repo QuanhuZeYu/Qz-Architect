@@ -29,9 +29,12 @@ import club.heiqi.qz_architect.integration.minecraft.LegacyBlockStateAdapter;
 import club.heiqi.qz_architect.integration.minecraft.MinecraftChunkSupplyPlatform;
 import club.heiqi.qz_architect.integration.minecraft.MinecraftTileEntityDataAdapter;
 import club.heiqi.qz_architect.integration.minecraft.MinecraftWorldCaptureSource;
+import club.heiqi.qz_architect.network.BlueprintCaptureNetwork;
 import club.heiqi.qz_architect.network.BlueprintCaptureProtocol.Request;
 import club.heiqi.qz_architect.network.BlueprintCaptureProtocol.ResultDetail;
 import club.heiqi.qz_architect.network.BlueprintCaptureProtocol.Status;
+import club.heiqi.qz_architect.network.BlueprintCaptureProtocol.SupplyProgress;
+import club.heiqi.qz_architect.network.BlueprintCaptureProtocol.SupplyStage;
 import cpw.mods.fml.common.FMLCommonHandler;
 import cpw.mods.fml.common.eventhandler.SubscribeEvent;
 import cpw.mods.fml.common.gameevent.TickEvent;
@@ -48,8 +51,21 @@ public final class ServerBlueprintCaptureManager {
 
     private final LegacyBlockStateAdapter stateAdapter = new LegacyBlockStateAdapter();
     private final MinecraftTileEntityDataAdapter tileEntityAdapter = new MinecraftTileEntityDataAdapter();
+    /**
+     * 供给进度的推送间隔（毫秒）。
+     *
+     * <p>1 秒一次：读数变化的最小可感粒度就是「秒」，更密只是让 realtime 通道做无谓的编码与网络写；
+     * 更疏则短作业上「预计剩余」根本来不及出现。首次推送<b>不等</b>这个间隔——否则玩家在最需要读数的
+     * 头一秒看到空白，而长作业的前几秒正是「它在动」的唯一证据。</p>
+     */
+    private static final long SUPPLY_PUSH_INTERVAL_MILLIS = 1000L;
+
     private boolean registered;
     private CaptureJob activeJob;
+    /** 活动作业的所有者：供给进度只发给它（读数带选区规模，是本次捕获的过程信息）。 */
+    private EntityPlayerMP activeJobOwner;
+    /** 上次推送供给读数的时刻；0 = 本次作业还没推过（首次推送不受间隔限制）。 */
+    private long lastSupplyPushMillis;
     /**
      * 最近一次成功捕获入库的蓝图条目（用户 2026-09-19 裁定 ①：蓝图是服务端持久实体）。
      *
@@ -129,6 +145,8 @@ public final class ServerBlueprintCaptureManager {
                 cancellation,
                 wrapped,
                 environment);
+            activeJobOwner = player;
+            lastSupplyPushMillis = 0L;
         } catch (IOException | RuntimeException failure) {
             QzArchitect.LOG.error("Could not start server-authoritative capture " + request.getRequestId(), failure);
             completion.complete(Result.failure(Status.CAPTURE_FAILED));
@@ -210,8 +228,28 @@ public final class ServerBlueprintCaptureManager {
         }
         activeJob.step();
         if (activeJob.isDone()) {
+            // 终态不再推读数：HUD 的收口由捕获回执承担（成功清行 / 失败出归因文案），
+            // 多推一帧「已就绪 n/n」只会在回执到达前闪一下
             activeJob = null;
+            activeJobOwner = null;
+            return;
         }
+        pushSupplyProgress();
+    }
+
+    /**
+     * 按秒推送供给读数（观测域，可丢弃）。
+     *
+     * <p>推送点放在作业推进<b>之后</b>：先推后推差一 tick，但放在后面读到的才是「本 tick 做了什么」，
+     * 而不是「上一 tick 的结果」——玩家看的是推进速度，差一 tick 会让读数永远落后于聊天栏。</p>
+     */
+    private void pushSupplyProgress() {
+        long now = System.currentTimeMillis();
+        if (lastSupplyPushMillis != 0L && now - lastSupplyPushMillis < SUPPLY_PUSH_INTERVAL_MILLIS) {
+            return;
+        }
+        lastSupplyPushMillis = now;
+        BlueprintCaptureNetwork.sendSupplyProgress(activeJobOwner, activeJob.supplyProgress());
     }
 
     public void onServerStopping() {
@@ -219,6 +257,7 @@ public final class ServerBlueprintCaptureManager {
             activeJob.stop();
             activeJob = null;
         }
+        activeJobOwner = null;
     }
 
     /** @return 最近一次成功捕获入库的条目；没有时为 null（捕获回执据它拼元数据） */
@@ -291,6 +330,15 @@ public final class ServerBlueprintCaptureManager {
 
         private final JobLifecycle lifecycle = new JobLifecycle(BlueprintJobStage.CREATED);
         private long cellIndex;
+        /**
+         * 本次作业是否已需要新生成地形（HUD 的「当前阶段」读数）。
+         *
+         * <p><b>为什么是「曾经需要过」而不是「此刻正在生成」</b>：供给层的生成发生在
+         * {@link ChunkSupply#advance} 内部，本层看不到「这一刻正在生成哪一个」；而原版
+         * {@code loadChunk} 是同步阻塞的，生成期间根本没有机会读状态。作业能拿到的事实只有
+         * 「这一列在磁盘上还没有」——把它记成一次性的阶段迁移，读数就不会在每次让出 tick 时来回抖。</p>
+         */
+        private boolean sawGeneration;
 
         // 可见性为包内（而非 private）：同包的 CaptureJobTest 要驱动真实作业跑完整流程
         // ——这是「接线回归能否在仓内被发现」的前提，见 Environment 的注释
@@ -394,6 +442,7 @@ public final class ServerBlueprintCaptureManager {
             // 先把这一格要读的区块列登记成需求（差分：新需要的登记、不再需要的释放）
             activateCellColumns(cellIndex);
             // 供给层的三类结论：失败带位置收口；未就绪<b>让出本 tick</b>（不是失败）；全就绪才读
+            noteGeneration();
             for (ChunkSupply.Demand demand : activeColumns.values()) {
                 if (demand.conclusion() == ChunkSupply.Conclusion.FAILED) {
                     finish(Result.failure(chunkFailureStatus(demand.failure()), chunkPosition(demand, cellIndex)));
@@ -454,6 +503,19 @@ public final class ServerBlueprintCaptureManager {
                 if (!activeColumns.containsKey(key)) {
                     activeColumns.put(key, supply.demand(columnX(key.longValue()), columnZ(key.longValue())));
                 }
+            }
+        }
+
+        /**
+         * 把「这一列磁盘上还没有」记成阶段读数（一次性，不参与任何判定）。
+         *
+         * <p>判据取自<b>已结算</b>的生成计数：{@link ChunkSupply#generatedChunks()} 只在真正发起过生成后
+         * 才增长，所以「增长过」等价于「本次作业生成过地形」。不直接读平台的 {@code generated}——那要按
+         * 列探测磁盘，而这里只是显示层，不该为读数付第二次探测成本。</p>
+         */
+        private void noteGeneration() {
+            if (!sawGeneration && supply.generatedChunks() > 0L) {
+                sawGeneration = true;
             }
         }
 
@@ -550,6 +612,28 @@ public final class ServerBlueprintCaptureManager {
 
         private boolean isDone() {
             return lifecycle.isTerminal();
+        }
+
+        /**
+         * 当前供给读数（HUD 的「已加载 / 未加载 / 正在加载 / 总数 + 已生成 + 已读格数 + 阶段」）。
+         *
+         * <p><b>包内可见</b>：唯一的生产调用者是同包的管理器 tick 推送；同包用例靠它断言真实作业
+         * 在推进过程中的读数，不必经过网络层。</p>
+         *
+         * @return 供给进度载荷
+         */
+        SupplyProgress supplyProgress() {
+            ChunkSupply.Snapshot snapshot = supply.snapshot();
+            return new SupplyProgress(
+                request.getRequestId(),
+                sawGeneration ? SupplyStage.GENERATING : SupplyStage.READING_EXISTING,
+                snapshot.total(),
+                snapshot.ready(),
+                snapshot.loading(),
+                snapshot.waiting(),
+                supply.generatedChunks(),
+                cellIndex,
+                header.getCellCount());
         }
 
         /**

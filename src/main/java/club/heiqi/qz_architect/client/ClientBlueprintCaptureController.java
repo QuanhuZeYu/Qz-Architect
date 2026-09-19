@@ -23,6 +23,7 @@ import club.heiqi.qz_architect.client.capture.AtomicBlueprintStore;
 import club.heiqi.qz_architect.client.capture.CapturePreview;
 import club.heiqi.qz_architect.client.capture.CapturePreviewSession;
 import club.heiqi.qz_architect.client.capture.CaptureRegion;
+import club.heiqi.qz_architect.client.capture.CaptureSupplyReadout;
 import club.heiqi.qz_architect.client.config.QzArchitectClientConfig;
 import club.heiqi.qz_architect.client.screen.BlueprintNameScreen;
 import club.heiqi.qz_architect.integration.minecraft.LegacyBlockStateAdapter;
@@ -33,6 +34,7 @@ import club.heiqi.qz_architect.network.BlueprintCaptureNetwork.CaptureCall;
 import club.heiqi.qz_architect.network.BlueprintCaptureProtocol;
 import club.heiqi.qz_architect.network.BlueprintCaptureProtocol.ResultDetail;
 import club.heiqi.qz_architect.network.BlueprintCaptureProtocol.Status;
+import club.heiqi.qz_architect.network.BlueprintCaptureProtocol.SupplyProgress;
 import club.heiqi.uilib.ui.reactive.ReadableSignal;
 import club.heiqi.uilib.ui.reactive.Signal;
 import club.heiqi.uilib.ui.screen.UiScreenManager;
@@ -76,6 +78,14 @@ public final class ClientBlueprintCaptureController {
     private final AtomicBlueprintStore store;
     /** 捕获过程状态行（HUD 用）：空串表示没有进行中的选区，HUD 随之隐藏。 */
     private final Signal<String> statusLine = Signal.create("");
+    /**
+     * 服务端供给读数行（HUD 用）：空串表示没有读数，HUD 的那一段随之隐藏。
+     *
+     * <p>与 {@link #statusLine} 分开两条信号，是因为两者的写入者与生命周期都不同：状态行由本控制器
+     * 在状态迁移点写，供给读数由服务端每秒推来的观测帧写。合成一条会让「提交后选区已清、下载还没开始」
+     * 那段时间（正是最长的供给阶段）没有地方放读数。</p>
+     */
+    private final Signal<String> supplyLine = Signal.create("");
     private final LegacyBlockStateAdapter stateAdapter = new LegacyBlockStateAdapter();
     private final MinecraftTileEntityDataAdapter tileEntityAdapter = new MinecraftTileEntityDataAdapter();
 
@@ -89,6 +99,8 @@ public final class ClientBlueprintCaptureController {
     private long nextRequestId = 1L;
     private long pendingRequestId;
     private CaptureCall pendingCapture;
+    /** 本次捕获的提交时刻（客户端时钟）：供给读数的「预计剩余」据它算已耗时。 */
+    private long pendingSubmittedAtMillis;
     private CaptureIdentity pendingIdentity;
     private WorldClient pendingWorld;
     private int pendingDimension;
@@ -205,6 +217,38 @@ public final class ClientBlueprintCaptureController {
      */
     public ReadableSignal<String> getStatusLine() {
         return statusLine;
+    }
+
+    /**
+     * 服务端供给读数行（只读，HUD 消费）。
+     *
+     * @return 读数行信号；空串表示没有读数
+     */
+    public ReadableSignal<String> getSupplyLine() {
+        return supplyLine;
+    }
+
+    /**
+     * 服务端推来的供给读数（S2C realtime，可丢弃）。
+     *
+     * <p><b>只接受本次作业的帧</b>：{@code requestId} 对不上就丢弃——上一次捕获的迟到帧会把「已读 4096/4096」
+     * 画到新一次捕获的 HUD 上，而 realtime 通道本身允许乱序与丢弃（这正是它便宜的原因）。</p>
+     *
+     * <p>预计剩余按「本控制器记下的提交时刻」算，不用帧里的时间戳：服务端时钟与客户端时钟不保证同源，
+     * 而提交时刻是本机自己记的，不受时钟漂移影响。</p>
+     *
+     * @param progress 供给进度
+     */
+    public void onSupplyProgress(SupplyProgress progress) {
+        if (progress == null || pendingCapture == null || progress.getRequestId() != pendingRequestId) {
+            return;
+        }
+        if (pendingSubmittedAtMillis == 0L) {
+            // 没有提交时刻就没有已耗时，「预计剩余」会算成一个荒谬的大数；宁可整段不给
+            return;
+        }
+        setSupplyLine(CaptureSupplyReadout.line(
+            progress, System.currentTimeMillis() - pendingSubmittedAtMillis, I18n::format));
     }
 
     public boolean hasPreviewFor(WorldClient world) {
@@ -432,6 +476,7 @@ public final class ClientBlueprintCaptureController {
         }
         final long submittedRequestId = requestId;
         pendingRequestId = requestId;
+        pendingSubmittedAtMillis = System.currentTimeMillis();
         pendingIdentity = identity;
         pendingWorld = world;
         pendingDimension = world.provider.dimensionId;
@@ -496,8 +541,10 @@ public final class ClientBlueprintCaptureController {
         WorldClient requestedWorld = pendingWorld;
         int requestedDimension = pendingDimension;
         clearPendingCapture(false);
-        // 下载已收口（成功 / 失败都会走到这里）：清掉进度状态行，避免 HUD 停在「正在下载 n/m 片」
+        // 下载已收口（成功 / 失败都会走到这里）：清掉进度状态行与供给读数行，避免 HUD 停在
+        // 「正在下载 n/m 片」或「已加载 n / 共 m」（供给阶段在回执到达时已经结束）
         setStatus("");
+        setSupplyLine("");
         if (failure != null || status != Status.SUCCESS || qzbp == null) {
             if (failure != null) {
                 QzArchitect.LOG.warn("Server-authoritative blueprint capture request " + requestId + " failed", failure);
@@ -623,6 +670,7 @@ public final class ClientBlueprintCaptureController {
         selectionWorld = null;
         previewSession.clear();
         setStatus("");
+        setSupplyLine("");
     }
 
     /** 捕获键在界面上的显示名；未绑定时给明确文案而不是空白。 */
@@ -638,10 +686,19 @@ public final class ClientBlueprintCaptureController {
         statusLine.set(text == null ? "" : text);
     }
 
+    /** 供给读数：先比值再写信号，避免每秒一次的无谓写入让文本层每帧重排（与放置侧读数同一口径）。 */
+    private void setSupplyLine(String text) {
+        String value = text == null ? "" : text;
+        if (!value.equals(supplyLine.get())) {
+            supplyLine.set(value);
+        }
+    }
+
     private void clearPendingCapture(boolean cancel) {
         CaptureCall call = pendingCapture;
         pendingCapture = null;
         pendingRequestId = 0L;
+        pendingSubmittedAtMillis = 0L;
         pendingIdentity = null;
         pendingWorld = null;
         pendingDimension = 0;

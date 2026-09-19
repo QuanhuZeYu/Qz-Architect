@@ -31,6 +31,8 @@ import club.heiqi.qz_architect.blueprint.model.BlueprintState;
 import club.heiqi.qz_architect.network.BlueprintCaptureProtocol.Request;
 import club.heiqi.qz_architect.network.BlueprintCaptureProtocol.ResultDetail;
 import club.heiqi.qz_architect.network.BlueprintCaptureProtocol.Status;
+import club.heiqi.qz_architect.network.BlueprintCaptureProtocol.SupplyProgress;
+import club.heiqi.qz_architect.network.BlueprintCaptureProtocol.SupplyStage;
 import club.heiqi.qz_architect.server.ServerBlueprintCaptureManager.CaptureJob;
 import club.heiqi.qz_architect.server.ServerBlueprintCaptureManager.Completion;
 import club.heiqi.qz_architect.server.ServerBlueprintCaptureManager.Environment;
@@ -62,6 +64,8 @@ public class CaptureJobTest {
         private boolean chunksPreloaded = true;
         /** 「就是拿不到」的区块：加载调用返回了，但它依然不可读。 */
         private final Set<Long> unreachableChunks = new HashSet<Long>();
+        /** true = 磁盘上已有这一列（走读盘）；false = 需要生成（走生成路径，吃 maxGeneratedChunks 限额）。 */
+        private boolean alreadyGenerated = true;
         private final Set<Long> loadedByJob = new HashSet<Long>();
         /** 被作业标记卸载的列：三条收尾路径是否真的释放，全靠它断言（第 78 路 F78-4）。 */
         private final List<Long> unloadCalls = new ArrayList<Long>();
@@ -106,8 +110,10 @@ public class CaptureJobTest {
 
             @Override
             public boolean generated(int chunkX, int chunkZ) {
-                // 桩一律按「磁盘已生成」处理：生成路径由 ChunkSupplyTest 覆盖，作业侧用例不该被迫走它
-                return true;
+                // 默认按「磁盘已生成」处理：生成路径由 ChunkSupplyTest 覆盖，作业侧用例不该被迫走它。
+                // 需要走生成路径的用例把 alreadyGenerated 置假——否则「生成计数增长」这条读数
+                // 在作业层永远观察不到（阶段读数的唯一可见后果就是它）
+                return alreadyGenerated;
             }
 
             @Override
@@ -404,6 +410,72 @@ public class CaptureJobTest {
         assertEquals(Status.SUCCESS, recorder.result.getStatus());
         assertTrue("作业中途必须释放不再需要的列（32³ 只覆盖 4 个区块列，重复加载就是释放真的发生过的证据），"
             + "loadCalls=" + environment.loadCalls.size(), environment.loadCalls.size() > 4);
+    }
+
+    /**
+     * 真实作业报出的供给读数必须自洽，且随推进变化。
+     *
+     * <p>这是 HUD 那一行「已加载 / 未加载 / 正在加载 / 共 N 区块列」的<b>唯一来源</b>：读数不自洽
+     * （四类之和 ≠ 总数）或永远不动，玩家看到的就是「卡死了」——而供给阶段正是整次捕获最长的一段。
+     * 第 78 路 F78-1 的阻塞项就是读数与结论脱节，那次它在屏上的表现正是「全部就绪」而捕获其实已经失败。</p>
+     */
+    @Test
+    public void realJobReportsSelfConsistentSupplyReadouts() throws IOException {
+        StubEnvironment environment = new StubEnvironment();
+        environment.chunksPreloaded = false;
+        Recorder recorder = new Recorder();
+        CaptureJob job = new CaptureJob(request(32), 64, () -> false, recorder, environment);
+
+        SupplyProgress first = job.supplyProgress();
+        assertEquals("作业刚建好时读数必须已经可用（总数在构造期就由选区算出）", 4L, first.getTotal());
+        assertEquals("尚未登记任何需求", 0L, first.getReady());
+        assertEquals("尚未登记任何需求", 0L, first.getLoading());
+        assertEquals("4 个区块列全都还没轮到", 4L, first.getWaiting());
+        assertEquals("还没读过任何一格", 0L, first.getCellsDone());
+        assertEquals("选区总格数必须给全（32³ = 8 个 cell）", 8L, first.getCellsTotal());
+        assertEquals(SupplyStage.READING_EXISTING, first.getStage());
+
+        long readyBefore = first.getReady();
+        for (int tick = 0; tick < 4; tick++) {
+            job.step();
+        }
+        SupplyProgress later = job.supplyProgress();
+        assertTrue("推进之后「已加载」必须增长（读数不动 = 玩家看到的卡死）",
+            later.getReady() > readyBefore);
+        assertEquals("四类读数之和必须恒等于总数（第 77 路 F1 的口径）",
+            later.getTotal(), later.getReady() + later.getLoading() + later.getWaiting());
+        assertTrue("已读格数不得倒退", later.getCellsDone() >= 0L);
+
+        drive(job, 64);
+        assertEquals(Status.SUCCESS, recorder.result.getStatus());
+        SupplyProgress done = job.supplyProgress();
+        assertEquals("跑完之后每个区块列都必须计进「已加载」", done.getTotal(), done.getReady());
+        assertEquals("跑完之后不得再有未轮到 / 正在加载的列", 0L, done.getWaiting() + done.getLoading());
+        assertEquals("跑完之后格数必须走满", done.getCellsTotal(), done.getCellsDone());
+    }
+
+    /**
+     * 生成过地形时阶段必须切到 {@code GENERATING}。
+     *
+     * <p>这是 A5(c)「当前阶段」的落点：生成新地形在 GTNH 下单区块可能数秒且级联，是玩家唯一会
+     * 以为「卡死」的一档；阶段读数停在「读旧区域」会让这个判断失准。</p>
+     */
+    @Test
+    public void stageMovesToGeneratingOnceTerrainIsGenerated() throws IOException {
+        StubEnvironment environment = new StubEnvironment();
+        environment.chunksPreloaded = false;
+        // 磁盘上没有这一列 ⇒ 供给层走生成路径；生成计数随之增长
+        environment.alreadyGenerated = false;
+        Recorder recorder = new Recorder();
+        CaptureJob job = new CaptureJob(request(16), 64, () -> false, recorder, environment);
+
+        assertEquals(SupplyStage.READING_EXISTING, job.supplyProgress().getStage());
+        drive(job, 16);
+
+        assertEquals(Status.SUCCESS, recorder.result.getStatus());
+        assertTrue("生成过地形之后必须报「生成新地形」",
+            job.supplyProgress().getGeneratedChunks() > 0L);
+        assertEquals(SupplyStage.GENERATING, job.supplyProgress().getStage());
     }
 
     /** 供给层的四种失败原因必须一一映射到四个状态码：漏一个分支就会把原因归错（第 78 路 F78-5）。 */
