@@ -628,9 +628,10 @@ final class RemovalJob implements ProjectionJob {
             QzArchitect.LOG.error("Removal job " + projection.getId()
                 + " failed to enter its failure path", failure);
         }
-        if (stage == Stage.ROLLBACK) {
-            // 走到这里说明异常发生在回滚链上：剩余账本不再还原，必须如实报成"回滚失败"而不是
-            // 普通的放置失败，并留一条带剩余条数的 ERROR（第 62 路 O1）。
+        // **无条件收口**（第 63 路 O2）：不依赖"fail 的抛点只有 enterStage(ROLLBACK)、且它先赋值
+        // stage"这条隐式顺序。走到这里说明异常发生在失败 / 回滚路径上（阶段已不是 DONE），剩余账本
+        // 不再还原，必须如实报成"回滚失败"而不是普通放置失败（第 62 路 O1）。
+        if (stage != Stage.DONE) {
             QzArchitect.LOG.error("Removal job " + projection.getId()
                 + " could not finish its rollback (" + originals.size() + " ledger entries left);"
                 + " the world stays partially written");

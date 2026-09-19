@@ -9,6 +9,7 @@ import static org.junit.Assert.assertTrue;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.lang.reflect.Field;
+import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
 import java.nio.file.Files;
 import java.util.ArrayList;
@@ -1358,6 +1359,86 @@ public class PlacementPlatformWiringTest {
         assertEquals("回滚收口必须落到 FAILED", BlueprintJobStage.FAILED, lifecycleOf(job).stage());
     }
 
+    /**
+     * <b>清扫中途失败必须保留自己的失败码</b>（第 63 路 R63-I1 的防线）。
+     *
+     * <p>{@code step()} 入口的 {@code enterStage(stage)} 是"清扫中途失败能进回滚链"的唯一保证：
+     * 删掉它之后，失败会因 {@code SCANNING -> ROLLING_BACK} 非法而被收口成 {@code ROLLBACK_FAILED}，
+     * <b>回滚链一步不跑</b>、已清扫的格不再还原。首 tick 断言杀不掉它（空壳世界一 tick 扫完，
+     * 两种代码都到 FINALIZING），本用例用终态码区分。</p>
+     */
+    @Test
+    public void aRemovalThatFailsMidSweepKeepsItsOwnFailureCode() throws Exception {
+        File dir = temporaryDirectory();
+        ShellWorld world = world(0, dir);
+        ShellPlayer player = player(server("tester"), world, "tester", 0);
+        ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
+        useWorldDirectory(dir);
+        TerminalRecorder terminal = new TerminalRecorder();
+        setTerminalReceipt(terminal);
+
+        ReceiptRecorder created = new ReceiptRecorder();
+        manager().create(player, createRequest(0, false), created);
+        long id = created.receipt.getProjectionId();
+
+        ReceiptRecorder removed = new ReceiptRecorder();
+        manager().operate(player, OperationRequest.of(id, Operation.REMOVE), removed);
+        assertEquals("前置：移除必须被受理", Status.SUCCESS, removed.status());
+        // 制造"清扫中途失败"：blockExists 从第 100 次调用起返回 false——失败发生在入口对齐
+        // 已经把生命周期推到写世界档**之后**，因此回滚链可达（P3b 形态，第 63 路建议的修法）
+        world.blockExistsFailsAfter = 100;
+
+        for (int tick = 0; tick < 32; tick++) {
+            manager().onServerTick(tick());
+        }
+
+        assertNotNull("必须有终态回执", terminal.receipt);
+        assertEquals("清扫中途失败必须保留自己的失败码（回滚链真的跑过；删掉入口对齐会退化成 ROLLBACK_FAILED）",
+            Status.CHUNK_UNLOADED, terminal.receipt.getStatus());
+        assertTrue("作业必须结算", jobsOf(manager()).isEmpty());
+    }
+
+    /**
+     * <b>catch 块内 fail 自身抛出也必须收口</b>（第 63 路 R63-I2 的防线）。
+     *
+     * <p>形态：生命周期被合成到受理前（{@code CREATED}）+ 已开始清扫 ⇒ {@code fail} 的
+     * {@code enterStage(ROLLBACK)} 必抛（{@code CREATED -> ROLLING_BACK} 非法）。去掉
+     * {@code failAndEnsureSettled} 的 try/catch 后异常会直接穿出本测试方法；收口码必须是
+     * {@code ROLLBACK_FAILED}（世界停在半写态，不得报成普通放置失败）。</p>
+     */
+    @Test
+    public void aFailureWhoseOwnTransitionThrowsStillSettles() throws Exception {
+        File dir = temporaryDirectory();
+        ShellWorld world = world(0, dir);
+        ShellPlayer player = player(server("tester"), world, "tester", 0);
+        ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
+        useWorldDirectory(dir);
+        TerminalRecorder terminal = new TerminalRecorder();
+        setTerminalReceipt(terminal);
+
+        ReceiptRecorder created = new ReceiptRecorder();
+        manager().create(player, createRequest(0, false), created);
+        long id = created.receipt.getProjectionId();
+
+        ReceiptRecorder removed = new ReceiptRecorder();
+        manager().operate(player, OperationRequest.of(id, Operation.REMOVE), removed);
+        assertEquals("前置：移除必须被受理", Status.SUCCESS, removed.status());
+        ProjectionJob job = jobsOf(manager()).get(Long.valueOf(id));
+        assertNotNull("前置：必须有在途作业", job);
+        setField(job, RemovalJob.class, "lifecycle", new JobLifecycle(BlueprintJobStage.CREATED));
+        setField(job, RemovalJob.class, "sweepStarted", Boolean.TRUE);
+
+        Method fail = RemovalJob.class.getDeclaredMethod(
+            "failAndEnsureSettled", Status.class, ResultDetail.class);
+        fail.setAccessible(true);
+        fail.invoke(job, Status.CHUNK_UNLOADED, ResultDetail.none());
+
+        assertTrue("catch 内抛出也必须收口（不得穿出、不得留在途表）", jobsOf(manager()).isEmpty());
+        assertNotNull("必须有终态回执", terminal.receipt);
+        assertEquals("收口码必须是 ROLLBACK_FAILED（世界停在半写态，不是普通放置失败）",
+            Status.ROLLBACK_FAILED, terminal.receipt.getStatus());
+    }
+
     /** 终态回执端口的记录器。 */
     private static final class TerminalRecorder implements ServerProjectionRegistry.TerminalReceipt {
 
@@ -1518,6 +1599,14 @@ public class PlacementPlatformWiringTest {
         boolean ignoreMetadata;
         /** 是否忽略「写空气」（回滚的还原动作）：用于制造「回滚跑了但世界没还原」。 */
         boolean ignoreAirWrites;
+        /**
+         * 从第 N 次 {@code blockExists} 调用起返回 false（-1 ＝ 从不失败）：制造"清扫中途失败"。
+         *
+         * <p><b>必须由夹具显式赋值</b>：本类用 {@code Unsafe.allocateInstance} 构造，字段初始化器
+         * 不执行——留 0 会让所有用例的世界从第一次调用起就"区块不存在"。</p>
+         */
+        int blockExistsFailsAfter;
+        private int blockExistsCalls;
         /** 内存方块表：写入记录下来，读回同一份，好让「校验」相位真的能通过。 */
         java.util.Map<String, Block> blocks;
         java.util.Map<String, Integer> metadata;
@@ -1563,6 +1652,10 @@ public class PlacementPlatformWiringTest {
 
         @Override
         public boolean blockExists(int x, int y, int z) {
+            blockExistsCalls++;
+            if (blockExistsFailsAfter >= 0 && blockExistsCalls > blockExistsFailsAfter) {
+                return false;
+            }
             return true;
         }
 
@@ -1754,6 +1847,7 @@ public class PlacementPlatformWiringTest {
         // （本用例第一版就栽在这里——air 默认 false，预检直接以 CONFLICT 收口而成功路径永远走不到；
         //  第二次栽在同一个坑上：笔者的台账里早已写过这条，仍然漏了两个集合字段）
         world.air = true;
+        world.blockExistsFailsAfter = -1;
         world.blocks = new java.util.HashMap<String, Block>();
         world.metadata = new java.util.HashMap<String, Integer>();
         ShellProvider provider = new ShellProvider();
