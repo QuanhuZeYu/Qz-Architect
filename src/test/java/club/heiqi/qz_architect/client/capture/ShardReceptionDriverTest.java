@@ -31,6 +31,9 @@ import club.heiqi.qz_architect.blueprint.transfer.ShardRetryPolicy;
  */
 public class ShardReceptionDriverTest {
 
+    /** 会话身份指纹来源（内容任意，只需同 id 下稳定）。 */
+    private static final byte[] HEADER = new byte[] { 0x51, 0x5A, 0x42, 0x50 };
+
     /** 假通道：按脚本回答片请求（失败次数 / 一次性坏帧），并记录请求顺序。 */
     private static final class FakeChannel implements ShardReceptionDriver.Channel {
 
@@ -106,7 +109,7 @@ public class ShardReceptionDriverTest {
     @Test
     public void onlyMissingShardsAreRequestedInAscendingOrder() throws Exception {
         Path game = Files.createTempDirectory("qz-driver-resume");
-        CaptureReception reception = CaptureReception.open(game.toFile(), 21L, 3);
+        CaptureReception reception = CaptureReception.open(game.toFile(), 21L, 3, HEADER);
         reception.accept(1, frame(1, 3, new byte[] {0x11}));
 
         byte[] expected = new byte[] {0x7F, 0x01, 0x02, 0x11, 0x03};
@@ -130,7 +133,7 @@ public class ShardReceptionDriverTest {
     @Test
     public void aFailedShardIsRetriedWithExponentialBackoff() throws Exception {
         Path game = Files.createTempDirectory("qz-driver-retry");
-        CaptureReception reception = CaptureReception.open(game.toFile(), 22L, 1);
+        CaptureReception reception = CaptureReception.open(game.toFile(), 22L, 1, HEADER);
         byte[] expected = new byte[] {0x7F, 0x2A};
         FakeChannel channel = new FakeChannel();
         channel.failuresLeft.put(Integer.valueOf(0), Integer.valueOf(2));
@@ -151,7 +154,7 @@ public class ShardReceptionDriverTest {
     @Test
     public void exhaustedRetriesReportFailureAndKeepTheStagedShardsForResume() throws Exception {
         Path game = Files.createTempDirectory("qz-driver-exhausted");
-        CaptureReception reception = CaptureReception.open(game.toFile(), 23L, 1);
+        CaptureReception reception = CaptureReception.open(game.toFile(), 23L, 1, HEADER);
         FakeChannel channel = new FakeChannel();
         channel.failuresLeft.put(Integer.valueOf(0), Integer.valueOf(99));
         RecordingDelay delay = new RecordingDelay();
@@ -170,7 +173,7 @@ public class ShardReceptionDriverTest {
     @Test
     public void aCorruptFrameIsRetriedInsteadOfFailingTheWholeCapture() throws Exception {
         Path game = Files.createTempDirectory("qz-driver-corrupt");
-        CaptureReception reception = CaptureReception.open(game.toFile(), 24L, 1);
+        CaptureReception reception = CaptureReception.open(game.toFile(), 24L, 1, HEADER);
         byte[] good = frame(0, 1, new byte[] {0x5A});
         byte[] corrupt = good.clone();
         corrupt[corrupt.length - 1] ^= 0x7F;
@@ -192,7 +195,7 @@ public class ShardReceptionDriverTest {
     @Test
     public void aDigestMismatchDiscardsTheWholeReception() throws Exception {
         Path game = Files.createTempDirectory("qz-driver-digest");
-        CaptureReception reception = CaptureReception.open(game.toFile(), 26L, 1);
+        CaptureReception reception = CaptureReception.open(game.toFile(), 26L, 1, HEADER);
         FakeChannel channel = new FakeChannel();
         channel.frames.put(Integer.valueOf(0), frame(0, 1, new byte[] {0x0A}));
         RecordingDelay delay = new RecordingDelay();
@@ -215,7 +218,7 @@ public class ShardReceptionDriverTest {
     @Test
     public void cancelStopsFurtherRequestsAndIgnoresInFlightReplies() throws Exception {
         Path game = Files.createTempDirectory("qz-driver-cancel");
-        CaptureReception reception = CaptureReception.open(game.toFile(), 25L, 2);
+        CaptureReception reception = CaptureReception.open(game.toFile(), 25L, 2, HEADER);
         HangingChannel channel = new HangingChannel();
         RecordingDelay delay = new RecordingDelay();
         Recorder recorder = new Recorder();

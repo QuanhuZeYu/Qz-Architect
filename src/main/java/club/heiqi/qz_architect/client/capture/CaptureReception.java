@@ -3,6 +3,8 @@ package club.heiqi.qz_architect.client.capture;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.IOException;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
@@ -43,6 +45,7 @@ public final class CaptureReception {
      */
     public static final long PENDING_RETENTION_MILLIS = 7L * 24L * 60L * 60L * 1000L;
     private static final String SESSION_PREFIX = "capture-";
+    private static final String SESSION_FILE = "session.meta";
     private static final String SHARD_PREFIX = "shard-";
     private static final String SHARD_SUFFIX = ".bin";
 
@@ -59,28 +62,81 @@ public final class CaptureReception {
     /**
      * 打开（或接管）一次接收会话。
      *
-     * <p>目录已存在时扫描其中的片文件重建进度（断点续收）；畸形、越界或与本次会话片数不符的片文件直接
-     * 删除，不阻断接管。</p>
+     * <p><b>会话身份用 header 指纹</b>：目录名只有 requestId，而客户端重启后 requestId 会从头开始
+     * （{@code ClientBlueprintCaptureController.nextRequestId} 是实例字段），于是「同 id 不同捕获」会撞进
+     * 同一目录——旧片被静默采纳，拼出「旧片 + 新片」的混合字节（第 66 路 R66-I1 指出的串片路径）。因此
+     * 会话目录里落一份 header 指纹（SHA-256），<b>指纹不符即整目录丢弃重建</b>；指纹文件缺失（旧版本残留 /
+     * 损坏）同样按不符处理——宁可重收，不冒串片风险。</p>
+     *
+     * <p>指纹相符时扫描目录重建进度（断点续收）；畸形、越界或与本次会话片数不符的片文件直接删除。</p>
      *
      * @param gameDirectory 客户端游戏目录（会话目录落在其 {@code qz_architect/capture-pending} 下）
-     * @param requestId     捕获请求 id，非负；同一 id 的重复调用接管同一目录
+     * @param requestId     捕获请求 id，非负；同一 id + 同一指纹的重复调用接管同一目录
      * @param shardCount    总片数，必须为正
+     * @param headerBytes   本次捕获的 QZBP header 字节（会话身份指纹的来源）
      * @return 接收会话
-     * @throws IOException 目录创建或扫描失败
+     * @throws IOException 目录创建、指纹写入或扫描失败
      */
-    public static CaptureReception open(File gameDirectory, long requestId, int shardCount) throws IOException {
+    public static CaptureReception open(
+        File gameDirectory, long requestId, int shardCount, byte[] headerBytes) throws IOException {
         Objects.requireNonNull(gameDirectory, "gameDirectory");
+        Objects.requireNonNull(headerBytes, "headerBytes");
         if (requestId < 0L) {
             throw new IllegalArgumentException("Request id must not be negative: " + requestId);
         }
         ShardBitmap received = ShardBitmap.of(shardCount);
+        byte[] fingerprint = sha256(headerBytes);
         Path directory = pendingRoot(gameDirectory).resolve(SESSION_PREFIX + requestId);
-        if (Files.isDirectory(directory)) {
+        if (Files.isDirectory(directory) && !fingerprintMatches(directory, fingerprint)) {
+            deleteRecursively(directory);
+        }
+        Files.createDirectories(directory);
+        if (Files.exists(directory.resolve(SESSION_FILE))) {
             restore(directory, shardCount, received);
         } else {
-            Files.createDirectories(directory);
+            writeFingerprint(directory, fingerprint);
         }
         return new CaptureReception(directory, shardCount, received);
+    }
+
+    /** @return header 的 SHA-256（会话身份指纹；header 含 blueprintId / 尺寸 / 原点，足以区分两次捕获） */
+    private static byte[] sha256(byte[] bytes) {
+        try {
+            return MessageDigest.getInstance("SHA-256").digest(bytes);
+        } catch (NoSuchAlgorithmException impossible) {
+            throw new IllegalStateException("SHA-256 must be available", impossible);
+        }
+    }
+
+    private static boolean fingerprintMatches(Path directory, byte[] fingerprint) {
+        Path file = directory.resolve(SESSION_FILE);
+        if (!Files.isRegularFile(file)) {
+            return false;
+        }
+        try {
+            return MessageDigest.isEqual(Files.readAllBytes(file), fingerprint);
+        } catch (IOException | RuntimeException unreadable) {
+            return false;
+        }
+    }
+
+    private static void writeFingerprint(Path directory, byte[] fingerprint) throws IOException {
+        Path target = directory.resolve(SESSION_FILE);
+        Path temporary = Files.createTempFile(directory, SESSION_FILE, ".tmp");
+        boolean moved = false;
+        try {
+            Files.write(temporary, fingerprint);
+            try {
+                Files.move(temporary, target, StandardCopyOption.ATOMIC_MOVE);
+            } catch (AtomicMoveNotSupportedException fallback) {
+                Files.move(temporary, target, StandardCopyOption.REPLACE_EXISTING);
+            }
+            moved = true;
+        } finally {
+            if (!moved) {
+                Files.deleteIfExists(temporary);
+            }
+        }
     }
 
     /** @return 本次会话的暂存目录 */

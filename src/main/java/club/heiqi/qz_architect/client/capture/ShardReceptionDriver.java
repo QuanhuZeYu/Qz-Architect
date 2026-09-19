@@ -140,11 +140,6 @@ public final class ShardReceptionDriver {
         return finished;
     }
 
-    /** @return 还缺几片（观测用；已取消后不再变化） */
-    public int remainingShards() {
-        return Math.max(0, missing.length - missingIndex);
-    }
-
     private void requestNext() {
         if (finished) {
             return;

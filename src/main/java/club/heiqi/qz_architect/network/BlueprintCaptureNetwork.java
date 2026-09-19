@@ -11,6 +11,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
 import club.heiqi.qz_architect.QzArchitect;
+import club.heiqi.qz_architect.blueprint.transfer.ShardRetryPolicy;
 import club.heiqi.qz_architect.client.capture.CaptureReception;
 import club.heiqi.qz_architect.client.capture.ShardReceptionDriver;
 import club.heiqi.qz_architect.client.config.QzArchitectClientConfig;
@@ -27,7 +28,19 @@ import club.heiqi.uilib.net.api.NetStreamEndpoint;
 import club.heiqi.uilib.net.transport.NetSide;
 import net.minecraft.entity.player.EntityPlayerMP;
 
-/** C2S capture request and streamed S2C authoritative QZBP response. */
+/**
+ * 捕获协议的客户端/服务端两侧入口：C2S 捕获请求 + S2C 逐片回包。
+ *
+ * <p><b>职责边界（第 66 路 R66-I3 订正）</b>：接收侧<b>编排</b>（缺片补齐、退避重试、取消语义、整体摘要
+ * 校验与暂存删除）全部在 {@link ShardReceptionDriver} 与 {@link CaptureReception} 里；本类只做三件事——
+ * 把 UILib 端点的一次往返翻译成 {@link ShardReceptionDriver.Channel} 的回执、把 driver 的等待翻译成
+ * 定时器 + 主线程执行器、把 driver 的收口翻译成 {@link Completion}。片级单次超时与执行器拒绝兜底也在
+ * 这一层：它们是承载层属性，不是编排决策。</p>
+ *
+ * <p><b>覆盖边界</b>：本类在全测试树<b>零用例覆盖</b>（需要活的 UILib 端点或可注入的接缝；第 64 路
+ * R64-I2、第 65 路 R65-O6、第 66 路 R66-I3 连续三路登记）。编排语义已由 {@code ShardReceptionDriverTest}
+ * 与 {@code CapturePlatformWiringTest} 的端到端用例钉住，翻译层本身只有静态审阅。</p>
+ */
 public final class BlueprintCaptureNetwork {
 
     private static final long STREAM_API_MAX_BYTES = 1L << 30;
@@ -123,23 +136,26 @@ public final class BlueprintCaptureNetwork {
                         new IOException("Capture metadata request id mismatch"));
                     return;
                 }
-                if (metadata.getShardCount() <= 0) {
-                    finishEmptyReception(metadata, completion);
-                    return;
-                }
+                // 空蓝图（0 片）分支已删除：BlueprintHeader 强制尺寸 > 0 ⇒ cellCount ≥ 1 ⇒ 片数 ≥ 1，
+                // 该分支不可达；而它为不可达路径保留了「第二份摘要实现」，口径还与 driver 不一致
+                // （第 66 路 R66-I3 实测：分支不可达且实现是错的）。真出现 0 片时
+                // CaptureReception.open 会 fail-fast（ShardBitmap.of(0) 拒绝），由下面的 catch 收成
+                // NETWORK_FAILED——响亮失败优于两套校验并存。
                 final CaptureReception reception =
-                    CaptureReception.open(gameDirectory, requestId, metadata.getShardCount());
+                    CaptureReception.open(
+                        gameDirectory, requestId, metadata.getShardCount(), metadata.getHeaderBytes());
                 receptionRef.set(reception);
+                final ShardRetryPolicy policy = QzArchitectClientConfig.shardRetryPolicy();
                 driverRef.set(ShardReceptionDriver.start(
                     reception,
                     metadata.getHeaderBytes(),
                     metadata.getDigest(),
-                    QzArchitectClientConfig.shardRetryPolicy(),
+                    policy,
                     new ShardReceptionDriver.Channel() {
 
                         @Override
                         public void request(int shardIndex, ShardReceptionDriver.Reply reply) {
-                            requestShardFrame(requestId, shardIndex, reply);
+                            requestShardFrame(requestId, shardIndex, reply, policy.timeoutMillis());
                         }
                     },
                     new ShardReceptionDriver.Delay() {
@@ -184,62 +200,91 @@ public final class BlueprintCaptureNetwork {
         };
     }
 
-    /** 片请求的薄适配：把 UILib 端点的一次往返翻译成 {@link ShardReceptionDriver.Reply}。 */
+    /**
+     * 片请求的适配：把 UILib 端点的一次往返翻译成 {@link ShardReceptionDriver.Reply}，并补上
+     * <b>片级单次超时</b>。
+     *
+     * <p>超时是必要的：没有它，一次「发出后无回执」的片请求只能等端点级 30 分钟超时，期间
+     * {@code pendingCapture} 一直被占（第 66 路 R66-I2 实测：配置键 {@code shardTimeoutMillis} 当时只被
+     * 用作退避封顶，是个不生效的旋钮）。回执用 single-shot 包装：正常回执与超时兜底谁先到谁生效，
+     * 后到的被丢弃——driver 的 Reply 契约要求「只回调一次」。</p>
+     */
     private static void requestShardFrame(
-        long requestId, int shardIndex, final ShardReceptionDriver.Reply reply) {
+        long requestId, int shardIndex, final ShardReceptionDriver.Reply reply, long timeoutMillis) {
+        final AtomicBoolean answered = new AtomicBoolean(false);
+        final ShardReceptionDriver.Reply once = new ShardReceptionDriver.Reply() {
+
+            @Override
+            public void frame(byte[] frame) {
+                if (answered.compareAndSet(false, true)) {
+                    reply.frame(frame);
+                }
+            }
+
+            @Override
+            public void failure(Throwable failure) {
+                if (answered.compareAndSet(false, true)) {
+                    reply.failure(failure);
+                }
+            }
+        };
+        scheduleOnClientThread(timeoutMillis, new Runnable() {
+
+            @Override
+            public void run() {
+                if (answered.compareAndSet(false, true)) {
+                    reply.failure(new IOException(
+                        "Capture shard " + shardIndex + " timed out after " + timeoutMillis + " ms"));
+                }
+            }
+        });
         final NetStreamCall shardCall;
         try {
             shardCall = endpoint.call(NetRequest.binary(BlueprintCaptureProtocol.encodeShardRequest(
                 new BlueprintCaptureProtocol.ShardRequest(requestId, shardIndex))));
         } catch (IOException failure) {
-            reply.failure(failure);
+            once.failure(failure);
             return;
         }
         shardCall.future().whenCompleteAsync((response, failure) -> {
             if (failure != null) {
-                reply.failure(failure);
+                once.failure(failure);
                 return;
             }
             try {
                 if (!response.isOk() || !response.getContentType().isBinary()) {
                     throw new IOException("Capture shard " + shardIndex + " was rejected");
                 }
-                reply.frame(response.getBody().getBytes());
+                once.frame(response.getBody().getBytes());
             } catch (IOException | RuntimeException rejected) {
-                reply.failure(rejected);
+                once.failure(rejected);
             }
         }, NetService.mainThreadExecutor(NetSide.CLIENT));
     }
 
-    /** 退避等待的薄适配：定时器线程等待，任务回到客户端主线程执行。 */
+    /**
+     * 退避/超时等待的适配：定时器线程等待，任务回到客户端主线程执行。
+     *
+     * <p><b>拒绝兜底</b>：主线程执行器在客户端关停时可能拒绝任务；静默丢弃会让 driver 永久停在
+     * {@code finished=false}（无终态回调、{@code pendingCapture} 永久占用，第 66 路 R66-I3/O6）。
+     * 拒绝时改为就地执行：任务本身是纯逻辑（重试推进或超时兜底），不碰客户端世界状态。</p>
+     */
     private static void scheduleOnClientThread(long delayMillis, final Runnable task) {
-        RETRY_SCHEDULER.schedule(new Runnable() {
-
-            @Override
-            public void run() {
-                NetService.mainThreadExecutor(NetSide.CLIENT).execute(task);
-            }
-        }, delayMillis, TimeUnit.MILLISECONDS);
-    }
-
-    /** 空蓝图（0 片）：只有 header，仍按整份摘要校验。 */
-    private static void finishEmptyReception(
-        BlueprintCaptureProtocol.CaptureMetadata metadata, Completion completion) {
-        long requestId = metadata.getRequestId();
-        byte[] bytes = metadata.getHeaderBytes();
-        if (!java.util.Arrays.equals(sha256(bytes), metadata.getDigest())) {
-            completion.complete(requestId, Status.NETWORK_FAILED, null,
-                new IOException("Assembled blueprint digest does not match"));
-            return;
-        }
-        completion.complete(requestId, Status.SUCCESS, bytes, null);
-    }
-
-    private static byte[] sha256(byte[] bytes) {
         try {
-            return java.security.MessageDigest.getInstance("SHA-256").digest(bytes);
-        } catch (java.security.NoSuchAlgorithmException impossible) {
-            throw new IllegalStateException("SHA-256 must be available", impossible);
+            RETRY_SCHEDULER.schedule(new Runnable() {
+
+                @Override
+                public void run() {
+                    try {
+                        NetService.mainThreadExecutor(NetSide.CLIENT).execute(task);
+                    } catch (RuntimeException rejected) {
+                        task.run();
+                    }
+                }
+            }, delayMillis, TimeUnit.MILLISECONDS);
+        } catch (RuntimeException rejected) {
+            // 调度器本身已关停（客户端退出）：同样就地执行，保证 driver 仍能收口
+            task.run();
         }
     }
 

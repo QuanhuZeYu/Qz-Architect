@@ -858,7 +858,7 @@ public class CapturePlatformWiringTest {
             assertNotNull("整份摘要必须可读", digest);
 
             java.io.File gameDirectory = Files.createTempDirectory("qz-e2e-reception").toFile();
-            CaptureReception reception = CaptureReception.open(gameDirectory, requestId, shardCount);
+            CaptureReception reception = CaptureReception.open(gameDirectory, requestId, shardCount, headerBytes);
             final byte[][] assembled = new byte[1][];
             final Throwable[] failure = new Throwable[1];
 
