@@ -156,22 +156,20 @@ public class QzArchitectClientConfigTest {
         assertFalse("配置页 range 必须挡住越界重试次数", manager.save(draft).isSuccess());
         assertEquals("被拒绝的写入不得改动生效值", 5, QzArchitectClientConfig.shardRetryPolicy().maxAttempts());
 
-        // range 边界必须两头都钉住：刚好合法接受、刚好越界拒绝（第 66 路 R66-O3 实测上/下界改动当时全绿）
-        assertTrue("range 上界本身必须合法",
-            save(QzArchitectClientConfigSchema.SHARD_MAX_ATTEMPTS,
-                QzArchitectClientConfigSchema.MAX_SHARD_MAX_ATTEMPTS));
-        assertFalse("上界 +1 必须被拒",
-            save(QzArchitectClientConfigSchema.SHARD_MAX_ATTEMPTS,
-                QzArchitectClientConfigSchema.MAX_SHARD_MAX_ATTEMPTS + 1));
-        assertTrue("range 下界本身必须合法",
-            save(QzArchitectClientConfigSchema.SHARD_TIMEOUT_MILLIS,
-                QzArchitectClientConfigSchema.MIN_SHARD_TIMEOUT_MILLIS));
-        assertFalse("下界 -1 必须被拒",
-            save(QzArchitectClientConfigSchema.SHARD_TIMEOUT_MILLIS,
-                QzArchitectClientConfigSchema.MIN_SHARD_TIMEOUT_MILLIS - 1));
-        assertFalse("超出 int 域的重试次数必须被拒",
-            save(QzArchitectClientConfigSchema.SHARD_BACKOFF_MILLIS,
-                QzArchitectClientConfigSchema.MAX_SHARD_BACKOFF_MILLIS + 1L));
+        // range 边界必须用字面量钉住（拿常量写断言会跟着常量一起变，是恒真断言——第 66 路 R66-O3 的
+        // 同一陷阱；本条实测过 M33/M34：把上界改成 500 或下界改成 100 时，常量版断言仍绿）。
+        assertTrue("重试次数上界 16 必须合法",
+            save(QzArchitectClientConfigSchema.SHARD_MAX_ATTEMPTS, 16L));
+        assertFalse("重试次数 17 必须被拒",
+            save(QzArchitectClientConfigSchema.SHARD_MAX_ATTEMPTS, 17L));
+        assertTrue("超时下界 1000 必须合法",
+            save(QzArchitectClientConfigSchema.SHARD_TIMEOUT_MILLIS, 1_000L));
+        assertFalse("超时 999 必须被拒",
+            save(QzArchitectClientConfigSchema.SHARD_TIMEOUT_MILLIS, 999L));
+        assertTrue("退避上界 60000 必须合法",
+            save(QzArchitectClientConfigSchema.SHARD_BACKOFF_MILLIS, 60_000L));
+        assertFalse("退避 60001 必须被拒",
+            save(QzArchitectClientConfigSchema.SHARD_BACKOFF_MILLIS, 60_001L));
 
         write(QzArchitectClientConfigSchema.SHARD_MAX_ATTEMPTS, Long.valueOf(2));
         write(QzArchitectClientConfigSchema.SHARD_BACKOFF_MILLIS, Long.valueOf(0));

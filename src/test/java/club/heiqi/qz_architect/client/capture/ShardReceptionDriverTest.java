@@ -251,6 +251,10 @@ public class ShardReceptionDriverTest {
         FakeChannel channel = new FakeChannel();
         channel.frames.put(Integer.valueOf(0), frame(0, 2, new byte[] {0x01}));
         channel.frames.put(Integer.valueOf(1), frame(1, 2, new byte[] {0x02}));
+        // 两片各失败一次：第一片的失败会把 attempt 推到 2，成功后若不复位，第二片的首次失败就会等
+        // base×2 而不是 base——这才是 attempt 复位的区分力所在（只让第二片失败时两种实现都等 base，
+        // 变异存活；本条实测过 M30）。
+        channel.failuresLeft.put(Integer.valueOf(0), Integer.valueOf(1));
         channel.failuresLeft.put(Integer.valueOf(1), Integer.valueOf(1));
         RecordingDelay delay = new RecordingDelay();
         Recorder recorder = new Recorder();
@@ -258,10 +262,12 @@ public class ShardReceptionDriverTest {
         ShardReceptionDriver.start(
             reception, new byte[] {0x7F}, digestOf(expected), policy(), channel, delay, recorder);
 
-        assertEquals("第二片的首次失败必须从 base 起等待（attempt 逐片复位）",
-            Arrays.asList(Long.valueOf(100L)), delay.waits);
-        assertEquals(
-            Arrays.asList(Integer.valueOf(0), Integer.valueOf(1), Integer.valueOf(1)), channel.requested);
+        assertEquals("每片首次失败都从 base 起等待（attempt 逐片复位）",
+            Arrays.asList(Long.valueOf(100L), Long.valueOf(100L)), delay.waits);
+        assertEquals("请求顺序：片 0 失败→成功、片 1 失败→成功",
+            Arrays.asList(
+                Integer.valueOf(0), Integer.valueOf(0), Integer.valueOf(1), Integer.valueOf(1)),
+            channel.requested);
         assertArrayEquals(expected, recorder.bytes);
         assertNull(recorder.failure);
     }
