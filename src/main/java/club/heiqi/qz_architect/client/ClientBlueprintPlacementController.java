@@ -10,6 +10,7 @@ import java.util.List;
 import java.util.Objects;
 
 import club.heiqi.qz_architect.QzArchitect;
+import club.heiqi.qz_architect.blueprint.io.BlueprintTooLargeException;
 import club.heiqi.qz_architect.blueprint.model.Blueprint;
 import club.heiqi.qz_architect.blueprint.model.BlueprintHeader;
 import club.heiqi.qz_architect.blueprint.model.BlueprintState;
@@ -185,6 +186,12 @@ public final class ClientBlueprintPlacementController {
         } catch (IllegalArgumentException failure) {
             QzArchitect.LOG.warn("Could not create initial placement bounds for " + entry.getPath(), failure);
             notifyFeedback(true, "qz_architect.placement.result.out_of_bounds");
+        } catch (BlueprintTooLargeException tooLarge) {
+            // 「已下载、但当前放不下」：文件在档案里、头部读得出、也能分片下载，只是超出本机的放置
+            // 预算（单人取本机 ServerPlacementConfig；多人本地不设卡，超限由服务端受理时拒绝并回
+            // BLUEPRINT_TOO_LARGE）。与真·损坏分开报，否则玩家会去怀疑文件坏了，而不是去调限额。
+            QzArchitect.LOG.warn("Blueprint exceeds the local placement budget: " + entry.getPath(), tooLarge);
+            notifyFeedback(true, "qz_architect.placement.file_over_budget", entry.getFileName());
         } catch (IOException | RuntimeException | LinkageError failure) {
             QzArchitect.LOG.error("Could not open blueprint for placement: " + entry.getPath(), failure);
             notifyFeedback(true, "qz_architect.placement.file_invalid", entry.getFileName());

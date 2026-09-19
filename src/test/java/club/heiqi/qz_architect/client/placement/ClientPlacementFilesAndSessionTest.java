@@ -20,6 +20,7 @@ import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
 
+import club.heiqi.qz_architect.blueprint.io.BlueprintTooLargeException;
 import club.heiqi.qz_architect.blueprint.io.QzbpCodec;
 import club.heiqi.qz_architect.blueprint.model.Blueprint;
 import club.heiqi.qz_architect.blueprint.model.BlueprintHeader;
@@ -182,6 +183,25 @@ public class ClientPlacementFilesAndSessionTest {
         }
         BlueprintFileLoader largeLoader = new BlueprintFileLoader(largeGame);
         assertThrows(java.io.IOException.class, () -> largeLoader.load(largeLoader.list().getEntries().get(0)));
+    }
+
+    @Test
+    public void loaderStillListsOversizedBlueprintsButRefusesToOpenThem() throws Exception {
+        Path game = temporaryFolder.newFolder("over-budget-game").toPath();
+        // 600 > STRICT_MAX_DIMENSION(512)：列举只校验框架，所以头部读得出来、列表有尺寸可显示；
+        // 整份解码仍按放置预算拒绝。「已下载、但当前放不下」的两个半边各有归属——列举不许把文件
+        // 变成不可见的，打开则必须如实说清是哪一类失败。
+        // 尺寸跨 16 边界，派生 cell 有多个，必须用填满全部 cell 的 fullBlueprint 才能 build。
+        Blueprint blueprint = fullBlueprint("huge", 600, 1, 1);
+        writeBlueprint(game, "huge.qzbp", blueprint);
+        BlueprintFileLoader loader = new BlueprintFileLoader(game);
+        Entry entry = loader.list().getEntries().get(0);
+
+        BlueprintHeader header = entry.getHeader();
+        assertNotNull("列举必须读出头部，否则界面只会回退成「尺寸未知」", header);
+        assertEquals(600L, header.getSizeX());
+        assertEquals("Test", header.getName());
+        assertThrows(BlueprintTooLargeException.class, () -> loader.load(entry));
     }
 
     @Test
