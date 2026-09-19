@@ -156,11 +156,35 @@ public class QzArchitectClientConfigTest {
         assertFalse("配置页 range 必须挡住越界重试次数", manager.save(draft).isSuccess());
         assertEquals("被拒绝的写入不得改动生效值", 5, QzArchitectClientConfig.shardRetryPolicy().maxAttempts());
 
+        // range 边界必须两头都钉住：刚好合法接受、刚好越界拒绝（第 66 路 R66-O3 实测上/下界改动当时全绿）
+        assertTrue("range 上界本身必须合法",
+            save(QzArchitectClientConfigSchema.SHARD_MAX_ATTEMPTS,
+                QzArchitectClientConfigSchema.MAX_SHARD_MAX_ATTEMPTS));
+        assertFalse("上界 +1 必须被拒",
+            save(QzArchitectClientConfigSchema.SHARD_MAX_ATTEMPTS,
+                QzArchitectClientConfigSchema.MAX_SHARD_MAX_ATTEMPTS + 1));
+        assertTrue("range 下界本身必须合法",
+            save(QzArchitectClientConfigSchema.SHARD_TIMEOUT_MILLIS,
+                QzArchitectClientConfigSchema.MIN_SHARD_TIMEOUT_MILLIS));
+        assertFalse("下界 -1 必须被拒",
+            save(QzArchitectClientConfigSchema.SHARD_TIMEOUT_MILLIS,
+                QzArchitectClientConfigSchema.MIN_SHARD_TIMEOUT_MILLIS - 1));
+        assertFalse("超出 int 域的重试次数必须被拒",
+            save(QzArchitectClientConfigSchema.SHARD_BACKOFF_MILLIS,
+                QzArchitectClientConfigSchema.MAX_SHARD_BACKOFF_MILLIS + 1L));
+
         write(QzArchitectClientConfigSchema.SHARD_MAX_ATTEMPTS, Long.valueOf(2));
         write(QzArchitectClientConfigSchema.SHARD_BACKOFF_MILLIS, Long.valueOf(0));
         assertEquals(2, QzArchitectClientConfig.shardRetryPolicy().maxAttempts());
         assertEquals(0L, QzArchitectClientConfig.shardRetryPolicy().backoffBaseMillis());
         assertEquals("退避基数 0 表示立即重试", 0L, QzArchitectClientConfig.shardRetryPolicy().delayMillis(3));
+    }
+
+    /** 走配置页同款草稿保存；返回是否成功（不抛异常）。 */
+    private static boolean save(String key, long value) {
+        DraftBuffer draft = manager.openDraft();
+        draft.setDraft(path(key), Long.valueOf(value));
+        return manager.save(draft).isSuccess();
     }
 
     private static void write(String key, Object value) {

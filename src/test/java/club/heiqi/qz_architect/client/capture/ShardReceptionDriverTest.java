@@ -237,6 +237,89 @@ public class ShardReceptionDriverTest {
         assertEquals("取消后不再收片", 0, reception.receivedCount());
     }
 
+    /**
+     * <b>attempt 必须逐片复位</b>（第 66 路 R66-O1：删掉 {@code attempt = 1} 后全仓 0 红）。
+     *
+     * <p>不复位时，第一片重试过的会话会把累积的 attempt 带到后续片——后续片的首次失败就少一次重试机会、
+     * 退避也按更大的 attempt 计算。</p>
+     */
+    @Test
+    public void theAttemptCounterResetsForEachShard() throws Exception {
+        Path game = Files.createTempDirectory("qz-driver-attempt-reset");
+        CaptureReception reception = CaptureReception.open(game.toFile(), 27L, 2, HEADER);
+        byte[] expected = new byte[] {0x7F, 0x01, 0x02};
+        FakeChannel channel = new FakeChannel();
+        channel.frames.put(Integer.valueOf(0), frame(0, 2, new byte[] {0x01}));
+        channel.frames.put(Integer.valueOf(1), frame(1, 2, new byte[] {0x02}));
+        channel.failuresLeft.put(Integer.valueOf(1), Integer.valueOf(1));
+        RecordingDelay delay = new RecordingDelay();
+        Recorder recorder = new Recorder();
+
+        ShardReceptionDriver.start(
+            reception, new byte[] {0x7F}, digestOf(expected), policy(), channel, delay, recorder);
+
+        assertEquals("第二片的首次失败必须从 base 起等待（attempt 逐片复位）",
+            Arrays.asList(Long.valueOf(100L)), delay.waits);
+        assertEquals(
+            Arrays.asList(Integer.valueOf(0), Integer.valueOf(1), Integer.valueOf(1)), channel.requested);
+        assertArrayEquals(expected, recorder.bytes);
+        assertNull(recorder.failure);
+    }
+
+    /**
+     * <b>取消后已排定的重试不得再执行</b>（第 66 路 R66-O2：三处 {@code finished} 入口检查当时全无承重）。
+     *
+     * <p>这是取消语义里最危险的一路：退避任务已经排定，取消发生在等待窗口内。</p>
+     */
+    @Test
+    public void cancelStopsAlreadyScheduledRetries() throws Exception {
+        Path game = Files.createTempDirectory("qz-driver-cancel-retry");
+        CaptureReception reception = CaptureReception.open(game.toFile(), 28L, 1, HEADER);
+        FakeChannel channel = new FakeChannel();
+        channel.failuresLeft.put(Integer.valueOf(0), Integer.valueOf(99));
+        ManualDelay delay = new ManualDelay();
+        Recorder recorder = new Recorder();
+
+        ShardReceptionDriver driver = ShardReceptionDriver.start(
+            reception, new byte[] {0x7F}, digestOf(new byte[] {0x7F, 0x01}), policy(), channel, delay, recorder);
+        assertEquals("首次请求已发出", 1, channel.requested.size());
+        assertEquals("失败已排定一次退避（尚未执行）", 1, delay.waits.size());
+        assertEquals(1, delay.pendingCount());
+
+        driver.cancel();
+        delay.flush();
+
+        assertEquals("取消后已排定的重试不得再发请求", 1, channel.requested.size());
+        assertNull(recorder.bytes);
+        assertNull(recorder.failure);
+        assertEquals("取消后不再收片", 0, reception.receivedCount());
+    }
+
+    /** 可手动 flush 的延迟：把任务排队，由用例决定何时执行（驱动「取消后已排定的重试」这条路径）。 */
+    private static final class ManualDelay implements ShardReceptionDriver.Delay {
+
+        final List<Long> waits = new ArrayList<Long>();
+        private final List<Runnable> pending = new ArrayList<Runnable>();
+
+        @Override
+        public void schedule(long delayMillis, Runnable task) {
+            waits.add(Long.valueOf(delayMillis));
+            pending.add(task);
+        }
+
+        int pendingCount() {
+            return pending.size();
+        }
+
+        void flush() {
+            List<Runnable> tasks = new ArrayList<Runnable>(pending);
+            pending.clear();
+            for (Runnable task : tasks) {
+                task.run();
+            }
+        }
+    }
+
     private static ShardRetryPolicy policy() {
         return ShardRetryPolicy.of(3, 100L, 1000L);
     }

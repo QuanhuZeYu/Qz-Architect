@@ -35,9 +35,10 @@ public class ShardRetryPolicyTest {
     @Test
     public void theDefaultsAreTheFallbackWhenTheConfigurationIsMissing() {
         ShardRetryPolicy defaults = ShardRetryPolicy.defaults();
-        assertEquals(ShardRetryPolicy.DEFAULT_MAX_ATTEMPTS, defaults.maxAttempts());
-        assertEquals(ShardRetryPolicy.DEFAULT_BACKOFF_BASE_MILLIS, defaults.backoffBaseMillis());
-        assertEquals(ShardRetryPolicy.DEFAULT_TIMEOUT_MILLIS, defaults.timeoutMillis());
+        // 与字面量比较：拿常量自比较是恒真断言（改常量时两侧一起变，仍绿）——第 66 路 R66-O3 实测
+        assertEquals(3, defaults.maxAttempts());
+        assertEquals(250L, defaults.backoffBaseMillis());
+        assertEquals(30_000L, defaults.timeoutMillis());
     }
 
     @Test(expected = IllegalArgumentException.class)
