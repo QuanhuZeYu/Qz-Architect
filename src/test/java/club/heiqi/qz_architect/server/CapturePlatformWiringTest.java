@@ -28,7 +28,9 @@ import org.junit.Test;
 import club.heiqi.qz_architect.blueprint.capture.BlueprintCaptureAdapter;
 import club.heiqi.qz_architect.blueprint.capture.BlueprintCaptureAdapters;
 import club.heiqi.qz_architect.blueprint.io.BlueprintDecodePolicy;
+import club.heiqi.qz_architect.blueprint.library.BlueprintAccess;
 import club.heiqi.qz_architect.blueprint.library.BlueprintEntry;
+import club.heiqi.qz_architect.blueprint.library.BlueprintLibrary;
 import club.heiqi.qz_architect.blueprint.library.Visibility;
 import club.heiqi.qz_architect.blueprint.io.QzbpCodec;
 import club.heiqi.qz_architect.blueprint.transfer.ShardHeader;
@@ -345,7 +347,10 @@ public class CapturePlatformWiringTest {
             assertNotNull("成功捕获必须留下蓝图 id", id);
 
             Path worldDirectory = player.worldObj.getSaveHandler().getWorldDirectory().toPath();
-            BlueprintEntry entry = ServerBlueprintLibrary.libraryFor(worldDirectory).find(id);
+            BlueprintAccess.Viewer viewer =
+                new BlueprintAccess.Viewer(player.getUniqueID().toString(), false, false);
+            BlueprintLibrary library = ServerBlueprintLibrary.libraryFor(worldDirectory);
+            BlueprintEntry entry = library.findVisible(id, viewer);
             assertNotNull("库中必须能按 id 找到蓝图", entry);
             assertEquals(request.getBlueprintName(), entry.metadata().name());
             assertEquals(player.getUniqueID().toString(), entry.metadata().ownerId());
@@ -355,7 +360,7 @@ public class CapturePlatformWiringTest {
             assertEquals(1, entry.shardCount());
             assertArrayEquals("库里的第 0 片必须与 readShard 读到的同源",
                 manager.readShard(request.getRequestId(), 0),
-                ServerBlueprintLibrary.libraryFor(worldDirectory).readShardFrame(id, 0));
+                library.readShardFrame(id, 0, viewer));
         } finally {
             registry.restore();
         }

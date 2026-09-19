@@ -32,6 +32,7 @@ public final class ShardStore implements Closeable {
     private final Path file;
     private final RandomAccessFile handle;
     private final MessageDigest digest;
+    private final byte[] headerBytes;
     private final long[] offsets;
     private final int[] lengths;
     private final long[] checksums;
@@ -47,11 +48,12 @@ public final class ShardStore implements Closeable {
     /** 收尾时冻结的整份摘要（{@link MessageDigest#digest()} 会终结摘要器，不能反复调用）。 */
     private byte[] digestSnapshot;
 
-    private ShardStore(ShardPlan plan, Path file, RandomAccessFile handle, MessageDigest digest) {
+    private ShardStore(ShardPlan plan, Path file, RandomAccessFile handle, MessageDigest digest, byte[] headerBytes) {
         this.plan = plan;
         this.file = file;
         this.handle = handle;
         this.digest = digest;
+        this.headerBytes = headerBytes;
         this.offsets = new long[plan.shardCount()];
         this.lengths = new int[plan.shardCount()];
         this.checksums = new long[plan.shardCount()];
@@ -77,7 +79,7 @@ public final class ShardStore implements Closeable {
             // 摘要若不含 header，客户端「到齐后整体校验」在真实链路上永远失败。此前只 update cell 字节，
             // 第 67 路的端到端用例（真保留件 → 编排 → 解码器）实测到这条必然失败。
             digest.update(headerBytes, 0, headerBytes.length);
-            return new ShardStore(plan, file, handle, digest);
+            return new ShardStore(plan, file, handle, digest, headerBytes.clone());
         } catch (IOException | RuntimeException failure) {
             Files.deleteIfExists(file);
             throw failure;
@@ -161,6 +163,16 @@ public final class ShardStore implements Closeable {
             throw new IllegalStateException("Shard store is not complete yet");
         }
         return digestSnapshot.clone();
+    }
+
+    /**
+     * @return QZBP header 字节（整份摘要的前半段）
+     *
+     * <p>持久化时必须一起落盘：片文件只承载 cell 载荷，没有 header 就拼不出能被接收侧校验通过的档案
+     * （第 68 路 R66-B1 的口径教训；批次 148 的库存储因此写入 header）。</p>
+     */
+    public byte[] headerBytes() {
+        return headerBytes.clone();
     }
 
     /** @return 临时件路径（诊断用） */

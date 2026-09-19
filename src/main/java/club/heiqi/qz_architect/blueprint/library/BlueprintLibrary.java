@@ -30,7 +30,16 @@ import club.heiqi.qz_architect.blueprint.transfer.ShardStore;
  *
  * <p><b>入库是原子的</b>：先写临时目录、再整目录改名（同卷原子），因此读者永远看不到半份蓝图。</p>
  *
- * <p>本类零平台依赖：路径由调用方给出（服务端传世界存档目录），权限由 {@link BlueprintAccess} 判定。</p>
+ * <p><b>读取一律走权限</b>：列表、按 id 取件、逐片下载、切换可见性都要求调用方给出
+ * {@link BlueprintAccess.Viewer}——权限判定是库公开面的一部分，不是调用方可以忘掉的一步。请求方看不见
+ * 的蓝图与不存在的蓝图返回同一个结果：把二者区分开等于给出一个探测他人蓝图存在性的接口（权限硬语义是
+ * 「不可见」而不是「可见但拒绝」）。</p>
+ *
+ * <p><b>存储形态</b>：{@code <id>/meta}（行式键值文本，含 header 的十六进制）+ {@code <id>/shard-<n>.bin}。
+ * header 必须与片一起落盘——片文件只承载 cell 载荷，缺了它下载侧拼不出能被整体摘要校验的档案。</p>
+ *
+ * <p>本类零平台依赖：路径由调用方给出（服务端传世界存档目录），「谁是服主 / OP」由调用方注入
+ * {@link BlueprintAccess.Viewer}。</p>
  */
 public final class BlueprintLibrary {
 
@@ -94,9 +103,29 @@ public final class BlueprintLibrary {
         return ordered;
     }
 
-    /** @return 条目；没有时返回 null */
-    public BlueprintEntry find(String id) {
+    /** 索引直查（不做权限判定）：仅供库内部与同包用例使用，公开面见 {@link #findVisible}。 */
+    BlueprintEntry find(String id) {
         return id == null ? null : entries.get(id);
+    }
+
+    /** @return 该请求方可见的条目，按创建时间升序（权限判定见 {@link BlueprintAccess}） */
+    public List<BlueprintEntry> visible(BlueprintAccess.Viewer viewer) {
+        Objects.requireNonNull(viewer, "viewer");
+        return BlueprintAccess.visibleTo(list(), viewer);
+    }
+
+    /**
+     * 权限化按 id 取件：不存在与不可见返回同一个结果。
+     *
+     * <p>这是有意的：把「存在但不可见」与「不存在」区分开，等于给出一个探测他人蓝图存在性的接口；
+     * 权限模型的硬语义是「不可见」，不是「可见但拒绝」（服主 / OP 只可能因确实不存在拿到 null）。</p>
+     *
+     * @return 条目；不存在或不可见时返回 null
+     */
+    public BlueprintEntry findVisible(String id, BlueprintAccess.Viewer viewer) {
+        Objects.requireNonNull(viewer, "viewer");
+        BlueprintEntry entry = find(id);
+        return entry != null && BlueprintAccess.canSee(entry, viewer) ? entry : null;
     }
 
     /** @return 库内条目数 */
@@ -132,7 +161,7 @@ public final class BlueprintLibrary {
             throw new IOException("Blueprint id is already stored: " + id);
         }
         BlueprintEntry entry = BlueprintEntry.of(
-            metadata, shards.shardCount(), shards.overallDigest(), shards.totalBytes());
+            metadata, shards.shardCount(), shards.overallDigest(), shards.totalBytes(), shards.headerBytes());
         Files.createDirectories(root);
         Path staging = Files.createTempDirectory(root, STAGING_PREFIX);
         boolean moved = false;
@@ -153,14 +182,15 @@ public final class BlueprintLibrary {
     }
 
     /**
-     * 读一片（下载侧按 id + 片号取）。
+     * 读一片（下载侧按 id + 片号取；权限化）。
      *
-     * @return 片帧；蓝图不存在时返回 null（调用方按无效请求回执）
+     * @param viewer 请求方（不可见按不存在处理）
+     * @return 片帧；蓝图不存在或对请求方不可见时返回 null（调用方按无效请求回执）
      * @throws IndexOutOfBoundsException 片号越界
      * @throws IOException               读失败（内容缺失属于库损坏，不做静默降级）
      */
-    public byte[] readShardFrame(String id, int shardIndex) throws IOException {
-        BlueprintEntry entry = find(id);
+    public byte[] readShardFrame(String id, int shardIndex, BlueprintAccess.Viewer viewer) throws IOException {
+        BlueprintEntry entry = findVisible(id, viewer);
         if (entry == null) {
             return null;
         }
@@ -172,18 +202,26 @@ public final class BlueprintLibrary {
     }
 
     /**
-     * 切换可见性并落盘。
+     * 切换可见性并落盘（权限化：创建者或服主 / OP）。
      *
-     * @return 更新后的条目；蓝图不存在时返回 null
+     * <p>meta 是唯一被替换的文件（原子改名），片文件不动——可见性变更不该触碰内容。</p>
+     *
+     * @return {@link VisibilityChange#CHANGED} / {@link VisibilityChange#NOT_FOUND}（不存在或不可见）/
+     *         {@link VisibilityChange#FORBIDDEN}（可见但无权改）
      */
-    public BlueprintEntry setVisibility(String id, Visibility visibility) throws IOException {
+    public VisibilityChange setVisibility(String id, Visibility visibility, BlueprintAccess.Viewer viewer)
+        throws IOException {
         Objects.requireNonNull(visibility, "visibility");
-        BlueprintEntry current = find(id);
+        Objects.requireNonNull(viewer, "viewer");
+        BlueprintEntry current = findVisible(id, viewer);
         if (current == null) {
-            return null;
+            return VisibilityChange.NOT_FOUND;
+        }
+        if (!BlueprintAccess.canChangeVisibility(current, viewer)) {
+            return VisibilityChange.FORBIDDEN;
         }
         BlueprintEntry updated = current.withVisibility(visibility);
-        Path directory = root.resolve(id);
+        Path directory = root.resolve(current.id());
         Path target = directory.resolve(META_FILE);
         Path temporary = Files.createTempFile(directory, META_FILE, ".tmp");
         boolean moved = false;
@@ -196,8 +234,8 @@ public final class BlueprintLibrary {
                 Files.deleteIfExists(temporary);
             }
         }
-        entries.put(id, updated);
-        return updated;
+        entries.put(updated.id(), updated);
+        return VisibilityChange.CHANGED;
     }
 
     private static String shardFileName(int shardIndex) {
@@ -226,7 +264,17 @@ public final class BlueprintLibrary {
         text.append("originZ=").append(bounds.originZ()).append('\n');
         text.append("shards=").append(entry.shardCount()).append('\n');
         text.append("digest=").append(entry.digest()).append('\n');
+        text.append("header=").append(hex(entry.headerBytes())).append('\n');
         text.append("bytes=").append(entry.contentBytes()).append('\n');
+        return text.toString();
+    }
+
+    private static String hex(byte[] bytes) {
+        StringBuilder text = new StringBuilder(bytes.length * 2);
+        for (byte value : bytes) {
+            text.append(Character.forDigit((value >> 4) & 0xF, 16));
+            text.append(Character.forDigit(value & 0xF, 16));
+        }
         return text.toString();
     }
 
@@ -266,7 +314,9 @@ public final class BlueprintLibrary {
                 metadata,
                 integer(values, "shards"),
                 required(values, "digest"),
-                number(values, "bytes"));
+                number(values, "bytes"),
+                // 缺 header 的条目拼不回档案，按畸形条目跳过——「库里有」必须等于「下载得下来」。
+                required(values, "header"));
         } catch (RuntimeException malformed) {
             // 单条元数据损坏（手工编辑、写盘中断）：跳过该条，其余条目照常可用。
             return null;

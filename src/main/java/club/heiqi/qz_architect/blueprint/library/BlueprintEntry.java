@@ -3,10 +3,15 @@ package club.heiqi.qz_architect.blueprint.library;
 import java.util.Objects;
 
 /**
- * 库里的一条蓝图：元数据 + 由内容派生的量（片数、整份摘要、内容字节数）。
+ * 库里的一条蓝图：元数据 + 由内容派生的量（片数、整份摘要、内容字节数、QZBP header）。
  *
- * <p><b>派生量不进元数据</b>：片数 / 摘要 / 字节数是内容的函数，只由 {@link BlueprintLibrary#store} 从
- * 真实片存储读出，调用方无法伪造——否则列表里会出现「摘要写着 A、内容其实是 B」的条目。</p>
+ * <p><b>派生量不进元数据</b>：片数 / 摘要 / 字节数 / header 都是内容的函数，只由
+ * {@link BlueprintLibrary#store} 从真实片存储读出，调用方无法伪造——否则列表里会出现「摘要写着 A、
+ * 内容其实是 B」的条目。</p>
+ *
+ * <p><b>为什么 header 也归内容</b>：整份档案 = header + 各片载荷，而片文件只承载载荷；下载侧要拼出
+ * 能被整体摘要校验的档案就必须拿到 header。它与元数据一起落盘（见 {@link BlueprintLibrary} 的 meta
+ * 格式）是「库里存的东西一定拼得回原档案」这条不变量的落点。</p>
  */
 public final class BlueprintEntry {
 
@@ -14,12 +19,18 @@ public final class BlueprintEntry {
     private final int shardCount;
     private final String digest;
     private final long contentBytes;
+    private final byte[] headerBytes;
 
-    private BlueprintEntry(BlueprintMetadata metadata, int shardCount, String digest, long contentBytes) {
+    private BlueprintEntry(BlueprintMetadata metadata, int shardCount, String digest, long contentBytes,
+                           byte[] headerBytes) {
         this.metadata = Objects.requireNonNull(metadata, "metadata");
         this.shardCount = shardCount;
         this.digest = Objects.requireNonNull(digest, "digest");
         this.contentBytes = contentBytes;
+        this.headerBytes = Objects.requireNonNull(headerBytes, "headerBytes").clone();
+        if (this.headerBytes.length == 0) {
+            throw new IllegalArgumentException("QZBP header must not be empty");
+        }
     }
 
     /**
@@ -27,22 +38,25 @@ public final class BlueprintEntry {
      * @param shardCount   片数
      * @param digest       整份 QZBP（header + cell 字节）的 SHA-256
      * @param contentBytes 内容字节数
+     * @param headerBytes  QZBP header 字节（整体摘要的前半段）
      * @return 条目
      */
-    public static BlueprintEntry of(BlueprintMetadata metadata, int shardCount, byte[] digest, long contentBytes) {
+    public static BlueprintEntry of(BlueprintMetadata metadata, int shardCount, byte[] digest, long contentBytes,
+                                    byte[] headerBytes) {
         Objects.requireNonNull(digest, "digest");
         if (digest.length == 0) {
             throw new IllegalArgumentException("Digest must not be empty");
         }
-        return new BlueprintEntry(metadata, shardCount, hex(digest), contentBytes);
+        return new BlueprintEntry(metadata, shardCount, hex(digest), contentBytes, headerBytes);
     }
 
-    /** @return 重建索引用：摘要已经是十六进制字符串 */
-    public static BlueprintEntry fromStored(BlueprintMetadata metadata, int shardCount, String digest, long contentBytes) {
+    /** @return 重建索引用：摘要与 header 都以十六进制字符串落盘 */
+    public static BlueprintEntry fromStored(BlueprintMetadata metadata, int shardCount, String digest,
+                                            long contentBytes, String headerHex) {
         if (shardCount <= 0) {
             throw new IllegalArgumentException("Shard count must be positive: " + shardCount);
         }
-        return new BlueprintEntry(metadata, shardCount, digest, contentBytes);
+        return new BlueprintEntry(metadata, shardCount, digest, contentBytes, unhex(headerHex));
     }
 
     public BlueprintMetadata metadata() {
@@ -67,9 +81,15 @@ public final class BlueprintEntry {
         return contentBytes;
     }
 
+    /** @return QZBP header 字节（下载侧组装整份档案时前置；整体摘要的前半段） */
+    public byte[] headerBytes() {
+        return headerBytes.clone();
+    }
+
     /** @return 只改可见性的副本 */
     public BlueprintEntry withVisibility(Visibility visibility) {
-        return new BlueprintEntry(metadata.withVisibility(visibility), shardCount, digest, contentBytes);
+        return new BlueprintEntry(
+            metadata.withVisibility(visibility), shardCount, digest, contentBytes, headerBytes);
     }
 
     private static String hex(byte[] bytes) {
@@ -79,5 +99,21 @@ public final class BlueprintEntry {
             text.append(Character.forDigit(value & 0xF, 16));
         }
         return text.toString();
+    }
+
+    private static byte[] unhex(String text) {
+        if (text == null || text.isEmpty() || (text.length() & 1) != 0) {
+            throw new IllegalArgumentException("Header hex is malformed");
+        }
+        byte[] bytes = new byte[text.length() / 2];
+        for (int index = 0; index < bytes.length; index++) {
+            int high = Character.digit(text.charAt(index * 2), 16);
+            int low = Character.digit(text.charAt(index * 2 + 1), 16);
+            if (high < 0 || low < 0) {
+                throw new IllegalArgumentException("Header hex is malformed");
+            }
+            bytes[index] = (byte) ((high << 4) | low);
+        }
+        return bytes;
     }
 }
