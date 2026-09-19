@@ -59,7 +59,10 @@ public final class ServerConfigMutationService {
         return new ServerConfigMutationService(manager);
     }
 
-    /** 列出 13 个 server 键当前值，可按完整 path 前缀过滤。 */
+    /** 回执里报的键数：从 schema 求值，扩键时不会再与文案漂开（第 77 路 F5）。 */
+    private static final String KEY_COUNT = Integer.toString(QzArchitectConfigSchema.paths().size());
+
+    /** 列出全部 server 键当前值，可按完整 path 前缀过滤。 */
     public Result list(String prefix) {
         String filter = prefix == null ? "" : prefix;
         List<String> lines = new ArrayList<String>();
@@ -69,7 +72,7 @@ public final class ServerConfigMutationService {
             }
         }
         if (lines.isEmpty()) {
-            lines.add("没有匹配 \"" + filter + "\" 的键，可用 /qz_architect config list 查看全部 18 键");
+            lines.add("没有匹配 \"" + filter + "\" 的键，可用 /qz_architect config list 查看全部 " + KEY_COUNT + " 键");
         }
         return Result.success(lines);
     }
@@ -126,7 +129,7 @@ public final class ServerConfigMutationService {
         applyToRuntime();
         return Result.success(Arrays.asList(
                 "已从 config/" + QzArchitectConfigBootstrap.YAML_FILE_NAME + " 重载全部限额并刷新运行态",
-                "18 个键全部立即生效（无重启耦合键；在线玩家的每玩家生效值已尽力重夹）"));
+                KEY_COUNT + " 个键全部立即生效（无重启耦合键；在线玩家的每玩家生效值已尽力重夹）"));
     }
 
     /**
@@ -144,7 +147,7 @@ public final class ServerConfigMutationService {
 
     private String validatePath(String path) {
         if (path == null || !WRITABLE_PATHS.contains(path)) {
-            return "不是可写的服务端限额键：" + path + "，可用 /qz_architect config list 查看全部 18 键";
+            return "不是可写的服务端限额键：" + path + "，可用 /qz_architect config list 查看全部 " + KEY_COUNT + " 键";
         }
         FieldSpec field = manager.schema().field(path);
         if (field == null) {

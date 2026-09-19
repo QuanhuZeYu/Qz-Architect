@@ -1,9 +1,10 @@
 package club.heiqi.qz_architect.server;
 
 import java.io.IOException;
-import java.util.Iterator;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.Set;
 import java.util.function.LongSupplier;
 
 import club.heiqi.qz_architect.QzArchitect;
@@ -20,23 +21,44 @@ import club.heiqi.qz_architect.QzArchitect;
  * 旧实现「进编码阶段之前预扫全选区，任一区块不在内存就整次失败」，于是必然失败。把这件事交给一层状态机
  * 之后，缺区块不再是失败，而是「还没轮到」；真正需要失败时（卡住、读盘坏、超预算）又能说清是哪一块、为什么。</p>
  *
- * <p><b>推进契约</b>：调用方每 server tick 调一次 {@link #advance(ChunkSupplyLimits)}。任何
- * {@link Conclusion#PENDING} 的需求都只意味着「让出本 tick」，不意味着失败——失败是
- * {@link Conclusion#FAILED} 加上 {@link Demand#failure()} 里那个具体原因。</p>
+ * <h3>两套彼此独立的语义（第 77 路 F1 的修复要点）</h3>
  *
- * <p><b>读数口径</b>（{@link Snapshot}）：四类之和恒等于总数，且<b>全部是增量维护</b>的，不做全选区扫描。
- * 选区在「不设尺寸上限」的口径下可以有几百万个区块列，逐块探测会把读数本身变成负载；而玩家真正要看的
- * 是「这次捕获推进到什么程度」，不是「这个世界内存里有多少区块」。</p>
+ * <p>「这一列现在能不能读」（{@link Demand#conclusion()}，面向作业）与「玩家看到这次捕获推进到哪了」
+ * （{@link Snapshot}，面向 HUD）<b>不是同一件事</b>，混成一个字段就会同时失真：释放过的列明明已经读过
+ * （读数应当保持「已就绪」），但它随时可能被原版卸掉（可用性必须回到「待准备」）。所以：</p>
+ * <ul>
+ *   <li>{@link Demand#conclusion()} 是<b>当下可用性</b>，会随释放回退到 PENDING；</li>
+ *   <li>读数桶 {@code Bucket} 是<b>单调进度</b>，一旦进入 READY / FAILED 就再也不回退，且每个区块列
+ *       最多计一次。</li>
+ * </ul>
  *
- * <p><b>不污染纪律</b>：只有本作业真正触发过加载的区块才会在释放时被标记卸载；世界原本就加载的区块
- * 一概不碰（{@link Demand#ours}）。</p>
+ * <h3>推进契约</h3>
+ *
+ * <p>调用方每 server tick 调一次 {@link #advance(ChunkSupplyLimits)}。任何 {@link Conclusion#PENDING}
+ * 的需求都只意味着「让出本 tick」，不意味着失败——失败是 {@link Conclusion#FAILED} 加上
+ * {@link Demand#failure()} 里那个具体原因。</p>
+ *
+ * <h3>两张表与它们的成本</h3>
+ *
+ * <p>{@code active} 只装「还被引用」的需求，{@link #advance} 与 {@link #snapshot} 都只碰它；
+ * 已结算的列只往 {@code settledReady} / {@code settledFailed} 里留一个坐标（用来保证「每列只计一次」），
+ * <b>不参与每 tick 遍历</b>。于是「读数不做全选区扫描」这条成本承诺在巨构下也成立：推进与读数的代价
+ * 只与<b>尚未结算的需求数</b>成正比，与曾登记过多少列无关。代价是已结算坐标集合的内存与「曾登记过的
+ * 区块列数」成正比（≤ 选区列数）。</p>
+ *
+ * <h3>不污染纪律</h3>
+ *
+ * <p>只有本作业真正触发过加载的区块（{@link Demand#ours}）才会在释放时被标记卸载；世界原本就加载的
+ * 区块一概不碰。释放后再次需要同一列时，走的是 {@code platform.load()} 那条路——原版 {@code loadChunk}
+ * 的第一件事就是把它从 {@code chunksToUnload} 里摘掉，所以「已释放」的列不会带着待卸载标记被报成
+ * READY（第 77 路 F1 的第 2 条）。</p>
  */
 public final class ChunkSupply {
 
-    /** 单个区块需求的结论。 */
+    /** 单个区块需求的结论（<b>当下可用性</b>，会随释放回退）。 */
     public enum Conclusion {
 
-        /** 现在就能读：要么它本来就在内存里，要么本作业刚把它准备好。 */
+        /** 现在就能读。 */
         READY,
 
         /** 还没轮到或正在准备：调用方应当让出本 tick，<b>不是</b>失败。 */
@@ -53,10 +75,16 @@ public final class ChunkSupply {
      */
     public enum Failure {
 
-        /** 区块提供者不可用（世界正在卸载 / 维度切换）。 */
+        /** 区块提供者不可用。<b>契约防御分支</b>：经仓内唯一实现（{@code MinecraftChunkSupplyPlatform}）在已核源码里不可达（第 77 路 F8）。 */
         PROVIDER_UNAVAILABLE,
 
-        /** 加载或生成反复不成（抛异常，或调用返回后仍不可读），重试次数已耗尽。 */
+        /**
+         * 加载或生成反复不成：生成期抛异常，或 {@code load()} 返回后区块仍不可读（例如空区块）。
+         *
+         * <p><b>不含「读盘 IO 异常」</b>：1.7.10 的 {@code ChunkProviderServer.safeLoadChunk} 把异常
+         * catch 成 null，随后 {@code originalLoadChunk} 转而走 {@code provideChunk} 当场生成——读盘
+         * 异常根本到不了本层（第 77 路 F4，机制与后果登记在 {@code MinecraftChunkSupplyPlatform}）。</p>
+         */
         READ_FAILED,
 
         /** 从提出需求起已经超过 {@code chunkLoadTimeoutMillis} 仍未就绪。 */
@@ -66,16 +94,27 @@ public final class ChunkSupply {
         BUDGET_EXCEEDED
     }
 
-    /** 选区读数：玩家可见的供给进度，四类之和恒等于 {@link #total()}。 */
+    /** 需求在读数里的归属桶。**单调**：进入 READY / FAILED 后不回退，每个区块列最多计一次。 */
+    private enum Bucket {
+        PENDING,
+        READY,
+        FAILED
+    }
+
+    /**
+     * 选区读数：玩家可见的供给进度，四类之和恒等于 {@link #total()}。
+     *
+     * <p>全部按 long 计：世界边界可达 ±30M 格 ⇒ 选区最多 ~375 万 × ~375 万列，int 装不下（第 77 路 F7）。</p>
+     */
     public static final class Snapshot {
 
         private final long total;
-        private final int ready;
-        private final int loading;
-        private final int waiting;
-        private final int failed;
+        private final long ready;
+        private final long loading;
+        private final long waiting;
+        private final long failed;
 
-        private Snapshot(long total, int ready, int loading, int waiting, int failed) {
+        private Snapshot(long total, long ready, long loading, long waiting, long failed) {
             this.total = total;
             this.ready = ready;
             this.loading = loading;
@@ -83,28 +122,28 @@ public final class ChunkSupply {
             this.failed = failed;
         }
 
-        /** @return 本次捕获需要触碰的区块列总数（选区尺寸算出，与推进进度无关） */
+        /** @return 本次作业需要触碰的区块列总数（选区尺寸算出，与推进进度无关） */
         public long total() {
             return total;
         }
 
-        /** @return 已经可读的区块列数（「加载数量」） */
-        public int ready() {
+        /** @return 已经可读过的区块列数（「加载数量」；单调，含已释放的） */
+        public long ready() {
             return ready;
         }
 
         /** @return 已经登记、正在准备的区块列数（「正在加载数量」，含排队、加载与生成） */
-        public int loading() {
+        public long loading() {
             return loading;
         }
 
-        /** @return 还没轮到的区块列数（「未加载数量」，含尚未表达需求的与尚未扫描到的） */
-        public int waiting() {
+        /** @return 还没轮到的区块列数（「未加载数量」） */
+        public long waiting() {
             return waiting;
         }
 
         /** @return 已判定给不出来的区块列数 */
-        public int failed() {
+        public long failed() {
             return failed;
         }
 
@@ -127,11 +166,14 @@ public final class ChunkSupply {
         private final long requestedAt;
 
         private Conclusion conclusion = Conclusion.PENDING;
+        private Bucket bucket = Bucket.PENDING;
         private Failure failure;
         private int references;
         private int attempts;
-        /** 本作业为它发起过加载（决定释放时是否标记卸载）；世界原本加载的区块保持 false。 */
+        /** 本作业为它真正发起过加载（决定释放时是否标记卸载）；世界原本加载的区块保持 false。 */
         private boolean ours;
+        /** 本作业此刻还持有着它（释放后置假）。 */
+        private boolean held;
 
         private Demand(int chunkX, int chunkZ, long requestedAt) {
             this.chunkX = chunkX;
@@ -147,6 +189,7 @@ public final class ChunkSupply {
             return chunkZ;
         }
 
+        /** @return 当下可用性（<b>不是</b>读数进度：释放过的列会回到 {@link Conclusion#PENDING}） */
         public Conclusion conclusion() {
             return conclusion;
         }
@@ -170,18 +213,27 @@ public final class ChunkSupply {
 
     private final ChunkSupplyPlatform platform;
     private final LongSupplier clock;
-    /** 选区（区块坐标，闭区间）：只用于算读数总数，供给本身是按需的。 */
+    private final int minChunkX;
+    private final int maxChunkX;
+    private final int minChunkZ;
+    private final int maxChunkZ;
+    /** 选区内的区块列总数（与推进进度无关）。 */
     private final long total;
-    private final Map<Long, Demand> demands = new LinkedHashMap<Long, Demand>();
+    /** 还被引用的需求：{@link #advance} 与 {@link #snapshot} 的唯一遍历对象。 */
+    private final Map<Long, Demand> active = new LinkedHashMap<Long, Demand>();
+    /** 已结算且读出结论的列（保证读数单调、每列只计一次）。 */
+    private final Set<Long> settledReady = new HashSet<Long>();
+    /** 已结算且判为失败的列。 */
+    private final Set<Long> settledFailed = new HashSet<Long>();
 
-    private int readyCount;
-    private int loadingCount;
-    private int failedCount;
+    private long readyCount;
+    private long loadingCount;
+    private long failedCount;
     /** 本作业逻辑持有的「自己加载的」区块数（释放即减，不等原版真的卸掉）。 */
     private int heldCount;
     /** 本次捕获真正触发过生成的区块数（对齐 {@code maxGeneratedChunks}）。 */
     private long generatedCount;
-    /** 首个失败的需求：作业收口时要报「哪一块、为什么」，此处保留归因直到供给层被丢弃。 */
+    /** 首个失败的需求：作业收口时要报「哪一块、为什么」，此处保留归因。 */
     private Demand firstFailure;
 
     /**
@@ -201,38 +253,61 @@ public final class ChunkSupply {
         LongSupplier clock) {
         this.platform = platform;
         this.clock = clock;
+        this.minChunkX = minChunkX;
+        this.maxChunkX = maxChunkX;
+        this.minChunkZ = minChunkZ;
+        this.maxChunkZ = maxChunkZ;
         long columns = (long) maxChunkX - (long) minChunkX + 1L;
         long rows = (long) maxChunkZ - (long) minChunkZ + 1L;
-        // 世界边界可达 ±30M 格 ⇒ 两个轴都可能到 375 万列，乘积会溢出 int，所以总数按 long 算
         this.total = columns <= 0L || rows <= 0L ? 0L : columns * rows;
     }
 
     /**
      * 表达一次需求（幂等：同一区块重复调用只增加引用计数）。
      *
-     * <p>需求不改变供给节奏：它只是登记「这一列我要用」。真正发起加载是
-     * {@link #advance(ChunkSupplyLimits)} 的事，两者分开才能让作业按 cell 顺序按需触碰区块，
-     * 而不是一次性把整个选区都要下来（那样驻留会等于选区大小，「有界性」当场失效）。</p>
+     * <p>需求不改变供给节奏：它只登记「这一列我要用」，真正发起加载是
+     * {@link #advance(ChunkSupplyLimits)} 的事。两者分开才能让作业按 cell 顺序按需触碰区块，而不是一次
+     * 性把整个选区都要下来（那样驻留会等于选区大小，「有界性」当场失效）。</p>
      *
-     * @return 该区块列的当前结论（可能当场就是 READY——它本来就在内存里）
+     * <p><b>「已知可读」的快路径只在两种情况下走</b>：新登记的列，以及本作业此刻仍持有它的列。
+     * 释放过的列一律回到 PENDING——因为它随时可能已被原版卸掉，而只有真正调一次
+     * {@code platform.load()} 才会把它从待卸载队列里摘掉（第 77 路 F1）。</p>
+     *
+     * @throws IllegalArgumentException 坐标不在本供给层的选区内
      */
     public Demand demand(int chunkX, int chunkZ) {
+        if (chunkX < minChunkX || chunkX > maxChunkX || chunkZ < minChunkZ || chunkZ > maxChunkZ) {
+            // 需求坐标从不校验会让「四类之和 == 总列数」这条口径当场失去意义（第 77 路 F7）
+            throw new IllegalArgumentException(
+                "Chunk (" + chunkX + ", " + chunkZ + ") is outside the selection ["
+                    + minChunkX + ".." + maxChunkX + "] x [" + minChunkZ + ".." + maxChunkZ + "]");
+        }
         long key = keyOf(chunkX, chunkZ);
-        Demand existing = demands.get(key);
+        Demand existing = active.get(key);
         if (existing != null) {
             existing.references++;
             return existing;
         }
         Demand created = new Demand(chunkX, chunkZ, clock.getAsLong());
         created.references = 1;
-        demands.put(key, created);
-        if (platform.providerAvailable() && platform.loaded(chunkX, chunkZ)) {
+        if (settledReady.contains(key)) {
+            // 这一列早就在读数里计过「已就绪」：再需求不得重复计数，可用性则重新判定
+            created.bucket = Bucket.READY;
+            created.conclusion = Conclusion.PENDING;
+        } else if (settledFailed.contains(key)) {
+            created.bucket = Bucket.FAILED;
+            created.conclusion = Conclusion.FAILED;
+            created.failure = Failure.READ_FAILED;
+        } else if (platform.providerAvailable() && platform.loaded(chunkX, chunkZ)) {
             // 本来就在内存里：当场给结论，而且这份可用性不是本作业挣来的——释放时不得标记卸载
+            created.bucket = Bucket.READY;
             created.conclusion = Conclusion.READY;
+            created.held = true;
             readyCount++;
         } else {
             loadingCount++;
         }
+        active.put(key, created);
         return created;
     }
 
@@ -242,10 +317,13 @@ public final class ChunkSupply {
      * <p>标记只是标记——原版每 tick 的 {@code unloadQueuedChunks} 才真的卸，且 spawn 128 格内不会被卸。
      * 所以持有限额按逻辑记账（{@code heldCount}）而不是按内存实测判定，否则被 spawn 保护住的区块会让作业
      * 永远等不到配额。</p>
+     *
+     * <p>条目同时从活动表结算出去，并进 {@code settled*} 以保住读数的单调性：没读出结论就放弃的列回到
+     * 「未轮到」，已读出结论的列<b>不退数</b>。</p>
      */
     public void release(int chunkX, int chunkZ) {
         long key = keyOf(chunkX, chunkZ);
-        Demand demand = demands.get(key);
+        Demand demand = active.get(key);
         if (demand == null) {
             return;
         }
@@ -253,18 +331,20 @@ public final class ChunkSupply {
         if (demand.references > 0) {
             return;
         }
-        if (demand.ours) {
+        if (demand.ours && demand.held) {
             platform.markUnload(chunkX, chunkZ);
-            demand.ours = false;
             heldCount--;
         }
-        if (demand.conclusion == Conclusion.PENDING) {
+        demand.held = false;
+        active.remove(key);
+        if (demand.bucket == Bucket.PENDING) {
+            // 还没读出结论就放弃：读数回到「未轮到」，不占任何桶
             loadingCount--;
+        } else if (demand.bucket == Bucket.READY) {
+            settledReady.add(Long.valueOf(key));
+        } else {
+            settledFailed.add(Long.valueOf(key));
         }
-        if (demand.conclusion != Conclusion.FAILED) {
-            demands.remove(key);
-        }
-        // 失败的需求留在表里：作业收口时要靠它报出「哪一块、为什么」，此时删掉归因就没了
     }
 
     /**
@@ -275,19 +355,22 @@ public final class ChunkSupply {
      * 「正在准备」，而玩家什么也看不到。</p>
      */
     public void advance(ChunkSupplyLimits limits) {
+        if (active.isEmpty()) {
+            return;
+        }
         if (!platform.providerAvailable()) {
             failEveryPending(Failure.PROVIDER_UNAVAILABLE);
             return;
         }
         long now = clock.getAsLong();
-        for (Demand demand : demands.values()) {
+        for (Demand demand : active.values()) {
             if (demand.conclusion == Conclusion.PENDING
                 && now - demand.requestedAt >= limits.chunkLoadTimeoutMillis()) {
                 fail(demand, Failure.TIMEOUT);
             }
         }
         int budget = limits.chunksPerTick();
-        for (Demand demand : demands.values()) {
+        for (Demand demand : active.values()) {
             if (demand.conclusion != Conclusion.PENDING) {
                 continue;
             }
@@ -303,17 +386,21 @@ public final class ChunkSupply {
     private void advanceOne(Demand demand, ChunkSupplyLimits limits) {
         int chunkX = demand.chunkX;
         int chunkZ = demand.chunkZ;
-        if (platform.loaded(chunkX, chunkZ)) {
+        if (demand.held && platform.loaded(chunkX, chunkZ)) {
             markReady(demand);
             return;
         }
         boolean alreadyGenerated = platform.generated(chunkX, chunkZ);
         if (!alreadyGenerated && generatedCount >= limits.maxGeneratedChunks()) {
-            // 裁定 ① 的「限额」：允许生成，但不允许无上限地生成
+            // 裁定 ① 的「限额」：允许生成，但不允许无上限地生成。已生成的区块只差读盘，不吃这条限额
+            // ——否则把该键调小就等于把「读盘」也一起拒了（第 77 路 M8）。
             fail(demand, Failure.BUDGET_EXCEEDED);
             return;
         }
+        boolean wasLoaded = platform.loaded(chunkX, chunkZ);
         try {
+            // 已在内存时原版只做「从待卸载队列摘掉 + 取表」，不读盘也不生成；这正是释放后重新需求
+            // 必须走这条路的原因（第 77 路 F1）
             platform.load(chunkX, chunkZ);
         } catch (IOException | RuntimeException failure) {
             QzArchitect.LOG.warn("Could not prepare chunk ({}, {}) for blueprint work", chunkX, chunkZ, failure);
@@ -324,13 +411,16 @@ public final class ChunkSupply {
             generatedCount++;
         }
         if (platform.loaded(chunkX, chunkZ)) {
-            // 只有真正由本作业加载出来的区块才归我们卸载
-            demand.ours = true;
-            heldCount++;
+            // 只有真正由本作业加载出来的区块才归我们卸载，也才算进持有限额
+            demand.ours = !wasLoaded;
+            demand.held = true;
+            if (demand.ours) {
+                heldCount++;
+            }
             markReady(demand);
             return;
         }
-        // 调用返回了但区块仍不可读：1.7.10 的 loadChunk 在区块提供者被换掉时可能给出空区块
+        // 调用返回了但区块仍不可读：1.7.10 的 loadChunk 在区块提供者异常时可能给出空区块
         retryOrFail(demand, limits);
     }
 
@@ -341,17 +431,24 @@ public final class ChunkSupply {
         }
     }
 
+    /** 结论转就绪。读数桶若是 PENDING 才前进——已计过 READY 的列不重复计数（单调）。 */
     private void markReady(Demand demand) {
         demand.conclusion = Conclusion.READY;
-        loadingCount--;
-        readyCount++;
+        if (demand.bucket == Bucket.PENDING) {
+            demand.bucket = Bucket.READY;
+            loadingCount--;
+            readyCount++;
+        }
     }
 
     private void fail(Demand demand, Failure failure) {
         demand.conclusion = Conclusion.FAILED;
         demand.failure = failure;
-        loadingCount--;
-        failedCount++;
+        if (demand.bucket == Bucket.PENDING) {
+            demand.bucket = Bucket.FAILED;
+            loadingCount--;
+            failedCount++;
+        }
         if (firstFailure == null) {
             firstFailure = demand;
         }
@@ -360,19 +457,28 @@ public final class ChunkSupply {
     }
 
     private void failEveryPending(Failure failure) {
-        // 迭代中 fail() 只改需求自身的字段、不动表结构，所以直接遍历是安全的
-        for (Iterator<Demand> iterator = demands.values().iterator(); iterator.hasNext();) {
-            Demand demand = iterator.next();
+        for (Demand demand : active.values()) {
             if (demand.conclusion == Conclusion.PENDING) {
                 fail(demand, failure);
             }
         }
     }
 
-    /** @return 选区读数快照（玩家可见的供给进度） */
+    /**
+     * @return 选区读数快照（玩家可见的供给进度）
+     *
+     * <p>四类之和与总数不等时记一条 WARN 再夹取——记账出错要能被发现，不能静默给一个错数
+     * （第 77 路 F1 的前身就是被 {@code undecided < 0 ? 0} 吞掉的）。</p>
+     */
     public Snapshot snapshot() {
         long undecided = total - readyCount - loadingCount - failedCount;
-        return new Snapshot(total, readyCount, loadingCount, undecided < 0L ? 0 : (int) undecided, failedCount);
+        if (undecided < 0L) {
+            QzArchitect.LOG.warn(
+                "Chunk supply bookkeeping is inconsistent (total={}, ready={}, loading={}, failed={})",
+                Long.valueOf(total), Long.valueOf(readyCount), Long.valueOf(loadingCount), Long.valueOf(failedCount));
+            undecided = 0L;
+        }
+        return new Snapshot(total, readyCount, loadingCount, undecided, failedCount);
     }
 
     /** @return 首个失败的需求（含位置与原因）；尚未出现失败时为 null */
@@ -388,6 +494,11 @@ public final class ChunkSupply {
     /** @return 本次捕获真正触发过生成的区块数 */
     public long generatedChunks() {
         return generatedCount;
+    }
+
+    /** @return 当前还被引用的需求数（推进与遍历的代价只与它成正比） */
+    public int outstandingDemands() {
+        return active.size();
     }
 
     /** @return 当前驻留区块数（转发平台观测；不参与限额判定，见 {@link #release}） */

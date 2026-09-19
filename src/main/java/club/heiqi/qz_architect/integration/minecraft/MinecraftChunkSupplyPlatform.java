@@ -22,6 +22,14 @@ import net.minecraft.world.gen.ChunkProviderServer;
  * 副作用挡在外面；判不出来按「未生成」返回是安全的（只会让调用方走「加载」路径，而原版那条路径本来
  * 就是「已生成则读、未生成则生成」）。</p>
  *
+ * <p><b>一条必须知道的原版机制（第 77 路 F4）</b>：{@code loadChunk} 的读盘异常<b>不会</b>以
+ * {@link java.io.IOException} 冒到这里——{@code ChunkProviderServer.safeLoadChunk} 把它 catch 成 null，
+ * {@code originalLoadChunk} 随后转而调用 {@code provideChunk} <b>当场生成新地形</b>并覆盖保存。两个后果：
+ * ① 本实现的 {@link #load} 从不抛 IOException，供给层的 {@code READ_FAILED} 真正覆盖的只有「生成期抛异常」
+ * 与「调用返回后区块仍不可读」；② 供给层报 READY 的含义是「这个区块现在读得到」，<b>不等于</b>
+ * 「读到的是磁盘上原本那一份」——磁盘上已生成但读不出来的区块会被静默重新生成。这是原版行为、不是本层
+ * 引入的，但创建侧若要区分「世界原状」与「重新生成的地形」，得自己另找判据（例如比较生成计数突变）。</p>
+ *
  * <p><b>为什么不做 region 文件存在性缓存</b>：本次捕获自己就会生成区块、从而新建 region 文件，
  * 静态缓存必须有失效通道才不会给出错判；而每次 {@code File.isFile()} 只是一次 stat，供给层也只在
  * 单个未就绪区块上调用它（每 tick 至多 {@code chunksPerTick} 次），不值得为此引入缓存与其失效纪律。</p>
@@ -34,6 +42,12 @@ public final class MinecraftChunkSupplyPlatform implements ChunkSupplyPlatform {
         this.world = world;
     }
 
+    /**
+     * {@inheritDoc}
+     *
+     * <p>这里读的 {@code World.chunkProvider} 只在世界构造期赋值、全树无置空点，因此本判据在实践中恒为
+     * true（第 77 路 F8）。保留它而不是返回常量，是为了让端口契约在别的世界实现下仍然成立。</p>
+     */
     @Override
     public boolean providerAvailable() {
         return world.getChunkProvider() != null;

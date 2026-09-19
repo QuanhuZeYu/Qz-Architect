@@ -287,8 +287,9 @@ public final class QzArchitectConfigSchema {
                 .integer(CHUNK_LOAD_RETRIES)
                     .defaultValue(Long.valueOf(ServerPlacementConfig.DEFAULT_CHUNK_LOAD_RETRIES))
                     .label(CHUNK_LOAD_RETRIES)
-                    .helper("单个区块加载不成后自动重试几次，默认 3（首次尝试之外，即最多试 4 次）；重试"
-                            + "覆盖偶发的读盘失败与瞬时空区块，耗尽后整次作业失败并指出该区块坐标")
+                    .helper("单个区块加载不成后自动重试几次，默认 3（首次尝试之外，即最多试 4 次）；覆盖"
+                            + "「生成期抛异常」与「加载调用返回后区块仍不可读（空区块）」两种情形，耗尽后整次"
+                            + "作业失败并指出该区块坐标")
                     .build()
                 .integer(MAX_GENERATED_CHUNKS)
                     .defaultValue(Long.valueOf(ServerPlacementConfig.DEFAULT_MAX_GENERATED_CHUNKS))

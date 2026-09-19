@@ -90,6 +90,12 @@ Qz-Architect 是面向 `Minecraft 1.7.10 + Forge 10.13.4.1614 + GTNH` 的**蓝�
 | `server.maxDiscreteYawSteps` | 64 | 离散朝向步数上限 |
 | `server.maxTileEntityPayloadBytes` | 1048576 | 单个 TileEntity NBT 压缩载荷字节上限 |
 | `server.maxDecompressedTileEntityPayloadBytes` | 4194304 | 单个 TileEntity NBT 解压后字节上限 |
+| `server.cellsPerShard` | 64 | 捕获传输的片上界：每片最多承载多少个 16³ cell |
+| `server.chunksPerTick` | 8 | 每次服务端 tick 最多新发起几次区块准备（区块加载是同步阻塞的，所以它等于「每 tick 愿意为蓝图作业顿多久」） |
+| `server.maxResidentChunks` | 256 | 一次蓝图作业最多同时持有多少个「为它自己加载的」区块（按逻辑记账，不含世界原本加载的） |
+| `server.chunkLoadTimeoutMillis` | 30000 | 单个区块从「这次作业需要它」到「必须给出结论」的毫秒上限，超时即失败并指出是哪一个区块 |
+| `server.chunkLoadRetries` | 3 | 单个区块加载不成后的自动重试次数（首次尝试之外，即最多试 4 次） |
+| `server.maxGeneratedChunks` | 2147483647 | 一次捕获最多允许新生成多少个区块（默认不额外设卡；生成过的地形会永久留在世界里） |
 
 YAML 加载失败（语法错误、字段类型写错等）不再中断启动：坏文件先就地改名为 `qz_architect.yaml.broken-<yyyyMMdd-HHmmss>`（同一秒重名自动追加序号），再用默认值重建一份可读 YAML，服务端照常启动，日志首行同时给出失败原因与备份文件绝对路径。只有备份或重建本身失败（例如备份写不出去）才中断启动，异常里同时说明两次失败。文件正常可读时不做任何多余读写（不重写、不备份）。
 
@@ -108,7 +114,7 @@ INTEGER 键被手改坏成非整数值（`maxNbtDepth: 16.5`）或超出 64 位�
 
 ### 客户端偏好
 
-放置面板步长、捕获 HUD、界面内 toast 与一次性提示标记都是玩家侧偏好，真源是客户端 `config/qz_architect_client.yaml`（UILib 配置层，区块 `client`），入口是 **Mods 列表 → Qz Architect → Config**。与服务端限额分文件存放：配置页的一次保存会把整份草稿写回它自己的那个文件，两者同文件的话，客户端界面上的一次保存就会重写服务端 12 项限额（而限额的写入口只有指令）。
+放置面板步长、捕获 HUD、界面内 toast 与一次性提示标记都是玩家侧偏好，真源是客户端 `config/qz_architect_client.yaml`（UILib 配置层，区块 `client`），入口是 **Mods 列表 → Qz Architect → Config**。与服务端限额分文件存放：配置页的一次保存会把整份草稿写回它自己的那个文件，两者同文件的话，客户端界面上的一次保存就会重写服务端那份 18 键限额（而限额的写入口只有指令）。
 
 | 键 | 默认值 | 含义 |
 |----|--------|------|

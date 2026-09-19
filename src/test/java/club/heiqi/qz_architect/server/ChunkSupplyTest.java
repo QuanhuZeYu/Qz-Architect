@@ -11,15 +11,20 @@ import org.junit.Assert;
 import org.junit.Test;
 
 /**
- * 区块供给层：三类结论（就绪 / 让出 / 失败）、去重与释放、限额、超时、重试、归因，全部在纯 JVM 层定死。
+ * 区块供给层：三类结论（就绪 / 让出 / 失败）、去重与释放、限额、超时、重试、归因、读数桶，全部在纯 JVM 层定死。
  *
  * <p><b>为什么这层必须有用例</b>：这些语义在真实服务端上要跑几分钟才看得出后果，而后果都是「服务器卡住」
  * 或「世界原本加载的区块被作业顺手卸掉」这类不可逆的事。用假平台把 {@link ChunkSupplyPlatform} 换掉之后，
- * 「每 tick 到底发起了几次加载」「释放时到底卸了谁」都能逐条断言，于是限额与卸载纪律就有了真正的防线。</p>
+ * 「每 tick 到底发起了几次加载」「释放时到底卸了谁」「再次需求有没有真的撤销待卸载标记」都能逐条断言。</p>
  *
- * <p><b>覆盖的回归面</b>：限额被绕过（一次把手里的区块全要下来）、释放时不区分「谁加载的」（污染世界）、
- * 超时缺席（卡住的加载让作业永远 PENDING）、重试缺席（一次偶发读盘失败就整次失败）、失败丢归因
- * （玩家只看到「失败」而不知道是哪一块）。</p>
+ * <p><b>覆盖的回归面</b>（括号内为第 77 路审查实测的防线缺口）：限额被绕过、释放时不分「谁加载的」、
+ * 超时缺席、重试缺席、失败丢归因、<b>重复 demand/release 让读数漂移</b>（F1）、
+ * <b>已生成区块被生成限额误拒</b>（M8）、<b>失败后读数仍占着「正在准备」</b>（M10）、
+ * <b>provider 守卫被删</b>（M12）、<b>已释放条目留在活动表里</b>（M14）。</p>
+ *
+ * <p><b>断言纪律</b>：读数的每条断言都落在<b>某一个具体的桶</b>上，不用「四数之和 == 总数」这种恒等式
+ * ——{@code waiting} 本来就是从另外三个数减出来的，恒等式恒真、抓不到任何「计数从一个桶挪到另一个桶」
+ * 的破坏（第 77 路 F2 实测）。</p>
  */
 public class ChunkSupplyTest {
 
@@ -36,13 +41,22 @@ public class ChunkSupplyTest {
         }
     }
 
-    /** 假平台：把「加载/生成/卸载」变成可断言的记账，不做任何真实 IO。 */
+    /**
+     * 假平台：把「加载 / 生成 / 卸载」变成可断言的记账，不做任何真实 IO。
+     *
+     * <p>刻意对齐 1.7.10 的两条行为：{@code loadChunk} 的第一件事是把该区块从待卸载队列里摘掉；
+     * {@code unloadQueuedChunks} 之后区块才真的离开内存。</p>
+     */
     private static final class FakePlatform implements ChunkSupplyPlatform {
 
         private final Set<Long> loaded = new HashSet<Long>();
         private final Set<Long> generated = new HashSet<Long>();
+        /** 已标记卸载、等待原版每 tick 执行的区块。 */
+        private final Set<Long> pendingUnload = new HashSet<Long>();
         private final List<Long> loadCalls = new ArrayList<Long>();
         private final List<Long> unloadCalls = new ArrayList<Long>();
+        /** 因为再次加载而撤销掉的待卸载标记（第 77 路 F1 的核心观测点）。 */
+        private final List<Long> unloadCancellations = new ArrayList<Long>();
         private boolean providerAvailable = true;
         private int failNextLoads;
         private int resident = 7;
@@ -54,38 +68,62 @@ public class ChunkSupplyTest {
 
         @Override
         public boolean loaded(int chunkX, int chunkZ) {
+            requireProvider();
             return loaded.contains(key(chunkX, chunkZ));
         }
 
         @Override
         public boolean generated(int chunkX, int chunkZ) {
+            requireProvider();
             return generated.contains(key(chunkX, chunkZ));
         }
 
         @Override
         public void load(int chunkX, int chunkZ) throws IOException {
-            loadCalls.add(Long.valueOf(key(chunkX, chunkZ)));
+            requireProvider();
+            long key = key(chunkX, chunkZ);
+            loadCalls.add(Long.valueOf(key));
             if (failNextLoads > 0) {
                 failNextLoads--;
-                throw new IOException("simulated chunk read failure");
+                throw new IOException("simulated chunk load failure");
+            }
+            // 原版 loadChunk 首行：把该区块从待卸载队列里摘掉
+            if (pendingUnload.remove(Long.valueOf(key))) {
+                unloadCancellations.add(Long.valueOf(key));
             }
             // 原版语义：已生成则读盘、未生成则当场生成——两条路都以「进了内存」收尾
-            generated.add(Long.valueOf(key(chunkX, chunkZ)));
-            loaded.add(Long.valueOf(key(chunkX, chunkZ)));
+            generated.add(Long.valueOf(key));
+            loaded.add(Long.valueOf(key));
         }
 
         @Override
         public void markUnload(int chunkX, int chunkZ) {
             unloadCalls.add(Long.valueOf(key(chunkX, chunkZ)));
+            pendingUnload.add(Long.valueOf(key(chunkX, chunkZ)));
         }
 
         @Override
         public int residentChunks() {
+            requireProvider();
             return resident;
+        }
+
+        /** 模拟原版每 tick 的 {@code unloadQueuedChunks}：待卸载的区块真的离开内存。 */
+        private void runVanillaUnload() {
+            for (Long key : new ArrayList<Long>(pendingUnload)) {
+                loaded.remove(key);
+            }
+            pendingUnload.clear();
         }
 
         private int loadCount() {
             return loadCalls.size();
+        }
+
+        private void requireProvider() {
+            if (!providerAvailable) {
+                throw new IllegalStateException("chunk provider is unavailable");
+            }
         }
     }
 
@@ -93,10 +131,20 @@ public class ChunkSupplyTest {
         return new ChunkSupplyLimits(perTick, maxResident, timeout, retries, maxGen);
     }
 
-    private static ChunkSupply supply(FakePlatform platform, FakeClock clock) {
-        // 选区取 16×16 个区块列（够大，能容纳多需求用例；读数总数会随用例设定变化）
-        return new ChunkSupply(platform, 0, 15, 0, 15, clock);
+    private static ChunkSupplyLimits defaults() {
+        return limits(8, 256, TIMEOUT, 3, Long.MAX_VALUE);
     }
+
+    /** 默认选区：8×8 个区块列（total=64），用例坐标都落在这里面。 */
+    private static ChunkSupply supply(FakePlatform platform, FakeClock clock) {
+        return new ChunkSupply(platform, 0, 7, 0, 7, clock);
+    }
+
+    private static long key(int chunkX, int chunkZ) {
+        return ((long) chunkX << 32) ^ (chunkZ & 0xFFFFFFFFL);
+    }
+
+    // ---------- 三类结论 ----------
 
     /** 本来就在内存里的区块当场给结论，而且这份可用性不是作业挣来的：释放时不得标记卸载。 */
     @Test
@@ -108,9 +156,10 @@ public class ChunkSupplyTest {
         ChunkSupply.Demand demand = supply.demand(3, 4);
 
         Assert.assertEquals(ChunkSupply.Conclusion.READY, demand.conclusion());
-        Assert.assertEquals(0, supply.heldChunks());
+        Assert.assertEquals(1L, supply.snapshot().ready());
         supply.release(3, 4);
         Assert.assertTrue("世界本来加载的区块绝不能被作业标记卸载", platform.unloadCalls.isEmpty());
+        Assert.assertEquals(0, supply.heldChunks());
     }
 
     /** 缺区块不再是失败：一次推进把它准备好，结论从 PENDING 变 READY。 */
@@ -118,13 +167,12 @@ public class ChunkSupplyTest {
     public void missingChunkIsPreparedInsteadOfFailingTheJob() {
         FakePlatform platform = new FakePlatform();
         platform.generated.add(Long.valueOf(key(1, 1)));
-        FakeClock clock = new FakeClock();
-        ChunkSupply supply = supply(platform, clock);
+        ChunkSupply supply = supply(platform, new FakeClock());
 
         ChunkSupply.Demand demand = supply.demand(1, 1);
         Assert.assertEquals(ChunkSupply.Conclusion.PENDING, demand.conclusion());
 
-        supply.advance(limits(8, 256, TIMEOUT, 3, Long.MAX_VALUE));
+        supply.advance(defaults());
 
         Assert.assertEquals(ChunkSupply.Conclusion.READY, demand.conclusion());
         Assert.assertEquals(1, platform.loadCount());
@@ -132,12 +180,13 @@ public class ChunkSupplyTest {
         Assert.assertNull(supply.firstFailure());
     }
 
+    // ---------- 限额 ----------
+
     /** 每 tick 发起数受限：超出的需求只是留到下一 tick，不能被当成失败。 */
     @Test
     public void perTickBudgetDefersRemainingDemandsInsteadOfFailing() {
         FakePlatform platform = new FakePlatform();
-        FakeClock clock = new FakeClock();
-        ChunkSupply supply = supply(platform, clock);
+        ChunkSupply supply = supply(platform, new FakeClock());
         supply.demand(0, 0);
         supply.demand(1, 0);
         supply.demand(2, 0);
@@ -173,92 +222,25 @@ public class ChunkSupplyTest {
         Assert.assertEquals("释放腾出配额后必须能继续", 2, platform.loadCount());
     }
 
-    /** 同一区块列被多个 cell 需要时按坐标去重，最后一个引用释放才标记卸载。 */
+    /** 磁盘上已经生成的区块不算「新生成」，不得吃掉生成限额——否则把该键调小会把纯读盘也拒掉。 */
     @Test
-    public void demandsAreDeduplicatedByChunkAndUnloadedOnlyAfterTheLastRelease() {
+    public void generationBudgetNeverRejectsAlreadyGeneratedChunks() {
         FakePlatform platform = new FakePlatform();
-        platform.generated.add(Long.valueOf(key(5, 5)));
         ChunkSupply supply = supply(platform, new FakeClock());
-
-        ChunkSupply.Demand first = supply.demand(5, 5);
-        ChunkSupply.Demand second = supply.demand(5, 5);
-        Assert.assertSame("同一区块必须复用同一条需求", first, second);
-        Assert.assertEquals(2, first.references());
-
-        supply.advance(limits(8, 256, TIMEOUT, 3, Long.MAX_VALUE));
-        Assert.assertEquals(1, platform.loadCount());
-
-        supply.release(5, 5);
-        Assert.assertTrue("还有引用时不得卸载", platform.unloadCalls.isEmpty());
-        supply.release(5, 5);
-        Assert.assertEquals(1, platform.unloadCalls.size());
-        Assert.assertEquals(0, supply.heldChunks());
-    }
-
-    /** 超时必须存在：否则一个卡住的加载会让作业永远停在「正在准备」。 */
-    @Test
-    public void demandThatWaitsTooLongFailsWithTimeout() {
-        FakePlatform platform = new FakePlatform();
-        FakeClock clock = new FakeClock();
-        ChunkSupply supply = supply(platform, clock);
+        // 先让一次真实生成把限额用满
         supply.demand(0, 0);
-        supply.demand(1, 0);
+        supply.advance(limits(8, 256, TIMEOUT, 3, 1L));
+        Assert.assertEquals(1L, supply.generatedChunks());
 
-        // 每 tick 只发起一个：第二个需求被留在队列里
-        supply.advance(limits(1, 256, TIMEOUT, 3, Long.MAX_VALUE));
-        clock.now += TIMEOUT;
+        platform.generated.add(Long.valueOf(key(1, 0)));
+        ChunkSupply.Demand diskOnly = supply.demand(1, 0);
+        supply.advance(limits(8, 256, TIMEOUT, 3, 1L));
 
-        supply.advance(limits(1, 256, TIMEOUT, 3, Long.MAX_VALUE));
-
-        ChunkSupply.Demand waiting = supply.demand(1, 0);
-        Assert.assertEquals(ChunkSupply.Conclusion.FAILED, waiting.conclusion());
-        Assert.assertEquals(ChunkSupply.Failure.TIMEOUT, waiting.failure());
-        Assert.assertSame(waiting, supply.firstFailure());
-        Assert.assertEquals("归因必须带位置", 1, waiting.chunkX());
-        Assert.assertEquals(0, waiting.chunkZ());
+        Assert.assertEquals("只差读盘的区块不得被生成限额拒掉", ChunkSupply.Conclusion.READY, diskOnly.conclusion());
+        Assert.assertEquals("读盘不得计入生成限额", 1L, supply.generatedChunks());
     }
 
-    /** 偶发加载失败要自动重试；重试耗尽才失败，且归因是 READ_FAILED。 */
-    @Test
-    public void transientLoadFailureIsRetriedAndExhaustionFails() {
-        FakePlatform platform = new FakePlatform();
-        platform.failNextLoads = 1;
-        ChunkSupply supply = supply(platform, new FakeClock());
-        ChunkSupply.Demand demand = supply.demand(2, 2);
-
-        supply.advance(limits(8, 256, TIMEOUT, 1, Long.MAX_VALUE));
-        Assert.assertEquals(ChunkSupply.Conclusion.PENDING, demand.conclusion());
-
-        supply.advance(limits(8, 256, TIMEOUT, 1, Long.MAX_VALUE));
-        Assert.assertEquals("一次失败之后必须重试并成功", ChunkSupply.Conclusion.READY, demand.conclusion());
-
-        FakePlatform stubborn = new FakePlatform();
-        stubborn.failNextLoads = 99;
-        ChunkSupply stubbornSupply = supply(stubborn, new FakeClock());
-        ChunkSupply.Demand failing = stubbornSupply.demand(2, 2);
-        for (int i = 0; i < 5; i++) {
-            stubbornSupply.advance(limits(8, 256, TIMEOUT, 2, Long.MAX_VALUE));
-        }
-        Assert.assertEquals(ChunkSupply.Conclusion.FAILED, failing.conclusion());
-        Assert.assertEquals(ChunkSupply.Failure.READ_FAILED, failing.failure());
-    }
-
-    /** 区块提供者不可用是硬失败，并且要一次交代清楚所有未决需求，不能让作业继续空转。 */
-    @Test
-    public void unavailableProviderFailsEveryPendingDemand() {
-        FakePlatform platform = new FakePlatform();
-        ChunkSupply supply = supply(platform, new FakeClock());
-        supply.demand(0, 0);
-        platform.providerAvailable = false;
-
-        supply.advance(limits(8, 256, TIMEOUT, 3, Long.MAX_VALUE));
-
-        ChunkSupply.Demand demand = supply.demand(0, 0);
-        Assert.assertEquals(ChunkSupply.Conclusion.FAILED, demand.conclusion());
-        Assert.assertEquals(ChunkSupply.Failure.PROVIDER_UNAVAILABLE, demand.failure());
-    }
-
-    /** 生成限额（裁定 ① 的「限额」）：允许生成，但不允许无上限地生成。 */
+    /** 生成限额（裁定 ① 的「限额」）：允许生成，但不允许无上限地生成；超限要带位置。 */
     @Test
     public void generationBeyondBudgetFailsWithBudgetExceeded() {
         FakePlatform platform = new FakePlatform();
@@ -276,46 +258,267 @@ public class ChunkSupplyTest {
         Assert.assertEquals(1, platform.loadCount());
     }
 
-    /** 磁盘上已经生成的区块不算「新生成」，不得吃掉生成限额。 */
+    // ---------- 去重与释放 ----------
+
+    /** 同一区块列被多个 cell 需要时按坐标去重，最后一个引用释放才标记卸载。 */
     @Test
-    public void loadingAnAlreadyGeneratedChunkDoesNotConsumeTheGenerationBudget() {
+    public void demandsAreDeduplicatedByChunkAndUnloadedOnlyAfterTheLastRelease() {
         FakePlatform platform = new FakePlatform();
-        platform.generated.add(Long.valueOf(key(0, 0)));
-        platform.generated.add(Long.valueOf(key(1, 0)));
+        platform.generated.add(Long.valueOf(key(5, 5)));
         ChunkSupply supply = supply(platform, new FakeClock());
-        supply.demand(0, 0);
-        supply.demand(1, 0);
 
-        supply.advance(limits(8, 256, TIMEOUT, 3, 0L + 1L));
+        ChunkSupply.Demand first = supply.demand(5, 5);
+        ChunkSupply.Demand second = supply.demand(5, 5);
+        Assert.assertSame("同一区块必须复用同一条需求", first, second);
+        Assert.assertEquals(2, first.references());
 
-        Assert.assertEquals(ChunkSupply.Conclusion.READY, supply.demand(0, 0).conclusion());
-        Assert.assertEquals(ChunkSupply.Conclusion.READY, supply.demand(1, 0).conclusion());
-        Assert.assertEquals(0L, supply.generatedChunks());
+        supply.advance(defaults());
+        Assert.assertEquals(1, platform.loadCount());
+
+        supply.release(5, 5);
+        Assert.assertTrue("还有引用时不得卸载", platform.unloadCalls.isEmpty());
+        supply.release(5, 5);
+        Assert.assertEquals(1, platform.unloadCalls.size());
+        Assert.assertEquals(0, supply.heldChunks());
     }
 
-    /** 读数口径：已就绪 + 正在准备 + 尚未轮到 + 已失败恒等于选区总数（玩家看到的就是这四个数）。 */
+    /**
+     * 释放过的列再次需求时，必须真的走一次 {@code load()}。
+     *
+     * <p>第 77 路 F1 的第 2 条：旧实现只信 {@code platform.loaded()}，于是「已释放但卸载还没执行」的列
+     * 会被报成 READY，而它的待卸载标记仍挂在原版队列上——原版执行卸载后供给层依旧报 READY。</p>
+     */
     @Test
-    public void snapshotStaysConsistentWithTheSelectionSize() {
+    public void releasedChunkIsReloadedAndDetachedFromTheUnloadQueueBeforeBeingReadyAgain() {
+        FakePlatform platform = new FakePlatform();
+        platform.generated.add(Long.valueOf(key(1, 1)));
+        ChunkSupply supply = supply(platform, new FakeClock());
+
+        supply.demand(1, 1);
+        supply.advance(defaults());
+        supply.release(1, 1);
+        Assert.assertEquals(1, platform.unloadCalls.size());
+        Assert.assertEquals("释放后待卸载标记必须挂着", 1, platform.pendingUnload.size());
+
+        ChunkSupply.Demand again = supply.demand(1, 1);
+        Assert.assertEquals("释放过的列不得直接报 READY", ChunkSupply.Conclusion.PENDING, again.conclusion());
+        supply.advance(defaults());
+
+        Assert.assertEquals(ChunkSupply.Conclusion.READY, again.conclusion());
+        Assert.assertEquals("再次需求必须真的走一次 load（它才会撤销待卸载标记）", 2, platform.loadCount());
+        Assert.assertTrue("待卸载标记必须被撤销，否则这一列随时会被原版卸掉", platform.pendingUnload.isEmpty());
+        Assert.assertEquals(1, platform.unloadCancellations.size());
+    }
+
+    /** 释放后原版真的执行了卸载：再次需求必须把它重新加载回来，而不是报 READY。 */
+    @Test
+    public void releasedChunkThatIsReallyUnloadedIsLoadedAgainOnNextDemand() {
+        FakePlatform platform = new FakePlatform();
+        ChunkSupply supply = supply(platform, new FakeClock());
+
+        supply.demand(2, 2);
+        supply.advance(defaults());
+        supply.release(2, 2);
+        platform.runVanillaUnload();
+        Assert.assertFalse(platform.loaded(2, 2));
+
+        ChunkSupply.Demand again = supply.demand(2, 2);
+        Assert.assertEquals(ChunkSupply.Conclusion.PENDING, again.conclusion());
+        supply.advance(defaults());
+        Assert.assertEquals(ChunkSupply.Conclusion.READY, again.conclusion());
+        Assert.assertTrue(platform.loaded(2, 2));
+    }
+
+    /** 世界原本就加载的列不占本作业配额——反复持有它不得让持有限额泄漏。 */
+    @Test
+    public void worldLoadedChunksNeverConsumeTheResidentBudget() {
+        FakePlatform platform = new FakePlatform();
+        platform.loaded.add(Long.valueOf(key(0, 0)));
+        ChunkSupply supply = supply(platform, new FakeClock());
+
+        for (int round = 0; round < 3; round++) {
+            supply.demand(0, 0);
+            supply.advance(limits(8, 1, TIMEOUT, 3, Long.MAX_VALUE));
+            supply.release(0, 0);
+            Assert.assertEquals("世界原本加载的区块不占本作业配额", 0, supply.heldChunks());
+        }
+    }
+
+    /** 已释放的列不得留在活动表里：巨构下那是 O(选区) 的每 tick 遍历。 */
+    @Test
+    public void activeDemandTableDoesNotGrowWithReleasedColumns() {
+        FakePlatform platform = new FakePlatform();
+        ChunkSupply supply = new ChunkSupply(platform, 0, 3, 0, 3, new FakeClock());
+
+        for (int round = 0; round < 3; round++) {
+            for (int x = 0; x <= 3; x++) {
+                for (int z = 0; z <= 3; z++) {
+                    supply.demand(x, z);
+                    supply.release(x, z);
+                }
+            }
+        }
+
+        Assert.assertEquals("三轮全部释放之后活动表必须为空", 0, supply.outstandingDemands());
+    }
+
+    // ---------- 超时与重试 ----------
+
+    /** 超时必须存在：否则一个卡住的加载会让作业永远停在「正在准备」。 */
+    @Test
+    public void demandThatWaitsTooLongFailsWithTimeoutAndLeavesTheLoadingBucket() {
+        FakePlatform platform = new FakePlatform();
+        FakeClock clock = new FakeClock();
+        ChunkSupply supply = supply(platform, clock);
+        supply.demand(0, 0);
+        supply.demand(1, 0);
+        Assert.assertEquals(2L, supply.snapshot().loading());
+
+        // 每 tick 只发起一个：第二个需求被留在队列里
+        supply.advance(limits(1, 256, TIMEOUT, 3, Long.MAX_VALUE));
+        clock.now += TIMEOUT;
+
+        supply.advance(limits(1, 256, TIMEOUT, 3, Long.MAX_VALUE));
+
+        ChunkSupply.Demand waiting = supply.demand(1, 0);
+        Assert.assertEquals(ChunkSupply.Conclusion.FAILED, waiting.conclusion());
+        Assert.assertEquals(ChunkSupply.Failure.TIMEOUT, waiting.failure());
+        Assert.assertSame(waiting, supply.firstFailure());
+        Assert.assertEquals("归因必须带位置", 1, waiting.chunkX());
+        Assert.assertEquals(0, waiting.chunkZ());
+
+        ChunkSupply.Snapshot snapshot = supply.snapshot();
+        Assert.assertEquals("超时的那一列不得继续占着「正在准备」", 0L, snapshot.loading());
+        Assert.assertEquals(1L, snapshot.failed());
+        Assert.assertEquals(1L, snapshot.ready());
+        Assert.assertEquals(62L, snapshot.waiting());
+    }
+
+    /** 偶发加载失败要自动重试；重试耗尽才失败，且归因是 READ_FAILED，读数也要跟着换桶。 */
+    @Test
+    public void transientLoadFailureIsRetriedAndExhaustionMovesTheBucketToFailed() {
+        FakePlatform platform = new FakePlatform();
+        platform.failNextLoads = 1;
+        ChunkSupply supply = supply(platform, new FakeClock());
+        ChunkSupply.Demand demand = supply.demand(2, 2);
+
+        supply.advance(limits(8, 256, TIMEOUT, 1, Long.MAX_VALUE));
+        Assert.assertEquals(ChunkSupply.Conclusion.PENDING, demand.conclusion());
+
+        supply.advance(limits(8, 256, TIMEOUT, 1, Long.MAX_VALUE));
+        Assert.assertEquals("一次失败之后必须重试并成功", ChunkSupply.Conclusion.READY, demand.conclusion());
+
+        FakePlatform stubborn = new FakePlatform();
+        stubborn.failNextLoads = 99;
+        ChunkSupply stubbornSupply = supply(stubborn, new FakeClock());
+        ChunkSupply.Demand failing = stubbornSupply.demand(2, 2);
+        Assert.assertEquals(1L, stubbornSupply.snapshot().loading());
+        for (int i = 0; i < 5; i++) {
+            stubbornSupply.advance(limits(8, 256, TIMEOUT, 2, Long.MAX_VALUE));
+        }
+        Assert.assertEquals(ChunkSupply.Conclusion.FAILED, failing.conclusion());
+        Assert.assertEquals(ChunkSupply.Failure.READ_FAILED, failing.failure());
+        Assert.assertEquals("失败之后不得继续占着「正在准备」", 0L, stubbornSupply.snapshot().loading());
+        Assert.assertEquals(1L, stubbornSupply.snapshot().failed());
+    }
+
+    // ---------- provider 不可用 ----------
+
+    /** provider 不可用时既不能把区块当成可读，也不能让需求永远空转。 */
+    @Test
+    public void unavailableProviderKeepsNewDemandsPendingAndFailsThemOnAdvance() {
+        FakePlatform platform = new FakePlatform();
+        platform.providerAvailable = false;
+        ChunkSupply supply = supply(platform, new FakeClock());
+
+        ChunkSupply.Demand demand = supply.demand(0, 0);
+        Assert.assertEquals(
+            "provider 不可用时不得把区块当成可读（该守卫是 null 安全前置条件）",
+            ChunkSupply.Conclusion.PENDING, demand.conclusion());
+
+        supply.advance(defaults());
+        Assert.assertEquals(ChunkSupply.Conclusion.FAILED, demand.conclusion());
+        Assert.assertEquals(ChunkSupply.Failure.PROVIDER_UNAVAILABLE, demand.failure());
+    }
+
+    // ---------- 读数 ----------
+
+    /** 每条读数都必须落在具体的桶上，而不是靠「四数之和 == 总数」这条恒等式。 */
+    @Test
+    public void snapshotReportsEachBucketExplicitly() {
         FakePlatform platform = new FakePlatform();
         platform.loaded.add(Long.valueOf(key(0, 0)));
         ChunkSupply supply = new ChunkSupply(platform, 0, 3, 0, 3, new FakeClock());
 
         ChunkSupply.Snapshot empty = supply.snapshot();
         Assert.assertEquals(16L, empty.total());
-        Assert.assertEquals(0, empty.ready());
-        Assert.assertEquals("尚未表达需求时全部算「未加载」", 16, empty.waiting());
+        Assert.assertEquals(0L, empty.ready());
+        Assert.assertEquals(0L, empty.loading());
+        Assert.assertEquals(0L, empty.failed());
+        Assert.assertEquals("尚未表达需求时全部算「未加载」", 16L, empty.waiting());
 
         supply.demand(0, 0);
         supply.demand(1, 0);
-        supply.advance(limits(8, 256, TIMEOUT, 3, Long.MAX_VALUE));
+        supply.advance(defaults());
 
         ChunkSupply.Snapshot progress = supply.snapshot();
         Assert.assertEquals(16L, progress.total());
-        Assert.assertEquals("本来就在内存 + 刚准备完", 2, progress.ready());
-        Assert.assertEquals(14, progress.waiting());
-        Assert.assertEquals(
-            progress.total(),
-            (long) progress.ready() + progress.loading() + progress.waiting() + progress.failed());
+        Assert.assertEquals("本来就在内存 + 刚准备完", 2L, progress.ready());
+        Assert.assertEquals(0L, progress.loading());
+        Assert.assertEquals(0L, progress.failed());
+        Assert.assertEquals(14L, progress.waiting());
+    }
+
+    /**
+     * 同一列反复 demand/release 不得让读数漂移。
+     *
+     * <p>第 77 路 F1 的探针实测：旧实现在第 5 轮就出现 {@code ready=5} 而选区只有 4 列。</p>
+     */
+    @Test
+    public void repeatedDemandAndReleaseDoesNotDriftTheSnapshot() {
+        FakePlatform platform = new FakePlatform();
+        platform.loaded.add(Long.valueOf(key(0, 0)));
+        ChunkSupply supply = new ChunkSupply(platform, 0, 1, 0, 1, new FakeClock());
+
+        ChunkSupply.Demand first = supply.demand(0, 0);
+        Assert.assertEquals(ChunkSupply.Conclusion.READY, first.conclusion());
+        supply.release(0, 0);
+        Assert.assertEquals("同一列只计一次", 1L, supply.snapshot().ready());
+
+        for (int round = 0; round < 4; round++) {
+            // demand() 是引用计数语义：读结论要持有返回的 Demand，反复调 demand() 会把它自己钉住
+            ChunkSupply.Demand demand = supply.demand(0, 0);
+            Assert.assertEquals(
+                "释放过的列必须重新确认可用性，不得直接报 READY",
+                ChunkSupply.Conclusion.PENDING, demand.conclusion());
+            supply.advance(defaults());
+            Assert.assertEquals(ChunkSupply.Conclusion.READY, demand.conclusion());
+            supply.release(0, 0);
+
+            ChunkSupply.Snapshot snapshot = supply.snapshot();
+            Assert.assertEquals(4L, snapshot.total());
+            Assert.assertEquals("同一列重复需求不得重复计数", 1L, snapshot.ready());
+            Assert.assertEquals(0L, snapshot.loading());
+            Assert.assertEquals(0L, snapshot.failed());
+            Assert.assertEquals(3L, snapshot.waiting());
+        }
+    }
+
+    /** 没读出结论就放弃的列必须回到「未轮到」，不能永远占着「正在准备」。 */
+    @Test
+    public void releasedWithoutConclusionReturnsTheColumnToWaiting() {
+        FakePlatform platform = new FakePlatform();
+        ChunkSupply supply = supply(platform, new FakeClock());
+        supply.demand(0, 0);
+        Assert.assertEquals(1L, supply.snapshot().loading());
+        Assert.assertEquals(63L, supply.snapshot().waiting());
+
+        supply.release(0, 0);
+
+        ChunkSupply.Snapshot snapshot = supply.snapshot();
+        Assert.assertEquals(0L, snapshot.loading());
+        Assert.assertEquals(0L, snapshot.ready());
+        Assert.assertEquals(64L, snapshot.waiting());
     }
 
     /** 选区尺寸按区块列数算，且不受推进进度影响（巨构要能在开始前就告诉玩家总数）。 */
@@ -324,9 +527,13 @@ public class ChunkSupplyTest {
         FakePlatform platform = new FakePlatform();
         ChunkSupply supply = new ChunkSupply(platform, -2, 2, 10, 13, new FakeClock());
         Assert.assertEquals(5L * 4L, supply.totalChunks());
+        Assert.assertEquals(5L * 4L, supply.snapshot().waiting());
     }
 
-    private static long key(int chunkX, int chunkZ) {
-        return ((long) chunkX << 32) ^ (chunkZ & 0xFFFFFFFFL);
+    /** 选区外的需求必须当场拒绝：否则「四类之和 == 总列数」这条口径会当场失去意义。 */
+    @Test(expected = IllegalArgumentException.class)
+    public void demandOutsideTheSelectionIsRejected() {
+        ChunkSupply supply = new ChunkSupply(new FakePlatform(), 0, 1, 0, 1, new FakeClock());
+        supply.demand(2, 0);
     }
 }

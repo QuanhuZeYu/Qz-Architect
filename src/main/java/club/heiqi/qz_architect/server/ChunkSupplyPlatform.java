@@ -26,7 +26,14 @@ import java.io.IOException;
  */
 public interface ChunkSupplyPlatform {
 
-    /** @return 区块提供者当前是否可用；不可用时供给层把未决需求判为 {@code PROVIDER_UNAVAILABLE} */
+    /**
+     * @return 区块提供者当前是否可用；不可用时供给层把未决需求判为 {@code PROVIDER_UNAVAILABLE}
+     *
+     * <p><b>契约防御分支</b>：经仓内唯一实现（{@code MinecraftChunkSupplyPlatform}）在已核源码里
+     * <b>不可达</b>——{@code World.chunkProvider} 只在构造期由 {@code createChunkProvider()} 赋值，
+     * 全树无置空点（第 77 路 F8）。保留它是因为端口契约必须完整：提供者没了的时候，供给层要能把未决需求
+     * 判成失败，而不是继续对着一个空洞问「这个区块在不在内存里」。</p>
+     */
     boolean providerAvailable();
 
     /**
@@ -47,7 +54,17 @@ public interface ChunkSupplyPlatform {
     /**
      * 让该区块变成可读（已生成则读盘，未生成则生成）。<b>同步阻塞</b>。
      *
-     * @throws IOException 读盘失败；供给层据此累计重试次数
+     * <p><b>已加载的区块也要照调</b>：1.7.10 的 {@code ChunkProviderServer.loadChunk} 第一件事就是把该
+     * 区块从 {@code chunksToUnload} 里摘掉，而这是撤销「待卸载」标记的唯一入口。供给层依赖它，所以
+     * 「已释放后又需要」的列不能走「反正还在内存」的捷径（第 77 路 F1）。</p>
+     *
+     * <p><b>经仓内唯一实现不会抛 {@link IOException}</b>：1.7.10 的
+     * {@code ChunkProviderServer.safeLoadChunk} 把读盘异常 catch 成 null，{@code originalLoadChunk}
+     * 随后转走 {@code provideChunk} 当场生成——读盘异常到不了这一层（第 77 路 F4，机制与后果登记在
+     * {@code MinecraftChunkSupplyPlatform}）。签名保留异常是为了让别的平台实现能如实报错，
+     * 供给层会据它累计重试次数。</p>
+     *
+     * @throws IOException 平台侧读盘失败（内置实现不抛，见上）
      */
     void load(int chunkX, int chunkZ) throws IOException;
 
