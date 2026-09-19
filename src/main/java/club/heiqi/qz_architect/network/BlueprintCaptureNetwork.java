@@ -35,12 +35,15 @@ import net.minecraft.entity.player.EntityPlayerMP;
  * <p><b>职责边界（第 66 路 R66-I3 订正）</b>：接收侧<b>编排</b>（缺片补齐、退避重试、取消语义、整体摘要
  * 校验与暂存删除）全部在 {@link ShardReceptionDriver} 与 {@link CaptureReception} 里；本类只做三件事——
  * 把 UILib 端点的一次往返翻译成 {@link ShardReceptionDriver.Channel} 的回执、把 driver 的等待翻译成
- * 定时器 + 主线程执行器、把 driver 的收口翻译成 {@link Completion}。片级单次超时与执行器拒绝兜底也在
- * 这一层：它们是承载层属性，不是编排决策。</p>
+ * 定时器 + 主线程执行器、把 driver 的收口翻译成 {@link Completion}。片级单次超时也在这一层：它是承载层
+ * 属性，不是编排决策。</p>
  *
- * <p><b>覆盖边界</b>：本类在全测试树<b>零用例覆盖</b>（需要活的 UILib 端点或可注入的接缝；第 64 路
- * R64-I2、第 65 路 R65-O6、第 66 路 R66-I3 连续三路登记）。编排语义已由 {@code ShardReceptionDriverTest}
- * 与 {@code CapturePlatformWiringTest} 的端到端用例钉住，翻译层本身只有静态审阅。</p>
+ * <p><b>覆盖边界（第 68 路 R68-I1 回写）</b>：判定核心已抽成 {@link #resolveShardFrame} 并由
+ * {@code BlueprintCaptureNetworkDispatchTest} 覆盖；<b>零用例覆盖的只剩端点翻译层</b>——{@link #request}
+ * 的元数据往返 / 回调分派与 {@code handleShardRequest} 的 {@code context.reply} / 失败回执，需要活的
+ * UILib 端点或 {@code NetStreamRequestContext} 轻量替身（第 64 路 R64-I2、第 65 路 R65-O6、第 66 路
+ * R66-I3 连续登记的就是这一层）。编排语义由 {@code ShardReceptionDriverTest} 与
+ * {@code CapturePlatformWiringTest} 的端到端用例钉住。</p>
  */
 public final class BlueprintCaptureNetwork {
 
@@ -208,7 +211,9 @@ public final class BlueprintCaptureNetwork {
      * <p>超时是必要的：没有它，一次「发出后无回执」的片请求只能等端点级 30 分钟超时，期间
      * {@code pendingCapture} 一直被占（第 66 路 R66-I2 实测：配置键 {@code shardTimeoutMillis} 当时只被
      * 用作退避封顶，是个不生效的旋钮）。回执用 single-shot 包装：正常回执与超时兜底谁先到谁生效，
-     * 后到的被丢弃——driver 的 Reply 契约要求「只回调一次」。</p>
+     * 后到的被丢弃——driver 的 Reply 契约要求「只回调一次」。端点调用同步抛出的未检查异常（端点未就绪
+     * 等）也走同一条 failure 通道：它若逃逸出本方法，重试 / 续收路径上只会被 CompletableFuture 吞掉或
+     * 退到主线程，该片只能等超时看门狗拉回（第 68 路 O2）。</p>
      */
     private static void requestShardFrame(
         long requestId, int shardIndex, final ShardReceptionDriver.Reply reply, long timeoutMillis) {
@@ -243,7 +248,7 @@ public final class BlueprintCaptureNetwork {
         try {
             shardCall = endpoint.call(NetRequest.binary(BlueprintCaptureProtocol.encodeShardRequest(
                 new BlueprintCaptureProtocol.ShardRequest(requestId, shardIndex))));
-        } catch (IOException failure) {
+        } catch (IOException | RuntimeException failure) {
             once.failure(failure);
             return;
         }
@@ -266,9 +271,16 @@ public final class BlueprintCaptureNetwork {
     /**
      * 退避/超时等待的适配：定时器线程等待，任务回到客户端主线程执行。
      *
-     * <p><b>拒绝兜底</b>：主线程执行器在客户端关停时可能拒绝任务；静默丢弃会让 driver 永久停在
-     * {@code finished=false}（无终态回调、{@code pendingCapture} 永久占用，第 66 路 R66-I3/O6）。
-     * 拒绝时改为就地执行：任务本身是纯逻辑（重试推进或超时兜底），不碰客户端世界状态。</p>
+     * <p><b>不该有「执行器拒绝」兜底</b>（第 68 路 F2 实测）：UILib 的主线程执行器是排队派发器
+     * （{@code execute} 只入队，由客户端 tick 排空），对 {@code NetSide.CLIENT} 只在专用服务端上静默丢弃
+     * 并告警一次，<b>不抛异常</b>；本类的接收侧只在客户端使用，因此不存在可捕获的拒绝。旧实现内层的
+     * {@code catch (RuntimeException) { task.run(); }} 在 {@code NetService.shutdown()} 前后都不可达，
+     * 是误导性防御，已删。</p>
+     *
+     * <p><b>外层 catch 的触发条件如实写明</b>：只有调度器本身已关停（本类无关停调用，属退出竞态）时
+     * {@code schedule} 才抛 {@code RejectedExecutionException}；此时就地执行发生在<b>调用线程</b>——真实
+     * 链路里就是客户端主线程（首次请求来自回执回调，重试来自主线程排空的任务），既不碰客户端世界状态，
+     * 也不引入跨线程状态竞争。保留它的唯一理由是终止性：无论调度器发生什么，driver 都必须收到退避任务。</p>
      */
     private static void scheduleOnClientThread(long delayMillis, final Runnable task) {
         try {
@@ -276,15 +288,10 @@ public final class BlueprintCaptureNetwork {
 
                 @Override
                 public void run() {
-                    try {
-                        NetService.mainThreadExecutor(NetSide.CLIENT).execute(task);
-                    } catch (RuntimeException rejected) {
-                        task.run();
-                    }
+                    NetService.mainThreadExecutor(NetSide.CLIENT).execute(task);
                 }
             }, delayMillis, TimeUnit.MILLISECONDS);
         } catch (RuntimeException rejected) {
-            // 调度器本身已关停（客户端退出）：同样就地执行，保证 driver 仍能收口
             task.run();
         }
     }

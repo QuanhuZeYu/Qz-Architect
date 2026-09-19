@@ -273,7 +273,8 @@ public class ShardReceptionDriverTest {
     }
 
     /**
-     * <b>取消后已排定的重试不得再执行</b>（第 66 路 R66-O2：三处 {@code finished} 入口检查当时全无承重）。
+     * <b>取消后已排定的重试不得再执行</b>（第 66 路 R66-O2：三处 {@code finished} 入口检查当时全无承重；
+     * 第三处 {@code failed()} 由 {@code cancelIgnoresALateFailureAfterTheRetriesAreExhausted} 钉住，第 68 路 F3）。
      *
      * <p>这是取消语义里最危险的一路：退避任务已经排定，取消发生在等待窗口内。</p>
      */
@@ -299,6 +300,39 @@ public class ShardReceptionDriverTest {
         assertNull(recorder.bytes);
         assertNull(recorder.failure);
         assertEquals("取消后不再收片", 0, reception.receivedCount());
+    }
+
+    /**
+     * <b>取消后「在途回执失败」且重试已用尽，也不得收口</b>（第 68 路 F3：该守卫此前无承重）。
+     *
+     * <p>这是取消语义的第三处 {@code finished} 入口：{@code failed()} 里若没有取消守卫，
+     * 「取消发生在第 3 次请求在途时」会让迟到的失败照常回调 {@code outcome.failed}——违反 {@code Outcome}
+     * 契约里的「取消即停」（第 68 路探针实测：现行 {@code outcomes=[]}，去掉守卫则收到
+     * {@code failed(boom-3-late)}）。</p>
+     */
+    @Test
+    public void cancelIgnoresALateFailureAfterTheRetriesAreExhausted() throws Exception {
+        Path game = Files.createTempDirectory("qz-driver-cancel-late-failure");
+        CaptureReception reception = CaptureReception.open(game.toFile(), 29L, 1, HEADER);
+        HangingChannel channel = new HangingChannel();
+        ManualDelay delay = new ManualDelay();
+        Recorder recorder = new Recorder();
+
+        ShardReceptionDriver driver = ShardReceptionDriver.start(
+            reception, new byte[] {0x7F}, digestOf(new byte[] {0x7F, 0x01}), policy(), channel, delay, recorder);
+        channel.pending.failure(new IOException("boom-1"));
+        delay.flush();
+        channel.pending.failure(new IOException("boom-2"));
+        delay.flush();
+        assertEquals("重试用尽前的最后一次请求已发出", 3, channel.requested.size());
+
+        driver.cancel();
+        channel.pending.failure(new IOException("boom-3-late"));
+
+        assertNull("取消后迟到的失败不得收口", recorder.failure);
+        assertTrue(driver.isFinished());
+        assertEquals("取消后不得再发请求", 3, channel.requested.size());
+        assertNull(recorder.bytes);
     }
 
     /** 可手动 flush 的延迟：把任务排队，由用例决定何时执行（驱动「取消后已排定的重试」这条路径）。 */

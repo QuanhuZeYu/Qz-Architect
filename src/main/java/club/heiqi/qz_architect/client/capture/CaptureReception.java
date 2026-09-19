@@ -91,7 +91,7 @@ public final class CaptureReception {
         byte[] fingerprint = sha256(headerBytes);
         Path directory = pendingRoot(gameDirectory).resolve(SESSION_PREFIX + requestId);
         // 续收判据是「指纹值相符」，不是「指纹文件存在」（第 68 路 F1 实测 ADOPTED_STALE_SHARD）：
-        // deleteRecursively 尽力而为，删除失败时旧目录会连指纹带片一起留下，旧实现据此 restore，
+        // deleteSessionBestEffort 尽力而为，删除失败时旧目录会连指纹带片一起留下，旧实现据此 restore，
         // 把上一次捕获的片当成本次会话的片。指纹不符 ⇒ 目录必须真的清空，清不掉即明确失败
         // （调用方按捕获失败提示玩家），绝不带着别人的片继续收。
         boolean resumable = Files.isDirectory(directory) && fingerprintMatches(directory, fingerprint);
@@ -264,9 +264,15 @@ public final class CaptureReception {
         return assembled.toByteArray();
     }
 
-    /** 丢弃整个会话的暂存（取消 / 整体校验失败 / 交付完成）。尽力而为，失败不抛异常。 */
+    /**
+     * 丢弃整个会话的暂存（取消 / 整体校验失败 / 交付完成）。
+     *
+     * <p>清空会话目录的直接子项并删掉目录本身——<b>浅删除，不递归</b>（会话目录是平铺的；见
+     * {@link #deleteSessionBestEffort}）。尽力而为，失败不抛异常：残骸留给下次 {@link #open} 按指纹重新
+     * 判定，判为外来会话时走 {@link #clearSessionOrThrow} 的响亮失败路径。</p>
+     */
     public void discard() {
-        deleteRecursively(directory);
+        deleteSessionBestEffort(directory);
     }
 
     /**
@@ -276,7 +282,7 @@ public final class CaptureReception {
      * 孤儿。保留窗口 {@link #PENDING_RETENTION_MILLIS} 内的会话不动，让同一 requestId 还能续收。</p>
      *
      * <p><b>只认会话名</b>（{@code capture-<十进制>}）：暂存根目录下可能同时存在用户或其它工具放的东西，
-     * 宽判据（只判前缀）会把 {@code capture-pending/user-backup} 这类外来目录连同内容递归删掉
+     * 宽判据（只判前缀）会把 {@code capture-pending/user-backup} 这类外来目录当成过期会话清理
      * （第 67 路 R67-I1 实测：去掉前缀过滤后全仓 0 红，而真实后果是删用户数据）。</p>
      *
      * @param gameDirectory   客户端游戏目录
@@ -311,7 +317,7 @@ public final class CaptureReception {
                 if (Files.getLastModifiedTime(session).toMillis() >= threshold) {
                     continue;
                 }
-                deleteRecursively(session);
+                deleteSessionBestEffort(session);
                 if (!Files.exists(session)) {
                     removed++;
                 }
@@ -402,7 +408,15 @@ public final class CaptureReception {
         return SHARD_PREFIX + shardIndex + SHARD_SUFFIX;
     }
 
-    private static void deleteRecursively(Path directory) {
+    /**
+     * 尽力而为地删除会话目录的直接子项与目录本身（<b>浅删除，不递归</b>）。
+     *
+     * <p>名字里的「会话」是范围，不是保证：删除失败一律吞掉——本方法只服务「丢弃 / 过期清理」这两条
+     * 非关键路径（第 68 路 O4：旧名 {@code deleteRecursively} 与实际行为不符）。残留的会话目录下次
+     * {@link #open} 会按指纹重新判定，判为外来会话时走 {@link #clearSessionOrThrow} 的响亮失败路径
+     * （第 68 路 F1：旧注释「残留件不影响正确性」是错的，那正是串片路径）。</p>
+     */
+    private static void deleteSessionBestEffort(Path directory) {
         if (!Files.isDirectory(directory)) {
             return;
         }
@@ -418,9 +432,7 @@ public final class CaptureReception {
             try {
                 Files.deleteIfExists(child);
             } catch (IOException | RuntimeException ignored) {
-                // 尽力而为：本方法只服务「丢弃 / 过期清理」。残留的会话目录下次 open 会按指纹重新
-                // 判定，判为外来会话时走 clearSessionOrThrow——那里不允许失败（第 68 路 F1：
-                // 旧注释「残留件不影响正确性」是错的，那正是串片路径）。
+                // 尽力而为：任一子项删不掉都不阻断其余子项的清理，残留由调用方与下次 open 收口。
             }
         }
         try {
@@ -433,7 +445,7 @@ public final class CaptureReception {
     /**
      * 接管一个属于别的会话的目录：内容必须真的删掉，删不掉即失败。
      *
-     * <p>与 {@link #deleteRecursively} 的「尽力而为」相反——残留片一旦留下，本次会话的空位图会把
+     * <p>与 {@link #deleteSessionBestEffort} 的「尽力而为」相反——残留片一旦留下，本次会话的空位图会把
      * 它们当成自己的片（{@link #restore} 按目录内容重建进度、{@link #accept} 的同名判据），
      * 因此这里任何删除失败都必须抛给调用方，由它按捕获失败收口（第 68 路 F1）。</p>
      */

@@ -131,13 +131,6 @@ public class CaptureReceptionTest {
     }
 
     /**
-     * 非规范名不得被当成「已收到的片」（第 65 路 R65-I2 的实际缺陷）。
-     *
-     * <p>{@code Integer.parseInt} 接受前导零与正号，于是 {@code shard-00.bin} 会被判成片 0、会话被判
-     * 「已到齐」，而 {@code assemble} 读的是规范名 {@code shard-0.bin} —— 结果是
-     * {@code isComplete()==true} 却 {@code NoSuchFileException}。修复后只认规范名，且非规范名文件被清掉。</p>
-     */
-    /**
      * 同 requestId 但不同 header（不同捕获）必须丢弃旧会话，不得串片（第 66 路 R66-I1）。
      *
      * <p>客户端重启后 {@code nextRequestId} 从头开始，若不校验会话身份，上一次会话遗留的片会被静默采纳，
@@ -168,6 +161,37 @@ public class CaptureReceptionTest {
         assertArrayEquals(new int[] {1}, resumed.missingShards());
     }
 
+    /**
+     * <b>指纹文件缺失按「不符」处理</b>（第 68 路 O1：该分支此前无用例，变异存活）。
+     *
+     * <p>旧版本残留 / 被手工清理过的会话目录里可能只剩片文件。若把「指纹文件不存在」当成相符，
+     * {@code restore} 就会把上一次捕获的片当成本次的片——正是第 68 路 F1 的串片路径。本条删掉指纹文件后
+     * 重开：进度必须归零、旧片必须被清掉、指纹必须重写。</p>
+     */
+    @Test
+    public void aSessionWithoutAFingerprintFileIsNotResumed() throws Exception {
+        Path game = Files.createTempDirectory("qz-reception-missing-fingerprint");
+        CaptureReception first = CaptureReception.open(game.toFile(), 53L, 2, HEADER);
+        first.accept(0, frameOf(0, 2, new byte[] {1, 2, 3}));
+        Path storedShard = first.directory().resolve("shard-0.bin");
+        Path fingerprint = first.directory().resolve("session.meta");
+        Files.delete(fingerprint);
+
+        CaptureReception reopened = CaptureReception.open(game.toFile(), 53L, 2, HEADER);
+
+        assertEquals("指纹文件缺失必须按不符处理，不得采纳旧片", 0, reopened.receivedCount());
+        assertFalse(reopened.isComplete());
+        assertFalse("旧片必须被清掉", Files.exists(storedShard));
+        assertTrue("指纹必须重写", Files.exists(fingerprint));
+    }
+
+    /**
+     * 非规范名不得被当成「已收到的片」（第 65 路 R65-I2 的实际缺陷）。
+     *
+     * <p>{@code Integer.parseInt} 接受前导零与正号，于是 {@code shard-00.bin} 会被判成片 0、会话被判
+     * 「已到齐」，而 {@code assemble} 读的是规范名 {@code shard-0.bin} —— 结果是
+     * {@code isComplete()==true} 却 {@code NoSuchFileException}。修复后只认规范名，且非规范名文件被清掉。</p>
+     */
     @Test
     public void aNonCanonicalShardFileNameIsNotTreatedAsReceived() throws Exception {
         Path game = Files.createTempDirectory("qz-reception-noncanonical");
@@ -338,9 +362,10 @@ public class CaptureReceptionTest {
     /**
      * 负保留窗口按 0 处理：早于 {@code now} 的会话全部清理（第 67 路 R67-I2 姊妹条）。
      *
-     * <p><b>口径如实声明</b>：{@code Math.max(0L, retentionMillis)} 这道夹取本身<b>不可被用例区分</b>——
-     * 去掉它后 threshold 变成 {@code now + 5}，对 mtime 落在 now 之前的会话结果相同（本批实测：M41 变异
-     * 存活，属等价变异）。本条钉的是可观察行为（负窗口 = 清理一切过期会话），不是那道夹取。</p>
+     * <p><b>口径如实声明</b>：{@code Math.max(0L, retentionMillis)} 这道夹取本身<b>本批用例不可区分</b>——
+     * 去掉它后 threshold 变成 {@code now + |r|}，对 mtime 落在 now 之前的会话结果相同（第 67 路处置批实测：
+     * M41 变异存活）。<b>它不是等价变异</b>：mtime 落在 {@code [now, now + |r|)} 的会话会被误删（第 68 路 O5
+     * 给出探针反例）。本条钉的是可观察行为（负窗口 = 清理一切过期会话），不是那道夹取。</p>
      */
     @Test
     public void pruneTreatsANegativeRetentionAsZero() throws Exception {
