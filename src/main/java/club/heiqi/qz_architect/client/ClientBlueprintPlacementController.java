@@ -1477,23 +1477,25 @@ public final class ClientBlueprintPlacementController {
      */
     private void notifyFeedback(boolean error, String translationKey, Object... arguments) {
         GuiScreen current = minecraft.currentScreen;
-        if (!QzArchitectClientConfig.showToasts()) {
-            ClientFeedback.chat(minecraft.thePlayer, error, translationKey, arguments);
-            return;
-        }
-        String message = I18n.format(translationKey, arguments);
-        if (current instanceof BlueprintPlacementScreen) {
-            // toast 路径不经过聊天栏；留痕不能因此丢——玩家看到过的每条反馈都要能在日志里找到。
+        FeedbackChannel.Kind channel = FeedbackChannel.resolve(
+            QzArchitectClientConfig.showToasts(),
+            current instanceof BlueprintPlacementScreen,
+            current instanceof BlueprintBrowserScreen);
+        if (!FeedbackChannel.reachesChat(channel)) {
+            // toast 不经过聊天栏：留痕必须显式，否则玩家看到过的失败在日志里不存在（批次 152 的盲区）。
             ClientFeedback.logOnly(error, translationKey, arguments);
-            ((BlueprintPlacementScreen) current).toast(error, message);
-            return;
         }
-        if (current instanceof BlueprintBrowserScreen) {
-            ClientFeedback.logOnly(error, translationKey, arguments);
-            ((BlueprintBrowserScreen) current).toast(error, message);
-            return;
+        switch (channel) {
+            case TOAST_PLACEMENT:
+                ((BlueprintPlacementScreen) current).toast(error, I18n.format(translationKey, arguments));
+                return;
+            case TOAST_BROWSER:
+                ((BlueprintBrowserScreen) current).toast(error, I18n.format(translationKey, arguments));
+                return;
+            default:
+                ClientFeedback.chat(minecraft.thePlayer, error, translationKey, arguments);
+                return;
         }
-        ClientFeedback.chat(minecraft.thePlayer, error, translationKey, arguments);
     }
 
     private void notifyPlayer(String translationKey, Object... arguments) {

@@ -17,6 +17,11 @@ import club.heiqi.qz_architect.QzArchitect;
  * <p>级别约定：拒绝 / 失败（玩家以为成功但其实没做）用 {@code failure=true} 落 WARN；状态推进落 INFO。
  * 日志行格式 {@code [feedback] <语言键> :: <本地化后文本>}，既可按语言键过滤，也能直接读懂。</p>
  *
+ * <p><b>覆盖范围</b>：聊天栏，以及界面 toast（toast 不经过聊天栏，由调用方经 {@link #logOnly} 显式留痕）。
+ * <b>不覆盖</b>（登记边界，各有归属）：HUD 常驻状态行（{@code CaptureStatusHud} 的持续读数——逐条留痕会把日志
+ * 刷成流水账）、界面内联的错误文案、{@code /qz_architect} 指令回执（服务端 side）。第 73 路 R73-I2 据此把
+ * 「唯一出口」的口径收窄到「聊天栏 + toast 两类玩家反馈」，避免自述与覆盖面不符。</p>
+ *
  * <p>调用约束：只在客户端主线程调用（聊天组件与 {@code I18n} 都非线程安全）。本地化不可用时降级为
  * 「语言键 + 参数」，绝不让日志本身抛异常而掩盖现场。</p>
  */

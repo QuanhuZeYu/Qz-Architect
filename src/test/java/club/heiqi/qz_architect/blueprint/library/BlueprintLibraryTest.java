@@ -226,6 +226,31 @@ public class BlueprintLibraryTest {
     }
 
     /**
+     * <b>meta 里的大写摘要必须被归一化并可读</b>（第 73 路 R73-O1）。
+     *
+     * <p>{@code fromStored} 把磁盘文本规范成小写（{@code digest()} 的契约是小写）。大写文本若被当成
+     * 「另一种摘要」拒掉，手改或跨工具写出的库会整目录从索引里消失——这是「非法摘要跳过」判据的另一侧，
+     * 此前只有一侧有用例。</p>
+     */
+    @Test
+    public void anUppercaseDigestInTheStoredMetaIsNormalisedAndReadable() throws Exception {
+        Path root = Files.createTempDirectory("qz-library-digest-case");
+        Path staging = Files.createTempDirectory("qz-library-digest-case-staging");
+        BlueprintLibrary library = BlueprintLibrary.open(root);
+        storeEntry(library, staging, "uppercase", "owner-a", Visibility.PUBLIC);
+        BlueprintEntry stored = library.find("uppercase");
+
+        rewriteDigest(
+            root.resolve("uppercase").resolve("meta"), stored.digest().toUpperCase(java.util.Locale.ROOT));
+
+        BlueprintLibrary reopened = BlueprintLibrary.open(root);
+        assertEquals("大写摘要必须仍被接受", 1, reopened.size());
+        BlueprintEntry found = reopened.find("uppercase");
+        assertNotNull(found);
+        assertEquals("摘要必须规范成小写（digest() 的契约）", stored.digest(), found.digest());
+    }
+
+    /**
      * <b>目录名不等于 meta 里的 id 的条目不得进索引</b>（第 69 路 R69-I1）。
      *
      * <p>入库是「先写 {@code .staging-*} 再整目录改名」：崩溃残留的 staging 目录里 meta 与片都齐全，
