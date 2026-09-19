@@ -27,6 +27,7 @@ import club.heiqi.qz_architect.blueprint.model.BlueprintState;
 import club.heiqi.qz_architect.blueprint.model.ContentId;
 import club.heiqi.qz_architect.blueprint.model.CubicCell;
 import club.heiqi.qz_architect.blueprint.model.PaletteIdVolume;
+import club.heiqi.qz_architect.blueprint.placement.LayerSpan;
 import club.heiqi.qz_architect.blueprint.placement.PlacementMode;
 import club.heiqi.qz_architect.blueprint.projection.MaterialKey;
 import club.heiqi.qz_architect.blueprint.projection.Projection;
@@ -918,6 +919,195 @@ public class PlacementPlatformWiringTest {
         assertEquals("被中止的在途作业不得把状态带回来：移动成功后是待填充", ProjectionState.MARKED,
             after.getState());
         assertEquals("移动成功后锚点必须更新", 64, after.getOriginX());
+    }
+
+    /**
+     * <b>被拒绝的移除不得动在途作业</b>：接管必须发生在全部校验之后（与移动同形的另一半）。
+     *
+     * <p>第 59 路审查实测：把 {@code remove} 的接管还原成"归属判定后立刻接管"的真实旧形态后，
+     * 全仓 472 例仍然全绿——只有它的私有探针变红。这条把它钉进仓内。</p>
+     */
+    @Test
+    public void rejectedRemovalDoesNotAbortAnInFlightJob() throws Exception {
+        File dir = temporaryDirectory();
+        ShellWorld world = world(0, dir);
+        ShellPlayer owner = player(server("tester"), world, "tester", 0);
+        ServerBlueprintLimitRegistry.getInstance().acceptRequest(owner, 1 << 20);
+        useWorldDirectory(dir);
+
+        ReceiptRecorder created = new ReceiptRecorder();
+        manager().create(owner, createRequest(0, false), created);
+        long id = created.receipt.getProjectionId();
+
+        ReceiptRecorder removed = new ReceiptRecorder();
+        manager().operate(owner, OperationRequest.of(id, Operation.REMOVE), removed);
+        assertEquals("前置：移除必须被受理", Status.SUCCESS, removed.status());
+        assertFalse("前置：必须有在途作业", jobsOf(manager()).isEmpty());
+
+        // 同一名归属者（UUID 同名同值）、但维度不同：维度校验落在接管之前
+        ShellPlayer elsewhere = player(server("tester"), world, "tester", 1);
+        ServerBlueprintLimitRegistry.getInstance().acceptRequest(elsewhere, 1 << 20);
+        ReceiptRecorder rejected = new ReceiptRecorder();
+        manager().operate(elsewhere, OperationRequest.of(id, Operation.REMOVE), rejected);
+
+        assertEquals("维度不符必须如实拒绝", Status.WORLD_CHANGED, rejected.status());
+        assertEquals("被拒绝的移除不得改变投影状态", ProjectionState.REMOVING,
+            projectionsOf(manager()).get(Long.valueOf(id)).getState());
+        assertFalse("被拒绝的移除不得拔掉在途作业", jobsOf(manager()).isEmpty());
+    }
+
+    /**
+     * <b>停机把在途态（不只是建造）归一</b>：状态与磁盘都必须跟着事实走。
+     *
+     * <p>第 59 路审查实测：把 {@code rollbackOnServerStop} 改回只认 {@code BUILDING} 后全仓全绿
+     * （只有探针变红）。这条钉住"内存与磁盘都归一、进度同时清零"。</p>
+     */
+    @Test
+    public void serverStopNormalizesARemovalInFlight() throws Exception {
+        File dir = temporaryDirectory();
+        ShellWorld world = world(0, dir);
+        ShellPlayer player = player(server("tester"), world, "tester", 0);
+        ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
+        useWorldDirectory(dir);
+
+        ReceiptRecorder created = new ReceiptRecorder();
+        manager().create(player, createRequest(0, false), created);
+        long id = created.receipt.getProjectionId();
+
+        ReceiptRecorder removed = new ReceiptRecorder();
+        manager().operate(player, OperationRequest.of(id, Operation.REMOVE), removed);
+        assertEquals("前置：移除必须被受理", Status.SUCCESS, removed.status());
+        Projection before = projectionsOf(manager()).get(Long.valueOf(id));
+        assertEquals("前置：投影进入移除中", ProjectionState.REMOVING, before.getState());
+        // 给一个非零进度读数：归一必须连它一起清掉（否则这条断言恒真、没有区分力）
+        before.setProgress(128L, 4096L);
+
+        manager().onServerStopping();
+
+        Projection after = projectionsOf(manager()).get(Long.valueOf(id));
+        assertNotNull("停机不销毁投影（不变量 P1）", after);
+        assertEquals("停机回滚后状态必须归一为待填充（不能只认构建中）", ProjectionState.MARKED,
+            after.getState());
+        assertEquals("归一必须同时清掉进度读数", 0L, after.getDone());
+
+        Projection onDisk = null;
+        for (Projection projection : ProjectionStore.loadAll(dir)) {
+            if (projection.getId() == id) {
+                onDisk = projection;
+            }
+        }
+        assertNotNull("磁盘上必须仍有一份投影", onDisk);
+        assertEquals("磁盘上不得留下在途态", ProjectionState.MARKED, onDisk.getState());
+    }
+
+    /**
+     * <b>移动只改位置</b>：目标姿态与层规格取投影自己的值，请求里带什么都不作数。
+     *
+     * <p>第 59 路审查实测：把 {@code move} 改回消费请求值后全仓全绿（只有探针变红）。这条用
+     * "投影带非恒等姿态 + 非空层规格、请求带另一组值"钉住服务端权威。</p>
+     */
+    @Test
+    public void moveKeepsTheProjectionsOwnTransformAndLayer() throws Exception {
+        File dir = temporaryDirectory();
+        ShellWorld world = world(0, dir);
+        ShellPlayer player = player(server("tester"), world, "tester", 0);
+        ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
+        useWorldDirectory(dir);
+
+        ReceiptRecorder created = new ReceiptRecorder();
+        manager().create(player, createRequest(0, false), created);
+        long id = created.receipt.getProjectionId();
+
+        // 投影自己的姿态与层规格（客户端"回传视图值"时读到的就是这两个）
+        Projection projection = projectionsOf(manager()).get(Long.valueOf(id));
+        OrthogonalTransform ownTransform = OrthogonalTransform.quarterTurnX();
+        LayerSpan ownLayer = new LayerSpan(1, 2, 5);
+        projection.moveTo(0, 64, 0, ownTransform, ownLayer);
+
+        ReceiptRecorder moved = new ReceiptRecorder();
+        manager().operate(player, OperationRequest.move(
+            id, 64, 64, 64, OrthogonalTransform.identity(), null), moved);
+        assertEquals("移动必须被受理", Status.SUCCESS, moved.status());
+
+        for (int tick = 0; tick < 64; tick++) {
+            manager().onServerTick(tick());
+        }
+
+        Projection after = projectionsOf(manager()).get(Long.valueOf(id));
+        assertNotNull(after);
+        assertEquals("移动不得顺带换姿态：必须保持投影自己的值", ownTransform, after.getTransform());
+        assertEquals("移动不得顺带换层：必须保持投影自己的值", ownLayer, after.getLayer());
+        assertEquals("锚点必须更新到请求的新位置", 64, after.getOriginX());
+    }
+
+    /**
+     * <b>已完成的投影移动后仍是已完成</b>：移动不改变"建到哪一档"。
+     *
+     * <p>第 59 路审查实测：把 {@code onMoveSettled} 成功分支改成"一律 MARKED"后全仓仍全绿
+     * （该分支的用例前置恒为待填充）。这条把 COMPLETE 档钉住。</p>
+     */
+    @Test
+    public void moveOfACompletedProjectionKeepsItCompleted() throws Exception {
+        File dir = temporaryDirectory();
+        ShellWorld world = world(0, dir);
+        ShellPlayer player = player(server("tester"), world, "tester", 0);
+        ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
+        useWorldDirectory(dir);
+
+        ReceiptRecorder created = new ReceiptRecorder();
+        manager().create(player, createRequest(0, false), created);
+        long id = created.receipt.getProjectionId();
+        Projection projection = projectionsOf(manager()).get(Long.valueOf(id));
+        projection.setState(ProjectionState.COMPLETE);
+        projection.setProgress(4096L, 4096L);
+
+        ReceiptRecorder moved = new ReceiptRecorder();
+        manager().operate(player, OperationRequest.move(
+            id, 64, 64, 64, OrthogonalTransform.identity(), null), moved);
+        assertEquals("移动必须被受理", Status.SUCCESS, moved.status());
+
+        for (int tick = 0; tick < 64; tick++) {
+            manager().onServerTick(tick());
+        }
+
+        Projection after = projectionsOf(manager()).get(Long.valueOf(id));
+        assertNotNull(after);
+        assertEquals("已完成的投影移动后必须仍是已完成", ProjectionState.COMPLETE, after.getState());
+        assertEquals("锚点必须更新到请求的新位置", 64, after.getOriginX());
+    }
+
+    /**
+     * <b>取消在途投影不得被接管归一的落盘写回</b>：取消之后磁盘上必须没有档案。
+     *
+     * <p>第 59 路审查实测：接管归一里的 {@code persist} 会把刚被删掉的档案重建为 {@code MARKED}
+     * ——重启后投影复活，不变量 P4「取消 ＝ 投影消失」被撤销（上一提交不存在这条回归）。
+     * 这条用它给出的同一形态钉住：受理移除（有在途作业）→ 取消 → 目录必须为空。</p>
+     */
+    @Test
+    public void cancelOfAnInFlightProjectionLeavesNoArchive() throws Exception {
+        File dir = temporaryDirectory();
+        ShellWorld world = world(0, dir);
+        ShellPlayer player = player(server("tester"), world, "tester", 0);
+        ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
+        useWorldDirectory(dir);
+
+        ReceiptRecorder created = new ReceiptRecorder();
+        manager().create(player, createRequest(0, false), created);
+        long id = created.receipt.getProjectionId();
+
+        ReceiptRecorder removed = new ReceiptRecorder();
+        manager().operate(player, OperationRequest.of(id, Operation.REMOVE), removed);
+        assertEquals("前置：移除必须被受理", Status.SUCCESS, removed.status());
+        assertFalse("前置：必须有在途作业", jobsOf(manager()).isEmpty());
+
+        ReceiptRecorder cancelled = new ReceiptRecorder();
+        manager().operate(player, OperationRequest.of(id, Operation.CANCEL), cancelled);
+
+        assertEquals("取消必须成功", Status.SUCCESS, cancelled.status());
+        assertTrue("投影必须从表里消失", projectionsOf(manager()).isEmpty());
+        assertTrue("取消后不得留下在途作业", jobsOf(manager()).isEmpty());
+        assertTrue("磁盘上不得留下档案（否则重启后复活）",
+            ProjectionStore.loadAll(dir).isEmpty());
     }
 
     /** 终态回执端口的记录器。 */

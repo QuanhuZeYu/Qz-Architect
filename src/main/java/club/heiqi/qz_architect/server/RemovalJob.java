@@ -261,10 +261,21 @@ final class RemovalJob implements ProjectionJob {
      * <p><b>为什么不在这里掉落</b>：清扫阶段还可能失败并进回滚链，而账本会把容器连内容一起还原
      * （记的是整份 TE NBT）；若此刻已经掉过物品，就成了"物品发了、世界还原"的凭空造物。因此只暂存，
      * 到交付阶段（过点不回滚）才发。</p>
+     *
+     * <p><b>覆盖边界</b>：只认 {@link IInventory}（原版箱子 / 熔炉 / 双箱等）。第三方模组自建的 TE
+     * 若不走这个接口，其中的物品在"先摘 TE 再置空"下仍会静默消失——本方法不擅自猜测它们的取物方式
+     * （那需要一层平台适配器），但会记一条 WARN 让运维可见（独立审查第 59 路 O5 登记的作用域边界）。</p>
      */
     private void collectContainerContents(int x, int y, int z) {
         TileEntity tileEntity = world.getTileEntity(x, y, z);
+        if (tileEntity == null) {
+            return;
+        }
         if (!(tileEntity instanceof IInventory)) {
+            // 有 TE 但取不出内容物：行为不变（仍会静默销毁），至少要让它可见（第 59 路 O5）
+            QzArchitect.LOG.warn("{} at {},{},{} is not an IInventory; its contents will not be refunded",
+                new Object[] { tileEntity.getClass().getName(),
+                    Integer.valueOf(x), Integer.valueOf(y), Integer.valueOf(z) });
             return;
         }
         IInventory inventory = (IInventory) tileEntity;

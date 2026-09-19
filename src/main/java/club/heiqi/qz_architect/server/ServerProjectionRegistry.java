@@ -586,15 +586,18 @@ public final class ServerProjectionRegistry {
             receiptQuietly(sink, operationReceipt(Operation.CANCEL, Status.OWNER_ONLY, projection.getId()));
             return;
         }
-        // **先删档，再拔执行器**：反过来的话，删档失败时执行器已经拔掉、投影却还在表里且仍是 BUILDING
-        // ——又一种僵尸（既没人推进、也过不了填充的状态闸门），玩家得多点一次取消才能脱身。
-        // 先删档则失败路径前后一致：投影、执行器、磁盘三者都原样保留。
+        // **先接管，再删档**：接管现在会把状态归一为 MARKED 并**落盘**（见 abortInFlight），沿用
+        // "先删档"的顺序会让那次落盘把刚删掉的档案写回去——重启后投影复活，不变量 P4「取消 ＝
+        // 投影消失」被撤销（独立审查第 59 路探针实测：本仓 files=1 state=MARKED，上一提交 files=0）。
+        // 归一同时消除了"先删档"原本要避免的僵尸：接手后状态是 MARKED、执行器已拔、世界已按作业
+        // 自己的中止语义处理（建造保留已写、移除 / 移动整份还原），删档失败时"表里 / 盘上 / 内存"
+        // 三者一致，玩家可以重试取消或直接重填。
+        abortInFlight(projection);
         if (!ProjectionStore.delete(worldDirectory, projection.getId())) {
             receiptQuietly(sink, operationReceipt(
                 Operation.CANCEL, Status.SERVER_STORAGE_UNAVAILABLE, projection.getId()));
             return;
         }
-        abortInFlight(projection);
         // **容器里的材料不退还**（蓝图 §1.2 定案：取消投影对材料"不动"）。取消是"我不要了"，
         // 返还材料属于「移除投影」的语义（批 B）。这里如实销毁，并在回执文案里写明，不让玩家
         // 以为材料还在。已知取舍：权限默认开放意味着任何玩家都能用自己的材料填充他人的投影，
