@@ -5,6 +5,7 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
+import static org.junit.Assume.assumeTrue;
 
 import java.io.IOException;
 import java.nio.file.Files;
@@ -223,6 +224,64 @@ public class CaptureReceptionTest {
         CaptureReception reopened = CaptureReception.open(game.toFile(), 44L, 1, HEADER);
         assertEquals(0, reopened.receivedCount());
         assertFalse("越界片不得长期残留", Files.exists(outOfRange));
+    }
+
+    /**
+     * <b>同名不同内容的片不得当成重复片</b>（第 68 路 F1 的同源路径）。
+     *
+     * <p>旧实现只判「文件存在」就忽略新帧：上一次捕获的残留（清理失败）或损坏件会被一直保留，
+     * {@code assemble} 于是拼出旧载荷——整体摘要能把它拦成「失败」，但那是失败，不是正确。
+     * 本条不依赖平台的删除语义，直接构造同名不同内容的暂存件。</p>
+     */
+    @Test
+    public void aStaleShardFileWithDifferentContentIsReplacedInsteadOfBeingTreatedAsADuplicate() throws Exception {
+        Path game = Files.createTempDirectory("qz-reception-stale-shard");
+        CaptureReception reception = CaptureReception.open(game.toFile(), 61L, 1, HEADER);
+        Files.write(reception.directory().resolve("shard-0.bin"), frameOf(0, 1, new byte[] { 9, 9 }));
+        byte[] fresh = frameOf(0, 1, new byte[] { 1, 2, 3 });
+
+        assertTrue("内容不同的同名帧必须按新片写入", reception.accept(0, fresh));
+        assertArrayEquals(
+            "拼接结果必须是 header + 新片载荷，而不是残留载荷",
+            new byte[] { 0x51, 0x5A, 0x42, 0x50, 1, 2, 3 },
+            reception.assemble(HEADER));
+    }
+
+    /**
+     * <b>指纹不符且清不掉时必须明确失败</b>（第 68 路 F1 实测 {@code ADOPTED_STALE_SHARD}）。
+     *
+     * <p>平台前提用探测而非平台名：本用例需要「只读文件删不掉」。Windows 的 {@code DeleteFile} 对
+     * 只读文件返回 ACCESS_DENIED（满足）；POSIX 上只读文件在可写目录里仍可删除（探测失败即跳过，
+     * 不把平台差异伪装成通过）。</p>
+     */
+    @Test
+    public void aStaleSessionThatCannotBeClearedFailsInsteadOfBeingAdopted() throws Exception {
+        Path probe = Files.createTempDirectory("qz-reception-probe").resolve("probe.bin");
+        Files.write(probe, new byte[] { 1 });
+        probe.toFile().setReadOnly();
+        boolean undeletable;
+        try {
+            Files.delete(probe);
+            undeletable = false;
+        } catch (IOException blocked) {
+            undeletable = true;
+        }
+        assumeTrue("本平台只读文件可删除，构造不出「清理失败」", undeletable);
+
+        Path game = Files.createTempDirectory("qz-reception-unclearable");
+        CaptureReception stale = CaptureReception.open(game.toFile(), 62L, 1, HEADER);
+        stale.accept(0, frameOf(0, 1, new byte[] { 7 }));
+        Path fingerprint = stale.directory().resolve("session.meta");
+        Files.write(fingerprint, new byte[] { 0x00, 0x01 });
+        fingerprint.toFile().setReadOnly();
+        stale.directory().resolve("shard-0.bin").toFile().setReadOnly();
+
+        try {
+            CaptureReception.open(game.toFile(), 62L, 1, new byte[] { 0x51, 0x5A, 0x42, 0x51 });
+            fail("旧会话清不掉时必须失败，而不是接管它的片");
+        } catch (IOException expected) {
+            // 期望：明确失败，由调用方按捕获失败提示玩家
+        }
     }
 
     @Test

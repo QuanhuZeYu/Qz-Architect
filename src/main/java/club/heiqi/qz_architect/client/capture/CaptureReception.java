@@ -69,7 +69,9 @@ public final class CaptureReception {
      * 会话目录里落一份 header 指纹（SHA-256），<b>指纹不符即整目录丢弃重建</b>；指纹文件缺失（旧版本残留 /
      * 损坏）同样按不符处理——宁可重收，不冒串片风险。</p>
      *
-     * <p>指纹相符时扫描目录重建进度（断点续收）；畸形、越界或与本次会话片数不符的片文件直接删除。</p>
+     * <p>指纹相符时扫描目录重建进度（断点续收）；畸形、越界或与本次会话片数不符的片文件直接删除。
+     * 指纹不符（含指纹文件缺失 / 损坏）时清空目录后重建会话，<b>清不掉即抛 {@link IOException}</b>——
+     * 「文件存在」不等于「属于本次会话」（第 68 路 F1）。</p>
      *
      * @param gameDirectory 客户端游戏目录（会话目录落在其 {@code qz_architect/capture-pending} 下）
      * @param requestId     捕获请求 id，非负；同一 id + 同一指纹的重复调用接管同一目录
@@ -88,11 +90,16 @@ public final class CaptureReception {
         ShardBitmap received = ShardBitmap.of(shardCount);
         byte[] fingerprint = sha256(headerBytes);
         Path directory = pendingRoot(gameDirectory).resolve(SESSION_PREFIX + requestId);
-        if (Files.isDirectory(directory) && !fingerprintMatches(directory, fingerprint)) {
-            deleteRecursively(directory);
+        // 续收判据是「指纹值相符」，不是「指纹文件存在」（第 68 路 F1 实测 ADOPTED_STALE_SHARD）：
+        // deleteRecursively 尽力而为，删除失败时旧目录会连指纹带片一起留下，旧实现据此 restore，
+        // 把上一次捕获的片当成本次会话的片。指纹不符 ⇒ 目录必须真的清空，清不掉即明确失败
+        // （调用方按捕获失败提示玩家），绝不带着别人的片继续收。
+        boolean resumable = Files.isDirectory(directory) && fingerprintMatches(directory, fingerprint);
+        if (Files.isDirectory(directory) && !resumable) {
+            clearSessionOrThrow(directory);
         }
         Files.createDirectories(directory);
-        if (Files.exists(directory.resolve(SESSION_FILE))) {
+        if (resumable) {
             restore(directory, shardCount, received);
         } else {
             writeFingerprint(directory, fingerprint);
@@ -200,10 +207,13 @@ public final class CaptureReception {
         }
         ShardHeader.payloadOf(frame);
         Path target = directory.resolve(shardFileName(shardIndex));
-        if (Files.exists(target)) {
+        if (Files.exists(target) && MessageDigest.isEqual(Files.readAllBytes(target), frame)) {
             received.markReceived(shardIndex);
             return false;
         }
+        // 同名文件内容不同 = 上一次捕获的残留（清理失败）或损坏件，不是本次的重复片。旧实现只判
+        // 「文件存在」就忽略新帧，于是 assemble 拼出旧片（第 68 路 F1 的同源路径）；内容不同即覆盖。
+        Files.deleteIfExists(target);
         Path temporary = Files.createTempFile(directory, SHARD_PREFIX, ".tmp");
         boolean moved = false;
         try {
@@ -408,7 +418,9 @@ public final class CaptureReception {
             try {
                 Files.deleteIfExists(child);
             } catch (IOException | RuntimeException ignored) {
-                // 尽力而为：残留的暂存件不影响正确性，下次接管会重新校验。
+                // 尽力而为：本方法只服务「丢弃 / 过期清理」。残留的会话目录下次 open 会按指纹重新
+                // 判定，判为外来会话时走 clearSessionOrThrow——那里不允许失败（第 68 路 F1：
+                // 旧注释「残留件不影响正确性」是错的，那正是串片路径）。
             }
         }
         try {
@@ -416,6 +428,26 @@ public final class CaptureReception {
         } catch (IOException | RuntimeException ignored) {
             // 同上。
         }
+    }
+
+    /**
+     * 接管一个属于别的会话的目录：内容必须真的删掉，删不掉即失败。
+     *
+     * <p>与 {@link #deleteRecursively} 的「尽力而为」相反——残留片一旦留下，本次会话的空位图会把
+     * 它们当成自己的片（{@link #restore} 按目录内容重建进度、{@link #accept} 的同名判据），
+     * 因此这里任何删除失败都必须抛给调用方，由它按捕获失败收口（第 68 路 F1）。</p>
+     */
+    private static void clearSessionOrThrow(Path directory) throws IOException {
+        List<Path> children = new ArrayList<Path>();
+        try (DirectoryStream<Path> stream = Files.newDirectoryStream(directory)) {
+            for (Path child : stream) {
+                children.add(child);
+            }
+        }
+        for (Path child : children) {
+            Files.deleteIfExists(child);
+        }
+        Files.deleteIfExists(directory);
     }
 
     private void requireIndex(int shardIndex) {
