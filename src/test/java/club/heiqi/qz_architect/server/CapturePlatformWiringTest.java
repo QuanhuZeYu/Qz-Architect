@@ -1,5 +1,6 @@
 package club.heiqi.qz_architect.server;
 
+import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
@@ -13,11 +14,13 @@ import java.lang.reflect.Field;
 import java.lang.reflect.Proxy;
 import java.net.Proxy.Type;
 import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.UUID;
 
 import org.junit.After;
 import org.junit.Test;
@@ -25,6 +28,8 @@ import org.junit.Test;
 import club.heiqi.qz_architect.blueprint.capture.BlueprintCaptureAdapter;
 import club.heiqi.qz_architect.blueprint.capture.BlueprintCaptureAdapters;
 import club.heiqi.qz_architect.blueprint.io.BlueprintDecodePolicy;
+import club.heiqi.qz_architect.blueprint.library.BlueprintEntry;
+import club.heiqi.qz_architect.blueprint.library.Visibility;
 import club.heiqi.qz_architect.blueprint.io.QzbpCodec;
 import club.heiqi.qz_architect.blueprint.transfer.ShardHeader;
 import club.heiqi.qz_architect.blueprint.transfer.ShardRetryPolicy;
@@ -311,6 +316,46 @@ public class CapturePlatformWiringTest {
             assertNull("负片号不得读到片", manager.readShard(request.getRequestId(), -1));
             assertNull("takeShards 是真移交：包装 Completion 已取走，Result 侧必须为空",
                 recorder.result.takeShards());
+        } finally {
+            registry.restore();
+        }
+    }
+
+    /**
+     * <b>成功捕获必须落进服务端蓝图库</b>（用户 2026-09-19 裁定 ①：蓝图是服务端持久实体）。
+     *
+     * <p>判据走「真作业 → 真库」：不伪造片、不手工构造库，直接驱动管理器跑完一次真实捕获，再从库根目录
+     * 打开库核对元数据与片。入库接线一旦漏掉或错位（owner 取错、几何写反、片没搬过去），这条当场变红。</p>
+     */
+    @Test
+    public void aSuccessfulCaptureIsPersistedIntoTheBlueprintLibrary() throws Exception {
+        CaptureRegistry registry = new CaptureRegistry();
+        try {
+            registry.register(VanillaWorldCaptureAdapter.INSTANCE);
+            Recorder recorder = new Recorder();
+            ServerBlueprintCaptureManager manager = ServerBlueprintCaptureManager.getInstance();
+            EntityPlayerMP player = validPlayer();
+            Request request = request(32);
+
+            manager.submit(player, request, () -> false, recorder);
+            drive(manager, recorder, 64);
+
+            assertEquals(Status.SUCCESS, recorder.result.getStatus());
+            String id = manager.retainedBlueprintId();
+            assertNotNull("成功捕获必须留下蓝图 id", id);
+
+            Path worldDirectory = player.worldObj.getSaveHandler().getWorldDirectory().toPath();
+            BlueprintEntry entry = ServerBlueprintLibrary.libraryFor(worldDirectory).find(id);
+            assertNotNull("库中必须能按 id 找到蓝图", entry);
+            assertEquals(request.getBlueprintName(), entry.metadata().name());
+            assertEquals(player.getUniqueID().toString(), entry.metadata().ownerId());
+            assertEquals(Visibility.PRIVATE, entry.metadata().visibility());
+            assertEquals("几何必须来自捕获请求", request.getMinX(), entry.metadata().bounds().minX());
+            assertEquals(request.getOriginZ(), entry.metadata().bounds().originZ());
+            assertEquals(1, entry.shardCount());
+            assertArrayEquals("库里的第 0 片必须与 readShard 读到的同源",
+                manager.readShard(request.getRequestId(), 0),
+                ServerBlueprintLibrary.libraryFor(worldDirectory).readShardFrame(id, 0));
         } finally {
             registry.restore();
         }
@@ -756,6 +801,8 @@ public class CapturePlatformWiringTest {
         boolean dead) {
         ShellPlayer player = shell(ShellPlayer.class);
         player.name = name;
+        // 真玩家必有 UUID；空壳不给的话「创建者」这一列永远为 null，而权限判定全靠它。
+        setField(player, Entity.class, "entityUniqueID", UUID.fromString("00000000-0000-0000-0000-0000000000a1"));
         setField(player, Entity.class, "worldObj", world);
         setField(player, Entity.class, "dimension", Integer.valueOf(dimension));
         setField(player, Entity.class, "isDead", Boolean.valueOf(dead));

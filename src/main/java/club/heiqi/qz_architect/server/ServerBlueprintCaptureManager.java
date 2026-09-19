@@ -46,6 +46,13 @@ public final class ServerBlueprintCaptureManager {
     /** 最近一次成功捕获的片存储（S7-2b：客户端逐片拉取的数据源；成功路径的所有权从 Result 移交过来）。 */
     private ShardStore retainedShards;
     private long retainedRequestId = -1L;
+    /**
+     * 最近一次成功捕获入库后的蓝图 id（用户 2026-09-19 裁定 ①：蓝图是服务端持久实体）。
+     *
+     * <p>与 {@link #retainedShards} 的区别是<b>生命周期</b>：片存储是生成期临时件（停机即回收），库里的
+     * 蓝图跨重启存在。新下载协议按 id 寻址，旧 requestId 路径只服务过渡期。</p>
+     */
+    private String retainedBlueprintId;
 
     private ServerBlueprintCaptureManager() {}
 
@@ -79,12 +86,28 @@ public final class ServerBlueprintCaptureManager {
             completion.complete(Result.failure(Status.INVALID_REQUEST));
             return;
         }
+        final Environment environment = environmentFor(player, request);
+        final Path worldDirectory = environment.shardDirectory();
+        // 玩家身份在成功回调里才解析（那里有 try 兜底）：身份缺失按捕获失败收口，不让它从同步段逃逸。
         final Completion wrapped = new Completion() {
 
             @Override
             public void complete(Result result) {
                 if (result.getStatus() == Status.SUCCESS) {
-                    retain(request.getRequestId(), result.takeShards());
+                    ShardStore shards = result.takeShards();
+                    retain(request.getRequestId(), shards);
+                    try {
+                        // 裁定 ①：捕获成功即入库。入库失败按捕获失败收口——「只留在临时件里」不满足
+                        // 新语义，静默降级会让玩家以为存下了，实际重启即失。
+                        retainedBlueprintId = ServerBlueprintLibrary.store(
+                            worldDirectory, request, player, System.currentTimeMillis(), shards).id();
+                    } catch (IOException | RuntimeException failure) {
+                        QzArchitect.LOG.error(
+                            "Could not persist captured blueprint " + request.getRequestId(), failure);
+                        releaseRetainedShards();
+                        completion.complete(Result.failure(Status.CAPTURE_FAILED));
+                        return;
+                    }
                 }
                 completion.complete(result);
             }
@@ -95,7 +118,7 @@ public final class ServerBlueprintCaptureManager {
                 ServerPlacementConfig.getCellsPerShard(),
                 cancellation,
                 wrapped,
-                environmentFor(player, request));
+                environment);
         } catch (IOException | RuntimeException failure) {
             QzArchitect.LOG.error("Could not start server-authoritative capture " + request.getRequestId(), failure);
             completion.complete(Result.failure(Status.CAPTURE_FAILED));
@@ -230,12 +253,18 @@ public final class ServerBlueprintCaptureManager {
         return retainedShards == null ? 0 : retainedShards.shardCount();
     }
 
+    /** @return 最近一次成功捕获入库的蓝图 id；没有时为 null（新下载协议按它寻址） */
+    public synchronized String retainedBlueprintId() {
+        return retainedBlueprintId;
+    }
+
     /** @return 保留的整份摘要（SHA-256，供客户端整体校验）；没有保留时为 null */
     public synchronized byte[] retainedDigest() {
         return retainedShards == null ? null : retainedShards.overallDigest();
     }
 
     private synchronized void releaseRetainedShards() {
+        retainedBlueprintId = null;
         if (retainedShards == null) {
             return;
         }
