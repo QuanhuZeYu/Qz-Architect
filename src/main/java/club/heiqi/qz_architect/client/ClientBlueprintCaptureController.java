@@ -45,7 +45,6 @@ import cpw.mods.fml.common.gameevent.TickEvent;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ChunkProviderClient;
 import net.minecraft.client.multiplayer.WorldClient;
-import net.minecraft.client.resources.I18n;
 import net.minecraft.client.settings.KeyBinding;
 import net.minecraft.util.ChatComponentTranslation;
 import net.minecraft.util.MovingObjectPosition;
@@ -259,7 +258,10 @@ public final class ClientBlueprintCaptureController {
             setSupplyLine(CaptureSupplyReadout.line(
                 progress, System.currentTimeMillis() - pendingSubmittedAtMillis, ClientFeedback::describe));
         } catch (RuntimeException failure) {
-            // describe 已把本地化失败兜住，这里是最后一道：观测帧无论如何不得从 tick 派发链里逃出去
+            // describe 的契约已是「永不抛」，所以这条分支目前走不到（第 80 路 M11 实测：删掉它全仓零反应）。
+            // 保留它是因为这里是 tick 派发链上的最后一跳：将来任何一处新加的逻辑（换格式化实现、
+            // 读进度时顺手算点别的）一旦会抛，异常就会经 EventBus.post 打断该 tick 的后续监听者。
+            // 这是**边界防御**，不是可达路径——如实标注，免得后来者以为它已被覆盖。
             QzArchitect.LOG.warn("Discarding capture supply readout for request " + progress.getRequestId(), failure);
         }
     }
@@ -288,7 +290,7 @@ public final class ClientBlueprintCaptureController {
         firstZ = hit.blockZ;
         previewSession.clear();
         notifyPlayer("qz_architect.capture.first_set", firstX, firstY, firstZ);
-        setStatus(I18n.format(
+        setStatus(ClientFeedback.describe(
             "qz_architect.hud.corner1",
             Integer.valueOf(firstX),
             Integer.valueOf(firstY),
@@ -323,7 +325,7 @@ public final class ClientBlueprintCaptureController {
                 hit.blockZ);
             previewSession.begin(new CapturePreview(world, world.provider.dimensionId, region));
             notifyPlayer("qz_architect.capture.preview_ready", region.sizeX(), region.sizeY(), region.sizeZ());
-            setStatus(I18n.format(
+            setStatus(ClientFeedback.describe(
                 "qz_architect.hud.preview",
                 Long.valueOf(region.sizeX()),
                 Long.valueOf(region.sizeY()),
@@ -363,7 +365,7 @@ public final class ClientBlueprintCaptureController {
         }
         final CaptureIdentity identity = CaptureIdentity.create();
         final String defaultName = BlueprintNameRules.defaultName(identity.displayTime);
-        setStatus(I18n.format("qz_architect.hud.saving"));
+        setStatus(ClientFeedback.describe("qz_architect.hud.saving"));
         UiScreenManager.getInstance().enqueue(new Runnable() {
 
             @Override
@@ -374,7 +376,7 @@ public final class ClientBlueprintCaptureController {
                 minecraft.displayGuiScreen(new BlueprintNameScreen(
                     null,
                     defaultName,
-                    I18n.format("qz_architect.name.use_default"),
+                    ClientFeedback.describe("qz_architect.name.use_default"),
                     new BlueprintNameScreen.NameCallback() {
 
                         @Override
@@ -517,7 +519,7 @@ public final class ClientBlueprintCaptureController {
 
                     @Override
                     public void progress(String blueprintId, int received, int total) {
-                        setStatus(I18n.format("qz_architect.hud.downloading", received, total));
+                        setStatus(ClientFeedback.describe("qz_architect.hud.downloading", received, total));
                     }
                 },
                 new BlueprintCaptureNetwork.Completion() {
@@ -690,7 +692,7 @@ public final class ClientBlueprintCaptureController {
     private String keyName() {
         int keyCode = advanceKey.getKeyCode();
         if (keyCode == Keyboard.KEY_NONE) {
-            return I18n.format("qz_architect.hud.key_unbound");
+            return ClientFeedback.describe("qz_architect.hud.key_unbound");
         }
         return Keyboard.getKeyName(keyCode);
     }

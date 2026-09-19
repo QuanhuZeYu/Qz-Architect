@@ -92,21 +92,25 @@ public class BlueprintCaptureProtocolTest {
     }
 
     /**
-     * 读数刻意<b>只校验非负、不设上界</b>——这是一条登记过的边界，不是遗漏。
+     * 读数<b>当前</b>只校验非负、不设上界——本条把这条<b>已知现状</b>钉住，而不是宣布它是正确行为。
      *
-     * <p>第 79 路 F79-5 实测：把七个读数全填 {@code Long.MAX_VALUE} 会被当成有效载荷接受。判定为可选的
-     * 理由是<b>契约本身只承诺拒绝畸形，不承诺拒绝荒谬</b>：读数的合理量级由选定决定（世界边界 ±30M 格
-     * 对应约 1.4×10^13 个区块列），协议层再设一个上界就是第二份真源，且它挡不住真正的威胁——能发这种
-     * 载荷的只有本模组自己的服务端。本条把「没有上界」钉成<b>已知现状</b>，将来真要加上界时它会提醒
-     * 改动者一起更新这里。</p>
+     * <p>第 79 路 F79-5 实测：七个读数全填 {@code Long.MAX_VALUE} 会被当成有效载荷接受（随后
+     * {@code CaptureSupplyReadout} 会算出并画出一个 16 位数的「预计剩余」）。当时判定为可选的
+     * <b>理由</b>是：契约只承诺拒绝畸形、不承诺拒绝荒谬；合理量级由选定决定（世界边界 ±30M 格对应
+     * 约 1.4×10^13 个区块列），协议层再设一个上界就是第二份真源；而能发这种载荷的只有本模组自己的
+     * 服务端。</p>
+     *
+     * <p><b>这条用例的名字与断言都要按「现状」读</b>：将来若要加上界（例如把读数与 {@code total} 做
+     * 交叉校验），改这里的断言是对的，<b>不需要</b>为了保持本用例通过而放弃上界。</p>
      */
     @Test
-    public void absurdButWellFormedReadoutsAreAcceptedByDesign() throws Exception {
+    public void readoutsCurrentlyHaveNoUpperBound() throws Exception {
         long max = Long.MAX_VALUE;
         SupplyProgress absurd = new SupplyProgress(1L, SupplyStage.GENERATING, max, max, 0L, 0L, max, max, max);
         SupplyProgress decoded = BlueprintCaptureProtocol.decodeProgressPayload(
             BlueprintCaptureProtocol.encodeProgressPayload(absurd));
-        assertEquals("当前口径：非负即合法，不设上界", max, decoded.getTotal());
+        assertEquals("现状：非负即合法，不设上界（要加上界时请连本条一起改，别反过来迁就它）",
+            max, decoded.getTotal());
     }
 
     /** 负读数必须被构造器拒绝：它们是「记账出错」的信号，不该被当成一次有效进度发出去。 */

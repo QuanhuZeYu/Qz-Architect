@@ -137,12 +137,18 @@ public class CaptureStatusHudWiringTest {
         }
     }
 
-    /** HUD 两段的 id 必须与放置侧读数行区分开：同 id 注册会互相顶掉（UILib 按 id 去重）。 */
+    /**
+     * HUD 的 id 必须与放置侧读数行区分开：同 id 注册会互相顶掉（UILib 按 id 注册）。
+     *
+     * <p>只断言「两者不同」——不写 id 的字面值：那条断言是字面快照（改 id 就得改用例），
+     * 而它证明不了任何东西（一个写死的字符串永远等于它自己）。</p>
+     */
     @Test
-    public void theHudIdStaysDistinctFromTheWorldModeReadout() {
+    public void theHudIdsAreDistinct() {
         assertNotNull(CaptureStatusHud.HUD_ID);
-        assertEquals("qz_architect:capture_status", CaptureStatusHud.HUD_ID);
-        assertTrue("不得与其它 HUD 共用 id",
+        assertTrue("捕获状态 HUD 不得与放置侧读数行共用 id",
             !CaptureStatusHud.HUD_ID.equals(WorldModeHud.HUD_ID));
+        assertTrue("id 必须带模组前缀（UILib 按命名空间注册）",
+            CaptureStatusHud.HUD_ID.startsWith("qz_architect:"));
     }
 }

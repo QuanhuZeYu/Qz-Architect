@@ -657,6 +657,47 @@ public class ChunkSupplyTest {
             snapshot.total(), snapshot.ready() + snapshot.loading() + snapshot.waiting() + snapshot.failed());
     }
 
+    /**
+     * 记账自检判据必须<b>逐项判负</b>，而不是只看「未轮到」为负。
+     *
+     * <p>第 79 路 F79-1 的阻塞项留下的正是这个缺口：{@code readyCount} 被多减成 -1 时，
+     * {@code undecided = total - ready - loading - failed} 恰好仍是 0，于是那条保险一次都没响，
+     * 负数一路画到 HUD 上（玩家会看到「已加载 -1 / 共 1 区块列」）。第 80 路 M12 实测：把判据改回
+     * 「只判 undecided < 0」，全仓 680 例零反应——所以这条判据本身需要用例，而不能只靠状态机触发
+     * （F79-1 修好之后状态机已经产不出负计数：有向穷举 530 万条 + 随机 20 万步均 0 命中）。</p>
+     */
+    @Test
+    public void bookkeepingCheckFlagsEveryNegativeCounter() {
+        Assert.assertTrue("全部非负才算一致", ChunkSupply.bookkeepingIsConsistent(1L, 2L, 3L, 4L));
+        Assert.assertTrue("全零也一致", ChunkSupply.bookkeepingIsConsistent(0L, 0L, 0L, 0L));
+
+        Assert.assertFalse("已就绪桶为负必须被抓住（这正是 F79-1 的形态：undecided 恰为 0）",
+            ChunkSupply.bookkeepingIsConsistent(-1L, 0L, 2L, 0L));
+        Assert.assertFalse("正在准备桶为负必须被抓住",
+            ChunkSupply.bookkeepingIsConsistent(0L, -1L, 0L, 1L));
+        Assert.assertFalse("失败桶为负必须被抓住",
+            ChunkSupply.bookkeepingIsConsistent(0L, 0L, -1L, 1L));
+        Assert.assertFalse("未轮到为负必须被抓住",
+            ChunkSupply.bookkeepingIsConsistent(1L, 1L, 1L, -1L));
+    }
+
+    /** 记账出错时快照必须把负数夹到 0：WARN 已留痕，但绝不能让玩家看到「已加载 -1」。 */
+    @Test
+    public void snapshotClampsNegativeCountersForDisplay() throws Exception {
+        ChunkSupply supply = supply(new FakePlatform(), new FakeClock());
+        // 反射注入一个坏计数：状态机已经产不出负数（F79-1 修好之后穷举 0 命中），
+        // 而「夹取」这条显示侧兜底必须能被独立验证——它守的是玩家眼前那一行读数。
+        java.lang.reflect.Field ready = ChunkSupply.class.getDeclaredField("readyCount");
+        ready.setAccessible(true);
+        ready.setLong(supply, -1L);
+
+        ChunkSupply.Snapshot snapshot = supply.snapshot();
+        Assert.assertTrue("任何一项都不得为负：ready", snapshot.ready() >= 0L);
+        Assert.assertTrue("任何一项都不得为负：loading", snapshot.loading() >= 0L);
+        Assert.assertTrue("任何一项都不得为负：waiting", snapshot.waiting() >= 0L);
+        Assert.assertTrue("任何一项都不得为负：failed", snapshot.failed() >= 0L);
+    }
+
     /** 选区尺寸按区块列数算，且不受推进进度影响（巨构要能在开始前就告诉玩家总数）。 */
     @Test
     public void selectionSizeIsCountedInChunkColumns() {

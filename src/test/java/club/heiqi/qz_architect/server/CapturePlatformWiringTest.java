@@ -5,6 +5,7 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotEquals;
 import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
@@ -1155,16 +1156,22 @@ public class CapturePlatformWiringTest {
         try {
             registry.register(VanillaWorldCaptureAdapter.INSTANCE);
             ServerBlueprintCaptureManager manager = ServerBlueprintCaptureManager.getInstance();
-            manager.submit(validPlayer(), request(32), () -> false, new Recorder());
+            EntityPlayerMP owner = validPlayer();
+            manager.submit(owner, request(32), () -> false, new Recorder());
 
             List<SupplyProgress> pushed = new ArrayList<SupplyProgress>();
-            ServerBlueprintCaptureManager.SupplySink sink = (owner, progress) -> pushed.add(progress);
-            assertNotNull("作业所有者必须已记下（读数只发给它）",
-                playerField(manager, "activeJobOwner"));
+            // 记下实参而不只是帧数：读数必须发给<b>作业所有者</b>，发给别人等于把别人的捕获读数画到
+            // 他身上（第 80 路 M21 实测：只断言 pushed.size() 时，把所有者换成 null 也全绿）
+            List<Object> receivers = new ArrayList<Object>();
+            ServerBlueprintCaptureManager.SupplySink sink = (target, progress) -> {
+                receivers.add(target);
+                pushed.add(progress);
+            };
 
             long t0 = 1_000_000L;
             manager.pushSupplyProgress(t0, sink);
             assertEquals("首次推送必须立即发生（短作业只活得过一两个 tick）", 1, pushed.size());
+            assertSame("读数必须发给本次作业的所有者", owner, receivers.get(0));
 
             manager.pushSupplyProgress(t0 + 100L, sink);
             assertEquals("间隔内不得重推（每 tick 一帧是白烧带宽）", 1, pushed.size());
@@ -1174,6 +1181,7 @@ public class CapturePlatformWiringTest {
 
             manager.pushSupplyProgress(t0 + 1000L, sink);
             assertEquals("满一秒必须再推一帧", 2, pushed.size());
+            assertSame("后续帧同样只发给所有者", owner, receivers.get(1));
         } finally {
             registry.restore();
         }

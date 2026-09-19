@@ -55,13 +55,18 @@ public final class ClientFeedback {
     /**
      * 本地化后的文案；本地化不可用（语言表未加载 / 纯 JVM）时降级为「语言键 + 参数」。
      *
-     * <p><b>可见性是公开的</b>：这是全仓「本地化失败不抛异常」的唯一出口。任何在事件派发链上跑的
-     * 格式化（tick 监听、网络回调）都必须经它，否则语言表一坏就会把异常抛进 {@code EventBus.post}
-     * ——1.7.10 的 post 是「记录后重新抛出」，会打断该 tick 的后续监听者（第 79 路 F79-3 实测）。</p>
+     * <p><b>契约是「永不抛」</b>：返回永不为 null 的非空文本。任何<b>在事件派发链上跑</b>的格式化都必须
+     * 经它——语言表一坏，{@code I18n.format} 就直接解引用 null，而 1.7.10 的 {@code EventBus.post} 是
+     * 「记录后重新抛出」，异常会打断该 tick 的后续监听者（第 79 路 F79-3 实测 NPE 逃出 tick 派发）。</p>
+     *
+     * <p><b>它不是全仓唯一出口</b>（如实声明）：仓内仍有大量构造期 / 渲染期 / 服务端的
+     * {@code I18n.format} 直用点，那些不在派发链上，格式化失败只影响自己那一处。本条契约的适用范围就是
+     * <b>派发链</b>——捕获控制器里原先有 6 处在链上直用（第 80 路 F80-1 实测：修 F79-3 时只改了
+     * {@code onSupplyProgress} 一处，而 {@code onClientTick} 派发链上仍有 3 处，经 {@code keyName()} 还有第 4 处）。</p>
      *
      * @return 永不为 null 的非空文本
      */
-    public static String describe(String translationKey, Object... arguments) {
+    static String describe(String translationKey, Object... arguments) {
         try {
             String text = I18n.format(translationKey, arguments);
             if (text != null && !text.isEmpty() && !translationKey.equals(text)) {

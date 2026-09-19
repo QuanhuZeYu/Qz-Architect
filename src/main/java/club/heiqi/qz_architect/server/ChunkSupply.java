@@ -311,6 +311,12 @@ public final class ChunkSupply {
      * 释放过的列一律回到 PENDING——因为它随时可能已被原版卸掉，而只有真正调一次
      * {@code platform.load()} 才会把它从待卸载队列里摘掉（第 77 路 F1）。</p>
      *
+     * <p><b>结算过的失败列是终态：重登记当场返回 FAILED，不再重试</b>（第 79 路处置引入的行为变更，
+     * 第 80 路实测确认）。理由是失败结论已经带着原因（{@code TIMEOUT} / {@code READ_FAILED} /
+     * {@code BUDGET_EXCEEDED}），而作业在任何 FAILED 结论上都会立刻 {@code finish} 收口——重试一个
+     * 已知给不出来的列只会把同一个失败推迟一 tick，还会让「这一列到底为什么失败」在两次登记之间漂移。
+     * 这个变更对唯一的生产调用者（{@code CaptureJob}，每作业一份实例）无行为影响。</p>
+     *
      * @throws IllegalArgumentException 坐标不在本供给层的选区内
      */
     public Demand demand(int chunkX, int chunkZ) {
@@ -514,23 +520,49 @@ public final class ChunkSupply {
     /**
      * @return 选区读数快照（玩家可见的供给进度）
      *
-     * <p>四类之和与总数不等时记一条 WARN 再夹取——记账出错要能被发现，不能静默给一个错数
-     * （第 77 路 F1 的前身就是被 {@code undecided < 0 ? 0} 吞掉的）。</p>
+     * <p>记账出错时记一条 WARN，并把负数夹到 0——不能静默给玩家一个错数
+     * （第 77 路 F1 的前身就是被 {@code undecided < 0 ? 0} 吞掉的）。判据见
+     * {@link #bookkeepingIsConsistent}。</p>
      */
     public Snapshot snapshot() {
         long undecided = total - readyCount - loadingCount - failedCount;
-        // 逐项判负：只判 undecided < 0 抓不到「一个桶被多减」这类破坏——第 79 路 F79-1 实测
-        // readyCount 变成 -1 时 undecided 恰好仍是 0，WARN 一次都没出现。负计数是记账错误的
-        // 确定信号（每一列只属于一个桶，任何一项都不可能为负），必须响亮报出来。
-        if (readyCount < 0L || loadingCount < 0L || failedCount < 0L || undecided < 0L) {
+        if (!bookkeepingIsConsistent(readyCount, loadingCount, failedCount, undecided)) {
             QzArchitect.LOG.warn(
                 "Chunk supply bookkeeping is inconsistent (total={}, ready={}, loading={}, failed={})",
                 Long.valueOf(total), Long.valueOf(readyCount), Long.valueOf(loadingCount), Long.valueOf(failedCount));
-            if (undecided < 0L) {
-                undecided = 0L;
-            }
+            // 夹取是显示侧兜底：WARN 已经留痕，但绝不让记账错误变成玩家眼前的「已加载 -1」
+            return new Snapshot(
+                total,
+                Math.max(0L, readyCount),
+                Math.max(0L, loadingCount),
+                Math.max(0L, undecided),
+                Math.max(0L, failedCount));
         }
         return new Snapshot(total, readyCount, loadingCount, undecided, failedCount);
+    }
+
+    /**
+     * 记账自检判据：<b>四个计数一个都不能为负</b>。
+     *
+     * <p><b>为什么必须逐项判负，而不是只看 {@code undecided < 0}</b>：第 79 路 F79-1 实测——{@code readyCount}
+     * 被多减成 -1 时，{@code undecided = 1 - (-1) - 0 - 2} 恰好仍是 0，于是那条「记账出错要能被发现」的保险
+     * <b>一次都没响</b>，读数带着负数一路画到了 HUD 上。每一列在任一时刻只属于一个桶，所以任何一项为负都是
+     * 记账错误的确定信号。</p>
+     *
+     * <p><b>它当前不可由状态机触发</b>（如实登记）：第 80 路用 op 集 {@code {D,R,A,T}} 做过有向穷举
+     * （depth 8/10/11 共 530 万条）与 4 列随机 20 万步，<b>0 命中</b>——F79-1 修好之后这条路径已经走不通了。
+     * 抽成包内可见的纯函数是为了让它<b>可被独立断言</b>（否则只能靠反射注入计数才能验证判据本身，
+     * 而那种用例读起来像在测私有字段）；它同时是给将来改动留的边界：谁把 {@code snapshot} 的夹取逻辑
+     * 改回去，用例当场变红。</p>
+     *
+     * @param ready     已就绪桶计数
+     * @param loading   正在准备桶计数
+     * @param failed    失败桶计数
+     * @param undecided 还没轮到的列数（由总数减另外三项算出）
+     * @return true 表示四个计数都非负
+     */
+    static boolean bookkeepingIsConsistent(long ready, long loading, long failed, long undecided) {
+        return ready >= 0L && loading >= 0L && failed >= 0L && undecided >= 0L;
     }
 
     /** @return 首个失败的需求（含位置与原因）；尚未出现失败时为 null */

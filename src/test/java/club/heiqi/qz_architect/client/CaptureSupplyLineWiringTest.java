@@ -121,14 +121,15 @@ public class CaptureSupplyLineWiringTest {
      */
     @Test
     public void aFrameWithoutPendingCaptureIsDiscarded() throws Exception {
-        ClientBlueprintCaptureController noCapture = controller(7L, System.currentTimeMillis() - 5000L, false);
-        noCapture.onSupplyProgress(progress(7L));
-        assertEquals("没有待决捕获时必须丢弃（捕获结束后残留的帧不得复活 HUD）",
-            "", supplyLine(noCapture));
-
+        // 收口之后的真实状态：id、提交时刻、取消句柄三者一起清零（clearPendingCapture）。
+        // 不构造「id ≠ 0 却没有取消句柄」那种组合——它在生产里不可达（两者由同一对方法一起装上 /
+        // 一起清掉），为不存在的状态写断言只会得到一条证明不了任何东西的用例。
         ClientBlueprintCaptureController cleared = controller(0L, 0L, false);
         cleared.onSupplyProgress(progress(0L));
         assertEquals("收口之后（id 与提交时刻一起清零）的帧必须丢弃",
+            "", supplyLine(cleared));
+        cleared.onSupplyProgress(progress(9L));
+        assertEquals("收口之后任何帧都必须丢弃（捕获结束后残留的帧不得复活 HUD）",
             "", supplyLine(cleared));
     }
 

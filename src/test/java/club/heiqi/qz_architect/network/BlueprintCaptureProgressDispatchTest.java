@@ -1,8 +1,6 @@
 package club.heiqi.qz_architect.network;
 
 import static org.junit.Assert.assertEquals;
-import static org.junit.Assert.assertNotNull;
-import static org.junit.Assert.assertNull;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -89,28 +87,34 @@ public class BlueprintCaptureProgressDispatchTest {
         assertEquals("畸形帧一帧都不得到达钩子", 0, recorder.received.size());
     }
 
-    /** 代理未就绪（dedicated server / 早期启动）时不得抛异常：观测帧的缺失不改业务结论。 */
+    /**
+     * 代理未就绪（dedicated server / 早期启动）时不得抛异常：观测帧的缺失不改业务结论。
+     *
+     * <p>断言的是「调用没有把异常抛出来」——用 {@code assertThrows} 的反面写法做不到这一点，
+     * 而「不抛」正是这条路径的全部契约（静默丢弃）。旧版这里写的是 {@code assertNull(QzArchitect.proxy)}，
+     * 那是恒真断言：字段是上一步自己设成 null 的，证明不了任何事。</p>
+     */
     @Test
-    public void aMissingProxyDoesNotThrow() throws Exception {
+    public void aMissingProxyIsSilentlyDiscarded() throws Exception {
         QzArchitect.proxy = null;
 
         BlueprintCaptureNetwork.dispatchProgress(
             BlueprintCaptureProtocol.encodeProgressPayload(sample()));
 
-        assertNull("代理缺席时静默丢弃", QzArchitect.proxy);
+        // 没有异常逃出即为通过；这条路径没有别的可观测后果（静默丢弃是它的设计）
     }
 
-    /** 合法帧之后钩子必须只收到一次：重复分派会让 HUD 无谓重排。 */
+    /** 每帧恰好一次分派：重复调用就是两次（用例名与断言必须一致，否则读代码的人会被名字骗）。 */
     @Test
-    public void exactlyOneHookCallPerFrame() throws Exception {
+    public void everyDispatchedFrameProducesExactlyOneHookCall() throws Exception {
         Recorder recorder = new Recorder();
         QzArchitect.proxy = recorder;
         byte[] payload = BlueprintCaptureProtocol.encodeProgressPayload(sample());
 
         BlueprintCaptureNetwork.dispatchProgress(payload);
-        BlueprintCaptureNetwork.dispatchProgress(payload);
+        assertEquals("一帧一次", 1, recorder.received.size());
 
-        assertEquals(2, recorder.received.size());
-        assertNotNull(recorder.received.get(1));
+        BlueprintCaptureNetwork.dispatchProgress(payload);
+        assertEquals("两帧两次（不得把帧吞掉、也不得重复投递）", 2, recorder.received.size());
     }
 }
