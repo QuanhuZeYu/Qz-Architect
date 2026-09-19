@@ -46,7 +46,6 @@ import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ChunkProviderClient;
 import net.minecraft.client.multiplayer.WorldClient;
 import net.minecraft.client.settings.KeyBinding;
-import net.minecraft.util.ChatComponentTranslation;
 import net.minecraft.util.MovingObjectPosition;
 import net.minecraft.world.chunk.Chunk;
 
@@ -325,11 +324,16 @@ public final class ClientBlueprintCaptureController {
                 hit.blockZ);
             previewSession.begin(new CapturePreview(world, world.provider.dimensionId, region));
             notifyPlayer("qz_architect.capture.preview_ready", region.sizeX(), region.sizeY(), region.sizeZ());
+            // 模板是「预览 %s x %s x %s · 再按 %s 保存 / 潜行 + %s 取消」——5 个占位符，
+            // 实参也必须是 5 个。第 81 路 F81-2 实测：此处原先只传 4 个（少一个键名），
+            // String.format 抛 MissingFormatArgumentException 后被 Locale 吞成
+            // 「Format error: 预览 %s x %s …」，玩家进入预览看到的就是这行坏文案。
             setStatus(ClientFeedback.describe(
                 "qz_architect.hud.preview",
                 Long.valueOf(region.sizeX()),
                 Long.valueOf(region.sizeY()),
                 Long.valueOf(region.sizeZ()),
+                keyName(),
                 keyName()));
             return;
         } catch (RuntimeException failure) {

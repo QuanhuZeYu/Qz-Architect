@@ -681,21 +681,97 @@ public class ChunkSupplyTest {
             ChunkSupply.bookkeepingIsConsistent(1L, 1L, 1L, -1L));
     }
 
-    /** 记账出错时快照必须把负数夹到 0：WARN 已留痕，但绝不能让玩家看到「已加载 -1」。 */
+    /**
+     * 记账出错时快照必须把负数夹到 0，<b>且和式仍成立</b>。
+     *
+     * <p>两个断言缺一不可。第 81 路 F81-3 实测：只夹取、不重算派生量的话，注入 {@code readyCount = -1}
+     * 会让「四类之和 == total」破掉（旧式得 64、逐项夹得 65）——而那条和式是 {@link ChunkSupply.Snapshot}
+     * 自己承诺的口径。</p>
+     *
+     * <p><b>三项都要注入</b>：只注入 ready 时，「只夹 ready 一项」的变异也能存活（第 81 路 M5 实测），
+     * 所以逐项各来一遍。</p>
+     */
     @Test
-    public void snapshotClampsNegativeCountersForDisplay() throws Exception {
+    public void snapshotClampsEveryNegativeCounterAndKeepsTheSum() throws Exception {
+        for (String field : new String[] { "readyCount", "loadingCount", "failedCount" }) {
+            ChunkSupply supply = supply(new FakePlatform(), new FakeClock());
+            long total = supply.snapshot().total();
+
+            // 反射注入一个坏计数：状态机已经产不出负数（F79-1 修好之后穷举 0 命中），
+            // 而「夹取」这条兜底必须能被独立验证——它守的是玩家眼前那一行读数。
+            java.lang.reflect.Field counter = ChunkSupply.class.getDeclaredField(field);
+            counter.setAccessible(true);
+            counter.setLong(supply, -1L);
+
+            ChunkSupply.Snapshot snapshot = supply.snapshot();
+            Assert.assertTrue(field + " 为负时必须夹到非负", snapshot.ready() >= 0L
+                && snapshot.loading() >= 0L && snapshot.waiting() >= 0L && snapshot.failed() >= 0L);
+            Assert.assertEquals("夹取之后和式仍必须等于总列数（" + field + " 为负）",
+                total, snapshot.ready() + snapshot.loading() + snapshot.waiting() + snapshot.failed());
+        }
+    }
+
+    /**
+     * 记账不一致必须<b>留痕</b>，不能只是悄悄夹掉。
+     *
+     * <p>第 81 路 F81-4 实测：把 {@code snapshot()} 里那句 {@code LOG.warn} 删掉，682 例全绿——
+     * 判据本身有防线（上一条用例），但「出错要能被发现」这条承诺没有。而它正是第 77 路 F1 的原始诉求：
+     * 当时的 {@code undecided < 0 ? 0} 就是被静默吞掉的。</p>
+     */
+    @Test
+    public void inconsistentBookkeepingLeavesAWarningInTheLog() throws Exception {
         ChunkSupply supply = supply(new FakePlatform(), new FakeClock());
-        // 反射注入一个坏计数：状态机已经产不出负数（F79-1 修好之后穷举 0 命中），
-        // 而「夹取」这条显示侧兜底必须能被独立验证——它守的是玩家眼前那一行读数。
         java.lang.reflect.Field ready = ChunkSupply.class.getDeclaredField("readyCount");
         ready.setAccessible(true);
         ready.setLong(supply, -1L);
 
-        ChunkSupply.Snapshot snapshot = supply.snapshot();
-        Assert.assertTrue("任何一项都不得为负：ready", snapshot.ready() >= 0L);
-        Assert.assertTrue("任何一项都不得为负：loading", snapshot.loading() >= 0L);
-        Assert.assertTrue("任何一项都不得为负：waiting", snapshot.waiting() >= 0L);
-        Assert.assertTrue("任何一项都不得为负：failed", snapshot.failed() >= 0L);
+        CapturedWarnings warnings = CapturedWarnings.attach();
+        try {
+            supply.snapshot();
+        } finally {
+            warnings.detach();
+        }
+
+        Assert.assertEquals("记账不一致必须恰好留一条 WARN", 1, warnings.messages.size());
+        Assert.assertTrue("WARN 必须报出四个计数，便于定位：" + warnings.messages,
+            warnings.messages.get(0).contains("bookkeeping is inconsistent"));
+    }
+
+    /**
+     * 抓 {@code qz_architect} 这一个 logger 的 WARN 消息（log4j2，本仓日志实现）。
+     *
+     * <p>只挂一个内存 Appender 并在 finally 里摘掉：logger 是进程级单例，夹具必须自己保证不污染
+     * 其它用例（本类其余用例不读日志，但失败时 JUnit 的输出仍应正常）。</p>
+     */
+    private static final class CapturedWarnings extends org.apache.logging.log4j.core.appender.AbstractAppender {
+
+        private final List<String> messages = new ArrayList<String>();
+
+        private CapturedWarnings() {
+            super("qz-test-capture", null, null);
+        }
+
+        @Override
+        public void append(org.apache.logging.log4j.core.LogEvent event) {
+            messages.add(event.getMessage().getFormattedMessage());
+        }
+
+        private static CapturedWarnings attach() {
+            CapturedWarnings appender = new CapturedWarnings();
+            appender.start();
+            coreLogger().addAppender(appender);
+            return appender;
+        }
+
+        private void detach() {
+            coreLogger().removeAppender(this);
+            stop();
+        }
+
+        private static org.apache.logging.log4j.core.Logger coreLogger() {
+            return (org.apache.logging.log4j.core.Logger) org.apache.logging.log4j.LogManager
+                .getLogger(club.heiqi.qz_architect.QzArchitect.MODID);
+        }
     }
 
     /** 选区尺寸按区块列数算，且不受推进进度影响（巨构要能在开始前就告诉玩家总数）。 */

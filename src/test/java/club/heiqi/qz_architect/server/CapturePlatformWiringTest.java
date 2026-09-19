@@ -5,7 +5,6 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotEquals;
 import static org.junit.Assert.assertNotNull;
-import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
@@ -1171,7 +1170,10 @@ public class CapturePlatformWiringTest {
             long t0 = 1_000_000L;
             manager.pushSupplyProgress(t0, sink);
             assertEquals("首次推送必须立即发生（短作业只活得过一两个 tick）", 1, pushed.size());
-            assertSame("读数必须发给本次作业的所有者", owner, receivers.get(0));
+            // 用 assertTrue 而不是 assertSame：断言失败时 JUnit 会 String.valueOf(expected)，
+            // 而 MC 空壳的 toString() 会经 Entity.worldObj 触发 NPE，把真正的失败原因顶掉
+            // （第 81 路 F81-7 实测：失败消息被 NPE 替换，诊断价值归零）
+            assertTrue("读数必须发给本次作业的所有者", owner == receivers.get(0));
 
             manager.pushSupplyProgress(t0 + 100L, sink);
             assertEquals("间隔内不得重推（每 tick 一帧是白烧带宽）", 1, pushed.size());
@@ -1181,7 +1183,7 @@ public class CapturePlatformWiringTest {
 
             manager.pushSupplyProgress(t0 + 1000L, sink);
             assertEquals("满一秒必须再推一帧", 2, pushed.size());
-            assertSame("后续帧同样只发给所有者", owner, receivers.get(1));
+            assertTrue("后续帧同样只发给所有者", owner == receivers.get(1));
         } finally {
             registry.restore();
         }

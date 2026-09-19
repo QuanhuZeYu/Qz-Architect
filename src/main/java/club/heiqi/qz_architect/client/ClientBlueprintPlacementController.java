@@ -1024,7 +1024,7 @@ public final class ClientBlueprintPlacementController {
             long axisSize = session.getLayerAxis() == 0
                 ? header.getSizeX()
                 : session.getLayerAxis() == 1 ? header.getSizeY() : header.getSizeZ();
-            layerText = I18n.format(
+            layerText = ClientFeedback.describe(
                 "qz_architect.placement.world_mode.layer",
                 WorldModeReadout.layerPair(session.getLayerStart(), (int) axisSize));
         }
@@ -1495,10 +1495,10 @@ public final class ClientBlueprintPlacementController {
         }
         switch (channel) {
             case TOAST_PLACEMENT:
-                ((BlueprintPlacementScreen) current).toast(error, I18n.format(translationKey, arguments));
+                ((BlueprintPlacementScreen) current).toast(error, ClientFeedback.describe(translationKey, arguments));
                 return;
             case TOAST_BROWSER:
-                ((BlueprintBrowserScreen) current).toast(error, I18n.format(translationKey, arguments));
+                ((BlueprintBrowserScreen) current).toast(error, ClientFeedback.describe(translationKey, arguments));
                 return;
             default:
                 ClientFeedback.chat(minecraft.thePlayer, error, translationKey, arguments);

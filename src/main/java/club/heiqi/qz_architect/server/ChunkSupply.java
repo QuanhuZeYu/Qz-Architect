@@ -530,13 +530,14 @@ public final class ChunkSupply {
             QzArchitect.LOG.warn(
                 "Chunk supply bookkeeping is inconsistent (total={}, ready={}, loading={}, failed={})",
                 Long.valueOf(total), Long.valueOf(readyCount), Long.valueOf(loadingCount), Long.valueOf(failedCount));
-            // 夹取是显示侧兜底：WARN 已经留痕，但绝不让记账错误变成玩家眼前的「已加载 -1」
-            return new Snapshot(
-                total,
-                Math.max(0L, readyCount),
-                Math.max(0L, loadingCount),
-                Math.max(0L, undecided),
-                Math.max(0L, failedCount));
+            // 夹取必须**保住「四类之和 == total」**这条 Snapshot 自己承诺的口径（第 81 路 F81-3 实测：
+            // 逐项夹取而不重算 undecided 会让和式破——注入 ready=-1 时旧式得 64、逐项夹得 65）。
+            // 做法：先把三个正项夹到非负，再用它们**重算** undecided（它是派生量，本就该这么来）。
+            long ready = Math.max(0L, readyCount);
+            long loading = Math.max(0L, loadingCount);
+            long failed = Math.max(0L, failedCount);
+            long waiting = Math.max(0L, total - ready - loading - failed);
+            return new Snapshot(total, ready, loading, waiting, failed);
         }
         return new Snapshot(total, readyCount, loadingCount, undecided, failedCount);
     }

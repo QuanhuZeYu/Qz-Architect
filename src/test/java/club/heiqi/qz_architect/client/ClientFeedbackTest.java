@@ -20,4 +20,20 @@ public class ClientFeedbackTest {
         assertTrue("降级文案必须保留语言键以便过滤：" + text, text.contains("qz_architect.capture.limit_cells"));
         assertTrue("降级文案必须保留参数以便定位现场：" + text, text.contains("5120") && text.contains("4096"));
     }
+
+    /**
+     * 无参调用点的降级文案不得多出 {@code []} 尾巴。
+     *
+     * <p>第 81 路 F81-5 实测：{@code describe} 与 {@code I18n.format} 在「语言表已加载但键未命中」时
+     * 不等价——后者返回键本身，前者判为「没译出来」并降级成「键 + 参数」，无参调用于是变成
+     * {@code qz_architect.hud.saving []}。屏上那一个尾巴既不是参数也不是现场。</p>
+     */
+    @Test
+    public void describeOmitsTheEmptyArgumentList() {
+        String text = ClientFeedback.describe("qz_architect.hud.saving");
+
+        assertFalse("降级文案不得为空", text == null || text.isEmpty());
+        assertTrue("无参调用必须原样返回键，不得追加空参数表：" + text,
+            text.equals("qz_architect.hud.saving"));
+    }
 }

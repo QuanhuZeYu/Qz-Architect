@@ -61,8 +61,17 @@ public final class ClientFeedback {
      *
      * <p><b>它不是全仓唯一出口</b>（如实声明）：仓内仍有大量构造期 / 渲染期 / 服务端的
      * {@code I18n.format} 直用点，那些不在派发链上，格式化失败只影响自己那一处。本条契约的适用范围就是
-     * <b>派发链</b>——捕获控制器里原先有 6 处在链上直用（第 80 路 F80-1 实测：修 F79-3 时只改了
-     * {@code onSupplyProgress} 一处，而 {@code onClientTick} 派发链上仍有 3 处，经 {@code keyName()} 还有第 4 处）。</p>
+     * <b>派发链</b>。第 80/81 两路实测把「只改一个类、注释却写成通用规则」这件事踩了两次：捕获控制器
+     * 链上原有 5 处（`corner1` / `preview` / `saving` / `downloading` / 经 {@code keyName()} 的
+     * `key_unbound`；另有一处在完成回调链上）、放置控制器链上另有 3 处（`world_mode.layer` 每 tick 一次、
+     * 两处 toast 文案）——都已在批次 80-处置 / 81-处置里改走本方法。</p>
+     *
+     * <p><b>与 {@code I18n.format} 的两处不等价</b>（如实声明，供调用方判断）：
+     * ① 语言表未加载时前者抛 NPE、本方法降级；
+     * ② 语言表已加载但<b>键未命中</b>时，1.7.10 的 {@code Locale.translateKeyPrivate} 返回键本身，
+     * 本方法据此判为「没译出来」并降级成「键 + 参数」——无参调用因此会多出一个 {@code []} 尾巴
+     * （第 81 路 F81-5 实测）。屏上多一个 {@code []} 优于整行变成 NPE。
+     * 无参调用点的尾巴已在 {@link #describe} 内消除（参数为空时不追加 {@code []}）。</p>
      *
      * @return 永不为 null 的非空文本
      */
@@ -74,6 +83,10 @@ public final class ClientFeedback {
             }
         } catch (RuntimeException | LinkageError localizationUnavailable) {
             // 落到下面的降级文案：留痕优先于可读性，且绝不因为本地化失败而丢掉这条现场。
+        }
+        if (arguments == null || arguments.length == 0) {
+            // 无参调用不该多出一个 "[]" 尾巴：那既不是参数、也不是可读的现场
+            return translationKey;
         }
         return translationKey + " " + Arrays.toString(arguments);
     }

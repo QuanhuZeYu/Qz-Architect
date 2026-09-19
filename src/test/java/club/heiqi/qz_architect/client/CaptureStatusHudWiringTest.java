@@ -6,7 +6,9 @@ import static org.junit.Assert.assertTrue;
 
 import java.lang.reflect.Constructor;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 
 import org.junit.Test;
 
@@ -135,6 +137,71 @@ public class CaptureStatusHudWiringTest {
         } finally {
             rt.dispose();
         }
+    }
+
+    /**
+     * <b>语言模板的占位符个数必须与调用点实参个数一致</b>——不一致时玩家看到的是一行坏文案。
+     *
+     * <p>第 81 路 F81-2 实测：`qz_architect.hud.preview` 的模板有 5 个 {@code %s}，而调用点只传了
+     * 4 个实参（漏了第二个键名）。1.7.10 的 {@code Locale.formatMessage} 把
+     * {@code MissingFormatArgumentException} 吞成 `"Format error: " + 模板`，于是玩家进入预览后
+     * HUD 显示的是「Format error: 预览 %s x %s …」——错误被显示层吃掉，没有任何日志、没有任何用例变红。
+     * 这条模板自检把「模板与调用点对不上」变成一条会红的用例。</p>
+     *
+     * <p>只检查个数，不检查语义（占位符是不是放在了正确的位置上，只有实机看得出）。</p>
+     */
+    @Test
+    public void hudTemplatesMatchTheirCallSiteArgumentCounts() {
+        // 键 → 调用点实际传的实参个数（新增调用点时必须一起加进来）
+        Map<String, Integer> callSites = new LinkedHashMap<String, Integer>();
+        callSites.put("qz_architect.hud.corner1", Integer.valueOf(4));
+        callSites.put("qz_architect.hud.preview", Integer.valueOf(5));
+        callSites.put("qz_architect.hud.downloading", Integer.valueOf(2));
+        callSites.put("qz_architect.hud.supply_counts", Integer.valueOf(4));
+        callSites.put("qz_architect.hud.supply_generated", Integer.valueOf(1));
+        callSites.put("qz_architect.hud.supply_eta", Integer.valueOf(1));
+
+        for (String locale : new String[] { "zh_CN", "en_US" }) {
+            Map<String, String> entries = loadLocale(locale);
+            for (Map.Entry<String, Integer> site : callSites.entrySet()) {
+                String template = entries.get(site.getKey());
+                assertNotNull(locale + " 缺少语言键 " + site.getKey(), template);
+                assertEquals(
+                    locale + " 的 " + site.getKey() + " 占位符个数与调用点实参不符（模板：" + template + "）",
+                    site.getValue().intValue(), placeholders(template));
+            }
+        }
+    }
+
+    /** 数占位符：{@code %s} / {@code %d} 与带序号写法 {@code %1$s} 都算一个。 */
+    private static int placeholders(String template) {
+        java.util.regex.Matcher matcher = java.util.regex.Pattern
+            .compile("%(\\d+\\$)?[-#+ 0,(]*\\d*(\\.\\d+)?[sdf]")
+            .matcher(template);
+        int count = 0;
+        while (matcher.find()) {
+            count++;
+        }
+        return count;
+    }
+
+    private static Map<String, String> loadLocale(String locale) {
+        Map<String, String> entries = new LinkedHashMap<String, String>();
+        try (java.io.BufferedReader reader = new java.io.BufferedReader(new java.io.InputStreamReader(
+            CaptureStatusHudWiringTest.class.getResourceAsStream(
+                "/assets/qz_architect/lang/" + locale + ".lang"),
+            java.nio.charset.StandardCharsets.UTF_8))) {
+            String line;
+            while ((line = reader.readLine()) != null) {
+                int split = line.indexOf('=');
+                if (split > 0) {
+                    entries.put(line.substring(0, split).trim(), line.substring(split + 1));
+                }
+            }
+        } catch (java.io.IOException failure) {
+            throw new AssertionError("读取语言文件失败：" + locale, failure);
+        }
+        return entries;
     }
 
     /**
