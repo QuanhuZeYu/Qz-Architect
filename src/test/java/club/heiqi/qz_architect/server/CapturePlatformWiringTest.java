@@ -41,6 +41,7 @@ import net.minecraft.world.WorldSettings;
 import net.minecraft.world.WorldProvider;
 import net.minecraft.world.WorldServer;
 import net.minecraft.world.chunk.IChunkProvider;
+import net.minecraft.world.storage.ISaveHandler;
 import sun.misc.Unsafe;
 
 /**
@@ -582,7 +583,35 @@ public class CapturePlatformWiringTest {
         worldProvider.dimensionId = dimension;
         setField(world, World.class, "provider", worldProvider);
         world.provider = provider;
+        // S7-2a：捕获作业按片落临时文件，端口要拿到一个可写目录（空壳世界没有真实存档目录）
+        setField(world, World.class, "saveHandler", saveHandler());
         return world;
+    }
+
+    /** 只实现 {@code getWorldDirectory} 的存档处理器代理：片存储需要一个可写目录。 */
+    private static ISaveHandler saveHandler() {
+        try {
+            final java.io.File directory =
+                java.nio.file.Files.createTempDirectory("qz-capture-platform").toFile();
+            return (ISaveHandler) Proxy.newProxyInstance(
+                ISaveHandler.class.getClassLoader(),
+                new Class<?>[] { ISaveHandler.class },
+                (proxy, method, args) -> {
+                    if ("getWorldDirectory".equals(method.getName())) {
+                        return directory;
+                    }
+                    Class<?> type = method.getReturnType();
+                    if (type == boolean.class) {
+                        return Boolean.FALSE;
+                    }
+                    if (type == int.class) {
+                        return Integer.valueOf(0);
+                    }
+                    return null;
+                });
+        } catch (java.io.IOException failure) {
+            throw new IllegalStateException("Could not create a capture platform directory", failure);
+        }
     }
 
     private static EntityPlayerMP player(

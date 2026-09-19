@@ -97,7 +97,7 @@ public final class QzbpBinaryCodec {
         writeHeader(output, header);
     }
 
-    static void writeLatestCell(BlueprintHeader header, long cellIndex, CubicCell cell, OutputStream output)
+    public static void writeLatestCell(BlueprintHeader header, long cellIndex, CubicCell cell, OutputStream output)
         throws IOException {
         Objects.requireNonNull(header, "header");
         Objects.requireNonNull(cell, "cell");

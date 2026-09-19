@@ -3,8 +3,10 @@ package club.heiqi.qz_architect.server;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertTrue;
 
 import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.util.HashSet;
 import java.util.Set;
@@ -16,6 +18,8 @@ import club.heiqi.qz_architect.blueprint.capture.DenseBlueprintCellSource;
 import club.heiqi.qz_architect.blueprint.io.BlueprintDecodePolicy;
 import club.heiqi.qz_architect.blueprint.io.QzbpBinaryCodec;
 import club.heiqi.qz_architect.blueprint.io.QzbpCodec;
+import club.heiqi.qz_architect.blueprint.transfer.ShardHeader;
+import club.heiqi.qz_architect.blueprint.transfer.ShardStore;
 import club.heiqi.qz_architect.blueprint.job.BlueprintJobStage;
 import club.heiqi.qz_architect.blueprint.model.Blueprint;
 import club.heiqi.qz_architect.blueprint.model.BlueprintHeader;
@@ -78,6 +82,20 @@ public class CaptureJobTest {
                 return BlueprintState.empty();
             });
         }
+
+        private java.nio.file.Path shardDirectory;
+
+        @Override
+        public java.nio.file.Path shardDirectory() {
+            if (shardDirectory == null) {
+                try {
+                    shardDirectory = java.nio.file.Files.createTempDirectory("qz-capture-shards");
+                } catch (IOException failure) {
+                    throw new IllegalStateException("Could not create a shard directory for the stub", failure);
+                }
+            }
+            return shardDirectory;
+        }
     }
 
     private static final class Recorder implements Completion {
@@ -103,7 +121,7 @@ public class CaptureJobTest {
     public void realJobProducesDecodableBlueprintAndEndsDone() throws IOException {
         StubEnvironment environment = new StubEnvironment();
         Recorder recorder = new Recorder();
-        CaptureJob job = new CaptureJob(request(16), 1L << 20, () -> false, recorder, environment);
+        CaptureJob job = new CaptureJob(request(16), 1L << 20, 64, () -> false, recorder, environment);
 
         drive(job, 64);
 
@@ -126,11 +144,48 @@ public class CaptureJobTest {
      * 独立审查实测把 {@code cellChunksLoaded} 改成恒真后全仓用例零反应，而真实后果是「捕获到一半区块被
      * 卸载会静默产出残缺蓝图」。本条靠<b>在两次 step 之间改变桩状态</b>表达阶段相关的世界状态。</p>
      */
+    /**
+     * <b>片路径与整份路径承载同一份 cell 字节</b>（S7-2a 的接线判据）。
+     *
+     * <p>整份字节 = QZBP header + 全部 cell 编码；片路径只承载 cell 部分。这里用 {@code readHeader}
+     * 把 header 消费掉，再逐字节比较剩余区域与片拼接结果——分片不得改变数据。</p>
+     */
+    @Test
+    public void shardBytesMatchTheWholeBlueprintCellRegion() throws IOException {
+        StubEnvironment environment = new StubEnvironment();
+        Recorder recorder = new Recorder();
+        CaptureJob job = new CaptureJob(request(32), 1L << 20, 3, () -> false, recorder, environment);
+
+        drive(job, 64);
+
+        assertEquals(Status.SUCCESS, recorder.result.getStatus());
+        ShardStore shards = recorder.result.takeShards();
+        assertNotNull("成功路径必须移交片存储", shards);
+        try {
+            assertEquals("32^3 区域 = 8 个 cell，每片 3 个 ⇒ 3 片", 3, shards.shardCount());
+            byte[] whole = recorder.result.takeQzbp();
+            ByteArrayInputStream input = new ByteArrayInputStream(whole);
+            QzbpCodec.readHeader(input, BlueprintDecodePolicy.permissive());
+            byte[] cellRegion = new byte[input.available()];
+            input.read(cellRegion);
+
+            ByteArrayOutputStream joined = new ByteArrayOutputStream();
+            for (int shard = 0; shard < shards.shardCount(); shard++) {
+                joined.write(ShardHeader.payloadOf(shards.readShardFrame(shard)));
+            }
+            assertEquals("片总字节数必须等于 cell 区字节数", cellRegion.length, shards.totalBytes());
+            assertTrue("片拼接必须与整份的 cell 区逐字节一致",
+                java.util.Arrays.equals(cellRegion, joined.toByteArray()));
+        } finally {
+            shards.close();
+        }
+    }
+
     @Test
     public void chunkLostDuringEncodingIsDetected() throws IOException {
         StubEnvironment environment = new StubEnvironment();
         Recorder recorder = new Recorder();
-        CaptureJob job = new CaptureJob(request(16), 1L << 20, () -> false, recorder, environment);
+        CaptureJob job = new CaptureJob(request(16), 1L << 20, 64, () -> false, recorder, environment);
 
         job.step();
         assertEquals("扫描通过后进入逐格编码", BlueprintJobStage.ENCODING, job.stage());
@@ -159,7 +214,7 @@ public class CaptureJobTest {
     public void cellSpanningTwoChunksChecksBothAndReadsOnlyAfterwards() throws IOException {
         StubEnvironment environment = new StubEnvironment();
         Recorder recorder = new Recorder();
-        CaptureJob job = new CaptureJob(unalignedRequest(), 1L << 20, () -> false, recorder, environment);
+        CaptureJob job = new CaptureJob(unalignedRequest(), 1L << 20, 64, () -> false, recorder, environment);
 
         job.step();
         assertEquals("扫描通过后进入逐格编码", BlueprintJobStage.ENCODING, job.stage());
@@ -186,7 +241,7 @@ public class CaptureJobTest {
     public void cellSpanStartChunkIsCheckedDuringEncoding() throws IOException {
         StubEnvironment environment = new StubEnvironment();
         Recorder recorder = new Recorder();
-        CaptureJob job = new CaptureJob(startAlignedRequest(), 1L << 20, () -> false, recorder, environment);
+        CaptureJob job = new CaptureJob(startAlignedRequest(), 1L << 20, 64, () -> false, recorder, environment);
 
         job.step();
         assertEquals("扫描通过后进入逐格编码", BlueprintJobStage.ENCODING, job.stage());
@@ -225,7 +280,7 @@ public class CaptureJobTest {
         StubEnvironment environment = new StubEnvironment();
         environment.chunksLoaded = false;
         Recorder recorder = new Recorder();
-        CaptureJob job = new CaptureJob(request(16), 1L << 20, () -> false, recorder, environment);
+        CaptureJob job = new CaptureJob(request(16), 1L << 20, 64, () -> false, recorder, environment);
 
         drive(job, 8);
 
@@ -240,7 +295,7 @@ public class CaptureJobTest {
         StubEnvironment environment = new StubEnvironment();
         environment.providerAvailable = false;
         Recorder recorder = new Recorder();
-        CaptureJob job = new CaptureJob(request(16), 1L << 20, () -> false, recorder, environment);
+        CaptureJob job = new CaptureJob(request(16), 1L << 20, 64, () -> false, recorder, environment);
 
         drive(job, 8);
 
@@ -254,7 +309,7 @@ public class CaptureJobTest {
         StubEnvironment environment = new StubEnvironment();
         environment.scopeFailure = Status.WORLD_CHANGED;
         Recorder recorder = new Recorder();
-        CaptureJob job = new CaptureJob(request(16), 1L << 20, () -> false, recorder, environment);
+        CaptureJob job = new CaptureJob(request(16), 1L << 20, 64, () -> false, recorder, environment);
 
         drive(job, 8);
 
@@ -273,7 +328,7 @@ public class CaptureJobTest {
         StubEnvironment environment = new StubEnvironment();
         Recorder recorder = new Recorder();
         AtomicBoolean cancelled = new AtomicBoolean(true);
-        CaptureJob job = new CaptureJob(request(16), 1L << 20, cancelled::get, recorder, environment);
+        CaptureJob job = new CaptureJob(request(16), 1L << 20, 64, cancelled::get, recorder, environment);
 
         drive(job, 8);
 

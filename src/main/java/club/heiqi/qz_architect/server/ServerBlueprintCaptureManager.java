@@ -3,6 +3,7 @@ package club.heiqi.qz_architect.server;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.OutputStream;
+import java.nio.file.Path;
 
 import club.heiqi.qz_architect.QzArchitect;
 import club.heiqi.qz_architect.blueprint.capture.BlueprintCaptureAdapters;
@@ -16,6 +17,8 @@ import club.heiqi.qz_architect.blueprint.model.BlueprintState;
 import club.heiqi.qz_architect.blueprint.model.ContentId;
 import club.heiqi.qz_architect.blueprint.model.CubicCell;
 import club.heiqi.qz_architect.blueprint.model.TileEntityData;
+import club.heiqi.qz_architect.blueprint.transfer.ShardPlan;
+import club.heiqi.qz_architect.blueprint.transfer.ShardStore;
 import club.heiqi.qz_architect.integration.minecraft.LegacyBlockStateAdapter;
 import club.heiqi.qz_architect.integration.minecraft.MinecraftTileEntityDataAdapter;
 import club.heiqi.qz_architect.integration.minecraft.MinecraftWorldCaptureSource;
@@ -34,6 +37,13 @@ public final class ServerBlueprintCaptureManager {
     private static final int MIN_WORLD_XZ = -30_000_000;
     private static final int MAX_WORLD_XZ_EXCLUSIVE = 30_000_000;
     private static final int CHUNKS_PER_TICK = 1024;
+    /**
+     * 每片的 cell 数（片上界的<b>默认值</b>）。
+     *
+     * <p>标定前不固化量级（设计稿 七-10）：运行态入口在 S7-4 接进配置层，本批先用默认值，但
+     * <b>不</b>在作业内部写死——{@link CaptureJob} 由调用方传入。</p>
+     */
+    static final int DEFAULT_CELLS_PER_SHARD = 64;
     private static final ServerBlueprintCaptureManager INSTANCE = new ServerBlueprintCaptureManager();
 
     private final LegacyBlockStateAdapter stateAdapter = new LegacyBlockStateAdapter();
@@ -78,6 +88,7 @@ public final class ServerBlueprintCaptureManager {
             activeJob = new CaptureJob(
                 request,
                 maxResponseBytes,
+                DEFAULT_CELLS_PER_SHARD,
                 cancellation,
                 completion,
                 environmentFor(player, request));
@@ -114,6 +125,11 @@ public final class ServerBlueprintCaptureManager {
             @Override
             public boolean chunkExists(int chunkX, int chunkZ) {
                 return world.getChunkProvider().chunkExists(chunkX, chunkZ);
+            }
+
+            @Override
+            public Path shardDirectory() {
+                return world.getSaveHandler().getWorldDirectory().toPath();
             }
 
             @Override
@@ -199,6 +215,9 @@ public final class ServerBlueprintCaptureManager {
 
         /** 按采集口径产出 cell 来源（创建扩展点；无人接管时抛 {@link IOException}） */
         QzbpBinaryCodec.CubicCellSource source(BlueprintHeader header) throws IOException;
+
+        /** @return 片存储临时件的落点目录（S7-2a：按片落盘，内存与档案体积解耦；必须存在且可写） */
+        Path shardDirectory();
     }
 
     static final class CaptureJob {
@@ -213,6 +232,8 @@ public final class ServerBlueprintCaptureManager {
         private final QzbpBinaryCodec.CubicCellSource source;
         private final LimitedOutputStream output;
         private final QzbpCodec.StreamingWriter writer;
+        /** 片存储（S7-2a）：逐 cell 落盘，内存与档案体积解耦；片可重传、可乱序读。 */
+        private final ShardStore shards;
         private final int minChunkX;
         private final int maxChunkX;
         private final int minChunkZ;
@@ -228,6 +249,7 @@ public final class ServerBlueprintCaptureManager {
         CaptureJob(
             final Request request,
             long maxResponseBytes,
+            int cellsPerShard,
             Cancellation cancellation,
             Completion completion,
             Environment environment) throws IOException {
@@ -249,6 +271,8 @@ public final class ServerBlueprintCaptureManager {
             source = environment.source(header);
             output = new LimitedOutputStream(maxResponseBytes);
             writer = QzbpCodec.streamingWriter(header, output);
+            shards = ShardStore.create(
+                environment.shardDirectory(), ShardPlan.of(header.getCellCount(), cellsPerShard));
             minChunkX = request.getMinX() >> 4;
             maxChunkX = request.getMaxX() >> 4;
             minChunkZ = request.getMinZ() >> 4;
@@ -326,7 +350,8 @@ public final class ServerBlueprintCaptureManager {
         private void captureCell() throws IOException {
             if (cellIndex == header.getCellCount()) {
                 writer.complete();
-                finish(Result.success(output.toByteArrayOwned()));
+                shards.complete();
+                finish(Result.success(output.toByteArrayOwned(), shards));
                 return;
             }
             if (!cellChunksLoaded(cellIndex)) {
@@ -335,6 +360,10 @@ public final class ServerBlueprintCaptureManager {
             }
             CubicCell cell = source.get(cellIndex);
             writer.append(cell);
+            // 片路径：把这一格单独编码后交给片存储（整份路径在 S7-2b 退役，见 Result.takeQzbp）
+            ByteArrayOutputStream cellBytes = new ByteArrayOutputStream();
+            QzbpBinaryCodec.writeLatestCell(header, cellIndex, cell, cellBytes);
+            shards.appendCell(cellIndex, cellBytes.toByteArray());
             cellIndex++;
         }
 
@@ -378,7 +407,19 @@ public final class ServerBlueprintCaptureManager {
             // 内存流，那次调用只是 flush ＋ 自检 cellIndex）。真正保证字节完整的是「cellIndex 必须走满才
             // 允许收尾」这条推进判据，不是这一跳。
             lifecycle.finish(result.getStatus() == Status.SUCCESS);
+            if (result.getStatus() != Status.SUCCESS) {
+                // 失败 / 取消路径不留片存储临时件（成功路径的所有权随 Result 移交出去）
+                closeShardsQuietly();
+            }
             completion.complete(result);
+        }
+
+        private void closeShardsQuietly() {
+            try {
+                shards.close();
+            } catch (IOException failure) {
+                QzArchitect.LOG.warn("Could not release the capture shard store", failure);
+            }
         }
 
         private boolean isDone() {
@@ -451,29 +492,46 @@ public final class ServerBlueprintCaptureManager {
 
         private final Status status;
         private final byte[] qzbp;
+        private final ShardStore shards;
 
-        private Result(Status status, byte[] qzbp) {
+        private Result(Status status, byte[] qzbp, ShardStore shards) {
             this.status = status;
             this.qzbp = qzbp;
+            this.shards = shards;
         }
 
-        public static Result success(byte[] qzbp) {
-            return new Result(Status.SUCCESS, qzbp);
+        public static Result success(byte[] qzbp, ShardStore shards) {
+            return new Result(Status.SUCCESS, qzbp, shards);
         }
 
         public static Result failure(Status status) {
             if (status == Status.SUCCESS) {
                 throw new IllegalArgumentException("Failure result cannot use SUCCESS");
             }
-            return new Result(status, null);
+            return new Result(status, null, null);
         }
 
         public Status getStatus() {
             return status;
         }
 
+        /**
+         * @return 整份 QZBP 字节
+         *
+         * <p><b>过渡期字段</b>：片路径（{@link #takeShards()}）落地后本方法退役——S7-2b 把网络层
+         * 切到逐片请求/回包时删除它。留着是为了本批"片路径与整份路径逐字节对照"这条验收判据。</p>
+         */
         public byte[] takeQzbp() {
             return qzbp;
+        }
+
+        /**
+         * 移交片存储的所有权（调用方负责 {@code close}）。
+         *
+         * @return 成功结果的片存储；失败结果为 null
+         */
+        public ShardStore takeShards() {
+            return shards;
         }
     }
 
