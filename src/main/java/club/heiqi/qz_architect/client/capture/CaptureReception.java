@@ -1,0 +1,278 @@
+package club.heiqi.qz_architect.client.capture;
+
+import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.IOException;
+import java.nio.file.AtomicMoveNotSupportedException;
+import java.nio.file.DirectoryStream;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Objects;
+
+import club.heiqi.qz_architect.blueprint.io.BlueprintFormatException;
+import club.heiqi.qz_architect.blueprint.transfer.ShardBitmap;
+import club.heiqi.qz_architect.blueprint.transfer.ShardHeader;
+
+/**
+ * 一次捕获的接收侧暂存会话（S7-3 / S7-4）：片落盘、进度重建、到齐拼接、整体丢弃。
+ *
+ * <p><b>为什么落盘而不是留在内存</b>：验收要求「断开连接再重连只补齐缺失片」。片一旦收到就写进游戏
+ * 目录下的 {@code qz_architect/capture-pending/capture-<requestId>/}，重连（甚至重启客户端）后由目录里的
+ * {@code shard-<i>.bin} 重建进度，只请求缺失片，已确认片不重收。</p>
+ *
+ * <p><b>持久化真源是文件存在性</b>，不是位图文件：{@link ShardBitmap} 只是本次会话内的查询缓存，
+ * {@link #open} 扫描目录重建它。片文件内容是完整片帧（含片头），重建与拼接都逐片复核 CRC32——半截写坏
+ * 的片在重建阶段就被删掉，不会污染拼接结果。</p>
+ *
+ * <p><b>到齐后整体交付</b>：{@link #assemble} 按片号顺序拼出 header + 各片载荷，交给调用方做整体摘要
+ * 校验与原子落盘（{@code AtomicBlueprintStore}）；取消或整体校验失败时 {@link #discard} 整目录删除，
+ * 不产出半成品档案。</p>
+ */
+public final class CaptureReception {
+
+    /** 未完成接收会话的根目录名（游戏目录下）。 */
+    static final String PENDING_ROOT = "capture-pending";
+    private static final String SESSION_PREFIX = "capture-";
+    private static final String SHARD_PREFIX = "shard-";
+    private static final String SHARD_SUFFIX = ".bin";
+
+    private final Path directory;
+    private final int shardCount;
+    private final ShardBitmap received;
+
+    private CaptureReception(Path directory, int shardCount, ShardBitmap received) {
+        this.directory = directory;
+        this.shardCount = shardCount;
+        this.received = received;
+    }
+
+    /**
+     * 打开（或接管）一次接收会话。
+     *
+     * <p>目录已存在时扫描其中的片文件重建进度（断点续收）；畸形、越界或与本次会话片数不符的片文件直接
+     * 删除，不阻断接管。</p>
+     *
+     * @param gameDirectory 客户端游戏目录（会话目录落在其 {@code qz_architect/capture-pending} 下）
+     * @param requestId     捕获请求 id，非负；同一 id 的重复调用接管同一目录
+     * @param shardCount    总片数，必须为正
+     * @return 接收会话
+     * @throws IOException 目录创建或扫描失败
+     */
+    public static CaptureReception open(File gameDirectory, long requestId, int shardCount) throws IOException {
+        Objects.requireNonNull(gameDirectory, "gameDirectory");
+        if (requestId < 0L) {
+            throw new IllegalArgumentException("Request id must not be negative: " + requestId);
+        }
+        ShardBitmap received = ShardBitmap.of(shardCount);
+        Path directory = pendingRoot(gameDirectory).resolve(SESSION_PREFIX + requestId);
+        if (Files.isDirectory(directory)) {
+            restore(directory, shardCount, received);
+        } else {
+            Files.createDirectories(directory);
+        }
+        return new CaptureReception(directory, shardCount, received);
+    }
+
+    /** @return 本次会话的暂存目录 */
+    public Path directory() {
+        return directory;
+    }
+
+    /** @return 总片数 */
+    public int shardCount() {
+        return shardCount;
+    }
+
+    /** @return 已收到的片数 */
+    public int receivedCount() {
+        return received.receivedCount();
+    }
+
+    /** @return 是否全部到齐 */
+    public boolean isComplete() {
+        return received.isComplete();
+    }
+
+    /**
+     * 查一片是否已收到。
+     *
+     * @param shardIndex 片号
+     * @return true = 已收到
+     */
+    public boolean isReceived(int shardIndex) {
+        return received.isReceived(shardIndex);
+    }
+
+    /**
+     * 缺失片号（升序）——只请求这些片即完成续收。
+     *
+     * @return 缺失片号数组
+     */
+    public int[] missingShards() {
+        return received.missingShards();
+    }
+
+    /**
+     * 接收一片：复核片头与载荷 CRC32 后原子落盘。
+     *
+     * @param shardIndex 片号（调用方从元数据推得，须与片头一致）
+     * @param frame      完整片帧（片头 + 载荷）
+     * @return true = 本次新收到；false = 重复片（既有文件保留，新帧被忽略）
+     * @throws IOException 片帧畸形、片号/片数与本次会话不符、或落盘失败
+     */
+    public boolean accept(int shardIndex, byte[] frame) throws IOException {
+        requireIndex(shardIndex);
+        ShardHeader header = ShardHeader.decode(frame);
+        if (header.shardIndex() != shardIndex) {
+            throw new BlueprintFormatException(
+                "Shard frame index mismatch: " + header.shardIndex() + " vs " + shardIndex);
+        }
+        if (header.shardCount() != shardCount) {
+            throw new BlueprintFormatException(
+                "Shard frame count mismatch: " + header.shardCount() + " vs " + shardCount);
+        }
+        ShardHeader.payloadOf(frame);
+        Path target = directory.resolve(shardFileName(shardIndex));
+        if (Files.exists(target)) {
+            received.markReceived(shardIndex);
+            return false;
+        }
+        Path temporary = Files.createTempFile(directory, SHARD_PREFIX, ".tmp");
+        boolean moved = false;
+        try {
+            Files.write(temporary, frame);
+            try {
+                Files.move(temporary, target, StandardCopyOption.ATOMIC_MOVE);
+            } catch (AtomicMoveNotSupportedException fallback) {
+                Files.move(temporary, target, StandardCopyOption.REPLACE_EXISTING);
+            }
+            moved = true;
+        } finally {
+            if (!moved) {
+                Files.deleteIfExists(temporary);
+            }
+        }
+        received.markReceived(shardIndex);
+        return true;
+    }
+
+    /**
+     * 全部到齐后按片号顺序拼成整份字节（QZBP header + 各片载荷）。
+     *
+     * <p>拼接前逐片复核 CRC32：暂存文件被截断或篡改时抛 {@link BlueprintFormatException}，由调用方
+     * 整体丢弃，绝不交付拼接半成品。</p>
+     *
+     * @param headerBytes 元数据里带回的 QZBP header 字节
+     * @return 整份 QZBP 字节
+     * @throws IOException              片未到齐、暂存文件缺失或片校验失败
+     */
+    public byte[] assemble(byte[] headerBytes) throws IOException {
+        Objects.requireNonNull(headerBytes, "headerBytes");
+        if (!received.isComplete()) {
+            throw new IllegalStateException(
+                "Shard reception is incomplete: " + received.receivedCount() + "/" + shardCount);
+        }
+        ByteArrayOutputStream assembled = new ByteArrayOutputStream();
+        assembled.write(headerBytes, 0, headerBytes.length);
+        for (int shardIndex = 0; shardIndex < shardCount; shardIndex++) {
+            byte[] payload = ShardHeader.payloadOf(
+                Files.readAllBytes(directory.resolve(shardFileName(shardIndex))));
+            assembled.write(payload, 0, payload.length);
+        }
+        return assembled.toByteArray();
+    }
+
+    /** 丢弃整个会话的暂存（取消 / 整体校验失败 / 交付完成）。尽力而为，失败不抛异常。 */
+    public void discard() {
+        deleteRecursively(directory);
+    }
+
+    private static Path pendingRoot(File gameDirectory) {
+        return gameDirectory.toPath()
+            .resolve("qz_architect")
+            .resolve(PENDING_ROOT)
+            .toAbsolutePath()
+            .normalize();
+    }
+
+    private static void restore(Path directory, int shardCount, ShardBitmap received) throws IOException {
+        List<Path> files = new ArrayList<Path>();
+        try (DirectoryStream<Path> stream =
+            Files.newDirectoryStream(directory, SHARD_PREFIX + "*" + SHARD_SUFFIX)) {
+            for (Path file : stream) {
+                files.add(file);
+            }
+        }
+        for (Path file : files) {
+            int shardIndex = shardIndexOf(file.getFileName().toString());
+            if (shardIndex < 0 || shardIndex >= shardCount || received.isReceived(shardIndex)) {
+                Files.deleteIfExists(file);
+                continue;
+            }
+            try {
+                byte[] frame = Files.readAllBytes(file);
+                ShardHeader header = ShardHeader.decode(frame);
+                if (header.shardIndex() != shardIndex || header.shardCount() != shardCount) {
+                    throw new BlueprintFormatException("Stored shard frame does not match its session");
+                }
+                ShardHeader.payloadOf(frame);
+            } catch (IOException | RuntimeException malformed) {
+                Files.deleteIfExists(file);
+                continue;
+            }
+            received.markReceived(shardIndex);
+        }
+    }
+
+    private static int shardIndexOf(String fileName) {
+        if (!fileName.startsWith(SHARD_PREFIX) || !fileName.endsWith(SHARD_SUFFIX)) {
+            return -1;
+        }
+        String digits = fileName.substring(SHARD_PREFIX.length(), fileName.length() - SHARD_SUFFIX.length());
+        try {
+            return Integer.parseInt(digits);
+        } catch (NumberFormatException malformed) {
+            return -1;
+        }
+    }
+
+    private static String shardFileName(int shardIndex) {
+        return SHARD_PREFIX + shardIndex + SHARD_SUFFIX;
+    }
+
+    private static void deleteRecursively(Path directory) {
+        if (!Files.isDirectory(directory)) {
+            return;
+        }
+        List<Path> children = new ArrayList<Path>();
+        try (DirectoryStream<Path> stream = Files.newDirectoryStream(directory)) {
+            for (Path child : stream) {
+                children.add(child);
+            }
+        } catch (IOException | RuntimeException unreadable) {
+            return;
+        }
+        for (Path child : children) {
+            try {
+                Files.deleteIfExists(child);
+            } catch (IOException | RuntimeException ignored) {
+                // 尽力而为：残留的暂存件不影响正确性，下次接管会重新校验。
+            }
+        }
+        try {
+            Files.deleteIfExists(directory);
+        } catch (IOException | RuntimeException ignored) {
+            // 同上。
+        }
+    }
+
+    private void requireIndex(int shardIndex) {
+        if (shardIndex < 0 || shardIndex >= shardCount) {
+            throw new IllegalArgumentException(
+                "Shard index is outside the shard count: " + shardIndex + " / " + shardCount);
+        }
+    }
+}
