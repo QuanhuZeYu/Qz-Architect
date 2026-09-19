@@ -583,9 +583,18 @@ public final class QzbpBinaryCodec {
             }
         }
 
-        private void requireTileEntityPayloadBytes(long length) throws MalformedBlueprintException {
+        /**
+         * wire 上的 TileEntity payload 字节上限。
+         *
+         * <p><b>为什么抛「超限」而不是「畸形」</b>：它是 decode policy 十项之一，超限意味着
+         * 「调大 {@code maxTileEntityPayloadBytes} 就能读」，与其他九项同类；归到
+         * {@link MalformedBlueprintException} 会让玩家看到「蓝图无效」而不是「去调限额」，方向正好相反
+         * （第 76 路审查用探针实证：同一份蓝图把该键调到刚好够就通过、少 1 字节就报无效）。真正的
+         * 加固判据——NBT 解压与深度——仍归畸形，见 {@code MinecraftTileEntityDataAdapter}。</p>
+         */
+        private void requireTileEntityPayloadBytes(long length) throws BlueprintTooLargeException {
             if (length > policy.getMaxTileEntityPayloadBytes()) {
-                throw new MalformedBlueprintException("TileEntity payload byte length exceeds decode policy");
+                throw new BlueprintTooLargeException("TileEntity payload byte length exceeds decode policy");
             }
         }
 

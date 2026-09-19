@@ -250,7 +250,7 @@ public final class BlueprintFileLoader {
      * <p>档案列表需要尺寸列，故返回整个 header 而不是单个显示名；调用方拿到的 header 是
      * 解码期快照，文件随后被改名/覆盖时它不会自动失效——列表刷新时重新 {@link #list()} 即可。</p>
      *
-     * <p><b>不受放置预算约束</b>（{@link ClientDecodePolicies#listingRead()}）：列举要如实回答
+     * <p><b>不受放置预算约束</b>（{@link ClientDecodePolicies#listingRead(long)}）：列举要如实回答
      * 「档案里有什么」。套上放置策略会让超出 {@code maxDimension} 的蓝图连头部都读不出来，条目只剩
      * 「尺寸未知」，玩家就再也看不出「它还在、只是放不下」——而那份蓝图其实已经下载在本地。能否放下由
      * {@link #load} 与放置阶段回答。</p>

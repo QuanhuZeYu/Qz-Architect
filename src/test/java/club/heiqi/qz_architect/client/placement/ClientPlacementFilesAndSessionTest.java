@@ -9,6 +9,7 @@ import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
+import java.io.ByteArrayOutputStream;
 import java.io.OutputStream;
 import java.io.RandomAccessFile;
 import java.nio.file.Files;
@@ -20,6 +21,7 @@ import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
 
+import club.heiqi.qz_architect.blueprint.io.BlueprintDecodePolicy;
 import club.heiqi.qz_architect.blueprint.io.BlueprintTooLargeException;
 import club.heiqi.qz_architect.blueprint.io.QzbpCodec;
 import club.heiqi.qz_architect.blueprint.model.Blueprint;
@@ -202,6 +204,65 @@ public class ClientPlacementFilesAndSessionTest {
         assertEquals(600L, header.getSizeX());
         assertEquals("Test", header.getName());
         assertThrows(BlueprintTooLargeException.class, () -> loader.load(entry));
+    }
+
+    /**
+     * 列举策略的契约：放置预算放开，但字符串声明以<b>文件自身长度</b>为界。
+     *
+     * <p>这条断言替代的是「一次 OOM 复现」：第 76 路审查实测，若列举退回
+     * {@code BlueprintDecodePolicy.permissive()}，一份 19 字节、声明 1.5 GiB 的伪造件会让 {@code list()}
+     * 按声明分配并抛 {@code OutOfMemoryError}（96m 与 512m 两种堆下都复现）。纯靠端到端用例守不住它
+     * ——堆足够大时那次分配会「成功」，随后因字节不足抛 IOException，条目照样回退成 header=null，
+     * 看起来一切正常。</p>
+     */
+    @Test
+    public void listingPolicyBoundsStringDeclarationsByTheFileItself() {
+        BlueprintDecodePolicy policy = ClientDecodePolicies.listingRead(19L);
+        assertEquals(19L, policy.getMaxStringBytes());
+        assertEquals(19L, policy.getMaxTotalStringBytes());
+        // 巨构头部仍须读得出：除字符串字节外的九项一律放开。
+        assertEquals(Long.MAX_VALUE, policy.getMaxDimension());
+        assertEquals(Long.MAX_VALUE, policy.getMaxCellCount());
+        assertEquals(Long.MAX_VALUE, policy.getMaxTotalStates());
+
+        assertThrows(IllegalArgumentException.class, () -> ClientDecodePolicies.listingRead(-1L));
+    }
+
+    @Test
+    public void forgedStringDeclarationsAreRejectedBeforeAnyAllocation() throws Exception {
+        Path game = temporaryFolder.newFolder("forged-game").toPath();
+        Path directory = blueprintDirectory(game);
+        Files.createDirectories(directory);
+        byte[] forged = forgedHeaderBytes();
+        Path path = directory.resolve("forged.qzbp");
+        Files.write(path, forged);
+        BlueprintFileLoader loader = new BlueprintFileLoader(game);
+        Entry entry = loader.list().getEntries().get(0);
+
+        assertEquals((long) forged.length, entry.getByteLength());
+        assertNull("声明长度远超载体时必须被拒（header 归 null），不得按声明分配", entry.getHeader());
+    }
+
+    /**
+     * 载体只有十余字节、却声明一个 1.5 GiB 的 id 字符串的伪造 QZBP 头部。
+     *
+     * <p>声明值刻意落在 {@code [fileBytes, Integer.MAX_VALUE]} 区间：超过 int 域的声明会被
+     * {@code readString} 的容量判据先挡下，那样就测不到「上界是否真的生效」。</p>
+     */
+    private static byte[] forgedHeaderBytes() {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        out.write('Q');
+        out.write('Z');
+        out.write('B');
+        out.write('P');
+        out.write(3); // FORMAT_VERSION
+        long declared = 1610612736L; // 1.5 GiB
+        while (declared >= 0x80L) {
+            out.write((int) (declared & 0x7FL) | 0x80);
+            declared >>>= 7;
+        }
+        out.write((int) declared);
+        return out.toByteArray();
     }
 
     @Test

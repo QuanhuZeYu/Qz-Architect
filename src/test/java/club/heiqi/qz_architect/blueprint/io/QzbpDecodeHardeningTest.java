@@ -75,8 +75,13 @@ public class QzbpDecodeHardeningTest {
             () -> QzbpCodec.read(new ByteArrayInputStream(encoded), PlacementBlueprints.decodePolicy()));
     }
 
+    /**
+     * wire 上的 TE payload 上限属 decode policy 十项之一：超限要报「可调大限额解决」（TOO_LARGE），
+     * 不是「畸形输入」。第 76 路审查实证过两者对玩家的指引方向相反：报畸形时文案让玩家调小
+     * maxQzbpBytes/maxNbtDepth，而真正该调的是 maxTileEntityPayloadBytes。
+     */
     @Test
-    public void tileEntityPayloadBeyondPolicyIsMalformed() throws Exception {
+    public void tileEntityPayloadBeyondPolicyIsTooLarge() throws Exception {
         byte[] encoded = encode(blueprint(1, 1, 1, "test:te", "Te", new TileEntityData(new byte[8])));
         BlueprintDecodePolicy tiny = BlueprintDecodePolicy.builder()
             .maxDimension(16)
@@ -92,7 +97,7 @@ public class QzbpDecodeHardeningTest {
             .build();
 
         assertThrows(
-            MalformedBlueprintException.class,
+            BlueprintTooLargeException.class,
             () -> QzbpCodec.read(new ByteArrayInputStream(encoded), tiny));
     }
 
