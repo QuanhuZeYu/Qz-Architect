@@ -13,9 +13,7 @@ import org.lwjgl.input.Keyboard;
 
 import club.heiqi.qz_architect.QzArchitect;
 import club.heiqi.qz_architect.blueprint.capture.BlueprintCaptureAdapters;
-import club.heiqi.qz_architect.blueprint.capture.CaptureSelectionLimits;
 import club.heiqi.qz_architect.blueprint.capture.DenseBlueprintCellSource;
-import club.heiqi.qz_architect.blueprint.io.BlueprintDecodePolicy;
 import club.heiqi.qz_architect.blueprint.io.QzbpBinaryCodec;
 import club.heiqi.qz_architect.blueprint.model.BlueprintHeader;
 import club.heiqi.qz_architect.blueprint.model.BlueprintNameRules;
@@ -27,7 +25,6 @@ import club.heiqi.qz_architect.client.capture.CapturePreviewSession;
 import club.heiqi.qz_architect.client.capture.CaptureRegion;
 import club.heiqi.qz_architect.client.config.QzArchitectClientConfig;
 import club.heiqi.qz_architect.client.screen.BlueprintNameScreen;
-import club.heiqi.qz_architect.integration.ServerPlacementConfig;
 import club.heiqi.qz_architect.integration.minecraft.LegacyBlockStateAdapter;
 import club.heiqi.qz_architect.integration.minecraft.MinecraftTileEntityDataAdapter;
 import club.heiqi.qz_architect.integration.minecraft.MinecraftWorldCaptureSource;
@@ -266,9 +263,6 @@ public final class ClientBlueprintCaptureController {
                 hit.blockX,
                 hit.blockY,
                 hit.blockZ);
-            if (!acceptsSelectionSize(region)) {
-                return;
-            }
             previewSession.begin(new CapturePreview(world, world.provider.dimensionId, region));
             notifyPlayer("qz_architect.capture.preview_ready", region.sizeX(), region.sizeY(), region.sizeZ());
             setStatus(I18n.format(
@@ -285,60 +279,12 @@ public final class ClientBlueprintCaptureController {
         }
     }
 
-    /**
-     * 受理期尺寸预检。
-     *
-     * <p>只在<b>单人集成服务器</b>下判定：那时服务端解码策略就是本机配置里的那一份，可以准确拒绝，
-     * 免得用户白等一轮采样、还留下一份永远放不下的蓝图。多人服务器读不到对端配置，这里不猜——
-     * 留给服务端在放置受理时按它自己的限额拒绝（客户端读数已标注「以服务端为准」）。</p>
-     *
-     * @return 是否继续进入预览
-     */
-    private boolean acceptsSelectionSize(CaptureRegion region) {
-        // 尺寸 / 单元上限只有单人时才知道（服务端解码策略就在本机配置文件里）；多人读不到对端配置，
-        // 用 permissive 跳过这两项——把服务端放宽过的选区误拒，比「多采样一轮」更糟。
-        BlueprintDecodePolicy policy = minecraft.isSingleplayer()
-            ? ServerPlacementConfig.decodePolicy()
-            : BlueprintDecodePolicy.permissive();
-        // 字节上限走既有的「本地意愿与服务端生效值取更严」口径：它不依赖对端配置也能给出保守值。
-        long maxBytes = ClientBlueprintLimitSync.preflightMaxBytes();
-        CaptureSelectionLimits.Verdict verdict = CaptureSelectionLimits.check(
-            region.sizeX(), region.sizeY(), region.sizeZ(), maxBytes, policy);
-        if (verdict == CaptureSelectionLimits.Verdict.ACCEPTED) {
-            return true;
-        }
-        setStatus("");
-        long cellCount = CaptureSelectionLimits.cellCount(
-            region.sizeX(), region.sizeY(), region.sizeZ());
-        // 结构化现场：中文文案是给人看的，这一行是给日志与复现看的（2026-09-19 实机反馈的教训——
-        // 创建被拒时只有聊天栏有文案、日志零命中，诊断只能靠口述）。
-        QzArchitect.LOG.warn(
-            "Capture selection rejected: verdict={} region={}x{}x{} cells={} maxDimension={} maxCellCount={} maxBytes={}",
-            verdict, region.sizeX(), region.sizeY(), region.sizeZ(), cellCount,
-            policy.getMaxDimension(), policy.getMaxCellCount(), maxBytes);
-        switch (verdict) {
-            case TOO_LARGE_DIMENSION:
-                notifyPlayer(
-                    "qz_architect.capture.limit_dimension",
-                    Long.valueOf(CaptureSelectionLimits.largestDimension(
-                        region.sizeX(), region.sizeY(), region.sizeZ())),
-                    Long.valueOf(policy.getMaxDimension()));
-                break;
-            case TOO_MANY_CELLS:
-                notifyPlayer(
-                    "qz_architect.capture.limit_cells",
-                    Long.valueOf(cellCount),
-                    Long.valueOf(policy.getMaxCellCount()));
-                break;
-            default:
-                notifyPlayer(
-                    "qz_architect.capture.limit_bytes",
-                    Long.valueOf(CaptureSelectionLimits.minimumBytes(cellCount)),
-                    Long.valueOf(maxBytes));
-                break;
-        }
-        return false;
-    }
+    // 创建与放置解耦（2026-09-19 用户裁定：巨构不设上限）。这里此前按「放置解码策略 + 可发送字节上限」
+    // 预检选区（CaptureSelectionLimits），理由是「放不下的蓝图别白采样」。裁定后该理由不再成立：蓝图能建、
+    // 能存、能按 id 下载，能不能放置由放置受理按它自己的预算回答，因此创建侧不再有任何尺寸 / 单元 / 字节预检
+    // （服务端生成侧与入库侧本来也不设上限，已核）。放置侧保护未被削弱：ServerProjectionRegistry 仍按
+    // decodePolicy 拒绝超限档案（BLUEPRINT_TOO_LARGE）。
+
 
     private void confirmPreview(final WorldClient world) {
         CapturePreview currentPreview = previewSession.getPreview();
