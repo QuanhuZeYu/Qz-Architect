@@ -170,6 +170,36 @@ public final class BlueprintCaptureProtocol {
     }
 
     /**
+     * 失败回执要用的网络错误码（客户端据此区分「服务端拒绝」与「传输失败」）。
+     *
+     * <p>搬进协议类而不是留在网络层：这是<b>协议面的约定</b>，而且必须逐码覆盖——漏一个新码会在回执
+     * 组装时抛 {@code IllegalArgumentException}，把一次本可读懂的拒绝变成服务端内部错误
+     * （第 78 路 F78-7 实测：把新码全改成 200 也是全仓零红）。</p>
+     *
+     * @param status 失败状态码
+     * @return 网络错误码
+     */
+    public static int errorCode(Status status) {
+        switch (status) {
+            case INVALID_REQUEST:
+                return 400;
+            case OWNER_ONLY:
+                return 403;
+            case WORLD_CHANGED:
+            case CHUNK_UNLOADED:
+            case CHUNK_LOAD_TIMEOUT:
+            case CHUNK_READ_FAILED:
+            case CHUNK_BUDGET_EXCEEDED:
+                return 409;
+            case CAPTURE_FAILED:
+            case NETWORK_FAILED:
+                return 500;
+            default:
+                throw new IllegalArgumentException("Status is not a capture failure: " + status);
+        }
+    }
+
+    /**
      * 编码失败回执正文。
      *
      * @param status 失败状态码（不得为 {@link Status#SUCCESS}）
@@ -202,6 +232,11 @@ public final class BlueprintCaptureProtocol {
             throw new IOException("Empty capture failure body");
         }
         Status status = Status.fromWire(parts[0]);
+        if (status == Status.SUCCESS) {
+            // FailureReply 的构造器会抛 IllegalArgumentException（未检查）；本方法的契约是
+            // IOException，不能让一种畸形正文以另一种异常类型逃出去（第 78 路 F78-12）
+            throw new IOException("Capture failure body must not carry SUCCESS: " + body);
+        }
         if (parts.length == 1) {
             return new FailureReply(status, ResultDetail.none());
         }

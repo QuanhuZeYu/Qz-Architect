@@ -94,7 +94,14 @@ public final class ChunkSupply {
         BUDGET_EXCEEDED
     }
 
-    /** 需求在读数里的归属桶。**单调**：进入 READY / FAILED 后不回退，每个区块列最多计一次。 */
+    /**
+     * 需求在读数里的归属桶。
+     *
+     * <p><b>每个区块列在任一时刻只属于一个桶，且只在「失败」时允许从 READY 迁到 FAILED</b>：
+     * 一条列已经就绪过、后来又被判定给不出来时，读数必须跟着结论走——否则 HUD 会显示「全部就绪」
+     * 而捕获其实已经失败（第 78 路 F78-1）。除这一次迁移外，桶只前进不回退，所以「读过的列不退数」
+     * 这条单调性仍然成立。</p>
+     */
     private enum Bucket {
         PENDING,
         READY,
@@ -223,8 +230,8 @@ public final class ChunkSupply {
     private final Map<Long, Demand> active = new LinkedHashMap<Long, Demand>();
     /** 已结算且读出结论的列（保证读数单调、每列只计一次）。 */
     private final Set<Long> settledReady = new HashSet<Long>();
-    /** 已结算且判为失败的列。 */
-    private final Set<Long> settledFailed = new HashSet<Long>();
+    /** 已结算且判为失败的列 → 失败原因（原因必须一起记住：重登记时改写原因会给玩家错误的排查方向）。 */
+    private final Map<Long, Failure> settledFailed = new LinkedHashMap<Long, Failure>();
 
     private long readyCount;
     private long loadingCount;
@@ -294,10 +301,10 @@ public final class ChunkSupply {
             // 这一列早就在读数里计过「已就绪」：再需求不得重复计数，可用性则重新判定
             created.bucket = Bucket.READY;
             created.conclusion = Conclusion.PENDING;
-        } else if (settledFailed.contains(key)) {
+        } else if (settledFailed.containsKey(key)) {
             created.bucket = Bucket.FAILED;
             created.conclusion = Conclusion.FAILED;
-            created.failure = Failure.READ_FAILED;
+            created.failure = settledFailed.get(key);
         } else if (platform.providerAvailable() && platform.loaded(chunkX, chunkZ)) {
             // 本来就在内存里：当场给结论，而且这份可用性不是本作业挣来的——释放时不得标记卸载
             created.bucket = Bucket.READY;
@@ -343,7 +350,8 @@ public final class ChunkSupply {
         } else if (demand.bucket == Bucket.READY) {
             settledReady.add(Long.valueOf(key));
         } else {
-            settledFailed.add(Long.valueOf(key));
+            settledFailed.put(
+                Long.valueOf(key), demand.failure == null ? Failure.READ_FAILED : demand.failure);
         }
     }
 
@@ -447,6 +455,14 @@ public final class ChunkSupply {
         if (demand.bucket == Bucket.PENDING) {
             demand.bucket = Bucket.FAILED;
             loadingCount--;
+            failedCount++;
+        } else if (demand.bucket == Bucket.READY) {
+            // 曾经就绪过、这次又失败：读数必须跟着结论走。任何两趟扫描都会命中这条路径
+            //（前一趟读过的列，后一趟回来时又被判定失败）。不改的话 HUD 会显示「全部就绪」，
+            // 而聊天栏已经在报某个区块超时失败，用它算出来的「预计剩余」还是 0
+            // ——第 78 路 F78-1 的阻塞项。
+            demand.bucket = Bucket.FAILED;
+            readyCount--;
             failedCount++;
         }
         if (firstFailure == null) {

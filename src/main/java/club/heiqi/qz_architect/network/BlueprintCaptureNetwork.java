@@ -288,7 +288,7 @@ public final class BlueprintCaptureNetwork {
         ResultDetail detail) {
         try {
             context.reply(NetResponse.of(
-                errorCode(status),
+                BlueprintCaptureProtocol.errorCode(status),
                 NetBody.text(BlueprintCaptureProtocol.encodeFailure(status, detail))));
         } catch (RuntimeException failure) {
             QzArchitect.LOG.error("Could not send server-authoritative capture failure " + status, failure);
@@ -301,26 +301,6 @@ public final class BlueprintCaptureNetwork {
             context.fail(failure);
         } catch (RuntimeException failFailure) {
             QzArchitect.LOG.error("Could not terminate failed server-authoritative capture Stream", failFailure);
-        }
-    }
-
-    private static int errorCode(Status status) {
-        switch (status) {
-            case INVALID_REQUEST:
-                return 400;
-            case OWNER_ONLY:
-                return 403;
-            case WORLD_CHANGED:
-            case CHUNK_UNLOADED:
-            case CHUNK_LOAD_TIMEOUT:
-            case CHUNK_READ_FAILED:
-            case CHUNK_BUDGET_EXCEEDED:
-                return 409;
-            case CAPTURE_FAILED:
-            case NETWORK_FAILED:
-                return 500;
-            default:
-                throw new IllegalArgumentException("Status is not a capture failure: " + status);
         }
     }
 

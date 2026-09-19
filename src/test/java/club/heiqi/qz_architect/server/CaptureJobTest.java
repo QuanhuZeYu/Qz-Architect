@@ -1,6 +1,7 @@
 package club.heiqi.qz_architect.server;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
@@ -8,7 +9,9 @@ import static org.junit.Assert.assertTrue;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -60,6 +63,10 @@ public class CaptureJobTest {
         /** 「就是拿不到」的区块：加载调用返回了，但它依然不可读。 */
         private final Set<Long> unreachableChunks = new HashSet<Long>();
         private final Set<Long> loadedByJob = new HashSet<Long>();
+        /** 被作业标记卸载的列：三条收尾路径是否真的释放，全靠它断言（第 78 路 F78-4）。 */
+        private final List<Long> unloadCalls = new ArrayList<Long>();
+        /** 真正发起过的区块加载：同一列被加载多次就是「中途释放过」的证据（第 78 路 M1）。 */
+        private final List<Long> loadCalls = new ArrayList<Long>();
         private int sourceReads;
         private Status scopeFailure;
         private BlueprintHeader sourceHeader;
@@ -105,12 +112,13 @@ public class CaptureJobTest {
 
             @Override
             public void load(int chunkX, int chunkZ) {
+                loadCalls.add(Long.valueOf(key(chunkX, chunkZ)));
                 loadedByJob.add(Long.valueOf(key(chunkX, chunkZ)));
             }
 
             @Override
             public void markUnload(int chunkX, int chunkZ) {
-                // 桩没有世界可污染：卸载纪律由 ChunkSupplyTest 用卸载记账覆盖
+                unloadCalls.add(Long.valueOf(key(chunkX, chunkZ)));
             }
 
             @Override
@@ -274,8 +282,10 @@ public class CaptureJobTest {
 
         assertEquals(BlueprintJobStage.FAILED, job.stage());
         assertEquals(Status.CHUNK_READ_FAILED, recorder.result.getStatus());
-        assertEquals("失败位置必须指向跨出去的那一块",
+        assertEquals("失败位置必须指向跨出去的那一块（X）",
             1 * CubicCell.EDGE + CubicCell.EDGE / 2, recorder.result.getDetail().getX());
+        assertEquals("失败位置必须指向跨出去的那一块（Z）",
+            1 * CubicCell.EDGE + CubicCell.EDGE / 2, recorder.result.getDetail().getZ());
         assertEquals("区块确认不了就绝不能读世界", readsBefore, environment.sourceReads);
         assertNull("不得产出残缺蓝图", recorder.result.takeShards());
     }
@@ -344,6 +354,65 @@ public class CaptureJobTest {
         assertEquals(BlueprintJobStage.FAILED, job.stage());
         assertEquals(Status.CHUNK_READ_FAILED, recorder.result.getStatus());
         assertNull("失败回执不得带片存储", recorder.result.takeShards());
+    }
+
+    /**
+     * 三条收尾路径都必须释放还持有的区块列。
+     *
+     * <p>第 78 路 F78-4 实测：把 `releaseActiveColumns()` 从成功路径 / 取消路径 / finish 任意一处删掉，
+     * 全仓 643 例零反应——而漏释放意味着那一列不再被标记卸载、会一直留在世界里。缺口成因是两侧用例
+     * 互相推诿：本类的桩 `markUnload` 曾经是空实现，而 `ChunkSupplyTest` 只管供给层自己的 release。</p>
+     */
+    @Test
+    public void successAndCancellationBothReleaseTheColumnsStillHeld() throws IOException {
+        StubEnvironment success = new StubEnvironment();
+        success.chunksPreloaded = false;
+        Recorder successRecorder = new Recorder();
+        drive(new CaptureJob(request(16), 64, () -> false, successRecorder, success), 32);
+        assertEquals(Status.SUCCESS, successRecorder.result.getStatus());
+        assertFalse("成功路径不得留下未释放的区块列", success.unloadCalls.isEmpty());
+
+        StubEnvironment cancelled = new StubEnvironment();
+        cancelled.chunksPreloaded = false;
+        AtomicBoolean cancelledFlag = new AtomicBoolean(false);
+        Recorder cancelRecorder = new Recorder();
+        CaptureJob job = new CaptureJob(request(16), 64, () -> cancelledFlag.get(), cancelRecorder, cancelled);
+        job.step();   // 进入编码并登记需求
+        job.step();   // 把这一格要用的区块列准备好（此后归本作业持有）
+        job.step();   // 读掉第一格
+        cancelledFlag.set(true);
+        job.step();
+
+        assertEquals(BlueprintJobStage.CANCELLED, job.stage());
+        assertFalse("取消路径也必须释放还持有的区块列", cancelled.unloadCalls.isEmpty());
+    }
+
+    /**
+     * 不再需要的列必须在作业<b>进行中</b>就释放。
+     *
+     * <p>第 78 路 M1 实测：把差分改成「只登记不释放」之后，`maxResidentChunks=8` 下 16 列的小捕获从
+     * 34 tick 成功退化成 196 tick 超时失败——驻留只增不减会把持有限额钉死。Y 方向的格会回到同一批
+     * 区块列，所以「中途释放过」的可观察后果就是同一个列被加载不止一次。</p>
+     */
+    @Test
+    public void columnsNoLongerNeededAreReleasedWhileTheJobRuns() throws IOException {
+        StubEnvironment environment = new StubEnvironment();
+        environment.chunksPreloaded = false;
+        Recorder recorder = new Recorder();
+        drive(new CaptureJob(request(32), 64, () -> false, recorder, environment), 64);
+
+        assertEquals(Status.SUCCESS, recorder.result.getStatus());
+        assertTrue("作业中途必须释放不再需要的列（32³ 只覆盖 4 个区块列，重复加载就是释放真的发生过的证据），"
+            + "loadCalls=" + environment.loadCalls.size(), environment.loadCalls.size() > 4);
+    }
+
+    /** 供给层的四种失败原因必须一一映射到四个状态码：漏一个分支就会把原因归错（第 78 路 F78-5）。 */
+    @Test
+    public void everySupplyFailureMapsToItsOwnStatus() {
+        assertEquals(Status.CHUNK_UNLOADED, CaptureJob.chunkFailureStatus(ChunkSupply.Failure.PROVIDER_UNAVAILABLE));
+        assertEquals(Status.CHUNK_READ_FAILED, CaptureJob.chunkFailureStatus(ChunkSupply.Failure.READ_FAILED));
+        assertEquals(Status.CHUNK_LOAD_TIMEOUT, CaptureJob.chunkFailureStatus(ChunkSupply.Failure.TIMEOUT));
+        assertEquals(Status.CHUNK_BUDGET_EXCEEDED, CaptureJob.chunkFailureStatus(ChunkSupply.Failure.BUDGET_EXCEEDED));
     }
 
     /** 区块提供者缺失：同样落 CHUNK_UNLOADED（与「查询不到区块」区分在端口内部，行为与既有实现一致）。 */

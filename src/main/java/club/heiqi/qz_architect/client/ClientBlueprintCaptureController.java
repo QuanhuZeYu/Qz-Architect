@@ -539,35 +539,12 @@ public final class ClientBlueprintCaptureController {
      * 「需要报告失败和原因，追踪它」的落点。</p>
      */
     private void notifyCaptureFailure(Status status, ResultDetail detail) {
-        String key = failureMessageKey(status);
+        String key = CaptureFailureText.messageKey(status);
         if (detail != null && detail.getKind() == ResultDetail.Kind.POSITION) {
             notifyPlayer(key,
                 Integer.valueOf(detail.getX()), Integer.valueOf(detail.getY()), Integer.valueOf(detail.getZ()));
         } else {
             notifyPlayer(key);
-        }
-    }
-
-    /**
-     * 服务端拒绝原因 → 玩家文案键。
-     *
-     * <p>逐个列全而不是「default 兜底一类」：新增状态码时编译器不会提醒，但<b>审查会</b>——留一个
-     * default 只会让新码静默退化成通用文案，正是这次要修掉的东西。</p>
-     */
-    private static String failureMessageKey(Status status) {
-        switch (status) {
-            case CHUNK_UNLOADED:
-                return "qz_architect.capture.chunk_unavailable";
-            case CHUNK_LOAD_TIMEOUT:
-                return "qz_architect.capture.chunk_load_timeout";
-            case CHUNK_READ_FAILED:
-                return "qz_architect.capture.chunk_read_failed";
-            case CHUNK_BUDGET_EXCEEDED:
-                return "qz_architect.capture.chunk_budget_exceeded";
-            case WORLD_CHANGED:
-                return "qz_architect.capture.world_changed";
-            default:
-                return "qz_architect.capture.server_failed";
         }
     }
 

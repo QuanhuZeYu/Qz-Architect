@@ -521,6 +521,58 @@ public class ChunkSupplyTest {
         Assert.assertEquals(64L, snapshot.waiting());
     }
 
+    /**
+     * 已经就绪过的列再次失败时，读数必须跟着结论走。
+     *
+     * <p>第 78 路 F78-1 的阻塞项：任何两趟扫描都会命中这条路径（前一趟读过的列，后一趟回来时又被判定
+     * 失败）。旧实现只在「尚未就绪」时给 failed 计数，于是 HUD 会显示「全部就绪」而聊天栏已经在报某个
+     * 区块超时——用它算「预计剩余」还会算出 0。</p>
+     */
+    @Test
+    public void aColumnThatFailsAfterBeingReadyLeavesTheReadyBucket() {
+        FakePlatform platform = new FakePlatform();
+        platform.generated.add(Long.valueOf(key(0, 0)));
+        FakeClock clock = new FakeClock();
+        ChunkSupply supply = supply(platform, clock);
+
+        supply.demand(0, 0);
+        supply.advance(defaults());
+        supply.release(0, 0);
+        Assert.assertEquals(1L, supply.snapshot().ready());
+
+        // 第二趟又需要这一列，而这次它没能按时准备好
+        ChunkSupply.Demand again = supply.demand(0, 0);
+        clock.now += TIMEOUT;
+        supply.advance(defaults());
+
+        Assert.assertEquals(ChunkSupply.Conclusion.FAILED, again.conclusion());
+        Assert.assertEquals(ChunkSupply.Failure.TIMEOUT, again.failure());
+        ChunkSupply.Snapshot snapshot = supply.snapshot();
+        Assert.assertEquals("失败的那一列必须离开「已就绪」桶", 0L, snapshot.ready());
+        Assert.assertEquals(1L, snapshot.failed());
+        Assert.assertEquals(0L, snapshot.loading());
+        Assert.assertEquals(63L, snapshot.waiting());
+    }
+
+    /** 失败原因必须跟着坐标一起记住：重登记时改写成别的码会给玩家错误的排查方向（第 78 路 F78-2）。 */
+    @Test
+    public void aFailedColumnRemembersWhyItFailed() {
+        FakePlatform platform = new FakePlatform();
+        FakeClock clock = new FakeClock();
+        ChunkSupply supply = supply(platform, clock);
+
+        supply.demand(0, 0);
+        clock.now += TIMEOUT;
+        supply.advance(defaults());
+        Assert.assertEquals(ChunkSupply.Failure.TIMEOUT, supply.firstFailure().failure());
+        supply.release(0, 0);
+
+        ChunkSupply.Demand again = supply.demand(0, 0);
+        Assert.assertEquals(ChunkSupply.Conclusion.FAILED, again.conclusion());
+        Assert.assertEquals("重登记必须沿用真实原因，不得改写成 READ_FAILED",
+            ChunkSupply.Failure.TIMEOUT, again.failure());
+    }
+
     /** 选区尺寸按区块列数算，且不受推进进度影响（巨构要能在开始前就告诉玩家总数）。 */
     @Test
     public void selectionSizeIsCountedInChunkColumns() {

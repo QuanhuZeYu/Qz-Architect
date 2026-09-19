@@ -31,6 +31,14 @@ import net.minecraft.world.gen.ChunkProviderServer;
  * 「读到的是磁盘上原本那一份」——磁盘上已生成但读不出来的区块会被静默重新生成。这是原版行为、不是本层
  * 引入的，但创建侧若要区分「世界原状」与「重新生成的地形」，得自己另找判据（例如比较生成计数突变）。</p>
  *
+ * <p><b>两条尚未实测、但会影响本层行为的原版事实（第 78 路登记，均为推断）</b>：
+ * ① {@code ChunkProviderServer.unloadQueuedChunks} 对每个待卸载区块无条件走 {@code safeSaveChunk}
+ * （没有 {@code isModified} 判定），所以本层「读完即标记卸载」的频次会放大「无改动区块被反复落盘」
+ * 的代价——这是原版行为、不是本层引入的，但本层让它发生得更频繁。
+ * ② 原版在玩家传送维度 / 位置的路径上会调用 {@code unloadAllChunks()}（第 78 路实测指向
+ * {@code PlayerManager:92}），它会把本作业正持有的列一并标记卸载；本层下一次 {@code load()} 会撤销
+ * 标记，代价是那一轮多一次读盘。两条都登记在此，以免后续把现象读成供给层的缺陷。</p>
+ *
  * <p><b>为什么不做 region 文件存在性缓存</b>：本次捕获自己就会生成区块、从而新建 region 文件，
  * 静态缓存必须有失效通道才不会给出错判；而每次 {@code File.isFile()} 只是一次 stat，供给层也只在
  * 单个未就绪区块上调用它（每 tick 至多 {@code chunksPerTick} 次），不值得为此引入缓存与其失效纪律。</p>

@@ -290,8 +290,6 @@ public final class ServerBlueprintCaptureManager {
         private final Set<Long> cellColumns = new HashSet<Long>();
 
         private final JobLifecycle lifecycle = new JobLifecycle(BlueprintJobStage.CREATED);
-        /** 已经为哪一格登记过需求（同一格让出过 tick 后再回来时不得重复 demand）。 */
-        private long activatedCell = -1L;
         private long cellIndex;
 
         // 可见性为包内（而非 private）：同包的 CaptureJobTest 要驱动真实作业跑完整流程
@@ -422,15 +420,12 @@ public final class ServerBlueprintCaptureManager {
          * 语义，而相邻 cell 通常共用 1~4 个区块列；全量重登记会把共用列反复释放又登记，凭空多出
          * 「标记卸载 → 撤销卸载」的往返。差分只动真正变化的列。</p>
          *
-         * <p><b>同一格可能回来多次</b>：供给层没就绪时本格会让出 tick，下一 tick 再进 {@code captureCell}。
-         * 需求早就登记过了，再 demand 一次会把引用计数钉住（第 77 路处置时踩过的坑：demand 是计数语义，
-         * 不能当查询用），所以用 {@link #activatedCell} 挡住。</p>
+         * <p><b>同一格会回来多次</b>：供给层没就绪时本格会让出 tick，下一 tick 再进 {@code captureCell}。
+         * 这不构成问题——差分是<b>幂等</b>的：{@code activeColumns} 里已经有该格需要的列时既不会重复
+         * demand，也不会误释放（第 78 路实测：早先那个「已处理过的格直接跳过」的守卫删掉后行为完全不变，
+         * 属于无用状态）。</p>
          */
         private void activateCellColumns(long index) {
-            if (activatedCell == index) {
-                return;
-            }
-            activatedCell = index;
             cellColumns.clear();
             long localMinX = header.getCellX(index) * CubicCell.EDGE;
             long localMinZ = header.getCellZ(index) * CubicCell.EDGE;
@@ -469,7 +464,6 @@ public final class ServerBlueprintCaptureManager {
             }
             activeColumns.clear();
             cellColumns.clear();
-            activatedCell = -1L;
         }
 
         /**
@@ -478,7 +472,7 @@ public final class ServerBlueprintCaptureManager {
          * <p>细分码是裁定 ③「需要报告失败和原因，追踪它」的落点：旧的 {@code CHUNK_UNLOADED} 一个粗码
          * 同时兼任「没加载」「没生成」「加载失败」三种语义，玩家只能翻日志才知道是哪一种。</p>
          */
-        private static Status chunkFailureStatus(ChunkSupply.Failure failure) {
+        static Status chunkFailureStatus(ChunkSupply.Failure failure) {
             switch (failure) {
                 case PROVIDER_UNAVAILABLE:
                     return Status.CHUNK_UNLOADED;

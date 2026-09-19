@@ -54,6 +54,26 @@ public class BlueprintCaptureProtocolTest {
         assertThrows(IOException.class, () -> BlueprintCaptureProtocol.decodeFailure("CHUNK_READ_FAILED a b c"));
     }
 
+    /**
+     * 每个失败码都必须有网络错误码。
+     *
+     * <p>第 78 路 F78-7 实测：把四个新码的映射全改成 200，全仓 643 例零反应——而漏一个码会在回执组装时
+     * 抛 {@code IllegalArgumentException}，把一次本可读懂的拒绝变成服务端内部错误。</p>
+     */
+    @Test
+    public void everyFailureStatusHasANetworkErrorCode() {
+        assertEquals(400, BlueprintCaptureProtocol.errorCode(Status.INVALID_REQUEST));
+        assertEquals(403, BlueprintCaptureProtocol.errorCode(Status.OWNER_ONLY));
+        assertEquals(409, BlueprintCaptureProtocol.errorCode(Status.WORLD_CHANGED));
+        assertEquals(409, BlueprintCaptureProtocol.errorCode(Status.CHUNK_UNLOADED));
+        assertEquals(409, BlueprintCaptureProtocol.errorCode(Status.CHUNK_LOAD_TIMEOUT));
+        assertEquals(409, BlueprintCaptureProtocol.errorCode(Status.CHUNK_READ_FAILED));
+        assertEquals(409, BlueprintCaptureProtocol.errorCode(Status.CHUNK_BUDGET_EXCEEDED));
+        assertEquals(500, BlueprintCaptureProtocol.errorCode(Status.CAPTURE_FAILED));
+        assertEquals(500, BlueprintCaptureProtocol.errorCode(Status.NETWORK_FAILED));
+        assertThrows(IllegalArgumentException.class, () -> BlueprintCaptureProtocol.errorCode(Status.SUCCESS));
+    }
+
     /** SUCCESS 不能当失败回执：它没有失败语义，编码出来会让客户端把成功读成失败。 */
     @Test
     public void successIsNeverEncodedAsAFailureReply() {
