@@ -10,6 +10,7 @@ import club.heiqi.config.runtime.ConfigManager;
 import club.heiqi.config.runtime.DraftBuffer;
 import club.heiqi.config.runtime.SaveOutcome;
 import club.heiqi.qz_architect.QzArchitect;
+import club.heiqi.qz_architect.blueprint.transfer.ShardRetryPolicy;
 import club.heiqi.qz_architect.integration.ConfigDiskRepair;
 import club.heiqi.uilib.ui.reactive.ReadableSignal;
 import club.heiqi.uilib.ui.reactive.Signal;
@@ -21,12 +22,12 @@ import club.heiqi.uilib.ui.reactive.Signal;
  * <p>真源是客户端 config 目录下的 {@value #YAML_FILE_NAME}，由 {@code ClientProxy.preInit} 经 Forge 的
  * {@code event.getModConfigurationDirectory()} 传入。与服务端限额文件 {@code qz_architect.yaml} 分开的理由
  * 是保存域而不是整洁度：UILib 配置页的一次保存会把整份草稿写回<b>本 manager 的那一个文件</b>，若 client 与
- * server 同文件，客户端界面上的一次「保存」就会重写 12 项服务端解码限额（既有契约里限额的写入口只有指令
+ * server 同文件，客户端界面上的一次「保存」就会重写 13 项服务端解码限额（既有契约里限额的写入口只有指令
  * {@code /qz_architect config}），联机客户端还会把本地那份对服务器无效的副本呈现成可编辑的限额；单机时
  * 集成服务端与客户端共用同一个 config 目录，分开存储同样让两侧的权威互不触碰。服务端读取语义、文件形态与
- * 12 键行为因此完全不受本次新增影响。</p>
+ * 13 键行为因此完全不受本次新增影响。</p>
  *
- * <h3>读值语义（与服务端 12 键同口径）</h3>
+ * <h3>读值语义（与服务端 13 键同口径）</h3>
  * <p>取值范围真源是 {@link QzArchitectClientConfigSchema}：读不到、不是 INTEGER 的 {@link Long}、越界一律
  * <b>逐键</b>回落内置默认并留 WARN，不牵连同一文件里的其它键，也不把「读不到」当成 0 / false。
  * 磁盘上的非整数值（小数 / 超出 64 位域）在加载期就被 UILib 的 INTEGER 严格读挡下，不会以非法形态进入
@@ -193,6 +194,30 @@ public final class QzArchitectClientConfig {
                 QzArchitectClientConfigSchema.MIN_MAX_BLUEPRINT_BYTES,
                 QzArchitectClientConfigSchema.MAX_MAX_BLUEPRINT_BYTES,
                 QzArchitectClientConfigSchema.DEFAULT_MAX_BLUEPRINT_BYTES);
+    }
+
+    /**
+     * 片级重传策略（S7-4）：尝试次数 / 退避基数 / 单次超时。
+     *
+     * <p>三个键各自独立回落 {@link ShardRetryPolicy} 的默认值：一个键写坏不牵连另外两个。策略对象按次读取
+     * 重建——本类不缓存它（配置的正确形态是运行内存为权威，见类注释），调用方也不得把它存成长期字段。</p>
+     *
+     * @return 片级重传策略
+     */
+    public static ShardRetryPolicy shardRetryPolicy() {
+        return ShardRetryPolicy.of(
+            intOrDefault(QzArchitectClientConfigSchema.SHARD_MAX_ATTEMPTS,
+                QzArchitectClientConfigSchema.MIN_SHARD_MAX_ATTEMPTS,
+                QzArchitectClientConfigSchema.MAX_SHARD_MAX_ATTEMPTS,
+                ShardRetryPolicy.DEFAULT_MAX_ATTEMPTS),
+            intOrDefault(QzArchitectClientConfigSchema.SHARD_BACKOFF_MILLIS,
+                QzArchitectClientConfigSchema.MIN_SHARD_BACKOFF_MILLIS,
+                QzArchitectClientConfigSchema.MAX_SHARD_BACKOFF_MILLIS,
+                (int) ShardRetryPolicy.DEFAULT_BACKOFF_BASE_MILLIS),
+            intOrDefault(QzArchitectClientConfigSchema.SHARD_TIMEOUT_MILLIS,
+                QzArchitectClientConfigSchema.MIN_SHARD_TIMEOUT_MILLIS,
+                QzArchitectClientConfigSchema.MAX_SHARD_TIMEOUT_MILLIS,
+                (int) ShardRetryPolicy.DEFAULT_TIMEOUT_MILLIS));
     }
 
     /**

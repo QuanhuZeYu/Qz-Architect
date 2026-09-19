@@ -52,6 +52,9 @@ public class QzArchitectClientConfigTest {
         "  showToasts: false",
         "  welcomeShown: false",
         "  maxBlueprintBytes: 8.388608E6",
+        "  shardMaxAttempts: 5",
+        "  shardBackoffMillis: 100",
+        "  shardTimeoutMillis: 20000",
         "") + "\n";
 
     private static File configDir;
@@ -89,6 +92,9 @@ public class QzArchitectClientConfigTest {
         assertTrue(QzArchitectClientConfig.showCaptureHud());
         assertFalse(QzArchitectClientConfig.welcomeShown());
         assertEquals("历史指数形态必须读成整数 8388608", 8388608, QzArchitectClientConfig.maxBlueprintBytes());
+        assertEquals("片级重传键必须按配置读回", 5, QzArchitectClientConfig.shardRetryPolicy().maxAttempts());
+        assertEquals(100L, QzArchitectClientConfig.shardRetryPolicy().backoffBaseMillis());
+        assertEquals(20000L, QzArchitectClientConfig.shardRetryPolicy().timeoutMillis());
 
         String repaired = readRawYaml();
         assertTrue("非整数键修复后必须落成十进制整数形态：" + repaired, repaired.contains("defaultAngleStep: 5"));
@@ -135,6 +141,26 @@ public class QzArchitectClientConfigTest {
 
         assertFalse("配置页的 range 校验必须挡住越界步长", manager.save(draft).isSuccess());
         assertEquals("被拒绝的写入不得改动生效值", 4, QzArchitectClientConfig.moveStepDefault());
+    }
+
+    /**
+     * 片级重传三键：越界写入被配置页 range 挡住，合法写入即时生效。
+     *
+     * <p>三个键是 S7-4「片级重传运行态可调」的全部入口；默认值由 {@code ShardRetryPolicy} 的回落常量持有，
+     * 本类不复制一份，避免两处真源。</p>
+     */
+    @Test
+    public void eShardRetryPolicyFollowsTheConfigurationAndRejectsOutOfRangeWrites() {
+        DraftBuffer draft = manager.openDraft();
+        draft.setDraft(path(QzArchitectClientConfigSchema.SHARD_MAX_ATTEMPTS), Long.valueOf(999));
+        assertFalse("配置页 range 必须挡住越界重试次数", manager.save(draft).isSuccess());
+        assertEquals("被拒绝的写入不得改动生效值", 5, QzArchitectClientConfig.shardRetryPolicy().maxAttempts());
+
+        write(QzArchitectClientConfigSchema.SHARD_MAX_ATTEMPTS, Long.valueOf(2));
+        write(QzArchitectClientConfigSchema.SHARD_BACKOFF_MILLIS, Long.valueOf(0));
+        assertEquals(2, QzArchitectClientConfig.shardRetryPolicy().maxAttempts());
+        assertEquals(0L, QzArchitectClientConfig.shardRetryPolicy().backoffBaseMillis());
+        assertEquals("退避基数 0 表示立即重试", 0L, QzArchitectClientConfig.shardRetryPolicy().delayMillis(3));
     }
 
     private static void write(String key, Object value) {

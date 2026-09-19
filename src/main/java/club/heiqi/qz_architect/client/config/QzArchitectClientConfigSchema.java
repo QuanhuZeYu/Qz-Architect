@@ -6,13 +6,14 @@ import java.util.Collections;
 import java.util.List;
 
 import club.heiqi.config.schema.ConfigSchema;
+import club.heiqi.qz_architect.blueprint.transfer.ShardRetryPolicy;
 import club.heiqi.qz_architect.client.placement.ClientPlacementSession;
 
 /**
  * Qz-Architect 客户端偏好 Schema（纯配置层，零 MC / LWJGL / UILib UI 依赖）。
  *
- * <p>6 个键同属 {@value #SECTION} 区块，全路径为 {@code client.<key>}。落点是<b>独立文件</b>
- * {@code config/qz_architect_client.yaml}，与承载 12 项服务端解码限额的 {@code config/qz_architect.yaml}
+ * <p>9 个键同属 {@value #SECTION} 区块，全路径为 {@code client.<key>}。落点是<b>独立文件</b>
+ * {@code config/qz_architect_client.yaml}，与承载 13 项服务端解码限额的 {@code config/qz_architect.yaml}
  * 分开存储：配置页的保存是「整份草稿写回本文件」，若两个区块同文件，客户端界面的一次保存就会重写服务端
  * 限额文件，既与「运维写入口只有指令 /qz_architect config」的既有契约冲突，也会在联机客户端上把本地那份
  * 无效副本呈现成可编辑的服务端限额；单机时集成服务端与客户端共用同一个 config 目录，分开存储同样更干净
@@ -21,7 +22,7 @@ import club.heiqi.qz_architect.client.placement.ClientPlacementSession;
  * <p><b>键类型为什么是 INTEGER / BOOLEAN</b>：三个数值键的语义都是整数（格 / 度 / 字节），
  * UILib 的 INTEGER 落盘就是十进制整数字面量（{@code 8}，不是历史 NUMBER 形态的 {@code 8.0}），与键语义同形。
  * 不选 STRING / CHOICE 的原因：UILib 的 disk 路径按字段类型做严格 NodeType 检查——STRING / CHOICE 键在手改
- * YAML 时漏写引号（{@code defaultMoveStep: 1}）会被判为类型错误并触发整份文件的坏文件恢复链（服务端 12 键
+ * YAML 时漏写引号（{@code defaultMoveStep: 1}）会被判为类型错误并触发整份文件的坏文件恢复链（服务端 13 键
  * 与这里同规）。「是不是整数值」由 UILib 的 {@code IntegerCodec} 判读：整数值形态（{@code 8} / {@code 8.0}，
  * 历史 NUMBER 落盘留下的旧形态）读成同一 {@link Long}，小数 / 超 64 位域判读失败。
  * 面板的档位表由 {@link #ladderWith} 把配置值
@@ -49,6 +50,17 @@ public final class QzArchitectClientConfigSchema {
     public static final String WELCOME_SHOWN = "welcomeShown";
     /** 客户端愿意发送的蓝图字节上限键（实际生效值还要与服务端 {@code maxQzbpBytes} 取更小者）。 */
     public static final String MAX_BLUEPRINT_BYTES = "maxBlueprintBytes";
+    /**
+     * 片级重传的最大尝试次数键（S7-4）。
+     *
+     * <p>三个片级重传键共同组成 {@link ShardRetryPolicy}：尝试次数 / 退避基数 / 单次超时。默认值直接引用
+     * {@link ShardRetryPolicy} 的回落常量，避免「配置默认」与「策略默认」变成两处真源。</p>
+     */
+    public static final String SHARD_MAX_ATTEMPTS = "shardMaxAttempts";
+    /** 片级重传的退避基数（毫秒）键；0 = 立即重试。 */
+    public static final String SHARD_BACKOFF_MILLIS = "shardBackoffMillis";
+    /** 片级单次超时（毫秒）键；同时是退避等待的封顶。 */
+    public static final String SHARD_TIMEOUT_MILLIS = "shardTimeoutMillis";
 
     /** 移动步长下限（格）。 */
     public static final int MIN_MOVE_STEP = 1;
@@ -89,6 +101,16 @@ public final class QzArchitectClientConfigSchema {
     public static final int MIN_MAX_BLUEPRINT_BYTES = 1;
     /** 蓝图字节上限上限（字节）：与服务端 {@code maxQzbpBytes} 的 int 域一致。 */
     public static final int MAX_MAX_BLUEPRINT_BYTES = Integer.MAX_VALUE;
+
+    /** 片级重传尝试次数范围：至少 1 次（不重试），至多 16 次。 */
+    public static final int MIN_SHARD_MAX_ATTEMPTS = 1;
+    public static final int MAX_SHARD_MAX_ATTEMPTS = 16;
+    /** 片级退避基数范围（毫秒）：0 = 立即重试。 */
+    public static final int MIN_SHARD_BACKOFF_MILLIS = 0;
+    public static final int MAX_SHARD_BACKOFF_MILLIS = 60_000;
+    /** 片级单次超时范围（毫秒）。 */
+    public static final int MIN_SHARD_TIMEOUT_MILLIS = 1_000;
+    public static final int MAX_SHARD_TIMEOUT_MILLIS = 600_000;
     /**
      * 蓝图字节上限内置默认（字节）：与服务端默认上限同值（16 MiB）。
      *
@@ -104,14 +126,17 @@ public final class QzArchitectClientConfigSchema {
     public static final List<String> ANGLE_STEP_LADDER =
         Collections.unmodifiableList(Arrays.asList("5", "45", "90"));
 
-    /** 6 个键名（保序）；{@link #paths()} 与代理渲染器的覆盖集合以此为准。 */
+    /** 9 个键名（保序）；{@link #paths()} 与代理渲染器的覆盖集合以此为准。 */
     private static final List<String> KEYS = Collections.unmodifiableList(Arrays.asList(
         DEFAULT_MOVE_STEP,
         DEFAULT_ANGLE_STEP,
         SHOW_CAPTURE_HUD,
         SHOW_TOASTS,
         WELCOME_SHOWN,
-        MAX_BLUEPRINT_BYTES));
+        MAX_BLUEPRINT_BYTES,
+        SHARD_MAX_ATTEMPTS,
+        SHARD_BACKOFF_MILLIS,
+        SHARD_TIMEOUT_MILLIS));
 
     private QzArchitectClientConfigSchema() {}
 
@@ -167,12 +192,34 @@ public final class QzArchitectClientConfigSchema {
                             + "实际生效值取它与服务端 maxQzbpBytes 的更小者，由服务端夹取后回发；"
                             + "服务端上限本身仍只能用 /qz_architect config 修改")
                     .build()
+                .integer(SHARD_MAX_ATTEMPTS)
+                    .defaultValue(Long.valueOf(ShardRetryPolicy.DEFAULT_MAX_ATTEMPTS))
+                    .range(MIN_SHARD_MAX_ATTEMPTS, MAX_SHARD_MAX_ATTEMPTS)
+                    .label(SHARD_MAX_ATTEMPTS)
+                    .helper("捕获传输的片级重传上限（" + MIN_SHARD_MAX_ATTEMPTS + ".." + MAX_SHARD_MAX_ATTEMPTS
+                            + "，默认 " + ShardRetryPolicy.DEFAULT_MAX_ATTEMPTS
+                            + "）；用尽仍失败则本次捕获以网络失败收口")
+                    .build()
+                .integer(SHARD_BACKOFF_MILLIS)
+                    .defaultValue(Long.valueOf(ShardRetryPolicy.DEFAULT_BACKOFF_BASE_MILLIS))
+                    .range(MIN_SHARD_BACKOFF_MILLIS, MAX_SHARD_BACKOFF_MILLIS)
+                    .label(SHARD_BACKOFF_MILLIS)
+                    .helper("片级重传的退避基数（毫秒，默认 " + ShardRetryPolicy.DEFAULT_BACKOFF_BASE_MILLIS
+                            + "）：第 n 次重试等待 base×2^(n-1)，并封顶在单次超时；0 = 立即重试")
+                    .build()
+                .integer(SHARD_TIMEOUT_MILLIS)
+                    .defaultValue(Long.valueOf(ShardRetryPolicy.DEFAULT_TIMEOUT_MILLIS))
+                    .range(MIN_SHARD_TIMEOUT_MILLIS, MAX_SHARD_TIMEOUT_MILLIS)
+                    .label(SHARD_TIMEOUT_MILLIS)
+                    .helper("片级单次超时（毫秒，默认 " + ShardRetryPolicy.DEFAULT_TIMEOUT_MILLIS
+                            + "），同时是退避等待的封顶")
+                    .build()
             .endSection()
             .build();
     }
 
     /**
-     * 6 个键的全路径（保序，{@code client.<key>}）。
+     * 9 个键的全路径（保序，{@code client.<key>}）。
      *
      * @return 不可变全路径列表
      */
@@ -187,7 +234,7 @@ public final class QzArchitectClientConfigSchema {
     /**
      * 键名转全路径。
      *
-     * @param key 6 个键之一
+     * @param key 9 个键之一
      * @return {@code client.<key>}
      */
     public static String path(String key) {
