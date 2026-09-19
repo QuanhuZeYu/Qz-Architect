@@ -27,12 +27,18 @@ import club.heiqi.qz_architect.blueprint.library.Visibility;
  */
 public class BlueprintLibraryProtocolTest {
 
+    /** 32 字节摘要：SHA-256 是 {@code BlueprintEntry} 的长度硬约束，两个构造入口都按它校验。 */
+    private static final byte[] DIGEST = {
+        1, 2, 3, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    };
+
     private static BlueprintEntry entry(String id, Visibility visibility) {
         return BlueprintEntry.of(
             new BlueprintMetadata(id, "塔-" + id, "owner-a", "玩家甲", 1234L, visibility,
                 new BlueprintMetadata.Bounds(-1, -30L, 4L, -20L, 50L, 200L, 70L, 5L, 2L, 3L)),
             3,
-            new byte[] { 1, 2, 3, 4 },
+            DIGEST,
             4096L,
             new byte[] { 0x51, 0x5A, 0x42, 0x50, 7 });
     }
@@ -108,7 +114,8 @@ public class BlueprintLibraryProtocolTest {
         assertEquals(3L, first.bounds().originZ());
         assertEquals(3, first.shardCount());
         assertEquals(4096L, first.contentBytes());
-        assertEquals("摘要以十六进制文本往返", "01020304", first.digest());
+        assertEquals("摘要以十六进制文本往返的长度", 64, first.digest().length());
+        assertEquals("摘要以十六进制文本往返的前缀", "01020304", first.digest().substring(0, 8));
         assertEquals(Visibility.PUBLIC, summaries.get(1).visibility());
 
         assertTrue("空库是可表达的结果", BlueprintLibraryProtocol.decodeList(

@@ -46,9 +46,9 @@ import net.minecraft.world.WorldServer;
  * 客户端封装随它们的消费者（库界面批次）一起落地——没有消费者的客户端 API 只是死代码。</p>
  *
  * <p><b>已知边界（永久声明，不再作为发现重复登记）</b>：{@code handleFrame} / {@code replyFailure} /
- * {@code failContext} 与 UILib {@code NetStreamRequestContext} 的活往返无法在纯 JVM 里驱动——该 context 是
- * final class、回复要经进程级 {@link NetService} 单例落到 chunk 注册表，仓内既没有替身也不打算为测试加
- * 生产接缝。可测的那一半已全部抽出来：整请求判定（含「玩家 → 请求方身份」）在 {@link #serve}，逐片结果在
+ * {@code failContext} 与 UILib {@code NetStreamRequestContext} 的活往返无法在纯 JVM 里驱动——障碍不是
+ * 它 final（final 构造链仓内已有办法绕开），而是回包要经进程级 {@link NetService} 单例落进 chunk 注册表，
+ * 没有替身可用；仓内不打算为测试加生产接缝。可测的那一半已全部抽出来：整请求判定（含「玩家 → 请求方身份」）在 {@link #serve}，逐片结果在
  * {@link #resolveShard}，两者都由 {@code BlueprintLibraryNetworkDispatchTest} 直接驱动。</p>
  */
 public final class BlueprintLibraryNetwork {

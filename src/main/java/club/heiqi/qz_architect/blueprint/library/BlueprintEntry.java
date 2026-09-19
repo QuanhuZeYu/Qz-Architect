@@ -39,7 +39,7 @@ public final class BlueprintEntry {
     /**
      * @param metadata     元数据
      * @param shardCount   片数
-     * @param digest       整份 QZBP（header + cell 字节）的 SHA-256
+     * @param digest       整份 QZBP（header + cell 字节）的 SHA-256（恰 {@value #DIGEST_BYTES} 字节）
      * @param contentBytes 内容字节数
      * @param headerBytes  QZBP header 字节（整体摘要的前半段）
      * @return 条目
@@ -47,8 +47,11 @@ public final class BlueprintEntry {
     public static BlueprintEntry of(BlueprintMetadata metadata, int shardCount, byte[] digest, long contentBytes,
                                     byte[] headerBytes) {
         Objects.requireNonNull(digest, "digest");
-        if (digest.length == 0) {
-            throw new IllegalArgumentException("Digest must not be empty");
+        // 长度口径与 fromStored 同一处：写侧少验一位，读侧就会把这条判成畸形，条目在下次 open 时静默消失
+        // （第 71 路 R71-O1）。SHA-256 是唯一受支持的摘要，两个入口都按 DIGEST_BYTES 钉住。
+        if (digest.length != DIGEST_BYTES) {
+            throw new IllegalArgumentException(
+                "Digest must be " + DIGEST_BYTES + " bytes but was " + digest.length);
         }
         return new BlueprintEntry(metadata, shardCount, hex(digest), contentBytes, headerBytes);
     }
