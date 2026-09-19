@@ -1,0 +1,211 @@
+package club.heiqi.qz_architect.blueprint.transfer;
+
+import java.io.Closeable;
+import java.io.IOException;
+import java.io.RandomAccessFile;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.util.Objects;
+
+/**
+ * 片存储：把逐 cell 的编码字节按 {@link ShardPlan} 切分，顺序落到<b>临时文件</b>，内存只保留片索引
+ * （偏移 / 长度 / CRC32）与当前片缓冲。
+ *
+ * <p><b>为什么落文件而不是内存</b>：设计稿 2.10 的验收判据之一是"服务端峰值内存与档案体积无关"。
+ * 整份驻留（既有 {@code LimitedOutputStream} 路径）恰好违反这一条，而"当前片编码完即交网络层"又
+ * 无法支持重传（片发出去就没了）。落临时文件同时满足两点：内存有界、片可重传可乱序读。</p>
+ *
+ * <p><b>片载荷是什么</b>：本类只承载"cell 编码字节"的切分；QZBP header 与整份摘要由传输层消息族
+ * 另行传递（设计稿 2.10 的"第 0 片带 header 与整体摘要"由上层拼装，不在本类里）。</p>
+ *
+ * <p><b>整体摘要</b>：边写边算 SHA-256（{@link #overallDigest()}），供接收侧在全部片到齐后做整体校验。</p>
+ *
+ * <p><b>生命周期</b>：{@link #create} → 反复 {@link #appendCell} → {@link #complete} →
+ * 任意次 {@link #readShardFrame} → {@link #close}（删除临时件）。取消或超时后直接 {@code close}
+ * 即可回收。</p>
+ */
+public final class ShardStore implements Closeable {
+
+    private final ShardPlan plan;
+    private final Path file;
+    private final RandomAccessFile handle;
+    private final MessageDigest digest;
+    private final long[] offsets;
+    private final int[] lengths;
+    private final long[] checksums;
+
+    private java.io.ByteArrayOutputStream currentBuffer = new java.io.ByteArrayOutputStream();
+    private int currentShard = -1;
+    private int writtenShards;
+    private long totalBytes;
+    private boolean completed;
+    private boolean closed;
+    /** 收尾时冻结的整份摘要（{@link MessageDigest#digest()} 会终结摘要器，不能反复调用）。 */
+    private byte[] digestSnapshot;
+
+    private ShardStore(ShardPlan plan, Path file, RandomAccessFile handle, MessageDigest digest) {
+        this.plan = plan;
+        this.file = file;
+        this.handle = handle;
+        this.digest = digest;
+        this.offsets = new long[plan.shardCount()];
+        this.lengths = new int[plan.shardCount()];
+        this.checksums = new long[plan.shardCount()];
+    }
+
+    /**
+     * 在指定目录下建一份片存储（临时文件由本类创建与删除）。
+     *
+     * @param directory 存放临时件的目录（必须存在且可写）
+     * @param plan      片划分
+     * @return 片存储
+     */
+    public static ShardStore create(Path directory, ShardPlan plan) throws IOException {
+        Objects.requireNonNull(directory, "directory");
+        Objects.requireNonNull(plan, "plan");
+        Path file = Files.createTempFile(directory, ".qzshards-", ".tmp");
+        try {
+            RandomAccessFile handle = new RandomAccessFile(file.toFile(), "rw");
+            return new ShardStore(plan, file, handle, sha256());
+        } catch (IOException | RuntimeException failure) {
+            Files.deleteIfExists(file);
+            throw failure;
+        }
+    }
+
+    /**
+     * 追加一个 cell 的编码字节（调用方按 cell 索引顺序喂）。
+     *
+     * @param cellIndex cell 索引（必须与 {@link ShardPlan} 的顺序一致）
+     * @param cellBytes 该 cell 的编码字节
+     */
+    public void appendCell(long cellIndex, byte[] cellBytes) throws IOException {
+        requireOpen();
+        if (completed) {
+            throw new IllegalStateException("Shard store is already complete");
+        }
+        Objects.requireNonNull(cellBytes, "cellBytes");
+        int shard = plan.shardOf(cellIndex);
+        if (shard != currentShard) {
+            flushCurrentShard();
+            currentShard = shard;
+            currentBuffer = new java.io.ByteArrayOutputStream();
+        }
+        currentBuffer.write(cellBytes);
+        digest.update(cellBytes, 0, cellBytes.length);
+        totalBytes += cellBytes.length;
+        if (currentBuffer.size() >= 0 && cellIndex == plan.toCell(shard) - 1L) {
+            flushCurrentShard();
+            currentShard = -1;
+        }
+    }
+
+    /** 收尾：落最后一片并标记完成（幂等）。 */
+    public void complete() throws IOException {
+        requireOpen();
+        if (completed) {
+            return;
+        }
+        flushCurrentShard();
+        digestSnapshot = digest.digest();
+        completed = true;
+    }
+
+    /** @return 片数（空蓝图为 0） */
+    public int shardCount() {
+        return plan.shardCount();
+    }
+
+    /** @return 第 N 片的有效载荷字节数 */
+    public long shardPayloadBytes(int shardIndex) {
+        if (shardIndex < 0 || shardIndex >= writtenShards) {
+            throw new IndexOutOfBoundsException("Shard is not written yet: " + shardIndex);
+        }
+        return lengths[shardIndex];
+    }
+
+    /** @return 整份 cell 字节数 */
+    public long totalBytes() {
+        return totalBytes;
+    }
+
+    /** @return 整份摘要（SHA-256，32 字节；供接收侧整体校验）；收尾前调用抛错。 */
+    public byte[] overallDigest() {
+        if (digestSnapshot == null) {
+            throw new IllegalStateException("Shard store is not complete yet");
+        }
+        return digestSnapshot.clone();
+    }
+
+    /** @return 临时件路径（诊断用） */
+    public Path file() {
+        return file;
+    }
+
+    /**
+     * 读出一片的完整帧（片头 + 载荷）。
+     *
+     * @param shardIndex 片号
+     * @return 片帧
+     */
+    public byte[] readShardFrame(int shardIndex) throws IOException {
+        requireOpen();
+        if (shardIndex < 0 || shardIndex >= writtenShards) {
+            throw new IndexOutOfBoundsException("Shard is not written yet: " + shardIndex);
+        }
+        byte[] payload = new byte[lengths[shardIndex]];
+        handle.seek(offsets[shardIndex]);
+        handle.readFully(payload);
+        ShardHeader header = ShardHeader.of(
+            shardIndex,
+            plan.shardCount(),
+            plan.fromCell(shardIndex),
+            plan.toCell(shardIndex),
+            payload.length,
+            checksums[shardIndex]);
+        return header.frame(payload);
+    }
+
+    @Override
+    public void close() throws IOException {
+        if (closed) {
+            return;
+        }
+        closed = true;
+        try {
+            handle.close();
+        } finally {
+            Files.deleteIfExists(file);
+        }
+    }
+
+    private void flushCurrentShard() throws IOException {
+        if (currentShard < 0 || currentBuffer.size() == 0) {
+            return;
+        }
+        byte[] payload = currentBuffer.toByteArray();
+        handle.seek(handle.length());
+        offsets[currentShard] = handle.getFilePointer();
+        lengths[currentShard] = payload.length;
+        checksums[currentShard] = ShardHeader.crc32(payload);
+        handle.write(payload);
+        writtenShards = Math.max(writtenShards, currentShard + 1);
+        currentBuffer = new java.io.ByteArrayOutputStream();
+    }
+
+    private void requireOpen() {
+        if (closed) {
+            throw new IllegalStateException("Shard store is closed");
+        }
+    }
+
+    private static MessageDigest sha256() {
+        try {
+            return MessageDigest.getInstance("SHA-256");
+        } catch (NoSuchAlgorithmException impossible) {
+            throw new IllegalStateException("SHA-256 must be available", impossible);
+        }
+    }
+}
