@@ -16,13 +16,13 @@ import club.heiqi.qz_architect.blueprint.io.BlueprintDecodePolicy;
  * 变成「需重启」（用户 2026-09-17 裁定：配置的正确形态是运行内存为权威，指令 / 游戏内操作直接改运行态
  * 并即时生效）。需要「一次调用内一致」的场景，应在一次调用内取一次并向下传参，而不是存字段。</p>
  *
- * <p>读取语义：YAML 里 12 个键都是数值，取值须能精确解释为整数且落在
+ * <p>读取语义：YAML 里 13 个键都是数值，取值须能精确解释为整数且落在
  * {@link QzArchitectConfigSchema#range(String)} 内才生效；读不到、为 null、非数值、带小数、非正、越界
  * （含两个 payload 键与 maxQzbpBytes 的 int 域上限）一律回落内置默认，非法值另留一条 WARN 日志。
  * 类初始化早于 {@link QzArchitectConfigBootstrap#bootstrap(java.io.File)} 时配置层为空，
  * 全部键回落内置默认——既不会抛异常，也不会把「读不到」当成 0。</p>
  *
- * <p>键清单：maxQzbpBytes（默认 16777216）、maxNbtDepth（默认 16）以及 decode policy 覆盖项
+ * <p>键清单：maxQzbpBytes（默认 16777216）、maxNbtDepth（默认 16）、cellsPerShard（默认 64，捕获传输的片上界）以及 decode policy 覆盖项
  * maxDimension/maxCellCount/maxTotalStates/maxTotalStringBytes/maxStringBytes/maxPropertiesPerState/
  * maxTotalProperties/maxDiscreteYawSteps/maxTileEntityPayloadBytes/maxDecompressedTileEntityPayloadBytes
  * （默认同 {@link BlueprintDecodePolicy#strictDefaults()}）。所有键均开放上调；
@@ -36,9 +36,12 @@ public final class ServerPlacementConfig {
     /** 运行态快照的读写单位：getter 每次直接读 volatile 字段（无缓存、无快照对象）。 */
     public static final int DEFAULT_MAX_QZBP_BYTES = 16 * 1024 * 1024;
     public static final int DEFAULT_MAX_NBT_DEPTH = 16;
+    /** 捕获传输的片上界默认值：每片 64 个 cell（每个 cell = 16³ cube）。 */
+    public static final int DEFAULT_CELLS_PER_SHARD = 64;
 
     private static volatile int maxQzbpBytes = DEFAULT_MAX_QZBP_BYTES;
     private static volatile int maxNbtDepth = DEFAULT_MAX_NBT_DEPTH;
+    private static volatile int cellsPerShard = DEFAULT_CELLS_PER_SHARD;
     private static volatile long maxDimension = BlueprintDecodePolicy.STRICT_MAX_DIMENSION;
     private static volatile long maxCellCount = BlueprintDecodePolicy.STRICT_MAX_CELL_COUNT;
     private static volatile long maxStringBytes = BlueprintDecodePolicy.STRICT_MAX_STRING_BYTES;
@@ -70,6 +73,7 @@ public final class ServerPlacementConfig {
     public static void reload() {
         maxQzbpBytes = intOrDefault(QzArchitectConfigSchema.MAX_QZBP_BYTES, DEFAULT_MAX_QZBP_BYTES);
         maxNbtDepth = intOrDefault(QzArchitectConfigSchema.MAX_NBT_DEPTH, DEFAULT_MAX_NBT_DEPTH);
+        cellsPerShard = intOrDefault(QzArchitectConfigSchema.CELLS_PER_SHARD, DEFAULT_CELLS_PER_SHARD);
         maxDimension = longOrDefault(QzArchitectConfigSchema.MAX_DIMENSION, BlueprintDecodePolicy.STRICT_MAX_DIMENSION);
         maxCellCount = longOrDefault(QzArchitectConfigSchema.MAX_CELL_COUNT, BlueprintDecodePolicy.STRICT_MAX_CELL_COUNT);
         maxStringBytes =
@@ -100,6 +104,11 @@ public final class ServerPlacementConfig {
     /** NBT 嵌套深度解析层数上限：默认 16，可调大以应对深层嵌套的奇怪模组结构（上限 512）。 */
     public static int getMaxNbtDepth() {
         return maxNbtDepth;
+    }
+
+    /** 捕获传输的片上界：每片最多承载多少个 cell（每个 cell = 16³ cube），默认 64。 */
+    public static int getCellsPerShard() {
+        return cellsPerShard;
     }
 
     public static int getMaxTileEntityPayloadBytes() {

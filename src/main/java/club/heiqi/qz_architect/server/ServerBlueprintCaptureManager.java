@@ -18,6 +18,7 @@ import club.heiqi.qz_architect.blueprint.model.CubicCell;
 import club.heiqi.qz_architect.blueprint.model.TileEntityData;
 import club.heiqi.qz_architect.blueprint.transfer.ShardPlan;
 import club.heiqi.qz_architect.blueprint.transfer.ShardStore;
+import club.heiqi.qz_architect.integration.ServerPlacementConfig;
 import club.heiqi.qz_architect.integration.minecraft.LegacyBlockStateAdapter;
 import club.heiqi.qz_architect.integration.minecraft.MinecraftTileEntityDataAdapter;
 import club.heiqi.qz_architect.integration.minecraft.MinecraftWorldCaptureSource;
@@ -36,13 +37,6 @@ public final class ServerBlueprintCaptureManager {
     private static final int MIN_WORLD_XZ = -30_000_000;
     private static final int MAX_WORLD_XZ_EXCLUSIVE = 30_000_000;
     private static final int CHUNKS_PER_TICK = 1024;
-    /**
-     * 每片的 cell 数（片上界的<b>默认值</b>）。
-     *
-     * <p>标定前不固化量级（设计稿 七-10）：运行态入口在 S7-4 接进配置层，本批先用默认值，但
-     * <b>不</b>在作业内部写死——{@link CaptureJob} 由调用方传入。</p>
-     */
-    static final int DEFAULT_CELLS_PER_SHARD = 64;
     private static final ServerBlueprintCaptureManager INSTANCE = new ServerBlueprintCaptureManager();
 
     private final LegacyBlockStateAdapter stateAdapter = new LegacyBlockStateAdapter();
@@ -98,7 +92,7 @@ public final class ServerBlueprintCaptureManager {
         try {
             activeJob = new CaptureJob(
                 request,
-                DEFAULT_CELLS_PER_SHARD,
+                ServerPlacementConfig.getCellsPerShard(),
                 cancellation,
                 wrapped,
                 environmentFor(player, request));

@@ -14,10 +14,10 @@ import club.heiqi.qz_architect.blueprint.io.BlueprintDecodePolicy;
 /**
  * Qz-Architect 服务端解码限额 Schema（server-safe，零 MC / LWJGL / UILib UI 依赖）。
  *
- * <p>12 个键同属 {@value #SECTION} 区块，全路径为 {@code server.<key>}；label 用键名本身、
+ * <p>13 个键同属 {@value #SECTION} 区块，全路径为 {@code server.<key>}；label 用键名本身、
  * helper 写人类可读说明与单位（UILib 配置层无 i18n 通道，label/helper 只能是字面量，这是已知缺口）。</p>
  *
- * <p><b>12 个键为什么是 INTEGER</b>：限额全是整数计数（字节 / 层 / 个 / 格），UILib 的 INTEGER 字段
+ * <p><b>13 个键为什么是 INTEGER</b>：限额全是整数计数（字节 / 层 / 个 / 格），UILib 的 INTEGER 字段
  * 值语义就是 64 位整数、落盘是十进制整数字面量（{@code 16777216}，不是 {@code 1.6777216E7}），与键语义同形。
  * 不选 STRING 的原因：UILib 的 disk 路径按字段类型做严格 NodeType 检查，手改 STRING 键时漏写引号
  * （{@code maxQzbpBytes: 16777216}）会被判为类型错误，进而触发整份文件的坏 YAML 恢复链、
@@ -73,6 +73,13 @@ public final class QzArchitectConfigSchema {
      * {@link #MAX_TILE_ENTITY_PAYLOAD_BYTES} 作用在同一份字节上。</p>
      */
     public static final String MAX_DECOMPRESSED_TILE_ENTITY_PAYLOAD_BYTES = "maxDecompressedTileEntityPayloadBytes";
+    /**
+     * 捕获传输的<b>片上界</b>键：每片最多承载多少个 cell（每个 cell = 16×16×16 cube）。
+     *
+     * <p>它是「往返开销 ↔ 单次重传代价」的权衡旋钮：片越小，单次重传越便宜、往返次数越多。默认 64；
+     * 标定前只留入口、不固化量级（设计稿 七-10）。取值 1..{@link #INT_MAX}。</p>
+     */
+    public static final String CELLS_PER_SHARD = "cellsPerShard";
 
     /** 全部键共用的取值下限：限额是计数，必须为正。 */
     public static final long MIN_VALUE = 1L;
@@ -83,7 +90,7 @@ public final class QzArchitectConfigSchema {
     /** 受 int 域限制的键上限：qzbp 总量与两个 payload 键最终都以 int 计数。 */
     public static final long INT_MAX = Integer.MAX_VALUE;
 
-    /** 12 个键名（保序）；白名单与 {@code list} 输出顺序以此为准。 */
+    /** 13 个键名（保序）；白名单与 {@code list} 输出顺序以此为准。 */
     private static final List<String> KEYS = Collections.unmodifiableList(Arrays.asList(
         MAX_QZBP_BYTES,
         MAX_NBT_DEPTH,
@@ -96,7 +103,8 @@ public final class QzArchitectConfigSchema {
         MAX_TOTAL_PROPERTIES,
         MAX_DISCRETE_YAW_STEPS,
         MAX_TILE_ENTITY_PAYLOAD_BYTES,
-        MAX_DECOMPRESSED_TILE_ENTITY_PAYLOAD_BYTES));
+        MAX_DECOMPRESSED_TILE_ENTITY_PAYLOAD_BYTES,
+        CELLS_PER_SHARD));
 
     /** 键名 → 整数取值域；与 {@link #KEYS} 同源，保序便于排错。 */
     private static final Map<String, Range> RANGES;
@@ -115,6 +123,7 @@ public final class QzArchitectConfigSchema {
         ranges.put(MAX_DISCRETE_YAW_STEPS, new Range(MIN_VALUE, Long.MAX_VALUE));
         ranges.put(MAX_TILE_ENTITY_PAYLOAD_BYTES, new Range(MIN_VALUE, INT_MAX));
         ranges.put(MAX_DECOMPRESSED_TILE_ENTITY_PAYLOAD_BYTES, new Range(MIN_VALUE, INT_MAX));
+        ranges.put(CELLS_PER_SHARD, new Range(MIN_VALUE, INT_MAX));
         RANGES = Collections.unmodifiableMap(ranges);
     }
 
@@ -210,12 +219,19 @@ public final class QzArchitectConfigSchema {
                             + "默认 4194304（4MiB）；与 maxTileEntityPayloadBytes 取较小者生效；"
                             + "取值受 int 域限制，超 2147483647 会被拒绝")
                     .build()
+                .integer(CELLS_PER_SHARD)
+                    .defaultValue(Long.valueOf(ServerPlacementConfig.DEFAULT_CELLS_PER_SHARD))
+                    .label(CELLS_PER_SHARD)
+                    .helper("捕获传输的片上界：每片最多承载多少个 cell（每个 cell = 16×16×16 cube），默认 64；"
+                            + "片越小单次重传越便宜、往返次数越多，是运行态可调旋钮，改后立即生效；"
+                            + "取值受 int 域限制，超 2147483647 会被拒绝")
+                    .build()
             .endSection()
             .build();
     }
 
     /**
-     * 12 个键的全路径（保序，{@code server.<key>}）。
+     * 13 个键的全路径（保序，{@code server.<key>}）。
      *
      * @return 不可变全路径列表
      */
@@ -230,7 +246,7 @@ public final class QzArchitectConfigSchema {
     /**
      * 键名转全路径。
      *
-     * @param key 12 个键之一
+     * @param key 13 个键之一
      * @return {@code server.<key>}
      */
     public static String path(String key) {
@@ -251,7 +267,7 @@ public final class QzArchitectConfigSchema {
      * 按全路径查一个键的整数取值域。
      *
      * @param path 全路径，例如 {@code server.maxQzbpBytes}
-     * @return 取值域；不属于 12 个键时返回 null
+     * @return 取值域；不属于 13 个键时返回 null
      */
     public static Range rangeOfPath(String path) {
         if (path == null || !path.startsWith(SECTION + ".")) {
