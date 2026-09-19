@@ -44,7 +44,9 @@ public final class ClientProxy extends CommonProxy {
      * 清理过期的捕获暂存会话（S7-4）：接收中途退出会在游戏目录留下孤儿目录，启动时按保留窗口清一次。
      *
      * <p>用 config 目录的父目录当游戏目录，而不是 {@code Minecraft.getMinecraft().mcDataDir}——preInit 阶段
-     * 前者一定可用，且它就是 UILib/Forge 认定的同一个根。只记 WARN 不抛异常：清理失败不该拦住启动。</p>
+     * 前者一定可用，且它就是同一个根：Forge 的 {@code Loader.initializeLoader} 以
+     * {@code new File(minecraftDir, "config")} 构造配置目录，{@code Main} 的 {@code --gameDir} 最终落到
+     * {@code mcDataDir}（第 67 路 R67-O2 用 javap 核实）。只记 WARN 不抛异常：清理失败不该拦住启动。</p>
      */
     private static void pruneExpiredCaptureSessions(FMLPreInitializationEvent event) {
         File configDirectory = event.getModConfigurationDirectory();

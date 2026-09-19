@@ -31,6 +31,8 @@
 5. **`服务端配置热修改设计.md` 的「现状」章节同样以旧基线书写**：其 2.1/2.2 的行号与「工作树 clean」前提对应当前历史提交，之后仓库又新增了解码加固、命名 GUI、配置层与作业层协议重设计等提交。该文**目标态**中「配置层 + 控制台写入口」已落地但**层选型不同**（现行是 Qz-UILib 配置层 + YAML，而非设计稿的 `Forge Configuration`/`.cfg`），原设计的「提交时快照改造」已无必要——**该方向于 2026-09-17 被用户否决**，改以「运行态权威 + 适配器不固化限额」实现同样目标（已落地），替代口径见上表第 15 行注。
 6. **`蓝图命名GUI设计.md` 的依赖接入表述已过时**：该文按撰写时的事实写「依赖 JitPack `Qz-UILib:4.6.2:dev`」，并围绕它设了三条待确认项。现行接入已改为本地件 `libs/qz_uilib-4.10.1-4-0.1+4407c6054d-dev.jar`（Qz-UILib 4.10.1 的 dev 资产），`@Mod` 下界为 `[4.10.0,5.0.0)`，两处改版必须同改；该文担心的 `SceneTextInput` / `SceneLwjgl3ifyTextBridge` 可直接以该件编译确认。**现行真源**：`dependencies.gradle` 的 UILib 段与 `QzArchitect` 的 `@Mod` 依赖声明。
 
+7. **`主逻辑流程.md` 的捕获信封描述已退役**：该文第 5/8 节与流程图仍把 `LimitedOutputStream`（限 1GB 信封）写作捕获回包的现行形态。S7 传输分片（批次 122–137）起，捕获回包改为**逐片 request/response**：服务端按片落临时件、按 `requestId + 片号` 回包，客户端逐片落盘组装；`LimitedOutputStream` 已删除，`STREAM_API_MAX_BYTES` 也不再是捕获信封。**现行真源**：`blueprint/transfer/`（`ShardPlan` / `ShardHeader` / `ShardStore`）、`client/capture/CaptureReception` 与 `ShardReceptionDriver`、规划蓝图 §10.3。
+
 ## 使用约定
 
 - **归档不改写原文**：本次归置只做目录移动与链接修正——原稿内指向 `docs/` 顶层旧位置的文档路径，已按归置后位置改写为 [规划与设计/主逻辑流程.md](规划与设计/主逻辑流程.md) 与 [../反馈层/踩坑记录.md](../反馈层/踩坑记录.md)（源文件内写作 `docs/历史报告/规划与设计/主逻辑流程.md`、`docs/反馈层/踩坑记录.md`）；正文其余内容（含未落地的设计、未关闭的待确认项、与源码不符的旧表述）一律保持原样。

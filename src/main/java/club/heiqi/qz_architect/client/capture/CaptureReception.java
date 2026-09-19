@@ -14,6 +14,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 
+import club.heiqi.qz_architect.QzArchitect;
 import club.heiqi.qz_architect.blueprint.io.BlueprintFormatException;
 import club.heiqi.qz_architect.blueprint.transfer.ShardBitmap;
 import club.heiqi.qz_architect.blueprint.transfer.ShardHeader;
@@ -286,6 +287,9 @@ public final class CaptureReception {
                 sessions.add(session);
             }
         } catch (IOException | RuntimeException unreadable) {
+            // 读不到暂存根：返回 0（不阻断启动），但留一条 WARN——否则「根不可读」与「没有根」在调用方
+            // 完全无法区分（第 67 路 R67-O1：ClientProxy 的 WARN 实际不可达）。
+            QzArchitect.LOG.warn("Could not list capture pending sessions", unreadable);
             return 0;
         }
         int removed = 0;
