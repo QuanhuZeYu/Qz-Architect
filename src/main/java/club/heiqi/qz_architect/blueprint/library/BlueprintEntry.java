@@ -72,9 +72,14 @@ public final class BlueprintEntry {
         return shardCount;
     }
 
-    /** @return 整份摘要（十六进制小写；下载完成后客户端按它整体校验） */
+    /** @return 整份摘要（十六进制小写；meta 里存的就是它） */
     public String digest() {
         return digest;
+    }
+
+    /** @return 整份摘要的原始字节（回执与下载校验用；与 {@link #digest()} 同源） */
+    public byte[] digestBytes() {
+        return unhex(digest);
     }
 
     public long contentBytes() {

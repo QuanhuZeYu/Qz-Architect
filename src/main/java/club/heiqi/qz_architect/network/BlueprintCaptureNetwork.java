@@ -3,15 +3,11 @@ package club.heiqi.qz_architect.network;
 import java.io.File;
 import java.io.IOException;
 import java.time.Duration;
-import java.util.concurrent.Executors;
-import java.util.concurrent.ScheduledExecutorService;
-import java.util.concurrent.ThreadFactory;
-import java.util.concurrent.TimeUnit;
-import java.util.Objects;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
 import club.heiqi.qz_architect.QzArchitect;
+import club.heiqi.qz_architect.blueprint.library.BlueprintEntry;
 import club.heiqi.qz_architect.blueprint.transfer.ShardRetryPolicy;
 import club.heiqi.qz_architect.client.capture.CaptureReception;
 import club.heiqi.qz_architect.client.capture.ShardReceptionDriver;
@@ -38,28 +34,16 @@ import net.minecraft.entity.player.EntityPlayerMP;
  * 定时器 + 主线程执行器、把 driver 的收口翻译成 {@link Completion}。片级单次超时也在这一层：它是承载层
  * 属性，不是编排决策。</p>
  *
- * <p><b>覆盖边界（第 68 路 R68-I1 回写）</b>：判定核心已抽成 {@link #resolveShardFrame} 并由
- * {@code BlueprintCaptureNetworkDispatchTest} 覆盖；<b>零用例覆盖的只剩端点翻译层</b>——{@link #request}
- * 的元数据往返 / 回调分派与 {@code handleShardRequest} 的 {@code context.reply} / 失败回执，需要活的
- * UILib 端点或 {@code NetStreamRequestContext} 轻量替身（第 64 路 R64-I2、第 65 路 R65-O6、第 66 路
- * R66-I3 连续登记的就是这一层）。编排语义由 {@code ShardReceptionDriverTest} 与
- * {@code CapturePlatformWiringTest} 的端到端用例钉住。</p>
+ * <p><b>覆盖边界（第 68 路 R68-I1 回写；批次 148 后收敛）</b>：片下载的语义与判定核心已随身份变更搬到
+ * {@link BlueprintLibraryNetwork}（{@code resolveShard} 由 {@code BlueprintLibraryNetworkDispatchTest}
+ * 覆盖）；本类只剩「捕获请求 → 作业 → 元数据回执」一条链路，{@link #request} 的元数据往返 / 回调分派与
+ * 捕获回执仍在端点翻译层，零用例覆盖——它们需要活的 UILib 端点或 {@code NetStreamRequestContext} 轻量
+ * 替身（第 64 路 R64-I2、第 65 路 R65-O6、第 66 路 R66-I3 连续登记的就是这一层）。编排语义由
+ * {@code ShardReceptionDriverTest} 与 {@code CapturePlatformWiringTest} 的端到端用例钉住。</p>
  */
 public final class BlueprintCaptureNetwork {
 
     private static final long STREAM_API_MAX_BYTES = 1L << 30;
-
-    /** 片级重试的延迟调度：单线程 daemon；任务内部再投递到客户端主线程执行器。 */
-    private static final ScheduledExecutorService RETRY_SCHEDULER =
-        Executors.newSingleThreadScheduledExecutor(new ThreadFactory() {
-
-            @Override
-            public Thread newThread(Runnable runnable) {
-                Thread thread = new Thread(runnable, "qz-architect-shard-retry");
-                thread.setDaemon(true);
-                return thread;
-            }
-        });
 
     private static NetStreamEndpoint endpoint;
 
@@ -149,6 +133,8 @@ public final class BlueprintCaptureNetwork {
                     CaptureReception.open(
                         gameDirectory, requestId, metadata.getShardCount(), metadata.getHeaderBytes());
                 receptionRef.set(reception);
+                // 下载身份 = 服务端给的蓝图 id（批次 148）：片由 library-v1 按 id 提供，不再是一次性 requestId
+                final String blueprintId = metadata.getBlueprintId();
                 final ShardRetryPolicy policy = QzArchitectClientConfig.shardRetryPolicy();
                 driverRef.set(ShardReceptionDriver.start(
                     reception,
@@ -159,14 +145,15 @@ public final class BlueprintCaptureNetwork {
 
                         @Override
                         public void request(int shardIndex, ShardReceptionDriver.Reply reply) {
-                            requestShardFrame(requestId, shardIndex, reply, policy.timeoutMillis());
+                            BlueprintLibraryNetwork.requestShardFrame(
+                                blueprintId, shardIndex, reply, policy.timeoutMillis());
                         }
                     },
                     new ShardReceptionDriver.Delay() {
 
                         @Override
                         public void schedule(long delayMillis, Runnable task) {
-                            scheduleOnClientThread(delayMillis, task);
+                            BlueprintLibraryNetwork.scheduleOnClientThread(delayMillis, task);
                         }
                     },
                     new ShardReceptionDriver.Outcome() {
@@ -204,98 +191,6 @@ public final class BlueprintCaptureNetwork {
         };
     }
 
-    /**
-     * 片请求的适配：把 UILib 端点的一次往返翻译成 {@link ShardReceptionDriver.Reply}，并补上
-     * <b>片级单次超时</b>。
-     *
-     * <p>超时是必要的：没有它，一次「发出后无回执」的片请求只能等端点级 30 分钟超时，期间
-     * {@code pendingCapture} 一直被占（第 66 路 R66-I2 实测：配置键 {@code shardTimeoutMillis} 当时只被
-     * 用作退避封顶，是个不生效的旋钮）。回执用 single-shot 包装：正常回执与超时兜底谁先到谁生效，
-     * 后到的被丢弃——driver 的 Reply 契约要求「只回调一次」。端点调用同步抛出的未检查异常（端点未就绪
-     * 等）也走同一条 failure 通道：它若逃逸出本方法，重试 / 续收路径上只会被 CompletableFuture 吞掉或
-     * 退到主线程，该片只能等超时看门狗拉回（第 68 路 O2）。</p>
-     */
-    private static void requestShardFrame(
-        long requestId, int shardIndex, final ShardReceptionDriver.Reply reply, long timeoutMillis) {
-        final AtomicBoolean answered = new AtomicBoolean(false);
-        final ShardReceptionDriver.Reply once = new ShardReceptionDriver.Reply() {
-
-            @Override
-            public void frame(byte[] frame) {
-                if (answered.compareAndSet(false, true)) {
-                    reply.frame(frame);
-                }
-            }
-
-            @Override
-            public void failure(Throwable failure) {
-                if (answered.compareAndSet(false, true)) {
-                    reply.failure(failure);
-                }
-            }
-        };
-        scheduleOnClientThread(timeoutMillis, new Runnable() {
-
-            @Override
-            public void run() {
-                if (answered.compareAndSet(false, true)) {
-                    reply.failure(new IOException(
-                        "Capture shard " + shardIndex + " timed out after " + timeoutMillis + " ms"));
-                }
-            }
-        });
-        final NetStreamCall shardCall;
-        try {
-            shardCall = endpoint.call(NetRequest.binary(BlueprintCaptureProtocol.encodeShardRequest(
-                new BlueprintCaptureProtocol.ShardRequest(requestId, shardIndex))));
-        } catch (IOException | RuntimeException failure) {
-            once.failure(failure);
-            return;
-        }
-        shardCall.future().whenCompleteAsync((response, failure) -> {
-            if (failure != null) {
-                once.failure(failure);
-                return;
-            }
-            try {
-                if (!response.isOk() || !response.getContentType().isBinary()) {
-                    throw new IOException("Capture shard " + shardIndex + " was rejected");
-                }
-                once.frame(response.getBody().getBytes());
-            } catch (IOException | RuntimeException rejected) {
-                once.failure(rejected);
-            }
-        }, NetService.mainThreadExecutor(NetSide.CLIENT));
-    }
-
-    /**
-     * 退避/超时等待的适配：定时器线程等待，任务回到客户端主线程执行。
-     *
-     * <p><b>不该有「执行器拒绝」兜底</b>（第 68 路 F2 实测）：UILib 的主线程执行器是排队派发器
-     * （{@code execute} 只入队，由客户端 tick 排空），对 {@code NetSide.CLIENT} 只在专用服务端上静默丢弃
-     * 并告警一次，<b>不抛异常</b>；本类的接收侧只在客户端使用，因此不存在可捕获的拒绝。旧实现内层的
-     * {@code catch (RuntimeException) { task.run(); }} 在 {@code NetService.shutdown()} 前后都不可达，
-     * 是误导性防御，已删。</p>
-     *
-     * <p><b>外层 catch 的触发条件如实写明</b>：只有调度器本身已关停（本类无关停调用，属退出竞态）时
-     * {@code schedule} 才抛 {@code RejectedExecutionException}；此时就地执行发生在<b>调用线程</b>——真实
-     * 链路里就是客户端主线程（首次请求来自回执回调，重试来自主线程排空的任务），既不碰客户端世界状态，
-     * 也不引入跨线程状态竞争。保留它的唯一理由是终止性：无论调度器发生什么，driver 都必须收到退避任务。</p>
-     */
-    private static void scheduleOnClientThread(long delayMillis, final Runnable task) {
-        try {
-            RETRY_SCHEDULER.schedule(new Runnable() {
-
-                @Override
-                public void run() {
-                    NetService.mainThreadExecutor(NetSide.CLIENT).execute(task);
-                }
-            }, delayMillis, TimeUnit.MILLISECONDS);
-        } catch (RuntimeException rejected) {
-            task.run();
-        }
-    }
-
     private static void handleRequest(
         NetRequest request,
         final NetStreamEndpoint.NetStreamRequestContext context) {
@@ -304,10 +199,6 @@ public final class BlueprintCaptureNetwork {
             return;
         }
         final byte[] frame = request.getBody().getBytes();
-        if (BlueprintCaptureProtocol.isShardRequest(frame)) {
-            handleShardRequest(frame, context);
-            return;
-        }
         final Request decoded;
         try {
             decoded = BlueprintCaptureProtocol.decodeRequest(frame);
@@ -341,16 +232,22 @@ public final class BlueprintCaptureNetwork {
                         public void complete(ServerBlueprintCaptureManager.Result result) {
                             try {
                                 if (result.getStatus() == Status.SUCCESS) {
-                                    // S7-3：整份字节不再一次送达——回元数据（片数 / 整份摘要 / header），
-                                    // 客户端据此逐片拉取并在本地组装
-                                    ServerBlueprintCaptureManager registry =
-                                        ServerBlueprintCaptureManager.getInstance();
+                                    // S7-3 + 批次 148：整份字节不再一次送达——回元数据（蓝图 id / 片数 /
+                                    // 整份摘要 / header），客户端据此从库端点逐片拉取并在本地组装
+                                    BlueprintEntry entry =
+                                        ServerBlueprintCaptureManager.getInstance().storedEntry();
+                                    if (entry == null) {
+                                        // 成功却没入库：契约被破坏。宁可响亮失败，也不回一份下载不了的元数据
+                                        replyFailure(context, Status.CAPTURE_FAILED);
+                                        return;
+                                    }
                                     context.reply(NetResponse.binary(BlueprintCaptureProtocol.encodeMetadata(
                                         new BlueprintCaptureProtocol.CaptureMetadata(
                                             decoded.getRequestId(),
-                                            registry.retainedShardCount(),
-                                            registry.retainedDigest(),
-                                            result.takeHeaderBytes()))));
+                                            entry.id(),
+                                            entry.shardCount(),
+                                            entry.digestBytes(),
+                                            entry.headerBytes()))));
                                 } else {
                                     replyFailure(context, result.getStatus());
                                 }
@@ -365,73 +262,6 @@ public final class BlueprintCaptureNetwork {
                     });
             }
         });
-    }
-
-    /**
-     * 片请求（S7-2b）：从服务端保留的片存储里取一片回包。
-     *
-     * <p>承载仍是同一条流端点——片语义与承载解耦（用户 2026-09-19 裁定：每片一次 request/response）。
-     * 请求 id 不匹配 / 没有保留的片存储 / 片号越界一律回 {@code INVALID_REQUEST}：客户端据此重试或
-     * 重新发起捕获，而不是拿到一段静默错位的字节。</p>
-     * <p><b>覆盖边界</b>：判定核心已抽成 {@link #resolveShardFrame} 并由
-     * {@code BlueprintCaptureNetworkDispatchTest} 覆盖（畸形请求 / 错 id / 越界 → null；正常 → 片帧），
-     * 管理器侧语义由 {@code CapturePlatformWiringTest} 钉死；<b>剩下未覆盖的只有端点翻译</b>——即
-     * 「{@code context.reply} 一次二进制回包 / null 翻成 INVALID_REQUEST」这一层，它需要
-     * {@code NetStreamRequestContext} 的轻量替身。第 64/65/66 路登记的就是这最后一层。</p>
-     */
-    private static void handleShardRequest(
-        byte[] frame, final NetStreamEndpoint.NetStreamRequestContext context) {
-        byte[] shard = resolveShardFrame(frame, new ShardLookup() {
-
-            @Override
-            public byte[] readShard(long requestId, int shardIndex) {
-                return ServerBlueprintCaptureManager.getInstance().readShard(requestId, shardIndex);
-            }
-        });
-        if (shard == null) {
-            replyFailure(context, Status.INVALID_REQUEST);
-            return;
-        }
-        try {
-            context.reply(NetResponse.binary(shard));
-        } catch (RuntimeException failure) {
-            QzArchitect.LOG.error("Could not reply capture shard", failure);
-            failContext(context, failure);
-        }
-    }
-
-    /** 片读取来源：生产 = 管理器的保留件；用例 = 任意实现。这就是本类可分派的那一半接缝。 */
-    interface ShardLookup {
-
-        /**
-         * @param requestId  捕获请求 id
-         * @param shardIndex 片号
-         * @return 片帧；无保留 / 错 id / 越界时返回 null
-         */
-        byte[] readShard(long requestId, int shardIndex);
-    }
-
-    /**
-     * 片请求的判定核心（纯逻辑、零端点依赖）：解析请求帧 → 取片。
-     *
-     * <p><b>为什么单独抽出来</b>：第 64/65/66 路连续三路登记「网络层零用例覆盖」——端点翻译无法在纯 JVM 里
-     * 驱动，但「畸形请求 → 无效；错 id / 越界 → 无效；正常 → 片帧」这段判定可以。抽成静态纯函数后由
-     * {@code BlueprintCaptureNetworkDispatchTest} 直接驱动，端点侧只剩「把 null 翻成 INVALID_REQUEST」一行。</p>
-     *
-     * @param requestFrame 请求帧（不可信输入）
-     * @param lookup       片读取来源
-     * @return 片帧；请求畸形、没有保留件、请求 id 不匹配或片号越界时返回 null（调用方回 INVALID_REQUEST）
-     */
-    static byte[] resolveShardFrame(byte[] requestFrame, ShardLookup lookup) {
-        Objects.requireNonNull(lookup, "lookup");
-        final BlueprintCaptureProtocol.ShardRequest decoded;
-        try {
-            decoded = BlueprintCaptureProtocol.decodeShardRequest(requestFrame);
-        } catch (IOException | RuntimeException failure) {
-            QzArchitect.LOG.warn("Discarding invalid Architect capture shard request", failure);
-            return null;
-        }
-        return lookup.readShard(decoded.getRequestId(), decoded.getShardIndex());
     }
 
     private static void replyFailure(NetStreamEndpoint.NetStreamRequestContext context, Status status) {

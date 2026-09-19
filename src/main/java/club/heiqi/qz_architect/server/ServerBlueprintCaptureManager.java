@@ -6,6 +6,7 @@ import java.nio.file.Path;
 
 import club.heiqi.qz_architect.QzArchitect;
 import club.heiqi.qz_architect.blueprint.capture.BlueprintCaptureAdapters;
+import club.heiqi.qz_architect.blueprint.library.BlueprintEntry;
 import club.heiqi.qz_architect.blueprint.capture.DenseBlueprintCellSource;
 import club.heiqi.qz_architect.blueprint.io.QzbpBinaryCodec;
 import club.heiqi.qz_architect.blueprint.io.QzbpCodec;
@@ -43,16 +44,14 @@ public final class ServerBlueprintCaptureManager {
     private final MinecraftTileEntityDataAdapter tileEntityAdapter = new MinecraftTileEntityDataAdapter();
     private boolean registered;
     private CaptureJob activeJob;
-    /** 最近一次成功捕获的片存储（S7-2b：客户端逐片拉取的数据源；成功路径的所有权从 Result 移交过来）。 */
-    private ShardStore retainedShards;
-    private long retainedRequestId = -1L;
     /**
-     * 最近一次成功捕获入库后的蓝图 id（用户 2026-09-19 裁定 ①：蓝图是服务端持久实体）。
+     * 最近一次成功捕获入库的蓝图条目（用户 2026-09-19 裁定 ①：蓝图是服务端持久实体）。
      *
-     * <p>与 {@link #retainedShards} 的区别是<b>生命周期</b>：片存储是生成期临时件（停机即回收），库里的
-     * 蓝图跨重启存在。新下载协议按 id 寻址，旧 requestId 路径只服务过渡期。</p>
+     * <p><b>为什么只留条目、不留片存储</b>（批次 148）：入库已经把片搬进库，生成期临时件当场回收；
+     * 下载按稳定 id 从库里取片，服务端不再有「最后一次捕获」的第二份真源。条目本身只用于捕获回执
+     * （id / 片数 / 摘要 / header），同一时刻只有一个活动作业，因此不存在竞争。</p>
      */
-    private String retainedBlueprintId;
+    private BlueprintEntry storedEntry;
 
     private ServerBlueprintCaptureManager() {}
 
@@ -95,16 +94,21 @@ public final class ServerBlueprintCaptureManager {
             public void complete(Result result) {
                 if (result.getStatus() == Status.SUCCESS) {
                     ShardStore shards = result.takeShards();
-                    retain(request.getRequestId(), shards);
+                    boolean stored = false;
                     try {
                         // 裁定 ①：捕获成功即入库。入库失败按捕获失败收口——「只留在临时件里」不满足
                         // 新语义，静默降级会让玩家以为存下了，实际重启即失。
-                        retainedBlueprintId = ServerBlueprintLibrary.store(
-                            worldDirectory, request, player, System.currentTimeMillis(), shards).id();
+                        storedEntry = ServerBlueprintLibrary.store(
+                            worldDirectory, request, player, System.currentTimeMillis(), shards);
+                        stored = true;
                     } catch (IOException | RuntimeException failure) {
                         QzArchitect.LOG.error(
                             "Could not persist captured blueprint " + request.getRequestId(), failure);
-                        releaseRetainedShards();
+                    } finally {
+                        // 片已被搬进库，生成期临时件到此为止（下载不再依赖它）
+                        closeQuietly(shards);
+                    }
+                    if (!stored) {
                         completion.complete(Result.failure(Status.CAPTURE_FAILED));
                         return;
                     }
@@ -212,69 +216,22 @@ public final class ServerBlueprintCaptureManager {
             activeJob.stop();
             activeJob = null;
         }
-        releaseRetainedShards();
     }
 
-    /**
-     * 保留一次成功捕获的片存储（S7-2b）。
-     *
-     * <p>捕获作业只产出片存储，片由客户端逐片请求——因此成功后必须把它留在服务端，直到
-     * 被下一次捕获替换或服务端停机（取消 / 超时后的主动清理见 S7-4）。</p>
-     */
-    private synchronized void retain(long requestId, ShardStore shards) {
+    /** @return 最近一次成功捕获入库的条目；没有时为 null（捕获回执据它拼元数据） */
+    public synchronized BlueprintEntry storedEntry() {
+        return storedEntry;
+    }
+
+    private void closeQuietly(ShardStore shards) {
         if (shards == null) {
             return;
         }
-        releaseRetainedShards();
-        retainedShards = shards;
-        retainedRequestId = requestId;
-    }
-
-    /**
-     * 读一片（"每片一次 request/response"）。
-     *
-     * @return 片帧；请求 id 不匹配、没有保留的片存储、或片号越界时返回 null（调用方按无效请求回执）
-     */
-    public synchronized byte[] readShard(long requestId, int shardIndex) {
-        if (retainedShards == null || retainedRequestId != requestId) {
-            return null;
-        }
         try {
-            return retainedShards.readShardFrame(shardIndex);
-        } catch (IndexOutOfBoundsException | IOException | IllegalStateException failure) {
-            // IllegalStateException：片存储已被关闭（ShardStore.requireOpen）——按无效请求回执，
-            // 不让它穿到网络线程（第 64 路 R64-O6）。
-            return null;
-        }
-    }
-
-    /** @return 保留的片数；没有保留时为 0 */
-    public synchronized int retainedShardCount() {
-        return retainedShards == null ? 0 : retainedShards.shardCount();
-    }
-
-    /** @return 最近一次成功捕获入库的蓝图 id；没有时为 null（新下载协议按它寻址） */
-    public synchronized String retainedBlueprintId() {
-        return retainedBlueprintId;
-    }
-
-    /** @return 保留的整份摘要（SHA-256，供客户端整体校验）；没有保留时为 null */
-    public synchronized byte[] retainedDigest() {
-        return retainedShards == null ? null : retainedShards.overallDigest();
-    }
-
-    private synchronized void releaseRetainedShards() {
-        retainedBlueprintId = null;
-        if (retainedShards == null) {
-            return;
-        }
-        try {
-            retainedShards.close();
+            shards.close();
         } catch (IOException failure) {
-            QzArchitect.LOG.warn("Could not release retained capture shards", failure);
+            QzArchitect.LOG.warn("Could not release the capture shard store", failure);
         }
-        retainedShards = null;
-        retainedRequestId = -1L;
     }
 
     /**

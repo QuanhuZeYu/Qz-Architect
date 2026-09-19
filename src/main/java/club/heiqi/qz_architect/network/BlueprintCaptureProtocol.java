@@ -26,14 +26,14 @@ public final class BlueprintCaptureProtocol {
      */
     private static final int VERSION = 2;
 
-    /** 片请求的帧魔数（"QZCS"）：与捕获请求共用端点，靠魔数分派。 */
-    private static final int SHARD_MAGIC = 0x515A4353;
-    /** 片请求的帧版本（用户 2026-09-19 裁定：每片一次 request/response）。 */
-    private static final int SHARD_VERSION = 1;
-
-    /** 捕获元数据帧的魔数（"QZCM"）：捕获完成后的第一响应，替代原来的整份字节。 */
+    /**
+     * 捕获元数据帧的魔数（"QZCM"）：捕获完成后的第一响应，替代原来的整份字节。
+     *
+     * <p>版本 2（批次 148）：带上服务端生成的蓝图 id——下载改由库端点（{@code library-v1}）按 id 进行，
+     * 一次性 requestId 不再是传输身份。实验阶段不背兼容包袱：不提供 v1 解码入口。</p>
+     */
     private static final int META_MAGIC = 0x515A434D;
-    private static final int META_VERSION = 1;
+    private static final int META_VERSION = 2;
 
     private BlueprintCaptureProtocol() {}
 
@@ -182,13 +182,17 @@ public final class BlueprintCaptureProtocol {
     public static final class CaptureMetadata {
 
         private final long requestId;
+        private final String blueprintId;
         private final int shardCount;
         private final byte[] digest;
         private final byte[] headerBytes;
 
-        public CaptureMetadata(long requestId, int shardCount, byte[] digest, byte[] headerBytes) {
+        public CaptureMetadata(long requestId, String blueprintId, int shardCount, byte[] digest, byte[] headerBytes) {
             if (requestId <= 0L) {
                 throw new IllegalArgumentException("Capture metadata id must be positive");
+            }
+            if (blueprintId == null || blueprintId.isEmpty()) {
+                throw new IllegalArgumentException("Capture metadata blueprint id must not be empty");
             }
             if (shardCount < 0) {
                 throw new IllegalArgumentException("Shard count must not be negative");
@@ -200,6 +204,7 @@ public final class BlueprintCaptureProtocol {
                 throw new IllegalArgumentException("Capture metadata header must not be null");
             }
             this.requestId = requestId;
+            this.blueprintId = blueprintId;
             this.shardCount = shardCount;
             this.digest = digest.clone();
             this.headerBytes = headerBytes.clone();
@@ -207,6 +212,11 @@ public final class BlueprintCaptureProtocol {
 
         public long getRequestId() {
             return requestId;
+        }
+
+        /** @return 服务端生成的稳定蓝图 id（下载与续传的会话身份） */
+        public String getBlueprintId() {
+            return blueprintId;
         }
 
         public int getShardCount() {
@@ -229,6 +239,7 @@ public final class BlueprintCaptureProtocol {
         output.writeInt(META_MAGIC);
         output.writeByte(META_VERSION);
         output.writeLong(metadata.getRequestId());
+        writeString(output, metadata.getBlueprintId());
         output.writeInt(metadata.getShardCount());
         byte[] digest = metadata.getDigest();
         output.writeInt(digest.length);
@@ -251,6 +262,7 @@ public final class BlueprintCaptureProtocol {
             throw new IOException("Unsupported capture metadata version: " + version);
         }
         long requestId = input.readLong();
+        String blueprintId = readString(input);
         int shardCount = input.readInt();
         byte[] digest = readBlock(input, "digest");
         byte[] headerBytes = readBlock(input, "header");
@@ -258,7 +270,7 @@ public final class BlueprintCaptureProtocol {
             throw new IOException("Capture metadata has trailing bytes");
         }
         try {
-            return new CaptureMetadata(requestId, shardCount, digest, headerBytes);
+            return new CaptureMetadata(requestId, blueprintId, shardCount, digest, headerBytes);
         } catch (IllegalArgumentException failure) {
             throw new IOException("Invalid capture metadata", failure);
         }
@@ -272,80 +284,6 @@ public final class BlueprintCaptureProtocol {
         byte[] bytes = new byte[length];
         input.readFully(bytes);
         return bytes;
-    }
-
-    /**
-     * 片请求：{@code requestId + 片号}（"每片一次 request/response"，用户 2026-09-19 裁定）。
-     *
-     * <p>与捕获请求共用同一个流端点，靠帧魔数分派——这样承载通道仍是 Qz-UILib 的既有能力
-     * （零跨仓改动），而片语义（{@code blueprint/transfer}）与承载解耦。</p>
-     */
-    public static final class ShardRequest {
-
-        private final long requestId;
-        private final int shardIndex;
-
-        public ShardRequest(long requestId, int shardIndex) {
-            if (requestId <= 0L) {
-                throw new IllegalArgumentException("Shard request id must be positive");
-            }
-            if (shardIndex < 0) {
-                throw new IllegalArgumentException("Shard index must not be negative");
-            }
-            this.requestId = requestId;
-            this.shardIndex = shardIndex;
-        }
-
-        public long getRequestId() {
-            return requestId;
-        }
-
-        public int getShardIndex() {
-            return shardIndex;
-        }
-    }
-
-    public static byte[] encodeShardRequest(ShardRequest request) throws IOException {
-        Objects.requireNonNull(request, "request");
-        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
-        DataOutputStream output = new DataOutputStream(bytes);
-        output.writeInt(SHARD_MAGIC);
-        output.writeByte(SHARD_VERSION);
-        output.writeLong(request.getRequestId());
-        output.writeInt(request.getShardIndex());
-        output.flush();
-        return bytes.toByteArray();
-    }
-
-    public static ShardRequest decodeShardRequest(byte[] frame) throws IOException {
-        Objects.requireNonNull(frame, "frame");
-        DataInputStream input = new DataInputStream(new ByteArrayInputStream(frame));
-        if (input.readInt() != SHARD_MAGIC) {
-            throw new IOException("Invalid capture shard request magic");
-        }
-        int version = input.readUnsignedByte();
-        if (version != SHARD_VERSION) {
-            throw new IOException("Unsupported capture shard request version: " + version);
-        }
-        long requestId = input.readLong();
-        int shardIndex = input.readInt();
-        if (input.read() != -1) {
-            throw new IOException("Capture shard request has trailing bytes");
-        }
-        try {
-            return new ShardRequest(requestId, shardIndex);
-        } catch (IllegalArgumentException failure) {
-            throw new IOException("Invalid capture shard request", failure);
-        }
-    }
-
-    /** @return 该帧是否是片请求（服务端据此分派；太短或魔数不符一律 false，交给下游报错） */
-    public static boolean isShardRequest(byte[] frame) {
-        if (frame == null || frame.length < 4) {
-            return false;
-        }
-        int magic = (frame[0] & 0xFF) << 24 | (frame[1] & 0xFF) << 16 | (frame[2] & 0xFF) << 8 | (frame[3] & 0xFF);
-        return magic == SHARD_MAGIC;
     }
 
     public static byte[] encodeRequest(Request request) throws IOException {

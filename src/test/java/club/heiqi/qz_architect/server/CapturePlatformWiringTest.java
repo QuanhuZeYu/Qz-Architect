@@ -3,8 +3,10 @@ package club.heiqi.qz_architect.server;
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotEquals;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
 import java.io.ByteArrayInputStream;
@@ -204,8 +206,9 @@ public class CapturePlatformWiringTest {
             Recorder recorder = new Recorder();
             ServerBlueprintCaptureManager manager = ServerBlueprintCaptureManager.getInstance();
 
+            EntityPlayerMP player = validPlayer();
             Request request = request(32);
-            manager.submit(validPlayer(), request, () -> false, recorder);
+            manager.submit(player, request, () -> false, recorder);
             assertEquals("受理后不得同步回执", 0, recorder.calls);
 
             int ticks = 0;
@@ -217,7 +220,7 @@ public class CapturePlatformWiringTest {
             assertEquals(Status.SUCCESS, recorder.result.getStatus());
             assertTrue("32³（16 区块 + 8 cell）必须在上限 tick 内完成，实测 " + ticks, ticks <= 12);
 
-            byte[] qzbp = assemble(manager, request.getRequestId(), recorder.result.takeHeaderBytes());
+            byte[] qzbp = assemble(player, manager, recorder.result.takeHeaderBytes());
             Blueprint decoded = QzbpCodec.read(
                 new ByteArrayInputStream(qzbp), BlueprintDecodePolicy.permissive());
             assertEquals("解码尺寸必须与请求一致", 32L, decoded.getHeader().getSizeX());
@@ -286,14 +289,14 @@ public class CapturePlatformWiringTest {
     }
 
     /**
-     * <b>片保留路径必须有防线</b>（S7-2b；第 64 路 R64-I2）。
+     * <b>成功捕获不得在存档目录留下生成期临时件</b>（批次 148：片已入库，临时件当场回收）。
      *
-     * <p>审查实测：全仓无一处引用 {@code readShard} / {@code retain} / {@code retainedShardCount} /
-     * {@code retainedDigest}，三条变异（忽略 requestId、失败路径不回收、retain 不释放旧件）在全仓用例下
-     * 全绿存活。本条把「按 requestId 寻址 + 错 id / 越界拒绝 + 摘要可读」钉死。</p>
+     * <p>旧语义下成功路径必须「保留最后一次捕获的片存储」供逐片下载，于是存档目录里必然躺着一个
+     * {@code .qzshards-*.tmp}；下载改按 id 从库读之后，这份第二真源必须消失——临时件残留既是文件句柄与
+     * 空间泄漏，也让「库里那份才是真源」变得不可判定。</p>
      */
     @Test
-    public void aSuccessfulCaptureKeepsItsShardsReadableByRequestId() throws Exception {
+    public void aSuccessfulCaptureLeavesNoShardTemporaryFile() throws Exception {
         CaptureRegistry registry = new CaptureRegistry();
         try {
             registry.register(VanillaWorldCaptureAdapter.INSTANCE);
@@ -306,16 +309,8 @@ public class CapturePlatformWiringTest {
             drive(manager, recorder, 64);
 
             assertEquals(Status.SUCCESS, recorder.result.getStatus());
-            int shardCount = manager.retainedShardCount();
-            assertEquals("32³ = 8 cell，片上界 64 ⇒ 单片", 1, shardCount);
-            assertNotNull("整份摘要必须可读（客户端整体校验用）", manager.retainedDigest());
-
-            byte[] frame = manager.readShard(request.getRequestId(), 0);
-            assertNotNull("同 requestId 必须能读到第 0 片", frame);
-            assertEquals("读出的必须是带片头的完整帧", 0, ShardHeader.decode(frame).shardIndex());
-            assertNull("错误 requestId 不得读到片", manager.readShard(request.getRequestId() + 1L, 0));
-            assertNull("越界片号不得读到片", manager.readShard(request.getRequestId(), shardCount));
-            assertNull("负片号不得读到片", manager.readShard(request.getRequestId(), -1));
+            assertEquals("入库后不得留下生成期临时件", 0, shardTempFiles(player));
+            assertNotNull("成功捕获必须留下入库条目（下载的身份来源）", manager.storedEntry());
             assertNull("takeShards 是真移交：包装 Completion 已取走，Result 侧必须为空",
                 recorder.result.takeShards());
         } finally {
@@ -343,8 +338,9 @@ public class CapturePlatformWiringTest {
             drive(manager, recorder, 64);
 
             assertEquals(Status.SUCCESS, recorder.result.getStatus());
-            String id = manager.retainedBlueprintId();
-            assertNotNull("成功捕获必须留下蓝图 id", id);
+            BlueprintEntry storedEntry = manager.storedEntry();
+            assertNotNull("成功捕获必须留下入库条目", storedEntry);
+            String id = storedEntry.id();
 
             Path worldDirectory = player.worldObj.getSaveHandler().getWorldDirectory().toPath();
             BlueprintAccess.Viewer viewer =
@@ -358,22 +354,25 @@ public class CapturePlatformWiringTest {
             assertEquals("几何必须来自捕获请求", request.getMinX(), entry.metadata().bounds().minX());
             assertEquals(request.getOriginZ(), entry.metadata().bounds().originZ());
             assertEquals(1, entry.shardCount());
-            assertArrayEquals("库里的第 0 片必须与 readShard 读到的同源",
-                manager.readShard(request.getRequestId(), 0),
-                library.readShardFrame(id, 0, viewer));
+            byte[] frame = library.readShardFrame(id, 0, viewer);
+            assertNotNull("库里的第 0 片必须可读（下载的唯一来源）", frame);
+            assertEquals("读出的必须是带片头的完整帧", 0, ShardHeader.decode(frame).shardIndex());
+            assertNull("未知 id 不得读到片", library.readShardFrame("no-such-blueprint", 0, viewer));
+            assertThrows("越界片号必须明确拒绝（不是静默回 null）", IndexOutOfBoundsException.class,
+                () -> library.readShardFrame(id, entry.shardCount(), viewer));
         } finally {
             registry.restore();
         }
     }
 
     /**
-     * <b>新捕获必须回收上一份片存储</b>（第 64 路 R64-I2 第三条变异）。
+     * <b>连续两次捕获是两份并存实体，不互相覆盖</b>（设计裁定 I1/I2：入库不因下一次捕获消失、id 稳定寻址）。
      *
-     * <p>判据用「临时件个数」而不是内存字段：{@code retain} 换件时若漏了 {@code releaseRetainedShards()}，
-     * 旧临时件会留在存档目录（句柄也留着），而 requestId 比对照样通过——只有文件系统看得见这个泄漏。</p>
+     * <p>旧语义下新捕获会替换掉上一份片存储（第二真源只能留一份）；换成按 id 寻址的库之后，两次捕获各自
+     * 入库。谁退回「单槽保留」，这里当场变红——同时按文件系统核对：每次捕获结束后都不该留下生成期临时件。</p>
      */
     @Test
-    public void aNewRetainedCaptureReleasesThePreviousShardStore() throws Exception {
+    public void consecutiveCapturesAreBothStoredInsteadOfReplacingEachOther() throws Exception {
         CaptureRegistry registry = new CaptureRegistry();
         try {
             registry.register(VanillaWorldCaptureAdapter.INSTANCE);
@@ -384,13 +383,24 @@ public class CapturePlatformWiringTest {
             manager.submit(player, request(32), () -> false, first);
             drive(manager, first, 64);
             assertEquals(Status.SUCCESS, first.result.getStatus());
-            assertEquals("首次捕获留下一份片存储临时件", 1, shardTempFiles(player));
+            String firstId = manager.storedEntry().id();
+            assertEquals("首次捕获结束即回收生成期临时件", 0, shardTempFiles(player));
 
             Recorder second = new Recorder();
             manager.submit(player, request(32), () -> false, second);
             drive(manager, second, 64);
             assertEquals(Status.SUCCESS, second.result.getStatus());
-            assertEquals("新捕获必须回收旧片存储临时件", 1, shardTempFiles(player));
+            String secondId = manager.storedEntry().id();
+            assertEquals("第二次捕获结束同样不留临时件", 0, shardTempFiles(player));
+            assertNotEquals("两次捕获必须是两份不同实体", firstId, secondId);
+
+            Path worldDirectory = player.worldObj.getSaveHandler().getWorldDirectory().toPath();
+            BlueprintLibrary library = ServerBlueprintLibrary.libraryFor(worldDirectory);
+            BlueprintAccess.Viewer viewer =
+                new BlueprintAccess.Viewer(player.getUniqueID().toString(), false, false);
+            assertNotNull("上一份不得被新捕获覆盖", library.findVisible(firstId, viewer));
+            assertNotNull(library.findVisible(secondId, viewer));
+            assertEquals("两份都必须留在库里", 2, library.visible(viewer).size());
         } finally {
             registry.restore();
         }
@@ -839,7 +849,9 @@ public class CapturePlatformWiringTest {
             drive(manager, recorder, 64);
 
             assertEquals(Status.SUCCESS, recorder.result.getStatus());
-            assertEquals("8 cell / 每片 3 cell ⇒ 3 片", 3, manager.retainedShardCount());
+            BlueprintEntry stored = manager.storedEntry();
+            assertNotNull("成功捕获必须入库", stored);
+            assertEquals("8 cell / 每片 3 cell ⇒ 3 片", 3, stored.shardCount());
         } finally {
             registry.restore();
             setStaticInt(ServerPlacementConfig.class, "cellsPerShard", original);
@@ -847,14 +859,13 @@ public class CapturePlatformWiringTest {
     }
 
     /**
-     * <b>保留件被提前关闭时，片读取必须按无效请求回执</b>（第 65 路 R65-O5：那条
-     * {@code IllegalStateException} 兜底当时零防线）。
+     * <b>库内容缺失必须响亮失败，不得静默降级成「无效请求」</b>（批次 148 替换旧「保留件被提前关闭」用例）。
      *
-     * <p>今天这条路径不可达（保留件的生命周期由管理器独占），所以本用例用反射手工制造越界使用：
-     * 关闭管理器保留的片存储，断言 {@code readShard} 回 null 而不是把 unchecked 异常抛到网络线程。</p>
+     * <p>片文件被删掉是库损坏，不是客户端请求有问题：读取必须抛 {@link IOException} 交给端点层终结该次流，
+     * 而不是回一个让客户端一直重试同一份坏数据的拒绝码（第 64 路 R64-I1 的同族教训）。</p>
      */
     @Test
-    public void readShardTreatsAClosedRetainedStoreAsAnInvalidRequest() throws Exception {
+    public void aMissingLibraryShardIsALoudFailure() throws Exception {
         CaptureRegistry registry = new CaptureRegistry();
         try {
             registry.register(VanillaWorldCaptureAdapter.INSTANCE);
@@ -866,30 +877,34 @@ public class CapturePlatformWiringTest {
             manager.submit(player, request, () -> false, recorder);
             drive(manager, recorder, 64);
             assertEquals(Status.SUCCESS, recorder.result.getStatus());
-            assertNotNull(manager.readShard(request.getRequestId(), 0));
 
-            Field retainedField = ServerBlueprintCaptureManager.class.getDeclaredField("retainedShards");
-            retainedField.setAccessible(true);
-            ShardStore retained = (ShardStore) retainedField.get(manager);
-            assertNotNull("成功捕获必须留下保留件", retained);
-            retained.close();
+            Path worldDirectory = player.worldObj.getSaveHandler().getWorldDirectory().toPath();
+            BlueprintLibrary library = ServerBlueprintLibrary.libraryFor(worldDirectory);
+            BlueprintEntry stored = manager.storedEntry();
+            BlueprintAccess.Viewer viewer =
+                new BlueprintAccess.Viewer(player.getUniqueID().toString(), false, false);
+            assertNotNull(library.readShardFrame(stored.id(), 0, viewer));
 
-            assertNull("已关闭的保留件必须按无效请求回执",
-                manager.readShard(request.getRequestId(), 0));
+            Files.delete(ServerBlueprintLibrary.libraryRoot(worldDirectory)
+                .resolve(stored.id())
+                .resolve("shard-0.bin"));
+
+            assertThrows("库内容缺失必须响亮失败", IOException.class,
+                () -> library.readShardFrame(stored.id(), 0, viewer));
         } finally {
             registry.restore();
         }
     }
 
     /**
-     * <b>S7 端到端判据：服务端保留的片经接收编排组装回整份蓝图</b>（S7-5 的「假通道逐片往返」）。
+     * <b>S7 端到端判据：库里的片经接收编排组装回整份蓝图</b>（S7-5 的「假通道逐片往返」）。
      *
-     * <p>通道不是伪造的字节流，而是管理器真实的 {@code readShard}（其寻址语义已被第 64 路 R64-I2 的用例
-     * 钉住）——于是本条覆盖「逐 cell 编码 → 按片落盘 → 按 requestId 取片 → 客户端暂存 → 缺失片编排 →
-     * 整体摘要校验 → 生产解码器读回」的完整链路，全程不碰网络栈与 MC 渲染。</p>
+     * <p>通道不是伪造的字节流，而是库真实的按 id 取片——于是本条覆盖「逐 cell 编码 → 入库 → 按 id 取片 →
+     * 客户端暂存 → 缺失片编排 → 整体摘要校验 → 生产解码器读回」的完整链路，全程不碰网络栈与 MC 渲染。
+     * 它是第 66 路 R66-B1（摘要口径分裂）的长期防线：两侧摘要口径只要再分开，这里立刻变红。</p>
      */
     @Test
-    public void theRetainedShardsFlowThroughTheReceptionDriverIntoADecodableBlueprint() throws Exception {
+    public void theStoredShardsFlowThroughTheReceptionDriverIntoADecodableBlueprint() throws Exception {
         CaptureRegistry registry = new CaptureRegistry();
         try {
             registry.register(VanillaWorldCaptureAdapter.INSTANCE);
@@ -902,11 +917,18 @@ public class CapturePlatformWiringTest {
             drive(manager, recorder, 64);
             assertEquals(Status.SUCCESS, recorder.result.getStatus());
 
-            final int shardCount = manager.retainedShardCount();
+            Path worldDirectory = player.worldObj.getSaveHandler().getWorldDirectory().toPath();
+            BlueprintLibrary library = ServerBlueprintLibrary.libraryFor(worldDirectory);
+            final BlueprintAccess.Viewer viewer =
+                new BlueprintAccess.Viewer(player.getUniqueID().toString(), false, false);
+            final BlueprintEntry stored = manager.storedEntry();
+            assertNotNull("成功捕获必须入库", stored);
+            final String blueprintId = stored.id();
+            final int shardCount = stored.shardCount();
             assertTrue("成功捕获必须留下可读的片", shardCount > 0);
             final long requestId = request.getRequestId();
-            final byte[] headerBytes = recorder.result.takeHeaderBytes();
-            final byte[] digest = manager.retainedDigest();
+            final byte[] headerBytes = stored.headerBytes();
+            final byte[] digest = stored.digestBytes();
             assertNotNull("整份摘要必须可读", digest);
 
             java.io.File gameDirectory = Files.createTempDirectory("qz-e2e-reception").toFile();
@@ -923,11 +945,15 @@ public class CapturePlatformWiringTest {
 
                     @Override
                     public void request(int shardIndex, ShardReceptionDriver.Reply reply) {
-                        byte[] frame = manager.readShard(requestId, shardIndex);
-                        if (frame == null) {
-                            reply.failure(new IOException("no retained shard " + shardIndex));
-                        } else {
-                            reply.frame(frame);
+                        try {
+                            byte[] frame = library.readShardFrame(blueprintId, shardIndex, viewer);
+                            if (frame == null) {
+                                reply.failure(new IOException("no library shard " + shardIndex));
+                            } else {
+                                reply.frame(frame);
+                            }
+                        } catch (IOException unreadable) {
+                            reply.failure(unreadable);
                         }
                     }
                 },
@@ -987,18 +1013,22 @@ public class CapturePlatformWiringTest {
     }
 
     /**
-     * S7-3：整份路径已退役；组装走<b>管理器的片保留路径</b>（逐片 request/response 的服务端一侧），
-     * 而不是直接读 {@code Result} 里的片存储——后者在 {@code takeShards()} 变成真移交后已拿不到，
-     * 走管理器也顺带覆盖了「片保留 + 按 requestId 寻址」这条链。
+     * 组装整份 QZBP：走<b>库的按 id 取片</b>（下载的服务端一侧），而不是直接读 {@code Result} 里的片存储
+     * ——后者在 {@code takeShards()} 变成真移交后已拿不到，走库也顺带覆盖「入库 + 按 id 寻址」这条链。
      */
     private static byte[] assemble(
-        ServerBlueprintCaptureManager manager, long requestId, byte[] headerBytes) throws Exception {
+        EntityPlayerMP player, ServerBlueprintCaptureManager manager, byte[] headerBytes) throws Exception {
         assertNotNull("成功结果必须带 header", headerBytes);
+        BlueprintEntry stored = manager.storedEntry();
+        assertNotNull("成功结果必须入库", stored);
+        Path worldDirectory = player.worldObj.getSaveHandler().getWorldDirectory().toPath();
+        BlueprintLibrary library = ServerBlueprintLibrary.libraryFor(worldDirectory);
+        BlueprintAccess.Viewer viewer =
+            new BlueprintAccess.Viewer(player.getUniqueID().toString(), false, false);
         ByteArrayOutputStream joined = new ByteArrayOutputStream();
         joined.write(headerBytes, 0, headerBytes.length);
-        int shardCount = manager.retainedShardCount();
-        for (int shard = 0; shard < shardCount; shard++) {
-            byte[] frame = manager.readShard(requestId, shard);
+        for (int shard = 0; shard < stored.shardCount(); shard++) {
+            byte[] frame = library.readShardFrame(stored.id(), shard, viewer);
             assertNotNull("第 " + shard + " 片必须可读", frame);
             joined.write(ShardHeader.payloadOf(frame));
         }

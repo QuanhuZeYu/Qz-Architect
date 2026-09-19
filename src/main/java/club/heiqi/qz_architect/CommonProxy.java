@@ -13,6 +13,7 @@ import club.heiqi.qz_architect.integration.minecraft.material.MaterialSources;
 import club.heiqi.qz_architect.integration.minecraft.te.TileEntityCodecs;
 import club.heiqi.qz_architect.item.ArchitectItems;
 import club.heiqi.qz_architect.network.BlueprintCaptureNetwork;
+import club.heiqi.qz_architect.network.BlueprintLibraryNetwork;
 import club.heiqi.qz_architect.network.BlueprintPlacementNetwork;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol;
 import club.heiqi.qz_architect.server.ServerBlueprintCaptureManager;
@@ -34,6 +35,7 @@ public class CommonProxy {
         ServerPlacementConfig.reload();
         ArchitectItems.register();
         BlueprintCaptureNetwork.register();
+        BlueprintLibraryNetwork.register();
         BlueprintPlacementNetwork.register();
         // 扩展点的内置贡献者在这里注册（preInit = 第三方仍有机会注册之前）。
         // 容器门控尤其重要：它决定"模组容器的物品栏内容是否会被克隆进世界"，
