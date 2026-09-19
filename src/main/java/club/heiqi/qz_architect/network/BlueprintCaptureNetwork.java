@@ -269,14 +269,28 @@ public final class BlueprintCaptureNetwork {
 
             @Override
             public void run() {
-                try {
-                    QzArchitect.proxy.onCaptureSupplyProgress(
-                        BlueprintCaptureProtocol.decodeProgressPayload(payload));
-                } catch (IOException | RuntimeException failure) {
-                    QzArchitect.LOG.warn("Discarding invalid capture supply progress frame", failure);
-                }
+                dispatchProgress(payload);
             }
         });
+    }
+
+    /**
+     * 把一帧实时载荷解码后交给代理钩子（主线程；畸形帧丢弃并留 WARN）。
+     *
+     * <p><b>为什么单独一个方法</b>：它是「读数能不能到玩家眼前」的<b>唯一咽喉</b>——这段接线一旦被
+     * 删掉或改坏，整条通道静默失效而屏上什么都不显示（第 79 路 M10 实测：全仓 661 例零反应）。
+     * 抽成包内可见的静态方法后，纯 JVM 用例可以直接喂字节、断言代理钩子收到的是解码后的读数
+     * （与放置侧 {@code BlueprintPlacementNetwork.dispatchProgress} 同形）。</p>
+     *
+     * @param payload realtime 载荷（不含帧头）
+     */
+    static void dispatchProgress(byte[] payload) {
+        try {
+            QzArchitect.proxy.onCaptureSupplyProgress(
+                BlueprintCaptureProtocol.decodeProgressPayload(payload));
+        } catch (IOException | RuntimeException failure) {
+            QzArchitect.LOG.warn("Discarding invalid capture supply progress frame", failure);
+        }
     }
 
     private static int nextProgressSequence() {

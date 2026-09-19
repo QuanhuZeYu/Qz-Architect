@@ -573,6 +573,90 @@ public class ChunkSupplyTest {
             ChunkSupply.Failure.TIMEOUT, again.failure());
     }
 
+    /**
+     * <b>同一列跑两轮「就绪 → 失败」时，读数仍然自洽</b>——第 79 路 F79-1 的阻塞项。
+     *
+     * <p>触发序列（独立审查深度 8 有向穷举 65536 条里命中的唯一一条，最短形式 {@code DARDTRDT}）：
+     * 一列先就绪、释放、再登记、失败、释放、再登记、再失败。旧实现下第 8 步读出
+     * {@code ready=-1, failed=2, total=1}——<b>ready 变成负数</b>，四类之和 ≠ 总数，而
+     * {@code snapshot()} 的 WARN 判据（只看 {@code undecided < 0}）恰好一次都不触发。</p>
+     *
+     * <p>根因不是「减错了桶」，而是<b>结算表有两张</b>：{@code release()} 把就绪过的列放进
+     * settledReady，第二趟失败时 READY → FAILED 迁移只改了 Demand 的桶，key 仍留在 settledReady 里，
+     * 于是重登记时命中错误的那张表——已经计过一次的列被当成「还没计过」，再减一次就成负数。
+     * 修法是合并成一张 {@code settled} 表（一列只有一个桶是结构保证），失败结论优先。</p>
+     *
+     * <p><b>为什么必须单列一条用例</b>：全仓 661 例原本一条都抓不到它——M19（删掉迁移）被现有用例杀死，
+     * 但「两轮都失败」这条路径没有任何用例走过。</p>
+     */
+    @Test
+    public void aSecondFailureOnTheSameColumnKeepsTheReadoutConsistent() {
+        FakePlatform platform = new FakePlatform();
+        platform.generated.add(Long.valueOf(key(0, 0)));
+        FakeClock clock = new FakeClock();
+        ChunkSupply supply = supply(platform, clock);
+
+        // 第一轮：就绪
+        supply.demand(0, 0);
+        supply.advance(defaults());
+        supply.release(0, 0);
+        Assert.assertEquals(1L, supply.snapshot().ready());
+
+        // 第二轮：这一列没能按时准备好
+        supply.demand(0, 0);
+        clock.now += TIMEOUT;
+        supply.advance(defaults());
+        supply.release(0, 0);
+        Assert.assertEquals(0L, supply.snapshot().ready());
+        Assert.assertEquals(1L, supply.snapshot().failed());
+
+        // 第三轮：再登记、再失败——旧实现就是在这里把 ready 减成负数的
+        ChunkSupply.Demand third = supply.demand(0, 0);
+        Assert.assertEquals("已判定给不出来的列，重登记必须当场沿用同一个结论",
+            ChunkSupply.Conclusion.FAILED, third.conclusion());
+        Assert.assertEquals("重登记必须沿用真实原因", ChunkSupply.Failure.TIMEOUT, third.failure());
+
+        ChunkSupply.Snapshot snapshot = supply.snapshot();
+        Assert.assertEquals("每一列只属于一个桶，任何一项都不可能为负：ready", 0L, snapshot.ready());
+        Assert.assertEquals("每一列只属于一个桶，任何一项都不可能为负：loading", 0L, snapshot.loading());
+        Assert.assertEquals("失败列数不得随「失败次数」累加——这一列只失败过一次",
+            1L, snapshot.failed());
+        Assert.assertEquals("四类读数之和必须恒等于总列数",
+            snapshot.total(), snapshot.ready() + snapshot.loading() + snapshot.waiting() + snapshot.failed());
+    }
+
+    /**
+     * 同一列被两趟扫描读到（释放后重新需求、再次就绪）时，「已加载」不得重复计数。
+     *
+     * <p>这是 F79-1 同一根因的<b>另一半</b>：Y 层回访会让同一区块列被访问多次（真实作业实测
+     * {@code loadCalls} 是列数的两倍），而读数口径是「每列最多计一次」。上一条用例走的是「第二趟失败」
+     * 那条分支，这条走「第二趟又成功」——两条分支都由 {@code settled} 表回答「这一列计过没有」，
+     * 合并成一张表之后两者不可能给出互相矛盾的答案。</p>
+     */
+    @Test
+    public void aColumnReadTwiceIsCountedReadyOnlyOnce() {
+        FakePlatform platform = new FakePlatform();
+        platform.generated.add(Long.valueOf(key(0, 0)));
+        FakeClock clock = new FakeClock();
+        ChunkSupply supply = supply(platform, clock);
+
+        supply.demand(0, 0);
+        supply.advance(defaults());
+        supply.release(0, 0);
+
+        ChunkSupply.Demand again = supply.demand(0, 0);
+        Assert.assertEquals("释放过的列不得直接报 READY（它的待卸载标记还挂着）",
+            ChunkSupply.Conclusion.PENDING, again.conclusion());
+        supply.advance(defaults());
+        Assert.assertEquals(ChunkSupply.Conclusion.READY, again.conclusion());
+
+        ChunkSupply.Snapshot snapshot = supply.snapshot();
+        Assert.assertEquals("同一列读两趟，「已加载」仍然只算一次", 1L, snapshot.ready());
+        Assert.assertEquals("第二趟不得把这一列算成别的桶", 0L, snapshot.failed());
+        Assert.assertEquals("四类读数之和必须恒等于总列数",
+            snapshot.total(), snapshot.ready() + snapshot.loading() + snapshot.waiting() + snapshot.failed());
+    }
+
     /** 选区尺寸按区块列数算，且不受推进进度影响（巨构要能在开始前就告诉玩家总数）。 */
     @Test
     public void selectionSizeIsCountedInChunkColumns() {

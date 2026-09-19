@@ -136,6 +136,10 @@ public class CommonProxy {
      * <p>读数语义见 {@code BlueprintCaptureProtocol.SupplyProgress}：这是<b>单调进度</b>（读过的列不退数），
      * 与作业「这一列现在能不能读」的可用性判定是两回事——第 77 路 F1 的教训，设计稿 §九.6。</p>
      *
+     * <p>common 侧是空实现：供给读数的消费方（HUD 信号）只在 {@code ClientProxy} 进入，
+     * 保证 dedicated server 的类加载路径不触碰客户端初始化（与 {@link
+     * #onBlueprintLimitResult(int)}、{@link #onArchitectToolUsed()} 同一口径）。</p>
+     *
      * @param progress 供给进度
      */
     public void onCaptureSupplyProgress(BlueprintCaptureProtocol.SupplyProgress progress) {}

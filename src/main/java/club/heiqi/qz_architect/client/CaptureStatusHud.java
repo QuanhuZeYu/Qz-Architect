@@ -78,8 +78,25 @@ public final class CaptureStatusHud implements HudWindowFactory {
 
     @Override
     public SceneNode build(SceneRuntime rt) {
-        SceneNode root = SceneNode.column();
+        // gap=2 而不是默认的 0：两段同行高、同字号，零间距会让它们看起来像一段连续文本
+        //（第 79 路实测：SceneNode.column() 的 gap 默认值就是 0）
+        SceneNode root = SceneNode.column(2);
         root.setHitTestable(false);
+        // 主状态行在上、供给读数在下：前者是「我现在在做什么」（选区 / 下载），后者是它的明细。
+        // 挂载顺序即视觉顺序（第 79 路用真实 runtime dump children 实测：先 show 的在上）。
+        rt.show(
+            root,
+            Computed.create(
+                Boolean.FALSE,
+                () -> Boolean.valueOf(hasStatusLine())),
+            () -> {
+                SceneNode line = new SceneNode();
+                line.setHitTestable(false);
+                line.setFontSize(FONT_SIZE);
+                line.setTextColor(SceneChromeTokens.HUD_TEXT_INFO);
+                rt.bindText(line, statusLine);
+                return line;
+            });
         // 服务端供给读数单独一段：主状态行在捕获提交后是空的（选区已清、下载还没开始），
         // 而供给阶段恰恰是整次捕获里最长的一段，读数必须能独立存在
         rt.show(
@@ -94,19 +111,6 @@ public final class CaptureStatusHud implements HudWindowFactory {
                 supply.setTextColor(SceneChromeTokens.HUD_TEXT_INFO);
                 rt.bindText(supply, supplyLine);
                 return supply;
-            });
-        rt.show(
-            root,
-            Computed.create(
-                Boolean.FALSE,
-                () -> Boolean.valueOf(hasStatusLine())),
-            () -> {
-                SceneNode line = new SceneNode();
-                line.setHitTestable(false);
-                line.setFontSize(FONT_SIZE);
-                line.setTextColor(SceneChromeTokens.HUD_TEXT_INFO);
-                rt.bindText(line, statusLine);
-                return line;
             });
         return root;
     }

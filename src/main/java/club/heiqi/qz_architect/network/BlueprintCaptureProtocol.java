@@ -399,12 +399,18 @@ public final class BlueprintCaptureProtocol {
     /**
      * 编码供给进度载荷（<b>不含帧头</b>；realtime 通道的帧头由 UILib 承载）。
      *
+     * <p><b>契约与解码侧对称</b>：null 也抛 {@link IOException}（第 79 路 F79-6 实测：本方法原先抛未检查的
+     * NPE，而 {@code decodeProgressPayload(null)} 抛 IOException——同一对入口对同一种坏输入给出两种异常
+     * 类型，调用方按契约写 catch 就会漏掉一个）。</p>
+     *
      * @param progress 进度
      * @return 载荷
-     * @throws IOException 载荷超过 {@link #PROGRESS_PAYLOAD_MAX_BYTES}
+     * @throws IOException 载荷为 null，或超过 {@link #PROGRESS_PAYLOAD_MAX_BYTES}
      */
     public static byte[] encodeProgressPayload(SupplyProgress progress) throws IOException {
-        Objects.requireNonNull(progress, "progress");
+        if (progress == null) {
+            throw new IOException("Capture supply progress must not be null");
+        }
         ByteArrayOutputStream bytes = new ByteArrayOutputStream(96);
         DataOutputStream output = new DataOutputStream(bytes);
         output.writeLong(progress.getRequestId());

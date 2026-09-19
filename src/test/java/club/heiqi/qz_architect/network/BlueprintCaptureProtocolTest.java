@@ -7,6 +7,8 @@ import static org.junit.Assert.assertTrue;
 
 import java.io.IOException;
 import java.util.Arrays;
+import java.util.EnumMap;
+import java.util.Map;
 
 import org.junit.Test;
 
@@ -74,6 +76,37 @@ public class BlueprintCaptureProtocolTest {
 
         byte[] renamed = renameStage(payload, "NOT_A_STAGE");
         assertThrows(IOException.class, () -> BlueprintCaptureProtocol.decodeProgressPayload(renamed));
+    }
+
+    /**
+     * 编码器对 null 的契约必须与解码器对称：两边都给 {@code IOException}。
+     *
+     * <p>第 79 路 F79-6 实测：本方法原先抛未检查的 {@code NullPointerException}，而
+     * {@code decodeProgressPayload(null)} 抛 {@code IOException}——同一对入口对同一种坏输入给出两种异常
+     * 类型，调用方按 javadoc 写 catch 就会漏掉一个。这是 F78-12 在解码侧修过、编码侧没修的同类不对称。</p>
+     */
+    @Test
+    public void encoderRejectsNullWithTheSameExceptionTypeAsTheDecoder() {
+        assertThrows(IOException.class, () -> BlueprintCaptureProtocol.encodeProgressPayload(null));
+        assertThrows(IOException.class, () -> BlueprintCaptureProtocol.decodeProgressPayload(null));
+    }
+
+    /**
+     * 读数刻意<b>只校验非负、不设上界</b>——这是一条登记过的边界，不是遗漏。
+     *
+     * <p>第 79 路 F79-5 实测：把七个读数全填 {@code Long.MAX_VALUE} 会被当成有效载荷接受。判定为可选的
+     * 理由是<b>契约本身只承诺拒绝畸形，不承诺拒绝荒谬</b>：读数的合理量级由选定决定（世界边界 ±30M 格
+     * 对应约 1.4×10^13 个区块列），协议层再设一个上界就是第二份真源，且它挡不住真正的威胁——能发这种
+     * 载荷的只有本模组自己的服务端。本条把「没有上界」钉成<b>已知现状</b>，将来真要加上界时它会提醒
+     * 改动者一起更新这里。</p>
+     */
+    @Test
+    public void absurdButWellFormedReadoutsAreAcceptedByDesign() throws Exception {
+        long max = Long.MAX_VALUE;
+        SupplyProgress absurd = new SupplyProgress(1L, SupplyStage.GENERATING, max, max, 0L, 0L, max, max, max);
+        SupplyProgress decoded = BlueprintCaptureProtocol.decodeProgressPayload(
+            BlueprintCaptureProtocol.encodeProgressPayload(absurd));
+        assertEquals("当前口径：非负即合法，不设上界", max, decoded.getTotal());
     }
 
     /** 负读数必须被构造器拒绝：它们是「记账出错」的信号，不该被当成一次有效进度发出去。 */
@@ -152,16 +185,31 @@ public class BlueprintCaptureProtocolTest {
      */
     @Test
     public void everyFailureStatusHasANetworkErrorCode() {
-        assertEquals(400, BlueprintCaptureProtocol.errorCode(Status.INVALID_REQUEST));
-        assertEquals(403, BlueprintCaptureProtocol.errorCode(Status.OWNER_ONLY));
-        assertEquals(409, BlueprintCaptureProtocol.errorCode(Status.WORLD_CHANGED));
-        assertEquals(409, BlueprintCaptureProtocol.errorCode(Status.CHUNK_UNLOADED));
-        assertEquals(409, BlueprintCaptureProtocol.errorCode(Status.CHUNK_LOAD_TIMEOUT));
-        assertEquals(409, BlueprintCaptureProtocol.errorCode(Status.CHUNK_READ_FAILED));
-        assertEquals(409, BlueprintCaptureProtocol.errorCode(Status.CHUNK_BUDGET_EXCEEDED));
-        assertEquals(500, BlueprintCaptureProtocol.errorCode(Status.CAPTURE_FAILED));
-        assertEquals(500, BlueprintCaptureProtocol.errorCode(Status.NETWORK_FAILED));
-        assertThrows(IllegalArgumentException.class, () -> BlueprintCaptureProtocol.errorCode(Status.SUCCESS));
+        Map<Status, Integer> expected = new EnumMap<Status, Integer>(Status.class);
+        expected.put(Status.INVALID_REQUEST, Integer.valueOf(400));
+        expected.put(Status.OWNER_ONLY, Integer.valueOf(403));
+        expected.put(Status.WORLD_CHANGED, Integer.valueOf(409));
+        expected.put(Status.CHUNK_UNLOADED, Integer.valueOf(409));
+        expected.put(Status.CHUNK_LOAD_TIMEOUT, Integer.valueOf(409));
+        expected.put(Status.CHUNK_READ_FAILED, Integer.valueOf(409));
+        expected.put(Status.CHUNK_BUDGET_EXCEEDED, Integer.valueOf(409));
+        expected.put(Status.CAPTURE_FAILED, Integer.valueOf(500));
+        expected.put(Status.NETWORK_FAILED, Integer.valueOf(500));
+
+        // 遍历而非逐条硬列：第 79 路 M16 实测——给 Status 加第 10 个成员后整树编译通过、661 例全绿，
+        // 而新码会在回执组装时落进 default 抛 IAE，把一次本可读懂的拒绝变成服务端内部错误。
+        for (Status status : Status.values()) {
+            if (status == Status.SUCCESS) {
+                assertThrows("SUCCESS 不是失败码，不得有网络错误码",
+                    IllegalArgumentException.class, () -> BlueprintCaptureProtocol.errorCode(Status.SUCCESS));
+                continue;
+            }
+            assertTrue("新增失败码 " + status + " 必须在映射表里表态", expected.containsKey(status));
+            assertEquals("状态码 " + status + " 的网络错误码与声明不符",
+                expected.get(status).intValue(), BlueprintCaptureProtocol.errorCode(status));
+        }
+        assertEquals("映射表不得留下已删除状态码的陈旧条目",
+            Status.values().length - 1, expected.size());
     }
 
     /** SUCCESS 不能当失败回执：它没有失败语义，编码出来会让客户端把成功读成失败。 */

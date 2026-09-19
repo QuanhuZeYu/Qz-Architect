@@ -237,6 +237,14 @@ public final class ClientBlueprintCaptureController {
      * <p>预计剩余按「本控制器记下的提交时刻」算，不用帧里的时间戳：服务端时钟与客户端时钟不保证同源，
      * 而提交时刻是本机自己记的，不受时钟漂移影响。</p>
      *
+     * <p><b>本地化走 {@link ClientFeedback#describe}</b>而不是直接 {@code I18n::format}：后者在语言表
+     * 不可用时抛 NPE（1.7.10 的 {@code I18n.format} 直接解引用 {@code i18nLocale}），而本方法是 FML 事件
+     * 派发链上的一环——网络层经 {@code runOnMainThread} 落到客户端主线程，调用它的 tick 监听挂在
+     * {@code FMLCommonHandler} 总线上，而 1.7.10 的 {@code EventBus.post} 是「记录后重新抛出」，一次文案
+     * 失败会打断<b>该 tick 的后续监听者</b>（第 79 路 F79-3 实测 NPE 从 {@code CaptureSupplyReadout.line}
+     * 直接逃出）。{@code describe} 的契约是「永不为 null 的非空文本」：本地化不可用时降级成「语言键 + 参数」，
+     * 读数照样能显示数字。观测帧的缺失不得改变业务结论，也不得影响别的模组。</p>
+     *
      * @param progress 供给进度
      */
     public void onSupplyProgress(SupplyProgress progress) {
@@ -247,8 +255,13 @@ public final class ClientBlueprintCaptureController {
             // 没有提交时刻就没有已耗时，「预计剩余」会算成一个荒谬的大数；宁可整段不给
             return;
         }
-        setSupplyLine(CaptureSupplyReadout.line(
-            progress, System.currentTimeMillis() - pendingSubmittedAtMillis, I18n::format));
+        try {
+            setSupplyLine(CaptureSupplyReadout.line(
+                progress, System.currentTimeMillis() - pendingSubmittedAtMillis, ClientFeedback::describe));
+        } catch (RuntimeException failure) {
+            // describe 已把本地化失败兜住，这里是最后一道：观测帧无论如何不得从 tick 派发链里逃出去
+            QzArchitect.LOG.warn("Discarding capture supply readout for request " + progress.getRequestId(), failure);
+        }
     }
 
     public boolean hasPreviewFor(WorldClient world) {

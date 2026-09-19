@@ -87,6 +87,11 @@ public class CaptureSupplyReadoutTest {
         assertEquals("已经读完不给读数", -1L, CaptureSupplyReadout.etaSeconds(60_000L, 64L, 64L));
         assertEquals("按已读格数的平均速率外推", 30L, CaptureSupplyReadout.etaSeconds(30_000L, 32L, 64L));
 
+        // 不足一秒也省略：否则最后一格附近会连续几秒显示「预计剩余 0 秒」（第 79 路 F79-7 实测）
+        assertEquals("剩余不足一秒不给读数", -1L, CaptureSupplyReadout.etaSeconds(2_000L, 8L, 9L));
+        assertEquals("剩余不足一秒不给读数", -1L, CaptureSupplyReadout.etaSeconds(2_999L, 8L, 9L));
+        assertEquals("满一秒才给读数", 1L, CaptureSupplyReadout.etaSeconds(8_000L, 8L, 9L));
+
         Recorder text = new Recorder();
         CaptureSupplyReadout.line(
             progress(SupplyStage.READING_EXISTING, 4L, 0L, 0L, 4L, 0L, 1L, 64L), 10L, text);

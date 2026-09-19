@@ -1,7 +1,6 @@
 package club.heiqi.qz_architect.server;
 
 import java.io.IOException;
-import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Set;
@@ -41,7 +40,7 @@ import club.heiqi.qz_architect.QzArchitect;
  * <h3>两张表与它们的成本</h3>
  *
  * <p>{@code active} 只装「还被引用」的需求，{@link #advance} 与 {@link #snapshot} 都只碰它；
- * 已结算的列只往 {@code settledReady} / {@code settledFailed} 里留一个坐标（用来保证「每列只计一次」），
+ * 已结算的列只往 {@code settled} 里留一条结论（用来保证「每列只计一次」），
  * <b>不参与每 tick 遍历</b>。于是「读数不做全选区扫描」这条成本承诺在巨构下也成立：推进与读数的代价
  * 只与<b>尚未结算的需求数</b>成正比，与曾登记过多少列无关。代价是已结算坐标集合的内存与「曾登记过的
  * 区块列数」成正比（≤ 选区列数）。</p>
@@ -109,6 +108,24 @@ public final class ChunkSupply {
     }
 
     /**
+     * 一列离开活动表时留下的结算结论：它落在哪个桶、失败时为什么。
+     *
+     * <p>原因必须一起记住（第 78 路 F78-2）：重登记时改写原因会给玩家错误的排查方向——TIMEOUT 的修法是
+     * 「重试并查服务端日志」，BUDGET_EXCEEDED 的修法是「让服主调大 maxGeneratedChunks」，两者完全不同。</p>
+     */
+    private static final class Settlement {
+
+        private final Bucket bucket;
+        /** 仅 FAILED 桶有值。 */
+        private final Failure failure;
+
+        private Settlement(Bucket bucket, Failure failure) {
+            this.bucket = bucket;
+            this.failure = failure;
+        }
+    }
+
+    /**
      * 选区读数：玩家可见的供给进度，四类之和恒等于 {@link #total()}。
      *
      * <p>全部按 long 计：世界边界可达 ±30M 格 ⇒ 选区最多 ~375 万 × ~375 万列，int 装不下（第 77 路 F7）。</p>
@@ -173,6 +190,13 @@ public final class ChunkSupply {
         private final long requestedAt;
 
         private Conclusion conclusion = Conclusion.PENDING;
+        /**
+         * 本需求在读数里的归属桶。
+         *
+         * <p>与 {@link #conclusion} 是两套语义：结论是「现在能不能读」（会随释放回退），桶是「读数计到哪」
+         * （单调）。两者只在一种情况下不同步：重登记一条已结算为 READY 的列时，桶直接继承 READY
+         * （那一列早已计过数），而结论重新从 PENDING 开始判定。</p>
+         */
         private Bucket bucket = Bucket.PENDING;
         private Failure failure;
         private int references;
@@ -228,10 +252,17 @@ public final class ChunkSupply {
     private final long total;
     /** 还被引用的需求：{@link #advance} 与 {@link #snapshot} 的唯一遍历对象。 */
     private final Map<Long, Demand> active = new LinkedHashMap<Long, Demand>();
-    /** 已结算且读出结论的列（保证读数单调、每列只计一次）。 */
-    private final Set<Long> settledReady = new HashSet<Long>();
-    /** 已结算且判为失败的列 → 失败原因（原因必须一起记住：重登记时改写原因会给玩家错误的排查方向）。 */
-    private final Map<Long, Failure> settledFailed = new LinkedHashMap<Long, Failure>();
+    /**
+     * 已结算的列 → 结算结论（保证读数单调、每列只计一次）。
+     *
+     * <p><b>为什么是一张表而不是两张</b>：一列在任一时刻只属于一个桶，这是「四类读数之和恒等于总数」
+     * 这条口径的前提。拆成 settledReady + settledFailed 两张表时，READY → FAILED 迁移会让同一列
+     * <b>同时留在两张表里</b>（迁移只改 Demand 的桶，不会把 key 从另一张表里摘掉），而 {@link #demand}
+     * 的查表顺序会让重登记命中错误的那一张——第 79 路 F79-1 实测：readyCount 被减成 <b>负数</b>，
+     * 四类之和 ≠ 总数，而 {@link #snapshot} 的 WARN 判据（只看 undecided < 0）永远抓不到。
+     * 合并成一张表之后，「一列只有一个桶」是<b>结构保证</b>，不再依赖「记得在两处 remove」。</p>
+     */
+    private final Map<Long, Settlement> settled = new LinkedHashMap<Long, Settlement>();
 
     private long readyCount;
     private long loadingCount;
@@ -297,14 +328,16 @@ public final class ChunkSupply {
         }
         Demand created = new Demand(chunkX, chunkZ, clock.getAsLong());
         created.references = 1;
-        if (settledReady.contains(key)) {
+        Settlement previous = settled.get(Long.valueOf(key));
+        if (previous != null && previous.bucket == Bucket.FAILED) {
+            // 这一列已被判定给不出来：重登记当场沿用同一个结论与<b>同一个原因</b>，不重复计数
+            created.bucket = Bucket.FAILED;
+            created.conclusion = Conclusion.FAILED;
+            created.failure = previous.failure == null ? Failure.READ_FAILED : previous.failure;
+        } else if (previous != null) {
             // 这一列早就在读数里计过「已就绪」：再需求不得重复计数，可用性则重新判定
             created.bucket = Bucket.READY;
             created.conclusion = Conclusion.PENDING;
-        } else if (settledFailed.containsKey(key)) {
-            created.bucket = Bucket.FAILED;
-            created.conclusion = Conclusion.FAILED;
-            created.failure = settledFailed.get(key);
         } else if (platform.providerAvailable() && platform.loaded(chunkX, chunkZ)) {
             // 本来就在内存里：当场给结论，而且这份可用性不是本作业挣来的——释放时不得标记卸载
             created.bucket = Bucket.READY;
@@ -325,7 +358,7 @@ public final class ChunkSupply {
      * 所以持有限额按逻辑记账（{@code heldCount}）而不是按内存实测判定，否则被 spawn 保护住的区块会让作业
      * 永远等不到配额。</p>
      *
-     * <p>条目同时从活动表结算出去，并进 {@code settled*} 以保住读数的单调性：没读出结论就放弃的列回到
+     * <p>条目同时从活动表结算出去，并进 {@code settled} 以保住读数的单调性：没读出结论就放弃的列回到
      * 「未轮到」，已读出结论的列<b>不退数</b>。</p>
      */
     public void release(int chunkX, int chunkZ) {
@@ -347,11 +380,9 @@ public final class ChunkSupply {
         if (demand.bucket == Bucket.PENDING) {
             // 还没读出结论就放弃：读数回到「未轮到」，不占任何桶
             loadingCount--;
-        } else if (demand.bucket == Bucket.READY) {
-            settledReady.add(Long.valueOf(key));
         } else {
-            settledFailed.put(
-                Long.valueOf(key), demand.failure == null ? Failure.READ_FAILED : demand.failure);
+            // 结论落进唯一那张结算表：一列只有一个桶，重登记时不会再出现「同时命中两张表」
+            settled.put(Long.valueOf(key), new Settlement(demand.bucket, demand.failure));
         }
     }
 
@@ -488,11 +519,16 @@ public final class ChunkSupply {
      */
     public Snapshot snapshot() {
         long undecided = total - readyCount - loadingCount - failedCount;
-        if (undecided < 0L) {
+        // 逐项判负：只判 undecided < 0 抓不到「一个桶被多减」这类破坏——第 79 路 F79-1 实测
+        // readyCount 变成 -1 时 undecided 恰好仍是 0，WARN 一次都没出现。负计数是记账错误的
+        // 确定信号（每一列只属于一个桶，任何一项都不可能为负），必须响亮报出来。
+        if (readyCount < 0L || loadingCount < 0L || failedCount < 0L || undecided < 0L) {
             QzArchitect.LOG.warn(
                 "Chunk supply bookkeeping is inconsistent (total={}, ready={}, loading={}, failed={})",
                 Long.valueOf(total), Long.valueOf(readyCount), Long.valueOf(loadingCount), Long.valueOf(failedCount));
-            undecided = 0L;
+            if (undecided < 0L) {
+                undecided = 0L;
+            }
         }
         return new Snapshot(total, readyCount, loadingCount, undecided, failedCount);
     }

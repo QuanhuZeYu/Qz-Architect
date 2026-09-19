@@ -234,7 +234,7 @@ public final class ServerBlueprintCaptureManager {
             activeJobOwner = null;
             return;
         }
-        pushSupplyProgress();
+        pushSupplyProgress(System.currentTimeMillis(), BlueprintCaptureNetwork::sendSupplyProgress);
     }
 
     /**
@@ -242,14 +242,21 @@ public final class ServerBlueprintCaptureManager {
      *
      * <p>推送点放在作业推进<b>之后</b>：先推后推差一 tick，但放在后面读到的才是「本 tick 做了什么」，
      * 而不是「上一 tick 的结果」——玩家看的是推进速度，差一 tick 会让读数永远落后于聊天栏。</p>
+     *
+     * <p><b>为什么时钟与接收端口是参数</b>：这段节流是「读数能不能出现在屏上」的唯一咽喉，而它的正确性
+     * 完全由时间决定——真实服务端上要等一秒才看得出，仓内无法靠 sleep 稳定复现。第 79 路 M7 实测：
+     * 把首次推送改成「等一个间隔」，全仓 661 例零反应，而真实后果是<b>短作业一帧都收不到</b>、HUD 的供给段
+     * 整段不出现。参数化之后用例可以直接喂时刻、断言「首次必推、间隔内不重推、终态不推」。</p>
+     *
+     * @param nowMillis 当前时刻（毫秒）
+     * @param sink      接收端口（生产 = realtime 通道）
      */
-    private void pushSupplyProgress() {
-        long now = System.currentTimeMillis();
-        if (lastSupplyPushMillis != 0L && now - lastSupplyPushMillis < SUPPLY_PUSH_INTERVAL_MILLIS) {
+    void pushSupplyProgress(long nowMillis, SupplySink sink) {
+        if (lastSupplyPushMillis != 0L && nowMillis - lastSupplyPushMillis < SUPPLY_PUSH_INTERVAL_MILLIS) {
             return;
         }
-        lastSupplyPushMillis = now;
-        BlueprintCaptureNetwork.sendSupplyProgress(activeJobOwner, activeJob.supplyProgress());
+        lastSupplyPushMillis = nowMillis;
+        sink.send(activeJobOwner, activeJob.supplyProgress());
     }
 
     public void onServerStopping() {
@@ -686,6 +693,21 @@ public final class ServerBlueprintCaptureManager {
 
     private static int coordinate(int minimum, long local) {
         return Math.toIntExact((long) minimum + local);
+    }
+
+    /**
+     * 供给读数的接收端口（生产 = realtime 通道）。
+     *
+     * <p>抽成端口是为了让「推送节流」这条时间相关的接线能在纯 JVM 里被驱动——见
+     * {@link #pushSupplyProgress(long, SupplySink)}。</p>
+     */
+    interface SupplySink {
+
+        /**
+         * @param owner    作业所有者（接收方）
+         * @param progress 供给读数
+         */
+        void send(EntityPlayerMP owner, SupplyProgress progress);
     }
 
     public interface Cancellation {

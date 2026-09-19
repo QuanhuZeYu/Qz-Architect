@@ -112,10 +112,13 @@ public final class CaptureSupplyReadout {
      * <p>口径是<b>按已读格数的平均速率外推</b>，不是按区块列数：格数是唯一单调且与耗时同量纲的读数
      * （区块列会因 Y 层回访而重复加载，拿它算速率会高估速度）。</p>
      *
+     * <p><b>不足一秒也返回 -1（整段省略）</b>：第 79 路 F79-7 实测，旧实现在剩余不足 1000 ms 时返回 0，
+     * 于是最后一格附近 HUD 会连续几秒显示「预计剩余 0 秒」——一个又长又没信息量的读数，比不显示更糟。</p>
+     *
      * @param elapsedMillis 已耗时
      * @param cellsDone     已编码格数
      * @param cellsTotal    总格数
-     * @return 预计剩余秒数；样本不足或已经读完时为 -1（调用方据此整段省略）
+     * @return 预计剩余秒数（≥ 1）；样本不足、已经读完或不足一秒时为 -1（调用方据此整段省略）
      */
     public static long etaSeconds(long elapsedMillis, long cellsDone, long cellsTotal) {
         if (cellsDone < ETA_MIN_CELLS
@@ -126,7 +129,8 @@ public final class CaptureSupplyReadout {
         long remainingCells = cellsTotal - cellsDone;
         // 先乘后除：毫秒 × 格数在 long 里到不了溢出量级（世界体积上限 ~10^15），而先除会把速率抹成 0
         long remainingMillis = (long) Math.ceil((double) remainingCells * (double) elapsedMillis / (double) cellsDone);
-        return remainingMillis / 1000L;
+        long seconds = remainingMillis / 1000L;
+        return seconds <= 0L ? -1L : seconds;
     }
 
     /** 段落为空则整段省略——分隔符不得落在行首或行尾。 */

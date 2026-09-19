@@ -46,6 +46,7 @@ import club.heiqi.qz_architect.integration.minecraft.VanillaWorldCaptureAdapter;
 import club.heiqi.qz_architect.network.BlueprintCaptureProtocol.Request;
 import cpw.mods.fml.common.gameevent.TickEvent;
 import club.heiqi.qz_architect.network.BlueprintCaptureProtocol.Status;
+import club.heiqi.qz_architect.network.BlueprintCaptureProtocol.SupplyProgress;
 import club.heiqi.qz_architect.server.ServerBlueprintCaptureManager.Completion;
 import club.heiqi.qz_architect.server.ServerBlueprintCaptureManager.Environment;
 import club.heiqi.qz_architect.server.ServerBlueprintCaptureManager.Result;
@@ -1136,6 +1137,78 @@ public class CapturePlatformWiringTest {
                 }
                 return null;
             });
+    }
+
+    /**
+     * <b>供给读数的推送节流必须「首次立即推、之后按秒推」</b>（第 79 路 M7 的防线）。
+     *
+     * <p>独立审查实测：把首次推送改成「先等一个间隔」，全仓 661 例零反应——而真实后果是短作业
+     * （一秒内跑完的捕获）<b>一帧都收不到</b>，HUD 的供给读数整段不出现。这正是本通道存在的理由：
+     * 生成新地形可能长到分钟级，没有屏上读数玩家只能以为卡死。</p>
+     *
+     * <p>驱动方式：走真实的 {@code submit} 建作业，然后直接喂时刻给
+     * {@code pushSupplyProgress(now, sink)}——节流完全由时间决定，靠 sleep 在仓内无法稳定复现。</p>
+     */
+    @Test
+    public void supplyProgressPushesImmediatelyThenThrottlesToOnePerInterval() throws Exception {
+        CaptureRegistry registry = new CaptureRegistry();
+        try {
+            registry.register(VanillaWorldCaptureAdapter.INSTANCE);
+            ServerBlueprintCaptureManager manager = ServerBlueprintCaptureManager.getInstance();
+            manager.submit(validPlayer(), request(32), () -> false, new Recorder());
+
+            List<SupplyProgress> pushed = new ArrayList<SupplyProgress>();
+            ServerBlueprintCaptureManager.SupplySink sink = (owner, progress) -> pushed.add(progress);
+            assertNotNull("作业所有者必须已记下（读数只发给它）",
+                playerField(manager, "activeJobOwner"));
+
+            long t0 = 1_000_000L;
+            manager.pushSupplyProgress(t0, sink);
+            assertEquals("首次推送必须立即发生（短作业只活得过一两个 tick）", 1, pushed.size());
+
+            manager.pushSupplyProgress(t0 + 100L, sink);
+            assertEquals("间隔内不得重推（每 tick 一帧是白烧带宽）", 1, pushed.size());
+
+            manager.pushSupplyProgress(t0 + 999L, sink);
+            assertEquals("不足一秒仍然不推", 1, pushed.size());
+
+            manager.pushSupplyProgress(t0 + 1000L, sink);
+            assertEquals("满一秒必须再推一帧", 2, pushed.size());
+        } finally {
+            registry.restore();
+        }
+    }
+
+    /** 推送出去的读数必须是<b>真实作业的读数</b>，而不是一份空壳：空白帧等于屏上没读数。 */
+    @Test
+    public void pushedSupplyProgressCarriesTheRealJobReadouts() throws Exception {
+        CaptureRegistry registry = new CaptureRegistry();
+        try {
+            registry.register(VanillaWorldCaptureAdapter.INSTANCE);
+            ServerBlueprintCaptureManager manager = ServerBlueprintCaptureManager.getInstance();
+            manager.submit(validPlayer(), request(32), () -> false, new Recorder());
+
+            // 刻意不先喂 onServerTick：那一步会用真实时钟推一帧并把 lastSupplyPushMillis 设成
+            // 真实时刻，随后再喂一个小得多的假时刻就会被节流掉（首版用例正是这么写的，实测得 0 帧）。
+            // 读数内容与「有没有推进过」无关——total 在作业构造期就由选区算出来了。
+            List<SupplyProgress> pushed = new ArrayList<SupplyProgress>();
+            manager.pushSupplyProgress(1_000_000L, (owner, progress) -> pushed.add(progress));
+
+            assertEquals(1, pushed.size());
+            SupplyProgress progress = pushed.get(0);
+            assertEquals("读数必须对上本次作业的请求 id", 7L, progress.getRequestId());
+            assertEquals("32³ 选区覆盖 4 个区块列", 4L, progress.getTotal());
+            assertEquals("读数四类之和必须自洽",
+                progress.getTotal(),
+                progress.getReady() + progress.getLoading() + progress.getWaiting());
+        } finally {
+            registry.restore();
+        }
+    }
+
+    private static Object playerField(ServerBlueprintCaptureManager manager, String name) throws Exception {
+        Field field = field(ServerBlueprintCaptureManager.class, name);
+        return UNSAFE.getObject(manager, UNSAFE.objectFieldOffset(field));
     }
 
     private static Request request() {

@@ -55,9 +55,13 @@ public final class ClientFeedback {
     /**
      * 本地化后的文案；本地化不可用（语言表未加载 / 纯 JVM）时降级为「语言键 + 参数」。
      *
+     * <p><b>可见性是公开的</b>：这是全仓「本地化失败不抛异常」的唯一出口。任何在事件派发链上跑的
+     * 格式化（tick 监听、网络回调）都必须经它，否则语言表一坏就会把异常抛进 {@code EventBus.post}
+     * ——1.7.10 的 post 是「记录后重新抛出」，会打断该 tick 的后续监听者（第 79 路 F79-3 实测）。</p>
+     *
      * @return 永不为 null 的非空文本
      */
-    static String describe(String translationKey, Object... arguments) {
+    public static String describe(String translationKey, Object... arguments) {
         try {
             String text = I18n.format(translationKey, arguments);
             if (text != null && !text.isEmpty() && !translationKey.equals(text)) {
