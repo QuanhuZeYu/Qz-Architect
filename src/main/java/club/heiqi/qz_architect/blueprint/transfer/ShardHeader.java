@@ -113,11 +113,6 @@ public final class ShardHeader {
         return headerBytes;
     }
 
-    /** @return 本片是否携带整份摘要（第 0 片由消息族另行表达；本类只标记序号语义）。 */
-    public boolean isFirstShard() {
-        return shardIndex == 0;
-    }
-
     /** 编码片头。 */
     public byte[] encode() {
         ByteArrayOutputStream output = new ByteArrayOutputStream(32);
@@ -189,8 +184,12 @@ public final class ShardHeader {
             int headerBytes = frame.length - input.available();
             return new ShardHeader(
                 (int) shardIndex, (int) shardCount, fromCell, toCell, (int) payloadBytes, checksum, headerBytes);
-        } catch (IOException failure) {
-            throw new BlueprintFormatException("Shard frame is truncated");
+        } catch (BlueprintFormatException malformed) {
+            // 自己的拒绝原因（坏 magic / 坏版本 / 字段越域）原样上抛：早期版本把它们一并吞成
+            // "truncated"，排错时看不出到底坏在哪（第 64 路 R64-O1）。
+            throw malformed;
+        } catch (IOException truncated) {
+            throw new BlueprintFormatException("Shard frame is truncated", truncated);
         }
     }
 

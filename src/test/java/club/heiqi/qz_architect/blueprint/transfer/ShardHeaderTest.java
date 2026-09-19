@@ -4,7 +4,7 @@ import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertThrows;
-import static org.junit.Assert.assertTrue;
+import static org.junit.Assert.fail;
 
 import org.junit.Test;
 
@@ -27,8 +27,6 @@ public class ShardHeaderTest {
         assertEquals(192L, decoded.toCell());
         assertEquals(4096, decoded.payloadBytes());
         assertEquals(0xDEADBEEFL, decoded.checksum());
-        assertFalse(decoded.isFirstShard());
-        assertTrue(ShardHeader.of(0, 1, 0L, 1L, 0, 0L).isFirstShard());
     }
 
     @Test
@@ -71,6 +69,24 @@ public class ShardHeaderTest {
         byte[] extended = new byte[frame.length + 1];
         System.arraycopy(frame, 0, extended, 0, frame.length);
         assertThrows(BlueprintFormatException.class, () -> ShardHeader.payloadOf(extended));
+    }
+
+    /**
+     * 坏 magic 必须报出自己的原因，而不是被吞成「截断」（第 64 路 R64-O1）。
+     *
+     * <p>旧实现的 {@code catch (IOException)} 会连自己抛的 {@code BlueprintFormatException} 一起接住，
+     * 于是坏 magic、坏版本、字段越域都显示成 "Shard frame is truncated"，排错时看不出坏在哪。</p>
+     */
+    @Test
+    public void aWrongMagicIsReportedAsSuchInsteadOfAsTruncation() throws Exception {
+        byte[] badMagic = ShardHeader.of(0, 1, 0L, 1L, 0, 0L).encode();
+        badMagic[0] = (byte) 0xFF;
+        try {
+            ShardHeader.decode(badMagic);
+            fail("坏 magic 必须被拒绝");
+        } catch (BlueprintFormatException rejected) {
+            assertFalse("拒绝原因不得被吞成截断", rejected.getMessage().contains("truncated"));
+        }
     }
 
     @Test

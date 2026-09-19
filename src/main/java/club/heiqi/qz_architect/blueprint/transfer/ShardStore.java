@@ -40,6 +40,8 @@ public final class ShardStore implements Closeable {
     private int currentShard = -1;
     private int writtenShards;
     private long totalBytes;
+    /** 已追加的 cell 数：{@link #complete} 用它判定「喂满才允许收尾」。 */
+    private long appendedCells;
     private boolean completed;
     private boolean closed;
     /** 收尾时冻结的整份摘要（{@link MessageDigest#digest()} 会终结摘要器，不能反复调用）。 */
@@ -87,6 +89,10 @@ public final class ShardStore implements Closeable {
             throw new IllegalStateException("Shard store is already complete");
         }
         Objects.requireNonNull(cellBytes, "cellBytes");
+        if (cellIndex != appendedCells) {
+            throw new IllegalArgumentException(
+                "Cell index is out of order: " + cellIndex + " but " + appendedCells + " was expected");
+        }
         int shard = plan.shardOf(cellIndex);
         if (shard != currentShard) {
             flushCurrentShard();
@@ -96,17 +102,28 @@ public final class ShardStore implements Closeable {
         currentBuffer.write(cellBytes);
         digest.update(cellBytes, 0, cellBytes.length);
         totalBytes += cellBytes.length;
-        if (currentBuffer.size() >= 0 && cellIndex == plan.toCell(shard) - 1L) {
+        appendedCells++;
+        if (cellIndex == plan.toCell(shard) - 1L) {
             flushCurrentShard();
             currentShard = -1;
         }
     }
 
-    /** 收尾：落最后一片并标记完成（幂等）。 */
+    /**
+     * 收尾：落最后一片并标记完成（幂等）。
+     *
+     * <p><b>完整性判据</b>：必须已经喂满 {@code plan.cellCount()} 个 cell 才允许收尾。第 64 路 R64-O3
+     * 实测，早期版本少喂一格也静默接受，产出的片头 cell 区间与载荷不符——整体摘要照样算得出来，坏数据
+     * 要到接收侧整体校验才暴露，等于把服务端的错推给客户端。这里改成当场拒绝。</p>
+     */
     public void complete() throws IOException {
         requireOpen();
         if (completed) {
             return;
+        }
+        if (appendedCells != plan.cellCount()) {
+            throw new IOException("Shard store is incomplete: appended " + appendedCells
+                + " of " + plan.cellCount() + " cells");
         }
         flushCurrentShard();
         digestSnapshot = digest.digest();

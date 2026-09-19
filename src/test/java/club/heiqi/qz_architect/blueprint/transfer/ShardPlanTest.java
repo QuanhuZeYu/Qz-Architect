@@ -64,6 +64,18 @@ public class ShardPlanTest {
         assertEquals("片必须覆盖全部 cell 且不重叠", 1000L, covered);
     }
 
+    /**
+     * 片数溢出必须拒绝，不能退化成「负片数」划分（第 64 路 R64-O2）。
+     *
+     * <p>旧写法 {@code (cellCount + cellsPerShard - 1) / cellsPerShard} 在 cellCount 接近
+     * {@code Long.MAX_VALUE} 时先溢出成负数，得到的是一个既不拒绝也不正确的划分。</p>
+     */
+    @Test
+    public void aShardCountBeyondTheIntegerDomainIsRejectedInsteadOfOverflowing() {
+        assertThrows(IllegalArgumentException.class, () -> ShardPlan.of(Long.MAX_VALUE, 2));
+        assertThrows(IllegalArgumentException.class, () -> ShardPlan.of(1L << 32, 1));
+    }
+
     @Test
     public void invalidArgumentsFailFast() {
         assertThrows(IllegalArgumentException.class, () -> ShardPlan.of(-1L, 5));

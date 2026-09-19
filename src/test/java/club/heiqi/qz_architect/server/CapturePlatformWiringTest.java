@@ -2,6 +2,7 @@ package club.heiqi.qz_architect.server;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
@@ -24,7 +25,6 @@ import club.heiqi.qz_architect.blueprint.capture.BlueprintCaptureAdapters;
 import club.heiqi.qz_architect.blueprint.io.BlueprintDecodePolicy;
 import club.heiqi.qz_architect.blueprint.io.QzbpCodec;
 import club.heiqi.qz_architect.blueprint.transfer.ShardHeader;
-import club.heiqi.qz_architect.blueprint.transfer.ShardStore;
 import club.heiqi.qz_architect.blueprint.model.Blueprint;
 import club.heiqi.qz_architect.integration.minecraft.VanillaWorldCaptureAdapter;
 import club.heiqi.qz_architect.network.BlueprintCaptureProtocol.Request;
@@ -190,7 +190,8 @@ public class CapturePlatformWiringTest {
             Recorder recorder = new Recorder();
             ServerBlueprintCaptureManager manager = ServerBlueprintCaptureManager.getInstance();
 
-            manager.submit(validPlayer(), request(32), () -> false, recorder);
+            Request request = request(32);
+            manager.submit(validPlayer(), request, () -> false, recorder);
             assertEquals("受理后不得同步回执", 0, recorder.calls);
 
             int ticks = 0;
@@ -202,7 +203,7 @@ public class CapturePlatformWiringTest {
             assertEquals(Status.SUCCESS, recorder.result.getStatus());
             assertTrue("32³（16 区块 + 8 cell）必须在上限 tick 内完成，实测 " + ticks, ticks <= 12);
 
-            byte[] qzbp = assemble(recorder.result);
+            byte[] qzbp = assemble(manager, request.getRequestId(), recorder.result.takeHeaderBytes());
             Blueprint decoded = QzbpCodec.read(
                 new ByteArrayInputStream(qzbp), BlueprintDecodePolicy.permissive());
             assertEquals("解码尺寸必须与请求一致", 32L, decoded.getHeader().getSizeX());
@@ -265,6 +266,128 @@ public class CapturePlatformWiringTest {
 
             assertEquals("停止必须回报终态", 1, recorder.calls);
             assertEquals(Status.CAPTURE_FAILED, recorder.result.getStatus());
+        } finally {
+            registry.restore();
+        }
+    }
+
+    /**
+     * <b>片保留路径必须有防线</b>（S7-2b；第 64 路 R64-I2）。
+     *
+     * <p>审查实测：全仓无一处引用 {@code readShard} / {@code retain} / {@code retainedShardCount} /
+     * {@code retainedDigest}，三条变异（忽略 requestId、失败路径不回收、retain 不释放旧件）在全仓用例下
+     * 全绿存活。本条把「按 requestId 寻址 + 错 id / 越界拒绝 + 摘要可读」钉死。</p>
+     */
+    @Test
+    public void aSuccessfulCaptureKeepsItsShardsReadableByRequestId() throws Exception {
+        CaptureRegistry registry = new CaptureRegistry();
+        try {
+            registry.register(VanillaWorldCaptureAdapter.INSTANCE);
+            Recorder recorder = new Recorder();
+            ServerBlueprintCaptureManager manager = ServerBlueprintCaptureManager.getInstance();
+            EntityPlayerMP player = validPlayer();
+            Request request = request(32);
+
+            manager.submit(player, request, () -> false, recorder);
+            drive(manager, recorder, 64);
+
+            assertEquals(Status.SUCCESS, recorder.result.getStatus());
+            int shardCount = manager.retainedShardCount();
+            assertEquals("32³ = 8 cell，片上界 64 ⇒ 单片", 1, shardCount);
+            assertNotNull("整份摘要必须可读（客户端整体校验用）", manager.retainedDigest());
+
+            byte[] frame = manager.readShard(request.getRequestId(), 0);
+            assertNotNull("同 requestId 必须能读到第 0 片", frame);
+            assertEquals("读出的必须是带片头的完整帧", 0, ShardHeader.decode(frame).shardIndex());
+            assertNull("错误 requestId 不得读到片", manager.readShard(request.getRequestId() + 1L, 0));
+            assertNull("越界片号不得读到片", manager.readShard(request.getRequestId(), shardCount));
+            assertNull("负片号不得读到片", manager.readShard(request.getRequestId(), -1));
+        } finally {
+            registry.restore();
+        }
+    }
+
+    /**
+     * <b>新捕获必须回收上一份片存储</b>（第 64 路 R64-I2 第三条变异）。
+     *
+     * <p>判据用「临时件个数」而不是内存字段：{@code retain} 换件时若漏了 {@code releaseRetainedShards()}，
+     * 旧临时件会留在存档目录（句柄也留着），而 requestId 比对照样通过——只有文件系统看得见这个泄漏。</p>
+     */
+    @Test
+    public void aNewRetainedCaptureReleasesThePreviousShardStore() throws Exception {
+        CaptureRegistry registry = new CaptureRegistry();
+        try {
+            registry.register(VanillaWorldCaptureAdapter.INSTANCE);
+            ServerBlueprintCaptureManager manager = ServerBlueprintCaptureManager.getInstance();
+            EntityPlayerMP player = validPlayer();
+
+            Recorder first = new Recorder();
+            manager.submit(player, request(32), () -> false, first);
+            drive(manager, first, 64);
+            assertEquals(Status.SUCCESS, first.result.getStatus());
+            assertEquals("首次捕获留下一份片存储临时件", 1, shardTempFiles(player));
+
+            Recorder second = new Recorder();
+            manager.submit(player, request(32), () -> false, second);
+            drive(manager, second, 64);
+            assertEquals(Status.SUCCESS, second.result.getStatus());
+            assertEquals("新捕获必须回收旧片存储临时件", 1, shardTempFiles(player));
+        } finally {
+            registry.restore();
+        }
+    }
+
+    /**
+     * <b>取消路径不得留下片存储临时件</b>（第 64 路 R64-I1）。
+     *
+     * <p>审查实测：取消分支直接迁 CANCELLED 而不 close() 片存储，每次取消（客户端 cancel / 流超时）
+     * 在世界存档目录留下一个 {@code .qzshards-*.tmp}，文件句柄滞留到 GC。</p>
+     */
+    @Test
+    public void aCancelledCaptureLeavesNoShardTemporaryFile() throws Exception {
+        CaptureRegistry registry = new CaptureRegistry();
+        try {
+            registry.register(VanillaWorldCaptureAdapter.INSTANCE);
+            Recorder recorder = new Recorder();
+            ServerBlueprintCaptureManager manager = ServerBlueprintCaptureManager.getInstance();
+            EntityPlayerMP player = validPlayer();
+            final java.util.concurrent.atomic.AtomicBoolean cancelled =
+                new java.util.concurrent.atomic.AtomicBoolean(false);
+
+            manager.submit(player, request(32), cancelled::get, recorder);
+            assertEquals("受理后不得同步回执", 0, recorder.calls);
+            assertEquals("受理即落一份片存储临时件", 1, shardTempFiles(player));
+
+            cancelled.set(true);
+            manager.onServerTick(tick(TickEvent.Phase.START));
+
+            assertEquals("取消仍是静默结束（本批口径）", 0, recorder.calls);
+            assertEquals("取消必须回收片存储临时件", 0, shardTempFiles(player));
+        } finally {
+            registry.restore();
+        }
+    }
+
+    /** <b>失败路径同样不得留下片存储临时件</b>（第 64 路 R64-I2 第二条变异：失败路径不回收）。 */
+    @Test
+    public void aFailedCaptureLeavesNoShardTemporaryFile() throws Exception {
+        CaptureRegistry registry = new CaptureRegistry();
+        try {
+            registry.register(VanillaWorldCaptureAdapter.INSTANCE);
+            Recorder recorder = new Recorder();
+            ServerBlueprintCaptureManager manager = ServerBlueprintCaptureManager.getInstance();
+            Set<Long> missing = new HashSet<Long>();
+            missing.add(key(0, 0));
+            EntityPlayerMP player =
+                player(server(true, "tester"), world(0, chunkProvider(missing)), "tester", 0, false);
+
+            manager.submit(player, request(32), () -> false, recorder);
+            assertEquals("受理即落一份片存储临时件", 1, shardTempFiles(player));
+
+            drive(manager, recorder, 64);
+
+            assertEquals(Status.CHUNK_UNLOADED, recorder.result.getStatus());
+            assertEquals("失败必须回收片存储临时件", 0, shardTempFiles(player));
         } finally {
             registry.restore();
         }
@@ -632,21 +755,45 @@ public class CapturePlatformWiringTest {
         return player;
     }
 
-    /** S7-3：整份路径已退役，测试从片存储 + header 组装整份 QZBP（并回收片存储）。 */
-    private static byte[] assemble(ServerBlueprintCaptureManager.Result result) throws Exception {
-        ShardStore shards = result.takeShards();
-        byte[] headerBytes = result.takeHeaderBytes();
-        assertTrue("成功结果必须带片存储与 header", shards != null && headerBytes != null);
-        try {
-            ByteArrayOutputStream joined = new ByteArrayOutputStream();
-            joined.write(headerBytes, 0, headerBytes.length);
-            for (int shard = 0; shard < shards.shardCount(); shard++) {
-                joined.write(ShardHeader.payloadOf(shards.readShardFrame(shard)));
-            }
-            return joined.toByteArray();
-        } finally {
-            shards.close();
+    /** 驱动作业到回执（或 tick 上限用尽）。终态后管理器在同一 tick 内清空 activeJob，故无需补 tick。 */
+    private static void drive(ServerBlueprintCaptureManager manager, Recorder recorder, int limit) {
+        for (int ticks = 0; ticks < limit && recorder.calls == 0; ticks++) {
+            manager.onServerTick(tick(TickEvent.Phase.START));
         }
+    }
+
+    /** 存档目录里的片存储临时件个数（{@code .qzshards-*.tmp}）。 */
+    private static int shardTempFiles(EntityPlayerMP player) {
+        java.io.File directory = player.worldObj.getSaveHandler().getWorldDirectory();
+        String[] names = directory.list();
+        int count = 0;
+        if (names != null) {
+            for (String name : names) {
+                if (name.startsWith(".qzshards-")) {
+                    count++;
+                }
+            }
+        }
+        return count;
+    }
+
+    /**
+     * S7-3：整份路径已退役；组装走<b>管理器的片保留路径</b>（逐片 request/response 的服务端一侧），
+     * 而不是直接读 {@code Result} 里的片存储——后者在 {@code takeShards()} 变成真移交后已拿不到，
+     * 走管理器也顺带覆盖了「片保留 + 按 requestId 寻址」这条链。
+     */
+    private static byte[] assemble(
+        ServerBlueprintCaptureManager manager, long requestId, byte[] headerBytes) throws Exception {
+        assertNotNull("成功结果必须带 header", headerBytes);
+        ByteArrayOutputStream joined = new ByteArrayOutputStream();
+        joined.write(headerBytes, 0, headerBytes.length);
+        int shardCount = manager.retainedShardCount();
+        for (int shard = 0; shard < shardCount; shard++) {
+            byte[] frame = manager.readShard(requestId, shard);
+            assertNotNull("第 " + shard + " 片必须可读", frame);
+            joined.write(ShardHeader.payloadOf(frame));
+        }
+        return joined.toByteArray();
     }
 
     /** 用接口代理造区块提供者：只有 {@code chunkExists} 有语义，其余方法返回类型默认值。 */

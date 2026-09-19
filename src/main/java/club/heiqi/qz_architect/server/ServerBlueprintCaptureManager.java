@@ -218,7 +218,9 @@ public final class ServerBlueprintCaptureManager {
         }
         try {
             return retainedShards.readShardFrame(shardIndex);
-        } catch (IndexOutOfBoundsException | IOException failure) {
+        } catch (IndexOutOfBoundsException | IOException | IllegalStateException failure) {
+            // IllegalStateException：片存储已被关闭（ShardStore.requireOpen）——按无效请求回执，
+            // 不让它穿到网络线程（第 64 路 R64-O6）。
             return null;
         }
     }
@@ -348,7 +350,11 @@ public final class ServerBlueprintCaptureManager {
             }
             if (cancellation.isCancelled()) {
                 // 迁移点受理取消：仍是静默结束（不回报终态）——本批只把「阶段」换成显式生命周期，
-                // 行为不变；「取消必须回报终态」属协议面，留给后续批次与 wire 一起改
+                // 行为不变；「取消必须回报终态」属协议面，留给后续批次与 wire 一起改。
+                // 片存储必须在这里就地回收：取消走的是终态迁移而不是 finish()，漏掉 close() 会让世界
+                // 存档目录每次取消（客户端 cancel / 流超时）留下一个 .qzshards-*.tmp，文件句柄滞留到
+                // GC（第 64 路 R64-I1 实测：失败路径无残留，取消路径有）。
+                closeShardsQuietly();
                 lifecycle.advanceTo(BlueprintJobStage.CANCELLED);
                 return;
             }
@@ -548,7 +554,7 @@ public final class ServerBlueprintCaptureManager {
     public static final class Result {
 
         private final Status status;
-        private final ShardStore shards;
+        private ShardStore shards;
         private final byte[] headerBytes;
 
         private Result(Status status, ShardStore shards, byte[] headerBytes) {
@@ -575,10 +581,15 @@ public final class ServerBlueprintCaptureManager {
         /**
          * 移交片存储的所有权（调用方负责 {@code close}）。
          *
-         * @return 成功结果的片存储；失败结果为 null
+         * <p>是真移交：取出即置空，重复调用返回 null。否则「移交」只是命名——一旦出现第二个持有者调用
+         * {@code close()}，管理器保留的片存储会被连带关掉（第 64 路 R64-O6 实测旧实现返回同一实例）。</p>
+         *
+         * @return 成功结果的片存储；失败结果或已移交时为 null
          */
         public ShardStore takeShards() {
-            return shards;
+            ShardStore taken = shards;
+            shards = null;
+            return taken;
         }
 
         /**

@@ -41,7 +41,9 @@ public final class ShardPlan {
         if (cellsPerShard <= 0) {
             throw new IllegalArgumentException("Cells per shard must be positive: " + cellsPerShard);
         }
-        long count = (cellCount + cellsPerShard - 1L) / cellsPerShard;
+        // 先除后补余数：不用 (cellCount + cellsPerShard - 1) / cellsPerShard——后者在 cellCount 接近
+        // Long.MAX_VALUE 时会先溢出成负数，算出「负片数」这种既不拒绝也不正确的划分（第 64 路 R64-O2）。
+        long count = cellCount / cellsPerShard + (cellCount % cellsPerShard == 0L ? 0L : 1L);
         if (count > Integer.MAX_VALUE) {
             throw new IllegalArgumentException("Shard count exceeds its integer domain: " + count);
         }

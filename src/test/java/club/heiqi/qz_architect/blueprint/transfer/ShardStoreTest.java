@@ -7,6 +7,7 @@ import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
 import java.io.ByteArrayOutputStream;
+import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.MessageDigest;
@@ -42,7 +43,7 @@ public class ShardStoreTest {
                 assertEquals(plan.shardCount(), header.shardCount());
                 assertEquals(plan.fromCell(shard), header.fromCell());
                 assertEquals(plan.toCell(shard), header.toCell());
-                assertEquals(plan.cellsInShard(shard) * 0L + store.shardPayloadBytes(shard), header.payloadBytes());
+                assertEquals(store.shardPayloadBytes(shard), header.payloadBytes());
                 joined.write(ShardHeader.payloadOf(frame));
             }
             assertArrayEquals("片拼接必须与直接拼接逐字节一致", concat(cells), joined.toByteArray());
@@ -110,6 +111,39 @@ public class ShardStoreTest {
             store.appendCell(0L, new byte[] { 1 });
             store.complete();
             assertThrows(IllegalStateException.class, () -> store.appendCell(0L, new byte[] { 2 }));
+        } finally {
+            store.close();
+        }
+        deleteRecursively(dir);
+    }
+
+    /**
+     * 少喂一格不得静默收尾（第 64 路 R64-O3）。
+     *
+     * <p>旧实现 {@code complete()} 不校验完整性：片头声明的 cell 区间与载荷对不上，整体摘要照样算得出来，
+     * 坏数据要到接收侧整体校验才暴露——等于把服务端的错推给客户端。</p>
+     */
+    @Test
+    public void completingWithoutEveryCellIsRejected() throws Exception {
+        Path dir = Files.createTempDirectory("qz-shards");
+        ShardStore store = ShardStore.create(dir, ShardPlan.of(4L, 2));
+        try {
+            store.appendCell(0L, new byte[] { 1 });
+            store.appendCell(1L, new byte[] { 2 });
+            assertThrows("少喂 cell 不得静默收尾", IOException.class, store::complete);
+        } finally {
+            store.close();
+        }
+        deleteRecursively(dir);
+    }
+
+    @Test
+    public void cellsFedOutOfOrderAreRejected() throws Exception {
+        Path dir = Files.createTempDirectory("qz-shards");
+        ShardStore store = ShardStore.create(dir, ShardPlan.of(4L, 2));
+        try {
+            store.appendCell(0L, new byte[] { 1 });
+            assertThrows(IllegalArgumentException.class, () -> store.appendCell(2L, new byte[] { 3 }));
         } finally {
             store.close();
         }
