@@ -56,6 +56,22 @@ public final class ShardReceptionDriver {
         void schedule(long delayMillis, Runnable task);
     }
 
+    /**
+     * 下载进度回调（可选；传 {@code null} = 不关心进度）。
+     *
+     * <p>「下载进度」是这件事的可观测面：{@code received} 是已落盘的片数（含续传时上次留下的），
+     * {@code total} 是总片数——两者相减就是还要跑多少片。补片按缺失片升序进行，因此进度单调不减；
+     * 失败与取消不再回调（收口由 {@link Outcome} 负责）。</p>
+     */
+    public interface Progress {
+
+        /**
+         * @param received 已收到的片数
+         * @param total    总片数
+         */
+        void progress(int received, int total);
+    }
+
     /** 收口回调。 */
     public interface Outcome {
 
@@ -73,6 +89,7 @@ public final class ShardReceptionDriver {
     private final Channel channel;
     private final Delay delay;
     private final Outcome outcome;
+    private final Progress progress;
     private final int[] missing;
 
     private int missingIndex;
@@ -86,7 +103,8 @@ public final class ShardReceptionDriver {
         ShardRetryPolicy policy,
         Channel channel,
         Delay delay,
-        Outcome outcome) {
+        Outcome outcome,
+        Progress progress) {
         this.reception = reception;
         this.headerBytes = headerBytes;
         this.digest = digest;
@@ -94,6 +112,7 @@ public final class ShardReceptionDriver {
         this.channel = channel;
         this.delay = delay;
         this.outcome = outcome;
+        this.progress = progress;
         this.missing = reception.missingShards();
     }
 
@@ -107,6 +126,7 @@ public final class ShardReceptionDriver {
      * @param channel     片请求通道
      * @param delay       退避等待
      * @param outcome     收口回调
+     * @param progress    下载进度回调（{@code null} = 不关心）
      * @return 驱动句柄（可取消）
      */
     public static ShardReceptionDriver start(
@@ -116,7 +136,8 @@ public final class ShardReceptionDriver {
         ShardRetryPolicy policy,
         Channel channel,
         Delay delay,
-        Outcome outcome) {
+        Outcome outcome,
+        Progress progress) {
         Objects.requireNonNull(reception, "reception");
         Objects.requireNonNull(headerBytes, "headerBytes");
         Objects.requireNonNull(digest, "digest");
@@ -125,7 +146,9 @@ public final class ShardReceptionDriver {
         Objects.requireNonNull(delay, "delay");
         Objects.requireNonNull(outcome, "outcome");
         ShardReceptionDriver driver = new ShardReceptionDriver(
-            reception, headerBytes.clone(), digest.clone(), policy, channel, delay, outcome);
+            reception, headerBytes.clone(), digest.clone(), policy, channel, delay, outcome, progress);
+        // 起手先报一次：续传时会话里已经有片，界面要先看到「已完成多少」，而不是从 0 开始
+        driver.notifyProgress();
         driver.requestNext();
         return driver;
     }
@@ -138,6 +161,14 @@ public final class ShardReceptionDriver {
     /** @return 是否已收口（成功 / 失败 / 取消） */
     public boolean isFinished() {
         return finished;
+    }
+
+    /** 报一次进度（{@code null} 回调 = 不关心；已收口后不再报）。 */
+    private void notifyProgress() {
+        if (finished || progress == null) {
+            return;
+        }
+        progress.progress(reception.receivedCount(), reception.shardCount());
     }
 
     private void requestNext() {
@@ -166,6 +197,7 @@ public final class ShardReceptionDriver {
                 }
                 missingIndex++;
                 attempt = 1;
+                notifyProgress();
                 requestNext();
             }
 

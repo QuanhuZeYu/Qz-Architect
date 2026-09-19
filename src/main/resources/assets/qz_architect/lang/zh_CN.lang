@@ -6,6 +6,7 @@ key.qz_architect.capture.advance=推进蓝图捕获（潜行 + 同键取消）
 qz_architect.hud.corner1=第一角 %s, %s, %s · 再按 %s 选第二角
 qz_architect.hud.preview=预览 %s x %s x %s · 再按 %s 保存 / 潜行 + %s 取消
 qz_architect.hud.saving=正在读取完整方块与 TileEntity NBT…
+qz_architect.hud.downloading=正在下载蓝图：%s / %s 片
 qz_architect.hud.key_unbound=未绑定键
 qz_architect.capture.no_target=请先将准星对准一个方块。
 qz_architect.capture.first_set=蓝图第一角已设置为 %s, %s, %s。

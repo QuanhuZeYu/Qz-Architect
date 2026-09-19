@@ -3,6 +3,8 @@ package club.heiqi.qz_architect.client.capture;
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotEquals;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 import static org.junit.Assume.assumeTrue;
@@ -18,8 +20,13 @@ import club.heiqi.qz_architect.blueprint.transfer.ShardHeader;
 
 public class CaptureReceptionTest {
 
-    /** 会话身份指纹来源：测试只关心「同 id 不同 header 会串片」这条语义，内容任意。 */
+    /** 会话身份指纹来源：测试只关心「同一蓝图 id 下 header 不同会串片」这条语义，内容任意。 */
     private static final byte[] HEADER = new byte[] { 0x51, 0x5A, 0x42, 0x50 };
+
+    /** 会话身份是服务端生成的蓝图 id（十六进制）；用例用序号造 id，保留「同一 id 即同一会话」的可读性。 */
+    private static String id(long value) {
+        return String.format("%032x", Long.valueOf(value));
+    }
 
     private static byte[] frameOf(int shardIndex, int shardCount, byte[] payload) {
         return ShardHeader.of(
@@ -33,10 +40,10 @@ public class CaptureReceptionTest {
         byte[] first = new byte[] {1, 2, 3};
         byte[] second = new byte[] {4, 5};
 
-        CaptureReception reception = CaptureReception.open(game.toFile(), 7L, 2, HEADER);
+        CaptureReception reception = CaptureReception.open(game.toFile(), id(7), 2, HEADER);
         assertTrue(reception.accept(0, frameOf(0, 2, first)));
 
-        CaptureReception reopened = CaptureReception.open(game.toFile(), 7L, 2, HEADER);
+        CaptureReception reopened = CaptureReception.open(game.toFile(), id(7), 2, HEADER);
         assertTrue(reopened.isReceived(0));
         assertFalse(reopened.isReceived(1));
         assertEquals(1, reopened.receivedCount());
@@ -50,7 +57,7 @@ public class CaptureReceptionTest {
     @Test
     public void aTamperedShardIsRejectedAndNeverStored() throws Exception {
         Path game = Files.createTempDirectory("qz-reception-tampered");
-        CaptureReception reception = CaptureReception.open(game.toFile(), 8L, 1, HEADER);
+        CaptureReception reception = CaptureReception.open(game.toFile(), id(8), 1, HEADER);
         byte[] frame = frameOf(0, 1, new byte[] {1, 2, 3});
         frame[frame.length - 1] ^= 0x7F;
         try {
@@ -64,7 +71,7 @@ public class CaptureReceptionTest {
     @Test
     public void aDuplicateShardIsReportedAsNotNew() throws Exception {
         Path game = Files.createTempDirectory("qz-reception-duplicate");
-        CaptureReception reception = CaptureReception.open(game.toFile(), 9L, 2, HEADER);
+        CaptureReception reception = CaptureReception.open(game.toFile(), id(9), 2, HEADER);
         byte[] frame = frameOf(0, 2, new byte[] {1});
         assertTrue(reception.accept(0, frame));
         assertFalse(reception.accept(0, frame));
@@ -74,7 +81,7 @@ public class CaptureReceptionTest {
     @Test
     public void aShardWhoseHeaderDoesNotMatchTheRequestedIndexIsRejected() throws Exception {
         Path game = Files.createTempDirectory("qz-reception-mismatch");
-        CaptureReception reception = CaptureReception.open(game.toFile(), 10L, 2, HEADER);
+        CaptureReception reception = CaptureReception.open(game.toFile(), id(10), 2, HEADER);
         try {
             reception.accept(1, frameOf(0, 2, new byte[] {1}));
             fail("片头片号与请求片号不一致必须被拒绝");
@@ -86,13 +93,13 @@ public class CaptureReceptionTest {
     @Test
     public void aMalformedStoredShardIsDroppedOnReopen() throws Exception {
         Path game = Files.createTempDirectory("qz-reception-malformed");
-        CaptureReception reception = CaptureReception.open(game.toFile(), 11L, 2, HEADER);
+        CaptureReception reception = CaptureReception.open(game.toFile(), id(11), 2, HEADER);
         reception.accept(0, frameOf(0, 2, new byte[] {1, 2, 3}));
         Path stored = reception.directory().resolve("shard-0.bin");
         byte[] truncated = new byte[] {1, 2, 3};
         Files.write(stored, truncated);
 
-        CaptureReception reopened = CaptureReception.open(game.toFile(), 11L, 2, HEADER);
+        CaptureReception reopened = CaptureReception.open(game.toFile(), id(11), 2, HEADER);
         assertEquals("坏片必须在接管阶段被丢弃", 0, reopened.receivedCount());
         assertFalse(Files.exists(stored));
     }
@@ -100,7 +107,7 @@ public class CaptureReceptionTest {
     @Test
     public void assembleRefusesAnIncompleteReception() throws Exception {
         Path game = Files.createTempDirectory("qz-reception-incomplete");
-        CaptureReception reception = CaptureReception.open(game.toFile(), 12L, 2, HEADER);
+        CaptureReception reception = CaptureReception.open(game.toFile(), id(12), 2, HEADER);
         reception.accept(0, frameOf(0, 2, new byte[] {1}));
         try {
             reception.assemble(new byte[] {0});
@@ -113,7 +120,7 @@ public class CaptureReceptionTest {
     @Test
     public void discardRemovesTheWholeSessionDirectory() throws Exception {
         Path game = Files.createTempDirectory("qz-reception-discard");
-        CaptureReception reception = CaptureReception.open(game.toFile(), 13L, 1, HEADER);
+        CaptureReception reception = CaptureReception.open(game.toFile(), id(13), 1, HEADER);
         reception.accept(0, frameOf(0, 1, new byte[] {1}));
         Path directory = reception.directory();
         assertTrue(Files.isDirectory(directory));
@@ -124,7 +131,7 @@ public class CaptureReceptionTest {
     @Test
     public void aFreshSessionDirectoryIsCreatedOnOpen() throws Exception {
         Path game = Files.createTempDirectory("qz-reception-fresh");
-        CaptureReception reception = CaptureReception.open(game.toFile(), 14L, 3, HEADER);
+        CaptureReception reception = CaptureReception.open(game.toFile(), id(14), 3, HEADER);
         assertTrue(Files.isDirectory(reception.directory()));
         assertEquals(3, reception.shardCount());
         assertArrayEquals(new int[] {0, 1, 2}, reception.missingShards());
@@ -139,12 +146,12 @@ public class CaptureReceptionTest {
     @Test
     public void aSessionWhoseHeaderFingerprintDiffersIsDiscarded() throws Exception {
         Path game = Files.createTempDirectory("qz-reception-fingerprint");
-        CaptureReception first = CaptureReception.open(game.toFile(), 51L, 1, HEADER);
+        CaptureReception first = CaptureReception.open(game.toFile(), id(51), 1, HEADER);
         first.accept(0, frameOf(0, 1, new byte[] {1, 2, 3}));
         assertEquals(1, first.receivedCount());
 
         byte[] otherHeader = new byte[] {0x51, 0x5A, 0x42, 0x51};
-        CaptureReception second = CaptureReception.open(game.toFile(), 51L, 1, otherHeader);
+        CaptureReception second = CaptureReception.open(game.toFile(), id(51), 1, otherHeader);
         assertEquals("同 id 不同 header 必须重收，不得采纳旧片", 0, second.receivedCount());
         assertFalse(second.isComplete());
     }
@@ -153,10 +160,10 @@ public class CaptureReceptionTest {
     @Test
     public void aSessionWhoseHeaderFingerprintMatchesResumes() throws Exception {
         Path game = Files.createTempDirectory("qz-reception-fingerprint-match");
-        CaptureReception first = CaptureReception.open(game.toFile(), 52L, 2, HEADER);
+        CaptureReception first = CaptureReception.open(game.toFile(), id(52), 2, HEADER);
         first.accept(0, frameOf(0, 2, new byte[] {7}));
 
-        CaptureReception resumed = CaptureReception.open(game.toFile(), 52L, 2, HEADER);
+        CaptureReception resumed = CaptureReception.open(game.toFile(), id(52), 2, HEADER);
         assertTrue(resumed.isReceived(0));
         assertArrayEquals(new int[] {1}, resumed.missingShards());
     }
@@ -171,13 +178,13 @@ public class CaptureReceptionTest {
     @Test
     public void aSessionWithoutAFingerprintFileIsNotResumed() throws Exception {
         Path game = Files.createTempDirectory("qz-reception-missing-fingerprint");
-        CaptureReception first = CaptureReception.open(game.toFile(), 53L, 2, HEADER);
+        CaptureReception first = CaptureReception.open(game.toFile(), id(53), 2, HEADER);
         first.accept(0, frameOf(0, 2, new byte[] {1, 2, 3}));
         Path storedShard = first.directory().resolve("shard-0.bin");
         Path fingerprint = first.directory().resolve("session.meta");
         Files.delete(fingerprint);
 
-        CaptureReception reopened = CaptureReception.open(game.toFile(), 53L, 2, HEADER);
+        CaptureReception reopened = CaptureReception.open(game.toFile(), id(53), 2, HEADER);
 
         assertEquals("指纹文件缺失必须按不符处理，不得采纳旧片", 0, reopened.receivedCount());
         assertFalse(reopened.isComplete());
@@ -195,11 +202,11 @@ public class CaptureReceptionTest {
     @Test
     public void aNonCanonicalShardFileNameIsNotTreatedAsReceived() throws Exception {
         Path game = Files.createTempDirectory("qz-reception-noncanonical");
-        CaptureReception reception = CaptureReception.open(game.toFile(), 41L, 1, HEADER);
+        CaptureReception reception = CaptureReception.open(game.toFile(), id(41), 1, HEADER);
         Path nonCanonical = reception.directory().resolve("shard-00.bin");
         Files.write(nonCanonical, frameOf(0, 1, new byte[] {7}));
 
-        CaptureReception reopened = CaptureReception.open(game.toFile(), 41L, 1, HEADER);
+        CaptureReception reopened = CaptureReception.open(game.toFile(), id(41), 1, HEADER);
         assertFalse("非规范名不得被当成已收到的片", reopened.isReceived(0));
         assertFalse("不得因此误判到齐", reopened.isComplete());
         assertFalse("非规范名文件必须被清掉", Files.exists(nonCanonical));
@@ -209,7 +216,7 @@ public class CaptureReceptionTest {
     @Test
     public void aTamperedStoredShardIsRejectedOnAssemble() throws Exception {
         Path game = Files.createTempDirectory("qz-reception-tampered-assemble");
-        CaptureReception reception = CaptureReception.open(game.toFile(), 42L, 1, HEADER);
+        CaptureReception reception = CaptureReception.open(game.toFile(), id(42), 1, HEADER);
         reception.accept(0, frameOf(0, 1, new byte[] {1, 2, 3}));
         Path stored = reception.directory().resolve("shard-0.bin");
         byte[] tampered = Files.readAllBytes(stored);
@@ -228,11 +235,11 @@ public class CaptureReceptionTest {
     @Test
     public void aForeignShardCountStoredShardIsDroppedOnReopen() throws Exception {
         Path game = Files.createTempDirectory("qz-reception-foreign-count");
-        CaptureReception reception = CaptureReception.open(game.toFile(), 43L, 1, HEADER);
+        CaptureReception reception = CaptureReception.open(game.toFile(), id(43), 1, HEADER);
         Path foreign = reception.directory().resolve("shard-0.bin");
         Files.write(foreign, frameOf(0, 2, new byte[] {1}));
 
-        CaptureReception reopened = CaptureReception.open(game.toFile(), 43L, 1, HEADER);
+        CaptureReception reopened = CaptureReception.open(game.toFile(), id(43), 1, HEADER);
         assertEquals("片数与本次会话不符的片必须被丢弃", 0, reopened.receivedCount());
         assertFalse(Files.exists(foreign));
     }
@@ -241,11 +248,11 @@ public class CaptureReceptionTest {
     @Test
     public void anOutOfRangeStoredShardIsDroppedOnReopen() throws Exception {
         Path game = Files.createTempDirectory("qz-reception-out-of-range");
-        CaptureReception reception = CaptureReception.open(game.toFile(), 44L, 1, HEADER);
+        CaptureReception reception = CaptureReception.open(game.toFile(), id(44), 1, HEADER);
         Path outOfRange = reception.directory().resolve("shard-9.bin");
         Files.write(outOfRange, frameOf(9, 10, new byte[] {1}));
 
-        CaptureReception reopened = CaptureReception.open(game.toFile(), 44L, 1, HEADER);
+        CaptureReception reopened = CaptureReception.open(game.toFile(), id(44), 1, HEADER);
         assertEquals(0, reopened.receivedCount());
         assertFalse("越界片不得长期残留", Files.exists(outOfRange));
     }
@@ -260,7 +267,7 @@ public class CaptureReceptionTest {
     @Test
     public void aStaleShardFileWithDifferentContentIsReplacedInsteadOfBeingTreatedAsADuplicate() throws Exception {
         Path game = Files.createTempDirectory("qz-reception-stale-shard");
-        CaptureReception reception = CaptureReception.open(game.toFile(), 61L, 1, HEADER);
+        CaptureReception reception = CaptureReception.open(game.toFile(), id(61), 1, HEADER);
         Files.write(reception.directory().resolve("shard-0.bin"), frameOf(0, 1, new byte[] { 9, 9 }));
         byte[] fresh = frameOf(0, 1, new byte[] { 1, 2, 3 });
 
@@ -293,7 +300,7 @@ public class CaptureReceptionTest {
         assumeTrue("本平台只读文件可删除，构造不出「清理失败」", undeletable);
 
         Path game = Files.createTempDirectory("qz-reception-unclearable");
-        CaptureReception stale = CaptureReception.open(game.toFile(), 62L, 1, HEADER);
+        CaptureReception stale = CaptureReception.open(game.toFile(), id(62), 1, HEADER);
         stale.accept(0, frameOf(0, 1, new byte[] { 7 }));
         Path fingerprint = stale.directory().resolve("session.meta");
         Files.write(fingerprint, new byte[] { 0x00, 0x01 });
@@ -301,7 +308,7 @@ public class CaptureReceptionTest {
         stale.directory().resolve("shard-0.bin").toFile().setReadOnly();
 
         try {
-            CaptureReception.open(game.toFile(), 62L, 1, new byte[] { 0x51, 0x5A, 0x42, 0x51 });
+            CaptureReception.open(game.toFile(), id(62), 1, new byte[] { 0x51, 0x5A, 0x42, 0x51 });
             fail("旧会话清不掉时必须失败，而不是接管它的片");
         } catch (IOException expected) {
             // 期望：明确失败，由调用方按捕获失败提示玩家
@@ -318,13 +325,13 @@ public class CaptureReceptionTest {
     @Test
     public void aStaleSessionWhoseLeftoversCannotBeDeletedFailsInsteadOfBeingAdopted() throws Exception {
         Path game = Files.createTempDirectory("qz-reception-leftover");
-        CaptureReception stale = CaptureReception.open(game.toFile(), 63L, 1, HEADER);
+        CaptureReception stale = CaptureReception.open(game.toFile(), id(63), 1, HEADER);
         stale.accept(0, frameOf(0, 1, new byte[] { 7 }));
         Path nested = Files.createDirectories(stale.directory().resolve("leftover"));
         Files.write(nested.resolve("keep.bin"), new byte[] { 1 });
 
         try {
-            CaptureReception.open(game.toFile(), 63L, 1, new byte[] { 0x51, 0x5A, 0x42, 0x51 });
+            CaptureReception.open(game.toFile(), id(63), 1, new byte[] { 0x51, 0x5A, 0x42, 0x51 });
             fail("残留清不掉时必须失败，而不是接管旧会话的片");
         } catch (IOException expected) {
             // 期望：明确失败，由调用方按捕获失败提示玩家
@@ -334,9 +341,9 @@ public class CaptureReceptionTest {
     @Test
     public void pruneRemovesOnlySessionsOlderThanTheRetentionWindow() throws Exception {
         Path game = Files.createTempDirectory("qz-reception-prune");
-        CaptureReception fresh = CaptureReception.open(game.toFile(), 31L, 1, HEADER);
+        CaptureReception fresh = CaptureReception.open(game.toFile(), id(31), 1, HEADER);
         fresh.accept(0, frameOf(0, 1, new byte[] {1}));
-        CaptureReception stale = CaptureReception.open(game.toFile(), 32L, 1, HEADER);
+        CaptureReception stale = CaptureReception.open(game.toFile(), id(32), 1, HEADER);
 
         long now = System.currentTimeMillis();
         Files.setLastModifiedTime(
@@ -347,7 +354,7 @@ public class CaptureReceptionTest {
 
         assertEquals("只清理超过保留窗口的会话", 1, removed);
         assertFalse(Files.exists(stale.directory()));
-        assertTrue("窗口内的会话必须保留（同一 requestId 可续收）", Files.isDirectory(fresh.directory()));
+        assertTrue("窗口内的会话必须保留（同一蓝图 id 可续收）", Files.isDirectory(fresh.directory()));
         assertTrue(fresh.isReceived(0));
     }
 
@@ -394,7 +401,7 @@ public class CaptureReceptionTest {
     public void pruneTreatsANegativeRetentionAsZero() throws Exception {
         Path game = Files.createTempDirectory("qz-reception-prune-negative");
         long now = System.currentTimeMillis();
-        CaptureReception stale = CaptureReception.open(game.toFile(), 61L, 1, HEADER);
+        CaptureReception stale = CaptureReception.open(game.toFile(), id(61), 1, HEADER);
         Files.setLastModifiedTime(
             stale.directory(), java.nio.file.attribute.FileTime.fromMillis(now - 10L));
 
@@ -417,9 +424,52 @@ public class CaptureReceptionTest {
         assertTrue("外来文件必须原样保留", Files.exists(root.resolve("not-a-session.txt")));
     }
 
+    /**
+     * <b>蓝图 id 是会话身份，不是可以随手拼进路径的文本</b>（批次 149）。
+     *
+     * <p>id 来自服务端元数据（跨网络的不透明文本），却直接参与目录名拼接：含 {@code /}、{@code ..} 或
+     * 非十六进制字符的 id 必须当场拒绝，否则暂存会被写到游戏目录之外。</p>
+     */
+    @Test
+    public void anInvalidBlueprintIdIsRejected() throws Exception {
+        Path game = Files.createTempDirectory("qz-reception-bad-id");
+        assertThrows(IllegalArgumentException.class,
+            () -> CaptureReception.open(game.toFile(), "../escape", 1, HEADER));
+        assertThrows(IllegalArgumentException.class,
+            () -> CaptureReception.open(game.toFile(), id(7) + "/../x", 1, HEADER));
+        assertThrows(IllegalArgumentException.class,
+            () -> CaptureReception.open(game.toFile(), "not-hex", 1, HEADER));
+        assertThrows(IllegalArgumentException.class,
+            () -> CaptureReception.open(game.toFile(), "", 1, HEADER));
+        assertThrows(IllegalArgumentException.class,
+            () -> CaptureReception.open(game.toFile(), null, 1, HEADER));
+    }
+
+    /**
+     * <b>不同蓝图 id 各自一份暂存，同一 id 的不同写法落到同一份</b>（不变量 I2：同一 id 的多次下载不互相
+     * 污染，且可中断续传）。
+     */
+    @Test
+    public void stagingSessionsAreKeyedByBlueprintId() throws Exception {
+        Path game = Files.createTempDirectory("qz-reception-two-ids");
+        CaptureReception first = CaptureReception.open(game.toFile(), id(71), 2, HEADER);
+        CaptureReception other = CaptureReception.open(game.toFile(), id(72), 2, HEADER);
+
+        assertNotEquals("不同蓝图 id 必须各自一份暂存", first.directory(), other.directory());
+        first.accept(0, frameOf(0, 2, new byte[] {0x01}));
+        assertTrue("片只落在自己的会话里", first.isReceived(0));
+        assertFalse("另一个会话不受影响", other.isReceived(0));
+        assertEquals("另一个会话仍是全缺", 2, other.missingShards().length);
+
+        CaptureReception sameId = CaptureReception.open(
+            game.toFile(), id(71).toUpperCase(java.util.Locale.ROOT), 2, HEADER);
+        assertEquals("同一 id 的不同大小写写法必须落到同一份暂存", first.directory(), sameId.directory());
+        assertTrue("大小写不改身份，已收片仍在", sameId.isReceived(0));
+    }
+
     @Test(expected = IllegalArgumentException.class)
     public void aNonPositiveShardCountIsRejected() throws IOException {
         Path game = Files.createTempDirectory("qz-reception-zero");
-        CaptureReception.open(game.toFile(), 15L, 0, HEADER);
+        CaptureReception.open(game.toFile(), id(15), 0, HEADER);
     }
 }

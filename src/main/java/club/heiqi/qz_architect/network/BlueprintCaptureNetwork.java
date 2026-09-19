@@ -80,10 +80,12 @@ public final class BlueprintCaptureNetwork {
      *
      * @param request       捕获请求
      * @param gameDirectory 客户端游戏目录（暂存会话落在其 {@code qz_architect/capture-pending} 下）
+     * @param progress      下载进度回调（{@code null} = 不关心）；身份是服务端给的蓝图 id
      * @param completion    终态回调
      * @return 可取消句柄；取消会停止后续片请求并删除暂存
      */
-    public static CaptureCall request(Request request, File gameDirectory, final Completion completion) {
+    public static CaptureCall request(
+        Request request, File gameDirectory, final Progress progress, final Completion completion) {
         if (endpoint == null) {
             throw new IllegalStateException("Architect capture stream endpoint is not registered");
         }
@@ -129,13 +131,21 @@ public final class BlueprintCaptureNetwork {
                 // （第 66 路 R66-I3 实测：分支不可达且实现是错的）。真出现 0 片时
                 // CaptureReception.open 会 fail-fast（ShardBitmap.of(0) 拒绝），由下面的 catch 收成
                 // NETWORK_FAILED——响亮失败优于两套校验并存。
-                final CaptureReception reception =
-                    CaptureReception.open(
-                        gameDirectory, requestId, metadata.getShardCount(), metadata.getHeaderBytes());
-                receptionRef.set(reception);
-                // 下载身份 = 服务端给的蓝图 id（批次 148）：片由 library-v1 按 id 提供，不再是一次性 requestId
+                // 下载与会话身份 = 服务端给的蓝图 id（批次 148/149）：片由 library-v1 按 id 提供，
+                // 暂存也按 id 寻址（同一 id 再次下载即续传），一次性 requestId 只用于回执配对
                 final String blueprintId = metadata.getBlueprintId();
+                final CaptureReception reception = CaptureReception.open(
+                    gameDirectory, blueprintId, metadata.getShardCount(), metadata.getHeaderBytes());
+                receptionRef.set(reception);
                 final ShardRetryPolicy policy = QzArchitectClientConfig.shardRetryPolicy();
+                final ShardReceptionDriver.Progress progressAdapter = progress == null ? null
+                    : new ShardReceptionDriver.Progress() {
+
+                        @Override
+                        public void progress(int received, int total) {
+                            progress.progress(blueprintId, received, total);
+                        }
+                    };
                 driverRef.set(ShardReceptionDriver.start(
                     reception,
                     metadata.getHeaderBytes(),
@@ -168,7 +178,8 @@ public final class BlueprintCaptureNetwork {
                         public void failed(Throwable failure) {
                             completion.complete(requestId, Status.NETWORK_FAILED, null, failure);
                         }
-                    }));
+                    },
+                    progressAdapter));
             } catch (IOException | RuntimeException invalidResponse) {
                 completion.complete(requestId, Status.NETWORK_FAILED, null, invalidResponse);
             }
@@ -296,6 +307,17 @@ public final class BlueprintCaptureNetwork {
             default:
                 throw new IllegalArgumentException("Status is not a capture failure: " + status);
         }
+    }
+
+    /** 下载进度回调：捕获完成后的那次自动下载靠它给 HUD / 库界面报进度。 */
+    public interface Progress {
+
+        /**
+         * @param blueprintId 服务端生成的蓝图 id（下载与续传的会话身份）
+         * @param received    已收到的片数（含续传时上次留下的）
+         * @param total       总片数
+         */
+        void progress(String blueprintId, int received, int total);
     }
 
     public interface Completion {

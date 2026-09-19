@@ -23,8 +23,13 @@ import club.heiqi.qz_architect.blueprint.transfer.ShardHeader;
  * 一次捕获的接收侧暂存会话（S7-3 / S7-4）：片落盘、进度重建、到齐拼接、整体丢弃。
  *
  * <p><b>为什么落盘而不是留在内存</b>：验收要求「断开连接再重连只补齐缺失片」。片一旦收到就写进游戏
- * 目录下的 {@code qz_architect/capture-pending/capture-<requestId>/}，重连（甚至重启客户端）后由目录里的
+ * 目录下的 {@code qz_architect/capture-pending/capture-<blueprintId>/}，重连（甚至重启客户端）后由目录里的
  * {@code shard-<i>.bin} 重建进度，只请求缺失片，已确认片不重收。</p>
+ *
+ * <p><b>会话身份 = 蓝图 id</b>（批次 149；设计裁定 §五）：目录名用服务端生成的稳定蓝图 id，不再是客户端
+ * 会话内自增的一次性 requestId——同一 id 的下载随时可以重来、可中断续传，重启后也不会因为 requestId 归 1
+ * 而把上一次捕获的片当成本次会话的片（第 70 路 R70-O7 的残留）。header 指纹仍然落盘并参与判定：它是
+ * 「这份内容确实是这次下载要的那份」的一致性判据，指纹不符即整目录丢弃重建（第 68 路 F1）。</p>
  *
  * <p><b>持久化真源是文件存在性</b>，不是位图文件：{@link ShardBitmap} 只是本次会话内的查询缓存，
  * {@link #open} 扫描目录重建它。片文件内容是完整片帧（含片头），重建与拼接都逐片复核 CRC32——半截写坏
@@ -41,8 +46,8 @@ public final class CaptureReception {
     /**
      * 孤儿暂存的保留窗口：7 天。
      *
-     * <p>窗口内不清理，是为了让「同一 requestId 续收」在客户端重启后仍有可能；跨会话续收的触发入口
-     * （设计稿 §八-3）落地后，这个窗口要与它一起重新裁定——那时它应变成运行态可调项而不是常量。</p>
+     * <p>窗口内不清理，是为了让「同一蓝图 id 的下载」在客户端重启后仍能续收（蓝图在服务端持久、id 稳定，
+     * 下载随时可重来）；窗口本身仍是常量，超出窗口的孤儿会话在下一次启动时清理。</p>
      */
     public static final long PENDING_RETENTION_MILLIS = 7L * 24L * 60L * 60L * 1000L;
     private static final String SESSION_PREFIX = "capture-";
@@ -63,33 +68,29 @@ public final class CaptureReception {
     /**
      * 打开（或接管）一次接收会话。
      *
-     * <p><b>会话身份用 header 指纹</b>：目录名只有 requestId，而客户端重启后 requestId 会从头开始
-     * （{@code ClientBlueprintCaptureController.nextRequestId} 是实例字段），于是「同 id 不同捕获」会撞进
-     * 同一目录——旧片被静默采纳，拼出「旧片 + 新片」的混合字节（第 66 路 R66-I1 指出的串片路径）。因此
-     * 会话目录里落一份 header 指纹（SHA-256），<b>指纹不符即整目录丢弃重建</b>；指纹文件缺失（旧版本残留 /
-     * 损坏）同样按不符处理——宁可重收，不冒串片风险。</p>
+     * <p><b>会话身份 = 蓝图 id + header 指纹</b>：目录名是稳定蓝图 id（同一 id 的重复调用接管同一目录，
+     * 即断点续传），另在会话目录里落一份 header 指纹（SHA-256）作为内容一致性判据——同一 id 的两次下载
+     * 本该是同一份内容，指纹不符说明目录里有别人的片（残留 / 手改），<b>整目录丢弃重建</b>；指纹文件缺失
+     * （旧版本残留 / 损坏）同样按不符处理——宁可重收，不冒串片风险（第 66 路 R66-I1、第 68 路 F1）。</p>
      *
      * <p>指纹相符时扫描目录重建进度（断点续收）；畸形、越界或与本次会话片数不符的片文件直接删除。
      * 指纹不符（含指纹文件缺失 / 损坏）时清空目录后重建会话，<b>清不掉即抛 {@link IOException}</b>——
      * 「文件存在」不等于「属于本次会话」（第 68 路 F1）。</p>
      *
      * @param gameDirectory 客户端游戏目录（会话目录落在其 {@code qz_architect/capture-pending} 下）
-     * @param requestId     捕获请求 id，非负；同一 id + 同一指纹的重复调用接管同一目录
+     * @param blueprintId   服务端生成的蓝图 id（十六进制；见 {@link #requireBlueprintId}），同一 id + 同一指纹的重复调用接管同一目录
      * @param shardCount    总片数，必须为正
      * @param headerBytes   本次捕获的 QZBP header 字节（会话身份指纹的来源）
      * @return 接收会话
      * @throws IOException 目录创建、指纹写入或扫描失败
      */
     public static CaptureReception open(
-        File gameDirectory, long requestId, int shardCount, byte[] headerBytes) throws IOException {
+        File gameDirectory, String blueprintId, int shardCount, byte[] headerBytes) throws IOException {
         Objects.requireNonNull(gameDirectory, "gameDirectory");
         Objects.requireNonNull(headerBytes, "headerBytes");
-        if (requestId < 0L) {
-            throw new IllegalArgumentException("Request id must not be negative: " + requestId);
-        }
         ShardBitmap received = ShardBitmap.of(shardCount);
         byte[] fingerprint = sha256(headerBytes);
-        Path directory = pendingRoot(gameDirectory).resolve(SESSION_PREFIX + requestId);
+        Path directory = pendingRoot(gameDirectory).resolve(SESSION_PREFIX + requireBlueprintId(blueprintId));
         // 续收判据是「指纹值相符」，不是「指纹文件存在」（第 68 路 F1 实测 ADOPTED_STALE_SHARD）：
         // deleteSessionBestEffort 尽力而为，删除失败时旧目录会连指纹带片一起留下，旧实现据此 restore，
         // 把上一次捕获的片当成本次会话的片。指纹不符 ⇒ 目录必须真的清空，清不掉即明确失败
@@ -105,6 +106,26 @@ public final class CaptureReception {
             writeFingerprint(directory, fingerprint);
         }
         return new CaptureReception(directory, shardCount, received);
+    }
+
+    /**
+     * 蓝图 id 的会话判据：非空、全为十六进制字符，统一按小写使用。
+     *
+     * <p><b>为什么卡这一条</b>：id 来自服务端元数据（跨网络的不透明文本），却直接参与目录名拼接——含
+     * {@code /}、{@code ..} 或盘符的 id 会把暂存写到游戏目录之外。服务端生产的 id 是 32 位十六进制
+     * （{@code BlueprintLibrary.newId}），这里只认这个字符集；长度不钉死——id 的形态是服务端契约，
+     * 客户端不该再抄一份长度。大小写统一成小写，避免同一 id 的两种写法各占一份暂存（不变量 I2）。</p>
+     */
+    private static String requireBlueprintId(String blueprintId) {
+        if (blueprintId == null || blueprintId.isEmpty()) {
+            throw new IllegalArgumentException("Blueprint id must not be empty");
+        }
+        for (int index = 0; index < blueprintId.length(); index++) {
+            if (Character.digit(blueprintId.charAt(index), 16) < 0) {
+                throw new IllegalArgumentException("Blueprint id is not hexadecimal: " + blueprintId);
+            }
+        }
+        return blueprintId.toLowerCase(java.util.Locale.ROOT);
     }
 
     /** @return header 的 SHA-256（会话身份指纹；header 含 blueprintId / 尺寸 / 原点，足以区分两次捕获） */
@@ -373,19 +394,19 @@ public final class CaptureReception {
     /**
      * 会话目录名的严格判据：{@code capture-<十进制>}。
      *
-     * <p>不能只判前缀——{@code capture-pending/user-backup} 一旦过期就会被递归删除（第 67 路 R67-I1）。</p>
+     * <p>不能只判前缀——{@code capture-pending/user-backup} 一旦过期就会被递归删除（第 67 路 R67-I1）。
+     * 会话身份是蓝图 id（批次 149），因此判据是 {@code capture-<十六进制>}，与 {@link #requireBlueprintId} 同源。</p>
      */
     private static boolean isSessionName(String fileName) {
         if (!fileName.startsWith(SESSION_PREFIX)) {
             return false;
         }
-        String digits = fileName.substring(SESSION_PREFIX.length());
-        if (digits.isEmpty()) {
+        String identity = fileName.substring(SESSION_PREFIX.length());
+        if (identity.isEmpty()) {
             return false;
         }
-        for (int index = 0; index < digits.length(); index++) {
-            char character = digits.charAt(index);
-            if (character < '0' || character > '9') {
+        for (int index = 0; index < identity.length(); index++) {
+            if (Character.digit(identity.charAt(index), 16) < 0) {
                 return false;
             }
         }

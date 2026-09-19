@@ -6,6 +6,7 @@ key.qz_architect.capture.advance=Advance blueprint capture (sneak + same key can
 qz_architect.hud.corner1=Corner 1 %s, %s, %s | press %s for corner 2
 qz_architect.hud.preview=Preview %s x %s x %s | press %s to save / sneak + %s to cancel
 qz_architect.hud.saving=Reading authoritative blocks and TileEntity NBT...
+qz_architect.hud.downloading=Downloading blueprint: %s / %s shards
 qz_architect.hud.key_unbound=unbound key
 qz_architect.capture.no_target=Look at a block before setting a blueprint corner.
 qz_architect.capture.first_set=Blueprint corner 1 set to %s, %s, %s.

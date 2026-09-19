@@ -483,6 +483,15 @@ public final class ClientBlueprintCaptureController {
                     originZ(region)),
                 // S7-3/S7-4：接收侧暂存会话落在游戏目录下，断线续收据此重建进度
                 Minecraft.getMinecraft().mcDataDir,
+                // 下载进度写进 HUD 状态行：同一行在选区阶段显示角点 / 预览提示，而捕获已提交、选区已清，
+                // 这条状态行正是「后台还在做什么」的显示面（消费者是现成的 CaptureStatusHud）
+                new BlueprintCaptureNetwork.Progress() {
+
+                    @Override
+                    public void progress(String blueprintId, int received, int total) {
+                        setStatus(I18n.format("qz_architect.hud.downloading", received, total));
+                    }
+                },
                 new BlueprintCaptureNetwork.Completion() {
 
                     @Override
@@ -507,6 +516,8 @@ public final class ClientBlueprintCaptureController {
         WorldClient requestedWorld = pendingWorld;
         int requestedDimension = pendingDimension;
         clearPendingCapture(false);
+        // 下载已收口（成功 / 失败都会走到这里）：清掉进度状态行，避免 HUD 停在「正在下载 n/m 片」
+        setStatus("");
         if (failure != null || status != Status.SUCCESS || qzbp == null) {
             if (failure != null) {
                 QzArchitect.LOG.warn("Server-authoritative blueprint capture request " + requestId + " failed", failure);

@@ -992,13 +992,14 @@ public class CapturePlatformWiringTest {
             final String blueprintId = stored.id();
             final int shardCount = stored.shardCount();
             assertTrue("成功捕获必须留下可读的片", shardCount > 0);
-            final long requestId = request.getRequestId();
             final byte[] headerBytes = stored.headerBytes();
             final byte[] digest = stored.digestBytes();
             assertNotNull("整份摘要必须可读", digest);
 
             java.io.File gameDirectory = Files.createTempDirectory("qz-e2e-reception").toFile();
-            CaptureReception reception = CaptureReception.open(gameDirectory, requestId, shardCount, headerBytes);
+            CaptureReception reception = CaptureReception.open(gameDirectory, blueprintId, shardCount, headerBytes);
+            assertEquals("暂存会话按蓝图 id 命名（同一 id 再次下载即续传）",
+                "capture-" + blueprintId, reception.directory().getFileName().toString());
             final byte[][] assembled = new byte[1][];
             final Throwable[] failure = new Throwable[1];
 
@@ -1041,7 +1042,7 @@ public class CapturePlatformWiringTest {
                     public void failed(Throwable cause) {
                         failure[0] = cause;
                     }
-                });
+                }, null);
 
             assertNull("端到端不得失败：" + failure[0], failure[0]);
             assertNotNull("端到端必须组装出整份字节", assembled[0]);
