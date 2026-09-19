@@ -121,8 +121,9 @@ public final class CaptureReception {
      *
      * <p><b>为什么卡这一条</b>：id 来自服务端元数据（跨网络的不透明文本），却直接参与目录名拼接——含
      * {@code /}、{@code ..} 或盘符的 id 会把暂存写到游戏目录之外。服务端生产的 id 是 32 位十六进制
-     * （{@code BlueprintLibrary.newId}），这里只认这个字符集；长度不钉死——id 的形态是服务端契约，
-     * 客户端不该再抄一份长度。大小写统一成小写，避免同一 id 的两种写法各占一份暂存（不变量 I2）。</p>
+     * （{@code BlueprintLibrary.newId}），这里只认这个字符集（严格 ASCII，不用 {@code Character.digit}——
+     * 它接受全角与 Arabic-Indic 数字），并给一个宽裕的长度上界 {@link #MAX_BLUEPRINT_ID_LENGTH} 挡住超长目录名。
+     * 大小写统一成小写，避免同一 id 的两种写法各占一份暂存（不变量 I2）。</p>
      */
     public static String normalizeBlueprintId(String blueprintId) {
         if (blueprintId == null || blueprintId.isEmpty()) {

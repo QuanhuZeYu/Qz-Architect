@@ -106,9 +106,12 @@ public final class ClientProxy extends CommonProxy {
     @Override
     public void onArchitectToolUsedOnBlock() {
         Minecraft mc = Minecraft.getMinecraft();
-        ArchitectToolIntent.Action action = ArchitectToolIntent.of(
-            placementController != null && placementController.isWorldModeActive(),
-            mc.thePlayer != null && mc.thePlayer.isSneaking());
+        // 具名局部变量而不是内联两个表达式：这两个布尔一旦在调用点被互换，判定就整体反转（世界内模式里
+        // 右键方块会开始框选、框选中右键方块会切模式），而这条装配线依赖 Minecraft 单例，纯 JVM 里驱动不到
+        // ——第 74 路 F74-I2 把「消费点无防线」登记为边界，可读性是这里唯一能加的护栏。
+        boolean worldModeActive = placementController != null && placementController.isWorldModeActive();
+        boolean sneaking = mc.thePlayer != null && mc.thePlayer.isSneaking();
+        ArchitectToolIntent.Action action = ArchitectToolIntent.of(worldModeActive, sneaking);
         switch (action) {
             case TOGGLE_WORLD_MODE:
                 placementController.toggleWorldMode();
