@@ -308,6 +308,29 @@ public class CaptureReceptionTest {
         }
     }
 
+    /**
+     * <b>清不掉的残留目录必须让 open 响亮失败</b>（第 68 路 F1 的判据；第 69 路 O1 的承重缺口）。
+     *
+     * <p>上一批那条用例走的是「只读文件删不掉」，在 Windows 上异常点落在指纹写入之前，因此无法区分
+     * 「删除失败即失败」与「尽力而为删除」——变异实测存活。本条的残留现场是<b>非空子目录</b>：浅删除
+     * 删不掉它，任何平台都一样；尽力而为的实现会静默接管这个会话。</p>
+     */
+    @Test
+    public void aStaleSessionWhoseLeftoversCannotBeDeletedFailsInsteadOfBeingAdopted() throws Exception {
+        Path game = Files.createTempDirectory("qz-reception-leftover");
+        CaptureReception stale = CaptureReception.open(game.toFile(), 63L, 1, HEADER);
+        stale.accept(0, frameOf(0, 1, new byte[] { 7 }));
+        Path nested = Files.createDirectories(stale.directory().resolve("leftover"));
+        Files.write(nested.resolve("keep.bin"), new byte[] { 1 });
+
+        try {
+            CaptureReception.open(game.toFile(), 63L, 1, new byte[] { 0x51, 0x5A, 0x42, 0x51 });
+            fail("残留清不掉时必须失败，而不是接管旧会话的片");
+        } catch (IOException expected) {
+            // 期望：明确失败，由调用方按捕获失败提示玩家
+        }
+    }
+
     @Test
     public void pruneRemovesOnlySessionsOlderThanTheRetentionWindow() throws Exception {
         Path game = Files.createTempDirectory("qz-reception-prune");

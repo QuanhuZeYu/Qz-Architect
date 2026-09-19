@@ -366,6 +366,72 @@ public class CapturePlatformWiringTest {
     }
 
     /**
+     * <b>入库失败必须按捕获失败收口，且不留生成期临时件</b>（第 69 路 R69-I3：这条收口此前零承重用例）。
+     *
+     * <p>把库根占成一个普通文件，入库必然失败。若在这里静默降级成成功，玩家收到的是 SUCCESS、却没有可
+     * 下载的蓝图（重启即失）——所以终态必须是 {@code CAPTURE_FAILED}，临时件必须回收。</p>
+     */
+    @Test
+    public void aFailedLibraryStoreEndsTheCaptureWithCaptureFailed() throws Exception {
+        CaptureRegistry registry = new CaptureRegistry();
+        try {
+            registry.register(VanillaWorldCaptureAdapter.INSTANCE);
+            Recorder recorder = new Recorder();
+            ServerBlueprintCaptureManager manager = ServerBlueprintCaptureManager.getInstance();
+            EntityPlayerMP player = validPlayer();
+            Path libraryRoot = ServerBlueprintLibrary.libraryRoot(
+                player.worldObj.getSaveHandler().getWorldDirectory().toPath());
+            Files.createDirectories(libraryRoot.getParent());
+            Files.write(libraryRoot, new byte[] { 1 });
+
+            try {
+                manager.submit(player, request(32), () -> false, recorder);
+                drive(manager, recorder, 64);
+
+                assertEquals("入库失败必须按捕获失败收口", Status.CAPTURE_FAILED, recorder.result.getStatus());
+                assertEquals("失败捕获不得留下生成期临时件", 0, shardTempFiles(player));
+                assertNull("失败捕获不得交付片存储", recorder.result.takeShards());
+            } finally {
+                Files.deleteIfExists(libraryRoot);
+            }
+        } finally {
+            registry.restore();
+        }
+    }
+
+    /**
+     * <b>创建者身份缺失必须按捕获失败收口，且不入库</b>（第 69 路 R69-I4：这条收口此前零承重）。
+     *
+     * <p>空壳玩家 {@code getUniqueID() == null}（第 146 批的实测现场）。若把缺失身份降级成空串，
+     * 条目会在下一次扫描时被判畸形而消失——玩家以为存下了，重启后蓝图没了。所以这里必须响亮失败。</p>
+     */
+    @Test
+    public void aCreatorWithoutAUniqueIdEndsTheCaptureWithCaptureFailed() throws Exception {
+        CaptureRegistry registry = new CaptureRegistry();
+        try {
+            registry.register(VanillaWorldCaptureAdapter.INSTANCE);
+            Recorder recorder = new Recorder();
+            ServerBlueprintCaptureManager manager = ServerBlueprintCaptureManager.getInstance();
+            EntityPlayerMP player = validPlayer();
+            setField(player, Entity.class, "entityUniqueID", null);
+            assertNull("夹具前提：空壳玩家没有 UUID", player.getUniqueID());
+
+            manager.submit(player, request(32), () -> false, recorder);
+            drive(manager, recorder, 64);
+
+            assertEquals("身份缺失必须按捕获失败收口", Status.CAPTURE_FAILED, recorder.result.getStatus());
+            assertEquals("失败捕获不得留下生成期临时件", 0, shardTempFiles(player));
+            Path libraryRoot = ServerBlueprintLibrary.libraryRoot(
+                player.worldObj.getSaveHandler().getWorldDirectory().toPath());
+            if (Files.isDirectory(libraryRoot)) {
+                assertEquals("身份缺失不得写入任何蓝图", 0, BlueprintLibrary.open(libraryRoot).size());
+            }
+        } finally {
+            registry.restore();
+        }
+    }
+
+    /**
      * <b>连续两次捕获是两份并存实体，不互相覆盖</b>（设计裁定 I1/I2：入库不因下一次捕获消失、id 稳定寻址）。
      *
      * <p>旧语义下新捕获会替换掉上一份片存储（第二真源只能留一份）；换成按 id 寻址的库之后，两次捕获各自

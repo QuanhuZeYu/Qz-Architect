@@ -1,6 +1,7 @@
 package club.heiqi.qz_architect.blueprint.library;
 
 import java.io.IOException;
+import java.nio.charset.CharacterCodingException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.DirectoryStream;
@@ -82,9 +83,17 @@ public final class BlueprintLibrary {
                     continue;
                 }
                 BlueprintEntry entry = readEntry(child);
-                if (entry != null) {
-                    entries.put(entry.id(), entry);
+                if (entry == null) {
+                    continue;
                 }
+                // 目录名必须等于 meta 里的 id（第 69 路 R69-I1）：入库是「先写 .staging-* 再整目录改名」，
+                // 崩溃残留的 staging 目录里同样有完整的 meta 与片，只按内容读就会把它当成健康条目——
+                // 索引说有、按 id 去找却找不到（readShardFrame 抛 NoSuchFileException）。这条判据同时把
+                // id 钉成「单个目录名」，meta 里写相对路径 / 分隔符也无法越出库根寻址。
+                if (!child.getFileName().toString().equals(entry.id())) {
+                    continue;
+                }
+                entries.put(entry.id(), entry);
             }
         }
     }
@@ -289,12 +298,18 @@ public final class BlueprintLibrary {
             return null;
         }
         Map<String, String> values = new LinkedHashMap<String, String>();
-        for (String line : Files.readAllLines(metaFile, StandardCharsets.UTF_8)) {
-            int separator = line.indexOf('=');
-            if (separator <= 0) {
-                continue;
+        try {
+            for (String line : Files.readAllLines(metaFile, StandardCharsets.UTF_8)) {
+                int separator = line.indexOf('=');
+                if (separator <= 0) {
+                    continue;
+                }
+                values.put(line.substring(0, separator), line.substring(separator + 1));
             }
-            values.put(line.substring(0, separator), line.substring(separator + 1));
+        } catch (CharacterCodingException unreadable) {
+            // 内容不是 UTF-8 属于「这一条坏了」，按畸形条目跳过；真正的 I/O 失败（读不动设备）继续抛出
+            // ——「坏一份不该让整库不可用」不能变成掩盖故障的借口（第 69 路 R69-I2）。
+            return null;
         }
         try {
             BlueprintMetadata.Bounds bounds = new BlueprintMetadata.Bounds(

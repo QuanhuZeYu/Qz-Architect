@@ -106,6 +106,12 @@ public final class ServerBlueprintLibrary {
      */
     public static BlueprintAccess.Viewer viewerOf(EntityPlayerMP player) {
         Objects.requireNonNull(player, "player");
+        java.util.UUID uniqueId = player.getUniqueID();
+        if (uniqueId == null) {
+            // 与 ownerIdOf 对称：身份缺失必须响亮失败。这里返回 null 会让调用方的 NPE 从权限判定里逃出去，
+            // 既没有可读原因、也不在「明确拒绝」的语义里（第 69 路 O5）。
+            throw new IllegalStateException("Player has no unique id: " + player.getCommandSenderName());
+        }
         MinecraftServer server = player.mcServer;
         boolean serverOwner = server != null
             && server.isSinglePlayer()
@@ -113,6 +119,6 @@ public final class ServerBlueprintLibrary {
         boolean operator = server != null
             && server.getConfigurationManager() != null
             && server.getConfigurationManager().func_152596_g(player.getGameProfile());
-        return new BlueprintAccess.Viewer(player.getUniqueID().toString(), serverOwner, operator);
+        return new BlueprintAccess.Viewer(uniqueId.toString(), serverOwner, operator);
     }
 }

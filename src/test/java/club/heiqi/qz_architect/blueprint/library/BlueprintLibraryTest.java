@@ -6,7 +6,9 @@ import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
+import static org.junit.Assert.fail;
 
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -197,5 +199,102 @@ public class BlueprintLibraryTest {
         assertNotNull(reopened.find("healthy"));
         assertNull(reopened.find("broken"));
         assertNull("缺 header 的条目不进索引", reopened.find("headerless"));
+    }
+
+    /**
+     * <b>目录名不等于 meta 里的 id 的条目不得进索引</b>（第 69 路 R69-I1）。
+     *
+     * <p>入库是「先写 {@code .staging-*} 再整目录改名」：崩溃残留的 staging 目录里 meta 与片都齐全，
+     * 只按内容读就会把它当成健康条目——索引说有、按 id 去找却找不到（{@code readShardFrame} 抛
+     * {@code NoSuchFileException}）。这条判据同时把 id 钉成单个目录名，meta 里写相对路径也无法越出库根。</p>
+     */
+    @Test
+    public void anEntryWhoseDirectoryNameDiffersFromItsIdIsSkipped() throws Exception {
+        Path root = Files.createTempDirectory("qz-library-dirname");
+        Path staging = Files.createTempDirectory("qz-library-dirname-staging");
+        storeEntry(BlueprintLibrary.open(root), staging, "real-id", "owner-a", Visibility.PRIVATE);
+
+        Path leftover = Files.createDirectories(root.resolve(".staging-leftover"));
+        Files.write(leftover.resolve("meta"), ("id=ghost\nname=半份\nownerId=owner-a\nownerName=a\n"
+            + "createdAt=1\nvisibility=PRIVATE\ndimension=0\nminX=0\nminY=0\nminZ=0\nmaxX=1\nmaxY=1\n"
+            + "maxZ=1\noriginX=0\noriginY=0\noriginZ=0\nshards=1\ndigest=00\nheader=51\nbytes=0\n")
+            .getBytes(StandardCharsets.UTF_8));
+        Files.write(leftover.resolve("shard-0.bin"), new byte[] { 1 });
+
+        BlueprintLibrary library = BlueprintLibrary.open(root);
+        assertEquals("目录名不等于 id 的条目不得进索引", 1, library.size());
+        assertNotNull(library.find("real-id"));
+        assertNull("崩溃残留的 staging 目录不得被当成条目", library.find("ghost"));
+    }
+
+    /**
+     * <b>meta 内容非法（不是 UTF-8）只坏自己一条</b>（第 69 路 R69-I2）。
+     *
+     * <p>旧实现让整个 {@code open} 抛 {@code MalformedInputException}：一条坏 meta 就能让整库不可用。
+     * 判据是「库仍然可用、健康条目照常可读」；坏条目被跳过的路径有两条（解码报错按畸形跳过；解码器
+     * 把非法字节替换掉时，解析出的 id 与目录名不符同样被跳过），本条只钉住对外契约。</p>
+     */
+    @Test
+    public void aMetaFileThatIsNotUtf8IsSkippedInsteadOfBreakingTheWholeLibrary() throws Exception {
+        Path root = Files.createTempDirectory("qz-library-encoding");
+        Path staging = Files.createTempDirectory("qz-library-encoding-staging");
+        storeEntry(BlueprintLibrary.open(root), staging, "healthy", "owner-a", Visibility.PUBLIC);
+
+        Path broken = Files.createDirectories(root.resolve("bad-encoding"));
+        Files.write(broken.resolve("meta"), new byte[] { (byte) 0xC3, (byte) 0x28, 'i', 'd', '=', 0 });
+
+        BlueprintLibrary reopened = BlueprintLibrary.open(root);
+        assertEquals("非法编码的 meta 只坏自己一条", 1, reopened.size());
+        assertNotNull(reopened.find("healthy"));
+    }
+
+    /**
+     * <b>入库失败不得在库根留下任何痕迹</b>（第 69 路 R69-O3：原子入库此前零守卫）。
+     *
+     * <p>用「已关闭的片存储」制造写片中途失败。就地写入的实现会留下半份 {@code <id>/} 目录——下次扫描
+     * 就是一条坏条目；先写 staging 再整目录改名的实现两样都不该留。</p>
+     */
+    @Test
+    public void aFailedStoreLeavesNoTraceInTheLibraryRoot() throws Exception {
+        Path root = Files.createTempDirectory("qz-library-atomic");
+        Path staging = Files.createTempDirectory("qz-library-atomic-staging");
+        ShardStore shards = store(staging, 2L, 2);
+        shards.close();
+        BlueprintLibrary library = BlueprintLibrary.open(root);
+
+        try {
+            library.store(metadata("bp-atomic", "半份", "owner-a", Visibility.PRIVATE), shards);
+            fail("已关闭的片存储必须让入库失败");
+        } catch (IOException | RuntimeException expected) {
+            // 期望：失败入库不留痕
+        }
+
+        assertEquals("失败入库不得留下条目", 0, BlueprintLibrary.open(root).size());
+        java.util.List<Path> leftovers = new java.util.ArrayList<Path>();
+        try (java.nio.file.DirectoryStream<Path> stream = Files.newDirectoryStream(root)) {
+            for (Path child : stream) {
+                leftovers.add(child);
+            }
+        }
+        assertTrue("失败入库不得在库根留下 " + leftovers, leftovers.isEmpty());
+    }
+
+    /**
+     * <b>列表必须按创建时间升序、同刻按 id 稳定排序</b>（第 69 路 R69-O4：排序此前零守卫）。
+     *
+     * <p>列表顺序是界面稳定性的前提：没有这条判据，删掉排序也不会有人发现（全仓 0 红）。</p>
+     */
+    @Test
+    public void listIsOrderedByCreationTimeThenId() throws Exception {
+        Path root = Files.createTempDirectory("qz-library-order");
+        Path staging = Files.createTempDirectory("qz-library-order-staging");
+        BlueprintLibrary library = BlueprintLibrary.open(root);
+        storeEntry(library, staging, "b-second", "owner-a", Visibility.PUBLIC);
+        storeEntry(library, staging, "a-first", "owner-a", Visibility.PUBLIC);
+
+        java.util.List<BlueprintEntry> ordered = library.list();
+        assertEquals(2, ordered.size());
+        assertEquals("创建时间相同时按 id 稳定排序", "a-first", ordered.get(0).id());
+        assertEquals("b-second", ordered.get(1).id());
     }
 }
