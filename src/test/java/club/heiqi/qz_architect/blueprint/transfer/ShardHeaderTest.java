@@ -1,0 +1,87 @@
+package club.heiqi.qz_architect.blueprint.transfer;
+
+import static org.junit.Assert.assertArrayEquals;
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertThrows;
+import static org.junit.Assert.assertTrue;
+
+import org.junit.Test;
+
+import club.heiqi.qz_architect.blueprint.io.BlueprintFormatException;
+
+/**
+ * 片头编解码的纯逻辑用例（S7-1）。
+ *
+ * <p>钉住：往返一致、帧携带载荷且可校验、篡改与畸形帧按类型拒绝（片头是不可信输入）、非法入参 fail-fast。</p>
+ */
+public class ShardHeaderTest {
+
+    @Test
+    public void headersRoundTrip() throws Exception {
+        ShardHeader header = ShardHeader.of(2, 7, 128L, 192L, 4096, 0xDEADBEEFL);
+        ShardHeader decoded = ShardHeader.decode(header.encode());
+        assertEquals(2, decoded.shardIndex());
+        assertEquals(7, decoded.shardCount());
+        assertEquals(128L, decoded.fromCell());
+        assertEquals(192L, decoded.toCell());
+        assertEquals(4096, decoded.payloadBytes());
+        assertEquals(0xDEADBEEFL, decoded.checksum());
+        assertFalse(decoded.isFirstShard());
+        assertTrue(ShardHeader.of(0, 1, 0L, 1L, 0, 0L).isFirstShard());
+    }
+
+    @Test
+    public void framesCarryThePayloadAndItsChecksum() throws Exception {
+        byte[] payload = new byte[] { 1, 2, 3, 4, 5 };
+        ShardHeader header = ShardHeader.of(0, 1, 0L, 1L, payload.length, ShardHeader.crc32(payload));
+        byte[] frame = header.frame(payload);
+        ShardHeader decoded = ShardHeader.decode(frame);
+        assertEquals(payload.length, decoded.payloadBytes());
+        assertEquals(ShardHeader.crc32(payload), decoded.checksum());
+        assertArrayEquals(payload, ShardHeader.payloadOf(frame));
+    }
+
+    @Test
+    public void aTamperedPayloadIsRejected() {
+        byte[] payload = new byte[] { 9, 9, 9 };
+        ShardHeader header = ShardHeader.of(0, 1, 0L, 1L, payload.length, ShardHeader.crc32(payload));
+        byte[] frame = header.frame(payload);
+        frame[frame.length - 1] = 7;
+        assertThrows(BlueprintFormatException.class, () -> ShardHeader.payloadOf(frame));
+    }
+
+    @Test
+    public void malformedFramesAreRejected() {
+        assertThrows(BlueprintFormatException.class, () -> ShardHeader.decode(new byte[] { 1, 2, 3 }));
+        byte[] good = ShardHeader.of(0, 1, 0L, 1L, 0, 0L).encode();
+        byte[] badMagic = good.clone();
+        badMagic[0] = (byte) 0xFF;
+        assertThrows(BlueprintFormatException.class, () -> ShardHeader.decode(badMagic));
+        byte[] truncated = new byte[good.length - 1];
+        System.arraycopy(good, 0, truncated, 0, truncated.length);
+        assertThrows(BlueprintFormatException.class, () -> ShardHeader.decode(truncated));
+    }
+
+    @Test
+    public void aFrameWhosePayloadLengthDisagreesIsRejected() {
+        byte[] payload = new byte[] { 4, 4 };
+        ShardHeader header = ShardHeader.of(0, 1, 0L, 1L, payload.length, ShardHeader.crc32(payload));
+        byte[] frame = header.frame(payload);
+        byte[] extended = new byte[frame.length + 1];
+        System.arraycopy(frame, 0, extended, 0, frame.length);
+        assertThrows(BlueprintFormatException.class, () -> ShardHeader.payloadOf(extended));
+    }
+
+    @Test
+    public void invalidArgumentsFailFast() {
+        assertThrows(IllegalArgumentException.class, () -> ShardHeader.of(-1, 1, 0L, 1L, 0, 0L));
+        assertThrows(IllegalArgumentException.class, () -> ShardHeader.of(0, 0, 0L, 1L, 0, 0L));
+        assertThrows(IllegalArgumentException.class, () -> ShardHeader.of(1, 1, 0L, 1L, 0, 0L));
+        assertThrows(IllegalArgumentException.class, () -> ShardHeader.of(0, 1, 5L, 1L, 0, 0L));
+        assertThrows(IllegalArgumentException.class, () -> ShardHeader.of(0, 1, 0L, 1L, -1, 0L));
+        ShardHeader header = ShardHeader.of(0, 1, 0L, 1L, 2, 0L);
+        assertThrows(IllegalArgumentException.class, () -> header.frame(new byte[] { 1 }));
+        assertThrows(IllegalArgumentException.class, () -> header.frame(null));
+    }
+}
