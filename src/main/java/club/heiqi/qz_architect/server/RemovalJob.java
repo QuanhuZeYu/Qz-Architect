@@ -183,7 +183,8 @@ final class RemovalJob implements ProjectionJob {
         this.settled = settled;
         // 账本必须在受理点就能建出来：建不出来 = 这次移除没有安全网（清掉的块还原不了）
         this.originals = new RollbackLedger(world.getSaveHandler().getWorldDirectory().toPath(), blockIdentity);
-        // 受理这一跳（与建造侧同形）：初值 CREATED，受理点迁到 SCANNING——"读世界决定清扫什么"。
+        // 受理这一跳（与建造侧同形）：初值 CREATED，受理点迁到 SCANNING——SCANNING 在这里只表示
+        // "尚未写世界"的受理档（本作业没有独立的读世界相位，首个 tick 即离开）。
         // 不直接以 SCANNING 起手，是为了让"受理"在迁移矩阵上真实存在（独立审查第 61 路 O5）。
         this.lifecycle.advanceTo(BlueprintJobStage.SCANNING);
     }
@@ -619,9 +620,21 @@ final class RemovalJob implements ProjectionJob {
      * 484 例全绿，只有"回滚相位必须在有限 tick 内收口"的探针变红）。这里补上收口。</p>
      */
     private void failAndEnsureSettled(Status status, ResultDetail detail) {
-        fail(status, detail);
+        try {
+            fail(status, detail);
+        } catch (RuntimeException | LinkageError failure) {
+            // fail() 自身的迁移点也可能抛（例如生命周期还停在受理档而相位已进回滚）——那同样
+            // 不能穿出 tick 循环（第 62 路 O2）。
+            QzArchitect.LOG.error("Removal job " + projection.getId()
+                + " failed to enter its failure path", failure);
+        }
         if (stage == Stage.ROLLBACK) {
-            complete(status);
+            // 走到这里说明异常发生在回滚链上：剩余账本不再还原，必须如实报成"回滚失败"而不是
+            // 普通的放置失败，并留一条带剩余条数的 ERROR（第 62 路 O1）。
+            QzArchitect.LOG.error("Removal job " + projection.getId()
+                + " could not finish its rollback (" + originals.size() + " ledger entries left);"
+                + " the world stays partially written");
+            complete(Status.ROLLBACK_FAILED);
         }
     }
 
@@ -647,6 +660,11 @@ final class RemovalJob implements ProjectionJob {
     /**
      * 兜底把生命周期强制收口到 FAILED：作业已按结论回报，生命周期停在非终态会让"矩阵是唯一
      * 控制面"变成空话（第 61 路 I1）。从任何非终态到 FAILED 都在迁移矩阵内。
+     *
+     * <p><b>当前不可达</b>（第 62 路 O3 实测：换空实现后全仓 0 红）：{@code settle} 只在
+     * {@code lifecycle.isTerminal()} 且语义不同时才抛，而那一刻本方法的 {@code isTerminal()}
+     * 判断直接 no-op。它兜的是"未来某条会抛的结算路径"，保留是为了让"矩阵是唯一控制面"
+     * 不依赖调用点的完备性。</p>
      */
     private void forceTerminalStage() {
         try {

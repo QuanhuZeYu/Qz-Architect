@@ -1148,7 +1148,11 @@ public class PlacementPlatformWiringTest {
         assertEquals("受理后统一生命周期停在受理档（首个 tick 才进入写世界档）",
             BlueprintJobStage.SCANNING, lifecycleOf(job).stage());
 
-        for (int tick = 0; tick < 64; tick++) {
+        manager().onServerTick(tick());
+        BlueprintJobStage afterFirstTick = lifecycleOf(job).stage();
+        assertTrue("首个 tick 必须离开受理档（step 入口对齐的唯一保证）：" + afterFirstTick,
+            afterFirstTick != BlueprintJobStage.SCANNING);
+        for (int tick = 1; tick < 64; tick++) {
             manager().onServerTick(tick());
         }
 
@@ -1229,6 +1233,129 @@ public class PlacementPlatformWiringTest {
         Field field = field(job.getClass(), "lifecycle");
         field.setAccessible(true);
         return (JobLifecycle) field.get(job);
+    }
+
+    /**
+     * <b>受理档下的失败必须收口，不得卡死</b>（第 62 路 O2 的防线）。
+     *
+     * <p>受理后、首个 tick 的入口对齐之前若走到 {@code fail()} 且"已开始清扫"为真，进回滚链的迁移
+     * （{@code SCANNING → ROLLING_BACK}）非法——真实路径里 {@code sweepStarted} 只在入口对齐之后
+     * 才置位（故不可达），但 {@code fail} 自身抛出会穿出 tick 循环、把作业永久留在在途表里。
+     * 这条用合成态钉住"照旧收口"。</p>
+     */
+    @Test
+    public void aRemovalThatFailsBeforeTheEntryAlignmentSettlesInsteadOfHanging() throws Exception {
+        File dir = temporaryDirectory();
+        ShellWorld world = world(0, dir);
+        ShellPlayer player = player(server("tester"), world, "tester", 0);
+        ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
+        useWorldDirectory(dir);
+
+        ReceiptRecorder created = new ReceiptRecorder();
+        manager().create(player, createRequest(0, false), created);
+        long id = created.receipt.getProjectionId();
+
+        ReceiptRecorder removed = new ReceiptRecorder();
+        manager().operate(player, OperationRequest.of(id, Operation.REMOVE), removed);
+        assertEquals("前置：移除必须被受理", Status.SUCCESS, removed.status());
+        ProjectionJob job = jobsOf(manager()).get(Long.valueOf(id));
+        assertNotNull("前置：必须有在途作业", job);
+        // 纯 JVM 里没有格匹配（扫不到真实格子），因此把"已开始清扫"置位，再让作用域校验失败——
+        // 走的正是"清扫中途失败"这条路径
+        setField(job, RemovalJob.class, "sweepStarted", Boolean.TRUE);
+        setField(player, Entity.class, "dimension", Integer.valueOf(1));
+
+        manager().onServerTick(tick());
+
+        assertEquals("合成态下的失败必须如实收口（fail 自身抛出不得穿出 tick 循环）",
+            BlueprintJobStage.FAILED, lifecycleOf(job).stage());
+        assertTrue("作业必须移出在途表（不得卡死）", jobsOf(manager()).isEmpty());
+    }
+
+    /** <b>移动侧成功收口 → DONE</b>（第 62 路 I2：三条防线此前只覆盖移除侧）。 */
+    @Test
+    public void aCompletedMoveSettlesItsLifecycleAsDone() throws Exception {
+        File dir = temporaryDirectory();
+        ShellWorld world = world(0, dir);
+        ShellPlayer player = player(server("tester"), world, "tester", 0);
+        ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
+        useWorldDirectory(dir);
+
+        ReceiptRecorder created = new ReceiptRecorder();
+        manager().create(player, createRequest(0, false), created);
+        long id = created.receipt.getProjectionId();
+
+        ReceiptRecorder moved = new ReceiptRecorder();
+        manager().operate(player, OperationRequest.move(
+            id, 64, 64, 64, OrthogonalTransform.identity(), null), moved);
+        assertEquals("前置：移动必须被受理", Status.SUCCESS, moved.status());
+        ProjectionJob job = jobsOf(manager()).get(Long.valueOf(id));
+        assertNotNull("前置：必须有在途作业", job);
+        assertEquals("受理后统一生命周期停在受理档", BlueprintJobStage.SCANNING, lifecycleOf(job).stage());
+
+        for (int tick = 0; tick < 64; tick++) {
+            manager().onServerTick(tick());
+        }
+
+        assertEquals("成功收口必须把统一生命周期推到 DONE",
+            BlueprintJobStage.DONE, lifecycleOf(job).stage());
+    }
+
+    /** <b>移动侧被接管 → CANCELLED</b>（杀掉"ABANDONED 记成 DONE"的移动侧变异）。 */
+    @Test
+    public void aTakenOverMoveSettlesItsLifecycleAsCancelled() throws Exception {
+        File dir = temporaryDirectory();
+        ShellWorld world = world(0, dir);
+        ShellPlayer player = player(server("tester"), world, "tester", 0);
+        ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
+        useWorldDirectory(dir);
+
+        ReceiptRecorder created = new ReceiptRecorder();
+        manager().create(player, createRequest(0, false), created);
+        long id = created.receipt.getProjectionId();
+
+        ReceiptRecorder moved = new ReceiptRecorder();
+        manager().operate(player, OperationRequest.move(
+            id, 64, 64, 64, OrthogonalTransform.identity(), null), moved);
+        assertEquals("前置：移动必须被受理", Status.SUCCESS, moved.status());
+        ProjectionJob job = jobsOf(manager()).get(Long.valueOf(id));
+        assertNotNull("前置：必须有在途作业", job);
+
+        ReceiptRecorder reedit = new ReceiptRecorder();
+        manager().operate(player, OperationRequest.of(id, Operation.REEDIT), reedit);
+        assertEquals("前置：接管必须成功", Status.SUCCESS, reedit.status());
+
+        assertEquals("接管中止必须收口到 CANCELLED（不是 DONE）",
+            BlueprintJobStage.CANCELLED, lifecycleOf(job).stage());
+    }
+
+    /** <b>移动侧回滚相位必须在有限 tick 内收口</b>（同形防线，杀移动侧收口分支变异）。 */
+    @Test
+    public void aMoveInTheRollbackPhaseSettlesWithinBoundedTicks() throws Exception {
+        File dir = temporaryDirectory();
+        ShellWorld world = world(0, dir);
+        ShellPlayer player = player(server("tester"), world, "tester", 0);
+        ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
+        useWorldDirectory(dir);
+
+        ReceiptRecorder created = new ReceiptRecorder();
+        manager().create(player, createRequest(0, false), created);
+        long id = created.receipt.getProjectionId();
+
+        ReceiptRecorder moved = new ReceiptRecorder();
+        manager().operate(player, OperationRequest.move(
+            id, 64, 64, 64, OrthogonalTransform.identity(), null), moved);
+        assertEquals("前置：移动必须被受理", Status.SUCCESS, moved.status());
+        ProjectionJob job = jobsOf(manager()).get(Long.valueOf(id));
+        assertNotNull("前置：必须有在途作业", job);
+        setField(job, MovingJob.class, "stage", MovingJob.Stage.ROLLBACK);
+
+        for (int tick = 0; tick < 32; tick++) {
+            manager().onServerTick(tick());
+        }
+
+        assertTrue("回滚相位必须在有限 tick 内收口（否则作业永久卡死）", jobsOf(manager()).isEmpty());
+        assertEquals("回滚收口必须落到 FAILED", BlueprintJobStage.FAILED, lifecycleOf(job).stage());
     }
 
     /** 终态回执端口的记录器。 */

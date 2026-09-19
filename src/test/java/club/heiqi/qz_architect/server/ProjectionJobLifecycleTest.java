@@ -23,7 +23,8 @@ import club.heiqi.qz_architect.blueprint.job.JobLifecycle;
  *
  * <p>第二条是批次 77 教训的直接产物：S9-1 把捕获侧接进统一生命周期后，成功路径跨过矩阵不允许的边，
  * {@code advanceTo} 抛错被吞成 CAPTURE_FAILED，<b>功能已死而 325 个用例全绿</b>。端到端的
- * "零非法边"另由既有放置用例覆盖（相位推进处的异常会被 {@code step()} 吞成失败码，成功路径断言即变红）。</p>
+ * "零非法边"由 {@code PlacementPlatformWiringTest} 的真实作业用例覆盖（读运行中作业的
+ * {@code lifecycle} 字段，含入口对齐、终态语义、回滚收口与受理跳）。</p>
  */
 public class ProjectionJobLifecycleTest {
 
@@ -61,7 +62,7 @@ public class ProjectionJobLifecycleTest {
     @Test
     public void theSuccessfulMovePathIsLegalOnTheTransitionMatrix() {
         JobLifecycle lifecycle = new JobLifecycle(BlueprintJobStage.SCANNING);
-        // 矩阵不允许"同档重复迁移"，所以真实接线是"目标档不同才 advanceTo"（见 MovingJob.advanceStageOnce）；
+        // 矩阵不允许"同档重复迁移"，所以真实接线是"目标档不同才 advanceTo"（见 MovingJob.enterStage）；
         // 这里如实模拟那一步：预检相位的投影就是初值本身。
         assertEquals(BlueprintJobStage.SCANNING, MovingJob.Stage.CHECK.unifiedProgress());
         lifecycle.advanceTo(MovingJob.Stage.MOVE.unifiedProgress());
