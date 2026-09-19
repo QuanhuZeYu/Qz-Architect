@@ -7,6 +7,7 @@ import org.lwjgl.input.Keyboard;
 
 import club.heiqi.qz_architect.blueprint.model.BlueprintGroupNames;
 import club.heiqi.qz_architect.blueprint.model.BlueprintNameRules;
+import club.heiqi.qz_architect.client.ClientFeedback;
 import club.heiqi.qz_architect.client.placement.BlueprintFileLoader;
 import club.heiqi.uilib.ui.reactive.Computed;
 import club.heiqi.uilib.ui.reactive.ReadableSignal;
@@ -27,7 +28,6 @@ import club.heiqi.uilib.ui.scene.theme.SceneThemes;
 import club.heiqi.uilib.ui.screen.McScreenBridge;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.GuiScreen;
-import net.minecraft.client.resources.I18n;
 
 /**
  * 「移到分组」弹窗：给已勾选的蓝图指定目标分组，确认后关闭并回到档案界面。
@@ -147,16 +147,16 @@ public final class BlueprintGroupScreen extends McScreenBridge {
             BlueprintUi.bindSurface(runtime, panel, SceneTheme.Role.PANEL);
 
             panel.appendChild(BlueprintUi.text(
-                runtime, I18n.format("qz_architect.group.title"), SceneThemes.foreground(runtime), 23, 32));
+                runtime, ClientFeedback.describe("qz_architect.group.title"), SceneThemes.foreground(runtime), 23, 32));
             panel.appendChild(BlueprintUi.text(
                 runtime,
-                I18n.format("qz_architect.group.selected", Integer.valueOf(selectedCount)),
+                ClientFeedback.describe("qz_architect.group.selected", Integer.valueOf(selectedCount)),
                 SceneThemes.mutedForeground(runtime),
                 13,
                 20));
             panel.appendChild(BlueprintUi.text(
                 runtime,
-                I18n.format("qz_architect.group.hint"),
+                ClientFeedback.describe("qz_architect.group.hint"),
                 SceneThemes.mutedForeground(runtime),
                 12,
                 32));
@@ -173,7 +173,7 @@ public final class BlueprintGroupScreen extends McScreenBridge {
                 textSignal,
                 Signal.create(Boolean.TRUE),
                 Signal.create(Boolean.FALSE),
-                I18n.format("qz_architect.group.placeholder"),
+                ClientFeedback.describe("qz_architect.group.placeholder"),
                 BlueprintGroupNames.MAX_UTF8_BYTES,
                 SceneInputType.TEXT,
                 next -> {
@@ -194,7 +194,7 @@ public final class BlueprintGroupScreen extends McScreenBridge {
             footer.setMainAxisAlign(MainAxisAlign.END);
             panel.appendChild(footer);
             MountHandle cancel = runtime.mount(footer, SceneButton.create(runtime, new SceneButton.Props(
-                Signal.create(I18n.format("qz_architect.placement.cancel")),
+                Signal.create(ClientFeedback.describe("qz_architect.placement.cancel")),
                 Signal.create(Boolean.TRUE),
                 () -> skipRequested.set(Boolean.TRUE))));
             cancel.getRoot().setPreferredWidth(150);
@@ -203,7 +203,7 @@ public final class BlueprintGroupScreen extends McScreenBridge {
             final ReadableSignal<Boolean> canConfirm = Computed.create(
                 Boolean.FALSE, () -> Boolean.valueOf(isTargetValid()));
             MountHandle confirm = runtime.mount(footer, SceneButton.create(runtime, new SceneButton.Props(
-                Signal.create(I18n.format("qz_architect.group.confirm")),
+                Signal.create(ClientFeedback.describe("qz_architect.group.confirm")),
                 canConfirm,
                 () -> confirmRequested.set(Boolean.TRUE),
                 SceneButtonVariant.PRIMARY)));
@@ -228,7 +228,7 @@ public final class BlueprintGroupScreen extends McScreenBridge {
         /** @return 已有分组提示；没有分组时给一句说明，而不是留空 */
         private String existingGroupsText() {
             if (knownGroups.isEmpty()) {
-                return I18n.format("qz_architect.group.none");
+                return ClientFeedback.describe("qz_architect.group.none");
             }
             StringBuilder names = new StringBuilder();
             int shown = Math.min(knownGroups.size(), MAX_LISTED_GROUPS);
@@ -241,7 +241,7 @@ public final class BlueprintGroupScreen extends McScreenBridge {
             if (knownGroups.size() > shown) {
                 names.append(", …");
             }
-            return I18n.format(
+            return ClientFeedback.describe(
                 "qz_architect.group.existing", names.toString(), Integer.valueOf(knownGroups.size()));
         }
 
@@ -261,7 +261,7 @@ public final class BlueprintGroupScreen extends McScreenBridge {
             final ReadableSignal<Integer> normal = SceneThemes.mutedForeground(runtime);
             final ReadableSignal<Integer> overflow = SceneThemes.errorText(runtime);
             runtime.bindComputed(
-                () -> I18n.format(
+                () -> ClientFeedback.describe(
                     "qz_architect.group.byte_counter",
                     Integer.valueOf(BlueprintNameRules.utf8Bytes(textSignal.get())),
                     Integer.valueOf(BlueprintGroupNames.MAX_UTF8_BYTES)),
@@ -283,7 +283,7 @@ public final class BlueprintGroupScreen extends McScreenBridge {
             error.setHitTestable(false);
             runtime.bind(SceneThemes.errorText(runtime), error::setTextColor);
             runtime.bindComputed(
-                () -> isTargetValid() ? errorSignal.get() : I18n.format("qz_architect.group.invalid"),
+                () -> isTargetValid() ? errorSignal.get() : ClientFeedback.describe("qz_architect.group.invalid"),
                 error::setText);
             return error;
         }
@@ -303,7 +303,7 @@ public final class BlueprintGroupScreen extends McScreenBridge {
                 try {
                     return new GroupResult(true, BlueprintGroupNames.validate(raw));
                 } catch (IllegalArgumentException invalid) {
-                    errorSignal.set(I18n.format("qz_architect.group.invalid"));
+                    errorSignal.set(ClientFeedback.describe("qz_architect.group.invalid"));
                     runtime.flush();
                     return null;
                 }

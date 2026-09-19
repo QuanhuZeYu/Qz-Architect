@@ -289,12 +289,7 @@ public final class ClientBlueprintCaptureController {
         firstZ = hit.blockZ;
         previewSession.clear();
         notifyPlayer("qz_architect.capture.first_set", firstX, firstY, firstZ);
-        setStatus(ClientFeedback.describe(
-            "qz_architect.hud.corner1",
-            Integer.valueOf(firstX),
-            Integer.valueOf(firstY),
-            Integer.valueOf(firstZ),
-            keyName()));
+        setStatus(cornerLine(firstX, firstY, firstZ, keyName()));
     }
 
     private void enterPreview(WorldClient world) {
@@ -324,17 +319,7 @@ public final class ClientBlueprintCaptureController {
                 hit.blockZ);
             previewSession.begin(new CapturePreview(world, world.provider.dimensionId, region));
             notifyPlayer("qz_architect.capture.preview_ready", region.sizeX(), region.sizeY(), region.sizeZ());
-            // 模板是「预览 %s x %s x %s · 再按 %s 保存 / 潜行 + %s 取消」——5 个占位符，
-            // 实参也必须是 5 个。第 81 路 F81-2 实测：此处原先只传 4 个（少一个键名），
-            // String.format 抛 MissingFormatArgumentException 后被 Locale 吞成
-            // 「Format error: 预览 %s x %s …」，玩家进入预览看到的就是这行坏文案。
-            setStatus(ClientFeedback.describe(
-                "qz_architect.hud.preview",
-                Long.valueOf(region.sizeX()),
-                Long.valueOf(region.sizeY()),
-                Long.valueOf(region.sizeZ()),
-                keyName(),
-                keyName()));
+            setStatus(previewLine(region.sizeX(), region.sizeY(), region.sizeZ(), keyName()));
             return;
         } catch (RuntimeException failure) {
             setStatus("");
@@ -690,6 +675,54 @@ public final class ClientBlueprintCaptureController {
         previewSession.clear();
         setStatus("");
         setSupplyLine("");
+    }
+
+    /**
+     * 角点状态行：模板 {@code qz_architect.hud.corner1} 有 4 个占位符，实参必须也是 4 个。
+     *
+     * <p><b>为什么抽成包内可见的静态方法</b>：文案与实参的配对是「玩家看到什么」的唯一来源，
+     * 而它此前只能靠实机点一次捕获键才走得到。抽出来之后，用例可以用真实语言表逐字符断言渲染结果
+     * ——第 81 路 F81-2 的坏文案（模板 5 个占位符只给 4 个实参 ⇒ 屏上显示
+     * {@code Format error: 预览 %s x %s …}）就是这么漏掉的：它既没有日志，也没有用例变红。</p>
+     *
+     * @param x       第一角世界坐标 X
+     * @param y       第一角世界坐标 Y
+     * @param z       第一角世界坐标 Z
+     * @param keyName 捕获键的显示名
+     * @return 状态行文本
+     */
+    static String cornerLine(int x, int y, int z, String keyName) {
+        return ClientFeedback.describe(
+            "qz_architect.hud.corner1",
+            Integer.valueOf(x),
+            Integer.valueOf(y),
+            Integer.valueOf(z),
+            keyName);
+    }
+
+    /**
+     * 预览状态行：模板 {@code qz_architect.hud.preview} 有 <b>5</b> 个占位符
+     * （「预览 %s x %s x %s · 再按 %s 保存 / 潜行 + %s 取消」），实参必须也是 5 个。
+     *
+     * <p>第 81 路 F81-2 实测的正是这里：此前只传 4 个（少一个键名），
+     * {@code String.format} 抛 {@code MissingFormatArgumentException} 后被
+     * {@code Locale.formatMessage} 吞成 {@code "Format error: " + 模板} 并当作正常文本返回——
+     * 玩家进入预览看到的就是那行坏文案。</p>
+     *
+     * @param sizeX   选区 X 尺寸
+     * @param sizeY   选区 Y 尺寸
+     * @param sizeZ   选区 Z 尺寸
+     * @param keyName 捕获键的显示名（保存与取消两处各用一次）
+     * @return 状态行文本
+     */
+    static String previewLine(long sizeX, long sizeY, long sizeZ, String keyName) {
+        return ClientFeedback.describe(
+            "qz_architect.hud.preview",
+            Long.valueOf(sizeX),
+            Long.valueOf(sizeY),
+            Long.valueOf(sizeZ),
+            keyName,
+            keyName);
     }
 
     /** 捕获键在界面上的显示名；未绑定时给明确文案而不是空白。 */

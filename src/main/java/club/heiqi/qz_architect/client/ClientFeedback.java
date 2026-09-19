@@ -9,10 +9,15 @@ import net.minecraft.util.ChatComponentTranslation;
 import club.heiqi.qz_architect.QzArchitect;
 
 /**
- * 玩家可见反馈的唯一出口：<b>展示与日志留痕同源</b>。
+ * 玩家反馈的出口：<b>展示与日志留痕同源</b>，并提供全仓唯一的<b>文本格式化</b>出口 {@link #describe}。
  *
  * <p>2026-09-19 实机反馈暴露的缺口：创建蓝图被单元上限拒绝时，聊天栏有明确文案、日志里零命中——「玩家看到了
  * 什么」无法从日志复现，诊断只能靠口述。此后捕获与放置的玩家文案都经本类出口，每条都在日志里留痕。</p>
+ *
+ * <p><b>两个出口的覆盖面不同，别把「唯一」套到同一个范围上</b>（第 82 路 F82-9 指出本注释此前自相矛盾）：
+ * {@link #describe} 是全仓<b>文本格式化</b>的唯一出口（所有 Screen / 控制器的玩家可见文本都走它，见其
+ * javadoc）；而「展示 + 留痕同源」这条承诺只覆盖 <b>聊天栏与 toast 两类反馈</b>——界面里直接
+ * {@code Signal.create(describe(...))} 的那些静态文本不产生日志。</p>
  *
  * <p>级别约定：拒绝 / 失败（玩家以为成功但其实没做）用 {@code failure=true} 落 WARN；状态推进落 INFO。
  * 日志行格式 {@code [feedback] <语言键> :: <本地化后文本>}，既可按语言键过滤，也能直接读懂。</p>
@@ -53,37 +58,55 @@ public final class ClientFeedback {
     }
 
     /**
-     * 本地化后的文案；本地化不可用（语言表未加载 / 纯 JVM）时降级为「语言键 + 参数」。
+     * 全仓玩家可见文本的<b>唯一格式化出口</b>：本地化 + 三类失败降级，<b>永不抛</b>。
      *
-     * <p><b>契约是「永不抛」</b>：返回永不为 null 的非空文本。任何<b>在事件派发链上跑</b>的格式化都必须
-     * 经它——语言表一坏，{@code I18n.format} 就直接解引用 null，而 1.7.10 的 {@code EventBus.post} 是
-     * 「记录后重新抛出」，异常会打断该 tick 的后续监听者（第 79 路 F79-3 实测 NPE 逃出 tick 派发）。</p>
+     * <h3>为什么是 public</h3>
+     * <p>调用方分布在 {@code client} 与 {@code client.screen} / {@code client.config} 三个包——本仓
+     * UI 文本散在四个 Screen 类里，可见性卡在包内就等于把边界只画到 {@code client} 包。
+     * 第 80/81/82 三路审查连续三次发现同一形状：<b>「边界」只画到当时改的那个类，画完还把局部结论
+     * 外推成通用规则</b>。把出口开成全仓可见，是让「唯一出口」这句话有事实基础，而不是靠注释自律。</p>
      *
-     * <p><b>它不是全仓唯一出口</b>（如实声明）：仓内仍有大量构造期 / 渲染期 / 服务端的
-     * {@code I18n.format} 直用点，那些不在派发链上，格式化失败只影响自己那一处。本条契约的适用范围就是
-     * <b>派发链</b>。第 80/81 两路实测把「只改一个类、注释却写成通用规则」这件事踩了两次：捕获控制器
-     * 链上原有 5 处（`corner1` / `preview` / `saving` / `downloading` / 经 {@code keyName()} 的
-     * `key_unbound`；另有一处在完成回调链上）、放置控制器链上另有 3 处（`world_mode.layer` 每 tick 一次、
-     * 两处 toast 文案）——都已在批次 80-处置 / 81-处置里改走本方法。</p>
+     * <h3>三类失败各降一级，绝不抛</h3>
+     * <ol>
+     *   <li><b>语言表不可用</b>（未加载 / 纯 JVM）：{@code I18n.format} 直接解引用 null 抛 NPE。本方法
+     *       捕获后降级。这一条尤其重要：本方法跑在 FML 事件派发链上，而 1.7.10 的 {@code EventBus.post}
+     *       是「记录后重新抛出」，一次 NPE 会打断<b>该 tick 的后续监听者</b>（第 79 路 F79-3 实测）。</li>
+     *   <li><b>键未命中</b>：1.7.10 的 {@code Locale.translateKeyPrivate} 返回键本身，本方法据此判为
+     *       「没译出来」并降级成「键 + 参数」（无参时只给键）。</li>
+     *   <li><b>模板与实参不匹配</b>：{@code Locale.formatMessage} 会把
+     *       {@code MissingFormatArgumentException} 吞成 {@code "Format error: " + 模板} 并当作正常文本返回
+     *       ——第 81 路 F81-2 实测：玩家进预览后 HUD 显示的就是「Format error: 预览 %s x %s …」，没有日志、
+     *       没有用例变红。本方法识别这个前缀，<b>留 WARN 并降级</b>：坏文案可以忍，静默不可以。</li>
+     * </ol>
      *
-     * <p><b>与 {@code I18n.format} 的两处不等价</b>（如实声明，供调用方判断）：
-     * ① 语言表未加载时前者抛 NPE、本方法降级；
-     * ② 语言表已加载但<b>键未命中</b>时，1.7.10 的 {@code Locale.translateKeyPrivate} 返回键本身，
-     * 本方法据此判为「没译出来」并降级成「键 + 参数」——无参调用因此会多出一个 {@code []} 尾巴
-     * （第 81 路 F81-5 实测）。屏上多一个 {@code []} 优于整行变成 NPE。
-     * 无参调用点的尾巴已在 {@link #describe} 内消除（参数为空时不追加 {@code []}）。</p>
+     * <p><b>为什么降级不抛比「显示原文」更重要</b>：这三类失败都发生在玩家已经做完操作的时刻，异常会让
+     * 操作本身看起来失败（而它其实成功了）。</p>
      *
      * @return 永不为 null 的非空文本
      */
-    static String describe(String translationKey, Object... arguments) {
+    public static String describe(String translationKey, Object... arguments) {
         try {
             String text = I18n.format(translationKey, arguments);
             if (text != null && !text.isEmpty() && !translationKey.equals(text)) {
+                if (text.startsWith(FORMAT_ERROR_PREFIX)) {
+                    // 模板与实参不匹配：Locale 把它吞成了坏文案。留痕后照样降级——
+                    // 玩家看到的仍是可读的「键 + 参数」，而日志里留下了是哪一条键。
+                    QzArchitect.LOG.warn("[feedback] 语言模板与实参不匹配：{} :: {}", translationKey, text);
+                    return degrade(translationKey, arguments);
+                }
                 return text;
             }
         } catch (RuntimeException | LinkageError localizationUnavailable) {
             // 落到下面的降级文案：留痕优先于可读性，且绝不因为本地化失败而丢掉这条现场。
         }
+        return degrade(translationKey, arguments);
+    }
+
+    /** 1.7.10 {@code Locale.formatMessage} 吞掉格式化异常时给的正文前缀。 */
+    private static final String FORMAT_ERROR_PREFIX = "Format error: ";
+
+    /** 降级文案：保留语言键（可过滤）与参数（可定位现场）。 */
+    private static String degrade(String translationKey, Object... arguments) {
         if (arguments == null || arguments.length == 0) {
             // 无参调用不该多出一个 "[]" 尾巴：那既不是参数、也不是可读的现场
             return translationKey;

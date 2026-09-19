@@ -4,9 +4,9 @@ import club.heiqi.config.schema.FieldSpec;
 import club.heiqi.config.ui.DraftSignalAdapter;
 import club.heiqi.config.ui.field.FieldRenderer;
 import club.heiqi.config.ui.field.FieldRendererRegistry;
+import club.heiqi.qz_architect.client.ClientFeedback;
 import club.heiqi.uilib.ui.scene.node.SceneNode;
 import club.heiqi.uilib.ui.scene.runtime.SceneRuntime;
-import net.minecraft.client.resources.I18n;
 
 /**
  * 客户端偏好配置页的文本本地化（label + tooltip，中英对称）。
@@ -109,7 +109,7 @@ public final class QzArchitectConfigLocalization {
      * @return 命中文本；语言键缺失（原版 {@code I18n} 返回 key 本身）、空串或 null 一律返回 null
      */
     private static String resolveOrNull(String key) {
-        String text = I18n.format(key);
+        String text = ClientFeedback.describe(key);
         if (text == null || text.isEmpty() || key.equals(text)) {
             return null;
         }

@@ -12,6 +12,7 @@ import java.util.Objects;
 
 import club.heiqi.qz_architect.blueprint.model.BlueprintHeader;
 import club.heiqi.qz_architect.client.ClientBlueprintPlacementController;
+import club.heiqi.qz_architect.client.ClientFeedback;
 import club.heiqi.qz_architect.client.placement.BlueprintEntryFilter;
 import club.heiqi.qz_architect.client.placement.BlueprintFileLoader;
 import club.heiqi.uilib.ui.reactive.Computed;
@@ -44,7 +45,6 @@ import club.heiqi.uilib.ui.scene.theme.SceneTheme;
 import club.heiqi.uilib.ui.scene.theme.SceneThemes;
 import club.heiqi.uilib.ui.screen.McScreenBridge;
 import net.minecraft.client.Minecraft;
-import net.minecraft.client.resources.I18n;
 
 /**
  * 本地蓝图档案浏览器。
@@ -154,7 +154,7 @@ public final class BlueprintBrowserScreen extends McScreenBridge {
         List<String> skipped = listing.getSkippedGroups();
         StringBuilder notice = new StringBuilder();
         if (!unreadable.isEmpty()) {
-            notice.append(I18n.format(
+            notice.append(ClientFeedback.describe(
                 "qz_architect.placement.browser.groups_unreadable",
                 Integer.valueOf(unreadable.size()),
                 groupNames(unreadable)));
@@ -163,7 +163,7 @@ public final class BlueprintBrowserScreen extends McScreenBridge {
             if (notice.length() > 0) {
                 notice.append('\n');
             }
-            notice.append(I18n.format(
+            notice.append(ClientFeedback.describe(
                 "qz_architect.placement.browser.groups_skipped",
                 Integer.valueOf(skipped.size()),
                 groupNames(skipped)));
@@ -454,7 +454,7 @@ public final class BlueprintBrowserScreen extends McScreenBridge {
 
             panel.appendChild(BlueprintUi.text(
                 runtime,
-                I18n.format("qz_architect.placement.browser.title"),
+                ClientFeedback.describe("qz_architect.placement.browser.title"),
                 SceneThemes.foreground(runtime),
                 24,
                 32));
@@ -557,19 +557,19 @@ public final class BlueprintBrowserScreen extends McScreenBridge {
          */
         private static String subtitleText(int total, int visible, int selected, int hidden) {
             String base = visible == total
-                ? I18n.format("qz_architect.placement.browser.subtitle", Integer.valueOf(total))
-                : I18n.format(
+                ? ClientFeedback.describe("qz_architect.placement.browser.subtitle", Integer.valueOf(total))
+                : ClientFeedback.describe(
                     "qz_architect.placement.browser.subtitle_filtered",
                     Integer.valueOf(visible),
                     Integer.valueOf(total));
             if (selected <= 0) {
                 return base;
             }
-            String counted = base + I18n.format(
+            String counted = base + ClientFeedback.describe(
                 "qz_architect.placement.browser.selection_count", Integer.valueOf(selected));
             // 勾选后又被搜索/过滤隐藏的项**仍会被删除**，必须在计数处就说清楚，不能只报总数。
             return hidden > 0
-                ? counted + I18n.format(
+                ? counted + ClientFeedback.describe(
                     "qz_architect.placement.browser.selection_hidden", Integer.valueOf(hidden))
                 : counted;
         }
@@ -589,7 +589,7 @@ public final class BlueprintBrowserScreen extends McScreenBridge {
                 searchQuery,
                 BlueprintUi.ALWAYS_ENABLED,
                 Signal.create(Boolean.FALSE),
-                I18n.format("qz_architect.placement.browser.search_placeholder"),
+                ClientFeedback.describe("qz_architect.placement.browser.search_placeholder"),
                 SEARCH_MAX_LENGTH,
                 SceneInputType.TEXT,
                 next -> {
@@ -609,15 +609,15 @@ public final class BlueprintBrowserScreen extends McScreenBridge {
             row.setCrossAxisAlign(CrossAxisAlign.CENTER);
             row.appendChild(BlueprintUi.text(
                 runtime,
-                I18n.format("qz_architect.placement.browser.sort"),
+                ClientFeedback.describe("qz_architect.placement.browser.sort"),
                 SceneThemes.foreground(runtime),
                 VALUE_FONT_SIZE,
                 18));
             List<String> options = Arrays.asList(
-                I18n.format("qz_architect.placement.browser.sort.name"),
-                I18n.format("qz_architect.placement.browser.sort.size"),
-                I18n.format("qz_architect.placement.browser.sort.bytes"),
-                I18n.format("qz_architect.placement.browser.sort.time"));
+                ClientFeedback.describe("qz_architect.placement.browser.sort.name"),
+                ClientFeedback.describe("qz_architect.placement.browser.sort.size"),
+                ClientFeedback.describe("qz_architect.placement.browser.sort.bytes"),
+                ClientFeedback.describe("qz_architect.placement.browser.sort.time"));
             BlueprintUi.mount(runtime, row, SceneSegmented.create(runtime, new SceneSegmented.Props(
                 sortMode,
                 options,
@@ -641,7 +641,7 @@ public final class BlueprintBrowserScreen extends McScreenBridge {
             ReadableSignal<Boolean> enabled,
             Runnable action,
             SceneButtonVariant variant) {
-            String label = I18n.format(translationKey);
+            String label = ClientFeedback.describe(translationKey);
             MountHandle handle = BlueprintUi.mount(
                 runtime,
                 parent,
@@ -691,7 +691,7 @@ public final class BlueprintBrowserScreen extends McScreenBridge {
             }
             cell.setHitTestable(false);
             SceneNode label = BlueprintUi.text(
-                runtime, I18n.format(translationKey), SceneThemes.foreground(runtime), 12, 16);
+                runtime, ClientFeedback.describe(translationKey), SceneThemes.foreground(runtime), 12, 16);
             cell.appendChild(label);
             BlueprintUi.bindEllipsis(runtime, cell, label);
             return cell;
@@ -886,7 +886,7 @@ public final class BlueprintBrowserScreen extends McScreenBridge {
         private void mountActionButton(SceneNode parent, String translationKey, int growWeight,
                                        Runnable action, SceneButtonVariant variant) {
             MountHandle handle = BlueprintUi.mount(runtime, parent, SceneButton.create(runtime,
-                SceneButton.Props.builder(Signal.create(I18n.format(translationKey)))
+                SceneButton.Props.builder(Signal.create(ClientFeedback.describe(translationKey)))
                     .onClick(action)
                     .variant(variant)
                     .fontSizePx(VALUE_FONT_SIZE)
@@ -937,17 +937,17 @@ public final class BlueprintBrowserScreen extends McScreenBridge {
         private int measuredActionColumnWidth() {
             int padding = SceneChromeTokens.PAD_MD * 2;
             return runtime.measureTextWidth(
-                    I18n.format("qz_architect.placement.browser.rename"), VALUE_FONT_SIZE) + padding
+                    ClientFeedback.describe("qz_architect.placement.browser.rename"), VALUE_FONT_SIZE) + padding
                 + ACTION_BUTTON_GAP
                 + runtime.measureTextWidth(
-                    I18n.format("qz_architect.placement.browser.delete"), VALUE_FONT_SIZE) + padding;
+                    ClientFeedback.describe("qz_architect.placement.browser.delete"), VALUE_FONT_SIZE) + padding;
         }
 
         /** 尺寸列：头部不可读时给「未知」，而不是把 0 当成真实尺寸显示。 */
         private static String sizeText(BlueprintFileLoader.Entry entry) {
             BlueprintHeader header = entry.getHeader();
             if (header == null) {
-                return I18n.format("qz_architect.placement.browser.size_unknown");
+                return ClientFeedback.describe("qz_architect.placement.browser.size_unknown");
             }
             return header.getSizeX() + " x " + header.getSizeY() + " x " + header.getSizeZ();
         }
@@ -962,15 +962,15 @@ public final class BlueprintBrowserScreen extends McScreenBridge {
             if (displayName != null && !displayName.isEmpty()) {
                 builder.append(displayName).append('\n');
             }
-            builder.append(I18n.format("qz_architect.placement.browser.tooltip.file"))
+            builder.append(ClientFeedback.describe("qz_architect.placement.browser.tooltip.file"))
                 .append(' ').append(entry.getLocationLabel()).append('\n');
-            builder.append(I18n.format("qz_architect.placement.browser.column.size"))
+            builder.append(ClientFeedback.describe("qz_architect.placement.browser.column.size"))
                 .append(' ').append(sizeText(entry)).append('\n');
-            builder.append(I18n.format("qz_architect.placement.browser.column.bytes"))
+            builder.append(ClientFeedback.describe("qz_architect.placement.browser.column.bytes"))
                 .append(' ').append(BlueprintUi.formatBytes(entry.getByteLength())).append('\n');
-            builder.append(I18n.format("qz_architect.placement.browser.column.time"))
+            builder.append(ClientFeedback.describe("qz_architect.placement.browser.column.time"))
                 .append(' ').append(timestampText(entry)).append('\n');
-            builder.append(I18n.format("qz_architect.placement.browser.tooltip.path"))
+            builder.append(ClientFeedback.describe("qz_architect.placement.browser.tooltip.path"))
                 .append(' ').append(entry.getPath().toString());
             return builder.toString();
         }
@@ -993,7 +993,7 @@ public final class BlueprintBrowserScreen extends McScreenBridge {
             BlueprintUi.bindSurface(runtime, card, SceneTheme.Role.GROUP);
             card.appendChild(BlueprintUi.text(
                 runtime,
-                I18n.format("qz_architect.placement.browser.stale"),
+                ClientFeedback.describe("qz_architect.placement.browser.stale"),
                 SceneThemes.warningText(runtime),
                 12,
                 20));
@@ -1022,7 +1022,7 @@ public final class BlueprintBrowserScreen extends McScreenBridge {
             BlueprintUi.bindSurface(runtime, card, SceneTheme.Role.GROUP);
             card.appendChild(BlueprintUi.text(
                 runtime,
-                I18n.format(noMatch
+                ClientFeedback.describe(noMatch
                     ? "qz_architect.placement.browser.no_match"
                     : "qz_architect.placement.browser.empty"),
                 SceneThemes.warningText(runtime),
@@ -1030,7 +1030,7 @@ public final class BlueprintBrowserScreen extends McScreenBridge {
                 22));
             card.appendChild(BlueprintUi.text(
                 runtime,
-                I18n.format(noMatch
+                ClientFeedback.describe(noMatch
                     ? "qz_architect.placement.browser.no_match_hint"
                     : "qz_architect.placement.browser.empty_hint"),
                 SceneThemes.mutedForeground(runtime),
@@ -1079,7 +1079,7 @@ public final class BlueprintBrowserScreen extends McScreenBridge {
         }
 
         private static String pageText(int index, int total) {
-            return I18n.format(
+            return ClientFeedback.describe(
                 "qz_architect.placement.browser.page",
                 Integer.valueOf(index + 1),
                 Integer.valueOf(Math.max(1, total)));
@@ -1165,14 +1165,14 @@ public final class BlueprintBrowserScreen extends McScreenBridge {
             final Signal<Boolean> visible = Signal.create(Boolean.TRUE);
             deleteDialog = SceneDialog.create(runtime, new SceneDialog.Props(
                 visible,
-                I18n.format("qz_architect.placement.browser.delete.confirm_title"),
+                ClientFeedback.describe("qz_architect.placement.browser.delete.confirm_title"),
                 // 确认正文必须带位置：分组之后「a.qzbp」可能同时在根目录与某个分组里，破坏性确认
                 // 不能有歧义（与行 tooltip、重命名 / 删除 toast 同一口径）。
-                I18n.format("qz_architect.placement.browser.delete.confirm_message", entry.getLocationLabel()),
+                ClientFeedback.describe("qz_architect.placement.browser.delete.confirm_message", entry.getLocationLabel()),
                 Arrays.asList(
-                    SceneDialog.Button.of(I18n.format("qz_architect.placement.cancel"), null),
+                    SceneDialog.Button.of(ClientFeedback.describe("qz_architect.placement.cancel"), null),
                     new SceneDialog.Button(
-                        I18n.format("qz_architect.placement.browser.delete"),
+                        ClientFeedback.describe("qz_architect.placement.browser.delete"),
                         SceneDialog.ButtonKind.DANGER,
                         true,
                         () -> deleteConfirmed.set(entry))),
@@ -1191,30 +1191,30 @@ public final class BlueprintBrowserScreen extends McScreenBridge {
                 // 选中项已经不在列表里（外部改动、或上次删除只删掉了一部分）：清掉并如实说一句，
                 // 不能表现成「点了删除没反应」。
                 clearSelection();
-                toast(true, I18n.format("qz_architect.placement.delete.selection_stale"));
+                toast(true, ClientFeedback.describe("qz_architect.placement.delete.selection_stale"));
                 return;
             }
             if (deleteDialog != null) {
                 deleteDialog.dispose();
             }
             final int hidden = hiddenSelectionCount();
-            String message = I18n.format(
+            String message = ClientFeedback.describe(
                 "qz_architect.placement.browser.delete.selected_message",
                 Integer.valueOf(selected.size()));
             if (hidden > 0) {
-                message = message + "\n" + I18n.format(
+                message = message + "\n" + ClientFeedback.describe(
                     "qz_architect.placement.browser.delete.selected_hidden_message",
                     Integer.valueOf(hidden));
             }
             final Signal<Boolean> visible = Signal.create(Boolean.TRUE);
             deleteDialog = SceneDialog.create(runtime, new SceneDialog.Props(
                 visible,
-                I18n.format("qz_architect.placement.browser.delete.selected_title"),
+                ClientFeedback.describe("qz_architect.placement.browser.delete.selected_title"),
                 message,
                 Arrays.asList(
-                    SceneDialog.Button.of(I18n.format("qz_architect.placement.cancel"), null),
+                    SceneDialog.Button.of(ClientFeedback.describe("qz_architect.placement.cancel"), null),
                     new SceneDialog.Button(
-                        I18n.format("qz_architect.placement.browser.delete"),
+                        ClientFeedback.describe("qz_architect.placement.browser.delete"),
                         SceneDialog.ButtonKind.DANGER,
                         true,
                         () -> deleteSelectedConfirmed.set(Boolean.TRUE))),

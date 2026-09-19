@@ -5,6 +5,7 @@ import java.util.Objects;
 import org.lwjgl.input.Keyboard;
 
 import club.heiqi.qz_architect.blueprint.model.BlueprintNameRules;
+import club.heiqi.qz_architect.client.ClientFeedback;
 import club.heiqi.uilib.ui.reactive.ReadableSignal;
 import club.heiqi.uilib.ui.reactive.Signal;
 import club.heiqi.uilib.ui.scene.control.SceneButton;
@@ -23,7 +24,6 @@ import club.heiqi.uilib.ui.scene.theme.SceneThemes;
 import club.heiqi.uilib.ui.screen.McScreenBridge;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.GuiScreen;
-import net.minecraft.client.resources.I18n;
 
 /**
  * 模态蓝图命名弹窗（Scene UI）：预填默认/当前显示名，确认（校验通过）或跳过后关闭。
@@ -123,10 +123,10 @@ public final class BlueprintNameScreen extends McScreenBridge {
             BlueprintUi.bindSurface(runtime, panel, SceneTheme.Role.PANEL);
 
             panel.appendChild(BlueprintUi.text(
-                runtime, I18n.format("qz_architect.name.title"), SceneThemes.foreground(runtime), 23, 32));
+                runtime, ClientFeedback.describe("qz_architect.name.title"), SceneThemes.foreground(runtime), 23, 32));
             panel.appendChild(BlueprintUi.text(
                 runtime,
-                I18n.format("qz_architect.name.hint", Integer.valueOf(BlueprintNameRules.MAX_UTF8_BYTES)),
+                ClientFeedback.describe("qz_architect.name.hint", Integer.valueOf(BlueprintNameRules.MAX_UTF8_BYTES)),
                 SceneThemes.mutedForeground(runtime),
                 12,
                 34));
@@ -135,7 +135,7 @@ public final class BlueprintNameScreen extends McScreenBridge {
                 textSignal,
                 Signal.create(Boolean.TRUE),
                 Signal.create(Boolean.FALSE),
-                I18n.format("qz_architect.name.placeholder"),
+                ClientFeedback.describe("qz_architect.name.placeholder"),
                 BlueprintNameRules.MAX_UTF8_BYTES,
                 SceneInputType.TEXT,
                 next -> {
@@ -169,7 +169,7 @@ public final class BlueprintNameScreen extends McScreenBridge {
             skip.getRoot().setPreferredWidth(150);
             skip.getRoot().setPreferredHeight(36);
             MountHandle confirm = runtime.mount(footer, SceneButton.create(runtime, new SceneButton.Props(
-                Signal.create(I18n.format("qz_architect.name.confirm")),
+                Signal.create(ClientFeedback.describe("qz_architect.name.confirm")),
                 Signal.create(Boolean.TRUE),
                 () -> confirmRequested.set(Boolean.TRUE),
                 SceneButtonVariant.PRIMARY)));
@@ -193,7 +193,7 @@ public final class BlueprintNameScreen extends McScreenBridge {
             final ReadableSignal<Integer> normal = SceneThemes.mutedForeground(runtime);
             final ReadableSignal<Integer> overflow = SceneThemes.errorText(runtime);
             runtime.bindComputed(
-                () -> I18n.format(
+                () -> ClientFeedback.describe(
                     "qz_architect.name.byte_counter",
                     Integer.valueOf(BlueprintNameRules.utf8Bytes(textSignal.get())),
                     Integer.valueOf(BlueprintNameRules.MAX_UTF8_BYTES)),
@@ -220,7 +220,7 @@ public final class BlueprintNameScreen extends McScreenBridge {
             runtime.bind(SceneThemes.errorText(runtime), error::setTextColor);
             runtime.bindComputed(
                 () -> BlueprintNameRules.utf8Bytes(textSignal.get()) > BlueprintNameRules.MAX_UTF8_BYTES
-                    ? I18n.format(
+                    ? ClientFeedback.describe(
                         "qz_architect.name.invalid", Integer.valueOf(BlueprintNameRules.MAX_UTF8_BYTES))
                     : errorSignal.get(),
                 error::setText);
@@ -238,7 +238,7 @@ public final class BlueprintNameScreen extends McScreenBridge {
                 try {
                     normalized = BlueprintNameRules.validate(textSignal.get());
                 } catch (IllegalArgumentException invalid) {
-                    errorSignal.set(I18n.format(
+                    errorSignal.set(ClientFeedback.describe(
                         "qz_architect.name.invalid", Integer.valueOf(BlueprintNameRules.MAX_UTF8_BYTES)));
                     runtime.flush();
                     return null;

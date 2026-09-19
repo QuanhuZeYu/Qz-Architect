@@ -168,21 +168,57 @@ public class CaptureStatusHudWiringTest {
                 assertNotNull(locale + " 缺少语言键 " + site.getKey(), template);
                 assertEquals(
                     locale + " 的 " + site.getKey() + " 占位符个数与调用点实参不符（模板：" + template + "）",
-                    site.getValue().intValue(), placeholders(template));
+                    site.getValue().intValue(), requiredArguments(template));
             }
         }
     }
 
-    /** 数占位符：{@code %s} / {@code %d} 与带序号写法 {@code %1$s} 都算一个。 */
-    private static int placeholders(String template) {
-        java.util.regex.Matcher matcher = java.util.regex.Pattern
-            .compile("%(\\d+\\$)?[-#+ 0,(]*\\d*(\\.\\d+)?[sdf]")
-            .matcher(template);
-        int count = 0;
-        while (matcher.find()) {
-            count++;
+    /**
+     * 模板所需的实参个数——<b>用 {@code String.format} 自己判定</b>，不用正则数占位符。
+     *
+     * <p>第 82 路 F82-6 实测：正则与 Java 的真实语义有两类偏差——{@code %%s} 被误报成一个占位符
+     * （实际不消耗参数）、{@code %x}/{@code %b}/{@code %tY} 被漏报（实际消耗参数）。漏报会产出<b>假绿</b>：
+     * 模板多一个 {@code %x} 而实参没跟上，正则数出来仍然是「个数相符」。</p>
+     *
+     * <p>这里的做法是「找最小的、能让 format 成功的实参个数」：多余参数会被 format 忽略，所以第一个
+     * 不抛 {@code MissingFormatArgumentException} 的个数就是它真正需要的个数。解析交给 Java 自己的
+     * 格式化器，语义不可能与运行时不一致。</p>
+     *
+     * @return 所需实参个数；模板本身非法（如 {@code %q}）时返回 -1
+     */
+    private static int requiredArguments(String template) {
+        for (int count = 0; count <= 32; count++) {
+            Object[] dummy = new Object[count];
+            java.util.Arrays.fill(dummy, Integer.valueOf(1));
+            try {
+                String.format(template, dummy);
+                return count;
+            } catch (java.util.MissingFormatArgumentException needsMore) {
+                // 还差参数，继续加
+            } catch (java.util.IllegalFormatException malformed) {
+                return -1;
+            }
         }
-        return count;
+        return -1;
+    }
+
+    /**
+     * <b>全量语言键自检</b>：每个键的模板都必须是合法的 Java 格式串。
+     *
+     * <p>这是上一条的补充——上一条只覆盖 6 个硬编码的 HUD 键，而仓内有 258 个键。这里对每个键问一次
+     * 「用 {@code requiredArguments} 算出的个数去 format，会不会出 {@code Format error}」，把整份语言
+     * 文件里「模板自身写坏」（占位符拼错、格式串非法）的键一次扫出来。</p>
+     */
+    @Test
+    public void everyLanguageTemplateIsAWellFormedFormatString() {
+        for (String locale : new String[] { "zh_CN", "en_US" }) {
+            Map<String, String> entries = loadLocale(locale);
+            assertTrue("语言文件为空：" + locale, entries.size() > 200);
+            for (Map.Entry<String, String> entry : entries.entrySet()) {
+                assertTrue(locale + " 的 " + entry.getKey() + " 不是合法格式串（模板：" + entry.getValue() + "）",
+                    requiredArguments(entry.getValue()) >= 0);
+            }
+        }
     }
 
     private static Map<String, String> loadLocale(String locale) {

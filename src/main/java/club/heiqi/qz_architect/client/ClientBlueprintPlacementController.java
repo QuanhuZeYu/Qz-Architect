@@ -56,7 +56,6 @@ import cpw.mods.fml.common.gameevent.TickEvent;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.GuiScreen;
 import net.minecraft.client.multiplayer.WorldClient;
-import net.minecraft.client.resources.I18n;
 import net.minecraft.util.ChatComponentTranslation;
 import net.minecraftforge.client.event.MouseEvent;
 import net.minecraftforge.common.MinecraftForge;
@@ -204,7 +203,7 @@ public final class ClientBlueprintPlacementController {
             return;
         }
         String currentName = entry.getDisplayName() != null ? entry.getDisplayName() : "";
-        final String skipLabel = I18n.format("qz_architect.placement.cancel");
+        final String skipLabel = ClientFeedback.describe("qz_architect.placement.cancel");
         UiScreenManager.getInstance().enqueue(new Runnable() {
 
             @Override

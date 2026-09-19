@@ -128,6 +128,12 @@ public final class ChunkSupply {
     /**
      * 选区读数：玩家可见的供给进度，四类之和恒等于 {@link #total()}。
      *
+     * <p><b>这条恒等式有一个例外，如实登记</b>：三个正项（ready / loading / failed）之和超过
+     * {@code total} 时，{@code waiting} 被 {@code max(0, …)} 压到 0，和式随之破掉（第 82 路 F82-4
+     * 实测：{@code total=1, ready=2} ⇒ 和 = 2）。那是记账已经错到无法自洽的形态——此时既不满足恒等式、
+     * 也不满足「任何一项非负」之外的任何口径，函数能做的只有夹到非负并留 WARN。
+     * 当前不可达（第 80 路穷举 530 万条 + 随机 20 万步均 0 命中），登记是为了不让读者以为它无条件成立。</p>
+     *
      * <p>全部按 long 计：世界边界可达 ±30M 格 ⇒ 选区最多 ~375 万 × ~375 万列，int 装不下（第 77 路 F7）。</p>
      */
     public static final class Snapshot {
@@ -522,7 +528,7 @@ public final class ChunkSupply {
      *
      * <p>记账出错时记一条 WARN，并把负数夹到 0——不能静默给玩家一个错数
      * （第 77 路 F1 的前身就是被 {@code undecided < 0 ? 0} 吞掉的）。判据见
-     * {@link #bookkeepingIsConsistent}。</p>
+     * {@link #bookkeepingIsConsistent}，例外见 {@link Snapshot} 类注释。</p>
      */
     public Snapshot snapshot() {
         long undecided = total - readyCount - loadingCount - failedCount;
@@ -533,6 +539,8 @@ public final class ChunkSupply {
             // 夹取必须**保住「四类之和 == total」**这条 Snapshot 自己承诺的口径（第 81 路 F81-3 实测：
             // 逐项夹取而不重算 undecided 会让和式破——注入 ready=-1 时旧式得 64、逐项夹得 65）。
             // 做法：先把三个正项夹到非负，再用它们**重算** undecided（它是派生量，本就该这么来）。
+            // 唯一的例外是三个正项之和已超过 total（记账错到无法自洽，见 Snapshot 类注释里登记的例外）：
+            // 那时 max(0, …) 会把 waiting 压成 0、和式随之破——这是函数能做的全部，WARN 已经留痕。
             long ready = Math.max(0L, readyCount);
             long loading = Math.max(0L, loadingCount);
             long failed = Math.max(0L, failedCount);
