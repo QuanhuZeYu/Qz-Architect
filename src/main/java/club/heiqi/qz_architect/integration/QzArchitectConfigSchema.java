@@ -31,7 +31,7 @@ import club.heiqi.qz_architect.blueprint.io.BlueprintDecodePolicy;
  * {@code Long}，小数、非数、超出 64 位域一律判读失败（见 {@link #create()} 的失败去向）。</p>
  *
  * <p>默认值与 {@link ServerPlacementConfig} 的内置默认同源：maxQzbpBytes / maxNbtDepth 取该类的
- * {@code DEFAULT_*} 常量，九项 decode policy 取 {@link BlueprintDecodePolicy} 的 {@code STRICT_*}
+ * {@code DEFAULT_*} 常量，十项 decode policy 取 {@link BlueprintDecodePolicy} 的 {@code STRICT_*}
  * 常量——两处都是编译期常量，引用不会触发对应类的初始化。</p>
  */
 public final class QzArchitectConfigSchema {

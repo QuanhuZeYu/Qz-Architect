@@ -518,7 +518,7 @@ public final class MinecraftTileEntityDataAdapter {
      *
      * <p><b>失败范围</b>：这里抛异常 = <b>该格放置失败</b>（整次作业失败并回滚已写入部分），
      * 不是"跳过该槽"。状态码分两支：抛 {@link MalformedBlueprintException}（缺实体 id）时按 cause
-     * 链认成 {@code MALFORMED_BLUEPRINT(6)}；贡献者返回 null 抛的是普通 {@code IOException}，
+     * 链认成 {@code MALFORMED_BLUEPRINT(8)}；贡献者返回 null 抛的是普通 {@code IOException}，
      * 会落到 {@code PLACEMENT_FAILED}。</p>
      *
      * @param nbt 已过限额与结构校验的实体 NBT

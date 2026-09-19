@@ -34,7 +34,7 @@ public final class PlacementBlueprints {
         return blueprint;
     }
 
-    /** 严格默认限额（九项保守硬上限），替代 permissive；服务器可用配置覆盖放宽。 */
+    /** 严格默认限额（十项保守硬上限），替代 permissive；服务器可用配置覆盖放宽。 */
     public static BlueprintDecodePolicy decodePolicy() {
         return BlueprintDecodePolicy.strictDefaults();
     }

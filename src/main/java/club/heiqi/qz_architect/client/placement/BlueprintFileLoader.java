@@ -265,8 +265,11 @@ public final class BlueprintFileLoader {
         } catch (IllegalArgumentException | NoSuchFileException failure) {
             throw new IOException("Blueprint file is not a regular file inside the blueprint directory", failure);
         }
+        // 列举的上界 = 文件自身字节数（见 ClientDecodePolicies#listingRead）：既读得出超尺寸巨构的
+        // 头部，又不会为一份伪造了超长字符串声明的文件在列举阶段做大额堆分配。
+        long fileBytes = Files.size(normalized);
         try (InputStream input = new BufferedInputStream(Files.newInputStream(normalized))) {
-            return QzbpCodec.readHeader(input, ClientDecodePolicies.listingRead());
+            return QzbpCodec.readHeader(input, ClientDecodePolicies.listingRead(fileBytes));
         }
     }
 

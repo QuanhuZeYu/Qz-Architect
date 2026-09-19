@@ -3,7 +3,7 @@ package club.heiqi.qz_architect.blueprint.io;
 /** Immutable inclusive resource limits required by every QZBP read operation. */
 public final class BlueprintDecodePolicy {
 
-    /** 服务器安全设计拍板与保守校准值：九项限额的严格默认值（可经服务器配置放宽）。 */
+    /** 服务器安全设计拍板与保守校准值：十项限额的严格默认值（可经服务器配置放宽）。 */
     public static final long STRICT_MAX_DIMENSION = 512;
     public static final long STRICT_MAX_CELL_COUNT = 4096;
     public static final long STRICT_MAX_STRING_BYTES = 65536;
