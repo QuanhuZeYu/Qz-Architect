@@ -293,6 +293,12 @@ public final class ClientBlueprintCaptureController {
         setStatus("");
         long cellCount = CaptureSelectionLimits.cellCount(
             region.sizeX(), region.sizeY(), region.sizeZ());
+        // 结构化现场：中文文案是给人看的，这一行是给日志与复现看的（2026-09-19 实机反馈的教训——
+        // 创建被拒时只有聊天栏有文案、日志零命中，诊断只能靠口述）。
+        QzArchitect.LOG.warn(
+            "Capture selection rejected: verdict={} region={}x{}x{} cells={} maxDimension={} maxCellCount={} maxBytes={}",
+            verdict, region.sizeX(), region.sizeY(), region.sizeZ(), cellCount,
+            policy.getMaxDimension(), policy.getMaxCellCount(), maxBytes);
         switch (verdict) {
             case TOO_LARGE_DIMENSION:
                 notifyPlayer(
@@ -618,13 +624,7 @@ public final class ClientBlueprintCaptureController {
     }
 
     private void notifyPlayer(String translationKey, Object... arguments) {
-        try {
-            if (minecraft.thePlayer != null) {
-                minecraft.thePlayer.addChatComponentMessage(new ChatComponentTranslation(translationKey, arguments));
-            }
-        } catch (RuntimeException | LinkageError failure) {
-            QzArchitect.LOG.warn("Could not show blueprint capture feedback: " + translationKey, failure);
-        }
+        ClientFeedback.info(minecraft.thePlayer, translationKey, arguments);
     }
 
     private void clearSelection() {

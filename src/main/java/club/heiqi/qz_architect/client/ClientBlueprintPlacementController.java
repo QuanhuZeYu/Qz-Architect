@@ -1478,29 +1478,26 @@ public final class ClientBlueprintPlacementController {
     private void notifyFeedback(boolean error, String translationKey, Object... arguments) {
         GuiScreen current = minecraft.currentScreen;
         if (!QzArchitectClientConfig.showToasts()) {
-            notifyPlayer(translationKey, arguments);
+            ClientFeedback.chat(minecraft.thePlayer, error, translationKey, arguments);
             return;
         }
         String message = I18n.format(translationKey, arguments);
         if (current instanceof BlueprintPlacementScreen) {
+            // toast 路径不经过聊天栏；留痕不能因此丢——玩家看到过的每条反馈都要能在日志里找到。
+            ClientFeedback.logOnly(error, translationKey, arguments);
             ((BlueprintPlacementScreen) current).toast(error, message);
             return;
         }
         if (current instanceof BlueprintBrowserScreen) {
+            ClientFeedback.logOnly(error, translationKey, arguments);
             ((BlueprintBrowserScreen) current).toast(error, message);
             return;
         }
-        notifyPlayer(translationKey, arguments);
+        ClientFeedback.chat(minecraft.thePlayer, error, translationKey, arguments);
     }
 
     private void notifyPlayer(String translationKey, Object... arguments) {
-        try {
-            if (minecraft.thePlayer != null) {
-                minecraft.thePlayer.addChatComponentMessage(new ChatComponentTranslation(translationKey, arguments));
-            }
-        } catch (RuntimeException | LinkageError failure) {
-            QzArchitect.LOG.warn("Could not show blueprint placement feedback: " + translationKey, failure);
-        }
+        ClientFeedback.info(minecraft.thePlayer, translationKey, arguments);
     }
 
 }
