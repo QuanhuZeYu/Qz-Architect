@@ -136,6 +136,23 @@ public final class ClientBlueprintCaptureController {
         }
     }
 
+    /**
+     * 建筑师工具瞄准方块时的入口（153 方案 A）：与捕获键**共用同一套状态机**——潜行 = 取消，否则推进。
+     *
+     * <p>键位从此只是快捷方式，工具才是入口。约束与键位路径一致：不在世界里、界面在屏时都不参与，
+     * 免得在界面里误触选区。归属（世界内放置模式优先）由 {@code ArchitectToolIntent} 判定后再进到这里。</p>
+     */
+    public void advanceFromTool(WorldClient world) {
+        if (world == null || minecraft.thePlayer == null || minecraft.currentScreen != null) {
+            return;
+        }
+        if (minecraft.thePlayer.isSneaking()) {
+            cancelSelection();
+        } else {
+            advanceCapture(world);
+        }
+    }
+
     /** 单键状态机：无选区 → 设第一角；已有第一角 → 进入预览；预览中 → 确认保存。 */
     private void advanceCapture(WorldClient world) {
         if (previewSession.isActive()) {

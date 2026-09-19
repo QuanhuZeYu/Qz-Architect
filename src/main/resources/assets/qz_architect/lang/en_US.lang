@@ -1,6 +1,6 @@
 itemGroup.qz_architect=Qz Architect
 item.qz_architect.architect_tool.name=Architect Tool
-item.qz_architect.architect_tool.tooltip=Right-click to open the blueprint archive; aim at a block and press the capture key to select a region.
+item.qz_architect.architect_tool.tooltip=Right-click a block to set/advance the blueprint region (sneak to cancel); right-click the air to open the archive and placement panel.
 key.categories.qz_architect=Qz Architect
 key.qz_architect.capture.advance=Advance blueprint capture (sneak + same key cancels)
 qz_architect.hud.corner1=Corner 1 %s, %s, %s | press %s for corner 2

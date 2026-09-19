@@ -1,6 +1,6 @@
 itemGroup.qz_architect=Qz Architect
 item.qz_architect.architect_tool.name=建筑师工具
-item.qz_architect.architect_tool.tooltip=右键打开蓝图档案；对准方块按捕获键设置选区。
+item.qz_architect.architect_tool.tooltip=右键瞄准方块：设置/推进蓝图选区（潜行取消）；对空右键：打开蓝图档案与放置面板。
 key.categories.qz_architect=Qz Architect
 key.qz_architect.capture.advance=推进蓝图捕获（潜行 + 同键取消）
 qz_architect.hud.corner1=第一角 %s, %s, %s · 再按 %s 选第二角

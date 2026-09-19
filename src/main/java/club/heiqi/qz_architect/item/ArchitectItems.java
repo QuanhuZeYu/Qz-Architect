@@ -101,6 +101,22 @@ public final class ArchitectItems {
             return stack;
         }
 
+        /**
+         * 瞄准方块时右键：<b>消费掉这次交互</b>（返回 true，见 153 方案 A）。
+         *
+         * <p>不消费的话，原版会把同一次右键继续当普通右键送给方块（开门、按按钮、创造模式破坏等），
+         * 工具就变成「边选角点边误操作方块」。消费之后 {@code onItemRightClick} 不会被执行，因此
+         * 命中方块的路径只从这里进。</p>
+         */
+        @Override
+        public boolean onItemUse(ItemStack stack, EntityPlayer player, World world, int x, int y, int z,
+                                 int side, float hitX, float hitY, float hitZ) {
+            if (world.isRemote) {
+                QzArchitect.proxy.onArchitectToolUsedOnBlock();
+            }
+            return true;
+        }
+
         @SuppressWarnings({ "unchecked", "rawtypes" })
         @Override
         public void addInformation(ItemStack stack, EntityPlayer player, List lines, boolean advanced) {

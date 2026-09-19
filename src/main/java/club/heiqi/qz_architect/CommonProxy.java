@@ -146,4 +146,7 @@ public class CommonProxy {
      * 保证 dedicated server 的类加载路径不触碰客户端初始化。</p>
      */
     public void onArchitectToolUsed() {}
+
+    /** 建筑师工具右键命中方块；common 侧同样只保留入口，避免 dedicated server 触碰客户端类。 */
+    public void onArchitectToolUsedOnBlock() {}
 }

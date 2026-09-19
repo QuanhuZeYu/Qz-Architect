@@ -7,6 +7,7 @@ import club.heiqi.qz_architect.client.CaptureStatusHud;
 import club.heiqi.qz_architect.client.WorldModeHud;
 import club.heiqi.qz_architect.client.ClientBlueprintCaptureController;
 import club.heiqi.qz_architect.client.ClientBlueprintLimitSync;
+import club.heiqi.qz_architect.client.ArchitectToolIntent;
 import club.heiqi.qz_architect.client.ClientBlueprintPlacementController;
 import club.heiqi.qz_architect.client.capture.CaptureReception;
 import club.heiqi.qz_architect.client.config.QzArchitectClientConfig;
@@ -20,6 +21,7 @@ import net.minecraft.client.Minecraft;
 public final class ClientProxy extends CommonProxy {
 
     private ClientBlueprintPlacementController placementController;
+    private ClientBlueprintCaptureController captureController;
     private ClientBlueprintLimitSync limitSync;
     /** HUD 注册句柄常驻：断线、换世界都不重注册，也不 close。 */
     private HudRegistration captureStatusHud;
@@ -70,8 +72,7 @@ public final class ClientProxy extends CommonProxy {
         super.init(event);
         placementController = new ClientBlueprintPlacementController(Minecraft.getMinecraft());
         placementController.register();
-        ClientBlueprintCaptureController captureController =
-            new ClientBlueprintCaptureController(Minecraft.getMinecraft());
+        captureController = new ClientBlueprintCaptureController(Minecraft.getMinecraft());
         captureController.register();
         new BlueprintPreviewRenderer(captureController, placementController).register();
         captureStatusHud = CaptureStatusHud.register(captureController.getStatusLine());
@@ -82,7 +83,7 @@ public final class ClientProxy extends CommonProxy {
     }
 
     /**
-     * 建筑师工具右键。
+     * 建筑师工具右键（<b>对空</b>，未命中方块）。
      *
      * <p>裁定④：世界内模式的**唯一入口是这个物品**（指令与快捷键都不保留）。已有会话时右键
      * 切换"世界内模式 ↔ 面板"；没有会话时按既有流程打开档案——这样第一次右键是"选蓝图"，
@@ -92,6 +93,34 @@ public final class ClientProxy extends CommonProxy {
     public void onArchitectToolUsed() {
         if (placementController != null) {
             placementController.toggleWorldMode();
+        }
+    }
+
+    /**
+     * 建筑师工具右键<b>命中方块</b>（153 方案 A：角点选择并入工具）。
+     *
+     * <p>归属判定在 {@link ArchitectToolIntent}（纯函数、有用例）：世界内放置模式优先，其次捕获状态机，
+     * 潜行 = 取消选区。命中方块与对空分开是因为原版会把「右键方块」先送给方块交互——工具在
+     * {@code ArchitectTool#onItemUse} 里消费掉这次交互（返回 true），所以这里只处理本模组的意图。</p>
+     */
+    @Override
+    public void onArchitectToolUsedOnBlock() {
+        Minecraft mc = Minecraft.getMinecraft();
+        ArchitectToolIntent.Action action = ArchitectToolIntent.of(
+            placementController != null && placementController.isWorldModeActive(),
+            mc.thePlayer != null && mc.thePlayer.isSneaking());
+        switch (action) {
+            case TOGGLE_WORLD_MODE:
+                placementController.toggleWorldMode();
+                return;
+            case CANCEL_CAPTURE:
+            case ADVANCE_CAPTURE:
+                if (captureController != null) {
+                    captureController.advanceFromTool(mc.theWorld);
+                }
+                return;
+            default:
+                throw new IllegalStateException("Unhandled architect tool intent: " + action);
         }
     }
 
