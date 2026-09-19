@@ -202,6 +202,30 @@ public class BlueprintLibraryTest {
     }
 
     /**
+     * <b>meta 里 digest 不合法的条目不得进索引</b>（第 70 路 R70-I4）。
+     *
+     * <p>摘要是下载侧的校验根，旧实现只校验 header 的十六进制：{@code digest=zz} 的条目照样进索引——
+     * 列表里看得见、片也下得动，但下载侧一取摘要就抛，该条目永远下载不下来（只能人工清目录）。
+     * 「十六进制但长度不对」同样拼不回档案，一并按畸形条目跳过。</p>
+     */
+    @Test
+    public void anEntryWhoseDigestIsNotASha256IsSkipped() throws Exception {
+        Path root = Files.createTempDirectory("qz-library-digest");
+        Path staging = Files.createTempDirectory("qz-library-digest-staging");
+        storeEntry(BlueprintLibrary.open(root), staging, "healthy", "owner-a", Visibility.PUBLIC);
+        storeEntry(BlueprintLibrary.open(root), staging, "bad-digest", "owner-a", Visibility.PUBLIC);
+
+        Path metaFile = root.resolve("bad-digest").resolve("meta");
+        for (String badDigest : new String[] { "zz", "abc", "0011" }) {
+            rewriteDigest(metaFile, badDigest);
+            BlueprintLibrary reopened = BlueprintLibrary.open(root);
+            assertEquals("digest 非法的条目不得进索引：" + badDigest, 1, reopened.size());
+            assertNotNull("健康条目必须照常可读", reopened.find("healthy"));
+            assertNull(reopened.find("bad-digest"));
+        }
+    }
+
+    /**
      * <b>目录名不等于 meta 里的 id 的条目不得进索引</b>（第 69 路 R69-I1）。
      *
      * <p>入库是「先写 {@code .staging-*} 再整目录改名」：崩溃残留的 staging 目录里 meta 与片都齐全，
@@ -277,6 +301,15 @@ public class BlueprintLibraryTest {
             }
         }
         assertTrue("失败入库不得在库根留下 " + leftovers, leftovers.isEmpty());
+    }
+
+    /** 把 meta 的 digest 行替换成给定文本（模拟手改 / 写坏的元数据）。 */
+    private static void rewriteDigest(Path metaFile, String digest) throws Exception {
+        StringBuilder rebuilt = new StringBuilder();
+        for (String line : Files.readAllLines(metaFile, StandardCharsets.UTF_8)) {
+            rebuilt.append(line.startsWith("digest=") ? "digest=" + digest : line).append('\n');
+        }
+        Files.write(metaFile, rebuilt.toString().getBytes(StandardCharsets.UTF_8));
     }
 
     /**

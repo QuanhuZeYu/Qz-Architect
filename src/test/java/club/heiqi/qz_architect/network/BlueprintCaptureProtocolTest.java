@@ -1,5 +1,6 @@
 package club.heiqi.qz_architect.network;
 
+import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertThrows;
 
@@ -60,6 +61,38 @@ public class BlueprintCaptureProtocolTest {
     @Test
     public void statusRejectsUnknownWireValues() {
         assertThrows(IOException.class, () -> BlueprintCaptureProtocol.Status.fromWire("NOT_A_STATUS"));
+    }
+
+    /**
+     * <b>捕获元数据 v2 的往返与版本自洽</b>（第 70 路 R70-I2）：元数据是本区间唯一的 wire 变更（回执带
+     * 服务端生成的蓝图 id，下载改按 id 进行），此前连 encode → decode 的自洽对拍都没有——encode 不写 id
+     * 或 decode 把 id 读成常量时，真实链路上所有回执当场坏掉，而仓内用例全绿。
+     */
+    @Test
+    public void captureMetadataRoundTripsTheBlueprintIdAndVersion() throws Exception {
+        byte[] digest = new byte[32];
+        for (int index = 0; index < digest.length; index++) {
+            digest[index] = (byte) (index * 7 + 1);
+        }
+        byte[] header = new byte[] { 0x51, 0x5A, 0x42, 0x50, 1, 2, 3, 4 };
+        byte[] frame = BlueprintCaptureProtocol.encodeMetadata(
+            new BlueprintCaptureProtocol.CaptureMetadata(77L, "bp-往返-中文-123", 3, digest, header));
+
+        assertEquals("元数据帧版本必须与解码端一致", 2, frame[4]);
+        BlueprintCaptureProtocol.CaptureMetadata decoded = BlueprintCaptureProtocol.decodeMetadata(frame);
+        assertEquals(77L, decoded.getRequestId());
+        assertEquals("蓝图 id 必须原样往返（下载与续传的身份）", "bp-往返-中文-123", decoded.getBlueprintId());
+        assertEquals(3, decoded.getShardCount());
+        assertArrayEquals(digest, decoded.getDigest());
+        assertArrayEquals(header, decoded.getHeaderBytes());
+
+        byte[] trailing = Arrays.copyOf(frame, frame.length + 1);
+        assertThrows("尾随字节必须拒绝", IOException.class,
+            () -> BlueprintCaptureProtocol.decodeMetadata(trailing));
+        byte[] oldVersion = frame.clone();
+        oldVersion[4] = 1;
+        assertThrows("版本不符必须拒绝（v1 元数据没有蓝图 id）", IOException.class,
+            () -> BlueprintCaptureProtocol.decodeMetadata(oldVersion));
     }
 
     @Test

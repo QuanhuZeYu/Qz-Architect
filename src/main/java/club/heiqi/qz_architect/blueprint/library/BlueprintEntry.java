@@ -15,6 +15,9 @@ import java.util.Objects;
  */
 public final class BlueprintEntry {
 
+    /** 整份摘要的字节数：SHA-256 定长，下载侧的校验根。 */
+    private static final int DIGEST_BYTES = 32;
+
     private final BlueprintMetadata metadata;
     private final int shardCount;
     private final String digest;
@@ -56,7 +59,17 @@ public final class BlueprintEntry {
         if (shardCount <= 0) {
             throw new IllegalArgumentException("Shard count must be positive: " + shardCount);
         }
-        return new BlueprintEntry(metadata, shardCount, digest, contentBytes, unhex(headerHex));
+        // 摘要是下载侧的校验根，它与 header 一样是从磁盘文本重建的，因此必须先证明「是它自称的那种字节」：
+        // 只验 header 会让 digest=zz 的条目照进索引——列表里看得见、片也下得动，但下载侧一取摘要就抛，
+        // 该条目永远下载不下来（第 70 路 R70-I4）。长度也一并钉住：SHA-256 之外的摘要长度同样拼不回档案。
+        byte[] digestBytes = unhex(digest, "Digest");
+        if (digestBytes.length != DIGEST_BYTES) {
+            throw new IllegalArgumentException(
+                "Digest must be " + DIGEST_BYTES + " bytes but was " + digestBytes.length);
+        }
+        // 统一落成小写十六进制：磁盘文本可能被手改成大写，而 digest() 的契约是小写。
+        return new BlueprintEntry(metadata, shardCount, hex(digestBytes), contentBytes,
+            unhex(headerHex, "Header"));
     }
 
     public BlueprintMetadata metadata() {
@@ -79,7 +92,7 @@ public final class BlueprintEntry {
 
     /** @return 整份摘要的原始字节（回执与下载校验用；与 {@link #digest()} 同源） */
     public byte[] digestBytes() {
-        return unhex(digest);
+        return unhex(digest, "Digest");
     }
 
     public long contentBytes() {
@@ -106,16 +119,17 @@ public final class BlueprintEntry {
         return text.toString();
     }
 
-    private static byte[] unhex(String text) {
+    /** @param what 报错里点名的字段（hex 文本可能来自 digest 或 header，文案必须指得准） */
+    private static byte[] unhex(String text, String what) {
         if (text == null || text.isEmpty() || (text.length() & 1) != 0) {
-            throw new IllegalArgumentException("Header hex is malformed");
+            throw new IllegalArgumentException(what + " hex is malformed");
         }
         byte[] bytes = new byte[text.length() / 2];
         for (int index = 0; index < bytes.length; index++) {
             int high = Character.digit(text.charAt(index * 2), 16);
             int low = Character.digit(text.charAt(index * 2 + 1), 16);
             if (high < 0 || low < 0) {
-                throw new IllegalArgumentException("Header hex is malformed");
+                throw new IllegalArgumentException(what + " hex is malformed");
             }
             bytes[index] = (byte) ((high << 4) | low);
         }

@@ -44,6 +44,12 @@ import net.minecraft.world.WorldServer;
  *
  * <p><b>客户端侧的覆盖面</b>：目前只接「逐片下载」（捕获完成后立刻下载的那条路）。列表与可见性切换的
  * 客户端封装随它们的消费者（库界面批次）一起落地——没有消费者的客户端 API 只是死代码。</p>
+ *
+ * <p><b>已知边界（永久声明，不再作为发现重复登记）</b>：{@code handleFrame} / {@code replyFailure} /
+ * {@code failContext} 与 UILib {@code NetStreamRequestContext} 的活往返无法在纯 JVM 里驱动——该 context 是
+ * final class、回复要经进程级 {@link NetService} 单例落到 chunk 注册表，仓内既没有替身也不打算为测试加
+ * 生产接缝。可测的那一半已全部抽出来：整请求判定（含「玩家 → 请求方身份」）在 {@link #serve}，逐片结果在
+ * {@link #resolveShard}，两者都由 {@code BlueprintLibraryNetworkDispatchTest} 直接驱动。</p>
  */
 public final class BlueprintLibraryNetwork {
 
@@ -190,8 +196,12 @@ public final class BlueprintLibraryNetwork {
                     WorldServer world = (WorldServer) player.worldObj;
                     Path worldDirectory = world.getSaveHandler().getWorldDirectory().toPath();
                     BlueprintLibrary library = ServerBlueprintLibrary.libraryFor(worldDirectory);
-                    BlueprintAccess.Viewer viewer = ServerBlueprintLibrary.viewerOf(player);
-                    serve(context, request, library, viewer);
+                    LibraryReply reply = serve(request, player, library);
+                    if (reply.status != BlueprintLibraryProtocol.Status.SUCCESS) {
+                        replyFailure(context, reply.status);
+                        return;
+                    }
+                    context.reply(NetResponse.binary(reply.frame));
                 } catch (IOException | RuntimeException failure) {
                     QzArchitect.LOG.error("Could not serve Architect library request " + request.kind(), failure);
                     failContext(context, failure instanceof RuntimeException
@@ -202,25 +212,33 @@ public final class BlueprintLibraryNetwork {
         });
     }
 
-    private static void serve(
-        NetStreamEndpoint.NetStreamRequestContext context,
+    /**
+     * 库请求的判定核心（纯逻辑、零端点依赖）：玩家 → 请求方身份 → 权限化读取面 → 回执载荷。
+     *
+     * <p><b>为什么把「取请求方身份」也算进判定层</b>：裁定 ② 的「服主 / OP 不受限」只有在这里才落到真实
+     * 接入面——端点方法（{@code handleFrame}）认不出「用的是谁的身份」，而本方法可以直接被用例驱动。</p>
+     *
+     * <p><b>读失败必须响亮</b>：库内容缺失属于库损坏（见 {@link #resolveShard}），由本方法抛出，交给端点层
+     * 终结该次流，绝不回一个让客户端静默重试的拒绝码。</p>
+     */
+    static LibraryReply serve(
         BlueprintLibraryProtocol.Request request,
-        BlueprintLibrary library,
-        BlueprintAccess.Viewer viewer) throws IOException {
+        EntityPlayerMP player,
+        BlueprintLibrary library) throws IOException {
+        Objects.requireNonNull(request, "request");
+        Objects.requireNonNull(player, "player");
+        Objects.requireNonNull(library, "library");
+        BlueprintAccess.Viewer viewer = ServerBlueprintLibrary.viewerOf(player);
         switch (request.kind()) {
             case LIST: {
                 List<BlueprintEntry> entries = library.visible(viewer);
-                context.reply(NetResponse.binary(BlueprintLibraryProtocol.encodeList(entries)));
-                return;
+                return LibraryReply.ok(BlueprintLibraryProtocol.encodeList(entries));
             }
             case HEAD: {
                 BlueprintEntry entry = library.findVisible(request.blueprintId(), viewer);
-                if (entry == null) {
-                    replyFailure(context, BlueprintLibraryProtocol.Status.NOT_FOUND);
-                    return;
-                }
-                context.reply(NetResponse.binary(BlueprintLibraryProtocol.encodeEntry(entry)));
-                return;
+                return entry == null
+                    ? LibraryReply.refused(BlueprintLibraryProtocol.Status.NOT_FOUND)
+                    : LibraryReply.ok(BlueprintLibraryProtocol.encodeEntry(entry));
             }
             case SHARD: {
                 ShardResolution resolution = resolveShard(request, new ShardLookup() {
@@ -230,25 +248,20 @@ public final class BlueprintLibraryNetwork {
                         return library.readShardFrame(blueprintId, shardIndex, viewer);
                     }
                 });
-                if (resolution.status != BlueprintLibraryProtocol.Status.SUCCESS) {
-                    replyFailure(context, resolution.status);
-                    return;
-                }
-                context.reply(NetResponse.binary(resolution.frame));
-                return;
+                return resolution.status != BlueprintLibraryProtocol.Status.SUCCESS
+                    ? LibraryReply.refused(resolution.status)
+                    : LibraryReply.ok(resolution.frame);
             }
             case SET_VISIBILITY: {
                 VisibilityChange change = library.setVisibility(
                     request.blueprintId(), request.visibility(), viewer);
                 if (change != VisibilityChange.CHANGED) {
-                    replyFailure(context, change == VisibilityChange.FORBIDDEN
+                    return LibraryReply.refused(change == VisibilityChange.FORBIDDEN
                         ? BlueprintLibraryProtocol.Status.FORBIDDEN
                         : BlueprintLibraryProtocol.Status.NOT_FOUND);
-                    return;
                 }
                 BlueprintEntry updated = library.findVisible(request.blueprintId(), viewer);
-                context.reply(NetResponse.binary(BlueprintLibraryProtocol.encodeEntry(updated)));
-                return;
+                return LibraryReply.ok(BlueprintLibraryProtocol.encodeEntry(updated));
             }
             default:
                 throw new IllegalStateException("Unhandled library request kind: " + request.kind());
@@ -266,6 +279,26 @@ public final class BlueprintLibraryNetwork {
          * @throws IOException               库内容读失败（损坏，不静默降级）
          */
         byte[] readShard(String blueprintId, int shardIndex) throws IOException;
+    }
+
+    /** 库请求的判定结果：SUCCESS = 带一次完整回执帧；其余 = 一个明确的拒绝码。 */
+    static final class LibraryReply {
+
+        final BlueprintLibraryProtocol.Status status;
+        final byte[] frame;
+
+        private LibraryReply(BlueprintLibraryProtocol.Status status, byte[] frame) {
+            this.status = status;
+            this.frame = frame;
+        }
+
+        static LibraryReply ok(byte[] frame) {
+            return new LibraryReply(BlueprintLibraryProtocol.Status.SUCCESS, frame);
+        }
+
+        static LibraryReply refused(BlueprintLibraryProtocol.Status status) {
+            return new LibraryReply(status, null);
+        }
     }
 
     /** 逐片请求的判定结果：状态 + 片帧（成功时非空）。 */

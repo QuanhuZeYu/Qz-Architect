@@ -6,6 +6,8 @@ import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
+import java.io.ByteArrayOutputStream;
+import java.io.DataOutputStream;
 import java.io.IOException;
 import java.util.Arrays;
 import java.util.Collections;
@@ -126,6 +128,31 @@ public class BlueprintLibraryProtocolTest {
         byte[] encoded = BlueprintLibraryProtocol.encodeEntry(entry("bp-9", Visibility.PRIVATE));
         byte[] trailing = Arrays.copyOf(encoded, encoded.length + 1);
         assertThrows(IOException.class, () -> BlueprintLibraryProtocol.decodeEntry(trailing));
+    }
+
+    /**
+     * <b>畸形帧必须被拒绝，不得静默接受</b>（第 70 路 R70-O1）：严格 UTF-8 与未知可见性码此前只有注释声明、
+     * 没有防线——两端同源时这不构成越权，但契约声称的拒绝语义必须有守卫。
+     */
+    @Test
+    public void malformedStringsAndUnknownVisibilityCodesAreRejected() throws Exception {
+        ByteArrayOutputStream frame = new ByteArrayOutputStream();
+        DataOutputStream output = new DataOutputStream(frame);
+        output.writeInt(0x515A4C52); // QZLR
+        output.writeByte(1);         // 版本
+        output.writeByte(2);         // Kind.SHARD
+        output.writeInt(2);          // 蓝图 id 的字节长度
+        output.write(new byte[] { (byte) 0xC3, 0x28 }); // 非法 UTF-8 序列
+        output.flush();
+        assertThrows("非 UTF-8 的蓝图 id 必须拒绝", IOException.class,
+            () -> BlueprintLibraryProtocol.decodeRequest(frame.toByteArray()));
+
+        byte[] toggle = BlueprintLibraryProtocol.encodeRequest(
+            BlueprintLibraryProtocol.Request.setVisibility("bp-1", Visibility.PUBLIC));
+        byte[] unknownVisibility = toggle.clone();
+        unknownVisibility[unknownVisibility.length - 1] = (byte) 9;
+        assertThrows("未知可见性码必须拒绝", IOException.class,
+            () -> BlueprintLibraryProtocol.decodeRequest(unknownVisibility));
     }
 
     @Test
