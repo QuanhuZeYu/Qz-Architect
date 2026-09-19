@@ -126,6 +126,71 @@ public class CaptureReceptionTest {
         assertArrayEquals(new int[] {0, 1, 2}, reception.missingShards());
     }
 
+    /**
+     * 非规范名不得被当成「已收到的片」（第 65 路 R65-I2 的实际缺陷）。
+     *
+     * <p>{@code Integer.parseInt} 接受前导零与正号，于是 {@code shard-00.bin} 会被判成片 0、会话被判
+     * 「已到齐」，而 {@code assemble} 读的是规范名 {@code shard-0.bin} —— 结果是
+     * {@code isComplete()==true} 却 {@code NoSuchFileException}。修复后只认规范名，且非规范名文件被清掉。</p>
+     */
+    @Test
+    public void aNonCanonicalShardFileNameIsNotTreatedAsReceived() throws Exception {
+        Path game = Files.createTempDirectory("qz-reception-noncanonical");
+        CaptureReception reception = CaptureReception.open(game.toFile(), 41L, 1);
+        Path nonCanonical = reception.directory().resolve("shard-00.bin");
+        Files.write(nonCanonical, frameOf(0, 1, new byte[] {7}));
+
+        CaptureReception reopened = CaptureReception.open(game.toFile(), 41L, 1);
+        assertFalse("非规范名不得被当成已收到的片", reopened.isReceived(0));
+        assertFalse("不得因此误判到齐", reopened.isComplete());
+        assertFalse("非规范名文件必须被清掉", Files.exists(nonCanonical));
+    }
+
+    /** 篡改过的暂存片必须在拼接前被 CRC 复核拦下（第 65 路 R65-I2 的 M11 防线）。 */
+    @Test
+    public void aTamperedStoredShardIsRejectedOnAssemble() throws Exception {
+        Path game = Files.createTempDirectory("qz-reception-tampered-assemble");
+        CaptureReception reception = CaptureReception.open(game.toFile(), 42L, 1);
+        reception.accept(0, frameOf(0, 1, new byte[] {1, 2, 3}));
+        Path stored = reception.directory().resolve("shard-0.bin");
+        byte[] tampered = Files.readAllBytes(stored);
+        tampered[tampered.length - 1] ^= 0x7F;
+        Files.write(stored, tampered);
+
+        try {
+            reception.assemble(new byte[] {9});
+            fail("篡改过的暂存片必须在拼接前被拒");
+        } catch (BlueprintFormatException expected) {
+            // CRC 复核拦下：调用方据此整目录丢弃，绝不交付半成品
+        }
+    }
+
+    /** 片头片数与本次会话不符的暂存片，必须在接管阶段被丢弃（第 65 路 R65-I2 的 M10 防线）。 */
+    @Test
+    public void aForeignShardCountStoredShardIsDroppedOnReopen() throws Exception {
+        Path game = Files.createTempDirectory("qz-reception-foreign-count");
+        CaptureReception reception = CaptureReception.open(game.toFile(), 43L, 1);
+        Path foreign = reception.directory().resolve("shard-0.bin");
+        Files.write(foreign, frameOf(0, 2, new byte[] {1}));
+
+        CaptureReception reopened = CaptureReception.open(game.toFile(), 43L, 1);
+        assertEquals("片数与本次会话不符的片必须被丢弃", 0, reopened.receivedCount());
+        assertFalse(Files.exists(foreign));
+    }
+
+    /** 越界片号的暂存片必须在接管阶段被丢弃（第 65 路 R65-I2 的 M24 防线）。 */
+    @Test
+    public void anOutOfRangeStoredShardIsDroppedOnReopen() throws Exception {
+        Path game = Files.createTempDirectory("qz-reception-out-of-range");
+        CaptureReception reception = CaptureReception.open(game.toFile(), 44L, 1);
+        Path outOfRange = reception.directory().resolve("shard-9.bin");
+        Files.write(outOfRange, frameOf(9, 10, new byte[] {1}));
+
+        CaptureReception reopened = CaptureReception.open(game.toFile(), 44L, 1);
+        assertEquals(0, reopened.receivedCount());
+        assertFalse("越界片不得长期残留", Files.exists(outOfRange));
+    }
+
     @Test
     public void pruneRemovesOnlySessionsOlderThanTheRetentionWindow() throws Exception {
         Path game = Files.createTempDirectory("qz-reception-prune");

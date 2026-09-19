@@ -4,7 +4,9 @@ package club.heiqi.qz_architect.blueprint.transfer;
  * 片级重传策略（S7-4）：最大尝试次数 / 退避基数 / 单次超时。
  *
  * <p><b>参数一律由调用方传入</b>（设计稿 §六：运行态可调）：本类不读配置层、不写死生效值；下面三个
- * DEFAULT 只作配置缺失时的回落口径，由配置层显式引用，避免「默认值」散落成两处真源。</p>
+ * DEFAULT 只作配置缺失时的回落口径，由<b>客户端配置层</b>显式引用（{@code client.shardMaxAttempts} /
+ * {@code shardBackoffMillis} / {@code shardTimeoutMillis} 的 schema 默认值，见
+ * {@code QzArchitectClientConfigSchema}），避免「默认值」散落成两处真源。</p>
  *
  * <p><b>退避是指数且封顶在单次超时</b>：第 n 次尝试失败后等待 {@code backoffBase * 2^(n-1)}，但不超过
  * {@code timeoutMillis}——单次等待超过单次超时，重试就退化成「更长的挂起」，与「快速失败、重新决策」

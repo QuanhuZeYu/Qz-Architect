@@ -320,6 +320,10 @@ public final class BlueprintCaptureNetwork {
      * <p>承载仍是同一条流端点——片语义与承载解耦（用户 2026-09-19 裁定：每片一次 request/response）。
      * 请求 id 不匹配 / 没有保留的片存储 / 片号越界一律回 {@code INVALID_REQUEST}：客户端据此重试或
      * 重新发起捕获，而不是拿到一段静默错位的字节。</p>
+     * <p><b>覆盖边界</b>：本方法与片请求的端到端往返在全测试树<b>零用例覆盖</b>（第 64 路 R64-I2 与第 65 路
+     * R65-O6 连续两路登记）——管理器侧的语义（按 requestId 寻址 / 越界与错 id 拒绝 / 保留件生命周期）已被
+     * {@code CapturePlatformWiringTest} 钉死，但「网络分派把 null 翻成 INVALID_REQUEST」这一步只有静态审阅。
+     * 要补防线需要能造 {@code NetStreamRequestContext} 的轻量替身；在那之前如实登记，不用沉默掩盖。</p>
      */
     private static void handleShardRequest(
         byte[] frame, final NetStreamEndpoint.NetStreamRequestContext context) {

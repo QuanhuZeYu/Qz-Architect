@@ -4,6 +4,7 @@ import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertThrows;
+import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
 import org.junit.Test;
@@ -77,6 +78,21 @@ public class ShardHeaderTest {
      * <p>旧实现的 {@code catch (IOException)} 会连自己抛的 {@code BlueprintFormatException} 一起接住，
      * 于是坏 magic、坏版本、字段越域都显示成 "Shard frame is truncated"，排错时看不出坏在哪。</p>
      */
+    /** 真截断必须报出截断语义（第 65 路 R65-O1：删掉兜底 catch 后不能再被吞成别的原因）。 */
+    @Test
+    public void anEmptyFrameReportsATruncationInsteadOfSwallowingIt() throws Exception {
+        try {
+            ShardHeader.decode(new byte[0]);
+            fail("空帧必须被拒绝");
+        } catch (BlueprintFormatException truncated) {
+            String message = truncated.getMessage() == null
+                ? ""
+                : truncated.getMessage().toLowerCase(java.util.Locale.ROOT);
+            assertTrue("空帧必须报出截断语义，实际：" + truncated.getMessage(),
+                message.contains("end of stream") || message.contains("truncated"));
+        }
+    }
+
     @Test
     public void aWrongMagicIsReportedAsSuchInsteadOfAsTruncation() throws Exception {
         byte[] badMagic = ShardHeader.of(0, 1, 0L, 1L, 0, 0L).encode();

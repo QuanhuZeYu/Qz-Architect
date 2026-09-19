@@ -150,47 +150,48 @@ public final class ShardHeader {
         return frame;
     }
 
-    /** 从片帧解析片头（不消费载荷；畸形帧抛 {@link BlueprintFormatException}）。 */
+    /**
+     * 从片帧解析片头（不消费载荷；畸形帧抛 {@link BlueprintFormatException}）。
+     *
+     * <p><b>这里不做「统一改写文案」的兜底</b>：本方法与 {@link VarInts} 的所有拒绝路径抛的都是
+     * {@link BlueprintFormatException}（它本身就是 {@code IOException} 的子类），于是每种畸形各自带着具体
+     * 原因上抛——坏 magic 说 magic、坏版本说版本、真截断说 end of stream。早期版本用
+     * {@code catch (IOException)} 把它们一并改写成 "Shard frame is truncated"，排错时看不出坏在哪
+     * （第 64 路 R64-O1）；改成放行 {@code BlueprintFormatException} 后那条兜底 catch 成了运行时死代码，
+     * 第 65 路 R65-O1 直接删掉。</p>
+     */
     public static ShardHeader decode(byte[] frame) throws IOException {
         if (frame == null) {
             throw new IllegalArgumentException("Shard frame must not be null");
         }
         ByteArrayInputStream input = new ByteArrayInputStream(frame);
-        try {
-            long magic = VarInts.readRawUInt32(input);
-            if (magic != MAGIC) {
-                throw new BlueprintFormatException("Shard frame magic does not match");
-            }
-            long version = VarInts.readVarUInt63(input);
-            if (version != VERSION) {
-                throw new BlueprintFormatException("Unsupported shard frame version: " + version);
-            }
-            long shardIndex = VarInts.readVarUInt63(input);
-            long shardCount = VarInts.readVarUInt63(input);
-            long fromCell = VarInts.readVarUInt63(input);
-            long toCell = VarInts.readVarUInt63(input);
-            long payloadBytes = VarInts.readVarUInt63(input);
-            long checksum = VarInts.readRawUInt32(input);
-            if (shardIndex > Integer.MAX_VALUE || shardCount > Integer.MAX_VALUE || payloadBytes > Integer.MAX_VALUE) {
-                throw new BlueprintFormatException("Shard frame field exceeds its integer domain");
-            }
-            if (shardCount <= 0L || shardIndex >= shardCount) {
-                throw new BlueprintFormatException("Shard frame index is outside its shard count");
-            }
-            if (toCell < fromCell) {
-                throw new BlueprintFormatException("Shard frame cell range is reversed");
-            }
-            // 这里只解片头：片头本身可以单独传输（长度一致性由 payloadOf 在完整帧上校验）
-            int headerBytes = frame.length - input.available();
-            return new ShardHeader(
-                (int) shardIndex, (int) shardCount, fromCell, toCell, (int) payloadBytes, checksum, headerBytes);
-        } catch (BlueprintFormatException malformed) {
-            // 自己的拒绝原因（坏 magic / 坏版本 / 字段越域）原样上抛：早期版本把它们一并吞成
-            // "truncated"，排错时看不出到底坏在哪（第 64 路 R64-O1）。
-            throw malformed;
-        } catch (IOException truncated) {
-            throw new BlueprintFormatException("Shard frame is truncated", truncated);
+        long magic = VarInts.readRawUInt32(input);
+        if (magic != MAGIC) {
+            throw new BlueprintFormatException("Shard frame magic does not match");
         }
+        long version = VarInts.readVarUInt63(input);
+        if (version != VERSION) {
+            throw new BlueprintFormatException("Unsupported shard frame version: " + version);
+        }
+        long shardIndex = VarInts.readVarUInt63(input);
+        long shardCount = VarInts.readVarUInt63(input);
+        long fromCell = VarInts.readVarUInt63(input);
+        long toCell = VarInts.readVarUInt63(input);
+        long payloadBytes = VarInts.readVarUInt63(input);
+        long checksum = VarInts.readRawUInt32(input);
+        if (shardIndex > Integer.MAX_VALUE || shardCount > Integer.MAX_VALUE || payloadBytes > Integer.MAX_VALUE) {
+            throw new BlueprintFormatException("Shard frame field exceeds its integer domain");
+        }
+        if (shardCount <= 0L || shardIndex >= shardCount) {
+            throw new BlueprintFormatException("Shard frame index is outside its shard count");
+        }
+        if (toCell < fromCell) {
+            throw new BlueprintFormatException("Shard frame cell range is reversed");
+        }
+        // 这里只解片头：片头本身可以单独传输（长度一致性由 payloadOf 在完整帧上校验）
+        int headerBytes = frame.length - input.available();
+        return new ShardHeader(
+            (int) shardIndex, (int) shardCount, fromCell, toCell, (int) payloadBytes, checksum, headerBytes);
     }
 
     /** 从片帧取出载荷（校验 CRC32；不一致抛 {@link BlueprintFormatException}）。 */

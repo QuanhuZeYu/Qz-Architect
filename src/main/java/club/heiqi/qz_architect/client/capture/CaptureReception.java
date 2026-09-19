@@ -185,8 +185,13 @@ public final class CaptureReception {
         ByteArrayOutputStream assembled = new ByteArrayOutputStream();
         assembled.write(headerBytes, 0, headerBytes.length);
         for (int shardIndex = 0; shardIndex < shardCount; shardIndex++) {
-            byte[] payload = ShardHeader.payloadOf(
-                Files.readAllBytes(directory.resolve(shardFileName(shardIndex))));
+            byte[] frame = Files.readAllBytes(directory.resolve(shardFileName(shardIndex)));
+            ShardHeader header = ShardHeader.decode(frame);
+            if (header.shardIndex() != shardIndex || header.shardCount() != shardCount) {
+                throw new BlueprintFormatException(
+                    "Stored shard frame does not match its session: " + header);
+            }
+            byte[] payload = ShardHeader.payloadOf(frame);
             assembled.write(payload, 0, payload.length);
         }
         return assembled.toByteArray();
@@ -261,8 +266,13 @@ public final class CaptureReception {
             }
         }
         for (Path file : files) {
-            int shardIndex = shardIndexOf(file.getFileName().toString());
-            if (shardIndex < 0 || shardIndex >= shardCount || received.isReceived(shardIndex)) {
+            String fileName = file.getFileName().toString();
+            int shardIndex = shardIndexOf(fileName);
+            // 只认规范名：Integer.parseInt 接受前导零与正号（shard-00.bin / shard-+0.bin 都解析成片 0），
+            // 但 assemble 读的是规范名 shard-0.bin——放行非规范名会让会话被判「已到齐」却拼不出
+            // （第 65 路 R65-I2 实测 NoSuchFileException）。非规范名一律当垃圾清掉。
+            if (shardIndex < 0 || shardIndex >= shardCount || received.isReceived(shardIndex)
+                || !shardFileName(shardIndex).equals(fileName)) {
                 Files.deleteIfExists(file);
                 continue;
             }

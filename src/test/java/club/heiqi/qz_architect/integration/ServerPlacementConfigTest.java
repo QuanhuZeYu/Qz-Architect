@@ -2,11 +2,13 @@ package club.heiqi.qz_architect.integration;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
 import java.io.File;
 import java.nio.charset.StandardCharsets;
+import java.util.List;
 import java.nio.file.Files;
 
 import org.junit.After;
@@ -70,6 +72,7 @@ public class ServerPlacementConfigTest {
     public void aDefaultsMatchTheApprovedLimits() {
         assertEquals(16 * 1024 * 1024, ServerPlacementConfig.getMaxQzbpBytes());
         assertEquals(16, ServerPlacementConfig.getMaxNbtDepth());
+        assertEquals(64, ServerPlacementConfig.getCellsPerShard());
         assertEquals(1024 * 1024, ServerPlacementConfig.getMaxTileEntityPayloadBytes());
         assertEquals(4 * 1024 * 1024, ServerPlacementConfig.getMaxDecompressedTileEntityPayloadBytes());
         assertEquals(BlueprintDecodePolicy.strictDefaults(), ServerPlacementConfig.decodePolicy());
@@ -183,6 +186,43 @@ public class ServerPlacementConfigTest {
         assertEquals("恢复后回到原值", original, ClientDecodePolicies.localRead(true).getMaxDimension());
         assertEquals("静态默认本身不受运行态影响（它只是基准，不是生效值）",
             strict.getMaxDimension(), BlueprintDecodePolicy.strictDefaults().getMaxDimension());
+    }
+
+    /**
+     * S7-4 片上界：默认 64，且必须在 schema 的键清单与取值域里。
+     *
+     * <p>第 65 路 R65-I1 实测：这三条（默认值 / KEYS / RANGES）各自都有变异在全仓 545 例下存活——键被删出
+     * 白名单会让 {@code /qz_architect config set} 报「未知键」，取值域被删会让读值恒回落默认。同仓其它 12 个
+     * 键都有断言，本键不该是唯一没有的。</p>
+     */
+    @Test
+    public void eCellsPerShardDefaultsTo64AndIsInTheSchema() {
+        assertEquals(64, ServerPlacementConfig.getCellsPerShard());
+
+        List<String> paths = QzArchitectConfigSchema.paths();
+        assertEquals("键清单必须正好 13 个（12 个解码限额 + 片上界）", 13, paths.size());
+        assertTrue("键清单必须含 server.cellsPerShard", paths.contains("server.cellsPerShard"));
+
+        QzArchitectConfigSchema.Range range =
+            QzArchitectConfigSchema.range(QzArchitectConfigSchema.CELLS_PER_SHARD);
+        assertNotNull("取值域必须可查（否则读值恒回落默认、指令入口拒绝）", range);
+        assertEquals(1L, range.min());
+        assertEquals("取值域上限必须是 int 域上限", (long) Integer.MAX_VALUE, range.max());
+        assertNotNull(QzArchitectConfigSchema.rangeOfPath("server.cellsPerShard"));
+    }
+
+    /** S7-4 片上界的运行态写入必须立即生效（第 65 路 R65-I1 的 M19 防线）。 */
+    @Test
+    public void fCellsPerShardFollowsTheRuntimeWrite() {
+        ConfigManager manager = QzArchitectConfigBootstrap.manager();
+        assertNotNull("本用例依赖已 bootstrap 的服务端配置权威", manager);
+        int original = ServerPlacementConfig.getCellsPerShard();
+        try {
+            setRuntimeInteger(manager, QzArchitectConfigSchema.CELLS_PER_SHARD, 3L);
+            assertEquals("写入后必须立即生效（运行内存为权威）", 3, ServerPlacementConfig.getCellsPerShard());
+        } finally {
+            setRuntimeInteger(manager, QzArchitectConfigSchema.CELLS_PER_SHARD, original);
+        }
     }
 
     /** 走指令同款写路径：draft/save 落盘后刷新运行态（{@code ServerConfigMutationService.applyToRuntime} 的等价物）。 */

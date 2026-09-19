@@ -26,8 +26,8 @@ import club.heiqi.qz_architect.server.ServerBlueprintLimitRegistry;
  * → {@link #applyToRuntime()}（运行态立即生效）。落盘失败即整体失败：不改运行态、不谎称已生效；
  * 落盘成功但运行态刷新异常同样上抛，不吞成「已生效」。</p>
  *
- * <p>白名单 = {@link QzArchitectConfigSchema#paths()} 的 12 个 {@code server.*} 键，且只接受 INTEGER：
- * YAML 里这 12 个键是十进制整数，而指令参数永远是文本，因此指令侧用 UILib 的 {@link IntegerCodec#parse}
+ * <p>白名单 = {@link QzArchitectConfigSchema#paths()} 的 13 个 {@code server.*} 键，且只接受 INTEGER：
+ * YAML 里这 13 个键是十进制整数，而指令参数永远是文本，因此指令侧用 UILib 的 {@link IntegerCodec#parse}
  * 把文本读成 {@link Long}——小数、科学计数法、进制前缀、超出 64 位域一律判读失败，不会静默取整；
  * 判读失败与超出 {@link QzArchitectConfigSchema#rangeOfPath(String)} 整数域都有明确中文回执，
  * 不静默失败。</p>
@@ -59,7 +59,7 @@ public final class ServerConfigMutationService {
         return new ServerConfigMutationService(manager);
     }
 
-    /** 列出 12 个 server 键当前值，可按完整 path 前缀过滤。 */
+    /** 列出 13 个 server 键当前值，可按完整 path 前缀过滤。 */
     public Result list(String prefix) {
         String filter = prefix == null ? "" : prefix;
         List<String> lines = new ArrayList<String>();
@@ -69,7 +69,7 @@ public final class ServerConfigMutationService {
             }
         }
         if (lines.isEmpty()) {
-            lines.add("没有匹配 \"" + filter + "\" 的键，可用 /qz_architect config list 查看全部 12 键");
+            lines.add("没有匹配 \"" + filter + "\" 的键，可用 /qz_architect config list 查看全部 13 键");
         }
         return Result.success(lines);
     }
@@ -126,7 +126,7 @@ public final class ServerConfigMutationService {
         applyToRuntime();
         return Result.success(Arrays.asList(
                 "已从 config/" + QzArchitectConfigBootstrap.YAML_FILE_NAME + " 重载全部限额并刷新运行态",
-                "12 个键全部立即生效（无重启耦合键；在线玩家的每玩家生效值已尽力重夹）"));
+                "13 个键全部立即生效（无重启耦合键；在线玩家的每玩家生效值已尽力重夹）"));
     }
 
     /**
@@ -144,7 +144,7 @@ public final class ServerConfigMutationService {
 
     private String validatePath(String path) {
         if (path == null || !WRITABLE_PATHS.contains(path)) {
-            return "不是可写的服务端限额键：" + path + "，可用 /qz_architect config list 查看全部 12 键";
+            return "不是可写的服务端限额键：" + path + "，可用 /qz_architect config list 查看全部 13 键";
         }
         FieldSpec field = manager.schema().field(path);
         if (field == null) {

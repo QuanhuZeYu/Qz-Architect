@@ -25,7 +25,9 @@ import club.heiqi.qz_architect.blueprint.capture.BlueprintCaptureAdapters;
 import club.heiqi.qz_architect.blueprint.io.BlueprintDecodePolicy;
 import club.heiqi.qz_architect.blueprint.io.QzbpCodec;
 import club.heiqi.qz_architect.blueprint.transfer.ShardHeader;
+import club.heiqi.qz_architect.blueprint.transfer.ShardStore;
 import club.heiqi.qz_architect.blueprint.model.Blueprint;
+import club.heiqi.qz_architect.integration.ServerPlacementConfig;
 import club.heiqi.qz_architect.integration.minecraft.VanillaWorldCaptureAdapter;
 import club.heiqi.qz_architect.network.BlueprintCaptureProtocol.Request;
 import cpw.mods.fml.common.gameevent.TickEvent;
@@ -302,6 +304,8 @@ public class CapturePlatformWiringTest {
             assertNull("错误 requestId 不得读到片", manager.readShard(request.getRequestId() + 1L, 0));
             assertNull("越界片号不得读到片", manager.readShard(request.getRequestId(), shardCount));
             assertNull("负片号不得读到片", manager.readShard(request.getRequestId(), -1));
+            assertNull("takeShards 是真移交：包装 Completion 已取走，Result 侧必须为空",
+                recorder.result.takeShards());
         } finally {
             registry.restore();
         }
@@ -755,6 +759,71 @@ public class CapturePlatformWiringTest {
         return player;
     }
 
+    /**
+     * <b>片上界必须由配置驱动</b>（第 65 路 R65-I1 的 M16 防线：把 {@code submit} 写死成 64 时全仓 545 例
+     * 零红）。这里把运行态字段设成 3，断言 8 cell 的捕获切成 3 片（末片 2 cell）——写死常量时会是 1 片。
+     *
+     * <p>用反射设 volatile 而不是走配置层：本类没有服务端配置权威（那是进程级单例、由别的测试类
+     * bootstrap），而这条链要钉的正是「{@code submit} 读运行态而不是常量」。</p>
+     */
+    @Test
+    public void theConfiguredCellsPerShardDrivesTheCaptureShardCount() throws Exception {
+        CaptureRegistry registry = new CaptureRegistry();
+        int original = ServerPlacementConfig.getCellsPerShard();
+        try {
+            setStaticInt(ServerPlacementConfig.class, "cellsPerShard", 3);
+            registry.register(VanillaWorldCaptureAdapter.INSTANCE);
+            Recorder recorder = new Recorder();
+            ServerBlueprintCaptureManager manager = ServerBlueprintCaptureManager.getInstance();
+            EntityPlayerMP player = validPlayer();
+            Request request = request(32);
+
+            manager.submit(player, request, () -> false, recorder);
+            drive(manager, recorder, 64);
+
+            assertEquals(Status.SUCCESS, recorder.result.getStatus());
+            assertEquals("8 cell / 每片 3 cell ⇒ 3 片", 3, manager.retainedShardCount());
+        } finally {
+            registry.restore();
+            setStaticInt(ServerPlacementConfig.class, "cellsPerShard", original);
+        }
+    }
+
+    /**
+     * <b>保留件被提前关闭时，片读取必须按无效请求回执</b>（第 65 路 R65-O5：那条
+     * {@code IllegalStateException} 兜底当时零防线）。
+     *
+     * <p>今天这条路径不可达（保留件的生命周期由管理器独占），所以本用例用反射手工制造越界使用：
+     * 关闭管理器保留的片存储，断言 {@code readShard} 回 null 而不是把 unchecked 异常抛到网络线程。</p>
+     */
+    @Test
+    public void readShardTreatsAClosedRetainedStoreAsAnInvalidRequest() throws Exception {
+        CaptureRegistry registry = new CaptureRegistry();
+        try {
+            registry.register(VanillaWorldCaptureAdapter.INSTANCE);
+            Recorder recorder = new Recorder();
+            ServerBlueprintCaptureManager manager = ServerBlueprintCaptureManager.getInstance();
+            EntityPlayerMP player = validPlayer();
+            Request request = request(32);
+
+            manager.submit(player, request, () -> false, recorder);
+            drive(manager, recorder, 64);
+            assertEquals(Status.SUCCESS, recorder.result.getStatus());
+            assertNotNull(manager.readShard(request.getRequestId(), 0));
+
+            Field retainedField = ServerBlueprintCaptureManager.class.getDeclaredField("retainedShards");
+            retainedField.setAccessible(true);
+            ShardStore retained = (ShardStore) retainedField.get(manager);
+            assertNotNull("成功捕获必须留下保留件", retained);
+            retained.close();
+
+            assertNull("已关闭的保留件必须按无效请求回执",
+                manager.readShard(request.getRequestId(), 0));
+        } finally {
+            registry.restore();
+        }
+    }
+
     /** 驱动作业到回执（或 tick 上限用尽）。终态后管理器在同一 tick 内清空 activeJob，故无需补 tick。 */
     private static void drive(ServerBlueprintCaptureManager manager, Recorder recorder, int limit) {
         for (int ticks = 0; ticks < limit && recorder.calls == 0; ticks++) {
@@ -877,6 +946,18 @@ public class CapturePlatformWiringTest {
             }
         } catch (ReflectiveOperationException failure) {
             throw new AssertionError("无法注入字段 " + owner.getSimpleName() + "." + name, failure);
+        }
+    }
+
+    /** 注入静态字段：运行态快照是 {@code static volatile}，实例字段偏移不适用。 */
+    private static void setStaticInt(Class<?> owner, String name, int value) {
+        try {
+            Field field = field(owner, name);
+            Object base = UNSAFE.staticFieldBase(field);
+            long offset = UNSAFE.staticFieldOffset(field);
+            UNSAFE.putInt(base, offset, value);
+        } catch (ReflectiveOperationException failure) {
+            throw new AssertionError("无法注入静态字段 " + owner.getSimpleName() + "." + name, failure);
         }
     }
 

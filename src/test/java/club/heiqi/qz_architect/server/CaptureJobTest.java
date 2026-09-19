@@ -145,10 +145,12 @@ public class CaptureJobTest {
      * 卸载会静默产出残缺蓝图」。本条靠<b>在两次 step 之间改变桩状态</b>表达阶段相关的世界状态。</p>
      */
     /**
-     * <b>片路径与整份路径承载同一份 cell 字节</b>（S7-2a 的接线判据）。
+     * <b>片路径产出的字节必须能被生产解码器读回</b>（S7-2a 的接线判据）。
      *
-     * <p>整份字节 = QZBP header + 全部 cell 编码；片路径只承载 cell 部分。这里用 {@code readHeader}
-     * 把 header 消费掉，再逐字节比较剩余区域与片拼接结果——分片不得改变数据。</p>
+     * <p>整份字节 = QZBP header + 全部 cell 编码；片路径只承载 cell 部分。这里把 header 与各片载荷按序
+     * 拼起来交给 {@code QzbpCodec.read}，断言尺寸与 cell 数一致——「分片不改变数据」的<b>逐字节</b>等价由
+     * {@code ShardStoreTest#shardsReassembleByteForByte} 持有（S7-3 退役整份路径后，本类不再做逐字节比较；
+     * 第 65 路 R65-O3 订正了这条与实现分叉的文案）。</p>
      */
     @Test
     public void shardBytesMatchTheWholeBlueprintCellRegion() throws IOException {
