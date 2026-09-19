@@ -1,11 +1,14 @@
 package club.heiqi.qz_architect;
 
+import java.io.File;
+
 import club.heiqi.qz_architect.client.BlueprintPreviewRenderer;
 import club.heiqi.qz_architect.client.CaptureStatusHud;
 import club.heiqi.qz_architect.client.WorldModeHud;
 import club.heiqi.qz_architect.client.ClientBlueprintCaptureController;
 import club.heiqi.qz_architect.client.ClientBlueprintLimitSync;
 import club.heiqi.qz_architect.client.ClientBlueprintPlacementController;
+import club.heiqi.qz_architect.client.capture.CaptureReception;
 import club.heiqi.qz_architect.client.config.QzArchitectClientConfig;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol;
 import club.heiqi.uilib.ui.hud.api.HudRegistration;
@@ -34,6 +37,30 @@ public final class ClientProxy extends CommonProxy {
     public void preInit(FMLPreInitializationEvent event) {
         super.preInit(event);
         QzArchitectClientConfig.bootstrap(event.getModConfigurationDirectory());
+        pruneExpiredCaptureSessions(event);
+    }
+
+    /**
+     * 清理过期的捕获暂存会话（S7-4）：接收中途退出会在游戏目录留下孤儿目录，启动时按保留窗口清一次。
+     *
+     * <p>用 config 目录的父目录当游戏目录，而不是 {@code Minecraft.getMinecraft().mcDataDir}——preInit 阶段
+     * 前者一定可用，且它就是 UILib/Forge 认定的同一个根。只记 WARN 不抛异常：清理失败不该拦住启动。</p>
+     */
+    private static void pruneExpiredCaptureSessions(FMLPreInitializationEvent event) {
+        File configDirectory = event.getModConfigurationDirectory();
+        File gameDirectory = configDirectory == null ? null : configDirectory.getParentFile();
+        if (gameDirectory == null) {
+            return;
+        }
+        try {
+            int removed = CaptureReception.prune(
+                gameDirectory, CaptureReception.PENDING_RETENTION_MILLIS, System.currentTimeMillis());
+            if (removed > 0) {
+                QzArchitect.LOG.info("Pruned {} expired capture reception session(s)", Integer.valueOf(removed));
+            }
+        } catch (RuntimeException failure) {
+            QzArchitect.LOG.warn("Could not prune expired capture reception sessions", failure);
+        }
     }
 
     @Override

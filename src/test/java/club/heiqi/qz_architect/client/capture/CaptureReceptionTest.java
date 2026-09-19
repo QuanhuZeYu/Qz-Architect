@@ -126,6 +126,39 @@ public class CaptureReceptionTest {
         assertArrayEquals(new int[] {0, 1, 2}, reception.missingShards());
     }
 
+    @Test
+    public void pruneRemovesOnlySessionsOlderThanTheRetentionWindow() throws Exception {
+        Path game = Files.createTempDirectory("qz-reception-prune");
+        CaptureReception fresh = CaptureReception.open(game.toFile(), 31L, 1);
+        fresh.accept(0, frameOf(0, 1, new byte[] {1}));
+        CaptureReception stale = CaptureReception.open(game.toFile(), 32L, 1);
+
+        long now = System.currentTimeMillis();
+        Files.setLastModifiedTime(
+            stale.directory(), java.nio.file.attribute.FileTime.fromMillis(now - 1_000L));
+        Files.setLastModifiedTime(fresh.directory(), java.nio.file.attribute.FileTime.fromMillis(now));
+
+        int removed = CaptureReception.prune(game.toFile(), 500L, now);
+
+        assertEquals("只清理超过保留窗口的会话", 1, removed);
+        assertFalse(Files.exists(stale.directory()));
+        assertTrue("窗口内的会话必须保留（同一 requestId 可续收）", Files.isDirectory(fresh.directory()));
+        assertTrue(fresh.isReceived(0));
+    }
+
+    @Test
+    public void pruneIgnoresForeignEntriesAndAMissingRoot() throws Exception {
+        Path game = Files.createTempDirectory("qz-reception-prune-empty");
+        long now = System.currentTimeMillis();
+        assertEquals("没有暂存根目录时清理数为 0", 0, CaptureReception.prune(game.toFile(), 1L, now));
+
+        Path root = game.resolve("qz_architect").resolve("capture-pending");
+        Files.createDirectories(root);
+        Files.write(root.resolve("not-a-session.txt"), new byte[] {1});
+        assertEquals("非会话条目不得被当成会话清理", 0, CaptureReception.prune(game.toFile(), 1L, now));
+        assertTrue("外来文件必须原样保留", Files.exists(root.resolve("not-a-session.txt")));
+    }
+
     @Test(expected = IllegalArgumentException.class)
     public void aNonPositiveShardCountIsRejected() throws IOException {
         Path game = Files.createTempDirectory("qz-reception-zero");

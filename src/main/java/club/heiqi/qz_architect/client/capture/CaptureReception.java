@@ -35,6 +35,13 @@ public final class CaptureReception {
 
     /** 未完成接收会话的根目录名（游戏目录下）。 */
     static final String PENDING_ROOT = "capture-pending";
+    /**
+     * 孤儿暂存的保留窗口：7 天。
+     *
+     * <p>窗口内不清理，是为了让「同一 requestId 续收」在客户端重启后仍有可能；跨会话续收的触发入口
+     * （设计稿 §八-3）落地后，这个窗口要与它一起重新裁定——那时它应变成运行态可调项而不是常量。</p>
+     */
+    public static final long PENDING_RETENTION_MILLIS = 7L * 24L * 60L * 60L * 1000L;
     private static final String SESSION_PREFIX = "capture-";
     private static final String SHARD_PREFIX = "shard-";
     private static final String SHARD_SUFFIX = ".bin";
@@ -188,6 +195,53 @@ public final class CaptureReception {
     /** 丢弃整个会话的暂存（取消 / 整体校验失败 / 交付完成）。尽力而为，失败不抛异常。 */
     public void discard() {
         deleteRecursively(directory);
+    }
+
+    /**
+     * 清理过期的未完成接收会话（客户端启动时调用一次）。
+     *
+     * <p>正常路径（交付成功 / 摘要不符 / 取消）都会删掉自己的会话目录；只有「客户端在接收中途退出」会留下
+     * 孤儿。保留窗口 {@link #PENDING_RETENTION_MILLIS} 内的会话不动，让同一 requestId 还能续收。</p>
+     *
+     * @param gameDirectory   客户端游戏目录
+     * @param retentionMillis 保留窗口（毫秒）；负值按 0 处理
+     * @param nowMillis       当前时刻（注入以便用例驱动，不读系统时钟）
+     * @return 实际删除的会话目录数
+     */
+    public static int prune(File gameDirectory, long retentionMillis, long nowMillis) {
+        Objects.requireNonNull(gameDirectory, "gameDirectory");
+        Path root = pendingRoot(gameDirectory);
+        if (!Files.isDirectory(root)) {
+            return 0;
+        }
+        long threshold = nowMillis - Math.max(0L, retentionMillis);
+        List<Path> sessions = new ArrayList<Path>();
+        try (DirectoryStream<Path> stream = Files.newDirectoryStream(root)) {
+            for (Path session : stream) {
+                sessions.add(session);
+            }
+        } catch (IOException | RuntimeException unreadable) {
+            return 0;
+        }
+        int removed = 0;
+        for (Path session : sessions) {
+            try {
+                if (!Files.isDirectory(session)
+                    || !session.getFileName().toString().startsWith(SESSION_PREFIX)) {
+                    continue;
+                }
+                if (Files.getLastModifiedTime(session).toMillis() >= threshold) {
+                    continue;
+                }
+                deleteRecursively(session);
+                if (!Files.exists(session)) {
+                    removed++;
+                }
+            } catch (IOException | RuntimeException ignored) {
+                // 单个会话清理失败不阻断其余会话；残留件下次启动还会被扫到。
+            }
+        }
+        return removed;
     }
 
     private static Path pendingRoot(File gameDirectory) {
