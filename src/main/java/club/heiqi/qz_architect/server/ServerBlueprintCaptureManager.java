@@ -2,7 +2,6 @@ package club.heiqi.qz_architect.server;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
-import java.io.OutputStream;
 import java.nio.file.Path;
 
 import club.heiqi.qz_architect.QzArchitect;
@@ -71,7 +70,6 @@ public final class ServerBlueprintCaptureManager {
     public void submit(
         EntityPlayerMP player,
         Request request,
-        long maxResponseBytes,
         Cancellation cancellation,
         Completion completion) {
         if (activeJob != null) {
@@ -100,7 +98,6 @@ public final class ServerBlueprintCaptureManager {
         try {
             activeJob = new CaptureJob(
                 request,
-                maxResponseBytes,
                 DEFAULT_CELLS_PER_SHARD,
                 cancellation,
                 wrapped,
@@ -298,8 +295,8 @@ public final class ServerBlueprintCaptureManager {
         private final Environment environment;
         private final BlueprintHeader header;
         private final QzbpBinaryCodec.CubicCellSource source;
-        private final LimitedOutputStream output;
-        private final QzbpCodec.StreamingWriter writer;
+        /** QZBP header 的字节（客户端组装整份档案时前置；片载荷只承载 cell 字节）。 */
+        private final byte[] headerBytes;
         /** 片存储（S7-2a）：逐 cell 落盘，内存与档案体积解耦；片可重传、可乱序读。 */
         private final ShardStore shards;
         private final int minChunkX;
@@ -316,7 +313,6 @@ public final class ServerBlueprintCaptureManager {
         // ——这是「接线回归能否在仓内被发现」的前提，见 Environment 的注释
         CaptureJob(
             final Request request,
-            long maxResponseBytes,
             int cellsPerShard,
             Cancellation cancellation,
             Completion completion,
@@ -337,8 +333,9 @@ public final class ServerBlueprintCaptureManager {
                 request.getOriginZ());
             // 采集口径由端口给出（平台侧＝创建扩展点；第三方可接管、无人接管才回落内置实现）
             source = environment.source(header);
-            output = new LimitedOutputStream(maxResponseBytes);
-            writer = QzbpCodec.streamingWriter(header, output);
+            ByteArrayOutputStream headerBuffer = new ByteArrayOutputStream();
+            QzbpBinaryCodec.writeLatestHeader(header, headerBuffer);
+            headerBytes = headerBuffer.toByteArray();
             shards = ShardStore.create(
                 environment.shardDirectory(), ShardPlan.of(header.getCellCount(), cellsPerShard));
             minChunkX = request.getMinX() >> 4;
@@ -417,18 +414,16 @@ public final class ServerBlueprintCaptureManager {
 
         private void captureCell() throws IOException {
             if (cellIndex == header.getCellCount()) {
-                writer.complete();
                 shards.complete();
-                finish(Result.success(output.toByteArrayOwned(), shards));
+                finish(Result.success(shards, headerBytes));
                 return;
             }
             if (!cellChunksLoaded(cellIndex)) {
                 finish(Result.failure(Status.CHUNK_UNLOADED));
                 return;
             }
+            // S7-3：整份收集路径已退役——逐格编码后只喂片存储（峰值内存与档案体积解耦）
             CubicCell cell = source.get(cellIndex);
-            writer.append(cell);
-            // 片路径：把这一格单独编码后交给片存储（整份路径在 S7-2b 退役，见 Result.takeQzbp）
             ByteArrayOutputStream cellBytes = new ByteArrayOutputStream();
             QzbpBinaryCodec.writeLatestCell(header, cellIndex, cell, cellBytes);
             shards.appendCell(cellIndex, cellBytes.toByteArray());
@@ -559,17 +554,17 @@ public final class ServerBlueprintCaptureManager {
     public static final class Result {
 
         private final Status status;
-        private final byte[] qzbp;
         private final ShardStore shards;
+        private final byte[] headerBytes;
 
-        private Result(Status status, byte[] qzbp, ShardStore shards) {
+        private Result(Status status, ShardStore shards, byte[] headerBytes) {
             this.status = status;
-            this.qzbp = qzbp;
             this.shards = shards;
+            this.headerBytes = headerBytes;
         }
 
-        public static Result success(byte[] qzbp, ShardStore shards) {
-            return new Result(Status.SUCCESS, qzbp, shards);
+        public static Result success(ShardStore shards, byte[] headerBytes) {
+            return new Result(Status.SUCCESS, shards, headerBytes);
         }
 
         public static Result failure(Status status) {
@@ -584,16 +579,6 @@ public final class ServerBlueprintCaptureManager {
         }
 
         /**
-         * @return 整份 QZBP 字节
-         *
-         * <p><b>过渡期字段</b>：片路径（{@link #takeShards()}）落地后本方法退役——S7-2b 把网络层
-         * 切到逐片请求/回包时删除它。留着是为了本批"片路径与整份路径逐字节对照"这条验收判据。</p>
-         */
-        public byte[] takeQzbp() {
-            return qzbp;
-        }
-
-        /**
          * 移交片存储的所有权（调用方负责 {@code close}）。
          *
          * @return 成功结果的片存储；失败结果为 null
@@ -601,46 +586,15 @@ public final class ServerBlueprintCaptureManager {
         public ShardStore takeShards() {
             return shards;
         }
-    }
 
-    private static final class LimitedOutputStream extends OutputStream {
-
-        private final long maxBytes;
-        private final ByteArrayOutputStream delegate = new ByteArrayOutputStream();
-        private long size;
-
-        private LimitedOutputStream(long maxBytes) {
-            if (maxBytes < 1L) {
-                throw new IllegalArgumentException("Capture response envelope must be positive");
-            }
-            this.maxBytes = maxBytes;
-        }
-
-        @Override
-        public void write(int value) throws IOException {
-            requireCapacity(1);
-            delegate.write(value);
-            size++;
-        }
-
-        @Override
-        public void write(byte[] bytes, int offset, int length) throws IOException {
-            if (bytes == null || offset < 0 || length < 0 || offset > bytes.length - length) {
-                throw new IndexOutOfBoundsException();
-            }
-            requireCapacity(length);
-            delegate.write(bytes, offset, length);
-            size += length;
-        }
-
-        private void requireCapacity(int additional) throws IOException {
-            if (additional > maxBytes - size) {
-                throw new IOException("QZBP exceeds the Qz-UILib Stream response envelope");
-            }
-        }
-
-        private byte[] toByteArrayOwned() {
-            return delegate.toByteArray();
+        /**
+         * @return QZBP header 字节（客户端组装整份档案时前置）；失败结果为 null
+         *
+         * <p>S7-3 起整份字节不再一次送达——客户端拿到元数据（片数 / 摘要 / header）后逐片拉取。</p>
+         */
+        public byte[] takeHeaderBytes() {
+            return headerBytes == null ? null : headerBytes.clone();
         }
     }
+
 }

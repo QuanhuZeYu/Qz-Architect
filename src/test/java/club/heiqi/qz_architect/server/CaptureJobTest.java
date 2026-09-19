@@ -121,14 +121,14 @@ public class CaptureJobTest {
     public void realJobProducesDecodableBlueprintAndEndsDone() throws IOException {
         StubEnvironment environment = new StubEnvironment();
         Recorder recorder = new Recorder();
-        CaptureJob job = new CaptureJob(request(16), 1L << 20, 64, () -> false, recorder, environment);
+        CaptureJob job = new CaptureJob(request(16), 64, () -> false, recorder, environment);
 
         drive(job, 64);
 
         assertEquals("真实作业必须以 DONE 终结", BlueprintJobStage.DONE, job.stage());
         assertEquals("完成回调必须恰好触发一次", 1, recorder.calls);
         assertEquals(Status.SUCCESS, recorder.result.getStatus());
-        byte[] qzbp = recorder.result.takeQzbp();
+        byte[] qzbp = assemble(recorder.result);
         assertNotNull("成功回执必须带蓝图字节", qzbp);
         assertNotNull("创建扩展点必须收到作业构造的 header", environment.sourceHeader);
 
@@ -154,7 +154,7 @@ public class CaptureJobTest {
     public void shardBytesMatchTheWholeBlueprintCellRegion() throws IOException {
         StubEnvironment environment = new StubEnvironment();
         Recorder recorder = new Recorder();
-        CaptureJob job = new CaptureJob(request(32), 1L << 20, 3, () -> false, recorder, environment);
+        CaptureJob job = new CaptureJob(request(32), 3, () -> false, recorder, environment);
 
         drive(job, 64);
 
@@ -163,19 +163,17 @@ public class CaptureJobTest {
         assertNotNull("成功路径必须移交片存储", shards);
         try {
             assertEquals("32^3 区域 = 8 个 cell，每片 3 个 ⇒ 3 片", 3, shards.shardCount());
-            byte[] whole = recorder.result.takeQzbp();
-            ByteArrayInputStream input = new ByteArrayInputStream(whole);
-            QzbpCodec.readHeader(input, BlueprintDecodePolicy.permissive());
-            byte[] cellRegion = new byte[input.available()];
-            input.read(cellRegion);
-
             ByteArrayOutputStream joined = new ByteArrayOutputStream();
+            byte[] headerBytes = recorder.result.takeHeaderBytes();
+            assertNotNull("成功路径必须移交 header 字节", headerBytes);
+            joined.write(headerBytes, 0, headerBytes.length);
             for (int shard = 0; shard < shards.shardCount(); shard++) {
                 joined.write(ShardHeader.payloadOf(shards.readShardFrame(shard)));
             }
-            assertEquals("片总字节数必须等于 cell 区字节数", cellRegion.length, shards.totalBytes());
-            assertTrue("片拼接必须与整份的 cell 区逐字节一致",
-                java.util.Arrays.equals(cellRegion, joined.toByteArray()));
+            Blueprint decoded = QzbpCodec.read(new ByteArrayInputStream(joined.toByteArray()),
+                BlueprintDecodePolicy.permissive());
+            assertEquals("组装结果必须可解码（header + 全部片）", 32L, decoded.getHeader().getSizeX());
+            assertEquals("32^3 = 8 个 cell", 8L, decoded.getCellCount());
         } finally {
             shards.close();
         }
@@ -185,7 +183,7 @@ public class CaptureJobTest {
     public void chunkLostDuringEncodingIsDetected() throws IOException {
         StubEnvironment environment = new StubEnvironment();
         Recorder recorder = new Recorder();
-        CaptureJob job = new CaptureJob(request(16), 1L << 20, 64, () -> false, recorder, environment);
+        CaptureJob job = new CaptureJob(request(16), 64, () -> false, recorder, environment);
 
         job.step();
         assertEquals("扫描通过后进入逐格编码", BlueprintJobStage.ENCODING, job.stage());
@@ -195,7 +193,7 @@ public class CaptureJobTest {
 
         assertEquals(BlueprintJobStage.FAILED, job.stage());
         assertEquals(Status.CHUNK_UNLOADED, recorder.result.getStatus());
-        assertNull("不得产出残缺蓝图", recorder.result.takeQzbp());
+        assertNull("不得产出残缺蓝图", recorder.result.takeShards());
     }
 
     /**
@@ -214,7 +212,7 @@ public class CaptureJobTest {
     public void cellSpanningTwoChunksChecksBothAndReadsOnlyAfterwards() throws IOException {
         StubEnvironment environment = new StubEnvironment();
         Recorder recorder = new Recorder();
-        CaptureJob job = new CaptureJob(unalignedRequest(), 1L << 20, 64, () -> false, recorder, environment);
+        CaptureJob job = new CaptureJob(unalignedRequest(), 64, () -> false, recorder, environment);
 
         job.step();
         assertEquals("扫描通过后进入逐格编码", BlueprintJobStage.ENCODING, job.stage());
@@ -227,7 +225,7 @@ public class CaptureJobTest {
         assertEquals(BlueprintJobStage.FAILED, job.stage());
         assertEquals(Status.CHUNK_UNLOADED, recorder.result.getStatus());
         assertEquals("区块未确认前不得读世界", readsBefore, environment.sourceReads);
-        assertNull("不得产出残缺蓝图", recorder.result.takeQzbp());
+        assertNull("不得产出残缺蓝图", recorder.result.takeShards());
     }
 
     /**
@@ -241,7 +239,7 @@ public class CaptureJobTest {
     public void cellSpanStartChunkIsCheckedDuringEncoding() throws IOException {
         StubEnvironment environment = new StubEnvironment();
         Recorder recorder = new Recorder();
-        CaptureJob job = new CaptureJob(startAlignedRequest(), 1L << 20, 64, () -> false, recorder, environment);
+        CaptureJob job = new CaptureJob(startAlignedRequest(), 64, () -> false, recorder, environment);
 
         job.step();
         assertEquals("扫描通过后进入逐格编码", BlueprintJobStage.ENCODING, job.stage());
@@ -253,7 +251,7 @@ public class CaptureJobTest {
         assertEquals(BlueprintJobStage.FAILED, job.stage());
         assertEquals(Status.CHUNK_UNLOADED, recorder.result.getStatus());
         assertEquals("区块未确认前不得读世界", readsBefore, environment.sourceReads);
-        assertNull("不得产出残缺蓝图", recorder.result.takeQzbp());
+        assertNull("不得产出残缺蓝图", recorder.result.takeShards());
     }
 
     /** 起点落在区块边界的 16³ 请求：世界范围 15..30，起点格横跨区块 0 与 1。 */
@@ -280,13 +278,13 @@ public class CaptureJobTest {
         StubEnvironment environment = new StubEnvironment();
         environment.chunksLoaded = false;
         Recorder recorder = new Recorder();
-        CaptureJob job = new CaptureJob(request(16), 1L << 20, 64, () -> false, recorder, environment);
+        CaptureJob job = new CaptureJob(request(16), 64, () -> false, recorder, environment);
 
         drive(job, 8);
 
         assertEquals(BlueprintJobStage.FAILED, job.stage());
         assertEquals(Status.CHUNK_UNLOADED, recorder.result.getStatus());
-        assertNull("失败回执不得带字节", recorder.result.takeQzbp());
+        assertNull("失败回执不得带片存储", recorder.result.takeShards());
     }
 
     /** 区块提供者缺失：同样落 CHUNK_UNLOADED（与「查询不到区块」区分在端口内部，行为与既有实现一致）。 */
@@ -295,7 +293,7 @@ public class CaptureJobTest {
         StubEnvironment environment = new StubEnvironment();
         environment.providerAvailable = false;
         Recorder recorder = new Recorder();
-        CaptureJob job = new CaptureJob(request(16), 1L << 20, 64, () -> false, recorder, environment);
+        CaptureJob job = new CaptureJob(request(16), 64, () -> false, recorder, environment);
 
         drive(job, 8);
 
@@ -309,7 +307,7 @@ public class CaptureJobTest {
         StubEnvironment environment = new StubEnvironment();
         environment.scopeFailure = Status.WORLD_CHANGED;
         Recorder recorder = new Recorder();
-        CaptureJob job = new CaptureJob(request(16), 1L << 20, 64, () -> false, recorder, environment);
+        CaptureJob job = new CaptureJob(request(16), 64, () -> false, recorder, environment);
 
         drive(job, 8);
 
@@ -328,12 +326,29 @@ public class CaptureJobTest {
         StubEnvironment environment = new StubEnvironment();
         Recorder recorder = new Recorder();
         AtomicBoolean cancelled = new AtomicBoolean(true);
-        CaptureJob job = new CaptureJob(request(16), 1L << 20, 64, cancelled::get, recorder, environment);
+        CaptureJob job = new CaptureJob(request(16), 64, cancelled::get, recorder, environment);
 
         drive(job, 8);
 
         assertEquals(BlueprintJobStage.CANCELLED, job.stage());
         assertEquals("当前口径：取消不回报终态（留待协议批次）", 0, recorder.calls);
+    }
+
+    /** S7-3：整份路径已退役，测试从片存储 + header 组装整份 QZBP（并回收片存储）。 */
+    private static byte[] assemble(ServerBlueprintCaptureManager.Result result) throws IOException {
+        ShardStore shards = result.takeShards();
+        byte[] headerBytes = result.takeHeaderBytes();
+        assertTrue("成功结果必须带片存储与 header", shards != null && headerBytes != null);
+        try {
+            ByteArrayOutputStream joined = new ByteArrayOutputStream();
+            joined.write(headerBytes, 0, headerBytes.length);
+            for (int shard = 0; shard < shards.shardCount(); shard++) {
+                joined.write(ShardHeader.payloadOf(shards.readShardFrame(shard)));
+            }
+            return joined.toByteArray();
+        } finally {
+            shards.close();
+        }
     }
 
     /** 推着真实作业跑到终态；上限只用于防止「永远推进不了」把测试挂死。 */

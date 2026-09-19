@@ -91,7 +91,7 @@ public final class QzbpBinaryCodec {
         VarInts.writeVarUInt63(output, header.getOriginZ() + 1L);
     }
 
-    static void writeLatestHeader(BlueprintHeader header, OutputStream output) throws IOException {
+    public static void writeLatestHeader(BlueprintHeader header, OutputStream output) throws IOException {
         Objects.requireNonNull(header, "header");
         Objects.requireNonNull(output, "output");
         writeHeader(output, header);

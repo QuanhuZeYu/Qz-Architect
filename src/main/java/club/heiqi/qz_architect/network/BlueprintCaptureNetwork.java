@@ -10,6 +10,7 @@ import club.heiqi.qz_architect.server.ServerBlueprintCaptureManager;
 import club.heiqi.uilib.net.api.NetBody;
 import club.heiqi.uilib.net.api.NetEndpointId;
 import club.heiqi.uilib.net.api.NetRequest;
+import club.heiqi.qz_architect.blueprint.transfer.ShardHeader;
 import club.heiqi.uilib.net.api.NetResponse;
 import club.heiqi.uilib.net.api.NetService;
 import club.heiqi.uilib.net.api.NetStreamCall;
@@ -60,15 +61,22 @@ public final class BlueprintCaptureNetwork {
                 return;
             }
             try {
-                if (response.isOk() && response.getContentType().isBinary()) {
-                    completion.complete(requestId, Status.SUCCESS, response.getBody().getBytes(), null);
+                if (!response.isOk() || !response.getContentType().isBinary()) {
+                    completion.complete(
+                        requestId,
+                        Status.fromWire(response.getBody().asUtf8String()),
+                        null,
+                        null);
                     return;
                 }
-                completion.complete(
-                    requestId,
-                    Status.fromWire(response.getBody().asUtf8String()),
-                    null,
-                    null);
+                BlueprintCaptureProtocol.CaptureMetadata metadata =
+                    BlueprintCaptureProtocol.decodeMetadata(response.getBody().getBytes());
+                if (metadata.getRequestId() != requestId) {
+                    completion.complete(requestId, Status.NETWORK_FAILED, null,
+                        new IOException("Capture metadata request id mismatch"));
+                    return;
+                }
+                fetchShard(metadata, 0, assembledBuffer(metadata), completion);
             } catch (IOException | RuntimeException invalidResponse) {
                 completion.complete(requestId, Status.NETWORK_FAILED, null, invalidResponse);
             }
@@ -80,6 +88,79 @@ public final class BlueprintCaptureNetwork {
                 return call.cancel();
             }
         };
+    }
+
+    /**
+     * 组装缓冲：QZBP header 在前，其后逐片追加 cell 字节（S7-3）。
+     *
+     * <p>整份字节不再一次送达——用户 2026-09-19 裁定「每片一次 request/response」；全部片到齐后
+     * 按元数据里的整份摘要（SHA-256）做整体校验，不一致整体丢弃，不产出半成品档案。</p>
+     */
+    private static java.io.ByteArrayOutputStream assembledBuffer(
+        BlueprintCaptureProtocol.CaptureMetadata metadata) {
+        java.io.ByteArrayOutputStream assembled = new java.io.ByteArrayOutputStream();
+        byte[] headerBytes = metadata.getHeaderBytes();
+        assembled.write(headerBytes, 0, headerBytes.length);
+        return assembled;
+    }
+
+    /**
+     * 拉取第 {@code shardIndex} 片；到齐后整体校验并回报。
+     *
+     * <p>片级重传与退避、断点续收属 S7-4；本批先把"逐片 + 组装 + 整体校验"跑通。任一环节失败都
+     * 以 {@code NETWORK_FAILED} 收口，不把半成品交给上层。</p>
+     */
+    private static void fetchShard(
+        final BlueprintCaptureProtocol.CaptureMetadata metadata,
+        final int shardIndex,
+        final java.io.ByteArrayOutputStream assembled,
+        final Completion completion) {
+        final long requestId = metadata.getRequestId();
+        if (shardIndex >= metadata.getShardCount()) {
+            byte[] bytes = assembled.toByteArray();
+            if (!java.util.Arrays.equals(sha256(bytes), metadata.getDigest())) {
+                completion.complete(requestId, Status.NETWORK_FAILED, null,
+                    new IOException("Assembled blueprint digest does not match"));
+                return;
+            }
+            completion.complete(requestId, Status.SUCCESS, bytes, null);
+            return;
+        }
+        final NetStreamCall shardCall;
+        try {
+            shardCall = endpoint.call(NetRequest.binary(BlueprintCaptureProtocol.encodeShardRequest(
+                new BlueprintCaptureProtocol.ShardRequest(requestId, shardIndex))));
+        } catch (IOException failure) {
+            completion.complete(requestId, Status.NETWORK_FAILED, null, failure);
+            return;
+        }
+        shardCall.future().whenCompleteAsync((response, failure) -> {
+            if (failure != null) {
+                completion.complete(requestId, Status.NETWORK_FAILED, null, failure);
+                return;
+            }
+            try {
+                if (!response.isOk() || !response.getContentType().isBinary()) {
+                    completion.complete(requestId, Status.NETWORK_FAILED, null,
+                        new IOException("Capture shard " + shardIndex + " was rejected"));
+                    return;
+                }
+                byte[] payload = ShardHeader.payloadOf(response.getBody().getBytes());
+                assembled.write(payload, 0, payload.length);
+            } catch (IOException | RuntimeException invalidShard) {
+                completion.complete(requestId, Status.NETWORK_FAILED, null, invalidShard);
+                return;
+            }
+            fetchShard(metadata, shardIndex + 1, assembled, completion);
+        }, NetService.mainThreadExecutor(NetSide.CLIENT));
+    }
+
+    private static byte[] sha256(byte[] bytes) {
+        try {
+            return java.security.MessageDigest.getInstance("SHA-256").digest(bytes);
+        } catch (java.security.NoSuchAlgorithmException impossible) {
+            throw new IllegalStateException("SHA-256 must be available", impossible);
+        }
     }
 
     private static void handleRequest(
@@ -114,7 +195,6 @@ public final class BlueprintCaptureNetwork {
                 ServerBlueprintCaptureManager.getInstance().submit(
                     (EntityPlayerMP) sender,
                     decoded,
-                    STREAM_API_MAX_BYTES,
                     new ServerBlueprintCaptureManager.Cancellation() {
 
                         @Override
@@ -128,14 +208,25 @@ public final class BlueprintCaptureNetwork {
                         public void complete(ServerBlueprintCaptureManager.Result result) {
                             try {
                                 if (result.getStatus() == Status.SUCCESS) {
-                                    context.reply(NetResponse.binary(result.takeQzbp()));
+                                    // S7-3：整份字节不再一次送达——回元数据（片数 / 整份摘要 / header），
+                                    // 客户端据此逐片拉取并在本地组装
+                                    ServerBlueprintCaptureManager registry =
+                                        ServerBlueprintCaptureManager.getInstance();
+                                    context.reply(NetResponse.binary(BlueprintCaptureProtocol.encodeMetadata(
+                                        new BlueprintCaptureProtocol.CaptureMetadata(
+                                            decoded.getRequestId(),
+                                            registry.retainedShardCount(),
+                                            registry.retainedDigest(),
+                                            result.takeHeaderBytes()))));
                                 } else {
                                     replyFailure(context, result.getStatus());
                                 }
-                            } catch (RuntimeException failure) {
+                            } catch (IOException | RuntimeException failure) {
                                 QzArchitect.LOG.error("Could not reply to server-authoritative capture "
                                     + decoded.getRequestId(), failure);
-                                failContext(context, failure);
+                                failContext(context, failure instanceof RuntimeException
+                                    ? (RuntimeException) failure
+                                    : new IllegalStateException(failure));
                             }
                         }
                     });

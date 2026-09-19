@@ -31,6 +31,10 @@ public final class BlueprintCaptureProtocol {
     /** 片请求的帧版本（用户 2026-09-19 裁定：每片一次 request/response）。 */
     private static final int SHARD_VERSION = 1;
 
+    /** 捕获元数据帧的魔数（"QZCM"）：捕获完成后的第一响应，替代原来的整份字节。 */
+    private static final int META_MAGIC = 0x515A434D;
+    private static final int META_VERSION = 1;
+
     private BlueprintCaptureProtocol() {}
 
     public enum Status {
@@ -166,6 +170,108 @@ public final class BlueprintCaptureProtocol {
         public long getOriginZ() {
             return originZ;
         }
+    }
+
+    /**
+     * 捕获元数据：捕获完成后的第一响应（S7-3）。
+     *
+     * <p>整份字节不再一次送达——客户端拿到元数据后逐片拉取、在本地组装并做整体校验。
+     * 元数据携带三样客户端必需的信息：片数、整份摘要（SHA-256，组装后校验）、QZBP header 字节
+     * （组装时前置，因为片载荷只承载 cell 字节）。</p>
+     */
+    public static final class CaptureMetadata {
+
+        private final long requestId;
+        private final int shardCount;
+        private final byte[] digest;
+        private final byte[] headerBytes;
+
+        public CaptureMetadata(long requestId, int shardCount, byte[] digest, byte[] headerBytes) {
+            if (requestId <= 0L) {
+                throw new IllegalArgumentException("Capture metadata id must be positive");
+            }
+            if (shardCount < 0) {
+                throw new IllegalArgumentException("Shard count must not be negative");
+            }
+            if (digest == null || digest.length == 0) {
+                throw new IllegalArgumentException("Capture metadata digest must not be empty");
+            }
+            if (headerBytes == null) {
+                throw new IllegalArgumentException("Capture metadata header must not be null");
+            }
+            this.requestId = requestId;
+            this.shardCount = shardCount;
+            this.digest = digest.clone();
+            this.headerBytes = headerBytes.clone();
+        }
+
+        public long getRequestId() {
+            return requestId;
+        }
+
+        public int getShardCount() {
+            return shardCount;
+        }
+
+        public byte[] getDigest() {
+            return digest.clone();
+        }
+
+        public byte[] getHeaderBytes() {
+            return headerBytes.clone();
+        }
+    }
+
+    public static byte[] encodeMetadata(CaptureMetadata metadata) throws IOException {
+        Objects.requireNonNull(metadata, "metadata");
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        DataOutputStream output = new DataOutputStream(bytes);
+        output.writeInt(META_MAGIC);
+        output.writeByte(META_VERSION);
+        output.writeLong(metadata.getRequestId());
+        output.writeInt(metadata.getShardCount());
+        byte[] digest = metadata.getDigest();
+        output.writeInt(digest.length);
+        output.write(digest);
+        byte[] headerBytes = metadata.getHeaderBytes();
+        output.writeInt(headerBytes.length);
+        output.write(headerBytes);
+        output.flush();
+        return bytes.toByteArray();
+    }
+
+    public static CaptureMetadata decodeMetadata(byte[] frame) throws IOException {
+        Objects.requireNonNull(frame, "frame");
+        DataInputStream input = new DataInputStream(new ByteArrayInputStream(frame));
+        if (input.readInt() != META_MAGIC) {
+            throw new IOException("Invalid capture metadata magic");
+        }
+        int version = input.readUnsignedByte();
+        if (version != META_VERSION) {
+            throw new IOException("Unsupported capture metadata version: " + version);
+        }
+        long requestId = input.readLong();
+        int shardCount = input.readInt();
+        byte[] digest = readBlock(input, "digest");
+        byte[] headerBytes = readBlock(input, "header");
+        if (input.read() != -1) {
+            throw new IOException("Capture metadata has trailing bytes");
+        }
+        try {
+            return new CaptureMetadata(requestId, shardCount, digest, headerBytes);
+        } catch (IllegalArgumentException failure) {
+            throw new IOException("Invalid capture metadata", failure);
+        }
+    }
+
+    private static byte[] readBlock(DataInputStream input, String what) throws IOException {
+        int length = input.readInt();
+        if (length <= 0 || length > input.available()) {
+            throw new IOException("Capture metadata " + what + " length is invalid");
+        }
+        byte[] bytes = new byte[length];
+        input.readFully(bytes);
+        return bytes;
     }
 
     /**

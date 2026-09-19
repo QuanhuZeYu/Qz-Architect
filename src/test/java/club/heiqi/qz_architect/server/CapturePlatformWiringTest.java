@@ -6,6 +6,7 @@ import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
 import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
 import java.lang.reflect.Field;
 import java.lang.reflect.Proxy;
 import java.net.Proxy.Type;
@@ -22,6 +23,8 @@ import club.heiqi.qz_architect.blueprint.capture.BlueprintCaptureAdapter;
 import club.heiqi.qz_architect.blueprint.capture.BlueprintCaptureAdapters;
 import club.heiqi.qz_architect.blueprint.io.BlueprintDecodePolicy;
 import club.heiqi.qz_architect.blueprint.io.QzbpCodec;
+import club.heiqi.qz_architect.blueprint.transfer.ShardHeader;
+import club.heiqi.qz_architect.blueprint.transfer.ShardStore;
 import club.heiqi.qz_architect.blueprint.model.Blueprint;
 import club.heiqi.qz_architect.integration.minecraft.VanillaWorldCaptureAdapter;
 import club.heiqi.qz_architect.network.BlueprintCaptureProtocol.Request;
@@ -126,7 +129,7 @@ public class CapturePlatformWiringTest {
         Recorder recorder = new Recorder();
 
         ServerBlueprintCaptureManager.getInstance()
-            .submit(player, request(), 1L << 20, () -> false, recorder);
+            .submit(player, request(), () -> false, recorder);
 
         assertEquals("拒绝必须同步回执", 1, recorder.calls);
         assertEquals(Status.WORLD_CHANGED, recorder.result.getStatus());
@@ -163,7 +166,7 @@ public class CapturePlatformWiringTest {
         try {
             Recorder recorder = new Recorder();
             ServerBlueprintCaptureManager.getInstance()
-                .submit(validPlayer(), request(), 1L << 20, () -> false, recorder);
+                .submit(validPlayer(), request(), () -> false, recorder);
 
             assertEquals("必须同步给出回执", 1, recorder.calls);
             assertEquals("无人接管必须如实失败", Status.CAPTURE_FAILED, recorder.result.getStatus());
@@ -187,7 +190,7 @@ public class CapturePlatformWiringTest {
             Recorder recorder = new Recorder();
             ServerBlueprintCaptureManager manager = ServerBlueprintCaptureManager.getInstance();
 
-            manager.submit(validPlayer(), request(32), 1L << 20, () -> false, recorder);
+            manager.submit(validPlayer(), request(32), () -> false, recorder);
             assertEquals("受理后不得同步回执", 0, recorder.calls);
 
             int ticks = 0;
@@ -199,7 +202,7 @@ public class CapturePlatformWiringTest {
             assertEquals(Status.SUCCESS, recorder.result.getStatus());
             assertTrue("32³（16 区块 + 8 cell）必须在上限 tick 内完成，实测 " + ticks, ticks <= 12);
 
-            byte[] qzbp = recorder.result.takeQzbp();
+            byte[] qzbp = assemble(recorder.result);
             Blueprint decoded = QzbpCodec.read(
                 new ByteArrayInputStream(qzbp), BlueprintDecodePolicy.permissive());
             assertEquals("解码尺寸必须与请求一致", 32L, decoded.getHeader().getSizeX());
@@ -226,7 +229,7 @@ public class CapturePlatformWiringTest {
             Recorder recorder = new Recorder();
             ServerBlueprintCaptureManager manager = ServerBlueprintCaptureManager.getInstance();
 
-            manager.submit(validPlayer(), request(), 1L << 20, () -> false, recorder);
+            manager.submit(validPlayer(), request(), () -> false, recorder);
             for (int i = 0; i < 3; i++) {
                 manager.onServerTick(tick(TickEvent.Phase.END));
             }
@@ -255,7 +258,7 @@ public class CapturePlatformWiringTest {
             Recorder recorder = new Recorder();
             ServerBlueprintCaptureManager manager = ServerBlueprintCaptureManager.getInstance();
 
-            manager.submit(validPlayer(), request(), 1L << 20, () -> false, recorder);
+            manager.submit(validPlayer(), request(), () -> false, recorder);
             assertEquals("受理后不得同步回执", 0, recorder.calls);
 
             manager.onServerStopping();
@@ -278,7 +281,7 @@ public class CapturePlatformWiringTest {
         try {
             Recorder recorder = new Recorder();
             ServerBlueprintCaptureManager.getInstance().submit(
-                validPlayer(), bounds(0, 255, 0, 0, 255, 0), 1L << 20, () -> false, recorder);
+                validPlayer(), bounds(0, 255, 0, 0, 255, 0), () -> false, recorder);
 
             assertEquals("y=255 必须被受理", Status.CAPTURE_FAILED, recorder.result.getStatus());
         } finally {
@@ -295,7 +298,6 @@ public class CapturePlatformWiringTest {
             ServerBlueprintCaptureManager.getInstance().submit(
                 validPlayer(),
                 bounds(-30_000_000, 0, -30_000_000, -30_000_000, 0, -30_000_000),
-                1L << 20,
                 () -> false,
                 recorder);
 
@@ -316,7 +318,7 @@ public class CapturePlatformWiringTest {
             Recorder recorder = new Recorder();
 
             ServerBlueprintCaptureManager.getInstance()
-                .submit(player, bounds(0, 0, 0, 30_000_000, 15, 15), 1L << 20, () -> false, recorder);
+                .submit(player, bounds(0, 0, 0, 30_000_000, 15, 15), () -> false, recorder);
 
             assertEquals(Status.WORLD_CHANGED, recorder.result.getStatus());
         } finally {
@@ -331,7 +333,7 @@ public class CapturePlatformWiringTest {
         try {
             Recorder recorder = new Recorder();
             ServerBlueprintCaptureManager.getInstance()
-                .submit(validPlayer(), bounds(0, 0, 0, 30_000_000, 15, 15), 1L << 20, () -> false, recorder);
+                .submit(validPlayer(), bounds(0, 0, 0, 30_000_000, 15, 15), () -> false, recorder);
 
             assertEquals(Status.INVALID_REQUEST, recorder.result.getStatus());
         } finally {
@@ -350,7 +352,7 @@ public class CapturePlatformWiringTest {
         try {
             Recorder recorder = new Recorder();
             ServerBlueprintCaptureManager.getInstance()
-                .submit(validPlayer(), bounds(0, 0, 0, 15, 15, 15), 1L << 20, () -> false, recorder);
+                .submit(validPlayer(), bounds(0, 0, 0, 15, 15, 15), () -> false, recorder);
 
             assertEquals("y=0 起点必须被受理", Status.CAPTURE_FAILED, recorder.result.getStatus());
         } finally {
@@ -369,7 +371,7 @@ public class CapturePlatformWiringTest {
             Recorder recorder = new Recorder();
 
             ServerBlueprintCaptureManager.getInstance()
-                .submit(player, request(), 1L << 20, () -> false, recorder);
+                .submit(player, request(), () -> false, recorder);
 
             assertEquals("房主名比对必须忽略大小写", Status.CAPTURE_FAILED, recorder.result.getStatus());
         } finally {
@@ -628,6 +630,23 @@ public class CapturePlatformWiringTest {
         setField(player, EntityPlayerMP.class, "mcServer", server);
         server.manager().playerEntityList.add(player);
         return player;
+    }
+
+    /** S7-3：整份路径已退役，测试从片存储 + header 组装整份 QZBP（并回收片存储）。 */
+    private static byte[] assemble(ServerBlueprintCaptureManager.Result result) throws Exception {
+        ShardStore shards = result.takeShards();
+        byte[] headerBytes = result.takeHeaderBytes();
+        assertTrue("成功结果必须带片存储与 header", shards != null && headerBytes != null);
+        try {
+            ByteArrayOutputStream joined = new ByteArrayOutputStream();
+            joined.write(headerBytes, 0, headerBytes.length);
+            for (int shard = 0; shard < shards.shardCount(); shard++) {
+                joined.write(ShardHeader.payloadOf(shards.readShardFrame(shard)));
+            }
+            return joined.toByteArray();
+        } finally {
+            shards.close();
+        }
     }
 
     /** 用接口代理造区块提供者：只有 {@code chunkExists} 有语义，其余方法返回类型默认值。 */
