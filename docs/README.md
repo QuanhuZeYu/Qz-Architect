@@ -31,5 +31,5 @@
 - 完整构建（代码改动的交付门槛）：`gradlew.bat build`（Windows）/ `./gradlew build`（Unix），经仓库自带 wrapper 执行，不使用系统 Gradle。
 - 单测入口：`gradlew.bat test`（JUnit 4，测试类位于 `src/test/java`）；代码改动以完整 `build` 作为交付门槛（见 [AGENTS.md](../AGENTS.md)「工作方式与验证」）。实机运行（`runClient`/`runServer`）与发布仍交用户或 CI。
 - **本仓没有配置 git remote，也没有 Actions 运行史：`.github/workflows/` 下的工作流未在本仓实跑**——分支构建（`branch-ci.yml`）与发布（`release-tags.yml`）共用 `.github/actions/verify` 这一份验证定义（`setupCIWorkspace` → `test` → `check` → `build`，外加注入版本的源码与主 JAR 校验）；发布 workflow 保持手动触发，并以守卫步骤明确「发布渠道与仓库所有权未确认，本 run 不代表已发布」。**构建与 CI 结论一律以本机 `gradlew.bat build` 为准**，未执行的工作流不得写成通过。
-- 运行依赖：Qz-UILib 经 `libs/qz_uilib-4.10.1-4-0.1+4407c6054d-dev.jar` 本地文件以 `devOnlyNonPublishable` 消费（该件是 Qz-UILib 4.10.1 的 dev 资产），不 shadow、不 relocate、不内嵌进产物；运行期由整合包提供。`@Mod` 依赖下界与本件同源，版本区间见[根 README](../README.md)。
+- 运行依赖：Qz-UILib 经 `libs/qz_uilib-4.11.0-4-0.18+b8fad08e0d-dirty-dev.jar` 本地文件以 `devOnlyNonPublishable` 消费（该件是 Qz-UILib commit `b8fad08e` 的本机构建，4.11.0 tag 之后 18 个提交），不 shadow、不 relocate、不内嵌进产物；运行期由整合包提供。`@Mod` 依赖下界与本件同源，版本区间见[根 README](../README.md)。
 - 实机运行（`runClient`/`runServer`）与发布动作交用户或 CI，agent 不自动执行。

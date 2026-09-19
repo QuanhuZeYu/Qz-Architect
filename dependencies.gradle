@@ -44,21 +44,18 @@ dependencies {
     // 4.10.0 起改用 libs 目录本地 devjar，不再经 JitPack 解析。
     //
     // ⚠ 当前件是【本地开发构建件】，不是 Release 资产（用户裁定「暂不发布，继续本地开发」）：
-    //   来源 = Qz-UILib commit 4407c605 的本机构建（配置层新增 FieldType.INTEGER）。
-    //   jar 内 mcmod.info version = 4.10.1-4-0.1+4407c6054d（GitVersion 形态，非 tag 构建）。
-    // 为什么 @Mod 下界仍写 [4.10.0,5.0.0)：本件版本号落在该区间内，实机（runClient / runServer）
-    //   才能通过 FML 的依赖检查。但源码已开始使用 INTEGER（4.11.0-beta.1 才提供的 API），
-    //   因此当前构成一个【已知且刻意保留的临时假兼容窗口】：本版 Qz-Architect 配 4.10.0 的
-    //   UILib 会在运行期 NoClassDefFoundError。该窗口只存在于本地开发期——本版不发布。
-    // 【删除条件与时机】Qz-UILib 发布 4.11.0-beta.1 后：换用其 Release 资产（改下面两行文件名）、
-    //   把 @Mod 下界与 QzArchitect.java 的 required-after 一并抬到 [4.11.0-beta.1,5.0.0)、
-    //   并删除本段临时说明与 libs/ 下的本地件。
+    //   来源 = Qz-UILib commit b8fad08e 的本机构建（4.11.0 tag 之后 18 个提交：headless 设施收口 +
+    //   4.11.1 的 devtools 打包边界与生产日志写法）。
+    //   jar 内 mcmod.info version = 4.11.0-4-0.18+b8fad08e0d（GitVersion 形态，非 tag 构建）。
+    // 为什么 @Mod 下界抬到 [4.11.0,5.0.0)：4.11.0 含公共面删除与签名变更（FontRuntimeSettings 访问器
+    //   改名、SceneRuntime 构造器与 SceneHostAssembly.assemble 签名变更、picker 字号解析收敛到唯一出口），
+    //   UILib 自己的 acceptableRemoteVersions 亦为 [4.11.0,4.12.0)——4.11.x 与 4.10.x 及更早不承诺混用，
+    //   客户端/服务端需成对升级。依赖件与声明区间两处必须同刀改（AGENTS.md 项目边界）。
     // 集成与发布一律以 Qz-UILib Release 页登记的资产哈希为准——哈希台账不进本文件。
-    // 回退方式：从 Qz-UILib Release 页取回 4.10.0 资产（qz_uilib-4.10.0-dev.jar）放回 libs/、
-    //   改回下面两行的文件名；回退后源码不得使用 INTEGER 相关 API（否则无法编译）。
-    //   （4.10.0 资产已于本轮按用户确认从 libs/ 删除，故回退需先取件。）
-    devOnlyNonPublishable(project.files("libs/qz_uilib-4.10.1-4-0.1+4407c6054d-dev.jar"))
-    testImplementation(project.files("libs/qz_uilib-4.10.1-4-0.1+4407c6054d-dev.jar"))
+    // 回退方式：从 Qz-UILib Release 页取回 4.10.x 资产放回 libs/、改回下面两行的文件名，并把 @Mod 下界
+    //   降回 [4.10.0,5.0.0)；回退后源码不得使用 4.11 起的公共面（否则无法编译）。
+    devOnlyNonPublishable(project.files("libs/qz_uilib-4.11.0-4-0.18+b8fad08e0d-dirty-dev.jar"))
+    testImplementation(project.files("libs/qz_uilib-4.11.0-4-0.18+b8fad08e0d-dirty-dev.jar"))
 
     testImplementation("junit:junit:4.13.2")
 }

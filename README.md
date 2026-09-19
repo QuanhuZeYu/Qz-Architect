@@ -8,7 +8,7 @@ Qz-Architect 是面向 `Minecraft 1.7.10 + Forge 10.13.4.1614 + GTNH` 的**蓝�
 
 ### 运行依赖
 
-- **Qz-UILib**：硬依赖，运行期由整合包提供，发布包不内嵌；`@Mod` 依赖声明为 `required-after:qz_uilib@[4.10.0,5.0.0)`，开发期消费 `libs/qz_uilib-4.10.1-4-0.1+4407c6054d-dev.jar`（Qz-UILib 4.10.1 的 dev 资产；声明下界仍是 4.10.0）——依赖件与声明区间两处改版必须同改。
+- **Qz-UILib**：硬依赖，运行期由整合包提供，发布包不内嵌；`@Mod` 依赖声明为 `required-after:qz_uilib@[4.11.0,5.0.0)`，开发期消费 `libs/qz_uilib-4.11.0-4-0.18+b8fad08e0d-dirty-dev.jar`（Qz-UILib commit `b8fad08e` 的本机构建，4.11.0 tag 之后 18 个提交）——依赖件与声明区间两处改版必须同改，4.11.x 与 4.10.x 不承诺混用。
 - **Minecraft 1.7.10、Forge 10.13.4.1614、MCP stable_12、GTNH 2.9.0-beta-3**。
 - 开发 JDK 25 搭配 `enableModernJavaSyntax = jabel`，产物保持 Java 8 bytecode。
 - 依赖方向固定为 `Qz-Architect -> Qz-UILib`，不建立反向依赖。
