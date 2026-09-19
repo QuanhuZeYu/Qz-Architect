@@ -1099,6 +1099,8 @@ public class PlacementPlatformWiringTest {
         manager().operate(player, OperationRequest.of(id, Operation.REMOVE), removed);
         assertEquals("前置：移除必须被受理", Status.SUCCESS, removed.status());
         assertFalse("前置：必须有在途作业", jobsOf(manager()).isEmpty());
+        assertEquals("前置：盘上必须有一份档案（否则这条断言没有区分力）", 1,
+            ProjectionStore.loadAll(dir).size());
 
         ReceiptRecorder cancelled = new ReceiptRecorder();
         manager().operate(player, OperationRequest.of(id, Operation.CANCEL), cancelled);
@@ -1106,6 +1108,10 @@ public class PlacementPlatformWiringTest {
         assertEquals("取消必须成功", Status.SUCCESS, cancelled.status());
         assertTrue("投影必须从表里消失", projectionsOf(manager()).isEmpty());
         assertTrue("取消后不得留下在途作业", jobsOf(manager()).isEmpty());
+        // 驱动一段 tick：若将来"写回"挪到异步收口路径（作业被别的路径重新落盘），这里会立刻抓到
+        for (int tick = 0; tick < 64; tick++) {
+            manager().onServerTick(tick());
+        }
         assertTrue("磁盘上不得留下档案（否则重启后复活）",
             ProjectionStore.loadAll(dir).isEmpty());
     }

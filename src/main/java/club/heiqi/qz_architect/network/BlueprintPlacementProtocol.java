@@ -290,9 +290,16 @@ public final class BlueprintPlacementProtocol {
     /**
      * 一次投影操作。
      *
-     * <p>参数按操作码取用：{@link Operation#FILL} 带批次号；{@link Operation#MOVE} 带新锚点与姿态；
+     * <p>参数按操作码取用：{@link Operation#FILL} 带批次号；{@link Operation#MOVE} 带新锚点；
      * 其余无参数。<b>不用"万能参数块"</b>：每个操作该带什么由业务定，多带的字段只会让"服务端是否该读它"
      * 变成没人能回答的问题。</p>
+     *
+     * <p><b>已知偏差（待用户裁定）</b>：MOVE 线上仍带 {@code transform} 与 {@code layer} 两段，
+     * 但服务端<b>不消费</b>它们——移动只改位置，目标姿态与层规格一律取投影当前值（见
+     * {@code ServerProjectionRegistry.move}）。仓内唯一发送方恒回传视图读到的投影当前值，故当前无
+     * 运行时差异；第三方客户端若指望"移动顺带换姿态"会被静默忽略，与蓝图 §3.3「拒绝必须带原因、
+     * 不得静默丢弃」有张力。是否把这两个字段从 MOVE 请求移除属 wire 语义变更，按 {@code AGENTS.md}
+     * 需用户确认（独立审查第 60 路 R60-O2 登记）。</p>
      */
     public static final class OperationRequest {
 
@@ -312,8 +319,8 @@ public final class BlueprintPlacementProtocol {
          * @param originX      新锚点 X（仅 MOVE 使用）
          * @param originY      新锚点 Y（仅 MOVE 使用）
          * @param originZ      新锚点 Z（仅 MOVE 使用）
-         * @param transform    新姿态（仅 MOVE 使用）
-         * @param layer        新层规格（仅 MOVE 使用；null 表示满域）
+         * @param transform    姿态（仅 MOVE 分支使用；服务端已不消费，见类注释"已知偏差"）
+         * @param layer        层规格（同上；null 表示满域）
          */
         public OperationRequest(
             long projectionId,
@@ -365,7 +372,8 @@ public final class BlueprintPlacementProtocol {
         /**
          * 移动操作的便捷构造。
          *
-         * @param layer 新层规格；null 表示满域
+         * @param transform 姿态；仅随线上格式传，服务端不消费（移动只改位置，见类注释"已知偏差"）
+         * @param layer     层规格；服务端同样不消费；null 表示满域
          */
         public static OperationRequest move(
             long projectionId,
@@ -406,7 +414,7 @@ public final class BlueprintPlacementProtocol {
             return transform;
         }
 
-        /** @return 新层规格；null 表示满域 */
+        /** @return 层规格；null 表示满域（MOVE 场景下服务端不消费，见类注释"已知偏差"） */
         public LayerSpan getLayer() {
             return layer;
         }

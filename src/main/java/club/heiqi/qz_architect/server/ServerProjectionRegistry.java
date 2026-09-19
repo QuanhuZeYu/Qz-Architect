@@ -591,7 +591,8 @@ public final class ServerProjectionRegistry {
         // 投影消失」被撤销（独立审查第 59 路探针实测：本仓 files=1 state=MARKED，上一提交 files=0）。
         // 归一同时消除了"先删档"原本要避免的僵尸：接手后状态是 MARKED、执行器已拔、世界已按作业
         // 自己的中止语义处理（建造保留已写、移除 / 移动整份还原），删档失败时"表里 / 盘上 / 内存"
-        // 三者一致，玩家可以重试取消或直接重填。
+        // 三者一致，玩家可以重试取消或直接重填（归一自身的落盘若也失败，盘上会停在受理时的
+        // 在途态——由下次装载的归一收口，语义无害：第 60 路 R60-O4 登记的注释精度）。
         abortInFlight(projection);
         if (!ProjectionStore.delete(worldDirectory, projection.getId())) {
             receiptQuietly(sink, operationReceipt(
