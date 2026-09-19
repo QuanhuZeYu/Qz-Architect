@@ -7,6 +7,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.TimeUnit;
+import java.util.Objects;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -365,23 +366,21 @@ public final class BlueprintCaptureNetwork {
      * <p>承载仍是同一条流端点——片语义与承载解耦（用户 2026-09-19 裁定：每片一次 request/response）。
      * 请求 id 不匹配 / 没有保留的片存储 / 片号越界一律回 {@code INVALID_REQUEST}：客户端据此重试或
      * 重新发起捕获，而不是拿到一段静默错位的字节。</p>
-     * <p><b>覆盖边界</b>：本方法与片请求的端到端往返在全测试树<b>零用例覆盖</b>（第 64 路 R64-I2 与第 65 路
-     * R65-O6 连续两路登记）——管理器侧的语义（按 requestId 寻址 / 越界与错 id 拒绝 / 保留件生命周期）已被
-     * {@code CapturePlatformWiringTest} 钉死，但「网络分派把 null 翻成 INVALID_REQUEST」这一步只有静态审阅。
-     * 要补防线需要能造 {@code NetStreamRequestContext} 的轻量替身；在那之前如实登记，不用沉默掩盖。</p>
+     * <p><b>覆盖边界</b>：判定核心已抽成 {@link #resolveShardFrame} 并由
+     * {@code BlueprintCaptureNetworkDispatchTest} 覆盖（畸形请求 / 错 id / 越界 → null；正常 → 片帧），
+     * 管理器侧语义由 {@code CapturePlatformWiringTest} 钉死；<b>剩下未覆盖的只有端点翻译</b>——即
+     * 「{@code context.reply} 一次二进制回包 / null 翻成 INVALID_REQUEST」这一层，它需要
+     * {@code NetStreamRequestContext} 的轻量替身。第 64/65/66 路登记的就是这最后一层。</p>
      */
     private static void handleShardRequest(
         byte[] frame, final NetStreamEndpoint.NetStreamRequestContext context) {
-        final BlueprintCaptureProtocol.ShardRequest decoded;
-        try {
-            decoded = BlueprintCaptureProtocol.decodeShardRequest(frame);
-        } catch (IOException | RuntimeException failure) {
-            QzArchitect.LOG.warn("Discarding invalid Architect capture shard request", failure);
-            replyFailure(context, Status.INVALID_REQUEST);
-            return;
-        }
-        byte[] shard = ServerBlueprintCaptureManager.getInstance()
-            .readShard(decoded.getRequestId(), decoded.getShardIndex());
+        byte[] shard = resolveShardFrame(frame, new ShardLookup() {
+
+            @Override
+            public byte[] readShard(long requestId, int shardIndex) {
+                return ServerBlueprintCaptureManager.getInstance().readShard(requestId, shardIndex);
+            }
+        });
         if (shard == null) {
             replyFailure(context, Status.INVALID_REQUEST);
             return;
@@ -389,9 +388,43 @@ public final class BlueprintCaptureNetwork {
         try {
             context.reply(NetResponse.binary(shard));
         } catch (RuntimeException failure) {
-            QzArchitect.LOG.error("Could not reply capture shard " + decoded.getShardIndex(), failure);
+            QzArchitect.LOG.error("Could not reply capture shard", failure);
             failContext(context, failure);
         }
+    }
+
+    /** 片读取来源：生产 = 管理器的保留件；用例 = 任意实现。这就是本类可分派的那一半接缝。 */
+    interface ShardLookup {
+
+        /**
+         * @param requestId  捕获请求 id
+         * @param shardIndex 片号
+         * @return 片帧；无保留 / 错 id / 越界时返回 null
+         */
+        byte[] readShard(long requestId, int shardIndex);
+    }
+
+    /**
+     * 片请求的判定核心（纯逻辑、零端点依赖）：解析请求帧 → 取片。
+     *
+     * <p><b>为什么单独抽出来</b>：第 64/65/66 路连续三路登记「网络层零用例覆盖」——端点翻译无法在纯 JVM 里
+     * 驱动，但「畸形请求 → 无效；错 id / 越界 → 无效；正常 → 片帧」这段判定可以。抽成静态纯函数后由
+     * {@code BlueprintCaptureNetworkDispatchTest} 直接驱动，端点侧只剩「把 null 翻成 INVALID_REQUEST」一行。</p>
+     *
+     * @param requestFrame 请求帧（不可信输入）
+     * @param lookup       片读取来源
+     * @return 片帧；请求畸形、没有保留件、请求 id 不匹配或片号越界时返回 null（调用方回 INVALID_REQUEST）
+     */
+    static byte[] resolveShardFrame(byte[] requestFrame, ShardLookup lookup) {
+        Objects.requireNonNull(lookup, "lookup");
+        final BlueprintCaptureProtocol.ShardRequest decoded;
+        try {
+            decoded = BlueprintCaptureProtocol.decodeShardRequest(requestFrame);
+        } catch (IOException | RuntimeException failure) {
+            QzArchitect.LOG.warn("Discarding invalid Architect capture shard request", failure);
+            return null;
+        }
+        return lookup.readShard(decoded.getRequestId(), decoded.getShardIndex());
     }
 
     private static void replyFailure(NetStreamEndpoint.NetStreamRequestContext context, Status status) {
