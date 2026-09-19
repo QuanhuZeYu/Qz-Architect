@@ -14,10 +14,10 @@ import club.heiqi.qz_architect.blueprint.io.BlueprintDecodePolicy;
 /**
  * Qz-Architect 服务端解码限额 Schema（server-safe，零 MC / LWJGL / UILib UI 依赖）。
  *
- * <p>13 个键同属 {@value #SECTION} 区块，全路径为 {@code server.<key>}；label 用键名本身、
+ * <p>18 个键同属 {@value #SECTION} 区块，全路径为 {@code server.<key>}；label 用键名本身、
  * helper 写人类可读说明与单位（UILib 配置层无 i18n 通道，label/helper 只能是字面量，这是已知缺口）。</p>
  *
- * <p><b>13 个键为什么是 INTEGER</b>：限额全是整数计数（字节 / 层 / 个 / 格），UILib 的 INTEGER 字段
+ * <p><b>18 个键为什么是 INTEGER</b>：限额全是整数计数（字节 / 层 / 个 / 格 / 次 / 毫秒），UILib 的 INTEGER 字段
  * 值语义就是 64 位整数、落盘是十进制整数字面量（{@code 16777216}，不是 {@code 1.6777216E7}），与键语义同形。
  * 不选 STRING 的原因：UILib 的 disk 路径按字段类型做严格 NodeType 检查，手改 STRING 键时漏写引号
  * （{@code maxQzbpBytes: 16777216}）会被判为类型错误，进而触发整份文件的坏 YAML 恢复链、
@@ -80,6 +80,33 @@ public final class QzArchitectConfigSchema {
      * 标定前只留入口、不固化量级（设计稿 七-10）。取值 1..{@link #INT_MAX}。</p>
      */
     public static final String CELLS_PER_SHARD = "cellsPerShard";
+    /**
+     * 区块供给层的<b>每 tick 发起数</b>键：每 server tick 最多新发起几次区块准备。
+     *
+     * <p>1.7.10 的 {@code ChunkProviderServer.loadChunk} 同步阻塞（未生成时当场生成并级联邻居），所以这个
+     * 数字直接等于「服务端每 tick 愿意为蓝图作业顿多久」。用户 2026-09-19 裁定取「一批约 8 块」并开放
+     * 运行态调整。取值 1..{@link #INT_MAX}。</p>
+     */
+    public static final String CHUNKS_PER_TICK = "chunksPerTick";
+    /**
+     * 区块供给层的<b>持有限额</b>键：一个蓝图作业最多同时持有多少个「自己加载的」区块。
+     *
+     * <p>按逻辑记账（释放即减），不含世界原本加载的区块，也不受 spawn 保护区影响——否则出生点附近的
+     * 捕获会因为永远等不到配额而卡死。取值 1..{@link #INT_MAX}。</p>
+     */
+    public static final String MAX_RESIDENT_CHUNKS = "maxResidentChunks";
+    /** 区块供给层的<b>超时</b>键：单条需求从提出到必须给出结论的毫秒上限。取值 1..{@link Long#MAX_VALUE}。 */
+    public static final String CHUNK_LOAD_TIMEOUT_MILLIS = "chunkLoadTimeoutMillis";
+    /** 区块供给层的<b>重试</b>键：单条需求加载不成后允许的自动重试次数（首次尝试之外）。取值 1..{@link #INT_MAX}。 */
+    public static final String CHUNK_LOAD_RETRIES = "chunkLoadRetries";
+    /**
+     * 区块供给层的<b>生成限额</b>键：单次捕获允许新生成多少个区块。
+     *
+     * <p>这是用户 2026-09-19 裁定 ①「允许生成，带进度、限额、可中断」里那条「限额」的落点：默认取
+     * {@link #INT_MAX}（不额外设卡，与「巨构不设尺寸上限」口径一致），服主若不希望捕获把世界生成推得太远
+     * 就调小它。取值 1..{@link #INT_MAX}。</p>
+     */
+    public static final String MAX_GENERATED_CHUNKS = "maxGeneratedChunks";
 
     /** 全部键共用的取值下限：限额是计数，必须为正。 */
     public static final long MIN_VALUE = 1L;
@@ -90,7 +117,7 @@ public final class QzArchitectConfigSchema {
     /** 受 int 域限制的键上限：qzbp 总量与两个 payload 键最终都以 int 计数。 */
     public static final long INT_MAX = Integer.MAX_VALUE;
 
-    /** 13 个键名（保序）；白名单与 {@code list} 输出顺序以此为准。 */
+    /** 18 个键名（保序）；白名单与 {@code list} 输出顺序以此为准。 */
     private static final List<String> KEYS = Collections.unmodifiableList(Arrays.asList(
         MAX_QZBP_BYTES,
         MAX_NBT_DEPTH,
@@ -104,7 +131,12 @@ public final class QzArchitectConfigSchema {
         MAX_DISCRETE_YAW_STEPS,
         MAX_TILE_ENTITY_PAYLOAD_BYTES,
         MAX_DECOMPRESSED_TILE_ENTITY_PAYLOAD_BYTES,
-        CELLS_PER_SHARD));
+        CELLS_PER_SHARD,
+        CHUNKS_PER_TICK,
+        MAX_RESIDENT_CHUNKS,
+        CHUNK_LOAD_TIMEOUT_MILLIS,
+        CHUNK_LOAD_RETRIES,
+        MAX_GENERATED_CHUNKS));
 
     /** 键名 → 整数取值域；与 {@link #KEYS} 同源，保序便于排错。 */
     private static final Map<String, Range> RANGES;
@@ -124,6 +156,11 @@ public final class QzArchitectConfigSchema {
         ranges.put(MAX_TILE_ENTITY_PAYLOAD_BYTES, new Range(MIN_VALUE, INT_MAX));
         ranges.put(MAX_DECOMPRESSED_TILE_ENTITY_PAYLOAD_BYTES, new Range(MIN_VALUE, INT_MAX));
         ranges.put(CELLS_PER_SHARD, new Range(MIN_VALUE, INT_MAX));
+        ranges.put(CHUNKS_PER_TICK, new Range(MIN_VALUE, INT_MAX));
+        ranges.put(MAX_RESIDENT_CHUNKS, new Range(MIN_VALUE, INT_MAX));
+        ranges.put(CHUNK_LOAD_TIMEOUT_MILLIS, new Range(MIN_VALUE, Long.MAX_VALUE));
+        ranges.put(CHUNK_LOAD_RETRIES, new Range(MIN_VALUE, INT_MAX));
+        ranges.put(MAX_GENERATED_CHUNKS, new Range(MIN_VALUE, INT_MAX));
         RANGES = Collections.unmodifiableMap(ranges);
     }
 
@@ -226,12 +263,46 @@ public final class QzArchitectConfigSchema {
                             + "片越小单次重传越便宜、往返次数越多，是运行态可调旋钮，改后立即生效；"
                             + "取值受 int 域限制，超 2147483647 会被拒绝")
                     .build()
+                .integer(CHUNKS_PER_TICK)
+                    .defaultValue(Long.valueOf(ServerPlacementConfig.DEFAULT_CHUNKS_PER_TICK))
+                    .label(CHUNKS_PER_TICK)
+                    .helper("每次服务端 tick 最多新发起几个区块的准备，默认 8；1.7.10 的区块加载是同步阻塞的"
+                            + "（没生成过的还要当场生成，并连带加载邻居），所以这个键直接等于「服务端每 tick"
+                            + "愿意为蓝图作业顿多久」——调小更稳但更慢，调大更快但整服都能感到顿卡，改后立即生效")
+                    .build()
+                .integer(MAX_RESIDENT_CHUNKS)
+                    .defaultValue(Long.valueOf(ServerPlacementConfig.DEFAULT_MAX_RESIDENT_CHUNKS))
+                    .label(MAX_RESIDENT_CHUNKS)
+                    .helper("一次蓝图作业最多同时持有多少个「为它自己加载的」区块，默认 256；按逻辑记账"
+                            + "（读完一个立即释放一个），既不含世界原本就加载的区块，也不受出生点保护区影响，"
+                            + "所以不会因为选区压在出生点附近就永远等不到配额")
+                    .build()
+                .integer(CHUNK_LOAD_TIMEOUT_MILLIS)
+                    .defaultValue(Long.valueOf(ServerPlacementConfig.DEFAULT_CHUNK_LOAD_TIMEOUT_MILLIS))
+                    .label(CHUNK_LOAD_TIMEOUT_MILLIS)
+                    .helper("单个区块从「这次作业需要它」到「必须给出结论」的毫秒上限，默认 30000；超时不再"
+                            + "无限等下去，而是让整次作业失败并指出是哪一个区块——否则卡住的加载会让玩家"
+                            + "只看到「正在读取」而永远没有结果")
+                    .build()
+                .integer(CHUNK_LOAD_RETRIES)
+                    .defaultValue(Long.valueOf(ServerPlacementConfig.DEFAULT_CHUNK_LOAD_RETRIES))
+                    .label(CHUNK_LOAD_RETRIES)
+                    .helper("单个区块加载不成后自动重试几次，默认 3（首次尝试之外，即最多试 4 次）；重试"
+                            + "覆盖偶发的读盘失败与瞬时空区块，耗尽后整次作业失败并指出该区块坐标")
+                    .build()
+                .integer(MAX_GENERATED_CHUNKS)
+                    .defaultValue(Long.valueOf(ServerPlacementConfig.DEFAULT_MAX_GENERATED_CHUNKS))
+                    .label(MAX_GENERATED_CHUNKS)
+                    .helper("一次捕获最多允许新生成多少个区块，默认 2147483647（即默认不额外设卡）；生成过的"
+                            + "地形会永久留在这个世界里，服主若不希望捕获把世界生成推得很远就调小它，"
+                            + "超限的作业会失败并指出是哪一个区块，取值受 int 域限制")
+                    .build()
             .endSection()
             .build();
     }
 
     /**
-     * 13 个键的全路径（保序，{@code server.<key>}）。
+     * 18 个键的全路径（保序，{@code server.<key>}）。
      *
      * @return 不可变全路径列表
      */
@@ -246,7 +317,7 @@ public final class QzArchitectConfigSchema {
     /**
      * 键名转全路径。
      *
-     * @param key 13 个键之一
+     * @param key 18 个键之一
      * @return {@code server.<key>}
      */
     public static String path(String key) {
@@ -267,7 +338,7 @@ public final class QzArchitectConfigSchema {
      * 按全路径查一个键的整数取值域。
      *
      * @param path 全路径，例如 {@code server.maxQzbpBytes}
-     * @return 取值域；不属于 13 个键时返回 null
+     * @return 取值域；不属于 18 个键时返回 null
      */
     public static Range rangeOfPath(String path) {
         if (path == null || !path.startsWith(SECTION + ".")) {

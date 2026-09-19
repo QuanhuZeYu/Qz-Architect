@@ -1,0 +1,87 @@
+package club.heiqi.qz_architect.integration.minecraft;
+
+import java.io.File;
+
+import club.heiqi.qz_architect.server.ChunkSupplyPlatform;
+import net.minecraft.world.WorldServer;
+import net.minecraft.world.chunk.storage.AnvilChunkLoader;
+import net.minecraft.world.chunk.storage.IChunkLoader;
+import net.minecraft.world.gen.ChunkProviderServer;
+
+/**
+ * 供给层端口的 1.7.10 实现：<b>区块可用性唯一的 MC 触点</b>。
+ *
+ * <p>四件事都在这里收口：内存判据（{@code ChunkProviderServer.chunkExists}）、磁盘判据
+ * （{@code AnvilChunkLoader.chunkExists}）、加载/生成（{@code loadChunk}）、标记卸载
+ * （{@code unloadChunksIfNotNearSpawn}）。供给层本身不 import 任何 MC 类型，于是纯 JVM 用例可以
+ * 推着真实状态机跑完「就绪 / 让出 / 失败」三类结论。</p>
+ *
+ * <p><b>为什么 {@link #generated} 要先查文件</b>：{@code AnvilChunkLoader.chunkExists} 内部走
+ * {@code RegionFileCache.createOrLoadRegionFile}，而后者会 {@code mkdirs()} 并 {@code new RegionFile(file)}
+ * ——对一个只读探测来说那是写盘副作用，会在存档里留下空的 {@code r.x.z.mca}。先判文件是否存在即可把
+ * 副作用挡在外面；判不出来按「未生成」返回是安全的（只会让调用方走「加载」路径，而原版那条路径本来
+ * 就是「已生成则读、未生成则生成」）。</p>
+ *
+ * <p><b>为什么不做 region 文件存在性缓存</b>：本次捕获自己就会生成区块、从而新建 region 文件，
+ * 静态缓存必须有失效通道才不会给出错判；而每次 {@code File.isFile()} 只是一次 stat，供给层也只在
+ * 单个未就绪区块上调用它（每 tick 至多 {@code chunksPerTick} 次），不值得为此引入缓存与其失效纪律。</p>
+ */
+public final class MinecraftChunkSupplyPlatform implements ChunkSupplyPlatform {
+
+    private final WorldServer world;
+
+    public MinecraftChunkSupplyPlatform(WorldServer world) {
+        this.world = world;
+    }
+
+    @Override
+    public boolean providerAvailable() {
+        return world.getChunkProvider() != null;
+    }
+
+    @Override
+    public boolean loaded(int chunkX, int chunkZ) {
+        // 只查内存哈希表（chunkExists 的全部实现），因此可以被逐格推进路径高频调用
+        return provider().chunkExists(chunkX, chunkZ);
+    }
+
+    @Override
+    public boolean generated(int chunkX, int chunkZ) {
+        IChunkLoader loader = provider().currentChunkLoader;
+        if (!(loader instanceof AnvilChunkLoader)) {
+            // 非 Anvil（例如自研或转换期加载器）没有「磁盘上有没有」这个查询，按未生成处理
+            return false;
+        }
+        AnvilChunkLoader anvil = (AnvilChunkLoader) loader;
+        if (!regionFile(anvil, chunkX, chunkZ).isFile()) {
+            return false;
+        }
+        return anvil.chunkExists(world, chunkX, chunkZ);
+    }
+
+    @Override
+    public void load(int chunkX, int chunkZ) {
+        // 同步：已生成走 syncChunkLoad 读盘，未生成走 provideChunk 当场生成并级联邻居
+        provider().loadChunk(chunkX, chunkZ);
+    }
+
+    @Override
+    public void markUnload(int chunkX, int chunkZ) {
+        // 只是标记；真正卸载在原版每 tick 的 unloadQueuedChunks，且 spawn 128 格内不会被卸
+        provider().unloadChunksIfNotNearSpawn(chunkX, chunkZ);
+    }
+
+    @Override
+    public int residentChunks() {
+        return provider().loadedChunks.size();
+    }
+
+    private ChunkProviderServer provider() {
+        return (ChunkProviderServer) world.getChunkProvider();
+    }
+
+    private static File regionFile(AnvilChunkLoader loader, int chunkX, int chunkZ) {
+        File regionDirectory = new File(loader.chunkSaveLocation, "region");
+        return new File(regionDirectory, "r." + (chunkX >> 5) + "." + (chunkZ >> 5) + ".mca");
+    }
+}

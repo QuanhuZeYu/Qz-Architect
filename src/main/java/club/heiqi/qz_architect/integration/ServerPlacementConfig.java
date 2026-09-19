@@ -16,7 +16,7 @@ import club.heiqi.qz_architect.blueprint.io.BlueprintDecodePolicy;
  * 变成「需重启」（用户 2026-09-17 裁定：配置的正确形态是运行内存为权威，指令 / 游戏内操作直接改运行态
  * 并即时生效）。需要「一次调用内一致」的场景，应在一次调用内取一次并向下传参，而不是存字段。</p>
  *
- * <p>读取语义：YAML 里 13 个键都是数值，取值须能精确解释为整数且落在
+ * <p>读取语义：YAML 里 18 个键都是数值，取值须能精确解释为整数且落在
  * {@link QzArchitectConfigSchema#range(String)} 内才生效；读不到、为 null、非数值、带小数、非正、越界
  * （含两个 payload 键与 maxQzbpBytes 的 int 域上限）一律回落内置默认，非法值另留一条 WARN 日志。
  * 类初始化早于 {@link QzArchitectConfigBootstrap#bootstrap(java.io.File)} 时配置层为空，
@@ -25,8 +25,11 @@ import club.heiqi.qz_architect.blueprint.io.BlueprintDecodePolicy;
  * <p>键清单：maxQzbpBytes（默认 16777216）、maxNbtDepth（默认 16）、cellsPerShard（默认 64，捕获传输的片上界）以及 decode policy 覆盖项
  * maxDimension/maxCellCount/maxTotalStates/maxTotalStringBytes/maxStringBytes/maxPropertiesPerState/
  * maxTotalProperties/maxDiscreteYawSteps/maxTileEntityPayloadBytes/maxDecompressedTileEntityPayloadBytes
- * （默认同 {@link BlueprintDecodePolicy#strictDefaults()}）。所有键均开放上调；
- * 调大即自觉放宽对应资源限制，风险由服务器运维承担。</p>
+ * （默认同 {@link BlueprintDecodePolicy#strictDefaults()}）；以及区块供给层的五个键
+ * chunksPerTick（默认 8，每 tick 最多新发起的区块准备次数）、maxResidentChunks（默认 256，本作业同时
+ * 持有的自加载区块上限）、chunkLoadTimeoutMillis（默认 30000，单条需求超时）、chunkLoadRetries（默认 3，
+ * 加载失败后的重试次数）、maxGeneratedChunks（默认 Integer.MAX_VALUE，单次捕获允许新生成的区块数上限）。
+ * 所有键均开放上调；调大即自觉放宽对应资源限制，风险由服务器运维承担。</p>
  *
  * <p>注意：maxQzbpBytes 调大至超过 UILib 16MB 逻辑消息上限时，需同步放宽 UILib 侧配置，
  * 否则 UILib 上限会先行拒绝（本次不修改 UILib 仓库）。</p>
@@ -38,10 +41,37 @@ public final class ServerPlacementConfig {
     public static final int DEFAULT_MAX_NBT_DEPTH = 16;
     /** 捕获传输的片上界默认值：每片 64 个 cell（每个 cell = 16³ cube）。 */
     public static final int DEFAULT_CELLS_PER_SHARD = 64;
+    /**
+     * 每 tick 最多新发起的区块准备次数默认值。
+     *
+     * <p>1.7.10 的 {@code ChunkProviderServer.loadChunk} 是同步阻塞的（未生成时还要现生成并级联邻居），
+     * 所以这个数字直接等于「服务端每 tick 愿意为蓝图作业顿多久」。用户 2026-09-19 裁定取「一批约 8 块」
+     * 并开放运行态调整：8192 像素宽的巨构要碰 512×512 个区块列，8/tick 是「不卡服」与「不等到天亮」的起点。</p>
+     */
+    public static final int DEFAULT_CHUNKS_PER_TICK = 8;
+    /** 本作业同时持有的「自己加载的」区块上限默认值（逻辑记账，不含世界原本加载的）。 */
+    public static final int DEFAULT_MAX_RESIDENT_CHUNKS = 256;
+    /** 单条区块需求从提出到必须给出结论的上限默认值（毫秒）。 */
+    public static final long DEFAULT_CHUNK_LOAD_TIMEOUT_MILLIS = 30_000L;
+    /** 单条区块需求在加载不成后允许的重试次数默认值（首次尝试之外；用户 2026-09-19 裁定「自动重试 2~3 次」）。 */
+    public static final int DEFAULT_CHUNK_LOAD_RETRIES = 3;
+    /**
+     * 单次捕获允许新生成的区块数上限默认值。
+     *
+     * <p>用户 2026-09-19 裁定 ①「允许生成，带进度、限额、可中断」——这个键就是那条「限额」。
+     * 默认取 int 域上限，即<b>默认不额外设卡</b>（与「巨构不设尺寸上限」的口径一致）；服主若不希望
+     * 捕获把世界生成推得很远，调小它即可，超限的需求会以 {@code CHUNK_BUDGET_EXCEEDED} 报出具体位置。</p>
+     */
+    public static final long DEFAULT_MAX_GENERATED_CHUNKS = Integer.MAX_VALUE;
 
     private static volatile int maxQzbpBytes = DEFAULT_MAX_QZBP_BYTES;
     private static volatile int maxNbtDepth = DEFAULT_MAX_NBT_DEPTH;
     private static volatile int cellsPerShard = DEFAULT_CELLS_PER_SHARD;
+    private static volatile int chunksPerTick = DEFAULT_CHUNKS_PER_TICK;
+    private static volatile int maxResidentChunks = DEFAULT_MAX_RESIDENT_CHUNKS;
+    private static volatile long chunkLoadTimeoutMillis = DEFAULT_CHUNK_LOAD_TIMEOUT_MILLIS;
+    private static volatile int chunkLoadRetries = DEFAULT_CHUNK_LOAD_RETRIES;
+    private static volatile long maxGeneratedChunks = DEFAULT_MAX_GENERATED_CHUNKS;
     private static volatile long maxDimension = BlueprintDecodePolicy.STRICT_MAX_DIMENSION;
     private static volatile long maxCellCount = BlueprintDecodePolicy.STRICT_MAX_CELL_COUNT;
     private static volatile long maxStringBytes = BlueprintDecodePolicy.STRICT_MAX_STRING_BYTES;
@@ -74,6 +104,14 @@ public final class ServerPlacementConfig {
         maxQzbpBytes = intOrDefault(QzArchitectConfigSchema.MAX_QZBP_BYTES, DEFAULT_MAX_QZBP_BYTES);
         maxNbtDepth = intOrDefault(QzArchitectConfigSchema.MAX_NBT_DEPTH, DEFAULT_MAX_NBT_DEPTH);
         cellsPerShard = intOrDefault(QzArchitectConfigSchema.CELLS_PER_SHARD, DEFAULT_CELLS_PER_SHARD);
+        chunksPerTick = intOrDefault(QzArchitectConfigSchema.CHUNKS_PER_TICK, DEFAULT_CHUNKS_PER_TICK);
+        maxResidentChunks =
+            intOrDefault(QzArchitectConfigSchema.MAX_RESIDENT_CHUNKS, DEFAULT_MAX_RESIDENT_CHUNKS);
+        chunkLoadTimeoutMillis =
+            longOrDefault(QzArchitectConfigSchema.CHUNK_LOAD_TIMEOUT_MILLIS, DEFAULT_CHUNK_LOAD_TIMEOUT_MILLIS);
+        chunkLoadRetries = intOrDefault(QzArchitectConfigSchema.CHUNK_LOAD_RETRIES, DEFAULT_CHUNK_LOAD_RETRIES);
+        maxGeneratedChunks =
+            longOrDefault(QzArchitectConfigSchema.MAX_GENERATED_CHUNKS, DEFAULT_MAX_GENERATED_CHUNKS);
         maxDimension = longOrDefault(QzArchitectConfigSchema.MAX_DIMENSION, BlueprintDecodePolicy.STRICT_MAX_DIMENSION);
         maxCellCount = longOrDefault(QzArchitectConfigSchema.MAX_CELL_COUNT, BlueprintDecodePolicy.STRICT_MAX_CELL_COUNT);
         maxStringBytes =
@@ -109,6 +147,31 @@ public final class ServerPlacementConfig {
     /** 捕获传输的片上界：每片最多承载多少个 cell（每个 cell = 16³ cube），默认 64。 */
     public static int getCellsPerShard() {
         return cellsPerShard;
+    }
+
+    /** 每 tick 最多新发起的区块准备次数：默认 8（同步阻塞，所以这是服务端顿卡的直接旋钮）。 */
+    public static int getChunksPerTick() {
+        return chunksPerTick;
+    }
+
+    /** 本作业同时持有的「自己加载的」区块上限：默认 256（逻辑记账，不含世界原本加载的）。 */
+    public static int getMaxResidentChunks() {
+        return maxResidentChunks;
+    }
+
+    /** 单条区块需求从提出到必须给出结论的上限：默认 30000 毫秒。 */
+    public static long getChunkLoadTimeoutMillis() {
+        return chunkLoadTimeoutMillis;
+    }
+
+    /** 单条区块需求加载不成后的重试次数：默认 3（首次尝试之外）。 */
+    public static int getChunkLoadRetries() {
+        return chunkLoadRetries;
+    }
+
+    /** 单次捕获允许新生成的区块数上限：默认 int 域上限（即默认不额外设卡）。 */
+    public static long getMaxGeneratedChunks() {
+        return maxGeneratedChunks;
     }
 
     public static int getMaxTileEntityPayloadBytes() {

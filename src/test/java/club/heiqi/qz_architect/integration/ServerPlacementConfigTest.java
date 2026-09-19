@@ -200,7 +200,7 @@ public class ServerPlacementConfigTest {
         assertEquals(64, ServerPlacementConfig.getCellsPerShard());
 
         List<String> paths = QzArchitectConfigSchema.paths();
-        assertEquals("键清单必须正好 13 个（12 个解码限额 + 片上界）", 13, paths.size());
+        assertEquals("键清单必须正好 18 个（12 个解码限额 + 片上界 + 5 个区块供给键）", 18, paths.size());
         assertTrue("键清单必须含 server.cellsPerShard", paths.contains("server.cellsPerShard"));
 
         QzArchitectConfigSchema.Range range =
@@ -222,6 +222,56 @@ public class ServerPlacementConfigTest {
             assertEquals("写入后必须立即生效（运行内存为权威）", 3, ServerPlacementConfig.getCellsPerShard());
         } finally {
             setRuntimeInteger(manager, QzArchitectConfigSchema.CELLS_PER_SHARD, original);
+        }
+    }
+
+    /**
+     * 区块供给层五个键：默认值、白名单、取值域必须齐备。
+     *
+     * <p>这五个键决定「捕获会不会把服务端卡住」以及「缺区块是等一等还是当场失败」，而服主唯一的现场调节
+     * 手段是 {@code /qz_architect config set}——键被删出白名单就会报「未知键」，取值域被删就会让读值恒回落
+     * 默认，两者都是静默失效。所以与 cellsPerShard 一样，三条各自要有断言。</p>
+     */
+    @Test
+    public void gChunkSupplyKeysAreInTheSchemaWithTheirDefaults() {
+        assertEquals("每 tick 发起数默认取「一批约 8 块」", 8, ServerPlacementConfig.getChunksPerTick());
+        assertEquals(256, ServerPlacementConfig.getMaxResidentChunks());
+        assertEquals(30000L, ServerPlacementConfig.getChunkLoadTimeoutMillis());
+        assertEquals("自动重试默认 3 次（首次尝试之外）", 3, ServerPlacementConfig.getChunkLoadRetries());
+        assertEquals("生成限额默认不额外设卡（裁定 ① 允许生成）",
+            (long) Integer.MAX_VALUE, ServerPlacementConfig.getMaxGeneratedChunks());
+
+        List<String> paths = QzArchitectConfigSchema.paths();
+        String[] keys = {
+            QzArchitectConfigSchema.CHUNKS_PER_TICK,
+            QzArchitectConfigSchema.MAX_RESIDENT_CHUNKS,
+            QzArchitectConfigSchema.CHUNK_LOAD_TIMEOUT_MILLIS,
+            QzArchitectConfigSchema.CHUNK_LOAD_RETRIES,
+            QzArchitectConfigSchema.MAX_GENERATED_CHUNKS,
+        };
+        for (String key : keys) {
+            assertTrue("键清单必须含 server." + key, paths.contains("server." + key));
+            assertNotNull("取值域必须可查（否则读值恒回落默认、指令入口拒绝）" + key,
+                QzArchitectConfigSchema.range(key));
+            assertNotNull(QzArchitectConfigSchema.rangeOfPath("server." + key));
+        }
+        assertEquals(1L, QzArchitectConfigSchema.range(QzArchitectConfigSchema.CHUNKS_PER_TICK).min());
+        assertEquals(1L, QzArchitectConfigSchema.range(QzArchitectConfigSchema.MAX_RESIDENT_CHUNKS).min());
+        assertEquals((long) Integer.MAX_VALUE,
+            QzArchitectConfigSchema.range(QzArchitectConfigSchema.MAX_GENERATED_CHUNKS).max());
+    }
+
+    /** 供给限额改后必须立即生效：捕获正在跑的时候服主也能把顿卡压下去，不许「需重启」。 */
+    @Test
+    public void hChunkSupplyKeysFollowTheRuntimeWrite() {
+        ConfigManager manager = QzArchitectConfigBootstrap.manager();
+        assertNotNull("本用例依赖已 bootstrap 的服务端配置权威", manager);
+        int original = ServerPlacementConfig.getChunksPerTick();
+        try {
+            setRuntimeInteger(manager, QzArchitectConfigSchema.CHUNKS_PER_TICK, 2L);
+            assertEquals("写入后必须立即生效（运行内存为权威）", 2, ServerPlacementConfig.getChunksPerTick());
+        } finally {
+            setRuntimeInteger(manager, QzArchitectConfigSchema.CHUNKS_PER_TICK, original);
         }
     }
 

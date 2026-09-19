@@ -22,7 +22,7 @@ import club.heiqi.qz_architect.client.placement.ClientPlacementSession;
  * <p><b>键类型为什么是 INTEGER / BOOLEAN</b>：三个数值键的语义都是整数（格 / 度 / 字节），
  * UILib 的 INTEGER 落盘就是十进制整数字面量（{@code 8}，不是历史 NUMBER 形态的 {@code 8.0}），与键语义同形。
  * 不选 STRING / CHOICE 的原因：UILib 的 disk 路径按字段类型做严格 NodeType 检查——STRING / CHOICE 键在手改
- * YAML 时漏写引号（{@code defaultMoveStep: 1}）会被判为类型错误并触发整份文件的坏文件恢复链（服务端 13 键
+ * YAML 时漏写引号（{@code defaultMoveStep: 1}）会被判为类型错误并触发整份文件的坏文件恢复链（服务端 18 键
  * 与这里同规）。「是不是整数值」由 UILib 的 {@code IntegerCodec} 判读：整数值形态（{@code 8} / {@code 8.0}，
  * 历史 NUMBER 落盘留下的旧形态）读成同一 {@link Long}，小数 / 超 64 位域判读失败。
  * 面板的档位表由 {@link #ladderWith} 把配置值
