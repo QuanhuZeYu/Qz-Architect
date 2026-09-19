@@ -8,9 +8,11 @@ import static org.junit.Assert.assertTrue;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
+import java.io.IOException;
 import java.lang.reflect.Field;
 import java.lang.reflect.Proxy;
 import java.net.Proxy.Type;
+import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashSet;
@@ -25,8 +27,11 @@ import club.heiqi.qz_architect.blueprint.capture.BlueprintCaptureAdapters;
 import club.heiqi.qz_architect.blueprint.io.BlueprintDecodePolicy;
 import club.heiqi.qz_architect.blueprint.io.QzbpCodec;
 import club.heiqi.qz_architect.blueprint.transfer.ShardHeader;
+import club.heiqi.qz_architect.blueprint.transfer.ShardRetryPolicy;
 import club.heiqi.qz_architect.blueprint.transfer.ShardStore;
 import club.heiqi.qz_architect.blueprint.model.Blueprint;
+import club.heiqi.qz_architect.client.capture.CaptureReception;
+import club.heiqi.qz_architect.client.capture.ShardReceptionDriver;
 import club.heiqi.qz_architect.integration.ServerPlacementConfig;
 import club.heiqi.qz_architect.integration.minecraft.VanillaWorldCaptureAdapter;
 import club.heiqi.qz_architect.network.BlueprintCaptureProtocol.Request;
@@ -819,6 +824,89 @@ public class CapturePlatformWiringTest {
 
             assertNull("已关闭的保留件必须按无效请求回执",
                 manager.readShard(request.getRequestId(), 0));
+        } finally {
+            registry.restore();
+        }
+    }
+
+    /**
+     * <b>S7 端到端判据：服务端保留的片经接收编排组装回整份蓝图</b>（S7-5 的「假通道逐片往返」）。
+     *
+     * <p>通道不是伪造的字节流，而是管理器真实的 {@code readShard}（其寻址语义已被第 64 路 R64-I2 的用例
+     * 钉住）——于是本条覆盖「逐 cell 编码 → 按片落盘 → 按 requestId 取片 → 客户端暂存 → 缺失片编排 →
+     * 整体摘要校验 → 生产解码器读回」的完整链路，全程不碰网络栈与 MC 渲染。</p>
+     */
+    @Test
+    public void theRetainedShardsFlowThroughTheReceptionDriverIntoADecodableBlueprint() throws Exception {
+        CaptureRegistry registry = new CaptureRegistry();
+        try {
+            registry.register(VanillaWorldCaptureAdapter.INSTANCE);
+            Recorder recorder = new Recorder();
+            ServerBlueprintCaptureManager manager = ServerBlueprintCaptureManager.getInstance();
+            EntityPlayerMP player = validPlayer();
+            Request request = request(32);
+
+            manager.submit(player, request, () -> false, recorder);
+            drive(manager, recorder, 64);
+            assertEquals(Status.SUCCESS, recorder.result.getStatus());
+
+            final int shardCount = manager.retainedShardCount();
+            assertTrue("成功捕获必须留下可读的片", shardCount > 0);
+            final long requestId = request.getRequestId();
+            final byte[] headerBytes = recorder.result.takeHeaderBytes();
+            final byte[] digest = manager.retainedDigest();
+            assertNotNull("整份摘要必须可读", digest);
+
+            java.io.File gameDirectory = Files.createTempDirectory("qz-e2e-reception").toFile();
+            CaptureReception reception = CaptureReception.open(gameDirectory, requestId, shardCount);
+            final byte[][] assembled = new byte[1][];
+            final Throwable[] failure = new Throwable[1];
+
+            ShardReceptionDriver.start(
+                reception,
+                headerBytes,
+                digest,
+                ShardRetryPolicy.of(2, 0L, 1000L),
+                new ShardReceptionDriver.Channel() {
+
+                    @Override
+                    public void request(int shardIndex, ShardReceptionDriver.Reply reply) {
+                        byte[] frame = manager.readShard(requestId, shardIndex);
+                        if (frame == null) {
+                            reply.failure(new IOException("no retained shard " + shardIndex));
+                        } else {
+                            reply.frame(frame);
+                        }
+                    }
+                },
+                new ShardReceptionDriver.Delay() {
+
+                    @Override
+                    public void schedule(long delayMillis, Runnable task) {
+                        task.run();
+                    }
+                },
+                new ShardReceptionDriver.Outcome() {
+
+                    @Override
+                    public void assembled(byte[] bytes) {
+                        assembled[0] = bytes;
+                    }
+
+                    @Override
+                    public void failed(Throwable cause) {
+                        failure[0] = cause;
+                    }
+                });
+
+            assertNull("端到端不得失败：" + failure[0], failure[0]);
+            assertNotNull("端到端必须组装出整份字节", assembled[0]);
+
+            Blueprint decoded = QzbpCodec.read(
+                new ByteArrayInputStream(assembled[0]), BlueprintDecodePolicy.permissive());
+            assertEquals("解码尺寸必须与请求一致", 32L, decoded.getHeader().getSizeX());
+            assertEquals("32³ = 8 cell", 8L, decoded.getCellCount());
+            assertFalse("交付完成后暂存必须清空", Files.exists(reception.directory()));
         } finally {
             registry.restore();
         }

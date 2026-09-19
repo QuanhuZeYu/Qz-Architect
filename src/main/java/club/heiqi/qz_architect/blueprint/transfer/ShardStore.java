@@ -60,17 +60,24 @@ public final class ShardStore implements Closeable {
     /**
      * 在指定目录下建一份片存储（临时文件由本类创建与删除）。
      *
-     * @param directory 存放临时件的目录（必须存在且可写）
-     * @param plan      片划分
+     * @param directory   存放临时件的目录（必须存在且可写）
+     * @param plan        片划分
+     * @param headerBytes QZBP header 字节（计入整份摘要，与接收侧校验口径一致）
      * @return 片存储
      */
-    public static ShardStore create(Path directory, ShardPlan plan) throws IOException {
+    public static ShardStore create(Path directory, ShardPlan plan, byte[] headerBytes) throws IOException {
         Objects.requireNonNull(directory, "directory");
         Objects.requireNonNull(plan, "plan");
+        Objects.requireNonNull(headerBytes, "headerBytes");
         Path file = Files.createTempFile(directory, ".qzshards-", ".tmp");
         try {
             RandomAccessFile handle = new RandomAccessFile(file.toFile(), "rw");
-            return new ShardStore(plan, file, handle, sha256());
+            MessageDigest digest = sha256();
+            // 整份档案摘要 = header + 全部 cell 字节：接收侧拿到的是这两段拼起来的 .qzbp 字节，
+            // 摘要若不含 header，客户端「到齐后整体校验」在真实链路上永远失败。此前只 update cell 字节，
+            // 第 67 路的端到端用例（真保留件 → 编排 → 解码器）实测到这条必然失败。
+            digest.update(headerBytes, 0, headerBytes.length);
+            return new ShardStore(plan, file, handle, digest);
         } catch (IOException | RuntimeException failure) {
             Files.deleteIfExists(file);
             throw failure;

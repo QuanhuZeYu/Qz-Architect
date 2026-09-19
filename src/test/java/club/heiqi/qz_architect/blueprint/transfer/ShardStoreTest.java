@@ -22,12 +22,15 @@ import org.junit.Test;
  */
 public class ShardStoreTest {
 
+    /** 计入整份摘要的 QZBP header 字节（测试只关心摘要口径，内容任意）。 */
+    private static final byte[] HEADER = new byte[] { 0x51, 0x5A, 0x42, 0x50 };
+
     @Test
     public void shardsReassembleByteForByte() throws Exception {
         Path dir = Files.createTempDirectory("qz-shards");
         ShardPlan plan = ShardPlan.of(10L, 3);
         byte[][] cells = syntheticCells(10);
-        ShardStore store = ShardStore.create(dir, plan);
+        ShardStore store = ShardStore.create(dir, plan, HEADER);
         try {
             for (int index = 0; index < cells.length; index++) {
                 store.appendCell(index, cells[index]);
@@ -58,14 +61,16 @@ public class ShardStoreTest {
     public void theOverallDigestMatchesTheDirectDigest() throws Exception {
         Path dir = Files.createTempDirectory("qz-shards");
         byte[][] cells = syntheticCells(7);
-        ShardStore store = ShardStore.create(dir, ShardPlan.of(7L, 2));
+        ShardStore store = ShardStore.create(dir, ShardPlan.of(7L, 2), HEADER);
         try {
             for (int index = 0; index < cells.length; index++) {
                 store.appendCell(index, cells[index]);
             }
             store.complete();
             MessageDigest digest = MessageDigest.getInstance("SHA-256");
-            assertArrayEquals("整体摘要必须与直接摘要一致", digest.digest(concat(cells)), store.overallDigest());
+            digest.update(HEADER);
+            assertArrayEquals("整体摘要必须等于「header + 全部 cell 字节」的摘要",
+                digest.digest(concat(cells)), store.overallDigest());
         } finally {
             store.close();
         }
@@ -75,7 +80,7 @@ public class ShardStoreTest {
     @Test
     public void closingRemovesTheTemporaryFile() throws Exception {
         Path dir = Files.createTempDirectory("qz-shards");
-        ShardStore store = ShardStore.create(dir, ShardPlan.of(1L, 1));
+        ShardStore store = ShardStore.create(dir, ShardPlan.of(1L, 1), HEADER);
         Path file = store.file();
         assertTrue("临时件必须存在", Files.exists(file));
         store.appendCell(0L, new byte[] { 1, 2, 3 });
@@ -88,7 +93,7 @@ public class ShardStoreTest {
     @Test
     public void readingAShardBeforeItIsWrittenFailsFast() throws Exception {
         Path dir = Files.createTempDirectory("qz-shards");
-        ShardStore store = ShardStore.create(dir, ShardPlan.of(4L, 2));
+        ShardStore store = ShardStore.create(dir, ShardPlan.of(4L, 2), HEADER);
         try {
             store.appendCell(0L, new byte[] { 1 });
             store.appendCell(1L, new byte[] { 2 });
@@ -106,7 +111,7 @@ public class ShardStoreTest {
     @Test
     public void appendingAfterCompleteFailsFast() throws Exception {
         Path dir = Files.createTempDirectory("qz-shards");
-        ShardStore store = ShardStore.create(dir, ShardPlan.of(1L, 1));
+        ShardStore store = ShardStore.create(dir, ShardPlan.of(1L, 1), HEADER);
         try {
             store.appendCell(0L, new byte[] { 1 });
             store.complete();
@@ -126,7 +131,7 @@ public class ShardStoreTest {
     @Test
     public void completingWithoutEveryCellIsRejected() throws Exception {
         Path dir = Files.createTempDirectory("qz-shards");
-        ShardStore store = ShardStore.create(dir, ShardPlan.of(4L, 2));
+        ShardStore store = ShardStore.create(dir, ShardPlan.of(4L, 2), HEADER);
         try {
             store.appendCell(0L, new byte[] { 1 });
             store.appendCell(1L, new byte[] { 2 });
@@ -140,7 +145,7 @@ public class ShardStoreTest {
     @Test
     public void cellsFedOutOfOrderAreRejected() throws Exception {
         Path dir = Files.createTempDirectory("qz-shards");
-        ShardStore store = ShardStore.create(dir, ShardPlan.of(4L, 2));
+        ShardStore store = ShardStore.create(dir, ShardPlan.of(4L, 2), HEADER);
         try {
             store.appendCell(0L, new byte[] { 1 });
             assertThrows(IllegalArgumentException.class, () -> store.appendCell(2L, new byte[] { 3 }));

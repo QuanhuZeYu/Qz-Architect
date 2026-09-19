@@ -333,7 +333,9 @@ public final class ServerBlueprintCaptureManager {
             QzbpBinaryCodec.writeLatestHeader(header, headerBuffer);
             headerBytes = headerBuffer.toByteArray();
             shards = ShardStore.create(
-                environment.shardDirectory(), ShardPlan.of(header.getCellCount(), cellsPerShard));
+                environment.shardDirectory(),
+                ShardPlan.of(header.getCellCount(), cellsPerShard),
+                headerBytes);
             minChunkX = request.getMinX() >> 4;
             maxChunkX = request.getMaxX() >> 4;
             minChunkZ = request.getMinZ() >> 4;
