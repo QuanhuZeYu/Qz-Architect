@@ -30,7 +30,9 @@ import club.heiqi.qz_architect.server.ServerProjectionRegistry.ProjectionSettled
 import net.minecraft.entity.item.EntityItem;
 import net.minecraft.entity.player.EntityPlayerMP;
 import net.minecraft.init.Blocks;
+import net.minecraft.inventory.IInventory;
 import net.minecraft.item.ItemStack;
+import net.minecraft.tileentity.TileEntity;
 import net.minecraft.world.WorldServer;
 
 /**
@@ -59,10 +61,8 @@ import net.minecraft.world.WorldServer;
  *
  * <p><b>与 {@link ServerProjectionRegistry.BuildJob} 的关系</b>：本类是它的逆操作，骨架同构
  *（阶段机、时间预算、终态端口、回滚链），但<b>不接</b> {@code JobLifecycle}——那条统一生命周期目前
- * 只服务建造的对外读数，为对称而接会让它多背一个没有消费方的契约。第三类作业出现时，应把阶段机
- * 骨架提取成公共基类，而不是复制第三份。</p>
- */
-/**
+ * 只服务建造的对外读数，为对称而接会让它多背一个没有消费方的契约。</p>
+ *
  * <p><b>剩余重复与抽取时机</b>：与 {@link MovingJob} 的<b>整份还原</b>（停机回滚与接管中止）已抽到
  * {@link TraversalRestore}；阶段机、时间预算与终态端口仍是各自一份。完整骨架抽取需要同时重写两个约
  * 500 行的类，而当前纯 JVM 覆盖不到执行体内部（空壳世界覆写了 {@code setBlock}，走不到真实 Chunk 逻辑），
@@ -100,6 +100,16 @@ final class RemovalJob implements ProjectionJob {
 
     /** 累加到的掉落物（按身份聚合：与"每种物品合并成一个堆"直接对应）。 */
     private final MaterialRequirements dropped = new MaterialRequirements();
+
+    /**
+     * 被清扫容器里的内容物（玩家自己放进去的东西）。
+     *
+     * <p>清扫走"先摘 TE 再置空"，而原版 {@code BlockChest.breakBlock} 在 TE 已被摘掉时直接返回
+     * （javap 实证 {@code getTileEntity} → {@code ifnull} 分支），内容物既不掉落也不报错。
+     * 它们在清扫前被取出暂存，到交付阶段随返还一起掉回玩家。量只与玩家实际放入量同阶，
+     * 与蓝图体积无关。</p>
+     */
+    private final List<ItemStack> containerContents = new ArrayList<ItemStack>();
 
     private Stage stage = Stage.SWEEP;
     private Status failureStatus;
@@ -220,6 +230,9 @@ final class RemovalJob implements ProjectionJob {
                 // 先摘 TE 再置空：直接置空会走原版 breakBlock（箱子 / 熔炉…）把容器内容物掉出来，
                 // 而这类方块的材料成本已经计进本次返还 —— 等于多给玩家一份
                 //（独立审查 javap 实证：Chunk.func_150807_a 先 breakBlock 再 removeTileEntity）。
+                // 代价：摘掉 TE 之后原版 breakBlock 拿不到 TE（BlockChest 走 ifnull 直接返回），玩家自己
+                // 放进容器的东西会静默消失——因此在摘之前先把内容物取出来暂存（第 58 路 I2）。
+                collectContainerContents(x, y, z);
                 world.removeTileEntity(x, y, z);
                 // flags=0：不触发邻居级联——火把 / 沙 / 流体被连带破坏后不在账本里，回滚不回来
                 world.setBlock(x, y, z, Blocks.air, 0, 0);
@@ -239,11 +252,40 @@ final class RemovalJob implements ProjectionJob {
     }
 
     /**
+     * 把一格容器里的内容物取出暂存（交付阶段一并返还）。
+     *
+     * <p><b>为什么必须先取</b>：清扫是"先摘 TE 再置空"，而原版 {@code BlockChest.breakBlock} 在 TE
+     * 已被摘掉时直接返回（javap 实证 {@code ifnull} 分支）——内容物既不掉落也不报错，玩家放进去的
+     * 东西会静默消失（独立审查第 58 路 I2，数据安全级）。</p>
+     *
+     * <p><b>为什么不在这里掉落</b>：清扫阶段还可能失败并进回滚链，而账本会把容器连内容一起还原
+     * （记的是整份 TE NBT）；若此刻已经掉过物品，就成了"物品发了、世界还原"的凭空造物。因此只暂存，
+     * 到交付阶段（过点不回滚）才发。</p>
+     */
+    private void collectContainerContents(int x, int y, int z) {
+        TileEntity tileEntity = world.getTileEntity(x, y, z);
+        if (!(tileEntity instanceof IInventory)) {
+            return;
+        }
+        IInventory inventory = (IInventory) tileEntity;
+        for (int slot = 0; slot < inventory.getSizeInventory(); slot++) {
+            ItemStack stack = inventory.getStackInSlot(slot);
+            if (stack == null) {
+                continue;
+            }
+            // 取出即清槽：账本持有的原始 NBT 足以还原（回滚走 restoreData），留着会与暂存重复
+            inventory.setInventorySlotContents(slot, null);
+            containerContents.add(stack);
+        }
+    }
+
+    /**
      * 交付：把累计到的物品按身份合并成<b>每种一个堆</b>（允许超过单堆上限），掉在发起者位置。
      *
      * <p><b>返还的是什么</b>：每格发的是<b>蓝图侧</b>的 TE NBT（{@code slot.getTileEntityData()}），
-     * 不是世界容器的当前内容——判定取宽松档（只比"有没有 TE"），因此玩家改装过的容器照样会被清扫，
-     * 箱子里玩家自己放的东西由原版 {@code breakBlock} 掉落（见清扫处的说明），两者是不同的两批。</p>
+     * 不是世界容器的当前内容——判定取宽松档（只比"有没有 TE"），因此玩家改装过的容器照样会被清扫。
+     * 玩家后来放进容器的东西是<b>另一批</b>：清扫时由 {@link #collectContainerContents} 取出暂存，
+     * 在这里原样掉落（第 58 路 I2 之前它们被静默销毁——摘 TE 后原版 {@code breakBlock} 拿不到 TE）。</p>
      *
      * <p><b>先对账再发</b>：容器只在建造成功收口时被扣。中止（取消 / 再编辑）与失败回滚路径上，
      * 已经建成的那批方块的材料账<b>还挂在容器里</b>，而清扫又把它们的成本算了一遍——两份都发就是
@@ -264,6 +306,12 @@ final class RemovalJob implements ProjectionJob {
             if (stack != null) {
                 spawnDrop(stack);
             }
+        }
+        // 玩家自己放进被清扫容器的东西原样返还（保留 NBT：附魔 / 自定义名 / 堆内其它标签）。
+        // 它与上面两批<b>不同源</b>：那两批是"建造收过的材料"，这批是玩家后来存进去的
+        //（第 58 路 I2：摘 TE 之后原版 breakBlock 拿不到 TE，不在这里发就是静默销毁）。
+        for (ItemStack stack : containerContents) {
+            spawnDrop(stack);
         }
         complete(Status.SUCCESS);
     }

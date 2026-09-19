@@ -247,8 +247,8 @@ public final class ServerProjectionRegistry {
         }
         nextProjectionId = highest + 1L;
         if (interrupted > 0) {
-            QzArchitect.LOG.warn("Reset " + interrupted + " blueprint projection(s) that were still BUILDING"
-                + " when the server last stopped; they are back to awaiting fill");
+            QzArchitect.LOG.warn("Reset " + interrupted + " blueprint projection(s) that were still in an"
+                + " in-flight state when the server last stopped; they are back to awaiting fill");
         }
         if (!projections.isEmpty()) {
             QzArchitect.LOG.info("Loaded " + projections.size() + " blueprint projection(s) from the world save");
@@ -660,7 +660,6 @@ public final class ServerProjectionRegistry {
             receiptQuietly(sink, operationReceipt(Operation.REMOVE, Status.OWNER_ONLY, projection.getId()));
             return;
         }
-        abortInFlight(projection);
         if (player.worldObj == null
             || player.dimension != projection.getDimension()
             || !(player.worldObj instanceof WorldServer)) {
@@ -687,6 +686,10 @@ public final class ServerProjectionRegistry {
                 receiptQuietly(sink, operationReceipt(Operation.REMOVE, Status.CHUNK_UNLOADED, projectionId));
                 return;
             }
+            // **接管放在全部校验之后**：受理成立才动在途作业。反过来的话，一次被拒绝的移除
+            //（世界变更 / 区块没加载）也会把建造中的执行器拔掉——投影停在 BUILDING 而没有任何
+            // 执行器推进它，fill 的状态闸门又把它挡在外面（独立审查第 58 路 I1 探针实测）。
+            abortInFlight(projection);
             RemovalJob job = new RemovalJob(
                 player,
                 projection,
@@ -750,7 +753,6 @@ public final class ServerProjectionRegistry {
             receiptQuietly(sink, operationReceipt(Operation.MOVE, Status.OWNER_ONLY, projection.getId()));
             return;
         }
-        abortInFlight(projection);
         if (player.worldObj == null
             || player.dimension != projection.getDimension()
             || !(player.worldObj instanceof WorldServer)) {
@@ -759,7 +761,6 @@ public final class ServerProjectionRegistry {
         }
         final WorldServer world = (WorldServer) player.worldObj;
         final long projectionId = projection.getId();
-        final ProjectionState previousState = projection.getState();
         try {
             Blueprint blueprint = PlacementBlueprints.decode(projection.getQzbp(), ServerPlacementConfig.decodePolicy());
             // 源作用域：投影当前的位置
@@ -775,9 +776,14 @@ public final class ServerProjectionRegistry {
                 sourceCursor.getDimensions().getSizeY(),
                 sourceCursor.getDimensions().getSizeZ());
             // 目标作用域：请求给的位置（尺寸一律以服务端自己的变换结果为准）
+            // 目标姿态与层规格一律取投影**当前**值（受理点抓一次快照）：移动只改位置（蓝图 1.2）。
+            // 把这两项交给请求，等于让客户端决定「移动顺带换姿态 / 换层」——服务端权威面不该靠
+            // 客户端自觉维持（独立审查第 58 路 O7）。
+            final OrthogonalTransform targetTransform = projection.getTransform();
+            final LayerSpan targetLayer = projection.getLayer();
             TransformedPlacementCursor targetTransformed = new TransformedPlacementCursor(
-                blueprint, request.getTransform(), stateAdapter);
-            PlacementScope targetScope = resolveScope(request.getLayer(), targetTransformed.getDimensions());
+                blueprint, targetTransform, stateAdapter);
+            PlacementScope targetScope = resolveScope(targetLayer, targetTransformed.getDimensions());
             ScopedPlacementCursor targetCursor = new ScopedPlacementCursor(targetTransformed, targetScope);
             PlacementBounds targetBounds = PlacementBounds.at(
                 request.getOriginX() + (int) targetScope.offsetX(),
@@ -794,6 +800,12 @@ public final class ServerProjectionRegistry {
                 receiptQuietly(sink, operationReceipt(Operation.MOVE, Status.CHUNK_UNLOADED, projectionId));
                 return;
             }
+            // **接管放在全部校验之后**：受理成立才动在途作业——一次被拒绝的移动（重叠 / 区块没加载）
+            // 不该把正在建造的执行器拔掉（第 58 路 I1 探针实测：被拒绝的 MOVE_OVERLAP 也会杀作业）。
+            abortInFlight(projection);
+            // 移动成功后回到「移动前那一档」（已建成的仍是已完成、待填充的仍是待填充）。接管刚把在途态
+            // 归一为待填充，因此这里取到的就是「作业被中止后的事实档」。
+            final ProjectionState previousState = projection.getState();
             MovingJob job = new MovingJob(
                 player,
                 projection,
@@ -818,8 +830,8 @@ public final class ServerProjectionRegistry {
                             request.getOriginX(),
                             request.getOriginY(),
                             request.getOriginZ(),
-                            request.getTransform(),
-                            request.getLayer(),
+                            targetTransform,
+                            targetLayer,
                             previousState);
                     }
                 });
@@ -953,6 +965,10 @@ public final class ServerProjectionRegistry {
      * <p><b>为什么必须留痕</b>：中止不回滚也不发终态回执，若连日志都没有，"移动被中途打断"留下的
      * 半搬世界、"移除被中途打断"留下的已清扫区块就没有任何记录（独立审查把这列为重要项）。
      * 这里至少把作业种类、作用域与请求 id 记进日志，让运维能定位停在中间态的那一次操作。</p>
+     *
+     * <p><b>为什么接管后要归一状态</b>：作业被拔掉之后，投影再停在 {@code BUILDING} / {@code REMOVING} /
+     * {@code MOVING} 就是状态与事实分叉——那三个状态的含义是"有执行器正在动它"。归一为"待填充"是
+     * 事实档：世界已按作业自己的中止语义处理（建造保留已写、移除 / 移动整份还原），玩家可以重新填充。</p>
      */
     private void abortInFlight(Projection projection) {
         ProjectionJob running = jobs.remove(Long.valueOf(projection.getId()));
@@ -968,6 +984,20 @@ public final class ServerProjectionRegistry {
             // 留痕写不进去 = 玩家收不到告知（属静默数据变更），与停机留痕同一条口径
             QzArchitect.LOG.error("Could not persist the takeover-abort notice under " + worldDirectory
                 + "; the affected player will not be told");
+        }
+        // 作业已被拔掉，状态必须跟着事实走：BUILDING / REMOVING / MOVING 的含义是"有执行器正在动它"，
+        // 没有执行器推进时它既不会前进、fill 的状态闸门又把它挡在外面（第 58 路 I1 探针实测：
+        // 一次被拒绝的 MOVE 也会走到这里）。世界已由作业自己的中止语义处理（建造保留已写、
+        // 移除 / 移动整份还原），因此事实档就是"待填充"。
+        if (isInFlight(projection.getState())) {
+            projection.setState(ProjectionState.MARKED);
+            projection.setProgress(0L, 0L);
+            if (!persist(projection, "a takeover that aborted an in-flight job")) {
+                QzArchitect.LOG.error("Projection " + projection.getId() + " was normalized to awaiting fill"
+                    + " in memory after a takeover, but the world save could not be updated; a restart"
+                    + " resolves it the same way (in-flight states are reset to awaiting fill)");
+            }
+            broadcastView();
         }
     }
 
@@ -1234,8 +1264,12 @@ public final class ServerProjectionRegistry {
             job.closeLedger();
         }
         Projection projection = projections.get(Long.valueOf(job.requestId()));
-        if (projection != null && projection.getState() == ProjectionState.BUILDING) {
+        // 三种在途态用同一判据：停机回滚把作业拔掉之后状态必须跟着事实走。原先只认 BUILDING，
+        // 于是 REMOVING / MOVING 会把"移除中 / 移动中"原样留在内存与磁盘上，直到下次装载才归一
+        // ——独立审查第 58 路 O1 实测（P2：afterStop=REMOVING onDisk=REMOVING）。
+        if (projection != null && isInFlight(projection.getState())) {
             projection.setState(ProjectionState.MARKED);
+            projection.setProgress(0L, 0L);
             persist(projection, "the server-stop rollback");
         }
         if (notice != null && !RollbackNoticeStore.append(directory, notice)) {

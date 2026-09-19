@@ -34,6 +34,8 @@ public class MaterialSourcesTest {
     private static final Item ITEM_C = new Item().setUnlocalizedName("test:source-c");
     /** 与撤销用例配对，避免与其它用例的来源互相抢占。 */
     private static final Item ITEM_D = new Item().setUnlocalizedName("test:source-d");
+    /** 与顺序用例配对：两条来源认领同一个触发物品，用来验证"注册顺序即优先级"。 */
+    private static final Item ITEM_E = new Item().setUnlocalizedName("test:source-e");
 
     /** 注册一条来源后，它就该接管相应需求的填充。 */
     @Test
@@ -97,6 +99,28 @@ public class MaterialSourcesTest {
         provided.undo();
 
         assertEquals("撤销后容器必须回到调用前", 0L, buffer.amountOf(key));
+    }
+
+    /**
+     * <b>注册顺序就是优先级</b>：两条来源都认领同一份需求时，先注册的那条胜出并短路。
+     *
+     * <p>第 58 路变异 M24 实测：把"第一条接管者胜出"改成"最后一条胜出"后全仓用例全绿——
+     * 这个顺序是扩展点语义的一部分（插件作者靠它决定谁先被问、谁兜底），必须钉住。</p>
+     */
+    @Test
+    public void theFirstRegisteredSourceWins() {
+        TriggeredSource first = new TriggeredSource("source-order-first", ITEM_E);
+        TriggeredSource second = new TriggeredSource("source-order-second", ITEM_E);
+        MaterialSources.register(first);
+        MaterialSources.register(second);
+        MaterialBuffer buffer = new MaterialBuffer();
+
+        PlacementModeAdapter.Escrow provided = MaterialSources.provide(
+            null, requirements(ITEM_E, 2), buffer);
+
+        assertNotNull("接管的来源必须给出凭据", provided);
+        assertEquals("先注册的来源必须被问到", 1, first.calls);
+        assertEquals("后注册的来源不该被问到：第一条接管即短路", 0, second.calls);
     }
 
     /** 诊断快照必须列出已注册的来源（插件作者据此确认"注册上了没有"）。 */

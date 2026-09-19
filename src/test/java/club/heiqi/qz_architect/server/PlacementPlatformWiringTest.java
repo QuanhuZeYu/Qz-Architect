@@ -843,6 +843,83 @@ public class PlacementPlatformWiringTest {
         assertEquals("投影必须留在表里", 1, projectionsOf(manager()).size());
     }
 
+    /**
+     * <b>被拒绝的移动不得动在途作业</b>：接管必须发生在全部校验之后。
+     *
+     * <p>第 58 路审查实测：受理 MOVE 时先 {@code abortInFlight} 再校验，于是<b>一次被拒绝的
+     * MOVE_OVERLAP</b> 也会把正在跑的移除 / 建造作业拔掉——投影停在 REMOVING / BUILDING 而
+     * {@code jobs} 已空、填充又被状态闸门拒掉，玩家只能靠再编辑或重启脱身。</p>
+     */
+    @Test
+    public void rejectedMoveDoesNotAbortAnInFlightJob() throws Exception {
+        File dir = temporaryDirectory();
+        ShellWorld world = world(0, dir);
+        ShellPlayer player = player(server("tester"), world, "tester", 0);
+        ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
+        useWorldDirectory(dir);
+
+        ReceiptRecorder created = new ReceiptRecorder();
+        manager().create(player, createRequest(0, false), created);
+        long id = created.receipt.getProjectionId();
+
+        ReceiptRecorder removed = new ReceiptRecorder();
+        manager().operate(player, OperationRequest.of(id, Operation.REMOVE), removed);
+        assertEquals("前置：移除必须被受理", Status.SUCCESS, removed.status());
+        assertFalse("前置：必须有在途作业", jobsOf(manager()).isEmpty());
+
+        ReceiptRecorder overlap = new ReceiptRecorder();
+        manager().operate(player, OperationRequest.move(
+            id, 8, 64, 8, OrthogonalTransform.identity(), null), overlap);
+
+        assertEquals("重叠必须如实拒绝", Status.MOVE_OVERLAP, overlap.status());
+        assertEquals("被拒绝的移动不得改变投影状态", ProjectionState.REMOVING,
+            projectionsOf(manager()).get(Long.valueOf(id)).getState());
+        assertFalse("被拒绝的移动不得拔掉在途作业", jobsOf(manager()).isEmpty());
+    }
+
+    /**
+     * <b>接管之后状态跟着事实走</b>：投影不能停在"有执行器在动它"的状态上。
+     *
+     * <p>第 58 路审查实测：{@code REMOVING} 中受理 MOVE 会留下"锚点已改、状态仍是移除中、作业为空"
+     * 的投影，而 fill 又被状态闸门拒掉。接管把在途态归一为"待填充"，移动成功后就落在这一档
+     * ——而不是回到被中止的 REMOVING。</p>
+     */
+    @Test
+    public void takeoverOfAnInFlightJobNormalizesTheState() throws Exception {
+        File dir = temporaryDirectory();
+        ShellWorld world = world(0, dir);
+        ShellPlayer player = player(server("tester"), world, "tester", 0);
+        ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
+        useWorldDirectory(dir);
+
+        ReceiptRecorder created = new ReceiptRecorder();
+        manager().create(player, createRequest(0, false), created);
+        long id = created.receipt.getProjectionId();
+
+        ReceiptRecorder removed = new ReceiptRecorder();
+        manager().operate(player, OperationRequest.of(id, Operation.REMOVE), removed);
+        assertEquals("前置：移除必须被受理", Status.SUCCESS, removed.status());
+        assertEquals("前置：投影进入移除中", ProjectionState.REMOVING,
+            projectionsOf(manager()).get(Long.valueOf(id)).getState());
+
+        ReceiptRecorder moved = new ReceiptRecorder();
+        manager().operate(player, OperationRequest.move(
+            id, 64, 64, 64, OrthogonalTransform.identity(), null), moved);
+        assertEquals("接管后的移动必须被受理", Status.SUCCESS, moved.status());
+        assertEquals("受理后投影进入移动中", ProjectionState.MOVING,
+            projectionsOf(manager()).get(Long.valueOf(id)).getState());
+
+        for (int tick = 0; tick < 64; tick++) {
+            manager().onServerTick(tick());
+        }
+
+        Projection after = projectionsOf(manager()).get(Long.valueOf(id));
+        assertNotNull("移动成功后投影必须留在表里", after);
+        assertEquals("被中止的在途作业不得把状态带回来：移动成功后是待填充", ProjectionState.MARKED,
+            after.getState());
+        assertEquals("移动成功后锚点必须更新", 64, after.getOriginX());
+    }
+
     /** 终态回执端口的记录器。 */
     private static final class TerminalRecorder implements ServerProjectionRegistry.TerminalReceipt {
 

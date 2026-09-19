@@ -269,8 +269,8 @@ public class BlueprintPlacementProtocolTest {
         materials.add(new ProjectionReadout.MaterialLine("minecraft:stone", 0, false, 3L, 5L));
         materials.add(new ProjectionReadout.MaterialLine("minecraft:chest", 3, true, 1L, 0L));
         View view = new View(java.util.Collections.singletonList(new ProjectionReadout(
-            12L, "tester", ProjectionState.BUILDING, 0, 10, 64, -20, OrthogonalTransform.identity(), null,
-                128L, 4096L, true, materials)));
+            12L, "tester", ProjectionState.BUILDING, 0, 10, 64, -20, OrthogonalTransform.identity(),
+                new LayerSpan(1, 2, 5), 128L, 4096L, true, materials)));
 
         byte[] frame = BlueprintPlacementProtocol.encodeView(view);
         assertEquals(BlueprintPlacementProtocol.KIND_PROJECTION_VIEW, BlueprintPlacementProtocol.messageKind(frame));
@@ -284,6 +284,9 @@ public class BlueprintPlacementProtocolTest {
         assertEquals(10, readout.getOriginX());
         assertEquals(64, readout.getOriginY());
         assertEquals(-20, readout.getOriginZ());
+        // layer 的**非空取值**必须往返：第 58 路变异 M5d 实测，解码消费了字节却传 null 也能全绿
+        //（原先这条用例只用 layer=null，非空取值没有任何防线）。
+        assertEquals(new LayerSpan(1, 2, 5), readout.getLayer());
         assertEquals(128L, readout.getDone());
         assertEquals(4096L, readout.getTotal());
         assertTrue(readout.isTruncated());

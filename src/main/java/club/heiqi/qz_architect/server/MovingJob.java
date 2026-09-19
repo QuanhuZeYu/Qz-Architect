@@ -42,9 +42,8 @@ import net.minecraft.world.WorldServer;
  * </ol>
  *
  * <p><b>与 {@link RemovalJob} 的关系</b>：两者共用"匹配式遍历 + 边搬边记账本"的骨架，
- * 差别只在收尾动作（清空 vs 写新位）。第三类此类作业出现时应把骨架提取成公共基类。</p>
- */
-/**
+ * 差别只在收尾动作（清空 vs 写新位）。</p>
+ *
  * <p><b>剩余重复与抽取时机</b>：与 {@link RemovalJob} 的<b>整份还原</b>（停机回滚与接管中止）已抽到
  * {@link TraversalRestore}；阶段机、时间预算与终态端口仍是各自一份。完整骨架抽取需要同时重写两个约
  * 500 行的类，而当前纯 JVM 覆盖不到执行体内部（空壳世界覆写了 {@code setBlock}，走不到真实 Chunk 逻辑），

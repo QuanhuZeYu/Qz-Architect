@@ -14,7 +14,8 @@ package club.heiqi.qz_architect.blueprint.projection;
  *       +-- 再编辑（从 建造中 / 完成 退回；已建造的块留在原地）
  *
  * 移动中：搬运完成后回到搬运前那一档（锚点 / 姿态 / 层规格已更新）；失败则退回待填充。
- * 三种在途态（建造中 / 移除中 / 移动中）都不跨重启：装载与停机一律退回待填充（见 isInFlight）。
+ * 三种在途态（建造中 / 移除中 / 移动中）都不跨重启，也不跨「被另一个操作接管」：装载、停机与接管
+ * 一律退回待填充（三条路径共用 isInFlight 判据，见 ServerProjectionRegistry 的装载 / 停机回滚 / 接管）。
  * </pre>
  *
  * <p><b>只定义有产生点的取值</b>：{@code REMOVING} 的产生点是移除执行器、{@code MOVING} 的产生点是
