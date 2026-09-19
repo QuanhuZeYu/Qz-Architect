@@ -27,6 +27,8 @@ import club.heiqi.qz_architect.blueprint.model.BlueprintState;
 import club.heiqi.qz_architect.blueprint.model.ContentId;
 import club.heiqi.qz_architect.blueprint.model.CubicCell;
 import club.heiqi.qz_architect.blueprint.model.PaletteIdVolume;
+import club.heiqi.qz_architect.blueprint.job.BlueprintJobStage;
+import club.heiqi.qz_architect.blueprint.job.JobLifecycle;
 import club.heiqi.qz_architect.blueprint.placement.LayerSpan;
 import club.heiqi.qz_architect.blueprint.placement.PlacementMode;
 import club.heiqi.qz_architect.blueprint.projection.MaterialKey;
@@ -44,6 +46,7 @@ import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.Receipt;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.ResultDetail;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.Status;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.View;
+import club.heiqi.qz_architect.server.ServerProjectionRegistry.ProjectionJob;
 import club.heiqi.qz_architect.server.ServerProjectionRegistry.ReceiptSink;
 import cpw.mods.fml.common.gameevent.PlayerEvent;
 import cpw.mods.fml.common.gameevent.TickEvent;
@@ -1108,12 +1111,124 @@ public class PlacementPlatformWiringTest {
         assertEquals("取消必须成功", Status.SUCCESS, cancelled.status());
         assertTrue("投影必须从表里消失", projectionsOf(manager()).isEmpty());
         assertTrue("取消后不得留下在途作业", jobsOf(manager()).isEmpty());
-        // 驱动一段 tick：若将来"写回"挪到异步收口路径（作业被别的路径重新落盘），这里会立刻抓到
+        // 驱动一段 tick：**当前无现存区分力**（第 61 路 O4 实测：取消后 jobs / projections 已空，循环是 no-op），
+        // 保留是为将来"写回挪到异步收口路径"预留的探针
         for (int tick = 0; tick < 64; tick++) {
             manager().onServerTick(tick());
         }
         assertTrue("磁盘上不得留下档案（否则重启后复活）",
             ProjectionStore.loadAll(dir).isEmpty());
+    }
+
+
+    /**
+     * <b>成功收口的统一生命周期终态由真实执行体承重</b>。
+     *
+     * <p>第 61 路审查实测：只重放迁移序列的用例挡不住"settle 分支写错"（把 ABANDONED 记成 DONE
+     * 后全仓 484 例仍绿）。这里读<b>运行中作业</b>的 {@code lifecycle} 字段（与建造侧
+     * {@code PlacementJobTest} 同形的反射读法），断言的是真实接线。</p>
+     */
+    @Test
+    public void aCompletedRemovalSettlesItsLifecycleAsDone() throws Exception {
+        File dir = temporaryDirectory();
+        ShellWorld world = world(0, dir);
+        ShellPlayer player = player(server("tester"), world, "tester", 0);
+        ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
+        useWorldDirectory(dir);
+
+        ReceiptRecorder created = new ReceiptRecorder();
+        manager().create(player, createRequest(0, false), created);
+        long id = created.receipt.getProjectionId();
+
+        ReceiptRecorder removed = new ReceiptRecorder();
+        manager().operate(player, OperationRequest.of(id, Operation.REMOVE), removed);
+        assertEquals("前置：移除必须被受理", Status.SUCCESS, removed.status());
+        ProjectionJob job = jobsOf(manager()).get(Long.valueOf(id));
+        assertNotNull("前置：必须有在途作业", job);
+        assertEquals("受理后统一生命周期停在受理档（首个 tick 才进入写世界档）",
+            BlueprintJobStage.SCANNING, lifecycleOf(job).stage());
+
+        for (int tick = 0; tick < 64; tick++) {
+            manager().onServerTick(tick());
+        }
+
+        assertEquals("成功收口必须把统一生命周期推到 DONE",
+            BlueprintJobStage.DONE, lifecycleOf(job).stage());
+    }
+
+    /**
+     * <b>被接管的作业把统一生命周期收口到 CANCELLED</b>（不是 DONE）。
+     *
+     * <p>第 61 路变异 M4 实测：把 {@code settle} 的 ABANDONED 分支改成 {@code finish(true)}
+     * 后全仓全绿——只有读真实作业 lifecycle 的断言能杀掉它。</p>
+     */
+    @Test
+    public void aTakenOverRemovalSettlesItsLifecycleAsCancelled() throws Exception {
+        File dir = temporaryDirectory();
+        ShellWorld world = world(0, dir);
+        ShellPlayer player = player(server("tester"), world, "tester", 0);
+        ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
+        useWorldDirectory(dir);
+
+        ReceiptRecorder created = new ReceiptRecorder();
+        manager().create(player, createRequest(0, false), created);
+        long id = created.receipt.getProjectionId();
+
+        ReceiptRecorder removed = new ReceiptRecorder();
+        manager().operate(player, OperationRequest.of(id, Operation.REMOVE), removed);
+        assertEquals("前置：移除必须被受理", Status.SUCCESS, removed.status());
+        ProjectionJob job = jobsOf(manager()).get(Long.valueOf(id));
+        assertNotNull("前置：必须有在途作业", job);
+
+        ReceiptRecorder reedit = new ReceiptRecorder();
+        manager().operate(player, OperationRequest.of(id, Operation.REEDIT), reedit);
+        assertEquals("前置：接管必须成功", Status.SUCCESS, reedit.status());
+
+        assertEquals("接管中止必须收口到 CANCELLED（不是 DONE）",
+            BlueprintJobStage.CANCELLED, lifecycleOf(job).stage());
+    }
+
+    /**
+     * <b>回滚相位必须在有限 tick 内收口</b>：第 61 路 I1 的防线。
+     *
+     * <p>{@code fail()} 在回滚相位会早退（回滚要么做完、要么如实报告不完整），因此回滚链上的
+     * 任何异常都必须由 {@code failAndEnsureSettled} 兜住——否则相位不动、永不结算，投影永远停在
+     * "移除中"（第 61 路实测：注入非法迁移后全仓 484 例全绿，只有这条形态的探针变红）。</p>
+     */
+    @Test
+    public void aRemovalInTheRollbackPhaseSettlesWithinBoundedTicks() throws Exception {
+        File dir = temporaryDirectory();
+        ShellWorld world = world(0, dir);
+        ShellPlayer player = player(server("tester"), world, "tester", 0);
+        ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
+        useWorldDirectory(dir);
+
+        ReceiptRecorder created = new ReceiptRecorder();
+        manager().create(player, createRequest(0, false), created);
+        long id = created.receipt.getProjectionId();
+
+        ReceiptRecorder removed = new ReceiptRecorder();
+        manager().operate(player, OperationRequest.of(id, Operation.REMOVE), removed);
+        assertEquals("前置：移除必须被受理", Status.SUCCESS, removed.status());
+        ProjectionJob job = jobsOf(manager()).get(Long.valueOf(id));
+        assertNotNull("前置：必须有在途作业", job);
+        // 合成回滚相位（纯 JVM 里没有格匹配，走不到真实回滚）：这正是第 61 路探针的形态
+        setField(job, RemovalJob.class, "stage", RemovalJob.Stage.ROLLBACK);
+
+        for (int tick = 0; tick < 32; tick++) {
+            manager().onServerTick(tick());
+        }
+
+        assertTrue("回滚相位必须在有限 tick 内收口（否则作业永久卡死）", jobsOf(manager()).isEmpty());
+        assertEquals("回滚收口必须落到 FAILED（回滚链的出口只有失败或取消）",
+            BlueprintJobStage.FAILED, lifecycleOf(job).stage());
+    }
+
+    /** 读真实作业的统一生命周期（与建造侧 PlacementJobTest 同形的反射读法）。 */
+    private static JobLifecycle lifecycleOf(ProjectionJob job) throws Exception {
+        Field field = field(job.getClass(), "lifecycle");
+        field.setAccessible(true);
+        return (JobLifecycle) field.get(job);
     }
 
     /** 终态回执端口的记录器。 */

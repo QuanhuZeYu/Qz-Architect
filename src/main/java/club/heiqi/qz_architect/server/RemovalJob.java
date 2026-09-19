@@ -129,11 +129,12 @@ final class RemovalJob implements ProjectionJob {
     /**
      * 统一生命周期：迁移矩阵是流水线唯一控制面（S9 覆盖缺口收口）。
      *
-     * <p>初值是 {@link BlueprintJobStage#SCANNING}：受理时就已经在"读世界决定清扫什么"这一档；
-     * 逐格清扫投影到 {@link BlueprintJobStage#ENCODING}、交付到 {@link BlueprintJobStage#FINALIZING}、
-     * 回滚到 {@link BlueprintJobStage#ROLLING_BACK}，终态由 {@link Settlement} 表达。</p>
+     * <p>初值 {@link BlueprintJobStage#CREATED}，构造末尾（受理点）迁到 {@link BlueprintJobStage#SCANNING}
+     * ——与建造侧同形，让"受理"这一跳在迁移矩阵上真实存在（第 61 路 O5）。逐格清扫投影到
+     * {@link BlueprintJobStage#ENCODING}、交付到 {@link BlueprintJobStage#FINALIZING}、回滚到
+     * {@link BlueprintJobStage#ROLLING_BACK}，终态由 {@link Settlement} 表达。</p>
      */
-    private final JobLifecycle lifecycle = new JobLifecycle(BlueprintJobStage.SCANNING);
+    private final JobLifecycle lifecycle = new JobLifecycle(BlueprintJobStage.CREATED);
 
     /** 累加到的掉落物（按身份聚合：与"每种物品合并成一个堆"直接对应）。 */
     private final MaterialRequirements dropped = new MaterialRequirements();
@@ -182,6 +183,9 @@ final class RemovalJob implements ProjectionJob {
         this.settled = settled;
         // 账本必须在受理点就能建出来：建不出来 = 这次移除没有安全网（清掉的块还原不了）
         this.originals = new RollbackLedger(world.getSaveHandler().getWorldDirectory().toPath(), blockIdentity);
+        // 受理这一跳（与建造侧同形）：初值 CREATED，受理点迁到 SCANNING——"读世界决定清扫什么"。
+        // 不直接以 SCANNING 起手，是为了让"受理"在迁移矩阵上真实存在（独立审查第 61 路 O5）。
+        this.lifecycle.advanceTo(BlueprintJobStage.SCANNING);
     }
 
     @Override
@@ -206,6 +210,9 @@ final class RemovalJob implements ProjectionJob {
                     return;
                 }
             }
+            // 相位 → 统一阶段的唯一迁移点：相位在推进中变更时由 enterStage 当场迁移，这里兜住
+            // "相位没变但阶段尚未对齐"的入口（例如受理后的第一次 tick）。
+            enterStage(stage);
             long deadline = System.nanoTime() + stageBudgetNanos;
             Stage entered = stage;
             do {
@@ -215,19 +222,14 @@ final class RemovalJob implements ProjectionJob {
         } catch (IOException failure) {
             QzArchitect.LOG.error("Removal of projection " + projection.getId()
                 + " failed on rollback-ledger I/O", failure);
-            fail(Status.SERVER_STORAGE_UNAVAILABLE, ResultDetail.none());
+            failAndEnsureSettled(Status.SERVER_STORAGE_UNAVAILABLE, ResultDetail.none());
         } catch (RuntimeException | LinkageError failure) {
             QzArchitect.LOG.error("Removal of projection " + projection.getId() + " failed", failure);
-            fail(Status.PLACEMENT_FAILED, ResultDetail.none());
+            failAndEnsureSettled(Status.PLACEMENT_FAILED, ResultDetail.none());
         }
     }
 
     private void advanceStageOnce() throws IOException {
-        // 每次推进前把统一生命周期对齐到当前相位（矩阵是唯一控制面：非法迁移在这里当场炸）
-        BlueprintJobStage unified = stage.unifiedProgress();
-        if (lifecycle.stage() != unified) {
-            lifecycle.advanceTo(unified);
-        }
         switch (stage) {
             case SWEEP:
                 sweep(ServerProjectionRegistry.APPLY_PER_TICK);
@@ -608,6 +610,21 @@ final class RemovalJob implements ProjectionJob {
         complete(status);
     }
 
+    /**
+     * 失败 + **确保收口**。
+     *
+     * <p>{@link #fail} 在回滚相位会早退（回滚要么做完、要么如实报告不完整），而 {@code step()} 的
+     * catch 正是调它——异常若发生在回滚链上（例如统一生命周期的非法迁移），早退会让作业永久卡死：
+     * 相位不动、永不结算、投影永远停在"移除中"（独立审查第 61 路 I1 实证：注入非法迁移后全仓
+     * 484 例全绿，只有"回滚相位必须在有限 tick 内收口"的探针变红）。这里补上收口。</p>
+     */
+    private void failAndEnsureSettled(Status status, ResultDetail detail) {
+        fail(status, detail);
+        if (stage == Stage.ROLLBACK) {
+            complete(status);
+        }
+    }
+
     /** 终态：投影表由注册表处理（成功 → 删档并移出表；失败 → 退回待填充）。 */
     private void complete(Status status) {
         stage = Stage.DONE;
@@ -617,12 +634,42 @@ final class RemovalJob implements ProjectionJob {
         } catch (RuntimeException | LinkageError failure) {
             QzArchitect.LOG.error("Removal job " + projection.getId()
                 + " could not project " + status + " onto the unified lifecycle", failure);
+            forceTerminalStage();
         }
         try {
             settled.settled(status, sweptBlocks, ResultDetail.none());
         } catch (RuntimeException | LinkageError failure) {
             QzArchitect.LOG.error("Could not report the terminal state of the removal job for projection "
                 + projection.getId() + " (" + status + ")", failure);
+        }
+    }
+
+    /**
+     * 兜底把生命周期强制收口到 FAILED：作业已按结论回报，生命周期停在非终态会让"矩阵是唯一
+     * 控制面"变成空话（第 61 路 I1）。从任何非终态到 FAILED 都在迁移矩阵内。
+     */
+    private void forceTerminalStage() {
+        try {
+            if (!lifecycle.isTerminal()) {
+                lifecycle.advanceTo(BlueprintJobStage.FAILED);
+            }
+        } catch (RuntimeException | LinkageError nested) {
+            QzArchitect.LOG.error("Removal job " + projection.getId()
+                + " could not be forced to a terminal stage", nested);
+        }
+    }
+
+    /**
+     * 接管中止与停机放弃的统一收口：{@code settle} 失败不得穿透——穿透会把调用方的操作
+     * （取消 / 再编辑 / 移除 / 移动）改写成存储错误，并跳过 closeLedger 与状态归一（第 61 路 O3）。
+     */
+    private void settleAbandoned() {
+        try {
+            settle(Settlement.ABANDONED);
+        } catch (RuntimeException | LinkageError failure) {
+            QzArchitect.LOG.error("Removal job " + projection.getId()
+                + " could not project its cancellation onto the unified lifecycle", failure);
+            forceTerminalStage();
         }
     }
 
@@ -644,7 +691,7 @@ final class RemovalJob implements ProjectionJob {
         boolean failed = TraversalRestore.restoreAll(world, originals);
         stage = Stage.DONE;
         aborted = true;
-        settle(Settlement.ABANDONED);
+        settleAbandoned();
         if (!sweepStarted) {
             return null;
         }
@@ -661,7 +708,7 @@ final class RemovalJob implements ProjectionJob {
         }
         stage = Stage.DONE;
         aborted = true;
-        settle(Settlement.ABANDONED);
+        settleAbandoned();
         // 中止不落终态：调用方（取消 / 再编辑）自己负责投影的状态与告知
     }
 
@@ -700,12 +747,12 @@ final class RemovalJob implements ProjectionJob {
     public RollbackNotice rollbackImmediatelyForServerStop() {
         if (!sweepStarted) {
             stage = Stage.DONE;
-            settle(Settlement.ABANDONED);
+            settleAbandoned();
             return null;
         }
         boolean failed = TraversalRestore.restoreAll(world, originals);
         stage = Stage.DONE;
-        settle(Settlement.ABANDONED);
+        settleAbandoned();
         if (failed) {
             QzArchitect.LOG.error("Server-stop removal rollback for projection {} was incomplete",
                 Long.valueOf(projection.getId()));
