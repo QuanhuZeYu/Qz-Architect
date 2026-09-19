@@ -6,6 +6,8 @@ import java.util.ArrayList;
 import java.util.List;
 
 import club.heiqi.qz_architect.QzArchitect;
+import club.heiqi.qz_architect.blueprint.job.BlueprintJobStage;
+import club.heiqi.qz_architect.blueprint.job.JobLifecycle;
 import club.heiqi.qz_architect.blueprint.model.TileEntityData;
 import club.heiqi.qz_architect.blueprint.placement.PlacementBounds;
 import club.heiqi.qz_architect.blueprint.placement.PlacementSlot;
@@ -27,6 +29,7 @@ import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.ResultDetail;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.Status;
 import club.heiqi.qz_architect.server.ServerProjectionRegistry.ProjectionJob;
 import club.heiqi.qz_architect.server.ServerProjectionRegistry.ProjectionSettled;
+import club.heiqi.qz_architect.server.ServerProjectionRegistry.Settlement;
 import net.minecraft.entity.item.EntityItem;
 import net.minecraft.entity.player.EntityPlayerMP;
 import net.minecraft.init.Blocks;
@@ -60,8 +63,9 @@ import net.minecraft.world.WorldServer;
  * 先发一半再回滚等于凭空造物品——那是数据安全缺陷，不是体验问题。</p>
  *
  * <p><b>与 {@link ServerProjectionRegistry.BuildJob} 的关系</b>：本类是它的逆操作，骨架同构
- *（阶段机、时间预算、终态端口、回滚链），但<b>不接</b> {@code JobLifecycle}——那条统一生命周期目前
- * 只服务建造的对外读数，为对称而接会让它多背一个没有消费方的契约。</p>
+ *（阶段机、时间预算、终态端口、回滚链），并<b>已接入</b> {@code JobLifecycle}（S9 覆盖缺口收口：
+ * 相位经 {@link Stage#unifiedProgress()} 投影到统一阶段、终态经 {@link Settlement} 表达，
+ * 迁移矩阵是唯一控制面）。</p>
  *
  * <p><b>剩余重复与抽取时机</b>：与 {@link MovingJob} 的<b>整份还原</b>（停机回滚与接管中止）已抽到
  * {@link TraversalRestore}；阶段机、时间预算与终态端口仍是各自一份。完整骨架抽取需要同时重写两个约
@@ -84,7 +88,31 @@ final class RemovalJob implements ProjectionJob {
         /** 失败回滚。 */
         ROLLBACK,
         /** 终态。 */
-        DONE
+        DONE;
+
+        /**
+         * 本相位投影到统一生命周期的哪个阶段（与建造侧 {@code BuildJob.Stage.unifiedProgress()} 同形）。
+         *
+         * <p>清扫是"逐格写世界"＝ {@link BlueprintJobStage#ENCODING}；交付是收口
+         * ＝ {@link BlueprintJobStage#FINALIZING}；回滚是 {@link BlueprintJobStage#ROLLING_BACK}。
+         * {@code DONE} 不在这张表里：它只说明"结束了"，以什么方式结束由
+         * {@link Settlement} 表达——把终态当普通相位投影会在真实路径上抛非法迁移（建造侧已有前车之鉴）。</p>
+         */
+        BlueprintJobStage unifiedProgress() {
+            switch (this) {
+                case SWEEP:
+                    return BlueprintJobStage.ENCODING;
+                case DELIVER:
+                    return BlueprintJobStage.FINALIZING;
+                case ROLLBACK:
+                    return BlueprintJobStage.ROLLING_BACK;
+                case DONE:
+                    throw new IllegalStateException(
+                        "DONE is a terminal phase: settle with a Settlement instead of projecting it");
+                default:
+                    throw new IllegalStateException("Unmapped removal phase: " + this);
+            }
+        }
     }
 
     private final EntityPlayerMP player;
@@ -97,6 +125,15 @@ final class RemovalJob implements ProjectionJob {
     private final ProjectionSettled settled;
     /** 回滚依据：整页溢出到临时文件的有界存储（与建造共用同一实现）。 */
     private final RollbackLedger originals;
+
+    /**
+     * 统一生命周期：迁移矩阵是流水线唯一控制面（S9 覆盖缺口收口）。
+     *
+     * <p>初值是 {@link BlueprintJobStage#SCANNING}：受理时就已经在"读世界决定清扫什么"这一档；
+     * 逐格清扫投影到 {@link BlueprintJobStage#ENCODING}、交付到 {@link BlueprintJobStage#FINALIZING}、
+     * 回滚到 {@link BlueprintJobStage#ROLLING_BACK}，终态由 {@link Settlement} 表达。</p>
+     */
+    private final JobLifecycle lifecycle = new JobLifecycle(BlueprintJobStage.SCANNING);
 
     /** 累加到的掉落物（按身份聚合：与"每种物品合并成一个堆"直接对应）。 */
     private final MaterialRequirements dropped = new MaterialRequirements();
@@ -186,6 +223,11 @@ final class RemovalJob implements ProjectionJob {
     }
 
     private void advanceStageOnce() throws IOException {
+        // 每次推进前把统一生命周期对齐到当前相位（矩阵是唯一控制面：非法迁移在这里当场炸）
+        BlueprintJobStage unified = stage.unifiedProgress();
+        if (lifecycle.stage() != unified) {
+            lifecycle.advanceTo(unified);
+        }
         switch (stage) {
             case SWEEP:
                 sweep(ServerProjectionRegistry.APPLY_PER_TICK);
@@ -198,6 +240,45 @@ final class RemovalJob implements ProjectionJob {
                 return;
             default:
                 return;
+        }
+    }
+
+    /**
+     * 进入一个推进相位：相位照常记录，同时把统一生命周期推到对应阶段。
+     *
+     * <p>终态相位（{@code DONE}）不从这里进——它只说明「结束了」，以什么方式结束由
+     * {@link Settlement} 决定（建造侧已有前车之鉴：把终态当普通相位投影会在真实路径上抛非法迁移）。</p>
+     */
+    private void enterStage(Stage next) {
+        if (next == Stage.DONE) {
+            throw new IllegalStateException("Terminal phase must be settled, not entered: " + next);
+        }
+        stage = next;
+        BlueprintJobStage unified = next.unifiedProgress();
+        if (lifecycle.stage() != unified) {
+            lifecycle.advanceTo(unified);
+        }
+    }
+
+    /**
+     * 终止语义 → 统一终态。同一语义重复结算是幂等的；语义不一致则如实报错
+     * （静默覆盖会让「这次到底是怎么结束的」永远查不出来）。
+     */
+    private void settle(Settlement settlement) {
+        BlueprintJobStage terminal = ServerProjectionRegistry.terminalStage(settlement);
+        if (lifecycle.isTerminal()) {
+            if (lifecycle.stage() != terminal) {
+                throw new IllegalStateException(
+                    "Job already settled as " + lifecycle.stage() + ", cannot settle as " + settlement);
+            }
+            return;
+        }
+        if (terminal == BlueprintJobStage.DONE) {
+            lifecycle.finish(true);
+        } else if (terminal == BlueprintJobStage.FAILED) {
+            lifecycle.finish(false);
+        } else {
+            lifecycle.advanceTo(terminal);
         }
     }
 
@@ -247,7 +328,7 @@ final class RemovalJob implements ProjectionJob {
             positionIndex++;
         }
         if (positionIndex == cursor.getVolume()) {
-            stage = Stage.DELIVER;
+            enterStage(Stage.DELIVER);
         }
     }
 
@@ -521,7 +602,7 @@ final class RemovalJob implements ProjectionJob {
         if (sweepStarted) {
             // 已经动过世界：必须回滚（先区块收尾，再逐条还原）
             originalIndex = originals.size() - 1L;
-            stage = Stage.ROLLBACK;
+            enterStage(Stage.ROLLBACK);
             return;
         }
         complete(status);
@@ -530,6 +611,13 @@ final class RemovalJob implements ProjectionJob {
     /** 终态：投影表由注册表处理（成功 → 删档并移出表；失败 → 退回待填充）。 */
     private void complete(Status status) {
         stage = Stage.DONE;
+        // 生命周期投影是内部记账、回报是作业结论：任何一方失败都不该吞掉另一方（建造侧同口径）
+        try {
+            settle(ServerProjectionRegistry.settlementOf(status));
+        } catch (RuntimeException | LinkageError failure) {
+            QzArchitect.LOG.error("Removal job " + projection.getId()
+                + " could not project " + status + " onto the unified lifecycle", failure);
+        }
         try {
             settled.settled(status, sweptBlocks, ResultDetail.none());
         } catch (RuntimeException | LinkageError failure) {
@@ -556,6 +644,7 @@ final class RemovalJob implements ProjectionJob {
         boolean failed = TraversalRestore.restoreAll(world, originals);
         stage = Stage.DONE;
         aborted = true;
+        settle(Settlement.ABANDONED);
         if (!sweepStarted) {
             return null;
         }
@@ -572,6 +661,7 @@ final class RemovalJob implements ProjectionJob {
         }
         stage = Stage.DONE;
         aborted = true;
+        settle(Settlement.ABANDONED);
         // 中止不落终态：调用方（取消 / 再编辑）自己负责投影的状态与告知
     }
 
@@ -610,10 +700,12 @@ final class RemovalJob implements ProjectionJob {
     public RollbackNotice rollbackImmediatelyForServerStop() {
         if (!sweepStarted) {
             stage = Stage.DONE;
+            settle(Settlement.ABANDONED);
             return null;
         }
         boolean failed = TraversalRestore.restoreAll(world, originals);
         stage = Stage.DONE;
+        settle(Settlement.ABANDONED);
         if (failed) {
             QzArchitect.LOG.error("Server-stop removal rollback for projection {} was incomplete",
                 Long.valueOf(projection.getId()));

@@ -4,6 +4,8 @@ import java.io.File;
 import java.io.IOException;
 
 import club.heiqi.qz_architect.QzArchitect;
+import club.heiqi.qz_architect.blueprint.job.BlueprintJobStage;
+import club.heiqi.qz_architect.blueprint.job.JobLifecycle;
 import club.heiqi.qz_architect.blueprint.model.TileEntityData;
 import club.heiqi.qz_architect.blueprint.placement.PlacementBounds;
 import club.heiqi.qz_architect.blueprint.placement.PlacementSlot;
@@ -19,6 +21,7 @@ import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.ResultDetail;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.Status;
 import club.heiqi.qz_architect.server.ServerProjectionRegistry.ProjectionJob;
 import club.heiqi.qz_architect.server.ServerProjectionRegistry.ProjectionSettled;
+import club.heiqi.qz_architect.server.ServerProjectionRegistry.Settlement;
 import net.minecraft.block.Block;
 import net.minecraft.entity.player.EntityPlayerMP;
 import net.minecraft.init.Blocks;
@@ -42,7 +45,8 @@ import net.minecraft.world.WorldServer;
  * </ol>
  *
  * <p><b>与 {@link RemovalJob} 的关系</b>：两者共用"匹配式遍历 + 边搬边记账本"的骨架，
- * 差别只在收尾动作（清空 vs 写新位）。</p>
+ * 差别只在收尾动作（清空 vs 写新位）；两者都已接入 {@code JobLifecycle}（S9 覆盖缺口收口：
+ * 相位经 {@link Stage#unifiedProgress()} 投影、终态经 {@link Settlement} 表达）。</p>
  *
  * <p><b>剩余重复与抽取时机</b>：与 {@link RemovalJob} 的<b>整份还原</b>（停机回滚与接管中止）已抽到
  * {@link TraversalRestore}；阶段机、时间预算与终态端口仍是各自一份。完整骨架抽取需要同时重写两个约
@@ -59,7 +63,30 @@ final class MovingJob implements ProjectionJob {
         /** 失败回滚。 */
         ROLLBACK,
         /** 终态。 */
-        DONE
+        DONE;
+
+        /**
+         * 本相位投影到统一生命周期的哪个阶段（与建造侧 {@code BuildJob.Stage.unifiedProgress()} 同形）。
+         *
+         * <p>预检是"读世界"＝ {@link BlueprintJobStage#SCANNING}；搬运是"写世界"
+         * ＝ {@link BlueprintJobStage#ENCODING}；回滚是 {@link BlueprintJobStage#ROLLING_BACK}。
+         * {@code DONE} 不在这张表里：它只说明"结束了"，以什么方式结束由 {@link Settlement} 表达。</p>
+         */
+        BlueprintJobStage unifiedProgress() {
+            switch (this) {
+                case CHECK:
+                    return BlueprintJobStage.SCANNING;
+                case MOVE:
+                    return BlueprintJobStage.ENCODING;
+                case ROLLBACK:
+                    return BlueprintJobStage.ROLLING_BACK;
+                case DONE:
+                    throw new IllegalStateException(
+                        "DONE is a terminal phase: settle with a Settlement instead of projecting it");
+                default:
+                    throw new IllegalStateException("Unmapped move phase: " + this);
+            }
+        }
     }
 
     private final EntityPlayerMP player;
@@ -75,6 +102,15 @@ final class MovingJob implements ProjectionJob {
     private final MinecraftTileEntityDataAdapter tileEntityAdapter;
     private final ProjectionSettled settled;
     private final RollbackLedger originals;
+
+    /**
+     * 统一生命周期：迁移矩阵是流水线唯一控制面（S9 覆盖缺口收口）。
+     *
+     * <p>初值是 {@link BlueprintJobStage#SCANNING}：逐格预检（{@code CHECK}）就是"读世界"这一档；
+     * 搬运投影到 {@link BlueprintJobStage#ENCODING}、回滚到 {@link BlueprintJobStage#ROLLING_BACK}，
+     * 终态由 {@link Settlement} 表达。</p>
+     */
+    private final JobLifecycle lifecycle = new JobLifecycle(BlueprintJobStage.SCANNING);
 
     private Stage stage = Stage.CHECK;
     private Status failureStatus;
@@ -153,6 +189,11 @@ final class MovingJob implements ProjectionJob {
     }
 
     private void advanceStageOnce() throws IOException {
+        // 每次推进前把统一生命周期对齐到当前相位（矩阵是唯一控制面：非法迁移在这里当场炸）
+        BlueprintJobStage unified = stage.unifiedProgress();
+        if (lifecycle.stage() != unified) {
+            lifecycle.advanceTo(unified);
+        }
         switch (stage) {
             case CHECK:
                 check(ServerProjectionRegistry.VERIFY_PER_TICK);
@@ -165,6 +206,44 @@ final class MovingJob implements ProjectionJob {
                 return;
             default:
                 return;
+        }
+    }
+
+    /**
+     * 进入一个推进相位：相位照常记录，同时把统一生命周期推到对应阶段。
+     *
+     * <p>终态相位（{@code DONE}）不从这里进——它只说明「结束了」，以什么方式结束由
+     * {@link Settlement} 决定。</p>
+     */
+    private void enterStage(Stage next) {
+        if (next == Stage.DONE) {
+            throw new IllegalStateException("Terminal phase must be settled, not entered: " + next);
+        }
+        stage = next;
+        BlueprintJobStage unified = next.unifiedProgress();
+        if (lifecycle.stage() != unified) {
+            lifecycle.advanceTo(unified);
+        }
+    }
+
+    /**
+     * 终止语义 → 统一终态。同一语义重复结算是幂等的；语义不一致则如实报错。
+     */
+    private void settle(Settlement settlement) {
+        BlueprintJobStage terminal = ServerProjectionRegistry.terminalStage(settlement);
+        if (lifecycle.isTerminal()) {
+            if (lifecycle.stage() != terminal) {
+                throw new IllegalStateException(
+                    "Job already settled as " + lifecycle.stage() + ", cannot settle as " + settlement);
+            }
+            return;
+        }
+        if (terminal == BlueprintJobStage.DONE) {
+            lifecycle.finish(true);
+        } else if (terminal == BlueprintJobStage.FAILED) {
+            lifecycle.finish(false);
+        } else {
+            lifecycle.advanceTo(terminal);
         }
     }
 
@@ -198,7 +277,7 @@ final class MovingJob implements ProjectionJob {
         }
         if (positionIndex == sourceCursor.getVolume()) {
             positionIndex = 0L;
-            stage = Stage.MOVE;
+            enterStage(Stage.MOVE);
         }
     }
 
@@ -373,7 +452,7 @@ final class MovingJob implements ProjectionJob {
         failureStatus = status;
         failureDetail = detail;
         if (moveStarted) {
-            stage = Stage.ROLLBACK;
+            enterStage(Stage.ROLLBACK);
             return;
         }
         complete(status);
@@ -381,6 +460,13 @@ final class MovingJob implements ProjectionJob {
 
     private void complete(Status status) {
         stage = Stage.DONE;
+        // 生命周期投影是内部记账、回报是作业结论：任何一方失败都不该吞掉另一方（建造侧同口径）
+        try {
+            settle(ServerProjectionRegistry.settlementOf(status));
+        } catch (RuntimeException | LinkageError failure) {
+            QzArchitect.LOG.error("Move job " + projection.getId()
+                + " could not project " + status + " onto the unified lifecycle", failure);
+        }
         try {
             settled.settled(status, movedBlocks, failureDetail);
         } catch (RuntimeException | LinkageError failure) {
@@ -407,6 +493,7 @@ final class MovingJob implements ProjectionJob {
         boolean failed = TraversalRestore.restoreAll(world, originals);
         stage = Stage.DONE;
         aborted = true;
+        settle(Settlement.ABANDONED);
         if (!moveStarted) {
             return null;
         }
@@ -423,6 +510,7 @@ final class MovingJob implements ProjectionJob {
         }
         stage = Stage.DONE;
         aborted = true;
+        settle(Settlement.ABANDONED);
     }
 
     @Override
@@ -455,10 +543,12 @@ final class MovingJob implements ProjectionJob {
     public RollbackNotice rollbackImmediatelyForServerStop() {
         if (!moveStarted) {
             stage = Stage.DONE;
+            settle(Settlement.ABANDONED);
             return null;
         }
         boolean failed = TraversalRestore.restoreAll(world, originals);
         stage = Stage.DONE;
+        settle(Settlement.ABANDONED);
         if (failed) {
             QzArchitect.LOG.error("Server-stop move rollback for projection {} was incomplete",
                 Long.valueOf(projection.getId()));
