@@ -50,6 +50,9 @@ public final class ServerBlueprintCaptureManager {
     private final MinecraftTileEntityDataAdapter tileEntityAdapter = new MinecraftTileEntityDataAdapter();
     private boolean registered;
     private CaptureJob activeJob;
+    /** 最近一次成功捕获的片存储（S7-2b：客户端逐片拉取的数据源；成功路径的所有权从 Result 移交过来）。 */
+    private ShardStore retainedShards;
+    private long retainedRequestId = -1L;
 
     private ServerBlueprintCaptureManager() {}
 
@@ -84,13 +87,23 @@ public final class ServerBlueprintCaptureManager {
             completion.complete(Result.failure(Status.INVALID_REQUEST));
             return;
         }
+        final Completion wrapped = new Completion() {
+
+            @Override
+            public void complete(Result result) {
+                if (result.getStatus() == Status.SUCCESS) {
+                    retain(request.getRequestId(), result.takeShards());
+                }
+                completion.complete(result);
+            }
+        };
         try {
             activeJob = new CaptureJob(
                 request,
                 maxResponseBytes,
                 DEFAULT_CELLS_PER_SHARD,
                 cancellation,
-                completion,
+                wrapped,
                 environmentFor(player, request));
         } catch (IOException | RuntimeException failure) {
             QzArchitect.LOG.error("Could not start server-authoritative capture " + request.getRequestId(), failure);
@@ -185,6 +198,61 @@ public final class ServerBlueprintCaptureManager {
             activeJob.stop();
             activeJob = null;
         }
+        releaseRetainedShards();
+    }
+
+    /**
+     * 保留一次成功捕获的片存储（S7-2b）。
+     *
+     * <p>捕获作业只产出片存储，片由客户端逐片请求——因此成功后必须把它留在服务端，直到
+     * 被下一次捕获替换或服务端停机（取消 / 超时后的主动清理见 S7-4）。</p>
+     */
+    private synchronized void retain(long requestId, ShardStore shards) {
+        if (shards == null) {
+            return;
+        }
+        releaseRetainedShards();
+        retainedShards = shards;
+        retainedRequestId = requestId;
+    }
+
+    /**
+     * 读一片（"每片一次 request/response"）。
+     *
+     * @return 片帧；请求 id 不匹配、没有保留的片存储、或片号越界时返回 null（调用方按无效请求回执）
+     */
+    public synchronized byte[] readShard(long requestId, int shardIndex) {
+        if (retainedShards == null || retainedRequestId != requestId) {
+            return null;
+        }
+        try {
+            return retainedShards.readShardFrame(shardIndex);
+        } catch (IndexOutOfBoundsException | IOException failure) {
+            return null;
+        }
+    }
+
+    /** @return 保留的片数；没有保留时为 0 */
+    public synchronized int retainedShardCount() {
+        return retainedShards == null ? 0 : retainedShards.shardCount();
+    }
+
+    /** @return 保留的整份摘要（SHA-256，供客户端整体校验）；没有保留时为 null */
+    public synchronized byte[] retainedDigest() {
+        return retainedShards == null ? null : retainedShards.overallDigest();
+    }
+
+    private synchronized void releaseRetainedShards() {
+        if (retainedShards == null) {
+            return;
+        }
+        try {
+            retainedShards.close();
+        } catch (IOException failure) {
+            QzArchitect.LOG.warn("Could not release retained capture shards", failure);
+        }
+        retainedShards = null;
+        retainedRequestId = -1L;
     }
 
     /**

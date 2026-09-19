@@ -89,9 +89,14 @@ public final class BlueprintCaptureNetwork {
             replyFailure(context, Status.INVALID_REQUEST);
             return;
         }
+        final byte[] frame = request.getBody().getBytes();
+        if (BlueprintCaptureProtocol.isShardRequest(frame)) {
+            handleShardRequest(frame, context);
+            return;
+        }
         final Request decoded;
         try {
-            decoded = BlueprintCaptureProtocol.decodeRequest(request.getBody().getBytes());
+            decoded = BlueprintCaptureProtocol.decodeRequest(frame);
         } catch (IOException | RuntimeException failure) {
             QzArchitect.LOG.warn("Discarding invalid Architect capture request", failure);
             replyFailure(context, Status.INVALID_REQUEST);
@@ -136,6 +141,37 @@ public final class BlueprintCaptureNetwork {
                     });
             }
         });
+    }
+
+    /**
+     * 片请求（S7-2b）：从服务端保留的片存储里取一片回包。
+     *
+     * <p>承载仍是同一条流端点——片语义与承载解耦（用户 2026-09-19 裁定：每片一次 request/response）。
+     * 请求 id 不匹配 / 没有保留的片存储 / 片号越界一律回 {@code INVALID_REQUEST}：客户端据此重试或
+     * 重新发起捕获，而不是拿到一段静默错位的字节。</p>
+     */
+    private static void handleShardRequest(
+        byte[] frame, final NetStreamEndpoint.NetStreamRequestContext context) {
+        final BlueprintCaptureProtocol.ShardRequest decoded;
+        try {
+            decoded = BlueprintCaptureProtocol.decodeShardRequest(frame);
+        } catch (IOException | RuntimeException failure) {
+            QzArchitect.LOG.warn("Discarding invalid Architect capture shard request", failure);
+            replyFailure(context, Status.INVALID_REQUEST);
+            return;
+        }
+        byte[] shard = ServerBlueprintCaptureManager.getInstance()
+            .readShard(decoded.getRequestId(), decoded.getShardIndex());
+        if (shard == null) {
+            replyFailure(context, Status.INVALID_REQUEST);
+            return;
+        }
+        try {
+            context.reply(NetResponse.binary(shard));
+        } catch (RuntimeException failure) {
+            QzArchitect.LOG.error("Could not reply capture shard " + decoded.getShardIndex(), failure);
+            failContext(context, failure);
+        }
     }
 
     private static void replyFailure(NetStreamEndpoint.NetStreamRequestContext context, Status status) {

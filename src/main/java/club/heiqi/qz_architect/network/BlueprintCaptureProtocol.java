@@ -26,6 +26,11 @@ public final class BlueprintCaptureProtocol {
      */
     private static final int VERSION = 2;
 
+    /** 片请求的帧魔数（"QZCS"）：与捕获请求共用端点，靠魔数分派。 */
+    private static final int SHARD_MAGIC = 0x515A4353;
+    /** 片请求的帧版本（用户 2026-09-19 裁定：每片一次 request/response）。 */
+    private static final int SHARD_VERSION = 1;
+
     private BlueprintCaptureProtocol() {}
 
     public enum Status {
@@ -161,6 +166,80 @@ public final class BlueprintCaptureProtocol {
         public long getOriginZ() {
             return originZ;
         }
+    }
+
+    /**
+     * 片请求：{@code requestId + 片号}（"每片一次 request/response"，用户 2026-09-19 裁定）。
+     *
+     * <p>与捕获请求共用同一个流端点，靠帧魔数分派——这样承载通道仍是 Qz-UILib 的既有能力
+     * （零跨仓改动），而片语义（{@code blueprint/transfer}）与承载解耦。</p>
+     */
+    public static final class ShardRequest {
+
+        private final long requestId;
+        private final int shardIndex;
+
+        public ShardRequest(long requestId, int shardIndex) {
+            if (requestId <= 0L) {
+                throw new IllegalArgumentException("Shard request id must be positive");
+            }
+            if (shardIndex < 0) {
+                throw new IllegalArgumentException("Shard index must not be negative");
+            }
+            this.requestId = requestId;
+            this.shardIndex = shardIndex;
+        }
+
+        public long getRequestId() {
+            return requestId;
+        }
+
+        public int getShardIndex() {
+            return shardIndex;
+        }
+    }
+
+    public static byte[] encodeShardRequest(ShardRequest request) throws IOException {
+        Objects.requireNonNull(request, "request");
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        DataOutputStream output = new DataOutputStream(bytes);
+        output.writeInt(SHARD_MAGIC);
+        output.writeByte(SHARD_VERSION);
+        output.writeLong(request.getRequestId());
+        output.writeInt(request.getShardIndex());
+        output.flush();
+        return bytes.toByteArray();
+    }
+
+    public static ShardRequest decodeShardRequest(byte[] frame) throws IOException {
+        Objects.requireNonNull(frame, "frame");
+        DataInputStream input = new DataInputStream(new ByteArrayInputStream(frame));
+        if (input.readInt() != SHARD_MAGIC) {
+            throw new IOException("Invalid capture shard request magic");
+        }
+        int version = input.readUnsignedByte();
+        if (version != SHARD_VERSION) {
+            throw new IOException("Unsupported capture shard request version: " + version);
+        }
+        long requestId = input.readLong();
+        int shardIndex = input.readInt();
+        if (input.read() != -1) {
+            throw new IOException("Capture shard request has trailing bytes");
+        }
+        try {
+            return new ShardRequest(requestId, shardIndex);
+        } catch (IllegalArgumentException failure) {
+            throw new IOException("Invalid capture shard request", failure);
+        }
+    }
+
+    /** @return 该帧是否是片请求（服务端据此分派；太短或魔数不符一律 false，交给下游报错） */
+    public static boolean isShardRequest(byte[] frame) {
+        if (frame == null || frame.length < 4) {
+            return false;
+        }
+        int magic = (frame[0] & 0xFF) << 24 | (frame[1] & 0xFF) << 16 | (frame[2] & 0xFF) << 8 | (frame[3] & 0xFF);
+        return magic == SHARD_MAGIC;
     }
 
     public static byte[] encodeRequest(Request request) throws IOException {
