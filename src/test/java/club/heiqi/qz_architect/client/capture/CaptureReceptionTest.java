@@ -12,6 +12,7 @@ import static org.junit.Assume.assumeTrue;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.FileTime;
 
 import org.junit.Test;
 
@@ -430,6 +431,35 @@ public class CaptureReceptionTest {
      * <p>id 来自服务端元数据（跨网络的不透明文本），却直接参与目录名拼接：含 {@code /}、{@code ..} 或
      * 非十六进制字符的 id 必须当场拒绝，否则暂存会被写到游戏目录之外。</p>
      */
+    /**
+     * <b>判据退化防线</b>：会话名必须整体是十六进制。
+     *
+     * <p>只判前缀（{@code capture-}）会让 {@code capture-not-hex-at-all}、{@code capture-}、带后缀的外来目录
+     * 一起被过期清理掉——那等于「往 {@code capture-pending/} 里放东西就可能被删」（第 67 路 R67-I1 同族）。
+     * 第 72 路 F72-I2 实测该退化全仓 0 红，故这里把判据钉死。</p>
+     */
+    @Test
+    public void pruneLeavesNonHexadecimalSessionsAlone() throws Exception {
+        Path game = Files.createTempDirectory("qz-reception-prune-nonhex");
+        Path pending = Files.createDirectories(game.resolve("qz_architect/capture-pending"));
+        Path foreign = Files.createDirectories(pending.resolve("capture-not-hex-at-all"));
+        Path emptyIdentity = Files.createDirectories(pending.resolve("capture-"));
+        Path suffixed = Files.createDirectories(pending.resolve("capture-0123-user-backup"));
+        Path session = Files.createDirectories(pending.resolve("capture-" + id(9)));
+        long expired = System.currentTimeMillis() - 10_000L;
+        for (Path candidate : new Path[] { foreign, emptyIdentity, suffixed, session }) {
+            Files.setLastModifiedTime(candidate, FileTime.fromMillis(expired));
+        }
+
+        int removed = CaptureReception.prune(game.toFile(), 500L, System.currentTimeMillis());
+
+        assertEquals("只有十六进制身份会被清理", 1, removed);
+        assertTrue("非十六进制条目必须留下", Files.exists(foreign));
+        assertTrue("空身份必须留下", Files.exists(emptyIdentity));
+        assertTrue("带后缀的外来目录必须留下", Files.exists(suffixed));
+        assertFalse("真会话必须被清掉", Files.exists(session));
+    }
+
     @Test
     public void anInvalidBlueprintIdIsRejected() throws Exception {
         Path game = Files.createTempDirectory("qz-reception-bad-id");
@@ -443,6 +473,15 @@ public class CaptureReceptionTest {
             () -> CaptureReception.open(game.toFile(), "", 1, HEADER));
         assertThrows(IllegalArgumentException.class,
             () -> CaptureReception.open(game.toFile(), null, 1, HEADER));
+        // Character.digit 会接受全角与 Arabic-Indic 数字，判据必须是严格 ASCII（第 72 路 F72-O2 探针）。
+        assertThrows("全角数字不是十六进制",
+            IllegalArgumentException.class,
+            () -> CaptureReception.open(game.toFile(), "ＡＢ", 1, HEADER));
+        // 无上界时超长 id 会被拼成超长目录名，落到 FileSystemException（第 72 路 F72-O3 探针）。
+        String tooLong = new String(new char[CaptureReception.MAX_BLUEPRINT_ID_LENGTH + 1]).replace('\0', 'a');
+        assertThrows("超长 id 必须当场拒绝，而不是拼成目录名",
+            IllegalArgumentException.class,
+            () -> CaptureReception.open(game.toFile(), tooLong, 1, HEADER));
     }
 
     /**
@@ -452,18 +491,25 @@ public class CaptureReceptionTest {
     @Test
     public void stagingSessionsAreKeyedByBlueprintId() throws Exception {
         Path game = Files.createTempDirectory("qz-reception-two-ids");
-        CaptureReception first = CaptureReception.open(game.toFile(), id(71), 2, HEADER);
+        // id 必须含字母：全数字 id 下 toUpperCase 是恒等变换，大小写归一根本没有被行使
+        // （第 72 路 F72-I1 实测：原用例的 id(71)=…0047 让删掉 toLowerCase 的变异全仓 0 红）。
+        String upper = "ABCDEF0123456789ABCDEF0123456789";
+        String lower = upper.toLowerCase(java.util.Locale.ROOT);
+        CaptureReception first = CaptureReception.open(game.toFile(), upper, 2, HEADER);
         CaptureReception other = CaptureReception.open(game.toFile(), id(72), 2, HEADER);
 
+        // 断言目录名字符串而不是 Path.equals：Windows 上 Path.equals 忽略大小写，换含字母 id 也钉不住。
+        assertEquals("暂存目录名必须是归一化后的小写身份", "capture-" + lower,
+            first.directory().getFileName().toString());
         assertNotEquals("不同蓝图 id 必须各自一份暂存", first.directory(), other.directory());
         first.accept(0, frameOf(0, 2, new byte[] {0x01}));
         assertTrue("片只落在自己的会话里", first.isReceived(0));
         assertFalse("另一个会话不受影响", other.isReceived(0));
         assertEquals("另一个会话仍是全缺", 2, other.missingShards().length);
 
-        CaptureReception sameId = CaptureReception.open(
-            game.toFile(), id(71).toUpperCase(java.util.Locale.ROOT), 2, HEADER);
-        assertEquals("同一 id 的不同大小写写法必须落到同一份暂存", first.directory(), sameId.directory());
+        CaptureReception sameId = CaptureReception.open(game.toFile(), lower, 2, HEADER);
+        assertEquals("同一 id 的不同大小写写法必须落到同一份暂存", "capture-" + lower,
+            sameId.directory().getFileName().toString());
         assertTrue("大小写不改身份，已收片仍在", sameId.isReceived(0));
     }
 

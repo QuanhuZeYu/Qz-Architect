@@ -133,7 +133,9 @@ public final class BlueprintCaptureNetwork {
                 // NETWORK_FAILED——响亮失败优于两套校验并存。
                 // 下载与会话身份 = 服务端给的蓝图 id（批次 148/149）：片由 library-v1 按 id 提供，
                 // 暂存也按 id 寻址（同一 id 再次下载即续传），一次性 requestId 只用于回执配对
-                final String blueprintId = metadata.getBlueprintId();
+                // 归一化只做一次并贯穿到底：暂存目录、片请求与进度回调必须是同一个身份——片请求若发原始写法，
+        // 暂存会命中而服务端 BlueprintLibrary.find 的精确匹配会失败（第 72 路 F72-I3）。
+        final String blueprintId = CaptureReception.normalizeBlueprintId(metadata.getBlueprintId());
                 final CaptureReception reception = CaptureReception.open(
                     gameDirectory, blueprintId, metadata.getShardCount(), metadata.getHeaderBytes());
                 receptionRef.set(reception);

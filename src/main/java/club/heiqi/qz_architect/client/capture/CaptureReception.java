@@ -43,6 +43,14 @@ public final class CaptureReception {
 
     /** 未完成接收会话的根目录名（游戏目录下）。 */
     static final String PENDING_ROOT = "capture-pending";
+
+    /**
+     * 蓝图 id 的长度上界。
+     *
+     * <p>服务端生产的是 32 位十六进制（{@code BlueprintLibrary.newId}），这里给一个宽裕的上界只为挡住病态输入：
+     * 无上界时超长 id 会被拼成超长目录名，落到 {@code FileSystemException}（第 72 路 F72-O3 探针：300 字符即触发）。</p>
+     */
+    static final int MAX_BLUEPRINT_ID_LENGTH = 128;
     /**
      * 孤儿暂存的保留窗口：7 天。
      *
@@ -78,7 +86,7 @@ public final class CaptureReception {
      * 「文件存在」不等于「属于本次会话」（第 68 路 F1）。</p>
      *
      * @param gameDirectory 客户端游戏目录（会话目录落在其 {@code qz_architect/capture-pending} 下）
-     * @param blueprintId   服务端生成的蓝图 id（十六进制；见 {@link #requireBlueprintId}），同一 id + 同一指纹的重复调用接管同一目录
+     * @param blueprintId   服务端生成的蓝图 id（十六进制；见 {@link #normalizeBlueprintId}），同一 id + 同一指纹的重复调用接管同一目录
      * @param shardCount    总片数，必须为正
      * @param headerBytes   本次捕获的 QZBP header 字节（会话身份指纹的来源）
      * @return 接收会话
@@ -90,7 +98,7 @@ public final class CaptureReception {
         Objects.requireNonNull(headerBytes, "headerBytes");
         ShardBitmap received = ShardBitmap.of(shardCount);
         byte[] fingerprint = sha256(headerBytes);
-        Path directory = pendingRoot(gameDirectory).resolve(SESSION_PREFIX + requireBlueprintId(blueprintId));
+        Path directory = pendingRoot(gameDirectory).resolve(SESSION_PREFIX + normalizeBlueprintId(blueprintId));
         // 续收判据是「指纹值相符」，不是「指纹文件存在」（第 68 路 F1 实测 ADOPTED_STALE_SHARD）：
         // deleteSessionBestEffort 尽力而为，删除失败时旧目录会连指纹带片一起留下，旧实现据此 restore，
         // 把上一次捕获的片当成本次会话的片。指纹不符 ⇒ 目录必须真的清空，清不掉即明确失败
@@ -116,16 +124,37 @@ public final class CaptureReception {
      * （{@code BlueprintLibrary.newId}），这里只认这个字符集；长度不钉死——id 的形态是服务端契约，
      * 客户端不该再抄一份长度。大小写统一成小写，避免同一 id 的两种写法各占一份暂存（不变量 I2）。</p>
      */
-    private static String requireBlueprintId(String blueprintId) {
+    public static String normalizeBlueprintId(String blueprintId) {
         if (blueprintId == null || blueprintId.isEmpty()) {
             throw new IllegalArgumentException("Blueprint id must not be empty");
         }
-        for (int index = 0; index < blueprintId.length(); index++) {
-            if (Character.digit(blueprintId.charAt(index), 16) < 0) {
-                throw new IllegalArgumentException("Blueprint id is not hexadecimal: " + blueprintId);
-            }
+        if (blueprintId.length() > MAX_BLUEPRINT_ID_LENGTH) {
+            throw new IllegalArgumentException("Blueprint id is longer than " + MAX_BLUEPRINT_ID_LENGTH
+                + " characters: " + blueprintId.length());
+        }
+        if (!isAsciiHex(blueprintId)) {
+            throw new IllegalArgumentException("Blueprint id is not hexadecimal: " + blueprintId);
         }
         return blueprintId.toLowerCase(java.util.Locale.ROOT);
+    }
+
+    /**
+     * 严格 ASCII 十六进制判据。
+     *
+     * <p>不用 {@code Character.digit}：它接受全角与 Arabic-Indic 等 Unicode 数字，校验就名不符实
+     * （第 72 路 F72-O2 探针：{@code ＡＢ} 曾被接受并落成 {@code capture-ａｂ}）。id 校验与会话名判据共用它。</p>
+     */
+    private static boolean isAsciiHex(String text) {
+        for (int index = 0; index < text.length(); index++) {
+            char character = text.charAt(index);
+            boolean hex = (character >= '0' && character <= '9')
+                || (character >= 'a' && character <= 'f')
+                || (character >= 'A' && character <= 'F');
+            if (!hex) {
+                return false;
+            }
+        }
+        return true;
     }
 
     /** @return header 的 SHA-256（会话身份指纹；header 含 blueprintId / 尺寸 / 原点，足以区分两次捕获） */
@@ -300,9 +329,9 @@ public final class CaptureReception {
      * 清理过期的未完成接收会话（客户端启动时调用一次）。
      *
      * <p>正常路径（交付成功 / 摘要不符 / 取消）都会删掉自己的会话目录；只有「客户端在接收中途退出」会留下
-     * 孤儿。保留窗口 {@link #PENDING_RETENTION_MILLIS} 内的会话不动，让同一 requestId 还能续收。</p>
+     * 孤儿。保留窗口 {@link #PENDING_RETENTION_MILLIS} 内的会话不动，让同一蓝图 id 还能续收。</p>
      *
-     * <p><b>只认会话名</b>（{@code capture-<十进制>}）：暂存根目录下可能同时存在用户或其它工具放的东西，
+     * <p><b>只认会话名</b>（{@code capture-<十六进制>}）：暂存根目录下可能同时存在用户或其它工具放的东西，
      * 宽判据（只判前缀）会把 {@code capture-pending/user-backup} 这类外来目录当成过期会话清理
      * （第 67 路 R67-I1 实测：去掉前缀过滤后全仓 0 红，而真实后果是删用户数据）。</p>
      *
@@ -392,25 +421,19 @@ public final class CaptureReception {
     }
 
     /**
-     * 会话目录名的严格判据：{@code capture-<十进制>}。
+     * 会话目录名的严格判据：{@code capture-<十六进制>}。
      *
      * <p>不能只判前缀——{@code capture-pending/user-backup} 一旦过期就会被递归删除（第 67 路 R67-I1）。
-     * 会话身份是蓝图 id（批次 149），因此判据是 {@code capture-<十六进制>}，与 {@link #requireBlueprintId} 同源。</p>
+     * 判据与 {@link #normalizeBlueprintId} 共用同一条严格 ASCII 十六进制判据，且不接受空身份：
+     * 判据退化会让真实孤儿永不清理，反向退化会误删 {@code capture-<非十六进制>} 的外来目录
+     * （第 72 路 F72-I2，该发现靠用例而非注释承重）。</p>
      */
     private static boolean isSessionName(String fileName) {
         if (!fileName.startsWith(SESSION_PREFIX)) {
             return false;
         }
         String identity = fileName.substring(SESSION_PREFIX.length());
-        if (identity.isEmpty()) {
-            return false;
-        }
-        for (int index = 0; index < identity.length(); index++) {
-            if (Character.digit(identity.charAt(index), 16) < 0) {
-                return false;
-            }
-        }
-        return true;
+        return !identity.isEmpty() && isAsciiHex(identity);
     }
 
     private static int shardIndexOf(String fileName) {
