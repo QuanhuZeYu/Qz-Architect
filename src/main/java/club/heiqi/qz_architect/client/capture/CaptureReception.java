@@ -264,8 +264,12 @@ public final class CaptureReception {
      * <p>正常路径（交付成功 / 摘要不符 / 取消）都会删掉自己的会话目录；只有「客户端在接收中途退出」会留下
      * 孤儿。保留窗口 {@link #PENDING_RETENTION_MILLIS} 内的会话不动，让同一 requestId 还能续收。</p>
      *
+     * <p><b>只认会话名</b>（{@code capture-<十进制>}）：暂存根目录下可能同时存在用户或其它工具放的东西，
+     * 宽判据（只判前缀）会把 {@code capture-pending/user-backup} 这类外来目录连同内容递归删掉
+     * （第 67 路 R67-I1 实测：去掉前缀过滤后全仓 0 红，而真实后果是删用户数据）。</p>
+     *
      * @param gameDirectory   客户端游戏目录
-     * @param retentionMillis 保留窗口（毫秒）；负值按 0 处理
+     * @param retentionMillis 保留窗口（毫秒）；负值按 0 处理（清理一切早于 {@code nowMillis} 的会话）
      * @param nowMillis       当前时刻（注入以便用例驱动，不读系统时钟）
      * @return 实际删除的会话目录数
      */
@@ -287,8 +291,7 @@ public final class CaptureReception {
         int removed = 0;
         for (Path session : sessions) {
             try {
-                if (!Files.isDirectory(session)
-                    || !session.getFileName().toString().startsWith(SESSION_PREFIX)) {
+                if (!Files.isDirectory(session) || !isSessionName(session.getFileName().toString())) {
                     continue;
                 }
                 if (Files.getLastModifiedTime(session).toMillis() >= threshold) {
@@ -345,6 +348,28 @@ public final class CaptureReception {
             }
             received.markReceived(shardIndex);
         }
+    }
+
+    /**
+     * 会话目录名的严格判据：{@code capture-<十进制>}。
+     *
+     * <p>不能只判前缀——{@code capture-pending/user-backup} 一旦过期就会被递归删除（第 67 路 R67-I1）。</p>
+     */
+    private static boolean isSessionName(String fileName) {
+        if (!fileName.startsWith(SESSION_PREFIX)) {
+            return false;
+        }
+        String digits = fileName.substring(SESSION_PREFIX.length());
+        if (digits.isEmpty()) {
+            return false;
+        }
+        for (int index = 0; index < digits.length(); index++) {
+            char character = digits.charAt(index);
+            if (character < '0' || character > '9') {
+                return false;
+            }
+        }
+        return true;
     }
 
     private static int shardIndexOf(String fileName) {

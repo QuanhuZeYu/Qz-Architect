@@ -245,6 +245,58 @@ public class CaptureReceptionTest {
         assertTrue(fresh.isReceived(0));
     }
 
+    /**
+     * <b>过期的外来条目不得被当成会话清理</b>（第 67 路 R67-I1）。
+     *
+     * <p>旧用例写的外来条目是「刚创建」的，靠 mtime 门槛就被保留，于是「只判前缀」的宽判据照样全绿；
+     * 本条把外来目录/文件与暂存根都设成过期，判据才真正承重——真实后果是
+     * {@code capture-pending/user-backup/important.dat} 被递归删除。</p>
+     */
+    @Test
+    public void pruneLeavesExpiredForeignEntriesAlone() throws Exception {
+        Path game = Files.createTempDirectory("qz-reception-prune-foreign");
+        long now = System.currentTimeMillis();
+        Path root = game.resolve("qz_architect").resolve("capture-pending");
+        Path foreignDirectory = root.resolve("user-backup");
+        Files.createDirectories(foreignDirectory);
+        Files.write(foreignDirectory.resolve("important.dat"), new byte[] {1, 2, 3});
+        Path notes = root.resolve("notes.txt");
+        Files.write(notes, new byte[] {4});
+
+        java.nio.file.attribute.FileTime stale =
+            java.nio.file.attribute.FileTime.fromMillis(now - 100_000L);
+        Files.setLastModifiedTime(foreignDirectory, stale);
+        Files.setLastModifiedTime(notes, stale);
+        Files.setLastModifiedTime(root, stale);
+
+        int removed = CaptureReception.prune(game.toFile(), 500L, now);
+
+        assertEquals("过期的外来条目不得被当成会话清理", 0, removed);
+        assertTrue("外来目录必须原样保留", Files.exists(foreignDirectory.resolve("important.dat")));
+        assertTrue("外来文件必须原样保留", Files.exists(notes));
+    }
+
+    /**
+     * 负保留窗口按 0 处理：早于 {@code now} 的会话全部清理（第 67 路 R67-I2 姊妹条）。
+     *
+     * <p><b>口径如实声明</b>：{@code Math.max(0L, retentionMillis)} 这道夹取本身<b>不可被用例区分</b>——
+     * 去掉它后 threshold 变成 {@code now + 5}，对 mtime 落在 now 之前的会话结果相同（本批实测：M41 变异
+     * 存活，属等价变异）。本条钉的是可观察行为（负窗口 = 清理一切过期会话），不是那道夹取。</p>
+     */
+    @Test
+    public void pruneTreatsANegativeRetentionAsZero() throws Exception {
+        Path game = Files.createTempDirectory("qz-reception-prune-negative");
+        long now = System.currentTimeMillis();
+        CaptureReception stale = CaptureReception.open(game.toFile(), 61L, 1, HEADER);
+        Files.setLastModifiedTime(
+            stale.directory(), java.nio.file.attribute.FileTime.fromMillis(now - 10L));
+
+        int removed = CaptureReception.prune(game.toFile(), -5L, now);
+
+        assertEquals("负保留窗口按 0 处理", 1, removed);
+        assertFalse(Files.exists(stale.directory()));
+    }
+
     @Test
     public void pruneIgnoresForeignEntriesAndAMissingRoot() throws Exception {
         Path game = Files.createTempDirectory("qz-reception-prune-empty");
