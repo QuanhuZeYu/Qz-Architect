@@ -1168,7 +1168,7 @@ public final class ClientBlueprintPlacementController {
             }
             return true;
         }
-        // 协商窗口内这里恒为空：命中缓存时一片都不发，等答复就够了
+        // 协商窗口内这里恒为空：答复及时到达时，命中缓存一个片都不发；窗口过后降级为盲发
         List<ShardFrame> shards = upload.shardsToSend(now, SHARDS_PER_TICK, UPLOAD_NEGOTIATION_TIMEOUT_MILLIS);
         try {
             for (ShardFrame shard : shards) {

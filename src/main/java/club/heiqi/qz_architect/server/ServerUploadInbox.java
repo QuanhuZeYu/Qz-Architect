@@ -85,8 +85,8 @@ public final class ServerUploadInbox<P> {
     /**
      * 已经就"没有在途上传"警告过的归属者。
      *
-     * <p>片会成百上千条地涌来（客户端在答复到达前就已开闸，或会话刚被超时清掉），逐片打日志能刷满
-     * 整屏；而这条路径要玩家做的事本来就是既定的——客户端重发 begin。下一次 begin 会把它清掉。</p>
+     * <p>片会成百上千条地涌来（协商超时降级后的盲发、或会话刚被超时清掉），逐片打日志能刷满整屏；
+     * 而这条路径要玩家做的事本来就是既定的——客户端重发 begin。下一次 begin 会把它清掉。</p>
      */
     private final Set<String> missingSessionWarned = new HashSet<String>();
 
@@ -230,8 +230,8 @@ public final class ServerUploadInbox<P> {
         if (session == null) {
             Delivered last = delivered.get(owner);
             if (last != null && Arrays.equals(last.digest, shard.getDigest())) {
-                // 刚交付完同一份内容：这批片是"答复还在路上"的必然产物，不是异常。
-                // 客户端在拿到答复前就已经开闸，命中缓存时它们注定白跑——静默丢弃即可。
+                // 刚交付完同一份内容：这批片来自"答复还在路上"或协商超时后的盲发，不是异常。
+                // 命中缓存时它们注定白跑（客户端最多在协商窗口内等 1 秒）——静默丢弃即可。
                 return;
             }
             if (missingSessionWarned.add(owner)) {

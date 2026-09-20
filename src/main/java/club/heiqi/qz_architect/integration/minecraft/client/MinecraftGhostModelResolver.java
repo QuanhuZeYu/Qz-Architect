@@ -8,6 +8,7 @@ import club.heiqi.qz_architect.blueprint.ghost.GhostMesh;
 import club.heiqi.qz_architect.blueprint.ghost.GhostModelContext;
 import club.heiqi.qz_architect.blueprint.ghost.GhostModelResolver;
 import club.heiqi.qz_architect.blueprint.ghost.GhostStateView;
+import club.heiqi.qz_architect.blueprint.ghost.UnsupportedGhostBlocks;
 import club.heiqi.qz_architect.blueprint.model.BlueprintState;
 import club.heiqi.qz_architect.integration.minecraft.LegacyBlockStateAdapter;
 import club.heiqi.qz_architect.integration.minecraft.LegacyBlockStateAdapter.ResolvedState;
@@ -40,14 +41,8 @@ public final class MinecraftGhostModelResolver implements GhostModelResolver {
 
     private final LegacyBlockStateAdapter stateAdapter = new LegacyBlockStateAdapter();
     private final Set<BlueprintState> reportedFailures = new HashSet<BlueprintState>();
-    /**
-     * 已经报过"没有精确适配器"的 render type。
-     *
-     * <p><b>按 render type 而不是按状态去重</b>：状态去重虽然正确，却会让同一类方块逐个状态刷屏——
-     * 2026-09-20 实机一次预览打了 45 行 {@code No exact ghost adapter}，其中 8 行是不同 level 的岩浆，
-     * 而 {@link BlueprintState#toString()} 只打属性个数不打印属性值，读起来像同一行重复。</p>
-     */
-    private final Set<Integer> reportedUnsupported = new HashSet<Integer>();
+    /** 已经报过"没有精确适配器"的方块（渲染类型 + 内容 ID，理由见 {@link UnsupportedGhostBlocks}）。 */
+    private final UnsupportedGhostBlocks reportedUnsupported = new UnsupportedGhostBlocks();
     private BlueprintBlockAccess access;
     private GhostStateView accessStates;
 
@@ -112,10 +107,10 @@ public final class MinecraftGhostModelResolver implements GhostModelResolver {
                 supported = VanillaConnectedGhostModels.appendStainedGlassPane(
                     context, blockOutput, access, (BlockPane) block);
             } else {
-                if (reportedUnsupported.add(Integer.valueOf(renderType))) {
+                if (reportedUnsupported.firstTime(renderType, state.getType())) {
                     QzArchitect.LOG.info(
-                        "No exact ghost adapter for render type {} (first seen: {});"
-                            + " other states of this render type stay silent",
+                        "No exact ghost adapter for render type {} ({});"
+                            + " other states of this block stay silent",
                         Integer.valueOf(renderType),
                         state);
                 }

@@ -49,6 +49,14 @@ public class PendingBlueprintUploadTest {
     }
 
     @Test
+    public void aBackwardClockJumpDoesNotStallTheTransfer() {
+        PendingBlueprintUpload upload = new PendingBlueprintUpload(intent(QZBP.length), QZBP, 0L);
+
+        // 提交后时钟回拨一小时：窗口判据不能因此永远成立，否则不发片、不心跳、也不超时
+        assertEquals(2, upload.shardsToSend(-3_600_000L, 4, NEGOTIATION_TIMEOUT).size());
+    }
+
+    @Test
     public void aDoneReplyEndsTheTransferForGood() {
         PendingBlueprintUpload upload = new PendingBlueprintUpload(intent(QZBP.length), QZBP, 0L);
         upload.onStatus(status(UploadStatus.STATE_DONE, 2), 10L);

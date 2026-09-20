@@ -14,8 +14,8 @@ import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.UploadStatus;
 /**
  * 一次进行中的蓝图上传。
  *
- * <p>{@code sent} 记的是"服务端已经收到的片"（以服务端位图为准），不是"客户端发出过的片"：
- * 后者在丢包时会永远停在错误的状态，而断点续传要的正是"服务端还缺什么"。</p>
+ * <p>{@code sent} 是"客户端认为已经交出去的片"：本地标记只用于避免同一片重复发，服务端位图到达时
+ * 整份覆写它——因此"发过但没到"的片最终仍会被补发，断点续传真正依赖的是"服务端还缺什么"。</p>
  *
  * <p><b>拿到服务端答复之前不发片</b>（{@link #shardsToSend} 内部保证，调用方无法绕过）：提交的是
  * 意图——放置参数加内容摘要——服务端据此回答它有没有这份字节，命中缓存时一个字节都不用传。
@@ -128,7 +128,8 @@ public final class PendingBlueprintUpload {
     /**
      * 记下"这一片交出去了"。
      *
-     * <p>只在真的送进通道之后调用：发送抛异常时不能标记，否则这一片再也不会被补发。</p>
+     * <p>只在真的送进通道之后调用：发送抛异常时标记它，本 tick 剩下的补发会白白跳过这一片——
+     * 心跳最终会用服务端位图纠正，但那要多等一个心跳周期。</p>
      *
      * @param shardIndex 片号
      * @param now        发送时刻
@@ -142,7 +143,11 @@ public final class PendingBlueprintUpload {
         if (negotiated) {
             return true;
         }
-        if (now - createdAt < negotiationTimeoutMillis) {
+        long waited = now - createdAt;
+        // 时钟回拨（手动改表、NTP 硬校正、VM 恢复）会让"已经等了多久"变成负数，而窗口判据在负值上
+        // 永远成立：于是不发片、不心跳、也不超时，客户端停在"提交中"且没有任何本地兜底。
+        // 负的等待一律当作"窗口已过"——降级盲发是安全侧，多传几片远比卡死便宜。
+        if (waited >= 0L && waited < negotiationTimeoutMillis) {
             return false;
         }
         negotiated = true;
