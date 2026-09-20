@@ -275,6 +275,37 @@ public class PlacementJobTest {
     }
 
     /**
+     * <b>非强制模式下，已经与蓝图一致的格不再被当成冲突</b>（用户 2026-09-20 裁定）。
+     *
+     * <p>旧顺序先对所有 non-force 非空气报 CONFLICT，于是「已经建好一部分」的投影再次填充时，会在
+     * 第一个已建成的格上被自己的成果挡住——补建（重试补齐）永远走不到。修正后先判「这一格是不是已经
+     * 达成目标」：达成即跳过，于是这份投影的结论从 CONFLICT 变成 NOTHING_PLACEABLE（没有要放的东西）。</p>
+     *
+     * <p>变异实测：把判定顺序改回去（冲突检查在前），本条会看到 CONFLICT。</p>
+     */
+    @Test
+    public void nonForcedRebuildSkipsAlreadyMatchingSlotsInsteadOfConflicting() throws Exception {
+        File dir = Files.createTempDirectory("placement-job-test").toFile();
+        ShellServer server = server("tester");
+        ShellWorld world = world(0, dir);
+        ShellPlayer player = player(server, world, "tester", 0);
+        ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
+        RecordingModeAdapter adapter = new RecordingModeAdapter();
+        Projection projection = projection(13L, false, allAirBlueprintQuietly(16));
+        // 唯一要放置的那格（作用域 index 0 -> 世界 (0,64,0)）已经是目标状态
+        world.blocks.put("0,64,0", SHELL_BLOCK);
+
+        BuildJob job = job(player, world, projection, new FakeCursor(2, 2, 2, true),
+            state -> new ResolvedState(SHELL_BLOCK, 0), adapter);
+        drive(job, 64);
+
+        Status status = (Status) readField(job, "failureStatus");
+        assertEquals("已达成目标不是冲突：整份投影没有要放的东西", Status.NOTHING_PLACEABLE, status);
+        assertEquals("零写入：预置的那格必须原样留着", 1, world.blocks.size());
+        job.closeLedger();
+    }
+
+    /**
      * <b>收口扣减必须先全量预检：容器不足时一件都不扣</b>。
      *
      * <p>半扣的账既对不上整份需求，也说不清玩家还剩多少——而失败路径的语义是"材料留在容器里"。

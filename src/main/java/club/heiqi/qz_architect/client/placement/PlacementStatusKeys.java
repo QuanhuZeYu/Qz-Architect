@@ -69,6 +69,8 @@ public final class PlacementStatusKeys {
                 return "qz_architect.placement.result.server_storage_unavailable";
             case MOVE_OVERLAP:
                 return "qz_architect.placement.result.move_overlap";
+            case ALREADY_BUILT:
+                return "qz_architect.placement.result.already_built";
             default:
                 return "qz_architect.placement.result.failed";
         }

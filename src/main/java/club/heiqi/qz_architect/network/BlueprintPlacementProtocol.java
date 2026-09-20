@@ -200,7 +200,20 @@ public final class BlueprintPlacementProtocol {
         /** 目标区块在 {@code chunkLoadTimeoutMillis} 内没能准备好。 */
         CHUNK_LOAD_TIMEOUT(22),
         /** 放置需要新生成的地形超出 {@code maxGeneratedChunks}。 */
-        CHUNK_BUDGET_EXCEEDED(23);
+        CHUNK_BUDGET_EXCEEDED(23),
+        /**
+         * 该投影已经填充建造过：不再允许再编辑或移动，只能重新投影。
+         *
+         * <p><b>为什么收紧</b>（用户 2026-09-20 裁定）：再编辑与移动都会把投影的参数（锚点 / 姿态 /
+         * 层规格）搬到「已经写出去的块」旁边，于是世界里的已建部分与新的定义对不上——移动更会留下
+         * 半搬状态（{@code MovingJob} 的单锚点表达不了）。收紧后这条路径不存在：参数只能属于还没
+         * 动过世界的投影。</p>
+         *
+         * <p><b>判据为什么是「曾经受理过填充」</b>：不变量 P3 明确不追踪已放置块，服务端手上没有
+         * 「哪些块是它放的」这份事实，唯一持久可信的记录就是受理过的填充批次，因此判据偏保守——
+         * 预检期失败、零写入的投影也会被冻结。这是刻意的：宁可让玩家重新投影，也不让参数追着已建块跑。</p>
+         */
+        ALREADY_BUILT(24);
 
         private final int code;
 

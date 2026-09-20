@@ -318,6 +318,25 @@ public final class ServerProjectionRegistry {
     }
 
     /**
+     * @return 这份投影是否已经填充建造过（曾经受理过一次填充）。
+     *
+     * <p><b>判据为什么取「曾经受理过填充」</b>：不变量 P3 明确不追踪已放置块，服务端手上没有
+     * 「哪些块是它放的」这份事实，唯一持久可信的记录就是受理过的填充批次（{@code lastBatchId}，
+     * 受理成功当刻就落盘）。因此判据偏保守——预检期失败、一个方块都没写的投影也会被判为「已建造」，
+     * 这是刻意的：宁可让玩家重新投影，也不让参数追着已建块跑。</p>
+     */
+    private static boolean hasBeenBuilt(Projection projection) {
+        return projection.getLastBatchId() > 0L;
+    }
+
+    /** @return 失败留痕里的位置后缀（无定位时为空串） */
+    private static String describeDetail(ResultDetail detail) {
+        return detail.getKind() == ResultDetail.Kind.POSITION
+            ? " at " + detail.getX() + ", " + detail.getY() + ", " + detail.getZ()
+            : "";
+    }
+
+    /**
      * 落盘一份投影，失败时如实记 ERROR。
      *
      * <p><b>返回值必须检查</b>：落盘失败意味着内存与磁盘分叉——内存里已经 COMPLETE/MARKED，
@@ -510,7 +529,11 @@ public final class ServerProjectionRegistry {
      * 不产生第二次建造。</p>
      */
     private void fill(EntityPlayerMP player, Projection projection, OperationRequest request, ReceiptSink sink) {
-        if (projection.getState() != ProjectionState.MARKED) {
+        // 可填充档位 = 待填充 + 已完成：后者是「补建」入口——流式契约下失败只保留现场，玩家靠再次
+        // 填充把没建成的部分补上（匹配的格由判定顺序跳过、不计费）。建造中 / 移除中 / 移动中仍然拒绝：
+        // 那三种状态的含义是「有执行器正在动它」，再填充会让两个执行器抢同一份投影。
+        ProjectionState state = projection.getState();
+        if (state != ProjectionState.MARKED && state != ProjectionState.COMPLETE) {
             receiptQuietly(sink, operationReceipt(Operation.FILL, Status.STATE_NOT_ALLOWED, projection.getId()));
             return;
         }
@@ -685,6 +708,14 @@ public final class ServerProjectionRegistry {
             receiptQuietly(sink, operationReceipt(Operation.REEDIT, Status.OWNER_ONLY, projection.getId()));
             return;
         }
+        // 参数冻结：已经开始过建造的投影不允许再编辑（用户 2026-09-20 裁定）。理由与判据见
+        // Status.ALREADY_BUILT；已建成的块留在世界里，追着它们改参数只会让定义与事实分叉。
+        if (hasBeenBuilt(projection)) {
+            QzArchitect.LOG.info("Rejected a projection re-edit for " + projection.getId()
+                + ": it has already been built");
+            receiptQuietly(sink, operationReceipt(Operation.REEDIT, Status.ALREADY_BUILT, projection.getId()));
+            return;
+        }
         abortInFlight(projection);
         if (projection.getState() != ProjectionState.MARKED) {
             projection.setState(ProjectionState.MARKED);
@@ -815,6 +846,14 @@ public final class ServerProjectionRegistry {
             QzArchitect.LOG.warn("Rejected a projection move for " + projection.getId() + " from "
                 + player.getCommandSenderName() + " (not the owner)");
             receiptQuietly(sink, operationReceipt(Operation.MOVE, Status.OWNER_ONLY, projection.getId()));
+            return;
+        }
+        // 参数冻结：已经开始过建造的投影不允许再移动（用户 2026-09-20 裁定）。移动会把锚点搬走、
+        // 而世界里已经写出去的那部分留在原地——单锚点表达不了这种分叉（见 MovingJob 的半搬禁令）。
+        if (hasBeenBuilt(projection)) {
+            QzArchitect.LOG.info("Rejected a projection move for " + projection.getId()
+                + ": it has already been built");
+            receiptQuietly(sink, operationReceipt(Operation.MOVE, Status.ALREADY_BUILT, projection.getId()));
             return;
         }
         if (player.worldObj == null
@@ -1081,11 +1120,11 @@ public final class ServerProjectionRegistry {
         if (projection == null || projection.getState() != ProjectionState.BUILDING) {
             return;
         }
-        if (status != Status.SUCCESS && detail.getKind() == ResultDetail.Kind.POSITION) {
-            // 失败位置只在这里留痕：回执已在受理点发出，投影状态只表达"退回待填充"，
-            // 没有第三个通道能告诉玩家"是哪一格出问题"——不记日志就等于这条信息彻底消失
+        if (status != Status.SUCCESS) {
+            // 失败终态必须留痕，不再要求「有位置」才打：终态码本身（含 ROLLBACK_FAILED）与首失败定位
+            // 都是「这次建造为什么结束」的凭据，二者缺一就会退化成 2026-09-20 那种「只看到回滚未完整」。
             QzArchitect.LOG.warn("Blueprint build for projection " + projectionId + " ended with " + status
-                + " at " + detail.getX() + "," + detail.getY() + "," + detail.getZ());
+                + describeDetail(detail));
         }
         projection.setState(status == Status.SUCCESS ? ProjectionState.COMPLETE : ProjectionState.MARKED);
         if (!persist(projection, "settling a build as " + status)) {
@@ -2108,22 +2147,24 @@ public final class ServerProjectionRegistry {
                     stalled = true;
                     return;
                 }
-                if (!projection.isForce() && !world.isAirBlock(x, y, z)) {
-                    failAt(Status.CONFLICT, null, x, y, z);
-                    return;
-                }
                 validateTileEntityData(slot);
-                if (projection.isForce() || !slot.getState().isEmpty()) {
-                    if (!modeAdapter.canEditAt(player, world, x, y, z)) {
-                        failAt(Status.ADVENTURE_DENIED, null, x, y, z);
+                // **先判「这一格是不是已经达成目标」，再谈冲突与计费**（用户 2026-09-20 裁定）：
+                // 旧顺序对所有 non-force 非空气先报 CONFLICT，于是「已经建好一部分」的投影再次填充时
+                // 会在第一个已建成的格上被自己的成果挡住——补建永远走不到。
+                // 达成目标的格零写、零费、也不查编辑权限（它不需要再动世界）。
+                if (!matchesDesired(slot, x, y, z, true)) {
+                    if (!projection.isForce() && !world.isAirBlock(x, y, z)) {
+                        failAt(Status.CONFLICT, null, x, y, z);
                         return;
                     }
-                    actionableSlots++;
-                    // **已经与蓝图一致的格子不计费**：蓝图 §1.2 把「填充建造」对已建造的块定义为
-                    // "按蓝图新增"，而不是"整份重建"。独立审查实测：建造成功 → 再编辑 → 再次填充，
-                    // 玩家会为同一份结构付两次材料，而世界里一个新方块都没多。判据与 snapshot() 统计
-                    // changedBlocks 用的那条一致（matchesDesired，精确比对 TE）。
-                    if (!matchesDesired(slot, x, y, z, true)) {
+                    if (projection.isForce() || !slot.getState().isEmpty()) {
+                        if (!modeAdapter.canEditAt(player, world, x, y, z)) {
+                            failAt(Status.ADVENTURE_DENIED, null, x, y, z);
+                            return;
+                        }
+                        // 只统计「真的需要写」的格：整份投影都已达成目标时它为 0 -> NOTHING_PLACEABLE，
+                        // 而不是把一份已经建好的投影再从头收一次材料。
+                        actionableSlots++;
                         try {
                             RequiredItemStack requiredItem =
                                 itemCostResolver.resolve(desired(slot), slot.getTileEntityData());
@@ -2199,6 +2240,11 @@ public final class ServerProjectionRegistry {
                     // 失败由 failureStatus() 在 step() 顶部收口——让出与失败是两件事
                     stalled = true;
                     return;
+                }
+                // 先判「是不是已经达成目标」：达成即零写跳过——这是补建的落点（预检与写入两处的判据同一份）。
+                if (matchesDesired(slot, x, y, z, true)) {
+                    positionIndex++;
+                    continue;
                 }
                 if (!projection.isForce() && !world.isAirBlock(x, y, z)) {
                     failAt(Status.CONFLICT, null, x, y, z);
@@ -2564,7 +2610,13 @@ public final class ServerProjectionRegistry {
             }
             if (failure != null) {
                 QzArchitect.LOG.error("Blueprint build job " + projection.getId() + " failed at phase "
-                    + (failureStage == null ? stage : failureStage), failure);
+                    + stage + " (" + status + ")" + describeDetail(detail), failure);
+            } else if (failureStage == null) {
+                // 业务失败（CONFLICT / PLACEMENT_FAILED …）传进来的异常是 null。旧口径只在异常非 null 时
+                // 打日志，于是「为什么失败」在服务端彻底无痕：2026-09-20 实机事故的日志里只有 5941 条
+                // 回滚复核失败，原始失败码与坐标全丢。首失败必须有可检索的记录，与异常无关。
+                QzArchitect.LOG.warn("Blueprint build job " + projection.getId() + " failed at phase "
+                    + stage + " (" + status + ")" + describeDetail(detail));
             }
             if (stage == Stage.ROLLBACK
                 || stage == Stage.ROLLBACK_FINALIZE
@@ -2687,12 +2739,9 @@ public final class ServerProjectionRegistry {
          * @return 定位载荷
          */
         private ResultDetail detailFor(Status status) {
-            if (status == Status.PLACEMENT_FAILED || status == Status.ROLLBACK_FAILED) {
-                // 终态级失败没有可指的位置，只能给"无定位"。
-                // （阶段码不再上线：投影状态与总格数已经表达"建到哪了"，多一个跨端阶段枚举
-                // 只会多一处需要同步的契约。）
-                return ResultDetail.none();
-            }
+            // 终态级失败（PLACEMENT_FAILED / ROLLBACK_FAILED）同样要把首失败定位带出去：旧口径在这里
+            // 强制返回 {@code none}，于是玩家只看到「放置失败 / 回滚未完整」，而「哪一格出的问题」
+            // 随首失败一起被丢掉（2026-09-20 实机事故的第二个信息缺口）。
             return failureDetail;
         }
 
@@ -2711,9 +2760,15 @@ public final class ServerProjectionRegistry {
             }
             TileEntityData data = slot.getTileEntityData();
             ResolvedState target = desired(slot);
+            // 精确比对必须先问「这个模式到底会不会把这份 TE 数据写进世界」：生存/冒险对容器类方块
+            // 刻意不恢复 NBT（见 PlacementModeAdapter#restoreTileEntityData），建成后是一个空容器。
+            // 若这里仍拿蓝图 NBT 去比，那些格子会永远被判成「没建成」，于是每次填充都重新收一次材料
+            // ——把「已经建好的箱子」当成欠建项，是比重复收费更糟的语义错误。
+            boolean exact = exactTileEntity
+                && modeAdapter.restoreTileEntityData(target.getBlock(), target.getMetadata(), data);
             return world.getBlock(x, y, z) == target.getBlock()
                 && world.getBlockMetadata(x, y, z) == target.getMetadata()
-                && (exactTileEntity
+                && (exact
                     ? matchesTileEntity(x, y, z, data)
                     : (world.getTileEntity(x, y, z) != null) == (data != null));
         }

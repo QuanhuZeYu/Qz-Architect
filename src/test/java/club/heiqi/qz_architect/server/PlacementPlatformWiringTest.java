@@ -697,13 +697,16 @@ public class PlacementPlatformWiringTest {
     }
 
     /**
-     * <b>再编辑：投影退回待填充，世界与材料都不动</b>（蓝图 §1.2）。
+     * <b>曾填充建造过的投影不能再编辑</b>（用户 2026-09-20 裁定）。
      *
-     * <p>它同时钉住"建造中要先停执行器"：只把状态改回待填充而不拔执行器，执行器会继续写世界，
-     * 而投影已经对外显示为"待填充"——状态与事实分叉。</p>
+     * <p>再编辑会把投影参数（锚点 / 姿态 / 层规格）搬到「已经写出去的块」旁边，世界里的已建部分与
+     * 新的定义对不上。收紧后这条路径整条不存在：要改位置与姿态只能重新投影。</p>
+     *
+     * <p>它同时钉住「建造中不再有『退回待填充』这个出口」：在途执行器不会因为再编辑被拔掉——
+     * 想停下正在跑的建造只能取消投影（P4：世界不动）后重新投影。</p>
      */
     @Test
-    public void reeditReturnsTheProjectionToMarkedAndStopsTheBuild() throws Exception {
+    public void reeditIsRejectedOnceTheProjectionHasBeenBuilt() throws Exception {
         File dir = temporaryDirectory();
         ShellWorld world = world(0, dir);
         ShellPlayer player = player(server("tester"), world, "tester", 0);
@@ -731,18 +734,76 @@ public class PlacementPlatformWiringTest {
         ReceiptRecorder reedit = new ReceiptRecorder();
         manager().operate(player, OperationRequest.of(id, Operation.REEDIT), reedit);
 
-        assertEquals(Status.SUCCESS, reedit.status());
-        assertTrue("再编辑是即时操作：它的答复就是终态帧", reedit.receipt.isSettled());
-        assertEquals("投影必须退回待填充", ProjectionState.MARKED,
+        assertEquals("已经开始过建造的投影不能再编辑", Status.ALREADY_BUILT, reedit.status());
+        assertTrue("拒绝同样是即时终态帧", reedit.receipt.isSettled());
+        assertEquals("投影状态必须原样留在建造中", ProjectionState.BUILDING,
             projectionsOf(manager()).get(Long.valueOf(id)).getState());
-        assertTrue("在途执行器必须被拔掉（否则它会继续写世界）", jobsOf(manager()).isEmpty());
+        assertFalse("被拒绝的再编辑不得拔掉在途执行器", jobsOf(manager()).isEmpty());
         assertEquals("世界必须零改动", blocksBefore, world.blocks.size());
         assertEquals("投影必须留在表里", 1, projectionsOf(manager()).size());
         assertTrue("存档文件必须还在", !ProjectionStore.loadAll(dir).isEmpty());
 
         ReceiptRecorder again = new ReceiptRecorder();
         manager().operate(player, OperationRequest.of(id, Operation.REEDIT), again);
-        assertEquals("已经待填充时再编辑是幂等成功", Status.SUCCESS, again.status());
+        assertEquals("重复请求仍是同一条拒绝", Status.ALREADY_BUILT, again.status());
+    }
+
+    /**
+     * <b>还没填充过的投影仍然可以再编辑</b>：参数冻结只针对「已经开始过建造」的那些。
+     *
+     * <p>判据是受理过的填充批次（不变量 P3 不追踪已放置块，服务端没有更细的事实），因此这里用一份
+     * 从未 fill 过的投影钉住「冻结没有误伤正常编辑」。</p>
+     */
+    @Test
+    public void reeditStillWorksBeforeAnyFill() throws Exception {
+        File dir = temporaryDirectory();
+        ShellWorld world = world(0, dir);
+        ShellPlayer player = player(server("tester"), world, "tester", 0);
+        ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
+        useWorldDirectory(dir);
+
+        ReceiptRecorder created = new ReceiptRecorder();
+        manager().create(player, createRequest(0, false), created);
+        long id = created.receipt.getProjectionId();
+
+        ReceiptRecorder reedit = new ReceiptRecorder();
+        manager().operate(player, OperationRequest.of(id, Operation.REEDIT), reedit);
+
+        assertEquals("从未填充过的投影可以再编辑", Status.SUCCESS, reedit.status());
+        assertEquals("再编辑后仍是待填充", ProjectionState.MARKED,
+            projectionsOf(manager()).get(Long.valueOf(id)).getState());
+    }
+
+    /**
+     * <b>曾填充建造过的投影不能再移动</b>（用户 2026-09-20 裁定）。
+     *
+     * <p>移动会把锚点搬到新位置，而世界里已经写出去的那部分留在原地——单锚点表达不了这种分叉
+     * （{@code MovingJob} 的禁半搬契约），所以参数一旦开始建造就冻结。</p>
+     */
+    @Test
+    public void moveIsRejectedOnceTheProjectionHasBeenBuilt() throws Exception {
+        File dir = temporaryDirectory();
+        ShellWorld world = world(0, dir);
+        ShellPlayer player = player(server("tester"), world, "tester", 0);
+        ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
+        useWorldDirectory(dir);
+
+        ReceiptRecorder created = new ReceiptRecorder();
+        manager().create(player, createRequest(0, false), created);
+        long id = created.receipt.getProjectionId();
+
+        ReceiptRecorder accepted = new ReceiptRecorder();
+        manager().operate(player, OperationRequest.fill(id, 3L), accepted);
+        assertEquals("前置：填充必须被受理", Status.SUCCESS, accepted.status());
+
+        ReceiptRecorder move = new ReceiptRecorder();
+        manager().operate(
+            player, OperationRequest.move(id, 64, 64, 64, OrthogonalTransform.identity(), null), move);
+
+        assertEquals("已经开始过建造的投影不能再移动", Status.ALREADY_BUILT, move.status());
+        assertEquals("投影状态必须原样留在建造中", ProjectionState.BUILDING,
+            projectionsOf(manager()).get(Long.valueOf(id)).getState());
+        assertFalse("被拒绝的移动不得拔掉在途执行器", jobsOf(manager()).isEmpty());
     }
 
     /**

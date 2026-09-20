@@ -270,6 +270,7 @@ qz_architect.placement.result.projection_not_found=That projection no longer exi
 qz_architect.placement.result.state_not_allowed=The current projection state does not allow that.
 qz_architect.placement.result.stale_batch=Duplicate fill request ignored.
 qz_architect.placement.result.move_overlap=The move target overlaps the projection's current region; with an overlap the result depends on which block moves first, so move in steps to a non-overlapping position.
+qz_architect.placement.result.already_built=This projection has already been built: its position and orientation can no longer be edited, and it cannot be moved. Create a new projection instead (the same placement can be reused).
 qz_architect.placement.result.fill_done=This fill has been built.
 qz_architect.placement.detail.authority=Server-authoritative readouts: the projection is the single source of truth.
 qz_architect.placement.projection.move_button=Move
