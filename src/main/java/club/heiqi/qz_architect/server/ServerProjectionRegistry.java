@@ -611,7 +611,7 @@ public final class ServerProjectionRegistry {
 
                     @Override
                     public void settled(Status status, long changedBlocks, ResultDetail detail) {
-                        onBuildSettled(player, projectionId, status, changedBlocks, detail);
+                        onBuildSettled(player, projectionId, status, changedBlocks, detail, state);
                     }
                 });
             // 回滚依据（溢出账本）建不出来 = 这次建造没有安全网，**必须拒绝**。
@@ -1112,9 +1112,18 @@ public final class ServerProjectionRegistry {
      *
      * <p>失败与中止都把状态退回 {@link ProjectionState#MARKED}——投影本身没被销毁（不变量 P1），
      * 玩家可以再填充一次重试，而不是被迫重新标记。</p>
+     *
+     * <p><b>例外：{@code NOTHING_PLACEABLE}</b>——它表示「这一轮没有任何要放的东西」（零变更），
+     * 不是失败。此时必须保持进入前的档位：一份已经建成的投影再次填充本来就会走到这里，
+     * 若照旧退回 {@code MARKED}，就等于因为「无事可做」把 {@code COMPLETE} 降了级。</p>
      */
     private void onBuildSettled(
-        EntityPlayerMP player, long projectionId, Status status, long changedBlocks, ResultDetail detail) {
+        EntityPlayerMP player,
+        long projectionId,
+        Status status,
+        long changedBlocks,
+        ResultDetail detail,
+        ProjectionState previousState) {
         ProjectionJob job = jobs.remove(Long.valueOf(projectionId));
         if (job != null) {
             job.closeLedger();
@@ -1129,7 +1138,10 @@ public final class ServerProjectionRegistry {
             QzArchitect.LOG.warn("Blueprint build for projection " + projectionId + " ended with " + status
                 + describeDetail(detail));
         }
-        projection.setState(status == Status.SUCCESS ? ProjectionState.COMPLETE : ProjectionState.MARKED);
+        ProjectionState next = status == Status.SUCCESS
+            ? ProjectionState.COMPLETE
+            : status == Status.NOTHING_PLACEABLE ? previousState : ProjectionState.MARKED;
+        projection.setState(next);
         if (!persist(projection, "settling a build as " + status)) {
             // 这一步没有可用补偿：世界已经写完、材料已经按收口扣完，回滚链也不能用
             //（它会把建好的部分还原，而这次建造本身已经有结论）。磁盘上因此仍是 BUILDING 与
@@ -1789,6 +1801,14 @@ public final class ServerProjectionRegistry {
          * 本来就只用聚合结果，因此没有理由先攒逐格对象。</p>
          */
         private final MaterialRequirements requiredItems = new MaterialRequirements();
+        /**
+         * <b>实际消费</b>：APPLY 真正动手的格才往里累加（开工即消耗），收口扣减用它而不是预检需求。
+         *
+         * <p>预检需求（{@code requiredItems}）只决定「要托管多少差额」；把它同时当扣减依据会制造两个窗口：
+         * 预检时欠建、动手前被别人建好的格会被跳过却照样扣费；预检时已匹配、动手前被拆掉的格会补写却欠费。
+         * 两者都来自「决策时点」与「结算时点」用了不同的判据。</p>
+         */
+        private final MaterialRequirements consumedItems = new MaterialRequirements();
 
         private Stage stage = Stage.PREFLIGHT;
         /** 迁移的唯一控制面：相位是给客户端看的细粒度读数，见 {@link Stage#unifiedProgress()}。 */
@@ -2272,6 +2292,18 @@ public final class ServerProjectionRegistry {
                 if (currentBlock != desired.getBlock()
                     || currentMetadata != desired.getMetadata()
                     || !matchesTileEntity(x, y, z, desiredTileEntity)) {
+                    // **材料按「这一格真的动手」结算**：开工即消耗，且必须在 setBlock 之前记——
+                    // 写入本身可能先改世界或产出掉落再失败，把材料记在写入之后会让那半次动作白拿。
+                    // 预检需求只用于托管差额，扣减一律以这里累加的实际消费为准。
+                    try {
+                        RequiredItemStack charged =
+                            itemCostResolver.resolve(desired, slot.getTileEntityData());
+                        if (charged != null) {
+                            consumedItems.add(charged);
+                        }
+                    } catch (IOException failure) {
+                        throw new IllegalStateException("Could not resolve placement item cost", failure);
+                    }
                     if (currentBlock != desired.getBlock() || currentMetadata != desired.getMetadata()) {
                         world.setBlock(x, y, z, desired.getBlock(), desired.getMetadata(), 0);
                     }
@@ -2596,14 +2628,18 @@ public final class ServerProjectionRegistry {
             // **先全量预检、再扣减**：逐条扣减时中途失败会留下"已扣一部分"的账，而失败路径
             // （回滚、退回待填充）的语义是"材料留在容器里"——半扣的账既对不上整份需求，
             // 也说不清玩家还剩多少。预检把扣减变成不会中途失败的临界区（同一线程、单次收口调用）。
-            for (MaterialRequirements.Entry entry : requiredItems.entries()) {
+            //
+            // 依据是 {@code consumedItems}（APPLY 真正动过手的格）而不是预检需求：两者在跨 tick 竞态下
+            // 会分叉——预检欠建、动手前被别人建好的格会被跳过，不能再为它扣费；托管多出来的差额
+            // 留在容器里，正是"未消费余额"的天然形态（下次填充按差额补，不会重复搬运）。
+            for (MaterialRequirements.Entry entry : consumedItems.entries()) {
                 MaterialKey key = MaterialIdentities.keyOf(entry.getRequirement());
                 if (!buffer.covers(key, entry.getCount())) {
                     throw new IllegalStateException("Projection material buffer does not cover "
                         + entry.getCount() + "x " + key + " at the commit point");
                 }
             }
-            for (MaterialRequirements.Entry entry : requiredItems.entries()) {
+            for (MaterialRequirements.Entry entry : consumedItems.entries()) {
                 MaterialKey key = MaterialIdentities.keyOf(entry.getRequirement());
                 if (!buffer.withdraw(key, entry.getCount())) {
                     throw new IllegalStateException("Projection material withdrawal failed after a"

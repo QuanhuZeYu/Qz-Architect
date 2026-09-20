@@ -220,24 +220,26 @@ public class PlacementJobTest {
         ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
         RecordingModeAdapter adapter = new RecordingModeAdapter();
         Projection projection = forcedProjection();
-        RequiredItemStack escrowed = RequiredItemStack.of(
-            new Item().setUnlocalizedName("test:escrow"), 0, null);
+        Item item = new Item().setUnlocalizedName("test:escrow");
+        RequiredItemStack escrowed = RequiredItemStack.of(item, 0, null);
+        // 需求必须由真实聚合产生（八格各一份）：扣减现在按「APPLY 实际动手的格」结算，
+        // 手动塞进 requiredItems 的假需求不会再被扣——测试必须走真实链路才说明问题。
+        jobCostResolver = CostSeamTestBridge.resolverWithItem(item);
 
         BuildJob job = job(player, world, projection, new FakeCursor(2, 2, 2),
             state -> new ResolvedState(SHELL_BLOCK, 0), adapter);
-        MaterialRequirements required = (MaterialRequirements) readField(job, "requiredItems");
-        required.add(escrowed);
         drive(job, 64);
 
         assertEquals("必须成功收口", Status.SUCCESS, recorder.status);
         assertEquals("填充只托管一次材料", 1, adapter.escrowCalls);
-        assertSame("托管必须带上作业自己聚合出的需求清单（不是另造一份空清单）",
-            required, adapter.escrowed);
+        assertEquals("托管必须带上作业自己聚合出的需求清单（八格各一份）",
+            8L, adapter.escrowed.getTotalCount());
         assertTrue("收口必须把容器扣光", projection.getBuffer().isEmpty());
         assertEquals("材料清单必须留下来（玩家重登后要看需要什么）",
             1, projection.getManifest().size());
         assertEquals("清单里的需求量必须与需求一致",
-            1L, projection.getManifest().needOf(MaterialIdentities.keyOf(escrowed)));
+            8L, projection.getManifest().needOf(MaterialIdentities.keyOf(escrowed)));
+        jobCostResolver = new PlacementItemCostResolver();
         job.closeLedger();
     }
 
@@ -321,25 +323,22 @@ public class PlacementJobTest {
         ShellPlayer player = player(server, world, "tester", 0);
         ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
         RecordingModeAdapter adapter = new RecordingModeAdapter();
-        RequiredItemStack held = RequiredItemStack.of(
-            new Item().setUnlocalizedName("test:escrow"), 0, null);
-        RequiredItemStack missing = RequiredItemStack.of(
-            new Item().setUnlocalizedName("test:second-material"), 0, null);
+        Item item = new Item().setUnlocalizedName("test:escrow");
+        RequiredItemStack held = RequiredItemStack.of(item, 0, null);
         MaterialKey heldKey = MaterialIdentities.keyOf(held);
-        // 容器里只备齐了第一条需求，第二条故意缺货
-        adapter.skippedKey = MaterialIdentities.keyOf(missing);
+        // 真实聚合出八份同身份需求，而替身每身份最多只记 3 份进容器 —— 收口预检必然失败
+        jobCostResolver = CostSeamTestBridge.resolverWithItem(item);
+        adapter.bufferCap = 3L;
         Projection projection = forcedProjection();
 
         BuildJob job = job(player, world, projection, new FakeCursor(2, 2, 2),
             state -> new ResolvedState(SHELL_BLOCK, 0), adapter);
-        MaterialRequirements required = (MaterialRequirements) readField(job, "requiredItems");
-        required.add(held);
-        required.add(missing);
         drive(job, 64);
 
         assertEquals("容器不足必须以失败收口", Status.PLACEMENT_FAILED, recorder.status);
-        assertEquals("预检失败时连已经备齐的那条也不能被扣（半扣的账对不上任何东西）",
-            1L, projection.getBuffer().amountOf(heldKey));
+        assertEquals("预检失败时连已经备齐的也不能被扣（半扣的账对不上任何东西）",
+            3L, projection.getBuffer().amountOf(heldKey));
+        jobCostResolver = new PlacementItemCostResolver();
         job.closeLedger();
     }
 
