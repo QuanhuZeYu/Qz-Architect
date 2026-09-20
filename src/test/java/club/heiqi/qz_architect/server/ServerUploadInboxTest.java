@@ -184,6 +184,63 @@ public class ServerUploadInboxTest {
         assertEquals(0, recorder.rejections.size());
     }
 
+    /** 声明超过业务限额当场拒绝：不能等客户端把整份传完、再由创建路径把它拒掉。 */
+    @Test
+    public void declaredBytesBeyondTheEffectiveLimitAreRejected() {
+        recorder.limit = QZBP.length - 1;
+
+        inbox.begin(PLAYER, intent(QZBP, 1L));
+
+        assertEquals(1, recorder.rejections.size());
+        assertEquals(Status.BLUEPRINT_TOO_LARGE, recorder.rejections.get(0));
+        assertEquals(0, recorder.statuses.size());
+    }
+
+    /**
+     * 缓存内容与摘要对不上时按未命中处理。
+     *
+     * <p>「缓存永远不是正确性依赖」这句话只有在**读出口也校验一次**时才成立：否则一份被外部改过的
+     * 缓存文件会被当成蓝图原样交付，而上传路径明明是复算摘要的。</p>
+     */
+    @Test
+    public void aCorruptedCacheEntryIsIgnored() throws IOException {
+        inbox.begin(PLAYER, intent(QZBP, 1L));
+        sendShard(0);
+        sendShard(1);
+        sendShard(2);
+        assertEquals(1, recorder.delivered.size());
+
+        // 直接改那份缓存文件：字节变了，摘要还是原来那个
+        byte[] corrupted = QZBP.clone();
+        corrupted[10] ^= 0x5A;
+        Files.write(
+            cacheRoot.resolve(BlueprintDigest.hex(BlueprintDigest.sha256(QZBP)) + ".qzbp"), corrupted);
+
+        Recorder second = new Recorder();
+        ServerUploadInbox<String> reopened = ServerUploadInbox.open(cacheRoot, second);
+        reopened.begin(PLAYER, intent(QZBP, 2L));
+
+        assertEquals("坏缓存必须被当成未命中，而不是当内容交付", 1, second.statuses.size());
+        assertEquals(UploadStatus.STATE_NEED_SHARDS, second.statuses.get(0).getState());
+        assertEquals(0, second.delivered.size());
+    }
+
+    /** 同一个摘要声明了两种长度：两者不可能都对，拒绝而不是静默沿用旧规划。 */
+    @Test
+    public void aResumedUploadWithADifferentDeclaredLengthIsRejected() {
+        inbox.begin(PLAYER, intent(QZBP, 1L));
+        sendShard(0);
+
+        inbox.begin(
+            PLAYER,
+            new CreateIntent(
+                2L, 0, 0, 0, 0, false, PlacementMode.STRICT, OrthogonalTransform.quarterTurnY(), null,
+                BlueprintDigest.sha256(QZBP), UploadPlan.SHARD_BYTES));
+
+        assertEquals(1, recorder.rejections.size());
+        assertEquals(Status.MALFORMED_BLUEPRINT, recorder.rejections.get(0));
+    }
+
     /** 请求超过 int 的字节数当场拒绝，而不是等客户端白传完之后才在分配缓冲时炸。 */
     @Test
     public void declaredBytesBeyondOneBufferAreRejected() {
@@ -248,9 +305,16 @@ public class ServerUploadInboxTest {
         private final List<CreateRequest> delivered = new ArrayList<CreateRequest>();
         private final List<Status> rejections = new ArrayList<Status>();
 
+        private int limit = Integer.MAX_VALUE;
+
         @Override
         public String ownerOf(String player) {
             return player;
+        }
+
+        @Override
+        public int effectiveLimitBytes(String player) {
+            return limit;
         }
 
         @Override

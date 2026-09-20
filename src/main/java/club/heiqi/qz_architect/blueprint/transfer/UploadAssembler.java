@@ -8,9 +8,14 @@ import java.util.BitSet;
  * <p><b>为什么是「按片号落位」而不是「按到达顺序追加」</b>：UILib 的通道允许乱序与重复，而断点续传要求
  * 客户端只补发缺片——两者都要求接收侧能按片号定位。抵达顺序追加会让一片重复就整体错位。</p>
  *
- * <p><b>为什么缓冲延迟到第一片才分配</b>：begin 帧声明的字节数是对端说的，还没被任何一个字节证实。
- * 声明即分配等于让"发一个 begin 帧"就能让服务端占住任意大的内存——而收齐后才需要这份连续内存，
- * 那时它的大小已经由真实数据确定。声明值仍会先与业务限额比一次，但比较不该付出分配。</p>
+ * <p><b>为什么按片分配、收齐才拼，而不是声明即分配整块</b>：begin 帧声明的字节数是对端说的，还没被任何
+ * 一个字节证实。声明即分配等于「发一个 begin 帧加一个合法片」就能让服务端占住 2 GiB——放大四千倍，
+ * 而且分配失败是 {@code OutOfMemoryError}，它既不是 {@code RuntimeException} 也不是
+ * {@code IOException}，会直接穿过网络层的兜底把服务端主循环带走。按片分配之后，占多少内存严格等于
+ * 「对端真的送来了多少字节」，声明值不再换取任何分配。</p>
+ *
+ * <p>代价是收齐时多一次拼接的瞬时双份内存。这是刻意的：本仓的取舍顺序是
+ * 「框架正确 &gt; 动态化 &gt; 运行效率 &gt; 内存占用」，用一个可预期的瞬时峰值换掉一个不可预期的分配攻击面。</p>
  *
  * <p>重复片不报错但被忽略（重试会重发）；<b>长度不符或片号越界一律 fail-fast</b>——那是协议错，不是
  * 网络抖动，静默接受只会让错误数据混进蓝图。</p>
@@ -19,13 +24,15 @@ public final class UploadAssembler {
 
     private final UploadPlan plan;
     private final BitSet received;
-    private byte[] buffer;
+    /** 片号 → 片字节。未到的槽位是 null，因此占用与真实收到的字节严格成正比。 */
+    private final byte[][] shards;
     private int receivedCount;
     private boolean assembled;
 
     private UploadAssembler(UploadPlan plan) {
         this.plan = plan;
         this.received = new BitSet(plan.shardCount());
+        this.shards = new byte[plan.shardCount()][];
     }
 
     /**
@@ -36,7 +43,8 @@ public final class UploadAssembler {
         if (plan == null) {
             throw new IllegalArgumentException("Upload plan must not be null");
         }
-        // 连续缓冲只能寻址到 int：这里 fail-fast，不让超出的声明值在上面的 (int) 转换里静默截断成负数
+        // 拼接结果只能是单块连续内存，只能寻址到 int：这里 fail-fast，
+        // 不让超出的声明值在拼接时的 (int) 转换里静默截断成负数
         if (plan.totalBytes() > Integer.MAX_VALUE) {
             throw new IllegalArgumentException(
                 "Upload is too large to reassemble in one buffer: " + plan.totalBytes());
@@ -59,10 +67,7 @@ public final class UploadAssembler {
         if (received.get(shardIndex)) {
             return;
         }
-        if (buffer == null) {
-            buffer = new byte[(int) plan.totalBytes()];
-        }
-        System.arraycopy(payload, 0, buffer, plan.offsetOf(shardIndex), expected);
+        shards[shardIndex] = payload.clone();
         received.set(shardIndex);
         receivedCount++;
     }
@@ -90,24 +95,33 @@ public final class UploadAssembler {
     }
 
     /**
-     * 把缓冲<b>交出去</b>：返回的就是内部那块连续内存，本实例此后不再持有它。
+     * 拼出完整字节；本实例此后只能读计数，不能再拼第二次。
      *
-     * <p>收齐之后调用方要的正是这一整份字节，多拷贝一次只是让峰值内存凭空翻倍。代价是本方法只能成功
-     * 调用一次——想再要一份就去用返回值自己复制。</p>
+     * <p>只允许拼一次是刻意的：调用方要的就是这一整份字节，拼完就交给它，多留一份引用只会让峰值内存
+     * 白翻一倍。</p>
      *
      * @return 拼好的完整字节
-     * @throws IllegalStateException 未收齐，或缓冲已经交出去过
+     * @throws IllegalStateException 未收齐，或已经拼过一次
      */
     public byte[] assemble() {
         if (!isComplete()) {
             throw new IllegalStateException("Upload incomplete: " + receivedCount + "/" + plan.shardCount());
         }
-        if (assembled || buffer == null) {
+        if (assembled) {
             throw new IllegalStateException("Upload buffer was already handed out");
         }
         assembled = true;
-        byte[] result = buffer;
-        buffer = null;
-        return result;
+        // 单片上传没有可拼的：直接把那片交出去，省掉一整份复制
+        if (shards.length == 1) {
+            byte[] only = shards[0];
+            shards[0] = null;
+            return only;
+        }
+        byte[] buffer = new byte[(int) plan.totalBytes()];
+        for (int index = 0; index < shards.length; index++) {
+            System.arraycopy(shards[index], 0, buffer, plan.offsetOf(index), shards[index].length);
+            shards[index] = null;
+        }
+        return buffer;
     }
 }

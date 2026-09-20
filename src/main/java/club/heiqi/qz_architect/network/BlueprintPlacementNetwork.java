@@ -45,6 +45,7 @@ public final class BlueprintPlacementNetwork {
 
     private static NetChannel channel;
     private static volatile ServerUploadInbox<EntityPlayerMP> uploadInbox;
+    private static volatile Path uploadRoot;
 
     /** 收件箱的回发端口：把"回状态 / 交付 / 拒绝"接到本类的通道与业务注册表上。 */
     private static final ServerUploadInbox.Uplink<EntityPlayerMP> UPLINK =
@@ -52,7 +53,15 @@ public final class BlueprintPlacementNetwork {
 
         @Override
         public String ownerOf(EntityPlayerMP player) {
-            return player.getCommandSenderName();
+            // 用 UUID 而不是显示名：改名会让同一个人变成两个身份键，而仓内投影归属与限额注册表
+            // 一律以 getUniqueID() 为键（对齐既有约定）。
+            return player.getUniqueID().toString();
+        }
+
+        @Override
+        public int effectiveLimitBytes(EntityPlayerMP player) {
+            // 与创建受理同一条判据，只提前到收字节之前——否则客户端会白传完整份字节才被服务端拒
+            return ServerBlueprintLimitRegistry.getInstance().effectiveLimitFor(player);
         }
 
         @Override
@@ -106,8 +115,12 @@ public final class BlueprintPlacementNetwork {
     /**
      * 客户端提交创建<b>意图</b>（C2S）：只有放置参数与内容标识，没有蓝图字节。
      *
-     * <p>字节走 {@link #sendShard}。2026-09-20 实机暴露：整包发送 27,047,028 字节撞上 UILib 普通逻辑
-     * 消息的 16 MiB 上限，异常从渲染路径逃出去。这条路径因此不再有"帧有多大"这个概念——它恒为百字节量级。</p>
+     * <p>字节走 {@link #sendShard}。2026-09-20 实机日志实证：整包发送 27,047,028 字节撞上 UILib 普通逻辑
+     * 消息的 16 MiB 上限，{@code requireLogicalMessageSize} 抛
+     * {@code IllegalArgumentException}，提交当场失败（日志里是
+     * {@code [ERROR] Could not send the projection create request} 加那条异常——它被
+     * {@code submitPlacement} 的 catch 接住了，<b>没有</b>崩客户端）。这条路径因此不再有"帧有多大"
+     * 这个概念——它恒为百字节量级。</p>
      *
      * @param intent 创建意图
      */
@@ -460,18 +473,22 @@ public final class BlueprintPlacementNetwork {
      *
      * @return 收件箱；世界目录不可用时返回 null（调用方按"服务端侧不可用"处理）
      */
-    private static ServerUploadInbox<EntityPlayerMP> uploadInbox() {
-        ServerUploadInbox<EntityPlayerMP> inbox = uploadInbox;
-        if (inbox != null) {
-            return inbox;
-        }
+    private static synchronized ServerUploadInbox<EntityPlayerMP> uploadInbox() {
         Path worldDirectory = worldDirectory();
         if (worldDirectory == null) {
             return null;
         }
-        inbox = ServerUploadInbox.open(
-            worldDirectory.resolve(QzArchitect.MODID).resolve("upload-cache"), UPLINK);
+        Path root = worldDirectory.resolve(QzArchitect.MODID).resolve("upload-cache");
+        // 根目录要比较而不是"建一次就永久记住"：单机换存档后世界目录会变，继续用旧收件箱
+        // 会在旧世界的目录里重新 createDirectories，缓存与在途会话都落在已经不该写的位置。
+        // 对齐 ServerBlueprintLibrary「root 变了就重建」的既有约定。
+        ServerUploadInbox<EntityPlayerMP> inbox = uploadInbox;
+        if (inbox != null && root.equals(uploadRoot)) {
+            return inbox;
+        }
+        inbox = ServerUploadInbox.open(root, UPLINK);
         uploadInbox = inbox;
+        uploadRoot = root;
         return inbox;
     }
 

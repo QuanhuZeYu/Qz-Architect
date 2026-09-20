@@ -81,9 +81,14 @@ public final class BlueprintPlacementScreen extends McScreenBridge {
      * 分发一条界面动作。
      *
      * <p><b>为什么异常在这里止步</b>：本方法由 {@code drawScreen} 调用，一条没接住的运行时异常会直接从
-     * 渲染路径冒出去，客户端当场崩掉。2026-09-20 实机正是这样——一次超出 UILib 逻辑上限的整包发送把
-     * {@code IllegalArgumentException} 从「提交」这条动作抛了出来，玩家看到的是「点了提交，游戏没了」。
-     * 提交失败必须表现为界面上一句失败文案。</p>
+     * 渲染路径冒出去。这是一道<b>预防性</b>边界，不是某次实机故障的修复——2026-09-20 那次提交失败
+     * （UILib 的 16 MiB 逻辑上限）其实被 {@code submitPlacement} 自己的 {@code catch (RuntimeException)}
+     * 接住了，实机日志里是 {@code [ERROR] Could not send the projection create request} 加异常堆栈，
+     * 客户端没有崩；堆栈里出现 {@code drawScreen} 只是因为异常在 {@code submitPlacement} 里抛出时，
+     * 调用它的 {@code drawScreen} 还在栈上。</p>
+     *
+     * <p>派单方曾把"堆栈里有 {@code drawScreen}"读成"异常从渲染路径逃出去"并写进提交信息，那是错的。
+     * 这条注释按实机日志订正。</p>
      *
      * <p>{@code AssertionError} 与 {@code LinkageError} 有意不接：前者是「这个动作码不该存在」，
      * 后者是「依赖版本对不上」，都属于代码错，应该吵出来而不是被渲染循环悄悄吞掉。</p>

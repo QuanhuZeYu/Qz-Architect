@@ -7,9 +7,10 @@ package club.heiqi.qz_architect.blueprint.transfer;
  * 服务端存库」——那条路上两侧都理解 qzbp 结构；本类按 <b>字节</b> 切，服务的是「放置提交上传」，传输层
  * 不需要理解 qzbp，格式换版本也不用动它。</p>
  *
- * <p><b>为什么必须有它</b>：2026-09-20 实机暴露——放置上传走的是普通逻辑消息整包发送，
- * 27,047,028 字节撞上 UILib 的 16 MiB 逻辑上限，异常从 {@code drawScreen} 逃出去。分片此前只实现了
- * <b>下发方向</b>，上传方向从来没切过。片大小取 {@value #SHARD_BYTES} 字节，天然远在 16 MiB 之内。</p>
+ * <p><b>为什么必须有它</b>：2026-09-20 实机日志实证——放置上传走的是普通逻辑消息整包发送，
+ * 27,047,028 字节撞上 UILib 的 16 MiB 逻辑上限，{@code requireLogicalMessageSize} 抛
+ * {@code IllegalArgumentException}，提交当场失败。分片此前只实现了<b>下发方向</b>，上传方向从来没切过。
+ * 片大小取 {@value #SHARD_BYTES} 字节，天然远在 16 MiB 之内。</p>
  */
 public final class UploadPlan {
 

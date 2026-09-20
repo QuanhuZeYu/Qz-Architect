@@ -91,8 +91,8 @@ public class BlueprintPlacementProtocolTest {
     /**
      * <b>创建帧的大小与蓝图大小无关</b>。
      *
-     * <p>这是 2026-09-20 实机崩溃的防线：整包发送 27,047,028 字节撞上 UILib 普通逻辑消息的 16 MiB 上限，
-     * 异常从 {@code drawScreen} 逃出去。只要创建帧还想装下字节，这个断言立刻就会失败。</p>
+     * <p>这是 2026-09-20 那次实机失败的防线：整包发送 27,047,028 字节撞上 UILib 普通逻辑消息的
+     * 16 MiB 上限，提交当场失败。只要创建帧还想装下字节，这个断言立刻就会失败。</p>
      */
     @Test
     public void createFrameNeverCarriesTheBlueprint() throws Exception {
@@ -150,13 +150,18 @@ public class BlueprintPlacementProtocolTest {
         assertTrue(!decoded.has(4));
     }
 
-    /** 位图里有超出声明片数的位必须拒绝：两个字段说两种话时，接收侧只信片数。 */
+    /**
+     * 位图里有超出声明片数的位必须拒绝：两个字段说两种话时，接收侧只信片数。
+     *
+     * <p>片数与位号必须挨着取（9 片 / 第 9 位）：位图长度是 {@code (片数+7)/8} 字节，位号离片数太远时
+     * 会先被长度校验拒绝，那样红的就不是这条分支——用例会变成一条测别处的假防线。</p>
+     */
     @Test
     public void uploadStatusRejectsBitsBeyondItsShardCount() throws Exception {
         java.util.BitSet received = new java.util.BitSet();
-        received.set(200);
+        received.set(9);
         byte[] frame = BlueprintPlacementProtocol.encodeUploadStatus(
-            new UploadStatus(42L, UploadStatus.STATE_NEED_SHARDS, 8, received));
+            new UploadStatus(42L, UploadStatus.STATE_NEED_SHARDS, 9, received));
         assertThrows(IOException.class, () -> BlueprintPlacementProtocol.decodeUploadStatus(frame));
     }
 

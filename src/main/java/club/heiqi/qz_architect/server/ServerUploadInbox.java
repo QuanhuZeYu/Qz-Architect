@@ -34,12 +34,12 @@ import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.UploadStatus;
  * 摘要不符 ⇒ 回一条创建失败回执（{@code MALFORMED_BLUEPRINT}），客户端据此结束本次提交。上传<b>不</b>
  * 自造失败码——同一件事在玩家那里只该有一种说法。</p>
  *
- * <p><b>本类不碰网络</b>：回发与交付都经 {@link Uplink}，仓内用例可以用假实现直接压
- * "乱序 / 缺片 / 摘要不符 / 命中复用 / 重发 begin 不重复创建"，不必起服务端。</p>
+ * <p><b>声明值不换取分配</b>：begin 声明的字节数只用于两处——与业务限额比一次、与已收片数核对；
+ * 真正的内存占用严格等于对端送来的字节（见 {@link UploadAssembler}）。一个 begin 帧加一个合法片
+ * 撬不动任何大分配。</p>
  *
- * <p><b>玩家是类型参数而不是 {@code EntityPlayerMP}</b>：收件箱真正需要的只是"一个稳定的身份键
- * + 一个能收答复的句柄"，而 {@code EntityPlayerMP} 要在服务端跑起来之后才构造得出来。把它写成类型参数，
- * 这套传输规则就成了纯 JVM 可压的逻辑。</p>
+ * <p><b>本类不碰网络</b>：回发、交付与限额查询都经 {@link Uplink}，仓内用例可以用假实现直接压
+ * "乱序 / 缺片 / 摘要不符 / 命中复用 / 重发 begin 不重复创建"，不必起服务端。</p>
  */
 public final class ServerUploadInbox<P> {
 
@@ -60,13 +60,19 @@ public final class ServerUploadInbox<P> {
          */
         String ownerOf(P player);
 
+        /**
+         * @param player 提交者
+         * @return 该玩家当前生效的蓝图字节上限，与创建受理用的是同一条判据
+         */
+        int effectiveLimitBytes(P player);
+
         /** 传输控制：还缺哪些片，或者别再发了。 */
         void status(P player, UploadStatus status);
 
         /** 字节齐了：交给业务层，回执由实现自己送。 */
         void deliver(P player, CreateRequest request);
 
-        /** 上传本身就没成（摘要不符 / 大到装不下）：回一条创建失败回执，客户端据此结束提交。 */
+        /** 上传本身就没成（摘要不符 / 超大 / 与在途会话对不上）：回一条创建失败回执，客户端据此结束提交。 */
         void reject(P player, long requestId, Status status);
     }
 
@@ -102,9 +108,10 @@ public final class ServerUploadInbox<P> {
         long now = System.currentTimeMillis();
         expireIdleSessions(now);
         String owner = uplink.ownerOf(player);
+        UploadPlan plan = intent.plan();
 
-        // 连续缓冲只能寻址到 int。按业务结论当场拒绝，而不是等 assemble 时才炸——
-        // 那时客户端已经白传了整份字节。
+        // 拼接结果只能是单块连续内存，只能寻址到 int：按业务结论当场拒绝，
+        // 而不是等收齐拼接时才炸——那时客户端已经白传了整份字节。
         if (intent.getTotalBytes() > Integer.MAX_VALUE) {
             QzArchitect.LOG.warn(
                 "Rejected blueprint upload from {}: declared {} bytes, above what one buffer can hold",
@@ -115,10 +122,25 @@ public final class ServerUploadInbox<P> {
             return;
         }
 
-        UploadPlan plan = intent.plan();
+        // 与创建受理同一条判据（服务端生效上限）。放在收字节之前，否则客户端会把整份传完才被拒。
+        int effectiveLimit = uplink.effectiveLimitBytes(player);
+        if (effectiveLimit <= 0 || intent.getTotalBytes() > effectiveLimit) {
+            QzArchitect.LOG.warn(
+                "Rejected blueprint upload from {}: declared {} bytes, above the effective limit {}"
+                    + " (client preference clamped by the server maxQzbpBytes limit)",
+                owner,
+                Long.valueOf(intent.getTotalBytes()),
+                Integer.valueOf(effectiveLimit));
+            dropSession(owner);
+            uplink.reject(player, intent.getRequestId(), Status.BLUEPRINT_TOO_LARGE);
+            return;
+        }
+
         Delivered previous = delivered.get(owner);
-        if (previous != null && previous.requestId == intent.getRequestId()) {
+        if (previous != null && previous.requestId == intent.getRequestId()
+            && Arrays.equals(previous.digest, intent.getDigest())) {
             // 同一次提交的重发：它已经被交付过了。再交付一次就是"玩家点一下、世界里多出两个投影"。
+            // 摘要也要一并相同——客户端重启后请求 id 会从头数，只比 id 会把一次新的提交误判成重发。
             uplink.status(
                 player,
                 new UploadStatus(
@@ -128,18 +150,39 @@ public final class ServerUploadInbox<P> {
 
         byte[] cached = cache.find(intent.getDigest());
         if (cached != null && cached.length == intent.getTotalBytes()) {
-            dropSession(owner);
-            QzArchitect.LOG.info(
-                "Blueprint upload from {} reuses cached content ({} bytes, digest {}): nothing to transfer",
-                owner,
-                Long.valueOf(intent.getTotalBytes()),
+            if (MessageDigest.isEqual(BlueprintDigest.sha256(cached), intent.getDigest())) {
+                dropSession(owner);
+                QzArchitect.LOG.info(
+                    "Blueprint upload from {} reuses cached content ({} bytes, digest {}): nothing to transfer",
+                    owner,
+                    Long.valueOf(intent.getTotalBytes()),
+                    BlueprintDigest.hex(intent.getDigest()));
+                deliver(player, owner, intent, cached);
+                return;
+            }
+            // 内容与摘要对不上：这份缓存已经不是我们写进去的东西了。当未命中处理并丢掉它——
+            // "缓存永远不是正确性依赖"这句话只有在读出口也校验一次时才成立。
+            QzArchitect.LOG.warn(
+                "Discarding a corrupt upload cache entry for digest {}: its content does not match",
                 BlueprintDigest.hex(intent.getDigest()));
-            deliver(player, owner, intent, cached);
-            return;
+            cache.discard(intent.getDigest());
         }
 
         Session existing = sessions.get(owner);
         if (existing != null && Arrays.equals(existing.digest, intent.getDigest())) {
+            if (existing.plan.totalBytes() != intent.getTotalBytes()) {
+                // 同一个摘要声明了两种长度：两者不可能都对。不能静默沿用旧规划——
+                // 沿用会让收齐后的 toCreateRequest 抛 IAE，客户端只等到一句超时。
+                QzArchitect.LOG.warn(
+                    "Rejected blueprint upload from {}: digest {} was already in flight for {} bytes but now declares {}",
+                    owner,
+                    BlueprintDigest.hex(intent.getDigest()),
+                    Long.valueOf(existing.plan.totalBytes()),
+                    Long.valueOf(intent.getTotalBytes()));
+                dropSession(owner);
+                uplink.reject(player, intent.getRequestId(), Status.MALFORMED_BLUEPRINT);
+                return;
+            }
             // 同一份字节的又一次提交（改了位置、或上一次答复没到）：沿用已收进度，只补缺片。
             existing.latest = intent;
             existing.lastActivity = now;
@@ -153,9 +196,8 @@ public final class ServerUploadInbox<P> {
         }
 
         dropSession(owner);
-        Session session = new Session(intent.getDigest(), plan, UploadAssembler.forPlan(plan), intent, now);
-        sessions.put(owner, session);
-        status(player, session, UploadStatus.STATE_NEED_SHARDS);
+        sessions.put(owner, new Session(intent.getDigest(), plan, UploadAssembler.forPlan(plan), intent, now));
+        status(player, sessions.get(owner), UploadStatus.STATE_NEED_SHARDS);
     }
 
     /**
@@ -192,7 +234,6 @@ public final class ServerUploadInbox<P> {
             // 越界片是协议错；已收齐后的片是重发的尾巴。两者都不该改动缓冲。
             return;
         }
-        session.lastActivity = System.currentTimeMillis();
         try {
             session.assembler.accept(shard.getShardIndex(), shard.getPayload());
         } catch (IllegalArgumentException malformed) {
@@ -203,6 +244,8 @@ public final class ServerUploadInbox<P> {
                 malformed);
             return;
         }
+        // 只在**真的收下了一片**之后续期：否则反复重发同一片就能让一个声明了 2 GiB 的会话永不超时
+        session.lastActivity = System.currentTimeMillis();
         if (session.assembler.isComplete()) {
             finish(player, owner, session);
         }
@@ -239,7 +282,7 @@ public final class ServerUploadInbox<P> {
     }
 
     private void deliver(P player, String owner, CreateIntent intent, byte[] bytes) {
-        delivered.put(owner, new Delivered(intent.getRequestId(), System.currentTimeMillis()));
+        delivered.put(owner, new Delivered(intent.getRequestId(), intent.getDigest(), System.currentTimeMillis()));
         int shardCount = intent.plan().shardCount();
         uplink.status(
             player,
@@ -310,10 +353,12 @@ public final class ServerUploadInbox<P> {
     private static final class Delivered {
 
         private final long requestId;
+        private final byte[] digest;
         private final long at;
 
-        private Delivered(long requestId, long at) {
+        private Delivered(long requestId, byte[] digest, long at) {
             this.requestId = requestId;
+            this.digest = digest.clone();
             this.at = at;
         }
     }

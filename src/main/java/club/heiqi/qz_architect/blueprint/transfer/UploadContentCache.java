@@ -93,6 +93,12 @@ public final class UploadContentCache {
         if (digest == null || digest.length == 0 || bytes == null) {
             return false;
         }
+        // 单份就超过容量上限时直接放弃缓存，并如实返回失败让调用方留痕。
+        // 否则淘汰会把目录里包括这一份在内的所有缓存删光，而 put 还报成功——
+        // "缓存已生效"就成了一句没有事实支撑的话。
+        if (bytes.length > MAX_CACHE_BYTES) {
+            return false;
+        }
         try {
             Files.createDirectories(root);
             Path staging = Files.createTempFile(root, STAGING_PREFIX, ".tmp");
@@ -107,6 +113,25 @@ public final class UploadContentCache {
         }
         evictIfNeeded();
         return true;
+    }
+
+    /**
+     * 丢弃一份缓存。
+     *
+     * <p>唯一的调用场景是「读回来的内容与摘要对不上」——那份文件已经不是我们写进去的东西了。
+     * 删失败无妨：下次 {@link #put} 会覆盖它。</p>
+     *
+     * @param digest 内容摘要
+     */
+    public void discard(byte[] digest) {
+        if (digest == null || digest.length == 0) {
+            return;
+        }
+        try {
+            Files.deleteIfExists(fileOf(digest));
+        } catch (IOException | RuntimeException ignored) {
+            // 删不掉只是下次还要再读一遍坏文件，不影响任何业务结论
+        }
     }
 
     private Path fileOf(byte[] digest) {

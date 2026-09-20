@@ -91,7 +91,14 @@ public final class ClientBlueprintPlacementController {
     private long currentProjectionId;
     /** 最近一次填充使用的批次号（单调递增，见 {@link #fillProjection()}）。 */
     private long lastFillBatchId;
-    private long nextRequestId = 1L;
+    /**
+     * 提交请求 id。
+     *
+     * <p>初值取启动时刻而不是 1：服务端的"同一次提交只交付一次"记忆按请求 id 判重，且要活到一次上传
+     * 超时那么久。若每次启动都从 1 重数，重启后重新提交同一份蓝图会被当成"上一条的重发"——服务端回
+     * "别再发了"却不再交付，客户端只能等到超时，投影永远建不出来。</p>
+     */
+    private long nextRequestId = System.currentTimeMillis();
     private PendingUpload pendingUpload;
 
     /**
@@ -126,12 +133,27 @@ public final class ClientBlueprintPlacementController {
     /** 提交后收不到任何帧即判超时的阈值（I7 的本地兜底）。 */
     private static final long SUBMIT_TIMEOUT_MILLIS = 30_000L;
 
-    /** 每 tick 最多发几片：512 KiB 一片，4 片即 2 MiB/tick，把"传一整份"摊成每 tick 都有进展。 */
+    /**
+     * 每 tick 最多发几条分片消息。
+     *
+     * <p>它摊薄的是<b>拷贝与排队</b>，不是网络速率：分片进的是 UILib 的无界 FIFO，几十 MB 仍会在不到
+     * 一秒内全部入队，真实传输速度由底层连接决定。别把它读成节流阀。</p>
+     */
     private static final int SHARDS_PER_TICK = 4;
-    /** 上传多久没有进展就重发一次 begin：服务端回已收位图，客户端只补缺片（断点续传）。 */
-    private static final long UPLOAD_RETRY_MILLIS = 15_000L;
-    /** 重发 begin 的次数上限（用户裁定 A3：自动重试 2~3 次；用尽后按提交超时收场）。 */
-    private static final int UPLOAD_MAX_ATTEMPTS = 3;
+    /**
+     * 上传心跳间隔：不管片发没发完，隔这么久就重发一次 begin，让服务端用位图回答"它到底收到了什么"。
+     *
+     * <p>心跳在<b>全片发出之后仍然要发</b>：客户端"发出去了"不等于服务端"收到了"，链路慢时前者会先
+     * 于后者完成，而唯一能把这两件事对上的就是那张位图。</p>
+     */
+    private static final long UPLOAD_PING_MILLIS = 15_000L;
+    /**
+     * 一次上传的总时限。
+     *
+     * <p>取代了早先的"重试 3 次"：心跳不是重试而是持续同步进度，因此不该有次数上限；真正的收口是
+     * 总时限。超时后按提交失败收场，玩家可以立刻重来。</p>
+     */
+    private static final long UPLOAD_TOTAL_TIMEOUT_MILLIS = 120_000L;
 
     public ClientBlueprintPlacementController(Minecraft minecraft) {
         this.minecraft = Objects.requireNonNull(minecraft, "minecraft");
@@ -1100,7 +1122,6 @@ public final class ClientBlueprintPlacementController {
             return;
         }
         upload.lastActivity = System.currentTimeMillis();
-        upload.attempts = 0;
         if (status.getState() == UploadStatus.STATE_DONE) {
             upload.done = true;
             return;
@@ -1128,27 +1149,24 @@ public final class ClientBlueprintPlacementController {
             // 字节已经在服务端了，接下来等创建回执；回执不来由本次提交的超时兜底
             return false;
         }
-        if (upload.sent.nextClearBit(0) >= upload.intent.plan().shardCount()) {
-            // 该发的都发了：等回执。此时再重发 begin 只会让服务端再答一次"齐了"。
+        long now = System.currentTimeMillis();
+        if (now - upload.startedAt > UPLOAD_TOTAL_TIMEOUT_MILLIS) {
+            pendingUpload = null;
+            session.endSubmit();
+            lastFailureDetail = ResultDetail.none();
+            notifyFeedback(true, "qz_architect.placement.result.submit_timeout");
+            refreshScreen("qz_architect.placement.result.submit_timeout");
             return false;
         }
-        long now = System.currentTimeMillis();
-        if (now - upload.lastActivity > UPLOAD_RETRY_MILLIS) {
-            if (upload.attempts >= UPLOAD_MAX_ATTEMPTS) {
-                pendingUpload = null;
-                session.endSubmit();
-                lastFailureDetail = ResultDetail.none();
-                notifyFeedback(true, "qz_architect.placement.result.submit_timeout");
-                refreshScreen("qz_architect.placement.result.submit_timeout");
-                return false;
-            }
-            upload.attempts++;
+        if (now - upload.lastActivity > UPLOAD_PING_MILLIS) {
             upload.lastActivity = now;
             try {
-                // 重发 begin 而不是从头传：服务端把已收位图回过来，客户端只补缺片
+                // 心跳：服务端用位图回答它收到了什么，客户端只补其中为 0 的片。
+                // 这条路在"全片已发出"之后仍然有效——服务端会话过期或片丢了都能就此恢复，
+                // 而不是让玩家干等到超时再手动重来。
                 BlueprintPlacementNetwork.sendCreateIntent(upload.intent);
             } catch (RuntimeException failure) {
-                QzArchitect.LOG.error("Could not resume the blueprint upload", failure);
+                QzArchitect.LOG.error("Could not resend the blueprint create intent", failure);
             }
             return true;
         }
@@ -1193,7 +1211,7 @@ public final class ClientBlueprintPlacementController {
         private final CreateIntent intent;
         private final byte[] qzbp;
         private final BitSet sent;
-        private int attempts;
+        private final long startedAt;
         private long lastActivity;
         private boolean done;
 
@@ -1201,6 +1219,7 @@ public final class ClientBlueprintPlacementController {
             this.intent = intent;
             this.qzbp = qzbp;
             this.sent = new BitSet(intent.plan().shardCount());
+            this.startedAt = now;
             this.lastActivity = now;
         }
     }

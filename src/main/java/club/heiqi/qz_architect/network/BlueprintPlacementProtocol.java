@@ -309,10 +309,10 @@ public final class BlueprintPlacementProtocol {
     /**
      * 创建投影的<b>意图</b>：放置参数齐全，但<b>不含蓝图字节</b>；字节走分片通道。
      *
-     * <p><b>为什么把这两件事拆开</b>：2026-09-20 实机暴露——整包发送 27,047,028 字节撞上 UILib 普通逻辑
-     * 消息的 16 MiB 上限，{@code IllegalArgumentException} 从 {@code BlueprintPlacementScreen#drawScreen}
-     * 逃出去（用户当场反馈"我要求的分片传输呢"）。整包发送被推翻后，单帧大小与蓝图大小再无关系：
-     * 线上创建帧恒为百字节量级，字节按 {@link UploadPlan#SHARD_BYTES} 一片分次送达。</p>
+     * <p><b>为什么把这两件事拆开</b>：2026-09-20 实机日志实证——整包发送 27,047,028 字节撞上 UILib 普通
+     * 逻辑消息的 16 MiB 上限，提交当场失败（用户反馈"我要求的分片传输呢？怎么会一次性传这么大？"）。
+     * 整包发送被推翻后，单帧大小与蓝图大小再无关系：线上创建帧恒为百字节量级，字节按
+     * {@link UploadPlan#SHARD_BYTES} 一片分次送达。</p>
      *
      * <p>{@code digest} 是整份 QZBP（header + cell 字节）的 SHA-256。它承担两件事：服务端据此判断
      * "这份字节我已经有了"（命中则整份免传，直接进创建），以及收齐后校验收到的字节确实就是声明的
