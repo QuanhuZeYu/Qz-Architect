@@ -625,7 +625,10 @@ public final class ServerProjectionRegistry {
                 // 磁盘上没有这次填充，内存里却记着"这个批次已经受理过"
                 jobs.remove(Long.valueOf(projectionId));
                 job.closeLedger();
-                projection.setState(ProjectionState.MARKED);
+                // **恢复进入前的状态**，而不是硬写 MARKED：可填充档位现在包含「已完成」，被拒绝的补建
+                // 若把内存降级成 MARKED 而盘上仍是 COMPLETE，就制造了一次状态分叉——玩家只看到
+                // 「服务端存储不可用」，投影却悄悄掉了一档。
+                projection.setState(state);
                 projection.setLastBatchId(previousBatchId);
                 receiptQuietly(sink, operationReceipt(Operation.FILL, Status.SERVER_STORAGE_UNAVAILABLE, projectionId));
                 return;
@@ -2256,6 +2259,12 @@ public final class ServerProjectionRegistry {
                     positionIndex++;
                     continue;
                 }
+                // 跨 tick 复核编辑权限：PREFLIGHT 放行与真正动手之间世界可能已经变化（巨构下这两步
+                // 相隔可能几分钟到几十分钟）。只在「确实要写」之前问一次，创造模式恒为 true、无额外代价。
+                if (!modeAdapter.canEditAt(player, world, x, y, z)) {
+                    failAt(Status.ADVENTURE_DENIED, null, x, y, z);
+                    return;
+                }
                 ResolvedState desired = desired(slot);
                 TileEntityData desiredTileEntity = slot.getTileEntityData();
                 Block currentBlock = world.getBlock(x, y, z);
@@ -2299,6 +2308,20 @@ public final class ServerProjectionRegistry {
                     // 终局化同样读写世界（getBlock / setBlockMetadataWithNotify / applyTileEntity）：区块
                     // 没轮到就让出本 tick。第 92 路审查实测，这一相位此前是唯一没有闸门的读写相位
                     stalled = true;
+                    return;
+                }
+                // **已完整达成目标的格零写**：FINALIZE 原来对所有 supported 非空格无条件 restore metadata +
+                // applyTileEntity，于是「本来就匹配的 TE」会被 readFromNBT / validate / markDirty 重写一遍——
+                // 既违背判定顺序修正的零写承诺，也让未通过 preflight 权限门控的格在跨 tick 变化后被顺手覆盖。
+                // 判据与 PREFLIGHT / APPLY 用同一份 matchesDesired：APPLY 刚写过的格此时 TE 尚未恢复，
+                // 精确比对必然不匹配，因此不会被这里跳过。
+                if (matchesDesired(slot, x, y, z, true)) {
+                    positionIndex++;
+                    continue;
+                }
+                // 跨 tick 复核编辑权限：与 APPLY 同一条理由，只是这一步写的是 metadata 与 TE。
+                if (!modeAdapter.canEditAt(player, world, x, y, z)) {
+                    failAt(Status.ADVENTURE_DENIED, null, x, y, z);
                     return;
                 }
                 ResolvedState desired = desired(slot);
