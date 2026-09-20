@@ -15,13 +15,17 @@ import club.heiqi.qz_architect.QzArchitect;
  * 什么」无法从日志复现，诊断只能靠口述。此后捕获与放置的玩家文案都经本类出口，每条都在日志里留痕。</p>
  *
  * <p><b>「唯一」的准确范围是「{@code I18n.format} 的调用点」，不是「玩家可见文本」</b>——第 83 路 F83-4
- * 用三处反例指出原写法过度声明。{@code describe} 是仓内唯一直接调 {@code I18n} 的地方（这条由
- * {@code I18nCallSiteTest} 扫 class 字节钉住，可实测）；而仓内仍有<b>不经它</b>的玩家可见文本通道，
+ * 用三处反例指出原写法过度声明。{@code describe} 是仓内唯一直接调本地化入口的地方——{@code I18n}、
+ * 以及它包住的 {@code Locale} 与 {@code StringTranslate}（这三个都由 {@code I18nCallSiteTest} 扫 class
+ * 字节钉住，可实测）；而仓内仍有<b>不经它</b>的玩家可见文本通道，
  * 各有归属，别把下面这份清单读成遗漏：</p>
  * <ul>
  *   <li><b>聊天栏</b>：{@link #chat} 把键与参数交给原版 {@code ChatComponentTranslation}，由原版在
  *       <b>渲染期</b>格式化；{@code describe} 在那条路上只负责日志留痕。</li>
  *   <li><b>物品 tooltip</b>：走 {@code StatCollector}，是原版的另一套本地化通道。</li>
+ *   <li><b>客户端配置页的字面量兜底</b>：{@code QzArchitectConfigLocalization} 的主通道走本类，但语言键
+ *       未命中时会把 {@code FieldSpec} 里的 label / helper <b>字面量</b>原样透传（配置层没有语言表通道）
+ *       ——那部分是兜底文案，不经本类、也不留痕。</li>
  *   <li><b>服务端通知</b>（如 {@code ServerProjectionRegistry} 的回滚提示）：服务端 side，不经本类。</li>
  * </ul>
  * <p>另有一条更细的边界：「展示 + 留痕同源」这条承诺只覆盖 <b>聊天栏与 toast 两类反馈</b>——界面里

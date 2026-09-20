@@ -89,23 +89,27 @@ public class ClientFeedbackTest {
     @Test
     public void describeDegradesAndLogsWhenTheTemplateDoesNotMatchTheArguments() throws Exception {
         LocaleFixture locale = new LocaleFixture("zh_CN");
-        CapturedWarnings warnings = CapturedWarnings.attach();
         try {
-            String text = ClientFeedback.describe("qz_architect.hud.corner1", "只有一格");
+            // attach 放在外层 try 之内：它若抛异常，language 表仍会被还原（第 84 路 F84-9 指出的窗口）
+            CapturedWarnings warnings = CapturedWarnings.attach();
+            try {
+                String text = ClientFeedback.describe("qz_architect.hud.corner1", "只有一格");
 
-            assertEquals("模板与实参不匹配时必须降级，而不是把 Format error 画到屏上：" + text,
-                "qz_architect.hud.corner1 [只有一格]", text);
+                assertEquals("模板与实参不匹配时必须降级，而不是把 Format error 画到屏上：" + text,
+                    "qz_architect.hud.corner1 [只有一格]", text);
 
-            List<String> aboutThisKey = new ArrayList<String>();
-            for (String message : warnings.messages) {
-                if (message.contains("qz_architect.hud.corner1")) {
-                    aboutThisKey.add(message);
+                List<String> aboutThisKey = new ArrayList<String>();
+                for (String message : warnings.messages) {
+                    if (message.contains("qz_architect.hud.corner1")) {
+                        aboutThisKey.add(message);
+                    }
                 }
+                assertEquals("识别到坏文案必须留一条 WARN——坏文案可以忍，静默不可以：" + warnings.messages,
+                    1, aboutThisKey.size());
+            } finally {
+                warnings.detach();
             }
-            assertEquals("识别到坏文案必须留一条 WARN——坏文案可以忍，静默不可以：" + warnings.messages,
-                1, aboutThisKey.size());
         } finally {
-            warnings.detach();
             locale.restore();
         }
     }

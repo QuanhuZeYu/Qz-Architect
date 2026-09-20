@@ -198,6 +198,12 @@ public class CaptureStatusHudWiringTest {
      * （与实参类型无关的结构错误）才返回 -1；其余情况抛 {@link AssertionError}——把「哑元覆盖不到」
      * 说成「模板非法」，会让人朝完全错误的方向排查。</p>
      *
+     * <p><b>轮换在当前数据上是「防未来」而不是「修当前缺陷」</b>（第 84 路 F84-5 实测）：仓内 258 个键
+     * 不含 {@code %e} / {@code %g} / {@code %a} / {@code %tY} 这类转换符，所以把哑元换回「只有 Integer」
+     * 时 693 例仍然全绿——现有数据观察不到差别。它守的是「将来有人加一条 {@code %e} 或 {@code %tY}
+     * 模板」的情形：那时它给出正确个数，而不是把合法模板判成非法、把人引向错误方向。
+     * 这类只有将来才生效的防线，价值全在「口径是否如实」，所以此处写明它现在测不出差别。</p>
+     *
      * @return 所需实参个数；模板本身非法（如 {@code %q}）时返回 -1
      */
     private static int requiredArguments(String template) {
@@ -211,7 +217,7 @@ public class CaptureStatusHudWiringTest {
         if (fewest >= 0) {
             return fewest;
         }
-        if (hasUnknownConversion(template)) {
+        if (isStructurallyInvalid(template)) {
             return -1;
         }
         throw new AssertionError("模板的转换符组合超出哑元类型的覆盖范围，无法判定所需实参个数"
@@ -233,16 +239,24 @@ public class CaptureStatusHudWiringTest {
         return -1;
     }
 
-    /** 未知转换符（如 {@code %q}）与实参类型无关，属模板自身的结构错误。 */
-    private static boolean hasUnknownConversion(String template) {
+    /**
+     * 模板自身结构性错误（与实参类型无关）：未知转换符（{@code %q}）、没有前置参数的相对索引
+     * （{@code %<s}）、索引与非索引混用等。
+     *
+     * <p>判据是「换遍哑元类型，有没有谁抛出<b>非</b> {@code IllegalFormatConversionException} 的格式化
+     * 异常」——类型不匹配会随哑元类型改变而消失，结构错误不会。第 84 路 F84-4 实测：上一版只认
+     * {@code UnknownFormatConversionException}，把 {@code %<s} / {@code %0$s} 误报成「哑元覆盖不到」，
+     * 于是本该报「不是合法格式串」的键改报「请扩哑元表」——两条路都红，但指向的排查方向相反。</p>
+     */
+    private static boolean isStructurallyInvalid(String template) {
         for (Object sample : DUMMY_SAMPLES) {
             try {
                 String.format(template, filled(32, sample));
                 return false;
-            } catch (java.util.UnknownFormatConversionException unknownConversion) {
+            } catch (java.util.IllegalFormatConversionException typeMismatch) {
+                // 类型不匹配与结构无关，换下一种哑元
+            } catch (java.util.IllegalFormatException structural) {
                 return true;
-            } catch (java.util.IllegalFormatException typeOrArgumentDependent) {
-                // 换下一种哑元
             }
         }
         return false;
