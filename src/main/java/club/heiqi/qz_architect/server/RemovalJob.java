@@ -119,6 +119,8 @@ final class RemovalJob implements ProjectionJob {
     private final Projection projection;
     private final WorldServer world;
     private final PlacementBounds bounds;
+    /** 区块闸门：整个足迹先备齐再碰世界（理由见 PlacementChunkGate 类注释）。 */
+    private final PlacementChunkGate chunks;
     private final ScopedPlacementCursor cursor;
     private final PlacementStateResolver stateAdapter;
     private final PlacementItemCostResolver itemCostResolver;
@@ -162,6 +164,8 @@ final class RemovalJob implements ProjectionJob {
     private long stageBudgetNanos = ServerProjectionRegistry.STAGE_BUDGET_NANOS;
     /** 进度帧节流计数（阶段未变化时每 PROGRESS_TICKS_PER_FRAME tick 才广播一次）。 */
     private int progressTicks;
+    /** 本批未推进一格：区块供给还没轮到（供 step 的推进循环提前退出用）。 */
+    private boolean stalled;
 
     RemovalJob(
         EntityPlayerMP player,
@@ -178,6 +182,7 @@ final class RemovalJob implements ProjectionJob {
         this.world = world;
         this.cursor = cursor;
         this.bounds = bounds;
+        this.chunks = PlacementChunkGate.open(world, bounds);
         this.stateAdapter = stateAdapter;
         this.itemCostResolver = itemCostResolver;
         this.settled = settled;
@@ -200,7 +205,16 @@ final class RemovalJob implements ProjectionJob {
             if (aborted || stage == Stage.DONE) {
                 return;
             }
+            // 区块供给每 tick 恰好推进一次（限额按 tick 计）；回滚相位同样要读世界，所以放在守卫之前
+            chunks.advance();
             if (stage != Stage.ROLLBACK) {
+                // 区块给不出来只在前向相位里算失败：回滚相位必须能跑完（放在守卫之前时，失败成立后
+                // 每 tick 都在这里早退，ROLLBACK 一次都不跑，作业永远结算不了）
+                Status chunkFailure = chunks.failureStatus();
+                if (chunkFailure != null) {
+                    failAt(chunkFailure, chunks.failureX(), bounds.minY(), chunks.failureZ());
+                    return;
+                }
                 Status scopeFailure = ServerProjectionRegistry.scopeFailure(player, projection.getDimension());
                 if (scopeFailure != null) {
                     fail(scopeFailure, null);
@@ -217,8 +231,9 @@ final class RemovalJob implements ProjectionJob {
             long deadline = System.nanoTime() + stageBudgetNanos;
             Stage entered = stage;
             do {
+                stalled = false;
                 advanceStageOnce();
-            } while (stage == entered && System.nanoTime() - deadline < 0L);
+            } while (stage == entered && !stalled && System.nanoTime() - deadline < 0L);
             publishProgress();
         } catch (IOException failure) {
             QzArchitect.LOG.error("Removal of projection " + projection.getId()
@@ -268,6 +283,8 @@ final class RemovalJob implements ProjectionJob {
      * （静默覆盖会让「这次到底是怎么结束的」永远查不出来）。
      */
     private void settle(Settlement settlement) {
+        // 作业到此结束：把为它加载过的列标记卸载（幂等；只碰本作业自己加载的列）
+        chunks.releaseAll();
         BlueprintJobStage terminal = ServerProjectionRegistry.terminalStage(settlement);
         if (lifecycle.isTerminal()) {
             if (lifecycle.stage() != terminal) {
@@ -299,8 +316,9 @@ final class RemovalJob implements ProjectionJob {
             int x = worldX(positionIndex);
             int y = worldY(positionIndex);
             int z = worldZ(positionIndex);
-            if (!world.blockExists(x, y, z)) {
-                failAt(Status.CHUNK_UNLOADED, x, y, z);
+            if (!chunks.ready(x, z)) {
+                // 这一列还没轮到（或刚发现已被原版卸掉并退回重新登记）：本 tick 让出，游标不动
+                stalled = true;
                 return;
             }
             if (slot.isSupported() && matchesDesired(slot, x, y, z)) {

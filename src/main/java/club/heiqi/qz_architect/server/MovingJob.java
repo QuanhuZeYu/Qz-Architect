@@ -97,6 +97,8 @@ final class MovingJob implements ProjectionJob {
     private final ScopedPlacementCursor sourceCursor;
     /** 目标作用域（这次要搬到的位置）。 */
     private final PlacementBounds targetBounds;
+    /** 区块闸门：源与目标两份足迹先备齐再碰世界（理由见 PlacementChunkGate 类注释）。 */
+    private final PlacementChunkGate chunks;
     private final ScopedPlacementCursor targetCursor;
     private final PlacementStateResolver stateAdapter;
     private final MinecraftTileEntityDataAdapter tileEntityAdapter;
@@ -125,6 +127,8 @@ final class MovingJob implements ProjectionJob {
     private long stageBudgetNanos = ServerProjectionRegistry.STAGE_BUDGET_NANOS;
     /** 进度帧节流计数（阶段未变化时每 PROGRESS_TICKS_PER_FRAME tick 才广播一次）。 */
     private int progressTicks;
+    /** 本批未推进一格：区块供给还没轮到（供 step 的推进循环提前退出用）。 */
+    private boolean stalled;
 
     MovingJob(
         EntityPlayerMP player,
@@ -144,6 +148,7 @@ final class MovingJob implements ProjectionJob {
         this.sourceBounds = sourceBounds;
         this.sourceCursor = sourceCursor;
         this.targetBounds = targetBounds;
+        this.chunks = PlacementChunkGate.open(world, sourceBounds, targetBounds);
         this.targetCursor = targetCursor;
         this.stateAdapter = stateAdapter;
         this.tileEntityAdapter = tileEntityAdapter;
@@ -167,7 +172,15 @@ final class MovingJob implements ProjectionJob {
             if (aborted || stage == Stage.DONE) {
                 return;
             }
+            // 区块供给每 tick 恰好推进一次（限额按 tick 计）；回滚相位同样要读世界，所以放在守卫之前
+            chunks.advance();
             if (stage != Stage.ROLLBACK) {
+                // 区块给不出来只在前向相位里算失败：回滚相位必须能跑完（见 RemovalJob 同款说明）
+                Status chunkFailure = chunks.failureStatus();
+                if (chunkFailure != null) {
+                    failAt(chunkFailure, chunks.failureX(), sourceBounds.minY(), chunks.failureZ());
+                    return;
+                }
                 Status scopeFailure = ServerProjectionRegistry.scopeFailure(player, projection.getDimension());
                 if (scopeFailure != null) {
                     fail(scopeFailure, ResultDetail.none());
@@ -184,8 +197,9 @@ final class MovingJob implements ProjectionJob {
             long deadline = System.nanoTime() + stageBudgetNanos;
             Stage entered = stage;
             do {
+                stalled = false;
                 advanceStageOnce();
-            } while (stage == entered && System.nanoTime() - deadline < 0L);
+            } while (stage == entered && !stalled && System.nanoTime() - deadline < 0L);
             publishProgress();
         } catch (IOException failure) {
             QzArchitect.LOG.error("Move of projection " + projection.getId()
@@ -234,6 +248,8 @@ final class MovingJob implements ProjectionJob {
      * 终止语义 → 统一终态。同一语义重复结算是幂等的；语义不一致则如实报错。
      */
     private void settle(Settlement settlement) {
+        // 作业到此结束：把为它加载过的列标记卸载（幂等；只碰本作业自己加载的列）
+        chunks.releaseAll();
         BlueprintJobStage terminal = ServerProjectionRegistry.terminalStage(settlement);
         if (lifecycle.isTerminal()) {
             if (lifecycle.stage() != terminal) {
@@ -266,8 +282,9 @@ final class MovingJob implements ProjectionJob {
             int tx = targetX(positionIndex);
             int ty = targetY(positionIndex);
             int tz = targetZ(positionIndex);
-            if (!world.blockExists(sx, sy, sz) || !world.blockExists(tx, ty, tz)) {
-                failAt(Status.CHUNK_UNLOADED, sx, sy, sz);
+            if (!chunks.ready(sx, sz) || !chunks.ready(tx, tz)) {
+                // 源或目标列还没轮到（或刚发现已被原版卸掉并退回重新登记）：本 tick 让出，游标不动
+                stalled = true;
                 return;
             }
             PlacementSlot slot = slot(positionIndex);
@@ -302,8 +319,9 @@ final class MovingJob implements ProjectionJob {
             int tx = targetX(positionIndex);
             int ty = targetY(positionIndex);
             int tz = targetZ(positionIndex);
-            if (!world.blockExists(sx, sy, sz) || !world.blockExists(tx, ty, tz)) {
-                failAt(Status.CHUNK_UNLOADED, sx, sy, sz);
+            if (!chunks.ready(sx, sz) || !chunks.ready(tx, tz)) {
+                // 源或目标列还没轮到（或刚发现已被原版卸掉并退回重新登记）：本 tick 让出，游标不动
+                stalled = true;
                 return;
             }
             if (slot.isSupported() && matchesDesired(slot, sx, sy, sz)) {

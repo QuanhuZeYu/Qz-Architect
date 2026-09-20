@@ -604,7 +604,8 @@ public final class ChunkSupply {
         return total;
     }
 
-    private static long keyOf(int chunkX, int chunkZ) {
+    /** 区块列键（X 高 32 位、Z 低 32 位）：同包的 {@code PlacementChunkGate} 登记表复用同一份定义。 */
+    static long keyOf(int chunkX, int chunkZ) {
         return ((long) chunkX << 32) ^ (chunkZ & 0xFFFFFFFFL);
     }
 }

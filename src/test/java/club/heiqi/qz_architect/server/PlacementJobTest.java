@@ -1272,11 +1272,6 @@ public class PlacementJobTest {
         }
 
         @Override
-        public boolean blockExists(int x, int y, int z) {
-            return true;
-        }
-
-        @Override
         public boolean setBlock(int x, int y, int z, Block block) {
             write(x, y, z, block, 0);
             return true;

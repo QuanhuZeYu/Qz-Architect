@@ -539,12 +539,9 @@ public final class ServerProjectionRegistry {
                 cursor.getDimensions().getSizeX(),
                 cursor.getDimensions().getSizeY(),
                 cursor.getDimensions().getSizeZ());
-            if (!allChunksLoaded(world, bounds)) {
-                // 区块没加载就没法开始写世界。在这里拒绝而不是让执行器跑起来再失败：
-                // 玩家立刻拿到原因与定位，而不是看到投影变成"建造中"然后原地失败
-                receiptQuietly(sink, operationReceipt(Operation.FILL, Status.CHUNK_UNLOADED, projectionId));
-                return;
-            }
+            // 区块可用性不在这里判：缺列不是「拒绝受理」的理由，而是「还没轮到」——执行器会用
+            // PlacementChunkGate 把整个足迹备齐再动手。1.7.10 的视距装不下 501×92×501 的投影
+            // （实机那份是 1024 列、玩家周围只有 625 列），在这里一票否决等于巨构永远放不下。
             // 适配器取一次并显式传给两处（托管端口与执行器）：同一份作业必须用同一个模式口径，
             // 靠"工厂返回单例"来保证只是巧合。
             final PlacementModeAdapter modeAdapter = PlacementModeAdapterFactory.forPlayer(player);
@@ -743,11 +740,8 @@ public final class ServerProjectionRegistry {
                 cursor.getDimensions().getSizeX(),
                 cursor.getDimensions().getSizeY(),
                 cursor.getDimensions().getSizeZ());
-            if (!allChunksLoaded(world, bounds)) {
-                // 区块没加载就扫不了：在这里拒绝而不是让执行器跑起来才失败
-                receiptQuietly(sink, operationReceipt(Operation.REMOVE, Status.CHUNK_UNLOADED, projectionId));
-                return;
-            }
+            // 区块可用性交给执行器（见 fill 的同款说明）：受理点只判「谁能做、能不能做完」这类
+            // 与规模无关的事，缺列属于「还没轮到」。
             // **接管放在全部校验之后**：受理成立才动在途作业。反过来的话，一次被拒绝的移除
             //（世界变更 / 区块没加载）也会把建造中的执行器拔掉——投影停在 BUILDING 而没有任何
             // 执行器推进它，fill 的状态闸门又把它挡在外面（独立审查第 58 路 I1 探针实测）。
@@ -858,12 +852,9 @@ public final class ServerProjectionRegistry {
                 receiptQuietly(sink, operationReceipt(Operation.MOVE, Status.MOVE_OVERLAP, projectionId));
                 return;
             }
-            if (!allChunksLoaded(world, targetBounds)) {
-                receiptQuietly(sink, operationReceipt(Operation.MOVE, Status.CHUNK_UNLOADED, projectionId));
-                return;
-            }
-            // **接管放在全部校验之后**：受理成立才动在途作业——一次被拒绝的移动（重叠 / 区块没加载）
-            // 不该把正在建造的执行器拔掉（第 58 路 I1 探针实测：被拒绝的 MOVE_OVERLAP 也会杀作业）。
+            // 区块可用性交给执行器：搬运的源与目标两份足迹都由它自己的闸门备齐
+            // **接管放在全部校验之后**：受理成立才动在途作业——一次被拒绝的移动（重叠）不该把正在
+            // 建造的执行器拔掉（第 58 路 I1 探针实测：被拒绝的 MOVE_OVERLAP 也会杀作业）。
             abortInFlight(projection);
             // 移动成功后回到「移动前那一档」（已建成的仍是已完成、待填充的仍是待填充）。接管刚把在途态
             // 归一为待填充，因此这里取到的就是「作业被中止后的事实档」。
@@ -1442,20 +1433,6 @@ public final class ServerProjectionRegistry {
         return null;
     }
 
-    private static boolean allChunksLoaded(WorldServer world, PlacementBounds bounds) {
-        if (world == null || world.getChunkProvider() == null) {
-            return false;
-        }
-        for (int chunkX = bounds.minChunkX(); chunkX <= bounds.maxChunkX(); chunkX++) {
-            for (int chunkZ = bounds.minChunkZ(); chunkZ <= bounds.maxChunkZ(); chunkZ++) {
-                if (!world.getChunkProvider().chunkExists(chunkX, chunkZ)) {
-                    return false;
-                }
-            }
-        }
-        return true;
-    }
-
     /**
      * 结果码 → 终止语义。相位 {@code DONE} 只负责「结束了」，方式由这张映射定；
      * 取消与停机放弃在统一终态上同为 {@code CANCELLED}，但语义不同（见 {@link Settlement}）。
@@ -1736,6 +1713,8 @@ public final class ServerProjectionRegistry {
         private final Projection projection;
         private final WorldServer world;
         private final PlacementBounds bounds;
+        /** 区块闸门：整个足迹先备齐再碰世界（理由见 PlacementChunkGate 类注释）。 */
+        private final PlacementChunkGate chunks;
         private final ScopedPlacementCursor cursor;
         private final PlacementStateResolver stateAdapter;
         /** 账本的方块身份解析（计账要用稳定注册名，见 {@link BlockIdentityResolver}）。 */
@@ -1800,6 +1779,8 @@ public final class ServerProjectionRegistry {
         private int unsupportedSkipped;
         private Stage lastProgressStage;
         private int progressTicks;
+        /** 本批未推进一分格：区块供给还没轮到（供 {@code advanceStage} 提前退出用）。 */
+        private boolean stalled;
 
         // 可见性为包内（而非 private）：同包的 BuildJobTest 要构造真实作业并注入状态解析端口，
         // 才能在没有方块注册表的纯 JVM 里驱动整条流水线。生产代码只有 fill 一个构造点；
@@ -1821,6 +1802,7 @@ public final class ServerProjectionRegistry {
             this.projection = projection;
             this.world = world;
             this.bounds = bounds;
+            this.chunks = PlacementChunkGate.open(world, bounds);
             this.blockIdentity = blockIdentity;
             this.cursor = cursor;
             this.stateAdapter = stateAdapter;
@@ -1885,11 +1867,22 @@ public final class ServerProjectionRegistry {
                     // 投影已取消：终态在 abortForProjectionCancel() 里落定，这里不再推进
                     return;
                 }
+                // 区块供给每 tick 恰好推进一次（限额按 tick 计）。它放在相位守卫**之前**：四个回滚
+                // 相位同样要读写世界，同样必须让供给层把列备齐。
+                chunks.advance();
                 if (stage != Stage.ROLLBACK
                     && stage != Stage.ROLLBACK_FINALIZE
                     && stage != Stage.ROLLBACK_VERIFY
                     && stage != Stage.ROLLBACK_NOTIFY
                     && stage != Stage.DONE) {
+                    // 区块给不出来只在**前向相位**里算失败：回滚相位必须能跑完，否则失败本身会让
+                    // 作业永远进不了回滚、也永远结算不了（独立实测：把这条判据放在守卫之前时，
+                    // 失败一旦成立就每 tick 在这里早退，ROLLBACK 一次都不跑、终态帧永远不发）
+                    Status chunkFailure = chunks.failureStatus();
+                    if (chunkFailure != null) {
+                        failAt(chunkFailure, null, chunks.failureX(), bounds.minY(), chunks.failureZ());
+                        return;
+                    }
                     Status scopeFailure = ServerProjectionRegistry.scopeFailure(player, projection.getDimension());
                     if (scopeFailure != null) {
                         fail(scopeFailure, null);
@@ -1897,10 +1890,6 @@ public final class ServerProjectionRegistry {
                     }
                     if (player.worldObj != world) {
                         fail(Status.WORLD_CHANGED, null);
-                        return;
-                    }
-                    if (!ServerProjectionRegistry.allChunksLoaded(world, bounds)) {
-                        fail(Status.CHUNK_UNLOADED, null);
                         return;
                     }
                 }
@@ -1945,8 +1934,9 @@ public final class ServerProjectionRegistry {
             long deadline = System.nanoTime() + stageBudgetNanos;
             Stage entered = stage;
             do {
+                stalled = false;
                 advanceStageOnce();
-            } while (stage == entered && System.nanoTime() - deadline < 0L);
+            } while (stage == entered && !stalled && System.nanoTime() - deadline < 0L);
         }
 
         /** 单批推进：推进 {@code *_PER_TICK} 格（语义与改动前的每次 tick 调用完全一致）。 */
@@ -2057,8 +2047,10 @@ public final class ServerProjectionRegistry {
                     positionIndex++;
                     continue;
                 }
-                if (!world.blockExists(x, y, z)) {
-                    failAt(Status.CHUNK_UNLOADED, null, x, y, z);
+                if (!chunks.ready(x, z)) {
+                    // 这一列还没轮到（或刚发现已被原版卸掉并退回重新登记）：本 tick 让出，游标不动。
+                    // 失败由 failureStatus() 在 step() 顶部收口——让出与失败是两件事
+                    stalled = true;
                     return;
                 }
                 if (!projection.isForce() && !world.isAirBlock(x, y, z)) {
@@ -2116,8 +2108,10 @@ public final class ServerProjectionRegistry {
                 int x = worldX(positionIndex);
                 int y = worldY(positionIndex);
                 int z = worldZ(positionIndex);
-                if (!world.blockExists(x, y, z)) {
-                    failAt(Status.CHUNK_UNLOADED, null, x, y, z);
+                if (!chunks.ready(x, z)) {
+                    // 这一列还没轮到（或刚发现已被原版卸掉并退回重新登记）：本 tick 让出，游标不动。
+                    // 失败由 failureStatus() 在 step() 顶部收口——让出与失败是两件事
+                    stalled = true;
                     return;
                 }
                 originals.capture(world, x, y, z);
@@ -2145,8 +2139,10 @@ public final class ServerProjectionRegistry {
                 int x = worldX(positionIndex);
                 int y = worldY(positionIndex);
                 int z = worldZ(positionIndex);
-                if (!world.blockExists(x, y, z)) {
-                    failAt(Status.CHUNK_UNLOADED, null, x, y, z);
+                if (!chunks.ready(x, z)) {
+                    // 这一列还没轮到（或刚发现已被原版卸掉并退回重新登记）：本 tick 让出，游标不动。
+                    // 失败由 failureStatus() 在 step() 顶部收口——让出与失败是两件事
+                    stalled = true;
                     return;
                 }
                 if (!projection.isForce() && !world.isAirBlock(x, y, z)) {
@@ -2233,11 +2229,18 @@ public final class ServerProjectionRegistry {
                 int x = worldX(positionIndex);
                 int y = worldY(positionIndex);
                 int z = worldZ(positionIndex);
+                if (!chunks.ready(x, z)) {
+                    // 校验同样要读世界：区块没轮到就让出本 tick。原来这里问的是 world.blockExists，
+                    // 而它在判据之前就已读过方块（matchesDesired / matchesStable）——读一个已卸载的
+                    // 区块会让原版当场造一个空区块写进 chunkMapping，校验会对着空气下判据
+                    stalled = true;
+                    return;
+                }
                 PlacementSlot slot = slot(positionIndex);
                 boolean matches = slot.isSupported()
                     ? matchesDesired(slot, x, y, z, false)
                     : originals.get(Math.toIntExact(positionIndex)).matchesStable(world);
-                if (!world.blockExists(x, y, z) || !matches) {
+                if (!matches) {
                     fail(Status.PLACEMENT_FAILED, null);
                     return;
                 }
@@ -2492,6 +2495,8 @@ public final class ServerProjectionRegistry {
          * （静默覆盖会让「这次到底是怎么结束的」永远查不出来）。
          */
         private void settle(Settlement settlement) {
+            // 作业到此结束：把为它加载过的列标记卸载（幂等；只碰本作业自己加载的列，见闸门类注释）
+            chunks.releaseAll();
             BlueprintJobStage terminal = ServerProjectionRegistry.terminalStage(settlement);
             if (lifecycle.isTerminal()) {
                 if (lifecycle.stage() != terminal) {

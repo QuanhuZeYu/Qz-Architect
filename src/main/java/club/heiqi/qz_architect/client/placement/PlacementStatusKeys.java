@@ -43,6 +43,12 @@ public final class PlacementStatusKeys {
                 return "qz_architect.placement.result.out_of_bounds";
             case CHUNK_UNLOADED:
                 return "qz_architect.placement.result.chunk_unloaded";
+            case CHUNK_READ_FAILED:
+                return "qz_architect.placement.result.chunk_read_failed";
+            case CHUNK_LOAD_TIMEOUT:
+                return "qz_architect.placement.result.chunk_load_timeout";
+            case CHUNK_BUDGET_EXCEEDED:
+                return "qz_architect.placement.result.chunk_budget_exceeded";
             case CONFLICT:
                 return "qz_architect.placement.result.conflict";
             case UNSUPPORTED_TRANSFORM:

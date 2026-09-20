@@ -65,4 +65,24 @@ public final class ChunkSupplyLimits {
     public long maxGeneratedChunks() {
         return maxGeneratedChunks;
     }
+
+    /**
+     * @param minimum 驻留下限（区块列数）
+     * @return 与该快照相同、但持有限额不低于 {@code minimum} 的一份新快照
+     *
+     * <p><b>为什么需要它</b>：{@code maxResidentChunks} 的语义是「预取上限」——创建侧按格让出，任何
+     * 时刻同时持有的列数都是常数，于是这个键永远不会卡住作业。放置侧不同：它的线性序按 Y 外层推进，
+     * 同一个区块列在每个 Y 层都要再碰一次，所以足迹必须整体驻留（见 {@code PlacementChunkGate}）。
+     * 此时若配置值低于足迹，{@link ChunkSupply#advance} 会在满载后一直让位，作业被锁死在「等配额」上
+     * 直到超时——那不是服主要的限流，而是一次假失败。真正的规模闸门是足迹本身，而足迹由蓝图尺寸决定。</p>
+     *
+     * <p>下限用<b>足迹列数</b>而不是「已登记列数」：登记是按需的，用后者会让上限随推进膨胀，等于没有上限。</p>
+     */
+    public ChunkSupplyLimits withResidentCeiling(int minimum) {
+        if (minimum <= maxResidentChunks) {
+            return this;
+        }
+        return new ChunkSupplyLimits(
+            chunksPerTick, minimum, chunkLoadTimeoutMillis, chunkLoadRetries, maxGeneratedChunks);
+    }
 }

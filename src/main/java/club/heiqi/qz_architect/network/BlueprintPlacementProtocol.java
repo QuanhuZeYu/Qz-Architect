@@ -158,6 +158,7 @@ public final class BlueprintPlacementProtocol {
         MALFORMED_BLUEPRINT(8),
         /** 层规格越界（尺寸一律由服务端按自己的变换结果解析）。 */
         OUT_OF_BOUNDS(9),
+        /** 区块提供者不可用（契约防御分支，经仓内唯一实现不可达）。 */
         CHUNK_UNLOADED(10),
         /** 目标位置已有非 air 方块且未开启强制覆盖。 */
         CONFLICT(11),
@@ -185,7 +186,21 @@ public final class BlueprintPlacementProtocol {
          *（把 A 格搬到 B 格、而 B 格还没搬走 ⇒ B 的内容被覆盖，且两格此后都只留下一份）。
          * 给不出单一正确解的操作不该被受理——玩家可以分几步移到不相交的位置。</p>
          */
-        MOVE_OVERLAP(20);
+        MOVE_OVERLAP(20),
+        /**
+         * 目标区块反复准备不成（读取或生成失败）。
+         *
+         * <p><b>为什么细分</b>：放置侧与创建侧共用同一份区块可用性语义（用户 2026-09-19 裁定 ②），而原来
+         * 那一个 {@code CHUNK_UNLOADED} 同时兼任「没加载」「读不出来」「等超时」「超生成限额」四种语义——
+         * 玩家只能翻日志才知道是哪一种（裁定 ③「需要报告失败和原因，追踪它」）。下面三个码与捕获侧同名同义，
+         * 映射表由 {@code PlacementChunkGate} 与 {@code CaptureJob} 各自持有：两个协议各有自己的枚举类型，
+         * 共用的是语义而不是代码。</p>
+         */
+        CHUNK_READ_FAILED(21),
+        /** 目标区块在 {@code chunkLoadTimeoutMillis} 内没能准备好。 */
+        CHUNK_LOAD_TIMEOUT(22),
+        /** 放置需要新生成的地形超出 {@code maxGeneratedChunks}。 */
+        CHUNK_BUDGET_EXCEEDED(23);
 
         private final int code;
 

@@ -578,6 +578,105 @@ public class PlacementPlatformWiringTest {
     }
 
     /**
+     * <b>受理期不得再按「目标区块全在内存」一票否决</b>。
+     *
+     * <p>实机回归：501×92×501 的投影覆盖 1024 个区块列，而玩家周围只加载了 625 列，旧实现在受理点
+     * 直接回 {@code CHUNK_UNLOADED}——巨构永远放不下。缺列不是「拒绝受理」的理由，而是「还没轮到」：
+     * 区块由 {@code PlacementChunkGate} 在执行期备齐（下一条用例钉它真的会等而不是失败）。</p>
+     */
+    @Test
+    public void fillIsAcceptedEvenWhenTheTargetChunksAreNotLoaded() throws Exception {
+        File dir = temporaryDirectory();
+        ShellWorld world = world(0, dir, false);
+        ShellPlayer player = player(server("tester"), world, "tester", 0);
+        ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
+        useWorldDirectory(dir);
+
+        ReceiptRecorder created = new ReceiptRecorder();
+        manager().create(player, createRequest(0, false), created);
+        long id = created.receipt.getProjectionId();
+
+        ReceiptRecorder accepted = new ReceiptRecorder();
+        manager().operate(player, OperationRequest.fill(id, 9L), accepted);
+        assertEquals("目标区块没在内存里不是拒绝受理的理由", Status.SUCCESS, accepted.status());
+        assertEquals("受理后必须进入建造中（区块准备是建造过程的一部分）",
+            ProjectionState.BUILDING, projectionsOf(manager()).get(Long.valueOf(id)).getState());
+    }
+
+    /**
+     * <b>建造作业会等区块供给，而不是失败</b>：供给层还没备齐时每 tick 让出（游标不动、不发终态帧），
+     * 一旦列可读就自己接着跑到终态。
+     *
+     * <p>这条替代一次实机验证：真实服务端上「区块本来没加载 → 服务端自己加载 → 建造继续」要跑几分钟
+     * 才能确认，这里用提供者的开关在毫秒级钉住同一条语义（把它改回「一让出就失败」的写法，本用例会在
+     * 第 2 tick 就看到终态帧）。</p>
+     */
+    @Test
+    public void theJobWaitsUntilTheChunkSupplyPreparesTheFootprint() throws Exception {
+        File dir = temporaryDirectory();
+        ShellWorld world = world(0, dir, false);
+        ShellPlayer player = player(server("tester"), world, "tester", 0);
+        ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
+        useWorldDirectory(dir);
+        TerminalRecorder terminal = new TerminalRecorder();
+        setTerminalReceipt(terminal);
+
+        ReceiptRecorder created = new ReceiptRecorder();
+        manager().create(player, createRequest(0, false), created);
+        long id = created.receipt.getProjectionId();
+        ReceiptRecorder accepted = new ReceiptRecorder();
+        manager().operate(player, OperationRequest.fill(id, 9L), accepted);
+        assertEquals("前置：填充必须被受理", Status.SUCCESS, accepted.status());
+
+        for (int tick = 0; tick < 2; tick++) {
+            manager().onServerTick(tick());
+        }
+        assertNull("区块还没备齐时不得收口（让出不是失败）", terminal.receipt);
+        assertFalse("作业必须还在途", jobsOf(manager()).isEmpty());
+
+        // 等价于「服务端把这一列真正加载出来了」：提供者开始报「在内存里」
+        world.provider = chunkProvider(true);
+        for (int tick = 0; tick < 64; tick++) {
+            manager().onServerTick(tick());
+        }
+        assertNotNull("列可读之后必须自己跑到终态，而不是等玩家再点一次", terminal.receipt);
+        // 纯 JVM 里没有方块注册表：逐格状态解析解不出目标状态，建造只能以解析失败收口
+        assertEquals(Status.PLACEMENT_FAILED, terminal.receipt.getStatus());
+    }
+
+    /**
+     * <b>区块真的给不出来时必须报它自己的细分码</b>。
+     *
+     * <p>旧实现把「没加载 / 读不出 / 等超时 / 超生成限额」全塞进 {@code CHUNK_UNLOADED} 一个码里，
+     * 玩家只能翻日志才知道是哪一种（裁定 ③「需要报告失败和原因，追踪它」）。本用例钉住兜底映射：
+     * 供给层反复加载不成 ⇒ {@code CHUNK_READ_FAILED}，而不是笼统的 {@code CHUNK_UNLOADED}。</p>
+     */
+    @Test
+    public void anUnpreparableChunkIsReportedWithItsOwnCode() throws Exception {
+        File dir = temporaryDirectory();
+        ShellWorld world = world(0, dir, false);
+        ShellPlayer player = player(server("tester"), world, "tester", 0);
+        ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
+        useWorldDirectory(dir);
+        TerminalRecorder terminal = new TerminalRecorder();
+        setTerminalReceipt(terminal);
+
+        ReceiptRecorder created = new ReceiptRecorder();
+        manager().create(player, createRequest(0, false), created);
+        long id = created.receipt.getProjectionId();
+        ReceiptRecorder accepted = new ReceiptRecorder();
+        manager().operate(player, OperationRequest.fill(id, 9L), accepted);
+        assertEquals("前置：填充必须被受理", Status.SUCCESS, accepted.status());
+
+        for (int tick = 0; tick < 64; tick++) {
+            manager().onServerTick(tick());
+        }
+        assertNotNull("区块给不出来必须收口", terminal.receipt);
+        assertEquals(Status.CHUNK_READ_FAILED, terminal.receipt.getStatus());
+        assertTrue("收口后不得留在途作业", jobsOf(manager()).isEmpty());
+    }
+
+    /**
      * <b>再编辑：投影退回待填充，世界与材料都不动</b>（蓝图 §1.2）。
      *
      * <p>它同时钉住"建造中要先停执行器"：只把状态改回待填充而不拔执行器，执行器会继续写世界，
@@ -1451,9 +1550,10 @@ public class PlacementPlatformWiringTest {
         ReceiptRecorder removed = new ReceiptRecorder();
         manager().operate(player, OperationRequest.of(id, Operation.REMOVE), removed);
         assertEquals("前置：移除必须被受理", Status.SUCCESS, removed.status());
-        // 制造"清扫中途失败"：blockExists 从第 100 次调用起返回 false——失败发生在入口对齐
-        // 已经把生命周期推到写世界档**之后**，因此回滚链可达（P3b 形态，第 63 路建议的修法）
-        world.blockExistsFailsAfter = 100;
+        // 制造"清扫中途失败"：把区块提供者换成「这一列给不出来」——失败发生在入口对齐已经把生命周期
+        // 推到写世界档**之后**，因此回滚链可达（P3b 形态，第 63 路建议的修法）。
+        // 判据从「逐格 blockExists」换成「区块供给层备不齐列」：清扫现在问的是闸门，不再直接问世界。
+        world.provider = chunkProvider(false);
 
         for (int tick = 0; tick < 32; tick++) {
             manager().onServerTick(tick());
@@ -1461,7 +1561,7 @@ public class PlacementPlatformWiringTest {
 
         assertNotNull("必须有终态回执", terminal.receipt);
         assertEquals("清扫中途失败必须保留自己的失败码（回滚链真的跑过；删掉入口对齐会退化成 ROLLBACK_FAILED）",
-            Status.CHUNK_UNLOADED, terminal.receipt.getStatus());
+            Status.CHUNK_READ_FAILED, terminal.receipt.getStatus());
         assertTrue("作业必须结算", jobsOf(manager()).isEmpty());
     }
 
@@ -1666,14 +1766,6 @@ public class PlacementPlatformWiringTest {
         boolean ignoreMetadata;
         /** 是否忽略「写空气」（回滚的还原动作）：用于制造「回滚跑了但世界没还原」。 */
         boolean ignoreAirWrites;
-        /**
-         * 从第 N 次 {@code blockExists} 调用起返回 false（-1 ＝ 从不失败）：制造"清扫中途失败"。
-         *
-         * <p><b>必须由夹具显式赋值</b>：本类用 {@code Unsafe.allocateInstance} 构造，字段初始化器
-         * 不执行——留 0 会让所有用例的世界从第一次调用起就"区块不存在"。</p>
-         */
-        int blockExistsFailsAfter;
-        private int blockExistsCalls;
         /** 内存方块表：写入记录下来，读回同一份，好让「校验」相位真的能通过。 */
         java.util.Map<String, Block> blocks;
         java.util.Map<String, Integer> metadata;
@@ -1715,15 +1807,6 @@ public class PlacementPlatformWiringTest {
         @Override
         public TileEntity getTileEntity(int x, int y, int z) {
             return null;
-        }
-
-        @Override
-        public boolean blockExists(int x, int y, int z) {
-            blockExistsCalls++;
-            if (blockExistsFailsAfter >= 0 && blockExistsCalls > blockExistsFailsAfter) {
-                return false;
-            }
-            return true;
         }
 
         @Override
@@ -1914,7 +1997,6 @@ public class PlacementPlatformWiringTest {
         // （本用例第一版就栽在这里——air 默认 false，预检直接以 CONFLICT 收口而成功路径永远走不到；
         //  第二次栽在同一个坑上：笔者的台账里早已写过这条，仍然漏了两个集合字段）
         world.air = true;
-        world.blockExistsFailsAfter = -1;
         world.blocks = new java.util.HashMap<String, Block>();
         world.metadata = new java.util.HashMap<String, Integer>();
         ShellProvider provider = new ShellProvider();
