@@ -15,12 +15,7 @@ import club.heiqi.qz_architect.client.config.QzArchitectClientConfig;
 import club.heiqi.qz_architect.client.config.QzArchitectClientConfigSchema;
 import club.heiqi.qz_architect.client.placement.ClientPlacementSession;
 import club.heiqi.qz_architect.client.placement.PlacementGhostStats;
-import club.heiqi.qz_architect.client.placement.PlacementStatusKeys;
-import club.heiqi.qz_architect.client.placement.ProjectionConsole;
-import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.ProjectionReadout;
-import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.Progress;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.ResultDetail;
-import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.View;
 import club.heiqi.uilib.ui.event.UiKeyCodes;
 import club.heiqi.uilib.ui.reactive.Computed;
 import club.heiqi.uilib.ui.reactive.ReadableSignal;
@@ -33,7 +28,6 @@ import club.heiqi.uilib.ui.scene.control.SceneToast;
 import club.heiqi.uilib.ui.scene.control.SceneSegmented;
 import club.heiqi.uilib.ui.scene.control.SceneToggle;
 import club.heiqi.uilib.ui.scene.control.SceneTooltip;
-import club.heiqi.uilib.ui.scene.control.SceneVirtualGrid;
 import club.heiqi.uilib.ui.scene.host.AbstractSceneHostWidget;
 import club.heiqi.uilib.ui.scene.host.lwjgl.LwjglInputSource;
 import club.heiqi.uilib.ui.scene.host.lwjgl.LwjglStateReader;
@@ -128,27 +122,6 @@ public final class BlueprintPlacementScreen extends McScreenBridge {
                     return;
                 case UiAction.CANCEL:
                     controller.cancelPlacement();
-                    return;
-                case UiAction.FILL:
-                    controller.fillProjection();
-                    return;
-                case UiAction.CANCEL_PROJECTION:
-                    controller.cancelProjection();
-                    return;
-                case UiAction.REEDIT:
-                    controller.reeditProjection();
-                    return;
-                case UiAction.REMOVE_PROJECTION:
-                    controller.removeProjection();
-                    return;
-                case UiAction.BEGIN_MOVE:
-                    controller.beginMove();
-                    return;
-                case UiAction.SUBMIT_MOVE:
-                    controller.submitMove();
-                    return;
-                case UiAction.CANCEL_MOVE:
-                    controller.cancelMove();
                     return;
                 case UiAction.LAYER_AXIS:
                     surface.applyLayerAxis();
@@ -253,25 +226,12 @@ public final class BlueprintPlacementScreen extends McScreenBridge {
         private final Signal<String> ghostSummarySignal = Signal.create("");
         private final Signal<String> statusHintSignal = Signal.create("");
         private final Signal<String> limitSignal = Signal.create("");
-    private final Signal<String> progressSignal = Signal.create("");
     private final Signal<String> failureSignal = Signal.create("");
-    /** 投影控制台列表的数据源：key = 投影 id（keyed reconcile 据此复用行节点）。 */
-    private final Signal<List<SceneVirtualGrid.Item>> consoleItems = Signal.create(
-        java.util.Collections.<SceneVirtualGrid.Item>emptyList());
-    /** 列表的受控高亮：当前操作目标在列表中的下标，-1 表示没有目标。 */
-    private final Signal<Integer> consoleHighlight = Signal.create(Integer.valueOf(-1));
-    /** 移动模式的目标读数（空串 ＝ 没有在移动）。玩家拨的是<b>偏移量</b>，得让他看见它落到哪个坐标。 */
-    private final Signal<String> moveTargetSignal = Signal.create("");
 
     private final Signal<Integer> layerAxisIndex = Signal.create(Integer.valueOf(1));
     private final Signal<String> layerSignal = Signal.create("");
     private final List<String> layerAxisOptions = Arrays.asList("X", "Y", "Z");
 
-
-    /** 投影控制台列表：单列网格的单元尺寸与可见行数（行文本是单行读数）。 */
-    private static final int CONSOLE_CELL_WIDTH = 260;
-    private static final int CONSOLE_CELL_HEIGHT = 22;
-    private static final int CONSOLE_VISIBLE_ROWS = 4;
 
     private static final String[] LAYER_AXIS_LABELS = { "X", "Y", "Z" };
         private PlacementGhostStats lastGhostStats;
@@ -395,15 +355,6 @@ public final class BlueprintPlacementScreen extends McScreenBridge {
                 content.appendChild(section("qz_architect.placement.section.layer"));
                 content.appendChild(layerControls());
                 content.appendChild(sectionRule());
-                content.appendChild(section("qz_architect.placement.section.console"));
-                content.appendChild(BlueprintUi.text(
-                    runtime,
-                    ClientFeedback.describe("qz_architect.placement.console.hint"),
-                    SceneThemes.mutedForeground(runtime),
-                    11,
-                    16));
-                content.appendChild(projectionConsole());
-                content.appendChild(sectionRule());
                 content.appendChild(section("qz_architect.placement.section.server"));
                 content.appendChild(BlueprintUi.text(
                     runtime,
@@ -411,7 +362,6 @@ public final class BlueprintPlacementScreen extends McScreenBridge {
                     SceneThemes.mutedForeground(runtime),
                     11,
                     16));
-                content.appendChild(boundText(progressSignal, SceneThemes.mutedForeground(runtime), 12, 18));
                 content.appendChild(boundText(failureSignal, SceneThemes.warningText(runtime), 12, 18));
                 content.appendChild(statusCard());
             });
@@ -723,67 +673,6 @@ public final class BlueprintPlacementScreen extends McScreenBridge {
          * 同一套遍历机制、服务端执行体已就绪；缺的是拖动交互，因此面板上暂不给这个按钮——
          * 给一个按下去什么都不会发生的按钮比不给更糟。</p>
          */
-        private SceneNode projectionConsole() {
-            SceneNode column = SceneNode.column(8);
-            column.appendChild(consoleGrid());
-            column.appendChild(consoleButtons());
-            return column;
-        }
-
-        /**
-         * 投影列表：单列网格，一行一份投影；点击即把它设为当前操作目标。
-         *
-         * <p>高亮<b>受控</b>（外部信号）：当前目标由控制器决定（视图变化时的兜底或玩家点选），
-         * 让控件自管会出现"面板高亮一份、实际操作另一份"。</p>
-         */
-        private SceneNode consoleGrid() {
-            SceneVirtualGrid.Result grid = SceneVirtualGrid.create(runtime, new SceneVirtualGrid.Props(
-                consoleItems,
-                1,
-                CONSOLE_CELL_WIDTH,
-                CONSOLE_CELL_HEIGHT,
-                0,
-                4,
-                CONSOLE_VISIBLE_ROWS,
-                Signal.create(Boolean.TRUE),
-                item -> {
-                    if (item.key() instanceof Long) {
-                        controller.selectProjection(((Long) item.key()).longValue());
-                    }
-                },
-                consoleHighlight,
-                null,
-                null));
-            SceneNode root = grid.root();
-            root.setPreferredHeight(CONSOLE_CELL_HEIGHT * CONSOLE_VISIBLE_ROWS);
-            // 目标读数挂在列表下面：移动模式下它是唯一的"我要搬到哪"的反馈（列表只显示投影当前位置）
-            SceneNode column = SceneNode.column(4);
-            column.appendChild(root);
-            column.appendChild(boundText(moveTargetSignal, SceneThemes.foreground(runtime), 12, 18));
-            return column;
-        }
-
-        /** 四个操作入口：填充建造 / 再编辑 / 移除投影 / 取消投影，作用于列表里选中的那一份。 */
-        private SceneNode consoleButtons() {
-            SceneNode row = SceneNode.row(6);
-            row.setPreferredHeight(34);
-            mountButton(row, "qz_architect.placement.projection.fill_button", Signal.create(Boolean.TRUE),
-                new UiAction(UiAction.FILL, 0, 0, 0), 96);
-            mountButton(row, "qz_architect.placement.projection.reedit_button", Signal.create(Boolean.TRUE),
-                new UiAction(UiAction.REEDIT, 0, 0, 0), 96);
-            mountButton(row, "qz_architect.placement.projection.remove_button", Signal.create(Boolean.TRUE),
-                new UiAction(UiAction.REMOVE_PROJECTION, 0, 0, 0), 96);
-            mountButton(row, "qz_architect.placement.projection.move_button", Signal.create(Boolean.TRUE),
-                new UiAction(UiAction.BEGIN_MOVE, 0, 0, 0), 96);
-            mountButton(row, "qz_architect.placement.projection.move_confirm_button",
-                Signal.create(Boolean.TRUE), new UiAction(UiAction.SUBMIT_MOVE, 0, 0, 0), 96);
-            mountButton(row, "qz_architect.placement.projection.move_cancel_button",
-                Signal.create(Boolean.TRUE), new UiAction(UiAction.CANCEL_MOVE, 0, 0, 0), 96);
-            mountButton(row, "qz_architect.placement.projection.cancel_button", Signal.create(Boolean.TRUE),
-                new UiAction(UiAction.CANCEL_PROJECTION, 0, 0, 0), 96);
-            return row;
-        }
-
         private SceneNode actionButtons() {
             SceneNode row = SceneNode.row(8);
             row.setPreferredHeight(38);
@@ -1037,103 +926,15 @@ public final class BlueprintPlacementScreen extends McScreenBridge {
          * @param controller 放置控制器
          */
         void updateServerReadouts(ClientBlueprintPlacementController controller) {
-            setIfChanged(progressSignal, describeProgress(controller.getPlacementProgress()));
+            // 只剩"这次提交失败在哪一格"：投影列表与建造进度归投影面板（它有自己的入口），
+            // 会话面板的读数不该跟着服务端投影表走
             setIfChanged(failureSignal, describeFailure(controller.getLastFailureDetail()));
-            syncConsole(controller.getProjectionView(), controller.getCurrentProjectionId());
-        }
-
-        /**
-         * 把服务端视图同步进控制台列表与受控高亮。
-         *
-         * <p><b>内容不变就不写信号</b>：{@code SceneVirtualGrid} 按 key 做最小重建，但每帧都写一次新列表
-         * 会让它每帧比对（并可能重建行节点）。与 {@code setIfChanged} 同口径：先比值、再写信号。</p>
-         */
-        private void syncConsole(View view, long currentProjectionId) {
-            List<SceneVirtualGrid.Item> rows = new java.util.ArrayList<SceneVirtualGrid.Item>();
-            if (view != null) {
-                for (ProjectionReadout readout : view.getProjections()) {
-                    rows.add(new SceneVirtualGrid.Item(
-                        Long.valueOf(readout.getId()),
-                        null,
-                        rowText(readout)));
-                }
-            }
-            if (!rows.equals(consoleItems.get())) {
-                consoleItems.set(rows);
-            }
-            int highlight = ProjectionConsole.selectedIndex(view, currentProjectionId);
-            if (consoleHighlight.get().intValue() != highlight) {
-                // 与列表内容同口径：值没变就不写信号，免得每帧都触发一次重排检查
-                consoleHighlight.set(Integer.valueOf(highlight));
-            }
-            // 移动模式的目标坐标：列表显示的是投影<b>现在</b>在哪，目标只有这里能看到
-            String target = "";
-            if (controller.isMoving()) {
-                target = ClientFeedback.describe(
-                    "qz_architect.placement.console.move_target",
-                    Integer.valueOf(controller.getMoveTargetX()),
-                    Integer.valueOf(controller.getMoveTargetY()),
-                    Integer.valueOf(controller.getMoveTargetZ()));
-            }
-            setIfChanged(moveTargetSignal, target);
         }
 
         private static void setIfChanged(Signal<String> signal, String text) {
             if (!text.equals(signal.get())) {
                 signal.set(text);
             }
-        }
-
-        /**
-         * 列表行文本：把"该显示什么"（{@link ProjectionConsole}）翻成当前语言。
-         *
-         * <p><b>为什么文本拼接留在这一层</b>：格式化走 {@link ClientFeedback#describe}（全仓唯一的
-         * {@code I18n.format} 调用点），它需要客户端语言管理器——纯 JVM 里 {@code I18n.i18nLocale}
-         * 为 null 会直接抛 NPE，{@code describe} 负责把它降级成「键 + 参数」。判据留在无 i18n 的纯逻辑类里、
-         * 措辞留在 UI 层——与 {@code WorldModeReadout} 同一条分层。</p>
-         */
-        private static String rowText(ProjectionReadout readout) {
-            return ClientFeedback.describe(
-                "qz_architect.placement.console.row",
-                Long.valueOf(readout.getId()),
-                readout.getOwnerName(),
-                ClientFeedback.describe(PlacementStatusKeys.projectionStateKey(readout.getState())),
-                Long.valueOf(readout.getDone()),
-                Long.valueOf(readout.getTotal()),
-                materialsText(readout));
-        }
-
-        /**
-         * 材料读数：未统计 / 已备齐 / 还缺几种（三态由 {@link ProjectionConsole} 判定）。
-         *
-         * <p>只报"有材料"而不区分够不够，等于把判断推迟到玩家按下「填充建造」之后——
-         * 那正是"失败才知道缺什么"的最差时点。</p>
-         */
-        private static String materialsText(ProjectionReadout readout) {
-            if (ProjectionConsole.materialState(readout) == ProjectionConsole.MaterialState.UNKNOWN) {
-                return ClientFeedback.describe("qz_architect.placement.projection.materials_unknown");
-            }
-            StringBuilder text = new StringBuilder();
-            text.append(ProjectionConsole.materialState(readout) == ProjectionConsole.MaterialState.READY
-                ? ClientFeedback.describe("qz_architect.placement.projection.materials_ready")
-                : ClientFeedback.describe(
-                    "qz_architect.placement.projection.materials_short",
-                    Integer.valueOf(ProjectionConsole.missingKinds(readout))));
-            if (readout.isTruncated()) {
-                text.append(ClientFeedback.describe("qz_architect.placement.projection.materials_truncated"));
-            }
-            return text.toString();
-        }
-
-        private static String describeProgress(Progress progress) {
-            if (progress == null) {
-                return ClientFeedback.describe("qz_architect.placement.progress.idle");
-            }
-            return ClientFeedback.describe(
-                "qz_architect.placement.progress.line",
-                Long.valueOf(progress.getProjectionId()),
-                Long.valueOf(progress.getDone()),
-                Long.valueOf(progress.getTotal()));
         }
 
         private static String describeFailure(ResultDetail detail) {
@@ -1313,18 +1114,6 @@ public final class BlueprintPlacementScreen extends McScreenBridge {
         private static final int LAYER_AXIS = 11;
         private static final int LAYER_STEP = 12;
         private static final int LAYER_ALL = 13;
-        /** 投影级操作：填充建造（对当前投影）。 */
-        private static final int FILL = 14;
-        /** 投影级操作：取消投影（对当前投影）。 */
-        private static final int CANCEL_PROJECTION = 15;
-        private static final int REEDIT = 16;
-        private static final int REMOVE_PROJECTION = 17;
-        /** 投影级操作：进入移动模式（d-pad 改为拨动目标偏移）。 */
-        private static final int BEGIN_MOVE = 18;
-        /** 投影级操作：提交移动（把目标锚点与投影原姿态 / 层规格一起发给服务端）。 */
-        private static final int SUBMIT_MOVE = 19;
-        /** 投影级操作：退出移动模式（不发请求、世界不动）。 */
-        private static final int CANCEL_MOVE = 20;
 
         private final int type;
         private final int first;

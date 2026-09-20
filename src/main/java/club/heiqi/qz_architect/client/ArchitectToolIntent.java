@@ -24,6 +24,14 @@ public final class ArchitectToolIntent {
         ADVANCE_CAPTURE
     }
 
+    /** 右键<b>空气</b>要执行的动作。 */
+    public enum AirAction {
+        /** 切换世界内放置模式（没有会话时按既有流程打开档案）。 */
+        TOGGLE_WORLD_MODE,
+        /** 打开投影面板：已经放下的那几份蓝图。 */
+        OPEN_PROJECTIONS
+    }
+
     /**
      * @param worldModeActive 世界内放置模式是否已激活
      * @param sneaking        玩家是否潜行
@@ -34,5 +42,26 @@ public final class ArchitectToolIntent {
             return Action.TOGGLE_WORLD_MODE;
         }
         return sneaking ? Action.CANCEL_CAPTURE : Action.ADVANCE_CAPTURE;
+    }
+
+    /**
+     * 右键<b>空气</b>的归属：世界内模式优先，其次潜行 = 投影面板，否则世界内模式切换。
+     *
+     * <p>投影面板此前寄生在放置面板里，而那个面板要求"先挑一份蓝图进来"——玩家只是想看一眼已经放下的
+     * 投影材料够不够，也得先随便选一份本地蓝图。拆开这两件事只差一个不依赖会话的入口；挂在潜行上是因为
+     * 对空右键的非潜行语义早已确定是"世界内模式"（裁定④），不动它。</p>
+     *
+     * <p><b>世界内模式必须优先</b>，与 {@link #of} 同一条理由：那个模式里"右键 = 返回面板"是它唯一的
+     * 出口。潜行分掉这一下，玩家就会被关在里面没有任何回程方式——而这正是实机可感知的故障。</p>
+     *
+     * @param worldModeActive 世界内放置模式是否已激活
+     * @param sneaking        玩家是否潜行
+     * @return 该次右键空气的动作
+     */
+    public static AirAction ofAir(boolean worldModeActive, boolean sneaking) {
+        if (worldModeActive) {
+            return AirAction.TOGGLE_WORLD_MODE;
+        }
+        return sneaking ? AirAction.OPEN_PROJECTIONS : AirAction.TOGGLE_WORLD_MODE;
     }
 }

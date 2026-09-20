@@ -36,6 +36,7 @@ import club.heiqi.qz_architect.client.screen.BlueprintBrowserScreen;
 import club.heiqi.qz_architect.client.screen.BlueprintGroupScreen;
 import club.heiqi.qz_architect.client.screen.BlueprintNameScreen;
 import club.heiqi.qz_architect.client.screen.BlueprintPlacementScreen;
+import club.heiqi.qz_architect.client.screen.ProjectionConsoleScreen;
 import club.heiqi.qz_architect.integration.minecraft.LegacyBlockStateAdapter;
 import club.heiqi.qz_architect.network.BlueprintPlacementNetwork;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol;
@@ -1002,6 +1003,24 @@ public final class ClientBlueprintPlacementController {
         }
         final BlueprintPlacementScreen screen = new BlueprintPlacementScreen(this);
         placementScreen = screen;
+        UiScreenManager.getInstance().enqueue(new Runnable() {
+
+            @Override
+            public void run() {
+                minecraft.displayGuiScreen(screen);
+            }
+        });
+    }
+
+    /**
+     * 投影面板的入口：<b>不要求存在放置会话</b>。
+     *
+     * <p>它管的是"已经放下的那些蓝图"——列表、材料读数、填充建造、移动、再编辑、移除。这些操作全部
+     * 作用于服务端投影表，与本地有没有选蓝图毫无关系。此前它们只能从放置面板看见，而那个面板构造时
+     * {@code session == null} 直接抛，于是"看一眼已放下的投影材料够不够"变成了"先随便挑一份蓝图进来"。</p>
+     */
+    public void openProjectionConsole() {
+        final ProjectionConsoleScreen screen = new ProjectionConsoleScreen(this);
         UiScreenManager.getInstance().enqueue(new Runnable() {
 
             @Override

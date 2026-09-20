@@ -93,8 +93,23 @@ public final class ClientProxy extends CommonProxy {
      */
     @Override
     public void onArchitectToolUsed() {
-        if (placementController != null) {
-            placementController.toggleWorldMode();
+        if (placementController == null) {
+            return;
+        }
+        Minecraft mc = Minecraft.getMinecraft();
+        // 具名局部变量而不是内联表达式：这条装配线依赖 Minecraft 单例，纯 JVM 里驱动不到，
+        // 判定被抽成纯函数（ArchitectToolIntent.ofAir）才有用例；这里只负责把玩家状态喂给它。
+        boolean sneaking = mc.thePlayer != null && mc.thePlayer.isSneaking();
+        boolean worldModeActive = placementController.isWorldModeActive();
+        switch (ArchitectToolIntent.ofAir(worldModeActive, sneaking)) {
+            case OPEN_PROJECTIONS:
+                placementController.openProjectionConsole();
+                return;
+            case TOGGLE_WORLD_MODE:
+                placementController.toggleWorldMode();
+                return;
+            default:
+                throw new IllegalStateException("Unhandled architect tool air intent");
         }
     }
 
