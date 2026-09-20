@@ -1841,6 +1841,11 @@ public final class ServerProjectionRegistry {
         private long stageBudgetNanos = STAGE_BUDGET_NANOS;
         private final CellWorkBudget workBudget = new CellWorkBudget();
         private long actionableSlots;
+        /**
+         * 蓝图<b>非空</b>且「世界已经达成目标」的格数。用于把「无事可做的成功」与「蓝图本来就没内容」
+         * 分开：前者是玩家把建好的投影再填一次，应当成功收口；后者才是 {@code NOTHING_PLACEABLE}。
+         */
+        private long matchedContentSlots;
         private int unsupportedSkipped;
         private Stage lastProgressStage;
         private boolean lastProgressWaiting;
@@ -2175,7 +2180,13 @@ public final class ServerProjectionRegistry {
                 // 旧顺序对所有 non-force 非空气先报 CONFLICT，于是「已经建好一部分」的投影再次填充时
                 // 会在第一个已建成的格上被自己的成果挡住——补建永远走不到。
                 // 达成目标的格零写、零费、也不查编辑权限（它不需要再动世界）。
-                if (!matchesDesired(slot, x, y, z, true)) {
+                if (matchesDesired(slot, x, y, z, true)) {
+                    // 「世界已经达成蓝图」与「蓝图本来就没内容」必须分开：前者是一次无事可做的**成功**
+                    // （玩家把一份建好的投影再填一次），后者才是 NOTHING_PLACEABLE。只统计蓝图非空的格。
+                    if (!slot.getState().isEmpty()) {
+                        matchedContentSlots++;
+                    }
+                } else {
                     if (!projection.isForce() && !world.isAirBlock(x, y, z)) {
                         failAt(Status.CONFLICT, null, x, y, z);
                         return;
@@ -2205,6 +2216,13 @@ public final class ServerProjectionRegistry {
             }
             if (positionIndex == cursor.getVolume()) {
                 if (actionableSlots == 0L) {
+                    if (matchedContentSlots > 0L) {
+                        // 边界全匹配：这一轮没有任何要动的东西，但世界已经达成蓝图。这是一次
+                        // 「无事可做」的成功——不托管、不扣料、状态进 COMPLETE。玩家把建好的投影
+                        // 再填一次，不该收到「没有可放置方块」；那会同时把失败语义和状态档位一起搞错。
+                        complete(Status.SUCCESS);
+                        return;
+                    }
                     fail(Status.NOTHING_PLACEABLE, null);
                     return;
                 }

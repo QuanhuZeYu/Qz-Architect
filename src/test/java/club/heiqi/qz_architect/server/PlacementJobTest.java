@@ -281,7 +281,7 @@ public class PlacementJobTest {
      *
      * <p>旧顺序先对所有 non-force 非空气报 CONFLICT，于是「已经建好一部分」的投影再次填充时，会在
      * 第一个已建成的格上被自己的成果挡住——补建（重试补齐）永远走不到。修正后先判「这一格是不是已经
-     * 达成目标」：达成即跳过，于是这份投影的结论从 CONFLICT 变成 NOTHING_PLACEABLE（没有要放的东西）。</p>
+     * 达成目标」：达成即跳过；整份投影都达成时收口为「无事可做的成功」，而不是失败。</p>
      *
      * <p>变异实测：把判定顺序改回去（冲突检查在前），本条会看到 CONFLICT。</p>
      */
@@ -301,8 +301,8 @@ public class PlacementJobTest {
             state -> new ResolvedState(SHELL_BLOCK, 0), adapter);
         drive(job, 64);
 
-        Status status = (Status) readField(job, "failureStatus");
-        assertEquals("已达成目标不是冲突：整份投影没有要放的东西", Status.NOTHING_PLACEABLE, status);
+        assertEquals("世界已达成蓝图：这是一次无事可做的成功，不是 NOTHING_PLACEABLE",
+            Status.SUCCESS, recorder.status);
         assertEquals("零写入：预置的那格必须原样留着", 1, world.blocks.size());
         job.closeLedger();
     }
