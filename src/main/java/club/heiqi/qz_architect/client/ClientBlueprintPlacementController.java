@@ -5,7 +5,6 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
-import java.util.BitSet;
 import java.util.Collections;
 import java.util.List;
 import java.util.Objects;
@@ -23,6 +22,7 @@ import club.heiqi.qz_architect.client.config.QzArchitectClientConfig;
 import club.heiqi.qz_architect.client.placement.BlueprintFileLoader;
 import club.heiqi.qz_architect.client.placement.ClientPlacementSession;
 import club.heiqi.qz_architect.client.placement.ClientPlacementSession.CameraAngles;
+import club.heiqi.qz_architect.client.placement.PendingBlueprintUpload;
 import club.heiqi.qz_architect.client.placement.PlacementGhostStats;
 import club.heiqi.qz_architect.client.placement.PlacementOpenFailure;
 import club.heiqi.qz_architect.client.placement.PlacementStatusKeys;
@@ -41,7 +41,6 @@ import club.heiqi.qz_architect.network.BlueprintPlacementNetwork;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol;
 import club.heiqi.qz_architect.blueprint.placement.LayerSpan;
 import club.heiqi.qz_architect.blueprint.transfer.BlueprintDigest;
-import club.heiqi.qz_architect.blueprint.transfer.UploadPlan;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.CreateIntent;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.Operation;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.OperationRequest;
@@ -99,7 +98,7 @@ public final class ClientBlueprintPlacementController {
      * "别再发了"却不再交付，客户端只能等到超时，投影永远建不出来。</p>
      */
     private long nextRequestId = System.currentTimeMillis();
-    private PendingUpload pendingUpload;
+    private PendingBlueprintUpload pendingUpload;
 
     /**
      * 世界内放置模式（裁定④）：WASD 屏幕平面、滚轮视线进深，**唯一入口是建筑师工具物品**。
@@ -154,6 +153,13 @@ public final class ClientBlueprintPlacementController {
      * 总时限。超时后按提交失败收场，玩家可以立刻重来。</p>
      */
     private static final long UPLOAD_TOTAL_TIMEOUT_MILLIS = 120_000L;
+    /**
+     * 等待服务端对 begin 首次答复的上限。
+     *
+     * <p>窗口内的分片一律不发：服务端可能已经命中缓存，首批片会白跑一趟
+     * （见 {@link PendingBlueprintUpload}）。超时即降级为盲发——多传几片，好过答复丢失时卡死。</p>
+     */
+    private static final long UPLOAD_NEGOTIATION_TIMEOUT_MILLIS = 1_000L;
 
     public ClientBlueprintPlacementController(Minecraft minecraft) {
         this.minecraft = Objects.requireNonNull(minecraft, "minecraft");
@@ -695,7 +701,7 @@ public final class ClientBlueprintPlacementController {
                     : null,
                 BlueprintDigest.sha256(qzbp),
                 qzbp.length);
-            pendingUpload = new PendingUpload(intent, qzbp, System.currentTimeMillis());
+            pendingUpload = new PendingBlueprintUpload(intent, qzbp, System.currentTimeMillis());
             BlueprintPlacementNetwork.sendCreateIntent(intent);
         } catch (RuntimeException failure) {
             pendingUpload = null;
@@ -1116,20 +1122,12 @@ public final class ClientBlueprintPlacementController {
      * @param status 上传答复
      */
     public void onBlueprintUploadStatus(UploadStatus status) {
-        PendingUpload upload = pendingUpload;
-        if (upload == null || status == null || upload.intent.getRequestId() != status.getRequestId()) {
+        PendingBlueprintUpload upload = pendingUpload;
+        if (upload == null || status == null || upload.intent().getRequestId() != status.getRequestId()) {
             // 迟到的答复：本次提交已经结束，或已被新的提交取代
             return;
         }
-        upload.lastActivity = System.currentTimeMillis();
-        if (status.getState() == UploadStatus.STATE_DONE) {
-            upload.done = true;
-            return;
-        }
-        // 服务端的位图是权威：它没收到的就要重发，所以这里整份覆写而不是取并集。
-        // 取并集会让"发过但没到"的片永远不被补发——那正是丢包时上传卡死的原因。
-        upload.sent.clear();
-        upload.sent.or(status.received());
+        upload.onStatus(status, System.currentTimeMillis());
     }
 
     /**
@@ -1141,16 +1139,16 @@ public final class ClientBlueprintPlacementController {
      * @return 上传是否仍在进行（true 时本次提交的"等答复"计时让位给上传自己的节奏）
      */
     private boolean driveUpload() {
-        PendingUpload upload = pendingUpload;
+        PendingBlueprintUpload upload = pendingUpload;
         if (upload == null || session == null) {
             return false;
         }
-        if (upload.done) {
+        if (upload.isDone()) {
             // 字节已经在服务端了，接下来等创建回执；回执不来由本次提交的超时兜底
             return false;
         }
         long now = System.currentTimeMillis();
-        if (now - upload.startedAt > UPLOAD_TOTAL_TIMEOUT_MILLIS) {
+        if (upload.isExpired(now, UPLOAD_TOTAL_TIMEOUT_MILLIS)) {
             pendingUpload = null;
             session.endSubmit();
             lastFailureDetail = ResultDetail.none();
@@ -1158,70 +1156,30 @@ public final class ClientBlueprintPlacementController {
             refreshScreen("qz_architect.placement.result.submit_timeout");
             return false;
         }
-        if (now - upload.lastActivity > UPLOAD_PING_MILLIS) {
-            upload.lastActivity = now;
+        if (upload.isPingDue(now, UPLOAD_PING_MILLIS)) {
+            upload.markPing(now);
             try {
                 // 心跳：服务端用位图回答它收到了什么，客户端只补其中为 0 的片。
                 // 这条路在"全片已发出"之后仍然有效——服务端会话过期或片丢了都能就此恢复，
                 // 而不是让玩家干等到超时再手动重来。
-                BlueprintPlacementNetwork.sendCreateIntent(upload.intent);
+                BlueprintPlacementNetwork.sendCreateIntent(upload.intent());
             } catch (RuntimeException failure) {
                 QzArchitect.LOG.error("Could not resend the blueprint create intent", failure);
             }
             return true;
         }
+        // 协商窗口内这里恒为空：命中缓存时一片都不发，等答复就够了
+        List<ShardFrame> shards = upload.shardsToSend(now, SHARDS_PER_TICK, UPLOAD_NEGOTIATION_TIMEOUT_MILLIS);
         try {
-            sendNextShards(upload);
+            for (ShardFrame shard : shards) {
+                BlueprintPlacementNetwork.sendShard(shard);
+                upload.markSent(shard.getShardIndex(), now);
+            }
         } catch (RuntimeException failure) {
             // 单片送不出去不该终结整个上传：下一 tick 会再试（位图仍显示它缺）
             QzArchitect.LOG.error("Could not send a blueprint upload shard", failure);
         }
         return true;
-    }
-
-    private void sendNextShards(PendingUpload upload) {
-        UploadPlan plan = upload.intent.plan();
-        byte[] digest = upload.intent.getDigest();
-        int sent = 0;
-        for (int index = 0; index < plan.shardCount() && sent < SHARDS_PER_TICK; index++) {
-            if (upload.sent.get(index)) {
-                continue;
-            }
-            int offset = plan.offsetOf(index);
-            int length = plan.lengthOf(index);
-            byte[] payload = new byte[length];
-            System.arraycopy(upload.qzbp, offset, payload, 0, length);
-            BlueprintPlacementNetwork.sendShard(new ShardFrame(digest, index, payload));
-            upload.sent.set(index);
-            sent++;
-        }
-        if (sent > 0) {
-            upload.lastActivity = System.currentTimeMillis();
-        }
-    }
-
-    /**
-     * 一次进行中的上传。
-     *
-     * <p>{@code sent} 记的是"服务端已经收到的片"（以服务端位图为准），不是"客户端发出过的片"：
-     * 后者在丢包时会永远停在错误的状态，而断点续传要的正是"服务端还缺什么"。</p>
-     */
-    private static final class PendingUpload {
-
-        private final CreateIntent intent;
-        private final byte[] qzbp;
-        private final BitSet sent;
-        private final long startedAt;
-        private long lastActivity;
-        private boolean done;
-
-        private PendingUpload(CreateIntent intent, byte[] qzbp, long now) {
-            this.intent = intent;
-            this.qzbp = qzbp;
-            this.sent = new BitSet(intent.plan().shardCount());
-            this.startedAt = now;
-            this.lastActivity = now;
-        }
     }
 
     /**

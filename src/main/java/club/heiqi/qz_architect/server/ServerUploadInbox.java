@@ -4,9 +4,11 @@ import java.nio.file.Path;
 import java.security.MessageDigest;
 import java.util.Arrays;
 import java.util.BitSet;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.Set;
 
 import club.heiqi.qz_architect.QzArchitect;
 import club.heiqi.qz_architect.blueprint.transfer.BlueprintDigest;
@@ -80,6 +82,13 @@ public final class ServerUploadInbox<P> {
     private final Uplink<P> uplink;
     private final Map<String, Session> sessions = new LinkedHashMap<String, Session>();
     private final Map<String, Delivered> delivered = new LinkedHashMap<String, Delivered>();
+    /**
+     * 已经就"没有在途上传"警告过的归属者。
+     *
+     * <p>片会成百上千条地涌来（客户端在答复到达前就已开闸，或会话刚被超时清掉），逐片打日志能刷满
+     * 整屏；而这条路径要玩家做的事本来就是既定的——客户端重发 begin。下一次 begin 会把它清掉。</p>
+     */
+    private final Set<String> missingSessionWarned = new HashSet<String>();
 
     private ServerUploadInbox(UploadContentCache cache, Uplink<P> uplink) {
         this.cache = cache;
@@ -108,6 +117,7 @@ public final class ServerUploadInbox<P> {
         long now = System.currentTimeMillis();
         expireIdleSessions(now);
         String owner = uplink.ownerOf(player);
+        missingSessionWarned.remove(owner);
         UploadPlan plan = intent.plan();
 
         // 拼接结果只能是单块连续内存，只能寻址到 int：按业务结论当场拒绝，
@@ -218,8 +228,19 @@ public final class ServerUploadInbox<P> {
         String owner = uplink.ownerOf(player);
         Session session = sessions.get(owner);
         if (session == null) {
-            QzArchitect.LOG.warn(
-                "Discarding a blueprint shard from {}: no upload is in flight (it expired or was never begun)", owner);
+            Delivered last = delivered.get(owner);
+            if (last != null && Arrays.equals(last.digest, shard.getDigest())) {
+                // 刚交付完同一份内容：这批片是"答复还在路上"的必然产物，不是异常。
+                // 客户端在拿到答复前就已经开闸，命中缓存时它们注定白跑——静默丢弃即可。
+                return;
+            }
+            if (missingSessionWarned.add(owner)) {
+                QzArchitect.LOG.warn(
+                    "Discarding blueprint shards from {}: no upload is in flight"
+                        + " (it expired or was never begun); further shards from this player stay silent"
+                        + " until the next begin",
+                    owner);
+            }
             return;
         }
         if (!Arrays.equals(session.digest, shard.getDigest())) {

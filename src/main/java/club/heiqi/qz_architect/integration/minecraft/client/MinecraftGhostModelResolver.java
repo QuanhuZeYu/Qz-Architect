@@ -40,7 +40,14 @@ public final class MinecraftGhostModelResolver implements GhostModelResolver {
 
     private final LegacyBlockStateAdapter stateAdapter = new LegacyBlockStateAdapter();
     private final Set<BlueprintState> reportedFailures = new HashSet<BlueprintState>();
-    private final Set<BlueprintState> reportedUnsupported = new HashSet<BlueprintState>();
+    /**
+     * 已经报过"没有精确适配器"的 render type。
+     *
+     * <p><b>按 render type 而不是按状态去重</b>：状态去重虽然正确，却会让同一类方块逐个状态刷屏——
+     * 2026-09-20 实机一次预览打了 45 行 {@code No exact ghost adapter}，其中 8 行是不同 level 的岩浆，
+     * 而 {@link BlueprintState#toString()} 只打属性个数不打印属性值，读起来像同一行重复。</p>
+     */
+    private final Set<Integer> reportedUnsupported = new HashSet<Integer>();
     private BlueprintBlockAccess access;
     private GhostStateView accessStates;
 
@@ -105,8 +112,12 @@ public final class MinecraftGhostModelResolver implements GhostModelResolver {
                 supported = VanillaConnectedGhostModels.appendStainedGlassPane(
                     context, blockOutput, access, (BlockPane) block);
             } else {
-                if (reportedUnsupported.add(state)) {
-                    QzArchitect.LOG.info("No exact ghost adapter for render type {} ({})", renderType, state);
+                if (reportedUnsupported.add(Integer.valueOf(renderType))) {
+                    QzArchitect.LOG.info(
+                        "No exact ghost adapter for render type {} (first seen: {});"
+                            + " other states of this render type stay silent",
+                        Integer.valueOf(renderType),
+                        state);
                 }
                 return false;
             }
