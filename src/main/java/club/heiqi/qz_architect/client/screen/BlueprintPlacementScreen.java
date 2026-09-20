@@ -44,7 +44,6 @@ import club.heiqi.uilib.ui.scene.theme.SceneSurfaceStyle;
 import club.heiqi.uilib.ui.scene.theme.SceneTheme;
 import club.heiqi.uilib.ui.scene.theme.SceneThemes;
 import club.heiqi.uilib.ui.screen.McScreenBridge;
-import net.minecraft.client.resources.I18n;
 
 /** Transparent modal placement console anchored to the right edge of the world view. */
 public final class BlueprintPlacementScreen extends McScreenBridge {
@@ -1060,8 +1059,9 @@ public final class BlueprintPlacementScreen extends McScreenBridge {
         /**
          * 列表行文本：把"该显示什么"（{@link ProjectionConsole}）翻成当前语言。
          *
-         * <p><b>为什么文本拼接留在这一层</b>：{@code I18n.format} 需要客户端语言管理器，纯 JVM 里
-         * {@code I18n.i18nLocale} 为 null 会直接抛 NPE（实测）。判据留在无 i18n 的纯逻辑类里、
+         * <p><b>为什么文本拼接留在这一层</b>：格式化走 {@link ClientFeedback#describe}（全仓唯一的
+         * {@code I18n.format} 调用点），它需要客户端语言管理器——纯 JVM 里 {@code I18n.i18nLocale}
+         * 为 null 会直接抛 NPE，{@code describe} 负责把它降级成「键 + 参数」。判据留在无 i18n 的纯逻辑类里、
          * 措辞留在 UI 层——与 {@code WorldModeReadout} 同一条分层。</p>
          */
         private static String rowText(ProjectionReadout readout) {

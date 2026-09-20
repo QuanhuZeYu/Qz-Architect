@@ -42,7 +42,8 @@ public final class CaptureSupplyReadout {
     private CaptureSupplyReadout() {}
 
     /**
-     * 语言键格式化端口（生产实现是 {@code I18n::format}，用例注入记录器）。
+     * 语言键格式化端口（生产实现是 {@code ClientFeedback::describe}——全仓唯一的 {@code I18n.format}
+     * 调用点，见该类注释；用例注入记录器）。
      */
     public interface Text {
 

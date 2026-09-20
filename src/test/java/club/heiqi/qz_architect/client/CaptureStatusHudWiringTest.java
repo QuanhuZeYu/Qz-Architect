@@ -149,6 +149,10 @@ public class CaptureStatusHudWiringTest {
      * 这条模板自检把「模板与调用点对不上」变成一条会红的用例。</p>
      *
      * <p>只检查个数，不检查语义（占位符是不是放在了正确的位置上，只有实机看得出）。</p>
+     *
+     * <p><b>它守的是模板一侧，不是调用点一侧</b>（第 82 路 F82-3 实测的边界）：这张表与调用点是两份
+     * 各自维护的数据，所以「调用点少传一个实参」它抓不到——删掉 {@code hud.preview} 的第 5 个实参时
+     * 本用例全绿。那一侧的防线在 {@code CaptureStatusLineTextTest}：驱动生产方法并逐字符断言渲染结果。</p>
      */
     @Test
     public void hudTemplatesMatchTheirCallSiteArgumentCounts() {
@@ -173,41 +177,93 @@ public class CaptureStatusHudWiringTest {
         }
     }
 
+    /** 哑元轮换表：覆盖 Java 格式化器的各大转换类别（整数 / 长整 / 浮点 / 日期 / 通用）。 */
+    private static final Object[] DUMMY_SAMPLES = {
+        Integer.valueOf(1), Long.valueOf(1L), Double.valueOf(1.0), new java.util.Date(0L), "s" };
+
     /**
      * 模板所需的实参个数——<b>用 {@code String.format} 自己判定</b>，不用正则数占位符。
      *
-     * <p>第 82 路 F82-6 实测：正则与 Java 的真实语义有两类偏差——{@code %%s} 被误报成一个占位符
+     * <p>第 82 路 F82-5 实测：正则与 Java 的真实语义有两类偏差——{@code %%s} 被误报成一个占位符
      * （实际不消耗参数）、{@code %x}/{@code %b}/{@code %tY} 被漏报（实际消耗参数）。漏报会产出<b>假绿</b>：
      * 模板多一个 {@code %x} 而实参没跟上，正则数出来仍然是「个数相符」。</p>
      *
-     * <p>这里的做法是「找最小的、能让 format 成功的实参个数」：多余参数会被 format 忽略，所以第一个
-     * 不抛 {@code MissingFormatArgumentException} 的个数就是它真正需要的个数。解析交给 Java 自己的
-     * 格式化器，语义不可能与运行时不一致。</p>
+     * <p>做法是「找最小的、能让 format 成功的实参个数」：多余参数会被 format 忽略，所以第一个不抛
+     * {@code MissingFormatArgumentException} 的个数就是它真正需要的个数。<b>哑元必须轮换类型</b>——
+     * 第 83 路 F83-1 实测：只用 {@code Integer} 时 {@code %e}/{@code %g}/{@code %a}/{@code %tY} 会抛
+     * {@code IllegalFormatConversionException} 而被误判成「模板非法」，与「用 Java 自己的格式化器
+     * 判定」这句承诺矛盾——它其实<b>依赖实参类型</b>。</p>
+     *
+     * <p><b>「判不出来」与「模板非法」分开</b>：所有哑元类型都失败时，只有确认存在<b>未知转换符</b>
+     * （与实参类型无关的结构错误）才返回 -1；其余情况抛 {@link AssertionError}——把「哑元覆盖不到」
+     * 说成「模板非法」，会让人朝完全错误的方向排查。</p>
      *
      * @return 所需实参个数；模板本身非法（如 {@code %q}）时返回 -1
      */
     private static int requiredArguments(String template) {
+        int fewest = -1;
+        for (Object sample : DUMMY_SAMPLES) {
+            int count = smallestCountThatFormats(template, sample);
+            if (count >= 0 && (fewest < 0 || count < fewest)) {
+                fewest = count;
+            }
+        }
+        if (fewest >= 0) {
+            return fewest;
+        }
+        if (hasUnknownConversion(template)) {
+            return -1;
+        }
+        throw new AssertionError("模板的转换符组合超出哑元类型的覆盖范围，无法判定所需实参个数"
+            + "（这不是「模板非法」的判定）：" + template);
+    }
+
+    /** 用同一种类型的哑元填满参数，找最小的成功个数；这种类型满足不了模板时返回 -1。 */
+    private static int smallestCountThatFormats(String template, Object sample) {
         for (int count = 0; count <= 32; count++) {
-            Object[] dummy = new Object[count];
-            java.util.Arrays.fill(dummy, Integer.valueOf(1));
             try {
-                String.format(template, dummy);
+                String.format(template, filled(count, sample));
                 return count;
-            } catch (java.util.MissingFormatArgumentException needsMore) {
+            } catch (java.util.MissingFormatArgumentException needsMoreArguments) {
                 // 还差参数，继续加
-            } catch (java.util.IllegalFormatException malformed) {
+            } catch (java.util.IllegalFormatException thisSampleTypeDoesNotFit) {
                 return -1;
             }
         }
         return -1;
     }
 
+    /** 未知转换符（如 {@code %q}）与实参类型无关，属模板自身的结构错误。 */
+    private static boolean hasUnknownConversion(String template) {
+        for (Object sample : DUMMY_SAMPLES) {
+            try {
+                String.format(template, filled(32, sample));
+                return false;
+            } catch (java.util.UnknownFormatConversionException unknownConversion) {
+                return true;
+            } catch (java.util.IllegalFormatException typeOrArgumentDependent) {
+                // 换下一种哑元
+            }
+        }
+        return false;
+    }
+
+    private static Object[] filled(int count, Object sample) {
+        Object[] dummy = new Object[count];
+        java.util.Arrays.fill(dummy, sample);
+        return dummy;
+    }
+
     /**
      * <b>全量语言键自检</b>：每个键的模板都必须是合法的 Java 格式串。
      *
      * <p>这是上一条的补充——上一条只覆盖 6 个硬编码的 HUD 键，而仓内有 258 个键。这里对每个键问一次
-     * 「用 {@code requiredArguments} 算出的个数去 format，会不会出 {@code Format error}」，把整份语言
-     * 文件里「模板自身写坏」（占位符拼错、格式串非法）的键一次扫出来。</p>
+     * 「{@code requiredArguments} 能不能算出它需要的实参个数」，把整份语言文件里「模板自身写坏」
+     * （未知转换符、格式串非法）的键一次扫出来。</p>
+     *
+     * <p>两种红要分开读：断言失败（返回 -1）＝模板含<b>未知转换符</b>这类与实参无关的结构错误；
+     * 抛 {@link AssertionError} ＝ 模板的转换符组合超出哑元覆盖范围（见 {@code requiredArguments}）——
+     * 后者不代表模板非法，而是本自检需要扩哑元表。</p>
      */
     @Test
     public void everyLanguageTemplateIsAWellFormedFormatString() {
@@ -221,23 +277,30 @@ public class CaptureStatusHudWiringTest {
         }
     }
 
+    /**
+     * 读语言表——<b>用生产解析器</b>，不自己解析。
+     *
+     * <p>第 83 路 F83-7 实测：手写 {@code key=value} 解析漏掉了装载期的
+     * {@code %(\\d+\\$)?[\\d\\.]*[df]} → {@code %$1s} 改写（{@code %d} / {@code %5.2f} 会变成
+     * {@code %s}），于是用例验的模板与玩家看到的模板不是同一个串。而 1.7.10 里这条规则本来就有
+     * <b>两份实现</b>（{@code StringTranslate.parseLangFile} 与 {@code Locale.loadLocaleData}，字节码逐指令
+     * 同形），这里用公开的那一份——再写第三份必然继续漂移。</p>
+     */
     private static Map<String, String> loadLocale(String locale) {
-        Map<String, String> entries = new LinkedHashMap<String, String>();
-        try (java.io.BufferedReader reader = new java.io.BufferedReader(new java.io.InputStreamReader(
-            CaptureStatusHudWiringTest.class.getResourceAsStream(
-                "/assets/qz_architect/lang/" + locale + ".lang"),
-            java.nio.charset.StandardCharsets.UTF_8))) {
-            String line;
-            while ((line = reader.readLine()) != null) {
-                int split = line.indexOf('=');
-                if (split > 0) {
-                    entries.put(line.substring(0, split).trim(), line.substring(split + 1));
-                }
-            }
-        } catch (java.io.IOException failure) {
-            throw new AssertionError("读取语言文件失败：" + locale, failure);
+        java.io.InputStream stream = CaptureStatusHudWiringTest.class.getResourceAsStream(
+            "/assets/qz_architect/lang/" + locale + ".lang");
+        if (stream == null) {
+            throw new AssertionError("找不到语言文件：" + locale);
         }
-        return entries;
+        try {
+            return net.minecraft.util.StringTranslate.parseLangFile(stream);
+        } finally {
+            try {
+                stream.close();
+            } catch (java.io.IOException closeFailure) {
+                // 内容已经读完；关流失败不影响断言
+            }
+        }
     }
 
     /**
