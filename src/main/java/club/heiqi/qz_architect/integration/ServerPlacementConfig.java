@@ -27,9 +27,10 @@ import club.heiqi.qz_architect.blueprint.io.BlueprintDecodePolicy;
  * maxTotalProperties/maxDiscreteYawSteps/maxTileEntityPayloadBytes/maxDecompressedTileEntityPayloadBytes
  * （默认同 {@link BlueprintDecodePolicy#defaultPolicy()}，即各项取值域上限、<b>默认不设卡</b>——用户
  * 2026-09-19 裁定「默认下可创建大小 == 可放置大小，且都是几乎无上限水平」）；以及区块供给层的五个键
- * chunksPerTick（默认 8，每 tick 最多新发起的区块准备次数）、maxResidentChunks（默认 256，本作业同时
- * 持有的自加载区块上限）、chunkLoadTimeoutMillis（默认 30000，单条需求超时）、chunkLoadRetries（默认 3，
- * 加载失败后的重试次数）、maxGeneratedChunks（默认 Integer.MAX_VALUE，单次捕获允许新生成的区块数上限）。
+ * chunksPerTick（默认 8，每 tick 最多新发起的区块准备次数）、maxResidentChunks（默认 256，**捕获**作业同时
+ * 持有的自加载区块上限；放置作业的工作集是投影足迹，该键在放置路径不生效）、chunkLoadTimeoutMillis（默认 30000，
+ * 单条需求超时）、chunkLoadRetries（默认 3，加载失败后的重试次数）、maxGeneratedChunks
+ * （默认 Integer.MAX_VALUE，单次捕获允许新生成的区块数上限）。
  * 所有键均开放上调；调大即自觉放宽对应资源限制，风险由服务器运维承担。</p>
  *
  * <p><b>maxQzbpBytes 与传输层是两回事</b>：UILib 的普通逻辑消息上限（16MiB）与 stream 大内容上限

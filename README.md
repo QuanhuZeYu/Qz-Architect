@@ -92,7 +92,7 @@ Qz-Architect 是面向 `Minecraft 1.7.10 + Forge 10.13.4.1614 + GTNH` 的**蓝�
 | `server.maxDecompressedTileEntityPayloadBytes` | 4194304 | 单个 TileEntity NBT 解压后字节上限 |
 | `server.cellsPerShard` | 64 | 捕获传输的片上界：每片最多承载多少个 16³ cell |
 | `server.chunksPerTick` | 8 | 每次服务端 tick 最多新发起几次区块准备（区块加载是同步阻塞的，所以它等于「每 tick 愿意为蓝图作业顿多久」） |
-| `server.maxResidentChunks` | 256 | 一次蓝图作业最多同时持有多少个「为它自己加载的」区块（按逻辑记账，不含世界原本加载的） |
+| `server.maxResidentChunks` | 256 | 一次**捕获**作业最多同时持有多少个「为它自己加载的」区块（按逻辑记账，不含世界原本加载的）。**放置作业不适用**：它的工作集就是投影足迹（线性序 Y 外层，同一列每个 Y 层都要再碰），足迹整体驻留，节流由 `chunksPerTick` 承担，作业启动时超额会留 WARN |
 | `server.chunkLoadTimeoutMillis` | 30000 | 单个区块从「这次作业需要它」到「必须给出结论」的毫秒上限，超时即失败并指出是哪一个区块 |
 | `server.chunkLoadRetries` | 3 | 单个区块加载不成后的自动重试次数（首次尝试之外，即最多试 4 次） |
 | `server.maxGeneratedChunks` | 2147483647 | 一次捕获最多允许新生成多少个区块（默认不额外设卡；生成过的地形会永久留在世界里） |

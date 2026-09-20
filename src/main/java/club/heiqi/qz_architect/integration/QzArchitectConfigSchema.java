@@ -273,9 +273,10 @@ public final class QzArchitectConfigSchema {
                 .integer(MAX_RESIDENT_CHUNKS)
                     .defaultValue(Long.valueOf(ServerPlacementConfig.DEFAULT_MAX_RESIDENT_CHUNKS))
                     .label(MAX_RESIDENT_CHUNKS)
-                    .helper("一次蓝图作业最多同时持有多少个「为它自己加载的」区块，默认 256；按逻辑记账"
+                    .helper("一次捕获作业最多同时持有多少个「为它自己加载的」区块，默认 256；按逻辑记账"
                             + "（读完一个立即释放一个），既不含世界原本就加载的区块，也不受出生点保护区影响，"
-                            + "所以不会因为选区压在出生点附近就永远等不到配额")
+                            + "所以不会因为选区压在出生点附近就永远等不到配额；放置作业的工作集是投影足迹本身"
+                            + "（同一列每个 Y 层都要再碰），按足迹整体驻留，该键在放置路径不生效，超额时留 WARN")
                     .build()
                 .integer(CHUNK_LOAD_TIMEOUT_MILLIS)
                     .defaultValue(Long.valueOf(ServerPlacementConfig.DEFAULT_CHUNK_LOAD_TIMEOUT_MILLIS))

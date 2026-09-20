@@ -628,6 +628,10 @@ public class PlacementPlatformWiringTest {
         manager().operate(player, OperationRequest.fill(id, 9L), accepted);
         assertEquals("前置：填充必须被受理", Status.SUCCESS, accepted.status());
 
+        // 2 tick 的窗口对着「首次触碰才登记」这一条：第 1 tick 只登记需求（那时供给层还是空的），
+        // 之后每 tick 重试一次，而供给层要到第 chunkLoadRetries+2 次 advance 才判 READ_FAILED
+        // （默认 3 ⇒ 第 5 tick）。实测口径：把 DEFAULT_CHUNK_LOAD_RETRIES 改成 1（配置层允许的最小值）
+        // 本条仍绿，改成 0（低于配置下限、真实路径不可达）才红——所以窗口不依赖默认值，只依赖下限 ≥ 1。
         for (int tick = 0; tick < 2; tick++) {
             manager().onServerTick(tick());
         }

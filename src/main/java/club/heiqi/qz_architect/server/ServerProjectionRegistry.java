@@ -2194,6 +2194,12 @@ public final class ServerProjectionRegistry {
                     positionIndex++;
                     continue;
                 }
+                if (!chunks.ready(x, z)) {
+                    // 终局化同样读写世界（getBlock / setBlockMetadataWithNotify / applyTileEntity）：区块
+                    // 没轮到就让出本 tick。第 92 路审查实测，这一相位此前是唯一没有闸门的读写相位
+                    stalled = true;
+                    return;
+                }
                 ResolvedState desired = desired(slot);
                 if (world.getBlock(x, y, z) != desired.getBlock()) {
                     fail(Status.PLACEMENT_FAILED, null);
@@ -2231,8 +2237,8 @@ public final class ServerProjectionRegistry {
                 int z = worldZ(positionIndex);
                 if (!chunks.ready(x, z)) {
                     // 校验同样要读世界：区块没轮到就让出本 tick。原来这里问的是 world.blockExists，
-                    // 而它在判据之前就已读过方块（matchesDesired / matchesStable）——读一个已卸载的
-                    // 区块会让原版当场造一个空区块写进 chunkMapping，校验会对着空气下判据
+                    // 而它在判据之前就已读过方块（matchesDesired / matchesStable）——服务端读一个已卸载
+                    // 的区块会惰性同步加载它，等于绕开 chunksPerTick 节流（机制见 PlacementChunkGate）
                     stalled = true;
                     return;
                 }

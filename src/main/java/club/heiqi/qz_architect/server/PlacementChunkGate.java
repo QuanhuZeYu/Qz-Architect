@@ -3,7 +3,9 @@ package club.heiqi.qz_architect.server;
 import java.util.LinkedHashMap;
 import java.util.Map;
 
+import club.heiqi.qz_architect.QzArchitect;
 import club.heiqi.qz_architect.blueprint.placement.PlacementBounds;
+import club.heiqi.qz_architect.integration.ServerPlacementConfig;
 import club.heiqi.qz_architect.integration.minecraft.MinecraftChunkSupplyPlatform;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.Status;
 import net.minecraft.world.WorldServer;
@@ -32,10 +34,21 @@ import net.minecraft.world.WorldServer;
  *
  * <h3>为什么每次触碰都要复检</h3>
  *
- * <p>{@link ChunkSupply} 的结论是「当下可用性」，但一列被判 READY 之后供给层不会再复检它，而原版仍可能
- * 把这一列卸掉（玩家走开、跨维度传送触发 {@code unloadAllChunks}）。此时若直接读世界，原版会
- * <b>当场造一个空区块写进 chunkMapping</b>——读出来是空气、回滚依据也记成空气，那是世界数据缺陷而不是
- * 一次失败。所以 {@link #ready} 在放行前用 {@code platform.loaded} 复检一次，发现掉了就把它退回重新登记。</p>
+ * <p>{@link ChunkSupply} 的结论是「当下可用性」，但一列被判 READY 之后供给层不会再复检它，而原版仍会
+ * 把这一列卸掉：<b>自动存档每 900 tick（45 s）就把「没有玩家在看」的已加载列标记卸载</b>
+ * （{@code MinecraftServer.saveAllWorlds(true)} → {@code WorldServer.saveAllChunks} 末尾对每个未被
+ * 玩家观看的已加载列调 {@code unloadChunksIfNotNearSpawn} → {@code unloadQueuedChunks} 每 tick 真卸
+ * 最多 100 列）；玩家走开、跨维度传送同样会。所以 {@link #ready} 在放行前用 {@code platform.loaded}
+ * 复检一次，发现掉了就把它退回重新登记。</p>
+ *
+ * <p><b>复检防的不是「读到空气」（第 92 路审查订正）</b>：服务端读一个已卸载的区块会<b>惰性同步加载</b>
+ * 它——{@code ChunkProviderServer.provideChunk} 在 {@code loadChunkOnProvideRequest}（默认 true）下
+ * 走 {@code loadChunk}（读盘或当场生成），{@code defaultEmptyChunk} 只在 {@code findingSpawnPoint}
+ * 或该开关关掉时返回，<b>而且不写进 loadedChunkHashMap</b>。「读到空气」是客户端形状
+ * （{@code ChunkProviderClient.provideChunk} 给的是共享的 {@code blankChunk}），不是服务端这里。
+ * 复检的真实价值有两条：①<b>惰性加载绕不过节流</b>——不先复检的话，逐格读世界会在一次 tick 里同步
+ * 读盘/生成任意多列，{@code chunksPerTick} 这个「每 tick 愿意顿多久」的旋钮当场失效；②本作业的
+ * 「谁加载的」记账（{@code ours}）会失真，而释放时的<b>不污染纪律</b>正是靠它。</p>
  */
 final class PlacementChunkGate {
 
@@ -77,6 +90,16 @@ final class PlacementChunkGate {
         long depth = (long) maxChunkZ - (long) minChunkZ + 1L;
         long total = width * depth;
         int columns = total > Integer.MAX_VALUE ? Integer.MAX_VALUE : (int) total;
+        int configured = ServerPlacementConfig.getMaxResidentChunks();
+        if (columns > configured) {
+            // 这一条必须留痕（第 92 路审查 I4）：放置路径按足迹整体驻留，配置的持有限额在本路径不生效
+            // （见 withResidentCeiling）。不静默改掉运维设的值——巨构的驻留量等于足迹，运维要能在日志里
+            // 看到自己那个旋钮被绕过了、绕过了多少。
+            QzArchitect.LOG.warn(
+                "Blueprint placement footprint is {} chunk column(s), above maxResidentChunks={};"
+                    + " placement keeps its whole footprint resident, so that limit does not apply here",
+                Integer.valueOf(columns), Integer.valueOf(configured));
+        }
         return new PlacementChunkGate(platform, supply, columns);
     }
 
