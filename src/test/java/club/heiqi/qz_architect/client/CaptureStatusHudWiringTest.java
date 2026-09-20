@@ -193,6 +193,15 @@ public class CaptureStatusHudWiringTest {
     private static final int MAX_ARGUMENTS = 256;
 
     /**
+     * 结构判定时先填充多少个哑元。
+     *
+     * <p>与 {@link #MAX_ARGUMENTS} 值相同但<b>语义不同</b>（第 86 路 F86-6 指出一个常量担了两个语义）：
+     * 前者是「逐 count 试到哪」的上界，这里是「判结构错误前先给足参数」的填充数。它必须 ≥ 前者，
+     * 否则「参数不够」会被误读成结构错误——那正是第 85 路 F85-3 的形态。</p>
+     */
+    private static final int STRUCTURE_PROBE_ARGUMENTS = MAX_ARGUMENTS;
+
+    /**
      * 模板所需的实参个数——<b>用 {@code String.format} 自己判定</b>，不用正则数占位符。
      *
      * <p>第 82 路 F82-5 实测：正则与 Java 的真实语义有两类偏差——{@code %%s} 被误报成一个占位符
@@ -252,7 +261,8 @@ public class CaptureStatusHudWiringTest {
 
     /**
      * 模板自身结构性错误（与实参类型无关）：未知转换符（{@code %q}）、没有前置参数的相对索引
-     * （{@code %<s}）、索引与非索引混用等。
+     * （{@code %<s}）、非法索引（{@code %0$s}）等。（旧注释此处举过「索引与非索引混用」，第 86 路实测
+     * 在 JDK 25 下不成立——{@code %s %1$s} 与 {@code %1$s %s} 都合法，已删。）
      *
      * <p>判据是「换遍哑元类型，有没有谁抛出<b>非</b> {@code IllegalFormatConversionException} 的格式化
      * 异常」——类型不匹配会随哑元类型改变而消失，结构错误不会。第 84 路 F84-4 实测：上一版只认
@@ -262,7 +272,7 @@ public class CaptureStatusHudWiringTest {
     private static boolean isStructurallyInvalid(String template) {
         for (Object sample : DUMMY_SAMPLES) {
             try {
-                String.format(template, filled(MAX_ARGUMENTS, sample));
+                String.format(template, filled(STRUCTURE_PROBE_ARGUMENTS, sample));
                 return false;
             } catch (java.util.IllegalFormatConversionException typeMismatch) {
                 // 类型不匹配与结构无关，换下一种哑元
