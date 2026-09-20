@@ -4,6 +4,7 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Objects;
 
+import club.heiqi.qz_architect.QzArchitect;
 import club.heiqi.qz_architect.blueprint.model.BlueprintHeader;
 import club.heiqi.qz_architect.blueprint.placement.PlacementBounds;
 import club.heiqi.qz_architect.blueprint.transform.OrthogonalTransform;
@@ -73,70 +74,92 @@ public final class BlueprintPlacementScreen extends McScreenBridge {
         if (action == null) {
             return;
         }
-        switch (action.type) {
-            case UiAction.MOVE:
-                controller.movePlayerSpace(
-                    action.first, action.second, action.third, surface.moveStep());
-                return;
-            case UiAction.YAW:
-                controller.adjustYaw(action.first * surface.angleStep());
-                return;
-            case UiAction.PITCH:
-                controller.adjustPitch(action.first * surface.angleStep());
-                return;
-            case UiAction.FORCE:
-                controller.setForce(action.force);
-                return;
-            case UiAction.SKIP:
-                controller.setSkipUnplaceable(action.force);
-                return;
-            case UiAction.TRANSFORM:
-                controller.applyTransform(transformOperation(action.first));
-                return;
-            case UiAction.RESET_TRANSFORM:
-                controller.resetTransform();
-                return;
-            case UiAction.UNDO:
-                controller.undoTransform();
-                return;
-            case UiAction.SUBMIT:
-                controller.submitPlacement();
-                return;
-            case UiAction.CANCEL:
-                controller.cancelPlacement();
-                return;
-            case UiAction.FILL:
-                controller.fillProjection();
-                return;
-            case UiAction.CANCEL_PROJECTION:
-                controller.cancelProjection();
-                return;
-            case UiAction.REEDIT:
-                controller.reeditProjection();
-                return;
-            case UiAction.REMOVE_PROJECTION:
-                controller.removeProjection();
-                return;
-            case UiAction.BEGIN_MOVE:
-                controller.beginMove();
-                return;
-            case UiAction.SUBMIT_MOVE:
-                controller.submitMove();
-                return;
-            case UiAction.CANCEL_MOVE:
-                controller.cancelMove();
-                return;
-            case UiAction.LAYER_AXIS:
-                surface.applyLayerAxis();
-                return;
-            case UiAction.LAYER_STEP:
-                surface.stepLayer(action.first);
-                return;
-            case UiAction.LAYER_ALL:
-                surface.clearLayer();
-                return;
-            default:
-                throw new AssertionError(action.type);
+        handleAction(action);
+    }
+
+    /**
+     * 分发一条界面动作。
+     *
+     * <p><b>为什么异常在这里止步</b>：本方法由 {@code drawScreen} 调用，一条没接住的运行时异常会直接从
+     * 渲染路径冒出去，客户端当场崩掉。2026-09-20 实机正是这样——一次超出 UILib 逻辑上限的整包发送把
+     * {@code IllegalArgumentException} 从「提交」这条动作抛了出来，玩家看到的是「点了提交，游戏没了」。
+     * 提交失败必须表现为界面上一句失败文案。</p>
+     *
+     * <p>{@code AssertionError} 与 {@code LinkageError} 有意不接：前者是「这个动作码不该存在」，
+     * 后者是「依赖版本对不上」，都属于代码错，应该吵出来而不是被渲染循环悄悄吞掉。</p>
+     *
+     * @param action 本帧消费到的动作
+     */
+    private void handleAction(UiAction action) {
+        try {
+            switch (action.type) {
+                case UiAction.MOVE:
+                    controller.movePlayerSpace(
+                        action.first, action.second, action.third, surface.moveStep());
+                    return;
+                case UiAction.YAW:
+                    controller.adjustYaw(action.first * surface.angleStep());
+                    return;
+                case UiAction.PITCH:
+                    controller.adjustPitch(action.first * surface.angleStep());
+                    return;
+                case UiAction.FORCE:
+                    controller.setForce(action.force);
+                    return;
+                case UiAction.SKIP:
+                    controller.setSkipUnplaceable(action.force);
+                    return;
+                case UiAction.TRANSFORM:
+                    controller.applyTransform(transformOperation(action.first));
+                    return;
+                case UiAction.RESET_TRANSFORM:
+                    controller.resetTransform();
+                    return;
+                case UiAction.UNDO:
+                    controller.undoTransform();
+                    return;
+                case UiAction.SUBMIT:
+                    controller.submitPlacement();
+                    return;
+                case UiAction.CANCEL:
+                    controller.cancelPlacement();
+                    return;
+                case UiAction.FILL:
+                    controller.fillProjection();
+                    return;
+                case UiAction.CANCEL_PROJECTION:
+                    controller.cancelProjection();
+                    return;
+                case UiAction.REEDIT:
+                    controller.reeditProjection();
+                    return;
+                case UiAction.REMOVE_PROJECTION:
+                    controller.removeProjection();
+                    return;
+                case UiAction.BEGIN_MOVE:
+                    controller.beginMove();
+                    return;
+                case UiAction.SUBMIT_MOVE:
+                    controller.submitMove();
+                    return;
+                case UiAction.CANCEL_MOVE:
+                    controller.cancelMove();
+                    return;
+                case UiAction.LAYER_AXIS:
+                    surface.applyLayerAxis();
+                    return;
+                case UiAction.LAYER_STEP:
+                    surface.stepLayer(action.first);
+                    return;
+                case UiAction.LAYER_ALL:
+                    surface.clearLayer();
+                    return;
+                default:
+                    throw new AssertionError(action.type);
+            }
+        } catch (RuntimeException failure) {
+            QzArchitect.LOG.error("Architect placement action " + action.type + " failed", failure);
+            controller.reportActionFailure(action.type);
         }
     }
 

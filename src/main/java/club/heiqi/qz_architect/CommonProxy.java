@@ -122,6 +122,16 @@ public class CommonProxy {
     public void onProjectionView(BlueprintPlacementProtocol.View view) {}
 
     /**
+     * 一次蓝图上传的答复（S2C，传输控制域）。
+     *
+     * <p>它只说两件事：还缺哪些片，或者别再发了。上传失败走的是创建回执（{@link #onProjectionReceipt}），
+     * 玩家因此只看到一种失败说法。</p>
+     *
+     * @param status 上传答复
+     */
+    public void onBlueprintUploadStatus(BlueprintPlacementProtocol.UploadStatus status) {}
+
+    /**
      * 建造进度（S2C，realtime，可丢弃）。
      *
      * @param projectionId 投影 id

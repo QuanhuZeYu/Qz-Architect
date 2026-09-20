@@ -144,6 +144,13 @@ public final class ClientProxy extends CommonProxy {
     }
 
     @Override
+    public void onBlueprintUploadStatus(BlueprintPlacementProtocol.UploadStatus status) {
+        if (placementController != null) {
+            placementController.onBlueprintUploadStatus(status);
+        }
+    }
+
+    @Override
     public void onProjectionProgress(long projectionId, long done, long total) {
         if (placementController != null) {
             placementController.onProjectionProgress(projectionId, done, total);

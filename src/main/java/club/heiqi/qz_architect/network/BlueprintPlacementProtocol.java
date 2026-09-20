@@ -7,6 +7,7 @@ import java.io.DataOutputStream;
 import java.io.IOException;
 import java.nio.charset.Charset;
 import java.util.ArrayList;
+import java.util.BitSet;
 import java.util.Collections;
 import java.util.List;
 import java.util.Objects;
@@ -15,6 +16,7 @@ import club.heiqi.qz_architect.blueprint.placement.LayerSpan;
 import club.heiqi.qz_architect.blueprint.placement.PlacementMode;
 import club.heiqi.qz_architect.blueprint.projection.ProjectionState;
 import club.heiqi.qz_architect.blueprint.transform.OrthogonalTransform;
+import club.heiqi.qz_architect.blueprint.transfer.UploadPlan;
 
 /**
  * 投影操作协议（承载于单条 Qz-UILib 消息内的严格二进制帧格式）。
@@ -29,7 +31,7 @@ import club.heiqi.qz_architect.blueprint.transform.OrthogonalTransform;
  *
  * <p><b>帧头</b> {@code [int32 MAGIC][uint8 VERSION][uint8 kind]} 固定 6 字节；四道校验（魔数、版本、
  * kind 白名单、尾随字节拒绝）逐条保持。kind 按语义域分段：{@code 1x} 投影指令与回执、{@code 2x} 观测、
- * {@code 4x} 协商。</p>
+ * {@code 4x} 协商、{@code 6x} 字节上传。</p>
  *
  * <p><b>五个操作码一次定义完整</b>（蓝图 §3.2）：即使移除投影（批 B）与再编辑/移动（批 A2）的执行体
  * 后落地，操作码本身也不再改第二遍——协议只被推翻这一次。</p>
@@ -56,6 +58,23 @@ public final class BlueprintPlacementProtocol {
     public static final int KIND_LIMIT_REQUEST = 41;
     /** S2C：服务端回发夹取后的生效上限（帧体 = 一个有符号 int）。 */
     public static final int KIND_LIMIT_RESULT = 42;
+
+    /** C2S：上传一片蓝图字节（帧体 = 摘要 + 片号 + 片字节）。 */
+    public static final int KIND_UPLOAD_SHARD = 61;
+    /** S2C：一次上传的答复——"还缺这些片"或"别发了"（帧体 = 请求 id + 状态 + 已收位图）。 */
+    public static final int KIND_UPLOAD_STATUS = 62;
+
+    /** 蓝图内容摘要字节数（SHA-256）。{@link CreateIntent} 与 {@link ShardFrame} 都按它钉住。 */
+    public static final int DIGEST_BYTES = 32;
+
+    /**
+     * 上传片数上限：按 {@link UploadPlan#SHARD_BYTES} 字节一片折算值域上限，真实片数远在其下。
+     *
+     * <p>它只用来挡住"用荒谬片数让接收侧预分配位图"的帧，<b>不是</b>业务限额——业务限额是
+     * {@code maxQzbpBytes}。写 {@code + 1} 是因为整份字节数取到 {@code Integer.MAX_VALUE} 时有余数，
+     * 那种长度恰好多出一片，按整除写会把自己声明的最大值挡在门外。</p>
+     */
+    public static final int MAX_UPLOAD_SHARDS = Integer.MAX_VALUE / UploadPlan.SHARD_BYTES + 1;
 
     /** 视图里单份投影的材料条目上限；超出即截断并置 truncated。 */
     public static final int VIEW_MAX_MATERIAL_ENTRIES = 512;
@@ -285,6 +304,258 @@ public final class BlueprintPlacementProtocol {
         public byte[] getQzbp() {
             return qzbp.clone();
         }
+    }
+
+    /**
+     * 创建投影的<b>意图</b>：放置参数齐全，但<b>不含蓝图字节</b>；字节走分片通道。
+     *
+     * <p><b>为什么把这两件事拆开</b>：2026-09-20 实机暴露——整包发送 27,047,028 字节撞上 UILib 普通逻辑
+     * 消息的 16 MiB 上限，{@code IllegalArgumentException} 从 {@code BlueprintPlacementScreen#drawScreen}
+     * 逃出去（用户当场反馈"我要求的分片传输呢"）。整包发送被推翻后，单帧大小与蓝图大小再无关系：
+     * 线上创建帧恒为百字节量级，字节按 {@link UploadPlan#SHARD_BYTES} 一片分次送达。</p>
+     *
+     * <p>{@code digest} 是整份 QZBP（header + cell 字节）的 SHA-256。它承担两件事：服务端据此判断
+     * "这份字节我已经有了"（命中则整份免传，直接进创建），以及收齐后校验收到的字节确实就是声明的
+     * 这一份（不符即拒，见 {@code ServerUploadInbox}）。</p>
+     */
+    public static final class CreateIntent {
+
+        private final long requestId;
+        private final int dimension;
+        private final int originX;
+        private final int originY;
+        private final int originZ;
+        private final boolean force;
+        private final PlacementMode mode;
+        private final OrthogonalTransform transform;
+        private final LayerSpan layer;
+        private final byte[] digest;
+        private final long totalBytes;
+
+        /**
+         * @param requestId  客户端生成的请求 id（正数，只用于把回执对上是哪次创建）
+         * @param dimension  目标维度
+         * @param originX    完整变换后蓝图 AABB 的 min X
+         * @param originY    完整变换后蓝图 AABB 的 min Y
+         * @param originZ    完整变换后蓝图 AABB 的 min Z
+         * @param force      是否强制覆盖非 air 位置
+         * @param mode       不可表达槽的处理模式
+         * @param transform  正交变换
+         * @param layer      层规格；null 表示未指定（满域）
+         * @param digest     整份蓝图的 SHA-256（恰 {@value #DIGEST_BYTES} 字节）
+         * @param totalBytes 待送达的蓝图字节数（正数）
+         */
+        public CreateIntent(
+            long requestId,
+            int dimension,
+            int originX,
+            int originY,
+            int originZ,
+            boolean force,
+            PlacementMode mode,
+            OrthogonalTransform transform,
+            LayerSpan layer,
+            byte[] digest,
+            long totalBytes) {
+            if (requestId <= 0L) {
+                throw new IllegalArgumentException("Create request id must be positive: " + requestId);
+            }
+            if (totalBytes <= 0L) {
+                throw new IllegalArgumentException("Create intent byte count must be positive: " + totalBytes);
+            }
+            this.requestId = requestId;
+            this.dimension = dimension;
+            this.originX = originX;
+            this.originY = originY;
+            this.originZ = originZ;
+            this.force = force;
+            this.mode = Objects.requireNonNull(mode, "mode");
+            this.transform = Objects.requireNonNull(transform, "transform");
+            this.layer = layer;
+            this.digest = requireDigest(digest);
+            this.totalBytes = totalBytes;
+        }
+
+        public long getRequestId() {
+            return requestId;
+        }
+
+        public int getDimension() {
+            return dimension;
+        }
+
+        public int getOriginX() {
+            return originX;
+        }
+
+        public int getOriginY() {
+            return originY;
+        }
+
+        public int getOriginZ() {
+            return originZ;
+        }
+
+        public boolean isForce() {
+            return force;
+        }
+
+        public PlacementMode getMode() {
+            return mode;
+        }
+
+        public OrthogonalTransform getTransform() {
+            return transform;
+        }
+
+        /** @return 层规格；null 表示满域 */
+        public LayerSpan getLayer() {
+            return layer;
+        }
+
+        /** @return 整份蓝图的 SHA-256 副本 */
+        public byte[] getDigest() {
+            return digest.clone();
+        }
+
+        /** @return 待送达的蓝图字节数 */
+        public long getTotalBytes() {
+            return totalBytes;
+        }
+
+        /** @return 分片规划；片数由声明字节数推出，不单独上线（两个字段就能说两种话） */
+        public UploadPlan plan() {
+            return UploadPlan.of(totalBytes);
+        }
+
+        /**
+         * 配上已经校验过的字节，得到业务层要的创建请求。
+         *
+         * @param qzbp 蓝图字节；长度必须等于本意图声明的字节数
+         * @return 创建请求
+         */
+        public CreateRequest toCreateRequest(byte[] qzbp) {
+            if (qzbp == null || qzbp.length != totalBytes) {
+                throw new IllegalArgumentException("Blueprint bytes do not match the create intent: "
+                    + (qzbp == null ? "null" : Integer.valueOf(qzbp.length)) + " != " + totalBytes);
+            }
+            return new CreateRequest(
+                requestId, dimension, originX, originY, originZ, force, mode, transform, layer, qzbp);
+        }
+    }
+
+    /**
+     * 一片蓝图字节（C2S）。
+     *
+     * <p><b>片里为什么带摘要</b>：服务端按玩家存一份进行中的上传，片里没有摘要时，玩家在中途改了
+     * 蓝图重新提交，两批片会混进同一个重组缓冲——那正是"错误数据混进蓝图"的入口。带上摘要后，
+     * 片自己就说明了它属于哪次上传。</p>
+     */
+    public static final class ShardFrame {
+
+        private final byte[] digest;
+        private final int shardIndex;
+        private final byte[] payload;
+
+        /**
+         * @param digest     所属上传的整份摘要（恰 {@value #DIGEST_BYTES} 字节）
+         * @param shardIndex 片号（非负；上界由上传规划定，不在这里）
+         * @param payload    片字节
+         */
+        public ShardFrame(byte[] digest, int shardIndex, byte[] payload) {
+            if (shardIndex < 0) {
+                throw new IllegalArgumentException("Upload shard index must not be negative: " + shardIndex);
+            }
+            this.digest = requireDigest(digest);
+            this.shardIndex = shardIndex;
+            this.payload = Objects.requireNonNull(payload, "payload").clone();
+        }
+
+        public byte[] getDigest() {
+            return digest.clone();
+        }
+
+        public int getShardIndex() {
+            return shardIndex;
+        }
+
+        public byte[] getPayload() {
+            return payload.clone();
+        }
+    }
+
+    /**
+     * 一次上传的答复（S2C）。
+     *
+     * <p><b>只有两种结论</b>，因为客户端只可能做出两种反应：补片，或停手。上传失败<b>不走这里</b>——
+     * 那时代服务端回的是创建回执（{@link Receipt}），客户端那条路径已经有完整的降级文案；
+     * 再开一套上传专用失败码只会让同一件事有两种说法。</p>
+     */
+    public static final class UploadStatus {
+
+        /** 还缺片：{@link #received()} 里为 0 的片号就是服务端要的。 */
+        public static final int STATE_NEED_SHARDS = 0;
+        /** 停手：字节已齐（或本来就命中），创建已进入业务层，客户端不要再发片。 */
+        public static final int STATE_DONE = 1;
+
+        private final long requestId;
+        private final int state;
+        private final int shardCount;
+        private final BitSet received;
+
+        /**
+         * @param requestId 对应的创建请求 id
+         * @param state     {@link #STATE_NEED_SHARDS} 或 {@link #STATE_DONE}
+         * @param shardCount 上传总片数
+         * @param received  服务端已收到的片号
+         */
+        public UploadStatus(long requestId, int state, int shardCount, BitSet received) {
+            if (requestId <= 0L) {
+                throw new IllegalArgumentException("Upload status request id must be positive: " + requestId);
+            }
+            if (state != STATE_NEED_SHARDS && state != STATE_DONE) {
+                throw new IllegalArgumentException("Unknown upload status state: " + state);
+            }
+            if (shardCount <= 0) {
+                throw new IllegalArgumentException("Upload status shard count must be positive: " + shardCount);
+            }
+            this.requestId = requestId;
+            this.state = state;
+            this.shardCount = shardCount;
+            this.received = (BitSet) Objects.requireNonNull(received, "received").clone();
+        }
+
+        public long getRequestId() {
+            return requestId;
+        }
+
+        public int getState() {
+            return state;
+        }
+
+        public int getShardCount() {
+            return shardCount;
+        }
+
+        /** @return 服务端已收到的片号副本 */
+        public BitSet received() {
+            return (BitSet) received.clone();
+        }
+
+        /**
+         * @param shardIndex 片号
+         * @return 该片服务端是否已收到
+         */
+        public boolean has(int shardIndex) {
+            return received.get(shardIndex);
+        }
+    }
+
+    private static byte[] requireDigest(byte[] digest) {
+        if (digest == null || digest.length != DIGEST_BYTES) {
+            throw new IllegalArgumentException("Blueprint digest must be " + DIGEST_BYTES + " bytes");
+        }
+        return digest.clone();
     }
 
     /**
@@ -805,41 +1076,42 @@ public final class BlueprintPlacementProtocol {
             || kind == KIND_PROJECTION_RECEIPT
             || kind == KIND_PROJECTION_VIEW
             || kind == KIND_LIMIT_REQUEST
-            || kind == KIND_LIMIT_RESULT;
+            || kind == KIND_LIMIT_RESULT
+            || kind == KIND_UPLOAD_SHARD
+            || kind == KIND_UPLOAD_STATUS;
     }
 
     /**
-     * @param request 创建请求
+     * @param intent 创建意图（不含字节）
      * @return 完整帧
      * @throws IOException 编码失败（字段超界）
      */
-    public static byte[] encodeCreate(CreateRequest request) throws IOException {
-        Objects.requireNonNull(request, "request");
-        byte[] qzbp = request.getQzbp();
-        ByteArrayOutputStream bytes = new ByteArrayOutputStream(qzbp.length + 48);
+    public static byte[] encodeCreate(CreateIntent intent) throws IOException {
+        Objects.requireNonNull(intent, "intent");
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream(96);
         DataOutputStream output = new DataOutputStream(bytes);
         writeHeader(output, KIND_PROJECTION_CREATE);
-        output.writeLong(request.getRequestId());
-        output.writeInt(request.getDimension());
-        output.writeInt(request.getOriginX());
-        output.writeInt(request.getOriginY());
-        output.writeInt(request.getOriginZ());
-        output.writeByte(request.isForce() ? 1 : 0);
-        output.writeByte(request.getMode().getCode());
-        output.write(request.getTransform().toByteArray());
-        writeLayer(output, request.getLayer());
-        output.writeInt(qzbp.length);
-        output.write(qzbp);
+        output.writeLong(intent.getRequestId());
+        output.writeInt(intent.getDimension());
+        output.writeInt(intent.getOriginX());
+        output.writeInt(intent.getOriginY());
+        output.writeInt(intent.getOriginZ());
+        output.writeByte(intent.isForce() ? 1 : 0);
+        output.writeByte(intent.getMode().getCode());
+        output.write(intent.getTransform().toByteArray());
+        writeLayer(output, intent.getLayer());
+        output.write(intent.getDigest());
+        output.writeLong(intent.getTotalBytes());
         output.flush();
         return bytes.toByteArray();
     }
 
     /**
      * @param frame 完整帧
-     * @return 创建请求
+     * @return 创建意图
      * @throws IOException 帧损坏
      */
-    public static CreateRequest decodeCreate(byte[] frame) throws IOException {
+    public static CreateIntent decodeCreate(byte[] frame) throws IOException {
         DataInputStream input = input(frame);
         requireHeader(input);
         requireKind(input, KIND_PROJECTION_CREATE);
@@ -855,18 +1127,125 @@ public final class BlueprintPlacementProtocol {
             input.readFully(matrix);
             OrthogonalTransform transform = OrthogonalTransform.decode(matrix);
             LayerSpan layer = readLayer(input);
-            int qzbpLength = input.readInt();
-            if (qzbpLength <= 0 || qzbpLength != input.available()) {
-                throw new IOException("Projection blueprint byte length does not match the create frame");
-            }
-            byte[] qzbp = new byte[qzbpLength];
-            input.readFully(qzbp);
+            byte[] digest = readDigest(input);
+            long totalBytes = input.readLong();
             requireEof(input);
-            return new CreateRequest(
-                requestId, dimension, originX, originY, originZ, forceCode == 1, mode, transform, layer, qzbp);
+            return new CreateIntent(
+                requestId, dimension, originX, originY, originZ, forceCode == 1, mode, transform, layer, digest,
+                totalBytes);
         } catch (IllegalArgumentException failure) {
             throw new IOException("Projection create frame carries an invalid transform, mode or layer", failure);
         }
+    }
+
+    /**
+     * @param shard 一片蓝图字节
+     * @return 完整帧
+     * @throws IOException 编码失败
+     */
+    public static byte[] encodeShard(ShardFrame shard) throws IOException {
+        Objects.requireNonNull(shard, "shard");
+        byte[] payload = shard.getPayload();
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream(payload.length + 48);
+        DataOutputStream output = new DataOutputStream(bytes);
+        writeHeader(output, KIND_UPLOAD_SHARD);
+        output.write(shard.getDigest());
+        output.writeInt(shard.getShardIndex());
+        output.writeInt(payload.length);
+        output.write(payload);
+        output.flush();
+        return bytes.toByteArray();
+    }
+
+    /**
+     * @param frame 完整帧
+     * @return 分片
+     * @throws IOException 帧损坏
+     */
+    public static ShardFrame decodeShard(byte[] frame) throws IOException {
+        DataInputStream input = input(frame);
+        requireHeader(input);
+        requireKind(input, KIND_UPLOAD_SHARD);
+        byte[] digest = readDigest(input);
+        int shardIndex = input.readInt();
+        int length = input.readInt();
+        // 片长的真源是上传规划；这里只挡住"大得不可能是一片"的帧，免得对端用一个
+        // 声明长度让接收侧先分配再发现错。上界取片大小本身，语义就是"一片不可能更大"。
+        if (length <= 0 || length > UploadPlan.SHARD_BYTES) {
+            throw new IOException("Upload shard payload length is out of range: " + length);
+        }
+        if (length != input.available()) {
+            throw new IOException("Upload shard payload length does not match the frame");
+        }
+        byte[] payload = new byte[length];
+        input.readFully(payload);
+        requireEof(input);
+        try {
+            return new ShardFrame(digest, shardIndex, payload);
+        } catch (IllegalArgumentException failure) {
+            throw new IOException("Upload shard frame carries an invalid shard index", failure);
+        }
+    }
+
+    /**
+     * @param status 上传答复
+     * @return 完整帧
+     * @throws IOException 编码失败
+     */
+    public static byte[] encodeUploadStatus(UploadStatus status) throws IOException {
+        Objects.requireNonNull(status, "status");
+        byte[] bitmap = status.received().toByteArray();
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream(bitmap.length + 32);
+        DataOutputStream output = new DataOutputStream(bytes);
+        writeHeader(output, KIND_UPLOAD_STATUS);
+        output.writeLong(status.getRequestId());
+        output.writeByte(status.getState());
+        output.writeInt(status.getShardCount());
+        output.write(bitmap);
+        output.flush();
+        return bytes.toByteArray();
+    }
+
+    /**
+     * @param frame 完整帧
+     * @return 上传答复
+     * @throws IOException 帧损坏
+     */
+    public static UploadStatus decodeUploadStatus(byte[] frame) throws IOException {
+        DataInputStream input = input(frame);
+        requireHeader(input);
+        requireKind(input, KIND_UPLOAD_STATUS);
+        long requestId = input.readLong();
+        int state = input.readUnsignedByte();
+        int shardCount = input.readInt();
+        // 片数决定位图要多长：不先夹住它，一个 4 字节字段就能让接收侧为 2^31 片分配位图
+        if (shardCount <= 0 || shardCount > MAX_UPLOAD_SHARDS) {
+            throw new IOException("Upload status declares an out-of-range shard count: " + shardCount);
+        }
+        int bitmapBytes = (shardCount + 7) / 8;
+        if (input.available() > bitmapBytes) {
+            throw new IOException("Upload status bitmap is longer than " + bitmapBytes + " bytes");
+        }
+        byte[] bitmap = new byte[input.available()];
+        input.readFully(bitmap);
+        requireEof(input);
+        BitSet received = BitSet.valueOf(bitmap);
+        // 位图长度按 available 读，因此它可能比片数更宽；超出的位若被置上，两个字段就在说两种话，
+        // 而接收侧的循环只信 shardCount——直接拒绝，不让"多发了一位"变成静默忽略。
+        if (received.length() > shardCount) {
+            throw new IOException("Upload status bitmap names shards beyond its own shard count");
+        }
+        try {
+            return new UploadStatus(requestId, state, shardCount, received);
+        } catch (IllegalArgumentException failure) {
+            throw new IOException("Upload status frame carries an unknown state", failure);
+        }
+    }
+
+    private static byte[] readDigest(DataInputStream input) throws IOException {
+        byte[] digest = new byte[DIGEST_BYTES];
+        input.readFully(digest);
+        return digest;
     }
 
     /**

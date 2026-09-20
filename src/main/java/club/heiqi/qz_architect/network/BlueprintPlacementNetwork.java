@@ -1,18 +1,24 @@
 package club.heiqi.qz_architect.network;
 
 import java.io.IOException;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import club.heiqi.qz_architect.QzArchitect;
+import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.CreateIntent;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.CreateRequest;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.OperationRequest;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.Progress;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.Receipt;
+import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.ShardFrame;
+import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.Status;
+import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.UploadStatus;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.View;
 import club.heiqi.qz_architect.server.ServerBlueprintLimitRegistry;
 import club.heiqi.qz_architect.server.ServerProjectionRegistry;
+import club.heiqi.qz_architect.server.ServerUploadInbox;
 import club.heiqi.uilib.net.api.NetChannel;
 import club.heiqi.uilib.net.api.NetChannelId;
 import club.heiqi.uilib.net.api.NetMessage;
@@ -38,6 +44,33 @@ public final class BlueprintPlacementNetwork {
     private static final String PROGRESS_CHANNEL_NAME = "placement-progress-v1";
 
     private static NetChannel channel;
+    private static volatile ServerUploadInbox<EntityPlayerMP> uploadInbox;
+
+    /** 收件箱的回发端口：把"回状态 / 交付 / 拒绝"接到本类的通道与业务注册表上。 */
+    private static final ServerUploadInbox.Uplink<EntityPlayerMP> UPLINK =
+        new ServerUploadInbox.Uplink<EntityPlayerMP>() {
+
+        @Override
+        public String ownerOf(EntityPlayerMP player) {
+            return player.getCommandSenderName();
+        }
+
+        @Override
+        public void status(EntityPlayerMP player, UploadStatus status) {
+            sendUploadStatus(player, status);
+        }
+
+        @Override
+        public void deliver(EntityPlayerMP player, CreateRequest request) {
+            ServerProjectionRegistry.getInstance()
+                .create(player, request, receipt -> sendReceipt(player, receipt));
+        }
+
+        @Override
+        public void reject(EntityPlayerMP player, long requestId, Status status) {
+            sendReceipt(player, Receipt.created(status, 0L, requestId));
+        }
+    };
     private static NetRealtimeChannel progressChannel;
     private static final AtomicInteger progressSequence = new AtomicInteger();
 
@@ -71,16 +104,33 @@ public final class BlueprintPlacementNetwork {
     }
 
     /**
-     * 客户端创建投影（C2S）。
+     * 客户端提交创建<b>意图</b>（C2S）：只有放置参数与内容标识，没有蓝图字节。
      *
-     * @param request 创建请求
+     * <p>字节走 {@link #sendShard}。2026-09-20 实机暴露：整包发送 27,047,028 字节撞上 UILib 普通逻辑
+     * 消息的 16 MiB 上限，异常从渲染路径逃出去。这条路径因此不再有"帧有多大"这个概念——它恒为百字节量级。</p>
+     *
+     * @param intent 创建意图
      */
-    public static void sendCreate(CreateRequest request) {
+    public static void sendCreateIntent(CreateIntent intent) {
         requireRegistered();
         try {
-            channel.toServer().sendBinary(BlueprintPlacementProtocol.encodeCreate(request));
+            channel.toServer().sendBinary(BlueprintPlacementProtocol.encodeCreate(intent));
         } catch (IOException exception) {
-            throw new IllegalStateException("Could not encode projection create request", exception);
+            throw new IllegalStateException("Could not encode projection create intent", exception);
+        }
+    }
+
+    /**
+     * 客户端送达一片蓝图字节（C2S）。
+     *
+     * @param shard 分片
+     */
+    public static void sendShard(ShardFrame shard) {
+        requireRegistered();
+        try {
+            channel.toServer().sendBinary(BlueprintPlacementProtocol.encodeShard(shard));
+        } catch (IOException exception) {
+            throw new IllegalStateException("Could not encode a blueprint upload shard", exception);
         }
     }
 
@@ -117,6 +167,28 @@ public final class BlueprintPlacementNetwork {
             @Override
             public byte[] encode() throws IOException {
                 return BlueprintPlacementProtocol.encodeReceipt(receipt);
+            }
+        });
+    }
+
+    /**
+     * 服务端回发一次上传的答复（S2C）。
+     *
+     * <p>这是<b>传输控制</b>帧：丢一次只会让客户端多等一轮重发 begin，不改变任何业务结论，因此与视图同步
+     * 同一条规则——通道没就绪就静默丢弃。</p>
+     *
+     * @param player 接收玩家
+     * @param status 上传答复
+     */
+    public static void sendUploadStatus(EntityPlayerMP player, UploadStatus status) {
+        if (player == null || status == null || channel == null) {
+            return;
+        }
+        sendSafely(player, "upload status", new FrameEncoder() {
+
+            @Override
+            public byte[] encode() throws IOException {
+                return BlueprintPlacementProtocol.encodeUploadStatus(status);
             }
         });
     }
@@ -306,8 +378,28 @@ public final class BlueprintPlacementNetwork {
                     return;
                 }
                 final EntityPlayerMP requester = (EntityPlayerMP) sender;
-                ServerProjectionRegistry.getInstance()
-                    .create(requester, BlueprintPlacementProtocol.decodeCreate(frame), receipt -> sendReceipt(requester, receipt));
+                final CreateIntent intent = BlueprintPlacementProtocol.decodeCreate(frame);
+                final ServerUploadInbox<EntityPlayerMP> inbox = uploadInbox();
+                if (inbox == null) {
+                    // 世界目录都定位不到（服务端还没起来 / 存档目录不可用）：受理就是撒谎，只能当场拒绝
+                    sendReceipt(
+                        requester, Receipt.created(Status.SERVER_STORAGE_UNAVAILABLE, 0L, intent.getRequestId()));
+                    return;
+                }
+                inbox.begin(requester, intent);
+                return;
+            }
+            if (side == NetSide.SERVER && kind == BlueprintPlacementProtocol.KIND_UPLOAD_SHARD) {
+                if (!(sender instanceof EntityPlayerMP)) {
+                    QzArchitect.LOG.warn("Discarding blueprint upload shard without EntityPlayerMP sender");
+                    return;
+                }
+                final ShardFrame shard = BlueprintPlacementProtocol.decodeShard(frame);
+                final ServerUploadInbox<EntityPlayerMP> inbox = uploadInbox();
+                if (inbox == null) {
+                    return;
+                }
+                inbox.acceptShard((EntityPlayerMP) sender, shard);
                 return;
             }
             if (side == NetSide.SERVER && kind == BlueprintPlacementProtocol.KIND_PROJECTION_OPERATION) {
@@ -341,6 +433,10 @@ public final class BlueprintPlacementNetwork {
                 QzArchitect.proxy.onBlueprintLimitResult(BlueprintPlacementProtocol.decodeLimitResult(frame));
                 return;
             }
+            if (side == NetSide.CLIENT && kind == BlueprintPlacementProtocol.KIND_UPLOAD_STATUS) {
+                QzArchitect.proxy.onBlueprintUploadStatus(BlueprintPlacementProtocol.decodeUploadStatus(frame));
+                return;
+            }
             QzArchitect.LOG.warn("Discarding projection message with invalid direction: side={} kind={}", side, kind);
         } catch (IOException | RuntimeException failure) {
             QzArchitect.LOG.warn("Discarding invalid Architect projection message", failure);
@@ -357,6 +453,39 @@ public final class BlueprintPlacementNetwork {
 
     private static int nextProgressSequence() {
         return progressSequence.updateAndGet(value -> value >= Integer.MAX_VALUE ? 0 : value + 1);
+    }
+
+    /**
+     * 收件箱是<b>惰性</b>建的：它的根目录来自世界目录，而世界目录在服务端起来之前不存在。
+     *
+     * @return 收件箱；世界目录不可用时返回 null（调用方按"服务端侧不可用"处理）
+     */
+    private static ServerUploadInbox<EntityPlayerMP> uploadInbox() {
+        ServerUploadInbox<EntityPlayerMP> inbox = uploadInbox;
+        if (inbox != null) {
+            return inbox;
+        }
+        Path worldDirectory = worldDirectory();
+        if (worldDirectory == null) {
+            return null;
+        }
+        inbox = ServerUploadInbox.open(
+            worldDirectory.resolve(QzArchitect.MODID).resolve("upload-cache"), UPLINK);
+        uploadInbox = inbox;
+        return inbox;
+    }
+
+    private static Path worldDirectory() {
+        MinecraftServer server = MinecraftServer.getServer();
+        if (server == null || server.worldServers == null || server.worldServers.length == 0) {
+            return null;
+        }
+        try {
+            return server.worldServers[0].getSaveHandler().getWorldDirectory().toPath();
+        } catch (RuntimeException | LinkageError failure) {
+            QzArchitect.LOG.error("Could not locate the world directory for blueprint uploads", failure);
+            return null;
+        }
     }
 
     private static void requireRegistered() {
