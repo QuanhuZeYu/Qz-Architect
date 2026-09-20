@@ -270,8 +270,10 @@ public final class ServerProjectionRegistry {
     /**
      * 按投影自己的参数重算世界范围，供旧存档补算用。
      *
-     * <p>与受理点算的是同一件事（变换后尺寸经层规格收缩，再加锚点偏移），因此复用同一条路径：
-     * 变换、层规格、蓝图尺寸的语义只在服务端有一份实现。</p>
+     * <p>与受理点算的是同一件事（变换后尺寸经层规格收缩，再加锚点偏移）：变换、层规格、蓝图尺寸的
+     * 语义只在 {@link PlacementScope} / {@link PlacementBounds} 里各有一份实现，这里与本类其余三处
+     * （受理 / 移除 / 移动）都是把同一串调用按相同顺序再走一遍——重复的是调用序列，不是语义。
+     * 抽成一个 {@code boundsOf(...)} helper 是挂起项（见工作站台账），它要同时改三条核心路径。</p>
      *
      * @param projection 投影
      * @return 是否算出来了；蓝图读不出来时返回 false 并保持未知（该投影仍列出，只是画不出框）
@@ -292,6 +294,15 @@ public final class ServerProjectionRegistry {
                 scope.sizeZ());
             projection.setBounds(bounds);
             return true;
+        } catch (StackOverflowError failure) {
+            // 与其余五处解码调用点同口径：解码是递归的，深度上限由运行态配置驱动（跨重启会变），
+            // "创建时解得开的 qzbp、载入时炸栈"不是纯理论。这里漏捕的代价远不止这一份投影没框——
+            // Error 会从 loadProjections 逃出去，注册表停在装了一半的状态，而 nextProjectionId 还
+            // 停在 1，随后任何一次 create 都会用同一个 id 覆盖磁盘上的老投影。
+            QzArchitect.LOG.warn("Could not rebuild the world box of projection " + projection.getId()
+                + ": blueprint decoding blew the stack; it stays listed but has no box in the world",
+                failure);
+            return false;
         } catch (IOException | RuntimeException | LinkageError failure) {
             QzArchitect.LOG.warn("Could not rebuild the world box of projection " + projection.getId()
                 + ": its blueprint cannot be read back; it stays listed but has no box in the world", failure);
@@ -1128,16 +1139,6 @@ public final class ServerProjectionRegistry {
     }
 
     /**
-     * 一份投影的读数：状态、进度与<b>材料读数</b>（需求 / 容器存量逐身份配对）。
-     *
-     * <p><b>材料行按身份取并集</b>：清单里有而容器空的条目表示"还缺"；容器里有而清单没有再列出的条目
-     * （需求变更后留下的存量）也必须让玩家看到——只列清单会让这部分材料在界面上凭空消失，
-     * 而它恰恰是玩家取消投影时能拿回来的东西。</p>
-     *
-     * <p>超过 {@link BlueprintPlacementProtocol#VIEW_MAX_MATERIAL_ENTRIES} 时截断并置 truncated：
-     * 条目数与物品种类同阶（不是格数），但跨端帧必须有一个上界。</p>
-     */
-    /**
      * @param projection 投影
      * @return 该投影的世界范围；服务端算不出这份范围时为 null（旧档补算失败），客户端因此不画框，
      *         但读数照旧下发——投影是玩家资产，看不见框不等于可以把它从列表里抹掉
@@ -1148,6 +1149,17 @@ public final class ServerProjectionRegistry {
             : new ProjectionBox(
                 bounds.minX(), bounds.minY(), bounds.minZ(), bounds.maxX(), bounds.maxY(), bounds.maxZ());
     }
+
+    /**
+     * 一份投影的读数：状态、进度与<b>材料读数</b>（需求 / 容器存量逐身份配对）。
+     *
+     * <p><b>材料行按身份取并集</b>：清单里有而容器空的条目表示"还缺"；容器里有而清单没有再列出的条目
+     * （需求变更后留下的存量）也必须让玩家看到——只列清单会让这部分材料在界面上凭空消失，
+     * 而它恰恰是玩家取消投影时能拿回来的东西。</p>
+     *
+     * <p>超过 {@link BlueprintPlacementProtocol#VIEW_MAX_MATERIAL_ENTRIES} 时截断并置 truncated：
+     * 条目数与物品种类同阶（不是格数），但跨端帧必须有一个上界。</p>
+     */
 
     private static ProjectionReadout readoutOf(Projection projection) {
         MaterialManifest manifest = projection.getManifest();

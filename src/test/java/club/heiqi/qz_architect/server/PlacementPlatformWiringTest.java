@@ -38,6 +38,7 @@ import club.heiqi.qz_architect.blueprint.projection.Projection;
 import club.heiqi.qz_architect.blueprint.projection.ProjectionState;
 import club.heiqi.qz_architect.blueprint.transform.OrthogonalTransform;
 import club.heiqi.qz_architect.integration.minecraft.RollbackNoticeStore;
+import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.ProjectionBox;
 import club.heiqi.qz_architect.network.BlueprintPlacementNetwork;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.CreateRequest;
@@ -201,6 +202,13 @@ public class PlacementPlatformWiringTest {
         View view = manager().buildView();
         assertEquals("视图必须包含这份投影", 1, view.getProjections().size());
         assertEquals(recorder.receipt.getProjectionId(), view.getProjections().get(0).getId());
+        // 世界里的那个框就是靠这一项：范围必须随视图下发，不能是 null（null ＝ 客户端不画框）
+        ProjectionBox box = view.getProjections().get(0).getBox();
+        assertNotNull("视图必须带上投影的世界范围，否则世界里没有框", box);
+        assertEquals("范围的锚点就是投影的锚点（无层规格时偏移为 0）", created.getOriginX(), box.getMinX());
+        assertEquals(created.getOriginY(), box.getMinY());
+        assertEquals(created.getOriginZ(), box.getMinZ());
+        assertTrue("尺寸来自蓝图，不能退化成 0", box.getMaxX() >= box.getMinX());
     }
 
     /**
@@ -410,6 +418,61 @@ public class PlacementPlatformWiringTest {
         assertEquals("运行态进度必须归零", 0L, loaded.getDone());
         assertEquals("重写后的状态必须落盘", ProjectionState.MARKED,
             ProjectionStore.loadAll(dir).get(0).getState());
+    }
+
+    /**
+     * <b>旧存档补算世界范围并写回</b>：{@code VERSION 2} 之前没有这一项，载入时必须按投影自己的参数
+     * 算一次并落盘。
+     *
+     * <p>不补算的后果是升级后所有老投影在世界里都没有框——而它们恰恰是玩家已经建了一半的东西；
+     * 不写回则每次启动都要为每份投影重解一次 qzbp（几十 MB 级）。</p>
+     *
+     * <p>用反射直调 {@code loadProjections} 的理由与 {@code interruptedBuildsAreResetToMarkedOnLoad} 同。</p>
+     */
+    @Test
+    public void loadingBackfillsTheWorldBoxOfOlderSaves() throws Exception {
+        File dir = temporaryDirectory();
+        Projection legacy = new Projection(
+            7L, "00000000-0000-0000-0000-0000000000aa", "Tester", 0, 10, 64, -20,
+            OrthogonalTransform.identity(), null, PlacementMode.STRICT, false, qzbp(), 0L);
+        assertNull("前置：旧档里的投影没有世界范围", legacy.getBounds());
+        assertTrue("前置：磁盘上要有一份说不上范围的投影", ProjectionStore.save(dir, legacy));
+        useWorldDirectory(dir);
+
+        invokeLoadProjections();
+
+        Projection loaded = projectionsOf(manager()).get(Long.valueOf(7L));
+        assertNotNull("投影必须被装载", loaded);
+        assertNotNull("旧档载入必须补算出世界范围，否则升级后老投影在世界里没有框", loaded.getBounds());
+        assertEquals("补算的锚点就是投影自己的锚点（无层规格时偏移为 0）", 10, loaded.getBounds().minX());
+        assertEquals(64, loaded.getBounds().minY());
+        assertEquals(-20, loaded.getBounds().minZ());
+        assertTrue("尺寸来自蓝图，不能退化成 0", loaded.getBounds().sizeX() > 0L);
+        Projection reread = ProjectionStore.loadAll(dir).get(0);
+        assertNotNull("补算结果必须落盘，否则每次启动都要重算一遍", reread.getBounds());
+        assertEquals(loaded.getBounds().minZ(), reread.getBounds().minZ());
+    }
+
+    /**
+     * <b>蓝图读不回来的投影仍留在表里，只是没有框</b>：降级不能变成"这份投影没了"。
+     *
+     * <p>它是玩家资产——材料容器、进度、归属都还在磁盘上；而补算失败只该影响"世界里画不画得出框"。
+     * 抛出去的话 {@code loadProjections} 会停在装了一半的状态。</p>
+     */
+    @Test
+    public void aProjectionWhoseBlueprintCannotBeReadKeepsAnUnknownBox() throws Exception {
+        File dir = temporaryDirectory();
+        Projection broken = new Projection(
+            8L, "00000000-0000-0000-0000-0000000000aa", "Tester", 0, 0, 64, 0,
+            OrthogonalTransform.identity(), null, PlacementMode.STRICT, false, new byte[] { 9, 9, 9 }, 0L);
+        assertTrue(ProjectionStore.save(dir, broken));
+        useWorldDirectory(dir);
+
+        invokeLoadProjections();
+
+        Projection loaded = projectionsOf(manager()).get(Long.valueOf(8L));
+        assertNotNull("读不出蓝图的投影仍然是玩家资产，必须留在表里", loaded);
+        assertNull("但它的世界范围只能保持未知（视图里因此没有框）", loaded.getBounds());
     }
 
     private static void invokeLoadProjections() throws Exception {
@@ -1043,6 +1106,9 @@ public class PlacementPlatformWiringTest {
         assertEquals("移动不得顺带换姿态：必须保持投影自己的值", ownTransform, after.getTransform());
         assertEquals("移动不得顺带换层：必须保持投影自己的值", ownLayer, after.getLayer());
         assertEquals("锚点必须更新到请求的新位置", 64, after.getOriginX());
+        // 世界里的框要跟着一起走：范围没更新的话，块搬过去了、框还留在原处
+        assertNotNull("移动必须同时更新世界范围", after.getBounds());
+        assertEquals("范围的锚点必须与锚点同源", after.getOriginX(), after.getBounds().minX());
     }
 
     /**

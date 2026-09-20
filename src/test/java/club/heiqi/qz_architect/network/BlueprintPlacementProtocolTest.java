@@ -391,6 +391,21 @@ public class BlueprintPlacementProtocolTest {
         assertEquals(0L, readout.getMaterials().get(1).getHave());
     }
 
+    /** 算不出范围的投影照旧要能往返：它是玩家资产，只是世界里画不出框。 */
+    @Test
+    public void aViewWithoutABoxRoundTrips() throws Exception {
+        View view = new View(java.util.Collections.singletonList(new ProjectionReadout(
+            3L, "tester", ProjectionState.MARKED, 0, 0, 0, 0, null, OrthogonalTransform.identity(), null,
+                0L, 0L, false, java.util.Collections.<ProjectionReadout.MaterialLine>emptyList())));
+
+        ProjectionReadout decoded = BlueprintPlacementProtocol
+            .decodeView(BlueprintPlacementProtocol.encodeView(view))
+            .getProjections()
+            .get(0);
+
+        assertNull("范围未知必须原样往返（标志位 0），不能被解码成某个框", decoded.getBox());
+    }
+
     /** 空视图是合法状态（服务端还没被标记任何投影），必须能往返。 */
     @Test
     public void emptyViewRoundTrips() throws Exception {

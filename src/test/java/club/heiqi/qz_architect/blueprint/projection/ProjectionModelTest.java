@@ -287,8 +287,11 @@ public class ProjectionModelTest {
     /**
      * v1 文件（有材料清单、没有世界范围）必须照旧读得出来，而且范围是<b>未知</b>。
      *
-     * <p>只断言「锚点还是文件里那一个」抓不住版本判断写错：范围段读错位置时锚点根本没被碰过，
-     * 照样相等；真正露馅的是范围本身——它必须是 null，而不是矩阵前 24 字节被当成一个框。</p>
+     * <p>只断言「锚点还是文件里那一个」抓不住版本判断写错：范围段读错位置时锚点根本没被碰过，照样相等。
+     * 判据写成 {@code >=} 时这条用例确实会红，但<b>红在 {@code decode} 抛异常</b>——多读走的那 25 字节
+     * 凑出的尺寸有一个是 0，被 {@code PlacementBounds.at} 拒绝，老档案因此会被判损坏并隔离，
+     * 下面那句 {@code assertNull} 根本走不到。所以这里同时断变换矩阵原样读回：那是唯一不靠异常兜底、
+     * 能区分「位置读对了但内容读错了」的断言。</p>
      */
     @Test
     public void versionOneFilesStillLoadWithAnUnknownWorldBox() throws Exception {

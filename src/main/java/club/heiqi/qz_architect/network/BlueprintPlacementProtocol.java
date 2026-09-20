@@ -848,7 +848,6 @@ public final class BlueprintPlacementProtocol {
         }
     }
 
-    /** 一份投影的读数（视图里的一项）。 */
     /**
      * 投影在世界里的 AABB（已含层规格收缩后的作用域）。
      *
@@ -914,6 +913,7 @@ public final class BlueprintPlacementProtocol {
         }
     }
 
+    /** 一份投影的读数（视图里的一项）：状态、进度、材料，以及它在世界里的范围。 */
     public static final class ProjectionReadout {
 
         /** 一条材料读数：注册名 + 损害值 + 是否 NBT 匹配 + 需要量 + 容器存量。 */

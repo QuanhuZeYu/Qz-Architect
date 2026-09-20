@@ -158,7 +158,9 @@ public final class ProjectionCodec {
         int originZ = input.readInt();
         PlacementBounds bounds = null;
         // 严格大于：VERSION_WITHOUT_BOX 是"没有世界范围"的那个版本，它在这一段后面直接跟变换矩阵。
-        // 判成 >= 会把矩阵的前 24 字节当成范围读进去——旧存档读出来的投影会被搬到别的地方。
+        // 判成 >= 会让解码从这里多读走 25 字节（1 个标志位 + 6 个 int）——读到的是矩阵尾部、层规格、
+        // 模式/强制/状态与 done 的前几个字节，凑出来的尺寸里有一个是 0，PlacementBounds.at 随即拒绝，
+        // 整份存档被判损坏并隔离。真实后果不是"框画错地方"，而是玩家升级后丢掉那份投影。
         if (version > VERSION_WITHOUT_BOX) {
             int hasBox = input.readUnsignedByte();
             int boxMinX = input.readInt();
