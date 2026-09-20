@@ -175,6 +175,260 @@ public class ChunkSupplyTest {
         return ((long) chunkX << 32) ^ (chunkZ & 0xFFFFFFFFL);
     }
 
+    /** 已驻留的巨构足迹不得增加推进遍历；操作计数比耗时阈值更稳定。 */
+    @Test
+    public void advanceVisitsOnlyPendingAmongThousandsOfReadyColumns() throws Exception {
+        FakePlatform platform = new FakePlatform();
+        FakeClock clock = new FakeClock();
+        int last = 4098;
+        ChunkSupply supply = new ChunkSupply(platform, 0, last, 0, 0, clock);
+        int ready = 0;
+        for (int x = 0; x <= last; x++) {
+            if (x % 2049 != 0) {
+                platform.loaded.add(Long.valueOf(key(x, 0)));
+                ready++;
+            }
+            supply.demand(x, 0);
+        }
+        CountingMap<Long, ChunkSupply.Demand> active = countMap(supply, "active");
+        CountingSet<ChunkSupply.Demand> pending = countSet(supply, "pending");
+        platform.failNextLoads = 1;
+        supply.advance(limits(2, last + 1, TIMEOUT, 3, Long.MAX_VALUE));
+        Assert.assertEquals("先扫三条超时，再尝试两条；失败不能本轮重试", 3 + 2, pending.visits);
+        Assert.assertEquals(java.util.Arrays.asList(key(0, 0), key(2049, 0)), platform.loadCalls);
+        Assert.assertEquals(2, pending.size());
+
+        supply.advance(limits(1, last + 1, TIMEOUT, 3, Long.MAX_VALUE));
+        Assert.assertEquals("下一轮仍优先重试原登记位置", Long.valueOf(key(0, 0)), platform.loadCalls.get(2));
+        Assert.assertEquals(3 + 2 + 2 + 1, pending.visits);
+        Assert.assertEquals(1, pending.size());
+        platform.providerAvailable = false;
+        supply.advance(defaults());
+        Assert.assertEquals(ChunkSupply.Failure.PROVIDER_UNAVAILABLE, supply.firstFailure().failure());
+        Assert.assertEquals(1 + 3 + 2 + 2 + 1, pending.visits);
+        Assert.assertTrue(pending.isEmpty());
+        supply.advance(defaults());
+        Assert.assertEquals("无 PENDING 时不扫描任何历史条目", 1 + 3 + 2 + 2 + 1, pending.visits);
+        Assert.assertEquals("active 只作坐标索引，不能再扫描 READY 足迹", 0, active.entries.visits);
+        Assert.assertEquals(ready + 2L, supply.snapshot().ready());
+        Assert.assertEquals(1L, supply.snapshot().failed());
+        Assert.assertEquals(0L, supply.snapshot().loading());
+    }
+
+    /** 索引跟随租约与重登记，桶仍按历史进度计数；每轮限额必须取新值。 */
+    @Test
+    public void pendingLifecyclePreservesReleaseOrderAndDynamicLimits() throws Exception {
+        FakePlatform platform = new FakePlatform();
+        FakeClock clock = new FakeClock();
+        ChunkSupply supply = supply(platform, clock);
+        ChunkSupply.Demand first = supply.demand(0, 0);
+        Assert.assertSame(first, supply.demand(0, 0));
+        supply.demand(1, 0);
+        supply.demand(2, 0);
+        CountingSet<ChunkSupply.Demand> pending = countSet(supply, "pending");
+        supply.release(0, 0);
+        Assert.assertEquals("非最终 release 仍应推进", 3, pending.size());
+        supply.release(1, 0);
+        Assert.assertEquals(2, pending.size());
+        supply.demand(1, 0);
+        supply.advance(limits(1, 1, TIMEOUT, 3, 1));
+        supply.advance(limits(8, 1, TIMEOUT, 3, 1));
+        Assert.assertEquals("达到驻留限额后不能加载", 1, platform.loadCount());
+        platform.generated.add(Long.valueOf(key(2, 0)));
+        supply.advance(limits(8, 2, TIMEOUT, 3, 1));
+        Assert.assertEquals("驻留限额上调即生效，已生成列不占生成配额",
+            java.util.Arrays.asList(key(0, 0), key(2, 0)), platform.loadCalls);
+        supply.advance(limits(8, 3, TIMEOUT, 3, 2));
+        Assert.assertEquals("重新登记追加在原等待者之后，生成限额上调即生效",
+            java.util.Arrays.asList(key(0, 0), key(2, 0), key(1, 0)), platform.loadCalls);
+        Assert.assertTrue(pending.isEmpty());
+        Assert.assertEquals(2L, supply.generatedChunks());
+        supply.release(0, 0);
+        ChunkSupply.Demand again = supply.demand(0, 0);
+        Assert.assertEquals(ChunkSupply.Conclusion.PENDING, again.conclusion());
+        Assert.assertEquals(1, pending.size());
+        Assert.assertEquals("历史 READY 再登记不重复进入 loading 桶", 0L, supply.snapshot().loading());
+        supply.advance(limits(8, 3, 0, 3, 2));
+        Assert.assertEquals("动态超时优先于加载", ChunkSupply.Failure.TIMEOUT, again.failure());
+        Assert.assertEquals(3, platform.loadCount());
+        Assert.assertEquals(2L, supply.snapshot().ready());
+        Assert.assertEquals(1L, supply.snapshot().failed());
+        Assert.assertTrue(pending.isEmpty());
+        supply.release(0, 0);
+        Assert.assertEquals(ChunkSupply.Failure.TIMEOUT, supply.demand(0, 0).failure());
+        Assert.assertTrue("已失败重登记仍是终态，不重新入队", pending.isEmpty());
+        ChunkSupply.Demand retry = supply.demand(3, 0);
+        platform.failNextLoads = 2;
+        supply.advance(limits(8, 3, TIMEOUT, 3, 3));
+        Assert.assertEquals(ChunkSupply.Conclusion.PENDING, retry.conclusion());
+        supply.advance(limits(8, 3, TIMEOUT, 0, 3));
+        Assert.assertEquals("重试限额下调也必须立即生效", ChunkSupply.Failure.READ_FAILED, retry.failure());
+        Assert.assertEquals("同轮不能用剩余预算重复重试", 3 + 1 + 1, platform.loadCount());
+        Assert.assertTrue(pending.isEmpty());
+    }
+
+    /** 超时先发生也不能抢走登记更早的失败归因；READY 重登记尤其会倒转两种顺序。 */
+    @Test
+    public void gateFailureUsesOriginalRegistrationOrderWithoutScanningHeldHistory() throws Exception {
+        FakePlatform platform = new FakePlatform();
+        FakeClock clock = new FakeClock();
+        java.lang.reflect.Constructor<PlacementChunkGate> constructor = PlacementChunkGate.class
+            .getDeclaredConstructor(ChunkSupplyPlatform.class, int.class, int.class, int.class, int.class, int.class);
+        constructor.setAccessible(true);
+        PlacementChunkGate gate = constructor.newInstance(platform, 0, 4097, 0, 0, 4098);
+        Object forward = field(gate, "forward").get(gate);
+        ChunkSupply supply = (ChunkSupply) field(forward, "supply").get(forward);
+        field(supply, "clock").set(supply, clock);
+        platform.loaded.add(Long.valueOf(key(0, 0)));
+        Assert.assertTrue(gate.ready(0, 0));
+        Assert.assertFalse(gate.ready(16, 0));
+        for (int x = 2; x <= 4097; x++) {
+            platform.loaded.add(Long.valueOf(key(x, 0)));
+            Assert.assertTrue(gate.ready(x << 4, 0));
+        }
+        CountingMap<Long, Object> held = countMap(forward, "held");
+        Assert.assertNull(gate.failureStatus(false));
+        clock.now += TIMEOUT;
+        platform.loaded.remove(Long.valueOf(key(0, 0)));
+        Assert.assertFalse(gate.ready(0, 0));
+        platform.failNextLoads = 1;
+        supply.advance(limits(8, 4098, TIMEOUT, 0, Long.MAX_VALUE));
+        Assert.assertEquals("供给层既有首次发生失败语义不变", 1, supply.firstFailure().chunkX());
+        Assert.assertEquals(ChunkSupply.Failure.TIMEOUT, supply.firstFailure().failure());
+        for (int i = 0; i < 100; i++) {
+            Assert.assertEquals(club.heiqi.qz_architect.network.BlueprintPlacementProtocol.Status.CHUNK_READ_FAILED,
+                gate.failureStatus(false));
+            Assert.assertEquals(8, gate.failureX(false));
+            Assert.assertEquals(8, gate.failureZ(false));
+        }
+        Assert.assertEquals("失败查询及失败事件不扫描历史足迹", 0, held.entries.visits);
+        Assert.assertNull("恢复侧不继承前向失败", gate.failureStatus(true));
+        Assert.assertFalse(gate.readyForRestore(0, 0));
+        Object restore = field(gate, "restore").get(gate);
+        ChunkSupply restoreSupply = (ChunkSupply) field(restore, "supply").get(restore);
+        restoreSupply.advance(defaults());
+        Assert.assertTrue(gate.readyForRestore(0, 0));
+        Assert.assertTrue(gate.readyForRestore(32, 0));
+        Assert.assertEquals("前向和恢复仍独立登记共享租约", Integer.valueOf(2), platform.holders.get(key(2, 0)));
+        gate.releaseAll();
+        Assert.assertFalse("世界原本加载的共享列不能被卸载", platform.unloadCalls.contains(key(2, 0)));
+        Assert.assertNull(gate.failureStatus(false));
+        Assert.assertNull(gate.failureStatus(true));
+        Assert.assertTrue(platform.holders.isEmpty());
+    }
+
+    private static java.lang.reflect.Field field(Object target, String name) throws Exception {
+        java.lang.reflect.Field field = target.getClass().getDeclaredField(name);
+        field.setAccessible(true);
+        return field;
+    }
+
+    @SuppressWarnings("unchecked")
+    private static <K, V> CountingMap<K, V> countMap(Object target, String name) throws Exception {
+        java.lang.reflect.Field field = field(target, name);
+        CountingMap<K, V> counted = new CountingMap<K, V>((Map<K, V>) field.get(target));
+        field.set(target, counted);
+        return counted;
+    }
+
+    @SuppressWarnings("unchecked")
+    private static <E> CountingSet<E> countSet(Object target, String name) throws Exception {
+        java.lang.reflect.Field field = field(target, name);
+        CountingSet<E> counted = new CountingSet<E>((Set<E>) field.get(target));
+        field.set(target, counted);
+        return counted;
+    }
+
+    /** 仅测试侧包装真实集合；计的是被遍历条目数，不用源码快照或运行时间猜成本。 */
+    private static final class CountingSet<E> extends java.util.AbstractSet<E> {
+
+        private final Set<E> delegate;
+        private int visits;
+
+        private CountingSet(Set<E> delegate) {
+            this.delegate = delegate;
+        }
+
+        @Override
+        public java.util.Iterator<E> iterator() {
+            java.util.Iterator<E> iterator = delegate.iterator();
+            return new java.util.Iterator<E>() {
+
+                @Override
+                public boolean hasNext() {
+                    return iterator.hasNext();
+                }
+
+                @Override
+                public E next() {
+                    visits++;
+                    return iterator.next();
+                }
+
+                @Override
+                public void remove() {
+                    iterator.remove();
+                }
+            };
+        }
+
+        @Override
+        public int size() {
+            return delegate.size();
+        }
+
+        @Override
+        public boolean add(E value) {
+            return delegate.add(value);
+        }
+
+        @Override
+        public boolean remove(Object value) {
+            return delegate.remove(value);
+        }
+    }
+
+    private static final class CountingMap<K, V> extends java.util.AbstractMap<K, V> {
+
+        private final Map<K, V> delegate;
+        private final CountingSet<Map.Entry<K, V>> entries;
+
+        private CountingMap(Map<K, V> delegate) {
+            this.delegate = delegate;
+            this.entries = new CountingSet<Map.Entry<K, V>>(delegate.entrySet());
+        }
+
+        @Override
+        public Set<Map.Entry<K, V>> entrySet() {
+            return entries;
+        }
+
+        @Override
+        public V get(Object key) {
+            return delegate.get(key);
+        }
+
+        @Override
+        public V put(K key, V value) {
+            return delegate.put(key, value);
+        }
+
+        @Override
+        public V remove(Object key) {
+            return delegate.remove(key);
+        }
+
+        @Override
+        public int size() {
+            return delegate.size();
+        }
+
+        @Override
+        public void clear() {
+            delegate.clear();
+        }
+    }
+
     // ---------- 三类结论 ----------
 
     /** 本来就在内存里的区块当场给结论、**不发起加载**，而且这份可用性不是作业挣来的：释放时不得标记卸载。 */

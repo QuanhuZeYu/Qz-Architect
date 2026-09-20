@@ -563,6 +563,113 @@ public class PlacementJobTest {
         job.closeLedger();
     }
 
+    /** 平台访问结束时把 deadline 置为到期，不靠睡眠或整体耗时上限判断是否逐格让出。 */
+    @Test
+    public void costlyBuildCellsYieldAndStillCommitWorldAndMaterials() throws Exception {
+        runBuildWithExpiredCellBudget(false);
+    }
+
+    @Test
+    public void costlyBuildRollbackCellsYieldAndStillRestoreEverything() throws Exception {
+        runBuildWithExpiredCellBudget(true);
+    }
+
+    private void runBuildWithExpiredCellBudget(boolean failVerification) throws Exception {
+        File dir = Files.createTempDirectory("placement-cell-budget").toFile();
+        ShellWorld world = world(0, dir);
+        ShellPlayer player = player(server("tester"), world, "tester", 0);
+        ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
+        Projection projection = forcedProjection();
+        RecordingModeAdapter adapter = new RecordingModeAdapter();
+        jobCostResolver = CostSeamTestBridge.resolverWithItem(new Item().setUnlocalizedName("test:budgeted"));
+        BuildJob job = job(player, world, projection, new FakeCursor(2, 2, 2),
+            state -> new ResolvedState(SHELL_BLOCK, 0), adapter);
+        world.onBlockAccess = expireBudgetOnAccess(job);
+        Set<Stage> yielded = java.util.EnumSet.noneOf(Stage.class);
+        try {
+            for (int tick = 0; tick < 128 && !isDone(job); tick++) {
+                Stage entered = (Stage) readField(job, "stage");
+                if (failVerification && entered == Stage.VERIFY) {
+                    world.metadata.put("0,64,0", Integer.valueOf(1));
+                }
+                boolean reverse = entered == Stage.ROLLBACK || entered == Stage.ROLLBACK_FINALIZE;
+                String index = entered == Stage.NOTIFY || entered.name().startsWith("ROLLBACK")
+                    ? "originalIndex" : "positionIndex";
+                long before = ((Number) readField(job, index)).longValue();
+                job.step();
+                if (readField(job, "stage") == entered) {
+                    assertEquals("到期后只完成当前格：" + entered, before + (reverse ? -1L : 1L),
+                        ((Number) readField(job, index)).longValue());
+                    yielded.add(entered);
+                }
+            }
+            assertTrue("逐格让出仍必须收敛", isDone(job));
+            for (Stage phase : new Stage[] { Stage.PREFLIGHT, Stage.SNAPSHOT, Stage.APPLY, Stage.FINALIZE }) {
+                assertTrue("前向相位必须观测到格边界让出：" + phase, yielded.contains(phase));
+            }
+            for (Stage phase : failVerification
+                ? new Stage[] { Stage.ROLLBACK, Stage.ROLLBACK_FINALIZE, Stage.ROLLBACK_VERIFY, Stage.ROLLBACK_NOTIFY }
+                : new Stage[] { Stage.VERIFY, Stage.NOTIFY }) {
+                assertTrue("收敛链必须观测到格边界让出：" + phase, yielded.contains(phase));
+            }
+            assertEquals(failVerification ? Status.PLACEMENT_FAILED : Status.SUCCESS, recorder.status);
+            assertEquals("只结算一次", 1, recorder.calls);
+            assertEquals("最终世界完整", failVerification ? 0 : 8, world.blocks.size());
+            assertEquals("托管只发生一次", 1, adapter.escrowCalls);
+            assertEquals("逐格让出不能漏算材料", 8L, adapter.escrowed.getTotalCount());
+            long remaining = 0L;
+            for (MaterialBuffer.Entry entry : projection.getBuffer().entries()) {
+                remaining += entry.getAmount();
+            }
+            assertEquals("成功完整扣料；回滚材料完整留在容器", failVerification ? 8L : 0L, remaining);
+        } finally {
+            job.closeLedger();
+        }
+    }
+
+    @Test
+    public void supplyTimeCountsButAnExpiredBudgetStillAttemptsOneReadyCell() throws Exception {
+        File dir = Files.createTempDirectory("placement-supply-budget").toFile();
+        ShellWorld world = world(0, dir);
+        ShellPlayer player = player(server("tester"), world, "tester", 0);
+        ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
+        UnloadingProvider provider = new UnloadingProvider();
+        provider.missing = true;
+        world.provider = provider.provider();
+        BuildJob job = job(player, world, forcedProjection(), new FakeCursor(2, 2, 2),
+            state -> new ResolvedState(SHELL_BLOCK, 0));
+        provider.onLoad = expireBudgetOnAccess(job);
+        try {
+            job.step();
+            assertEquals("PENDING 不推进游标", 0L, readField(job, "positionIndex"));
+            assertEquals("登记需求后不在同 tick 重复 advance", 0, provider.loadCalls);
+            job.step();
+            assertEquals("供给耗尽预算后仍允许一格最小进展", 1L, readField(job, "positionIndex"));
+            assertEquals("本 tick 仅一次供给", 1, provider.loadCalls);
+            // 绕过配置下限只发生在测试侧：极小预算仍能逐格走完整条状态机。
+            setField(job, BuildJob.class, "stageBudgetNanos", Long.valueOf(0L));
+            drive(job, 128);
+            assertTrue("极小预算不得活锁", isDone(job));
+            assertEquals(Status.SUCCESS, recorder.status);
+            assertEquals(8, world.blocks.size());
+        } finally {
+            job.closeLedger();
+        }
+    }
+
+    /** 两套真实执行器夹具复用同一到期动作；只反射生产已有 deadline，不增加生产注入点。 */
+    static Runnable expireBudgetOnAccess(ProjectionJob job) throws Exception {
+        Object budget = readField(job, "workBudget");
+        Field deadline = field(budget.getClass(), "deadline");
+        return () -> {
+            try {
+                deadline.setLong(budget, System.nanoTime());
+            } catch (IllegalAccessException failure) {
+                throw new AssertionError(failure);
+            }
+        };
+    }
+
     /**
      * <b>强制放置走完「写入 → 校验 → 成功」</b>——放置流水线首次在仓内跑完整条链。
      *
@@ -1013,6 +1120,7 @@ public class PlacementJobTest {
 
         private boolean missing;
         private int loadCalls;
+        private Runnable onLoad;
         private final Set<Long> loaded = new HashSet<Long>();
 
         private static long keyOf(int chunkX, int chunkZ) {
@@ -1031,6 +1139,9 @@ public class PlacementJobTest {
                     if ("loadChunk".equals(method.getName())) {
                         long key = keyOf(((Integer) args[0]).intValue(), ((Integer) args[1]).intValue());
                         loadCalls++;
+                        if (onLoad != null) {
+                            onLoad.run();
+                        }
                         loaded.add(Long.valueOf(key));
                         return null;
                     }
@@ -1431,6 +1542,7 @@ public class PlacementJobTest {
         /** 内存方块表：写入记录下来，读回同一份，好让「校验」相位真的能通过。 */
         private java.util.Map<String, Block> blocks;
         private java.util.Map<String, Integer> metadata;
+        private Runnable onBlockAccess;
 
         private ShellWorld() {
             super(null, null, "", 0, null, null);
@@ -1452,11 +1564,17 @@ public class PlacementJobTest {
 
         @Override
         public boolean isAirBlock(int x, int y, int z) {
+            if (onBlockAccess != null) {
+                onBlockAccess.run();
+            }
             return blocks.get(at(x, y, z)) == null && air;
         }
 
         @Override
         public Block getBlock(int x, int y, int z) {
+            if (onBlockAccess != null) {
+                onBlockAccess.run();
+            }
             return blocks.get(at(x, y, z));
         }
 
@@ -1505,6 +1623,9 @@ public class PlacementJobTest {
 
         @Override
         public void markBlockForUpdate(int x, int y, int z) {
+            if (onBlockAccess != null) {
+                onBlockAccess.run();
+            }
         }
     }
 

@@ -50,8 +50,8 @@ import net.minecraft.world.WorldServer;
  * 相位经 {@link Stage#unifiedProgress()} 投影、终态经 {@link Settlement} 表达）。</p>
  *
  * <p><b>剩余重复与抽取时机</b>：与 {@link RemovalJob} 的<b>整份还原</b>（停机回滚与接管中止）已抽到
- * {@link TraversalRestore}；阶段机、时间预算与终态端口仍是各自一份。完整骨架抽取需要同时重写两个约
- * 500 行的类，而当前纯 JVM 覆盖不到执行体内部（空壳世界覆写了 {@code setBlock}，走不到真实 Chunk 逻辑），
+ * {@link TraversalRestore}；时间预算共用 {@link CellWorkBudget}，阶段机与终态端口仍是各自一份。
+ * 完整骨架抽取需要同时重写两个约 500 行的类，而当前纯 JVM 覆盖不到执行体内部（空壳世界覆写了 {@code setBlock}，走不到真实 Chunk 逻辑），
  * 重构缺少验证手段——等有了实机回归手段再做，届时把本类与 {@link RemovalJob} 一起改。</p>
  */
 final class MovingJob implements ProjectionJob {
@@ -140,6 +140,7 @@ final class MovingJob implements ProjectionJob {
     private boolean rollbackDataPass;
     private long movedBlocks;
     private long stageBudgetNanos = ServerProjectionRegistry.STAGE_BUDGET_NANOS;
+    private final CellWorkBudget workBudget = new CellWorkBudget();
     /** 进度帧节流计数（阶段未变化时每 PROGRESS_TICKS_PER_FRAME tick 才广播一次）。 */
     private int progressTicks;
     /** 本批未推进一格：区块供给还没轮到（供 step 的推进循环提前退出用）。 */
@@ -183,6 +184,7 @@ final class MovingJob implements ProjectionJob {
 
     @Override
     public void step() {
+        workBudget.start(stageBudgetNanos);
         try {
             if (aborted || stage == Stage.DONE) {
                 return;
@@ -219,12 +221,13 @@ final class MovingJob implements ProjectionJob {
             // 相位 → 统一阶段的唯一迁移点：相位在推进中变更时由 enterStage 当场迁移，这里兜住
             // "相位没变但阶段尚未对齐"的入口（例如受理后的第一次 tick）。
             enterStage(stage);
-            long deadline = System.nanoTime() + stageBudgetNanos;
             Stage entered = stage;
+            boolean enteredDataPass = rollbackDataPass;
             do {
                 stalled = false;
                 advanceStageOnce();
-            } while (stage == entered && !stalled && System.nanoTime() - deadline < 0L);
+            } while (stage == entered && rollbackDataPass == enteredDataPass
+                && !stalled && workBudget.hasTimeLeft());
             publishProgress();
         } catch (IOException failure) {
             QzArchitect.LOG.error("Move of projection " + projection.getId()
@@ -317,7 +320,7 @@ final class MovingJob implements ProjectionJob {
      */
     private void check(long budget) throws IOException {
         long limit = Math.min(sourceCursor.getVolume(), positionIndex + budget);
-        while (positionIndex < limit) {
+        while (positionIndex < limit && workBudget.tryStartCell()) {
             int sx = sourceX(positionIndex);
             int sy = sourceY(positionIndex);
             int sz = sourceZ(positionIndex);
@@ -359,7 +362,7 @@ final class MovingJob implements ProjectionJob {
     private void move(long budget) throws IOException {
         moveStarted = true;
         long limit = Math.min(sourceCursor.getVolume(), positionIndex + budget);
-        while (positionIndex < limit) {
+        while (positionIndex < limit && workBudget.tryStartCell()) {
             PlacementSlot slot = slot(positionIndex);
             int sx = sourceX(positionIndex);
             int sy = sourceY(positionIndex);
@@ -423,10 +426,10 @@ final class MovingJob implements ProjectionJob {
      * 两遍还原在同一 tick 里全量做完——巨构进回滚就等于把服务端主线程按住不放，与"异步默认、按 tick
      * 推进"的既定语义不符（审查 P2）。现在两遍都按格分片：</p>
      * <ul>
-     *   <li>第一遍（方块本体）每 tick 至多 {@code budget} 条；</li>
-     *   <li>第一遍跑完后才进第二遍（metadata / TE），同样每 tick 至多 {@code budget} 条——
+     *   <li>第一遍（方块本体）每批至多 {@code budget} 条，逐格检查本 tick 的 deadline；</li>
+     *   <li>第一遍跑完后才进第二遍（metadata / TE），同样按计数与时间预算让出——
      *       两遍的先后顺序不能变，否则第二遍会在方块还没还原回去的位置上恢复 metadata；</li>
-     *   <li>列不可用或读账本失败时 {@code stalled} 让出本 tick、<b>游标不动</b>（读失败才前进，
+     *   <li>列不可用时 {@code stalled} 让出本 tick、<b>游标不动</b>（读账本失败才前进，
      *       因为它不可能自愈），跨 tick 的进度由 {@code originalIndex} / {@code rollbackDataPass} 保持。</li>
      * </ul>
      */
@@ -439,7 +442,7 @@ final class MovingJob implements ProjectionJob {
         // 游标在进入本相位时（fail）就已置到末条，因此这里不再重置——重置会让"卡在某条上"的让出
         // 变成每次从头再来。
         int processed = 0;
-        while (originalIndex >= 0L && processed < budget) {
+        while (originalIndex >= 0L && processed < budget && workBudget.tryStartCell()) {
             long readIndex = originalIndex;
             RollbackLedger.Record original;
             try {
@@ -470,17 +473,16 @@ final class MovingJob implements ProjectionJob {
             processed++;
         }
         if (originalIndex < 0L) {
-            // 第一遍全部完成才进第二遍：两遍的逆序顺序不能交错（第二遍依赖第一遍已把方块放回去）
+            // 第一遍全部完成才进第二遍，切换后立即让出，下一 tick 再恢复 metadata / TE。
             rollbackDataPass = true;
             originalIndex = originals.size() - 1L;
-            restoreBlockData(budget);
         }
     }
 
     /** 还原第二遍：metadata 与 TE（同样逆序、同样等列可用、游标不动，且同样受本 tick 的格预算约束）。 */
     private void restoreBlockData(long budget) {
         int processed = 0;
-        while (originalIndex >= 0L && processed < budget) {
+        while (originalIndex >= 0L && processed < budget && workBudget.tryStartCell()) {
             long readIndex = originalIndex;
             RollbackLedger.Record original;
             try {

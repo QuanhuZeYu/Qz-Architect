@@ -75,6 +75,18 @@ import net.minecraft.world.WorldServer;
  */
 final class PlacementChunkGate {
 
+    /** 首次触碰顺序属于放置侧；区块卸载后的重登记只替换需求，不改变顺序。 */
+    private static final class HeldDemand {
+
+        private final int order;
+        private ChunkSupply.Demand demand;
+
+        private HeldDemand(int order, ChunkSupply.Demand demand) {
+            this.order = order;
+            this.demand = demand;
+        }
+    }
+
     /**
      * 一侧需求表：前向侧与恢复侧各一份，各自持有独立的 {@link ChunkSupply} 与登记表。
      *
@@ -85,11 +97,12 @@ final class PlacementChunkGate {
 
         private final ChunkSupply supply;
         /** 本侧已登记的列；迭代顺序 ＝ 触碰顺序，失败归因取第一个。 */
-        private final Map<Long, ChunkSupply.Demand> held = new LinkedHashMap<Long, ChunkSupply.Demand>();
+        private final Map<Long, HeldDemand> held = new LinkedHashMap<Long, HeldDemand>();
+        private HeldDemand firstFailed;
 
         private DemandSide() {
             this.supply = new ChunkSupply(
-                platform, minChunkX, maxChunkX, minChunkZ, maxChunkZ, System::currentTimeMillis);
+                platform, minChunkX, maxChunkX, minChunkZ, maxChunkZ, System::currentTimeMillis, this::failed);
         }
 
         private void advance() {
@@ -105,10 +118,15 @@ final class PlacementChunkGate {
             int chunkX = blockX >> 4;
             int chunkZ = blockZ >> 4;
             Long key = Long.valueOf(ChunkSupply.keyOf(chunkX, chunkZ));
-            ChunkSupply.Demand demand = held.get(key);
-            if (demand == null) {
-                demand = supply.demand(chunkX, chunkZ);
-                held.put(key, demand);
+            HeldDemand entry = held.get(key);
+            if (entry == null) {
+                entry = new HeldDemand(held.size(), supply.demand(chunkX, chunkZ));
+                held.put(key, entry);
+            }
+            ChunkSupply.Demand demand = entry.demand;
+            if (demand.conclusion() == ChunkSupply.Conclusion.FAILED) {
+                // 已结算失败的重登记没有新的迁移事件，直接接住它沿用的终态。
+                failed(demand);
             }
             if (demand.conclusion() != ChunkSupply.Conclusion.READY) {
                 // PENDING：还没轮到，下一 tick 继续；FAILED：交给 failureStatus() 让作业收口
@@ -120,24 +138,30 @@ final class PlacementChunkGate {
             // 结论过期（见类注释）：退回重新登记。release 把「已就绪」留在读数里，随后的 demand 把可用性
             // 判回 PENDING，下一次 advance 会真正再 load 一次。
             supply.release(chunkX, chunkZ);
-            held.put(key, supply.demand(chunkX, chunkZ));
+            entry.demand = supply.demand(chunkX, chunkZ);
             return false;
         }
 
-        private ChunkSupply.Demand firstFailure() {
-            for (ChunkSupply.Demand demand : held.values()) {
-                if (demand.conclusion() == ChunkSupply.Conclusion.FAILED) {
-                    return demand;
-                }
+        private void failed(ChunkSupply.Demand demand) {
+            HeldDemand entry = held.get(Long.valueOf(ChunkSupply.keyOf(demand.chunkX(), demand.chunkZ())));
+            entry.demand = demand;
+            // 失败发生序可能与登记序相反（超时先于加载、READY 重登记）。不能直接用 supply.firstFailure()。
+            // 本侧只在最终收口时删除登记，失败又是终态，因此事件上取最小登记序即可保持原归因。
+            if (firstFailed == null || entry.order < firstFailed.order) {
+                firstFailed = entry;
             }
-            return null;
+        }
+
+        private ChunkSupply.Demand firstFailure() {
+            return firstFailed == null ? null : firstFailed.demand;
         }
 
         private void releaseAll() {
-            for (ChunkSupply.Demand demand : held.values()) {
-                supply.release(demand.chunkX(), demand.chunkZ());
+            for (HeldDemand entry : held.values()) {
+                supply.release(entry.demand.chunkX(), entry.demand.chunkZ());
             }
             held.clear();
+            firstFailed = null;
         }
     }
 

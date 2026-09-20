@@ -33,16 +33,33 @@ public final class MaterialRequirements {
 
     /** 记入一份需求（同一身份自动合并计数）。 */
     public void add(RequiredItemStack requirement) {
+        add(requirement, 1);
+    }
+
+    /**
+     * 一次合并已经聚合的数量，工作量只与身份有关。
+     *
+     * <p>移除对账得到的是每种材料的差额；重新按数量逐件调用单份入口，会把巨构结算变回按格数工作。
+     * 计数沿用既有 int 范围，溢出在修改任何账目之前拒绝，不能回绕成负数后静默吞掉返还。</p>
+     */
+    public void add(RequiredItemStack requirement, int count) {
         Objects.requireNonNull(requirement, "requirement");
+        if (count < 0) {
+            throw new IllegalArgumentException("Material count must not be negative: " + count);
+        }
+        if (count == 0) {
+            return;
+        }
         Object key = requirement.identityKey();
         Entry entry = entries.get(key);
+        int combined = Math.addExact(entry == null ? 0 : entry.count, count);
+        long combinedTotal = Math.addExact(total, (long) count);
         if (entry == null) {
-            // 首次出现即计 1：构造后不补计会让每个身份都少算一格（"首格不计"）
-            entries.put(key, new Entry(requirement));
+            entries.put(key, new Entry(requirement, combined));
         } else {
-            entry.count++;
+            entry.count = combined;
         }
-        total++;
+        total = combinedTotal;
     }
 
     /** @return 已记入的<b>格数</b>（不是条目数） */
@@ -85,11 +102,12 @@ public final class MaterialRequirements {
     public static final class Entry {
 
         private final RequiredItemStack requirement;
-        /** 该身份需要的数量；<b>构造即含首次出现的那一格</b>。 */
-        private int count = 1;
+        /** 该身份需要的数量；构造即包含首次合并的数量。 */
+        private int count;
 
-        private Entry(RequiredItemStack requirement) {
+        private Entry(RequiredItemStack requirement, int count) {
             this.requirement = requirement;
+            this.count = count;
         }
 
         /** @return 该身份的样板需求（物品 / 损害值 / NBT 匹配语义） */

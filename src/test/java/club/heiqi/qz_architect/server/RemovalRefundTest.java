@@ -83,6 +83,70 @@ public class RemovalRefundTest {
         }
     }
 
+    /** 用身份散列次数证明对账工作量与数量无关，避免依赖机器速度的耗时断言。 */
+    @Test
+    public void aLargeRefundKeepsTheSameIdentityWorkAsASmallRefund() {
+        CountingItem item = new CountingItem();
+        item.setUnlocalizedName("test:large_refund");
+        RequiredItemStack requirement = RequiredItemStack.of(item, 0, null);
+        MaterialKey key = MaterialIdentities.keyOf(requirement);
+        MaterialBuffer buffer = new MaterialBuffer();
+        long held = 3L;
+        buffer.deposit(key, held);
+        int referenceHashes = 0;
+        for (int count : new int[] { 8, Integer.MAX_VALUE }) {
+            item.hashLimit = Integer.MAX_VALUE;
+            MaterialRequirements swept = new MaterialRequirements();
+            swept.add(requirement, count);
+            item.hashes = 0;
+            if (referenceHashes > 0) {
+                item.hashLimit = referenceHashes;
+            }
+
+            MaterialRequirements extra = RemovalJob.reconcileRefund(swept, buffer);
+
+            assertEquals((long) count - held, extra.getTotalCount());
+            assertEquals((long) count - held, extra.entries().get(0).getCount());
+            assertEquals(held, buffer.amountOf(key));
+            assertEquals((long) count, swept.getTotalCount());
+            if (referenceHashes == 0) {
+                referenceHashes = item.hashes;
+                assertTrue("探针必须观察到真实身份聚合", referenceHashes > 0);
+            } else {
+                assertEquals("巨量差额只合并一次身份", referenceHashes, item.hashes);
+            }
+        }
+    }
+
+    /** 计数不能回绕成负值，也不能只更新总账或条目中的一份。 */
+    @Test
+    public void aggregateOverflowLeavesTheExistingBalanceIntact() {
+        RequiredItemStack requirement = RequiredItemStack.of(ITEM, 0, null);
+        MaterialRequirements swept = new MaterialRequirements();
+        swept.add(requirement, Integer.MAX_VALUE);
+        try {
+            swept.add(requirement);
+            org.junit.Assert.fail("超出既有 int 计数范围必须明确失败");
+        } catch (ArithmeticException expected) {
+            assertEquals((long) Integer.MAX_VALUE, swept.getTotalCount());
+            assertEquals(Integer.MAX_VALUE, swept.entries().get(0).getCount());
+        }
+    }
+
+    private static final class CountingItem extends Item {
+
+        private int hashes;
+        private int hashLimit = Integer.MAX_VALUE;
+
+        @Override
+        public int hashCode() {
+            hashes++;
+            if (hashes > hashLimit) {
+                throw new AssertionError("对账又开始按材料数量重复合并身份");
+            }
+            return System.identityHashCode(this);
+        }
+    }
 
     private static MaterialRequirements requirements(int count) {
         MaterialRequirements required = new MaterialRequirements();

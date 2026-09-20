@@ -70,8 +70,8 @@ import net.minecraft.world.WorldServer;
  * 迁移矩阵是唯一控制面）。</p>
  *
  * <p><b>剩余重复与抽取时机</b>：与 {@link MovingJob} 的<b>整份还原</b>（停机回滚与接管中止）已抽到
- * {@link TraversalRestore}；阶段机、时间预算与终态端口仍是各自一份。完整骨架抽取需要同时重写两个约
- * 500 行的类，而当前纯 JVM 覆盖不到执行体内部（空壳世界覆写了 {@code setBlock}，走不到真实 Chunk 逻辑），
+ * {@link TraversalRestore}；时间预算共用 {@link CellWorkBudget}，阶段机与终态端口仍是各自一份。
+ * 完整骨架抽取需要同时重写两个约 500 行的类，而当前纯 JVM 覆盖不到执行体内部（空壳世界覆写了 {@code setBlock}，走不到真实 Chunk 逻辑），
  * 重构缺少验证手段——等有了实机回归手段再做，届时把本类与 {@link MovingJob} 一起改。</p>
  */
 final class RemovalJob implements ProjectionJob {
@@ -182,6 +182,7 @@ final class RemovalJob implements ProjectionJob {
     private boolean rollbackDataPass;
     private long sweptBlocks;
     private long stageBudgetNanos = ServerProjectionRegistry.STAGE_BUDGET_NANOS;
+    private final CellWorkBudget workBudget = new CellWorkBudget();
     /** 进度帧节流计数（阶段未变化时每 PROGRESS_TICKS_PER_FRAME tick 才广播一次）。 */
     private int progressTicks;
     /** 本批未推进一格：区块供给还没轮到（供 step 的推进循环提前退出用）。 */
@@ -223,6 +224,7 @@ final class RemovalJob implements ProjectionJob {
 
     @Override
     public void step() {
+        workBudget.start(stageBudgetNanos);
         try {
             if (aborted || stage == Stage.DONE) {
                 return;
@@ -261,12 +263,13 @@ final class RemovalJob implements ProjectionJob {
             // 相位 → 统一阶段的唯一迁移点：相位在推进中变更时由 enterStage 当场迁移，这里兜住
             // "相位没变但阶段尚未对齐"的入口（例如受理后的第一次 tick）。
             enterStage(stage);
-            long deadline = System.nanoTime() + stageBudgetNanos;
             Stage entered = stage;
+            boolean enteredDataPass = rollbackDataPass;
             do {
                 stalled = false;
                 advanceStageOnce();
-            } while (stage == entered && !stalled && System.nanoTime() - deadline < 0L);
+            } while (stage == entered && rollbackDataPass == enteredDataPass
+                && !stalled && workBudget.hasTimeLeft());
             publishProgress();
         } catch (IOException failure) {
             QzArchitect.LOG.error("Removal of projection " + projection.getId()
@@ -357,7 +360,7 @@ final class RemovalJob implements ProjectionJob {
     private void sweep(long budget) throws IOException {
         sweepStarted = true;
         long limit = Math.min(cursor.getVolume(), positionIndex + budget);
-        while (positionIndex < limit) {
+        while (positionIndex < limit && workBudget.tryStartCell()) {
             PlacementSlot slot = slot(positionIndex);
             int x = worldX(positionIndex);
             int y = worldY(positionIndex);
@@ -455,6 +458,9 @@ final class RemovalJob implements ProjectionJob {
      * 已经建成的那批方块的材料账<b>还挂在容器里</b>，而清扫又把它们的成本算了一遍——两份都发就是
      * 同一批材料发两遍。{@link #reconcileRefund} 负责把这两份并成一份，容器剩下的余额也一并返还
      *（投影马上要从表里消失，留着就是销毁）。</p>
+     *
+     * <p>DELIVER 连同并账、发放与落盘保持一次完整结算，不在逐格 deadline 的可抢占边界内；
+     * 不能在缺少持久化恢复协议时仅把发放循环拆到下一 tick。</p>
      *
      * <h3>交付责任的真源与四步排序（F3 修复要点）</h3>
      *
@@ -595,8 +601,10 @@ final class RemovalJob implements ProjectionJob {
         for (MaterialRequirements.Entry entry : swept.entries()) {
             MaterialKey key = MaterialIdentities.keyOf(entry.getRequirement());
             long held = buffer.amountOf(key);
-            for (long index = held; index < entry.getCount(); index++) {
-                extra.add(entry.getRequirement());
+            long missing = (long) entry.getCount() - held;
+            if (missing > 0L) {
+                // 差额已有聚合数量，不能再逐件累加；正差额不会超过该条目的 int 数量。
+                extra.add(entry.getRequirement(), (int) missing);
             }
         }
         return extra;
@@ -657,11 +665,11 @@ final class RemovalJob implements ProjectionJob {
     /** 逆序还原已清扫的格子。掉落物不发（发了再回滚 = 凭空造物品）。 */
     private void rollback(long budget) throws IOException {
         if (rollbackDataPass) {
-            restoreBlockData();
+            restoreBlockData(budget);
             return;
         }
         int processed = 0;
-        while (originalIndex >= 0L && processed < budget) {
+        while (originalIndex >= 0L && processed < budget && workBudget.tryStartCell()) {
             long readIndex = originalIndex;
             RollbackLedger.Record original;
             try {
@@ -694,21 +702,16 @@ final class RemovalJob implements ProjectionJob {
             processed++;
         }
         if (originalIndex < 0L) {
+            // 两遍之间立即让出；下一 tick 沿同一恢复链继续 metadata / TE。
             rollbackDataPass = true;
             originalIndex = originals.size() - 1L;
-            restoreBlockData();
         }
     }
 
-    /**
-     * 还原第二遍：metadata 与 TE（同样逆序、同样等列可用、游标不动）。
-     *
-     * <p>它<b>没有时间预算</b>：第一遍已经按预算分片，第二遍是收尾的最后一段，分成两段只会让"第一遍
-     * 与第二遍的边界"多一个需要在跨 tick 之间保持的状态。列不可用时同样让出，由 {@code rollbackDataPass}
-     * 记住进度，下一 tick 从这里继续。</p>
-     */
-    private void restoreBlockData() {
-        while (originalIndex >= 0L) {
+    /** 还原第二遍：metadata 与 TE，同样按格数和 deadline 分片；缺列时让出且游标不动。 */
+    private void restoreBlockData(long budget) {
+        int processed = 0;
+        while (originalIndex >= 0L && processed < budget && workBudget.tryStartCell()) {
             long readIndex = originalIndex;
             RollbackLedger.Record original;
             try {
@@ -717,6 +720,7 @@ final class RemovalJob implements ProjectionJob {
                 rollbackFailed = true;
                 QzArchitect.LOG.error("Removal rollback finalization failed at record " + readIndex, failure);
                 originalIndex--;
+                processed++;
                 continue;
             }
             if (!chunks.readyForRestore(original.getX(), original.getZ())) {
@@ -732,6 +736,10 @@ final class RemovalJob implements ProjectionJob {
                 rollbackFailed = true;
                 QzArchitect.LOG.error("Removal rollback finalization failed at record " + readIndex, failure);
             }
+            processed++;
+        }
+        if (originalIndex >= 0L) {
+            return;
         }
         QzArchitect.LOG.info("Removal rollback restored {} block(s) for projection {}",
             Long.valueOf(originals.size()), Long.valueOf(projection.getId()));

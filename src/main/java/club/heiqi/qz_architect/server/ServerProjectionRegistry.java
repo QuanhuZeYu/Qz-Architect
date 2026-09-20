@@ -1783,6 +1783,7 @@ public final class ServerProjectionRegistry {
          * 按在途数量均分后写进来（见 {@code onServerTick}）。
          */
         private long stageBudgetNanos = STAGE_BUDGET_NANOS;
+        private final CellWorkBudget workBudget = new CellWorkBudget();
         private long actionableSlots;
         private int unsupportedSkipped;
         private Stage lastProgressStage;
@@ -1870,6 +1871,7 @@ public final class ServerProjectionRegistry {
         }
 
         public void step() {
+            workBudget.start(stageBudgetNanos);
             try {
                 if (aborted) {
                     // 投影已取消：终态在 abortForProjectionCancel() 里落定，这里不再推进
@@ -1925,22 +1927,11 @@ public final class ServerProjectionRegistry {
         }
 
         /**
-         * 在一个 tick 内尽量推进当前阶段：按时间预算重复调用单批推进，直到阶段变化或预算用尽。
+         * 在共享 step 预算内推进当前相位；批次保留计数上界，时间在每格开始前检查。
          *
-         * <p><b>结构为什么是"外层计时 + 内层单批"</b>而不是把截止时刻塞进每个阶段循环：
-         * 单批推进（{@code *_PER_TICK} 格）本来就是一个语义完整的推进单元，阶段方法无需知道
-         * "时间"这个概念；预算只决定"这一 tick 重复几批"。这样既拿到自适应速率，
-         * 又不改动五个阶段各自的推进与收敛判据（也就不用逐个复核它们的边界语义）。</p>
-         *
-         * <p><b>先做一批、再看时间</b>：与客户端 {@code compileUntil} 同款——保证即使预算极小
-         * 也一定有进展，不会出现"永远推进 0 格"的活锁。阶段变化（含失败进入回滚、取消终结）时
-         * 立即退出，不把新阶段的批次也算进本阶段预算。</p>
-         *
-         * <p><b>循环依赖的契约（新增阶段时必须遵守）</b>：单批调用必须<b>要么推进（游标前进）、
-         * 要么改阶段</b>，不得原地空转。已核对现有九个阶段分支都满足：五个前向阶段与四个回滚分支
-         * 各自在批内推进游标，走完即改阶段或 {@code complete()}（置 {@link Stage#DONE}）；
-         * {@code NOTIFY} 在索引已到末尾时直接收口成终态。若将来新增的阶段有"本批无事可做但也不改
-         * 阶段"的返回路径，本循环会烧满预算空转——那种阶段必须在返回前改阶段或显式告知无进展。</p>
+         * <p>首格的最小进展由 {@link CellWorkBudget} 保证，不随批次重新赠送。缺列时 stalled
+         * 立即退出且游标不动；相位变化时也立即退出，完整 APPLY → FINALIZE → VERIFY 不交错。
+         * 阶段末尾的材料结算仍是完整操作，不在逐格可抢占边界内。</p>
          */
         private void advanceStage() throws IOException {
             if (stage == Stage.DONE) {
@@ -1948,15 +1939,14 @@ public final class ServerProjectionRegistry {
                 // 空转到截止（DONE 永远等于 entered）——白烧 5 ms 主线程时间
                 return;
             }
-            long deadline = System.nanoTime() + stageBudgetNanos;
             Stage entered = stage;
             do {
                 stalled = false;
                 advanceStageOnce();
-            } while (stage == entered && !stalled && System.nanoTime() - deadline < 0L);
+            } while (stage == entered && !stalled && workBudget.hasTimeLeft());
         }
 
-        /** 单批推进：推进 {@code *_PER_TICK} 格（语义与改动前的每次 tick 调用完全一致）。 */
+        /** 单批至多推进 {@code *_PER_TICK} 格；到期可在任意格边界提前让出。 */
         private void advanceStageOnce() throws IOException {
             switch (stage) {
                 case PREFLIGHT:
@@ -2079,7 +2069,7 @@ public final class ServerProjectionRegistry {
 
         private void preflight(int budget) {
             long limit = Math.min(cursor.getVolume(), positionIndex + budget);
-            while (positionIndex < limit) {
+            while (positionIndex < limit && workBudget.tryStartCell()) {
                 PlacementSlot slot = slot(positionIndex);
                 int x = worldX(positionIndex);
                 int y = worldY(positionIndex);
@@ -2150,7 +2140,7 @@ public final class ServerProjectionRegistry {
 
         private void snapshot(int budget) throws IOException {
             long limit = Math.min(cursor.getVolume(), positionIndex + budget);
-            while (positionIndex < limit) {
+            while (positionIndex < limit && workBudget.tryStartCell()) {
                 int x = worldX(positionIndex);
                 int y = worldY(positionIndex);
                 int z = worldZ(positionIndex);
@@ -2176,7 +2166,7 @@ public final class ServerProjectionRegistry {
         private void apply(int budget) {
             writesStarted = true;
             long limit = Math.min(cursor.getVolume(), positionIndex + budget);
-            while (positionIndex < limit) {
+            while (positionIndex < limit && workBudget.tryStartCell()) {
                 PlacementSlot slot = slot(positionIndex);
                 if (!slot.isSupported()) {
                     positionIndex++;
@@ -2226,7 +2216,7 @@ public final class ServerProjectionRegistry {
 
         private void finalizeStates(int budget) {
             long limit = Math.min(cursor.getVolume(), positionIndex + budget);
-            while (positionIndex < limit) {
+            while (positionIndex < limit && workBudget.tryStartCell()) {
                 PlacementSlot slot = slot(positionIndex);
                 if (!slot.isSupported()) {
                     positionIndex++;
@@ -2277,7 +2267,7 @@ public final class ServerProjectionRegistry {
 
         private void verify(int budget) throws IOException {
             long limit = Math.min(cursor.getVolume(), positionIndex + budget);
-            while (positionIndex < limit) {
+            while (positionIndex < limit && workBudget.tryStartCell()) {
                 int x = worldX(positionIndex);
                 int y = worldY(positionIndex);
                 int z = worldZ(positionIndex);
@@ -2333,7 +2323,7 @@ public final class ServerProjectionRegistry {
         private void rollback(int budget) throws IOException {
             int processed = 0;
             int unreadable = 0;
-            while (originalIndex >= 0L && processed < budget) {
+            while (originalIndex >= 0L && processed < budget && workBudget.tryStartCell()) {
                 // **账本读取必须在 try 内**（审查报的 P9）。读失败若逃出本方法，会撞上 step() 的 catch
                 // → failWithDetail 的回滚系早退：它只置 rollbackFailed 就返回，本 tick 到此为止。游标虽靠
                 // originalIndex-- 前进了一格，但**本方法的批次预算被彻底绕过**——回滚链退化成每条记录各烧
@@ -2383,7 +2373,7 @@ public final class ServerProjectionRegistry {
         private void finalizeRollback(int budget) throws IOException {
             int processed = 0;
             int unreadable = 0;
-            while (originalIndex >= 0L && processed < budget) {
+            while (originalIndex >= 0L && processed < budget && workBudget.tryStartCell()) {
                 long readIndex = originalIndex;   // 同上（P9）：读失败必须在批内处理，别让预算被绕过
                 RollbackLedger.Record original;
                 try {
@@ -2425,7 +2415,7 @@ public final class ServerProjectionRegistry {
         private void verifyRollback(int budget) throws IOException {
             int unreadable = 0;
             long limit = Math.min(originals.size(), originalIndex + budget);
-            while (originalIndex < limit) {
+            while (originalIndex < limit && workBudget.tryStartCell()) {
                 long readIndex = originalIndex;
                 RollbackLedger.Record original;
                 try {
@@ -2466,7 +2456,7 @@ public final class ServerProjectionRegistry {
         private void notifyChanges(int budget, boolean committed) throws IOException {
             int unnotified = 0;
             long limit = Math.min(originals.size(), originalIndex + budget);
-            while (originalIndex < limit) {
+            while (originalIndex < limit && workBudget.tryStartCell()) {
                 // 本相位的读取同样必须在 try 内（P9 的第四个也是最后一个点，独立收尾时实测漏在这里）：
                 // 读失败逃出去会撞上 step() 的 catch——成功路径上它会**把一个已成功的放置拖进回滚链**
                 // （failWithDetail 在 NOTIFY 相位不早退），回滚路径上则退化成每条记录一个 tick。

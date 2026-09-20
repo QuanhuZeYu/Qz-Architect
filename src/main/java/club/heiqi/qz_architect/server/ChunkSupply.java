@@ -1,9 +1,12 @@
 package club.heiqi.qz_architect.server;
 
 import java.io.IOException;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Consumer;
 import java.util.function.LongSupplier;
 
 import club.heiqi.qz_architect.QzArchitect;
@@ -37,13 +40,12 @@ import club.heiqi.qz_architect.QzArchitect;
  * 的需求都只意味着「让出本 tick」，不意味着失败——失败是 {@link Conclusion#FAILED} 加上
  * {@link Demand#failure()} 里那个具体原因。</p>
  *
- * <h3>两张表与它们的成本</h3>
+ * <h3>需求索引与推进成本</h3>
  *
- * <p>{@code active} 只装「还被引用」的需求，{@link #advance} 与 {@link #snapshot} 都只碰它；
- * 已结算的列只往 {@code settled} 里留一条结论（用来保证「每列只计一次」），
- * <b>不参与每 tick 遍历</b>。于是「读数不做全选区扫描」这条成本承诺在巨构下也成立：推进与读数的代价
- * 只与<b>尚未结算的需求数</b>成正比，与曾登记过多少列无关。代价是已结算坐标集合的内存与「曾登记过的
- * 区块列数」成正比（≤ 选区列数）。</p>
+ * <p>{@code active} 按坐标保存仍被引用的需求；{@code pending} 只索引其中 PENDING 的同一批对象，
+ * 按登记顺序推进，不复制结论或计数桶。READY 足迹即使一直驻留，也不参与每 tick 遍历。
+ * 已释放的列只往 {@code settled} 留结算结论，保证每列只计一次；{@link #snapshot} 直接读计数桶。
+ * 因而推进代价只与当前 PENDING 数相关，读数为常数时间；索引随终态与最终释放移除。</p>
  *
  * <h3>不污染纪律</h3>
  *
@@ -252,14 +254,18 @@ public final class ChunkSupply {
 
     private final ChunkSupplyPlatform platform;
     private final LongSupplier clock;
+    /** 状态迁移的同步失败事件；已结算重登记直接沿用结论，捕获侧仍查询失败发生序。 */
+    private final Consumer<Demand> failureListener;
     private final int minChunkX;
     private final int maxChunkX;
     private final int minChunkZ;
     private final int maxChunkZ;
     /** 选区内的区块列总数（与推进进度无关）。 */
     private final long total;
-    /** 还被引用的需求：{@link #advance} 与 {@link #snapshot} 的唯一遍历对象。 */
+    /** 还被引用的需求：负责坐标去重与租约生命周期，不参与每 tick 扫描。 */
     private final Map<Long, Demand> active = new LinkedHashMap<Long, Demand>();
+    /** 仅索引 active 中的 PENDING，重试保留原登记位置；重新登记追加到末尾。 */
+    private final Set<Demand> pending = new LinkedHashSet<Demand>();
     /**
      * 已结算的列 → 结算结论（保证读数单调、每列只计一次）。
      *
@@ -297,8 +303,20 @@ public final class ChunkSupply {
         int minChunkZ,
         int maxChunkZ,
         LongSupplier clock) {
+        this(platform, minChunkX, maxChunkX, minChunkZ, maxChunkZ, clock, null);
+    }
+
+    ChunkSupply(
+        ChunkSupplyPlatform platform,
+        int minChunkX,
+        int maxChunkX,
+        int minChunkZ,
+        int maxChunkZ,
+        LongSupplier clock,
+        Consumer<Demand> failureListener) {
         this.platform = platform;
         this.clock = clock;
+        this.failureListener = failureListener;
         this.minChunkX = minChunkX;
         this.maxChunkX = maxChunkX;
         this.minChunkZ = minChunkZ;
@@ -369,6 +387,9 @@ public final class ChunkSupply {
             loadingCount++;
         }
         active.put(key, created);
+        if (created.conclusion == Conclusion.PENDING) {
+            pending.add(created);
+        }
         return created;
     }
 
@@ -410,6 +431,7 @@ public final class ChunkSupply {
             heldCount--;
         }
         demand.held = false;
+        pending.remove(demand);
         active.remove(key);
         if (demand.bucket == Bucket.PENDING) {
             // 还没读出结论就放弃：读数回到「未轮到」，不占任何桶
@@ -428,7 +450,7 @@ public final class ChunkSupply {
      * 「正在准备」，而玩家什么也看不到。</p>
      */
     public void advance(ChunkSupplyLimits limits) {
-        if (active.isEmpty()) {
+        if (pending.isEmpty()) {
             return;
         }
         if (!platform.providerAvailable()) {
@@ -436,22 +458,27 @@ public final class ChunkSupply {
             return;
         }
         long now = clock.getAsLong();
-        for (Demand demand : active.values()) {
-            if (demand.conclusion == Conclusion.PENDING
-                && now - demand.requestedAt >= limits.chunkLoadTimeoutMillis()) {
+        Iterator<Demand> timeouts = pending.iterator();
+        while (timeouts.hasNext()) {
+            Demand demand = timeouts.next();
+            if (now - demand.requestedAt >= limits.chunkLoadTimeoutMillis()) {
+                timeouts.remove();
                 fail(demand, Failure.TIMEOUT);
             }
         }
         int budget = limits.chunksPerTick();
-        for (Demand demand : active.values()) {
-            if (demand.conclusion != Conclusion.PENDING) {
-                continue;
-            }
+        Iterator<Demand> work = pending.iterator();
+        while (work.hasNext()) {
             if (budget <= 0 || heldCount >= limits.maxResidentChunks()) {
                 // 本 tick 到此为止：剩下的留到下一 tick，既不是失败也不是空转
                 return;
             }
+            Demand demand = work.next();
             advanceOne(demand, limits);
+            if (demand.conclusion != Conclusion.PENDING) {
+                work.remove();
+            }
+            // 重试保留在原位置；当前迭代器只走一次，不能在本轮重新消耗它的加载预算。
             budget--;
         }
     }
@@ -535,15 +562,19 @@ public final class ChunkSupply {
         if (firstFailure == null) {
             firstFailure = demand;
         }
+        if (failureListener != null) {
+            failureListener.accept(demand);
+        }
         QzArchitect.LOG.warn(
             "Chunk ({}, {}) could not be prepared for blueprint work: {}", demand.chunkX, demand.chunkZ, failure);
     }
 
     private void failEveryPending(Failure failure) {
-        for (Demand demand : active.values()) {
-            if (demand.conclusion == Conclusion.PENDING) {
-                fail(demand, failure);
-            }
+        Iterator<Demand> work = pending.iterator();
+        while (work.hasNext()) {
+            Demand demand = work.next();
+            work.remove();
+            fail(demand, failure);
         }
     }
 
@@ -613,7 +644,7 @@ public final class ChunkSupply {
         return generatedCount;
     }
 
-    /** @return 当前还被引用的需求数（推进与遍历的代价只与它成正比） */
+    /** @return 当前还被引用的需求数（包含仍驻留的 READY 足迹） */
     public int outstandingDemands() {
         return active.size();
     }

@@ -1888,6 +1888,8 @@ public class PlacementPlatformWiringTest {
 
         Method rollback = MovingJob.class.getDeclaredMethod("rollback", long.class);
         rollback.setAccessible(true);
+        // 本条直接验证格数上界：显式启动宽裕时间预算；到期边界由 step 级用例覆盖。
+        ((CellWorkBudget) readField(job, "workBudget")).start(java.util.concurrent.TimeUnit.MINUTES.toNanos(1));
         rollback.invoke(job, Long.valueOf(1L));
         assertEquals("一次 rollback(1) 只允许还原一条（预算必须真的限制分片）", 1, world.blocks.size());
         rollback.invoke(job, Long.valueOf(1L));
@@ -1897,8 +1899,71 @@ public class PlacementPlatformWiringTest {
         rollback.invoke(job, Long.valueOf(1L));
         assertEquals("第二遍同样按预算推进，世界不再变化（三格已还原）", 3, world.blocks.size());
         rollback.invoke(job, Long.valueOf(1L));
+        rollback.invoke(job, Long.valueOf(1L));
         assertEquals("两遍跑完后世界整份还原", 3, world.blocks.size());
         assertEquals("回滚必须收口到终态", "DONE", String.valueOf(readField(job, "stage")));
+    }
+
+    @Test
+    public void costlyRemovalRollbackCellsYieldAndRestoreWorldAndMaterials() throws Exception {
+        assertCostlyTraversalRollback(false);
+    }
+
+    @Test
+    public void costlyMoveRollbackCellsYieldAndRestoreWorldAndMaterials() throws Exception {
+        assertCostlyTraversalRollback(true);
+    }
+
+    private void assertCostlyTraversalRollback(boolean moving) throws Exception {
+        File dir = temporaryDirectory();
+        ShellWorld world = world(0, dir);
+        ShellPlayer player = player(server("tester"), world, "tester", 0);
+        ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
+        useWorldDirectory(dir);
+        TerminalRecorder terminal = new TerminalRecorder();
+        setTerminalReceipt(terminal);
+        ReceiptRecorder created = new ReceiptRecorder();
+        manager().create(player, createRequest(0, false), created);
+        long id = created.receipt.getProjectionId();
+        Projection projection = projectionsOf(manager()).get(Long.valueOf(id));
+        MaterialKey material = new MaterialKey("test:budgeted", 0, null);
+        projection.getBuffer().deposit(material, 3L);
+        ReceiptRecorder accepted = new ReceiptRecorder();
+        manager().operate(player, moving
+            ? OperationRequest.move(id, 64, 64, 64, OrthogonalTransform.identity(), null)
+            : OperationRequest.of(id, Operation.REMOVE), accepted);
+        assertEquals(Status.SUCCESS, accepted.status());
+        ProjectionJob job = jobsOf(manager()).get(Long.valueOf(id));
+        RollbackLedger ledger = installSweptRecords(job, world, dir, 3);
+        // 复用既有账本夹具，只替代纯 JVM 无注册表的记账；失败与两遍恢复仍由真实执行器推进。
+        lifecycleOf(job).advanceTo(BlueprintJobStage.ENCODING);
+        setField(job, job.getClass(), moving ? "moveStarted" : "sweepStarted", Boolean.TRUE);
+        Method fail = job.getClass().getDeclaredMethod("fail", Status.class, ResultDetail.class);
+        fail.setAccessible(true);
+        fail.invoke(job, Status.PLACEMENT_FAILED, ResultDetail.none());
+        world.onBlockAccess = PlacementJobTest.expireBudgetOnAccess(job);
+        for (long index = ledger.size() - 1L; index >= 0L; index--) {
+            job.step();
+            assertEquals("昂贵还原之后本 tick 不得继续下一条", ledger.size() - index, world.blocks.size());
+            assertEquals("首遍结束只切换遍次，不执行数据还原", index == 0L,
+                readField(job, "rollbackDataPass"));
+        }
+        assertEquals("第二遍必须从账本末尾开始", ledger.size() - 1L, readField(job, "originalIndex"));
+        // 制造仍待终局化的 metadata，证明第二遍不是只移动游标。
+        world.metadata.replaceAll((position, metadata) -> Integer.valueOf(7));
+        for (long index = ledger.size() - 1L; index >= 0L; index--) {
+            job.step();
+            assertEquals("数据还原同样逐格让出", index - 1L, readField(job, "originalIndex"));
+        }
+        assertEquals("两遍完整收敛", "DONE", String.valueOf(readField(job, "stage")));
+        assertNotNull(terminal.receipt);
+        assertEquals("完整回滚保留原失败码", Status.PLACEMENT_FAILED, terminal.receipt.getStatus());
+        for (int index = 0; index < 3; index++) {
+            assertNotNull(world.getBlock(10 + index, 64, 10));
+            assertEquals("metadata 完整还原", 0, world.getBlockMetadata(10 + index, 64, 10));
+        }
+        assertEquals("回滚不交付任何落物", 0, world.spawnedEntities.size());
+        assertEquals("材料完整保留", 3L, projection.getBuffer().amountOf(material));
     }
 
     /** <b>移动侧接管中止的还原不完整同样收口为 FAILED</b>（三条作业同一口径）。 */
@@ -2239,6 +2304,7 @@ public class PlacementPlatformWiringTest {
         /** 内存方块表：写入记录下来，读回同一份，好让「校验」相位真的能通过。 */
         java.util.Map<String, Block> blocks;
         java.util.Map<String, Integer> metadata;
+        Runnable onBlockAccess;
         /**
          * 还愿意收下几件落物；0 表示世界从此拒绝（F3 的「发物失败」可控点）。
          *
@@ -2278,6 +2344,9 @@ public class PlacementPlatformWiringTest {
 
         @Override
         public Block getBlock(int x, int y, int z) {
+            if (onBlockAccess != null) {
+                onBlockAccess.run();
+            }
             return blocks.get(at(x, y, z));
         }
 
