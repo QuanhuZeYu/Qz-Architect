@@ -182,6 +182,17 @@ public class CaptureStatusHudWiringTest {
         Integer.valueOf(1), Long.valueOf(1L), Double.valueOf(1.0), new java.util.Date(0L), "s" };
 
     /**
+     * 探到多少个实参就不再往上试。
+     *
+     * <p>第 85 路 F85-3 实测：这个上限原先是 <b>32</b>，于是「40 个 {@code %s}」与「{@code %33$s}」这类
+     * <b>合法</b>模板在哑元不够时抛 {@code MissingFormatArgumentException}，被结构判定读成「模板非法」，
+     * 于是本该由「个数不符」报出来的问题改报「不是合法格式串」。语言文件里不会有 256 个占位符，提到
+     * 这里就不会再撞上限；真撞上（模板要 257 个以上参数）时仍会报「不是合法格式串」——那是本判据的
+     * 已知上界，写在这里而不是留着让人重新踩。</p>
+     */
+    private static final int MAX_ARGUMENTS = 256;
+
+    /**
      * 模板所需的实参个数——<b>用 {@code String.format} 自己判定</b>，不用正则数占位符。
      *
      * <p>第 82 路 F82-5 实测：正则与 Java 的真实语义有两类偏差——{@code %%s} 被误报成一个占位符
@@ -226,7 +237,7 @@ public class CaptureStatusHudWiringTest {
 
     /** 用同一种类型的哑元填满参数，找最小的成功个数；这种类型满足不了模板时返回 -1。 */
     private static int smallestCountThatFormats(String template, Object sample) {
-        for (int count = 0; count <= 32; count++) {
+        for (int count = 0; count <= MAX_ARGUMENTS; count++) {
             try {
                 String.format(template, filled(count, sample));
                 return count;
@@ -251,7 +262,7 @@ public class CaptureStatusHudWiringTest {
     private static boolean isStructurallyInvalid(String template) {
         for (Object sample : DUMMY_SAMPLES) {
             try {
-                String.format(template, filled(32, sample));
+                String.format(template, filled(MAX_ARGUMENTS, sample));
                 return false;
             } catch (java.util.IllegalFormatConversionException typeMismatch) {
                 // 类型不匹配与结构无关，换下一种哑元
