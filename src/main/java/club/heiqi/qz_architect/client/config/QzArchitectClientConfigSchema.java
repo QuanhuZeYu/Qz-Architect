@@ -112,12 +112,13 @@ public final class QzArchitectClientConfigSchema {
     public static final int MIN_SHARD_TIMEOUT_MILLIS = 1_000;
     public static final int MAX_SHARD_TIMEOUT_MILLIS = 600_000;
     /**
-     * 蓝图字节上限内置默认（字节）：与服务端默认上限同值（16 MiB）。
+     * 蓝图字节上限内置默认（字节）：int 域上限，与服务端默认同源。
      *
      * <p>「本机愿意发送」的默认不该比服务端默认更严，否则引入本键后，原本能放置的蓝图会在客户端被
-     * 新默认拦下——默认值必须保持与「只受服务端上限约束」时一致的行为。</p>
+     * 新默认拦下——默认值必须保持与「只受服务端上限约束」时一致的行为。用户 2026-09-19 裁定「默认下
+     * 可创建大小 == 可放置大小，且都是几乎无上限水平」，两侧因此同步取值域上限。</p>
      */
-    public static final int DEFAULT_MAX_BLUEPRINT_BYTES = 16 * 1024 * 1024;
+    public static final int DEFAULT_MAX_BLUEPRINT_BYTES = Integer.MAX_VALUE;
 
     /** 放置面板的移动步长档位表（格），保序；配置值不在表内时由 {@link #ladderWith} 并入。 */
     public static final List<String> MOVE_STEP_LADDER =

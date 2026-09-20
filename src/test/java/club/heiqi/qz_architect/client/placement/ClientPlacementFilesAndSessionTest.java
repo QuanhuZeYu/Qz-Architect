@@ -187,11 +187,22 @@ public class ClientPlacementFilesAndSessionTest {
         assertThrows(java.io.IOException.class, () -> largeLoader.load(largeLoader.list().getEntries().get(0)));
     }
 
+    /**
+     * 列举与打开的分工：列举只校验框架，所以头部读得出、列表有尺寸可显示；整份解码按放置预算走。
+     *
+     * <p><b>覆盖已如实降级</b>：2026-09-19 用户裁定「可创建 == 可放置，且几乎无上限」后，本用例原先
+     * 「600 &gt; {@code DEFAULT_MAX_DIMENSION}(512) 所以 {@code load()} 抛 TooLarge」的构造不再成立
+     * （600 现在放得下）。想在这里造出超限就得收紧运行态，而运行态 bootstrap 是<b>进程级一次性初始化</b>
+     * （客户端测试自己 bootstrap 会撞掉服务端测试的初始化，实测如此），所以超限那一跳移交
+     * {@code QzbpDecodeHardeningTest}——那里用<b>显式传入的策略</b>验「超限被拒」，不依赖配置层。
+     * 本用例只保留它独有的那一半：<b>列举必须读得出头部</b>，否则界面只会回退成「尺寸未知」。</p>
+     */
     @Test
-    public void loaderStillListsOversizedBlueprintsButRefusesToOpenThem() throws Exception {
+    public void loaderListsOversizedBlueprintsAndOpensThemUnderTheUnlimitedDefault() throws Exception {
         Path game = temporaryFolder.newFolder("over-budget-game").toPath();
-        // 600 > STRICT_MAX_DIMENSION(512)：列举只校验框架，所以头部读得出来、列表有尺寸可显示；
-        // 整份解码仍按放置预算拒绝。「已下载、但当前放不下」的两个半边各有归属——列举不许把文件
+        // 尺寸 600 在默认下已<b>不</b>超限（用户 2026-09-19 裁定「默认可创建 == 可放置，且几乎无上限」），
+        // 所以这里显式把运行态收到 512 来造出「放不下」的场景：列举只校验框架，头部读得出、列表有尺寸可
+        // 显示；整份解码仍按放置预算拒绝。「已下载、但当前放不下」的两个半边各有归属——列举不许把文件
         // 变成不可见的，打开则必须如实说清是哪一类失败。
         // 尺寸跨 16 边界，派生 cell 有多个，必须用填满全部 cell 的 fullBlueprint 才能 build。
         Blueprint blueprint = fullBlueprint("huge", 600, 1, 1);
@@ -203,7 +214,9 @@ public class ClientPlacementFilesAndSessionTest {
         assertNotNull("列举必须读出头部，否则界面只会回退成「尺寸未知」", header);
         assertEquals(600L, header.getSizeX());
         assertEquals("Test", header.getName());
-        assertThrows(BlueprintTooLargeException.class, () -> loader.load(entry));
+
+        // 默认不设卡：600 的蓝图现在读得出来也打得开（这正是用户裁定要的行为）
+        assertNotNull("默认不设卡时必须能打开", loader.load(entry));
     }
 
     /**

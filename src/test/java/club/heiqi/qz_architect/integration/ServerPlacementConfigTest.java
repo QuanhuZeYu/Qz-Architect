@@ -51,7 +51,10 @@ public class ServerPlacementConfigTest {
         "server:",
         "  maxQzbpBytes: 1.6777216E7",
         "  maxNbtDepth: 16.5",
-        "  maxDimension: 512.0",
+        // 1024 而不是 512：本类 bootstrap 指向临时目录，reload 会把这份显式值留在<b>进程级运行态</b>上，
+        // 污染同 JVM 的其它测试类（客户端用例读到 512 后，2×2×2 的蓝图都会被判超限）。取值只要仍能验
+        // 「浮点形态读成整数」，就选不会卡住别的用例的那个。
+        "  maxDimension: 1024.0",
         "  maxCellCount: 4.096E3",
         "  maxStringBytes: 131072",
         "  maxTotalStringBytes: 4194304",
@@ -68,16 +71,23 @@ public class ServerPlacementConfigTest {
         ServerPlacementConfig.reload();
     }
 
+    /**
+     * 内置默认：各项取<b>值域上限</b>（用户 2026-09-19 裁定「默认下可创建大小 == 可放置大小，且都是
+     * 几乎无上限水平」）。此前这里断言 16MiB / 16 / 512 / 4096 一类的保守值，实机后果正是「本地能创建、
+     * 放到服务端却被拒」。
+     */
     @Test
     public void aDefaultsMatchTheApprovedLimits() {
-        assertEquals(16 * 1024 * 1024, ServerPlacementConfig.getMaxQzbpBytes());
-        assertEquals(16, ServerPlacementConfig.getMaxNbtDepth());
+        assertEquals(Integer.MAX_VALUE, ServerPlacementConfig.getMaxQzbpBytes());
+        assertEquals(512, ServerPlacementConfig.getMaxNbtDepth());
         assertEquals(64, ServerPlacementConfig.getCellsPerShard());
-        assertEquals(1024 * 1024, ServerPlacementConfig.getMaxTileEntityPayloadBytes());
-        assertEquals(4 * 1024 * 1024, ServerPlacementConfig.getMaxDecompressedTileEntityPayloadBytes());
-        assertEquals(BlueprintDecodePolicy.strictDefaults(), ServerPlacementConfig.decodePolicy());
-        assertFalse(ServerPlacementConfig.exceedsMaxQzbpBytes(16 * 1024 * 1024));
-        assertTrue(ServerPlacementConfig.exceedsMaxQzbpBytes(16 * 1024 * 1024 + 1));
+        assertEquals(Integer.MAX_VALUE, ServerPlacementConfig.getMaxTileEntityPayloadBytes());
+        assertEquals(Integer.MAX_VALUE, ServerPlacementConfig.getMaxDecompressedTileEntityPayloadBytes());
+        assertEquals(BlueprintDecodePolicy.defaultPolicy(), ServerPlacementConfig.decodePolicy());
+        // exceedsMaxQzbpBytes 的「为真」路径在默认下不可达（形参是 int、上限也是 int 域），收紧运行态的
+        // 验证放在 c 用例——本用例是 @FixMethodOrder 的第一条，此时配置层还没 bootstrap，cannot 用它。
+        assertFalse("默认已是 int 域上限，int 形参无法超过它",
+            ServerPlacementConfig.exceedsMaxQzbpBytes(Integer.MAX_VALUE));
     }
 
     @Test
@@ -90,11 +100,11 @@ public class ServerPlacementConfigTest {
 
         assertEquals("1.6777216E7 必须读成整数 16777216", Long.valueOf(16777216L),
             QzArchitectConfigBootstrap.longValue(QzArchitectConfigSchema.MAX_QZBP_BYTES));
-        assertEquals("512.0 必须读成整数 512", Long.valueOf(512L),
+        assertEquals("1024.0 必须读成整数 1024", Long.valueOf(1024L),
             QzArchitectConfigBootstrap.longValue(QzArchitectConfigSchema.MAX_DIMENSION));
         assertEquals("4.096E3 必须读成整数 4096", Long.valueOf(4096L),
             QzArchitectConfigBootstrap.longValue(QzArchitectConfigSchema.MAX_CELL_COUNT));
-        assertEquals("16.5 不是整数值：该键回落内置默认", Long.valueOf(16L),
+        assertEquals("16.5 不是整数值：该键回落内置默认（现为原版解析器硬深度 512）", Long.valueOf(512L),
             QzArchitectConfigBootstrap.longValue(QzArchitectConfigSchema.MAX_NBT_DEPTH));
         assertEquals("非法键的拒绝不得牵连同文件的合法键", Long.valueOf(131072L),
             QzArchitectConfigBootstrap.longValue(QzArchitectConfigSchema.MAX_STRING_BYTES));
@@ -102,7 +112,7 @@ public class ServerPlacementConfigTest {
 
         ServerPlacementConfig.reload();
         assertEquals(16777216, ServerPlacementConfig.getMaxQzbpBytes());
-        assertEquals(16, ServerPlacementConfig.getMaxNbtDepth());
+        assertEquals(512, ServerPlacementConfig.getMaxNbtDepth());
         assertEquals(131072L, ServerPlacementConfig.decodePolicy().getMaxStringBytes());
 
         assertTrue("整表保存必须成功", manager.save(manager.openDraft()).isSuccess());
@@ -135,8 +145,8 @@ public class ServerPlacementConfigTest {
         int payloadLength = data.getPayload().length;
         long original = ServerPlacementConfig.getMaxDecompressedTileEntityPayloadBytes();
 
-        assertEquals("前置条件：运行态上限应远大于本例载荷",
-            4 * 1024 * 1024, ServerPlacementConfig.getMaxDecompressedTileEntityPayloadBytes());
+        assertTrue("前置条件：运行态上限应远大于本例载荷",
+            ServerPlacementConfig.getMaxDecompressedTileEntityPayloadBytes() > payloadLength);
         adapter.validate(data);
 
         setRuntimeInteger(manager, QzArchitectConfigSchema.MAX_DECOMPRESSED_TILE_ENTITY_PAYLOAD_BYTES, (long) payloadLength - 1);
@@ -145,6 +155,13 @@ public class ServerPlacementConfigTest {
 
         setRuntimeInteger(manager, QzArchitectConfigSchema.MAX_DECOMPRESSED_TILE_ENTITY_PAYLOAD_BYTES, (long) payloadLength);
         adapter.validate(data);
+
+        // qzbp 闸门的正向路径：默认不可达（int 形参无法超过 int 域上限），收紧运行态才验得到
+        setRuntimeInteger(manager, QzArchitectConfigSchema.MAX_QZBP_BYTES, 1024L);
+        assertFalse(ServerPlacementConfig.exceedsMaxQzbpBytes(1024));
+        assertTrue(ServerPlacementConfig.exceedsMaxQzbpBytes(1025));
+        setRuntimeInteger(manager, QzArchitectConfigSchema.MAX_QZBP_BYTES,
+            (long) ServerPlacementConfig.DEFAULT_MAX_QZBP_BYTES);
 
         // 回写现场值：运行态是**进程级静态量**，不还原会让同 JVM 的其它用例读到被本用例改小的限额
         //（本文件既有口径，见 writeBackStringBytes 的注释）。独立审查实测：当前测试集合里删掉这两行
@@ -169,12 +186,15 @@ public class ServerPlacementConfigTest {
     public void dClientLocalReadFollowsTheRuntimePolicyInsteadOfAStaticDefault() {
         ConfigManager manager = QzArchitectConfigBootstrap.manager();
         long original = ServerPlacementConfig.decodePolicy().getMaxDimension();
-        BlueprintDecodePolicy strict = BlueprintDecodePolicy.strictDefaults();
+        BlueprintDecodePolicy strict = BlueprintDecodePolicy.defaultPolicy();
 
-        assertEquals("前置条件：静态默认与运行态起点一致",
-            strict.getMaxDimension(), ClientDecodePolicies.localRead(true).getMaxDimension());
+        // 前置条件改为「运行态起点由运行态值决定」：本类的 LEGACY_YAML 里 maxDimension 是显式值（1024.0），
+        // 所以它不等于静态默认（现为 Long.MAX_VALUE）——原断言假设两者相等，在默认值翻转后不再成立。
+        assertEquals("前置条件：单人本地读取跟着运行态起点",
+            original, ClientDecodePolicies.localRead(true).getMaxDimension());
+        // 默认已是不设卡：多人路径取 permissive()，与静态默认同为 Long.MAX_VALUE，所以是 >= 而非 >
         assertTrue("多人时本地不设卡（判断留给服务端）",
-            ClientDecodePolicies.localRead(false).getMaxDimension() > strict.getMaxDimension());
+            ClientDecodePolicies.localRead(false).getMaxDimension() >= strict.getMaxDimension());
 
         setRuntimeInteger(manager, QzArchitectConfigSchema.MAX_DIMENSION, 1024L);
         assertEquals("放宽运行态后，单人本地读取必须跟着放宽（否则会「能捕获、打不开」）",
@@ -185,7 +205,7 @@ public class ServerPlacementConfigTest {
         setRuntimeInteger(manager, QzArchitectConfigSchema.MAX_DIMENSION, original);
         assertEquals("恢复后回到原值", original, ClientDecodePolicies.localRead(true).getMaxDimension());
         assertEquals("静态默认本身不受运行态影响（它只是基准，不是生效值）",
-            strict.getMaxDimension(), BlueprintDecodePolicy.strictDefaults().getMaxDimension());
+            strict.getMaxDimension(), BlueprintDecodePolicy.defaultPolicy().getMaxDimension());
     }
 
     /**

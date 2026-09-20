@@ -375,7 +375,8 @@ public class MinecraftTileEntityDataAdapterTest {
         MalformedBlueprintException failure = assertThrows("变换产出超过深度上限必须被拒",
             MalformedBlueprintException.class,
             () -> MinecraftTileEntityDataAdapter.transformSkull(
-                new TileEntityData(payload(deepenedSkull())), 0, 1));
+                // 深度按当前运行态限额构造（默认已提到 512）：写死层数会在限额变动后静默失去意义
+                new TileEntityData(payload(skullNbt(ServerPlacementConfig.getMaxNbtDepth() + 6))), 0, 1));
         assertTrue("静态路径的深度来源必须是运行态键、且以判据段结尾：" + failure.getMessage(),
             failure.getMessage().trim().endsWith(
                 "exceeds the depth limit of " + ServerPlacementConfig.getMaxNbtDepth()
@@ -1386,11 +1387,6 @@ public class MinecraftTileEntityDataAdapterTest {
      */
     private static NBTTagCompound overWireSkull() {
         return skullNbt(false, true, false);
-    }
-
-    /** 入参很浅、插件产出被加深到超限：专压静态路径的写出侧深度来源。 */
-    private static NBTTagCompound deepenedSkull() {
-        return skullNbt(false, false, true);
     }
 
     private static NBTTagCompound skullNbt(boolean migrate, boolean inflateOverWire) {

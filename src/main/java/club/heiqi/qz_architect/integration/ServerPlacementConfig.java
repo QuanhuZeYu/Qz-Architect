@@ -22,23 +22,32 @@ import club.heiqi.qz_architect.blueprint.io.BlueprintDecodePolicy;
  * 类初始化早于 {@link QzArchitectConfigBootstrap#bootstrap(java.io.File)} 时配置层为空，
  * 全部键回落内置默认——既不会抛异常，也不会把「读不到」当成 0。</p>
  *
- * <p>键清单：maxQzbpBytes（默认 16777216）、maxNbtDepth（默认 16）、cellsPerShard（默认 64，捕获传输的片上界）以及 decode policy 覆盖项
+ * <p>键清单：maxQzbpBytes（默认 int 域上限，即不设卡）、maxNbtDepth（默认 512，原版解析器硬深度）、cellsPerShard（默认 64，捕获传输的片上界）以及 decode policy 覆盖项
  * maxDimension/maxCellCount/maxTotalStates/maxTotalStringBytes/maxStringBytes/maxPropertiesPerState/
  * maxTotalProperties/maxDiscreteYawSteps/maxTileEntityPayloadBytes/maxDecompressedTileEntityPayloadBytes
- * （默认同 {@link BlueprintDecodePolicy#strictDefaults()}）；以及区块供给层的五个键
+ * （默认同 {@link BlueprintDecodePolicy#defaultPolicy()}，即各项取值域上限、<b>默认不设卡</b>——用户
+ * 2026-09-19 裁定「默认下可创建大小 == 可放置大小，且都是几乎无上限水平」）；以及区块供给层的五个键
  * chunksPerTick（默认 8，每 tick 最多新发起的区块准备次数）、maxResidentChunks（默认 256，本作业同时
  * 持有的自加载区块上限）、chunkLoadTimeoutMillis（默认 30000，单条需求超时）、chunkLoadRetries（默认 3，
  * 加载失败后的重试次数）、maxGeneratedChunks（默认 Integer.MAX_VALUE，单次捕获允许新生成的区块数上限）。
  * 所有键均开放上调；调大即自觉放宽对应资源限制，风险由服务器运维承担。</p>
  *
- * <p>注意：maxQzbpBytes 调大至超过 UILib 16MB 逻辑消息上限时，需同步放宽 UILib 侧配置，
- * 否则 UILib 上限会先行拒绝（本次不修改 UILib 仓库）。</p>
+ * <p><b>maxQzbpBytes 与传输层是两回事</b>：UILib 的普通逻辑消息上限（16MiB）与 stream 大内容上限
+ * （GTNH 默认 256MiB、硬上限 1GiB）都不由本仓配置驱动。本键只决定「本仓解码前是否先拒」；超大的
+ * qzbp 能不能真的送到，取决于走哪条通道（见 {@code BlueprintLibraryNetwork} 的 stream 用法）。</p>
  */
 public final class ServerPlacementConfig {
 
     /** 运行态快照的读写单位：getter 每次直接读 volatile 字段（无缓存、无快照对象）。 */
-    public static final int DEFAULT_MAX_QZBP_BYTES = 16 * 1024 * 1024;
-    public static final int DEFAULT_MAX_NBT_DEPTH = 16;
+
+    /**
+     * qzbp 字节硬上限的默认值：int 域上限，即<b>默认不设卡</b>（用户 2026-09-19 裁定「默认下可创建大小
+     * == 可放置大小」）。它同时是与客户端协商的基准——客户端意愿会被夹到本值以内
+     * （{@code ServerBlueprintLimitRegistry}）。
+     */
+    public static final int DEFAULT_MAX_QZBP_BYTES = Integer.MAX_VALUE;
+    /** NBT 嵌套深度默认值：取原版解析器硬深度 512（再深原版自己先失败），即默认不额外设卡。 */
+    public static final int DEFAULT_MAX_NBT_DEPTH = 512;
     /** 捕获传输的片上界默认值：每片 64 个 cell（每个 cell = 16³ cube）。 */
     public static final int DEFAULT_CELLS_PER_SHARD = 64;
     /**
@@ -72,18 +81,18 @@ public final class ServerPlacementConfig {
     private static volatile long chunkLoadTimeoutMillis = DEFAULT_CHUNK_LOAD_TIMEOUT_MILLIS;
     private static volatile int chunkLoadRetries = DEFAULT_CHUNK_LOAD_RETRIES;
     private static volatile long maxGeneratedChunks = DEFAULT_MAX_GENERATED_CHUNKS;
-    private static volatile long maxDimension = BlueprintDecodePolicy.STRICT_MAX_DIMENSION;
-    private static volatile long maxCellCount = BlueprintDecodePolicy.STRICT_MAX_CELL_COUNT;
-    private static volatile long maxStringBytes = BlueprintDecodePolicy.STRICT_MAX_STRING_BYTES;
-    private static volatile long maxTotalStringBytes = BlueprintDecodePolicy.STRICT_MAX_TOTAL_STRING_BYTES;
-    private static volatile long maxTotalStates = BlueprintDecodePolicy.STRICT_MAX_TOTAL_STATES;
-    private static volatile long maxPropertiesPerState = BlueprintDecodePolicy.STRICT_MAX_PROPERTIES_PER_STATE;
-    private static volatile long maxTotalProperties = BlueprintDecodePolicy.STRICT_MAX_TOTAL_PROPERTIES;
-    private static volatile long maxDiscreteYawSteps = BlueprintDecodePolicy.STRICT_MAX_DISCRETE_YAW_STEPS;
+    private static volatile long maxDimension = BlueprintDecodePolicy.DEFAULT_MAX_DIMENSION;
+    private static volatile long maxCellCount = BlueprintDecodePolicy.DEFAULT_MAX_CELL_COUNT;
+    private static volatile long maxStringBytes = BlueprintDecodePolicy.DEFAULT_MAX_STRING_BYTES;
+    private static volatile long maxTotalStringBytes = BlueprintDecodePolicy.DEFAULT_MAX_TOTAL_STRING_BYTES;
+    private static volatile long maxTotalStates = BlueprintDecodePolicy.DEFAULT_MAX_TOTAL_STATES;
+    private static volatile long maxPropertiesPerState = BlueprintDecodePolicy.DEFAULT_MAX_PROPERTIES_PER_STATE;
+    private static volatile long maxTotalProperties = BlueprintDecodePolicy.DEFAULT_MAX_TOTAL_PROPERTIES;
+    private static volatile long maxDiscreteYawSteps = BlueprintDecodePolicy.DEFAULT_MAX_DISCRETE_YAW_STEPS;
     private static volatile long maxTileEntityPayloadBytes =
-        BlueprintDecodePolicy.STRICT_MAX_TILE_ENTITY_PAYLOAD_BYTES;
+        BlueprintDecodePolicy.DEFAULT_MAX_TILE_ENTITY_PAYLOAD_BYTES;
     private static volatile long maxDecompressedTileEntityPayloadBytes =
-        BlueprintDecodePolicy.STRICT_MAX_DECOMPRESSED_TILE_ENTITY_PAYLOAD_BYTES;
+        BlueprintDecodePolicy.DEFAULT_MAX_DECOMPRESSED_TILE_ENTITY_PAYLOAD_BYTES;
 
     static {
         reload();
@@ -112,34 +121,34 @@ public final class ServerPlacementConfig {
         chunkLoadRetries = intOrDefault(QzArchitectConfigSchema.CHUNK_LOAD_RETRIES, DEFAULT_CHUNK_LOAD_RETRIES);
         maxGeneratedChunks =
             longOrDefault(QzArchitectConfigSchema.MAX_GENERATED_CHUNKS, DEFAULT_MAX_GENERATED_CHUNKS);
-        maxDimension = longOrDefault(QzArchitectConfigSchema.MAX_DIMENSION, BlueprintDecodePolicy.STRICT_MAX_DIMENSION);
-        maxCellCount = longOrDefault(QzArchitectConfigSchema.MAX_CELL_COUNT, BlueprintDecodePolicy.STRICT_MAX_CELL_COUNT);
+        maxDimension = longOrDefault(QzArchitectConfigSchema.MAX_DIMENSION, BlueprintDecodePolicy.DEFAULT_MAX_DIMENSION);
+        maxCellCount = longOrDefault(QzArchitectConfigSchema.MAX_CELL_COUNT, BlueprintDecodePolicy.DEFAULT_MAX_CELL_COUNT);
         maxStringBytes =
-            longOrDefault(QzArchitectConfigSchema.MAX_STRING_BYTES, BlueprintDecodePolicy.STRICT_MAX_STRING_BYTES);
+            longOrDefault(QzArchitectConfigSchema.MAX_STRING_BYTES, BlueprintDecodePolicy.DEFAULT_MAX_STRING_BYTES);
         maxTotalStringBytes = longOrDefault(
-            QzArchitectConfigSchema.MAX_TOTAL_STRING_BYTES, BlueprintDecodePolicy.STRICT_MAX_TOTAL_STRING_BYTES);
+            QzArchitectConfigSchema.MAX_TOTAL_STRING_BYTES, BlueprintDecodePolicy.DEFAULT_MAX_TOTAL_STRING_BYTES);
         maxTotalStates =
-            longOrDefault(QzArchitectConfigSchema.MAX_TOTAL_STATES, BlueprintDecodePolicy.STRICT_MAX_TOTAL_STATES);
+            longOrDefault(QzArchitectConfigSchema.MAX_TOTAL_STATES, BlueprintDecodePolicy.DEFAULT_MAX_TOTAL_STATES);
         maxPropertiesPerState = longOrDefault(
-            QzArchitectConfigSchema.MAX_PROPERTIES_PER_STATE, BlueprintDecodePolicy.STRICT_MAX_PROPERTIES_PER_STATE);
+            QzArchitectConfigSchema.MAX_PROPERTIES_PER_STATE, BlueprintDecodePolicy.DEFAULT_MAX_PROPERTIES_PER_STATE);
         maxTotalProperties = longOrDefault(
-            QzArchitectConfigSchema.MAX_TOTAL_PROPERTIES, BlueprintDecodePolicy.STRICT_MAX_TOTAL_PROPERTIES);
+            QzArchitectConfigSchema.MAX_TOTAL_PROPERTIES, BlueprintDecodePolicy.DEFAULT_MAX_TOTAL_PROPERTIES);
         maxDiscreteYawSteps = longOrDefault(
-            QzArchitectConfigSchema.MAX_DISCRETE_YAW_STEPS, BlueprintDecodePolicy.STRICT_MAX_DISCRETE_YAW_STEPS);
+            QzArchitectConfigSchema.MAX_DISCRETE_YAW_STEPS, BlueprintDecodePolicy.DEFAULT_MAX_DISCRETE_YAW_STEPS);
         maxTileEntityPayloadBytes = longOrDefault(
             QzArchitectConfigSchema.MAX_TILE_ENTITY_PAYLOAD_BYTES,
-            BlueprintDecodePolicy.STRICT_MAX_TILE_ENTITY_PAYLOAD_BYTES);
+            BlueprintDecodePolicy.DEFAULT_MAX_TILE_ENTITY_PAYLOAD_BYTES);
         maxDecompressedTileEntityPayloadBytes = longOrDefault(
             QzArchitectConfigSchema.MAX_DECOMPRESSED_TILE_ENTITY_PAYLOAD_BYTES,
-            BlueprintDecodePolicy.STRICT_MAX_DECOMPRESSED_TILE_ENTITY_PAYLOAD_BYTES);
+            BlueprintDecodePolicy.DEFAULT_MAX_DECOMPRESSED_TILE_ENTITY_PAYLOAD_BYTES);
     }
 
-    /** qzbp 字节硬上限：先于任何解码的快速失败闸，默认 16MB，可调大。 */
+    /** qzbp 字节硬上限：先于任何解码的快速失败闸，默认 int 域上限（不额外设卡），可调小以收紧。 */
     public static int getMaxQzbpBytes() {
         return maxQzbpBytes;
     }
 
-    /** NBT 嵌套深度解析层数上限：默认 16，可调大以应对深层嵌套的奇怪模组结构（上限 512）。 */
+    /** NBT 嵌套深度解析层数上限：默认 512（1.7.10 原版解析器硬深度，即已到顶）。 */
     public static int getMaxNbtDepth() {
         return maxNbtDepth;
     }

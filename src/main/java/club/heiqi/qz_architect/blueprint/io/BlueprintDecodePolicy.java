@@ -3,17 +3,29 @@ package club.heiqi.qz_architect.blueprint.io;
 /** Immutable inclusive resource limits required by every QZBP read operation. */
 public final class BlueprintDecodePolicy {
 
-    /** 服务器安全设计拍板与保守校准值：十项限额的严格默认值（可经服务器配置放宽）。 */
-    public static final long STRICT_MAX_DIMENSION = 512;
-    public static final long STRICT_MAX_CELL_COUNT = 4096;
-    public static final long STRICT_MAX_STRING_BYTES = 65536;
-    public static final long STRICT_MAX_TOTAL_STRING_BYTES = 4L * 1024 * 1024;
-    public static final long STRICT_MAX_TOTAL_STATES = 65536;
-    public static final long STRICT_MAX_PROPERTIES_PER_STATE = 64;
-    public static final long STRICT_MAX_TOTAL_PROPERTIES = 262144;
-    public static final long STRICT_MAX_DISCRETE_YAW_STEPS = 64;
-    public static final long STRICT_MAX_TILE_ENTITY_PAYLOAD_BYTES = 1024L * 1024;
-    public static final long STRICT_MAX_DECOMPRESSED_TILE_ENTITY_PAYLOAD_BYTES = 4L * 1024 * 1024;
+    /**
+     * 十项限额的<b>内置默认</b>：各项取配置层值域上限，即<b>默认不设卡</b>。
+     *
+     * <p>用户 2026-09-19 裁定：「默认下可创建大小 == 可放置大小，且都是几乎无上限水平」。此前这里是
+     * 一组保守值（512 / 4096 / 65536 …），后果是<b>本地能创建、放到服务端却被拒</b>——实机日志里那条
+     * {@code blueprint_too_large} 就是它。限额现在是<b>服主按需收紧的旋钮</b>，不再是默认闸门。</p>
+     *
+     * <p>两个 payload 键取 {@link Integer#MAX_VALUE} 而非 {@code Long.MAX_VALUE}：它们在配置层的值域
+     * 上限就是 int 域（见 {@code QzArchitectConfigSchema}），再高没有落点。</p>
+     *
+     * <p><b>这不等于「没有资源约束」</b>：这些闸门守的是服务端从客户端收到的数据，超大蓝图会实打实占
+     * 服务端内存。单机与自建服按需即可；公开服应调小这些键——它们全部运行态可调、立即生效。</p>
+     */
+    public static final long DEFAULT_MAX_DIMENSION = Long.MAX_VALUE;
+    public static final long DEFAULT_MAX_CELL_COUNT = Long.MAX_VALUE;
+    public static final long DEFAULT_MAX_STRING_BYTES = Long.MAX_VALUE;
+    public static final long DEFAULT_MAX_TOTAL_STRING_BYTES = Long.MAX_VALUE;
+    public static final long DEFAULT_MAX_TOTAL_STATES = Long.MAX_VALUE;
+    public static final long DEFAULT_MAX_PROPERTIES_PER_STATE = Long.MAX_VALUE;
+    public static final long DEFAULT_MAX_TOTAL_PROPERTIES = Long.MAX_VALUE;
+    public static final long DEFAULT_MAX_DISCRETE_YAW_STEPS = Long.MAX_VALUE;
+    public static final long DEFAULT_MAX_TILE_ENTITY_PAYLOAD_BYTES = Integer.MAX_VALUE;
+    public static final long DEFAULT_MAX_DECOMPRESSED_TILE_ENTITY_PAYLOAD_BYTES = Integer.MAX_VALUE;
 
     private final long maxDimension;
     private final long maxCellCount;
@@ -54,19 +66,22 @@ public final class BlueprintDecodePolicy {
             .build();
     }
 
-    /** 多人服务器安全设计的严格默认限额；PlacementBlueprints 与服务器配置以此为基准。 */
-    public static BlueprintDecodePolicy strictDefaults() {
+    /**
+     * 服务端<b>内置默认</b>限额（各项取 {@code DEFAULT_*} 常量，即默认不设卡）；
+     * {@code PlacementBlueprints} 与服务器配置以此为基准。
+     */
+    public static BlueprintDecodePolicy defaultPolicy() {
         return builder()
-            .maxDimension(STRICT_MAX_DIMENSION)
-            .maxCellCount(STRICT_MAX_CELL_COUNT)
-            .maxStringBytes(STRICT_MAX_STRING_BYTES)
-            .maxTotalStringBytes(STRICT_MAX_TOTAL_STRING_BYTES)
-            .maxTotalStates(STRICT_MAX_TOTAL_STATES)
-            .maxPropertiesPerState(STRICT_MAX_PROPERTIES_PER_STATE)
-            .maxTotalProperties(STRICT_MAX_TOTAL_PROPERTIES)
-            .maxDiscreteYawSteps(STRICT_MAX_DISCRETE_YAW_STEPS)
-            .maxTileEntityPayloadBytes(STRICT_MAX_TILE_ENTITY_PAYLOAD_BYTES)
-            .maxDecompressedTileEntityPayloadBytes(STRICT_MAX_DECOMPRESSED_TILE_ENTITY_PAYLOAD_BYTES)
+            .maxDimension(DEFAULT_MAX_DIMENSION)
+            .maxCellCount(DEFAULT_MAX_CELL_COUNT)
+            .maxStringBytes(DEFAULT_MAX_STRING_BYTES)
+            .maxTotalStringBytes(DEFAULT_MAX_TOTAL_STRING_BYTES)
+            .maxTotalStates(DEFAULT_MAX_TOTAL_STATES)
+            .maxPropertiesPerState(DEFAULT_MAX_PROPERTIES_PER_STATE)
+            .maxTotalProperties(DEFAULT_MAX_TOTAL_PROPERTIES)
+            .maxDiscreteYawSteps(DEFAULT_MAX_DISCRETE_YAW_STEPS)
+            .maxTileEntityPayloadBytes(DEFAULT_MAX_TILE_ENTITY_PAYLOAD_BYTES)
+            .maxDecompressedTileEntityPayloadBytes(DEFAULT_MAX_DECOMPRESSED_TILE_ENTITY_PAYLOAD_BYTES)
             .build();
     }
 

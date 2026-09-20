@@ -1,7 +1,6 @@
 package club.heiqi.qz_architect.blueprint.io;
 
 import static org.junit.Assert.assertEquals;
-import static org.junit.Assert.assertNotEquals;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
@@ -24,22 +23,49 @@ import club.heiqi.qz_architect.blueprint.placement.PlacementBlueprints;
 /** 多人服务器安全设计 N3/N4 解码器加固的单元测试。 */
 public class QzbpDecodeHardeningTest {
 
+    /**
+     * 默认解码策略：各项取<b>配置层值域上限</b>，即默认不额外设卡。
+     *
+     * <p>用户 2026-09-19 裁定「默认下可创建大小 == 可放置大小，且都是几乎无上限水平」——此前这里断言的是
+     * 一组保守值（512 / 4096 / …），后果是本地能创建、放到服务端却被拒（实机日志里的
+     * {@code blueprint_too_large}）。这条用例因此从「默认必须严格」翻转为「默认必须与创建侧一致」。</p>
+     */
     @Test
-    public void decodePolicyUsesStrictDefaultsInsteadOfPermissive() {
+    public void decodePolicyDefaultsToTheValueRangeCeilings() {
         BlueprintDecodePolicy policy = PlacementBlueprints.decodePolicy();
 
-        assertNotEquals(BlueprintDecodePolicy.permissive(), policy);
-        assertEquals(512L, policy.getMaxDimension());
-        assertEquals(4096L, policy.getMaxCellCount());
-        assertEquals(65536L, policy.getMaxStringBytes());
-        assertEquals(4L * 1024 * 1024, policy.getMaxTotalStringBytes());
-        assertEquals(65536L, policy.getMaxTotalStates());
-        assertEquals(64L, policy.getMaxPropertiesPerState());
-        assertEquals(262144L, policy.getMaxTotalProperties());
-        assertEquals(64L, policy.getMaxDiscreteYawSteps());
-        assertEquals(1024L * 1024, policy.getMaxTileEntityPayloadBytes());
-        assertEquals(4L * 1024 * 1024, policy.getMaxDecompressedTileEntityPayloadBytes());
-        assertEquals(BlueprintDecodePolicy.strictDefaults(), policy);
+        assertEquals(Long.MAX_VALUE, policy.getMaxDimension());
+        assertEquals(Long.MAX_VALUE, policy.getMaxCellCount());
+        assertEquals(Long.MAX_VALUE, policy.getMaxStringBytes());
+        assertEquals(Long.MAX_VALUE, policy.getMaxTotalStringBytes());
+        assertEquals(Long.MAX_VALUE, policy.getMaxTotalStates());
+        assertEquals(Long.MAX_VALUE, policy.getMaxPropertiesPerState());
+        assertEquals(Long.MAX_VALUE, policy.getMaxTotalProperties());
+        assertEquals(Long.MAX_VALUE, policy.getMaxDiscreteYawSteps());
+        assertEquals((long) Integer.MAX_VALUE, policy.getMaxTileEntityPayloadBytes());
+        assertEquals((long) Integer.MAX_VALUE, policy.getMaxDecompressedTileEntityPayloadBytes());
+        assertEquals(BlueprintDecodePolicy.defaultPolicy(), policy);
+    }
+
+    /**
+     * 显式收紧两项的策略。
+     *
+     * <p>下面两条用例验的是「<b>策略生效</b>」而不是「默认值是多少」，所以必须自带限额——默认已改为不设卡，
+     * 继续拿它当「严格策略」用会让断言静默失去意义（这正是本批把默认值翻转后暴露出来的测试写法问题）。</p>
+     */
+    private static BlueprintDecodePolicy limitedBy(long maxDimension, long maxStringBytes) {
+        return BlueprintDecodePolicy.builder()
+            .maxDimension(maxDimension)
+            .maxCellCount(Long.MAX_VALUE)
+            .maxStringBytes(maxStringBytes)
+            .maxTotalStringBytes(Long.MAX_VALUE)
+            .maxTotalStates(Long.MAX_VALUE)
+            .maxPropertiesPerState(Long.MAX_VALUE)
+            .maxTotalProperties(Long.MAX_VALUE)
+            .maxDiscreteYawSteps(Long.MAX_VALUE)
+            .maxTileEntityPayloadBytes(Long.MAX_VALUE)
+            .maxDecompressedTileEntityPayloadBytes(Long.MAX_VALUE)
+            .build();
     }
 
     @Test
@@ -63,7 +89,8 @@ public class QzbpDecodeHardeningTest {
 
         assertThrows(
             BlueprintTooLargeException.class,
-            () -> QzbpCodec.read(new ByteArrayInputStream(encoded), PlacementBlueprints.decodePolicy()));
+            () -> QzbpCodec.read(new ByteArrayInputStream(encoded),
+                limitedBy(Long.MAX_VALUE, 65536L)));
     }
 
     @Test
@@ -72,7 +99,8 @@ public class QzbpDecodeHardeningTest {
 
         assertThrows(
             BlueprintTooLargeException.class,
-            () -> QzbpCodec.read(new ByteArrayInputStream(encoded), PlacementBlueprints.decodePolicy()));
+            () -> QzbpCodec.read(new ByteArrayInputStream(encoded),
+                limitedBy(512L, Long.MAX_VALUE)));
     }
 
     /**
