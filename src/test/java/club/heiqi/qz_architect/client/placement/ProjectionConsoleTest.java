@@ -91,7 +91,7 @@ public class ProjectionConsoleTest {
     private static ProjectionReadout readout(
         long id, String owner, ProjectionState state, long done, long total,
         List<ProjectionReadout.MaterialLine> materials) {
-        return new ProjectionReadout(id, owner, state, 0, 0, 64, 0,
+        return new ProjectionReadout(id, owner, state, 0, 0, 64, 0, null,
             OrthogonalTransform.identity(), null, done, total, false, materials);
     }
 }

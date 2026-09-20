@@ -8,8 +8,13 @@ import club.heiqi.qz_architect.QzArchitect;
 import club.heiqi.qz_architect.client.capture.CaptureRegion;
 import club.heiqi.qz_architect.client.placement.ClientPlacementSession;
 import club.heiqi.qz_architect.client.placement.PlacementGhostPreview;
+import club.heiqi.qz_architect.client.placement.ProjectionVisibility;
 import club.heiqi.qz_architect.blueprint.placement.PlacementBounds;
 import club.heiqi.qz_architect.blueprint.model.Blueprint;
+import club.heiqi.qz_architect.blueprint.projection.ProjectionState;
+import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.ProjectionBox;
+import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.ProjectionReadout;
+import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.View;
 import cpw.mods.fml.common.FMLCommonHandler;
 import cpw.mods.fml.common.eventhandler.SubscribeEvent;
 import cpw.mods.fml.common.gameevent.TickEvent;
@@ -26,6 +31,18 @@ import net.minecraftforge.common.MinecraftForge;
 /** 绘制捕获外壳，以及 placement 的 cell-batched ghost 与冲突层。 */
 @SideOnly(Side.CLIENT)
 public final class BlueprintPreviewRenderer {
+
+    /**
+     * 已放置投影的框色，按投影状态取。
+     *
+     * <p>刻意<b>避开</b>本地会话外壳那支青蓝（{@link #RED} / {@link #GREEN} / {@link #BLUE}）：
+     * 一个是"我要放的"，一个是"已经放下的"，同色会让人分不清哪份还没交付。</p>
+     */
+    private static final float[] BOX_MARKED = { 1.00F, 0.85F, 0.35F };
+    private static final float[] BOX_BUILDING = { 1.00F, 0.55F, 0.15F };
+    private static final float[] BOX_COMPLETE = { 0.45F, 0.95F, 0.45F };
+    private static final float[] BOX_REMOVING = { 1.00F, 0.30F, 0.25F };
+    private static final float[] BOX_MOVING = { 0.80F, 0.55F, 1.00F };
 
     private static final float RED = 0.10F;
     private static final float GREEN = 0.78F;
@@ -125,6 +142,56 @@ public final class BlueprintPreviewRenderer {
                 renderShell(bounds.minX(), bounds.minY(), bounds.minZ(), bounds.maxX(), bounds.maxY(), bounds.maxZ());
             }
         }
+        // 已放置投影的框与"当前会话"无关：提交成功后会话就结束了，而投影留在世界里。
+        // 不画的话，玩家唯一的成功凭据就是聊天栏那一句回执。
+        renderProjectionBoxes(minecraft);
+    }
+
+    /**
+     * 世界里的投影框：指明"这里有一份蓝图"，以及它处在哪一档状态。
+     *
+     * <p><b>可见性判据</b>：投影 AABB 与玩家可视范围（半径 ＝ 客户端可视区块距离 × 16）相交才画。
+     * 取舍放在客户端，因为"画不画"是渲染决定；服务端只负责说清楚"这里有一份投影、它占哪几格"
+     * （见 {@link ProjectionBox}）。</p>
+     *
+     * <p>只描边不铺面：它是标记，不是预览内容。铺面会让多份投影叠在一起时糊成一片。</p>
+     */
+    private void renderProjectionBoxes(Minecraft minecraft) {
+        View view = placementController.getProjectionView();
+        if (view == null) {
+            return;
+        }
+        int dimension = minecraft.theWorld.provider.dimensionId;
+        double playerX = minecraft.thePlayer.posX;
+        double playerY = minecraft.thePlayer.posY;
+        double playerZ = minecraft.thePlayer.posZ;
+        double reach = ProjectionVisibility.reachOf(minecraft.gameSettings.renderDistanceChunks);
+        for (ProjectionReadout readout : view.getProjections()) {
+            ProjectionBox box = readout.getBox();
+            if (box == null || readout.getDimension() != dimension
+                || !ProjectionVisibility.withinReach(box, playerX, playerY, playerZ, reach)) {
+                continue;
+            }
+            float[] color = boxColor(readout.getState());
+            renderBox(
+                box.getMinX(), box.getMinY(), box.getMinZ(), box.getMaxX(), box.getMaxY(), box.getMaxZ(),
+                color[0], color[1], color[2], false);
+        }
+    }
+
+    private static float[] boxColor(ProjectionState state) {
+        switch (state) {
+            case BUILDING:
+                return BOX_BUILDING;
+            case COMPLETE:
+                return BOX_COMPLETE;
+            case REMOVING:
+                return BOX_REMOVING;
+            case MOVING:
+                return BOX_MOVING;
+            default:
+                return BOX_MARKED;
+        }
     }
 
     private PlacementGhostPreview ensureGhostPreview() {
@@ -173,7 +240,27 @@ public final class BlueprintPreviewRenderer {
         return texture == null ? 0 : texture.getGlTextureId();
     }
 
+    /** 本地会话（还没交付的那一份）的外壳：默认色，铺面 + 描边。 */
     private static void renderShell(int worldMinX, int worldMinY, int worldMinZ, int worldMaxX, int worldMaxY, int worldMaxZ) {
+        renderBox(worldMinX, worldMinY, worldMinZ, worldMaxX, worldMaxY, worldMaxZ, RED, GREEN, BLUE, true);
+    }
+
+    /**
+     * 画一个世界坐标下的盒子。
+     *
+     * @param fill 是否铺半透明面。已放置的投影只描边——它是标记而不是预览内容，铺面会让多份投影叠在一起时糊成一片
+     */
+    private static void renderBox(
+        int worldMinX,
+        int worldMinY,
+        int worldMinZ,
+        int worldMaxX,
+        int worldMaxY,
+        int worldMaxZ,
+        float red,
+        float green,
+        float blue,
+        boolean fill) {
         double minX = (double) worldMinX - RenderManager.renderPosX;
         double minY = (double) worldMinY - RenderManager.renderPosY;
         double minZ = (double) worldMinZ - RenderManager.renderPosZ;
@@ -199,8 +286,10 @@ public final class BlueprintPreviewRenderer {
                     GL11.glDepthMask(false);
                     GL11.glLineWidth(2.0F);
 
-                    drawFaces(minX, minY, minZ, maxX, maxY, maxZ);
-                    drawEdges(minX, minY, minZ, maxX, maxY, maxZ);
+                    if (fill) {
+                        drawFaces(minX, minY, minZ, maxX, maxY, maxZ, red, green, blue);
+                    }
+                    drawEdges(minX, minY, minZ, maxX, maxY, maxZ, red, green, blue);
                 } finally {
                     GL11.glPopMatrix();
                 }
@@ -212,8 +301,17 @@ public final class BlueprintPreviewRenderer {
         }
     }
 
-    private static void drawFaces(double minX, double minY, double minZ, double maxX, double maxY, double maxZ) {
-        GL11.glColor4f(RED, GREEN, BLUE, 0.10F);
+    private static void drawFaces(
+        double minX,
+        double minY,
+        double minZ,
+        double maxX,
+        double maxY,
+        double maxZ,
+        float red,
+        float green,
+        float blue) {
+        GL11.glColor4f(red, green, blue, 0.10F);
         GL11.glBegin(GL11.GL_QUADS);
 
         addQuad(minX, minY, minZ, maxX, minY, minZ, maxX, minY, maxZ, minX, minY, maxZ);
@@ -226,8 +324,17 @@ public final class BlueprintPreviewRenderer {
         GL11.glEnd();
     }
 
-    private static void drawEdges(double minX, double minY, double minZ, double maxX, double maxY, double maxZ) {
-        GL11.glColor4f(RED, GREEN, BLUE, 0.90F);
+    private static void drawEdges(
+        double minX,
+        double minY,
+        double minZ,
+        double maxX,
+        double maxY,
+        double maxZ,
+        float red,
+        float green,
+        float blue) {
+        GL11.glColor4f(red, green, blue, 0.90F);
         GL11.glBegin(GL11.GL_LINES);
 
         addLine(minX, minY, minZ, maxX, minY, minZ);

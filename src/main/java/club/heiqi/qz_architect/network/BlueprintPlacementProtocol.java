@@ -849,6 +849,71 @@ public final class BlueprintPlacementProtocol {
     }
 
     /** 一份投影的读数（视图里的一项）。 */
+    /**
+     * 投影在世界里的 AABB（已含层规格收缩后的作用域）。
+     *
+     * <p><b>由服务端算好下发</b>：客户端手上没有投影的原始尺寸，而"变换后尺寸 + 层规格偏移"的语义
+     * 全在服务端。客户端拿它只做一件事——判断这份投影是否落在玩家可视半径内。</p>
+     *
+     * <p>{@code null} 表示服务端暂时算不出这份投影的范围（存档里的蓝图读不出来）。这时视图仍然列出
+     * 它（它是玩家的资产，材料读数还要看），只是世界里画不出框。</p>
+     */
+    public static final class ProjectionBox {
+
+        private final int minX;
+        private final int minY;
+        private final int minZ;
+        private final int maxX;
+        private final int maxY;
+        private final int maxZ;
+
+        /**
+         * @param minX 最小角 X
+         * @param minY 最小角 Y
+         * @param minZ 最小角 Z
+         * @param maxX 最大角 X（含）
+         * @param maxY 最大角 Y（含）
+         * @param maxZ 最大角 Z（含）
+         */
+        public ProjectionBox(int minX, int minY, int minZ, int maxX, int maxY, int maxZ) {
+            if (maxX < minX || maxY < minY || maxZ < minZ) {
+                throw new IllegalArgumentException(
+                    "Projection box is inverted: " + minX + "," + minY + "," + minZ
+                        + " - " + maxX + "," + maxY + "," + maxZ);
+            }
+            this.minX = minX;
+            this.minY = minY;
+            this.minZ = minZ;
+            this.maxX = maxX;
+            this.maxY = maxY;
+            this.maxZ = maxZ;
+        }
+
+        public int getMinX() {
+            return minX;
+        }
+
+        public int getMinY() {
+            return minY;
+        }
+
+        public int getMinZ() {
+            return minZ;
+        }
+
+        public int getMaxX() {
+            return maxX;
+        }
+
+        public int getMaxY() {
+            return maxY;
+        }
+
+        public int getMaxZ() {
+            return maxZ;
+        }
+    }
+
     public static final class ProjectionReadout {
 
         /** 一条材料读数：注册名 + 损害值 + 是否 NBT 匹配 + 需要量 + 容器存量。 */
@@ -903,6 +968,7 @@ public final class BlueprintPlacementProtocol {
         private final int originX;
         private final int originY;
         private final int originZ;
+        private final ProjectionBox box;
         private final OrthogonalTransform transform;
         private final LayerSpan layer;
         private final long done;
@@ -911,6 +977,7 @@ public final class BlueprintPlacementProtocol {
         private final List<MaterialLine> materials;
 
         /**
+         * @param box       投影在世界里的范围；null ＝ 服务端暂时算不出（不画框，读数照旧）
          * @param transform 投影当前的姿态——客户端发起「移动投影」时要原样回传（移动只改位置，
          *                  姿态与层规格保持不动），因此必须随视图暴露
          * @param layer     投影当前的层规格（同上；null ＝ 全层）
@@ -925,6 +992,7 @@ public final class BlueprintPlacementProtocol {
             int originX,
             int originY,
             int originZ,
+            ProjectionBox box,
             OrthogonalTransform transform,
             LayerSpan layer,
             long done,
@@ -938,6 +1006,7 @@ public final class BlueprintPlacementProtocol {
             this.originX = originX;
             this.originY = originY;
             this.originZ = originZ;
+            this.box = box;
             this.transform = Objects.requireNonNull(transform, "transform");
             this.layer = layer;
             this.done = done;
@@ -972,6 +1041,11 @@ public final class BlueprintPlacementProtocol {
 
         public int getOriginZ() {
             return originZ;
+        }
+
+        /** @return 世界范围；null ＝ 服务端暂时算不出（客户端因此不画框，读数照旧显示） */
+        public ProjectionBox getBox() {
+            return box;
         }
 
         public OrthogonalTransform getTransform() {
@@ -1387,6 +1461,18 @@ public final class BlueprintPlacementProtocol {
             output.writeInt(readout.getOriginX());
             output.writeInt(readout.getOriginY());
             output.writeInt(readout.getOriginZ());
+            // 世界范围：客户端据此判断"这份投影是否落在我的可视半径内"，是画框的唯一依据。
+            // 0 表示服务端算不出（见 ProjectionBox 的说明），此时不写 6 个 int。
+            ProjectionBox box = readout.getBox();
+            output.writeByte(box == null ? 0 : 1);
+            if (box != null) {
+                output.writeInt(box.getMinX());
+                output.writeInt(box.getMinY());
+                output.writeInt(box.getMinZ());
+                output.writeInt(box.getMaxX());
+                output.writeInt(box.getMaxY());
+                output.writeInt(box.getMaxZ());
+            }
             // 姿态与层规格：客户端发起「移动投影」时要原样回传（移动只改位置）
             output.write(readout.getTransform().toByteArray());
             writeLayer(output, readout.getLayer());
@@ -1432,6 +1518,19 @@ public final class BlueprintPlacementProtocol {
             int originX = input.readInt();
             int originY = input.readInt();
             int originZ = input.readInt();
+            ProjectionBox box = null;
+            if (readFlag(input, "projection box flag") == 1) {
+                int boxMinX = input.readInt();
+                int boxMinY = input.readInt();
+                int boxMinZ = input.readInt();
+                int boxMaxX = input.readInt();
+                int boxMaxY = input.readInt();
+                int boxMaxZ = input.readInt();
+                if (boxMaxX < boxMinX || boxMaxY < boxMinY || boxMaxZ < boxMinZ) {
+                    throw new IOException("Projection view carries an inverted box");
+                }
+                box = new ProjectionBox(boxMinX, boxMinY, boxMinZ, boxMaxX, boxMaxY, boxMaxZ);
+            }
             // 3x3 正交矩阵 = 9 个元素（与 encodeCreate / encodeMove 里的 toByteArray() 同长）
             byte[] matrix = new byte[9];
             input.readFully(matrix);
@@ -1460,7 +1559,7 @@ public final class BlueprintPlacementProtocol {
                     input.readLong()));
             }
             projections.add(new ProjectionReadout(
-                id, ownerName, state, dimension, originX, originY, originZ,
+                id, ownerName, state, dimension, originX, originY, originZ, box,
                 transform, layer, done, total, truncated, materials));
         }
         requireEof(input);

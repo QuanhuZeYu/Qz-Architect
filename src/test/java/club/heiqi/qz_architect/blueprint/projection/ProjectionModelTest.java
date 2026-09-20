@@ -16,6 +16,7 @@ import java.util.List;
 import org.junit.Test;
 
 import club.heiqi.qz_architect.blueprint.placement.LayerSpan;
+import club.heiqi.qz_architect.blueprint.placement.PlacementBounds;
 import club.heiqi.qz_architect.blueprint.placement.PlacementMode;
 import club.heiqi.qz_architect.blueprint.transform.OrthogonalTransform;
 import club.heiqi.qz_architect.server.ProjectionStore;
@@ -270,12 +271,66 @@ public class ProjectionModelTest {
         assertThrows(IOException.class, () -> ProjectionCodec.decode(encoded));
     }
 
+    /** 世界范围必须往返：它是客户端在世界里画出「这里有一份投影」的唯一依据。 */
+    @Test
+    public void theWorldBoxSurvivesTheRoundTrip() throws Exception {
+        Projection decoded = ProjectionCodec.decode(ProjectionCodec.encode(sampleWithBounds()));
+
+        assertEquals(10, decoded.getBounds().minX());
+        assertEquals(64, decoded.getBounds().minY());
+        assertEquals(-20, decoded.getBounds().minZ());
+        assertEquals(4L, decoded.getBounds().sizeX());
+        assertEquals(6L, decoded.getBounds().sizeY());
+        assertEquals(3L, decoded.getBounds().sizeZ());
+    }
+
+    /**
+     * v1 文件（有材料清单、没有世界范围）必须照旧读得出来，而且范围是<b>未知</b>。
+     *
+     * <p>只断言「锚点还是文件里那一个」抓不住版本判断写错：范围段读错位置时锚点根本没被碰过，
+     * 照样相等；真正露馅的是范围本身——它必须是 null，而不是矩阵前 24 字节被当成一个框。</p>
+     */
+    @Test
+    public void versionOneFilesStillLoadWithAnUnknownWorldBox() throws Exception {
+        byte[] v1 = withoutBox(ProjectionCodec.encode(sampleWithBounds()));
+
+        Projection decoded = ProjectionCodec.decode(v1);
+
+        assertEquals(1L, decoded.getId());
+        assertEquals(10, decoded.getOriginX());
+        assertEquals(64, decoded.getOriginY());
+        assertEquals(-20, decoded.getOriginZ());
+        assertNull("v1 里没有世界范围，只能是未知", decoded.getBounds());
+        assertArrayEquals(
+            OrthogonalTransform.quarterTurnX().toByteArray(), decoded.getTransform().toByteArray());
+    }
+
+    /** 把 v2 存档剥成 v1：去掉世界范围段、版本号改回 1，其余字节原样（含容器表与清单表）。 */
+    private static byte[] withoutBox(byte[] encoded) {
+        int at = 4 + 1 + 8;
+        at += 2 + textLength(encoded, at);
+        at += 2 + textLength(encoded, at);
+        at += 4 * 4;
+        int boxBytes = 1 + 6 * 4;
+        byte[] stripped = new byte[encoded.length - boxBytes];
+        System.arraycopy(encoded, 0, stripped, 0, at);
+        System.arraycopy(encoded, at + boxBytes, stripped, at, encoded.length - at - boxBytes);
+        stripped[4] = 1;
+        return stripped;
+    }
+
+    private static int textLength(byte[] data, int at) {
+        return ((data[at] & 0xFF) << 8) | (data[at + 1] & 0xFF);
+    }
+
     /** 按存档布局定位「第一条容器条目的指纹标志位」（布局即契约，见 {@link #versionZeroFile()}）。 */
     private static int fingerprintFlagOffset(byte[] encoded) {
         int at = 4 + 1 + 8;
         at += 2 + "00000000-0000-0000-0000-0000000000aa".length();
         at += 2 + "Tester".length();
         at += 4 * 4;
+        // VERSION 2 起：世界范围段写在 origin 之后、变换矩阵之前（标志位 + 6 个 int，长度恒定）
+        at += 1 + 6 * 4;
         at += 9;
         at += 1 + 1 + 4 + 4;
         at += 1 + 1 + 1;
@@ -378,6 +433,13 @@ public class ProjectionModelTest {
             true,
             QZBP.clone(),
             123456789L);
+    }
+
+    /** 带世界范围的样本：与 {@link #sample()} 的锚点一致。 */
+    private static Projection sampleWithBounds() {
+        Projection projection = sample();
+        projection.setBounds(PlacementBounds.at(10, 64, -20, 4, 6, 3));
+        return projection;
     }
 
     private static File temporaryDirectory() throws Exception {

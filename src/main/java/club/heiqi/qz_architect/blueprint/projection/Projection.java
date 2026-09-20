@@ -3,6 +3,7 @@ package club.heiqi.qz_architect.blueprint.projection;
 import java.util.Objects;
 
 import club.heiqi.qz_architect.blueprint.placement.LayerSpan;
+import club.heiqi.qz_architect.blueprint.placement.PlacementBounds;
 import club.heiqi.qz_architect.blueprint.placement.PlacementMode;
 import club.heiqi.qz_architect.blueprint.transform.OrthogonalTransform;
 
@@ -33,6 +34,17 @@ public final class Projection {
     private OrthogonalTransform transform;
     /** 层规格；null 表示满域。 */
     private LayerSpan layer;
+    /**
+     * 投影在世界里占的范围（含层规格收缩后的作用域）。
+     *
+     * <p><b>必须与 {@link #originX} / {@link #layer} / {@link #transform} 同步</b>：创建时由受理点算出，
+     * 移动落定时随新位置重算。它同时是"客户端能看见这里有一份投影"的唯一依据——世界里的框就是它。</p>
+     *
+     * <p>可为 null：存档格式只做加法，旧文件里没有这一项，载入时补算（见
+     * {@code ServerProjectionRegistry#loadProjections}）。补算失败（蓝图读不出来）时保持 null，
+     * 该投影照旧列在视图里，只是画不出框。</p>
+     */
+    private PlacementBounds bounds;
     private final byte[] qzbp;
     private final PlacementMode mode;
     private final boolean force;
@@ -125,6 +137,19 @@ public final class Projection {
         return originZ;
     }
 
+    public PlacementBounds getBounds() {
+        return bounds;
+    }
+
+    /**
+     * 设定投影的世界范围。
+     *
+     * @param bounds 范围；null 表示未知（只在载入旧档未补算成功时出现）
+     */
+    public void setBounds(PlacementBounds bounds) {
+        this.bounds = bounds;
+    }
+
     public OrthogonalTransform getTransform() {
         return transform;
     }
@@ -186,18 +211,25 @@ public final class Projection {
     }
 
     /**
-     * 把投影搬到新位置（蓝图 §1.2 的「移动」）：锚点、姿态、层规格一起换。
+     * 把投影搬到新位置（蓝图 §1.2 的「移动」）：锚点、姿态、层规格与世界范围一起换。
      *
-     * <p><b>为什么是一个方法而不是三个 setter</b>：三者共同决定作用域，分开设置会让作用域在两次调用
+     * <p><b>为什么是一个方法而不是四个 setter</b>：它们共同决定作用域，分开设置会让作用域在两次调用
      * 之间短暂自相矛盾（改了锚点还没改姿态时，它既不是旧位置也不是新位置）。落盘与视图同步都读作用域，
      * 因此必须一次性换掉。</p>
      */
-    public void moveTo(int originX, int originY, int originZ, OrthogonalTransform transform, LayerSpan layer) {
+    public void moveTo(
+        int originX,
+        int originY,
+        int originZ,
+        OrthogonalTransform transform,
+        LayerSpan layer,
+        PlacementBounds bounds) {
         this.originX = originX;
         this.originY = originY;
         this.originZ = originZ;
         this.transform = Objects.requireNonNull(transform, "transform");
         this.layer = layer;
+        this.bounds = bounds;
     }
 
     public long getLastBatchId() {

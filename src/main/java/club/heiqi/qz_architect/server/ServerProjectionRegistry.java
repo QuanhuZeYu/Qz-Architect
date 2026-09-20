@@ -55,6 +55,7 @@ import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.CreateRequest;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.Operation;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.OperationRequest;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.Progress;
+import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.ProjectionBox;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.ProjectionReadout;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.Receipt;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.ResultDetail;
@@ -235,7 +236,14 @@ public final class ServerProjectionRegistry {
         projections.clear();
         long highest = 0L;
         int interrupted = 0;
+        int rebounded = 0;
         for (Projection projection : ProjectionStore.loadAll(worldDirectory)) {
+            // 存档格式只做加法：VERSION 2 之前没有世界范围。补算一次并写回，此后不再重算——
+            // 否则每次启动都要为每份投影整份解码 qzbp（几十 MB 级），那是白付的启动成本。
+            if (projection.getBounds() == null && rebuildBounds(projection)) {
+                rebounded++;
+                persist(projection, "backfilling the world box on load");
+            }
             if (isInFlight(projection.getState())) {
                 projection.setState(ProjectionState.MARKED);
                 projection.setProgress(0L, 0L);
@@ -250,8 +258,44 @@ public final class ServerProjectionRegistry {
             QzArchitect.LOG.warn("Reset " + interrupted + " blueprint projection(s) that were still in an"
                 + " in-flight state when the server last stopped; they are back to awaiting fill");
         }
+        if (rebounded > 0) {
+            QzArchitect.LOG.info("Rebuilt the world box of " + rebounded
+                + " blueprint projection(s) saved by an older format version");
+        }
         if (!projections.isEmpty()) {
             QzArchitect.LOG.info("Loaded " + projections.size() + " blueprint projection(s) from the world save");
+        }
+    }
+
+    /**
+     * 按投影自己的参数重算世界范围，供旧存档补算用。
+     *
+     * <p>与受理点算的是同一件事（变换后尺寸经层规格收缩，再加锚点偏移），因此复用同一条路径：
+     * 变换、层规格、蓝图尺寸的语义只在服务端有一份实现。</p>
+     *
+     * @param projection 投影
+     * @return 是否算出来了；蓝图读不出来时返回 false 并保持未知（该投影仍列出，只是画不出框）
+     */
+    private boolean rebuildBounds(Projection projection) {
+        try {
+            Blueprint blueprint =
+                PlacementBlueprints.decode(projection.getQzbp(), ServerPlacementConfig.decodePolicy());
+            TransformedPlacementCursor transformed = new TransformedPlacementCursor(
+                blueprint, projection.getTransform(), stateAdapter);
+            PlacementScope scope = resolveScope(projection.getLayer(), transformed.getDimensions());
+            PlacementBounds bounds = PlacementBounds.at(
+                projection.getOriginX() + (int) scope.offsetX(),
+                projection.getOriginY() + (int) scope.offsetY(),
+                projection.getOriginZ() + (int) scope.offsetZ(),
+                scope.sizeX(),
+                scope.sizeY(),
+                scope.sizeZ());
+            projection.setBounds(bounds);
+            return true;
+        } catch (IOException | RuntimeException | LinkageError failure) {
+            QzArchitect.LOG.warn("Could not rebuild the world box of projection " + projection.getId()
+                + ": its blueprint cannot be read back; it stays listed but has no box in the world", failure);
+            return false;
         }
     }
 
@@ -366,6 +410,9 @@ public final class ServerProjectionRegistry {
                 request.isForce(),
                 qzbp,
                 System.currentTimeMillis());
+            // 世界范围随投影一起落定：它是"这里有一份投影"在世界里的唯一可见依据（客户端据此画框），
+            // 也是 moveTo 之外唯一写它的地方
+            projection.setBounds(bounds);
             // 落盘失败 = 投影没有跨会话保障，受理就是撒谎：必须拒绝，且用独立状态码，
             // 否则玩家会以为是自己的蓝图有问题而反复重试（真因在服务端存储）
             if (!persist(projection, "create")) {
@@ -836,6 +883,7 @@ public final class ServerProjectionRegistry {
                             request.getOriginZ(),
                             targetTransform,
                             targetLayer,
+                            targetBounds,
                             previousState);
                     }
                 });
@@ -869,7 +917,8 @@ public final class ServerProjectionRegistry {
     /**
      * 一次移动执行的终态。
      *
-     * <p><b>成功 = 块已在新位置 ⇒ 更新投影的锚点 / 姿态 / 层规格并落盘</b>，状态回到移动前那一档
+     * <p><b>成功 = 块已在新位置 ⇒ 更新投影的锚点 / 姿态 / 层规格 / 世界范围并落盘</b>，状态回到
+     * 移动前那一档
      *（已建成的仍是已完成，待填充的仍是待填充）。</p>
      *
      * <p><b>失败 = 世界已回滚 ⇒ 投影参数一个字都不改</b>，状态退回"待填充"：块还在原处，
@@ -886,6 +935,7 @@ public final class ServerProjectionRegistry {
         int originZ,
         OrthogonalTransform transform,
         LayerSpan layer,
+        PlacementBounds targetBounds,
         ProjectionState previousState) {
         ProjectionJob job = jobs.remove(Long.valueOf(projectionId));
         if (job != null) {
@@ -896,7 +946,7 @@ public final class ServerProjectionRegistry {
             return;
         }
         if (status == Status.SUCCESS) {
-            projection.moveTo(originX, originY, originZ, transform, layer);
+            projection.moveTo(originX, originY, originZ, transform, layer, targetBounds);
             projection.setState(previousState);
         } else {
             QzArchitect.LOG.warn("Move of projection " + projectionId + " ended with " + status);
@@ -1087,6 +1137,18 @@ public final class ServerProjectionRegistry {
      * <p>超过 {@link BlueprintPlacementProtocol#VIEW_MAX_MATERIAL_ENTRIES} 时截断并置 truncated：
      * 条目数与物品种类同阶（不是格数），但跨端帧必须有一个上界。</p>
      */
+    /**
+     * @param projection 投影
+     * @return 该投影的世界范围；服务端算不出这份范围时为 null（旧档补算失败），客户端因此不画框，
+     *         但读数照旧下发——投影是玩家资产，看不见框不等于可以把它从列表里抹掉
+     */
+    private static ProjectionBox boxOf(Projection projection) {
+        PlacementBounds bounds = projection.getBounds();
+        return bounds == null ? null
+            : new ProjectionBox(
+                bounds.minX(), bounds.minY(), bounds.minZ(), bounds.maxX(), bounds.maxY(), bounds.maxZ());
+    }
+
     private static ProjectionReadout readoutOf(Projection projection) {
         MaterialManifest manifest = projection.getManifest();
         MaterialBuffer buffer = projection.getBuffer();
@@ -1122,6 +1184,7 @@ public final class ServerProjectionRegistry {
             projection.getOriginX(),
             projection.getOriginY(),
             projection.getOriginZ(),
+            boxOf(projection),
             projection.getTransform(),
             projection.getLayer(),
             projection.getDone(),

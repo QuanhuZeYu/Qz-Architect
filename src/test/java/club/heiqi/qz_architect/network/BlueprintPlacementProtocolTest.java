@@ -24,6 +24,7 @@ import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.UploadStatus;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.Operation;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.OperationRequest;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.Progress;
+import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.ProjectionBox;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.ProjectionReadout;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.Receipt;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.ResultDetail;
@@ -354,7 +355,8 @@ public class BlueprintPlacementProtocolTest {
         materials.add(new ProjectionReadout.MaterialLine("minecraft:stone", 0, false, 3L, 5L));
         materials.add(new ProjectionReadout.MaterialLine("minecraft:chest", 3, true, 1L, 0L));
         View view = new View(java.util.Collections.singletonList(new ProjectionReadout(
-            12L, "tester", ProjectionState.BUILDING, 0, 10, 64, -20, OrthogonalTransform.identity(),
+            12L, "tester", ProjectionState.BUILDING, 0, 10, 64, -20,
+                new ProjectionBox(10, 64, -20, 13, 70, -17), OrthogonalTransform.identity(),
                 new LayerSpan(1, 2, 5), 128L, 4096L, true, materials)));
 
         byte[] frame = BlueprintPlacementProtocol.encodeView(view);
@@ -369,6 +371,13 @@ public class BlueprintPlacementProtocolTest {
         assertEquals(10, readout.getOriginX());
         assertEquals(64, readout.getOriginY());
         assertEquals(-20, readout.getOriginZ());
+        // 世界范围必须往返：客户端就是靠它在世界里画「这里有一份投影」的框
+        assertEquals(10, readout.getBox().getMinX());
+        assertEquals(64, readout.getBox().getMinY());
+        assertEquals(-20, readout.getBox().getMinZ());
+        assertEquals(13, readout.getBox().getMaxX());
+        assertEquals(70, readout.getBox().getMaxY());
+        assertEquals(-17, readout.getBox().getMaxZ());
         // layer 的**非空取值**必须往返：第 58 路变异 M5d 实测，解码消费了字节却传 null 也能全绿
         //（原先这条用例只用 layer=null，非空取值没有任何防线）。
         assertEquals(new LayerSpan(1, 2, 5), readout.getLayer());
@@ -398,7 +407,7 @@ public class BlueprintPlacementProtocolTest {
             materials.add(new ProjectionReadout.MaterialLine("minecraft:stone", 0, false, 1L, 1L));
         }
         View view = new View(java.util.Collections.singletonList(new ProjectionReadout(
-            1L, "tester", ProjectionState.MARKED, 0, 0, 0, 0, OrthogonalTransform.identity(), null,
+            1L, "tester", ProjectionState.MARKED, 0, 0, 0, 0, null, OrthogonalTransform.identity(), null,
                 0L, 0L, false, materials)));
         assertThrows(IOException.class, () -> BlueprintPlacementProtocol.encodeView(view));
     }

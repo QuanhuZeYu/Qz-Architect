@@ -31,6 +31,7 @@ import club.heiqi.qz_architect.blueprint.model.PaletteIdVolume;
 import club.heiqi.qz_architect.blueprint.job.BlueprintJobStage;
 import club.heiqi.qz_architect.blueprint.job.JobLifecycle;
 import club.heiqi.qz_architect.blueprint.placement.LayerSpan;
+import club.heiqi.qz_architect.blueprint.placement.PlacementBounds;
 import club.heiqi.qz_architect.blueprint.placement.PlacementMode;
 import club.heiqi.qz_architect.blueprint.projection.MaterialKey;
 import club.heiqi.qz_architect.blueprint.projection.Projection;
@@ -1026,7 +1027,7 @@ public class PlacementPlatformWiringTest {
         Projection projection = projectionsOf(manager()).get(Long.valueOf(id));
         OrthogonalTransform ownTransform = OrthogonalTransform.quarterTurnX();
         LayerSpan ownLayer = new LayerSpan(1, 2, 5);
-        projection.moveTo(0, 64, 0, ownTransform, ownLayer);
+        projection.moveTo(0, 64, 0, ownTransform, ownLayer, PlacementBounds.at(0, 64, 0, 1, 1, 1));
 
         ReceiptRecorder moved = new ReceiptRecorder();
         manager().operate(player, OperationRequest.move(

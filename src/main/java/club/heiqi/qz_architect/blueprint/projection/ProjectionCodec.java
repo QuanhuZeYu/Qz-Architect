@@ -10,6 +10,7 @@ import java.util.ArrayList;
 import java.util.List;
 
 import club.heiqi.qz_architect.blueprint.placement.LayerSpan;
+import club.heiqi.qz_architect.blueprint.placement.PlacementBounds;
 import club.heiqi.qz_architect.blueprint.placement.PlacementMode;
 import club.heiqi.qz_architect.blueprint.transform.OrthogonalTransform;
 
@@ -32,7 +33,15 @@ public final class ProjectionCodec {
 
     private static final int MAGIC = 0x515A504A; // QZPJ
     /** 存档格式版本。<b>与协议版本无关</b>：未发布期间协议可以整族推翻，存档格式只做加法。 */
-    private static final int VERSION = 1;
+    private static final int VERSION = 2;
+    /**
+     * 世界范围引入之前的版本。
+     *
+     * <p>投影是玩家资产，格式只做加法：{@code VERSION 2} 追加了投影的世界范围（客户端据此在世界里画出
+     * 「这里有一份投影」的框）。旧文件（1、0）照旧能读，读出来的范围为空，服务端载入时按投影自己的参数
+     * 补算一次并写回——不补算的话，升级后所有老投影都会在世界里消失。</p>
+     */
+    private static final int VERSION_WITHOUT_BOX = 1;
     /**
      * 只带容器、不带材料清单的旧版本。
      *
@@ -74,6 +83,18 @@ public final class ProjectionCodec {
         output.writeInt(projection.getOriginX());
         output.writeInt(projection.getOriginY());
         output.writeInt(projection.getOriginZ());
+        // 世界范围：写在 qzbp 之前——qzbp 的长度校验用「剩余字节数」，写在它后面会让校验失败。
+        // 0 表示未知（旧档补算失败），此时投影照旧落盘，只是世界里没有框。
+        PlacementBounds bounds = projection.getBounds();
+        output.writeByte(bounds == null ? 0 : 1);
+        // 无论范围有没有都写满 6 个 int：布局恒定，解析偏移不随内容变化
+        // （世界轴已在 PlacementBounds.at 校验过，尺寸必然落在 int 内——端点差值 + 1）
+        output.writeInt(bounds == null ? 0 : bounds.minX());
+        output.writeInt(bounds == null ? 0 : bounds.minY());
+        output.writeInt(bounds == null ? 0 : bounds.minZ());
+        output.writeInt(bounds == null ? 0 : (int) bounds.sizeX());
+        output.writeInt(bounds == null ? 0 : (int) bounds.sizeY());
+        output.writeInt(bounds == null ? 0 : (int) bounds.sizeZ());
         output.write(projection.getTransform().toByteArray());
         LayerSpan layer = projection.getLayer();
         if (layer == null) {
@@ -125,7 +146,7 @@ public final class ProjectionCodec {
             throw new IOException("Projection file magic does not match");
         }
         int version = input.readUnsignedByte();
-        if (version != VERSION && version != VERSION_WITHOUT_MANIFEST) {
+        if (version != VERSION && version != VERSION_WITHOUT_BOX && version != VERSION_WITHOUT_MANIFEST) {
             throw new IOException("Unsupported projection file version: " + version);
         }
         long id = input.readLong();
@@ -135,6 +156,27 @@ public final class ProjectionCodec {
         int originX = input.readInt();
         int originY = input.readInt();
         int originZ = input.readInt();
+        PlacementBounds bounds = null;
+        // 严格大于：VERSION_WITHOUT_BOX 是"没有世界范围"的那个版本，它在这一段后面直接跟变换矩阵。
+        // 判成 >= 会把矩阵的前 24 字节当成范围读进去——旧存档读出来的投影会被搬到别的地方。
+        if (version > VERSION_WITHOUT_BOX) {
+            int hasBox = input.readUnsignedByte();
+            int boxMinX = input.readInt();
+            int boxMinY = input.readInt();
+            int boxMinZ = input.readInt();
+            int boxSizeX = input.readInt();
+            int boxSizeY = input.readInt();
+            int boxSizeZ = input.readInt();
+            if (hasBox == 1) {
+                try {
+                    bounds = PlacementBounds.at(boxMinX, boxMinY, boxMinZ, boxSizeX, boxSizeY, boxSizeZ);
+                } catch (IllegalArgumentException failure) {
+                    throw new IOException("Projection box is not a valid world box", failure);
+                }
+            } else if (hasBox != 0) {
+                throw new IOException("Projection box flag must be 0 or 1");
+            }
+        }
         byte[] matrix = new byte[9];
         input.readFully(matrix);
         OrthogonalTransform transform = decodeTransform(matrix);
@@ -190,6 +232,7 @@ public final class ProjectionCodec {
         Projection projection = new Projection(
             id, ownerId, ownerName, dimension, originX, originY, originZ,
             transform, layer, mode, forceCode == 1, qzbp, createdAt);
+        projection.setBounds(bounds);
         projection.setState(state);
         projection.setProgress(done, total);
         projection.setLastBatchId(lastBatchId);
