@@ -1,5 +1,6 @@
 package club.heiqi.qz_architect.server;
 
+import java.io.IOException;
 import java.util.LinkedHashMap;
 import java.util.Map;
 
@@ -49,21 +50,119 @@ import net.minecraft.world.WorldServer;
  * 复检的真实价值有两条：①<b>惰性加载绕不过节流</b>——不先复检的话，逐格读世界会在一次 tick 里同步
  * 读盘/生成任意多列，{@code chunksPerTick} 这个「每 tick 愿意顿多久」的旋钮当场失效；②本作业的
  * 「谁加载的」记账（{@code ours}）会失真，而释放时的<b>不污染纪律</b>正是靠它。</p>
+ *
+ * <h3>两套需求侧：前向与恢复（F1 修复要点）</h3>
+ *
+ * <p>供给层对<b>已结算为失败</b>的列是终态：{@link ChunkSupply#demand} 会当场沿用同一个失败结论，
+ * 不再重试（见其 javadoc）。这条语义对前向是对的（失败就该收口），但对<b>还原链</b>是致命的——
+ * 回滚要读写的，恰恰可能是前向阶段因为超时 / 读失败而被判死的那些列；复用前向需求表就意味着
+ * 「一次前向失败永久堵死回滚」，世界停在中间态且再也回不去。因此本闸门持有<b>两套彼此独立的
+ * {@link DemandSide}</b>：</p>
+ * <ul>
+ *   <li>{@link #ready}／{@link #failureStatus(boolean) failureStatus(false)} 走<b>前向侧</b>，语义不变；</li>
+ *   <li>{@link #readyForRestore} 走<b>恢复侧</b>，懒建，需求生命周期从头开始；</li>
+ *   <li>{@link #advance(boolean)} 每 tick 只推进<b>当前活动的那一侧</b>，所以两侧不会各花一份
+ *       {@code chunksPerTick}（每 tick 加载总量守恒）。</li>
+ * </ul>
+ *
+ * <h3>有界预取（F5 修复要点）</h3>
+ *
+ * <p>登记是按需的：只有当前格子的列会被 {@link #ready} 登记。这会让供给队列在任何时刻通常只有一条需求，
+ * 于是 {@code chunksPerTick} 无论调到多大都只能每 tick 加载一列——那是「配置旋钮失效」，不是限流。
+ * 修法在调用方（各执行器的相位循环）：在某个缺列上让出时，把紧跟其后的 <b>{@code chunksPerTick}</b> 个
+ * 格子的列一并登记（登记不读世界、不推进游标），下一 tick 的 {@link #advance} 就能真正把预算用满。
+ * 预取是有界的（窗口 = 当次配置值，且不超过剩余格数），因此不会把「按需加载」退化成「整份选区预取」。</p>
  */
 final class PlacementChunkGate {
 
+    /**
+     * 一侧需求表：前向侧与恢复侧各一份，各自持有独立的 {@link ChunkSupply} 与登记表。
+     *
+     * <p>独立性的唯一目的见类注释「两套需求侧」：前向的失败结论不得成为恢复的终态。共享的只有
+     * 平台端口（{@code platform}）与足迹范围。</p>
+     */
+    private final class DemandSide {
+
+        private final ChunkSupply supply;
+        /** 本侧已登记的列；迭代顺序 ＝ 触碰顺序，失败归因取第一个。 */
+        private final Map<Long, ChunkSupply.Demand> held = new LinkedHashMap<Long, ChunkSupply.Demand>();
+
+        private DemandSide() {
+            this.supply = new ChunkSupply(
+                platform, minChunkX, maxChunkX, minChunkZ, maxChunkZ, System::currentTimeMillis);
+        }
+
+        private void advance() {
+            supply.advance(ChunkSupplyLimits.fromConfig().withResidentCeiling(columns));
+        }
+
+        /**
+         * 放行一个坐标：这一列现在真的读得到吗？
+         *
+         * @return true ＝ 可以读世界；false ＝ 本 tick 让出（还没轮到，或刚发现掉线并已退回重新登记）
+         */
+        private boolean ready(int blockX, int blockZ) {
+            int chunkX = blockX >> 4;
+            int chunkZ = blockZ >> 4;
+            Long key = Long.valueOf(ChunkSupply.keyOf(chunkX, chunkZ));
+            ChunkSupply.Demand demand = held.get(key);
+            if (demand == null) {
+                demand = supply.demand(chunkX, chunkZ);
+                held.put(key, demand);
+            }
+            if (demand.conclusion() != ChunkSupply.Conclusion.READY) {
+                // PENDING：还没轮到，下一 tick 继续；FAILED：交给 failureStatus() 让作业收口
+                return false;
+            }
+            if (platform.loaded(chunkX, chunkZ)) {
+                return true;
+            }
+            // 结论过期（见类注释）：退回重新登记。release 把「已就绪」留在读数里，随后的 demand 把可用性
+            // 判回 PENDING，下一次 advance 会真正再 load 一次。
+            supply.release(chunkX, chunkZ);
+            held.put(key, supply.demand(chunkX, chunkZ));
+            return false;
+        }
+
+        private ChunkSupply.Demand firstFailure() {
+            for (ChunkSupply.Demand demand : held.values()) {
+                if (demand.conclusion() == ChunkSupply.Conclusion.FAILED) {
+                    return demand;
+                }
+            }
+            return null;
+        }
+
+        private void releaseAll() {
+            for (ChunkSupply.Demand demand : held.values()) {
+                supply.release(demand.chunkX(), demand.chunkZ());
+            }
+            held.clear();
+        }
+    }
+
     private final ChunkSupplyPlatform platform;
-    private final ChunkSupply supply;
+    private final int minChunkX;
+    private final int maxChunkX;
+    private final int minChunkZ;
+    private final int maxChunkZ;
     /** 足迹列数：作为供给层的驻留下限（见类注释），构造后不变。 */
     private final int columns;
-    /** 本作业已登记的列；迭代顺序 ＝ 触碰顺序，失败归因取第一个。 */
-    private final Map<Long, ChunkSupply.Demand> held = new LinkedHashMap<Long, ChunkSupply.Demand>();
+    /** 前向需求侧：受理后一直在用，语义与旧实现一致。 */
+    private final DemandSide forward;
+    /** 恢复需求侧：<b>懒建</b>——只有真的进还原链才付第二份记账的成本。 */
+    private DemandSide restore;
     private boolean released;
 
-    private PlacementChunkGate(ChunkSupplyPlatform platform, ChunkSupply supply, int columns) {
+    private PlacementChunkGate(
+        ChunkSupplyPlatform platform, int minChunkX, int maxChunkX, int minChunkZ, int maxChunkZ, int columns) {
         this.platform = platform;
-        this.supply = supply;
+        this.minChunkX = minChunkX;
+        this.maxChunkX = maxChunkX;
+        this.minChunkZ = minChunkZ;
+        this.maxChunkZ = maxChunkZ;
         this.columns = columns;
+        this.forward = new DemandSide();
     }
 
     /** @return 覆盖 {@code bounds} 足迹的闸门（建造与移除只碰一份范围）。 */
@@ -84,8 +183,6 @@ final class PlacementChunkGate {
         int minChunkZ = Math.min(first.minChunkZ(), second.minChunkZ());
         int maxChunkZ = Math.max(first.maxChunkZ(), second.maxChunkZ());
         ChunkSupplyPlatform platform = new MinecraftChunkSupplyPlatform(world);
-        ChunkSupply supply = new ChunkSupply(
-            platform, minChunkX, maxChunkX, minChunkZ, maxChunkZ, System::currentTimeMillis);
         long width = (long) maxChunkX - (long) minChunkX + 1L;
         long depth = (long) maxChunkZ - (long) minChunkZ + 1L;
         long total = width * depth;
@@ -100,7 +197,7 @@ final class PlacementChunkGate {
                     + " placement keeps its whole footprint resident, so that limit does not apply here",
                 Integer.valueOf(columns), Integer.valueOf(configured));
         }
-        return new PlacementChunkGate(platform, supply, columns);
+        return new PlacementChunkGate(platform, minChunkX, maxChunkX, minChunkZ, maxChunkZ, columns);
     }
 
     /**
@@ -108,84 +205,153 @@ final class PlacementChunkGate {
      *
      * <p><b>每 server tick 只能调一次</b>：{@code chunksPerTick} 是按 tick 计的限额，重复调用等于把限额
      * 放大（与捕获侧同口径，见 {@code ServerBlueprintCaptureManager} 的每 tick 一次注释）。</p>
+     *
+     * @param restoring 当前相位是否在还原链上。为 true 时只推进<b>恢复侧</b>（懒建、可能为空），
+     *                  前向侧本 tick 不动——两侧各推一次会把这一个旋钮变成两倍
      */
-    void advance() {
+    void advance(boolean restoring) {
         if (released) {
             return;
         }
-        supply.advance(ChunkSupplyLimits.fromConfig().withResidentCeiling(columns));
+        if (restoring) {
+            if (restore != null) {
+                restore.advance();
+            }
+            return;
+        }
+        forward.advance();
     }
 
-    /** @return 已登记列里第一个失败的原因映射出的状态码；没有失败时 null。 */
-    Status failureStatus() {
-        ChunkSupply.Demand failed = firstFailure();
-        return failed == null ? null : statusOf(failed.failure());
-    }
-
-    /** @return 第一个失败列的世界 X（区块中心）；无失败时为 0。 */
-    int failureX() {
-        ChunkSupply.Demand failed = firstFailure();
-        return failed == null ? 0 : failed.chunkX() * 16 + 8;
-    }
-
-    /** @return 第一个失败列的世界 Z（区块中心）；无失败时为 0。 */
-    int failureZ() {
-        ChunkSupply.Demand failed = firstFailure();
-        return failed == null ? 0 : failed.chunkZ() * 16 + 8;
+    /** @return 前向侧：这一列现在能不能读（语义与改造前一致） */
+    boolean ready(int blockX, int blockZ) {
+        return !released && forward.ready(blockX, blockZ);
     }
 
     /**
-     * 放行一个坐标：这一列现在真的读得到吗？
+     * @return 恢复侧：这一列现在能不能读
      *
-     * @return true ＝ 可以读世界；false ＝ 本 tick 让出（还没轮到，或刚发现掉线并已退回重新登记）
+     * <p>与前向侧共用同一套「登记 / 复检 / 让出」纪律，但需求生命周期独立（见类注释「两套需求侧」）。</p>
      */
-    boolean ready(int blockX, int blockZ) {
+    boolean readyForRestore(int blockX, int blockZ) {
+        return !released && restoreSide().ready(blockX, blockZ);
+    }
+
+    /**
+     * <b>接管 / 停机专用</b>：同步确保一列现在可读。
+     *
+     * <p>这两条路径没有「下一 tick」，也就没有可让出的余地：该还原的格子必须在这一刻还原掉。因此它不走
+     * 供给层的 tick 状态机，也不登记持有 / 参与释放——把列读进来、把世界还原回去就结束了；多留在内存里的
+     * 列由原版自动卸载收走（它们身上没有本作业留下的待卸载标记，正是"不污染"的方向）。</p>
+     *
+     * <p>它<b>不受 {@link #released} 约束</b>：{@code releaseAll} 的语义是「前向推进结束、把作业挣来的
+     * 列还回去」，而停机 / 接管是作业终态之后仍可能需要的最后一道补救（例如作业已经结算、服务端才开始
+     * 停服收尾）。</p>
+     *
+     * @return 这一列现在是否可读
+     */
+    boolean restoreReadyNow(int blockX, int blockZ) {
         int chunkX = blockX >> 4;
         int chunkZ = blockZ >> 4;
-        Long key = Long.valueOf(ChunkSupply.keyOf(chunkX, chunkZ));
-        ChunkSupply.Demand demand = held.get(key);
-        if (demand == null) {
-            demand = supply.demand(chunkX, chunkZ);
-            held.put(key, demand);
-        }
-        if (demand.conclusion() != ChunkSupply.Conclusion.READY) {
-            // PENDING：还没轮到，下一 tick 继续；FAILED：交给 failureStatus() 让作业收口
-            return false;
-        }
         if (platform.loaded(chunkX, chunkZ)) {
             return true;
         }
-        // 结论过期（见类注释）：退回重新登记。release 把「已就绪」留在读数里，随后的 demand 把可用性
-        // 判回 PENDING，下一次 advance 会真正再 load 一次。
-        supply.release(chunkX, chunkZ);
-        held.put(key, supply.demand(chunkX, chunkZ));
+        int attempts = Math.max(1, ServerPlacementConfig.getChunkLoadRetries() + 1);
+        for (int attempt = 0; attempt < attempts; attempt++) {
+            try {
+                platform.load(chunkX, chunkZ);
+            } catch (IOException failure) {
+                QzArchitect.LOG.warn("Could not prepare chunk ({}, {}) for blueprint restore", chunkX, chunkZ,
+                    failure);
+            }
+            if (platform.loaded(chunkX, chunkZ)) {
+                return true;
+            }
+        }
         return false;
     }
 
     /**
-     * 释放全部登记。<b>幂等</b>，作业的每个终态出口都可以调。
+     * 有界预取：从 {@code (blockX, blockZ)} 所在列起，按该足迹的列序（Z 外层、X 内层）登记接下来的
+     * 至多 {@code columnsAhead} 列。
      *
-     * <p>释放即标记卸载，且只对本作业真正加载过的列生效（世界原本加载的列一概不碰）——那是供给层的
-     * 不污染纪律，本类只负责把「作业结束了」如实告诉它。</p>
+     * <p><b>为什么按列预取而不是按格</b>：作业的线性序是 X 内层，一个区块列要跑 16 个格子；按格预取
+     * 会把窗口全花在同一列上，等于没预取。按列预取与足迹的访问序一致，登记窗口就等于下一 tick 能真正
+     * 并行发起的加载数（上限仍由 {@code chunksPerTick} 在 {@link #advance} 里把关）。</p>
+     *
+     * <p>只登记需求，不读世界、不推进游标，也不改变任何结论——它是纯吞吐优化。</p>
+     *
+     * @param bounds       这一步的足迹（前向相位用执行器的作用域；搬运的源 / 目标各传各的）
+     * @param columnsAhead 最多预取多少列（调用方取当次 {@code chunksPerTick}）
+     */
+    void prefetch(PlacementBounds bounds, int blockX, int blockZ, int columnsAhead) {
+        if (released || columnsAhead <= 0) {
+            return;
+        }
+        int chunkX = blockX >> 4;
+        int chunkZ = blockZ >> 4;
+        int remaining = columnsAhead;
+        for (int z = chunkZ; z <= bounds.maxChunkZ() && remaining > 0; z++) {
+            int firstX = z == chunkZ ? chunkX : bounds.minChunkX();
+            for (int x = firstX; x <= bounds.maxChunkX() && remaining > 0; x++) {
+                forward.ready(x << 4, z << 4);
+                remaining--;
+            }
+        }
+    }
+
+    /** @return 这一列的区块是否已在内存里（只用于通知相位的"能不能投递"，不登记需求） */
+    boolean loaded(int blockX, int blockZ) {
+        return platform.loaded(blockX >> 4, blockZ >> 4);
+    }
+
+    /** @return 已登记列里第一个失败的原因映射出的状态码；没有失败时 null。 */
+    Status failureStatus(boolean restoring) {
+        ChunkSupply.Demand failed = firstFailure(restoring);
+        return failed == null ? null : statusOf(failed.failure());
+    }
+
+    /** @return 第一个失败列的世界 X（区块中心）；无失败时为 0。 */
+    int failureX(boolean restoring) {
+        ChunkSupply.Demand failed = firstFailure(restoring);
+        return failed == null ? 0 : failed.chunkX() * 16 + 8;
+    }
+
+    /** @return 第一个失败列的世界 Z（区块中心）；无失败时为 0。 */
+    int failureZ(boolean restoring) {
+        ChunkSupply.Demand failed = firstFailure(restoring);
+        return failed == null ? 0 : failed.chunkZ() * 16 + 8;
+    }
+
+    /**
+     * 释放全部登记（两侧）。<b>幂等</b>，作业的每个终态出口都可以调。
+     *
+     * <p>释放即标记卸载，且只对本作业真正加载过、且已无其它共享持有者的列生效（世界原本加载的列一概
+     * 不碰）——那是供给层与平台端口共同守的不污染纪律（见 {@code ChunkSupply#release} 与
+     * {@code ChunkSupplyPlatform#releaseRetained}），本类只负责把「作业结束了」如实告诉它。</p>
      */
     void releaseAll() {
         if (released) {
             return;
         }
         released = true;
-        for (ChunkSupply.Demand demand : held.values()) {
-            supply.release(demand.chunkX(), demand.chunkZ());
+        forward.releaseAll();
+        if (restore != null) {
+            restore.releaseAll();
         }
-        held.clear();
     }
 
-    private ChunkSupply.Demand firstFailure() {
-        for (ChunkSupply.Demand demand : held.values()) {
-            if (demand.conclusion() == ChunkSupply.Conclusion.FAILED) {
-                return demand;
-            }
+    private DemandSide restoreSide() {
+        if (restore == null) {
+            restore = new DemandSide();
         }
-        return null;
+        return restore;
+    }
+
+    private ChunkSupply.Demand firstFailure(boolean restoring) {
+        if (restoring) {
+            return restore == null ? null : restore.firstFailure();
+        }
+        return forward.firstFailure();
     }
 
     /**

@@ -68,7 +68,35 @@ public interface ChunkSupplyPlatform {
      */
     void load(int chunkX, int chunkZ) throws IOException;
 
-    /** 标记卸载（只是标记，见类注释）；供给层只对本作业加载过的区块调用。 */
+    /**
+     * 登记一次<b>共享持有</b>：这一列现在被调用方使用。
+     *
+     * <p><b>为什么端口要有持有计数</b>：同一列可能同时被建造、移除、搬运与捕获多方使用，而"这一列是谁
+     * 加载的"只在加载的那一方身上（{@code ours}）。没有共享记账时，加载方做完就标记卸载，会把仍在用它的
+     * 另一方脚下的列抽走（重则读不到数据，轻则一次无谓的重读）。计数只在平台层维护，调用方不需要知道
+     * 还有别的谁。</p>
+     *
+     * @param loadedByThisHolder 本次持有是否由调用方真正发起过加载。任一持有者加载过，这一列就算作
+     *                           「租约加载」，最后一个持有者释放时才允许标记卸载；世界原本就加载的列
+     *                           （没有任何持有者加载过）永远不会被本层标记
+     */
+    void retain(int chunkX, int chunkZ, boolean loadedByThisHolder);
+
+    /**
+     * 撤销一次共享持有。
+     *
+     * @return true 表示已无任何持有者、且这一列是租约加载的——调用方据此决定是否 {@link #markUnload}。
+     *         返回 false 时调用方不得标记卸载（还有别的持有者，或这一列本来就不归本层管）
+     */
+    boolean releaseRetained(int chunkX, int chunkZ);
+
+    /**
+     * 标记卸载（只是标记，见类注释）；供给层只对本作业加载过、且已无其它持有者的区块调用。
+     *
+     * <p><b>实现者的硬约束</b>：标记前必须再确认<b>当下</b>没有玩家正在观看这一列、也没有 Forge
+     * 强制加载票据持有它。供给层的"历史加载归属"只说明这一列曾经是谁读进来的，不说明现在还有没有人在用；
+     * 玩家在作业运行期间走近、或别的模组给这一列挂了 chunkloader，都不该被一次收尾顺手卸掉。</p>
+     */
     void markUnload(int chunkX, int chunkZ);
 
     /** @return 当前驻留区块数（观测用，不参与限额判定） */

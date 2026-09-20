@@ -23,10 +23,12 @@ import club.heiqi.qz_architect.integration.minecraft.MaterialRequirements;
 import club.heiqi.qz_architect.integration.minecraft.PlacementItemCostResolver;
 import club.heiqi.qz_architect.integration.minecraft.PlacementStateResolver;
 import club.heiqi.qz_architect.integration.minecraft.RequiredItemStack;
+import club.heiqi.qz_architect.integration.ServerPlacementConfig;
 import club.heiqi.qz_architect.network.BlueprintPlacementNetwork;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.Progress;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.ResultDetail;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.Status;
+import club.heiqi.qz_architect.server.ServerProjectionRegistry.PersistSink;
 import club.heiqi.qz_architect.server.ServerProjectionRegistry.ProjectionJob;
 import club.heiqi.qz_architect.server.ServerProjectionRegistry.ProjectionSettled;
 import club.heiqi.qz_architect.server.ServerProjectionRegistry.Settlement;
@@ -125,6 +127,14 @@ final class RemovalJob implements ProjectionJob {
     private final PlacementStateResolver stateAdapter;
     private final PlacementItemCostResolver itemCostResolver;
     private final ProjectionSettled settled;
+    /**
+     * 落盘入口：<b>交付结算</b>要经它把"容器已清空"这一事实写进投影存档（见 {@link #deliver}）。
+     *
+     * <p>为什么交付必须落盘：材料返还的持久化真源就是投影容器。删档失败后玩家会重试移除，而重试时
+     * 世界里已经没有可清扫的格子；此时"是否已经发过材料"只能由容器是否已清空来判断。不落盘的话，
+     * 一次删档失败就会让同一份余额被反复发放。</p>
+     */
+    private final PersistSink persist;
     /** 回滚依据：整页溢出到临时文件的有界存储（与建造共用同一实现）。 */
     private final RollbackLedger originals;
 
@@ -142,12 +152,15 @@ final class RemovalJob implements ProjectionJob {
     private final MaterialRequirements dropped = new MaterialRequirements();
 
     /**
-     * 被清扫容器里的内容物（玩家自己放进去的东西）。
+     * 被清扫容器里的内容物（玩家自己放进去的东西）的<b>清扫期暂存</b>。
      *
      * <p>清扫走"先摘 TE 再置空"，而原版 {@code BlockChest.breakBlock} 在 TE 已被摘掉时直接返回
      * （javap 实证 {@code getTileEntity} → {@code ifnull} 分支），内容物既不掉落也不报错。
-     * 它们在清扫前被取出暂存，到交付阶段随返还一起掉回玩家。量只与玩家实际放入量同阶，
-     * 与蓝图体积无关。</p>
+     * 它们在清扫前被取出暂存，到交付阶段按<b>精确堆身份</b>并入容器责任（见 {@link #deliver}），
+     * 随后随其他材料一起落盘与发放。量只与玩家实际放入量同阶，与蓝图体积无关。</p>
+     *
+     * <p><b>为什么清扫期不直接并账</b>：清扫还可能失败并进回滚链，而账本会把容器连内容物一起还原；
+     * 那时若容器里已经记了这批东西，就与世界重复了。因此必须等过了落盘 ① 这个不可回滚的点。</p>
      */
     private final List<ItemStack> containerContents = new ArrayList<ItemStack>();
 
@@ -155,11 +168,18 @@ final class RemovalJob implements ProjectionJob {
     private Status failureStatus;
     private boolean aborted;
     private boolean sweepStarted;
-    /** 交付是否已经开始（开始了就不再回滚世界，见 deliver 与 fail）。 */
+    /** 交付结算是否已经落盘（落盘之后就不再回滚世界，见 deliver 与 fail）。 */
     private boolean deliverStarted;
     private boolean rollbackFailed;
     private long positionIndex;
     private long originalIndex;
+    /**
+     * 还原第二遍（metadata 与 TE）是否已开始。
+     *
+     * <p>第一遍还原方块本体（逆序），第二遍还原 metadata / TE（同样逆序）。两遍都可能因为列不可用而
+     * 让出本 tick，因此需要显式记住"现在在哪一遍"——只看 {@code originalIndex} 分不出两遍（都在递减）。</p>
+     */
+    private boolean rollbackDataPass;
     private long sweptBlocks;
     private long stageBudgetNanos = ServerProjectionRegistry.STAGE_BUDGET_NANOS;
     /** 进度帧节流计数（阶段未变化时每 PROGRESS_TICKS_PER_FRAME tick 才广播一次）。 */
@@ -176,6 +196,7 @@ final class RemovalJob implements ProjectionJob {
         BlockIdentityResolver blockIdentity,
         PlacementStateResolver stateAdapter,
         PlacementItemCostResolver itemCostResolver,
+        PersistSink persist,
         ProjectionSettled settled) throws IOException {
         this.player = player;
         this.projection = projection;
@@ -185,6 +206,7 @@ final class RemovalJob implements ProjectionJob {
         this.chunks = PlacementChunkGate.open(world, bounds);
         this.stateAdapter = stateAdapter;
         this.itemCostResolver = itemCostResolver;
+        this.persist = persist;
         this.settled = settled;
         // 账本必须在受理点就能建出来：建不出来 = 这次移除没有安全网（清掉的块还原不了）
         this.originals = new RollbackLedger(world.getSaveHandler().getWorldDirectory().toPath(), blockIdentity);
@@ -205,14 +227,25 @@ final class RemovalJob implements ProjectionJob {
             if (aborted || stage == Stage.DONE) {
                 return;
             }
-            // 区块供给每 tick 恰好推进一次（限额按 tick 计）；回滚相位同样要读世界，所以放在守卫之前
-            chunks.advance();
-            if (stage != Stage.ROLLBACK) {
+            // 区块供给每 tick 恰好推进一次（限额按 tick 计）；回滚相位同样要读世界，所以放在守卫之前。
+            // 还原链走**恢复侧**需求：前向侧对失败过的列是终态，复用它会让"一次前向失败"永久堵死回滚
+            //（见 PlacementChunkGate 类注释「两套需求侧」）。
+            chunks.advance(restoring());
+            if (stage == Stage.ROLLBACK) {
+                Status restoreFailure = chunks.failureStatus(true);
+                if (restoreFailure != null) {
+                    // 恢复侧给不出列 = 回滚确实做不下去：如实按不完整回滚收口，不无限等待、也不跳过
+                    QzArchitect.LOG.error("Removal of projection " + projection.getId()
+                        + " could not prepare a chunk for its rollback: " + restoreFailure);
+                    complete(Status.ROLLBACK_FAILED);
+                    return;
+                }
+            } else {
                 // 区块给不出来只在前向相位里算失败：回滚相位必须能跑完（放在守卫之前时，失败成立后
                 // 每 tick 都在这里早退，ROLLBACK 一次都不跑，作业永远结算不了）
-                Status chunkFailure = chunks.failureStatus();
+                Status chunkFailure = chunks.failureStatus(false);
                 if (chunkFailure != null) {
-                    failAt(chunkFailure, chunks.failureX(), bounds.minY(), chunks.failureZ());
+                    failAt(chunkFailure, chunks.failureX(false), bounds.minY(), chunks.failureZ(false));
                     return;
                 }
                 Status scopeFailure = ServerProjectionRegistry.scopeFailure(player, projection.getDimension());
@@ -302,6 +335,19 @@ final class RemovalJob implements ProjectionJob {
         }
     }
 
+    /** @return 当前相位是否是失败回滚（本作业唯一会读写世界的还原相位）。 */
+    private boolean restoring() {
+        return stage == Stage.ROLLBACK;
+    }
+
+    /**
+     * 有界预取：缺列让出时，把紧跟其后的若干格子的区块列提前登记，好让下一 tick 的 {@code chunksPerTick}
+     * 预算被真正用满（见 {@link PlacementChunkGate} 类注释「有界预取」）。只登记需求，不读世界、不推进游标。
+     */
+    private void prefetch(int blockX, int blockZ) {
+        chunks.prefetch(bounds, blockX, blockZ, ServerPlacementConfig.getChunksPerTick());
+    }
+
     /**
      * 清扫：只动"当前状态与蓝图期望一致"的格子。
      *
@@ -317,7 +363,9 @@ final class RemovalJob implements ProjectionJob {
             int y = worldY(positionIndex);
             int z = worldZ(positionIndex);
             if (!chunks.ready(x, z)) {
-                // 这一列还没轮到（或刚发现已被原版卸掉并退回重新登记）：本 tick 让出，游标不动
+                // 这一列还没轮到（或刚发现已被原版卸掉并退回重新登记）：本 tick 让出，游标不动。
+                // 顺带把后面的格子预取进来，下一 tick 才能用满 chunksPerTick 预算
+                prefetch(x, z);
                 stalled = true;
                 return;
             }
@@ -360,9 +408,10 @@ final class RemovalJob implements ProjectionJob {
      * 已被摘掉时直接返回（javap 实证 {@code ifnull} 分支）——内容物既不掉落也不报错，玩家放进去的
      * 东西会静默消失（独立审查第 58 路 I2，数据安全级）。</p>
      *
-     * <p><b>为什么不在这里掉落</b>：清扫阶段还可能失败并进回滚链，而账本会把容器连内容一起还原
-     * （记的是整份 TE NBT）；若此刻已经掉过物品，就成了"物品发了、世界还原"的凭空造物。因此只暂存，
-     * 到交付阶段（过点不回滚）才发。</p>
+     * <p><b>为什么不在这里掉落、也不在这里并账</b>：清扫阶段还可能失败并进回滚链，而账本会把容器
+     * 连内容一起还原（记的是整份 TE NBT）；若此刻已经掉过物品或把内容并进容器责任，就成了"物品发了 /
+     * 账记了、世界还原"的凭空造物或重复。因此只暂存，到交付阶段（过了落盘 ① 这个不可回滚的点）
+     * 才按堆侧身份并账并发放。</p>
      *
      * <p><b>覆盖边界</b>：只认 {@link IInventory}（原版箱子 / 熔炉 / 双箱等）。第三方模组自建的 TE
      * 若不走这个接口，其中的物品在"先摘 TE 再置空"下仍会静默消失——本方法不擅自猜测它们的取物方式
@@ -386,7 +435,8 @@ final class RemovalJob implements ProjectionJob {
             if (stack == null) {
                 continue;
             }
-            // 取出即清槽：账本持有的原始 NBT 足以还原（回滚走 restoreData），留着会与暂存重复
+            // 取出即清槽：账本持有的原始 NBT 足以还原（回滚走 restoreData），留着会与暂存重复。
+            // 暂存的堆保留自身的 NBT 引用，交付时经 MaterialIdentities.keyOf(ItemStack) 编成精确堆身份。
             inventory.setInventorySlotContents(slot, null);
             containerContents.add(stack);
         }
@@ -398,35 +448,127 @@ final class RemovalJob implements ProjectionJob {
      * <p><b>返还的是什么</b>：每格发的是<b>蓝图侧</b>的 TE NBT（{@code slot.getTileEntityData()}），
      * 不是世界容器的当前内容——判定取宽松档（只比"有没有 TE"），因此玩家改装过的容器照样会被清扫。
      * 玩家后来放进容器的东西是<b>另一批</b>：清扫时由 {@link #collectContainerContents} 取出暂存，
-     * 在这里原样掉落（第 58 路 I2 之前它们被静默销毁——摘 TE 后原版 {@code breakBlock} 拿不到 TE）。</p>
+     * 在这里按精确堆身份并账后原样返还（第 58 路 I2 之前它们被静默销毁——摘 TE 后原版
+     * {@code breakBlock} 拿不到 TE）。</p>
      *
      * <p><b>先对账再发</b>：容器只在建造成功收口时被扣。中止（取消 / 再编辑）与失败回滚路径上，
      * 已经建成的那批方块的材料账<b>还挂在容器里</b>，而清扫又把它们的成本算了一遍——两份都发就是
      * 同一批材料发两遍。{@link #reconcileRefund} 负责把这两份并成一份，容器剩下的余额也一并返还
      *（投影马上要从表里消失，留着就是销毁）。</p>
+     *
+     * <h3>交付责任的真源与四步排序（F3 修复要点）</h3>
+     *
+     * <p><b>真源</b>：本次要交付的<b>全部材料责任</b>都记在投影容器（{@link MaterialBuffer}）里，
+     * 它随投影经 {@code PersistSink} 落盘。世界落物与磁盘写无法跨介质原子，因此排序的取舍是：
+     * 「谁欠、欠多少」始终留在可持久化的容器里，而「发一件 = 从容器扣一件」。</p>
+     * <ol>
+     * <li><b>并账</b>：把清扫差额 {@code extra} 逐条 deposit 进容器——容器由此等于本次全部应发材料
+     *（原余额 + 差额 = {@code max(余额, 清扫成本)}，{@link #reconcileRefund} 的守恒口径不变）；</li>
+     * <li><b>落盘 ①</b>：成功之前<b>一件都不发</b>。失败即撤回并账、进普通失败回滚链（世界整份还原、
+     * 容器回到调用前状态）——即「持久化失败在首次发物前完整回滚」；</li>
+     * <li><b>发物 ↔ 扣账</b>：落盘 ① 成功后过点（{@link #deliverStarted}，此后不回滚世界）。逐条发放：
+     * <b>发成功才</b>扣账；身份解不出（{@link MaterialIdentities#toStack} 返回 null，含精确堆指纹损坏）
+     * 或世界拒收（{@code World.spawnEntityInWorld} 返回 false）的条目 <b>不扣账</b>，责任原样留在容器里。
+     * 三个来源（容器原余额、清扫差额、玩家容器内容物）都已并账进容器，发放统一经 {@code toStack}，
+     * 不再有"绕开物品注册表直通"的旁路；</li>
+     * <li><b>落盘 ② → 删档</b>：发放结束后再落盘一次，把「已发的已扣、未发的仍在」固化；之后
+     * {@code SUCCESS} 由注册表删档（删档仍在移出内存表之前，见
+     * {@code ServerProjectionRegistry#onRemovalSettled}）。有未交付则按
+     * {@link Status#SERVER_STORAGE_UNAVAILABLE} 收口：投影保留、可重试，重试只补容器里剩下的部分。</li>
+     * </ol>
+     *
+     * <p><b>已发出的部分不会重发</b>：落盘 ② 已经把它们从容器里扣掉了，所以「删档失败后再 REMOVE」
+     * 与「重启后重载再 REMOVE」读到的都只是未发部分。首轮的
+     * {@code settleContainerBalance}（先清空容器 + 落盘、再发物）已删除：那版在发物失败或身份解不出时
+     * 会把余额一并清掉，而且是为测试留的接缝。</p>
+     *
+     * <p><b>残余窗口（不假称 exactly-once）</b>：世界落物与磁盘写无法原子化，因此有两处精确窗口——
+     * ①发放循环中途崩服：已发但尚未执行落盘 ②，重启后容器仍记着这一条，重试会再发一份；
+     * ②落盘 ② 连续失败后作业按存储故障收口：内存已扣、磁盘仍是落盘 ① 的整份责任，此时重启同样会
+     * 重发已发部分。可感知的普通失败（发物被拒 / 身份解不出 / 落盘失败）都能在上述排序里收敛到一致
+     * 状态；两处窗口都只是「可能多给」，不会吞掉玩家材料。</p>
+     *
+     * <p><b>玩家容器内容物与 extra 走同一条责任链</b>：它们是带自身 NBT（附魔 / 自定义名）的
+     * {@link ItemStack}，按 {@link MaterialIdentities#keyOf(ItemStack)} 的<b>精确堆身份</b>
+     *（{@code stack:} 前缀，物品自身 NBT）并入容器，与 extra 一起落盘 ①、一起发放、发成功才扣。
+     * 旧口径"内容物不进材料真源、发不出去只能留在作业内存里"已删除：作业对象在收口时会被注册表丢弃，
+     * 留在内存等于一次普通失败（落物被拒）就把玩家的东西丢了。</p>
      */
     private void deliver() {
-        // **过点不回滚**：交付一旦开始，已发出的物品收不回来；此时若因中途异常去回滚世界，
-        // 结果就是"物品发了、世界还原"——凭空造物。fail() 据此不再进回滚链。
-        deliverStarted = true;
         MaterialBuffer buffer = projection.getBuffer();
         MaterialRequirements extra = reconcileRefund(dropped, buffer);
+        // 1) 并账：清扫成本里容器覆盖不到的差额并入容器责任 —— 容器由此等于本次全部应发材料
+        //（返还总量 = 容器原余额 + 差额 = max(余额, 清扫成本)，守恒口径不变）。差额原本只活在本作业的
+        // 内存里：不并账的话，落盘 ① 之后它仍不在真源上，一次发物失败就会丢。
         for (MaterialRequirements.Entry entry : extra.entries()) {
-            spawnDrop(stackOf(entry.getRequirement(), entry.getCount()));
+            buffer.deposit(MaterialIdentities.keyOf(entry.getRequirement()), entry.getCount());
         }
-        for (MaterialBuffer.Entry entry : buffer.entries()) {
-            ItemStack stack = MaterialIdentities.toStack(entry.getKey(), entry.getAmount());
-            if (stack != null) {
-                spawnDrop(stack);
-            }
-        }
-        // 玩家自己放进被清扫容器的东西原样返还（保留 NBT：附魔 / 自定义名 / 堆内其它标签）。
-        // 它与上面两批<b>不同源</b>：那两批是"建造收过的材料"，这批是玩家后来存进去的
-        //（第 58 路 I2：摘 TE 之后原版 breakBlock 拿不到 TE，不在这里发就是静默销毁）。
+        // 1b) 玩家容器内容物同样并入容器，但用**精确堆身份**：物品自身 NBT 完整编码（stack: 前缀），
+        // 数量取堆大小。它们原先只在作业内存里，作业一销毁就彻底丢失（普通落物被拒即可触发）。
+        // 这些堆是清扫阶段暂存下来的（那时还不能并账：清扫可能失败回滚，并账会让回滚后的世界与容器重复）。
         for (ItemStack stack : containerContents) {
-            spawnDrop(stack);
+            buffer.deposit(MaterialIdentities.keyOf(stack), stack.stackSize);
         }
-        complete(Status.SUCCESS);
+        // 2) 落盘 ①：**一件未发之前**先把责任固化。失败 ⇒ 撤回本次全部并账（差额 + 容器内容物）、
+        // 走普通失败回滚链：世界整份还原（容器连内容物一起被账本还原）、容器回到调用前状态。
+        if (!persist.persist(projection)) {
+            for (MaterialRequirements.Entry entry : extra.entries()) {
+                buffer.withdraw(MaterialIdentities.keyOf(entry.getRequirement()), entry.getCount());
+            }
+            for (ItemStack stack : containerContents) {
+                buffer.withdraw(MaterialIdentities.keyOf(stack), stack.stackSize);
+            }
+            QzArchitect.LOG.error("Removal of projection " + projection.getId()
+                + " could not persist the delivery settlement; nothing was dropped and the container"
+                + " balance is kept for a retry");
+            fail(Status.SERVER_STORAGE_UNAVAILABLE, ResultDetail.none());
+            return;
+        }
+        // 3) 过点（deliverStarted）：责任已经在磁盘上。此后发出去的物品收不回来，再回滚世界就是
+        // "物品发了、世界却还原"（凭空造物）——fail() 据此不再进回滚链。
+        deliverStarted = true;
+        boolean undelivered = false;
+        List<MaterialBuffer.Entry> payout = buffer.entries();
+        for (MaterialBuffer.Entry entry : payout) {
+            ItemStack stack = MaterialIdentities.toStack(entry.getKey(), entry.getAmount());
+            if (stack == null) {
+                // 身份解不出（提供该物品的模组被移除 / 改名），或精确堆指纹损坏而**拒绝降级**：
+                // **不扣账、不静默清空**。责任原样留在容器里（内存与磁盘上都在），面板读数看得到、
+                // 重试还会再试——只是这次不完成。
+                undelivered = true;
+                QzArchitect.LOG.error("Removal of projection " + projection.getId() + " cannot restore "
+                    + entry.getAmount() + "x " + entry.getKey() + " into an item stack; the material stays"
+                    + " in the projection container and the removal is not completed");
+                continue;
+            }
+            if (!spawnDrop(stack)) {
+                // 世界没收下这一份（目标列不可用等）：同样不扣账，责任留在容器里等重试。
+                undelivered = true;
+                QzArchitect.LOG.error("Removal of projection " + projection.getId() + " could not drop "
+                    + entry.getAmount() + "x " + entry.getKey() + "; the material stays in the projection"
+                    + " container and the removal is not completed");
+                continue;
+            }
+            // **发成功才扣账**：世界与真源在同一处保持一致。已发出的条目不会出现在下一次交付
+            //（删档失败后的重试、或重启重载后的重试）里，因此不会重发。
+            buffer.withdraw(entry.getKey(), entry.getAmount());
+        }
+        // 4) 落盘 ②：固化"已发的已扣、未发的仍在"，随后才允许删档（注册表在 SUCCESS 时删档，且删档在
+        // 移出内存表之前）。失败重试一次；仍失败时磁盘停在落盘 ① 的整份责任上——如实记 ERROR。
+        if (!persist.persist(projection) && !persist.persist(projection)) {
+            QzArchitect.LOG.error("Removal of projection " + projection.getId()
+                + " could not persist the delivery result; the world save still holds the pre-delivery"
+                + " balance, so a restart followed by another removal may drop the delivered part again");
+        }
+        if (!undelivered) {
+            complete(Status.SUCCESS);
+            return;
+        }
+        // 有未交付 ⇒ 不能按 SUCCESS 收口（那会连同容器里的责任一起删档）。按存储/环境故障收口：
+        // 注册表把投影退回待填充、把当前容器落盘，重试只补剩下的部分。
+        QzArchitect.LOG.error("Removal of projection " + projection.getId()
+            + " delivered only part of its materials; the projection is kept so a retry can pay out the rest");
+        complete(Status.SERVER_STORAGE_UNAVAILABLE);
     }
 
     /**
@@ -460,87 +602,140 @@ final class RemovalJob implements ProjectionJob {
         return extra;
     }
 
-    /** 把一条需求还原成可掉落的堆（数量允许超过单堆上限，用户裁定）。 */
-    private static ItemStack stackOf(RequiredItemStack requirement, long count) {
-        ItemStack stack = new ItemStack(
-            requirement.getItem(), (int) Math.min(count, (long) Integer.MAX_VALUE), requirement.getDamage());
-        if (requirement.getTileEntityNbt() != null) {
-            stack.setTagInfo(RequiredItemStack.BLOCK_ENTITY_TAG, requirement.getTileEntityNbt());
-        }
-        return stack;
-    }
-
     /**
-     * 把一堆物品放到发起者脚下。
+     * 把一堆物品放到发起者脚下；返回世界是否真的收下了它。
      *
      * <p><b>为什么允许超过单堆上限</b>：用户 2026-09-18 裁定「每种物品合并成一个堆，允许超过组上限」
      *（与 QzMiner 的掉落处理同形）。按 maxStackSize 拆堆会让巨构的返还变成几百个实体，
      * 而玩家要的是"材料回来了"，不是"地上躺了一片"。</p>
+     *
+     * <p><b>返回值为什么必须看 {@code World.spawnEntityInWorld}（F3 修复要点）</b>：1.7.10 的
+     * {@code World.spawnEntityInWorld} 在目标列不在内存时<b>返回 false</b> 且实体根本没进世界，
+     * 而 {@code Entity.entityDropItem} 的返回值是"构造出来的实体对象"、不表达这一步的成败——
+     * 旧实现据此把没落下的材料当成已交付：扣了账却没发物。这里自己构造 {@link EntityItem} 并读
+     * 返回值；玩家位置落不下（离线 / 位置异常 / 该列不在内存）再退投影中心，两处都失败才如实
+     * 返回 false，由 {@link #deliver} 把责任退回容器。</p>
+     *
+     * @return true ＝ 世界收下了这一堆（调用方据此扣账）
      */
-    private void spawnDrop(ItemStack stack) {
+    private boolean spawnDrop(ItemStack stack) {
         if (stack == null || stack.stackSize <= 0) {
-            return;
+            // 没有东西要发：视为交付成功（否则空堆会让整个交付卡在"未交付"上）
+            return true;
         }
+        // 玩家位置优先；玩家已离线时实体仍落在其最后位置，与旧实现的 entityDropItem 同义
+        EntityItem atPlayer = new EntityItem(world, player.posX, player.posY, player.posZ, stack);
+        atPlayer.delayBeforeCanPickup = 40;
         try {
-            // 玩家位置优先；玩家已离线或位置不可用时落投影中心（蓝图 §1.5 的兜底）
-            EntityItem entity = player.entityDropItem(stack, 0.0F);
-            if (entity == null) {
-                dropAtProjectionCenter(stack);
+            if (world.spawnEntityInWorld(atPlayer)) {
+                return true;
             }
         } catch (RuntimeException | LinkageError failure) {
             QzArchitect.LOG.warn("Could not drop the removed materials at the player;"
                 + " falling back to the projection center", failure);
-            dropAtProjectionCenter(stack);
         }
+        return dropAtProjectionCenter(stack);
     }
 
-    private void dropAtProjectionCenter(ItemStack stack) {
+    /** 兜底落点：投影中心（玩家位置收不下时）。返回值同样是"世界是否真的收下"。 */
+    private boolean dropAtProjectionCenter(ItemStack stack) {
         EntityItem entity = new EntityItem(
             world,
             (bounds.minX() + bounds.maxX() + 1) / 2.0D,
             bounds.minY(),
             (bounds.minZ() + bounds.maxZ() + 1) / 2.0D,
             stack);
-        world.spawnEntityInWorld(entity);
+        entity.delayBeforeCanPickup = 40;
+        try {
+            return world.spawnEntityInWorld(entity);
+        } catch (RuntimeException | LinkageError failure) {
+            QzArchitect.LOG.error("Could not drop the removed materials at the projection center", failure);
+            return false;
+        }
     }
 
     /** 逆序还原已清扫的格子。掉落物不发（发了再回滚 = 凭空造物品）。 */
     private void rollback(long budget) throws IOException {
+        if (rollbackDataPass) {
+            restoreBlockData();
+            return;
+        }
         int processed = 0;
         while (originalIndex >= 0L && processed < budget) {
-            long readIndex = originalIndex--;
+            long readIndex = originalIndex;
+            RollbackLedger.Record original;
             try {
-                RollbackLedger.Record original = originals.get(readIndex);
+                original = originals.get(readIndex);
+            } catch (IOException | RuntimeException | LinkageError failure) {
+                rollbackFailed = true;
+                QzArchitect.LOG.error("Removal rollback could not process ledger record " + readIndex, failure);
+                // 读不回来的记录没法还原，游标只能前进——否则会永远卡在同一条上
+                originalIndex--;
+                processed++;
+                continue;
+            }
+            if (!chunks.readyForRestore(original.getX(), original.getZ())) {
+                // F1：列还不可用 → 让出本 tick，**游标不动**、这一条不还原。跳过它就等于把它永久留在
+                // 被清掉的状态（那正是"报 ROLLBACK_FAILED 顺手丢账本"的更坏版本）。
+                stalled = true;
+                return;
+            }
+            originalIndex--;
+            try {
                 if (!original.restoreBlock(world)) {
                     rollbackFailed = true;
                 }
                 // 还原走的是 flags=0：不补通知的话，客户端会一直显示"被清掉"的样子
                 world.markBlockForUpdate(original.getX(), original.getY(), original.getZ());
-            } catch (IOException | RuntimeException | LinkageError failure) {
+            } catch (RuntimeException | LinkageError failure) {
                 rollbackFailed = true;
                 QzArchitect.LOG.error("Removal rollback could not process ledger record " + readIndex, failure);
             }
             processed++;
         }
         if (originalIndex < 0L) {
+            rollbackDataPass = true;
             originalIndex = originals.size() - 1L;
-            long restored = 0L;
-            while (originalIndex >= 0L) {
-                try {
-                    RollbackLedger.Record original = originals.get(originalIndex--);
-                    if (!original.restoreData(world)) {
-                        rollbackFailed = true;
-                    }
-                } catch (IOException | RuntimeException | LinkageError failure) {
-                    rollbackFailed = true;
-                    QzArchitect.LOG.error("Removal rollback finalization failed at record " + originalIndex, failure);
-                }
-                restored++;
-            }
-            QzArchitect.LOG.info("Removal rollback restored {} block(s) for projection {}",
-                Long.valueOf(restored), Long.valueOf(projection.getId()));
-            complete(rollbackFailed ? Status.ROLLBACK_FAILED : failureStatus);
+            restoreBlockData();
         }
+    }
+
+    /**
+     * 还原第二遍：metadata 与 TE（同样逆序、同样等列可用、游标不动）。
+     *
+     * <p>它<b>没有时间预算</b>：第一遍已经按预算分片，第二遍是收尾的最后一段，分成两段只会让"第一遍
+     * 与第二遍的边界"多一个需要在跨 tick 之间保持的状态。列不可用时同样让出，由 {@code rollbackDataPass}
+     * 记住进度，下一 tick 从这里继续。</p>
+     */
+    private void restoreBlockData() {
+        while (originalIndex >= 0L) {
+            long readIndex = originalIndex;
+            RollbackLedger.Record original;
+            try {
+                original = originals.get(readIndex);
+            } catch (IOException | RuntimeException | LinkageError failure) {
+                rollbackFailed = true;
+                QzArchitect.LOG.error("Removal rollback finalization failed at record " + readIndex, failure);
+                originalIndex--;
+                continue;
+            }
+            if (!chunks.readyForRestore(original.getX(), original.getZ())) {
+                stalled = true;
+                return;
+            }
+            originalIndex--;
+            try {
+                if (!original.restoreData(world)) {
+                    rollbackFailed = true;
+                }
+            } catch (RuntimeException | LinkageError failure) {
+                rollbackFailed = true;
+                QzArchitect.LOG.error("Removal rollback finalization failed at record " + readIndex, failure);
+            }
+        }
+        QzArchitect.LOG.info("Removal rollback restored {} block(s) for projection {}",
+            Long.valueOf(originals.size()), Long.valueOf(projection.getId()));
+        complete(rollbackFailed ? Status.ROLLBACK_FAILED : failureStatus);
     }
 
     /** 观测域进度：与建造同一条 realtime 通道、同一个投影读数。 */
@@ -638,23 +833,37 @@ final class RemovalJob implements ProjectionJob {
      * 484 例全绿，只有"回滚相位必须在有限 tick 内收口"的探针变红）。这里补上收口。</p>
      */
     private void failAndEnsureSettled(Status status, ResultDetail detail) {
-        try {
-            fail(status, detail);
-        } catch (RuntimeException | LinkageError failure) {
-            // fail() 自身的迁移点也可能抛（例如生命周期还停在受理档而相位已进回滚）——那同样
-            // 不能穿出 tick 循环（第 62 路 O2）。
-            QzArchitect.LOG.error("Removal job " + projection.getId()
-                + " failed to enter its failure path", failure);
+        if (stage == Stage.DONE) {
+            return;
         }
-        // **无条件收口**（第 63 路 O2）：不依赖"fail 的抛点只有 enterStage(ROLLBACK)、且它先赋值
-        // stage"这条隐式顺序。走到这里说明异常发生在失败 / 回滚路径上（阶段已不是 DONE），剩余账本
-        // 不再还原，必须如实报成"回滚失败"而不是普通放置失败（第 62 路 O1）。
-        if (stage != Stage.DONE) {
+        if (stage == Stage.ROLLBACK) {
+            // **回滚自身抛出**（不是前向异常）：不能再让位——同一处每 tick 抛出会让作业永不结算，
+            // 投影永远停在"移除中"。如实按不完整回滚收口（第 63 路 O2 的口径保留在这里）。
             QzArchitect.LOG.error("Removal job " + projection.getId()
                 + " could not finish its rollback (" + originals.size() + " ledger entries left);"
                 + " the world stays partially written");
             complete(Status.ROLLBACK_FAILED);
+            return;
         }
+        boolean enteredRollback = false;
+        try {
+            fail(status, detail);
+            enteredRollback = stage == Stage.ROLLBACK;
+        } catch (RuntimeException | LinkageError failure) {
+            // **迁移异常**：这次失败连"进入回滚"都没完成（{@code enterStage} 先改相位、再迁生命周期，
+            // 所以不能只看 stage）。生命周期的唯一控制面已经坏了，回滚链上的相位迁移同样会抛——继续
+            // 让位只会每 tick 重抛、永不结算，因此如实按不完整回滚收口（第 62 路 O2 的口径保留在这里）。
+            QzArchitect.LOG.error("Removal job " + projection.getId()
+                + " failed to enter its failure path", failure);
+            complete(Status.ROLLBACK_FAILED);
+            return;
+        }
+        if (enteredRollback) {
+            // **前向异常已成功进入回滚**：把推进权交还 tick 循环，让回滚真实执行。这里若像旧实现那样
+            // 顺手 complete(ROLLBACK_FAILED)，就等于"一条都没还原就宣布回滚失败"，把可恢复的账本整份丢掉（F2）。
+            return;
+        }
+        // 走到这里说明 fail() 判定无需回滚（尚未扫过世界 / 交付已开始），它已自行收口
     }
 
     /** 终态：投影表由注册表处理（成功 → 删档并移出表；失败 → 退回待填充）。 */
@@ -699,10 +908,18 @@ final class RemovalJob implements ProjectionJob {
     /**
      * 接管中止与停机放弃的统一收口：{@code settle} 失败不得穿透——穿透会把调用方的操作
      * （取消 / 再编辑 / 移除 / 移动）改写成存储错误，并跳过 closeLedger 与状态归一（第 61 路 O3）。
+     *
+     * <p><b>还原不完整时不能记成"放弃"（F1 修复要点）</b>：{@code worldRestored == false} 意味着世界
+     * 停在中间态，那与"已还原、只是没回执"是两回事——前者按 {@link Settlement#FAILURE} 收口，
+     * 与 {@code ServerProjectionRegistry.BuildJob.abandonForServerStop(boolean)} 同口径。
+     * 旧实现无论还原成败一律 {@link Settlement#ABANDONED}，于是"回滚没做完"被记成 CANCELLED。
+     *</p>
+     *
+     * @param worldRestored 世界是否已被完整还原
      */
-    private void settleAbandoned() {
+    private void settleAbandonedFor(boolean worldRestored) {
         try {
-            settle(Settlement.ABANDONED);
+            settle(worldRestored ? Settlement.ABANDONED : Settlement.FAILURE);
         } catch (RuntimeException | LinkageError failure) {
             QzArchitect.LOG.error("Removal job " + projection.getId()
                 + " could not project its cancellation onto the unified lifecycle", failure);
@@ -725,10 +942,10 @@ final class RemovalJob implements ProjectionJob {
         if (stage == Stage.DONE) {
             return null;
         }
-        boolean failed = TraversalRestore.restoreAll(world, originals);
+        boolean failed = TraversalRestore.restoreAll(world, originals, chunks);
         stage = Stage.DONE;
         aborted = true;
-        settleAbandoned();
+        settleAbandonedFor(!failed);
         if (!sweepStarted) {
             return null;
         }
@@ -745,7 +962,9 @@ final class RemovalJob implements ProjectionJob {
         }
         stage = Stage.DONE;
         aborted = true;
-        settleAbandoned();
+        // 这条路径有意不回滚世界（调用方裁定），因此世界停在"已清扫一半"的中间态——按 FAILURE 收口，
+        // 不能记成"已还原、只是没回执"的 ABANDONED（与 BuildJob.abandonForServerStop 同一条判据）。
+        settleAbandonedFor(false);
         // 中止不落终态：调用方（取消 / 再编辑）自己负责投影的状态与告知
     }
 
@@ -784,12 +1003,12 @@ final class RemovalJob implements ProjectionJob {
     public RollbackNotice rollbackImmediatelyForServerStop() {
         if (!sweepStarted) {
             stage = Stage.DONE;
-            settleAbandoned();
+            settleAbandonedFor(true);
             return null;
         }
-        boolean failed = TraversalRestore.restoreAll(world, originals);
+        boolean failed = TraversalRestore.restoreAll(world, originals, chunks);
         stage = Stage.DONE;
-        settleAbandoned();
+        settleAbandonedFor(!failed);
         if (failed) {
             QzArchitect.LOG.error("Server-stop removal rollback for projection {} was incomplete",
                 Long.valueOf(projection.getId()));
@@ -797,9 +1016,16 @@ final class RemovalJob implements ProjectionJob {
         return buildNotice(failed);
     }
 
+    /**
+     * 停机回滚中途抛出时的兜底留痕：{@code incomplete=true}（P3 修复要点）。
+     *
+     * <p>走到这里说明已经可能改过世界、又没走完还原，作业没有正常留痕。旧实现返回
+     * {@code buildNotice(false)}，于是"回滚途中抛异常、状态未知"会被当成"回滚完整"告知玩家
+     *（注册表按 {@code isIncomplete()} 选文案）。</p>
+     */
     @Override
     public RollbackNotice incompleteRollbackNotice() {
-        return buildNotice(false);
+        return buildNotice(true);
     }
 
     /** 构造一条留痕（停机回滚、接管中止与兜底都走这里，口径一致）。 */

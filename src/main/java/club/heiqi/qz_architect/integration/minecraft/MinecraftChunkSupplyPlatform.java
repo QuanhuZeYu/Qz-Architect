@@ -1,8 +1,13 @@
 package club.heiqi.qz_architect.integration.minecraft;
 
 import java.io.File;
+import java.util.HashMap;
+import java.util.Map;
+import java.util.WeakHashMap;
 
 import club.heiqi.qz_architect.server.ChunkSupplyPlatform;
+import net.minecraft.server.management.PlayerManager;
+import net.minecraft.world.ChunkCoordIntPair;
 import net.minecraft.world.WorldServer;
 import net.minecraft.world.chunk.IChunkProvider;
 import net.minecraft.world.chunk.storage.AnvilChunkLoader;
@@ -44,6 +49,26 @@ import net.minecraft.world.gen.ChunkProviderServer;
  * 单个未就绪区块上调用它（每 tick 至多 {@code chunksPerTick} 次），不值得为此引入缓存与其失效纪律。</p>
  */
 public final class MinecraftChunkSupplyPlatform implements ChunkSupplyPlatform {
+
+    /**
+     * 跨作业的共享持有记账：世界 → （区块列键 → 持有计数 + 是否由租约加载过）。
+     *
+     * <p><b>为什么是静态表</b>：本类每个作业一份实例（作业各持一个 {@link ChunkSupplyPlatform}），而"同一列
+     * 被多个作业共用"这件事必须跨实例才看得见。表用弱键挂在世界上，条目在最后一个持有者释放时立刻删除，
+     * 因此其规模只与"当前被多个作业同时持有的列数"同阶，不随世界大小增长。</p>
+     *
+     * <p>线程纪律：区块操作只在服务端主线程发生，这里仍加锁是因为世界可能被多条线程观测；表的读写都很短。</p>
+     */
+    private static final Map<WorldServer, Map<Long, Lease>> LEASES =
+        new WeakHashMap<WorldServer, Map<Long, Lease>>();
+
+    /** 一列的共享持有状态。 */
+    private static final class Lease {
+
+        private int holders;
+        /** 任一持有者真正加载过这一列；决定最后一个持有者释放时是否允许标记卸载。 */
+        private boolean loadedByLease;
+    }
 
     private final WorldServer world;
 
@@ -95,10 +120,68 @@ public final class MinecraftChunkSupplyPlatform implements ChunkSupplyPlatform {
     }
 
     @Override
+    public void retain(int chunkX, int chunkZ, boolean loadedByThisHolder) {
+        synchronized (LEASES) {
+            Map<Long, Lease> columns = LEASES.get(world);
+            if (columns == null) {
+                columns = new HashMap<Long, Lease>();
+                LEASES.put(world, columns);
+            }
+            Long key = Long.valueOf(keyOf(chunkX, chunkZ));
+            Lease lease = columns.get(key);
+            if (lease == null) {
+                lease = new Lease();
+                columns.put(key, lease);
+            }
+            lease.holders++;
+            if (loadedByThisHolder) {
+                lease.loadedByLease = true;
+            }
+        }
+    }
+
+    @Override
+    public boolean releaseRetained(int chunkX, int chunkZ) {
+        synchronized (LEASES) {
+            Map<Long, Lease> columns = LEASES.get(world);
+            if (columns == null) {
+                return false;
+            }
+            Long key = Long.valueOf(keyOf(chunkX, chunkZ));
+            Lease lease = columns.get(key);
+            if (lease == null) {
+                return false;
+            }
+            if (lease.holders > 0) {
+                lease.holders--;
+            }
+            if (lease.holders > 0) {
+                return false;
+            }
+            // 最后一个持有者走了：条目立刻删除，表只与"当前被多方持有的列数"同阶
+            columns.remove(key);
+            if (columns.isEmpty()) {
+                LEASES.remove(world);
+            }
+            return lease.loadedByLease;
+        }
+    }
+
+    @Override
     public void markUnload(int chunkX, int chunkZ) {
         ChunkProviderServer server = serverProvider();
         if (server == null) {
             // 非 ChunkProviderServer 的世界没有「标记卸载」这个入口；不标记比乱标记安全
+            return;
+        }
+        // F4：历史加载归属 ≠ 现在没人用。玩家在作业运行期间走近这一列时，原版自动存档都会放过它
+        //（WorldServer.saveAllChunks 只在 !func_152621_a 时才排队卸载），作业收尾没有理由更激进。
+        PlayerManager manager = world.getPlayerManager();
+        if (manager != null && manager.func_152621_a(chunkX, chunkZ)) {
+            return;
+        }
+        // 强制加载票据（chunkloader / 传送门 / 锚等）持有这一列时同样不能卸：那不是本作业的列
+        if (world.getPersistentChunks().containsKey(new ChunkCoordIntPair(chunkX, chunkZ))) {
             return;
         }
         // 只是标记；真正卸载在原版每 tick 的 unloadQueuedChunks，且 spawn 128 格内不会被卸
@@ -121,6 +204,11 @@ public final class MinecraftChunkSupplyPlatform implements ChunkSupplyPlatform {
     private ChunkProviderServer serverProvider() {
         IChunkProvider provider = world.getChunkProvider();
         return provider instanceof ChunkProviderServer ? (ChunkProviderServer) provider : null;
+    }
+
+    /** 区块列键：与 {@code ChunkSupply} 的口径一致（X 高 32 位、Z 低 32 位），跨两侧对齐。 */
+    private static long keyOf(int chunkX, int chunkZ) {
+        return ((long) chunkX << 32) ^ (chunkZ & 0xFFFFFFFFL);
     }
 
     private static File regionFile(AnvilChunkLoader loader, int chunkX, int chunkZ) {

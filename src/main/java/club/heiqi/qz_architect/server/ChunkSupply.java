@@ -211,6 +211,8 @@ public final class ChunkSupply {
         private boolean ours;
         /** 本作业此刻还持有着它（释放后置假）。 */
         private boolean held;
+        /** 本作业是否已在平台端口登记共享持有；只有它被登记过，释放时才需要撤销（见 release）。 */
+        private boolean retained;
 
         private Demand(int chunkX, int chunkZ, long requestedAt) {
             this.chunkX = chunkX;
@@ -313,9 +315,11 @@ public final class ChunkSupply {
      * {@link #advance(ChunkSupplyLimits)} 的事。两者分开才能让作业按 cell 顺序按需触碰区块，而不是一次
      * 性把整个选区都要下来（那样驻留会等于选区大小，「有界性」当场失效）。</p>
      *
-     * <p><b>「已知可读」的快路径只在两种情况下走</b>：新登记的列，以及本作业此刻仍持有它的列。
-     * 释放过的列一律回到 PENDING——因为它随时可能已被原版卸掉，而只有真正调一次
-     * {@code platform.load()} 才会把它从待卸载队列里摘掉（第 77 路 F1）。</p>
+     * <p><b>「已知可读」的快路径只登记、不加载</b>：命中「已在内存」时当场给结论并登记共享持有，
+     * 但<b>不调用</b> {@code platform.load()}——发起加载（含撤销待卸载队列）是
+     * {@link #advance(ChunkSupplyLimits)} 的职责，由每 tick 限额兜住。快路径里加载会绕过
+     * {@code chunksPerTick}，把"需求只登记"的契约变成"逐格触碰即加载"。代价：别人刚排下的待卸载标记
+     * 要等下一次 advance 才可能被摘掉（列若真被卸掉，随后退回重新登记并重读，属自愈路径）。</p>
      *
      * <p><b>结算过的失败列是终态：重登记当场返回 FAILED，不再重试</b>（第 79 路处置引入的行为变更，
      * 第 80 路实测确认）。理由是失败结论已经带着原因（{@code TIMEOUT} / {@code READ_FAILED} /
@@ -351,10 +355,15 @@ public final class ChunkSupply {
             created.bucket = Bucket.READY;
             created.conclusion = Conclusion.PENDING;
         } else if (platform.providerAvailable() && platform.loaded(chunkX, chunkZ)) {
-            // 本来就在内存里：当场给结论，而且这份可用性不是本作业挣来的——释放时不得标记卸载
+            // 「已知可读」的快路径：这一列本来就在内存里，当场给结论。它**只登记需求、不发起加载**——
+            // 加载（含从待卸载队列里摘除）归 advance，受每 tick 限额约束。
+            // 这份可用性不是本作业挣来的：retain 以 loadedByThisHolder=false 登记共享持有，
+            // 释放到最后一个持有者时也不会把世界原本加载的列标记卸载。
             created.bucket = Bucket.READY;
             created.conclusion = Conclusion.READY;
             created.held = true;
+            created.retained = true;
+            platform.retain(chunkX, chunkZ, false);
             readyCount++;
         } else {
             loadingCount++;
@@ -370,6 +379,11 @@ public final class ChunkSupply {
      * 所以持有限额按逻辑记账（{@code heldCount}）而不是按内存实测判定，否则被 spawn 保护住的区块会让作业
      * 永远等不到配额。</p>
      *
+     * <p><b>共享持有（F4 修复要点）</b>：同一列可能被多个作业同时使用（一个作业加载、另一个把结论直接
+     * 判成 READY）。释放因此必须经平台的租约记账：最后一个持有者撤销时，只有这一列确实是本层加载的
+     * （{@code ours}）才交给平台决定是否标记卸载，而平台还会再叠加「当前有玩家在看 / 有强制加载票据」
+     * 两条判据（见 {@link ChunkSupplyPlatform#releaseRetained}）。</p>
+     *
      * <p>条目同时从活动表结算出去，并进 {@code settled} 以保住读数的单调性：没读出结论就放弃的列回到
      * 「未轮到」，已读出结论的列<b>不退数</b>。</p>
      */
@@ -383,8 +397,16 @@ public final class ChunkSupply {
         if (demand.references > 0) {
             return;
         }
+        if (demand.retained) {
+            demand.retained = false;
+            // 共享持有：同一列可能同时被多个作业 / 多条采集需求持有。只有最后一个持有者释放、且这一列
+            // 确实是本层加载出来的，才允许交给平台标记卸载（世界原本加载的列一律不碰）。平台那边还会
+            // 再叠加"当前有玩家在看 / 有强制加载票据"两条判据，见 ChunkSupplyPlatform#releaseRetained。
+            if (platform.releaseRetained(chunkX, chunkZ)) {
+                platform.markUnload(chunkX, chunkZ);
+            }
+        }
         if (demand.ours && demand.held) {
-            platform.markUnload(chunkX, chunkZ);
             heldCount--;
         }
         demand.held = false;
@@ -465,6 +487,8 @@ public final class ChunkSupply {
             // 只有真正由本作业加载出来的区块才归我们卸载，也才算进持有限额
             demand.ours = !wasLoaded;
             demand.held = true;
+            demand.retained = true;
+            platform.retain(chunkX, chunkZ, demand.ours);
             if (demand.ours) {
                 heldCount++;
             }

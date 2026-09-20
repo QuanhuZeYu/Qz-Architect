@@ -755,6 +755,14 @@ public final class ServerProjectionRegistry {
                 MinecraftBlockIdentity.INSTANCE,
                 stateAdapter,
                 new PlacementItemCostResolver(),
+                new PersistSink() {
+
+                    @Override
+                    public boolean persist(Projection target) {
+                        // 交付结算（清空容器）必须落盘，删档失败重试才幂等（F3）
+                        return ServerProjectionRegistry.this.persist(target, "settling the materials of a removal");
+                    }
+                },
                 new ProjectionSettled() {
 
                     @Override
@@ -1868,19 +1876,28 @@ public final class ServerProjectionRegistry {
                     return;
                 }
                 // 区块供给每 tick 恰好推进一次（限额按 tick 计）。它放在相位守卫**之前**：四个回滚
-                // 相位同样要读写世界，同样必须让供给层把列备齐。
-                chunks.advance();
-                if (stage != Stage.ROLLBACK
-                    && stage != Stage.ROLLBACK_FINALIZE
-                    && stage != Stage.ROLLBACK_VERIFY
-                    && stage != Stage.ROLLBACK_NOTIFY
-                    && stage != Stage.DONE) {
+                // 相位同样要读写世界，同样必须让供给层把列备齐。推进的是**当前活动的那一侧**：
+                // 还原链走恢复侧，前向走前向侧（两侧各推一次会把这个旋钮变成两倍，见闸门类注释）。
+                chunks.advance(restoring());
+                if (stage == Stage.ROLLBACK
+                    || stage == Stage.ROLLBACK_FINALIZE
+                    || stage == Stage.ROLLBACK_VERIFY) {
+                    // 恢复侧给不出列 = 回滚确实做不下去：如实按不完整回滚收口（而不是无限等待，
+                    // 也不是把这一列跳过去继续——跳过去就留下了未还原的格子）
+                    Status restoreFailure = chunks.failureStatus(true);
+                    if (restoreFailure != null) {
+                        QzArchitect.LOG.error("Blueprint build job " + projection.getId()
+                            + " could not prepare a chunk for its rollback: " + restoreFailure);
+                        complete(Status.ROLLBACK_FAILED);
+                        return;
+                    }
+                } else if (stage != Stage.ROLLBACK_NOTIFY && stage != Stage.DONE) {
                     // 区块给不出来只在**前向相位**里算失败：回滚相位必须能跑完，否则失败本身会让
                     // 作业永远进不了回滚、也永远结算不了（独立实测：把这条判据放在守卫之前时，
                     // 失败一旦成立就每 tick 在这里早退，ROLLBACK 一次都不跑、终态帧永远不发）
-                    Status chunkFailure = chunks.failureStatus();
+                    Status chunkFailure = chunks.failureStatus(false);
                     if (chunkFailure != null) {
-                        failAt(chunkFailure, null, chunks.failureX(), bounds.minY(), chunks.failureZ());
+                        failAt(chunkFailure, null, chunks.failureX(false), bounds.minY(), chunks.failureZ(false));
                         return;
                     }
                     Status scopeFailure = ServerProjectionRegistry.scopeFailure(player, projection.getDimension());
@@ -2031,6 +2048,35 @@ public final class ServerProjectionRegistry {
             return stage == Stage.DONE;
         }
 
+        /** @return 当前相位是否在还原链上（四个 {@code ROLLBACK_*} 相位）。 */
+        private boolean restoring() {
+            return stage == Stage.ROLLBACK
+                || stage == Stage.ROLLBACK_FINALIZE
+                || stage == Stage.ROLLBACK_VERIFY
+                || stage == Stage.ROLLBACK_NOTIFY;
+        }
+
+        /**
+         * 区块可用性判据：还原相位走<b>恢复侧</b>需求，前向相位走前向侧。
+         *
+         * <p>两侧必须分开：供给层对已结算失败的列是终态，复用它会让"一次前向失败"永久堵死回滚
+         *（见 {@link PlacementChunkGate} 类注释「两套需求侧」）。</p>
+         *
+         * <p>前向缺列时顺带做一次<b>有界预取</b>（见 {@link PlacementChunkGate#prefetch}）：按足迹的列序
+         * 登记接下来的 {@code chunksPerTick} 列，只登记需求、不读世界、不推进游标——这正是"调大配置真的
+         * 提高吞吐"的落点。</p>
+         */
+        private boolean chunkReady(int x, int z) {
+            if (restoring()) {
+                return chunks.readyForRestore(x, z);
+            }
+            if (chunks.ready(x, z)) {
+                return true;
+            }
+            chunks.prefetch(bounds, x, z, ServerPlacementConfig.getChunksPerTick());
+            return false;
+        }
+
         private void preflight(int budget) {
             long limit = Math.min(cursor.getVolume(), positionIndex + budget);
             while (positionIndex < limit) {
@@ -2047,7 +2093,7 @@ public final class ServerProjectionRegistry {
                     positionIndex++;
                     continue;
                 }
-                if (!chunks.ready(x, z)) {
+                if (!chunkReady(x, z)) {
                     // 这一列还没轮到（或刚发现已被原版卸掉并退回重新登记）：本 tick 让出，游标不动。
                     // 失败由 failureStatus() 在 step() 顶部收口——让出与失败是两件事
                     stalled = true;
@@ -2108,7 +2154,7 @@ public final class ServerProjectionRegistry {
                 int x = worldX(positionIndex);
                 int y = worldY(positionIndex);
                 int z = worldZ(positionIndex);
-                if (!chunks.ready(x, z)) {
+                if (!chunkReady(x, z)) {
                     // 这一列还没轮到（或刚发现已被原版卸掉并退回重新登记）：本 tick 让出，游标不动。
                     // 失败由 failureStatus() 在 step() 顶部收口——让出与失败是两件事
                     stalled = true;
@@ -2139,7 +2185,7 @@ public final class ServerProjectionRegistry {
                 int x = worldX(positionIndex);
                 int y = worldY(positionIndex);
                 int z = worldZ(positionIndex);
-                if (!chunks.ready(x, z)) {
+                if (!chunkReady(x, z)) {
                     // 这一列还没轮到（或刚发现已被原版卸掉并退回重新登记）：本 tick 让出，游标不动。
                     // 失败由 failureStatus() 在 step() 顶部收口——让出与失败是两件事
                     stalled = true;
@@ -2194,7 +2240,7 @@ public final class ServerProjectionRegistry {
                     positionIndex++;
                     continue;
                 }
-                if (!chunks.ready(x, z)) {
+                if (!chunkReady(x, z)) {
                     // 终局化同样读写世界（getBlock / setBlockMetadataWithNotify / applyTileEntity）：区块
                     // 没轮到就让出本 tick。第 92 路审查实测，这一相位此前是唯一没有闸门的读写相位
                     stalled = true;
@@ -2235,7 +2281,7 @@ public final class ServerProjectionRegistry {
                 int x = worldX(positionIndex);
                 int y = worldY(positionIndex);
                 int z = worldZ(positionIndex);
-                if (!chunks.ready(x, z)) {
+                if (!chunkReady(x, z)) {
                     // 校验同样要读世界：区块没轮到就让出本 tick。原来这里问的是 world.blockExists，
                     // 而它在判据之前就已读过方块（matchesDesired / matchesStable）——服务端读一个已卸载
                     // 的区块会惰性同步加载它，等于绕开 chunksPerTick 节流（机制见 PlacementChunkGate）
@@ -2294,13 +2340,32 @@ public final class ServerProjectionRegistry {
                 // 一个 tick（实测 8 条记录：32 条异常栈严格 4N，处理 tick 32 个 + 相位切换 4 个 = 36 tick；
                 // 第 47 路审查独立复现 64 格为 256 条栈 / 260 tick。巨构下与永不终结等价）。
                 // 移进 try 后，读失败与还原失败同等对待：如实记 rollbackFailed 并在批内走完。
-                long readIndex = originalIndex--;
+                long readIndex = originalIndex;
+                RollbackLedger.Record original;
                 try {
-                    RollbackLedger.Record original = originals.get(readIndex);
+                    original = originals.get(readIndex);
+                } catch (IOException | RuntimeException | LinkageError failure) {
+                    rollbackFailed = true;
+                    if (unreadable++ == 0) {
+                        logLedgerFailure("rollback", readIndex, failure);
+                    }
+                    // 读不回来的记录没法还原，游标只能前进——否则会永远卡在同一条上
+                    originalIndex--;
+                    processed++;
+                    continue;
+                }
+                if (!chunks.readyForRestore(original.getX(), original.getZ())) {
+                    // F1：这一列现在读不到（作业期间被原版卸掉 / 前向从未备齐）。还原绝不能跳过它——
+                    // 跳过就等于把这一格留在被改过的状态。让出本 tick，**游标不动**，下一 tick 重试同一条。
+                    stalled = true;
+                    return;
+                }
+                originalIndex--;
+                try {
                     if (!original.restoreBlock(world)) {
                         rollbackFailed = true;
                     }
-                } catch (IOException | RuntimeException | LinkageError failure) {
+                } catch (RuntimeException | LinkageError failure) {
                     rollbackFailed = true;
                     if (unreadable++ == 0) {
                         logLedgerFailure("rollback", readIndex, failure);
@@ -2319,13 +2384,30 @@ public final class ServerProjectionRegistry {
             int processed = 0;
             int unreadable = 0;
             while (originalIndex >= 0L && processed < budget) {
-                long readIndex = originalIndex--;   // 同上（P9）：读失败必须在批内处理，别让预算被绕过
+                long readIndex = originalIndex;   // 同上（P9）：读失败必须在批内处理，别让预算被绕过
+                RollbackLedger.Record original;
                 try {
-                    RollbackLedger.Record original = originals.get(readIndex);
+                    original = originals.get(readIndex);
+                } catch (IOException | RuntimeException | LinkageError failure) {
+                    rollbackFailed = true;
+                    if (unreadable++ == 0) {
+                        logLedgerFailure("rollback finalization", readIndex, failure);
+                    }
+                    originalIndex--;
+                    processed++;
+                    continue;
+                }
+                if (!chunks.readyForRestore(original.getX(), original.getZ())) {
+                    // 同 rollback：metadata 与 TE 的还原同样要在列可读时做，且游标不动
+                    stalled = true;
+                    return;
+                }
+                originalIndex--;
+                try {
                     if (!original.restoreData(world)) {
                         rollbackFailed = true;
                     }
-                } catch (IOException | RuntimeException | LinkageError failure) {
+                } catch (RuntimeException | LinkageError failure) {
                     rollbackFailed = true;
                     if (unreadable++ == 0) {
                         logLedgerFailure("rollback finalization", readIndex, failure);
@@ -2344,14 +2426,30 @@ public final class ServerProjectionRegistry {
             int unreadable = 0;
             long limit = Math.min(originals.size(), originalIndex + budget);
             while (originalIndex < limit) {
-                long readIndex = originalIndex++;
+                long readIndex = originalIndex;
+                RollbackLedger.Record original;
                 try {
-                    RollbackLedger.Record original = originals.get(readIndex);
+                    original = originals.get(readIndex);
+                } catch (IOException | RuntimeException | LinkageError failure) {
+                    rollbackFailed = true;
+                    if (unreadable++ == 0) {
+                        logLedgerFailure("rollback verification", readIndex, failure);
+                    }
+                    originalIndex++;
+                    continue;
+                }
+                if (!chunks.readyForRestore(original.getX(), original.getZ())) {
+                    // 校验要读世界，列不可读时不能把它判成"还原失败"——让出本 tick，游标不动
+                    stalled = true;
+                    return;
+                }
+                originalIndex++;
+                try {
                     if (!original.matchesStable(world)) {
                         rollbackFailed = true;
                         QzArchitect.LOG.error("Blueprint rollback verification failed at " + original.coordinates());
                     }
-                } catch (IOException | RuntimeException | LinkageError failure) {
+                } catch (RuntimeException | LinkageError failure) {
                     rollbackFailed = true;
                     if (unreadable++ == 0) {
                         logLedgerFailure("rollback verification", readIndex, failure);
@@ -2377,10 +2475,13 @@ public final class ServerProjectionRegistry {
                 long readIndex = originalIndex++;
                 try {
                     RollbackLedger.Record original = originals.get(readIndex);
-                    if (world.getChunkProvider().chunkExists(original.getX() >> 4, original.getZ() >> 4)) {
+                    if (chunks.loaded(original.getX(), original.getZ())) {
                         world.markBlockForUpdate(original.getX(), original.getY(), original.getZ());
-                    } else if (!committed) {
-                        rollbackFailed = true;
+                    } else {
+                        // 通知是**尽力而为**：列不在内存就投递不出去。它不改变"世界已还原 / 已提交"的
+                        // 结论——还原链的完整性由 ROLLBACK / ROLLBACK_FINALIZE / ROLLBACK_VERIFY 三个
+                        // 相位各自等待列可用来保证（F1），通知相位不该把一次投递不到报成回滚失败。
+                        unnotified++;
                     }
                 } catch (IOException | RuntimeException | LinkageError failure) {
                     if (!committed) {
@@ -2636,7 +2737,10 @@ public final class ServerProjectionRegistry {
                 // 「回滚不完整 + 如实留痕」，而不是让异常穿出停服流程
                 try {
                     RollbackLedger.Record original = originals.get(index);
-                    if (!original.restoreBlock(world)) {
+                    // 停机不能跨 tick：还原前同步把列备到现在（F1）。备不出来就如实记不完整，
+                    // 绝不"因为列不在内存就把这一格跳过"——跳过等于永久留在被改过的状态。
+                    if (!chunks.restoreReadyNow(original.getX(), original.getZ())
+                        || !original.restoreBlock(world)) {
                         failed = true;
                     }
                 } catch (IOException | RuntimeException | LinkageError failure) {
@@ -2648,7 +2752,8 @@ public final class ServerProjectionRegistry {
             for (int index = (int) originals.size() - 1; index >= 0; index--) {
                 try {
                     RollbackLedger.Record original = originals.get(index);
-                    if (!original.restoreData(world)) {
+                    if (!chunks.restoreReadyNow(original.getX(), original.getZ())
+                        || !original.restoreData(world)) {
                         failed = true;
                     }
                 } catch (IOException | RuntimeException | LinkageError failure) {

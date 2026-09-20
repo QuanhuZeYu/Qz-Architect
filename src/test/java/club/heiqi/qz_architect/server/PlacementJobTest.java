@@ -14,8 +14,10 @@ import java.lang.reflect.Proxy;
 import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 
 import org.junit.Test;
@@ -37,6 +39,7 @@ import club.heiqi.qz_architect.blueprint.placement.ScopedPlacementCursor;
 import club.heiqi.qz_architect.blueprint.transform.OrthogonalTransform;
 import club.heiqi.qz_architect.blueprint.transform.TransformedDimensions;
 import club.heiqi.qz_architect.blueprint.model.TileEntityData;
+import club.heiqi.qz_architect.integration.ServerPlacementConfig;
 import club.heiqi.qz_architect.integration.minecraft.BlockIdentityResolver;
 import club.heiqi.qz_architect.integration.minecraft.CostSeamTestBridge;
 import club.heiqi.qz_architect.integration.minecraft.LegacyBlockStateAdapter;
@@ -73,13 +76,19 @@ import net.minecraft.item.Item;
 import net.minecraft.item.ItemStack;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.management.ItemInWorldManager;
+import net.minecraft.server.management.PlayerManager;
 import net.minecraft.server.management.ServerConfigurationManager;
 import net.minecraft.tileentity.TileEntity;
+import net.minecraft.util.LongHashMap;
+import net.minecraft.world.ChunkCoordIntPair;
 import net.minecraft.world.World;
 import net.minecraft.world.WorldProvider;
 import net.minecraft.world.WorldServer;
 import net.minecraft.world.WorldSettings;
+import net.minecraft.world.chunk.Chunk;
+import net.minecraft.world.chunk.EmptyChunk;
 import net.minecraft.world.chunk.IChunkProvider;
+import net.minecraft.world.gen.ChunkProviderServer;
 import net.minecraft.world.storage.ISaveHandler;
 import sun.misc.Unsafe;
 
@@ -854,6 +863,197 @@ public class PlacementJobTest {
         assertEquals("账本读不回来时必须如实标记回滚不完整", true, notice.isIncomplete());
         assertEquals("不完整回滚按失败收口", BlueprintJobStage.FAILED, lifecycleStage(job));
         assertEquals("相位必须已落定", true, isDone(job));
+    }
+
+    /**
+     * F1：还原链必须先等列可用——原版把已写过的列卸掉后，回滚不得跳过、不得推进游标。
+     *
+     * <p>修复前的实测（审查探针）：回滚直接对 {@code chunkExists} 为假的列调 {@code restoreBlock}
+     * ⇒ 返回 false，游标照样前进，最后报 {@code ROLLBACK_FAILED}、世界留下 2 格改动、{@code loadChunk}
+     * 调用 0 次。修复后：回滚在缺列处让出，供给层的<b>恢复侧</b>把列读回来，世界整份还原。</p>
+     */
+    @Test
+    public void rollbackWaitsForUnloadedChunksInsteadOfSkippingThem() throws Exception {
+        File dir = Files.createTempDirectory("placement-rollback-wait-").toFile();
+        ShellWorld world = world(0, dir);
+        UnloadingProvider provider = new UnloadingProvider();
+        setField(world, ShellWorld.class, "provider", provider.provider());
+        ShellPlayer player = player(server("tester"), world, "tester", 0);
+        ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
+        BuildJob job = job(player, world, forcedProjection(), new FakeCursor(2, 1, 1),
+            state -> new ResolvedState(SHELL_BLOCK, 0));
+        for (int tick = 0; tick < 64 && !"FINALIZE".equals(String.valueOf(readField(job, "stage"))); tick++) {
+            job.step();
+        }
+        assertEquals("两格必须已经写下去", 2, world.blocks.size());
+
+        // 用真实失败入口模拟写入后的业务失败，再把列设为「已被原版卸掉」
+        invoke(job, "fail", new Class<?>[] { Status.class, Throwable.class },
+            new Object[] { Status.PLACEMENT_FAILED, null });
+        provider.missing = true;
+
+        drive(job, 32);
+
+        assertEquals("回滚必须在有限 tick 内收口", true, isDone(job));
+        assertEquals("列被卸掉不是回滚失败：世界必须整份还原", 0, world.blocks.size());
+        assertEquals("恢复侧必须真的重新加载了这一列", true, provider.loadCalls > 0);
+        assertEquals("终态应如实回报原始失败码，而不是回滚失败", Status.PLACEMENT_FAILED, recorder.status);
+        job.closeLedger();
+    }
+
+    /**
+     * F5：{@code chunksPerTick} 调大必须真的提高吞吐——缺列时按列预取，而不是每 tick 只提交一条需求。
+     *
+     * <p>修复前的实测：预算 1 与 8 的每 tick loadChunk 次数都是 {@code [0,1,1,1,1,1,1,1,1]}（共 8 次），
+     * 配置旋钮在放置路径上无效。修复后：预算 8 时两 tick 内完成（每 tick 至多 8 次），预算 1 时仍是每 tick
+     * 1 次；两者总调用都等于缺失列数，说明"提高吞吐"没有放大总调用上限。</p>
+     */
+    @Test
+    public void chunkBudgetAboveOneActuallyRaisesPrefetchThroughput() throws Exception {
+        java.lang.reflect.Field budgetField = ServerPlacementConfig.class.getDeclaredField("chunksPerTick");
+        budgetField.setAccessible(true);
+        Object previous = budgetField.get(null);
+        try {
+            for (int budget : new int[] { 1, 8 }) {
+                budgetField.set(null, Integer.valueOf(budget));
+                File dir = Files.createTempDirectory("placement-prefetch-").toFile();
+                ShellWorld world = world(0, dir);
+                UnloadingProvider provider = new UnloadingProvider();
+                provider.missing = true;
+                setField(world, ShellWorld.class, "provider", provider.provider());
+                ShellPlayer player = player(server("tester"), world, "tester", 0);
+                ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
+                BuildJob job = job(player, world, forcedProjection(), new FakeCursor(16 * 8, 1, 1),
+                    state -> new ResolvedState(SHELL_BLOCK, 0));
+
+                int maxPerTick = 0;
+                for (int tick = 0; tick < 64
+                    && "PREFLIGHT".equals(String.valueOf(readField(job, "stage"))); tick++) {
+                    int before = provider.loadCalls;
+                    job.step();
+                    maxPerTick = Math.max(maxPerTick, provider.loadCalls - before);
+                }
+
+                assertEquals("八列都要被真正加载（预算 1 与 8 的总量相同）", 8, provider.loadCalls);
+                assertEquals("每 tick 发起的加载数不得超过配置值", true, maxPerTick <= budget);
+                assertEquals("调大预算必须真的提高吞吐（每 tick 用满预算）", budget, maxPerTick);
+                job.closeLedger();
+            }
+        } finally {
+            budgetField.set(null, previous);
+        }
+    }
+
+    /**
+     * F4：收尾释放必须尊重「当前有玩家在看这一列」。
+     *
+     * <p>修复前的实测（审查探针）：作业加载一列后玩家走近，收尾仍按历史 {@code ours} 请求卸载 ——
+     * {@code watched=true, markedForUnload=true}，于是玩家脚下的列被排队卸载、随后又重载。修复后平台在
+     * 标记前复查观察者与强制加载票据，同一路径必须不再请求卸载。</p>
+     */
+    @Test
+    public void releaseDoesNotQueueUnloadForAChunkAPlayerIsWatching() throws Exception {
+        File dir = Files.createTempDirectory("placement-release-watch-").toFile();
+        ShellWorld world = world(0, dir);
+        ReleaseRecordingProvider provider = new ReleaseRecordingProvider(world);
+        setField(world, ShellWorld.class, "provider", provider);
+        installChunkWatcher(world, 10, 10);
+
+        PlacementChunkGate gate = PlacementChunkGate.open(world,
+            PlacementBounds.at(160, 64, 160, 1, 1, 1));
+        assertFalse("缺列时不得直接放行", gate.ready(160, 160));
+        gate.advance(false);
+        assertTrue("供给层加载后必须放行", gate.ready(160, 160));
+
+        gate.releaseAll();
+
+        assertFalse("玩家正在看的列不得被排队卸载", provider.unloadRequested);
+    }
+
+    /** 只观察"有没有请求原版排队卸载"，不做 spawn 距离判定（判据本身由原版负责）。 */
+    private static final class ReleaseRecordingProvider extends ChunkProviderServer {
+
+        private boolean unloadRequested;
+
+        private ReleaseRecordingProvider(WorldServer world) {
+            super(world, null, null);
+        }
+
+        @Override
+        public Chunk loadChunk(int chunkX, int chunkZ) {
+            Chunk chunk = new EmptyChunk(worldObj, chunkX, chunkZ);
+            loadedChunkHashMap.add(ChunkCoordIntPair.chunkXZ2Int(chunkX, chunkZ), chunk);
+            loadedChunks.add(chunk);
+            return chunk;
+        }
+
+        @Override
+        public void unloadChunksIfNotNearSpawn(int chunkX, int chunkZ) {
+            unloadRequested = true;
+        }
+    }
+
+    /** 在原版存档卸载使用的观察者表里登记一条存在记录（{@code func_152621_a} 据此返回 true）。 */
+    private static void installChunkWatcher(ShellWorld world, int chunkX, int chunkZ) throws Exception {
+        PlayerManager manager = shell(PlayerManager.class);
+        LongHashMap watchers = new LongHashMap();
+        long key = (long) chunkX + 2147483647L | ((long) chunkZ + 2147483647L) << 32;
+        watchers.add(key, shell(Class.forName("net.minecraft.server.management.PlayerManager$PlayerInstance")));
+        setField(manager, PlayerManager.class, "playerInstances", watchers);
+        setField(world, WorldServer.class, "thePlayerManager", manager);
+    }
+
+    /**
+     * 可用性可切换的区块提供者替身：{@code missing} 为真时只有「本次加载过」的列才算存在。
+     *
+     * <p>它复现的是原版行为：{@code ChunkProviderServer.chunkExists} 只查内存哈希表，而
+     * {@code loadChunk} 会读盘 / 生成并把列放回内存。</p>
+     */
+    private static final class UnloadingProvider {
+
+        private boolean missing;
+        private int loadCalls;
+        private final Set<Long> loaded = new HashSet<Long>();
+
+        private static long keyOf(int chunkX, int chunkZ) {
+            return ((long) chunkX << 32) ^ (chunkZ & 0xFFFFFFFFL);
+        }
+
+        private IChunkProvider provider() {
+            return (IChunkProvider) Proxy.newProxyInstance(
+                IChunkProvider.class.getClassLoader(),
+                new Class<?>[] { IChunkProvider.class },
+                (proxy, method, args) -> {
+                    if ("chunkExists".equals(method.getName())) {
+                        long key = keyOf(((Integer) args[0]).intValue(), ((Integer) args[1]).intValue());
+                        return !missing || loaded.contains(Long.valueOf(key));
+                    }
+                    if ("loadChunk".equals(method.getName())) {
+                        long key = keyOf(((Integer) args[0]).intValue(), ((Integer) args[1]).intValue());
+                        loadCalls++;
+                        loaded.add(Long.valueOf(key));
+                        return null;
+                    }
+                    Class<?> type = method.getReturnType();
+                    if (type == boolean.class) {
+                        return Boolean.FALSE;
+                    }
+                    if (type == int.class) {
+                        return Integer.valueOf(0);
+                    }
+                    if (type == List.class) {
+                        return Collections.emptyList();
+                    }
+                    return null;
+                });
+        }
+    }
+
+    /** 反射调用作业的私有方法（只在用例里用，生产代码不为测试开任何接缝）。 */
+    private static Object invoke(Object target, String name, Class<?>[] types, Object[] args) throws Exception {
+        java.lang.reflect.Method method = target.getClass().getDeclaredMethod(name, types);
+        method.setAccessible(true);
+        return method.invoke(target, args);
     }
 
     /** 推着作业跑到终态（上限只用于防止活锁把测试挂死）。 */

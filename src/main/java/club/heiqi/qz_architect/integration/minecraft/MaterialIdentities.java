@@ -6,6 +6,7 @@ import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
 import java.util.Base64;
+import java.util.Objects;
 
 import club.heiqi.qz_architect.QzArchitect;
 import club.heiqi.qz_architect.blueprint.projection.MaterialKey;
@@ -23,18 +24,29 @@ import net.minecraft.nbt.NBTTagCompound;
  * <p><b>为什么口径必须唯一</b>：容器是"玩家材料的托管账"。同一件东西在登记（填充）与查询（建造扣减）
  * 时必须落到同一个身份上，否则会出现"填进去了却扣不动"。取名、指纹、损害值三个口径都只在本类定义一次。</p>
  *
- * <p><b>指纹是 TE NBT 的二进制 Base64</b>：与"相同内容 ⇒ 相同身份"等价且可无损反解。早先用过
+ * <p><b>指纹是 NBT 的二进制 Base64</b>（需求侧存 TE NBT；精确堆身份另加 {@code stack:} 前缀，见下）：
+ * 与"相同内容 ⇒ 相同身份"等价且可无损反解。早先用过
  * {@code NBTTagCompound.toString()}，独立审查实测它<b>既非无损也非单射</b>——字节数组被写成
  * {@code [3 bytes]} 导致两份不同内容指纹相同、含引号的字符串反解抛异常、{@code [3 bytes]} 还能被反解成
  * 错误 NBT 而不报错。历史值一律视为"无法还原"（降级为无 NBT 物品并记 WARN），不做兼容。</p>
  *
- * <p><b>身份取需求侧</b>：不带 NBT 的需求匹配任何同物品同损害值的堆（见 {@link RequiredItemStack#matches}），
- * 因此容器条目按<b>该条需求</b>的身份记账，而不是按堆的自然身份。<b>代价</b>：堆上多余的 NBT
- *（例如玩家给箱子物品起的自定义名）不随容器保留——托管即视为交出该堆。取消投影按蓝图 §1.2
- * 不返还材料，因此当前没有"按身份还原成物品"的路径；批 B 的「移除投影」要做掉落返还时，
- * 必须一并决定是接受这个降级、还是把容器记账改成记堆侧身份。</p>
+ * <p><b>身份有两种语义，靠指纹前缀区分</b>：<b>需求侧身份</b>（{@link #keyOf(RequiredItemStack)}）用
+ * TE NBT 指纹表示"我要一个装着这种内容的方块"，还原时写进 {@link RequiredItemStack#BLOCK_ENTITY_TAG}；
+ * <b>精确堆身份</b>（{@link #keyOf(ItemStack)}）用 {@code stack:} 前缀 + 物品自身 NBT 的 Base64 表示
+ * "就是这一件带 NBT 的物品"，还原时原样写回物品根标签。移除投影清扫容器时，玩家自己放进去的东西
+ *（附魔 / 自定义名）是后者——托管语义之外，必须原样还回去，不能降级成无 NBT 的物品。</p>
  */
 public final class MaterialIdentities {
+
+    /**
+     * 精确堆身份指纹的前缀：{@code stack:} + 物品自身 NBT 的二进制 Base64。
+     *
+     * <p><b>为什么要前缀</b>：容器条目的指纹有两种语义——需求侧身份（TE NBT，还原时写进
+     * {@code BlockEntityTag}）与精确堆身份（物品自身 NBT，还原时原样写回物品根标签）。两者都是
+     * "NBT 的二进制 Base64"，只看内容分不出来。Base64 字母表不含 {@code :}，因此 TE 指纹永远不会
+     * 以本前缀开头，判据是单射的。</p>
+     */
+    static final String STACK_FINGERPRINT_PREFIX = "stack:";
 
     /** 指纹编解码：Base64 让 NBT 二进制能以文本形态进存档与协议。 */
     private static final Base64.Encoder FINGERPRINT_ENCODER = Base64.getEncoder();
@@ -59,6 +71,27 @@ public final class MaterialIdentities {
     }
 
     /**
+     * 物品堆 → 容器身份（<b>精确堆身份</b>：完整编码物品自身 NBT，而不是当作 TE NBT）。
+     *
+     * <p><b>用途</b>：清扫容器时把玩家自己放进箱子的东西并进容器责任。它们带的是物品自身 NBT
+     *（附魔 / 自定义名 / 任意标签），交付时要原样还原，因此不能塞进 {@code BlockEntityTag}。</p>
+     *
+     * <p><b>无 NBT 时指纹为 null</b>：此时"物品 + 损害值"已完整表达身份，与需求侧的无 NBT 条目同键
+     * 也是正确的（两者还原出的堆完全相同）。</p>
+     *
+     * @param stack 物品堆（非 null；数量由调用方另行计入容器）
+     * @return 容器身份
+     */
+    public static MaterialKey keyOf(ItemStack stack) {
+        Objects.requireNonNull(stack, "stack");
+        NBTTagCompound tag = stack.getTagCompound();
+        return new MaterialKey(
+            registryName(stack.getItem()),
+            stack.getItemDamage(),
+            tag == null ? null : STACK_FINGERPRINT_PREFIX + fingerprintOf(tag));
+    }
+
+    /**
      * 把一份需求清单记入投影的材料清单。
      *
      * @param manifest 材料清单
@@ -73,9 +106,9 @@ public final class MaterialIdentities {
     /**
      * 物品注册名（不是本地化名）：只用于容器记账与展示，客户端不据此判定。
      *
-     * <p><b>为什么要兜底</b>：注册表在早期启动阶段或纯 JVM 用例里取不到（{@code Item.itemRegistry}
-     * 的静态初始化依赖 FML 的 GameData）。这时回落到未本地化名——它同样是稳定标识；直接抛出会让
-     * "算一下需要什么材料"这种纯数据动作在极端环境下失败。</p>
+     * <p><b>为什么要兜底</b>：注册表在早期启动阶段或纯 JVM 用例里可能是<b>空表</b>（{@code Item.itemRegistry}
+     * 指向 FML 的空注册表，物品尚未登记），或注册表对象本身不可用。这时回落到未本地化名——它同样是稳定
+     * 标识；直接抛出会让"算一下需要什么材料"这种纯数据动作在极端环境下失败。</p>
      *
      * @param item 物品
      * @return 注册名；取不到时回落未本地化名
@@ -96,16 +129,20 @@ public final class MaterialIdentities {
     /**
      * 容器身份 → 物品堆（移除投影时把剩余材料掉落返还用）。
      *
-     * <p><b>NBT 反解失败时降级为不带 NBT 的堆并如实记 WARN</b>：把带内容的容器退成空容器是信息损失，
-     * 但整条材料丢掉更糟。两种结果都要能从日志里看到发生过什么——静默降级比丢失更难排查。</p>
+     * <p><b>两种指纹的还原位置不同</b>：<b>精确堆身份</b>（{@code stack:} 前缀，见 {@link #keyOf(ItemStack)}）
+     * 的 NBT 属于物品自己，原样写回物品根标签（{@code setTagCompound}）；<b>需求侧身份</b>的 NBT 是
+     * 方块实体数据，按既有约定写进 {@link RequiredItemStack#BLOCK_ENTITY_TAG}。</p>
      *
-     * <p><b>已知降级</b>：容器按<b>需求侧</b>身份记账（见 {@link #keyOf}），因此"无 NBT 需求 + 玩家交了
-     * 带 NBT 的堆"这条路会退成无 NBT 的物品。它是托管语义的直接后果，不是本方法能补救的——
-     * 要精确到堆，得让容器记堆侧身份。</p>
+     * <p><b>精确堆指纹反解失败必须返回 null，不得降级</b>：它的整份意义就是"把这件带 NBT 的物品原样
+     * 还回去"。降级成无 NBT 的堆等于丢掉附魔 / 自定义名，而调用方会把这当成"已交付"并把责任从容器
+     * 里扣掉——那是真实丢物。返回 null 让调用方不扣账、责任留在容器里。</p>
+     *
+     * <p><b>需求侧指纹反解失败仍降级为无 NBT 的堆并记 WARN</b>：把带内容的容器退成空容器是信息损失，
+     * 但整条材料丢掉更糟；两种结果都要能从日志里看到发生过什么。</p>
      *
      * @param key   容器身份
      * @param count 数量（&gt; 0）
-     * @return 物品堆；身份无法还原成物品时返回 null（本方法已记 ERROR）
+     * @return 物品堆；身份无法还原成物品、或精确堆指纹损坏时返回 null（本方法已记 ERROR）
      */
     public static ItemStack toStack(MaterialKey key, long count) {
         Object resolved;
@@ -124,14 +161,28 @@ public final class MaterialIdentities {
         ItemStack stack = new ItemStack(
             (Item) resolved, (int) Math.min(count, (long) Integer.MAX_VALUE), key.getDamage());
         String fingerprint = key.getNbtFingerprint();
-        if (fingerprint != null) {
-            NBTTagCompound tag = parseFingerprint(fingerprint);
-            if (tag == null) {
-                QzArchitect.LOG.warn("Blueprint material " + key.getName()
-                    + " carried NBT that could not be parsed back; returning the plain item");
-            } else {
-                stack.setTagInfo(RequiredItemStack.BLOCK_ENTITY_TAG, tag);
+        if (fingerprint == null) {
+            return stack;
+        }
+        if (fingerprint.startsWith(STACK_FINGERPRINT_PREFIX)) {
+            NBTTagCompound own = parseFingerprint(
+                fingerprint.substring(STACK_FINGERPRINT_PREFIX.length()));
+            if (own == null) {
+                QzArchitect.LOG.error("Blueprint material " + key.getName() + "@" + key.getDamage()
+                    + " carried an exact stack fingerprint that could not be parsed back; " + count
+                    + "x cannot be returned without losing its own NBT and stays in the container");
+                return null;
             }
+            // 精确堆身份：整份 NBT 就是物品根标签，不包 BlockEntityTag
+            stack.setTagCompound(own);
+            return stack;
+        }
+        NBTTagCompound tag = parseFingerprint(fingerprint);
+        if (tag == null) {
+            QzArchitect.LOG.warn("Blueprint material " + key.getName()
+                + " carried NBT that could not be parsed back; returning the plain item");
+        } else {
+            stack.setTagInfo(RequiredItemStack.BLOCK_ENTITY_TAG, tag);
         }
         return stack;
     }

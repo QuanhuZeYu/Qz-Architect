@@ -2,8 +2,10 @@ package club.heiqi.qz_architect.server;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.function.LongSupplier;
 
@@ -15,7 +17,8 @@ import org.junit.Test;
  *
  * <p><b>为什么这层必须有用例</b>：这些语义在真实服务端上要跑几分钟才看得出后果，而后果都是「服务器卡住」
  * 或「世界原本加载的区块被作业顺手卸掉」这类不可逆的事。用假平台把 {@link ChunkSupplyPlatform} 换掉之后，
- * 「每 tick 到底发起了几次加载」「释放时到底卸了谁」「再次需求有没有真的撤销待卸载标记」都能逐条断言。</p>
+ * 「每 tick 到底发起了几次加载」「释放时到底卸了谁」「需求有没有绕过限额自己去加载」「advance 加载有没有
+ * 撤销待卸载标记」都能逐条断言。</p>
  *
  * <p><b>覆盖的回归面</b>（括号内为第 77 路审查实测的防线缺口）：限额被绕过、释放时不分「谁加载的」、
  * 超时缺席、重试缺席、失败丢归因、<b>重复 demand/release 让读数漂移</b>（F1）、
@@ -57,6 +60,9 @@ public class ChunkSupplyTest {
         private final List<Long> unloadCalls = new ArrayList<Long>();
         /** 因为再次加载而撤销掉的待卸载标记（第 77 路 F1 的核心观测点）。 */
         private final List<Long> unloadCancellations = new ArrayList<Long>();
+        /** 共享持有计数与"这一列是否由租约加载"（F4 的平台记账，与生产实现同语义）。 */
+        private final Map<Long, Integer> holders = new HashMap<Long, Integer>();
+        private final Set<Long> loadedByLease = new HashSet<Long>();
         private boolean providerAvailable = true;
         private int failNextLoads;
         private int resident = 7;
@@ -94,6 +100,31 @@ public class ChunkSupplyTest {
             // 原版语义：已生成则读盘、未生成则当场生成——两条路都以「进了内存」收尾
             generated.add(Long.valueOf(key));
             loaded.add(Long.valueOf(key));
+        }
+
+        @Override
+        public void retain(int chunkX, int chunkZ, boolean loadedByThisHolder) {
+            Long key = Long.valueOf(key(chunkX, chunkZ));
+            Integer current = holders.get(key);
+            holders.put(key, Integer.valueOf((current == null ? 0 : current.intValue()) + 1));
+            if (loadedByThisHolder) {
+                loadedByLease.add(key);
+            }
+        }
+
+        @Override
+        public boolean releaseRetained(int chunkX, int chunkZ) {
+            Long key = Long.valueOf(key(chunkX, chunkZ));
+            Integer current = holders.get(key);
+            if (current == null) {
+                return false;
+            }
+            if (current.intValue() > 1) {
+                holders.put(key, Integer.valueOf(current.intValue() - 1));
+                return false;
+            }
+            holders.remove(key);
+            return loadedByLease.remove(key);
         }
 
         @Override
@@ -146,7 +177,7 @@ public class ChunkSupplyTest {
 
     // ---------- 三类结论 ----------
 
-    /** 本来就在内存里的区块当场给结论，而且这份可用性不是作业挣来的：释放时不得标记卸载。 */
+    /** 本来就在内存里的区块当场给结论、**不发起加载**，而且这份可用性不是作业挣来的：释放时不得标记卸载。 */
     @Test
     public void alreadyLoadedChunkIsReadyImmediatelyAndNeverMarkedForUnload() {
         FakePlatform platform = new FakePlatform();
@@ -157,9 +188,43 @@ public class ChunkSupplyTest {
 
         Assert.assertEquals(ChunkSupply.Conclusion.READY, demand.conclusion());
         Assert.assertEquals(1L, supply.snapshot().ready());
+        Assert.assertEquals("需求只登记，不得绕过 chunksPerTick 发起加载", 0, platform.loadCount());
+        supply.advance(defaults());
+        Assert.assertEquals("已经是 READY 的列在 advance 里也不重载", 0, platform.loadCount());
         supply.release(3, 4);
         Assert.assertTrue("世界本来加载的区块绝不能被作业标记卸载", platform.unloadCalls.isEmpty());
         Assert.assertEquals(0, supply.heldChunks());
+    }
+
+    /**
+     * <b>需求不加载、加载归 advance 且受每 tick 预算约束</b>：已在内存的列 demand 当场 READY 且零加载；
+     * 缺列的 demand 仍是 PENDING，由 advance 按 {@code chunksPerTick} 逐个补上。
+     *
+     * <p>这条钉住"快路径不得自己发起加载"：若把 {@code platform.load()} 塞回 demand，第一条断言与
+     * 本次推进的加载计数都会变红；若 advance 不再加载，缺列永远备不齐。</p>
+     */
+    @Test
+    public void demandOnlyRegistersWhileAdvancePaysTheLoadBudget() {
+        FakePlatform platform = new FakePlatform();
+        platform.loaded.add(Long.valueOf(key(3, 4)));
+        platform.generated.add(Long.valueOf(key(1, 1)));
+        platform.generated.add(Long.valueOf(key(2, 1)));
+        ChunkSupply supply = supply(platform, new FakeClock());
+
+        ChunkSupply.Demand loaded = supply.demand(3, 4);
+        ChunkSupply.Demand missing = supply.demand(1, 1);
+        supply.demand(2, 1);
+
+        Assert.assertEquals(ChunkSupply.Conclusion.READY, loaded.conclusion());
+        Assert.assertEquals(ChunkSupply.Conclusion.PENDING, missing.conclusion());
+        Assert.assertEquals("需求阶段一次加载都不许发起", 0, platform.loadCount());
+
+        supply.advance(limits(1, 256, TIMEOUT, 3, Long.MAX_VALUE));
+
+        Assert.assertEquals("每 tick 预算只允许一次加载", 1, platform.loadCount());
+        Assert.assertEquals("这一格加载的必须是缺列的 PENDING 需求",
+            Long.valueOf(key(1, 1)), platform.loadCalls.get(0));
+        Assert.assertEquals(ChunkSupply.Conclusion.READY, missing.conclusion());
     }
 
     /** 缺区块不再是失败：一次推进把它准备好，结论从 PENDING 变 READY。 */

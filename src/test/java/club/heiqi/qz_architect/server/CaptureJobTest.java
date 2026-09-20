@@ -94,6 +94,10 @@ public class CaptureJobTest {
          */
         private final ChunkSupplyPlatform platform = new ChunkSupplyPlatform() {
 
+            /** 共享持有记账（与生产平台同语义，F4）：只有租约加载的列、最后一个持有者释放才可标记卸载。 */
+            private final java.util.Map<Long, Integer> holders = new java.util.HashMap<Long, Integer>();
+            private final java.util.Set<Long> loadedByLease = new java.util.HashSet<Long>();
+
             @Override
             public boolean providerAvailable() {
                 return providerAvailable;
@@ -120,6 +124,31 @@ public class CaptureJobTest {
             public void load(int chunkX, int chunkZ) {
                 loadCalls.add(Long.valueOf(key(chunkX, chunkZ)));
                 loadedByJob.add(Long.valueOf(key(chunkX, chunkZ)));
+            }
+
+            @Override
+            public void retain(int chunkX, int chunkZ, boolean loadedByThisHolder) {
+                Long key = Long.valueOf(key(chunkX, chunkZ));
+                Integer current = holders.get(key);
+                holders.put(key, Integer.valueOf((current == null ? 0 : current.intValue()) + 1));
+                if (loadedByThisHolder) {
+                    loadedByLease.add(key);
+                }
+            }
+
+            @Override
+            public boolean releaseRetained(int chunkX, int chunkZ) {
+                Long key = Long.valueOf(key(chunkX, chunkZ));
+                Integer current = holders.get(key);
+                if (current == null) {
+                    return false;
+                }
+                if (current.intValue() > 1) {
+                    holders.put(key, Integer.valueOf(current.intValue() - 1));
+                    return false;
+                }
+                holders.remove(key);
+                return loadedByLease.remove(key);
             }
 
             @Override

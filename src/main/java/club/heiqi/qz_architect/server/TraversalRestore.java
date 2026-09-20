@@ -24,16 +24,23 @@ final class TraversalRestore {
     /**
      * 逆序整份还原，并逐格补客户端通知。
      *
+     * <p><b>还原前必须先把列备到现在</b>（F1）：这条路径不跨 tick，不能"等下一 tick 再来"；列读不到时
+     * 直接还原只会得到 {@code restoreBlock == false}（账本自己会因 {@code chunkExists} 为假而失败），
+     * 世界就永久停在被改过的状态。{@code chunks.restoreReadyNow} 走平台端口把这一列同步读进来（复检
+     * 已加载 → 加载 → 按 {@code chunkLoadRetries} 重试封顶）；备不出来则如实记不完整，绝不跳过。</p>
+     *
      * @param world     目标世界
      * @param originals 回滚账本
+     * @param chunks    本作业的区块闸门（内部走<b>恢复侧</b>需求，见 {@link PlacementChunkGate}）
      * @return 是否有还原失败（true ＝ 世界可能停在中间态）
      */
-    static boolean restoreAll(WorldServer world, RollbackLedger originals) {
+    static boolean restoreAll(WorldServer world, RollbackLedger originals, PlacementChunkGate chunks) {
         boolean failed = false;
         for (long index = originals.size() - 1L; index >= 0L; index--) {
             try {
                 RollbackLedger.Record original = originals.get(index);
-                if (!original.restoreBlock(world)) {
+                if (!chunks.restoreReadyNow(original.getX(), original.getZ())
+                    || !original.restoreBlock(world)) {
                     failed = true;
                 }
                 world.markBlockForUpdate(original.getX(), original.getY(), original.getZ());
@@ -45,7 +52,8 @@ final class TraversalRestore {
         for (long index = originals.size() - 1L; index >= 0L; index--) {
             try {
                 RollbackLedger.Record original = originals.get(index);
-                if (!original.restoreData(world)) {
+                if (!chunks.restoreReadyNow(original.getX(), original.getZ())
+                    || !original.restoreData(world)) {
                     failed = true;
                 }
             } catch (IOException | RuntimeException | LinkageError failure) {

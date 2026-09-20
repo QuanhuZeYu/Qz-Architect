@@ -19,6 +19,10 @@ import net.minecraft.item.Item;
  * "已经建成的那批方块"的材料账<b>还挂在容器里</b>，而清扫又按格把它们的成本累加了一遍。
  * 两份都发就是同一批材料发两遍——独立审查实测（建造中止后移除投影）会凭空造出与已建方块等量的材料。
  * 本类把"返还总量 = max(容器存量, 清扫成本) ≤ 玩家实付量"钉住。</p>
+ *
+ * <p><b>交付幂等不在这里</b>：F3 的"已发部分不重发、未发部分留在容器"由交付路径自己承重
+ *（{@code PlacementPlatformWiringTest} 用真实接线驱动两轮 REMOVE）。本类只钉 {@code reconcileRefund}
+ * 的守恒口径——它必须是<b>只读</b>的，并账由交付阶段做。</p>
  */
 public class RemovalRefundTest {
 
@@ -78,6 +82,7 @@ public class RemovalRefundTest {
                 Math.max(held, 20L), extra.getTotalCount() + buffer.amountOf(key));
         }
     }
+
 
     private static MaterialRequirements requirements(int count) {
         MaterialRequirements required = new MaterialRequirements();

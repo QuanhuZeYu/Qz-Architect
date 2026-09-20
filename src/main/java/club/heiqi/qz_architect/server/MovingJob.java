@@ -15,6 +15,7 @@ import club.heiqi.qz_architect.integration.minecraft.BlockIdentityResolver;
 import club.heiqi.qz_architect.integration.minecraft.LegacyBlockStateAdapter.ResolvedState;
 import club.heiqi.qz_architect.integration.minecraft.MinecraftTileEntityDataAdapter;
 import club.heiqi.qz_architect.integration.minecraft.PlacementStateResolver;
+import club.heiqi.qz_architect.integration.ServerPlacementConfig;
 import club.heiqi.qz_architect.network.BlueprintPlacementNetwork;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.Progress;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.ResultDetail;
@@ -123,6 +124,20 @@ final class MovingJob implements ProjectionJob {
     private boolean moveStarted;
     private boolean rollbackFailed;
     private long positionIndex;
+    /**
+     * 回滚游标：进入还原相位时置到账本末条，逐条递减。
+     *
+     * <p>它必须是<b>字段</b>而不是局部量：还原链会因列不可用而在中途让出本 tick，游标要跨 tick 保持
+     * 进度（重置会让作业每次从头发起，永远过不去那一列）。</p>
+     */
+    private long originalIndex;
+    /**
+     * 还原第二遍（metadata 与 TE）是否已开始。
+     *
+     * <p>第一遍还原方块本体（逆序），第二遍还原 metadata / TE（同样逆序）。两遍都可能因为列不可用而
+     * 让出本 tick，因此需要显式记住"现在在哪一遍"——只看 {@code originalIndex} 分不出两遍。</p>
+     */
+    private boolean rollbackDataPass;
     private long movedBlocks;
     private long stageBudgetNanos = ServerProjectionRegistry.STAGE_BUDGET_NANOS;
     /** 进度帧节流计数（阶段未变化时每 PROGRESS_TICKS_PER_FRAME tick 才广播一次）。 */
@@ -172,13 +187,23 @@ final class MovingJob implements ProjectionJob {
             if (aborted || stage == Stage.DONE) {
                 return;
             }
-            // 区块供给每 tick 恰好推进一次（限额按 tick 计）；回滚相位同样要读世界，所以放在守卫之前
-            chunks.advance();
-            if (stage != Stage.ROLLBACK) {
+            // 区块供给每 tick 恰好推进一次（限额按 tick 计）；回滚相位同样要读世界，所以放在守卫之前。
+            // 还原链走**恢复侧**需求：前向侧对失败过的列是终态，复用它会让"一次前向失败"永久堵死回滚
+            //（见 PlacementChunkGate 类注释「两套需求侧」）。
+            chunks.advance(restoring());
+            if (stage == Stage.ROLLBACK) {
+                Status restoreFailure = chunks.failureStatus(true);
+                if (restoreFailure != null) {
+                    QzArchitect.LOG.error("Move of projection " + projection.getId()
+                        + " could not prepare a chunk for its rollback: " + restoreFailure);
+                    complete(Status.ROLLBACK_FAILED);
+                    return;
+                }
+            } else {
                 // 区块给不出来只在前向相位里算失败：回滚相位必须能跑完（见 RemovalJob 同款说明）
-                Status chunkFailure = chunks.failureStatus();
+                Status chunkFailure = chunks.failureStatus(false);
                 if (chunkFailure != null) {
-                    failAt(chunkFailure, chunks.failureX(), sourceBounds.minY(), chunks.failureZ());
+                    failAt(chunkFailure, chunks.failureX(false), sourceBounds.minY(), chunks.failureZ(false));
                     return;
                 }
                 Status scopeFailure = ServerProjectionRegistry.scopeFailure(player, projection.getDimension());
@@ -267,6 +292,23 @@ final class MovingJob implements ProjectionJob {
         }
     }
 
+    /** @return 当前相位是否是失败回滚（本作业唯一会读写世界的还原相位）。 */
+    private boolean restoring() {
+        return stage == Stage.ROLLBACK;
+    }
+
+    /**
+     * 有界预取：缺列让出时，把紧跟其后的若干格子的<b>源与目标</b>列都提前登记，好让下一 tick 的
+     * {@code chunksPerTick} 预算被真正用满（见 {@link PlacementChunkGate} 类注释「有界预取」）。
+     * 只登记需求，不读世界、不推进游标。
+     */
+    private void prefetch(int sourceBlockX, int sourceBlockZ, int targetBlockX, int targetBlockZ) {
+        int window = ServerPlacementConfig.getChunksPerTick();
+        // 源与目标各预取一份：两份足迹的列在多数情况下不重合，只预取一侧会让另一侧仍卡在每 tick 一列
+        chunks.prefetch(sourceBounds, sourceBlockX, sourceBlockZ, window);
+        chunks.prefetch(targetBounds, targetBlockX, targetBlockZ, window);
+    }
+
     /**
      * 逐格预检：不写世界，只回答"这次搬运能不能整份做成"。
      *
@@ -282,8 +324,14 @@ final class MovingJob implements ProjectionJob {
             int tx = targetX(positionIndex);
             int ty = targetY(positionIndex);
             int tz = targetZ(positionIndex);
-            if (!chunks.ready(sx, sz) || !chunks.ready(tx, tz)) {
-                // 源或目标列还没轮到（或刚发现已被原版卸掉并退回重新登记）：本 tick 让出，游标不动
+            // 源与目标必须**分别**登记：`||` 的短路会让"源还没就绪"时目标列永不进需求量，
+            // 预取窗口也就跟着漏掉它（F5）。两侧都问一遍，再统一判定。
+            boolean sourceReady = chunks.ready(sx, sz);
+            boolean targetReady = chunks.ready(tx, tz);
+            if (!sourceReady || !targetReady) {
+                // 源或目标列还没轮到（或刚发现已被原版卸掉并退回重新登记）：本 tick 让出，游标不动。
+                // 顺带把后面的格子的源与目标都预取进来，下一 tick 才能用满 chunksPerTick 预算
+                prefetch(sx, sz, tx, tz);
                 stalled = true;
                 return;
             }
@@ -319,8 +367,14 @@ final class MovingJob implements ProjectionJob {
             int tx = targetX(positionIndex);
             int ty = targetY(positionIndex);
             int tz = targetZ(positionIndex);
-            if (!chunks.ready(sx, sz) || !chunks.ready(tx, tz)) {
-                // 源或目标列还没轮到（或刚发现已被原版卸掉并退回重新登记）：本 tick 让出，游标不动
+            // 源与目标必须**分别**登记：`||` 的短路会让"源还没就绪"时目标列永不进需求量，
+            // 预取窗口也就跟着漏掉它（F5）。两侧都问一遍，再统一判定。
+            boolean sourceReady = chunks.ready(sx, sz);
+            boolean targetReady = chunks.ready(tx, tz);
+            if (!sourceReady || !targetReady) {
+                // 源或目标列还没轮到（或刚发现已被原版卸掉并退回重新登记）：本 tick 让出，游标不动。
+                // 顺带把后面的格子的源与目标都预取进来，下一 tick 才能用满 chunksPerTick 预算
+                prefetch(sx, sz, tx, tz);
                 stalled = true;
                 return;
             }
@@ -361,36 +415,104 @@ final class MovingJob implements ProjectionJob {
         }
     }
 
-    /** 逆序还原：先还原目标格（清掉刚搬过去的东西），再还原源格。 */
+    /**
+     * 逆序还原：先还原目标格（清掉刚搬过去的东西），再还原源格。
+     *
+     * <p><b>为什么必须是"真实预算内的分片"（F1 修复要点）</b>：搬运的账本是<b>每格两条</b>（源格 +
+     * 目标格），一份巨构的还原量是普通移除的两倍。旧实现收下 {@code budget} 却整个忽略：一次调用把
+     * 两遍还原在同一 tick 里全量做完——巨构进回滚就等于把服务端主线程按住不放，与"异步默认、按 tick
+     * 推进"的既定语义不符（审查 P2）。现在两遍都按格分片：</p>
+     * <ul>
+     *   <li>第一遍（方块本体）每 tick 至多 {@code budget} 条；</li>
+     *   <li>第一遍跑完后才进第二遍（metadata / TE），同样每 tick 至多 {@code budget} 条——
+     *       两遍的先后顺序不能变，否则第二遍会在方块还没还原回去的位置上恢复 metadata；</li>
+     *   <li>列不可用或读账本失败时 {@code stalled} 让出本 tick、<b>游标不动</b>（读失败才前进，
+     *       因为它不可能自愈），跨 tick 的进度由 {@code originalIndex} / {@code rollbackDataPass} 保持。</li>
+     * </ul>
+     */
     private void rollback(long budget) throws IOException {
-        long restored = 0L;
-        for (long index = originals.size() - 1L; index >= 0L; index--) {
+        if (rollbackDataPass) {
+            restoreBlockData(budget);
+            return;
+        }
+        // 第一遍：方块本体，逆序。每一条都先确认它的列可用；不可用则让出本 tick，**游标不动**（F1）。
+        // 游标在进入本相位时（fail）就已置到末条，因此这里不再重置——重置会让"卡在某条上"的让出
+        // 变成每次从头再来。
+        int processed = 0;
+        while (originalIndex >= 0L && processed < budget) {
+            long readIndex = originalIndex;
+            RollbackLedger.Record original;
             try {
-                RollbackLedger.Record original = originals.get(index);
+                original = originals.get(readIndex);
+            } catch (IOException | RuntimeException | LinkageError failure) {
+                rollbackFailed = true;
+                QzArchitect.LOG.error("Move rollback could not process ledger record " + readIndex, failure);
+                // 读不回来的记录没法还原，游标只能前进——否则会永远卡在同一条上（移除侧同款）
+                originalIndex--;
+                processed++;
+                continue;
+            }
+            if (!chunks.readyForRestore(original.getX(), original.getZ())) {
+                stalled = true;
+                return;
+            }
+            originalIndex--;
+            try {
                 if (!original.restoreBlock(world)) {
                     rollbackFailed = true;
                 }
                 // 还原走的是 flags=0：不补通知的话，客户端会一直显示"已搬走"的样子
                 world.markBlockForUpdate(original.getX(), original.getY(), original.getZ());
+            } catch (RuntimeException | LinkageError failure) {
+                rollbackFailed = true;
+                QzArchitect.LOG.error("Move rollback could not process ledger record " + readIndex, failure);
+            }
+            processed++;
+        }
+        if (originalIndex < 0L) {
+            // 第一遍全部完成才进第二遍：两遍的逆序顺序不能交错（第二遍依赖第一遍已把方块放回去）
+            rollbackDataPass = true;
+            originalIndex = originals.size() - 1L;
+            restoreBlockData(budget);
+        }
+    }
+
+    /** 还原第二遍：metadata 与 TE（同样逆序、同样等列可用、游标不动，且同样受本 tick 的格预算约束）。 */
+    private void restoreBlockData(long budget) {
+        int processed = 0;
+        while (originalIndex >= 0L && processed < budget) {
+            long readIndex = originalIndex;
+            RollbackLedger.Record original;
+            try {
+                original = originals.get(readIndex);
             } catch (IOException | RuntimeException | LinkageError failure) {
                 rollbackFailed = true;
-                QzArchitect.LOG.error("Move rollback could not process ledger record " + index, failure);
+                QzArchitect.LOG.error("Move rollback finalization failed at record " + readIndex, failure);
+                originalIndex--;
+                processed++;
+                continue;
             }
-            restored++;
-        }
-        for (long index = originals.size() - 1L; index >= 0L; index--) {
+            if (!chunks.readyForRestore(original.getX(), original.getZ())) {
+                stalled = true;
+                return;
+            }
+            originalIndex--;
             try {
-                RollbackLedger.Record original = originals.get(index);
                 if (!original.restoreData(world)) {
                     rollbackFailed = true;
                 }
-            } catch (IOException | RuntimeException | LinkageError failure) {
+            } catch (RuntimeException | LinkageError failure) {
                 rollbackFailed = true;
-                QzArchitect.LOG.error("Move rollback finalization failed at record " + index, failure);
+                QzArchitect.LOG.error("Move rollback finalization failed at record " + readIndex, failure);
             }
+            processed++;
+        }
+        if (originalIndex >= 0L) {
+            // 本 tick 的格预算用完：让出，下一 tick 从当前游标继续（相位与统一阶段都不动）
+            return;
         }
         QzArchitect.LOG.info("Move rollback restored {} ledger record(s) for projection {}",
-            Long.valueOf(restored), Long.valueOf(projection.getId()));
+            Long.valueOf(originals.size()), Long.valueOf(projection.getId()));
         complete(rollbackFailed ? Status.ROLLBACK_FAILED : failureStatus);
     }
 
@@ -474,6 +596,9 @@ final class MovingJob implements ProjectionJob {
         failureStatus = status;
         failureDetail = detail;
         if (moveStarted) {
+            // 回滚从账本末条开始（与移除侧同形）。游标只在进入本相位时置一次：还原相位会因为
+            // 列不可用而在中途让出，重置游标会让它每次都从头再来、永远过不去那一列（F1）。
+            originalIndex = originals.size() - 1L;
             enterStage(Stage.ROLLBACK);
             return;
         }
@@ -489,23 +614,37 @@ final class MovingJob implements ProjectionJob {
      * 484 例全绿，只有"回滚相位必须在有限 tick 内收口"的探针变红）。这里补上收口。</p>
      */
     private void failAndEnsureSettled(Status status, ResultDetail detail) {
-        try {
-            fail(status, detail);
-        } catch (RuntimeException | LinkageError failure) {
-            // fail() 自身的迁移点也可能抛（例如生命周期还停在受理档而相位已进回滚）——那同样
-            // 不能穿出 tick 循环（第 62 路 O2）。
-            QzArchitect.LOG.error("Move job " + projection.getId()
-                + " failed to enter its failure path", failure);
+        if (stage == Stage.DONE) {
+            return;
         }
-        // **无条件收口**（第 63 路 O2）：不依赖"fail 的抛点只有 enterStage(ROLLBACK)、且它先赋值
-        // stage"这条隐式顺序。走到这里说明异常发生在失败 / 回滚路径上（阶段已不是 DONE），剩余账本
-        // 不再还原，必须如实报成"回滚失败"而不是普通放置失败（第 62 路 O1）。
-        if (stage != Stage.DONE) {
+        if (stage == Stage.ROLLBACK) {
+            // **回滚自身抛出**（不是前向异常）：不能再让位——同一处每 tick 抛出会让作业永不结算。
+            // 如实按不完整回滚收口（第 63 路 O2 的口径保留在这里）。
             QzArchitect.LOG.error("Move job " + projection.getId()
                 + " could not finish its rollback (" + originals.size() + " ledger entries left);"
                 + " the world stays partially written");
             complete(Status.ROLLBACK_FAILED);
+            return;
         }
+        boolean enteredRollback = false;
+        try {
+            fail(status, detail);
+            enteredRollback = stage == Stage.ROLLBACK;
+        } catch (RuntimeException | LinkageError failure) {
+            // **迁移异常**：连"进入回滚"都没完成（enterStage 先改相位、再迁生命周期）。生命周期的唯一
+            // 控制面已经坏了，回滚链上的相位迁移同样会抛——让位只会每 tick 重抛、永不结算，
+            // 因此如实按不完整回滚收口（第 62 路 O2 的口径保留在这里）。
+            QzArchitect.LOG.error("Move job " + projection.getId()
+                + " failed to enter its failure path", failure);
+            complete(Status.ROLLBACK_FAILED);
+            return;
+        }
+        if (enteredRollback) {
+            // **前向异常已成功进入回滚**：把推进权交还 tick 循环，让回滚真实执行。旧实现会在
+            // 这里顺手 complete(ROLLBACK_FAILED)，等于一条都没还原就宣布回滚失败（F2）。
+            return;
+        }
+        // 走到这里说明 fail() 判定无需回滚（尚未搬过 / 已交付），它已自行收口
     }
 
     private void complete(Status status) {
@@ -549,10 +688,17 @@ final class MovingJob implements ProjectionJob {
     /**
      * 接管中止与停机放弃的统一收口：{@code settle} 失败不得穿透——穿透会把调用方的操作
      * （取消 / 再编辑 / 移除 / 移动）改写成存储错误，并跳过 closeLedger 与状态归一（第 61 路 O3）。
+     *
+     * <p><b>还原不完整时不能记成"放弃"（F1 修复要点）</b>：{@code worldRestored == false} 意味着世界
+     * 停在中间态，那与"已还原、只是没回执"是两回事——前者按 {@link Settlement#FAILURE} 收口，
+     * 与 {@code ServerProjectionRegistry.BuildJob.abandonForServerStop(boolean)} 同口径。
+     * 旧实现无论还原成败一律 {@link Settlement#ABANDONED}，于是"回滚没做完"被记成 CANCELLED。</p>
+     *
+     * @param worldRestored 世界是否已被完整还原
      */
-    private void settleAbandoned() {
+    private void settleAbandonedFor(boolean worldRestored) {
         try {
-            settle(Settlement.ABANDONED);
+            settle(worldRestored ? Settlement.ABANDONED : Settlement.FAILURE);
         } catch (RuntimeException | LinkageError failure) {
             QzArchitect.LOG.error("Move job " + projection.getId()
                 + " could not project its cancellation onto the unified lifecycle", failure);
@@ -575,10 +721,10 @@ final class MovingJob implements ProjectionJob {
         if (stage == Stage.DONE) {
             return null;
         }
-        boolean failed = TraversalRestore.restoreAll(world, originals);
+        boolean failed = TraversalRestore.restoreAll(world, originals, chunks);
         stage = Stage.DONE;
         aborted = true;
-        settleAbandoned();
+        settleAbandonedFor(!failed);
         if (!moveStarted) {
             return null;
         }
@@ -595,7 +741,9 @@ final class MovingJob implements ProjectionJob {
         }
         stage = Stage.DONE;
         aborted = true;
-        settleAbandoned();
+        // 这条路径有意不回滚世界（调用方裁定），世界停在"已搬一半"的中间态——按 FAILURE 收口，
+        // 不能记成"已还原、只是没回执"的 ABANDONED（与 BuildJob.abandonForServerStop 同一条判据）。
+        settleAbandonedFor(false);
     }
 
     @Override
@@ -628,12 +776,12 @@ final class MovingJob implements ProjectionJob {
     public RollbackNotice rollbackImmediatelyForServerStop() {
         if (!moveStarted) {
             stage = Stage.DONE;
-            settleAbandoned();
+            settleAbandonedFor(true);
             return null;
         }
-        boolean failed = TraversalRestore.restoreAll(world, originals);
+        boolean failed = TraversalRestore.restoreAll(world, originals, chunks);
         stage = Stage.DONE;
-        settleAbandoned();
+        settleAbandonedFor(!failed);
         if (failed) {
             QzArchitect.LOG.error("Server-stop move rollback for projection {} was incomplete",
                 Long.valueOf(projection.getId()));
@@ -652,9 +800,16 @@ final class MovingJob implements ProjectionJob {
             System.currentTimeMillis());
     }
 
+    /**
+     * 停机回滚中途抛出时的兜底留痕：{@code incomplete=true}（P3 修复要点）。
+     *
+     * <p>走到这里说明已经可能改过世界、又没走完还原，作业没有正常留痕。旧实现返回
+     * {@code buildNotice(false)}，于是"回滚途中抛异常、状态未知"会被当成"回滚完整"告知玩家
+     *（注册表按 {@code isIncomplete()} 选文案）。</p>
+     */
     @Override
     public RollbackNotice incompleteRollbackNotice() {
-        return buildNotice(false);
+        return buildNotice(true);
     }
 
     /** 构造一条留痕（停机回滚、接管中止与兜底都走这里，口径一致）。 */
