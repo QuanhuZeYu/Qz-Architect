@@ -18,16 +18,20 @@ public class FeedbackChannelTest {
 
     @Test
     public void toastsOffSendsEverythingToChat() {
-        assertEquals(Kind.CHAT, FeedbackChannel.resolve(false, true, true));
-        assertEquals(Kind.CHAT, FeedbackChannel.resolve(false, false, false));
+        assertEquals(Kind.CHAT, FeedbackChannel.resolve(false, true, true, true));
+        assertEquals(Kind.CHAT, FeedbackChannel.resolve(false, false, false, false));
     }
 
     @Test
     public void onScreenSurfacesWinWhileToastsAreOn() {
-        assertEquals(Kind.TOAST_PLACEMENT, FeedbackChannel.resolve(true, true, false));
-        assertEquals(Kind.TOAST_BROWSER, FeedbackChannel.resolve(true, false, true));
-        assertEquals("两个界面同时在屏时放置界面优先", Kind.TOAST_PLACEMENT, FeedbackChannel.resolve(true, true, true));
-        assertEquals(Kind.CHAT, FeedbackChannel.resolve(true, false, false));
+        assertEquals(Kind.TOAST_PLACEMENT, FeedbackChannel.resolve(true, true, false, false));
+        assertEquals(Kind.TOAST_BROWSER, FeedbackChannel.resolve(true, false, true, false));
+        assertEquals("放置界面在屏时它优先", Kind.TOAST_PLACEMENT, FeedbackChannel.resolve(true, true, true, false));
+        assertEquals(
+            "投影面板在屏时必须走它自己的 toast，否则按了按钮面板里一点回声都没有",
+            Kind.TOAST_PROJECTIONS,
+            FeedbackChannel.resolve(true, false, false, true));
+        assertEquals(Kind.CHAT, FeedbackChannel.resolve(true, false, false, false));
     }
 
     @Test
@@ -35,5 +39,7 @@ public class FeedbackChannelTest {
         assertTrue(FeedbackChannel.reachesChat(Kind.CHAT));
         assertFalse("toast 路径必须显式落日志，否则界面里的失败在日志中不存在", FeedbackChannel.reachesChat(Kind.TOAST_PLACEMENT));
         assertFalse("toast 路径必须显式落日志，否则界面里的失败在日志中不存在", FeedbackChannel.reachesChat(Kind.TOAST_BROWSER));
+        assertFalse("toast 路径必须显式落日志，否则界面里的失败在日志中不存在",
+            FeedbackChannel.reachesChat(Kind.TOAST_PROJECTIONS));
     }
 }

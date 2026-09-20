@@ -8,6 +8,8 @@ import java.util.Objects;
 import club.heiqi.qz_architect.QzArchitect;
 import club.heiqi.qz_architect.client.ClientBlueprintPlacementController;
 import club.heiqi.qz_architect.client.ClientFeedback;
+import club.heiqi.qz_architect.client.config.QzArchitectClientConfig;
+import club.heiqi.qz_architect.client.config.QzArchitectClientConfigSchema;
 import club.heiqi.qz_architect.client.placement.PlacementStatusKeys;
 import club.heiqi.qz_architect.client.placement.ProjectionConsole;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.ProjectionReadout;
@@ -19,6 +21,7 @@ import club.heiqi.uilib.ui.reactive.Signal;
 import club.heiqi.uilib.ui.scene.control.SceneButton;
 import club.heiqi.uilib.ui.scene.control.SceneButtonVariant;
 import club.heiqi.uilib.ui.scene.control.SceneScrollContainer;
+import club.heiqi.uilib.ui.scene.control.SceneSegmented;
 import club.heiqi.uilib.ui.scene.control.SceneToast;
 import club.heiqi.uilib.ui.scene.control.SceneVirtualGrid;
 import club.heiqi.uilib.ui.scene.host.AbstractSceneHostWidget;
@@ -43,8 +46,10 @@ import net.minecraft.client.Minecraft;
  *
  * <p><b>入口不依赖会话</b>：建筑师工具潜行右键空气，归属判定在 {@code ArchitectToolIntent.ofAir}。</p>
  *
- * <p><b>移动三键按状态收敛</b>：{@code 移动 / 确认移动 / 取消移动} 是同一个状态机的三个互斥态，
- * 同时可见可点会让玩家点了才知道当前在哪一态。这里按 {@code controller.isMoving()} 分别放行。</p>
+ * <p><b>按移动态收敛可用性</b>：{@code 移动 / 确认移动 / 取消移动} 是同一个状态机的三个互斥态，
+ * 同时可见可点会让玩家点了才知道当前在哪一态。拨动期间只留「确认移动 / 取消移动」与<b>方向键及步长</b>
+ * （拨的就是目标偏移，它们只在移动模式下有意义），其余五个操作关闭——目标还没确认就把投影移除掉，
+ * 是玩家不该付的代价。</p>
  */
 public final class ProjectionConsoleScreen extends McScreenBridge {
 
@@ -66,6 +71,19 @@ public final class ProjectionConsoleScreen extends McScreenBridge {
         super.drawScreen(mouseX, mouseY, partialTicks);
         // 读数每帧从控制器拉：投影表是服务端权威，客户端不自行推断，界面只做镜像
         surface.updateReadouts(controller);
+        if (surface.consumeCloseRequested()) {
+            Minecraft.getMinecraft().displayGuiScreen(null);
+        }
+    }
+
+    /** 界面内反馈：错误用 ERROR toast、其余用 SUCCESS toast。控制器按 {@code FeedbackChannel} 分流到这里。 */
+    public void toast(boolean error, String message) {
+        surface.toast(error, message);
+    }
+
+    /** 控制器级状态键（提交/取消/移动在途）。面板在屏时它是玩家唯一看得见的回声。 */
+    public void refresh(String statusKey) {
+        surface.setStatus(statusKey);
     }
 
     @Override
@@ -87,7 +105,23 @@ public final class ProjectionConsoleScreen extends McScreenBridge {
         private final Signal<String> moveTargetSignal = Signal.create("");
         private final Signal<String> progressSignal = Signal.create("");
         private final Signal<String> failureSignal = Signal.create("");
-        /** 移动模式下「确认/取消」才可用，非移动模式下「移动」才可用。 */
+        /** 会话态文案（"正在请求取消投影…"这类）。面板在屏时它在控制器与玩家之间唯一的回声。 */
+        private final Signal<String> statusSignal = Signal.create("");
+        /**
+         * 关屏请求。
+         *
+         * <p>按钮回调只是渲染管线里的一站：在那里直接 {@code displayGuiScreen(null)} 会让
+         * {@code onGuiClosed → dispose} 发生在本帧中途，而本帧的 FLUSH/PAINT 还在用同一个 runtime。
+         * 同仓另外三个屏都是"回调只落请求、drawScreen 在 super 之后消费"，这里跟上。</p>
+         */
+        private final Signal<Boolean> closeRequested = Signal.create(Boolean.FALSE);
+        /** 移动步长档位：投影面板自己也能拨位置，就不该只有放置面板能选步长。 */
+        private final int defaultMoveStep = QzArchitectClientConfig.moveStepDefault();
+        private final List<String> moveStepOptions = QzArchitectClientConfigSchema.ladderWith(
+            QzArchitectClientConfigSchema.MOVE_STEP_LADDER, defaultMoveStep);
+        private final Signal<Integer> moveStepIndex = Signal.create(
+            Integer.valueOf(moveStepOptions.indexOf(Integer.toString(defaultMoveStep))));
+        /** 移动模式下「确认/取消」才可用；其余四个键在移动模式下关闭（拨动期间不该还能触发别的操作）。 */
         private final Signal<Boolean> movingSignal = Signal.create(Boolean.FALSE);
         private final Signal<Boolean> idleSignal = Signal.create(Boolean.TRUE);
 
@@ -137,7 +171,12 @@ public final class ProjectionConsoleScreen extends McScreenBridge {
 
             SceneScrollContainer.attach(runtime, panel, 2, 10, 0x00000000, 0, content -> {
                 content.appendChild(grid());
+                content.appendChild(boundText(statusSignal, SceneThemes.warningText(runtime), 12, 18));
+                content.appendChild(section("qz_architect.placement.section.position"));
                 content.appendChild(boundText(moveTargetSignal, SceneThemes.foreground(runtime), 12, 18));
+                content.appendChild(movementPad());
+                content.appendChild(rule());
+                content.appendChild(section("qz_architect.placement.section.console"));
                 content.appendChild(actions());
                 content.appendChild(BlueprintUi.rule(runtime, SceneThemes.borderDefault(runtime)));
                 content.appendChild(BlueprintUi.text(
@@ -184,6 +223,82 @@ public final class ProjectionConsoleScreen extends McScreenBridge {
             return node;
         }
 
+        /**
+         * 位置拨动：三行按钮，每行一条玩家空间轴，外加步长档位。
+         *
+         * <p><b>为什么投影面板必须自带这一套</b>：偏移的唯一入口此前只有放置面板的 d-pad 与世界内模式，
+         * 两者都要求存在放置会话。而"不要求会话"正是这个面板存在的理由——少了它，「移动」在这个场景里
+         * 只能是"进入 → 确认 → 服务端判 MOVE_OVERLAP"，玩家在整个面板里看不到任何解释。</p>
+         *
+         * <p>参数语义（右 / 上 / 前）与步长档位都与放置面板同源。</p>
+         */
+        private SceneNode movementPad() {
+            SceneNode column = SceneNode.column(6);
+            column.appendChild(moveRow(
+                new Move("qz_architect.placement.direction.left", -1, 0, 0),
+                new Move("qz_architect.placement.direction.right", 1, 0, 0)));
+            column.appendChild(moveRow(
+                new Move("qz_architect.placement.direction.down", 0, -1, 0),
+                new Move("qz_architect.placement.direction.up", 0, 1, 0)));
+            column.appendChild(moveRow(
+                new Move("qz_architect.placement.direction.backward", 0, 0, -1),
+                new Move("qz_architect.placement.direction.forward", 0, 0, 1)));
+            SceneNode steps = SceneNode.row(8);
+            steps.setPreferredHeight(30);
+            steps.setCrossAxisAlign(CrossAxisAlign.CENTER);
+            steps.appendChild(BlueprintUi.text(
+                runtime,
+                ClientFeedback.describe("qz_architect.placement.step.move"),
+                SceneThemes.foreground(runtime),
+                12,
+                16));
+            BlueprintUi.mount(runtime, steps, SceneSegmented.create(runtime, new SceneSegmented.Props(
+                moveStepIndex,
+                moveStepOptions,
+                movingSignal,
+                index -> moveStepIndex.set(Integer.valueOf(index)))));
+            column.appendChild(steps);
+            return column;
+        }
+
+        private SceneNode moveRow(Move... moves) {
+            SceneNode row = SceneNode.row(6);
+            row.setPreferredHeight(32);
+            for (Move move : moves) {
+                MountHandle handle = runtime.mount(row, SceneButton.create(runtime, new SceneButton.Props(
+                    Signal.create(ClientFeedback.describe(move.labelKey)),
+                    // **移动模式下才可用**：控制器只在 isMoving() 时把这三轴拨到目标偏移上，
+                    // 其余时候走的是本地会话蓝图的位置——在投影面板里没有会话，按下去什么也不会发生
+                    movingSignal,
+                    () -> guarded(() -> controller.movePlayerSpace(
+                        move.right, move.up, move.forward, moveStep())),
+                    SceneButtonVariant.STANDARD)));
+                handle.getRoot().setPreferredWidth(150);
+                handle.getRoot().setPreferredHeight(30);
+            }
+            return row;
+        }
+
+        private int moveStep() {
+            return Integer.parseInt(moveStepOptions.get(moveStepIndex.get().intValue()));
+        }
+
+        /** 一条方向：玩家空间的单位轴（右 / 上 / 前）。 */
+        private static final class Move {
+
+            private final String labelKey;
+            private final int right;
+            private final int up;
+            private final int forward;
+
+            private Move(String labelKey, int right, int up, int forward) {
+                this.labelKey = labelKey;
+                this.right = right;
+                this.up = up;
+                this.forward = forward;
+            }
+        }
+
         private SceneNode actions() {
             SceneNode column = SceneNode.column(6);
             column.appendChild(buttonRow(
@@ -201,6 +316,11 @@ public final class ProjectionConsoleScreen extends McScreenBridge {
                     controller::cancelMove),
                 new Button("qz_architect.placement.projection.remove_button", 150, idleSignal,
                     controller::removeProjection)));
+            // 取消 ≠ 移除：取消让投影消失、世界里一个方块都不动、材料不返还；
+            // 移除是清块 + 掉落返还。规范把两者列为相邻的两行，缺任何一个都会让玩家少一种收场方式。
+            column.appendChild(buttonRow(
+                new Button("qz_architect.placement.projection.cancel_button", 150, idleSignal,
+                    controller::cancelProjection)));
             return column;
         }
 
@@ -229,11 +349,41 @@ public final class ProjectionConsoleScreen extends McScreenBridge {
             MountHandle handle = runtime.mount(row, SceneButton.create(runtime, new SceneButton.Props(
                 Signal.create(ClientFeedback.describe("qz_architect.placement.console.close")),
                 Signal.create(Boolean.TRUE),
-                () -> Minecraft.getMinecraft().displayGuiScreen(null),
+                () -> closeRequested.set(Boolean.TRUE),
                 SceneButtonVariant.STANDARD)));
             handle.getRoot().setPreferredWidth(110);
             handle.getRoot().setPreferredHeight(30);
             return row;
+        }
+
+        void toast(boolean error, String message) {
+            if (error) {
+                SceneToast.showError(runtime, message);
+            } else {
+                SceneToast.showSuccess(runtime, message);
+            }
+        }
+
+        void setStatus(String statusKey) {
+            setIfChanged(statusSignal, ClientFeedback.describe(statusKey));
+        }
+
+        /** 关屏请求只在此处被取走：见 {@link #closeRequested}。 */
+        boolean consumeCloseRequested() {
+            if (!closeRequested.get().booleanValue()) {
+                return false;
+            }
+            closeRequested.set(Boolean.FALSE);
+            return true;
+        }
+
+        private SceneNode rule() {
+            return BlueprintUi.rule(runtime, SceneThemes.borderDefault(runtime));
+        }
+
+        private SceneNode section(String translationKey) {
+            return BlueprintUi.text(
+                runtime, ClientFeedback.describe(translationKey), SceneThemes.foreground(runtime), 12, 20);
         }
 
         private void updateReadouts(ClientBlueprintPlacementController controller) {
@@ -275,8 +425,12 @@ public final class ProjectionConsoleScreen extends McScreenBridge {
          * 一条界面动作在运行时抛了异常：记日志并给一句玩家可见的失败文案。
          *
          * <p>这条边界是<b>预防性</b>的——动作由渲染路径分发，没接住的运行时异常会从那里冒出去。
-         * 与放置面板的 {@code handleAction} 同口径；{@code AssertionError} 与 {@code LinkageError}
-         * 有意不接：那是代码错与依赖版本错，应该吵出来。</p>
+         * 与放置面板的 {@code handleAction} 是同一条理由，但<b>口径不同</b>：那里交给控制器
+         * {@code reportActionFailure} 分流，这里只有一种文案。UI 自身的缺陷（NPE、类型错）因此也会
+         * 显示成"请求发送失败"——精确归因等出现第二种失败语义再说，不为它先加一层分类。</p>
+         *
+         * <p>{@code AssertionError} 与 {@code LinkageError} 有意不接：那是代码错与依赖版本错，
+         * 应该吵出来。</p>
          */
         private void guarded(Runnable action) {
             try {

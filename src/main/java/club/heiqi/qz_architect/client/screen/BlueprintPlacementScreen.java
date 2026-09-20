@@ -40,7 +40,7 @@ import club.heiqi.uilib.ui.scene.theme.SceneTheme;
 import club.heiqi.uilib.ui.scene.theme.SceneThemes;
 import club.heiqi.uilib.ui.screen.McScreenBridge;
 
-/** Transparent modal placement console anchored to the right edge of the world view. */
+/** 放置面板：一份**还没交付**的蓝图（定位 / 姿态 / 作用域 / 策略），提交即移交服务端。 */
 public final class BlueprintPlacementScreen extends McScreenBridge {
 
     private final ClientBlueprintPlacementController controller;
@@ -122,9 +122,6 @@ public final class BlueprintPlacementScreen extends McScreenBridge {
                     return;
                 case UiAction.CANCEL:
                     controller.cancelPlacement();
-                    return;
-                case UiAction.LAYER_AXIS:
-                    surface.applyLayerAxis();
                     return;
                 case UiAction.LAYER_STEP:
                     surface.stepLayer(action.first);
@@ -226,14 +223,13 @@ public final class BlueprintPlacementScreen extends McScreenBridge {
         private final Signal<String> ghostSummarySignal = Signal.create("");
         private final Signal<String> statusHintSignal = Signal.create("");
         private final Signal<String> limitSignal = Signal.create("");
-    private final Signal<String> failureSignal = Signal.create("");
+        private final Signal<String> failureSignal = Signal.create("");
 
-    private final Signal<Integer> layerAxisIndex = Signal.create(Integer.valueOf(1));
-    private final Signal<String> layerSignal = Signal.create("");
-    private final List<String> layerAxisOptions = Arrays.asList("X", "Y", "Z");
+        private final Signal<Integer> layerAxisIndex = Signal.create(Integer.valueOf(1));
+        private final Signal<String> layerSignal = Signal.create("");
+        private final List<String> layerAxisOptions = Arrays.asList("X", "Y", "Z");
 
-
-    private static final String[] LAYER_AXIS_LABELS = { "X", "Y", "Z" };
+        private static final String[] LAYER_AXIS_LABELS = { "X", "Y", "Z" };
         private PlacementGhostStats lastGhostStats;
         /**
          * 已按下、但尚未观测到释放的移动键位（位掩码，位序 = {@link #MOVEMENT_KEYS} 下标）。
@@ -663,15 +659,11 @@ public final class BlueprintPlacementScreen extends McScreenBridge {
         }
 
         /**
-         * 投影控制台：服务端投影列表 + 作用于选中项的四个操作入口（蓝图 §1.2 的操作面）。
+         * 面板底部的**会话级**出口：取消本次编辑与提交。
          *
-         * <p><b>为什么列表要可点选</b>：多投影并存时，"按按钮作用于哪一份"必须由玩家自己决定。
-         * 此前靠"最近创建的那一份"兜底，别人的投影与自己的混在同一行读数里，按下去动的是哪一份
-         * 只能靠猜。</p>
-         *
-         * <p><b>「移动」不在这一排</b>：它是世界内交互（像放置时那样拖动投影），与「移除投影」共用
-         * 同一套遍历机制、服务端执行体已就绪；缺的是拖动交互，因此面板上暂不给这个按钮——
-         * 给一个按下去什么都不会发生的按钮比不给更糟。</p>
+         * <p>投影级操作（填充建造 / 取消投影 / 移除投影 / 再编辑 / 移动）不在本屏：它们作用于服务端
+         * 投影表，与本地有没有会话毫无关系，已随 {@code ProjectionConsoleScreen} 拆出去，那个面板
+         * 有自己的入口。</p>
          */
         private SceneNode actionButtons() {
             SceneNode row = SceneNode.row(8);
@@ -684,9 +676,8 @@ public final class BlueprintPlacementScreen extends McScreenBridge {
             // 不给在途请求留下第二种出口（旧实现是按钮禁用、ESC 静默忽略，两者语义不一致）。
             mountButton(row, "qz_architect.placement.cancel", editableSignal,
                 new UiAction(UiAction.CANCEL, 0, 0, 0), 100);
-            // 投影级操作已移进「投影控制台」区：它们作用于列表里选中的那一份，且**刻意不受
-            // editableSignal 约束**——投影一旦创建就移交服务端，本地会话在不在编辑态与
-            // "能不能填充/取消这份投影"毫无关系。面板底部只留会话级出口（取消）与提交。
+            // 面板底部只留会话级出口：投影级操作不在这里（它们不受 editableSignal 约束，
+            // 因为投影一旦创建就移交服务端，本地会话在不在编辑态与"能不能操作这份投影"无关）。
             mountSubmitButton(row);
             return row;
         }
@@ -918,10 +909,12 @@ public final class BlueprintPlacementScreen extends McScreenBridge {
         }
 
         /**
-         * 服务端观测读数（材料明细 / 进度 / 终态定位）每帧刷新。
+         * 服务端观测读数：只剩「这次提交失败在哪一格」每帧刷新。
          *
-         * <p>先比值再写信号，避免无谓文本重排（与 {@link #updateGhostStats} 同口径）。这些读数只反映
-         * 服务端权威数据，不参与任何控制流（I3 / I4）；进度可能丢帧跳变，属预期。</p>
+         * <p>投影列表与建造进度已归投影面板——会话面板的读数不该跟着服务端投影表走。留在这里的
+         * 失败定位是**本次提交**的回执载荷，与会话同生命周期。</p>
+         *
+         * <p>先比值再写信号，避免无谓文本重排（与 {@link #updateGhostStats} 同口径）。</p>
          *
          * @param controller 放置控制器
          */
@@ -1111,7 +1104,6 @@ public final class BlueprintPlacementScreen extends McScreenBridge {
         private static final int RESET_TRANSFORM = 8;
         private static final int SKIP = 9;
         private static final int UNDO = 10;
-        private static final int LAYER_AXIS = 11;
         private static final int LAYER_STEP = 12;
         private static final int LAYER_ALL = 13;
 

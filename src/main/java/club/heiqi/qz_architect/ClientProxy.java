@@ -99,6 +99,8 @@ public final class ClientProxy extends CommonProxy {
         Minecraft mc = Minecraft.getMinecraft();
         // 具名局部变量而不是内联表达式：这条装配线依赖 Minecraft 单例，纯 JVM 里驱动不到，
         // 判定被抽成纯函数（ArchitectToolIntent.ofAir）才有用例；这里只负责把玩家状态喂给它。
+        // **消费点本身仍无防线**（与 F74-I2 登记的那条边界同性质）：两个实参互换或改回内联判定，
+        // 六条用例照样全绿而实机行为整体反转。要补的话走 WorldModeWheelWiringTest 那套字节码契约手法。
         boolean sneaking = mc.thePlayer != null && mc.thePlayer.isSneaking();
         boolean worldModeActive = placementController.isWorldModeActive();
         switch (ArchitectToolIntent.ofAir(worldModeActive, sneaking)) {

@@ -17,17 +17,21 @@ public final class FeedbackChannel {
         TOAST_PLACEMENT,
         /** 档案界面在屏：走该界面的 toast。 */
         TOAST_BROWSER,
+        /** 投影面板在屏：走该界面的 toast。 */
+        TOAST_PROJECTIONS,
         /** 退回聊天栏。 */
         CHAT
     }
 
     /**
-     * @param showToasts      客户端是否启用浮层提示
-     * @param placementScreen 放置界面是否在屏
-     * @param browserScreen   档案界面是否在屏
+     * @param showToasts       客户端是否启用浮层提示
+     * @param placementScreen  放置界面是否在屏
+     * @param browserScreen    档案界面是否在屏
+     * @param projectionScreen 投影面板是否在屏
      * @return 该次反馈的通道
      */
-    public static Kind resolve(boolean showToasts, boolean placementScreen, boolean browserScreen) {
+    public static Kind resolve(
+        boolean showToasts, boolean placementScreen, boolean browserScreen, boolean projectionScreen) {
         if (!showToasts) {
             return Kind.CHAT;
         }
@@ -36,6 +40,9 @@ public final class FeedbackChannel {
         }
         if (browserScreen) {
             return Kind.TOAST_BROWSER;
+        }
+        if (projectionScreen) {
+            return Kind.TOAST_PROJECTIONS;
         }
         return Kind.CHAT;
     }

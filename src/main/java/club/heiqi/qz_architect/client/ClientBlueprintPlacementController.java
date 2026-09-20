@@ -1605,9 +1605,19 @@ public final class ClientBlueprintPlacementController {
         }
     }
 
+    /**
+     * 把控制器级状态键推给在屏的那一个面板。
+     *
+     * <p>投影面板不登记到 {@code placementScreen}（它不属于放置会话），因此必须单独认一次——
+     * 否则在面板里按下按钮，状态与失败在屏幕上一律无声，玩家要关屏去聊天栏才看得见。</p>
+     */
     private void refreshScreen(String statusKey) {
         if (placementScreen != null) {
             placementScreen.refresh(statusKey);
+            return;
+        }
+        if (minecraft.currentScreen instanceof ProjectionConsoleScreen) {
+            ((ProjectionConsoleScreen) minecraft.currentScreen).refresh(statusKey);
         }
     }
 
@@ -1646,7 +1656,8 @@ public final class ClientBlueprintPlacementController {
         FeedbackChannel.Kind channel = FeedbackChannel.resolve(
             QzArchitectClientConfig.showToasts(),
             current instanceof BlueprintPlacementScreen,
-            current instanceof BlueprintBrowserScreen);
+            current instanceof BlueprintBrowserScreen,
+            current instanceof ProjectionConsoleScreen);
         if (!FeedbackChannel.reachesChat(channel)) {
             // toast 不经过聊天栏：留痕必须显式，否则玩家看到过的失败在日志里不存在（批次 152 的盲区）。
             ClientFeedback.logOnly(error, translationKey, arguments);
@@ -1657,6 +1668,10 @@ public final class ClientBlueprintPlacementController {
                 return;
             case TOAST_BROWSER:
                 ((BlueprintBrowserScreen) current).toast(error, ClientFeedback.describe(translationKey, arguments));
+                return;
+            case TOAST_PROJECTIONS:
+                ((ProjectionConsoleScreen) current)
+                    .toast(error, ClientFeedback.describe(translationKey, arguments));
                 return;
             default:
                 ClientFeedback.chat(minecraft.thePlayer, error, translationKey, arguments);
