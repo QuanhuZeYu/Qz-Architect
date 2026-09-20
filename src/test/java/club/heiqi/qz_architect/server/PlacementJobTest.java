@@ -596,10 +596,19 @@ public class PlacementJobTest {
                 String index = entered == Stage.NOTIFY || entered.name().startsWith("ROLLBACK")
                     ? "originalIndex" : "positionIndex";
                 long before = ((Number) readField(job, index)).longValue();
+                long reportedBefore = job.progressReading().getDone();
                 job.step();
                 if (readField(job, "stage") == entered) {
                     assertEquals("到期后只完成当前格：" + entered, before + (reverse ? -1L : 1L),
                         ((Number) readField(job, index)).longValue());
+                    assertEquals("阶段处理量必须随真实工作前进，通知和反向回滚也不例外：" + entered,
+                        reportedBefore + 1L, job.progressReading().getDone());
+                    assertEquals("读数属于当前真实阶段", entered.name(), job.progressReading().getStage().name());
+                    assertEquals("此夹具每阶段均处理完整作用域", 8L, job.progressReading().getTotal());
+                    if (job.progressReading().getStage().isPreparing()) {
+                        assertEquals("准备阶段不能把扫描量报成已放置", 0L, job.progressReading().getPlaced());
+                        assertTrue("准备阶段尚未写入世界", world.blocks.isEmpty());
+                    }
                     yielded.add(entered);
                 }
             }
@@ -642,10 +651,12 @@ public class PlacementJobTest {
         try {
             job.step();
             assertEquals("PENDING 不推进游标", 0L, readField(job, "positionIndex"));
+            assertTrue("缺列必须显示等待区块", job.progressReading().isWaitingForChunks());
             assertEquals("登记需求后不在同 tick 重复 advance", 0, provider.loadCalls);
             job.step();
             assertEquals("供给耗尽预算后仍允许一格最小进展", 1L, readField(job, "positionIndex"));
             assertEquals("本 tick 仅一次供给", 1, provider.loadCalls);
+            assertFalse("区块可用并开始工作后清除等待标记", job.progressReading().isWaitingForChunks());
             // 绕过配置下限只发生在测试侧：极小预算仍能逐格走完整条状态机。
             setField(job, BuildJob.class, "stageBudgetNanos", Long.valueOf(0L));
             drive(job, 128);

@@ -13,7 +13,6 @@ import club.heiqi.qz_architect.client.config.QzArchitectClientConfigSchema;
 import club.heiqi.qz_architect.client.placement.PlacementStatusKeys;
 import club.heiqi.qz_architect.client.placement.ProjectionConsole;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.ProjectionReadout;
-import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.Progress;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.ResultDetail;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.View;
 import club.heiqi.uilib.ui.reactive.ReadableSignal;
@@ -103,7 +102,6 @@ public final class ProjectionConsoleScreen extends McScreenBridge {
             Signal.create(Collections.<SceneVirtualGrid.Item>emptyList());
         private final Signal<Integer> highlight = Signal.create(Integer.valueOf(-1));
         private final Signal<String> moveTargetSignal = Signal.create("");
-        private final Signal<String> progressSignal = Signal.create("");
         private final Signal<String> failureSignal = Signal.create("");
         /** 会话态文案（"正在请求取消投影…"这类）。面板在屏时它在控制器与玩家之间唯一的回声。 */
         private final Signal<String> statusSignal = Signal.create("");
@@ -185,7 +183,10 @@ public final class ProjectionConsoleScreen extends McScreenBridge {
                     SceneThemes.mutedForeground(runtime),
                     11,
                     16));
-                content.appendChild(boundText(progressSignal, SceneThemes.mutedForeground(runtime), 12, 18));
+                SceneNode progress = boundText(
+                    controller.getBuildProgressLine(), SceneThemes.mutedForeground(runtime), 12, 0);
+                content.appendChild(progress);
+                BlueprintUi.bindWrapping(runtime, content, progress);
                 content.appendChild(boundText(failureSignal, SceneThemes.warningText(runtime), 12, 18));
             });
 
@@ -412,7 +413,6 @@ public final class ProjectionConsoleScreen extends McScreenBridge {
                     Integer.valueOf(controller.getMoveTargetY()),
                     Integer.valueOf(controller.getMoveTargetZ()))
                 : "");
-            setIfChanged(progressSignal, describeProgress(controller.getPlacementProgress()));
             setIfChanged(failureSignal, describeFailure(controller.getLastFailureDetail()));
             boolean moving = controller.isMoving();
             if (movingSignal.get().booleanValue() != moving) {
@@ -449,7 +449,7 @@ public final class ProjectionConsoleScreen extends McScreenBridge {
         }
 
         private SceneNode boundText(
-            Signal<String> value, ReadableSignal<Integer> color, int fontSize, int height) {
+            ReadableSignal<String> value, ReadableSignal<Integer> color, int fontSize, int height) {
             return BlueprintUi.boundText(runtime, value, color, fontSize, height);
         }
 
@@ -465,8 +465,6 @@ public final class ProjectionConsoleScreen extends McScreenBridge {
                 Long.valueOf(readout.getId()),
                 readout.getOwnerName(),
                 ClientFeedback.describe(PlacementStatusKeys.projectionStateKey(readout.getState())),
-                Long.valueOf(readout.getDone()),
-                Long.valueOf(readout.getTotal()),
                 materialsText(readout));
         }
 
@@ -485,17 +483,6 @@ public final class ProjectionConsoleScreen extends McScreenBridge {
                 text.append(ClientFeedback.describe("qz_architect.placement.projection.materials_truncated"));
             }
             return text.toString();
-        }
-
-        private static String describeProgress(Progress progress) {
-            if (progress == null) {
-                return ClientFeedback.describe("qz_architect.placement.progress.idle");
-            }
-            return ClientFeedback.describe(
-                "qz_architect.placement.progress.line",
-                Long.valueOf(progress.getProjectionId()),
-                Long.valueOf(progress.getDone()),
-                Long.valueOf(progress.getTotal()));
         }
 
         private static String describeFailure(ResultDetail detail) {

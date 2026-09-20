@@ -28,9 +28,15 @@ public class PagedRecordStoreTest {
         private long nextOffset = 1L;
         private final Map<Long, Long> offsets = new HashMap<Long, Long>();
         private boolean closed;
+        private boolean failWrites;
+        private int writes;
 
         @Override
-        public long append(long pageIndex, byte[] page) {
+        public long append(long pageIndex, byte[] page) throws IOException {
+            if (failWrites) {
+                throw new IOException("disk full");
+            }
+            writes++;
             pages.put(Long.valueOf(pageIndex), page);
             long offset = nextOffset;
             offsets.put(Long.valueOf(pageIndex), Long.valueOf(offset));
@@ -260,6 +266,56 @@ public class PagedRecordStoreTest {
         assertTrue("必须真的发生过溢出，否则本用例压不到扩容路径", store.getSpilledBytes() > 0);
         assertTrue("驻留页数仍必须有界", store.getResidentPageCount() <= 3);
         store.close();
+    }
+
+    /** 巨构的通知/回滚会重复扫账本；只读扫描不得让溢出文件随遍数继续增长。 */
+    @Test
+    public void repeatedScansDoNotRewriteCleanPages() throws Exception {
+        MemorySink sink = new MemorySink();
+        try (PagedRecordStore<String> store = new PagedRecordStore<String>(4, 2, sink, strings())) {
+            int records = 97;
+            for (int index = 0; index < records; index++) {
+                store.add("record-" + index);
+            }
+            // 首次扫描使最后的驻留脏页也落盘；其后任何方向的读取都只应读，不应写。
+            for (int index = 0; index < records; index++) {
+                assertEquals("record-" + index, store.get(index));
+            }
+            assertEquals((records + 3) / 4, sink.writes);
+            long bytes = store.getSpilledBytes();
+            sink.failWrites = true;
+            for (int pass = 0; pass < 3; pass++) {
+                for (int index = records - 1; index >= 0; index--) {
+                    assertEquals("record-" + index, store.get(index));
+                }
+                for (int index = 0; index < records; index++) {
+                    assertEquals("record-" + index, store.get(index));
+                }
+            }
+            assertEquals(bytes, store.getSpilledBytes());
+            assertTrue(store.getResidentPageCount() <= 2);
+        }
+    }
+
+    /** 部分页续写使旧副本失效；重写失败后仍须保留新增记录，不能退回旧副本。 */
+    @Test
+    public void failedRewriteRetainsAppendedPartialPage() throws Exception {
+        MemorySink sink = new MemorySink();
+        try (PagedRecordStore<String> store = new PagedRecordStore<String>(2, 1, sink, strings())) {
+            store.add("r0");
+            store.add("r1");
+            store.add("r2");
+            assertEquals("r0", store.get(0));
+            store.add("r3");
+            sink.failWrites = true;
+            assertThrows(IOException.class, () -> store.get(0));
+            assertEquals("r2", store.get(2));
+            assertEquals("r3", store.get(3));
+            sink.failWrites = false;
+            assertEquals("r0", store.get(0));
+            assertEquals("r2", store.get(2));
+            assertEquals("r3", store.get(3));
+        }
     }
 
     @Test

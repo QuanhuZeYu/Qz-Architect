@@ -134,11 +134,9 @@ public class CommonProxy {
     /**
      * 建造进度（S2C，realtime，可丢弃）。
      *
-     * @param projectionId 投影 id
-     * @param done         已推进格数
-     * @param total        作用域总格数
+     * @param progress 当前阶段读数
      */
-    public void onProjectionProgress(long projectionId, long done, long total) {}
+    public void onProjectionProgress(BlueprintPlacementProtocol.Progress progress, int sequence) {}
 
     /**
      * 区块供给进度（S2C，realtime，可丢弃）。

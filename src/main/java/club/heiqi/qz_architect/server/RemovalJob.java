@@ -26,6 +26,7 @@ import club.heiqi.qz_architect.integration.minecraft.RequiredItemStack;
 import club.heiqi.qz_architect.integration.ServerPlacementConfig;
 import club.heiqi.qz_architect.network.BlueprintPlacementNetwork;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.Progress;
+import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.ProgressStage;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.ResultDetail;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.Status;
 import club.heiqi.qz_architect.server.ServerProjectionRegistry.PersistSink;
@@ -185,6 +186,8 @@ final class RemovalJob implements ProjectionJob {
     private final CellWorkBudget workBudget = new CellWorkBudget();
     /** 进度帧节流计数（阶段未变化时每 PROGRESS_TICKS_PER_FRAME tick 才广播一次）。 */
     private int progressTicks;
+    private ProgressStage lastProgressStage;
+    private boolean lastProgressWaiting;
     /** 本批未推进一格：区块供给还没轮到（供 step 的推进循环提前退出用）。 */
     private boolean stalled;
 
@@ -752,12 +755,26 @@ final class RemovalJob implements ProjectionJob {
      * tick 发一次——逐 tick 广播会把包量顶到 20/s，而进度是可丢的观测事件（与 BuildJob 同口径）。
      */
     private void publishProgress() {
-        projection.setProgress(positionIndex, cursor.getVolume());
-        if (progressTicks++ % ServerProjectionRegistry.PROGRESS_TICKS_PER_FRAME != 0) {
+        // 终态由可靠回执和视图收口，不在其后补发会重新点亮 HUD 的运行帧。
+        if (stage == Stage.DONE) {
             return;
         }
+        boolean restoring = stage == Stage.ROLLBACK;
+        ProgressStage phase = restoring
+            ? (rollbackDataPass ? ProgressStage.ROLLBACK_FINALIZE : ProgressStage.ROLLBACK)
+            : ProgressStage.REMOVE;
+        long total = restoring ? originals.size() : cursor.getVolume();
+        long done = restoring ? total - originalIndex - 1L : positionIndex;
+        projection.setProgress(done, total);
+        if (phase == lastProgressStage && stalled == lastProgressWaiting
+            && ++progressTicks < ServerProjectionRegistry.PROGRESS_TICKS_PER_FRAME) {
+            return;
+        }
+        progressTicks = 0;
+        lastProgressStage = phase;
+        lastProgressWaiting = stalled;
         BlueprintPlacementNetwork.broadcastProgress(new Progress(
-            projection.getId(), positionIndex, cursor.getVolume()));
+            projection.getId(), phase, done, total, phase.isPreparing() ? 0L : -1L, stalled));
     }
 
     private boolean matchesDesired(PlacementSlot slot, int x, int y, int z) {

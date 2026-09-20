@@ -1213,14 +1213,15 @@ public final class ServerProjectionRegistry {
      * 否则玩家只能等客户端超时而服务端毫无痕迹。</p>
      */
     /**
-     * 操作回执的<b>帧种类</b>：只有填充有受理帧。
+     * 操作回执的帧种类：填充、移除、移动是异步作业，成功接下时只发送受理帧。
      *
-     * <p>填充是长事务（受理与终态之间隔着几十个 tick），玩家按下按钮的瞬间需要一个即时答复；
-     * 其余四个操作即时完成，它们的首帧就是终态帧。帧种类由操作码决定，调用点不必各自判断。</p>
+     * <p>取消与再编辑即时完成；请求拒绝也在本次请求内收口。不能把异步作业的成功受理
+     * 标成已完成，否则世界还在处理时客户端就会提示结束。</p>
      */
     private static Receipt operationReceipt(Operation operation, Status status, long projectionId) {
         // 只有"已接下并开始执行"才是受理帧；拒绝同样是终态（这次操作到此结束，不会再发第二帧）
-        return operation == Operation.FILL && status == Status.SUCCESS
+        return status == Status.SUCCESS
+            && (operation == Operation.FILL || operation == Operation.REMOVE || operation == Operation.MOVE)
             ? Receipt.operated(operation, status, projectionId)
             : Receipt.settled(operation, status, projectionId, ResultDetail.none());
     }
@@ -1653,14 +1654,7 @@ public final class ServerProjectionRegistry {
     // 才能在没有方块注册表的纯 JVM 里跑完整条流水线。生产代码只有 fill 一个构造点；
     static final class BuildJob implements ProjectionJob {
 
-        /**
-         * 建造执行的相位（内部状态机）。
-         *
-         * <p><b>相位码已下线</b>：投影模型不再向客户端发"作业阶段"——投影状态（待填充 / 建造中 /
-         * 已完成）加进度（已推进格数 / 总格数）已经表达"建到哪了"。此前每个相位带一个显式线上码
-         * 是因为它会随进度帧与终态定位载荷发给客户端；现在两条通道都不再带它，留着码表只会是一张
-         * 没有产生点的跨端契约（还要求客户端同步维护文案键）。相位本身仍是内部推进的唯一控制面。</p>
-         */
+        /** 建造执行相位：控制事务顺序；同名观测阶段只用于解释读数，不驱动迁移。 */
         enum Stage {
             PREFLIGHT,
             SNAPSHOT,
@@ -1761,7 +1755,7 @@ public final class ServerProjectionRegistry {
         /**
          * 首个失败相位：<b>只用于日志与用例诊断</b>。
          *
-         * <p>它不再发给客户端（阶段码已下线，见 {@link Stage}），但服务端排障需要它——
+         * <p>首个失败相位保留在服务端诊断；实时阶段只描述当前工作——
          * 同一条 {@code PLACEMENT_FAILED} 出在读世界、写世界还是收口，运维的动作完全不同。</p>
          */
         private Stage failureStage;
@@ -1787,6 +1781,7 @@ public final class ServerProjectionRegistry {
         private long actionableSlots;
         private int unsupportedSkipped;
         private Stage lastProgressStage;
+        private boolean lastProgressWaiting;
         private int progressTicks;
         /** 本批未推进一分格：区块供给还没轮到（供 {@code advanceStage} 提前退出用）。 */
         private boolean stalled;
@@ -1991,7 +1986,9 @@ public final class ServerProjectionRegistry {
          * 丢帧、跳号、乱序都不影响作业正确性（I4）：客户端只把它当读数。
          */
         private void publishProgress() {
-            if (stage == lastProgressStage) {
+            // 终态只走可靠回执/视图；不能在结算后再广播可丢帧使客户端复活。
+            if (stage == Stage.DONE) return;
+            if (stage == lastProgressStage && stalled == lastProgressWaiting) {
                 progressTicks++;
                 if (progressTicks < PROGRESS_TICKS_PER_FRAME) {
                     return;
@@ -1999,15 +1996,37 @@ public final class ServerProjectionRegistry {
             }
             progressTicks = 0;
             lastProgressStage = stage;
-            // 进度**同时**写回投影与广播 realtime 帧，两条通道各管一段：realtime 帧要求新鲜度、可丢；
-            // 投影表里的 done/total 是视图同步的内容，玩家重登或任何一次视图刷新后看到的就是它。
-            // 只广播不写回的话，视图里的进度永远是 0（第 53 路审查 I2 实测：面板恒显示 0/0）。
-            projection.setProgress(positionIndex, cursor.getVolume());
-            // 进度按**投影**上报（不再是"作业请求 id + 阶段"）：多投影并存时，读数必须能归属到
-            // 具体投影，客户端面板才能把进度画到正确的那一行。阶段码不再上线——投影状态与总格数
-            // 足以表达"建到哪了"，多一个跨端阶段枚举只会多一处需要同步的契约。
-            BlueprintPlacementNetwork.broadcastProgress(new Progress(
-                projection.getId(), positionIndex, cursor.getVolume()));
+            lastProgressWaiting = stalled;
+            Progress reading = progressReading();
+            projection.setProgress(reading.getDone(), reading.getTotal());
+            BlueprintPlacementNetwork.broadcastProgress(reading);
+        }
+
+        /** 只读当前阶段的真实游标；快照的待修改数绝不能标成已放置。 */
+        Progress progressReading() {
+            BlueprintPlacementProtocol.ProgressStage phase =
+                BlueprintPlacementProtocol.ProgressStage.valueOf(stage.name());
+            long total;
+            long done;
+            switch (stage) {
+                case ROLLBACK:
+                case ROLLBACK_FINALIZE:
+                    total = originals.size();
+                    done = total - 1L - originalIndex;
+                    break;
+                case NOTIFY:
+                case ROLLBACK_VERIFY:
+                case ROLLBACK_NOTIFY:
+                    total = originals.size();
+                    done = originalIndex;
+                    break;
+                default:
+                    total = cursor.getVolume();
+                    done = positionIndex;
+                    break;
+            }
+            return new Progress(projection.getId(), phase, done, total,
+                phase.isPreparing() ? 0L : -1L, stalled);
         }
 
         /**

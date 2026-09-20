@@ -437,17 +437,45 @@ public class BlueprintPlacementProtocolTest {
      */
     @Test
     public void progressPayloadIsFixedSizeAndHeaderless() throws Exception {
-        byte[] payload = BlueprintPlacementProtocol.encodeProgressPayload(new Progress(9L, 512L, 4096L));
+        byte[] payload = BlueprintPlacementProtocol.encodeProgressPayload(new Progress(9L, BlueprintPlacementProtocol.ProgressStage.SNAPSHOT, 512L, 4096L, 0L, true));
         assertEquals(BlueprintPlacementProtocol.PROGRESS_PAYLOAD_BYTES, payload.length);
-        assertEquals(24, payload.length);
+        assertEquals(34, payload.length);
 
         Progress decoded = BlueprintPlacementProtocol.decodeProgressPayload(payload);
         assertEquals(9L, decoded.getProjectionId());
         assertEquals(512L, decoded.getDone());
         assertEquals(4096L, decoded.getTotal());
+        assertEquals(BlueprintPlacementProtocol.ProgressStage.SNAPSHOT, decoded.getStage());
+        assertEquals(0L, decoded.getPlaced());
+        assertTrue(decoded.isWaitingForChunks());
     }
 
-    /** 长度不符的进度载荷必须拒绝（它没有帧头，长度是唯一的自描述）。 */
+    @Test
+    public void progressRejectsInvalidStageFlagAndCounters() throws Exception {
+        byte[] payload = BlueprintPlacementProtocol.encodeProgressPayload(
+            new Progress(9L, BlueprintPlacementProtocol.ProgressStage.APPLY, 2L, 10L, -1L, false));
+        byte[] badStage = payload.clone();
+        badStage[8] = (byte) 255;
+        assertThrows(IOException.class, () -> BlueprintPlacementProtocol.decodeProgressPayload(badStage));
+        byte[] badFlag = payload.clone();
+        badFlag[badFlag.length - 1] = 2;
+        assertThrows(IOException.class, () -> BlueprintPlacementProtocol.decodeProgressPayload(badFlag));
+        byte[] negativeDone = payload.clone();
+        negativeDone[9] = (byte) 255;
+        assertThrows(IOException.class, () -> BlueprintPlacementProtocol.decodeProgressPayload(negativeDone));
+        assertThrows(IllegalArgumentException.class, () -> new Progress(
+            9L, BlueprintPlacementProtocol.ProgressStage.SNAPSHOT, 2L, 10L, 1L, false));
+        for (BlueprintPlacementProtocol.ProgressStage phase : BlueprintPlacementProtocol.ProgressStage.values()) {
+            Progress decoded = BlueprintPlacementProtocol.decodeProgressPayload(
+                BlueprintPlacementProtocol.encodeProgressPayload(new Progress(
+                    9L, phase, 3_000_000_000L, 4_000_000_000L, phase.isPreparing() ? 0 : -1, true)));
+            assertEquals(phase, decoded.getStage());
+            assertEquals(3_000_000_000L, decoded.getDone());
+            assertEquals(4_000_000_000L, decoded.getTotal());
+        }
+    }
+
+    /** 长度不符的进度载荷必须拒绝。 */
     @Test
     public void progressPayloadRejectsWrongLength() {
         assertThrows(IOException.class, ()

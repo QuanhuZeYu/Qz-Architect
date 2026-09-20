@@ -79,7 +79,12 @@ public final class ClientBlueprintPlacementController {
     private PlacementGhostStats ghostStats = PlacementGhostStats.EMPTY;
     /** 服务端权威的投影视图（观测域；只读，不驱动状态迁移）。 */
     private View projectionView;
-    private Progress placementProgress;
+    private final ProjectionProgressState progressState = new ProjectionProgressState();
+    private final club.heiqi.uilib.ui.reactive.Signal<String> buildProgressLine =
+        club.heiqi.uilib.ui.reactive.Signal.create("");
+    private boolean progressWasStale;
+    private String progressLanguage = "";
+    private net.minecraft.world.World progressWorld;
     private ResultDetail lastFailureDetail = ResultDetail.none();
     /**
      * 当前投影 id：面板上的「填充建造 / 取消投影」作用于它。
@@ -672,7 +677,8 @@ public final class ClientBlueprintPlacementController {
         session.beginSubmit(requestId);
         // 只清"这一次提交"的读数：投影视图与"当前投影"是服务端投影表的镜像，不属于本地会话
         // （清了会让刚创建的投影被忘掉，见 clearSession 的说明）
-        placementProgress = null;
+        progressState.select(currentProjectionId);
+        refreshBuildProgressLine();
         lastFailureDetail = ResultDetail.none();
         refreshScreen("qz_architect.placement.status.submitting");
         PlacementBounds bounds = session.getBounds();
@@ -746,6 +752,9 @@ public final class ClientBlueprintPlacementController {
         try {
             BlueprintPlacementNetwork.sendOperation(OperationRequest.fill(currentProjectionId, batchId));
             lastFillBatchId = batchId;
+            progressState.requested(currentProjectionId);
+            progressWorld = minecraft.theWorld;
+            refreshBuildProgressLine();
             refreshScreen("qz_architect.placement.status.filling");
         } catch (RuntimeException failure) {
             QzArchitect.LOG.error("Could not send the projection fill request", failure);
@@ -789,7 +798,8 @@ public final class ClientBlueprintPlacementController {
         }
         currentProjectionId = projectionId;
         // 进度是"当前投影"的读数：换了目标之后旧的进度不再适用，下一次 realtime 帧会补上新的
-        placementProgress = null;
+        progressState.select(currentProjectionId);
+        refreshBuildProgressLine();
     }
 
     // ------------------------------------------------------------------ 移动投影
@@ -1238,6 +1248,9 @@ public final class ClientBlueprintPlacementController {
             return;
         }
 
+        // 回执可能拒绝的是另一次操作；运行中的投影只由可靠视图终结，不能被请求拒绝隐藏。
+        progressState.receipt(receipt.getProjectionId());
+        refreshBuildProgressLine();
         // 操作回执：只做反馈，不改会话（会话在创建成功时就结束了）
         String key = PlacementStatusKeys.keyOf(receipt.getStatus());
         if (receipt.getStatus() == Status.SUCCESS) {
@@ -1266,6 +1279,10 @@ public final class ClientBlueprintPlacementController {
         if (view == null) {
             return;
         }
+        if (progressWorld != null && progressWorld != minecraft.theWorld) {
+            progressState.clear();
+            currentProjectionId = 0L;
+        }
         projectionView = view;
         if (currentProjectionId > 0L && !containsProjection(view, currentProjectionId)) {
             currentProjectionId = 0L;
@@ -1273,6 +1290,10 @@ public final class ClientBlueprintPlacementController {
         if (currentProjectionId <= 0L) {
             currentProjectionId = pickOwnProjection(view);
         }
+        progressWorld = minecraft.theWorld;
+        progressState.select(currentProjectionId);
+        progressState.updateView(view);
+        refreshBuildProgressLine();
     }
 
     /**
@@ -1305,15 +1326,42 @@ public final class ClientBlueprintPlacementController {
      *
      * <p>只接受当前投影的进度：多投影并存时，别的投影的读数不该覆盖面板上那一行。</p>
      *
-     * @param projectionId 投影 id
-     * @param done         已推进格数
-     * @param total        作用域总格数
+     * @param progress 当前阶段观测
      */
-    public void onProjectionProgress(long projectionId, long done, long total) {
-        if (projectionId != currentProjectionId) {
-            return;
+    public void onProjectionProgress(Progress progress, int sequence) {
+        if (minecraft.theWorld == null || minecraft.thePlayer == null) return;
+        if (progressState.receive(progress, sequence, System.nanoTime())) refreshBuildProgressLine();
+    }
+
+    public club.heiqi.uilib.ui.reactive.ReadableSignal<String> getBuildProgressLine() {
+        return buildProgressLine;
+    }
+
+    private void refreshBuildProgressLine() {
+        progressLanguage = minecraft.gameSettings.language;
+        progressWasStale = progressState.isStale(System.nanoTime());
+        Progress reading = progressState.reading();
+        String text = "";
+        if (reading != null) {
+            String stage = ClientFeedback.describe("qz_architect.placement.progress.stage."
+                + reading.getStage().name().toLowerCase(java.util.Locale.ROOT));
+            String activity = ClientFeedback.describe(progressWasStale
+                ? "qz_architect.placement.progress.stale"
+                : reading.isWaitingForChunks() ? "qz_architect.placement.progress.waiting_chunks"
+                : "qz_architect.placement.progress.latest");
+            String placed = reading.getStage().isPreparing()
+                ? ClientFeedback.describe("qz_architect.placement.progress.not_placed")
+                : reading.getPlaced() >= 0 ? ClientFeedback.describe(
+                    "qz_architect.placement.progress.placed", Long.valueOf(reading.getPlaced())) : "";
+            text = ClientFeedback.describe("qz_architect.placement.progress.detail",
+                Long.valueOf(reading.getProjectionId()), stage, Long.valueOf(reading.getDone()),
+                Long.valueOf(reading.getTotal()), activity, placed);
+        } else if (progressState.isAwaiting()) {
+            text = ClientFeedback.describe("qz_architect.placement.progress.awaiting", Long.valueOf(currentProjectionId));
+        } else if (progressState.isRequestPending()) {
+            text = ClientFeedback.describe("qz_architect.placement.progress.requested", Long.valueOf(currentProjectionId));
         }
-        placementProgress = new Progress(projectionId, done, total);
+        setIfChanged(buildProgressLine, text);
     }
 
     private static boolean containsProjection(View view, long projectionId) {
@@ -1337,7 +1385,7 @@ public final class ClientBlueprintPlacementController {
 
     /** @return 最近一次进度读数；无则 null */
     public Progress getPlacementProgress() {
-        return placementProgress;
+        return progressState.reading();
     }
 
     /** @return 最近一次回执的定位载荷 */
@@ -1347,9 +1395,20 @@ public final class ClientBlueprintPlacementController {
 
     @SubscribeEvent
     public void onClientTick(TickEvent.ClientTickEvent event) {
-        if (event.phase != TickEvent.Phase.END || session == null) {
-            return;
+        if (event.phase != TickEvent.Phase.END) return;
+        // 投影观测不属于编辑会话：提交/关屏后 session 为空，仍须检测断线与读数过期。
+        if (minecraft.theWorld == null || minecraft.thePlayer == null
+            || (progressWorld != null && minecraft.theWorld != progressWorld)) {
+            progressState.clear();
+            projectionView = null;
+            currentProjectionId = 0L;
+            progressWorld = null;
+            setIfChanged(buildProgressLine, "");
+        } else if (progressWasStale != progressState.isStale(System.nanoTime())
+            || !progressLanguage.equals(minecraft.gameSettings.language)) {
+            refreshBuildProgressLine();
         }
+        if (session == null) return;
         if (minecraft.theWorld != sessionWorld
             || minecraft.theWorld == null
             || minecraft.thePlayer == null
@@ -1635,7 +1694,8 @@ public final class ClientBlueprintPlacementController {
         sessionWorld = null;
         placementScreen = null;
         ghostStats = PlacementGhostStats.EMPTY;
-        placementProgress = null;
+        progressState.select(currentProjectionId);
+        refreshBuildProgressLine();
         lastFailureDetail = ResultDetail.none();
         // **不清投影视图与"当前投影"**：它们是服务端投影表的本地镜像，不是本地会话状态。
         // 清掉的话，刚创建成功的投影会立刻被自己忘掉，面板只能靠"视图第一项"重新猜一个目标

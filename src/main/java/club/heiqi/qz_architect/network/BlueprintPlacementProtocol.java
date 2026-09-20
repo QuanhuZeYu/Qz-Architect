@@ -85,8 +85,8 @@ public final class BlueprintPlacementProtocol {
     /** 归属者显示名的 UTF-8 字节上限。 */
     public static final int OWNER_NAME_MAX_BYTES = 64;
 
-    /** realtime 进度载荷的固定字节数：投影 id + 已完成 + 总量。 */
-    public static final int PROGRESS_PAYLOAD_BYTES = 24;
+    /** realtime 读数：投影 id、阶段、阶段已处理/总量、实际放置量、区块等待标记。 */
+    public static final int PROGRESS_PAYLOAD_BYTES = 34;
 
     private static final Charset UTF_8 = Charset.forName("UTF-8");
 
@@ -1111,35 +1111,60 @@ public final class BlueprintPlacementProtocol {
         }
     }
 
-    /** 建造进度（realtime 载荷，无帧头，可丢弃）。 */
-    public static final class Progress {
+    /** 阶段是观测语义，不驱动服务端事务；显式码不依赖枚举顺序。 */
+    public enum ProgressStage {
+        PREFLIGHT(1), SNAPSHOT(2), APPLY(3), FINALIZE(4), VERIFY(5), NOTIFY(6),
+        ROLLBACK(7), ROLLBACK_FINALIZE(8), ROLLBACK_VERIFY(9), ROLLBACK_NOTIFY(10),
+        REMOVE(11), MOVE(12);
 
+        private final int code;
+
+        ProgressStage(int code) {
+            this.code = code;
+        }
+
+        private static ProgressStage decode(int code) throws IOException {
+            for (ProgressStage stage : values()) {
+                if (stage.code == code) return stage;
+            }
+            throw new IOException("Unknown projection progress stage: " + code);
+        }
+
+        public boolean isPreparing() {
+            return this == PREFLIGHT || this == SNAPSHOT;
+        }
+    }
+
+    /** 阶段内处理读数；不能相加成总体百分比，回滚处理量也不是成功恢复量。 */
+    public static final class Progress {
         private final long projectionId;
+        private final ProgressStage stage;
         private final long done;
         private final long total;
+        private final long placed;
+        private final boolean waitingForChunks;
 
-        /**
-         * @param projectionId 投影 id
-         * @param done         已推进格数
-         * @param total        作用域总格数
-         */
-        public Progress(long projectionId, long done, long total) {
+        /** placed 为 -1 表示执行器没有真实放置计数，不能拿扫描量或待修改量冒充。 */
+        public Progress(long projectionId, ProgressStage stage, long done, long total,
+            long placed, boolean waitingForChunks) {
+            if (projectionId <= 0 || done < 0 || total < done || placed < -1
+                || (stage != null && stage.isPreparing() && placed != 0)) {
+                throw new IllegalArgumentException("Invalid projection progress counters");
+            }
             this.projectionId = projectionId;
+            this.stage = Objects.requireNonNull(stage, "stage");
             this.done = done;
             this.total = total;
+            this.placed = placed;
+            this.waitingForChunks = waitingForChunks;
         }
 
-        public long getProjectionId() {
-            return projectionId;
-        }
-
-        public long getDone() {
-            return done;
-        }
-
-        public long getTotal() {
-            return total;
-        }
+        public long getProjectionId() { return projectionId; }
+        public ProgressStage getStage() { return stage; }
+        public long getDone() { return done; }
+        public long getTotal() { return total; }
+        public long getPlaced() { return placed; }
+        public boolean isWaitingForChunks() { return waitingForChunks; }
     }
 
     /**
@@ -1593,8 +1618,11 @@ public final class BlueprintPlacementProtocol {
         ByteArrayOutputStream bytes = new ByteArrayOutputStream(PROGRESS_PAYLOAD_BYTES);
         DataOutputStream output = new DataOutputStream(bytes);
         output.writeLong(progress.getProjectionId());
+        output.writeByte(progress.getStage().code);
         output.writeLong(progress.getDone());
         output.writeLong(progress.getTotal());
+        output.writeLong(progress.getPlaced());
+        output.writeBoolean(progress.isWaitingForChunks());
         output.flush();
         byte[] payload = bytes.toByteArray();
         if (payload.length != PROGRESS_PAYLOAD_BYTES) {
@@ -1616,9 +1644,17 @@ public final class BlueprintPlacementProtocol {
         }
         DataInputStream input = new DataInputStream(new ByteArrayInputStream(payload));
         long projectionId = input.readLong();
+        ProgressStage stage = ProgressStage.decode(input.readUnsignedByte());
         long done = input.readLong();
         long total = input.readLong();
-        return new Progress(projectionId, done, total);
+        long placed = input.readLong();
+        int waiting = input.readUnsignedByte();
+        if (waiting > 1) throw new IOException("Invalid chunk waiting flag");
+        try {
+            return new Progress(projectionId, stage, done, total, placed, waiting == 1);
+        } catch (IllegalArgumentException invalid) {
+            throw new IOException("Invalid projection progress", invalid);
+        }
     }
 
     /**

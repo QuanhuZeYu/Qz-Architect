@@ -4,6 +4,7 @@ import java.io.File;
 
 import club.heiqi.qz_architect.client.BlueprintPreviewRenderer;
 import club.heiqi.qz_architect.client.CaptureStatusHud;
+import club.heiqi.qz_architect.client.BuildProgressHud;
 import club.heiqi.qz_architect.client.WorldModeHud;
 import club.heiqi.qz_architect.client.ClientBlueprintCaptureController;
 import club.heiqi.qz_architect.client.ClientBlueprintLimitSync;
@@ -28,6 +29,7 @@ public final class ClientProxy extends CommonProxy {
     private HudRegistration captureStatusHud;
     /** 世界内模式读数 HUD 的注册句柄（同上，常驻不重注册）。 */
     private HudRegistration worldModeHud;
+    private HudRegistration buildProgressHud;
 
     /**
      * 客户端偏好权威与公共初始化同批建立。
@@ -80,6 +82,7 @@ public final class ClientProxy extends CommonProxy {
             captureController.getStatusLine(), captureController.getSupplyLine());
         // 世界内模式的常驻读数：该模式不打开面板，坐标/尺寸/层只能从这里看
         worldModeHud = WorldModeHud.register(placementController.getWorldModeLine());
+        buildProgressHud = BuildProgressHud.register(placementController.getBuildProgressLine());
         limitSync = new ClientBlueprintLimitSync(Minecraft.getMinecraft());
         limitSync.register();
     }
@@ -168,9 +171,9 @@ public final class ClientProxy extends CommonProxy {
     }
 
     @Override
-    public void onProjectionProgress(long projectionId, long done, long total) {
+    public void onProjectionProgress(BlueprintPlacementProtocol.Progress progress, int sequence) {
         if (placementController != null) {
-            placementController.onProjectionProgress(projectionId, done, total);
+            placementController.onProjectionProgress(progress, sequence);
         }
     }
 

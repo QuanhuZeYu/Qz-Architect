@@ -1,7 +1,6 @@
 package club.heiqi.qz_architect.blueprint.placement;
 
 import java.io.IOException;
-import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.Map;
 
@@ -19,7 +18,10 @@ import java.util.Map;
  *
  * <p><b>页的生命周期</b>：记录顺序追加，一页写满就转下一页。驻留页被挤出时整页序列化后追加到
  * 文件尾，并把页号 → 文件偏移记进一张内存索引（每页一条，规模 = 记录数 / 页大小）；再被访问时整页
- * 读回。</p>
+ * 读回。已有有效溢出副本的页只读淘汰时直接释放，不重复编码和写盘；只有追加改变了页内容，
+ * 才使旧副本失效并在下次淘汰时重新写出。</p>
+ *
+ * <p>记录以追加时的值为准，调用方不得修改已追加或取回的记录对象；本表没有原地更新语义。</p>
  *
  * <p><b>溢出过的页可能被再次写入</b>：最新页在写满之前就可能被挤出（读路径的腾位会选"最久未访问"，
  * 而它可能正是当前正在追加的那一页）。因此 {@code add} 在重建页之前**必须**先查该页是否已溢出：
@@ -54,7 +56,7 @@ public final class PagedRecordStore<T> implements AutoCloseable {
         /**
          * 追加一页。
          *
-         * @param pageIndex 页号（单调递增，永不复写）
+         * @param pageIndex 页号（部分页续写后可再次追加新副本，不覆盖旧字节）
          * @param page      序列化后的整页字节
          * @return 该页在载体中的偏移（供读回）
          * @throws IOException 写失败
@@ -82,7 +84,7 @@ public final class PagedRecordStore<T> implements AutoCloseable {
     private final Map<Long, Object[]> resident;
 
     /**
-     * 已溢出页的载体偏移，按<b>页号下标</b>存放；{@link #NO_SPILL} 表示该页尚未溢出。
+     * 已溢出页的载体偏移，按<b>页号下标</b>存放；{@link #NO_SPILL} 表示该页没有有效溢出副本。
      *
      * <p><b>为什么不是 HashMap</b>：页索引的条目数与"记录总数 / 页大小"同阶，而记录总数可以极大。
      * 按本仓新立的"内存门槛须给可复算证据"口径实算：现上限（16.7M 格）下两张 HashMap 约 6 MB、
@@ -97,7 +99,7 @@ public final class PagedRecordStore<T> implements AutoCloseable {
     private long spilledBytes;
     private boolean closed;
 
-    /** {@link #spilledOffsets} 中"该页尚未溢出"的标记（偏移 0 是合法偏移，故用 -1）。 */
+    /** {@link #spilledOffsets} 中"无有效副本"的标记（偏移 0 是合法偏移，故用 -1）。 */
     private static final long NO_SPILL = -1L;
 
     /**
@@ -148,6 +150,11 @@ public final class PagedRecordStore<T> implements AutoCloseable {
                 : new Object[pageSize];
             makeRoomFor(pageIndex);
             resident.put(Long.valueOf(pageIndex), page);
+        }
+        // 部分页回读后续写会改变内容，旧偏移不能再作为干净页副本。
+        // 仅失效已有索引槽：新页原本就是 NO_SPILL，无需为了驻留页扩容溢出索引。
+        if (isSpilled(pageIndex)) {
+            setSpilledOffset(pageIndex, NO_SPILL);
         }
         page[offset] = record;
         size++;
@@ -230,7 +237,10 @@ public final class PagedRecordStore<T> implements AutoCloseable {
                 return;
             }
             Object[] page = resident.get(eldest);
-            spill(eldest.longValue(), page);
+            // 校验和回滚会多次顺序读整份账本；干净页已有有效副本，淘汰不应再编码/追加。
+            if (!isSpilled(eldest.longValue())) {
+                spill(eldest.longValue(), page);
+            }
             resident.remove(eldest);
         }
     }

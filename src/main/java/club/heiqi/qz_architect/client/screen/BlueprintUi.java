@@ -193,6 +193,16 @@ final class BlueprintUi {
         }));
     }
 
+    /** 多行文本按布局确定的容器宽折行，高度由字体度量决定。 */
+    static void bindWrapping(SceneRuntime rt, SceneNode container, SceneNode text) {
+        rt.bind(rt.layoutDoneSignal(), epoch -> Effect.untrack(() -> {
+            Object cached = container.getCachedLayout();
+            if (cached instanceof LayoutBox) {
+                text.setMaxTextWidth(Math.max(1, ((LayoutBox) cached).getWidth()));
+            }
+        }));
+    }
+
     /**
      * 钉控件外宽：构建期先给定值（父 ROW 首帧即可先验），此后只随「生效字号」变化重派生。
      *

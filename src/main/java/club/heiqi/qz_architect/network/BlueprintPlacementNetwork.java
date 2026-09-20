@@ -361,22 +361,20 @@ public final class BlueprintPlacementNetwork {
             return;
         }
         final byte[] payload = message.getPayload();
+        final int sequence = message.getSequence();
         context.runOnMainThread(new Runnable() {
 
             @Override
             public void run() {
-                dispatchProgress(payload);
+                dispatchProgress(payload, sequence);
             }
         });
     }
 
-    private static void dispatchProgress(byte[] payload) {
+    private static void dispatchProgress(byte[] payload, int sequence) {
         try {
             Progress progress = BlueprintPlacementProtocol.decodeProgressPayload(payload);
-            QzArchitect.proxy.onProjectionProgress(
-                progress.getProjectionId(),
-                progress.getDone(),
-                progress.getTotal());
+            QzArchitect.proxy.onProjectionProgress(progress, sequence);
         } catch (IOException | RuntimeException failure) {
             QzArchitect.LOG.warn("Discarding invalid Architect projection progress frame", failure);
         }

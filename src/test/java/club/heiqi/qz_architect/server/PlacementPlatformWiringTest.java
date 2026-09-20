@@ -815,6 +815,7 @@ public class PlacementPlatformWiringTest {
         ReceiptRecorder removed = new ReceiptRecorder();
         manager().operate(player, OperationRequest.of(id, Operation.REMOVE), removed);
         assertEquals("移除必须被受理", Status.SUCCESS, removed.status());
+        assertFalse("异步移除刚接下时不能宣称已完成", removed.receipt.isSettled());
         assertEquals("受理后投影进入移除中", ProjectionState.REMOVING,
             projectionsOf(manager()).get(Long.valueOf(id)).getState());
         assertFalse("受理后必须有在途作业", jobsOf(manager()).isEmpty());
@@ -825,6 +826,7 @@ public class PlacementPlatformWiringTest {
 
         assertNotNull("必须有终态回执", terminal.receipt);
         assertEquals(Operation.REMOVE, terminal.receipt.getOperation());
+        assertTrue("移除作业结束后才发终态", terminal.receipt.isSettled());
         assertEquals("身份解不出 ⇒ 不得宣称交付成功，按可重试的失败如实收口",
             Status.SERVER_STORAGE_UNAVAILABLE, terminal.receipt.getStatus());
         assertEquals("投影必须留在表里（删档会连同未交付余额一起销毁）", 1,
@@ -1123,6 +1125,7 @@ public class PlacementPlatformWiringTest {
         manager().operate(player, OperationRequest.move(
             id, 64, 64, 64, OrthogonalTransform.identity(), null), moved);
         assertEquals("不重叠的移动必须被受理", Status.SUCCESS, moved.status());
+        assertFalse("异步移动刚接下时不能宣称已完成", moved.receipt.isSettled());
         assertEquals("受理后投影进入移动中", ProjectionState.MOVING,
             projectionsOf(manager()).get(Long.valueOf(id)).getState());
 
@@ -1136,6 +1139,7 @@ public class PlacementPlatformWiringTest {
         assertEquals("移动前是待填充，移动后仍是待填充", ProjectionState.MARKED, after.getState());
         assertNotNull("必须有终态回执", terminal.receipt);
         assertEquals(Operation.MOVE, terminal.receipt.getOperation());
+        assertTrue("移动作业结束后才发终态", terminal.receipt.isSettled());
         assertEquals(Status.SUCCESS, terminal.receipt.getStatus());
     }
 
