@@ -461,8 +461,9 @@ public class BlueprintPlacementProtocolTest {
         assertEquals(512, overLimit.getExpected().length());
 
         // U+20000 是四字节码点。前缀取 509 而不是 510：正确宽度 509 + 4 = 513 > 512 必须丢；
-        // 若把四字节错算成三字节，509 + 3 = 512 恰好合格会被保留（长度 510、不标截断）——于是这条
-        // 断言同时钉住"整块丢弃"与"宽度算对"，用 510 则两种宽度下都会丢、没有区分力。
+        // 若把四字节错算成三字节，509 + 3 = 512 恰好合格、整串会被保留（码点数 510，Java length 511
+        // ——U+20000 占两个 UTF-16 单元；且不标截断）——于是这条断言同时钉住"整块丢弃"与"宽度算对"，
+        // 用 510 则两种宽度下都会丢、没有区分力。
         StringBuilder wide = new StringBuilder();
         for (int index = 0; index < 509; index++) {
             wide.append('a');
