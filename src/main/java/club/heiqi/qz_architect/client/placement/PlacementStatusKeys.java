@@ -72,8 +72,6 @@ public final class PlacementStatusKeys {
                 return "qz_architect.placement.result.world_changed";
             case SERVER_STORAGE_UNAVAILABLE:
                 return "qz_architect.placement.result.server_storage_unavailable";
-            case MOVE_OVERLAP:
-                return "qz_architect.placement.result.move_overlap";
             case ALREADY_BUILT:
                 return "qz_architect.placement.result.already_built";
             default:
@@ -135,7 +133,6 @@ public final class PlacementStatusKeys {
                 return "qz_architect.placement.result.projection_cancelled";
             case REEDIT:
                 return "qz_architect.placement.result.reedit_ok";
-            case REMOVE:
             case MOVE:
             default:
                 return "qz_architect.placement.result.operation_ok";
@@ -169,10 +166,6 @@ public final class PlacementStatusKeys {
                 return "qz_architect.placement.projection.state.building";
             case COMPLETE:
                 return "qz_architect.placement.projection.state.complete";
-            case REMOVING:
-                return "qz_architect.placement.projection.state.removing";
-            case MOVING:
-                return "qz_architect.placement.projection.state.moving";
             case SUPPLYING:
                 return "qz_architect.placement.projection.state.supplying";
             case CLOSING:

@@ -516,7 +516,6 @@ public class PlacementJobTest {
         RollbackNotice notice = notices.get(0);
         assertEquals("BUILD 停机是「中断未回滚」，不是「回滚完成」",
             RollbackNotice.Kind.INTERRUPTED_NOT_ROLLED_BACK, notice.getKind());
-        assertFalse("BUILD 绝不显示已回滚", notice.isIncomplete());
         assertTrue(notice.isInterruptedNotRolledBack());
         assertEquals("restoredBlocks 携带的是已确认装入并保留的格数",
             ((Number) readField(job, "placedBlocks")).longValue(), notice.getRestoredBlocks());
@@ -554,7 +553,6 @@ public class PlacementJobTest {
         RollbackNotice notice = job.rollbackImmediatelyForServerStop();
         assertNotNull("写过世界的 BUILD 停机必须给出告知", notice);
         assertEquals(RollbackNotice.Kind.INTERRUPTED_NOT_ROLLED_BACK, notice.getKind());
-        assertFalse("不得标记为回滚不完整", notice.isIncomplete());
         assertEquals("告知必须记在发起玩家名下", "tester", notice.getPlayerName());
         assertEquals("告知必须带上作用域坐标", 0, notice.getMinX());
         job.releaseResources();
@@ -601,7 +599,6 @@ public class PlacementJobTest {
         assertEquals("停机入口必须真的产出并落盘一条告知", 1, notices.size());
         assertEquals("BUILD 入口落下的是「中断未回滚」",
             RollbackNotice.Kind.INTERRUPTED_NOT_ROLLED_BACK, notices.get(0).getKind());
-        assertFalse("BUILD 绝不显示已回滚", notices.get(0).isIncomplete());
         job.releaseResources();
     }
 
@@ -1647,10 +1644,10 @@ public class PlacementJobTest {
         setField(world, ShellWorld.class, "provider", provider);
         installChunkWatcher(world, 10, 10);
 
-        PlacementChunkGate gate = PlacementChunkGate.open(world,
-            PlacementBounds.at(160, 64, 160, 1, 1, 1));
+        PlacementChunkGate gate = PlacementChunkGate.openWindow(world,
+            PlacementBounds.at(160, 64, 160, 1, 1, 1), 1);
         assertFalse("缺列时不得直接放行", gate.ready(160, 160));
-        gate.advance(false);
+        gate.advance();
         assertTrue("供给层加载后必须放行", gate.ready(160, 160));
 
         gate.releaseAll();
@@ -2037,10 +2034,12 @@ public class PlacementJobTest {
             world.notifications = new HashSet<String>();
             ShellPlayer player = player(server("tester"), world, "tester", 0);
             ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
-            Projection projection = groupProjection();
-            projection.moveTo(0, 64, 0, projection.getTransform(),
+            Projection seed = groupProjection();
+            Projection projection = new Projection(seed.getId(), seed.getOwnerId(), seed.getOwnerName(),
+                seed.getDimension(), 0, 64, 0, seed.getTransform(),
                 new club.heiqi.qz_architect.blueprint.placement.LayerOrder(axis,
-                    club.heiqi.qz_architect.blueprint.placement.LayerOrder.Direction.DESCENDING), null);
+                    club.heiqi.qz_architect.blueprint.placement.LayerOrder.Direction.DESCENDING),
+                seed.getMode(), seed.isForce(), seed.getQzbp(), seed.getCreatedAtMillis());
             RecordingModeAdapter adapter = new RecordingModeAdapter();
             jobCostResolver = CostSeamTestBridge.resolverWithItem(new Item().setUnlocalizedName("test:reverse_group"));
             BuildJob job = job(player, world, projection, groups, state -> new ResolvedState(SHELL_BLOCK, 0), adapter);

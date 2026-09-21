@@ -210,9 +210,17 @@ public final class ProjectionCodec {
         if ((projection.getState() == ProjectionState.CLOSING) != !projection.getClosingRecipient().isEmpty()) {
             throw new IOException("Closing state and responsibility must be present together");
         }
+        if (projection.getState() == ProjectionState.CLOSING) {
+            for (MaterialBuffer.Entry entry : projection.getBuffer().entries()) {
+                Long opening = projection.getClosingOpeningBalance().get(entry.getKey());
+                if (opening == null || entry.getAmount() > opening.longValue()) {
+                    throw new IOException("Closing debt exceeds its frozen responsibility");
+                }
+            }
+        }
     }
 
-    /** 持久化码显式冻结：删除状态时保留其解码含义，不压缩编号或复用旧码。 */
+    /** 持久化码显式冻结：删除状态时保留编码空位，不压缩编号或复用旧码。 */
     public static int stateCode(ProjectionState state) {
         switch (state) {
             case MARKED:
@@ -221,10 +229,6 @@ public final class ProjectionCodec {
                 return 1;
             case COMPLETE:
                 return 2;
-            case REMOVING:
-                return 3;
-            case MOVING:
-                return 4;
             case SUPPLYING:
                 return 5;
             case CLOSING:
@@ -242,10 +246,6 @@ public final class ProjectionCodec {
                 return ProjectionState.BUILDING;
             case 2:
                 return ProjectionState.COMPLETE;
-            case 3:
-                return ProjectionState.REMOVING;
-            case 4:
-                return ProjectionState.MOVING;
             case 5:
                 return ProjectionState.SUPPLYING;
             case 6:

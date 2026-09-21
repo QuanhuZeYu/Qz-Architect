@@ -75,7 +75,7 @@ public final class Projection {
     private long lastSupplyRequestId;
     private long lastBuildRequestId;
     private boolean buildAccepted;
-    /** 终结责任只在后续终结流程启用；本批仅冻结存档结构。 */
+    /** 终结责任随 CLOSING 持久化，剩余 B 始终欠同一取消者。 */
     private String closingRecipient = "";
     private long closingRequestId;
     private Map<MaterialKey, Long> closingOpeningBalance = Collections.emptyMap();
@@ -234,25 +234,11 @@ public final class Projection {
         this.total = total;
     }
 
-    /**
-     * 把投影搬到新位置（蓝图 §1.2 的「移动」）：锚点、姿态、全域层序与世界范围一起换。
-     *
-     * <p><b>为什么是一个方法而不是四个 setter</b>：锚点、姿态决定作用域，层序随参数一起提交；分开设置会让作用域在两次调用
-     * 之间短暂自相矛盾（改了锚点还没改姿态时，它既不是旧位置也不是新位置）。落盘与视图同步都读作用域，
-     * 因此必须一次性换掉。</p>
-     */
-    public void moveTo(
-        int originX,
-        int originY,
-        int originZ,
-        OrthogonalTransform transform,
-        LayerOrder layer,
-        PlacementBounds bounds) {
+    /** 锚点与边界同笔提交；平移不修改姿态、层序、预算或材料。 */
+    public void moveTo(int originX, int originY, int originZ, PlacementBounds bounds) {
         this.originX = originX;
         this.originY = originY;
         this.originZ = originZ;
-        this.transform = Objects.requireNonNull(transform, "transform");
-        this.layer = layer == null ? LayerOrder.DEFAULT : layer;
         this.bounds = bounds;
     }
 

@@ -41,8 +41,7 @@ public final class BlueprintPreviewRenderer {
     private static final float[] BOX_MARKED = { 1.00F, 0.85F, 0.35F };
     private static final float[] BOX_BUILDING = { 1.00F, 0.55F, 0.15F };
     private static final float[] BOX_COMPLETE = { 0.45F, 0.95F, 0.45F };
-    private static final float[] BOX_REMOVING = { 1.00F, 0.30F, 0.25F };
-    private static final float[] BOX_MOVING = { 0.80F, 0.55F, 1.00F };
+    private static final float[] BOX_CLOSING = { 1.00F, 0.30F, 0.25F };
 
     private static final float RED = 0.10F;
     private static final float GREEN = 0.78F;
@@ -185,10 +184,8 @@ public final class BlueprintPreviewRenderer {
                 return BOX_BUILDING;
             case COMPLETE:
                 return BOX_COMPLETE;
-            case REMOVING:
-                return BOX_REMOVING;
-            case MOVING:
-                return BOX_MOVING;
+            case CLOSING:
+                return BOX_CLOSING;
             default:
                 return BOX_MARKED;
         }

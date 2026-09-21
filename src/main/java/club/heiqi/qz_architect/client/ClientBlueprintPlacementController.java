@@ -719,7 +719,7 @@ public final class ClientBlueprintPlacementController {
     /**
      * 「取消投影」按钮：终结当前投影。
      *
-     * <p>取消<b>不动世界</b>（不变量 P4）：已建成的块留在原地，材料不退。归属者专属，非归属者会被
+     * <p>取消<b>不动世界</b>（不变量 P4）：已建成的块留在原地，只交付最终余额。归属者专属，非归属者会被
      * 服务端拒绝成 {@code OWNER_ONLY}。</p>
      */
     public void cancelProjection() {
@@ -729,7 +729,7 @@ public final class ClientBlueprintPlacementController {
         }
         try {
             BlueprintPlacementNetwork.sendOperation(
-                OperationRequest.of(currentProjectionId, Operation.CANCEL));
+                OperationRequest.cancel(currentProjectionId, Math.max(System.currentTimeMillis(), ++lastOperationRequestId)));
             refreshScreen("qz_architect.placement.status.cancelling");
         } catch (RuntimeException failure) {
             QzArchitect.LOG.error("Could not send the projection cancel request", failure);
@@ -831,7 +831,7 @@ public final class ClientBlueprintPlacementController {
         return moveBaseZ + moveOffsetZ;
     }
 
-    /** 「确认移动」：把目标锚点发给服务端（姿态与层规格原样带回）。 */
+    /** 「确认移动」：把目标锚点发给服务端（只传坐标）。 */
     public void submitMove() {
         if (!isMoving()) {
             return;
@@ -839,8 +839,7 @@ public final class ClientBlueprintPlacementController {
         long projectionId = movingProjectionId;
         try {
             BlueprintPlacementNetwork.sendOperation(OperationRequest.move(
-                projectionId, getMoveTargetX(), getMoveTargetY(), getMoveTargetZ(),
-                moveTransform));
+                projectionId, getMoveTargetX(), getMoveTargetY(), getMoveTargetZ()));
             clearMoveSession();
             refreshScreen("qz_architect.placement.status.moving_sent");
         } catch (RuntimeException failure) {
@@ -870,32 +869,10 @@ public final class ClientBlueprintPlacementController {
     }
 
     /**
-     * 「移除投影」按钮：清掉已建造的块并把材料掉落返还（蓝图 §1.2）。
+     * 「再编辑」按钮：仅将未受理 BUILD 的投影归一为 MARKED，不重开同一 id 的定义编辑会话。
      *
-     * <p>执行体走"流式匹配遍历作用域"（服务端不追踪已放置的块）：清扫与蓝图一致的格并置空，
-     * 材料按每种一堆掉在玩家位置。「移动」与它共用同一套匹配遍历机制；移动的入口见
-     * {@link #beginMove()}（进入移动模式 → d-pad 拨目标 → {@link #submitMove()} 提交）。</p>
-     */
-    public void removeProjection() {
-        if (currentProjectionId <= 0L) {
-            notifyFeedback(true, "qz_architect.placement.projection.none");
-            return;
-        }
-        try {
-            BlueprintPlacementNetwork.sendOperation(
-                OperationRequest.of(currentProjectionId, Operation.REMOVE));
-            refreshScreen("qz_architect.placement.status.removing");
-        } catch (RuntimeException failure) {
-            QzArchitect.LOG.error("Could not send the projection remove request", failure);
-            refreshScreen("qz_architect.placement.status.send_failed");
-        }
-    }
-
-    /**
-     * 「再编辑」按钮：把当前投影取回为可编辑（蓝图 §1.2）。
-     *
-     * <p>它不改世界也不动材料：已建造的方块留在原处、容器里的材料原样保留，只是把投影退回
-     * "待填充"并停掉在途执行器。归属者专属，非归属者会被服务端拒绝成 {@code OWNER_ONLY}。</p>
+     * <p>不改世界也不动材料；CLOSING 不允许此操作。归属者专属，非归属者会被服务端拒绝成
+     * {@code OWNER_ONLY}。</p>
      */
     public void reeditProjection() {
         if (currentProjectionId <= 0L) {

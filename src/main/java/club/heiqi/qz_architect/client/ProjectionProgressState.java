@@ -80,7 +80,7 @@ public final class ProjectionProgressState {
      *
      * <p><b>它挡什么</b>：只挡"<b>在删除之前产生、删除之后才到</b>"的回执——判据是<b>回执自己的
      * 观测序号</b>不大于墓碑（见 {@code receipt}）。序号比墓碑新的回执说明它产生于删除之后，
-     * 那不是迟到而是这次删除的后继事实，必须放行（成功的 REMOVE 正是"先广播删除清单、紧接着发终态回执"）。</p>
+     * 那不是迟到而是这次删除的后继事实，必须放行（成功的 CANCEL 正是"先广播删除清单、紧接着发终态回执"）。</p>
      *
      * <p><b>回收</b>：墓碑只在"删除它的那份清单仍是当前清单"期间有意义。{@code updateView} 采纳一份更新的
      * 清单时会连同回收它们——保留长度上界 = 最近一次清单删除掉的 id 数，与会话内删除总数无关
@@ -152,7 +152,7 @@ public final class ProjectionProgressState {
             updateSupplies(track, row, next.getRevision(), now);
             // **出现在被采纳的清单里 ⇒ 这份投影存在**：present 只有"清单列过它"这一个正向来源。
             // 但"存在"与"不存在"是同一件事的两面，必须**共用一个水位**才能互相排序——无条件置真会让一份
-            // 较旧、却恰好较新的含项清单把已经成立的"成功 REMOVE ⇒ 它不在了"翻转回来（本轮 astra 阻断 D2）。
+            // 较旧、却恰好较新的含项清单把已经成立的"成功 CANCEL ⇒ 它不在了"翻转回来（本轮 astra 阻断 D2）。
             // 因此这里与 finish 的负事实一样按 Track.presentRevision 比较：只有更新的事实能改写 present。
             adoptPresence(track, true, next.getRevision());
             if (outcome != null) {
@@ -299,7 +299,7 @@ public final class ProjectionProgressState {
                 return false;
             }
             // 墓碑：只挡"在删除之前产生、删除之后才到"的回执——判据是**回执自己的观测序号**。
-            // 不能拿全局清单水位来判：成功的 REMOVE 是"先广播删除清单、紧接着发终态回执"，
+            // 不能拿全局清单水位来判：成功的 CANCEL 是"先广播删除清单、紧接着发终态回执"，
             // 用清单水位会把那条**更新鲜**的终态一起吞掉（本轮 astra 阻断 B4，正常同序即可复现）
             Long tombstone = tombstones.get(Long.valueOf(receiptId));
             if (tombstone != null && receipt.getRevision() <= tombstone.longValue()) {
@@ -440,9 +440,9 @@ public final class ProjectionProgressState {
      * 就会把一份仍在跑的投影从操作目标里抹掉，而这里其实是知道的（本轮 astra 阻断 B3 的消费侧）。</p>
      *
      * <p><b>判据是"它出现在最近一次被采纳的清单里"</b>（{@link Track#present}），<b>不是"表里有条目"</b>：
-     * 运行记账也会建条目——一次已删除投影的 REMOVE 终态仍要保存运行结果，{@code requested} 也会为一次
+     * 运行记账也会建条目——一次已删除投影的 CANCEL 终态仍要保存运行结果，{@code requested} 也会为一次
      * 本机请求建档。保存运行结果不证明投影还存在，拿条目当存在会让控制器长期保留一个已经删掉的操作目标
-     * （先收到 REMOVE 终态、后收到删除清单的那条序列；本轮 astra 阻断 C2）。</p>
+     * （先收到 CANCEL 终态、后收到删除清单的那条序列；本轮 astra 阻断 C2）。</p>
      *
      * <p>条目被存在性屏障保下来（清单比该投影已知事实旧）时 {@code present} 保持上一次采信的值：
      * 屏障的作用正是"这份清单没资格宣布它消失"。</p>
@@ -472,7 +472,7 @@ public final class ProjectionProgressState {
         Collections.sort(ids);
         for (Long id : ids) {
             Track track = tracks.get(id);
-            // **只交付"存在"的投影**：一次成功 REMOVE 之后运行记账仍要留着（终态与首失败要可查），
+            // **只交付"存在"的投影**：一次成功 CANCEL 之后运行记账仍要留着（终态与首失败要可查），
             // 但列表 / 世界框 / 移动入口都不该再看到一个已经删掉的投影（本轮 astra 阻断 C2）
             if (track.readout != null && track.present) {
                 rows.add(withSupplies(track));
@@ -505,7 +505,7 @@ public final class ProjectionProgressState {
      * 建立或切换这条 track 所属的运行世代（跨世代清理）。
      *
      * <p><b>为什么要单独成一步</b>：换代本质是一次<b>状态清理</b>——跨世代的观测序号没有可比性，
-     * 上一世代的存在性负水位（成功 REMOVE 的终态、受理、读数都会抬高它）不能拿来裁决新世代的事实。
+     * 上一世代的存在性负水位（成功 CANCEL 的终态、受理、读数都会抬高它）不能拿来裁决新世代的事实。
      * 因此在"用世代内的水位裁决某个事实"之前，必须先对账这条 track 的 epoch；
      * 否则 {@code updateView} 会先按旧水位拒绝新世代第一条可靠含项清单，再被 reset 擦掉刚写下的正水位
      * （本轮 astra 阻断 E1：状态类已经接受新 epoch / 新 run / 新 readout，exists 与有效行却仍为空）。</p>
@@ -630,7 +630,7 @@ public final class ProjectionProgressState {
     /**
      * 改写"这份投影是否存在"，**只有比已记录的存在性事实更新时才生效**。
      *
-     * <p><b>它挡的是什么</b>：较旧的正事实（一份含该 id、但产生于成功 REMOVE 之前的清单）不得翻转
+     * <p><b>它挡的是什么</b>：较旧的正事实（一份含该 id、但产生于成功 CANCEL 之前的清单）不得翻转
      * 较新的负事实。判据是观测序号，与"清单整体是否比上一个清单新"无关——一份清单可以整体更新，
      * 其中某一行却仍然比该投影已知的生命周期事实旧。</p>
      *
@@ -711,12 +711,12 @@ public final class ProjectionProgressState {
         track.revision = -1L;
         track.receivedAt = 0L;
         track.requestPending = false;
-        // **成功的 REMOVE 说明这份投影已经被移除了**：它是"存在性"的反面证据，而不是"它还在"的证据。
+        // **成功的 CANCEL 说明这份投影已经被移除了**：它是"存在性"的反面证据，而不是"它还在"的证据。
         // 把这条终态当成存在事实，控制器就会长期保留一个已经删掉的操作目标——Fill 只检查 id>0 就发包，
         // 服务端对不存在的 id 只回 PROJECTION_NOT_FOUND 且不补清单，客户端也没有周期查询
         // （本轮 astra 阻断 C2：此前的实现把终态一律当成存在性事实，正是这条缺陷）。
         if (outcome.getPhase() == RunPhase.DONE
-            && outcome.getIdentity().getOperation() == Operation.REMOVE.getCode()) {
+            && outcome.getIdentity().getOperation() == Operation.CANCEL.getCode()) {
             adoptPresence(track, false, revision);
         }
     }
@@ -845,12 +845,6 @@ public final class ProjectionProgressState {
         if (state == ProjectionState.BUILDING) {
             return operation == Operation.BUILD.getCode();
         }
-        if (state == ProjectionState.REMOVING) {
-            return operation == Operation.REMOVE.getCode();
-        }
-        if (state == ProjectionState.MOVING) {
-            return operation == Operation.MOVE.getCode();
-        }
         return false;
     }
 
@@ -868,8 +862,7 @@ public final class ProjectionProgressState {
     }
 
     private static boolean isInFlight(ProjectionState state) {
-        return state == ProjectionState.BUILDING
-            || state == ProjectionState.REMOVING || state == ProjectionState.MOVING;
+        return state == ProjectionState.BUILDING;
     }
 
     /** 一份投影的运行观测状态；{@code epochInitialized} 为假时 {@code attempt} 不参与比较。 */
@@ -940,7 +933,7 @@ public final class ProjectionProgressState {
          * 该投影是否出现在<b>最近一次被采纳的清单</b>里；只有 {@code updateView} 会置真。
          *
          * <p><b>为什么不能拿"表里有条目"当"投影存在"</b>：运行记账也会建条目——一次已删除投影的
-         * REMOVE 终态仍要保存运行结果，{@code requested} 也会为一次本机请求建档。<b>保存运行结果
+         * CANCEL 终态仍要保存运行结果，{@code requested} 也会为一次本机请求建档。<b>保存运行结果
          * 不证明投影还存在</b>，把两者混同会让控制器长期保留一个已经删掉的操作目标
          * （本轮 astra 阻断 C2）。</p>
          */
@@ -949,7 +942,7 @@ public final class ProjectionProgressState {
          * {@link #present} 最后一次被改写时的观测序号；-1 ＝ 还没有任何存在性事实。
          *
          * <p><b>为什么存在性也要水位</b>：它是"在 / 不在"这一个事实的两种取值，必须能比较新旧。
-         * 没有它时，清单行无条件置真 ⇒ 一份"比上一次清单新、却比成功 REMOVE 终态旧"的含项清单
+         * 没有它时，清单行无条件置真 ⇒ 一份"比上一次清单新、却比成功 CANCEL 终态旧"的含项清单
          * 能把负事实翻回正事实，已删除的投影连同有效行与操作目标一起复活（本轮 astra 阻断 D2）。</p>
          *
          * <p>它与 {@link #presenceRevision} 分工不同：后者是"清单有没有资格清退 / 删除这条 track"的屏障，

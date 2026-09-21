@@ -198,10 +198,8 @@ public class BlueprintPlacementProtocolTest {
     public void everyOperationRoundTrips() throws Exception {
         assertEquals(
             Operation.CANCEL,
-            roundTrip(OperationRequest.of(7L, Operation.CANCEL)).getOperation());
-        assertEquals(
-            Operation.REMOVE,
-            roundTrip(OperationRequest.of(7L, Operation.REMOVE)).getOperation());
+            roundTrip(OperationRequest.cancel(7L, 12L)).getOperation());
+        assertThrows(IOException.class, () -> Operation.fromCode(3));
         assertEquals(
             Operation.REEDIT,
             roundTrip(OperationRequest.of(7L, Operation.REEDIT)).getOperation());
@@ -212,12 +210,12 @@ public class BlueprintPlacementProtocolTest {
         assertEquals(1234L, fill.getRequestId());
 
         OperationRequest move = roundTrip(OperationRequest.move(
-            7L, 1, 2, 3, OrthogonalTransform.quarterTurnX()));
+            7L, 1, 2, 3));
         assertEquals(Operation.MOVE, move.getOperation());
         assertEquals(1, move.getOriginX());
         assertEquals(2, move.getOriginY());
         assertEquals(3, move.getOriginZ());
-        assertEquals(OrthogonalTransform.quarterTurnX(), move.getTransform());
+        assertEquals(12L, roundTrip(OperationRequest.cancel(7L, 12L)).getRequestId());
     }
 
     /** BUILD 的请求号必须为正：0 表示"没有批次"，幂等键会因此退化成"投影 id 单键"。 */
@@ -235,7 +233,7 @@ public class BlueprintPlacementProtocolTest {
     /** 投影 id 必须为正。 */
     @Test
     public void operationRejectsNonPositiveProjectionId() {
-        assertThrows(IllegalArgumentException.class, () -> OperationRequest.of(0L, Operation.CANCEL));
+        assertThrows(IllegalArgumentException.class, () -> OperationRequest.cancel(0L, 1L));
     }
 
     // ------------------------------------------------------------------ 回执
@@ -570,7 +568,7 @@ public class BlueprintPlacementProtocolTest {
         assertEquals(1, Operation.FILL.getCode());
         assertEquals(6, Operation.BUILD.getCode());
         assertEquals(2, Operation.CANCEL.getCode());
-        assertEquals(3, Operation.REMOVE.getCode());
+        assertThrows(IOException.class, () -> Operation.fromCode(3));
         assertEquals(4, Operation.REEDIT.getCode());
         assertEquals(5, Operation.MOVE.getCode());
         for (Operation operation : Operation.values()) {
@@ -1266,7 +1264,7 @@ public class BlueprintPlacementProtocolTest {
             assertThrows(IOException.class, () -> BlueprintPlacementProtocol.decodeCreate(old));
         }
         byte[] move = BlueprintPlacementProtocol.encodeOperation(OperationRequest.move(
-            7L, 1, 2, 3, OrthogonalTransform.identity()));
+            7L, 1, 2, 3));
         byte[] oldMove = Arrays.copyOf(move, move.length + 10);
         assertThrows(IOException.class, () -> BlueprintPlacementProtocol.decodeOperation(oldMove));
     }

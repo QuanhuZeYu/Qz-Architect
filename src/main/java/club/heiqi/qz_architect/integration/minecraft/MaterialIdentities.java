@@ -140,14 +140,17 @@ public final class MaterialIdentities {
      * 还回去"。降级成无 NBT 的堆等于丢掉附魔 / 自定义名，而调用方会把这当成"已交付"并把责任从容器
      * 里扣掉——那是真实丢物。返回 null 让调用方不扣账、责任留在容器里。</p>
      *
-     * <p><b>需求侧指纹反解失败仍降级为无 NBT 的堆并记 WARN</b>：把带内容的容器退成空容器是信息损失，
-     * 但整条材料丢掉更糟；两种结果都要能从日志里看到发生过什么。</p>
+     * <p><b>需求侧指纹反解失败同样保留责任</b>：无法还原完整身份时不能降级交付后销账。</p>
      *
      * @param key   容器身份
      * @param count 数量（&gt; 0）
      * @return 物品堆；身份无法还原成物品、或精确堆指纹损坏时返回 null（本方法已记 ERROR）
      */
     public static ItemStack toStack(MaterialKey key, long count) {
+        if (count <= 0L || count > Integer.MAX_VALUE) {
+            QzArchitect.LOG.error("终结数量超出单堆 int 表示范围，保留责任: " + count + "x " + key);
+            return null;
+        }
         Object resolved;
         try {
             resolved = Item.itemRegistry.getObject(key.getName());
@@ -162,7 +165,7 @@ public final class MaterialIdentities {
             return null;
         }
         ItemStack stack = new ItemStack(
-            (Item) resolved, (int) Math.min(count, (long) Integer.MAX_VALUE), key.getDamage());
+            (Item) resolved, (int) count, key.getDamage());
         String fingerprint = key.getNbtFingerprint();
         if (fingerprint == null) {
             return stack;
@@ -182,8 +185,8 @@ public final class MaterialIdentities {
         }
         NBTTagCompound tag = parseFingerprint(fingerprint);
         if (tag == null) {
-            QzArchitect.LOG.warn("Blueprint material " + key.getName()
-                + " carried NBT that could not be parsed back; returning the plain item");
+            QzArchitect.LOG.error("无法还原材料 NBT，保留完整身份责任: " + key);
+            return null;
         } else {
             stack.setTagInfo(RequiredItemStack.BLOCK_ENTITY_TAG, tag);
         }

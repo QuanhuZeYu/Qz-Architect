@@ -220,7 +220,7 @@ public class ProjectionProgressStateTest {
 
     private static final int BUILD = Operation.BUILD.getCode();
     private static final int MOVE = Operation.MOVE.getCode();
-    private static final int REMOVE = Operation.REMOVE.getCode();
+    private static final int REMOVE = Operation.CANCEL.getCode();
 
     @Test
     public void rejectedRequestDoesNotHideActiveJobAndViewEndsIt() {
@@ -296,14 +296,8 @@ public class ProjectionProgressStateTest {
         assertTrue(state.receive(fillFrame(1L, BUILD_RUN, ProgressStage.APPLY, 2), 1, 0));
         // 接管请求回执同样没有运行身份，不能封住新作业
         assertFalse(state.receipt(Receipt.operated(Operation.BUILD, Status.STATE_NOT_ALLOWED, 1L)));
-        // 搬运是另一次运行：受理序号前进，旧身份立刻失效
-        state.updateView(view(ProjectionState.MOVING, MOVE_RUN));
+        state.updateView(view(ProjectionState.CLOSING, REMOVE_RUN));
         assertFalse(state.receive(fillFrame(1L, BUILD_RUN, ProgressStage.APPLY, 3), 2, 1));
-        assertTrue(state.receive(moveFrame(1L, MOVE_RUN, ProgressStage.MOVE, 2), 3, 2));
-        assertTrue(state.receive(moveFrame(1L, MOVE_RUN, ProgressStage.ROLLBACK, 1), 4, 3));
-        // 移除又是另一次运行
-        state.updateView(view(ProjectionState.REMOVING, REMOVE_RUN));
-        assertTrue(state.receive(removeFrame(1L, REMOVE_RUN, ProgressStage.REMOVE, 2), 5, 4));
         // 视图里再没有这份投影：它的状态一并丢弃
         state.updateView(new View(Collections.<ProjectionReadout>emptyList(), nextRevision()));
         assertNull(state.reading());
@@ -450,20 +444,6 @@ public class ProjectionProgressStateTest {
         assertNotNull("可靠视图本身就是一次有效读数，HUD 不该干等 realtime", state.reading());
         assertFalse(state.isAwaiting());
         assertFalse(state.isStale(0L));
-    }
-
-    /** 同一投影连续两次同类变更必须得到不同身份（移除与移动没有批次号可退）。 */
-    @Test
-    public void consecutiveRunsOfTheSameChangeGetDistinctIdentities() {
-        ProjectionProgressState state = new ProjectionProgressState();
-        state.select(1L);
-        state.updateView(view(ProjectionState.MOVING, MOVE_RUN));
-        RunSnapshot first = moveFrame(1L, MOVE_RUN, ProgressStage.MOVE, 4);
-        assertTrue(state.receive(first, 600, 0));
-        state.updateView(view(ProjectionState.MOVING, MOVE_RUN_2));
-        assertNotSame(first, state.reading());
-        assertFalse("上一次移动的帧即使序号更新也必须被拒", state.receive(first, 601, 1));
-        assertTrue(state.receive(moveFrame(1L, MOVE_RUN_2, ProgressStage.MOVE, 5), 602, 2));
     }
 
     @Test
@@ -673,8 +653,7 @@ public class ProjectionProgressStateTest {
      * 服务端本来就给视图与其中快照发同一个 revision（见 {@link #snapshotAt} 的说明）。</p>
      */
     private static View viewAtEpoch(long revision, ProjectionState state, long attempt, int epoch) {
-        int operation = state == ProjectionState.REMOVING ? REMOVE
-            : state == ProjectionState.MOVING ? MOVE : BUILD;
+        int operation = state == ProjectionState.CLOSING ? REMOVE : BUILD;
         RunSnapshot run = snapshotAt(epoch, 1L, operation, attempt, ProgressStage.PREFLIGHT, 0, revision);
         return new View(Collections.singletonList(row(1L, state, attempt, epoch, run, null)), revision);
     }
@@ -706,10 +685,7 @@ public class ProjectionProgressStateTest {
         if (state == ProjectionState.BUILDING) {
             return snapshot(epoch, id, BUILD, attempt, ProgressStage.PREFLIGHT, 0);
         }
-        if (state == ProjectionState.MOVING) {
-            return snapshot(epoch, id, MOVE, attempt, ProgressStage.PREFLIGHT, 0);
-        }
-        if (state == ProjectionState.REMOVING) {
+        if (state == ProjectionState.CLOSING) {
             return snapshot(epoch, id, REMOVE, attempt, ProgressStage.PREFLIGHT, 0);
         }
         return null;
@@ -907,14 +883,14 @@ public class ProjectionProgressStateTest {
     public void aFreshTerminalSurvivesTheDeletionTombstone() {
         ProjectionProgressState state = new ProjectionProgressState();
         state.select(1L);
-        state.updateView(view(ProjectionState.REMOVING, REMOVE_RUN));
+        state.updateView(view(ProjectionState.CLOSING, REMOVE_RUN));
         long deleteRevision = nextRevision();
         assertTrue(state.updateView(
             new View(Collections.<ProjectionReadout>emptyList(), deleteRevision)));
         RunOutcome removed = new RunOutcome(new RunIdentity(EPOCH, 1L, REMOVE, REMOVE_RUN),
             RunPhase.DONE, Status.SUCCESS, ResultDetail.none(), RunCounters.unknown());
         assertTrue("成功 REMOVE 的终态反馈不得被墓碑吞掉",
-            state.receipt(Receipt.settled(Operation.REMOVE, 1L, removed, deleteRevision + 1)));
+            state.receipt(Receipt.settled(Operation.CANCEL, 1L, removed, deleteRevision + 1)));
         assertNotNull("终态原因与首失败必须可查", state.outcome());
     }
 
@@ -982,7 +958,7 @@ public class ProjectionProgressStateTest {
     /**
      * astra 阻断 C2：**有运行记账不等于投影存在**。
      *
-     * <p>真实序列（顺序无需乱序）：REMOVING 清单 → 成功 REMOVE 的终态 → 删除清单。
+     * <p>真实序列（顺序无需乱序）：CLOSING 清单 → 成功 REMOVE 的终态 → 删除清单。
      * 终态证明"这次移除完成了"，也就是该投影**已经被删掉**；若把它当成存在事实并抬高存在性屏障，
      * 随后那份删除清单就会被挡下，控制器于是长期保留一个死目标。</p>
      */
@@ -994,11 +970,11 @@ public class ProjectionProgressStateTest {
         long deletionView = nextRevision();
         long terminal = nextRevision();
         state.updateView(new View(Collections.singletonList(
-            row(1L, ProjectionState.REMOVING, REMOVE_RUN)), removingView));
+            row(1L, ProjectionState.CLOSING, REMOVE_RUN)), removingView));
         assertTrue("在途投影存在", state.exists(1L));
         RunOutcome removed = new RunOutcome(new RunIdentity(EPOCH, 1L, REMOVE, REMOVE_RUN),
             RunPhase.DONE, Status.SUCCESS, ResultDetail.none(), RunCounters.unknown());
-        assertTrue(state.receipt(Receipt.settled(Operation.REMOVE, 1L, removed, terminal)));
+        assertTrue(state.receipt(Receipt.settled(Operation.CANCEL, 1L, removed, terminal)));
         assertFalse("成功 REMOVE 之后投影不再存在", state.exists(1L));
         // 删除清单后到：它比终态旧，存在性屏障保住了运行记账（终态与首失败仍可查）
         assertTrue(state.updateView(new View(Collections.<ProjectionReadout>emptyList(), deletionView)));
@@ -1152,19 +1128,19 @@ public class ProjectionProgressStateTest {
         state.select(1L);
         long removingView = nextRevision();
         state.updateView(new View(Collections.singletonList(
-            row(1L, ProjectionState.REMOVING, REMOVE_RUN)), removingView));
+            row(1L, ProjectionState.CLOSING, REMOVE_RUN)), removingView));
         assertTrue(state.exists(1L));
         nextRevision();
         nextRevision();
         long terminal = nextRevision();
         RunOutcome removed = new RunOutcome(new RunIdentity(EPOCH, 1L, REMOVE, REMOVE_RUN),
             RunPhase.DONE, Status.SUCCESS, ResultDetail.none(), RunCounters.unknown());
-        assertTrue(state.receipt(Receipt.settled(Operation.REMOVE, 1L, removed, terminal)));
+        assertTrue(state.receipt(Receipt.settled(Operation.CANCEL, 1L, removed, terminal)));
         assertFalse("成功 REMOVE 之后不再存在", state.exists(1L));
 
         long oldContaining = terminal - 1L;
         assertTrue("它确实比上一份清单新，因此整份会被采纳",
-            state.updateView(viewAt(oldContaining, ProjectionState.REMOVING, REMOVE_RUN)));
+            state.updateView(viewAt(oldContaining, ProjectionState.CLOSING, REMOVE_RUN)));
         assertFalse("较旧的含项清单不得复活已删除的投影", state.exists(1L));
         assertEquals("有效清单里也不得重新出现它", 0, state.effectiveView().getProjections().size());
 
@@ -1177,7 +1153,7 @@ public class ProjectionProgressStateTest {
      * 新世代运行（epoch / run / readout）与存在性（exists / effectiveView），
      * 而不是先被上一世代的负水位拒绝、再被 reset 擦掉刚写下的水位。
      *
-     * <p>序列（序号固定，因为新世代的观测号本来就从自己那台服务端重新开始）：旧 epoch 的 REMOVING 清单
+     * <p>序列（序号固定，因为新世代的观测号本来就从自己那台服务端重新开始）：旧 epoch 的 CLOSING 清单
      * rev10 → 成功 REMOVE 的终态回执 rev100（存在性负水位 100）→ 新 epoch 的 BUILDING 清单 rev20。
      * rev20 高于上一个清单（10，因此整份被采纳），却低于旧世代的水位（100）。修复前：epoch / run /
      * readout 都已切到新世代，exists 仍为 false、有效行 0，要等第二份清单才恢复。</p>
@@ -1189,12 +1165,12 @@ public class ProjectionProgressStateTest {
     public void aNewEpochFirstReliableContainingViewEstablishesPresenceWithItsRun() {
         ProjectionProgressState state = new ProjectionProgressState();
         state.select(1L);
-        state.updateView(viewAtEpoch(10L, ProjectionState.REMOVING, REMOVE_RUN, EPOCH));
+        state.updateView(viewAtEpoch(10L, ProjectionState.CLOSING, REMOVE_RUN, EPOCH));
         assertTrue("前置：旧世代里它在途且存在", state.exists(1L));
         RunOutcome removed = new RunOutcome(new RunIdentity(EPOCH, 1L, REMOVE, REMOVE_RUN),
             RunPhase.DONE, Status.SUCCESS, ResultDetail.none(), RunCounters.unknown());
         assertTrue("前置：成功 REMOVE 的终态回执形成负水位 100",
-            state.receipt(Receipt.settled(Operation.REMOVE, 1L, removed, 100L)));
+            state.receipt(Receipt.settled(Operation.CANCEL, 1L, removed, 100L)));
         assertFalse("前置：旧世代已删除", state.exists(1L));
 
         int nextEpoch = EPOCH + 1;
@@ -1225,14 +1201,17 @@ public class ProjectionProgressStateTest {
     public void anOlderRemovalTerminalCannotEraseTheFirstReliableRowsPresence() {
         ProjectionProgressState state = new ProjectionProgressState();
         state.select(1L);
-        state.updateView(viewAtEpoch(10L, ProjectionState.REMOVING, REMOVE_RUN, EPOCH));
+        RunOutcome debt = new RunOutcome(new RunIdentity(EPOCH, 1L, REMOVE, REMOVE_RUN + 1),
+            RunPhase.FAILED, Status.SERVER_STORAGE_UNAVAILABLE, ResultDetail.none(), RunCounters.unknown());
+        state.updateView(new View(Collections.singletonList(row(1L, ProjectionState.CLOSING,
+            REMOVE_RUN + 1, EPOCH, null, debt)), 10L));
         assertTrue("前置：首个可靠行已建立存在性", state.exists(1L));
         assertEquals("前置：有效行已在", 1, state.effectiveView().getProjections().size());
 
         RunOutcome staleRemoved = new RunOutcome(new RunIdentity(EPOCH, 1L, REMOVE, REMOVE_RUN),
             RunPhase.DONE, Status.SUCCESS, ResultDetail.none(), RunCounters.unknown());
-        assertTrue("同一次运行的完成事实仍被采纳",
-            state.receipt(Receipt.settled(Operation.REMOVE, 1L, staleRemoved, 5L)));
+        assertFalse("旧尝试的终态不能替代较新的欠款事实",
+            state.receipt(Receipt.settled(Operation.CANCEL, 1L, staleRemoved, 5L)));
         assertTrue("较旧的成功 REMOVE 回执不得翻转更晚的含项清单事实", state.exists(1L));
         assertEquals("有效行也不得因此消失", 1, state.effectiveView().getProjections().size());
     }
@@ -1288,12 +1267,12 @@ public class ProjectionProgressStateTest {
     public void aNewEpochAbsenceViewCanRetireTheOldTrackOnceTheBarrierIsZeroed() throws Exception {
         ProjectionProgressState state = new ProjectionProgressState();
         state.select(1L);
-        // 上一世代：REMOVING 清单 rev10 建立 track，成功 REMOVE 的终态回执 rev100 把屏障抬到 100
-        state.updateView(viewAtEpoch(10L, ProjectionState.REMOVING, REMOVE_RUN, EPOCH));
+        // 上一世代：CLOSING 清单 rev10 建立 track，成功 REMOVE 的终态回执 rev100 把屏障抬到 100
+        state.updateView(viewAtEpoch(10L, ProjectionState.CLOSING, REMOVE_RUN, EPOCH));
         RunOutcome removed = new RunOutcome(new RunIdentity(EPOCH, 1L, REMOVE, REMOVE_RUN),
             RunPhase.DONE, Status.SUCCESS, ResultDetail.none(), RunCounters.unknown());
         assertTrue("前置：成功 REMOVE 的终态回执把旧世代屏障抬到 100",
-            state.receipt(Receipt.settled(Operation.REMOVE, 1L, removed, 100L)));
+            state.receipt(Receipt.settled(Operation.CANCEL, 1L, removed, 100L)));
 
         // 新世代首份含项清单 rev20：经 adoptEpoch 换代（reset 归零屏障）后重新声明存在
         int nextEpoch = EPOCH + 1;

@@ -2,6 +2,7 @@ package club.heiqi.qz_architect.server;
 
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
@@ -334,7 +335,7 @@ public class PlacementPlatformWiringTest {
         assertNotNull("创建持久受理后立即排独立预算", retainedBudget);
 
         ReceiptRecorder cancelled = new ReceiptRecorder();
-        manager().operate(player, OperationRequest.of(id, Operation.CANCEL), cancelled);
+        manager().operate(player, OperationRequest.cancel(id, 1L), cancelled);
 
         assertEquals(Status.SUCCESS, cancelled.status());
         assertTrue("取消后投影必须离开投影表", projectionsOf(manager()).isEmpty());
@@ -366,7 +367,7 @@ public class PlacementPlatformWiringTest {
                 new club.heiqi.qz_architect.integration.minecraft.material.MaterialCostAdapter() {
                     @Override public String id() { return "budget_test:throws"; }
                     @Override public String budgetSemanticSignature() {
-                        manager().operate(player, OperationRequest.of(id, Operation.CANCEL), cancelled);
+                        manager().operate(player, OperationRequest.cancel(id, 1L), cancelled);
                         assertEquals("重入不能在签名回调内同步删除", 0, cancelled.calls);
                         throw new IllegalStateException("signature computation failed");
                     }
@@ -512,9 +513,28 @@ public class PlacementPlatformWiringTest {
         assertTrue(demand.amounts().isEmpty());
     }
 
-    /** 真实 CANCEL 等跨 tick 结算后才回执、删档、释放；P2 仍销毁最终余额，不发物。 */
+    /** 真实 CANCEL 等跨 tick 结算后才交付最终 B、回执、删档与释放。 */
     @Test
     public void cancelWaitsForPendingBuildSettlementBeforeDeletingOrReleasing() throws Exception {
+        cancelPendingBuild(false, false, false);
+    }
+
+    @Test
+    public void acceptedCancelKeepsClosingWhenPlayerDiesDuringSettlement() throws Exception {
+        cancelPendingBuild(true, false, false);
+    }
+
+    @Test
+    public void acceptedCancelKeepsClosingWhenPlayerChangesDimensionDuringSettlement() throws Exception {
+        cancelPendingBuild(false, true, false);
+    }
+
+    @Test
+    public void acceptedCancelPersistsClosingOnServerStopWithoutDelivering() throws Exception {
+        cancelPendingBuild(false, false, true);
+    }
+
+    private void cancelPendingBuild(boolean dies, boolean changesDimension, boolean stops) throws Exception {
         File dir = temporaryDirectory();
         ShellWorld world = world(0, dir);
         ShellPlayer player = player(server("tester"), world, "tester", 0);
@@ -557,7 +577,7 @@ public class PlacementPlatformWiringTest {
         Path archive = ProjectionStore.directoryOf(dir).resolve(id + ".qzproj");
         byte[] beforeCancel = Files.readAllBytes(archive);
         ReceiptRecorder cancelled = new ReceiptRecorder();
-        manager().operate(player, OperationRequest.of(id, Operation.CANCEL), receipt -> {
+        manager().operate(player, OperationRequest.cancel(id, 1L), receipt -> {
             assertEquals("必须先退失败单元再给取消结果", 1L, job.counters().getRefunded());
             assertEquals("完整单元仍保留净消费", 1L, job.counters().getNetConsumed());
             cancelled.receipt(receipt);
@@ -579,17 +599,61 @@ public class PlacementPlatformWiringTest {
         assertEquals("结算期拒绝新的材料/安装操作", Status.STATE_NOT_ALLOWED, competing.status());
         // 请求取消后、判定前外界拆掉第二格：应按这一次读数退第二格，第一格不退。
         world.blocks.remove("1,64,0");
-        for (int tick = 0; tick < 64 && cancelled.calls == 0; tick++) {
-            manager().onServerTick(tick());
+        player.isDead = dies;
+        if (changesDimension) player.dimension = 1;
+        if (stops) {
+            manager().onServerStopping();
+            assertEquals("停机不发送旧会话取消回执", 0, cancelled.calls);
+            assertEquals("停机先收敛未决退款", 1L, job.counters().getRefunded());
+            assertEquals(1L, job.counters().getNetConsumed());
+        } else {
+            for (int tick = 0; tick < 64 && cancelled.calls == 0; tick++) {
+                manager().onServerTick(tick());
+            }
         }
-        assertEquals(Status.SUCCESS, cancelled.status());
-        assertEquals(1, cancelled.calls);
+        if (dies || changesDimension || stops) {
+            if (!stops) {
+                assertEquals(Status.WORLD_CHANGED, cancelled.status());
+                assertEquals(1, cancelled.calls);
+            }
+            assertEquals(ProjectionState.CLOSING, projection.getState());
+            assertEquals(1L, projection.getBuffer().amountOf(key));
+            assertTrue(world.spawnedEntities.isEmpty());
+            // 实读档案验证责任已落盘，不能仅凭内存 CLOSING 冒称持久。
+            invokeLoadProjections();
+            Projection restored = projectionsOf(manager()).get(Long.valueOf(id));
+            assertEquals(ProjectionState.CLOSING, restored.getState());
+            assertEquals(player.getUniqueID().toString(), restored.getClosingRecipient());
+            assertEquals(1L, restored.getClosingRequestId());
+            assertEquals(Long.valueOf(1L), restored.getClosingOpeningBalance().get(key));
+            assertEquals(1L, restored.getBuffer().amountOf(key));
+            player.isDead = false;
+            player.dimension = 0;
+            for (OperationRequest request : new OperationRequest[] { OperationRequest.build(id, 2L),
+                OperationRequest.supply(id, 2L, club.heiqi.qz_architect.blueprint.projection.SupplyMode.NORMAL),
+                OperationRequest.move(id, 50, 64, 0) }) {
+                ReceiptRecorder denied = new ReceiptRecorder();
+                manager().operate(player, request, denied);
+                assertEquals(Status.STATE_NOT_ALLOWED, denied.status());
+            }
+            manager().onServerTick(tick());
+            assertTrue("返回后也不得自动发物", world.spawnedEntities.isEmpty());
+            ReceiptRecorder retried = new ReceiptRecorder();
+            manager().operate(player, OperationRequest.cancel(id, 3L), retried);
+            assertEquals(Status.SUCCESS, retried.status());
+            assertTrue(restored.getBuffer().isEmpty());
+        } else {
+            assertEquals(Status.SUCCESS, cancelled.status());
+            assertEquals(0L, projection.getBuffer().amountOf(key));
+        }
+        assertEquals(stops ? 0 : 1, cancelled.calls);
         assertFalse(jobsOf(manager()).containsKey(Long.valueOf(id)));
         assertFalse(projectionsOf(manager()).containsKey(Long.valueOf(id)));
         assertFalse(Files.exists(archive));
         assertEquals("结算完成后才释放窗口", 0, supply.outstandingDemands());
         assertEquals("退款不改 S", Long.valueOf(7L), projection.getSuppliedTotals().get(key));
-        assertEquals("旧 CANCEL 销毁最终 B，不向玩家发物", 0, world.spawnedEntities.size());
+        assertEquals("内部返 B 只按最终余额交付一次，不按 lost 再提取", 1, world.spawnedEntities.size());
+        assertEquals(1, ((EntityItem) world.spawnedEntities.get(0)).getEntityItem().stackSize);
         assertEquals("保留完整单元现场", 1, world.blocks.size());
         for (int tick = 0; tick < 24; tick++) {
             manager().onServerTick(tick());
@@ -612,7 +676,7 @@ public class PlacementPlatformWiringTest {
         manager().create(owner, createRequest(0, false), created);
 
         ReceiptRecorder rejected = new ReceiptRecorder();
-        manager().operate(stranger, OperationRequest.of(created.receipt.getProjectionId(), Operation.CANCEL), rejected);
+        manager().operate(stranger, OperationRequest.cancel(created.receipt.getProjectionId(), 1L), rejected);
 
         assertEquals(Status.OWNER_ONLY, rejected.status());
         assertEquals("被拒绝后投影必须还在", 1, projectionsOf(manager()).size());
@@ -627,7 +691,7 @@ public class PlacementPlatformWiringTest {
         useWorldDirectory(dir);
 
         ReceiptRecorder recorder = new ReceiptRecorder();
-        manager().operate(player, OperationRequest.of(4242L, Operation.CANCEL), recorder);
+        manager().operate(player, OperationRequest.cancel(4242L, 1L), recorder);
 
         assertEquals(Status.PROJECTION_NOT_FOUND, recorder.status());
     }
@@ -710,7 +774,7 @@ public class PlacementPlatformWiringTest {
         useWorldDirectory(dir);
 
         RollbackNoticeStore.append(dir, new RollbackNotice("tester", 0, 0, 64, 0, 1, 64, 1, 1L,
-            RollbackNotice.Kind.ROLLBACK_COMPLETE, Operation.REMOVE, RunPhase.CANCELLED, null, 0L));
+            RollbackNotice.Kind.INTERRUPTED_NOT_ROLLED_BACK, Operation.BUILD, RunPhase.CANCELLED, null, 0L));
 
         // 让投递必定失败：玩家是 Unsafe 造出来的空壳，addChatComponentMessage 会 NPE
         manager().onPlayerLoggedIn(new PlayerEvent.PlayerLoggedInEvent(player));
@@ -720,10 +784,7 @@ public class PlacementPlatformWiringTest {
         assertEquals("tester", remaining.get(0).getPlayerName());
     }
 
-    /**
-     * <b>三种世界处置都要经同一条登录投递链写回</b>（Q17）：MOVE / REMOVE 的"已还原 / 回滚不完整"
-     * 原义不变，BUILD 的"中断未回滚"绝不显示成"已回滚"；投递失败时逐条写回，不互相覆盖。
-     */
+    /** BUILD 中断与存储健康告知沿同一可靠登录通道投递，失败保留到下次登录。 */
     @Test
     public void undeliverableNoticesKeepEveryDispositionAcrossTheDeliveryFailure() throws Exception {
         File dir = temporaryDirectory();
@@ -731,10 +792,6 @@ public class PlacementPlatformWiringTest {
         ShellPlayer player = player(server("tester"), world, "tester", 0);
         useWorldDirectory(dir);
 
-        RollbackNoticeStore.append(dir, new RollbackNotice("tester", 0, 0, 64, 0, 1, 64, 1, 1L,
-            RollbackNotice.Kind.ROLLBACK_COMPLETE, Operation.REMOVE, RunPhase.CANCELLED, null, 1L));
-        RollbackNoticeStore.append(dir, new RollbackNotice("tester", 0, 0, 64, 0, 1, 64, 1, 1L,
-            RollbackNotice.Kind.ROLLBACK_INCOMPLETE, Operation.MOVE, RunPhase.FAILED, null, 2L));
         RollbackNoticeStore.append(dir, new RollbackNotice("tester", 0, 0, 64, 0, 1, 64, 1, 5L,
             RollbackNotice.Kind.INTERRUPTED_NOT_ROLLED_BACK, Operation.BUILD, RunPhase.INTERRUPTED,
             "disk full", 3L));
@@ -742,13 +799,9 @@ public class PlacementPlatformWiringTest {
         manager().onPlayerLoggedIn(new PlayerEvent.PlayerLoggedInEvent(player));
 
         List<RollbackNotice> remaining = RollbackNoticeStore.read(dir);
-        assertEquals("投递失败后三条必须全部写回", 3, remaining.size());
-        assertEquals(RollbackNotice.Kind.ROLLBACK_COMPLETE, remaining.get(0).getKind());
-        assertEquals(RollbackNotice.Kind.ROLLBACK_INCOMPLETE, remaining.get(1).getKind());
-        assertEquals(RollbackNotice.Kind.INTERRUPTED_NOT_ROLLED_BACK, remaining.get(2).getKind());
-        assertTrue("MOVE / REMOVE 的\u300c回滚不完整\u300d原义保留", remaining.get(1).isIncomplete());
-        assertFalse("BUILD 绝不显示已回滚", remaining.get(2).isIncomplete());
-        assertEquals("存储故障事实随告知一起写回", "disk full", remaining.get(2).getStorageFailure());
+        assertEquals("投递失败必须保留 BUILD 中断告知", 1, remaining.size());
+        assertEquals(RollbackNotice.Kind.INTERRUPTED_NOT_ROLLED_BACK, remaining.get(0).getKind());
+        assertEquals("存储故障事实随告知一起写回", "disk full", remaining.get(0).getStorageFailure());
     }
 
     /**
@@ -843,7 +896,6 @@ public class PlacementPlatformWiringTest {
         assertEquals("无世界处置事件的结论是 Kind.NONE", RollbackNotice.Kind.NONE,
             notices.get(0).getKind());
         assertNotNull("告知必须携带持久化不可靠事实", notices.get(0).getStorageFailure());
-        assertFalse("无处置不得谎称回滚不完整", notices.get(0).isIncomplete());
     }
 
     @SuppressWarnings("unchecked")
@@ -989,10 +1041,6 @@ public class PlacementPlatformWiringTest {
         player.failChatDelivery = false;
         useWorldDirectory(dir);
 
-        RollbackNoticeStore.append(dir, new RollbackNotice("tester", 0, 0, 64, 0, 1, 64, 1, 1L,
-            RollbackNotice.Kind.ROLLBACK_COMPLETE, Operation.REMOVE, RunPhase.CANCELLED, null, 1L));
-        RollbackNoticeStore.append(dir, new RollbackNotice("tester", 0, 0, 64, 0, 1, 64, 1, 1L,
-            RollbackNotice.Kind.ROLLBACK_INCOMPLETE, Operation.MOVE, RunPhase.FAILED, null, 2L));
         RollbackNoticeStore.append(dir, new RollbackNotice("tester", 0, 0, 64, 0, 1, 64, 1, 5L,
             RollbackNotice.Kind.INTERRUPTED_NOT_ROLLED_BACK, Operation.BUILD, RunPhase.INTERRUPTED,
             null, 3L));
@@ -1002,8 +1050,6 @@ public class PlacementPlatformWiringTest {
         manager().onPlayerLoggedIn(new PlayerEvent.PlayerLoggedInEvent(player));
 
         assertEquals(Arrays.asList(
-            "qz_architect.placement.rollback.notice",
-            "qz_architect.placement.rollback.notice_incomplete",
             "qz_architect.placement.rollback.notice_interrupted",
             "qz_architect.placement.rollback.notice_no_disposition",
             "qz_architect.placement.rollback.notice_storage"), player.chatKeys);
@@ -1252,17 +1298,6 @@ public class PlacementPlatformWiringTest {
         assertNotNull(secondRun);
         assertFalse("同一投影的第二次填充必须是另一次运行", firstRun.sameRun(secondRun));
 
-        // 移除：同样是成功异步受理，必须与填充共用同一个受理形态
-        TerminalRecorder removeTerminal = new TerminalRecorder();
-        setTerminalReceipt(removeTerminal);
-        ReceiptRecorder removeAccept = new ReceiptRecorder();
-        manager().operate(player, OperationRequest.of(id, Operation.REMOVE), removeAccept);
-        assertEquals(Status.SUCCESS, removeAccept.status());
-        assertFalse("移除的成功受理同样不是终态帧", removeAccept.receipt.isSettled());
-        RunIdentity removeRun = removeAccept.receipt.getRun();
-        assertNotNull("移除的成功受理同样必须带身份", removeRun);
-        assertEquals(Operation.REMOVE.getCode(), removeRun.getOperation());
-        assertFalse("移除与填充不得共用同一个运行身份", removeRun.sameRun(secondRun));
     }
 
     /**
@@ -1539,7 +1574,7 @@ public class PlacementPlatformWiringTest {
      * <b>曾填充建造过的投影不能再移动</b>（用户 2026-09-20 裁定）。
      *
      * <p>移动会把锚点搬到新位置，而世界里已经写出去的那部分留在原地——单锚点表达不了这种分叉
-     * （{@code MovingJob} 的禁半搬契约），所以参数一旦开始建造就冻结。</p>
+     * 所以参数受理 BUILD 后就持续冻结。</p>
      */
     @Test
     public void moveIsRejectedOnceTheProjectionHasBeenBuilt() throws Exception {
@@ -1559,7 +1594,7 @@ public class PlacementPlatformWiringTest {
 
         ReceiptRecorder move = new ReceiptRecorder();
         manager().operate(
-            player, OperationRequest.move(id, 64, 64, 64, OrthogonalTransform.identity()), move);
+            player, OperationRequest.move(id, 64, 64, 64), move);
 
         assertEquals("已经开始过建造的投影不能再移动", Status.ALREADY_BUILT, move.status());
         assertEquals("投影状态必须原样留在建造中", ProjectionState.BUILDING,
@@ -1603,1255 +1638,219 @@ public class PlacementPlatformWiringTest {
             inMemory, ProjectionStore.loadAll(dir).get(0).getState());
     }
 
-    /**
-     * <b>交付不完整时投影必须留在表里、余额留在容器里</b>（F3 核心），且移除仍是归属者专属。
-     *
-     * <p><b>行为规格</b>：本例用的是<b>未注册</b>的身份（{@code test:escrowed} 不在用例注册表里），
-     * 因此 {@code MaterialIdentities.toStack} 对它返回 null。旧实现的交付是"先清空容器并落盘、再发物"
-     * ——这条解不出的余额被清空后无声消失，删档照做、投影照删。修复后身份解不出的条目<b>不扣账</b>：
-     * 责任留在容器（内存与磁盘都在），本次移除如实按可重试的失败收口，投影保留。用例同时钉住受理、
-     * 状态跃迁与归属者专属这几段接线。</p>
-     */
+    /** 纯平移与终结都不触碰手放建筑；账只交最终 B。 */
     @Test
-    public void removalKeepsUndeliverableMaterialsInTheContainerInsteadOfDeletingThem() throws Exception {
+    public void moveAndClosingKeepHandPlacedWorldAndMaterialHistory() throws Exception {
         File dir = temporaryDirectory();
         ShellWorld world = world(0, dir);
         ShellPlayer player = player(server("tester"), world, "tester", 0);
-        ShellPlayer stranger = player(server("tester"), world, "stranger", 0);
-        ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
-        ServerBlueprintLimitRegistry.getInstance().acceptRequest(stranger, 1 << 20);
         useWorldDirectory(dir);
-        TerminalRecorder terminal = new TerminalRecorder();
-        setTerminalReceipt(terminal);
-
         ReceiptRecorder created = new ReceiptRecorder();
         manager().create(player, createRequest(0, false), created);
         long id = created.receipt.getProjectionId();
-        Projection stored = projectionsOf(manager()).get(Long.valueOf(id));
-        assertNotNull("前置：投影必须在表里", stored);
-        MaterialKey escrowed = new MaterialKey("test:escrowed", 0, null);
-        stored.getBuffer().deposit(escrowed, 3L);
-
-        ReceiptRecorder foreign = new ReceiptRecorder();
-        manager().operate(stranger, OperationRequest.of(id, Operation.REMOVE), foreign);
-        assertEquals("移除是归属者专属（破坏性操作）", Status.OWNER_ONLY, foreign.status());
-
-        ReceiptRecorder removed = new ReceiptRecorder();
-        manager().operate(player, OperationRequest.of(id, Operation.REMOVE), removed);
-        assertEquals("移除必须被受理", Status.SUCCESS, removed.status());
-        assertFalse("异步移除刚接下时不能宣称已完成", removed.receipt.isSettled());
-        assertEquals("受理后投影进入移除中", ProjectionState.REMOVING,
-            projectionsOf(manager()).get(Long.valueOf(id)).getState());
-        assertFalse("受理后必须有在途作业", jobsOf(manager()).isEmpty());
-
-        for (int tick = 0; tick < 64; tick++) {
-            manager().onServerTick(tick());
-        }
-
-        assertNotNull("必须有终态回执", terminal.receipt);
-        assertEquals(Operation.REMOVE, terminal.receipt.getOperation());
-        assertTrue("移除作业结束后才发终态", terminal.receipt.isSettled());
-        assertEquals("身份解不出 ⇒ 不得宣称交付成功，按可重试的失败如实收口",
-            Status.SERVER_STORAGE_UNAVAILABLE, terminal.receipt.getStatus());
-        assertEquals("投影必须留在表里（删档会连同未交付余额一起销毁）", 1,
-            projectionsOf(manager()).size());
-        assertEquals("投影退回待填充", ProjectionState.MARKED,
-            projectionsOf(manager()).get(Long.valueOf(id)).getState());
-        assertEquals("未交付的余额必须原样留在内存容器里", 3L,
-            projectionsOf(manager()).get(Long.valueOf(id)).getBuffer().amountOf(escrowed));
-        List<Projection> onDisk = ProjectionStore.loadAll(dir);
-        assertEquals("存档文件必须还在（余额随它跨重启）", 1, onDisk.size());
-        assertEquals("磁盘上的容器同样必须保留余额：重载既不复活已交付部分、也不丢未交付部分",
-            3L, onDisk.get(0).getBuffer().amountOf(escrowed));
-        assertTrue("纯 JVM 里身份解不出 ⇒ 一件都不该落", world.spawnedEntities.isEmpty());
+        Projection projection = projectionsOf(manager()).get(Long.valueOf(id));
+        MaterialKey key = MaterialIdentities.keyOf(new ItemStack(registeredItem("test:balance"), 1, 0));
+        projection.getBuffer().deposit(key, 73L);
+        projection.setSuppliedTotals(Collections.singletonMap(key, Long.valueOf(100L)));
+        Object budget = projection.getBudget();
+        Block handPlaced = shell(ShellBlock.class);
+        world.blocks.put("0,64,0", handPlaced);
+        world.blocks.put("1,64,0", handPlaced);
+        world.onBlockAccess = () -> { throw new AssertionError("纯 MOVE/终结不得读世界匹配"); };
+        int writes = world.writeCalls;
+        ReceiptRecorder moved = new ReceiptRecorder();
+        // 原地提交也是合法纯平移，不能沿用世界搬运的相交拒绝。
+        manager().operate(player, OperationRequest.move(id, 0, 64, 0), moved);
+        assertEquals(Status.SUCCESS, moved.status());
+        manager().operate(player, OperationRequest.move(id, 1, 64, 0), moved);
+        assertEquals(Status.SUCCESS, moved.status());
+        assertEquals(1, projection.getOriginX());
+        assertEquals(1, projection.getBounds().minX());
+        assertEquals(73L, projection.getBuffer().amountOf(key));
+        assertEquals(Long.valueOf(100L), projection.getSuppliedTotals().get(key));
+        assertSame(budget, projection.getBudget());
+        assertTrue(jobsOf(manager()).isEmpty());
+        ReceiptRecorder ended = new ReceiptRecorder();
+        manager().operate(player, OperationRequest.cancel(id, 21L), ended);
+        assertEquals(Status.SUCCESS, ended.status());
+        assertEquals(1, world.spawnedEntities.size());
+        assertEquals(73, ((EntityItem) world.spawnedEntities.get(0)).getEntityItem().stackSize);
+        assertEquals(writes, world.writeCalls);
+        assertSame(handPlaced, world.blocks.get("0,64,0"));
+        assertSame(handPlaced, world.blocks.get("1,64,0"));
+        assertEquals(0L, projection.getBuffer().amountOf(key));
+        assertTrue(projectionsOf(manager()).isEmpty());
+        assertTrue(ProjectionStore.loadAll(dir).isEmpty());
     }
 
-    /**
-     * <b>清扫差额的部分交付：已发的已扣、未发的留在容器，重试不重发</b>（F3 核心）。
-     *
-     * <p>做法：受理之后往真实 {@code RemovalJob} 的「清扫成本」里注入两件身份不同的需求（等价于
-     * 「清扫掉了两格」），并让空壳世界<b>只收下第一件</b>（{@code acceptedSpawns = 1}，复现 1.7.10
-     * {@code World.spawnEntityInWorld} 在目标列不可用时返回 false）。驱动到终态后断言：①第一件真的落了
-     * 世界并从容器扣掉；②第二件没落下，责任仍在容器——内存与磁盘都要在；③本次不移出投影表
-     *（交付未完成不删档），终态按可重试的失败如实成码。随后的第二次 REMOVE 只再驱动一遍：
-     * <b>落物总数不变</b>（已发的第一件不重发），容器里仍只有第二件。</p>
-     *
-     * <p><b>身份还原走真实注册表</b>：本用例在自己换入的物品注册表里登记了两件自造物品，因此
-     * {@code MaterialIdentities.toStack} 真的解得出它们——生产里也是这条路径，没有绕开注册表的直通旁路。
-     * 第二件在第二次重试里仍发不出去，是因为世界被设成落物即抛异常，而不是身份解不出。</p>
-     */
     @Test
-    public void aPartiallyDroppedRemovalKeepsTheUndeliveredMaterialsForARetry() throws Exception {
+    public void failedMoveSaveRestoresAnchorAndBounds() throws Exception {
         File dir = temporaryDirectory();
         ShellWorld world = world(0, dir);
         ShellPlayer player = player(server("tester"), world, "tester", 0);
-        ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
         useWorldDirectory(dir);
-        TerminalRecorder terminal = new TerminalRecorder();
-        setTerminalReceipt(terminal);
-
         ReceiptRecorder created = new ReceiptRecorder();
         manager().create(player, createRequest(0, false), created);
         long id = created.receipt.getProjectionId();
+        Projection projection = projectionsOf(manager()).get(Long.valueOf(id));
+        PlacementBounds bounds = projection.getBounds();
+        useWorldDirectory(null);
+        ReceiptRecorder moved = new ReceiptRecorder();
+        manager().operate(player, OperationRequest.move(id, 90, 64, 90), moved);
+        assertEquals(Status.SERVER_STORAGE_UNAVAILABLE, moved.status());
+        assertEquals(0, projection.getOriginX());
+        assertEquals(0, projection.getOriginZ());
+        assertSame(bounds, projection.getBounds());
+        assertEquals(0, world.writeCalls);
+    }
 
-        ReceiptRecorder removed = new ReceiptRecorder();
-        manager().operate(player, OperationRequest.of(id, Operation.REMOVE), removed);
-        assertEquals("前置：移除必须被受理", Status.SUCCESS, removed.status());
-        ProjectionJob job = jobsOf(manager()).get(Long.valueOf(id));
-        assertNotNull("前置：必须有在途作业", job);
-
-        Item first = registeredItem("test:drop-first");
-        Item second = registeredItem("test:drop-second");
-        MaterialRequirements swept = (MaterialRequirements) readField(job, "dropped");
-        swept.add(RequiredItemStack.of(first, 0, null));
-        swept.add(RequiredItemStack.of(second, 0, null));
-        MaterialKey firstKey = MaterialIdentities.keyOf(RequiredItemStack.of(first, 0, null));
-        MaterialKey secondKey = MaterialIdentities.keyOf(RequiredItemStack.of(second, 0, null));
-        // 世界只收下第一件：第二件的 spawnEntityInWorld 必然返回 false
+    /** 拒收、无法还原、超 int 都保留同一取消者责任；重启不会自动再发。 */
+    @Test
+    public void partialClosingKeepsIdentityDebtAcrossRestart() throws Exception {
+        File dir = temporaryDirectory();
+        ShellWorld world = world(0, dir);
+        ShellPlayer player = player(server("tester"), world, "tester", 0);
+        useWorldDirectory(dir);
+        ReceiptRecorder created = new ReceiptRecorder();
+        manager().create(player, createRequest(0, false), created);
+        long id = created.receipt.getProjectionId();
+        Projection projection = projectionsOf(manager()).get(Long.valueOf(id));
+        MaterialKey paid = MaterialIdentities.keyOf(new ItemStack(registeredItem("test:paid"), 1, 0));
+        MaterialKey rejected = MaterialIdentities.keyOf(new ItemStack(registeredItem("test:rejected"), 1, 0));
+        MaterialKey missing = new MaterialKey("test:missing", 0, null);
+        MaterialKey huge = MaterialIdentities.keyOf(new ItemStack(registeredItem("test:huge"), 1, 0));
+        projection.getBuffer().deposit(paid, 4L);
+        projection.getBuffer().deposit(rejected, 5L);
+        projection.getBuffer().deposit(missing, 6L);
+        projection.getBuffer().deposit(huge, (long) Integer.MAX_VALUE + 1L);
         world.acceptedSpawns = 1;
-
-        for (int tick = 0; tick < 64; tick++) {
-            manager().onServerTick(tick());
-        }
-
-        assertNotNull("必须有终态回执", terminal.receipt);
-        assertEquals("部分交付不得宣称成功", Status.SERVER_STORAGE_UNAVAILABLE, terminal.receipt.getStatus());
-        assertEquals("只发出去一件（第二件被世界拒绝）", 1, world.spawnedEntities.size());
-        assertEquals("发出去的必须是第一件", first,
-            ((EntityItem) world.spawnedEntities.get(0)).getEntityItem().getItem());
-        Projection kept = projectionsOf(manager()).get(Long.valueOf(id));
-        assertNotNull("投影必须保留（未交付的部分还欠着）", kept);
-        assertEquals("已发的第一件必须已从容器扣除（不重发的前提）", 0L, kept.getBuffer().amountOf(firstKey));
-        assertEquals("未发的第二件必须留在容器里", 1L, kept.getBuffer().amountOf(secondKey));
-        List<Projection> onDisk = ProjectionStore.loadAll(dir);
-        assertEquals("存档必须还在", 1, onDisk.size());
-        assertEquals("磁盘上不得复活已发的第一件", 0L, onDisk.get(0).getBuffer().amountOf(firstKey));
-        assertEquals("磁盘上必须保留未发的第二件（重载后继续欠着）", 1L,
-            onDisk.get(0).getBuffer().amountOf(secondKey));
-
-        // 清内存重载：交付事实只能由磁盘回答——已发的第一件不得复活、未发的第二件必须还在
+        ReceiptRecorder ended = new ReceiptRecorder();
+        manager().operate(player, OperationRequest.cancel(id, 31L), ended);
+        assertEquals(Status.SERVER_STORAGE_UNAVAILABLE, ended.status());
+        assertEquals(1, world.spawnedEntities.size());
+        assertEquals(0L, projection.getBuffer().amountOf(paid));
+        assertEquals(5L, projection.getBuffer().amountOf(rejected));
+        assertEquals(6L, projection.getBuffer().amountOf(missing));
+        assertEquals((long) Integer.MAX_VALUE + 1L, projection.getBuffer().amountOf(huge));
         invokeLoadProjections();
-        Projection reloaded = projectionsOf(manager()).get(Long.valueOf(id));
-        assertNotNull("重载后投影必须还在（这次没有删档）", reloaded);
-        assertEquals("重载不得复活已发的第一件", 0L, reloaded.getBuffer().amountOf(firstKey));
-        assertEquals("重载必须保留未发的第二件", 1L, reloaded.getBuffer().amountOf(secondKey));
-
-        // 第二次 REMOVE：已发的部分绝不能再发一次；这一轮让落物**抛异常**（而不是返回 false），
-        // 把「发物异常」与「发物被拒」两条可感知失败都钉在同一处回退上
-        world.throwOnSpawn = true;
-        world.acceptedSpawns = Integer.MAX_VALUE;
-        ReceiptRecorder again = new ReceiptRecorder();
-        manager().operate(player, OperationRequest.of(id, Operation.REMOVE), again);
-        assertEquals("前置：第二次移除必须被受理", Status.SUCCESS, again.status());
-        for (int tick = 0; tick < 64; tick++) {
-            manager().onServerTick(tick());
+        projection = projectionsOf(manager()).get(Long.valueOf(id));
+        assertEquals(ProjectionState.CLOSING, projection.getState());
+        assertEquals(player.getUniqueID().toString(), projection.getClosingRecipient());
+        assertEquals(31L, projection.getClosingRequestId());
+        assertEquals(Long.valueOf(4L), projection.getClosingOpeningBalance().get(paid));
+        assertEquals(0L, projection.getBuffer().amountOf(paid));
+        manager().onServerTick(tick());
+        assertEquals("重启后不自动交付", 1, world.spawnedEntities.size());
+        for (OperationRequest request : new OperationRequest[] { OperationRequest.build(id, 32L),
+            OperationRequest.supply(id, 32L, club.heiqi.qz_architect.blueprint.projection.SupplyMode.NORMAL),
+            OperationRequest.move(id, 50, 64, 0), OperationRequest.of(id, Operation.REEDIT) }) {
+            ReceiptRecorder denied = new ReceiptRecorder();
+            manager().operate(player, request, denied);
+            assertEquals(Status.STATE_NOT_ALLOWED, denied.status());
         }
-
-        assertEquals("已发出的第一件不得被重发（落物总数必须还是 1）", 1, world.spawnedEntities.size());
-        Projection stillKept = projectionsOf(manager()).get(Long.valueOf(id));
-        assertNotNull("第二件仍解不出 ⇒ 投影继续保留", stillKept);
-        assertEquals("未发的第二件仍留在容器里", 1L, stillKept.getBuffer().amountOf(secondKey));
-        assertEquals("第一件仍不得复活", 0L, stillKept.getBuffer().amountOf(firstKey));
-    }
-
-    /**
-     * <b>玩家容器内容物按精确堆身份随投影落盘，发不出去不丢、重载后补发且 NBT 完整</b>（A 的核心验证）。
-     *
-     * <p>做法：受理后把一件带自身 NBT（自定义名 + 附魔列表）的玩家物品注入真实 {@code RemovalJob} 的
-     * 清扫暂存（纯 JVM 里状态解析要方块注册表，走不到真实容器清扫），再让空壳世界拒收落物。断言：
-     * ①责任已经真的落到 {@code ProjectionStore} 的容器里，而不是只活在作业内存；②从磁盘身份还原出的堆与
-     * 原堆逐字段相等，且 NBT 在<b>物品根</b>而非被误包进 {@code BlockEntityTag}；③清内存重载并允许发放后，
-     * 再次 REMOVE 恰好补发这一件、数量与 NBT 完整、不重复；④补发成功后投影真正删档。</p>
-     */
-    @Test
-    public void removalPersistsPlayerContainerContentsWithTheirOwnNbtAndPaysThemBackOnce() throws Exception {
-        File dir = temporaryDirectory();
-        ShellWorld world = world(0, dir);
-        ShellPlayer player = player(server("tester"), world, "tester", 0);
-        ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
-        useWorldDirectory(dir);
-        TerminalRecorder terminal = new TerminalRecorder();
-        setTerminalReceipt(terminal);
-
-        ReceiptRecorder created = new ReceiptRecorder();
-        manager().create(player, createRequest(0, false), created);
-        long id = created.receipt.getProjectionId();
-
-        Item stored = registeredItem("test:stored");
-        ItemStack exact = new ItemStack(stored, 5, 0);
-        NBTTagCompound tag = new NBTTagCompound();
-        NBTTagCompound display = new NBTTagCompound();
-        display.setString("Name", "玩家的东西");
-        tag.setTag("display", display);
-        NBTTagList enchantments = new NBTTagList();
-        NBTTagCompound enchantment = new NBTTagCompound();
-        enchantment.setShort("id", (short) 16);
-        enchantment.setShort("lvl", (short) 5);
-        enchantments.appendTag(enchantment);
-        tag.setTag("ench", enchantments);
-        exact.setTagCompound(tag);
-        MaterialKey exactKey = MaterialIdentities.keyOf(exact);
-
-        ReceiptRecorder removed = new ReceiptRecorder();
-        manager().operate(player, OperationRequest.of(id, Operation.REMOVE), removed);
-        assertEquals("前置：移除必须被受理", Status.SUCCESS, removed.status());
-        ProjectionJob job = jobsOf(manager()).get(Long.valueOf(id));
-        assertNotNull("前置：必须有在途作业", job);
-        @SuppressWarnings("unchecked")
-        List<ItemStack> staged = (List<ItemStack>) readField(job, "containerContents");
-        staged.add(exact);
-        // 世界拒收：普通落物失败（1.7.10 spawnEntityInWorld 在目标列不可用时返回 false）
-        world.acceptedSpawns = 0;
-
-        for (int tick = 0; tick < 64; tick++) {
-            manager().onServerTick(tick());
-        }
-
-        assertNotNull("必须有终态回执", terminal.receipt);
-        assertEquals("有未交付内容物不得宣称成功", Status.SERVER_STORAGE_UNAVAILABLE,
-            terminal.receipt.getStatus());
-        assertTrue("世界拒收 ⇒ 一件都不该落下", world.spawnedEntities.isEmpty());
-        // ① 责任必须已经落进 ProjectionStore（作业内存不是真源）
-        List<Projection> onDisk = ProjectionStore.loadAll(dir);
-        assertEquals("投影必须留在磁盘上等重试", 1, onDisk.size());
-        assertEquals("容器内容物必须按精确堆身份落盘，数量取堆大小", 5L,
-            onDisk.get(0).getBuffer().amountOf(exactKey));
-        // ② 磁盘身份能还原成完整 NBT 的堆，且 NBT 在物品根、不误包 BlockEntityTag
-        ItemStack restored = MaterialIdentities.toStack(exactKey, 5L);
-        assertNotNull("磁盘上的精确堆身份必须能还原", restored);
-        assertEquals(stored, restored.getItem());
-        assertEquals(5, restored.stackSize);
-        assertEquals("还原出的堆必须与原堆 NBT 完全一致（附魔 / 自定义名不丢）", tag, restored.getTagCompound());
-        assertFalse("玩家物品自身 NBT 不得被当成方块实体数据包进 BlockEntityTag",
-            restored.getTagCompound().hasKey(RequiredItemStack.BLOCK_ENTITY_TAG));
-        // 精确堆指纹损坏时必须拒绝还原，不得降级成无 NBT 的堆（那会把附魔 / 名字丢掉还当已交付）
-        assertNull("损坏的精确堆指纹必须返回 null（调用方据此不扣账）",
-            MaterialIdentities.toStack(new MaterialKey("test:stored", 0, "stack:not-base64!"), 1L));
-        // 需求侧（TE）指纹损坏仍是既有取舍：降级为无 NBT 的堆，不连整条材料一起丢
-        ItemStack degraded = MaterialIdentities.toStack(
-            new MaterialKey("test:stored", 0, "not-base64!"), 1L);
-        assertNotNull("TE 指纹损坏仍降级为无 NBT 的堆（既有取舍）", degraded);
-        assertFalse("降级结果不带任何 NBT", degraded.hasTagCompound());
-
-        // ③ 清内存重载（作业对象与它的内存暂存一起消失），允许发放，再 REMOVE 只补这一件
-        invokeLoadProjections();
-        Projection reloaded = projectionsOf(manager()).get(Long.valueOf(id));
-        assertNotNull("重载后投影必须还在", reloaded);
-        assertEquals("重载读到的只有未交付的那一份责任", 5L, reloaded.getBuffer().amountOf(exactKey));
-        world.acceptedSpawns = Integer.MAX_VALUE;
-        ReceiptRecorder again = new ReceiptRecorder();
-        manager().operate(player, OperationRequest.of(id, Operation.REMOVE), again);
-        assertEquals("前置：第二次移除必须被受理", Status.SUCCESS, again.status());
-        for (int tick = 0; tick < 64; tick++) {
-            manager().onServerTick(tick());
-        }
-
-        assertEquals("重载后必须恰好补发这一件，不多不少", 1, world.spawnedEntities.size());
-        ItemStack delivered = ((EntityItem) world.spawnedEntities.get(0)).getEntityItem();
-        assertEquals("补发的数量必须与暂存时一致", 5, delivered.stackSize);
-        assertEquals("补发的 NBT 必须完整", tag, delivered.getTagCompound());
-        assertFalse("补发也不得误包 BlockEntityTag",
-            delivered.getTagCompound().hasKey(RequiredItemStack.BLOCK_ENTITY_TAG));
-        // ④ 全部交付成功 ⇒ 删档
-        assertTrue("补发完成后投影必须移出表", projectionsOf(manager()).isEmpty());
-        assertTrue("补发完成后存档必须被删除", ProjectionStore.loadAll(dir).isEmpty());
-    }
-
-    /**
-     * <b>发放成功之后删档失败：投影必须留表，且第二次 REMOVE 不得重复返还</b>。
-     *
-     * <p>做法：受理后往容器里存一份可交付的材料，并让空壳世界在收下第一件落物那一刻摘掉注册表的存档
-     * 目录（等价于"材料已发出、落盘②与删档失败"，生产里对应目录不可写 / 磁盘故障）。断言：①材料已经
-     * 发出、内存余额已按"发成功才扣账"扣掉；②终态如实成码、投影退回"待填充"且存档仍在；③恢复目录后
-     * 第二次 REMOVE 只做删档与收口，<b>一件都不再返还</b>。变异实测：把"发成功才扣账"改成不扣账，
-     * 第二次 REMOVE 会再落一件、本条立即变红。</p>
-     *
-     * <p><b>已知残余窗口（此处不重载，故不覆盖）</b>：落盘②失败时磁盘仍停在落盘① 的整份责任上，
-     * 此时若重启重载再 REMOVE，已发部分会被重发——只多给不吞，源码注释已如实登记。</p>
-     */
-    @Test
-    public void removalKeepsTheProjectionWhenTheArchiveCannotBeDeleted() throws Exception {
-        File dir = temporaryDirectory();
-        ShellWorld world = world(0, dir);
-        ShellPlayer player = player(server("tester"), world, "tester", 0);
-        ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
-        useWorldDirectory(dir);
-        TerminalRecorder terminal = new TerminalRecorder();
-        setTerminalReceipt(terminal);
-
-        ReceiptRecorder created = new ReceiptRecorder();
-        manager().create(player, createRequest(0, false), created);
-        long id = created.receipt.getProjectionId();
-        Item stored = registeredItem("test:archive");
-        MaterialKey kept = MaterialIdentities.keyOf(new ItemStack(stored, 1, 0));
-        projectionsOf(manager()).get(Long.valueOf(id)).getBuffer().deposit(kept, 2L);
-
-        ReceiptRecorder removed = new ReceiptRecorder();
-        manager().operate(player, OperationRequest.of(id, Operation.REMOVE), removed);
-        assertEquals("前置：移除必须被受理", Status.SUCCESS, removed.status());
-
-        // 世界收下落物之后摘掉存档目录：发放已完成，此后落盘②与删档必然失败
-        world.onSpawnAccepted = () -> {
-            try {
-                useWorldDirectory(null);
-            } catch (Exception failure) {
-                throw new AssertionError(failure);
-            }
-        };
-        for (int tick = 0; tick < 64; tick++) {
-            manager().onServerTick(tick());
-        }
-
-        assertNotNull("必须有终态回执", terminal.receipt);
-        assertEquals("删档失败必须如实成码", Status.SERVER_STORAGE_UNAVAILABLE, terminal.receipt.getStatus());
-        assertEquals("材料必须已经发出", 1, world.spawnedEntities.size());
-        assertEquals("投影必须留在表里", 1, projectionsOf(manager()).size());
-        assertEquals("投影退回待填充", ProjectionState.MARKED,
-            projectionsOf(manager()).get(Long.valueOf(id)).getState());
-        assertEquals("内存余额必须已按发成功才扣账扣掉", 0L,
-            projectionsOf(manager()).get(Long.valueOf(id)).getBuffer().amountOf(kept));
-
-        // 第二次 REMOVE：责任已扣完，只能收口与删档，绝不能再返还一次
-        useWorldDirectory(dir);
-        ReceiptRecorder again = new ReceiptRecorder();
-        manager().operate(player, OperationRequest.of(id, Operation.REMOVE), again);
-        assertEquals("第二次移除必须被受理", Status.SUCCESS, again.status());
-        for (int tick = 0; tick < 64; tick++) {
-            manager().onServerTick(tick());
-        }
-
-        assertEquals("第二次 REMOVE 不得重复返还", 1, world.spawnedEntities.size());
-        assertTrue("再次删档成功 ⇒ 投影移出表", projectionsOf(manager()).isEmpty());
-        assertTrue("再次删档成功 ⇒ 存档删除", ProjectionStore.loadAll(dir).isEmpty());
-    }
-
-    /**
-     * <b>移动投影：不重叠的目标必须被受理，并在跑完后更新锚点</b>（蓝图 §1.2）。
-     *
-     * <p>纯 JVM 里没有格"匹配"（状态解析要方块注册表），因此搬运体不动——本用例钉的是受理、
-     * `MOVING` 状态、以及终态把新锚点写回投影表。</p>
-     */
-    @Test
-    public void moveIsAcceptedToANonOverlappingTargetAndUpdatesTheAnchor() throws Exception {
-        File dir = temporaryDirectory();
-        ShellWorld world = world(0, dir);
-        ShellPlayer player = player(server("tester"), world, "tester", 0);
-        ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
-        useWorldDirectory(dir);
-        TerminalRecorder terminal = new TerminalRecorder();
-        setTerminalReceipt(terminal);
-
-        ReceiptRecorder created = new ReceiptRecorder();
-        manager().create(player, createRequest(0, false), created);
-        long id = created.receipt.getProjectionId();
-
-        ReceiptRecorder moved = new ReceiptRecorder();
-        manager().operate(player, OperationRequest.move(
-            id, 64, 64, 64, OrthogonalTransform.identity()), moved);
-        assertEquals("不重叠的移动必须被受理", Status.SUCCESS, moved.status());
-        assertFalse("异步移动刚接下时不能宣称已完成", moved.receipt.isSettled());
-        assertEquals("受理后投影进入移动中", ProjectionState.MOVING,
-            projectionsOf(manager()).get(Long.valueOf(id)).getState());
-
-        for (int tick = 0; tick < 64; tick++) {
-            manager().onServerTick(tick());
-        }
-
-        Projection after = projectionsOf(manager()).get(Long.valueOf(id));
-        assertNotNull("移动成功后投影必须留在表里", after);
-        assertEquals("移动成功后锚点必须更新", 64, after.getOriginX());
-        assertEquals("移动前是待填充，移动后仍是待填充", ProjectionState.MARKED, after.getState());
-        assertNotNull("必须有终态回执", terminal.receipt);
-        assertEquals(Operation.MOVE, terminal.receipt.getOperation());
-        assertTrue("移动作业结束后才发终态", terminal.receipt.isSettled());
-        assertEquals(Status.SUCCESS, terminal.receipt.getStatus());
-    }
-
-    /**
-     * <b>重叠的移动必须被拒绝，且不动投影</b>。
-     *
-     * <p>搬运是逐格进行的：重叠时"先搬哪一格"会改变结果（把 A 格搬到 B 格、而 B 格还没搬走 ⇒ B 的
-     * 内容被覆盖）。给不出单一正确解的操作不该被受理——拒绝比"随便选一种顺序"诚实。</p>
-     */
-    @Test
-    public void moveIsRejectedWhenTheTargetOverlaps() throws Exception {
-        File dir = temporaryDirectory();
-        ShellWorld world = world(0, dir);
-        ShellPlayer player = player(server("tester"), world, "tester", 0);
-        ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
-        useWorldDirectory(dir);
-
-        ReceiptRecorder created = new ReceiptRecorder();
-        manager().create(player, createRequest(0, false), created);
-        long id = created.receipt.getProjectionId();
-
-        ReceiptRecorder overlap = new ReceiptRecorder();
-        manager().operate(player, OperationRequest.move(
-            id, 8, 64, 8, OrthogonalTransform.identity()), overlap);
-
-        assertEquals("重叠必须如实拒绝", Status.MOVE_OVERLAP, overlap.status());
-        assertEquals("被拒绝的移动不得改变投影状态", ProjectionState.MARKED,
-            projectionsOf(manager()).get(Long.valueOf(id)).getState());
-        assertEquals("被拒绝的移动不得改变锚点", 0,
-            projectionsOf(manager()).get(Long.valueOf(id)).getOriginX());
-        assertTrue("被拒绝的移动不得留下在途作业", jobsOf(manager()).isEmpty());
-    }
-
-    /**
-     * <b>装载时在途态一律退回待填充</b>：执行器不跨重启，磁盘上的 {@code BUILDING} /
-     * {@code REMOVING} / {@code MOVING} 只说明"上次没走正常停机"。原样装载会让投影停在一个
-     * 既没有执行器推进、又过不了填充闸门的状态上（独立审查探针实测：REMOVING 装载后仍 REMOVING、
-     * 在途作业 0、填充被拒）。
-     */
-    @Test
-    public void inFlightStatesAreResetToMarkedOnLoad() throws Exception {
-        File dir = temporaryDirectory();
-        useWorldDirectory(dir);
-        for (ProjectionState state : new ProjectionState[] {
-            ProjectionState.BUILDING, ProjectionState.REMOVING, ProjectionState.MOVING }) {
-            Projection projection = new Projection(
-                5L, "00000000-0000-0000-0000-0000000000aa", "Tester", 0, 0, 64, 0,
-                OrthogonalTransform.identity(), null, PlacementMode.STRICT, false, qzbp(), 0L);
-            projection.setState(state);
-            assertTrue("前置：磁盘上要有一份在途态投影", ProjectionStore.save(dir, projection));
-
-            invokeLoadProjections();
-
-            Projection loaded = projectionsOf(manager()).get(Long.valueOf(5L));
-            assertNotNull("投影必须被装载", loaded);
-            assertEquals("在途态必须退回待填充：" + state, ProjectionState.MARKED, loaded.getState());
-        }
-    }
-
-    /**
-     * <b>移动是归属者专属</b>——与移除同形的判定。
-     *
-     * <p>此前这条没有任何防线：独立审查变异实测，删掉移动的归属判定后全仓用例全绿（移除的那条有防线）。
-     * 破坏性操作限归属者是不变量 P2 的另一面，缺防线意味着它可以被静默改掉。</p>
-     */
-    @Test
-    public void moveIsRejectedForNonOwners() throws Exception {
-        File dir = temporaryDirectory();
-        ShellWorld world = world(0, dir);
-        ShellPlayer player = player(server("tester"), world, "tester", 0);
         ShellPlayer stranger = player(server("tester"), world, "stranger", 0);
-        ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
-        ServerBlueprintLimitRegistry.getInstance().acceptRequest(stranger, 1 << 20);
-        useWorldDirectory(dir);
-
-        ReceiptRecorder created = new ReceiptRecorder();
-        manager().create(player, createRequest(0, false), created);
-        long id = created.receipt.getProjectionId();
-
-        ReceiptRecorder foreign = new ReceiptRecorder();
-        manager().operate(stranger, OperationRequest.move(
-            id, 64, 64, 64, OrthogonalTransform.identity()), foreign);
-
-        assertEquals("移动只限归属者", Status.OWNER_ONLY, foreign.status());
-        assertEquals("被拒绝的移动不得改变锚点", 0,
-            projectionsOf(manager()).get(Long.valueOf(id)).getOriginX());
-        assertEquals("被拒绝的移动不得改变状态", ProjectionState.MARKED,
-            projectionsOf(manager()).get(Long.valueOf(id)).getState());
-        assertTrue("被拒绝的移动不得留在途作业", jobsOf(manager()).isEmpty());
+        manager().operate(stranger, OperationRequest.cancel(id, 32L), ended);
+        assertEquals(Status.OWNER_ONLY, ended.status());
+        world.acceptedSpawns = Integer.MAX_VALUE;
+        manager().operate(player, OperationRequest.cancel(id, 33L), ended);
+        assertEquals(Status.SERVER_STORAGE_UNAVAILABLE, ended.status());
+        assertEquals(2, world.spawnedEntities.size());
+        assertEquals(31L, projection.getClosingRequestId());
+        assertEquals(0, world.writeCalls);
     }
 
-    /**
-     * <b>在途作业被另一个投影级操作接管：投影退回可操作态，作业被作废</b>。
-     *
-     * <p>独立审查实测过：REMOVING 中受理 MOVE 会留下"锚点已改、状态仍是移除中、作业为空"的投影，
-     * 而 fill 又被状态闸门拒掉，玩家只能靠再编辑脱身。现在中止走 abortForTakeover()：动过世界的作业
-     * 同步回滚并落一条留痕（移除与移动），建造则按既定裁定保留已写的部分。</p>
-     */
+    /** 交付前保存失败零发物；交付后保存失败保扣账且禁止再 BUILD。 */
     @Test
-    public void reeditTakesOverARemovalInFlight() throws Exception {
+    public void closingSaveFailuresKeepDebtAndNeverRepayDeliveredBalance() throws Exception {
         File dir = temporaryDirectory();
         ShellWorld world = world(0, dir);
         ShellPlayer player = player(server("tester"), world, "tester", 0);
-        ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
         useWorldDirectory(dir);
-
         ReceiptRecorder created = new ReceiptRecorder();
         manager().create(player, createRequest(0, false), created);
         long id = created.receipt.getProjectionId();
-
-        ReceiptRecorder removed = new ReceiptRecorder();
-        manager().operate(player, OperationRequest.of(id, Operation.REMOVE), removed);
-        assertEquals("前置：移除必须被受理", Status.SUCCESS, removed.status());
-        assertEquals("前置：投影进入移除中", ProjectionState.REMOVING,
-            projectionsOf(manager()).get(Long.valueOf(id)).getState());
-        assertFalse("前置：必须有在途作业", jobsOf(manager()).isEmpty());
-
-        ReceiptRecorder reedit = new ReceiptRecorder();
-        manager().operate(player, OperationRequest.of(id, Operation.REEDIT), reedit);
-
-        assertEquals("接管必须成功", Status.SUCCESS, reedit.status());
-        assertEquals("投影必须退回可操作态（此后 fill 不再被状态闸门拒绝）", ProjectionState.MARKED,
-            projectionsOf(manager()).get(Long.valueOf(id)).getState());
-        assertTrue("被接管的作业必须移出在途表", jobsOf(manager()).isEmpty());
-        assertEquals("投影必须留在表里", 1, projectionsOf(manager()).size());
+        Projection projection = projectionsOf(manager()).get(Long.valueOf(id));
+        MaterialKey key = MaterialIdentities.keyOf(new ItemStack(registeredItem("test:save"), 1, 0));
+        projection.getBuffer().deposit(key, 2L);
+        useWorldDirectory(null);
+        ReceiptRecorder ended = new ReceiptRecorder();
+        manager().operate(player, OperationRequest.cancel(id, 41L), ended);
+        assertEquals(Status.SERVER_STORAGE_UNAVAILABLE, ended.status());
+        assertTrue(world.spawnedEntities.isEmpty());
+        assertEquals(2L, projection.getBuffer().amountOf(key));
+        assertEquals(ProjectionState.CLOSING, projection.getState());
+        useWorldDirectory(dir);
+        world.onSpawnAccepted = () -> {
+            try { useWorldDirectory(null); } catch (Exception failure) { throw new AssertionError(failure); }
+        };
+        manager().operate(player, OperationRequest.cancel(id, 42L), ended);
+        assertEquals(Status.SERVER_STORAGE_UNAVAILABLE, ended.status());
+        assertEquals(1, world.spawnedEntities.size());
+        assertEquals(0L, projection.getBuffer().amountOf(key));
+        assertEquals(ProjectionState.CLOSING, projection.getState());
+        ReceiptRecorder build = new ReceiptRecorder();
+        manager().operate(player, OperationRequest.build(id, 43L), build);
+        assertEquals(Status.STATE_NOT_ALLOWED, build.status());
+        useWorldDirectory(dir);
+        world.onSpawnAccepted = null;
+        manager().operate(player, OperationRequest.cancel(id, 44L), ended);
+        assertEquals(Status.SUCCESS, ended.status());
+        assertEquals(1, world.spawnedEntities.size());
+        assertFalse(projectionsOf(manager()).containsKey(Long.valueOf(id)));
+        assertTrue(ProjectionStore.loadAll(dir).isEmpty());
     }
 
-    /**
-     * <b>被拒绝的移动不得动在途作业</b>：接管必须发生在全部校验之后。
-     *
-     * <p>第 58 路审查实测：受理 MOVE 时先 {@code abortInFlight} 再校验，于是<b>一次被拒绝的
-     * MOVE_OVERLAP</b> 也会把正在跑的移除 / 建造作业拔掉——投影停在 REMOVING / BUILDING 而
-     * {@code jobs} 已空、填充又被状态闸门拒掉，玩家只能靠再编辑或重启脱身。</p>
-     */
+    /** 两次真实保存成功后只让删档命中非空目录；重试不能再保存或交付。 */
     @Test
-    public void rejectedMoveDoesNotAbortAnInFlightJob() throws Exception {
+    public void failedArchiveDeletionKeepsClosingAndRetriesOnlyDeletion() throws Exception {
         File dir = temporaryDirectory();
         ShellWorld world = world(0, dir);
         ShellPlayer player = player(server("tester"), world, "tester", 0);
-        ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
         useWorldDirectory(dir);
-
         ReceiptRecorder created = new ReceiptRecorder();
         manager().create(player, createRequest(0, false), created);
         long id = created.receipt.getProjectionId();
-
-        ReceiptRecorder removed = new ReceiptRecorder();
-        manager().operate(player, OperationRequest.of(id, Operation.REMOVE), removed);
-        assertEquals("前置：移除必须被受理", Status.SUCCESS, removed.status());
-        assertFalse("前置：必须有在途作业", jobsOf(manager()).isEmpty());
-
-        ReceiptRecorder overlap = new ReceiptRecorder();
-        manager().operate(player, OperationRequest.move(
-            id, 8, 64, 8, OrthogonalTransform.identity()), overlap);
-
-        assertEquals("重叠必须如实拒绝", Status.MOVE_OVERLAP, overlap.status());
-        assertEquals("被拒绝的移动不得改变投影状态", ProjectionState.REMOVING,
-            projectionsOf(manager()).get(Long.valueOf(id)).getState());
-        assertFalse("被拒绝的移动不得拔掉在途作业", jobsOf(manager()).isEmpty());
-    }
-
-    /**
-     * <b>接管之后状态跟着事实走</b>：投影不能停在"有执行器在动它"的状态上。
-     *
-     * <p>第 58 路审查实测：{@code REMOVING} 中受理 MOVE 会留下"锚点已改、状态仍是移除中、作业为空"
-     * 的投影，而 fill 又被状态闸门拒掉。接管把在途态归一为"待填充"，移动成功后就落在这一档
-     * ——而不是回到被中止的 REMOVING。</p>
-     */
-    @Test
-    public void takeoverOfAnInFlightJobNormalizesTheState() throws Exception {
-        File dir = temporaryDirectory();
-        ShellWorld world = world(0, dir);
-        ShellPlayer player = player(server("tester"), world, "tester", 0);
-        ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
-        useWorldDirectory(dir);
-
-        ReceiptRecorder created = new ReceiptRecorder();
-        manager().create(player, createRequest(0, false), created);
-        long id = created.receipt.getProjectionId();
-
-        ReceiptRecorder removed = new ReceiptRecorder();
-        manager().operate(player, OperationRequest.of(id, Operation.REMOVE), removed);
-        assertEquals("前置：移除必须被受理", Status.SUCCESS, removed.status());
-        assertEquals("前置：投影进入移除中", ProjectionState.REMOVING,
-            projectionsOf(manager()).get(Long.valueOf(id)).getState());
-
-        ReceiptRecorder moved = new ReceiptRecorder();
-        manager().operate(player, OperationRequest.move(
-            id, 64, 64, 64, OrthogonalTransform.identity()), moved);
-        assertEquals("接管后的移动必须被受理", Status.SUCCESS, moved.status());
-        assertEquals("受理后投影进入移动中", ProjectionState.MOVING,
-            projectionsOf(manager()).get(Long.valueOf(id)).getState());
-
-        for (int tick = 0; tick < 64; tick++) {
-            manager().onServerTick(tick());
-        }
-
-        Projection after = projectionsOf(manager()).get(Long.valueOf(id));
-        assertNotNull("移动成功后投影必须留在表里", after);
-        assertEquals("被中止的在途作业不得把状态带回来：移动成功后是待填充", ProjectionState.MARKED,
-            after.getState());
-        assertEquals("移动成功后锚点必须更新", 64, after.getOriginX());
-    }
-
-    /**
-     * <b>被拒绝的移除不得动在途作业</b>：接管必须发生在全部校验之后（与移动同形的另一半）。
-     *
-     * <p>第 59 路审查实测：把 {@code remove} 的接管还原成"归属判定后立刻接管"的真实旧形态后，
-     * 全仓 472 例仍然全绿——只有它的私有探针变红。这条把它钉进仓内。</p>
-     */
-    @Test
-    public void rejectedRemovalDoesNotAbortAnInFlightJob() throws Exception {
-        File dir = temporaryDirectory();
-        ShellWorld world = world(0, dir);
-        ShellPlayer owner = player(server("tester"), world, "tester", 0);
-        ServerBlueprintLimitRegistry.getInstance().acceptRequest(owner, 1 << 20);
-        useWorldDirectory(dir);
-
-        ReceiptRecorder created = new ReceiptRecorder();
-        manager().create(owner, createRequest(0, false), created);
-        long id = created.receipt.getProjectionId();
-
-        ReceiptRecorder removed = new ReceiptRecorder();
-        manager().operate(owner, OperationRequest.of(id, Operation.REMOVE), removed);
-        assertEquals("前置：移除必须被受理", Status.SUCCESS, removed.status());
-        assertFalse("前置：必须有在途作业", jobsOf(manager()).isEmpty());
-
-        // 同一名归属者（UUID 同名同值）、但维度不同：维度校验落在接管之前
-        ShellPlayer elsewhere = player(server("tester"), world, "tester", 1);
-        ServerBlueprintLimitRegistry.getInstance().acceptRequest(elsewhere, 1 << 20);
-        ReceiptRecorder rejected = new ReceiptRecorder();
-        manager().operate(elsewhere, OperationRequest.of(id, Operation.REMOVE), rejected);
-
-        assertEquals("维度不符必须如实拒绝", Status.WORLD_CHANGED, rejected.status());
-        assertEquals("被拒绝的移除不得改变投影状态", ProjectionState.REMOVING,
-            projectionsOf(manager()).get(Long.valueOf(id)).getState());
-        assertFalse("被拒绝的移除不得拔掉在途作业", jobsOf(manager()).isEmpty());
-    }
-
-    /**
-     * <b>停机把在途态（不只是建造）归一</b>：状态与磁盘都必须跟着事实走。
-     *
-     * <p>第 59 路审查实测：把 {@code rollbackOnServerStop} 改回只认 {@code BUILDING} 后全仓全绿
-     * （只有探针变红）。这条钉住"内存与磁盘都归一、进度同时清零"。</p>
-     */
-    @Test
-    public void serverStopNormalizesARemovalInFlight() throws Exception {
-        File dir = temporaryDirectory();
-        ShellWorld world = world(0, dir);
-        ShellPlayer player = player(server("tester"), world, "tester", 0);
-        ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
-        useWorldDirectory(dir);
-
-        ReceiptRecorder created = new ReceiptRecorder();
-        manager().create(player, createRequest(0, false), created);
-        long id = created.receipt.getProjectionId();
-
-        ReceiptRecorder removed = new ReceiptRecorder();
-        manager().operate(player, OperationRequest.of(id, Operation.REMOVE), removed);
-        assertEquals("前置：移除必须被受理", Status.SUCCESS, removed.status());
-        Projection before = projectionsOf(manager()).get(Long.valueOf(id));
-        assertEquals("前置：投影进入移除中", ProjectionState.REMOVING, before.getState());
-        // 给一个非零进度读数：归一必须连它一起清掉（否则这条断言恒真、没有区分力）
-        before.setProgress(128L, 4096L);
-
-        manager().onServerStopping();
-
-        Projection after = projectionsOf(manager()).get(Long.valueOf(id));
-        assertNotNull("停机不销毁投影（不变量 P1）", after);
-        assertEquals("停机回滚后状态必须归一为待填充（不能只认构建中）", ProjectionState.MARKED,
-            after.getState());
-        assertEquals("归一必须同时清掉进度读数", 0L, after.getDone());
-
-        Projection onDisk = null;
-        for (Projection projection : ProjectionStore.loadAll(dir)) {
-            if (projection.getId() == id) {
-                onDisk = projection;
+        Projection projection = projectionsOf(manager()).get(Long.valueOf(id));
+        MaterialKey key = MaterialIdentities.keyOf(new ItemStack(registeredItem("test:delete"), 1, 0));
+        projection.getBuffer().deposit(key, 3L);
+        File blocked = temporaryDirectory();
+        Path obstacle = ProjectionStore.directoryOf(blocked).resolve(id + ".qzproj");
+        Files.createDirectories(obstacle);
+        Files.write(obstacle.resolve("keep"), new byte[] { 1 });
+        int[] accesses = { 0 };
+        // 两次持久化用真实目标，第三次目录解析（删档）落到非空目录，从真实 Files.delete 返回失败。
+        useWorldDirectory(new File(dir.getPath()) {
+            @Override public Path toPath() {
+                return ++accesses[0] == 3 ? blocked.toPath() : dir.toPath();
             }
-        }
-        assertNotNull("磁盘上必须仍有一份投影", onDisk);
-        assertEquals("磁盘上不得留下在途态", ProjectionState.MARKED, onDisk.getState());
+        });
+        ReceiptRecorder ended = new ReceiptRecorder();
+        manager().operate(player, OperationRequest.cancel(id, 51L), ended);
+        assertEquals(Status.SERVER_STORAGE_UNAVAILABLE, ended.status());
+        assertEquals(3, accesses[0]);
+        assertEquals(ProjectionState.CLOSING, projection.getState());
+        assertEquals(0L, projection.getBuffer().amountOf(key));
+        assertEquals(1, world.spawnedEntities.size());
+        Projection saved = ProjectionStore.loadAll(dir).get(0);
+        assertEquals(ProjectionState.CLOSING, saved.getState());
+        assertTrue(saved.getBuffer().isEmpty());
+        ReceiptRecorder denied = new ReceiptRecorder();
+        manager().operate(player, OperationRequest.build(id, 52L), denied);
+        assertEquals(Status.STATE_NOT_ALLOWED, denied.status());
+        accesses[0] = 0;
+        useWorldDirectory(new File(dir.getPath()) {
+            @Override public Path toPath() {
+                accesses[0]++;
+                return dir.toPath();
+            }
+        });
+        manager().operate(player, OperationRequest.cancel(id, 53L), ended);
+        assertEquals(Status.SUCCESS, ended.status());
+        assertEquals("只剩一次删档，不重写余额", 1, accesses[0]);
+        assertEquals(1, world.spawnedEntities.size());
+        assertTrue(ProjectionStore.loadAll(dir).isEmpty());
     }
 
-    /**
-     * <b>移动只改位置</b>：目标姿态与层序取投影自己的值，请求不接受层配置。
-     *
-     * <p>第 59 路审查实测：把 {@code move} 改回消费请求值后全仓全绿（只有探针变红）。这条用
-     * "投影带非恒等姿态 + 内部层序、请求带另一姿态"钉住服务端权威。</p>
-     */
-    @Test
-    public void moveKeepsTheProjectionsOwnTransformAndLayer() throws Exception {
-        File dir = temporaryDirectory();
-        ShellWorld world = world(0, dir);
-        ShellPlayer player = player(server("tester"), world, "tester", 0);
-        ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
-        useWorldDirectory(dir);
-
-        ReceiptRecorder created = new ReceiptRecorder();
-        manager().create(player, createRequest(0, false), created);
-        long id = created.receipt.getProjectionId();
-
-        // 内部层序随投影保存，但当前阶段不对客户端回显为有效方向。
-        Projection projection = projectionsOf(manager()).get(Long.valueOf(id));
-        OrthogonalTransform ownTransform = OrthogonalTransform.quarterTurnX();
-        LayerOrder ownLayer = new LayerOrder(1, LayerOrder.Direction.DESCENDING);
-        projection.moveTo(0, 64, 0, ownTransform, ownLayer, PlacementBounds.at(0, 64, 0, 1, 1, 1));
-
-        ReceiptRecorder moved = new ReceiptRecorder();
-        manager().operate(player, OperationRequest.move(
-            id, 64, 64, 64, OrthogonalTransform.identity()), moved);
-        assertEquals("移动必须被受理", Status.SUCCESS, moved.status());
-
-        for (int tick = 0; tick < 64; tick++) {
-            manager().onServerTick(tick());
-        }
-
-        Projection after = projectionsOf(manager()).get(Long.valueOf(id));
-        assertNotNull(after);
-        assertEquals("移动不得顺带换姿态：必须保持投影自己的值", ownTransform, after.getTransform());
-        assertEquals("移动不得顺带换层：必须保持投影自己的值", ownLayer, after.getLayer());
-        assertEquals("锚点必须更新到请求的新位置", 64, after.getOriginX());
-        // 世界里的框要跟着一起走：范围没更新的话，块搬过去了、框还留在原处
-        assertNotNull("移动必须同时更新世界范围", after.getBounds());
-        assertEquals("范围的锚点必须与锚点同源", after.getOriginX(), after.getBounds().minX());
-    }
-
-    /**
-     * <b>已建造的投影被拒绝移动时必须零副作用</b>：档位、进度、锚点、在途执行器一个都不动。
-     *
-     * <p>旧版这条钉的是"移动成功后仍是完成"（{@code onMoveSettled} 不得把 COMPLETE 降级）；参数冻结
-     * （用户 2026-09-20 裁定）之后那条分支不可达——凡是有 {@code COMPLETE} 的投影必然
-     * {@code buildAccepted}，移动在受理点就被拒。这里改为钉住真正成立的契约：<b>拒绝零副作用</b>。</p>
-     *
-     * <p><b>为什么档位是手工置入的</b>：纯 JVM 里没有方块注册表，「真实成功填充 → COMPLETE」不可达
-     * （同 {@code settlingABuildPersistsTheTerminalState} 的说明）。但判据 {@code hasBeenBuilt} 只看受理批次、
-     * 与档位无关——"已建造"这一前置由<b>真实受理</b>提供，档位只用来验证"拒绝不会改它"。</p>
-     *
-     * <p><b>刻意不驱动 tick</b>：移动是即时拒绝、不存在 move 作业；受理填充留下的那个 BuildJob 与本契约无关，
-     * 驱动它只会让用例依赖一份在纯 JVM 里注定读不到实体数据的作业（旧版正是这样，还顺带把断言变成
-     * "人工状态保持人工状态"）。</p>
-     */
-    @Test
-    public void rejectingAMoveOfABuiltProjectionHasNoSideEffects() throws Exception {
-        File dir = temporaryDirectory();
-        ShellWorld world = world(0, dir);
-        ShellPlayer player = player(server("tester"), world, "tester", 0);
-        ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
-        useWorldDirectory(dir);
-
-        ReceiptRecorder created = new ReceiptRecorder();
-        manager().create(player, createRequest(0, false), created);
-        long id = created.receipt.getProjectionId();
-
-        Projection before = projectionsOf(manager()).get(Long.valueOf(id));
-        ReceiptRecorder accepted = new ReceiptRecorder();
-        manager().operate(player, OperationRequest.build(id, 5L), accepted);
-        assertEquals("前置：填充必须被受理", Status.SUCCESS, accepted.status());
-        assertTrue("前置：受理后必须算作已建造", before.isBuildAccepted());
-        before.setState(ProjectionState.COMPLETE);
-        before.setProgress(4096L, 4096L);
-        int originX = before.getOriginX();
-        int originY = before.getOriginY();
-        int originZ = before.getOriginZ();
-        long done = before.getDone();
-        long total = before.getTotal();
-
-        ReceiptRecorder moved = new ReceiptRecorder();
-        manager().operate(player, OperationRequest.move(
-            id, 64, 64, 64, OrthogonalTransform.identity()), moved);
-
-        assertEquals("已经开始过建造的投影不能再移动", Status.ALREADY_BUILT, moved.status());
-        assertTrue("拒绝同样是即时终态帧", moved.receipt.isSettled());
-        Projection after = projectionsOf(manager()).get(Long.valueOf(id));
-        assertNotNull("拒绝不得把投影从表里拿掉", after);
-        assertEquals("被拒绝的移动不得改变建造档位", ProjectionState.COMPLETE, after.getState());
-        assertEquals("被拒绝的移动不得动进度", done, after.getDone());
-        assertEquals("被拒绝的移动不得动进度总量", total, after.getTotal());
-        assertEquals("被拒绝的移动不得改锚点 X", originX, after.getOriginX());
-        assertEquals("被拒绝的移动不得改锚点 Y", originY, after.getOriginY());
-        assertEquals("被拒绝的移动不得改锚点 Z", originZ, after.getOriginZ());
-        assertFalse("被拒绝的移动不得拔掉在途执行器", jobsOf(manager()).isEmpty());
-    }
-
-    /**
-     * <b>取消在途投影不得被接管归一的落盘写回</b>：取消之后磁盘上必须没有档案。
-     *
-     * <p>第 59 路审查实测：接管归一里的 {@code persist} 会把刚被删掉的档案重建为 {@code MARKED}
-     * ——重启后投影复活，不变量 P4「取消 ＝ 投影消失」被撤销（上一提交不存在这条回归）。
-     * 这条用它给出的同一形态钉住：受理移除（有在途作业）→ 取消 → 目录必须为空。</p>
-     */
-    @Test
-    public void cancelOfAnInFlightProjectionLeavesNoArchive() throws Exception {
-        File dir = temporaryDirectory();
-        ShellWorld world = world(0, dir);
-        ShellPlayer player = player(server("tester"), world, "tester", 0);
-        ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
-        useWorldDirectory(dir);
-
-        ReceiptRecorder created = new ReceiptRecorder();
-        manager().create(player, createRequest(0, false), created);
-        long id = created.receipt.getProjectionId();
-
-        ReceiptRecorder removed = new ReceiptRecorder();
-        manager().operate(player, OperationRequest.of(id, Operation.REMOVE), removed);
-        assertEquals("前置：移除必须被受理", Status.SUCCESS, removed.status());
-        assertFalse("前置：必须有在途作业", jobsOf(manager()).isEmpty());
-        assertEquals("前置：盘上必须有一份档案（否则这条断言没有区分力）", 1,
-            ProjectionStore.loadAll(dir).size());
-
-        ReceiptRecorder cancelled = new ReceiptRecorder();
-        manager().operate(player, OperationRequest.of(id, Operation.CANCEL), cancelled);
-
-        assertEquals("取消必须成功", Status.SUCCESS, cancelled.status());
-        assertTrue("投影必须从表里消失", projectionsOf(manager()).isEmpty());
-        assertTrue("取消后不得留下在途作业", jobsOf(manager()).isEmpty());
-        // 驱动一段 tick：**当前无现存区分力**（第 61 路 O4 实测：取消后 jobs / projections 已空，循环是 no-op），
-        // 保留是为将来"写回挪到异步收口路径"预留的探针
-        for (int tick = 0; tick < 64; tick++) {
-            manager().onServerTick(tick());
-        }
-        assertTrue("磁盘上不得留下档案（否则重启后复活）",
-            ProjectionStore.loadAll(dir).isEmpty());
-    }
-
-
-    /**
-     * <b>成功收口的统一生命周期终态由真实执行体承重</b>。
-     *
-     * <p>第 61 路审查实测：只重放迁移序列的用例挡不住"settle 分支写错"（把 ABANDONED 记成 DONE
-     * 后全仓 484 例仍绿）。这里读<b>运行中作业</b>的 {@code lifecycle} 字段（与建造侧
-     * {@code PlacementJobTest} 同形的反射读法），断言的是真实接线。</p>
-     */
-    @Test
-    public void aCompletedRemovalSettlesItsLifecycleAsDone() throws Exception {
-        File dir = temporaryDirectory();
-        ShellWorld world = world(0, dir);
-        ShellPlayer player = player(server("tester"), world, "tester", 0);
-        ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
-        useWorldDirectory(dir);
-
-        ReceiptRecorder created = new ReceiptRecorder();
-        manager().create(player, createRequest(0, false), created);
-        long id = created.receipt.getProjectionId();
-
-        ReceiptRecorder removed = new ReceiptRecorder();
-        manager().operate(player, OperationRequest.of(id, Operation.REMOVE), removed);
-        assertEquals("前置：移除必须被受理", Status.SUCCESS, removed.status());
-        ProjectionJob job = jobsOf(manager()).get(Long.valueOf(id));
-        assertNotNull("前置：必须有在途作业", job);
-        assertEquals("受理后统一生命周期停在受理档（首个 tick 才进入写世界档）",
-            BlueprintJobStage.SCANNING, lifecycleOf(job).stage());
-
-        manager().onServerTick(tick());
-        BlueprintJobStage afterFirstTick = lifecycleOf(job).stage();
-        assertTrue("首个 tick 必须离开受理档（step 入口对齐的唯一保证）：" + afterFirstTick,
-            afterFirstTick != BlueprintJobStage.SCANNING);
-        for (int tick = 1; tick < 64; tick++) {
-            manager().onServerTick(tick());
-        }
-
-        assertEquals("成功收口必须把统一生命周期推到 DONE",
-            BlueprintJobStage.DONE, lifecycleOf(job).stage());
-    }
-
-    /**
-     * <b>被接管的作业把统一生命周期收口到 CANCELLED</b>（不是 DONE）。
-     *
-     * <p>第 61 路变异 M4 实测：把 {@code settle} 的 ABANDONED 分支改成 {@code finish(true)}
-     * 后全仓全绿——只有读真实作业 lifecycle 的断言能杀掉它。</p>
-     */
-    @Test
-    public void aTakenOverRemovalSettlesItsLifecycleAsCancelled() throws Exception {
-        File dir = temporaryDirectory();
-        ShellWorld world = world(0, dir);
-        ShellPlayer player = player(server("tester"), world, "tester", 0);
-        ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
-        useWorldDirectory(dir);
-
-        ReceiptRecorder created = new ReceiptRecorder();
-        manager().create(player, createRequest(0, false), created);
-        long id = created.receipt.getProjectionId();
-
-        ReceiptRecorder removed = new ReceiptRecorder();
-        manager().operate(player, OperationRequest.of(id, Operation.REMOVE), removed);
-        assertEquals("前置：移除必须被受理", Status.SUCCESS, removed.status());
-        ProjectionJob job = jobsOf(manager()).get(Long.valueOf(id));
-        assertNotNull("前置：必须有在途作业", job);
-
-        ReceiptRecorder reedit = new ReceiptRecorder();
-        manager().operate(player, OperationRequest.of(id, Operation.REEDIT), reedit);
-        assertEquals("前置：接管必须成功", Status.SUCCESS, reedit.status());
-
-        assertEquals("接管中止必须收口到 CANCELLED（不是 DONE）",
-            BlueprintJobStage.CANCELLED, lifecycleOf(job).stage());
-    }
-
-    /**
-     * <b>回滚相位必须在有限 tick 内收口</b>：第 61 路 I1 的防线。
-     *
-     * <p>{@code fail()} 在回滚相位会早退（回滚要么做完、要么如实报告不完整），因此回滚链上的
-     * 任何异常都必须由 {@code failAndEnsureSettled} 兜住——否则相位不动、永不结算，投影永远停在
-     * "移除中"（第 61 路实测：注入非法迁移后全仓 484 例全绿，只有这条形态的探针变红）。</p>
-     */
-    @Test
-    public void aRemovalInTheRollbackPhaseSettlesWithinBoundedTicks() throws Exception {
-        File dir = temporaryDirectory();
-        ShellWorld world = world(0, dir);
-        ShellPlayer player = player(server("tester"), world, "tester", 0);
-        ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
-        useWorldDirectory(dir);
-
-        ReceiptRecorder created = new ReceiptRecorder();
-        manager().create(player, createRequest(0, false), created);
-        long id = created.receipt.getProjectionId();
-
-        ReceiptRecorder removed = new ReceiptRecorder();
-        manager().operate(player, OperationRequest.of(id, Operation.REMOVE), removed);
-        assertEquals("前置：移除必须被受理", Status.SUCCESS, removed.status());
-        ProjectionJob job = jobsOf(manager()).get(Long.valueOf(id));
-        assertNotNull("前置：必须有在途作业", job);
-        // 合成回滚相位（纯 JVM 里没有格匹配，走不到真实回滚）：这正是第 61 路探针的形态
-        setField(job, RemovalJob.class, "stage", RemovalJob.Stage.ROLLBACK);
-
-        for (int tick = 0; tick < 32; tick++) {
-            manager().onServerTick(tick());
-        }
-
-        assertTrue("回滚相位必须在有限 tick 内收口（否则作业永久卡死）", jobsOf(manager()).isEmpty());
-        assertEquals("回滚收口必须落到 FAILED（回滚链的出口只有失败或取消）",
-            BlueprintJobStage.FAILED, lifecycleOf(job).stage());
-    }
-
-    /** 读真实作业的统一生命周期（与建造侧 PlacementJobTest 同形的反射读法）。 */
-    private static JobLifecycle lifecycleOf(ProjectionJob job) throws Exception {
-        Field field = field(job.getClass(), "lifecycle");
-        field.setAccessible(true);
-        return (JobLifecycle) field.get(job);
-    }
-
-    /**
-     * <b>受理档下的失败必须收口，不得卡死</b>（第 62 路 O2 的防线）。
-     *
-     * <p>受理后、首个 tick 的入口对齐之前若走到 {@code fail()} 且"已开始清扫"为真，进回滚链的迁移
-     * （{@code SCANNING → ROLLING_BACK}）非法——真实路径里 {@code sweepStarted} 只在入口对齐之后
-     * 才置位（故不可达），但 {@code fail} 自身抛出会穿出 tick 循环、把作业永久留在在途表里。
-     * 这条用合成态钉住"照旧收口"。</p>
-     */
-    @Test
-    public void aRemovalThatFailsBeforeTheEntryAlignmentSettlesInsteadOfHanging() throws Exception {
-        File dir = temporaryDirectory();
-        ShellWorld world = world(0, dir);
-        ShellPlayer player = player(server("tester"), world, "tester", 0);
-        ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
-        useWorldDirectory(dir);
-
-        ReceiptRecorder created = new ReceiptRecorder();
-        manager().create(player, createRequest(0, false), created);
-        long id = created.receipt.getProjectionId();
-
-        ReceiptRecorder removed = new ReceiptRecorder();
-        manager().operate(player, OperationRequest.of(id, Operation.REMOVE), removed);
-        assertEquals("前置：移除必须被受理", Status.SUCCESS, removed.status());
-        ProjectionJob job = jobsOf(manager()).get(Long.valueOf(id));
-        assertNotNull("前置：必须有在途作业", job);
-        // 纯 JVM 里没有格匹配（扫不到真实格子），因此把"已开始清扫"置位，再让作用域校验失败——
-        // 走的正是"清扫中途失败"这条路径
-        setField(job, RemovalJob.class, "sweepStarted", Boolean.TRUE);
-        setField(player, Entity.class, "dimension", Integer.valueOf(1));
-
-        manager().onServerTick(tick());
-
-        assertEquals("合成态下的失败必须如实收口（fail 自身抛出不得穿出 tick 循环）",
-            BlueprintJobStage.FAILED, lifecycleOf(job).stage());
-        assertTrue("作业必须移出在途表（不得卡死）", jobsOf(manager()).isEmpty());
-    }
-
-    /** <b>移动侧成功收口 → DONE</b>（第 62 路 I2：三条防线此前只覆盖移除侧）。 */
-    @Test
-    public void aCompletedMoveSettlesItsLifecycleAsDone() throws Exception {
-        File dir = temporaryDirectory();
-        ShellWorld world = world(0, dir);
-        ShellPlayer player = player(server("tester"), world, "tester", 0);
-        ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
-        useWorldDirectory(dir);
-
-        ReceiptRecorder created = new ReceiptRecorder();
-        manager().create(player, createRequest(0, false), created);
-        long id = created.receipt.getProjectionId();
-
-        ReceiptRecorder moved = new ReceiptRecorder();
-        manager().operate(player, OperationRequest.move(
-            id, 64, 64, 64, OrthogonalTransform.identity()), moved);
-        assertEquals("前置：移动必须被受理", Status.SUCCESS, moved.status());
-        ProjectionJob job = jobsOf(manager()).get(Long.valueOf(id));
-        assertNotNull("前置：必须有在途作业", job);
-        assertEquals("受理后统一生命周期停在受理档", BlueprintJobStage.SCANNING, lifecycleOf(job).stage());
-
-        for (int tick = 0; tick < 64; tick++) {
-            manager().onServerTick(tick());
-        }
-
-        assertEquals("成功收口必须把统一生命周期推到 DONE",
-            BlueprintJobStage.DONE, lifecycleOf(job).stage());
-    }
-
-    /** <b>移动侧被接管 → CANCELLED</b>（杀掉"ABANDONED 记成 DONE"的移动侧变异）。 */
-    @Test
-    public void aTakenOverMoveSettlesItsLifecycleAsCancelled() throws Exception {
-        File dir = temporaryDirectory();
-        ShellWorld world = world(0, dir);
-        ShellPlayer player = player(server("tester"), world, "tester", 0);
-        ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
-        useWorldDirectory(dir);
-
-        ReceiptRecorder created = new ReceiptRecorder();
-        manager().create(player, createRequest(0, false), created);
-        long id = created.receipt.getProjectionId();
-
-        ReceiptRecorder moved = new ReceiptRecorder();
-        manager().operate(player, OperationRequest.move(
-            id, 64, 64, 64, OrthogonalTransform.identity()), moved);
-        assertEquals("前置：移动必须被受理", Status.SUCCESS, moved.status());
-        ProjectionJob job = jobsOf(manager()).get(Long.valueOf(id));
-        assertNotNull("前置：必须有在途作业", job);
-
-        ReceiptRecorder reedit = new ReceiptRecorder();
-        manager().operate(player, OperationRequest.of(id, Operation.REEDIT), reedit);
-        assertEquals("前置：接管必须成功", Status.SUCCESS, reedit.status());
-
-        assertEquals("接管中止必须收口到 CANCELLED（不是 DONE）",
-            BlueprintJobStage.CANCELLED, lifecycleOf(job).stage());
-    }
-
-    /** <b>移动侧回滚相位必须在有限 tick 内收口</b>（同形防线，杀移动侧收口分支变异）。 */
-    @Test
-    public void aMoveInTheRollbackPhaseSettlesWithinBoundedTicks() throws Exception {
-        File dir = temporaryDirectory();
-        ShellWorld world = world(0, dir);
-        ShellPlayer player = player(server("tester"), world, "tester", 0);
-        ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
-        useWorldDirectory(dir);
-
-        ReceiptRecorder created = new ReceiptRecorder();
-        manager().create(player, createRequest(0, false), created);
-        long id = created.receipt.getProjectionId();
-
-        ReceiptRecorder moved = new ReceiptRecorder();
-        manager().operate(player, OperationRequest.move(
-            id, 64, 64, 64, OrthogonalTransform.identity()), moved);
-        assertEquals("前置：移动必须被受理", Status.SUCCESS, moved.status());
-        ProjectionJob job = jobsOf(manager()).get(Long.valueOf(id));
-        assertNotNull("前置：必须有在途作业", job);
-        setField(job, MovingJob.class, "stage", MovingJob.Stage.ROLLBACK);
-
-        for (int tick = 0; tick < 32; tick++) {
-            manager().onServerTick(tick());
-        }
-
-        assertTrue("回滚相位必须在有限 tick 内收口（否则作业永久卡死）", jobsOf(manager()).isEmpty());
-        assertEquals("回滚收口必须落到 FAILED", BlueprintJobStage.FAILED, lifecycleOf(job).stage());
-    }
-
-    /**
-     * <b>接管中止的还原不完整时：留痕标记不完整、生命周期收口为 FAILED</b>（F1 修复要点）。
-     *
-     * <p>做法：受理后推进一 tick（让清扫真的开始过，否则接管本来就不必留痕），把作业账本换成
-     * 「纯 JVM 里也能记账」的一份并写入一格已改动的记录，再把区块提供者换成「列永远备不出来」
-     *（{@code chunkExists} 恒 false ⇒ {@code restoreReadyNow} 必失败）。修复前 {@code abortForTakeover}
-     * 无论还原成败都按 {@code Settlement.ABANDONED} 收口，于是「回滚没做完」被记成 CANCELLED。
-     * 现在与 {@code BuildJob.abandonForServerStop(boolean)} 同口径：不完整 = FAILURE（FAILED）。</p>
-     */
-    @Test
-    public void aTakeoverWhoseRestoreIsIncompleteSettlesAsFailedWithAnIncompleteNotice() throws Exception {
-        File dir = temporaryDirectory();
-        ShellWorld world = world(0, dir);
-        ShellPlayer player = player(server("tester"), world, "tester", 0);
-        ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
-        useWorldDirectory(dir);
-
-        ReceiptRecorder created = new ReceiptRecorder();
-        manager().create(player, createRequest(0, false), created);
-        long id = created.receipt.getProjectionId();
-
-        ReceiptRecorder removed = new ReceiptRecorder();
-        manager().operate(player, OperationRequest.of(id, Operation.REMOVE), removed);
-        assertEquals("前置：移除必须被受理", Status.SUCCESS, removed.status());
-        ProjectionJob job = jobsOf(manager()).get(Long.valueOf(id));
-        assertNotNull("前置：必须有在途作业", job);
-        manager().onServerTick(tick());
-
-        installSweptRecords(job, world, dir, 1);
-        setField(world, ShellWorld.class, "provider", chunkProvider(false));
-
-        RollbackNotice notice = job.abortForTakeover();
-
-        assertNotNull("动过世界的接管中止必须留痕", notice);
-        assertTrue("列备不出来 ⇒ 留痕必须标记回滚不完整", notice.isIncomplete());
-        assertEquals("还原不完整必须按 FAILED 收口（不能记成 CANCELLED）",
-            BlueprintJobStage.FAILED, lifecycleOf(job).stage());
-        job.releaseResources();
-    }
-
-    /** <b>停机回滚的还原不完整时：留痕标记不完整、生命周期收口为 FAILED</b>（与上一条同一判据）。 */
-    @Test
-    public void aServerStopWhoseRestoreIsIncompleteSettlesAsFailedWithAnIncompleteNotice() throws Exception {
-        File dir = temporaryDirectory();
-        ShellWorld world = world(0, dir);
-        ShellPlayer player = player(server("tester"), world, "tester", 0);
-        ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
-        useWorldDirectory(dir);
-
-        ReceiptRecorder created = new ReceiptRecorder();
-        manager().create(player, createRequest(0, false), created);
-        long id = created.receipt.getProjectionId();
-
-        ReceiptRecorder removed = new ReceiptRecorder();
-        manager().operate(player, OperationRequest.of(id, Operation.REMOVE), removed);
-        assertEquals("前置：移除必须被受理", Status.SUCCESS, removed.status());
-        ProjectionJob job = jobsOf(manager()).get(Long.valueOf(id));
-        assertNotNull("前置：必须有在途作业", job);
-        manager().onServerTick(tick());
-
-        installSweptRecords(job, world, dir, 1);
-        setField(world, ShellWorld.class, "provider", chunkProvider(false));
-
-        RollbackNotice notice = job.rollbackImmediatelyForServerStop();
-
-        assertNotNull("动过世界的停机回滚必须留痕", notice);
-        assertTrue("列备不出来 ⇒ 停机留痕必须标记回滚不完整", notice.isIncomplete());
-        assertEquals("停机还原不完整同样必须按 FAILED 收口（不能记成 CANCELLED）",
-            BlueprintJobStage.FAILED, lifecycleOf(job).stage());
-        // 兜底分支（停机回滚**本身抛异常**时注册表走的那条）也必须如实标记不完整
-        RollbackNotice fallback = ServerProjectionRegistry.incompleteStopNotice(
-            job, new IllegalStateException("simulated stop-rollback failure"));
-        assertNotNull("兜底留痕不得为 null", fallback);
-        assertTrue("兜底留痕必须标记回滚不完整（P3）", fallback.isIncomplete());
-        job.releaseResources();
-    }
-
-    /**
-     * <b>移动回滚必须按格子预算真实分片，且两遍都正确还原</b>（F1 修复要点）。
-     *
-     * <p>修复前 {@code MovingJob.rollback} 收下 {@code budget} 却整个忽略：一次调用把两遍（方块本体 +
-     * metadata/TE）在同一 tick 里全量做完。这条逐次调用 {@code rollback(1)} 并断言"一次只还原一条"：
-     * 三格分三次还原，之后第二遍同样按预算推进，最终世界整份还原。变异（去掉预算）会让第一次调用后
-     * 三格同时出现，断言当场变红。</p>
-     */
-    @Test
-    public void aMoveRollbackIsSlicedByTheBudgetAndStillRestoresEverything() throws Exception {
-        File dir = temporaryDirectory();
-        ShellWorld world = world(0, dir);
-        ShellPlayer player = player(server("tester"), world, "tester", 0);
-        ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
-        useWorldDirectory(dir);
-
-        ReceiptRecorder created = new ReceiptRecorder();
-        manager().create(player, createRequest(0, false), created);
-        long id = created.receipt.getProjectionId();
-
-        ReceiptRecorder moved = new ReceiptRecorder();
-        manager().operate(player, OperationRequest.move(
-            id, 64, 64, 64, OrthogonalTransform.identity()), moved);
-        assertEquals("前置：移动必须被受理", Status.SUCCESS, moved.status());
-        ProjectionJob job = jobsOf(manager()).get(Long.valueOf(id));
-        assertNotNull("前置：必须有在途作业", job);
-
-        RollbackLedger ledger = installSweptRecords(job, world, dir, 3);
-        setField(job, MovingJob.class, "stage", MovingJob.Stage.ROLLBACK);
-        setField(job, MovingJob.class, "moveStarted", Boolean.TRUE);
-        setField(job, MovingJob.class, "originalIndex", Long.valueOf(ledger.size() - 1L));
-
-        Method rollback = MovingJob.class.getDeclaredMethod("rollback", long.class);
-        rollback.setAccessible(true);
-        // 本条直接验证格数上界：显式启动宽裕时间预算；到期边界由 step 级用例覆盖。
-        ((CellWorkBudget) readField(job, "workBudget")).start(java.util.concurrent.TimeUnit.MINUTES.toNanos(1));
-        rollback.invoke(job, Long.valueOf(1L));
-        assertEquals("一次 rollback(1) 只允许还原一条（预算必须真的限制分片）", 1, world.blocks.size());
-        rollback.invoke(job, Long.valueOf(1L));
-        assertEquals("第二次再还原一条", 2, world.blocks.size());
-        rollback.invoke(job, Long.valueOf(1L));
-        assertEquals("第三次还原最后一条，随后才进入第二遍", 3, world.blocks.size());
-        rollback.invoke(job, Long.valueOf(1L));
-        assertEquals("第二遍同样按预算推进，世界不再变化（三格已还原）", 3, world.blocks.size());
-        rollback.invoke(job, Long.valueOf(1L));
-        rollback.invoke(job, Long.valueOf(1L));
-        assertEquals("两遍跑完后世界整份还原", 3, world.blocks.size());
-        assertEquals("回滚必须收口到终态", "DONE", String.valueOf(readField(job, "stage")));
-    }
-
-    @Test
-    public void costlyRemovalRollbackCellsYieldAndRestoreWorldAndMaterials() throws Exception {
-        assertCostlyTraversalRollback(false);
-    }
-
-    @Test
-    public void costlyMoveRollbackCellsYieldAndRestoreWorldAndMaterials() throws Exception {
-        assertCostlyTraversalRollback(true);
-    }
-
-    private void assertCostlyTraversalRollback(boolean moving) throws Exception {
-        File dir = temporaryDirectory();
-        ShellWorld world = world(0, dir);
-        ShellPlayer player = player(server("tester"), world, "tester", 0);
-        ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
-        useWorldDirectory(dir);
-        TerminalRecorder terminal = new TerminalRecorder();
-        setTerminalReceipt(terminal);
-        ReceiptRecorder created = new ReceiptRecorder();
-        manager().create(player, createRequest(0, false), created);
-        long id = created.receipt.getProjectionId();
-        Projection projection = projectionsOf(manager()).get(Long.valueOf(id));
-        MaterialKey material = new MaterialKey("test:budgeted", 0, null);
-        projection.getBuffer().deposit(material, 3L);
-        ReceiptRecorder accepted = new ReceiptRecorder();
-        manager().operate(player, moving
-            ? OperationRequest.move(id, 64, 64, 64, OrthogonalTransform.identity())
-            : OperationRequest.of(id, Operation.REMOVE), accepted);
-        assertEquals(Status.SUCCESS, accepted.status());
-        ProjectionJob job = jobsOf(manager()).get(Long.valueOf(id));
-        RollbackLedger ledger = installSweptRecords(job, world, dir, 3);
-        // 复用既有账本夹具，只替代纯 JVM 无注册表的记账；失败与两遍恢复仍由真实执行器推进。
-        lifecycleOf(job).advanceTo(BlueprintJobStage.ENCODING);
-        setField(job, job.getClass(), moving ? "moveStarted" : "sweepStarted", Boolean.TRUE);
-        Method fail = job.getClass().getDeclaredMethod("fail", Status.class, ResultDetail.class);
-        fail.setAccessible(true);
-        fail.invoke(job, Status.PLACEMENT_FAILED, ResultDetail.none());
-        world.onBlockAccess = PlacementJobTest.expireBudgetOnAccess(job);
-        for (long index = ledger.size() - 1L; index >= 0L; index--) {
-            job.step();
-            assertEquals("昂贵还原之后本 tick 不得继续下一条", ledger.size() - index, world.blocks.size());
-            assertEquals("首遍结束只切换遍次，不执行数据还原", index == 0L,
-                readField(job, "rollbackDataPass"));
-        }
-        assertEquals("第二遍必须从账本末尾开始", ledger.size() - 1L, readField(job, "originalIndex"));
-        // 制造仍待终局化的 metadata，证明第二遍不是只移动游标。
-        world.metadata.replaceAll((position, metadata) -> Integer.valueOf(7));
-        for (long index = ledger.size() - 1L; index >= 0L; index--) {
-            job.step();
-            assertEquals("数据还原同样逐格让出", index - 1L, readField(job, "originalIndex"));
-        }
-        assertEquals("两遍完整收敛", "DONE", String.valueOf(readField(job, "stage")));
-        assertNotNull(terminal.receipt);
-        assertEquals("完整回滚保留原失败码", Status.PLACEMENT_FAILED, terminal.receipt.getStatus());
-        for (int index = 0; index < 3; index++) {
-            assertNotNull(world.getBlock(10 + index, 64, 10));
-            assertEquals("metadata 完整还原", 0, world.getBlockMetadata(10 + index, 64, 10));
-        }
-        assertEquals("回滚不交付任何落物", 0, world.spawnedEntities.size());
-        assertEquals("材料完整保留", 3L, projection.getBuffer().amountOf(material));
-    }
-
-    /** <b>移动侧接管中止的还原不完整同样收口为 FAILED</b>（三条作业同一口径）。 */
-    @Test
-    public void aTakenOverMoveWhoseRestoreIsIncompleteSettlesAsFailed() throws Exception {
-        File dir = temporaryDirectory();
-        ShellWorld world = world(0, dir);
-        ShellPlayer player = player(server("tester"), world, "tester", 0);
-        ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
-        useWorldDirectory(dir);
-
-        ReceiptRecorder created = new ReceiptRecorder();
-        manager().create(player, createRequest(0, false), created);
-        long id = created.receipt.getProjectionId();
-
-        ReceiptRecorder moved = new ReceiptRecorder();
-        manager().operate(player, OperationRequest.move(
-            id, 64, 64, 64, OrthogonalTransform.identity()), moved);
-        assertEquals("前置：移动必须被受理", Status.SUCCESS, moved.status());
-        ProjectionJob job = jobsOf(manager()).get(Long.valueOf(id));
-        assertNotNull("前置：必须有在途作业", job);
-
-        installSweptRecords(job, world, dir, 1);
-        setField(world, ShellWorld.class, "provider", chunkProvider(false));
-
-        RollbackNotice notice = job.abortForTakeover();
-
-        if (notice != null) {
-            assertTrue("有留痕时必须标记回滚不完整", notice.isIncomplete());
-        }
-        assertEquals("移动侧还原不完整同样必须按 FAILED 收口（不能记成 CANCELLED）",
-            BlueprintJobStage.FAILED, lifecycleOf(job).stage());
-        RollbackNotice fallback = ServerProjectionRegistry.incompleteStopNotice(
-            job, new IllegalStateException("simulated stop-rollback failure"));
-        assertTrue("移动侧兜底留痕同样必须标记回滚不完整（P3）", fallback.isIncomplete());
-        job.releaseResources();
-    }
-
-    /** 只认一种合成方块身份的解析器：让真实账本在纯 JVM 里也能记账（与 {@code PlacementJobTest} 同一边界）。 */
     private static BlockIdentityResolver shellIdentity(final Block block) {
         return new BlockIdentityResolver() {
             @Override
@@ -2871,110 +1870,7 @@ public class PlacementPlatformWiringTest {
         };
     }
 
-    /**
-     * 把在途作业的回滚账本换成「纯 JVM 里也能记账」的一份，并写入 {@code count} 格已经改动的记录。
-     *
-     * <p>生产账本用 {@code Block.blockRegistry} 解析方块名，而仓内用例的注册表是空的（探针实测
-     * {@code MinecraftBlockIdentity.nameOf} 返回 null）——这正是 {@code PlacementJobTest} 要注入
-     * {@code FakeBlockIdentity} 的同一条边界；本条只借用同一手法，不改生产路径。</p>
-     */
-    private static RollbackLedger installSweptRecords(
-        ProjectionJob job, ShellWorld world, File dir, int count) throws Exception {
-        Block block = shell(ShellBlock.class);
-        RollbackLedger ledger = new RollbackLedger(dir.toPath(), shellIdentity(block));
-        for (int index = 0; index < count; index++) {
-            world.setBlock(10 + index, 64, 10, block, 0, 0);
-            ledger.capture(world, 10 + index, 64, 10);
-            world.setBlock(10 + index, 64, 10, null, 0, 0);
-        }
-        RollbackLedger previous = (RollbackLedger) readField(job, "originals");
-        previous.close();
-        setField(job, job.getClass(), "originals", ledger);
-        return ledger;
-    }
 
-    /**
-     * <b>清扫中途失败必须保留自己的失败码</b>（第 63 路 R63-I1 的防线）。
-     *
-     * <p>{@code step()} 入口的 {@code enterStage(stage)} 是"清扫中途失败能进回滚链"的唯一保证：
-     * 删掉它之后，失败会因 {@code SCANNING -> ROLLING_BACK} 非法而被收口成 {@code ROLLBACK_FAILED}，
-     * <b>回滚链一步不跑</b>、已清扫的格不再还原。首 tick 断言杀不掉它（空壳世界一 tick 扫完，
-     * 两种代码都到 FINALIZING），本用例用终态码区分。</p>
-     */
-    @Test
-    public void aRemovalThatFailsMidSweepKeepsItsOwnFailureCode() throws Exception {
-        File dir = temporaryDirectory();
-        ShellWorld world = world(0, dir);
-        ShellPlayer player = player(server("tester"), world, "tester", 0);
-        ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
-        useWorldDirectory(dir);
-        TerminalRecorder terminal = new TerminalRecorder();
-        setTerminalReceipt(terminal);
-
-        ReceiptRecorder created = new ReceiptRecorder();
-        manager().create(player, createRequest(0, false), created);
-        long id = created.receipt.getProjectionId();
-
-        ReceiptRecorder removed = new ReceiptRecorder();
-        manager().operate(player, OperationRequest.of(id, Operation.REMOVE), removed);
-        assertEquals("前置：移除必须被受理", Status.SUCCESS, removed.status());
-        // 制造"清扫中途失败"：把区块提供者换成「这一列给不出来」——失败发生在入口对齐已经把生命周期
-        // 推到写世界档**之后**，因此回滚链可达（P3b 形态，第 63 路建议的修法）。
-        // 判据从「逐格 blockExists」换成「区块供给层备不齐列」：清扫现在问的是闸门，不再直接问世界。
-        world.provider = chunkProvider(false);
-
-        for (int tick = 0; tick < 32; tick++) {
-            manager().onServerTick(tick());
-        }
-
-        assertNotNull("必须有终态回执", terminal.receipt);
-        assertEquals("清扫中途失败必须保留自己的失败码（回滚链真的跑过；删掉入口对齐会退化成 ROLLBACK_FAILED）",
-            Status.CHUNK_READ_FAILED, terminal.receipt.getStatus());
-        assertTrue("作业必须结算", jobsOf(manager()).isEmpty());
-    }
-
-    /**
-     * <b>catch 块内 fail 自身抛出也必须收口</b>（第 63 路 R63-I2 的防线）。
-     *
-     * <p>形态：生命周期被合成到受理前（{@code CREATED}）+ 已开始清扫 ⇒ {@code fail} 的
-     * {@code enterStage(ROLLBACK)} 必抛（{@code CREATED -> ROLLING_BACK} 非法）。去掉
-     * {@code failAndEnsureSettled} 的 try/catch 后异常会直接穿出本测试方法；收口码必须是
-     * {@code ROLLBACK_FAILED}（世界停在半写态，不得报成普通放置失败）。</p>
-     */
-    @Test
-    public void aFailureWhoseOwnTransitionThrowsStillSettles() throws Exception {
-        File dir = temporaryDirectory();
-        ShellWorld world = world(0, dir);
-        ShellPlayer player = player(server("tester"), world, "tester", 0);
-        ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
-        useWorldDirectory(dir);
-        TerminalRecorder terminal = new TerminalRecorder();
-        setTerminalReceipt(terminal);
-
-        ReceiptRecorder created = new ReceiptRecorder();
-        manager().create(player, createRequest(0, false), created);
-        long id = created.receipt.getProjectionId();
-
-        ReceiptRecorder removed = new ReceiptRecorder();
-        manager().operate(player, OperationRequest.of(id, Operation.REMOVE), removed);
-        assertEquals("前置：移除必须被受理", Status.SUCCESS, removed.status());
-        ProjectionJob job = jobsOf(manager()).get(Long.valueOf(id));
-        assertNotNull("前置：必须有在途作业", job);
-        setField(job, RemovalJob.class, "lifecycle", new JobLifecycle(BlueprintJobStage.CREATED));
-        setField(job, RemovalJob.class, "sweepStarted", Boolean.TRUE);
-
-        Method fail = RemovalJob.class.getDeclaredMethod(
-            "failAndEnsureSettled", Status.class, ResultDetail.class);
-        fail.setAccessible(true);
-        fail.invoke(job, Status.CHUNK_UNLOADED, ResultDetail.none());
-
-        assertTrue("catch 内抛出也必须收口（不得穿出、不得留在途表）", jobsOf(manager()).isEmpty());
-        assertNotNull("必须有终态回执", terminal.receipt);
-        assertEquals("收口码必须是 ROLLBACK_FAILED（世界停在半写态，不是普通放置失败）",
-            Status.ROLLBACK_FAILED, terminal.receipt.getStatus());
-    }
-
-    /** 终态回执端口的记录器。 */
     private static final class TerminalRecorder implements ServerProjectionRegistry.TerminalReceipt {
 
         private Receipt receipt;
@@ -3224,7 +2120,10 @@ public class PlacementPlatformWiringTest {
             return true;
         }
 
+        int writeCalls;
+
         private void write(int x, int y, int z, Block block, int meta) {
+            writeCalls++;
             if (ignoreWrites || (ignoreAirWrites && block == null)) {
                 // 制造「写下去了但世界没变」：apply 会因此以 PLACEMENT_FAILED 收口并进入回滚链
                 return;
@@ -3353,7 +2252,7 @@ public class PlacementPlatformWiringTest {
 
         private String name;
         private UUID id;
-        /** 收到的本地化键（Q17：三种世界处置 + 无处置 + 存储健康各自映射到哪一键）。 */
+        /** BUILD 中断与存储健康告知沿同一可靠登录通道投递，失败保留到下次登录。 */
         private java.util.List<String> chatKeys;
         /** 是否让聊天投递失败；默认 true —— 既有用例靠空壳 NPE 制造"投递失败"。 */
         private boolean failChatDelivery = true;

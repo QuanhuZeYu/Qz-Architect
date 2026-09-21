@@ -20,21 +20,10 @@ import net.minecraft.world.WorldServer;
  * 捕获侧早已把同一件事交给 {@link ChunkSupply}（缺列不是失败，而是「还没轮到」），本类就是把那份语义
  * 接到放置侧的唯一落点（用户 2026-09-19 裁定 ②：创建侧与放置侧共用同一份区块可用性语义）。</p>
  *
- * <h3>持有策略：MOVE / REMOVE 足迹整体驻留；BUILD 走活动窗口逐列释放</h3>
- *
- * <p>放置的线性序是 Y 外层、Z 中层、X 内层（见 {@code ScopedPlacementCursor}），同一个区块列在每个
- * Y 层都要再碰一次，而一次建造要完整走六个段级相位。捕获侧「一格用完就释放」的策略在这个访问序下会
- * 退化成「标记卸载 → 从盘重读」的往返：1024 列 × 92 层 = 94,208 次重读，每次都是一次 region 文件解析。
- * 因此 {@link #open(WorldServer, PlacementBounds)}（MOVE / REMOVE 仍走它）的策略是<b>首次触碰即登记、
- * 一直持有到作业收口</b>，每列最多加载一次；代价是驻留量等于足迹本身。</p>
- *
- * <p><b>BUILD 不再走这条足迹策略</b>（2B）：{@link #openWindow(WorldServer, PlacementBounds, int)}
- * 传入工作片有限组闭包窗口（普通薄片至多五列、单格片至多两列），片收敛后全部列即
- * {@link #releaseColumn(int, int)} 归还，因此驻留量不随已处理段数增长。<b>措辞订正</b>：窗口列数经
- * {@link ChunkSupplyLimits#withResidentCeiling(int)} 传入，而该方法<b>只会抬高</b>配置上限
- * （默认 {@code maxResidentChunks=256}），并不会把上限压低到窗口列数——BUILD 上真正约束驻留的是
- * "每片按列序归还全部闭包"，不是供给层的持有限额。配置的 {@code maxResidentChunks} 在 BUILD 与 MOVE / REMOVE 的
- * 足迹路径上都不构成有效上限（见 {@code open} / {@code openWindow} 的日志）。</p>
+ * <h3>BUILD 活动窗口</h3>
+ * <p>{@link #openWindow(WorldServer, PlacementBounds, int)} 持有本工作片的有限组闭包，
+ * 片收敛后逐列归还，驻留不随已处理总段数增长。窗口列数只抬高供给下限，
+ * 真正的有界性来自 {@link #releaseColumn(int, int)}，不恢复世界。</p>
  *
  * <h3>为什么每次触碰都要复检</h3>
  *
@@ -53,20 +42,6 @@ import net.minecraft.world.WorldServer;
  * 复检的真实价值有两条：①<b>惰性加载绕不过节流</b>——不先复检的话，逐格读世界会在一次 tick 里同步
  * 读盘/生成任意多列，{@code chunksPerTick} 这个「每 tick 愿意顿多久」的旋钮当场失效；②本作业的
  * 「谁加载的」记账（{@code ours}）会失真，而释放时的<b>不污染纪律</b>正是靠它。</p>
- *
- * <h3>两套需求侧：前向与恢复（F1 修复要点）</h3>
- *
- * <p>供给层对<b>已结算为失败</b>的列是终态：{@link ChunkSupply#demand} 会当场沿用同一个失败结论，
- * 不再重试（见其 javadoc）。这条语义对前向是对的（失败就该收口），但对<b>还原链</b>是致命的——
- * 回滚要读写的，恰恰可能是前向阶段因为超时 / 读失败而被判死的那些列；复用前向需求表就意味着
- * 「一次前向失败永久堵死回滚」，世界停在中间态且再也回不去。因此本闸门持有<b>两套彼此独立的
- * {@link DemandSide}</b>：</p>
- * <ul>
- *   <li>{@link #ready}／{@link #failureStatus(boolean) failureStatus(false)} 走<b>前向侧</b>，语义不变；</li>
- *   <li>{@link #readyForRestore} 走<b>恢复侧</b>，懒建，需求生命周期从头开始；</li>
- *   <li>{@link #advance(boolean)} 每 tick 只推进<b>当前活动的那一侧</b>，所以两侧不会各花一份
- *       {@code chunksPerTick}（每 tick 加载总量守恒）。</li>
- * </ul>
  *
  * <h3>有界预取（F5 修复要点）</h3>
  *
@@ -246,8 +221,6 @@ final class PlacementChunkGate {
     private final int residentCeiling;
     /** 前向需求侧：受理后一直在用，语义与旧实现一致。 */
     private final DemandSide forward;
-    /** 恢复需求侧：<b>懒建</b>——只有真的进还原链才付第二份记账的成本。 */
-    private DemandSide restore;
     private boolean released;
 
     private PlacementChunkGate(
@@ -268,47 +241,11 @@ final class PlacementChunkGate {
         this.forward = new DemandSide();
     }
 
-    /** @return 覆盖 {@code bounds} 足迹的闸门（建造与移除只碰一份范围）。 */
-    static PlacementChunkGate open(WorldServer world, PlacementBounds bounds) {
-        return open(world, bounds, bounds);
-    }
-
-    /**
-     * @return 覆盖两份足迹<b>并集</b>的闸门（搬运要同时读源格、写目标格）
-     *
-     * <p>并集外框可能远大于两次操作各自真正触碰的列，但这不构成浪费：登记是按需的
-     * （{@link #ready} 首次触碰才登记），外框只是「允许登记的范围」。外框本身也不占内存——供给层只用它
-     * 算出读数里的总列数。</p>
-     */
-    static PlacementChunkGate open(WorldServer world, PlacementBounds first, PlacementBounds second) {
-        int minChunkX = Math.min(first.minChunkX(), second.minChunkX());
-        int maxChunkX = Math.max(first.maxChunkX(), second.maxChunkX());
-        int minChunkZ = Math.min(first.minChunkZ(), second.minChunkZ());
-        int maxChunkZ = Math.max(first.maxChunkZ(), second.maxChunkZ());
-        ChunkSupplyPlatform platform = new MinecraftChunkSupplyPlatform(world);
-        long width = (long) maxChunkX - (long) minChunkX + 1L;
-        long depth = (long) maxChunkZ - (long) minChunkZ + 1L;
-        long total = width * depth;
-        int columns = total > Integer.MAX_VALUE ? Integer.MAX_VALUE : (int) total;
-        int configured = ServerPlacementConfig.getMaxResidentChunks();
-        if (columns > configured) {
-            // 这一条必须留痕（第 92 路审查 I4）：放置路径按足迹整体驻留，配置的持有限额在本路径不生效
-            // （见 withResidentCeiling）。不静默改掉运维设的值——巨构的驻留量等于足迹，运维要能在日志里
-            // 看到自己那个旋钮被绕过了、绕过了多少。
-            QzArchitect.LOG.warn(
-                "Blueprint placement footprint is {} chunk column(s), above maxResidentChunks={};"
-                    + " placement keeps its whole footprint resident, so that limit does not apply here",
-                Integer.valueOf(columns), Integer.valueOf(configured));
-        }
-        return new PlacementChunkGate(platform, minChunkX, maxChunkX, minChunkZ, maxChunkZ, columns, columns);
-    }
-
     /**
      * <b>BUILD 专用窗口入口</b>：把活动窗口列数作为供给层的驻留<b>下限</b>传入，而不是整个足迹列数。
      *
      * <p>BUILD 的段是「一个区块列 × 16 个 Y 层」，同一时刻只需当前段那一列（加上有限伙伴列，至多再一列），
-     * 逐列释放后驻留量与已处理总段数无关。MOVE/REMOVE 继续走 {@link #open(WorldServer, PlacementBounds)}
-     * 与 {@link #open(WorldServer, PlacementBounds, PlacementBounds)} 的 whole-footprint 语义。</p>
+     * 逐列释放后驻留量与已处理总段数无关。</p>
      *
      * <p><b>措辞订正</b>：这里的窗口列数只经 {@code withResidentCeiling} 抬高上限（默认配置 256 已高于
      * 它，实际不生效）；BUILD 的驻留有界来自逐段 {@code releaseColumn}，不是被这个数字压住的。不把上限
@@ -355,17 +292,9 @@ final class PlacementChunkGate {
      * <p><b>每 server tick 只能调一次</b>：{@code chunksPerTick} 是按 tick 计的限额，重复调用等于把限额
      * 放大（与捕获侧同口径，见 {@code ServerBlueprintCaptureManager} 的每 tick 一次注释）。</p>
      *
-     * @param restoring 当前相位是否在还原链上。为 true 时只推进<b>恢复侧</b>（懒建、可能为空），
-     *                  前向侧本 tick 不动——两侧各推一次会把这一个旋钮变成两倍
      */
-    void advance(boolean restoring) {
+    void advance() {
         if (released) {
-            return;
-        }
-        if (restoring) {
-            if (restore != null) {
-                restore.advance();
-            }
             return;
         }
         forward.advance();
@@ -374,49 +303,6 @@ final class PlacementChunkGate {
     /** @return 前向侧：这一列现在能不能读（语义与改造前一致） */
     boolean ready(int blockX, int blockZ) {
         return !released && forward.ready(blockX, blockZ);
-    }
-
-    /**
-     * @return 恢复侧：这一列现在能不能读
-     *
-     * <p>与前向侧共用同一套「登记 / 复检 / 让出」纪律，但需求生命周期独立（见类注释「两套需求侧」）。</p>
-     */
-    boolean readyForRestore(int blockX, int blockZ) {
-        return !released && restoreSide().ready(blockX, blockZ);
-    }
-
-    /**
-     * <b>接管 / 停机专用</b>：同步确保一列现在可读。
-     *
-     * <p>这两条路径没有「下一 tick」，也就没有可让出的余地：该还原的格子必须在这一刻还原掉。因此它不走
-     * 供给层的 tick 状态机，也不登记持有 / 参与释放——把列读进来、把世界还原回去就结束了；多留在内存里的
-     * 列由原版自动卸载收走（它们身上没有本作业留下的待卸载标记，正是"不污染"的方向）。</p>
-     *
-     * <p>它<b>不受 {@link #released} 约束</b>：{@code releaseAll} 的语义是「前向推进结束、把作业挣来的
-     * 列还回去」，而停机 / 接管是作业终态之后仍可能需要的最后一道补救（例如作业已经结算、服务端才开始
-     * 停服收尾）。</p>
-     *
-     * @return 这一列现在是否可读
-     */
-    boolean restoreReadyNow(int blockX, int blockZ) {
-        int chunkX = blockX >> 4;
-        int chunkZ = blockZ >> 4;
-        if (platform.loaded(chunkX, chunkZ)) {
-            return true;
-        }
-        int attempts = Math.max(1, ServerPlacementConfig.getChunkLoadRetries() + 1);
-        for (int attempt = 0; attempt < attempts; attempt++) {
-            try {
-                platform.load(chunkX, chunkZ);
-            } catch (IOException failure) {
-                QzArchitect.LOG.warn("Could not prepare chunk ({}, {}) for blueprint restore", chunkX, chunkZ,
-                    failure);
-            }
-            if (platform.loaded(chunkX, chunkZ)) {
-                return true;
-            }
-        }
-        return false;
     }
 
     /**
@@ -429,7 +315,7 @@ final class PlacementChunkGate {
      *
      * <p>只登记需求，不读世界、不推进游标，也不改变任何结论——它是纯吞吐优化。</p>
      *
-     * @param bounds       这一步的足迹（前向相位用执行器的作用域；搬运的源 / 目标各传各的）
+     * @param bounds       这一步的足迹（BUILD 当前窗口作用域）
      * @param columnsAhead 最多预取多少列（调用方取当次 {@code chunksPerTick}）
      */
     void prefetch(PlacementBounds bounds, int blockX, int blockZ, int columnsAhead) {
@@ -454,25 +340,25 @@ final class PlacementChunkGate {
     }
 
     /** @return 已登记列里第一个失败的原因映射出的状态码；没有失败时 null。 */
-    Status failureStatus(boolean restoring) {
-        ChunkSupply.Demand failed = firstFailure(restoring);
+    Status failureStatus() {
+        ChunkSupply.Demand failed = firstFailure();
         return failed == null ? null : statusOf(failed.failure());
     }
 
     /** @return 第一个失败列的世界 X（区块中心）；无失败时为 0。 */
-    int failureX(boolean restoring) {
-        ChunkSupply.Demand failed = firstFailure(restoring);
+    int failureX() {
+        ChunkSupply.Demand failed = firstFailure();
         return failed == null ? 0 : failed.chunkX() * 16 + 8;
     }
 
     /** @return 第一个失败列的世界 Z（区块中心）；无失败时为 0。 */
-    int failureZ(boolean restoring) {
-        ChunkSupply.Demand failed = firstFailure(restoring);
+    int failureZ() {
+        ChunkSupply.Demand failed = firstFailure();
         return failed == null ? 0 : failed.chunkZ() * 16 + 8;
     }
 
     /**
-     * 释放全部登记（两侧）。<b>幂等</b>，作业的每个终态出口都可以调。
+     * 释放全部登记。<b>幂等</b>，作业的每个终态出口都可以调。
      *
      * <p>释放即标记卸载，且只对本作业真正加载过、且已无其它共享持有者的列生效（世界原本加载的列一概
      * 不碰）——那是供给层与平台端口共同守的不污染纪律（见 {@code ChunkSupply#release} 与
@@ -488,22 +374,9 @@ final class PlacementChunkGate {
         }
         released = true;
         forward.releaseAll();
-        if (restore != null) {
-            restore.releaseAll();
-        }
     }
 
-    private DemandSide restoreSide() {
-        if (restore == null) {
-            restore = new DemandSide();
-        }
-        return restore;
-    }
-
-    private ChunkSupply.Demand firstFailure(boolean restoring) {
-        if (restoring) {
-            return restore == null ? null : restore.firstFailure();
-        }
+    private ChunkSupply.Demand firstFailure() {
         return forward.firstFailure();
     }
 

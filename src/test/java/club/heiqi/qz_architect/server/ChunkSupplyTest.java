@@ -272,8 +272,7 @@ public class ChunkSupplyTest {
     public void gateFailureUsesOriginalRegistrationOrderWithoutScanningHeldHistory() throws Exception {
         FakePlatform platform = new FakePlatform();
         FakeClock clock = new FakeClock();
-        // 构造器新增第 7 参 residentCeiling（2B §3.4）：本用例要 whole-footprint 语义，
-        // 因此把驻留上限设成足迹列数（与 open(...) 的取值一致）
+        // 扩大测试窗口以验证大量已登记列不会使失败查询退化为线性扫描。
         java.lang.reflect.Constructor<PlacementChunkGate> constructor = PlacementChunkGate.class
             .getDeclaredConstructor(ChunkSupplyPlatform.class, int.class, int.class, int.class, int.class,
                 int.class, int.class);
@@ -290,7 +289,7 @@ public class ChunkSupplyTest {
             Assert.assertTrue(gate.ready(x << 4, 0));
         }
         CountingMap<Long, Object> held = countMap(forward, "held");
-        Assert.assertNull(gate.failureStatus(false));
+        Assert.assertNull(gate.failureStatus());
         clock.now += TIMEOUT;
         platform.loaded.remove(Long.valueOf(key(0, 0)));
         Assert.assertFalse(gate.ready(0, 0));
@@ -300,23 +299,14 @@ public class ChunkSupplyTest {
         Assert.assertEquals(ChunkSupply.Failure.TIMEOUT, supply.firstFailure().failure());
         for (int i = 0; i < 100; i++) {
             Assert.assertEquals(club.heiqi.qz_architect.network.BlueprintPlacementProtocol.Status.CHUNK_READ_FAILED,
-                gate.failureStatus(false));
-            Assert.assertEquals(8, gate.failureX(false));
-            Assert.assertEquals(8, gate.failureZ(false));
+                gate.failureStatus());
+            Assert.assertEquals(8, gate.failureX());
+            Assert.assertEquals(8, gate.failureZ());
         }
         Assert.assertEquals("失败查询及失败事件不扫描历史足迹", 0, held.entries.visits);
-        Assert.assertNull("恢复侧不继承前向失败", gate.failureStatus(true));
-        Assert.assertFalse(gate.readyForRestore(0, 0));
-        Object restore = field(gate, "restore").get(gate);
-        ChunkSupply restoreSupply = (ChunkSupply) field(restore, "supply").get(restore);
-        restoreSupply.advance(defaults());
-        Assert.assertTrue(gate.readyForRestore(0, 0));
-        Assert.assertTrue(gate.readyForRestore(32, 0));
-        Assert.assertEquals("前向和恢复仍独立登记共享租约", Integer.valueOf(2), platform.holders.get(key(2, 0)));
         gate.releaseAll();
         Assert.assertFalse("世界原本加载的共享列不能被卸载", platform.unloadCalls.contains(key(2, 0)));
-        Assert.assertNull(gate.failureStatus(false));
-        Assert.assertNull(gate.failureStatus(true));
+        Assert.assertNull(gate.failureStatus());
         Assert.assertTrue(platform.holders.isEmpty());
 
         // 逐列释放/退休口径（2B §3.4）：终态兜底把已释放列真正遗忘进 retired 桶——

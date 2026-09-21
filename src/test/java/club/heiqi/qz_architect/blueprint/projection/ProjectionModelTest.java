@@ -622,15 +622,18 @@ public class ProjectionModelTest {
         }
     }
 
-    /** 冻结旧码是可读历史存档的约束，枚举重排不能让 MOVING 被读成别的状态。 */
+    /** 删除态保留编码空位，不能把旧码读成其他合法状态。 */
     @Test
     public void persistedStateCodesAreNeverRenumbered() throws Exception {
         ProjectionState[] states = { ProjectionState.MARKED, ProjectionState.BUILDING, ProjectionState.COMPLETE,
-            ProjectionState.REMOVING, ProjectionState.MOVING, ProjectionState.SUPPLYING, ProjectionState.CLOSING };
-        for (int code = 0; code < states.length; code++) {
-            assertEquals(states[code], ProjectionCodec.stateOf(code));
-            assertEquals(code, ProjectionCodec.stateCode(states[code]));
+            ProjectionState.SUPPLYING, ProjectionState.CLOSING };
+        int[] codes = { 0, 1, 2, 5, 6 };
+        for (int i = 0; i < states.length; i++) {
+            assertEquals(states[i], ProjectionCodec.stateOf(codes[i]));
+            assertEquals(codes[i], ProjectionCodec.stateCode(states[i]));
         }
+        assertThrows(IOException.class, () -> ProjectionCodec.stateOf(3));
+        assertThrows(IOException.class, () -> ProjectionCodec.stateOf(4));
     }
 
     private static Projection assetSample() {

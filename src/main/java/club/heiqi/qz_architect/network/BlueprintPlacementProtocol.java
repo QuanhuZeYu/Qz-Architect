@@ -30,7 +30,7 @@ import club.heiqi.qz_architect.blueprint.transfer.UploadPlan;
  * <p><b>整族替换（用户 2026-09-18 裁定）</b>：旧的一次性 Request / Accepted / Result / Cancel /
  * CancelRejected / PreflightDetail / Progress 定义被<b>整族推翻</b>——不保留兼容分支、不写迁移说明、
  * 不做双版本分派。原因是业务语义变了：蓝图放下不再是一次"作业"，而是创建一份<b>跨会话持久的投影</b>，
- * 之后由投影级操作（填充 / 取消投影 / 移除投影 / 再编辑 / 移动）驱动它。</p>
+ * 之后由投影级操作（供料 / 建造 / 终结 / 再编辑 / 移动）驱动它。</p>
  *
  * <p><b>{@link #VERSION} 保持 0</b>：本仓尚未发布，未发布期间版本常量不递增（见 AGENTS.md
  * "协议版本号与发布绑定"）。用户拍板执行发布后才置 1。</p>
@@ -40,7 +40,7 @@ import club.heiqi.qz_architect.blueprint.transfer.UploadPlan;
  * {@code 4x} 协商、{@code 6x} 字节上传。</p>
  *
  * <p>FILL 仅负责供料，BUILD 独立启动建造；两个供料模式与建造各自持有请求及运行身份。
- * 既有 CANCEL / REMOVE / REEDIT / MOVE 的码与语义保留，后续批次单独切换。</p>
+ * CANCEL 为唯一终结，REMOVE 码 3 已删除，MOVE 只传锚点。</p>
  *
  * <p><b>进度走 realtime 通道</b>，载荷<b>不含帧头</b>（见 {@link #encodeProgressPayload}）。</p>
  */
@@ -52,7 +52,7 @@ public final class BlueprintPlacementProtocol {
 
     /** C2S：创建投影（提交蓝图 → 服务端持久化标记）。 */
     public static final int KIND_PROJECTION_CREATE = 10;
-    /** C2S：投影操作（填充 / 取消投影 / 移除投影 / 再编辑 / 移动）。 */
+    /** C2S：投影操作（供料 / 建造 / 终结 / 再编辑 / 移动）。 */
     public static final int KIND_PROJECTION_OPERATION = 11;
     /** S2C：创建或操作的唯一回执（不与观测帧混用）。 */
     public static final int KIND_PROJECTION_RECEIPT = 12;
@@ -116,13 +116,12 @@ public final class BlueprintPlacementProtocol {
         CREATE(0),
         /** 仅供料：模式显式选择正常供料或动态补料，不启动建造。 */
         FILL(1),
-        /** 取消投影：投影消失，世界里一个方块都不动（不变量 P4）。 */
+        /** 终结投影：向取消者交付最终 B，全部交付后删档，不拆世界。 */
         CANCEL(2),
-        /** 移除投影：投影消失，已建造的块被清掉，材料掉落返还。 */
-        REMOVE(3),
-        /** 再编辑：把投影取回为可编辑（移动位置；已放置的块不动）。 */
+        // 码 3 已删除，不作为 CANCEL 的别名。
+        /** 再编辑：将可重编辑状态归一为 MARKED，不重开定义编辑会话。 */
         REEDIT(4),
-        /** 移动：投影与已放置的块一起移动（批 A2）。 */
+        /** 移动：只提交锚点与边界，零世界写。 */
         MOVE(5),
         /** 独立启动建造，不等待完整预算。 */
         BUILD(6);
@@ -195,14 +194,6 @@ public final class BlueprintPlacementProtocol {
          */
         SERVER_STORAGE_UNAVAILABLE(19),
         /**
-         * 移动的目标作用域与投影当前作用域重叠。
-         *
-         * <p><b>为什么重叠移动不被受理</b>：搬运是逐格进行的，重叠时"先搬哪一格"会改变结果
-         *（把 A 格搬到 B 格、而 B 格还没搬走 ⇒ B 的内容被覆盖，且两格此后都只留下一份）。
-         * 给不出单一正确解的操作不该被受理——玩家可以分几步移到不相交的位置。</p>
-         */
-        MOVE_OVERLAP(20),
-        /**
          * 目标区块反复准备不成（读取或生成失败）。
          *
          * <p><b>为什么细分</b>：放置侧与创建侧共用同一份区块可用性语义（用户 2026-09-19 裁定 ②），而原来
@@ -217,16 +208,10 @@ public final class BlueprintPlacementProtocol {
         /** 放置需要新生成的地形超出 {@code maxGeneratedChunks}。 */
         CHUNK_BUDGET_EXCEEDED(23),
         /**
-         * 该投影已经填充建造过：不再允许再编辑或移动，只能重新投影。
+         * 该投影已经受理过 BUILD：不再允许再编辑或移动，只能终结后新建投影。
          *
-         * <p><b>为什么收紧</b>（用户 2026-09-20 裁定）：再编辑与移动都会把投影的参数（锚点 / 姿态 /
-         * 层规格）搬到「已经写出去的块」旁边，于是世界里的已建部分与新的定义对不上——移动更会留下
-         * 半搬状态（{@code MovingJob} 的单锚点表达不了）。收紧后这条路径不存在：参数只能属于还没
-         * 动过世界的投影。</p>
-         *
-         * <p><b>判据为什么是「曾经受理过填充」</b>：不变量 P3 明确不追踪已放置块，服务端手上没有
-         * 「哪些块是它放的」这份事实，唯一持久可信的记录就是受理过的填充批次，因此判据偏保守——
-         * 预检期失败、零写入的投影也会被冻结。这是刻意的：宁可让玩家重新投影，也不让参数追着已建块跑。</p>
+         * <p>服务端不追踪哪些世界块由投影放置，以持久的 buildAccepted 为冻结判据；
+         * 即使预检失败、零世界写也保持冻结。供料不算建造，不触发此门禁。</p>
          */
         ALREADY_BUILT(24);
 
@@ -625,7 +610,7 @@ public final class BlueprintPlacementProtocol {
      * 其余无参数。<b>不用"万能参数块"</b>：每个操作该带什么由业务定，多带的字段只会让"服务端是否该读它"
      * 变成没人能回答的问题。</p>
      *
-     * <p>MOVE 仍携带姿态字段，但服务端只消费新锚点，保持投影原有姿态；本批仅撤销裁域参数。</p>
+     * <p>FILL、BUILD、CANCEL 带各自请求号；MOVE 仅携新锚点，姿态与层序取投影本身。</p>
      */
     public static final class OperationRequest {
 
@@ -636,7 +621,6 @@ public final class BlueprintPlacementProtocol {
         private final int originX;
         private final int originY;
         private final int originZ;
-        private final OrthogonalTransform transform;
 
         /**
          * @param projectionId 投影 id
@@ -645,7 +629,6 @@ public final class BlueprintPlacementProtocol {
          * @param originX      新锚点 X（仅 MOVE 使用）
          * @param originY      新锚点 Y（仅 MOVE 使用）
          * @param originZ      新锚点 Z（仅 MOVE 使用）
-         * @param transform    姿态（仅 MOVE 分支使用；服务端已不消费，见类注释）
          */
         public OperationRequest(
             long projectionId,
@@ -653,13 +636,12 @@ public final class BlueprintPlacementProtocol {
             long requestId,
             int originX,
             int originY,
-            int originZ,
-            OrthogonalTransform transform) {
-            this(projectionId, operation, requestId, originX, originY, originZ, transform, null);
+            int originZ) {
+            this(projectionId, operation, requestId, originX, originY, originZ, null);
         }
 
         public OperationRequest(long projectionId, Operation operation, long requestId,
-            int originX, int originY, int originZ, OrthogonalTransform transform, SupplyMode supplyMode) {
+            int originX, int originY, int originZ, SupplyMode supplyMode) {
             if ((operation == Operation.FILL) != (supplyMode != null)) {
                 throw new IllegalArgumentException("Only supply requests require a supply mode");
             }
@@ -672,23 +654,19 @@ public final class BlueprintPlacementProtocol {
             if (operation == Operation.CREATE) {
                 throw new IllegalArgumentException("CREATE is not a projection operation");
             }
-            if ((operation == Operation.FILL || operation == Operation.BUILD) && requestId <= 0L) {
+            if ((operation == Operation.FILL || operation == Operation.BUILD || operation == Operation.CANCEL) && requestId <= 0L) {
                 throw new IllegalArgumentException("Operation request id must be positive: " + requestId);
-            }
-            if (operation == Operation.MOVE && transform == null) {
-                throw new IllegalArgumentException("Move requires the new transform");
             }
             this.requestId = requestId;
             this.originX = originX;
             this.originY = originY;
             this.originZ = originZ;
-            this.transform = transform;
         }
 
         /** 无参操作的便捷构造。 */
         public static OperationRequest of(long projectionId, Operation operation) {
             return new OperationRequest(
-                projectionId, operation, 0L, 0, 0, 0, null);
+                projectionId, operation, 0L, 0, 0, 0);
         }
 
         /**
@@ -698,30 +676,25 @@ public final class BlueprintPlacementProtocol {
          */
         public static OperationRequest supply(long projectionId, long requestId, SupplyMode mode) {
             return new OperationRequest(
-                projectionId, Operation.FILL, requestId, 0, 0, 0, null, Objects.requireNonNull(mode, "mode"));
+                projectionId, Operation.FILL, requestId, 0, 0, 0, Objects.requireNonNull(mode, "mode"));
         }
 
         /** 建造与供料分别持有请求号。 */
         public static OperationRequest build(long projectionId, long requestId) {
-            return new OperationRequest(projectionId, Operation.BUILD, requestId, 0, 0, 0, null);
+            return new OperationRequest(projectionId, Operation.BUILD, requestId, 0, 0, 0);
         }
 
         public SupplyMode getSupplyMode() { return supplyMode; }
         public long getRequestId() { return requestId; }
 
-        /**
-         * 移动操作的便捷构造。
-         *
-         * @param transform 姿态；仅随线上格式传，服务端不消费（移动只改位置，见类注释）
-         */
-        public static OperationRequest move(
-            long projectionId,
-            int originX,
-            int originY,
-            int originZ,
-            OrthogonalTransform transform) {
-            return new OperationRequest(
-                projectionId, Operation.MOVE, 0L, originX, originY, originZ, transform);
+        /** 终结请求持有明确请求号；重试保留服务端已锁定的责任身份。 */
+        public static OperationRequest cancel(long projectionId, long requestId) {
+            return new OperationRequest(projectionId, Operation.CANCEL, requestId, 0, 0, 0);
+        }
+
+        /** MOVE 只传锚点，不携带姿态和层序。 */
+        public static OperationRequest move(long projectionId, int originX, int originY, int originZ) {
+            return new OperationRequest(projectionId, Operation.MOVE, 0L, originX, originY, originZ);
         }
 
         public long getProjectionId() {
@@ -744,9 +717,6 @@ public final class BlueprintPlacementProtocol {
             return originZ;
         }
 
-        public OrthogonalTransform getTransform() {
-            return transform;
-        }
 
     }
 
@@ -2740,6 +2710,7 @@ public final class BlueprintPlacementProtocol {
                 output.writeLong(request.getRequestId());
                 output.writeByte(supplyModeCode(request.getSupplyMode()));
                 break;
+            case CANCEL:
             case BUILD:
                 output.writeLong(request.getRequestId());
                 break;
@@ -2747,7 +2718,6 @@ public final class BlueprintPlacementProtocol {
                 output.writeInt(request.getOriginX());
                 output.writeInt(request.getOriginY());
                 output.writeInt(request.getOriginZ());
-                output.write(request.getTransform().toByteArray());
                 break;
             default:
                 break;
@@ -2782,13 +2752,12 @@ public final class BlueprintPlacementProtocol {
                     int originX = input.readInt();
                     int originY = input.readInt();
                     int originZ = input.readInt();
-                    byte[] matrix = new byte[9];
-                    input.readFully(matrix);
-                    OrthogonalTransform transform = OrthogonalTransform.decode(matrix);
                     requireEof(input);
-                    return OperationRequest.move(projectionId, originX, originY, originZ, transform);
+                    return OperationRequest.move(projectionId, originX, originY, originZ);
                 case CANCEL:
-                case REMOVE:
+                    long closingRequestId = input.readLong();
+                    requireEof(input);
+                    return OperationRequest.cancel(projectionId, closingRequestId);
                 case REEDIT:
                     requireEof(input);
                     return OperationRequest.of(projectionId, operation);
@@ -3279,10 +3248,6 @@ public final class BlueprintPlacementProtocol {
                 return 1;
             case COMPLETE:
                 return 2;
-            case REMOVING:
-                return 3;
-            case MOVING:
-                return 4;
             case SUPPLYING:
                 return 5;
             case CLOSING:
@@ -3305,10 +3270,6 @@ public final class BlueprintPlacementProtocol {
                 return ProjectionState.BUILDING;
             case 2:
                 return ProjectionState.COMPLETE;
-            case 3:
-                return ProjectionState.REMOVING;
-            case 4:
-                return ProjectionState.MOVING;
             case 5:
                 return ProjectionState.SUPPLYING;
             case 6:

@@ -112,10 +112,12 @@ public class BudgetComputationTest {
         for (int axis = 0; axis < 3; axis++) {
             for (club.heiqi.qz_architect.blueprint.placement.LayerOrder.Direction direction
                 : club.heiqi.qz_architect.blueprint.placement.LayerOrder.Direction.values()) {
-                projection.moveTo(0, 64, 0, projection.getTransform(),
-                    new club.heiqi.qz_architect.blueprint.placement.LayerOrder(axis, direction), null);
+                Projection moved = new Projection(projection.getId(), projection.getOwnerId(),
+                    projection.getOwnerName(), projection.getDimension(), axis, 64, 0, projection.getTransform(),
+                    new club.heiqi.qz_architect.blueprint.placement.LayerOrder(axis, direction),
+                    projection.getMode(), projection.isForce(), projection.getQzbp(), projection.getCreatedAtMillis());
                 BudgetEnvironment.Snapshot current = environment.current();
-                assertEquals(identity, BudgetIdentity.create(projection.getQzbpDigest(), projection.getTransform(),
+                assertEquals(identity, BudgetIdentity.create(moved.getQzbpDigest(), moved.getTransform(),
                     current.policy, current.fingerprint));
                 assertEquals(generation, projection.getBudget().getGeneration());
                 assertEquals(1L, projection.getManifest().needOf(KEY));

@@ -35,9 +35,9 @@ public class RollbackNoticeStoreTest {
     public void noticesSurviveARoundTrip() throws Exception {
         File world = temporaryFolder.newFolder("round-trip-world");
         RollbackNotice first = notice("Alice", 0, 10, 64, 20, 12, 66, 22, 27L,
-            Kind.ROLLBACK_COMPLETE, 1_700_000_000_000L);
+            Kind.INTERRUPTED_NOT_ROLLED_BACK, 1_700_000_000_000L);
         RollbackNotice second = notice("Bob", -1, -5, 30, -6, -3, 32, -4, 8L,
-            Kind.ROLLBACK_INCOMPLETE, 1_700_000_100_000L);
+            Kind.INTERRUPTED_NOT_ROLLED_BACK, 1_700_000_100_000L);
 
         assertTrue(RollbackNoticeStore.append(world, first));
         assertTrue(RollbackNoticeStore.append(world, second));
@@ -46,33 +46,6 @@ public class RollbackNoticeStoreTest {
         assertEquals(2, notices.size());
         assertEquals(first, notices.get(0));
         assertEquals(second, notices.get(1));
-    }
-
-    /** 三种世界处置的 kind / operation / phase 都要显式往返，不能只回一个"回滚了没有"。 */
-    @Test
-    public void everyDispositionKindRoundTripsExplicitly() throws Exception {
-        File world = temporaryFolder.newFolder("kinds-world");
-        RollbackNotice complete = notice("Alice", 0, 0, 64, 0, 1, 64, 1, 3L,
-            Kind.ROLLBACK_COMPLETE, 1L);
-        RollbackNotice incomplete = notice("Alice", 0, 0, 64, 0, 1, 64, 1, 3L,
-            Kind.ROLLBACK_INCOMPLETE, 2L);
-        RollbackNotice interrupted = interrupted("Alice", 0, 0, 64, 0, 1, 64, 1, 5L, 3L);
-
-        assertTrue(RollbackNoticeStore.append(world, complete));
-        assertTrue(RollbackNoticeStore.append(world, incomplete));
-        assertTrue(RollbackNoticeStore.append(world, interrupted));
-
-        List<RollbackNotice> notices = RollbackNoticeStore.read(world);
-        assertEquals(3, notices.size());
-        assertEquals(Kind.ROLLBACK_COMPLETE, notices.get(0).getKind());
-        assertEquals(Kind.ROLLBACK_INCOMPLETE, notices.get(1).getKind());
-        assertEquals(Kind.INTERRUPTED_NOT_ROLLED_BACK, notices.get(2).getKind());
-        assertEquals(Operation.REMOVE, notices.get(0).getOperation());
-        assertEquals(Operation.BUILD, notices.get(2).getOperation());
-        assertEquals(RunPhase.INTERRUPTED, notices.get(2).getPhase());
-        assertTrue("回滚不完整只由 ROLLBACK_INCOMPLETE 承认", notices.get(1).isIncomplete());
-        assertFalse("中断未回滚不是回滚不完整", notices.get(2).isIncomplete());
-        assertTrue(notices.get(2).isInterruptedNotRolledBack());
     }
 
     /** 存储健康事实是独立字段：非空往返，无故障时为 null。 */
@@ -88,7 +61,7 @@ public class RollbackNoticeStoreTest {
         RollbackNotice read = RollbackNoticeStore.read(world).get(0);
         assertEquals("disk full", read.getStorageFailure());
         assertNull("没有故障时必须是 null，不得填哨兵串",
-            notice("Bob", 0, 0, 0, 0, 0, 0, 0, 1L, Kind.ROLLBACK_COMPLETE, 8L).getStorageFailure());
+            notice("Bob", 0, 0, 0, 0, 0, 0, 0, 1L, Kind.INTERRUPTED_NOT_ROLLED_BACK, 8L).getStorageFailure());
     }
 
     /**
@@ -99,7 +72,7 @@ public class RollbackNoticeStoreTest {
     public void entriesWithoutAnExplicitKindAreNotGuessed() throws Exception {
         File world = temporaryFolder.newFolder("legacy-world");
         assertTrue(RollbackNoticeStore.append(world, notice("Alice", 0, 1, 2, 3, 4, 5, 6, 7L,
-            Kind.ROLLBACK_COMPLETE, 8L)));
+            Kind.INTERRUPTED_NOT_ROLLED_BACK, 8L)));
 
         Path file = world.toPath().resolve("qz_architect").resolve("rollback-notices.nbt");
         net.minecraft.nbt.NBTTagCompound root = net.minecraft.nbt.CompressedStreamTools.read(file.toFile());
@@ -114,7 +87,7 @@ public class RollbackNoticeStoreTest {
 
         List<RollbackNotice> notices = RollbackNoticeStore.read(world);
         assertEquals("旧布尔载体不得被当成某一种新处置", 1, notices.size());
-        assertEquals(Kind.ROLLBACK_COMPLETE, notices.get(0).getKind());
+        assertEquals(Kind.INTERRUPTED_NOT_ROLLED_BACK, notices.get(0).getKind());
     }
 
     /** 未知 kind 码必须拒收（当前格式单一，不做兼容读）。 */
@@ -128,7 +101,7 @@ public class RollbackNoticeStoreTest {
         net.minecraft.nbt.NBTTagCompound entry = new net.minecraft.nbt.NBTTagCompound();
         entry.setString("player", "Alice");
         entry.setInteger("kind", 99);
-        entry.setInteger("operation", Operation.REMOVE.getCode());
+        entry.setInteger("operation", Operation.BUILD.getCode());
         entry.setInteger("phase", RunPhase.FAILED.getCode());
         list.appendTag(entry);
         root.setTag("notices", list);
@@ -141,7 +114,7 @@ public class RollbackNoticeStoreTest {
     public void malformedEntriesOnlyLoseThemselves() throws Exception {
         File world = temporaryFolder.newFolder("malformed-world");
         RollbackNoticeStore.append(world, notice("Alice", 0, 1, 2, 3, 4, 5, 6, 7L,
-            Kind.ROLLBACK_COMPLETE, 8L));
+            Kind.INTERRUPTED_NOT_ROLLED_BACK, 8L));
 
         // 手工往同一文件塞一条坏条目（player 键在、但为空串 → 构造器拒绝）。
         Path file = world.toPath().resolve("qz_architect").resolve("rollback-notices.nbt");
@@ -149,8 +122,8 @@ public class RollbackNoticeStoreTest {
         net.minecraft.nbt.NBTTagList list = root.getTagList("notices", 10);
         net.minecraft.nbt.NBTTagCompound broken = new net.minecraft.nbt.NBTTagCompound();
         broken.setString("player", "");
-        broken.setInteger("kind", Kind.ROLLBACK_COMPLETE.getCode());
-        broken.setInteger("operation", Operation.REMOVE.getCode());
+        broken.setInteger("kind", Kind.INTERRUPTED_NOT_ROLLED_BACK.getCode());
+        broken.setInteger("operation", Operation.BUILD.getCode());
         broken.setInteger("phase", RunPhase.CANCELLED.getCode());
         list.appendTag(broken);
         net.minecraft.nbt.CompressedStreamTools.write(root, file.toFile());
@@ -165,9 +138,9 @@ public class RollbackNoticeStoreTest {
     public void multipleNoticesForOnePlayerKeepAppendOrder() throws Exception {
         File world = temporaryFolder.newFolder("order-world");
         RollbackNoticeStore.append(world, notice("Alice", 0, 1, 0, 0, 1, 0, 0, 1L,
-            Kind.ROLLBACK_COMPLETE, 10L));
+            Kind.INTERRUPTED_NOT_ROLLED_BACK, 10L));
         RollbackNoticeStore.append(world, notice("Alice", -1, 2, 0, 0, 2, 0, 0, 2L,
-            Kind.ROLLBACK_INCOMPLETE, 20L));
+            Kind.INTERRUPTED_NOT_ROLLED_BACK, 20L));
 
         List<RollbackNotice> drained = RollbackNoticeStore.drainFor(world, "Alice");
         assertEquals(2, drained.size());
@@ -180,9 +153,9 @@ public class RollbackNoticeStoreTest {
     public void drainRemovesOnlyTheMatchingPlayersNotices() throws Exception {
         File world = temporaryFolder.newFolder("drain-world");
         RollbackNoticeStore.append(world, notice("Alice", 0, 1, 2, 3, 4, 5, 6, 11L,
-            Kind.ROLLBACK_COMPLETE, 1L));
+            Kind.INTERRUPTED_NOT_ROLLED_BACK, 1L));
         RollbackNoticeStore.append(world, notice("Bob", 0, 7, 8, 9, 10, 11, 12, 13L,
-            Kind.ROLLBACK_INCOMPLETE, 2L));
+            Kind.INTERRUPTED_NOT_ROLLED_BACK, 2L));
 
         // 名字匹配不区分大小写（离线名单与登录名大小写可能不同）。
         List<RollbackNotice> drained = RollbackNoticeStore.drainFor(world, "alice");
@@ -196,7 +169,6 @@ public class RollbackNoticeStoreTest {
 
         List<RollbackNotice> rest = RollbackNoticeStore.drainFor(world, "Bob");
         assertEquals(1, rest.size());
-        assertTrue("MOVE / REMOVE 的「回滚不完整」原义保留", rest.get(0).isIncomplete());
         // 全部取走后文件应被删除，而不是留一个空列表。
         assertTrue(RollbackNoticeStore.read(world).isEmpty());
         assertFalse(world.toPath().resolve("qz_architect").resolve("rollback-notices.nbt").toFile().exists());
@@ -234,7 +206,7 @@ public class RollbackNoticeStoreTest {
     @Test
     public void appendRejectsNullWorldDirectory() {
         assertFalse(RollbackNoticeStore.append(null, notice("Alice", 0, 0, 0, 0, 0, 0, 0, 1L,
-            Kind.ROLLBACK_COMPLETE, 1L)));
+            Kind.INTERRUPTED_NOT_ROLLED_BACK, 1L)));
     }
 
     /** 一次"回滚"类告知：操作是 REMOVE，相位随完整性（完整 = 放弃、不完整 = 失败）。 */
@@ -252,12 +224,12 @@ public class RollbackNoticeStoreTest {
         long timestamp) {
         return new RollbackNotice(
             player, dimension, minX, minY, minZ, maxX, maxY, maxZ, restored,
-            kind, Operation.REMOVE,
-            kind == Kind.ROLLBACK_INCOMPLETE ? RunPhase.FAILED : RunPhase.CANCELLED,
+            kind, Operation.BUILD,
+            RunPhase.INTERRUPTED,
             null, timestamp);
     }
 
-    /** 一次"中断未回滚"告知：BUILD 停机形态（操作 FILL，相位 INTERRUPTED）。 */
+    /** 一次"中断未回滚"告知：BUILD 停机形态（操作 BUILD，相位 INTERRUPTED）。 */
     private static RollbackNotice interrupted(
         String player,
         int dimension,

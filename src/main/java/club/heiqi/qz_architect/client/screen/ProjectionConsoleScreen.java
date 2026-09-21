@@ -128,6 +128,8 @@ public final class ProjectionConsoleScreen extends McScreenBridge {
             Signal.create(Collections.<SceneVirtualGrid.Item>emptyList());
         private final Signal<Integer> materialHighlight = Signal.create(Integer.valueOf(-1));
         private final Signal<Boolean> hasMaterials = Signal.create(Boolean.FALSE);
+        /** CLOSING 只允许终结重试，材料和位置入口共同冻结。 */
+        private final Signal<Boolean> operationsEnabled = Signal.create(Boolean.FALSE);
         private List<ProjectionReadout> lastReadouts = Collections.emptyList();
         private long lastViewRevision = -1L;
         private long lastResourceEpoch = -1L;
@@ -248,7 +250,7 @@ public final class ProjectionConsoleScreen extends McScreenBridge {
          *
          * <p><b>为什么投影面板必须自带这一套</b>：偏移的唯一入口此前只有放置面板的 d-pad 与世界内模式，
          * 两者都要求存在放置会话。而"不要求会话"正是这个面板存在的理由——少了它，「移动」在这个场景里
-         * 只能是"进入 → 确认 → 服务端判 MOVE_OVERLAP"，玩家在整个面板里看不到任何解释。</p>
+         * 需要这组控件提交新的标记坐标。</p>
          *
          * <p>参数语义（右 / 上 / 前）与步长档位都与放置面板同源。</p>
          */
@@ -337,7 +339,7 @@ public final class ProjectionConsoleScreen extends McScreenBridge {
             SceneNode block = SceneNode.column(4);
             block.setFillParentWidth(true);
             MountHandle handle = runtime.mount(block, SceneButton.create(runtime, new SceneButton.Props(
-                localized(key), idleSignal, () -> guarded(action), SceneButtonVariant.STANDARD)));
+                localized(key), operationsEnabled, () -> guarded(action), SceneButtonVariant.STANDARD)));
             // 高度交给控件自身的字体度量，避免换字体后被旧固定行高裁切。
             handle.getRoot().setFillParentWidth(true);
             appendWrapped(block, localized(hint), SceneThemes.mutedForeground(runtime));
@@ -348,20 +350,17 @@ public final class ProjectionConsoleScreen extends McScreenBridge {
         private SceneNode actions() {
             SceneNode column = SceneNode.column(6);
             column.appendChild(buttonRow(
-                new Button("qz_architect.placement.projection.reedit_button", 150, idleSignal,
+                new Button("qz_architect.placement.projection.reedit_button", 150, operationsEnabled,
                     controller::reeditProjection)));
             column.appendChild(buttonRow(
-                new Button("qz_architect.placement.projection.move_button", 150, idleSignal,
+                new Button("qz_architect.placement.projection.move_button", 150, operationsEnabled,
                     controller::beginMove),
                 new Button("qz_architect.placement.projection.move_confirm_button", 150, movingSignal,
                     controller::submitMove)));
             column.appendChild(buttonRow(
                 new Button("qz_architect.placement.projection.move_cancel_button", 150, movingSignal,
-                    controller::cancelMove),
-                new Button("qz_architect.placement.projection.remove_button", 150, idleSignal,
-                    controller::removeProjection)));
-            // 取消 ≠ 移除：取消让投影消失、世界里一个方块都不动、材料不返还；
-            // 移除是清块 + 掉落返还。规范把两者列为相邻的两行，缺任何一个都会让玩家少一种收场方式。
+                    controller::cancelMove)));
+            // 唯一终结按钮沿用 scene 通用控件与 Signal；服务端负责持久责任门禁。
             column.appendChild(buttonRow(
                 new Button("qz_architect.placement.projection.cancel_button", 150, idleSignal,
                     controller::cancelProjection)));
@@ -496,6 +495,9 @@ public final class ProjectionConsoleScreen extends McScreenBridge {
                 : "");
             setIfChanged(failureSignal, PlacementFailureText.describe(controller.getLastFailureDetail()));
             boolean moving = controller.isMoving();
+            boolean enabled = selected != null && selected.getState()
+                != club.heiqi.qz_architect.blueprint.projection.ProjectionState.CLOSING && !moving;
+            if (operationsEnabled.get().booleanValue() != enabled) operationsEnabled.set(Boolean.valueOf(enabled));
             if (movingSignal.get().booleanValue() != moving) {
                 movingSignal.set(Boolean.valueOf(moving));
                 idleSignal.set(Boolean.valueOf(!moving));

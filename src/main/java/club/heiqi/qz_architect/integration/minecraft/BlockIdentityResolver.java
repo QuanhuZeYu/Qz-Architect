@@ -12,7 +12,7 @@ import net.minecraft.block.Block;
  * 让写入链与回滚链真正跑起来。</p>
  *
  * <p><b>数据安全边界（不得放宽）</b>：端口只负责「查名字 / 解名字」，<b>不负责决定查不到怎么办</b>——账本必须
- * 继续在解不出时如实抛错，绝不能静默把那格当成空气（见 {@code RollbackLedger.Record.resolveBlock} 的说明）。</p>
+ * 继续在解不出时如实抛错，绝不能静默把那格当成空气。</p>
  */
 public interface BlockIdentityResolver {
 
