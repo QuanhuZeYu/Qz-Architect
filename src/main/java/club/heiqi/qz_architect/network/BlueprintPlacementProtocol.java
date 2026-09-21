@@ -2008,15 +2008,15 @@ public final class BlueprintPlacementProtocol {
         private final long netConsumed;
 
         /**
-         * @param charged 本运行已消费的材料件数；< 0 表示未知
+         * @param charged 本运行累计扣料件数（grossCharged）；< 0 表示未知
          * @param placed  已成功安装的格数；< 0 表示未知
-         * @param lost    已消费但未成品的件数；< 0 表示未知
+         * @param lost    已确定失败且未退的耗损件数，不把正常未决或已退款材料记为损失；< 0 表示未知
          */
         public RunCounters(long charged, long placed, long lost) {
             this(charged, placed, lost, 0L, 0L);
         }
 
-        /** 退款与净消费读数在 P1 无生产者，默认零；不得从格数倒推材料账。 */
+        /** BUILD 从同一材料账发布累计扣料、退款与净消费；不得从已安装格数倒推材料件数。 */
         public RunCounters(long charged, long placed, long lost, long refunded, long netConsumed) {
             if (refunded < 0L || netConsumed < 0L) {
                 throw new IllegalArgumentException("Refunded and net consumed counters must not be negative");

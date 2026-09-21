@@ -241,6 +241,7 @@ qz_architect.placement.run.wait.none=none
 qz_architect.placement.run.wait.chunks=chunk loading
 qz_architect.placement.run.wait.materials=materials
 qz_architect.placement.run.counters= - installed %s - charged %s
+qz_architect.placement.run.build_counters= - installed %s - gross charged %s - refunded to buffer %s - net consumed %s
 qz_architect.placement.run.waiting= - waiting for %s %ss
 qz_architect.placement.run.unknown=not counted
 qz_architect.placement.run.line.none=No run in progress

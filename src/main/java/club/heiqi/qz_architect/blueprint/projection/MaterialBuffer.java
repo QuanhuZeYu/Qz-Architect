@@ -15,13 +15,13 @@ import java.util.Objects;
  * 由填充方在填充时按需求封顶，容器本身不做限制：给容器加一个与 MC 堆叠/buff 无关的容量规则，
  * 只会多出一个玩家无法从界面理解的失败点。</p>
  *
- * <p><b>两套账，只有一套持久化（2B §4.1）</b>：</p>
+ * <p><b>资产余额与运行期分账，只有余额持久化</b>：</p>
  * <ul>
  *   <li>{@code amounts}（{@link #entries()} 落盘的那份）是<b>未消费总余额 buffer</b>；</li>
  *   <li>{@code reserved} 是<b>本 run 当前活动段/组已锁定、但尚未开工</b>的部分；</li>
  *   <li>{@code available = buffer − reserved} 是当前还能承诺给新单元的额度（{@link #availableOf}）；</li>
- *   <li>{@code consumed} 是<b>本 run 已真实 withdraw</b> 的量（观测用，见 {@link #consumedOf} 与
- *       {@link #consumedTotal()}）。</li>
+ *   <li>{@code consumed} 是<b>本 run 实扣减退款后的净消费</b>（观测用，见 {@link #consumedOf} 与
+ *       {@link #consumedTotal()}）；总扣款与退款另列，恒有 grossCharged = consumed + refunded。</li>
  * </ul>
  *
  * <p>reserved 是<b>运行期占用，不是第二份资产、不持久化</b>：{@link #entries()} 只含 amounts，
@@ -48,10 +48,16 @@ public final class MaterialBuffer {
     private final Map<MaterialKey, Long> amounts = new LinkedHashMap<MaterialKey, Long>();
     /** 本 run 已预留（锁定但尚未开工）的量；运行期组件，不持久化。 */
     private final Map<MaterialKey, Long> reserved = new LinkedHashMap<MaterialKey, Long>();
-    /** 本 run 已真实 withdraw 的量（观测用）；运行期组件，不持久化。 */
+    /** 本 run 各身份净消费（真实扣款减退款）；运行期组件，不持久化。 */
     private final Map<MaterialKey, Long> consumed = new LinkedHashMap<MaterialKey, Long>();
-    /** 本 run 累计真实 withdraw 件数（观测用，恒等于各身份 consumed 之和）。 */
+    /** 本 run 净消费量，退款同步冲正；总扣款恒等于净消费加已退款。 */
     private long consumedTotal;
+    private final Map<MaterialKey, Long> grossCharged = new LinkedHashMap<MaterialKey, Long>();
+    private final Map<MaterialKey, Long> refunded = new LinkedHashMap<MaterialKey, Long>();
+    private long grossChargedTotal;
+    private long refundedTotal;
+    /** 每个材料账与每次 run 都有独立身份，不靠可回绕的数值世代判定旧凭据。 */
+    private Object runToken = new Object();
 
     /**
      * 存入一份材料。
@@ -151,39 +157,133 @@ public final class MaterialBuffer {
     }
 
     /**
-     * 把预留转成<b>真实消费</b>：先判预留够，再 {@link #withdraw}，最后 {@code reserved -= amount}、
-     * {@code consumed += amount}。
+     * 整个安装单元一次收费：所有身份、预留、余额以及净消费/总扣款计数先完成预检，随后一次提交。
      *
-     * <p>预留不足时<b>零写终结</b>：不调 withdraw、不动预留、不记消费，返回 false（不透支）。
-     * 不变式 {@code 0 ≤ reservedOf(key) ≤ amountOf(key)} 保证 withdraw 必然成功；万一被破坏，
-     * withdraw 的原子性保证这里同样是零改动（整笔不做），而不是扣了一半。</p>
+     * <p>禁止逐身份调用 withdraw 后再累计计数：后一个身份不足或最后一次加法溢出时，会留下无凭据半账。
+     * 这里先复制输入并准备所有新值及凭据，提交阶段不再做可失败算术，不调用世界或来源回调。</p>
      *
-     * @param key    物品身份
-     * @param amount 数量（> 0）
-     * @return 是否完成"预留 → 消费"
+     * @param unitId 本 run 内的安装单元身份，允许 0
+     * @param charges 精确实扣向量；空表表示免费单元，非空条目必须为正
+     * @return 签发的收费凭据；任一身份余额或预留不足时返回 null 且零改动
+     * @throws ArithmeticException 任一身份或累计计数溢出，整单元零改动
      */
-    public boolean consumeReserved(MaterialKey key, long amount) {
-        Objects.requireNonNull(key, "key");
-        if (amount <= 0L) {
-            throw new IllegalArgumentException("Consumed material amount must be positive: " + amount);
+    public UnitChargeReceipt consumeReserved(long unitId, Map<MaterialKey, Long> charges) {
+        if (unitId < 0L) {
+            throw new IllegalArgumentException("Unit id must be non-negative: " + unitId);
         }
-        long locked = reservedOf(key);
-        if (locked < amount) {
+        Map<MaterialKey, Long> chargedAmounts = copyPositiveAmounts(charges);
+        List<BalanceChange> changes = new ArrayList<BalanceChange>(chargedAmounts.size());
+        long chargedTotal = 0L;
+        for (Map.Entry<MaterialKey, Long> entry : chargedAmounts.entrySet()) {
+            MaterialKey key = entry.getKey();
+            long amount = entry.getValue().longValue();
+            long balance = amountOf(key);
+            long locked = reservedOf(key);
+            if (locked < amount || balance < locked) {
+                return null;
+            }
+            chargedTotal = Math.addExact(chargedTotal, amount);
+            changes.add(new BalanceChange(key, balance - amount, locked - amount,
+                Math.addExact(consumedOf(key), amount), Math.addExact(grossChargedOf(key), amount), refundedOf(key)));
+        }
+        long nextConsumedTotal = Math.addExact(consumedTotal, chargedTotal);
+        long nextGrossChargedTotal = Math.addExact(grossChargedTotal, chargedTotal);
+        UnitChargeReceipt receipt = new UnitChargeReceipt(this, runToken, unitId, chargedAmounts, chargedTotal);
+        for (BalanceChange change : changes) {
+            commitAmount(amounts, change.key, change.balance);
+            commitAmount(reserved, change.key, change.reserved);
+            commitAmount(consumed, change.key, change.consumed);
+            commitAmount(grossCharged, change.key, change.grossCharged);
+        }
+        consumedTotal = nextConsumedTotal;
+        grossChargedTotal = nextGrossChargedTotal;
+        return receipt;
+    }
+
+    /**
+     * 失败安装单元一次返还全部实扣，余额增加与净消费减少在同一材料临界段提交。
+     *
+     * <p>仅接受凭据完整未返向量，部分、超额、其他身份均拒绝；不发明分笔退款。凭据跨材料账、跨 run、
+     * 已判成功或已退款时也拒绝。全量预检通过后才同时更新余额、净消费、退款计数并锁定凭据；
+     * reserved 不增不减，退款成为 available。世界变化证据与退款资格无关，不读世界，不调用来源。</p>
+     *
+     * @return 本次是否提交了退款（免费单元也可用空表结算）；拒绝或重复返回 false 且零改动
+     * @throws ArithmeticException 任一余额或计数溢出，账目与凭据均不改变，可在条件恢复后重试
+     */
+    public boolean refundConsumed(UnitChargeReceipt receipt, Map<MaterialKey, Long> refundAmounts) {
+        Objects.requireNonNull(receipt, "receipt");
+        if (!receipt.belongsTo(this, runToken) || receipt.isSettled()) {
             return false;
         }
-        if (!withdraw(key, amount)) {
-            // 防御分支：不变式被破坏时整笔不做，不透支、也不留半份账。
+        Map<MaterialKey, Long> requested = copyPositiveAmounts(refundAmounts);
+        if (!requested.equals(receipt.getChargedAmounts()) || consumedTotal < receipt.getChargedTotal()) {
             return false;
         }
-        long remaining = locked - amount;
-        if (remaining == 0L) {
-            reserved.remove(key);
-        } else {
-            reserved.put(key, Long.valueOf(remaining));
+        List<BalanceChange> changes = new ArrayList<BalanceChange>(requested.size());
+        for (Map.Entry<MaterialKey, Long> entry : requested.entrySet()) {
+            MaterialKey key = entry.getKey();
+            long amount = entry.getValue().longValue();
+            long net = consumedOf(key);
+            if (net < amount) {
+                return false;
+            }
+            changes.add(new BalanceChange(key, Math.addExact(amountOf(key), amount), reservedOf(key),
+                net - amount, grossChargedOf(key), Math.addExact(refundedOf(key), amount)));
         }
-        consumed.put(key, Long.valueOf(Math.addExact(consumedOf(key), amount)));
-        consumedTotal = Math.addExact(consumedTotal, amount);
+        long nextConsumedTotal = consumedTotal - receipt.getChargedTotal();
+        long nextRefundedTotal = Math.addExact(refundedTotal, receipt.getChargedTotal());
+        for (BalanceChange change : changes) {
+            commitAmount(amounts, change.key, change.balance);
+            commitAmount(consumed, change.key, change.consumed);
+            commitAmount(refunded, change.key, change.refunded);
+        }
+        consumedTotal = nextConsumedTotal;
+        refundedTotal = nextRefundedTotal;
+        receipt.commitRefund();
         return true;
+    }
+
+    private static Map<MaterialKey, Long> copyPositiveAmounts(Map<MaterialKey, Long> source) {
+        Objects.requireNonNull(source, "amounts");
+        Map<MaterialKey, Long> copy = new LinkedHashMap<MaterialKey, Long>();
+        for (Map.Entry<MaterialKey, Long> entry : source.entrySet()) {
+            MaterialKey key = Objects.requireNonNull(entry.getKey(), "material key");
+            Long amount = Objects.requireNonNull(entry.getValue(), "material amount");
+            if (amount.longValue() <= 0L) {
+                throw new IllegalArgumentException("Material amount must be positive: " + amount);
+            }
+            copy.put(key, amount);
+        }
+        return Collections.unmodifiableMap(copy);
+    }
+
+    private static void commitAmount(Map<MaterialKey, Long> target, MaterialKey key, Long value) {
+        if (value.longValue() == 0L) {
+            target.remove(key);
+        } else {
+            target.put(key, value);
+        }
+    }
+
+    /** 只存受影响身份的新值；不复制全容器，也不在提交时做装箱或算术。 */
+    private static final class BalanceChange {
+
+        private final MaterialKey key;
+        private final Long balance;
+        private final Long reserved;
+        private final Long consumed;
+        private final Long grossCharged;
+        private final Long refunded;
+
+        private BalanceChange(MaterialKey key, long balance, long reserved, long consumed,
+            long grossCharged, long refunded) {
+            this.key = key;
+            this.balance = Long.valueOf(balance);
+            this.reserved = Long.valueOf(reserved);
+            this.consumed = Long.valueOf(consumed);
+            this.grossCharged = Long.valueOf(grossCharged);
+            this.refunded = Long.valueOf(refunded);
+        }
     }
 
     /** @return 本 run 为该身份锁定的预留量（运行期占用，不持久化）；无记录返回 0 */
@@ -197,27 +297,55 @@ public final class MaterialBuffer {
         return amountOf(key) - reservedOf(key);
     }
 
-    /** @return 本 run 已真实 withdraw 的该身份件数（观测用）；无记录返回 0 */
+    /** @return 本 run 该身份净消费（实扣减已退款）；无记录返回 0 */
     public long consumedOf(MaterialKey key) {
         Long current = consumed.get(key);
         return current == null ? 0L : current.longValue();
     }
 
-    /** @return 本 run 累计真实 withdraw 件数（观测用） */
+    /** @return 本 run 净消费总量（实扣减已退款），保留既有读取入口 */
     public long consumedTotal() {
         return consumedTotal;
     }
 
+    public long netConsumedTotal() {
+        return consumedTotal;
+    }
+
+    public long grossChargedOf(MaterialKey key) {
+        Long current = grossCharged.get(key);
+        return current == null ? 0L : current.longValue();
+    }
+
+    public long refundedOf(MaterialKey key) {
+        Long current = refunded.get(key);
+        return current == null ? 0L : current.longValue();
+    }
+
+    public long grossChargedTotal() {
+        return grossChargedTotal;
+    }
+
+    public long refundedTotal() {
+        return refundedTotal;
+    }
+
     /**
-     * 开始新的一次 run：清空 reserved 与 consumed（跨 run 重置）。
+     * 开始新的一次 run：更换凭据身份，清空预留、净消费、总扣款与退款观测。
      *
      * <p><b>绝不触碰 amounts</b>：余额是玩家放进容器的资产，跨 run、跨重启都留在容器里；
-     * 这里清掉的只是"本 run 的占用与消费"这两份运行期读数。</p>
+     * 这里只清运行期占用与计数。调用方必须先完成旧 run 未决凭据的结算，再开始新 run；
+     * 本类不持有凭据历史，更换身份后旧凭据一律无法兑现。</p>
      */
     public void beginRun() {
         reserved.clear();
         consumed.clear();
+        grossCharged.clear();
+        refunded.clear();
         consumedTotal = 0L;
+        grossChargedTotal = 0L;
+        refundedTotal = 0L;
+        runToken = new Object();
     }
 
     /** @return 是否没有任何存量 */

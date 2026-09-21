@@ -241,6 +241,7 @@ qz_architect.placement.run.wait.none=无
 qz_architect.placement.run.wait.chunks=区块加载
 qz_architect.placement.run.wait.materials=材料
 qz_architect.placement.run.counters= · 已安装 %s · 已消耗 %s
+qz_architect.placement.run.build_counters= · 已安装 %s · 累计扣料 %s · 已返容器 %s · 净消耗 %s
 qz_architect.placement.run.waiting= · 等待%s %ss
 qz_architect.placement.run.unknown=未统计
 qz_architect.placement.run.line.none=当前没有在途运行

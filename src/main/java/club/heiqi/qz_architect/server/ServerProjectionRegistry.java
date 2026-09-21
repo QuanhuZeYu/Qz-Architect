@@ -50,6 +50,7 @@ import club.heiqi.qz_architect.network.BlueprintPlacementNetwork;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol;
 import club.heiqi.qz_architect.blueprint.placement.LayerOrder;
 import club.heiqi.qz_architect.blueprint.projection.MaterialBuffer;
+import club.heiqi.qz_architect.blueprint.projection.UnitChargeReceipt;
 import club.heiqi.qz_architect.blueprint.projection.MaterialKey;
 import club.heiqi.qz_architect.blueprint.projection.MaterialManifest;
 import club.heiqi.qz_architect.blueprint.projection.Projection;
@@ -275,6 +276,8 @@ public final class ServerProjectionRegistry {
      * 若只清前两张，旧世界的运行身份与终态就会配给新世界里复用的投影 id。</p>
      */
     private final Map<Long, RunRecord> runRecords = new LinkedHashMap<Long, RunRecord>();
+    /** 每投影最多一个接管续操作；先等 BUILD 未决凭据收敛，再执行旧操作语义。 */
+    private final Map<Long, Runnable> pendingTakeovers = new LinkedHashMap<Long, Runnable>();
     /**
      * 下一个投影 id。
      *
@@ -513,6 +516,13 @@ public final class ServerProjectionRegistry {
             dirtyProjections.remove(id);
             return;
         }
+        ProjectionJob running = jobs.get(id);
+        if (running instanceof BuildJob && ((BuildJob) running).stage == BuildJob.Stage.SETTLING) {
+            // 结算全部提交前不保存收尾中间态，也不阻塞其他投影的周期保存。
+            dirtyProjections.remove(id);
+            dirtyProjections.add(id);
+            return;
+        }
         persist(projection, "the periodic dirty flush");
     }
 
@@ -707,6 +717,11 @@ public final class ServerProjectionRegistry {
                 request.getOperation(), Status.PROJECTION_NOT_FOUND, request.getProjectionId()));
             return;
         }
+        if (pendingTakeovers.containsKey(Long.valueOf(projection.getId()))) {
+            receiptQuietly(sink, operationReceipt(
+                request.getOperation(), Status.STATE_NOT_ALLOWED, projection.getId()));
+            return;
+        }
         switch (request.getOperation()) {
             case FILL:
                 fill(player, projection, request, sink);
@@ -734,7 +749,7 @@ public final class ServerProjectionRegistry {
      * <p><b>材料按段托管、按安装单元首写前消费</b>（H6）：每段 PREFLIGHT 末尾把该段「需求 − 容器已有」
      * 的差额搬进投影容器并只标 dirty（周期保存合并落盘，不再每次托管立即写盘）；真实扣减在每个安装单元的
      * <b>首个世界 API 之前</b>完成（写前消费），不是按预检需求——两者在跨 tick 竞态下会分叉，
-     * 理由见 {@code chargedMaterials} 的说明。</p>
+     * 理由见 {@code BuildJob#chargeUnit} 的说明。</p>
      *
      * <p><b>可填充档位 = 待填充 + 已完成</b>：后者是补建入口（已经匹配的格零写零费）。建造中 / 移除中 /
      * 移动中仍然拒绝：那三种状态的含义是「有执行器正在动它」，再填充会让两个执行器抢同一份投影。</p>
@@ -879,9 +894,8 @@ public final class ServerProjectionRegistry {
     /**
      * 取消投影：投影消失，<b>世界里一个方块都不动</b>（不变量 P4）。
      *
-     * <p>建造进行中取消时，已放置的块<b>留在原地</b>（蓝图 §1.2 明确定案）——因此这里只把执行器停掉
-     * 并释放回滚账本，<b>不走回滚链</b>：回滚会把已经建好的部分还原，那是"取消作业"的语义，不是
-     * "取消投影"的语义。</p>
+     * <p>建造进行中取消时，先停止新安装，等待未决收费单元结算；世界现场始终保留。
+     * P2 中间态仍沿用删档并销毁最终余额的取消语义，向玩家交付余额归 P6。</p>
      *
      * <p>归属者专属：权限默认开放指的是"参与建造/填充"，终结一份投影是破坏性操作，
      * 只能由归属者发起（不变量 P2 的另一面）。</p>
@@ -900,7 +914,9 @@ public final class ServerProjectionRegistry {
         // 自己的中止语义处理（建造保留已写、移除 / 移动整份还原），删档失败时"表里 / 盘上 / 内存"
         // 三者一致，玩家可以重试取消或直接重填（归一自身的落盘若也失败，盘上会停在受理时的
         // 在途态——由下次装载的归一收口，语义无害：第 60 路 R60-O4 登记的注释精度）。
-        abortInFlight(projection);
+        if (!abortInFlight(projection, () -> cancelProjection(player, projection, sink))) {
+            return;
+        }
         if (!ProjectionStore.delete(worldDirectory, projection.getId())) {
             receiptQuietly(sink, operationReceipt(
                 Operation.CANCEL, Status.SERVER_STORAGE_UNAVAILABLE, projection.getId()));
@@ -953,7 +969,9 @@ public final class ServerProjectionRegistry {
             receiptQuietly(sink, operationReceipt(Operation.REEDIT, Status.ALREADY_BUILT, projection.getId()));
             return;
         }
-        abortInFlight(projection);
+        if (!abortInFlight(projection, () -> reedit(player, projection, sink))) {
+            return;
+        }
         if (projection.getState() != ProjectionState.MARKED) {
             projection.setState(ProjectionState.MARKED);
             // 进度是运行态读数：没有执行器在推进了，留着上一轮的数字只会误导
@@ -1013,7 +1031,9 @@ public final class ServerProjectionRegistry {
             // **接管放在全部校验之后**：受理成立才动在途作业。反过来的话，一次被拒绝的移除
             //（世界变更 / 区块没加载）也会把建造中的执行器拔掉——投影停在 BUILDING 而没有任何
             // 执行器推进它，fill 的状态闸门又把它挡在外面（独立审查第 58 路 I1 探针实测）。
-            abortInFlight(projection);
+            if (!abortInFlight(projection, () -> remove(player, projection, sink))) {
+                return;
+            }
             final RunIdentity identity = new RunIdentity(
                 EPOCH, projectionId, Operation.REMOVE.getCode(), allocateAttempt());
             RemovalJob job = new RemovalJob(
@@ -1146,7 +1166,9 @@ public final class ServerProjectionRegistry {
             // 区块可用性交给执行器：搬运的源与目标两份足迹都由它自己的闸门备齐
             // **接管放在全部校验之后**：受理成立才动在途作业——一次被拒绝的移动（重叠）不该把正在
             // 建造的执行器拔掉（第 58 路 I1 探针实测：被拒绝的 MOVE_OVERLAP 也会杀作业）。
-            abortInFlight(projection);
+            if (!abortInFlight(projection, () -> move(player, projection, request, sink))) {
+                return;
+            }
             // 移动成功后回到「移动前那一档」（已建成的仍是已完成、待填充的仍是待填充）。接管刚把在途态
             // 归一为待填充，因此这里取到的就是「作业被中止后的事实档」。
             final ProjectionState previousState = projection.getState();
@@ -1340,11 +1362,21 @@ public final class ServerProjectionRegistry {
      * {@code MOVING} 就是状态与事实分叉——那三个状态的含义是"有执行器正在动它"。归一为"待填充"是
      * 事实档：世界已按作业自己的中止语义处理（建造保留已写、移除 / 移动整份还原），玩家可以重新填充。</p>
      */
-    private void abortInFlight(Projection projection) {
-        ProjectionJob running = jobs.remove(Long.valueOf(projection.getId()));
+    private boolean abortInFlight(Projection projection, Runnable afterSettlement) {
+        Long id = Long.valueOf(projection.getId());
+        ProjectionJob running = jobs.get(id);
         if (running == null) {
-            return;
+            return true;
         }
+        if (running instanceof BuildJob) {
+            BuildJob build = (BuildJob) running;
+            build.abortWithoutRollback();
+            if (build.stage != BuildJob.Stage.DONE) {
+                pendingTakeovers.put(id, afterSettlement);
+                return false;
+            }
+        }
+        jobs.remove(id);
         QzArchitect.LOG.warn("Projection " + projection.getId() + " had an in-flight job ("
             + running.getClass().getSimpleName() + ", scope " + running.scopeDescription()
             + ", request " + running.requestId() + ") aborted by a new operation");
@@ -1364,8 +1396,7 @@ public final class ServerProjectionRegistry {
                 Status takeoverStatus = record.outcome == null ? Status.SUCCESS : record.outcome.getStatus();
                 ResultDetail takeoverDetail = record.outcome == null
                     ? ResultDetail.none() : record.outcome.getDetail();
-                RunCounters takeoverCounters =
-                    record.outcome == null ? RunCounters.unknown() : record.outcome.getCounters();
+                RunCounters takeoverCounters = ((BuildJob) running).counters();
                 record.outcome = new RunOutcome(
                     record.identity, takeoverPhase, takeoverStatus, takeoverDetail, takeoverCounters);
             }
@@ -1390,6 +1421,7 @@ public final class ServerProjectionRegistry {
             }
             broadcastView();
         }
+        return true;
     }
 
     /**
@@ -1729,6 +1761,15 @@ public final class ServerProjectionRegistry {
         for (ProjectionJob job : new ArrayList<ProjectionJob>(jobs.values())) {
             job.setStageBudgetNanos(share);
             job.step();
+            if (job instanceof BuildJob && ((BuildJob) job).stage == BuildJob.Stage.DONE) {
+                Runnable continuation = pendingTakeovers.remove(Long.valueOf(job.requestId()));
+                if (continuation != null) {
+                    Projection projection = projections.get(Long.valueOf(job.requestId()));
+                    if (projection != null && abortInFlight(projection, continuation)) {
+                        continuation.run();
+                    }
+                }
+            }
         }
     }
 
@@ -1767,6 +1808,7 @@ public final class ServerProjectionRegistry {
             rollbackOnServerStop(job);
         }
         jobs.clear();
+        pendingTakeovers.clear();
         // 停机同样是世界会话的终点。**同步恢复必须先照旧跑完**，再清运行记录——
         // 为了清理而提前跳过恢复契约，会把"回滚过"这件事从世界上抹掉。
         runRecords.clear();
@@ -2285,6 +2327,7 @@ public final class ServerProjectionRegistry {
             VERIFY,
             NOTIFY,
             RELEASE,
+            SETTLING,
             DONE;
 
             /** @return 是否是终态相位（只有 {@link #DONE}） */
@@ -2329,6 +2372,10 @@ public final class ServerProjectionRegistry {
         private ResultDetail firstFailure;
         private long currentIndex = -1L;
         private boolean aborted;
+        private Status settlementStatus;
+        private RunPhase settlementPhase;
+        private Stage settlementSource;
+        private Unit activeUnit;
         private long stageBudgetNanos = STAGE_BUDGET_NANOS;
         private final CellWorkBudget workBudget = new CellWorkBudget();
         private long actionableSlots;
@@ -2346,8 +2393,8 @@ public final class ServerProjectionRegistry {
         private long cellIndex;
         /** 0 = 非液体趟，1 = 液体趟（段内固体先、液体后）。 */
         private int pass;
-        /** 本段已收费的安装单元 token（键 = 锚点域内索引）；RELEASE 丢弃。 */
-        private final Set<Long> chargeToken = new LinkedHashSet<Long>();
+        /** 仅保留当前有界段/有限组的未决凭据；结果提交即释放，不积累历史。 */
+        private final Map<Long, PendingUnit> pendingUnits = new LinkedHashMap<Long, PendingUnit>();
         /** 本段 APPLY 已写方块、等待 FINALIZE 即时确认的格（域内索引）。 */
         private final Set<Long> appliedCells = new LinkedHashSet<Long>();
         /**
@@ -2365,12 +2412,7 @@ public final class ServerProjectionRegistry {
         private long releasedSlots;
 
         // ── 材料 / 观测 ────────────────────────────────────────────────────────────────
-        /** 本 run 已真实 withdraw 的件数（写前消费的唯一账；失败终态可以 &gt; 0）。 */
-        private long chargedMaterials;
-        private boolean lostKnown = true;
-        private long knownLost;
-        /** 当前安装单元已收费但尚未确认成品的件数（失败归因用）。 */
-        private long unitCharged;
+        // 材料观测直接来自 MaterialBuffer 的原子扣/退款账，不另存可能分叉的计数。
         private Stage lastProgressStage;
         private long lastProgressSegment = SegmentGrid.ABSENT_SEGMENT;
         private boolean lastProgressWaiting;
@@ -2447,23 +2489,16 @@ public final class ServerProjectionRegistry {
         /**
          * 立即中止推进，<b>保留已写入的现场</b>（不回滚）。
          *
-         * <p>释放未开工预留、丢弃段状态，并给出终态相位：已调用过世界 API ⇒ {@code INTERRUPTED}，
-         * 否则 {@code CANCELLED}（Q20）。</p>
+         * <p>只请求停止新安装，未决凭据经后续 tick 判定后才释放预留、发布终态。</p>
          */
         public void abortWithoutRollback() {
             if (stage == Stage.DONE) {
                 return;
             }
-            stage = Stage.DONE;
             aborted = true;
-            releaseAllReservations();
-            try {
-                settle(Settlement.ABANDONED);
-            } catch (RuntimeException | LinkageError failure) {
-                QzArchitect.LOG.error("Blueprint build job " + projection.getId()
-                    + " could not project its cancellation onto the unified lifecycle", failure);
-            }
+            beginSettlement(Status.SUCCESS, abortPhase());
         }
+
 
         /** @return 本次接管的终态相位（{@link RunPhase#INTERRUPTED} / {@link RunPhase#CANCELLED}） */
         RunPhase abortPhase() {
@@ -2480,6 +2515,9 @@ public final class ServerProjectionRegistry {
 
         /** 释放本作业持有的资源（中性名；BUILD 没有账本，只有窗口列与运行期预留）。 */
         public void releaseResources() {
+            if (!pendingUnits.isEmpty()) {
+                return;
+            }
             releaseAllReservations();
             try {
                 chunks.releaseAll();
@@ -2491,7 +2529,13 @@ public final class ServerProjectionRegistry {
         public void step() {
             workBudget.start(stageBudgetNanos);
             try {
-                if (aborted) {
+                if (stage == Stage.DONE) {
+                    return;
+                }
+                if (stage == Stage.SETTLING) {
+                    chunks.advance(false);
+                    advanceSettlement(false);
+                    publishProgress();
                     return;
                 }
                 // 区块供给每 tick 恰好推进一次（限额按 tick 计）。BUILD 只有前向侧，没有恢复侧。
@@ -2515,7 +2559,9 @@ public final class ServerProjectionRegistry {
                 // 段推进优先：清单扫描只在它之后用剩下的预算，且每次有格数硬上限——
                 // 否则一份巨构的清单扫描会把首段的显示一直推迟到扫完（首段不得等全域准备）。
                 advanceStage();
-                advanceManifestScan();
+                if (stage != Stage.SETTLING && failureStage == null) {
+                    advanceManifestScan();
+                }
                 publishProgress();
             } catch (StackOverflowError failure) {
                 fail(Status.MALFORMED_BLUEPRINT, failure);
@@ -2592,6 +2638,9 @@ public final class ServerProjectionRegistry {
                 case RELEASE:
                     releaseSegment();
                     return;
+                case SETTLING:
+                    advanceSettlement(false);
+                    return;
                 case DONE:
                     return;
                 default:
@@ -2611,7 +2660,9 @@ public final class ServerProjectionRegistry {
             segment = segments.segment(ordinal);
             cellIndex = 0L;
             pass = 0;
-            chargeToken.clear();
+            if (!pendingUnits.isEmpty()) {
+                throw new IllegalStateException("Cannot release unsettled unit charges");
+            }
             appliedCells.clear();
             touchedColumns.clear();
             segmentRequired = new MaterialRequirements();
@@ -2891,132 +2942,149 @@ public final class ServerProjectionRegistry {
             enterPhase(Stage.VERIFY);
         }
 
-        /**
-         * 写入一个安装单元。
-         *
-         * <p><b>材料顺序（唯一施工顺序）</b>：{@code reserve} → 首次开工门控 → {@code consume + withdraw}
-         * → <b>世界 API</b>。消费必须在<b>首个可能改世界的调用之前</b>完成；两者之间不得检查预算而主动让出。
-         * token 已打标的单元（APPLY 已收费）在 FINALIZE 不再收费。</p>
-         *
-         * @param finalizePass true ＝ FINALIZE（可首次动手），false ＝ APPLY
-         * @return false 表示已按硬失败收口
-         */
-        private boolean writeUnit(Unit unit, boolean finalizePass) throws IOException {
-            PlacementSlot anchorSlot = slot(unit.anchorIndex);
+        /** 首副作用前收费；同一凭据跨 APPLY/FINALIZE，整组结果提交后才释放。 */
+        private boolean writeUnit(Unit unit, boolean finalizePass) {
+            activeUnit = unit;
             int ax = worldX(unit.anchorIndex);
             int ay = worldY(unit.anchorIndex);
             int az = worldZ(unit.anchorIndex);
-            boolean anchorNeeds = !matchesDesired(anchorSlot, ax, ay, az, true);
-            boolean partnerNeeds = false;
-            PlacementSlot partnerSlot = null;
-            int px = 0;
-            int py = 0;
-            int pz = 0;
-            if (unit.partnerIndex >= 0L) {
-                partnerSlot = slot(unit.partnerIndex);
-                px = worldX(unit.partnerIndex);
-                py = worldY(unit.partnerIndex);
-                pz = worldZ(unit.partnerIndex);
-                partnerNeeds = !matchesDesired(partnerSlot, px, py, pz, true);
-            }
-            if (!anchorNeeds && !partnerNeeds) {
-                // 已经达成目标：APPLY 已写过的格在 FINALIZE 这一刻才算"确认成品"
-                if (finalizePass) {
-                    confirmPlaced(unit);
-                }
-                return true;
-            }
-            if (unit.partnerIndex >= 0L && !chunkReady(px, pz)) {
-                stalled = true;
-                return false;
-            }
-            if (anchorNeeds && !checkEditable(anchorSlot, ax, ay, az)) {
-                return false;
-            }
-            if (partnerNeeds && !checkEditable(partnerSlot, px, py, pz)) {
-                return false;
-            }
-            // token 已打标的单元（APPLY 已收费）在 FINALIZE 不再收费
-            if (!chargeToken.contains(Long.valueOf(unit.anchorIndex))) {
-                if (!chargeUnit(unit, anchorSlot)) {
+            try {
+                // 必须先确认整组列可读，不能为了判断伙伴目标而隐式加载世界。
+                int px = unit.partnerIndex < 0L ? ax : worldX(unit.partnerIndex);
+                int py = unit.partnerIndex < 0L ? ay : worldY(unit.partnerIndex);
+                int pz = unit.partnerIndex < 0L ? az : worldZ(unit.partnerIndex);
+                if (unit.partnerIndex >= 0L && !chunkReady(px, pz)) {
+                    stalled = true;
                     return false;
                 }
-            }
-            // **顺序固定**：下半/脚部（规范锚点，成本所有者）先、上半/头部后
-            if (anchorNeeds && !writeMember(anchorSlot, ax, ay, az, finalizePass)) {
-                return false;
-            }
-            if (partnerNeeds && !writeMember(partnerSlot, px, py, pz, finalizePass)) {
-                return false;
-            }
-            if (finalizePass) {
-                // FINALIZE 首次动手的成员在这一刻才算"即时确认安装成功"
-                if (anchorNeeds) {
-                    placedBlocks++;
-                    appliedCells.remove(Long.valueOf(unit.anchorIndex));
+                PlacementSlot anchorSlot = slot(unit.anchorIndex);
+                PlacementSlot partnerSlot = unit.partnerIndex < 0L ? null : slot(unit.partnerIndex);
+                boolean anchorNeeds = !matchesDesired(anchorSlot, ax, ay, az, true);
+                boolean partnerNeeds = partnerSlot != null && !matchesDesired(partnerSlot, px, py, pz, true);
+                if (!anchorNeeds && !partnerNeeds) {
+                    if (finalizePass) {
+                        settleUnit(unit.anchorIndex, true);
+                    }
+                    return true;
                 }
-                if (partnerNeeds) {
-                    placedBlocks++;
-                    appliedCells.remove(Long.valueOf(unit.partnerIndex));
+                if (anchorNeeds && !checkEditable(anchorSlot, ax, ay, az)) {
+                    return false;
                 }
+                if (partnerNeeds && !checkEditable(partnerSlot, px, py, pz)) {
+                    return false;
+                }
+                if (!pendingUnits.containsKey(Long.valueOf(unit.anchorIndex)) && !chargeUnit(unit, anchorSlot)) {
+                    return false;
+                }
+                UnitChargeReceipt receipt = pendingUnits.get(Long.valueOf(unit.anchorIndex)).receipt;
+                // 有限组不在成员间让出，规范锚点（成本所有者）始终先写。
+                MemberResult result = anchorNeeds
+                    ? writeMember(anchorSlot, ax, ay, az, finalizePass, receipt) : MemberResult.SUCCESS;
+                if (result.success && partnerNeeds) {
+                    result = writeMember(partnerSlot, px, py, pz, finalizePass, receipt);
+                }
+                if (!result.success) {
+                    settleUnit(unit.anchorIndex, false);
+                    failAt(result.status, result.failure, result.x, result.y, result.z);
+                    return false;
+                }
+                if (finalizePass) {
+                    // 伙伴回调可能改掉锚点：成员逐个匹配不等于整组在提交时仍有效。
+                    if (!matchesDesired(anchorSlot, ax, ay, az, true)
+                        || (partnerSlot != null && !matchesDesired(partnerSlot, px, py, pz, true))) {
+                        settleUnit(unit.anchorIndex, false);
+                        failAt(Status.PLACEMENT_FAILED, null, ax, ay, az);
+                        return false;
+                    }
+                    settleUnit(unit.anchorIndex, true);
+                }
+                return true;
+            } catch (RuntimeException | LinkageError | StackOverflowError failure) {
+                settleUnit(unit.anchorIndex, false);
+                failAt(rejectionStatus(failure), failure, ax, ay, az);
+                return false;
+            } finally {
+                activeUnit = null;
             }
-            // 本单元已确认装成：收费不再"悬空"。不复位的话，同一段里下一个单元在收费之前
-            // 因 CONFLICT / ADVENTURE_DENIED 失败时，会把上一个单元已装成的件数记进 knownLost
-            //（counters().lost 谎报耗损）。unitCharged 只表达"当前单元已收费但尚未确认成品"。
-            unitCharged = 0L;
-            return true;
         }
 
-        /**
-         * 写一个成员。
-         *
-         * <p><b>APPLY</b>：只装方块本体（setBlock flags=0）并即时读回方块身份；metadata 与允许的 TE NBT
-         * 留给 FINALIZE。<b>FINALIZE</b>：恢复精确 metadata 与允许的 TE，再按有效目标判据即时读回核对。
-         * 每个真正可能改世界的调用<b>之前</b>置真 {@link #worldWriteEntered}（Q20）。</p>
-         *
-         * @return false 表示已按硬失败收口
-         */
-        private boolean writeMember(PlacementSlot slot, int x, int y, int z, boolean finalizePass) {
-            ResolvedState desired = desired(slot);
-            if (!finalizePass) {
-                if (world.getBlock(x, y, z) != desired.getBlock()
-                    || world.getBlockMetadata(x, y, z) != desired.getMetadata()) {
+        /** 成员只返回写结果；退款与终态均由单元层统一提交。 */
+        private MemberResult writeMember(
+            PlacementSlot slot, int x, int y, int z, boolean finalizePass, UnitChargeReceipt receipt) {
+            try {
+                ResolvedState target = desired(slot);
+                Block beforeBlock = world.getBlock(x, y, z);
+                int beforeMetadata = world.getBlockMetadata(x, y, z);
+                if (!finalizePass) {
+                    boolean accepted = true;
+                    if (beforeBlock != target.getBlock() || beforeMetadata != target.getMetadata()) {
+                        worldWriteEntered = true;
+                        accepted = world.setBlock(x, y, z, target.getBlock(), target.getMetadata(), 0);
+                    }
+                    Block afterBlock = world.getBlock(x, y, z);
+                    if (beforeBlock != afterBlock) {
+                        receipt.observeWorldChanged();
+                    }
+                    if (!accepted || afterBlock != target.getBlock()) {
+                        return MemberResult.failed(Status.PLACEMENT_FAILED, null, x, y, z);
+                    }
+                    appliedCells.add(Long.valueOf(domainIndex(x, y, z)));
+                    return MemberResult.SUCCESS;
+                }
+                // 沿用既有边界：FINALIZE 首次开工只恢复 metadata/TE，不补已丢失的方块本体。
+                if (beforeBlock != target.getBlock()) {
+                    return MemberResult.failed(Status.PLACEMENT_FAILED, null, x, y, z);
+                }
+                if (beforeMetadata != target.getMetadata()) {
                     worldWriteEntered = true;
-                    world.setBlock(x, y, z, desired.getBlock(), desired.getMetadata(), 0);
+                    boolean accepted = world.setBlockMetadataWithNotify(x, y, z, target.getMetadata(), 0);
+                    int afterMetadata = world.getBlockMetadata(x, y, z);
+                    if (beforeMetadata != afterMetadata) {
+                        receipt.observeWorldChanged();
+                    }
+                    if (!accepted) {
+                        return MemberResult.failed(Status.PLACEMENT_FAILED, null, x, y, z);
+                    }
                 }
-                if (world.getBlock(x, y, z) != desired.getBlock()) {
-                    lostKnown = false;
-                    failAt(Status.PLACEMENT_FAILED, null, x, y, z);
-                    return false;
+                TileEntityData data = slot.getTileEntityData();
+                if (modeAdapter.restoreTileEntityData(target.getBlock(), target.getMetadata(), data)) {
+                    worldWriteEntered = true;
+                    if (!applyTileEntity(x, y, z, data) || !matches(world, x, y, z, target, data)) {
+                        return MemberResult.failed(Status.PLACEMENT_FAILED, null, x, y, z);
+                    }
+                } else if (!matchesDesired(slot, x, y, z, true)) {
+                    return MemberResult.failed(Status.PLACEMENT_FAILED, null, x, y, z);
                 }
+                // 调用方已有“有效目标不匹配”的读数，此处精确匹配成功证明状态曾改变。
+                receipt.observeWorldChanged();
                 appliedCells.add(Long.valueOf(domainIndex(x, y, z)));
-                return true;
+                return MemberResult.SUCCESS;
+            } catch (RuntimeException | LinkageError | StackOverflowError failure) {
+                return MemberResult.failed(rejectionStatus(failure), failure, x, y, z);
             }
-            // FINALIZE：先确认方块本体还在（跨 tick 可能被外界换掉——force 也不豁免这一条）
-            if (world.getBlock(x, y, z) != desired.getBlock()) {
-                lostKnown = false;
-                failAt(Status.PLACEMENT_FAILED, null, x, y, z);
-                return false;
+        }
+
+        private static final class MemberResult {
+            static final MemberResult SUCCESS = new MemberResult(true, null, null, 0, 0, 0);
+            final boolean success;
+            final Status status;
+            final Throwable failure;
+            final int x;
+            final int y;
+            final int z;
+
+            private MemberResult(boolean success, Status status, Throwable failure, int x, int y, int z) {
+                this.success = success;
+                this.status = status;
+                this.failure = failure;
+                this.x = x;
+                this.y = y;
+                this.z = z;
             }
-            if (world.getBlockMetadata(x, y, z) != desired.getMetadata()) {
-                worldWriteEntered = true;
-                world.setBlockMetadataWithNotify(x, y, z, desired.getMetadata(), 0);
+
+            static MemberResult failed(Status status, Throwable failure, int x, int y, int z) {
+                return new MemberResult(false, status, failure, x, y, z);
             }
-            TileEntityData data = slot.getTileEntityData();
-            if (modeAdapter.restoreTileEntityData(desired.getBlock(), desired.getMetadata(), data)) {
-                worldWriteEntered = true;
-                if (!applyTileEntity(x, y, z, data) || !matches(world, x, y, z, desired, data)) {
-                    lostKnown = false;
-                    failAt(Status.PLACEMENT_FAILED, null, x, y, z);
-                    return false;
-                }
-            } else if (world.getBlock(x, y, z) != desired.getBlock()
-                || world.getBlockMetadata(x, y, z) != desired.getMetadata()) {
-                lostKnown = false;
-                failAt(Status.PLACEMENT_FAILED, null, x, y, z);
-                return false;
-            }
-            return true;
         }
 
         /** 对已经达成目标的格做 placed 确认（同格 APPLY/FINALIZE 不重复加；零写匹配格不算）。 */
@@ -3099,7 +3167,9 @@ public final class ServerProjectionRegistry {
         private void releaseSegment() {
             WorldSegment finished = segment;
             releaseSegmentReservations();
-            chargeToken.clear();
+            if (!pendingUnits.isEmpty()) {
+                throw new IllegalStateException("Cannot release unsettled unit charges");
+            }
             appliedCells.clear();
             releasedSlots += finished.cellCount();
 
@@ -3189,24 +3259,72 @@ public final class ServerProjectionRegistry {
             } catch (IOException failure) {
                 throw new IllegalStateException("Could not resolve placement item cost", failure);
             }
-            if (required == null) {
-                // 免费单元：不调用 amount=0 的 withdraw，但仍记录副作用入口与 token
-                chargeToken.add(Long.valueOf(unit.anchorIndex));
-                return true;
+            Map<MaterialKey, Long> amounts = required == null ? Collections.<MaterialKey, Long>emptyMap()
+                : Collections.singletonMap(MaterialIdentities.keyOf(required), Long.valueOf(1L));
+            UnitChargeReceipt receipt;
+            try {
+                receipt = projection.getBuffer().consumeReserved(unit.anchorIndex, amounts);
+            } catch (IllegalArgumentException | ArithmeticException failure) {
+                failAt(Status.NOT_ENOUGH_ITEMS, failure,
+                    worldX(unit.anchorIndex), worldY(unit.anchorIndex), worldZ(unit.anchorIndex));
+                return false;
             }
-            MaterialKey key = MaterialIdentities.keyOf(required);
-            long amount = 1L;
-            if (!projection.getBuffer().consumeReserved(key, amount)) {
-                // 写前消费失败 = 预留不足：零写终结，不透支
-                lostKnown = false;
+            if (receipt == null) {
                 failAt(Status.NOT_ENOUGH_ITEMS, null,
                     worldX(unit.anchorIndex), worldY(unit.anchorIndex), worldZ(unit.anchorIndex));
                 return false;
             }
-            chargedMaterials += amount;
-            unitCharged = amount;
-            chargeToken.add(Long.valueOf(unit.anchorIndex));
+            pendingUnits.put(Long.valueOf(unit.anchorIndex), new PendingUnit(unit, receipt));
             return true;
+        }
+
+
+        /** 世界结果先确定，账内提交失败时仍保留该结果，重试不得重读世界翻案。 */
+        private enum UnitResult {
+            PENDING,
+            SUCCEEDED,
+            FAILED
+        }
+
+        private static final class PendingUnit {
+            final Unit unit;
+            final UnitChargeReceipt receipt;
+            UnitResult result = UnitResult.PENDING;
+
+            PendingUnit(Unit unit, UnitChargeReceipt receipt) {
+                this.unit = unit;
+                this.receipt = receipt;
+            }
+        }
+
+        private void settleUnit(long anchorIndex, boolean successful) {
+            PendingUnit pending = pendingUnits.get(Long.valueOf(anchorIndex));
+            if (pending == null) {
+                return;
+            }
+            if (pending.result == UnitResult.PENDING) {
+                pending.result = successful ? UnitResult.SUCCEEDED : UnitResult.FAILED;
+            }
+            if (pending.result == UnitResult.SUCCEEDED) {
+                pending.receipt.markSuccessful();
+                confirmPlaced(pending.unit);
+            } else {
+                Map<MaterialKey, Long> remaining = new LinkedHashMap<MaterialKey, Long>();
+                for (Map.Entry<MaterialKey, Long> entry : pending.receipt.getChargedAmounts().entrySet()) {
+                    Long refunded = pending.receipt.getRefundedAmounts().get(entry.getKey());
+                    long amount = entry.getValue().longValue() - (refunded == null ? 0L : refunded.longValue());
+                    if (amount > 0L) {
+                        remaining.put(entry.getKey(), Long.valueOf(amount));
+                    }
+                }
+                if (!projection.getBuffer().refundConsumed(pending.receipt, remaining)
+                    && !pending.receipt.isSettled()) {
+                    throw new IllegalStateException("Unit charge refund was rejected");
+                }
+                appliedCells.remove(Long.valueOf(pending.unit.anchorIndex));
+                appliedCells.remove(Long.valueOf(pending.unit.partnerIndex));
+            }
+            pendingUnits.remove(Long.valueOf(anchorIndex));
         }
 
         // ── 安装单元描述 ───────────────────────────────────────────────────────────────
@@ -3284,10 +3402,12 @@ public final class ServerProjectionRegistry {
          *
          * <p>{@code charged} 是本 run 真实从容器扣掉的件数之和（写前消费 ⇒ 失败终态可以 &gt; 0）；
          * {@code placed} 是本 run 曾经即时确认安装成功的唯一格数（CHECK 事后漂移不从它扣回）；
-         * {@code lost} 只在确实已知时报数，信息不完整时报 {@link RunCounters#UNKNOWN}。</p>
+         * {@code refunded} 与 {@code netConsumed} 分列；已退款失败份额不再记为耗损。</p>
          */
         RunCounters counters() {
-            return new RunCounters(chargedMaterials, placedBlocks, lostKnown ? knownLost : RunCounters.UNKNOWN);
+            MaterialBuffer buffer = projection.getBuffer();
+            return new RunCounters(buffer.grossChargedTotal(), placedBlocks, 0L,
+                buffer.refundedTotal(), buffer.netConsumedTotal());
         }
 
         /**
@@ -3328,7 +3448,7 @@ public final class ServerProjectionRegistry {
             return new RunSnapshot(
                 runIdentity(),
                 runPhaseOf(lifecycle.stage()),
-                progressStageOf(stage),
+                progressStageOf(stage == Stage.SETTLING ? settlementSource : stage),
                 segmentOrdinal,
                 releasedSlots,
                 cursor.getVolume(),
@@ -3381,6 +3501,14 @@ public final class ServerProjectionRegistry {
             if (stage == Stage.DONE) {
                 return;
             }
+            if (stage == Stage.SETTLING) {
+                // 供给或读取异常不能把未决凭据遗留到终态之后；未知世界按失败收敛。
+                advanceSettlement(true);
+                return;
+            }
+            if (activeUnit != null) {
+                settleUnit(activeUnit.anchorIndex, false);
+            }
             boolean first = failureStage == null;
             if (first) {
                 // **先采现场、后置相位**：采集自己可能抛，反序会让真正的原始码被诊断故障顶掉
@@ -3395,13 +3523,61 @@ public final class ServerProjectionRegistry {
                 QzArchitect.LOG.warn("Blueprint build job " + projection.getId() + " failed at phase "
                     + stage + " (" + status + ")" + describeDetail(detail) + describeSummary(firstFailure));
             }
-            if (unitCharged > 0L && lostKnown) {
-                knownLost += unitCharged;
-                unitCharged = 0L;
-            }
             failureStatus = status;
-            releaseAllReservations();
-            complete(status, worldWriteEntered ? RunPhase.PARTIAL_ERROR : RunPhase.FAILED);
+            beginSettlement(status, worldWriteEntered ? RunPhase.PARTIAL_ERROR : RunPhase.FAILED);
+        }
+
+        private void beginSettlement(Status status, RunPhase phase) {
+            if (stage == Stage.DONE || stage == Stage.SETTLING) {
+                return;
+            }
+            settlementSource = stage;
+            settlementStatus = status;
+            settlementPhase = phase;
+            stage = Stage.SETTLING;
+            if (pendingUnits.isEmpty()) {
+                complete(status, phase);
+            }
+        }
+
+        /** 停机只检查已驻留列；通常收尾复用活动窗口，可跨 tick 等待，不同步强加载。 */
+        private void advanceSettlement(boolean stopping) {
+            stalled = false;
+            int processed = 0;
+            while (!pendingUnits.isEmpty()
+                && (stopping || (processed < APPLY_PER_TICK && workBudget.tryStartCell()))) {
+                PendingUnit pending = pendingUnits.values().iterator().next();
+                if (pending.result == UnitResult.PENDING) {
+                    boolean successful = false;
+                    try {
+                        Unit unit = pending.unit;
+                        int ax = worldX(unit.anchorIndex);
+                        int az = worldZ(unit.anchorIndex);
+                        int px = unit.partnerIndex < 0L ? ax : worldX(unit.partnerIndex);
+                        int pz = unit.partnerIndex < 0L ? az : worldZ(unit.partnerIndex);
+                        boolean ready = stopping ? chunks.loaded(ax, az) && chunks.loaded(px, pz)
+                            : chunkReady(ax, az) && chunkReady(px, pz);
+                        if (!ready && !stopping && chunks.failureStatus(false) == null) {
+                            stalled = true;
+                            return;
+                        }
+                        if (ready) {
+                            successful = matchesDesired(slot(unit.anchorIndex), ax, worldY(unit.anchorIndex), az, true)
+                                && (unit.partnerIndex < 0L || matchesDesired(slot(unit.partnerIndex),
+                                    px, worldY(unit.partnerIndex), pz, true));
+                        }
+                    } catch (RuntimeException | LinkageError | StackOverflowError failure) {
+                        // 读不出来不是“没有写过”的证明；只确定本凭据失败，保留已有变化证据与现场。
+                        successful = false;
+                    }
+                    pending.result = successful ? UnitResult.SUCCEEDED : UnitResult.FAILED;
+                }
+                settleUnit(pending.unit.anchorIndex, pending.result == UnitResult.SUCCEEDED);
+                processed++;
+            }
+            if (pendingUnits.isEmpty()) {
+                complete(settlementStatus, settlementPhase);
+            }
         }
 
         private void enterPhase(Stage next) {
@@ -3436,6 +3612,9 @@ public final class ServerProjectionRegistry {
         }
 
         private void complete(Status status, RunPhase phase) {
+            if (!pendingUnits.isEmpty()) {
+                throw new IllegalStateException("Cannot publish an unsettled build result");
+            }
             stage = Stage.DONE;
             releaseAllReservations();
             try {
@@ -3452,7 +3631,9 @@ public final class ServerProjectionRegistry {
                 QzArchitect.LOG.error("Blueprint placement job " + projection.getId()
                     + " could not project " + status + " onto the unified lifecycle", failure);
             }
-            reportQuietly(status, phase);
+            if (!aborted) {
+                reportQuietly(status, phase);
+            }
         }
 
         private void reportQuietly(Status status, RunPhase phase) {
@@ -3485,7 +3666,7 @@ public final class ServerProjectionRegistry {
         }
 
         private ExpectedActual describeFailureStates(ResultDetail detail) throws IOException {
-            if (!detail.isPositioned()) {
+            if (!detail.isPositioned() || !chunks.loaded(detail.getX(), detail.getZ())) {
                 return null;
             }
             long index = currentIndex;
@@ -3602,13 +3783,9 @@ public final class ServerProjectionRegistry {
          */
         public RollbackNotice rollbackImmediatelyForServerStop() {
             boolean entered = worldWriteEntered;
-            releaseAllReservations();
-            stage = Stage.DONE;
-            try {
-                settle(Settlement.ABANDONED);
-            } catch (RuntimeException | LinkageError failure) {
-                QzArchitect.LOG.error("Blueprint build job " + projection.getId()
-                    + " could not project its server-stop abort onto the unified lifecycle", failure);
+            abortWithoutRollback();
+            if (stage == Stage.SETTLING) {
+                advanceSettlement(true);
             }
             if (!entered) {
                 // 一格未写：对世界零处置，无需告知

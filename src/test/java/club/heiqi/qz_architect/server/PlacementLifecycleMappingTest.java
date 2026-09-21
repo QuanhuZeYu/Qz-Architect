@@ -27,22 +27,9 @@ import club.heiqi.qz_architect.server.ServerProjectionRegistry.Settlement;
  */
 public class PlacementLifecycleMappingTest {
 
-    /**
-     * 段级相位码表：只剩六相位 + 终态哨兵，旧 {@code SNAPSHOT} 与四个 {@code ROLLBACK_*} 无产生点、已删除。
-     *
-     * <p>这是"没有产生点的取值不保留"在 BUILD 相位表上的定点防线：把任何旧相位加回来，本用例立刻红。</p>
-     */
+    /** 受理后统一生命周期只向终态前进，不把段循环或未决结算映成生命周期回退。 */
     @Test
-    public void everyProgressPhaseProjectsOntoItsUnifiedStage() {
-        assertEquals(7, Stage.values().length);
-        assertEquals(Stage.PREFLIGHT, Stage.values()[0]);
-        assertEquals(Stage.APPLY, Stage.values()[1]);
-        assertEquals(Stage.FINALIZE, Stage.values()[2]);
-        assertEquals(Stage.VERIFY, Stage.values()[3]);
-        assertEquals(Stage.NOTIFY, Stage.values()[4]);
-        assertEquals(Stage.RELEASE, Stage.values()[5]);
-        assertEquals(Stage.DONE, Stage.values()[6]);
-
+    public void admissionKeepsTheUnifiedLifecycleForwardOnly() {
         // 整轮恒停在 ENCODING：段与段之间不得回退到 SCANNING（旧 unifiedProgress 的回边来源已删除）。
         JobLifecycle lifecycle = admission();
         assertEquals("受理后整轮停在写入阶段", BlueprintJobStage.ENCODING, lifecycle.stage());

@@ -37,12 +37,23 @@ import club.heiqi.qz_architect.blueprint.job.JobLifecycle;
 import club.heiqi.qz_architect.blueprint.placement.LayerOrder;
 import club.heiqi.qz_architect.blueprint.placement.PlacementBounds;
 import club.heiqi.qz_architect.blueprint.placement.PlacementMode;
+import club.heiqi.qz_architect.blueprint.placement.PlacementCursorSource;
+import club.heiqi.qz_architect.blueprint.placement.PlacementScope;
+import club.heiqi.qz_architect.blueprint.placement.PlacementSlot;
+import club.heiqi.qz_architect.blueprint.placement.ScopedPlacementCursor;
+import club.heiqi.qz_architect.blueprint.transform.TransformedDimensions;
 import club.heiqi.qz_architect.blueprint.projection.MaterialKey;
 import club.heiqi.qz_architect.blueprint.projection.Projection;
 import club.heiqi.qz_architect.blueprint.projection.ProjectionCodec;
 import club.heiqi.qz_architect.blueprint.projection.ProjectionState;
 import club.heiqi.qz_architect.blueprint.transform.OrthogonalTransform;
 import club.heiqi.qz_architect.integration.minecraft.BlockIdentityResolver;
+import club.heiqi.qz_architect.integration.minecraft.CostSeamTestBridge;
+import club.heiqi.qz_architect.integration.minecraft.LegacyBlockStateAdapter.ResolvedState;
+import club.heiqi.qz_architect.integration.minecraft.MinecraftTileEntityDataAdapter;
+import club.heiqi.qz_architect.integration.minecraft.PlacementModeAdapterFactory;
+import club.heiqi.qz_architect.server.ServerProjectionRegistry.BuildJob;
+import club.heiqi.qz_architect.server.ServerProjectionRegistry.BuildJob.Stage;
 import club.heiqi.qz_architect.integration.minecraft.MaterialIdentities;
 import club.heiqi.qz_architect.integration.minecraft.MaterialRequirements;
 import club.heiqi.qz_architect.integration.minecraft.RequiredItemStack;
@@ -99,7 +110,7 @@ import sun.misc.Unsafe;
  * <p><b>边界（如实声明）</b>：① 空壳世界一律空气、无 TE，因此不校验真实方块语义；② 纯 JVM 无方块注册表，
  * 生产状态解析器解不出目标状态 ⇒ 填充后的建造只会以失败收口并让投影退回"待填充"（成功路径由
  * {@code PlacementJobTest} 注入解析端口覆盖）；物品注册表虽只有一份空的 FML 注册表且不能就地撤销，
- * 但本类在 {@code @Before}/{@code @After} 里换入/还原一份自建空注册表，因此材料身份的编解码在本类里
+ * 但本类在 {@code @Before}/{@code @After} 里快照/清空/恢复注册表内容，因此材料身份的编解码在本类里
  * 走的是真实注册表路径，生产不为测试留旁路；③ <b>不覆盖</b>网络收发本身（通道在纯 JVM 里不存在，
  * 这里注入哑通道只为走通生产发送路径）；④ 空壳按本仓既有做法<b>每个接线用例自带一套</b>，
  * 不与作业级用例共享夹具。</p>
@@ -119,9 +130,10 @@ public class PlacementPlatformWiringTest {
     public void captureChannel() throws Exception {
         channelBefore = channelField().get(null);
         worldDirectoryBefore = registryWorldDirectory();
-        itemRegistryBefore = itemRegistryField().get(null);
-        installedRegistry = freshItemRegistry();
-        setStaticField(itemRegistryField(), installedRegistry);
+        installedRegistry = itemRegistryField().get(null);
+        itemRegistryBefore = freshItemRegistry();
+        copyItemRegistry(itemRegistryBefore, installedRegistry);
+        copyItemRegistry(installedRegistry, freshItemRegistry());
         // H6 的运行期集合与节拍计数器不跨用例：否则前一个用例的 dirty / 节拍偏移会污染下一个
         dirtyProjectionsOf(manager()).clear();
         storageFailuresOf(manager()).clear();
@@ -132,9 +144,12 @@ public class PlacementPlatformWiringTest {
     @After
     public void releaseActiveJob() throws Exception {
         channelField().set(null, channelBefore);
-        setStaticField(itemRegistryField(), itemRegistryBefore);
         resetTerminalReceipt();
-        manager().onServerStopping();
+        try {
+            manager().onServerStopping();
+        } finally {
+            copyItemRegistry(installedRegistry, itemRegistryBefore);
+        }
         projectionsOf(manager()).clear();
         jobsOf(manager()).clear();
         setField(manager(), ServerProjectionRegistry.class, "worldDirectory", worldDirectoryBefore);
@@ -319,6 +334,91 @@ public class PlacementPlatformWiringTest {
         assertTrue("取消后投影必须离开投影表", projectionsOf(manager()).isEmpty());
         assertEquals("取消后世界必须零改动", blocksBefore, world.blocks.size());
         assertTrue("取消后存档文件必须消失（否则重启会复活）", ProjectionStore.loadAll(dir).isEmpty());
+    }
+
+    /** 真实 CANCEL 等跨 tick 结算后才回执、删档、释放；P2 仍销毁最终余额，不发物。 */
+    @Test
+    public void cancelWaitsForPendingBuildSettlementBeforeDeletingOrReleasing() throws Exception {
+        File dir = temporaryDirectory();
+        ShellWorld world = world(0, dir);
+        ShellPlayer player = player(server("tester"), world, "tester", 0);
+        ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
+        useWorldDirectory(dir);
+        ReceiptRecorder created = new ReceiptRecorder();
+        manager().create(player, createRequest(0, true), created);
+        long id = created.receipt.getProjectionId();
+        Projection projection = projectionsOf(manager()).get(Long.valueOf(id));
+        Item item = registeredItem("test:cancel_pending");
+        MaterialKey key = MaterialIdentities.keyOf(RequiredItemStack.of(item, 0, null));
+        projection.getBuffer().deposit(key, 2L);
+        projection.setSuppliedTotals(Collections.singletonMap(key, Long.valueOf(7L)));
+        Block block = shell(ShellBlock.class);
+        PlacementCursorSource source = new PlacementCursorSource() {
+            public TransformedDimensions getDimensions() { return new TransformedDimensions(2, 1, 1); }
+            public long getVolume() { return 2L; }
+            public long localX(long index) { return index; }
+            public long localY(long index) { return 0L; }
+            public long localZ(long index) { return 0L; }
+            public PlacementSlot get(long index) { return PlacementSlot.supported(BlueprintState.empty(), null); }
+        };
+        BuildJob job = new BuildJob(player, projection, world,
+            new ScopedPlacementCursor(source, PlacementScope.full(2, 1, 1)),
+            PlacementBounds.at(0, 64, 0, 2, 1, 1),
+            new RunIdentity(1, id, Operation.FILL.getCode(), 1L),
+            new ServerProjectionRegistry.ObservationClock(), shellIdentity(block),
+            state -> new ResolvedState(block, 0), new MinecraftTileEntityDataAdapter(),
+            PlacementModeAdapterFactory.forPlayer(player), CostSeamTestBridge.resolverWithItem(item),
+            (target, required) -> null,
+            (status, phase, placed, detail) -> { throw new AssertionError("接管不能额外发送 BUILD 终态"); });
+        jobsOf(manager()).put(Long.valueOf(id), job);
+        projection.setState(ProjectionState.BUILDING);
+        assertTrue(ProjectionStore.save(dir, projection));
+        for (int tick = 0; tick < 64 && readField(job, "stage") != Stage.FINALIZE; tick++) {
+            job.step();
+        }
+        assertEquals(Stage.FINALIZE, readField(job, "stage"));
+        assertEquals(2L, job.counters().getCharged());
+        Path archive = ProjectionStore.directoryOf(dir).resolve(id + ".qzproj");
+        byte[] beforeCancel = Files.readAllBytes(archive);
+        ReceiptRecorder cancelled = new ReceiptRecorder();
+        manager().operate(player, OperationRequest.of(id, Operation.CANCEL), receipt -> {
+            assertEquals("必须先退失败单元再给取消结果", 1L, job.counters().getRefunded());
+            assertEquals("完整单元仍保留净消费", 1L, job.counters().getNetConsumed());
+            cancelled.receipt(receipt);
+        });
+        assertEquals("未决时不能假报取消完成", 0, cancelled.calls);
+        assertEquals(Stage.SETTLING, readField(job, "stage"));
+        assertTrue(jobsOf(manager()).containsKey(Long.valueOf(id)));
+        assertTrue(projectionsOf(manager()).containsKey(Long.valueOf(id)));
+        PlacementChunkGate gate = (PlacementChunkGate) readField(job, "chunks");
+        ChunkSupply supply = (ChunkSupply) readField(readField(gate, "forward"), "supply");
+        assertTrue("结算未完必须持有窗口需求", supply.outstandingDemands() > 0);
+        manager().markDirty(id);
+        Method flush = ServerProjectionRegistry.class.getDeclaredMethod("flushDirty");
+        flush.setAccessible(true);
+        flush.invoke(manager());
+        assertArrayEquals("退款尚未收敛不得保存收尾中间态", beforeCancel, Files.readAllBytes(archive));
+        ReceiptRecorder competing = new ReceiptRecorder();
+        manager().operate(player, OperationRequest.fill(id, 99L), competing);
+        assertEquals("结算期拒绝新的材料/安装操作", Status.STATE_NOT_ALLOWED, competing.status());
+        // 请求取消后、判定前外界拆掉第二格：应按这一次读数退第二格，第一格不退。
+        world.blocks.remove("1,64,0");
+        for (int tick = 0; tick < 64 && cancelled.calls == 0; tick++) {
+            manager().onServerTick(tick());
+        }
+        assertEquals(Status.SUCCESS, cancelled.status());
+        assertEquals(1, cancelled.calls);
+        assertFalse(jobsOf(manager()).containsKey(Long.valueOf(id)));
+        assertFalse(projectionsOf(manager()).containsKey(Long.valueOf(id)));
+        assertFalse(Files.exists(archive));
+        assertEquals("结算完成后才释放窗口", 0, supply.outstandingDemands());
+        assertEquals("退款不改 S", Long.valueOf(7L), projection.getSuppliedTotals().get(key));
+        assertEquals("旧 CANCEL 销毁最终 B，不向玩家发物", 0, world.spawnedEntities.size());
+        assertEquals("保留完整单元现场", 1, world.blocks.size());
+        for (int tick = 0; tick < 24; tick++) {
+            manager().onServerTick(tick());
+        }
+        assertFalse("dirty 或迟到回调不得复活删档", Files.exists(archive));
     }
 
     /** 非归属者不能取消别人的投影：默认开放的权限也不包括"终结别人的投影"。 */
@@ -2786,15 +2886,11 @@ public class PlacementPlatformWiringTest {
     private Object channelBefore;
 
     /**
-     * 用例期间换入的物品注册表与换出前的原引用。
+     * 原生注册表与用例前的内容快照。
      *
-     * <p><b>为什么要换而不是就地注册</b>：纯 JVM 里的 {@code Item.itemRegistry} 是 FML 的空注册表，
-     * 就地注册会污染同一 JVM 里随后的用例且没有撤销入口；而材料身份的还原必须过注册表，生产代码不该
-     * 为测试留"直通构造"的旁路。因此每个用例换入一份自建空注册表，用例结束原样换回。</p>
-     *
-     * <p>类型必须是 {@link FMLControlledNamespacedRegistry} 而不是普通的 {@code RegistryNamespaced}：
-     * {@code Item} 的构造器把 {@code itemRegistry} 强转成前者（Item.java:85-86），换错类型连
-     * {@code new Item()} 都会 ClassCastException。</p>
+     * <p>不能用 Unsafe 替换 {@code static final Item.itemRegistry}：JIT 暖机后可能继续读取旧引用，
+     * 注册写进新表、身份解析却读旧表，真实 REMOVE 用例便会误报物品无法还原。
+     * 复用 FML 自己的 {@code set} 复制/清空/恢复内容，始终保留原表对象，既隔离用例也不改生产路径。</p>
      */
     private Object installedRegistry;
     private Object itemRegistryBefore;
@@ -3220,9 +3316,12 @@ public class PlacementPlatformWiringTest {
         return field;
     }
 
-    /** 写静态字段：{@code Item.itemRegistry} 是 final，用 Unsafe 的静态字段偏移绕开 final 约束。 */
-    private static void setStaticField(Field field, Object value) {
-        U.putObject(U.staticFieldBase(field), U.staticFieldOffset(field), value);
+    /** 测试反射调用 FML 自身的内容复制入口，不更换任何静态 final 引用。 */
+    private static void copyItemRegistry(Object target, Object source) throws Exception {
+        Method set = FMLControlledNamespacedRegistry.class.getDeclaredMethod(
+            "set", FMLControlledNamespacedRegistry.class);
+        set.setAccessible(true);
+        set.invoke(target, source);
     }
 
     /**

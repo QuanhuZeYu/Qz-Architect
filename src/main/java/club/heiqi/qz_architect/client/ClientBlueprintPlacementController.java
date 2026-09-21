@@ -1306,9 +1306,16 @@ public final class ClientBlueprintPlacementController {
                 : "qz_architect.placement.progress.latest");
             // 计数**未知与 0 必须分开显示**：现执行器给不出真实成品数，显示成 0 会让玩家以为
             // "一个都没建成"；那是比不显示更糟的谎
-            String counted = ClientFeedback.describe("qz_architect.placement.run.counters",
-                countText(reading.getCounters().getPlaced()),
-                countText(reading.getCounters().getCharged()));
+            // BUILD 的退款只冲正容器账，不表示世界回滚或向玩家发物；旧搬运/清扫保持原观测口径。
+            String counted = reading.getIdentity().getOperation() == Operation.FILL.getCode()
+                ? ClientFeedback.describe("qz_architect.placement.run.build_counters",
+                    countText(reading.getCounters().getPlaced()),
+                    countText(reading.getCounters().getCharged()),
+                    countText(reading.getCounters().getRefunded()),
+                    countText(reading.getCounters().getNetConsumed()))
+                : ClientFeedback.describe("qz_architect.placement.run.counters",
+                    countText(reading.getCounters().getPlaced()),
+                    countText(reading.getCounters().getCharged()));
             String wait = reading.getWait() == RunWait.NONE
                 ? ""
                 : ClientFeedback.describe("qz_architect.placement.run.waiting",
