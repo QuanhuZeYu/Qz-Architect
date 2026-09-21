@@ -154,6 +154,8 @@ final class MovingJob implements ProjectionJob {
     private boolean stalled;
     /** 这次运行的身份：受理时冻结，实时读数与终态回执都靠它归属（见 {@link RunIdentity}）。 */
     private final RunIdentity identity;
+    /** 观测序号来源：可靠视图与 realtime 共用同一水位（见 ObservationClock）。 */
+    private final ServerProjectionRegistry.ObservationClock observations;
 
     MovingJob(
         EntityPlayerMP player,
@@ -164,6 +166,7 @@ final class MovingJob implements ProjectionJob {
         PlacementBounds targetBounds,
         ScopedPlacementCursor targetCursor,
         RunIdentity identity,
+        ServerProjectionRegistry.ObservationClock observations,
         BlockIdentityResolver blockIdentity,
         PlacementStateResolver stateAdapter,
         MinecraftTileEntityDataAdapter tileEntityAdapter,
@@ -175,6 +178,7 @@ final class MovingJob implements ProjectionJob {
         this.sourceCursor = sourceCursor;
         this.targetBounds = targetBounds;
         this.identity = identity;
+        this.observations = observations;
         this.chunks = PlacementChunkGate.open(world, sourceBounds, targetBounds);
         this.targetCursor = targetCursor;
         this.stateAdapter = stateAdapter;
@@ -553,7 +557,7 @@ final class MovingJob implements ProjectionJob {
         lastProgressStage = phase;
         lastProgressWaiting = stalled;
         try {
-            BlueprintPlacementNetwork.broadcastProgress(snapshot());
+            BlueprintPlacementNetwork.broadcastProgress(snapshot(observations.tick()));
         } catch (RuntimeException | LinkageError | StackOverflowError observationFailure) {
             // **观测失败只降级读数，绝不改变业务结论**：本方法在 step 的业务 try 之内，抛出去会被
             // 那里的 catch 当成作业失败（甚至触发恢复）。读数发不出去只是"这一次没看到进度"。
@@ -563,7 +567,7 @@ final class MovingJob implements ProjectionJob {
     }
 
     @Override
-    public RunSnapshot snapshot() {
+    public RunSnapshot snapshot(long revision) {
         boolean restoring = stage == Stage.ROLLBACK;
         ProgressStage phase = restoring
             ? (rollbackDataPass ? ProgressStage.ROLLBACK_FINALIZE : ProgressStage.ROLLBACK)
@@ -581,11 +585,20 @@ final class MovingJob implements ProjectionJob {
             waitedMillis(),
             // 搬运没有材料件数账：报未知而不是编一个 0
             RunCounters.unknown(),
-            ResultDetail.none());
+            ResultDetail.none(),
+            revision);
     }
 
-    /** 当前连续等待的起点纳秒；{@code -1} ＝ 没在等（哨兵不能取 0，nanoTime 的值域里没有"永不出现"的普通值）。 */
-    private long stalledSinceNanos = -1L;
+    /**
+     * 是否正处于连续等待中。
+     *
+     * <p><b>为什么不用"起点为负"表达"尚未开始等待"</b>：System.nanoTime() 的合法返回值本身可正可负
+     * （JVM 不规定基准点），拿它的符号当哨兵会让起点被反复重置、等待时长永远显示 0。
+     * 表达状态就用状态本身。</p>
+     */
+    private boolean waiting;
+    /** 当前连续等待的起点纳秒；只在等待标记为真时有效。 */
+    private long waitingSinceNanos;
 
     /**
      * 用单调时钟量等待时长。
@@ -595,14 +608,15 @@ final class MovingJob implements ProjectionJob {
      */
     private long waitedMillis() {
         if (!stalled) {
-            stalledSinceNanos = -1L;
+            waiting = false;
             return 0L;
         }
         long now = System.nanoTime();
-        if (stalledSinceNanos < 0L) {
-            stalledSinceNanos = now;
+        if (!waiting) {
+            waiting = true;
+            waitingSinceNanos = now;
         }
-        long elapsed = now - stalledSinceNanos;
+        long elapsed = now - waitingSinceNanos;
         return elapsed <= 0L ? 0L : elapsed / 1_000_000L;
     }
 

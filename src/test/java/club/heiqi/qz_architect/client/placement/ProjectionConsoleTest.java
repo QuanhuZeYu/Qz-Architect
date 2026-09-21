@@ -28,7 +28,7 @@ public class ProjectionConsoleTest {
         View view = new View(Arrays.asList(
             readout(7L, "Alice", ProjectionState.MARKED, 0L, 0L, none()),
             readout(9L, "Bob", ProjectionState.BUILDING, 128L, 4096L, none()),
-            readout(11L, "Alice", ProjectionState.COMPLETE, 4096L, 4096L, none())));
+            readout(11L, "Alice", ProjectionState.COMPLETE, 4096L, 4096L, none())), 1L);
 
         assertEquals(0, ProjectionConsole.selectedIndex(view, 7L));
         assertEquals(1, ProjectionConsole.selectedIndex(view, 9L));
@@ -39,7 +39,7 @@ public class ProjectionConsoleTest {
     @Test
     public void selectedIndexIsMinusOneWhenTheTargetIsAbsent() {
         View view = new View(Collections.singletonList(
-            readout(7L, "Alice", ProjectionState.MARKED, 0L, 0L, none())));
+            readout(7L, "Alice", ProjectionState.MARKED, 0L, 0L, none())), 1L);
 
         assertEquals(-1, ProjectionConsole.selectedIndex(view, 8L));
         assertEquals(-1, ProjectionConsole.selectedIndex(view, 0L));

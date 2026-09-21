@@ -1,5 +1,6 @@
 package club.heiqi.qz_architect.client;
 
+import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNotSame;
@@ -48,6 +49,18 @@ public class ProjectionProgressStateTest {
     private static final long MOVE_RUN_2 = 22L;
     private static final long REMOVE_RUN = 31L;
 
+    /**
+     * 观测修订号计数器。
+     *
+     * <p>服务端每产生一次可观测读数就发一个新序号，可靠视图与 realtime 共用它。测试里每次构造读数都取
+     * 下一个号，模拟"这一次观测比上一次新"；需要构造<b>迟到的旧清单</b>时用 {@link #viewAt} 固定一个小号。</p>
+     */
+    private static long observationRevision;
+
+    private static long nextRevision() {
+        return ++observationRevision;
+    }
+
     private static final int FILL = Operation.FILL.getCode();
     private static final int MOVE = Operation.MOVE.getCode();
     private static final int REMOVE = Operation.REMOVE.getCode();
@@ -57,7 +70,7 @@ public class ProjectionProgressStateTest {
         ProjectionProgressState state = new ProjectionProgressState();
         state.updateView(new View(Arrays.asList(
             row(1L, ProjectionState.BUILDING, FILL_RUN),
-            row(2L, ProjectionState.BUILDING, FILL_RUN))));
+            row(2L, ProjectionState.BUILDING, FILL_RUN)), nextRevision()));
         state.select(1L);
         RunSnapshot first = fillFrame(1L, FILL_RUN, ProgressStage.SNAPSHOT, 2);
         assertTrue(state.receive(first, 10, 100));
@@ -65,20 +78,21 @@ public class ProjectionProgressStateTest {
         // 拒绝回执没有运行身份：它回答"你这次请求没被接下"，不是"当前运行结束了"
         assertFalse(state.receipt(Receipt.operated(Operation.FILL, Status.STATE_NOT_ALLOWED, 1L)));
         assertSame(first, state.reading());
-        assertTrue(state.receive(first, 11, 200));
+        // 服务端又发布了一份读数：新的观测修订号 + 新的信封序号。重复投递同一份读数不再算新事实
+        assertTrue(state.receive(fillFrame(1L, FILL_RUN, ProgressStage.SNAPSHOT, 3), 11, 200));
         // 切到另一个投影：状态归投影，切走不会抹掉投影 1 的事实
         state.select(2L);
         assertNotSame(first, state.reading());
-        assertTrue(state.receive(first, 12, 300));
+        assertTrue(state.receive(fillFrame(1L, FILL_RUN, ProgressStage.SNAPSHOT, 4), 12, 300));
         state.select(1L);
-        assertTrue(state.receive(first, 13, 500));
+        assertTrue(state.receive(fillFrame(1L, FILL_RUN, ProgressStage.SNAPSHOT, 5), 13, 500));
         // 档位离开在途：读数作废，且该运行的帧不再被接受
         state.updateView(view(ProjectionState.COMPLETE, FILL_RUN));
         assertNull(state.reading());
-        assertFalse(state.receive(first, 14, 600));
+        assertFalse(state.receive(fillFrame(1L, FILL_RUN, ProgressStage.SNAPSHOT, 6), 14, 600));
         state.clear();
         assertNull(state.reading());
-        assertFalse(state.receive(first, 16, 900));
+        assertFalse(state.receive(fillFrame(1L, FILL_RUN, ProgressStage.SNAPSHOT, 7), 16, 900));
     }
 
     @Test
@@ -98,8 +112,14 @@ public class ProjectionProgressStateTest {
         assertTrue(state.isStale(expired));
         assertSame(reading, state.reading());
         assertFalse(state.receive(fillFrame(1L, FILL_RUN, ProgressStage.SNAPSHOT, 9), 99, expired));
-        assertTrue(state.receive(reading, 101, expired));
+        // 同一份读数（同一观测修订号）重投**不刷新时效**：它没有带来任何新信息。
+        // 真正的心跳是服务端又发布了一份新读数
+        assertFalse(state.receive(reading, 101, expired));
+        assertTrue(state.isStale(expired));
+        RunSnapshot heartbeat = fillFrame(1L, FILL_RUN, ProgressStage.APPLY, 2);
+        assertTrue(state.receive(heartbeat, 101, expired));
         assertFalse(state.isStale(expired));
+        assertSame(heartbeat, state.reading());
         // 新序号才是真正的新事实；上一轮的高阶段不能永久阻塞重新开始的低阶段
         assertTrue(state.receive(fillFrame(1L, FILL_RUN, ProgressStage.PREFLIGHT, 0), 102, expired + 1));
     }
@@ -108,7 +128,7 @@ public class ProjectionProgressStateTest {
     public void requestAndTakeoverKeepDistinctLifecycles() {
         ProjectionProgressState state = new ProjectionProgressState();
         state.select(1L);
-        state.updateView(new View(Collections.singletonList(row(1L, ProjectionState.MARKED, 0L))));
+        state.updateView(view(ProjectionState.MARKED, 0L));
         state.requested(1L);
         assertTrue(state.isRequestPending());
         assertFalse(state.isAwaiting());
@@ -119,15 +139,15 @@ public class ProjectionProgressStateTest {
         // 接管请求回执同样没有运行身份，不能封住新作业
         assertFalse(state.receipt(Receipt.operated(Operation.FILL, Status.STATE_NOT_ALLOWED, 1L)));
         // 搬运是另一次运行：受理序号前进，旧身份立刻失效
-        state.updateView(new View(Collections.singletonList(row(1L, ProjectionState.MOVING, MOVE_RUN))));
+        state.updateView(view(ProjectionState.MOVING, MOVE_RUN));
         assertFalse(state.receive(fillFrame(1L, FILL_RUN, ProgressStage.APPLY, 3), 2, 1));
         assertTrue(state.receive(moveFrame(1L, MOVE_RUN, ProgressStage.MOVE, 2), 3, 2));
         assertTrue(state.receive(moveFrame(1L, MOVE_RUN, ProgressStage.ROLLBACK, 1), 4, 3));
         // 移除又是另一次运行
-        state.updateView(new View(Collections.singletonList(row(1L, ProjectionState.REMOVING, REMOVE_RUN))));
+        state.updateView(view(ProjectionState.REMOVING, REMOVE_RUN));
         assertTrue(state.receive(removeFrame(1L, REMOVE_RUN, ProgressStage.REMOVE, 2), 5, 4));
         // 视图里再没有这份投影：它的状态一并丢弃
-        state.updateView(new View(Collections.<ProjectionReadout>emptyList()));
+        state.updateView(new View(Collections.<ProjectionReadout>emptyList(), nextRevision()));
         assertNull(state.reading());
     }
 
@@ -138,12 +158,13 @@ public class ProjectionProgressStateTest {
         state.updateView(view(ProjectionState.BUILDING, FILL_RUN));
         RunSnapshot reading = fillFrame(1L, FILL_RUN, ProgressStage.SNAPSHOT, 0);
         assertTrue(state.receive(reading, Integer.MAX_VALUE, 0));
-        assertTrue(state.receive(reading, 0, 1));
+        assertTrue(state.receive(fillFrame(1L, FILL_RUN, ProgressStage.SNAPSHOT, 1), 0, 1));
         assertFalse(state.receive(reading, Integer.MAX_VALUE, 2));
         state.clear();
         state.select(1L);
+        // 重连之后可靠视图重建这次运行：新世代的序号水位从 0 重新开始
         state.updateView(view(ProjectionState.BUILDING, FILL_RUN));
-        assertTrue(state.receive(reading, 0, 3));
+        assertTrue(state.receive(fillFrame(1L, FILL_RUN, ProgressStage.SNAPSHOT, 2), 0, 3));
     }
 
     /** astra 探针：旧终态帧迟到，把新运行的读数清掉（修复前 {@code old_terminal_clears_new_run}）。 */
@@ -177,7 +198,7 @@ public class ProjectionProgressStateTest {
         // 低 attempt 不得覆盖高 attempt
         state.updateView(view(ProjectionState.BUILDING, FILL_RUN));
         assertSame(nextRun, state.reading());
-        assertTrue(state.receive(nextRun, 201, 1));
+        assertTrue(state.receive(fillFrame(1L, FILL_RUN_2, ProgressStage.APPLY, 2), 201, 1));
         assertFalse("旧运行的帧仍然被拒",
             state.receive(fillFrame(1L, FILL_RUN, ProgressStage.APPLY, 9), 202, 2));
     }
@@ -188,7 +209,7 @@ public class ProjectionProgressStateTest {
         ProjectionProgressState state = new ProjectionProgressState();
         state.updateView(new View(Arrays.asList(
             row(1L, ProjectionState.BUILDING, FILL_RUN),
-            row(2L, ProjectionState.BUILDING, FILL_RUN))));
+            row(2L, ProjectionState.BUILDING, FILL_RUN)), nextRevision()));
         state.select(1L);
         RunSnapshot reading = fillFrame(1L, FILL_RUN, ProgressStage.NOTIFY, 9);
         assertTrue(state.receive(reading, 300, 0));
@@ -251,7 +272,8 @@ public class ProjectionProgressStateTest {
         state.updateView(view(ProjectionState.BUILDING, FILL_RUN));
         RunSnapshot reading = fillFrame(1L, FILL_RUN, ProgressStage.APPLY, 3);
         assertTrue(state.receive(reading, 500, 0));
-        state.updateView(new View(Collections.singletonList(rowWithoutRun(1L, ProjectionState.BUILDING))));
+        state.updateView(new View(
+            Collections.singletonList(rowWithoutRun(1L, ProjectionState.BUILDING)), nextRevision()));
         assertSame("视图缺运行信息不得清掉当前读数", reading, state.reading());
         assertTrue("视图缺运行信息不得拒收该次运行的后续帧",
             state.receive(fillFrame(1L, FILL_RUN, ProgressStage.APPLY, 4), 501, 1));
@@ -276,10 +298,10 @@ public class ProjectionProgressStateTest {
     public void consecutiveRunsOfTheSameChangeGetDistinctIdentities() {
         ProjectionProgressState state = new ProjectionProgressState();
         state.select(1L);
-        state.updateView(new View(Collections.singletonList(row(1L, ProjectionState.MOVING, MOVE_RUN))));
+        state.updateView(view(ProjectionState.MOVING, MOVE_RUN));
         RunSnapshot first = moveFrame(1L, MOVE_RUN, ProgressStage.MOVE, 4);
         assertTrue(state.receive(first, 600, 0));
-        state.updateView(new View(Collections.singletonList(row(1L, ProjectionState.MOVING, MOVE_RUN_2))));
+        state.updateView(view(ProjectionState.MOVING, MOVE_RUN_2));
         assertNotSame(first, state.reading());
         assertFalse("上一次移动的帧即使序号更新也必须被拒", state.receive(first, 601, 1));
         assertTrue(state.receive(moveFrame(1L, MOVE_RUN_2, ProgressStage.MOVE, 5), 602, 2));
@@ -318,12 +340,124 @@ public class ProjectionProgressStateTest {
         assertFalse("终态之后的新序号不得让它复活", state.receive(reading, 801, 1));
     }
 
+    /**
+     * astra 探针：迟到的 realtime 帧把可靠查询给出的相位退回
+     * （修复前 {@code late_realtime_regresses_reliable_view}）。
+     */
+    @Test
+    public void lateRealtimeRegressesReliableView() {
+        ProjectionProgressState state = new ProjectionProgressState();
+        state.select(1L);
+        // 先由可靠视图建立这次运行（真实路径上 realtime 帧总是晚于受理/视图）
+        state.updateView(view(ProjectionState.BUILDING, FILL_RUN));
+        RunSnapshot early = fillFrame(1L, FILL_RUN, ProgressStage.APPLY, 3);
+        RunSnapshot late = fillFrame(1L, FILL_RUN, ProgressStage.APPLY, 5);
+        assertTrue(state.receive(early, 100, 0));
+        assertTrue(state.receive(late, 101, 1));
+        // 可靠查询先给出更新的读数（VERIFY）
+        RunSnapshot reliable = fillFrame(1L, FILL_RUN, ProgressStage.VERIFY, 8);
+        state.updateView(new View(Collections.singletonList(
+            row(1L, ProjectionState.BUILDING, FILL_RUN, EPOCH, reliable, null)), nextRevision()));
+        assertSame(reliable, state.reading());
+        // 迟到的 realtime 帧：信封序号确实更新，但观测修订号更旧 —— 不得把相位退回安装
+        assertFalse("迟到的 realtime 帧不得退回可靠读数", state.receive(late, 102, 2));
+        assertSame(reliable, state.reading());
+    }
+
+    /**
+     * astra 探针：一份迟到的同 run 查询把 realtime 给出的新读数退回
+     * （修复前 {@code old_same_run_query_regresses_realtime}）。
+     */
+    @Test
+    public void oldSameRunQueryRegressesRealtime() {
+        ProjectionProgressState state = new ProjectionProgressState();
+        state.select(1L);
+        long base = nextRevision();
+        RunSnapshot atBase = fillFrame(1L, FILL_RUN, ProgressStage.APPLY, 3);
+        state.updateView(new View(Collections.singletonList(
+            row(1L, ProjectionState.BUILDING, FILL_RUN, EPOCH, atBase, null)), base));
+        RunSnapshot fresh = fillFrame(1L, FILL_RUN, ProgressStage.VERIFY, 8);
+        assertTrue(state.receive(fresh, 200, 1));
+        assertSame(fresh, state.reading());
+        // 同一份旧清单再次到达：修订号不比已采纳的更新 ⇒ 整份丢弃，读数不被退回
+        state.updateView(new View(Collections.singletonList(
+            row(1L, ProjectionState.BUILDING, FILL_RUN, EPOCH, atBase, null)), base));
+        assertSame("旧清单不得把读数退回", fresh, state.reading());
+    }
+
+    /** astra 探针：过时的"已离开在途"清单清掉当前运行的水位（修复前 {@code old_idle_view_erases_new_run}）。 */
+    @Test
+    public void staleIdleViewCannotEraseTheAcceptedRun() {
+        ProjectionProgressState state = new ProjectionProgressState();
+        state.select(1L);
+        long fresh = nextRevision();
+        state.updateView(new View(Collections.singletonList(
+            row(1L, ProjectionState.BUILDING, FILL_RUN)), fresh));
+        RunSnapshot reading = fillFrame(1L, FILL_RUN, ProgressStage.APPLY, 3);
+        assertTrue(state.receive(reading, 300, 0));
+        // 一份更旧的清单说这份投影已经回到待填充：它旧，不得清掉当前运行
+        state.updateView(viewAt(fresh - 1, ProjectionState.MARKED, 0L));
+        assertSame("旧清单不得清掉当前运行", reading, state.reading());
+        assertTrue("旧清单之后当前运行的帧仍然可用",
+            state.receive(fillFrame(1L, FILL_RUN, ProgressStage.APPLY, 4), 301, 1));
+    }
+
+    /** astra 探针：过时的空清单删掉在途 track（修复前 {@code absence_cleanup_allows_old_run_rebind}）。 */
+    @Test
+    public void staleAbsentViewCannotDropTheAcceptedRun() {
+        ProjectionProgressState state = new ProjectionProgressState();
+        state.select(1L);
+        long fresh = nextRevision();
+        state.updateView(new View(Collections.singletonList(
+            row(1L, ProjectionState.BUILDING, FILL_RUN)), fresh));
+        RunSnapshot reading = fillFrame(1L, FILL_RUN, ProgressStage.APPLY, 3);
+        assertTrue(state.receive(reading, 302, 0));
+        // 更旧的空清单："看不见"只说明它旧，不等于这份投影已经不在了
+        state.updateView(new View(Collections.<ProjectionReadout>emptyList(), fresh - 1));
+        assertSame("旧空清单不得删掉在途运行", reading, state.reading());
+        assertTrue(state.receive(fillFrame(1L, FILL_RUN, ProgressStage.APPLY, 4), 303, 1));
+    }
+
+    /** astra 探针：epoch 0 是合法取值，不得被"未初始化"哨兵吞掉（修复前 {@code legal_epoch_zero_blocks_realtime}）。 */
+    @Test
+    public void legalEpochZeroAcceptsRealtime() {
+        ProjectionProgressState state = new ProjectionProgressState();
+        state.select(1L);
+        state.updateView(new View(Collections.singletonList(
+            row(1L, ProjectionState.BUILDING, FILL_RUN, 0)), nextRevision()));
+        assertTrue("epoch 0 的会话必须能收到 realtime 帧",
+            state.receive(snapshot(0, 1L, FILL, FILL_RUN, ProgressStage.APPLY, 1), 0, 0));
+    }
+
+    /** astra 探针：对不存在的投影狂发 realtime 帧不得让运行状态表无界增长。 */
+    @Test
+    public void unknownProjectionsDoNotCreateTracks() throws Exception {
+        ProjectionProgressState state = new ProjectionProgressState();
+        state.select(1L);
+        state.updateView(view(ProjectionState.BUILDING, FILL_RUN));
+        assertFalse(state.receive(fillFrame(999L, FILL_RUN, ProgressStage.APPLY, 1), 1, 0));
+        for (long id = 1000L; id < 1100L; id++) {
+            assertFalse(state.receive(snapshot(EPOCH, id, FILL, FILL_RUN, ProgressStage.APPLY, 1),
+                (int) (id - 900L), 0));
+        }
+        assertFalse("拒绝回执同样不得为未知投影建档",
+            state.receipt(Receipt.operated(Operation.FILL, Status.PROJECTION_NOT_FOUND, 2000L)));
+        assertEquals("只有视图里那一条", 1, trackCount(state));
+    }
+
+    /** 反射读运行状态表的大小：有界性只能由"表没长大"来证明，行为断言看不出来。 */
+    private static int trackCount(ProjectionProgressState state) throws Exception {
+        java.lang.reflect.Field field = ProjectionProgressState.class.getDeclaredField("tracks");
+        field.setAccessible(true);
+        return ((java.util.Map<?, ?>) field.get(state)).size();
+    }
+
     private static RunSnapshot snapshot(int epoch, long projection, int operation, long attempt,
         ProgressStage phase, long done) {
         return new RunSnapshot(
             new RunIdentity(epoch, projection, operation, attempt),
             RunPhase.INSTALLING, phase, -1, done, 10L, RunWait.NONE, 0L,
-            RunCounters.unknown(), ResultDetail.none());
+            RunCounters.unknown(), ResultDetail.none(), nextRevision());
     }
 
     private static RunSnapshot fillFrame(long projection, long attempt, ProgressStage phase, long done) {
@@ -343,7 +477,12 @@ public class ProjectionProgressStateTest {
     }
 
     private static View view(ProjectionState state, long attempt, int epoch) {
-        return new View(Collections.singletonList(row(1L, state, attempt, epoch)));
+        return new View(Collections.singletonList(row(1L, state, attempt, epoch)), nextRevision());
+    }
+
+    /** 一份观测修订号**固定**的视图：用来构造"迟到的旧清单"（序号不比已采纳的更新）。 */
+    private static View viewAt(long revision, ProjectionState state, long attempt) {
+        return new View(Collections.singletonList(row(1L, state, attempt, EPOCH)), revision);
     }
 
     private static ProjectionReadout row(long id, ProjectionState state, long attempt) {
@@ -368,7 +507,7 @@ public class ProjectionProgressStateTest {
             Collections.<ProjectionReadout.MaterialLine>emptyList(), run, outcome, identity);
     }
 
-    /** 视图里的运行快照：身份与投影档位决定的操作类型一致。 */
+    /** 视图里的运行快照：身份与投影档位决定的操作类型一致（修订号与视图自身无关，各自递增）。 */
     private static RunSnapshot runOf(long id, ProjectionState state, long attempt, int epoch) {
         if (state == ProjectionState.BUILDING) {
             return snapshot(epoch, id, FILL, attempt, ProgressStage.PREFLIGHT, 0);

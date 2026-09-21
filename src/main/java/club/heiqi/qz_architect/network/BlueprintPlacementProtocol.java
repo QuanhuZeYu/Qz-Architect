@@ -1554,16 +1554,28 @@ public final class BlueprintPlacementProtocol {
     public static final class View {
 
         private final List<ProjectionReadout> projections;
+        private final long revision;
 
         /**
+         * <p><b>视图也带观测修订号</b>：完整清单的"新旧"必须可判定。清单里没有某份投影，只有在
+         * <b>这份清单本身比客户端已知的事实更新</b>时才能当成"它已经不在了"；否则一份迟到的旧清单
+         * 会把正在运行的投影当成已删除——那正是"看不见"被误当成"从未见过"。</p>
+         *
          * @param projections 投影读数（调用方保证条数不超过 {@link #VIEW_MAX_PROJECTIONS}）
+         * @param revision    服务端产生这份清单时的观测序号（与 {@link RunSnapshot#getRevision()} 同一水位）
          */
-        public View(List<ProjectionReadout> projections) {
+        public View(List<ProjectionReadout> projections, long revision) {
             this.projections = Collections.unmodifiableList(new ArrayList<ProjectionReadout>(projections));
+            this.revision = revision;
         }
 
         public List<ProjectionReadout> getProjections() {
             return projections;
+        }
+
+        /** @return 这份清单的观测修订号；与快照的修订号同源，客户端据此拒绝迟到的旧清单。 */
+        public long getRevision() {
+            return revision;
         }
     }
 
@@ -1878,11 +1890,18 @@ public final class BlueprintPlacementProtocol {
         private final long waitedMillis;
         private final RunCounters counters;
         private final ResultDetail firstFailure;
+        private final long revision;
 
         /**
+         * <p><b>为什么快照要带修订号</b>：同一次运行的读数会从两条通道到达——可靠视图（查询）与
+         * 可丢的 realtime 帧。没有共同水位时，两者只能互相覆盖，一条迟到的 realtime 帧会把可靠查询
+         * 给出的处相退回；而相位枚举本身不构成全序（回滚相位与不同阶段的计数不能简单比较）。
+         * 修订号由服务端在一次观测产生时给出，两条通道共用同一水位，客户端只接受更大的那个。</p>
+         *
          * @param stage          子相位；该相位没有子相位时为 null
          * @param segmentIndex   当前段序号；{@code -1} 表示尚无当前段（本批恒为 -1）
          * @param firstFailure   首失败载荷；无失败时用 {@link ResultDetail#none()}
+         * @param revision       服务端产生这份读数的观测序号
          */
         public RunSnapshot(
             RunIdentity identity,
@@ -1894,7 +1913,8 @@ public final class BlueprintPlacementProtocol {
             RunWait wait,
             long waitedMillis,
             RunCounters counters,
-            ResultDetail firstFailure) {
+            ResultDetail firstFailure,
+            long revision) {
             if (segmentIndex < -1) {
                 throw new IllegalArgumentException("Segment index below the absent marker: " + segmentIndex);
             }
@@ -1914,6 +1934,7 @@ public final class BlueprintPlacementProtocol {
             this.waitedMillis = waitedMillis;
             this.counters = Objects.requireNonNull(counters, "counters");
             this.firstFailure = firstFailure == null ? ResultDetail.none() : firstFailure;
+            this.revision = revision;
         }
 
         public RunIdentity getIdentity() {
@@ -1958,6 +1979,11 @@ public final class BlueprintPlacementProtocol {
         /** @return 首失败载荷；无失败时为 {@link ResultDetail#none()} */
         public ResultDetail getFirstFailure() {
             return firstFailure;
+        }
+
+        /** @return 服务端产生这份读数时的观测序号；两条通道共用同一水位，越大越新。 */
+        public long getRevision() {
+            return revision;
         }
     }
 
@@ -2351,7 +2377,13 @@ public final class BlueprintPlacementProtocol {
             }
         }
         requireEof(input);
-        return new Receipt(operation, status, projectionId, requestId, detail, run, outcome, settled);
+        try {
+            return new Receipt(operation, status, projectionId, requestId, detail, run, outcome, settled);
+        } catch (IllegalArgumentException invalid) {
+            // 方法声明的是 IOException：拒收语义不变，但异常类型必须与声明一致，
+            // 否则调用方按 IOException 兜底时会漏掉这条路径
+            throw new IOException("Projection receipt is self-contradictory", invalid);
+        }
     }
 
     /**
@@ -2368,6 +2400,8 @@ public final class BlueprintPlacementProtocol {
         ByteArrayOutputStream bytes = new ByteArrayOutputStream(256);
         DataOutputStream output = new DataOutputStream(bytes);
         writeHeader(output, KIND_PROJECTION_VIEW);
+        // 清单的修订号：客户端据此拒绝迟到的旧清单（旧清单不得被当成"投影已被删除"）
+        output.writeLong(view.getRevision());
         output.writeInt(projections.size());
         for (ProjectionReadout readout : projections) {
             output.writeLong(readout.getId());
@@ -2438,6 +2472,7 @@ public final class BlueprintPlacementProtocol {
         DataInputStream input = input(frame);
         requireHeader(input);
         requireKind(input, KIND_PROJECTION_VIEW);
+        long revision = input.readLong();
         int count = input.readInt();
         if (count < 0 || count > VIEW_MAX_PROJECTIONS) {
             throw new IOException("Projection view entry count is out of range: " + count);
@@ -2495,8 +2530,13 @@ public final class BlueprintPlacementProtocol {
             RunOutcome outcome = null;
             RunIdentity identity = null;
             int runFlags = input.readUnsignedByte();
-            if ((runFlags & ~READOUT_FLAG_ALL) != 0) {
-                throw new IOException("Projection readout run flags carry unknown bits: " + runFlags);
+            // 只接受<b>互斥的四种取值</b>：0 / 仅 run / 仅 outcome / 仅 identity。
+            // 不接受组合位：组合位会让解码器静默丢掉其中一个已声明的分支（例如帧声明"带了 outcome"、
+            // 解码却仍按 run 解析），于是"帧说自己带了什么"与"实际解出什么"分叉——那不是拒收，是欺骗。
+            if (runFlags != 0 && runFlags != READOUT_FLAG_HAS_RUN
+                && runFlags != READOUT_FLAG_HAS_OUTCOME && runFlags != READOUT_FLAG_HAS_IDENTITY) {
+                throw new IOException(
+                    "Projection readout run flags are not an exclusive combination: " + runFlags);
             }
             if ((runFlags & READOUT_FLAG_HAS_RUN) != 0) {
                 run = readRunSnapshot(input, true);
@@ -2515,7 +2555,7 @@ public final class BlueprintPlacementProtocol {
                 transform, layer, done, total, truncated, materials, run, outcome, identity));
         }
         requireEof(input);
-        return new View(projections);
+        return new View(projections, revision);
     }
 
     /**
@@ -2684,8 +2724,8 @@ public final class BlueprintPlacementProtocol {
     private static final int READOUT_FLAG_HAS_OUTCOME = 2;
     /** 读数读不出来时只携带身份：身份与读数可用性无关。 */
     private static final int READOUT_FLAG_HAS_IDENTITY = 4;
-    private static final int READOUT_FLAG_ALL =
-        READOUT_FLAG_HAS_RUN | READOUT_FLAG_HAS_OUTCOME | READOUT_FLAG_HAS_IDENTITY;
+    // 没有 ALL 掩码：这四个取值互斥，解码侧直接判"是否等于其中之一"，
+    // 而不是"有没有未知位之后再看优先顺序"——后者会让组合位被静默丢弃一个分支
 
     /**
      * 写运行身份。
@@ -2785,6 +2825,8 @@ public final class BlueprintPlacementProtocol {
      */
     private static void writeRunSnapshot(
         DataOutputStream output, RunSnapshot snapshot, boolean withFirstFailure) throws IOException {
+        // 修订号先写：它是两条通道共用的水位，客户端在解析其余字段之前就能判断这条读数要不要采纳
+        output.writeLong(snapshot.getRevision());
         writeIdentity(output, snapshot.getIdentity());
         output.writeByte(snapshot.getPhase().getCode());
         ProgressStage stage = snapshot.getStage();
@@ -2803,6 +2845,7 @@ public final class BlueprintPlacementProtocol {
 
     private static RunSnapshot readRunSnapshot(DataInputStream input, boolean withFirstFailure)
         throws IOException {
+        long revision = input.readLong();
         RunIdentity identity = readIdentity(input);
         RunPhase phase = RunPhase.decode(input.readUnsignedByte());
         int stageCode = input.readUnsignedByte();
@@ -2816,7 +2859,7 @@ public final class BlueprintPlacementProtocol {
         ResultDetail firstFailure = withFirstFailure ? readDetailPayload(input) : ResultDetail.none();
         try {
             return new RunSnapshot(identity, phase, stage, segmentIndex, done, total,
-                wait, waitedMillis, counters, firstFailure);
+                wait, waitedMillis, counters, firstFailure, revision);
         } catch (IllegalArgumentException invalid) {
             throw new IOException("Projection run snapshot is invalid", invalid);
         }

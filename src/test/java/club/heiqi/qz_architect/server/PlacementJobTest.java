@@ -127,6 +127,14 @@ public class PlacementJobTest {
 
     /** 账本用的方块身份替身（纯 JVM 里没有方块注册表；生产实现仍走注册表，见端口 javadoc）。 */
     private static final BlockIdentityResolver FAKE_IDENTITY = new FakeBlockIdentity();
+    /**
+     * 观测序号来源。
+     *
+     * <p>生产侧由注册表持有；用例里多个作业共用一份即可——序号只需要单调递增，
+     * 它回答的是"这次读数比上次新"，不要求全局唯一。</p>
+     */
+    private static final ServerProjectionRegistry.ObservationClock OBSERVATIONS =
+        new ServerProjectionRegistry.ObservationClock();
 
     /**
      * 终态记录器：接在作业的终态回报端口上，每个用例一份。
@@ -646,19 +654,19 @@ public class PlacementJobTest {
                 String index = entered == Stage.NOTIFY || entered.name().startsWith("ROLLBACK")
                     ? "originalIndex" : "positionIndex";
                 long before = ((Number) readField(job, index)).longValue();
-                long reportedBefore = job.progressReading().getDone();
+                long reportedBefore = job.progressReading(1L).getDone();
                 job.step();
                 if (readField(job, "stage") == entered) {
                     assertEquals("到期后只完成当前格：" + entered, before + (reverse ? -1L : 1L),
                         ((Number) readField(job, index)).longValue());
                     assertEquals("阶段处理量必须随真实工作前进，通知和反向回滚也不例外：" + entered,
-                        reportedBefore + 1L, job.progressReading().getDone());
-                    assertEquals("读数属于当前真实阶段", entered.name(), job.progressReading().getStage().name());
-                    assertEquals("此夹具每阶段均处理完整作用域", 8L, job.progressReading().getTotal());
-                    if (job.progressReading().getStage().isPreparing()) {
+                        reportedBefore + 1L, job.progressReading(1L).getDone());
+                    assertEquals("读数属于当前真实阶段", entered.name(), job.progressReading(1L).getStage().name());
+                    assertEquals("此夹具每阶段均处理完整作用域", 8L, job.progressReading(1L).getTotal());
+                    if (job.progressReading(1L).getStage().isPreparing()) {
                         // 本批起 placed 恒为"未知"：执行器给不出真实成品数，扫描量不能冒充它
                         assertEquals("准备阶段不得把扫描量报成已放置",
-                            RunCounters.UNKNOWN, job.progressReading().getCounters().getPlaced());
+                            RunCounters.UNKNOWN, job.progressReading(1L).getCounters().getPlaced());
                         assertTrue("准备阶段尚未写入世界", world.blocks.isEmpty());
                     }
                     yielded.add(entered);
@@ -704,13 +712,13 @@ public class PlacementJobTest {
             job.step();
             assertEquals("PENDING 不推进游标", 0L, readField(job, "positionIndex"));
             assertSame("缺列必须显示等待区块",
-                RunWait.CHUNKS, job.progressReading().getWait());
+                RunWait.CHUNKS, job.progressReading(1L).getWait());
             assertEquals("登记需求后不在同 tick 重复 advance", 0, provider.loadCalls);
             job.step();
             assertEquals("供给耗尽预算后仍允许一格最小进展", 1L, readField(job, "positionIndex"));
             assertEquals("本 tick 仅一次供给", 1, provider.loadCalls);
             assertSame("区块可用并开始工作后清除等待标记",
-                RunWait.NONE, job.progressReading().getWait());
+                RunWait.NONE, job.progressReading(1L).getWait());
             // 绕过配置下限只发生在测试侧：极小预算仍能逐格走完整条状态机。
             setField(job, BuildJob.class, "stageBudgetNanos", Long.valueOf(0L));
             drive(job, 128);
@@ -1559,7 +1567,7 @@ public class PlacementJobTest {
                 cursor.getDimensions().getSizeZ());
             // 运行身份只用于观测归属，纯 JVM 用例给一个固定值即可（attempt 必须为正、operation 必须是已知码）
             return new BuildJob(player, projection, world, cursor, bounds,
-                runIdentity(projection), FAKE_IDENTITY, resolver,
+                runIdentity(projection), OBSERVATIONS, FAKE_IDENTITY, resolver,
                 new MinecraftTileEntityDataAdapter(), modeAdapter,
                 jobCostResolver, escrowPort(player, modeAdapter), recorder);
         }
@@ -1582,6 +1590,7 @@ public class PlacementJobTest {
             cursor,
             bounds,
             runIdentity(projection),
+            OBSERVATIONS,
             FAKE_IDENTITY,
             resolver,
             new MinecraftTileEntityDataAdapter(),

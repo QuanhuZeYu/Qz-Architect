@@ -695,6 +695,47 @@ public class PlacementPlatformWiringTest {
         assertEquals("终态码必须与终态回执一致", terminal.receipt.getStatus(), outcome.getStatus());
     }
 
+
+    /**
+     * 运行记录必须随<b>世界会话</b>结束而清空。
+     *
+     * <p>注册表是静态单例。同 JVM 换世界时只清投影表与在途作业表、留着上一世界的运行记录，
+     * 新世界里复用的投影 id 就会继承旧世界的运行身份、终态原因与首失败。</p>
+     */
+    @Test
+    public void stoppingClearsTheRunRecords() throws Exception {
+        File dir = temporaryDirectory();
+        ShellWorld world = world(0, dir);
+        ShellPlayer player = player(server("tester"), world, "tester", 0);
+        ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
+        useWorldDirectory(dir);
+        TerminalRecorder terminal = new TerminalRecorder();
+        setTerminalReceipt(terminal);
+
+        ReceiptRecorder created = new ReceiptRecorder();
+        manager().create(player, createRequest(0, false), created);
+        long id = created.receipt.getProjectionId();
+        ReceiptRecorder accepted = new ReceiptRecorder();
+        manager().operate(player, OperationRequest.fill(id, 1L), accepted);
+        for (int tick = 0; tick < 64; tick++) {
+            manager().onServerTick(tick());
+        }
+        assertNotNull("前置：这次填充必须已经收口", terminal.receipt);
+        assertFalse("前置：这次运行必须已经留下记录", runRecordsOf(manager()).isEmpty());
+
+        manager().onServerStopping();
+
+        assertTrue("停机是世界会话的终点：运行记录必须随之清空",
+            runRecordsOf(manager()).isEmpty());
+    }
+
+    @SuppressWarnings("unchecked")
+    private static java.util.Map<Long, ?> runRecordsOf(ServerProjectionRegistry registry) throws Exception {
+        Field field = ServerProjectionRegistry.class.getDeclaredField("runRecords");
+        field.setAccessible(true);
+        return (java.util.Map<Long, ?>) field.get(registry);
+    }
+
     private static ProjectionReadout readoutOf(View view, long id) {
         for (ProjectionReadout row : view.getProjections()) {
             if (row.getId() == id) {

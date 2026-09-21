@@ -144,6 +144,29 @@ public final class ServerProjectionRegistry {
         return ++nextAttempt;
     }
 
+    /**
+     * 观测序号：服务端主线程单调递增。
+     *
+     * <p><b>为什么需要它</b>：同一次运行的读数可以从两条通道到达客户端——可靠视图（查询）与可丢的
+     * realtime 帧。没有共同水位时两条通道只能互相覆盖：一条迟到的 realtime 帧会把可靠查询给出的相位
+     * 退回，反过来也一样。相位枚举本身不构成全序（回滚相位与各阶段的计数不能简单比大小），
+     * 因此必须由服务端在"产生一次可观测读数"时发一个序号；RunSnapshot 与 View 都带上它，
+     * 客户端只接受更大的那个。</p>
+     *
+     * <p>只在服务端主线程推进（放置推进的唯一线程），因此不需要同步。</p>
+     */
+    static final class ObservationClock {
+
+        private long value;
+
+        /** @return 下一个观测序号（严格递增） */
+        long tick() {
+            return ++value;
+        }
+    }
+
+    private final ObservationClock observations = new ObservationClock();
+
     /** 一份投影的最新运行：身份在受理时冻结，终态在收口时补上。 */
     private static final class RunRecord {
 
@@ -231,6 +254,10 @@ public final class ServerProjectionRegistry {
      * <p><b>为什么作业表不够</b>：终态一到，执行器就被从 {@code jobs} 摘掉；若身份与终态只活在那一次
      * 回执里，玩家关掉界面之后就再也查不到"这次是怎么结束的、哪一格、期望什么、实际什么"。
      * 记录的有效期就是这一次会话，所以内存足够，不需要落盘。</p>
+     *
+     * <p><b>生命周期与投影表、作业表完全一致</b>：它们是同一个"世界会话"的三张表。装载
+     * （loadProjections）与停机（onServerStopping）都必须一起清空——注册表是静态单例，同 JVM 换世界时
+     * 若只清前两张，旧世界的运行身份与终态就会配给新世界里复用的投影 id。</p>
      */
     private final Map<Long, RunRecord> runRecords = new LinkedHashMap<Long, RunRecord>();
     /**
@@ -291,6 +318,8 @@ public final class ServerProjectionRegistry {
      */
     private void loadProjections() {
         projections.clear();
+        // 装载 = 换了一个世界会话：旧世界的运行身份与终态绝不能配给新世界里复用的投影 id
+        runRecords.clear();
         long highest = 0L;
         int interrupted = 0;
         int rebounded = 0;
@@ -656,6 +685,7 @@ public final class ServerProjectionRegistry {
                 cursor,
                 bounds,
                 identity,
+                observations,
                 MinecraftBlockIdentity.INSTANCE,
                 stateAdapter,
                 tileEntityAdapter,
@@ -881,6 +911,7 @@ public final class ServerProjectionRegistry {
                 cursor,
                 bounds,
                 identity,
+                observations,
                 MinecraftBlockIdentity.INSTANCE,
                 stateAdapter,
                 new PlacementItemCostResolver(),
@@ -1017,6 +1048,7 @@ public final class ServerProjectionRegistry {
                 targetBounds,
                 targetCursor,
                 identity,
+                observations,
                 MinecraftBlockIdentity.INSTANCE,
                 stateAdapter,
                 tileEntityAdapter,
@@ -1248,7 +1280,7 @@ public final class ServerProjectionRegistry {
         if (job != null) {
             // 终态回执要带这次运行的计数与身份，所以在丢弃执行器之前取一次快照
             try {
-                finalSnapshot = job.snapshot();
+                finalSnapshot = job.snapshot(observations.tick());
             } catch (RuntimeException | LinkageError failure) {
                 QzArchitect.LOG.warn(
                     "Could not read the final run snapshot of projection " + projectionId, failure);
@@ -1347,11 +1379,14 @@ public final class ServerProjectionRegistry {
 
     /** @return 服务端权威的投影视图（投影是唯一真源，客户端不自行推断） */
     View buildView() {
+        // 整份清单共享一个观测序号：客户端据此判断"这份清单是否比已知事实更新"，
+        // 否则一份迟到的旧清单会被理解成"这些投影已经不在了"
+        long revision = observations.tick();
         List<ProjectionReadout> readouts = new ArrayList<ProjectionReadout>(projections.size());
         for (Projection projection : projections.values()) {
-            readouts.add(readoutOf(projection));
+            readouts.add(readoutOf(projection, revision));
         }
-        return new View(readouts);
+        return new View(readouts, revision);
     }
 
     /**
@@ -1384,20 +1419,20 @@ public final class ServerProjectionRegistry {
      * 把身份绑在快照的成功与否上，就会让一次读数失败被客户端理解成"这次运行不存在"，
      * 于是后续读数全被拒——一次观测故障被放大成整轮读数丢失。</p>
      */
-    private RunSnapshot snapshotOf(long projectionId) {
+    private RunSnapshot snapshotOf(long projectionId, long revision) {
         ProjectionJob job = jobs.get(Long.valueOf(projectionId));
         if (job == null) {
             return null;
         }
         try {
-            return job.snapshot();
+            return job.snapshot(revision);
         } catch (RuntimeException | LinkageError failure) {
             QzArchitect.LOG.warn("Could not read the run snapshot of projection " + projectionId, failure);
             return null;
         }
     }
 
-    private ProjectionReadout readoutOf(Projection projection) {
+    private ProjectionReadout readoutOf(Projection projection, long revision) {
         MaterialManifest manifest = projection.getManifest();
         MaterialBuffer buffer = projection.getBuffer();
         List<ProjectionReadout.MaterialLine> lines =
@@ -1426,7 +1461,7 @@ public final class ServerProjectionRegistry {
         }
         // 在途读执行器的快照；读不出来时仍然交出已冻结的身份（读数可以缺失，身份不可以）。
         // 终态之后作业早已从在途表摘掉，身份与终态由运行记录给出——查询因此不会在收口那一刻失明。
-        RunSnapshot run = snapshotOf(projection.getId());
+        RunSnapshot run = snapshotOf(projection.getId(), revision);
         RunRecord record = runRecords.get(Long.valueOf(projection.getId()));
         RunIdentity identity = run != null ? run.getIdentity()
             : record == null ? null : record.identity;
@@ -1567,6 +1602,9 @@ public final class ServerProjectionRegistry {
             rollbackOnServerStop(job);
         }
         jobs.clear();
+        // 停机同样是世界会话的终点。**同步恢复必须先照旧跑完**，再清运行记录——
+        // 为了清理而提前跳过恢复契约，会把"回滚过"这件事从世界上抹掉。
+        runRecords.clear();
     }
 
     /**
@@ -1829,7 +1867,11 @@ public final class ServerProjectionRegistry {
          *
          * @return 当前快照
          */
-        RunSnapshot snapshot();
+        /**
+         * @param revision 本次观测的序号（由注册表给出；可靠视图与 realtime 共用同一水位）
+         * @return 当前运行快照
+         */
+        RunSnapshot snapshot(long revision);
 
         /** 写入本 tick 的时间预算（注册表按在途作业数均分后调用）。 */
         void setStageBudgetNanos(long budgetNanos);
@@ -2019,6 +2061,8 @@ public final class ServerProjectionRegistry {
         private final PlacementBounds bounds;
         /** 这次运行的受理序号：实时读数与终态回执都靠它归属（见 {@link RunIdentity}）。 */
         private final RunIdentity identity;
+        /** 观测序号来源：可靠视图与 realtime 共用同一水位（见 {@link ObservationClock}）。 */
+        private final ObservationClock observations;
         /** 区块闸门：整个足迹先备齐再碰世界（理由见 PlacementChunkGate 类注释）。 */
         private final PlacementChunkGate chunks;
         private final ScopedPlacementCursor cursor;
@@ -2121,6 +2165,7 @@ public final class ServerProjectionRegistry {
             ScopedPlacementCursor cursor,
             PlacementBounds bounds,
             RunIdentity identity,
+            ObservationClock observations,
             BlockIdentityResolver blockIdentity,
             PlacementStateResolver stateAdapter,
             MinecraftTileEntityDataAdapter tileEntityAdapter,
@@ -2133,6 +2178,7 @@ public final class ServerProjectionRegistry {
             this.world = world;
             this.bounds = bounds;
             this.identity = identity;
+            this.observations = observations;
             this.chunks = PlacementChunkGate.open(world, bounds);
             this.blockIdentity = blockIdentity;
             this.cursor = cursor;
@@ -2325,7 +2371,9 @@ public final class ServerProjectionRegistry {
             lastProgressStage = stage;
             lastProgressWaiting = stalled;
             try {
-                RunSnapshot reading = progressReading();
+                // 每次真正发布一次读数就取一个观测序号：可靠视图与 realtime 共用这个水位，
+                // 客户端因此能判断两条通道里哪一份更新，而不是让它们互相覆盖
+                RunSnapshot reading = progressReading(observations.tick());
                 projection.setProgress(reading.getDone(), reading.getTotal());
                 BlueprintPlacementNetwork.broadcastProgress(reading);
             } catch (RuntimeException | LinkageError | StackOverflowError observationFailure) {
@@ -2338,8 +2386,8 @@ public final class ServerProjectionRegistry {
         }
 
         @Override
-        public RunSnapshot snapshot() {
-            return progressReading();
+        public RunSnapshot snapshot(long revision) {
+            return progressReading(revision);
         }
 
         /** @return 这次运行的身份；受理那一刻冻结，此后只被读取 */
@@ -2366,8 +2414,16 @@ public final class ServerProjectionRegistry {
         /** 已真正从容器扣减的件数；只由成功收口写入，因此失败回滚之后它仍是 0。 */
         private long committedMaterials;
 
-        /** 当前连续等待的起点纳秒；{@code -1} ＝ 没在等（哨兵不能取 0：nanoTime 的值域没有"永不出现"的普通值）。 */
-        private long stalledSinceNanos = -1L;
+        /**
+         * 是否正处于连续等待中。
+         *
+         * <p><b>为什么不用"起点为负"表达"尚未开始等待"</b>：System.nanoTime() 的合法返回值本身可正可负
+         * （JVM 不规定基准点），拿它的符号当哨兵会让起点被反复重置、等待时长永远显示 0。
+         * 表达状态就用状态本身，不要借值域里某个取值兼职。</p>
+         */
+        private boolean waiting;
+        /** 当前连续等待的起点纳秒；只在等待标记为真时有效。 */
+        private long waitingSinceNanos;
 
         /**
          * @return 当前连续等待已持续的毫秒数
@@ -2380,25 +2436,30 @@ public final class ServerProjectionRegistry {
          */
         long waitedMillis() {
             if (!stalled) {
-                stalledSinceNanos = -1L;
+                waiting = false;
                 return 0L;
             }
             long now = System.nanoTime();
-            if (stalledSinceNanos < 0L) {
-                stalledSinceNanos = now;
+            if (!waiting) {
+                waiting = true;
+                waitingSinceNanos = now;
             }
-            long elapsed = now - stalledSinceNanos;
+            long elapsed = now - waitingSinceNanos;
             return elapsed <= 0L ? 0L : elapsed / 1_000_000L;
         }
 
-        /** 只读当前阶段的真实游标；快照的待修改数绝不能标成已放置。 */
-        RunSnapshot progressReading() {
+        /**
+         * 只读当前阶段的真实游标；快照的待修改数绝不能标成已放置。
+         *
+         * @param revision 本次观测的序号（可靠视图与 realtime 共用同一水位，客户端只接受更大的）
+         */
+        RunSnapshot progressReading(long revision) {
             if (stage == Stage.DONE) {
                 // 终态：子相位留空、处理量按作用域封顶。这次运行"以什么方式结束"由 RunOutcome 表达，
                 // 快照只回答"最后停在哪"——不能拿 DONE 去查 ProgressStage（它没有对应的子相位）
                 return new RunSnapshot(runIdentity(), runPhaseOf(lifecycle.stage()), null, -1,
                     cursor.getVolume(), cursor.getVolume(), RunWait.NONE, 0L, counters(),
-                    firstFailure == null ? ResultDetail.none() : firstFailure);
+                    firstFailure == null ? ResultDetail.none() : firstFailure, revision);
             }
             BlueprintPlacementProtocol.ProgressStage phase =
                 BlueprintPlacementProtocol.ProgressStage.valueOf(stage.name());
@@ -2432,7 +2493,8 @@ public final class ServerProjectionRegistry {
                 stalled ? RunWait.CHUNKS : RunWait.NONE,
                 waitedMillis(),
                 counters(),
-                firstFailure == null ? ResultDetail.none() : firstFailure);
+                firstFailure == null ? ResultDetail.none() : firstFailure,
+                revision);
         }
 
         /**

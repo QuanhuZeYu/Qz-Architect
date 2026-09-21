@@ -611,7 +611,7 @@ public class BlueprintPlacementProtocolTest {
         View view = new View(java.util.Collections.singletonList(new ProjectionReadout(
             12L, "tester", ProjectionState.BUILDING, 0, 10, 64, -20,
                 new ProjectionBox(10, 64, -20, 13, 70, -17), OrthogonalTransform.identity(),
-                new LayerSpan(1, 2, 5), 128L, 4096L, true, materials)));
+                new LayerSpan(1, 2, 5), 128L, 4096L, true, materials)), 1L);
 
         byte[] frame = BlueprintPlacementProtocol.encodeView(view);
         assertEquals(BlueprintPlacementProtocol.KIND_PROJECTION_VIEW, BlueprintPlacementProtocol.messageKind(frame));
@@ -650,7 +650,7 @@ public class BlueprintPlacementProtocolTest {
     public void aViewWithoutABoxRoundTrips() throws Exception {
         View view = new View(java.util.Collections.singletonList(new ProjectionReadout(
             3L, "tester", ProjectionState.MARKED, 0, 0, 0, 0, null, OrthogonalTransform.identity(), null,
-                0L, 0L, false, java.util.Collections.<ProjectionReadout.MaterialLine>emptyList())));
+                0L, 0L, false, java.util.Collections.<ProjectionReadout.MaterialLine>emptyList())), 1L);
 
         ProjectionReadout decoded = BlueprintPlacementProtocol
             .decodeView(BlueprintPlacementProtocol.encodeView(view))
@@ -664,7 +664,7 @@ public class BlueprintPlacementProtocolTest {
     @Test
     public void emptyViewRoundTrips() throws Exception {
         View decoded = BlueprintPlacementProtocol.decodeView(
-            BlueprintPlacementProtocol.encodeView(new View(java.util.Collections.<ProjectionReadout>emptyList())));
+            BlueprintPlacementProtocol.encodeView(new View(java.util.Collections.<ProjectionReadout>emptyList(), 1L)));
         assertTrue(decoded.getProjections().isEmpty());
     }
 
@@ -677,7 +677,7 @@ public class BlueprintPlacementProtocolTest {
         }
         View view = new View(java.util.Collections.singletonList(new ProjectionReadout(
             1L, "tester", ProjectionState.MARKED, 0, 0, 0, 0, null, OrthogonalTransform.identity(), null,
-                0L, 0L, false, materials)));
+                0L, 0L, false, materials)), 1L);
         assertThrows(IOException.class, () -> BlueprintPlacementProtocol.encodeView(view));
     }
 
@@ -721,23 +721,23 @@ public class BlueprintPlacementProtocolTest {
         byte[] payload = BlueprintPlacementProtocol.encodeProgressPayload(snapshot(9L,
             Operation.FILL.getCode(), 3L, BlueprintPlacementProtocol.ProgressStage.APPLY,
             2L, 10L, RunWait.NONE, 0L));
-        // 布局：身份 24（世代 4 + 投影 8 + 操作 4 + 受理序号 8）→ 相位 24、子相位 25、段序号 26、
-        //      处理量 30、总量 38、等待原因 46、等待时长 47、计数 55
+        // 布局：观测修订号 8 → 身份 24（世代 4 + 投影 8 + 操作 4 + 受理序号 8）→ 相位 32、子相位 33、
+        //      段序号 34、处理量 38、总量 46、等待原因 54、等待时长 55、计数 63（charged/placed/lost 各 8）
         byte[] badPhase = payload.clone();
-        badPhase[24] = (byte) 255;
+        badPhase[32] = (byte) 255;
         assertThrows(IOException.class, () -> BlueprintPlacementProtocol.decodeProgressPayload(badPhase));
         byte[] badStage = payload.clone();
-        badStage[25] = (byte) 255;
+        badStage[33] = (byte) 255;
         assertThrows(IOException.class, () -> BlueprintPlacementProtocol.decodeProgressPayload(badStage));
         byte[] badWait = payload.clone();
-        badWait[46] = (byte) 255;
+        badWait[54] = (byte) 255;
         assertThrows(IOException.class, () -> BlueprintPlacementProtocol.decodeProgressPayload(badWait));
         byte[] negativeDone = payload.clone();
-        negativeDone[30] = (byte) 0x80;
+        negativeDone[38] = (byte) 0x80;
         assertThrows(IOException.class, () -> BlueprintPlacementProtocol.decodeProgressPayload(negativeDone));
         byte[] unknownCounter = payload.clone();
-        unknownCounter[55] = (byte) 0xFF;
-        unknownCounter[62] = (byte) 0xFE;
+        unknownCounter[63] = (byte) 0xFF;
+        unknownCounter[70] = (byte) 0xFE;
         assertThrows(IOException.class, () -> BlueprintPlacementProtocol.decodeProgressPayload(unknownCounter));
 
         // 构造侧同样拦：未知计数只允许 -1
@@ -746,7 +746,7 @@ public class BlueprintPlacementProtocolTest {
         assertThrows(IllegalArgumentException.class,
             () -> new RunSnapshot(new RunIdentity(EPOCH, 9L, Operation.FILL.getCode(), 1L),
                 RunPhase.INSTALLING, BlueprintPlacementProtocol.ProgressStage.APPLY, -1,
-                5L, 4L, RunWait.NONE, 0L, RunCounters.unknown(), ResultDetail.none()));
+                5L, 4L, RunWait.NONE, 0L, RunCounters.unknown(), ResultDetail.none(), 1L));
 
         for (BlueprintPlacementProtocol.ProgressStage phase : BlueprintPlacementProtocol.ProgressStage.values()) {
             RunSnapshot decoded = BlueprintPlacementProtocol.decodeProgressPayload(
@@ -757,6 +757,30 @@ public class BlueprintPlacementProtocolTest {
             assertEquals(4_000_000_000L, decoded.getTotal());
         }
     }
+
+    /**
+     * 视图项的运行标志是<b>互斥的四选一</b>：同时声明两个分支（例如既带 run 又带 outcome）必须拒收。
+     *
+     * <p>只检查"未知位"是不够的——组合位会让解码器按优先级静默丢掉其中一个已声明的分支，
+     * 于是"帧说自己带了什么"与"实际解出什么"分叉。</p>
+     */
+    @Test
+    public void viewRunFlagsRejectContradictoryCombinations() throws Exception {
+        ProjectionReadout identityOnly = new ProjectionReadout(
+            9L, "owner", ProjectionState.BUILDING, 0, 0, 64, 0, null,
+            OrthogonalTransform.identity(), null, 0, 0, false,
+            java.util.Collections.<ProjectionReadout.MaterialLine>emptyList(),
+            null, null, new RunIdentity(EPOCH, 9L, Operation.FILL.getCode(), 1L));
+        byte[] frame = BlueprintPlacementProtocol.encodeView(
+            new View(java.util.Collections.singletonList(identityOnly), 1L));
+        // 身份是这一项的最后一段（正文 24 字节），标志位紧在它之前
+        int flagsAt = frame.length - 25;
+        assertEquals(4, frame[flagsAt]);
+        byte[] contradictory = frame.clone();
+        contradictory[flagsAt] = (byte) 3; // HAS_RUN | HAS_OUTCOME：两个分支同时声明
+        assertThrows(IOException.class, () -> BlueprintPlacementProtocol.decodeView(contradictory));
+    }
+
 
     /** 超长载荷、空载荷与尾随字节都必须拒绝。 */
     @Test
@@ -827,14 +851,14 @@ public class BlueprintPlacementProtocolTest {
             RunPhase.ROLLING_BACK, BlueprintPlacementProtocol.ProgressStage.ROLLBACK_FINALIZE, 2,
             5L, 10L, RunWait.CHUNKS, 250L,
             new RunCounters(4L, RunCounters.UNKNOWN, 1L),
-            ResultDetail.failure(new FirstFailure(Status.CONFLICT, ProgressStage.APPLY), 1, 64, -2));
+            ResultDetail.failure(new FirstFailure(Status.CONFLICT, ProgressStage.APPLY), 1, 64, -2), 1L);
         ProjectionReadout readout = new ProjectionReadout(
             9L, "owner", ProjectionState.BUILDING, 0, 0, 64, 0, null,
             OrthogonalTransform.identity(), null, 5L, 10L, false,
             java.util.Collections.<ProjectionReadout.MaterialLine>emptyList(), run);
 
         View decoded = BlueprintPlacementProtocol.decodeView(BlueprintPlacementProtocol.encodeView(
-            new View(java.util.Collections.singletonList(readout))));
+            new View(java.util.Collections.singletonList(readout), 1L)));
 
         RunSnapshot shipped = decoded.getProjections().get(0).getRun();
         assertNotNull("在途运行必须随视图下发", shipped);
@@ -867,7 +891,7 @@ public class BlueprintPlacementProtocolTest {
             OrthogonalTransform.identity(), null, 0L, 0L, false,
             java.util.Collections.<ProjectionReadout.MaterialLine>emptyList(), null);
         View decoded = BlueprintPlacementProtocol.decodeView(BlueprintPlacementProtocol.encodeView(
-            new View(java.util.Collections.singletonList(idle))));
+            new View(java.util.Collections.singletonList(idle), 1L)));
         assertNull(decoded.getProjections().get(0).getRun());
     }
 
@@ -930,7 +954,7 @@ public class BlueprintPlacementProtocolTest {
         RunSnapshot snapshot = new RunSnapshot(new RunIdentity(EPOCH, 9L, Operation.FILL.getCode(), 3L),
             RunPhase.INSTALLING, BlueprintPlacementProtocol.ProgressStage.APPLY, -1, 2L, 10L,
             RunWait.NONE, 0L, new RunCounters(4L, RunCounters.UNKNOWN, RunCounters.UNKNOWN),
-            ResultDetail.none());
+            ResultDetail.none(), 1L);
         RunCounters decoded = BlueprintPlacementProtocol.decodeProgressPayload(
             BlueprintPlacementProtocol.encodeProgressPayload(snapshot)).getCounters();
         assertEquals(4L, decoded.getCharged());
@@ -945,7 +969,7 @@ public class BlueprintPlacementProtocolTest {
         BlueprintPlacementProtocol.ProgressStage stage, long done, long total, RunWait wait, long waited) {
         return new RunSnapshot(new RunIdentity(EPOCH, projectionId, operation, attempt),
             RunPhase.INSTALLING, stage, -1, done, total, wait, waited,
-            RunCounters.unknown(), ResultDetail.none());
+            RunCounters.unknown(), ResultDetail.none(), 1L);
     }
 
     // ------------------------------------------------------------------ 帧校验
@@ -989,7 +1013,7 @@ public class BlueprintPlacementProtocolTest {
     @Test
     public void mismatchedKindIsRejected() throws Exception {
         byte[] viewFrame = BlueprintPlacementProtocol.encodeView(
-            new View(java.util.Collections.<ProjectionReadout>emptyList()));
+            new View(java.util.Collections.<ProjectionReadout>emptyList(), 1L));
         assertThrows(IOException.class, () -> BlueprintPlacementProtocol.decodeCreate(viewFrame));
     }
 
