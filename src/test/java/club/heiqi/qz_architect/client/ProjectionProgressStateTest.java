@@ -1078,4 +1078,77 @@ public class ProjectionProgressStateTest {
         assertTrue("较旧的成功 REMOVE 回执不得翻转更晚的含项清单事实", state.exists(1L));
         assertEquals("有效行也不得因此消失", 1, state.effectiveView().getProjections().size());
     }
+
+    /**
+     * astra 建议 S1（变异 M4）：**受理回执率先换代**时，{@code adoptEpoch} 对 attempt / maxAttempt 的预置
+     * 是这次运行进入新世代的唯一入口。
+     *
+     * <p>视图路径会被 {@code adoptRun} 的"更新的运行"分支顺手写入这两项，从而掩盖这处预置；回执路径只经
+     * {@code adoptRun} 的换代分支进入 {@code adoptEpoch} 后就直接返回，没有第二次写入。</p>
+     *
+     * <p>删掉预置后：attempt 停在 0，新世代的 realtime 帧因
+     * {@code identity.getAttempt() != track.attempt} 被全数拒收（第一条断言失败）；maxAttempt 停在 0，
+     * 一条**更旧**的运行身份会被误当成"更新的运行"采纳，把已建立的读数冲掉（第二条断言失败）。</p>
+     */
+    @Test
+    public void aReceiptFirstEpochSwitchPresetsTheAcceptedRunsAttempt() {
+        ProjectionProgressState state = new ProjectionProgressState();
+        state.select(1L);
+        // 先有旧世代的 track 与档位：受理回执必须落在已存在的 track 上，才会走 adoptRun 的换代分支
+        state.updateView(view(ProjectionState.BUILDING, FILL_RUN));
+        int nextEpoch = EPOCH + 1;
+        // 受理回执**率先**换代：它不是视图，adoptEpoch 是这条路径上 attempt / maxAttempt 的唯一预置点
+        assertTrue("携带新世代身份的受理回执必须被采纳",
+            state.receipt(Receipt.accepted(Operation.FILL, Status.SUCCESS, 1L,
+                new RunIdentity(nextEpoch, 1L, FILL, FILL_RUN_2), nextRevision())));
+
+        // 判据一（钉 attempt 的预置）：这条运行的 realtime 帧必须被接受
+        RunSnapshot frame = snapshot(nextEpoch, 1L, FILL, FILL_RUN_2, ProgressStage.APPLY, 3);
+        assertTrue("受理回执率先换代后，该运行的 realtime 帧必须被接受", state.receive(frame, 0, 1));
+        assertSame(frame, state.reading());
+
+        // 判据二（钉 maxAttempt 的预置）：同世代里一条**更旧**的运行身份不得再被当成当前运行
+        state.updateView(new View(Collections.singletonList(
+            row(1L, ProjectionState.BUILDING, FILL_RUN, nextEpoch)), nextRevision()));
+        assertSame("更旧的运行身份不得冲掉新世代已建立的读数", frame, state.reading());
+    }
+
+    /**
+     * astra 建议 S1（变异 M2）：**换代把存在性屏障归零**，新世代自己的缺项清单才有资格清退旧 track。
+     *
+     * <p>上一世代的 presenceRevision 可能被成功 REMOVE 的终态回执抬到 100，而新世代的观测号从自己那台
+     * 服务端重新开始（这里新世代只有 rev20 的含项清单与 rev60 的缺项清单）。不归零时屏障仍停在 100，
+     * 新世代 rev60 的缺项清单会被判成"比已知事实旧"，旧 track 就永远留在表里。</p>
+     *
+     * <p><b>为什么必须让新世代先有身份</b>：缺项清单本身不带行、不触发 {@code adoptEpoch}；若没有那份
+     * rev20 的含项清单把 epoch 换过来，测的就不是"换代归零"，而是"命名空间根本没换"。</p>
+     *
+     * <p>判据用 {@code trackCount}（仓内既有反射先例，见其注释）：它直接断言 track **真的被移除**，
+     * 而不只是"不再交付"——这正是这一行（归零 set 内的屏障）的职责，纯行为断言只能间接反映。</p>
+     */
+    @Test
+    public void aNewEpochAbsenceViewCanRetireTheOldTrackOnceTheBarrierIsZeroed() throws Exception {
+        ProjectionProgressState state = new ProjectionProgressState();
+        state.select(1L);
+        // 上一世代：REMOVING 清单 rev10 建立 track，成功 REMOVE 的终态回执 rev100 把屏障抬到 100
+        state.updateView(viewAtEpoch(10L, ProjectionState.REMOVING, REMOVE_RUN, EPOCH));
+        RunOutcome removed = new RunOutcome(new RunIdentity(EPOCH, 1L, REMOVE, REMOVE_RUN),
+            RunPhase.DONE, Status.SUCCESS, ResultDetail.none(), RunCounters.unknown());
+        assertTrue("前置：成功 REMOVE 的终态回执把旧世代屏障抬到 100",
+            state.receipt(Receipt.settled(Operation.REMOVE, 1L, removed, 100L)));
+
+        // 新世代首份含项清单 rev20：经 adoptEpoch 换代（reset 归零屏障）后重新声明存在
+        int nextEpoch = EPOCH + 1;
+        assertTrue("新世代首份清单整份被采纳",
+            state.updateView(viewAtEpoch(20L, ProjectionState.BUILDING, FILL_RUN_2, nextEpoch)));
+        assertTrue("前置：存在性在换代后已重新声明", state.exists(1L));
+
+        // 新世代自己的缺项清单 rev60：只比新世代的号新，远低于上一世代的 100。
+        // 换代若不归零 presenceRevision，这份清单就会被判成"比已知事实旧"，旧 track 永远留在表里
+        assertTrue("缺项清单比上一个清单新，整份会被采纳",
+            state.updateView(new View(Collections.<ProjectionReadout>emptyList(), 60L)));
+        assertFalse("换代归零之后，新世代自己的缺项清单必须能清退旧 track", state.exists(1L));
+        assertEquals("有效清单里也不该再有它", 0, state.effectiveView().getProjections().size());
+        assertEquals("旧 track 必须真的从表里移除", 0, trackCount(state));
+    }
 }
