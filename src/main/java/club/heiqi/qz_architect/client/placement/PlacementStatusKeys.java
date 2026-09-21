@@ -5,6 +5,8 @@ import java.util.Locale;
 import club.heiqi.qz_architect.blueprint.projection.ProjectionState;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.Operation;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.ProgressStage;
+import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.RunPhase;
+import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.RunWait;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.Status;
 
 /**
@@ -90,6 +92,29 @@ public final class PlacementStatusKeys {
      */
     public static String stageKey(ProgressStage stage) {
         return "qz_architect.placement.progress.stage." + stage.name().toLowerCase(Locale.ROOT);
+    }
+
+    /**
+     * 运行相位 → 语言键。
+     *
+     * <p>它与 {@link #stageKey} 回答两个不同的问题：相位说"这次运行整体到哪一步了"，子相位说
+     * "这一步内部在做什么"。两者都来自运行身份，界面因此不必知道作业种类。</p>
+     *
+     * @param phase 运行相位
+     * @return 语言键
+     */
+    public static String runPhaseKey(RunPhase phase) {
+        return "qz_architect.placement.run.phase." + phase.name().toLowerCase(Locale.ROOT);
+    }
+
+    /**
+     * 等待原因 → 语言键。
+     *
+     * @param wait 等待原因
+     * @return 语言键
+     */
+    public static String runWaitKey(RunWait wait) {
+        return "qz_architect.placement.run.wait." + wait.name().toLowerCase(Locale.ROOT);
     }
 
     /**

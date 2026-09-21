@@ -171,9 +171,9 @@ public final class ClientProxy extends CommonProxy {
     }
 
     @Override
-    public void onProjectionProgress(BlueprintPlacementProtocol.Progress progress, int sequence) {
+    public void onProjectionProgress(BlueprintPlacementProtocol.RunSnapshot snapshot, int sequence) {
         if (placementController != null) {
-            placementController.onProjectionProgress(progress, sequence);
+            placementController.onProjectionProgress(snapshot, sequence);
         }
     }
 

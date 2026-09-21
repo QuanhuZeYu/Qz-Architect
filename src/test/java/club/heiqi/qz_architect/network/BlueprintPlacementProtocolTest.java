@@ -3,6 +3,8 @@ package club.heiqi.qz_architect.network;
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotEquals;
+import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
@@ -23,7 +25,12 @@ import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.ShardFrame;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.UploadStatus;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.Operation;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.OperationRequest;
-import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.Progress;
+import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.RunCounters;
+import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.RunIdentity;
+import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.RunOutcome;
+import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.RunPhase;
+import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.RunSnapshot;
+import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.RunWait;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.ProjectionBox;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.ProjectionReadout;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.ExpectedActual;
@@ -677,57 +684,224 @@ public class BlueprintPlacementProtocolTest {
     // ------------------------------------------------------------------ 进度
 
     /**
-     * 进度载荷<b>不含帧头</b>、长度固定。
+     * 进度载荷<b>不含帧头</b>、有界、可丢帧。
      *
-     * <p>它走 realtime 通道：可丢弃、要新鲜度，因此不能带可靠通道那套头部；固定长度让接收侧
-     * 一眼能判出损坏帧。</p>
+     * <p>它走 realtime 通道：可丢弃、要新鲜度，因此不能带可靠通道那套头部。长度从"必须等于某个值"
+     * 改成**上界**：定长把"字段多了少了"变成两端必须同时发版，而上界只需要保证畸形帧进不来——
+     * 尾随字节另有 {@code requireEof} 挡着，所以"≤ 上界"不等于接受垃圾。</p>
+     *
+     * <p>载荷里带的是<b>完整运行身份</b>（世代 + 投影 + 操作 + 批次）：没有它，客户端无法判断
+     * 这一帧属于哪一次运行，上一轮迟到的帧就会被画到这一轮上。</p>
      */
     @Test
-    public void progressPayloadIsFixedSizeAndHeaderless() throws Exception {
-        byte[] payload = BlueprintPlacementProtocol.encodeProgressPayload(new Progress(9L, BlueprintPlacementProtocol.ProgressStage.SNAPSHOT, 512L, 4096L, 0L, true));
-        assertEquals(BlueprintPlacementProtocol.PROGRESS_PAYLOAD_BYTES, payload.length);
-        assertEquals(34, payload.length);
+    public void progressPayloadIsBoundedAndCarriesTheRunIdentity() throws Exception {
+        RunSnapshot snapshot = snapshot(9L, Operation.FILL.getCode(), 3L,
+            BlueprintPlacementProtocol.ProgressStage.SNAPSHOT, 512L, 4096L, RunWait.CHUNKS, 7L);
+        byte[] payload = BlueprintPlacementProtocol.encodeProgressPayload(snapshot);
+        assertTrue("上界是防畸形帧的硬上限",
+            payload.length <= BlueprintPlacementProtocol.PROGRESS_PAYLOAD_MAX_BYTES);
 
-        Progress decoded = BlueprintPlacementProtocol.decodeProgressPayload(payload);
-        assertEquals(9L, decoded.getProjectionId());
+        RunSnapshot decoded = BlueprintPlacementProtocol.decodeProgressPayload(payload);
+        assertEquals(9L, decoded.getIdentity().getProjectionId());
+        assertEquals(EPOCH, decoded.getIdentity().getEpoch());
+        assertEquals(Operation.FILL.getCode(), decoded.getIdentity().getOperation());
+        assertEquals(3L, decoded.getIdentity().getBatchId());
         assertEquals(512L, decoded.getDone());
         assertEquals(4096L, decoded.getTotal());
         assertEquals(BlueprintPlacementProtocol.ProgressStage.SNAPSHOT, decoded.getStage());
-        assertEquals(0L, decoded.getPlaced());
-        assertTrue(decoded.isWaitingForChunks());
+        assertEquals(RunWait.CHUNKS, decoded.getWait());
+        assertEquals(7L, decoded.getWaitedMillis());
+        // 首失败只走可靠通道：可丢帧的读数里它必须是"无载荷"，绝不能悄悄带上
+        assertEquals(ResultDetail.Kind.NONE, decoded.getFirstFailure().getKind());
     }
 
+    /** 相位 / 子相位 / 等待原因 / 处理量 / 计数的非法取值都必须拒收（逐字段判据，不靠定长）。 */
     @Test
-    public void progressRejectsInvalidStageFlagAndCounters() throws Exception {
-        byte[] payload = BlueprintPlacementProtocol.encodeProgressPayload(
-            new Progress(9L, BlueprintPlacementProtocol.ProgressStage.APPLY, 2L, 10L, -1L, false));
+    public void progressRejectsInvalidFields() throws Exception {
+        byte[] payload = BlueprintPlacementProtocol.encodeProgressPayload(snapshot(9L,
+            Operation.FILL.getCode(), 3L, BlueprintPlacementProtocol.ProgressStage.APPLY,
+            2L, 10L, RunWait.NONE, 0L));
+        // 布局：身份 24（世代 4 + 投影 8 + 操作 4 + 批次 8）→ 相位 24、子相位 25、段序号 26、
+        //      处理量 30、总量 38、等待原因 46、等待时长 47、计数 55
+        byte[] badPhase = payload.clone();
+        badPhase[24] = (byte) 255;
+        assertThrows(IOException.class, () -> BlueprintPlacementProtocol.decodeProgressPayload(badPhase));
         byte[] badStage = payload.clone();
-        badStage[8] = (byte) 255;
+        badStage[25] = (byte) 255;
         assertThrows(IOException.class, () -> BlueprintPlacementProtocol.decodeProgressPayload(badStage));
-        byte[] badFlag = payload.clone();
-        badFlag[badFlag.length - 1] = 2;
-        assertThrows(IOException.class, () -> BlueprintPlacementProtocol.decodeProgressPayload(badFlag));
+        byte[] badWait = payload.clone();
+        badWait[46] = (byte) 255;
+        assertThrows(IOException.class, () -> BlueprintPlacementProtocol.decodeProgressPayload(badWait));
         byte[] negativeDone = payload.clone();
-        negativeDone[9] = (byte) 255;
+        negativeDone[30] = (byte) 0x80;
         assertThrows(IOException.class, () -> BlueprintPlacementProtocol.decodeProgressPayload(negativeDone));
-        assertThrows(IllegalArgumentException.class, () -> new Progress(
-            9L, BlueprintPlacementProtocol.ProgressStage.SNAPSHOT, 2L, 10L, 1L, false));
+        byte[] unknownCounter = payload.clone();
+        unknownCounter[55] = (byte) 0xFF;
+        unknownCounter[62] = (byte) 0xFE;
+        assertThrows(IOException.class, () -> BlueprintPlacementProtocol.decodeProgressPayload(unknownCounter));
+
+        // 构造侧同样拦：未知计数只允许 -1
+        assertThrows(IllegalArgumentException.class,
+            () -> new RunCounters(-2L, RunCounters.UNKNOWN, RunCounters.UNKNOWN));
+        assertThrows(IllegalArgumentException.class,
+            () -> new RunSnapshot(new RunIdentity(EPOCH, 9L, Operation.FILL.getCode(), 1L),
+                RunPhase.INSTALLING, BlueprintPlacementProtocol.ProgressStage.APPLY, -1,
+                5L, 4L, RunWait.NONE, 0L, RunCounters.unknown(), ResultDetail.none()));
+
         for (BlueprintPlacementProtocol.ProgressStage phase : BlueprintPlacementProtocol.ProgressStage.values()) {
-            Progress decoded = BlueprintPlacementProtocol.decodeProgressPayload(
-                BlueprintPlacementProtocol.encodeProgressPayload(new Progress(
-                    9L, phase, 3_000_000_000L, 4_000_000_000L, phase.isPreparing() ? 0 : -1, true)));
+            RunSnapshot decoded = BlueprintPlacementProtocol.decodeProgressPayload(
+                BlueprintPlacementProtocol.encodeProgressPayload(snapshot(9L, Operation.FILL.getCode(), 3L,
+                    phase, 3_000_000_000L, 4_000_000_000L, RunWait.NONE, 0L)));
             assertEquals(phase, decoded.getStage());
             assertEquals(3_000_000_000L, decoded.getDone());
             assertEquals(4_000_000_000L, decoded.getTotal());
         }
     }
 
-    /** 长度不符的进度载荷必须拒绝。 */
+    /** 超长载荷、空载荷与尾随字节都必须拒绝。 */
     @Test
-    public void progressPayloadRejectsWrongLength() {
-        assertThrows(IOException.class, ()
-            -> BlueprintPlacementProtocol.decodeProgressPayload(new byte[BlueprintPlacementProtocol.PROGRESS_PAYLOAD_BYTES - 1]));
+    public void progressPayloadRejectsOverlongAndTrailingBytes() throws Exception {
+        assertThrows(IOException.class, () -> BlueprintPlacementProtocol.decodeProgressPayload(
+            new byte[BlueprintPlacementProtocol.PROGRESS_PAYLOAD_MAX_BYTES + 1]));
         assertThrows(IOException.class, () -> BlueprintPlacementProtocol.decodeProgressPayload(null));
+
+        byte[] payload = BlueprintPlacementProtocol.encodeProgressPayload(snapshot(9L,
+            Operation.FILL.getCode(), 3L, BlueprintPlacementProtocol.ProgressStage.APPLY,
+            2L, 10L, RunWait.NONE, 0L));
+        byte[] trailing = new byte[payload.length + 1];
+        System.arraycopy(payload, 0, trailing, 0, payload.length);
+        assertThrows("尾随字节意味着两端对载荷长度的理解不一致", IOException.class,
+            () -> BlueprintPlacementProtocol.decodeProgressPayload(trailing));
+    }
+
+    /**
+     * <b>视图必须带上在途运行，且首失败随可靠视图完整往返</b>。
+     *
+     * <p>realtime 载荷刻意不带首失败（可丢帧的通道不承担"必须到达"），所以"断线重连后查询"要能拿到
+     * 现场，就只能靠视图这一路——这条用例同时钉住两件事：视图里的 run 不为空，以及首失败原载荷
+     * 在新消息族里往返之后仍然完整（原始码 / 阶段 / 坐标）。</p>
+     */
+    @Test
+    public void viewCarriesTheRunSnapshotWithItsFirstFailure() throws Exception {
+        RunSnapshot run = new RunSnapshot(new RunIdentity(EPOCH, 9L, Operation.FILL.getCode(), 3L),
+            RunPhase.ROLLING_BACK, BlueprintPlacementProtocol.ProgressStage.ROLLBACK_FINALIZE, 2,
+            5L, 10L, RunWait.CHUNKS, 250L,
+            new RunCounters(4L, RunCounters.UNKNOWN, 1L),
+            ResultDetail.failure(new FirstFailure(Status.CONFLICT, ProgressStage.APPLY), 1, 64, -2));
+        ProjectionReadout readout = new ProjectionReadout(
+            9L, "owner", ProjectionState.BUILDING, 0, 0, 64, 0, null,
+            OrthogonalTransform.identity(), null, 5L, 10L, false,
+            java.util.Collections.<ProjectionReadout.MaterialLine>emptyList(), run);
+
+        View decoded = BlueprintPlacementProtocol.decodeView(BlueprintPlacementProtocol.encodeView(
+            new View(java.util.Collections.singletonList(readout))));
+
+        RunSnapshot shipped = decoded.getProjections().get(0).getRun();
+        assertNotNull("在途运行必须随视图下发", shipped);
+        assertEquals(9L, shipped.getIdentity().getProjectionId());
+        assertEquals(EPOCH, shipped.getIdentity().getEpoch());
+        assertEquals(Operation.FILL.getCode(), shipped.getIdentity().getOperation());
+        assertEquals(3L, shipped.getIdentity().getBatchId());
+        assertEquals(RunPhase.ROLLING_BACK, shipped.getPhase());
+        assertEquals(BlueprintPlacementProtocol.ProgressStage.ROLLBACK_FINALIZE, shipped.getStage());
+        assertEquals(2, shipped.getSegmentIndex());
+        assertEquals(RunWait.CHUNKS, shipped.getWait());
+        assertEquals(250L, shipped.getWaitedMillis());
+        assertEquals(4L, shipped.getCounters().getCharged());
+        assertEquals(RunCounters.UNKNOWN, shipped.getCounters().getPlaced());
+        assertEquals(1L, shipped.getCounters().getLost());
+        FirstFailure root = shipped.getFirstFailure().getFailure();
+        assertNotNull("首失败必须随可靠视图往返", root);
+        assertEquals(Status.CONFLICT, root.getOriginalStatus());
+        assertEquals(ProgressStage.APPLY, root.getStage());
+        assertEquals(1, shipped.getFirstFailure().getX());
+        assertEquals(64, shipped.getFirstFailure().getY());
+        assertEquals(-2, shipped.getFirstFailure().getZ());
+    }
+
+    /** 没有在途运行时视图项的运行位必须为空，而不是伪造一个运行。 */
+    @Test
+    public void viewOmitsTheRunWhenNothingIsInFlight() throws Exception {
+        ProjectionReadout idle = new ProjectionReadout(
+            9L, "owner", ProjectionState.MARKED, 0, 0, 64, 0, null,
+            OrthogonalTransform.identity(), null, 0L, 0L, false,
+            java.util.Collections.<ProjectionReadout.MaterialLine>emptyList(), null);
+        View decoded = BlueprintPlacementProtocol.decodeView(BlueprintPlacementProtocol.encodeView(
+            new View(java.util.Collections.singletonList(idle))));
+        assertNull(decoded.getProjections().get(0).getRun());
+    }
+
+    /**
+     * <b>受理帧 / 终态帧 / 拒绝帧是三类不同事件</b>：受理带身份不带终态，终态两者同源，
+     * 拒绝两者都不带。混为一谈时，玩家发出一次被拒的重复填充就会以为当前运行已经结束。
+     */
+    @Test
+    public void receiptDistinguishesAcceptanceOutcomeAndRejection() throws Exception {
+        RunIdentity identity = new RunIdentity(EPOCH, 9L, Operation.FILL.getCode(), 3L);
+
+        Receipt accepted = receiptOf(Receipt.accepted(Operation.FILL, Status.SUCCESS, 9L, identity));
+        assertEquals(identity, accepted.getRun());
+        assertNull("受理帧没有终态", accepted.getOutcome());
+        assertFalse(accepted.isSettled());
+
+        RunOutcome outcome = new RunOutcome(identity, RunPhase.FAILED, Status.ROLLBACK_FAILED,
+            ResultDetail.failure(new FirstFailure(Status.CONFLICT, ProgressStage.APPLY), 1, 64, -2),
+            new RunCounters(7L, RunCounters.UNKNOWN, RunCounters.UNKNOWN));
+        Receipt settled = receiptOf(Receipt.settled(Operation.FILL, 9L, outcome));
+        assertEquals("终态帧的运行身份与终态同源", identity, settled.getRun());
+        assertEquals(identity, settled.getOutcome().getIdentity());
+        assertEquals(RunPhase.FAILED, settled.getOutcome().getPhase());
+        assertEquals(Status.ROLLBACK_FAILED, settled.getOutcome().getStatus());
+        assertEquals(7L, settled.getOutcome().getCounters().getCharged());
+        assertEquals(Status.CONFLICT,
+            settled.getOutcome().getDetail().getFailure().getOriginalStatus());
+        assertEquals(64, settled.getOutcome().getDetail().getY());
+        assertTrue(settled.isSettled());
+
+        Receipt rejected = receiptOf(Receipt.operated(Operation.FILL, Status.STATE_NOT_ALLOWED, 9L));
+        assertNull("被拒绝的请求不产生运行", rejected.getRun());
+        assertNull(rejected.getOutcome());
+    }
+
+    /** 终态只有终态相位、且 status/detail 必须与回执同一份——两处各写一份就会同帧自相矛盾。 */
+    @Test
+    public void receiptAndOutcomeRejectInconsistentConstruction() {
+        RunIdentity identity = new RunIdentity(EPOCH, 9L, Operation.FILL.getCode(), 3L);
+        assertThrows(IllegalArgumentException.class, () -> new RunOutcome(
+            identity, RunPhase.INSTALLING, Status.SUCCESS, ResultDetail.none(), RunCounters.unknown()));
+        RunOutcome outcome = new RunOutcome(identity, RunPhase.DONE, Status.SUCCESS,
+            ResultDetail.none(), RunCounters.unknown());
+        // 结果码与终态不一致
+        assertThrows(IllegalArgumentException.class, () -> new Receipt(
+            Operation.FILL, Status.PLACEMENT_FAILED, 9L, 0L, ResultDetail.none(), identity, outcome, true));
+        // 运行身份与终态不属于同一次运行
+        assertThrows(IllegalArgumentException.class, () -> new Receipt(
+            Operation.FILL, Status.SUCCESS, 9L, 0L, ResultDetail.none(),
+            new RunIdentity(EPOCH, 10L, Operation.FILL.getCode(), 3L), outcome, true));
+    }
+
+    /** 未知计数（-1）必须与 0 区分开：界面据此显示"未统计"而不是"一个都没建成"。 */
+    @Test
+    public void unknownCountersStayDistinctFromZeroAcrossTheWire() throws Exception {
+        RunSnapshot snapshot = new RunSnapshot(new RunIdentity(EPOCH, 9L, Operation.FILL.getCode(), 3L),
+            RunPhase.INSTALLING, BlueprintPlacementProtocol.ProgressStage.APPLY, -1, 2L, 10L,
+            RunWait.NONE, 0L, new RunCounters(4L, RunCounters.UNKNOWN, RunCounters.UNKNOWN),
+            ResultDetail.none());
+        RunCounters decoded = BlueprintPlacementProtocol.decodeProgressPayload(
+            BlueprintPlacementProtocol.encodeProgressPayload(snapshot)).getCounters();
+        assertEquals(4L, decoded.getCharged());
+        assertEquals(RunCounters.UNKNOWN, decoded.getPlaced());
+        assertNotEquals("未知不是 0", 0L, decoded.getPlaced());
+        assertEquals(RunCounters.UNKNOWN, decoded.getLost());
+    }
+
+    private static final int EPOCH = 7;
+
+    private static RunSnapshot snapshot(long projectionId, int operation, long batch,
+        BlueprintPlacementProtocol.ProgressStage stage, long done, long total, RunWait wait, long waited) {
+        return new RunSnapshot(new RunIdentity(EPOCH, projectionId, operation, batch),
+            RunPhase.INSTALLING, stage, -1, done, total, wait, waited,
+            RunCounters.unknown(), ResultDetail.none());
     }
 
     // ------------------------------------------------------------------ 帧校验

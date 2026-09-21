@@ -88,8 +88,16 @@ public final class BlueprintPlacementProtocol {
     /** 归属者显示名的 UTF-8 字节上限。 */
     public static final int OWNER_NAME_MAX_BYTES = 64;
 
-    /** realtime 读数：投影 id、阶段、阶段已处理/总量、实际放置量、区块等待标记。 */
-    public static final int PROGRESS_PAYLOAD_BYTES = 34;
+    /**
+     * realtime 进度载荷的字节上界（不含帧头）。
+     *
+     * <p>取代原来的<b>定长承诺</b>：定长把"字段多了少了"变成两端必须同时发版，而上界只需要保证
+     * 畸形帧进不来。<b>尾随字节仍被拒绝</b>（解码末尾 {@code requireEof}），所以"≤ 上界"不等于接受垃圾。</p>
+     *
+     * <p>当前子集实际 79 字节：身份 24（世代 4 + 投影 8 + 操作 4 + 批次 8）+ 相位 1 + 子相位 1
+     * + 段序号 4 + 处理量 16 + 等待原因 1 + 等待时长 8 + 计数 24。上界为后续字段留出余量。</p>
+     */
+    public static final int PROGRESS_PAYLOAD_MAX_BYTES = 128;
 
     private static final Charset UTF_8 = Charset.forName("UTF-8");
 
@@ -993,7 +1001,14 @@ public final class BlueprintPlacementProtocol {
         }
     }
 
-    /** 创建或操作的唯一回执。 */
+    /**
+     * 创建或操作的唯一回执。
+     *
+     * <p><b>"受理拒绝"与"运行终态"是两类事件</b>：受理帧带 {@code run}、不带 {@code outcome}；
+     * 运行终态帧两者都带且必须同源；被拒绝的请求（状态不允许 / 批次过期 / 投影不存在）两者都不带——
+     * 它回答的是"你这次请求没被接下"，而不是"那次正在跑的运行结束了"。混为一谈时，玩家发出一次
+     * 被拒的重复填充就会以为当前建造已经结束。</p>
+     */
     public static final class Receipt {
 
         private final Operation operation;
@@ -1001,6 +1016,10 @@ public final class BlueprintPlacementProtocol {
         private final long projectionId;
         private final long requestId;
         private final ResultDetail detail;
+        /** 这次回执归属的运行；null ＝ 该回执不产生运行（创建 / 拒绝 / 不产生运行的即时操作）。 */
+        private final RunIdentity run;
+        /** 运行终态；null ＝ 这不是"某次运行的终态帧"。 */
+        private final RunOutcome outcome;
         /**
          * 这一帧是<b>受理答复</b>还是<b>终态答复</b>。
          *
@@ -1036,11 +1055,46 @@ public final class BlueprintPlacementProtocol {
             long requestId,
             ResultDetail detail,
             boolean settled) {
+            this(operation, status, projectionId, requestId, detail, null, null, settled);
+        }
+
+        /**
+         * 带运行身份与终态的构造器。
+         *
+         * <p><b>"必须一致"由构造器强制，而不是靠调用方自觉</b>：终态帧的 {@code status} 与
+         * {@code detail} 必须与 {@code outcome} 里的是<b>同一份</b>（引用相等）。两处各写一份时，
+         * 迟早会出现"回执说放置失败、终态说回滚失败"这种同帧自相矛盾。</p>
+         *
+         * @param run     这次运行的身份；{@code outcome} 非 null 时不可为 null
+         * @param outcome 运行终态；null ＝ 受理帧或"不产生运行"的回执
+         */
+        public Receipt(
+            Operation operation,
+            Status status,
+            long projectionId,
+            long requestId,
+            ResultDetail detail,
+            RunIdentity run,
+            RunOutcome outcome,
+            boolean settled) {
+            ResultDetail resolved = detail == null ? ResultDetail.none() : detail;
+            if (outcome != null) {
+                if (run == null || !run.sameRun(outcome.getIdentity())) {
+                    throw new IllegalArgumentException(
+                        "Receipt outcome must belong to the receipt's own run");
+                }
+                if (status != outcome.getStatus() || resolved != outcome.getDetail()) {
+                    throw new IllegalArgumentException(
+                        "Receipt terminal status and detail must come from the same outcome");
+                }
+            }
             this.operation = Objects.requireNonNull(operation, "operation");
             this.status = Objects.requireNonNull(status, "status");
             this.projectionId = projectionId;
             this.requestId = requestId;
-            this.detail = detail == null ? ResultDetail.none() : detail;
+            this.detail = resolved;
+            this.run = run;
+            this.outcome = outcome;
             this.settled = settled;
         }
 
@@ -1057,11 +1111,35 @@ public final class BlueprintPlacementProtocol {
         /**
          * 操作终态回执的便捷构造：这次填充最终是什么结果。
          *
+         * <p><b>不产生运行</b>（即时操作、或执行器还没建立身份时的收口）——需要运行身份的终态请用
+         * {@link #settled(Operation, long, RunOutcome)}。</p>
+         *
          * @param detail 定位载荷；无定位时用 {@link ResultDetail#none()}
          */
         public static Receipt settled(
             Operation operation, Status status, long projectionId, ResultDetail detail) {
             return new Receipt(operation, status, projectionId, 0L, detail, true);
+        }
+
+        /**
+         * 受理回执：请求已被接下，这次运行的身份就此确定。
+         *
+         * @param run 运行身份（不可为 null——"被受理"与"有身份"是同一件事）
+         */
+        public static Receipt accepted(
+            Operation operation, Status status, long projectionId, RunIdentity run) {
+            return new Receipt(operation, status, projectionId, 0L, ResultDetail.none(),
+                Objects.requireNonNull(run, "run"), null, false);
+        }
+
+        /**
+         * 运行终态回执：{@code status} 与 {@code detail} <b>由 outcome 同源带出</b>，
+         * 调用方不可能分别写两份（构造器还会再校验一次引用相等）。
+         */
+        public static Receipt settled(Operation operation, long projectionId, RunOutcome outcome) {
+            RunOutcome terminal = Objects.requireNonNull(outcome, "outcome");
+            return new Receipt(operation, terminal.getStatus(), projectionId, 0L, terminal.getDetail(),
+                terminal.getIdentity(), terminal, true);
         }
 
         public Operation getOperation() {
@@ -1082,6 +1160,16 @@ public final class BlueprintPlacementProtocol {
 
         public ResultDetail getDetail() {
             return detail;
+        }
+
+        /** @return 这次回执归属的运行；null ＝ 该回执不产生运行（创建 / 拒绝 / 即时操作） */
+        public RunIdentity getRun() {
+            return run;
+        }
+
+        /** @return 运行终态；null ＝ 这不是"某次运行的终态帧" */
+        public RunOutcome getOutcome() {
+            return outcome;
         }
 
         /** @return 是否终态答复（false = 受理答复，见 {@link #settled} 字段） */
@@ -1217,6 +1305,8 @@ public final class BlueprintPlacementProtocol {
         private final long total;
         private final boolean truncated;
         private final List<MaterialLine> materials;
+        /** 该投影当前在途运行的快照；null ＝ 现在没有在途运行。 */
+        private final RunSnapshot run;
 
         /**
          * @param box       投影在世界里的范围；null ＝ 服务端暂时算不出（不画框，读数照旧）
@@ -1241,6 +1331,29 @@ public final class BlueprintPlacementProtocol {
             long total,
             boolean truncated,
             List<MaterialLine> materials) {
+            this(id, ownerName, state, dimension, originX, originY, originZ, box, transform, layer,
+                done, total, truncated, materials, null);
+        }
+
+        /**
+         * @param run 该投影当前在途运行的快照；null ＝ 现在没有在途运行（终止态、或作业还没建立身份）
+         */
+        public ProjectionReadout(
+            long id,
+            String ownerName,
+            ProjectionState state,
+            int dimension,
+            int originX,
+            int originY,
+            int originZ,
+            ProjectionBox box,
+            OrthogonalTransform transform,
+            LayerSpan layer,
+            long done,
+            long total,
+            boolean truncated,
+            List<MaterialLine> materials,
+            RunSnapshot run) {
             this.id = id;
             this.ownerName = Objects.requireNonNull(ownerName, "ownerName");
             this.state = Objects.requireNonNull(state, "state");
@@ -1255,6 +1368,7 @@ public final class BlueprintPlacementProtocol {
             this.total = total;
             this.truncated = truncated;
             this.materials = Collections.unmodifiableList(new ArrayList<MaterialLine>(materials));
+            this.run = run;
         }
 
         public long getId() {
@@ -1314,6 +1428,11 @@ public final class BlueprintPlacementProtocol {
         public List<MaterialLine> getMaterials() {
             return materials;
         }
+
+        /** @return 该投影当前在途运行的快照；null ＝ 现在没有在途运行 */
+        public RunSnapshot getRun() {
+            return run;
+        }
     }
 
     /**
@@ -1367,36 +1486,393 @@ public final class BlueprintPlacementProtocol {
         }
     }
 
-    /** 阶段内处理读数；不能相加成总体百分比，回滚处理量也不是成功恢复量。 */
-    public static final class Progress {
-        private final long projectionId;
-        private final ProgressStage stage;
-        private final long done;
-        private final long total;
-        private final long placed;
-        private final boolean waitingForChunks;
+    /**
+     * 一次已受理变更操作的**运行身份**。
+     *
+     * <p><b>为什么需要它</b>：进度走可丢帧的 realtime 通道，而同一份投影可以被连续填充多次。
+     * 没有身份时，上一轮迟到的帧会被画到这一轮上——玩家看到"已经建到 80%"这种假象。
+     * 身份把"这条读数属于哪一次运行"变成可判定的事实，而不是靠时间先后猜。</p>
+     *
+     * <p><b>比较规则由两端共用</b>：{@code epoch} 不同即"不是同一次服务端会话的读数"，<b>不得互相比较</b>
+     * ——进程重启后序号水位没有可比性；同 {@code epoch} 下按 {@code (batchId, operation)} 判新旧，
+     * 因为同一份投影可以先 BUILD 后 REMOVE，只有 {@code batchId} 分不出这两类运行。</p>
+     */
+    public static final class RunIdentity {
 
-        /** placed 为 -1 表示执行器没有真实放置计数，不能拿扫描量或待修改量冒充。 */
-        public Progress(long projectionId, ProgressStage stage, long done, long total,
-            long placed, boolean waitingForChunks) {
-            if (projectionId <= 0 || done < 0 || total < done || placed < -1
-                || (stage != null && stage.isPreparing() && placed != 0)) {
-                throw new IllegalArgumentException("Invalid projection progress counters");
+        private final int epoch;
+        private final long projectionId;
+        private final int operation;
+        private final long batchId;
+
+        /**
+         * @param epoch        服务端世代（进程重启即变）
+         * @param projectionId 投影 id（必须为正）
+         * @param operation    {@link Operation#getCode()}：同一次运行由哪类操作发起
+         * @param batchId      该运行的批次号；FILL 用请求批次，REMOVE / MOVE 为 0（它们不是批式操作）
+         */
+        public RunIdentity(int epoch, long projectionId, int operation, long batchId) {
+            if (projectionId <= 0L) {
+                throw new IllegalArgumentException("Run identity needs a positive projection id");
             }
+            if (batchId < 0L) {
+                throw new IllegalArgumentException("Run batch id must not be negative: " + batchId);
+            }
+            this.epoch = epoch;
             this.projectionId = projectionId;
-            this.stage = Objects.requireNonNull(stage, "stage");
-            this.done = done;
-            this.total = total;
-            this.placed = placed;
-            this.waitingForChunks = waitingForChunks;
+            this.operation = operation;
+            this.batchId = batchId;
         }
 
-        public long getProjectionId() { return projectionId; }
-        public ProgressStage getStage() { return stage; }
-        public long getDone() { return done; }
-        public long getTotal() { return total; }
-        public long getPlaced() { return placed; }
-        public boolean isWaitingForChunks() { return waitingForChunks; }
+        public int getEpoch() {
+            return epoch;
+        }
+
+        public long getProjectionId() {
+            return projectionId;
+        }
+
+        public int getOperation() {
+            return operation;
+        }
+
+        public long getBatchId() {
+            return batchId;
+        }
+
+        /**
+         * @param other 另一条读数携带的身份；null 视为不同运行
+         * @return 是否同一次运行
+         */
+        public boolean sameRun(RunIdentity other) {
+            return other != null
+                && epoch == other.epoch
+                && projectionId == other.projectionId
+                && operation == other.operation
+                && batchId == other.batchId;
+        }
+
+        @Override
+        public boolean equals(Object other) {
+            return this == other
+                || other instanceof RunIdentity && sameRun((RunIdentity) other);
+        }
+
+        @Override
+        public int hashCode() {
+            int result = epoch;
+            result = 31 * result + (int) (projectionId ^ (projectionId >>> 32));
+            result = 31 * result + operation;
+            result = 31 * result + (int) (batchId ^ (batchId >>> 32));
+            return result;
+        }
+
+        @Override
+        public String toString() {
+            return "run[epoch=" + epoch + ", projection=" + projectionId
+                + ", operation=" + operation + ", batch=" + batchId + "]";
+        }
+    }
+
+    /**
+     * 运行生命周期：跨作业种类的统一相位，wire 显式码不依赖枚举顺序。
+     *
+     * <p><b>它不等于任何一种作业的内部相位</b>——BUILD 的 PREFLIGHT/SNAPSHOT、REMOVE 的准备、
+     * MOVE 的搬运都投影到这张表上，客户端因此不必知道每种作业自己的相位名。子相位仍走
+     * {@link ProgressStage}，两者一起到达客户端。</p>
+     *
+     * <p>{@code COMPLETE_WITH_SKIPS} / {@code PARTIAL_ERROR} / {@code INTERRUPTED} 本批<b>没有产生点</b>
+     * ——它们是"保留已建现场"这一族终态，要等执行语义切换的那一批才会被执行器产生。
+     * 这里先定义是因为客户端界面与文案要一次性定型，不能等到那时再改第二遍协议。</p>
+     */
+    public enum RunPhase {
+        /** 已受理、尚未推进。 */
+        ACCEPTED(1),
+        /** 读世界：BUILD 的预检/快照、REMOVE/MOVE 的准备相位。 */
+        PREPARING(2),
+        /** 写世界：BUILD 的安装、REMOVE 的清扫、MOVE 的搬运。 */
+        INSTALLING(3),
+        /** 收口：写入收尾、校验与刷新。 */
+        FINALIZING(4),
+        /** 回滚链（四个 {@code ROLLBACK_*} 相位）。 */
+        ROLLING_BACK(5),
+        /** 暂停（例如缺料等待继续填充）。 */
+        PAUSED(6),
+        /** 成功终态。 */
+        DONE(7),
+        /** 失败终态。 */
+        FAILED(8),
+        /** 取消 / 接管 / 停机放弃终态。 */
+        CANCELLED(9),
+        /** 成功但有整组跳过（本批不产生）。 */
+        COMPLETE_WITH_SKIPS(10),
+        /** 硬失败保留已建现场（本批不产生）。 */
+        PARTIAL_ERROR(11),
+        /** 被取消/接管且保留已建现场（本批不产生）。 */
+        INTERRUPTED(12);
+
+        private final int code;
+
+        RunPhase(int code) {
+            this.code = code;
+        }
+
+        /** @return 跨端显式码 */
+        public int getCode() {
+            return code;
+        }
+
+        /** @return 是否是终态相位（不会再推进，也不会再有新的进度读数） */
+        public boolean isTerminal() {
+            return this == DONE || this == FAILED || this == CANCELLED
+                || this == COMPLETE_WITH_SKIPS || this == PARTIAL_ERROR || this == INTERRUPTED;
+        }
+
+        private static RunPhase decode(int code) throws IOException {
+            for (RunPhase phase : values()) {
+                if (phase.code == code) return phase;
+            }
+            throw new IOException("Unknown projection run phase: " + code);
+        }
+    }
+
+    /** 运行当前在等什么；等待时长由服务端算好下发（两端时钟不同源，不传时刻）。 */
+    public enum RunWait {
+        NONE(0),
+        /** 区块供给未就绪。 */
+        CHUNKS(1),
+        /** 材料不足（本批只定义，2B 的缺料暂停才产生）。 */
+        MATERIALS(2);
+
+        private final int code;
+
+        RunWait(int code) {
+            this.code = code;
+        }
+
+        /** @return 跨端显式码 */
+        public int getCode() {
+            return code;
+        }
+
+        private static RunWait decode(int code) throws IOException {
+            for (RunWait wait : values()) {
+                if (wait.code == code) return wait;
+            }
+            throw new IOException("Unknown projection run wait reason: " + code);
+        }
+    }
+
+    /**
+     * 运行计数：{@code charged / placed / lost}。
+     *
+     * <p><b>单位不同，客户端不得相加</b>：{@code charged} 是材料件数（身份账），{@code placed} 是
+     * 成功安装的格数，{@code lost} 是失败尝试里已消费但未成品的件数。</p>
+     *
+     * <p>{@link #UNKNOWN}（{@code -1}）表示执行器给不出这个数：例如现执行器没有真实的成品计数，
+     * 拿扫描量或 SNAPSHOT 的待修改数冒充会让玩家以为"已建成 N 格"。<b>未知与 0 是两件事</b>，
+     * 界面必须分开显示。</p>
+     */
+    public static final class RunCounters {
+
+        /** 未知计数。 */
+        public static final long UNKNOWN = -1L;
+
+        private static final RunCounters ALL_UNKNOWN =
+            new RunCounters(UNKNOWN, UNKNOWN, UNKNOWN);
+
+        private final long charged;
+        private final long placed;
+        private final long lost;
+
+        /**
+         * @param charged 本运行已消费的材料件数；< 0 表示未知
+         * @param placed  已成功安装的格数；< 0 表示未知
+         * @param lost    已消费但未成品的件数；< 0 表示未知
+         */
+        public RunCounters(long charged, long placed, long lost) {
+            if (charged < UNKNOWN || placed < UNKNOWN || lost < UNKNOWN) {
+                throw new IllegalArgumentException("Run counters below the unknown marker: "
+                    + charged + "/" + placed + "/" + lost);
+            }
+            this.charged = charged;
+            this.placed = placed;
+            this.lost = lost;
+        }
+
+        /** @return 三项全未知 */
+        public static RunCounters unknown() {
+            return ALL_UNKNOWN;
+        }
+
+        public long getCharged() {
+            return charged;
+        }
+
+        public long getPlaced() {
+            return placed;
+        }
+
+        public long getLost() {
+            return lost;
+        }
+    }
+
+    /**
+     * 一次运行的观测快照。
+     *
+     * <p><b>它不含材料明细</b>：材料是投影资产（清单 ∪ 容器按身份取并集，跨运行存在，取消投影时仍要看），
+     * 留在 {@link ProjectionReadout}；这里只表达"这次运行对它们的占用"（{@link RunCounters}）。
+     * 资产读数与运行读数的生命周期不同，混在一个结构里迟早会有人拿它当资产。</p>
+     *
+     * <p>realtime 通道发的是它的<b>可丢帧子集</b>（见 {@link #encodeProgressPayload}）：
+     * 首失败只走可靠通道（终态回执与视图），可丢帧的读数不承担"必须到达"的语义。</p>
+     */
+    public static final class RunSnapshot {
+
+        private final RunIdentity identity;
+        private final RunPhase phase;
+        private final ProgressStage stage;
+        private final int segmentIndex;
+        private final long done;
+        private final long total;
+        private final RunWait wait;
+        private final long waitedMillis;
+        private final RunCounters counters;
+        private final ResultDetail firstFailure;
+
+        /**
+         * @param stage          子相位；该相位没有子相位时为 null
+         * @param segmentIndex   当前段序号；{@code -1} 表示尚无当前段（本批恒为 -1）
+         * @param firstFailure   首失败载荷；无失败时用 {@link ResultDetail#none()}
+         */
+        public RunSnapshot(
+            RunIdentity identity,
+            RunPhase phase,
+            ProgressStage stage,
+            int segmentIndex,
+            long done,
+            long total,
+            RunWait wait,
+            long waitedMillis,
+            RunCounters counters,
+            ResultDetail firstFailure) {
+            if (segmentIndex < -1) {
+                throw new IllegalArgumentException("Segment index below the absent marker: " + segmentIndex);
+            }
+            if (done < 0L || total < done) {
+                throw new IllegalArgumentException("Invalid run counters: " + done + "/" + total);
+            }
+            if (waitedMillis < 0L) {
+                throw new IllegalArgumentException("Waited millis must not be negative: " + waitedMillis);
+            }
+            this.identity = Objects.requireNonNull(identity, "identity");
+            this.phase = Objects.requireNonNull(phase, "phase");
+            this.stage = stage;
+            this.segmentIndex = segmentIndex;
+            this.done = done;
+            this.total = total;
+            this.wait = Objects.requireNonNull(wait, "wait");
+            this.waitedMillis = waitedMillis;
+            this.counters = Objects.requireNonNull(counters, "counters");
+            this.firstFailure = firstFailure == null ? ResultDetail.none() : firstFailure;
+        }
+
+        public RunIdentity getIdentity() {
+            return identity;
+        }
+
+        public RunPhase getPhase() {
+            return phase;
+        }
+
+        /** @return 子相位；无子相位时为 null */
+        public ProgressStage getStage() {
+            return stage;
+        }
+
+        /** @return 当前段序号；{@code -1} ＝ 尚无当前段 */
+        public int getSegmentIndex() {
+            return segmentIndex;
+        }
+
+        public long getDone() {
+            return done;
+        }
+
+        public long getTotal() {
+            return total;
+        }
+
+        public RunWait getWait() {
+            return wait;
+        }
+
+        /** @return 当前连续等待已持续的毫秒数 */
+        public long getWaitedMillis() {
+            return waitedMillis;
+        }
+
+        public RunCounters getCounters() {
+            return counters;
+        }
+
+        /** @return 首失败载荷；无失败时为 {@link ResultDetail#none()} */
+        public ResultDetail getFirstFailure() {
+            return firstFailure;
+        }
+    }
+
+    /**
+     * 一次运行的终态结论。
+     *
+     * <p><b>它与受理答复是两类事件</b>：受理帧回答"请求被接下了"，终态帧回答"这次运行最终怎么了"。
+     * 请求被拒绝（状态不允许 / 批次过期 / 投影不存在）<b>不产生运行</b>，因此既没有身份也没有终态——
+     * 这正是玩家不会把"这次请求被拒"误读成"正在跑的那次运行结束了"的原因。</p>
+     */
+    public static final class RunOutcome {
+
+        private final RunIdentity identity;
+        private final RunPhase phase;
+        private final Status status;
+        private final ResultDetail detail;
+        private final RunCounters counters;
+
+        /**
+         * @param phase   终态相位（{@link RunPhase#isTerminal()} 必须为真）
+         * @param status  原始终态码
+         * @param detail  首失败原载荷；无失败时用 {@link ResultDetail#none()}
+         */
+        public RunOutcome(
+            RunIdentity identity, RunPhase phase, Status status, ResultDetail detail, RunCounters counters) {
+            this.identity = Objects.requireNonNull(identity, "identity");
+            this.phase = Objects.requireNonNull(phase, "phase");
+            if (!phase.isTerminal()) {
+                throw new IllegalArgumentException("Run outcome needs a terminal phase, got " + phase);
+            }
+            this.status = Objects.requireNonNull(status, "status");
+            this.detail = detail == null ? ResultDetail.none() : detail;
+            this.counters = Objects.requireNonNull(counters, "counters");
+        }
+
+        public RunIdentity getIdentity() {
+            return identity;
+        }
+
+        public RunPhase getPhase() {
+            return phase;
+        }
+
+        public Status getStatus() {
+            return status;
+        }
+
+        public ResultDetail getDetail() {
+            return detail;
+        }
+
+        public RunCounters getCounters() {
+            return counters;
+        }
     }
 
     /**
@@ -1678,15 +2154,20 @@ public final class BlueprintPlacementProtocol {
         output.writeInt(receipt.getStatus().getCode());
         output.writeLong(receipt.getProjectionId());
         output.writeLong(receipt.getRequestId());
-        ResultDetail detail = receipt.getDetail();
-        output.writeByte(detailKindCode(detail.getKind()));
-        output.writeInt(detail.getX());
-        output.writeInt(detail.getY());
-        output.writeInt(detail.getZ());
-        if (detail.getKind() == ResultDetail.Kind.FAILURE) {
-            writeFirstFailure(output, detail);
-        }
+        writeDetailPayload(output, receipt.getDetail());
         output.writeByte(receipt.isSettled() ? 1 : 0);
+        RunIdentity run = receipt.getRun();
+        RunOutcome outcome = receipt.getOutcome();
+        output.writeByte((run != null ? RECEIPT_FLAG_HAS_RUN : 0)
+            | (outcome != null ? RECEIPT_FLAG_HAS_OUTCOME : 0));
+        if (run != null) {
+            writeIdentity(output, run);
+        }
+        if (outcome != null) {
+            // 终态的 status / detail 与外层同源（Receipt 构造器强制引用相等），这里只补相位与计数
+            output.writeByte(outcome.getPhase().getCode());
+            writeCounters(output, outcome.getCounters());
+        }
         output.flush();
         return bytes.toByteArray();
     }
@@ -1704,14 +2185,34 @@ public final class BlueprintPlacementProtocol {
         Status status = Status.fromCode(input.readInt());
         long projectionId = input.readLong();
         long requestId = input.readLong();
-        int detailKind = input.readUnsignedByte();
-        int x = input.readInt();
-        int y = input.readInt();
-        int z = input.readInt();
-        ResultDetail detail = readDetail(input, detailKind, x, y, z);
+        ResultDetail detail = readDetailPayload(input);
         boolean settled = readFlag(input, "receipt settled flag") == 1;
+        int runFlags = input.readUnsignedByte();
+        if ((runFlags & ~RECEIPT_FLAG_ALL) != 0) {
+            throw new IOException("Projection receipt run flags carry unknown bits: " + runFlags);
+        }
+        RunIdentity run = null;
+        RunOutcome outcome = null;
+        if ((runFlags & RECEIPT_FLAG_HAS_RUN) != 0) {
+            run = readIdentity(input);
+            if (run.getProjectionId() != projectionId) {
+                throw new IOException("Projection receipt carries a run identity of another projection");
+            }
+        }
+        if ((runFlags & RECEIPT_FLAG_HAS_OUTCOME) != 0) {
+            if (run == null) {
+                throw new IOException("Projection receipt carries a run outcome without a run identity");
+            }
+            RunPhase phase = RunPhase.decode(input.readUnsignedByte());
+            RunCounters counters = readCounters(input);
+            try {
+                outcome = new RunOutcome(run, phase, status, detail, counters);
+            } catch (IllegalArgumentException invalid) {
+                throw new IOException("Projection receipt carries a non-terminal run outcome", invalid);
+            }
+        }
         requireEof(input);
-        return new Receipt(operation, status, projectionId, requestId, detail, settled);
+        return new Receipt(operation, status, projectionId, requestId, detail, run, outcome, settled);
     }
 
     /**
@@ -1766,6 +2267,12 @@ public final class BlueprintPlacementProtocol {
                 output.writeByte(line.isNbtMatched() ? 1 : 0);
                 output.writeLong(line.getNeed());
                 output.writeLong(line.getHave());
+            }
+            // 在途运行快照：客户端据此把目标绑到一次具体运行上（没有它就无法判断迟到帧属于谁）
+            RunSnapshot run = readout.getRun();
+            output.writeByte(run == null ? 0 : READOUT_FLAG_HAS_RUN);
+            if (run != null) {
+                writeRunSnapshot(output, run, true);
             }
         }
         output.flush();
@@ -1834,9 +2341,16 @@ public final class BlueprintPlacementProtocol {
                     input.readLong(),
                     input.readLong()));
             }
+            RunSnapshot run = null;
+            if (readFlag(input, "readout run flag") == 1) {
+                run = readRunSnapshot(input, true);
+                if (run.getIdentity().getProjectionId() != id) {
+                    throw new IOException("Projection view carries a run snapshot of another projection");
+                }
+            }
             projections.add(new ProjectionReadout(
                 id, ownerName, state, dimension, originX, originY, originZ, box,
-                transform, layer, done, total, truncated, materials));
+                transform, layer, done, total, truncated, materials, run));
         }
         requireEof(input);
         return new View(projections);
@@ -1845,24 +2359,22 @@ public final class BlueprintPlacementProtocol {
     /**
      * 编码 realtime 进度载荷（<b>不含帧头</b>）。
      *
-     * @param progress 进度
-     * @return 固定 {@link #PROGRESS_PAYLOAD_BYTES} 字节
-     * @throws IOException 编码失败（当前实现不会）
+     * <p>发的是运行快照的<b>可丢帧子集</b>：<b>不含首失败</b>——首失败只走可靠通道（终态回执与视图），
+     * 可丢帧的读数不承担"必须到达"的语义。丢失任何一帧都只影响读数的新鲜度，不影响正确性。</p>
+     *
+     * @param snapshot 运行快照
+     * @return 载荷（≤ {@link #PROGRESS_PAYLOAD_MAX_BYTES} 字节）
+     * @throws IOException 超界（当前字段集不会）
      */
-    public static byte[] encodeProgressPayload(Progress progress) throws IOException {
-        Objects.requireNonNull(progress, "progress");
-        ByteArrayOutputStream bytes = new ByteArrayOutputStream(PROGRESS_PAYLOAD_BYTES);
+    public static byte[] encodeProgressPayload(RunSnapshot snapshot) throws IOException {
+        Objects.requireNonNull(snapshot, "snapshot");
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream(PROGRESS_PAYLOAD_MAX_BYTES);
         DataOutputStream output = new DataOutputStream(bytes);
-        output.writeLong(progress.getProjectionId());
-        output.writeByte(progress.getStage().code);
-        output.writeLong(progress.getDone());
-        output.writeLong(progress.getTotal());
-        output.writeLong(progress.getPlaced());
-        output.writeBoolean(progress.isWaitingForChunks());
+        writeRunSnapshot(output, snapshot, false);
         output.flush();
         byte[] payload = bytes.toByteArray();
-        if (payload.length != PROGRESS_PAYLOAD_BYTES) {
-            throw new IOException("Projection progress payload must be " + PROGRESS_PAYLOAD_BYTES + " bytes");
+        if (payload.length > PROGRESS_PAYLOAD_MAX_BYTES) {
+            throw new IOException("Projection progress payload is too long: " + payload.length);
         }
         return payload;
     }
@@ -1870,27 +2382,21 @@ public final class BlueprintPlacementProtocol {
     /**
      * 解码 realtime 进度载荷（<b>不含帧头</b>）。
      *
+     * <p>逐字段读 + {@code requireEof}：非法长度与尾随字节因此被拒，而不是靠"长度必须等于某个值"。</p>
+     *
      * @param payload 载荷
-     * @return 进度
-     * @throws IOException 长度非法
+     * @return 运行快照（首失败恒为 {@link ResultDetail#none()}：它不在这个通道上）
+     * @throws IOException 长度非法、字段非法或存在尾随字节
      */
-    public static Progress decodeProgressPayload(byte[] payload) throws IOException {
-        if (payload == null || payload.length != PROGRESS_PAYLOAD_BYTES) {
-            throw new IOException("Projection progress payload must be " + PROGRESS_PAYLOAD_BYTES + " bytes");
+    public static RunSnapshot decodeProgressPayload(byte[] payload) throws IOException {
+        if (payload == null || payload.length > PROGRESS_PAYLOAD_MAX_BYTES) {
+            throw new IOException("Projection progress payload is too long: "
+                + (payload == null ? "null" : Integer.valueOf(payload.length)));
         }
         DataInputStream input = new DataInputStream(new ByteArrayInputStream(payload));
-        long projectionId = input.readLong();
-        ProgressStage stage = ProgressStage.decode(input.readUnsignedByte());
-        long done = input.readLong();
-        long total = input.readLong();
-        long placed = input.readLong();
-        int waiting = input.readUnsignedByte();
-        if (waiting > 1) throw new IOException("Invalid chunk waiting flag");
-        try {
-            return new Progress(projectionId, stage, done, total, placed, waiting == 1);
-        } catch (IllegalArgumentException invalid) {
-            throw new IOException("Invalid projection progress", invalid);
-        }
+        RunSnapshot snapshot = readRunSnapshot(input, false);
+        requireEof(input);
+        return snapshot;
     }
 
     /**
@@ -2004,6 +2510,120 @@ public final class BlueprintPlacementProtocol {
     private static final int FAILURE_FLAG_TRUNCATED = 8;
     private static final int FAILURE_FLAG_ALL =
         FAILURE_FLAG_POSITIONED | FAILURE_FLAG_EXPECTED | FAILURE_FLAG_ACTUAL | FAILURE_FLAG_TRUNCATED;
+
+    /** 回执携带运行身份 / 运行终态的状态位。 */
+    private static final int RECEIPT_FLAG_HAS_RUN = 1;
+    private static final int RECEIPT_FLAG_HAS_OUTCOME = 2;
+    private static final int RECEIPT_FLAG_ALL = RECEIPT_FLAG_HAS_RUN | RECEIPT_FLAG_HAS_OUTCOME;
+
+    /** 视图项携带在途运行快照的状态位。 */
+    private static final int READOUT_FLAG_HAS_RUN = 1;
+
+    /**
+     * 写运行身份。
+     *
+     * <p>{@code projectionId} <b>不写第二遍</b>：它已经在外层帧里（回执的投影 id、视图项的 id），
+     * 同一事实两条真源迟早会分叉——回执说投影 7、身份说投影 9 时没人知道该信哪个。</p>
+     */
+    private static void writeIdentity(DataOutputStream output, RunIdentity identity) throws IOException {
+        output.writeInt(identity.getEpoch());
+        output.writeLong(identity.getProjectionId());
+        output.writeInt(identity.getOperation());
+        output.writeLong(identity.getBatchId());
+    }
+
+    private static RunIdentity readIdentity(DataInputStream input) throws IOException {
+        int epoch = input.readInt();
+        long projectionId = input.readLong();
+        int operation = input.readInt();
+        long batchId = input.readLong();
+        try {
+            return new RunIdentity(epoch, projectionId, operation, batchId);
+        } catch (IllegalArgumentException invalid) {
+            throw new IOException("Projection run identity is invalid", invalid);
+        }
+    }
+
+    private static void writeCounters(DataOutputStream output, RunCounters counters) throws IOException {
+        output.writeLong(counters.getCharged());
+        output.writeLong(counters.getPlaced());
+        output.writeLong(counters.getLost());
+    }
+
+    private static RunCounters readCounters(DataInputStream input) throws IOException {
+        long charged = input.readLong();
+        long placed = input.readLong();
+        long lost = input.readLong();
+        try {
+            return new RunCounters(charged, placed, lost);
+        } catch (IllegalArgumentException invalid) {
+            throw new IOException("Projection run counters are invalid", invalid);
+        }
+    }
+
+    /** 写定位载荷（形态码 + 坐标 + 首失败扩展块），回执与视图项共用同一段格式。 */
+    private static void writeDetailPayload(DataOutputStream output, ResultDetail detail) throws IOException {
+        output.writeByte(detailKindCode(detail.getKind()));
+        output.writeInt(detail.getX());
+        output.writeInt(detail.getY());
+        output.writeInt(detail.getZ());
+        if (detail.getKind() == ResultDetail.Kind.FAILURE) {
+            writeFirstFailure(output, detail);
+        }
+    }
+
+    private static ResultDetail readDetailPayload(DataInputStream input) throws IOException {
+        int detailKind = input.readUnsignedByte();
+        int x = input.readInt();
+        int y = input.readInt();
+        int z = input.readInt();
+        return readDetail(input, detailKind, x, y, z);
+    }
+
+    /**
+     * 写运行快照。
+     *
+     * @param withFirstFailure 是否带上首失败载荷：视图项带（可靠通道），realtime 进度不带
+     *                         ——可丢帧的读数不承担"必须到达"的语义，首失败只走可靠通道
+     */
+    private static void writeRunSnapshot(
+        DataOutputStream output, RunSnapshot snapshot, boolean withFirstFailure) throws IOException {
+        writeIdentity(output, snapshot.getIdentity());
+        output.writeByte(snapshot.getPhase().getCode());
+        ProgressStage stage = snapshot.getStage();
+        // 子相位码从 1 开始，0 专门表示"这个相位没有子相位"
+        output.writeByte(stage == null ? 0 : stage.getCode());
+        output.writeInt(snapshot.getSegmentIndex());
+        output.writeLong(snapshot.getDone());
+        output.writeLong(snapshot.getTotal());
+        output.writeByte(snapshot.getWait().getCode());
+        output.writeLong(snapshot.getWaitedMillis());
+        writeCounters(output, snapshot.getCounters());
+        if (withFirstFailure) {
+            writeDetailPayload(output, snapshot.getFirstFailure());
+        }
+    }
+
+    private static RunSnapshot readRunSnapshot(DataInputStream input, boolean withFirstFailure)
+        throws IOException {
+        RunIdentity identity = readIdentity(input);
+        RunPhase phase = RunPhase.decode(input.readUnsignedByte());
+        int stageCode = input.readUnsignedByte();
+        ProgressStage stage = stageCode == 0 ? null : ProgressStage.decode(stageCode);
+        int segmentIndex = input.readInt();
+        long done = input.readLong();
+        long total = input.readLong();
+        RunWait wait = RunWait.decode(input.readUnsignedByte());
+        long waitedMillis = input.readLong();
+        RunCounters counters = readCounters(input);
+        ResultDetail firstFailure = withFirstFailure ? readDetailPayload(input) : ResultDetail.none();
+        try {
+            return new RunSnapshot(identity, phase, stage, segmentIndex, done, total,
+                wait, waitedMillis, counters, firstFailure);
+        } catch (IllegalArgumentException invalid) {
+            throw new IOException("Projection run snapshot is invalid", invalid);
+        }
+    }
 
     /**
      * 首失败扩展块（紧跟通用的 detailKind + 坐标之后）。

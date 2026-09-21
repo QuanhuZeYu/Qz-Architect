@@ -48,7 +48,8 @@ import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.OperationReque
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.ProjectionReadout;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.Receipt;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.View;
-import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.Progress;
+import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.RunSnapshot;
+import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.RunWait;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.ResultDetail;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.ShardFrame;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.Status;
@@ -1248,8 +1249,8 @@ public final class ClientBlueprintPlacementController {
             return;
         }
 
-        // 回执可能拒绝的是另一次操作；运行中的投影只由可靠视图终结，不能被请求拒绝隐藏。
-        progressState.receipt(receipt.getProjectionId());
+        // 回执可能拒绝的是另一次操作；运行中的投影只由可靠视图与"自己那次运行的终态"终结
+        progressState.receipt(receipt);
         refreshBuildProgressLine();
         // 操作回执：只做反馈，不改会话（会话在创建成功时就结束了）
         String key = PlacementStatusKeys.keyOf(receipt.getStatus());
@@ -1326,11 +1327,11 @@ public final class ClientBlueprintPlacementController {
      *
      * <p>只接受当前投影的进度：多投影并存时，别的投影的读数不该覆盖面板上那一行。</p>
      *
-     * @param progress 当前阶段观测
+     * @param snapshot 当前运行观测
      */
-    public void onProjectionProgress(Progress progress, int sequence) {
+    public void onProjectionProgress(RunSnapshot snapshot, int sequence) {
         if (minecraft.theWorld == null || minecraft.thePlayer == null) return;
-        if (progressState.receive(progress, sequence, System.nanoTime())) refreshBuildProgressLine();
+        if (progressState.receive(snapshot, sequence, System.nanoTime())) refreshBuildProgressLine();
     }
 
     public club.heiqi.uilib.ui.reactive.ReadableSignal<String> getBuildProgressLine() {
@@ -1340,27 +1341,46 @@ public final class ClientBlueprintPlacementController {
     private void refreshBuildProgressLine() {
         progressLanguage = minecraft.gameSettings.language;
         progressWasStale = progressState.isStale(System.nanoTime());
-        Progress reading = progressState.reading();
+        RunSnapshot reading = progressState.reading();
         String text = "";
         if (reading != null) {
-            String stage = ClientFeedback.describe(PlacementStatusKeys.stageKey(reading.getStage()));
+            // 相位来自运行身份（跨作业种类统一），子相位是执行器自己的细粒度读数；两者都显示，
+            // 因为它们回答的是不同问题："这次运行到哪一步了"与"这一步内部在做什么"
+            String stage = reading.getStage() == null
+                ? ""
+                : " · " + ClientFeedback.describe(PlacementStatusKeys.stageKey(reading.getStage()));
             String activity = ClientFeedback.describe(progressWasStale
                 ? "qz_architect.placement.progress.stale"
-                : reading.isWaitingForChunks() ? "qz_architect.placement.progress.waiting_chunks"
                 : "qz_architect.placement.progress.latest");
-            String placed = reading.getStage().isPreparing()
-                ? ClientFeedback.describe("qz_architect.placement.progress.not_placed")
-                : reading.getPlaced() >= 0 ? ClientFeedback.describe(
-                    "qz_architect.placement.progress.placed", Long.valueOf(reading.getPlaced())) : "";
+            // 计数**未知与 0 必须分开显示**：现执行器给不出真实成品数，显示成 0 会让玩家以为
+            // "一个都没建成"；那是比不显示更糟的谎
+            String counted = ClientFeedback.describe("qz_architect.placement.run.counters",
+                countText(reading.getCounters().getPlaced()),
+                countText(reading.getCounters().getCharged()));
+            String wait = reading.getWait() == RunWait.NONE
+                ? ""
+                : ClientFeedback.describe("qz_architect.placement.run.waiting",
+                    ClientFeedback.describe(PlacementStatusKeys.runWaitKey(reading.getWait())),
+                    Long.valueOf(reading.getWaitedMillis() / 1000L));
             text = ClientFeedback.describe("qz_architect.placement.progress.detail",
-                Long.valueOf(reading.getProjectionId()), stage, Long.valueOf(reading.getDone()),
-                Long.valueOf(reading.getTotal()), activity, placed);
+                Long.valueOf(reading.getIdentity().getProjectionId()),
+                ClientFeedback.describe(PlacementStatusKeys.runPhaseKey(reading.getPhase())) + stage,
+                Long.valueOf(reading.getDone()),
+                Long.valueOf(reading.getTotal()),
+                activity,
+                counted + wait);
         } else if (progressState.isAwaiting()) {
             text = ClientFeedback.describe("qz_architect.placement.progress.awaiting", Long.valueOf(currentProjectionId));
         } else if (progressState.isRequestPending()) {
             text = ClientFeedback.describe("qz_architect.placement.progress.requested", Long.valueOf(currentProjectionId));
         }
         setIfChanged(buildProgressLine, text);
+    }
+
+    /** @return 计数的显示文本；未知显示"未统计"，不冒充 0 */
+    private static String countText(long value) {
+        return value >= 0L ? Long.toString(value)
+            : ClientFeedback.describe("qz_architect.placement.run.unknown");
     }
 
     private static boolean containsProjection(View view, long projectionId) {
@@ -1383,7 +1403,7 @@ public final class ClientBlueprintPlacementController {
     }
 
     /** @return 最近一次进度读数；无则 null */
-    public Progress getPlacementProgress() {
+    public RunSnapshot getPlacementProgress() {
         return progressState.reading();
     }
 

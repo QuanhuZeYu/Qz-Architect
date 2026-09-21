@@ -136,7 +136,7 @@ public class CommonProxy {
      *
      * @param progress 当前阶段读数
      */
-    public void onProjectionProgress(BlueprintPlacementProtocol.Progress progress, int sequence) {}
+    public void onProjectionProgress(BlueprintPlacementProtocol.RunSnapshot snapshot, int sequence) {}
 
     /**
      * 区块供给进度（S2C，realtime，可丢弃）。

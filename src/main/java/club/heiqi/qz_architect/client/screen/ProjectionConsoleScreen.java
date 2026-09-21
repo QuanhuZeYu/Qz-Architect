@@ -14,6 +14,7 @@ import club.heiqi.qz_architect.client.placement.PlacementFailureText;
 import club.heiqi.qz_architect.client.placement.PlacementStatusKeys;
 import club.heiqi.qz_architect.client.placement.ProjectionConsole;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.ProjectionReadout;
+import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.RunSnapshot;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.View;
 import club.heiqi.uilib.ui.reactive.ReadableSignal;
 import club.heiqi.uilib.ui.reactive.Signal;
@@ -470,7 +471,25 @@ public final class ProjectionConsoleScreen extends McScreenBridge {
                 Long.valueOf(readout.getId()),
                 readout.getOwnerName(),
                 ClientFeedback.describe(PlacementStatusKeys.projectionStateKey(readout.getState())),
-                materialsText(readout));
+                materialsText(readout) + runText(readout));
+        }
+
+        /**
+         * 运行读数：这次运行整体到哪一步了。
+         *
+         * <p>没有在途运行时<b>明确说"没有"</b>，不留空让玩家自己猜是"还没开始"还是"读数没到"。
+         * 相位来自运行身份（跨作业种类统一），子相位是执行器自己的细粒度读数。</p>
+         */
+        private static String runText(ProjectionReadout readout) {
+            RunSnapshot run = readout.getRun();
+            if (run == null) {
+                return ClientFeedback.describe("qz_architect.placement.run.line.none");
+            }
+            String stage = run.getStage() == null
+                ? ""
+                : ClientFeedback.describe(PlacementStatusKeys.stageKey(run.getStage()));
+            return ClientFeedback.describe("qz_architect.placement.run.line.active",
+                ClientFeedback.describe(PlacementStatusKeys.runPhaseKey(run.getPhase())), stage);
         }
 
         /** 材料读数：未统计 / 已备齐 / 还缺几种。缺料要在按下「填充建造」之前就看得见。 */

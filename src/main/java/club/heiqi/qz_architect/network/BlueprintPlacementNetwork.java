@@ -10,8 +10,9 @@ import club.heiqi.qz_architect.QzArchitect;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.CreateIntent;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.CreateRequest;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.OperationRequest;
-import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.Progress;
+
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.Receipt;
+import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.RunSnapshot;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.ShardFrame;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.Status;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.UploadStatus;
@@ -264,16 +265,17 @@ public final class BlueprintPlacementNetwork {
      * 把建造进度广播给全部在线玩家。
      *
      * <p>与视图同步同一条理由：权限默认开放，进度不是归属者的私有读数；多投影并存时，
-     * 每帧都带投影 id，客户端据此把进度画到正确的投影上（见 {@code Progress}）。</p>
+     * 每帧都带运行身份（世代 + 投影 + 操作 + 批次），客户端据此把进度画到正确的运行上
+     * （见 {@code RunSnapshot}）。</p>
      *
-     * @param progress 进度
+     * @param snapshot 运行快照
      */
-    public static void broadcastProgress(Progress progress) {
-        if (progress == null || progressChannel == null) {
+    public static void broadcastProgress(RunSnapshot snapshot) {
+        if (snapshot == null || progressChannel == null) {
             return;
         }
         for (Object entry : onlinePlayers()) {
-            sendProgress((EntityPlayerMP) entry, progress);
+            sendProgress((EntityPlayerMP) entry, snapshot);
         }
     }
 
@@ -281,24 +283,20 @@ public final class BlueprintPlacementNetwork {
      * 服务端建造进度（S2C，realtime，可丢弃）。
      *
      * @param player   接收玩家
-     * @param progress 进度
+     * @param snapshot 运行快照
      */
-    public static void sendProgress(EntityPlayerMP player, Progress progress) {
-        if (player == null || progress == null || progressChannel == null) {
+    public static void sendProgress(EntityPlayerMP player, RunSnapshot snapshot) {
+        if (player == null || snapshot == null || progressChannel == null) {
             return;
         }
+        long projectionId = snapshot.getIdentity().getProjectionId();
         try {
-            byte[] payload = BlueprintPlacementProtocol.encodeProgressPayload(progress);
+            byte[] payload = BlueprintPlacementProtocol.encodeProgressPayload(snapshot);
             progressChannel.toPlayer(player)
-                .sendFrame(
-                    progress.getProjectionId(),
-                    nextProgressSequence(),
-                    System.currentTimeMillis(),
-                    payload);
+                .sendFrame(projectionId, nextProgressSequence(), System.currentTimeMillis(), payload);
         } catch (IOException | RuntimeException failure) {
             QzArchitect.LOG.warn(
-                "Could not send blueprint projection progress for " + progress.getProjectionId(),
-                failure);
+                "Could not send blueprint projection progress for " + projectionId, failure);
         }
     }
 
@@ -373,8 +371,8 @@ public final class BlueprintPlacementNetwork {
 
     private static void dispatchProgress(byte[] payload, int sequence) {
         try {
-            Progress progress = BlueprintPlacementProtocol.decodeProgressPayload(payload);
-            QzArchitect.proxy.onProjectionProgress(progress, sequence);
+            RunSnapshot snapshot = BlueprintPlacementProtocol.decodeProgressPayload(payload);
+            QzArchitect.proxy.onProjectionProgress(snapshot, sequence);
         } catch (IOException | RuntimeException failure) {
             QzArchitect.LOG.warn("Discarding invalid Architect projection progress frame", failure);
         }

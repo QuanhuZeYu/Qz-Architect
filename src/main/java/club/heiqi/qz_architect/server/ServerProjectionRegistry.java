@@ -56,8 +56,13 @@ import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.ExpectedActual
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.FirstFailure;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.Operation;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.OperationRequest;
-import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.Progress;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.ProgressStage;
+import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.RunCounters;
+import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.RunIdentity;
+import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.RunOutcome;
+import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.RunPhase;
+import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.RunSnapshot;
+import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.RunWait;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.ProjectionBox;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.ProjectionReadout;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.Receipt;
@@ -654,7 +659,10 @@ public final class ServerProjectionRegistry {
                 receiptQuietly(sink, operationReceipt(Operation.FILL, Status.SERVER_STORAGE_UNAVAILABLE, projectionId));
                 return;
             }
-            receiptQuietly(sink, Receipt.operated(Operation.FILL, Status.SUCCESS, projectionId));
+            // 受理帧带运行身份：客户端据此把随后的 realtime 读数绑到"这一次"运行上，
+        // 上一轮迟到的帧因此再也画不到新运行上
+        receiptQuietly(sink, Receipt.accepted(Operation.FILL, Status.SUCCESS, projectionId,
+            new RunIdentity(EPOCH, projectionId, Operation.FILL.getCode(), request.getBatchId())));
             broadcastView();
         } catch (StackOverflowError failure) {
             QzArchitect.LOG.warn("Rejected fill for projection " + projectionId + ": decoding blew the stack", failure);
@@ -1037,7 +1045,8 @@ public final class ServerProjectionRegistry {
                 + " investigating");
         }
         broadcastView();
-        notifySettled(player, Operation.MOVE, projectionId, status, detail);
+        notifySettled(player, Operation.MOVE, projectionId, status, detail,
+            terminalOutcome(projectionId, Operation.MOVE, status, detail));
     }
 
     /** 两个作用域 AABB 是否相交（含边界相接——相接时搬运同样会自我覆盖）。 */
@@ -1068,7 +1077,8 @@ public final class ServerProjectionRegistry {
         if (status == Status.SUCCESS && ProjectionStore.delete(worldDirectory, projectionId)) {
             projections.remove(Long.valueOf(projectionId));
             broadcastView();
-            notifySettled(player, Operation.REMOVE, projectionId, status, detail);
+            notifySettled(player, Operation.REMOVE, projectionId, status, detail,
+                terminalOutcome(projectionId, Operation.REMOVE, status, detail));
             return;
         }
         Status reported = status == Status.SUCCESS ? Status.SERVER_STORAGE_UNAVAILABLE : status;
@@ -1085,7 +1095,8 @@ public final class ServerProjectionRegistry {
                 + " still holds the in-flight state");
         }
         broadcastView();
-        notifySettled(player, Operation.REMOVE, projectionId, reported, detail);
+        notifySettled(player, Operation.REMOVE, projectionId, reported, detail,
+            terminalOutcome(projectionId, Operation.REMOVE, reported, detail));
     }
 
     /**
@@ -1151,7 +1162,15 @@ public final class ServerProjectionRegistry {
         ResultDetail detail,
         ProjectionState previousState) {
         ProjectionJob job = jobs.remove(Long.valueOf(projectionId));
+        RunSnapshot finalSnapshot = null;
         if (job != null) {
+            // 终态回执要带这次运行的计数与身份，所以在丢弃执行器之前取一次快照
+            try {
+                finalSnapshot = job.snapshot();
+            } catch (RuntimeException | LinkageError failure) {
+                QzArchitect.LOG.warn(
+                    "Could not read the final run snapshot of projection " + projectionId, failure);
+            }
             job.closeLedger();
         }
         Projection projection = projections.get(Long.valueOf(projectionId));
@@ -1179,7 +1198,16 @@ public final class ServerProjectionRegistry {
                 + " materials a second time");
         }
         broadcastView();
-        notifySettled(player, Operation.FILL, projectionId, status, detail);
+        // 终态帧的 status / detail 与 outcome 同源（Receipt 构造器强制引用相等），不会出现
+        // "回执说放置失败、终态说回滚失败"这种同帧自相矛盾
+        notifySettled(player, Operation.FILL, projectionId, status, detail, new RunOutcome(
+            finalSnapshot != null ? finalSnapshot.getIdentity()
+                : new RunIdentity(EPOCH, projectionId, Operation.FILL.getCode(),
+                    projection.getLastBatchId()),
+            status == Status.SUCCESS ? RunPhase.DONE : RunPhase.FAILED,
+            status,
+            detail,
+            finalSnapshot != null ? finalSnapshot.getCounters() : RunCounters.unknown()));
     }
 
     /**
@@ -1192,11 +1220,33 @@ public final class ServerProjectionRegistry {
      * <p>发送失败不回退业务结论（受理已经成立、世界已经改完），但必须留 ERROR：
      * 否则玩家只能等客户端本地超时，服务端零痕迹（与 {@code receiptQuietly} 同一条口径）。</p>
      */
-    private void notifySettled(
-        EntityPlayerMP player, Operation operation, long projectionId, Status status, ResultDetail detail) {
+    /**
+     * 一次运行的终态载荷：身份 = 世代 + 投影 + 操作 + 批次。
+     *
+     * <p><b>移除与移动的批次恒为 0</b>：它们不是批式操作（见 {@link RunIdentity} 的比较规则）。
+     * 若图省事用投影当前的受理批次，同一份投影"先 BUILD 后 REMOVE"的两次运行会被认成同一次。</p>
+     *
+     * <p><b>2A 的终态相位只有成功与失败两种</b>：{@code COMPLETE_WITH_SKIPS} / {@code PARTIAL_ERROR} /
+     * {@code INTERRUPTED} 要等执行语义切换之后才有产生点——本批绝不能用它们去描述一个仍会回滚的失败
+     * （那会把"失败并还原了世界"说成"失败但保留了现场"）。</p>
+     */
+    private RunOutcome terminalOutcome(
+        long projectionId, Operation operation, Status status, ResultDetail detail) {
+        return new RunOutcome(
+            new RunIdentity(EPOCH, projectionId, operation.getCode(), 0L),
+            status == Status.SUCCESS ? RunPhase.DONE : RunPhase.FAILED,
+            status,
+            detail,
+            // 移除 / 移动没有材料件数账：报未知而不是编一个 0
+            RunCounters.unknown());
+    }
+
+    private void notifySettled(EntityPlayerMP player, Operation operation, long projectionId,
+        Status status, ResultDetail detail, RunOutcome outcome) {
         try {
-            effectiveTerminalReceipt().send(
-                player, Receipt.settled(operation, status, projectionId, detail));
+            effectiveTerminalReceipt().send(player, outcome == null
+                ? Receipt.settled(operation, status, projectionId, detail)
+                : Receipt.settled(operation, projectionId, outcome));
         } catch (RuntimeException | LinkageError failure) {
             QzArchitect.LOG.error("Could not deliver the terminal receipt of " + operation
                 + " for projection " + projectionId + " (" + status + ")", failure);
@@ -1240,7 +1290,26 @@ public final class ServerProjectionRegistry {
      * 条目数与物品种类同阶（不是格数），但跨端帧必须有一个上界。</p>
      */
 
-    private static ProjectionReadout readoutOf(Projection projection) {
+    /**
+     * @return 该投影当前在途运行的快照；不在途（或已被终止）时为 null
+     *
+     * <p><b>观测失败不让视图发不出去</b>：取快照要问执行器，而执行器可能正处于读不出快照的瞬间。
+     * 视图是玩家的资产清单，不能因为一次读数失败整体消失——读不出就报"没有运行"并留 WARN。</p>
+     */
+    private RunSnapshot snapshotOf(long projectionId) {
+        ProjectionJob job = jobs.get(Long.valueOf(projectionId));
+        if (job == null) {
+            return null;
+        }
+        try {
+            return job.snapshot();
+        } catch (RuntimeException | LinkageError failure) {
+            QzArchitect.LOG.warn("Could not read the run snapshot of projection " + projectionId, failure);
+            return null;
+        }
+    }
+
+    private ProjectionReadout readoutOf(Projection projection) {
         MaterialManifest manifest = projection.getManifest();
         MaterialBuffer buffer = projection.getBuffer();
         List<ProjectionReadout.MaterialLine> lines =
@@ -1281,7 +1350,8 @@ public final class ServerProjectionRegistry {
             projection.getDone(),
             projection.getTotal(),
             truncated,
-            lines);
+            lines,
+            snapshotOf(projection.getId()));
     }
 
     /**
@@ -1523,6 +1593,47 @@ public final class ServerProjectionRegistry {
     }
 
     /**
+     * 服务端世代：进程启动时生成一次。
+     *
+     * <p><b>为什么需要它</b>：客户端手里的进度读数可能来自上一代服务端进程（重启后序号水位从 0 重新开始）。
+     * 没有世代时，重启后的第 3 号帧会被当成"上一代第 5 号之后的新帧"画到玩家眼前。
+     * 世代不同即"不是同一次服务端会话的读数"，两端都不得互相比较。</p>
+     */
+    static final int EPOCH = new java.util.Random().nextInt();
+
+    /**
+     * 统一生命周期阶段 → 跨端运行相位。
+     *
+     * <p>三个作业各自的内部相位（BUILD 的 11 个 {@code Stage}、MOVE/REMOVE 自己的阶段）都投影到这张表上，
+     * 客户端因此不必知道每种作业自己的相位名。{@link BlueprintJobStage#TRANSFERRING} 当前没有放置侧产生点，
+     * 映射到 {@link RunPhase#PREPARING} 而不是抛错——真接上传送阶段时这里要一并复核。</p>
+     */
+    static RunPhase runPhaseOf(BlueprintJobStage stage) {
+        switch (stage) {
+            case CREATED:
+                return RunPhase.ACCEPTED;
+            case SCANNING:
+            case TRANSFERRING:
+                return RunPhase.PREPARING;
+            case ENCODING:
+                return RunPhase.INSTALLING;
+            case FINALIZING:
+                return RunPhase.FINALIZING;
+            case ROLLING_BACK:
+                return RunPhase.ROLLING_BACK;
+            case PAUSED:
+                return RunPhase.PAUSED;
+            case DONE:
+                return RunPhase.DONE;
+            case CANCELLED:
+                return RunPhase.CANCELLED;
+            case FAILED:
+            default:
+                return RunPhase.FAILED;
+        }
+    }
+
+    /**
      * 结果码 → 终止语义。相位 {@code DONE} 只负责「结束了」，方式由这张映射定；
      * 取消与停机放弃在统一终态上同为 {@code CANCELLED}，但语义不同（见 {@link Settlement}）。
      */
@@ -1608,6 +1719,17 @@ public final class ServerProjectionRegistry {
 
         /** 推进一步（注册表每 tick 调用）。 */
         void step();
+
+        /**
+         * 取一次运行快照：这次运行的身份、相位、处理量与计数。
+         *
+         * <p><b>它是观测的唯一出口</b>：realtime 进度帧与投影视图都从这里取数，因此两个通道看到的
+         * "这次跑到哪了"必然同源。作业自己不知道谁在问、什么时候问——{@code step()} 之外的查询
+         * 不该改变作业的任何状态。</p>
+         *
+         * @return 当前快照
+         */
+        RunSnapshot snapshot();
 
         /** 写入本 tick 的时间预算（注册表按在途作业数均分后调用）。 */
         void setStageBudgetNanos(long budgetNanos);
@@ -2098,13 +2220,62 @@ public final class ServerProjectionRegistry {
             progressTicks = 0;
             lastProgressStage = stage;
             lastProgressWaiting = stalled;
-            Progress reading = progressReading();
+            RunSnapshot reading = progressReading();
             projection.setProgress(reading.getDone(), reading.getTotal());
             BlueprintPlacementNetwork.broadcastProgress(reading);
         }
 
+        @Override
+        public RunSnapshot snapshot() {
+            return progressReading();
+        }
+
+        /** @return 这次运行的身份：世代 + 投影 + 操作 + 批次（批次取受理时落定的那一个） */
+        RunIdentity runIdentity() {
+            return new RunIdentity(
+                EPOCH, projection.getId(), Operation.FILL.getCode(), projection.getLastBatchId());
+        }
+
+        /**
+         * @return 运行计数
+         *
+         * <p>{@code charged} 是 APPLY 真正动过手的格所消耗的材料件数；{@code placed / lost} 现在
+         * <b>给不出真实值，必须报未知</b>——拿扫描量或 SNAPSHOT 的待修改数冒充，玩家会以为"已建成 N 格"。</p>
+         */
+        RunCounters counters() {
+            return new RunCounters(
+                consumedItems.getTotalCount(), RunCounters.UNKNOWN, RunCounters.UNKNOWN);
+        }
+
+        /** 当前连续等待的起点（0 ＝ 没在等）。 */
+        private long stalledSince;
+
+        /**
+         * @return 当前连续等待已持续的毫秒数
+         *
+         * <p><b>给时长、不给"开始时刻"</b>：专用服务器与客户端时钟不同源，传时刻到客户端必然算错。</p>
+         */
+        long waitedMillis() {
+            if (!stalled) {
+                stalledSince = 0L;
+                return 0L;
+            }
+            long now = System.currentTimeMillis();
+            if (stalledSince == 0L) {
+                stalledSince = now;
+            }
+            return now - stalledSince;
+        }
+
         /** 只读当前阶段的真实游标；快照的待修改数绝不能标成已放置。 */
-        Progress progressReading() {
+        RunSnapshot progressReading() {
+            if (stage == Stage.DONE) {
+                // 终态：子相位留空、处理量按作用域封顶。这次运行"以什么方式结束"由 RunOutcome 表达，
+                // 快照只回答"最后停在哪"——不能拿 DONE 去查 ProgressStage（它没有对应的子相位）
+                return new RunSnapshot(runIdentity(), runPhaseOf(lifecycle.stage()), null, -1,
+                    cursor.getVolume(), cursor.getVolume(), RunWait.NONE, 0L, counters(),
+                    firstFailure == null ? ResultDetail.none() : firstFailure);
+            }
             BlueprintPlacementProtocol.ProgressStage phase =
                 BlueprintPlacementProtocol.ProgressStage.valueOf(stage.name());
             long total;
@@ -2126,8 +2297,18 @@ public final class ServerProjectionRegistry {
                     done = positionIndex;
                     break;
             }
-            return new Progress(projection.getId(), phase, done, total,
-                phase.isPreparing() ? 0L : -1L, stalled);
+            return new RunSnapshot(
+                runIdentity(),
+                runPhaseOf(lifecycle.stage()),
+                phase,
+                // 本批还没有空间段：段序号用"尚无当前段"，不伪造一个 0
+                -1,
+                done,
+                total,
+                stalled ? RunWait.CHUNKS : RunWait.NONE,
+                waitedMillis(),
+                counters(),
+                firstFailure == null ? ResultDetail.none() : firstFailure);
         }
 
         /**

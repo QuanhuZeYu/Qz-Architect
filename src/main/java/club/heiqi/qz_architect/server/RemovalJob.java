@@ -25,7 +25,12 @@ import club.heiqi.qz_architect.integration.minecraft.PlacementStateResolver;
 import club.heiqi.qz_architect.integration.minecraft.RequiredItemStack;
 import club.heiqi.qz_architect.integration.ServerPlacementConfig;
 import club.heiqi.qz_architect.network.BlueprintPlacementNetwork;
-import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.Progress;
+import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.Operation;
+import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.ResultDetail;
+import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.RunCounters;
+import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.RunIdentity;
+import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.RunSnapshot;
+import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.RunWait;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.ProgressStage;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.ResultDetail;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.Status;
@@ -773,8 +778,45 @@ final class RemovalJob implements ProjectionJob {
         progressTicks = 0;
         lastProgressStage = phase;
         lastProgressWaiting = stalled;
-        BlueprintPlacementNetwork.broadcastProgress(new Progress(
-            projection.getId(), phase, done, total, phase.isPreparing() ? 0L : -1L, stalled));
+        BlueprintPlacementNetwork.broadcastProgress(snapshot());
+    }
+
+    @Override
+    public RunSnapshot snapshot() {
+        boolean restoring = stage == Stage.ROLLBACK;
+        ProgressStage phase = restoring
+            ? (rollbackDataPass ? ProgressStage.ROLLBACK_FINALIZE : ProgressStage.ROLLBACK)
+            : ProgressStage.REMOVE;
+        long total = restoring ? originals.size() : cursor.getVolume();
+        long done = restoring ? total - originalIndex - 1L : positionIndex;
+        return new RunSnapshot(
+            new RunIdentity(ServerProjectionRegistry.EPOCH, projection.getId(),
+                Operation.REMOVE.getCode(), 0L),
+            ServerProjectionRegistry.runPhaseOf(lifecycle.stage()),
+            phase,
+            -1,
+            done,
+            total,
+            stalled ? RunWait.CHUNKS : RunWait.NONE,
+            waitedMillis(),
+            // 清扫回收的件数不是"本运行消费的材料"：报未知而不是拿回收量冒充
+            RunCounters.unknown(),
+            ResultDetail.none());
+    }
+
+    /** 当前连续等待的起点（0 ＝ 没在等）。 */
+    private long stalledSince;
+
+    private long waitedMillis() {
+        if (!stalled) {
+            stalledSince = 0L;
+            return 0L;
+        }
+        long now = System.currentTimeMillis();
+        if (stalledSince == 0L) {
+            stalledSince = now;
+        }
+        return now - stalledSince;
     }
 
     private boolean matchesDesired(PlacementSlot slot, int x, int y, int z) {

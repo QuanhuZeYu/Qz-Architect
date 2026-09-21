@@ -67,6 +67,8 @@ import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.Operation;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.ProgressStage;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.Receipt;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.ResultDetail;
+import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.RunCounters;
+import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.RunWait;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.Status;
 import club.heiqi.qz_architect.server.ServerProjectionRegistry.ProjectionJob;
 import club.heiqi.qz_architect.server.ServerProjectionRegistry.ProjectionSettled;
@@ -653,7 +655,9 @@ public class PlacementJobTest {
                     assertEquals("读数属于当前真实阶段", entered.name(), job.progressReading().getStage().name());
                     assertEquals("此夹具每阶段均处理完整作用域", 8L, job.progressReading().getTotal());
                     if (job.progressReading().getStage().isPreparing()) {
-                        assertEquals("准备阶段不能把扫描量报成已放置", 0L, job.progressReading().getPlaced());
+                        // 本批起 placed 恒为"未知"：执行器给不出真实成品数，扫描量不能冒充它
+                        assertEquals("准备阶段不得把扫描量报成已放置",
+                            RunCounters.UNKNOWN, job.progressReading().getCounters().getPlaced());
                         assertTrue("准备阶段尚未写入世界", world.blocks.isEmpty());
                     }
                     yielded.add(entered);
@@ -698,12 +702,14 @@ public class PlacementJobTest {
         try {
             job.step();
             assertEquals("PENDING 不推进游标", 0L, readField(job, "positionIndex"));
-            assertTrue("缺列必须显示等待区块", job.progressReading().isWaitingForChunks());
+            assertSame("缺列必须显示等待区块",
+                RunWait.CHUNKS, job.progressReading().getWait());
             assertEquals("登记需求后不在同 tick 重复 advance", 0, provider.loadCalls);
             job.step();
             assertEquals("供给耗尽预算后仍允许一格最小进展", 1L, readField(job, "positionIndex"));
             assertEquals("本 tick 仅一次供给", 1, provider.loadCalls);
-            assertFalse("区块可用并开始工作后清除等待标记", job.progressReading().isWaitingForChunks());
+            assertSame("区块可用并开始工作后清除等待标记",
+                RunWait.NONE, job.progressReading().getWait());
             // 绕过配置下限只发生在测试侧：极小预算仍能逐格走完整条状态机。
             setField(job, BuildJob.class, "stageBudgetNanos", Long.valueOf(0L));
             drive(job, 128);
