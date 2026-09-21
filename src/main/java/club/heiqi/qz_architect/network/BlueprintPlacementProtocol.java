@@ -5,7 +5,10 @@ import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.charset.CharacterCodingException;
 import java.nio.charset.Charset;
+import java.nio.charset.CodingErrorAction;
 import java.util.ArrayList;
 import java.util.BitSet;
 import java.util.Collections;
@@ -720,34 +723,49 @@ public final class BlueprintPlacementProtocol {
     }
 
     /**
-     * 终态定位载荷。
+     * 终态载荷。
      *
-     * <p>形态由失败类别决定：位置级给坐标（哪一格的放置被判失败），其余不给。
-     * 位置级定位是玩家唯一能自己去核对的信息，因此保留；阶段级定位随旧作业阶段机一起删除。</p>
+     * <p>形态由失败类别决定：位置级给坐标（哪一格的放置被判失败），首失败给完整根因
+     * （原始码 + 阶段 + 可选坐标 + 可选期望/实际），其余不给。位置级定位是玩家唯一能自己去核对的信息，
+     * 因此保留；阶段级定位随旧作业阶段机一起删除。</p>
      */
     public static final class ResultDetail {
 
-        /** 定位载荷形态。 */
+        /** 载荷形态。 */
         public enum Kind {
             NONE,
-            POSITION
+            POSITION,
+            /**
+             * 首次失败的完整根因。
+             *
+             * <p><b>为什么终态码不够</b>：世界已经写了一部分的失败会走回滚链，最终收口码变成
+             * {@code ROLLBACK_FAILED}——玩家与运维从那一个码里读不出「最初是哪一格、因为什么判失败」。
+             * 首失败因此随回执一起走，且只记第一次（后续失败、尤其回滚链上的，不覆盖它）。</p>
+             */
+            FAILURE
         }
 
-        private static final ResultDetail NONE = new ResultDetail(Kind.NONE, 0, 0, 0);
+        private static final ResultDetail NONE = new ResultDetail(Kind.NONE, 0, 0, 0, false, null);
 
         private final Kind kind;
         private final int x;
         private final int y;
         private final int z;
+        /** 仅 {@link Kind#FAILURE} 有意义：这次首失败是否指向具体一格。 */
+        private final boolean positioned;
+        /** 仅 {@link Kind#FAILURE} 非 null。 */
+        private final FirstFailure failure;
 
-        private ResultDetail(Kind kind, int x, int y, int z) {
+        private ResultDetail(Kind kind, int x, int y, int z, boolean positioned, FirstFailure failure) {
             this.kind = kind;
             this.x = x;
             this.y = y;
             this.z = z;
+            this.positioned = positioned;
+            this.failure = failure;
         }
 
-        /** @return 无定位载荷 */
+        /** @return 无载荷 */
         public static ResultDetail none() {
             return NONE;
         }
@@ -756,10 +774,29 @@ public final class BlueprintPlacementProtocol {
          * @param x X
          * @param y Y
          * @param z Z
-         * @return 位置级定位载荷
+         * @return 位置级载荷
          */
         public static ResultDetail position(int x, int y, int z) {
-            return new ResultDetail(Kind.POSITION, x, y, z);
+            return new ResultDetail(Kind.POSITION, x, y, z, true, null);
+        }
+
+        /**
+         * @param failure 首次失败根因
+         * @return 无坐标的首失败载荷（失败不指向具体一格，例如区块供给失败）
+         */
+        public static ResultDetail failure(FirstFailure failure) {
+            return new ResultDetail(Kind.FAILURE, 0, 0, 0, false, Objects.requireNonNull(failure, "failure"));
+        }
+
+        /**
+         * @param failure 首次失败根因
+         * @param x       X
+         * @param y       Y
+         * @param z       Z
+         * @return 带坐标的首失败载荷
+         */
+        public static ResultDetail failure(FirstFailure failure, int x, int y, int z) {
+            return new ResultDetail(Kind.FAILURE, x, y, z, true, Objects.requireNonNull(failure, "failure"));
         }
 
         public Kind getKind() {
@@ -776,6 +813,161 @@ public final class BlueprintPlacementProtocol {
 
         public int getZ() {
             return z;
+        }
+
+        /** @return 载荷是否带坐标（{@link Kind#NONE} 恒为 false） */
+        public boolean isPositioned() {
+            return positioned;
+        }
+
+        /** @return 首失败根因；非 {@link Kind#FAILURE} 时为 null */
+        public FirstFailure getFailure() {
+            return failure;
+        }
+    }
+
+    /**
+     * 首次失败的根因载荷：原始状态码 + 发生阶段 + 可选现场。
+     *
+     * <p><b>阶段复用 {@link ProgressStage} 的显式码</b>，不另造同形枚举、不用 ordinal：阶段在两个通道里
+     * 是同一个语义（"这条读数出在执行链的哪一步"），可靠性差异只来自承载它的通道——首失败走可靠回执，
+     * 与可丢帧的 progress 通道无关。</p>
+     */
+    public static final class FirstFailure {
+
+        private final Status originalStatus;
+        private final ProgressStage stage;
+        private final ExpectedActual expectedActual;
+
+        /**
+         * @param originalStatus 首次失败时的原始状态码（不因后续回滚失败而改写）
+         * @param stage          首次失败发生的阶段
+         */
+        public FirstFailure(Status originalStatus, ProgressStage stage) {
+            this(originalStatus, stage, null);
+        }
+
+        /**
+         * @param originalStatus 首次失败时的原始状态码
+         * @param stage          首次失败发生的阶段
+         * @param expectedActual 失败现场；未采集时为 null
+         */
+        public FirstFailure(Status originalStatus, ProgressStage stage, ExpectedActual expectedActual) {
+            this.originalStatus = Objects.requireNonNull(originalStatus, "originalStatus");
+            this.stage = Objects.requireNonNull(stage, "stage");
+            this.expectedActual = expectedActual;
+        }
+
+        public Status getOriginalStatus() {
+            return originalStatus;
+        }
+
+        public ProgressStage getStage() {
+            return stage;
+        }
+
+        /** @return 失败现场；服务端没能采集时为 null（未知，不是"空气"） */
+        public ExpectedActual getExpectedActual() {
+            return expectedActual;
+        }
+    }
+
+    /**
+     * 失败现场：期望的样子与实际的样子，各一行有界摘要。
+     *
+     * <p><b>格式约定</b>（服务端生成、客户端原样展示，两侧都不重新解释这份文本）：</p>
+     * <pre>
+     * &lt;block&gt;[ te=&lt;te&gt;]
+     * block = 方块注册名 + "/" + metadata；读不到的坐标写 unknown
+     * te    = none                    该格没有实体，也不该有
+     *       | ignored                 该模式刻意不恢复这份实体 NBT（生存/冒险对容器类）
+     *       | &lt;实体 id&gt;              有实体，但内容摘要不可用
+     *       | &lt;实体 id&gt;#&lt;NBT 文本&gt;    有实体，附内容摘要（已剥离坐标键）
+     * </pre>
+     *
+     * <p>短格式是刻意的：完整 TE NBT 可能以 MiB 计，而回执的职责是让玩家知道"哪一格、差在哪"，
+     * 不是搬运存档。摘要<b>只在失败时生成</b>，成功路径一分钱不花。</p>
+     *
+     * <p><b>null 表示"未采集"，与"空气"是两回事</b>：把没采到当成 {@code minecraft:air} 会让
+     * 「诊断不了」伪装成「世界确实是空的」。</p>
+     */
+    public static final class ExpectedActual {
+
+        /**
+         * 单行摘要的 UTF-8 字节上限。
+         *
+         * <p>它是<b>防畸形帧</b>的上限，不随全量蓝图 NBT 的大小伸缩：服务端超出即按码点安全截断并置
+         * {@link #isTruncated()}，编码与解码两侧都按同一常量校验（一侧放宽就等于给畸形帧开门）。</p>
+         */
+        public static final int MAX_SUMMARY_BYTES = 512;
+
+        private final String expected;
+        private final String actual;
+        private final boolean truncated;
+
+        private ExpectedActual(String expected, String actual, boolean truncated) {
+            this.expected = expected;
+            this.actual = actual;
+            this.truncated = truncated;
+        }
+
+        /**
+         * 按 {@link #MAX_SUMMARY_BYTES} <b>码点安全</b>裁剪两侧摘要。
+         *
+         * <p>用码点累加而不是先 {@code substring} 再假定字节数：后者会切开代理对或多字节序列，
+         * 裁出来的文本既非法（解码侧按严格 UTF-8 校验时会拒帧），字节数也不可控。</p>
+         *
+         * @param expected 期望侧原文；null 表示未采集
+         * @param actual   实际侧原文；null 表示未采集
+         * @return 现场载荷
+         */
+        public static ExpectedActual of(String expected, String actual) {
+            String clippedExpected = clip(expected);
+            String clippedActual = clip(actual);
+            boolean cut = !Objects.equals(clippedExpected, expected)
+                || !Objects.equals(clippedActual, actual);
+            return new ExpectedActual(clippedExpected, clippedActual, cut);
+        }
+
+        /** @return 期望侧；null 表示未采集 */
+        public String getExpected() {
+            return expected;
+        }
+
+        /** @return 实际侧；null 表示未采集 */
+        public String getActual() {
+            return actual;
+        }
+
+        /** @return 任一侧是否被 {@link #of} 截断过 */
+        public boolean isTruncated() {
+            return truncated;
+        }
+
+        private static String clip(String text) {
+            if (text == null) {
+                return null;
+            }
+            StringBuilder clipped = new StringBuilder(text.length());
+            int bytes = 0;
+            for (int index = 0; index < text.length(); ) {
+                int codePoint = text.codePointAt(index);
+                int width = utf8Width(codePoint);
+                if (bytes + width > MAX_SUMMARY_BYTES) {
+                    return clipped.toString();
+                }
+                clipped.appendCodePoint(codePoint);
+                bytes += width;
+                index += Character.charCount(codePoint);
+            }
+            return text;
+        }
+
+        private static int utf8Width(int codePoint) {
+            if (codePoint < 0x80) return 1;
+            if (codePoint < 0x800) return 2;
+            if (codePoint < 0x10000) return 3;
+            return 4;
         }
     }
 
@@ -1136,6 +1328,11 @@ public final class BlueprintPlacementProtocol {
             this.code = code;
         }
 
+        /** @return 跨端显式码（不依赖枚举声明顺序） */
+        public int getCode() {
+            return code;
+        }
+
         private static ProgressStage decode(int code) throws IOException {
             for (ProgressStage stage : values()) {
                 if (stage.code == code) return stage;
@@ -1459,10 +1656,14 @@ public final class BlueprintPlacementProtocol {
         output.writeInt(receipt.getStatus().getCode());
         output.writeLong(receipt.getProjectionId());
         output.writeLong(receipt.getRequestId());
-        output.writeByte(detailKindCode(receipt.getDetail().getKind()));
-        output.writeInt(receipt.getDetail().getX());
-        output.writeInt(receipt.getDetail().getY());
-        output.writeInt(receipt.getDetail().getZ());
+        ResultDetail detail = receipt.getDetail();
+        output.writeByte(detailKindCode(detail.getKind()));
+        output.writeInt(detail.getX());
+        output.writeInt(detail.getY());
+        output.writeInt(detail.getZ());
+        if (detail.getKind() == ResultDetail.Kind.FAILURE) {
+            writeFirstFailure(output, detail);
+        }
         output.writeByte(receipt.isSettled() ? 1 : 0);
         output.flush();
         return bytes.toByteArray();
@@ -1485,10 +1686,10 @@ public final class BlueprintPlacementProtocol {
         int x = input.readInt();
         int y = input.readInt();
         int z = input.readInt();
+        ResultDetail detail = readDetail(input, detailKind, x, y, z);
         boolean settled = readFlag(input, "receipt settled flag") == 1;
         requireEof(input);
-        return new Receipt(
-            operation, status, projectionId, requestId, detailKindOf(detailKind, x, y, z), settled);
+        return new Receipt(operation, status, projectionId, requestId, detail, settled);
     }
 
     /**
@@ -1767,27 +1968,133 @@ public final class BlueprintPlacementProtocol {
                 return 0;
             case POSITION:
                 return 1;
+            case FAILURE:
+                return 2;
             default:
                 throw new IllegalArgumentException("Unmapped receipt detail kind: " + kind);
         }
     }
 
+    /** 首失败扩展块的状态位：带坐标 / 有期望 / 有实际 / 摘要被截断。 */
+    private static final int FAILURE_FLAG_POSITIONED = 1;
+    private static final int FAILURE_FLAG_EXPECTED = 2;
+    private static final int FAILURE_FLAG_ACTUAL = 4;
+    private static final int FAILURE_FLAG_TRUNCATED = 8;
+    private static final int FAILURE_FLAG_ALL =
+        FAILURE_FLAG_POSITIONED | FAILURE_FLAG_EXPECTED | FAILURE_FLAG_ACTUAL | FAILURE_FLAG_TRUNCATED;
+
     /**
-     * @param code 线上码
-     * @param x    X（仅位置级使用）
-     * @param y    Y（仅位置级使用）
-     * @param z    Z（仅位置级使用）
-     * @return 定位载荷
-     * @throws IOException 未知码
+     * 首失败扩展块（紧跟通用的 detailKind + 坐标之后）。
+     *
+     * <p>布局：{@code [uint8 flags][int32 原始码][uint8 阶段码][可选期望摘要][可选实际摘要]}。
+     * 坐标复用通用写出的那 3 个 int（{@code flags} 的 position 位说明它是否有效），不写第二遍——
+     * 同一事实两条真源迟早会分叉。</p>
      */
-    private static ResultDetail detailKindOf(int code, int x, int y, int z) throws IOException {
+    private static void writeFirstFailure(DataOutputStream output, ResultDetail detail) throws IOException {
+        FirstFailure failure = detail.getFailure();
+        ExpectedActual states = failure.getExpectedActual();
+        boolean hasExpected = states != null && states.getExpected() != null;
+        boolean hasActual = states != null && states.getActual() != null;
+        int flags = (detail.isPositioned() ? FAILURE_FLAG_POSITIONED : 0)
+            | (hasExpected ? FAILURE_FLAG_EXPECTED : 0)
+            | (hasActual ? FAILURE_FLAG_ACTUAL : 0)
+            | (states != null && states.isTruncated() ? FAILURE_FLAG_TRUNCATED : 0);
+        output.writeByte(flags);
+        output.writeInt(failure.getOriginalStatus().getCode());
+        output.writeByte(failure.getStage().getCode());
+        if (hasExpected) {
+            writeSummary(output, states.getExpected());
+        }
+        if (hasActual) {
+            writeSummary(output, states.getActual());
+        }
+    }
+
+    /**
+     * @param input 帧输入流（已读完通用的坐标三连）
+     * @param code  线上码
+     * @param x     X
+     * @param y     Y
+     * @param z     Z
+     * @return 终态载荷
+     * @throws IOException 未知码或扩展块损坏
+     */
+    private static ResultDetail readDetail(DataInputStream input, int code, int x, int y, int z)
+        throws IOException {
         switch (code) {
             case 0:
                 return ResultDetail.none();
             case 1:
                 return ResultDetail.position(x, y, z);
+            case 2:
+                return readFirstFailure(input, x, y, z);
             default:
                 throw new IOException("Unknown projection receipt detail kind: " + code);
+        }
+    }
+
+    private static ResultDetail readFirstFailure(DataInputStream input, int x, int y, int z)
+        throws IOException {
+        int flags = input.readUnsignedByte();
+        if ((flags & ~FAILURE_FLAG_ALL) != 0) {
+            throw new IOException("Projection receipt failure flags carry unknown bits: " + flags);
+        }
+        boolean truncated = (flags & FAILURE_FLAG_TRUNCATED) != 0;
+        boolean hasExpected = (flags & FAILURE_FLAG_EXPECTED) != 0;
+        boolean hasActual = (flags & FAILURE_FLAG_ACTUAL) != 0;
+        if (truncated && !hasExpected && !hasActual) {
+            // 截断位只在真有摘要时成立：没有摘要却说"被截断"是自相矛盾的帧
+            throw new IOException("Projection receipt failure marks a truncated summary without one");
+        }
+        Status originalStatus = Status.fromCode(input.readInt());
+        ProgressStage stage = ProgressStage.decode(input.readUnsignedByte());
+        String expected = hasExpected ? readSummary(input) : null;
+        String actual = hasActual ? readSummary(input) : null;
+        ExpectedActual states = !hasExpected && !hasActual
+            ? null : new ExpectedActual(expected, actual, truncated);
+        FirstFailure failure = new FirstFailure(originalStatus, stage, states);
+        return (flags & FAILURE_FLAG_POSITIONED) != 0
+            ? ResultDetail.failure(failure, x, y, z)
+            : ResultDetail.failure(failure);
+    }
+
+    /**
+     * 摘要文本的写出侧判据。
+     *
+     * <p>不走通用的 {@link #writeText}：summary 是唯一由服务端拼接、又原样回显给玩家的字段，
+     * 它的长度必须两侧自证——写出侧按字节上限拒绝（服务端构造时已按码点裁剪，走到这里还超限说明是
+     * 拼装错误，不该静默截断），读入侧按同一常量拒绝。</p>
+     */
+    private static void writeSummary(DataOutputStream output, String summary) throws IOException {
+        byte[] raw = summary.getBytes(UTF_8);
+        if (raw.length > ExpectedActual.MAX_SUMMARY_BYTES) {
+            throw new IOException("Projection failure summary is too long: " + raw.length);
+        }
+        output.writeShort(raw.length);
+        output.write(raw);
+    }
+
+    /**
+     * 摘要文本的读入侧判据：长度有界 + <b>严格 UTF-8</b>。
+     *
+     * <p>严格解码不是洁癖：宽容解码会把非法字节换成 U+FFFD（每个 3 字节），于是一个 512 字节的畸形帧
+     * 能解出 1536 字节的字符串——读入侧的字节上限就此被绕过，而再编码时写出侧还会因此拒帧。</p>
+     */
+    private static String readSummary(DataInputStream input) throws IOException {
+        int length = input.readUnsignedShort();
+        if (length > ExpectedActual.MAX_SUMMARY_BYTES) {
+            throw new IOException("Projection failure summary is too long: " + length);
+        }
+        byte[] raw = new byte[length];
+        input.readFully(raw);
+        try {
+            return UTF_8.newDecoder()
+                .onMalformedInput(CodingErrorAction.REPORT)
+                .onUnmappableCharacter(CodingErrorAction.REPORT)
+                .decode(ByteBuffer.wrap(raw))
+                .toString();
+        } catch (CharacterCodingException failure) {
+            throw new IOException("Projection failure summary is not valid UTF-8", failure);
         }
     }
 

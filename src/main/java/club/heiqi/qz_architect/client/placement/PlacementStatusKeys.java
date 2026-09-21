@@ -1,7 +1,10 @@
 package club.heiqi.qz_architect.client.placement;
 
+import java.util.Locale;
+
 import club.heiqi.qz_architect.blueprint.projection.ProjectionState;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.Operation;
+import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.ProgressStage;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.Status;
 
 /**
@@ -74,6 +77,19 @@ public final class PlacementStatusKeys {
             default:
                 return "qz_architect.placement.result.failed";
         }
+    }
+
+    /**
+     * 阶段读数 → 语言键。
+     *
+     * <p>键名按 {@link ProgressStage} 的枚举名小写拼：阶段两端同名（线上传的是显式码，见
+     * {@link ProgressStage#getCode()}），拼键因此不需要第二张同步表——多一张表就多一处会走偏的契约。</p>
+     *
+     * @param stage 阶段
+     * @return 语言键
+     */
+    public static String stageKey(ProgressStage stage) {
+        return "qz_architect.placement.progress.stage." + stage.name().toLowerCase(Locale.ROOT);
     }
 
     /**

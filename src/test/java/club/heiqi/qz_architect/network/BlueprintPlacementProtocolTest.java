@@ -26,6 +26,9 @@ import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.OperationReque
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.Progress;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.ProjectionBox;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.ProjectionReadout;
+import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.ExpectedActual;
+import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.FirstFailure;
+import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.ProgressStage;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.Receipt;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.ResultDetail;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.Status;
@@ -290,6 +293,106 @@ public class BlueprintPlacementProtocolTest {
         assertEquals(-1, decoded.getDetail().getX());
         assertEquals(64, decoded.getDetail().getY());
         assertEquals(-20, decoded.getDetail().getZ());
+    }
+
+    /**
+     * <b>首失败往返</b>：原始码、阶段、坐标、期望/实际必须逐字回来。
+     *
+     * <p>为什么这条不能只靠服务端日志：回滚再次失败时终态码会变成 {@code ROLLBACK_FAILED}，
+     * 「最初为什么失败」只在这份载荷里——它在 wire 上丢一个字段，实机上就永久丢一条根因。</p>
+     */
+    @Test
+    public void receiptCarriesTheFirstFailure() throws Exception {
+        ExpectedActual states = ExpectedActual.of(
+            "minecraft:chest/3 te=ignored",
+            "minecraft:chest/3 te=minecraft:chest#{Items:[1x minecraft:stone]}");
+        Receipt decoded = receiptOf(Receipt.settled(Operation.FILL, Status.ROLLBACK_FAILED, 7L,
+            ResultDetail.failure(
+                new FirstFailure(Status.CONFLICT, ProgressStage.APPLY, states), 12, 64, -30)));
+
+        assertEquals(Status.ROLLBACK_FAILED, decoded.getStatus());
+        assertEquals(ResultDetail.Kind.FAILURE, decoded.getDetail().getKind());
+        assertTrue("首失败必须带坐标", decoded.getDetail().isPositioned());
+        assertEquals(12, decoded.getDetail().getX());
+        assertEquals(64, decoded.getDetail().getY());
+        assertEquals(-30, decoded.getDetail().getZ());
+        FirstFailure failure = decoded.getDetail().getFailure();
+        assertEquals("终态码不得覆盖原始码", Status.CONFLICT, failure.getOriginalStatus());
+        assertEquals(ProgressStage.APPLY, failure.getStage());
+        assertEquals(states.getExpected(), failure.getExpectedActual().getExpected());
+        assertEquals(states.getActual(), failure.getExpectedActual().getActual());
+        assertFalse(failure.getExpectedActual().isTruncated());
+    }
+
+    /**
+     * <b>无坐标的首失败</b>（区块供给类）也必须能区分「没有位置」与「位置是全零」。
+     *
+     * <p>未采集的现场必须是 {@code null}：把它当成 {@code minecraft:air} 会让「诊断不了」在玩家那儿
+     * 看起来像「世界确实是空的」。</p>
+     */
+    @Test
+    public void receiptCarriesAPositionlessFirstFailure() throws Exception {
+        Receipt decoded = receiptOf(Receipt.settled(Operation.FILL, Status.PLACEMENT_FAILED, 8L,
+            ResultDetail.failure(new FirstFailure(Status.CHUNK_UNLOADED, ProgressStage.PREFLIGHT))));
+
+        assertEquals(ResultDetail.Kind.FAILURE, decoded.getDetail().getKind());
+        assertFalse(decoded.getDetail().isPositioned());
+        assertNull("未采集的现场必须是 null，不是空气",
+            decoded.getDetail().getFailure().getExpectedActual());
+        assertEquals(Status.CHUNK_UNLOADED, decoded.getDetail().getFailure().getOriginalStatus());
+        assertEquals(ProgressStage.PREFLIGHT, decoded.getDetail().getFailure().getStage());
+    }
+
+    /**
+     * <b>摘要按码点裁剪，且两侧都判长度</b>：上限是防畸形帧的，不随全量蓝图 NBT 伸缩。
+     *
+     * <p>裁剪必须按码点累加。先 {@code substring} 再假定字节数会切开代理对或多字节序列，
+     * 裁出的文本既非法（解码侧按严格 UTF-8 会拒帧）又不可控。</p>
+     */
+    @Test
+    public void expectedActualClipsSummariesOnCodePointBoundaries() throws Exception {
+        StringBuilder raw = new StringBuilder();
+        for (int index = 0; index < 400; index++) {
+            raw.append('测'); // 每个 3 字节：400 个 = 1200 字节，远超上限
+        }
+        ExpectedActual states = ExpectedActual.of(raw.toString(), "minecraft:air/0 te=none");
+
+        assertTrue("超限摘要必须标记截断", states.isTruncated());
+        assertTrue("裁剪后不得超过字节上限",
+            states.getExpected().getBytes(java.nio.charset.Charset.forName("UTF-8")).length
+                <= ExpectedActual.MAX_SUMMARY_BYTES);
+        assertTrue("裁剪必须是原串的前缀（不得切开码点）",
+            raw.toString().startsWith(states.getExpected()));
+        // 512 / 3 = 170.67：170 个码点占 510 字节，第 171 个会到 513 字节而越界
+        assertEquals("裁剪必须停在最后一个完整码点上", 170, states.getExpected().length());
+        assertFalse("未超限的一侧不得被标记", ExpectedActual.of("a", "b").isTruncated());
+
+        Receipt decoded = receiptOf(Receipt.settled(Operation.FILL, Status.PLACEMENT_FAILED, 1L,
+            ResultDetail.failure(new FirstFailure(Status.CONFLICT, ProgressStage.APPLY, states))));
+        ExpectedActual roundTripped = decoded.getDetail().getFailure().getExpectedActual();
+        assertTrue(roundTripped.isTruncated());
+        assertEquals(states.getExpected(), roundTripped.getExpected());
+    }
+
+    /**
+     * <b>畸形帧必须拒收</b>：未知状态位与「没有摘要却标了截断」都是自相矛盾的载荷，
+     * 把它们当可信回执读下去，客户端会照着假现场给玩家提示。
+     */
+    @Test
+    public void receiptRejectsMalformedFirstFailureFlags() throws Exception {
+        byte[] frame = BlueprintPlacementProtocol.encodeReceipt(Receipt.settled(Operation.FILL,
+            Status.PLACEMENT_FAILED, 1L,
+            ResultDetail.failure(new FirstFailure(Status.CONFLICT, ProgressStage.APPLY), 1, 2, 3)));
+        // 帧头 6 + 操作码 1 + 结果码 4 + 投影 id 8 + 请求 id 8 + 载荷形态 1 + 坐标 12 = 40
+        int flagsOffset = 40;
+
+        byte[] unknownBit = frame.clone();
+        unknownBit[flagsOffset] = (byte) (unknownBit[flagsOffset] | 0x10);
+        assertThrows(IOException.class, () -> BlueprintPlacementProtocol.decodeReceipt(unknownBit));
+
+        byte[] contradiction = frame.clone();
+        contradiction[flagsOffset] = (byte) (contradiction[flagsOffset] | 0x08);
+        assertThrows(IOException.class, () -> BlueprintPlacementProtocol.decodeReceipt(contradiction));
     }
 
     /**

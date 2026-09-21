@@ -1528,13 +1528,15 @@ public class PlacementPlatformWiringTest {
     }
 
     /**
-     * <b>已完成的投影移动后仍是已完成</b>：移动不改变"建到哪一档"。
+     * <b>已完成的投影不能被移动，被拒绝后仍是已完成</b>。
      *
-     * <p>第 59 路审查实测：把 {@code onMoveSettled} 成功分支改成"一律 MARKED"后全仓仍全绿
-     * （该分支的用例前置恒为待填充）。这条把 COMPLETE 档钉住。</p>
+     * <p>旧版这条的前置是直接 {@code setState(COMPLETE)}，在那个语义下"完成态移动成功后仍是完成"是可达的；
+     * 参数冻结（用户 2026-09-20 裁定）之后它不可达了：{@code COMPLETE} 只可能由一次成功填充产生，而那次填充
+     * 必然让 {@code lastBatchId > 0}，也就是"已建造"——移动从此被拒。测试因此改为钉住真正成立的契约：
+     * 完成态投影的移动被拒，且状态、进度、锚点一个都不动（拒绝必须零副作用）。</p>
      */
     @Test
-    public void moveOfACompletedProjectionKeepsItCompleted() throws Exception {
+    public void moveOfACompletedProjectionIsRejectedAndKeepsItCompleted() throws Exception {
         File dir = temporaryDirectory();
         ShellWorld world = world(0, dir);
         ShellPlayer player = player(server("tester"), world, "tester", 0);
@@ -1544,14 +1546,22 @@ public class PlacementPlatformWiringTest {
         ReceiptRecorder created = new ReceiptRecorder();
         manager().create(player, createRequest(0, false), created);
         long id = created.receipt.getProjectionId();
+
+        // 真实路径：完成态只能来自一次被受理过的填充（判据是受理批次，不变量 P3 不追踪已放置块）
         Projection projection = projectionsOf(manager()).get(Long.valueOf(id));
+        ReceiptRecorder accepted = new ReceiptRecorder();
+        manager().operate(player, OperationRequest.fill(id, 5L), accepted);
+        assertEquals("前置：填充必须被受理", Status.SUCCESS, accepted.status());
+        assertTrue("前置：受理后必须算作已建造", projection.getLastBatchId() > 0L);
         projection.setState(ProjectionState.COMPLETE);
         projection.setProgress(4096L, 4096L);
+        int originBefore = projection.getOriginX();
 
         ReceiptRecorder moved = new ReceiptRecorder();
         manager().operate(player, OperationRequest.move(
             id, 64, 64, 64, OrthogonalTransform.identity(), null), moved);
-        assertEquals("移动必须被受理", Status.SUCCESS, moved.status());
+        assertEquals("已完成的投影不能再移动", Status.ALREADY_BUILT, moved.status());
+        assertTrue("拒绝同样是即时终态帧", moved.receipt.isSettled());
 
         for (int tick = 0; tick < 64; tick++) {
             manager().onServerTick(tick());
@@ -1559,8 +1569,8 @@ public class PlacementPlatformWiringTest {
 
         Projection after = projectionsOf(manager()).get(Long.valueOf(id));
         assertNotNull(after);
-        assertEquals("已完成的投影移动后必须仍是已完成", ProjectionState.COMPLETE, after.getState());
-        assertEquals("锚点必须更新到请求的新位置", 64, after.getOriginX());
+        assertEquals("被拒绝的移动不得改变建造档位", ProjectionState.COMPLETE, after.getState());
+        assertEquals("被拒绝的移动不得改锚点", originBefore, after.getOriginX());
     }
 
     /**

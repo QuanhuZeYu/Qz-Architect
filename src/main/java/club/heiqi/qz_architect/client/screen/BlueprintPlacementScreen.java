@@ -14,8 +14,8 @@ import club.heiqi.qz_architect.client.ClientFeedback;
 import club.heiqi.qz_architect.client.config.QzArchitectClientConfig;
 import club.heiqi.qz_architect.client.config.QzArchitectClientConfigSchema;
 import club.heiqi.qz_architect.client.placement.ClientPlacementSession;
+import club.heiqi.qz_architect.client.placement.PlacementFailureText;
 import club.heiqi.qz_architect.client.placement.PlacementGhostStats;
-import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.ResultDetail;
 import club.heiqi.uilib.ui.event.UiKeyCodes;
 import club.heiqi.uilib.ui.reactive.Computed;
 import club.heiqi.uilib.ui.reactive.ReadableSignal;
@@ -921,24 +921,13 @@ public final class BlueprintPlacementScreen extends McScreenBridge {
         void updateServerReadouts(ClientBlueprintPlacementController controller) {
             // 只剩"这次提交失败在哪一格"：投影列表与建造进度归投影面板（它有自己的入口），
             // 会话面板的读数不该跟着服务端投影表走
-            setIfChanged(failureSignal, describeFailure(controller.getLastFailureDetail()));
+            setIfChanged(failureSignal, PlacementFailureText.describe(controller.getLastFailureDetail()));
         }
 
         private static void setIfChanged(Signal<String> signal, String text) {
             if (!text.equals(signal.get())) {
                 signal.set(text);
             }
-        }
-
-        private static String describeFailure(ResultDetail detail) {
-            if (detail == null || detail.getKind() == ResultDetail.Kind.NONE) {
-                return "";
-            }
-            return ClientFeedback.describe(
-                "qz_architect.placement.failure.position",
-                Integer.valueOf(detail.getX()),
-                Integer.valueOf(detail.getY()),
-                Integer.valueOf(detail.getZ()));
         }
 
         private UiAction consumeAction() {

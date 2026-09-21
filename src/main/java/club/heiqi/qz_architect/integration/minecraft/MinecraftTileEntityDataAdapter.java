@@ -245,6 +245,57 @@ public final class MinecraftTileEntityDataAdapter {
         return currentNbt.equals(decode(data));
     }
 
+    /**
+     * 失败诊断摘要：payload <b>规范形态</b>的一行文本（<b>只在失败时调用</b>）。
+     *
+     * <p>与 {@link #matches} 共用同一口径——payload 侧过 {@link #canonical}、随后剔除坐标键——
+     * 否则"比对说不相等"与"摘要说看起来一样"会同时出现在一条回执里，玩家无从判断该信哪个。
+     * 世界侧不走插件（理由见 {@link #matches} 的说明），这里同样不走过。</p>
+     *
+     * @param data 蓝图侧的实体载荷；null 表示该格没有实体
+     * @return 一行摘要；null 表示没有实体
+     * @throws IOException 载荷损坏（调用方按"摘要未采集"处理，不得丢掉根因）
+     */
+    public String describe(TileEntityData data) throws IOException {
+        if (data == null) {
+            return null;
+        }
+        return summarize(decode(data));
+    }
+
+    /**
+     * 失败诊断摘要：目标格<b>当前</b>实体的一行文本（<b>只在失败时调用</b>）。
+     *
+     * @param world 世界
+     * @param x     X
+     * @param y     Y
+     * @param z     Z
+     * @return 一行摘要；null 表示该格没有实体
+     */
+    public String describe(World world, int x, int y, int z) {
+        TileEntity current = world.getTileEntity(x, y, z);
+        if (current == null) {
+            return null;
+        }
+        NBTTagCompound nbt = new NBTTagCompound();
+        current.writeToNBT(nbt);
+        removeCoordinates(nbt);
+        return summarize(nbt);
+    }
+
+    /**
+     * 实体 id + 内容文本。
+     *
+     * <p>带 id 是因为<b>换了一种实体</b>与<b>同一种实体内容不同</b>是两类故障；只给内容文本时
+     * 玩家要从一长串 NBT 里自己找这点差别。内容用 NBT 自身的标准文本，不用任何异常的
+     * {@code toString}——后者是栈信息，不是状态摘要。</p>
+     */
+    private static String summarize(NBTTagCompound nbt) {
+        String entityId = nbt.getString("id");
+        String body = nbt.toString();
+        return entityId.isEmpty() ? body : entityId + "#" + body;
+    }
+
     public void validate(TileEntityData data) throws IOException {
         if (data != null) {
             decode(data);

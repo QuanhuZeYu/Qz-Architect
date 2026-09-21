@@ -52,9 +52,12 @@ import club.heiqi.qz_architect.blueprint.projection.MaterialManifest;
 import club.heiqi.qz_architect.blueprint.projection.Projection;
 import club.heiqi.qz_architect.blueprint.projection.ProjectionState;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.CreateRequest;
+import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.ExpectedActual;
+import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.FirstFailure;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.Operation;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.OperationRequest;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.Progress;
+import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.ProgressStage;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.ProjectionBox;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.ProjectionReadout;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.Receipt;
@@ -331,9 +334,25 @@ public final class ServerProjectionRegistry {
 
     /** @return 失败留痕里的位置后缀（无定位时为空串） */
     private static String describeDetail(ResultDetail detail) {
-        return detail.getKind() == ResultDetail.Kind.POSITION
+        return detail.isPositioned()
             ? " at " + detail.getX() + ", " + detail.getY() + ", " + detail.getZ()
             : "";
+    }
+
+    /**
+     * @param detail 首失败载荷；可为 null
+     * @return 失败现场的日志后缀（未采集时为空串）
+     *
+     * <p>服务端日志是现场唯一的可检索去处：回执只到玩家那一台，而运维翻的是服务端日志。
+     * 摘要本身有界（{@link ExpectedActual#MAX_SUMMARY_BYTES}），不会把日志拖成 MiB 级。</p>
+     */
+    private static String describeSummary(ResultDetail detail) {
+        FirstFailure failure = detail == null ? null : detail.getFailure();
+        ExpectedActual states = failure == null ? null : failure.getExpectedActual();
+        if (states == null) {
+            return "";
+        }
+        return " (expected " + states.getExpected() + ", actual " + states.getActual() + ")";
     }
 
     /**
@@ -520,10 +539,12 @@ public final class ServerProjectionRegistry {
     /**
      * 填充建造：给这份投影启动一次建造执行。
      *
-     * <p><b>批 A1 的已知边界</b>：虚拟容器尚未落地，材料仍按旧的"预检玩家背包并直接扣减"语义
-     * （{@code PlacementModeAdapter}）。批 A2 会把材料流改成「玩家背包 → 投影虚拟容器 → 世界」，
-     * 那时填充才真正成为"把材料托管进投影"的动作。这一步先把<b>投影级操作</b>与建造执行打通，
-     * 让协议、投影表、持久化、多投影并存四条一起可用。</p>
+     * <p><b>材料在预检扫完之后一次性托管</b>：需求全知后把「需求 − 容器已有」的差额搬进投影容器并
+     * 落盘；实际扣减按 APPLY 真正动过手的格结算（开工即消耗），不是按预检需求——两者在跨 tick 竞态下
+     * 会分叉，理由见 {@code consumedItems} 的说明。</p>
+     *
+     * <p><b>可填充档位 = 待填充 + 已完成</b>：后者是补建入口（已经匹配的格零写零费）。建造中 / 移除中 /
+     * 移动中仍然拒绝：那三种状态的含义是「有执行器正在动它」，再填充会让两个执行器抢同一份投影。</p>
      *
      * <p>幂等键 = 投影 id + 递增批次号：重复投递的旧批次回 {@link Status#STALE_BATCH}，
      * 不产生第二次建造。</p>
@@ -693,11 +714,15 @@ public final class ServerProjectionRegistry {
     /**
      * 再编辑：把投影取回为可编辑（蓝图 §1.2）。
      *
-     * <p><b>对世界与材料都"不动"</b>：已建造的方块留在原处，容器里的材料原样留着——再编辑只改投影
-     * 自身的状态（建造中 / 已完成 → 待填充），让玩家可以重新调整位置与姿态（位置调整走「移动」），
-     * 然后再次填充建造。</p>
+     * <p><b>只对从未填充过的投影开放</b>（用户 2026-09-20 裁定）：再编辑会把投影参数（锚点 / 姿态 /
+     * 层规格）搬到"已经写出去的块"旁边，世界里的已建部分与新的定义就此对不上。判据是投影已经受理过
+     * 一次填充（{@code lastBatchId > 0}），刻意保守——预检期失败、一个方块都没写的投影同样算"已建造"。
+     * 要改参数只能取消投影后重新投影。</p>
      *
-     * <p><b>建造中必须先停执行器</b>：执行器不跨调用存活，若只把状态改回 {@code MARKED} 而让它继续跑，
+     * <p><b>对世界与材料都"不动"</b>：已建造的方块留在原处，容器里的材料原样留着——再编辑只改投影
+     * 自身的状态（→ 待填充），让玩家可以重新调整位置与姿态，然后再次填充建造。</p>
+     *
+     * <p><b>在途执行器先停</b>：执行器不跨调用存活，若只把状态改回 {@code MARKED} 而让它继续跑，
      * 它会一边写世界一边推进一份"已退回待填充"的投影——状态与事实分叉。中止与取消同口径：
      * 已放置的块不回滚（蓝图明确定案"不管"）。</p>
      *
@@ -1111,7 +1136,8 @@ public final class ServerProjectionRegistry {
      * 一次建造执行的终态：更新投影状态、落盘、刷新视图。
      *
      * <p>失败与中止都把状态退回 {@link ProjectionState#MARKED}——投影本身没被销毁（不变量 P1），
-     * 玩家可以再填充一次重试，而不是被迫重新标记。</p>
+     * 玩家可以再填充一次重试（已经匹配的格零写零费），而不是被迫重新标记。参数此时已经冻结
+     * （{@code lastBatchId} 已落定）：想改位置或姿态只能取消后重新投影。</p>
      *
      * <p><b>例外：{@code NOTHING_PLACEABLE}</b>——它表示「这一轮没有任何要放的东西」（零变更），
      * 不是失败。此时必须保持进入前的档位：一份已经建成的投影再次填充本来就会走到这里，
@@ -1821,7 +1847,14 @@ public final class ServerProjectionRegistry {
          * 同一条 {@code PLACEMENT_FAILED} 出在读世界、写世界还是收口，运维的动作完全不同。</p>
          */
         private Stage failureStage;
-        private ResultDetail failureDetail = ResultDetail.none();
+        /**
+         * 首个失败的完整根因载荷（原始码 + 阶段 + 可选坐标 + 可选期望/实际）；从未失败过时为 null。
+         *
+         * <p><b>为什么必须与 {@link #failureStatus} 分开存</b>：后者会随每一次失败（含回滚链上的）改写，
+         * 而回滚再次失败时终态码必须如实变成 {@code ROLLBACK_FAILED}——原始码因此需要第二个去处，
+         * 否则「最初为什么失败」会在收口那一刻被永久丢掉。</p>
+         */
+        private ResultDetail firstFailure;
         private long positionIndex;
         /**
          * 回滚/校验游标。**必须是 long**：账本 `size()` 是 long，而作用域格数可以超过 int 域
@@ -2326,7 +2359,7 @@ public final class ServerProjectionRegistry {
                         world.setBlock(x, y, z, desired.getBlock(), desired.getMetadata(), 0);
                     }
                     if (world.getBlock(x, y, z) != desired.getBlock()) {
-                        fail(Status.PLACEMENT_FAILED, null);
+                        failAt(Status.PLACEMENT_FAILED, null, x, y, z);
                         return;
                     }
                 }
@@ -2376,7 +2409,7 @@ public final class ServerProjectionRegistry {
                 }
                 ResolvedState desired = desired(slot);
                 if (world.getBlock(x, y, z) != desired.getBlock()) {
-                    fail(Status.PLACEMENT_FAILED, null);
+                    failAt(Status.PLACEMENT_FAILED, null, x, y, z);
                     return;
                 }
                 if (world.getBlockMetadata(x, y, z) != desired.getMetadata()) {
@@ -2387,12 +2420,12 @@ public final class ServerProjectionRegistry {
                     desired.getBlock(), desired.getMetadata(), desiredTileEntity)) {
                     if (!applyTileEntity(x, y, z, desiredTileEntity)
                         || !matches(world, x, y, z, desired, desiredTileEntity)) {
-                        fail(Status.PLACEMENT_FAILED, null);
+                        failAt(Status.PLACEMENT_FAILED, null, x, y, z);
                         return;
                     }
                 } else if (world.getBlock(x, y, z) != desired.getBlock()
                     || world.getBlockMetadata(x, y, z) != desired.getMetadata()) {
-                    fail(Status.PLACEMENT_FAILED, null);
+                    failAt(Status.PLACEMENT_FAILED, null, x, y, z);
                     return;
                 }
                 positionIndex++;
@@ -2421,7 +2454,7 @@ public final class ServerProjectionRegistry {
                     ? matchesDesired(slot, x, y, z, false)
                     : originals.get(Math.toIntExact(positionIndex)).matchesStable(world);
                 if (!matches) {
-                    fail(Status.PLACEMENT_FAILED, null);
+                    failAt(Status.PLACEMENT_FAILED, null, x, y, z);
                     return;
                 }
                 positionIndex++;
@@ -2685,28 +2718,31 @@ public final class ServerProjectionRegistry {
             if (stage == Stage.DONE) {
                 return;
             }
+            boolean rollbackPhase = stage == Stage.ROLLBACK
+                || stage == Stage.ROLLBACK_FINALIZE
+                || stage == Stage.ROLLBACK_VERIFY
+                || stage == Stage.ROLLBACK_NOTIFY;
+            // 首次失败才是根因：后续失败（尤其是回滚链上的）不得覆盖它，
+            // 无论定位、相位还是现场，玩家/运维要看的都是"第一处出问题的地方"
+            boolean first = !rollbackPhase && failureStage == null;
+            if (first) {
+                failureStage = stage;
+                firstFailure = captureFirstFailure(status, detail);
+            }
             if (failure != null) {
                 QzArchitect.LOG.error("Blueprint build job " + projection.getId() + " failed at phase "
                     + stage + " (" + status + ")" + describeDetail(detail), failure);
-            } else if (failureStage == null) {
+            } else if (first || failureStage == null) {
                 // 业务失败（CONFLICT / PLACEMENT_FAILED …）传进来的异常是 null。旧口径只在异常非 null 时
                 // 打日志，于是「为什么失败」在服务端彻底无痕：2026-09-20 实机事故的日志里只有 5941 条
-                // 回滚复核失败，原始失败码与坐标全丢。首失败必须有可检索的记录，与异常无关。
+                // 回滚复核失败，原始失败码与坐标全丢。首失败必须有可检索的记录，与异常无关，
+                // 现场摘要同样进日志——服务端日志是运维唯一能翻的地方。
                 QzArchitect.LOG.warn("Blueprint build job " + projection.getId() + " failed at phase "
-                    + stage + " (" + status + ")" + describeDetail(detail));
+                    + stage + " (" + status + ")" + describeDetail(detail) + describeSummary(firstFailure));
             }
-            if (stage == Stage.ROLLBACK
-                || stage == Stage.ROLLBACK_FINALIZE
-                || stage == Stage.ROLLBACK_VERIFY
-                || stage == Stage.ROLLBACK_NOTIFY) {
+            if (rollbackPhase) {
                 rollbackFailed = true;
                 return;
-            }
-            if (failureStage == null) {
-                // 首次失败才是根因：后续失败（尤其是回滚链上的）会覆盖掉它，
-                // 无论定位还是相位，玩家/运维要看的都是"第一处出问题的地方"
-                failureStage = stage;
-                failureDetail = detail;
             }
             failureStatus = status;
             if (!writesStarted) {
@@ -2802,7 +2838,7 @@ public final class ServerProjectionRegistry {
                 // 定位载荷不再随回执走：回执在**受理点**已经发出（填充/取消都是即时的），
                 // 建造过程是受理之后的事。失败位置因此交给终态端口，由投影表写进日志——
                 // 这是"投影是唯一真源"的直接后果：客户端不再等一条"这次作业的终态帧"。
-                settled.settled(status, changedBlocks, detailFor(status));
+                settled.settled(status, changedBlocks, detailFor());
             } catch (RuntimeException | LinkageError failure) {
                 QzArchitect.LOG.error("Could not report the terminal state of blueprint build job "
                     + projection.getId() + " (" + status + ")", failure);
@@ -2810,16 +2846,134 @@ public final class ServerProjectionRegistry {
         }
 
         /**
-         * 终态级（PLACEMENT_FAILED / ROLLBACK_FAILED）给失败阶段；其余失败码沿用失败当时的定位载荷。
+         * @return 终态回执携带的载荷：首失败的完整根因（一次性采好，终态码改写也带得走）
          *
-         * @param status 终态码
-         * @return 定位载荷
+         * <p>旧口径在这里只带"位置"，且终态级失败（PLACEMENT_FAILED / ROLLBACK_FAILED）强制返回
+         * {@code none}——玩家于是只看到「放置失败 / 回滚未完整」，而「哪一格、期望什么、实际什么」
+         * 随首失败一起被丢掉（2026-09-20 实机事故的第二个信息缺口）。</p>
          */
-        private ResultDetail detailFor(Status status) {
-            // 终态级失败（PLACEMENT_FAILED / ROLLBACK_FAILED）同样要把首失败定位带出去：旧口径在这里
-            // 强制返回 {@code none}，于是玩家只看到「放置失败 / 回滚未完整」，而「哪一格出的问题」
-            // 随首失败一起被丢掉（2026-09-20 实机事故的第二个信息缺口）。
-            return failureDetail;
+        private ResultDetail detailFor() {
+            return firstFailure == null ? ResultDetail.none() : firstFailure;
+        }
+
+        /**
+         * 首失败载荷：原始码 + 阶段 + 坐标 + 现场摘要。
+         *
+         * <p><b>诊断失败不得覆盖根因</b>：摘要要读世界（可能触发区块加载、读实体 NBT），它自己抛异常时
+         * 只留一条 WARN，首失败照样按"已知的码 / 阶段 / 坐标、未采集的现场"发出去。少了这条兜底，
+         * 一次诊断故障会把 2026-09-20 那类"原始失败全丢"的事故原样重演一遍。</p>
+         */
+        private ResultDetail captureFirstFailure(Status status, ResultDetail detail) {
+            ProgressStage progress = progressStageOf(stage);
+            ExpectedActual states = null;
+            try {
+                states = describeFailureStates(detail);
+            } catch (IOException | RuntimeException | LinkageError diagnosticFailure) {
+                QzArchitect.LOG.warn("Blueprint build job " + projection.getId()
+                    + " could not summarize the failing cell; the first failure is still reported"
+                    + " without its states", diagnosticFailure);
+            }
+            FirstFailure failure = new FirstFailure(status, progress, states);
+            return detail.isPositioned()
+                ? ResultDetail.failure(failure, detail.getX(), detail.getY(), detail.getZ())
+                : ResultDetail.failure(failure);
+        }
+
+        /**
+         * 失败现场：期望来自蓝图槽位，实际来自世界。
+         *
+         * <p><b>只有坐标确实对得上当前游标那一格时才采</b>：区块供给类失败的坐标是"卡住的那一列"，
+         * 拿它去读蓝图槽位会得到一条张冠李戴的摘要——那比没有摘要更有害。对不上就返回 null
+         * （= 现场未采集），根因照发。</p>
+         */
+        private ExpectedActual describeFailureStates(ResultDetail detail) throws IOException {
+            if (!detail.isPositioned()) {
+                return null;
+            }
+            long index = positionIndex;
+            if (index < 0L || index >= cursor.getVolume()) {
+                return null;
+            }
+            if (worldX(index) != detail.getX()
+                || worldY(index) != detail.getY()
+                || worldZ(index) != detail.getZ()) {
+                return null;
+            }
+            PlacementSlot slot = slot(index);
+            ResolvedState target = desired(slot);
+            TileEntityData data = slot.getTileEntityData();
+            return ExpectedActual.of(
+                describeExpected(target, data),
+                describeActual(detail.getX(), detail.getY(), detail.getZ()));
+        }
+
+        /** 期望侧：蓝图槽位的规范形态；容器 NBT 被模式刻意忽略时明确写 ignored。 */
+        private String describeExpected(ResolvedState target, TileEntityData data) throws IOException {
+            String te;
+            if (data == null) {
+                te = "none";
+            } else if (!modeAdapter.restoreTileEntityData(target.getBlock(), target.getMetadata(), data)) {
+                // 生存/冒险对容器类刻意不恢复 NBT：被忽略的物品栏不是失败原因，摘要必须显式说明，
+                // 否则玩家会照着一份"期望箱子里有 27 组东西"去排查一个与物品栏无关的故障。
+                te = "ignored";
+            } else {
+                te = tileEntityAdapter.describe(data);
+            }
+            return blockName(target.getBlock()) + "/" + target.getMetadata() + " te=" + te;
+        }
+
+        /** 实际侧：世界当前的样子。 */
+        private String describeActual(int x, int y, int z) {
+            Block block = world.getBlock(x, y, z);
+            if (block == null) {
+                // null 方块只在空壳世界之外不该出现；"读不出来"与"是空气"必须分开报
+                return world.isAirBlock(x, y, z) ? "minecraft:air/0 te=none" : "unknown";
+            }
+            String te = tileEntityAdapter.describe(world, x, y, z);
+            return blockName(block) + "/" + world.getBlockMetadata(x, y, z)
+                + " te=" + (te == null ? "none" : te);
+        }
+
+        private String blockName(Block block) {
+            if (block == null) {
+                return "minecraft:air";
+            }
+            String name = blockIdentity.nameOf(block);
+            return name == null ? "unknown" : name;
+        }
+
+        /**
+         * 执行相位 → 观测阶段的<b>显式</b>映射。
+         *
+         * <p>{@link Stage#DONE} 不在这张表里（它不是可观测阶段，见 {@link Stage#unifiedProgress()}）；
+         * 首失败到达这里时相位一定不是终态——{@code failWithDetail} 在终态相位直接早退。</p>
+         */
+        private static ProgressStage progressStageOf(Stage phase) {
+            switch (phase) {
+                case PREFLIGHT:
+                    return ProgressStage.PREFLIGHT;
+                case SNAPSHOT:
+                    return ProgressStage.SNAPSHOT;
+                case APPLY:
+                    return ProgressStage.APPLY;
+                case FINALIZE:
+                    return ProgressStage.FINALIZE;
+                case VERIFY:
+                    return ProgressStage.VERIFY;
+                case NOTIFY:
+                    return ProgressStage.NOTIFY;
+                case ROLLBACK:
+                    return ProgressStage.ROLLBACK;
+                case ROLLBACK_FINALIZE:
+                    return ProgressStage.ROLLBACK_FINALIZE;
+                case ROLLBACK_VERIFY:
+                    return ProgressStage.ROLLBACK_VERIFY;
+                case ROLLBACK_NOTIFY:
+                    return ProgressStage.ROLLBACK_NOTIFY;
+                case DONE:
+                default:
+                    throw new IllegalStateException("Terminal phase cannot carry a first failure: " + phase);
+            }
         }
 
         private ResolvedState desired(PlacementSlot slot) {

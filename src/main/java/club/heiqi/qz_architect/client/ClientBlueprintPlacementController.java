@@ -1343,8 +1343,7 @@ public final class ClientBlueprintPlacementController {
         Progress reading = progressState.reading();
         String text = "";
         if (reading != null) {
-            String stage = ClientFeedback.describe("qz_architect.placement.progress.stage."
-                + reading.getStage().name().toLowerCase(java.util.Locale.ROOT));
+            String stage = ClientFeedback.describe(PlacementStatusKeys.stageKey(reading.getStage()));
             String activity = ClientFeedback.describe(progressWasStale
                 ? "qz_architect.placement.progress.stale"
                 : reading.isWaitingForChunks() ? "qz_architect.placement.progress.waiting_chunks"

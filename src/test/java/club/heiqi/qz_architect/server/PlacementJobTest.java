@@ -59,6 +59,12 @@ import club.heiqi.qz_architect.integration.minecraft.TransformedPlacementCursor;
 import club.heiqi.qz_architect.blueprint.projection.MaterialBuffer;
 import club.heiqi.qz_architect.blueprint.projection.MaterialKey;
 import club.heiqi.qz_architect.blueprint.projection.Projection;
+import club.heiqi.qz_architect.network.BlueprintPlacementProtocol;
+import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.ExpectedActual;
+import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.FirstFailure;
+import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.Operation;
+import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.ProgressStage;
+import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.Receipt;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.ResultDetail;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.Status;
 import club.heiqi.qz_architect.server.ServerProjectionRegistry.ProjectionJob;
@@ -874,9 +880,49 @@ public class PlacementJobTest {
             String.valueOf(readField(job, "failureStatus")));
         assertEquals("失败必须定位在校验相位", "VERIFY", String.valueOf(readField(job, "failureStage")));
         assertEquals("回报的终态码", Status.PLACEMENT_FAILED, recorder.status);
-        // 阶段码已下线（见 BuildJob.Stage 的说明）：校验相位的失败没有可指的位置，
-        // 定位载荷只能是"无定位"；相位本身仍可从作业内部读到（failureStage）
-        assertEquals("校验失败不能凭空造出一个位置", ResultDetail.Kind.NONE, recorder.detail.getKind());
+        // 校验失败现在带得出完整根因：原始码 + 阶段 + 「哪一格」+ 现场（旧口径在这里只给"无定位"，
+        // 玩家因此只能看到一个 PLACEMENT_FAILED，而那一格是要他自己去猜的）
+        assertEquals("校验失败必须给出首失败载荷", ResultDetail.Kind.FAILURE, recorder.detail.getKind());
+        FirstFailure root = recorder.detail.getFailure();
+        assertEquals("原始码必须保留", Status.PLACEMENT_FAILED, root.getOriginalStatus());
+        assertEquals("阶段必须是校验相位", ProgressStage.VERIFY, root.getStage());
+        assertTrue("校验失败必须指向那一格", recorder.detail.isPositioned());
+        assertNotNull("校验失败的现场必须采到（期望是方块、实际是空气）", root.getExpectedActual());
+        job.closeLedger();
+    }
+
+    /**
+     * <b>失败现场采集自己出错时，根因一个字段都不能丢</b>。
+     *
+     * <p>现场摘要要读世界（可能触发区块加载、实体 NBT 反序列化），这条路径上的异常与"放置失败"是两回事：
+     * 拿它当根因上报，会把真正的失败码换成一个诊断故障的栈——正是 2026-09-20 那次"原始失败全丢"的
+     * 第二种形态。做法：让目标格被另一个方块占住（非 force 投影当场判 CONFLICT，这条判定本身不读实体），
+     * 同时让世界的实体读取恒抛。</p>
+     */
+    @Test
+    public void diagnosticWorldReadFailureKeepsTheFirstFailure() throws Exception {
+        File dir = Files.createTempDirectory("placement-job-test").toFile();
+        ShellServer server = server("tester");
+        ShellWorld world = world(0, dir);
+        world.blocks.put("0,64,0", shellBlock());
+        world.failTileEntityRead = true;
+        ShellPlayer player = player(server, world, "tester", 0);
+        ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
+        BuildJob job = job(player, world, projection(13L, false, allAirBlueprintQuietly(16)),
+            new FakeCursor(1, 1, 1, true), state -> new ResolvedState(SHELL_BLOCK, 0));
+        drive(job, 16);
+
+        assertEquals(true, isDone(job));
+        assertEquals("根因必须是冲突，不能被诊断异常替换", Status.CONFLICT, recorder.status);
+        assertEquals(ResultDetail.Kind.FAILURE, recorder.detail.getKind());
+        FirstFailure root = recorder.detail.getFailure();
+        assertEquals(Status.CONFLICT, root.getOriginalStatus());
+        assertEquals(ProgressStage.PREFLIGHT, root.getStage());
+        assertTrue("坐标必须照样带上", recorder.detail.isPositioned());
+        assertEquals(0, recorder.detail.getX());
+        assertEquals(64, recorder.detail.getY());
+        assertEquals(0, recorder.detail.getZ());
+        assertNull("现场采不到就必须是未采集，不得伪造", root.getExpectedActual());
         job.closeLedger();
     }
 
@@ -908,6 +954,32 @@ public class PlacementJobTest {
         assertEquals("回滚没还原就必须如实报 ROLLBACK_FAILED", Status.ROLLBACK_FAILED,
             recorder.status);
         assertEquals("世界仍留着写入的格", 8, world.blocks.size());
+
+        // 终态码被回滚链改写成 ROLLBACK_FAILED，但「最初为什么失败」必须原样在载荷里
+        assertEquals("终态载荷必须是首失败", ResultDetail.Kind.FAILURE, recorder.detail.getKind());
+        FirstFailure root = recorder.detail.getFailure();
+        assertEquals("回滚失败不得覆盖原始码", Status.PLACEMENT_FAILED, root.getOriginalStatus());
+        assertEquals("原始失败阶段必须是终局化", ProgressStage.FINALIZE, root.getStage());
+        assertTrue("首失败必须带坐标", recorder.detail.isPositioned());
+        ExpectedActual states = root.getExpectedActual();
+        assertNotNull("现场必须采到（期望写 metadata=1、实际被世界吞成 0）", states);
+        assertEquals("期望侧必须是蓝图要求的形态", "qz_architect:shell/1 te=none", states.getExpected());
+        assertEquals("实际侧必须是世界当前的样子", "qz_architect:shell/0 te=none", states.getActual());
+
+        // 终态往返：可靠性由回执承载，编解码不得丢掉这些字段里的任何一个
+        Receipt roundTripped = BlueprintPlacementProtocol.decodeReceipt(
+            BlueprintPlacementProtocol.encodeReceipt(
+                Receipt.settled(Operation.FILL, recorder.status, 1L, recorder.detail)));
+        assertEquals(Status.ROLLBACK_FAILED, roundTripped.getStatus());
+        ResultDetail shipped = roundTripped.getDetail();
+        assertEquals(ResultDetail.Kind.FAILURE, shipped.getKind());
+        assertEquals(recorder.detail.getX(), shipped.getX());
+        assertEquals(recorder.detail.getY(), shipped.getY());
+        assertEquals(recorder.detail.getZ(), shipped.getZ());
+        assertEquals(Status.PLACEMENT_FAILED, shipped.getFailure().getOriginalStatus());
+        assertEquals(ProgressStage.FINALIZE, shipped.getFailure().getStage());
+        assertEquals(states.getExpected(), shipped.getFailure().getExpectedActual().getExpected());
+        assertEquals(states.getActual(), shipped.getFailure().getExpectedActual().getActual());
         job.closeLedger();
     }
 
@@ -1584,6 +1656,8 @@ public class PlacementJobTest {
         private java.util.Map<String, Block> blocks;
         private java.util.Map<String, Integer> metadata;
         private Runnable onBlockAccess;
+        /** 读实体是否抛错：用于压「诊断读取世界失败不得覆盖根因」。 */
+        private boolean failTileEntityRead;
 
         private ShellWorld() {
             super(null, null, "", 0, null, null);
@@ -1627,6 +1701,11 @@ public class PlacementJobTest {
 
         @Override
         public TileEntity getTileEntity(int x, int y, int z) {
+            if (failTileEntityRead) {
+                // 失败现场摘要要读世界（可能触发区块加载 / 实体反序列化），这条路径上的异常与"放置失败"
+                // 是两回事；让它可以失败，才能证明诊断故障不会替换掉根因
+                throw new IllegalStateException("tile entity read failed");
+            }
             return null;
         }
 

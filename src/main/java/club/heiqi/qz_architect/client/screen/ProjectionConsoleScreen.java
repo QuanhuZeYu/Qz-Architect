@@ -10,10 +10,10 @@ import club.heiqi.qz_architect.client.ClientBlueprintPlacementController;
 import club.heiqi.qz_architect.client.ClientFeedback;
 import club.heiqi.qz_architect.client.config.QzArchitectClientConfig;
 import club.heiqi.qz_architect.client.config.QzArchitectClientConfigSchema;
+import club.heiqi.qz_architect.client.placement.PlacementFailureText;
 import club.heiqi.qz_architect.client.placement.PlacementStatusKeys;
 import club.heiqi.qz_architect.client.placement.ProjectionConsole;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.ProjectionReadout;
-import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.ResultDetail;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.View;
 import club.heiqi.uilib.ui.reactive.ReadableSignal;
 import club.heiqi.uilib.ui.reactive.Signal;
@@ -413,7 +413,7 @@ public final class ProjectionConsoleScreen extends McScreenBridge {
                     Integer.valueOf(controller.getMoveTargetY()),
                     Integer.valueOf(controller.getMoveTargetZ()))
                 : "");
-            setIfChanged(failureSignal, describeFailure(controller.getLastFailureDetail()));
+            setIfChanged(failureSignal, PlacementFailureText.describe(controller.getLastFailureDetail()));
             boolean moving = controller.isMoving();
             if (movingSignal.get().booleanValue() != moving) {
                 movingSignal.set(Boolean.valueOf(moving));
@@ -483,17 +483,6 @@ public final class ProjectionConsoleScreen extends McScreenBridge {
                 text.append(ClientFeedback.describe("qz_architect.placement.projection.materials_truncated"));
             }
             return text.toString();
-        }
-
-        private static String describeFailure(ResultDetail detail) {
-            if (detail == null || detail.getKind() == ResultDetail.Kind.NONE) {
-                return "";
-            }
-            return ClientFeedback.describe(
-                "qz_architect.placement.failure.position",
-                Integer.valueOf(detail.getX()),
-                Integer.valueOf(detail.getY()),
-                Integer.valueOf(detail.getZ()));
         }
 
         /** 一个按钮的规格：文案键 + 可用信号 + 动作。 */
