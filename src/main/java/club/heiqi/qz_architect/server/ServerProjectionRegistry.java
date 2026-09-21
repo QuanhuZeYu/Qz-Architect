@@ -2726,8 +2726,13 @@ public final class ServerProjectionRegistry {
             // 无论定位、相位还是现场，玩家/运维要看的都是"第一处出问题的地方"
             boolean first = !rollbackPhase && failureStage == null;
             if (first) {
+                // **先采现场、后置相位**：采集要读世界与实体 NBT，它自己可能抛（兜底列表见
+                // captureFirstFailure）。若先把 failureStage 置上，逃出来的失败会让下一次 failWithDetail
+                // 认为"首失败已经记过"——真正的原始码被诊断故障顶掉，detailFor 还会发一个空载荷。
+                // 这正是本批要消灭的形态，两件事的顺序因此不能反。
+                ResultDetail captured = captureFirstFailure(status, detail);
                 failureStage = stage;
-                firstFailure = captureFirstFailure(status, detail);
+                firstFailure = captured;
             }
             if (failure != null) {
                 QzArchitect.LOG.error("Blueprint build job " + projection.getId() + " failed at phase "
@@ -2859,16 +2864,21 @@ public final class ServerProjectionRegistry {
         /**
          * 首失败载荷：原始码 + 阶段 + 坐标 + 现场摘要。
          *
-         * <p><b>诊断失败不得覆盖根因</b>：摘要要读世界（可能触发区块加载、读实体 NBT），它自己抛异常时
+         * <p><b>诊断失败不得覆盖根因</b>：摘要要读世界（可能触发区块加载、读实体 NBT），它自己失败时
          * 只留一条 WARN，首失败照样按"已知的码 / 阶段 / 坐标、未采集的现场"发出去。少了这条兜底，
          * 一次诊断故障会把 2026-09-20 那类"原始失败全丢"的事故原样重演一遍。</p>
+         *
+         * <p><b>{@link StackOverflowError} 必须与异常同等对待</b>：读实体 NBT 走的是嵌套结构反序列化，
+         * 深层数据正是抛它的地方。它不属于 {@code Exception}/{@code RuntimeException}/{@code LinkageError}
+         * 中的任何一类，漏在兜底列表外时会穿到 {@code step()} 的兜底，把终态码换成
+         * {@code MALFORMED_BLUEPRINT}、原始码与坐标一起丢（已由定点用例实测）。</p>
          */
         private ResultDetail captureFirstFailure(Status status, ResultDetail detail) {
             ProgressStage progress = progressStageOf(stage);
             ExpectedActual states = null;
             try {
                 states = describeFailureStates(detail);
-            } catch (IOException | RuntimeException | LinkageError diagnosticFailure) {
+            } catch (IOException | RuntimeException | LinkageError | StackOverflowError diagnosticFailure) {
                 QzArchitect.LOG.warn("Blueprint build job " + projection.getId()
                     + " could not summarize the failing cell; the first failure is still reported"
                     + " without its states", diagnosticFailure);
@@ -2900,6 +2910,13 @@ public final class ServerProjectionRegistry {
                 return null;
             }
             PlacementSlot slot = slot(index);
+            if (!slot.isSupported()) {
+                // 不支持的槽位在 VERIFY 里的判据是"账本原状是否稳定"（{@code matchesStable}），不是"是否
+                // 等于蓝图期望"——这类槽位根本没有目标状态（{@link PlacementSlot#getState()} 直接抛错），
+                // 账本记录也不暴露方块身份。这里如实返回"未采集"（客户端显示"未知"），而不是靠 catch 兜底，
+                // 更不编一句"期望 minecraft:air"把"变换无法表达"说成"世界该是空的"。
+                return null;
+            }
             ResolvedState target = desired(slot);
             TileEntityData data = slot.getTileEntityData();
             return ExpectedActual.of(

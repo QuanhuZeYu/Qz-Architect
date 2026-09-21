@@ -892,20 +892,38 @@ public class PlacementJobTest {
     }
 
     /**
-     * <b>失败现场采集自己出错时，根因一个字段都不能丢</b>。
+     * <b>失败现场采集自己出错（Exception 面）时，根因一个字段都不能丢</b>。
      *
-     * <p>现场摘要要读世界（可能触发区块加载、实体 NBT 反序列化），这条路径上的异常与"放置失败"是两回事：
+     * <p>现场摘要要读世界（可能触发区块加载、实体 NBT 反序列化），这条路径上的失败与"放置失败"是两回事：
      * 拿它当根因上报，会把真正的失败码换成一个诊断故障的栈——正是 2026-09-20 那次"原始失败全丢"的
      * 第二种形态。做法：让目标格被另一个方块占住（非 force 投影当场判 CONFLICT，这条判定本身不读实体），
      * 同时让世界的实体读取恒抛。</p>
      */
     @Test
-    public void diagnosticWorldReadFailureKeepsTheFirstFailure() throws Exception {
+    public void diagnosticReadFailureKeepsTheFirstFailure() throws Exception {
+        assertDiagnosticFailureKeepsTheRootCause(new IllegalStateException("tile entity read failed"));
+    }
+
+    /**
+     * <b>同一个故障面里的 {@link Error} 分支</b>：诊断读实体时 {@code StackOverflowError} 与普通异常
+     * 必须同等对待。
+     *
+     * <p>它不是假想分支——读实体 NBT 走的是嵌套结构反序列化，深层数据正是抛 {@code StackOverflowError}
+     * 的地方。只兜 {@code Exception} 时它会穿到 {@code step()} 的兜底，把终态码换成
+     * {@code MALFORMED_BLUEPRINT}，而首失败因为"相位已经记过"不再采——原始码与坐标一起丢，
+     * 载荷变成空。这条用例就是为那次放行准备的（修复前它会红）。</p>
+     */
+    @Test
+    public void diagnosticStackOverflowKeepsTheFirstFailure() throws Exception {
+        assertDiagnosticFailureKeepsTheRootCause(new StackOverflowError("nested tile entity data"));
+    }
+
+    private void assertDiagnosticFailureKeepsTheRootCause(Throwable injected) throws Exception {
         File dir = Files.createTempDirectory("placement-job-test").toFile();
         ShellServer server = server("tester");
         ShellWorld world = world(0, dir);
         world.blocks.put("0,64,0", shellBlock());
-        world.failTileEntityRead = true;
+        world.tileEntityReadFailure = injected;
         ShellPlayer player = player(server, world, "tester", 0);
         ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
         BuildJob job = job(player, world, projection(13L, false, allAirBlueprintQuietly(16)),
@@ -913,7 +931,7 @@ public class PlacementJobTest {
         drive(job, 16);
 
         assertEquals(true, isDone(job));
-        assertEquals("根因必须是冲突，不能被诊断异常替换", Status.CONFLICT, recorder.status);
+        assertEquals("根因必须是冲突，不能被诊断故障替换", Status.CONFLICT, recorder.status);
         assertEquals(ResultDetail.Kind.FAILURE, recorder.detail.getKind());
         FirstFailure root = recorder.detail.getFailure();
         assertEquals(Status.CONFLICT, root.getOriginalStatus());
@@ -1656,8 +1674,8 @@ public class PlacementJobTest {
         private java.util.Map<String, Block> blocks;
         private java.util.Map<String, Integer> metadata;
         private Runnable onBlockAccess;
-        /** 读实体是否抛错：用于压「诊断读取世界失败不得覆盖根因」。 */
-        private boolean failTileEntityRead;
+        /** 读实体要抛的异常；null 表示正常返回 null（诊断故障面：Exception 与 Error 都要能压）。 */
+        private Throwable tileEntityReadFailure;
 
         private ShellWorld() {
             super(null, null, "", 0, null, null);
@@ -1701,10 +1719,14 @@ public class PlacementJobTest {
 
         @Override
         public TileEntity getTileEntity(int x, int y, int z) {
-            if (failTileEntityRead) {
-                // 失败现场摘要要读世界（可能触发区块加载 / 实体反序列化），这条路径上的异常与"放置失败"
-                // 是两回事；让它可以失败，才能证明诊断故障不会替换掉根因
-                throw new IllegalStateException("tile entity read failed");
+            if (tileEntityReadFailure instanceof Error) {
+                // 失败现场摘要要读世界（可能触发区块加载 / 实体反序列化），这条路径上的失败与"放置失败"
+                // 是两回事；让它可以失败，才能证明诊断故障不会替换掉根因。Error 面单独构造：
+                // 反序列化嵌套 NBT 会抛 StackOverflowError，而它不是 Exception
+                throw (Error) tileEntityReadFailure;
+            }
+            if (tileEntityReadFailure != null) {
+                throw (RuntimeException) tileEntityReadFailure;
             }
             return null;
         }
