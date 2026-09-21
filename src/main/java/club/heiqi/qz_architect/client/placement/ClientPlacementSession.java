@@ -43,11 +43,6 @@ public final class ClientPlacementSession {
     private long requestId;
     private long submitStartedMillis;
 
-    /** 层规格轴；-1 表示未指定（满域）。 */
-    private int layerAxis = -1;
-    private int layerStart;
-    private int layerEnd;
-
     public ClientPlacementSession(
         BlueprintFileLoader.LoadedBlueprint loadedBlueprint,
         int dimension,
@@ -161,55 +156,21 @@ public final class ClientPlacementSession {
             dimensions.getSizeX(), dimensions.getSizeY(), dimensions.getSizeZ());
         transform = next;
         previewBlueprint = nextPreview;
-        // 层规格按变换后尺寸解释：变换可能缩短作用轴，越界即失效（静态快照必须有失效通道），
-        // 否则 scope() 会构造出越界作用域并在预览路径抛异常。
-        if (layerAxis >= 0 && layerEnd >= axisSize(previewBlueprint.getHeader(), layerAxis)) {
-            clearLayer();
-        }
     }
 
     public PlacementBounds getBounds() {
         return bounds;
     }
 
-    /**
-     * 当前放置作用域。
-     *
-     * <p>层规格沿<b>变换后</b>轴截取，尺寸取变换后蓝图尺寸——与服务端把 {@code LayerSpec} 解析成
-     * {@code PlacementScope} 的口径同源。预览的扫描范围、可表达性判定、冲突读数与外框都以本作用域
-     * 裁剪，否则客户端给出的读数会覆盖服务端根本不会写入的格。</p>
-     *
-     * @return 有层规格时为子域，否则为满域
-     */
+    /** 创建预览始终扫描完整变换后蓝图，与服务端全域建造一致。 */
     public PlacementScope scope() {
         BlueprintHeader header = previewBlueprint.getHeader();
-        if (hasLayer()) {
-            return PlacementScope.of(layerAxis, layerStart, layerEnd,
-                header.getSizeX(), header.getSizeY(), header.getSizeZ());
-        }
         return PlacementScope.full(header.getSizeX(), header.getSizeY(), header.getSizeZ());
     }
 
-    /**
-     * 作用域在世界坐标下的 AABB。
-     *
-     * <p>满域时与 {@link #getBounds()} 相同；子域时原点按作用域偏移推移、尺寸为子域尺寸——与服务端
-     * 放置事务的 bounds（子体积 AABB）同义。</p>
-     *
-     * @return 作用域 AABB
-     */
+    /** 完整蓝图的世界边界。 */
     public PlacementBounds scopedBounds() {
-        PlacementScope scope = scope();
-        if (scope.isFull()) {
-            return bounds;
-        }
-        return PlacementBounds.at(
-            bounds.minX() + (int) scope.offsetX(),
-            bounds.minY() + (int) scope.offsetY(),
-            bounds.minZ() + (int) scope.offsetZ(),
-            scope.sizeX(),
-            scope.sizeY(),
-            scope.sizeZ());
+        return bounds;
     }
 
     /** 单格移动（步长 1 的便捷重载）。 */
@@ -348,87 +309,6 @@ public final class ClientPlacementSession {
         return isSubmitting() && timeoutMillis > 0L && submitElapsedMillis(nowMillis) >= timeoutMillis;
     }
 
-    /** @return 是否指定了层规格 */
-    public boolean hasLayer() {
-        return layerAxis >= 0;
-    }
-
-    public int getLayerAxis() {
-        return layerAxis;
-    }
-
-    public int getLayerStart() {
-        return layerStart;
-    }
-
-    public int getLayerEnd() {
-        return layerEnd;
-    }
-
-    /**
-     * 设置层规格（沿一条变换后轴的闭区间）。
-     *
-     * @param axis  轴（0=X / 1=Y / 2=Z）
-     * @param start 起始局部坐标（含）
-     * @param end   结束局部坐标（含）
-     */
-    public void setLayer(int axis, int start, int end) {
-        if (axis < 0 || axis > 2 || start < 0 || end < start) {
-            throw new IllegalArgumentException("Placement layer range is invalid: " + start + ".." + end);
-        }
-        requireEditable();
-        long axisLength = axisSize(previewBlueprint.getHeader(), axis);
-        if (end >= axisLength) {
-            throw new IllegalArgumentException(
-                "Placement layer is outside the transformed blueprint: " + end + " of " + axisLength);
-        }
-        layerAxis = axis;
-        layerStart = start;
-        layerEnd = end;
-    }
-
-    /**
-     * 把已设的层区间沿其轴整体平移（P2-1 原型的「修饰键 + 滚轮」微调）。
-     *
-     * <p>未设层、步长为 0、或平移会越出变换后轴范围时**一律不动**（不做隐式裁剪）：层是事务边界的一部分，
-     * 静默把范围改成别的值比「这次没动」难排查得多。</p>
-     *
-     * <p><b>与面板的 {@code setLayerSingle} 是两套语义</b>（第 51 路审查 O-5）：面板那条是「设定某一层」，
-     * 本条是「在既有区间上平移」——原型期并存，等 P2-1 第二步定了输入模型再决定是否合并。</p>
-     *
-     * <p>可编辑性检查对<b>所有会走到这里</b>的调用生效（含 {@code step == 0}）：提交中的会话不该接受任何
-     * 层操作，与 {@link #clearLayer()} 同一口径；未设层则直接返回（没有状态可动，不必打扰提交态）。</p>
-     *
-     * @param step 平移格数（正 = 沿轴正向）
-     * @return 是否真的移动了
-     */
-    public boolean stepLayer(int step) {
-        if (layerAxis < 0) {
-            return false;
-        }
-        requireEditable();
-        if (step == 0) {
-            return false;
-        }
-        long axisLength = axisSize(previewBlueprint.getHeader(), layerAxis);
-        long nextStart = (long) layerStart + step;
-        long nextEnd = (long) layerEnd + step;
-        if (nextStart < 0L || nextEnd >= axisLength) {
-            return false;
-        }
-        layerStart = (int) nextStart;
-        layerEnd = (int) nextEnd;
-        return true;
-    }
-
-    /** 清除层规格（回到满域）。 */
-    public void clearLayer() {
-        requireEditable();
-        layerAxis = -1;
-        layerStart = 0;
-        layerEnd = 0;
-    }
-
     /**
      * 会话当前是否可编辑（业务侧<b>唯一</b>的可编辑判据）。
      *
@@ -447,13 +327,6 @@ public final class ClientPlacementSession {
         if (!isEditable()) {
             throw new IllegalStateException("Placement session is submitting");
         }
-    }
-
-    private static long axisSize(BlueprintHeader header, int axis) {
-        if (axis == PlacementScope.AXIS_X) {
-            return header.getSizeX();
-        }
-        return axis == PlacementScope.AXIS_Y ? header.getSizeY() : header.getSizeZ();
     }
 
     private static float normalizeDegrees(float degrees) {

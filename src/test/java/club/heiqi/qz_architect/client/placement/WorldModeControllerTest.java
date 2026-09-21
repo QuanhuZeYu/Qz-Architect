@@ -22,20 +22,7 @@ public class WorldModeControllerTest {
     private static WorldModeController.Snapshot snapshot(
         boolean forward, boolean back, boolean left, boolean right,
         int wheel, float yaw, float pitch) {
-        return snapshot(forward, back, left, right, wheel, yaw, pitch, false);
-    }
-
-    private static WorldModeController.Snapshot snapshot(
-        boolean forward,
-        boolean back,
-        boolean left,
-        boolean right,
-        int wheel,
-        float yaw,
-        float pitch,
-        boolean layerModifier) {
-        return new WorldModeController.Snapshot(forward, back, left, right, wheel, yaw, pitch, false,
-            layerModifier);
+        return new WorldModeController.Snapshot(forward, back, left, right, wheel, yaw, pitch, false);
     }
 
     @Test
@@ -121,26 +108,8 @@ public class WorldModeControllerTest {
         assertEquals(16, new WorldModeController(16).getMoveStep());
     }
 
-    /**
-     * <b>修饰键 + 滚轮调层高，不再移动蓝图</b>（P2-1 非模态化原型的「修饰键 + 滚轮」那一步）。
-     *
-     * <p>把修饰键分支删掉后，滚轮会退回「沿视线移动蓝图」⇒ 本条看到 layerStep=0 且 move 非空。</p>
-     */
-    @Test
-    public void layerModifierWheelStepsTheLayerInsteadOfMovingTheBlueprint() {
-        WorldModeController controller = new WorldModeController(1);
-        controller.enter();
 
-        WorldModeController.Decision up = controller.decide(snapshot(false, false, false, false, 1, 0F, 0F, true));
-        assertEquals(1, up.getLayerStep());
-        assertNull("调层时不得同时位移", up.getMove());
-
-        WorldModeController.Decision down = controller.decide(snapshot(false, false, false, false, -1, 0F, 0F, true));
-        assertEquals(-1, down.getLayerStep());
-        assertNull(down.getMove());
-    }
-
-    /** 不按修饰键时滚轮仍是蓝图位移（既有语义不得被这次改动带走）。 */
+    /** 撤销裁层后，滚轮继续驱动整份蓝图位移。 */
     @Test
     public void plainWheelStillMovesTheBlueprint() {
         WorldModeController controller = new WorldModeController(1);
@@ -148,18 +117,6 @@ public class WorldModeControllerTest {
 
         WorldModeController.Decision decision = controller.decide(snapshot(false, false, false, false, 1, 0F, 0F));
         assertNotNull("普通滚轮必须仍然位移蓝图", decision.getMove());
-        assertEquals("普通滚轮不得调层", 0, decision.getLayerStep());
     }
 
-    /** 只按修饰键不滚轮：既不位移也不调层，但玩家移动仍被抑制（世界内模式语义一致）。 */
-    @Test
-    public void layerModifierWithoutWheelDoesNothing() {
-        WorldModeController controller = new WorldModeController(1);
-        controller.enter();
-
-        WorldModeController.Decision decision = controller.decide(snapshot(false, false, false, false, 0, 0F, 0F, true));
-        assertEquals(0, decision.getLayerStep());
-        assertNull(decision.getMove());
-        assertTrue("模式内仍应抑制玩家移动", decision.isSuppressMovement());
-    }
 }

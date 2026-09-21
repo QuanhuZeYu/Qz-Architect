@@ -5,11 +5,15 @@ import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
-import java.nio.charset.Charset;
-import java.util.ArrayList;
-import java.util.List;
+import java.nio.ByteBuffer;
+import java.nio.CharBuffer;
+import java.nio.charset.CharacterCodingException;
+import java.nio.charset.CodingErrorAction;
+import java.nio.charset.StandardCharsets;
+import java.util.LinkedHashMap;
+import java.util.Map;
 
-import club.heiqi.qz_architect.blueprint.placement.LayerSpan;
+import club.heiqi.qz_architect.blueprint.placement.LayerOrder;
 import club.heiqi.qz_architect.blueprint.placement.PlacementBounds;
 import club.heiqi.qz_architect.blueprint.placement.PlacementMode;
 import club.heiqi.qz_architect.blueprint.transform.OrthogonalTransform;
@@ -39,37 +43,24 @@ public final class ProjectionCodec {
 
     private static final int MAGIC = 0x515A504A; // QZPJ
     /**
-     * 存档格式版本：当前<b>唯一</b>被接受的版本。版本字节不等于它即不合法，解码抛
-     * {@link UnsupportedProjectionVersionException}，不补算、不迁移。
-     *
-     * <p><b>与协议版本无关</b>（wire 版本见 {@code BlueprintPlacementProtocol.VERSION}）；本批只收紧接受
-     * 集合，不递增版本号。未发布期间协议可以整族推翻，存档同样只有这一套权威定义。</p>
+     * 唯一权威存档布局；与 wire 版本独立。v3 冻结全域层序、预算、实际供入与终结责任。
+     * 版本必须先于任何正文解析，旧版不迁移、不试读；后续状态只追加码，已有码永不重用。
      */
-    private static final int VERSION = 2;
-    private static final Charset UTF_8 = Charset.forName("UTF-8");
-    /** 单段文本（注册名 / UUID / 显示名）的 UTF-8 字节上限。 */
+    private static final int VERSION = 3;
     private static final int MAX_TEXT_BYTES = 4096;
-    /**
-     * NBT 指纹的字节上限。
-     *
-     * <p>指纹是 NBT 二进制的 Base64（比原文大约 1/3），因此比普通文本字段长得多——用
-     * {@link #MAX_TEXT_BYTES} 会把"带大 TE 的方块"直接判成损坏存档。上界取无符号 short 的满量程：
-     * 长度字段本身就是 short，写侧超过它连编码都做不到。</p>
-     */
+    /** NBT 二进制指纹可能长于普通文本，其长度由无符号 short 封顶。 */
     private static final int MAX_FINGERPRINT_BYTES = 65535;
-    /** 材料表（容器 / 清单）的条目数上限（防损坏文件把内存撑爆）。 */
     private static final int MAX_BUFFER_ENTRIES = 8192;
 
     private ProjectionCodec() {}
 
-    /**
-     * @param projection 投影
-     * @return 完整存档字节
-     * @throws IOException 字段超界
-     */
     public static byte[] encode(Projection projection) throws IOException {
+        validateResponsibility(projection);
         byte[] qzbp = projection.getQzbp();
-        ByteArrayOutputStream bytes = new ByteArrayOutputStream(qzbp.length + 256);
+        if (qzbp.length == 0) {
+            throw new IOException("Projection blueprint must not be empty");
+        }
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
         DataOutputStream output = new DataOutputStream(bytes);
         output.writeInt(MAGIC);
         output.writeByte(VERSION);
@@ -80,13 +71,9 @@ public final class ProjectionCodec {
         output.writeInt(projection.getOriginX());
         output.writeInt(projection.getOriginY());
         output.writeInt(projection.getOriginZ());
-        // 世界范围：写在 qzbp 之前——qzbp 的长度校验用「剩余字节数」，写在它后面会让校验失败。
-        // hasBox == 0 表示投影当前算不出世界范围，是当前版本域内的合法状态（蓝图读不回来 / 受理时未算出），
-        // 与旧档无关；此时投影照旧落盘，只是世界里没有框。
         PlacementBounds bounds = projection.getBounds();
         output.writeByte(bounds == null ? 0 : 1);
-        // 无论范围有没有都写满 6 个 int：布局恒定，解析偏移不随内容变化
-        // （世界轴已在 PlacementBounds.at 校验过，尺寸必然落在 int 内——端点差值 + 1）
+        // 缺框仍是当前格式域内的合法未知；固定宽度空位必须全零，不混入隐藏作用域。
         output.writeInt(bounds == null ? 0 : bounds.minX());
         output.writeInt(bounds == null ? 0 : bounds.minY());
         output.writeInt(bounds == null ? 0 : bounds.minZ());
@@ -94,51 +81,46 @@ public final class ProjectionCodec {
         output.writeInt(bounds == null ? 0 : (int) bounds.sizeY());
         output.writeInt(bounds == null ? 0 : (int) bounds.sizeZ());
         output.write(projection.getTransform().toByteArray());
-        LayerSpan layer = projection.getLayer();
-        if (layer == null) {
-            output.writeByte(0);
-            output.writeByte(0);
-            output.writeInt(0);
-            output.writeInt(0);
-        } else {
-            output.writeByte(1);
-            output.writeByte(layer.getAxis());
-            output.writeInt(layer.getStart());
-            output.writeInt(layer.getEnd());
-        }
+        output.writeByte(projection.getLayer().getAxis());
+        output.writeByte(directionCode(projection.getLayer().getDirection()));
         output.writeByte(projection.getMode().getCode());
         output.writeByte(projection.isForce() ? 1 : 0);
         output.writeByte(stateCode(projection.getState()));
         output.writeLong(projection.getDone());
         output.writeLong(projection.getTotal());
+        // 旧 FILL 的批次仍独立保存；新请求字段在业务切换前不影响它。
         output.writeLong(projection.getLastBatchId());
         output.writeLong(projection.getCreatedAtMillis());
-        List<MaterialBuffer.Entry> entries = projection.getBuffer().entries();
-        writeMaterialCount(output, entries.size(), "container");
-        for (MaterialBuffer.Entry entry : entries) {
-            writeKey(output, entry.getKey());
-            output.writeLong(entry.getAmount());
+        Map<MaterialKey, Long> buffer = new LinkedHashMap<MaterialKey, Long>();
+        for (MaterialBuffer.Entry entry : projection.getBuffer().entries()) {
+            buffer.put(entry.getKey(), Long.valueOf(entry.getAmount()));
         }
-        // 材料清单（需要多少）与容器一起落盘：它只取决于蓝图与投影参数，是投影的静态属性。
-        // 不落盘的话，玩家重登后视图里的需求量会全部回到 0，而容器存量还在（见 MaterialManifest）。
-        List<MaterialManifest.Entry> needs = projection.getManifest().entries();
-        writeMaterialCount(output, needs.size(), "manifest");
-        for (MaterialManifest.Entry need : needs) {
-            writeKey(output, need.getKey());
-            output.writeLong(need.getNeed());
+        writeAmounts(output, buffer, "container");
+        Map<MaterialKey, Long> manifest = new LinkedHashMap<MaterialKey, Long>();
+        for (MaterialManifest.Entry entry : projection.getManifest().entries()) {
+            manifest.put(entry.getKey(), Long.valueOf(entry.getNeed()));
         }
+        writeAmounts(output, manifest, "manifest");
+        BudgetSnapshot budget = projection.getBudget();
+        output.writeByte(budgetCode(budget.getStatus()));
+        output.writeLong(budget.getGeneration());
+        writeText(output, budget.getIdentity());
+        output.writeLong(budget.getScannedPrefix());
+        output.writeLong(budget.getExpectedVolume());
+        writeAmounts(output, projection.getSuppliedTotals(), "supplied totals");
+        output.writeLong(projection.getLastSupplyRequestId());
+        output.writeLong(projection.getLastBuildRequestId());
+        output.writeByte(projection.isBuildAccepted() ? 1 : 0);
+        writeText(output, projection.getClosingRecipient());
+        output.writeLong(projection.getClosingRequestId());
+        writeAmounts(output, projection.getClosingOpeningBalance(), "closing opening balance");
+        // 蓝图始终放最后；精确长度校验同时拒绝截断与尾随字节。
         output.writeInt(qzbp.length);
         output.write(qzbp);
         output.flush();
         return bytes.toByteArray();
     }
 
-    /**
-     * @param data 存档字节
-     * @return 投影
-     * @throws UnsupportedProjectionVersionException 版本字节不是当前唯一的 {@link #VERSION}
-     * @throws IOException 其余格式不符（magic 不匹配 / 截断 / 长度不符 / 非法取值）
-     */
     public static Projection decode(byte[] data) throws IOException {
         DataInputStream input = new DataInputStream(new ByteArrayInputStream(data));
         if (input.readInt() != MAGIC) {
@@ -146,10 +128,17 @@ public final class ProjectionCodec {
         }
         int version = input.readUnsignedByte();
         if (version != VERSION) {
-            // 特有类型：存储层据此把"版本不符（保留原路径）"与"真损坏（隔离改名）"分开，
-            // 不必解析异常消息去猜类别。
             throw new UnsupportedProjectionVersionException(version, VERSION);
         }
+        try {
+            return decodeBody(input);
+        } catch (IllegalArgumentException failure) {
+            // 所有模型守卫失败都是文件损坏，统一交给存储层隔离，不能漏成半份投影。
+            throw new IOException("Invalid projection field", failure);
+        }
+    }
+
+    private static Projection decodeBody(DataInputStream input) throws IOException {
         long id = input.readLong();
         String ownerId = readText(input);
         String ownerName = readText(input);
@@ -157,100 +146,76 @@ public final class ProjectionCodec {
         int originX = input.readInt();
         int originY = input.readInt();
         int originZ = input.readInt();
-        PlacementBounds bounds = null;
-        // 世界范围段在当前版本里恒存在，布局恒定：1 字节 hasBox + 6 个 int。旧版本的文件在上一句的版本
-        // 判定处就被拒绝了，解码不会走到这里多读或少读任何字节。
-        // hasBox == 0 是当前版本域内的合法状态（投影当前算不出世界范围），此时 bounds 保持 null。
-        int hasBox = input.readUnsignedByte();
+        boolean hasBox = readFlag(input, "box");
         int boxMinX = input.readInt();
         int boxMinY = input.readInt();
         int boxMinZ = input.readInt();
         int boxSizeX = input.readInt();
         int boxSizeY = input.readInt();
         int boxSizeZ = input.readInt();
-        if (hasBox == 1) {
-            try {
-                bounds = PlacementBounds.at(boxMinX, boxMinY, boxMinZ, boxSizeX, boxSizeY, boxSizeZ);
-            } catch (IllegalArgumentException failure) {
-                throw new IOException("Projection box is not a valid world box", failure);
-            }
-        } else if (hasBox != 0) {
-            throw new IOException("Projection box flag must be 0 or 1");
+        PlacementBounds bounds = null;
+        if (hasBox) {
+            bounds = PlacementBounds.at(boxMinX, boxMinY, boxMinZ, boxSizeX, boxSizeY, boxSizeZ);
+        } else if (boxMinX != 0 || boxMinY != 0 || boxMinZ != 0 || boxSizeX != 0 || boxSizeY != 0 || boxSizeZ != 0) {
+            throw new IOException("Unknown projection box must have zero placeholders");
         }
         byte[] matrix = new byte[9];
         input.readFully(matrix);
-        OrthogonalTransform transform = decodeTransform(matrix);
-        LayerSpan layer = null;
-        int hasLayer = input.readUnsignedByte();
-        int layerAxis = input.readUnsignedByte();
-        int layerStart = input.readInt();
-        int layerEnd = input.readInt();
-        if (hasLayer == 1) {
-            layer = new LayerSpan(layerAxis, layerStart, layerEnd);
-        } else if (hasLayer != 0) {
-            throw new IOException("Projection layer flag must be 0 or 1");
-        }
-        PlacementMode mode = decodeMode(input.readUnsignedByte());
-        int forceCode = input.readUnsignedByte();
-        if (forceCode != 0 && forceCode != 1) {
-            throw new IOException("Projection force flag must be 0 or 1");
-        }
+        OrthogonalTransform transform = OrthogonalTransform.decode(matrix);
+        LayerOrder layer = new LayerOrder(input.readUnsignedByte(), directionOf(input.readUnsignedByte()));
+        PlacementMode mode = PlacementMode.fromCode(input.readUnsignedByte());
+        boolean force = readFlag(input, "force");
         ProjectionState state = stateOf(input.readUnsignedByte());
         long done = input.readLong();
         long total = input.readLong();
         long lastBatchId = input.readLong();
         long createdAt = input.readLong();
-        int bufferCount = readMaterialCount(input, "container");
-        List<MaterialBuffer.Entry> entries = new ArrayList<MaterialBuffer.Entry>(bufferCount);
-        for (int index = 0; index < bufferCount; index++) {
-            MaterialKey key = readKey(input);
-            long amount = input.readLong();
-            if (amount <= 0L) {
-                throw new IOException("Projection material amount must be positive: " + amount);
-            }
-            entries.add(new MaterialBuffer.Entry(key, amount));
-        }
-        // 材料清单段同样恒存在：当前版本的写侧无条件写它，读侧也无条件读它。
-        int manifestCount = readMaterialCount(input, "manifest");
-        List<MaterialManifest.Entry> needs = new ArrayList<MaterialManifest.Entry>(manifestCount);
-        for (int index = 0; index < manifestCount; index++) {
-            MaterialKey key = readKey(input);
-            long need = input.readLong();
-            if (need <= 0L) {
-                throw new IOException("Projection material need must be positive: " + need);
-            }
-            needs.add(new MaterialManifest.Entry(key, need));
-        }
+        Map<MaterialKey, Long> buffer = readAmounts(input, "container");
+        Map<MaterialKey, Long> manifest = readAmounts(input, "manifest");
+        BudgetSnapshot budget = new BudgetSnapshot(
+            budgetOf(input.readUnsignedByte()), input.readLong(), readText(input), input.readLong(), input.readLong());
+        Map<MaterialKey, Long> supplied = readAmounts(input, "supplied totals");
+        long lastSupplyRequestId = input.readLong();
+        long lastBuildRequestId = input.readLong();
+        boolean buildAccepted = readFlag(input, "build accepted");
+        String closingRecipient = readText(input);
+        long closingRequestId = input.readLong();
+        Map<MaterialKey, Long> openingBalance = readAmounts(input, "closing opening balance");
         int qzbpLength = input.readInt();
         if (qzbpLength <= 0 || qzbpLength != input.available()) {
             throw new IOException("Projection blueprint byte length does not match the file");
         }
         byte[] qzbp = new byte[qzbpLength];
         input.readFully(qzbp);
-        Projection projection = new Projection(
-            id, ownerId, ownerName, dimension, originX, originY, originZ,
-            transform, layer, mode, forceCode == 1, qzbp, createdAt);
+        Projection projection = new Projection(id, ownerId, ownerName, dimension, originX, originY, originZ,
+            transform, layer, mode, force, qzbp, createdAt);
         projection.setBounds(bounds);
         projection.setState(state);
         projection.setProgress(done, total);
         projection.setLastBatchId(lastBatchId);
-        MaterialBuffer buffer = projection.getBuffer();
-        for (MaterialBuffer.Entry entry : entries) {
-            buffer.deposit(entry.getKey(), entry.getAmount());
+        for (Map.Entry<MaterialKey, Long> entry : buffer.entrySet()) {
+            projection.getBuffer().deposit(entry.getKey(), entry.getValue().longValue());
         }
-        MaterialManifest manifest = projection.getManifest();
-        for (MaterialManifest.Entry need : needs) {
-            manifest.record(need.getKey(), need.getNeed());
+        for (Map.Entry<MaterialKey, Long> entry : manifest.entrySet()) {
+            projection.getManifest().record(entry.getKey(), entry.getValue().longValue());
         }
+        projection.setBudget(budget);
+        projection.setSuppliedTotals(supplied);
+        projection.setLastSupplyRequestId(lastSupplyRequestId);
+        projection.setLastBuildRequestId(lastBuildRequestId);
+        projection.setBuildAccepted(buildAccepted);
+        projection.setClosing(closingRecipient, closingRequestId, openingBalance);
+        validateResponsibility(projection);
         return projection;
     }
 
-    /**
-     * 状态 → 存档码。<b>显式映射</b>：持久化契约不由枚举声明顺序决定（与线上码表同一条理由）。
-     *
-     * @param state 状态
-     * @return 存档码
-     */
+    private static void validateResponsibility(Projection projection) throws IOException {
+        if ((projection.getState() == ProjectionState.CLOSING) != !projection.getClosingRecipient().isEmpty()) {
+            throw new IOException("Closing state and responsibility must be present together");
+        }
+    }
+
+    /** 持久化码显式冻结：删除状态时保留其解码含义，不压缩编号或复用旧码。 */
     public static int stateCode(ProjectionState state) {
         switch (state) {
             case MARKED:
@@ -263,16 +228,15 @@ public final class ProjectionCodec {
                 return 3;
             case MOVING:
                 return 4;
+            case SUPPLYING:
+                return 5;
+            case CLOSING:
+                return 6;
             default:
                 throw new IllegalArgumentException("Unmapped projection state: " + state);
         }
     }
 
-    /**
-     * @param code 存档码
-     * @return 状态
-     * @throws IOException 未知码
-     */
     public static ProjectionState stateOf(int code) throws IOException {
         switch (code) {
             case 0:
@@ -285,102 +249,155 @@ public final class ProjectionCodec {
                 return ProjectionState.REMOVING;
             case 4:
                 return ProjectionState.MOVING;
+            case 5:
+                return ProjectionState.SUPPLYING;
+            case 6:
+                return ProjectionState.CLOSING;
             default:
                 throw new IOException("Unknown projection state code: " + code);
         }
     }
 
-    /** 变换矩阵里的非法取值是<b>数据</b>问题（文件损坏），必须变成 IOException 交给隔离链。 */
-    private static OrthogonalTransform decodeTransform(byte[] matrix) throws IOException {
-        try {
-            return OrthogonalTransform.decode(matrix);
-        } catch (IllegalArgumentException failure) {
-            throw new IOException("Projection transform matrix is not orthonormal", failure);
+    private static int directionCode(LayerOrder.Direction direction) {
+        switch (direction) {
+            case ASCENDING:
+                return 0;
+            case DESCENDING:
+                return 1;
+            default:
+                throw new IllegalArgumentException("Unmapped layer direction: " + direction);
         }
     }
 
-    /** 同上：模式码来自文件，未知码是数据问题。 */
-    private static PlacementMode decodeMode(int code) throws IOException {
-        try {
-            return PlacementMode.fromCode(code);
-        } catch (IllegalArgumentException failure) {
-            throw new IOException("Unknown projection placement mode: " + code, failure);
+    private static LayerOrder.Direction directionOf(int code) throws IOException {
+        switch (code) {
+            case 0:
+                return LayerOrder.Direction.ASCENDING;
+            case 1:
+                return LayerOrder.Direction.DESCENDING;
+            default:
+                throw new IOException("Unknown layer direction code: " + code);
         }
     }
 
-    /** 写一张材料表的条目数（带上限校验）。 */
-    private static void writeMaterialCount(DataOutputStream output, int count, String what) throws IOException {
-        if (count > MAX_BUFFER_ENTRIES) {
-            throw new IOException("Projection " + what + " entry count is too large: " + count);
+    private static int budgetCode(BudgetStatus status) {
+        switch (status) {
+            case UNKNOWN:
+                return 0;
+            case PARTIAL:
+                return 1;
+            case VALID:
+                return 2;
+            case FAILED:
+                return 3;
+            default:
+                throw new IllegalArgumentException("Unmapped budget status: " + status);
         }
-        output.writeInt(count);
     }
 
-    /** 读一张材料表的条目数（带上限校验）。 */
-    private static int readMaterialCount(DataInputStream input, String what) throws IOException {
+    private static BudgetStatus budgetOf(int code) throws IOException {
+        switch (code) {
+            case 0:
+                return BudgetStatus.UNKNOWN;
+            case 1:
+                return BudgetStatus.PARTIAL;
+            case 2:
+                return BudgetStatus.VALID;
+            case 3:
+                return BudgetStatus.FAILED;
+            default:
+                throw new IOException("Unknown budget status code: " + code);
+        }
+    }
+
+    private static boolean readFlag(DataInputStream input, String field) throws IOException {
+        int flag = input.readUnsignedByte();
+        if (flag != 0 && flag != 1) {
+            throw new IOException("Projection " + field + " flag must be 0 or 1");
+        }
+        return flag == 1;
+    }
+
+    private static void writeAmounts(DataOutputStream output, Map<MaterialKey, Long> amounts, String field)
+        throws IOException {
+        if (amounts.size() > MAX_BUFFER_ENTRIES) {
+            throw new IOException("Projection " + field + " entry count is too large: " + amounts.size());
+        }
+        output.writeInt(amounts.size());
+        for (Map.Entry<MaterialKey, Long> entry : amounts.entrySet()) {
+            if (entry.getValue().longValue() <= 0L) {
+                throw new IOException("Projection " + field + " amount must be positive");
+            }
+            writeKey(output, entry.getKey());
+            output.writeLong(entry.getValue().longValue());
+        }
+    }
+
+    private static Map<MaterialKey, Long> readAmounts(DataInputStream input, String field) throws IOException {
         int count = input.readInt();
         if (count < 0 || count > MAX_BUFFER_ENTRIES) {
-            throw new IOException("Projection " + what + " entry count is out of range: " + count);
+            throw new IOException("Projection " + field + " entry count is out of range: " + count);
         }
-        return count;
+        Map<MaterialKey, Long> amounts = new LinkedHashMap<MaterialKey, Long>();
+        for (int index = 0; index < count; index++) {
+            MaterialKey key = readKey(input);
+            long amount = input.readLong();
+            if (amount <= 0L || amounts.put(key, Long.valueOf(amount)) != null) {
+                throw new IOException("Projection " + field + " has a non-positive amount or duplicate material key");
+            }
+        }
+        return amounts;
     }
 
-    /** 写一条物品身份（注册名 + 损害值 + 可选 NBT 指纹）。 */
     private static void writeKey(DataOutputStream output, MaterialKey key) throws IOException {
         writeText(output, key.getName());
         output.writeInt(key.getDamage());
         String fingerprint = key.getNbtFingerprint();
-        if (fingerprint == null) {
-            // 只写标志位：多写一个占位 short 会让解码侧少跳 2 字节，后续字段全部错位
-            // （往返用例实测：容器数量被读成 0，触发"数量必须为正"）
-            output.writeByte(0);
-            return;
+        output.writeByte(fingerprint == null ? 0 : 1);
+        if (fingerprint != null) {
+            writeString(output, fingerprint, MAX_FINGERPRINT_BYTES);
         }
-        byte[] raw = fingerprint.getBytes(UTF_8);
-        if (raw.length > MAX_FINGERPRINT_BYTES) {
-            throw new IOException("Projection material NBT fingerprint is too long: " + raw.length);
-        }
-        output.writeByte(1);
-        output.writeShort(raw.length);
-        output.write(raw);
     }
 
-    /** 读一条物品身份。指纹标志位与 layer / force 同口径：取值非法即按数据损坏拒绝。 */
     private static MaterialKey readKey(DataInputStream input) throws IOException {
         String name = readText(input);
         int damage = input.readInt();
-        int flag = input.readUnsignedByte();
-        if (flag != 0 && flag != 1) {
-            throw new IOException("Projection material NBT flag must be 0 or 1");
-        }
-        String fingerprint = flag == 1 ? readFingerprint(input) : null;
+        String fingerprint = readFlag(input, "material NBT") ? readString(input, MAX_FINGERPRINT_BYTES) : null;
         return new MaterialKey(name, damage, fingerprint);
     }
 
     private static void writeText(DataOutputStream output, String text) throws IOException {
-        byte[] raw = text.getBytes(UTF_8);
-        if (raw.length > MAX_TEXT_BYTES) {
-            throw new IOException("Projection text field is too long: " + raw.length);
+        writeString(output, text, MAX_TEXT_BYTES);
+    }
+
+    private static void writeString(DataOutputStream output, String text, int maximum) throws IOException {
+        ByteBuffer raw = StandardCharsets.UTF_8.newEncoder().onMalformedInput(CodingErrorAction.REPORT)
+            .onUnmappableCharacter(CodingErrorAction.REPORT).encode(CharBuffer.wrap(text));
+        if (raw.remaining() > maximum) {
+            throw new IOException("Projection text field is too long: " + raw.remaining());
         }
-        output.writeShort(raw.length);
-        output.write(raw);
+        byte[] data = new byte[raw.remaining()];
+        raw.get(data);
+        output.writeShort(data.length);
+        output.write(data);
     }
 
     private static String readText(DataInputStream input) throws IOException {
+        return readString(input, MAX_TEXT_BYTES);
+    }
+
+    private static String readString(DataInputStream input, int maximum) throws IOException {
         int length = input.readUnsignedShort();
-        if (length > MAX_TEXT_BYTES) {
+        if (length > maximum) {
             throw new IOException("Projection text field is too long: " + length);
         }
         byte[] raw = new byte[length];
         input.readFully(raw);
-        return new String(raw, UTF_8);
-    }
-
-    /** 读指纹：长度字段是 unsigned short，本身已封顶 {@link #MAX_FINGERPRINT_BYTES}，无需再判。 */
-    private static String readFingerprint(DataInputStream input) throws IOException {
-        int length = input.readUnsignedShort();
-        byte[] raw = new byte[length];
-        input.readFully(raw);
-        return new String(raw, UTF_8);
+        try {
+            return StandardCharsets.UTF_8.newDecoder().onMalformedInput(CodingErrorAction.REPORT)
+                .onUnmappableCharacter(CodingErrorAction.REPORT).decode(ByteBuffer.wrap(raw)).toString();
+        } catch (CharacterCodingException failure) {
+            throw new IOException("Projection text is not valid UTF-8", failure);
+        }
     }
 }

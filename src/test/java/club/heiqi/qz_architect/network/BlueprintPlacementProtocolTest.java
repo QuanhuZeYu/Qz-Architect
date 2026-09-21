@@ -18,9 +18,7 @@ import java.util.Set;
 
 import org.junit.Test;
 
-import club.heiqi.qz_architect.blueprint.placement.LayerSpan;
 import club.heiqi.qz_architect.blueprint.placement.PlacementMode;
-import club.heiqi.qz_architect.blueprint.transform.OrthogonalTransform;
 import club.heiqi.qz_architect.blueprint.projection.ProjectionState;
 import club.heiqi.qz_architect.blueprint.transform.OrthogonalTransform;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.CreateIntent;
@@ -71,7 +69,7 @@ public class BlueprintPlacementProtocolTest {
      */
     @Test
     public void versionByteStaysZeroBeforeRelease() throws Exception {
-        byte[] frame = BlueprintPlacementProtocol.encodeCreate(create(null));
+        byte[] frame = BlueprintPlacementProtocol.encodeCreate(create());
         assertEquals("帧头第 5 字节是版本", 0, frame[4] & 0xFF);
     }
 
@@ -80,7 +78,7 @@ public class BlueprintPlacementProtocolTest {
     /** 创建意图往返：放置参数、内容标识与声明字节数都要逐字回来。 */
     @Test
     public void createRoundTrips() throws Exception {
-        CreateIntent intent = create(new LayerSpan(1, 2, 5));
+        CreateIntent intent = create();
         byte[] frame = BlueprintPlacementProtocol.encodeCreate(intent);
 
         assertEquals(
@@ -95,7 +93,6 @@ public class BlueprintPlacementProtocolTest {
         assertTrue(decoded.isForce());
         assertEquals(PlacementMode.SKIP_UNPLACEABLE, decoded.getMode());
         assertEquals(OrthogonalTransform.quarterTurnY(), decoded.getTransform());
-        assertEquals(new LayerSpan(1, 2, 5), decoded.getLayer());
         assertArrayEquals(DIGEST, decoded.getDigest());
         assertEquals(QZBP.length, decoded.getTotalBytes());
         // 帧里没有任何蓝图字节：字节只经分片通道送达，配上字节后才成为业务层的创建请求
@@ -110,8 +107,8 @@ public class BlueprintPlacementProtocolTest {
      */
     @Test
     public void createFrameNeverCarriesTheBlueprint() throws Exception {
-        byte[] small = BlueprintPlacementProtocol.encodeCreate(intent(null, 5L));
-        byte[] huge = BlueprintPlacementProtocol.encodeCreate(intent(null, 2_000_000_000L));
+        byte[] small = BlueprintPlacementProtocol.encodeCreate(intent(5L));
+        byte[] huge = BlueprintPlacementProtocol.encodeCreate(intent(2_000_000_000L));
 
         assertEquals("帧大小只由放置参数与内容标识决定，与蓝图字节数无关", small.length, huge.length);
         assertTrue("创建帧必须是百字节量级，实际 " + huge.length, huge.length < 128);
@@ -179,28 +176,12 @@ public class BlueprintPlacementProtocolTest {
         assertThrows(IOException.class, () -> BlueprintPlacementProtocol.decodeUploadStatus(frame));
     }
 
-    /** 未指定层规格必须解成 null（"满域"与"层 0..0"是两回事）。 */
-    @Test
-    public void createWithoutLayerDecodesToNullLayer() throws Exception {
-        byte[] frame = BlueprintPlacementProtocol.encodeCreate(create(null));
-        assertNull(BlueprintPlacementProtocol.decodeCreate(frame).getLayer());
-    }
-
-    /** 层规格自身拒绝非法区间：轴必须 0..2、起点非负、终点不小于起点。 */
-    @Test
-    public void layerSpanRejectsInvalidRanges() {
-        assertThrows(IllegalArgumentException.class, () -> new LayerSpan(3, 0, 1));
-        assertThrows(IllegalArgumentException.class, () -> new LayerSpan(0, 5, 4));
-        assertThrows(IllegalArgumentException.class, () -> new LayerSpan(0, -1, 4));
-        assertEquals(new LayerSpan(2, 0, 0), new LayerSpan(2, 0, 0));
-    }
-
     /** 创建请求的 requestId 必须为正：0 是"没有请求"的哨兵，不能与真实请求混淆。 */
     @Test
     public void createRejectsNonPositiveRequestId() {
         assertThrows(IllegalArgumentException.class, ()
             -> new CreateIntent(0L, 0, 0, 0, 0, false, PlacementMode.STRICT,
-                OrthogonalTransform.identity(), null, DIGEST, QZBP.length));
+                OrthogonalTransform.identity(), DIGEST, QZBP.length));
     }
 
     // ------------------------------------------------------------------ 操作
@@ -224,13 +205,12 @@ public class BlueprintPlacementProtocolTest {
         assertEquals(1234L, fill.getBatchId());
 
         OperationRequest move = roundTrip(OperationRequest.move(
-            7L, 1, 2, 3, OrthogonalTransform.quarterTurnX(), new LayerSpan(0, 1, 1)));
+            7L, 1, 2, 3, OrthogonalTransform.quarterTurnX()));
         assertEquals(Operation.MOVE, move.getOperation());
         assertEquals(1, move.getOriginX());
         assertEquals(2, move.getOriginY());
         assertEquals(3, move.getOriginZ());
         assertEquals(OrthogonalTransform.quarterTurnX(), move.getTransform());
-        assertEquals(new LayerSpan(0, 1, 1), move.getLayer());
     }
 
     /** FILL 的批次号必须为正：0 表示"没有批次"，幂等键会因此退化成"投影 id 单键"。 */
@@ -614,7 +594,7 @@ public class BlueprintPlacementProtocolTest {
         View view = new View(java.util.Collections.singletonList(new ProjectionReadout(
             12L, "tester", ProjectionState.BUILDING, 0, 10, 64, -20,
                 new ProjectionBox(10, 64, -20, 13, 70, -17), OrthogonalTransform.identity(),
-                new LayerSpan(1, 2, 5), 128L, 4096L, true, materials)), 1L);
+                128L, 4096L, true, materials)), 1L);
 
         byte[] frame = BlueprintPlacementProtocol.encodeView(view);
         assertEquals(BlueprintPlacementProtocol.KIND_PROJECTION_VIEW, BlueprintPlacementProtocol.messageKind(frame));
@@ -635,9 +615,6 @@ public class BlueprintPlacementProtocolTest {
         assertEquals(13, readout.getBox().getMaxX());
         assertEquals(70, readout.getBox().getMaxY());
         assertEquals(-17, readout.getBox().getMaxZ());
-        // layer 的**非空取值**必须往返：第 58 路变异 M5d 实测，解码消费了字节却传 null 也能全绿
-        //（原先这条用例只用 layer=null，非空取值没有任何防线）。
-        assertEquals(new LayerSpan(1, 2, 5), readout.getLayer());
         assertEquals(128L, readout.getDone());
         assertEquals(4096L, readout.getTotal());
         assertTrue(readout.isTruncated());
@@ -652,7 +629,7 @@ public class BlueprintPlacementProtocolTest {
     @Test
     public void aViewWithoutABoxRoundTrips() throws Exception {
         View view = new View(java.util.Collections.singletonList(new ProjectionReadout(
-            3L, "tester", ProjectionState.MARKED, 0, 0, 0, 0, null, OrthogonalTransform.identity(), null,
+            3L, "tester", ProjectionState.MARKED, 0, 0, 0, 0, null, OrthogonalTransform.identity(),
                 0L, 0L, false, java.util.Collections.<ProjectionReadout.MaterialLine>emptyList())), 1L);
 
         ProjectionReadout decoded = BlueprintPlacementProtocol
@@ -679,7 +656,7 @@ public class BlueprintPlacementProtocolTest {
             materials.add(new ProjectionReadout.MaterialLine("minecraft:stone", 0, false, 1L, 1L));
         }
         View view = new View(java.util.Collections.singletonList(new ProjectionReadout(
-            1L, "tester", ProjectionState.MARKED, 0, 0, 0, 0, null, OrthogonalTransform.identity(), null,
+            1L, "tester", ProjectionState.MARKED, 0, 0, 0, 0, null, OrthogonalTransform.identity(),
                 0L, 0L, false, materials)), 1L);
         assertThrows(IOException.class, () -> BlueprintPlacementProtocol.encodeView(view));
     }
@@ -772,7 +749,7 @@ public class BlueprintPlacementProtocolTest {
     public void viewRunFlagsRejectContradictoryCombinations() throws Exception {
         ProjectionReadout identityOnly = new ProjectionReadout(
             9L, "owner", ProjectionState.BUILDING, 0, 0, 64, 0, null,
-            OrthogonalTransform.identity(), null, 0, 0, false,
+            OrthogonalTransform.identity(), 0, 0, false,
             java.util.Collections.<ProjectionReadout.MaterialLine>emptyList(),
             null, null, new RunIdentity(EPOCH, 9L, Operation.FILL.getCode(), 1L));
         byte[] frame = BlueprintPlacementProtocol.encodeView(
@@ -926,7 +903,7 @@ public class BlueprintPlacementProtocolTest {
             ResultDetail.failure(new FirstFailure(Status.CONFLICT, ProgressStage.APPLY), 1, 64, -2), 1L);
         ProjectionReadout readout = new ProjectionReadout(
             9L, "owner", ProjectionState.BUILDING, 0, 0, 64, 0, null,
-            OrthogonalTransform.identity(), null, 5L, 10L, false,
+            OrthogonalTransform.identity(), 5L, 10L, false,
             java.util.Collections.<ProjectionReadout.MaterialLine>emptyList(), run);
 
         View decoded = BlueprintPlacementProtocol.decodeView(BlueprintPlacementProtocol.encodeView(
@@ -960,7 +937,7 @@ public class BlueprintPlacementProtocolTest {
     public void viewOmitsTheRunWhenNothingIsInFlight() throws Exception {
         ProjectionReadout idle = new ProjectionReadout(
             9L, "owner", ProjectionState.MARKED, 0, 0, 64, 0, null,
-            OrthogonalTransform.identity(), null, 0L, 0L, false,
+            OrthogonalTransform.identity(), 0L, 0L, false,
             java.util.Collections.<ProjectionReadout.MaterialLine>emptyList(), null);
         View decoded = BlueprintPlacementProtocol.decodeView(BlueprintPlacementProtocol.encodeView(
             new View(java.util.Collections.singletonList(idle), 1L)));
@@ -1089,7 +1066,7 @@ public class BlueprintPlacementProtocolTest {
             new RunCounters(8L, 8L, 0L), warnings, ResultDetail.none(), 1L);
         ProjectionReadout readout = new ProjectionReadout(
             9L, "owner", ProjectionState.BUILDING, 0, 0, 64, 0, null,
-            OrthogonalTransform.identity(), null, 8L, 8L, false,
+            OrthogonalTransform.identity(), 8L, 8L, false,
             java.util.Collections.<ProjectionReadout.MaterialLine>emptyList(), run);
 
         RunSnapshot shipped = BlueprintPlacementProtocol.decodeView(BlueprintPlacementProtocol.encodeView(
@@ -1119,7 +1096,7 @@ public class BlueprintPlacementProtocolTest {
                 java.util.Arrays.asList("drift"), "could not persist"));
         ProjectionReadout readout = new ProjectionReadout(
             9L, "owner", ProjectionState.MARKED, 0, 0, 64, 0, null,
-            OrthogonalTransform.identity(), null, 8L, 8L, false,
+            OrthogonalTransform.identity(), 8L, 8L, false,
             java.util.Collections.<ProjectionReadout.MaterialLine>emptyList(), null, outcome);
 
         RunOutcome shipped = BlueprintPlacementProtocol.decodeView(BlueprintPlacementProtocol.encodeView(
@@ -1140,7 +1117,7 @@ public class BlueprintPlacementProtocolTest {
             ResultDetail.none(), 1L);
         ProjectionReadout readout = new ProjectionReadout(
             9L, "owner", ProjectionState.BUILDING, 0, 0, 64, 0, null,
-            OrthogonalTransform.identity(), null, 1L, 2L, false,
+            OrthogonalTransform.identity(), 1L, 2L, false,
             java.util.Collections.<ProjectionReadout.MaterialLine>emptyList(), run);
         byte[] frame = BlueprintPlacementProtocol.encodeView(
             new View(java.util.Collections.singletonList(readout), 1L));
@@ -1170,7 +1147,7 @@ public class BlueprintPlacementProtocolTest {
     /** 尾随字节必须拒绝：多出来的字节意味着两端对"这一帧有多长"理解不一致。 */
     @Test
     public void trailingBytesAreRejected() throws Exception {
-        byte[] frame = BlueprintPlacementProtocol.encodeCreate(create(null));
+        byte[] frame = BlueprintPlacementProtocol.encodeCreate(create());
         byte[] padded = new byte[frame.length + 1];
         System.arraycopy(frame, 0, padded, 0, frame.length);
         assertThrows(IOException.class, () -> BlueprintPlacementProtocol.decodeCreate(padded));
@@ -1179,7 +1156,7 @@ public class BlueprintPlacementProtocolTest {
     /** 魔数不符必须拒绝。 */
     @Test
     public void wrongMagicIsRejected() throws Exception {
-        byte[] frame = BlueprintPlacementProtocol.encodeCreate(create(null));
+        byte[] frame = BlueprintPlacementProtocol.encodeCreate(create());
         frame[0] = 0;
         assertThrows(IOException.class, () -> BlueprintPlacementProtocol.messageKind(frame));
     }
@@ -1187,7 +1164,7 @@ public class BlueprintPlacementProtocolTest {
     /** 版本不符必须拒绝：未发布的"直接推翻"策略要求两端严格同版本，不做兼容分派。 */
     @Test
     public void wrongVersionIsRejected() throws Exception {
-        byte[] frame = BlueprintPlacementProtocol.encodeCreate(create(null));
+        byte[] frame = BlueprintPlacementProtocol.encodeCreate(create());
         frame[4] = 1;
         assertThrows(IOException.class, () -> BlueprintPlacementProtocol.messageKind(frame));
     }
@@ -1195,7 +1172,7 @@ public class BlueprintPlacementProtocolTest {
     /** kind 不在白名单里必须拒绝。 */
     @Test
     public void unknownKindIsRejected() throws Exception {
-        byte[] frame = BlueprintPlacementProtocol.encodeCreate(create(null));
+        byte[] frame = BlueprintPlacementProtocol.encodeCreate(create());
         frame[5] = 99;
         assertThrows(IOException.class, () -> BlueprintPlacementProtocol.messageKind(frame));
         assertTrue(!BlueprintPlacementProtocol.isKnownKind(99));
@@ -1231,6 +1208,121 @@ public class BlueprintPlacementProtocolTest {
         assertEquals(4096, BlueprintPlacementProtocol.decodeLimitResult(result));
     }
 
+    /** 旧裁域字节以及提前塞入的方向字段都不属于 P1 的创建帧。 */
+    @Test
+    public void createAndMoveRejectRemovedLayerParameters() throws Exception {
+        byte[] frame = BlueprintPlacementProtocol.encodeCreate(create());
+        int digestAt = frame.length - BlueprintPlacementProtocol.DIGEST_BYTES - Long.BYTES;
+        for (byte[] removed : new byte[][] {
+            { 1, 1, 0, 0, 0, 2, 0, 0, 0, 5 }, { 1, 1 }
+        }) {
+            byte[] old = new byte[frame.length + removed.length];
+            System.arraycopy(frame, 0, old, 0, digestAt);
+            System.arraycopy(removed, 0, old, digestAt, removed.length);
+            System.arraycopy(frame, digestAt, old, digestAt + removed.length, frame.length - digestAt);
+            assertThrows(IOException.class, () -> BlueprintPlacementProtocol.decodeCreate(old));
+        }
+        byte[] move = BlueprintPlacementProtocol.encodeOperation(OperationRequest.move(
+            7L, 1, 2, 3, OrthogonalTransform.identity()));
+        byte[] oldMove = Arrays.copyOf(move, move.length + 10);
+        assertThrows(IOException.class, () -> BlueprintPlacementProtocol.decodeOperation(oldMove));
+    }
+
+    /** 预算缩减后 S > M 仍是有效读数，终结责任与各材料量不能在网络往返时丢失。 */
+    @Test
+    public void budgetAndClosingReadoutsRoundTripWithoutClampingSupply() throws Exception {
+        java.util.UUID recipient = java.util.UUID.fromString("00112233-4455-6677-8899-aabbccddeeff");
+        ProjectionReadout.MaterialLine line = new ProjectionReadout.MaterialLine(
+            "minecraft:stone", 2, true, 70L, 40L, 17L, 60L, 80L, 30L, 40L);
+        ProjectionReadout readout = new ProjectionReadout(
+            9L, "owner", ProjectionState.CLOSING, 0, 1, 64, 2, null, OrthogonalTransform.identity(),
+            0L, 0L, false, java.util.Collections.singletonList(line), null, null, null,
+            true, recipient, 23L);
+        byte[] frame = BlueprintPlacementProtocol.encodeView(
+            new View(java.util.Collections.singletonList(readout), 1L));
+        ProjectionReadout decoded = BlueprintPlacementProtocol.decodeView(frame).getProjections().get(0);
+        assertTrue(decoded.isBudgetEnabled());
+        assertEquals(recipient, decoded.getClosingRecipient());
+        assertEquals(23L, decoded.getClosingRequestId());
+        ProjectionReadout.MaterialLine material = decoded.getMaterials().get(0);
+        assertEquals(70L, material.getNeed());
+        assertEquals(40L, material.getBufferBalance());
+        assertEquals(17L, material.getBudgetPrefix());
+        assertEquals(60L, material.getBudgetTotal());
+        assertEquals(80L, material.getSuppliedTotal());
+        assertEquals(30L, material.getRunMissing());
+        assertEquals(40L, material.getClosingOpeningBalance());
+        // 终结请求号后只有无运行标志；有接收者却没有有效请求号必须拒收。
+        byte[] missingRequest = frame.clone();
+        java.nio.ByteBuffer.wrap(missingRequest).putLong(frame.length - 1 - Long.BYTES, 0L);
+        assertThrows(IOException.class, () -> BlueprintPlacementProtocol.decodeView(missingRequest));
+    }
+
+    /** 未启用的新字段必须默认零/空，旧 FILL 的 need/have 读数保持原义。 */
+    @Test
+    public void inactiveReadoutsStayEmptyAndRejectNegativeMaterialCounts() throws Exception {
+        ProjectionReadout.MaterialLine line = new ProjectionReadout.MaterialLine("minecraft:stone", 0, false, 3L, 5L);
+        ProjectionReadout readout = new ProjectionReadout(
+            9L, "owner", ProjectionState.MARKED, 0, 0, 64, 0, null, OrthogonalTransform.identity(),
+            0L, 0L, false, java.util.Collections.singletonList(line));
+        byte[] frame = BlueprintPlacementProtocol.encodeView(
+            new View(java.util.Collections.singletonList(readout), 1L));
+        ProjectionReadout decoded = BlueprintPlacementProtocol.decodeView(frame).getProjections().get(0);
+        assertFalse(decoded.isBudgetEnabled());
+        assertNull(decoded.getClosingRecipient());
+        assertEquals(0L, decoded.getClosingRequestId());
+        ProjectionReadout.MaterialLine material = decoded.getMaterials().get(0);
+        assertEquals(3L, material.getNeed());
+        assertEquals(5L, material.getHave());
+        assertEquals(0L, material.getBudgetPrefix());
+        assertEquals(0L, material.getBudgetTotal());
+        assertEquals(0L, material.getSuppliedTotal());
+        assertEquals(0L, material.getRunMissing());
+        assertEquals(0L, material.getClosingOpeningBalance());
+        // 无运行、无终结责任时，材料向量之后仅有预算、责任与运行三个标志字节。
+        for (int field = 0; field < 7; field++) {
+            byte[] invalid = frame.clone();
+            java.nio.ByteBuffer.wrap(invalid).putLong(frame.length - 3 - (field + 1) * Long.BYTES, -1L);
+            assertThrows(IOException.class, () -> BlueprintPlacementProtocol.decodeView(invalid));
+        }
+        byte[] trailing = Arrays.copyOf(frame, frame.length + 1);
+        assertThrows(IOException.class, () -> BlueprintPlacementProtocol.decodeView(trailing));
+    }
+
+    /** 同一退款账读数必须经 realtime、可靠视图与终态回执原样到达，不能只改一条 codec。 */
+    @Test
+    public void refundCountersRoundTripAcrossObservationChannels() throws Exception {
+        RunIdentity identity = new RunIdentity(EPOCH, 9L, Operation.FILL.getCode(), 3L);
+        RunCounters counters = new RunCounters(8L, 5L, 3L, 3L, 5L);
+        RunSnapshot run = new RunSnapshot(identity, RunPhase.INSTALLING, ProgressStage.APPLY,
+            0L, 5L, 8L, RunWait.NONE, 0L, counters, ResultDetail.none(), 1L);
+        byte[] progress = BlueprintPlacementProtocol.encodeProgressPayload(run);
+        assertTrue(progress.length <= BlueprintPlacementProtocol.PROGRESS_PAYLOAD_MAX_BYTES);
+        RunCounters realtime = BlueprintPlacementProtocol.decodeProgressPayload(progress).getCounters();
+        ProjectionReadout readout = new ProjectionReadout(
+            9L, "owner", ProjectionState.BUILDING, 0, 0, 64, 0, null, OrthogonalTransform.identity(),
+            5L, 8L, false, java.util.Collections.<ProjectionReadout.MaterialLine>emptyList(), run);
+        RunCounters reliable = BlueprintPlacementProtocol.decodeView(BlueprintPlacementProtocol.encodeView(
+            new View(java.util.Collections.singletonList(readout), 1L))).getProjections().get(0).getRun().getCounters();
+        RunOutcome outcome = new RunOutcome(identity, RunPhase.DONE, Status.SUCCESS, ResultDetail.none(), counters);
+        RunCounters terminal = receiptOf(Receipt.settled(Operation.FILL, 9L, outcome, 2L)).getOutcome().getCounters();
+        for (RunCounters decoded : Arrays.asList(realtime, reliable, terminal)) {
+            assertEquals(8L, decoded.getCharged());
+            assertEquals(5L, decoded.getPlaced());
+            assertEquals(3L, decoded.getLost());
+            assertEquals(3L, decoded.getRefunded());
+            assertEquals(5L, decoded.getNetConsumed());
+        }
+        assertEquals(0L, new RunCounters(8L, 5L, 3L).getRefunded());
+        assertEquals(0L, new RunCounters(8L, 5L, 3L).getNetConsumed());
+        // realtime 尾部为两项警告聚合；紧前方是退款和净消费，负数一律拒绝。
+        for (int field = 0; field < 2; field++) {
+            byte[] invalid = progress.clone();
+            java.nio.ByteBuffer.wrap(invalid).putLong(progress.length - (field + 3) * Long.BYTES, -1L);
+            assertThrows(IOException.class, () -> BlueprintPlacementProtocol.decodeProgressPayload(invalid));
+        }
+    }
+
     // ------------------------------------------------------------------ 工具
 
     private static OperationRequest roundTrip(OperationRequest request) throws Exception {
@@ -1239,16 +1331,16 @@ public class BlueprintPlacementProtocolTest {
         return BlueprintPlacementProtocol.decodeOperation(frame);
     }
 
-    private static CreateIntent intent(LayerSpan layer, long totalBytes) {
+    private static CreateIntent intent(long totalBytes) {
         return new CreateIntent(
             42L, -1, 10, 64, -20, true, PlacementMode.SKIP_UNPLACEABLE,
-            OrthogonalTransform.quarterTurnY(), layer, DIGEST.clone(), totalBytes);
+            OrthogonalTransform.quarterTurnY(), DIGEST.clone(), totalBytes);
     }
 
-    private static CreateIntent create(LayerSpan layer) {
+    private static CreateIntent create() {
         return new CreateIntent(
             42L, -1, 10, 64, -20, true, PlacementMode.SKIP_UNPLACEABLE,
-            OrthogonalTransform.quarterTurnY(), layer, DIGEST.clone(), QZBP.length);
+            OrthogonalTransform.quarterTurnY(), DIGEST.clone(), QZBP.length);
     }
 
     private static byte[] digest() {

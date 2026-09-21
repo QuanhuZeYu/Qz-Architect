@@ -48,7 +48,7 @@ import club.heiqi.qz_architect.integration.minecraft.TransformedPlacementCursor;
 import club.heiqi.qz_architect.blueprint.placement.PlacementSlot;
 import club.heiqi.qz_architect.network.BlueprintPlacementNetwork;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol;
-import club.heiqi.qz_architect.blueprint.placement.LayerSpan;
+import club.heiqi.qz_architect.blueprint.placement.LayerOrder;
 import club.heiqi.qz_architect.blueprint.projection.MaterialBuffer;
 import club.heiqi.qz_architect.blueprint.projection.MaterialKey;
 import club.heiqi.qz_architect.blueprint.projection.MaterialManifest;
@@ -356,7 +356,7 @@ public final class ServerProjectionRegistry {
         int interrupted = 0;
         int rebounded = 0;
         for (Projection projection : ProjectionStore.loadAll(worldDirectory)) {
-            // hasBox == 0 是当前版本（VERSION 2）域内的合法状态（蓝图读不回来 / 受理时未算出），
+            // hasBox == 0 是当前版本（VERSION 3）域内的合法状态（蓝图读不回来 / 受理时未算出），
             // 与旧档无关。补算一次并写回，此后不再重算——否则每次启动都要为每份投影整份解码 qzbp
             //（几十 MB 级），那是白付的启动成本。rebuildBounds 必须保留（Q3）。
             if (projection.getBounds() == null && rebuildBounds(projection)) {
@@ -398,10 +398,10 @@ public final class ServerProjectionRegistry {
     }
 
     /**
-     * 按投影自己的参数重算世界范围：服务的是<b>当前格式（VERSION 2）下 bounds 未知</b>的合法投影
+     * 按投影自己的参数重算世界范围：服务的是<b>当前格式（VERSION 3）下 bounds 未知</b>的合法投影
      *（蓝图读不回来 / 受理时未算出），与"旧档"无关（Q3）。
      *
-     * <p>与受理点算的是同一件事（变换后尺寸经层规格收缩，再加锚点偏移）：变换、层规格、蓝图尺寸的
+     * <p>与受理点算的是同一件事（变换后完整尺寸加锚点偏移）：变换、层规格、蓝图尺寸的
      * 语义只在 {@link PlacementScope} / {@link PlacementBounds} 里各有一份实现，这里与本类其余三处
      * （受理 / 移除 / 移动）都是把同一串调用按相同顺序再走一遍——重复的是调用序列，不是语义。
      * 抽成一个 {@code boundsOf(...)} helper 是挂起项（见工作站台账），它要同时改三条核心路径。</p>
@@ -415,7 +415,7 @@ public final class ServerProjectionRegistry {
                 PlacementBlueprints.decode(projection.getQzbp(), ServerPlacementConfig.decodePolicy());
             TransformedPlacementCursor transformed = new TransformedPlacementCursor(
                 blueprint, projection.getTransform(), stateAdapter);
-            PlacementScope scope = resolveScope(projection.getLayer(), transformed.getDimensions());
+            PlacementScope scope = resolveScope(transformed.getDimensions());
             PlacementBounds bounds = PlacementBounds.at(
                 projection.getOriginX() + (int) scope.offsetX(),
                 projection.getOriginY() + (int) scope.offsetY(),
@@ -613,9 +613,9 @@ public final class ServerProjectionRegistry {
             Blueprint blueprint = PlacementBlueprints.decode(qzbp, ServerPlacementConfig.decodePolicy());
             TransformedPlacementCursor transformed = new TransformedPlacementCursor(
                 blueprint, request.getTransform(), stateAdapter);
-            // 层规格只收缩作用域；origin 始终是完整变换后 AABB 的 min 角。
-            // 越界由 PlacementScope.of 抛 IllegalArgumentException，落到下面的兜底分支映射成 OUT_OF_BOUNDS。
-            PlacementScope scope = resolveScope(request.getLayer(), transformed.getDimensions());
+            // 创建始终覆盖全域；方向在薄层执行启用前不接受客户端配置。
+            // 仍对完整变换后 AABB 检查坐标溢出与世界边界。
+            PlacementScope scope = resolveScope(transformed.getDimensions());
             PlacementBounds bounds = PlacementBounds.at(
                 request.getOriginX() + (int) scope.offsetX(),
                 request.getOriginY() + (int) scope.offsetY(),
@@ -647,7 +647,7 @@ public final class ServerProjectionRegistry {
                 request.getOriginY(),
                 request.getOriginZ(),
                 request.getTransform(),
-                request.getLayer(),
+                LayerOrder.DEFAULT,
                 request.getMode(),
                 request.isForce(),
                 qzbp,
@@ -680,7 +680,7 @@ public final class ServerProjectionRegistry {
                 Long.valueOf(request.getRequestId()), failure);
             receiptQuietly(sink, Receipt.created(Status.MALFORMED_BLUEPRINT, 0L, request.getRequestId()));
         } catch (IOException | RuntimeException | LinkageError failure) {
-            // 层规格越界同样落在这里：PlacementScope.of 抛 IllegalArgumentException -> OUT_OF_BOUNDS
+            // 完整蓝图超出世界边界时，PlacementBounds.at 的 IllegalArgumentException 映射为 OUT_OF_BOUNDS。
             Status status = failure instanceof IllegalArgumentException
                 ? Status.OUT_OF_BOUNDS
                 : Status.BLUEPRINT_INVALID;
@@ -767,7 +767,7 @@ public final class ServerProjectionRegistry {
             Blueprint blueprint = PlacementBlueprints.decode(projection.getQzbp(), ServerPlacementConfig.decodePolicy());
             TransformedPlacementCursor transformed = new TransformedPlacementCursor(
                 blueprint, projection.getTransform(), stateAdapter);
-            PlacementScope scope = resolveScope(projection.getLayer(), transformed.getDimensions());
+            PlacementScope scope = resolveScope(transformed.getDimensions());
             // 第三参必须给 transformed：它是唯一同时掌握源配对信息与目标坐标的一方
             //（{@code PlacementGroupSource}）。只传前两参会让 groupSource 恒 null ⇒
             // {@code groupOf()} 恒 none、{@code isGroupComplete()} 恒 true，有限组的整组语义
@@ -865,7 +865,7 @@ public final class ServerProjectionRegistry {
             QzArchitect.LOG.warn("Rejected fill for projection " + projectionId + ": decoding blew the stack", failure);
             receiptQuietly(sink, operationReceipt(Operation.FILL, Status.MALFORMED_BLUEPRINT, projectionId));
         } catch (IOException | RuntimeException | LinkageError failure) {
-            // 账本建不出来（IOException）与层规格越界（IllegalArgumentException）都在这里收口：
+            // 执行资源建不出来（IOException）与完整范围越界（IllegalArgumentException）都在这里收口：
             // 前者是服务端存储问题，后者是投影自己的参数问题，两者的玩家动作完全不同
             if (failure instanceof IllegalArgumentException) {
                 receiptQuietly(sink, operationReceipt(Operation.FILL, Status.OUT_OF_BOUNDS, projectionId));
@@ -999,7 +999,7 @@ public final class ServerProjectionRegistry {
             Blueprint blueprint = PlacementBlueprints.decode(projection.getQzbp(), ServerPlacementConfig.decodePolicy());
             TransformedPlacementCursor transformed = new TransformedPlacementCursor(
                 blueprint, projection.getTransform(), stateAdapter);
-            PlacementScope scope = resolveScope(projection.getLayer(), transformed.getDimensions());
+            PlacementScope scope = resolveScope(transformed.getDimensions());
             ScopedPlacementCursor cursor = new ScopedPlacementCursor(transformed, scope);
             PlacementBounds bounds = PlacementBounds.at(
                 projection.getOriginX() + (int) scope.offsetX(),
@@ -1113,7 +1113,7 @@ public final class ServerProjectionRegistry {
             // 源作用域：投影当前的位置
             TransformedPlacementCursor sourceTransformed = new TransformedPlacementCursor(
                 blueprint, projection.getTransform(), stateAdapter);
-            PlacementScope sourceScope = resolveScope(projection.getLayer(), sourceTransformed.getDimensions());
+            PlacementScope sourceScope = resolveScope(sourceTransformed.getDimensions());
             ScopedPlacementCursor sourceCursor = new ScopedPlacementCursor(sourceTransformed, sourceScope);
             PlacementBounds sourceBounds = PlacementBounds.at(
                 projection.getOriginX() + (int) sourceScope.offsetX(),
@@ -1127,10 +1127,10 @@ public final class ServerProjectionRegistry {
             // 把这两项交给请求，等于让客户端决定「移动顺带换姿态 / 换层」——服务端权威面不该靠
             // 客户端自觉维持（独立审查第 58 路 O7）。
             final OrthogonalTransform targetTransform = projection.getTransform();
-            final LayerSpan targetLayer = projection.getLayer();
+            final LayerOrder targetLayer = projection.getLayer();
             TransformedPlacementCursor targetTransformed = new TransformedPlacementCursor(
                 blueprint, targetTransform, stateAdapter);
-            PlacementScope targetScope = resolveScope(targetLayer, targetTransformed.getDimensions());
+            PlacementScope targetScope = resolveScope(targetTransformed.getDimensions());
             ScopedPlacementCursor targetCursor = new ScopedPlacementCursor(targetTransformed, targetScope);
             PlacementBounds targetBounds = PlacementBounds.at(
                 request.getOriginX() + (int) targetScope.offsetX(),
@@ -1234,7 +1234,7 @@ public final class ServerProjectionRegistry {
         int originY,
         int originZ,
         OrthogonalTransform transform,
-        LayerSpan layer,
+        LayerOrder layer,
         PlacementBounds targetBounds,
         ProjectionState previousState,
         RunIdentity identity) {
@@ -1642,7 +1642,6 @@ public final class ServerProjectionRegistry {
             projection.getOriginZ(),
             boxOf(projection),
             projection.getTransform(),
-            projection.getLayer(),
             projection.getDone(),
             projection.getTotal(),
             truncated,
@@ -1691,26 +1690,11 @@ public final class ServerProjectionRegistry {
     }
 
     /**
-     * 解析层规格为服务端作用域。
-     *
-     * <p>wire 上不带尺寸：尺寸一律以服务端自己的变换结果为准；越界由 {@link PlacementScope#of}
-     * 抛 IllegalArgumentException，经 create / fill 的兜底分支映射为 OUT_OF_BOUNDS（请求级、零写入）。</p>
-     *
-     * @param layer      层规格；null 表示满域
-     * @param dimensions 服务端解析出的变换后尺寸
-     * @return 作用域
+     * 全域尺寸只认服务端解码与变换结果；所有入口共用此边界，不再从层参数裁切。
+     * 层序只决定未来执行顺序，不改变需要验证的完整世界范围。
      */
-    private static PlacementScope resolveScope(LayerSpan layer, TransformedDimensions dimensions) {
-        if (layer == null) {
-            return PlacementScope.full(dimensions.getSizeX(), dimensions.getSizeY(), dimensions.getSizeZ());
-        }
-        return PlacementScope.of(
-            layer.getAxis(),
-            layer.getStart(),
-            layer.getEnd(),
-            dimensions.getSizeX(),
-            dimensions.getSizeY(),
-            dimensions.getSizeZ());
+    private static PlacementScope resolveScope(TransformedDimensions dimensions) {
+        return PlacementScope.full(dimensions.getSizeX(), dimensions.getSizeY(), dimensions.getSizeZ());
     }
 
     /**

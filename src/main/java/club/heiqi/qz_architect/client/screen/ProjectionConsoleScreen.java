@@ -172,6 +172,8 @@ public final class ProjectionConsoleScreen extends McScreenBridge {
 
             SceneScrollContainer.attach(runtime, panel, 2, 10, 0x00000000, 0, content -> {
                 content.appendChild(grid());
+                content.appendChild(section("qz_architect.placement.layer_order.disabled"));
+                content.appendChild(section("qz_architect.placement.budget.disabled"));
                 content.appendChild(boundText(statusSignal, SceneThemes.warningText(runtime), 12, 18));
                 content.appendChild(section("qz_architect.placement.section.position"));
                 content.appendChild(boundText(moveTargetSignal, SceneThemes.foreground(runtime), 12, 18));

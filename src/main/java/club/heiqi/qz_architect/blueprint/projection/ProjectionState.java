@@ -20,9 +20,8 @@ package club.heiqi.qz_architect.blueprint.projection;
  * 一律退回待填充（三条路径共用 isInFlight 判据，见 ServerProjectionRegistry 的装载 / 停机回滚 / 接管）。
  * </pre>
  *
- * <p><b>只定义有产生点的取值</b>：{@code REMOVING} 的产生点是移除执行器、{@code MOVING} 的产生点是
- * 移动执行器（两者都随批 B 落地）；「再编辑」<b>不</b>引入新状态——它把投影退回"待填充"。
- * 先加枚举值会让"这个状态谁能产生"变成无人能答的问题。</p>
+ * <p>{@code REMOVING} 与 {@code MOVING} 仍由既有执行器产生；{@code SUPPLYING}、{@code CLOSING}
+ * 在格式定版批次仅预留持久化码，尚无运行态产生点，不改变现有 FILL/CANCEL/MOVE/REMOVE 语义。</p>
  *
  * <p><b>为什么没有"已取消"</b>：取消投影的语义是"投影消失"（用户 2026-09-18 裁定），实现上就是
  * 从投影表与存档里<b>删掉</b>它。删掉的东西没有状态可言——留一个 CANCELLED 枚举值等于宣布存在一种
@@ -42,5 +41,9 @@ public enum ProjectionState {
     /** 移除中：正在按匹配式遍历清扫已建造的块并把材料掉落返还（批 B）。 */
     REMOVING,
     /** 移动中：正在把已建造的块从旧作用域搬到新作用域（批 B）。 */
-    MOVING;
+    MOVING,
+    /** 供料中；格式已定版，供料与建造拆分启用前无产生点。 */
+    SUPPLYING,
+    /** 终结中；责任已持久化，终结合并启用前无产生点。 */
+    CLOSING;
 }

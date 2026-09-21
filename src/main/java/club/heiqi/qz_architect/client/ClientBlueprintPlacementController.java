@@ -40,7 +40,6 @@ import club.heiqi.qz_architect.client.screen.ProjectionConsoleScreen;
 import club.heiqi.qz_architect.integration.minecraft.LegacyBlockStateAdapter;
 import club.heiqi.qz_architect.network.BlueprintPlacementNetwork;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol;
-import club.heiqi.qz_architect.blueprint.placement.LayerSpan;
 import club.heiqi.qz_architect.blueprint.transfer.BlueprintDigest;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.CreateIntent;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.Operation;
@@ -132,9 +131,6 @@ public final class ClientBlueprintPlacementController {
      * 本类只负责接线（加、取、复位三处）。</p>
      */
     private final WorldModeWheelGesture wheelGesture = new WorldModeWheelGesture();
-
-    /** 层平移撞到轴端时是否已提示过（边沿触发，避免按住滚轮时刷屏——第 52 路审查 F-4）。 */
-    private boolean layerEdgeNotified;
 
     /** 提交后收不到任何帧即判超时的阈值（I7 的本地兜底）。 */
     private static final long SUBMIT_TIMEOUT_MILLIS = 30_000L;
@@ -540,27 +536,13 @@ public final class ClientBlueprintPlacementController {
         }
     }
 
-    /**
-     * 变换改变蓝图尺寸后，原层规格可能越界失效（见 {@link ClientPlacementSession#scope()} 的失效通道）。
-     *
-     * <p>失效不能静默：层读数会回落成「全部层」，但用户会以为是自己点错了。因此在变换路径上显式告知，
-     * 并说明原因（尺寸变了），而不是让面板数字悄悄改掉。</p>
-     */
-    private void notifyLayerClearedIfNeeded(boolean hadLayer) {
-        if (hadLayer && session != null && !session.hasLayer()) {
-            notifyFeedback(false, "qz_architect.placement.layer.cleared");
-        }
-    }
-
     /** 撤销最近一次变换；没有历史时面板按钮本就是禁用的，这里只做防御。 */
     public void undoTransform() {
         if (!requireEditableSession()) {
             return;
         }
-        boolean hadLayer = session.hasLayer();
         try {
             if (session.undoTransform()) {
-                notifyLayerClearedIfNeeded(hadLayer);
                 refreshScreen("qz_architect.placement.status.ready");
             }
         } catch (IOException | IllegalArgumentException | IllegalStateException failure) {
@@ -597,10 +579,8 @@ public final class ClientBlueprintPlacementController {
         if (!requireEditableSession()) {
             return;
         }
-        boolean hadLayer = session.hasLayer();
         try {
             session.applyTransform(operation);
-            notifyLayerClearedIfNeeded(hadLayer);
             refreshScreen("qz_architect.placement.status.ready");
         } catch (IOException | IllegalArgumentException | IllegalStateException failure) {
             QzArchitect.LOG.warn("Could not update blueprint placement transform", failure);
@@ -612,49 +592,12 @@ public final class ClientBlueprintPlacementController {
         if (!requireEditableSession()) {
             return;
         }
-        boolean hadLayer = session.hasLayer();
         try {
             session.resetTransform();
-            notifyLayerClearedIfNeeded(hadLayer);
             refreshScreen("qz_architect.placement.status.ready");
         } catch (IOException | IllegalArgumentException | IllegalStateException failure) {
             QzArchitect.LOG.warn("Could not reset blueprint placement transform", failure);
             refreshScreen("qz_architect.placement.status.out_of_bounds");
-        }
-    }
-
-    /**
-     * 设置层规格为单层（生存模式逐层放置的主用法）。
-     *
-     * <p>层规格收缩服务端的遍历范围与事务边界，客户端预览、本地预检读数与外框也按同一作用域收敛
-     * （见 {@link ClientPlacementSession#scope()}）；原点仍是完整蓝图原点，因此位置读数不受影响。</p>
-     *
-     * @param axis  变换后轴（0=X / 1=Y / 2=Z）
-     * @param index 层号（0 起）
-     */
-    public void setLayerSingle(int axis, int index) {
-        if (!requireEditableSession()) {
-            return;
-        }
-        try {
-            session.setLayer(axis, index, index);
-            refreshScreen("qz_architect.placement.status.ready");
-        } catch (IllegalArgumentException | IllegalStateException failure) {
-            QzArchitect.LOG.warn("Could not set blueprint placement layer", failure);
-            refreshScreen("qz_architect.placement.status.out_of_bounds");
-        }
-    }
-
-    /** 清除层规格，回到整份蓝图。 */
-    public void clearLayer() {
-        if (!requireEditableSession()) {
-            return;
-        }
-        try {
-            session.clearLayer();
-            refreshScreen("qz_architect.placement.status.ready");
-        } catch (IllegalStateException failure) {
-            QzArchitect.LOG.warn("Could not clear blueprint placement layer", failure);
         }
     }
 
@@ -704,9 +647,6 @@ public final class ClientBlueprintPlacementController {
                 session.isForce(),
                 session.getPlacementMode(),
                 session.getTransform(),
-                session.hasLayer()
-                    ? new LayerSpan(session.getLayerAxis(), session.getLayerStart(), session.getLayerEnd())
-                    : null,
                 BlueprintDigest.sha256(qzbp),
                 qzbp.length);
             pendingUpload = new PendingBlueprintUpload(intent, qzbp, System.currentTimeMillis());
@@ -811,9 +751,8 @@ public final class ClientBlueprintPlacementController {
     private int moveBaseX;
     private int moveBaseY;
     private int moveBaseZ;
-    /** 发起移动时投影的姿态与层规格：移动只改位置，这两个必须原样回传给服务端。 */
+    /** 发起移动时投影的姿态：沿用现有 MOVE 请求，仅回传当前姿态。 */
     private OrthogonalTransform moveTransform;
-    private LayerSpan moveLayer;
     /** 玩家已经拨动的目标偏移。 */
     private int moveOffsetX;
     private int moveOffsetY;
@@ -839,7 +778,6 @@ public final class ClientBlueprintPlacementController {
         moveBaseY = target.getOriginY();
         moveBaseZ = target.getOriginZ();
         moveTransform = target.getTransform();
-        moveLayer = target.getLayer();
         moveOffsetX = 0;
         moveOffsetY = 0;
         moveOffsetZ = 0;
@@ -889,7 +827,7 @@ public final class ClientBlueprintPlacementController {
         try {
             BlueprintPlacementNetwork.sendOperation(OperationRequest.move(
                 projectionId, getMoveTargetX(), getMoveTargetY(), getMoveTargetZ(),
-                moveTransform, moveLayer));
+                moveTransform));
             clearMoveSession();
             refreshScreen("qz_architect.placement.status.moving_sent");
         } catch (RuntimeException failure) {
@@ -913,7 +851,6 @@ public final class ClientBlueprintPlacementController {
         moveBaseY = 0;
         moveBaseZ = 0;
         moveTransform = null;
-        moveLayer = null;
         moveOffsetX = 0;
         moveOffsetY = 0;
         moveOffsetZ = 0;
@@ -1053,7 +990,6 @@ public final class ClientBlueprintPlacementController {
             worldMode.exit();
             // 丢弃本 tick 未消费的滚动残值：模式已退出，残值不该影响下次进入后的第一次决策
             wheelGesture.reset();
-            layerEdgeNotified = false;
             PlayerMovementSuppressor.uninstall(minecraft.thePlayer);
             notifyFeedback(false, "qz_architect.placement.world_mode.exit");
             if (session != null) {
@@ -1092,7 +1028,7 @@ public final class ClientBlueprintPlacementController {
     }
 
     /**
-     * 刷新世界内模式读数：坐标 + 尺寸 + 层。
+     * 刷新世界内模式读数：坐标、完整尺寸与层序未启用提示。
      *
      * <p>只在模式态写；离开模式立即清空（HUD 据此隐藏）。文本先比值再写信号，避免每 tick 无谓的
      * 文本重排——与面板读数同一口径。</p>
@@ -1111,17 +1047,6 @@ public final class ClientBlueprintPlacementController {
         }
         PlacementBounds bounds = session.getBounds();
         BlueprintHeader header = session.getBlueprint().getHeader();
-        // 层总数取**作用轴**上的变换后尺寸，不是 sizeY：层规格可以沿 X/Y/Z 任一轴
-        // （见 PlacementScope 的 axis 语义），写死 Y 会在横向分层时报错数
-        String layerText = "";
-        if (session.hasLayer()) {
-            long axisSize = session.getLayerAxis() == 0
-                ? header.getSizeX()
-                : session.getLayerAxis() == 1 ? header.getSizeY() : header.getSizeZ();
-            layerText = ClientFeedback.describe(
-                "qz_architect.placement.world_mode.layer",
-                WorldModeReadout.layerPair(session.getLayerStart(), (int) axisSize));
-        }
         setIfChanged(worldModeLine, WorldModeReadout.build(
             bounds.minX(),
             bounds.minY(),
@@ -1129,7 +1054,7 @@ public final class ClientBlueprintPlacementController {
             header.getSizeX(),
             header.getSizeY(),
             header.getSizeZ(),
-            layerText));
+            ClientFeedback.describe("qz_architect.placement.layer_order.disabled")));
     }
 
     /**
@@ -1567,36 +1492,6 @@ public final class ClientBlueprintPlacementController {
     }
 
     /**
-     * 施加一次层平移，并把失败收成"界面内反馈 + 边沿触发"。
-     *
-     * <p><b>为什么必须有 try/catch</b>（第 52 路审查 F-1 阻塞）：提交中的会话对层写入抛
-     * {@code IllegalStateException}，而滚轮事件跑在 FML 事件总线上——异常逃出去会被
-     * {@code EventBus.post} 原样重抛，最终落到 {@code Minecraft.run()} 的 {@code catch (Throwable)}
-     * 变成崩溃报告。同类写入（{@code movePlayerSpace} / {@code clearLayer} / {@code setLayerSingle}）
-     * 本来都有守卫，这里是唯一的裸露点，现补齐：判据管"不接管"，这里管"接管后仍失败"。</p>
-     *
-     * <p><b>为什么提示要边沿触发</b>（同审查 F-4）：轴端每次滚动都发一条会变成刷屏（按住滚轮时
-     * 约每 tick 一条）。改为"撞端提示一次、成功移动后重新武装"——玩家只在真正撞上边界时看到一条。</p>
-     */
-    private void stepLayerQuietly(int step) {
-        if (!requireEditableSession()) {
-            return;
-        }
-        try {
-            if (session.stepLayer(step)) {
-                layerEdgeNotified = false;
-                return;
-            }
-        } catch (IllegalStateException failure) {
-            QzArchitect.LOG.warn("World mode layer step rejected while submitting", failure);
-        }
-        if (!layerEdgeNotified) {
-            layerEdgeNotified = true;
-            notifyFeedback(false, "qz_architect.placement.layer.edge");
-        }
-    }
-
-    /**
      * 读一次输入快照、判定并施加：位移交给会话，玩家移动按判定结果清零。
      *
      * <p><b>为什么"抑制"要做在 {@code movementInput} 上</b>：1.7.10 的玩家移动来自
@@ -1619,22 +1514,12 @@ public final class ClientBlueprintPlacementController {
             readWheelStep(),
             minecraft.thePlayer.rotationYaw,
             minecraft.thePlayer.rotationPitch,
-            org.lwjgl.input.Keyboard.isKeyDown(minecraft.gameSettings.keyBindJump.getKeyCode()),
-            // 层高微调修饰键：Ctrl（左右任一）。**注意 Ctrl 在本构建默认就是冲刺键**
-            // （keyBindSprint 默认码 29 = KEY_LCONTROL）：当前因世界内模式抑制了玩家移动而无害，
-            // 但 P2-1 第二步一旦放开移动就会正面冲突——那时必须换键或改为可配置（第 51 路审查 IMP-2）。
-            org.lwjgl.input.Keyboard.isKeyDown(org.lwjgl.input.Keyboard.KEY_LCONTROL)
-                || org.lwjgl.input.Keyboard.isKeyDown(org.lwjgl.input.Keyboard.KEY_RCONTROL)));
+            org.lwjgl.input.Keyboard.isKeyDown(minecraft.gameSettings.keyBindJump.getKeyCode())));
         if (decision == null) {
             return;
         }
         // 滚轮已由 onMouseWheel 在事件层取消，原版那次 changeCurrentItem 被 postMouseEvent 的取消分支
         // 跳过——世界内滚动不再切快捷栏（第 51 路 O-4 的存量项由此关闭）；数字键仍照常切槽。
-        if (decision.getLayerStep() != 0) {
-            // 层读数由下一 tick 的 refreshWorldModeLine 反映（HUD 只读、不做二次推断）；
-            // 施加与失败反馈都在 stepLayerQuietly 里（含提交态兜底与边沿触发提示）
-            stepLayerQuietly(decision.getLayerStep());
-        }
         WorldModeInputMap.Move move = decision.getMove();
         if (move != null) {
             // 三个分量恰好一个为 ±1（单轴契约），步长取模式自带值
@@ -1667,7 +1552,7 @@ public final class ClientBlueprintPlacementController {
         }
     }
 
-    /** @return 幽灵预览外框的 AABB；有层规格时是作用域 AABB（与服务端事务边界同义） */
+    /** @return 幽灵预览完整蓝图的 AABB（与服务端全域边界同义） */
     public PlacementBounds getPreviewBounds() {
         return session == null ? null : session.scopedBounds();
     }
@@ -1745,7 +1630,6 @@ public final class ClientBlueprintPlacementController {
         // 会话没了，模式的输入残值也必须一起清（第 52 路审查 F-3：此前只在退出模式那条路径清，
         // 「提交成功 / 退世界 / 切维度」这些直接清会话的路径会把残值留到下一次进入）
         wheelGesture.reset();
-        layerEdgeNotified = false;
         pendingUpload = null;
         session = null;
         sessionWorld = null;

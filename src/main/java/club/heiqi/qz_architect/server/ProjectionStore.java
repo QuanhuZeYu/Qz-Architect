@@ -283,8 +283,17 @@ public final class ProjectionStore {
      */
     private static Projection readOne(Path file, List<String> refusedVersions) {
         try {
+            Long fileId = occupiedIdOf(file.getFileName().toString());
+            if (fileId == null) {
+                throw new IOException("Projection file name does not contain a positive id");
+            }
             byte[] data = Files.readAllBytes(file);
-            return ProjectionCodec.decode(data);
+            Projection projection = ProjectionCodec.decode(data);
+            // 文件名是分配器的占用真源，正文 id 不一致会让后续保存写入另一份资产。
+            if (projection.getId() != fileId.longValue()) {
+                throw new IOException("Projection id does not match its file name");
+            }
+            return projection;
         } catch (UnsupportedProjectionVersionException unsupported) {
             // WARN 四要素缺一不可：投影 id（即文件名）、实际 version、当前支持 version、可操作处置指引。
             QzArchitect.LOG.warn("Blueprint projection " + file.getFileName()

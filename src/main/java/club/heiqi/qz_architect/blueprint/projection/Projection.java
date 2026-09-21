@@ -1,8 +1,11 @@
 package club.heiqi.qz_architect.blueprint.projection;
 
+import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.Map;
 import java.util.Objects;
 
-import club.heiqi.qz_architect.blueprint.placement.LayerSpan;
+import club.heiqi.qz_architect.blueprint.placement.LayerOrder;
 import club.heiqi.qz_architect.blueprint.placement.PlacementBounds;
 import club.heiqi.qz_architect.blueprint.placement.PlacementMode;
 import club.heiqi.qz_architect.blueprint.transform.OrthogonalTransform;
@@ -27,17 +30,17 @@ public final class Projection {
     private final String ownerId;
     private final String ownerName;
     private final int dimension;
-    /** 完整变换后蓝图 AABB 的 min 角；层规格另行按作用域偏移。 */
+    /** 完整变换后蓝图 AABB 的 min 角；层序不改变作用域。 */
     private int originX;
     private int originY;
     private int originZ;
     private OrthogonalTransform transform;
-    /** 层规格；null 表示满域。 */
-    private LayerSpan layer;
+    /** 全域层序；null 输入归一为 Y 升序。 */
+    private LayerOrder layer;
     /**
-     * 投影在世界里占的范围（含层规格收缩后的作用域）。
+     * 投影在世界里占的完整变换后蓝图范围。
      *
-     * <p><b>必须与 {@link #originX} / {@link #layer} / {@link #transform} 同步</b>：创建时由受理点算出，
+     * <p><b>必须与 {@link #originX} / {@link #transform} 同步</b>：创建时由受理点算出，
      * 移动落定时随新位置重算。它同时是"客户端能看见这里有一份投影"的唯一依据——世界里的框就是它。</p>
      *
      * <p>可为 null：这是<b>当前格式域内的合法未知</b>——产生点是"蓝图读不回来"或"受理时还没算出"，
@@ -63,6 +66,16 @@ public final class Projection {
      * 幂等只能落在业务侧。</p>
      */
     private long lastBatchId;
+    /** 实际累计供入 S，与预算和余额独立；允许 S 大于重算后的预算 M。 */
+    private Map<MaterialKey, Long> suppliedTotals = Collections.emptyMap();
+    private long lastSupplyRequestId;
+    private long lastBuildRequestId;
+    private boolean buildAccepted;
+    /** 终结责任只在后续终结流程启用；本批仅冻结存档结构。 */
+    private String closingRecipient = "";
+    private long closingRequestId;
+    private Map<MaterialKey, Long> closingOpeningBalance = Collections.emptyMap();
+    private BudgetSnapshot budget = BudgetSnapshot.UNKNOWN;
 
     /**
      * @param id        投影 id（服务端分配，全局唯一且跨重启不重用）
@@ -73,7 +86,7 @@ public final class Projection {
      * @param originY   变换后 AABB min Y
      * @param originZ   变换后 AABB min Z
      * @param transform 正交变换
-     * @param layer     层规格；null 表示满域
+     * @param layer     全域层序；null 输入归一为 Y 升序
      * @param mode      不可表达槽的处理模式
      * @param force     是否强制覆盖非 air 位置
      * @param qzbp      蓝图字节
@@ -87,7 +100,7 @@ public final class Projection {
         int originY,
         int originZ,
         OrthogonalTransform transform,
-        LayerSpan layer,
+        LayerOrder layer,
         PlacementMode mode,
         boolean force,
         byte[] qzbp,
@@ -103,10 +116,11 @@ public final class Projection {
         this.originY = originY;
         this.originZ = originZ;
         this.transform = Objects.requireNonNull(transform, "transform");
-        this.layer = layer;
+        this.layer = layer == null ? LayerOrder.DEFAULT : layer;
         this.mode = Objects.requireNonNull(mode, "mode");
         this.force = force;
         this.qzbp = Objects.requireNonNull(qzbp, "qzbp").clone();
+        requireNonNegative(createdAtMillis, "createdAtMillis");
         this.createdAtMillis = createdAtMillis;
     }
 
@@ -155,8 +169,8 @@ public final class Projection {
         return transform;
     }
 
-    /** @return 层规格；null 表示满域 */
-    public LayerSpan getLayer() {
+    /** @return 非空全域层序；未指定时为 Y 升序 */
+    public LayerOrder getLayer() {
         return layer;
     }
 
@@ -203,18 +217,23 @@ public final class Projection {
      * <p>它服务的是<b>视图同步</b>（列表里的 done/total）；realtime 进度帧另有一条通道、不经过这里。
      * 只发帧不写回的话，任何一次视图刷新（含玩家重登）都会让面板回到 0/0。</p>
      *
-     * <p>不落盘：进度是运行态读数，重启后没有可续的执行位置（装载时归零，见
-     * {@code ServerProjectionRegistry#loadProjections}）。</p>
+     * <p>存档保留读数但不代表可续执行位置；重启装载时归零，见
+     * {@code ServerProjectionRegistry#loadProjections}。</p>
      */
     public void setProgress(long done, long total) {
+        requireNonNegative(done, "done");
+        requireNonNegative(total, "total");
+        if (done > total) {
+            throw new IllegalArgumentException("Projection progress exceeds total");
+        }
         this.done = done;
         this.total = total;
     }
 
     /**
-     * 把投影搬到新位置（蓝图 §1.2 的「移动」）：锚点、姿态、层规格与世界范围一起换。
+     * 把投影搬到新位置（蓝图 §1.2 的「移动」）：锚点、姿态、全域层序与世界范围一起换。
      *
-     * <p><b>为什么是一个方法而不是四个 setter</b>：它们共同决定作用域，分开设置会让作用域在两次调用
+     * <p><b>为什么是一个方法而不是四个 setter</b>：锚点、姿态决定作用域，层序随参数一起提交；分开设置会让作用域在两次调用
      * 之间短暂自相矛盾（改了锚点还没改姿态时，它既不是旧位置也不是新位置）。落盘与视图同步都读作用域，
      * 因此必须一次性换掉。</p>
      */
@@ -223,13 +242,13 @@ public final class Projection {
         int originY,
         int originZ,
         OrthogonalTransform transform,
-        LayerSpan layer,
+        LayerOrder layer,
         PlacementBounds bounds) {
         this.originX = originX;
         this.originY = originY;
         this.originZ = originZ;
         this.transform = Objects.requireNonNull(transform, "transform");
-        this.layer = layer;
+        this.layer = layer == null ? LayerOrder.DEFAULT : layer;
         this.bounds = bounds;
     }
 
@@ -238,7 +257,99 @@ public final class Projection {
     }
 
     public void setLastBatchId(long lastBatchId) {
+        requireNonNegative(lastBatchId, "lastBatchId");
         this.lastBatchId = lastBatchId;
+    }
+
+    public Map<MaterialKey, Long> getSuppliedTotals() {
+        return suppliedTotals;
+    }
+
+    /** 全量校验后替换，拒绝负数、零值或空身份，不留下半份材料账。 */
+    public void setSuppliedTotals(Map<MaterialKey, Long> suppliedTotals) {
+        this.suppliedTotals = copyAmounts(suppliedTotals);
+    }
+
+    public long getLastSupplyRequestId() {
+        return lastSupplyRequestId;
+    }
+
+    public void setLastSupplyRequestId(long requestId) {
+        requireNonNegative(requestId, "lastSupplyRequestId");
+        lastSupplyRequestId = requestId;
+    }
+
+    public long getLastBuildRequestId() {
+        return lastBuildRequestId;
+    }
+
+    public void setLastBuildRequestId(long requestId) {
+        requireNonNegative(requestId, "lastBuildRequestId");
+        lastBuildRequestId = requestId;
+    }
+
+    public boolean isBuildAccepted() {
+        return buildAccepted;
+    }
+
+    public void setBuildAccepted(boolean buildAccepted) {
+        this.buildAccepted = buildAccepted;
+    }
+
+    public String getClosingRecipient() {
+        return closingRecipient;
+    }
+
+    public long getClosingRequestId() {
+        return closingRequestId;
+    }
+
+    public Map<MaterialKey, Long> getClosingOpeningBalance() {
+        return closingOpeningBalance;
+    }
+
+    /** 接收者、请求身份和期初余额共同构成责任，必须一次提交；空责任使用空串、0 与空表。 */
+    public void setClosing(String recipient, long requestId, Map<MaterialKey, Long> openingBalance) {
+        Objects.requireNonNull(recipient, "recipient");
+        requireNonNegative(requestId, "closingRequestId");
+        Map<MaterialKey, Long> copy = copyAmounts(openingBalance);
+        if (recipient.isEmpty() ? requestId != 0L || !copy.isEmpty() : requestId == 0L) {
+            throw new IllegalArgumentException("Incomplete projection closing responsibility");
+        }
+        if (!recipient.isEmpty() && !java.util.UUID.fromString(recipient).toString().equalsIgnoreCase(recipient)) {
+            throw new IllegalArgumentException("Closing recipient must be a UUID");
+        }
+        closingRecipient = recipient;
+        closingRequestId = requestId;
+        closingOpeningBalance = copy;
+    }
+
+    public BudgetSnapshot getBudget() {
+        return budget;
+    }
+
+    public void setBudget(BudgetSnapshot budget) {
+        this.budget = Objects.requireNonNull(budget, "budget");
+    }
+
+    private static Map<MaterialKey, Long> copyAmounts(Map<MaterialKey, Long> amounts) {
+        Objects.requireNonNull(amounts, "amounts");
+        Map<MaterialKey, Long> copy = new LinkedHashMap<MaterialKey, Long>();
+        for (Map.Entry<MaterialKey, Long> entry : amounts.entrySet()) {
+            MaterialKey key = Objects.requireNonNull(entry.getKey(), "material key");
+            Long amount = Objects.requireNonNull(entry.getValue(), "material amount");
+            if (amount.longValue() <= 0L) {
+                throw new IllegalArgumentException("Material amount must be positive: " + amount);
+            }
+            copy.put(key, amount);
+        }
+        return Collections.unmodifiableMap(copy);
+    }
+
+    private static void requireNonNegative(long value, String field) {
+        if (value < 0L) {
+            throw new IllegalArgumentException(field + " must be non-negative: " + value);
+        }
     }
 
     public long getCreatedAtMillis() {

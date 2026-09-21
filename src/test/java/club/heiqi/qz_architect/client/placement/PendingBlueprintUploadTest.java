@@ -126,7 +126,7 @@ public class PendingBlueprintUploadTest {
     private static CreateIntent intent(long totalBytes) {
         return new CreateIntent(
             42L, -1, 10, 64, -20, true, PlacementMode.SKIP_UNPLACEABLE,
-            OrthogonalTransform.identity(), null, digest(), totalBytes);
+            OrthogonalTransform.identity(), digest(), totalBytes);
     }
 
     private static UploadStatus status(int state, int shardCount) {

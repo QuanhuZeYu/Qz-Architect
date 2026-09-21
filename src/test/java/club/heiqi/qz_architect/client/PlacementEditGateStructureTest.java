@@ -31,8 +31,8 @@ public class PlacementEditGateStructureTest {
     /** 会改会话状态的入口：新增入口若忘记过屏障，这里就该加一行并让它失败。 */
     private static final String[] GATED_ENTRY_POINTS = {
         "toggleWorldMode", "movePlayerSpace", "adjustYaw", "adjustPitch", "setForce",
-        "applyTransform", "resetTransform", "undoTransform", "setLayerSingle", "clearLayer",
-        "setSkipUnplaceable", "stepLayerQuietly",
+        "applyTransform", "resetTransform", "undoTransform",
+        "setSkipUnplaceable",
     };
 
     @Test

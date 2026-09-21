@@ -34,7 +34,7 @@ import club.heiqi.qz_architect.blueprint.model.CubicCell;
 import club.heiqi.qz_architect.blueprint.model.PaletteIdVolume;
 import club.heiqi.qz_architect.blueprint.job.BlueprintJobStage;
 import club.heiqi.qz_architect.blueprint.job.JobLifecycle;
-import club.heiqi.qz_architect.blueprint.placement.LayerSpan;
+import club.heiqi.qz_architect.blueprint.placement.LayerOrder;
 import club.heiqi.qz_architect.blueprint.placement.PlacementBounds;
 import club.heiqi.qz_architect.blueprint.placement.PlacementMode;
 import club.heiqi.qz_architect.blueprint.projection.MaterialKey;
@@ -245,7 +245,25 @@ public class PlacementPlatformWiringTest {
         assertEquals("范围的锚点就是投影的锚点（无层规格时偏移为 0）", created.getOriginX(), box.getMinX());
         assertEquals(created.getOriginY(), box.getMinY());
         assertEquals(created.getOriginZ(), box.getMinZ());
-        assertTrue("尺寸来自蓝图，不能退化成 0", box.getMaxX() >= box.getMinX());
+        assertEquals("创建范围必须覆盖完整蓝图 X", 16L, created.getBounds().sizeX());
+        assertEquals("创建范围必须覆盖完整蓝图 Y", 16L, created.getBounds().sizeY());
+        assertEquals("创建范围必须覆盖完整蓝图 Z", 16L, created.getBounds().sizeZ());
+    }
+
+    /** 全域不能靠裁掉高层绕过世界边界；拒绝时不创建任何资产。 */
+    @Test
+    public void creationChecksTheWholeBlueprintAgainstWorldHeight() throws Exception {
+        File dir = temporaryDirectory();
+        ShellWorld world = world(0, dir);
+        ShellPlayer player = player(server("tester"), world, "tester", 0);
+        ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
+        useWorldDirectory(dir);
+        ReceiptRecorder recorder = new ReceiptRecorder();
+        manager().create(player, new CreateRequest(11L, 0, 0, 250, 0, false, PlacementMode.STRICT,
+            OrthogonalTransform.identity(), qzbp()), recorder);
+        assertEquals(Status.OUT_OF_BOUNDS, recorder.status());
+        assertTrue(projectionsOf(manager()).isEmpty());
+        assertTrue(ProjectionStore.loadAll(dir).isEmpty());
     }
 
     /**
@@ -574,11 +592,8 @@ public class PlacementPlatformWiringTest {
         ShellPlayer player = player(server("tester"), world, "tester", 0);
         useWorldDirectory(dir);
 
-        Projection rejected = new Projection(
-            5L, "00000000-0000-0000-0000-0000000000aa", "Tester", 0, 0, 64, 0,
-            OrthogonalTransform.identity(), null, PlacementMode.STRICT, false, qzbp(), 0L);
-        byte[] encoded = ProjectionCodec.encode(rejected);
-        encoded[4] = 1; // magic（4 字节）之后是版本字节：改成不受支持的 v1
+        // 使用真正旧布局（含余额）的字节，不能把 v3 改个版本头就冒称 v2 资产。
+        byte[] encoded = club.heiqi.qz_architect.blueprint.projection.ProjectionModelTest.versionTwoFile(5L);
         Path rejectedPath = ProjectionStore.directoryOf(dir).resolve("5.qzproj");
         Files.createDirectories(rejectedPath.getParent());
         Files.write(rejectedPath, encoded);
@@ -743,7 +758,7 @@ public class PlacementPlatformWiringTest {
 
     /**
      * <b>bounds 未知的投影载入时补算世界范围并写回</b>：{@code hasBox == 0} 是<b>当前格式</b>
-     * （VERSION 2）域内的合法状态（蓝图读不回来 / 受理时未算出），与旧档无关（Q3）；载入时必须按投影
+     * （VERSION 3）域内的合法状态（蓝图读不回来 / 受理时未算出），与旧档无关（Q3）；载入时必须按投影
      * 自己的参数算一次并落盘。
      *
      * <p>不补算的后果是这些投影在世界里都没有框——而它们恰恰可能是玩家已经建了一半的东西；
@@ -1254,7 +1269,7 @@ public class PlacementPlatformWiringTest {
 
         ReceiptRecorder move = new ReceiptRecorder();
         manager().operate(
-            player, OperationRequest.move(id, 64, 64, 64, OrthogonalTransform.identity(), null), move);
+            player, OperationRequest.move(id, 64, 64, 64, OrthogonalTransform.identity()), move);
 
         assertEquals("已经开始过建造的投影不能再移动", Status.ALREADY_BUILT, move.status());
         assertEquals("投影状态必须原样留在建造中", ProjectionState.BUILDING,
@@ -1640,7 +1655,7 @@ public class PlacementPlatformWiringTest {
 
         ReceiptRecorder moved = new ReceiptRecorder();
         manager().operate(player, OperationRequest.move(
-            id, 64, 64, 64, OrthogonalTransform.identity(), null), moved);
+            id, 64, 64, 64, OrthogonalTransform.identity()), moved);
         assertEquals("不重叠的移动必须被受理", Status.SUCCESS, moved.status());
         assertFalse("异步移动刚接下时不能宣称已完成", moved.receipt.isSettled());
         assertEquals("受理后投影进入移动中", ProjectionState.MOVING,
@@ -1680,7 +1695,7 @@ public class PlacementPlatformWiringTest {
 
         ReceiptRecorder overlap = new ReceiptRecorder();
         manager().operate(player, OperationRequest.move(
-            id, 8, 64, 8, OrthogonalTransform.identity(), null), overlap);
+            id, 8, 64, 8, OrthogonalTransform.identity()), overlap);
 
         assertEquals("重叠必须如实拒绝", Status.MOVE_OVERLAP, overlap.status());
         assertEquals("被拒绝的移动不得改变投影状态", ProjectionState.MARKED,
@@ -1738,7 +1753,7 @@ public class PlacementPlatformWiringTest {
 
         ReceiptRecorder foreign = new ReceiptRecorder();
         manager().operate(stranger, OperationRequest.move(
-            id, 64, 64, 64, OrthogonalTransform.identity(), null), foreign);
+            id, 64, 64, 64, OrthogonalTransform.identity()), foreign);
 
         assertEquals("移动只限归属者", Status.OWNER_ONLY, foreign.status());
         assertEquals("被拒绝的移动不得改变锚点", 0,
@@ -1810,7 +1825,7 @@ public class PlacementPlatformWiringTest {
 
         ReceiptRecorder overlap = new ReceiptRecorder();
         manager().operate(player, OperationRequest.move(
-            id, 8, 64, 8, OrthogonalTransform.identity(), null), overlap);
+            id, 8, 64, 8, OrthogonalTransform.identity()), overlap);
 
         assertEquals("重叠必须如实拒绝", Status.MOVE_OVERLAP, overlap.status());
         assertEquals("被拒绝的移动不得改变投影状态", ProjectionState.REMOVING,
@@ -1845,7 +1860,7 @@ public class PlacementPlatformWiringTest {
 
         ReceiptRecorder moved = new ReceiptRecorder();
         manager().operate(player, OperationRequest.move(
-            id, 64, 64, 64, OrthogonalTransform.identity(), null), moved);
+            id, 64, 64, 64, OrthogonalTransform.identity()), moved);
         assertEquals("接管后的移动必须被受理", Status.SUCCESS, moved.status());
         assertEquals("受理后投影进入移动中", ProjectionState.MOVING,
             projectionsOf(manager()).get(Long.valueOf(id)).getState());
@@ -1941,10 +1956,10 @@ public class PlacementPlatformWiringTest {
     }
 
     /**
-     * <b>移动只改位置</b>：目标姿态与层规格取投影自己的值，请求里带什么都不作数。
+     * <b>移动只改位置</b>：目标姿态与层序取投影自己的值，请求不接受层配置。
      *
      * <p>第 59 路审查实测：把 {@code move} 改回消费请求值后全仓全绿（只有探针变红）。这条用
-     * "投影带非恒等姿态 + 非空层规格、请求带另一组值"钉住服务端权威。</p>
+     * "投影带非恒等姿态 + 内部层序、请求带另一姿态"钉住服务端权威。</p>
      */
     @Test
     public void moveKeepsTheProjectionsOwnTransformAndLayer() throws Exception {
@@ -1958,15 +1973,15 @@ public class PlacementPlatformWiringTest {
         manager().create(player, createRequest(0, false), created);
         long id = created.receipt.getProjectionId();
 
-        // 投影自己的姿态与层规格（客户端"回传视图值"时读到的就是这两个）
+        // 内部层序随投影保存，但当前阶段不对客户端回显为有效方向。
         Projection projection = projectionsOf(manager()).get(Long.valueOf(id));
         OrthogonalTransform ownTransform = OrthogonalTransform.quarterTurnX();
-        LayerSpan ownLayer = new LayerSpan(1, 2, 5);
+        LayerOrder ownLayer = new LayerOrder(1, LayerOrder.Direction.DESCENDING);
         projection.moveTo(0, 64, 0, ownTransform, ownLayer, PlacementBounds.at(0, 64, 0, 1, 1, 1));
 
         ReceiptRecorder moved = new ReceiptRecorder();
         manager().operate(player, OperationRequest.move(
-            id, 64, 64, 64, OrthogonalTransform.identity(), null), moved);
+            id, 64, 64, 64, OrthogonalTransform.identity()), moved);
         assertEquals("移动必须被受理", Status.SUCCESS, moved.status());
 
         for (int tick = 0; tick < 64; tick++) {
@@ -2025,7 +2040,7 @@ public class PlacementPlatformWiringTest {
 
         ReceiptRecorder moved = new ReceiptRecorder();
         manager().operate(player, OperationRequest.move(
-            id, 64, 64, 64, OrthogonalTransform.identity(), null), moved);
+            id, 64, 64, 64, OrthogonalTransform.identity()), moved);
 
         assertEquals("已经开始过建造的投影不能再移动", Status.ALREADY_BUILT, moved.status());
         assertTrue("拒绝同样是即时终态帧", moved.receipt.isSettled());
@@ -2248,7 +2263,7 @@ public class PlacementPlatformWiringTest {
 
         ReceiptRecorder moved = new ReceiptRecorder();
         manager().operate(player, OperationRequest.move(
-            id, 64, 64, 64, OrthogonalTransform.identity(), null), moved);
+            id, 64, 64, 64, OrthogonalTransform.identity()), moved);
         assertEquals("前置：移动必须被受理", Status.SUCCESS, moved.status());
         ProjectionJob job = jobsOf(manager()).get(Long.valueOf(id));
         assertNotNull("前置：必须有在途作业", job);
@@ -2277,7 +2292,7 @@ public class PlacementPlatformWiringTest {
 
         ReceiptRecorder moved = new ReceiptRecorder();
         manager().operate(player, OperationRequest.move(
-            id, 64, 64, 64, OrthogonalTransform.identity(), null), moved);
+            id, 64, 64, 64, OrthogonalTransform.identity()), moved);
         assertEquals("前置：移动必须被受理", Status.SUCCESS, moved.status());
         ProjectionJob job = jobsOf(manager()).get(Long.valueOf(id));
         assertNotNull("前置：必须有在途作业", job);
@@ -2305,7 +2320,7 @@ public class PlacementPlatformWiringTest {
 
         ReceiptRecorder moved = new ReceiptRecorder();
         manager().operate(player, OperationRequest.move(
-            id, 64, 64, 64, OrthogonalTransform.identity(), null), moved);
+            id, 64, 64, 64, OrthogonalTransform.identity()), moved);
         assertEquals("前置：移动必须被受理", Status.SUCCESS, moved.status());
         ProjectionJob job = jobsOf(manager()).get(Long.valueOf(id));
         assertNotNull("前置：必须有在途作业", job);
@@ -2418,7 +2433,7 @@ public class PlacementPlatformWiringTest {
 
         ReceiptRecorder moved = new ReceiptRecorder();
         manager().operate(player, OperationRequest.move(
-            id, 64, 64, 64, OrthogonalTransform.identity(), null), moved);
+            id, 64, 64, 64, OrthogonalTransform.identity()), moved);
         assertEquals("前置：移动必须被受理", Status.SUCCESS, moved.status());
         ProjectionJob job = jobsOf(manager()).get(Long.valueOf(id));
         assertNotNull("前置：必须有在途作业", job);
@@ -2472,7 +2487,7 @@ public class PlacementPlatformWiringTest {
         projection.getBuffer().deposit(material, 3L);
         ReceiptRecorder accepted = new ReceiptRecorder();
         manager().operate(player, moving
-            ? OperationRequest.move(id, 64, 64, 64, OrthogonalTransform.identity(), null)
+            ? OperationRequest.move(id, 64, 64, 64, OrthogonalTransform.identity())
             : OperationRequest.of(id, Operation.REMOVE), accepted);
         assertEquals(Status.SUCCESS, accepted.status());
         ProjectionJob job = jobsOf(manager()).get(Long.valueOf(id));
@@ -2523,7 +2538,7 @@ public class PlacementPlatformWiringTest {
 
         ReceiptRecorder moved = new ReceiptRecorder();
         manager().operate(player, OperationRequest.move(
-            id, 64, 64, 64, OrthogonalTransform.identity(), null), moved);
+            id, 64, 64, 64, OrthogonalTransform.identity()), moved);
         assertEquals("前置：移动必须被受理", Status.SUCCESS, moved.status());
         ProjectionJob job = jobsOf(manager()).get(Long.valueOf(id));
         assertNotNull("前置：必须有在途作业", job);
@@ -2749,7 +2764,7 @@ public class PlacementPlatformWiringTest {
 
     private static CreateRequest createRequest(int dimension, boolean force, byte[] qzbp) {
         return new CreateRequest(11L, dimension, 0, 64, 0, force, PlacementMode.STRICT,
-            OrthogonalTransform.identity(), null, qzbp);
+            OrthogonalTransform.identity(), qzbp);
     }
 
     /** 16 立方全空气蓝图：只用于让受理链走到底，内容不参与断言。 */

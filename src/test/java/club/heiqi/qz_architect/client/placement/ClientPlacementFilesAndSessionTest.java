@@ -360,7 +360,7 @@ public class ClientPlacementFilesAndSessionTest {
     }
 
     @Test
-    public void sessionScopeAndScopedBoundsFollowTheLayerSpec() throws Exception {
+    public void sessionScopeAndBoundsAlwaysCoverTheWholeBlueprint() throws Exception {
         Path game = temporaryFolder.newFolder("scope-game").toPath();
         writeBlueprint(game, "scope.qzbp", fullBlueprint("scope", 17, 17, 17));
         BlueprintFileLoader loader = new BlueprintFileLoader(game);
@@ -370,33 +370,16 @@ public class ClientPlacementFilesAndSessionTest {
             0,
             PlacementBounds.at(10, 20, 30, 17, 17, 17));
 
-        // 无层规格即满域：作用域就是整份蓝图，外框保持同一个 bounds 实例。
+        // 创建只能全域：扫描作用域和外框都保持完整蓝图。
         assertEquals(PlacementScope.full(17, 17, 17), session.scope());
         assertSame(session.getBounds(), session.scopedBounds());
 
-        // 层 16 落在作用轴上：作用域原点按层偏移推移，尺寸收缩为该层。
-        session.setLayer(PlacementScope.AXIS_Y, 16, 16);
-        assertEquals(PlacementScope.of(PlacementScope.AXIS_Y, 16, 16, 17, 17, 17), session.scope());
-        PlacementBounds scoped = session.scopedBounds();
-        assertEquals(10, scoped.minX());
-        assertEquals(36, scoped.minY());
-        assertEquals(30, scoped.minZ());
-        assertEquals(17L, scoped.sizeX());
-        assertEquals(1L, scoped.sizeY());
-        assertEquals(17L, scoped.sizeZ());
-
-        // 层号必须落在变换后尺寸内，越界在入口就拒绝（而不是留到预览路径抛异常）。
-        assertThrows(IllegalArgumentException.class, () -> session.setLayer(PlacementScope.AXIS_Y, 17, 17));
-
-        session.clearLayer();
-        assertEquals(PlacementScope.full(17, 17, 17), session.scope());
-        assertSame(session.getBounds(), session.scopedBounds());
     }
 
     @Test
-    public void layerSpecIsDroppedWhenATransformShortensTheAxis() throws Exception {
-        Path game = temporaryFolder.newFolder("layer-transform-game").toPath();
-        writeBlueprint(game, "layer-transform.qzbp", emptyBlueprint("layer-transform", 2, 3, 4));
+    public void fullScopeFollowsTransformedDimensions() throws Exception {
+        Path game = temporaryFolder.newFolder("full-transform-game").toPath();
+        writeBlueprint(game, "full-transform.qzbp", emptyBlueprint("full-transform", 2, 3, 4));
         BlueprintFileLoader loader = new BlueprintFileLoader(game);
         LoadedBlueprint loaded = loader.load(loader.list().getEntries().get(0));
         ClientPlacementSession session = new ClientPlacementSession(
@@ -404,20 +387,14 @@ public class ClientPlacementFilesAndSessionTest {
             0,
             PlacementBounds.at(10, 20, 30, 2, 3, 4));
 
-        session.setLayer(PlacementScope.AXIS_Y, 2, 2);
-        assertTrue(session.hasLayer());
 
-        // 绕 Y 旋转：Y 尺寸仍为 3，层 2 仍合法，层规格保留。
+        // 变换后仍扫描完整体积，不能留下变换前的裁域。
         session.applyTransform(OrthogonalTransform.quarterTurnY());
-        assertTrue(session.hasLayer());
+        assertEquals(PlacementScope.full(4, 3, 2), session.scope());
         assertEquals(3L, session.getBounds().sizeY());
 
-        // 绕 Z 旋转：原 X 尺寸成为新 Y 高度（3 -> 2），层 2 越界即失效——静态的层规格必须有失效通道，
-        // 否则 scope() 会构造出越界作用域并在预览路径抛异常。
         session.resetTransform();
-        session.setLayer(PlacementScope.AXIS_Y, 2, 2);
         session.applyTransform(OrthogonalTransform.quarterTurnZ());
-        assertFalse(session.hasLayer());
         assertEquals(PlacementScope.full(3, 2, 4), session.scope());
         assertSame(session.getBounds(), session.scopedBounds());
     }
@@ -613,39 +590,4 @@ public class ClientPlacementFilesAndSessionTest {
         return new CubicCell(new BlueprintState[] { BlueprintState.empty() }, ids.freeze());
     }
 
-    /**
-     * <b>层区间平移：整体移动并夹在轴范围内；越界/未设层一律不动</b>（P2-1 原型的滚轮微调语义）。
-     *
-     * <p>去掉越界判据后，越界调用会把层推到轴外（或裁剪成别的范围）⇒ 本条失败。</p>
-     */
-    @Test
-    public void stepLayerShiftsTheRangeAndRefusesToLeaveTheAxis() throws Exception {
-        Path game = temporaryFolder.newFolder("layer-step-game").toPath();
-        writeBlueprint(game, "layer-step.qzbp", fullBlueprint("layer-step", 4, 4, 4));
-        BlueprintFileLoader loader = new BlueprintFileLoader(game);
-        LoadedBlueprint loaded = loader.load(loader.list().getEntries().get(0));
-        ClientPlacementSession session = new ClientPlacementSession(
-            loaded, 0, PlacementBounds.at(0, 64, 0, 4, 4, 4));
-
-        assertFalse("未设层时不动", session.stepLayer(1));
-
-        session.setLayer(PlacementScope.AXIS_Y, 1, 2);
-        assertTrue("设层后应能平移", session.stepLayer(1));
-        assertEquals(2, session.getLayerStart());
-        assertEquals(3, session.getLayerEnd());
-
-        assertFalse("顶到轴末端不得再往上推", session.stepLayer(1));
-        assertEquals("越界时范围必须原样保留", 2, session.getLayerStart());
-        assertEquals(3, session.getLayerEnd());
-
-        session.setLayer(PlacementScope.AXIS_Y, 0, 0);
-        assertFalse("顶到轴起点不得再往下推", session.stepLayer(-1));
-        assertEquals(0, session.getLayerStart());
-
-        assertFalse("步长为 0 不动", session.stepLayer(0));
-
-        // 提交态一律不接受层操作（含步长 0）——与 clearLayer 同一口径（第 51 路审查 O-3）
-        session.beginSubmit(1L);
-        assertThrows(IllegalStateException.class, () -> session.stepLayer(0));
-    }
 }

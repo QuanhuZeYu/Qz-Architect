@@ -234,7 +234,7 @@ public class ServerUploadInboxTest {
         inbox.begin(
             PLAYER,
             new CreateIntent(
-                2L, 0, 0, 0, 0, false, PlacementMode.STRICT, OrthogonalTransform.quarterTurnY(), null,
+                2L, 0, 0, 0, 0, false, PlacementMode.STRICT, OrthogonalTransform.quarterTurnY(),
                 BlueprintDigest.sha256(QZBP), UploadPlan.SHARD_BYTES));
 
         assertEquals(1, recorder.rejections.size());
@@ -247,7 +247,7 @@ public class ServerUploadInboxTest {
         inbox.begin(
             PLAYER,
             new CreateIntent(
-                1L, 0, 0, 0, 0, false, PlacementMode.STRICT, OrthogonalTransform.quarterTurnY(), null,
+                1L, 0, 0, 0, 0, false, PlacementMode.STRICT, OrthogonalTransform.quarterTurnY(),
                 BlueprintDigest.sha256(QZBP), (long) Integer.MAX_VALUE + 1L));
 
         assertEquals(1, recorder.rejections.size());
@@ -274,7 +274,7 @@ public class ServerUploadInboxTest {
 
     private static CreateIntent intent(byte[] content, long requestId) {
         return new CreateIntent(
-            requestId, 0, 0, 0, 0, false, PlacementMode.STRICT, OrthogonalTransform.quarterTurnY(), null,
+            requestId, 0, 0, 0, 0, false, PlacementMode.STRICT, OrthogonalTransform.quarterTurnY(),
             BlueprintDigest.sha256(content), content.length);
     }
 

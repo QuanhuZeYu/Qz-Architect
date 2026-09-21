@@ -539,7 +539,7 @@ public class ProjectionProgressStateTest {
         RunIdentity identity = run != null ? run.getIdentity()
             : outcome != null ? outcome.getIdentity() : null;
         return new ProjectionReadout(id, "owner", state, 0, 0, 64, 0, null,
-            OrthogonalTransform.identity(), null, 0, 0, false,
+            OrthogonalTransform.identity(), 0, 0, false,
             Collections.<ProjectionReadout.MaterialLine>emptyList(), run, outcome, identity);
     }
 

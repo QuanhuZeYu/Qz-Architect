@@ -16,7 +16,7 @@ import java.util.List;
 
 import org.junit.Test;
 
-import club.heiqi.qz_architect.blueprint.placement.LayerSpan;
+import club.heiqi.qz_architect.blueprint.placement.LayerOrder;
 import club.heiqi.qz_architect.blueprint.placement.PlacementBounds;
 import club.heiqi.qz_architect.blueprint.placement.PlacementMode;
 import club.heiqi.qz_architect.blueprint.transform.OrthogonalTransform;
@@ -248,7 +248,7 @@ public class ProjectionModelTest {
 
         byte[] wrongVersion = encoded.clone();
         wrongVersion[4] = 7;
-        assertThrows(IOException.class, () -> ProjectionCodec.decode(wrongVersion));
+        assertThrows(UnsupportedProjectionVersionException.class, () -> ProjectionCodec.decode(wrongVersion));
 
         assertThrows(IOException.class, () -> ProjectionCodec.decode(new byte[] { 1, 2, 3 }));
     }
@@ -314,7 +314,7 @@ public class ProjectionModelTest {
      */
     @Test
     public void versionOneFilesAreRejectedWithTheirActualVersion() throws Exception {
-        byte[] v1 = withoutBox(ProjectionCodec.encode(sampleWithBounds()));
+        byte[] v1 = withoutBox(versionTwoFile(1L));
 
         assertVersionRejectedInPlace(temporaryDirectory(), "1.qzproj", v1, 1);
     }
@@ -346,7 +346,7 @@ public class ProjectionModelTest {
         // VERSION 2 起：世界范围段写在 origin 之后、变换矩阵之前（标志位 + 6 个 int，长度恒定）
         at += 1 + 6 * 4;
         at += 9;
-        at += 1 + 1 + 4 + 4;
+        at += 2; // v3 层序只保存 axis / direction，不带裁域字段
         at += 1 + 1 + 1;
         at += 8 * 4;
         at += 4;
@@ -362,6 +362,266 @@ public class ProjectionModelTest {
             assertEquals(state, ProjectionCodec.stateOf(ProjectionCodec.stateCode(state)));
         }
         assertThrows(IOException.class, () -> ProjectionCodec.stateOf(9));
+    }
+
+    /** v3 必须完整保留将来供料、预算与终结所需的责任，不把 S 夹到 M。 */
+    @Test
+    public void futureAssetFieldsRoundTripWithoutClampingSupplyToBudget() throws Exception {
+        MaterialKey stone = new MaterialKey("minecraft:stone", 0, null);
+        MaterialKey chest = new MaterialKey("minecraft:chest", 0, "{Items:[]}");
+        for (BudgetStatus status : BudgetStatus.values()) {
+            Projection projection = sample();
+            projection.setState(ProjectionState.CLOSING);
+            projection.setLastSupplyRequestId(31L);
+            projection.setLastBuildRequestId(47L);
+            projection.setBuildAccepted(true);
+            projection.setSuppliedTotals(java.util.Collections.singletonMap(stone, Long.valueOf(80L)));
+            projection.getBuffer().deposit(chest, 17L);
+            projection.getManifest().record(stone, 60L);
+            projection.setClosing("00000000-0000-0000-0000-0000000000bb", 53L,
+                java.util.Collections.singletonMap(chest, Long.valueOf(20L)));
+            if (status != BudgetStatus.UNKNOWN) {
+                projection.setBudget(new BudgetSnapshot(status, 7L, "qzbp/transform/policy/environment",
+                    status == BudgetStatus.VALID ? 100L : 12L, 100L));
+            }
+
+            Projection decoded = ProjectionCodec.decode(ProjectionCodec.encode(projection));
+            assertEquals(projection.getSuppliedTotals(), decoded.getSuppliedTotals());
+            assertEquals(60L, decoded.getManifest().needOf(stone));
+            assertEquals(17L, decoded.getBuffer().amountOf(chest));
+            assertEquals(31L, decoded.getLastSupplyRequestId());
+            assertEquals(47L, decoded.getLastBuildRequestId());
+            assertTrue(decoded.isBuildAccepted());
+            assertEquals(ProjectionState.CLOSING, decoded.getState());
+            assertEquals(projection.getClosingRecipient(), decoded.getClosingRecipient());
+            assertEquals(53L, decoded.getClosingRequestId());
+            assertEquals(projection.getClosingOpeningBalance(), decoded.getClosingOpeningBalance());
+            assertEquals(status, decoded.getBudget().getStatus());
+            assertEquals(projection.getBudget().getGeneration(), decoded.getBudget().getGeneration());
+            assertEquals(projection.getBudget().getIdentity(), decoded.getBudget().getIdentity());
+            assertEquals(projection.getBudget().getScannedPrefix(), decoded.getBudget().getScannedPrefix());
+            assertEquals(projection.getBudget().getExpectedVolume(), decoded.getBudget().getExpectedVolume());
+        }
+    }
+
+    /** 免费蓝图的完整预算表可以为空；默认层序必须具体化为 Y 升序。 */
+    @Test
+    public void emptyValidBudgetAndDefaultLayerArePersistable() throws Exception {
+        Projection projection = new Projection(2L, "owner", "Owner", 0, 0, 0, 0,
+            OrthogonalTransform.identity(), null, PlacementMode.STRICT, false, QZBP, 0L);
+        projection.setBudget(new BudgetSnapshot(BudgetStatus.VALID, 1L, "free-blueprint", 8L, 8L));
+        Projection decoded = ProjectionCodec.decode(ProjectionCodec.encode(projection));
+        assertEquals(LayerOrder.DEFAULT, decoded.getLayer());
+        assertEquals(1, decoded.getLayer().getAxis());
+        assertEquals(LayerOrder.Direction.ASCENDING, decoded.getLayer().getDirection());
+        assertTrue(decoded.getManifest().isEmpty());
+        assertEquals(BudgetStatus.VALID, decoded.getBudget().getStatus());
+    }
+
+    /** 真实旧布局不能被 v3 当作缺省新字段读入；原档仍占 id。 */
+    @Test
+    public void versionTwoFilesRemainInPlaceAndOccupyTheirIds() throws Exception {
+        File world = temporaryDirectory();
+        assertVersionRejectedInPlace(world, "5.qzproj", versionTwoFile(5L), 2);
+        assertEquals(5L, ProjectionStore.highestOccupiedId(world));
+        assertTrue(ProjectionStore.exists(world, 5L));
+    }
+
+    /** 测试间共用真实 v2 文件，完全独立于 v3 写侧；不靠替换新版本头伪造旧档。 */
+    public static byte[] versionTwoFile(long id) throws Exception {
+        java.io.ByteArrayOutputStream bytes = new java.io.ByteArrayOutputStream();
+        java.io.DataOutputStream output = new java.io.DataOutputStream(bytes);
+        output.writeInt(0x515A504A);
+        output.writeByte(2);
+        output.writeLong(id);
+        writeVersionZeroText(output, "owner");
+        writeVersionZeroText(output, "Owner");
+        output.writeInt(0);
+        output.writeInt(7);
+        output.writeInt(64);
+        output.writeInt(-3);
+        output.writeByte(1);
+        for (int value : new int[] { 7, 64, -3, 2, 4, 2 }) {
+            output.writeInt(value);
+        }
+        output.write(OrthogonalTransform.identity().toByteArray());
+        output.writeByte(1);
+        output.writeByte(1);
+        output.writeInt(1);
+        output.writeInt(2);
+        output.writeByte(PlacementMode.STRICT.getCode());
+        output.writeByte(0);
+        output.writeByte(0);
+        output.writeLong(0L);
+        output.writeLong(16L);
+        output.writeLong(3L);
+        output.writeLong(11L);
+        // v2 有实际容器资产和材料清单，拒收不能假定旧档没有资产。
+        for (long amount : new long[] { 7L, 16L }) {
+            output.writeInt(1);
+            writeVersionZeroText(output, "minecraft:stone");
+            output.writeInt(0);
+            output.writeByte(0);
+            output.writeLong(amount);
+        }
+        output.writeInt(QZBP.length);
+        output.write(QZBP);
+        output.flush();
+        return bytes.toByteArray();
+    }
+
+    /** 非法值必须从解码入口按损坏拒绝，不能只在 setter 层校验后声称文件安全。 */
+    @Test
+    public void codecRejectsInvalidV3ScalarsPrefixesAndTrailingBytes() throws Exception {
+        byte[] encoded = ProjectionCodec.encode(assetSample());
+        java.util.Map<String, Integer> offsets = fieldOffsets(encoded);
+        for (String field : new String[] { "done", "total", "lastBatchId", "createdAt", "generation",
+            "scannedPrefix", "expectedVolume", "lastSupplyRequestId", "lastBuildRequestId", "closingRequestId" }) {
+            byte[] invalid = encoded.clone();
+            java.nio.ByteBuffer.wrap(invalid).putLong(offsets.get(field).intValue(), -1L);
+            assertThrows(field, IOException.class, () -> ProjectionCodec.decode(invalid));
+        }
+        for (String field : new String[] { "axis", "direction", "state", "budgetStatus", "buildAccepted" }) {
+            byte[] invalid = encoded.clone();
+            invalid[offsets.get(field).intValue()] = (byte) 127;
+            assertThrows(field, IOException.class, () -> ProjectionCodec.decode(invalid));
+        }
+        byte[] invalidUtf8 = encoded.clone();
+        invalidUtf8[offsets.get("closingRecipient").intValue() + 2] = (byte) 0xFF;
+        assertThrows(IOException.class, () -> ProjectionCodec.decode(invalidUtf8));
+        byte[] beyondVolume = encoded.clone();
+        java.nio.ByteBuffer.wrap(beyondVolume).putLong(offsets.get("scannedPrefix").intValue(), 101L);
+        assertThrows(IOException.class, () -> ProjectionCodec.decode(beyondVolume));
+        byte[] falseComplete = encoded.clone();
+        falseComplete[offsets.get("budgetStatus").intValue()] = 2;
+        assertThrows(IOException.class, () -> ProjectionCodec.decode(falseComplete));
+        byte[] falseUnknown = encoded.clone();
+        falseUnknown[offsets.get("budgetStatus").intValue()] = 0;
+        assertThrows(IOException.class, () -> ProjectionCodec.decode(falseUnknown));
+        byte[] missingResponsibility = encoded.clone();
+        java.nio.ByteBuffer.wrap(missingResponsibility).putLong(offsets.get("closingRequestId").intValue(), 0L);
+        assertThrows(IOException.class, () -> ProjectionCodec.decode(missingResponsibility));
+        byte[] invalidRecipient = encoded.clone();
+        invalidRecipient[offsets.get("closingRecipient").intValue() + 2] = 'x';
+        assertThrows(IOException.class, () -> ProjectionCodec.decode(invalidRecipient));
+        byte[] unboundResponsibility = encoded.clone();
+        unboundResponsibility[offsets.get("state").intValue()] = 0;
+        assertThrows(IOException.class, () -> ProjectionCodec.decode(unboundResponsibility));
+        assertThrows(IOException.class, () -> ProjectionCodec.decode(java.util.Arrays.copyOf(encoded, encoded.length + 1)));
+    }
+
+    /** 四张材料表都必须拒绝重复身份与非正数量，不能覆盖或累加损坏账目。 */
+    @Test
+    public void everyMaterialTableRejectsDuplicatesAndNonPositiveAmounts() throws Exception {
+        byte[] encoded = ProjectionCodec.encode(assetSample());
+        java.util.Map<String, Integer> offsets = fieldOffsets(encoded);
+        for (String table : new String[] { "buffer", "manifest", "supplied", "opening" }) {
+            int countAt = offsets.get(table).intValue();
+            int end = offsets.get(table + "End").intValue();
+            for (int count : new int[] { -1, 8193 }) {
+                byte[] invalid = encoded.clone();
+                java.nio.ByteBuffer.wrap(invalid).putInt(countAt, count);
+                assertThrows(table, IOException.class, () -> ProjectionCodec.decode(invalid));
+            }
+            int entryAt = countAt + 4;
+            int entryLength = end - entryAt;
+            byte[] duplicate = new byte[encoded.length + entryLength];
+            System.arraycopy(encoded, 0, duplicate, 0, end);
+            System.arraycopy(encoded, entryAt, duplicate, end, entryLength);
+            System.arraycopy(encoded, end, duplicate, end + entryLength, encoded.length - end);
+            java.nio.ByteBuffer.wrap(duplicate).putInt(countAt, 2);
+            assertThrows(table, IOException.class, () -> ProjectionCodec.decode(duplicate));
+            for (long amount : new long[] { 0L, -1L }) {
+                byte[] invalid = encoded.clone();
+                java.nio.ByteBuffer.wrap(invalid).putLong(end - 8, amount);
+                assertThrows(table, IOException.class, () -> ProjectionCodec.decode(invalid));
+            }
+        }
+    }
+
+    /** 冻结旧码是可读历史存档的约束，枚举重排不能让 MOVING 被读成别的状态。 */
+    @Test
+    public void persistedStateCodesAreNeverRenumbered() throws Exception {
+        ProjectionState[] states = { ProjectionState.MARKED, ProjectionState.BUILDING, ProjectionState.COMPLETE,
+            ProjectionState.REMOVING, ProjectionState.MOVING, ProjectionState.SUPPLYING, ProjectionState.CLOSING };
+        for (int code = 0; code < states.length; code++) {
+            assertEquals(states[code], ProjectionCodec.stateOf(code));
+            assertEquals(code, ProjectionCodec.stateCode(states[code]));
+        }
+    }
+
+    private static Projection assetSample() {
+        Projection projection = sample();
+        MaterialKey stone = new MaterialKey("minecraft:stone", 0, null);
+        projection.getBuffer().deposit(stone, 40L);
+        projection.getManifest().record(stone, 60L);
+        projection.setSuppliedTotals(java.util.Collections.singletonMap(stone, Long.valueOf(80L)));
+        projection.setBudget(new BudgetSnapshot(BudgetStatus.PARTIAL, 3L, "identity", 12L, 100L));
+        projection.setClosing("00000000-0000-0000-0000-0000000000bb", 5L,
+            java.util.Collections.singletonMap(stone, Long.valueOf(40L)));
+        projection.setState(ProjectionState.CLOSING);
+        return projection;
+    }
+
+    /** 按字段解析位置，变异测试不依赖样本字符串长度或手算偏移。 */
+    private static java.util.Map<String, Integer> fieldOffsets(byte[] encoded) throws Exception {
+        java.util.Map<String, Integer> offsets = new java.util.LinkedHashMap<String, Integer>();
+        java.io.DataInputStream input = new java.io.DataInputStream(new java.io.ByteArrayInputStream(encoded));
+        input.skipBytes(4 + 1 + 8);
+        skipText(input);
+        skipText(input);
+        input.skipBytes(4 * 4 + 1 + 6 * 4 + 9);
+        for (String field : new String[] { "axis", "direction", "mode", "force", "state" }) {
+            offsets.put(field, Integer.valueOf(encoded.length - input.available()));
+            input.readByte();
+        }
+        for (String field : new String[] { "done", "total", "lastBatchId", "createdAt" }) {
+            offsets.put(field, Integer.valueOf(encoded.length - input.available()));
+            input.readLong();
+        }
+        locateTable(encoded, input, offsets, "buffer");
+        locateTable(encoded, input, offsets, "manifest");
+        offsets.put("budgetStatus", Integer.valueOf(encoded.length - input.available()));
+        input.readByte();
+        offsets.put("generation", Integer.valueOf(encoded.length - input.available()));
+        input.readLong();
+        skipText(input);
+        for (String field : new String[] { "scannedPrefix", "expectedVolume" }) {
+            offsets.put(field, Integer.valueOf(encoded.length - input.available()));
+            input.readLong();
+        }
+        locateTable(encoded, input, offsets, "supplied");
+        for (String field : new String[] { "lastSupplyRequestId", "lastBuildRequestId" }) {
+            offsets.put(field, Integer.valueOf(encoded.length - input.available()));
+            input.readLong();
+        }
+        offsets.put("buildAccepted", Integer.valueOf(encoded.length - input.available()));
+        input.readByte();
+        offsets.put("closingRecipient", Integer.valueOf(encoded.length - input.available()));
+        skipText(input);
+        offsets.put("closingRequestId", Integer.valueOf(encoded.length - input.available()));
+        input.readLong();
+        locateTable(encoded, input, offsets, "opening");
+        return offsets;
+    }
+
+    private static void locateTable(byte[] encoded, java.io.DataInputStream input,
+        java.util.Map<String, Integer> offsets, String table) throws Exception {
+        offsets.put(table, Integer.valueOf(encoded.length - input.available()));
+        int count = input.readInt();
+        for (int index = 0; index < count; index++) {
+            skipText(input);
+            input.readInt();
+            if (input.readUnsignedByte() == 1) {
+                skipText(input);
+            }
+            input.readLong();
+        }
+        offsets.put(table + "End", Integer.valueOf(encoded.length - input.available()));
+    }
+
+    private static void skipText(java.io.DataInputStream input) throws Exception {
+        input.skipBytes(input.readUnsignedShort());
     }
 
     // ------------------------------------------------------------------ 文件存储
@@ -422,6 +682,22 @@ public class ProjectionModelTest {
         }
     }
 
+    /** 文件名必须能占用真实 id，且当前版本正文 id 必须与之相符，避免下一次保存越档覆盖。 */
+    @Test
+    public void storeQuarantinesFilesWhoseNameDoesNotMatchIdentity() throws Exception {
+        File world = temporaryDirectory();
+        Path directory = ProjectionStore.directoryOf(world);
+        Files.createDirectories(directory);
+        Path wrongId = directory.resolve("2.qzproj");
+        Path invalidName = directory.resolve("foo.qzproj");
+        Files.write(wrongId, ProjectionCodec.encode(sample()));
+        Files.write(invalidName, versionTwoFile(5L));
+        assertTrue(ProjectionStore.loadAll(world).isEmpty());
+        assertFalse(Files.exists(wrongId));
+        assertFalse(Files.exists(invalidName));
+        assertTrue(hasQuarantinedFile(directory));
+    }
+
     /** 目录不存在时读回空表（服务端还没建过投影），不抛也不刷错误。 */
     @Test
     public void storeReturnsEmptyWhenNothingWasSaved() throws Exception {
@@ -465,14 +741,14 @@ public class ProjectionModelTest {
 
     /**
      * 走一遍旧格式的完整拒绝链：写入 {@code <文件名>}、装载，断言不加载、原路径字节保留、无隔离件，
-     * 且日志含 id / 实际版本 / 当前支持版本 / 处置指引。v0 与 v1 两条用例共用（它们只差版本字节）。
+     * 且日志含 id / 实际版本 / 当前支持版本 / 处置指引。v0、v1 与 v2 共用同一拒收断言。
      */
     private static void assertVersionRejectedInPlace(
         File world, String fileName, byte[] bytes, int expectedVersion) throws Exception {
         UnsupportedProjectionVersionException rejected = assertThrows(
             UnsupportedProjectionVersionException.class, () -> ProjectionCodec.decode(bytes));
         assertEquals("特有异常必须携带文件里读到的实际版本", expectedVersion, rejected.getActualVersion());
-        assertEquals("特有异常必须携带当前支持的版本", 2, rejected.getSupportedVersion());
+        assertEquals("特有异常必须携带当前支持的版本", 3, rejected.getSupportedVersion());
 
         Path directory = ProjectionStore.directoryOf(world);
         Files.createDirectories(directory);
@@ -534,7 +810,7 @@ public class ProjectionModelTest {
             64,
             -20,
             OrthogonalTransform.quarterTurnX(),
-            new LayerSpan(1, 2, 5),
+            new LayerOrder(1, LayerOrder.Direction.DESCENDING),
             PlacementMode.STRICT,
             true,
             QZBP.clone(),
