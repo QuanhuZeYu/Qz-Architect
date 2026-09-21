@@ -65,6 +65,7 @@ public class ChunkSupplyTest {
         private final Set<Long> loadedByLease = new HashSet<Long>();
         private boolean providerAvailable = true;
         private int failNextLoads;
+        private Runnable onLoad;
         private int resident = 7;
 
         @Override
@@ -89,6 +90,7 @@ public class ChunkSupplyTest {
             requireProvider();
             long key = key(chunkX, chunkZ);
             loadCalls.add(Long.valueOf(key));
+            if (onLoad != null) onLoad.run();
             if (failNextLoads > 0) {
                 failNextLoads--;
                 throw new IOException("simulated chunk load failure");
@@ -173,6 +175,34 @@ public class ChunkSupplyTest {
 
     private static long key(int chunkX, int chunkZ) {
         return ((long) chunkX << 32) ^ (chunkZ & 0xFFFFFFFFL);
+    }
+
+    @Test
+    public void slowLoadLeavesTheNextColumnPendingUntilANewBudget() {
+        FakePlatform platform = new FakePlatform();
+        ChunkSupply supply = supply(platform, new FakeClock());
+        ChunkSupply.Demand first = supply.demand(0, 0);
+        ChunkSupply.Demand second = supply.demand(1, 0);
+        platform.onLoad = () -> {
+            try {
+                Thread.sleep(120L);
+            } catch (InterruptedException failure) {
+                Thread.currentThread().interrupt();
+                throw new AssertionError(failure);
+            }
+        };
+        CellWorkBudget work = PlacementJobTest.tickBudget();
+        supply.advance(defaults(), work::hasTimeLeft);
+        Assert.assertEquals("第一列慢回调后不能启动第二列", 1, platform.loadCalls.size());
+        Assert.assertEquals(ChunkSupply.Conclusion.READY, first.conclusion());
+        Assert.assertEquals(ChunkSupply.Conclusion.PENDING, second.conclusion());
+        platform.onLoad = null;
+        CellWorkBudget next = PlacementJobTest.tickBudget();
+        supply.advance(defaults(), next::hasTimeLeft);
+        Assert.assertEquals(2, platform.loadCalls.size());
+        Assert.assertEquals(ChunkSupply.Conclusion.READY, second.conclusion());
+        supply.release(0, 0);
+        supply.release(1, 0);
     }
 
     /** 已驻留的巨构足迹不得增加推进遍历；操作计数比耗时阈值更稳定。 */

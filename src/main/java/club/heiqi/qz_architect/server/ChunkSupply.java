@@ -598,7 +598,12 @@ public final class ChunkSupply {
      * 「正在准备」，而玩家什么也看不到。</p>
      */
     public void advance(ChunkSupplyLimits limits) {
-        if (pending.isEmpty()) {
+        advance(limits, () -> true);
+    }
+
+    /** 放置侧在列之间让出；捕获侧保留原有计数限额入口。已进入的单列平台调用不可抢占。 */
+    void advance(ChunkSupplyLimits limits, java.util.function.BooleanSupplier hasTimeLeft) {
+        if (!hasTimeLeft.getAsBoolean() || pending.isEmpty()) {
             return;
         }
         if (!platform.providerAvailable()) {
@@ -607,7 +612,7 @@ public final class ChunkSupply {
         }
         long now = clock.getAsLong();
         Iterator<Demand> timeouts = pending.iterator();
-        while (timeouts.hasNext()) {
+        while (timeouts.hasNext() && hasTimeLeft.getAsBoolean()) {
             Demand demand = timeouts.next();
             if (now - demand.requestedAt >= limits.chunkLoadTimeoutMillis()) {
                 timeouts.remove();
@@ -617,7 +622,7 @@ public final class ChunkSupply {
         int budget = limits.chunksPerTick();
         Iterator<Demand> work = pending.iterator();
         while (work.hasNext()) {
-            if (budget <= 0 || heldCount >= limits.maxResidentChunks()) {
+            if (!hasTimeLeft.getAsBoolean() || budget <= 0 || heldCount >= limits.maxResidentChunks()) {
                 // 本 tick 到此为止：剩下的留到下一 tick，既不是失败也不是空转
                 return;
             }

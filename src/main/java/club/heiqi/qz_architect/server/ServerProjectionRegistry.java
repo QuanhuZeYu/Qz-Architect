@@ -135,8 +135,8 @@ public final class ServerProjectionRegistry {
     /** 每个投影的动态补料（REPLENISH 模式）最大并发受理数；高于普通供料，确保建造时的动态补料不被普通供料挤占队列。 */
     private static final int MAX_REPLENISH_PENDING_PER_PROJECTION = 32;
 
-    /** 多投影并存时单个执行器的预算下限（纳秒）：低于 1 ms 时分片推进几乎不动。 */
-    static final long MIN_STAGE_BUDGET_NANOS = 1_000_000L;
+    /** 保存未获服务的队首；成员身份来自现有任务对象，不另造作业生命周期。 */
+    private final java.util.ArrayDeque<Object> scheduledWork = new java.util.ArrayDeque<Object>();
 
     /** 阶段未变化时的进度发送间隔（tick）；阶段变化必发。 */
     static final int PROGRESS_TICKS_PER_FRAME = 5;
@@ -546,42 +546,39 @@ public final class ServerProjectionRegistry {
     }
 
     /** 预算使用独立有界片；P2 未决结算期间不发布会抢先保存材料中间账的预算提交。 */
-    private void advanceBudgets(long share) {
+    private void advanceBudget(BudgetComputation computation, CellWorkBudget work) {
         boolean changed = false;
         boolean completed = false;
-        ticksSinceBudgetView++;
-        for (BudgetComputation computation : new ArrayList<BudgetComputation>(budgets.values())) {
-            Projection projection = computation.projection();
-            Long id = Long.valueOf(projection.getId());
-            if (projections.get(id) != projection || budgets.get(id) != computation) {
-                computation.cancel();
-                budgets.remove(id, computation);
-                continue;
-            }
-            ProjectionJob job = jobs.get(id);
-            if (job instanceof BuildJob && ((BuildJob) job).stage == BuildJob.Stage.SETTLING) {
-                continue;
-            }
-            if (computation.environmentChanged()) {
-                activateBudget(projection, null);
-                changed = true;
-                continue;
-            }
-            boolean committed = computation.step(share);
-            if (projections.get(id) != projection || budgets.get(id) != computation) {
-                continue;
-            }
+        Projection projection = computation.projection();
+        Long id = Long.valueOf(projection.getId());
+        if (projections.get(id) != projection || budgets.get(id) != computation) {
+            computation.cancel();
+            budgets.remove(id, computation);
+            return;
+        }
+        ProjectionJob job = jobs.get(id);
+        if (job instanceof BuildJob && ((BuildJob) job).stage == BuildJob.Stage.SETTLING) {
+            return;
+        }
+        if (computation.environmentChanged()) {
+            // 环境签名由扩展回调提供；失效检查耗尽预算时，下 tick 再启动解码与重建。
+            if (work.hasTimeLeft()) activateBudget(projection, null);
+            return;
+        }
+        boolean committed = computation.step(work);
+        if (projections.get(id) != projection || budgets.get(id) != computation) {
+            return;
+        }
+        if (committed) {
+            markDirty(projection.getId());
+            changed = true;
+        }
+        if (computation.isDone()) {
+            budgets.remove(id);
             if (committed) {
-                markDirty(projection.getId());
-                changed = true;
-            }
-            if (computation.isDone()) {
-                budgets.remove(id);
-                if (committed) {
-                    // VALID 和 FAILED 都立即保存；partial 贡献与前缀由同一份 Projection checkpoint 保存。
-                    persist(projection, "completing the independent blueprint budget");
-                    completed = true;
-                }
+                // VALID 和 FAILED 都立即保存；partial 贡献与前缀由同一份 Projection checkpoint 保存。
+                persist(projection, "completing the independent blueprint budget");
+                completed = true;
             }
         }
         if (changed && (completed || ticksSinceBudgetView >= PROGRESS_TICKS_PER_FRAME)) {
@@ -986,70 +983,71 @@ public final class ServerProjectionRegistry {
             run.identity, outcome, outcome != null, observations.tick(), run.mode));
     }
 
-    private void advanceSupplies() {
-        for (SupplyMode mode : new SupplyMode[] { SupplyMode.REPLENISH, SupplyMode.NORMAL }) {
-            for (SupplyRun run : new ArrayList<SupplyRun>(pendingSupplies)) {
-                if (run.mode != mode) continue;
-                Projection projection = run.projection;
-                Long id = Long.valueOf(projection.getId());
-                if (projections.get(id) != projection || pendingTakeovers.containsKey(id)) {
-                    finishSupply(run, Status.PROJECTION_NOT_FOUND);
-                    continue;
+    private void advanceSupply(SupplyRun run, CellWorkBudget work, Set<BuildJob> prepared) {
+        SupplyMode mode = run.mode;
+        Projection projection = run.projection;
+        Long id = Long.valueOf(projection.getId());
+        if (projections.get(id) != projection) {
+            finishSupply(run, Status.PROJECTION_NOT_FOUND);
+            return;
+        }
+        ProjectionJob activeJob = jobs.get(id);
+        // 未决材料先收敛；接管后的可靠供料收尾由 forgetSupplies 统一完成，不抢先保存中间账。
+        if (pendingTakeovers.containsKey(id)
+            || (activeJob instanceof BuildJob && ((BuildJob) activeJob).stage == BuildJob.Stage.SETTLING)) return;
+        try {
+            if (scopeFailure(run.player, projection.getDimension()) != null) {
+                finishSupply(run, Status.WORLD_CHANGED);
+                return;
+            }
+            PendingMaterialDemand demand = null;
+            if (mode == SupplyMode.NORMAL) {
+                if (projection.getBudget().getStatus() == BudgetStatus.FAILED) {
+                    finishSupply(run, Status.BLUEPRINT_INVALID);
+                    return;
                 }
-                try {
-                    if (scopeFailure(run.player, projection.getDimension()) != null) {
-                        finishSupply(run, Status.WORLD_CHANGED);
-                        continue;
+                if (projection.getBudget().getStatus() != BudgetStatus.VALID) return;
+            } else {
+                ProjectionJob job = jobs.get(id);
+                if (job instanceof BuildJob) {
+                    demand = ((BuildJob) job).demand;
+                    if (!demand.isComplete()) return;
+                } else {
+                    BuildJob preparation = demandPreparations.get(id);
+                    if (preparation == null) {
+                        preparation = prepareDemand(run);
+                        demandPreparations.put(id, preparation);
                     }
-                    PendingMaterialDemand demand = null;
-                    if (mode == SupplyMode.NORMAL) {
-                        if (projection.getBudget().getStatus() == BudgetStatus.FAILED) {
-                            finishSupply(run, Status.BLUEPRINT_INVALID);
-                            continue;
-                        }
-                        if (projection.getBudget().getStatus() != BudgetStatus.VALID) continue;
-                    } else {
-                        ProjectionJob job = jobs.get(id);
-                        if (job instanceof BuildJob) {
-                            demand = ((BuildJob) job).demand;
-                            if (!demand.isComplete()) continue;
-                        } else {
-                            BuildJob preparation = demandPreparations.get(id);
-                            if (preparation == null) {
-                                preparation = prepareDemand(run);
-                                demandPreparations.put(id, preparation);
-                            }
-                            preparation.step();
-                            if (preparation.stage == BuildJob.Stage.DONE) {
-                                finishSupply(run, preparation.failureStatus == null
-                                    ? Status.PLACEMENT_FAILED : preparation.failureStatus);
-                                continue;
-                            }
-                            demand = preparation.demand;
-                            if (!demand.isComplete()) continue;
-                        }
+                    if (prepared.add(preparation)) preparation.step(work);
+                    if (preparation.stage == BuildJob.Stage.DONE) {
+                        finishSupply(run, preparation.failureStatus == null
+                            ? Status.PLACEMENT_FAILED : preparation.failureStatus);
+                        return;
                     }
-                    final PendingMaterialDemand capturedDemand = demand;
-                    final long revision = demand == null ? 0L : demand.revision();
-                    Map<MaterialKey, Long> obligations = demand == null
-                        ? Collections.<MaterialKey, Long>emptyMap() : demand.amounts();
-                    Map<MaterialKey, Long> beforeSupply = projection.getSuppliedTotals();
-                    Status result = transferSupply(projection, run.player, mode, obligations,
-                        () -> projections.get(id) == projection && pendingSupplies.contains(run)
-                            && (capturedDemand == null || capturedDemand.revision() == revision));
-                    for (Map.Entry<MaterialKey, Long> entry : projection.getSuppliedTotals().entrySet()) {
-                        // 这是跨身份的观测总数，不是资产账；超界饱和，不能把已持久成功的供料改报失败。
-                        long delta = entry.getValue().longValue()
-                            - beforeSupply.getOrDefault(entry.getKey(), Long.valueOf(0L)).longValue();
-                        run.supplied = delta > Long.MAX_VALUE - run.supplied
-                            ? Long.MAX_VALUE : run.supplied + delta;
-                    }
-                    finishSupply(run, result == null || result == Status.NOT_ENOUGH_ITEMS ? Status.SUCCESS : result);
-                } catch (IOException | RuntimeException | LinkageError failure) {
-                    QzArchitect.LOG.error("Could not supply projection " + projection.getId(), failure);
-                    finishSupply(run, Status.PLACEMENT_FAILED);
+                    demand = preparation.demand;
+                    if (!demand.isComplete()) return;
                 }
             }
+            if (!work.hasTimeLeft()) return;
+            final PendingMaterialDemand capturedDemand = demand;
+            final long revision = demand == null ? 0L : demand.revision();
+            Map<MaterialKey, Long> obligations = demand == null
+                ? Collections.<MaterialKey, Long>emptyMap() : demand.amounts();
+            Map<MaterialKey, Long> beforeSupply = projection.getSuppliedTotals();
+            Status result = transferSupply(projection, run.player, mode, obligations,
+                () -> projections.get(id) == projection && pendingSupplies.contains(run)
+                    && (capturedDemand == null || capturedDemand.revision() == revision));
+            for (Map.Entry<MaterialKey, Long> entry : projection.getSuppliedTotals().entrySet()) {
+                // 这是跨身份的观测总数，不是资产账；超界饱和，不能把已持久成功的供料改报失败。
+                long delta = entry.getValue().longValue()
+                    - beforeSupply.getOrDefault(entry.getKey(), Long.valueOf(0L)).longValue();
+                run.supplied = delta > Long.MAX_VALUE - run.supplied
+                    ? Long.MAX_VALUE : run.supplied + delta;
+            }
+            finishSupply(run, result == null || result == Status.NOT_ENOUGH_ITEMS ? Status.SUCCESS : result);
+        } catch (IOException | RuntimeException | LinkageError failure) {
+            QzArchitect.LOG.error("Could not supply projection " + projection.getId(), failure);
+            finishSupply(run, Status.PLACEMENT_FAILED);
         }
     }
 
@@ -1864,15 +1862,7 @@ public final class ServerProjectionRegistry {
         return PlacementScope.full(dimensions.getSizeX(), dimensions.getSizeY(), dimensions.getSizeZ());
     }
 
-    /**
-     * 推进全部在途建造。
-     *
-     * <p><b>多投影下的预算分配</b>：单投影的预算（{@link #STAGE_BUDGET_NANOS}）是"这一 tick 最多花多久"，
-     * 若 N 份投影各拿满额，一 tick 的最坏总耗时就是 N 倍——投影越多越卡服，与"无上限受理"直接矛盾。
-     * 因此把总预算按在途数量均分，并设 1 ms 下限（低于 1 ms 时"先做一批再看时间"的循环仍有进展，
-     * 只是每 tick 推进得更少）。<b>已知取舍</b>：这是均分而不是按剩余量加权，巨构与小投影并存时
-     * 小投影会分到多余的预算；等实机暴露了再定（蓝图 R3 记录的风险）。</p>
-     */
+    /** 同一 tick 只设一次协作预算，队首保留在上次尚未服务的位置；慢回调返回后不再启动新任务。 */
     @SubscribeEvent
     public void onServerTick(TickEvent.ServerTickEvent event) {
         mutate(() -> tickNow(event));
@@ -1888,31 +1878,50 @@ public final class ServerProjectionRegistry {
         // 整方法早退的漏洞）。每次最多完整保存一份投影，把主线程被一次 flush 占用的时间钉在
         // "一份投影"上有界；失败的保留 dirty 并移到队尾，下个节拍再试。
         // 已登记降级：完整 encode + 磁盘写仍在主线程、不可中断，因此这里不声称"deadline 已有硬上界"。
+        CellWorkBudget work = new CellWorkBudget();
+        work.start(STAGE_BUDGET_NANOS);
+        ticksSinceBudgetView++;
         ticksSinceDirtyFlush++;
         if (ticksSinceDirtyFlush >= DIRTY_FLUSH_PERIOD_TICKS) {
             ticksSinceDirtyFlush = 0;
             flushDirty();
         }
-        advanceSupplies();
-        int workers = jobs.size() + budgets.size();
-        if (workers == 0) {
-            return;
+        // 每个消费者每 tick 至多轮到一次；缺列即让出，不以剩余时间重复 advance。
+        List<Object> active = new ArrayList<Object>();
+        active.addAll(jobs.values());
+        active.addAll(budgets.values());
+        for (SupplyMode mode : new SupplyMode[] { SupplyMode.REPLENISH, SupplyMode.NORMAL }) {
+            for (SupplyRun run : pendingSupplies) if (run.mode == mode) active.add(run);
         }
-        long share = Math.max(MIN_STAGE_BUDGET_NANOS, STAGE_BUDGET_NANOS / workers);
-        for (ProjectionJob job : new ArrayList<ProjectionJob>(jobs.values())) {
-            job.setStageBudgetNanos(share);
-            job.step();
-            if (job instanceof BuildJob && ((BuildJob) job).stage == BuildJob.Stage.DONE) {
-                PendingTakeover continuation = pendingTakeovers.remove(Long.valueOf(job.requestId()));
-                if (continuation != null) {
-                    Projection projection = projections.get(Long.valueOf(job.requestId()));
-                    if (projection != null && abortInFlight(projection, continuation)) {
-                        continuation.afterSettlement.run();
+        Set<Object> live = new LinkedHashSet<Object>(active);
+        scheduledWork.retainAll(live);
+        Set<Object> queued = new LinkedHashSet<Object>(scheduledWork);
+        for (Object worker : active) if (queued.add(worker)) scheduledWork.addLast(worker);
+        Set<BuildJob> prepared = new LinkedHashSet<BuildJob>();
+        int remaining = scheduledWork.size();
+        while (remaining-- > 0 && work.hasTimeLeft()) {
+            Object worker = scheduledWork.removeFirst();
+            scheduledWork.addLast(worker);
+            if (worker instanceof BudgetComputation) {
+                advanceBudget((BudgetComputation) worker, work);
+            } else if (worker instanceof SupplyRun) {
+                SupplyRun run = (SupplyRun) worker;
+                if (pendingSupplies.contains(run)) advanceSupply(run, work, prepared);
+            } else {
+                ProjectionJob job = (ProjectionJob) worker;
+                if (jobs.get(Long.valueOf(job.requestId())) != job) continue;
+                job.step(work);
+                if (job instanceof BuildJob && ((BuildJob) job).stage == BuildJob.Stage.DONE) {
+                    PendingTakeover continuation = pendingTakeovers.remove(Long.valueOf(job.requestId()));
+                    if (continuation != null) {
+                        Projection projection = projections.get(Long.valueOf(job.requestId()));
+                        if (projection != null && abortInFlight(projection, continuation)) {
+                            continuation.afterSettlement.run();
+                        }
                     }
                 }
             }
         }
-        advanceBudgets(share);
     }
 
     /**
@@ -1954,6 +1963,7 @@ public final class ServerProjectionRegistry {
             rollbackOnServerStop(job);
         }
         jobs.clear();
+        scheduledWork.clear();
         pendingTakeovers.clear();
         clearBudgets();
         // BUILD 的同步结算已结束；预算部分表与前缀也在停机时共同 checkpoint。
@@ -2280,7 +2290,7 @@ public final class ServerProjectionRegistry {
     interface ProjectionJob {
 
         /** 推进一步（注册表每 tick 调用）。 */
-        void step();
+        void step(CellWorkBudget work);
 
         /**
          * 取一次运行快照：这次运行的身份、相位、处理量与计数。
@@ -2296,9 +2306,6 @@ public final class ServerProjectionRegistry {
          * @return 当前运行快照
          */
         RunSnapshot snapshot(long revision);
-
-        /** 写入本 tick 的时间预算（注册表按在途作业数均分后调用）。 */
-        void setStageBudgetNanos(long budgetNanos);
 
         /** 中止推进且<b>不回滚</b>已写入的世界（作业内部使用；接管中止走 {@link #abortForTakeover()}）。 */
         void abortWithoutRollback();
@@ -2528,8 +2535,8 @@ public final class ServerProjectionRegistry {
         private RunPhase settlementPhase;
         private Stage settlementSource;
         private Unit activeUnit;
-        private long stageBudgetNanos = STAGE_BUDGET_NANOS;
-        private final CellWorkBudget workBudget = new CellWorkBudget();
+        private CellWorkBudget workBudget;
+        private boolean settlementLoadedOnly;
         private long actionableSlots;
         /** 蓝图非空且世界已达成目标的格数（用于把"无事可做"与"蓝图本来没内容"分开）。 */
         private long matchedContentSlots;
@@ -2665,11 +2672,6 @@ public final class ServerProjectionRegistry {
             lifecycle.advanceTo(BlueprintJobStage.ENCODING);
         }
 
-        /** 写入本 tick 的时间预算（注册表按在途投影数均分后调用）。 */
-        public void setStageBudgetNanos(long budgetNanos) {
-            this.stageBudgetNanos = Math.max(MIN_STAGE_BUDGET_NANOS, budgetNanos);
-        }
-
         /**
          * 立即中止推进，<b>保留已写入的现场</b>（不回滚）。
          *
@@ -2710,20 +2712,21 @@ public final class ServerProjectionRegistry {
             }
         }
 
-        public void step() {
-            workBudget.start(stageBudgetNanos);
+        public void step(CellWorkBudget work) {
+            workBudget = work;
+            if (!work.hasTimeLeft()) return;
             try {
                 if (stage == Stage.DONE || (purpose == Purpose.PREPARE_DEMAND && demand.isComplete())) {
                     return;
                 }
                 if (stage == Stage.SETTLING) {
-                    chunks.advance();
+                    if (!settlementLoadedOnly) chunks.advance(work);
                     advanceSettlement(false);
                     publishProgress();
                     return;
                 }
                 // 区块供给每 tick 恰好推进一次（限额按 tick 计）。BUILD 只有前向侧，没有恢复侧。
-                chunks.advance();
+                chunks.advance(work);
                 if (stage != Stage.DONE) {
                     Status chunkFailure = chunks.failureStatus();
                     if (chunkFailure != null) {
@@ -2752,7 +2755,7 @@ public final class ServerProjectionRegistry {
         }
 
         private void advanceStage() throws IOException {
-            if (stage == Stage.DONE) {
+            if (stage == Stage.DONE || !workBudget.hasTimeLeft()) {
                 return;
             }
             Stage entered = stage;
@@ -2921,6 +2924,8 @@ public final class ServerProjectionRegistry {
                 stage = Stage.APPLY;
                 return;
             }
+            // 末格回调可以耗尽时间；来源事务是下一项工作，不能借末格的原子边界越界启动。
+            if (!workBudget.hasTimeLeft()) return;
             Status escrowFailure = escrow.escrow(projection, segmentRequired);
             if (escrowFailure != null) {
                 fail(escrowFailure, null);
@@ -3748,8 +3753,9 @@ public final class ServerProjectionRegistry {
                 return;
             }
             if (stage == Stage.SETTLING) {
-                // 供给或读取异常不能把未决凭据遗留到终态之后；未知世界按失败收敛。
-                advanceSettlement(true);
+                // 供给异常后只检查已驻留列，仍按共享预算逐凭据收敛；同步全量仅属于真正停机。
+                settlementLoadedOnly = true;
+                advanceSettlement(false);
                 return;
             }
             if (activeUnit != null) {
@@ -3804,9 +3810,10 @@ public final class ServerProjectionRegistry {
                         int az = worldZ(unit.anchorIndex);
                         int px = unit.partnerIndex < 0L ? ax : worldX(unit.partnerIndex);
                         int pz = unit.partnerIndex < 0L ? az : worldZ(unit.partnerIndex);
-                        boolean ready = stopping ? chunks.loaded(ax, az) && chunks.loaded(px, pz)
+                        boolean loadedOnly = stopping || settlementLoadedOnly;
+                        boolean ready = loadedOnly ? chunks.loaded(ax, az) && chunks.loaded(px, pz)
                             : chunkReady(ax, az) && chunkReady(px, pz);
-                        if (!ready && !stopping && chunks.failureStatus() == null) {
+                        if (!ready && !loadedOnly && chunks.failureStatus() == null) {
                             stalled = true;
                             return;
                         }

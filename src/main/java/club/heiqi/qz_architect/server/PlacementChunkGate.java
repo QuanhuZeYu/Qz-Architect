@@ -100,8 +100,8 @@ final class PlacementChunkGate {
             return registrationCounter++;
         }
 
-        private void advance() {
-            supply.advance(ChunkSupplyLimits.fromConfig().withResidentCeiling(residentCeiling));
+        private void advance(CellWorkBudget work) {
+            supply.advance(ChunkSupplyLimits.fromConfig().withResidentCeiling(residentCeiling), work::hasTimeLeft);
         }
 
         /**
@@ -293,11 +293,11 @@ final class PlacementChunkGate {
      * 放大（与捕获侧同口径，见 {@code ServerBlueprintCaptureManager} 的每 tick 一次注释）。</p>
      *
      */
-    void advance() {
+    void advance(CellWorkBudget work) {
         if (released) {
             return;
         }
-        forward.advance();
+        forward.advance(work);
     }
 
     /** @return 前向侧：这一列现在能不能读（语义与改造前一致） */

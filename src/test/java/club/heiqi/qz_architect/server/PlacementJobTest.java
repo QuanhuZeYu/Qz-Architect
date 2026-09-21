@@ -183,7 +183,7 @@ public class PlacementJobTest {
         BuildJob job = job(player, world, target, state -> new ResolvedState(SHELL_BLOCK, 0));
 
         for (int tick = 0; tick < 256 && !isDone(job); tick++) {
-            job.step();
+            job.step(PlacementJobTest.tickBudget());
         }
 
         assertTrue("作业必须在 64 tick 内终结", isDone(job));
@@ -216,9 +216,9 @@ public class PlacementJobTest {
             state -> new ResolvedState(SHELL_BLOCK, 0));
 
         // 每 tick 只推一格：让进度在作业未结束时就真的写回投影（终态那一步 publishProgress 会跳过）
-        setField(job, BuildJob.class, "stageBudgetNanos", Long.valueOf(0L));
+        world.onBlockAccess = expireBudgetOnAccess(job);
         for (int tick = 0; tick < 256 && !isDone(job); tick++) {
-            job.step();
+            job.step(PlacementJobTest.tickBudget());
             if (isDone(job)) {
                 break;
             }
@@ -491,9 +491,9 @@ public class PlacementJobTest {
         BuildJob job = job(player, world, forcedProjection(), new FakeCursor(2, 2, 2),
             state -> new ResolvedState(SHELL_BLOCK, 0));
         // 每 tick 只推一格，让作业停在"写了若干格但未收口"的在途态（停机路径的真实前置）
-        setField(job, BuildJob.class, "stageBudgetNanos", Long.valueOf(0L));
+        world.onBlockAccess = expireBudgetOnAccess(job);
         for (int tick = 0; tick < 64 && !isDone(job) && world.blocks.isEmpty(); tick++) {
-            job.step();
+            job.step(PlacementJobTest.tickBudget());
         }
         assertFalse("前置：作业必须仍在途且已写过世界", world.blocks.isEmpty());
         int writtenAtStop = world.blocks.size();
@@ -540,9 +540,9 @@ public class PlacementJobTest {
         ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
         BuildJob job = job(player, world, forcedProjection(), new FakeCursor(2, 2, 2),
             state -> new ResolvedState(SHELL_BLOCK, 0));
-        setField(job, BuildJob.class, "stageBudgetNanos", Long.valueOf(0L));
+        world.onBlockAccess = expireBudgetOnAccess(job);
         for (int tick = 0; tick < 64 && !isDone(job) && world.blocks.isEmpty(); tick++) {
-            job.step();
+            job.step(PlacementJobTest.tickBudget());
         }
         assertFalse("前置：作业必须真的写过世界", world.blocks.isEmpty());
 
@@ -575,9 +575,9 @@ public class PlacementJobTest {
         ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
         BuildJob job = job(player, world, forcedProjection(), new FakeCursor(2, 2, 2),
             state -> new ResolvedState(SHELL_BLOCK, 0));
-        setField(job, BuildJob.class, "stageBudgetNanos", Long.valueOf(0L));
+        world.onBlockAccess = expireBudgetOnAccess(job);
         for (int tick = 0; tick < 64 && !isDone(job) && world.blocks.isEmpty(); tick++) {
-            job.step();
+            job.step(PlacementJobTest.tickBudget());
         }
         assertFalse("前置：作业必须真的写过世界", world.blocks.isEmpty());
         int writtenAtStop = world.blocks.size();
@@ -635,7 +635,7 @@ public class PlacementJobTest {
 
         List<String> phases = new ArrayList<String>();
         for (int tick = 0; tick < 16 && !isDone(job); tick++) {
-            job.step();
+            job.step(PlacementJobTest.tickBudget());
             String phase = String.valueOf(readField(job, "stage"));
             if (phases.isEmpty() || !phases.get(phases.size() - 1).equals(phase)) {
                 phases.add(phase);
@@ -663,6 +663,80 @@ public class PlacementJobTest {
         assertEquals("期望侧是蓝图要求的形态", "qz_architect:shell/0 te=none", conflictStates.getExpected());
         assertEquals("读不出方块时必须报 unknown，不得伪装成空气", "unknown", conflictStates.getActual());
         job.releaseResources();
+    }
+
+    /** 实际慢世界回调耗尽全局预算，后继 BUILD 与独立预算都必须等待各自的轮转机会。 */
+    @Test
+    @SuppressWarnings("unchecked")
+    public void slowBuildSharesDeadlineWithFollowingBuildAndBudget() throws Exception {
+        File dir = Files.createTempDirectory("placement-global-budget").toFile();
+        ShellWorld firstWorld = world(0, dir);
+        ShellWorld secondWorld = world(0, dir);
+        ShellPlayer firstPlayer = player(server("tester"), firstWorld, "tester", 0);
+        ShellPlayer secondPlayer = player(server("tester"), secondWorld, "tester", 0);
+        ServerBlueprintLimitRegistry.getInstance().acceptRequest(firstPlayer, 1 << 20);
+        ServerBlueprintLimitRegistry.getInstance().acceptRequest(secondPlayer, 1 << 20);
+        Projection firstProjection = projection(101L, true, allAirBlueprint(1));
+        Projection secondProjection = projection(102L, true, allAirBlueprint(1));
+        BuildJob first = job(firstPlayer, firstWorld, firstProjection, new FakeCursor(1, 1, 1),
+            state -> new ResolvedState(SHELL_BLOCK, 0));
+        BuildJob second = job(secondPlayer, secondWorld, secondProjection, new FakeCursor(1, 1, 1),
+            state -> new ResolvedState(SHELL_BLOCK, 0));
+        java.lang.reflect.Constructor<ServerProjectionRegistry> constructor =
+            ServerProjectionRegistry.class.getDeclaredConstructor();
+        constructor.setAccessible(true);
+        ServerProjectionRegistry registry = constructor.newInstance();
+        setField(registry, ServerProjectionRegistry.class, "worldDirectory", dir);
+        jobsOf(registry).put(first.requestId(), first);
+        jobsOf(registry).put(second.requestId(), second);
+        Map<Long, Projection> projections = (Map<Long, Projection>) readField(registry, "projections");
+        projections.put(firstProjection.getId(), firstProjection);
+        projections.put(secondProjection.getId(), secondProjection);
+        PaletteIdVolume.Builder ids = new PaletteIdVolume.Builder(CubicCell.VOLUME, 1);
+        for (int i = 0; i < CubicCell.VOLUME; i++) ids.append(0);
+        Blueprint blueprint = Blueprint.builder(header(1)).append(
+            new CubicCell(new BlueprintState[] { BlueprintState.empty() }, ids.freeze())).build();
+        Projection budgetProjection = projection(103L, true, allAirBlueprint(1));
+        BudgetEnvironment environment = new BudgetEnvironment();
+        BudgetEnvironment.Snapshot snapshot = environment.current();
+        budgetProjection.beginBudget("scheduler-test", 1L);
+        BudgetComputation computation = new BudgetComputation(budgetProjection, blueprint,
+            new LegacyBlockStateAdapter(), new MinecraftTileEntityDataAdapter(),
+            new PlacementItemCostResolver(), environment, snapshot);
+        projections.put(budgetProjection.getId(), budgetProjection);
+        ((Map<Long, BudgetComputation>) readField(registry, "budgets")).put(budgetProjection.getId(), computation);
+        int[] accesses = { 0, 0 };
+        firstWorld.onBlockAccess = () -> { accesses[0]++; slowWorldCallback(); };
+        secondWorld.onBlockAccess = () -> { accesses[1]++; slowWorldCallback(); };
+        Field air = net.minecraft.init.Blocks.class.getDeclaredField("air");
+        Object base = U.staticFieldBase(air);
+        long offset = U.staticFieldOffset(air);
+        Object original = U.getObject(base, offset);
+        U.putObject(base, offset, SHELL_BLOCK);
+        try {
+            registry.onServerTick(new TickEvent.ServerTickEvent(TickEvent.Phase.START));
+            assertTrue("首任务确实进入慢世界回调", accesses[0] > 0);
+            assertEquals("同 tick 后继 BUILD 零开工", 0, accesses[1]);
+            assertEquals("独立预算不能重获一份时间", 0L, budgetProjection.getBudget().getScannedPrefix());
+            registry.onServerTick(new TickEvent.ServerTickEvent(TickEvent.Phase.START));
+            assertTrue("下一 tick 队尾 BUILD 获得机会", accesses[1] > 0);
+            assertEquals("第二个慢回调后预算仍不能开工", 0L, budgetProjection.getBudget().getScannedPrefix());
+            registry.onServerTick(new TickEvent.ServerTickEvent(TickEvent.Phase.START));
+            assertEquals("第三 tick 预算也获得队首机会", 1L, budgetProjection.getBudget().getScannedPrefix());
+        } finally {
+            U.putObject(base, offset, original);
+            first.releaseResources();
+            second.releaseResources();
+        }
+    }
+
+    private static void slowWorldCallback() {
+        try {
+            Thread.sleep(20L);
+        } catch (InterruptedException failure) {
+            Thread.currentThread().interrupt();
+            throw new AssertionError(failure);
+        }
     }
 
     /** 平台访问结束时把 deadline 置为到期，不靠睡眠或整体耗时上限判断是否逐格让出。 */
@@ -695,7 +769,7 @@ public class PlacementJobTest {
                 long before = ((Number) readField(job, "cellIndex")).longValue();
                 long beforePlaced = job.progressReading(1L).getCounters().getPlaced();
                 int beforePass = ((Number) readField(job, "pass")).intValue();
-                job.step();
+                job.step(PlacementJobTest.tickBudget());
                 if (!isDone(job) && readField(job, "stage") == entered) {
                     int afterPass = ((Number) readField(job, "pass")).intValue();
                     long after = ((Number) readField(job, "cellIndex")).longValue();
@@ -738,7 +812,7 @@ public class PlacementJobTest {
     }
 
     @Test
-    public void supplyTimeCountsButAnExpiredBudgetStillAttemptsOneReadyCell() throws Exception {
+    public void supplyTimeCountsAndAnExpiredBudgetStartsNoReadyCell() throws Exception {
         File dir = Files.createTempDirectory("placement-supply-budget").toFile();
         ShellWorld world = world(0, dir);
         ShellPlayer player = player(server("tester"), world, "tester", 0);
@@ -750,22 +824,20 @@ public class PlacementJobTest {
             state -> new ResolvedState(SHELL_BLOCK, 0));
         provider.onLoad = expireBudgetOnAccess(job);
         try {
-            job.step();
+            job.step(PlacementJobTest.tickBudget());
             assertEquals("PENDING 不推进段内游标", 0L,
                 ((Number) readField(job, "cellIndex")).longValue());
             assertSame("缺列必须显示等待区块",
                 RunWait.CHUNKS, job.progressReading(1L).getWait());
             assertEquals("登记需求后不在同 tick 重复 advance", 0, provider.loadCalls);
-            job.step();
-            assertEquals("供给耗尽预算后仍允许一格最小进展", 1L,
+            job.step(PlacementJobTest.tickBudget());
+            assertEquals("供给耗尽预算后不能赠送首格", 0L,
                 ((Number) readField(job, "cellIndex")).longValue());
             assertEquals("本 tick 仅一次供给", 1, provider.loadCalls);
-            assertSame("区块可用并开始工作后清除等待标记",
-                RunWait.NONE, job.progressReading(1L).getWait());
-            // 绕过配置下限只发生在测试侧：极小预算仍能逐格走完整条状态机。
-            setField(job, BuildJob.class, "stageBudgetNanos", Long.valueOf(0L));
+            // 下一 tick 获得新预算后可继续，不靠赠送首格维持进展。
+            world.onBlockAccess = expireBudgetOnAccess(job);
             drive(job, 128);
-            assertTrue("极小预算不得活锁", isDone(job));
+            assertTrue("下一 tick 新预算恢复后必须收敛", isDone(job));
             assertEquals(Status.SUCCESS, recorder.status);
             assertEquals(8, world.blocks.size());
         } finally {
@@ -774,13 +846,19 @@ public class PlacementJobTest {
     }
 
     /** 两套真实执行器夹具复用同一到期动作；只反射生产已有 deadline，不增加生产注入点。 */
+    static CellWorkBudget tickBudget() {
+        CellWorkBudget work = new CellWorkBudget();
+        work.start(100_000_000L);
+        return work;
+    }
+
     static Runnable expireBudgetOnAccess(ProjectionJob job) throws Exception {
-        Object budget = readField(job, "workBudget");
-        Field deadline = field(budget.getClass(), "deadline");
         return () -> {
             try {
+                Object budget = readField(job, "workBudget");
+                Field deadline = field(budget.getClass(), "deadline");
                 deadline.setLong(budget, System.nanoTime());
-            } catch (IllegalAccessException failure) {
+            } catch (Exception failure) {
                 throw new AssertionError(failure);
             }
         };
@@ -837,7 +915,7 @@ public class PlacementJobTest {
 
         List<String> phases = new ArrayList<String>();
         for (int tick = 0; tick < 256 && !isDone(job); tick++) {
-            job.step();
+            job.step(PlacementJobTest.tickBudget());
             String phase = String.valueOf(readField(job, "stage"));
             if (phases.isEmpty() || !phases.get(phases.size() - 1).equals(phase)) {
                 phases.add(phase);
@@ -874,7 +952,7 @@ public class PlacementJobTest {
 
         List<String> phases = new ArrayList<String>();
         for (int tick = 0; tick < 256 && !isDone(job); tick++) {
-            job.step();
+            job.step(PlacementJobTest.tickBudget());
             String phase = String.valueOf(readField(job, "stage"));
             if (phases.isEmpty() || !phases.get(phases.size() - 1).equals(phase)) {
                 phases.add(phase);
@@ -910,7 +988,7 @@ public class PlacementJobTest {
         BuildJob job = job(player, world, target, new FakeCursor(2, 2, 2, true),
             state -> new ResolvedState(SHELL_BLOCK, 0));
 
-        job.step();
+        job.step(PlacementJobTest.tickBudget());
         // 段驱动：PREFLIGHT 走完即进 APPLY（不再有 SNAPSHOT）
         assertEquals("预检必须先在空气世界里通过", "APPLY", String.valueOf(readField(job, "stage")));
         world.air = false;
@@ -938,9 +1016,9 @@ public class PlacementJobTest {
         jobCostResolver = CostSeamTestBridge.resolverWithItem(new Item().setUnlocalizedName("test:drift"));
         BuildJob job = job(player, world, forcedProjection(), new FakeCursor(2, 2, 2),
             state -> new ResolvedState(SHELL_BLOCK, 0), new RecordingModeAdapter());
-        setField(job, BuildJob.class, "stageBudgetNanos", Long.valueOf(0L));
+        world.onBlockAccess = expireBudgetOnAccess(job);
         for (int tick = 0; tick < 64 && !"VERIFY".equals(String.valueOf(readField(job, "stage"))); tick++) {
-            job.step();
+            job.step(PlacementJobTest.tickBudget());
         }
         assertEquals("必须到达校验相位", "VERIFY", String.valueOf(readField(job, "stage")));
 
@@ -1082,7 +1160,7 @@ public class PlacementJobTest {
         int windowColumns = ((Number) readField(job, "windowColumns")).intValue();
         int maxOutstanding = 0;
         for (int tick = 0; tick < 512 && !isDone(job); tick++) {
-            job.step();
+            job.step(PlacementJobTest.tickBudget());
             maxOutstanding = Math.max(maxOutstanding, outstandingDemands(job));
             ChunkSupply.Snapshot snapshot = supplySnapshot(job);
             assertEquals("五桶之和必须恒等于选区列数", snapshot.total(),
@@ -1393,7 +1471,7 @@ public class PlacementJobTest {
                     : UnitChargeReceipt.WorldChangeEvidence.UNKNOWN,
                 charged[0].getWorldChangeEvidence());
             job.abortWithoutRollback();
-            job.step();
+            job.step(PlacementJobTest.tickBudget());
             assertEquals("重复异常/中止不会重复退款", 1L, job.counters().getRefunded());
             job.releaseResources();
         }
@@ -1483,7 +1561,7 @@ public class PlacementJobTest {
         advanceTo(job, Stage.FINALIZE);
         world.blocks.remove("0,64,0");
         failNextResolution[0] = true;
-        job.step();
+        job.step(PlacementJobTest.tickBudget());
         assertEquals("尚有未决凭据不得先报告终态", 0, recorder.calls);
         drive(job, 256);
         assertEquals(Status.PLACEMENT_FAILED, recorder.status);
@@ -1542,7 +1620,7 @@ public class PlacementJobTest {
 
     private static void advanceTo(BuildJob job, Stage target) throws Exception {
         for (int tick = 0; tick < 128 && readField(job, "stage") != target && !isDone(job); tick++) {
-            job.step();
+            job.step(PlacementJobTest.tickBudget());
         }
         assertEquals("必须真实推进到目标阶段", target, readField(job, "stage"));
     }
@@ -1575,7 +1653,7 @@ public class PlacementJobTest {
         ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
         BuildJob job = job(player, world, forcedProjection(), new FakeCursor(2, 2, 2),
             state -> new ResolvedState(SHELL_BLOCK, 0));
-        setField(job, BuildJob.class, "stageBudgetNanos", Long.valueOf(0L));
+        world.onBlockAccess = expireBudgetOnAccess(job);
         drive(job, 512);
 
         assertTrue("必须推进到 DONE，否则 RELEASE 处理器（releaseSegment）从未执行", isDone(job));
@@ -1599,7 +1677,7 @@ public class PlacementJobTest {
 
         BuildJob before = job(player, world, forcedProjection(), new FakeCursor(2, 2, 2),
             state -> new ResolvedState(SHELL_BLOCK, 0));
-        before.step();
+        before.step(PlacementJobTest.tickBudget());
         assertEquals("前置：还没调用过世界 API", Boolean.FALSE, readField(before, "worldWriteEntered"));
         assertEquals("写前接管是 CANCELLED", RunPhase.CANCELLED, before.abortPhase());
         before.releaseResources();
@@ -1608,7 +1686,7 @@ public class PlacementJobTest {
             state -> new ResolvedState(SHELL_BLOCK, 0));
         for (int tick = 0; tick < 64 && !Boolean.TRUE.equals(readField(after, "worldWriteEntered"));
             tick++) {
-            after.step();
+            after.step(PlacementJobTest.tickBudget());
         }
         assertEquals("前置：已经调用过世界 API", Boolean.TRUE, readField(after, "worldWriteEntered"));
         assertEquals("写后接管是 INTERRUPTED", RunPhase.INTERRUPTED, after.abortPhase());
@@ -1782,7 +1860,7 @@ public class PlacementJobTest {
                 int maxPerTick = 0;
                 for (int tick = 0; tick < 256 && !isDone(job); tick++) {
                     int before = provider.loadCalls;
-                    job.step();
+                    job.step(PlacementJobTest.tickBudget());
                     maxPerTick = Math.max(maxPerTick, provider.loadCalls - before);
                 }
 
@@ -1817,7 +1895,7 @@ public class PlacementJobTest {
         PlacementChunkGate gate = PlacementChunkGate.openWindow(world,
             PlacementBounds.at(160, 64, 160, 1, 1, 1), 1);
         assertFalse("缺列时不得直接放行", gate.ready(160, 160));
-        gate.advance();
+        gate.advance(tickBudget());
         assertTrue("供给层加载后必须放行", gate.ready(160, 160));
 
         gate.releaseAll();
@@ -1918,7 +1996,7 @@ public class PlacementJobTest {
     /** 推着作业跑到终态（上限只用于防止活锁把测试挂死）。 */
     private static void drive(BuildJob job, int maxTicks) throws Exception {
         for (int tick = 0; tick < maxTicks && !isDone(job); tick++) {
-            job.step();
+            job.step(PlacementJobTest.tickBudget());
         }
     }
 
@@ -2135,7 +2213,7 @@ public class PlacementJobTest {
                         int peak = 0;
                         long lastLayer = -1L;
                         for (int tick = 0; tick < 2048 && !isDone(job); tick++) {
-                            job.step();
+                            job.step(PlacementJobTest.tickBudget());
                             peak = Math.max(peak, outstandingDemands(job));
                             ChunkSupply.Snapshot snapshot = supplySnapshot(job);
                             assertEquals(snapshot.total(), snapshot.ready() + snapshot.loading() + snapshot.waiting()
@@ -2173,7 +2251,7 @@ public class PlacementJobTest {
                             assertEquals("降配置后的新运行实际选择两列单格片", 2,
                                 ((Number) readField(next, "windowColumns")).intValue());
                             for (int tick = 0; tick < 2048 && !isDone(next); tick++) {
-                                next.step();
+                                next.step(PlacementJobTest.tickBudget());
                                 assertTrue(outstandingDemands(next) <= 2);
                             }
                             assertTrue(isDone(next));
@@ -2217,7 +2295,7 @@ public class PlacementJobTest {
             String partner = groups.localX(second) + "," + (64 + groups.localY(second)) + "," + groups.localZ(second);
             boolean checked = false;
             for (int tick = 0; tick < 512 && !isDone(job); tick++) {
-                job.step();
+                job.step(PlacementJobTest.tickBudget());
                 if (!checked && readField(job, "stage") == Stage.RELEASE && world.blocks.size() == 2) {
                     assertEquals(anchor, world.writeOrder.get(0));
                     assertEquals(partner, world.writeOrder.get(1));

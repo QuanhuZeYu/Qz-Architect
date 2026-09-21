@@ -40,7 +40,6 @@ final class BudgetComputation {
     private final BudgetEnvironment environment;
     private final BudgetEnvironment.Snapshot snapshot;
     private final long generation;
-    private final CellWorkBudget work = new CellWorkBudget();
     private boolean cancelled;
 
     BudgetComputation(Projection projection, Blueprint blueprint, LegacyBlockStateAdapter states,
@@ -78,14 +77,13 @@ final class BudgetComputation {
     }
 
     /** @return 本片是否实际提交了预算进度或失败；保存与广播由注册表拥有。 */
-    boolean step(long budgetNanos) {
-        if (isDone() || environmentChanged()) {
+    boolean step(CellWorkBudget work) {
+        if (!work.hasTimeLeft() || isDone() || environmentChanged()) {
             return false;
         }
         long prefix = projection.getBudget().getScannedPrefix();
         long next = prefix;
         Map<MaterialKey, Long> contribution = new LinkedHashMap<MaterialKey, Long>();
-        work.start(budgetNanos);
         try {
             int scanned = 0;
             while (next < cursor.getVolume() && scanned < CELLS_PER_SLICE && work.tryStartCell()) {
@@ -111,7 +109,7 @@ final class BudgetComputation {
                 next++;
                 scanned++;
             }
-            if (cancelled || environmentChanged()) {
+            if (next == prefix || cancelled || environmentChanged()) {
                 return false;
             }
             return projection.advanceBudget(generation, prefix, next, contribution);

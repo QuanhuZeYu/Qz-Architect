@@ -100,13 +100,13 @@ public class BudgetComputationTest {
     /** 改变施工方向不改变预算身份和贡献，已算前缀可继续而不重复计价。 */
     @Test
     public void layerDirectionDoesNotInvalidateOrDuplicateBudgetContributions() throws Exception {
-        price(false, null);
+        price(false, BudgetComputationTest::slowCost);
         Blueprint blueprint = blueprint(state(), state());
         Projection projection = projection(blueprint);
         BudgetEnvironment environment = new BudgetEnvironment();
         begin(projection, environment, 2L);
         BudgetComputation computation = computation(projection, blueprint, environment);
-        assertTrue(computation.step(0L));
+        assertTrue(computation.step(PlacementJobTest.tickBudget()));
         long generation = projection.getBudget().getGeneration();
         String identity = projection.getBudget().getIdentity();
         for (int axis = 0; axis < 3; axis++) {
@@ -123,7 +123,7 @@ public class BudgetComputationTest {
                 assertEquals(1L, projection.getManifest().needOf(KEY));
             }
         }
-        assertTrue(computation.step(0L));
+        assertTrue(computation.step(PlacementJobTest.tickBudget()));
         assertEquals(BudgetStatus.VALID, projection.getBudget().getStatus());
         assertEquals(2L, projection.getManifest().needOf(KEY));
         assertEquals(generation, projection.getBudget().getGeneration());
@@ -131,42 +131,48 @@ public class BudgetComputationTest {
 
     @Test
     public void boundedPrefixCheckpointResumesExactlyOnceAndKeepsTheBalance() throws Exception {
-        price(false, null);
+        price(false, BudgetComputationTest::slowCost);
         Blueprint blueprint = blueprint(state(), state());
         Projection projection = projection(blueprint);
         projection.getBuffer().deposit(KEY, 9L);
         BudgetEnvironment environment = new BudgetEnvironment();
         begin(projection, environment, 2L);
         BudgetComputation first = computation(projection, blueprint, environment);
-        assertTrue(first.step(0L));
+        CellWorkBudget expired = new CellWorkBudget();
+        expired.start(0L);
+        assertFalse("过期预算只让出，不能把零进展提交成失败", first.step(expired));
+        assertEquals(BudgetStatus.PARTIAL, projection.getBudget().getStatus());
+        assertEquals(0L, projection.getBudget().getScannedPrefix());
+        assertTrue(projection.getManifest().isEmpty());
+        assertTrue(first.step(PlacementJobTest.tickBudget()));
         assertEquals(BudgetStatus.PARTIAL, projection.getBudget().getStatus());
         assertEquals(1L, projection.getBudget().getScannedPrefix());
         assertEquals(1L, projection.getManifest().needOf(KEY));
         Projection restored = ProjectionCodec.decode(ProjectionCodec.encode(projection));
         BudgetComputation resumed = computation(restored, blueprint, environment);
-        assertTrue(resumed.step(0L));
+        assertTrue(resumed.step(PlacementJobTest.tickBudget()));
         assertEquals(BudgetStatus.VALID, restored.getBudget().getStatus());
         assertEquals(2L, restored.getBudget().getScannedPrefix());
         assertEquals(2L, restored.getManifest().needOf(KEY));
         assertEquals(9L, restored.getBuffer().amountOf(KEY));
-        assertFalse("完整后再次推进不重记贡献", resumed.step(0L));
+        assertFalse("完整后再次推进不重记贡献", resumed.step(PlacementJobTest.tickBudget()));
     }
 
     @Test
     public void unsupportedAndCostErrorsFailWithoutPublishingAnIncompleteTotal() throws Exception {
-        price(false, null);
+        price(false, BudgetComputationTest::slowCost);
         Blueprint broken = blueprint(state(), BlueprintState.content(ContentId.parse("budget_test:unsupported"),
             new ContentId[0], new club.heiqi.qz_architect.blueprint.model.StateValue[0]));
         Projection projection = projection(broken);
         BudgetEnvironment environment = new BudgetEnvironment();
         begin(projection, environment, 2L);
         BudgetComputation computation = computation(projection, broken, environment);
-        computation.step(0L);
-        computation.step(0L);
+        computation.step(PlacementJobTest.tickBudget());
+        computation.step(PlacementJobTest.tickBudget());
         assertEquals(BudgetStatus.FAILED, projection.getBudget().getStatus());
         assertEquals(1L, projection.getBudget().getScannedPrefix());
         assertEquals(1L, projection.getManifest().needOf(KEY));
-        assertFalse(computation.step(0L));
+        assertFalse(computation.step(PlacementJobTest.tickBudget()));
     }
 
     @Test
@@ -176,7 +182,7 @@ public class BudgetComputationTest {
         Projection projection = projection(blueprint);
         BudgetEnvironment environment = new BudgetEnvironment();
         begin(projection, environment, 2L);
-        assertTrue(computation(projection, blueprint, environment).step(0L));
+        assertTrue(computation(projection, blueprint, environment).step(PlacementJobTest.tickBudget()));
         assertEquals(BudgetStatus.FAILED, projection.getBudget().getStatus());
         assertEquals(0L, projection.getBudget().getScannedPrefix());
         assertTrue(projection.getManifest().isEmpty());
@@ -185,7 +191,7 @@ public class BudgetComputationTest {
         long generation = projection.beginBudget("overflow", 2L);
         projection.advanceBudget(generation, 0L, 1L, Collections.singletonMap(KEY, Long.valueOf(Long.MAX_VALUE)));
         BudgetComputation overflow = computation(projection, blueprint, environment);
-        overflow.step(0L);
+        overflow.step(PlacementJobTest.tickBudget());
         assertEquals(BudgetStatus.FAILED, projection.getBudget().getStatus());
         assertEquals(1L, projection.getBudget().getScannedPrefix());
         assertEquals(Long.MAX_VALUE, projection.getManifest().needOf(KEY));
@@ -203,7 +209,7 @@ public class BudgetComputationTest {
         Projection projection = projection(invalid);
         BudgetEnvironment environment = new BudgetEnvironment();
         begin(projection, environment, 1L);
-        computation(projection, invalid, environment).step(0L);
+        computation(projection, invalid, environment).step(PlacementJobTest.tickBudget());
         assertEquals(BudgetStatus.FAILED, projection.getBudget().getStatus());
         assertEquals(0L, projection.getBudget().getScannedPrefix());
         assertEquals("原始 NBT 在变换和成本解码前先过同源信任边界", 0, calls[0]);
@@ -218,12 +224,12 @@ public class BudgetComputationTest {
         BudgetEnvironment environment = new BudgetEnvironment();
         begin(projection, environment, 1L);
         inCallback[0] = computation(projection, blueprint, environment);
-        assertFalse(inCallback[0].step(0L));
+        assertFalse(inCallback[0].step(PlacementJobTest.tickBudget()));
         assertEquals(0L, projection.getBudget().getScannedPrefix());
         assertTrue(projection.getManifest().isEmpty());
         BudgetComputation late = computation(projection, blueprint, environment);
         projection.beginBudget("replacement", 1L);
-        assertFalse(late.step(0L));
+        assertFalse(late.step(PlacementJobTest.tickBudget()));
         assertEquals(0L, projection.getBudget().getScannedPrefix());
     }
 
@@ -241,7 +247,7 @@ public class BudgetComputationTest {
         Blueprint blueprint = blueprint(state());
         Projection projection = projection(blueprint);
         begin(projection, environment, 1L);
-        computation(projection, blueprint, environment).step(0L);
+        computation(projection, blueprint, environment).step(PlacementJobTest.tickBudget());
         long completedGeneration = projection.getBudget().getGeneration();
         File directory = Files.createTempDirectory("budget-unknown-restart").toFile();
         assertTrue(ProjectionStore.save(directory, projection));
@@ -278,7 +284,7 @@ public class BudgetComputationTest {
             Projection projection = projection(blueprint);
             BudgetEnvironment first = new BudgetEnvironment();
             begin(projection, first, 1L);
-            assertTrue(computation(projection, blueprint, first).step(0L));
+            assertTrue(computation(projection, blueprint, first).step(PlacementJobTest.tickBudget()));
             assertEquals(BudgetStatus.VALID, projection.getBudget().getStatus());
             assertTrue(projection.getManifest().isEmpty());
             Projection restored = ProjectionCodec.decode(ProjectionCodec.encode(projection));
@@ -343,7 +349,7 @@ public class BudgetComputationTest {
         Blueprint blueprint = blueprint(state());
         Projection projection = projection(blueprint);
         begin(projection, environment, 1L);
-        assertTrue(computation(projection, blueprint, environment).step(0L));
+        assertTrue(computation(projection, blueprint, environment).step(PlacementJobTest.tickBudget()));
         assertEquals(BudgetStatus.VALID, projection.getBudget().getStatus());
         assertEquals(1, signatureCalls[0]);
     }
@@ -377,6 +383,15 @@ public class BudgetComputationTest {
         Method method = ServerProjectionRegistry.class.getDeclaredMethod(name, types);
         method.setAccessible(true);
         return method.invoke(registry, args);
+    }
+
+    private static void slowCost() {
+        try {
+            Thread.sleep(120L);
+        } catch (InterruptedException failure) {
+            Thread.currentThread().interrupt();
+            throw new AssertionError(failure);
+        }
     }
 
     private void price(boolean free, Runnable callback) {

@@ -342,7 +342,7 @@ public class PlacementPlatformWiringTest {
         assertEquals("取消后世界必须零改动", blocksBefore, world.blocks.size());
         assertTrue("取消后存档文件必须消失（否则重启会复活）", ProjectionStore.loadAll(dir).isEmpty());
         assertTrue("删除必须取消预算队列", budgetTasks.isEmpty());
-        assertFalse("被删除任务的迟到执行不能提交", retainedBudget.step(0L));
+        assertFalse("被删除任务的迟到执行不能提交", retainedBudget.step(PlacementJobTest.tickBudget()));
         manager().onServerTick(tick());
         assertTrue("迟到任务与周期保存均不能复活存档", ProjectionStore.loadAll(dir).isEmpty());
     }
@@ -418,7 +418,8 @@ public class PlacementPlatformWiringTest {
         manager().operate(player, OperationRequest.supply(id, limit + 1L,
             club.heiqi.qz_architect.blueprint.projection.SupplyMode.REPLENISH), dynamic);
         assertEquals("动态受理拥有独立配额", Status.SUCCESS, dynamic.status());
-        Method advance = ServerProjectionRegistry.class.getDeclaredMethod("advanceSupplies");
+        Method advance = ServerProjectionRegistry.class.getDeclaredMethod("advanceSupply",
+            Class.forName(ServerProjectionRegistry.class.getName() + "$SupplyRun"), CellWorkBudget.class, java.util.Set.class);
         advance.setAccessible(true);
         // 单独推进真实供料服务以模拟独立预算尚未完成；不伪造 D，也不推进世界安装。
         // 纯 JVM 未引导原版注册表，Blocks.air 为 null；补平台事实后完整走真实准备器，finally 还原。
@@ -428,7 +429,13 @@ public class PlacementPlatformWiringTest {
         Object originalAir = U.getObject(airBase, airOffset);
         U.putObject(airBase, airOffset, shell(ShellBlock.class));
         try {
-            for (int i = 0; i < 128 && !dynamic.receipt.isSettled(); i++) advance.invoke(manager());
+            for (int i = 0; i < 128 && !dynamic.receipt.isSettled(); i++) {
+                CellWorkBudget work = PlacementJobTest.tickBudget();
+                java.util.Set<BuildJob> prepared = new java.util.HashSet<BuildJob>();
+                for (Object run : new ArrayList<Object>((java.util.Collection<?>) readField(manager(), "pendingSupplies"))) {
+                    advance.invoke(manager(), run, work, prepared);
+                }
+            }
         } finally {
             U.putObject(airBase, airOffset, originalAir);
         }
@@ -440,7 +447,13 @@ public class PlacementPlatformWiringTest {
         for (ReceiptRecorder recorder : normals) assertFalse(recorder.receipt.isSettled());
         long generation = projection.beginBudget("queue-test", 1L);
         projection.advanceBudget(generation, 0L, 1L, Collections.<MaterialKey, Long>emptyMap());
-        advance.invoke(manager());
+        for (int tick = 0; tick < 128 && !((List<?>) readField(manager(), "pendingSupplies")).isEmpty(); tick++) {
+            CellWorkBudget work = PlacementJobTest.tickBudget();
+            java.util.Set<BuildJob> prepared = new java.util.HashSet<BuildJob>();
+            for (Object run : new ArrayList<Object>((java.util.Collection<?>) readField(manager(), "pendingSupplies"))) {
+                advance.invoke(manager(), run, work, prepared);
+            }
+        }
         for (ReceiptRecorder recorder : normals) {
             assertTrue(recorder.receipt.isSettled());
             assertEquals("已受理低号不受动态高号水位误杀", Status.SUCCESS, recorder.status());
@@ -570,11 +583,15 @@ public class PlacementPlatformWiringTest {
         projection.setState(ProjectionState.BUILDING);
         assertTrue(ProjectionStore.save(dir, projection));
         for (int tick = 0; tick < 64 && readField(job, "stage") != Stage.FINALIZE; tick++) {
-            job.step();
+            job.step(PlacementJobTest.tickBudget());
         }
         assertEquals(Stage.FINALIZE, readField(job, "stage"));
         assertEquals(2L, job.counters().getCharged());
         Path archive = ProjectionStore.directoryOf(dir).resolve(id + ".qzproj");
+        ReceiptRecorder queuedSupply = new ReceiptRecorder();
+        manager().operate(player, OperationRequest.supply(id, 98L,
+            club.heiqi.qz_architect.blueprint.projection.SupplyMode.REPLENISH), queuedSupply);
+        assertFalse("结算前已受理的供料尚未执行", queuedSupply.receipt.isSettled());
         byte[] beforeCancel = Files.readAllBytes(archive);
         ReceiptRecorder cancelled = new ReceiptRecorder();
         manager().operate(player, OperationRequest.cancel(id, 1L), receipt -> {
@@ -594,6 +611,15 @@ public class PlacementPlatformWiringTest {
         flush.setAccessible(true);
         flush.invoke(manager());
         assertArrayEquals("退款尚未收敛不得保存收尾中间态", beforeCancel, Files.readAllBytes(archive));
+        Method supplyStep = ServerProjectionRegistry.class.getDeclaredMethod("advanceSupply",
+            Class.forName(ServerProjectionRegistry.class.getName() + "$SupplyRun"),
+            CellWorkBudget.class, java.util.Set.class);
+        supplyStep.setAccessible(true);
+        for (Object run : new ArrayList<Object>((java.util.Collection<?>) readField(manager(), "pendingSupplies"))) {
+            supplyStep.invoke(manager(), run, PlacementJobTest.tickBudget(), new java.util.HashSet<BuildJob>());
+        }
+        assertFalse("已排队供料必须等待未决账收敛", queuedSupply.receipt.isSettled());
+        assertArrayEquals("供料等待不能提前持久化未决材料", beforeCancel, Files.readAllBytes(archive));
         ReceiptRecorder competing = new ReceiptRecorder();
         manager().operate(player, OperationRequest.supply(id, 99L, club.heiqi.qz_architect.blueprint.projection.SupplyMode.REPLENISH), competing);
         assertEquals("结算期拒绝新的材料/安装操作", Status.STATE_NOT_ALLOWED, competing.status());
@@ -630,7 +656,7 @@ public class PlacementPlatformWiringTest {
             player.isDead = false;
             player.dimension = 0;
             for (OperationRequest request : new OperationRequest[] { OperationRequest.build(id, 2L),
-                OperationRequest.supply(id, 2L, club.heiqi.qz_architect.blueprint.projection.SupplyMode.NORMAL),
+                OperationRequest.supply(id, 100L, club.heiqi.qz_architect.blueprint.projection.SupplyMode.NORMAL),
                 OperationRequest.move(id, 50, 64, 0) }) {
                 ReceiptRecorder denied = new ReceiptRecorder();
                 manager().operate(player, request, denied);
