@@ -470,6 +470,22 @@ public class ProjectionProgressStateTest {
         return snapshot(EPOCH, projection, FILL, attempt, phase, done);
     }
 
+    /**
+     * 指定观测修订号的读数。
+     *
+     * <p><b>为什么需要它</b>：{@link #snapshot} 每次都取一个新号，于是"视图里的快照"会比同一份视图
+     * 自身的修订号更新。服务端让视图与其中快照共用同一次 revision，夹具必须保持同源生成序，
+     * 否则快照水位会把受理屏障整个遮蔽掉——测试看着在测受理，其实测的是快照（astra 变异实验实测：
+     * 删掉受理分支的水位更新，用例仍然绿）。</p>
+     */
+    private static RunSnapshot snapshotAt(int epoch, long projection, int operation, long attempt,
+        ProgressStage phase, long done, long revision) {
+        return new RunSnapshot(
+            new RunIdentity(epoch, projection, operation, attempt),
+            RunPhase.INSTALLING, phase, -1, done, 10L, RunWait.NONE, 0L,
+            RunCounters.unknown(), ResultDetail.none(), revision);
+    }
+
     private static RunSnapshot moveFrame(long projection, long attempt, ProgressStage phase, long done) {
         return snapshot(EPOCH, projection, MOVE, attempt, phase, done);
     }
@@ -543,10 +559,13 @@ public class ProjectionProgressStateTest {
         ProjectionProgressState state = new ProjectionProgressState();
         state.select(1L);
         long firstView = nextRevision();
+        // **初始快照与 firstView 同号**：服务端让视图与其中快照共用同一次 revision。若这里让快照
+        // 另取一个新号，presenceRevision 会被它抬高到受理之上，受理屏障就再也测不到了
+        RunSnapshot initial = snapshotAt(EPOCH, 1L, FILL, FILL_RUN, ProgressStage.PREFLIGHT, 0, firstView);
         long staleView = nextRevision();
         long acceptRevision = nextRevision();
         state.updateView(new View(Collections.singletonList(
-            row(1L, ProjectionState.BUILDING, FILL_RUN)), firstView));
+            row(1L, ProjectionState.BUILDING, FILL_RUN, EPOCH, initial, null)), firstView));
         RunIdentity acceptedRun = new RunIdentity(EPOCH, 1L, FILL, FILL_RUN);
         assertTrue(state.receipt(
             Receipt.accepted(Operation.FILL, Status.SUCCESS, 1L, acceptedRun, acceptRevision)));
@@ -589,8 +608,12 @@ public class ProjectionProgressStateTest {
         long later = nextRevision();
         assertTrue("空清单也是被采纳的清单", state.updateView(
             new View(Collections.<ProjectionReadout>emptyList(), later)));
-        assertTrue("清单水位前进之后墓碑失效，受理可以重建",
-            state.receipt(Receipt.accepted(Operation.FILL, Status.SUCCESS, 1L, late, later + 1)));
+        // **用同一条旧回执证明"回收"，而不是换一条更新鲜的回执**：新鲜回执的序号本来就大于墓碑，
+        // 无论墓碑还在不在都会被放行——那样的断言证明不了回收（astra 指出的第二处辨识盲区）。
+        // 旧回执只有在墓碑**真的被移除**之后才可能重建 track，因此它才是回收的充分判据。
+        assertTrue("墓碑被回收之后，同一条删除前产生的旧受理可以重建运行状态",
+            state.receipt(Receipt.accepted(
+                Operation.FILL, Status.SUCCESS, 1L, late, staleAcceptance)));
     }
 
     /**
@@ -751,5 +774,139 @@ public class ProjectionProgressStateTest {
         assertTrue(state.updateView(
             new View(Collections.<ProjectionReadout>emptyList(), nextRevision())));
         assertFalse("被合法删除之后不再存在", state.exists(1L));
+    }
+
+    /**
+     * astra 阻断 C1：交给列表 / 世界框 / 移动入口的必须是**被采纳的有效清单**，不是最近收到的原始清单。
+     *
+     * <p>一份"更新、却比该投影已知事实旧"的清单会被整份采纳，但它那一行不得改写交付出去的档位——
+     * 否则旧 COMPLETE 行会与保住的当前运行并列显示，旧的缺项清单会让列表与框消失。</p>
+     */
+    @Test
+    public void effectiveViewOnlyCarriesAdoptedRows() {
+        ProjectionProgressState state = new ProjectionProgressState();
+        state.select(1L);
+        long first = nextRevision();
+        RunSnapshot actual = snapshotAt(EPOCH, 1L, FILL, FILL_RUN, ProgressStage.APPLY, 4, first);
+        state.updateView(new View(Collections.singletonList(
+            row(1L, ProjectionState.BUILDING, FILL_RUN, EPOCH, actual, null)), first));
+        // **序号按真实生成顺序取**：那份 MARKED 清单是在受理之前生成的，只是后到。
+        // 若让它的号比受理更大，测的就不是"旧清单被屏障挡下"了
+        long stale = nextRevision();
+        long acceptRevision = nextRevision();
+        assertTrue(state.receipt(Receipt.accepted(Operation.FILL, Status.SUCCESS, 1L,
+            new RunIdentity(EPOCH, 1L, FILL, FILL_RUN), acceptRevision)));
+        assertTrue("这份清单比上一个新，仍是有效清单",
+            state.updateView(viewAt(stale, ProjectionState.MARKED, 0L)));
+        View effective = state.effectiveView();
+        assertNotNull("被采纳过就应当有有效清单", effective);
+        assertEquals(1, effective.getProjections().size());
+        assertEquals("被屏障挡下的旧行不得改写交付给 UI 的档位",
+            ProjectionState.BUILDING, effective.getProjections().get(0).getState());
+        assertEquals("目标仍在有效清单里（若用原始旧清单这里会是 -1）",
+            0, club.heiqi.qz_architect.client.placement.ProjectionConsole.selectedIndex(effective, 1L));
+    }
+
+    /**
+     * astra 阻断 C2：**有运行记账不等于投影存在**。
+     *
+     * <p>真实序列（顺序无需乱序）：REMOVING 清单 → 成功 REMOVE 的终态 → 删除清单。
+     * 终态证明"这次移除完成了"，也就是该投影**已经被删掉**；若把它当成存在事实并抬高存在性屏障，
+     * 随后那份删除清单就会被挡下，控制器于是长期保留一个死目标。</p>
+     */
+    @Test
+    public void aRemovedProjectionIsNotPresentEvenWhenItsRemovalTerminalArrivesFirst() {
+        ProjectionProgressState state = new ProjectionProgressState();
+        state.select(1L);
+        long removingView = nextRevision();
+        long deletionView = nextRevision();
+        long terminal = nextRevision();
+        state.updateView(new View(Collections.singletonList(
+            row(1L, ProjectionState.REMOVING, REMOVE_RUN)), removingView));
+        assertTrue("在途投影存在", state.exists(1L));
+        RunOutcome removed = new RunOutcome(new RunIdentity(EPOCH, 1L, REMOVE, REMOVE_RUN),
+            RunPhase.DONE, Status.SUCCESS, ResultDetail.none(), RunCounters.unknown());
+        assertTrue(state.receipt(Receipt.settled(Operation.REMOVE, 1L, removed, terminal)));
+        assertFalse("成功 REMOVE 之后投影不再存在", state.exists(1L));
+        // 删除清单后到：它比终态旧，存在性屏障保住了运行记账（终态与首失败仍可查）
+        assertTrue(state.updateView(new View(Collections.<ProjectionReadout>emptyList(), deletionView)));
+        assertFalse("删除清单之后它依然不存在", state.exists(1L));
+        assertNotNull("运行结果仍要可查", state.outcome());
+        assertEquals("已删除的投影不得再出现在交付给 UI 的清单里",
+            0, state.effectiveView().getProjections().size());
+    }
+
+    /**
+     * astra 阻断 C3：可靠视图抢先记下终态之后，**同一次运行的终态回执仍要把反馈交付一次**。
+     *
+     * <p>视图不产生反馈——完成 / 失败提示与失败定位只能由回执承载。防重只该挡住"重复的同一条"，
+     * 不该把"第一次到达的那条"一起吞掉；而更旧的运行仍然整条不采信。</p>
+     */
+    @Test
+    public void aTerminalReceiptStillDeliversFeedbackAfterTheViewFinishedFirst() {
+        ProjectionProgressState state = new ProjectionProgressState();
+        state.select(1L);
+        state.updateView(view(ProjectionState.BUILDING, FILL_RUN));
+        RunOutcome done = new RunOutcome(new RunIdentity(EPOCH, 1L, FILL, FILL_RUN),
+            RunPhase.DONE, Status.SUCCESS, ResultDetail.none(), RunCounters.unknown());
+        // 可靠视图先把终态记下（它不产生反馈）
+        assertTrue(state.updateView(new View(Collections.singletonList(
+            row(1L, ProjectionState.COMPLETE, FILL_RUN, EPOCH, null, done)), nextRevision())));
+        assertNotNull(state.outcome());
+        // 同一次运行的终态回执随后到达：必须交付反馈
+        assertTrue("视图抢先 finish 之后，终态回执仍要交付反馈",
+            state.receipt(Receipt.settled(Operation.FILL, 1L, done, nextRevision())));
+        // 但重复投递的同一条不得再交付第二遍
+        assertFalse("重复的终态回执不再交付第二遍",
+            state.receipt(Receipt.settled(Operation.FILL, 1L, done, nextRevision())));
+        // 更旧的运行仍然整条不采信
+        RunOutcome older = new RunOutcome(new RunIdentity(EPOCH, 1L, FILL, FILL_RUN - 1L),
+            RunPhase.FAILED, Status.PLACEMENT_FAILED, ResultDetail.none(), RunCounters.unknown());
+        assertFalse("更旧的运行终态不得交付反馈",
+            state.receipt(Receipt.settled(Operation.FILL, 1L, older, nextRevision())));
+    }
+
+    /**
+     * astra 建议 S1：终态回执先到之后，**同一次运行的更新清单仍要能校正档位**。
+     *
+     * <p>"不必再迁移"（防重）与"不该再更新档位"是两件事。绑在同一个返回值上，这次运行就会永远停在
+     * 旧档位，{@code requested} 也因此再不登记——玩家按下按钮看不到"已发送请求"。</p>
+     */
+    @Test
+    public void aLaterViewStillCorrectsTheStateAfterATerminalReceipt() {
+        ProjectionProgressState state = new ProjectionProgressState();
+        state.select(1L);
+        state.updateView(view(ProjectionState.BUILDING, FILL_RUN));
+        RunOutcome done = new RunOutcome(new RunIdentity(EPOCH, 1L, FILL, FILL_RUN),
+            RunPhase.DONE, Status.SUCCESS, ResultDetail.none(), RunCounters.unknown());
+        assertTrue(state.receipt(Receipt.settled(Operation.FILL, 1L, done, nextRevision())));
+        // 档位仍是进入前的 BUILDING：requested 会被当成"仍在途"而不登记
+        state.requested(1L);
+        assertFalse("档位还停在 BUILDING 时不该登记请求", state.isRequestPending());
+        // 一份更新的终态清单到达：它不得重复 finish，但必须校正档位
+        assertTrue(state.updateView(new View(Collections.singletonList(
+            row(1L, ProjectionState.COMPLETE, FILL_RUN, EPOCH, null, done)), nextRevision())));
+        state.requested(1L);
+        assertTrue("档位被校正为 COMPLETE 之后，新的请求应当被登记", state.isRequestPending());
+    }
+
+    /**
+     * astra 阻断 C2 的后半：服务端明确回答"该 id 不存在"时，本地记账与墓碑一并作废，
+     * 否则控制器会停在死目标上反复失败。
+     */
+    @Test
+    public void forgetDropsTheRunBookkeepingOfAProjectionTheServerDenies() {
+        ProjectionProgressState state = new ProjectionProgressState();
+        state.select(1L);
+        state.updateView(view(ProjectionState.BUILDING, FILL_RUN));
+        assertTrue(state.exists(1L));
+        assertTrue(state.updateView(new View(Collections.<ProjectionReadout>emptyList(), nextRevision())));
+        // 删除清单之后该 id 有墓碑；服务端的"不存在"回答必须把墓碑也一起清掉
+        state.forget(1L);
+        assertFalse(state.exists(1L));
+        assertNull("记账作废后终态不再可查", state.outcome());
+        // 记账作废之后，一条新的受理可以干净地重建（不会撞上残留墓碑）
+        assertTrue(state.receipt(Receipt.accepted(Operation.FILL, Status.SUCCESS, 1L,
+            new RunIdentity(EPOCH, 1L, FILL, FILL_RUN_2), nextRevision())));
     }
 }

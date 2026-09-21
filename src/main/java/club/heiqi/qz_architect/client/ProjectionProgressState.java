@@ -1,7 +1,10 @@
 package club.heiqi.qz_architect.client;
 
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.Iterator;
+import java.util.List;
 import java.util.Map;
 
 import club.heiqi.qz_architect.blueprint.projection.ProjectionState;
@@ -10,6 +13,7 @@ import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.ProjectionRead
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.Receipt;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.RunIdentity;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.RunOutcome;
+import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.RunPhase;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.RunSnapshot;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.View;
 
@@ -122,27 +126,38 @@ public final class ProjectionProgressState {
         long now = System.nanoTime();
         for (ProjectionReadout row : next.getProjections()) {
             Track track = trackOf(row.getId());
+            // **出现在被采纳的清单里 ⇒ 这份投影存在**：present 只有这一个来源（见 Track.present）。
+            // 它在各分支之前置真，因为清单确实列了它；至于这一行**内容**（档位/读数/终态）是否还能采信，
+            // 由下面各分支的屏障各自判断。
+            track.present = true;
             RunSnapshot run = row.getRun();
             RunOutcome outcome = row.getOutcome();
             if (outcome != null) {
-                if (adoptRun(track, outcome.getIdentity())) {
+                RunIdentity id = outcome.getIdentity();
+                if (adoptRun(track, id)) {
                     finish(track, outcome);
-                    track.state = row.getState();
+                    adoptReadout(track, row, next.getRevision());
                     track.presenceRevision = Math.max(track.presenceRevision, next.getRevision());
+                } else if (isCurrentRun(track, id)) {
+                    // **已经终态的同一次运行**：不再重复 finish，但一份更新的清单仍可校正档位与读数行。
+                    // "不必再迁移"与"不该再更新档位"是两件事——绑在同一个返回值上会让这次运行永远停在
+                    // 旧档位，requested 也就再不登记（本轮 astra 建议 S1）。
+                    adoptReadout(track, row, next.getRevision());
                 }
+                // 更旧的运行：整行都不采信，既不 finish 也不改档位（否则旧终态会与保住的当前运行并列）
                 continue;
             }
             if (isInFlight(row.getState())) {
                 if (run != null) {
                     if (adoptRun(track, run.getIdentity())) {
-                        track.state = row.getState();
+                        adoptReadout(track, row, next.getRevision());
                         adoptReading(track, run, now);
                     }
                 } else if (row.getIdentity() != null) {
                     // 读数读不出来但身份在：仍然采纳身份，保留已有读数。
                     // 这正是"身份不依赖快照读取成功"——一次读数失败不该让这次运行从客户端消失
                     if (adoptRun(track, row.getIdentity())) {
-                        track.state = row.getState();
+                        adoptReadout(track, row, next.getRevision());
                         track.presenceRevision = Math.max(track.presenceRevision, next.getRevision());
                     }
                 }
@@ -152,12 +167,13 @@ public final class ProjectionProgressState {
             // 档位已经离开在途。但**只有比该投影已知的生命周期事实更新的清单**才有资格这么说：
             // 一份"在受理之前生成、却比上一个清单新"的迟到清单会在这里把刚受理的运行抹掉
             if (next.getRevision() <= track.presenceRevision) {
-                // **未被采纳：连档位也不得改写**。档位是运行事实的一部分（见 Track.state）：
+                // **未被采纳：整行都不得改写**（档位、读数行、活动状态）。档位是运行事实的一部分：
                 // 让它被这份清单改成"不在途"，当前运行的后续 realtime 帧就会在 operationMatchesState
-                // 处被拒——屏障保住了 Track，却没保住消费侧（本轮 astra 阻断 B3）
+                // 处被拒——屏障保住了 Track，却没保住消费侧（本轮 astra 阻断 B3）。
+                // 注意 present 仍在上面置真：清单列了它，"它存在"这一点可以采信。
                 continue;
             }
-            track.state = row.getState();
+            adoptReadout(track, row, next.getRevision());
             clearActivity(track);
         }
         // 清单是投影的权威名单：已经不在名单里的投影，其运行状态一并丢弃（否则会随会话无界增长）。
@@ -176,9 +192,13 @@ public final class ProjectionProgressState {
                 tombstones.put(Long.valueOf(removedId), Long.valueOf(next.getRevision()));
             }
         }
-        // 墓碑回收：墓碑挡的是"序号不大于删除时水位"的旧回执，而采纳之后的回执序号只会更大；
-        // 因此"删除它的那份清单已不是当前清单"的墓碑再也拦不下东西，与失效同步真正移除。
-        // 只判失效不回收，这张表就会随会话内的删除历史无界增长（本轮 astra 阻断 B1）。
+        // **墓碑回收**：墓碑只在"删除它的那份清单仍是当前清单"期间有意义，因此采纳更新的清单之后
+        // 与失效同步真正移除；只判失效不回收，这张表会随会话内的删除历史无界增长（本轮 astra 阻断 B1）。
+        //
+        // <b>回收换来的是一个明确保留的窗口，不是"墓碑从此拦不下东西"</b>：被回收之后，"删除之前
+        // 产生、删除之后才到"的旧受理又能重建 track，旧终态也能再次作为反馈事实被采纳（本轮 astra
+        // 建议 S2）。是否会发生取决于真实链路上该回执能否晚于删除清单到达——本批只登记这个边界，
+        // 不声称已经关闭它，也不声称它不会发生。
         if (!tombstones.isEmpty()) {
             Iterator<Map.Entry<Long, Long>> expired = tombstones.entrySet().iterator();
             while (expired.hasNext()) {
@@ -239,9 +259,19 @@ public final class ProjectionProgressState {
         track.requestPending = false;
         RunOutcome outcome = receipt.getOutcome();
         if (outcome != null) {
-            if (adoptRun(track, outcome.getIdentity())) {
+            RunIdentity id = outcome.getIdentity();
+            if (adoptRun(track, id)) {
                 finish(track, outcome);
                 track.presenceRevision = Math.max(track.presenceRevision, receipt.getRevision());
+                track.feedbackDelivered = true;
+                return true;
+            }
+            // **终态已经由可靠视图记下，不等于这条回执没有价值**：视图不产生反馈，完成 / 失败提示与
+            // 失败定位只能由回执交付（服务端本来就是"先广播终态视图、再发终态回执"）。所以同一次运行的
+            // 终态回执即使没能再 finish 一次，也要把反馈交付一次；重投的同一条则不再交付第二遍。
+            // 更旧的运行仍然整条不采信——那会把旧结论贴到当前运行上（本轮 astra 阻断 C3）。
+            if (isCurrentRun(track, id) && !track.feedbackDelivered) {
+                track.feedbackDelivered = true;
                 return true;
             }
             return false;
@@ -338,11 +368,59 @@ public final class ProjectionProgressState {
      * "没看见"某份投影只说明那份清单旧——存在性屏障可能正因如此保留了它的运行状态。只按清单清目标，
      * 就会把一份仍在跑的投影从操作目标里抹掉，而这里其实是知道的（本轮 astra 阻断 B3 的消费侧）。</p>
      *
-     * <p>判据就是"运行状态表里还有它的条目"，而条目只有两种来源：它出现在最近一次被采纳的清单里，
-     * 或者删它的那份清单被存在性屏障挡下。换世界 / 断连的 {@code clear()} 会清空这张表，两者一并作废。</p>
+     * <p><b>判据是"它出现在最近一次被采纳的清单里"</b>（{@link Track#present}），<b>不是"表里有条目"</b>：
+     * 运行记账也会建条目——一次已删除投影的 REMOVE 终态仍要保存运行结果，{@code requested} 也会为一次
+     * 本机请求建档。保存运行结果不证明投影还存在，拿条目当存在会让控制器长期保留一个已经删掉的操作目标
+     * （先收到 REMOVE 终态、后收到删除清单的那条序列；本轮 astra 阻断 C2）。</p>
+     *
+     * <p>条目被存在性屏障保下来（清单比该投影已知事实旧）时 {@code present} 保持上一次采信的值：
+     * 屏障的作用正是"这份清单没资格宣布它消失"。</p>
      */
     public boolean exists(long id) {
-        return tracks.containsKey(Long.valueOf(id));
+        Track track = tracks.get(Long.valueOf(id));
+        return track != null && track.present;
+    }
+
+    /**
+     * 当前<b>被采纳的清单</b>：列表 / 世界框 / 移动入口与门控共用同一份有效事实。
+     *
+     * <p><b>为什么不能直接把服务端那一份交给 UI</b>：原始清单里可能混着被存在性屏障挡下的旧行
+     * （它比该投影已知的生命周期事实旧）。交给 UI 就会出现旧终态与保住的当前运行并列、旧缺项让列表与框
+     * 消失（本轮 astra 阻断 C1）。这里按投影取"最后一次被采纳的那一行"，因此每一行都经过了屏障。</p>
+     *
+     * <p>顺序按投影 id 升序：服务端本来就按 id 升序下发，列表顺序与高亮下标因此保持一致。</p>
+     *
+     * @return 被采纳的有效清单；还没有收到过任何清单时为 null
+     */
+    public View effectiveView() {
+        if (viewRevision <= 0L) {
+            return null;
+        }
+        List<ProjectionReadout> rows = new ArrayList<ProjectionReadout>(tracks.size());
+        List<Long> ids = new ArrayList<Long>(tracks.keySet());
+        Collections.sort(ids);
+        for (Long id : ids) {
+            Track track = tracks.get(id);
+            // **只交付"存在"的投影**：一次成功 REMOVE 之后运行记账仍要留着（终态与首失败要可查），
+            // 但列表 / 世界框 / 移动入口都不该再看到一个已经删掉的投影（本轮 astra 阻断 C2）
+            if (track.readout != null && track.present) {
+                rows.add(track.readout);
+            }
+        }
+        return new View(rows, viewRevision);
+    }
+
+    /**
+     * 服务端明确回答"这个 id 不存在"时调用：把该投影的运行记账与墓碑一并作废。
+     *
+     * <p><b>为什么需要它</b>：存在性屏障只能按序号判断"这份清单没资格宣布它消失"，而
+     * {@code PROJECTION_NOT_FOUND} 是服务端对<b>该 id 本身</b>的权威回答——比任何清单水位都直接。
+     * 没有这条出口时，控制器会保留死目标并反复失败（本轮 astra 阻断 C2 的后半）。</p>
+     */
+    public void forget(long id) {
+        Long key = Long.valueOf(id);
+        tracks.remove(key);
+        tombstones.remove(key);
     }
 
     public void clear() {
@@ -396,6 +474,40 @@ public final class ProjectionProgressState {
     }
 
     /**
+     * @return 这条身份是不是<b>本世代当前这一次</b>运行（不论它是否已经终态）
+     *
+     * <p>它与 {@link #adoptRun} 的区别是"能不能再改变状态"：已经终态的同一次运行不该重复 {@code finish}，
+     * 但它仍然<em>是</em>这一次运行——终态反馈的交付与档位的校正都要靠这个判断，而不是靠
+     * {@code adoptRun} 的返回值（后者会把"已终态"与"更旧的运行"混成同一个 false）。</p>
+     */
+    private static boolean isCurrentRun(Track track, RunIdentity identity) {
+        return identity != null
+            && track.epochInitialized
+            && identity.getEpoch() == track.epoch
+            && identity.getAttempt() == track.maxAttempt
+            // **已清退的运行不是"当前运行"**：清单判定它已经不在途，clearActivity 把活动身份清零。
+            // 少了这个条件，清退之后一条等号 attempt 的旧终态又会以"交付反馈"的名义被采信，
+            // 那正是 B2 修掉的复活路径换了个入口回来。
+            && track.attempt == track.maxAttempt;
+    }
+
+    /**
+     * 采纳一行清单给出的<b>档位与读数行</b>，供门控与 UI 消费。
+     *
+     * <p>只按 {@link Track#stateRevision} 判新旧：档位是"该投影现在的样子"，与运行身份、读数修订号
+     * 各管一段。没有独立水位时，终态回执带来的 {@code terminal} 会顺带把档位更新也一起挡住
+     * （本轮 astra 建议 S1）。</p>
+     */
+    private static void adoptReadout(Track track, ProjectionReadout row, long revision) {
+        if (row == null || revision <= track.stateRevision) {
+            return;
+        }
+        track.stateRevision = revision;
+        track.state = row.getState();
+        track.readout = row;
+    }
+
+    /**
      * 采纳一次读数——<b>可靠视图与 realtime 帧唯一的共用水位判据</b>。
      *
      * <p>只比观测修订号，不比"哪条通道更权威"：可靠通道也会迟到，可丢通道也可能先到。
@@ -422,6 +534,7 @@ public final class ProjectionProgressState {
         track.maxAttempt = 0L;
         // 换代后观测序号水位从头开始：上一世代的序号在新世代没有可比性
         track.presenceRevision = 0L;
+        track.stateRevision = -1L;
         track.terminal = false;
         track.outcome = null;
         track.reading = null;
@@ -429,6 +542,8 @@ public final class ProjectionProgressState {
         track.receivedAt = 0L;
         track.sequence = -1;
         track.requestPending = false;
+        // 反馈是否交付属于"这一次运行"，换代即作废；present / readout 是投影级事实，保留
+        track.feedbackDelivered = false;
     }
 
     /**
@@ -438,7 +553,9 @@ public final class ProjectionProgressState {
      */
     private static void clearActivity(Track track) {
         // **不清 maxAttempt 与 presenceRevision**：它们记录"本世代已经见过哪些事实"，
-        // 清掉就等于允许旧运行的终态帧与旧清单重新生效（见 Track 的字段说明）
+        // 清掉就等于允许旧运行的终态帧与旧清单重新生效（见 Track 的字段说明）。
+        // **也不清 state / stateRevision / readout**：它们由 adoptReadout 在这条路径之前刚更新过——
+        // 这份清单被采信了"它已经不在途"，档位就该是清单里那一档，而 readout 是该投影仍然存在的事实。
         track.attempt = 0L;
         track.terminal = false;
         track.outcome = null;
@@ -447,6 +564,7 @@ public final class ProjectionProgressState {
         track.receivedAt = 0L;
         track.sequence = -1;
         track.requestPending = false;
+        track.feedbackDelivered = false;
     }
 
     private static void finish(Track track, RunOutcome outcome) {
@@ -456,6 +574,14 @@ public final class ProjectionProgressState {
         track.revision = -1L;
         track.receivedAt = 0L;
         track.requestPending = false;
+        // **成功的 REMOVE 说明这份投影已经被移除了**：它是"存在性"的反面证据，而不是"它还在"的证据。
+        // 把这条终态当成存在事实，控制器就会长期保留一个已经删掉的操作目标——Fill 只检查 id>0 就发包，
+        // 服务端对不存在的 id 只回 PROJECTION_NOT_FOUND 且不补清单，客户端也没有周期查询
+        // （本轮 astra 阻断 C2：此前的实现把终态一律当成存在性事实，正是这条缺陷）。
+        if (outcome.getPhase() == RunPhase.DONE
+            && outcome.getIdentity().getOperation() == Operation.REMOVE.getCode()) {
+            track.present = false;
+        }
     }
 
     private Track trackOf(long id) {
@@ -553,6 +679,40 @@ public final class ProjectionProgressState {
          * 旧清单能靠改档位把当前运行的可观测性掐掉。</p>
          */
         private ProjectionState state;
+        /**
+         * 档位与 {@link #readout} 最后一次被采纳时的观测序号；-1 ＝ 还没有被采纳过任何一行。
+         *
+         * <p><b>为什么档位也要独立水位</b>：终态回执（不带档位）会让运行进入 {@code terminal}，
+         * 之后同一次运行的终态清单行会被"终态不得重复 finish"的防重挡住。若档位更新与那条防重共用
+         * 同一个返回值，这次运行就永远停在旧档位（本轮 astra 建议 S1）。两者是两件事：<b>不必再迁移</b>
+         * 与<b>不该再更新档位</b>并不等价。</p>
+         */
+        private long stateRevision = -1L;
+        /**
+         * 该投影<b>最后一次被采纳</b>的清单行，用于给列表 / 世界框 / 移动入口提供同一份有效事实。
+         *
+         * <p><b>为什么消费侧不能再读原始清单</b>：原始清单里的一行可能是被存在性屏障挡下的旧行
+         * （它比该投影已知的生命周期事实旧）。把它交给 UI，旧终态会与保住的当前运行并列显示、
+         * 旧缺项清单会让列表与框消失（本轮 astra 阻断 C1）。只有被采纳的行才写这里。</p>
+         */
+        private ProjectionReadout readout;
+        /**
+         * 该投影是否出现在<b>最近一次被采纳的清单</b>里；只有 {@code updateView} 会置真。
+         *
+         * <p><b>为什么不能拿"表里有条目"当"投影存在"</b>：运行记账也会建条目——一次已删除投影的
+         * REMOVE 终态仍要保存运行结果，{@code requested} 也会为一次本机请求建档。<b>保存运行结果
+         * 不证明投影还存在</b>，把两者混同会让控制器长期保留一个已经删掉的操作目标
+         * （本轮 astra 阻断 C2）。</p>
+         */
+        private boolean present;
+        /**
+         * 这一次运行的<b>终态反馈</b>是否已经交付给玩家；只有带回执的终态才置真。
+         *
+         * <p>可靠视图抢先 {@code finish} 时不置真：视图不是回执、不产生反馈，随后的同一次运行终态回执
+         * 仍要把完成 / 失败提示与失败定位交付一次；而重复投递的同一条回执不会再交付第二遍
+         * （本轮 astra 阻断 C3）。</p>
+         */
+        private boolean feedbackDelivered;
         private RunSnapshot reading;
         /** 当前读数的观测修订号；-1 ＝ 还没有读数。可靠与可丢两条通道共用它判新旧。 */
         private long revision = -1L;

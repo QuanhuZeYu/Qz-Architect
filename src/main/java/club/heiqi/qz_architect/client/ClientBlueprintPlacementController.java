@@ -79,7 +79,6 @@ public final class ClientBlueprintPlacementController {
     private BlueprintBrowserScreen browserScreen;
     private PlacementGhostStats ghostStats = PlacementGhostStats.EMPTY;
     /** 服务端权威的投影视图（观测域；只读，不驱动状态迁移）。 */
-    private View projectionView;
     private final ProjectionProgressState progressState = new ProjectionProgressState();
     private final club.heiqi.uilib.ui.reactive.Signal<String> buildProgressLine =
         club.heiqi.uilib.ui.reactive.Signal.create("");
@@ -1249,6 +1248,18 @@ public final class ClientBlueprintPlacementController {
             return;
         }
 
+        // 服务端对**该 id 本身**给出"不存在"的权威回答：存在性屏障只能按序号说"这份清单没资格宣布它
+        // 消失"，而这句回答比任何清单水位都直接。继续留在死目标上只会反复失败——Fill 只检查 id>0 就发包，
+        // 服务端对不存在的 id 直接回 PROJECTION_NOT_FOUND 且不补清单，客户端也没有周期查询
+        // （本轮 astra 阻断 C2 的后半）。
+        if (receipt.getStatus() == Status.PROJECTION_NOT_FOUND) {
+            progressState.forget(receipt.getProjectionId());
+            if (receipt.getProjectionId() == currentProjectionId) {
+                currentProjectionId = 0L;
+                progressState.select(0L);
+                refreshBuildProgressLine();
+            }
+        }
         // 回执可能拒绝的是另一次操作；运行中的投影只由可靠视图与"自己那次运行的终态"终结
         boolean runAdopted = progressState.receipt(receipt);
         refreshBuildProgressLine();
@@ -1290,23 +1301,23 @@ public final class ClientBlueprintPlacementController {
             progressState.clear();
             currentProjectionId = 0L;
         }
-        // **先采纳、再改任何 UI 缓存与操作目标**：状态类会拒绝迟到的旧清单，而控制台缓存的原始视图、
-        // 当前目标与 select 目标都只能建立在"这份清单被采纳"之后。否则一份被拒的旧空清单会在被拒之前
-        // 就把 projectionView 改空、把目标清零——界面消失、按钮指向不存在的投影，而状态类内部其实是对的。
+        // **先采纳、再改任何 UI 缓存与操作目标**：状态类会拒绝迟到的旧清单，而当前目标与 select 目标
+        // 都只能建立在"这份清单被采纳"之后。否则一份被拒的旧空清单会在被拒之前就把目标清零——
+        // 按钮指向不存在的投影，而状态类内部其实是对的。
+        // 列表 / 世界框 / 移动入口已经不在这里缓存原始清单：它们统一走状态类的有效清单（见 getProjectionView）。
         progressWorld = minecraft.theWorld;
         if (!progressState.updateView(view)) {
             return;
         }
-        projectionView = view;
-        // **目标是否还在，要问被采纳的事实、不是问这份清单**：清单可能因为存在性屏障而"没看见"一份
-        // 仍有运行事实的投影（它比该投影已知的事实旧）。只按清单清目标，会把正在跑的投影从操作目标里
-        // 抹掉——状态类内部其实是知道的（本轮 astra 阻断 B3 的消费侧）。清单与状态类都说不存在才清。
-        if (currentProjectionId > 0L && !containsProjection(view, currentProjectionId)
-            && !progressState.exists(currentProjectionId)) {
+        // **目标是否还在，要问被采纳的事实、不是问刚收到的这份清单**：清单可能因为存在性屏障而"没看见"
+        // 一份仍有运行事实的投影（它比该投影已知的事实旧）。只按清单清目标，会把正在跑的投影从操作目标里
+        // 抹掉——状态类内部其实是知道的（本轮 astra 阻断 B3 的消费侧）。exists 已经同时含"清单列过它"
+        // 与"屏障没让它消失"两重含义，因此这里只问它一次。
+        if (currentProjectionId > 0L && !progressState.exists(currentProjectionId)) {
             currentProjectionId = 0L;
         }
         if (currentProjectionId <= 0L) {
-            currentProjectionId = pickOwnProjection(view);
+            currentProjectionId = pickOwnProjection(progressState.effectiveView());
         }
         progressState.select(currentProjectionId);
         refreshBuildProgressLine();
@@ -1325,7 +1336,7 @@ public final class ClientBlueprintPlacementController {
      */
     private long pickOwnProjection(View view) {
         String self = minecraft.thePlayer == null ? null : minecraft.thePlayer.getCommandSenderName();
-        if (self == null) {
+        if (self == null || view == null) {
             return 0L;
         }
         long latest = 0L;
@@ -1398,18 +1409,17 @@ public final class ClientBlueprintPlacementController {
             : ClientFeedback.describe("qz_architect.placement.run.unknown");
     }
 
-    private static boolean containsProjection(View view, long projectionId) {
-        for (ProjectionReadout readout : view.getProjections()) {
-            if (readout.getId() == projectionId) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    /** @return 最近一次服务端投影视图；无则 null */
+    /**
+     * @return 当前<b>被采纳的有效清单</b>；还没有收到过任何清单时为 null
+     *
+     * <p><b>为什么不再是"最近一次收到的原始清单"</b>：原始清单里可能混着被存在性屏障挡下的旧行
+     * （它比该投影已知的生命周期事实旧）。列表、世界框、移动入口与高亮都从这里取数，交给它们旧行就会出现
+     * 旧终态与保住的当前运行并列、旧缺项让列表与框消失（本轮 astra 阻断 C1）。</p>
+     *
+     * <p>因此这里只回答"被采纳的事实"，而不回答"最近收到了什么"——后者由状态类自己用来判新旧。</p>
+     */
     public View getProjectionView() {
-        return projectionView;
+        return progressState.effectiveView();
     }
 
     /** @return 面板操作的目标投影 id；0 表示当前没有可操作的投影 */
@@ -1434,7 +1444,6 @@ public final class ClientBlueprintPlacementController {
         if (minecraft.theWorld == null || minecraft.thePlayer == null
             || (progressWorld != null && minecraft.theWorld != progressWorld)) {
             progressState.clear();
-            projectionView = null;
             currentProjectionId = 0L;
             progressWorld = null;
             setIfChanged(buildProgressLine, "");
