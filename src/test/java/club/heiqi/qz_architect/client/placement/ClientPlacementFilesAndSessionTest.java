@@ -308,12 +308,21 @@ public class ClientPlacementFilesAndSessionTest {
         session.setForce(true);
         assertTrue(session.isForce());
 
+        club.heiqi.qz_architect.blueprint.placement.LayerOrder order =
+            new club.heiqi.qz_architect.blueprint.placement.LayerOrder(PlacementScope.AXIS_Z,
+                club.heiqi.qz_architect.blueprint.placement.LayerOrder.Direction.DESCENDING);
+        session.setLayerOrder(order);
+        assertEquals(order, session.getLayerOrder());
+        assertEquals(8L, session.getBounds().sizeX() * session.getBounds().sizeY() * session.getBounds().sizeZ());
         session.beginSubmit(42L);
         assertTrue(session.isSubmitting());
         assertEquals(42L, session.getRequestId());
         assertThrows(IllegalStateException.class, () -> session.movePlayerSpace(1, 0, 0, 0.0F));
         assertThrows(IllegalStateException.class, () -> session.adjustYaw(5.0F));
         assertThrows(IllegalStateException.class, () -> session.setForce(false));
+        assertThrows(IllegalStateException.class, () -> session.setLayerOrder(
+            club.heiqi.qz_architect.blueprint.placement.LayerOrder.DEFAULT));
+        assertEquals(order, session.getLayerOrder());
         assertThrows(IllegalStateException.class, () -> session.beginSubmit(43L));
         session.endSubmit();
         assertFalse(session.isSubmitting());

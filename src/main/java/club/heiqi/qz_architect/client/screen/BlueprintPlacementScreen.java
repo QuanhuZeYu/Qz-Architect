@@ -206,6 +206,9 @@ public final class BlueprintPlacementScreen extends McScreenBridge {
             QzArchitectClientConfigSchema.MOVE_STEP_LADDER, defaultMoveStep);
         private final List<String> angleStepOptions = QzArchitectClientConfigSchema.ladderWith(
             QzArchitectClientConfigSchema.ANGLE_STEP_LADDER, defaultAngleStep);
+        private final Signal<Integer> layerAxis = Signal.create(Integer.valueOf(1));
+        private final Signal<Integer> layerDirection = Signal.create(Integer.valueOf(0));
+
         private final Signal<Integer> moveStepIndex =
             Signal.create(Integer.valueOf(selectedIndex(moveStepOptions, defaultMoveStep)));
         private final Signal<Integer> angleStepIndex =
@@ -338,7 +341,17 @@ public final class BlueprintPlacementScreen extends McScreenBridge {
                 content.appendChild(policyHint());
                 content.appendChild(boundText(limitSignal, SceneThemes.foreground(runtime), 12, 18));
                 content.appendChild(sectionRule());
-                content.appendChild(section("qz_architect.placement.layer_order.disabled"));
+                content.appendChild(section("qz_architect.placement.layer_order.title"));
+                SceneNode layerRow = SceneNode.row(8);
+                layerRow.setPreferredHeight(32);
+                layerRow.setFillParentWidth(true);
+                BlueprintUi.mount(runtime, layerRow, SceneSegmented.create(runtime, new SceneSegmented.Props(
+                    layerAxis, java.util.Arrays.asList("X", "Y", "Z"), editableSignal,
+                    index -> controller.setLayerOrder(index, layerDirection.get().intValue() == 1))));
+                BlueprintUi.mount(runtime, layerRow, SceneSegmented.create(runtime, new SceneSegmented.Props(
+                    layerDirection, java.util.Arrays.asList("− → +", "+ → −"), editableSignal,
+                    index -> controller.setLayerOrder(layerAxis.get().intValue(), index == 1))));
+                content.appendChild(layerRow);
                 content.appendChild(sectionRule());
                 content.appendChild(section("qz_architect.placement.section.server"));
                 content.appendChild(BlueprintUi.text(
@@ -888,6 +901,9 @@ public final class BlueprintPlacementScreen extends McScreenBridge {
                 !session.isSubmitting() && session.canUndoTransform()));
             forceSignal.set(Boolean.valueOf(session.isForce()));
             skipSignal.set(Boolean.valueOf(session.isSkipUnplaceable()));
+            layerAxis.set(Integer.valueOf(session.getLayerOrder().getAxis()));
+            layerDirection.set(Integer.valueOf(session.getLayerOrder().getDirection()
+                == club.heiqi.qz_architect.blueprint.placement.LayerOrder.Direction.ASCENDING ? 0 : 1));
             // 与业务侧同一判据（会话自己说了算），UI 不复制判断
             editableSignal.set(Boolean.valueOf(session.isEditable()));
             runtime.flush();

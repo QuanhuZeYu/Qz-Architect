@@ -51,6 +51,7 @@ import club.heiqi.qz_architect.blueprint.placement.PlacementSlot;
 import club.heiqi.qz_architect.network.BlueprintPlacementNetwork;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol;
 import club.heiqi.qz_architect.blueprint.placement.LayerOrder;
+import club.heiqi.qz_architect.blueprint.placement.LayerSliceGrid;
 import club.heiqi.qz_architect.blueprint.projection.MaterialBuffer;
 import club.heiqi.qz_architect.blueprint.projection.UnitChargeReceipt;
 import club.heiqi.qz_architect.blueprint.projection.MaterialKey;
@@ -804,7 +805,7 @@ public final class ServerProjectionRegistry {
                 request.getOriginY(),
                 request.getOriginZ(),
                 request.getTransform(),
-                LayerOrder.DEFAULT,
+                request.getLayerOrder(),
                 request.getMode(),
                 request.isForce(),
                 qzbp,
@@ -2122,7 +2123,7 @@ public final class ServerProjectionRegistry {
             budget.getStatus(),
             budget.getGeneration(),
             budget.getScannedPrefix(),
-            budget.getExpectedVolume(), demandStatus, supplySnapshots(projection.getId(), revision));
+            budget.getExpectedVolume(), demandStatus, supplySnapshots(projection.getId(), revision), projection.getLayer());
     }
 
     /**
@@ -2792,7 +2793,7 @@ public final class ServerProjectionRegistry {
         /**
          * 建造的<b>段级子相位</b>（Q18 裁定）。
          *
-         * <p>六个相位只在<b>一个 16³ 段内</b>循环：PREFLIGHT（段内准备）→ APPLY（写方块）→ FINALIZE
+         * <p>六个相位只在<b>一个有界轴向工作片内</b>循环：PREFLIGHT（段内准备）→ APPLY（写方块）→ FINALIZE
          * （恢复精确 metadata / TE）→ VERIFY（瞬时只读核对，漂移只记 warning）→ NOTIFY（尽力刷新）
          * → RELEASE（汇总、释放未开工预留、归还列），然后回 PREFLIGHT 处理下一段。</p>
          *
@@ -2840,8 +2841,8 @@ public final class ServerProjectionRegistry {
         private final ProjectionSettled settled;
 
         /** 世界对齐段网格（纯几何，不解析权威 §3.1 之外的语义）。 */
-        private final SegmentGrid segments;
-        /** 活动窗口列数：一个段列 + 至多一个有限伙伴列（构造后不变，与已处理段数无关）。 */
+        private final LayerSliceGrid segments;
+        /** 本 run 组闭包窗口：普通薄片至多五列，低配置单格至多两列；与全域尺寸无关。 */
         private final int windowColumns;
 
         private Stage stage = Stage.PREFLIGHT;
@@ -2879,7 +2880,7 @@ public final class ServerProjectionRegistry {
         /** 本段 APPLY 已写方块、等待 FINALIZE 即时确认的格（域内索引）。 */
         private final Set<Long> appliedCells = new LinkedHashSet<Long>();
         /**
-         * 本段触碰过的区块列键（{@link ChunkSupply#keyOf}）：RELEASE 时据此归还<b>朝后伙伴列</b>。
+         * 本段触碰过的区块列键（{@link ChunkSupply#keyOf}）：RELEASE 时排序归还<b>全部已收敛闭包列</b>。
          *
          * <p>不记的话，床朝北摆（伙伴落在上一列）这类路径上重新登记的列永远不会再被释放——
          * 供给层的 outstandingDemands 随已处理列数增长，窗口有界性被破坏（见 releaseSegment）。</p>
@@ -2963,13 +2964,16 @@ public final class ServerProjectionRegistry {
             this.itemCostResolver = itemCostResolver;
             this.escrow = escrow;
             this.settled = settled;
-            this.segments = new SegmentGrid(bounds);
-            // 窗口 = min(足迹列数, 1 段列 + 1 有限伙伴列)。Q15 已在配置加载时校验 maxResidentChunks >= 2；
-            // 段是"一个区块列 × 16 个 Y 层"，一个安装组至多再引入一个伙伴列。
+            // 片形状在本次运行构造时冻结，防止中途改变 ordinal/组归属。配置每 tick 仍生效，
+            // 但本 run 的闭包 floor 保留到释放：普通薄片本列+四邻列至多5，低配置单格至多2。
+            // 下一 run 按最新配置选择片形状，不能声称在途调低后立即只持有新上限的列。
+            boolean singleCell = ServerPlacementConfig.getMaxResidentChunks() < 5;
+            this.segments = new LayerSliceGrid(bounds, projection.getLayer(), singleCell);
+            // 有限组均为相邻一对：普通片闭包只达本列及四个水平邻列，单格只达一个伙伴列。
             long footprintColumns =
                 ((long) bounds.maxChunkX() - bounds.minChunkX() + 1L)
                     * ((long) bounds.maxChunkZ() - bounds.minChunkZ() + 1L);
-            this.windowColumns = (int) Math.max(1L, Math.min(footprintColumns, 2L));
+            this.windowColumns = (int) Math.max(1L, Math.min(footprintColumns, singleCell ? 2L : 5L));
             this.chunks = PlacementChunkGate.openWindow(world, bounds, windowColumns);
             // **受理即建首段**：段游标从"尚无当前段"进入第 0 段。段网格由 bounds 推出，因此下标 0
             // 必然存在；此后每次 RELEASE 进入下一段（segmentOrdinal + 1）。
@@ -3114,12 +3118,12 @@ public final class ServerProjectionRegistry {
 
         /** @return 段序号 {@code next} 是否存在（段网格由 bounds 推出，因此下标即有效段） */
         private boolean hasSegment(long next) {
-            return next >= 0L && next < segments.segmentCount();
+            return next >= 0L && next < segments.sliceCount();
         }
 
         private void enterSegment(long ordinal) {
             segmentOrdinal = ordinal;
-            segment = segments.segment(ordinal);
+            segment = segments.slice(ordinal);
             cellIndex = 0L;
             pass = 0;
             if (!pendingUnits.isEmpty()) {
@@ -3261,7 +3265,10 @@ public final class ServerProjectionRegistry {
          * @return false 表示已按硬失败收口，调用方必须立即返回
          */
         private boolean prepareUnit(Unit unit) throws IOException {
+            if (!unitReady(unit)) return false;
             PlacementSlot anchorSlot = slot(unit.anchorIndex);
+            validateTileEntityData(anchorSlot);
+            if (unit.partnerIndex >= 0L) validateTileEntityData(slot(unit.partnerIndex));
             int ax = worldX(unit.anchorIndex);
             int ay = worldY(unit.anchorIndex);
             int az = worldZ(unit.anchorIndex);
@@ -3411,6 +3418,14 @@ public final class ServerProjectionRegistry {
             enterPhase(Stage.VERIFY);
         }
 
+        /** 几何拥有者未必是规范锚点；任何整组读写之前先登记并等齐两列。 */
+        private boolean unitReady(Unit unit) {
+            boolean ready = chunkReady(worldX(unit.anchorIndex), worldZ(unit.anchorIndex));
+            if (unit.partnerIndex >= 0L) ready &= chunkReady(worldX(unit.partnerIndex), worldZ(unit.partnerIndex));
+            if (!ready) stalled = true;
+            return ready;
+        }
+
         /** 首副作用前收费；同一凭据跨 APPLY/FINALIZE，整组结果提交后才释放。 */
         private boolean writeUnit(Unit unit, boolean finalizePass) {
             activeUnit = unit;
@@ -3422,10 +3437,7 @@ public final class ServerProjectionRegistry {
                 int px = unit.partnerIndex < 0L ? ax : worldX(unit.partnerIndex);
                 int py = unit.partnerIndex < 0L ? ay : worldY(unit.partnerIndex);
                 int pz = unit.partnerIndex < 0L ? az : worldZ(unit.partnerIndex);
-                if (unit.partnerIndex >= 0L && !chunkReady(px, pz)) {
-                    stalled = true;
-                    return false;
-                }
+                if (!unitReady(unit)) return false;
                 PlacementSlot anchorSlot = slot(unit.anchorIndex);
                 PlacementSlot partnerSlot = unit.partnerIndex < 0L ? null : slot(unit.partnerIndex);
                 boolean anchorNeeds = !matchesDesired(anchorSlot, ax, ay, az, true);
@@ -3590,10 +3602,11 @@ public final class ServerProjectionRegistry {
                     stalled = true;
                     return;
                 }
-                // 只做瞬时只读核对：漂移记 warning / 待补建，不修写、不终止后段、不再次收费
-                if (!matchesDesired(slot, x, y, z, false)) {
-                    driftedSlots++;
-                    addWarningSample("drift after install at " + x + "," + y + "," + z);
+                Unit unit = unitAt(index, slot, x, y, z);
+                if (unit != null && !unit.incomplete) {
+                    if (!unitReady(unit)) return;
+                    verifyMember(unit.anchorIndex);
+                    if (unit.partnerIndex >= 0L) verifyMember(unit.partnerIndex);
                 }
                 cellIndex++;
                 processed++;
@@ -3609,16 +3622,35 @@ public final class ServerProjectionRegistry {
 
         // ── NOTIFY（尽力而为） ──────────────────────────────────────────────────────────
 
-        private void notifySegment(int budget) {
+        /** 重新按本片唯一拥有者推导闭包，不依赖已结算即销毁的收费凭据或全域 visited。 */
+        private void verifyMember(long index) {
+            int x = worldX(index), y = worldY(index), z = worldZ(index);
+            if (!matchesDesired(slot(index), x, y, z, false)) {
+                driftedSlots++;
+                addWarningSample("drift after install at " + x + "," + y + "," + z);
+            }
+        }
+
+        private void notifyMember(long index) {
+            int x = worldX(index), z = worldZ(index);
+            if (chunks.loaded(x, z)) world.markBlockForUpdate(x, worldY(index), z);
+        }
+
+        private void notifySegment(int budget) throws IOException {
             long limit = segment.cellCount();
             long processed = 0L;
             while (cellIndex < limit && processed < budget && workBudget.tryStartCell()) {
                 int x = segment.worldX(cellIndex);
                 int y = segment.worldY(cellIndex);
                 int z = segment.worldZ(cellIndex);
-                // 尽力而为：不主动邻居物理激活，不为刷新同步加载
-                if (chunks.loaded(x, z)) {
-                    world.markBlockForUpdate(x, y, z);
+                long index = domainIndex(x, y, z);
+                PlacementSlot slot = slot(index);
+                if (slot.isSupported() && passMatches(slot)) {
+                    Unit unit = unitAt(index, slot, x, y, z);
+                    if (unit != null && !unit.incomplete) {
+                        notifyMember(unit.anchorIndex);
+                        if (unit.partnerIndex >= 0L) notifyMember(unit.partnerIndex);
+                    }
                 }
                 cellIndex++;
                 processed++;
@@ -3645,24 +3677,15 @@ public final class ServerProjectionRegistry {
 
             long next = segmentOrdinal + 1L;
             boolean hasNext = hasSegment(next);
-            boolean nextSharesColumn = hasNext && segments.segment(next).sharesColumnWith(finished);
-            if (!nextSharesColumn) {
-                // 本列的最后使用：逐列 release 并移除 held（有界性的第一落点）
-                chunks.releaseColumn(finished.minWorldX(), finished.minWorldZ());
-            }
-            // **朝后伙伴列由本段归还**（有界性的第二落点）：它们在段序上已经过去，不会再有"自己的
-            // RELEASE"来释放——床朝北摆时伙伴落在上一列（-Z）就是这条路径；重新登记后再无 releaseColumn
-            // 指向它，直到整轮 releaseAll，outstandingDemands 因此随已处理列数增长。
-            // 朝前列（+X/+Z 伙伴）留给它自己的段：提前释放只会造成"卸了又装"。
-            for (Long touched : touchedColumns) {
-                int chunkX = (int) (touched.longValue() >> 32);
-                int chunkZ = (int) touched.longValue();
-                if (chunkX == finished.segX() && chunkZ == finished.segZ()) {
-                    continue;
-                }
-                if (chunkZ < finished.segZ() || (chunkZ == finished.segZ() && chunkX < finished.segX())) {
-                    chunks.releaseColumn(chunkX << 4, chunkZ << 4);
-                }
+            // 本片全部组已结算；按供块记账列序归还整个闭包，未来层可重新登记。
+            List<Long> orderedColumns = new ArrayList<Long>(touchedColumns);
+            orderedColumns.sort((left, right) -> {
+                int z = Integer.compare((int) left.longValue(), (int) right.longValue());
+                return z != 0 ? z : Integer.compare((int) (left.longValue() >> 32),
+                    (int) (right.longValue() >> 32));
+            });
+            for (Long column : orderedColumns) {
+                chunks.releaseColumn((int) (column.longValue() >> 32) << 4, (int) column.longValue() << 4);
             }
             if (hasNext) {
                 enterSegment(next);
@@ -3810,7 +3833,7 @@ public final class ServerProjectionRegistry {
         }
 
         /**
-         * @return 本格的安装单元；{@code null} 表示本格不是单元锚点（非锚点组员，由锚点所在段拥有）
+         * @return 本格的安装单元；{@code null} 表示本格不是本次遍历最早组员（组由最早成员所在工作片拥有）
          */
         private Unit unitAt(long index, PlacementSlot slot, int x, int y, int z) throws IOException {
             AssemblyGroup group = cursor.groupOf(index);
@@ -3821,10 +3844,10 @@ public final class ServerProjectionRegistry {
                 // 裁域后残缺：宽松模式整组跳过并计数，STRICT 硬失败（绝不只写一半）
                 return new Unit(index, -1L, true);
             }
-            if (!group.isAnchor()) {
-                return null;
-            }
-            return new Unit(index, cursor.partnerDomainIndex(index), false);
+            long partner = cursor.partnerDomainIndex(index);
+            if (segments.compare(x, y, z, worldX(partner), worldY(partner), worldZ(partner)) > 0) return null;
+            // 几何上最早的成员拥有安装权；成本与组内写入顺序始终归规范锚点。
+            return group.isAnchor() ? new Unit(index, partner, false) : new Unit(partner, index, false);
         }
 
         // ── 观测 ─────────────────────────────────────────────────────────────────────
@@ -3910,7 +3933,8 @@ public final class ServerProjectionRegistry {
             if (stage == Stage.DONE) {
                 return new RunSnapshot(runIdentity(), runPhaseOf(lifecycle.stage()), null,
                     segmentOrdinal, releasedSlots, cursor.getVolume(), RunWait.NONE, 0L, counters(),
-                    warnings(), firstFailure == null ? ResultDetail.none() : firstFailure, revision);
+                    warnings(), firstFailure == null ? ResultDetail.none() : firstFailure, revision,
+                    projection.getLayer(), segments.layerOrdinal(segmentOrdinal));
             }
             return new RunSnapshot(
                 runIdentity(),
@@ -3924,7 +3948,7 @@ public final class ServerProjectionRegistry {
                 counters(),
                 warnings(),
                 firstFailure == null ? ResultDetail.none() : firstFailure,
-                revision);
+                revision, projection.getLayer(), segments.layerOrdinal(segmentOrdinal));
         }
 
         private static Status rejectionStatus(Throwable failure) {

@@ -12,6 +12,7 @@ import static org.junit.Assert.assertTrue;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
@@ -19,6 +20,7 @@ import java.util.Set;
 import org.junit.Test;
 
 import club.heiqi.qz_architect.blueprint.placement.PlacementMode;
+import club.heiqi.qz_architect.blueprint.placement.LayerOrder;
 import club.heiqi.qz_architect.blueprint.projection.BudgetStatus;
 import club.heiqi.qz_architect.blueprint.projection.ProjectionState;
 import club.heiqi.qz_architect.blueprint.projection.SupplyMode;
@@ -36,6 +38,7 @@ import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.RunOutcome;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.RunPhase;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.RunSnapshot;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.RunWait;
+import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.RunWarnings;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.ProjectionBox;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.ProjectionReadout;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.ExpectedActual;
@@ -751,6 +754,41 @@ public class BlueprintPlacementProtocolTest {
      * 于是"帧说自己带了什么"与"实际解出什么"分叉。</p>
      */
     @Test
+    public void sixLayerDirectionsSurviveCreateViewAndRealtime() throws Exception {
+        for (int a = 0; a < 3; a++) for (LayerOrder.Direction d : LayerOrder.Direction.values()) {
+            LayerOrder order = new LayerOrder(a, d);
+            CreateIntent intent = new CreateIntent(1L, 0, -17, 32, 15, false, PlacementMode.STRICT,
+                OrthogonalTransform.identity(), new byte[32], 1L, order);
+            CreateIntent decoded = BlueprintPlacementProtocol.decodeCreate(BlueprintPlacementProtocol.encodeCreate(intent));
+            assertTrue(decoded.getLayerOrder().equals(order));
+            assertTrue(decoded.toCreateRequest(new byte[1]).getLayerOrder().equals(order));
+            RunIdentity id = new RunIdentity(7, 1L, Operation.BUILD.getCode(), 1L);
+            RunSnapshot run = new RunSnapshot(id, RunPhase.INSTALLING, null, 2147483648L, 1L, 10L,
+                RunWait.NONE, 0L, RunCounters.unknown(), RunWarnings.none(), ResultDetail.none(), 2L, order, 12L);
+            byte[] bytes = BlueprintPlacementProtocol.encodeProgressPayload(run);
+            assertTrue(bytes.length <= BlueprintPlacementProtocol.PROGRESS_PAYLOAD_MAX_BYTES);
+            RunSnapshot copy = BlueprintPlacementProtocol.decodeProgressPayload(bytes);
+            assertTrue(copy.getLayerOrder().equals(order) && copy.getLayerIndex() == 12L && copy.getSegmentIndex() == 2147483648L);
+            ProjectionReadout row = new ProjectionReadout(1L, "owner", ProjectionState.BUILDING, 0, -17, 32, 15,
+                null, OrthogonalTransform.identity(), 1L, 10L, false, Collections.<ProjectionReadout.MaterialLine>emptyList(),
+                run, null, id, true, null, 0L, BudgetStatus.UNKNOWN, 0L, 0L, 0L,
+                DemandStatus.UNKNOWN, Collections.<SupplySnapshot>emptyList(), order);
+            ProjectionReadout restored = BlueprintPlacementProtocol.decodeView(BlueprintPlacementProtocol.encodeView(
+                new View(Collections.singletonList(row), 3L))).getProjections().get(0);
+            assertTrue(restored.getLayerOrder().equals(order) && restored.getRun().getLayerIndex() == 12L);
+            byte[] invalid = bytes.clone(); invalid[invalid.length - 10] = 3;
+            try { BlueprintPlacementProtocol.decodeProgressPayload(invalid); throw new AssertionError("非法轴未拒绝"); }
+            catch (java.io.IOException expected) { }
+            invalid = bytes.clone(); invalid[invalid.length - 9] = 2;
+            try { BlueprintPlacementProtocol.decodeProgressPayload(invalid); throw new AssertionError("非法方向未拒绝"); }
+            catch (java.io.IOException expected) { }
+            try { BlueprintPlacementProtocol.decodeProgressPayload(Arrays.copyOf(bytes, bytes.length + 1));
+                throw new AssertionError("尾随字节未拒绝"); }
+            catch (java.io.IOException expected) { }
+        }
+    }
+
+    @Test
     public void viewRunFlagsRejectContradictoryCombinations() throws Exception {
         ProjectionReadout identityOnly = new ProjectionReadout(
             9L, "owner", ProjectionState.BUILDING, 0, 0, 64, 0, null,
@@ -760,7 +798,7 @@ public class BlueprintPlacementProtocolTest {
         byte[] frame = BlueprintPlacementProtocol.encodeView(
             new View(java.util.Collections.singletonList(identityOnly), 1L));
         // 身份是这一项的最后一段（正文 24 字节），标志位紧在它之前
-        int flagsAt = frame.length - 27;
+        int flagsAt = frame.length - 29;
         assertEquals(4, frame[flagsAt]);
         byte[] contradictory = frame.clone();
         contradictory[flagsAt] = (byte) 3; // HAS_RUN | HAS_OUTCOME：两个分支同时声明
@@ -1130,11 +1168,11 @@ public class BlueprintPlacementProtocolTest {
         BlueprintPlacementProtocol.decodeView(frame);
 
         byte[] tooMany = frame.clone();
-        tooMany[tooMany.length - 17] = (byte) (BlueprintPlacementProtocol.RunWarnings.MAX_SAMPLES + 1);
+        tooMany[tooMany.length - 20] = (byte) (BlueprintPlacementProtocol.RunWarnings.MAX_SAMPLES + 1);
         assertThrows(IOException.class, () -> BlueprintPlacementProtocol.decodeView(tooMany));
 
         byte[] badFlag = frame.clone();
-        badFlag[badFlag.length - 16] = (byte) 2;
+        badFlag[badFlag.length - 19] = (byte) 2;
         assertThrows(IOException.class, () -> BlueprintPlacementProtocol.decodeView(badFlag));
     }
 
@@ -1329,7 +1367,7 @@ public class BlueprintPlacementProtocolTest {
         byte[] frame = BlueprintPlacementProtocol.encodeView(new View(java.util.Collections.singletonList(
             budgetReadout(BudgetStatus.PARTIAL, 7L, 19L, 101L)), 1L));
         // 空材料、无责任、无运行：状态后为三个 long，再接责任与运行两个标志。
-        int statusAt = frame.length - 4 - 3 * Long.BYTES - 1;
+        int statusAt = frame.length - 4 - 3 * Long.BYTES - 3;
         byte[] invalidStatus = frame.clone();
         invalidStatus[statusAt] = (byte) 255;
         assertThrows(IOException.class, () -> BlueprintPlacementProtocol.decodeView(invalidStatus));

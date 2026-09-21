@@ -97,6 +97,36 @@ public class BudgetComputationTest {
         copyRegistry(Item.itemRegistry, savedItems);
     }
 
+    /** 改变施工方向不改变预算身份和贡献，已算前缀可继续而不重复计价。 */
+    @Test
+    public void layerDirectionDoesNotInvalidateOrDuplicateBudgetContributions() throws Exception {
+        price(false, null);
+        Blueprint blueprint = blueprint(state(), state());
+        Projection projection = projection(blueprint);
+        BudgetEnvironment environment = new BudgetEnvironment();
+        begin(projection, environment, 2L);
+        BudgetComputation computation = computation(projection, blueprint, environment);
+        assertTrue(computation.step(0L));
+        long generation = projection.getBudget().getGeneration();
+        String identity = projection.getBudget().getIdentity();
+        for (int axis = 0; axis < 3; axis++) {
+            for (club.heiqi.qz_architect.blueprint.placement.LayerOrder.Direction direction
+                : club.heiqi.qz_architect.blueprint.placement.LayerOrder.Direction.values()) {
+                projection.moveTo(0, 64, 0, projection.getTransform(),
+                    new club.heiqi.qz_architect.blueprint.placement.LayerOrder(axis, direction), null);
+                BudgetEnvironment.Snapshot current = environment.current();
+                assertEquals(identity, BudgetIdentity.create(projection.getQzbpDigest(), projection.getTransform(),
+                    current.policy, current.fingerprint));
+                assertEquals(generation, projection.getBudget().getGeneration());
+                assertEquals(1L, projection.getManifest().needOf(KEY));
+            }
+        }
+        assertTrue(computation.step(0L));
+        assertEquals(BudgetStatus.VALID, projection.getBudget().getStatus());
+        assertEquals(2L, projection.getManifest().needOf(KEY));
+        assertEquals(generation, projection.getBudget().getGeneration());
+    }
+
     @Test
     public void boundedPrefixCheckpointResumesExactlyOnceAndKeepsTheBalance() throws Exception {
         price(false, null);

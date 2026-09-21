@@ -650,7 +650,7 @@ public final class ClientBlueprintPlacementController {
                 session.getPlacementMode(),
                 session.getTransform(),
                 BlueprintDigest.sha256(qzbp),
-                qzbp.length);
+                qzbp.length, session.getLayerOrder());
             pendingUpload = new PendingBlueprintUpload(intent, qzbp, System.currentTimeMillis());
             BlueprintPlacementNetwork.sendCreateIntent(intent);
         } catch (RuntimeException failure) {
@@ -1067,7 +1067,7 @@ public final class ClientBlueprintPlacementController {
             header.getSizeX(),
             header.getSizeY(),
             header.getSizeZ(),
-            ClientFeedback.describe("qz_architect.placement.layer_order.disabled")));
+            describeLayerOrder(session.getLayerOrder())));
     }
 
     /**
@@ -1358,6 +1358,11 @@ public final class ClientBlueprintPlacementController {
         } else if (progressState.isRequestPending()) {
             text = ClientFeedback.describe("qz_architect.placement.progress.requested", Long.valueOf(currentProjectionId));
         }
+        if (reading != null && reading.getLayerOrder() != null) {
+            text += " · " + describeLayerOrder(reading.getLayerOrder()) + " · "
+                + ClientFeedback.describe("qz_architect.placement.layer_order.progress",
+                    Long.valueOf(reading.getLayerIndex() + 1L));
+        }
         setIfChanged(buildProgressLine, text);
     }
 
@@ -1604,6 +1609,23 @@ public final class ClientBlueprintPlacementController {
      *
      * @return 是否允许继续；false 表示已被拦下（本方法负责给出反馈）
      */
+    public void setLayerOrder(int axis, boolean descending) {
+        if (!requireEditableSession()) return;
+        session.setLayerOrder(new club.heiqi.qz_architect.blueprint.placement.LayerOrder(axis, descending
+            ? club.heiqi.qz_architect.blueprint.placement.LayerOrder.Direction.DESCENDING
+            : club.heiqi.qz_architect.blueprint.placement.LayerOrder.Direction.ASCENDING));
+        refreshWorldModeLine();
+        refreshScreen("qz_architect.placement.status.ready");
+    }
+
+    public static String describeLayerOrder(club.heiqi.qz_architect.blueprint.placement.LayerOrder order) {
+        return ClientFeedback.describe("qz_architect.placement.layer_order.value",
+            new String[] { "X", "Y", "Z" }[order.getAxis()],
+            ClientFeedback.describe(order.getDirection()
+                == club.heiqi.qz_architect.blueprint.placement.LayerOrder.Direction.ASCENDING
+                ? "qz_architect.placement.layer_order.ascending" : "qz_architect.placement.layer_order.descending"));
+    }
+
     private boolean requireEditableSession() {
         if (session == null) {
             return false;

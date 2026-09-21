@@ -17,6 +17,7 @@ import java.util.Objects;
 import java.util.UUID;
 
 import club.heiqi.qz_architect.blueprint.placement.PlacementMode;
+import club.heiqi.qz_architect.blueprint.placement.LayerOrder;
 import club.heiqi.qz_architect.blueprint.projection.BudgetStatus;
 import club.heiqi.qz_architect.blueprint.projection.ProjectionState;
 import club.heiqi.qz_architect.blueprint.projection.SupplyMode;
@@ -265,6 +266,7 @@ public final class BlueprintPlacementProtocol {
         private final boolean force;
         private final PlacementMode mode;
         private final OrthogonalTransform transform;
+        private final LayerOrder layerOrder;
         private final byte[] qzbp;
 
         /**
@@ -288,6 +290,19 @@ public final class BlueprintPlacementProtocol {
             PlacementMode mode,
             OrthogonalTransform transform,
             byte[] qzbp) {
+            this(requestId, dimension, originX, originY, originZ, force, mode, transform, qzbp, LayerOrder.DEFAULT);
+        }
+
+        public CreateRequest(
+            long requestId,
+            int dimension,
+            int originX,
+            int originY,
+            int originZ,
+            boolean force,
+            PlacementMode mode,
+            OrthogonalTransform transform,
+            byte[] qzbp, LayerOrder layerOrder) {
             if (requestId <= 0L) {
                 throw new IllegalArgumentException("Create request id must be positive: " + requestId);
             }
@@ -299,8 +314,11 @@ public final class BlueprintPlacementProtocol {
             this.force = force;
             this.mode = Objects.requireNonNull(mode, "mode");
             this.transform = Objects.requireNonNull(transform, "transform");
+            this.layerOrder = Objects.requireNonNull(layerOrder, "layerOrder");
             this.qzbp = Objects.requireNonNull(qzbp, "qzbp").clone();
         }
+
+        public LayerOrder getLayerOrder() { return layerOrder; }
 
         public long getRequestId() {
             return requestId;
@@ -361,6 +379,7 @@ public final class BlueprintPlacementProtocol {
         private final boolean force;
         private final PlacementMode mode;
         private final OrthogonalTransform transform;
+        private final LayerOrder layerOrder;
         private final byte[] digest;
         private final long totalBytes;
 
@@ -387,6 +406,20 @@ public final class BlueprintPlacementProtocol {
             OrthogonalTransform transform,
             byte[] digest,
             long totalBytes) {
+            this(requestId, dimension, originX, originY, originZ, force, mode, transform, digest, totalBytes, LayerOrder.DEFAULT);
+        }
+
+        public CreateIntent(
+            long requestId,
+            int dimension,
+            int originX,
+            int originY,
+            int originZ,
+            boolean force,
+            PlacementMode mode,
+            OrthogonalTransform transform,
+            byte[] digest,
+            long totalBytes, LayerOrder layerOrder) {
             if (requestId <= 0L) {
                 throw new IllegalArgumentException("Create request id must be positive: " + requestId);
             }
@@ -401,9 +434,12 @@ public final class BlueprintPlacementProtocol {
             this.force = force;
             this.mode = Objects.requireNonNull(mode, "mode");
             this.transform = Objects.requireNonNull(transform, "transform");
+            this.layerOrder = Objects.requireNonNull(layerOrder, "layerOrder");
             this.digest = requireDigest(digest);
             this.totalBytes = totalBytes;
         }
+
+        public LayerOrder getLayerOrder() { return layerOrder; }
 
         public long getRequestId() {
             return requestId;
@@ -464,7 +500,7 @@ public final class BlueprintPlacementProtocol {
                     + (qzbp == null ? "null" : Integer.valueOf(qzbp.length)) + " != " + totalBytes);
             }
             return new CreateRequest(
-                requestId, dimension, originX, originY, originZ, force, mode, transform, qzbp);
+                requestId, dimension, originX, originY, originZ, force, mode, transform, qzbp, layerOrder);
         }
     }
 
@@ -1336,6 +1372,9 @@ public final class BlueprintPlacementProtocol {
 
     public static final class ProjectionReadout {
 
+        private final LayerOrder layerOrder;
+        public LayerOrder getLayerOrder() { return layerOrder; }
+
         /** 一条材料读数：注册名 + 损害值 + 是否 NBT 匹配 + 需要量 + 容器存量。 */
         public static final class MaterialLine {
 
@@ -1585,6 +1624,20 @@ public final class BlueprintPlacementProtocol {
             boolean budgetEnabled, UUID closingRecipient, long closingRequestId,
             BudgetStatus budgetStatus, long generation, long scannedPrefix, long expectedVolume,
             DemandStatus demandStatus, List<SupplySnapshot> supplies) {
+            this(id, ownerName, state, dimension, originX, originY, originZ, box, transform, done, total,
+                truncated, materials, run, outcome, identity, budgetEnabled, closingRecipient, closingRequestId,
+                budgetStatus, generation, scannedPrefix, expectedVolume, demandStatus, supplies, LayerOrder.DEFAULT);
+        }
+
+        public ProjectionReadout(
+            long id, String ownerName, ProjectionState state, int dimension,
+            int originX, int originY, int originZ, ProjectionBox box, OrthogonalTransform transform,
+            long done, long total, boolean truncated, List<MaterialLine> materials,
+            RunSnapshot run, RunOutcome outcome, RunIdentity identity,
+            boolean budgetEnabled, UUID closingRecipient, long closingRequestId,
+            BudgetStatus budgetStatus, long generation, long scannedPrefix, long expectedVolume,
+            DemandStatus demandStatus, List<SupplySnapshot> supplies, LayerOrder layerOrder) {
+            this.layerOrder = Objects.requireNonNull(layerOrder, "layerOrder");
             this.demandStatus = Objects.requireNonNull(demandStatus, "demandStatus");
             if (supplies.size() > SupplyMode.values().length) {
                 throw new IllegalArgumentException("Too many supply snapshots");
@@ -2236,6 +2289,11 @@ public final class BlueprintPlacementProtocol {
      */
     public static final class RunSnapshot {
 
+        private final LayerOrder layerOrder;
+        private final long layerIndex;
+        public LayerOrder getLayerOrder() { return layerOrder; }
+        public long getLayerIndex() { return layerIndex; }
+
         private final RunIdentity identity;
         private final RunPhase phase;
         private final ProgressStage stage;
@@ -2294,6 +2352,29 @@ public final class BlueprintPlacementProtocol {
             RunWarnings warnings,
             ResultDetail firstFailure,
             long revision) {
+            this(identity, phase, stage, segmentIndex, done, total, wait, waitedMillis, counters, warnings,
+                firstFailure, revision, null, -1L);
+        }
+
+        public RunSnapshot(
+            RunIdentity identity,
+            RunPhase phase,
+            ProgressStage stage,
+            long segmentIndex,
+            long done,
+            long total,
+            RunWait wait,
+            long waitedMillis,
+            RunCounters counters,
+            RunWarnings warnings,
+            ResultDetail firstFailure,
+            long revision, LayerOrder layerOrder, long layerIndex) {
+            if (layerOrder == null ? layerIndex != -1L : layerIndex < 0L
+                || identity.getOperation() != Operation.BUILD.getCode()) {
+                throw new IllegalArgumentException("Invalid build layer progress");
+            }
+            this.layerOrder = layerOrder;
+            this.layerIndex = layerIndex;
             if (revision <= 0L) {
                 // 同 View：正值域是与 0（"不携带观测水位"）和 -1（客户端哨兵）划开的协议约定，
                 // 不是"0 比 -1 更旧"的算术结论（0 > -1，那条解释不成立）
@@ -2495,6 +2576,7 @@ public final class BlueprintPlacementProtocol {
         output.write(intent.getTransform().toByteArray());
         output.write(intent.getDigest());
         output.writeLong(intent.getTotalBytes());
+        writeLayerOrder(output, intent.getLayerOrder());
         output.flush();
         return bytes.toByteArray();
     }
@@ -2521,10 +2603,11 @@ public final class BlueprintPlacementProtocol {
             OrthogonalTransform transform = OrthogonalTransform.decode(matrix);
             byte[] digest = readDigest(input);
             long totalBytes = input.readLong();
+            LayerOrder layerOrder = readLayerOrder(input);
             requireEof(input);
             return new CreateIntent(
                 requestId, dimension, originX, originY, originZ, forceCode == 1, mode, transform, digest,
-                totalBytes);
+                totalBytes, layerOrder);
         } catch (IllegalArgumentException failure) {
             throw new IOException("Projection create frame carries an invalid transform or mode", failure);
         }
@@ -2910,6 +2993,7 @@ public final class BlueprintPlacementProtocol {
                     writeRunOutcome(output, supply.getOutcome());
                 }
             }
+            writeLayerOrder(output, readout.getLayerOrder());
         }
         output.flush();
         return bytes.toByteArray();
@@ -3042,7 +3126,7 @@ public final class BlueprintPlacementProtocol {
                     id, ownerName, state, dimension, originX, originY, originZ, box,
                     transform, done, total, truncated, materials, run, outcome, identity,
                     budgetEnabled, closingRecipient, closingRequestId,
-                    budgetStatus, generation, scannedPrefix, expectedVolume, demandStatus, supplies));
+                    budgetStatus, generation, scannedPrefix, expectedVolume, demandStatus, supplies, readLayerOrder(input)));
             } catch (IllegalArgumentException invalid) {
                 throw new IOException("Projection readout is invalid", invalid);
             }
@@ -3435,6 +3519,18 @@ public final class BlueprintPlacementProtocol {
      * @param withFirstFailure 是否带上首失败载荷：视图项带（可靠通道），realtime 进度不带
      *                         ——可丢帧的读数不承担"必须到达"的语义，首失败只走可靠通道
      */
+    private static void writeLayerOrder(DataOutputStream output, LayerOrder order) throws IOException {
+        output.writeByte(order.getAxis());
+        output.writeByte(order.getDirection() == LayerOrder.Direction.ASCENDING ? 0 : 1);
+    }
+
+    private static LayerOrder readLayerOrder(DataInputStream input) throws IOException {
+        int axis = input.readUnsignedByte();
+        int direction = readFlag(input, "layer direction");
+        if (axis > 2) throw new IOException("Invalid layer axis: " + axis);
+        return new LayerOrder(axis, direction == 0 ? LayerOrder.Direction.ASCENDING : LayerOrder.Direction.DESCENDING);
+    }
+
     private static void writeRunSnapshot(
         DataOutputStream output, RunSnapshot snapshot, boolean withFirstFailure) throws IOException {
         // 修订号先写：它是两条通道共用的水位，客户端在解析其余字段之前就能判断这条读数要不要采纳
@@ -3453,6 +3549,11 @@ public final class BlueprintPlacementProtocol {
         writeWarnings(output, snapshot.getWarnings(), withFirstFailure);
         if (withFirstFailure) {
             writeDetailPayload(output, snapshot.getFirstFailure());
+        }
+        output.writeBoolean(snapshot.getLayerOrder() != null);
+        if (snapshot.getLayerOrder() != null) {
+            writeLayerOrder(output, snapshot.getLayerOrder());
+            output.writeLong(snapshot.getLayerIndex());
         }
     }
 
@@ -3474,9 +3575,11 @@ public final class BlueprintPlacementProtocol {
         RunCounters counters = readCounters(input);
         RunWarnings warnings = readWarnings(input, withFirstFailure);
         ResultDetail firstFailure = withFirstFailure ? readDetailPayload(input) : ResultDetail.none();
+        LayerOrder layerOrder = readFlag(input, "layer progress") == 1 ? readLayerOrder(input) : null;
+        long layerIndex = layerOrder == null ? -1L : input.readLong();
         try {
             return new RunSnapshot(identity, phase, stage, segmentIndex, done, total,
-                wait, waitedMillis, counters, warnings, firstFailure, revision);
+                wait, waitedMillis, counters, warnings, firstFailure, revision, layerOrder, layerIndex);
         } catch (IllegalArgumentException invalid) {
             throw new IOException("Projection run snapshot is invalid", invalid);
         }

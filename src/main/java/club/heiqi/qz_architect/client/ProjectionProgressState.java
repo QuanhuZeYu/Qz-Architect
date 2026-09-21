@@ -811,7 +811,7 @@ public final class ProjectionProgressState {
             row.getDone(), row.getTotal(), row.isTruncated(), row.getMaterials(), row.getRun(), row.getOutcome(),
             row.getIdentity(), row.isBudgetEnabled(), row.getClosingRecipient(), row.getClosingRequestId(),
             row.getBudgetStatus(), row.getBudgetGeneration(), row.getBudgetScannedPrefix(), row.getBudgetExpectedVolume(),
-            row.getDemandStatus(), supplies);
+            row.getDemandStatus(), supplies, row.getLayerOrder());
         return track.composedReadout;
     }
 

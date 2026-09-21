@@ -1589,13 +1589,15 @@ public class PlacementPlatformWiringTest {
         assertEquals("前置：填充必须被受理", Status.SUCCESS, accepted.status());
         assertEquals("前置：受理时把 BUILDING 落盘", ProjectionState.BUILDING,
             ProjectionStore.loadAll(dir).get(0).getState());
+        // 主动制造真实运行失效，不依赖纯 JVM 注册表偶然为空或平台空气常量的初始化顺序。
+        player.isDead = true;
 
         for (int tick = 0; tick < 64; tick++) {
             manager().onServerTick(tick());
         }
 
         ProjectionState inMemory = projectionsOf(manager()).get(Long.valueOf(id)).getState();
-        assertFalse("前置：建造必须以失败收口（纯 JVM 无方块注册表）",
+        assertFalse("前置：玩家死亡后建造必须以失败收口",
             inMemory == ProjectionState.BUILDING);
         assertEquals("终态必须落盘：磁盘状态要与内存一致",
             inMemory, ProjectionStore.loadAll(dir).get(0).getState());

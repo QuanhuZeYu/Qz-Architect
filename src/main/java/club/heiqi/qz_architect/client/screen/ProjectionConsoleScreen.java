@@ -112,6 +112,7 @@ public final class ProjectionConsoleScreen extends McScreenBridge {
         /** 列表数据源：key = 投影 id（keyed reconcile 据此复用行节点）。 */
         private final Signal<List<SceneVirtualGrid.Item>> rows =
             Signal.create(Collections.<SceneVirtualGrid.Item>emptyList());
+        private final Signal<String> layerOrderSignal = Signal.create("");
         private final Signal<Integer> highlight = Signal.create(Integer.valueOf(-1));
         private final Signal<String> moveTargetSignal = Signal.create("");
         private final Signal<String> failureSignal = Signal.create("");
@@ -193,7 +194,7 @@ public final class ProjectionConsoleScreen extends McScreenBridge {
             SceneScrollContainer.attach(runtime, panel, 2, 10, 0x00000000, 0, content -> {
                 content.appendChild(grid());
                 content.appendChild(materialActions());
-                content.appendChild(section("qz_architect.placement.layer_order.disabled"));
+                appendWrapped(content, layerOrderSignal, SceneThemes.foreground(runtime));
                 SceneNode budget = boundText(budgetSignal, SceneThemes.foreground(runtime), 12, 0);
                 content.appendChild(budget);
                 BlueprintUi.bindWrapping(runtime, content, budget);
@@ -479,6 +480,8 @@ public final class ProjectionConsoleScreen extends McScreenBridge {
             int index = ProjectionConsole.selectedIndex(view, controller.getCurrentProjectionId());
             ProjectionReadout selected = index < 0 ? null : readouts.get(index);
             if (selected != selectedReadout || environmentChanged) {
+                setIfChanged(layerOrderSignal, selected == null ? ""
+                    : ClientBlueprintPlacementController.describeLayerOrder(selected.getLayerOrder()));
                 updateBudget(selected);
             }
             if (highlight.get().intValue() != index) {
@@ -572,6 +575,9 @@ public final class ProjectionConsoleScreen extends McScreenBridge {
                 : ClientFeedback.describe(PlacementStatusKeys.stageKey(run.getStage()));
             return ClientFeedback.describe("qz_architect.placement.run.line.active",
                 ClientFeedback.describe(PlacementStatusKeys.runPhaseKey(run.getPhase())), stage)
+                + (run.getLayerOrder() == null ? "" : " · "
+                    + ClientFeedback.describe("qz_architect.placement.layer_order.progress",
+                        Long.valueOf(run.getLayerIndex() + 1L)))
                 + storageText(run.getWarnings());
         }
 

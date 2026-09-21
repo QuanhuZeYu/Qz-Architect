@@ -29,11 +29,11 @@ import net.minecraft.world.WorldServer;
  * 一直持有到作业收口</b>，每列最多加载一次；代价是驻留量等于足迹本身。</p>
  *
  * <p><b>BUILD 不再走这条足迹策略</b>（2B）：{@link #openWindow(WorldServer, PlacementBounds, int)}
- * 传入活动窗口列数（一个段列 + 至多一个有限伙伴列），段/列用完即
+ * 传入工作片有限组闭包窗口（普通薄片至多五列、单格片至多两列），片收敛后全部列即
  * {@link #releaseColumn(int, int)} 归还，因此驻留量不随已处理段数增长。<b>措辞订正</b>：窗口列数经
  * {@link ChunkSupplyLimits#withResidentCeiling(int)} 传入，而该方法<b>只会抬高</b>配置上限
  * （默认 {@code maxResidentChunks=256}），并不会把上限压低到窗口列数——BUILD 上真正约束驻留的是
- * "逐段归还"，不是供给层的持有限额。配置的 {@code maxResidentChunks} 在 BUILD 与 MOVE / REMOVE 的
+ * "每片按列序归还全部闭包"，不是供给层的持有限额。配置的 {@code maxResidentChunks} 在 BUILD 与 MOVE / REMOVE 的
  * 足迹路径上都不构成有效上限（见 {@code open} / {@code openWindow} 的日志）。</p>
  *
  * <h3>为什么每次触碰都要复检</h3>

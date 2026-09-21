@@ -8,6 +8,7 @@ import club.heiqi.qz_architect.blueprint.model.Blueprint;
 import club.heiqi.qz_architect.blueprint.model.BlueprintHeader;
 import club.heiqi.qz_architect.blueprint.placement.PlacementBounds;
 import club.heiqi.qz_architect.blueprint.placement.PlacementMode;
+import club.heiqi.qz_architect.blueprint.placement.LayerOrder;
 import club.heiqi.qz_architect.blueprint.placement.PlacementScope;
 import club.heiqi.qz_architect.blueprint.transform.OrthogonalTransform;
 import club.heiqi.qz_architect.blueprint.transform.TransformedDimensions;
@@ -38,6 +39,14 @@ public final class ClientPlacementSession {
     private final List<OrthogonalTransform> operations = new ArrayList<OrthogonalTransform>();
     private PlacementMode placementMode = PlacementMode.STRICT;
     private boolean force;
+    private LayerOrder layerOrder = LayerOrder.DEFAULT;
+
+    public LayerOrder getLayerOrder() { return layerOrder; }
+
+    public void setLayerOrder(LayerOrder order) {
+        requireEditable();
+        layerOrder = Objects.requireNonNull(order, "order");
+    }
     private float yawOffset;
     private float pitchOffset;
     private long requestId;
