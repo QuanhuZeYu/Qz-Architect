@@ -375,6 +375,38 @@ public class BlueprintPlacementProtocolTest {
     }
 
     /**
+     * <b>非法 UTF-16 必须在构造时规范化</b>：{@code getBytes(UTF_8)} 会把孤立代理静默写成替换字符，
+     * 若不在构造时过一遍同一套编解码，"对象里的字符串"与"线上往返后的字符串"就是两个值——
+     * 客户端屏幕会与服务端日志给出不同现场。
+     *
+     * <p>同时钉住裁剪的字节模型与写出侧一致：孤立代理按替换后的 1 字节算，而不是按码点区间猜成 3 字节，
+     * 否则一个 491 字节的摘要会被误截并错标 {@code truncated}。</p>
+     */
+    @Test
+    public void expectedActualNormalizesUnpairedSurrogates() throws Exception {
+        String loneSurrogate = "\uD800";
+        ExpectedActual single = ExpectedActual.of(loneSurrogate, null);
+        assertFalse("未超限不得标截断", single.isTruncated());
+        assertEquals("孤立代理必须按写出侧的实际形态规范化", "?", single.getExpected());
+
+        StringBuilder underLimit = new StringBuilder();
+        for (int index = 0; index < 490; index++) {
+            underLimit.append('a');
+        }
+        underLimit.append(loneSurrogate);
+        // 490 个 'a' + 替换后的 1 字节 = 491 字节，远未超限：不得截断、不得丢字符
+        ExpectedActual shortEnough = ExpectedActual.of(underLimit.toString(), null);
+        assertFalse("491 字节的串不得被判超限", shortEnough.isTruncated());
+        assertEquals(491, shortEnough.getExpected().length());
+
+        // 往返后逐字相等：否则客户端看到的与服务端写下的就是两个值
+        Receipt decoded = receiptOf(Receipt.settled(Operation.FILL, Status.PLACEMENT_FAILED, 1L,
+            ResultDetail.failure(new FirstFailure(Status.CONFLICT, ProgressStage.APPLY, shortEnough))));
+        assertEquals(shortEnough.getExpected(),
+            decoded.getDetail().getFailure().getExpectedActual().getExpected());
+    }
+
+    /**
      * <b>畸形帧必须拒收</b>：未知状态位与「没有摘要却标了截断」都是自相矛盾的载荷，
      * 把它们当可信回执读下去，客户端会照着假现场给玩家提示。
      */

@@ -912,21 +912,39 @@ public final class BlueprintPlacementProtocol {
         }
 
         /**
-         * 按 {@link #MAX_SUMMARY_BYTES} <b>码点安全</b>裁剪两侧摘要。
+         * 规范化两侧摘要，再按 {@link #MAX_SUMMARY_BYTES} <b>码点安全</b>裁剪。
          *
-         * <p>用码点累加而不是先 {@code substring} 再假定字节数：后者会切开代理对或多字节序列，
-         * 裁出来的文本既非法（解码侧按严格 UTF-8 校验时会拒帧），字节数也不可控。</p>
+         * <p><b>先规范化、再裁剪</b>：{@code String.getBytes(UTF_8)} 对孤立代理（非法 UTF-16）会静默
+         * 写出替换字符，因此"对象里的字符串"与"线上往返后的字符串"本会不一致——摘要宁可少一个非法码点，
+         * 也不能让服务端日志与客户端屏幕显示成两个值。</p>
+         *
+         * <p>裁剪用码点累加而不是先 {@code substring} 再假定字节数：后者会切开代理对或多字节序列，
+         * 把内容换成替换字符，字节数也不可控。<b>规范化之后</b>每个码点的 UTF-8 宽度才是确定的，
+         * {@link #utf8Width} 与实际写出量一致——反过来，没规范化就把孤立代理按 3 字节估，一个本该
+         * 合格的 511 字节摘要会被误截并错标 {@code truncated}。</p>
          *
          * @param expected 期望侧原文；null 表示未采集
          * @param actual   实际侧原文；null 表示未采集
          * @return 现场载荷
          */
         public static ExpectedActual of(String expected, String actual) {
-            String clippedExpected = clip(expected);
-            String clippedActual = clip(actual);
-            boolean cut = !Objects.equals(clippedExpected, expected)
-                || !Objects.equals(clippedActual, actual);
+            String normalizedExpected = normalize(expected);
+            String normalizedActual = normalize(actual);
+            String clippedExpected = clip(normalizedExpected);
+            String clippedActual = clip(normalizedActual);
+            boolean cut = !Objects.equals(clippedExpected, normalizedExpected)
+                || !Objects.equals(clippedActual, normalizedActual);
             return new ExpectedActual(clippedExpected, clippedActual, cut);
+        }
+
+        /**
+         * 与线上写出侧同一套字节模型：往返一趟 UTF-8，非法的 UTF-16 在这一步变成替换字符。
+         *
+         * <p>不自己写替换映射——{@code getBytes} 用哪个替换字符是实现细节，复刻一份等于给它留第二个
+         * 真源；过一遍编解码就自动与写出侧一致。</p>
+         */
+        private static String normalize(String text) {
+            return text == null ? null : new String(text.getBytes(UTF_8), UTF_8);
         }
 
         /** @return 期望侧；null 表示未采集 */
