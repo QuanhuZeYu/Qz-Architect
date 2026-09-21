@@ -358,7 +358,11 @@ public final class BlueprintPlacementScreen extends McScreenBridge {
                     SceneThemes.mutedForeground(runtime),
                     11,
                     16));
-                content.appendChild(boundText(failureSignal, SceneThemes.warningText(runtime), 12, 18));
+                // 失败行按容器宽折行（与进度行同口径，复用 BlueprintUi 既有能力，不新增抽象）：
+                // 载荷最长是"首码 + 阶段 + 坐标 + 两条 512 字节摘要"，固定行高 + 不换行会把尾部裁掉
+                SceneNode failure = boundText(failureSignal, SceneThemes.warningText(runtime), 12, 0);
+                content.appendChild(failure);
+                BlueprintUi.bindWrapping(runtime, content, failure);
                 content.appendChild(statusCard());
             });
 

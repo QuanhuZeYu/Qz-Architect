@@ -187,7 +187,12 @@ public final class ProjectionConsoleScreen extends McScreenBridge {
                     controller.getBuildProgressLine(), SceneThemes.mutedForeground(runtime), 12, 0);
                 content.appendChild(progress);
                 BlueprintUi.bindWrapping(runtime, content, progress);
-                content.appendChild(boundText(failureSignal, SceneThemes.warningText(runtime), 12, 18));
+                // 失败行与进度行同口径：失败载荷最长可以是"首码 + 阶段 + 坐标 + 两条 512 字节摘要"，
+                // 而面板宽度只有 360..480。固定行高（18）且不换行时，尾部（实际值 / 截断提示）会被
+                // 视口直接裁掉且无法横向查看——诊断信息到达了客户端却读不到，等于没到。
+                SceneNode failure = boundText(failureSignal, SceneThemes.warningText(runtime), 12, 0);
+                content.appendChild(failure);
+                BlueprintUi.bindWrapping(runtime, content, failure);
             });
 
             panel.appendChild(BlueprintUi.rule(runtime, SceneThemes.borderDefault(runtime)));
