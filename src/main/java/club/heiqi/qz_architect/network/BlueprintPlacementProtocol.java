@@ -1078,6 +1078,12 @@ public final class BlueprintPlacementProtocol {
             RunOutcome outcome,
             boolean settled) {
             ResultDetail resolved = detail == null ? ResultDetail.none() : detail;
+            if (run != null && run.getProjectionId() != projectionId) {
+                // 解码侧本来就拒收这种帧；产生侧同样当场拒绝，否则错误只会在对端表现为"整帧被丢弃"，
+                // 与"同帧自相矛盾由构造器强制"的既有做法不对称
+                throw new IllegalArgumentException(
+                    "Receipt run identity must belong to the receipt's own projection");
+            }
             if (outcome != null) {
                 if (run == null || !run.sameRun(outcome.getIdentity())) {
                     throw new IllegalArgumentException(
@@ -1494,33 +1500,39 @@ public final class BlueprintPlacementProtocol {
      * 身份把"这条读数属于哪一次运行"变成可判定的事实，而不是靠时间先后猜。</p>
      *
      * <p><b>比较规则由两端共用</b>：{@code epoch} 不同即"不是同一次服务端会话的读数"，<b>不得互相比较</b>
-     * ——进程重启后序号水位没有可比性；同 {@code epoch} 下按 {@code (batchId, operation)} 判新旧，
-     * 因为同一份投影可以先 BUILD 后 REMOVE，只有 {@code batchId} 分不出这两类运行。</p>
+     * ——进程重启后序号水位没有可比性；同 {@code epoch} 下按 {@code (attempt, operation)} 判新旧，
+     * 因为同一份投影可以先 BUILD 后 REMOVE，只有 {@code attempt} 分不出这两类运行。</p>
+     *
+     * <p><b>{@code attempt} 与填充的批次号是两件事</b>：批次号（{@code OperationRequest.getBatchId()}）
+     * 是<b>幂等键</b>——它回答"这次填充是不是重复投递的旧请求"，因此只对填充存在、由客户端递增；
+     * {@code attempt} 是<b>运行身份</b>——它回答"这条读数属于哪一次运行"，由服务端受理时分配，
+     * 三种操作各有自己的运行。若拿批次号当身份，同一份投影的第二次移除会得到与第一次<b>完全相同</b>
+     * 的身份（两者都没有批次号），旧运行的迟到帧于是又能画到新运行上。</p>
      */
     public static final class RunIdentity {
 
         private final int epoch;
         private final long projectionId;
         private final int operation;
-        private final long batchId;
+        private final long attempt;
 
         /**
          * @param epoch        服务端世代（进程重启即变）
          * @param projectionId 投影 id（必须为正）
          * @param operation    {@link Operation#getCode()}：同一次运行由哪类操作发起
-         * @param batchId      该运行的批次号；FILL 用请求批次，REMOVE / MOVE 为 0（它们不是批式操作）
+         * @param attempt      服务端受理序号：每次运行唯一且为正
          */
-        public RunIdentity(int epoch, long projectionId, int operation, long batchId) {
+        public RunIdentity(int epoch, long projectionId, int operation, long attempt) {
             if (projectionId <= 0L) {
                 throw new IllegalArgumentException("Run identity needs a positive projection id");
             }
-            if (batchId < 0L) {
-                throw new IllegalArgumentException("Run batch id must not be negative: " + batchId);
+            if (attempt <= 0L) {
+                throw new IllegalArgumentException("Run attempt must be positive: " + attempt);
             }
             this.epoch = epoch;
             this.projectionId = projectionId;
             this.operation = operation;
-            this.batchId = batchId;
+            this.attempt = attempt;
         }
 
         public int getEpoch() {
@@ -1535,8 +1547,8 @@ public final class BlueprintPlacementProtocol {
             return operation;
         }
 
-        public long getBatchId() {
-            return batchId;
+        public long getAttempt() {
+            return attempt;
         }
 
         /**
@@ -1548,7 +1560,7 @@ public final class BlueprintPlacementProtocol {
                 && epoch == other.epoch
                 && projectionId == other.projectionId
                 && operation == other.operation
-                && batchId == other.batchId;
+                && attempt == other.attempt;
         }
 
         @Override
@@ -1562,14 +1574,14 @@ public final class BlueprintPlacementProtocol {
             int result = epoch;
             result = 31 * result + (int) (projectionId ^ (projectionId >>> 32));
             result = 31 * result + operation;
-            result = 31 * result + (int) (batchId ^ (batchId >>> 32));
+            result = 31 * result + (int) (attempt ^ (attempt >>> 32));
             return result;
         }
 
         @Override
         public String toString() {
             return "run[epoch=" + epoch + ", projection=" + projectionId
-                + ", operation=" + operation + ", batch=" + batchId + "]";
+                + ", operation=" + operation + ", attempt=" + attempt + "]";
         }
     }
 
@@ -1635,7 +1647,13 @@ public final class BlueprintPlacementProtocol {
         }
     }
 
-    /** 运行当前在等什么；等待时长由服务端算好下发（两端时钟不同源，不传时刻）。 */
+    /**
+     * 运行当前在等什么；等待时长由服务端算好下发（两端时钟不同源，不传时刻）。
+     *
+     * <p>本枚举属于<b>状态域</b>：{@link Status} 那条"没有产生点的码一律不保留"针对的是<b>回执码表</b>
+     * （没有产生点的错误码会把玩家引向错误的下一步动作），状态域取值则是排版与解释的一部分，
+     * 按最终语义一次定型。</p>
+     */
     public enum RunWait {
         NONE(0),
         /** 区块供给未就绪。 */
@@ -2522,23 +2540,25 @@ public final class BlueprintPlacementProtocol {
     /**
      * 写运行身份。
      *
-     * <p>{@code projectionId} <b>不写第二遍</b>：它已经在外层帧里（回执的投影 id、视图项的 id），
-     * 同一事实两条真源迟早会分叉——回执说投影 7、身份说投影 9 时没人知道该信哪个。</p>
+     * <p><b>为什么 {@code projectionId} 明知与外层帧重复还要再写一遍</b>：重复本身带来的分叉风险由
+     * <b>解码侧的交叉校验</b>消掉（回执与视图项都比对身份的投影 id，不一致即整帧拒收），换来的是
+     * "身份自描述"——读这段字节的人不必回头看外层帧属于哪个投影就能判断它属于谁。只写外层、
+     * 省下这 8 字节的版本一旦被别的帧种类复用，"这条身份是谁的"就只能靠调用方上下文回答。</p>
      */
     private static void writeIdentity(DataOutputStream output, RunIdentity identity) throws IOException {
         output.writeInt(identity.getEpoch());
         output.writeLong(identity.getProjectionId());
         output.writeInt(identity.getOperation());
-        output.writeLong(identity.getBatchId());
+        output.writeLong(identity.getAttempt());
     }
 
     private static RunIdentity readIdentity(DataInputStream input) throws IOException {
         int epoch = input.readInt();
         long projectionId = input.readLong();
         int operation = input.readInt();
-        long batchId = input.readLong();
+        long attempt = input.readLong();
         try {
-            return new RunIdentity(epoch, projectionId, operation, batchId);
+            return new RunIdentity(epoch, projectionId, operation, attempt);
         } catch (IllegalArgumentException invalid) {
             throw new IOException("Projection run identity is invalid", invalid);
         }

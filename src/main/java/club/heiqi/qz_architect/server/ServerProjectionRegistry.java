@@ -128,6 +128,23 @@ public final class ServerProjectionRegistry {
     private static final ServerProjectionRegistry INSTANCE = new ServerProjectionRegistry();
 
     /**
+     * 运行受理序号：每受理一次变更操作（填充 / 移除 / 移动）分配一个，充当那次运行的运行身份。
+     *
+     * <p><b>为什么不复用填充的批次号</b>：批次号是填充的<b>幂等键</b>（客户端递增、只对填充存在），
+     * 而移除与移动根本没有批次号——拿它当身份时，同一份投影的第二次移除会与第一次撞成<b>同一个</b>
+     * 身份，旧运行的迟到读数于是又能画到新运行上。受理序号对三种操作一律分配，因此每次都唯一。</p>
+     *
+     * <p>只在服务端主线程读写（{@code create} / {@code operate} 与 {@code onServerTick} 都在主线程），
+     * 因此不做同步。</p>
+     */
+    private long nextAttempt;
+
+    /** @return 新的运行受理序号（严格递增、恒为正） */
+    private long allocateAttempt() {
+        return ++nextAttempt;
+    }
+
+    /**
      * 终态回执出口。
      *
      * <p><b>为什么是端口</b>：纯 JVM 里没有网络通道（{@code BlueprintPlacementNetwork.channel} 恒 null），
@@ -595,12 +612,16 @@ public final class ServerProjectionRegistry {
             // 靠"工厂返回单例"来保证只是巧合。
             final PlacementModeAdapter modeAdapter = PlacementModeAdapterFactory.forPlayer(player);
             final long batchId = request.getBatchId();
+            // 运行身份在这里分配一次，随后同时交给执行器（实时读数）与终态回调（终态回执）；
+            // batchId 只继续充当幂等键，两者不是同一件事（见 RunIdentity 的说明）
+            final long attempt = allocateAttempt();
             ProjectionJob job = new BuildJob(
                 player,
                 projection,
                 world,
                 cursor,
                 bounds,
+                attempt,
                 MinecraftBlockIdentity.INSTANCE,
                 stateAdapter,
                 tileEntityAdapter,
@@ -637,7 +658,7 @@ public final class ServerProjectionRegistry {
 
                     @Override
                     public void settled(Status status, long changedBlocks, ResultDetail detail) {
-                        onBuildSettled(player, projectionId, status, changedBlocks, detail, state);
+                        onBuildSettled(player, projectionId, status, changedBlocks, detail, state, attempt);
                     }
                 });
             // 回滚依据（溢出账本）建不出来 = 这次建造没有安全网，**必须拒绝**。
@@ -660,9 +681,9 @@ public final class ServerProjectionRegistry {
                 return;
             }
             // 受理帧带运行身份：客户端据此把随后的 realtime 读数绑到"这一次"运行上，
-        // 上一轮迟到的帧因此再也画不到新运行上
-        receiptQuietly(sink, Receipt.accepted(Operation.FILL, Status.SUCCESS, projectionId,
-            new RunIdentity(EPOCH, projectionId, Operation.FILL.getCode(), request.getBatchId())));
+            // 上一轮迟到的帧因此再也画不到新运行上
+            receiptQuietly(sink, Receipt.accepted(Operation.FILL, Status.SUCCESS, projectionId,
+                new RunIdentity(EPOCH, projectionId, Operation.FILL.getCode(), attempt)));
             broadcastView();
         } catch (StackOverflowError failure) {
             QzArchitect.LOG.warn("Rejected fill for projection " + projectionId + ": decoding blew the stack", failure);
@@ -813,12 +834,14 @@ public final class ServerProjectionRegistry {
             //（世界变更 / 区块没加载）也会把建造中的执行器拔掉——投影停在 BUILDING 而没有任何
             // 执行器推进它，fill 的状态闸门又把它挡在外面（独立审查第 58 路 I1 探针实测）。
             abortInFlight(projection);
+            final long attempt = allocateAttempt();
             RemovalJob job = new RemovalJob(
                 player,
                 projection,
                 world,
                 cursor,
                 bounds,
+                attempt,
                 MinecraftBlockIdentity.INSTANCE,
                 stateAdapter,
                 new PlacementItemCostResolver(),
@@ -834,7 +857,7 @@ public final class ServerProjectionRegistry {
 
                     @Override
                     public void settled(Status status, long changedBlocks, ResultDetail detail) {
-                        onRemovalSettled(player, projectionId, status, changedBlocks, detail);
+                        onRemovalSettled(player, projectionId, status, changedBlocks, detail, attempt);
                     }
                 });
             jobs.put(Long.valueOf(projectionId), job);
@@ -942,6 +965,7 @@ public final class ServerProjectionRegistry {
             // 移动成功后回到「移动前那一档」（已建成的仍是已完成、待填充的仍是待填充）。接管刚把在途态
             // 归一为待填充，因此这里取到的就是「作业被中止后的事实档」。
             final ProjectionState previousState = projection.getState();
+            final long attempt = allocateAttempt();
             MovingJob job = new MovingJob(
                 player,
                 projection,
@@ -950,6 +974,7 @@ public final class ServerProjectionRegistry {
                 sourceCursor,
                 targetBounds,
                 targetCursor,
+                attempt,
                 MinecraftBlockIdentity.INSTANCE,
                 stateAdapter,
                 tileEntityAdapter,
@@ -969,7 +994,8 @@ public final class ServerProjectionRegistry {
                             targetTransform,
                             targetLayer,
                             targetBounds,
-                            previousState);
+                            previousState,
+                            attempt);
                     }
                 });
             jobs.put(Long.valueOf(projectionId), job);
@@ -1021,7 +1047,8 @@ public final class ServerProjectionRegistry {
         OrthogonalTransform transform,
         LayerSpan layer,
         PlacementBounds targetBounds,
-        ProjectionState previousState) {
+        ProjectionState previousState,
+        long attempt) {
         ProjectionJob job = jobs.remove(Long.valueOf(projectionId));
         if (job != null) {
             job.closeLedger();
@@ -1046,7 +1073,7 @@ public final class ServerProjectionRegistry {
         }
         broadcastView();
         notifySettled(player, Operation.MOVE, projectionId, status, detail,
-            terminalOutcome(projectionId, Operation.MOVE, status, detail));
+            terminalOutcome(projectionId, Operation.MOVE, status, detail, attempt));
     }
 
     /** 两个作用域 AABB 是否相交（含边界相接——相接时搬运同样会自我覆盖）。 */
@@ -1065,7 +1092,12 @@ public final class ServerProjectionRegistry {
      * <p><b>失败 = 世界已回滚 ⇒ 投影退回"待填充"</b>：块还在原处，玩家可以重试或改走别的操作。</p>
      */
     private void onRemovalSettled(
-        EntityPlayerMP player, long projectionId, Status status, long changedBlocks, ResultDetail detail) {
+        EntityPlayerMP player,
+        long projectionId,
+        Status status,
+        long changedBlocks,
+        ResultDetail detail,
+        long attempt) {
         ProjectionJob job = jobs.remove(Long.valueOf(projectionId));
         if (job != null) {
             job.closeLedger();
@@ -1078,7 +1110,7 @@ public final class ServerProjectionRegistry {
             projections.remove(Long.valueOf(projectionId));
             broadcastView();
             notifySettled(player, Operation.REMOVE, projectionId, status, detail,
-                terminalOutcome(projectionId, Operation.REMOVE, status, detail));
+                terminalOutcome(projectionId, Operation.REMOVE, status, detail, attempt));
             return;
         }
         Status reported = status == Status.SUCCESS ? Status.SERVER_STORAGE_UNAVAILABLE : status;
@@ -1096,7 +1128,7 @@ public final class ServerProjectionRegistry {
         }
         broadcastView();
         notifySettled(player, Operation.REMOVE, projectionId, reported, detail,
-            terminalOutcome(projectionId, Operation.REMOVE, reported, detail));
+            terminalOutcome(projectionId, Operation.REMOVE, reported, detail, attempt));
     }
 
     /**
@@ -1160,7 +1192,8 @@ public final class ServerProjectionRegistry {
         Status status,
         long changedBlocks,
         ResultDetail detail,
-        ProjectionState previousState) {
+        ProjectionState previousState,
+        long attempt) {
         ProjectionJob job = jobs.remove(Long.valueOf(projectionId));
         RunSnapshot finalSnapshot = null;
         if (job != null) {
@@ -1202,8 +1235,10 @@ public final class ServerProjectionRegistry {
         // "回执说放置失败、终态说回滚失败"这种同帧自相矛盾
         notifySettled(player, Operation.FILL, projectionId, status, detail, new RunOutcome(
             finalSnapshot != null ? finalSnapshot.getIdentity()
-                : new RunIdentity(EPOCH, projectionId, Operation.FILL.getCode(),
-                    projection.getLastBatchId()),
+                : new RunIdentity(EPOCH, projectionId, Operation.FILL.getCode(), attempt),
+            // 已知语义毛刺：NOTHING_PLACEABLE（"这一轮没有要放的东西"，不是失败）在这里与真正的失败
+            // 一起落成 FAILED——它照抄的是既有 settlementOf 的口径（该状态在统一生命周期里同样走
+            // Settlement.FAILURE）。2B 收口新结果语义时一并处理，本批不擅自改执行结论。
             status == Status.SUCCESS ? RunPhase.DONE : RunPhase.FAILED,
             status,
             detail,
@@ -1223,17 +1258,18 @@ public final class ServerProjectionRegistry {
     /**
      * 一次运行的终态载荷：身份 = 世代 + 投影 + 操作 + 批次。
      *
-     * <p><b>移除与移动的批次恒为 0</b>：它们不是批式操作（见 {@link RunIdentity} 的比较规则）。
-     * 若图省事用投影当前的受理批次，同一份投影"先 BUILD 后 REMOVE"的两次运行会被认成同一次。</p>
+     * <p><b>三种操作各自占用一个受理序号</b>：移除与移动没有批次号，若拿投影当前的填充批次
+     * 当身份，同一份投影"先 BUILD 后 REMOVE"会被认成同一次运行，同一操作的第二次也会与第一次
+     * 撞成同一个身份（见 {@link RunIdentity} 的比较规则）。</p>
      *
      * <p><b>2A 的终态相位只有成功与失败两种</b>：{@code COMPLETE_WITH_SKIPS} / {@code PARTIAL_ERROR} /
      * {@code INTERRUPTED} 要等执行语义切换之后才有产生点——本批绝不能用它们去描述一个仍会回滚的失败
      * （那会把"失败并还原了世界"说成"失败但保留了现场"）。</p>
      */
     private RunOutcome terminalOutcome(
-        long projectionId, Operation operation, Status status, ResultDetail detail) {
+        long projectionId, Operation operation, Status status, ResultDetail detail, long attempt) {
         return new RunOutcome(
-            new RunIdentity(EPOCH, projectionId, operation.getCode(), 0L),
+            new RunIdentity(EPOCH, projectionId, operation.getCode(), attempt),
             status == Status.SUCCESS ? RunPhase.DONE : RunPhase.FAILED,
             status,
             detail,
@@ -1628,8 +1664,11 @@ public final class ServerProjectionRegistry {
             case CANCELLED:
                 return RunPhase.CANCELLED;
             case FAILED:
-            default:
                 return RunPhase.FAILED;
+            default:
+                // 静默兜底会让新阶段悄悄被当成"失败"：显式列出全部取值，新增阶段时必须回来接线
+                //（与 BuildJob.Stage.unifiedProgress() 同一条做法）
+                throw new IllegalStateException("Unmapped blueprint job stage: " + stage);
         }
     }
 
@@ -1917,6 +1956,8 @@ public final class ServerProjectionRegistry {
         private final Projection projection;
         private final WorldServer world;
         private final PlacementBounds bounds;
+        /** 这次运行的受理序号：实时读数与终态回执都靠它归属（见 {@link RunIdentity}）。 */
+        private final long attempt;
         /** 区块闸门：整个足迹先备齐再碰世界（理由见 PlacementChunkGate 类注释）。 */
         private final PlacementChunkGate chunks;
         private final ScopedPlacementCursor cursor;
@@ -2018,6 +2059,7 @@ public final class ServerProjectionRegistry {
             WorldServer world,
             ScopedPlacementCursor cursor,
             PlacementBounds bounds,
+            long attempt,
             BlockIdentityResolver blockIdentity,
             PlacementStateResolver stateAdapter,
             MinecraftTileEntityDataAdapter tileEntityAdapter,
@@ -2029,6 +2071,7 @@ public final class ServerProjectionRegistry {
             this.projection = projection;
             this.world = world;
             this.bounds = bounds;
+            this.attempt = attempt;
             this.chunks = PlacementChunkGate.open(world, bounds);
             this.blockIdentity = blockIdentity;
             this.cursor = cursor;
@@ -2232,8 +2275,7 @@ public final class ServerProjectionRegistry {
 
         /** @return 这次运行的身份：世代 + 投影 + 操作 + 批次（批次取受理时落定的那一个） */
         RunIdentity runIdentity() {
-            return new RunIdentity(
-                EPOCH, projection.getId(), Operation.FILL.getCode(), projection.getLastBatchId());
+            return new RunIdentity(EPOCH, projection.getId(), Operation.FILL.getCode(), attempt);
         }
 
         /**

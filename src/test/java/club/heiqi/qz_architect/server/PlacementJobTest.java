@@ -1551,7 +1551,8 @@ public class PlacementJobTest {
             PlacementBounds bounds = PlacementBounds.at(
                 0, 64, 0, cursor.getDimensions().getSizeX(), cursor.getDimensions().getSizeY(),
                 cursor.getDimensions().getSizeZ());
-            return new BuildJob(player, projection, world, cursor, bounds, FAKE_IDENTITY, resolver,
+            // 受理序号只用于观测归属，纯 JVM 用例给一个固定正值即可（必须为正）
+            return new BuildJob(player, projection, world, cursor, bounds, 1L, FAKE_IDENTITY, resolver,
                 new MinecraftTileEntityDataAdapter(), modeAdapter,
                 jobCostResolver, escrowPort(player, modeAdapter), recorder);
         }
@@ -1573,6 +1574,7 @@ public class PlacementJobTest {
             world,
             cursor,
             bounds,
+            1L,
             FAKE_IDENTITY,
             resolver,
             new MinecraftTileEntityDataAdapter(),

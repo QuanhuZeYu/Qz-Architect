@@ -35,7 +35,7 @@ import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.View;
 public class ProjectionProgressStateTest {
 
     private static final int EPOCH = 7;
-    private static final long BATCH = 3L;
+    private static final long ATTEMPT = 3L;
 
     @Test
     public void rejectedRequestDoesNotHideActiveJobAndViewEndsIt() {
@@ -132,27 +132,27 @@ public class ProjectionProgressStateTest {
     /**
      * <b>上一轮的迟到帧不得画到这一轮上</b>——本批新增身份判定的直接目的。
      *
-     * <p>两次填充的批次不同（批次是单调递增的幂等键），因此身份不同；即使旧帧的序号更大也要拒。</p>
+     * <p>两次填充的受理序号不同，因此身份不同；即使旧帧的序号更大也要拒。</p>
      */
     @Test
     public void staleRunFramesCannotPaintOverTheNextRun() {
         ProjectionProgressState state = new ProjectionProgressState();
         state.select(1);
-        state.updateView(view(ProjectionState.BUILDING, BATCH));
+        state.updateView(view(ProjectionState.BUILDING, ATTEMPT));
         RunSnapshot oldRun = fillReading(1L, ProgressStage.APPLY, 5);
         assertTrue(state.receive(oldRun, 100, 0));
 
-        // 第二次填充受理：视图里的运行身份换成新批次
-        state.updateView(view(ProjectionState.BUILDING, BATCH + 1));
+        // 第二次填充受理：视图里的运行身份换成新受理序号
+        state.updateView(view(ProjectionState.BUILDING, ATTEMPT + 1));
         assertNull("换 run 后旧读数必须作废", state.reading());
-        assertFalse("旧批次的帧即使序号更新也必须被拒",
+        assertFalse("旧运行的帧即使序号更新也必须被拒",
             state.receive(fillReading(1L, ProgressStage.APPLY, 6), 101, 1));
-        RunSnapshot newRun = snapshot(1L, 1L, Operation.FILL.getCode(), BATCH + 1,
+        RunSnapshot newRun = snapshot(1L, 1L, Operation.FILL.getCode(), ATTEMPT + 1,
             ProgressStage.PREFLIGHT, 0);
         assertTrue(state.receive(newRun, 102, 2));
 
         // 服务端重启：世代不同即是另一次会话，不得互相比较
-        state.updateView(view(ProjectionState.BUILDING, BATCH + 1, EPOCH + 1));
+        state.updateView(view(ProjectionState.BUILDING, ATTEMPT + 1, EPOCH + 1));
         assertFalse("上一代的读数不得画到新一代上",
             state.receive(newRun, 103, 3));
     }
@@ -180,20 +180,70 @@ public class ProjectionProgressStateTest {
         assertFalse("终态之后的新序号不得让它复活", state.receive(reading, 11, 1));
     }
 
+    /**
+     * <b>同一投影连续两次同类变更必须得到不同身份</b>。
+     *
+     * <p>移除与移动没有批次号——身份若退回"用批次号（对它们恒为某个常量）"，两次运行会撞成同一个，
+     * 上一次的迟到帧就又能画到这一次上。这条判据只有受理序号能闭合。</p>
+     */
+    @Test
+    public void consecutiveRunsOfTheSameChangeGetDistinctIdentities() {
+        ProjectionProgressState state = new ProjectionProgressState();
+        state.select(1);
+        state.updateView(new View(Collections.singletonList(row(1, ProjectionState.MOVING, ATTEMPT, EPOCH))));
+        RunSnapshot first = moveReading(1L, ProgressStage.MOVE, 4);
+        assertTrue(state.receive(first, 20, 0));
+
+        // 第二次移动受理：受理序号前进一格，视图随之换身份
+        state.updateView(new View(Collections.singletonList(
+            row(1, ProjectionState.MOVING, ATTEMPT + 1, EPOCH))));
+        assertNull("换身份后旧读数必须作废", state.reading());
+        assertFalse("上一次移动的帧即使序号更新也必须被拒",
+            state.receive(moveReading(1L, ProgressStage.MOVE, 5), 21, 1));
+        assertTrue(state.receive(
+            snapshot(1L, 1L, Operation.MOVE.getCode(), ATTEMPT + 1, ProgressStage.MOVE, 5), 22, 2));
+    }
+
+    /**
+     * <b>视图读不出运行快照时不得吊销整轮归属</b>。
+     *
+     * <p>服务端的快照查询失败会返回"没有在途运行"，而运行期间没有周期性的视图广播：若这里跟着把身份
+     * 清掉，该次运行的 realtime 帧会被全部拒收，直到运行结束都不恢复——一次读数失败被放大成整轮空白。
+     * 档位仍在途时保留原身份，档位离开在途才清。</p>
+     */
+    @Test
+    public void missingRunInViewKeepsTheCurrentRun() {
+        ProjectionProgressState state = new ProjectionProgressState();
+        state.select(1);
+        state.updateView(view(ProjectionState.BUILDING));
+        RunSnapshot reading = fillReading(1L, ProgressStage.APPLY, 3);
+        assertTrue(state.receive(reading, 30, 0));
+
+        state.updateView(new View(Collections.singletonList(
+            row(1, ProjectionState.BUILDING, ATTEMPT, EPOCH, null))));
+        assertSame("视图缺身份不得清掉当前读数", reading, state.reading());
+        assertTrue("视图缺身份不得拒收该次运行的后续帧",
+            state.receive(fillReading(1L, ProgressStage.APPLY, 4), 31, 1));
+
+        state.updateView(view(ProjectionState.COMPLETE));
+        assertNull(state.reading());
+        assertFalse(state.receive(fillReading(1L, ProgressStage.APPLY, 5), 32, 2));
+    }
+
     private static RunSnapshot reading(long id, ProgressStage phase, long done) {
         return fillReading(id, phase, done);
     }
 
     private static RunSnapshot fillReading(long id, ProgressStage phase, long done) {
-        return snapshot(id, id, Operation.FILL.getCode(), BATCH, phase, done);
+        return snapshot(id, id, Operation.FILL.getCode(), ATTEMPT, phase, done);
     }
 
     private static RunSnapshot moveReading(long id, ProgressStage phase, long done) {
-        return snapshot(id, id, Operation.MOVE.getCode(), 0L, phase, done);
+        return snapshot(id, id, Operation.MOVE.getCode(), ATTEMPT, phase, done);
     }
 
     private static RunSnapshot removeReading(long id, ProgressStage phase, long done) {
-        return snapshot(id, id, Operation.REMOVE.getCode(), 0L, phase, done);
+        return snapshot(id, id, Operation.REMOVE.getCode(), ATTEMPT, phase, done);
     }
 
     private static RunSnapshot snapshot(long projection, long identityProjection, int operation,
@@ -202,15 +252,15 @@ public class ProjectionProgressStateTest {
     }
 
     private static RunSnapshot snapshot(int epoch, long projection, long identityProjection,
-        int operation, long batch, ProgressStage phase, long done) {
+        int operation, long attempt, ProgressStage phase, long done) {
         return new RunSnapshot(
-            new RunIdentity(epoch, identityProjection, operation, batch),
+            new RunIdentity(epoch, identityProjection, operation, attempt),
             RunPhase.INSTALLING, phase, -1, done, 10L, RunWait.NONE, 0L,
             RunCounters.unknown(), ResultDetail.none());
     }
 
     private static View view(ProjectionState state) {
-        return view(state, BATCH);
+        return view(state, ATTEMPT);
     }
 
     private static View view(ProjectionState state, long batch) {
@@ -222,26 +272,32 @@ public class ProjectionProgressStateTest {
     }
 
     private static ProjectionReadout row(long id, ProjectionState state) {
-        return row(id, state, BATCH, EPOCH);
+        return row(id, state, ATTEMPT, EPOCH);
     }
 
-    private static ProjectionReadout row(long id, ProjectionState state, long batch, int epoch) {
+    private static ProjectionReadout row(long id, ProjectionState state, long attempt, int epoch) {
+        return row(id, state, attempt, epoch, runOf(id, state, attempt, epoch));
+    }
+
+    /** 显式给运行快照的版本：{@code run} 为 null 表示"这一次视图读不出运行"。 */
+    private static ProjectionReadout row(
+        long id, ProjectionState state, long attempt, int epoch, RunSnapshot run) {
         return new ProjectionReadout(id, "owner", state, 0, 0, 64, 0, null,
             OrthogonalTransform.identity(), null, 0, 0, false,
-            Collections.<ProjectionReadout.MaterialLine>emptyList(), runOf(id, state, batch, epoch));
+            Collections.<ProjectionReadout.MaterialLine>emptyList(), run);
     }
 
     /** 视图里的运行快照：身份与 {@code receive} 的帧一致，操作类型与投影档位匹配。 */
-    private static RunSnapshot runOf(long id, ProjectionState state, long batch, int epoch) {
-        // REMOVE / MOVE 不是批式操作：它们的运行身份批次恒为 0（见 RunIdentity 的比较规则）
+    private static RunSnapshot runOf(long id, ProjectionState state, long attempt, int epoch) {
+        // 三种操作各自占用一个受理序号（见 RunIdentity）：移除与移动没有批次号，序号同样必须为正
         if (state == ProjectionState.REMOVING) {
-            return snapshot(epoch, id, id, Operation.REMOVE.getCode(), 0L, ProgressStage.PREFLIGHT, 0);
+            return snapshot(epoch, id, id, Operation.REMOVE.getCode(), attempt, ProgressStage.PREFLIGHT, 0);
         }
         if (state == ProjectionState.MOVING) {
-            return snapshot(epoch, id, id, Operation.MOVE.getCode(), 0L, ProgressStage.PREFLIGHT, 0);
+            return snapshot(epoch, id, id, Operation.MOVE.getCode(), attempt, ProgressStage.PREFLIGHT, 0);
         }
         if (state == ProjectionState.BUILDING) {
-            return snapshot(epoch, id, id, Operation.FILL.getCode(), batch, ProgressStage.PREFLIGHT, 0);
+            return snapshot(epoch, id, id, Operation.FILL.getCode(), attempt, ProgressStage.PREFLIGHT, 0);
         }
         // 待填充 / 已完成没有在途运行：视图里的 run 为空
         return null;

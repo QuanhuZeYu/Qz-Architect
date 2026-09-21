@@ -39,7 +39,8 @@ public final class ProjectionProgressState {
             reading = null;
             lastOutcome = null;
             requestPending = false;
-            // 运行身份从视图恢复：同一次运行内切换目标再切回来，不该把这次运行弄丢
+            // 运行身份从视图恢复：同一次运行内切换目标再切回来，不该把这次运行弄丢。
+            // 取不到就置空而不沿用上一个目标的身份——认错身份比暂时认不出更危险，随后的视图会补上
             currentRun = runOf(id);
             // **序号水位刻意不清**：它是跨运行的水位，迟到帧无论属于哪一次运行都必须被挡住。
             // 清掉它等于给"上一轮迟到很久的帧"重新开门。
@@ -54,12 +55,19 @@ public final class ProjectionProgressState {
         RunIdentity nextRun = runOf(target);
         // **档位没变、运行换了也要作废读数**：连着两次填充都停在 BUILDING，只比档位就会把上一轮的
         // 读数留在面板上——这正是本批要消灭的"旧尝试污染新运行"。所以判据是运行身份而不只是档位。
-        if (previous != current || !isInFlight(current) || !sameRun(previousRun, nextRun)) {
+        // 视图没给出身份时不当作"运行换了"：那是观测缺口，不是新运行。
+        boolean runChanged = nextRun != null && !sameRun(previousRun, nextRun);
+        if (previous != current || !isInFlight(current) || runChanged) {
             reading = null;
         }
         if (isInFlight(current)) {
-            // 视图是运行身份的真源：作业刚建立身份、realtime 帧还没到时，客户端也要能认出这次运行
-            currentRun = nextRun;
+            // 视图是运行身份的真源：作业刚建立身份、realtime 帧还没到时，客户端也要能认出这次运行。
+            // **视图没给出身份时保留原身份**：服务端读不出快照会返回"没有在途运行"，若照此清掉身份，
+            // 这次运行的 realtime 帧会被全部拒收，而运行期间并没有周期性的视图广播，直到该运行结束
+            // 都不会恢复——一次读数失败会被放大成"整轮 HUD 空白"。
+            if (nextRun != null) {
+                currentRun = nextRun;
+            }
             requestPending = false;
         } else {
             currentRun = null;

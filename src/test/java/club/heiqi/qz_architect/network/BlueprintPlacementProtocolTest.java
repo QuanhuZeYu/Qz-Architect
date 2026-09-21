@@ -690,7 +690,7 @@ public class BlueprintPlacementProtocolTest {
      * 改成**上界**：定长把"字段多了少了"变成两端必须同时发版，而上界只需要保证畸形帧进不来——
      * 尾随字节另有 {@code requireEof} 挡着，所以"≤ 上界"不等于接受垃圾。</p>
      *
-     * <p>载荷里带的是<b>完整运行身份</b>（世代 + 投影 + 操作 + 批次）：没有它，客户端无法判断
+     * <p>载荷里带的是<b>完整运行身份</b>（世代 + 投影 + 操作 + 受理序号）：没有它，客户端无法判断
      * 这一帧属于哪一次运行，上一轮迟到的帧就会被画到这一轮上。</p>
      */
     @Test
@@ -705,7 +705,7 @@ public class BlueprintPlacementProtocolTest {
         assertEquals(9L, decoded.getIdentity().getProjectionId());
         assertEquals(EPOCH, decoded.getIdentity().getEpoch());
         assertEquals(Operation.FILL.getCode(), decoded.getIdentity().getOperation());
-        assertEquals(3L, decoded.getIdentity().getBatchId());
+        assertEquals(3L, decoded.getIdentity().getAttempt());
         assertEquals(512L, decoded.getDone());
         assertEquals(4096L, decoded.getTotal());
         assertEquals(BlueprintPlacementProtocol.ProgressStage.SNAPSHOT, decoded.getStage());
@@ -721,7 +721,7 @@ public class BlueprintPlacementProtocolTest {
         byte[] payload = BlueprintPlacementProtocol.encodeProgressPayload(snapshot(9L,
             Operation.FILL.getCode(), 3L, BlueprintPlacementProtocol.ProgressStage.APPLY,
             2L, 10L, RunWait.NONE, 0L));
-        // 布局：身份 24（世代 4 + 投影 8 + 操作 4 + 批次 8）→ 相位 24、子相位 25、段序号 26、
+        // 布局：身份 24（世代 4 + 投影 8 + 操作 4 + 受理序号 8）→ 相位 24、子相位 25、段序号 26、
         //      处理量 30、总量 38、等待原因 46、等待时长 47、计数 55
         byte[] badPhase = payload.clone();
         badPhase[24] = (byte) 255;
@@ -775,6 +775,46 @@ public class BlueprintPlacementProtocolTest {
     }
 
     /**
+     * <b>过短载荷同样必须拒绝</b>。
+     *
+     * <p>"改成有界"撤销的是"长度恒等于某个数"这条承诺，不是长度校验本身：字段读到一半就没了、
+     * 与多出一截尾随字节一样，都说明两端对这段载荷的理解不一致。只写上界会漏掉这一半。</p>
+     */
+    @Test
+    public void progressPayloadRejectsTruncatedBytes() throws Exception {
+        byte[] payload = BlueprintPlacementProtocol.encodeProgressPayload(snapshot(9L,
+            Operation.FILL.getCode(), 3L, BlueprintPlacementProtocol.ProgressStage.APPLY,
+            2L, 10L, RunWait.NONE, 0L));
+        for (int keep : new int[] { 0, 1, payload.length / 2, payload.length - 1 }) {
+            byte[] truncated = new byte[keep];
+            System.arraycopy(payload, 0, truncated, 0, keep);
+            assertThrows("截到 " + keep + " 字节仍然读得完，说明长度校验漏了", IOException.class,
+                () -> BlueprintPlacementProtocol.decodeProgressPayload(truncated));
+        }
+    }
+
+    /**
+     * <b>同一投影连续两次同类变更必须得到不同身份</b>。
+     *
+     * <p>身份若退回"用填充批次号"，移除与移动（都没有批次号）的第二次运行会与第一次撞成同一个，
+     * 上一次的迟到帧就又能通过客户端的归属判定。这条判据由受理序号闭合：它每次运行都唯一且为正。</p>
+     */
+    @Test
+    public void identitiesOfConsecutiveRunsDifferByAttempt() {
+        RunIdentity first = new RunIdentity(EPOCH, 9L, Operation.MOVE.getCode(), 5L);
+        RunIdentity second = new RunIdentity(EPOCH, 9L, Operation.MOVE.getCode(), 6L);
+        assertFalse("同一投影、同一操作的两次运行必须是不同身份", first.sameRun(second));
+        assertTrue(first.sameRun(new RunIdentity(EPOCH, 9L, Operation.MOVE.getCode(), 5L)));
+        assertFalse("世代不同即不是同一次会话的读数",
+            first.sameRun(new RunIdentity(EPOCH + 1, 9L, Operation.MOVE.getCode(), 5L)));
+        // 受理序号恒为正：0 与负数都不是合法身份
+        assertThrows(IllegalArgumentException.class,
+            () -> new RunIdentity(EPOCH, 9L, Operation.MOVE.getCode(), 0L));
+        assertThrows(IllegalArgumentException.class,
+            () -> new RunIdentity(EPOCH, 9L, Operation.MOVE.getCode(), -1L));
+    }
+
+    /**
      * <b>视图必须带上在途运行，且首失败随可靠视图完整往返</b>。
      *
      * <p>realtime 载荷刻意不带首失败（可丢帧的通道不承担"必须到达"），所以"断线重连后查询"要能拿到
@@ -801,7 +841,7 @@ public class BlueprintPlacementProtocolTest {
         assertEquals(9L, shipped.getIdentity().getProjectionId());
         assertEquals(EPOCH, shipped.getIdentity().getEpoch());
         assertEquals(Operation.FILL.getCode(), shipped.getIdentity().getOperation());
-        assertEquals(3L, shipped.getIdentity().getBatchId());
+        assertEquals(3L, shipped.getIdentity().getAttempt());
         assertEquals(RunPhase.ROLLING_BACK, shipped.getPhase());
         assertEquals(BlueprintPlacementProtocol.ProgressStage.ROLLBACK_FINALIZE, shipped.getStage());
         assertEquals(2, shipped.getSegmentIndex());
@@ -874,10 +914,14 @@ public class BlueprintPlacementProtocolTest {
         // 结果码与终态不一致
         assertThrows(IllegalArgumentException.class, () -> new Receipt(
             Operation.FILL, Status.PLACEMENT_FAILED, 9L, 0L, ResultDetail.none(), identity, outcome, true));
-        // 运行身份与终态不属于同一次运行
+        // 运行身份与终态不属于同一次运行（同一投影、受理序号不同）
         assertThrows(IllegalArgumentException.class, () -> new Receipt(
             Operation.FILL, Status.SUCCESS, 9L, 0L, ResultDetail.none(),
-            new RunIdentity(EPOCH, 10L, Operation.FILL.getCode(), 3L), outcome, true));
+            new RunIdentity(EPOCH, 9L, Operation.FILL.getCode(), 4L), outcome, true));
+        // 运行身份属于另一份投影：产生侧当场拒绝，而不是等对端整帧丢弃
+        assertThrows(IllegalArgumentException.class, () -> new Receipt(
+            Operation.FILL, Status.SUCCESS, 9L, 0L, ResultDetail.none(),
+            new RunIdentity(EPOCH, 10L, Operation.FILL.getCode(), 3L), null, false));
     }
 
     /** 未知计数（-1）必须与 0 区分开：界面据此显示"未统计"而不是"一个都没建成"。 */
@@ -897,9 +941,9 @@ public class BlueprintPlacementProtocolTest {
 
     private static final int EPOCH = 7;
 
-    private static RunSnapshot snapshot(long projectionId, int operation, long batch,
+    private static RunSnapshot snapshot(long projectionId, int operation, long attempt,
         BlueprintPlacementProtocol.ProgressStage stage, long done, long total, RunWait wait, long waited) {
-        return new RunSnapshot(new RunIdentity(EPOCH, projectionId, operation, batch),
+        return new RunSnapshot(new RunIdentity(EPOCH, projectionId, operation, attempt),
             RunPhase.INSTALLING, stage, -1, done, total, wait, waited,
             RunCounters.unknown(), ResultDetail.none());
     }

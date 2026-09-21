@@ -255,7 +255,6 @@ qz_architect.placement.run.waiting= - waiting for %s %ss
 qz_architect.placement.run.unknown=not counted
 qz_architect.placement.run.line.none=No run in progress
 qz_architect.placement.run.line.active= - %s%s
-qz_architect.placement.run.line.terminal=Latest run: %s
 config.qz_architect.showCaptureHud.label=Show tool status HUD
 config.qz_architect.showCaptureHud.tooltip=Show capture, projection editing and build progress status lines; turning this off does not affect operations or console readouts.
 config.qz_architect.showToasts.label=In-screen toast feedback

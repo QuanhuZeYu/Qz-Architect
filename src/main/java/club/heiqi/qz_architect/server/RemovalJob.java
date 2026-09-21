@@ -32,7 +32,6 @@ import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.RunIdentity;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.RunSnapshot;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.RunWait;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.ProgressStage;
-import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.ResultDetail;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.Status;
 import club.heiqi.qz_architect.server.ServerProjectionRegistry.PersistSink;
 import club.heiqi.qz_architect.server.ServerProjectionRegistry.ProjectionJob;
@@ -195,6 +194,8 @@ final class RemovalJob implements ProjectionJob {
     private boolean lastProgressWaiting;
     /** 本批未推进一格：区块供给还没轮到（供 step 的推进循环提前退出用）。 */
     private boolean stalled;
+    /** 这次运行的受理序号：实时读数与终态回执都靠它归属（见 {@link RunIdentity}）。 */
+    private final long attempt;
 
     RemovalJob(
         EntityPlayerMP player,
@@ -202,6 +203,7 @@ final class RemovalJob implements ProjectionJob {
         WorldServer world,
         ScopedPlacementCursor cursor,
         PlacementBounds bounds,
+        long attempt,
         BlockIdentityResolver blockIdentity,
         PlacementStateResolver stateAdapter,
         PlacementItemCostResolver itemCostResolver,
@@ -212,6 +214,7 @@ final class RemovalJob implements ProjectionJob {
         this.world = world;
         this.cursor = cursor;
         this.bounds = bounds;
+        this.attempt = attempt;
         this.chunks = PlacementChunkGate.open(world, bounds);
         this.stateAdapter = stateAdapter;
         this.itemCostResolver = itemCostResolver;
@@ -791,7 +794,7 @@ final class RemovalJob implements ProjectionJob {
         long done = restoring ? total - originalIndex - 1L : positionIndex;
         return new RunSnapshot(
             new RunIdentity(ServerProjectionRegistry.EPOCH, projection.getId(),
-                Operation.REMOVE.getCode(), 0L),
+                Operation.REMOVE.getCode(), attempt),
             ServerProjectionRegistry.runPhaseOf(lifecycle.stage()),
             phase,
             -1,
