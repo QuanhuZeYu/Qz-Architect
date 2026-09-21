@@ -346,9 +346,9 @@ public class PlacementPlatformWiringTest {
         assertTrue("迟到任务与周期保存均不能复活存档", ProjectionStore.loadAll(dir).isEmpty());
     }
 
-    /** 真实 FILL 的预算签名回调重入 CANCEL 后，签名抛错与外层受理均不能复活投影。 */
+    /** 签名回调重入 CANCEL 只排队；BUILD 受理离开临界段后删除且不能复活。 */
     @Test
-    public void fillCannotResurrectProjectionDeletedInsideBudgetSignature() throws Exception {
+    public void buildCannotResurrectProjectionDeletedInsideBudgetSignature() throws Exception {
         BudgetComputationTest.RegistrySnapshot snapshot = new BudgetComputationTest.RegistrySnapshot(
             club.heiqi.qz_architect.integration.minecraft.material.MaterialCostAdapters.class);
         try {
@@ -362,27 +362,154 @@ public class PlacementPlatformWiringTest {
             long id = created.receipt.getProjectionId();
             ReceiptRecorder cancelled = new ReceiptRecorder();
             club.heiqi.qz_architect.integration.minecraft.material.MaterialCostAdapters.register(
-                Collections.singletonList("budget_test:delete-during-signature"),
+                Collections.singletonList("budget_test:signature-throws"),
                 new club.heiqi.qz_architect.integration.minecraft.material.MaterialCostAdapter() {
-                    @Override public String id() { return "budget_test:delete"; }
+                    @Override public String id() { return "budget_test:throws"; }
                     @Override public String budgetSemanticSignature() {
                         manager().operate(player, OperationRequest.of(id, Operation.CANCEL), cancelled);
-                        throw new IllegalStateException("signature failed after deleting projection");
+                        assertEquals("重入不能在签名回调内同步删除", 0, cancelled.calls);
+                        throw new IllegalStateException("signature computation failed");
                     }
                     @Override public Result resolve(ResolvedState state) { return Result.free(); }
                 });
-            ReceiptRecorder fill = new ReceiptRecorder();
-            manager().operate(player, OperationRequest.fill(id, 1L), fill);
-            assertEquals(Status.SUCCESS, cancelled.status());
-            assertEquals(Status.PROJECTION_NOT_FOUND, fill.status());
-            assertTrue("已删除投影不能被外层 FILL 重新受理", projectionsOf(manager()).isEmpty());
-            assertTrue("不能留下孤立 BUILD 执行器", jobsOf(manager()).isEmpty());
-            assertTrue("不能留下被删除投影的预算任务", ((java.util.Map<?, ?>) readField(manager(), "budgets")).isEmpty());
+            ReceiptRecorder build = new ReceiptRecorder();
+            manager().operate(player, OperationRequest.build(id, 1L), build);
+            // 预算签名抛异常会让 activateBudget 内部 catch，不影响 BUILD 受理继续
+            assertEquals("BUILD 受理状态", Status.SUCCESS, build.status());
+            assertEquals("回调入队留到下一材料安全点，不能无界排空", 0, cancelled.calls);
             manager().onServerTick(tick());
-            assertTrue("预算 catch 和 FILL 保存均不得复活删档", ProjectionStore.loadAll(dir).isEmpty());
+            assertEquals(Status.SUCCESS, cancelled.status());
+            assertTrue("CANCEL 后投影必须消失", projectionsOf(manager()).isEmpty());
+            assertTrue("CANCEL 后不能留下孤立 BUILD 执行器", jobsOf(manager()).isEmpty());
+            assertTrue("CANCEL 后不能留下被删除投影的预算任务", ((java.util.Map<?, ?>) readField(manager(), "budgets")).isEmpty());
+            manager().onServerTick(tick());
+            assertTrue("周期保存不得复活已删投影", ProjectionStore.loadAll(dir).isEmpty());
         } finally {
             snapshot.restore();
         }
+    }
+
+    /** 等待完整预算的正常请求占满配额，也不能阻塞动态；高请求号完成不作废已受理低号。 */
+    @Test
+    public void dynamicSupplyPassesAFullNormalQueueWithoutInvalidatingOlderRequests() throws Exception {
+        File dir = temporaryDirectory();
+        ShellWorld world = world(0, dir);
+        ShellPlayer player = player(server("tester"), world, "tester", 0);
+        ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
+        useWorldDirectory(dir);
+        ReceiptRecorder created = new ReceiptRecorder();
+        manager().create(player, createRequest(0, false), created);
+        long id = created.receipt.getProjectionId();
+        Projection projection = projectionsOf(manager()).get(Long.valueOf(id));
+        List<ReceiptRecorder> normals = new ArrayList<ReceiptRecorder>();
+        Field limitField = ServerProjectionRegistry.class.getDeclaredField("MAX_NORMAL_PENDING_PER_PROJECTION");
+        limitField.setAccessible(true);
+        int limit = limitField.getInt(null);
+        for (int i = 0; i < limit; i++) {
+            ReceiptRecorder recorder = new ReceiptRecorder();
+            normals.add(recorder);
+            manager().operate(player, OperationRequest.supply(id, i + 1L,
+                club.heiqi.qz_architect.blueprint.projection.SupplyMode.NORMAL), recorder);
+            assertEquals(Status.SUCCESS, recorder.status());
+            assertFalse(recorder.receipt.isSettled());
+        }
+        ReceiptRecorder dynamic = new ReceiptRecorder();
+        manager().operate(player, OperationRequest.supply(id, limit + 1L,
+            club.heiqi.qz_architect.blueprint.projection.SupplyMode.REPLENISH), dynamic);
+        assertEquals("动态受理拥有独立配额", Status.SUCCESS, dynamic.status());
+        Method advance = ServerProjectionRegistry.class.getDeclaredMethod("advanceSupplies");
+        advance.setAccessible(true);
+        // 单独推进真实供料服务以模拟独立预算尚未完成；不伪造 D，也不推进世界安装。
+        // 纯 JVM 未引导原版注册表，Blocks.air 为 null；补平台事实后完整走真实准备器，finally 还原。
+        Field airField = net.minecraft.init.Blocks.class.getDeclaredField("air");
+        Object airBase = U.staticFieldBase(airField);
+        long airOffset = U.staticFieldOffset(airField);
+        Object originalAir = U.getObject(airBase, airOffset);
+        U.putObject(airBase, airOffset, shell(ShellBlock.class));
+        try {
+            for (int i = 0; i < 128 && !dynamic.receipt.isSettled(); i++) advance.invoke(manager());
+        } finally {
+            U.putObject(airBase, airOffset, originalAir);
+        }
+        assertTrue("空蓝图也必须完成有界需求准备", dynamic.receipt.isSettled());
+        assertEquals(Status.SUCCESS, dynamic.status());
+        assertFalse("供料不冻结为已建造", projection.isBuildAccepted());
+        assertTrue(world.blocks.isEmpty());
+        assertTrue(((java.util.Map<?, ?>) readField(manager(), "demandPreparations")).isEmpty());
+        for (ReceiptRecorder recorder : normals) assertFalse(recorder.receipt.isSettled());
+        long generation = projection.beginBudget("queue-test", 1L);
+        projection.advanceBudget(generation, 0L, 1L, Collections.<MaterialKey, Long>emptyMap());
+        advance.invoke(manager());
+        for (ReceiptRecorder recorder : normals) {
+            assertTrue(recorder.receipt.isSettled());
+            assertEquals("已受理低号不受动态高号水位误杀", Status.SUCCESS, recorder.status());
+        }
+        assertEquals(ProjectionState.MARKED, projection.getState());
+        assertTrue(((List<?>) readField(manager(), "pendingSupplies")).isEmpty());
+    }
+
+    /** 异步等待期间玩家失效，不得继续使用旧玩家对象扣来源。 */
+    @Test
+    public void waitingSupplyRejectsAPlayerWhoDiedBeforeExecution() throws Exception {
+        File dir = temporaryDirectory();
+        ShellWorld world = world(0, dir);
+        ShellPlayer player = player(server("tester"), world, "tester", 0);
+        ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
+        useWorldDirectory(dir);
+        ReceiptRecorder created = new ReceiptRecorder();
+        manager().create(player, createRequest(0, false), created);
+        long id = created.receipt.getProjectionId();
+        ReceiptRecorder normal = new ReceiptRecorder();
+        manager().operate(player, OperationRequest.supply(id, 1L,
+            club.heiqi.qz_architect.blueprint.projection.SupplyMode.NORMAL), normal);
+        assertFalse(normal.receipt.isSettled());
+        player.isDead = true;
+        manager().onServerTick(tick());
+        assertTrue(normal.receipt.isSettled());
+        assertEquals(Status.WORLD_CHANGED, normal.status());
+        Projection projection = projectionsOf(manager()).get(Long.valueOf(id));
+        assertTrue(projection.getSuppliedTotals().isEmpty());
+        assertTrue(projection.getBuffer().isEmpty());
+        ReceiptRecorder dynamic = new ReceiptRecorder();
+        manager().operate(player, OperationRequest.supply(id, 2L,
+            club.heiqi.qz_architect.blueprint.projection.SupplyMode.REPLENISH), dynamic);
+        assertEquals("失效玩家也不得受理新供料", Status.WORLD_CHANGED, dynamic.status());
+    }
+
+    /** 停机回调产生的旧请求不得延迟到另一世界的同 id 投影。 */
+    @Test
+    @SuppressWarnings("unchecked")
+    public void stoppingDiscardsChangesEnqueuedDuringItsOwnSettlement() throws Exception {
+        java.util.ArrayDeque<Runnable> queue =
+            (java.util.ArrayDeque<Runnable>) readField(manager(), "materialChanges");
+        int[] executed = { 0 };
+        // 外层快照只消费已有动作；模拟结算回调重入，把新动作留到 stopNow 后方。
+        queue.add(() -> queue.add(() -> executed[0]++));
+        manager().onServerStopping();
+        assertTrue(queue.isEmpty());
+        manager().onServerTick(tick());
+        assertEquals(0, executed[0]);
+    }
+
+    /** D 保留预留义务，已消费和匹配撤销按安装单元恰好扣一次。 */
+    @Test
+    public void pendingDemandResolvesUnitsOnceAndReleasesItsGeneration() throws Exception {
+        RequiredItemStack required = RequiredItemStack.of(registeredItem("test:pending_demand"), 0, null);
+        MaterialKey key = MaterialIdentities.keyOf(required);
+        PendingMaterialDemand demand = new PendingMaterialDemand();
+        demand.add(10L, required);
+        demand.add(11L, required);
+        demand.add(10L, required);
+        demand.complete();
+        assertEquals(Long.valueOf(2L), demand.amounts().get(key));
+        long revision = demand.revision();
+        demand.resolve(10L);
+        demand.resolve(10L);
+        assertEquals(Long.valueOf(1L), demand.amounts().get(key));
+        assertTrue(demand.revision() > revision);
+        demand.clear();
+        assertFalse(demand.isComplete());
+        assertTrue(demand.amounts().isEmpty());
     }
 
     /** 真实 CANCEL 等跨 tick 结算后才回执、删档、释放；P2 仍销毁最终余额，不发物。 */
@@ -413,7 +540,7 @@ public class PlacementPlatformWiringTest {
         BuildJob job = new BuildJob(player, projection, world,
             new ScopedPlacementCursor(source, PlacementScope.full(2, 1, 1)),
             PlacementBounds.at(0, 64, 0, 2, 1, 1),
-            new RunIdentity(1, id, Operation.FILL.getCode(), 1L),
+            new RunIdentity(1, id, Operation.BUILD.getCode(), 1L),
             new ServerProjectionRegistry.ObservationClock(), shellIdentity(block),
             state -> new ResolvedState(block, 0), new MinecraftTileEntityDataAdapter(),
             PlacementModeAdapterFactory.forPlayer(player), CostSeamTestBridge.resolverWithItem(item),
@@ -448,7 +575,7 @@ public class PlacementPlatformWiringTest {
         flush.invoke(manager());
         assertArrayEquals("退款尚未收敛不得保存收尾中间态", beforeCancel, Files.readAllBytes(archive));
         ReceiptRecorder competing = new ReceiptRecorder();
-        manager().operate(player, OperationRequest.fill(id, 99L), competing);
+        manager().operate(player, OperationRequest.supply(id, 99L, club.heiqi.qz_architect.blueprint.projection.SupplyMode.REPLENISH), competing);
         assertEquals("结算期拒绝新的材料/安装操作", Status.STATE_NOT_ALLOWED, competing.status());
         // 请求取消后、判定前外界拆掉第二格：应按这一次读数退第二格，第一格不退。
         world.blocks.remove("1,64,0");
@@ -523,7 +650,7 @@ public class PlacementPlatformWiringTest {
         long id = created.receipt.getProjectionId();
 
         ReceiptRecorder first = new ReceiptRecorder();
-        manager().operate(player, OperationRequest.fill(id, 7L), first);
+        manager().operate(player, OperationRequest.build(id, 7L), first);
         assertEquals(Status.SUCCESS, first.status());
 
         // 纯 JVM 里没有方块注册表，建造必定以"没有可放置内容"失败收口，投影因此退回待填充。
@@ -540,7 +667,7 @@ public class PlacementPlatformWiringTest {
             projectionsOf(manager()).get(Long.valueOf(id)).getState());
 
         ReceiptRecorder replay = new ReceiptRecorder();
-        manager().operate(player, OperationRequest.fill(id, 7L), replay);
+        manager().operate(player, OperationRequest.build(id, 7L), replay);
         assertEquals("同一批次不得二次受理", Status.STALE_BATCH, replay.status());
         assertTrue("被拒绝的填充必须是终态帧——受理帧只留给「已接下并开始执行」那一帧",
             replay.receipt.isSettled());
@@ -609,7 +736,7 @@ public class PlacementPlatformWiringTest {
         RollbackNoticeStore.append(dir, new RollbackNotice("tester", 0, 0, 64, 0, 1, 64, 1, 1L,
             RollbackNotice.Kind.ROLLBACK_INCOMPLETE, Operation.MOVE, RunPhase.FAILED, null, 2L));
         RollbackNoticeStore.append(dir, new RollbackNotice("tester", 0, 0, 64, 0, 1, 64, 1, 5L,
-            RollbackNotice.Kind.INTERRUPTED_NOT_ROLLED_BACK, Operation.FILL, RunPhase.INTERRUPTED,
+            RollbackNotice.Kind.INTERRUPTED_NOT_ROLLED_BACK, Operation.BUILD, RunPhase.INTERRUPTED,
             "disk full", 3L));
 
         manager().onPlayerLoggedIn(new PlayerEvent.PlayerLoggedInEvent(player));
@@ -644,7 +771,7 @@ public class PlacementPlatformWiringTest {
         manager().create(player, createRequest(0, false), created);
         long id = created.receipt.getProjectionId();
         ReceiptRecorder accepted = new ReceiptRecorder();
-        manager().operate(player, OperationRequest.fill(id, 1L), accepted);
+        manager().operate(player, OperationRequest.build(id, 1L), accepted);
         assertEquals("前置：填充必须被受理", Status.SUCCESS, accepted.status());
 
         File unwritable = Files.createTempFile("projection-unwritable", ".dir").toFile();
@@ -667,7 +794,7 @@ public class PlacementPlatformWiringTest {
         // 恢复可写目录：一次成功的保存必须清除这条健康事实（Q16：终态 run 的存储健康可更新）
         useWorldDirectory(dir);
         ReceiptRecorder refill = new ReceiptRecorder();
-        manager().operate(player, OperationRequest.fill(id, 2L), refill);
+        manager().operate(player, OperationRequest.build(id, 2L), refill);
         assertEquals("恢复目录后补建必须被受理", Status.SUCCESS, refill.status());
         assertFalse("保存成功后存储故障事实必须被清除",
             storageFailuresOf(manager()).containsKey(Long.valueOf(id)));
@@ -693,7 +820,7 @@ public class PlacementPlatformWiringTest {
         manager().create(player, createRequest(0, false), created);
         long id = created.receipt.getProjectionId();
         ReceiptRecorder accepted = new ReceiptRecorder();
-        manager().operate(player, OperationRequest.fill(id, 1L), accepted);
+        manager().operate(player, OperationRequest.build(id, 1L), accepted);
         assertEquals("前置：填充必须被受理", Status.SUCCESS, accepted.status());
 
         // 让投影落盘从此必失败：projections 目录位置换成普通文件
@@ -867,10 +994,10 @@ public class PlacementPlatformWiringTest {
         RollbackNoticeStore.append(dir, new RollbackNotice("tester", 0, 0, 64, 0, 1, 64, 1, 1L,
             RollbackNotice.Kind.ROLLBACK_INCOMPLETE, Operation.MOVE, RunPhase.FAILED, null, 2L));
         RollbackNoticeStore.append(dir, new RollbackNotice("tester", 0, 0, 64, 0, 1, 64, 1, 5L,
-            RollbackNotice.Kind.INTERRUPTED_NOT_ROLLED_BACK, Operation.FILL, RunPhase.INTERRUPTED,
+            RollbackNotice.Kind.INTERRUPTED_NOT_ROLLED_BACK, Operation.BUILD, RunPhase.INTERRUPTED,
             null, 3L));
         RollbackNoticeStore.append(dir, new RollbackNotice("tester", 0, 0, 64, 0, 1, 64, 1, 7L,
-            RollbackNotice.Kind.NONE, Operation.FILL, RunPhase.DONE, "disk full", 4L));
+            RollbackNotice.Kind.NONE, Operation.BUILD, RunPhase.DONE, "disk full", 4L));
 
         manager().onPlayerLoggedIn(new PlayerEvent.PlayerLoggedInEvent(player));
 
@@ -938,7 +1065,7 @@ public class PlacementPlatformWiringTest {
         ShellPlayer player = player(server("Tester"), world, "Tester", 0);
         ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
         ReceiptRecorder receipt = new ReceiptRecorder();
-        manager().operate(player, OperationRequest.fill(7L, 1L), receipt);
+        manager().operate(player, OperationRequest.build(7L, 1L), receipt);
         assertNotNull("首次主动 FILL 补算世界范围", loaded.getBounds());
         assertEquals("补算的锚点就是投影自己的锚点（无层规格时偏移为 0）", 10, loaded.getBounds().minX());
         assertEquals(64, loaded.getBounds().minY());
@@ -1003,10 +1130,10 @@ public class PlacementPlatformWiringTest {
 
         assertEquals("清单 1 条 + 容器独有 1 条", 2, lines.size());
         assertEquals("minecraft:stone", lines.get(0).getName());
-        assertEquals("需求来自清单", 128L, lines.get(0).getNeed());
+        assertEquals("需求来自清单", 128L, lines.get(0).getBudgetTotal());
         assertEquals("存量来自容器", 64L, lines.get(0).getHave());
         assertEquals("minecraft:dirt", lines.get(1).getName());
-        assertEquals("清单里没有的身份需求量为 0", 0L, lines.get(1).getNeed());
+        assertEquals("清单里没有的身份需求量为 0", 0L, lines.get(1).getBudgetTotal());
         assertEquals(5L, lines.get(1).getHave());
         assertFalse("没有超界就不该置截断位", readout.isTruncated());
     }
@@ -1059,7 +1186,7 @@ public class PlacementPlatformWiringTest {
         long id = created.receipt.getProjectionId();
 
         ReceiptRecorder accepted = new ReceiptRecorder();
-        manager().operate(player, OperationRequest.fill(id, 9L), accepted);
+        manager().operate(player, OperationRequest.build(id, 9L), accepted);
         assertEquals("前置：填充必须被受理", Status.SUCCESS, accepted.status());
         assertFalse("受理帧不是终态帧", accepted.receipt.isSettled());
 
@@ -1069,7 +1196,7 @@ public class PlacementPlatformWiringTest {
 
         assertNotNull("建造跑到终态必须回一帧", terminal.receipt);
         assertTrue("必须是终态帧", terminal.receipt.isSettled());
-        assertEquals(Operation.FILL, terminal.receipt.getOperation());
+        assertEquals(Operation.BUILD, terminal.receipt.getOperation());
         assertEquals("终态帧必须指向这次填充的投影", id, terminal.receipt.getProjectionId());
         // 纯 JVM 里没有方块注册表：逐格状态解析解不出目标状态，建造只能以解析失败收口
         //（「全空气 ⇒ 没有可放置内容」由 PlacementJobTest 注入状态解析端口覆盖）
@@ -1099,12 +1226,12 @@ public class PlacementPlatformWiringTest {
         TerminalRecorder firstTerminal = new TerminalRecorder();
         setTerminalReceipt(firstTerminal);
         ReceiptRecorder firstAccept = new ReceiptRecorder();
-        manager().operate(player, OperationRequest.fill(id, 1L), firstAccept);
+        manager().operate(player, OperationRequest.build(id, 1L), firstAccept);
         assertEquals("前置：第一次填充必须被受理", Status.SUCCESS, firstAccept.status());
         assertFalse("受理帧不是终态帧", firstAccept.receipt.isSettled());
         RunIdentity firstRun = firstAccept.receipt.getRun();
         assertNotNull("成功受理必须带运行身份", firstRun);
-        assertEquals(Operation.FILL.getCode(), firstRun.getOperation());
+        assertEquals(Operation.BUILD.getCode(), firstRun.getOperation());
         assertEquals(id, firstRun.getProjectionId());
         for (int tick = 0; tick < 64; tick++) {
             manager().onServerTick(tick());
@@ -1119,7 +1246,7 @@ public class PlacementPlatformWiringTest {
         TerminalRecorder secondTerminal = new TerminalRecorder();
         setTerminalReceipt(secondTerminal);
         ReceiptRecorder secondAccept = new ReceiptRecorder();
-        manager().operate(player, OperationRequest.fill(id, 2L), secondAccept);
+        manager().operate(player, OperationRequest.build(id, 2L), secondAccept);
         assertEquals(Status.SUCCESS, secondAccept.status());
         RunIdentity secondRun = secondAccept.receipt.getRun();
         assertNotNull(secondRun);
@@ -1159,7 +1286,7 @@ public class PlacementPlatformWiringTest {
         long id = created.receipt.getProjectionId();
 
         ReceiptRecorder accepted = new ReceiptRecorder();
-        manager().operate(player, OperationRequest.fill(id, 1L), accepted);
+        manager().operate(player, OperationRequest.build(id, 1L), accepted);
         RunIdentity run = accepted.receipt.getRun();
         assertNotNull(run);
 
@@ -1198,7 +1325,7 @@ public class PlacementPlatformWiringTest {
         manager().create(player, createRequest(0, false), created);
         long id = created.receipt.getProjectionId();
         ReceiptRecorder accepted = new ReceiptRecorder();
-        manager().operate(player, OperationRequest.fill(id, 1L), accepted);
+        manager().operate(player, OperationRequest.build(id, 1L), accepted);
         for (int tick = 0; tick < 64; tick++) {
             manager().onServerTick(tick());
         }
@@ -1247,7 +1374,7 @@ public class PlacementPlatformWiringTest {
         long id = created.receipt.getProjectionId();
 
         ReceiptRecorder accepted = new ReceiptRecorder();
-        manager().operate(player, OperationRequest.fill(id, 9L), accepted);
+        manager().operate(player, OperationRequest.build(id, 9L), accepted);
         assertEquals("目标区块没在内存里不是拒绝受理的理由", Status.SUCCESS, accepted.status());
         assertEquals("受理后必须进入建造中（区块准备是建造过程的一部分）",
             ProjectionState.BUILDING, projectionsOf(manager()).get(Long.valueOf(id)).getState());
@@ -1275,7 +1402,7 @@ public class PlacementPlatformWiringTest {
         manager().create(player, createRequest(0, false), created);
         long id = created.receipt.getProjectionId();
         ReceiptRecorder accepted = new ReceiptRecorder();
-        manager().operate(player, OperationRequest.fill(id, 9L), accepted);
+        manager().operate(player, OperationRequest.build(id, 9L), accepted);
         assertEquals("前置：填充必须被受理", Status.SUCCESS, accepted.status());
 
         // 2 tick 的窗口对着「首次触碰才登记」这一条：第 1 tick 只登记需求（那时供给层还是空的），
@@ -1319,7 +1446,7 @@ public class PlacementPlatformWiringTest {
         manager().create(player, createRequest(0, false), created);
         long id = created.receipt.getProjectionId();
         ReceiptRecorder accepted = new ReceiptRecorder();
-        manager().operate(player, OperationRequest.fill(id, 9L), accepted);
+        manager().operate(player, OperationRequest.build(id, 9L), accepted);
         assertEquals("前置：填充必须被受理", Status.SUCCESS, accepted.status());
 
         for (int tick = 0; tick < 64; tick++) {
@@ -1354,7 +1481,7 @@ public class PlacementPlatformWiringTest {
         long id = created.receipt.getProjectionId();
 
         ReceiptRecorder accepted = new ReceiptRecorder();
-        manager().operate(player, OperationRequest.fill(id, 3L), accepted);
+        manager().operate(player, OperationRequest.build(id, 3L), accepted);
         assertEquals("前置：填充必须被受理", Status.SUCCESS, accepted.status());
         assertEquals("前置：投影进入建造中", ProjectionState.BUILDING,
             projectionsOf(manager()).get(Long.valueOf(id)).getState());
@@ -1427,7 +1554,7 @@ public class PlacementPlatformWiringTest {
         long id = created.receipt.getProjectionId();
 
         ReceiptRecorder accepted = new ReceiptRecorder();
-        manager().operate(player, OperationRequest.fill(id, 3L), accepted);
+        manager().operate(player, OperationRequest.build(id, 3L), accepted);
         assertEquals("前置：填充必须被受理", Status.SUCCESS, accepted.status());
 
         ReceiptRecorder move = new ReceiptRecorder();
@@ -1458,7 +1585,7 @@ public class PlacementPlatformWiringTest {
         long id = created.receipt.getProjectionId();
 
         ReceiptRecorder accepted = new ReceiptRecorder();
-        manager().operate(player, OperationRequest.fill(id, 4L), accepted);
+        manager().operate(player, OperationRequest.build(id, 4L), accepted);
         assertEquals("前置：填充必须被受理", Status.SUCCESS, accepted.status());
         assertEquals("前置：受理时把 BUILDING 落盘", ProjectionState.BUILDING,
             ProjectionStore.loadAll(dir).get(0).getState());
@@ -2166,7 +2293,7 @@ public class PlacementPlatformWiringTest {
      *
      * <p>旧版这条钉的是"移动成功后仍是完成"（{@code onMoveSettled} 不得把 COMPLETE 降级）；参数冻结
      * （用户 2026-09-20 裁定）之后那条分支不可达——凡是有 {@code COMPLETE} 的投影必然
-     * {@code lastBatchId > 0}，移动在受理点就被拒。这里改为钉住真正成立的契约：<b>拒绝零副作用</b>。</p>
+     * {@code buildAccepted}，移动在受理点就被拒。这里改为钉住真正成立的契约：<b>拒绝零副作用</b>。</p>
      *
      * <p><b>为什么档位是手工置入的</b>：纯 JVM 里没有方块注册表，「真实成功填充 → COMPLETE」不可达
      * （同 {@code settlingABuildPersistsTheTerminalState} 的说明）。但判据 {@code hasBeenBuilt} 只看受理批次、
@@ -2190,9 +2317,9 @@ public class PlacementPlatformWiringTest {
 
         Projection before = projectionsOf(manager()).get(Long.valueOf(id));
         ReceiptRecorder accepted = new ReceiptRecorder();
-        manager().operate(player, OperationRequest.fill(id, 5L), accepted);
+        manager().operate(player, OperationRequest.build(id, 5L), accepted);
         assertEquals("前置：填充必须被受理", Status.SUCCESS, accepted.status());
-        assertTrue("前置：受理后必须算作已建造", before.getLastBatchId() > 0L);
+        assertTrue("前置：受理后必须算作已建造", before.isBuildAccepted());
         before.setState(ProjectionState.COMPLETE);
         before.setProgress(4096L, 4096L);
         int originX = before.getOriginX();

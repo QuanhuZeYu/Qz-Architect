@@ -53,6 +53,22 @@ public final class MaterialIdentities {
 
     private MaterialIdentities() {}
 
+    /** 来源匹配沿用需求身份语义，直接比较实际物品，不依赖注册表反解。 */
+    public static boolean matches(MaterialKey key, ItemStack stack) {
+        if (stack == null || stack.stackSize <= 0 || !key.getName().equals(registryName(stack.getItem()))
+            || key.getDamage() != stack.getItemDamage()) {
+            return false;
+        }
+        String fingerprint = key.getNbtFingerprint();
+        if (fingerprint == null) return true;
+        boolean exact = fingerprint.startsWith(STACK_FINGERPRINT_PREFIX);
+        NBTTagCompound expected = parseFingerprint(exact
+            ? fingerprint.substring(STACK_FINGERPRINT_PREFIX.length()) : fingerprint);
+        if (expected == null || !stack.hasTagCompound()) return false;
+        return expected.equals(exact ? stack.getTagCompound()
+            : stack.getTagCompound().getCompoundTag(RequiredItemStack.BLOCK_ENTITY_TAG));
+    }
+
     /**
      * 需求 → 容器身份。
      *

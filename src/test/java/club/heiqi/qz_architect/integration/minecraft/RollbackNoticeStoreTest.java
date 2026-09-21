@@ -68,7 +68,7 @@ public class RollbackNoticeStoreTest {
         assertEquals(Kind.ROLLBACK_INCOMPLETE, notices.get(1).getKind());
         assertEquals(Kind.INTERRUPTED_NOT_ROLLED_BACK, notices.get(2).getKind());
         assertEquals(Operation.REMOVE, notices.get(0).getOperation());
-        assertEquals(Operation.FILL, notices.get(2).getOperation());
+        assertEquals(Operation.BUILD, notices.get(2).getOperation());
         assertEquals(RunPhase.INTERRUPTED, notices.get(2).getPhase());
         assertTrue("回滚不完整只由 ROLLBACK_INCOMPLETE 承认", notices.get(1).isIncomplete());
         assertFalse("中断未回滚不是回滚不完整", notices.get(2).isIncomplete());
@@ -81,7 +81,7 @@ public class RollbackNoticeStoreTest {
         File world = temporaryFolder.newFolder("storage-world");
         RollbackNotice notice = new RollbackNotice(
             "Alice", 0, 0, 64, 0, 1, 64, 1, 4L,
-            Kind.INTERRUPTED_NOT_ROLLED_BACK, Operation.FILL, RunPhase.INTERRUPTED,
+            Kind.INTERRUPTED_NOT_ROLLED_BACK, Operation.BUILD, RunPhase.INTERRUPTED,
             "disk full", 7L);
         assertTrue(RollbackNoticeStore.append(world, notice));
 
@@ -271,6 +271,6 @@ public class RollbackNoticeStoreTest {
         long timestamp) {
         return new RollbackNotice(
             player, dimension, minX, minY, minZ, maxX, maxY, maxZ, placed,
-            Kind.INTERRUPTED_NOT_ROLLED_BACK, Operation.FILL, RunPhase.INTERRUPTED, null, timestamp);
+            Kind.INTERRUPTED_NOT_ROLLED_BACK, Operation.BUILD, RunPhase.INTERRUPTED, null, timestamp);
     }
 }

@@ -1,10 +1,8 @@
 package club.heiqi.qz_architect.integration.minecraft;
 
-import java.util.ArrayList;
-import java.util.List;
+import java.util.Map;
 
 import club.heiqi.qz_architect.blueprint.model.TileEntityData;
-import club.heiqi.qz_architect.blueprint.projection.MaterialBuffer;
 import club.heiqi.qz_architect.blueprint.projection.MaterialKey;
 import club.heiqi.qz_architect.integration.minecraft.PlacementModeAdapter.Escrow;
 import club.heiqi.qz_architect.integration.minecraft.PlacementModeAdapter.InventoryVerdict;
@@ -17,8 +15,8 @@ import net.minecraft.world.WorldServer;
  * TileEntity NBT 完整克隆进世界，包括容器物品栏内容。
  *
  * <p><b>为什么创造也走容器</b>：容器是"这次建造的材料账"，与材料从哪来无关。创造模式若绕过容器，
- * 建造收口就要分叉出第二条扣减路径（一条从容器、一条什么都不做），而"建造成功后材料账归零"
- * 这个不变量也就只对生存成立。凭空生成的部分由填充方一次性补齐，之后与生存完全同构。</p>
+ * 建造就要分叉出第二条扣减路径（一条从容器、一条什么都不做）。凭空生成的实际量同样记入 S/B，
+ * 之后与生存使用同一条收费和退款路径；建造结束不主动清余额。</p>
  */
 public final class CreativeModeAdapter implements PlacementModeAdapter {
 
@@ -32,27 +30,12 @@ public final class CreativeModeAdapter implements PlacementModeAdapter {
     }
 
     @Override
-    public Escrow escrowMaterials(
-        EntityPlayerMP player, MaterialRequirements required, MaterialBuffer buffer) {
-        final List<MaterialKey> filled = new ArrayList<MaterialKey>();
-        final List<Long> amounts = new ArrayList<Long>();
-        for (MaterialRequirements.Entry entry : required.entries()) {
-            MaterialKey key = MaterialIdentities.keyOf(entry.getRequirement());
-            long missing = (long) entry.getCount() - buffer.amountOf(key);
-            if (missing > 0L) {
-                buffer.deposit(key, missing);
-                filled.add(key);
-                amounts.add(Long.valueOf(missing));
-            }
-        }
-        return new Escrow(InventoryVerdict.sufficient(), new Runnable() {
-
+    public Escrow escrowMaterials(EntityPlayerMP player, Map<MaterialKey, Long> missing) {
+        // 创造同样给出实际转入向量；S/B 统一由 Projection 提交，来源没有库存可扣。
+        return new Escrow(InventoryVerdict.sufficient(), missing, new Runnable() {
             @Override
             public void run() {
-                // 撤销凭空补齐的部分（玩家物品栏本来就没动过）
-                for (int index = filled.size() - 1; index >= 0; index--) {
-                    buffer.withdraw(filled.get(index), amounts.get(index).longValue());
-                }
+                // 创造来源无库存，目标信用由投影凭据单独撤回。
             }
         });
     }

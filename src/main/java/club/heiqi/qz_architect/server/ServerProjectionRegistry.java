@@ -1,6 +1,9 @@
 package club.heiqi.qz_architect.server;
 
 import java.io.File;
+import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.SupplySnapshot;
+import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.DemandStatus;
+import club.heiqi.qz_architect.blueprint.projection.SupplyMode;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -126,6 +129,10 @@ public final class ServerProjectionRegistry {
     static final int VERIFY_PER_TICK = 8192;
     static final int ROLLBACK_PER_TICK = 2048;
     private static final int NOTIFY_PER_TICK = 8192;
+    /** 每个投影的普通供料（NORMAL 模式）最大并发受理数。 */
+    private static final int MAX_NORMAL_PENDING_PER_PROJECTION = 16;
+    /** 每个投影的动态补料（REPLENISH 模式）最大并发受理数；高于普通供料，确保建造时的动态补料不被普通供料挤占队列。 */
+    private static final int MAX_REPLENISH_PENDING_PER_PROJECTION = 32;
 
     /** 多投影并存时单个执行器的预算下限（纳秒）：低于 1 ms 时分片推进几乎不动。 */
     static final long MIN_STAGE_BUDGET_NANOS = 1_000_000L;
@@ -154,6 +161,27 @@ public final class ServerProjectionRegistry {
      * 因此不做同步。</p>
      */
     private long nextAttempt;
+
+    /** 世界回调和来源回调只能投递下一次变更，不能重入正在提交的材料/世界事务。 */
+    private final java.util.ArrayDeque<Runnable> materialChanges = new java.util.ArrayDeque<Runnable>();
+    private boolean changingMaterials;
+
+    private void mutate(Runnable action) {
+        materialChanges.addLast(action);
+        if (changingMaterials) {
+            return;
+        }
+        changingMaterials = true;
+        try {
+            // 本次入口只消化进入时已有的队列；回调持续重入不能占满主线程。
+            int count = materialChanges.size();
+            while (count-- > 0 && !materialChanges.isEmpty()) {
+                materialChanges.removeFirst().run();
+            }
+        } finally {
+            changingMaterials = false;
+        }
+    }
 
     /** @return 新的运行受理序号（严格递增、恒为正） */
     private long allocateAttempt() {
@@ -282,6 +310,30 @@ public final class ServerProjectionRegistry {
      * 若只清前两张，旧世界的运行身份与终态就会配给新世界里复用的投影 id。</p>
      */
     private final Map<Long, RunRecord> runRecords = new LinkedHashMap<Long, RunRecord>();
+    /** 只保存每模式最后一次结果；在途队列有硬上界，不积累请求历史。 */
+    private final Map<Long, java.util.EnumMap<SupplyMode, SupplyRun>> supplyRecords = new LinkedHashMap<>();
+    private final List<SupplyRun> pendingSupplies = new ArrayList<SupplyRun>();
+    private final Map<Long, BuildJob> demandPreparations = new LinkedHashMap<Long, BuildJob>();
+
+    private static final class SupplyRun {
+        final Projection projection;
+        final EntityPlayerMP player;
+        final long requestId;
+        final SupplyMode mode;
+        final RunIdentity identity;
+        final ReceiptSink sink;
+        RunOutcome outcome;
+        long supplied;
+        SupplyRun(Projection projection, EntityPlayerMP player, OperationRequest request,
+            RunIdentity identity, ReceiptSink sink) {
+            this.projection = projection;
+            this.player = player;
+            this.requestId = request.getRequestId();
+            this.mode = request.getSupplyMode();
+            this.identity = identity;
+            this.sink = sink;
+        }
+    }
     /** 每投影最多一个接管续操作；先等 BUILD 未决凭据收敛，再执行旧操作语义。 */
     private final Map<Long, Runnable> pendingTakeovers = new LinkedHashMap<Long, Runnable>();
     /**
@@ -348,7 +400,7 @@ public final class ServerProjectionRegistry {
      *
      * <p><b>装载时必须把在途态退回 {@code MARKED}</b>：执行器<b>不跨重启</b>——它绑着世界、回滚账本与
      * 发起玩家，进程一停就没了。磁盘上的 {@code BUILDING} / {@code REMOVING} / {@code MOVING} 因此只说明
-     * "上次没走正常停机"；若原样装载，那份投影既没有执行器推进、又过不了 {@link #fill} 的状态闸门，
+     * "上次没走正常停机"；若原样装载，那份投影既没有执行器推进、又过不了 {@link #build} 的状态闸门，
      * 玩家只能取消它（而取消按不变量 P4 保留已放置的方块、不退材料）。退回待填充后可以重新操作。</p>
      *
      * <p>三种在途态用同一判据收口（{@link #isInFlight}）：它们表达的都是"有执行器正在动它"，
@@ -358,10 +410,13 @@ public final class ServerProjectionRegistry {
      * 留着一个上一轮的数字比清零更容易误导——面板会显示"建造中 128/4096"，而其实什么都没在跑。</p>
      */
     private void loadProjections() {
+        // 队列闭包携带旧玩家与请求，绝不能跨世界会话按复用 id 执行。
+        materialChanges.clear();
         clearBudgets();
         projections.clear();
         // 装载 = 换了一个世界会话：旧世界的运行身份与终态绝不能配给新世界里复用的投影 id
         runRecords.clear();
+        clearSupplies();
         long highest = 0L;
         int interrupted = 0;
         for (Projection projection : ProjectionStore.loadAll(worldDirectory)) {
@@ -535,7 +590,8 @@ public final class ServerProjectionRegistry {
     private static boolean isInFlight(ProjectionState state) {
         return state == ProjectionState.BUILDING
             || state == ProjectionState.REMOVING
-            || state == ProjectionState.MOVING;
+            || state == ProjectionState.MOVING
+            || state == ProjectionState.SUPPLYING;
     }
 
     /**
@@ -547,7 +603,7 @@ public final class ServerProjectionRegistry {
      * 这是刻意的：宁可让玩家重新投影，也不让参数追着已建块跑。</p>
      */
     private static boolean hasBeenBuilt(Projection projection) {
-        return projection.getLastBatchId() > 0L;
+        return projection.isBuildAccepted();
     }
 
     /** @return 失败留痕里的位置后缀（无定位时为空串） */
@@ -679,6 +735,10 @@ public final class ServerProjectionRegistry {
     }
 
     public void create(EntityPlayerMP player, CreateRequest request, ReceiptSink sink) {
+        mutate(() -> createNow(player, request, sink));
+    }
+
+    private void createNow(EntityPlayerMP player, CreateRequest request, ReceiptSink sink) {
         Status scopeFailure = scopeFailure(player, request.getDimension());
         if (scopeFailure != null) {
             receiptQuietly(sink, Receipt.created(scopeFailure, 0L, request.getRequestId()));
@@ -790,8 +850,8 @@ public final class ServerProjectionRegistry {
     /**
      * 投影操作（C2S 指令域）。
      *
-     * <p>五个操作码在协议里一次定义完整（蓝图 §3.2），<b>执行体已全部落地</b>：填充建造、取消投影、
-     * 移除投影（匹配式遍历清扫 + 材料掉落返还）、再编辑、移动（投影连同已建造的块一起搬）。
+     * <p>FILL 只供料，BUILD 独立受理建造；取消、移除、再编辑和移动保留各自执行入口。
+     * 所有操作与世界推进共用材料变更临界段，外部回调重入只排队。
      * 拒绝一律带原因，不静默丢弃。</p>
      *
      * @param player  发起玩家
@@ -799,20 +859,39 @@ public final class ServerProjectionRegistry {
      * @param sink    回执端口
      */
     public void operate(EntityPlayerMP player, OperationRequest request, ReceiptSink sink) {
+        ReceiptSink correlated = receipt -> receiptQuietly(sink, new Receipt(receipt.getOperation(),
+            receipt.getStatus(), receipt.getProjectionId(), request.getRequestId(), receipt.getDetail(),
+            receipt.getRun(), receipt.getOutcome(), receipt.isSettled(), receipt.getRevision(),
+            request.getSupplyMode()));
+        mutate(() -> operateNow(player, request, correlated));
+    }
+
+    private void operateNow(EntityPlayerMP player, OperationRequest request, ReceiptSink sink) {
         Projection projection = projections.get(Long.valueOf(request.getProjectionId()));
         if (projection == null) {
+            if (request.getOperation() == Operation.FILL) {
+                rejectSupply(request, sink, Status.PROJECTION_NOT_FOUND);
+                return;
+            }
             receiptQuietly(sink, operationReceipt(
                 request.getOperation(), Status.PROJECTION_NOT_FOUND, request.getProjectionId()));
             return;
         }
         if (pendingTakeovers.containsKey(Long.valueOf(projection.getId()))) {
+            if (request.getOperation() == Operation.FILL) {
+                rejectSupply(request, sink, Status.STATE_NOT_ALLOWED);
+                return;
+            }
             receiptQuietly(sink, operationReceipt(
                 request.getOperation(), Status.STATE_NOT_ALLOWED, projection.getId()));
             return;
         }
         switch (request.getOperation()) {
             case FILL:
-                fill(player, projection, request, sink);
+                supply(player, projection, request, sink);
+                return;
+            case BUILD:
+                build(player, projection, request, sink);
                 return;
             case CANCEL:
                 cancelProjection(player, projection, sink);
@@ -831,46 +910,267 @@ public final class ServerProjectionRegistry {
         }
     }
 
-    /**
-     * 填充建造：给这份投影启动一次建造执行。
-     *
-     * <p><b>材料按段托管、按安装单元首写前消费</b>（H6）：每段 PREFLIGHT 末尾把该段「需求 − 容器已有」
-     * 的差额搬进投影容器并只标 dirty（周期保存合并落盘，不再每次托管立即写盘）；真实扣减在每个安装单元的
-     * <b>首个世界 API 之前</b>完成（写前消费），不是按预检需求——两者在跨 tick 竞态下会分叉，
-     * 理由见 {@code BuildJob#chargeUnit} 的说明。</p>
-     *
-     * <p><b>可填充档位 = 待填充 + 已完成</b>：后者是补建入口（已经匹配的格零写零费）。建造中 / 移除中 /
-     * 移动中仍然拒绝：那三种状态的含义是「有执行器正在动它」，再填充会让两个执行器抢同一份投影。</p>
-     *
-     * <p>幂等键 = 投影 id + 递增批次号：重复投递的旧批次回 {@link Status#STALE_BATCH}，
-     * 不产生第二次建造。</p>
-     */
-    private void fill(EntityPlayerMP player, Projection projection, OperationRequest request, ReceiptSink sink) {
-        // 可填充档位 = 待填充 + 已完成：后者是「补建」入口——流式契约下失败只保留现场，玩家靠再次
-        // 填充把没建成的部分补上（匹配的格由判定顺序跳过、不计费）。建造中 / 移除中 / 移动中仍然拒绝：
-        // 那三种状态的含义是「有执行器正在动它」，再填充会让两个执行器抢同一份投影。
-        ProjectionState state = projection.getState();
-        if (state != ProjectionState.MARKED && state != ProjectionState.COMPLETE) {
-            receiptQuietly(sink, operationReceipt(Operation.FILL, Status.STATE_NOT_ALLOWED, projection.getId()));
+    /** 供料受理独立于安装：同一请求只复述结果，等待 NORMAL 不占据动态请求的队头。 */
+    private void supply(EntityPlayerMP player, Projection projection, OperationRequest request, ReceiptSink sink) {
+        Long id = Long.valueOf(projection.getId());
+        java.util.EnumMap<SupplyMode, SupplyRun> records = supplyRecords.get(id);
+        for (SupplyRun run : pendingSupplies) {
+            if (run.projection == projection && run.requestId == request.getRequestId()) {
+                if (run.mode == request.getSupplyMode()) replySupply(run, sink);
+                else rejectSupply(request, sink, Status.STALE_BATCH);
+                return;
+            }
+        }
+        if (records != null) {
+            SupplyRun previous = records.get(request.getSupplyMode());
+            if (previous != null && previous.requestId == request.getRequestId()) {
+                replySupply(previous, sink);
+                return;
+            }
+        }
+        if (request.getRequestId() <= projection.getLastSupplyRequestId()) {
+            rejectSupply(request, sink, Status.STALE_BATCH);
             return;
         }
-        if (request.getBatchId() <= projection.getLastBatchId()) {
-            receiptQuietly(sink, operationReceipt(Operation.FILL, Status.STALE_BATCH, projection.getId()));
+        ProjectionState state = projection.getState();
+        if (state != ProjectionState.MARKED && state != ProjectionState.COMPLETE
+            && state != ProjectionState.BUILDING && state != ProjectionState.SUPPLYING) {
+            rejectSupply(request, sink, Status.STATE_NOT_ALLOWED);
+            return;
+        }
+        if (scopeFailure(player, projection.getDimension()) != null) {
+            rejectSupply(request, sink, Status.WORLD_CHANGED);
+            return;
+        }
+        int count = 0;
+        for (SupplyRun run : pendingSupplies) {
+            if (run.projection == projection && run.mode == request.getSupplyMode()) count++;
+        }
+        int limit = request.getSupplyMode() == SupplyMode.REPLENISH
+            ? MAX_REPLENISH_PENDING_PER_PROJECTION : MAX_NORMAL_PENDING_PER_PROJECTION;
+        if (count >= limit) {
+            rejectSupply(request, sink, Status.STATE_NOT_ALLOWED);
+            return;
+        }
+        long previousId = projection.getLastSupplyRequestId();
+        projection.setLastSupplyRequestId(request.getRequestId());
+        if (state != ProjectionState.BUILDING) projection.setState(ProjectionState.SUPPLYING);
+        if (!persist(projection, "accepting supply " + request.getRequestId())) {
+            projection.setLastSupplyRequestId(previousId);
+            projection.setState(state);
+            rejectSupply(request, sink, Status.SERVER_STORAGE_UNAVAILABLE);
+            return;
+        }
+        RunIdentity identity = new RunIdentity(EPOCH, projection.getId(), Operation.FILL.getCode(),
+            allocateAttempt(), request.getSupplyMode());
+        SupplyRun run = new SupplyRun(projection, player, request, identity, sink);
+        if (records == null) {
+            records = new java.util.EnumMap<SupplyMode, SupplyRun>(SupplyMode.class);
+            supplyRecords.put(id, records);
+        }
+        records.put(run.mode, run);
+        pendingSupplies.add(run);
+        activateBudget(projection, null);
+        replySupply(run, sink);
+        broadcastView();
+    }
+
+    private void rejectSupply(OperationRequest request, ReceiptSink sink, Status status) {
+        receiptQuietly(sink, new Receipt(Operation.FILL, status, request.getProjectionId(), request.getRequestId(),
+            ResultDetail.none(), null, null, true, observations.tick(), request.getSupplyMode()));
+    }
+
+    private void replySupply(SupplyRun run, ReceiptSink sink) {
+        RunOutcome outcome = run.outcome;
+        receiptQuietly(sink, new Receipt(Operation.FILL, outcome == null ? Status.SUCCESS : outcome.getStatus(),
+            run.projection.getId(), run.requestId, outcome == null ? ResultDetail.none() : outcome.getDetail(),
+            run.identity, outcome, outcome != null, observations.tick(), run.mode));
+    }
+
+    private void advanceSupplies() {
+        for (SupplyMode mode : new SupplyMode[] { SupplyMode.REPLENISH, SupplyMode.NORMAL }) {
+            for (SupplyRun run : new ArrayList<SupplyRun>(pendingSupplies)) {
+                if (run.mode != mode) continue;
+                Projection projection = run.projection;
+                Long id = Long.valueOf(projection.getId());
+                if (projections.get(id) != projection || pendingTakeovers.containsKey(id)) {
+                    finishSupply(run, Status.PROJECTION_NOT_FOUND);
+                    continue;
+                }
+                try {
+                    if (scopeFailure(run.player, projection.getDimension()) != null) {
+                        finishSupply(run, Status.WORLD_CHANGED);
+                        continue;
+                    }
+                    PendingMaterialDemand demand = null;
+                    if (mode == SupplyMode.NORMAL) {
+                        if (projection.getBudget().getStatus() == BudgetStatus.FAILED) {
+                            finishSupply(run, Status.BLUEPRINT_INVALID);
+                            continue;
+                        }
+                        if (projection.getBudget().getStatus() != BudgetStatus.VALID) continue;
+                    } else {
+                        ProjectionJob job = jobs.get(id);
+                        if (job instanceof BuildJob) {
+                            demand = ((BuildJob) job).demand;
+                            if (!demand.isComplete()) continue;
+                        } else {
+                            BuildJob preparation = demandPreparations.get(id);
+                            if (preparation == null) {
+                                preparation = prepareDemand(run);
+                                demandPreparations.put(id, preparation);
+                            }
+                            preparation.step();
+                            if (preparation.stage == BuildJob.Stage.DONE) {
+                                finishSupply(run, preparation.failureStatus == null
+                                    ? Status.PLACEMENT_FAILED : preparation.failureStatus);
+                                continue;
+                            }
+                            demand = preparation.demand;
+                            if (!demand.isComplete()) continue;
+                        }
+                    }
+                    final PendingMaterialDemand capturedDemand = demand;
+                    final long revision = demand == null ? 0L : demand.revision();
+                    Map<MaterialKey, Long> obligations = demand == null
+                        ? Collections.<MaterialKey, Long>emptyMap() : demand.amounts();
+                    Map<MaterialKey, Long> beforeSupply = projection.getSuppliedTotals();
+                    Status result = transferSupply(projection, run.player, mode, obligations,
+                        () -> projections.get(id) == projection && pendingSupplies.contains(run)
+                            && (capturedDemand == null || capturedDemand.revision() == revision));
+                    for (Map.Entry<MaterialKey, Long> entry : projection.getSuppliedTotals().entrySet()) {
+                        // 这是跨身份的观测总数，不是资产账；超界饱和，不能把已持久成功的供料改报失败。
+                        long delta = entry.getValue().longValue()
+                            - beforeSupply.getOrDefault(entry.getKey(), Long.valueOf(0L)).longValue();
+                        run.supplied = delta > Long.MAX_VALUE - run.supplied
+                            ? Long.MAX_VALUE : run.supplied + delta;
+                    }
+                    finishSupply(run, result == null || result == Status.NOT_ENOUGH_ITEMS ? Status.SUCCESS : result);
+                } catch (IOException | RuntimeException | LinkageError failure) {
+                    QzArchitect.LOG.error("Could not supply projection " + projection.getId(), failure);
+                    finishSupply(run, Status.PLACEMENT_FAILED);
+                }
+            }
+        }
+    }
+
+    /** 复用段准备器，只打开首个有界窗口；不会启动 BUILD、清运行账或进入世界写阶段。 */
+    private BuildJob prepareDemand(SupplyRun run) throws IOException {
+        Projection projection = run.projection;
+        Blueprint blueprint = decodeForActiveProjection(projection);
+        TransformedPlacementCursor transformed = new TransformedPlacementCursor(blueprint,
+            projection.getTransform(), stateAdapter);
+        PlacementScope scope = resolveScope(transformed.getDimensions());
+        ScopedPlacementCursor cursor = new ScopedPlacementCursor(transformed, scope, transformed);
+        PlacementBounds bounds = PlacementBounds.at(projection.getOriginX(), projection.getOriginY(),
+            projection.getOriginZ(), cursor.getDimensions().getSizeX(), cursor.getDimensions().getSizeY(),
+            cursor.getDimensions().getSizeZ());
+        return new BuildJob(run.player, projection, (WorldServer) run.player.worldObj, cursor, bounds,
+            run.identity, observations, MinecraftBlockIdentity.INSTANCE, stateAdapter, tileEntityAdapter,
+            PlacementModeAdapterFactory.forPlayer(run.player), new PlacementItemCostResolver(),
+            (target, required) -> null, (status, phase, placed, detail) -> {}, BuildJob.Purpose.PREPARE_DEMAND);
+    }
+
+    private void clearSupplies() {
+        for (BuildJob preparation : demandPreparations.values()) preparation.releaseResources();
+        demandPreparations.clear();
+        pendingSupplies.clear();
+        supplyRecords.clear();
+    }
+
+    private void forgetSupplies(long projectionId) {
+        Long id = Long.valueOf(projectionId);
+        for (SupplyRun run : new ArrayList<SupplyRun>(pendingSupplies)) {
+            if (run.projection.getId() == projectionId) finishSupply(run,
+                projections.containsKey(id) ? Status.STATE_NOT_ALLOWED : Status.PROJECTION_NOT_FOUND);
+        }
+        supplyRecords.remove(id);
+        BuildJob preparation = demandPreparations.remove(id);
+        if (preparation != null) preparation.releaseResources();
+    }
+
+    private void finishSupply(SupplyRun run, Status status) {
+        pendingSupplies.remove(run);
+        Projection projection = run.projection;
+        Long id = Long.valueOf(projection.getId());
+        // NORMAL 的完成不拥有动态准备器，不能把跨 tick 的 D 准备反复清零。
+        if (run.mode == SupplyMode.REPLENISH) {
+            BuildJob preparation = demandPreparations.remove(id);
+            if (preparation != null) preparation.releaseResources();
+        }
+        if (projections.get(id) == projection) {
+            boolean pending = false;
+            for (SupplyRun other : pendingSupplies) if (other.projection == projection) pending = true;
+            if (!pending && projection.getState() == ProjectionState.SUPPLYING) {
+                projection.setState(ProjectionState.MARKED);
+            }
+            if (!persist(projection, "settling supply " + run.requestId)) status = Status.SERVER_STORAGE_UNAVAILABLE;
+        }
+        run.outcome = new RunOutcome(run.identity, status == Status.SUCCESS ? RunPhase.DONE : RunPhase.FAILED,
+            status, ResultDetail.none(), new RunCounters(0L, 0L, 0L, 0L, 0L, run.supplied),
+            RunWarnings.none());
+        replySupply(run, run.sink);
+        broadcastView();
+    }
+
+    /** 同一来源提交同时服务显式供料和 BUILD 段末自动动态补料。 */
+    private Status transferSupply(Projection projection, EntityPlayerMP player, SupplyMode mode,
+        Map<MaterialKey, Long> demand, java.util.function.BooleanSupplier current) {
+        if (scopeFailure(player, projection.getDimension()) != null) return Status.WORLD_CHANGED;
+        if (!current.getAsBoolean()) return Status.PROJECTION_NOT_FOUND;
+        Map<MaterialKey, Long> missing = new LinkedHashMap<MaterialKey, Long>();
+        Set<MaterialKey> keys = new LinkedHashSet<MaterialKey>(demand.keySet());
+        if (mode == SupplyMode.NORMAL) {
+            for (MaterialManifest.Entry entry : projection.getManifest().entries()) keys.add(entry.getKey());
+        }
+        for (MaterialKey key : keys) {
+            long amount = mode.missing(projection.getManifest().needOf(key),
+                projection.getSuppliedTotals().getOrDefault(key, Long.valueOf(0L)).longValue(),
+                demand.getOrDefault(key, Long.valueOf(0L)).longValue(), projection.getBuffer().amountOf(key));
+            if (amount > 0L) missing.put(key, Long.valueOf(amount));
+        }
+        Status result = commitSupply(projection, missing, (sourcePlayer, gap) -> {
+            PlacementModeAdapter.Escrow receipt = MaterialSources.provide(sourcePlayer, gap);
+            return receipt != null ? receipt : PlacementModeAdapterFactory.forPlayer(sourcePlayer)
+                .escrowMaterials(sourcePlayer, gap);
+        }, player, value -> persist(value, "committing " + mode + " supply"),
+            () -> current.getAsBoolean() && scopeFailure(player, projection.getDimension()) == null);
+        return result == Status.PROJECTION_NOT_FOUND && scopeFailure(player, projection.getDimension()) != null
+            ? Status.WORLD_CHANGED : result;
+    }
+
+    /**
+     * 独立 BUILD：受理即冻结参数；供料不设置 buildAccepted。
+     * PREFLIGHT 末尾按当前 D−B 自动动态供料并立即保存 S/B；安装单元首个世界副作用前消费。
+     * MARKED、COMPLETE、SUPPLYING 可以开始一次建造，已运行的世界作业仍不能并发启动。
+     * BUILD 使用自己的递增请求水位，供料的 mode/requestId 不参与建造幂等。
+     */
+    private void build(EntityPlayerMP player, Projection projection, OperationRequest request, ReceiptSink sink) {
+        ProjectionState state = projection.getState();
+        if (state != ProjectionState.MARKED && state != ProjectionState.COMPLETE
+            && state != ProjectionState.SUPPLYING) {
+            receiptQuietly(sink, operationReceipt(Operation.BUILD, Status.STATE_NOT_ALLOWED, projection.getId()));
+            return;
+        }
+        if (request.getRequestId() <= projection.getLastBuildRequestId()) {
+            receiptQuietly(sink, operationReceipt(Operation.BUILD, Status.STALE_BATCH, projection.getId()));
             return;
         }
         if (player.worldObj == null
             || player.dimension != projection.getDimension()
             || !(player.worldObj instanceof WorldServer)) {
-            receiptQuietly(sink, operationReceipt(Operation.FILL, Status.WORLD_CHANGED, projection.getId()));
+            receiptQuietly(sink, operationReceipt(Operation.BUILD, Status.WORLD_CHANGED, projection.getId()));
             return;
         }
         final WorldServer world = (WorldServer) player.worldObj;
+        BuildJob preparation = demandPreparations.remove(Long.valueOf(projection.getId()));
+        if (preparation != null) preparation.releaseResources();
         final long projectionId = projection.getId();
         try {
             Blueprint blueprint = decodeForActiveProjection(projection);
             activateBudget(projection, blueprint);
             if (projections.get(Long.valueOf(projectionId)) != projection) {
-                receiptQuietly(sink, operationReceipt(Operation.FILL, Status.PROJECTION_NOT_FOUND, projectionId));
+                receiptQuietly(sink, operationReceipt(Operation.BUILD, Status.PROJECTION_NOT_FOUND, projectionId));
                 return;
             }
             TransformedPlacementCursor transformed = new TransformedPlacementCursor(
@@ -899,12 +1199,12 @@ public final class ServerProjectionRegistry {
             // 适配器取一次并显式传给两处（托管端口与执行器）：同一份作业必须用同一个模式口径，
             // 靠"工厂返回单例"来保证只是巧合。
             final PlacementModeAdapter modeAdapter = PlacementModeAdapterFactory.forPlayer(player);
-            final long batchId = request.getBatchId();
+            final long batchId = request.getRequestId();
             // 运行身份在这里分配一次，随后交给执行器（实时读数）、受理帧与终态回调（终态回执）——
             // 同一个不可变对象一路传下去，避免在几个地方各自组装出"看起来一样"的身份。
             // batchId 只继续充当幂等键，两者不是同一件事（见 RunIdentity 的说明）
             final RunIdentity identity = new RunIdentity(
-                EPOCH, projectionId, Operation.FILL.getCode(), allocateAttempt());
+                EPOCH, projectionId, Operation.BUILD.getCode(), allocateAttempt());
             ProjectionJob job = new BuildJob(
                 player,
                 projection,
@@ -922,18 +1222,16 @@ public final class ServerProjectionRegistry {
 
                     @Override
                     public Status escrow(Projection target, MaterialRequirements required) {
-                        return escrowForSegment(
-                            target,
-                            required,
-                            (escrowPlayer, escrowRequired, escrowBuffer) -> {
-                                // 材料来源扩展点优先：接管的来源排在默认物品栏语义之前
-                                //（蓝图 §3 第 7 项；全部来源都不接管时才回落当前 GameType）
-                                PlacementModeAdapter.Escrow provided = MaterialSources.provide(
-                                    escrowPlayer, escrowRequired, escrowBuffer);
-                                return provided != null ? provided : modeAdapter.escrowMaterials(
-                                    escrowPlayer, escrowRequired, escrowBuffer);
-                            },
-                            player);
+                        BuildJob active = (BuildJob) jobs.get(Long.valueOf(target.getId()));
+                        long revision = active.demand.revision();
+                        return escrowForSegment(target, required,
+                            (sourcePlayer, missing) -> {
+                                PlacementModeAdapter.Escrow provided = MaterialSources.provide(sourcePlayer, missing);
+                                return provided != null ? provided : modeAdapter.escrowMaterials(sourcePlayer, missing);
+                            }, player, value -> persist(value, "committing automatic replenishment"),
+                            () -> projections.get(Long.valueOf(target.getId())) == target
+                                && jobs.get(Long.valueOf(target.getId())) == active
+                                && active.demand.revision() == revision);
                     }
                 },
                 new ProjectionSettled() {
@@ -947,10 +1245,12 @@ public final class ServerProjectionRegistry {
             // 下面 catch 里的 SERVER_STORAGE_UNAVAILABLE 服务的是受理落盘失败（文案指向服务端存储，
             // 而不是"蓝图无效"，否则玩家会反复缩小蓝图重试）。
             jobs.put(Long.valueOf(projectionId), job);
-            long previousBatchId = projection.getLastBatchId();
-            projection.setLastBatchId(request.getBatchId());
+            long previousBatchId = projection.getLastBuildRequestId();
+            projection.setLastBuildRequestId(request.getRequestId());
+            boolean previouslyAccepted = projection.isBuildAccepted();
+            projection.setBuildAccepted(true);
             projection.setState(ProjectionState.BUILDING);
-            if (!persist(projection, "accepting fill " + request.getBatchId())) {
+            if (!persist(projection, "accepting fill " + request.getRequestId())) {
                 // 回退必须是**整份**的：只退 state 不退幂等键会留下部分提交——
                 // 磁盘上没有这次填充，内存里却记着"这个批次已经受理过"
                 jobs.remove(Long.valueOf(projectionId));
@@ -958,9 +1258,10 @@ public final class ServerProjectionRegistry {
                 // **恢复进入前的状态**，而不是硬写 MARKED：可填充档位现在包含「已完成」，被拒绝的补建
                 // 若把内存降级成 MARKED 而盘上仍是 COMPLETE，就制造了一次状态分叉——玩家只看到
                 // 「服务端存储不可用」，投影却悄悄掉了一档。
+                projection.setBuildAccepted(previouslyAccepted);
                 projection.setState(state);
-                projection.setLastBatchId(previousBatchId);
-                receiptQuietly(sink, operationReceipt(Operation.FILL, Status.SERVER_STORAGE_UNAVAILABLE, projectionId));
+                projection.setLastBuildRequestId(previousBatchId);
+                receiptQuietly(sink, operationReceipt(Operation.BUILD, Status.SERVER_STORAGE_UNAVAILABLE, projectionId));
                 return;
             }
             // 受理帧带运行身份：客户端据此把随后的 realtime 读数绑到"这一次"运行上，
@@ -971,20 +1272,20 @@ public final class ServerProjectionRegistry {
             // 受理帧带观测序号：受理是一条生命周期事实，必须与清单/读数放在同一个水位上，
             // 否则一份"在受理之前生成、却比上一个清单新"的迟到清单就会把刚受理的运行当作"不在途"清掉
             receiptQuietly(sink, Receipt.accepted(
-                Operation.FILL, Status.SUCCESS, projectionId, identity, observations.tick()));
+                Operation.BUILD, Status.SUCCESS, projectionId, identity, observations.tick()));
             broadcastView();
         } catch (StackOverflowError failure) {
             QzArchitect.LOG.warn("Rejected fill for projection " + projectionId + ": decoding blew the stack", failure);
-            receiptQuietly(sink, operationReceipt(Operation.FILL, Status.MALFORMED_BLUEPRINT, projectionId));
+            receiptQuietly(sink, operationReceipt(Operation.BUILD, Status.MALFORMED_BLUEPRINT, projectionId));
         } catch (IOException | RuntimeException | LinkageError failure) {
             // 执行资源建不出来（IOException）与完整范围越界（IllegalArgumentException）都在这里收口：
             // 前者是服务端存储问题，后者是投影自己的参数问题，两者的玩家动作完全不同
             if (failure instanceof IllegalArgumentException) {
-                receiptQuietly(sink, operationReceipt(Operation.FILL, Status.OUT_OF_BOUNDS, projectionId));
+                receiptQuietly(sink, operationReceipt(Operation.BUILD, Status.OUT_OF_BOUNDS, projectionId));
                 return;
             }
             QzArchitect.LOG.error("Rejected fill for projection " + projectionId, failure);
-            receiptQuietly(sink, operationReceipt(Operation.FILL, Status.SERVER_STORAGE_UNAVAILABLE, projectionId));
+            receiptQuietly(sink, operationReceipt(Operation.BUILD, Status.SERVER_STORAGE_UNAVAILABLE, projectionId));
         }
     }
 
@@ -1028,6 +1329,7 @@ public final class ServerProjectionRegistry {
         projections.remove(Long.valueOf(projection.getId()));
         // 投影已经不存在：它的运行记录随之失效（视图不会再列出它，查询也没有对象可归属）
         runRecords.remove(Long.valueOf(projection.getId()));
+        forgetSupplies(projection.getId());
         // 已删档必须同时清 dirty，否则周期保存会把它写回来
         dirtyProjections.remove(Long.valueOf(projection.getId()));
         receiptQuietly(sink, operationReceipt(Operation.CANCEL, Status.SUCCESS, projection.getId()));
@@ -1421,6 +1723,7 @@ public final class ServerProjectionRegistry {
             projections.remove(Long.valueOf(projectionId));
             // 投影已经不存在了：它的运行记录随之失效（视图不会再列出它，查询也没有对象可归属）
             runRecords.remove(Long.valueOf(projectionId));
+            forgetSupplies(projectionId);
             dirtyProjections.remove(Long.valueOf(projectionId));
             broadcastView();
             notifySettled(player, Operation.REMOVE, projectionId, status, detail,
@@ -1462,6 +1765,7 @@ public final class ServerProjectionRegistry {
      * 事实档：世界已按作业自己的中止语义处理（建造保留已写、移除 / 移动整份还原），玩家可以重新填充。</p>
      */
     private boolean abortInFlight(Projection projection, Runnable afterSettlement) {
+        forgetSupplies(projection.getId());
         Long id = Long.valueOf(projection.getId());
         ProjectionJob running = jobs.get(id);
         if (running == null) {
@@ -1616,7 +1920,7 @@ public final class ServerProjectionRegistry {
             warnings);
         recordOutcome(projectionId, outcome);
         broadcastView();
-        notifySettled(player, Operation.FILL, projectionId, status, detail, outcome);
+        notifySettled(player, Operation.BUILD, projectionId, status, detail, outcome);
     }
 
     /**
@@ -1661,7 +1965,10 @@ public final class ServerProjectionRegistry {
             effectiveTerminalReceipt().send(player, outcome == null
                 ? Receipt.settled(operation, status, projectionId, detail)
                 // 终态同样是生命周期事件：带同源序号，客户端才能判断"这份清单是否比这次结束更新"
-                : Receipt.settled(operation, projectionId, outcome, observations.tick()));
+                : new Receipt(operation, outcome.getStatus(), projectionId,
+                    operation == Operation.BUILD && projections.containsKey(Long.valueOf(projectionId))
+                        ? projections.get(Long.valueOf(projectionId)).getLastBuildRequestId() : 0L,
+                    outcome.getDetail(), outcome.getIdentity(), outcome, true, observations.tick()));
         } catch (RuntimeException | LinkageError failure) {
             QzArchitect.LOG.error("Could not deliver the terminal receipt of " + operation
                 + " for projection " + projectionId + " (" + status + ")", failure);
@@ -1729,15 +2036,37 @@ public final class ServerProjectionRegistry {
         }
     }
 
+    private List<SupplySnapshot> supplySnapshots(long projectionId, long revision) {
+        List<SupplySnapshot> result = new ArrayList<SupplySnapshot>();
+        java.util.EnumMap<SupplyMode, SupplyRun> records = supplyRecords.get(Long.valueOf(projectionId));
+        if (records == null) return result;
+        for (SupplyRun run : records.values()) {
+            RunSnapshot snapshot = run.outcome != null ? null : new RunSnapshot(run.identity,
+                RunPhase.PREPARING, ProgressStage.PREFLIGHT, -1L, 0L, 0L, RunWait.NONE, 0L,
+                new RunCounters(0L, 0L, 0L, 0L, 0L, run.supplied), ResultDetail.none(), revision);
+            result.add(new SupplySnapshot(run.mode, run.requestId, run.identity, snapshot, run.outcome));
+        }
+        return result;
+    }
+
     private ProjectionReadout readoutOf(Projection projection, long revision) {
+        ProjectionJob active = jobs.get(Long.valueOf(projection.getId()));
+        BuildJob preparation = demandPreparations.get(Long.valueOf(projection.getId()));
+        PendingMaterialDemand pendingDemand = active instanceof BuildJob ? ((BuildJob) active).demand
+            : preparation == null ? null : preparation.demand;
+        DemandStatus demandStatus = pendingDemand == null ? DemandStatus.UNKNOWN
+            : pendingDemand.isComplete() ? DemandStatus.VALID : DemandStatus.PREPARING;
+        Map<MaterialKey, Long> demand = pendingDemand == null ? Collections.<MaterialKey, Long>emptyMap()
+            : pendingDemand.amounts();
         MaterialManifest manifest = projection.getManifest();
         BudgetSnapshot budget = projection.getBudget();
         MaterialBuffer buffer = projection.getBuffer();
         List<ProjectionReadout.MaterialLine> lines =
             new ArrayList<ProjectionReadout.MaterialLine>(manifest.size() + buffer.size());
         boolean truncated = false;
-        if (!manifest.isEmpty() || !buffer.isEmpty()) {
-            Set<MaterialKey> keys = new LinkedHashSet<MaterialKey>();
+        if (!manifest.isEmpty() || !buffer.isEmpty() || !demand.isEmpty() || !projection.getSuppliedTotals().isEmpty()) {
+            Set<MaterialKey> keys = new LinkedHashSet<MaterialKey>(demand.keySet());
+            keys.addAll(projection.getSuppliedTotals().keySet());
             for (MaterialManifest.Entry entry : manifest.entries()) {
                 keys.add(entry.getKey());
             }
@@ -1753,12 +2082,13 @@ public final class ServerProjectionRegistry {
                     key.getName(),
                     key.getDamage(),
                     key.getNbtFingerprint() != null,
-                    budget.getStatus() == BudgetStatus.VALID ? manifest.needOf(key) : 0L,
+                    demand.getOrDefault(key, Long.valueOf(0L)).longValue(),
                     buffer.amountOf(key),
                     budget.getStatus() == BudgetStatus.UNKNOWN ? 0L : manifest.needOf(key),
                     budget.getStatus() == BudgetStatus.VALID ? manifest.needOf(key) : 0L,
                     projection.getSuppliedTotals().getOrDefault(key, Long.valueOf(0L)).longValue(),
-                    0L,
+                    SupplyMode.REPLENISH.missing(0L, 0L,
+                        demand.getOrDefault(key, Long.valueOf(0L)).longValue(), buffer.amountOf(key)),
                     0L));
             }
         }
@@ -1792,7 +2122,7 @@ public final class ServerProjectionRegistry {
             budget.getStatus(),
             budget.getGeneration(),
             budget.getScannedPrefix(),
-            budget.getExpectedVolume());
+            budget.getExpectedVolume(), demandStatus, supplySnapshots(projection.getId(), revision));
     }
 
     /**
@@ -1812,7 +2142,7 @@ public final class ServerProjectionRegistry {
     private static Receipt operationReceipt(Operation operation, Status status, long projectionId) {
         // 只有"已接下并开始执行"才是受理帧；拒绝同样是终态（这次操作到此结束，不会再发第二帧）
         return status == Status.SUCCESS
-            && (operation == Operation.FILL || operation == Operation.REMOVE || operation == Operation.MOVE)
+            && (operation == Operation.BUILD || operation == Operation.REMOVE || operation == Operation.MOVE)
             ? Receipt.operated(operation, status, projectionId)
             : Receipt.settled(operation, status, projectionId, ResultDetail.none());
     }
@@ -1852,6 +2182,10 @@ public final class ServerProjectionRegistry {
      */
     @SubscribeEvent
     public void onServerTick(TickEvent.ServerTickEvent event) {
+        mutate(() -> tickNow(event));
+    }
+
+    private void tickNow(TickEvent.ServerTickEvent event) {
         if (event.phase != TickEvent.Phase.START) {
             return;
         }
@@ -1866,6 +2200,7 @@ public final class ServerProjectionRegistry {
             ticksSinceDirtyFlush = 0;
             flushDirty();
         }
+        advanceSupplies();
         int workers = jobs.size() + budgets.size();
         if (workers == 0) {
             return;
@@ -1918,6 +2253,10 @@ public final class ServerProjectionRegistry {
      * 却不知道原因。</p>
      */
     public void onServerStopping() {
+        mutate(() -> stopNow());
+    }
+
+    private void stopNow() {
         for (ProjectionJob job : new ArrayList<ProjectionJob>(jobs.values())) {
             rollbackOnServerStop(job);
         }
@@ -1934,6 +2273,9 @@ public final class ServerProjectionRegistry {
         // 停机同样是世界会话的终点。**同步恢复必须先照旧跑完**，再清运行记录——
         // 为了清理而提前跳过恢复契约，会把"回滚过"这件事从世界上抹掉。
         runRecords.clear();
+        clearSupplies();
+        // 停机结算回调也可能重入；终态之后丢弃这些旧会话动作。
+        materialChanges.clear();
     }
 
     /**
@@ -2044,7 +2386,7 @@ public final class ServerProjectionRegistry {
             bounds == null ? projection.getOriginZ() : bounds.maxZ(),
             placedBlocks,
             RollbackNotice.Kind.NONE,
-            Operation.FILL,
+            Operation.BUILD,
             phase,
             storageFailure,
             System.currentTimeMillis());
@@ -2375,7 +2717,7 @@ public final class ServerProjectionRegistry {
     interface MaterialProvider {
 
         PlacementModeAdapter.Escrow provide(
-            EntityPlayerMP player, MaterialRequirements required, MaterialBuffer buffer);
+            EntityPlayerMP player, Map<MaterialKey, Long> missing);
     }
 
     /** 落盘入口：生产实现写世界存档目录；用例可注入恒定失败以覆盖撤销分支。 */
@@ -2401,29 +2743,46 @@ public final class ServerProjectionRegistry {
      * @param player     发起填充的玩家
      * @return null 表示托管成立；否则是让本次填充失败的状态码
      */
-    static Status escrowForSegment(
-        Projection projection,
-        MaterialRequirements required,
-        MaterialProvider provider,
-        EntityPlayerMP player) {
-        // 段需求只服务"本段从来源补差额"：它不是定义清单，因此**不写 MaterialManifest**
-        //（Q12：清单是整份蓝图的静态属性，段需求是运行态结构，两者物理分离）。
-        PlacementModeAdapter.Escrow outcome =
-            provider.provide(player, required, projection.getBuffer());
-        if (!outcome.getVerdict().isSufficient()) {
-            QzArchitect.LOG.warn(
-                "Blueprint projection {} was not filled for this segment: {}",
-                Long.valueOf(projection.getId()),
-                outcome.getVerdict().getDescription());
-            // 来源的原子性由实现自己保证：不足时物品栏与容器都保持调用前状态
-            return Status.NOT_ENOUGH_ITEMS;
+    static Status escrowForSegment(Projection projection, MaterialRequirements required,
+        MaterialProvider provider, EntityPlayerMP player, PersistSink persistence,
+        java.util.function.BooleanSupplier current) {
+        Map<MaterialKey, Long> missing = new LinkedHashMap<MaterialKey, Long>();
+        for (MaterialRequirements.Entry entry : required.entries()) {
+            MaterialKey key = MaterialIdentities.keyOf(entry.getRequirement());
+            long gap = SupplyMode.REPLENISH.missing(0L, 0L, entry.getCount(), projection.getBuffer().amountOf(key));
+            if (gap > 0L) missing.put(key, Long.valueOf(gap));
         }
-        // H6（已批准的持久化防线降级）：段材料变化只标脏，由周期保存合并落盘。
-        // **不再**"每次托管立即落盘、否则撤销搬运"——那正是本批撤销的防线。来源搬运本身失败时
-        // （provider 抛异常 / 判不足）仍由既有来源 undo 撤回背包与本次容器变更。
-        // 代价如实登记：普通保存失败或断电可能造成世界、背包、投影磁盘三方分叉，不承诺三方原子。
-        getInstance().markDirty(projection.getId());
-        return null;
+        return commitSupply(projection, missing, provider, player, persistence, current);
+    }
+
+    /** 来源只扣来源；S/B 同笔提交，保存失败撤销两边，合法 partial 保留。 */
+    private static Status commitSupply(Projection projection, Map<MaterialKey, Long> missing,
+        MaterialProvider provider, EntityPlayerMP player, PersistSink persistence,
+        java.util.function.BooleanSupplier current) {
+        if (!current.getAsBoolean()) return Status.PROJECTION_NOT_FOUND;
+        if (missing.isEmpty()) return null;
+        PlacementModeAdapter.Escrow receipt = null;
+        Projection.SupplyCredit credit = null;
+        try {
+            receipt = provider.provide(player, Collections.unmodifiableMap(missing));
+            receipt.validateAgainst(missing);
+            if (!current.getAsBoolean()) {
+                receipt.undo();
+                return Status.PROJECTION_NOT_FOUND;
+            }
+            credit = projection.creditSupply(receipt.getTransferred());
+            if (!persistence.persist(projection)) {
+                credit.rollback();
+                receipt.undo();
+                return Status.SERVER_STORAGE_UNAVAILABLE;
+            }
+            credit.commit();
+            return receipt.getVerdict().isSufficient() ? null : Status.NOT_ENOUGH_ITEMS;
+        } catch (RuntimeException | LinkageError failure) {
+            if (credit != null) credit.rollback();
+            if (receipt != null) receipt.undo();
+            throw failure;
+        }
     }
 
     // 可见性为包内：同包用例（而非 private）：同包用例要驱动真实的建造阶段机（注入状态解析端口），
@@ -2527,6 +2886,7 @@ public final class ServerProjectionRegistry {
          */
         private final Set<Long> touchedColumns = new LinkedHashSet<Long>();
         /** 本段需求（运行期结构，不持久化、不进 MaterialManifest、不进 ProjectionCodec）。 */
+        private final PendingMaterialDemand demand = new PendingMaterialDemand();
         private MaterialRequirements segmentRequired = new MaterialRequirements();
         /** 本段已预留量（RELEASE / 终态释放）。 */
         private MaterialRequirements segmentReserved = new MaterialRequirements();
@@ -2551,6 +2911,9 @@ public final class ServerProjectionRegistry {
          */
         private boolean worldWriteEntered;
 
+        enum Purpose { BUILD, PREPARE_DEMAND }
+        private final Purpose purpose;
+
         BuildJob(
             EntityPlayerMP player,
             Projection projection,
@@ -2566,6 +2929,26 @@ public final class ServerProjectionRegistry {
             PlacementItemCostResolver itemCostResolver,
             MaterialEscrow escrow,
             ProjectionSettled settled) {
+            this(player, projection, world, cursor, bounds, identity, observations, blockIdentity,
+                stateAdapter, tileEntityAdapter, modeAdapter, itemCostResolver, escrow, settled, Purpose.BUILD);
+        }
+
+        BuildJob(
+            EntityPlayerMP player,
+            Projection projection,
+            WorldServer world,
+            ScopedPlacementCursor cursor,
+            PlacementBounds bounds,
+            RunIdentity identity,
+            ObservationClock observations,
+            BlockIdentityResolver blockIdentity,
+            PlacementStateResolver stateAdapter,
+            MinecraftTileEntityDataAdapter tileEntityAdapter,
+            PlacementModeAdapter modeAdapter,
+            PlacementItemCostResolver itemCostResolver,
+            MaterialEscrow escrow,
+            ProjectionSettled settled, Purpose purpose) {
+            this.purpose = purpose;
             this.player = player;
             this.projection = projection;
             this.world = world;
@@ -2593,7 +2976,7 @@ public final class ServerProjectionRegistry {
             enterSegment(0L);
             // 运行期组件跨 run 重置：reserved 是"本 run 当前活动段/组锁定但尚未开工"的占用，不是
             // 第二份资产，也不持久化。新 run 开始时清掉残留预留与上一轮 consumed，amounts 一字不动。
-            projection.getBuffer().beginRun();
+            if (purpose == Purpose.BUILD) projection.getBuffer().beginRun();
             // 受理：CREATED 不能直接到 ENCODING；受理时同步 CREATED -> SCANNING -> ENCODING。
             // 此后从首段 PREFLIGHT 到末段 RELEASE 一直停在 ENCODING（段级子相位自行循环）。
             lifecycle.advanceTo(BlueprintJobStage.SCANNING);
@@ -2648,7 +3031,7 @@ public final class ServerProjectionRegistry {
         public void step() {
             workBudget.start(stageBudgetNanos);
             try {
-                if (stage == Stage.DONE) {
+                if (stage == Stage.DONE || (purpose == Purpose.PREPARE_DEMAND && demand.isComplete())) {
                     return;
                 }
                 if (stage == Stage.SETTLING) {
@@ -2744,6 +3127,7 @@ public final class ServerProjectionRegistry {
             }
             appliedCells.clear();
             touchedColumns.clear();
+            demand.clear();
             segmentRequired = new MaterialRequirements();
             segmentReserved = new MaterialRequirements();
         }
@@ -2850,6 +3234,11 @@ public final class ServerProjectionRegistry {
                 return;
             }
             // 段需求全知：把差额托管进容器并预留本段额度（写前消费的前提）
+            demand.complete();
+            if (purpose == Purpose.PREPARE_DEMAND) {
+                stage = Stage.APPLY;
+                return;
+            }
             Status escrowFailure = escrow.escrow(projection, segmentRequired);
             if (escrowFailure != null) {
                 fail(escrowFailure, null);
@@ -2907,7 +3296,7 @@ public final class ServerProjectionRegistry {
             }
             // 组成本只在规范锚点上收一次（上半/头部零成本）
             actionableSlots++;
-            addUnitCost(anchorSlot);
+            addUnitCost(unit.anchorIndex, anchorSlot);
             return true;
         }
 
@@ -2925,11 +3314,12 @@ public final class ServerProjectionRegistry {
             return true;
         }
 
-        private void addUnitCost(PlacementSlot anchorSlot) throws IOException {
+        private void addUnitCost(long anchorIndex, PlacementSlot anchorSlot) throws IOException {
             RequiredItemStack required =
                 itemCostResolver.resolve(desired(anchorSlot), anchorSlot.getTileEntityData());
             if (required != null) {
                 segmentRequired.add(required);
+                demand.add(anchorIndex, required);
             }
         }
 
@@ -3041,6 +3431,7 @@ public final class ServerProjectionRegistry {
                 boolean anchorNeeds = !matchesDesired(anchorSlot, ax, ay, az, true);
                 boolean partnerNeeds = partnerSlot != null && !matchesDesired(partnerSlot, px, py, pz, true);
                 if (!anchorNeeds && !partnerNeeds) {
+                    demand.resolve(unit.anchorIndex);
                     if (finalizePass) {
                         settleUnit(unit.anchorIndex, true);
                     }
@@ -3307,6 +3698,8 @@ public final class ServerProjectionRegistry {
 
         /** 终态出口的幂等释放：所有预留回到可用余额（取消 / 接管 / 停机 / 硬失败）。 */
         private void releaseAllReservations() {
+            if (purpose == Purpose.PREPARE_DEMAND) return;
+            demand.clear();
             MaterialBuffer buffer = projection.getBuffer();
             releaseSegmentReservations();
             // 预留是容器运行账的责任，不依赖预算表或段需求是否完整；结算已在此之前收敛。
@@ -3346,6 +3739,7 @@ public final class ServerProjectionRegistry {
                     worldX(unit.anchorIndex), worldY(unit.anchorIndex), worldZ(unit.anchorIndex));
                 return false;
             }
+            demand.resolve(unit.anchorIndex);
             pendingUnits.put(Long.valueOf(unit.anchorIndex), new PendingUnit(unit, receipt));
             return true;
         }
@@ -3436,6 +3830,7 @@ public final class ServerProjectionRegistry {
         // ── 观测 ─────────────────────────────────────────────────────────────────────
 
         private void publishProgress() {
+            if (purpose == Purpose.PREPARE_DEMAND) return;
             if (stage == Stage.DONE) {
                 return;
             }
@@ -3879,7 +4274,7 @@ public final class ServerProjectionRegistry {
                 bounds.maxZ(),
                 placedBlocks,
                 RollbackNotice.Kind.INTERRUPTED_NOT_ROLLED_BACK,
-                Operation.FILL,
+                Operation.BUILD,
                 RunPhase.INTERRUPTED,
                 null,
                 System.currentTimeMillis());

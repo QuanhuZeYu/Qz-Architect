@@ -1,9 +1,12 @@
 package club.heiqi.qz_architect.integration.minecraft;
 
+import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.Map;
 import java.util.Objects;
 
 import club.heiqi.qz_architect.blueprint.model.TileEntityData;
-import club.heiqi.qz_architect.blueprint.projection.MaterialBuffer;
+import club.heiqi.qz_architect.blueprint.projection.MaterialKey;
 import net.minecraft.block.Block;
 import net.minecraft.entity.player.EntityPlayerMP;
 import net.minecraft.world.WorldServer;
@@ -14,11 +17,9 @@ import net.minecraft.world.WorldServer;
  * <ul>
  * <li>{@link #canEditAt}：PREFLIGHT 期间逐位置调用（只有 ADVENTURE 执行原版
  * {@code canPlayerEdit} 规则）。</li>
- * <li>{@link #escrowMaterials}：<b>每段 PREFLIGHT 结束时</b>针对该段聚合后的需求调用一次（段差额，
- * 不是整份蓝图），把「本段需求 − 容器已有」的差额<b>托管进投影虚拟容器</b>（不变量 P5：材料只能经填充
- * 进入、经建造消耗）。这是材料离开玩家的<b>唯一</b>入口；真实扣减在每个安装单元的首个世界 API 之前从容器
- * 完成，不再回看物品栏。短缺时整份拒绝、不做部分搬运——半份材料留在容器里既过不了需求，也退不出
- *（玩家不能从容器取物）。</li>
+ * <li>{@link #escrowMaterials}：接收上层按供料模式计算的缺口，只从来源扣实际可得量，
+ * 返回 transferred 与可撤回凭据。来源不读写投影容器；部分可得允许带短缺结论成功转入，
+ * 累计 S 与余额 B 由投影同笔提交，保存失败由上层撤回来源与目标。</li>
  * <li>{@link #restoreTileEntityData}：FINALIZE 期间逐位置调用，决定该方块是否把蓝图的
  * TileEntity NBT 恢复进世界。Creative 返回 true（完整克隆 NBT）；survival 和 adventure
  * 对<b>被容器门控扩展点判定为容器</b>的方块返回 false，使刚创建的 TileEntity 保持默认，
@@ -32,18 +33,11 @@ public interface PlacementModeAdapter {
     boolean canEditAt(EntityPlayerMP player, WorldServer world, int x, int y, int z);
 
     /**
-     * 把差额材料托管进投影容器。
-     *
-     * <p>实现必须<b>原子</b>：不足时物品栏与容器都保持调用前状态；中途失败也由实现自己还原
-     * （调用方不为此回滚）。返回的 {@link Escrow} 带上撤销入口，供调用方在<b>后续步骤失败</b>时
-     * 使用——托管的落盘发生在调用方一侧，那一步失败必须能把材料原样退回给玩家。</p>
-     *
-     * @param player   发起填充的玩家
-     * @param required 需求（按身份聚合）
-     * @param buffer   投影虚拟容器（就地写入差额）
-     * @return 托管凭据（结论 + 撤销入口）
+     * 按精确缺口扣取可得材料；输入每键必须为正，空表合法，禁止超量或其他身份转入。
+     * 返回前的回调异常由来源自行回滚；返回后保存失败调用 undo，仅恢复本笔来源。
+     * shortage 不表示没有副作用，调用方始终以 transferred 入账，不能按 verdict 丢弃部分实转。
      */
-    Escrow escrowMaterials(EntityPlayerMP player, MaterialRequirements required, MaterialBuffer buffer);
+    Escrow escrowMaterials(EntityPlayerMP player, Map<MaterialKey, Long> missing);
 
     /**
      * FINALIZE 逐位置调用：该模式是否把 {@code tileEntityData} 的蓝图 TileEntity NBT
@@ -93,34 +87,62 @@ public interface PlacementModeAdapter {
         }
     }
 
-    /**
-     * 一次托管的凭据：结论 + 撤销入口。
-     *
-     * <p><b>为什么需要撤销</b>：托管把材料从物品栏移进了容器，而"这次填充能否成立"的最后一步
-     * （容器状态落盘）在调用方那一侧。没有撤销入口时，落盘失败只能让材料留在内存容器里——
-     * 崩服后重启按磁盘重建，材料既不在背包也不在容器里，玩家凭空损失。</p>
-     */
+    /** 一次来源动作的凭据；只描述真实转移，不持有目标容器，更不把短缺等同于零转移。 */
     final class Escrow {
 
         private final InventoryVerdict verdict;
+        private final Map<MaterialKey, Long> transferred;
+        private final long transferredTotal;
         private final Runnable undo;
+        private boolean undone;
 
-        /**
-         * @param verdict 托管结论
-         * @param undo    撤销入口（把物品栏与容器一起还原到调用前）
-         */
-        public Escrow(InventoryVerdict verdict, Runnable undo) {
+        public Escrow(InventoryVerdict verdict, Map<MaterialKey, Long> transferred, Runnable undo) {
             this.verdict = Objects.requireNonNull(verdict, "verdict");
             this.undo = Objects.requireNonNull(undo, "undo");
+            Map<MaterialKey, Long> copy = new LinkedHashMap<MaterialKey, Long>();
+            long total = 0L;
+            for (Map.Entry<MaterialKey, Long> entry : Objects.requireNonNull(transferred, "transferred").entrySet()) {
+                MaterialKey key = Objects.requireNonNull(entry.getKey(), "material key");
+                Long amount = Objects.requireNonNull(entry.getValue(), "material amount");
+                if (amount.longValue() <= 0L) {
+                    throw new IllegalArgumentException("Transferred amount must be positive");
+                }
+                total = Math.addExact(total, amount.longValue());
+                copy.put(key, amount);
+            }
+            this.transferred = Collections.unmodifiableMap(copy);
+            this.transferredTotal = total;
         }
 
         public InventoryVerdict getVerdict() {
             return verdict;
         }
 
-        /** 撤销这次托管；<b>不可重复调用</b>（第二次是空操作还是还原旧快照由实现决定，调用方只调一次）。 */
+        public Map<MaterialKey, Long> getTransferred() {
+            return transferred;
+        }
+
+        /** 构造时已完成整向量求和预检，可直接用于单请求 transferred 观测。 */
+        public long getTransferredTotal() {
+            return transferredTotal;
+        }
+
+        /** 验证来源没有越过给定缺口；调用方发现违约时仍须撤回来源。 */
+        public void validateAgainst(Map<MaterialKey, Long> missing) {
+            for (Map.Entry<MaterialKey, Long> entry : transferred.entrySet()) {
+                Long limit = missing.get(entry.getKey());
+                if (limit == null || entry.getValue().longValue() > limit.longValue()) {
+                    throw new IllegalArgumentException("Source transferred material outside the requested gap");
+                }
+            }
+        }
+
+        /** 仅第一次执行来源撤回；异常上抛，禁止再次执行旧快照而覆盖之后的来源变化。 */
         public void undo() {
-            undo.run();
+            if (!undone) {
+                undone = true;
+                undo.run();
+            }
         }
     }
 }

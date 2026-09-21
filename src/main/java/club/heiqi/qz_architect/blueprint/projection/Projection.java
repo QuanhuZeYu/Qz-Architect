@@ -70,6 +70,8 @@ public final class Projection {
     private long lastBatchId;
     /** 实际累计供入 S，与预算和余额独立；允许 S 大于重算后的预算 M。 */
     private Map<MaterialKey, Long> suppliedTotals = Collections.emptyMap();
+    /** 仅存在于供料提交与保存之间，不持久化，也不允许跨 tick 留存。 */
+    private SupplyCredit pendingSupply;
     private long lastSupplyRequestId;
     private long lastBuildRequestId;
     private boolean buildAccepted;
@@ -267,9 +269,76 @@ public final class Projection {
         return suppliedTotals;
     }
 
-    /** 全量校验后替换，拒绝负数、零值或空身份，不留下半份材料账。 */
+    /** 存档恢复用；运行时供料必须经 creditSupply，不能用整表 setter 伪造撤回。 */
     public void setSuppliedTotals(Map<MaterialKey, Long> suppliedTotals) {
+        requireNoPendingSupply();
         this.suppliedTotals = copyAmounts(suppliedTotals);
+    }
+
+    /**
+     * 同笔提交实际供入 S 与余额 B；两个整向量的正数及溢出预检全部通过才改变任一账。
+     * 调用方先后核验来源动作前后的投影/请求/需求身份，在共享材料临界段保存后结束凭据。
+     * 保存失败先 rollback 再撤回来源；预算、预留、消费与 buildAccepted 均不因供料改变。
+     */
+    public SupplyCredit creditSupply(Map<MaterialKey, Long> transferred) {
+        requireNoPendingSupply();
+        Map<MaterialKey, Long> copied = copyAmounts(transferred);
+        Map<MaterialKey, Long> next = new LinkedHashMap<MaterialKey, Long>(suppliedTotals);
+        for (Map.Entry<MaterialKey, Long> entry : copied.entrySet()) {
+            Long before = next.get(entry.getKey());
+            next.put(entry.getKey(), Long.valueOf(Math.addExact(
+                before == null ? 0L : before.longValue(), entry.getValue().longValue())));
+        }
+        Map<MaterialKey, Long> nextTotals = Collections.unmodifiableMap(next);
+        SupplyCredit receipt = new SupplyCredit(this, suppliedTotals);
+        receipt.destination = buffer.credit(copied);
+        suppliedTotals = nextTotals;
+        pendingSupply = receipt;
+        return receipt;
+    }
+
+    private void requireNoPendingSupply() {
+        if (pendingSupply != null) {
+            throw new IllegalStateException("Supply credit must settle before another supply mutation");
+        }
+    }
+
+    /** 供料目标凭据只持有本笔历史；余额锁阻止后续材料变更覆盖撤回依据。 */
+    public static final class SupplyCredit {
+        private final Projection owner;
+        private final Map<MaterialKey, Long> previousTotals;
+        private MaterialBuffer.CreditReceipt destination;
+        private boolean settled;
+
+        private SupplyCredit(Projection owner, Map<MaterialKey, Long> previousTotals) {
+            this.owner = owner;
+            this.previousTotals = previousTotals;
+        }
+
+        public void commit() {
+            settle(false);
+        }
+
+        public void rollback() {
+            settle(true);
+        }
+
+        private void settle(boolean rollback) {
+            if (settled) {
+                return;
+            }
+            if (owner.pendingSupply != this) {
+                throw new IllegalStateException("Supply credit no longer owns its projection");
+            }
+            if (rollback) {
+                destination.rollback();
+                owner.suppliedTotals = previousTotals;
+            } else {
+                destination.commit();
+            }
+            owner.pendingSupply = null;
+            settled = true;
+        }
     }
 
     public long getLastSupplyRequestId() {

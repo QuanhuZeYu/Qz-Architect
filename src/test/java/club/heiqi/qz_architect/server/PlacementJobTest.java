@@ -16,6 +16,7 @@ import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -260,7 +261,7 @@ public class PlacementJobTest {
         assertEquals("统一终态相位", RunPhase.DONE, recorder.phase);
         assertEquals("段差额只托管一次", 1, adapter.escrowCalls);
         assertEquals("托管必须带上作业自己聚合出的段需求（八格各一份）",
-            8L, adapter.escrowed.getTotalCount());
+            8L, adapter.lastRequestedTotal);
         assertEquals("每个安装单元在首个世界 API 前消费：八格各扣一件", 8L,
             job.counters().getCharged());
         assertTrue("成功路径容器必须扣空", projection.getBuffer().isEmpty());
@@ -374,13 +375,11 @@ public class PlacementJobTest {
     /**
      * <b>来源搬运不成立时容器不得留下半份</b>（H6 降级后仍保留的"来源搬运 undo"口径）。
      *
-     * <p>2B 已撤销"每次托管立即落盘、失败撤销搬运"的防线（H6）：段差额只搬运并标 dirty，周期保存失败
-     * <b>不</b>回退已经开工的材料（那半条防线由 PlacementPlatformWiringTest 的存储故障端到端承接）。
-     * 但<b>搬运本身不成立</b>（来源不足 / 平台判 insufficient）时，来源侧必须保持调用前状态：
-     * {@code escrowForSegment} 返回 {@code NOT_ENOUGH_ITEMS} 且容器不变。</p>
+     * <p>来源不足且实际转入为空时，不产生 S/B 信用；对照充足回执必须经统一提交进入容器。
+     * P4 的部分转入与保存失败撤回另有来源/平台回归，本条保留零转入时不造账的防线。</p>
      */
     @Test
-    public void escrowPersistFailureUndoesTheTransferAndFailsTheFill() {
+    public void anEmptySourceShortageDoesNotCreditTheProjection() {
         Projection projection = forcedProjection();
         MaterialRequirements required = new MaterialRequirements();
         RequiredItemStack escrowed = RequiredItemStack.of(
@@ -392,9 +391,9 @@ public class PlacementJobTest {
         Status failed = ServerProjectionRegistry.escrowForSegment(
             projection,
             required,
-            (escrowPlayer, escrowRequired, escrowBuffer) -> new Escrow(
-                InventoryVerdict.shortage("no source material"), () -> { }),
-            null);
+            (escrowPlayer, escrowRequired) -> new Escrow(
+                InventoryVerdict.shortage("no source material"), Collections.<MaterialKey, Long>emptyMap(), () -> { }),
+            null, target -> true, () -> true);
 
         assertEquals(Status.NOT_ENOUGH_ITEMS, failed);
         assertTrue("来源不成立时容器必须保持调用前状态", projection.getBuffer().isEmpty());
@@ -403,13 +402,41 @@ public class PlacementJobTest {
         Status accepted = ServerProjectionRegistry.escrowForSegment(
             projection,
             required,
-            (escrowPlayer, escrowRequired, escrowBuffer) ->
-                adapter.escrowMaterials(escrowPlayer, escrowRequired, escrowBuffer),
-            null);
+            (escrowPlayer, escrowRequired) ->
+                adapter.escrowMaterials(escrowPlayer, escrowRequired),
+            null, target -> true, () -> true);
 
         assertNull("来源充足必须放行", accepted);
         assertEquals("段差额必须搬进容器",
             1L, projection.getBuffer().amountOf(MaterialIdentities.keyOf(escrowed)));
+    }
+
+    /** 来源部分可得是真实供入；保存失败必须撤回 S/B 和来源，下一次仍按完整缺口重读。 */
+    @Test
+    public void partialSupplyRollsBackOnSaveFailureAndCommitsExactlyOnce() {
+        Projection projection = forcedProjection();
+        RequiredItemStack item = RequiredItemStack.of(new Item().setUnlocalizedName("test:partial"), 0, null);
+        MaterialKey key = MaterialIdentities.keyOf(item);
+        MaterialRequirements required = new MaterialRequirements();
+        required.add(item);
+        required.add(item);
+        int[] source = { 1 };
+        ServerProjectionRegistry.MaterialProvider provider = (player, missing) -> {
+            assertEquals(Long.valueOf(2L), missing.get(key));
+            source[0]--;
+            return new Escrow(InventoryVerdict.shortage("partial"), Collections.singletonMap(key, Long.valueOf(1L)),
+                () -> source[0]++);
+        };
+        assertEquals(Status.SERVER_STORAGE_UNAVAILABLE, ServerProjectionRegistry.escrowForSegment(
+            projection, required, provider, null, target -> false, () -> true));
+        assertEquals(1, source[0]);
+        assertTrue(projection.getBuffer().isEmpty());
+        assertTrue(projection.getSuppliedTotals().isEmpty());
+        assertEquals(Status.NOT_ENOUGH_ITEMS, ServerProjectionRegistry.escrowForSegment(
+            projection, required, provider, null, target -> true, () -> true));
+        assertEquals(0, source[0]);
+        assertEquals(1L, projection.getBuffer().amountOf(key));
+        assertEquals(Long.valueOf(1L), projection.getSuppliedTotals().get(key));
     }
 
     /**
@@ -701,7 +728,7 @@ public class PlacementJobTest {
             assertEquals("只结算一次", 1, recorder.calls);
             assertEquals("最终世界完整", 8, world.blocks.size());
             assertEquals("托管只发生一次", 1, adapter.escrowCalls);
-            assertEquals("逐格让出不能漏算材料", 8L, adapter.escrowed.getTotalCount());
+            assertEquals("逐格让出不能漏算材料", 8L, adapter.lastRequestedTotal);
             assertEquals("真实扣减件数", 8L,
                 job.counters().getCharged());
             assertEquals("即时确认安装格数", 8L,
@@ -1542,7 +1569,7 @@ public class PlacementJobTest {
         // 终态往返：可靠性由回执承载，编解码不得丢掉这些字段里的任何一个
         Receipt roundTripped = BlueprintPlacementProtocol.decodeReceipt(
             BlueprintPlacementProtocol.encodeReceipt(
-                Receipt.settled(Operation.FILL, recorder.status, 1L, recorder.detail)));
+                Receipt.settled(Operation.BUILD, recorder.status, 1L, recorder.detail)));
         assertEquals(Status.PLACEMENT_FAILED, roundTripped.getStatus());
         ResultDetail shipped = roundTripped.getDetail();
         assertEquals(ResultDetail.Kind.FAILURE, shipped.getKind());
@@ -1944,8 +1971,8 @@ public class PlacementJobTest {
     }
 
     /**
-     * 材料托管端口替身：与生产实现（{@code ServerProjectionRegistry.fill} 里的匿名端口）同形——
-     * 先记清单，再让模式适配器把差额搬进容器。落盘不在这里做（纯 JVM 没有可用的世界存档语义）。
+     * 建造的动态补料端口替身：复用统一来源转入与 S/B 信用提交，持久化端口在本组作业测试中成功。
+     * 真实存储失败与撤回由平台接线回归覆盖，本夹具不提前向容器写入材料。
      */
     private static MaterialEscrow escrowPort(
         final ShellPlayer player, final PlacementModeAdapter modeAdapter) {
@@ -1953,20 +1980,20 @@ public class PlacementJobTest {
 
             @Override
             public Status escrow(Projection projection, MaterialRequirements required) {
-                // 复用生产入口：段差额搬运 + 标 dirty；落盘由周期保存承担（H6），这里不注入 PersistSink
+                // 来源回执必须经真实信用提交后，安装作业才能看到对应余额与累计供入。
                 return ServerProjectionRegistry.escrowForSegment(
                     projection,
                     required,
-                    (escrowPlayer, escrowRequired, escrowBuffer) ->
-                        modeAdapter.escrowMaterials(escrowPlayer, escrowRequired, escrowBuffer),
-                    player);
+                    (escrowPlayer, escrowRequired) ->
+                        modeAdapter.escrowMaterials(escrowPlayer, escrowRequired),
+                    player, target -> true, () -> true);
             }
         };
     }
 
     /** 观测归属用的固定运行身份：attempt 必须为正、operation 必须是已知操作码。 */
     private static RunIdentity runIdentity(Projection projection) {
-        return new RunIdentity(1, projection.getId(), Operation.FILL.getCode(), 1L);
+        return new RunIdentity(1, projection.getId(), Operation.BUILD.getCode(), 1L);
     }
 
     /** 同上，但注入指定的模式适配器（材料托管口径要按适配器断言）。 */
@@ -2090,15 +2117,15 @@ public class PlacementJobTest {
      * 记录材料托管的模式适配器替身。
      *
      * <p>生产实现按 GameType 分创造 / 生存 / 冒险（{@code PlacementModeAdapterFactory}）；本替身做两件事：
-     * 报告「托管充足」、记下 {@code escrowMaterials} 被调用的次数与需求清单，并<b>真的把材料记进容器</b>
-     * ——收口是从容器扣的，容器空空如也时这条链会在提交点抛「does not cover」，
+     * 返回实际转入回执并记下调用次数和缺口；<b>统一供料提交</b>负责真正记入 S/B，
+     * 收口从容器扣料，容器空空如也时这条链会在提交点抛「does not cover」，
      * 那是替身造假而不是被测代码的问题。真实的物品栏搬运（{@code SurvivalModeAdapter.escrow}）由
      * {@code PlacementInventoryLogicTest} 覆盖。</p>
      */
     private static final class RecordingModeAdapter implements PlacementModeAdapter {
 
         private int escrowCalls;
-        private MaterialRequirements escrowed;
+        private long lastRequestedTotal;
         /** 所有 escrow 调用携带的需求件数之和（多段时逐段累加；末次调用可能只带空需求）。 */
         private long escrowedTotal;
         /** 每个身份最多记进容器的量（用于构造"收口时容器不足"的场景）。 */
@@ -2116,36 +2143,25 @@ public class PlacementJobTest {
         }
 
         @Override
-        public Escrow escrowMaterials(
-            final EntityPlayerMP player,
-            MaterialRequirements required,
-            final MaterialBuffer buffer) {
+        public Escrow escrowMaterials(final EntityPlayerMP player, Map<MaterialKey, Long> missing) {
             escrowCalls++;
-            escrowed = required;
-            escrowedTotal += required.getTotalCount();
-            final List<MaterialKey> keys = new ArrayList<MaterialKey>();
-            final List<Long> amounts = new ArrayList<Long>();
-            for (MaterialRequirements.Entry entry : required.entries()) {
-                MaterialKey key = MaterialIdentities.keyOf(entry.getRequirement());
-                if (skippedKey != null && skippedKey.equals(key)) {
-                    continue;
-                }
-                long amount = Math.min(entry.getCount(), bufferCap);
+            lastRequestedTotal = 0L;
+            Map<MaterialKey, Long> transferred = new LinkedHashMap<MaterialKey, Long>();
+            boolean complete = true;
+            for (Map.Entry<MaterialKey, Long> entry : missing.entrySet()) {
+                lastRequestedTotal = Math.addExact(lastRequestedTotal, entry.getValue().longValue());
+                MaterialKey key = entry.getKey();
+                long amount = skippedKey != null && skippedKey.equals(key) ? 0L
+                    : Math.min(entry.getValue().longValue(), bufferCap);
                 if (amount > 0L) {
-                    buffer.deposit(key, amount);
-                    keys.add(key);
-                    amounts.add(Long.valueOf(amount));
+                    transferred.put(key, Long.valueOf(amount));
                 }
+                complete &= amount == entry.getValue().longValue();
             }
-            return new Escrow(InventoryVerdict.sufficient(), new Runnable() {
-
-                @Override
-                public void run() {
-                    for (int index = keys.size() - 1; index >= 0; index--) {
-                        buffer.withdraw(keys.get(index), amounts.get(index).longValue());
-                    }
-                }
-            });
+            escrowedTotal = Math.addExact(escrowedTotal, lastRequestedTotal);
+            // 替身只交出实际来源回执；S/B 必须由真实统一供料提交写入，不能由夹具预先造账。
+            return new Escrow(complete ? InventoryVerdict.sufficient()
+                : InventoryVerdict.shortage("partial test source"), transferred, () -> { });
         }
 
         @Override

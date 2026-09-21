@@ -129,6 +129,8 @@ public final class PlacementStatusKeys {
                 return "qz_architect.placement.result.projection_created";
             case FILL:
                 return "qz_architect.placement.result.fill_accepted";
+            case BUILD:
+                return "qz_architect.placement.result.build_accepted";
             case CANCEL:
                 return "qz_architect.placement.result.projection_cancelled";
             case REEDIT:
@@ -152,7 +154,7 @@ public final class PlacementStatusKeys {
     public static String settledKey(Operation operation) {
         return operation == Operation.FILL
             ? "qz_architect.placement.result.fill_done"
-            : operationKey(operation);
+            : operation == Operation.BUILD ? "qz_architect.placement.result.build_done" : operationKey(operation);
     }
 
     /**

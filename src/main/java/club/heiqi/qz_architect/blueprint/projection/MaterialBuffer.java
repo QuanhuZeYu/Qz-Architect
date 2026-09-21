@@ -11,9 +11,8 @@ import java.util.Objects;
  * 投影的虚拟容器：材料账（物品身份 + 数量）。
  *
  * <p><b>语义（用户 2026-09-18 裁定 D）</b>：材料只能经「填充」进入、经「建造」消耗，
- * <b>玩家不能从容器取出</b>（不变量 P5）。容量<b>无上限</b>——上限就是"这份蓝图需要多少材料"，
- * 由填充方在填充时按需求封顶，容器本身不做限制：给容器加一个与 MC 堆叠/buff 无关的容量规则，
- * 只会多出一个玩家无法从界面理解的失败点。</p>
+ * <b>玩家不能从容器取出</b>（不变量 P5）。不增加业务容量上限；NORMAL 按预算减累计供入求缺口，
+ * REPLENISH 按未消费义务减余额求缺口，允许实际供入超过预算。每个身份的数值边界为 long。</p>
  *
  * <p><b>资产余额与运行期分账，只有余额持久化</b>：</p>
  * <ul>
@@ -28,10 +27,8 @@ import java.util.Objects;
  * ProjectionCodec 的容器段布局一字未改。跨重启 reserved 归零、available = amounts，因此不会留下
  * "预留残留"；跨 run 由 {@link #beginRun()} 重置 reserved 与 consumed，<b>绝不触碰 amounts</b>。</p>
  *
- * <p><b>{@link #amountOf} 必须继续返回 buffer（available + reserved）</b>：既有调用
- * {@code SurvivalModeAdapter.escrow} 用 {@code missing = entry.getCount() - buffer.amountOf(key)}
- * 算差额；若只报 available，一个 run 的中途段托管会把<b>已经预留</b>的材料再搬一遍，
- * 同一份材料收两次。</p>
+ * <p><b>{@link #amountOf} 必须继续返回 buffer（available + reserved）</b>：动态供料按 D−B
+ * 求缺口；若只报 available，运行中的供料会把已经预留的材料再搬一遍。</p>
  *
  * <p><b>为什么需要"原子扣减"</b>：建造按安装单元在首个世界副作用之前把预留转成消费
  *（2B §4.3），因此扣减点必须能表达"要么整份扣、要么一点都不扣"。{@link #withdraw} 就是这个语义——
@@ -58,6 +55,74 @@ public final class MaterialBuffer {
     private long refundedTotal;
     /** 每个材料账与每次 run 都有独立身份，不靠可回绕的数值世代判定旧凭据。 */
     private Object runToken = new Object();
+    /** 保存中的信用独占材料变更；只能通过这笔凭据提交或撤回，不允许余额绕一圈后冒充未变。 */
+    private CreditReceipt pendingCredit;
+
+    /**
+     * 新供料唯一信用入口：整向量先校验正数和每键溢出，再一次写入。
+     * 凭据结束前禁止其他材料变更；调用方必须在同一临界段保存后 commit，失败则 rollback。
+     * 旧 deposit 仍供旧移除/解码消费者使用，不能单独改其溢出语义而留下移除半账。
+     */
+    public CreditReceipt credit(Map<MaterialKey, Long> transferred) {
+        requireNoPendingCredit();
+        Map<MaterialKey, Long> copied = copyPositiveAmounts(transferred);
+        Map<MaterialKey, Long> previous = new LinkedHashMap<MaterialKey, Long>();
+        Map<MaterialKey, Long> next = new LinkedHashMap<MaterialKey, Long>();
+        long transferredTotal = 0L;
+        for (Map.Entry<MaterialKey, Long> entry : copied.entrySet()) {
+            // 单请求观测也用 long；整向量合计必须在任何余额写入之前可表示。
+            transferredTotal = Math.addExact(transferredTotal, entry.getValue().longValue());
+            long before = amountOf(entry.getKey());
+            previous.put(entry.getKey(), Long.valueOf(before));
+            next.put(entry.getKey(), Long.valueOf(Math.addExact(before, entry.getValue().longValue())));
+        }
+        CreditReceipt receipt = new CreditReceipt(this, previous);
+        amounts.putAll(next);
+        pendingCredit = receipt;
+        return receipt;
+    }
+
+    private void requireNoPendingCredit() {
+        if (pendingCredit != null) {
+            throw new IllegalStateException("Material credit must settle before another mutation");
+        }
+    }
+
+    /** 仅能撤回自身写入的信用；无任意余额 setter，也不以余额相等替代独占凭据身份。 */
+    public static final class CreditReceipt {
+        private final MaterialBuffer owner;
+        private final Map<MaterialKey, Long> previous;
+        private boolean settled;
+
+        private CreditReceipt(MaterialBuffer owner, Map<MaterialKey, Long> previous) {
+            this.owner = owner;
+            this.previous = previous;
+        }
+
+        public void commit() {
+            settle(false);
+        }
+
+        public void rollback() {
+            settle(true);
+        }
+
+        private void settle(boolean rollback) {
+            if (settled) {
+                return;
+            }
+            if (owner.pendingCredit != this) {
+                throw new IllegalStateException("Material credit no longer owns its destination");
+            }
+            if (rollback) {
+                for (Map.Entry<MaterialKey, Long> entry : previous.entrySet()) {
+                    commitAmount(owner.amounts, entry.getKey(), entry.getValue());
+                }
+            }
+            owner.pendingCredit = null;
+            settled = true;
+        }
+    }
 
     /**
      * 存入一份材料。
@@ -66,6 +131,7 @@ public final class MaterialBuffer {
      * @param amount 数量（> 0）
      */
     public void deposit(MaterialKey key, long amount) {
+        requireNoPendingCredit();
         Objects.requireNonNull(key, "key");
         if (amount <= 0L) {
             throw new IllegalArgumentException("Deposited material amount must be positive: " + amount);
@@ -76,7 +142,7 @@ public final class MaterialBuffer {
 
     /**
      * @return 该身份当前的<b>未消费总余额</b>（buffer = available + reserved）；无记录返回 0。
-     *         <b>不得改成只返回 available</b>——见类注释里 {@code SurvivalModeAdapter.escrow} 的依据。
+     *         <b>不得改成只返回 available</b>——动态缺口必须扣除已有预留。
      */
     public long amountOf(MaterialKey key) {
         Long current = amounts.get(key);
@@ -96,6 +162,7 @@ public final class MaterialBuffer {
      * @return 是否扣减成功
      */
     public boolean withdraw(MaterialKey key, long amount) {
+        requireNoPendingCredit();
         Objects.requireNonNull(key, "key");
         if (amount <= 0L) {
             throw new IllegalArgumentException("Withdrawn material amount must be positive: " + amount);
@@ -123,6 +190,7 @@ public final class MaterialBuffer {
      * @return 是否预留成功
      */
     public boolean reserve(MaterialKey key, long amount) {
+        requireNoPendingCredit();
         Objects.requireNonNull(key, "key");
         if (amount <= 0L) {
             throw new IllegalArgumentException("Reserved material amount must be positive: " + amount);
@@ -144,6 +212,7 @@ public final class MaterialBuffer {
      * @param amount 数量（> 0）
      */
     public void releaseReservation(MaterialKey key, long amount) {
+        requireNoPendingCredit();
         Objects.requireNonNull(key, "key");
         if (amount <= 0L) {
             throw new IllegalArgumentException("Released reservation amount must be positive: " + amount);
@@ -168,6 +237,7 @@ public final class MaterialBuffer {
      * @throws ArithmeticException 任一身份或累计计数溢出，整单元零改动
      */
     public UnitChargeReceipt consumeReserved(long unitId, Map<MaterialKey, Long> charges) {
+        requireNoPendingCredit();
         if (unitId < 0L) {
             throw new IllegalArgumentException("Unit id must be non-negative: " + unitId);
         }
@@ -211,6 +281,7 @@ public final class MaterialBuffer {
      * @throws ArithmeticException 任一余额或计数溢出，账目与凭据均不改变，可在条件恢复后重试
      */
     public boolean refundConsumed(UnitChargeReceipt receipt, Map<MaterialKey, Long> refundAmounts) {
+        requireNoPendingCredit();
         Objects.requireNonNull(receipt, "receipt");
         if (!receipt.belongsTo(this, runToken) || receipt.isSettled()) {
             return false;
@@ -338,6 +409,7 @@ public final class MaterialBuffer {
      * 本类不持有凭据历史，更换身份后旧凭据一律无法兑现。</p>
      */
     public void beginRun() {
+        requireNoPendingCredit();
         reserved.clear();
         consumed.clear();
         grossCharged.clear();

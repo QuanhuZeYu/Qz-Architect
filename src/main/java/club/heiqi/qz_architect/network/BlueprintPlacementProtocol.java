@@ -19,6 +19,7 @@ import java.util.UUID;
 import club.heiqi.qz_architect.blueprint.placement.PlacementMode;
 import club.heiqi.qz_architect.blueprint.projection.BudgetStatus;
 import club.heiqi.qz_architect.blueprint.projection.ProjectionState;
+import club.heiqi.qz_architect.blueprint.projection.SupplyMode;
 import club.heiqi.qz_architect.blueprint.transform.OrthogonalTransform;
 import club.heiqi.qz_architect.blueprint.transfer.UploadPlan;
 
@@ -37,8 +38,8 @@ import club.heiqi.qz_architect.blueprint.transfer.UploadPlan;
  * kind 白名单、尾随字节拒绝）逐条保持。kind 按语义域分段：{@code 1x} 投影指令与回执、{@code 2x} 观测、
  * {@code 4x} 协商、{@code 6x} 字节上传。</p>
  *
- * <p><b>五个操作码一次定义完整</b>（蓝图 §3.2）：即使移除投影（批 B）与再编辑/移动（批 A2）的执行体
- * 后落地，操作码本身也不再改第二遍——协议只被推翻这一次。</p>
+ * <p>FILL 仅负责供料，BUILD 独立启动建造；两个供料模式与建造各自持有请求及运行身份。
+ * 既有 CANCEL / REMOVE / REEDIT / MOVE 的码与语义保留，后续批次单独切换。</p>
  *
  * <p><b>进度走 realtime 通道</b>，载荷<b>不含帧头</b>（见 {@link #encodeProgressPayload}）。</p>
  */
@@ -97,7 +98,7 @@ public final class BlueprintPlacementProtocol {
      *
      * <p>上界覆盖修订号、身份、阶段、计数及警告聚合；新增退款读数也受同一上界约束。</p>
      */
-    public static final int PROGRESS_PAYLOAD_MAX_BYTES = 128;
+    public static final int PROGRESS_PAYLOAD_MAX_BYTES = 160;
 
     private static final Charset UTF_8 = Charset.forName("UTF-8");
 
@@ -112,7 +113,7 @@ public final class BlueprintPlacementProtocol {
     public enum Operation {
         /** 创建投影（仅回执使用；C2S 方向由 {@link #KIND_PROJECTION_CREATE} 承载）。 */
         CREATE(0),
-        /** 填充建造：把材料填进虚拟容器并启动分片建造。 */
+        /** 仅供料：模式显式选择正常供料或动态补料，不启动建造。 */
         FILL(1),
         /** 取消投影：投影消失，世界里一个方块都不动（不变量 P4）。 */
         CANCEL(2),
@@ -121,7 +122,9 @@ public final class BlueprintPlacementProtocol {
         /** 再编辑：把投影取回为可编辑（移动位置；已放置的块不动）。 */
         REEDIT(4),
         /** 移动：投影与已放置的块一起移动（批 A2）。 */
-        MOVE(5);
+        MOVE(5),
+        /** 独立启动建造，不等待完整预算。 */
+        BUILD(6);
 
         private final int code;
 
@@ -592,7 +595,8 @@ public final class BlueprintPlacementProtocol {
 
         private final long projectionId;
         private final Operation operation;
-        private final long batchId;
+        private final long requestId;
+        private final SupplyMode supplyMode;
         private final int originX;
         private final int originY;
         private final int originZ;
@@ -601,7 +605,7 @@ public final class BlueprintPlacementProtocol {
         /**
          * @param projectionId 投影 id
          * @param operation    操作码（不得为 {@link Operation#CREATE}）
-         * @param batchId      填充批次号（仅 FILL 使用，调用方必须严格递增）
+         * @param requestId      供料或建造请求号（FILL / BUILD 使用，按意图区分）
          * @param originX      新锚点 X（仅 MOVE 使用）
          * @param originY      新锚点 Y（仅 MOVE 使用）
          * @param originZ      新锚点 Z（仅 MOVE 使用）
@@ -610,11 +614,20 @@ public final class BlueprintPlacementProtocol {
         public OperationRequest(
             long projectionId,
             Operation operation,
-            long batchId,
+            long requestId,
             int originX,
             int originY,
             int originZ,
             OrthogonalTransform transform) {
+            this(projectionId, operation, requestId, originX, originY, originZ, transform, null);
+        }
+
+        public OperationRequest(long projectionId, Operation operation, long requestId,
+            int originX, int originY, int originZ, OrthogonalTransform transform, SupplyMode supplyMode) {
+            if ((operation == Operation.FILL) != (supplyMode != null)) {
+                throw new IllegalArgumentException("Only supply requests require a supply mode");
+            }
+            this.supplyMode = supplyMode;
             if (projectionId <= 0L) {
                 throw new IllegalArgumentException("Projection id must be positive: " + projectionId);
             }
@@ -623,13 +636,13 @@ public final class BlueprintPlacementProtocol {
             if (operation == Operation.CREATE) {
                 throw new IllegalArgumentException("CREATE is not a projection operation");
             }
-            if (operation == Operation.FILL && batchId <= 0L) {
-                throw new IllegalArgumentException("Fill batch id must be positive: " + batchId);
+            if ((operation == Operation.FILL || operation == Operation.BUILD) && requestId <= 0L) {
+                throw new IllegalArgumentException("Operation request id must be positive: " + requestId);
             }
             if (operation == Operation.MOVE && transform == null) {
                 throw new IllegalArgumentException("Move requires the new transform");
             }
-            this.batchId = batchId;
+            this.requestId = requestId;
             this.originX = originX;
             this.originY = originY;
             this.originZ = originZ;
@@ -643,14 +656,22 @@ public final class BlueprintPlacementProtocol {
         }
 
         /**
-         * 填充操作的便捷构造。
+         * 供料操作的便捷构造，模式必须显式给出。
          *
-         * @param batchId 批次号（同一投影内严格递增）
+         * @param requestId 批次号（同一投影内严格递增）
          */
-        public static OperationRequest fill(long projectionId, long batchId) {
+        public static OperationRequest supply(long projectionId, long requestId, SupplyMode mode) {
             return new OperationRequest(
-                projectionId, Operation.FILL, batchId, 0, 0, 0, null);
+                projectionId, Operation.FILL, requestId, 0, 0, 0, null, Objects.requireNonNull(mode, "mode"));
         }
+
+        /** 建造与供料分别持有请求号。 */
+        public static OperationRequest build(long projectionId, long requestId) {
+            return new OperationRequest(projectionId, Operation.BUILD, requestId, 0, 0, 0, null);
+        }
+
+        public SupplyMode getSupplyMode() { return supplyMode; }
+        public long getRequestId() { return requestId; }
 
         /**
          * 移动操作的便捷构造。
@@ -673,10 +694,6 @@ public final class BlueprintPlacementProtocol {
 
         public Operation getOperation() {
             return operation;
-        }
-
-        public long getBatchId() {
-            return batchId;
         }
 
         public int getOriginX() {
@@ -978,6 +995,8 @@ public final class BlueprintPlacementProtocol {
      */
     public static final class Receipt {
 
+        private final SupplyMode supplyMode;
+
         private final Operation operation;
         private final Status status;
         private final long projectionId;
@@ -1054,6 +1073,19 @@ public final class BlueprintPlacementProtocol {
             RunOutcome outcome,
             boolean settled,
             long revision) {
+            this(operation, status, projectionId, requestId, detail, run, outcome, settled, revision,
+                run == null ? null : run.getSupplyMode());
+        }
+
+        /** 拒绝回执也保留供料模式与请求号，避免另一意图的 pending 被清掉。 */
+        public Receipt(Operation operation, Status status, long projectionId, long requestId,
+            ResultDetail detail, RunIdentity run, RunOutcome outcome, boolean settled, long revision,
+            SupplyMode supplyMode) {
+            if ((operation == Operation.FILL) != (supplyMode != null)
+                || run != null && run.getSupplyMode() != supplyMode) {
+                throw new IllegalArgumentException("Receipt supply mode must match its operation and run");
+            }
+            this.supplyMode = supplyMode;
             ResultDetail resolved = detail == null ? ResultDetail.none() : detail;
             if (run != null && run.getProjectionId() != projectionId) {
                 // 解码侧本来就拒收这种帧；产生侧同样当场拒绝，否则错误只会在对端表现为"整帧被丢弃"，
@@ -1103,6 +1135,8 @@ public final class BlueprintPlacementProtocol {
             this.settled = settled;
             this.revision = revision;
         }
+
+        public SupplyMode getSupplyMode() { return supplyMode; }
 
         /** 创建回执的便捷构造。 */
         public static Receipt created(Status status, long projectionId, long requestId) {
@@ -1256,6 +1290,50 @@ public final class BlueprintPlacementProtocol {
     }
 
     /** 一份投影的读数（视图里的一项）：状态、进度、材料，以及它在世界里的范围。 */
+    /** 当前有界安装义务 D 的可信度，与预算扫描状态完全独立。 */
+    public enum DemandStatus {
+        UNKNOWN(0), PREPARING(1), VALID(2);
+        private final int code;
+        DemandStatus(int code) { this.code = code; }
+        public int getCode() { return code; }
+        static DemandStatus decode(int code) throws IOException {
+            for (DemandStatus value : values()) {
+                if (value.code == code) { return value; }
+            }
+            throw new IOException("Unknown demand status: " + code);
+        }
+    }
+
+    /** 单个供料意图的完整读模型：缺读数不丢身份，终态不覆盖建造。 */
+    public static final class SupplySnapshot {
+        private final SupplyMode mode;
+        private final long requestId;
+        private final RunIdentity identity;
+        private final RunSnapshot run;
+        private final RunOutcome outcome;
+
+        public SupplySnapshot(SupplyMode mode, long requestId, RunIdentity identity,
+            RunSnapshot run, RunOutcome outcome) {
+            this.mode = Objects.requireNonNull(mode, "mode");
+            this.identity = Objects.requireNonNull(identity, "identity");
+            if (requestId <= 0L || identity.getOperation() != Operation.FILL.getCode()
+                || identity.getSupplyMode() != mode || run != null && outcome != null
+                || run != null && !identity.sameRun(run.getIdentity())
+                || outcome != null && !identity.sameRun(outcome.getIdentity())) {
+                throw new IllegalArgumentException("Supply snapshot has inconsistent identity or lifecycle");
+            }
+            this.requestId = requestId;
+            this.run = run;
+            this.outcome = outcome;
+        }
+
+        public SupplyMode getMode() { return mode; }
+        public long getRequestId() { return requestId; }
+        public RunIdentity getIdentity() { return identity; }
+        public RunSnapshot getRun() { return run; }
+        public RunOutcome getOutcome() { return outcome; }
+    }
+
     public static final class ProjectionReadout {
 
         /** 一条材料读数：注册名 + 损害值 + 是否 NBT 匹配 + 需要量 + 容器存量。 */
@@ -1264,7 +1342,7 @@ public final class BlueprintPlacementProtocol {
             private final String name;
             private final int damage;
             private final boolean nbtMatched;
-            private final long need;
+            private final long runDemand;
             private final long have;
             private final long budgetPrefix;
             private final long budgetTotal;
@@ -1276,18 +1354,18 @@ public final class BlueprintPlacementProtocol {
              * @param name       注册名
              * @param damage     损害值
              * @param nbtMatched 是否按 NBT 匹配
-             * @param need       需要量
+             * @param runDemand  尚未消费义务 D，仅 demandStatus 为 VALID 时可信
              * @param have       虚拟容器存量
              */
-            public MaterialLine(String name, int damage, boolean nbtMatched, long need, long have) {
-                this(name, damage, nbtMatched, need, have, 0L, 0L, 0L, 0L, 0L);
+            public MaterialLine(String name, int damage, boolean nbtMatched, long runDemand, long have) {
+                this(name, damage, nbtMatched, runDemand, have, 0L, 0L, 0L, 0L, 0L);
             }
 
             /** P/M 是预算前缀与完整预算，S 是实际累计供入；预算完整性由投影读数声明。 */
-            public MaterialLine(String name, int damage, boolean nbtMatched, long need, long have,
+            public MaterialLine(String name, int damage, boolean nbtMatched, long runDemand, long have,
                 long budgetPrefix, long budgetTotal, long suppliedTotal, long runMissing,
                 long closingOpeningBalance) {
-                if (need < 0L || have < 0L || budgetPrefix < 0L || budgetTotal < 0L
+                if (runDemand < 0L || have < 0L || budgetPrefix < 0L || budgetTotal < 0L
                     || suppliedTotal < 0L || runMissing < 0L || closingOpeningBalance < 0L) {
                     throw new IllegalArgumentException("Projection material counts must not be negative");
                 }
@@ -1300,7 +1378,7 @@ public final class BlueprintPlacementProtocol {
                 this.name = Objects.requireNonNull(name, "name");
                 this.damage = damage;
                 this.nbtMatched = nbtMatched;
-                this.need = need;
+                this.runDemand = runDemand;
                 this.have = have;
             }
 
@@ -1316,8 +1394,8 @@ public final class BlueprintPlacementProtocol {
                 return nbtMatched;
             }
 
-            public long getNeed() {
-                return need;
+            public long getRunDemand() {
+                return runDemand;
             }
 
             public long getHave() {
@@ -1352,6 +1430,8 @@ public final class BlueprintPlacementProtocol {
         private final long budgetScannedPrefix;
         private final long budgetExpectedVolume;
         private final UUID closingRecipient;
+        private final DemandStatus demandStatus;
+        private final List<SupplySnapshot> supplies;
         private final long closingRequestId;
         /** 该投影当前在途运行的快照；null ＝ 现在没有在途运行。 */
         private final RunSnapshot run;
@@ -1491,6 +1571,36 @@ public final class BlueprintPlacementProtocol {
             RunSnapshot run, RunOutcome outcome, RunIdentity identity,
             boolean budgetEnabled, UUID closingRecipient, long closingRequestId,
             BudgetStatus budgetStatus, long generation, long scannedPrefix, long expectedVolume) {
+            this(id, ownerName, state, dimension, originX, originY, originZ, box, transform,
+                done, total, truncated, materials, run, outcome, identity, budgetEnabled,
+                closingRecipient, closingRequestId, budgetStatus, generation, scannedPrefix, expectedVolume,
+                DemandStatus.UNKNOWN, Collections.<SupplySnapshot>emptyList());
+        }
+
+        public ProjectionReadout(
+            long id, String ownerName, ProjectionState state, int dimension,
+            int originX, int originY, int originZ, ProjectionBox box, OrthogonalTransform transform,
+            long done, long total, boolean truncated, List<MaterialLine> materials,
+            RunSnapshot run, RunOutcome outcome, RunIdentity identity,
+            boolean budgetEnabled, UUID closingRecipient, long closingRequestId,
+            BudgetStatus budgetStatus, long generation, long scannedPrefix, long expectedVolume,
+            DemandStatus demandStatus, List<SupplySnapshot> supplies) {
+            this.demandStatus = Objects.requireNonNull(demandStatus, "demandStatus");
+            if (supplies.size() > SupplyMode.values().length) {
+                throw new IllegalArgumentException("Too many supply snapshots");
+            }
+            java.util.EnumSet<SupplyMode> modes = java.util.EnumSet.noneOf(SupplyMode.class);
+            for (SupplySnapshot supply : supplies) {
+                if (supply.getIdentity().getProjectionId() != id || !modes.add(supply.getMode())) {
+                    throw new IllegalArgumentException("Duplicate mode or foreign supply snapshot");
+                }
+            }
+            if (identity != null && identity.getOperation() == Operation.FILL.getCode()
+                || run != null && run.getIdentity().getOperation() == Operation.FILL.getCode()
+                || outcome != null && outcome.getIdentity().getOperation() == Operation.FILL.getCode()) {
+                throw new IllegalArgumentException("Supply belongs in its independent readout");
+            }
+            this.supplies = Collections.unmodifiableList(new ArrayList<SupplySnapshot>(supplies));
             this.budgetStatus = Objects.requireNonNull(budgetStatus, "budgetStatus");
             if (generation < 0L || scannedPrefix < 0L || expectedVolume < 0L || scannedPrefix > expectedVolume
                 || budgetStatus == BudgetStatus.UNKNOWN && (generation != 0L || expectedVolume != 0L)
@@ -1587,6 +1697,8 @@ public final class BlueprintPlacementProtocol {
             return truncated;
         }
 
+        public DemandStatus getDemandStatus() { return demandStatus; }
+        public List<SupplySnapshot> getSupplies() { return supplies; }
         public boolean isBudgetEnabled() { return budgetEnabled; }
         public BudgetStatus getBudgetStatus() { return budgetStatus; }
         public long getBudgetGeneration() { return budgetGeneration; }
@@ -1706,7 +1818,7 @@ public final class BlueprintPlacementProtocol {
      * 发起的"、外层回执与内层身份是不是同一种操作），<b>不参与新旧比较</b>：把它当成次级排序键，
      * 反而会把"先 BUILD 后 REMOVE"的两次运行摆错位置。</p>
      *
-     * <p><b>{@code attempt} 与填充的批次号是两件事</b>：批次号（{@code OperationRequest.getBatchId()}）
+     * <p><b>{@code attempt} 与填充的批次号是两件事</b>：批次号（{@code OperationRequest.getRequestId()}）
      * 是<b>幂等键</b>——它回答"这次填充是不是重复投递的旧请求"，因此只对填充存在、由客户端递增；
      * {@code attempt} 是<b>运行身份</b>——它回答"这条读数属于哪一次运行"，由服务端受理时分配，
      * 三种操作各有自己的运行。若拿批次号当身份，同一份投影的第二次移除会得到与第一次<b>完全相同</b>
@@ -1718,6 +1830,7 @@ public final class BlueprintPlacementProtocol {
         private final long projectionId;
         private final int operation;
         private final long attempt;
+        private final SupplyMode supplyMode;
 
         /**
          * @param epoch        服务端世代（进程重启即变）
@@ -1726,6 +1839,15 @@ public final class BlueprintPlacementProtocol {
          * @param attempt      服务端受理序号：每次运行唯一且为正
          */
         public RunIdentity(int epoch, long projectionId, int operation, long attempt) {
+            this(epoch, projectionId, operation, attempt, null);
+        }
+
+        /** 供料模式是身份的一部分，不能从请求号或当前投影档位猜测。 */
+        public RunIdentity(int epoch, long projectionId, int operation, long attempt, SupplyMode supplyMode) {
+            if ((operation == Operation.FILL.getCode()) != (supplyMode != null)) {
+                throw new IllegalArgumentException("Only supply identities require a supply mode");
+            }
+            this.supplyMode = supplyMode;
             if (projectionId <= 0L) {
                 throw new IllegalArgumentException("Run identity needs a positive projection id");
             }
@@ -1765,6 +1887,8 @@ public final class BlueprintPlacementProtocol {
             return operation;
         }
 
+        public SupplyMode getSupplyMode() { return supplyMode; }
+
         public long getAttempt() {
             return attempt;
         }
@@ -1778,6 +1902,7 @@ public final class BlueprintPlacementProtocol {
                 && epoch == other.epoch
                 && projectionId == other.projectionId
                 && operation == other.operation
+                && supplyMode == other.supplyMode
                 && attempt == other.attempt;
         }
 
@@ -1792,6 +1917,7 @@ public final class BlueprintPlacementProtocol {
             int result = epoch;
             result = 31 * result + (int) (projectionId ^ (projectionId >>> 32));
             result = 31 * result + operation;
+            result = 31 * result + (supplyMode == null ? 0 : supplyMode.hashCode());
             result = 31 * result + (int) (attempt ^ (attempt >>> 32));
             return result;
         }
@@ -1799,7 +1925,7 @@ public final class BlueprintPlacementProtocol {
         @Override
         public String toString() {
             return "run[epoch=" + epoch + ", projection=" + projectionId
-                + ", operation=" + operation + ", attempt=" + attempt + "]";
+                + ", operation=" + operation + ", attempt=" + attempt + ", supplyMode=" + supplyMode + "]";
         }
     }
 
@@ -2042,6 +2168,7 @@ public final class BlueprintPlacementProtocol {
         private final long lost;
         private final long refunded;
         private final long netConsumed;
+        private final long supplied;
 
         /**
          * @param charged 本运行累计扣料件数（grossCharged）；< 0 表示未知
@@ -2054,6 +2181,13 @@ public final class BlueprintPlacementProtocol {
 
         /** BUILD 从同一材料账发布累计扣料、退款与净消费；不得从已安装格数倒推材料件数。 */
         public RunCounters(long charged, long placed, long lost, long refunded, long netConsumed) {
+            this(charged, placed, lost, refunded, netConsumed, 0L);
+        }
+
+        /** 本次来源实转量与安装扣料分别记账；部分供入也是已完成的真实转入。 */
+        public RunCounters(long charged, long placed, long lost, long refunded, long netConsumed, long supplied) {
+            if (supplied < 0L) { throw new IllegalArgumentException("Supplied counter must not be negative"); }
+            this.supplied = supplied;
             if (refunded < 0L || netConsumed < 0L) {
                 throw new IllegalArgumentException("Refunded and net consumed counters must not be negative");
             }
@@ -2087,6 +2221,7 @@ public final class BlueprintPlacementProtocol {
 
         public long getRefunded() { return refunded; }
         public long getNetConsumed() { return netConsumed; }
+        public long getSupplied() { return supplied; }
     }
 
     /**
@@ -2519,7 +2654,11 @@ public final class BlueprintPlacementProtocol {
         output.writeByte(request.getOperation().getCode());
         switch (request.getOperation()) {
             case FILL:
-                output.writeLong(request.getBatchId());
+                output.writeLong(request.getRequestId());
+                output.writeByte(supplyModeCode(request.getSupplyMode()));
+                break;
+            case BUILD:
+                output.writeLong(request.getRequestId());
                 break;
             case MOVE:
                 output.writeInt(request.getOriginX());
@@ -2548,9 +2687,14 @@ public final class BlueprintPlacementProtocol {
         try {
             switch (operation) {
                 case FILL:
-                    long batchId = input.readLong();
+                    long supplyRequestId = input.readLong();
+                    SupplyMode mode = supplyModeOf(input.readUnsignedByte());
                     requireEof(input);
-                    return OperationRequest.fill(projectionId, batchId);
+                    return OperationRequest.supply(projectionId, supplyRequestId, mode);
+                case BUILD:
+                    long buildRequestId = input.readLong();
+                    requireEof(input);
+                    return OperationRequest.build(projectionId, buildRequestId);
                 case MOVE:
                     int originX = input.readInt();
                     int originY = input.readInt();
@@ -2587,6 +2731,9 @@ public final class BlueprintPlacementProtocol {
         output.writeInt(receipt.getStatus().getCode());
         output.writeLong(receipt.getProjectionId());
         output.writeLong(receipt.getRequestId());
+        if (receipt.getOperation() == Operation.FILL) {
+            output.writeByte(supplyModeCode(receipt.getSupplyMode()));
+        }
         // 生命周期事件的观测序号：与清单/读数同一水位，客户端据此把"受理"与"清单"排序
         output.writeLong(receipt.getRevision());
         writeDetailPayload(output, receipt.getDetail());
@@ -2620,6 +2767,7 @@ public final class BlueprintPlacementProtocol {
         Status status = Status.fromCode(input.readInt());
         long projectionId = input.readLong();
         long requestId = input.readLong();
+        SupplyMode supplyMode = operation == Operation.FILL ? supplyModeOf(input.readUnsignedByte()) : null;
         long revision = input.readLong();
         if (revision < 0L) {
             throw new IOException("Projection receipt carries a negative observation revision");
@@ -2653,7 +2801,7 @@ public final class BlueprintPlacementProtocol {
         requireEof(input);
         try {
             return new Receipt(
-                operation, status, projectionId, requestId, detail, run, outcome, settled, revision);
+                operation, status, projectionId, requestId, detail, run, outcome, settled, revision, supplyMode);
         } catch (IllegalArgumentException invalid) {
             // 方法声明的是 IOException：拒收语义不变，但异常类型必须与声明一致，
             // 否则调用方按 IOException 兜底时会漏掉这条路径
@@ -2712,7 +2860,7 @@ public final class BlueprintPlacementProtocol {
                 writeText(output, line.getName(), MATERIAL_NAME_MAX_BYTES, "material name");
                 output.writeInt(line.getDamage());
                 output.writeByte(line.isNbtMatched() ? 1 : 0);
-                output.writeLong(line.getNeed());
+                output.writeLong(line.getRunDemand());
                 output.writeLong(line.getHave());
                 output.writeLong(line.getBudgetPrefix());
                 output.writeLong(line.getBudgetTotal());
@@ -2748,6 +2896,19 @@ public final class BlueprintPlacementProtocol {
                 // 读数读不出来时仍然交出身份：客户端据此继续把这次运行认作当前运行，
                 // 而不是因为缺读数就当成"没有运行"（那会把一次观测故障放大成整轮读数丢失）
                 writeIdentity(output, identity);
+            }
+            output.writeByte(readout.getDemandStatus().getCode());
+            output.writeByte(readout.getSupplies().size());
+            for (SupplySnapshot supply : readout.getSupplies()) {
+                output.writeByte(supplyModeCode(supply.getMode()));
+                output.writeLong(supply.getRequestId());
+                writeIdentity(output, supply.getIdentity());
+                output.writeByte(supply.getRun() != null ? 1 : supply.getOutcome() != null ? 2 : 0);
+                if (supply.getRun() != null) {
+                    writeRunSnapshot(output, supply.getRun(), true);
+                } else if (supply.getOutcome() != null) {
+                    writeRunOutcome(output, supply.getOutcome());
+                }
             }
         }
         output.flush();
@@ -2860,12 +3021,28 @@ public final class BlueprintPlacementProtocol {
             if (identity != null && identity.getProjectionId() != id) {
                 throw new IOException("Projection view carries a run identity of another projection");
             }
+            DemandStatus demandStatus = DemandStatus.decode(input.readUnsignedByte());
+            int supplyCount = input.readUnsignedByte();
+            if (supplyCount > SupplyMode.values().length) {
+                throw new IOException("Too many supply snapshots");
+            }
+            List<SupplySnapshot> supplies = new ArrayList<SupplySnapshot>(supplyCount);
             try {
+                for (int supplyIndex = 0; supplyIndex < supplyCount; supplyIndex++) {
+                    SupplyMode mode = supplyModeOf(input.readUnsignedByte());
+                    long supplyRequestId = input.readLong();
+                    RunIdentity supplyIdentity = readIdentity(input);
+                    int supplyKind = input.readUnsignedByte();
+                    if (supplyKind > 2) { throw new IOException("Unknown supply lifecycle kind"); }
+                    RunSnapshot supplyRun = supplyKind == 1 ? readRunSnapshot(input, true) : null;
+                    RunOutcome supplyOutcome = supplyKind == 2 ? readRunOutcome(input) : null;
+                    supplies.add(new SupplySnapshot(mode, supplyRequestId, supplyIdentity, supplyRun, supplyOutcome));
+                }
                 projections.add(new ProjectionReadout(
                     id, ownerName, state, dimension, originX, originY, originZ, box,
                     transform, done, total, truncated, materials, run, outcome, identity,
                     budgetEnabled, closingRecipient, closingRequestId,
-                    budgetStatus, generation, scannedPrefix, expectedVolume));
+                    budgetStatus, generation, scannedPrefix, expectedVolume, demandStatus, supplies));
             } catch (IllegalArgumentException invalid) {
                 throw new IOException("Projection readout is invalid", invalid);
             }
@@ -2955,6 +3132,22 @@ public final class BlueprintPlacementProtocol {
      */
     public static int decodeLimitResult(byte[] frame) throws IOException {
         return decodeLimitFrame(frame, KIND_LIMIT_RESULT);
+    }
+
+    private static int supplyModeCode(SupplyMode mode) {
+        switch (mode) {
+            case NORMAL: return 0;
+            case REPLENISH: return 1;
+            default: throw new IllegalArgumentException("Unknown supply mode: " + mode);
+        }
+    }
+
+    private static SupplyMode supplyModeOf(int code) throws IOException {
+        switch (code) {
+            case 0: return SupplyMode.NORMAL;
+            case 1: return SupplyMode.REPLENISH;
+            default: throw new IOException("Unknown supply mode code: " + code);
+        }
     }
 
     /** 预算状态显式编码，不把枚举排列当作 wire 契约。 */
@@ -3095,6 +3288,9 @@ public final class BlueprintPlacementProtocol {
         output.writeLong(identity.getProjectionId());
         output.writeInt(identity.getOperation());
         output.writeLong(identity.getAttempt());
+        if (identity.getOperation() == Operation.FILL.getCode()) {
+            output.writeByte(supplyModeCode(identity.getSupplyMode()));
+        }
     }
 
     private static RunIdentity readIdentity(DataInputStream input) throws IOException {
@@ -3102,8 +3298,9 @@ public final class BlueprintPlacementProtocol {
         long projectionId = input.readLong();
         int operation = input.readInt();
         long attempt = input.readLong();
+        SupplyMode mode = operation == Operation.FILL.getCode() ? supplyModeOf(input.readUnsignedByte()) : null;
         try {
-            return new RunIdentity(epoch, projectionId, operation, attempt);
+            return new RunIdentity(epoch, projectionId, operation, attempt, mode);
         } catch (IllegalArgumentException invalid) {
             throw new IOException("Projection run identity is invalid", invalid);
         }
@@ -3115,6 +3312,7 @@ public final class BlueprintPlacementProtocol {
         output.writeLong(counters.getLost());
         output.writeLong(counters.getRefunded());
         output.writeLong(counters.getNetConsumed());
+        output.writeLong(counters.getSupplied());
     }
 
     private static RunCounters readCounters(DataInputStream input) throws IOException {
@@ -3123,8 +3321,9 @@ public final class BlueprintPlacementProtocol {
         long lost = input.readLong();
         long refunded = input.readLong();
         long netConsumed = input.readLong();
+        long supplied = input.readLong();
         try {
-            return new RunCounters(charged, placed, lost, refunded, netConsumed);
+            return new RunCounters(charged, placed, lost, refunded, netConsumed, supplied);
         } catch (IllegalArgumentException invalid) {
             throw new IOException("Projection run counters are invalid", invalid);
         }

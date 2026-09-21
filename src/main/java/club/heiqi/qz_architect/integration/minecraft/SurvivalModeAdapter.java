@@ -1,46 +1,27 @@
 package club.heiqi.qz_architect.integration.minecraft;
 
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 
-import club.heiqi.qz_architect.QzArchitect;
 import club.heiqi.qz_architect.blueprint.model.TileEntityData;
-import club.heiqi.qz_architect.blueprint.projection.MaterialBuffer;
 import club.heiqi.qz_architect.blueprint.projection.MaterialKey;
-import club.heiqi.qz_architect.integration.minecraft.PlacementModeAdapter.Escrow;
-import club.heiqi.qz_architect.integration.minecraft.PlacementModeAdapter.InventoryVerdict;
 import net.minecraft.block.Block;
 import net.minecraft.entity.player.EntityPlayerMP;
 import net.minecraft.item.ItemStack;
 import net.minecraft.world.WorldServer;
 
-/**
- * 生存模式物品栏语义：材料以"从背包托管进投影容器"的方式离开玩家。
- *
- * <p>计数与搬运逻辑保留在包私有的 {@link ConsumableInventory} 接缝上，从而无需 EntityPlayerMP
- * 即可单元测试。</p>
- */
+/** 生存来源只扣实际可得材料；投影侧的 S/B 信用与保存由统一供料服务完成。 */
 public final class SurvivalModeAdapter implements PlacementModeAdapter {
 
-    /** 位于玩家主物品栏槽位之上的包私有测试接缝。 */
+    /** 既有主物品栏槽位抽象；所有实际读写仍落到玩家主物品栏。 */
     interface ConsumableInventory {
-
         int size();
-
         ItemStack slot(int index);
-
         void setSlot(int index, ItemStack stack);
     }
-
-    /** 没有可撤销内容的托管（短缺时一件都没搬）。 */
-    private static final Runnable NOTHING_ESCROWED = new Runnable() {
-
-        @Override
-        public void run() {
-            // 短缺路径不产生任何改动，撤销是空操作
-        }
-    };
 
     public static final SurvivalModeAdapter INSTANCE = new SurvivalModeAdapter();
 
@@ -52,19 +33,30 @@ public final class SurvivalModeAdapter implements PlacementModeAdapter {
     }
 
     @Override
-    public Escrow escrowMaterials(
-        EntityPlayerMP player, MaterialRequirements required, MaterialBuffer buffer) {
-        Escrow outcome = escrow(wrap(player.inventory.mainInventory), required, buffer);
-        if (outcome.getVerdict().isSufficient()) {
-            player.inventory.markDirty();
+    public Escrow escrowMaterials(final EntityPlayerMP player, Map<MaterialKey, Long> missing) {
+        final Escrow outcome = escrow(wrap(player.inventory.mainInventory), missing);
+        try {
+            if (!outcome.getTransferred().isEmpty()) {
+                player.inventory.markDirty();
+            }
+            return new Escrow(outcome.getVerdict(), outcome.getTransferred(), new Runnable() {
+                @Override
+                public void run() {
+                    outcome.undo();
+                    if (!outcome.getTransferred().isEmpty()) {
+                        player.inventory.markDirty();
+                    }
+                }
+            });
+        } catch (RuntimeException | Error failure) {
+            undoAfterFailure(outcome, failure);
+            throw failure;
         }
-        return outcome;
     }
 
     @Override
     public boolean restoreTileEntityData(Block block, int metadata, TileEntityData tileEntityData) {
-        // 生存模式不恢复容器方块的 TE NBT：放置的容器保留 APPLY 期间创建的默认
-        // TileEntity，因此蓝图内容不会随放置写进世界。判定问扩展点（含第三方模组容器）。
+        // 生存模式不克隆容器内容，沿用容器门控扩展点（含第三方模组容器）。
         return !club.heiqi.qz_architect.integration.minecraft.gate.ContainerGateAdapters
             .isContainer(block, metadata);
     }
@@ -75,115 +67,110 @@ public final class SurvivalModeAdapter implements PlacementModeAdapter {
     }
 
     /**
-     * 把「需求 − 容器已有」的差额从物品栏搬进容器。
-     *
-     * <p><b>为什么按差额</b>：容器是跨会话的托管账。建造失败退回待填充时材料<b>留在容器里</b>
-     * （玩家不能从容器取物），玩家再次填充只需要补差额；按完整需求再搬一次会把同一份材料收两遍。</p>
-     *
-     * <p><b>为什么先校验后施加</b>：物品栏与容器必须一起原子移动。先扣后校验会在"中途发现不够"时
-     * 留下已经搬走的半份材料——它既过不了需求（投影仍待填充），也回不到玩家手里。
-     * 施加阶段若仍抛异常（槽位写入失败），已扣槽位按调用前快照还原、已记条目从容器撤回。</p>
-     *
-     * @param inventory 物品栏接缝
-     * @param required  聚合后的需求
-     * @param buffer    投影虚拟容器
-     * @return 托管凭据；撤销会把物品栏与容器一起还原到调用前
+     * 缺口使用 long，不把全蓝图额度截为 int。先在有界槽位副本上顺序分配，再一次施加。
+     * 同一物理堆只能分配一次，避免无 NBT 与精确 NBT 的重叠需求虚增 transferred。
+     * 部分可得照常扣取；只要回调抛出，来源自己恢复所有已尝试写入的槽位。
      */
-    static Escrow escrow(
-        ConsumableInventory inventory, MaterialRequirements required, MaterialBuffer buffer) {
-        List<Pending> pendings = new ArrayList<Pending>();
-        List<String> shortages = new ArrayList<String>();
-        for (MaterialRequirements.Entry entry : required.entries()) {
-            MaterialKey key = MaterialIdentities.keyOf(entry.getRequirement());
-            long missing = (long) entry.getCount() - buffer.amountOf(key);
-            if (missing <= 0L) {
-                // 容器里已经有（上一次建造失败留下的存量）：不重复搬运
-                continue;
+    static Escrow escrow(final ConsumableInventory inventory, Map<MaterialKey, Long> missing) {
+        Objects.requireNonNull(inventory, "inventory");
+        Map<MaterialKey, Long> requested = new LinkedHashMap<MaterialKey, Long>();
+        for (Map.Entry<MaterialKey, Long> entry : Objects.requireNonNull(missing, "missing").entrySet()) {
+            MaterialKey key = Objects.requireNonNull(entry.getKey(), "material key");
+            Long count = Objects.requireNonNull(entry.getValue(), "material amount");
+            if (count.longValue() <= 0L) {
+                throw new IllegalArgumentException("Missing material amount must be positive");
             }
-            long available = countAvailable(inventory, entry.getRequirement());
-            if (available < missing) {
-                shortages.add(describe(entry.getRequirement(), (int) (missing - available)));
-                continue;
-            }
-            pendings.add(new Pending(entry.getRequirement(), key, (int) missing));
+            requested.put(key, count);
         }
-        if (!shortages.isEmpty()) {
-            return new Escrow(InventoryVerdict.shortage(join(shortages)), NOTHING_ESCROWED);
-        }
-
-        final List<Decrement> decrements = new ArrayList<Decrement>();
-        final List<Deposit> deposits = new ArrayList<Deposit>();
-        try {
-            for (Pending pending : pendings) {
-                int remaining = pending.count;
-                for (int index = 0; index < inventory.size() && remaining > 0; index++) {
-                    ItemStack stack = inventory.slot(index);
-                    if (pending.requirement.matches(stack)) {
-                        int take = Math.min(remaining, stack.stackSize);
-                        decrements.add(new Decrement(index, ItemStack.copyItemStack(stack)));
-                        stack.stackSize -= take;
-                        if (stack.stackSize <= 0) {
-                            inventory.setSlot(index, null);
-                        }
-                        remaining -= take;
-                    }
+        final Map<Integer, ItemStack> previous = new LinkedHashMap<Integer, ItemStack>();
+        final Map<Integer, ItemStack> next = new LinkedHashMap<Integer, ItemStack>();
+        Map<MaterialKey, Long> transferred = new LinkedHashMap<MaterialKey, Long>();
+        StringBuilder shortages = new StringBuilder();
+        for (Map.Entry<MaterialKey, Long> entry : requested.entrySet()) {
+            long remaining = entry.getValue().longValue();
+            for (int index = 0; index < inventory.size() && remaining > 0L; index++) {
+                Integer slot = Integer.valueOf(index);
+                ItemStack stack = next.containsKey(slot) ? next.get(slot) : inventory.slot(index);
+                if (stack == null || stack.stackSize <= 0 || !MaterialIdentities.matches(entry.getKey(), stack)) {
+                    continue;
                 }
-                int taken = pending.count - remaining;
-                if (taken < pending.count) {
-                    // 预检是**逐条**数可用量的，而物理上同一堆只能被一条需求消费：
-                    // "无 NBT 需求 + 带 NBT 需求"并存时两条都能通过预检，施加阶段第二条却拿不到货。
-                    // 这里按实际扣到的量入账并整份失败——整份入账会让容器凭空多记材料
-                    //（独立审查探针实测：实搬 1 件、容器记 2 件）。
-                    rollback(inventory, buffer, decrements, deposits);
-                    return new Escrow(
-                        InventoryVerdict.shortage(
-                            describe(pending.requirement, pending.count - taken)),
-                        NOTHING_ESCROWED);
+                int take = (int) Math.min(remaining, (long) stack.stackSize);
+                if (!previous.containsKey(slot)) {
+                    previous.put(slot, ItemStack.copyItemStack(stack));
                 }
-                buffer.deposit(pending.key, pending.count);
-                deposits.add(new Deposit(pending.key, pending.count));
+                ItemStack reduced = ItemStack.copyItemStack(stack);
+                reduced.stackSize -= take;
+                next.put(slot, reduced.stackSize == 0 ? null : reduced);
+                remaining -= take;
             }
-        } catch (RuntimeException | LinkageError failure) {
-            rollback(inventory, buffer, decrements, deposits);
-            throw failure;
+            long taken = entry.getValue().longValue() - remaining;
+            if (taken > 0L) {
+                transferred.put(entry.getKey(), Long.valueOf(taken));
+            }
+            if (remaining > 0L) {
+                if (shortages.length() > 0) {
+                    shortages.append("; ");
+                }
+                shortages.append(remaining).append("x ").append(entry.getKey());
+            }
         }
-        return new Escrow(InventoryVerdict.sufficient(), new Runnable() {
-
+        final List<Integer> attempted = new ArrayList<Integer>(next.size());
+        InventoryVerdict verdict = shortages.length() == 0 ? InventoryVerdict.sufficient()
+            : InventoryVerdict.shortage(shortages.toString());
+        Escrow outcome = new Escrow(verdict, transferred, new Runnable() {
             @Override
             public void run() {
-                rollback(inventory, buffer, decrements, deposits);
+                rollback(inventory, previous, attempted);
             }
         });
+        try {
+            for (Map.Entry<Integer, ItemStack> entry : next.entrySet()) {
+                // 回调可能先写后抛，必须先登记本次尝试，再进入外部写入口。
+                attempted.add(entry.getKey());
+                inventory.setSlot(entry.getKey().intValue(), entry.getValue());
+            }
+        } catch (RuntimeException | Error failure) {
+            undoAfterFailure(outcome, failure);
+            throw failure;
+        }
+        return outcome;
     }
 
-    /**
-     * 撤销一次搬运：已扣槽位按快照还原、已记条目从容器撤回。
-     *
-     * <p>两件事必须一起做——只还原背包会留下"玩家拿回了材料、容器里还记着一份"的账；
-     * 只撤容器则材料凭空消失。撤回失败说明记账被并发改过（不该发生），如实记 ERROR。</p>
-     */
-    private static void rollback(
-        ConsumableInventory inventory,
-        MaterialBuffer buffer,
-        List<Decrement> decrements,
-        List<Deposit> deposits) {
-        for (int index = decrements.size() - 1; index >= 0; index--) {
-            Decrement decrement = decrements.get(index);
-            inventory.setSlot(decrement.slot, decrement.original);
+    private static void undoAfterFailure(Escrow outcome, Throwable failure) {
+        try {
+            outcome.undo();
+        } catch (RuntimeException | Error rollbackFailure) {
+            failure.addSuppressed(rollbackFailure);
         }
-        for (int index = deposits.size() - 1; index >= 0; index--) {
-            Deposit deposit = deposits.get(index);
-            if (!buffer.withdraw(deposit.key, deposit.amount)) {
-                QzArchitect.LOG.error("Could not roll back the escrowed material " + deposit.key
-                    + " (" + deposit.amount + "); the projection container is ahead of the player inventory");
+    }
+
+    /** 一个槽位恢复失败仍继续恢复其他槽位，最后把可感知失败完整上抛。 */
+    private static void rollback(ConsumableInventory inventory, Map<Integer, ItemStack> previous,
+        List<Integer> attempted) {
+        Throwable failure = null;
+        for (int index = attempted.size() - 1; index >= 0; index--) {
+            Integer slot = attempted.get(index);
+            try {
+                inventory.setSlot(slot.intValue(), previous.get(slot));
+            } catch (RuntimeException | Error rollbackFailure) {
+                if (failure == null) {
+                    failure = rollbackFailure;
+                } else {
+                    failure.addSuppressed(rollbackFailure);
+                }
             }
+        }
+        if (failure instanceof RuntimeException) {
+            throw (RuntimeException) failure;
+        }
+        if (failure != null) {
+            throw (Error) failure;
         }
     }
 
     static ConsumableInventory wrap(final ItemStack[] mainInventory) {
         Objects.requireNonNull(mainInventory, "mainInventory");
         return new ConsumableInventory() {
-
             @Override
             public int size() {
                 return mainInventory.length;
@@ -199,73 +186,5 @@ public final class SurvivalModeAdapter implements PlacementModeAdapter {
                 mainInventory[index] = stack;
             }
         };
-    }
-
-    private static long countAvailable(ConsumableInventory inventory, RequiredItemStack requirement) {
-        long available = 0L;
-        for (int index = 0; index < inventory.size(); index++) {
-            ItemStack stack = inventory.slot(index);
-            if (requirement.matches(stack)) {
-                available += stack.stackSize;
-            }
-        }
-        return available;
-    }
-
-    private static String join(List<String> shortages) {
-        StringBuilder description = new StringBuilder();
-        for (String shortage : shortages) {
-            if (description.length() > 0) {
-                description.append("; ");
-            }
-            description.append(shortage);
-        }
-        return description.toString();
-    }
-
-    private static String describe(RequiredItemStack requirement, int missing) {
-        String name = requirement.getItem().getUnlocalizedName();
-        if (requirement.getTileEntityNbt() != null) {
-            return missing + "x " + name + " (NBT-matched)";
-        }
-        return missing + "x " + name + ":" + requirement.getDamage();
-    }
-
-    /** 一条待搬运的需求：身份 + 差额。 */
-    private static final class Pending {
-
-        private final RequiredItemStack requirement;
-        private final MaterialKey key;
-        private final int count;
-
-        private Pending(RequiredItemStack requirement, MaterialKey key, int count) {
-            this.requirement = requirement;
-            this.key = key;
-            this.count = count;
-        }
-    }
-
-    /** 已扣减的槽位快照（还原用）。 */
-    private static final class Decrement {
-
-        private final int slot;
-        private final ItemStack original;
-
-        private Decrement(int slot, ItemStack original) {
-            this.slot = slot;
-            this.original = original;
-        }
-    }
-
-    /** 已写入容器的条目（撤回用）。 */
-    private static final class Deposit {
-
-        private final MaterialKey key;
-        private final long amount;
-
-        private Deposit(MaterialKey key, long amount) {
-            this.key = key;
-            this.amount = amount;
-        }
     }
 }

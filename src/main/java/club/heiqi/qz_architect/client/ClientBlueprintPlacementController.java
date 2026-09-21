@@ -15,6 +15,8 @@ import club.heiqi.qz_architect.blueprint.model.BlueprintHeader;
 import club.heiqi.qz_architect.blueprint.model.BlueprintState;
 import club.heiqi.qz_architect.blueprint.model.CubicCell;
 import club.heiqi.qz_architect.blueprint.placement.PlacementBounds;
+import club.heiqi.qz_architect.blueprint.projection.SupplyMode;
+import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.SupplySnapshot;
 import club.heiqi.qz_architect.blueprint.transform.OrthogonalTransform;
 import club.heiqi.qz_architect.client.ClientBlueprintLimitSync;
 import club.heiqi.qz_architect.client.capture.AtomicBlueprintStore;
@@ -94,8 +96,8 @@ public final class ClientBlueprintPlacementController {
      * 面板因此不会对着一个已经不存在的投影发指令。</p>
      */
     private long currentProjectionId;
-    /** 最近一次填充使用的批次号（单调递增，见 {@link #fillProjection()}）。 */
-    private long lastFillBatchId;
+    /** 请求号跨意图生成，归属由 operation / mode 明确表达，不能从数值反推。 */
+    private long lastOperationRequestId;
     /**
      * 提交请求 id。
      *
@@ -678,30 +680,41 @@ public final class ClientBlueprintPlacementController {
         refreshScreen("qz_architect.placement.status.send_failed");
     }
 
-    /**
-     * 「填充建造」按钮：给当前投影发一次填充。
-     *
-     * <p>批次号必须<b>严格递增</b>（幂等键 = 投影 id + 批次号）：重复投递同一批次会被服务端回
-     * {@code STALE_BATCH}，不产生第二次建造。用毫秒时间戳并按本地记录抬升，既单调又跨会话不回退。</p>
-     */
-    public void fillProjection() {
+    /** 供料与建造独立请求，运行中正常供料和动态补料均可发起。 */
+    public void supplyProjection(SupplyMode mode) {
+        sendMaterialOperation(Operation.FILL, Objects.requireNonNull(mode, "mode"));
+    }
+
+    public void buildProjection() {
+        sendMaterialOperation(Operation.BUILD, null);
+    }
+
+    private void sendMaterialOperation(Operation operation, SupplyMode mode) {
         if (currentProjectionId <= 0L) {
             notifyFeedback(true, "qz_architect.placement.projection.none");
             return;
         }
-        long batchId = Math.max(System.currentTimeMillis(), lastFillBatchId + 1L);
         try {
-            BlueprintPlacementNetwork.sendOperation(OperationRequest.fill(currentProjectionId, batchId));
-            lastFillBatchId = batchId;
-            progressState.requested(currentProjectionId);
+            long requestId = Math.max(System.currentTimeMillis(), Math.addExact(lastOperationRequestId, 1L));
+            BlueprintPlacementNetwork.sendOperation(operation == Operation.FILL
+                ? OperationRequest.supply(currentProjectionId, requestId, mode)
+                : OperationRequest.build(currentProjectionId, requestId));
+            lastOperationRequestId = requestId;
+            progressState.requested(currentProjectionId, operation, mode, requestId);
             progressWorld = minecraft.theWorld;
             refreshBuildProgressLine();
-            refreshScreen("qz_architect.placement.status.filling");
+            if (operation == Operation.BUILD) {
+                refreshScreen("qz_architect.placement.status.build_request_pending");
+            }
         } catch (RuntimeException failure) {
-            QzArchitect.LOG.error("Could not send the projection fill request", failure);
-            refreshScreen("qz_architect.placement.status.send_failed");
+            QzArchitect.LOG.error("Could not send the projection material operation", failure);
+            notifyFeedback(true, "qz_architect.placement.status.send_failed");
         }
     }
+
+    public SupplySnapshot getSupplySnapshot(SupplyMode mode) { return progressState.supply(mode); }
+    public boolean isSupplyRequestPending(SupplyMode mode) { return progressState.isSupplyRequestPending(mode); }
+    public Receipt getSupplyReceipt(SupplyMode mode) { return progressState.supplyReceipt(mode); }
 
     /**
      * 「取消投影」按钮：终结当前投影。
@@ -1174,6 +1187,9 @@ public final class ClientBlueprintPlacementController {
             return;
         }
 
+        if (receipt.getRun() == null && receipt.getRequestId() > 0L
+            && !progressState.isCurrentRequest(receipt)) { return; }
+
         // 服务端对**该 id 本身**给出"不存在"的权威回答：存在性屏障只能按序号说"这份清单没资格宣布它
         // 消失"，而这句回答比任何清单水位都直接。继续留在死目标上只会反复失败——Fill 只检查 id>0 就发包，
         // 服务端对不存在的 id 直接回 PROJECTION_NOT_FOUND 且不补清单，客户端也没有周期查询
@@ -1193,6 +1209,14 @@ public final class ClientBlueprintPlacementController {
             // 这是一条**运行级**回执，但它属于一次更旧、或已经结束的运行（迟到、重投、或玩家
             // 已经开始下一轮）。它的结论在它自己那一轮已经说过一次，再拿来更新当前运行的失败原因
             // 与提示，就是把旧运行的结论贴到新运行上——玩家会看到一次莫名其妙的失败提示。
+            return;
+        }
+        // 供料反馈属于各自意图；不得覆盖建造首失败与建造状态行。
+        if (receipt.getOperation() == Operation.FILL) {
+            notifyFeedback(receipt.getStatus() != Status.SUCCESS, receipt.getStatus() == Status.SUCCESS
+                ? (receipt.isSettled() ? PlacementStatusKeys.settledKey(Operation.FILL)
+                    : PlacementStatusKeys.operationKey(Operation.FILL))
+                : PlacementStatusKeys.keyOf(receipt.getStatus()));
             return;
         }
         // 操作回执：只做反馈，不改会话（会话在创建成功时就结束了）
@@ -1290,7 +1314,8 @@ public final class ClientBlueprintPlacementController {
         return buildProgressLine;
     }
 
-    private void refreshBuildProgressLine() {
+    /** 由 UILib 场景资源/语言代际变化通知，不在无变化帧重算文案。 */
+    public void refreshBuildProgressLine() {
         progressLanguage = minecraft.gameSettings.language;
         progressWasStale = progressState.isStale(System.nanoTime());
         RunSnapshot reading = progressState.reading();
@@ -1307,7 +1332,7 @@ public final class ClientBlueprintPlacementController {
             // 计数**未知与 0 必须分开显示**：现执行器给不出真实成品数，显示成 0 会让玩家以为
             // "一个都没建成"；那是比不显示更糟的谎
             // BUILD 的退款只冲正容器账，不表示世界回滚或向玩家发物；旧搬运/清扫保持原观测口径。
-            String counted = reading.getIdentity().getOperation() == Operation.FILL.getCode()
+            String counted = reading.getIdentity().getOperation() == Operation.BUILD.getCode()
                 ? ClientFeedback.describe("qz_architect.placement.run.build_counters",
                     countText(reading.getCounters().getPlaced()),
                     countText(reading.getCounters().getCharged()),

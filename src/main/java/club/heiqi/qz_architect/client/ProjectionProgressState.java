@@ -3,11 +3,14 @@ package club.heiqi.qz_architect.client;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.EnumMap;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 
 import club.heiqi.qz_architect.blueprint.projection.ProjectionState;
+import club.heiqi.qz_architect.blueprint.projection.SupplyMode;
+import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.SupplySnapshot;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.Operation;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.ProjectionReadout;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.Receipt;
@@ -146,6 +149,7 @@ public final class ProjectionProgressState {
             if (reliable != null) {
                 adoptEpoch(track, reliable);
             }
+            updateSupplies(track, row, next.getRevision(), now);
             // **出现在被采纳的清单里 ⇒ 这份投影存在**：present 只有"清单列过它"这一个正向来源。
             // 但"存在"与"不存在"是同一件事的两面，必须**共用一个水位**才能互相排序——无条件置真会让一份
             // 较旧、却恰好较新的含项清单把已经成立的"成功 REMOVE ⇒ 它不在了"翻转回来（本轮 astra 阻断 D2）。
@@ -203,7 +207,7 @@ public final class ProjectionProgressState {
             long removedId = entry.getKey().longValue();
             if (!containsProjection(next, removedId)) {
                 // 同样：清单必须比该投影已知的运行事实更新，才有资格说"它已经被删除"
-                if (next.getRevision() <= entry.getValue().presenceRevision) {
+                if (next.getRevision() <= latestPresence(entry.getValue())) {
                     continue;
                 }
                 entries.remove();
@@ -229,12 +233,40 @@ public final class ProjectionProgressState {
         return true;
     }
 
-    /** 发送成功只说明请求在路上，不能显示成服务端已经开始建造。 */
-    public void requested(long id) {
-        if (target == id && !isInFlight(stateOf(id))) {
-            Track track = trackOf(id);
-            track.requestPending = true;
-        }
+    /** 三种请求各自登记，不把 NORMAL 等待预算误当成整个投影被占用。 */
+    public void requested(long id, Operation operation, SupplyMode mode, long requestId) {
+        if (target != id || operation != Operation.FILL && isInFlight(stateOf(id))) { return; }
+        Track projection = trackOf(id);
+        Track track = operation == Operation.FILL ? supplyTrack(projection, mode) : projection;
+        track.requestId = requestId;
+        track.requestPending = true;
+    }
+
+    /** 无身份的拒绝只回答对应请求，不能清掉同意图的新请求。 */
+    public boolean isCurrentRequest(Receipt receipt) {
+        Track projection = tracks.get(Long.valueOf(receipt.getProjectionId()));
+        if (projection == null) { return false; }
+        Track track = receipt.getOperation() == Operation.FILL
+            ? projection.supplies.get(receipt.getSupplyMode()) : projection;
+        return track != null && track.requestId == receipt.getRequestId();
+    }
+
+    public boolean isSupplyRequestPending(SupplyMode mode) {
+        Track projection = tracks.get(Long.valueOf(target));
+        Track track = projection == null ? null : projection.supplies.get(mode);
+        return track != null && track.requestPending;
+    }
+
+    public Receipt supplyReceipt(SupplyMode mode) {
+        Track projection = tracks.get(Long.valueOf(target));
+        Track track = projection == null ? null : projection.supplies.get(mode);
+        return track == null ? null : track.lastReceipt;
+    }
+
+    public SupplySnapshot supply(SupplyMode mode) {
+        Track projection = tracks.get(Long.valueOf(target));
+        Track track = projection == null ? null : projection.supplies.get(mode);
+        return supplySnapshot(mode, track);
     }
 
     /**
@@ -275,14 +307,26 @@ public final class ProjectionProgressState {
             }
             track = trackOf(receiptId);
         }
-        track.requestPending = false;
+        if (receipt.getOperation() == Operation.FILL) {
+            if (receipt.getRun() != null) { adoptProjectionEpoch(track, receipt.getRun().getEpoch()); }
+            Track supply = track.supplies.get(receipt.getSupplyMode());
+            if (supply == null && receipt.getRun() == null) { return false; }
+            track = supply == null ? supplyTrack(track, receipt.getSupplyMode()) : supply;
+        }
+        if (receipt.getRequestId() > 0L && receipt.getRequestId() < track.requestId) { return false; }
+        if (receipt.getRequestId() > 0L) {
+            track.requestId = receipt.getRequestId();
+            track.requestPending = false;
+        }
         RunOutcome outcome = receipt.getOutcome();
         if (outcome != null) {
             RunIdentity id = outcome.getIdentity();
             if (adoptRun(track, id)) {
+                track.runRequestId = receipt.getRequestId();
                 finish(track, outcome, receipt.getRevision());
                 track.presenceRevision = Math.max(track.presenceRevision, receipt.getRevision());
                 track.feedbackDelivered = true;
+                track.lastReceipt = receipt;
                 return true;
             }
             // **终态已经由可靠视图记下，不等于这条回执没有价值**：视图不产生反馈，完成 / 失败提示与
@@ -291,6 +335,7 @@ public final class ProjectionProgressState {
             // 更旧的运行仍然整条不采信——那会把旧结论贴到当前运行上（本轮 astra 阻断 C3）。
             if (isCurrentRun(track, id) && !track.feedbackDelivered) {
                 track.feedbackDelivered = true;
+                track.lastReceipt = receipt;
                 return true;
             }
             return false;
@@ -299,11 +344,15 @@ public final class ProjectionProgressState {
         if (accepted != null && !receipt.isSettled()) {
             boolean adopted = adoptRun(track, accepted);
             if (adopted) {
+                track.runRequestId = receipt.getRequestId();
+                track.requestPending = false;
+                track.lastReceipt = receipt;
                 // 受理是一条生命周期事实：记下它的观测序号，清单从此必须比它更新才能清退
                 track.presenceRevision = Math.max(track.presenceRevision, receipt.getRevision());
             }
             return adopted;
         }
+        track.lastReceipt = receipt;
         return false;
     }
 
@@ -322,7 +371,9 @@ public final class ProjectionProgressState {
         RunIdentity identity = snapshot.getIdentity();
         // **未知投影不建状态**：可丢通道收到一个从没见过的 id，说明它不是我们的目标；
         // 为它建档只会让这张表随任意 id 无界增长
-        Track track = tracks.get(Long.valueOf(identity.getProjectionId()));
+        Track projection = tracks.get(Long.valueOf(identity.getProjectionId()));
+        Track track = projection == null ? null : identity.getOperation() == Operation.FILL.getCode()
+            ? projection.supplies.get(identity.getSupplyMode()) : projection;
         if (track == null) {
             return false;
         }
@@ -330,7 +381,7 @@ public final class ProjectionProgressState {
             // 世代还没建立，或这条读数属于已经过去的世代：可丢通道不得自己建立事实
             return false;
         }
-        if (track.terminal || identity.getAttempt() != track.attempt) {
+        if (track.terminal || !identity.sameRun(track.identity) || identity.getAttempt() != track.attempt) {
             // 已终态的运行不可复活；不是当前运行（更旧、或尚未被可靠通道采纳的更新）的帧一律拒
             return false;
         }
@@ -340,7 +391,8 @@ public final class ProjectionProgressState {
                 return false;
             }
         }
-        if (!operationMatchesState(identity.getOperation(), stateOf(identity.getProjectionId()))) {
+        if (identity.getOperation() != Operation.FILL.getCode()
+            && !operationMatchesState(identity.getOperation(), stateOf(identity.getProjectionId()))) {
             return false;
         }
         // 两条通道共用一个采纳入口：修订号不够新就什么都不动。
@@ -423,7 +475,7 @@ public final class ProjectionProgressState {
             // **只交付"存在"的投影**：一次成功 REMOVE 之后运行记账仍要留着（终态与首失败要可查），
             // 但列表 / 世界框 / 移动入口都不该再看到一个已经删掉的投影（本轮 astra 阻断 C2）
             if (track.readout != null && track.present) {
-                rows.add(track.readout);
+                rows.add(withSupplies(track));
             }
         }
         return new View(rows, viewRevision);
@@ -470,6 +522,7 @@ public final class ProjectionProgressState {
         // 使紧随其后的 adoptRun 只做同世代内的 attempt 比较，行为与"在里面办换代"完全一致
         track.attempt = incoming.getAttempt();
         track.maxAttempt = incoming.getAttempt();
+        track.identity = incoming;
     }
 
     /**
@@ -499,11 +552,12 @@ public final class ProjectionProgressState {
             // maxAttempt——"已清退的同一次运行"若按等号放行，它的旧终态帧会重新 finish，本轮
             // "清退之后旧终态不得再生效"的承诺就形同虚设（本轮 astra 阻断 B2）。
             // 也不要在等号分支把 attempt 填回去：那等于复活一次已经清退的运行。
-            return track.attempt == track.maxAttempt && !track.terminal;
+            return track.attempt == track.maxAttempt && !track.terminal && incoming.sameRun(track.identity);
         }
         // 更新的运行：上一次运行的读数与终态都不再属于当前事实
         track.attempt = incoming.getAttempt();
         track.maxAttempt = incoming.getAttempt();
+        track.identity = incoming;
         track.terminal = false;
         track.outcome = null;
         track.reading = null;
@@ -529,6 +583,7 @@ public final class ProjectionProgressState {
         return identity != null
             && track.epochInitialized
             && identity.getEpoch() == track.epoch
+            && identity.sameRun(track.identity)
             && identity.getAttempt() == track.maxAttempt
             // **已清退的运行不是"当前运行"**：清单判定它已经不在途，clearActivity 把活动身份清零。
             // 少了这个条件，清退之后一条等号 attempt 的旧终态又会以"交付反馈"的名义被采信，
@@ -594,6 +649,14 @@ public final class ProjectionProgressState {
     }
 
     private static void reset(Track track, int epoch) {
+        // 三个意图共享世代，但首次建立 BUILD 身份不能清掉同世代已受理的供料。
+        Iterator<Track> supplies = track.supplies.values().iterator();
+        while (supplies.hasNext()) {
+            Track supply = supplies.next();
+            if (supply.epochInitialized && supply.epoch != epoch) { supplies.remove(); }
+        }
+        track.lastReceipt = null;
+        track.identity = null;
         track.epochInitialized = true;
         track.epoch = epoch;
         track.attempt = 0L;
@@ -658,6 +721,100 @@ public final class ProjectionProgressState {
         }
     }
 
+    private static void adoptProjectionEpoch(Track projection, int epoch) {
+        if (!projection.epochInitialized) {
+            projection.epochInitialized = true;
+            projection.epoch = epoch;
+        } else if (projection.epoch != epoch) {
+            reset(projection, epoch);
+        }
+    }
+
+    private static Track supplyTrack(Track projection, SupplyMode mode) {
+        Track track = projection.supplies.get(mode);
+        if (track == null) {
+            track = new Track();
+            projection.supplies.put(mode, track);
+        }
+        return track;
+    }
+
+    private static long latestPresence(Track projection) {
+        long revision = projection.presenceRevision;
+        for (Track supply : projection.supplies.values()) {
+            revision = Math.max(revision, supply.presenceRevision);
+        }
+        return revision;
+    }
+
+    private static void updateSupplies(Track projection, ProjectionReadout row, long revision, long now) {
+        for (SupplySnapshot supply : row.getSupplies()) {
+            adoptProjectionEpoch(projection, supply.getIdentity().getEpoch());
+            Track track = supplyTrack(projection, supply.getMode());
+            // 请求等待和运行观测分别结算：旧运行仍可结束，但不能替新请求解除等待。
+            boolean preservePending = track.requestPending && supply.getRequestId() < track.requestId;
+            if (adoptRun(track, supply.getIdentity())) {
+                track.runRequestId = supply.getRequestId();
+                if (track.requestId <= supply.getRequestId()) {
+                    track.requestId = supply.getRequestId();
+                    track.requestPending = false;
+                }
+                if (supply.getOutcome() != null) {
+                    finish(track, supply.getOutcome(), revision);
+                } else if (supply.getRun() != null) {
+                    adoptReading(track, supply.getRun(), now);
+                }
+                track.presenceRevision = Math.max(track.presenceRevision, revision);
+            }
+            if (preservePending) track.requestPending = true;
+        }
+        for (Map.Entry<SupplyMode, Track> entry : projection.supplies.entrySet()) {
+            boolean present = false;
+            for (SupplySnapshot supply : row.getSupplies()) {
+                if (supply.getMode() == entry.getKey()) { present = true; break; }
+            }
+            Track track = entry.getValue();
+            if (!present && !track.requestPending && revision > track.presenceRevision) {
+                clearActivity(track);
+            }
+        }
+    }
+
+    private static SupplySnapshot supplySnapshot(SupplyMode mode, Track track) {
+        if (track == null || track.identity == null || track.attempt == 0L || track.runRequestId <= 0L) {
+            return null;
+        }
+        SupplySnapshot cached = track.supplySnapshot;
+        if (cached == null || cached.getRequestId() != track.runRequestId
+            || cached.getIdentity() != track.identity || cached.getRun() != track.reading
+            || cached.getOutcome() != track.outcome) {
+            track.supplySnapshot = new SupplySnapshot(mode, track.runRequestId, track.identity, track.reading, track.outcome);
+        }
+        return track.supplySnapshot;
+    }
+
+    /** 行级材料读数与三个运行水位各自采纳；只组合已采纳事实，不重新推断业务状态。 */
+    private static ProjectionReadout withSupplies(Track track) {
+        ProjectionReadout row = track.readout;
+        List<SupplySnapshot> supplies = new ArrayList<SupplySnapshot>();
+        for (SupplyMode mode : SupplyMode.values()) {
+            SupplySnapshot supply = supplySnapshot(mode, track.supplies.get(mode));
+            if (supply != null) { supplies.add(supply); }
+        }
+        // 每份投影只保留当前组合行；不可变事实引用改变才失效，删除 track 时一并释放。
+        // 使面板能跳过无事件帧的材料列表与本地化重建。
+        if (track.composedSource == row && track.composedReadout != null
+            && track.composedReadout.getSupplies().equals(supplies)) return track.composedReadout;
+        track.composedSource = row;
+        track.composedReadout = new ProjectionReadout(row.getId(), row.getOwnerName(), row.getState(), row.getDimension(),
+            row.getOriginX(), row.getOriginY(), row.getOriginZ(), row.getBox(), row.getTransform(),
+            row.getDone(), row.getTotal(), row.isTruncated(), row.getMaterials(), row.getRun(), row.getOutcome(),
+            row.getIdentity(), row.isBudgetEnabled(), row.getClosingRecipient(), row.getClosingRequestId(),
+            row.getBudgetStatus(), row.getBudgetGeneration(), row.getBudgetScannedPrefix(), row.getBudgetExpectedVolume(),
+            row.getDemandStatus(), supplies);
+        return track.composedReadout;
+    }
+
     private Track trackOf(long id) {
         Long key = Long.valueOf(id);
         Track track = tracks.get(key);
@@ -686,7 +843,7 @@ public final class ProjectionProgressState {
      */
     private static boolean operationMatchesState(int operation, ProjectionState state) {
         if (state == ProjectionState.BUILDING) {
-            return operation == Operation.FILL.getCode();
+            return operation == Operation.BUILD.getCode();
         }
         if (state == ProjectionState.REMOVING) {
             return operation == Operation.REMOVE.getCode();
@@ -717,6 +874,15 @@ public final class ProjectionProgressState {
 
     /** 一份投影的运行观测状态；{@code epochInitialized} 为假时 {@code attempt} 不参与比较。 */
     private static final class Track {
+
+        private final Map<SupplyMode, Track> supplies = new EnumMap<SupplyMode, Track>(SupplyMode.class);
+        private RunIdentity identity;
+        private SupplySnapshot supplySnapshot;
+        private ProjectionReadout composedSource;
+        private ProjectionReadout composedReadout;
+        private long requestId;
+        private long runRequestId;
+        private Receipt lastReceipt;
 
         /**
          * 世代是否已经建立。

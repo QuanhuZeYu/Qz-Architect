@@ -2,11 +2,14 @@ package club.heiqi.qz_architect.client.screen;
 
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 
 import club.heiqi.qz_architect.QzArchitect;
 import club.heiqi.qz_architect.blueprint.projection.BudgetStatus;
+import club.heiqi.qz_architect.blueprint.projection.SupplyMode;
 import club.heiqi.qz_architect.client.ClientBlueprintPlacementController;
 import club.heiqi.qz_architect.client.ClientFeedback;
 import club.heiqi.qz_architect.client.config.QzArchitectClientConfig;
@@ -14,10 +17,15 @@ import club.heiqi.qz_architect.client.config.QzArchitectClientConfigSchema;
 import club.heiqi.qz_architect.client.placement.PlacementFailureText;
 import club.heiqi.qz_architect.client.placement.PlacementStatusKeys;
 import club.heiqi.qz_architect.client.placement.ProjectionConsole;
+import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.DemandStatus;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.ProjectionReadout;
+import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.Receipt;
+import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.RunCounters;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.RunOutcome;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.RunSnapshot;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.RunWarnings;
+import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.Status;
+import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.SupplySnapshot;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.View;
 import club.heiqi.uilib.ui.reactive.ReadableSignal;
 import club.heiqi.uilib.ui.reactive.Signal;
@@ -51,7 +59,7 @@ import net.minecraft.client.Minecraft;
  *
  * <p><b>按移动态收敛可用性</b>：{@code 移动 / 确认移动 / 取消移动} 是同一个状态机的三个互斥态，
  * 同时可见可点会让玩家点了才知道当前在哪一态。拨动期间只留「确认移动 / 取消移动」与<b>方向键及步长</b>
- * （拨的就是目标偏移，它们只在移动模式下有意义），其余五个操作关闭——目标还没确认就把投影移除掉，
+ * （拨的就是目标偏移，它们只在移动模式下有意义），其余操作关闭——目标还没确认就把投影移除掉，
  * 是玩家不该付的代价。</p>
  */
 public final class ProjectionConsoleScreen extends McScreenBridge {
@@ -108,6 +116,12 @@ public final class ProjectionConsoleScreen extends McScreenBridge {
         private final Signal<String> moveTargetSignal = Signal.create("");
         private final Signal<String> failureSignal = Signal.create("");
         private final Signal<String> budgetSignal = Signal.create("");
+        private final Signal<String> mainRunSignal = Signal.create("");
+        /** 本地化文案随语言与资源纪元失效；仅保存本面板使用的有限键。 */
+        private final Map<String, Signal<String>> localizedLabels = new LinkedHashMap<String, Signal<String>>();
+        private String statusKey = "";
+        private final SupplyReadout normalSupply = new SupplyReadout();
+        private final SupplyReadout replenishment = new SupplyReadout();
         private final Signal<String> materialDetailSignal = Signal.create("");
         private final Signal<List<SceneVirtualGrid.Item>> materialRows =
             Signal.create(Collections.<SceneVirtualGrid.Item>emptyList());
@@ -134,7 +148,7 @@ public final class ProjectionConsoleScreen extends McScreenBridge {
             QzArchitectClientConfigSchema.MOVE_STEP_LADDER, defaultMoveStep);
         private final Signal<Integer> moveStepIndex = Signal.create(
             Integer.valueOf(moveStepOptions.indexOf(Integer.toString(defaultMoveStep))));
-        /** 移动模式下「确认/取消」才可用；其余四个键在移动模式下关闭（拨动期间不该还能触发别的操作）。 */
+        /** 移动模式下「确认/取消」才可用；供料、建造等其他意图关闭，避免作用于未确认的位置。 */
         private final Signal<Boolean> movingSignal = Signal.create(Boolean.FALSE);
         private final Signal<Boolean> idleSignal = Signal.create(Boolean.TRUE);
 
@@ -168,22 +182,17 @@ public final class ProjectionConsoleScreen extends McScreenBridge {
             BlueprintUi.bindSurface(runtime, panel, SceneTheme.Role.PANEL);
 
             panel.appendChild(BlueprintUi.rule(runtime, SceneThemes.borderDefault(runtime)));
-            panel.appendChild(BlueprintUi.text(
-                runtime,
-                ClientFeedback.describe("qz_architect.placement.section.console"),
-                SceneThemes.foreground(runtime),
-                23,
-                30));
-            panel.appendChild(BlueprintUi.text(
-                runtime,
-                ClientFeedback.describe("qz_architect.placement.console.hint"),
-                SceneThemes.mutedForeground(runtime),
-                12,
-                18));
+            SceneNode title = boundText(localized("qz_architect.placement.section.console"),
+                SceneThemes.foreground(runtime), 23, 0);
+            panel.appendChild(title);
+            BlueprintUi.bindWrapping(runtime, panel, title);
+            appendWrapped(panel, localized("qz_architect.placement.console.hint"),
+                SceneThemes.mutedForeground(runtime));
             panel.appendChild(BlueprintUi.rule(runtime, SceneThemes.borderDefault(runtime)));
 
             SceneScrollContainer.attach(runtime, panel, 2, 10, 0x00000000, 0, content -> {
                 content.appendChild(grid());
+                content.appendChild(materialActions());
                 content.appendChild(section("qz_architect.placement.layer_order.disabled"));
                 SceneNode budget = boundText(budgetSignal, SceneThemes.foreground(runtime), 12, 0);
                 content.appendChild(budget);
@@ -192,30 +201,18 @@ public final class ProjectionConsoleScreen extends McScreenBridge {
                 SceneNode material = boundText(materialDetailSignal, SceneThemes.mutedForeground(runtime), 12, 0);
                 content.appendChild(material);
                 BlueprintUi.bindWrapping(runtime, content, material);
-                content.appendChild(boundText(statusSignal, SceneThemes.warningText(runtime), 12, 18));
+                appendWrapped(content, statusSignal, SceneThemes.warningText(runtime));
                 content.appendChild(section("qz_architect.placement.section.position"));
-                content.appendChild(boundText(moveTargetSignal, SceneThemes.foreground(runtime), 12, 18));
+                appendWrapped(content, moveTargetSignal, SceneThemes.foreground(runtime));
                 content.appendChild(movementPad());
                 content.appendChild(rule());
                 content.appendChild(section("qz_architect.placement.section.console"));
                 content.appendChild(actions());
                 content.appendChild(BlueprintUi.rule(runtime, SceneThemes.borderDefault(runtime)));
-                content.appendChild(BlueprintUi.text(
-                    runtime,
-                    ClientFeedback.describe("qz_architect.placement.detail.authority"),
-                    SceneThemes.mutedForeground(runtime),
-                    11,
-                    16));
-                SceneNode progress = boundText(
-                    controller.getBuildProgressLine(), SceneThemes.mutedForeground(runtime), 12, 0);
-                content.appendChild(progress);
-                BlueprintUi.bindWrapping(runtime, content, progress);
-                // 失败行与进度行同口径：失败载荷最长可以是"首码 + 阶段 + 坐标 + 两条 512 字节摘要"，
-                // 而面板宽度只有 360..480。固定行高（18）且不换行时，尾部（实际值 / 截断提示）会被
-                // 视口直接裁掉且无法横向查看——诊断信息到达了客户端却读不到，等于没到。
-                SceneNode failure = boundText(failureSignal, SceneThemes.warningText(runtime), 12, 0);
-                content.appendChild(failure);
-                BlueprintUi.bindWrapping(runtime, content, failure);
+                appendWrapped(content, localized("qz_architect.placement.detail.authority"),
+                    SceneThemes.mutedForeground(runtime));
+
+
             });
 
             panel.appendChild(BlueprintUi.rule(runtime, SceneThemes.borderDefault(runtime)));
@@ -230,26 +227,19 @@ public final class ProjectionConsoleScreen extends McScreenBridge {
          * 实际操作另一份"。</p>
          */
         private SceneNode grid() {
-            SceneVirtualGrid.Result grid = SceneVirtualGrid.create(runtime, new SceneVirtualGrid.Props(
-                rows,
-                1,
-                CELL_WIDTH,
-                CELL_HEIGHT,
-                0,
-                4,
-                VISIBLE_ROWS,
-                Signal.create(Boolean.TRUE),
-                item -> {
-                    if (item.key() instanceof Long) {
-                        guarded(() -> controller.selectProjection(((Long) item.key()).longValue()));
-                    }
-                },
-                highlight,
-                null,
-                null));
-            SceneNode node = grid.root();
-            node.setPreferredHeight(CELL_HEIGHT * VISIBLE_ROWS);
-            return node;
+            SceneNode host = SceneNode.column();
+            runtime.mount(host, () -> {
+                runtime.fontEpochSignal().get();
+                int rowHeight = Math.max(CELL_HEIGHT, runtime.lineHeight(12) + 16);
+                return SceneVirtualGrid.create(runtime, new SceneVirtualGrid.Props(
+                    rows, 1, CELL_WIDTH, rowHeight, 0, 4, VISIBLE_ROWS, BlueprintUi.ALWAYS_ENABLED,
+                    item -> {
+                        if (item.key() instanceof Long) {
+                            guarded(() -> controller.selectProjection(((Long) item.key()).longValue()));
+                        }
+                    }, highlight, null, null)).root();
+            });
+            return host;
         }
 
         /**
@@ -275,12 +265,8 @@ public final class ProjectionConsoleScreen extends McScreenBridge {
             SceneNode steps = SceneNode.row(8);
             steps.setPreferredHeight(30);
             steps.setCrossAxisAlign(CrossAxisAlign.CENTER);
-            steps.appendChild(BlueprintUi.text(
-                runtime,
-                ClientFeedback.describe("qz_architect.placement.step.move"),
-                SceneThemes.foreground(runtime),
-                12,
-                16));
+            steps.appendChild(boundText(localized("qz_architect.placement.step.move"),
+                SceneThemes.foreground(runtime), 12, 0));
             BlueprintUi.mount(runtime, steps, SceneSegmented.create(runtime, new SceneSegmented.Props(
                 moveStepIndex,
                 moveStepOptions,
@@ -295,7 +281,7 @@ public final class ProjectionConsoleScreen extends McScreenBridge {
             row.setPreferredHeight(32);
             for (Move move : moves) {
                 MountHandle handle = runtime.mount(row, SceneButton.create(runtime, new SceneButton.Props(
-                    Signal.create(ClientFeedback.describe(move.labelKey)),
+                    localized(move.labelKey),
                     // **移动模式下才可用**：控制器只在 isMoving() 时把这三轴拨到目标偏移上，
                     // 其余时候走的是本地会话蓝图的位置——在投影面板里没有会话，按下去什么也不会发生
                     movingSignal,
@@ -328,11 +314,39 @@ public final class ProjectionConsoleScreen extends McScreenBridge {
             }
         }
 
+        /** 三个独立意图：预算等待和另一种供料在途都不能关掉此处入口。 */
+        private SceneNode materialActions() {
+            SceneNode column = SceneNode.column(8);
+            materialAction(column, "qz_architect.placement.projection.fill_button",
+                "qz_architect.placement.supply.normal_hint",
+                () -> controller.supplyProjection(SupplyMode.NORMAL), normalSupply.text);
+            materialAction(column, "qz_architect.placement.projection.replenish_button",
+                "qz_architect.placement.supply.replenish_hint",
+                () -> controller.supplyProjection(SupplyMode.REPLENISH), replenishment.text);
+            materialAction(column, "qz_architect.placement.projection.build_button",
+                "qz_architect.placement.build.hint", controller::buildProjection, mainRunSignal);
+            appendWrapped(column, controller.getBuildProgressLine(), SceneThemes.mutedForeground(runtime));
+            // 主运行失败留在建造区；供料失败只写各自槽，长诊断按当前宽度换行。
+            appendWrapped(column, failureSignal, SceneThemes.warningText(runtime));
+            return column;
+        }
+
+        private void materialAction(SceneNode parent, String key, String hint,
+            Runnable action, ReadableSignal<String> progress) {
+            SceneNode block = SceneNode.column(4);
+            block.setFillParentWidth(true);
+            MountHandle handle = runtime.mount(block, SceneButton.create(runtime, new SceneButton.Props(
+                localized(key), idleSignal, () -> guarded(action), SceneButtonVariant.STANDARD)));
+            // 高度交给控件自身的字体度量，避免换字体后被旧固定行高裁切。
+            handle.getRoot().setFillParentWidth(true);
+            appendWrapped(block, localized(hint), SceneThemes.mutedForeground(runtime));
+            appendWrapped(block, progress, SceneThemes.foreground(runtime));
+            parent.appendChild(block);
+        }
+
         private SceneNode actions() {
             SceneNode column = SceneNode.column(6);
             column.appendChild(buttonRow(
-                new Button("qz_architect.placement.projection.fill_button", 150, idleSignal,
-                    controller::fillProjection),
                 new Button("qz_architect.placement.projection.reedit_button", 150, idleSignal,
                     controller::reeditProjection)));
             column.appendChild(buttonRow(
@@ -358,7 +372,7 @@ public final class ProjectionConsoleScreen extends McScreenBridge {
             row.setPreferredHeight(32);
             for (Button spec : buttons) {
                 MountHandle handle = runtime.mount(row, SceneButton.create(runtime, new SceneButton.Props(
-                    Signal.create(ClientFeedback.describe(spec.translationKey)),
+                    localized(spec.translationKey),
                     spec.enabled,
                     () -> guarded(spec.action),
                     SceneButtonVariant.STANDARD)));
@@ -376,7 +390,7 @@ public final class ProjectionConsoleScreen extends McScreenBridge {
             spacer.setHitTestable(false);
             row.appendChild(spacer);
             MountHandle handle = runtime.mount(row, SceneButton.create(runtime, new SceneButton.Props(
-                Signal.create(ClientFeedback.describe("qz_architect.placement.console.close")),
+                localized("qz_architect.placement.console.close"),
                 Signal.create(Boolean.TRUE),
                 () -> closeRequested.set(Boolean.TRUE),
                 SceneButtonVariant.STANDARD)));
@@ -394,6 +408,7 @@ public final class ProjectionConsoleScreen extends McScreenBridge {
         }
 
         void setStatus(String statusKey) {
+            this.statusKey = statusKey;
             setIfChanged(statusSignal, ClientFeedback.describe(statusKey));
         }
 
@@ -410,9 +425,24 @@ public final class ProjectionConsoleScreen extends McScreenBridge {
             return BlueprintUi.rule(runtime, SceneThemes.borderDefault(runtime));
         }
 
+        private ReadableSignal<String> localized(String key) {
+            Signal<String> signal = localizedLabels.get(key);
+            if (signal == null) {
+                signal = Signal.create(ClientFeedback.describe(key));
+                localizedLabels.put(key, signal);
+            }
+            return signal;
+        }
+
         private SceneNode section(String translationKey) {
-            return BlueprintUi.text(
-                runtime, ClientFeedback.describe(translationKey), SceneThemes.foreground(runtime), 12, 20);
+            return boundText(localized(translationKey), SceneThemes.foreground(runtime), 12, 0);
+        }
+
+        private void appendWrapped(
+            SceneNode parent, ReadableSignal<String> text, ReadableSignal<Integer> color) {
+            SceneNode node = boundText(text, color, 12, 0);
+            parent.appendChild(node);
+            BlueprintUi.bindWrapping(runtime, parent, node);
         }
 
         private void updateReadouts(ClientBlueprintPlacementController controller) {
@@ -421,6 +451,15 @@ public final class ProjectionConsoleScreen extends McScreenBridge {
             long resourceEpoch = runtime.environment().resources().resourceEpoch();
             long languageEpoch = runtime.environment().locale().nameEpoch();
             boolean environmentChanged = resourceEpoch != lastResourceEpoch || languageEpoch != lastLanguageEpoch;
+            if (environmentChanged) {
+                controller.refreshBuildProgressLine();
+                for (Map.Entry<String, Signal<String>> entry : localizedLabels.entrySet()) {
+                    setIfChanged(entry.getValue(), ClientFeedback.describe(entry.getKey()));
+                }
+                if (!statusKey.isEmpty()) {
+                    setIfChanged(statusSignal, ClientFeedback.describe(statusKey));
+                }
+            }
             List<ProjectionReadout> readouts = view == null
                 ? Collections.<ProjectionReadout>emptyList() : view.getProjections();
             // 同 revision 的有效清单也可能因可靠删除回执减少一项；比较行引用保留该失效通道。
@@ -435,6 +474,8 @@ public final class ProjectionConsoleScreen extends McScreenBridge {
                 lastResourceEpoch = resourceEpoch;
                 lastLanguageEpoch = languageEpoch;
             }
+            updateSupply(SupplyMode.NORMAL, normalSupply, environmentChanged);
+            updateSupply(SupplyMode.REPLENISH, replenishment, environmentChanged);
             int index = ProjectionConsole.selectedIndex(view, controller.getCurrentProjectionId());
             ProjectionReadout selected = index < 0 ? null : readouts.get(index);
             if (selected != selectedReadout || environmentChanged) {
@@ -567,6 +608,9 @@ public final class ProjectionConsoleScreen extends McScreenBridge {
                 && selectedReadout.getId() == readout.getId()
                 && selectedReadout.getBudgetGeneration() == readout.getBudgetGeneration();
             selectedReadout = readout;
+            setIfChanged(mainRunSignal, readout == null
+                ? ClientFeedback.describe("qz_architect.placement.projection.none")
+                : ClientFeedback.describe("qz_architect.placement.build.status_heading") + "\n" + runText(readout));
             if (readout == null) {
                 setIfChanged(budgetSignal, ClientFeedback.describe("qz_architect.placement.budget.no_selection"));
                 materialRows.set(Collections.<SceneVirtualGrid.Item>emptyList());
@@ -585,8 +629,8 @@ public final class ProjectionConsoleScreen extends McScreenBridge {
                 summary.append("\n").append(ClientFeedback.describe("qz_architect.placement.budget.empty_balance"));
             }
             summary.append("\n").append(ClientFeedback.describe("qz_architect.placement.budget.meaning"));
-            // P4 才有可信的尚未消费义务 D；不能用 need-have 或默认 runMissing=0 冒充本轮缺口。
-            summary.append("\n").append(ClientFeedback.describe("qz_architect.placement.budget.run_missing_disabled"));
+            // D 的可信度独立于完整预算 M；未知数不能用协议占位的零冒充。
+            summary.append("\n").append(ClientFeedback.describe(demandStatusKey(readout.getDemandStatus())));
             if (readout.isTruncated()) {
                 summary.append("\n").append(ClientFeedback.describe(
                     "qz_architect.placement.projection.materials_truncated"));
@@ -620,13 +664,28 @@ public final class ProjectionConsoleScreen extends McScreenBridge {
                 materialName(line), prefixKnown ? Long.toString(line.getBudgetPrefix()) : unavailable,
                 selectedReadout.isBudgetEnabled() && status == BudgetStatus.VALID
                     ? Long.toString(line.getBudgetTotal()) : unavailable,
-                Long.valueOf(line.getBufferBalance())));
+                Long.valueOf(line.getSuppliedTotal()), Long.valueOf(line.getBufferBalance()),
+                selectedReadout.getDemandStatus() == DemandStatus.VALID
+                    ? Long.toString(line.getRunDemand()) : unavailable,
+                selectedReadout.getDemandStatus() == DemandStatus.VALID
+                    ? Long.toString(line.getRunMissing()) : unavailable));
         }
 
         private static String materialName(ProjectionReadout.MaterialLine line) {
             return ClientFeedback.describe("qz_architect.placement.budget.material_name",
                 line.getName(), Integer.valueOf(line.getDamage()), line.isNbtMatched()
                     ? ClientFeedback.describe("qz_architect.placement.budget.nbt_matched") : "");
+        }
+
+        private static String demandStatusKey(DemandStatus status) {
+            switch (status) {
+                case VALID:
+                    return "qz_architect.placement.demand.valid";
+                case PREPARING:
+                    return "qz_architect.placement.demand.preparing";
+                default:
+                    return "qz_architect.placement.demand.unknown";
+            }
         }
 
         private static String budgetStatusText(ProjectionReadout readout) {
@@ -644,6 +703,79 @@ public final class ProjectionConsoleScreen extends McScreenBridge {
                 default:
                     return ClientFeedback.describe("qz_architect.placement.budget.unknown");
             }
+        }
+
+        /** 两个槽各只保存最近读数的失效水位，不重建运行事实或材料账。 */
+        private static final class SupplyReadout {
+            private final Signal<String> text = Signal.create("");
+            private long projectionId = -1L;
+            private long requestId;
+            private RunSnapshot run;
+            private RunOutcome outcome;
+            private Receipt receipt;
+            private boolean pending;
+        }
+
+        private void updateSupply(SupplyMode mode, SupplyReadout display, boolean environmentChanged) {
+            long projectionId = controller.getCurrentProjectionId();
+            SupplySnapshot snapshot = controller.getSupplySnapshot(mode);
+            Receipt receipt = controller.getSupplyReceipt(mode);
+            boolean pending = controller.isSupplyRequestPending(mode);
+            RunSnapshot run = snapshot == null ? null : snapshot.getRun();
+            RunOutcome outcome = snapshot == null ? null : snapshot.getOutcome();
+            long requestId = snapshot == null ? 0L : snapshot.getRequestId();
+            // getter 可以每次建立轻量包装；比较里面的不可变事实，不能每帧重新本地化。
+            if (!environmentChanged && display.projectionId == projectionId && display.requestId == requestId
+                && display.run == run && display.outcome == outcome && display.receipt == receipt
+                && display.pending == pending) {
+                return;
+            }
+            display.projectionId = projectionId;
+            display.requestId = requestId;
+            display.run = run;
+            display.outcome = outcome;
+            display.receipt = receipt;
+            display.pending = pending;
+            String text;
+            if (projectionId <= 0L) {
+                text = ClientFeedback.describe("qz_architect.placement.projection.none");
+            } else if (pending) {
+                text = ClientFeedback.describe("qz_architect.placement.status.supplying");
+            } else if (receipt != null && receipt.getRequestId() >= requestId
+                && receipt.getStatus() != Status.SUCCESS && receipt.getOutcome() == null) {
+                // 新请求被拒绝时，不能把上一次请求的实转数挂到这次拒绝上。
+                text = ClientFeedback.describe(PlacementStatusKeys.keyOf(receipt.getStatus()));
+                text += supplyFailureText(receipt);
+            } else if (outcome != null) {
+                text = ClientFeedback.describe("qz_architect.placement.supply.terminal",
+                    ClientFeedback.describe(PlacementStatusKeys.runPhaseKey(outcome.getPhase())),
+                    ClientFeedback.describe(PlacementStatusKeys.keyOf(outcome.getStatus())),
+                    suppliedText(outcome.getCounters()));
+                text += storageText(outcome.getWarnings());
+                String detail = PlacementFailureText.describe(outcome.getDetail());
+                if (!detail.isEmpty()) { text += "\n" + detail; }
+            } else if (run != null) {
+                text = ClientFeedback.describe("qz_architect.placement.supply.active",
+                    ClientFeedback.describe(PlacementStatusKeys.runPhaseKey(run.getPhase())),
+                    suppliedText(run.getCounters()));
+                text += storageText(run.getWarnings());
+            } else if (snapshot != null) {
+                text = ClientFeedback.describe("qz_architect.placement.supply.accepted");
+            } else {
+                text = ClientFeedback.describe("qz_architect.placement.supply.none");
+            }
+            setIfChanged(display.text, text);
+        }
+
+        private static String suppliedText(RunCounters counters) {
+            return counters.getSupplied() < 0L
+                ? ClientFeedback.describe("qz_architect.placement.budget.unavailable")
+                : Long.toString(counters.getSupplied());
+        }
+
+        private static String supplyFailureText(Receipt receipt) {
+            String detail = PlacementFailureText.describe(receipt.getDetail());
+            return detail.isEmpty() ? "" : "\n" + detail;
         }
 
         /** 一个按钮的规格：文案键 + 可用信号 + 动作。 */
