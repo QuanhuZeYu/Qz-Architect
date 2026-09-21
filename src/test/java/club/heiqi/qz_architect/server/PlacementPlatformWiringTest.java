@@ -49,6 +49,8 @@ import club.heiqi.qz_architect.network.BlueprintPlacementProtocol;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.CreateRequest;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.Operation;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.OperationRequest;
+import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.RunIdentity;
+import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.RunOutcome;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.ProjectionReadout;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.Receipt;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.ResultDetail;
@@ -591,6 +593,115 @@ public class PlacementPlatformWiringTest {
         //（「全空气 ⇒ 没有可放置内容」由 PlacementJobTest 注入状态解析端口覆盖）
         assertEquals("建造失败必须以真实失败码收口到终态帧",
             Status.PLACEMENT_FAILED, terminal.receipt.getStatus());
+    }
+
+    /**
+     * <b>三次真实受理各自拿到一个身份，且受理帧与终态帧同源</b>。
+     *
+     * <p>手工填写 attempt 的用例只能证明"不同 attempt 不相等"，证明不了服务端真的在受理点分配，
+     * 也证明不了移除 / 移动的成功受理带身份（它们曾经走的是"没有身份"的另一条出口）。
+     * 这里走真实的 operate → 受理 → 执行器 → 收口路径，读的是回执上真正流动的身份。</p>
+     */
+    @Test
+    public void realAcceptanceGivesEveryRunItsOwnIdentity() throws Exception {
+        File dir = temporaryDirectory();
+        ShellWorld world = world(0, dir);
+        ShellPlayer player = player(server("tester"), world, "tester", 0);
+        ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
+        useWorldDirectory(dir);
+
+        ReceiptRecorder created = new ReceiptRecorder();
+        manager().create(player, createRequest(0, false), created);
+        long id = created.receipt.getProjectionId();
+
+        TerminalRecorder firstTerminal = new TerminalRecorder();
+        setTerminalReceipt(firstTerminal);
+        ReceiptRecorder firstAccept = new ReceiptRecorder();
+        manager().operate(player, OperationRequest.fill(id, 1L), firstAccept);
+        assertEquals("前置：第一次填充必须被受理", Status.SUCCESS, firstAccept.status());
+        assertFalse("受理帧不是终态帧", firstAccept.receipt.isSettled());
+        RunIdentity firstRun = firstAccept.receipt.getRun();
+        assertNotNull("成功受理必须带运行身份", firstRun);
+        assertEquals(Operation.FILL.getCode(), firstRun.getOperation());
+        assertEquals(id, firstRun.getProjectionId());
+        for (int tick = 0; tick < 64; tick++) {
+            manager().onServerTick(tick());
+        }
+        assertNotNull("收口必须回一帧终态", firstTerminal.receipt);
+        assertNotNull("终态帧也必须带身份", firstTerminal.receipt.getRun());
+        assertTrue("受理帧与终态帧必须是同一次运行",
+            firstRun.sameRun(firstTerminal.receipt.getRun()));
+        assertNotNull("终态帧必须带终态载荷", firstTerminal.receipt.getOutcome());
+
+        // 第二次填充：另一次运行，必须是另一个受理序号
+        TerminalRecorder secondTerminal = new TerminalRecorder();
+        setTerminalReceipt(secondTerminal);
+        ReceiptRecorder secondAccept = new ReceiptRecorder();
+        manager().operate(player, OperationRequest.fill(id, 2L), secondAccept);
+        assertEquals(Status.SUCCESS, secondAccept.status());
+        RunIdentity secondRun = secondAccept.receipt.getRun();
+        assertNotNull(secondRun);
+        assertFalse("同一投影的第二次填充必须是另一次运行", firstRun.sameRun(secondRun));
+
+        // 移除：同样是成功异步受理，必须与填充共用同一个受理形态
+        TerminalRecorder removeTerminal = new TerminalRecorder();
+        setTerminalReceipt(removeTerminal);
+        ReceiptRecorder removeAccept = new ReceiptRecorder();
+        manager().operate(player, OperationRequest.of(id, Operation.REMOVE), removeAccept);
+        assertEquals(Status.SUCCESS, removeAccept.status());
+        assertFalse("移除的成功受理同样不是终态帧", removeAccept.receipt.isSettled());
+        RunIdentity removeRun = removeAccept.receipt.getRun();
+        assertNotNull("移除的成功受理同样必须带身份", removeRun);
+        assertEquals(Operation.REMOVE.getCode(), removeRun.getOperation());
+        assertFalse("移除与填充不得共用同一个运行身份", removeRun.sameRun(secondRun));
+    }
+
+    /**
+     * <b>终态之后，查询仍要答得出"这次是怎么结束的"</b>。
+     *
+     * <p>作业一收口就被从在途表摘掉，旧实现的视图因此只剩"没有在途运行"——身份、终态原因与首失败
+     * 只在那一帧回执里存在过，玩家关掉界面就再也查不到。服务端的每投影运行记录就是为这条路存在的。</p>
+     */
+    @Test
+    public void terminalRunStaysQueryableThroughTheView() throws Exception {
+        File dir = temporaryDirectory();
+        ShellWorld world = world(0, dir);
+        ShellPlayer player = player(server("tester"), world, "tester", 0);
+        ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
+        useWorldDirectory(dir);
+        TerminalRecorder terminal = new TerminalRecorder();
+        setTerminalReceipt(terminal);
+
+        ReceiptRecorder created = new ReceiptRecorder();
+        manager().create(player, createRequest(0, false), created);
+        long id = created.receipt.getProjectionId();
+
+        ReceiptRecorder accepted = new ReceiptRecorder();
+        manager().operate(player, OperationRequest.fill(id, 1L), accepted);
+        RunIdentity run = accepted.receipt.getRun();
+        assertNotNull(run);
+
+        for (int tick = 0; tick < 64; tick++) {
+            manager().onServerTick(tick());
+        }
+        assertNotNull("前置：这次填充必须已经收口", terminal.receipt);
+
+        ProjectionReadout readout = readoutOf(manager().buildView(), id);
+        assertNotNull("收口之后投影仍应在视图里", readout);
+        assertNull("这次运行已经结束，不该再报在途快照", readout.getRun());
+        RunOutcome outcome = readout.getOutcome();
+        assertNotNull("收口之后视图必须给出这次运行的终态", outcome);
+        assertTrue("终态身份必须与受理时冻结的那一个同源", run.sameRun(outcome.getIdentity()));
+        assertEquals("终态码必须与终态回执一致", terminal.receipt.getStatus(), outcome.getStatus());
+    }
+
+    private static ProjectionReadout readoutOf(View view, long id) {
+        for (ProjectionReadout row : view.getProjections()) {
+            if (row.getId() == id) {
+                return row;
+            }
+        }
+        return null;
     }
 
     /**

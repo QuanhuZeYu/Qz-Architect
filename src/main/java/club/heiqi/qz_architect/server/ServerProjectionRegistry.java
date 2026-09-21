@@ -144,6 +144,30 @@ public final class ServerProjectionRegistry {
         return ++nextAttempt;
     }
 
+    /** 一份投影的最新运行：身份在受理时冻结，终态在收口时补上。 */
+    private static final class RunRecord {
+
+        private final RunIdentity identity;
+        private RunOutcome outcome;
+
+        RunRecord(RunIdentity identity) {
+            this.identity = identity;
+        }
+    }
+
+    /**
+     * 记下这次运行的终态。
+     *
+     * <p>查询与视图都靠它把"上一次是怎么结束的"留在会话里；记录不存在时说明这次运行从未被受理
+     * （例如执行器还没建立身份就收口），此时不需要补一条假记录。</p>
+     */
+    private void recordOutcome(long projectionId, RunOutcome outcome) {
+        RunRecord record = runRecords.get(Long.valueOf(projectionId));
+        if (record != null) {
+            record.outcome = outcome;
+        }
+    }
+
     /**
      * 终态回执出口。
      *
@@ -201,6 +225,14 @@ public final class ServerProjectionRegistry {
     private final Map<Long, Projection> projections = new LinkedHashMap<Long, Projection>();
     /** 在途建造执行器：只有 {@link ProjectionState#BUILDING} 的投影会出现在这里。 */
     private final Map<Long, ProjectionJob> jobs = new LinkedHashMap<Long, ProjectionJob>();
+    /**
+     * 每个投影的最新运行记录（只在内存，不持久化、不引入跨重启恢复）。
+     *
+     * <p><b>为什么作业表不够</b>：终态一到，执行器就被从 {@code jobs} 摘掉；若身份与终态只活在那一次
+     * 回执里，玩家关掉界面之后就再也查不到"这次是怎么结束的、哪一格、期望什么、实际什么"。
+     * 记录的有效期就是这一次会话，所以内存足够，不需要落盘。</p>
+     */
+    private final Map<Long, RunRecord> runRecords = new LinkedHashMap<Long, RunRecord>();
     /**
      * 下一个投影 id。
      *
@@ -612,16 +644,18 @@ public final class ServerProjectionRegistry {
             // 靠"工厂返回单例"来保证只是巧合。
             final PlacementModeAdapter modeAdapter = PlacementModeAdapterFactory.forPlayer(player);
             final long batchId = request.getBatchId();
-            // 运行身份在这里分配一次，随后同时交给执行器（实时读数）与终态回调（终态回执）；
+            // 运行身份在这里分配一次，随后交给执行器（实时读数）、受理帧与终态回调（终态回执）——
+            // 同一个不可变对象一路传下去，避免在几个地方各自组装出"看起来一样"的身份。
             // batchId 只继续充当幂等键，两者不是同一件事（见 RunIdentity 的说明）
-            final long attempt = allocateAttempt();
+            final RunIdentity identity = new RunIdentity(
+                EPOCH, projectionId, Operation.FILL.getCode(), allocateAttempt());
             ProjectionJob job = new BuildJob(
                 player,
                 projection,
                 world,
                 cursor,
                 bounds,
-                attempt,
+                identity,
                 MinecraftBlockIdentity.INSTANCE,
                 stateAdapter,
                 tileEntityAdapter,
@@ -658,7 +692,7 @@ public final class ServerProjectionRegistry {
 
                     @Override
                     public void settled(Status status, long changedBlocks, ResultDetail detail) {
-                        onBuildSettled(player, projectionId, status, changedBlocks, detail, state, attempt);
+                        onBuildSettled(player, projectionId, status, changedBlocks, detail, state, identity);
                     }
                 });
             // 回滚依据（溢出账本）建不出来 = 这次建造没有安全网，**必须拒绝**。
@@ -682,8 +716,10 @@ public final class ServerProjectionRegistry {
             }
             // 受理帧带运行身份：客户端据此把随后的 realtime 读数绑到"这一次"运行上，
             // 上一轮迟到的帧因此再也画不到新运行上
-            receiptQuietly(sink, Receipt.accepted(Operation.FILL, Status.SUCCESS, projectionId,
-                new RunIdentity(EPOCH, projectionId, Operation.FILL.getCode(), attempt)));
+            // 受理成立：冻结这次运行的身份。受理帧、随后的读数与终态查询都绑到"这一次"上，
+            // 上一轮迟到的帧再也画不到新运行上
+            runRecords.put(Long.valueOf(projectionId), new RunRecord(identity));
+            receiptQuietly(sink, Receipt.accepted(Operation.FILL, Status.SUCCESS, projectionId, identity));
             broadcastView();
         } catch (StackOverflowError failure) {
             QzArchitect.LOG.warn("Rejected fill for projection " + projectionId + ": decoding blew the stack", failure);
@@ -736,6 +772,8 @@ public final class ServerProjectionRegistry {
         // 而取消只能由归属者发起——填充者的材料因此可能被归属者一并取消掉（容器条目按需求身份
         // 记账，不记提供者）。要让材料收得回来，走「移除投影」而不是「取消投影」。
         projections.remove(Long.valueOf(projection.getId()));
+        // 投影已经不存在：它的运行记录随之失效（视图不会再列出它，查询也没有对象可归属）
+        runRecords.remove(Long.valueOf(projection.getId()));
         receiptQuietly(sink, operationReceipt(Operation.CANCEL, Status.SUCCESS, projection.getId()));
         broadcastView();
     }
@@ -834,14 +872,15 @@ public final class ServerProjectionRegistry {
             //（世界变更 / 区块没加载）也会把建造中的执行器拔掉——投影停在 BUILDING 而没有任何
             // 执行器推进它，fill 的状态闸门又把它挡在外面（独立审查第 58 路 I1 探针实测）。
             abortInFlight(projection);
-            final long attempt = allocateAttempt();
+            final RunIdentity identity = new RunIdentity(
+                EPOCH, projectionId, Operation.REMOVE.getCode(), allocateAttempt());
             RemovalJob job = new RemovalJob(
                 player,
                 projection,
                 world,
                 cursor,
                 bounds,
-                attempt,
+                identity,
                 MinecraftBlockIdentity.INSTANCE,
                 stateAdapter,
                 new PlacementItemCostResolver(),
@@ -857,7 +896,7 @@ public final class ServerProjectionRegistry {
 
                     @Override
                     public void settled(Status status, long changedBlocks, ResultDetail detail) {
-                        onRemovalSettled(player, projectionId, status, changedBlocks, detail, attempt);
+                        onRemovalSettled(player, projectionId, status, changedBlocks, detail, identity);
                     }
                 });
             jobs.put(Long.valueOf(projectionId), job);
@@ -872,7 +911,9 @@ public final class ServerProjectionRegistry {
                     Operation.REMOVE, Status.SERVER_STORAGE_UNAVAILABLE, projectionId));
                 return;
             }
-            receiptQuietly(sink, operationReceipt(Operation.REMOVE, Status.SUCCESS, projectionId));
+            // 与填充同一条口径：成功受理就是"这次运行有了身份"，三种操作不允许两种受理形态
+            runRecords.put(Long.valueOf(projectionId), new RunRecord(identity));
+            receiptQuietly(sink, Receipt.accepted(Operation.REMOVE, Status.SUCCESS, projectionId, identity));
             broadcastView();
         } catch (StackOverflowError failure) {
             QzArchitect.LOG.warn("Rejected removal of projection " + projectionId + ": decoding blew the stack",
@@ -965,7 +1006,8 @@ public final class ServerProjectionRegistry {
             // 移动成功后回到「移动前那一档」（已建成的仍是已完成、待填充的仍是待填充）。接管刚把在途态
             // 归一为待填充，因此这里取到的就是「作业被中止后的事实档」。
             final ProjectionState previousState = projection.getState();
-            final long attempt = allocateAttempt();
+            final RunIdentity identity = new RunIdentity(
+                EPOCH, projectionId, Operation.MOVE.getCode(), allocateAttempt());
             MovingJob job = new MovingJob(
                 player,
                 projection,
@@ -974,7 +1016,7 @@ public final class ServerProjectionRegistry {
                 sourceCursor,
                 targetBounds,
                 targetCursor,
-                attempt,
+                identity,
                 MinecraftBlockIdentity.INSTANCE,
                 stateAdapter,
                 tileEntityAdapter,
@@ -995,7 +1037,7 @@ public final class ServerProjectionRegistry {
                             targetLayer,
                             targetBounds,
                             previousState,
-                            attempt);
+                            identity);
                     }
                 });
             jobs.put(Long.valueOf(projectionId), job);
@@ -1008,7 +1050,8 @@ public final class ServerProjectionRegistry {
                     Operation.MOVE, Status.SERVER_STORAGE_UNAVAILABLE, projectionId));
                 return;
             }
-            receiptQuietly(sink, operationReceipt(Operation.MOVE, Status.SUCCESS, projectionId));
+            runRecords.put(Long.valueOf(projectionId), new RunRecord(identity));
+            receiptQuietly(sink, Receipt.accepted(Operation.MOVE, Status.SUCCESS, projectionId, identity));
             broadcastView();
         } catch (StackOverflowError failure) {
             QzArchitect.LOG.warn("Rejected move of projection " + projectionId + ": decoding blew the stack",
@@ -1048,7 +1091,7 @@ public final class ServerProjectionRegistry {
         LayerSpan layer,
         PlacementBounds targetBounds,
         ProjectionState previousState,
-        long attempt) {
+        RunIdentity identity) {
         ProjectionJob job = jobs.remove(Long.valueOf(projectionId));
         if (job != null) {
             job.closeLedger();
@@ -1071,9 +1114,10 @@ public final class ServerProjectionRegistry {
                 + " way (in-flight states are reset to awaiting fill), but the divergence is worth"
                 + " investigating");
         }
+        RunOutcome outcome = terminalOutcome(Operation.MOVE, status, detail, identity);
+        recordOutcome(projectionId, outcome);
         broadcastView();
-        notifySettled(player, Operation.MOVE, projectionId, status, detail,
-            terminalOutcome(projectionId, Operation.MOVE, status, detail, attempt));
+        notifySettled(player, Operation.MOVE, projectionId, status, detail, outcome);
     }
 
     /** 两个作用域 AABB 是否相交（含边界相接——相接时搬运同样会自我覆盖）。 */
@@ -1097,7 +1141,7 @@ public final class ServerProjectionRegistry {
         Status status,
         long changedBlocks,
         ResultDetail detail,
-        long attempt) {
+        RunIdentity identity) {
         ProjectionJob job = jobs.remove(Long.valueOf(projectionId));
         if (job != null) {
             job.closeLedger();
@@ -1108,9 +1152,11 @@ public final class ServerProjectionRegistry {
         }
         if (status == Status.SUCCESS && ProjectionStore.delete(worldDirectory, projectionId)) {
             projections.remove(Long.valueOf(projectionId));
+            // 投影已经不存在了：它的运行记录随之失效（视图不会再列出它，查询也没有对象可归属）
+            runRecords.remove(Long.valueOf(projectionId));
             broadcastView();
             notifySettled(player, Operation.REMOVE, projectionId, status, detail,
-                terminalOutcome(projectionId, Operation.REMOVE, status, detail, attempt));
+                terminalOutcome(Operation.REMOVE, status, detail, identity));
             return;
         }
         Status reported = status == Status.SUCCESS ? Status.SERVER_STORAGE_UNAVAILABLE : status;
@@ -1126,9 +1172,12 @@ public final class ServerProjectionRegistry {
                 + " did not complete and the fallback state could not be written; the world save"
                 + " still holds the in-flight state");
         }
+        // 终态码要用**如实的那一个**：删档失败时它已经从 SUCCESS 改写为 SERVER_STORAGE_UNAVAILABLE，
+        // 身份不是把它退回原值的理由
+        RunOutcome outcome = terminalOutcome(Operation.REMOVE, reported, detail, identity);
+        recordOutcome(projectionId, outcome);
         broadcastView();
-        notifySettled(player, Operation.REMOVE, projectionId, reported, detail,
-            terminalOutcome(projectionId, Operation.REMOVE, reported, detail, attempt));
+        notifySettled(player, Operation.REMOVE, projectionId, reported, detail, outcome);
     }
 
     /**
@@ -1193,7 +1242,7 @@ public final class ServerProjectionRegistry {
         long changedBlocks,
         ResultDetail detail,
         ProjectionState previousState,
-        long attempt) {
+        RunIdentity identity) {
         ProjectionJob job = jobs.remove(Long.valueOf(projectionId));
         RunSnapshot finalSnapshot = null;
         if (job != null) {
@@ -1230,19 +1279,21 @@ public final class ServerProjectionRegistry {
                 + " 'awaiting fill' with the container intact, and filling it again charges the"
                 + " materials a second time");
         }
-        broadcastView();
         // 终态帧的 status / detail 与 outcome 同源（Receipt 构造器强制引用相等），不会出现
-        // "回执说放置失败、终态说回滚失败"这种同帧自相矛盾
-        notifySettled(player, Operation.FILL, projectionId, status, detail, new RunOutcome(
-            finalSnapshot != null ? finalSnapshot.getIdentity()
-                : new RunIdentity(EPOCH, projectionId, Operation.FILL.getCode(), attempt),
+        // "回执说放置失败、终态说回滚失败"这种同帧自相矛盾。身份用受理时冻结的那一个：
+        // 末次快照可能读不出来，身份不该跟着它一起丢
+        RunOutcome outcome = new RunOutcome(
+            identity,
             // 已知语义毛刺：NOTHING_PLACEABLE（"这一轮没有要放的东西"，不是失败）在这里与真正的失败
             // 一起落成 FAILED——它照抄的是既有 settlementOf 的口径（该状态在统一生命周期里同样走
             // Settlement.FAILURE）。2B 收口新结果语义时一并处理，本批不擅自改执行结论。
             status == Status.SUCCESS ? RunPhase.DONE : RunPhase.FAILED,
             status,
             detail,
-            finalSnapshot != null ? finalSnapshot.getCounters() : RunCounters.unknown()));
+            finalSnapshot != null ? finalSnapshot.getCounters() : RunCounters.unknown());
+        recordOutcome(projectionId, outcome);
+        broadcastView();
+        notifySettled(player, Operation.FILL, projectionId, status, detail, outcome);
     }
 
     /**
@@ -1267,9 +1318,9 @@ public final class ServerProjectionRegistry {
      * （那会把"失败并还原了世界"说成"失败但保留了现场"）。</p>
      */
     private RunOutcome terminalOutcome(
-        long projectionId, Operation operation, Status status, ResultDetail detail, long attempt) {
+        Operation operation, Status status, ResultDetail detail, RunIdentity identity) {
         return new RunOutcome(
-            new RunIdentity(EPOCH, projectionId, operation.getCode(), attempt),
+            identity,
             status == Status.SUCCESS ? RunPhase.DONE : RunPhase.FAILED,
             status,
             detail,
@@ -1327,10 +1378,11 @@ public final class ServerProjectionRegistry {
      */
 
     /**
-     * @return 该投影当前在途运行的快照；不在途（或已被终止）时为 null
+     * @return 该投影当前在途运行的快照；不在途、或执行器此刻读不出快照时为 null
      *
-     * <p><b>观测失败不让视图发不出去</b>：取快照要问执行器，而执行器可能正处于读不出快照的瞬间。
-     * 视图是玩家的资产清单，不能因为一次读数失败整体消失——读不出就报"没有运行"并留 WARN。</p>
+     * <p><b>读不出快照不等于"没有运行"</b>：调用方必须用运行记录里的身份补上归属。
+     * 把身份绑在快照的成功与否上，就会让一次读数失败被客户端理解成"这次运行不存在"，
+     * 于是后续读数全被拒——一次观测故障被放大成整轮读数丢失。</p>
      */
     private RunSnapshot snapshotOf(long projectionId) {
         ProjectionJob job = jobs.get(Long.valueOf(projectionId));
@@ -1372,6 +1424,13 @@ public final class ServerProjectionRegistry {
                     buffer.amountOf(key)));
             }
         }
+        // 在途读执行器的快照；读不出来时仍然交出已冻结的身份（读数可以缺失，身份不可以）。
+        // 终态之后作业早已从在途表摘掉，身份与终态由运行记录给出——查询因此不会在收口那一刻失明。
+        RunSnapshot run = snapshotOf(projection.getId());
+        RunRecord record = runRecords.get(Long.valueOf(projection.getId()));
+        RunIdentity identity = run != null ? run.getIdentity()
+            : record == null ? null : record.identity;
+        RunOutcome outcome = run == null && record != null ? record.outcome : null;
         return new ProjectionReadout(
             projection.getId(),
             projection.getOwnerName(),
@@ -1387,7 +1446,9 @@ public final class ServerProjectionRegistry {
             projection.getTotal(),
             truncated,
             lines,
-            snapshotOf(projection.getId()));
+            run,
+            outcome,
+            identity);
     }
 
     /**
@@ -1957,7 +2018,7 @@ public final class ServerProjectionRegistry {
         private final WorldServer world;
         private final PlacementBounds bounds;
         /** 这次运行的受理序号：实时读数与终态回执都靠它归属（见 {@link RunIdentity}）。 */
-        private final long attempt;
+        private final RunIdentity identity;
         /** 区块闸门：整个足迹先备齐再碰世界（理由见 PlacementChunkGate 类注释）。 */
         private final PlacementChunkGate chunks;
         private final ScopedPlacementCursor cursor;
@@ -2059,7 +2120,7 @@ public final class ServerProjectionRegistry {
             WorldServer world,
             ScopedPlacementCursor cursor,
             PlacementBounds bounds,
-            long attempt,
+            RunIdentity identity,
             BlockIdentityResolver blockIdentity,
             PlacementStateResolver stateAdapter,
             MinecraftTileEntityDataAdapter tileEntityAdapter,
@@ -2071,7 +2132,7 @@ public final class ServerProjectionRegistry {
             this.projection = projection;
             this.world = world;
             this.bounds = bounds;
-            this.attempt = attempt;
+            this.identity = identity;
             this.chunks = PlacementChunkGate.open(world, bounds);
             this.blockIdentity = blockIdentity;
             this.cursor = cursor;
@@ -2263,9 +2324,17 @@ public final class ServerProjectionRegistry {
             progressTicks = 0;
             lastProgressStage = stage;
             lastProgressWaiting = stalled;
-            RunSnapshot reading = progressReading();
-            projection.setProgress(reading.getDone(), reading.getTotal());
-            BlueprintPlacementNetwork.broadcastProgress(reading);
+            try {
+                RunSnapshot reading = progressReading();
+                projection.setProgress(reading.getDone(), reading.getTotal());
+                BlueprintPlacementNetwork.broadcastProgress(reading);
+            } catch (RuntimeException | LinkageError | StackOverflowError observationFailure) {
+                // **观测失败只降级读数，绝不改变业务结论**：本方法在 step 的业务 try 之内，
+                // 让它抛出去会被那里的 catch 当成作业失败（甚至触发回滚）。读数读不出来、
+                // 广播发不出去，都只是"这一次没看到进度"。
+                QzArchitect.LOG.warn("Could not publish the reading of blueprint projection "
+                    + projection.getId() + "; the job keeps running", observationFailure);
+            }
         }
 
         @Override
@@ -2273,40 +2342,53 @@ public final class ServerProjectionRegistry {
             return progressReading();
         }
 
-        /** @return 这次运行的身份：世代 + 投影 + 操作 + 批次（批次取受理时落定的那一个） */
+        /** @return 这次运行的身份；受理那一刻冻结，此后只被读取 */
         RunIdentity runIdentity() {
-            return new RunIdentity(EPOCH, projection.getId(), Operation.FILL.getCode(), attempt);
+            return identity;
         }
 
         /**
          * @return 运行计数
          *
-         * <p>{@code charged} 是 APPLY 真正动过手的格所消耗的材料件数；{@code placed / lost} 现在
-         * <b>给不出真实值，必须报未知</b>——拿扫描量或 SNAPSHOT 的待修改数冒充，玩家会以为"已建成 N 格"。</p>
+         * <p><b>{@code charged} 报的是"真的从容器里扣掉了多少"</b>：{@code consumedItems} 记的是 APPLY
+         * 动过手的格所<b>拟</b>结算的成本，而实际扣减只发生在成功收口那一刻。把拟结算成本报成"已消费"，
+         * 就会在一次失败回滚之后显示一个正数——材料明明还完整留在容器里。成功提交前为 0，提交后等于
+         * 真正扣掉的件数。</p>
+         *
+         * <p>{@code placed / lost} 给不出真实值，必须报未知——拿扫描量或 SNAPSHOT 的待修改数冒充，
+         * 玩家会以为"已建成 N 格"。</p>
          */
         RunCounters counters() {
             return new RunCounters(
-                consumedItems.getTotalCount(), RunCounters.UNKNOWN, RunCounters.UNKNOWN);
+                committedMaterials, RunCounters.UNKNOWN, RunCounters.UNKNOWN);
         }
 
-        /** 当前连续等待的起点（0 ＝ 没在等）。 */
-        private long stalledSince;
+        /** 已真正从容器扣减的件数；只由成功收口写入，因此失败回滚之后它仍是 0。 */
+        private long committedMaterials;
+
+        /** 当前连续等待的起点纳秒；{@code -1} ＝ 没在等（哨兵不能取 0：nanoTime 的值域没有"永不出现"的普通值）。 */
+        private long stalledSinceNanos = -1L;
 
         /**
          * @return 当前连续等待已持续的毫秒数
          *
-         * <p><b>给时长、不给"开始时刻"</b>：专用服务器与客户端时钟不同源，传时刻到客户端必然算错。</p>
+         * <p><b>必须用单调时钟</b>：墙上时钟会被校时回拨，回拨之后相减为负，而负时长过不了
+         * {@code RunSnapshot} 的非负校验——一次校时就能把正常作业拖成"观测抛异常"。单调时钟只保证不回退，
+         * 正好只干"量一段持续时间"这一件事。</p>
+         *
+         * <p><b>给时长、不给"开始时刻"</b>：专用服务器与客户端的时钟不同源，传时刻过去必然算错。</p>
          */
         long waitedMillis() {
             if (!stalled) {
-                stalledSince = 0L;
+                stalledSinceNanos = -1L;
                 return 0L;
             }
-            long now = System.currentTimeMillis();
-            if (stalledSince == 0L) {
-                stalledSince = now;
+            long now = System.nanoTime();
+            if (stalledSinceNanos < 0L) {
+                stalledSinceNanos = now;
             }
-            return now - stalledSince;
+            long elapsed = now - stalledSinceNanos;
+            return elapsed <= 0L ? 0L : elapsed / 1_000_000L;
         }
 
         /** 只读当前阶段的真实游标；快照的待修改数绝不能标成已放置。 */
@@ -2914,13 +2996,17 @@ public final class ServerProjectionRegistry {
                         + entry.getCount() + "x " + key + " at the commit point");
                 }
             }
+            long withdrawn = 0L;
             for (MaterialRequirements.Entry entry : consumedItems.entries()) {
                 MaterialKey key = MaterialIdentities.keyOf(entry.getRequirement());
                 if (!buffer.withdraw(key, entry.getCount())) {
                     throw new IllegalStateException("Projection material withdrawal failed after a"
                         + " successful pre-check: " + entry.getCount() + "x " + key);
                 }
+                withdrawn += entry.getCount();
             }
+            // 到这里才算真的扣了：观测层的 charged 只认这个数（上面任何一次抛出都不会走到这里）
+            committedMaterials = withdrawn;
         }
 
         private void fail(Status status, Throwable failure) {

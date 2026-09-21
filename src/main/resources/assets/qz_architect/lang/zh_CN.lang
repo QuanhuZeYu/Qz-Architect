@@ -255,6 +255,7 @@ qz_architect.placement.run.waiting= · 等待%s %ss
 qz_architect.placement.run.unknown=未统计
 qz_architect.placement.run.line.none=当前没有在途运行
 qz_architect.placement.run.line.active= · %s%s
+qz_architect.placement.run.line.terminal= · 上次运行：%s · %s
 config.qz_architect.showCaptureHud.label=显示工具状态 HUD
 config.qz_architect.showCaptureHud.tooltip=显示捕获、投影编辑与建造进度状态行；关闭后流程与控制台读数不受影响。
 config.qz_architect.showToasts.label=界面内浮层反馈

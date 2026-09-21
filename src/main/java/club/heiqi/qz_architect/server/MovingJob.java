@@ -152,8 +152,8 @@ final class MovingJob implements ProjectionJob {
     private boolean lastProgressWaiting;
     /** 本批未推进一格：区块供给还没轮到（供 step 的推进循环提前退出用）。 */
     private boolean stalled;
-    /** 这次运行的受理序号：实时读数与终态回执都靠它归属（见 {@link RunIdentity}）。 */
-    private final long attempt;
+    /** 这次运行的身份：受理时冻结，实时读数与终态回执都靠它归属（见 {@link RunIdentity}）。 */
+    private final RunIdentity identity;
 
     MovingJob(
         EntityPlayerMP player,
@@ -163,7 +163,7 @@ final class MovingJob implements ProjectionJob {
         ScopedPlacementCursor sourceCursor,
         PlacementBounds targetBounds,
         ScopedPlacementCursor targetCursor,
-        long attempt,
+        RunIdentity identity,
         BlockIdentityResolver blockIdentity,
         PlacementStateResolver stateAdapter,
         MinecraftTileEntityDataAdapter tileEntityAdapter,
@@ -174,7 +174,7 @@ final class MovingJob implements ProjectionJob {
         this.sourceBounds = sourceBounds;
         this.sourceCursor = sourceCursor;
         this.targetBounds = targetBounds;
-        this.attempt = attempt;
+        this.identity = identity;
         this.chunks = PlacementChunkGate.open(world, sourceBounds, targetBounds);
         this.targetCursor = targetCursor;
         this.stateAdapter = stateAdapter;
@@ -552,7 +552,14 @@ final class MovingJob implements ProjectionJob {
         progressTicks = 0;
         lastProgressStage = phase;
         lastProgressWaiting = stalled;
-        BlueprintPlacementNetwork.broadcastProgress(snapshot());
+        try {
+            BlueprintPlacementNetwork.broadcastProgress(snapshot());
+        } catch (RuntimeException | LinkageError | StackOverflowError observationFailure) {
+            // **观测失败只降级读数，绝不改变业务结论**：本方法在 step 的业务 try 之内，抛出去会被
+            // 那里的 catch 当成作业失败（甚至触发恢复）。读数发不出去只是"这一次没看到进度"。
+            QzArchitect.LOG.warn("Could not publish the reading of blueprint projection "
+                + projection.getId() + "; the job keeps running", observationFailure);
+        }
     }
 
     @Override
@@ -564,8 +571,7 @@ final class MovingJob implements ProjectionJob {
         long total = restoring ? originals.size() : sourceCursor.getVolume();
         long done = restoring ? total - originalIndex - 1L : positionIndex;
         return new RunSnapshot(
-            new RunIdentity(ServerProjectionRegistry.EPOCH, projection.getId(),
-                Operation.MOVE.getCode(), attempt),
+            identity,
             ServerProjectionRegistry.runPhaseOf(lifecycle.stage()),
             phase,
             -1,
@@ -578,19 +584,26 @@ final class MovingJob implements ProjectionJob {
             ResultDetail.none());
     }
 
-    /** 当前连续等待的起点（0 ＝ 没在等）。 */
-    private long stalledSince;
+    /** 当前连续等待的起点纳秒；{@code -1} ＝ 没在等（哨兵不能取 0，nanoTime 的值域里没有"永不出现"的普通值）。 */
+    private long stalledSinceNanos = -1L;
 
+    /**
+     * 用单调时钟量等待时长。
+     *
+     * <p>墙上时钟会被校时回拨，回拨之后相减为负，而负时长过不了 {@code RunSnapshot} 的非负校验——
+     * 一次校时就能让正常作业在观测层抛异常。单调时钟只保证不回退，正好只干"量一段持续时间"这件事。</p>
+     */
     private long waitedMillis() {
         if (!stalled) {
-            stalledSince = 0L;
+            stalledSinceNanos = -1L;
             return 0L;
         }
-        long now = System.currentTimeMillis();
-        if (stalledSince == 0L) {
-            stalledSince = now;
+        long now = System.nanoTime();
+        if (stalledSinceNanos < 0L) {
+            stalledSinceNanos = now;
         }
-        return now - stalledSince;
+        long elapsed = now - stalledSinceNanos;
+        return elapsed <= 0L ? 0L : elapsed / 1_000_000L;
     }
 
     private boolean matchesDesired(PlacementSlot slot, int x, int y, int z) {

@@ -8,7 +8,9 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.util.HashMap;
 import java.util.HashSet;
+import java.util.Map;
 import java.util.Set;
 
 import org.junit.Test;
@@ -52,25 +54,55 @@ public class PlacementStatusKeysTest {
     }
 
     /**
-     * 两种语言的键都必须真实存在——键名与 lang 的一致性此前只靠人工核对
-     * （与 {@code PlacementOpenFailureTest} 的同形守卫同一条理由）。
+     * 两种语言的键都必须真实存在、且文案非空。
+     *
+     * <p>键名与 lang 的一致性此前只靠人工核对（与 {@code PlacementOpenFailureTest} 的同形守卫同一条理由）；
+     * 读数行也一并纳入——控制台与 HUD 直接取这几句，缺一句就是界面上少一行。</p>
      */
     @Test
     public void everyRunStatusKeyExistsInBothLanguageFiles() throws IOException {
-        Set<String> keys = new HashSet<String>();
+        Set<String> required = new HashSet<String>();
         for (RunPhase phase : RunPhase.values()) {
-            keys.add(PlacementStatusKeys.runPhaseKey(phase));
+            required.add(PlacementStatusKeys.runPhaseKey(phase));
         }
         for (RunWait wait : RunWait.values()) {
-            keys.add(PlacementStatusKeys.runWaitKey(wait));
+            required.add(PlacementStatusKeys.runWaitKey(wait));
         }
+        required.add("qz_architect.placement.run.line.none");
+        required.add("qz_architect.placement.run.line.active");
+        required.add("qz_architect.placement.run.line.terminal");
         for (String locale : new String[] { "zh_CN", "en_US" }) {
-            Path file = Paths.get(LANG_DIR + locale + ".lang");
-            assertTrue("缺少语言文件: " + file.toAbsolutePath(), Files.isRegularFile(file));
-            String content = new String(Files.readAllBytes(file), StandardCharsets.UTF_8);
-            for (String key : keys) {
-                assertTrue(locale + " 缺少 " + key, content.contains(key + "="));
+            Map<String, String> entries = readLang(locale);
+            for (String key : required) {
+                String value = entries.get(key);
+                assertTrue(locale + " 缺少键 " + key, value != null);
+                assertTrue(locale + " 的 " + key + " 文案为空", value.trim().length() > 0);
             }
         }
+    }
+
+    /**
+     * 逐行解析 {@code key=value}。
+     *
+     * <p><b>为什么必须真的解析</b>：用 {@code content.contains(key + "=")} 时，注释里的一句、或另一个键
+     * 的后缀含相同文本，都能让它通过——那样的"守卫"只证明文件里有这串字符，证明不了语言加载器读得到
+     * 这条键，也证明不了文案非空。</p>
+     */
+    private static Map<String, String> readLang(String locale) throws IOException {
+        Path file = Paths.get(LANG_DIR + locale + ".lang");
+        assertTrue("缺少语言文件: " + file.toAbsolutePath(), Files.isRegularFile(file));
+        Map<String, String> entries = new HashMap<String, String>();
+        for (String raw : Files.readAllLines(file, StandardCharsets.UTF_8)) {
+            String line = raw.trim();
+            if (line.isEmpty() || line.startsWith("#")) {
+                continue;
+            }
+            int separator = line.indexOf('=');
+            if (separator <= 0) {
+                continue;
+            }
+            entries.put(line.substring(0, separator), line.substring(separator + 1));
+        }
+        return entries;
     }
 }

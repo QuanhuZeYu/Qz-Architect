@@ -1084,6 +1084,13 @@ public final class BlueprintPlacementProtocol {
                 throw new IllegalArgumentException(
                     "Receipt run identity must belong to the receipt's own projection");
             }
+            if (run != null && run.getOperation() != operation.getCode()) {
+                // 运行身份自带的操作种类必须与这帧答复的操作一致：否则客户端会把一次 BUILD 的读数
+                // 当成 REMOVE 的读数归到当前运行上（或反过来），而这恰恰是身份要消灭的歧义。
+                throw new IllegalArgumentException(
+                    "Receipt run identity carries another operation: run=" + run.getOperation()
+                        + ", receipt=" + operation.getCode());
+            }
             if (outcome != null) {
                 if (run == null || !run.sameRun(outcome.getIdentity())) {
                     throw new IllegalArgumentException(
@@ -1092,6 +1099,12 @@ public final class BlueprintPlacementProtocol {
                 if (status != outcome.getStatus() || resolved != outcome.getDetail()) {
                     throw new IllegalArgumentException(
                         "Receipt terminal status and detail must come from the same outcome");
+                }
+                if (!settled) {
+                    // "带终态"与"这是终态答复"必须同时成立：带终态却标成受理帧的帧会让客户端
+                    // 一边认为运行已结束、一边还在等第二帧。
+                    throw new IllegalArgumentException(
+                        "Receipt carrying an outcome must be a terminal answer");
                 }
             }
             this.operation = Objects.requireNonNull(operation, "operation");
@@ -1313,6 +1326,22 @@ public final class BlueprintPlacementProtocol {
         private final List<MaterialLine> materials;
         /** 该投影当前在途运行的快照；null ＝ 现在没有在途运行。 */
         private final RunSnapshot run;
+        /**
+         * 该投影最近一次运行的终态；null ＝ 还没有终态可报。
+         *
+         * <p>它与 {@link #run} <b>互斥</b>：在途给快照，结束后给终态。视图必须同时能回答
+         * "当前在跑什么"与"上一次是怎么结束的"——只答前者时，一次失败收口之后作业就被摘掉，
+         * 客户端再也拿不到这次运行的终态原因与首失败。</p>
+         */
+        private final RunOutcome outcome;
+        /**
+         * 该投影当前运行的身份；null ＝ 服务端没有关于它的运行信息。
+         *
+         * <p><b>身份与"读数读不读得出来"是两件事</b>：快照要问执行器，执行器可能正处在读不出快照的
+         * 瞬间，而身份在受理那一刻就已经冻结。把身份绑在快照的成功与否上，就会让一次读数失败
+         * 变成"这次运行不存在"——客户端于是丢掉归属，后续读数全被拒。</p>
+         */
+        private final RunIdentity identity;
 
         /**
          * @param box       投影在世界里的范围；null ＝ 服务端暂时算不出（不画框，读数照旧）
@@ -1338,7 +1367,7 @@ public final class BlueprintPlacementProtocol {
             boolean truncated,
             List<MaterialLine> materials) {
             this(id, ownerName, state, dimension, originX, originY, originZ, box, transform, layer,
-                done, total, truncated, materials, null);
+                done, total, truncated, materials, null, null);
         }
 
         /**
@@ -1360,6 +1389,69 @@ public final class BlueprintPlacementProtocol {
             boolean truncated,
             List<MaterialLine> materials,
             RunSnapshot run) {
+            this(id, ownerName, state, dimension, originX, originY, originZ, box, transform, layer,
+                done, total, truncated, materials, run, null);
+        }
+
+        /**
+         * @param run     在途运行快照；与 {@code outcome} 互斥
+         * @param outcome 最近一次运行的终态；与 {@code run} 互斥
+         */
+        public ProjectionReadout(
+            long id,
+            String ownerName,
+            ProjectionState state,
+            int dimension,
+            int originX,
+            int originY,
+            int originZ,
+            ProjectionBox box,
+            OrthogonalTransform transform,
+            LayerSpan layer,
+            long done,
+            long total,
+            boolean truncated,
+            List<MaterialLine> materials,
+            RunSnapshot run,
+            RunOutcome outcome) {
+            this(id, ownerName, state, dimension, originX, originY, originZ, box, transform, layer,
+                done, total, truncated, materials, run, outcome,
+                run != null ? run.getIdentity() : outcome != null ? outcome.getIdentity() : null);
+        }
+
+        /**
+         * @param identity 该投影当前运行的身份；读数可以缺失，身份不可以
+         */
+        public ProjectionReadout(
+            long id,
+            String ownerName,
+            ProjectionState state,
+            int dimension,
+            int originX,
+            int originY,
+            int originZ,
+            ProjectionBox box,
+            OrthogonalTransform transform,
+            LayerSpan layer,
+            long done,
+            long total,
+            boolean truncated,
+            List<MaterialLine> materials,
+            RunSnapshot run,
+            RunOutcome outcome,
+            RunIdentity identity) {
+            if (run != null && outcome != null) {
+                throw new IllegalArgumentException(
+                    "A projection readout carries either an in-flight run or its terminal outcome");
+            }
+            if (identity != null && run != null && !identity.sameRun(run.getIdentity())) {
+                throw new IllegalArgumentException(
+                    "A projection readout run snapshot must belong to its own identity");
+            }
+            if (identity != null && outcome != null && !identity.sameRun(outcome.getIdentity())) {
+                throw new IllegalArgumentException(
+                    "A projection readout outcome must belong to its own identity");
+            }
             this.id = id;
             this.ownerName = Objects.requireNonNull(ownerName, "ownerName");
             this.state = Objects.requireNonNull(state, "state");
@@ -1375,6 +1467,8 @@ public final class BlueprintPlacementProtocol {
             this.truncated = truncated;
             this.materials = Collections.unmodifiableList(new ArrayList<MaterialLine>(materials));
             this.run = run;
+            this.outcome = outcome;
+            this.identity = identity;
         }
 
         public long getId() {
@@ -1439,6 +1533,16 @@ public final class BlueprintPlacementProtocol {
         public RunSnapshot getRun() {
             return run;
         }
+
+        /** @return 该投影最近一次运行的终态；null ＝ 还没有终态可报 */
+        public RunOutcome getOutcome() {
+            return outcome;
+        }
+
+        /** @return 该投影当前运行的身份；null ＝ 服务端没有关于它的运行信息 */
+        public RunIdentity getIdentity() {
+            return identity;
+        }
     }
 
     /**
@@ -1500,8 +1604,10 @@ public final class BlueprintPlacementProtocol {
      * 身份把"这条读数属于哪一次运行"变成可判定的事实，而不是靠时间先后猜。</p>
      *
      * <p><b>比较规则由两端共用</b>：{@code epoch} 不同即"不是同一次服务端会话的读数"，<b>不得互相比较</b>
-     * ——进程重启后序号水位没有可比性；同 {@code epoch} 下按 {@code (attempt, operation)} 判新旧，
-     * 因为同一份投影可以先 BUILD 后 REMOVE，只有 {@code attempt} 分不出这两类运行。</p>
+     * ——进程重启后序号水位没有可比性；同 {@code epoch} 下<b>只按 {@code attempt} 判新旧</b>，
+     * 因为每一次运行都占用一个独立序号。{@code operation} 只做<b>种类校验</b>（"这条读数是不是这类操作
+     * 发起的"、外层回执与内层身份是不是同一种操作），<b>不参与新旧比较</b>：把它当成次级排序键，
+     * 反而会把"先 BUILD 后 REMOVE"的两次运行摆错位置。</p>
      *
      * <p><b>{@code attempt} 与填充的批次号是两件事</b>：批次号（{@code OperationRequest.getBatchId()}）
      * 是<b>幂等键</b>——它回答"这次填充是不是重复投递的旧请求"，因此只对填充存在、由客户端递增；
@@ -1529,10 +1635,25 @@ public final class BlueprintPlacementProtocol {
             if (attempt <= 0L) {
                 throw new IllegalArgumentException("Run attempt must be positive: " + attempt);
             }
+            if (!isKnownOperation(operation)) {
+                // 未知种类会让"这条读数属于哪类操作"在客户端变成一个谁也答不上来的值；
+                // 与 Phase / Wait 的未知码一样，在模型构造期就拒掉。
+                throw new IllegalArgumentException(
+                    "Run identity carries an unknown operation code: " + operation);
+            }
             this.epoch = epoch;
             this.projectionId = projectionId;
             this.operation = operation;
             this.attempt = attempt;
+        }
+
+        private static boolean isKnownOperation(int code) {
+            for (Operation candidate : Operation.values()) {
+                if (candidate.getCode() == code) {
+                    return true;
+                }
+            }
+            return false;
         }
 
         public int getEpoch() {
@@ -2286,11 +2407,22 @@ public final class BlueprintPlacementProtocol {
                 output.writeLong(line.getNeed());
                 output.writeLong(line.getHave());
             }
-            // 在途运行快照：客户端据此把目标绑到一次具体运行上（没有它就无法判断迟到帧属于谁）
+            // 运行观测：在途给快照、终态给终态载荷。客户端据此把目标绑到一次具体运行上
+            // （没有它就无法判断迟到帧属于谁），并在运行结束之后仍然拿得到"这次是怎么结束的"。
             RunSnapshot run = readout.getRun();
-            output.writeByte(run == null ? 0 : READOUT_FLAG_HAS_RUN);
+            RunOutcome outcome = readout.getOutcome();
+            RunIdentity identity = readout.getIdentity();
+            output.writeByte((run != null ? READOUT_FLAG_HAS_RUN : 0)
+                | (outcome != null ? READOUT_FLAG_HAS_OUTCOME : 0)
+                | (run == null && outcome == null && identity != null ? READOUT_FLAG_HAS_IDENTITY : 0));
             if (run != null) {
                 writeRunSnapshot(output, run, true);
+            } else if (outcome != null) {
+                writeRunOutcome(output, outcome);
+            } else if (identity != null) {
+                // 读数读不出来时仍然交出身份：客户端据此继续把这次运行认作当前运行，
+                // 而不是因为缺读数就当成"没有运行"（那会把一次观测故障放大成整轮读数丢失）
+                writeIdentity(output, identity);
             }
         }
         output.flush();
@@ -2360,15 +2492,27 @@ public final class BlueprintPlacementProtocol {
                     input.readLong()));
             }
             RunSnapshot run = null;
-            if (readFlag(input, "readout run flag") == 1) {
+            RunOutcome outcome = null;
+            RunIdentity identity = null;
+            int runFlags = input.readUnsignedByte();
+            if ((runFlags & ~READOUT_FLAG_ALL) != 0) {
+                throw new IOException("Projection readout run flags carry unknown bits: " + runFlags);
+            }
+            if ((runFlags & READOUT_FLAG_HAS_RUN) != 0) {
                 run = readRunSnapshot(input, true);
-                if (run.getIdentity().getProjectionId() != id) {
-                    throw new IOException("Projection view carries a run snapshot of another projection");
-                }
+                identity = run.getIdentity();
+            } else if ((runFlags & READOUT_FLAG_HAS_OUTCOME) != 0) {
+                outcome = readRunOutcome(input);
+                identity = outcome.getIdentity();
+            } else if ((runFlags & READOUT_FLAG_HAS_IDENTITY) != 0) {
+                identity = readIdentity(input);
+            }
+            if (identity != null && identity.getProjectionId() != id) {
+                throw new IOException("Projection view carries a run identity of another projection");
             }
             projections.add(new ProjectionReadout(
                 id, ownerName, state, dimension, originX, originY, originZ, box,
-                transform, layer, done, total, truncated, materials, run));
+                transform, layer, done, total, truncated, materials, run, outcome, identity));
         }
         requireEof(input);
         return new View(projections);
@@ -2536,6 +2680,12 @@ public final class BlueprintPlacementProtocol {
 
     /** 视图项携带在途运行快照的状态位。 */
     private static final int READOUT_FLAG_HAS_RUN = 1;
+    /** 视图项携带该投影最近一次运行的终态（与在途快照互斥）。 */
+    private static final int READOUT_FLAG_HAS_OUTCOME = 2;
+    /** 读数读不出来时只携带身份：身份与读数可用性无关。 */
+    private static final int READOUT_FLAG_HAS_IDENTITY = 4;
+    private static final int READOUT_FLAG_ALL =
+        READOUT_FLAG_HAS_RUN | READOUT_FLAG_HAS_OUTCOME | READOUT_FLAG_HAS_IDENTITY;
 
     /**
      * 写运行身份。
@@ -2598,6 +2748,33 @@ public final class BlueprintPlacementProtocol {
         int y = input.readInt();
         int z = input.readInt();
         return readDetail(input, detailKind, x, y, z);
+    }
+
+    /**
+     * 写运行终态。
+     *
+     * <p>与快照共用身份段的格式，只是把"当前进展"换成"最终结论"：终态相位、原始终态码、定位载荷
+     * （含首失败扩展块）与计数。视图项因此在运行结束之后仍然答得出"哪一格、期望什么、实际什么"。</p>
+     */
+    private static void writeRunOutcome(DataOutputStream output, RunOutcome outcome) throws IOException {
+        writeIdentity(output, outcome.getIdentity());
+        output.writeByte(outcome.getPhase().getCode());
+        output.writeInt(outcome.getStatus().getCode());
+        writeDetailPayload(output, outcome.getDetail());
+        writeCounters(output, outcome.getCounters());
+    }
+
+    private static RunOutcome readRunOutcome(DataInputStream input) throws IOException {
+        RunIdentity identity = readIdentity(input);
+        RunPhase phase = RunPhase.decode(input.readUnsignedByte());
+        Status status = Status.fromCode(input.readInt());
+        ResultDetail detail = readDetailPayload(input);
+        RunCounters counters = readCounters(input);
+        try {
+            return new RunOutcome(identity, phase, status, detail, counters);
+        } catch (IllegalArgumentException invalid) {
+            throw new IOException("Projection run outcome is invalid", invalid);
+        }
     }
 
     /**

@@ -1250,8 +1250,14 @@ public final class ClientBlueprintPlacementController {
         }
 
         // 回执可能拒绝的是另一次操作；运行中的投影只由可靠视图与"自己那次运行的终态"终结
-        progressState.receipt(receipt);
+        boolean runAdopted = progressState.receipt(receipt);
         refreshBuildProgressLine();
+        if (receipt.getRun() != null && !runAdopted) {
+            // 这是一条**运行级**回执，但它属于一次更旧、或已经结束的运行（迟到、重投、或玩家
+            // 已经开始下一轮）。它的结论在它自己那一轮已经说过一次，再拿来更新当前运行的失败原因
+            // 与提示，就是把旧运行的结论贴到新运行上——玩家会看到一次莫名其妙的失败提示。
+            return;
+        }
         // 操作回执：只做反馈，不改会话（会话在创建成功时就结束了）
         String key = PlacementStatusKeys.keyOf(receipt.getStatus());
         if (receipt.getStatus() == Status.SUCCESS) {

@@ -68,6 +68,7 @@ import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.ProgressStage;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.Receipt;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.ResultDetail;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.RunCounters;
+import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.RunIdentity;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.RunWait;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.Status;
 import club.heiqi.qz_architect.server.ServerProjectionRegistry.ProjectionJob;
@@ -1534,6 +1535,11 @@ public class PlacementJobTest {
         };
     }
 
+    /** 观测归属用的固定运行身份：attempt 必须为正、operation 必须是已知操作码。 */
+    private static RunIdentity runIdentity(Projection projection) {
+        return new RunIdentity(1, projection.getId(), Operation.FILL.getCode(), 1L);
+    }
+
     /** 同上，但注入指定的模式适配器（材料托管口径要按适配器断言）。 */
     private BuildJob job(
         ShellPlayer player,
@@ -1551,8 +1557,9 @@ public class PlacementJobTest {
             PlacementBounds bounds = PlacementBounds.at(
                 0, 64, 0, cursor.getDimensions().getSizeX(), cursor.getDimensions().getSizeY(),
                 cursor.getDimensions().getSizeZ());
-            // 受理序号只用于观测归属，纯 JVM 用例给一个固定正值即可（必须为正）
-            return new BuildJob(player, projection, world, cursor, bounds, 1L, FAKE_IDENTITY, resolver,
+            // 运行身份只用于观测归属，纯 JVM 用例给一个固定值即可（attempt 必须为正、operation 必须是已知码）
+            return new BuildJob(player, projection, world, cursor, bounds,
+                runIdentity(projection), FAKE_IDENTITY, resolver,
                 new MinecraftTileEntityDataAdapter(), modeAdapter,
                 jobCostResolver, escrowPort(player, modeAdapter), recorder);
         }
@@ -1574,7 +1581,7 @@ public class PlacementJobTest {
             world,
             cursor,
             bounds,
-            1L,
+            runIdentity(projection),
             FAKE_IDENTITY,
             resolver,
             new MinecraftTileEntityDataAdapter(),

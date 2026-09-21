@@ -14,6 +14,7 @@ import club.heiqi.qz_architect.client.placement.PlacementFailureText;
 import club.heiqi.qz_architect.client.placement.PlacementStatusKeys;
 import club.heiqi.qz_architect.client.placement.ProjectionConsole;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.ProjectionReadout;
+import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.RunOutcome;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.RunSnapshot;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.View;
 import club.heiqi.uilib.ui.reactive.ReadableSignal;
@@ -477,10 +478,18 @@ public final class ProjectionConsoleScreen extends McScreenBridge {
         /**
          * 运行读数：这次运行整体到哪一步了。
          *
-         * <p>没有在途运行时<b>明确说"没有"</b>，不留空让玩家自己猜是"还没开始"还是"读数没到"。
-         * 相位来自运行身份（跨作业种类统一），子相位是执行器自己的细粒度读数。</p>
+         * <p><b>三种情况都要说清楚，不留空让玩家自己猜</b>：在途给出相位、刚结束给出终态与结果、
+         * 从没有过运行才说"没有"。只区分"有/没有"时，一次失败收口之后就只剩"没有在途运行"——
+         * 玩家看不出这次是建成了、还是失败了、还是被取消了。相位来自运行身份（跨作业种类统一），
+         * 子相位是执行器自己的细粒度读数。</p>
          */
         private static String runText(ProjectionReadout readout) {
+            RunOutcome outcome = readout.getOutcome();
+            if (outcome != null) {
+                return ClientFeedback.describe("qz_architect.placement.run.line.terminal",
+                    ClientFeedback.describe(PlacementStatusKeys.runPhaseKey(outcome.getPhase())),
+                    ClientFeedback.describe(PlacementStatusKeys.keyOf(outcome.getStatus())));
+            }
             RunSnapshot run = readout.getRun();
             if (run == null) {
                 return ClientFeedback.describe("qz_architect.placement.run.line.none");
