@@ -347,7 +347,8 @@ public class BlueprintPlacementProtocolTest {
      * <b>摘要按码点裁剪，且两侧都判长度</b>：上限是防畸形帧的，不随全量蓝图 NBT 伸缩。
      *
      * <p>裁剪必须按码点累加。先 {@code substring} 再假定字节数会切开代理对或多字节序列，
-     * 裁出的文本既非法（解码侧按严格 UTF-8 会拒帧）又不可控。</p>
+     * 把内容换成替换字符，字节数也不可控。<b>不是</b>"会被严格 UTF-8 读端拒帧"——写端
+     * {@code getBytes} 早已把非法序列替换掉；严格解码防的是不可信方向（外部伪造的畸形帧）。</p>
      */
     @Test
     public void expectedActualClipsSummariesOnCodePointBoundaries() throws Exception {
@@ -428,6 +429,81 @@ public class BlueprintPlacementProtocolTest {
         byte[] contradiction = frame.clone();
         contradiction[flagsOffset] = (byte) (contradiction[flagsOffset] | 0x08);
         assertThrows(IOException.class, () -> BlueprintPlacementProtocol.decodeReceipt(contradiction));
+    }
+
+    /**
+     * <b>单边摘要与临界长度</b>：flags 的 expected / actual 两位相互独立，长度判据必须按实际字节数算。
+     *
+     * <p>这些形态此前没有任何定点断言：只采到一侧时另一侧必须是"未采集"而不是空串；恰好 512 字节要原样
+     * 保留、513 才截断；四字节码点与三字节一样不许被切开。</p>
+     */
+    @Test
+    public void expectedActualKeepsSingleSidedAndBoundarySummaries() throws Exception {
+        ExpectedActual actualOnly = ExpectedActual.of(null, "minecraft:stone/0 te=none");
+        assertNull("没采到的一侧必须原样是 null", actualOnly.getExpected());
+        assertFalse(actualOnly.isTruncated());
+        Receipt decoded = receiptOf(Receipt.settled(Operation.FILL, Status.PLACEMENT_FAILED, 2L,
+            ResultDetail.failure(new FirstFailure(Status.CONFLICT, ProgressStage.APPLY, actualOnly))));
+        ExpectedActual roundTripped = decoded.getDetail().getFailure().getExpectedActual();
+        assertNull("单边形态往返后另一侧仍必须是 null，不能变成空串", roundTripped.getExpected());
+        assertEquals(actualOnly.getActual(), roundTripped.getActual());
+
+        StringBuilder exactly = new StringBuilder();
+        for (int index = 0; index < 512; index++) {
+            exactly.append('a');
+        }
+        ExpectedActual atLimit = ExpectedActual.of(exactly.toString(), null);
+        assertFalse("恰好 512 字节必须原样保留", atLimit.isTruncated());
+        assertEquals(512, atLimit.getExpected().length());
+
+        ExpectedActual overLimit = ExpectedActual.of(exactly.toString() + "a", null);
+        assertTrue("513 字节必须截断", overLimit.isTruncated());
+        assertEquals(512, overLimit.getExpected().length());
+
+        // U+20000 是四字节码点：510 个 'a' + 它 = 514 字节，必须整块丢弃而不是切一半
+        StringBuilder wide = new StringBuilder();
+        for (int index = 0; index < 510; index++) {
+            wide.append('a');
+        }
+        wide.appendCodePoint(0x20000);
+        ExpectedActual clippedWide = ExpectedActual.of(wide.toString(), null);
+        assertTrue("含四字节码点的超限串必须标截断", clippedWide.isTruncated());
+        assertEquals("四字节码点必须整块丢弃，不得切一半", 510, clippedWide.getExpected().length());
+        assertEquals(510, clippedWide.getExpected()
+            .getBytes(java.nio.charset.Charset.forName("UTF-8")).length);
+    }
+
+    /**
+     * <b>摘要字段自身的畸形帧必须拒收</b>：非法 UTF-8 字节与超限长度都不能被宽容读进来。
+     *
+     * <p>宽容解码会把非法字节换成替换字符（每个 3 字节），于是一个 512 字节的帧能解出 1536 字节的字符串
+     * ——读入侧的字节上限就此被绕过。这里直接改帧字节来压这两条判据，并顺带钉住未知载荷形态。</p>
+     */
+    @Test
+    public void receiptRejectsMalformedSummaryBytes() throws Exception {
+        byte[] frame = BlueprintPlacementProtocol.encodeReceipt(Receipt.settled(Operation.FILL,
+            Status.PLACEMENT_FAILED, 1L, ResultDetail.failure(
+                new FirstFailure(Status.CONFLICT, ProgressStage.APPLY,
+                    ExpectedActual.of("expected", "actual")))));
+        // 布局：帧头 6 + 操作码 1 + 结果码 4 + 投影 id 8 + 请求 id 8 + 载荷形态 1 + 坐标 12
+        //      + flags 1 + 原始码 4 + 阶段码 1 + 期望长度 2 + 期望字节…
+        int detailKindOffset = 27;
+        int expectedLengthOffset = 46;
+        int expectedBytesOffset = 48;
+        assertEquals("探针位置必须落在期望摘要的首字节上", (byte) 'e', frame[expectedBytesOffset]);
+
+        byte[] malformed = frame.clone();
+        malformed[expectedBytesOffset] = (byte) 0x80;
+        assertThrows(IOException.class, () -> BlueprintPlacementProtocol.decodeReceipt(malformed));
+
+        byte[] tooLong = frame.clone();
+        tooLong[expectedLengthOffset] = 0x02;
+        tooLong[expectedLengthOffset + 1] = 0x01; // 0x0201 = 513 > 512
+        assertThrows(IOException.class, () -> BlueprintPlacementProtocol.decodeReceipt(tooLong));
+
+        byte[] unknownKind = frame.clone();
+        unknownKind[detailKindOffset] = 9; // 载荷形态只有 0/1/2 合法
+        assertThrows(IOException.class, () -> BlueprintPlacementProtocol.decodeReceipt(unknownKind));
     }
 
     /**

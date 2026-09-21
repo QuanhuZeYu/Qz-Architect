@@ -597,6 +597,16 @@ public class PlacementJobTest {
         assertFalse("未写入即终态，不得进入回滚链，实测相位序列 " + phases, phases.contains("ROLLBACK"));
         assertEquals("未写入时不得记账", 0L, ledgerSize(job));
         assertEquals("回报的终态码", Status.CONFLICT, recorder.status);
+        // 现场两条支路都要能区分：这里 world.blocks 为空且 air=false——"读不出方块"与"是空气"必须分开报，
+        // 把 unknown 改回 minecraft:air 这条就会红
+        assertEquals(ResultDetail.Kind.FAILURE, recorder.detail.getKind());
+        assertEquals("坐标必须指向冲突那一格", 0, recorder.detail.getX());
+        assertEquals(64, recorder.detail.getY());
+        assertEquals(0, recorder.detail.getZ());
+        ExpectedActual conflictStates = recorder.detail.getFailure().getExpectedActual();
+        assertNotNull("冲突现场必须采到", conflictStates);
+        assertEquals("期望侧是蓝图要求的形态", "qz_architect:shell/0 te=none", conflictStates.getExpected());
+        assertEquals("读不出方块时必须报 unknown，不得伪装成空气", "unknown", conflictStates.getActual());
         job.closeLedger();
     }
 
@@ -888,7 +898,13 @@ public class PlacementJobTest {
         assertEquals("原始码必须保留", Status.PLACEMENT_FAILED, root.getOriginalStatus());
         assertEquals("阶段必须是校验相位", ProgressStage.VERIFY, root.getStage());
         assertTrue("校验失败必须指向那一格", recorder.detail.isPositioned());
-        assertNotNull("校验失败的现场必须采到（期望是方块、实际是空气）", root.getExpectedActual());
+        assertEquals("坐标必须落到被改掉的那一格", 0, recorder.detail.getX());
+        assertEquals(64, recorder.detail.getY());
+        assertEquals(0, recorder.detail.getZ());
+        ExpectedActual verifyStates = root.getExpectedActual();
+        assertNotNull("校验失败的现场必须采到（期望是方块、实际是空气）", verifyStates);
+        assertEquals("期望侧必须是蓝图要求的形态", "qz_architect:shell/0 te=none", verifyStates.getExpected());
+        assertEquals("实际侧必须报出真空世界", "minecraft:air/0 te=none", verifyStates.getActual());
         job.closeLedger();
     }
 
@@ -1022,6 +1038,10 @@ public class PlacementJobTest {
         assertEquals(Status.ROLLBACK_FAILED, roundTripped.getStatus());
         ResultDetail shipped = roundTripped.getDetail();
         assertEquals(ResultDetail.Kind.FAILURE, shipped.getKind());
+        // 独立预期值，不是"发送前与发送后自比"：坐标采错时自比恒真，采对才成立
+        assertEquals("坐标必须指向终局化卡住的那一格", 0, recorder.detail.getX());
+        assertEquals(64, recorder.detail.getY());
+        assertEquals(0, recorder.detail.getZ());
         assertEquals(recorder.detail.getX(), shipped.getX());
         assertEquals(recorder.detail.getY(), shipped.getY());
         assertEquals(recorder.detail.getZ(), shipped.getZ());

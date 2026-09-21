@@ -1850,9 +1850,10 @@ public final class ServerProjectionRegistry {
         /**
          * 首个失败的完整根因载荷（原始码 + 阶段 + 可选坐标 + 可选期望/实际）；从未失败过时为 null。
          *
-         * <p><b>为什么必须与 {@link #failureStatus} 分开存</b>：后者会随每一次失败（含回滚链上的）改写，
-         * 而回滚再次失败时终态码必须如实变成 {@code ROLLBACK_FAILED}——原始码因此需要第二个去处，
-         * 否则「最初为什么失败」会在收口那一刻被永久丢掉。</p>
+         * <p><b>为什么必须与 {@link #failureStatus} 分开存</b>：后者记的是"最近一次非回滚失败"的码
+         * （回滚链上的失败在 {@code failWithDetail} 里直接早退，不写它），并且最终被收口点用来选择终态
+         * ——回滚彻底失败时那里选 {@code ROLLBACK_FAILED}。原始码因此需要第二个去处，否则
+         * 「最初为什么失败」会在收口那一刻被永久丢掉。</p>
          */
         private ResultDetail firstFailure;
         private long positionIndex;
@@ -2840,9 +2841,10 @@ public final class ServerProjectionRegistry {
          */
         private void reportQuietly(Status status) {
             try {
-                // 定位载荷不再随回执走：回执在**受理点**已经发出（填充/取消都是即时的），
-                // 建造过程是受理之后的事。失败位置因此交给终态端口，由投影表写进日志——
-                // 这是"投影是唯一真源"的直接后果：客户端不再等一条"这次作业的终态帧"。
+                // 失败载荷随**终态回执**走：detailFor() 交给收口端口，由它构造 Receipt.settled 发给发起者。
+                // 受理点在填充受理当刻已发过一帧，但那一帧只说明"请求被接下"；"这次填充最终怎么了"
+                // 只能靠这一帧（见 notifySettled 的说明）——它和"投影是唯一真源"不冲突：真源说的是
+                // 状态从投影表读，失败原因仍要有可靠通道送到玩家手上。
                 settled.settled(status, changedBlocks, detailFor());
             } catch (RuntimeException | LinkageError failure) {
                 QzArchitect.LOG.error("Could not report the terminal state of blueprint build job "
@@ -2919,8 +2921,9 @@ public final class ServerProjectionRegistry {
             if (!slot.isSupported()) {
                 // 不支持的槽位在 VERIFY 里的判据是"账本原状是否稳定"（{@code matchesStable}），不是"是否
                 // 等于蓝图期望"——这类槽位根本没有目标状态（{@link PlacementSlot#getState()} 直接抛错），
-                // 账本记录也不暴露方块身份。这里如实返回"未采集"（客户端显示"未知"），而不是靠 catch 兜底，
-                // 更不编一句"期望 minecraft:air"把"变换无法表达"说成"世界该是空的"。
+                // 账本记录也不暴露方块身份。这里如实返回"未采集"：整段现场为 null 时客户端不显示
+                // 期望/实际那一段（见 PlacementFailureText），而不是靠 catch 兜底，更不编一句
+                // "期望 minecraft:air"把"变换无法表达"说成"世界该是空的"。
                 return null;
             }
             ResolvedState target = desired(slot);
