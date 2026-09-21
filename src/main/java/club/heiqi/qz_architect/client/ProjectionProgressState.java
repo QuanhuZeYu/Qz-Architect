@@ -60,20 +60,28 @@ public final class ProjectionProgressState {
 
     /** 观察目标；0 表示没有目标。 */
     private long target;
-    /** 最近一次采纳的可靠视图；只用来查投影档位，运行事实存在 {@link Track} 里。 */
-    private View view;
-    /** 已采纳清单的观测修订号；-1 ＝ 还没收到过清单。 */
+    /**
+     * 已采纳清单的观测修订号；-1 ＝ 还没收到过清单。
+     *
+     * <p><b>交付出去的档位不取自原始清单</b>：档位是运行事实的一部分，记在 {@link Track#state} 上，
+     * 只由"被采纳"的行改写。原始清单只参与逐项采纳与名单比对。</p>
+     */
     private long viewRevision = -1L;
     private final Map<Long, Track> tracks = new HashMap<Long, Track>();
     /**
      * 会话墓碑：投影被清单判定"已删除"时的 {@link #viewRevision}。
      *
-     * <p><b>它挡的窗口</b>：track 被删除之后，一条迟到的受理回执（同一次运行的第二帧、或重投）
-     * 仍会把它重建出来，于是"已经删掉的投影"重新出现在表里。墓碑要求"清单水位必须真的前进过"
-     * 才允许重建。</p>
+     * <p><b>它挡什么</b>：只挡"<b>在删除之前产生、删除之后才到</b>"的回执——判据是<b>回执自己的
+     * 观测序号</b>不大于墓碑（见 {@code receipt}）。序号比墓碑新的回执说明它产生于删除之后，
+     * 那不是迟到而是这次删除的后继事实，必须放行（成功的 REMOVE 正是"先广播删除清单、紧接着发终态回执"）。</p>
      *
-     * <p><b>未被证明的部分</b>：同一通道上的回执迟到还需要真实的网络时序证据，本批没有做；
-     * 因此这里是<b>最小形式</b>的墓碑（有界、随清单前进失效），不是"已证明可以拦下所有迟到回执"。</p>
+     * <p><b>回收</b>：墓碑只在"删除它的那份清单仍是当前清单"期间有意义。采纳更新的清单之后，这些项
+     * 再也拦不下任何东西，{@code updateView} 因此与"失效"同步把它们真正移除——保留长度上界 =
+     * 最近一次清单删除掉的 id 数，与会话内删除总数无关（只判失效而不回收会让这张表随删除历史无界增长）。</p>
+     *
+     * <p><b>已知边界</b>：删除之后的下一份清单到达时墓碑即被回收，此后"删除前产生的旧受理"又能重建
+     * track。这条窗口由"清单水位前进不证明该 id 重新存在"决定，本批不声称已关闭；触发它的迟到回执
+     * 在真实链路上未被注入验证。</p>
      */
     private final Map<Long, Long> tombstones = new HashMap<Long, Long>();
 
@@ -111,7 +119,6 @@ public final class ProjectionProgressState {
             return false;
         }
         viewRevision = next.getRevision();
-        view = next;
         long now = System.nanoTime();
         for (ProjectionReadout row : next.getProjections()) {
             Track track = trackOf(row.getId());
@@ -120,6 +127,7 @@ public final class ProjectionProgressState {
             if (outcome != null) {
                 if (adoptRun(track, outcome.getIdentity())) {
                     finish(track, outcome);
+                    track.state = row.getState();
                     track.presenceRevision = Math.max(track.presenceRevision, next.getRevision());
                 }
                 continue;
@@ -127,12 +135,14 @@ public final class ProjectionProgressState {
             if (isInFlight(row.getState())) {
                 if (run != null) {
                     if (adoptRun(track, run.getIdentity())) {
+                        track.state = row.getState();
                         adoptReading(track, run, now);
                     }
                 } else if (row.getIdentity() != null) {
                     // 读数读不出来但身份在：仍然采纳身份，保留已有读数。
                     // 这正是"身份不依赖快照读取成功"——一次读数失败不该让这次运行从客户端消失
                     if (adoptRun(track, row.getIdentity())) {
+                        track.state = row.getState();
                         track.presenceRevision = Math.max(track.presenceRevision, next.getRevision());
                     }
                 }
@@ -142,8 +152,12 @@ public final class ProjectionProgressState {
             // 档位已经离开在途。但**只有比该投影已知的生命周期事实更新的清单**才有资格这么说：
             // 一份"在受理之前生成、却比上一个清单新"的迟到清单会在这里把刚受理的运行抹掉
             if (next.getRevision() <= track.presenceRevision) {
+                // **未被采纳：连档位也不得改写**。档位是运行事实的一部分（见 Track.state）：
+                // 让它被这份清单改成"不在途"，当前运行的后续 realtime 帧就会在 operationMatchesState
+                // 处被拒——屏障保住了 Track，却没保住消费侧（本轮 astra 阻断 B3）
                 continue;
             }
+            track.state = row.getState();
             clearActivity(track);
         }
         // 清单是投影的权威名单：已经不在名单里的投影，其运行状态一并丢弃（否则会随会话无界增长）。
@@ -158,8 +172,19 @@ public final class ProjectionProgressState {
                     continue;
                 }
                 entries.remove();
-                // 墓碑：删除之后，迟到的受理回执不得把这条投影重建出来
+                // 墓碑：挡"删除之前产生、删除之后才到"的回执（判据是回执自己的序号，见 receipt）
                 tombstones.put(Long.valueOf(removedId), Long.valueOf(next.getRevision()));
+            }
+        }
+        // 墓碑回收：墓碑挡的是"序号不大于删除时水位"的旧回执，而采纳之后的回执序号只会更大；
+        // 因此"删除它的那份清单已不是当前清单"的墓碑再也拦不下东西，与失效同步真正移除。
+        // 只判失效不回收，这张表就会随会话内的删除历史无界增长（本轮 astra 阻断 B1）。
+        if (!tombstones.isEmpty()) {
+            Iterator<Map.Entry<Long, Long>> expired = tombstones.entrySet().iterator();
+            while (expired.hasNext()) {
+                if (expired.next().getValue().longValue() < next.getRevision()) {
+                    expired.remove();
+                }
             }
         }
         return true;
@@ -202,10 +227,11 @@ public final class ProjectionProgressState {
             if (receipt.getRun() == null && receipt.getOutcome() == null) {
                 return false;
             }
-            // 墓碑：刚被清单判定删除的投影，不得被一条迟到的回执重建——
-            // 直到清单水位真的前进过（那时"它已经不在了"已经被更可靠的事实取代）
+            // 墓碑：只挡"在删除之前产生、删除之后才到"的回执——判据是**回执自己的观测序号**。
+            // 不能拿全局清单水位来判：成功的 REMOVE 是"先广播删除清单、紧接着发终态回执"，
+            // 用清单水位会把那条**更新鲜**的终态一起吞掉（本轮 astra 阻断 B4，正常同序即可复现）
             Long tombstone = tombstones.get(Long.valueOf(receiptId));
-            if (tombstone != null && viewRevision <= tombstone.longValue()) {
+            if (tombstone != null && receipt.getRevision() <= tombstone.longValue()) {
                 return false;
             }
             track = trackOf(receiptId);
@@ -304,9 +330,23 @@ public final class ProjectionProgressState {
         return track != null && track.requestPending;
     }
 
+    /**
+     * @param id 投影 id
+     * @return 这份投影在<b>被采纳的事实</b>里是否仍然存在
+     *
+     * <p><b>它是给消费侧用的，不是给门控用的</b>：控制器要判断"当前操作目标是否还在"，而清单里
+     * "没看见"某份投影只说明那份清单旧——存在性屏障可能正因如此保留了它的运行状态。只按清单清目标，
+     * 就会把一份仍在跑的投影从操作目标里抹掉，而这里其实是知道的（本轮 astra 阻断 B3 的消费侧）。</p>
+     *
+     * <p>判据就是"运行状态表里还有它的条目"，而条目只有两种来源：它出现在最近一次被采纳的清单里，
+     * 或者删它的那份清单被存在性屏障挡下。换世界 / 断连的 {@code clear()} 会清空这张表，两者一并作废。</p>
+     */
+    public boolean exists(long id) {
+        return tracks.containsKey(Long.valueOf(id));
+    }
+
     public void clear() {
         target = 0L;
-        view = null;
         viewRevision = -1L;
         tracks.clear();
         tombstones.clear();
@@ -337,7 +377,11 @@ public final class ProjectionProgressState {
             return false;
         }
         if (incoming.getAttempt() == track.maxAttempt) {
-            return !track.terminal;
+            // 同一次运行：只有它**仍是活动身份**时才继续采纳。clearActivity 会把 attempt 清零而保留
+            // maxAttempt——"已清退的同一次运行"若按等号放行，它的旧终态帧会重新 finish，本轮
+            // "清退之后旧终态不得再生效"的承诺就形同虚设（本轮 astra 阻断 B2）。
+            // 也不要在等号分支把 attempt 填回去：那等于复活一次已经清退的运行。
+            return track.attempt == track.maxAttempt && !track.terminal;
         }
         // 更新的运行：上一次运行的读数与终态都不再属于当前事实
         track.attempt = incoming.getAttempt();
@@ -453,15 +497,17 @@ public final class ProjectionProgressState {
         return false;
     }
 
+    /**
+     * @return 该投影**最后一次被采纳**的档位；没有可采信的事实时为 null
+     *
+     * <p><b>为什么不再查原始清单</b>：清单里的一行可能因为存在性屏障而未被采纳（它比该投影已知的
+     * 生命周期事实旧）。门控若仍读那一行，一份"旧于受理、新于上一个清单"的清单就能把当前运行判成
+     * "不在途"，后续 realtime 帧在 {@code operationMatchesState} 处被拒。档位因此与身份、读数一样，
+     * 只按"被采纳的事实"记账。</p>
+     */
     private ProjectionState stateOf(long id) {
-        if (view != null) {
-            for (ProjectionReadout row : view.getProjections()) {
-                if (row.getId() == id) {
-                    return row.getState();
-                }
-            }
-        }
-        return null;
+        Track track = tracks.get(Long.valueOf(id));
+        return track == null ? null : track.state;
     }
 
     private static boolean isInFlight(ProjectionState state) {
@@ -500,6 +546,13 @@ public final class ProjectionProgressState {
         /** 当前 attempt 是否已收到终态；终态之后不得再被任何通道复活。 */
         private boolean terminal;
         private RunOutcome outcome;
+        /**
+         * 该投影<b>最后一次被采纳</b>的档位；不被清单里"未被采纳"的行改写。
+         *
+         * <p>门控与"是否在等待"读它而不是原始清单那一行——否则一份插在"受理"与"上一个清单"之间的
+         * 旧清单能靠改档位把当前运行的可观测性掐掉。</p>
+         */
+        private ProjectionState state;
         private RunSnapshot reading;
         /** 当前读数的观测修订号；-1 ＝ 还没有读数。可靠与可丢两条通道共用它判新旧。 */
         private long revision = -1L;

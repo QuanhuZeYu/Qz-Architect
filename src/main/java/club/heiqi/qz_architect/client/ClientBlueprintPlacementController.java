@@ -1298,7 +1298,11 @@ public final class ClientBlueprintPlacementController {
             return;
         }
         projectionView = view;
-        if (currentProjectionId > 0L && !containsProjection(view, currentProjectionId)) {
+        // **目标是否还在，要问被采纳的事实、不是问这份清单**：清单可能因为存在性屏障而"没看见"一份
+        // 仍有运行事实的投影（它比该投影已知的事实旧）。只按清单清目标，会把正在跑的投影从操作目标里
+        // 抹掉——状态类内部其实是知道的（本轮 astra 阻断 B3 的消费侧）。清单与状态类都说不存在才清。
+        if (currentProjectionId > 0L && !containsProjection(view, currentProjectionId)
+            && !progressState.exists(currentProjectionId)) {
             currentProjectionId = 0L;
         }
         if (currentProjectionId <= 0L) {

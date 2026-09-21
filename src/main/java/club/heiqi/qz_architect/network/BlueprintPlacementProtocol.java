@@ -1592,8 +1592,9 @@ public final class BlueprintPlacementProtocol {
          */
         public View(List<ProjectionReadout> projections, long revision) {
             if (revision <= 0L) {
-                // 修订号必须为正：客户端用 -1 表示"还没收到过清单"，让 0/负数成为合法值会与那个哨兵
-                // 撞车——一条真正解码出来的 0 反而永远比"未初始化"更旧，读数就再也不会被采纳
+                // 观测序号取正值域是**协议约定**，不是算术推论：0 与负数整段留给"不携带观测水位"的语义
+                //（回执用 0 表示创建/拒绝/即时操作）与客户端"还没收到过"的哨兵（-1）。
+                // 值域划开之后，收到非正值就一定是产生侧或线路错了，不必在"真水位"与"没有水位"之间猜。
                 throw new IllegalArgumentException("View revision must be positive: " + revision);
             }
             this.projections = Collections.unmodifiableList(new ArrayList<ProjectionReadout>(projections));
@@ -1947,7 +1948,8 @@ public final class BlueprintPlacementProtocol {
             ResultDetail firstFailure,
             long revision) {
             if (revision <= 0L) {
-                // 同 View：-1 是客户端的"还没有读数"哨兵，合法取 0/负数会让哨兵与真实读数撞车
+                // 同 View：正值域是与 0（"不携带观测水位"）和 -1（客户端哨兵）划开的协议约定，
+                // 不是"0 比 -1 更旧"的算术结论（0 > -1，那条解释不成立）
                 throw new IllegalArgumentException("Run snapshot revision must be positive: " + revision);
             }
             if (segmentIndex < -1) {

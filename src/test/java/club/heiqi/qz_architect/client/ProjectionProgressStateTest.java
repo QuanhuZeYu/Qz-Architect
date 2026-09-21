@@ -349,7 +349,10 @@ public class ProjectionProgressStateTest {
     public void lateRealtimeRegressesReliableView() {
         ProjectionProgressState state = new ProjectionProgressState();
         state.select(1L);
-        // 先由可靠视图建立这次运行（真实路径上 realtime 帧总是晚于受理/视图）
+        // 先由可靠视图建立这次运行。
+        // **不要反过来假设"realtime 一定晚于视图"**：实际依赖的 UILib 调度器对 realtime 与普通信封
+        // 分优先级，占住一次 drain 时后入队的 realtime 可以越过先入队的视图/受理。
+        // 正确表述是"可丢通道的帧可能早到而被丢弃，可靠视图随后到达时恢复读数"。
         state.updateView(view(ProjectionState.BUILDING, FILL_RUN));
         RunSnapshot early = fillFrame(1L, FILL_RUN, ProgressStage.APPLY, 3);
         RunSnapshot late = fillFrame(1L, FILL_RUN, ProgressStage.APPLY, 5);
@@ -527,49 +530,226 @@ public class ProjectionProgressStateTest {
     /**
      * astra 探针：一份"比上一个清单新、却比受理旧"的迟到清单，不得擦掉刚受理的运行。
      *
-     * <p>序列：MARKED 清单 rev10 → 受理（序号 12）→ 迟到的 MARKED 清单 rev11。清单 11 <b>比清单 10 新</b>，
-     * 所以只比上一个清单的判据会照它执行清退；但它 <b>比受理（12）旧</b>，没有资格说"这次运行已经不在途"。</p>
+     * <p>序列：BUILDING 清单 rev10 →（服务端生成 MARKED 清单 rev11）→ 受理 rev12 → 迟到的 rev11。
+     * 清单 11 <b>比清单 10 新</b>，所以只比上一个清单的判据会照它执行清退；但它 <b>比受理（12）旧</b>，
+     * 没有资格说"这次运行已经不在途"。</p>
+     *
+     * <p><b>判据必须是"当前运行的读数仍然可用"</b>：只断"更小 attempt 的终态被拒"是假绿——
+     * {@code maxAttempt} 本来就会拒它，即使活动身份已经被清退，那条断言也照样是绿的
+     * （astra 把生产的 {@code clearActivity} 强制调进去之后实测：断言仍绿）。</p>
      */
     @Test
     public void aListNewerThanTheLastOneButOlderThanTheAcceptanceCannotEraseTheRun() {
         ProjectionProgressState state = new ProjectionProgressState();
         state.select(1L);
-        state.updateView(viewAt(10L, ProjectionState.MARKED, 0L));
+        long firstView = nextRevision();
+        long staleView = nextRevision();
+        long acceptRevision = nextRevision();
+        state.updateView(new View(Collections.singletonList(
+            row(1L, ProjectionState.BUILDING, FILL_RUN)), firstView));
         RunIdentity acceptedRun = new RunIdentity(EPOCH, 1L, FILL, FILL_RUN);
         assertTrue(state.receipt(
-            Receipt.accepted(Operation.FILL, Status.SUCCESS, 1L, acceptedRun, 12L)));
-        // 清单 11 是更新的清单，应当被采纳；但它是"受理之前生成的"，所以不得清退已受理的运行
+            Receipt.accepted(Operation.FILL, Status.SUCCESS, 1L, acceptedRun, acceptRevision)));
+        // 清单 11 比清单 10 新，所以它被采纳；但它是"受理之前生成的"，那一行不得清退已受理的运行
         assertTrue("清单 11 比清单 10 新，仍是有效清单",
-            state.updateView(viewAt(11L, ProjectionState.MARKED, 0L)));
-        // 受理事实仍在：比受理更旧的运行（attempt=3）的终态帧不得生效。
-        // 若 rev11 把水位清掉了，这里就会变成 true
+            state.updateView(viewAt(staleView, ProjectionState.MARKED, 0L)));
+        // 真判据：当前运行的后续读数仍然可用。清退会把活动 attempt 归零，那样这里会因 attempt 不匹配被拒
+        RunSnapshot frame = fillFrame(1L, FILL_RUN, ProgressStage.APPLY, 5);
+        assertTrue("受理之后当前运行的读数仍必须可用", state.receive(frame, 300, 0));
+        assertSame(frame, state.reading());
+        // 配套判据：比受理更旧的运行（attempt=3）的终态仍不得生效
         RunOutcome older = new RunOutcome(new RunIdentity(EPOCH, 1L, FILL, 3L), RunPhase.FAILED,
             Status.PLACEMENT_FAILED, ResultDetail.none(), RunCounters.unknown());
         assertFalse("比受理更旧的运行的终态不得生效",
-            state.receipt(Receipt.settled(Operation.FILL, 1L, older, 13L)));
+            state.receipt(Receipt.settled(Operation.FILL, 1L, older, nextRevision())));
     }
 
     /**
      * 墓碑：投影被清单判定删除之后，一条迟到的受理回执不得把它重建出来；清单水位真的前进过之后才允许。
+     *
+     * <p><b>后半段必须让该 id 仍然缺席</b>：若把 id 重新写回清单，{@code updateView} 会先为它建好
+     * Track，后续回执根本不进入墓碑分支——即使墓碑永不失效，断言也会是绿的（astra 指出的假绿）。</p>
      */
     @Test
     public void aTombstonedProjectionIsNotRebuiltByALateAcceptance() {
         ProjectionProgressState state = new ProjectionProgressState();
         state.select(1L);
         state.updateView(view(ProjectionState.BUILDING, FILL_RUN));
-        // 清单不再包含这条投影：删除并立墓碑
+        // "迟到"的判据是**回执自己的观测序号**：它在删除之前产生，删除之后才到
+        long staleAcceptance = nextRevision();
         long deleteRevision = nextRevision();
         assertTrue(state.updateView(
             new View(Collections.<ProjectionReadout>emptyList(), deleteRevision)));
         RunIdentity late = new RunIdentity(EPOCH, 1L, FILL, FILL_RUN_2);
-        assertFalse("删除之后、清单水位未前进时，迟到的受理不得重建运行状态",
+        assertFalse("删除之前产生、删除之后才到的受理不得重建运行状态",
             state.receipt(Receipt.accepted(
-                Operation.FILL, Status.SUCCESS, 1L, late, deleteRevision + 1)));
-        // 清单水位真的前进过：墓碑失效，受理可以重建
+                Operation.FILL, Status.SUCCESS, 1L, late, staleAcceptance)));
+        // 清单水位真的前进过，而且这份清单里**仍然没有**该 id：墓碑被回收，重建不再被拦。
+        // （这条窗口是已知边界：清单前进不证明该 id 重新存在，本批只保证墓碑不会无界保留）
         long later = nextRevision();
-        assertTrue(state.updateView(new View(
-            Collections.singletonList(row(1L, ProjectionState.MARKED, 0L)), later)));
-        assertTrue("清单水位前进之后墓碑失效",
+        assertTrue("空清单也是被采纳的清单", state.updateView(
+            new View(Collections.<ProjectionReadout>emptyList(), later)));
+        assertTrue("清单水位前进之后墓碑失效，受理可以重建",
             state.receipt(Receipt.accepted(Operation.FILL, Status.SUCCESS, 1L, late, later + 1)));
+    }
+
+    /**
+     * astra 阻断 B1：墓碑必须**真的被回收**。只判"失效"而不移除，这张表就会随会话内的删除历史
+     * 无界增长——真实生产类实测"删除 2000 个投影后 tracks=0 而 tombstones=2000，只有 clear 才清空"。
+     *
+     * <p>上界 = 最近一次清单删除掉的 id 数：每份清单只会给它这一轮删掉的那些 id 立墓碑，
+     * 而这些墓碑在下一份清单被采纳时回收。</p>
+     */
+    @Test
+    public void tombstonesAreRecycledInsteadOfAccumulating() throws Exception {
+        ProjectionProgressState state = new ProjectionProgressState();
+        for (long id = 1L; id <= 200L; id++) {
+            state.select(id);
+            state.updateView(new View(Collections.singletonList(
+                row(id, ProjectionState.BUILDING, FILL_RUN)), nextRevision()));
+            state.updateView(new View(Collections.<ProjectionReadout>emptyList(), nextRevision()));
+        }
+        int remaining = tombstoneCount(state);
+        assertTrue("墓碑必须随清单前进回收（上界＝最近一次清单删除的数量），实际=" + remaining,
+            remaining <= 1);
+    }
+
+    /** 反射读墓碑表的大小：B1 的有界性只能由"表没长大"来证明，行为断言看不出来。 */
+    private static int tombstoneCount(ProjectionProgressState state) throws Exception {
+        java.lang.reflect.Field field = ProjectionProgressState.class.getDeclaredField("tombstones");
+        field.setAccessible(true);
+        return ((java.util.Map<?, ?>) field.get(state)).size();
+    }
+
+    /**
+     * astra 阻断 B2：一次运行被合法清退之后，**同一个 attempt** 的旧回执不得让它复活。
+     *
+     * <p>清退执行 {@code clearActivity}：活动 attempt 归零而 maxAttempt 保留。旧实现的等号分支只问
+     * "是不是终态"，于是清退之后（终态标记已被清掉）一条同 attempt 的旧终态回执又能通过并重新 finish。</p>
+     */
+    @Test
+    public void aClearedRunCannotBeRevivedByAnEquallyOldTerminal() {
+        ProjectionProgressState state = new ProjectionProgressState();
+        state.select(1L);
+        state.updateView(new View(Collections.singletonList(
+            row(1L, ProjectionState.BUILDING, FILL_RUN)), nextRevision()));
+        RunOutcome done = new RunOutcome(new RunIdentity(EPOCH, 1L, FILL, FILL_RUN), RunPhase.DONE,
+            Status.SUCCESS, ResultDetail.none(), RunCounters.unknown());
+        assertTrue(state.receipt(Receipt.settled(Operation.FILL, 1L, done, nextRevision())));
+        assertNotNull(state.outcome());
+        // 一份**更新**的清单说它已回到待填充：这次运行被合法清退（活动身份归零，maxAttempt 保留）
+        long cleared = nextRevision();
+        assertTrue(state.updateView(new View(Collections.singletonList(
+            row(1L, ProjectionState.MARKED, 0L)), cleared)));
+        assertNull("清退之后终态不再属于当前事实", state.outcome());
+        // 同一次运行（attempt 相等）的旧终态回执：不得靠等号分支复活
+        assertFalse("已清退的同一次运行不得靠等号分支复活",
+            state.receipt(Receipt.settled(Operation.FILL, 1L, done, nextRevision())));
+        assertNull(state.outcome());
+    }
+
+    /**
+     * astra 阻断 B3：一份"比上一个清单新、却比这次受理旧"的清单，不得靠改档位掐掉当前运行。
+     *
+     * <p>存在性屏障保住了 Track（不删、不清退），但旧实现的门控仍读**原始清单的那一行**，
+     * 于是这份未被采纳的 MARKED 行把后续 realtime 帧挡在 {@code operationMatchesState} 之外。</p>
+     */
+    @Test
+    public void anUnadoptedStateRowCannotSilenceTheCurrentRun() {
+        ProjectionProgressState state = new ProjectionProgressState();
+        state.select(1L);
+        long firstView = nextRevision();
+        state.updateView(new View(Collections.singletonList(
+            row(1L, ProjectionState.BUILDING, FILL_RUN)), firstView));
+        long staleView = nextRevision();
+        long acceptRevision = nextRevision();
+        assertTrue(state.receipt(Receipt.accepted(Operation.FILL, Status.SUCCESS, 1L,
+            new RunIdentity(EPOCH, 1L, FILL, FILL_RUN), acceptRevision)));
+        // 迟到的清单：比上一个清单新（会被采纳），但比受理旧（那一行不得改写被采纳的档位）
+        assertTrue(state.updateView(viewAt(staleView, ProjectionState.MARKED, 0L)));
+        assertTrue("未被采纳的档位不得掐掉当前运行的读数",
+            state.receive(fillFrame(1L, FILL_RUN, ProgressStage.APPLY, 7), 400, 0));
+    }
+
+    /**
+     * astra 阻断 B3 的原始序列：BUILDING/run3 rev10 → 受理 run4 rev12 → reading13 →
+     * 迟到的 run3 COMPLETE rev11 → run4 的 reading14 仍必须可用。
+     *
+     * <p>旧实现里那份 COMPLETE 清单被采纳之后，门控读到的是它的档位，于是 run4 的实时帧被拒
+     * （真实生产类实测 reading14 rejected）。这里同时断"旧终态不得贴到当前运行上"。</p>
+     */
+    @Test
+    public void aStaleCompleteRowCannotSilenceTheNextRun() {
+        ProjectionProgressState state = new ProjectionProgressState();
+        state.select(1L);
+        long firstView = nextRevision();
+        long staleView = nextRevision();
+        long acceptRevision = nextRevision();
+        state.updateView(new View(Collections.singletonList(
+            row(1L, ProjectionState.BUILDING, FILL_RUN)), firstView));
+        assertTrue(state.receipt(Receipt.accepted(Operation.FILL, Status.SUCCESS, 1L,
+            new RunIdentity(EPOCH, 1L, FILL, FILL_RUN_2), acceptRevision)));
+        RunSnapshot reading = fillFrame(1L, FILL_RUN_2, ProgressStage.APPLY, 3);
+        assertTrue(state.receive(reading, 700, 0));
+        // 迟到的清单说的是**上一次运行**已经完成
+        RunOutcome staleOutcome = new RunOutcome(new RunIdentity(EPOCH, 1L, FILL, FILL_RUN),
+            RunPhase.DONE, Status.SUCCESS, ResultDetail.none(), RunCounters.unknown());
+        assertTrue("清单 11 比上一个清单新，会被采纳", state.updateView(new View(
+            Collections.singletonList(
+                row(1L, ProjectionState.COMPLETE, FILL_RUN, EPOCH, null, staleOutcome)),
+            staleView)));
+        assertNull("旧运行的终态不得贴到当前运行上", state.outcome());
+        assertSame("当前运行的读数必须保留", reading, state.reading());
+        assertTrue("旧清单的档位不得掐掉当前运行的后续帧",
+            state.receive(fillFrame(1L, FILL_RUN_2, ProgressStage.APPLY, 4), 701, 1));
+    }
+
+    /**
+     * astra 阻断 B4：成功 REMOVE 是"先广播删除清单、紧接着发终态回执"——那条终态**比墓碑新**，
+     * 说明它产生于删除之后，不得被墓碑吞掉（旧实现只比全局清单水位，正常同序即可丢完成反馈）。
+     */
+    @Test
+    public void aFreshTerminalSurvivesTheDeletionTombstone() {
+        ProjectionProgressState state = new ProjectionProgressState();
+        state.select(1L);
+        state.updateView(view(ProjectionState.REMOVING, REMOVE_RUN));
+        long deleteRevision = nextRevision();
+        assertTrue(state.updateView(
+            new View(Collections.<ProjectionReadout>emptyList(), deleteRevision)));
+        RunOutcome removed = new RunOutcome(new RunIdentity(EPOCH, 1L, REMOVE, REMOVE_RUN),
+            RunPhase.DONE, Status.SUCCESS, ResultDetail.none(), RunCounters.unknown());
+        assertTrue("成功 REMOVE 的终态反馈不得被墓碑吞掉",
+            state.receipt(Receipt.settled(Operation.REMOVE, 1L, removed, deleteRevision + 1)));
+        assertNotNull("终态原因与首失败必须可查", state.outcome());
+    }
+
+    /**
+     * 控制器据此判断"当前操作目标是否还在"：一份**更新、却比该投影已知事实旧**的空清单，
+     * 不得把被采纳过的投影判成不存在——否则 UI 目标会被清掉，而状态类其实保留着它的运行状态。
+     *
+     * <p>序号按真实生成顺序取：先建立运行的清单，再生成空清单，最后才受理。于是后到的空清单
+     * 虽然比上一个清单新（会被采纳），却比该投影已知的事实旧，删除因此被存在性屏障挡下。</p>
+     */
+    @Test
+    public void existsKeepsAProjectionThatAStaleMissingListOmits() {
+        ProjectionProgressState state = new ProjectionProgressState();
+        state.select(1L);
+        assertFalse("从没见过的投影不存在", state.exists(42L));
+        long firstView = nextRevision();
+        long staleEmptyView = nextRevision();
+        long acceptRevision = nextRevision();
+        state.updateView(new View(Collections.singletonList(
+            row(1L, ProjectionState.BUILDING, FILL_RUN)), firstView));
+        assertTrue(state.receipt(Receipt.accepted(Operation.FILL, Status.SUCCESS, 1L,
+            new RunIdentity(EPOCH, 1L, FILL, FILL_RUN), acceptRevision)));
+        assertTrue("被采纳过的投影存在", state.exists(1L));
+        // 空清单比上一个清单新（会被采纳），但比该投影已知的事实旧 ⇒ 删除被存在性屏障挡下
+        assertTrue(state.updateView(
+            new View(Collections.<ProjectionReadout>emptyList(), staleEmptyView)));
+        assertTrue("缺项清单不得把被采纳过的投影判成不存在", state.exists(1L));
+        // 一份**真的更新**的空清单：删除成立，存在性随之消失
+        assertTrue(state.updateView(
+            new View(Collections.<ProjectionReadout>emptyList(), nextRevision())));
+        assertFalse("被合法删除之后不再存在", state.exists(1L));
     }
 }
