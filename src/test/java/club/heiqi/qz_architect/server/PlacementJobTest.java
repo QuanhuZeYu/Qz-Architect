@@ -939,8 +939,13 @@ public class PlacementJobTest {
     /**
      * <b>域内完整组正常成组：锚点先写、整组一次收费、两格都装成。</b>
      *
-     * <p>接线前 {@code ScopedPlacementCursor} 的 groupSource 恒 null，{@code groupOf()} 恒 none、
-     * {@code isGroupComplete()} 恒 true——组语义整条走不到，本条与后面三条是它的定点防线。</p>
+     * <p>本条经测试侧 {@link #jobInScope} 自行把 {@link PlacementGroupSource} 注入
+     * {@code ScopedPlacementCursor}，钉的是<b>核心组语义</b>（成组、整组单收费、锚点先写）。</p>
+     *
+     * <p><b>它不覆盖生产接线</b>：{@code ServerProjectionRegistry.fill} 里
+     * {@code new ScopedPlacementCursor(transformed, scope, transformed)} 的第三参（约 {@code :776}）
+     * 没有任何纯 JVM 判据——把第三参改回两参，全仓用例不会变红（原版配对解析依赖方块注册表，
+     * 归审查 / 实机覆盖）。<b>装配组生产接线无 JVM 回归守卫</b>，此处不冒充有防线。</p>
      */
     @Test
     public void aCompleteFiniteGroupInstallsBothMembersWithOneCharge() throws Exception {
@@ -1105,7 +1110,58 @@ public class PlacementJobTest {
         job.releaseResources();
     }
 
-    /** <b>Q20：RELEASE 不得把 run 级"已开工"事实与安装单元 token 一起清空。</b> */
+    /**
+     * <b>F 项：前一个单元已装成、后一个单元在收费前失败时，不得把已装成单元计进耗损。</b>
+     *
+     * <p>全仓此前对 BUILD 的 {@code counters().getLost()} 零断言。{@code unitCharged} 只表达"当前单元
+     * 已收费但尚未确认成品"，单元确认装成后必须复位；不复位时，同一段里下一个单元在 {@code chargeUnit}
+     * 之前因 {@code ADVENTURE_DENIED}（或 CONFLICT）失败，收口的 {@code knownLost += unitCharged}
+     * 会把上一个已装成单元的件数谎报成耗损。</p>
+     *
+     * <p>本夹具用两个装配单元：第 1 个（锚点 + 伙伴）付费装成，第 2 个的锚点在第 7 次
+     * {@code canEditAt} 上被拒（前 4 次来自 PREFLIGHT 两个锚点的锚 / 伙伴复检，第 5、6 次来自 APPLY
+     * 第 1 个单元，第 7 次正是 APPLY 第 2 个单元的锚点），失败发生在收费之前。</p>
+     */
+    @Test
+    public void anInstalledUnitIsNotCountedAsLostWhenTheNextUnitFailsBeforeCharging() throws Exception {
+        File dir = Files.createTempDirectory("placement-job-test").toFile();
+        ShellServer server = server("tester");
+        ShellWorld world = world(0, dir);
+        ShellPlayer player = player(server, world, "tester", 0);
+        ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
+        RecordingModeAdapter adapter = new RecordingModeAdapter();
+        adapter.denyEditAtCall = 6;
+        Item item = new Item().setUnlocalizedName("test:lost");
+        jobCostResolver = CostSeamTestBridge.resolverWithItem(item);
+        // 两个单元同段：锚点 (0,0,0) / (0,0,1)，伙伴各自 +X
+        GroupCursor groups = new GroupCursor(2, 1, 2)
+            .member(0L, 1, 0, 0, true)
+            .member(1L, -1, 0, 0, false)
+            .member(2L, 1, 0, 0, true)
+            .member(3L, -1, 0, 0, false);
+
+        BuildJob job = job(player, world, groupProjection(), groups,
+            state -> new ResolvedState(SHELL_BLOCK, 0), adapter);
+        drive(job, 64);
+
+        assertEquals("第二个单元在收费前被拒必须如实成码", Status.ADVENTURE_DENIED, recorder.status);
+        assertEquals("第一个单元已付费", 1L,
+            ((Number) readField(job, "chargedMaterials")).longValue());
+        assertEquals("已装成的单元不得被计进耗损", 0L, job.counters().getLost());
+        assertEquals("现场保留：第一个单元的两格必须留着", 2, world.blocks.size());
+        jobCostResolver = new PlacementItemCostResolver();
+        job.releaseResources();
+    }
+
+    /**
+     * <b>Q20：RELEASE 不得把 run 级"已开工"事实与安装单元 token 一起清空。</b>
+     *
+     * <p><b>为什么必须推进到 {@code DONE}</b>：{@code advanceStage} 的 do-while 在相位切换即退出
+     * （{@code while (stage == entered && …)}），而 {@code enterPhase(Stage.RELEASE)} 发生在
+     * {@code notifySegment} 内部——那一个 step 里 {@code releaseSegment()} 根本不会执行。旧写法在
+     * {@code stage} 首次等于 RELEASE 时就退出，实际只钉住"进入 RELEASE 不清"，钉不住 RELEASE 处理器
+     * （独立变异实测：把清除加回 {@code releaseSegment}，旧写法仍全绿）。</p>
+     */
     @Test
     public void releaseDoesNotClearTheStartedFact() throws Exception {
         File dir = Files.createTempDirectory("placement-job-test").toFile();
@@ -1116,12 +1172,9 @@ public class PlacementJobTest {
         BuildJob job = job(player, world, forcedProjection(), new FakeCursor(2, 2, 2),
             state -> new ResolvedState(SHELL_BLOCK, 0));
         setField(job, BuildJob.class, "stageBudgetNanos", Long.valueOf(0L));
-        for (int tick = 0; tick < 256 && !"RELEASE".equals(String.valueOf(readField(job, "stage")));
-            tick++) {
-            job.step();
-        }
+        drive(job, 512);
 
-        assertEquals("必须到达 RELEASE", "RELEASE", String.valueOf(readField(job, "stage")));
+        assertTrue("必须推进到 DONE，否则 RELEASE 处理器（releaseSegment）从未执行", isDone(job));
         assertEquals("RELEASE 不得把 run 级开工事实清空", Boolean.TRUE,
             readField(job, "worldWriteEntered"));
         job.releaseResources();
@@ -1754,8 +1807,10 @@ public class PlacementJobTest {
     /**
      * 与 {@link #job} 同形，但注入指定的裁域：装配组的"域后完整性"要靠它构造"伙伴被裁掉一半"。
      *
-     * <p>第三参只在源游标真的实现 {@link PlacementGroupSource} 时给——与生产 {@code fill} 的接线同形
-     * （移除 / 移动路径不带组语义）。</p>
+     * <p><b>本夹具自行注入组端口，不代表生产接线</b>：第三参只在源游标真的实现
+     * {@link PlacementGroupSource} 时给。生产 {@code ServerProjectionRegistry.fill} 传的是
+     * {@code transformed}，那条接线<b>没有纯 JVM 判据</b>（需要方块注册表解析原版配对），只能靠审查与
+     * 实机覆盖——把 {@code fill} 的第三参改回两参，本仓用例不会变红。此处如实登记，不写成"接线定点防线"。</p>
      */
     private BuildJob jobInScope(
         ShellPlayer player,
@@ -1841,10 +1896,14 @@ public class PlacementJobTest {
         private long bufferCap = Long.MAX_VALUE;
         /** 故意不记进容器的身份（用于构造"多条需求里有一条缺货"的场景）。 */
         private MaterialKey skippedKey;
+        /** 第几次 {@code canEditAt} 调用返回拒绝（-1 ＝ 全放行）；用于让"后一个单元"在收费前失败。 */
+        private int denyEditAtCall = -1;
+        private int editCalls;
 
         @Override
         public boolean canEditAt(EntityPlayerMP player, WorldServer world, int x, int y, int z) {
-            return true;
+            int call = editCalls++;
+            return call != denyEditAtCall;
         }
 
         @Override

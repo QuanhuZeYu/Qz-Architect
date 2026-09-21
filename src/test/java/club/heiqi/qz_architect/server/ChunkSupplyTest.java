@@ -770,8 +770,9 @@ public class ChunkSupplyTest {
      * 也必须把 {@code retiredCount} 减回去。
      *
      * <p>旧实现把刚退休的 key 记进容量 16 的 {@code recentlyRetired}，第 17 次退休把它淘汰；重登记时
-     * 找不到 key 就不再减 retired，同一列同时计 retired 与 ready。实测（20×3 选区）：
-     * {@code ready=40 retired=60 waiting=-2}，首处不一致 {@code z=2 x=0}。本条用 20 列直接压这条路径。</p>
+     * 找不到 key 就不再减 retired，同一列同时计 retired 与 ready。实测（20×3 选区、{@code total=60}）：
+     * 内部五项 {@code ready=40, retired=60, undecided=-2}（负的是内部派生量 {@code undecided}，公开
+     * {@code waiting()} 已被 {@code max(0, …)} 夹成 0），首处不一致 {@code z=2 x=0}。本条用 20 列直接压这条路径。</p>
      */
     @Test
     public void reregistrationLongAfterRetirementStillBalancesTheBuckets() {
@@ -807,6 +808,73 @@ public class ChunkSupplyTest {
         Assert.assertEquals(20L, closed.retired());
         Assert.assertEquals(0L, closed.ready());
         assertFiveBuckets(closed);
+    }
+
+    /**
+     * <b>水位列本身重登记再退休：退休计数必须回到原值（水位判定是 {@code <=}，不是 {@code <}）。</b>
+     *
+     * <p>既有"隔很久重登记"用例重登记的是第 0 列，远离水位列；把 {@link ChunkSupply#retire} 的水位判定
+     * 从 {@code order <= retiredFrontier} 改成 {@code order < retiredFrontier} 时，水位列本身走不到
+     * "填洞"分支，重登记减掉的 1 永远补不回来。五桶和式因 {@code waiting} 是派生量而看不出来
+     * （它会顶上来），因此必须直接断言 {@code retired}。</p>
+     */
+    @Test
+    public void frontierColumnRearmRestoresTheRetiredCount() {
+        FakePlatform platform = new FakePlatform();
+        ChunkSupply supply = new ChunkSupply(platform, 0, 3, 0, 0, new FakeClock());
+        platform.loaded.add(Long.valueOf(key(3, 0)));
+
+        // 只退休水位列本身（order 3）：水位推到 3，(frontier, order] 把四列全部计为 retired
+        Assert.assertEquals(ChunkSupply.Conclusion.READY, supply.demand(3, 0).conclusion());
+        supply.release(3, 0);
+        supply.retire(3, 0);
+        Assert.assertEquals(4L, supply.snapshot().retired());
+
+        // 重登记水位列本身：列从 retired 取回，retired 减 1
+        Assert.assertEquals(ChunkSupply.Conclusion.READY, supply.demand(3, 0).conclusion());
+        Assert.assertEquals(3L, supply.snapshot().retired());
+
+        // 再退休：必须回到 4（水位判定必须包含 order == retiredFrontier 这一档）
+        supply.release(3, 0);
+        supply.retire(3, 0);
+        ChunkSupply.Snapshot closed = supply.snapshot();
+        Assert.assertEquals("水位列本身的退休必须能被重登记与再退休对账", 4L, closed.retired());
+        Assert.assertEquals(0L, closed.ready());
+        assertFiveBuckets(closed);
+    }
+
+    /**
+     * <b>同列 demand → release → demand 不得把 retired 减两次（"未退休洞"去重守卫）。</b>
+     *
+     * <p>洞是集合，同一列重复登记只应让 {@code retiredCount} 减一次。去掉 {@code unretiredHoles.contains}
+     * 守卫后第二次 demand 会再减一次，内部计数变成 -1——它被 {@code snapshot()} 的夹取与 {@code waiting}
+     * 重算吸收，五桶和式照样成立，所以必须直接断言内部 {@code retiredCount}。</p>
+     */
+    @Test
+    public void repeatingTheDemandOnARetiredColumnDoesNotDecrementTwice() throws Exception {
+        FakePlatform platform = new FakePlatform();
+        ChunkSupply supply = new ChunkSupply(platform, 0, 3, 0, 0, new FakeClock());
+        platform.loaded.add(Long.valueOf(key(0, 0)));
+
+        supply.demand(0, 0);
+        supply.release(0, 0);
+        supply.retire(0, 0);
+        Assert.assertEquals(1L, supply.snapshot().retired());
+
+        // 第一次重登记：把列从 retired 取回（记一个未退休洞）
+        supply.demand(0, 0);
+        Assert.assertEquals(0L, supply.snapshot().retired());
+        supply.release(0, 0);
+
+        // 第二次重登记：同一列已在洞里，不得再减一次
+        supply.demand(0, 0);
+        Assert.assertEquals("同一列的未退休洞只能记一次", 0L, retiredCountOf(supply));
+        Assert.assertEquals("公开读数不得因内部负数而被夹成假自洽", 0L, supply.snapshot().retired());
+    }
+
+    /** 直接读内部第五桶计数：公开 {@code snapshot()} 会把负数夹成 0，掩盖重复减计。 */
+    private static long retiredCountOf(ChunkSupply supply) throws Exception {
+        return ((Number) field(supply, "retiredCount").get(supply)).longValue();
     }
 
     /** 五桶和式只是派生量（waiting 由其余桶减出），只能与"落在具体桶上"的断言一起用。 */

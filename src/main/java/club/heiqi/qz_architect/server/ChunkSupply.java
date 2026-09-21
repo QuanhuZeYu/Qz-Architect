@@ -144,9 +144,13 @@ public final class ChunkSupply {
      * {@code total} 时，{@code waiting} 被 {@code max(0, …)} 压到 0，和式随之破掉（第 82 路 F82-4
      * 实测：{@code total=1, ready=2} ⇒ 和 = 2）。那是记账已经错到无法自洽的形态——此时既不满足恒等式、
      * 也不满足「任何一项非负」之外的任何口径，函数能做的只有夹到非负并留 WARN。
-     * <b>它不是"不可达"的</b>：2B 的 retire 记账缺陷就真的走到了这里（实测 60 列：ready=40、
-     * retired=60、waiting=-2）；水位模型修好之后该缺陷不再存在，但这条夹取与 WARN 作为"记账坏了也要
-     * 看得见"的最后一道防线保留，不声称不可达。</p>
+     * <b>它不是"不可达"的</b>：2B 的 retire 记账缺陷就真的走到了这里——20×3 选区（{@code total=60}）
+     * 上内部五项为 {@code ready=40, loading=0, failed=0, retired=60, undecided=-2}（派生量
+     * {@code undecided = total - ready - loading - failed - retired} 为负）；<b>为负的是内部
+     * {@code undecided}，公开的 {@code waiting()} 已被 {@code max(0, …)} 夹成 0</b>，所以当时
+     * {@code snapshot()} 报的是 {@code ready=40, loading=0, waiting=0, failed=0, retired=60}
+     * （四个正项之和 100 > total 60，和式已破）。水位模型修好之后该缺陷不再存在，但这条夹取与 WARN 作为
+     * "记账坏了也要看得见"的最后一道防线保留，不声称不可达。</p>
      *
      * <p>全部按 long 计：世界边界可达 ±30M 格 ⇒ 选区最多 ~375 万 × ~375 万列，int 装不下（第 77 路 F7）。</p>
      */
@@ -194,8 +198,13 @@ public final class ChunkSupply {
         }
 
         /**
-         * @return 已被 {@link #retire(int, int)} 真正遗忘结算结论的区块列数（只服务放置侧有界性；
-         *         捕获侧恒为 0，见类注释与 Q23）
+         * @return 列序已越过退休水位、且当前未被重新登记的区块列数（只服务放置侧有界性；
+         *         捕获侧恒为 0，见类注释与 Q23）。
+         *
+         *         <p><b>它不等于"结算结论被真正遗忘的列数"</b>（订正）：{@link #retire(int, int)} 把
+         *         {@code (retiredFrontier, order]} 整段计入本桶，其中包含<b>从未被触碰</b>的列（内容全不
+         *         支持、因而没有自己的段）与水位推进时已结算的列；重登记会把该列从本桶取回。它只被判据
+         *         与测试消费，不上 capture HUD。</p>
          */
         public long retired() {
             return retired;
@@ -304,7 +313,8 @@ public final class ChunkSupply {
     private long loadingCount;
     private long failedCount;
     /**
-     * 已退休（结算结论被真正遗忘）的列数：第五类读数桶。
+     * 已退休的列数：第五类读数桶（语义见 {@link Snapshot#retired()}——是"列序已越过水位且当前未持有"
+     * 的列数，不是"结算结论被真正遗忘"的列数）。
      *
      * <p>它只服务放置侧有界性（{@link #retire(int, int)}）；捕获侧从不退休，因此恒为 0。</p>
      */
@@ -316,8 +326,10 @@ public final class ChunkSupply {
      * <p><b>为什么是单调水位而不是有限容量的记忆表</b>：旧实现把刚退休的 key 记进容量 16 的
      * {@code recentlyRetired}，靠"伙伴只跨正负 1 列、老 key 不可能再被登记"推断记忆够用。该推断已被
      * 证伪——朝后伙伴列（床朝北摆落在上一列）可能整行之后才被重新登记，容量 16 一淘汰，重登记就不再减
-     * {@code retiredCount}，同一列同时计 retired 与 ready，五桶恒等式被破（实测 60 列：ready=40、
-     * retired=60、waiting=-2，首处不一致 z=2 x=0）。水位 + 有界"未退休洞"不依赖有限记忆：
+     * {@code retiredCount}，同一列同时计 retired 与 ready，五桶恒等式被破。实测（20×3 选区、
+     * {@code total=60}）：内部五项为 {@code ready=40, loading=0, failed=0, retired=60, undecided=-2}
+     * （负的是内部 {@code undecided}，公开 {@code waiting()} 被夹成 0），首处不一致在 z=2 x=0。
+     * 水位 + 有界"未退休洞"不依赖有限记忆：
      * {@code retiredCount = retiredFrontier + 1 - unretiredHoles.size()}。</p>
      */
     private long retiredFrontier = -1L;
@@ -393,7 +405,8 @@ public final class ChunkSupply {
      *
      * <p><b>已被 {@link #retire(int, int)} 退休的列不在这条终态之列</b>：它的结算结论已被真正遗忘，
      * 重登记按<b>新需求</b>重新判定（这是"settled 不随已处理总列数增长"换来的代价；退休只发生在
-     * 放置侧，且只可能被相邻列紧接着重新触碰，见 retire 的推理）。</p>
+     * 放置侧）。<b>"只可能被相邻列紧接着重新触碰"的旧推断已被证伪</b>：朝后伙伴列（床朝北摆落在
+     * 上一列）可能整行之后才回来，所以重登记必须能对账——靠水位 + 未退休洞，不靠有限记忆（见 retire）。</p>
      *
      * @throws IllegalArgumentException 坐标不在本供给层的选区内
      */
@@ -524,6 +537,14 @@ public final class ChunkSupply {
      * {@code retiredCount} 减一；再次退休时填洞、计数加回。水位只前进不回退，洞的数量以当前活动窗口为界，
      * 因此既不依赖"容量 16 的记忆表"那种会被淘汰击穿的有限记忆，也不随已处理总列数增长。这正是
      * 「已释放结论表不随已处理总列数增长」与「每列只计一次」能同时成立的关键。</p>
+     *
+     * <p><b>只保证最终自洽，不保证过程中任意时刻自洽</b>（如实登记）：水位推进会把
+     * {@code (retiredFrontier, order]} 整段计入 {@code retiredCount}，若这段里还有<b>仍被持有</b>的列，
+     * 它们会在被释放前就计进 retired——此时"各桶之和"可以大于 {@code total}。最小反例：
+     * {@code demand(1,0); demand(0,0); release(1,0); retire(1,0)} ⇒ 内部 {@code ready=1}、
+     * {@code retired=2}（{@code total=2}），和 3。调用方负责不跨过仍被持有的靠前列：放置闸门的
+     * {@code releaseAll} 已按列序排序退休（批次内过程也自洽），而单列 {@code releaseColumn} 仍可能
+     * 短暂跨过；终态始终自洽（靠前列随后退休会把账补齐）。</p>
      */
     public void retire(int chunkX, int chunkZ) {
         if (chunkX < minChunkX || chunkX > maxChunkX || chunkZ < minChunkZ || chunkZ > maxChunkZ) {
@@ -742,8 +763,9 @@ public final class ChunkSupply {
      * <b>一次都没响</b>，读数带着负数一路画到了 HUD 上。每一列在任一时刻只属于一个桶，所以任何一项为负都是
      * 记账错误的确定信号。</p>
      *
-     * <p><b>它并非不可达</b>（订正）：2B 的 retire 记账缺陷在真实状态机里触发了它（60 列
-     * ready=40 / retired=60 / waiting=-2）；水位模型修好之后该路径重新闭合，但本条判据作为
+     * <p><b>它并非不可达</b>（订正）：2B 的 retire 记账缺陷在真实状态机里触发了它（20×3 选区、
+     * {@code total=60}：内部 {@code ready=40 / retired=60 / undecided=-2}，公开读数里
+     * {@code waiting} 已被夹成 0）；水位模型修好之后该路径重新闭合，但本条判据作为
      * "记账坏了也要看得见"的防线保留，不再声称"不可由状态机触发"。抽成包内可见的纯函数是为了让它
      * <b>可被独立断言</b>（否则只能靠反射注入计数才能验证判据本身，而那种用例读起来像在测私有字段）；
      * 它同时是给将来改动留的边界：谁把 {@code snapshot} 的夹取逻辑改回去，用例当场变红。</p>

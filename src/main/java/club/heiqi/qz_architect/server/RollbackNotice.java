@@ -16,15 +16,16 @@ import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.RunPhase;
  * <p><b>三种世界处置结论（{@link Kind}）加一个"无处置"存在标记</b>：回滚完成 / 回滚不完整 /
  * 中断未回滚，另有 {@link Kind#NONE} 表示"本次没有任何世界处置事件"（只携持久化健康事实，不硬套中断）。
  * MOVE / REMOVE 中止时确有还原发生，前两类对它们是真话；BUILD 自 2B 起失败与停机<b>一律保留现场、
- * 不回滚</b>，停机走 {@link Kind#INTERRUPTED_NOT_ROLLED_BACK}，而"安装已完成、只是终态保存不可靠"
- * 走 {@link Kind#NONE}。<b>不</b>为旧 {@code incomplete} 布尔做兼容读——旧字节在当前格式里没有 kind，
- * 直接按缺必需字段跳过。</p>
+ * 不回滚</b>，停机走 {@link Kind#INTERRUPTED_NOT_ROLLED_BACK}，而"作业已结束（成功或失败）、未回滚
+ * 世界，只是终态保存不可靠"走 {@link Kind#NONE}。<b>不</b>为旧 {@code incomplete} 布尔做兼容读——
+ * 旧字节在当前格式里没有 kind，直接按缺必需字段跳过。</p>
  *
  * <p><b>字段契约</b>：{@link #getRestoredBlocks()} 对回滚两类是"尝试还原的格数"，对中断未回滚是"已确认装入
  * 世界并保留的格数"——它<b>不</b>声称这些格被还原过，完整性一律由 {@link Kind} 表达，不再用裸布尔。玩家 /
  * 维度 / 作用域 / 时间保留；{@link #getOperation()} 与 {@link #getPhase()} 是这次运行的真实操作与终态相位
  * （{@link RunPhase#isTerminal()} 必须为真）；{@link #getStorageFailure()} 是独立的持久化健康事实（可空），
- * 用于"安装已经完成、但终态保存不可靠"这类没有世界处置事件的告知——此时 {@link Kind#NONE}，不硬套中断。</p>
+ * 用于"作业已结束、未发生世界回滚，但终态保存不可靠"这类没有世界处置事件的告知——此时
+ * {@link Kind#NONE}，不硬套中断（该产生点同时覆盖成功与失败两种终态，因此措辞不得断言"安装已完成"）。</p>
  */
 public final class RollbackNotice {
 

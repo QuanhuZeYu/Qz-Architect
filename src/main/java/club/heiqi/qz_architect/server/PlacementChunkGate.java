@@ -28,10 +28,13 @@ import net.minecraft.world.WorldServer;
  * 因此 {@link #open(WorldServer, PlacementBounds)}（MOVE / REMOVE 仍走它）的策略是<b>首次触碰即登记、
  * 一直持有到作业收口</b>，每列最多加载一次；代价是驻留量等于足迹本身。</p>
  *
- * <p><b>BUILD 不再走这条足迹策略</b>（2B）：{@link #openWindow(WorldServer, PlacementBounds, int)} 把
- * 驻留上限压到活动窗口列数（一个段列 + 至多一个有限伙伴列），段/列用完即
- * {@link #releaseColumn(int, int)} 归还，因此驻留量不随已处理段数增长。配置的
- * {@code maxResidentChunks} 只在 MOVE / REMOVE 的足迹路径上不生效（见 {@code open} 的 WARN）。</p>
+ * <p><b>BUILD 不再走这条足迹策略</b>（2B）：{@link #openWindow(WorldServer, PlacementBounds, int)}
+ * 传入活动窗口列数（一个段列 + 至多一个有限伙伴列），段/列用完即
+ * {@link #releaseColumn(int, int)} 归还，因此驻留量不随已处理段数增长。<b>措辞订正</b>：窗口列数经
+ * {@link ChunkSupplyLimits#withResidentCeiling(int)} 传入，而该方法<b>只会抬高</b>配置上限
+ * （默认 {@code maxResidentChunks=256}），并不会把上限压低到窗口列数——BUILD 上真正约束驻留的是
+ * "逐段归还"，不是供给层的持有限额。配置的 {@code maxResidentChunks} 在 BUILD 与 MOVE / REMOVE 的
+ * 足迹路径上都不构成有效上限（见 {@code open} / {@code openWindow} 的日志）。</p>
  *
  * <h3>为什么每次触碰都要复检</h3>
  *
@@ -200,7 +203,22 @@ final class PlacementChunkGate {
         }
 
         private void releaseAll() {
-            for (HeldDemand entry : held.values()) {
+            // **按列序（Z 外层、X 内层）排序后再 release + retire**：{@code held} 的迭代序是"首次触碰
+            // 序"，而 MOVE 的源 / 目标交替登记不是列序单调的。供给层的 {@code retire} 用单调水位记账
+            // （{@code (frontier, order]} 整段计入 retired），若先退休列序靠后的列，水位会在**过程中**
+            // 越过仍被持有的靠前列、把它们先记进 retired；终态虽仍自洽，但过程中五桶之和可以 > total
+            // （最小反例：{@code demand(1,0); demand(0,0); release(1,0); retire(1,0)} ⇒ 和 3 ≠ total 2）。
+            // 按列序退休后，水位越过时靠前的列都已归还，"过程中任意时刻"也保持自洽。
+            java.util.List<HeldDemand> ordered = new java.util.ArrayList<HeldDemand>(held.values());
+            java.util.Collections.sort(ordered, new java.util.Comparator<HeldDemand>() {
+
+                @Override
+                public int compare(HeldDemand left, HeldDemand right) {
+                    int byZ = Integer.compare(left.demand.chunkZ(), right.demand.chunkZ());
+                    return byZ != 0 ? byZ : Integer.compare(left.demand.chunkX(), right.demand.chunkX());
+                }
+            });
+            for (HeldDemand entry : ordered) {
                 supply.release(entry.demand.chunkX(), entry.demand.chunkZ());
                 // 终态兜底同样遗忘结算结论：BUILD 的 settled 必须与已处理总列数无关（2B 有界性判据）
                 supply.retire(entry.demand.chunkX(), entry.demand.chunkZ());
@@ -218,8 +236,12 @@ final class PlacementChunkGate {
     /** 足迹列数：作为供给层的驻留下限（见类注释），构造后不变。 */
     private final int columns;
     /**
-     * 驻留上限：占位（whole-footprint）模式下等于 {@link #columns}（放置路径按足迹整体驻留）；
-     * BUILD 窗口模式下取活动窗口列数，构造后不变。
+     * 传给供给层的驻留下限：占位（whole-footprint）模式下等于 {@link #columns}（放置路径按足迹整体
+     * 驻留）；BUILD 窗口模式下取活动窗口列数，构造后不变。
+     *
+     * <p><b>它是下限，不是上限</b>：{@link ChunkSupplyLimits#withResidentCeiling(int)} 只在它大于配置
+     * 值时抬高上限，因此默认配置（256）下这个值不改变任何限额；BUILD 的有界性由逐段
+     * {@code releaseColumn} 承担，而不是由这里的数字压出来。</p>
      */
     private final int residentCeiling;
     /** 前向需求侧：受理后一直在用，语义与旧实现一致。 */
@@ -282,11 +304,16 @@ final class PlacementChunkGate {
     }
 
     /**
-     * <b>BUILD 专用窗口入口</b>：驻留上限取活动窗口列数，而不是整个足迹列数。
+     * <b>BUILD 专用窗口入口</b>：把活动窗口列数作为供给层的驻留<b>下限</b>传入，而不是整个足迹列数。
      *
      * <p>BUILD 的段是「一个区块列 × 16 个 Y 层」，同一时刻只需当前段那一列（加上有限伙伴列，至多再一列），
      * 逐列释放后驻留量与已处理总段数无关。MOVE/REMOVE 继续走 {@link #open(WorldServer, PlacementBounds)}
      * 与 {@link #open(WorldServer, PlacementBounds, PlacementBounds)} 的 whole-footprint 语义。</p>
+     *
+     * <p><b>措辞订正</b>：这里的窗口列数只经 {@code withResidentCeiling} 抬高上限（默认配置 256 已高于
+     * 它，实际不生效）；BUILD 的驻留有界来自逐段 {@code releaseColumn}，不是被这个数字压住的。不把上限
+     * 真压到窗口列数是有意的：一段内可能有多个装配组、列并集超过窗口列数，压死会让第三列卡到
+     * {@code CHUNK_LOAD_TIMEOUT}。</p>
      *
      * @param windowColumns 活动窗口列数（配置下界 maxResidentChunks &ge; 2 已由配置加载校验）
      */
@@ -300,10 +327,11 @@ final class PlacementChunkGate {
         long depth = (long) maxChunkZ - (long) minChunkZ + 1L;
         long total = width * depth;
         int columns = total > Integer.MAX_VALUE ? Integer.MAX_VALUE : (int) total;
-        // 措辞按 2B 订正：BUILD 上生效的是窗口上限，足迹上限不适用
+        // 措辞订正：窗口列数只是传给供给层的驻留下限（withResidentCeiling 只抬高上限），
+        // 真正约束 BUILD 驻留的是逐段归还——不得写成"窗口把驻留上限压到 N 列"。
         QzArchitect.LOG.info(
-            "Blueprint BUILD footprint is {} chunk column(s); the activity window caps residency at {}"
-                + " column(s) and columns are released as their segments finish",
+            "Blueprint BUILD footprint is {} chunk column(s); columns are released as their segments"
+                + " finish, so residency tracks the activity window ({} column(s)) instead of the footprint",
             Integer.valueOf(columns), Integer.valueOf(windowColumns));
         return new PlacementChunkGate(
             platform, minChunkX, maxChunkX, minChunkZ, maxChunkZ, columns, Math.max(1, windowColumns));
@@ -449,6 +477,10 @@ final class PlacementChunkGate {
      * <p>释放即标记卸载，且只对本作业真正加载过、且已无其它共享持有者的列生效（世界原本加载的列一概
      * 不碰）——那是供给层与平台端口共同守的不污染纪律（见 {@code ChunkSupply#release} 与
      * {@code ChunkSupplyPlatform#releaseRetained}），本类只负责把「作业结束了」如实告诉它。</p>
+     *
+     * <p><b>退休按列序进行</b>（见 {@code DemandSide#releaseAll}）：{@code held} 的插入序不是列序，
+     * 按插入序退休会让供给层的单调水位在过程中越过仍被持有的列、把五桶读数在**过程中**记成不自洽
+     * （终态不受影响）。</p>
      */
     void releaseAll() {
         if (released) {

@@ -1470,8 +1470,10 @@ public final class ServerProjectionRegistry {
         if (storageFailure != null) {
             warnings = warnings.withStorageFailure(storageFailure);
             // Q16 / Q17：终态保存不可靠必须在终态回执**和跨会话告知**里都明确标出，不得只写日志。
-            // 安装本身已完成、世界没有被回滚，因此处置结论是 Kind.NONE（无世界处置事件），
-            // 只携持久化健康事实——绝不借用"已还原"或"中断未回滚"任何一类。
+            // 处置结论恒为 Kind.NONE（无世界处置事件），只携持久化健康事实——绝不借用"已还原"或
+            // "中断未回滚"任何一类。**它同时服务成功与失败两种终态**：BUILD 失败同样保留现场、
+            // 不回滚，因此这里不能写"安装已完成"这类只对成功成立的话（文案按此订正，见
+            // appendStorageFailureNotice 与 notice_no_disposition 词条）。
             appendStorageFailureNotice(player, projection, phase, placedBlocks, storageFailure);
         }
         RunOutcome outcome = new RunOutcome(
@@ -1867,9 +1869,14 @@ public final class ServerProjectionRegistry {
     /**
      * 终态保存不可靠时的跨会话结果告知（Q17 泛化载体的第二个真实产生点）。
      *
-     * <p>{@link RollbackNotice.Kind#NONE} 是"本次没有任何世界处置事件"的显式存在标记：安装已完成、
-     * 世界未被回滚，告知只携持久化健康事实。这正是 Q16 要求的"终态保存失败必须在终态回执和跨会话
-     * 告知明确标出持久化不可靠"里的跨会话一半。</p>
+     * <p>{@link RollbackNotice.Kind#NONE} 是"本次没有任何世界处置事件"的显式存在标记，告知只携持久化
+     * 健康事实。这正是 Q16 要求的"终态保存失败必须在终态回执和跨会话告知明确标出持久化不可靠"里的
+     * 跨会话一半。</p>
+     *
+     * <p><b>它对成功与失败两种终态都发</b>（调用点只看 {@code storageFailure} 是否存在）：BUILD 失败
+     * 同样保留现场、不回滚，所以文案里不得出现"安装已完成"这类只对成功成立的断言——词条
+     * {@code qz_architect.placement.rollback.notice_no_disposition} 因此用中性措辞（"作业已结束、
+     * 未发生世界回滚"）。{@code phase} 原样落盘，供登录侧文案与排查使用。</p>
      */
     private void appendStorageFailureNotice(
         EntityPlayerMP player,
@@ -1905,7 +1912,8 @@ public final class ServerProjectionRegistry {
      *
      * <p><b>每种世界处置各用各的文案</b>（Q17）：MOVE / REMOVE 的"已还原 / 回滚不完整"两键原义不变；
      * 中断未回滚单独一键，绝不借用"已还原"；没有世界处置事件（{@link RollbackNotice.Kind#NONE}）时
-     * 走"安装已完成、未回滚"那一键，<b>绝不</b>落到"已回滚"文案（那会输出假话）。
+     * 走"作业已结束、未回滚"那一键（<b>中性措辞</b>：Kind.NONE 的产生点同时覆盖成功与失败两种终态，
+     * 不能断言"安装已完成"），<b>绝不</b>落到"已回滚"文案（那会输出假话）。
      * {@code storageFailure} 非空时额外补一条"持久化不可靠"的独立提示——告知文字不掩盖存储故障。</p>
      */
     private static void deliverRollbackNotice(EntityPlayerMP player, RollbackNotice notice) {

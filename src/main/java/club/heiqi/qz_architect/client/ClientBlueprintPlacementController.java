@@ -1407,6 +1407,9 @@ public final class ClientBlueprintPlacementController {
     /**
      * 持久化不可靠必须显示（Q8 / Q16）：realtime 读数与可靠读数共用同一份 {@code RunWarnings}，
      * 因此 HUD 与终态行都不会对存储故障静默。
+     *
+     * <p><b>覆盖登记</b>：本方法是客户端私有静态路径（依赖客户端会话与本地化装载），纯 JVM 没有判据
+     * ——<b>仅实机覆盖</b>，本仓不为它硬凑测试。</p>
      */
     private static String storageText(RunWarnings warnings) {
         return warnings != null && warnings.isPersistentlyUnreliable()

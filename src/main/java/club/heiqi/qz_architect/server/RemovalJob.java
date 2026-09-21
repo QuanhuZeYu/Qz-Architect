@@ -98,7 +98,7 @@ final class RemovalJob implements ProjectionJob {
         DONE;
 
         /**
-         * 本相位投影到统一生命周期的哪个阶段（与建造侧 {@code BuildJob.Stage.unifiedProgress()} 同形）。
+         * 本相位投影到统一生命周期的哪个阶段（与建造侧 {@code BuildJob.progressStageOf(Stage)} 同形）。
          *
          * <p>清扫是"逐格写世界"＝ {@link BlueprintJobStage#ENCODING}；交付是收口
          * ＝ {@link BlueprintJobStage#FINALIZING}；回滚是 {@link BlueprintJobStage#ROLLING_BACK}。

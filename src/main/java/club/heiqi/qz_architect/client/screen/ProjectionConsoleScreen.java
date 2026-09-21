@@ -507,6 +507,9 @@ public final class ProjectionConsoleScreen extends McScreenBridge {
         /**
          * 持久化不可靠必须显示（Q8 / Q16）：此前服务端已接线、客户端与控制台却完全不消费，
          * "存储故障"对玩家等于静默。终态与在途读数都带 {@code RunWarnings}，两处都补上。
+         *
+         * <p><b>覆盖登记</b>：本方法是客户端私有静态路径（依赖客户端会话与本地化装载），纯 JVM 没有
+         * 判据——<b>仅实机覆盖</b>，本仓不为它硬凑测试。</p>
          */
         private static String storageText(RunWarnings warnings) {
             return warnings != null && warnings.isPersistentlyUnreliable()

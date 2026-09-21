@@ -596,10 +596,51 @@ public class PlacementPlatformWiringTest {
     }
 
     /**
+     * <b>Q11 路径兜底：占用扫描看不见、但目标路径已存在的 id 必须被跳过。</b>
+     *
+     * <p>{@code ProjectionStore.occupiedIds} 只认普通文件；一条 id 若被<b>目录</b>占住，扫描看不见它，
+     * 而 {@code ProjectionStore.save} 的 {@code REPLACE_EXISTING} 也覆盖不了目录。既有用例的"被拒档"
+     * 是普通文件，占用扫描与 {@code exists} 两条防线<b>互为遮蔽</b>——只有把两条同时去掉才会变红。
+     * 本条用一个非空目录 + 一个普通档把分配水位顶到 5，专测 {@code exists} 这一条兜底。</p>
+     */
+    @Test
+    public void createSkipsAPathThatTheOccupiedScanCannotSee() throws Exception {
+        File dir = temporaryDirectory();
+        ShellWorld world = world(0, dir);
+        ShellPlayer player = player(server("tester"), world, "tester", 0);
+        useWorldDirectory(dir);
+
+        // 分配水位：普通档 4.qzproj 扫描看得见 ⇒ nextProjectionId 从 5 起
+        Projection visible = new Projection(
+            4L, "00000000-0000-0000-0000-0000000000aa", "Tester", 0, 0, 64, 0,
+            OrthogonalTransform.identity(), null, PlacementMode.STRICT, false, qzbp(), 0L);
+        Path store = ProjectionStore.directoryOf(dir);
+        Files.createDirectories(store);
+        Files.write(store.resolve("4.qzproj"), ProjectionCodec.encode(visible));
+        // 5.qzproj 放一个非空目录：占用扫描（只认普通文件）看不见，exists 看得见
+        Path hidden = store.resolve("5.qzproj");
+        Files.createDirectories(hidden);
+        Files.write(hidden.resolve("keep.txt"), new byte[] { 1, 2, 3 });
+
+        invokeLoadProjections();
+
+        ReceiptRecorder created = new ReceiptRecorder();
+        manager().create(player, createRequest(0, false), created);
+        assertEquals("前置：新投影必须创建成功", Status.SUCCESS, created.status());
+        long id = created.receipt.getProjectionId();
+        assertTrue("新分配 id 必须跳过 exists 看得见、扫描看不见的 5，实测 " + id, id > 5L);
+        assertTrue("被目录占住的路径必须原样保留", Files.isDirectory(hidden));
+    }
+
+    /**
      * <b>§13#12：jobs 已空但仍有 dirty，必须在周期节拍到期时被 flush。</b>
      *
      * <p>旧实现 {@code onServerTick} 在 jobs 为空时整方法早退，这条路径永远走不到。同时钉住节拍：
      * 未到期不得保存（H6 的周期合并，不是每 tick 一份完整 encode + 写盘）。</p>
+     *
+     * <p><b>tick 上界写死字面量 19</b>：此前用 {@code DIRTY_FLUSH_PERIOD_TICKS - 1} 自我引用，
+     * 常量取 1 或 1000 都会通过——§10 / Q16 的"20 tick"在 JVM 层等于无判据。19 与第 20 tick 一起
+     * 双向钉住：未到期不得落盘、到期必须落盘。</p>
      */
     @Test
     public void dirtyIsFlushedOnThePeriodicBeatEvenWhenJobsAreEmpty() throws Exception {
@@ -617,7 +658,8 @@ public class PlacementPlatformWiringTest {
         projection.setState(ProjectionState.COMPLETE);
         manager().markDirty(id);
 
-        for (int tick = 0; tick < ServerProjectionRegistry.DIRTY_FLUSH_PERIOD_TICKS - 1; tick++) {
+        // 上界写死字面量 19/20，**不得引用被测常量自身**：自我引用会让常量取 1 或 1000 都通过。
+        for (int tick = 0; tick < 19; tick++) {
             manager().onServerTick(tick());
         }
         assertEquals("节拍未到不得落盘（磁盘仍是创建时的 MARKED）", ProjectionState.MARKED,
