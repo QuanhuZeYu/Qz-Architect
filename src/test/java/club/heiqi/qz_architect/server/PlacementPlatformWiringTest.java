@@ -1,5 +1,6 @@
 package club.heiqi.qz_architect.server;
 
+import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
@@ -13,7 +14,9 @@ import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
 import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.UUID;
@@ -36,6 +39,7 @@ import club.heiqi.qz_architect.blueprint.placement.PlacementBounds;
 import club.heiqi.qz_architect.blueprint.placement.PlacementMode;
 import club.heiqi.qz_architect.blueprint.projection.MaterialKey;
 import club.heiqi.qz_architect.blueprint.projection.Projection;
+import club.heiqi.qz_architect.blueprint.projection.ProjectionCodec;
 import club.heiqi.qz_architect.blueprint.projection.ProjectionState;
 import club.heiqi.qz_architect.blueprint.transform.OrthogonalTransform;
 import club.heiqi.qz_architect.integration.minecraft.BlockIdentityResolver;
@@ -118,6 +122,10 @@ public class PlacementPlatformWiringTest {
         itemRegistryBefore = itemRegistryField().get(null);
         installedRegistry = freshItemRegistry();
         setStaticField(itemRegistryField(), installedRegistry);
+        // H6 的运行期集合与节拍计数器不跨用例：否则前一个用例的 dirty / 节拍偏移会污染下一个
+        dirtyProjectionsOf(manager()).clear();
+        storageFailuresOf(manager()).clear();
+        setField(manager(), ServerProjectionRegistry.class, "ticksSinceDirtyFlush", Integer.valueOf(0));
     }
 
     /** 每个用例结束都还原静态通道、物品注册表、终态回执端口、投影表与在途执行器，避免状态串场。 */
@@ -131,6 +139,16 @@ public class PlacementPlatformWiringTest {
         jobsOf(manager()).clear();
         setField(manager(), ServerProjectionRegistry.class, "worldDirectory", worldDirectoryBefore);
         setField(manager(), ServerProjectionRegistry.class, "nextProjectionId", Long.valueOf(1L));
+        dirtyProjectionsOf(manager()).clear();
+        storageFailuresOf(manager()).clear();
+        setField(manager(), ServerProjectionRegistry.class, "ticksSinceDirtyFlush", Integer.valueOf(0));
+    }
+
+    @SuppressWarnings("unchecked")
+    private static java.util.Set<Long> dirtyProjectionsOf(ServerProjectionRegistry registry) throws Exception {
+        Field field = ServerProjectionRegistry.class.getDeclaredField("dirtyProjections");
+        field.setAccessible(true);
+        return (java.util.Set<Long>) field.get(registry);
     }
 
     /**
@@ -488,12 +506,165 @@ public class PlacementPlatformWiringTest {
             storageFailuresOf(manager()).containsKey(Long.valueOf(id)));
     }
 
+    /**
+     * <b>Q16/Q17：终态保存失败必须留下一条"无世界处置"的跨会话告知。</b>
+     *
+     * <p>安装本身已完成、世界没有被回滚，因此 kind 是 {@link RollbackNotice.Kind#NONE} 并携带
+     * storageFailure——绝不借用"已还原 / 中断未回滚"。做法：先让 create / 受理在可写目录上成立，
+     * 再把 {@code projections} 目录位置换成普通文件，于是投影落盘必失败、而告知存储仍在可写的
+     * {@code qz_architect} 下。</p>
+     */
+    @Test
+    public void aFailedTerminalSaveLeavesANoDispositionNoticeForTheNextLogin() throws Exception {
+        File dir = temporaryDirectory();
+        ShellWorld world = world(0, dir);
+        ShellPlayer player = player(server("tester"), world, "tester", 0);
+        ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
+        useWorldDirectory(dir);
+
+        ReceiptRecorder created = new ReceiptRecorder();
+        manager().create(player, createRequest(0, false), created);
+        long id = created.receipt.getProjectionId();
+        ReceiptRecorder accepted = new ReceiptRecorder();
+        manager().operate(player, OperationRequest.fill(id, 1L), accepted);
+        assertEquals("前置：填充必须被受理", Status.SUCCESS, accepted.status());
+
+        // 让投影落盘从此必失败：projections 目录位置换成普通文件
+        Path projections = ProjectionStore.directoryOf(dir);
+        File[] children = projections.toFile().listFiles();
+        if (children != null) {
+            for (File child : children) {
+                Files.delete(child.toPath());
+            }
+        }
+        Files.delete(projections);
+        assertTrue("前置：projections 位置已换成普通文件", projections.toFile().createNewFile());
+
+        for (int tick = 0; tick < 64; tick++) {
+            manager().onServerTick(tick());
+        }
+
+        List<RollbackNotice> notices = RollbackNoticeStore.read(dir);
+        assertEquals("终态保存不可靠必须留下一条跨会话告知", 1, notices.size());
+        assertEquals("无世界处置事件的结论是 Kind.NONE", RollbackNotice.Kind.NONE,
+            notices.get(0).getKind());
+        assertNotNull("告知必须携带持久化不可靠事实", notices.get(0).getStorageFailure());
+        assertFalse("无处置不得谎称回滚不完整", notices.get(0).isIncomplete());
+    }
+
     @SuppressWarnings("unchecked")
     private static java.util.Map<Long, String> storageFailuresOf(ServerProjectionRegistry registry)
         throws Exception {
         Field field = ServerProjectionRegistry.class.getDeclaredField("storageFailures");
         field.setAccessible(true);
         return (java.util.Map<Long, String>) field.get(registry);
+    }
+
+    /**
+     * <b>Q11 端到端防覆盖：被拒的旧版本档必须原路径、原字节保留，且它的 id 被占用。</b>
+     *
+     * <p>这是数据破坏级防线：{@code ProjectionStore.save} 用 {@code REPLACE_EXISTING}，若 {@code create}
+     * 复用被拒档的 id，新建投影会静默覆盖那份"我们承诺不删"的存档。既有用例只测了
+     * {@code ProjectionStore} 的 helper，没走 {@code ServerProjectionRegistry.create()} 的真实分配链。</p>
+     */
+    @Test
+    public void createNeverOverwritesARejectedProjectionFile() throws Exception {
+        File dir = temporaryDirectory();
+        ShellWorld world = world(0, dir);
+        ShellPlayer player = player(server("tester"), world, "tester", 0);
+        useWorldDirectory(dir);
+
+        Projection rejected = new Projection(
+            5L, "00000000-0000-0000-0000-0000000000aa", "Tester", 0, 0, 64, 0,
+            OrthogonalTransform.identity(), null, PlacementMode.STRICT, false, qzbp(), 0L);
+        byte[] encoded = ProjectionCodec.encode(rejected);
+        encoded[4] = 1; // magic（4 字节）之后是版本字节：改成不受支持的 v1
+        Path rejectedPath = ProjectionStore.directoryOf(dir).resolve("5.qzproj");
+        Files.createDirectories(rejectedPath.getParent());
+        Files.write(rejectedPath, encoded);
+        byte[] before = Files.readAllBytes(rejectedPath);
+
+        invokeLoadProjections();
+
+        ReceiptRecorder created = new ReceiptRecorder();
+        manager().create(player, createRequest(0, false), created);
+        assertEquals("前置：新投影必须创建成功", Status.SUCCESS, created.status());
+        long id = created.receipt.getProjectionId();
+        assertTrue("新分配 id 必须跳过被占用的 5，实测 " + id, id > 5L);
+        assertArrayEquals("被拒档必须原路径、原字节保留（不得被新 id 覆盖）",
+            before, Files.readAllBytes(rejectedPath));
+    }
+
+    /**
+     * <b>§13#12：jobs 已空但仍有 dirty，必须在周期节拍到期时被 flush。</b>
+     *
+     * <p>旧实现 {@code onServerTick} 在 jobs 为空时整方法早退，这条路径永远走不到。同时钉住节拍：
+     * 未到期不得保存（H6 的周期合并，不是每 tick 一份完整 encode + 写盘）。</p>
+     */
+    @Test
+    public void dirtyIsFlushedOnThePeriodicBeatEvenWhenJobsAreEmpty() throws Exception {
+        File dir = temporaryDirectory();
+        ShellWorld world = world(0, dir);
+        ShellPlayer player = player(server("tester"), world, "tester", 0);
+        useWorldDirectory(dir);
+
+        ReceiptRecorder created = new ReceiptRecorder();
+        manager().create(player, createRequest(0, false), created);
+        long id = created.receipt.getProjectionId();
+        assertTrue("前置：受理后没有在途作业", jobsOf(manager()).isEmpty());
+
+        Projection projection = projectionsOf(manager()).get(Long.valueOf(id));
+        projection.setState(ProjectionState.COMPLETE);
+        manager().markDirty(id);
+
+        for (int tick = 0; tick < ServerProjectionRegistry.DIRTY_FLUSH_PERIOD_TICKS - 1; tick++) {
+            manager().onServerTick(tick());
+        }
+        assertEquals("节拍未到不得落盘（磁盘仍是创建时的 MARKED）", ProjectionState.MARKED,
+            ProjectionStore.loadAll(dir).get(0).getState());
+
+        manager().onServerTick(tick());
+        assertEquals("jobs 为空但仍有 dirty 必须在节拍到期时落盘", ProjectionState.COMPLETE,
+            ProjectionStore.loadAll(dir).get(0).getState());
+        assertFalse("落盘成功后必须清 dirty",
+            dirtyProjectionsOf(manager()).contains(Long.valueOf(id)));
+    }
+
+    /**
+     * <b>Q17：每种世界处置（含"无处置"）各自映射到正确的语言键，存储健康另起一条。</b>
+     *
+     * <p>此前 {@code Kind.NONE} 被归到"已回滚"文案——一旦它有产生点就会输出"世界已回滚"的假话。
+     * 本条走真实的登录投递链，逐条断言键。</p>
+     */
+    @Test
+    public void everyDispositionDeliversItsOwnLanguageKey() throws Exception {
+        File dir = temporaryDirectory();
+        ShellServer server = server("tester");
+        ShellWorld world = world(0, dir);
+        server.overrideWorld = world;
+        ShellPlayer player = player(server, world, "tester", 0);
+        player.failChatDelivery = false;
+        useWorldDirectory(dir);
+
+        RollbackNoticeStore.append(dir, new RollbackNotice("tester", 0, 0, 64, 0, 1, 64, 1, 1L,
+            RollbackNotice.Kind.ROLLBACK_COMPLETE, Operation.REMOVE, RunPhase.CANCELLED, null, 1L));
+        RollbackNoticeStore.append(dir, new RollbackNotice("tester", 0, 0, 64, 0, 1, 64, 1, 1L,
+            RollbackNotice.Kind.ROLLBACK_INCOMPLETE, Operation.MOVE, RunPhase.FAILED, null, 2L));
+        RollbackNoticeStore.append(dir, new RollbackNotice("tester", 0, 0, 64, 0, 1, 64, 1, 5L,
+            RollbackNotice.Kind.INTERRUPTED_NOT_ROLLED_BACK, Operation.FILL, RunPhase.INTERRUPTED,
+            null, 3L));
+        RollbackNoticeStore.append(dir, new RollbackNotice("tester", 0, 0, 64, 0, 1, 64, 1, 7L,
+            RollbackNotice.Kind.NONE, Operation.FILL, RunPhase.DONE, "disk full", 4L));
+
+        manager().onPlayerLoggedIn(new PlayerEvent.PlayerLoggedInEvent(player));
+
+        assertEquals(Arrays.asList(
+            "qz_architect.placement.rollback.notice",
+            "qz_architect.placement.rollback.notice_incomplete",
+            "qz_architect.placement.rollback.notice_interrupted",
+            "qz_architect.placement.rollback.notice_no_disposition",
+            "qz_architect.placement.rollback.notice_storage"), player.chatKeys);
+        assertTrue("投递成功必须取走留痕", RollbackNoticeStore.read(dir).isEmpty());
     }
 
     /**
@@ -529,29 +700,30 @@ public class PlacementPlatformWiringTest {
     }
 
     /**
-     * <b>旧存档补算世界范围并写回</b>：{@code VERSION 2} 之前没有这一项，载入时必须按投影自己的参数
-     * 算一次并落盘。
+     * <b>bounds 未知的投影载入时补算世界范围并写回</b>：{@code hasBox == 0} 是<b>当前格式</b>
+     * （VERSION 2）域内的合法状态（蓝图读不回来 / 受理时未算出），与旧档无关（Q3）；载入时必须按投影
+     * 自己的参数算一次并落盘。
      *
-     * <p>不补算的后果是升级后所有老投影在世界里都没有框——而它们恰恰是玩家已经建了一半的东西；
+     * <p>不补算的后果是这些投影在世界里都没有框——而它们恰恰可能是玩家已经建了一半的东西；
      * 不写回则每次启动都要为每份投影重解一次 qzbp（几十 MB 级）。</p>
      *
      * <p>用反射直调 {@code loadProjections} 的理由与 {@code interruptedBuildsAreResetToMarkedOnLoad} 同。</p>
      */
     @Test
-    public void loadingBackfillsTheWorldBoxOfOlderSaves() throws Exception {
+    public void loadingBackfillsTheWorldBoxOfAProjectionWithUnknownBounds() throws Exception {
         File dir = temporaryDirectory();
-        Projection legacy = new Projection(
+        Projection unbounded = new Projection(
             7L, "00000000-0000-0000-0000-0000000000aa", "Tester", 0, 10, 64, -20,
             OrthogonalTransform.identity(), null, PlacementMode.STRICT, false, qzbp(), 0L);
-        assertNull("前置：旧档里的投影没有世界范围", legacy.getBounds());
-        assertTrue("前置：磁盘上要有一份说不上范围的投影", ProjectionStore.save(dir, legacy));
+        assertNull("前置：这份投影没有世界范围（当前格式的合法状态）", unbounded.getBounds());
+        assertTrue("前置：磁盘上要有一份说不上范围的投影", ProjectionStore.save(dir, unbounded));
         useWorldDirectory(dir);
 
         invokeLoadProjections();
 
         Projection loaded = projectionsOf(manager()).get(Long.valueOf(7L));
         assertNotNull("投影必须被装载", loaded);
-        assertNotNull("旧档载入必须补算出世界范围，否则升级后老投影在世界里没有框", loaded.getBounds());
+        assertNotNull("载入必须补算出世界范围，否则这份投影在世界里没有框", loaded.getBounds());
         assertEquals("补算的锚点就是投影自己的锚点（无层规格时偏移为 0）", 10, loaded.getBounds().minX());
         assertEquals(64, loaded.getBounds().minY());
         assertEquals(-20, loaded.getBounds().minZ());
@@ -2836,6 +3008,10 @@ public class PlacementPlatformWiringTest {
 
         private String name;
         private UUID id;
+        /** 收到的本地化键（Q17：三种世界处置 + 无处置 + 存储健康各自映射到哪一键）。 */
+        private java.util.List<String> chatKeys;
+        /** 是否让聊天投递失败；默认 true —— 既有用例靠空壳 NPE 制造"投递失败"。 */
+        private boolean failChatDelivery = true;
 
         private ShellPlayer() {
             super(null, null, null, null);
@@ -2849,6 +3025,18 @@ public class PlacementPlatformWiringTest {
         @Override
         public UUID getUniqueID() {
             return id;
+        }
+
+        @Override
+        public void addChatComponentMessage(net.minecraft.util.IChatComponent component) {
+            if (chatKeys != null) {
+                chatKeys.add(component instanceof net.minecraft.util.ChatComponentTranslation
+                    ? ((net.minecraft.util.ChatComponentTranslation) component).getKey()
+                    : component.getUnformattedText());
+            }
+            if (failChatDelivery) {
+                throw new NullPointerException("simulated chat delivery failure");
+            }
         }
     }
 
@@ -2929,6 +3117,7 @@ public class PlacementPlatformWiringTest {
         ShellPlayer player = shell(ShellPlayer.class);
         player.name = name;
         player.id = UUID.nameUUIDFromBytes(name.getBytes("UTF-8"));
+        player.chatKeys = new ArrayList<String>();
         setField(player, Entity.class, "worldObj", world);
         setField(player, Entity.class, "dimension", Integer.valueOf(dimension));
         setField(player, Entity.class, "isDead", Boolean.FALSE);

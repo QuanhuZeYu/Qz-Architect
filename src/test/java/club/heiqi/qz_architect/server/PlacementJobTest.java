@@ -33,6 +33,7 @@ import club.heiqi.qz_architect.blueprint.model.CubicCell;
 import club.heiqi.qz_architect.blueprint.model.PaletteIdVolume;
 import club.heiqi.qz_architect.blueprint.placement.PlacementBounds;
 import club.heiqi.qz_architect.blueprint.placement.PlacementCursorSource;
+import club.heiqi.qz_architect.blueprint.placement.PlacementGroupSource;
 import club.heiqi.qz_architect.blueprint.placement.PlacementMode;
 import club.heiqi.qz_architect.blueprint.placement.PlacementSlot;
 import club.heiqi.qz_architect.blueprint.placement.PlacementScope;
@@ -936,6 +937,228 @@ public class PlacementJobTest {
     }
 
     /**
+     * <b>域内完整组正常成组：锚点先写、整组一次收费、两格都装成。</b>
+     *
+     * <p>接线前 {@code ScopedPlacementCursor} 的 groupSource 恒 null，{@code groupOf()} 恒 none、
+     * {@code isGroupComplete()} 恒 true——组语义整条走不到，本条与后面三条是它的定点防线。</p>
+     */
+    @Test
+    public void aCompleteFiniteGroupInstallsBothMembersWithOneCharge() throws Exception {
+        File dir = Files.createTempDirectory("placement-job-test").toFile();
+        ShellServer server = server("tester");
+        ShellWorld world = world(0, dir);
+        ShellPlayer player = player(server, world, "tester", 0);
+        ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
+        RecordingModeAdapter adapter = new RecordingModeAdapter();
+        Item item = new Item().setUnlocalizedName("test:group");
+        jobCostResolver = CostSeamTestBridge.resolverWithItem(item);
+        // 一对成员：规范锚点在 z=15（下半/脚部），伙伴在 z=16
+        GroupCursor groups = new GroupCursor(1, 1, 32)
+            .member(15L, 0, 0, 1, true)
+            .member(16L, 0, 0, -1, false);
+
+        BuildJob job = job(player, world, groupProjection(), groups,
+            state -> new ResolvedState(SHELL_BLOCK, 0), adapter);
+        drive(job, 64);
+
+        assertEquals("完整组必须成功收口", Status.SUCCESS, recorder.status);
+        assertEquals("整组两格都必须写下去", 2, world.blocks.size());
+        assertEquals("锚点先写", "0,64,15", world.writeOrder.get(0));
+        assertEquals("伙伴后写", "0,64,16", world.writeOrder.get(1));
+        assertEquals("整组只收一次费（成本所有者 = 规范锚点）", 1L,
+            ((Number) readField(job, "chargedMaterials")).longValue());
+        assertEquals("两段合计只记锚点一份（伙伴自身不得另收）", 1L, adapter.escrowedTotal);
+        assertEquals("整组两格都即时确认安装成功", 2L,
+            ((Number) readField(job, "placedBlocks")).longValue());
+        jobCostResolver = new PlacementItemCostResolver();
+        job.releaseResources();
+    }
+
+    /** <b>裁域裁掉一半：STRICT 必须硬失败，绝不写半组。</b> */
+    @Test
+    public void aGroupCutByTheScopeFailsHardInStrictModeWithoutWritingHalf() throws Exception {
+        File dir = Files.createTempDirectory("placement-job-test").toFile();
+        ShellServer server = server("tester");
+        ShellWorld world = world(0, dir);
+        ShellPlayer player = player(server, world, "tester", 0);
+        ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
+        RecordingModeAdapter adapter = new RecordingModeAdapter();
+        GroupCursor groups = new GroupCursor(1, 1, 32)
+            .member(15L, 0, 0, 1, true)
+            .member(16L, 0, 0, -1, false);
+
+        // 裁域只覆盖 source z=0..15：锚点在域内、伙伴（z=16）被裁掉 ⇒ 组不完整
+        BuildJob job = jobInScope(player, world, groupProjection(), groups,
+            PlacementScope.full(1, 1, 16), state -> new ResolvedState(SHELL_BLOCK, 0), adapter);
+        drive(job, 64);
+
+        assertEquals("STRICT 下裁域残缺组必须硬失败", Status.UNSUPPORTED_TRANSFORM, recorder.status);
+        assertEquals("失败发生在段级准备相位", "PREFLIGHT", String.valueOf(readField(job, "failureStage")));
+        assertEquals("绝不写半组", 0, world.blocks.size());
+        job.releaseResources();
+    }
+
+    /** <b>裁域裁掉一半：宽松模式整组跳过并计数，仍不写半组。</b> */
+    @Test
+    public void aGroupCutByTheScopeIsSkippedWholeInWeakMode() throws Exception {
+        File dir = Files.createTempDirectory("placement-job-test").toFile();
+        ShellServer server = server("tester");
+        ShellWorld world = world(0, dir);
+        ShellPlayer player = player(server, world, "tester", 0);
+        ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
+        RecordingModeAdapter adapter = new RecordingModeAdapter();
+        GroupCursor groups = new GroupCursor(1, 1, 32)
+            .member(15L, 0, 0, 1, true)
+            .member(16L, 0, 0, -1, false);
+
+        BuildJob job = jobInScope(player, world, weakProjection(), groups,
+            PlacementScope.full(1, 1, 16), state -> new ResolvedState(SHELL_BLOCK, 0), adapter);
+        drive(job, 64);
+
+        assertTrue("作业必须终结", isDone(job));
+        assertNull("整组跳过不构成硬失败", readField(job, "failureStatus"));
+        assertEquals("整组跳过必须计数", 1L, ((Number) readField(job, "skippedGroups")).longValue());
+        assertEquals("绝不写半组", 0, world.blocks.size());
+        // §5：有跳过事实的轮次不得误归"无内容 DONE"，必须是 COMPLETE_WITH_SKIPS
+        assertEquals("有跳过事实应报 COMPLETE_WITH_SKIPS", RunPhase.COMPLETE_WITH_SKIPS, recorder.phase);
+        job.releaseResources();
+    }
+
+    /**
+     * <b>朝后伙伴跨列（玩家朝北摆床）：伙伴列必须在 RELEASE 归还，窗口不得随已处理列数增长。</b>
+     *
+     * <p>伙伴偏移可为 -Z，于是伙伴落在<b>上一列</b>——那一列早已 release + retire，重新登记后若不归还，
+     * 直到整轮 releaseAll 才释放，{@code outstandingDemands} 随列数单调增长（审核实测 4×4=16 列 ⇒ 12）。
+     * 本条用四列、每列一个朝后伙伴，逐 tick 观测供给层：登记列数 ≤ 活动窗口，且五桶恒等式始终成立。</p>
+     */
+    @Test
+    public void backwardPartnerColumnsAreReleasedAndTheWindowStaysBounded() throws Exception {
+        File dir = Files.createTempDirectory("placement-job-test").toFile();
+        ShellServer server = server("tester");
+        ShellWorld world = world(0, dir);
+        ShellPlayer player = player(server, world, "tester", 0);
+        ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
+        // 四列（z = 0..63）：每列边界（z=16/32/48）放一个朝后床锚点，伙伴落在上一列（z=15/31/47）
+        GroupCursor groups = new GroupCursor(1, 1, 64)
+            .member(16L, 0, 0, -1, true)
+            .member(15L, 0, 0, 1, false)
+            .member(32L, 0, 0, -1, true)
+            .member(31L, 0, 0, 1, false)
+            .member(48L, 0, 0, -1, true)
+            .member(47L, 0, 0, 1, false);
+
+        BuildJob job = job(player, world, groupProjection(), groups,
+            state -> new ResolvedState(SHELL_BLOCK, 0));
+
+        int windowColumns = ((Number) readField(job, "windowColumns")).intValue();
+        int maxOutstanding = 0;
+        for (int tick = 0; tick < 512 && !isDone(job); tick++) {
+            job.step();
+            maxOutstanding = Math.max(maxOutstanding, outstandingDemands(job));
+            ChunkSupply.Snapshot snapshot = supplySnapshot(job);
+            assertEquals("五桶之和必须恒等于选区列数", snapshot.total(),
+                snapshot.ready() + snapshot.loading() + snapshot.waiting()
+                    + snapshot.failed() + snapshot.retired());
+            assertTrue("任何一桶都不可能为负，实测 " + snapshot, snapshot.waiting() >= 0L);
+        }
+
+        assertTrue("作业必须在有限 tick 内终结", isDone(job));
+        assertTrue("窗口列数必须有界", windowColumns <= 2);
+        assertTrue("朝后伙伴列必须被归还：登记列数不得超过活动窗口，实测 " + maxOutstanding,
+            maxOutstanding <= windowColumns);
+        assertEquals("作业结束后不得留下任何登记列", 0, outstandingDemands(job));
+        assertEquals("三组都装成", 6, world.blocks.size());
+        job.releaseResources();
+    }
+
+    /**
+     * <b>付费单元的幂等：APPLY 已写、FINALIZE 再动手，每单元也只收一次费。</b>
+     *
+     * <p>既有"APPLY 已写、FINALIZE 再动手"的用例用默认免费 resolver，{@code chargeToken} 守卫根本没走到。
+     * 本条注入付费物品：断言每单元恰 1 件、终态仍是原始硬失败码（不得退化成 NOT_ENOUGH_ITEMS）。</p>
+     */
+    @Test
+    public void aPaidUnitIsChargedOnceEvenWhenFinalizeWritesAgain() throws Exception {
+        File dir = Files.createTempDirectory("placement-job-test").toFile();
+        ShellServer server = server("tester");
+        ShellWorld world = world(0, dir);
+        world.ignoreMetadata = true;
+        ShellPlayer player = player(server, world, "tester", 0);
+        ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
+        RecordingModeAdapter adapter = new RecordingModeAdapter();
+        Item item = new Item().setUnlocalizedName("test:paid");
+        jobCostResolver = CostSeamTestBridge.resolverWithItem(item);
+        BuildJob job = job(player, world, forcedProjection(), new FakeCursor(2, 2, 2),
+            state -> new ResolvedState(SHELL_BLOCK, 1), adapter);
+
+        drive(job, 64);
+
+        assertEquals("APPLY 已写、FINALIZE 再动手：终态仍是原始硬失败码", Status.PLACEMENT_FAILED,
+            recorder.status);
+        assertFalse("不得退化成 NOT_ENOUGH_ITEMS（token 守卫必须让 FINALIZE 不再收费）",
+            recorder.status == Status.NOT_ENOUGH_ITEMS);
+        assertEquals("八格各收一次费；FINALIZE 不得再收一次", 8L,
+            ((Number) readField(job, "chargedMaterials")).longValue());
+        assertEquals("失败保留现场：APPLY 写的八格必须留着", 8, world.blocks.size());
+        assertEquals("失败发生在终局化相位", "FINALIZE", String.valueOf(readField(job, "failureStage")));
+        jobCostResolver = new PlacementItemCostResolver();
+        job.releaseResources();
+    }
+
+    /** <b>Q20：RELEASE 不得把 run 级"已开工"事实与安装单元 token 一起清空。</b> */
+    @Test
+    public void releaseDoesNotClearTheStartedFact() throws Exception {
+        File dir = Files.createTempDirectory("placement-job-test").toFile();
+        ShellServer server = server("tester");
+        ShellWorld world = world(0, dir);
+        ShellPlayer player = player(server, world, "tester", 0);
+        ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
+        BuildJob job = job(player, world, forcedProjection(), new FakeCursor(2, 2, 2),
+            state -> new ResolvedState(SHELL_BLOCK, 0));
+        setField(job, BuildJob.class, "stageBudgetNanos", Long.valueOf(0L));
+        for (int tick = 0; tick < 256 && !"RELEASE".equals(String.valueOf(readField(job, "stage")));
+            tick++) {
+            job.step();
+        }
+
+        assertEquals("必须到达 RELEASE", "RELEASE", String.valueOf(readField(job, "stage")));
+        assertEquals("RELEASE 不得把 run 级开工事实清空", Boolean.TRUE,
+            readField(job, "worldWriteEntered"));
+        job.releaseResources();
+    }
+
+    /**
+     * <b>Q20：接管相位由"首个世界调用点之前置真的单调事实"决定——写前 CANCELLED、写后 INTERRUPTED。</b>
+     *
+     * <p>判据不能用阶段名或 placed&gt;0：API 可能已造成副作用却没有确认成品。</p>
+     */
+    @Test
+    public void abortPhaseIsCancelledBeforeAnyWriteAndInterruptedAfter() throws Exception {
+        File dir = Files.createTempDirectory("placement-job-test").toFile();
+        ShellServer server = server("tester");
+        ShellWorld world = world(0, dir);
+        ShellPlayer player = player(server, world, "tester", 0);
+        ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
+
+        BuildJob before = job(player, world, forcedProjection(), new FakeCursor(2, 2, 2),
+            state -> new ResolvedState(SHELL_BLOCK, 0));
+        before.step();
+        assertEquals("前置：还没调用过世界 API", Boolean.FALSE, readField(before, "worldWriteEntered"));
+        assertEquals("写前接管是 CANCELLED", RunPhase.CANCELLED, before.abortPhase());
+        before.releaseResources();
+
+        BuildJob after = job(player, world, forcedProjection(), new FakeCursor(2, 2, 2),
+            state -> new ResolvedState(SHELL_BLOCK, 0));
+        for (int tick = 0; tick < 64 && !Boolean.TRUE.equals(readField(after, "worldWriteEntered"));
+            tick++) {
+            after.step();
+        }
+        assertEquals("前置：已经调用过世界 API", Boolean.TRUE, readField(after, "worldWriteEntered"));
+        assertEquals("写后接管是 INTERRUPTED", RunPhase.INTERRUPTED, after.abortPhase());
+        after.releaseResources();
+    }
+
+    /**
      * <b>失败现场采集自己出错（Exception 面）时，根因一个字段都不能丢</b>。
      *
      * <p>现场摘要要读世界（可能触发区块加载、实体 NBT 反序列化），这条路径上的失败与"放置失败"是两回事：
@@ -1323,6 +1546,85 @@ public class PlacementJobTest {
         }
     }
 
+    /**
+     * 有限装配组替身：在目标局部坐标下给出伙伴偏移，并回答规范锚点。
+     *
+     * <p>它让"整组语义"在纯 JVM 里可达——核心 {@link ScopedPlacementCursor} 只依赖
+     * {@link PlacementGroupSource} 端口，不需要方块注册表；Q14 的 kind 白名单仍由平台侧完成。</p>
+     */
+    private static final class GroupCursor implements PlacementCursorSource, PlacementGroupSource {
+
+        private final long sizeX;
+        private final long sizeY;
+        private final long sizeZ;
+        private final Map<Long, int[]> offsets = new java.util.HashMap<Long, int[]>();
+        private final Set<Long> anchors = new HashSet<Long>();
+
+        private GroupCursor(long sizeX, long sizeY, long sizeZ) {
+            this.sizeX = sizeX;
+            this.sizeY = sizeY;
+            this.sizeZ = sizeZ;
+        }
+
+        /** 登记一个成员：偏移是本格目标局部坐标下相对伙伴的偏移。 */
+        private GroupCursor member(long index, int dx, int dy, int dz, boolean anchor) {
+            offsets.put(Long.valueOf(index), new int[] { dx, dy, dz });
+            if (anchor) {
+                anchors.add(Long.valueOf(index));
+            }
+            return this;
+        }
+
+        @Override
+        public TransformedDimensions getDimensions() {
+            return new TransformedDimensions(sizeX, sizeY, sizeZ);
+        }
+
+        @Override
+        public long getVolume() {
+            return sizeX * sizeY * sizeZ;
+        }
+
+        @Override
+        public long localX(long index) {
+            return index % sizeX;
+        }
+
+        @Override
+        public long localZ(long index) {
+            return (index / sizeX) % sizeZ;
+        }
+
+        @Override
+        public long localY(long index) {
+            return index / (sizeX * sizeZ);
+        }
+
+        @Override
+        public PlacementSlot get(long index) {
+            // 组员给"有内容"的目标状态，其余格给空状态：非强制投影下空网格子按"已匹配"跳过，
+            // 于是断言只落在组本身（写了几格、收几次费）。
+            if (offsets.containsKey(Long.valueOf(index))) {
+                return PlacementSlot.supported(
+                    BlueprintState.content(ContentId.parse("qz_architect:group_probe"), new ContentId[0],
+                        new club.heiqi.qz_architect.blueprint.model.StateValue[0]),
+                    null);
+            }
+            return PlacementSlot.supported(BlueprintState.empty(), null);
+        }
+
+        @Override
+        public int[] targetPartnerOffset(long targetLinearIndex) {
+            int[] offset = offsets.get(Long.valueOf(targetLinearIndex));
+            return offset == null ? null : offset.clone();
+        }
+
+        @Override
+        public boolean isCanonicalAnchor(long targetLinearIndex) {
+            return anchors.contains(Long.valueOf(targetLinearIndex));
+        }
+    }
+
     /** 强制模式投影：空状态也会被真的写下去。 */
     private static Projection forcedProjection() {
         return projection(12L, true, allAirBlueprintQuietly(16));
@@ -1418,15 +1720,7 @@ public class PlacementJobTest {
                 fakeCursor.getDimensions().getSizeX(),
                 fakeCursor.getDimensions().getSizeY(),
                 fakeCursor.getDimensions().getSizeZ());
-            ScopedPlacementCursor cursor = new ScopedPlacementCursor(fakeCursor, fakeScope);
-            PlacementBounds bounds = PlacementBounds.at(
-                0, 64, 0, cursor.getDimensions().getSizeX(), cursor.getDimensions().getSizeY(),
-                cursor.getDimensions().getSizeZ());
-            // 运行身份只用于观测归属，纯 JVM 用例给一个固定值即可（attempt 必须为正、operation 必须是已知码）
-            return new BuildJob(player, projection, world, cursor, bounds,
-                runIdentity(projection), OBSERVATIONS, FAKE_IDENTITY, resolver,
-                new MinecraftTileEntityDataAdapter(), modeAdapter,
-                jobCostResolver, escrowPort(player, modeAdapter), recorder);
+            return jobInScope(player, world, projection, fakeCursor, fakeScope, resolver, modeAdapter);
         }
         Blueprint blueprint = club.heiqi.qz_architect.blueprint.placement.PlacementBlueprints
             .decode(projection.getQzbp(), club.heiqi.qz_architect.integration.ServerPlacementConfig.decodePolicy());
@@ -1455,6 +1749,45 @@ public class PlacementJobTest {
             jobCostResolver,
             escrowPort(player, modeAdapter),
             recorder);
+    }
+
+    /**
+     * 与 {@link #job} 同形，但注入指定的裁域：装配组的"域后完整性"要靠它构造"伙伴被裁掉一半"。
+     *
+     * <p>第三参只在源游标真的实现 {@link PlacementGroupSource} 时给——与生产 {@code fill} 的接线同形
+     * （移除 / 移动路径不带组语义）。</p>
+     */
+    private BuildJob jobInScope(
+        ShellPlayer player,
+        ShellWorld world,
+        Projection projection,
+        PlacementCursorSource fakeCursor,
+        PlacementScope scope,
+        PlacementStateResolver resolver,
+        PlacementModeAdapter modeAdapter) throws Exception {
+        PlacementGroupSource groups = fakeCursor instanceof PlacementGroupSource
+            ? (PlacementGroupSource) fakeCursor : null;
+        ScopedPlacementCursor cursor = new ScopedPlacementCursor(fakeCursor, scope, groups);
+        PlacementBounds bounds = PlacementBounds.at(
+            0, 64, 0, cursor.getDimensions().getSizeX(), cursor.getDimensions().getSizeY(),
+            cursor.getDimensions().getSizeZ());
+        // 运行身份只用于观测归属，纯 JVM 用例给一个固定值即可（attempt 必须为正、operation 必须是已知码）
+        return new BuildJob(player, projection, world, cursor, bounds,
+            runIdentity(projection), OBSERVATIONS, FAKE_IDENTITY, resolver,
+            new MinecraftTileEntityDataAdapter(), modeAdapter,
+            jobCostResolver, escrowPort(player, modeAdapter), recorder);
+    }
+
+    /** 宽松（SKIP_UNPLACEABLE）投影：用于"整组跳过而非硬失败"的判据。 */
+    private static Projection weakProjection() {
+        return new Projection(14L, "00000000-0000-0000-0000-0000000000aa", "Tester", 0, 0, 64, 0,
+            OrthogonalTransform.identity(), null, PlacementMode.SKIP_UNPLACEABLE, false,
+            allAirBlueprintQuietly(16), 0L);
+    }
+
+    /** 非强制投影：只有组员（有内容）需要写，空网格子按"已匹配"跳过。 */
+    private static Projection groupProjection() {
+        return projection(13L, false, allAirBlueprintQuietly(16));
     }
 
     private static Projection blueprintProjection(byte[] qzbp) {
@@ -1502,6 +1835,8 @@ public class PlacementJobTest {
 
         private int escrowCalls;
         private MaterialRequirements escrowed;
+        /** 所有 escrow 调用携带的需求件数之和（多段时逐段累加；末次调用可能只带空需求）。 */
+        private long escrowedTotal;
         /** 每个身份最多记进容器的量（用于构造"收口时容器不足"的场景）。 */
         private long bufferCap = Long.MAX_VALUE;
         /** 故意不记进容器的身份（用于构造"多条需求里有一条缺货"的场景）。 */
@@ -1519,6 +1854,7 @@ public class PlacementJobTest {
             final MaterialBuffer buffer) {
             escrowCalls++;
             escrowed = required;
+            escrowedTotal += required.getTotalCount();
             final List<MaterialKey> keys = new ArrayList<MaterialKey>();
             final List<Long> amounts = new ArrayList<Long>();
             for (MaterialRequirements.Entry entry : required.entries()) {
@@ -1578,6 +1914,26 @@ public class PlacementJobTest {
         return field(target.getClass(), name).get(target);
     }
 
+    /**
+     * 读作业的活动窗口里当前还登记着的区块列数（有界性的直接观测点）。
+     *
+     * <p>走反射而不是给生产加访问器：这是测试侧对生产私有结构的观测，不引入测试专用接缝。</p>
+     */
+    private static int outstandingDemands(BuildJob job) throws Exception {
+        Object gate = readField(job, "chunks");
+        Object forward = readField(gate, "forward");
+        Object supply = readField(forward, "supply");
+        return ((Number) supply.getClass().getMethod("outstandingDemands").invoke(supply)).intValue();
+    }
+
+    /** 同上：读供给层的五桶读数，用来在真实作业路径上钉住"各桶之和 == 选区列数"。 */
+    private static ChunkSupply.Snapshot supplySnapshot(BuildJob job) throws Exception {
+        Object gate = readField(job, "chunks");
+        Object forward = readField(gate, "forward");
+        Object supply = readField(forward, "supply");
+        return (ChunkSupply.Snapshot) supply.getClass().getMethod("snapshot").invoke(supply);
+    }
+
     // ------------------------------------------------------------------ 空壳
 
     public static final class ShellBlock extends Block {
@@ -1610,6 +1966,8 @@ public class PlacementJobTest {
         private Runnable onBlockAccess;
         /** 读实体要抛的异常；null 表示正常返回 null（诊断故障面：Exception 与 Error 都要能压）。 */
         private Throwable tileEntityReadFailure;
+        /** 写入顺序（"锚点先写"这类顺序判据靠它；null 时只记账不记序）。 */
+        private java.util.List<String> writeOrder;
 
         private ShellWorld() {
             super(null, null, "", 0, null, null);
@@ -1695,6 +2053,9 @@ public class PlacementJobTest {
             }
             blocks.put(at(x, y, z), block);
             metadata.put(at(x, y, z), Integer.valueOf(ignoreMetadata ? 0 : meta));
+            if (writeOrder != null) {
+                writeOrder.add(at(x, y, z));
+            }
         }
 
         @Override
@@ -1847,6 +2208,7 @@ public class PlacementJobTest {
         world.air = true;
         world.blocks = new java.util.HashMap<String, Block>();
         world.metadata = new java.util.HashMap<String, Integer>();
+        world.writeOrder = new java.util.ArrayList<String>();
         ShellProvider provider = new ShellProvider();
         provider.dimensionId = dimension;
         setField(world, World.class, "provider", provider);

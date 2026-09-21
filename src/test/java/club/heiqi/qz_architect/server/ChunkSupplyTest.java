@@ -765,6 +765,50 @@ public class ChunkSupplyTest {
         assertFiveBuckets(reregistered);
     }
 
+    /**
+     * <b>退休记忆不能是有限容量表</b>：一列退休、隔了超过旧容量（16）次退休之后再重新登记，
+     * 也必须把 {@code retiredCount} 减回去。
+     *
+     * <p>旧实现把刚退休的 key 记进容量 16 的 {@code recentlyRetired}，第 17 次退休把它淘汰；重登记时
+     * 找不到 key 就不再减 retired，同一列同时计 retired 与 ready。实测（20×3 选区）：
+     * {@code ready=40 retired=60 waiting=-2}，首处不一致 {@code z=2 x=0}。本条用 20 列直接压这条路径。</p>
+     */
+    @Test
+    public void reregistrationLongAfterRetirementStillBalancesTheBuckets() {
+        FakePlatform platform = new FakePlatform();
+        ChunkSupply supply = new ChunkSupply(platform, 0, 19, 0, 0, new FakeClock());
+        for (int x = 0; x < 20; x++) {
+            platform.loaded.add(Long.valueOf(key(x, 0)));
+        }
+
+        // 每列依次 demand → release → retire：水位推进到 19，20 列全部计为 retired
+        for (int x = 0; x < 20; x++) {
+            Assert.assertEquals(ChunkSupply.Conclusion.READY, supply.demand(x, 0).conclusion());
+            supply.release(x, 0);
+            supply.retire(x, 0);
+        }
+        ChunkSupply.Snapshot retired = supply.snapshot();
+        Assert.assertEquals(20L, retired.retired());
+        Assert.assertEquals(0L, retired.ready());
+        assertFiveBuckets(retired);
+
+        // 第 0 列在第 1..19 列之前退休：旧的容量 16 记忆表早已把它淘汰。重新登记必须把列从 retired 取回。
+        ChunkSupply.Demand again = supply.demand(0, 0);
+        Assert.assertEquals(ChunkSupply.Conclusion.READY, again.conclusion());
+        ChunkSupply.Snapshot reregistered = supply.snapshot();
+        Assert.assertEquals("重登记必须把列从 retired 取回，不得与其它桶重复计数", 19L, reregistered.retired());
+        Assert.assertEquals(1L, reregistered.ready());
+        assertFiveBuckets(reregistered);
+
+        // 再次释放 + 退休：洞被填回，计数回到 20
+        supply.release(0, 0);
+        supply.retire(0, 0);
+        ChunkSupply.Snapshot closed = supply.snapshot();
+        Assert.assertEquals(20L, closed.retired());
+        Assert.assertEquals(0L, closed.ready());
+        assertFiveBuckets(closed);
+    }
+
     /** 五桶和式只是派生量（waiting 由其余桶减出），只能与"落在具体桶上"的断言一起用。 */
     private static void assertFiveBuckets(ChunkSupply.Snapshot snapshot) {
         Assert.assertEquals("五桶之和必须恒等于总列数", snapshot.total(),

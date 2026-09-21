@@ -780,7 +780,7 @@ final class MovingJob implements ProjectionJob {
 
     /**
      * 接管中止与停机放弃的统一收口：{@code settle} 失败不得穿透——穿透会把调用方的操作
-     * （取消 / 再编辑 / 移除 / 移动）改写成存储错误，并跳过 closeLedger 与状态归一（第 61 路 O3）。
+     * （取消 / 再编辑 / 移除 / 移动）改写成存储错误，并跳过 releaseResources 与状态归一（第 61 路 O3）。
      *
      * <p><b>还原不完整时不能记成"放弃"（F1 修复要点）</b>：{@code worldRestored == false} 意味着世界
      * 停在中间态，那与"已还原、只是没回执"是两回事——前者按 {@link Settlement#FAILURE} 收口，

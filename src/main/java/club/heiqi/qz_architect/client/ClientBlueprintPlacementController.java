@@ -49,6 +49,7 @@ import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.ProjectionRead
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.Receipt;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.View;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.RunSnapshot;
+import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.RunWarnings;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.RunWait;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.ResultDetail;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.ShardFrame;
@@ -1394,13 +1395,23 @@ public final class ClientBlueprintPlacementController {
                 Long.valueOf(reading.getDone()),
                 Long.valueOf(reading.getTotal()),
                 activity,
-                counted + wait);
+                counted + wait + storageText(reading.getWarnings()));
         } else if (progressState.isAwaiting()) {
             text = ClientFeedback.describe("qz_architect.placement.progress.awaiting", Long.valueOf(currentProjectionId));
         } else if (progressState.isRequestPending()) {
             text = ClientFeedback.describe("qz_architect.placement.progress.requested", Long.valueOf(currentProjectionId));
         }
         setIfChanged(buildProgressLine, text);
+    }
+
+    /**
+     * 持久化不可靠必须显示（Q8 / Q16）：realtime 读数与可靠读数共用同一份 {@code RunWarnings}，
+     * 因此 HUD 与终态行都不会对存储故障静默。
+     */
+    private static String storageText(RunWarnings warnings) {
+        return warnings != null && warnings.isPersistentlyUnreliable()
+            ? ClientFeedback.describe("qz_architect.placement.run.storage_unreliable")
+            : "";
     }
 
     /** @return 计数的显示文本；未知显示"未统计"，不冒充 0 */

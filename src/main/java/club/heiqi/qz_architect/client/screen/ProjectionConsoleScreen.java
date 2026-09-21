@@ -16,6 +16,7 @@ import club.heiqi.qz_architect.client.placement.ProjectionConsole;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.ProjectionReadout;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.RunOutcome;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.RunSnapshot;
+import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.RunWarnings;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.View;
 import club.heiqi.uilib.ui.reactive.ReadableSignal;
 import club.heiqi.uilib.ui.reactive.Signal;
@@ -488,7 +489,8 @@ public final class ProjectionConsoleScreen extends McScreenBridge {
             if (outcome != null) {
                 return ClientFeedback.describe("qz_architect.placement.run.line.terminal",
                     ClientFeedback.describe(PlacementStatusKeys.runPhaseKey(outcome.getPhase())),
-                    ClientFeedback.describe(PlacementStatusKeys.keyOf(outcome.getStatus())));
+                    ClientFeedback.describe(PlacementStatusKeys.keyOf(outcome.getStatus())))
+                    + storageText(outcome.getWarnings());
             }
             RunSnapshot run = readout.getRun();
             if (run == null) {
@@ -498,7 +500,18 @@ public final class ProjectionConsoleScreen extends McScreenBridge {
                 ? ""
                 : ClientFeedback.describe(PlacementStatusKeys.stageKey(run.getStage()));
             return ClientFeedback.describe("qz_architect.placement.run.line.active",
-                ClientFeedback.describe(PlacementStatusKeys.runPhaseKey(run.getPhase())), stage);
+                ClientFeedback.describe(PlacementStatusKeys.runPhaseKey(run.getPhase())), stage)
+                + storageText(run.getWarnings());
+        }
+
+        /**
+         * 持久化不可靠必须显示（Q8 / Q16）：此前服务端已接线、客户端与控制台却完全不消费，
+         * "存储故障"对玩家等于静默。终态与在途读数都带 {@code RunWarnings}，两处都补上。
+         */
+        private static String storageText(RunWarnings warnings) {
+            return warnings != null && warnings.isPersistentlyUnreliable()
+                ? ClientFeedback.describe("qz_architect.placement.run.storage_unreliable")
+                : "";
         }
 
         /** 材料读数：未统计 / 已备齐 / 还缺几种。缺料要在按下「填充建造」之前就看得见。 */

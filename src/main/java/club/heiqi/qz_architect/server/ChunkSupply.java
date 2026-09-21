@@ -144,7 +144,9 @@ public final class ChunkSupply {
      * {@code total} 时，{@code waiting} 被 {@code max(0, …)} 压到 0，和式随之破掉（第 82 路 F82-4
      * 实测：{@code total=1, ready=2} ⇒ 和 = 2）。那是记账已经错到无法自洽的形态——此时既不满足恒等式、
      * 也不满足「任何一项非负」之外的任何口径，函数能做的只有夹到非负并留 WARN。
-     * 当前不可达（第 80 路穷举 530 万条 + 随机 20 万步均 0 命中），登记是为了不让读者以为它无条件成立。</p>
+     * <b>它不是"不可达"的</b>：2B 的 retire 记账缺陷就真的走到了这里（实测 60 列：ready=40、
+     * retired=60、waiting=-2）；水位模型修好之后该缺陷不再存在，但这条夹取与 WARN 作为"记账坏了也要
+     * 看得见"的最后一道防线保留，不声称不可达。</p>
      *
      * <p>全部按 long 计：世界边界可达 ±30M 格 ⇒ 选区最多 ~375 万 × ~375 万列，int 装不下（第 77 路 F7）。</p>
      */
@@ -308,26 +310,30 @@ public final class ChunkSupply {
      */
     private long retiredCount;
     /**
-     * 「刚退休、还可能在下一步被重新登记」的列 key（按插入序淘汰最老，容量
-     * {@link #RETIRED_MEMORY_CAPACITY}）。
+     * 已退休水位：order ≤ {@code retiredFrontier} 的列都算已退休（除非出现在
+     * {@link #unretiredHoles}）。order 是列在选区内的线性序（见 {@link #orderOf}）。
      *
-     * <p>作用只有一个：让 {@link #demand(int, int)} 在重登记时把这一列从 {@code retired} 桶取回，
-     * 避免同一列既算退休又算新桶。上界之所以够用见 {@link #retire(int, int)} 的推理。</p>
+     * <p><b>为什么是单调水位而不是有限容量的记忆表</b>：旧实现把刚退休的 key 记进容量 16 的
+     * {@code recentlyRetired}，靠"伙伴只跨正负 1 列、老 key 不可能再被登记"推断记忆够用。该推断已被
+     * 证伪——朝后伙伴列（床朝北摆落在上一列）可能整行之后才被重新登记，容量 16 一淘汰，重登记就不再减
+     * {@code retiredCount}，同一列同时计 retired 与 ready，五桶恒等式被破（实测 60 列：ready=40、
+     * retired=60、waiting=-2，首处不一致 z=2 x=0）。水位 + 有界"未退休洞"不依赖有限记忆：
+     * {@code retiredCount = retiredFrontier + 1 - unretiredHoles.size()}。</p>
      */
-    private final Set<Long> recentlyRetired = new LinkedHashSet<Long>();
+    private long retiredFrontier = -1L;
+    /**
+     * 水位内"当前未退休"的列 order：重新登记把列从 retired 取回时加入，再次退休时移除。
+     *
+     * <p>上界 = 当前活动窗口的列数（只有被重新登记、且尚未再次退休的列会在这里），
+     * 因此它不随已处理总列数增长。</p>
+     */
+    private final Set<Long> unretiredHoles = new LinkedHashSet<Long>();
     /** 本作业逻辑持有的「自己加载的」区块数（释放即减，不等原版真的卸掉）。 */
     private int heldCount;
     /** 本次捕获真正触发过生成的区块数（对齐 {@code maxGeneratedChunks}）。 */
     private long generatedCount;
     /** 首个失败的需求：作业收口时要报「哪一块、为什么」，此处保留归因。 */
     private Demand firstFailure;
-    /**
-     * {@link #recentlyRetired} 的容量上限（见 {@link #retire(int, int)}）。
-     *
-     * <p>常量 16 与选区规模无关——伙伴偏移只跨正负 1 列，被淘汰的老列不可能再被重新登记。</p>
-     */
-    private static final int RETIRED_MEMORY_CAPACITY = 16;
-
     /**
      * @param platform 平台端口（唯一的 MC 触点）
      * @param minChunkX 选区最小区块 X（含）
@@ -406,9 +412,11 @@ public final class ChunkSupply {
         }
         Demand created = new Demand(chunkX, chunkZ, clock.getAsLong());
         created.references = 1;
-        // 曾被退休、又在下一步被重新登记：先把这一列从 retired 桶取回，否则它会同时占两个桶。
-        // recentlyRetired 只记「刚退休」的列且容量有界（见 retire），所以这里的减一不会失配。
-        if (recentlyRetired.remove(Long.valueOf(key))) {
+        // 曾落在已退休水位内的列重新登记：先把这一列从 retired 桶取回（记成"未退休的洞"），
+        // 否则它会同时占 retired 与 ready/loading 两个桶。水位模型不依赖有限记忆，见 retire。
+        long order = orderOf(chunkX, chunkZ);
+        if (order <= retiredFrontier && !unretiredHoles.contains(Long.valueOf(order))) {
+            unretiredHoles.add(Long.valueOf(order));
             retiredCount--;
         }
         Settlement previous = settled.get(Long.valueOf(key));
@@ -510,12 +518,12 @@ public final class ChunkSupply {
      *   <li>{@code heldCount} 已在 {@link #release(int, int)} 减过，这里<b>不再重复减</b>。</li>
      * </ol>
      *
-     * <p><b>重登记的记忆为什么可以有界</b>：被退休的列若之后又被 {@link #demand(int, int)} 重新登记，
-     * 必须不再重复计数——{@link #recentlyRetired} 记住刚退休的列（容量上限
-     * {@link #RETIRED_MEMORY_CAPACITY}，按插入序淘汰最老），命中时把 key 取回、{@code retiredCount} 减一，
-     * 该列重新进入其它桶。上限之所以够用：本层的重登记只发生在有限伙伴偏移上（伙伴只跨正负 1 列），
-     * 一列被退休后只可能紧接着被邻列重新触碰；等容量被 16 个更晚退休的列挤满时，它已不可能再被
-     * 重新登记。这正是「已释放结论表不随已处理总列数增长」与「每列只计一次」能同时成立的关键。</p>
+     * <p><b>重登记为什么必须能对账</b>：被退休的列若之后又被 {@link #demand(int, int)} 重新登记，
+     * 必须不再重复计数。本实现用单调水位 {@link #retiredFrontier} + 有界"未退休洞"
+     * {@link #unretiredHoles}：order ≤ 水位的列默认计为已退休，重登记时把该 order 记为"洞"并让
+     * {@code retiredCount} 减一；再次退休时填洞、计数加回。水位只前进不回退，洞的数量以当前活动窗口为界，
+     * 因此既不依赖"容量 16 的记忆表"那种会被淘汰击穿的有限记忆，也不随已处理总列数增长。这正是
+     * 「已释放结论表不随已处理总列数增长」与「每列只计一次」能同时成立的关键。</p>
      */
     public void retire(int chunkX, int chunkZ) {
         if (chunkX < minChunkX || chunkX > maxChunkX || chunkZ < minChunkZ || chunkZ > maxChunkZ) {
@@ -531,10 +539,6 @@ public final class ChunkSupply {
                 Integer.valueOf(chunkX), Integer.valueOf(chunkZ));
             return;
         }
-        if (recentlyRetired.contains(key)) {
-            // 已经退休、且还没有被重新登记：结论已在 retired 桶里，不重复计数。
-            return;
-        }
         Settlement previous = settled.remove(key);
         if (previous != null) {
             // 一列只有一个桶：退休把它从原桶搬进 retired，而不是在原桶之外再记一次。
@@ -544,19 +548,25 @@ public final class ChunkSupply {
                 failedCount--;
             }
         }
-        retiredCount++;
-        rememberRetired(key);
+        long order = orderOf(chunkX, chunkZ);
+        if (order <= retiredFrontier) {
+            // 已在水位内：只有"未退休的洞"需要补记，其余是幂等重复退休。
+            if (unretiredHoles.remove(Long.valueOf(order))) {
+                retiredCount++;
+            }
+            return;
+        }
+        // 水位推进：把 (retiredFrontier, order] 一并计为退休。这些列要么已经退休过，要么从未被触碰
+        //（列序在它们之前，却因内容全不支持而没有自己的段）——后者仍落在 retired 桶，因此
+        //"各桶之和 == total"继续成立。
+        retiredCount += order - retiredFrontier;
+        retiredFrontier = order;
     }
 
-    /** 把刚退休的列记进有界记忆，超出容量时淘汰插入序最老的一条。 */
-    private void rememberRetired(Long key) {
-        recentlyRetired.remove(key);
-        recentlyRetired.add(key);
-        if (recentlyRetired.size() > RETIRED_MEMORY_CAPACITY) {
-            Iterator<Long> eldest = recentlyRetired.iterator();
-            eldest.next();
-            eldest.remove();
-        }
+    /** @return 该列在选区内的线性序（Z 外层、X 内层），与段网格的列序一致 */
+    private long orderOf(int chunkX, int chunkZ) {
+        long width = (long) maxChunkX - (long) minChunkX + 1L;
+        return ((long) chunkZ - (long) minChunkZ) * width + ((long) chunkX - (long) minChunkX);
     }
 
     /**
@@ -732,11 +742,11 @@ public final class ChunkSupply {
      * <b>一次都没响</b>，读数带着负数一路画到了 HUD 上。每一列在任一时刻只属于一个桶，所以任何一项为负都是
      * 记账错误的确定信号。</p>
      *
-     * <p><b>它当前不可由状态机触发</b>（如实登记）：第 80 路用 op 集 {@code {D,R,A,T}} 做过有向穷举
-     * （depth 8/10/11 共 530 万条）与 4 列随机 20 万步，<b>0 命中</b>——F79-1 修好之后这条路径已经走不通了。
-     * 抽成包内可见的纯函数是为了让它<b>可被独立断言</b>（否则只能靠反射注入计数才能验证判据本身，
-     * 而那种用例读起来像在测私有字段）；它同时是给将来改动留的边界：谁把 {@code snapshot} 的夹取逻辑
-     * 改回去，用例当场变红。</p>
+     * <p><b>它并非不可达</b>（订正）：2B 的 retire 记账缺陷在真实状态机里触发了它（60 列
+     * ready=40 / retired=60 / waiting=-2）；水位模型修好之后该路径重新闭合，但本条判据作为
+     * "记账坏了也要看得见"的防线保留，不再声称"不可由状态机触发"。抽成包内可见的纯函数是为了让它
+     * <b>可被独立断言</b>（否则只能靠反射注入计数才能验证判据本身，而那种用例读起来像在测私有字段）；
+     * 它同时是给将来改动留的边界：谁把 {@code snapshot} 的夹取逻辑改回去，用例当场变红。</p>
      *
      * @param ready     已就绪桶计数
      * @param loading   正在准备桶计数

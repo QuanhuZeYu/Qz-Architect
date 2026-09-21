@@ -13,10 +13,12 @@ import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.RunPhase;
  * 条记录必须<b>跨会话保留</b>，在玩家下次登录时按名字匹配告知并删除（读写链见
  * {@link club.heiqi.qz_architect.integration.minecraft.RollbackNoticeStore}）。</p>
  *
- * <p><b>三种世界处置结论（{@link Kind}）</b>：回滚完成 / 回滚不完整 / 中断未回滚。MOVE / REMOVE 中止时确有
- * 还原发生，前两类对它们是真话；BUILD 自 2B 起失败与停机<b>一律保留现场、不回滚</b>，因此它只会用
- * {@link Kind#INTERRUPTED_NOT_ROLLED_BACK}。<b>不存在</b>"没有回滚事件"的第四种存储，也不为旧
- * {@code incomplete} 布尔做兼容读——旧字节在当前格式里没有 kind，直接按缺必需字段跳过。</p>
+ * <p><b>三种世界处置结论（{@link Kind}）加一个"无处置"存在标记</b>：回滚完成 / 回滚不完整 /
+ * 中断未回滚，另有 {@link Kind#NONE} 表示"本次没有任何世界处置事件"（只携持久化健康事实，不硬套中断）。
+ * MOVE / REMOVE 中止时确有还原发生，前两类对它们是真话；BUILD 自 2B 起失败与停机<b>一律保留现场、
+ * 不回滚</b>，停机走 {@link Kind#INTERRUPTED_NOT_ROLLED_BACK}，而"安装已完成、只是终态保存不可靠"
+ * 走 {@link Kind#NONE}。<b>不</b>为旧 {@code incomplete} 布尔做兼容读——旧字节在当前格式里没有 kind，
+ * 直接按缺必需字段跳过。</p>
  *
  * <p><b>字段契约</b>：{@link #getRestoredBlocks()} 对回滚两类是"尝试还原的格数"，对中断未回滚是"已确认装入
  * 世界并保留的格数"——它<b>不</b>声称这些格被还原过，完整性一律由 {@link Kind} 表达，不再用裸布尔。玩家 /

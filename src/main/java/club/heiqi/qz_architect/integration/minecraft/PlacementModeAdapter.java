@@ -14,10 +14,11 @@ import net.minecraft.world.WorldServer;
  * <ul>
  * <li>{@link #canEditAt}：PREFLIGHT 期间逐位置调用（只有 ADVENTURE 执行原版
  * {@code canPlayerEdit} 规则）。</li>
- * <li>{@link #escrowMaterials}：PREFLIGHT 结束时针对聚合后的需求清单调用一次，
- * 把「需求 − 容器已有」的差额<b>托管进投影虚拟容器</b>（不变量 P5：材料只能经填充进入、经建造消耗）。
- * 这是材料离开玩家的<b>唯一</b>入口；建造收口时从容器扣减，不再回看物品栏。短缺时整份拒绝、
- * 不做部分搬运——半份材料留在容器里既过不了需求，也退不出（玩家不能从容器取物）。</li>
+ * <li>{@link #escrowMaterials}：<b>每段 PREFLIGHT 结束时</b>针对该段聚合后的需求调用一次（段差额，
+ * 不是整份蓝图），把「本段需求 − 容器已有」的差额<b>托管进投影虚拟容器</b>（不变量 P5：材料只能经填充
+ * 进入、经建造消耗）。这是材料离开玩家的<b>唯一</b>入口；真实扣减在每个安装单元的首个世界 API 之前从容器
+ * 完成，不再回看物品栏。短缺时整份拒绝、不做部分搬运——半份材料留在容器里既过不了需求，也退不出
+ *（玩家不能从容器取物）。</li>
  * <li>{@link #restoreTileEntityData}：FINALIZE 期间逐位置调用，决定该方块是否把蓝图的
  * TileEntity NBT 恢复进世界。Creative 返回 true（完整克隆 NBT）；survival 和 adventure
  * 对<b>被容器门控扩展点判定为容器</b>的方块返回 false，使刚创建的 TileEntity 保持默认，

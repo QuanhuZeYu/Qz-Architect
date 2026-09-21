@@ -131,6 +131,15 @@ public final class ServerProjectionRegistry {
 
     /** 阶段未变化时的进度发送间隔（tick）；阶段变化必发。 */
     static final int PROGRESS_TICKS_PER_FRAME = 5;
+
+    /**
+     * H6 周期保存节拍（tick）：{@link #flushDirty()} 的调度周期（Q16 裁定为常量 20 tick）。
+     *
+     * <p>20 tick 按目标 20 TPS 约 1 秒；低 TPS 时实际时间更长。<b>取值待实机标定</b>，
+     * 本批不引入新配置。段材料变化只标 dirty，由这个节拍合并落盘——不是每段、更不是每 tick 一份完整
+     * encode + 写盘；终态仍立即尝试保存。</p>
+     */
+    static final int DIRTY_FLUSH_PERIOD_TICKS = 20;
     private static final ServerProjectionRegistry INSTANCE = new ServerProjectionRegistry();
 
     /**
@@ -289,6 +298,8 @@ public final class ServerProjectionRegistry {
      * 而不是只写一行日志——H6 的防线降级必须是<b>可观测</b>的降级。保存成功即清除。</p>
      */
     private final Map<Long, String> storageFailures = new LinkedHashMap<Long, String>();
+    /** 距上一次周期保存的 tick 数（H6 节拍，见 {@link #DIRTY_FLUSH_PERIOD_TICKS}）。 */
+    private int ticksSinceDirtyFlush;
     /** 投影存档所在的世界目录；服务端启动时装填。 */
     private File worldDirectory;
 
@@ -387,7 +398,8 @@ public final class ServerProjectionRegistry {
     }
 
     /**
-     * 按投影自己的参数重算世界范围，供旧存档补算用。
+     * 按投影自己的参数重算世界范围：服务的是<b>当前格式（VERSION 2）下 bounds 未知</b>的合法投影
+     *（蓝图读不回来 / 受理时未算出），与"旧档"无关（Q3）。
      *
      * <p>与受理点算的是同一件事（变换后尺寸经层规格收缩，再加锚点偏移）：变换、层规格、蓝图尺寸的
      * 语义只在 {@link PlacementScope} / {@link PlacementBounds} 里各有一份实现，这里与本类其余三处
@@ -510,9 +522,14 @@ public final class ServerProjectionRegistry {
             storageFailures.remove(Long.valueOf(projection.getId()));
             return true;
         }
-        // 普通保存失败**不停后续安装**（Q16）：dirty 不清、原始世界与消费不撤回、首失败不被覆盖，
+        // 普通保存失败**不停后续安装**（Q16）：原始世界与消费不撤回、首失败不被覆盖，
         // 只把"持久化不可靠"记进独立通道，让终态回执与可靠查询都能看到。
-        storageFailures.put(Long.valueOf(projection.getId()),
+        // **失败必须保留 dirty 供后续周期重试**（§10）：此前若 dirty 已被周期 flush 清掉，
+        // 一次终态保存失败就再也不会重试。先摘再插 = 移到队尾，避免一个长期失败的投影饿死其余投影。
+        Long id = Long.valueOf(projection.getId());
+        dirtyProjections.remove(id);
+        dirtyProjections.add(id);
+        storageFailures.put(id,
             "save failed after " + what + "; in-memory state is ahead of the world save");
         // 已知边界（本批登记降级）：完整 encode + 磁盘写仍在主线程、不可中断。flush 只保证"两次保存之间"
         // 让出主线程，不承诺单次写盘的 deadline 硬上界；此处不把它写成"已满足硬上界"。
@@ -714,9 +731,10 @@ public final class ServerProjectionRegistry {
     /**
      * 填充建造：给这份投影启动一次建造执行。
      *
-     * <p><b>材料在预检扫完之后一次性托管</b>：需求全知后把「需求 − 容器已有」的差额搬进投影容器并
-     * 落盘；实际扣减按 APPLY 真正动过手的格结算（开工即消耗），不是按预检需求——两者在跨 tick 竞态下
-     * 会分叉，理由见 {@code consumedItems} 的说明。</p>
+     * <p><b>材料按段托管、按安装单元首写前消费</b>（H6）：每段 PREFLIGHT 末尾把该段「需求 − 容器已有」
+     * 的差额搬进投影容器并只标 dirty（周期保存合并落盘，不再每次托管立即写盘）；真实扣减在每个安装单元的
+     * <b>首个世界 API 之前</b>完成（写前消费），不是按预检需求——两者在跨 tick 竞态下会分叉，
+     * 理由见 {@code chargedMaterials} 的说明。</p>
      *
      * <p><b>可填充档位 = 待填充 + 已完成</b>：后者是补建入口（已经匹配的格零写零费）。建造中 / 移除中 /
      * 移动中仍然拒绝：那三种状态的含义是「有执行器正在动它」，再填充会让两个执行器抢同一份投影。</p>
@@ -750,7 +768,12 @@ public final class ServerProjectionRegistry {
             TransformedPlacementCursor transformed = new TransformedPlacementCursor(
                 blueprint, projection.getTransform(), stateAdapter);
             PlacementScope scope = resolveScope(projection.getLayer(), transformed.getDimensions());
-            ScopedPlacementCursor cursor = new ScopedPlacementCursor(transformed, scope);
+            // 第三参必须给 transformed：它是唯一同时掌握源配对信息与目标坐标的一方
+            //（{@code PlacementGroupSource}）。只传前两参会让 groupSource 恒 null ⇒
+            // {@code groupOf()} 恒 none、{@code isGroupComplete()} 恒 true，有限组的整组语义
+            //（整组单 token、一次收费、锚点先写、裁域残缺整组跳过）全部走不到。
+            // 移除 / 移动路径不需要组语义，保持两参构造。
+            ScopedPlacementCursor cursor = new ScopedPlacementCursor(transformed, scope, transformed);
             PlacementBounds bounds = PlacementBounds.at(
                 projection.getOriginX() + (int) scope.offsetX(),
                 projection.getOriginY() + (int) scope.offsetY(),
@@ -808,8 +831,9 @@ public final class ServerProjectionRegistry {
                         onBuildSettled(player, projectionId, status, phase, placedBlocks, detail, state, identity);
                     }
                 });
-            // 回滚依据（溢出账本）建不出来 = 这次建造没有安全网，**必须拒绝**。
-            // 独立状态码：文案指向"服务端存储"而不是"蓝图无效"，否则玩家会反复缩小蓝图重试
+            // 受理成立即把作业入表：BUILD 2B 不再持有溢出账本，也就没有"回滚依据建不出来"这条拒绝理由。
+            // 下面 catch 里的 SERVER_STORAGE_UNAVAILABLE 服务的是受理落盘失败（文案指向服务端存储，
+            // 而不是"蓝图无效"，否则玩家会反复缩小蓝图重试）。
             jobs.put(Long.valueOf(projectionId), job);
             long previousBatchId = projection.getLastBatchId();
             projection.setLastBatchId(request.getBatchId());
@@ -1445,6 +1469,10 @@ public final class ServerProjectionRegistry {
         String storageFailure = storageFailures.get(Long.valueOf(projectionId));
         if (storageFailure != null) {
             warnings = warnings.withStorageFailure(storageFailure);
+            // Q16 / Q17：终态保存不可靠必须在终态回执**和跨会话告知**里都明确标出，不得只写日志。
+            // 安装本身已完成、世界没有被回滚，因此处置结论是 Kind.NONE（无世界处置事件），
+            // 只携持久化健康事实——绝不借用"已还原"或"中断未回滚"任何一类。
+            appendStorageFailureNotice(player, projection, phase, placedBlocks, storageFailure);
         }
         RunOutcome outcome = new RunOutcome(
             identity,
@@ -1526,8 +1554,9 @@ public final class ServerProjectionRegistry {
 
     /**
      * @param projection 投影
-     * @return 该投影的世界范围；服务端算不出这份范围时为 null（旧档补算失败），客户端因此不画框，
-     *         但读数照旧下发——投影是玩家资产，看不见框不等于可以把它从列表里抹掉
+     * @return 该投影的世界范围；服务端算不出这份范围时为 null（<b>当前格式下 bounds 未知</b>：
+     *         蓝图读不回来 / 受理时未算出，与旧档无关），客户端因此不画框，但读数照旧下发——
+     *         投影是玩家资产，看不见框不等于可以把它从列表里抹掉
      */
     private static ProjectionBox boxOf(Projection projection) {
         PlacementBounds bounds = projection.getBounds();
@@ -1696,10 +1725,17 @@ public final class ServerProjectionRegistry {
         if (event.phase != TickEvent.Phase.START) {
             return;
         }
-        // H6：**到期 dirty 保存必须先于 jobs 早退**——否则"作业已结束、jobs 已空但仍有 dirty 未落盘"
-        // 这条路径永远走不到（这正是旧实现 jobs.isEmpty() 整方法早退的漏洞）。每次最多完整保存一份投影，
-        // 把主线程被一次 flush 占用的时间钉在"一份投影"上有界；失败的保留 dirty 下一 tick 再试。
-        flushDirty();
+        // H6：周期保存按 {@link #DIRTY_FLUSH_PERIOD_TICKS} 的节拍调度（Q16 裁定 20 tick），
+        // **不是每 tick、更不是每段一份完整 encode + 写盘**；到期 dirty 保存必须先于 jobs 早退——
+        // 否则"作业已结束、jobs 已空但仍有 dirty 未落盘"这条路径永远走不到（旧实现 jobs.isEmpty()
+        // 整方法早退的漏洞）。每次最多完整保存一份投影，把主线程被一次 flush 占用的时间钉在
+        // "一份投影"上有界；失败的保留 dirty 并移到队尾，下个节拍再试。
+        // 已登记降级：完整 encode + 磁盘写仍在主线程、不可中断，因此这里不声称"deadline 已有硬上界"。
+        ticksSinceDirtyFlush++;
+        if (ticksSinceDirtyFlush >= DIRTY_FLUSH_PERIOD_TICKS) {
+            ticksSinceDirtyFlush = 0;
+            flushDirty();
+        }
         if (jobs.isEmpty()) {
             return;
         }
@@ -1733,11 +1769,12 @@ public final class ServerProjectionRegistry {
     }
 
     /**
-     * 停机：同步回滚在途作业，并把「发生过回滚」留痕到世界目录。
+     * 停机：让每份在途作业按自己的中止语义收尾，并把结果留痕到世界目录。
      *
-     * <p>回滚本身只写日志，而发起作业的玩家此刻多半已经离线；留痕在玩家下次登录时按名字匹配告知
-     * （见 {@link #onPlayerLoggedIn(PlayerEvent.PlayerLoggedInEvent)}），否则玩家只会看到地形被改
-     * 回去过而不知道原因。</p>
+     * <p>MOVE / REMOVE 中止时同步回滚；<b>BUILD 保留现场、不回滚</b>（H1），只释放未开工预留并丢弃
+     * 段状态。中止本身只写日志，而发起作业的玩家此刻多半已经离线；留痕在玩家下次登录时按名字匹配告知
+     * （见 {@link #onPlayerLoggedIn(PlayerEvent.PlayerLoggedInEvent)}），否则玩家只会看到世界变了样
+     * 却不知道原因。</p>
      */
     public void onServerStopping() {
         for (ProjectionJob job : new ArrayList<ProjectionJob>(jobs.values())) {
@@ -1750,14 +1787,15 @@ public final class ServerProjectionRegistry {
     }
 
     /**
-     * 停机时回滚一份在途建造，并把"发生过回滚"留痕到世界目录。
+     * 停机时中止一份在途作业：MOVE / REMOVE 同步回滚，BUILD 保留现场（不回滚），并统一留痕。
      *
-     * <p>回滚本身只写日志，而发起建造的玩家此刻多半已经离线；留痕在玩家下次登录时按名字匹配告知
-     * （见 {@link #onPlayerLoggedIn(PlayerEvent.PlayerLoggedInEvent)}），否则玩家只会看到地形被改回去过
-     * 而不知道原因。</p>
+     * <p>中止本身只写日志，而发起作业的玩家此刻多半已经离线；留痕在玩家下次登录时按名字匹配告知
+     * （见 {@link #onPlayerLoggedIn(PlayerEvent.PlayerLoggedInEvent)}），否则玩家只会看到世界变了样
+     * 却不知道原因。</p>
      *
-     * <p><b>投影不随停机消亡</b>（不变量 P1）：世界已被同步回滚，因此状态退回"待填充"——玩家下次登录
-     * 看到的是同一份投影，可以重新填充，而不是一份"建造中"却永远不会再动的僵尸投影。</p>
+     * <p><b>投影不随停机消亡</b>（不变量 P1）：状态退回"待填充"——MOVE / REMOVE 的世界已被同步回滚，
+     * BUILD 的已写现场则原样保留；玩家下次登录看到的是同一份投影，可以重新填充，而不是一份"建造中"
+     * 却永远不会再动的僵尸投影。</p>
      */
     private void rollbackOnServerStop(ProjectionJob job) {
         File directory = job.worldDirectory();
@@ -1827,12 +1865,48 @@ public final class ServerProjectionRegistry {
     }
 
     /**
+     * 终态保存不可靠时的跨会话结果告知（Q17 泛化载体的第二个真实产生点）。
+     *
+     * <p>{@link RollbackNotice.Kind#NONE} 是"本次没有任何世界处置事件"的显式存在标记：安装已完成、
+     * 世界未被回滚，告知只携持久化健康事实。这正是 Q16 要求的"终态保存失败必须在终态回执和跨会话
+     * 告知明确标出持久化不可靠"里的跨会话一半。</p>
+     */
+    private void appendStorageFailureNotice(
+        EntityPlayerMP player,
+        Projection projection,
+        RunPhase phase,
+        long placedBlocks,
+        String storageFailure) {
+        PlacementBounds bounds = projection.getBounds();
+        RollbackNotice notice = new RollbackNotice(
+            player.getCommandSenderName(),
+            projection.getDimension(),
+            bounds == null ? projection.getOriginX() : bounds.minX(),
+            bounds == null ? projection.getOriginY() : bounds.minY(),
+            bounds == null ? projection.getOriginZ() : bounds.minZ(),
+            bounds == null ? projection.getOriginX() : bounds.maxX(),
+            bounds == null ? projection.getOriginY() : bounds.maxY(),
+            bounds == null ? projection.getOriginZ() : bounds.maxZ(),
+            placedBlocks,
+            RollbackNotice.Kind.NONE,
+            Operation.FILL,
+            phase,
+            storageFailure,
+            System.currentTimeMillis());
+        if (!RollbackNoticeStore.append(worldDirectory, notice)) {
+            QzArchitect.LOG.error("Could not persist the job result notice of projection "
+                + projection.getId() + " after its terminal save failed; cannot keep the cross-session"
+                + " notice about the unreliable persistence");
+        }
+    }
+
+    /**
      * 单条作业结果告知的投递（文案里带维度与作用域 AABB，见 {@link #onPlayerLoggedIn}）。
      *
-     * <p><b>三种世界处置各用各的文案</b>（Q17）：MOVE / REMOVE 的"已还原 / 回滚不完整"两键原义不变；
-     * 中断未回滚单独一键，绝不借用"已还原"。没有世界处置事件（{@link RollbackNotice.Kind#NONE}）时正文
-     * 只可能是存储健康事实。{@code storageFailure} 非空时额外补一条"持久化不可靠"的独立提示——告知文字
-     * 不掩盖存储故障。</p>
+     * <p><b>每种世界处置各用各的文案</b>（Q17）：MOVE / REMOVE 的"已还原 / 回滚不完整"两键原义不变；
+     * 中断未回滚单独一键，绝不借用"已还原"；没有世界处置事件（{@link RollbackNotice.Kind#NONE}）时
+     * 走"安装已完成、未回滚"那一键，<b>绝不</b>落到"已回滚"文案（那会输出假话）。
+     * {@code storageFailure} 非空时额外补一条"持久化不可靠"的独立提示——告知文字不掩盖存储故障。</p>
      */
     private static void deliverRollbackNotice(EntityPlayerMP player, RollbackNotice notice) {
         String key;
@@ -1844,7 +1918,13 @@ public final class ServerProjectionRegistry {
                 key = "qz_architect.placement.rollback.notice_interrupted";
                 break;
             case ROLLBACK_COMPLETE:
+                key = "qz_architect.placement.rollback.notice";
+                break;
             case NONE:
+                // Kind.NONE = 没有任何世界处置事件（只携持久化健康事实）：绝不能走"已回滚"文案，
+                // 那会输出"世界已回滚"的假话。与 deliverRollbackNotice 的 javadoc 同刀修正。
+                key = "qz_architect.placement.rollback.notice_no_disposition";
+                break;
             default:
                 key = "qz_architect.placement.rollback.notice";
                 break;
@@ -1908,8 +1988,8 @@ public final class ServerProjectionRegistry {
     /**
      * 统一生命周期阶段 → 跨端运行相位。
      *
-     * <p>三个作业各自的内部相位（BUILD 的 11 个 {@code Stage}、MOVE/REMOVE 自己的阶段）都投影到这张表上，
-     * 客户端因此不必知道每种作业自己的相位名。{@link BlueprintJobStage#TRANSFERRING} 当前没有放置侧产生点，
+     * <p>三个作业各自的内部相位（BUILD 的六个段级子相位 + {@code DONE} 哨兵、MOVE/REMOVE 自己的阶段）
+     * 都投影到这张表上，客户端因此不必知道每种作业自己的相位名。{@link BlueprintJobStage#TRANSFERRING} 当前没有放置侧产生点，
      * 映射到 {@link RunPhase#PREPARING} 而不是抛错——真接上传送阶段时这里要一并复核。</p>
      */
     static RunPhase runPhaseOf(BlueprintJobStage stage) {
@@ -1935,7 +2015,7 @@ public final class ServerProjectionRegistry {
                 return RunPhase.FAILED;
             default:
                 // 静默兜底会让新阶段悄悄被当成"失败"：显式列出全部取值，新增阶段时必须回来接线
-                //（与 BuildJob.Stage.unifiedProgress() 同一条做法）
+                //（与 BuildJob.progressStageOf 同一条做法：段级子相位 → 跨端阶段同样显式列全）
                 throw new IllegalStateException("Unmapped blueprint job stage: " + stage);
         }
     }
@@ -2078,10 +2158,14 @@ public final class ServerProjectionRegistry {
         /** @return 作用域的可读描述（停机日志用） */
         String scopeDescription();
 
-        /** 停机时的同步回滚；没有写过世界时返回 null。 */
+        /**
+         * 停机时的同步中止：MOVE / REMOVE 同步回滚，<b>BUILD 保留现场（不回滚）</b>。
+         *
+         * @return 需要留给玩家的结果告知；没有可告知的世界处置时为 null
+         */
         RollbackNotice rollbackImmediatelyForServerStop();
 
-        /** @return 停机回滚不完整时的留痕 */
+        /** @return 停机中止 / 回滚不完整时的留痕；BUILD 恒为 null（它不回滚） */
         RollbackNotice incompleteRollbackNotice();
 
         /** @return 该作业所在世界的存档目录（停机留痕落在其下的 qz_architect/） */
@@ -2107,11 +2191,11 @@ public final class ServerProjectionRegistry {
     }
 
     /**
-     * 材料托管端口：需求要等 PREFLIGHT 扫完才全知，材料因此只能在那时搬进容器。
+     * 材料托管端口：本段需求要等段内 PREFLIGHT 扫完才全知，差额因此在那时搬进容器。
      *
-     * <p>端口由受理点（{@code fill}）提供而不是执行器自己做，因为它同时要负责<b>写材料清单并落盘</b>：
-     * 容器内容一变就必须落盘，否则崩服会留下"已经从背包扣走、却不在存档里"的材料——
-     * 玩家背包少了一份，投影这边什么都没有。</p>
+     * <p>端口由受理点（{@code fill}）提供而不是执行器自己做。H6 之后它只负责搬运 + 标 dirty，
+     * <b>不再负责立即落盘</b>：已批准的持久化防线降级把落盘交给周期节拍与终态尝试保存，
+     * 代价（断电可能三方分叉）与查询出口见 {@code escrowForSegment} 与 {@code flushDirty}。</p>
      */
     interface MaterialEscrow {
 
@@ -2145,20 +2229,20 @@ public final class ServerProjectionRegistry {
     }
 
     /**
-     * 托管材料并把容器状态落盘——<b>这两步必须一起成败</b>。
+     * 把本段差额材料搬进容器并标 dirty（H6 已批准的持久化防线降级）。
      *
-     * <p><b>为什么不能只做前一步</b>：材料在这两步之间已经离开玩家背包。落盘失败若不撤销，
-     * 崩服或断电后重启按磁盘重建，会得到"材料既不在容器、也不在背包"的结果——玩家凭空损失。
-     * 因此这里与 create / 受理点同口径：<b>落盘失败 = 这次动作当作没发生</b>（材料原样退回）。</p>
+     * <p><b>为什么不再"托管与落盘一起成败"</b>：本批撤销了"每次托管立即落盘、失败就撤销搬运"的保障，
+     * 改成运行期守恒 + 周期合并 + 终态尝试保存 + 可查询故障。代价如实登记：普通保存失败或断电可能造成
+     * 世界、背包、投影磁盘三方分叉，不承诺三方原子，也不引入 WAL/SaveFence。但<b>来源搬运本身不成立</b>
+     * （来源不足 / 平台判 insufficient）时，来源侧仍必须保持调用前状态——那条 undo 保留。</p>
      *
-     * <p>抽成静态方法是为了让这条撤销分支可被仓内用例直接驱动：生产侧的 {@code fill} 在纯 JVM 里
-     * 走不到托管（逐格状态解析要方块注册表），而"托管 + 落盘 + 失败撤销"本身与注册表无关。</p>
+     * <p>抽成静态方法是为了让这条分支可被仓内用例直接驱动：生产侧的 {@code fill} 在纯 JVM 里走不到托管
+     * （逐格状态解析要方块注册表），而"差额搬运 + 标 dirty"本身与注册表无关。</p>
      *
-     * @param projection  目标投影（容器与清单都在它身上）
-     * @param required    需求（按身份聚合）
-     * @param provider 材料来源（默认物品栏语义，或扩展点接管的来源）
-     * @param player   发起填充的玩家
-     * @param persist  落盘入口
+     * @param projection 目标投影（容器与清单都在它身上）
+     * @param required   本段需求（按身份聚合）
+     * @param provider   材料来源（默认物品栏语义，或扩展点接管的来源）
+     * @param player     发起填充的玩家
      * @return null 表示托管成立；否则是让本次填充失败的状态码
      */
     static Status escrowForSegment(
@@ -2274,6 +2358,13 @@ public final class ServerProjectionRegistry {
         private final Set<Long> chargeToken = new LinkedHashSet<Long>();
         /** 本段 APPLY 已写方块、等待 FINALIZE 即时确认的格（域内索引）。 */
         private final Set<Long> appliedCells = new LinkedHashSet<Long>();
+        /**
+         * 本段触碰过的区块列键（{@link ChunkSupply#keyOf}）：RELEASE 时据此归还<b>朝后伙伴列</b>。
+         *
+         * <p>不记的话，床朝北摆（伙伴落在上一列）这类路径上重新登记的列永远不会再被释放——
+         * 供给层的 outstandingDemands 随已处理列数增长，窗口有界性被破坏（见 releaseSegment）。</p>
+         */
+        private final Set<Long> touchedColumns = new LinkedHashSet<Long>();
         /** 本段需求（运行期结构，不持久化、不进 MaterialManifest、不进 ProjectionCodec）。 */
         private MaterialRequirements segmentRequired = new MaterialRequirements();
         /** 本段已预留量（RELEASE / 终态释放）。 */
@@ -2530,6 +2621,7 @@ public final class ServerProjectionRegistry {
             pass = 0;
             chargeToken.clear();
             appliedCells.clear();
+            touchedColumns.clear();
             segmentRequired = new MaterialRequirements();
             segmentReserved = new MaterialRequirements();
         }
@@ -2876,6 +2968,10 @@ public final class ServerProjectionRegistry {
                     appliedCells.remove(Long.valueOf(unit.partnerIndex));
                 }
             }
+            // 本单元已确认装成：收费不再"悬空"。不复位的话，同一段里下一个单元在收费之前
+            // 因 CONFLICT / ADVENTURE_DENIED 失败时，会把上一个单元已装成的件数记进 knownLost
+            //（counters().lost 谎报耗损）。unitCharged 只表达"当前单元已收费但尚未确认成品"。
+            unitCharged = 0L;
             return true;
         }
 
@@ -3022,18 +3118,31 @@ public final class ServerProjectionRegistry {
                 // 本列的最后使用：逐列 release 并移除 held（有界性的第一落点）
                 chunks.releaseColumn(finished.minWorldX(), finished.minWorldZ());
             }
+            // **朝后伙伴列由本段归还**（有界性的第二落点）：它们在段序上已经过去，不会再有"自己的
+            // RELEASE"来释放——床朝北摆时伙伴落在上一列（-Z）就是这条路径；重新登记后再无 releaseColumn
+            // 指向它，直到整轮 releaseAll，outstandingDemands 因此随已处理列数增长。
+            // 朝前列（+X/+Z 伙伴）留给它自己的段：提前释放只会造成"卸了又装"。
+            for (Long touched : touchedColumns) {
+                int chunkX = (int) (touched.longValue() >> 32);
+                int chunkZ = (int) touched.longValue();
+                if (chunkX == finished.segX() && chunkZ == finished.segZ()) {
+                    continue;
+                }
+                if (chunkZ < finished.segZ() || (chunkZ == finished.segZ() && chunkX < finished.segX())) {
+                    chunks.releaseColumn(chunkX << 4, chunkZ << 4);
+                }
+            }
             if (hasNext) {
                 enterSegment(next);
                 enterPhase(Stage.PREFLIGHT);
                 return;
             }
-            // 整轮收口：成功仅证明本轮处理结束，不证明此刻全域与蓝图一致
-            if (actionableSlots == 0L) {
-                if (matchedContentSlots > 0L) {
-                    complete(Status.SUCCESS, RunPhase.DONE);
-                } else {
-                    complete(Status.NOTHING_PLACEABLE, RunPhase.DONE);
-                }
+            // 整轮收口：成功仅证明本轮处理结束，不证明此刻全域与蓝图一致。
+            // §5：有整组跳过或 CHECK 漂移的轮次报 COMPLETE_WITH_SKIPS，不得误归"无内容 DONE"
+            //（全部组都被裁域跳过时 actionableSlots 与 matchedContentSlots 都为 0）。
+            if (actionableSlots == 0L && matchedContentSlots == 0L && skippedGroups == 0L
+                && driftedSlots == 0L) {
+                complete(Status.NOTHING_PLACEABLE, RunPhase.DONE);
                 return;
             }
             if (skippedGroups > 0L || driftedSlots > 0L) {
@@ -3254,8 +3363,9 @@ public final class ServerProjectionRegistry {
             return Status.PLACEMENT_FAILED;
         }
 
-        /** 区块可用性：BUILD 只有前向侧（不再有恢复侧）。 */
+        /** 区块可用性：BUILD 只有前向侧（不再有恢复侧）。同时记下本段触碰的列，供 RELEASE 归还。 */
         private boolean chunkReady(int x, int z) {
+            touchedColumns.add(Long.valueOf(ChunkSupply.keyOf(x >> 4, z >> 4)));
             return chunks.ready(x, z);
         }
 

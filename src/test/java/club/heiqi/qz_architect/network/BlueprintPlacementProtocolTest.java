@@ -11,7 +11,10 @@ import static org.junit.Assert.assertTrue;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Set;
 
 import org.junit.Test;
 
@@ -797,6 +800,44 @@ public class BlueprintPlacementProtocolTest {
             new RunIdentity(EPOCH, 9L, Operation.FILL.getCode(), 1L), RunPhase.INSTALLING,
             ProgressStage.APPLY, -1, 0L, 0L, RunWait.NONE, 0L, RunCounters.unknown(),
             ResultDetail.none(), 0L));
+    }
+
+    /**
+     * <b>Q18 码表钉住：显式码值 + 取值集合都不许漂移。</b>
+     *
+     * <p>此前只有"遍历 values() 往返"的用例——重排码值、或把已删除的 SNAPSHOT 加回来都能全绿。
+     * 本条同时钉住取值集合与每个显式码。</p>
+     */
+    @Test
+    public void progressStageCodeTableIsPinned() {
+        Set<String> names = new LinkedHashSet<String>();
+        for (ProgressStage stage : ProgressStage.values()) {
+            names.add(stage.name());
+        }
+        assertEquals("取值集合必须恰为 Q18 裁定后的十个（不得加回 SNAPSHOT / ROLLBACK_VERIFY /"
+            + " ROLLBACK_NOTIFY，也不得新增 PREPARE / CHECK）",
+            new LinkedHashSet<String>(Arrays.asList(
+                "PREFLIGHT", "APPLY", "FINALIZE", "VERIFY", "NOTIFY", "RELEASE",
+                "ROLLBACK", "ROLLBACK_FINALIZE", "REMOVE", "MOVE")),
+            names);
+
+        assertEquals(1, ProgressStage.PREFLIGHT.getCode());
+        assertEquals(2, ProgressStage.APPLY.getCode());
+        assertEquals(3, ProgressStage.FINALIZE.getCode());
+        assertEquals(4, ProgressStage.VERIFY.getCode());
+        assertEquals(5, ProgressStage.NOTIFY.getCode());
+        assertEquals(6, ProgressStage.RELEASE.getCode());
+        assertEquals(7, ProgressStage.ROLLBACK.getCode());
+        assertEquals(8, ProgressStage.ROLLBACK_FINALIZE.getCode());
+        assertEquals(9, ProgressStage.REMOVE.getCode());
+        assertEquals(10, ProgressStage.MOVE.getCode());
+
+        assertTrue("删 SNAPSHOT 后只有 PREFLIGHT 算准备相位", ProgressStage.PREFLIGHT.isPreparing());
+        for (ProgressStage stage : ProgressStage.values()) {
+            if (stage != ProgressStage.PREFLIGHT) {
+                assertFalse(stage + " 不得再算准备相位", stage.isPreparing());
+            }
+        }
     }
 
     /** 解码侧与构造侧同源拒收：产生侧写错不能靠对端"看起来还能解"蒙过去。 */
