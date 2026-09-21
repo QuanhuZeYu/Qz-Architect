@@ -12,12 +12,12 @@ import club.heiqi.qz_architect.blueprint.io.BlueprintDecodePolicy;
  * {@code /qz_architect config}，set/reload 成功后立即 {@link #reload()} 刷新运行态，因此**不存在
  * 「需重启才生效」的键**。</p>
  *
- * <p><b>读取契约</b>：所有 getter 都是「取当下的运行态值」，不缓存、不要求重启。任何长期存活的对象
- * 都<b>不得</b>把限额复制进自己的字段——那样会在指令改值后继续用旧值，把已经生效的运行态改动静默地
- * 变成「需重启」（用户 2026-09-17 裁定：配置的正确形态是运行内存为权威，指令 / 游戏内操作直接改运行态
- * 并即时生效）。需要「一次调用内一致」的场景，应在一次调用内取一次并向下传参，而不是存字段。</p>
+ * <p><b>读取契约</b>：普通执行限额 getter 读取当下运行态，不要求重启。长期对象不能复制后永久持有旧值；
+ * 一次调用内需要一致时，取一次并向下传参。退款观测是明确的异步例外：{@link #refundLimits()} 发布
+ * 不可变变更快照并通知订阅者，只有日志工作器应用磁盘与队列调整；业务线程不应用日志限额，不每帧轮询。
+ * 该快照始终有变更信号与会话释放路径，不把运行态改动变成「需重启」。</p>
  *
- * <p>读取语义：YAML 里 18 个键都是数值，取值须能精确解释为整数且落在
+ * <p>读取语义：YAML 里声明的限额键都是数值，取值须能精确解释为整数且落在
  * {@link QzArchitectConfigSchema#range(String)} 内才生效；读不到、为 null、非数值、带小数、非正、越界
  * （含两个 payload 键与 maxQzbpBytes 的 int 域上限）一律回落内置默认，非法值另留一条 WARN 日志。
  * 类初始化早于 {@link QzArchitectConfigBootstrap#bootstrap(java.io.File)} 时配置层为空，
@@ -32,7 +32,8 @@ import club.heiqi.qz_architect.blueprint.io.BlueprintDecodePolicy;
  * 持有的自加载区块上限；放置作业的工作集是投影足迹，该键在放置路径不生效）、chunkLoadTimeoutMillis（默认 30000，
  * 单条需求超时）、chunkLoadRetries（默认 3，加载失败后的重试次数）、maxGeneratedChunks
  * （默认 Integer.MAX_VALUE，单次捕获允许新生成的区块数上限）。
- * 所有键均开放上调；调大即自觉放宽对应资源限制，风险由服务器运维承担。</p>
+ * 上述键可在声明值域内调整；退款观测另有不可放宽的磁盘/队列硬上限，使用 {@link RefundLimits}
+ * 与订阅信号将变更交给独立日志工作器应用，不参与放置预算。</p>
  *
  * <p><b>maxQzbpBytes 与传输层是两回事</b>：UILib 的普通逻辑消息上限（16MiB）与 stream 大内容上限
  * （GTNH 默认 256MiB、硬上限 1GiB）都不由本仓配置驱动。本键只决定「本仓解码前是否先拒」；超大的
@@ -40,7 +41,7 @@ import club.heiqi.qz_architect.blueprint.io.BlueprintDecodePolicy;
  */
 public final class ServerPlacementConfig {
 
-    /** 运行态快照的读写单位：getter 每次直接读 volatile 字段（无缓存、无快照对象）。 */
+    /** 普通执行限额直接读 volatile 字段；退款观测通过下方独立变更快照交日志工作器应用。 */
 
     /**
      * qzbp 字节硬上限的默认值：int 域上限，即<b>默认不设卡</b>（用户 2026-09-19 裁定「默认下可创建大小
@@ -79,6 +80,35 @@ public final class ServerPlacementConfig {
      * 区块列，因此窗口至少要能同时驻留 2 列，否则段内准备会锁死在"等配额"上——那不是限流，是死等。
      */
     public static final int MIN_RESIDENT_CHUNKS = 2;
+
+    public static final int MAX_REFUND_FILE_BYTES = 262144;
+    public static final int MAX_REFUND_QUEUE_RECORDS = 128;
+    public static final int MAX_REFUND_QUEUE_BYTES = 524288;
+
+    /** 观测限额的不可变变更信号；只有日志工作器应用新快照，不参与 BUILD 调度。 */
+    public static final class RefundLimits {
+        public final int fileBytes, queueRecords, queueBytes;
+
+        public RefundLimits(int fileBytes, int queueRecords, int queueBytes) {
+            if (fileBytes < 4096 || fileBytes > MAX_REFUND_FILE_BYTES
+                || queueRecords < 1 || queueRecords > MAX_REFUND_QUEUE_RECORDS
+                || queueBytes < 4096 || queueBytes > MAX_REFUND_QUEUE_BYTES) {
+                throw new IllegalArgumentException("Invalid refund observation limits");
+            }
+            this.fileBytes = fileBytes;
+            this.queueRecords = queueRecords;
+            this.queueBytes = queueBytes;
+        }
+    }
+
+    private static final java.util.concurrent.CopyOnWriteArrayList<Runnable> refundListeners =
+        new java.util.concurrent.CopyOnWriteArrayList<Runnable>();
+    private static volatile RefundLimits refundLimits =
+        new RefundLimits(MAX_REFUND_FILE_BYTES, MAX_REFUND_QUEUE_RECORDS, MAX_REFUND_QUEUE_BYTES);
+
+    public static RefundLimits refundLimits() { return refundLimits; }
+    public static void addRefundListener(Runnable listener) { refundListeners.addIfAbsent(listener); }
+    public static void removeRefundListener(Runnable listener) { refundListeners.remove(listener); }
 
     private static volatile int maxQzbpBytes = DEFAULT_MAX_QZBP_BYTES;
     private static volatile int maxNbtDepth = DEFAULT_MAX_NBT_DEPTH;
@@ -163,6 +193,20 @@ public final class ServerPlacementConfig {
         maxDecompressedTileEntityPayloadBytes = longOrDefault(
             QzArchitectConfigSchema.MAX_DECOMPRESSED_TILE_ENTITY_PAYLOAD_BYTES,
             BlueprintDecodePolicy.DEFAULT_MAX_DECOMPRESSED_TILE_ENTITY_PAYLOAD_BYTES);
+        RefundLimits next = new RefundLimits(
+            intOrDefault(QzArchitectConfigSchema.REFUND_FILE_BYTES, MAX_REFUND_FILE_BYTES),
+            intOrDefault(QzArchitectConfigSchema.REFUND_QUEUE_RECORDS, MAX_REFUND_QUEUE_RECORDS),
+            intOrDefault(QzArchitectConfigSchema.REFUND_QUEUE_BYTES, MAX_REFUND_QUEUE_BYTES));
+        RefundLimits old = refundLimits;
+        if (old.fileBytes != next.fileBytes || old.queueRecords != next.queueRecords || old.queueBytes != next.queueBytes) {
+            refundLimits = next;
+            for (Runnable listener : refundListeners) {
+                try { listener.run(); }
+                catch (RuntimeException | LinkageError failure) {
+                    QzArchitect.LOG.warn("Could not signal refund observation limits", failure);
+                }
+            }
+        }
     }
 
     /** qzbp 字节硬上限：先于任何解码的快速失败闸，默认 int 域上限（不额外设卡），可调小以收紧。 */

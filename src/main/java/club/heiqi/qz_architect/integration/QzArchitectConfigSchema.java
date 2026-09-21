@@ -14,10 +14,10 @@ import club.heiqi.qz_architect.blueprint.io.BlueprintDecodePolicy;
 /**
  * Qz-Architect 服务端解码限额 Schema（server-safe，零 MC / LWJGL / UILib UI 依赖）。
  *
- * <p>18 个键同属 {@value #SECTION} 区块，全路径为 {@code server.<key>}；label 用键名本身、
+ * <p>声明的键同属 {@value #SECTION} 区块，全路径为 {@code server.<key>}；label 用键名本身、
  * helper 写人类可读说明与单位（UILib 配置层无 i18n 通道，label/helper 只能是字面量，这是已知缺口）。</p>
  *
- * <p><b>18 个键为什么是 INTEGER</b>：限额全是整数计数（字节 / 层 / 个 / 格 / 次 / 毫秒），UILib 的 INTEGER 字段
+ * <p><b>声明的键为什么是 INTEGER</b>：限额全是整数计数（字节 / 层 / 个 / 格 / 次 / 毫秒），UILib 的 INTEGER 字段
  * 值语义就是 64 位整数、落盘是十进制整数字面量（{@code 16777216}，不是 {@code 1.6777216E7}），与键语义同形。
  * 不选 STRING 的原因：UILib 的 disk 路径按字段类型做严格 NodeType 检查，手改 STRING 键时漏写引号
  * （{@code maxQzbpBytes: 16777216}）会被判为类型错误，进而触发整份文件的坏 YAML 恢复链、
@@ -108,6 +108,10 @@ public final class QzArchitectConfigSchema {
      */
     public static final String MAX_GENERATED_CHUNKS = "maxGeneratedChunks";
 
+    public static final String REFUND_FILE_BYTES = "refundObservationFileBytes";
+    public static final String REFUND_QUEUE_RECORDS = "refundObservationQueueRecords";
+    public static final String REFUND_QUEUE_BYTES = "refundObservationQueueBytes";
+
     /** 全部键共用的取值下限：限额是计数，必须为正。 */
     public static final long MIN_VALUE = 1L;
 
@@ -117,7 +121,7 @@ public final class QzArchitectConfigSchema {
     /** 受 int 域限制的键上限：qzbp 总量与两个 payload 键最终都以 int 计数。 */
     public static final long INT_MAX = Integer.MAX_VALUE;
 
-    /** 18 个键名（保序）；白名单与 {@code list} 输出顺序以此为准。 */
+    /** 声明的键名（保序）；白名单与 {@code list} 输出顺序以此为准。 */
     private static final List<String> KEYS = Collections.unmodifiableList(Arrays.asList(
         MAX_QZBP_BYTES,
         MAX_NBT_DEPTH,
@@ -136,7 +140,10 @@ public final class QzArchitectConfigSchema {
         MAX_RESIDENT_CHUNKS,
         CHUNK_LOAD_TIMEOUT_MILLIS,
         CHUNK_LOAD_RETRIES,
-        MAX_GENERATED_CHUNKS));
+        MAX_GENERATED_CHUNKS,
+        REFUND_FILE_BYTES,
+        REFUND_QUEUE_RECORDS,
+        REFUND_QUEUE_BYTES));
 
     /** 键名 → 整数取值域；与 {@link #KEYS} 同源，保序便于排错。 */
     private static final Map<String, Range> RANGES;
@@ -161,6 +168,9 @@ public final class QzArchitectConfigSchema {
         ranges.put(CHUNK_LOAD_TIMEOUT_MILLIS, new Range(MIN_VALUE, Long.MAX_VALUE));
         ranges.put(CHUNK_LOAD_RETRIES, new Range(MIN_VALUE, INT_MAX));
         ranges.put(MAX_GENERATED_CHUNKS, new Range(MIN_VALUE, INT_MAX));
+        ranges.put(REFUND_FILE_BYTES, new Range(4096, ServerPlacementConfig.MAX_REFUND_FILE_BYTES));
+        ranges.put(REFUND_QUEUE_RECORDS, new Range(1, ServerPlacementConfig.MAX_REFUND_QUEUE_RECORDS));
+        ranges.put(REFUND_QUEUE_BYTES, new Range(4096, ServerPlacementConfig.MAX_REFUND_QUEUE_BYTES));
         RANGES = Collections.unmodifiableMap(ranges);
     }
 
@@ -188,6 +198,21 @@ public final class QzArchitectConfigSchema {
             .title("Qz Architect 服务器配置")
             .section(SECTION)
                 .title("服务端")
+                .integer(REFUND_FILE_BYTES)
+                    .defaultValue(Long.valueOf(ServerPlacementConfig.MAX_REFUND_FILE_BYTES))
+                    .label(REFUND_FILE_BYTES)
+                    .helper("退款观测每槽字节上限，4096..262144；固定三槽，由独立日志工作器应用变更")
+                    .build()
+                .integer(REFUND_QUEUE_RECORDS)
+                    .defaultValue(Long.valueOf(ServerPlacementConfig.MAX_REFUND_QUEUE_RECORDS))
+                    .label(REFUND_QUEUE_RECORDS)
+                    .helper("退款观测队列条数上限，1..128；过载只丢观测")
+                    .build()
+                .integer(REFUND_QUEUE_BYTES)
+                    .defaultValue(Long.valueOf(ServerPlacementConfig.MAX_REFUND_QUEUE_BYTES))
+                    .label(REFUND_QUEUE_BYTES)
+                    .helper("退款观测队列编码载荷字节上限，4096..524288；与条数上限同时生效")
+                    .build()
                 .integer(MAX_QZBP_BYTES)
                     .defaultValue(Long.valueOf(ServerPlacementConfig.DEFAULT_MAX_QZBP_BYTES))
                     .label(MAX_QZBP_BYTES)
@@ -304,7 +329,7 @@ public final class QzArchitectConfigSchema {
     }
 
     /**
-     * 18 个键的全路径（保序，{@code server.<key>}）。
+     * 声明的键的全路径（保序，{@code server.<key>}）。
      *
      * @return 不可变全路径列表
      */
@@ -319,7 +344,7 @@ public final class QzArchitectConfigSchema {
     /**
      * 键名转全路径。
      *
-     * @param key 18 个键之一
+     * @param key 声明的键之一
      * @return {@code server.<key>}
      */
     public static String path(String key) {
@@ -340,7 +365,7 @@ public final class QzArchitectConfigSchema {
      * 按全路径查一个键的整数取值域。
      *
      * @param path 全路径，例如 {@code server.maxQzbpBytes}
-     * @return 取值域；不属于 18 个键时返回 null
+     * @return 取值域；不属于 声明的键时返回 null
      */
     public static Range rangeOfPath(String path) {
         if (path == null || !path.startsWith(SECTION + ".")) {

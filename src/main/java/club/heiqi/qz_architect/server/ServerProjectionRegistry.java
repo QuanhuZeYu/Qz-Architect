@@ -162,6 +162,7 @@ public final class ServerProjectionRegistry {
      * 因此不做同步。</p>
      */
     private long nextAttempt;
+    private RefundObservationSink refundObservations;
 
     /** 世界回调和来源回调只能投递下一次变更，不能重入正在提交的材料/世界事务。 */
     private final java.util.ArrayDeque<Runnable> materialChanges = new java.util.ArrayDeque<Runnable>();
@@ -400,7 +401,15 @@ public final class ServerProjectionRegistry {
             QzArchitect.LOG.error("Could not locate the world directory for blueprint projections", failure);
             worldDirectory = null;
         }
+        if (refundObservations != null) refundObservations.close();
+        refundObservations = null;
         loadProjections();
+        if (worldDirectory != null) {
+            try { refundObservations = new RefundObservationSink(worldDirectory.toPath()); }
+            catch (RuntimeException | LinkageError failure) {
+                QzArchitect.LOG.warn("Refund observations unavailable for this world session", failure);
+            }
+        }
     }
 
     /** 装载时仅 BUILDING/SUPPLYING 归一 MARKED；CLOSING 保持持久责任，不自动交付。 */
@@ -1507,6 +1516,7 @@ public final class ServerProjectionRegistry {
             }
             broadcastView();
         }
+        if (running instanceof BuildJob) ((BuildJob) running).publishRefundObservations();
         return true;
     }
 
@@ -1958,6 +1968,8 @@ public final class ServerProjectionRegistry {
         clearSupplies();
         // 停机结算回调也可能重入；终态之后丢弃这些旧会话动作。
         materialChanges.clear();
+        if (refundObservations != null) refundObservations.close();
+        refundObservations = null;
     }
 
     /** 停 BUILD 并按 R1-D 收敛未决后释放预留；未收敛时续操作排队，不清凭据。 */
@@ -1989,6 +2001,7 @@ public final class ServerProjectionRegistry {
             QzArchitect.LOG.error("Could not persist the server-stop job result notice under " + directory
                 + "; cannot keep the cross-session notice for the affected player");
         }
+        if (job instanceof BuildJob) ((BuildJob) job).publishRefundObservations();
     }
 
     /**
@@ -2534,6 +2547,14 @@ public final class ServerProjectionRegistry {
         private int pass;
         /** 仅保留当前有界段/有限组的未决凭据；结果提交即释放，不积累历史。 */
         private final Map<Long, PendingUnit> pendingUnits = new LinkedHashMap<Long, PendingUnit>();
+        // 每 run 至多 128 个单身份事实；不攒全域历史、不复制材料 NBT，终态发布后立即释放。
+        private final List<RefundObservation> refundFacts = new ArrayList<RefundObservation>();
+        private final RefundObservationSink refundSink = INSTANCE.refundObservations;
+        private long refundSequence;
+        private Block observedBlock;
+        private int observedMetadata;
+        private boolean observedMetadataKnown;
+        private String refundVerdict = "unknown";
         /** 本段 APPLY 已写方块、等待 FINALIZE 即时确认的格（域内索引）。 */
         private final Set<Long> appliedCells = new LinkedHashSet<Long>();
         /**
@@ -3086,6 +3107,9 @@ public final class ServerProjectionRegistry {
         /** 首副作用前收费；同一凭据跨 APPLY/FINALIZE，整组结果提交后才释放。 */
         private boolean writeUnit(Unit unit, boolean finalizePass) {
             activeUnit = unit;
+            observedBlock = null;
+            observedMetadataKnown = false;
+            refundVerdict = "installation-failed";
             int ax = worldX(unit.anchorIndex);
             int ay = worldY(unit.anchorIndex);
             int az = worldZ(unit.anchorIndex);
@@ -3139,6 +3163,9 @@ public final class ServerProjectionRegistry {
                 }
                 return true;
             } catch (RuntimeException | LinkageError | StackOverflowError failure) {
+                observedBlock = null;
+                observedMetadataKnown = false;
+                refundVerdict = "decision-exception;actual=unknown";
                 settleUnit(unit.anchorIndex, false);
                 failAt(rejectionStatus(failure), failure, ax, ay, az);
                 return false;
@@ -3154,13 +3181,21 @@ public final class ServerProjectionRegistry {
                 ResolvedState target = desired(slot);
                 Block beforeBlock = world.getBlock(x, y, z);
                 int beforeMetadata = world.getBlockMetadata(x, y, z);
+                observedBlock = beforeBlock;
+                observedMetadata = beforeMetadata;
+                observedMetadataKnown = true;
+                refundVerdict = "write-readback@" + x + "," + y + "," + z;
                 if (!finalizePass) {
                     boolean accepted = true;
                     if (beforeBlock != target.getBlock() || beforeMetadata != target.getMetadata()) {
                         worldWriteEntered = true;
+                        observedBlock = null;
+                        observedMetadataKnown = false;
                         accepted = world.setBlock(x, y, z, target.getBlock(), target.getMetadata(), 0);
                     }
                     Block afterBlock = world.getBlock(x, y, z);
+                    observedBlock = afterBlock;
+                    observedMetadataKnown = false;
                     if (beforeBlock != afterBlock) {
                         receipt.observeWorldChanged();
                     }
@@ -3176,8 +3211,12 @@ public final class ServerProjectionRegistry {
                 }
                 if (beforeMetadata != target.getMetadata()) {
                     worldWriteEntered = true;
+                    observedBlock = null;
+                    observedMetadataKnown = false;
                     boolean accepted = world.setBlockMetadataWithNotify(x, y, z, target.getMetadata(), 0);
                     int afterMetadata = world.getBlockMetadata(x, y, z);
+                    observedMetadata = afterMetadata;
+                    observedMetadataKnown = true;
                     if (beforeMetadata != afterMetadata) {
                         receipt.observeWorldChanged();
                     }
@@ -3188,6 +3227,8 @@ public final class ServerProjectionRegistry {
                 TileEntityData data = slot.getTileEntityData();
                 if (modeAdapter.restoreTileEntityData(target.getBlock(), target.getMetadata(), data)) {
                     worldWriteEntered = true;
+                    observedBlock = null;
+                    observedMetadataKnown = false;
                     if (!applyTileEntity(x, y, z, data) || !matches(world, x, y, z, target, data)) {
                         return MemberResult.failed(Status.PLACEMENT_FAILED, null, x, y, z);
                     }
@@ -3199,6 +3240,9 @@ public final class ServerProjectionRegistry {
                 appliedCells.add(Long.valueOf(domainIndex(x, y, z)));
                 return MemberResult.SUCCESS;
             } catch (RuntimeException | LinkageError | StackOverflowError failure) {
+                observedBlock = null;
+                observedMetadataKnown = false;
+                refundVerdict = "write-exception;actual=unknown";
                 return MemberResult.failed(rejectionStatus(failure), failure, x, y, z);
             }
         }
@@ -3436,6 +3480,10 @@ public final class ServerProjectionRegistry {
             final Unit unit;
             final UnitChargeReceipt receipt;
             UnitResult result = UnitResult.PENDING;
+            Block block;
+            int metadata;
+            boolean metadataKnown;
+            String verdict = "unknown";
 
             PendingUnit(Unit unit, UnitChargeReceipt receipt) {
                 this.unit = unit;
@@ -3449,6 +3497,7 @@ public final class ServerProjectionRegistry {
                 return;
             }
             if (pending.result == UnitResult.PENDING) {
+                captureRefundDecision(pending);
                 pending.result = successful ? UnitResult.SUCCEEDED : UnitResult.FAILED;
             }
             if (pending.result == UnitResult.SUCCEEDED) {
@@ -3463,14 +3512,63 @@ public final class ServerProjectionRegistry {
                         remaining.put(entry.getKey(), Long.valueOf(amount));
                     }
                 }
-                if (!projection.getBuffer().refundConsumed(pending.receipt, remaining)
-                    && !pending.receipt.isSettled()) {
+                boolean refundedNow = projection.getBuffer().refundConsumed(pending.receipt, remaining);
+                if (!refundedNow && !pending.receipt.isSettled()) {
                     throw new IllegalStateException("Unit charge refund was rejected");
+                }
+                // 账本已经提交。此处分支只保存有界事实；编码/排队必须等可靠结果发布之后。
+                if (refundedNow && !remaining.isEmpty()
+                    && pending.receipt.getWorldChangeEvidence() == UnitChargeReceipt.WorldChangeEvidence.CHANGED) {
+                    rememberRefund(pending, remaining);
                 }
                 appliedCells.remove(Long.valueOf(pending.unit.anchorIndex));
                 appliedCells.remove(Long.valueOf(pending.unit.partnerIndex));
             }
             pendingUnits.remove(Long.valueOf(anchorIndex));
+        }
+
+        private void captureRefundDecision(PendingUnit pending) {
+            pending.block = observedBlock;
+            pending.metadata = observedMetadata;
+            pending.metadataKnown = observedMetadataKnown;
+            pending.verdict = refundVerdict;
+        }
+
+        private void rememberRefund(PendingUnit pending, Map<MaterialKey, Long> amounts) {
+            if (refundSink == null) return;
+            try {
+                long sequence = ++refundSequence;
+                long time = System.currentTimeMillis();
+                String eventId = java.util.UUID.randomUUID().toString();
+                Unit unit = pending.unit;
+                int[] coordinates = unit.partnerIndex < 0L
+                    ? new int[] {worldX(unit.anchorIndex), worldY(unit.anchorIndex), worldZ(unit.anchorIndex)}
+                    : new int[] {worldX(unit.anchorIndex), worldY(unit.anchorIndex), worldZ(unit.anchorIndex),
+                        worldX(unit.partnerIndex), worldY(unit.partnerIndex), worldZ(unit.partnerIndex)};
+                String block = pending.block == null ? null : Block.blockRegistry.getNameForObject(pending.block);
+                for (Map.Entry<MaterialKey, Long> entry : amounts.entrySet()) {
+                    if (refundFacts.size() >= RefundObservationSink.HARD_QUEUE_RECORDS) {
+                        refundSink.drop();
+                        break;
+                    }
+                    if (entry.getValue().longValue() > 0L) {
+                        refundFacts.add(new RefundObservation(eventId, projection.getId(), identity.getEpoch(),
+                            identity.getAttempt(), pending.receipt.getUnitId(), projection.getDimension(), coordinates,
+                            entry.getKey(), entry.getValue().longValue(), pending.verdict, time, sequence,
+                            block, pending.metadataKnown ? Integer.valueOf(pending.metadata) : null));
+                    }
+                }
+            } catch (RuntimeException | LinkageError | StackOverflowError failure) {
+                refundSink.drop();
+            }
+        }
+
+        /** 正常终态、接管和停机各自在既有可靠出口之后调用；幂等且绝不触碰世界。 */
+        private void publishRefundObservations() {
+            if (refundSink != null) {
+                for (RefundObservation fact : refundFacts) refundSink.publish(fact);
+            }
+            refundFacts.clear();
         }
 
         // ── 安装单元描述 ───────────────────────────────────────────────────────────────
@@ -3697,6 +3795,9 @@ public final class ServerProjectionRegistry {
                 PendingUnit pending = pendingUnits.values().iterator().next();
                 if (pending.result == UnitResult.PENDING) {
                     boolean successful = false;
+                    observedBlock = null;
+                    observedMetadataKnown = false;
+                    refundVerdict = "R1-D;unavailable;actual=unknown";
                     try {
                         Unit unit = pending.unit;
                         int ax = worldX(unit.anchorIndex);
@@ -3716,8 +3817,12 @@ public final class ServerProjectionRegistry {
                         }
                     } catch (RuntimeException | LinkageError | StackOverflowError failure) {
                         // 读不出来不是“没有写过”的证明；只确定本凭据失败，保留已有变化证据与现场。
+                        observedBlock = null;
+                        observedMetadataKnown = false;
+                        refundVerdict = "R1-D;read-exception;actual=unknown";
                         successful = false;
                     }
+                    captureRefundDecision(pending);
                     pending.result = successful ? UnitResult.SUCCEEDED : UnitResult.FAILED;
                 }
                 settleUnit(pending.unit.anchorIndex, pending.result == UnitResult.SUCCEEDED);
@@ -3781,6 +3886,7 @@ public final class ServerProjectionRegistry {
             }
             if (!aborted) {
                 reportQuietly(status, phase);
+                publishRefundObservations();
             }
         }
 
@@ -3897,6 +4003,9 @@ public final class ServerProjectionRegistry {
         }
 
         private boolean matchesDesired(PlacementSlot slot, int x, int y, int z, boolean exactTileEntity) {
+            observedBlock = null;
+            observedMetadataKnown = false;
+            refundVerdict = "effective-target-readback@" + x + "," + y + "," + z;
             club.heiqi.qz_architect.blueprint.model.BlueprintState targetState = slot.getState();
             if (!projection.isForce() && targetState.isEmpty()) {
                 return world.isAirBlock(x, y, z) && world.getTileEntity(x, y, z) == null;
@@ -3905,8 +4014,14 @@ public final class ServerProjectionRegistry {
             ResolvedState target = desired(slot);
             boolean exact = exactTileEntity
                 && modeAdapter.restoreTileEntityData(target.getBlock(), target.getMetadata(), data);
-            return world.getBlock(x, y, z) == target.getBlock()
-                && world.getBlockMetadata(x, y, z) == target.getMetadata()
+            // 只保留判定本来要读的值，保留原短路顺序；不得为了摘要补读 metadata/TE。
+            Block actualBlock = world.getBlock(x, y, z);
+            observedBlock = actualBlock;
+            if (actualBlock != target.getBlock()) return false;
+            int actualMetadata = world.getBlockMetadata(x, y, z);
+            observedMetadata = actualMetadata;
+            observedMetadataKnown = true;
+            return actualMetadata == target.getMetadata()
                 && (exact
                     ? matchesTileEntity(x, y, z, data)
                     : (world.getTileEntity(x, y, z) != null) == (data != null));
@@ -3986,9 +4101,16 @@ public final class ServerProjectionRegistry {
             int z,
             ResolvedState desired,
             TileEntityData tileEntityData) {
-            return world.getBlock(x, y, z) == desired.getBlock()
-                && world.getBlockMetadata(x, y, z) == desired.getMetadata()
-                && matchesTileEntity(x, y, z, tileEntityData);
+            observedBlock = null;
+            observedMetadataKnown = false;
+            refundVerdict = "finalize-readback@" + x + "," + y + "," + z;
+            Block actualBlock = world.getBlock(x, y, z);
+            observedBlock = actualBlock;
+            if (actualBlock != desired.getBlock()) return false;
+            int actualMetadata = world.getBlockMetadata(x, y, z);
+            observedMetadata = actualMetadata;
+            observedMetadataKnown = true;
+            return actualMetadata == desired.getMetadata() && matchesTileEntity(x, y, z, tileEntityData);
         }
 
         private PlacementSlot slot(long index) {

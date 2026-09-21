@@ -1181,6 +1181,176 @@ public class PlacementJobTest {
         job.releaseResources();
     }
 
+    /** 用真实扣款/写入/结算链验证门与故障隔离，日志入口从既有会话字段设置，不增加生产接缝。 */
+    @Test
+    public void refundObservationFollowsReliableResultAndCannotChangeBalance() throws Exception {
+        ServerProjectionRegistry registry = ServerProjectionRegistry.getInstance();
+        Object previous = readField(registry, "refundObservations");
+        try {
+            for (int variant = 0; variant < 4; variant++) {
+                File dir = Files.createTempDirectory("placement-observation-").toFile();
+                if (variant == 2) Files.createDirectories(dir.toPath().resolve("refund-observations/refund-2.jsonl"));
+                RefundObservationSink sink = new RefundObservationSink(dir.toPath());
+                setField(registry, ServerProjectionRegistry.class, "refundObservations", sink);
+                java.util.concurrent.locks.ReentrantLock lock =
+                    (java.util.concurrent.locks.ReentrantLock) readField(sink, "lock");
+                lock.lock();
+                if (variant == 3) {
+                    for (int i = 0; i < 128; i++) assertTrue(sink.tryOffer(new byte[] {'{', '}', 10}));
+                }
+                try {
+                    ShellWorld world = world(0, dir);
+                    ShellPlayer player = player(server("tester"), world, "tester", 0);
+                    ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
+                    Projection projection = forcedProjection();
+                    Item item = new Item().setUnlocalizedName("test:observation");
+                    MaterialKey key = MaterialIdentities.keyOf(RequiredItemStack.of(item, 0, null));
+                    jobCostResolver = CostSeamTestBridge.resolverWithItem(item);
+                    BuildJob job = job(player, world, projection, new FakeCursor(1, 1, 1),
+                        state -> new ResolvedState(SHELL_BLOCK, 0), new RecordingModeAdapter());
+                    world.rejectedWriteAt = "0,64,0";
+                    world.ignoreWrites = variant == 1;
+                    final int expectedQueued = variant == 3 ? 128 : 0;
+                    recorder.afterSettlement = () -> {
+                        try {
+                            assertEquals("可靠结果出口时仍未编码排队", expectedQueued,
+                                ((java.util.Collection<?>) readField(sink, "queue")).size());
+                            assertEquals("退款必须先到账", 1L, projection.getBuffer().amountOf(key));
+                        } catch (Exception failure) { throw new AssertionError(failure); }
+                    };
+                    drive(job, 256);
+                    assertTrue(isDone(job));
+                    assertEquals(Status.PLACEMENT_FAILED, recorder.status);
+                    assertEquals(1L, job.counters().getRefunded());
+                    assertEquals(0L, job.counters().getNetConsumed());
+                    assertTrue(((List<?>) readField(job, "refundFacts")).isEmpty());
+                    if (variant == 3) {
+                        java.util.Collection<?> queued = (java.util.Collection<?>) readField(sink, "queue");
+                        assertEquals(128, queued.size());
+                        for (Object row : queued) assertEquals("{}\n",
+                            new String((byte[]) row, java.nio.charset.StandardCharsets.UTF_8));
+                    }
+                    job.releaseResources();
+                } finally {
+                    recorder.afterSettlement = null;
+                    lock.unlock();
+                    try {
+                        if (variant == 0) awaitCompleteObservation(dir);
+                    } finally { sink.close(); }
+                }
+                List<String> lines = observationLines(dir);
+                if (variant == 3) {
+                    assertTrue("尽力flush允许丢失剩余诊断", lines.size() <= 128);
+                    for (String line : lines) assertEquals("{}", line);
+                } else {
+                    assertEquals("仅实际退款且已确认变化时记录", variant == 0 ? 1 : 0, lines.size());
+                }
+                if (variant == 0) {
+                    com.google.gson.JsonObject json = new com.google.gson.JsonParser().parse(lines.get(0)).getAsJsonObject();
+                    assertEquals(1L, json.get("amount").getAsLong());
+                    assertEquals(1L, json.get("runId").getAsLong());
+                    assertTrue(json.get("identityDigest").getAsString().length() == 64);
+                }
+            }
+        } finally {
+            setField(registry, ServerProjectionRegistry.class, "refundObservations", previous);
+            jobCostResolver = new PlacementItemCostResolver();
+        }
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void takeoverAndServerStopPublishDeferredRefundFacts() throws Exception {
+        ServerProjectionRegistry singleton = ServerProjectionRegistry.getInstance();
+        Object previous = readField(singleton, "refundObservations");
+        try {
+            for (boolean stopping : new boolean[] {false, true}) {
+                File dir = Files.createTempDirectory("placement-observation-terminal-").toFile();
+                RefundObservationSink sink = new RefundObservationSink(dir.toPath());
+                setField(singleton, ServerProjectionRegistry.class, "refundObservations", sink);
+                java.util.concurrent.locks.ReentrantLock lock =
+                    (java.util.concurrent.locks.ReentrantLock) readField(sink, "lock");
+                lock.lock();
+                try {
+                    java.lang.reflect.Constructor<ServerProjectionRegistry> constructor =
+                        ServerProjectionRegistry.class.getDeclaredConstructor();
+                    constructor.setAccessible(true);
+                    ServerProjectionRegistry registry = constructor.newInstance();
+                    setField(registry, ServerProjectionRegistry.class, "worldDirectory", dir);
+                    ShellWorld world = world(0, dir);
+                    ShellPlayer player = player(server("tester"), world, "tester", 0);
+                    ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
+                    Projection projection = forcedProjection();
+                    jobCostResolver = CostSeamTestBridge.resolverWithItem(new Item().setUnlocalizedName("test:terminal"));
+                    BuildJob job = job(player, world, projection, new FakeCursor(1, 1, 1),
+                        state -> new ResolvedState(SHELL_BLOCK, 0), new RecordingModeAdapter());
+                    advanceTo(job, Stage.FINALIZE);
+                    world.blocks.clear();
+                    projection.setState(club.heiqi.qz_architect.blueprint.projection.ProjectionState.BUILDING);
+                    ((Map<Long, Projection>) readField(registry, "projections")).put(projection.getId(), projection);
+                    ((Map<Long, ProjectionJob>) readField(registry, "jobs")).put(projection.getId(), job);
+                    if (stopping) {
+                        java.lang.reflect.Method stop = ServerProjectionRegistry.class.getDeclaredMethod(
+                            "rollbackOnServerStop", ProjectionJob.class);
+                        stop.setAccessible(true);
+                        stop.invoke(registry, job);
+                    } else {
+                        job.abortWithoutRollback();
+                        drive(job, 256);
+                        assertEquals("接管结果尚未由注册表发布", 1, ((List<?>) readField(job, "refundFacts")).size());
+                        assertEquals(0, observationLines(dir).size());
+                        Class<?> takeover = Class.forName(ServerProjectionRegistry.class.getName() + "$PendingTakeover");
+                        java.lang.reflect.Method abort = ServerProjectionRegistry.class.getDeclaredMethod(
+                            "abortInFlight", Projection.class, takeover);
+                        abort.setAccessible(true);
+                        assertEquals(Boolean.TRUE, abort.invoke(registry, projection, null));
+                    }
+                    assertTrue(isDone(job));
+                    assertEquals(1L, job.counters().getRefunded());
+                    assertTrue(((List<?>) readField(job, "refundFacts")).isEmpty());
+                    assertEquals(club.heiqi.qz_architect.blueprint.projection.ProjectionState.MARKED, projection.getState());
+                    job.releaseResources();
+                } finally {
+                    lock.unlock();
+                    try { awaitCompleteObservation(dir); }
+                    finally { sink.close(); }
+                }
+                assertEquals("真实注册表入口必须在结算后发布观测", 1, observationLines(dir).size());
+            }
+        } finally {
+            setField(singleton, ServerProjectionRegistry.class, "refundObservations", previous);
+            jobCostResolver = new PlacementItemCostResolver();
+        }
+    }
+
+    /** 正例等待实际完整 JSONL，而不是把生产的 250ms 尽力停止误当可靠 flush。 */
+    private static void awaitCompleteObservation(File world) throws Exception {
+        long deadline = System.nanoTime() + 5_000_000_000L;
+        while (System.nanoTime() < deadline) {
+            for (int i = 0; i < 3; i++) {
+                java.nio.file.Path path = world.toPath().resolve("refund-observations/refund-" + i + ".jsonl");
+                if (Files.isRegularFile(path)) {
+                    byte[] bytes = Files.readAllBytes(path);
+                    if (bytes.length > 0 && bytes[bytes.length - 1] == 10) {
+                        new com.google.gson.JsonParser().parse(new String(bytes, java.nio.charset.StandardCharsets.UTF_8));
+                        return;
+                    }
+                }
+            }
+            Thread.sleep(5L);
+        }
+        throw new AssertionError("退款观测未在测试期限内写成完整JSONL");
+    }
+
+    private static List<String> observationLines(File world) throws Exception {
+        List<String> lines = new ArrayList<String>();
+        for (int i = 0; i < 3; i++) {
+            java.nio.file.Path path = world.toPath().resolve("refund-observations/refund-" + i + ".jsonl");
+            if (Files.isRegularFile(path)) lines.addAll(Files.readAllLines(path, java.nio.charset.StandardCharsets.UTF_8));
+        }
+        return lines;
+    }
+
     /** 写调用拒绝、写后抛异常与读回异常都退款；已写现场不因退款被撤销。 */
     @Test
     public void paidWriteFailuresRefundOnceEvenWhenTheWorldChanged() throws Exception {
@@ -2336,6 +2506,7 @@ public class PlacementJobTest {
         private long placedBlocks;
         private ResultDetail detail = ResultDetail.none();
         private int calls;
+        private Runnable afterSettlement;
 
         @Override
         public void settled(Status status, RunPhase phase, long placedBlocks, ResultDetail detail) {
@@ -2344,6 +2515,7 @@ public class PlacementJobTest {
             this.placedBlocks = placedBlocks;
             this.detail = detail;
             this.calls++;
+            if (afterSettlement != null) afterSettlement.run();
         }
     }
 

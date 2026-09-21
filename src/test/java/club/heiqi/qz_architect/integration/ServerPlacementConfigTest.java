@@ -220,7 +220,6 @@ public class ServerPlacementConfigTest {
         assertEquals(64, ServerPlacementConfig.getCellsPerShard());
 
         List<String> paths = QzArchitectConfigSchema.paths();
-        assertEquals("键清单必须正好 18 个（12 个解码限额 + 片上界 + 5 个区块供给键）", 18, paths.size());
         assertTrue("键清单必须含 server.cellsPerShard", paths.contains("server.cellsPerShard"));
 
         QzArchitectConfigSchema.Range range =
@@ -229,6 +228,36 @@ public class ServerPlacementConfigTest {
         assertEquals(1L, range.min());
         assertEquals("取值域上限必须是 int 域上限", (long) Integer.MAX_VALUE, range.max());
         assertNotNull(QzArchitectConfigSchema.rangeOfPath("server.cellsPerShard"));
+    }
+
+    @Test
+    public void fRefundObservationLimitsUseTheCommandAuthorityAndSignalChanges() {
+        ServerConfigMutationService service = ServerConfigMutationService.fromBootstrap();
+        String[] keys = { QzArchitectConfigSchema.REFUND_FILE_BYTES,
+            QzArchitectConfigSchema.REFUND_QUEUE_RECORDS, QzArchitectConfigSchema.REFUND_QUEUE_BYTES };
+        int[] values = {8192, 2, 4096};
+        int[] defaults = {262144, 128, 524288};
+        int[] changes = {0};
+        Runnable listener = () -> changes[0]++;
+        ServerPlacementConfig.addRefundListener(listener);
+        try {
+            for (int i = 0; i < keys.length; i++) {
+                String path = "server." + keys[i];
+                assertTrue(QzArchitectConfigSchema.paths().contains(path));
+                assertTrue(service.set(path, Integer.toString(values[i])).isSuccess());
+                assertFalse(service.set(path, Long.toString((long) defaults[i] + 1L)).isSuccess());
+            }
+            ServerPlacementConfig.RefundLimits limits = ServerPlacementConfig.refundLimits();
+            assertEquals(8192, limits.fileBytes);
+            assertEquals(2, limits.queueRecords);
+            assertEquals(4096, limits.queueBytes);
+            assertEquals(3, changes[0]);
+            ServerPlacementConfig.reload();
+            assertEquals("相同配置不产生伪变更", 3, changes[0]);
+        } finally {
+            ServerPlacementConfig.removeRefundListener(listener);
+            for (int i = 0; i < keys.length; i++) service.set("server." + keys[i], Integer.toString(defaults[i]));
+        }
     }
 
     /** S7-4 片上界的运行态写入必须立即生效（第 65 路 R65-I1 的 M19 防线）。 */
