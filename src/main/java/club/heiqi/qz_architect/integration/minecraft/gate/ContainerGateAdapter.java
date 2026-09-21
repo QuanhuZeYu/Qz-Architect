@@ -35,7 +35,7 @@ import net.minecraft.block.Block;
  * 就能定下来，读世界状态会让判定依赖时序（放下去之前和之后读到的不一样）。需要看世界 TileEntity
  * 的接入方应通过模式与门控扩展点，而不是在这里开口子。</p>
  */
-public interface ContainerGateAdapter {
+public interface ContainerGateAdapter extends club.heiqi.qz_architect.blueprint.adapter.BudgetSemanticContributor {
 
     /**
      * 该方块是否应受容器 NBT 门控。

@@ -77,7 +77,17 @@ public final class MaterialCostAdapters {
         return REGISTRY.isFrozen();
     }
 
-    /** 让惰性索引失效（内容 ID 集合变化后调用）。 */
+    /** 运行期变化水位；不可当作跨重启内容签名。 */
+    public static long revision() {
+        return REGISTRY.revision();
+    }
+
+    /** 规则、配置和贡献映射的稳定摘要；存在未签名贡献时返回 null。 */
+    public static String semanticFingerprint() {
+        return REGISTRY.semanticFingerprint();
+    }
+
+    /** 让惰性索引与语义摘要失效；内容、规则或有效配置改变后必须调用。 */
     public static void invalidate() {
         REGISTRY.invalidate();
     }

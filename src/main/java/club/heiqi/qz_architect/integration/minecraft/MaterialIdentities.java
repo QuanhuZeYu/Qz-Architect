@@ -10,7 +10,6 @@ import java.util.Objects;
 
 import club.heiqi.qz_architect.QzArchitect;
 import club.heiqi.qz_architect.blueprint.projection.MaterialKey;
-import club.heiqi.qz_architect.blueprint.projection.MaterialManifest;
 import net.minecraft.item.Item;
 import net.minecraft.item.ItemStack;
 import net.minecraft.nbt.CompressedStreamTools;
@@ -89,18 +88,6 @@ public final class MaterialIdentities {
             registryName(stack.getItem()),
             stack.getItemDamage(),
             tag == null ? null : STACK_FINGERPRINT_PREFIX + fingerprintOf(tag));
-    }
-
-    /**
-     * 把一份需求清单记入投影的材料清单。
-     *
-     * @param manifest 材料清单
-     * @param required 需求（按身份聚合）
-     */
-    public static void recordManifest(MaterialManifest manifest, MaterialRequirements required) {
-        for (MaterialRequirements.Entry entry : required.entries()) {
-            manifest.record(keyOf(entry.getRequirement()), entry.getCount());
-        }
     }
 
     /**

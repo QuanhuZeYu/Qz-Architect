@@ -39,10 +39,16 @@ public class BlockStateAdaptersTest {
 
     @Test
     public void aPluginTakesOverItsOwnIdsAndLeavesOthersUntouched() throws Exception {
+        long revision = BlockStateAdapters.revision();
         BlockStateAdapters.register(
             Collections.singletonList("test:claimed"),
             new NamedAdapter("test:plugin", false));
 
+        assertTrue(BlockStateAdapters.revision() > revision);
+        assertNull("无语义签名的已注册贡献不能伪造跨重启命中", BlockStateAdapters.semanticFingerprint());
+        revision = BlockStateAdapters.revision();
+        BlockStateAdapters.invalidate();
+        assertTrue(BlockStateAdapters.revision() > revision);
         BlockStateAdapter.Result claimed = BlockStateAdapters.resolve(state("test:claimed"));
         assertFalse("插件明确不支持时不得回落原版语义", claimed.isSupported());
         assertTrue("诊断快照必须能看见这个贡献者（含优先级）：" + BlockStateAdapters.describe(),

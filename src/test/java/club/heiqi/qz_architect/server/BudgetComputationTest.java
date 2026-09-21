@@ -1,0 +1,455 @@
+package club.heiqi.qz_architect.server;
+
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotEquals;
+import static org.junit.Assert.assertSame;
+import static org.junit.Assert.assertTrue;
+
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.File;
+import java.nio.file.Files;
+import java.lang.reflect.Constructor;
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+
+import org.junit.After;
+import org.junit.Before;
+import org.junit.Test;
+
+import club.heiqi.qz_architect.blueprint.capture.LegacyBlockStateEncoding;
+import club.heiqi.qz_architect.blueprint.io.QzbpCodec;
+import club.heiqi.qz_architect.blueprint.model.Blueprint;
+import club.heiqi.qz_architect.blueprint.model.BlueprintHeader;
+import club.heiqi.qz_architect.blueprint.model.BlueprintState;
+import club.heiqi.qz_architect.blueprint.model.ContentId;
+import club.heiqi.qz_architect.blueprint.model.CubicCell;
+import club.heiqi.qz_architect.blueprint.model.PaletteIdVolume;
+import club.heiqi.qz_architect.blueprint.placement.PlacementMode;
+import club.heiqi.qz_architect.blueprint.projection.BudgetIdentity;
+import club.heiqi.qz_architect.blueprint.projection.BudgetStatus;
+import club.heiqi.qz_architect.blueprint.projection.MaterialKey;
+import club.heiqi.qz_architect.blueprint.projection.Projection;
+import club.heiqi.qz_architect.blueprint.projection.ProjectionCodec;
+import club.heiqi.qz_architect.blueprint.transform.OrthogonalTransform;
+import club.heiqi.qz_architect.integration.minecraft.LegacyBlockStateAdapter;
+import club.heiqi.qz_architect.integration.minecraft.MinecraftTileEntityDataAdapter;
+import club.heiqi.qz_architect.integration.minecraft.PlacementItemCostResolver;
+import club.heiqi.qz_architect.integration.minecraft.gate.ContainerGateAdapters;
+import club.heiqi.qz_architect.integration.minecraft.gate.GateStateTestBridge;
+import club.heiqi.qz_architect.integration.minecraft.material.MaterialCostAdapter;
+import club.heiqi.qz_architect.integration.minecraft.material.MaterialCostAdapters;
+import club.heiqi.qz_architect.integration.minecraft.state.BlockStateAdapters;
+import cpw.mods.fml.common.registry.FMLControlledNamespacedRegistry;
+import cpw.mods.fml.common.gameevent.TickEvent;
+import net.minecraft.block.Block;
+import net.minecraft.item.Item;
+import sun.misc.Unsafe;
+
+/** 独立预算的真实状态/成本扩展链回归；没有世界、玩家或 BUILD 执行器参与。 */
+public class BudgetComputationTest {
+
+    private static final String BLOCK_NAME = "budget_test:solid";
+    private static final MaterialKey KEY = new MaterialKey("budget_test:item", 0, null);
+    private final List<RegistrySnapshot> adapterSnapshots = new ArrayList<RegistrySnapshot>();
+    private Object savedBlocks;
+    private Object savedItems;
+    private GateStateTestBridge.Snapshot gates;
+    private Item item;
+
+    @Before
+    public void isolateRegistries() throws Exception {
+        savedBlocks = freshRegistry(Block.class, 4095, 0, (char) 1);
+        savedItems = freshRegistry(Item.class, 31999, 4096, (char) 2);
+        copyRegistry(savedBlocks, Block.blockRegistry);
+        copyRegistry(savedItems, Item.itemRegistry);
+        copyRegistry(Block.blockRegistry, freshRegistry(Block.class, 4095, 0, (char) 1));
+        copyRegistry(Item.itemRegistry, freshRegistry(Item.class, 31999, 4096, (char) 2));
+        adapterSnapshots.add(new RegistrySnapshot(BlockStateAdapters.class));
+        adapterSnapshots.add(new RegistrySnapshot(MaterialCostAdapters.class));
+        gates = GateStateTestBridge.snapshot();
+        Field contributors = ContainerGateAdapters.class.getDeclaredField("CONTRIBUTORS");
+        contributors.setAccessible(true);
+        ((List<?>) contributors.get(null)).clear();
+        ContainerGateAdapters.invalidate();
+        Field unsafe = Unsafe.class.getDeclaredField("theUnsafe");
+        unsafe.setAccessible(true);
+        Block block = (Block) ((Unsafe) unsafe.get(null)).allocateInstance(Block.class);
+        addRaw(Block.blockRegistry, 1, BLOCK_NAME, block);
+        item = new Item().setUnlocalizedName("budget_test:item");
+        addRaw(Item.itemRegistry, 4096, "budget_test:item", item);
+    }
+
+    @After
+    public void restoreRegistries() throws Exception {
+        for (RegistrySnapshot snapshot : adapterSnapshots) {
+            snapshot.restore();
+        }
+        GateStateTestBridge.restore(gates);
+        copyRegistry(Block.blockRegistry, savedBlocks);
+        copyRegistry(Item.itemRegistry, savedItems);
+    }
+
+    @Test
+    public void boundedPrefixCheckpointResumesExactlyOnceAndKeepsTheBalance() throws Exception {
+        price(false, null);
+        Blueprint blueprint = blueprint(state(), state());
+        Projection projection = projection(blueprint);
+        projection.getBuffer().deposit(KEY, 9L);
+        BudgetEnvironment environment = new BudgetEnvironment();
+        begin(projection, environment, 2L);
+        BudgetComputation first = computation(projection, blueprint, environment);
+        assertTrue(first.step(0L));
+        assertEquals(BudgetStatus.PARTIAL, projection.getBudget().getStatus());
+        assertEquals(1L, projection.getBudget().getScannedPrefix());
+        assertEquals(1L, projection.getManifest().needOf(KEY));
+        Projection restored = ProjectionCodec.decode(ProjectionCodec.encode(projection));
+        BudgetComputation resumed = computation(restored, blueprint, environment);
+        assertTrue(resumed.step(0L));
+        assertEquals(BudgetStatus.VALID, restored.getBudget().getStatus());
+        assertEquals(2L, restored.getBudget().getScannedPrefix());
+        assertEquals(2L, restored.getManifest().needOf(KEY));
+        assertEquals(9L, restored.getBuffer().amountOf(KEY));
+        assertFalse("完整后再次推进不重记贡献", resumed.step(0L));
+    }
+
+    @Test
+    public void unsupportedAndCostErrorsFailWithoutPublishingAnIncompleteTotal() throws Exception {
+        price(false, null);
+        Blueprint broken = blueprint(state(), BlueprintState.content(ContentId.parse("budget_test:unsupported"),
+            new ContentId[0], new club.heiqi.qz_architect.blueprint.model.StateValue[0]));
+        Projection projection = projection(broken);
+        BudgetEnvironment environment = new BudgetEnvironment();
+        begin(projection, environment, 2L);
+        BudgetComputation computation = computation(projection, broken, environment);
+        computation.step(0L);
+        computation.step(0L);
+        assertEquals(BudgetStatus.FAILED, projection.getBudget().getStatus());
+        assertEquals(1L, projection.getBudget().getScannedPrefix());
+        assertEquals(1L, projection.getManifest().needOf(KEY));
+        assertFalse(computation.step(0L));
+    }
+
+    @Test
+    public void aCostCallbackFailureAndOverflowKeepTheLastCommittedPrefix() throws Exception {
+        price(false, () -> { throw new IllegalArgumentException("broken cost"); });
+        Blueprint blueprint = blueprint(state(), state());
+        Projection projection = projection(blueprint);
+        BudgetEnvironment environment = new BudgetEnvironment();
+        begin(projection, environment, 2L);
+        assertTrue(computation(projection, blueprint, environment).step(0L));
+        assertEquals(BudgetStatus.FAILED, projection.getBudget().getStatus());
+        assertEquals(0L, projection.getBudget().getScannedPrefix());
+        assertTrue(projection.getManifest().isEmpty());
+        // 用生产注册入口替换高优先级规则，给后续片制造 long 聚合溢出。
+        MaterialCostAdapters.register(Collections.singletonList(BLOCK_NAME), new Cost(false, null), 10);
+        long generation = projection.beginBudget("overflow", 2L);
+        projection.advanceBudget(generation, 0L, 1L, Collections.singletonMap(KEY, Long.valueOf(Long.MAX_VALUE)));
+        BudgetComputation overflow = computation(projection, blueprint, environment);
+        overflow.step(0L);
+        assertEquals(BudgetStatus.FAILED, projection.getBudget().getStatus());
+        assertEquals(1L, projection.getBudget().getScannedPrefix());
+        assertEquals(Long.MAX_VALUE, projection.getManifest().needOf(KEY));
+    }
+
+    @Test
+    public void invalidTileEntityPayloadNeverReachesTheCostCallback() throws Exception {
+        int[] calls = { 0 };
+        price(false, () -> calls[0]++);
+        Blueprint base = blueprint(state());
+        CubicCell cell = base.getCell(0L);
+        Blueprint invalid = Blueprint.builder(base.getHeader()).append(new CubicCell(cell.getPalette(),
+            cell.getPaletteIds(), new int[] { 0 }, new club.heiqi.qz_architect.blueprint.model.TileEntityData[] {
+                new club.heiqi.qz_architect.blueprint.model.TileEntityData(new byte[] { 10, 0 }) })).build();
+        Projection projection = projection(invalid);
+        BudgetEnvironment environment = new BudgetEnvironment();
+        begin(projection, environment, 1L);
+        computation(projection, invalid, environment).step(0L);
+        assertEquals(BudgetStatus.FAILED, projection.getBudget().getStatus());
+        assertEquals(0L, projection.getBudget().getScannedPrefix());
+        assertEquals("原始 NBT 在变换和成本解码前先过同源信任边界", 0, calls[0]);
+    }
+
+    @Test
+    public void cancellationAndLateGenerationCannotPublish() throws Exception {
+        BudgetComputation[] inCallback = new BudgetComputation[1];
+        price(false, () -> inCallback[0].cancel());
+        Blueprint blueprint = blueprint(state());
+        Projection projection = projection(blueprint);
+        BudgetEnvironment environment = new BudgetEnvironment();
+        begin(projection, environment, 1L);
+        inCallback[0] = computation(projection, blueprint, environment);
+        assertFalse(inCallback[0].step(0L));
+        assertEquals(0L, projection.getBudget().getScannedPrefix());
+        assertTrue(projection.getManifest().isEmpty());
+        BudgetComputation late = computation(projection, blueprint, environment);
+        projection.beginBudget("replacement", 1L);
+        assertFalse(late.step(0L));
+        assertEquals(0L, projection.getBudget().getScannedPrefix());
+    }
+
+    @Test
+    public void unknownRulesReuseOnlyWithinSessionAndInvalidateOnRevision() throws Exception {
+        price(false, null);
+        BudgetEnvironment environment = new BudgetEnvironment();
+        BudgetEnvironment.Snapshot before = environment.current();
+        assertSame("每次查询不重新哈希环境", before, environment.current());
+        assertNotEquals("未签名成本不能跨会话伪造命中", before.fingerprint,
+            new BudgetEnvironment().current().fingerprint);
+        MaterialCostAdapters.invalidate();
+        assertNotEquals("同一会话的 revision 变化也必须失效", before.fingerprint,
+            environment.current().fingerprint);
+        Blueprint blueprint = blueprint(state());
+        Projection projection = projection(blueprint);
+        begin(projection, environment, 1L);
+        computation(projection, blueprint, environment).step(0L);
+        long completedGeneration = projection.getBudget().getGeneration();
+        File directory = Files.createTempDirectory("budget-unknown-restart").toFile();
+        assertTrue(ProjectionStore.save(directory, projection));
+        ServerProjectionRegistry registry = registry(directory);
+        invoke(registry, "loadProjections", new Class<?>[0]);
+        Projection loaded = projections(registry).get(Long.valueOf(1L));
+        invoke(registry, "activateBudget", new Class<?>[] { Projection.class, Blueprint.class }, loaded, blueprint);
+        assertEquals(completedGeneration + 1L, loaded.getBudget().getGeneration());
+        assertEquals(BudgetStatus.PARTIAL, loaded.getBudget().getStatus());
+        assertTrue(loaded.getManifest().isEmpty());
+        long resumedGeneration = loaded.getBudget().getGeneration();
+        invoke(registry, "activateBudget", new Class<?>[] { Projection.class, Blueprint.class }, loaded, blueprint);
+        assertEquals("同会话再次主动检查不得反复重算", resumedGeneration, loaded.getBudget().getGeneration());
+    }
+
+    @Test
+    public void trustedFreeBudgetHasStableIdentityAcrossSessions() throws Exception {
+        // Forge 的 Loader 构造器硬转 LaunchClassLoader；Gradle JUnit 没有启动器，直接调用会
+        // ClassCastException 并正确降级成不可证明环境。这里只补齐空模组平台事实，不伪造预算指纹。
+        Field loaderInstance = cpw.mods.fml.common.Loader.class.getDeclaredField("instance");
+        loaderInstance.setAccessible(true);
+        Object previousLoader = loaderInstance.get(null);
+        Field unsafe = Unsafe.class.getDeclaredField("theUnsafe");
+        unsafe.setAccessible(true);
+        cpw.mods.fml.common.Loader emptyLoader = (cpw.mods.fml.common.Loader)
+            ((Unsafe) unsafe.get(null)).allocateInstance(cpw.mods.fml.common.Loader.class);
+        Field controller = cpw.mods.fml.common.Loader.class.getDeclaredField("modController");
+        controller.setAccessible(true);
+        controller.set(emptyLoader, new cpw.mods.fml.common.LoadController(emptyLoader));
+        loaderInstance.set(null, emptyLoader);
+        try {
+            // 没有外部贡献者，方块与物品都用原版类；无 ItemBlock 形态沿同源规则免费。
+            Blueprint blueprint = blueprint(state());
+            Projection projection = projection(blueprint);
+            BudgetEnvironment first = new BudgetEnvironment();
+            begin(projection, first, 1L);
+            assertTrue(computation(projection, blueprint, first).step(0L));
+            assertEquals(BudgetStatus.VALID, projection.getBudget().getStatus());
+            assertTrue(projection.getManifest().isEmpty());
+            Projection restored = ProjectionCodec.decode(ProjectionCodec.encode(projection));
+            BudgetEnvironment.Snapshot restarted = new BudgetEnvironment().current();
+            assertEquals(restored.getBudget().getIdentity(), BudgetIdentity.create(restored.getQzbpDigest(),
+                restored.getTransform(), restarted.policy, restarted.fingerprint));
+            File directory = Files.createTempDirectory("budget-restart").toFile();
+            assertTrue(ProjectionStore.save(directory, restored));
+            ServerProjectionRegistry registry = registry(directory);
+            invoke(registry, "loadProjections", new Class<?>[0]);
+            Projection loaded = projections(registry).get(Long.valueOf(restored.getId()));
+            long generation = loaded.getBudget().getGeneration();
+            invoke(registry, "activateBudget", new Class<?>[] { Projection.class, Blueprint.class }, loaded, null);
+            assertEquals("可信 VALID(empty) 重启命中不重开世代", generation, loaded.getBudget().getGeneration());
+            assertTrue("命中不建立扫描任务", budgets(registry).isEmpty());
+        } finally {
+            loaderInstance.set(null, previousLoader);
+        }
+    }
+
+    @Test
+    public void independentCompletionPersistsWithoutAnyBuildAndWrongIdentityResetsThePrefix() throws Exception {
+        price(false, null);
+        Blueprint blueprint = blueprint(state(), state());
+        Projection projection = projection(blueprint);
+        projection.getBuffer().deposit(KEY, 9L);
+        long previous = projection.beginBudget("old-definition", 2L);
+        projection.advanceBudget(previous, 0L, 1L, Collections.singletonMap(KEY, Long.valueOf(80L)));
+        File directory = Files.createTempDirectory("budget-independent").toFile();
+        ServerProjectionRegistry registry = registry(directory);
+        projections(registry).put(Long.valueOf(projection.getId()), projection);
+        invoke(registry, "activateBudget", new Class<?>[] { Projection.class, Blueprint.class }, projection, blueprint);
+        assertEquals(previous + 1L, projection.getBudget().getGeneration());
+        assertEquals(0L, projection.getBudget().getScannedPrefix());
+        assertTrue("错身份不能混入旧贡献", projection.getManifest().isEmpty());
+        for (int tick = 0; tick < 8 && projection.getBudget().getStatus() == BudgetStatus.PARTIAL; tick++) {
+            registry.onServerTick(new TickEvent.ServerTickEvent(TickEvent.Phase.START));
+        }
+        assertEquals(BudgetStatus.VALID, projection.getBudget().getStatus());
+        assertEquals(2L, projection.getManifest().needOf(KEY));
+        assertEquals(9L, projection.getBuffer().amountOf(KEY));
+        Projection saved = ProjectionStore.loadAll(directory).get(0);
+        assertEquals("无 BUILD 终态也必须立即保存", BudgetStatus.VALID, saved.getBudget().getStatus());
+        assertEquals(2L, saved.getManifest().needOf(KEY));
+    }
+
+    @Test
+    public void failedSignatureIsCachedAndDoesNotEscapeTheTick() throws Exception {
+        int[] signatureCalls = { 0 };
+        MaterialCostAdapters.register(Collections.singletonList(BLOCK_NAME), new MaterialCostAdapter() {
+            @Override public String id() { return "budget_test:bad-signature"; }
+            @Override public String budgetSemanticSignature() {
+                signatureCalls[0]++;
+                throw new IllegalStateException("signature failed");
+            }
+            @Override public Result resolve(LegacyBlockStateAdapter.ResolvedState state) { return Result.free(); }
+        });
+        BudgetEnvironment environment = new BudgetEnvironment();
+        BudgetEnvironment.Snapshot first = environment.current();
+        assertSame(first, environment.current());
+        assertEquals(1, signatureCalls[0]);
+        Blueprint blueprint = blueprint(state());
+        Projection projection = projection(blueprint);
+        begin(projection, environment, 1L);
+        assertTrue(computation(projection, blueprint, environment).step(0L));
+        assertEquals(BudgetStatus.VALID, projection.getBudget().getStatus());
+        assertEquals(1, signatureCalls[0]);
+    }
+
+    private static ServerProjectionRegistry registry(File directory) throws Exception {
+        Constructor<ServerProjectionRegistry> constructor = ServerProjectionRegistry.class.getDeclaredConstructor();
+        constructor.setAccessible(true);
+        ServerProjectionRegistry registry = constructor.newInstance();
+        Field world = ServerProjectionRegistry.class.getDeclaredField("worldDirectory");
+        world.setAccessible(true);
+        world.set(registry, directory);
+        return registry;
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Map<Long, Projection> projections(ServerProjectionRegistry registry) throws Exception {
+        Field field = ServerProjectionRegistry.class.getDeclaredField("projections");
+        field.setAccessible(true);
+        return (Map<Long, Projection>) field.get(registry);
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Map<Long, BudgetComputation> budgets(ServerProjectionRegistry registry) throws Exception {
+        Field field = ServerProjectionRegistry.class.getDeclaredField("budgets");
+        field.setAccessible(true);
+        return (Map<Long, BudgetComputation>) field.get(registry);
+    }
+
+    private static Object invoke(ServerProjectionRegistry registry, String name, Class<?>[] types, Object... args)
+        throws Exception {
+        Method method = ServerProjectionRegistry.class.getDeclaredMethod(name, types);
+        method.setAccessible(true);
+        return method.invoke(registry, args);
+    }
+
+    private void price(boolean free, Runnable callback) {
+        MaterialCostAdapters.register(Collections.singletonList(BLOCK_NAME), new Cost(free, callback));
+    }
+
+    private final class Cost implements MaterialCostAdapter {
+        private final boolean free;
+        private final Runnable callback;
+        Cost(boolean free, Runnable callback) { this.free = free; this.callback = callback; }
+        @Override public String id() { return "budget_test:cost"; }
+        @Override public Result resolve(LegacyBlockStateAdapter.ResolvedState state) throws IOException {
+            if (callback != null) callback.run();
+            return free ? Result.free() : Result.of(item, 0);
+        }
+    }
+
+    private static BlueprintState state() {
+        return LegacyBlockStateEncoding.opaque(ContentId.parse(BLOCK_NAME), 0);
+    }
+
+    private static Blueprint blueprint(BlueprintState... states) {
+        BlueprintHeader header = new BlueprintHeader(ContentId.parse("budget_test:blueprint"), "budget", states.length, 1, 1);
+        List<BlueprintState> palette = new ArrayList<BlueprintState>();
+        palette.add(BlueprintState.empty());
+        for (BlueprintState state : states) {
+            if (!palette.contains(state)) palette.add(state);
+        }
+        PaletteIdVolume.Builder ids = new PaletteIdVolume.Builder(CubicCell.VOLUME, palette.size());
+        for (int index = 0; index < CubicCell.VOLUME; index++) {
+            ids.append(index < states.length ? palette.indexOf(states[index]) : 0);
+        }
+        return Blueprint.builder(header).append(new CubicCell(palette.toArray(new BlueprintState[0]), ids.freeze())).build();
+    }
+
+    private static Projection projection(Blueprint blueprint) throws IOException {
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        QzbpCodec.write(blueprint, bytes);
+        return new Projection(1L, "owner", "Owner", 0, 0, 64, 0, OrthogonalTransform.identity(), null,
+            PlacementMode.STRICT, false, bytes.toByteArray(), 0L);
+    }
+
+    private static void begin(Projection projection, BudgetEnvironment environment, long volume) {
+        BudgetEnvironment.Snapshot snapshot = environment.current();
+        projection.beginBudget(BudgetIdentity.create(projection.getQzbpDigest(), projection.getTransform(),
+            snapshot.policy, snapshot.fingerprint), volume);
+    }
+
+    private static BudgetComputation computation(Projection projection, Blueprint blueprint, BudgetEnvironment environment) {
+        return new BudgetComputation(projection, blueprint, new LegacyBlockStateAdapter(),
+            new MinecraftTileEntityDataAdapter(), new PlacementItemCostResolver(), environment, environment.current());
+    }
+
+    private static Object freshRegistry(Class<?> type, int maximum, int minimum, char discriminator) throws Exception {
+        Constructor<?> constructor = FMLControlledNamespacedRegistry.class.getDeclaredConstructor(
+            String.class, int.class, int.class, Class.class, char.class);
+        constructor.setAccessible(true);
+        return constructor.newInstance(null, maximum, minimum, type, discriminator);
+    }
+
+    private static void copyRegistry(Object target, Object source) throws Exception {
+        Method method = FMLControlledNamespacedRegistry.class.getDeclaredMethod("set", FMLControlledNamespacedRegistry.class);
+        method.setAccessible(true);
+        method.invoke(target, source);
+    }
+
+    private static void addRaw(Object registry, int id, String name, Object value) throws Exception {
+        Method method = FMLControlledNamespacedRegistry.class.getDeclaredMethod("addObjectRaw", int.class, String.class, Object.class);
+        method.setAccessible(true);
+        method.invoke(registry, id, name, value);
+    }
+
+    /** 只在测试中隔离全局贡献者；保留生产注册表对象，离开时恢复原始内容和冻结状态。 */
+    static final class RegistrySnapshot {
+        private final Object registry;
+        private final Map<Field, Object> fields = new LinkedHashMap<Field, Object>();
+        @SuppressWarnings({ "rawtypes", "unchecked" })
+        RegistrySnapshot(Class<?> facade) throws Exception {
+            Field field = facade.getDeclaredField("REGISTRY");
+            field.setAccessible(true);
+            registry = field.get(null);
+            for (Field member : registry.getClass().getDeclaredFields()) {
+                if (Modifier.isStatic(member.getModifiers()) || "extensionPoint".equals(member.getName())) continue;
+                member.setAccessible(true);
+                Object value = member.get(registry);
+                fields.put(member, value instanceof Map ? new LinkedHashMap((Map) value)
+                    : value instanceof List ? new ArrayList((List) value) : value);
+                if (Modifier.isFinal(member.getModifiers()) && value instanceof Map) ((Map) value).clear();
+                else if (Modifier.isFinal(member.getModifiers()) && value instanceof List) ((List) value).clear();
+                else if (member.getType() == boolean.class) member.setBoolean(registry, false);
+                else if (member.getType() == long.class) member.setLong(registry, "fingerprintRevision".equals(member.getName()) ? -1L : 0L);
+                else member.set(registry, null);
+            }
+        }
+        @SuppressWarnings({ "rawtypes", "unchecked" })
+        void restore() throws Exception {
+            for (Map.Entry<Field, Object> entry : fields.entrySet()) {
+                Field field = entry.getKey();
+                Object value = field.get(registry);
+                if (Modifier.isFinal(field.getModifiers()) && value instanceof Map) {
+                    ((Map) value).clear(); ((Map) value).putAll((Map) entry.getValue());
+                } else if (Modifier.isFinal(field.getModifiers()) && value instanceof List) {
+                    ((List) value).clear(); ((List) value).addAll((List) entry.getValue());
+                } else field.set(registry, entry.getValue());
+            }
+        }
+    }
+}

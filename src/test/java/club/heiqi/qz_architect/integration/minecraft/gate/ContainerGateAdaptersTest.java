@@ -96,6 +96,53 @@ public class ContainerGateAdaptersTest {
             ContainerGateAdapters.isContainer(PLAIN, 0));
     }
 
+    /** 有效配置改变时门控判据与解释身份同源失效；暖查询不再读取签名。 */
+    @Test
+    public void aBudgetSignatureTracksTheEffectiveGateConfiguration() {
+        GateStateTestBridge.Snapshot before = GateStateTestBridge.snapshot();
+        final int[] metadata = { 3 };
+        final int[] signatureQueries = { 0 };
+        try {
+            long revision = ContainerGateAdapters.revision();
+            ContainerGateAdapters.register(new ContainerGateAdapter() {
+                @Override
+                public boolean isContainer(Block block, int meta) {
+                    return block == MODDED_MACHINE && meta == metadata[0];
+                }
+
+                @Override
+                public String id() {
+                    return "test:signed-machine";
+                }
+
+                @Override
+                public String budgetSemanticSignature() {
+                    signatureQueries[0]++;
+                    return "test:signed-machine:v1:container-meta=" + metadata[0];
+                }
+            });
+            assertTrue(ContainerGateAdapters.revision() > revision);
+            String original = ContainerGateAdapters.semanticFingerprint();
+            assertNotNull(original);
+            int queries = signatureQueries[0];
+            assertEquals(original, ContainerGateAdapters.semanticFingerprint());
+            assertEquals(queries, signatureQueries[0]);
+            assertTrue(ContainerGateAdapters.isContainer(MODDED_MACHINE, 3));
+            metadata[0] = 4;
+            revision = ContainerGateAdapters.revision();
+            ContainerGateAdapters.invalidate();
+            assertTrue(ContainerGateAdapters.revision() > revision);
+            assertFalse(original.equals(ContainerGateAdapters.semanticFingerprint()));
+            assertFalse(ContainerGateAdapters.isContainer(MODDED_MACHINE, 3));
+            assertTrue(ContainerGateAdapters.isContainer(MODDED_MACHINE, 4));
+            assertNotNull(VanillaContainerGate.INSTANCE.budgetSemanticSignature());
+            ContainerGateAdapters.register(new FixedGate("test:unsigned", PLAIN));
+            assertNull(ContainerGateAdapters.semanticFingerprint());
+        } finally {
+            GateStateTestBridge.restore(before);
+        }
+    }
+
     @Test
     public void aNullBlockIsNeverAContainer() {
         assertFalse("没有方块就没有容器", ContainerGateAdapters.isContainer(null, 0));

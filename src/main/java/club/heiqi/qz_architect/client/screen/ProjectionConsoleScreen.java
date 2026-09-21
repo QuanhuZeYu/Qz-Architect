@@ -6,6 +6,7 @@ import java.util.List;
 import java.util.Objects;
 
 import club.heiqi.qz_architect.QzArchitect;
+import club.heiqi.qz_architect.blueprint.projection.BudgetStatus;
 import club.heiqi.qz_architect.client.ClientBlueprintPlacementController;
 import club.heiqi.qz_architect.client.ClientFeedback;
 import club.heiqi.qz_architect.client.config.QzArchitectClientConfig;
@@ -71,7 +72,7 @@ public final class ProjectionConsoleScreen extends McScreenBridge {
     @Override
     public void drawScreen(int mouseX, int mouseY, float partialTicks) {
         super.drawScreen(mouseX, mouseY, partialTicks);
-        // 读数每帧从控制器拉：投影表是服务端权威，客户端不自行推断，界面只做镜像
+        // 每帧只检查视图/选择与环境水位；预算解析和本地化只在读数变化时发生。
         surface.updateReadouts(controller);
         if (surface.consumeCloseRequested()) {
             Minecraft.getMinecraft().displayGuiScreen(null);
@@ -106,6 +107,17 @@ public final class ProjectionConsoleScreen extends McScreenBridge {
         private final Signal<Integer> highlight = Signal.create(Integer.valueOf(-1));
         private final Signal<String> moveTargetSignal = Signal.create("");
         private final Signal<String> failureSignal = Signal.create("");
+        private final Signal<String> budgetSignal = Signal.create("");
+        private final Signal<String> materialDetailSignal = Signal.create("");
+        private final Signal<List<SceneVirtualGrid.Item>> materialRows =
+            Signal.create(Collections.<SceneVirtualGrid.Item>emptyList());
+        private final Signal<Integer> materialHighlight = Signal.create(Integer.valueOf(-1));
+        private final Signal<Boolean> hasMaterials = Signal.create(Boolean.FALSE);
+        private List<ProjectionReadout> lastReadouts = Collections.emptyList();
+        private long lastViewRevision = -1L;
+        private long lastResourceEpoch = -1L;
+        private long lastLanguageEpoch = -1L;
+        private ProjectionReadout selectedReadout;
         /** 会话态文案（"正在请求取消投影…"这类）。面板在屏时它在控制器与玩家之间唯一的回声。 */
         private final Signal<String> statusSignal = Signal.create("");
         /**
@@ -173,7 +185,13 @@ public final class ProjectionConsoleScreen extends McScreenBridge {
             SceneScrollContainer.attach(runtime, panel, 2, 10, 0x00000000, 0, content -> {
                 content.appendChild(grid());
                 content.appendChild(section("qz_architect.placement.layer_order.disabled"));
-                content.appendChild(section("qz_architect.placement.budget.disabled"));
+                SceneNode budget = boundText(budgetSignal, SceneThemes.foreground(runtime), 12, 0);
+                content.appendChild(budget);
+                BlueprintUi.bindWrapping(runtime, content, budget);
+                runtime.show(content, hasMaterials, this::materialGrid);
+                SceneNode material = boundText(materialDetailSignal, SceneThemes.mutedForeground(runtime), 12, 0);
+                content.appendChild(material);
+                BlueprintUi.bindWrapping(runtime, content, material);
                 content.appendChild(boundText(statusSignal, SceneThemes.warningText(runtime), 12, 18));
                 content.appendChild(section("qz_architect.placement.section.position"));
                 content.appendChild(boundText(moveTargetSignal, SceneThemes.foreground(runtime), 12, 18));
@@ -399,20 +417,29 @@ public final class ProjectionConsoleScreen extends McScreenBridge {
 
         private void updateReadouts(ClientBlueprintPlacementController controller) {
             View view = controller.getProjectionView();
-            List<SceneVirtualGrid.Item> next = new ArrayList<SceneVirtualGrid.Item>();
-            if (view != null) {
-                for (ProjectionReadout readout : view.getProjections()) {
-                    next.add(new SceneVirtualGrid.Item(
-                        Long.valueOf(readout.getId()),
-                        null,
-                        rowText(readout)));
+            long revision = view == null ? -1L : view.getRevision();
+            long resourceEpoch = runtime.environment().resources().resourceEpoch();
+            long languageEpoch = runtime.environment().locale().nameEpoch();
+            boolean environmentChanged = resourceEpoch != lastResourceEpoch || languageEpoch != lastLanguageEpoch;
+            List<ProjectionReadout> readouts = view == null
+                ? Collections.<ProjectionReadout>emptyList() : view.getProjections();
+            // 同 revision 的有效清单也可能因可靠删除回执减少一项；比较行引用保留该失效通道。
+            if (revision != lastViewRevision || !readouts.equals(lastReadouts) || environmentChanged) {
+                List<SceneVirtualGrid.Item> next = new ArrayList<SceneVirtualGrid.Item>();
+                for (ProjectionReadout readout : readouts) {
+                    next.add(new SceneVirtualGrid.Item(Long.valueOf(readout.getId()), null, rowText(readout)));
                 }
-            }
-            // 内容不变就不写信号：SceneVirtualGrid 按 key 做最小重建，每帧写新列表会让它每帧比对
-            if (!next.equals(rows.get())) {
                 rows.set(next);
+                lastReadouts = readouts;
+                lastViewRevision = revision;
+                lastResourceEpoch = resourceEpoch;
+                lastLanguageEpoch = languageEpoch;
             }
             int index = ProjectionConsole.selectedIndex(view, controller.getCurrentProjectionId());
+            ProjectionReadout selected = index < 0 ? null : readouts.get(index);
+            if (selected != selectedReadout || environmentChanged) {
+                updateBudget(selected);
+            }
             if (highlight.get().intValue() != index) {
                 highlight.set(Integer.valueOf(index));
             }
@@ -475,7 +502,8 @@ public final class ProjectionConsoleScreen extends McScreenBridge {
                 Long.valueOf(readout.getId()),
                 readout.getOwnerName(),
                 ClientFeedback.describe(PlacementStatusKeys.projectionStateKey(readout.getState())),
-                materialsText(readout) + runText(readout));
+                ClientFeedback.describe("qz_architect.placement.budget.row", budgetStatusText(readout))
+                    + runText(readout));
         }
 
         /**
@@ -519,21 +547,103 @@ public final class ProjectionConsoleScreen extends McScreenBridge {
                 : "";
         }
 
-        /** 材料读数：未统计 / 已备齐 / 还缺几种。缺料要在按下「填充建造」之前就看得见。 */
-        private static String materialsText(ProjectionReadout readout) {
-            if (ProjectionConsole.materialState(readout) == ProjectionConsole.MaterialState.UNKNOWN) {
-                return ClientFeedback.describe("qz_architect.placement.projection.materials_unknown");
+        /** 材料条目只挂载可见窗口；长名称和 long 读数在下方按面板宽度换行。 */
+        private SceneNode materialGrid() {
+            SceneNode host = SceneNode.column();
+            runtime.mount(host, () -> {
+                // 虚拟表的轨道高须随生效字体重建；不能让大字号破坏滚动窗口的固定 stride。
+                runtime.fontEpochSignal().get();
+                int rowHeight = Math.max(CELL_HEIGHT, runtime.lineHeight(12) + 16);
+                return SceneVirtualGrid.create(runtime, new SceneVirtualGrid.Props(
+                    materialRows, 1, CELL_WIDTH, rowHeight, 0, 4, 4, BlueprintUi.ALWAYS_ENABLED,
+                    item -> selectMaterial(((Integer) item.key()).intValue()),
+                    materialHighlight, index -> selectMaterial(index.intValue()), null)).root();
+            });
+            return host;
+        }
+
+        private void updateBudget(ProjectionReadout readout) {
+            boolean sameGeneration = selectedReadout != null && readout != null
+                && selectedReadout.getId() == readout.getId()
+                && selectedReadout.getBudgetGeneration() == readout.getBudgetGeneration();
+            selectedReadout = readout;
+            if (readout == null) {
+                setIfChanged(budgetSignal, ClientFeedback.describe("qz_architect.placement.budget.no_selection"));
+                materialRows.set(Collections.<SceneVirtualGrid.Item>emptyList());
+                hasMaterials.set(Boolean.FALSE);
+                selectMaterial(-1);
+                return;
             }
-            StringBuilder text = new StringBuilder();
-            text.append(ProjectionConsole.materialState(readout) == ProjectionConsole.MaterialState.READY
-                ? ClientFeedback.describe("qz_architect.placement.projection.materials_ready")
-                : ClientFeedback.describe(
-                    "qz_architect.placement.projection.materials_short",
-                    Integer.valueOf(ProjectionConsole.missingKinds(readout))));
+            StringBuilder summary = new StringBuilder(budgetStatusText(readout));
+            // FAILED 可能没有可解析体积，0/0 不能被解释成扫描完成。
+            if (readout.isBudgetEnabled() && (readout.getBudgetStatus() == BudgetStatus.PARTIAL
+                || readout.getBudgetStatus() == BudgetStatus.VALID)) {
+                summary.append("\n").append(ClientFeedback.describe("qz_architect.placement.budget.progress",
+                    Long.valueOf(readout.getBudgetScannedPrefix()), Long.valueOf(readout.getBudgetExpectedVolume())));
+            }
+            if (readout.getMaterials().isEmpty() && !readout.isTruncated()) {
+                summary.append("\n").append(ClientFeedback.describe("qz_architect.placement.budget.empty_balance"));
+            }
+            summary.append("\n").append(ClientFeedback.describe("qz_architect.placement.budget.meaning"));
+            // P4 才有可信的尚未消费义务 D；不能用 need-have 或默认 runMissing=0 冒充本轮缺口。
+            summary.append("\n").append(ClientFeedback.describe("qz_architect.placement.budget.run_missing_disabled"));
             if (readout.isTruncated()) {
-                text.append(ClientFeedback.describe("qz_architect.placement.projection.materials_truncated"));
+                summary.append("\n").append(ClientFeedback.describe(
+                    "qz_architect.placement.projection.materials_truncated"));
             }
-            return text.toString();
+            setIfChanged(budgetSignal, summary.toString());
+            List<SceneVirtualGrid.Item> next = new ArrayList<SceneVirtualGrid.Item>();
+            for (int index = 0; index < readout.getMaterials().size(); index++) {
+                next.add(new SceneVirtualGrid.Item(Integer.valueOf(index), null,
+                    materialName(readout.getMaterials().get(index))));
+            }
+            materialRows.set(next);
+            hasMaterials.set(Boolean.valueOf(!next.isEmpty()));
+            int selected = sameGeneration ? materialHighlight.get().intValue() : 0;
+            selectMaterial(next.isEmpty() ? -1 : Math.max(0, Math.min(selected, next.size() - 1)));
+        }
+
+        private void selectMaterial(int index) {
+            if (materialHighlight.get().intValue() != index) {
+                materialHighlight.set(Integer.valueOf(index));
+            }
+            if (selectedReadout == null || index < 0 || index >= selectedReadout.getMaterials().size()) {
+                setIfChanged(materialDetailSignal, "");
+                return;
+            }
+            ProjectionReadout.MaterialLine line = selectedReadout.getMaterials().get(index);
+            BudgetStatus status = selectedReadout.getBudgetStatus();
+            boolean prefixKnown = selectedReadout.isBudgetEnabled()
+                && (status == BudgetStatus.PARTIAL || status == BudgetStatus.VALID);
+            String unavailable = ClientFeedback.describe("qz_architect.placement.budget.unavailable");
+            setIfChanged(materialDetailSignal, ClientFeedback.describe("qz_architect.placement.budget.material",
+                materialName(line), prefixKnown ? Long.toString(line.getBudgetPrefix()) : unavailable,
+                selectedReadout.isBudgetEnabled() && status == BudgetStatus.VALID
+                    ? Long.toString(line.getBudgetTotal()) : unavailable,
+                Long.valueOf(line.getBufferBalance())));
+        }
+
+        private static String materialName(ProjectionReadout.MaterialLine line) {
+            return ClientFeedback.describe("qz_architect.placement.budget.material_name",
+                line.getName(), Integer.valueOf(line.getDamage()), line.isNbtMatched()
+                    ? ClientFeedback.describe("qz_architect.placement.budget.nbt_matched") : "");
+        }
+
+        private static String budgetStatusText(ProjectionReadout readout) {
+            if (!readout.isBudgetEnabled()) {
+                return ClientFeedback.describe("qz_architect.placement.budget.disabled");
+            }
+            switch (readout.getBudgetStatus()) {
+                case PARTIAL:
+                    return ClientFeedback.describe("qz_architect.placement.budget.partial");
+                case VALID:
+                    return ClientFeedback.describe(readout.getMaterials().isEmpty() && !readout.isTruncated()
+                        ? "qz_architect.placement.budget.valid_empty" : "qz_architect.placement.budget.valid");
+                case FAILED:
+                    return ClientFeedback.describe("qz_architect.placement.budget.failed");
+                default:
+                    return ClientFeedback.describe("qz_architect.placement.budget.unknown");
+            }
         }
 
         /** 一个按钮的规格：文案键 + 可用信号 + 动作。 */

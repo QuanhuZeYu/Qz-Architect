@@ -196,10 +196,7 @@ public final class ProjectionCodec {
         for (Map.Entry<MaterialKey, Long> entry : buffer.entrySet()) {
             projection.getBuffer().deposit(entry.getKey(), entry.getValue().longValue());
         }
-        for (Map.Entry<MaterialKey, Long> entry : manifest.entrySet()) {
-            projection.getManifest().record(entry.getKey(), entry.getValue().longValue());
-        }
-        projection.setBudget(budget);
+        projection.restoreBudget(budget, manifest);
         projection.setSuppliedTotals(supplied);
         projection.setLastSupplyRequestId(lastSupplyRequestId);
         projection.setLastBuildRequestId(lastBuildRequestId);

@@ -23,7 +23,7 @@ import net.minecraft.item.Item;
  * 就不要为它们注册——这与状态适配扩展点（插件可明确说不支持）刻意不同，因为计价不需要"我接管了
  * 但处理不了"这种中间态：接管者总能给出一个价格。</p>
  */
-public interface MaterialCostAdapter {
+public interface MaterialCostAdapter extends club.heiqi.qz_architect.blueprint.adapter.BudgetSemanticContributor {
 
     /**
      * 解析一格的物品成本。

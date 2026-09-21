@@ -76,6 +76,8 @@ public final class GateStateTestBridge {
         List<ContainerGateAdapter> current = contributorsField();
         current.clear();
         current.addAll(snapshot.contributors);
+        // 夹具恢复同样要通知已缓存的解释环境，避免把测试贡献者签名留给后续用例。
+        ContainerGateAdapters.invalidate();
     }
 
     @SuppressWarnings("unchecked")

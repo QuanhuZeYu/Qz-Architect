@@ -99,34 +99,79 @@ public class ProjectionModelTest {
 
     // ------------------------------------------------------------------ 材料清单
 
-    /**
-     * 清单是"需要多少"的快照：重复登记同一身份<b>只改数量、不累加</b>。
-     *
-     * <p>累加形态在"重新算一次需求"（再编辑 / 移动后重新填充）时会翻倍，而那是个静默错误：
-     * 玩家会看到需求量凭空变两倍。</p>
-     */
+    /** 重复片、迟到片不能二次累加；新代缩水清空旧键且资产不受影响。 */
     @Test
-    public void manifestRecordsNeedsAsASnapshot() {
-        MaterialManifest manifest = new MaterialManifest();
+    public void manifestCommitsEachPrefixOnceAndResetsTheEntireGeneration() throws Exception {
+        Projection projection = sample();
         MaterialKey stone = new MaterialKey("minecraft:stone", 0, null);
-
-        manifest.record(stone, 10L);
-        manifest.record(stone, 10L);
-
-        assertEquals(10L, manifest.needOf(stone));
-        assertEquals(1, manifest.size());
-        assertFalse("只有清单为空才轮到短路分支", manifest.isEmpty());
-        assertEquals(0L, manifest.needOf(new MaterialKey("minecraft:dirt", 0, null)));
+        MaterialKey dirt = new MaterialKey("minecraft:dirt", 0, null);
+        projection.getBuffer().deposit(stone, 40L);
+        projection.setSuppliedTotals(java.util.Collections.singletonMap(stone, Long.valueOf(80L)));
+        long old = projection.beginBudget("first", 10L);
+        assertTrue(projection.advanceBudget(old, 0L, 4L, java.util.Collections.singletonMap(stone, 6L)));
+        assertFalse(projection.advanceBudget(old, 0L, 4L, java.util.Collections.singletonMap(stone, 6L)));
+        Projection resumed = ProjectionCodec.decode(ProjectionCodec.encode(projection));
+        assertFalse(resumed.advanceBudget(old, 0L, 4L, java.util.Collections.singletonMap(stone, 6L)));
+        assertTrue(resumed.advanceBudget(old, 4L, 10L, java.util.Collections.singletonMap(stone, 4L)));
+        assertEquals(10L, resumed.getManifest().needOf(stone));
+        assertEquals(BudgetStatus.VALID, resumed.getBudget().getStatus());
+        long next = resumed.beginBudget("second", 10L);
+        assertTrue(resumed.getManifest().isEmpty());
+        assertEquals(0L, resumed.getBudget().getScannedPrefix());
+        assertFalse(resumed.advanceBudget(old, 4L, 10L, java.util.Collections.singletonMap(stone, 4L)));
+        assertFalse(resumed.failBudget(old, 4L));
+        assertTrue(resumed.advanceBudget(next, 0L, 10L, java.util.Collections.singletonMap(dirt, 2L)));
+        assertEquals(0L, resumed.getManifest().needOf(stone));
+        assertEquals(2L, resumed.getManifest().needOf(dirt));
+        assertEquals(40L, resumed.getBuffer().amountOf(stone));
+        assertEquals(Long.valueOf(80L), resumed.getSuppliedTotals().get(stone));
     }
 
-    /** 非正需求量属于调用方的编程错误：静默接受会掩盖"需求算成 0 了"。 */
+    /** 聚合溢出发生在整片中途时，前缀和先前键也必须原样保留。 */
     @Test
-    public void manifestRejectsNonPositiveNeeds() {
-        MaterialManifest manifest = new MaterialManifest();
+    public void manifestRejectsInvalidOrOverflowingSlicesAtomically() {
+        Projection projection = sample();
         MaterialKey stone = new MaterialKey("minecraft:stone", 0, null);
-        assertThrows(IllegalArgumentException.class, () -> manifest.record(stone, 0L));
-        assertThrows(IllegalArgumentException.class, () -> manifest.record(stone, -1L));
-        assertEquals(0L, manifest.needOf(stone));
+        MaterialKey dirt = new MaterialKey("minecraft:dirt", 0, null);
+        long generation = projection.beginBudget("overflow", 10L);
+        assertTrue(projection.advanceBudget(generation, 0L, 1L,
+            java.util.Collections.singletonMap(stone, Long.MAX_VALUE)));
+        java.util.Map<MaterialKey, Long> slice = new java.util.LinkedHashMap<MaterialKey, Long>();
+        slice.put(dirt, 2L);
+        slice.put(stone, 1L);
+        assertThrows(ArithmeticException.class, () -> projection.advanceBudget(generation, 1L, 2L, slice));
+        assertEquals(0L, projection.getManifest().needOf(dirt));
+        assertEquals(Long.MAX_VALUE, projection.getManifest().needOf(stone));
+        assertEquals(1L, projection.getBudget().getScannedPrefix());
+        for (long amount : new long[] { 0L, -1L }) {
+            assertThrows(IllegalArgumentException.class, () -> projection.advanceBudget(generation, 1L, 2L,
+                java.util.Collections.singletonMap(dirt, amount)));
+        }
+        assertThrows(IllegalArgumentException.class, () -> projection.advanceBudget(generation, 1L, 1L, slice));
+        assertThrows(IllegalArgumentException.class, () -> projection.advanceBudget(generation, 1L, 11L, slice));
+        assertTrue(projection.failBudget(generation, 1L));
+        assertFalse(projection.advanceBudget(generation, 1L, 2L, java.util.Collections.singletonMap(dirt, 2L)));
+        assertEquals(1L, projection.getBudget().getScannedPrefix());
+        assertEquals(BudgetStatus.FAILED, projection.getBudget().getStatus());
+    }
+
+    /** 解析失败连体积都未知时，不得借伪造体积或旧贡献展示进度。 */
+    @Test
+    public void undecodableBlueprintFailureHasNoFabricatedVolume() throws Exception {
+        Projection projection = sample();
+        long old = projection.beginBudget("before-error", 10L);
+        assertTrue(projection.advanceBudget(old, 0L, 4L,
+            java.util.Collections.singletonMap(new MaterialKey("minecraft:stone", 0, null), 5L)));
+        long failed = projection.failBudget("decode-error");
+        Projection decoded = ProjectionCodec.decode(ProjectionCodec.encode(projection));
+        assertTrue(failed > old);
+        assertEquals(BudgetStatus.FAILED, decoded.getBudget().getStatus());
+        assertEquals(0L, decoded.getBudget().getExpectedVolume());
+        assertEquals(0L, decoded.getBudget().getScannedPrefix());
+        assertTrue(decoded.getManifest().isEmpty());
+        for (BudgetStatus status : new BudgetStatus[] { BudgetStatus.PARTIAL, BudgetStatus.VALID }) {
+            assertThrows(IllegalArgumentException.class, () -> new BudgetSnapshot(status, failed, "bad", 0L, 0L));
+        }
     }
 
     // ------------------------------------------------------------------ 存档
@@ -140,8 +185,11 @@ public class ProjectionModelTest {
         projection.setLastBatchId(99L);
         projection.getBuffer().deposit(new MaterialKey("minecraft:stone", 0, null), 64L);
         projection.getBuffer().deposit(new MaterialKey("minecraft:chest", 3, "{Items:[]}"), 2L);
-        projection.getManifest().record(new MaterialKey("minecraft:stone", 0, null), 128L);
-        projection.getManifest().record(new MaterialKey("minecraft:chest", 3, "{Items:[]}"), 4L);
+        long generation = projection.beginBudget("roundtrip", 4096L);
+        java.util.Map<MaterialKey, Long> needs = new java.util.LinkedHashMap<MaterialKey, Long>();
+        needs.put(new MaterialKey("minecraft:stone", 0, null), 128L);
+        needs.put(new MaterialKey("minecraft:chest", 3, "{Items:[]}"), 4L);
+        projection.advanceBudget(generation, 0L, 4096L, needs);
 
         Projection decoded = ProjectionCodec.decode(ProjectionCodec.encode(projection));
 
@@ -377,17 +425,21 @@ public class ProjectionModelTest {
             projection.setBuildAccepted(true);
             projection.setSuppliedTotals(java.util.Collections.singletonMap(stone, Long.valueOf(80L)));
             projection.getBuffer().deposit(chest, 17L);
-            projection.getManifest().record(stone, 60L);
+
             projection.setClosing("00000000-0000-0000-0000-0000000000bb", 53L,
                 java.util.Collections.singletonMap(chest, Long.valueOf(20L)));
             if (status != BudgetStatus.UNKNOWN) {
-                projection.setBudget(new BudgetSnapshot(status, 7L, "qzbp/transform/policy/environment",
-                    status == BudgetStatus.VALID ? 100L : 12L, 100L));
+                long generation = projection.beginBudget("qzbp/transform/policy/environment", 100L);
+                projection.advanceBudget(generation, 0L, status == BudgetStatus.VALID ? 100L : 12L,
+                    java.util.Collections.singletonMap(stone, 60L));
+                if (status == BudgetStatus.FAILED) {
+                    projection.failBudget(generation, 12L);
+                }
             }
 
             Projection decoded = ProjectionCodec.decode(ProjectionCodec.encode(projection));
             assertEquals(projection.getSuppliedTotals(), decoded.getSuppliedTotals());
-            assertEquals(60L, decoded.getManifest().needOf(stone));
+            assertEquals(status == BudgetStatus.UNKNOWN ? 0L : 60L, decoded.getManifest().needOf(stone));
             assertEquals(17L, decoded.getBuffer().amountOf(chest));
             assertEquals(31L, decoded.getLastSupplyRequestId());
             assertEquals(47L, decoded.getLastBuildRequestId());
@@ -409,7 +461,8 @@ public class ProjectionModelTest {
     public void emptyValidBudgetAndDefaultLayerArePersistable() throws Exception {
         Projection projection = new Projection(2L, "owner", "Owner", 0, 0, 0, 0,
             OrthogonalTransform.identity(), null, PlacementMode.STRICT, false, QZBP, 0L);
-        projection.setBudget(new BudgetSnapshot(BudgetStatus.VALID, 1L, "free-blueprint", 8L, 8L));
+        long generation = projection.beginBudget("free-blueprint", 8L);
+        projection.advanceBudget(generation, 0L, 8L, java.util.Collections.<MaterialKey, Long>emptyMap());
         Projection decoded = ProjectionCodec.decode(ProjectionCodec.encode(projection));
         assertEquals(LayerOrder.DEFAULT, decoded.getLayer());
         assertEquals(1, decoded.getLayer().getAxis());
@@ -492,6 +545,11 @@ public class ProjectionModelTest {
         byte[] beyondVolume = encoded.clone();
         java.nio.ByteBuffer.wrap(beyondVolume).putLong(offsets.get("scannedPrefix").intValue(), 101L);
         assertThrows(IOException.class, () -> ProjectionCodec.decode(beyondVolume));
+        byte[] unscannedContributions = encoded.clone();
+        java.nio.ByteBuffer.wrap(unscannedContributions).putLong(offsets.get("scannedPrefix").intValue(), 0L);
+        assertThrows(IOException.class, () -> ProjectionCodec.decode(unscannedContributions));
+        unscannedContributions[offsets.get("budgetStatus").intValue()] = 3;
+        assertThrows(IOException.class, () -> ProjectionCodec.decode(unscannedContributions));
         byte[] falseComplete = encoded.clone();
         falseComplete[offsets.get("budgetStatus").intValue()] = 2;
         assertThrows(IOException.class, () -> ProjectionCodec.decode(falseComplete));
@@ -508,6 +566,31 @@ public class ProjectionModelTest {
         unboundResponsibility[offsets.get("state").intValue()] = 0;
         assertThrows(IOException.class, () -> ProjectionCodec.decode(unboundResponsibility));
         assertThrows(IOException.class, () -> ProjectionCodec.decode(java.util.Arrays.copyOf(encoded, encoded.length + 1)));
+    }
+
+    /** P1/P2 曾合法产生 UNKNOWN 加旧尾扫表；仍读入，首次新代再清空，不能隔离旧资产。 */
+    @Test
+    public void unknownLegacyManifestIsReadableButNeverMixedIntoANewGeneration() throws Exception {
+        byte[] encoded = ProjectionCodec.encode(assetSample());
+        java.util.Map<String, Integer> offsets = fieldOffsets(encoded);
+        java.io.ByteArrayOutputStream bytes = new java.io.ByteArrayOutputStream();
+        bytes.write(encoded, 0, offsets.get("budgetStatus").intValue());
+        java.io.DataOutputStream output = new java.io.DataOutputStream(bytes);
+        output.writeByte(0);
+        output.writeLong(0L);
+        output.writeShort(0);
+        output.writeLong(0L);
+        output.writeLong(0L);
+        int tail = offsets.get("supplied").intValue();
+        output.write(encoded, tail, encoded.length - tail);
+        Projection decoded = ProjectionCodec.decode(bytes.toByteArray());
+        MaterialKey stone = new MaterialKey("minecraft:stone", 0, null);
+        assertEquals(BudgetStatus.UNKNOWN, decoded.getBudget().getStatus());
+        assertEquals(60L, decoded.getManifest().needOf(stone));
+        assertEquals(40L, decoded.getBuffer().amountOf(stone));
+        decoded.beginBudget("fresh", 100L);
+        assertTrue(decoded.getManifest().isEmpty());
+        assertEquals(40L, decoded.getBuffer().amountOf(stone));
     }
 
     /** 四张材料表都必须拒绝重复身份与非正数量，不能覆盖或累加损坏账目。 */
@@ -554,9 +637,9 @@ public class ProjectionModelTest {
         Projection projection = sample();
         MaterialKey stone = new MaterialKey("minecraft:stone", 0, null);
         projection.getBuffer().deposit(stone, 40L);
-        projection.getManifest().record(stone, 60L);
+        long generation = projection.beginBudget("identity", 100L);
+        projection.advanceBudget(generation, 0L, 12L, java.util.Collections.singletonMap(stone, 60L));
         projection.setSuppliedTotals(java.util.Collections.singletonMap(stone, Long.valueOf(80L)));
-        projection.setBudget(new BudgetSnapshot(BudgetStatus.PARTIAL, 3L, "identity", 12L, 100L));
         projection.setClosing("00000000-0000-0000-0000-0000000000bb", 5L,
             java.util.Collections.singletonMap(stone, Long.valueOf(40L)));
         projection.setState(ProjectionState.CLOSING);

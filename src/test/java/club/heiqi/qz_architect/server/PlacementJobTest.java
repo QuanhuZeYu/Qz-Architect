@@ -248,7 +248,6 @@ public class PlacementJobTest {
         RecordingModeAdapter adapter = new RecordingModeAdapter();
         Projection projection = forcedProjection();
         Item item = new Item().setUnlocalizedName("test:escrow");
-        RequiredItemStack escrowed = RequiredItemStack.of(item, 0, null);
         // 需求必须由真实聚合产生（八格各一份）：扣减现在按「APPLY 实际动手的格」结算，
         // 手动塞进 requiredItems 的假需求不会再被扣——测试必须走真实链路才说明问题。
         jobCostResolver = CostSeamTestBridge.resolverWithItem(item);
@@ -265,10 +264,7 @@ public class PlacementJobTest {
         assertEquals("每个安装单元在首个世界 API 前消费：八格各扣一件", 8L,
             job.counters().getCharged());
         assertTrue("成功路径容器必须扣空", projection.getBuffer().isEmpty());
-        assertEquals("材料清单必须留下来（玩家重登后要看需要什么）",
-            1, projection.getManifest().size());
-        assertEquals("清单里的需求量必须与需求一致",
-            8L, projection.getManifest().needOf(MaterialIdentities.keyOf(escrowed)));
+        assertTrue("BUILD 不再写预算；独立预算任务负责完整性和保存", projection.getManifest().isEmpty());
         jobCostResolver = new PlacementItemCostResolver();
         job.releaseResources();
     }

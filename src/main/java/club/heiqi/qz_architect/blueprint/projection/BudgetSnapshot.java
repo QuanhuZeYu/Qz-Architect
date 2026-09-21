@@ -30,8 +30,10 @@ public final class BudgetSnapshot {
                 throw new IllegalArgumentException("Unknown budget must have empty metadata");
             }
         } else {
-            if (generation == 0L || identity.isEmpty() || expectedVolume == 0L) {
-                throw new IllegalArgumentException("Known budget requires generation, identity and volume");
+            // 蓝图解析失败可能尚无体积；只有 FAILED 可表达 0/0，不能把未知体积伪装成完整预算。
+            if (generation == 0L || identity.isEmpty()
+                || (expectedVolume == 0L && status != BudgetStatus.FAILED)) {
+                throw new IllegalArgumentException("Known budget requires generation, identity and a valid volume");
             }
             if (status == BudgetStatus.VALID && scannedPrefix != expectedVolume) {
                 throw new IllegalArgumentException("Valid budget must cover the entire blueprint");

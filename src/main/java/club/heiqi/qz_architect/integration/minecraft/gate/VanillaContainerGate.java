@@ -26,6 +26,12 @@ public final class VanillaContainerGate implements ContainerGateAdapter {
         return VanillaContainerBlocks.isVanillaContainer(block);
     }
 
+    /** 清单无可变配置；清单判据变更时必须推进此语义版本。 */
+    @Override
+    public String budgetSemanticSignature() {
+        return "qz_architect:vanilla-containers:block-identity:all-metadata:v1";
+    }
+
     @Override
     public String id() {
         return "qz_architect:vanilla_containers";

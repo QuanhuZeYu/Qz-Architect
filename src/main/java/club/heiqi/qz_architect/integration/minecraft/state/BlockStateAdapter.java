@@ -21,7 +21,7 @@ import net.minecraft.block.Block;
  * {@link Result#unsupported()}，让上层按"未适配"如实计数与回报——猜一个近似方块放下去是数据损坏，
  * 不是显示问题。</p>
  */
-public interface BlockStateAdapter {
+public interface BlockStateAdapter extends club.heiqi.qz_architect.blueprint.adapter.BudgetSemanticContributor {
 
     /**
      * 把状态翻译为"可放置"或"不支持"。

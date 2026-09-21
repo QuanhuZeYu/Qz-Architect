@@ -16,6 +16,74 @@ import org.junit.Test;
 /** 扩展点注册表的契约：索引命中、兜底顺序、重复注册 fail-fast、冻结窗口与诊断快照。 */
 public class AdapterRegistryTest {
 
+    /** 内容映射相同可跨重启命中；注册次数不能充当签名，优先级、顺序和配置变化则必须失效。 */
+    @Test
+    public void semanticFingerprintTracksRulesAndMappingsRatherThanRegistrationCounts() {
+        SignedRule first = new SignedRule("rule-a:v1:price=2");
+        SignedRule second = new SignedRule("rule-b:v1:price=3");
+        AdapterRegistry<SignedRule> one = AdapterRegistry.create("cost");
+        AdapterRegistry<SignedRule> restarted = AdapterRegistry.create("cost");
+        one.register(Arrays.asList("mod:a", "mod:b"), first, 2);
+        restarted.register(Collections.singletonList("mod:b"), first, 2);
+        restarted.register(Collections.singletonList("mod:a"), first, 2);
+        assertTrue(one.revision() != restarted.revision());
+        String original = one.semanticFingerprint();
+        assertEquals(original, restarted.semanticFingerprint());
+        int queries = first.signatureQueries;
+        assertEquals(original, one.semanticFingerprint());
+        assertEquals("暖查询不得重复读取贡献者签名", queries, first.signatureQueries);
+        first.signature = "rule-a:v1:price=7";
+        long before = one.revision();
+        one.invalidate();
+        assertTrue(one.revision() > before);
+        assertFalse(original.equals(one.semanticFingerprint()));
+        one.register(Collections.singletonList("mod:a"), second, 3);
+        assertSame(second, one.lookup("mod:a"));
+        assertFalse(restarted.semanticFingerprint().equals(one.semanticFingerprint()));
+
+        AdapterRegistry<SignedRule> forward = AdapterRegistry.create("fallback");
+        AdapterRegistry<SignedRule> reverse = AdapterRegistry.create("fallback");
+        forward.registerFallback(first);
+        forward.registerFallback(second);
+        reverse.registerFallback(second);
+        reverse.registerFallback(first);
+        assertFalse(forward.semanticFingerprint().equals(reverse.semanticFingerprint()));
+        AdapterRegistry<SignedRule> priority = AdapterRegistry.create("cost");
+        priority.register(Arrays.asList("mod:a", "mod:b"), first, 3);
+        restarted.invalidate();
+        assertFalse(priority.semanticFingerprint().equals(restarted.semanticFingerprint()));
+    }
+
+    /** 同名、同类甚至可查询的插件也不能在没有显式语义签名时伪造跨会话证明。 */
+    @Test
+    public void unsignedContributorsNeverProduceAStableFingerprint() {
+        AdapterRegistry<Object> registry = AdapterRegistry.create("state");
+        assertTrue(registry.semanticFingerprint() != null);
+        registry.register(Collections.singletonList("mod:a"), new Object());
+        assertNull(registry.semanticFingerprint());
+        registry.invalidate();
+        assertNull(registry.semanticFingerprint());
+        AdapterRegistry<SignedRule> fallback = AdapterRegistry.create("state");
+        fallback.registerFallback(new SignedRule(null));
+        assertNull(fallback.semanticFingerprint());
+    }
+
+    private static final class SignedRule implements BudgetSemanticContributor {
+        private String signature;
+        private int signatureQueries;
+
+        private SignedRule(String signature) {
+            this.signature = signature;
+        }
+
+        @Override
+        public String budgetSemanticSignature() {
+            signatureQueries++;
+            return signature;
+        }
+    }
+
+
     @Test
     public void indexedAdaptersWinOverFallbackAndUnknownTypesStayUnadapted() {
         AdapterRegistry<String> registry = AdapterRegistry.create("test");

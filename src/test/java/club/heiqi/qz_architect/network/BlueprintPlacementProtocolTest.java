@@ -19,6 +19,7 @@ import java.util.Set;
 import org.junit.Test;
 
 import club.heiqi.qz_architect.blueprint.placement.PlacementMode;
+import club.heiqi.qz_architect.blueprint.projection.BudgetStatus;
 import club.heiqi.qz_architect.blueprint.projection.ProjectionState;
 import club.heiqi.qz_architect.blueprint.transform.OrthogonalTransform;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.CreateIntent;
@@ -1269,6 +1270,10 @@ public class BlueprintPlacementProtocolTest {
             new View(java.util.Collections.singletonList(readout), 1L));
         ProjectionReadout decoded = BlueprintPlacementProtocol.decodeView(frame).getProjections().get(0);
         assertFalse(decoded.isBudgetEnabled());
+        assertEquals(BudgetStatus.UNKNOWN, decoded.getBudgetStatus());
+        assertEquals(0L, decoded.getBudgetGeneration());
+        assertEquals(0L, decoded.getBudgetScannedPrefix());
+        assertEquals(0L, decoded.getBudgetExpectedVolume());
         assertNull(decoded.getClosingRecipient());
         assertEquals(0L, decoded.getClosingRequestId());
         ProjectionReadout.MaterialLine material = decoded.getMaterials().get(0);
@@ -1279,14 +1284,78 @@ public class BlueprintPlacementProtocolTest {
         assertEquals(0L, material.getSuppliedTotal());
         assertEquals(0L, material.getRunMissing());
         assertEquals(0L, material.getClosingOpeningBalance());
-        // 无运行、无终结责任时，材料向量之后仅有预算、责任与运行三个标志字节。
+        // 无运行、无终结责任时，材料向量后是预算启用/状态、三项进度，以及责任/运行标志。
+        int readoutSuffixBytes = 4 + 3 * Long.BYTES;
         for (int field = 0; field < 7; field++) {
             byte[] invalid = frame.clone();
-            java.nio.ByteBuffer.wrap(invalid).putLong(frame.length - 3 - (field + 1) * Long.BYTES, -1L);
+            java.nio.ByteBuffer.wrap(invalid).putLong(frame.length - readoutSuffixBytes - (field + 1) * Long.BYTES, -1L);
             assertThrows(IOException.class, () -> BlueprintPlacementProtocol.decodeView(invalid));
         }
         byte[] trailing = Arrays.copyOf(frame, frame.length + 1);
         assertThrows(IOException.class, () -> BlueprintPlacementProtocol.decodeView(trailing));
+    }
+
+    /** 四态与扫描进度必须穿过真实帧；完整空材料表不能退回 UNKNOWN。 */
+    @Test
+    public void budgetCompletenessAndProgressRoundTripIncludingEmptyAndFailedBudgets() throws Exception {
+        List<ProjectionReadout> rows = Arrays.asList(
+            budgetReadout(BudgetStatus.UNKNOWN, 0L, 0L, 0L),
+            budgetReadout(BudgetStatus.PARTIAL, 7L, 19L, 101L),
+            budgetReadout(BudgetStatus.VALID, 8L, 101L, 101L),
+            budgetReadout(BudgetStatus.FAILED, 9L, 0L, 0L),
+            budgetReadout(BudgetStatus.FAILED, 10L, 19L, 101L),
+            budgetReadout(BudgetStatus.VALID, Long.MAX_VALUE, Long.MAX_VALUE, Long.MAX_VALUE));
+        for (ProjectionReadout expected : rows) {
+            View decoded = BlueprintPlacementProtocol.decodeView(BlueprintPlacementProtocol.encodeView(
+                new View(java.util.Collections.singletonList(expected), 12L)));
+            assertEquals(12L, decoded.getRevision());
+            ProjectionReadout actual = decoded.getProjections().get(0);
+            assertTrue(actual.isBudgetEnabled());
+            assertEquals(expected.getBudgetStatus(), actual.getBudgetStatus());
+            assertEquals(expected.getBudgetGeneration(), actual.getBudgetGeneration());
+            assertEquals(expected.getBudgetScannedPrefix(), actual.getBudgetScannedPrefix());
+            assertEquals(expected.getBudgetExpectedVolume(), actual.getBudgetExpectedVolume());
+            assertTrue(actual.getMaterials().isEmpty());
+        }
+    }
+
+    /** 入包必须拒绝未知状态、负数与自相矛盾的完整性，不能把错误状态显示成完整零预算。 */
+    @Test
+    public void budgetWireRejectsInvalidStatusAndProgress() throws Exception {
+        byte[] frame = BlueprintPlacementProtocol.encodeView(new View(java.util.Collections.singletonList(
+            budgetReadout(BudgetStatus.PARTIAL, 7L, 19L, 101L)), 1L));
+        // 空材料、无责任、无运行：状态后为三个 long，再接责任与运行两个标志。
+        int statusAt = frame.length - 2 - 3 * Long.BYTES - 1;
+        byte[] invalidStatus = frame.clone();
+        invalidStatus[statusAt] = (byte) 255;
+        assertThrows(IOException.class, () -> BlueprintPlacementProtocol.decodeView(invalidStatus));
+        for (int field = 0; field < 3; field++) {
+            byte[] negative = frame.clone();
+            java.nio.ByteBuffer.wrap(negative).putLong(statusAt + 1 + field * Long.BYTES, -1L);
+            assertThrows(IOException.class, () -> BlueprintPlacementProtocol.decodeView(negative));
+        }
+        byte[] overrun = frame.clone();
+        java.nio.ByteBuffer.wrap(overrun).putLong(statusAt + 1 + Long.BYTES, 102L);
+        assertThrows(IOException.class, () -> BlueprintPlacementProtocol.decodeView(overrun));
+        byte[] finishedPartial = frame.clone();
+        java.nio.ByteBuffer.wrap(finishedPartial).putLong(statusAt + 1 + Long.BYTES, 101L);
+        assertThrows(IOException.class, () -> BlueprintPlacementProtocol.decodeView(finishedPartial));
+        byte[] prematureValid = frame.clone();
+        prematureValid[statusAt] = 2;
+        assertThrows(IOException.class, () -> BlueprintPlacementProtocol.decodeView(prematureValid));
+        byte[] populatedUnknown = frame.clone();
+        populatedUnknown[statusAt] = 0;
+        assertThrows(IOException.class, () -> BlueprintPlacementProtocol.decodeView(populatedUnknown));
+        byte[] missingGeneration = frame.clone();
+        java.nio.ByteBuffer.wrap(missingGeneration).putLong(statusAt + 1, 0L);
+        assertThrows(IOException.class, () -> BlueprintPlacementProtocol.decodeView(missingGeneration));
+    }
+
+    private static ProjectionReadout budgetReadout(BudgetStatus status, long generation, long prefix, long volume) {
+        return new ProjectionReadout(9L, "owner", ProjectionState.MARKED, 0, 0, 64, 0, null,
+            OrthogonalTransform.identity(), 0L, 0L, false,
+            java.util.Collections.<ProjectionReadout.MaterialLine>emptyList(), null, null, null,
+            true, null, 0L, status, generation, prefix, volume);
     }
 
     /** 同一退款账读数必须经 realtime、可靠视图与终态回执原样到达，不能只改一条 codec。 */

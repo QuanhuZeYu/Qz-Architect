@@ -35,6 +35,8 @@ public final class AdapterRegistry<T> {
     private Map<String, Entry<T>> index;
     private boolean frozen;
     private long revision;
+    private long fingerprintRevision = -1L;
+    private String semanticFingerprint;
 
     private AdapterRegistry(String extensionPoint) {
         this.extensionPoint = extensionPoint;
@@ -235,6 +237,56 @@ public final class AdapterRegistry<T> {
     /** @return 当前注册版本号；每次注册或失效自增，供缓存判断是否需要重建 */
     public long revision() {
         return revision;
+    }
+
+    /**
+     * 注册映射的语义摘要，按 revision 缓存；任一贡献者未签名时返回 null。
+     * 内容 ID 与优先级排序消除无关注册先后差异，兜底仍保留实际查询顺序。
+     * revision 只是失效信号，绝不写进跨重启的内容证明。
+     */
+    public String semanticFingerprint() {
+        if (fingerprintRevision != revision) {
+            semanticFingerprint = computeSemanticFingerprint();
+            fingerprintRevision = revision;
+        }
+        return semanticFingerprint;
+    }
+
+    private String computeSemanticFingerprint() {
+        List<String> fields = new ArrayList<String>();
+        fields.add(extensionPoint);
+        List<String> types = new ArrayList<String>(byType.keySet());
+        Collections.sort(types);
+        for (String type : types) {
+            List<Entry<T>> entries = new ArrayList<Entry<T>>(byType.get(type));
+            entries.sort((left, right) -> Integer.compare(left.priority, right.priority));
+            for (Entry<T> entry : entries) {
+                if (!addSemanticEntry(fields, "indexed", type, entry)) {
+                    return null;
+                }
+            }
+        }
+        for (Entry<T> entry : unindexed) {
+            if (!addSemanticEntry(fields, "fallback", "", entry)) {
+                return null;
+            }
+        }
+        return club.heiqi.qz_architect.blueprint.projection.BudgetIdentity.fingerprint(fields);
+    }
+
+    private static <T> boolean addSemanticEntry(List<String> fields, String kind, String type, Entry<T> entry) {
+        if (!(entry.adapter instanceof BudgetSemanticContributor)) {
+            return false;
+        }
+        String signature = ((BudgetSemanticContributor) entry.adapter).budgetSemanticSignature();
+        if (signature == null || signature.isEmpty()) {
+            return false;
+        }
+        fields.add(kind);
+        fields.add(type);
+        fields.add(Integer.toString(entry.priority));
+        fields.add(signature);
+        return true;
     }
 
     /**

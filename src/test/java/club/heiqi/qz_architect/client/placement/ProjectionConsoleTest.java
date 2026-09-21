@@ -2,7 +2,6 @@ package club.heiqi.qz_architect.client.placement;
 
 import static org.junit.Assert.assertEquals;
 
-import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
@@ -17,8 +16,7 @@ import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.View;
 /**
  * 投影控制台列表的判据（{@link ProjectionConsole}）。
  *
- * <p>这里只钉"该显示什么"：材料三态、缺口数、选中下标。具体措辞由 UI 层与语言文件承担
- *（{@code I18n} 在纯 JVM 里不可用，见类注释）。</p>
+ * <p>选择目标必须与有效视图同源；预算四态和迟到帧另由协议与客户端状态回归覆盖。</p>
  */
 public class ProjectionConsoleTest {
 
@@ -46,46 +44,8 @@ public class ProjectionConsoleTest {
         assertEquals(-1, ProjectionConsole.selectedIndex(null, 7L));
     }
 
-    /** 三态：清单为空 = 未统计；全部被覆盖 = 已备齐；任一不足 = 还缺。 */
-    @Test
-    public void materialStateDistinguishesTheThreeStates() {
-        assertEquals("清单为空 ⇒ 未统计", ProjectionConsole.MaterialState.UNKNOWN,
-            ProjectionConsole.materialState(readout(1L, "A", ProjectionState.MARKED, 0L, 0L, none())));
-        assertEquals("全部满足 ⇒ 已备齐", ProjectionConsole.MaterialState.READY,
-            ProjectionConsole.materialState(readout(1L, "A", ProjectionState.MARKED, 0L, 0L,
-                lines(line("minecraft:stone", 64L, 64L), line("minecraft:dirt", 8L, 9L)))));
-        assertEquals("任一不足 ⇒ 还缺", ProjectionConsole.MaterialState.SHORT,
-            ProjectionConsole.materialState(readout(1L, "A", ProjectionState.MARKED, 0L, 0L,
-                lines(line("minecraft:stone", 64L, 63L)))));
-    }
-
-    /** 缺口数按<b>身份数</b>算，不是按缺少的总量算（"缺 3 种"比"缺 128 个"更能指导玩家）。 */
-    @Test
-    public void missingKindsCountsIdentitiesNotAmounts() {
-        ProjectionReadout readout = readout(1L, "A", ProjectionState.MARKED, 0L, 0L,
-            lines(
-                line("minecraft:stone", 64L, 0L),
-                line("minecraft:dirt", 64L, 60L),
-                line("minecraft:oak_log", 8L, 8L)));
-
-        assertEquals(2, ProjectionConsole.missingKinds(readout));
-        assertEquals(ProjectionConsole.MaterialState.SHORT, ProjectionConsole.materialState(readout));
-        assertEquals("已备齐时缺口数为 0", 0, ProjectionConsole.missingKinds(
-            readout(1L, "A", ProjectionState.MARKED, 0L, 0L, lines(line("minecraft:stone", 1L, 1L)))));
-    }
-
-    private static ProjectionReadout.MaterialLine line(String name, long need, long have) {
-        return new ProjectionReadout.MaterialLine(name, 0, false, need, have);
-    }
-
     private static List<ProjectionReadout.MaterialLine> none() {
         return Collections.emptyList();
-    }
-
-    private static List<ProjectionReadout.MaterialLine> lines(ProjectionReadout.MaterialLine... entries) {
-        List<ProjectionReadout.MaterialLine> list = new ArrayList<ProjectionReadout.MaterialLine>();
-        Collections.addAll(list, entries);
-        return list;
     }
 
     private static ProjectionReadout readout(

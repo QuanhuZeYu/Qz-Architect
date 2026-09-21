@@ -29,7 +29,6 @@ import club.heiqi.qz_architect.blueprint.placement.WorldSegment;
 import club.heiqi.qz_architect.blueprint.transform.OrthogonalTransform;
 import club.heiqi.qz_architect.blueprint.transform.TransformedDimensions;
 import club.heiqi.qz_architect.integration.ServerPlacementConfig;
-import club.heiqi.qz_architect.integration.minecraft.DecodeLimits;
 import club.heiqi.qz_architect.integration.minecraft.BlockIdentityResolver;
 import club.heiqi.qz_architect.integration.minecraft.LegacyBlockStateAdapter;
 import club.heiqi.qz_architect.integration.minecraft.MinecraftBlockIdentity;
@@ -53,6 +52,9 @@ import club.heiqi.qz_architect.blueprint.projection.MaterialBuffer;
 import club.heiqi.qz_architect.blueprint.projection.UnitChargeReceipt;
 import club.heiqi.qz_architect.blueprint.projection.MaterialKey;
 import club.heiqi.qz_architect.blueprint.projection.MaterialManifest;
+import club.heiqi.qz_architect.blueprint.projection.BudgetIdentity;
+import club.heiqi.qz_architect.blueprint.projection.BudgetSnapshot;
+import club.heiqi.qz_architect.blueprint.projection.BudgetStatus;
 import club.heiqi.qz_architect.blueprint.projection.Projection;
 import club.heiqi.qz_architect.blueprint.projection.ProjectionState;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.CreateRequest;
@@ -124,8 +126,6 @@ public final class ServerProjectionRegistry {
     static final int VERIFY_PER_TICK = 8192;
     static final int ROLLBACK_PER_TICK = 2048;
     private static final int NOTIFY_PER_TICK = 8192;
-    /** 定义清单只读扫描每 tick 的格数上限（它不得把首段显示推迟到扫完）。 */
-    private static final int MANIFEST_SCAN_PER_TICK = 4096;
 
     /** 多投影并存时单个执行器的预算下限（纳秒）：低于 1 ms 时分片推进几乎不动。 */
     static final long MIN_STAGE_BUDGET_NANOS = 1_000_000L;
@@ -264,6 +264,12 @@ public final class ServerProjectionRegistry {
     private final Map<Long, Projection> projections = new LinkedHashMap<Long, Projection>();
     /** 在途建造执行器：只有 {@link ProjectionState#BUILDING} 的投影会出现在这里。 */
     private final Map<Long, ProjectionJob> jobs = new LinkedHashMap<Long, ProjectionJob>();
+    /** 预算不是 BUILD 的尾扫；每投影至多一项，删除和世界会话结束时撤销。 */
+    private final Map<Long, BudgetComputation> budgets = new LinkedHashMap<Long, BudgetComputation>();
+    private final Map<Long, BudgetEnvironment.Snapshot> budgetChecks =
+        new LinkedHashMap<Long, BudgetEnvironment.Snapshot>();
+    private BudgetEnvironment budgetEnvironment = new BudgetEnvironment();
+    private int ticksSinceBudgetView;
     /**
      * 每个投影的最新运行记录（只在内存，不持久化、不引入跨重启恢复）。
      *
@@ -352,20 +358,14 @@ public final class ServerProjectionRegistry {
      * 留着一个上一轮的数字比清零更容易误导——面板会显示"建造中 128/4096"，而其实什么都没在跑。</p>
      */
     private void loadProjections() {
+        clearBudgets();
         projections.clear();
         // 装载 = 换了一个世界会话：旧世界的运行身份与终态绝不能配给新世界里复用的投影 id
         runRecords.clear();
         long highest = 0L;
         int interrupted = 0;
-        int rebounded = 0;
         for (Projection projection : ProjectionStore.loadAll(worldDirectory)) {
-            // hasBox == 0 是当前版本（VERSION 3）域内的合法状态（蓝图读不回来 / 受理时未算出），
-            // 与旧档无关。补算一次并写回，此后不再重算——否则每次启动都要为每份投影整份解码 qzbp
-            //（几十 MB 级），那是白付的启动成本。rebuildBounds 必须保留（Q3）。
-            if (projection.getBounds() == null && rebuildBounds(projection)) {
-                rebounded++;
-                persist(projection, "rebuilding the world box of a projection whose bounds are unknown");
-            }
+            // 装载只恢复存档，不解码蓝图、校验预算或补框；未知范围在首次主动 FILL 时补齐。
             if (isInFlight(projection.getState())) {
                 projection.setState(ProjectionState.MARKED);
                 projection.setProgress(0L, 0L);
@@ -391,56 +391,143 @@ public final class ServerProjectionRegistry {
             QzArchitect.LOG.warn("Reset " + interrupted + " blueprint projection(s) that were still in an"
                 + " in-flight state when the server last stopped; they are back to awaiting fill");
         }
-        if (rebounded > 0) {
-            QzArchitect.LOG.info("Rebuilt the world box of " + rebounded
-                + " blueprint projection(s) whose bounds were unknown in the current format");
-        }
         if (!projections.isEmpty()) {
             QzArchitect.LOG.info("Loaded " + projections.size() + " blueprint projection(s) from the world save");
         }
     }
 
-    /**
-     * 按投影自己的参数重算世界范围：服务的是<b>当前格式（VERSION 3）下 bounds 未知</b>的合法投影
-     *（蓝图读不回来 / 受理时未算出），与"旧档"无关（Q3）。
-     *
-     * <p>与受理点算的是同一件事（变换后完整尺寸加锚点偏移）：变换、层规格、蓝图尺寸的
-     * 语义只在 {@link PlacementScope} / {@link PlacementBounds} 里各有一份实现，这里与本类其余三处
-     * （受理 / 移除 / 移动）都是把同一串调用按相同顺序再走一遍——重复的是调用序列，不是语义。
-     * 抽成一个 {@code boundsOf(...)} helper 是挂起项（见工作站台账），它要同时改三条核心路径。</p>
-     *
-     * @param projection 投影
-     * @return 是否算出来了；蓝图读不出来时返回 false 并保持未知（该投影仍列出，只是画不出框）
-     */
-    private boolean rebuildBounds(Projection projection) {
+    /** 首次主动解码失败也留下 FAILED 读数；未知体积保持 0，绝不伪造扫描进度。 */
+    private Blueprint decodeForActiveProjection(Projection projection) throws IOException {
         try {
-            Blueprint blueprint =
-                PlacementBlueprints.decode(projection.getQzbp(), ServerPlacementConfig.decodePolicy());
-            TransformedPlacementCursor transformed = new TransformedPlacementCursor(
-                blueprint, projection.getTransform(), stateAdapter);
-            PlacementScope scope = resolveScope(transformed.getDimensions());
-            PlacementBounds bounds = PlacementBounds.at(
-                projection.getOriginX() + (int) scope.offsetX(),
-                projection.getOriginY() + (int) scope.offsetY(),
-                projection.getOriginZ() + (int) scope.offsetZ(),
-                scope.sizeX(),
-                scope.sizeY(),
-                scope.sizeZ());
-            projection.setBounds(bounds);
-            return true;
-        } catch (StackOverflowError failure) {
-            // 与其余五处解码调用点同口径：解码是递归的，深度上限由运行态配置驱动（跨重启会变），
-            // "创建时解得开的 qzbp、载入时炸栈"不是纯理论。这里漏捕的代价远不止这一份投影没框——
-            // Error 会从 loadProjections 逃出去，注册表停在装了一半的状态，而 nextProjectionId 还
-            // 停在 1，随后任何一次 create 都会用同一个 id 覆盖磁盘上的老投影。
-            QzArchitect.LOG.warn("Could not rebuild the world box of projection " + projection.getId()
-                + ": blueprint decoding blew the stack; it stays listed but has no box in the world",
-                failure);
-            return false;
-        } catch (IOException | RuntimeException | LinkageError failure) {
-            QzArchitect.LOG.warn("Could not rebuild the world box of projection " + projection.getId()
-                + ": its blueprint cannot be read back; it stays listed but has no box in the world", failure);
-            return false;
+            return PlacementBlueprints.decode(projection.getQzbp(), ServerPlacementConfig.decodePolicy());
+        } catch (IOException | RuntimeException | LinkageError | StackOverflowError failure) {
+            if (projections.get(Long.valueOf(projection.getId())) != projection) {
+                throw failure;
+            }
+            cancelBudget(projection.getId());
+            projection.failBudget("unreadable-qzbp:" + projection.getQzbpDigest());
+            markDirty(projection.getId());
+            persist(projection, "failing an unreadable blueprint budget");
+            throw failure;
+        }
+    }
+
+    /** 创建持久受理后或首次主动 FILL 时检查身份；预算失败不外溢成 BUILD 失败。 */
+    private void activateBudget(Projection projection, Blueprint decoded) {
+        Long id = Long.valueOf(projection.getId());
+        if (projections.get(id) != projection) {
+            return;
+        }
+        String identity = "unverified-budget-environment";
+        try {
+            BudgetEnvironment.Snapshot environment = budgetEnvironment.current();
+            // 外部签名回调可同步删除投影；回调后的身份检查先于任何新世代或保存责任。
+            if (projections.get(id) != projection) {
+                return;
+            }
+            identity = BudgetIdentity.create(projection.getQzbpDigest(), projection.getTransform(),
+                environment.policy, environment.fingerprint);
+            BudgetEnvironment.Snapshot previous = budgetChecks.put(id, environment);
+            BudgetSnapshot saved = projection.getBudget();
+            boolean same = saved.getIdentity().equals(identity) && (previous == null || previous == environment);
+            if (same && saved.getStatus() == BudgetStatus.VALID) {
+                return;
+            }
+            BudgetComputation running = budgets.get(id);
+            if (same && running != null && !running.isDone() && !running.environmentChanged()) {
+                return;
+            }
+            if (running != null) {
+                running.cancel();
+                budgets.remove(id);
+            }
+            Blueprint blueprint = decoded == null ? decodeForActiveProjection(projection) : decoded;
+            if (projections.get(id) != projection) {
+                return;
+            }
+            long volume = new club.heiqi.qz_architect.blueprint.placement.BlueprintStateCursor(blueprint).getVolume();
+            if (!same || saved.getStatus() != BudgetStatus.PARTIAL || saved.getExpectedVolume() != volume) {
+                projection.beginBudget(identity, volume);
+                markDirty(projection.getId());
+            }
+            budgets.put(id, new BudgetComputation(projection, blueprint, stateAdapter, tileEntityAdapter,
+                new PlacementItemCostResolver(), budgetEnvironment, environment));
+        } catch (IOException | RuntimeException | LinkageError | StackOverflowError failure) {
+            if (projections.get(id) != projection) {
+                return;
+            }
+            BudgetComputation running = budgets.remove(id);
+            if (running != null) {
+                running.cancel();
+            }
+            projection.failBudget(identity);
+            markDirty(projection.getId());
+            persist(projection, "failing budget activation");
+            QzArchitect.LOG.warn("Could not activate blueprint budget for projection " + projection.getId(), failure);
+        }
+    }
+
+    private void cancelBudget(long projectionId) {
+        Long id = Long.valueOf(projectionId);
+        BudgetComputation computation = budgets.remove(id);
+        if (computation != null) {
+            computation.cancel();
+        }
+        budgetChecks.remove(id);
+    }
+
+    private void clearBudgets() {
+        for (BudgetComputation computation : budgets.values()) {
+            computation.cancel();
+        }
+        budgets.clear();
+        budgetChecks.clear();
+        budgetEnvironment = new BudgetEnvironment();
+        ticksSinceBudgetView = 0;
+    }
+
+    /** 预算使用独立有界片；P2 未决结算期间不发布会抢先保存材料中间账的预算提交。 */
+    private void advanceBudgets(long share) {
+        boolean changed = false;
+        boolean completed = false;
+        ticksSinceBudgetView++;
+        for (BudgetComputation computation : new ArrayList<BudgetComputation>(budgets.values())) {
+            Projection projection = computation.projection();
+            Long id = Long.valueOf(projection.getId());
+            if (projections.get(id) != projection || budgets.get(id) != computation) {
+                computation.cancel();
+                budgets.remove(id, computation);
+                continue;
+            }
+            ProjectionJob job = jobs.get(id);
+            if (job instanceof BuildJob && ((BuildJob) job).stage == BuildJob.Stage.SETTLING) {
+                continue;
+            }
+            if (computation.environmentChanged()) {
+                activateBudget(projection, null);
+                changed = true;
+                continue;
+            }
+            boolean committed = computation.step(share);
+            if (projections.get(id) != projection || budgets.get(id) != computation) {
+                continue;
+            }
+            if (committed) {
+                markDirty(projection.getId());
+                changed = true;
+            }
+            if (computation.isDone()) {
+                budgets.remove(id);
+                if (committed) {
+                    // VALID 和 FAILED 都立即保存；partial 贡献与前缀由同一份 Projection checkpoint 保存。
+                    persist(projection, "completing the independent blueprint budget");
+                    completed = true;
+                }
+            }
+        }
+        if (changed && (completed || ticksSinceBudgetView >= PROGRESS_TICKS_PER_FRAME)) {
+            ticksSinceBudgetView = 0;
+            broadcastView();
         }
     }
 
@@ -672,6 +759,7 @@ public final class ServerProjectionRegistry {
                 return;
             }
             projections.put(Long.valueOf(projection.getId()), projection);
+            activateBudget(projection, blueprint);
             receiptQuietly(sink, Receipt.created(Status.SUCCESS, projection.getId(), request.getRequestId()));
             broadcastView();
         } catch (StackOverflowError failure) {
@@ -779,7 +867,12 @@ public final class ServerProjectionRegistry {
         final WorldServer world = (WorldServer) player.worldObj;
         final long projectionId = projection.getId();
         try {
-            Blueprint blueprint = PlacementBlueprints.decode(projection.getQzbp(), ServerPlacementConfig.decodePolicy());
+            Blueprint blueprint = decodeForActiveProjection(projection);
+            activateBudget(projection, blueprint);
+            if (projections.get(Long.valueOf(projectionId)) != projection) {
+                receiptQuietly(sink, operationReceipt(Operation.FILL, Status.PROJECTION_NOT_FOUND, projectionId));
+                return;
+            }
             TransformedPlacementCursor transformed = new TransformedPlacementCursor(
                 blueprint, projection.getTransform(), stateAdapter);
             PlacementScope scope = resolveScope(transformed.getDimensions());
@@ -796,6 +889,10 @@ public final class ServerProjectionRegistry {
                 cursor.getDimensions().getSizeX(),
                 cursor.getDimensions().getSizeY(),
                 cursor.getDimensions().getSizeZ());
+            if (projection.getBounds() == null) {
+                projection.setBounds(bounds);
+                markDirty(projectionId);
+            }
             // 区块可用性不在这里判：缺列不是「拒绝受理」的理由，而是「还没轮到」——执行器会用
             // PlacementChunkGate 把整个足迹备齐再动手。1.7.10 的视距装不下 501×92×501 的投影
             // （实机那份是 1024 列、玩家周围只有 625 列），在这里一票否决等于巨构永远放不下。
@@ -927,6 +1024,7 @@ public final class ServerProjectionRegistry {
         // 以为材料还在。已知取舍：权限默认开放意味着任何玩家都能用自己的材料填充他人的投影，
         // 而取消只能由归属者发起——填充者的材料因此可能被归属者一并取消掉（容器条目按需求身份
         // 记账，不记提供者）。要让材料收得回来，走「移除投影」而不是「取消投影」。
+        cancelBudget(projection.getId());
         projections.remove(Long.valueOf(projection.getId()));
         // 投影已经不存在：它的运行记录随之失效（视图不会再列出它，查询也没有对象可归属）
         runRecords.remove(Long.valueOf(projection.getId()));
@@ -1319,6 +1417,7 @@ public final class ServerProjectionRegistry {
             return;
         }
         if (status == Status.SUCCESS && ProjectionStore.delete(worldDirectory, projectionId)) {
+            cancelBudget(projectionId);
             projections.remove(Long.valueOf(projectionId));
             // 投影已经不存在了：它的运行记录随之失效（视图不会再列出它，查询也没有对象可归属）
             runRecords.remove(Long.valueOf(projectionId));
@@ -1632,6 +1731,7 @@ public final class ServerProjectionRegistry {
 
     private ProjectionReadout readoutOf(Projection projection, long revision) {
         MaterialManifest manifest = projection.getManifest();
+        BudgetSnapshot budget = projection.getBudget();
         MaterialBuffer buffer = projection.getBuffer();
         List<ProjectionReadout.MaterialLine> lines =
             new ArrayList<ProjectionReadout.MaterialLine>(manifest.size() + buffer.size());
@@ -1653,8 +1753,13 @@ public final class ServerProjectionRegistry {
                     key.getName(),
                     key.getDamage(),
                     key.getNbtFingerprint() != null,
-                    manifest.needOf(key),
-                    buffer.amountOf(key)));
+                    budget.getStatus() == BudgetStatus.VALID ? manifest.needOf(key) : 0L,
+                    buffer.amountOf(key),
+                    budget.getStatus() == BudgetStatus.UNKNOWN ? 0L : manifest.needOf(key),
+                    budget.getStatus() == BudgetStatus.VALID ? manifest.needOf(key) : 0L,
+                    projection.getSuppliedTotals().getOrDefault(key, Long.valueOf(0L)).longValue(),
+                    0L,
+                    0L));
             }
         }
         // 在途读执行器的快照；读不出来时仍然交出已冻结的身份（读数可以缺失，身份不可以）。
@@ -1680,7 +1785,14 @@ public final class ServerProjectionRegistry {
             lines,
             run,
             outcome,
-            identity);
+            identity,
+            true,
+            null,
+            0L,
+            budget.getStatus(),
+            budget.getGeneration(),
+            budget.getScannedPrefix(),
+            budget.getExpectedVolume());
     }
 
     /**
@@ -1754,10 +1866,11 @@ public final class ServerProjectionRegistry {
             ticksSinceDirtyFlush = 0;
             flushDirty();
         }
-        if (jobs.isEmpty()) {
+        int workers = jobs.size() + budgets.size();
+        if (workers == 0) {
             return;
         }
-        long share = Math.max(MIN_STAGE_BUDGET_NANOS, STAGE_BUDGET_NANOS / jobs.size());
+        long share = Math.max(MIN_STAGE_BUDGET_NANOS, STAGE_BUDGET_NANOS / workers);
         for (ProjectionJob job : new ArrayList<ProjectionJob>(jobs.values())) {
             job.setStageBudgetNanos(share);
             job.step();
@@ -1771,6 +1884,7 @@ public final class ServerProjectionRegistry {
                 }
             }
         }
+        advanceBudgets(share);
     }
 
     /**
@@ -1809,6 +1923,14 @@ public final class ServerProjectionRegistry {
         }
         jobs.clear();
         pendingTakeovers.clear();
+        clearBudgets();
+        // BUILD 的同步结算已结束；预算部分表与前缀也在停机时共同 checkpoint。
+        for (Long id : new ArrayList<Long>(dirtyProjections)) {
+            Projection projection = projections.get(id);
+            if (projection != null) {
+                persist(projection, "checkpointing independent budget progress on stop");
+            }
+        }
         // 停机同样是世界会话的终点。**同步恢复必须先照旧跑完**，再清运行记录——
         // 为了清理而提前跳过恢复契约，会把"回滚过"这件事从世界上抹掉。
         runRecords.clear();
@@ -2428,9 +2550,6 @@ public final class ServerProjectionRegistry {
          * （无论成败）→ {@code PARTIAL_ERROR} / {@code INTERRUPTED}。</p>
          */
         private boolean worldWriteEntered;
-        /** 定义清单的全量只读扫描游标（不读世界、不阻塞首段）。 */
-        private long manifestScanIndex;
-        private final MaterialRequirements fullRequired = new MaterialRequirements();
 
         BuildJob(
             EntityPlayerMP player,
@@ -2556,12 +2675,7 @@ public final class ServerProjectionRegistry {
                         return;
                     }
                 }
-                // 段推进优先：清单扫描只在它之后用剩下的预算，且每次有格数硬上限——
-                // 否则一份巨构的清单扫描会把首段的显示一直推迟到扫完（首段不得等全域准备）。
                 advanceStage();
-                if (stage != Stage.SETTLING && failureStage == null) {
-                    advanceManifestScan();
-                }
                 publishProgress();
             } catch (StackOverflowError failure) {
                 fail(Status.MALFORMED_BLUEPRINT, failure);
@@ -2569,41 +2683,6 @@ public final class ServerProjectionRegistry {
                 fail(Status.PLACEMENT_FAILED, failure);
             } catch (RuntimeException | LinkageError failure) {
                 fail(rejectionStatus(failure), failure);
-            }
-        }
-
-        /**
-         * 定义清单的全量只读扫描（Q12 要求"清单只取决于蓝图"，且不得作为首段的世界屏障）。
-         *
-         * <p>它逐格 resolve 成本、写 {@link MaterialManifest}，<b>不读世界、不碰方块、不托管</b>，
-         * 与段推进共享同一 tick 预算：首段不等它扫完就能开始显示。</p>
-         */
-        private void advanceManifestScan() {
-            long volume = cursor.getVolume();
-            int scanned = 0;
-            while (manifestScanIndex < volume && scanned < MANIFEST_SCAN_PER_TICK && workBudget.tryStartCell()) {
-                long index = manifestScanIndex++;
-                scanned++;
-                try {
-                    PlacementSlot slot = slot(index);
-                    if (!slot.isSupported()) {
-                        continue;
-                    }
-                    // 清单是"整份冻结定义需要多少"：**不读世界**、不判是否已匹配，只做
-                    // PlacementSlot -> resolve -> itemCostResolver.resolve -> 记入清单。
-                    RequiredItemStack required =
-                        itemCostResolver.resolve(desired(slot), slot.getTileEntityData());
-                    if (required != null) {
-                        fullRequired.add(required);
-                    }
-                } catch (IOException failure) {
-                    // 清单是观测属性：读不出来时如实跳过，不能因此让作业失败
-                    QzArchitect.LOG.warn("Could not scan a blueprint cell into the material manifest for "
-                        + projection.getId(), failure);
-                }
-            }
-            if (manifestScanIndex >= volume && !fullRequired.isEmpty()) {
-                MaterialIdentities.recordManifest(projection.getManifest(), fullRequired);
             }
         }
 
@@ -3230,16 +3309,9 @@ public final class ServerProjectionRegistry {
         private void releaseAllReservations() {
             MaterialBuffer buffer = projection.getBuffer();
             releaseSegmentReservations();
-            // 段状态被丢弃时，任何残留预留都属于本 run：逐个身份释放干净
-            for (MaterialRequirements.Entry entry : fullRequired.entries()) {
-                MaterialKey key = MaterialIdentities.keyOf(entry.getRequirement());
-                long remaining = buffer.reservedOf(key);
-                if (remaining > 0L) {
-                    buffer.releaseReservation(key, remaining);
-                }
-            }
-            for (MaterialRequirements.Entry entry : segmentRequired.entries()) {
-                MaterialKey key = MaterialIdentities.keyOf(entry.getRequirement());
+            // 预留是容器运行账的责任，不依赖预算表或段需求是否完整；结算已在此之前收敛。
+            for (MaterialBuffer.Entry entry : buffer.entries()) {
+                MaterialKey key = entry.getKey();
                 long remaining = buffer.reservedOf(key);
                 if (remaining > 0L) {
                     buffer.releaseReservation(key, remaining);
@@ -3854,12 +3926,7 @@ public final class ServerProjectionRegistry {
         private void validateTileEntityData(PlacementSlot slot) {
             try {
                 TileEntityData data = slot.getTileEntityData();
-                int[] limits = DecodeLimits.current();
-                tileEntityAdapter.validate(data, limits[0], limits[1]);
-                ResolvedState state = desired(slot);
-                if (data == null && state.getBlock().hasTileEntity(state.getMetadata())) {
-                    throw new IllegalArgumentException("Blueprint omits required TileEntity NBT");
-                }
+                PlacementTileEntityValidation.validate(tileEntityAdapter, desired(slot), data);
             } catch (IOException failure) {
                 throw new IllegalArgumentException("Blueprint TileEntity NBT is invalid", failure);
             }

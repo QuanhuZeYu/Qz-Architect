@@ -43,6 +43,7 @@ import club.heiqi.qz_architect.blueprint.placement.PlacementSlot;
 import club.heiqi.qz_architect.blueprint.placement.ScopedPlacementCursor;
 import club.heiqi.qz_architect.blueprint.transform.TransformedDimensions;
 import club.heiqi.qz_architect.blueprint.projection.MaterialKey;
+import club.heiqi.qz_architect.blueprint.projection.BudgetStatus;
 import club.heiqi.qz_architect.blueprint.projection.Projection;
 import club.heiqi.qz_architect.blueprint.projection.ProjectionCodec;
 import club.heiqi.qz_architect.blueprint.projection.ProjectionState;
@@ -326,6 +327,11 @@ public class PlacementPlatformWiringTest {
         manager().create(player, createRequest(0, false), created);
         long id = created.receipt.getProjectionId();
         int blocksBefore = world.blocks.size();
+        Field budgetField = ServerProjectionRegistry.class.getDeclaredField("budgets");
+        budgetField.setAccessible(true);
+        java.util.Map<?, ?> budgetTasks = (java.util.Map<?, ?>) budgetField.get(manager());
+        BudgetComputation retainedBudget = (BudgetComputation) budgetTasks.get(Long.valueOf(id));
+        assertNotNull("创建持久受理后立即排独立预算", retainedBudget);
 
         ReceiptRecorder cancelled = new ReceiptRecorder();
         manager().operate(player, OperationRequest.of(id, Operation.CANCEL), cancelled);
@@ -334,6 +340,49 @@ public class PlacementPlatformWiringTest {
         assertTrue("取消后投影必须离开投影表", projectionsOf(manager()).isEmpty());
         assertEquals("取消后世界必须零改动", blocksBefore, world.blocks.size());
         assertTrue("取消后存档文件必须消失（否则重启会复活）", ProjectionStore.loadAll(dir).isEmpty());
+        assertTrue("删除必须取消预算队列", budgetTasks.isEmpty());
+        assertFalse("被删除任务的迟到执行不能提交", retainedBudget.step(0L));
+        manager().onServerTick(tick());
+        assertTrue("迟到任务与周期保存均不能复活存档", ProjectionStore.loadAll(dir).isEmpty());
+    }
+
+    /** 真实 FILL 的预算签名回调重入 CANCEL 后，签名抛错与外层受理均不能复活投影。 */
+    @Test
+    public void fillCannotResurrectProjectionDeletedInsideBudgetSignature() throws Exception {
+        BudgetComputationTest.RegistrySnapshot snapshot = new BudgetComputationTest.RegistrySnapshot(
+            club.heiqi.qz_architect.integration.minecraft.material.MaterialCostAdapters.class);
+        try {
+            File dir = temporaryDirectory();
+            ShellWorld world = world(0, dir);
+            ShellPlayer player = player(server("tester"), world, "tester", 0);
+            ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
+            useWorldDirectory(dir);
+            ReceiptRecorder created = new ReceiptRecorder();
+            manager().create(player, createRequest(0, false), created);
+            long id = created.receipt.getProjectionId();
+            ReceiptRecorder cancelled = new ReceiptRecorder();
+            club.heiqi.qz_architect.integration.minecraft.material.MaterialCostAdapters.register(
+                Collections.singletonList("budget_test:delete-during-signature"),
+                new club.heiqi.qz_architect.integration.minecraft.material.MaterialCostAdapter() {
+                    @Override public String id() { return "budget_test:delete"; }
+                    @Override public String budgetSemanticSignature() {
+                        manager().operate(player, OperationRequest.of(id, Operation.CANCEL), cancelled);
+                        throw new IllegalStateException("signature failed after deleting projection");
+                    }
+                    @Override public Result resolve(ResolvedState state) { return Result.free(); }
+                });
+            ReceiptRecorder fill = new ReceiptRecorder();
+            manager().operate(player, OperationRequest.fill(id, 1L), fill);
+            assertEquals(Status.SUCCESS, cancelled.status());
+            assertEquals(Status.PROJECTION_NOT_FOUND, fill.status());
+            assertTrue("已删除投影不能被外层 FILL 重新受理", projectionsOf(manager()).isEmpty());
+            assertTrue("不能留下孤立 BUILD 执行器", jobsOf(manager()).isEmpty());
+            assertTrue("不能留下被删除投影的预算任务", ((java.util.Map<?, ?>) readField(manager(), "budgets")).isEmpty());
+            manager().onServerTick(tick());
+            assertTrue("预算 catch 和 FILL 保存均不得复活删档", ProjectionStore.loadAll(dir).isEmpty());
+        } finally {
+            snapshot.restore();
+        }
     }
 
     /** 真实 CANCEL 等跨 tick 结算后才回执、删档、释放；P2 仍销毁最终余额，不发物。 */
@@ -770,6 +819,16 @@ public class PlacementPlatformWiringTest {
         assertTrue("前置：受理后没有在途作业", jobsOf(manager()).isEmpty());
 
         Projection projection = projectionsOf(manager()).get(Long.valueOf(id));
+        // P3 创建后有独立预算，它收敛时必须立即保存，不能算成 H6 周期提前写。
+        // 先让预算自然收敛，再从真实节拍零点建立本用例唯一的 dirty 责任。
+        for (int tick = 0; tick < 4096 && projection.getBudget().getStatus() == BudgetStatus.PARTIAL; tick++) {
+            manager().onServerTick(tick());
+        }
+        assertTrue("预算必须已收敛，避免独立完成保存混入周期断言",
+            projection.getBudget().getStatus() == BudgetStatus.VALID
+                || projection.getBudget().getStatus() == BudgetStatus.FAILED);
+        assertTrue("预算收敛后仍没有 BUILD 作业", jobsOf(manager()).isEmpty());
+        setField(manager(), ServerProjectionRegistry.class, "ticksSinceDirtyFlush", Integer.valueOf(0));
         projection.setState(ProjectionState.COMPLETE);
         manager().markDirty(id);
 
@@ -856,18 +915,9 @@ public class PlacementPlatformWiringTest {
             ProjectionStore.loadAll(dir).get(0).getState());
     }
 
-    /**
-     * <b>bounds 未知的投影载入时补算世界范围并写回</b>：{@code hasBox == 0} 是<b>当前格式</b>
-     * （VERSION 3）域内的合法状态（蓝图读不回来 / 受理时未算出），与旧档无关（Q3）；载入时必须按投影
-     * 自己的参数算一次并落盘。
-     *
-     * <p>不补算的后果是这些投影在世界里都没有框——而它们恰恰可能是玩家已经建了一半的东西；
-     * 不写回则每次启动都要为每份投影重解一次 qzbp（几十 MB 级）。</p>
-     *
-     * <p>用反射直调 {@code loadProjections} 的理由与 {@code interruptedBuildsAreResetToMarkedOnLoad} 同。</p>
-     */
+    /** 未知范围只在首次主动 FILL 补齐；装载与列表查询不解码非活跃投影。 */
     @Test
-    public void loadingBackfillsTheWorldBoxOfAProjectionWithUnknownBounds() throws Exception {
+    public void firstFillBackfillsUnknownBoundsWhileLoadingAndListingStayPassive() throws Exception {
         File dir = temporaryDirectory();
         Projection unbounded = new Projection(
             7L, "00000000-0000-0000-0000-0000000000aa", "Tester", 0, 10, 64, -20,
@@ -880,7 +930,16 @@ public class PlacementPlatformWiringTest {
 
         Projection loaded = projectionsOf(manager()).get(Long.valueOf(7L));
         assertNotNull("投影必须被装载", loaded);
-        assertNotNull("载入必须补算出世界范围，否则这份投影在世界里没有框", loaded.getBounds());
+        assertNull("装载不解码非活跃投影", loaded.getBounds());
+        manager().buildView();
+        assertNull("看列表也不触发补框", loaded.getBounds());
+        assertEquals(BudgetStatus.UNKNOWN, loaded.getBudget().getStatus());
+        ShellWorld world = world(0, dir);
+        ShellPlayer player = player(server("Tester"), world, "Tester", 0);
+        ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
+        ReceiptRecorder receipt = new ReceiptRecorder();
+        manager().operate(player, OperationRequest.fill(7L, 1L), receipt);
+        assertNotNull("首次主动 FILL 补算世界范围", loaded.getBounds());
         assertEquals("补算的锚点就是投影自己的锚点（无层规格时偏移为 0）", 10, loaded.getBounds().minX());
         assertEquals(64, loaded.getBounds().minY());
         assertEquals(-20, loaded.getBounds().minZ());
@@ -933,7 +992,8 @@ public class PlacementPlatformWiringTest {
             OrthogonalTransform.identity(), null, PlacementMode.STRICT, false, qzbp(), 0L);
         MaterialKey stone = new MaterialKey("minecraft:stone", 0, null);
         MaterialKey leftover = new MaterialKey("minecraft:dirt", 0, null);
-        projection.getManifest().record(stone, 128L);
+        long generation = projection.beginBudget("readout-fixture", 128L);
+        projection.advanceBudget(generation, 0L, 128L, Collections.singletonMap(stone, Long.valueOf(128L)));
         projection.getBuffer().deposit(stone, 64L);
         projection.getBuffer().deposit(leftover, 5L);
         projectionsOf(manager()).put(Long.valueOf(6L), projection);
@@ -962,9 +1022,12 @@ public class PlacementPlatformWiringTest {
             7L, "owner", "Owner", 0, 0, 64, 0,
             OrthogonalTransform.identity(), null, PlacementMode.STRICT, false, qzbp(), 0L);
         int oversized = BlueprintPlacementProtocol.VIEW_MAX_MATERIAL_ENTRIES + 3;
+        java.util.Map<MaterialKey, Long> contributions = new java.util.LinkedHashMap<MaterialKey, Long>();
         for (int index = 0; index < oversized; index++) {
-            projection.getManifest().record(new MaterialKey("test:item" + index, 0, null), 1L);
+            contributions.put(new MaterialKey("test:item" + index, 0, null), Long.valueOf(1L));
         }
+        long generation = projection.beginBudget("readout-fixture", oversized);
+        projection.advanceBudget(generation, 0L, oversized, contributions);
         projectionsOf(manager()).put(Long.valueOf(7L), projection);
 
         ProjectionReadout readout = manager().buildView().getProjections().get(0);

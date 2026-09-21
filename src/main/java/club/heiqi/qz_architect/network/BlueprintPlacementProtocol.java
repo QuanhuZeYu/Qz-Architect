@@ -17,6 +17,7 @@ import java.util.Objects;
 import java.util.UUID;
 
 import club.heiqi.qz_architect.blueprint.placement.PlacementMode;
+import club.heiqi.qz_architect.blueprint.projection.BudgetStatus;
 import club.heiqi.qz_architect.blueprint.projection.ProjectionState;
 import club.heiqi.qz_architect.blueprint.transform.OrthogonalTransform;
 import club.heiqi.qz_architect.blueprint.transfer.UploadPlan;
@@ -1282,7 +1283,7 @@ public final class BlueprintPlacementProtocol {
                 this(name, damage, nbtMatched, need, have, 0L, 0L, 0L, 0L, 0L);
             }
 
-            /** P/M 是预算前缀与完整预算，S 是实际累计供入；本批无生产者的新读数为零。 */
+            /** P/M 是预算前缀与完整预算，S 是实际累计供入；预算完整性由投影读数声明。 */
             public MaterialLine(String name, int damage, boolean nbtMatched, long need, long have,
                 long budgetPrefix, long budgetTotal, long suppliedTotal, long runMissing,
                 long closingOpeningBalance) {
@@ -1346,6 +1347,10 @@ public final class BlueprintPlacementProtocol {
         private final boolean truncated;
         private final List<MaterialLine> materials;
         private final boolean budgetEnabled;
+        private final BudgetStatus budgetStatus;
+        private final long budgetGeneration;
+        private final long budgetScannedPrefix;
+        private final long budgetExpectedVolume;
         private final UUID closingRecipient;
         private final long closingRequestId;
         /** 该投影当前在途运行的快照；null ＝ 现在没有在途运行。 */
@@ -1463,13 +1468,40 @@ public final class BlueprintPlacementProtocol {
                 done, total, truncated, materials, run, outcome, identity, false, null, 0L);
         }
 
-        /** 新读模型的完整入口；P1 默认未启用预算、没有终结责任，不由客户端推算。 */
+        /** 未提供预算完整性时保持 UNKNOWN，不由材料表是否为空推算。 */
         public ProjectionReadout(
             long id, String ownerName, ProjectionState state, int dimension,
             int originX, int originY, int originZ, ProjectionBox box, OrthogonalTransform transform,
             long done, long total, boolean truncated, List<MaterialLine> materials,
             RunSnapshot run, RunOutcome outcome, RunIdentity identity,
             boolean budgetEnabled, UUID closingRecipient, long closingRequestId) {
+            this(id, ownerName, state, dimension, originX, originY, originZ, box, transform,
+                done, total, truncated, materials, run, outcome, identity, budgetEnabled,
+                closingRecipient, closingRequestId, BudgetStatus.UNKNOWN, 0L, 0L, 0L);
+        }
+
+        /**
+         * 预算是独立扫描的读模型：P 仅表示本世代已扫描前缀，只有 VALID 才能解释为完整 M。
+         * 材料表可被截断，也可能完整且为零；完整性必须来自状态与游标，不能推断供料或支付资格。
+         */
+        public ProjectionReadout(
+            long id, String ownerName, ProjectionState state, int dimension,
+            int originX, int originY, int originZ, ProjectionBox box, OrthogonalTransform transform,
+            long done, long total, boolean truncated, List<MaterialLine> materials,
+            RunSnapshot run, RunOutcome outcome, RunIdentity identity,
+            boolean budgetEnabled, UUID closingRecipient, long closingRequestId,
+            BudgetStatus budgetStatus, long generation, long scannedPrefix, long expectedVolume) {
+            this.budgetStatus = Objects.requireNonNull(budgetStatus, "budgetStatus");
+            if (generation < 0L || scannedPrefix < 0L || expectedVolume < 0L || scannedPrefix > expectedVolume
+                || budgetStatus == BudgetStatus.UNKNOWN && (generation != 0L || expectedVolume != 0L)
+                || budgetStatus != BudgetStatus.UNKNOWN && generation == 0L
+                || budgetStatus == BudgetStatus.PARTIAL && scannedPrefix == expectedVolume
+                || budgetStatus == BudgetStatus.VALID && (expectedVolume == 0L || scannedPrefix != expectedVolume)) {
+                throw new IllegalArgumentException("Projection budget progress is invalid");
+            }
+            this.budgetGeneration = generation;
+            this.budgetScannedPrefix = scannedPrefix;
+            this.budgetExpectedVolume = expectedVolume;
             if (closingRecipient == null ? closingRequestId != 0L : closingRequestId <= 0L) {
                 throw new IllegalArgumentException("Closing responsibility requires recipient and positive request id");
             }
@@ -1556,6 +1588,10 @@ public final class BlueprintPlacementProtocol {
         }
 
         public boolean isBudgetEnabled() { return budgetEnabled; }
+        public BudgetStatus getBudgetStatus() { return budgetStatus; }
+        public long getBudgetGeneration() { return budgetGeneration; }
+        public long getBudgetScannedPrefix() { return budgetScannedPrefix; }
+        public long getBudgetExpectedVolume() { return budgetExpectedVolume; }
         public UUID getClosingRecipient() { return closingRecipient; }
         public long getClosingRequestId() { return closingRequestId; }
 
@@ -2685,6 +2721,10 @@ public final class BlueprintPlacementProtocol {
                 output.writeLong(line.getClosingOpeningBalance());
             }
             output.writeByte(readout.isBudgetEnabled() ? 1 : 0);
+            output.writeByte(budgetStatusCode(readout.getBudgetStatus()));
+            output.writeLong(readout.getBudgetGeneration());
+            output.writeLong(readout.getBudgetScannedPrefix());
+            output.writeLong(readout.getBudgetExpectedVolume());
             UUID closingRecipient = readout.getClosingRecipient();
             output.writeByte(closingRecipient == null ? 0 : 1);
             if (closingRecipient != null) {
@@ -2783,6 +2823,10 @@ public final class BlueprintPlacementProtocol {
                 }
             }
             boolean budgetEnabled = readFlag(input, "budget enabled flag") == 1;
+            BudgetStatus budgetStatus = budgetStatusOf(input.readUnsignedByte());
+            long generation = input.readLong();
+            long scannedPrefix = input.readLong();
+            long expectedVolume = input.readLong();
             UUID closingRecipient = null;
             long closingRequestId = 0L;
             if (readFlag(input, "closing responsibility flag") == 1) {
@@ -2816,10 +2860,15 @@ public final class BlueprintPlacementProtocol {
             if (identity != null && identity.getProjectionId() != id) {
                 throw new IOException("Projection view carries a run identity of another projection");
             }
-            projections.add(new ProjectionReadout(
-                id, ownerName, state, dimension, originX, originY, originZ, box,
-                transform, done, total, truncated, materials, run, outcome, identity,
-                budgetEnabled, closingRecipient, closingRequestId));
+            try {
+                projections.add(new ProjectionReadout(
+                    id, ownerName, state, dimension, originX, originY, originZ, box,
+                    transform, done, total, truncated, materials, run, outcome, identity,
+                    budgetEnabled, closingRecipient, closingRequestId,
+                    budgetStatus, generation, scannedPrefix, expectedVolume));
+            } catch (IllegalArgumentException invalid) {
+                throw new IOException("Projection readout is invalid", invalid);
+            }
         }
         requireEof(input);
         return new View(projections, revision);
@@ -2906,6 +2955,37 @@ public final class BlueprintPlacementProtocol {
      */
     public static int decodeLimitResult(byte[] frame) throws IOException {
         return decodeLimitFrame(frame, KIND_LIMIT_RESULT);
+    }
+
+    /** 预算状态显式编码，不把枚举排列当作 wire 契约。 */
+    private static int budgetStatusCode(BudgetStatus status) {
+        switch (status) {
+            case UNKNOWN:
+                return 0;
+            case PARTIAL:
+                return 1;
+            case VALID:
+                return 2;
+            case FAILED:
+                return 3;
+            default:
+                throw new IllegalArgumentException("Unmapped budget status: " + status);
+        }
+    }
+
+    private static BudgetStatus budgetStatusOf(int code) throws IOException {
+        switch (code) {
+            case 0:
+                return BudgetStatus.UNKNOWN;
+            case 1:
+                return BudgetStatus.PARTIAL;
+            case 2:
+                return BudgetStatus.VALID;
+            case 3:
+                return BudgetStatus.FAILED;
+            default:
+                throw new IOException("Unknown budget status code: " + code);
+        }
     }
 
     /**

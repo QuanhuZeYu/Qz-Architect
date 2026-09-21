@@ -45,15 +45,17 @@ public final class Projection {
      *
      * <p>可为 null：这是<b>当前格式域内的合法未知</b>——产生点是"蓝图读不回来"或"受理时还没算出"，
      * 与旧档无关（旧格式版本的文件根本不会被载入）。为 null 时该投影照旧列在视图里，只是画不出框；
-     * 载入时（见 {@code ServerProjectionRegistry#loadProjections}）会尝试按投影自己的参数重建一次，
-     * 重建成功即写回。</p>
+     * 首次主动 FILL 解码时按投影自己的参数重建并写回；装载与登录列表只读取已有快照，
+     * 不为未知边界主动扫描定义。</p>
      */
     private PlacementBounds bounds;
     private final byte[] qzbp;
+    /** 定义字节不可变，摘要首次主动使用才计算；不因列表加载或每次 FILL 重哈希。 */
+    private String qzbpDigest;
     private final PlacementMode mode;
     private final boolean force;
     private final MaterialBuffer buffer = new MaterialBuffer();
-    /** 材料清单（需要多少）：填充算出需求时一次写定，见 {@link MaterialManifest}。 */
+    /** 材料预算正文；与 budget 元信息经本实体同一次提交。 */
     private final MaterialManifest manifest = new MaterialManifest();
     private final long createdAtMillis;
     private ProjectionState state = ProjectionState.MARKED;
@@ -328,8 +330,77 @@ public final class Projection {
         return budget;
     }
 
-    public void setBudget(BudgetSnapshot budget) {
-        this.budget = Objects.requireNonNull(budget, "budget");
+    /** 完整定义的 SHA-256；同一投影只计算一次，纯平移与层序不会失效。 */
+    public String getQzbpDigest() {
+        if (qzbpDigest == null) {
+            qzbpDigest = BudgetIdentity.digest(qzbp);
+        }
+        return qzbpDigest;
+    }
+
+    /** 新代整体重置贡献和游标；不改容器、历史供入或已受理 BUILD。 */
+    public long beginBudget(String identity, long expectedVolume) {
+        long generation = Math.addExact(budget.getGeneration(), 1L);
+        BudgetSnapshot next = new BudgetSnapshot(BudgetStatus.PARTIAL, generation, identity, 0L, expectedVolume);
+        manifest.replace(Collections.<MaterialKey, Long>emptyMap());
+        budget = next;
+        return generation;
+    }
+
+    /**
+     * 规范扫描片的唯一提交门：世代、旧前缀与贡献共同校验，重复片和迟到片返回 false。
+     * 调用方在服务端主线程串行推进；全量算术完成前不提交正文或元信息。
+     */
+    public boolean advanceBudget(long generation, long expectedPrefix, long nextPrefix,
+        Map<MaterialKey, Long> contributions) {
+        if (!acceptsBudgetPrefix(generation, expectedPrefix)) {
+            return false;
+        }
+        if (nextPrefix <= expectedPrefix || nextPrefix > budget.getExpectedVolume()) {
+            throw new IllegalArgumentException("Budget prefix must advance within the expected volume");
+        }
+        BudgetStatus status = nextPrefix == budget.getExpectedVolume() ? BudgetStatus.VALID : BudgetStatus.PARTIAL;
+        BudgetSnapshot next = new BudgetSnapshot(status, generation, budget.getIdentity(), nextPrefix,
+            budget.getExpectedVolume());
+        manifest.append(contributions);
+        budget = next;
+        return true;
+    }
+
+    /** 定义解析失败尚无体积时开启失败新代；清除旧贡献，不伪造扫描体积。 */
+    public long failBudget(String identity) {
+        long generation = Math.addExact(budget.getGeneration(), 1L);
+        BudgetSnapshot next = new BudgetSnapshot(BudgetStatus.FAILED, generation, identity, 0L, 0L);
+        manifest.replace(Collections.<MaterialKey, Long>emptyMap());
+        budget = next;
+        return generation;
+    }
+
+    /** 失败保留本代已提交的 P；同样拒绝旧任务，失败态不接受后续片。 */
+    public boolean failBudget(long generation, long expectedPrefix) {
+        if (!acceptsBudgetPrefix(generation, expectedPrefix)) {
+            return false;
+        }
+        budget = new BudgetSnapshot(BudgetStatus.FAILED, generation, budget.getIdentity(), expectedPrefix,
+            budget.getExpectedVolume());
+        return true;
+    }
+
+    private boolean acceptsBudgetPrefix(long generation, long expectedPrefix) {
+        return budget.getStatus() == BudgetStatus.PARTIAL && budget.getGeneration() == generation
+            && budget.getScannedPrefix() == expectedPrefix;
+    }
+
+    /** codec 已验证的元信息与完整正文一次恢复；不提供给运行生产者绕开世代约束。 */
+    void restoreBudget(BudgetSnapshot restored, Map<MaterialKey, Long> amounts) {
+        Objects.requireNonNull(restored, "budget");
+        // P1/P2 的 UNKNOWN 可能带旧尾扫正文，首次主动使用才重置；已知新代零前缀则不可能有贡献。
+        if (restored.getStatus() != BudgetStatus.UNKNOWN && restored.getScannedPrefix() == 0L
+            && !Objects.requireNonNull(amounts, "amounts").isEmpty()) {
+            throw new IllegalArgumentException("Unscanned budget cannot contain material contributions");
+        }
+        manifest.replace(amounts);
+        budget = restored;
     }
 
     private static Map<MaterialKey, Long> copyAmounts(Map<MaterialKey, Long> amounts) {

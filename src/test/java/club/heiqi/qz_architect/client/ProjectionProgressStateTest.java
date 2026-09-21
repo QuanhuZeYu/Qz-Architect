@@ -13,8 +13,10 @@ import java.util.Collections;
 
 import org.junit.Test;
 
+import club.heiqi.qz_architect.blueprint.projection.BudgetStatus;
 import club.heiqi.qz_architect.blueprint.projection.ProjectionState;
 import club.heiqi.qz_architect.blueprint.transform.OrthogonalTransform;
+import club.heiqi.qz_architect.network.BlueprintPlacementProtocol;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.Operation;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.ProgressStage;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.ProjectionReadout;
@@ -39,6 +41,52 @@ import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.View;
  * <p>下面标 "astra 探针" 的几条，对应用生产类跑出来的真实反例序列——它们在本批修复前<b>全部失败</b>。</p>
  */
 public class ProjectionProgressStateTest {
+
+    /** 预算换代沿用可靠视图水位：旧材料清单不得串进新前缀，删除后的迟到清单也不得复活投影。 */
+    @Test
+    public void lateBudgetViewsCannotMixGenerationsOrReviveDeletedProjection() throws Exception {
+        ProjectionProgressState state = new ProjectionProgressState();
+        View previous = budgetView(10L, BudgetStatus.VALID, 1L, 100L, "minecraft:stone", 80L);
+        assertTrue(state.updateView(previous));
+        View recomputing = budgetView(12L, BudgetStatus.PARTIAL, 2L, 20L, "minecraft:dirt", 7L);
+        assertTrue(state.updateView(recomputing));
+        assertFalse(state.updateView(previous));
+        ProjectionReadout partial = state.effectiveView().getProjections().get(0);
+        assertEquals(BudgetStatus.PARTIAL, partial.getBudgetStatus());
+        assertEquals(2L, partial.getBudgetGeneration());
+        assertEquals(20L, partial.getBudgetScannedPrefix());
+        assertEquals(100L, partial.getBudgetExpectedVolume());
+        assertEquals(1, partial.getMaterials().size());
+        assertEquals("minecraft:dirt", partial.getMaterials().get(0).getName());
+        assertEquals(7L, partial.getMaterials().get(0).getBudgetPrefix());
+        assertEquals(0L, partial.getMaterials().get(0).getBudgetTotal());
+        assertEquals("重算不改变已知余额", 40L, partial.getMaterials().get(0).getBufferBalance());
+
+        View completed = budgetView(14L, BudgetStatus.VALID, 2L, 100L, "minecraft:dirt", 60L);
+        assertTrue(state.updateView(completed));
+        assertFalse("同代迟到前缀也不能顶掉完整结果", state.updateView(recomputing));
+        ProjectionReadout valid = state.effectiveView().getProjections().get(0);
+        assertEquals(BudgetStatus.VALID, valid.getBudgetStatus());
+        assertEquals(2L, valid.getBudgetGeneration());
+        assertEquals(1, valid.getMaterials().size());
+        assertEquals("minecraft:dirt", valid.getMaterials().get(0).getName());
+        assertEquals(60L, valid.getMaterials().get(0).getBudgetTotal());
+        assertEquals(40L, valid.getMaterials().get(0).getBufferBalance());
+        assertTrue(state.updateView(new View(Collections.<ProjectionReadout>emptyList(), 16L)));
+        assertFalse(state.updateView(completed));
+        assertTrue(state.effectiveView().getProjections().isEmpty());
+    }
+
+    private static View budgetView(long revision, BudgetStatus status, long generation, long prefix,
+        String material, long amount) throws Exception {
+        ProjectionReadout.MaterialLine line = new ProjectionReadout.MaterialLine(
+            material, 0, false, 0L, 40L, amount, status == BudgetStatus.VALID ? amount : 0L, 0L, 0L, 0L);
+        ProjectionReadout row = new ProjectionReadout(1L, "owner", ProjectionState.MARKED, 0, 0, 64, 0,
+            null, OrthogonalTransform.identity(), 0L, 0L, false, Collections.singletonList(line),
+            null, null, null, true, null, 0L, status, generation, prefix, 100L);
+        return BlueprintPlacementProtocol.decodeView(BlueprintPlacementProtocol.encodeView(
+            new View(Collections.singletonList(row), revision)));
+    }
 
     private static final int EPOCH = 7;
 

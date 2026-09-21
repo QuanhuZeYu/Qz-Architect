@@ -44,10 +44,16 @@ public class MaterialCostAdaptersTest {
 
     @Test
     public void bRegisteredBlockNamesHitAndUnregisteredOnesFallThroughToNull() {
+        long revision = MaterialCostAdapters.revision();
         MaterialCostAdapters.register(
             Collections.singletonList("test:cheap_machine"),
             new NamedCost("test:cost-plugin", MaterialCostAdapter.Result.of(SAMPLE_ITEM, 0)));
 
+        assertTrue(MaterialCostAdapters.revision() > revision);
+        assertNull("无签名计价插件必须放弃跨会话缓存命中", MaterialCostAdapters.semanticFingerprint());
+        revision = MaterialCostAdapters.revision();
+        MaterialCostAdapters.invalidate();
+        assertTrue(MaterialCostAdapters.revision() > revision);
         MaterialCostAdapter hit = MaterialCostAdapters.lookup("test:cheap_machine");
         assertEquals("test:cost-plugin", hit.id());
         assertNull("无人接管的方块必须返回 null，由调用方回落原版计价",

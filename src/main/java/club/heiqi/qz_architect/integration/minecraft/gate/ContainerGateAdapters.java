@@ -25,6 +25,9 @@ public final class ContainerGateAdapters {
 
     private static final List<ContainerGateAdapter> CONTRIBUTORS = new ArrayList<ContainerGateAdapter>();
     private static volatile boolean frozen;
+    private static long revision;
+    private static long fingerprintRevision = -1L;
+    private static String semanticFingerprint;
 
     private ContainerGateAdapters() {}
 
@@ -49,6 +52,38 @@ public final class ContainerGateAdapters {
             }
         }
         CONTRIBUTORS.add(adapter);
+        invalidate();
+    }
+
+    /** 与状态/成本注册表同义的运行期变化水位，不能替代稳定签名。 */
+    public static synchronized long revision() {
+        return revision;
+    }
+
+    /** 门控规则或有效配置改变后调用，失效信号与注册共用同一水位。 */
+    public static synchronized void invalidate() {
+        revision++;
+    }
+
+    /** 逐贡献者取显式语义签名；无签名不伪造跨重启命中，按水位缓存结果。 */
+    public static synchronized String semanticFingerprint() {
+        if (fingerprintRevision != revision) {
+            List<String> fields = new ArrayList<String>();
+            fields.add("container-gate:union:v1");
+            boolean signed = true;
+            for (ContainerGateAdapter adapter : CONTRIBUTORS) {
+                String signature = adapter.budgetSemanticSignature();
+                if (signature == null || signature.isEmpty()) {
+                    signed = false;
+                    break;
+                }
+                fields.add(signature);
+            }
+            semanticFingerprint = signed
+                ? club.heiqi.qz_architect.blueprint.projection.BudgetIdentity.fingerprint(fields) : null;
+            fingerprintRevision = revision;
+        }
+        return semanticFingerprint;
     }
 
     /** 关闭注册窗口（加载期末调用）。幂等。 */
