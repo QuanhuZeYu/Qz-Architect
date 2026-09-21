@@ -130,13 +130,27 @@ public final class ProjectionProgressState {
         long now = System.nanoTime();
         for (ProjectionReadout row : next.getProjections()) {
             Track track = trackOf(row.getId());
+            RunSnapshot run = row.getRun();
+            RunOutcome outcome = row.getOutcome();
+            // **先建立/清理本行运行所属的 epoch，再在该 epoch 上裁决存在性**（本轮 astra 阻断 E1）。
+            // presentRevision 是**世代内**的水位：换代时 reset 把它归零，正是因为上一世代的序号在新世代
+            // 没有可比性。若顺序反过来（先比较、后换代），本行的正事实会先被上一世代的负水位拒绝，
+            // 紧接着 reset 又把刚写下的水位擦掉——于是可靠通道已经接受的新世代运行，在
+            // exists / effectiveView 里缺席，要等第二份清单才能补回来。
+            // 这里取的身份与下面分支真正交给 adoptRun 的那个身份**同源**；纯观测缺口（没有身份）不建立世代。
+            // **边界**：这是"保留 Track 时可靠 API 已接受换代之后"的局部顺序问题，不声称连接层 clear 之后的
+            // 正常换世界路径会复现；也不改变"epoch 只由可靠通道建立、可靠通道有序"的既有假设。
+            RunIdentity reliable = outcome != null ? outcome.getIdentity()
+                : !isInFlight(row.getState()) ? null
+                : run != null ? run.getIdentity() : row.getIdentity();
+            if (reliable != null) {
+                adoptEpoch(track, reliable);
+            }
             // **出现在被采纳的清单里 ⇒ 这份投影存在**：present 只有"清单列过它"这一个正向来源。
             // 但"存在"与"不存在"是同一件事的两面，必须**共用一个水位**才能互相排序——无条件置真会让一份
             // 较旧、却恰好较新的含项清单把已经成立的"成功 REMOVE ⇒ 它不在了"翻转回来（本轮 astra 阻断 D2）。
             // 因此这里与 finish 的负事实一样按 Track.presentRevision 比较：只有更新的事实能改写 present。
             adoptPresence(track, true, next.getRevision());
-            RunSnapshot run = row.getRun();
-            RunOutcome outcome = row.getOutcome();
             if (outcome != null) {
                 RunIdentity id = outcome.getIdentity();
                 if (adoptRun(track, id)) {
@@ -436,6 +450,29 @@ public final class ProjectionProgressState {
     }
 
     /**
+     * 建立或切换这条 track 所属的运行世代（跨世代清理）。
+     *
+     * <p><b>为什么要单独成一步</b>：换代本质是一次<b>状态清理</b>——跨世代的观测序号没有可比性，
+     * 上一世代的存在性负水位（成功 REMOVE 的终态、受理、读数都会抬高它）不能拿来裁决新世代的事实。
+     * 因此在"用世代内的水位裁决某个事实"之前，必须先对账这条 track 的 epoch；
+     * 否则 {@code updateView} 会先按旧水位拒绝新世代第一条可靠含项清单，再被 reset 擦掉刚写下的正水位
+     * （本轮 astra 阻断 E1：状态类已经接受新 epoch / 新 run / 新 readout，exists 与有效行却仍为空）。</p>
+     *
+     * <p>只由可靠来源调用（视图与回执经 {@code adoptRun}，或 {@code updateView} 在裁决存在性前显式对账）；
+     * realtime 帧不得建立世代（见 {@code receive}）。</p>
+     */
+    private static void adoptEpoch(Track track, RunIdentity incoming) {
+        if (incoming == null || (track.epochInitialized && incoming.getEpoch() == track.epoch)) {
+            return;
+        }
+        reset(track, incoming.getEpoch());
+        // 这条身份本身就是新世代的第一条运行事实：attempt 直接建立，
+        // 使紧随其后的 adoptRun 只做同世代内的 attempt 比较，行为与"在里面办换代"完全一致
+        track.attempt = incoming.getAttempt();
+        track.maxAttempt = incoming.getAttempt();
+    }
+
+    /**
      * 采纳一次可靠来源给出的运行身份。
      *
      * @return 是否应当把随身份一起到达的观测计入这次运行
@@ -447,10 +484,8 @@ public final class ProjectionProgressState {
         }
         if (!track.epochInitialized || incoming.getEpoch() != track.epoch) {
             // 可靠通道有序：epoch 不同就是换届（进程重启、换服）。跨世代的身份与序号水位没有可比性，
-            // 整条状态从头开始，旧世代此后一律拒收。
-            reset(track, incoming.getEpoch());
-            track.attempt = incoming.getAttempt();
-            track.maxAttempt = incoming.getAttempt();
+            // 整条状态从头开始，旧世代此后一律拒收。调用方若已先走 adoptEpoch，这里不会被走到。
+            adoptEpoch(track, incoming);
             return true;
         }
         if (incoming.getAttempt() < track.maxAttempt) {
@@ -566,7 +601,9 @@ public final class ProjectionProgressState {
         // 换代后观测序号水位从头开始：上一世代的序号在新世代没有可比性
         track.presenceRevision = 0L;
         // 存在性水位同样从头开始；present 本身是投影级事实，沿用换代前的取值，
-        // 等新世代的第一份清单来重新声明它是否还在
+        // 等新世代的第一份清单来重新声明它是否还在。
+        // **调用契约**：这一步必须在用新世代的事实裁决存在性之前完成——否则新世代的正事实会先被
+        // 上一世代的负水位拒绝，随后又在这里被归零（updateView 已按此顺序先对账 epoch，见其循环首段）。
         track.presentRevision = -1L;
         track.stateRevision = -1L;
         track.terminal = false;

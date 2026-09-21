@@ -507,6 +507,20 @@ public class ProjectionProgressStateTest {
         return new View(Collections.singletonList(row(1L, state, attempt, EPOCH)), revision);
     }
 
+    /**
+     * 一份**世代与存在性水位都可精确指定**的视图：视图序号与其中快照序号**同源**（都等于 {@code revision}）。
+     *
+     * <p>换代探针要构造"新世代首份 View 的号高于上一个清单、却低于上一世代的存在性负水位"的夹缝，
+     * 连号递增的 {@link #nextRevision()} 取不出来；而同源取号保证裁决不会被快照水位遮蔽——
+     * 服务端本来就给视图与其中快照发同一个 revision（见 {@link #snapshotAt} 的说明）。</p>
+     */
+    private static View viewAtEpoch(long revision, ProjectionState state, long attempt, int epoch) {
+        int operation = state == ProjectionState.REMOVING ? REMOVE
+            : state == ProjectionState.MOVING ? MOVE : FILL;
+        RunSnapshot run = snapshotAt(epoch, 1L, operation, attempt, ProgressStage.PREFLIGHT, 0, revision);
+        return new View(Collections.singletonList(row(1L, state, attempt, epoch, run, null)), revision);
+    }
+
     private static ProjectionReadout row(long id, ProjectionState state, long attempt) {
         return row(id, state, attempt, EPOCH);
     }
@@ -998,5 +1012,70 @@ public class ProjectionProgressStateTest {
 
         assertTrue(state.updateView(new View(Collections.<ProjectionReadout>emptyList(), nextRevision())));
         assertFalse("删除清单之后它仍然不存在", state.exists(1L));
+    }
+
+    /**
+     * astra 阻断 E1：保留 Track 时，以可靠 View **首次建立新 epoch**，这第一份含项清单必须同时建立
+     * 新世代运行（epoch / run / readout）与存在性（exists / effectiveView），
+     * 而不是先被上一世代的负水位拒绝、再被 reset 擦掉刚写下的水位。
+     *
+     * <p>序列（序号固定，因为新世代的观测号本来就从自己那台服务端重新开始）：旧 epoch 的 REMOVING 清单
+     * rev10 → 成功 REMOVE 的终态回执 rev100（存在性负水位 100）→ 新 epoch 的 BUILDING 清单 rev20。
+     * rev20 高于上一个清单（10，因此整份被采纳），却低于旧世代的水位（100）。修复前：epoch / run /
+     * readout 都已切到新世代，exists 仍为 false、有效行 0，要等第二份清单才恢复。</p>
+     *
+     * <p><b>边界</b>：这不是连接层已 {@code clear} 之后的正常换世界路径（那条本就通过），
+     * 也不涉及"全局旧 View 水位把整份清单挡掉"的已知窗口——这里整份 View 已经返回 true。</p>
+     */
+    @Test
+    public void aNewEpochFirstReliableContainingViewEstablishesPresenceWithItsRun() {
+        ProjectionProgressState state = new ProjectionProgressState();
+        state.select(1L);
+        state.updateView(viewAtEpoch(10L, ProjectionState.REMOVING, REMOVE_RUN, EPOCH));
+        assertTrue("前置：旧世代里它在途且存在", state.exists(1L));
+        RunOutcome removed = new RunOutcome(new RunIdentity(EPOCH, 1L, REMOVE, REMOVE_RUN),
+            RunPhase.DONE, Status.SUCCESS, ResultDetail.none(), RunCounters.unknown());
+        assertTrue("前置：成功 REMOVE 的终态回执形成负水位 100",
+            state.receipt(Receipt.settled(Operation.REMOVE, 1L, removed, 100L)));
+        assertFalse("前置：旧世代已删除", state.exists(1L));
+
+        int nextEpoch = EPOCH + 1;
+        assertTrue("新世代首份清单整份被采纳（20 > 上一个清单 10）",
+            state.updateView(viewAtEpoch(20L, ProjectionState.BUILDING, FILL_RUN, nextEpoch)));
+        View effective = state.effectiveView();
+        assertNotNull(effective);
+        assertEquals("有效行必须与新世代运行同时建立", 1, effective.getProjections().size());
+        assertEquals("交付出去的那一行必须是新世代的运行", nextEpoch,
+            effective.getProjections().get(0).getRun().getIdentity().getEpoch());
+        assertTrue("存在性不得被上一世代的负水位否决", state.exists(1L));
+        assertNotNull("读数必须已切到新世代", state.reading());
+        assertEquals(nextEpoch, state.reading().getIdentity().getEpoch());
+        assertEquals(FILL_RUN, state.reading().getIdentity().getAttempt());
+    }
+
+    /**
+     * astra 阻断 E1 的另一半：**首个可靠行刚写下的存在性水位不得被同一次 epoch 初始化擦掉**。
+     *
+     * <p>新 track 的第一行会顺带建立 epoch。修复前 reset 在"该行的存在性已被采纳"之后才跑，把
+     * presentRevision 从 10 擦回 −1，于是同一世代内一条**比该行更旧**的成功 REMOVE 终态回执（rev5）
+     * 又能把存在性翻负——刚采纳的事实连一个更旧的事实都挡不住。</p>
+     *
+     * <p>判据落在可观察结果上：那条更旧的终态仍被采纳为这次运行的完成事实（它是同一次运行的终态），
+     * 但存在性与有效行必须留在更新的清单事实一侧。</p>
+     */
+    @Test
+    public void anOlderRemovalTerminalCannotEraseTheFirstReliableRowsPresence() {
+        ProjectionProgressState state = new ProjectionProgressState();
+        state.select(1L);
+        state.updateView(viewAtEpoch(10L, ProjectionState.REMOVING, REMOVE_RUN, EPOCH));
+        assertTrue("前置：首个可靠行已建立存在性", state.exists(1L));
+        assertEquals("前置：有效行已在", 1, state.effectiveView().getProjections().size());
+
+        RunOutcome staleRemoved = new RunOutcome(new RunIdentity(EPOCH, 1L, REMOVE, REMOVE_RUN),
+            RunPhase.DONE, Status.SUCCESS, ResultDetail.none(), RunCounters.unknown());
+        assertTrue("同一次运行的完成事实仍被采纳",
+            state.receipt(Receipt.settled(Operation.REMOVE, 1L, staleRemoved, 5L)));
+        assertTrue("较旧的成功 REMOVE 回执不得翻转更晚的含项清单事实", state.exists(1L));
+        assertEquals("有效行也不得因此消失", 1, state.effectiveView().getProjections().size());
     }
 }
