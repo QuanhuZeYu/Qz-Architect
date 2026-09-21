@@ -1031,6 +1031,15 @@ public final class BlueprintPlacementProtocol {
          * <p>取消 / 移除 / 再编辑 / 移动是即时操作，只有一帧（终态），该标志恒为 true。</p>
          */
         private final boolean settled;
+        /**
+         * 这帧回执的服务端<b>观测序号</b>，与 {@link RunSnapshot#getRevision()} / {@link View#getRevision()}
+         * <b>同一水位</b>；0 ＝ 该回执不携带观测水位（创建 / 拒绝 / 不产生运行的即时操作）。
+         *
+         * <p><b>为什么回执也要带它</b>：受理是一条"运行从此存在"的事实，而清单只带自己的序号。若受理没有
+         * 序号，客户端就无法判断一份迟到的清单是"在受理之前生成"还是"之后"——前者会把刚受理的运行
+         * 当作"不在途"清掉。让生命周期事件与读数共用同一个时钟，两者才可比较。</p>
+         */
+        private final long revision;
 
         /**
          * @param operation    被答复的操作（创建用 {@link Operation#CREATE}）
@@ -1055,7 +1064,7 @@ public final class BlueprintPlacementProtocol {
             long requestId,
             ResultDetail detail,
             boolean settled) {
-            this(operation, status, projectionId, requestId, detail, null, null, settled);
+            this(operation, status, projectionId, requestId, detail, null, null, settled, 0L);
         }
 
         /**
@@ -1076,7 +1085,8 @@ public final class BlueprintPlacementProtocol {
             ResultDetail detail,
             RunIdentity run,
             RunOutcome outcome,
-            boolean settled) {
+            boolean settled,
+            long revision) {
             ResultDetail resolved = detail == null ? ResultDetail.none() : detail;
             if (run != null && run.getProjectionId() != projectionId) {
                 // 解码侧本来就拒收这种帧；产生侧同样当场拒绝，否则错误只会在对端表现为"整帧被丢弃"，
@@ -1107,6 +1117,15 @@ public final class BlueprintPlacementProtocol {
                         "Receipt carrying an outcome must be a terminal answer");
                 }
             }
+            if (revision < 0L) {
+                throw new IllegalArgumentException("Receipt revision must not be negative: " + revision);
+            }
+            if (run != null && revision <= 0L) {
+                // 带运行的回执必然是一个**生命周期事件**（受理或终态）：没有观测序号它就无法与清单排序，
+                // 客户端只能靠"哪条通道先到"猜，而那正是本批要消灭的东西。产生侧当场拒绝，不要留到对端
+                throw new IllegalArgumentException(
+                    "A receipt carrying a run must also carry its observation revision");
+            }
             this.operation = Objects.requireNonNull(operation, "operation");
             this.status = Objects.requireNonNull(status, "status");
             this.projectionId = projectionId;
@@ -1115,6 +1134,7 @@ public final class BlueprintPlacementProtocol {
             this.run = run;
             this.outcome = outcome;
             this.settled = settled;
+            this.revision = revision;
         }
 
         /** 创建回执的便捷构造。 */
@@ -1146,19 +1166,20 @@ public final class BlueprintPlacementProtocol {
          * @param run 运行身份（不可为 null——"被受理"与"有身份"是同一件事）
          */
         public static Receipt accepted(
-            Operation operation, Status status, long projectionId, RunIdentity run) {
+            Operation operation, Status status, long projectionId, RunIdentity run, long revision) {
             return new Receipt(operation, status, projectionId, 0L, ResultDetail.none(),
-                Objects.requireNonNull(run, "run"), null, false);
+                Objects.requireNonNull(run, "run"), null, false, revision);
         }
 
         /**
          * 运行终态回执：{@code status} 与 {@code detail} <b>由 outcome 同源带出</b>，
          * 调用方不可能分别写两份（构造器还会再校验一次引用相等）。
          */
-        public static Receipt settled(Operation operation, long projectionId, RunOutcome outcome) {
+        public static Receipt settled(
+            Operation operation, long projectionId, RunOutcome outcome, long revision) {
             RunOutcome terminal = Objects.requireNonNull(outcome, "outcome");
             return new Receipt(operation, terminal.getStatus(), projectionId, 0L, terminal.getDetail(),
-                terminal.getIdentity(), terminal, true);
+                terminal.getIdentity(), terminal, true, revision);
         }
 
         public Operation getOperation() {
@@ -1194,6 +1215,11 @@ public final class BlueprintPlacementProtocol {
         /** @return 是否终态答复（false = 受理答复，见 {@link #settled} 字段） */
         public boolean isSettled() {
             return settled;
+        }
+
+        /** @return 观测序号；0 ＝ 该回执不携带观测水位（创建 / 拒绝 / 不产生运行的即时操作） */
+        public long getRevision() {
+            return revision;
         }
     }
 
@@ -1565,6 +1591,11 @@ public final class BlueprintPlacementProtocol {
          * @param revision    服务端产生这份清单时的观测序号（与 {@link RunSnapshot#getRevision()} 同一水位）
          */
         public View(List<ProjectionReadout> projections, long revision) {
+            if (revision <= 0L) {
+                // 修订号必须为正：客户端用 -1 表示"还没收到过清单"，让 0/负数成为合法值会与那个哨兵
+                // 撞车——一条真正解码出来的 0 反而永远比"未初始化"更旧，读数就再也不会被采纳
+                throw new IllegalArgumentException("View revision must be positive: " + revision);
+            }
             this.projections = Collections.unmodifiableList(new ArrayList<ProjectionReadout>(projections));
             this.revision = revision;
         }
@@ -1915,6 +1946,10 @@ public final class BlueprintPlacementProtocol {
             RunCounters counters,
             ResultDetail firstFailure,
             long revision) {
+            if (revision <= 0L) {
+                // 同 View：-1 是客户端的"还没有读数"哨兵，合法取 0/负数会让哨兵与真实读数撞车
+                throw new IllegalArgumentException("Run snapshot revision must be positive: " + revision);
+            }
             if (segmentIndex < -1) {
                 throw new IllegalArgumentException("Segment index below the absent marker: " + segmentIndex);
             }
@@ -2319,6 +2354,8 @@ public final class BlueprintPlacementProtocol {
         output.writeInt(receipt.getStatus().getCode());
         output.writeLong(receipt.getProjectionId());
         output.writeLong(receipt.getRequestId());
+        // 生命周期事件的观测序号：与清单/读数同一水位，客户端据此把"受理"与"清单"排序
+        output.writeLong(receipt.getRevision());
         writeDetailPayload(output, receipt.getDetail());
         output.writeByte(receipt.isSettled() ? 1 : 0);
         RunIdentity run = receipt.getRun();
@@ -2350,6 +2387,10 @@ public final class BlueprintPlacementProtocol {
         Status status = Status.fromCode(input.readInt());
         long projectionId = input.readLong();
         long requestId = input.readLong();
+        long revision = input.readLong();
+        if (revision < 0L) {
+            throw new IOException("Projection receipt carries a negative observation revision");
+        }
         ResultDetail detail = readDetailPayload(input);
         boolean settled = readFlag(input, "receipt settled flag") == 1;
         int runFlags = input.readUnsignedByte();
@@ -2378,7 +2419,8 @@ public final class BlueprintPlacementProtocol {
         }
         requireEof(input);
         try {
-            return new Receipt(operation, status, projectionId, requestId, detail, run, outcome, settled);
+            return new Receipt(
+                operation, status, projectionId, requestId, detail, run, outcome, settled, revision);
         } catch (IllegalArgumentException invalid) {
             // 方法声明的是 IOException：拒收语义不变，但异常类型必须与声明一致，
             // 否则调用方按 IOException 兜底时会漏掉这条路径
@@ -2473,6 +2515,9 @@ public final class BlueprintPlacementProtocol {
         requireHeader(input);
         requireKind(input, KIND_PROJECTION_VIEW);
         long revision = input.readLong();
+        if (revision <= 0L) {
+            throw new IOException("Projection view carries a non-positive observation revision");
+        }
         int count = input.readInt();
         if (count < 0 || count > VIEW_MAX_PROJECTIONS) {
             throw new IOException("Projection view entry count is out of range: " + count);
@@ -2846,6 +2891,9 @@ public final class BlueprintPlacementProtocol {
     private static RunSnapshot readRunSnapshot(DataInputStream input, boolean withFirstFailure)
         throws IOException {
         long revision = input.readLong();
+        if (revision <= 0L) {
+            throw new IOException("Projection run snapshot carries a non-positive observation revision");
+        }
         RunIdentity identity = readIdentity(input);
         RunPhase phase = RunPhase.decode(input.readUnsignedByte());
         int stageCode = input.readUnsignedByte();

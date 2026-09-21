@@ -182,7 +182,7 @@ public class ProjectionProgressStateTest {
         RunSnapshot nextRun = fillFrame(1L, FILL_RUN_2, ProgressStage.PREFLIGHT, 0);
         assertTrue(state.receive(nextRun, 101, 1));
         // 上一轮的终态迟到：既不得清掉这一轮的读数，也不得把旧终态贴到这一轮上
-        assertFalse(state.receipt(Receipt.settled(Operation.FILL, 1L, oldOutcome)));
+        assertFalse(state.receipt(Receipt.settled(Operation.FILL, 1L, oldOutcome, nextRevision())));
         assertNull(state.outcome());
         assertSame(nextRun, state.reading());
     }
@@ -215,7 +215,7 @@ public class ProjectionProgressStateTest {
         assertTrue(state.receive(reading, 300, 0));
         RunOutcome outcome = new RunOutcome(reading.getIdentity(), RunPhase.DONE,
             Status.SUCCESS, ResultDetail.none(), RunCounters.unknown());
-        assertTrue(state.receipt(Receipt.settled(Operation.FILL, 1L, outcome)));
+        assertTrue(state.receipt(Receipt.settled(Operation.FILL, 1L, outcome, nextRevision())));
         assertNull(state.reading());
         assertNotNull(state.outcome());
         // 切走再切回：必须还是"已终态"——切换目标只换看谁，不重建事实
@@ -235,11 +235,12 @@ public class ProjectionProgressStateTest {
         assertTrue(state.receive(reading, 400, 0));
         RunOutcome outcome = new RunOutcome(reading.getIdentity(), RunPhase.FAILED,
             Status.PLACEMENT_FAILED, ResultDetail.none(), RunCounters.unknown());
-        assertTrue(state.receipt(Receipt.settled(Operation.FILL, 1L, outcome)));
+        assertTrue(state.receipt(Receipt.settled(Operation.FILL, 1L, outcome, nextRevision())));
         assertNotNull(state.outcome());
         // 新受理：旧读数与旧终态都不再属于当前事实
         RunIdentity next = new RunIdentity(EPOCH, 1L, FILL, FILL_RUN_2);
-        assertTrue(state.receipt(Receipt.accepted(Operation.FILL, Status.SUCCESS, 1L, next)));
+        assertTrue(state.receipt(
+            Receipt.accepted(Operation.FILL, Status.SUCCESS, 1L, next, nextRevision())));
         assertNull(state.reading());
         assertNull("旧终态不得跟着新运行继续显示", state.outcome());
     }
@@ -334,7 +335,7 @@ public class ProjectionProgressStateTest {
         RunIdentity identity = reading.getIdentity();
         assertTrue(state.receipt(Receipt.settled(Operation.FILL, 1L,
             new RunOutcome(identity, RunPhase.DONE, Status.SUCCESS,
-                ResultDetail.none(), RunCounters.unknown()))));
+                ResultDetail.none(), RunCounters.unknown()), nextRevision())));
         assertNull(state.reading());
         assertNotNull("终态可查询", state.outcome());
         assertFalse("终态之后的新序号不得让它复活", state.receive(reading, 801, 1));
@@ -390,13 +391,15 @@ public class ProjectionProgressStateTest {
     public void staleIdleViewCannotEraseTheAcceptedRun() {
         ProjectionProgressState state = new ProjectionProgressState();
         state.select(1L);
+        // 先取旧号再取新号：观测修订号必须为正（0 已被构造器判为非法）
+        long stale = nextRevision();
         long fresh = nextRevision();
         state.updateView(new View(Collections.singletonList(
             row(1L, ProjectionState.BUILDING, FILL_RUN)), fresh));
         RunSnapshot reading = fillFrame(1L, FILL_RUN, ProgressStage.APPLY, 3);
         assertTrue(state.receive(reading, 300, 0));
         // 一份更旧的清单说这份投影已经回到待填充：它旧，不得清掉当前运行
-        state.updateView(viewAt(fresh - 1, ProjectionState.MARKED, 0L));
+        state.updateView(viewAt(stale, ProjectionState.MARKED, 0L));
         assertSame("旧清单不得清掉当前运行", reading, state.reading());
         assertTrue("旧清单之后当前运行的帧仍然可用",
             state.receive(fillFrame(1L, FILL_RUN, ProgressStage.APPLY, 4), 301, 1));
@@ -519,5 +522,54 @@ public class ProjectionProgressStateTest {
             return snapshot(epoch, id, REMOVE, attempt, ProgressStage.PREFLIGHT, 0);
         }
         return null;
+    }
+
+    /**
+     * astra 探针：一份"比上一个清单新、却比受理旧"的迟到清单，不得擦掉刚受理的运行。
+     *
+     * <p>序列：MARKED 清单 rev10 → 受理（序号 12）→ 迟到的 MARKED 清单 rev11。清单 11 <b>比清单 10 新</b>，
+     * 所以只比上一个清单的判据会照它执行清退；但它 <b>比受理（12）旧</b>，没有资格说"这次运行已经不在途"。</p>
+     */
+    @Test
+    public void aListNewerThanTheLastOneButOlderThanTheAcceptanceCannotEraseTheRun() {
+        ProjectionProgressState state = new ProjectionProgressState();
+        state.select(1L);
+        state.updateView(viewAt(10L, ProjectionState.MARKED, 0L));
+        RunIdentity acceptedRun = new RunIdentity(EPOCH, 1L, FILL, FILL_RUN);
+        assertTrue(state.receipt(
+            Receipt.accepted(Operation.FILL, Status.SUCCESS, 1L, acceptedRun, 12L)));
+        // 清单 11 是更新的清单，应当被采纳；但它是"受理之前生成的"，所以不得清退已受理的运行
+        assertTrue("清单 11 比清单 10 新，仍是有效清单",
+            state.updateView(viewAt(11L, ProjectionState.MARKED, 0L)));
+        // 受理事实仍在：比受理更旧的运行（attempt=3）的终态帧不得生效。
+        // 若 rev11 把水位清掉了，这里就会变成 true
+        RunOutcome older = new RunOutcome(new RunIdentity(EPOCH, 1L, FILL, 3L), RunPhase.FAILED,
+            Status.PLACEMENT_FAILED, ResultDetail.none(), RunCounters.unknown());
+        assertFalse("比受理更旧的运行的终态不得生效",
+            state.receipt(Receipt.settled(Operation.FILL, 1L, older, 13L)));
+    }
+
+    /**
+     * 墓碑：投影被清单判定删除之后，一条迟到的受理回执不得把它重建出来；清单水位真的前进过之后才允许。
+     */
+    @Test
+    public void aTombstonedProjectionIsNotRebuiltByALateAcceptance() {
+        ProjectionProgressState state = new ProjectionProgressState();
+        state.select(1L);
+        state.updateView(view(ProjectionState.BUILDING, FILL_RUN));
+        // 清单不再包含这条投影：删除并立墓碑
+        long deleteRevision = nextRevision();
+        assertTrue(state.updateView(
+            new View(Collections.<ProjectionReadout>emptyList(), deleteRevision)));
+        RunIdentity late = new RunIdentity(EPOCH, 1L, FILL, FILL_RUN_2);
+        assertFalse("删除之后、清单水位未前进时，迟到的受理不得重建运行状态",
+            state.receipt(Receipt.accepted(
+                Operation.FILL, Status.SUCCESS, 1L, late, deleteRevision + 1)));
+        // 清单水位真的前进过：墓碑失效，受理可以重建
+        long later = nextRevision();
+        assertTrue(state.updateView(new View(
+            Collections.singletonList(row(1L, ProjectionState.MARKED, 0L)), later)));
+        assertTrue("清单水位前进之后墓碑失效",
+            state.receipt(Receipt.accepted(Operation.FILL, Status.SUCCESS, 1L, late, later + 1)));
     }
 }

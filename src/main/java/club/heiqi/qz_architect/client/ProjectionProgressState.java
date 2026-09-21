@@ -37,8 +37,22 @@ import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.View;
  * <b>边界假设</b>：换代由连接层（重连、换世界时的 {@code clear()}）保证被观察到；本类只在可靠通道上
  * 接受换代，不试图从任意一帧反推"这是不是新一代"。</p>
  *
+ * <p><b>存在性屏障：清单只能清掉"比已知事实更旧"的东西</b>。清单说某份投影"不在途"，
+ * 只有在<b>这份清单本身比该投影已知的生命周期事实更新</b>时才能采信。判据是同源的观测序号：
+ * 受理与终态回执带服务端序号，带身份的可靠读数也带序号，清单带自己的序号，
+ * 四者共用 {@code ObservationClock} 的同一个水位。没有这条屏障时，一份"在受理之前生成、
+ * 却比上一个清单新"的迟到清单会把刚受理的运行当作"不在途"清掉（它的序号确实更大，但它比
+ * <b>受理</b>旧）。<b>已见最大 attempt 只增不减</b>是同一件事的另一半：清单可以清"当前活动身份"，
+ * 但不能把"本世代已经见过哪次运行"一起清掉，否则旧运行的终态帧又能生效。</p>
+ *
+ * <p><b>会话世代窗口（已知边界，本批不根治）</b>：世代由可靠通道建立，但连接层目前不提供会话代号，
+ * 已排队进主线程的业务回调也不会因断连作废。因此"上一个连接的大序号"在新连接里仍然显得更新，
+ * 可能把新世代的清单水位封住。<b>真正的隔离需要连接层给回调绑定会话 generation</b>；
+ * 本类只在可靠通道上接受换代，并如实登记这个窗口，不假装它已经被解决。</p>
+ *
  * <p><b>这里只做判定，不产生读数</b>：服务端是唯一真源（可靠视图 + 可靠回执 + 可丢进度帧），
- * 客户端不自行推断相位或计数。</p>
+ * 客户端不自行推断相位或计数。可丢通道的帧<b>可能早到而被丢弃</b>——这不影响正确性，
+ * 可靠视图随后到达时会把读数恢复；不要反过来假设"realtime 一定晚于视图"。</p>
  */
 public final class ProjectionProgressState {
 
@@ -51,6 +65,17 @@ public final class ProjectionProgressState {
     /** 已采纳清单的观测修订号；-1 ＝ 还没收到过清单。 */
     private long viewRevision = -1L;
     private final Map<Long, Track> tracks = new HashMap<Long, Track>();
+    /**
+     * 会话墓碑：投影被清单判定"已删除"时的 {@link #viewRevision}。
+     *
+     * <p><b>它挡的窗口</b>：track 被删除之后，一条迟到的受理回执（同一次运行的第二帧、或重投）
+     * 仍会把它重建出来，于是"已经删掉的投影"重新出现在表里。墓碑要求"清单水位必须真的前进过"
+     * 才允许重建。</p>
+     *
+     * <p><b>未被证明的部分</b>：同一通道上的回执迟到还需要真实的网络时序证据，本批没有做；
+     * 因此这里是<b>最小形式</b>的墓碑（有界、随清单前进失效），不是"已证明可以拦下所有迟到回执"。</p>
+     */
+    private final Map<Long, Long> tombstones = new HashMap<Long, Long>();
 
     /**
      * 选择观察目标。
@@ -77,13 +102,13 @@ public final class ProjectionProgressState {
      *   <li>两者都没有 ⇒ 这条投影当前没有运行信息，<b>不改变</b>已知事实，更不能用旧身份顶上。</li>
      * </ul>
      */
-    public void updateView(View next) {
+    public boolean updateView(View next) {
         if (next == null) {
-            return;
+            return false;
         }
         if (next.getRevision() <= viewRevision) {
             // 旧清单：不得清活动显示、不得删运行状态。它"没看见"某份投影，只说明它旧
-            return;
+            return false;
         }
         viewRevision = next.getRevision();
         view = next;
@@ -95,6 +120,7 @@ public final class ProjectionProgressState {
             if (outcome != null) {
                 if (adoptRun(track, outcome.getIdentity())) {
                     finish(track, outcome);
+                    track.presenceRevision = Math.max(track.presenceRevision, next.getRevision());
                 }
                 continue;
             }
@@ -106,13 +132,18 @@ public final class ProjectionProgressState {
                 } else if (row.getIdentity() != null) {
                     // 读数读不出来但身份在：仍然采纳身份，保留已有读数。
                     // 这正是"身份不依赖快照读取成功"——一次读数失败不该让这次运行从客户端消失
-                    adoptRun(track, row.getIdentity());
+                    if (adoptRun(track, row.getIdentity())) {
+                        track.presenceRevision = Math.max(track.presenceRevision, next.getRevision());
+                    }
                 }
                 // 连身份都没有：这是观测缺口，不是"运行换了"，保留已知事实而不是清空
                 continue;
             }
-            // 档位已经离开在途：这份投影确实没有执行器在动了，活动读数与身份一并作废。
-            // 只有更新的清单才走到这里（旧清单在方法开头就返回了）
+            // 档位已经离开在途。但**只有比该投影已知的生命周期事实更新的清单**才有资格这么说：
+            // 一份"在受理之前生成、却比上一个清单新"的迟到清单会在这里把刚受理的运行抹掉
+            if (next.getRevision() <= track.presenceRevision) {
+                continue;
+            }
             clearActivity(track);
         }
         // 清单是投影的权威名单：已经不在名单里的投影，其运行状态一并丢弃（否则会随会话无界增长）。
@@ -120,10 +151,18 @@ public final class ProjectionProgressState {
         Iterator<Map.Entry<Long, Track>> entries = tracks.entrySet().iterator();
         while (entries.hasNext()) {
             Map.Entry<Long, Track> entry = entries.next();
-            if (!containsProjection(next, entry.getKey().longValue())) {
+            long removedId = entry.getKey().longValue();
+            if (!containsProjection(next, removedId)) {
+                // 同样：清单必须比该投影已知的运行事实更新，才有资格说"它已经被删除"
+                if (next.getRevision() <= entry.getValue().presenceRevision) {
+                    continue;
+                }
                 entries.remove();
+                // 墓碑：删除之后，迟到的受理回执不得把这条投影重建出来
+                tombstones.put(Long.valueOf(removedId), Long.valueOf(next.getRevision()));
             }
         }
+        return true;
     }
 
     /** 发送成功只说明请求在路上，不能显示成服务端已经开始建造。 */
@@ -156,26 +195,39 @@ public final class ProjectionProgressState {
         if (receipt == null) {
             return false;
         }
-        Track track = tracks.get(Long.valueOf(receipt.getProjectionId()));
+        long receiptId = receipt.getProjectionId();
+        Track track = tracks.get(Long.valueOf(receiptId));
         if (track == null) {
             // 只有带运行信息的回执才允许建立一条新的运行状态
             if (receipt.getRun() == null && receipt.getOutcome() == null) {
                 return false;
             }
-            track = trackOf(receipt.getProjectionId());
+            // 墓碑：刚被清单判定删除的投影，不得被一条迟到的回执重建——
+            // 直到清单水位真的前进过（那时"它已经不在了"已经被更可靠的事实取代）
+            Long tombstone = tombstones.get(Long.valueOf(receiptId));
+            if (tombstone != null && viewRevision <= tombstone.longValue()) {
+                return false;
+            }
+            track = trackOf(receiptId);
         }
         track.requestPending = false;
         RunOutcome outcome = receipt.getOutcome();
         if (outcome != null) {
             if (adoptRun(track, outcome.getIdentity())) {
                 finish(track, outcome);
+                track.presenceRevision = Math.max(track.presenceRevision, receipt.getRevision());
                 return true;
             }
             return false;
         }
         RunIdentity accepted = receipt.getRun();
         if (accepted != null && !receipt.isSettled()) {
-            return adoptRun(track, accepted);
+            boolean adopted = adoptRun(track, accepted);
+            if (adopted) {
+                // 受理是一条生命周期事实：记下它的观测序号，清单从此必须比它更新才能清退
+                track.presenceRevision = Math.max(track.presenceRevision, receipt.getRevision());
+            }
+            return adopted;
         }
         return false;
     }
@@ -257,6 +309,7 @@ public final class ProjectionProgressState {
         view = null;
         viewRevision = -1L;
         tracks.clear();
+        tombstones.clear();
     }
 
     /**
@@ -274,16 +327,21 @@ public final class ProjectionProgressState {
             // 整条状态从头开始，旧世代此后一律拒收。
             reset(track, incoming.getEpoch());
             track.attempt = incoming.getAttempt();
+            track.maxAttempt = incoming.getAttempt();
             return true;
         }
-        if (incoming.getAttempt() < track.attempt) {
+        if (incoming.getAttempt() < track.maxAttempt) {
+            // 比本世代见过的最大运行还旧：它的任何事实都不能再改变现状。**这里必须比 maxAttempt
+            // 而不是比 attempt**——attempt 会被 clearActivity 清零，用它会允许旧运行的终态帧在
+            // 一次合法清退之后重新生效
             return false;
         }
-        if (incoming.getAttempt() == track.attempt) {
+        if (incoming.getAttempt() == track.maxAttempt) {
             return !track.terminal;
         }
         // 更新的运行：上一次运行的读数与终态都不再属于当前事实
         track.attempt = incoming.getAttempt();
+        track.maxAttempt = incoming.getAttempt();
         track.terminal = false;
         track.outcome = null;
         track.reading = null;
@@ -308,6 +366,8 @@ public final class ProjectionProgressState {
         track.revision = snapshot.getRevision();
         track.reading = snapshot;
         track.receivedAt = now;
+        // 一条带身份的有效读数同样是"这次运行存在"的事实：清单从此必须比它更新才能清退
+        track.presenceRevision = Math.max(track.presenceRevision, snapshot.getRevision());
         return true;
     }
 
@@ -315,6 +375,9 @@ public final class ProjectionProgressState {
         track.epochInitialized = true;
         track.epoch = epoch;
         track.attempt = 0L;
+        track.maxAttempt = 0L;
+        // 换代后观测序号水位从头开始：上一世代的序号在新世代没有可比性
+        track.presenceRevision = 0L;
         track.terminal = false;
         track.outcome = null;
         track.reading = null;
@@ -330,6 +393,8 @@ public final class ProjectionProgressState {
      * <p>只允许在<b>更新</b>的清单上调用——旧清单说"它不在途"是过时信息，照它清会把正在跑的运行抹掉。</p>
      */
     private static void clearActivity(Track track) {
+        // **不清 maxAttempt 与 presenceRevision**：它们记录"本世代已经见过哪些事实"，
+        // 清掉就等于允许旧运行的终态帧与旧清单重新生效（见 Track 的字段说明）
         track.attempt = 0L;
         track.terminal = false;
         track.outcome = null;
@@ -416,7 +481,22 @@ public final class ProjectionProgressState {
          */
         private boolean epochInitialized;
         private int epoch;
+        /** 当前活动运行的 attempt；{@code clearActivity} 会把它清零。 */
         private long attempt;
+        /**
+         * 本世代<b>已见的最大 attempt，只增不减</b>。
+         *
+         * <p>它回答"这次运行是不是已经过去了"：清单可以清掉"当前活动身份"（{@code attempt}），
+         * 却<b>不能</b>把"本世代见过哪次运行"一起清掉——否则旧运行的终态帧会在清退之后重新生效。
+         * 只有换代（{@code reset}）才把它归零。</p>
+         */
+        private long maxAttempt;
+        /**
+         * 存在性屏障：该投影最近一次<b>生命周期事实</b>（受理 / 终态 / 带身份的可靠读数）的观测序号。
+         *
+         * <p>清单只有在自己的序号比它更大时，才有资格说"这份投影已经不在途 / 已被删除"。</p>
+         */
+        private long presenceRevision;
         /** 当前 attempt 是否已收到终态；终态之后不得再被任何通道复活。 */
         private boolean terminal;
         private RunOutcome outcome;

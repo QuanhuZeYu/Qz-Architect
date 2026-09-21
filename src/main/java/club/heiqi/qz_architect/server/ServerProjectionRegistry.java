@@ -749,7 +749,10 @@ public final class ServerProjectionRegistry {
             // 受理成立：冻结这次运行的身份。受理帧、随后的读数与终态查询都绑到"这一次"上，
             // 上一轮迟到的帧再也画不到新运行上
             runRecords.put(Long.valueOf(projectionId), new RunRecord(identity));
-            receiptQuietly(sink, Receipt.accepted(Operation.FILL, Status.SUCCESS, projectionId, identity));
+            // 受理帧带观测序号：受理是一条生命周期事实，必须与清单/读数放在同一个水位上，
+            // 否则一份"在受理之前生成、却比上一个清单新"的迟到清单就会把刚受理的运行当作"不在途"清掉
+            receiptQuietly(sink, Receipt.accepted(
+                Operation.FILL, Status.SUCCESS, projectionId, identity, observations.tick()));
             broadcastView();
         } catch (StackOverflowError failure) {
             QzArchitect.LOG.warn("Rejected fill for projection " + projectionId + ": decoding blew the stack", failure);
@@ -944,7 +947,8 @@ public final class ServerProjectionRegistry {
             }
             // 与填充同一条口径：成功受理就是"这次运行有了身份"，三种操作不允许两种受理形态
             runRecords.put(Long.valueOf(projectionId), new RunRecord(identity));
-            receiptQuietly(sink, Receipt.accepted(Operation.REMOVE, Status.SUCCESS, projectionId, identity));
+            receiptQuietly(sink, Receipt.accepted(
+                Operation.REMOVE, Status.SUCCESS, projectionId, identity, observations.tick()));
             broadcastView();
         } catch (StackOverflowError failure) {
             QzArchitect.LOG.warn("Rejected removal of projection " + projectionId + ": decoding blew the stack",
@@ -1083,7 +1087,8 @@ public final class ServerProjectionRegistry {
                 return;
             }
             runRecords.put(Long.valueOf(projectionId), new RunRecord(identity));
-            receiptQuietly(sink, Receipt.accepted(Operation.MOVE, Status.SUCCESS, projectionId, identity));
+            receiptQuietly(sink, Receipt.accepted(
+                Operation.MOVE, Status.SUCCESS, projectionId, identity, observations.tick()));
             broadcastView();
         } catch (StackOverflowError failure) {
             QzArchitect.LOG.warn("Rejected move of projection " + projectionId + ": decoding blew the stack",
@@ -1365,7 +1370,8 @@ public final class ServerProjectionRegistry {
         try {
             effectiveTerminalReceipt().send(player, outcome == null
                 ? Receipt.settled(operation, status, projectionId, detail)
-                : Receipt.settled(operation, projectionId, outcome));
+                // 终态同样是生命周期事件：带同源序号，客户端才能判断"这份清单是否比这次结束更新"
+                : Receipt.settled(operation, projectionId, outcome, observations.tick()));
         } catch (RuntimeException | LinkageError failure) {
             QzArchitect.LOG.error("Could not deliver the terminal receipt of " + operation
                 + " for projection " + projectionId + " (" + status + ")", failure);

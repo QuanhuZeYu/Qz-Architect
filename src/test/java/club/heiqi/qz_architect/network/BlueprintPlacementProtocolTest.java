@@ -426,8 +426,8 @@ public class BlueprintPlacementProtocolTest {
         byte[] frame = BlueprintPlacementProtocol.encodeReceipt(Receipt.settled(Operation.FILL,
             Status.PLACEMENT_FAILED, 1L,
             ResultDetail.failure(new FirstFailure(Status.CONFLICT, ProgressStage.APPLY), 1, 2, 3)));
-        // 帧头 6 + 操作码 1 + 结果码 4 + 投影 id 8 + 请求 id 8 + 载荷形态 1 + 坐标 12 = 40
-        int flagsOffset = 40;
+        // 帧头 6 + 操作码 1 + 结果码 4 + 投影 id 8 + 请求 id 8 + 观测序号 8 + 载荷形态 1 + 坐标 12 = 48
+        int flagsOffset = 48;
 
         byte[] unknownBit = frame.clone();
         unknownBit[flagsOffset] = (byte) (unknownBit[flagsOffset] | 0x10);
@@ -495,11 +495,11 @@ public class BlueprintPlacementProtocolTest {
             Status.PLACEMENT_FAILED, 1L, ResultDetail.failure(
                 new FirstFailure(Status.CONFLICT, ProgressStage.APPLY,
                     ExpectedActual.of("expected", "actual")))));
-        // 布局：帧头 6 + 操作码 1 + 结果码 4 + 投影 id 8 + 请求 id 8 + 载荷形态 1 + 坐标 12
+        // 布局：帧头 6 + 操作码 1 + 结果码 4 + 投影 id 8 + 请求 id 8 + 观测序号 8 + 载荷形态 1 + 坐标 12
         //      + flags 1 + 原始码 4 + 阶段码 1 + 期望长度 2 + 期望字节…
-        int detailKindOffset = 27;
-        int expectedLengthOffset = 46;
-        int expectedBytesOffset = 48;
+        int detailKindOffset = 35;
+        int expectedLengthOffset = 54;
+        int expectedBytesOffset = 56;
         assertEquals("探针位置必须落在期望摘要的首字节上", (byte) 'e', frame[expectedBytesOffset]);
 
         // 三组都断"为什么被拒"而不只断类型：只断 IOException 时，一次读到一半的 EOF 也能让断言保持绿
@@ -781,6 +781,35 @@ public class BlueprintPlacementProtocolTest {
         assertThrows(IOException.class, () -> BlueprintPlacementProtocol.decodeView(contradictory));
     }
 
+    /**
+     * 观测修订号必须为正：客户端用 {@code -1} 表示"还没有读数 / 还没收到清单"，0 与负数一旦合法就会与那个
+     * 哨兵撞车——真正解码出来的 0 反而永远比"未初始化"更旧，那条读数再也不会被采纳。
+     */
+    @Test
+    public void viewAndSnapshotRejectNonPositiveRevision() {
+        assertThrows(IllegalArgumentException.class, () -> new View(
+            java.util.Collections.<ProjectionReadout>emptyList(), 0L));
+        assertThrows(IllegalArgumentException.class, () -> new View(
+            java.util.Collections.<ProjectionReadout>emptyList(), -1L));
+        assertThrows(IllegalArgumentException.class, () -> new RunSnapshot(
+            new RunIdentity(EPOCH, 9L, Operation.FILL.getCode(), 1L), RunPhase.INSTALLING,
+            ProgressStage.APPLY, -1, 0L, 0L, RunWait.NONE, 0L, RunCounters.unknown(),
+            ResultDetail.none(), 0L));
+    }
+
+    /** 解码侧与构造侧同源拒收：产生侧写错不能靠对端"看起来还能解"蒙过去。 */
+    @Test
+    public void decoderRejectsNonPositiveRevision() throws Exception {
+        byte[] viewFrame = BlueprintPlacementProtocol.encodeView(
+            new View(java.util.Collections.<ProjectionReadout>emptyList(), 1L));
+        // 帧头 6 字节之后就是整份清单的修订号（long），把它清零
+        byte[] zeroed = viewFrame.clone();
+        for (int i = 6; i < 14; i++) {
+            zeroed[i] = 0;
+        }
+        assertThrows(IOException.class, () -> BlueprintPlacementProtocol.decodeView(zeroed));
+    }
+
 
     /** 超长载荷、空载荷与尾随字节都必须拒绝。 */
     @Test
@@ -903,7 +932,7 @@ public class BlueprintPlacementProtocolTest {
     public void receiptDistinguishesAcceptanceOutcomeAndRejection() throws Exception {
         RunIdentity identity = new RunIdentity(EPOCH, 9L, Operation.FILL.getCode(), 3L);
 
-        Receipt accepted = receiptOf(Receipt.accepted(Operation.FILL, Status.SUCCESS, 9L, identity));
+        Receipt accepted = receiptOf(Receipt.accepted(Operation.FILL, Status.SUCCESS, 9L, identity, 7L));
         assertEquals(identity, accepted.getRun());
         assertNull("受理帧没有终态", accepted.getOutcome());
         assertFalse(accepted.isSettled());
@@ -911,7 +940,7 @@ public class BlueprintPlacementProtocolTest {
         RunOutcome outcome = new RunOutcome(identity, RunPhase.FAILED, Status.ROLLBACK_FAILED,
             ResultDetail.failure(new FirstFailure(Status.CONFLICT, ProgressStage.APPLY), 1, 64, -2),
             new RunCounters(7L, RunCounters.UNKNOWN, RunCounters.UNKNOWN));
-        Receipt settled = receiptOf(Receipt.settled(Operation.FILL, 9L, outcome));
+        Receipt settled = receiptOf(Receipt.settled(Operation.FILL, 9L, outcome, 8L));
         assertEquals("终态帧的运行身份与终态同源", identity, settled.getRun());
         assertEquals(identity, settled.getOutcome().getIdentity());
         assertEquals(RunPhase.FAILED, settled.getOutcome().getPhase());
@@ -937,15 +966,15 @@ public class BlueprintPlacementProtocolTest {
             ResultDetail.none(), RunCounters.unknown());
         // 结果码与终态不一致
         assertThrows(IllegalArgumentException.class, () -> new Receipt(
-            Operation.FILL, Status.PLACEMENT_FAILED, 9L, 0L, ResultDetail.none(), identity, outcome, true));
+            Operation.FILL, Status.PLACEMENT_FAILED, 9L, 0L, ResultDetail.none(), identity, outcome, true, 9L));
         // 运行身份与终态不属于同一次运行（同一投影、受理序号不同）
         assertThrows(IllegalArgumentException.class, () -> new Receipt(
             Operation.FILL, Status.SUCCESS, 9L, 0L, ResultDetail.none(),
-            new RunIdentity(EPOCH, 9L, Operation.FILL.getCode(), 4L), outcome, true));
+            new RunIdentity(EPOCH, 9L, Operation.FILL.getCode(), 4L), outcome, true, 10L));
         // 运行身份属于另一份投影：产生侧当场拒绝，而不是等对端整帧丢弃
         assertThrows(IllegalArgumentException.class, () -> new Receipt(
             Operation.FILL, Status.SUCCESS, 9L, 0L, ResultDetail.none(),
-            new RunIdentity(EPOCH, 10L, Operation.FILL.getCode(), 3L), null, false));
+            new RunIdentity(EPOCH, 10L, Operation.FILL.getCode(), 3L), null, false, 11L));
     }
 
     /** 未知计数（-1）必须与 0 区分开：界面据此显示"未统计"而不是"一个都没建成"。 */

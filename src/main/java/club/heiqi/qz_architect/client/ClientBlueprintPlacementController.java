@@ -1290,6 +1290,13 @@ public final class ClientBlueprintPlacementController {
             progressState.clear();
             currentProjectionId = 0L;
         }
+        // **先采纳、再改任何 UI 缓存与操作目标**：状态类会拒绝迟到的旧清单，而控制台缓存的原始视图、
+        // 当前目标与 select 目标都只能建立在"这份清单被采纳"之后。否则一份被拒的旧空清单会在被拒之前
+        // 就把 projectionView 改空、把目标清零——界面消失、按钮指向不存在的投影，而状态类内部其实是对的。
+        progressWorld = minecraft.theWorld;
+        if (!progressState.updateView(view)) {
+            return;
+        }
         projectionView = view;
         if (currentProjectionId > 0L && !containsProjection(view, currentProjectionId)) {
             currentProjectionId = 0L;
@@ -1297,9 +1304,7 @@ public final class ClientBlueprintPlacementController {
         if (currentProjectionId <= 0L) {
             currentProjectionId = pickOwnProjection(view);
         }
-        progressWorld = minecraft.theWorld;
         progressState.select(currentProjectionId);
-        progressState.updateView(view);
         refreshBuildProgressLine();
     }
 
