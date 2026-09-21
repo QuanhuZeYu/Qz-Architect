@@ -460,16 +460,18 @@ public class BlueprintPlacementProtocolTest {
         assertTrue("513 字节必须截断", overLimit.isTruncated());
         assertEquals(512, overLimit.getExpected().length());
 
-        // U+20000 是四字节码点：510 个 'a' + 它 = 514 字节，必须整块丢弃而不是切一半
+        // U+20000 是四字节码点。前缀取 509 而不是 510：正确宽度 509 + 4 = 513 > 512 必须丢；
+        // 若把四字节错算成三字节，509 + 3 = 512 恰好合格会被保留（长度 510、不标截断）——于是这条
+        // 断言同时钉住"整块丢弃"与"宽度算对"，用 510 则两种宽度下都会丢、没有区分力。
         StringBuilder wide = new StringBuilder();
-        for (int index = 0; index < 510; index++) {
+        for (int index = 0; index < 509; index++) {
             wide.append('a');
         }
         wide.appendCodePoint(0x20000);
         ExpectedActual clippedWide = ExpectedActual.of(wide.toString(), null);
         assertTrue("含四字节码点的超限串必须标截断", clippedWide.isTruncated());
-        assertEquals("四字节码点必须整块丢弃，不得切一半", 510, clippedWide.getExpected().length());
-        assertEquals(510, clippedWide.getExpected()
+        assertEquals("四字节码点必须整块丢弃，不得切一半", 509, clippedWide.getExpected().length());
+        assertEquals(509, clippedWide.getExpected()
             .getBytes(java.nio.charset.Charset.forName("UTF-8")).length);
     }
 
@@ -492,18 +494,48 @@ public class BlueprintPlacementProtocolTest {
         int expectedBytesOffset = 48;
         assertEquals("探针位置必须落在期望摘要的首字节上", (byte) 'e', frame[expectedBytesOffset]);
 
+        // 三组都断"为什么被拒"而不只断类型：只断 IOException 时，一次读到一半的 EOF 也能让断言保持绿
         byte[] malformed = frame.clone();
         malformed[expectedBytesOffset] = (byte) 0x80;
-        assertThrows(IOException.class, () -> BlueprintPlacementProtocol.decodeReceipt(malformed));
+        IOException invalidUtf8 = assertThrows(IOException.class,
+            () -> BlueprintPlacementProtocol.decodeReceipt(malformed));
+        assertTrue("必须是严格 UTF-8 拒绝，而不是别的读取错误",
+            invalidUtf8.getMessage().contains("not valid UTF-8"));
 
-        byte[] tooLong = frame.clone();
-        tooLong[expectedLengthOffset] = 0x02;
-        tooLong[expectedLengthOffset + 1] = 0x01; // 0x0201 = 513 > 512
-        assertThrows(IOException.class, () -> BlueprintPlacementProtocol.decodeReceipt(tooLong));
-
-        byte[] unknownKind = frame.clone();
+        // 用**原本 Kind.NONE 的短帧**改形态码：这样"误把未知形态兜成 none"时整帧恰好合法（后面没有
+        // 扩展块，readFlag / requireEof 都过得去），断言才会红。若拿上面那条带 FAILURE 扩展的帧去改，
+        // 误兜成 none 后会读到 flags=6 再被 readFlag 拒绝——那拒绝来自别的判据，证明不了这条守卫。
+        byte[] noneFrame = BlueprintPlacementProtocol.encodeReceipt(
+            new Receipt(Operation.FILL, Status.PLACEMENT_FAILED, 1L, 0L, ResultDetail.none()));
+        byte[] unknownKind = noneFrame.clone();
         unknownKind[detailKindOffset] = 9; // 载荷形态只有 0/1/2 合法
-        assertThrows(IOException.class, () -> BlueprintPlacementProtocol.decodeReceipt(unknownKind));
+        IOException badKind = assertThrows(IOException.class,
+            () -> BlueprintPlacementProtocol.decodeReceipt(unknownKind));
+        assertTrue("必须是未知载荷形态被拒", badKind.getMessage().contains("detail kind"));
+
+        // **超长长度这一组必须用"字节真的完整"的帧**：只把长度字段改大时，readFully 会因为数据不足抛
+        // EOFException（同样是 IOException），于是删掉长度守卫也能让断言保持绿——那是一条没有区分力的
+        // 测试（独立审查实测指出）。这里先造一个 512 字节摘要的合法帧，再把长度改成 513、补上第 513 个
+        // 字节，使长度与内容自洽：删掉守卫后解码会一路成功，断言才会红。
+        StringBuilder atLimit = new StringBuilder();
+        for (int index = 0; index < 512; index++) {
+            atLimit.append('a');
+        }
+        byte[] limitFrame = BlueprintPlacementProtocol.encodeReceipt(Receipt.settled(Operation.FILL,
+            Status.PLACEMENT_FAILED, 3L, ResultDetail.failure(
+                new FirstFailure(Status.CONFLICT, ProgressStage.APPLY,
+                    ExpectedActual.of(atLimit.toString(), "actual")))));
+        byte[] oversized = new byte[limitFrame.length + 1];
+        System.arraycopy(limitFrame, 0, oversized, 0, expectedBytesOffset + 512);
+        oversized[expectedLengthOffset] = 0x02;
+        oversized[expectedLengthOffset + 1] = 0x01; // 0x0201 = 513
+        oversized[expectedBytesOffset + 512] = (byte) 'a';
+        System.arraycopy(limitFrame, expectedBytesOffset + 512, oversized,
+            expectedBytesOffset + 513, limitFrame.length - (expectedBytesOffset + 512));
+        IOException overlong = assertThrows(IOException.class,
+            () -> BlueprintPlacementProtocol.decodeReceipt(oversized));
+        assertTrue("必须是长度守卫拒绝，而不是读到一半的 EOF",
+            overlong.getMessage().contains("too long"));
     }
 
     /**
