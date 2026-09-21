@@ -40,9 +40,10 @@ public final class Projection {
      * <p><b>必须与 {@link #originX} / {@link #layer} / {@link #transform} 同步</b>：创建时由受理点算出，
      * 移动落定时随新位置重算。它同时是"客户端能看见这里有一份投影"的唯一依据——世界里的框就是它。</p>
      *
-     * <p>可为 null：存档格式只做加法，旧文件里没有这一项，载入时补算（见
-     * {@code ServerProjectionRegistry#loadProjections}）。补算失败（蓝图读不出来）时保持 null，
-     * 该投影照旧列在视图里，只是画不出框。</p>
+     * <p>可为 null：这是<b>当前格式域内的合法未知</b>——产生点是"蓝图读不回来"或"受理时还没算出"，
+     * 与旧档无关（旧格式版本的文件根本不会被载入）。为 null 时该投影照旧列在视图里，只是画不出框；
+     * 载入时（见 {@code ServerProjectionRegistry#loadProjections}）会尝试按投影自己的参数重建一次，
+     * 重建成功即写回。</p>
      */
     private PlacementBounds bounds;
     private final byte[] qzbp;
@@ -144,7 +145,7 @@ public final class Projection {
     /**
      * 设定投影的世界范围。
      *
-     * @param bounds 范围；null 表示未知（只在载入旧档未补算成功时出现）
+     * @param bounds 范围；null 表示当前算不出（蓝图读不回来 / 受理时未算出），与旧档无关
      */
     public void setBounds(PlacementBounds bounds) {
         this.bounds = bounds;

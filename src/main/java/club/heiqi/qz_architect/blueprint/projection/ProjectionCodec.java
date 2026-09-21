@@ -19,36 +19,33 @@ import club.heiqi.qz_architect.blueprint.transform.OrthogonalTransform;
  *
  * <p><b>为什么不复用协议帧</b>：协议的字段是"跨端最小必要集"，存档的字段是"重建实体所需的全集"
  * （容器内容、进度、幂等批次号都只存在于服务端）。让两者共用一种格式，等于让任何一次线上字段调整
- * 都变成存档兼容性问题；本仓未发布、可以推翻线上定义，但<b>存档里的投影是玩家资产</b>，
- * 不该跟着线上格式一起被推翻。</p>
+ * 都变成存档布局变更；两套定义各自独立、互不牵连。</p>
+ *
+ * <p><b>未发布期间只有一套权威定义；版本不符即不合法</b>：解码只承认当前 {@link #VERSION}。没有"格式只做
+ * 加法"、没有"旧文件照旧能读"、没有升级补算——不符合当前定义的文件由存储层<b>保留原路径、拒绝加载</b>
+ * （见 {@link UnsupportedProjectionVersionException}）。投影是玩家资产，而拒收正是为了不让任何一份旧档
+ * 被悄悄当成新档读出来。</p>
  *
  * <p><b>为什么不用 NBT</b>：NBT 会把 MC 类型拖进核心包（{@code Projection} 与容器都是 MC 无关的），
  * 而这里需要的只是"若干标量 + 一段字节 + 一张表"，自有格式反而更短且能对所有长度做上界校验。</p>
  *
  * <p><b>损坏即拒绝</b>：任何越界、未知码、长度不符都抛 {@link IOException}，由存储层按
- * "隔离旧文件 + 跳过"处理。投影是玩家资产，<b>不做"尽量读出能读的部分"</b>——半份投影比没有投影更危险
+ * "隔离旧文件 + 跳过"处理。<b>版本不符是另一类</b>：它抛 {@link UnsupportedProjectionVersionException}
+ * （文件本身没有损坏，只是不属于当前这一套权威定义），存储层据此保留原路径、拒绝加载。
+ * 投影是玩家资产，<b>不做"尽量读出能读的部分"</b>——半份投影比没有投影更危险
  * （它会被当成真的投影继续建造）。</p>
  */
 public final class ProjectionCodec {
 
     private static final int MAGIC = 0x515A504A; // QZPJ
-    /** 存档格式版本。<b>与协议版本无关</b>：未发布期间协议可以整族推翻，存档格式只做加法。 */
+    /**
+     * 存档格式版本：当前<b>唯一</b>被接受的版本。版本字节不等于它即不合法，解码抛
+     * {@link UnsupportedProjectionVersionException}，不补算、不迁移。
+     *
+     * <p><b>与协议版本无关</b>（wire 版本见 {@code BlueprintPlacementProtocol.VERSION}）；本批只收紧接受
+     * 集合，不递增版本号。未发布期间协议可以整族推翻，存档同样只有这一套权威定义。</p>
+     */
     private static final int VERSION = 2;
-    /**
-     * 世界范围引入之前的版本。
-     *
-     * <p>投影是玩家资产，格式只做加法：{@code VERSION 2} 追加了投影的世界范围（客户端据此在世界里画出
-     * 「这里有一份投影」的框）。旧文件（1、0）照旧能读，读出来的范围为空，服务端载入时按投影自己的参数
-     * 补算一次并写回——不补算的话，升级后所有老投影都会在世界里消失。</p>
-     */
-    private static final int VERSION_WITHOUT_BOX = 1;
-    /**
-     * 只带容器、不带材料清单的旧版本。
-     *
-     * <p>投影是玩家资产，格式只做加法：{@code VERSION 1} 追加了材料清单表，旧文件（0）照旧能读——
-     * 读出来的投影清单为空，第一次填充会重新算出来并写回。不兼容旧文件等于让玩家在升级后丢掉投影。</p>
-     */
-    private static final int VERSION_WITHOUT_MANIFEST = 0;
     private static final Charset UTF_8 = Charset.forName("UTF-8");
     /** 单段文本（注册名 / UUID / 显示名）的 UTF-8 字节上限。 */
     private static final int MAX_TEXT_BYTES = 4096;
@@ -84,7 +81,8 @@ public final class ProjectionCodec {
         output.writeInt(projection.getOriginY());
         output.writeInt(projection.getOriginZ());
         // 世界范围：写在 qzbp 之前——qzbp 的长度校验用「剩余字节数」，写在它后面会让校验失败。
-        // 0 表示未知（旧档补算失败），此时投影照旧落盘，只是世界里没有框。
+        // hasBox == 0 表示投影当前算不出世界范围，是当前版本域内的合法状态（蓝图读不回来 / 受理时未算出），
+        // 与旧档无关；此时投影照旧落盘，只是世界里没有框。
         PlacementBounds bounds = projection.getBounds();
         output.writeByte(bounds == null ? 0 : 1);
         // 无论范围有没有都写满 6 个 int：布局恒定，解析偏移不随内容变化
@@ -138,7 +136,8 @@ public final class ProjectionCodec {
     /**
      * @param data 存档字节
      * @return 投影
-     * @throws IOException 格式不符
+     * @throws UnsupportedProjectionVersionException 版本字节不是当前唯一的 {@link #VERSION}
+     * @throws IOException 其余格式不符（magic 不匹配 / 截断 / 长度不符 / 非法取值）
      */
     public static Projection decode(byte[] data) throws IOException {
         DataInputStream input = new DataInputStream(new ByteArrayInputStream(data));
@@ -146,8 +145,10 @@ public final class ProjectionCodec {
             throw new IOException("Projection file magic does not match");
         }
         int version = input.readUnsignedByte();
-        if (version != VERSION && version != VERSION_WITHOUT_BOX && version != VERSION_WITHOUT_MANIFEST) {
-            throw new IOException("Unsupported projection file version: " + version);
+        if (version != VERSION) {
+            // 特有类型：存储层据此把"版本不符（保留原路径）"与"真损坏（隔离改名）"分开，
+            // 不必解析异常消息去猜类别。
+            throw new UnsupportedProjectionVersionException(version, VERSION);
         }
         long id = input.readLong();
         String ownerId = readText(input);
@@ -157,27 +158,24 @@ public final class ProjectionCodec {
         int originY = input.readInt();
         int originZ = input.readInt();
         PlacementBounds bounds = null;
-        // 严格大于：VERSION_WITHOUT_BOX 是"没有世界范围"的那个版本，它在这一段后面直接跟变换矩阵。
-        // 判成 >= 会让解码从这里多读走 25 字节（1 个标志位 + 6 个 int）——读到的是矩阵尾部、层规格、
-        // 模式/强制/状态与 done 的前几个字节，凑出来的尺寸里有一个是 0，PlacementBounds.at 随即拒绝，
-        // 整份存档被判损坏并隔离。真实后果不是"框画错地方"，而是玩家升级后丢掉那份投影。
-        if (version > VERSION_WITHOUT_BOX) {
-            int hasBox = input.readUnsignedByte();
-            int boxMinX = input.readInt();
-            int boxMinY = input.readInt();
-            int boxMinZ = input.readInt();
-            int boxSizeX = input.readInt();
-            int boxSizeY = input.readInt();
-            int boxSizeZ = input.readInt();
-            if (hasBox == 1) {
-                try {
-                    bounds = PlacementBounds.at(boxMinX, boxMinY, boxMinZ, boxSizeX, boxSizeY, boxSizeZ);
-                } catch (IllegalArgumentException failure) {
-                    throw new IOException("Projection box is not a valid world box", failure);
-                }
-            } else if (hasBox != 0) {
-                throw new IOException("Projection box flag must be 0 or 1");
+        // 世界范围段在当前版本里恒存在，布局恒定：1 字节 hasBox + 6 个 int。旧版本的文件在上一句的版本
+        // 判定处就被拒绝了，解码不会走到这里多读或少读任何字节。
+        // hasBox == 0 是当前版本域内的合法状态（投影当前算不出世界范围），此时 bounds 保持 null。
+        int hasBox = input.readUnsignedByte();
+        int boxMinX = input.readInt();
+        int boxMinY = input.readInt();
+        int boxMinZ = input.readInt();
+        int boxSizeX = input.readInt();
+        int boxSizeY = input.readInt();
+        int boxSizeZ = input.readInt();
+        if (hasBox == 1) {
+            try {
+                bounds = PlacementBounds.at(boxMinX, boxMinY, boxMinZ, boxSizeX, boxSizeY, boxSizeZ);
+            } catch (IllegalArgumentException failure) {
+                throw new IOException("Projection box is not a valid world box", failure);
             }
+        } else if (hasBox != 0) {
+            throw new IOException("Projection box flag must be 0 or 1");
         }
         byte[] matrix = new byte[9];
         input.readFully(matrix);
@@ -212,18 +210,16 @@ public final class ProjectionCodec {
             }
             entries.add(new MaterialBuffer.Entry(key, amount));
         }
-        List<MaterialManifest.Entry> needs = new ArrayList<MaterialManifest.Entry>(0);
-        if (version != VERSION_WITHOUT_MANIFEST) {
-            int manifestCount = readMaterialCount(input, "manifest");
-            needs = new ArrayList<MaterialManifest.Entry>(manifestCount);
-            for (int index = 0; index < manifestCount; index++) {
-                MaterialKey key = readKey(input);
-                long need = input.readLong();
-                if (need <= 0L) {
-                    throw new IOException("Projection material need must be positive: " + need);
-                }
-                needs.add(new MaterialManifest.Entry(key, need));
+        // 材料清单段同样恒存在：当前版本的写侧无条件写它，读侧也无条件读它。
+        int manifestCount = readMaterialCount(input, "manifest");
+        List<MaterialManifest.Entry> needs = new ArrayList<MaterialManifest.Entry>(manifestCount);
+        for (int index = 0; index < manifestCount; index++) {
+            MaterialKey key = readKey(input);
+            long need = input.readLong();
+            if (need <= 0L) {
+                throw new IOException("Projection material need must be positive: " + need);
             }
+            needs.add(new MaterialManifest.Entry(key, need));
         }
         int qzbpLength = input.readInt();
         if (qzbpLength <= 0 || qzbpLength != input.available()) {

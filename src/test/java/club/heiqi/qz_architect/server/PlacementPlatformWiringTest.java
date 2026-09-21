@@ -49,6 +49,7 @@ import club.heiqi.qz_architect.network.BlueprintPlacementProtocol;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.CreateRequest;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.Operation;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.OperationRequest;
+import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.RunPhase;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.RunIdentity;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.RunOutcome;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.ProjectionReadout;
@@ -396,7 +397,8 @@ public class PlacementPlatformWiringTest {
         ShellPlayer player = player(server("tester"), world, "tester", 0);
         useWorldDirectory(dir);
 
-        RollbackNoticeStore.append(dir, new RollbackNotice("tester", 0, 0, 64, 0, 1, 64, 1, 1L, false, 0L));
+        RollbackNoticeStore.append(dir, new RollbackNotice("tester", 0, 0, 64, 0, 1, 64, 1, 1L,
+            RollbackNotice.Kind.ROLLBACK_COMPLETE, Operation.REMOVE, RunPhase.CANCELLED, null, 0L));
 
         // 让投递必定失败：玩家是 Unsafe 造出来的空壳，addChatComponentMessage 会 NPE
         manager().onPlayerLoggedIn(new PlayerEvent.PlayerLoggedInEvent(player));
@@ -404,6 +406,94 @@ public class PlacementPlatformWiringTest {
         List<RollbackNotice> remaining = RollbackNoticeStore.read(dir);
         assertEquals("投递失败后必须把留痕写回，等下次登录", 1, remaining.size());
         assertEquals("tester", remaining.get(0).getPlayerName());
+    }
+
+    /**
+     * <b>三种世界处置都要经同一条登录投递链写回</b>（Q17）：MOVE / REMOVE 的"已还原 / 回滚不完整"
+     * 原义不变，BUILD 的"中断未回滚"绝不显示成"已回滚"；投递失败时逐条写回，不互相覆盖。
+     */
+    @Test
+    public void undeliverableNoticesKeepEveryDispositionAcrossTheDeliveryFailure() throws Exception {
+        File dir = temporaryDirectory();
+        ShellWorld world = world(0, dir);
+        ShellPlayer player = player(server("tester"), world, "tester", 0);
+        useWorldDirectory(dir);
+
+        RollbackNoticeStore.append(dir, new RollbackNotice("tester", 0, 0, 64, 0, 1, 64, 1, 1L,
+            RollbackNotice.Kind.ROLLBACK_COMPLETE, Operation.REMOVE, RunPhase.CANCELLED, null, 1L));
+        RollbackNoticeStore.append(dir, new RollbackNotice("tester", 0, 0, 64, 0, 1, 64, 1, 1L,
+            RollbackNotice.Kind.ROLLBACK_INCOMPLETE, Operation.MOVE, RunPhase.FAILED, null, 2L));
+        RollbackNoticeStore.append(dir, new RollbackNotice("tester", 0, 0, 64, 0, 1, 64, 1, 5L,
+            RollbackNotice.Kind.INTERRUPTED_NOT_ROLLED_BACK, Operation.FILL, RunPhase.INTERRUPTED,
+            "disk full", 3L));
+
+        manager().onPlayerLoggedIn(new PlayerEvent.PlayerLoggedInEvent(player));
+
+        List<RollbackNotice> remaining = RollbackNoticeStore.read(dir);
+        assertEquals("投递失败后三条必须全部写回", 3, remaining.size());
+        assertEquals(RollbackNotice.Kind.ROLLBACK_COMPLETE, remaining.get(0).getKind());
+        assertEquals(RollbackNotice.Kind.ROLLBACK_INCOMPLETE, remaining.get(1).getKind());
+        assertEquals(RollbackNotice.Kind.INTERRUPTED_NOT_ROLLED_BACK, remaining.get(2).getKind());
+        assertTrue("MOVE / REMOVE 的\u300c回滚不完整\u300d原义保留", remaining.get(1).isIncomplete());
+        assertFalse("BUILD 绝不显示已回滚", remaining.get(2).isIncomplete());
+        assertEquals("存储故障事实随告知一起写回", "disk full", remaining.get(2).getStorageFailure());
+    }
+
+    /**
+     * <b>终态保存失败必须进独立诊断通道，并随可靠回执 / 可靠查询可见</b>（Q8 / Q16）。
+     *
+     * <p>做法：受理成立后把存档目录换成一个普通文件，于是随后每一次保存都失败。断言终态 outcome 的
+     * {@code warnings.storageFailure} 非空、可靠视图查得到同一条事实；恢复可写目录后一次成功保存把它清除。</p>
+     */
+    @Test
+    public void aFailedTerminalSaveSurfacesAsStorageFailureOnTheReliableOutcome() throws Exception {
+        File dir = temporaryDirectory();
+        ShellWorld world = world(0, dir);
+        ShellPlayer player = player(server("tester"), world, "tester", 0);
+        ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
+        useWorldDirectory(dir);
+        TerminalRecorder terminal = new TerminalRecorder();
+        setTerminalReceipt(terminal);
+
+        ReceiptRecorder created = new ReceiptRecorder();
+        manager().create(player, createRequest(0, false), created);
+        long id = created.receipt.getProjectionId();
+        ReceiptRecorder accepted = new ReceiptRecorder();
+        manager().operate(player, OperationRequest.fill(id, 1L), accepted);
+        assertEquals("前置：填充必须被受理", Status.SUCCESS, accepted.status());
+
+        File unwritable = Files.createTempFile("projection-unwritable", ".dir").toFile();
+        useWorldDirectory(unwritable);
+        for (int tick = 0; tick < 64; tick++) {
+            manager().onServerTick(tick());
+        }
+
+        assertNotNull("前置：这次填充必须收口", terminal.receipt);
+        RunOutcome outcome = terminal.receipt.getOutcome();
+        assertNotNull(outcome);
+        assertNotNull("终态保存失败必须进独立诊断通道", outcome.getWarnings().getStorageFailure());
+        assertTrue(outcome.getWarnings().isPersistentlyUnreliable());
+
+        RunOutcome queried = readoutOf(manager().buildView(), id).getOutcome();
+        assertNotNull("可靠查询必须答得出来", queried);
+        assertTrue("可靠查询必须看到同一条存储故障",
+            queried.getWarnings().isPersistentlyUnreliable());
+
+        // 恢复可写目录：一次成功的保存必须清除这条健康事实（Q16：终态 run 的存储健康可更新）
+        useWorldDirectory(dir);
+        ReceiptRecorder refill = new ReceiptRecorder();
+        manager().operate(player, OperationRequest.fill(id, 2L), refill);
+        assertEquals("恢复目录后补建必须被受理", Status.SUCCESS, refill.status());
+        assertFalse("保存成功后存储故障事实必须被清除",
+            storageFailuresOf(manager()).containsKey(Long.valueOf(id)));
+    }
+
+    @SuppressWarnings("unchecked")
+    private static java.util.Map<Long, String> storageFailuresOf(ServerProjectionRegistry registry)
+        throws Exception {
+        Field field = ServerProjectionRegistry.class.getDeclaredField("storageFailures");
+        field.setAccessible(true);
+        return (java.util.Map<Long, String>) field.get(registry);
     }
 
     /**
@@ -2052,7 +2142,7 @@ public class PlacementPlatformWiringTest {
         assertTrue("列备不出来 ⇒ 留痕必须标记回滚不完整", notice.isIncomplete());
         assertEquals("还原不完整必须按 FAILED 收口（不能记成 CANCELLED）",
             BlueprintJobStage.FAILED, lifecycleOf(job).stage());
-        job.closeLedger();
+        job.releaseResources();
     }
 
     /** <b>停机回滚的还原不完整时：留痕标记不完整、生命周期收口为 FAILED</b>（与上一条同一判据）。 */
@@ -2089,7 +2179,7 @@ public class PlacementPlatformWiringTest {
             job, new IllegalStateException("simulated stop-rollback failure"));
         assertNotNull("兜底留痕不得为 null", fallback);
         assertTrue("兜底留痕必须标记回滚不完整（P3）", fallback.isIncomplete());
-        job.closeLedger();
+        job.releaseResources();
     }
 
     /**
@@ -2237,7 +2327,7 @@ public class PlacementPlatformWiringTest {
         RollbackNotice fallback = ServerProjectionRegistry.incompleteStopNotice(
             job, new IllegalStateException("simulated stop-rollback failure"));
         assertTrue("移动侧兜底留痕同样必须标记回滚不完整（P3）", fallback.isIncomplete());
-        job.closeLedger();
+        job.releaseResources();
     }
 
     /** 只认一种合成方块身份的解析器：让真实账本在纯 JVM 里也能记账（与 {@code PlacementJobTest} 同一边界）。 */

@@ -14,13 +14,15 @@ import java.util.List;
 import java.util.Locale;
 
 import club.heiqi.qz_architect.QzArchitect;
+import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.Operation;
+import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.RunPhase;
 import club.heiqi.qz_architect.server.RollbackNotice;
 import net.minecraft.nbt.CompressedStreamTools;
 import net.minecraft.nbt.NBTTagCompound;
 import net.minecraft.nbt.NBTTagList;
 
 /**
- * 停服回滚留痕的世界存档级存储。
+ * <b>作业结果告知</b>的世界存档级存储（Q17 泛化后与 {@link RollbackNotice} 同名的唯一读写链）。
  *
  * <p><b>为什么是独立文件而不是 {@code WorldSavedData}</b>：独立文件在写入当刻即落盘，不依赖随后是否
  * 真的走到世界保存（{@code MinecraftServer.stopServer} 里的 {@code saveAllWorlds} 可能因异常、
@@ -35,8 +37,9 @@ import net.minecraft.nbt.NBTTagList;
  * {@code ISaveHandler#getWorldDirectory()}：1.7.10 里所有维度共用同一个 saveHandler，因此作业发生在
  * 哪个维度、玩家登录时从哪个维度读，都是同一份文件。</p>
  *
- * <p>读取失败按「没有留痕」处理并记 WARN——通知是尽力而为的补充信息，不能因为它的存储损坏而挡住
- * 玩家登录。</p>
+ * <p>读取失败按「没有告知」处理并记 WARN——通知是尽力而为的补充信息，不能因为它的存储损坏而挡住
+ * 玩家登录。当前格式单一：每条必须显式带 kind / operation / phase，缺必需字段或 kind 未知码一律跳过该条，
+ * <b>不做旧 {@code incomplete} 布尔的兼容读</b>。</p>
  */
 public final class RollbackNoticeStore {
 
@@ -52,7 +55,11 @@ public final class RollbackNoticeStore {
     private static final String TAG_MAX_Y = "maxY";
     private static final String TAG_MAX_Z = "maxZ";
     private static final String TAG_RESTORED = "restored";
-    private static final String TAG_INCOMPLETE = "incomplete";
+    /** 世界处置结论的显式码；缺它就是旧载体，跳过而不是猜。 */
+    private static final String TAG_KIND = "kind";
+    private static final String TAG_OPERATION = "operation";
+    private static final String TAG_PHASE = "phase";
+    private static final String TAG_STORAGE_FAILURE = "storageFailure";
     private static final String TAG_TIME = "time";
 
     private RollbackNoticeStore() {}
@@ -199,6 +206,21 @@ public final class RollbackNoticeStore {
         }
     }
 
+    /**
+     * 按显式码找 {@link RunPhase}。
+     *
+     * <p>{@code RunPhase.decode} 是协议包内部可见，这里按"码是唯一依据"扫描一遍；未知码抛
+     * {@link IllegalArgumentException}，由调用方按单条坏跳过。</p>
+     */
+    private static RunPhase runPhaseOf(int code) {
+        for (RunPhase phase : RunPhase.values()) {
+            if (phase.getCode() == code) {
+                return phase;
+            }
+        }
+        throw new IllegalArgumentException("Unknown projection run phase: " + code);
+    }
+
     private static Path fileOf(File worldDirectory) {
         if (worldDirectory == null) {
             return null;
@@ -217,7 +239,13 @@ public final class RollbackNoticeStore {
         tag.setInteger(TAG_MAX_Y, notice.getMaxY());
         tag.setInteger(TAG_MAX_Z, notice.getMaxZ());
         tag.setLong(TAG_RESTORED, notice.getRestoredBlocks());
-        tag.setBoolean(TAG_INCOMPLETE, notice.isIncomplete());
+        // 世界处置与运行事实**显式写出**：kind 码是"这一条到底是什么"的唯一依据，不用裸布尔
+        tag.setInteger(TAG_KIND, notice.getKind().getCode());
+        tag.setInteger(TAG_OPERATION, notice.getOperation().getCode());
+        tag.setInteger(TAG_PHASE, notice.getPhase().getCode());
+        if (notice.getStorageFailure() != null) {
+            tag.setString(TAG_STORAGE_FAILURE, notice.getStorageFailure());
+        }
         tag.setLong(TAG_TIME, notice.getTimestampMillis());
         return tag;
     }
@@ -233,23 +261,33 @@ public final class RollbackNoticeStore {
             if (!tag.hasKey(TAG_PLAYER)) {
                 continue;
             }
+            // 必需字段校验 + 显式存在标记：kind / operation / phase 缺一不可。旧载体只有裸
+            // incomplete 布尔，绝不能因为"缺 kind"就猜成一个新结论——跳过它，让文件保持原样。
+            if (!tag.hasKey(TAG_KIND) || !tag.hasKey(TAG_OPERATION) || !tag.hasKey(TAG_PHASE)) {
+                QzArchitect.LOG.warn("Skipped a job result notice without an explicit disposition kind"
+                    + " (legacy or truncated entry)");
+                continue;
+            }
             // 单条坏只损失它自己：整份降级为空会在下一次 append（read + add + write）时
-            // 连带抹掉同文件里其它有效留痕。
+            // 连带抹掉同文件里其它有效告知。
             try {
                 notices.add(new RollbackNotice(
-                tag.getString(TAG_PLAYER),
-                tag.getInteger(TAG_DIMENSION),
-                tag.getInteger(TAG_MIN_X),
-                tag.getInteger(TAG_MIN_Y),
-                tag.getInteger(TAG_MIN_Z),
-                tag.getInteger(TAG_MAX_X),
-                tag.getInteger(TAG_MAX_Y),
-                tag.getInteger(TAG_MAX_Z),
+                    tag.getString(TAG_PLAYER),
+                    tag.getInteger(TAG_DIMENSION),
+                    tag.getInteger(TAG_MIN_X),
+                    tag.getInteger(TAG_MIN_Y),
+                    tag.getInteger(TAG_MIN_Z),
+                    tag.getInteger(TAG_MAX_X),
+                    tag.getInteger(TAG_MAX_Y),
+                    tag.getInteger(TAG_MAX_Z),
                     tag.getLong(TAG_RESTORED),
-                    tag.getBoolean(TAG_INCOMPLETE),
+                    RollbackNotice.Kind.fromCode(tag.getInteger(TAG_KIND)),
+                    Operation.fromCode(tag.getInteger(TAG_OPERATION)),
+                    runPhaseOf(tag.getInteger(TAG_PHASE)),
+                    tag.hasKey(TAG_STORAGE_FAILURE) ? tag.getString(TAG_STORAGE_FAILURE) : null,
                     tag.getLong(TAG_TIME)));
-            } catch (RuntimeException failure) {
-                QzArchitect.LOG.warn("Skipped a malformed blueprint rollback notice entry", failure);
+            } catch (IOException | RuntimeException failure) {
+                QzArchitect.LOG.warn("Skipped a malformed job result notice entry", failure);
             }
         }
         return Collections.unmodifiableList(notices);

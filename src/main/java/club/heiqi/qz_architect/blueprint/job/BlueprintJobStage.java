@@ -44,8 +44,12 @@ public enum BlueprintJobStage {
     FINALIZING,
 
     /**
-     * <b>回滚阶段</b>：作业已经写过世界，失败后必须先把已写入的格还原（放置侧的 ROLLBACK /
-     * ROLLBACK_FINALIZE / ROLLBACK_VERIFY / ROLLBACK_NOTIFY 四个相位都投影到本阶段）。
+     * <b>回滚阶段</b>：作业已经写过世界，失败后必须先把已写入的格还原（MOVE / REMOVE 的
+     * ROLLBACK 与 ROLLBACK_FINALIZE 两个相位投影到本阶段）。
+     *
+     * <p><b>2B 起 BUILD 不再进入本阶段</b>：BUILD 失败 / 取消 / 接管 / 停机一律<b>保留已写入的现场</b>、
+     * 不回滚（重试 = 对当前世界重新匹配补建），因此 BUILD 的段级子相位不产生任何本阶段读数。
+     * 统一迁移矩阵本身<b>不变</b>（不加回边、不删边）。</p>
      *
      * <p><b>为什么它是一个阶段而不是「失败的子状态」</b>：回滚会跨多个 tick、要读回滚账本、还可能再失败——
      * 它是一个真正的推进阶段，必须能被取消/观测；把它塞进终态会让「作业还在动」这件事在状态上消失。</p>

@@ -1,5 +1,6 @@
 package club.heiqi.qz_architect.integration;
 
+import club.heiqi.qz_architect.QzArchitect;
 import club.heiqi.qz_architect.blueprint.io.BlueprintDecodePolicy;
 
 /**
@@ -73,6 +74,11 @@ public final class ServerPlacementConfig {
      * 捕获把世界生成推得很远，调小它即可，超限的需求会以 {@code CHUNK_BUDGET_EXCEEDED} 报出具体位置。</p>
      */
     public static final long DEFAULT_MAX_GENERATED_CHUNKS = Integer.MAX_VALUE;
+    /**
+     * maxResidentChunks 的<b>下界</b>（Q15）：一个有限装配组（门 / 双层植物 / 床）的成员最多跨 2 个
+     * 区块列，因此窗口至少要能同时驻留 2 列，否则段内准备会锁死在"等配额"上——那不是限流，是死等。
+     */
+    public static final int MIN_RESIDENT_CHUNKS = 2;
 
     private static volatile int maxQzbpBytes = DEFAULT_MAX_QZBP_BYTES;
     private static volatile int maxNbtDepth = DEFAULT_MAX_NBT_DEPTH;
@@ -115,8 +121,23 @@ public final class ServerPlacementConfig {
         maxNbtDepth = intOrDefault(QzArchitectConfigSchema.MAX_NBT_DEPTH, DEFAULT_MAX_NBT_DEPTH);
         cellsPerShard = intOrDefault(QzArchitectConfigSchema.CELLS_PER_SHARD, DEFAULT_CELLS_PER_SHARD);
         chunksPerTick = intOrDefault(QzArchitectConfigSchema.CHUNKS_PER_TICK, DEFAULT_CHUNKS_PER_TICK);
-        maxResidentChunks =
+        // Q15：低于下界的配置**拒绝**（回落内置默认）并明确报出下界，不默默夹大。
+        int configuredResident =
             intOrDefault(QzArchitectConfigSchema.MAX_RESIDENT_CHUNKS, DEFAULT_MAX_RESIDENT_CHUNKS);
+        if (configuredResident < MIN_RESIDENT_CHUNKS) {
+            QzArchitect.LOG.warn(
+                "Config key {} = {} is below the lower bound {} required by the streaming BUILD path"
+                    + " (a finite assembly group can span {} chunk columns); the built-in default {}"
+                    + " is used instead",
+                QzArchitectConfigSchema.MAX_RESIDENT_CHUNKS,
+                Integer.valueOf(configuredResident),
+                Integer.valueOf(MIN_RESIDENT_CHUNKS),
+                Integer.valueOf(2),
+                Integer.valueOf(DEFAULT_MAX_RESIDENT_CHUNKS));
+            maxResidentChunks = DEFAULT_MAX_RESIDENT_CHUNKS;
+        } else {
+            maxResidentChunks = configuredResident;
+        }
         chunkLoadTimeoutMillis =
             longOrDefault(QzArchitectConfigSchema.CHUNK_LOAD_TIMEOUT_MILLIS, DEFAULT_CHUNK_LOAD_TIMEOUT_MILLIS);
         chunkLoadRetries = intOrDefault(QzArchitectConfigSchema.CHUNK_LOAD_RETRIES, DEFAULT_CHUNK_LOAD_RETRIES);

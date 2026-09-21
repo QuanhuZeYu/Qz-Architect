@@ -20,14 +20,14 @@
 - **不背兼容包袱**：破坏性变更、wire 协议重设计、资源与接口改名都可以直接做，不为「可能存在的旧用户」保留过渡层、弃用期或双轨实现；能简化就简化。
 - **协议版本号与发布绑定**（2026-09-18 用户裁定）：**未发布期间协议版本常量保持不变**（放置协议 `BlueprintPlacementProtocol.VERSION` 目前为 0，捕获协议为 2），**不写「升版本」**——未发布就意味着可以直接推翻既有定义（整族替换消息与错误码语义），不留兼容层、不写迁移说明、不做双版本分派。**只有用户拍板执行发布之后**，协议版本才允许递增：发布才是真正产生「旧用户」的时刻，届时才谈兼容策略与迁移。
 - 上一条**只放宽「兼容 / 迁移 / 弃用」类约束**；以下保留权力与安全边界不受影响：不得自动执行 push、tag、release、生产操作、密钥与认证；不得修改历史、删除分支或丢弃提交。
-- **数据安全边界不因实验阶段放宽**：服务器信任边界、QZBP 解码限额、放置事务顺序、容器 NBT 门控照旧——实验阶段最容易改坏的是自己的存档，这些边界正是防这个的。
+- **数据安全边界不因实验阶段放宽**：服务器信任边界、QZBP 解码限额、**投影存档与协议只允许一套权威定义（未发布期间不做兼容读、不留双轨）**、容器 NBT 门控、**MOVE 的单锚点与 REMOVE 的「先落盘责任再发物」**照旧——实验阶段最容易改坏的是自己的存档，这些边界正是防这个的。**BUILD 的流式语义（段内安装、失败保留现场、单元首写前消费）只适用于 BUILD**，改动它不得顺带放宽上述任何一条。
 
 ## 高影响安全边界
 
 - **Side 与类加载**：`CommonProxy` 及 common/server 公共 API 不得导入 `net.minecraft.client`、`org.lwjgl`、GL 或 UILib 类型；客户端专属实现只能从 `ClientProxy` 或 client-only 边界（`@SideOnly(Side.CLIENT)`）进入；dedicated server 类加载路径不得触发客户端初始化。
 - **Mixin 与注入关闭**：本仓保持 `usesMixins = false`；AT、Coremod、ASM 与渲染注入关闭，需要时另立任务并重新评估。
 - **服务器信任边界**：网络入包与 QZBP 解码只经 `BlueprintDecodePolicy` 的限额与 `NbtDepthScanner` 的深度扫描放行；不得依赖原版 NBT 解析器的深度检查（原版异常会被包成 `ReportedException` 而丢失类型）。解码失败必须按类型分类拒绝，不得把异常吞成空蓝图。限额的现行真源是服务端 `config/qz_architect.yaml`（UILib 配置层，键声明见 `QzArchitectConfigSchema`，读取语义见 `ServerPlacementConfig`）；运维写入口是原版指令 `/qz_architect config`（权限等级 4），**不再有 JVM 系统属性覆盖**。
-- **放置事务顺序**：世界写入只在服务端主线程推进，且只有一个在途放置事务；`setBlock(flags=0)` 仍会运行 `onBlockAdded`，因此先 APPLY 安装全部方块，再 FINALIZE 统一恢复精确 metadata 与 TileEntity NBT，之后才进入只读 VERIFY。
+- **放置事务顺序**：世界写入只在服务端主线程串行推进——**同一时刻只有一个世界写入点在执行**，但允许**多个 Run（投影运行）轮转**推进。BUILD 在**世界对齐 16³ 段**内按 PREFLIGHT → APPLY → FINALIZE → VERIFY → NOTIFY → RELEASE 顺序安装：先 `setBlock(flags=0)` 装方块，再恢复精确 metadata 与允许的 TileEntity NBT，最后做**瞬时只读**核对与客户端刷新。`setBlock(flags=0)` 仍会运行 `onBlockAdded`，因此「CHECK 只做瞬时观测，不承诺世界在此期间不变」。**BUILD 失败 / 取消 / 接管 / 停机一律保留已写入的现场、不回滚**（重试 = 对当前世界重新匹配补建）；材料在**每个安装单元的首个世界副作用之前**从容器扣除。**MOVE 仍禁半搬、REMOVE 仍先落盘责任再发物**，两者的单锚点与恢复契约不变——BUILD 语义不得外溢到它们。
 - **容器 NBT 门控**：生存/冒险模式的容器类方块在需求侧丢弃 TileEntity NBT、写入侧跳过 NBT 恢复，避免同一份"装着物品的箱子"蓝图被反复放置复制物品；创造模式维持 NBT 克隆。
 - **绘制**：UI 一律走 Qz-UILib 自有抽象（scene 树与布局、`Signal` 状态驱动、PaintCommand 管线、通用控件），渲染提交走本仓自有 backend；严禁绕过自有抽象直连原版 GUI/渲染包装类（`Tessellator` 等，在 Angelica/lwjgl3ify 下行为不可控），或复制、移植原版实现。
 - **需用户确认（先说明明确后果再动手）**：修改本文件、核心架构边界、网络协议 wire 版本与错误码语义、`@Mod` 依赖区间等公共兼容承诺、依赖坐标与 GTNH 基线、版本与发布策略。

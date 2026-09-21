@@ -69,6 +69,7 @@ import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.Receipt;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.ResultDetail;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.RunCounters;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.RunIdentity;
+import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.RunPhase;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.RunWait;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.Status;
 import club.heiqi.qz_architect.server.ServerProjectionRegistry.ProjectionJob;
@@ -182,14 +183,15 @@ public class PlacementJobTest {
         }
 
         assertTrue("作业必须在 64 tick 内终结", isDone(job));
-        assertEquals("没有内容可放必须如实成码", "NOTHING_PLACEABLE",
-            String.valueOf(readField(job, "failureStatus")));
-        assertEquals("失败收口必须落到统一终态", BlueprintJobStage.FAILED, lifecycleStage(job));
-        // 用例名与 javadoc 声称「不写世界、不记账」，这里补上对应断言（第 47 路审查 F6：此前叙事大于断言）
+        // Q1：没有可放置内容是一次**成功的空操作**（DONE），不再降级为失败
+        assertEquals("没有可放置内容必须如实成码", Status.NOTHING_PLACEABLE, recorder.status);
+        assertEquals("空操作以 DONE 收口", BlueprintJobStage.DONE, lifecycleStage(job));
+        // 用例名与 javadoc 声称「不写世界、不消费」，这里补上对应断言（第 47 路审查 F6：此前叙事大于断言）
         assertEquals("没有可放置内容时不得写世界", 0, world.blocks.size());
-        assertEquals("没有可放置内容时不得记账", 0L, ledgerSize(job));
-        assertEquals("回报的终态码", Status.NOTHING_PLACEABLE, recorder.status);
-        job.closeLedger();
+        assertEquals("没有可放置内容时不得扣料", 0L,
+            ((Number) readField(job, "chargedMaterials")).longValue());
+        assertTrue("没有可放置内容时不得预留", target.getBuffer().isEmpty());
+        job.releaseResources();
     }
 
     /**
@@ -209,15 +211,20 @@ public class PlacementJobTest {
         BuildJob job = job(player, world, target, new FakeCursor(2, 2, 2),
             state -> new ResolvedState(SHELL_BLOCK, 0));
 
-        job.step();
-
-        // 判据取"总量被写回 + 已完成格数与执行器游标一致"，不取"done > 0"：
-        // 相位切换时执行器会把游标归零（PREFLIGHT 走完进 SNAPSHOT 就是这种情况），
-        // 那一刻写回本来就是 0——用 done > 0 断言会把"相位边界"误判成"没写回"
-        assertEquals("进度必须写回投影：总量 = 作用域体积", 8L, target.getTotal());
-        assertEquals("写回的已完成格数必须与执行器游标同一时刻一致",
-            ((Long) readField(job, "positionIndex")).longValue(), target.getDone());
-        job.closeLedger();
+        // 每 tick 只推一格：让进度在作业未结束时就真的写回投影（终态那一步 publishProgress 会跳过）
+        setField(job, BuildJob.class, "stageBudgetNanos", Long.valueOf(0L));
+        for (int tick = 0; tick < 64 && !isDone(job); tick++) {
+            job.step();
+            if (isDone(job)) {
+                break;
+            }
+            // 判据取"总量被写回 + 已完成格数与段边界累计一致"，不取"done > 0"：
+            // 段未 RELEASE 时 releasedSlots 本来就是 0——用 done > 0 会把"段边界"误判成"没写回"
+            assertEquals("进度必须写回投影：总量 = 作用域体积", 8L, target.getTotal());
+            assertEquals("写回的已完成格数必须与执行器同一时刻的段边界累计一致",
+                ((Number) readField(job, "releasedSlots")).longValue(), target.getDone());
+        }
+        job.releaseResources();
     }
 
     /**
@@ -249,16 +256,19 @@ public class PlacementJobTest {
         drive(job, 64);
 
         assertEquals("必须成功收口", Status.SUCCESS, recorder.status);
-        assertEquals("填充只托管一次材料", 1, adapter.escrowCalls);
-        assertEquals("托管必须带上作业自己聚合出的需求清单（八格各一份）",
+        assertEquals("统一终态相位", RunPhase.DONE, recorder.phase);
+        assertEquals("段差额只托管一次", 1, adapter.escrowCalls);
+        assertEquals("托管必须带上作业自己聚合出的段需求（八格各一份）",
             8L, adapter.escrowed.getTotalCount());
-        assertTrue("收口必须把容器扣光", projection.getBuffer().isEmpty());
+        assertEquals("每个安装单元在首个世界 API 前消费：八格各扣一件", 8L,
+            ((Number) readField(job, "chargedMaterials")).longValue());
+        assertTrue("成功路径容器必须扣空", projection.getBuffer().isEmpty());
         assertEquals("材料清单必须留下来（玩家重登后要看需要什么）",
             1, projection.getManifest().size());
         assertEquals("清单里的需求量必须与需求一致",
             8L, projection.getManifest().needOf(MaterialIdentities.keyOf(escrowed)));
         jobCostResolver = new PlacementItemCostResolver();
-        job.closeLedger();
+        job.releaseResources();
     }
 
     /**
@@ -288,10 +298,10 @@ public class PlacementJobTest {
             state -> new ResolvedState(SHELL_BLOCK, 0), adapter);
         drive(job, 64);
 
-        MaterialRequirements required = (MaterialRequirements) readField(job, "requiredItems");
-        assertEquals("八格里有两格已经建好：只该为其余六格计费", 6L, required.getTotalCount());
+        assertEquals("八格里有两格已经建好：只该为其余六格真实扣料", 6L,
+            ((Number) readField(job, "chargedMaterials")).longValue());
         jobCostResolver = new PlacementItemCostResolver();
-        job.closeLedger();
+        job.releaseResources();
     }
 
     /**
@@ -322,7 +332,7 @@ public class PlacementJobTest {
         assertEquals("世界已达成蓝图：这是一次无事可做的成功，不是 NOTHING_PLACEABLE",
             Status.SUCCESS, recorder.status);
         assertEquals("零写入：预置的那格必须原样留着", 1, world.blocks.size());
-        job.closeLedger();
+        job.releaseResources();
     }
 
     /**
@@ -353,22 +363,23 @@ public class PlacementJobTest {
             state -> new ResolvedState(SHELL_BLOCK, 0), adapter);
         drive(job, 64);
 
-        assertEquals("容器不足必须以失败收口", Status.PLACEMENT_FAILED, recorder.status);
-        assertEquals("预检失败时连已经备齐的也不能被扣（半扣的账对不上任何东西）",
+        // 逐单元原子：PREFLIGHT 段末按本段需求 reserve，容器只有 3 件时整段预留不成立
+        assertEquals("段预留不足必须如实成码", Status.NOT_ENOUGH_ITEMS, recorder.status);
+        assertEquals("预留失败时一件都不能扣（半扣的账对不上任何东西）", 0L,
+            ((Number) readField(job, "chargedMaterials")).longValue());
+        assertEquals("容器里那 3 件必须原样留着",
             3L, projection.getBuffer().amountOf(heldKey));
         jobCostResolver = new PlacementItemCostResolver();
-        job.closeLedger();
+        job.releaseResources();
     }
 
     /**
-     * <b>托管成功但容器落盘失败时，材料必须原样退回</b>。
+     * <b>来源搬运不成立时容器不得留下半份</b>（H6 降级后仍保留的"来源搬运 undo"口径）。
      *
-     * <p>材料在这两步之间已经离开玩家背包。落盘失败若不撤销，崩服或断电后重启按磁盘重建会得到
-     * "材料既不在容器、也不在背包"的结果——玩家凭空损失。变异实测：把撤销那一行删掉，
-     * 本条会看到容器里留着一份没落盘的材料。</p>
-     *
-     * <p>清单仍然要留下：它表达"这份投影需要什么"，与这次能不能搬动无关（缺料时玩家正是靠它
-     * 在面板上看到还差多少）。</p>
+     * <p>2B 已撤销"每次托管立即落盘、失败撤销搬运"的防线（H6）：段差额只搬运并标 dirty，周期保存失败
+     * <b>不</b>回退已经开工的材料（那半条防线由 PlacementPlatformWiringTest 的存储故障端到端承接）。
+     * 但<b>搬运本身不成立</b>（来源不足 / 平台判 insufficient）时，来源侧必须保持调用前状态：
+     * {@code escrowForSegment} 返回 {@code NOT_ENOUGH_ITEMS} 且容器不变。</p>
      */
     @Test
     public void escrowPersistFailureUndoesTheTransferAndFailsTheFill() {
@@ -380,42 +391,26 @@ public class PlacementJobTest {
         RecordingModeAdapter adapter = new RecordingModeAdapter();
 
         // 玩家参数传 null：替身不碰物品栏（真实搬运由 PlacementInventoryLogicTest 覆盖）
-        Status failed = ServerProjectionRegistry.escrowAndPersist(
+        Status failed = ServerProjectionRegistry.escrowForSegment(
+            projection,
+            required,
+            (escrowPlayer, escrowRequired, escrowBuffer) -> new Escrow(
+                InventoryVerdict.shortage("no source material"), () -> { }),
+            null);
+
+        assertEquals(Status.NOT_ENOUGH_ITEMS, failed);
+        assertTrue("来源不成立时容器必须保持调用前状态", projection.getBuffer().isEmpty());
+
+        // 对照：来源充足时必须真的搬运进容器，否则"不变"这条断言可能只是因为压根没跑
+        Status accepted = ServerProjectionRegistry.escrowForSegment(
             projection,
             required,
             (escrowPlayer, escrowRequired, escrowBuffer) ->
                 adapter.escrowMaterials(escrowPlayer, escrowRequired, escrowBuffer),
-            null,
-            new PersistSink() {
+            null);
 
-                @Override
-                public boolean persist(Projection ignored) {
-                    return false;
-                }
-            });
-
-        assertEquals(Status.SERVER_STORAGE_UNAVAILABLE, failed);
-        assertEquals("托管必须真的发生过（否则撤销断言恒真）", 1, adapter.escrowCalls);
-        assertTrue("材料必须原样退回", projection.getBuffer().isEmpty());
-        assertEquals("清单必须留下", 1, projection.getManifest().size());
-
-        // 对照：落盘成功时容器必须保留——否则"退回"这条断言可能只是因为托管压根没写进去
-        Status accepted = ServerProjectionRegistry.escrowAndPersist(
-            projection,
-            required,
-            (escrowPlayer, escrowRequired, escrowBuffer) ->
-                adapter.escrowMaterials(escrowPlayer, escrowRequired, escrowBuffer),
-            null,
-            new PersistSink() {
-
-                @Override
-                public boolean persist(Projection ignored) {
-                    return true;
-                }
-            });
-
-        assertNull("落盘成功必须放行", accepted);
-        assertEquals("落盘成功时材料留在容器里",
+        assertNull("来源充足必须放行", accepted);
+        assertEquals("段差额必须搬进容器",
             1L, projection.getBuffer().amountOf(MaterialIdentities.keyOf(escrowed)));
     }
 
@@ -436,28 +431,31 @@ public class PlacementJobTest {
         ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
         RecordingModeAdapter adapter = new RecordingModeAdapter();
         Projection projection = forcedProjection();
-        RequiredItemStack escrowed = RequiredItemStack.of(
-            new Item().setUnlocalizedName("test:escrow"), 0, null);
+        Item item = new Item().setUnlocalizedName("test:escrow");
+        RequiredItemStack escrowed = RequiredItemStack.of(item, 0, null);
+        jobCostResolver = CostSeamTestBridge.resolverWithItem(item);
 
         BuildJob job = job(player, world, projection, new FakeCursor(2, 2, 2),
             state -> new ResolvedState(SHELL_BLOCK, 0), adapter);
-        MaterialRequirements required = (MaterialRequirements) readField(job, "requiredItems");
-        required.add(escrowed);
         drive(job, 64);
+        jobCostResolver = new PlacementItemCostResolver();
 
         assertEquals("失败必须如实成码", Status.PLACEMENT_FAILED, recorder.status);
+        assertEquals("保留现场：失败以 PARTIAL_ERROR 收口，不做回滚", RunPhase.PARTIAL_ERROR, recorder.phase);
         assertEquals("托管发生在写入之前，因此失败路径上它已经发生过一次", 1, adapter.escrowCalls);
-        assertEquals("失败路径不得消耗容器材料",
-            1L, projection.getBuffer().amountOf(MaterialIdentities.keyOf(escrowed)));
-        job.closeLedger();
+        assertEquals("写前消费：首格已扣一件（不整份扣光，也不退回）", 1L,
+            ((Number) readField(job, "chargedMaterials")).longValue());
+        assertEquals("未开工的 7 件预留在失败时释放回容器（材料不退款、不丢失）",
+            7L, projection.getBuffer().amountOf(MaterialIdentities.keyOf(escrowed)));
+        job.releaseResources();
     }
 
     /**
-     * <b>停机路径必须回滚、留痕并释放作业</b>——审查 46 记为缺口的「停机留痕」那一类。
+     * <b>停机路径必须保留现场、落结果告知并释放作业</b>（2B：BUILD 一律不回滚）。
      *
-     * <p>做法：把已经写过 8 格的作业挂到单例的 {@code activeJob} 上（字段注入），再调真实停服入口
-     * {@code onServerStopping()}：它逐行执行同步回滚 → {@code RollbackNoticeStore.append} → 释放账本与
-     * {@code activeJob}。断言世界被还原、留痕真的落了盘（{@code incomplete=false}）、作业被释放。</p>
+     * <p>做法：把在途作业挂到在途执行器表上（字段注入），再调真实停服入口 {@code onServerStopping()}：
+     * 它执行同步停机处置 → {@code RollbackNoticeStore.append} → 释放预留与执行器。断言世界里的已写入格
+     * <b>仍在</b>、告知是「中断未回滚」而不是「已回滚」、作业被释放。</p>
      */
     @Test
     public void serverStopRollsBackPersistsANoticeAndReleasesTheJob() throws Exception {
@@ -468,12 +466,16 @@ public class PlacementJobTest {
         ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
         BuildJob job = job(player, world, forcedProjection(), new FakeCursor(2, 2, 2),
             state -> new ResolvedState(SHELL_BLOCK, 0));
-        drive(job, 64);
-        assertEquals("前置：作业必须真的写过世界", 8, world.blocks.size());
+        // 每 tick 只推一格，让作业停在"写了若干格但未收口"的在途态（停机路径的真实前置）
+        setField(job, BuildJob.class, "stageBudgetNanos", Long.valueOf(0L));
+        for (int tick = 0; tick < 64 && !isDone(job) && world.blocks.isEmpty(); tick++) {
+            job.step();
+        }
+        assertFalse("前置：作业必须仍在途且已写过世界", world.blocks.isEmpty());
+        int writtenAtStop = world.blocks.size();
 
         ServerProjectionRegistry manager = ServerProjectionRegistry.getInstance();
-        // 旧模型只有一个 activeJob 字段；投影模型是在途执行器的表（投影 id -> 执行器）。
-        // 注入方式随之改为"往表里放一份"——jobs 是 final 字段，读引用后 put，不替换字段本身。
+        // 投影模型是在途执行器的表（投影 id -> 执行器）；jobs 是 final 字段，读引用后 put。
         Map<Long, ProjectionJob> jobs = jobsOf(manager);
         jobs.put(Long.valueOf(job.requestId()), job);
         try {
@@ -483,21 +485,28 @@ public class PlacementJobTest {
         } finally {
             jobs.clear();
         }
-        assertEquals("停机回滚必须把写入的格还原", 0, world.blocks.size());
+        // 2B：BUILD 停机**保留现场、不回滚**
+        assertEquals("停机不得回滚已写入的现场", writtenAtStop, world.blocks.size());
         List<RollbackNotice> notices = RollbackNoticeStore.read(dir);
-        assertEquals("停机路径必须留下一条留痕", 1, notices.size());
-        assertEquals("回滚完整时留痕不得标记不完整", false, notices.get(0).isIncomplete());
-        assertEquals("留痕必须记在发起玩家名下", "tester", notices.get(0).getPlayerName());
-        job.closeLedger();
+        assertEquals("停机路径必须留下一条作业结果告知", 1, notices.size());
+        RollbackNotice notice = notices.get(0);
+        assertEquals("BUILD 停机是「中断未回滚」，不是「回滚完成」",
+            RollbackNotice.Kind.INTERRUPTED_NOT_ROLLED_BACK, notice.getKind());
+        assertFalse("BUILD 绝不显示已回滚", notice.isIncomplete());
+        assertTrue(notice.isInterruptedNotRolledBack());
+        assertEquals("restoredBlocks 携带的是已确认装入并保留的格数",
+            ((Number) readField(job, "placedBlocks")).longValue(), notice.getRestoredBlocks());
+        assertEquals("告知必须记在发起玩家名下", "tester", notice.getPlayerName());
+        job.releaseResources();
     }
 
     /**
-     * <b>停机回滚抛出时的兜底留痕不得被吞成 null</b>（第 48 路审查 I2：该分支此前零覆盖——
-     * 把 {@code incompleteRollbackNotice()} 换成 {@code null} 后全仓用例零反应）。
+     * <b>BUILD 的停机兜底不得谎报回滚</b>（第 48 路审查 I2 的 2B 形态）。
      *
-     * <p>做法：造一个已经写过 8 格的作业（停机回滚的典型前置），直接调兜底方法本身。真实触发条件是
-     * 「停机回滚抛出意料之外的运行时错误」，仓内无法自然构造（读取失败已被三处 try 兜住），因此这里
-     * 驱动的是抽出来的那一步：它的产物必须是**标记为不完整**的留痕，而不是 null。</p>
+     * <p>旧实现用"回滚兜底留痕 + 裸 incomplete 布尔"表达未知状态；2B 的 BUILD 停机不回滚，因此
+     * {@code incompleteRollbackNotice()} 必须<b>显式返回 null</b>——绝不把"状态未知"当成"回滚不完整"，
+     * 也绝不谎称"已回滚"。真实的停机告知由 {@code rollbackImmediatelyForServerStop()} 以
+     * 「中断未回滚」形状给出。判据从"兜底必须产出留痕"改为"兜底绝不产出二义回滚结论，且中断事实另路可靠"。</p>
      */
     @Test
     public void serverStopFallbackStillProducesAnIncompleteNotice() throws Exception {
@@ -508,27 +517,32 @@ public class PlacementJobTest {
         ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
         BuildJob job = job(player, world, forcedProjection(), new FakeCursor(2, 2, 2),
             state -> new ResolvedState(SHELL_BLOCK, 0));
-        drive(job, 64);
-        assertEquals("前置：作业必须真的写过世界", 8, world.blocks.size());
+        setField(job, BuildJob.class, "stageBudgetNanos", Long.valueOf(0L));
+        for (int tick = 0; tick < 64 && !isDone(job) && world.blocks.isEmpty(); tick++) {
+            job.step();
+        }
+        assertFalse("前置：作业必须真的写过世界", world.blocks.isEmpty());
 
-        RollbackNotice notice = ServerProjectionRegistry.incompleteStopNotice(
-            job, new IllegalStateException("停机回滚抛出"));
+        assertNull("BUILD 的兜底留痕必须显式为空（不产生回滚告知）", job.incompleteRollbackNotice());
+        assertNull("兜底方法在 BUILD 上同样为空",
+            ServerProjectionRegistry.incompleteStopNotice(job, new IllegalStateException("停机回滚抛出")));
 
-        assertNotNull("兜底分支必须仍然产出留痕，不能是 null", notice);
-        assertEquals("兜底留痕必须如实标记回滚不完整", true, notice.isIncomplete());
-        assertEquals("留痕必须记在发起玩家名下", "tester", notice.getPlayerName());
-        assertEquals("留痕必须带上作用域坐标", 0, notice.getMinX());
-        job.closeLedger();
+        RollbackNotice notice = job.rollbackImmediatelyForServerStop();
+        assertNotNull("写过世界的 BUILD 停机必须给出告知", notice);
+        assertEquals(RollbackNotice.Kind.INTERRUPTED_NOT_ROLLED_BACK, notice.getKind());
+        assertFalse("不得标记为回滚不完整", notice.isIncomplete());
+        assertEquals("告知必须记在发起玩家名下", "tester", notice.getPlayerName());
+        assertEquals("告知必须带上作用域坐标", 0, notice.getMinX());
+        job.releaseResources();
     }
 
     /**
-     * <b>兜底留痕必须真的接在停服入口上</b>（第 49 路审查 I-1：此前用例只直调静态方法，把
-     * {@code onServerStopping} catch 里那次调用改成 {@code null} 后全仓 393 用例零失败）。
+     * <b>停机入口必须真的把 BUILD 的结果告知落盘</b>（第 49 路审查 I-1 的 2B 形态）。
      *
-     * <p>做法：造一个写过 8 格的作业挂到单例 {@code activeJob}，再把它的 {@code lifecycle} 字段注入为
-     * {@code null}——停机回滚走到 {@code abandonForServerStop} 时会 NPE，正好落在 {@code onServerStopping}
-     * 的兜底分支上（真实触发条件是「停机回滚抛出意料之外的运行时错误」，仓内无法自然构造）。断言留痕
-     * 真的落了盘并标记为不完整。</p>
+     * <p>做法：把在途作业挂到在途执行器表，并把它的 {@code lifecycle} 字段注入为 {@code null}——停机
+     * 结算会抛错（被作业内部的兜底接住），但"告诉世界发生了什么"这件事不得依赖结算成功。断言
+     * {@code onServerStopping} 不抛、执行器被释放、世界保留现场，并且入口真的落下「中断未回滚」告知
+     * （把这条 dispatch 改成 null，本用例立刻红）。</p>
      */
     @Test
     public void serverStopFallbackIsWiredIntoTheStopEntryPoint() throws Exception {
@@ -539,8 +553,12 @@ public class PlacementJobTest {
         ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
         BuildJob job = job(player, world, forcedProjection(), new FakeCursor(2, 2, 2),
             state -> new ResolvedState(SHELL_BLOCK, 0));
-        drive(job, 64);
-        assertEquals("前置：作业必须真的写过世界", 8, world.blocks.size());
+        setField(job, BuildJob.class, "stageBudgetNanos", Long.valueOf(0L));
+        for (int tick = 0; tick < 64 && !isDone(job) && world.blocks.isEmpty(); tick++) {
+            job.step();
+        }
+        assertFalse("前置：作业必须真的写过世界", world.blocks.isEmpty());
+        int writtenAtStop = world.blocks.size();
 
         setField(job, BuildJob.class, "lifecycle", null);
         ServerProjectionRegistry manager = ServerProjectionRegistry.getInstance();
@@ -554,10 +572,13 @@ public class PlacementJobTest {
             jobs.clear();
         }
 
+        assertEquals("停机不得回滚已写入的现场", writtenAtStop, world.blocks.size());
         List<RollbackNotice> notices = RollbackNoticeStore.read(dir);
-        assertEquals("兜底分支必须真的产出并落盘一条留痕", 1, notices.size());
-        assertEquals("兜底留痕必须标记回滚不完整", true, notices.get(0).isIncomplete());
-        job.closeLedger();
+        assertEquals("停机入口必须真的产出并落盘一条告知", 1, notices.size());
+        assertEquals("BUILD 入口落下的是「中断未回滚」",
+            RollbackNotice.Kind.INTERRUPTED_NOT_ROLLED_BACK, notices.get(0).getKind());
+        assertFalse("BUILD 绝不显示已回滚", notices.get(0).isIncomplete());
+        job.releaseResources();
     }
 
     /** 读注册表的在途执行器表（final 字段，读引用后由调用方 put/clear）。 */
@@ -604,9 +625,11 @@ public class PlacementJobTest {
         assertEquals("冲突必须如实成码", "CONFLICT", String.valueOf(readField(job, "failureStatus")));
         assertEquals("失败必须定位在预检相位", "PREFLIGHT", String.valueOf(readField(job, "failureStage")));
         assertEquals("失败收口同样落到统一终态", BlueprintJobStage.FAILED, lifecycleStage(job));
+        assertEquals("未调用过世界 API：零写以 FAILED 收口", RunPhase.FAILED, recorder.phase);
         // 用例 javadoc 声称「不得进入回滚」，这里补上对应断言（第 47 路审查 F6）
         assertFalse("未写入即终态，不得进入回滚链，实测相位序列 " + phases, phases.contains("ROLLBACK"));
-        assertEquals("未写入时不得记账", 0L, ledgerSize(job));
+        assertEquals("未写入时不得扣料", 0L,
+            ((Number) readField(job, "chargedMaterials")).longValue());
         assertEquals("回报的终态码", Status.CONFLICT, recorder.status);
         // 现场两条支路都要能区分：这里 world.blocks 为空且 air=false——"读不出方块"与"是空气"必须分开报，
         // 把 unknown 改回 minecraft:air 这条就会红
@@ -618,21 +641,21 @@ public class PlacementJobTest {
         assertNotNull("冲突现场必须采到", conflictStates);
         assertEquals("期望侧是蓝图要求的形态", "qz_architect:shell/0 te=none", conflictStates.getExpected());
         assertEquals("读不出方块时必须报 unknown，不得伪装成空气", "unknown", conflictStates.getActual());
-        job.closeLedger();
+        job.releaseResources();
     }
 
     /** 平台访问结束时把 deadline 置为到期，不靠睡眠或整体耗时上限判断是否逐格让出。 */
     @Test
     public void costlyBuildCellsYieldAndStillCommitWorldAndMaterials() throws Exception {
-        runBuildWithExpiredCellBudget(false);
+        runBuildWithExpiredCellBudget();
     }
 
-    @Test
-    public void costlyBuildRollbackCellsYieldAndStillRestoreEverything() throws Exception {
-        runBuildWithExpiredCellBudget(true);
-    }
-
-    private void runBuildWithExpiredCellBudget(boolean failVerification) throws Exception {
+    /**
+     * <b>段内每一相位都必须按真实工作逐格让出</b>：把 deadline 在每次世界访问时置为到期，作业每 tick
+     * 只能完成当前一格的推进，但仍必须收敛到成功、世界与材料账完整。2B 段驱动后"处理量"由段内
+     * {@code cellIndex} 表达，{@code releasedSlots} 只在 RELEASE 段边界累计。
+     */
+    private void runBuildWithExpiredCellBudget() throws Exception {
         File dir = Files.createTempDirectory("placement-cell-budget").toFile();
         ShellWorld world = world(0, dir);
         ShellPlayer player = player(server("tester"), world, "tester", 0);
@@ -647,52 +670,48 @@ public class PlacementJobTest {
         try {
             for (int tick = 0; tick < 128 && !isDone(job); tick++) {
                 Stage entered = (Stage) readField(job, "stage");
-                if (failVerification && entered == Stage.VERIFY) {
-                    world.metadata.put("0,64,0", Integer.valueOf(1));
-                }
-                boolean reverse = entered == Stage.ROLLBACK || entered == Stage.ROLLBACK_FINALIZE;
-                String index = entered == Stage.NOTIFY || entered.name().startsWith("ROLLBACK")
-                    ? "originalIndex" : "positionIndex";
-                long before = ((Number) readField(job, index)).longValue();
-                long reportedBefore = job.progressReading(1L).getDone();
+                yielded.add(entered);
+                long before = ((Number) readField(job, "cellIndex")).longValue();
+                int beforePass = ((Number) readField(job, "pass")).intValue();
                 job.step();
-                if (readField(job, "stage") == entered) {
-                    assertEquals("到期后只完成当前格：" + entered, before + (reverse ? -1L : 1L),
-                        ((Number) readField(job, index)).longValue());
-                    assertEquals("阶段处理量必须随真实工作前进，通知和反向回滚也不例外：" + entered,
-                        reportedBefore + 1L, job.progressReading(1L).getDone());
-                    assertEquals("读数属于当前真实阶段", entered.name(), job.progressReading(1L).getStage().name());
+                if (!isDone(job) && readField(job, "stage") == entered) {
+                    int afterPass = ((Number) readField(job, "pass")).intValue();
+                    long after = ((Number) readField(job, "cellIndex")).longValue();
+                    if (afterPass == beforePass) {
+                        // 到期后只完成当前格：段内游标恰好前进一格（不是整段一次做完）
+                        assertEquals("到期后只完成当前格：" + entered, before + 1L, after);
+                    } else {
+                        // 非液体趟走完、进入液体趟：段内游标从段首重新开始
+                        assertEquals("进入下一趟时游标必须归零：" + entered, 0L, after);
+                    }
+                    assertEquals("读数属于当前真实阶段", entered.name(),
+                        job.progressReading(1L).getStage().name());
                     assertEquals("此夹具每阶段均处理完整作用域", 8L, job.progressReading(1L).getTotal());
                     if (job.progressReading(1L).getStage().isPreparing()) {
-                        // 本批起 placed 恒为"未知"：执行器给不出真实成品数，扫描量不能冒充它
+                        // placed 是"即时确认安装成功"的格数：准备阶段尚无确认写入，必须是 0（不是 UNKNOWN）
                         assertEquals("准备阶段不得把扫描量报成已放置",
-                            RunCounters.UNKNOWN, job.progressReading(1L).getCounters().getPlaced());
+                            0L, job.progressReading(1L).getCounters().getPlaced());
                         assertTrue("准备阶段尚未写入世界", world.blocks.isEmpty());
                     }
-                    yielded.add(entered);
                 }
             }
             assertTrue("逐格让出仍必须收敛", isDone(job));
-            for (Stage phase : new Stage[] { Stage.PREFLIGHT, Stage.SNAPSHOT, Stage.APPLY, Stage.FINALIZE }) {
-                assertTrue("前向相位必须观测到格边界让出：" + phase, yielded.contains(phase));
+            for (Stage phase : new Stage[] { Stage.PREFLIGHT, Stage.APPLY, Stage.FINALIZE,
+                Stage.VERIFY, Stage.NOTIFY, Stage.RELEASE }) {
+                assertTrue("段内相位必须被真实走到：" + phase, yielded.contains(phase));
             }
-            for (Stage phase : failVerification
-                ? new Stage[] { Stage.ROLLBACK, Stage.ROLLBACK_FINALIZE, Stage.ROLLBACK_VERIFY, Stage.ROLLBACK_NOTIFY }
-                : new Stage[] { Stage.VERIFY, Stage.NOTIFY }) {
-                assertTrue("收敛链必须观测到格边界让出：" + phase, yielded.contains(phase));
-            }
-            assertEquals(failVerification ? Status.PLACEMENT_FAILED : Status.SUCCESS, recorder.status);
+            assertEquals(Status.SUCCESS, recorder.status);
             assertEquals("只结算一次", 1, recorder.calls);
-            assertEquals("最终世界完整", failVerification ? 0 : 8, world.blocks.size());
+            assertEquals("最终世界完整", 8, world.blocks.size());
             assertEquals("托管只发生一次", 1, adapter.escrowCalls);
             assertEquals("逐格让出不能漏算材料", 8L, adapter.escrowed.getTotalCount());
-            long remaining = 0L;
-            for (MaterialBuffer.Entry entry : projection.getBuffer().entries()) {
-                remaining += entry.getAmount();
-            }
-            assertEquals("成功完整扣料；回滚材料完整留在容器", failVerification ? 8L : 0L, remaining);
+            assertEquals("真实扣减件数", 8L,
+                ((Number) readField(job, "chargedMaterials")).longValue());
+            assertEquals("即时确认安装格数", 8L,
+                ((Number) readField(job, "placedBlocks")).longValue());
+            assertTrue("成功路径容器必须扣空", projection.getBuffer().isEmpty());
         } finally {
-            job.closeLedger();
+            job.releaseResources();
         }
     }
 
@@ -710,12 +729,14 @@ public class PlacementJobTest {
         provider.onLoad = expireBudgetOnAccess(job);
         try {
             job.step();
-            assertEquals("PENDING 不推进游标", 0L, readField(job, "positionIndex"));
+            assertEquals("PENDING 不推进段内游标", 0L,
+                ((Number) readField(job, "cellIndex")).longValue());
             assertSame("缺列必须显示等待区块",
                 RunWait.CHUNKS, job.progressReading(1L).getWait());
             assertEquals("登记需求后不在同 tick 重复 advance", 0, provider.loadCalls);
             job.step();
-            assertEquals("供给耗尽预算后仍允许一格最小进展", 1L, readField(job, "positionIndex"));
+            assertEquals("供给耗尽预算后仍允许一格最小进展", 1L,
+                ((Number) readField(job, "cellIndex")).longValue());
             assertEquals("本 tick 仅一次供给", 1, provider.loadCalls);
             assertSame("区块可用并开始工作后清除等待标记",
                 RunWait.NONE, job.progressReading(1L).getWait());
@@ -726,7 +747,7 @@ public class PlacementJobTest {
             assertEquals(Status.SUCCESS, recorder.status);
             assertEquals(8, world.blocks.size());
         } finally {
-            job.closeLedger();
+            job.releaseResources();
         }
     }
 
@@ -767,20 +788,19 @@ public class PlacementJobTest {
         assertEquals("成功必须恰好回报一次终态", 1, recorder.calls);
         assertEquals("回报的终态码必须是 SUCCESS", Status.SUCCESS, recorder.status);
         assertEquals("成功收口必须落到统一终态 DONE", BlueprintJobStage.DONE, lifecycleStage(job));
-        assertEquals("八格都要被算作改动", 8L, readField(job, "changedBlocks"));
+        assertEquals("成功相位是 DONE", RunPhase.DONE, recorder.phase);
+        assertEquals("八格都要被即时确认安装成功", 8L,
+            ((Number) readField(job, "placedBlocks")).longValue());
         assertEquals("空壳世界必须真的收到八次写入", 8, world.blocks.size());
-        assertTrue("写入就必须有回滚依据", ledgerSize(job) > 0L);
-        job.closeLedger();
+        job.releaseResources();
     }
 
     /**
-     * <b>写入后失败必须走完整条回滚链</b>，且回滚<b>成功</b>时终态沿用原始失败码。
+     * <b>写入后失败一律保留现场、不下回滚链</b>，终态沿用原始失败码。
      *
-     * <p>空壳世界把写入丢掉（返回成功但世界不变）⇒ apply 复查失败 ⇒ 进回滚；此时世界里其实没有被改过，
-     * 回滚能完整还原 ⇒ 终态是原始失败码 {@code PLACEMENT_FAILED}。**这一点是我第一版写错的地方**：
-     * {@code ROLLBACK_FAILED} 只在回滚<b>自己</b>失败时用（那时世界停在中间态，必须如实告警）——实测把它
-     * 纠正过来了。因此本条钉住两件事：相位序列里确实出现回滚相位（而不是直接落终态），以及回滚完整时的
-     * 失败码口径。</p>
+     * <p>空壳世界把写入丢掉（返回成功但世界不变）⇒ APPLY 复查当场失败。2B 的 BUILD 不再恢复世界，因此
+     * 本条钉住两件事：相位序列里<b>不出现</b>任何 {@code ROLLBACK_*}（删掉恢复侧不能靠"恰好没走到"），
+     * 以及终态是原始失败码 {@code PLACEMENT_FAILED} 而不是被回滚结论改写。</p>
      */
     @Test
     public void failedWriteRunsTheRollbackChainAndKeepsTheOriginalFailureCode() throws Exception {
@@ -803,22 +823,21 @@ public class PlacementJobTest {
         }
 
         assertEquals(true, isDone(job));
-        assertTrue("写入后失败必须经过回滚链，实测相位序列 " + phases, phases.contains("ROLLBACK"));
+        assertFalse("2B 的 BUILD 不再进入回滚链，实测相位序列 " + phases, phases.contains("ROLLBACK"));
         assertEquals("写后复查必须当场发现世界没变（不是拖到收口相位）", "APPLY",
             String.valueOf(readField(job, "failureStage")));
-        assertEquals("世界里没被改过，所以回滚完整、终态沿用原始失败码", "PLACEMENT_FAILED",
-            String.valueOf(readField(job, "failureStatus")));
-        assertEquals("回报的终态码必须与回滚结论一致", Status.PLACEMENT_FAILED, recorder.status);
+        assertEquals("如实报原始失败码", Status.PLACEMENT_FAILED, recorder.status);
+        assertEquals("调用过世界 API：以 PARTIAL_ERROR 收口", RunPhase.PARTIAL_ERROR, recorder.phase);
         assertEquals("失败收口", BlueprintJobStage.FAILED, lifecycleStage(job));
-        job.closeLedger();
+        assertEquals("保留现场：世界未被改写（写入本来就被世界丢掉）", 0, world.blocks.size());
+        job.releaseResources();
     }
 
     /**
-     * <b>世界「照记方块、忽略元数据」时，收口相位必须抓到不一致并回滚，回滚必须真的还原。</b>
+     * <b>世界「照记方块、忽略元数据」时，FINALIZE 必须抓到不一致并以硬失败收口。</b>
      *
-     * <p>为什么单列：审查实测「回滚不还原方块」（把 {@code restoreBlock} 的返回值直接当成功）在全仓用例下
-     * 存活——因为此前的回滚用例里世界根本没被改过，还原与否看不出来。本用例让 apply 真的写下去（写后复查
-     * 只看方块，所以通过），再由终局化相位发现元数据对不上 ⇒ 失败 ⇒ 回滚把已写入的格还原成空。</p>
+     * <p>本用例让 APPLY 真的写下去（写后复查只看方块，所以通过），再由 FINALIZE 发现元数据对不上 ⇒
+     * 硬失败。2B 的 BUILD 保留现场：已写入的 8 格必须留在世界里（不是被还原成空）。</p>
      */
     @Test
     public void metadataMismatchIsCaughtAtFinalizeAndRolledBack() throws Exception {
@@ -843,10 +862,12 @@ public class PlacementJobTest {
         assertEquals(true, isDone(job));
         assertEquals("元数据对不上必须在终局化相位被发现", "FINALIZE",
             String.valueOf(readField(job, "failureStage")));
-        assertTrue("失败后必须走回滚链，实测相位序列 " + phases, phases.contains("ROLLBACK"));
-        assertTrue("回滚必须把写下去的格真的还原掉，实测残留 " + world.blocks.size() + " 格",
-            world.blocks.isEmpty());
-        job.closeLedger();
+        assertEquals("硬失败如实报原始码", Status.PLACEMENT_FAILED, recorder.status);
+        assertEquals("调用过世界 API：PARTIAL_ERROR", RunPhase.PARTIAL_ERROR, recorder.phase);
+        assertFalse("2B 的 BUILD 不回滚，实测相位序列 " + phases, phases.contains("ROLLBACK"));
+        assertEquals("保留现场：已写入的 8 格必须留在世界里，实测 " + world.blocks.size() + " 格",
+            8, world.blocks.size());
+        job.releaseResources();
     }
 
     /**
@@ -868,21 +889,22 @@ public class PlacementJobTest {
             state -> new ResolvedState(SHELL_BLOCK, 0));
 
         job.step();
-        assertEquals("预检必须先在空气世界里通过", "SNAPSHOT", String.valueOf(readField(job, "stage")));
+        // 段驱动：PREFLIGHT 走完即进 APPLY（不再有 SNAPSHOT）
+        assertEquals("预检必须先在空气世界里通过", "APPLY", String.valueOf(readField(job, "stage")));
         world.air = false;
 
         drive(job, 8);
         assertEquals(true, isDone(job));
         assertEquals("写入相位必须重新判定冲突", "CONFLICT", String.valueOf(readField(job, "failureStatus")));
         assertEquals("冲突定位在写入相位", "APPLY", String.valueOf(readField(job, "failureStage")));
-        job.closeLedger();
+        job.releaseResources();
     }
 
     /**
-     * <b>校验相位必须抓到「终局化之后世界又被改动」</b>（审查的 M11「校验全关」就活在这里）。
+     * <b>VERIFY 必须抓到「FINALIZE 之后世界又被改动」，但只累计漂移、不让后段失败。</b>
      *
-     * <p>做法：推到 VERIFY 相位后清空空壳世界——终局化已经通过，只有校验相位能发现不一致。
-     * 关掉校验后本用例会看到作业以成功收口，从而失败。</p>
+     * <p>2B 起 CHECK 只做瞬时只读核对：漂移不修写、不终止后段、不再次收费，终态以
+     * {@code SUCCESS + COMPLETE_WITH_SKIPS} 如实表达"这一轮装过、事后有漂移"。</p>
      */
     @Test
     public void verifyCatchesWorldChangesMadeAfterFinalize() throws Exception {
@@ -893,34 +915,24 @@ public class PlacementJobTest {
         ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
         BuildJob job = job(player, world, forcedProjection(), new FakeCursor(2, 2, 2),
             state -> new ResolvedState(SHELL_BLOCK, 0));
+        setField(job, BuildJob.class, "stageBudgetNanos", Long.valueOf(0L));
         for (int tick = 0; tick < 64 && !"VERIFY".equals(String.valueOf(readField(job, "stage"))); tick++) {
             job.step();
         }
         assertEquals("必须到达校验相位", "VERIFY", String.valueOf(readField(job, "stage")));
 
         world.blocks.clear();
-        drive(job, 16);
+        drive(job, 128);
 
         assertEquals(true, isDone(job));
-        assertEquals("校验必须抓到世界被改动", "PLACEMENT_FAILED",
-            String.valueOf(readField(job, "failureStatus")));
-        assertEquals("失败必须定位在校验相位", "VERIFY", String.valueOf(readField(job, "failureStage")));
-        assertEquals("回报的终态码", Status.PLACEMENT_FAILED, recorder.status);
-        // 校验失败现在带得出完整根因：原始码 + 阶段 + 「哪一格」+ 现场（旧口径在这里只给"无定位"，
-        // 玩家因此只能看到一个 PLACEMENT_FAILED，而那一格是要他自己去猜的）
-        assertEquals("校验失败必须给出首失败载荷", ResultDetail.Kind.FAILURE, recorder.detail.getKind());
-        FirstFailure root = recorder.detail.getFailure();
-        assertEquals("原始码必须保留", Status.PLACEMENT_FAILED, root.getOriginalStatus());
-        assertEquals("阶段必须是校验相位", ProgressStage.VERIFY, root.getStage());
-        assertTrue("校验失败必须指向那一格", recorder.detail.isPositioned());
-        assertEquals("坐标必须落到被改掉的那一格", 0, recorder.detail.getX());
-        assertEquals(64, recorder.detail.getY());
-        assertEquals(0, recorder.detail.getZ());
-        ExpectedActual verifyStates = root.getExpectedActual();
-        assertNotNull("校验失败的现场必须采到（期望是方块、实际是空气）", verifyStates);
-        assertEquals("期望侧必须是蓝图要求的形态", "qz_architect:shell/0 te=none", verifyStates.getExpected());
-        assertEquals("实际侧必须报出真空世界", "minecraft:air/0 te=none", verifyStates.getActual());
-        job.closeLedger();
+        assertNull("漂移不构成硬失败", readField(job, "failureStatus"));
+        assertTrue("CHECK 必须抓到漂移并计数，实测 " + readField(job, "driftedSlots"),
+            ((Number) readField(job, "driftedSlots")).longValue() > 0L);
+        assertEquals("终态仍是成功", Status.SUCCESS, recorder.status);
+        assertEquals("有漂移时相位是 COMPLETE_WITH_SKIPS",
+            RunPhase.COMPLETE_WITH_SKIPS, recorder.phase);
+        assertEquals("只回报一次", 1, recorder.calls);
+        job.releaseResources();
     }
 
     /**
@@ -977,7 +989,7 @@ public class PlacementJobTest {
         assertThrows(AssertionError.class, () -> drive(job, 16));
         assertNull("放行时不得留下半置的相位", readField(job, "failureStage"));
         assertNull("放行时不得留下半置的首失败载荷", readField(job, "firstFailure"));
-        job.closeLedger();
+        job.releaseResources();
     }
 
     private void assertDiagnosticFailureKeepsTheRootCause(Throwable injected) throws Exception {
@@ -1003,18 +1015,14 @@ public class PlacementJobTest {
         assertEquals(64, recorder.detail.getY());
         assertEquals(0, recorder.detail.getZ());
         assertNull("现场采不到就必须是未采集，不得伪造", root.getExpectedActual());
-        job.closeLedger();
+        job.releaseResources();
     }
 
     /**
-     * <b>世界停在中间态时必须以 ROLLBACK_FAILED 如实收口</b>，不得报成「回滚成功」的原失败码。
+     * <b>失败保留现场、终态就是首失败原始码，且首失败载荷与可靠回执都不得被改写。</b>
      *
-     * <p>做法：写入被世界丢掉（{@code ignoreWrites}）⇒ 写后复查当场失败并进入回滚；同时让世界忽略
-     * 「写空气」⇒ 回滚的还原动作返回「写了但世界没变」。<b>抓到它的是还原段自己</b>（{@code restoreBlock}
-     * 写完复读方块、{@code restoreData} 末尾复读 metadata 与 TE，见 {@code RollbackLedger.Record.matchesExact}），
-     * 回滚校验相位在这里只是一次冗余复查——「只有校验相位能发现」是我写第一版时想当然的口径。
-     * 本用例钉的是<b>整条链的诚实收口</b>（终态码 + 世界确实停在写着 8 格的中间态）；只把校验相位关掉与否
-     * 由下一条 {@code rollbackVerificationCatches...} 单独钉。</p>
+     * <p>旧实现把终态码改写成 {@code ROLLBACK_FAILED}（世界停在中间态）；2B 的 BUILD 不回滚，终态就是
+     * 首失败原始码，但"最初为什么失败"（原始码 + 阶段 + 坐标 + 现场）仍必须原样在载荷里，并经协议往返。</p>
      */
     @Test
     public void incompleteRollbackIsReportedAsRollbackFailed() throws Exception {
@@ -1030,15 +1038,15 @@ public class PlacementJobTest {
         drive(job, 64);
 
         assertEquals(true, isDone(job));
-        assertEquals("回滚没还原就必须恰好回报一次终态", 1, recorder.calls);
-        assertEquals("回滚没还原就必须如实报 ROLLBACK_FAILED", Status.ROLLBACK_FAILED,
-            recorder.status);
-        assertEquals("世界仍留着写入的格", 8, world.blocks.size());
+        assertEquals("终态只回报一次", 1, recorder.calls);
+        assertEquals("不回滚：终态就是首失败原始码", Status.PLACEMENT_FAILED, recorder.status);
+        assertEquals("调用过世界 API：PARTIAL_ERROR", RunPhase.PARTIAL_ERROR, recorder.phase);
+        assertEquals("世界保留写入的格", 8, world.blocks.size());
 
-        // 终态码被回滚链改写成 ROLLBACK_FAILED，但「最初为什么失败」必须原样在载荷里
+        // 首失败载荷原样保留（不会被任何终态结论改写）
         assertEquals("终态载荷必须是首失败", ResultDetail.Kind.FAILURE, recorder.detail.getKind());
         FirstFailure root = recorder.detail.getFailure();
-        assertEquals("回滚失败不得覆盖原始码", Status.PLACEMENT_FAILED, root.getOriginalStatus());
+        assertEquals("不得覆盖原始码", Status.PLACEMENT_FAILED, root.getOriginalStatus());
         assertEquals("原始失败阶段必须是终局化", ProgressStage.FINALIZE, root.getStage());
         assertTrue("首失败必须带坐标", recorder.detail.isPositioned());
         ExpectedActual states = root.getExpectedActual();
@@ -1050,7 +1058,7 @@ public class PlacementJobTest {
         Receipt roundTripped = BlueprintPlacementProtocol.decodeReceipt(
             BlueprintPlacementProtocol.encodeReceipt(
                 Receipt.settled(Operation.FILL, recorder.status, 1L, recorder.detail)));
-        assertEquals(Status.ROLLBACK_FAILED, roundTripped.getStatus());
+        assertEquals(Status.PLACEMENT_FAILED, roundTripped.getStatus());
         ResultDetail shipped = roundTripped.getDetail();
         assertEquals(ResultDetail.Kind.FAILURE, shipped.getKind());
         // 独立预期值，不是"发送前与发送后自比"：坐标采错时自比恒真，采对才成立
@@ -1064,153 +1072,13 @@ public class PlacementJobTest {
         assertEquals(ProgressStage.FINALIZE, shipped.getFailure().getStage());
         assertEquals(states.getExpected(), shipped.getFailure().getExpectedActual().getExpected());
         assertEquals(states.getActual(), shipped.getFailure().getExpectedActual().getActual());
-        job.closeLedger();
+        job.releaseResources();
     }
 
     /**
-     * <b>回滚校验相位必须抓到「还原之后世界又被改动」</b>（审查的 M26「回滚校验置假」的定点防线）。
-     *
-     * <p>为什么单列一条：{@code restoreBlock} / {@code restoreData} 自己都会复读世界，所以「还原失败」
-     * 类缺陷在还原段就爆了（上一条用例）；校验相位真正独占的价值是<b>还原走完之后、收口之前的最后一次
-     * 全量复查</b>——期间世界若被外部改动（别的玩家、别的模组、区块重载），只有它看得见。</p>
-     *
-     * <p>做法：写入被世界丢掉 ⇒ 回滚链在「世界本来就没被改过」的干净状态下推进到校验相位；此时恢复写入
-     * 再往作用域里塞一格，随后驱动到终态。关掉校验相位后本用例会看到作业以原始失败码收口（实测过），
-     * 因为其余相位都在校验相位之前就跑完了。</p>
-     */
-    @Test
-    public void rollbackVerificationCatchesChangesMadeAfterRestore() throws Exception {
-        File dir = Files.createTempDirectory("placement-job-test").toFile();
-        ShellServer server = server("tester");
-        ShellWorld world = world(0, dir);
-        world.ignoreWrites = true;
-        ShellPlayer player = player(server, world, "tester", 0);
-        ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
-
-        BuildJob job = job(player, world, forcedProjection(), new FakeCursor(2, 2, 2),
-            state -> new ResolvedState(SHELL_BLOCK, 0));
-        for (int tick = 0; tick < 64 && !"ROLLBACK_VERIFY".equals(String.valueOf(readField(job, "stage"))); tick++) {
-            job.step();
-        }
-        assertEquals("必须到达回滚校验相位", "ROLLBACK_VERIFY", String.valueOf(readField(job, "stage")));
-
-        // 还原已经走完（世界里本来就没被改过），此刻出现外部改动：只有校验相位能发现
-        world.ignoreWrites = false;
-        world.setBlock(0, 64, 0, SHELL_BLOCK);
-        drive(job, 32);
-
-        assertEquals(true, isDone(job));
-        assertEquals("还原之后世界又变了，必须如实报回滚失败", Status.ROLLBACK_FAILED,
-            recorder.status);
-        job.closeLedger();
-    }
-
-    /**
-     * <b>回滚期账本读取失败必须在批内处理，不得让回滚链退化成「每条记录一个 tick」</b>（P9 的定点防线）。
-     *
-     * <p>做法：进入回滚链后关掉账本，之后每次 {@code originals.get(...)} 都抛错（{@code PagedRecordStore}
-     * 关掉后抛 {@code IllegalStateException}）。修复前该异常逃出相位方法、撞上 {@code step()} 的 catch →
-     * {@code failWithDetail} 的回滚系早退，只置 {@code rollbackFailed} 就返回：游标虽前进一格，但相位方法的
-     * 批次预算被彻底绕过。实测：8 条记录要 32 个 tick（4N）；本条用 <b>64 格作用域 + 32 tick 上限</b>
-     * 把这条退化钉死——批内处理时整条回滚链在几个 tick 内走完，逐条退化的写法 64 tick 都到不了终态。</p>
-     */
-    @Test
-    public void ledgerReadFailureDuringRollbackStillTerminatesTheJob() throws Exception {
-        File dir = Files.createTempDirectory("placement-job-test").toFile();
-        ShellServer server = server("tester");
-        ShellWorld world = world(0, dir);
-        world.ignoreWrites = true;
-        ShellPlayer player = player(server, world, "tester", 0);
-        ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
-        BuildJob job = job(player, world, forcedProjection(), new FakeCursor(4, 4, 4),
-            state -> new ResolvedState(SHELL_BLOCK, 0));
-        for (int tick = 0; tick < 32 && !"ROLLBACK".equals(String.valueOf(readField(job, "stage"))); tick++) {
-            job.step();
-        }
-        assertEquals("必须进入回滚链", "ROLLBACK", String.valueOf(readField(job, "stage")));
-        assertEquals("账本是 64 格", 64L, ledgerSize(job));
-
-        job.closeLedger();
-        drive(job, 32);
-
-        assertEquals("账本读失败不得把回滚链拖成每条记录一个 tick（也不能卡死）", true, isDone(job));
-        assertEquals("读失败要如实报成回滚失败", Status.ROLLBACK_FAILED, recorder.status);
-        assertEquals("终态必须只回报一次", 1, recorder.calls);
-    }
-
-    /**
-     * <b>停机路径的账本读失败不得穿出停服流程</b>：必须变成「回滚不完整 + 如实留痕 + 失败收口」。
-     *
-     * <p>做法：作业推进到回滚链（写入已开始、账本已有记录），关掉账本后直接调停机回滚。修复前
-     * {@code originals.get(...)} 在 try 外，关闭账本后的异常会直接抛给调用方——真实路径上那就是
-     * 「停服失败」；修复后它与还原失败同等对待：留痕标记 {@code incomplete=true}，统一终态按失败收口。</p>
-     */
-    @Test
-    public void serverStopRollbackTreatsLedgerReadFailureAsIncomplete() throws Exception {
-        File dir = Files.createTempDirectory("placement-job-test").toFile();
-        ShellServer server = server("tester");
-        ShellWorld world = world(0, dir);
-        world.ignoreWrites = true;
-        ShellPlayer player = player(server, world, "tester", 0);
-        ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
-        BuildJob job = job(player, world, forcedProjection(), new FakeCursor(2, 2, 2),
-            state -> new ResolvedState(SHELL_BLOCK, 0));
-        for (int tick = 0; tick < 32 && !"ROLLBACK".equals(String.valueOf(readField(job, "stage"))); tick++) {
-            job.step();
-        }
-        assertEquals("必须进入回滚链（写入已开始）", "ROLLBACK", String.valueOf(readField(job, "stage")));
-
-        job.closeLedger();
-        RollbackNotice notice = job.rollbackImmediatelyForServerStop();
-
-        assertNotNull("停机回滚必须留下留痕", notice);
-        assertEquals("账本读不回来时必须如实标记回滚不完整", true, notice.isIncomplete());
-        assertEquals("不完整回滚按失败收口", BlueprintJobStage.FAILED, lifecycleStage(job));
-        assertEquals("相位必须已落定", true, isDone(job));
-    }
-
-    /**
-     * F1：还原链必须先等列可用——原版把已写过的列卸掉后，回滚不得跳过、不得推进游标。
-     *
-     * <p>修复前的实测（审查探针）：回滚直接对 {@code chunkExists} 为假的列调 {@code restoreBlock}
-     * ⇒ 返回 false，游标照样前进，最后报 {@code ROLLBACK_FAILED}、世界留下 2 格改动、{@code loadChunk}
-     * 调用 0 次。修复后：回滚在缺列处让出，供给层的<b>恢复侧</b>把列读回来，世界整份还原。</p>
-     */
-    @Test
-    public void rollbackWaitsForUnloadedChunksInsteadOfSkippingThem() throws Exception {
-        File dir = Files.createTempDirectory("placement-rollback-wait-").toFile();
-        ShellWorld world = world(0, dir);
-        UnloadingProvider provider = new UnloadingProvider();
-        setField(world, ShellWorld.class, "provider", provider.provider());
-        ShellPlayer player = player(server("tester"), world, "tester", 0);
-        ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
-        BuildJob job = job(player, world, forcedProjection(), new FakeCursor(2, 1, 1),
-            state -> new ResolvedState(SHELL_BLOCK, 0));
-        for (int tick = 0; tick < 64 && !"FINALIZE".equals(String.valueOf(readField(job, "stage"))); tick++) {
-            job.step();
-        }
-        assertEquals("两格必须已经写下去", 2, world.blocks.size());
-
-        // 用真实失败入口模拟写入后的业务失败，再把列设为「已被原版卸掉」
-        invoke(job, "fail", new Class<?>[] { Status.class, Throwable.class },
-            new Object[] { Status.PLACEMENT_FAILED, null });
-        provider.missing = true;
-
-        drive(job, 32);
-
-        assertEquals("回滚必须在有限 tick 内收口", true, isDone(job));
-        assertEquals("列被卸掉不是回滚失败：世界必须整份还原", 0, world.blocks.size());
-        assertEquals("恢复侧必须真的重新加载了这一列", true, provider.loadCalls > 0);
-        assertEquals("终态应如实回报原始失败码，而不是回滚失败", Status.PLACEMENT_FAILED, recorder.status);
-        job.closeLedger();
-    }
-
-    /**
-     * F5：{@code chunksPerTick} 调大必须真的提高吞吐——缺列时按列预取，而不是每 tick 只提交一条需求。
-     *
-     * <p>修复前的实测：预算 1 与 8 的每 tick loadChunk 次数都是 {@code [0,1,1,1,1,1,1,1,1]}（共 8 次），
-     * 配置旋钮在放置路径上无效。修复后：预算 8 时两 tick 内完成（每 tick 至多 8 次），预算 1 时仍是每 tick
-     * 1 次；两者总调用都等于缺失列数，说明"提高吞吐"没有放大总调用上限。</p>
+     * F5（2B 窗口形态）：BUILD 的活动窗口必须<b>有界</b>——每 tick 发起的加载数不超过
+     * {@code chunksPerTick}，同一时刻驻留的列不超过活动窗口列数；窗口取代了旧的"整份足迹一次性备齐"，
+     * 因此本条的判据从"预算提高吞吐"改为"预算与窗口两个上界都不被突破，且仍把需要的列都备到"。
      */
     @Test
     public void chunkBudgetAboveOneActuallyRaisesPrefetchThroughput() throws Exception {
@@ -1230,18 +1098,21 @@ public class PlacementJobTest {
                 BuildJob job = job(player, world, forcedProjection(), new FakeCursor(16 * 8, 1, 1),
                     state -> new ResolvedState(SHELL_BLOCK, 0));
 
+                int windowColumns = ((Number) readField(job, "windowColumns")).intValue();
                 int maxPerTick = 0;
-                for (int tick = 0; tick < 64
-                    && "PREFLIGHT".equals(String.valueOf(readField(job, "stage"))); tick++) {
+                for (int tick = 0; tick < 256 && !isDone(job); tick++) {
                     int before = provider.loadCalls;
                     job.step();
                     maxPerTick = Math.max(maxPerTick, provider.loadCalls - before);
                 }
 
-                assertEquals("八列都要被真正加载（预算 1 与 8 的总量相同）", 8, provider.loadCalls);
-                assertEquals("每 tick 发起的加载数不得超过配置值", true, maxPerTick <= budget);
-                assertEquals("调大预算必须真的提高吞吐（每 tick 用满预算）", budget, maxPerTick);
-                job.closeLedger();
+                assertEquals("窗口列数必须有界（1 段列 + 1 有限伙伴列）", 2, windowColumns);
+                assertEquals("八列最终都要被真正加载（窗口轮换不放大总量），实测 " + provider.loadCalls,
+                    8, provider.loadCalls);
+                assertTrue("每 tick 发起的加载数不得超过配置值，实测 " + maxPerTick,
+                    maxPerTick <= budget);
+                assertTrue("窗口模式下预算只是上界，不得抬到窗口之外", maxPerTick <= windowColumns);
+                job.releaseResources();
             }
         } finally {
             budgetField.set(null, previous);
@@ -1369,12 +1240,6 @@ public class PlacementJobTest {
         for (int tick = 0; tick < maxTicks && !isDone(job); tick++) {
             job.step();
         }
-    }
-
-    /** 回滚账本条目数：证明 snapshot 真的记了账（审查的 M02 变异就活在这里）。 */
-    private static long ledgerSize(BuildJob job) throws Exception {
-        Object ledger = readField(job, "originals");
-        return ((Number) ledger.getClass().getMethod("size").invoke(ledger)).longValue();
     }
 
     /**
@@ -1524,21 +1389,13 @@ public class PlacementJobTest {
 
             @Override
             public Status escrow(Projection projection, MaterialRequirements required) {
-                // 直接复用生产实现：清单登记、短缺判定与落盘撤销都在 escrowAndPersist 里，
-                // 替身只提供一个"落盘恒成功"的入口
-                return ServerProjectionRegistry.escrowAndPersist(
+                // 复用生产入口：段差额搬运 + 标 dirty；落盘由周期保存承担（H6），这里不注入 PersistSink
+                return ServerProjectionRegistry.escrowForSegment(
                     projection,
                     required,
                     (escrowPlayer, escrowRequired, escrowBuffer) ->
                         modeAdapter.escrowMaterials(escrowPlayer, escrowRequired, escrowBuffer),
-                    player,
-                    new PersistSink() {
-
-                        @Override
-                        public boolean persist(Projection ignored) {
-                            return true;
-                        }
-                    });
+                    player);
             }
         };
     }
@@ -1702,14 +1559,16 @@ public class PlacementJobTest {
     private static final class Recorder implements ProjectionSettled {
 
         private Status status;
-        private long changedBlocks;
+        private RunPhase phase;
+        private long placedBlocks;
         private ResultDetail detail = ResultDetail.none();
         private int calls;
 
         @Override
-        public void settled(Status status, long changedBlocks, ResultDetail detail) {
+        public void settled(Status status, RunPhase phase, long placedBlocks, ResultDetail detail) {
             this.status = status;
-            this.changedBlocks = changedBlocks;
+            this.phase = phase;
+            this.placedBlocks = placedBlocks;
             this.detail = detail;
             this.calls++;
         }

@@ -15,6 +15,8 @@ public final class ScopedPlacementCursor {
 
     private final PlacementCursorSource source;
     private final PlacementScope scope;
+    /** 有限装配组端口；null 表示本游标不带组语义（移除 / 移动路径）。 */
+    private final PlacementGroupSource groupSource;
     private final TransformedDimensions dimensions;
     private final long sizeX;
     private final long sizeY;
@@ -26,8 +28,17 @@ public final class ScopedPlacementCursor {
      * @param scope  作用域；尺寸必须不超过 source 的变换后尺寸
      */
     public ScopedPlacementCursor(PlacementCursorSource source, PlacementScope scope) {
+        this(source, scope, null);
+    }
+
+    /**
+     * @param groupSource 有限装配组端口；null 表示本游标不带组语义（移除 / 移动路径）
+     */
+    public ScopedPlacementCursor(
+        PlacementCursorSource source, PlacementScope scope, PlacementGroupSource groupSource) {
         this.source = Objects.requireNonNull(source, "source");
         this.scope = Objects.requireNonNull(scope, "scope");
+        this.groupSource = groupSource;
         TransformedDimensions full = source.getDimensions();
         if (scope.sizeX() > full.getSizeX() || scope.sizeY() > full.getSizeY()
             || scope.sizeZ() > full.getSizeZ()) {
@@ -91,6 +102,69 @@ public final class ScopedPlacementCursor {
      */
     public PlacementSlot get(long index) throws IOException {
         return source.get(sourceIndex(index));
+    }
+
+    /**
+     * 取该域内格的有限组定义。
+     *
+     * @return 组定义；非组员或本游标不带组语义时为 {@link AssemblyGroup#none()}
+     * @throws IOException 源蓝图读取或状态解析失败
+     */
+    public AssemblyGroup groupOf(long index) throws IOException {
+        if (groupSource == null) {
+            return AssemblyGroup.none();
+        }
+        long sourceIndex = sourceIndex(index);
+        int[] offset = groupSource.targetPartnerOffset(sourceIndex);
+        if (offset == null) {
+            return AssemblyGroup.none();
+        }
+        return AssemblyGroup.member(offset, groupSource.isCanonicalAnchor(sourceIndex));
+    }
+
+    /**
+     * 伙伴的域内线性索引；<b>伙伴落到作用域之外</b>或本格不是组员时返回 {@link SegmentGrid#ABSENT_SEGMENT}。
+     *
+     * <p>域后完整性判定的唯一落点：核心只做「本格域内坐标 + 偏移」再判是否越域，不重复实现裁域。</p>
+     *
+     * @throws IOException 源蓝图读取或状态解析失败
+     */
+    public long partnerDomainIndex(long index) throws IOException {
+        if (groupSource == null) {
+            return SegmentGrid.ABSENT_SEGMENT;
+        }
+        long sourceIndex = sourceIndex(index);
+        int[] offset = groupSource.targetPartnerOffset(sourceIndex);
+        if (offset == null) {
+            return SegmentGrid.ABSENT_SEGMENT;
+        }
+        long partnerX = domainX(index) + offset[0];
+        long partnerY = domainY(index) + offset[1];
+        long partnerZ = domainZ(index) + offset[2];
+        if (partnerX < 0L || partnerX >= sizeX
+            || partnerY < 0L || partnerY >= sizeY
+            || partnerZ < 0L || partnerZ >= sizeZ) {
+            return SegmentGrid.ABSENT_SEGMENT;
+        }
+        return (partnerY * sizeZ + partnerZ) * sizeX + partnerX;
+    }
+
+    /**
+     * @return 该组员在裁域后是否完整；非组员恒为 true。
+     *
+     * <p>组不完整（伙伴被作用域裁掉）时调用方整组跳过（WEAK）或硬失败（STRICT），绝不允许只写一半。</p>
+     *
+     * @throws IOException 源蓝图读取或状态解析失败
+     */
+    public boolean isGroupComplete(long index) throws IOException {
+        if (groupSource == null) {
+            return true;
+        }
+        long sourceIndex = sourceIndex(index);
+        if (groupSource.targetPartnerOffset(sourceIndex) == null) {
+            return true;
+        }
+        return partnerDomainIndex(index) != SegmentGrid.ABSENT_SEGMENT;
     }
 
     private long sourceIndex(long index) {

@@ -25,8 +25,8 @@ import org.junit.Test;
  * <b>已生成区块被生成限额误拒</b>（M8）、<b>失败后读数仍占着「正在准备」</b>（M10）、
  * <b>provider 守卫被删</b>（M12）、<b>已释放条目留在活动表里</b>（M14）。</p>
  *
- * <p><b>断言纪律</b>：读数的每条断言都落在<b>某一个具体的桶</b>上，不用「四数之和 == 总数」这种恒等式
- * ——{@code waiting} 本来就是从另外三个数减出来的，恒等式恒真、抓不到任何「计数从一个桶挪到另一个桶」
+ * <p><b>断言纪律</b>：读数的每条断言都落在<b>某一个具体的桶</b>上；五桶和式仍只是派生量
+ *（{@code waiting} 由其余桶减出），只能作为辅助自洽检查，不能单独用来抓「计数从一个桶挪到另一个桶」
  * 的破坏（第 77 路 F2 实测）。</p>
  */
 public class ChunkSupplyTest {
@@ -272,10 +272,13 @@ public class ChunkSupplyTest {
     public void gateFailureUsesOriginalRegistrationOrderWithoutScanningHeldHistory() throws Exception {
         FakePlatform platform = new FakePlatform();
         FakeClock clock = new FakeClock();
+        // 构造器新增第 7 参 residentCeiling（2B §3.4）：本用例要 whole-footprint 语义，
+        // 因此把驻留上限设成足迹列数（与 open(...) 的取值一致）
         java.lang.reflect.Constructor<PlacementChunkGate> constructor = PlacementChunkGate.class
-            .getDeclaredConstructor(ChunkSupplyPlatform.class, int.class, int.class, int.class, int.class, int.class);
+            .getDeclaredConstructor(ChunkSupplyPlatform.class, int.class, int.class, int.class, int.class,
+                int.class, int.class);
         constructor.setAccessible(true);
-        PlacementChunkGate gate = constructor.newInstance(platform, 0, 4097, 0, 0, 4098);
+        PlacementChunkGate gate = constructor.newInstance(platform, 0, 4097, 0, 0, 4098, 4098);
         Object forward = field(gate, "forward").get(gate);
         ChunkSupply supply = (ChunkSupply) field(forward, "supply").get(forward);
         field(supply, "clock").set(supply, clock);
@@ -315,6 +318,15 @@ public class ChunkSupplyTest {
         Assert.assertNull(gate.failureStatus(false));
         Assert.assertNull(gate.failureStatus(true));
         Assert.assertTrue(platform.holders.isEmpty());
+
+        // 逐列释放/退休口径（2B §3.4）：终态兜底把已释放列真正遗忘进 retired 桶——
+        // settled 不再随已处理总列数增长，而首失败归因不因退休丢失。
+        ChunkSupply.Snapshot retired = supply.snapshot();
+        Assert.assertEquals("释放的 4098 列必须全部退休（settled 与已处理总列数无关）",
+            4098L, retired.retired());
+        Assert.assertEquals("退休不得改变首失败归因（供给层）", 1, supply.firstFailure().chunkX());
+        Assert.assertEquals(ChunkSupply.Failure.TIMEOUT, supply.firstFailure().failure());
+        assertFiveBuckets(retired);
     }
 
     private static java.lang.reflect.Field field(Object target, String name) throws Exception {
@@ -681,6 +693,86 @@ public class ChunkSupplyTest {
         Assert.assertEquals("三轮全部释放之后活动表必须为空", 0, supply.outstandingDemands());
     }
 
+    /** retire 必须真正遗忘已完成列：settled 条目数不随已处理列数增长，退休计数进入第五桶。 */
+    @Test
+    public void retireForgetsSettledColumnsWithoutGrowingTheConclusionTable() throws Exception {
+        FakePlatform platform = new FakePlatform();
+        ChunkSupply supply = new ChunkSupply(platform, 0, 15, 0, 15, new FakeClock());
+        CountingMap<Long, Object> settled = countMap(supply, "settled");
+
+        for (int x = 0; x < 4; x++) {
+            platform.loaded.add(Long.valueOf(key(x, 0)));
+            supply.demand(x, 0);
+            supply.release(x, 0);
+            // 每轮只需求/释放当前列，且上一轮已退休：结算表恒只保留当前这一列的结论
+            Assert.assertEquals("释放把当前列的结论落进结算表", 1, settled.size());
+            supply.retire(x, 0);
+            Assert.assertEquals("退休必须真正摘除该列的结算条目", 0, settled.size());
+        }
+        Assert.assertEquals("settled 条目数不得随已处理列数增长", 0, settled.size());
+        Assert.assertEquals(4L, supply.snapshot().retired());
+        Assert.assertEquals("退休把列从原桶搬进 retired，不是两处都记", 0L, supply.snapshot().ready());
+
+        // 仍被 active 持有的列不许退休：no-op，且不动记账
+        supply.demand(5, 0);
+        supply.retire(5, 0);
+        Assert.assertEquals("仍被 active 持有的列不得退休", 4L, supply.snapshot().retired());
+        Assert.assertEquals(1, supply.outstandingDemands());
+    }
+
+    /** 遗忘已完成列不得重置 run 累计生成配额（对齐 maxGeneratedChunks）。 */
+    @Test
+    public void retireNeverTouchesTheGeneratedBudget() {
+        FakePlatform platform = new FakePlatform();
+        ChunkSupply supply = supply(platform, new FakeClock());
+        // 真正触发过一次生成：占掉 1 个生成配额
+        supply.demand(0, 0);
+        supply.advance(limits(8, 256, TIMEOUT, 3, 1L));
+        Assert.assertEquals(1L, supply.generatedChunks());
+        supply.release(0, 0);
+        supply.retire(0, 0);
+
+        Assert.assertEquals("退休不得重置 run 累计生成额度", 1L, supply.generatedChunks());
+
+        // 配额只有 1：下一列要现场生成，必须仍被限额挡住（退休没有悄悄放宽额度）
+        ChunkSupply.Demand blocked = supply.demand(1, 0);
+        supply.advance(limits(8, 256, TIMEOUT, 3, 1L));
+        Assert.assertEquals(ChunkSupply.Conclusion.FAILED, blocked.conclusion());
+        Assert.assertEquals(ChunkSupply.Failure.BUDGET_EXCEEDED, blocked.failure());
+    }
+
+    /** 五桶恒等式必须在退休与重登记之间都成立：重登记把列从 retired 取回，不得与其它桶重复计数。 */
+    @Test
+    public void retireKeepsTheFiveBucketIdentityAcrossReregistration() {
+        FakePlatform platform = new FakePlatform();
+        platform.loaded.add(Long.valueOf(key(0, 0)));
+        ChunkSupply supply = new ChunkSupply(platform, 0, 3, 0, 3, new FakeClock());
+
+        Assert.assertEquals(ChunkSupply.Conclusion.READY, supply.demand(0, 0).conclusion());
+        supply.release(0, 0);
+        supply.retire(0, 0);
+        ChunkSupply.Snapshot retired = supply.snapshot();
+        Assert.assertEquals(1L, retired.retired());
+        Assert.assertEquals("退休把这一列从 ready 桶搬走", 0L, retired.ready());
+        assertFiveBuckets(retired);
+
+        // 重登记：列从 retired 取回，按新需求重新走一遍（这里仍在内存，当场 READY）
+        ChunkSupply.Demand again = supply.demand(0, 0);
+        Assert.assertEquals(ChunkSupply.Conclusion.READY, again.conclusion());
+        ChunkSupply.Snapshot reregistered = supply.snapshot();
+        Assert.assertEquals("重登记必须把列从 retired 取回，不得与其它桶重复计数", 0L, reregistered.retired());
+        Assert.assertEquals(1L, reregistered.ready());
+        assertFiveBuckets(reregistered);
+    }
+
+    /** 五桶和式只是派生量（waiting 由其余桶减出），只能与"落在具体桶上"的断言一起用。 */
+    private static void assertFiveBuckets(ChunkSupply.Snapshot snapshot) {
+        Assert.assertEquals("五桶之和必须恒等于总列数", snapshot.total(),
+            snapshot.ready() + snapshot.loading() + snapshot.waiting() + snapshot.failed() + snapshot.retired());
+        Assert.assertTrue("任何一桶都不可能为负", snapshot.ready() >= 0L && snapshot.loading() >= 0L
+            && snapshot.waiting() >= 0L && snapshot.failed() >= 0L && snapshot.retired() >= 0L);
+    }
+
     // ---------- 超时与重试 ----------
 
     /** 超时必须存在：否则一个卡住的加载会让作业永远停在「正在准备」。 */
@@ -987,24 +1079,26 @@ public class ChunkSupplyTest {
      */
     @Test
     public void bookkeepingCheckFlagsEveryNegativeCounter() {
-        Assert.assertTrue("全部非负才算一致", ChunkSupply.bookkeepingIsConsistent(1L, 2L, 3L, 4L));
-        Assert.assertTrue("全零也一致", ChunkSupply.bookkeepingIsConsistent(0L, 0L, 0L, 0L));
+        Assert.assertTrue("全部非负才算一致", ChunkSupply.bookkeepingIsConsistent(1L, 2L, 3L, 4L, 5L));
+        Assert.assertTrue("全零也一致", ChunkSupply.bookkeepingIsConsistent(0L, 0L, 0L, 0L, 0L));
 
         Assert.assertFalse("已就绪桶为负必须被抓住（这正是 F79-1 的形态：undecided 恰为 0）",
-            ChunkSupply.bookkeepingIsConsistent(-1L, 0L, 2L, 0L));
+            ChunkSupply.bookkeepingIsConsistent(-1L, 0L, 2L, 0L, 0L));
         Assert.assertFalse("正在准备桶为负必须被抓住",
-            ChunkSupply.bookkeepingIsConsistent(0L, -1L, 0L, 1L));
+            ChunkSupply.bookkeepingIsConsistent(0L, -1L, 0L, 0L, 1L));
         Assert.assertFalse("失败桶为负必须被抓住",
-            ChunkSupply.bookkeepingIsConsistent(0L, 0L, -1L, 1L));
+            ChunkSupply.bookkeepingIsConsistent(0L, 0L, -1L, 0L, 1L));
+        Assert.assertFalse("退休桶为负必须被抓住（2B 新增第五桶同样逐项判非负）",
+            ChunkSupply.bookkeepingIsConsistent(0L, 0L, 0L, -1L, 1L));
         Assert.assertFalse("未轮到为负必须被抓住",
-            ChunkSupply.bookkeepingIsConsistent(1L, 1L, 1L, -1L));
+            ChunkSupply.bookkeepingIsConsistent(1L, 1L, 1L, 0L, -1L));
     }
 
     /**
      * 记账出错时快照必须把负数夹到 0，<b>且和式仍成立</b>。
      *
      * <p>两个断言缺一不可。第 81 路 F81-3 实测：只夹取、不重算派生量的话，注入 {@code readyCount = -1}
-     * 会让「四类之和 == total」破掉（旧式得 64、逐项夹得 65）——而那条和式是 {@link ChunkSupply.Snapshot}
+     * 会让「各桶之和 == total」破掉（旧式得 64、逐项夹得 65）——而那条和式是 {@link ChunkSupply.Snapshot}
      * 自己承诺的口径。</p>
      *
      * <p><b>三项都要注入</b>：只注入 ready 时，「只夹 ready 一项」的变异也能存活（第 81 路 M5 实测），
@@ -1012,7 +1106,7 @@ public class ChunkSupplyTest {
      */
     @Test
     public void snapshotClampsEveryNegativeCounterAndKeepsTheSum() throws Exception {
-        for (String field : new String[] { "readyCount", "loadingCount", "failedCount" }) {
+        for (String field : new String[] { "readyCount", "loadingCount", "failedCount", "retiredCount" }) {
             ChunkSupply supply = supply(new FakePlatform(), new FakeClock());
             long total = supply.snapshot().total();
 
@@ -1024,9 +1118,11 @@ public class ChunkSupplyTest {
 
             ChunkSupply.Snapshot snapshot = supply.snapshot();
             Assert.assertTrue(field + " 为负时必须夹到非负", snapshot.ready() >= 0L
-                && snapshot.loading() >= 0L && snapshot.waiting() >= 0L && snapshot.failed() >= 0L);
+                && snapshot.loading() >= 0L && snapshot.waiting() >= 0L && snapshot.failed() >= 0L
+                && snapshot.retired() >= 0L);
             Assert.assertEquals("夹取之后和式仍必须等于总列数（" + field + " 为负）",
-                total, snapshot.ready() + snapshot.loading() + snapshot.waiting() + snapshot.failed());
+                total, snapshot.ready() + snapshot.loading() + snapshot.waiting() + snapshot.failed()
+                    + snapshot.retired());
         }
     }
 

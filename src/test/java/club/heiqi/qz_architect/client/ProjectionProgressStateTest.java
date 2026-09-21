@@ -72,27 +72,27 @@ public class ProjectionProgressStateTest {
             row(1L, ProjectionState.BUILDING, FILL_RUN),
             row(2L, ProjectionState.BUILDING, FILL_RUN)), nextRevision()));
         state.select(1L);
-        RunSnapshot first = fillFrame(1L, FILL_RUN, ProgressStage.SNAPSHOT, 2);
+        RunSnapshot first = fillFrame(1L, FILL_RUN, ProgressStage.FINALIZE, 2);
         assertTrue(state.receive(first, 10, 100));
         state.requested(1L);
         // 拒绝回执没有运行身份：它回答"你这次请求没被接下"，不是"当前运行结束了"
         assertFalse(state.receipt(Receipt.operated(Operation.FILL, Status.STATE_NOT_ALLOWED, 1L)));
         assertSame(first, state.reading());
         // 服务端又发布了一份读数：新的观测修订号 + 新的信封序号。重复投递同一份读数不再算新事实
-        assertTrue(state.receive(fillFrame(1L, FILL_RUN, ProgressStage.SNAPSHOT, 3), 11, 200));
+        assertTrue(state.receive(fillFrame(1L, FILL_RUN, ProgressStage.FINALIZE, 3), 11, 200));
         // 切到另一个投影：状态归投影，切走不会抹掉投影 1 的事实
         state.select(2L);
         assertNotSame(first, state.reading());
-        assertTrue(state.receive(fillFrame(1L, FILL_RUN, ProgressStage.SNAPSHOT, 4), 12, 300));
+        assertTrue(state.receive(fillFrame(1L, FILL_RUN, ProgressStage.FINALIZE, 4), 12, 300));
         state.select(1L);
-        assertTrue(state.receive(fillFrame(1L, FILL_RUN, ProgressStage.SNAPSHOT, 5), 13, 500));
+        assertTrue(state.receive(fillFrame(1L, FILL_RUN, ProgressStage.FINALIZE, 5), 13, 500));
         // 档位离开在途：读数作废，且该运行的帧不再被接受
         state.updateView(view(ProjectionState.COMPLETE, FILL_RUN));
         assertNull(state.reading());
-        assertFalse(state.receive(fillFrame(1L, FILL_RUN, ProgressStage.SNAPSHOT, 6), 14, 600));
+        assertFalse(state.receive(fillFrame(1L, FILL_RUN, ProgressStage.FINALIZE, 6), 14, 600));
         state.clear();
         assertNull(state.reading());
-        assertFalse(state.receive(fillFrame(1L, FILL_RUN, ProgressStage.SNAPSHOT, 7), 16, 900));
+        assertFalse(state.receive(fillFrame(1L, FILL_RUN, ProgressStage.FINALIZE, 7), 16, 900));
     }
 
     @Test
@@ -111,7 +111,7 @@ public class ProjectionProgressStateTest {
         assertFalse(state.receive(reading, 100, expired));
         assertTrue(state.isStale(expired));
         assertSame(reading, state.reading());
-        assertFalse(state.receive(fillFrame(1L, FILL_RUN, ProgressStage.SNAPSHOT, 9), 99, expired));
+        assertFalse(state.receive(fillFrame(1L, FILL_RUN, ProgressStage.FINALIZE, 9), 99, expired));
         // 同一份读数（同一观测修订号）重投**不刷新时效**：它没有带来任何新信息。
         // 真正的心跳是服务端又发布了一份新读数
         assertFalse(state.receive(reading, 101, expired));
@@ -156,15 +156,15 @@ public class ProjectionProgressStateTest {
         ProjectionProgressState state = new ProjectionProgressState();
         state.select(1L);
         state.updateView(view(ProjectionState.BUILDING, FILL_RUN));
-        RunSnapshot reading = fillFrame(1L, FILL_RUN, ProgressStage.SNAPSHOT, 0);
+        RunSnapshot reading = fillFrame(1L, FILL_RUN, ProgressStage.FINALIZE, 0);
         assertTrue(state.receive(reading, Integer.MAX_VALUE, 0));
-        assertTrue(state.receive(fillFrame(1L, FILL_RUN, ProgressStage.SNAPSHOT, 1), 0, 1));
+        assertTrue(state.receive(fillFrame(1L, FILL_RUN, ProgressStage.FINALIZE, 1), 0, 1));
         assertFalse(state.receive(reading, Integer.MAX_VALUE, 2));
         state.clear();
         state.select(1L);
         // 重连之后可靠视图重建这次运行：新世代的序号水位从 0 重新开始
         state.updateView(view(ProjectionState.BUILDING, FILL_RUN));
-        assertTrue(state.receive(fillFrame(1L, FILL_RUN, ProgressStage.SNAPSHOT, 2), 0, 3));
+        assertTrue(state.receive(fillFrame(1L, FILL_RUN, ProgressStage.FINALIZE, 2), 0, 3));
     }
 
     /** astra 探针：旧终态帧迟到，把新运行的读数清掉（修复前 {@code old_terminal_clears_new_run}）。 */

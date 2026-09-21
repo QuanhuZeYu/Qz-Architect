@@ -11,6 +11,7 @@ import java.io.File;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.List;
 
 import org.junit.Test;
@@ -170,26 +171,26 @@ public class ProjectionModelTest {
     }
 
     /**
-     * <b>旧版本（没有材料清单那一段）的存档必须照旧读得回来</b>。
+     * <b>VERSION 0（没有材料清单那一段）的旧格式存档必须被拒绝，且原始文件原样留在磁盘上。</b>
      *
-     * <p>投影是玩家资产，存档格式只做加法：{@code VERSION 1} 在容器表之后追加了清单表，
-     * {@code VERSION 0} 的文件里没有这一段。这里按 v0 的字节布局合成一份最小存档——布局就是契约本身，
-     * 因此这条用例与实现的字段顺序耦合是<b>故意的</b>（顺序变了它就必须一起改，而那正是要拦住的改动）。</p>
+     * <p>本用例原名 {@code codecReadsVersionZeroFilesWithoutManifest}（断言 v0 照旧读得回来）；
+     * Q21 裁定<b>就地改写为反向拒收</b>、不删除——"拒绝旧档"是新防线，必须有用例承接。H5 不承认旧格式：
+     * v0 不加载、不补算、不迁移、不删除。</p>
+     *
+     * <p>拒绝原因是<b>版本</b>而不是损坏，因此抛特有类型并携带实际版本；存储层据此保留原路径而不是走隔离
+     * 改名。这里把字节写进真实投影目录走完整链路：不加载 + 原路径字节保留 + 无隔离件 + 日志四要素。</p>
      */
     @Test
-    public void codecReadsVersionZeroFilesWithoutManifest() throws Exception {
-        Projection decoded = ProjectionCodec.decode(versionZeroFile());
-
-        assertEquals(5L, decoded.getId());
-        assertEquals("owner", decoded.getOwnerId());
-        assertEquals(0, decoded.getOriginY());
-        assertEquals("容器内容必须照旧读回",
-            7L, decoded.getBuffer().amountOf(new MaterialKey("minecraft:stone", 0, null)));
-        assertTrue("v0 里没有清单：读出来必须是空的（第一次填充会重新算出来并写回）",
-            decoded.getManifest().isEmpty());
+    public void codecRejectsVersionZeroFilesWithoutManifest() throws Exception {
+        assertVersionRejectedInPlace(temporaryDirectory(), "5.qzproj", versionZeroFile(), 0);
     }
 
-    /** 按 {@code VERSION 0} 的布局合成一份最小存档（字段顺序与 {@link ProjectionCodec} 的 v0 分支一一对应）。 */
+    /**
+     * 按 {@code VERSION 0} 的布局合成一份旧格式存档（字段顺序与当时的布局一一对应）。
+     *
+     * <p>现在它只作为"必须被拒绝的旧档样本"：与实现字段顺序的耦合仍是<b>故意的</b>——本版本不再有 v0 分支，
+     * 这份样本证明拒绝发生在读任何字段之前（版本字节即判据），而不需要 v0 的布局再能读通。</p>
+     */
     private static byte[] versionZeroFile() throws Exception {
         java.io.ByteArrayOutputStream bytes = new java.io.ByteArrayOutputStream(128);
         java.io.DataOutputStream output = new java.io.DataOutputStream(bytes);
@@ -285,30 +286,40 @@ public class ProjectionModelTest {
     }
 
     /**
-     * v1 文件（有材料清单、没有世界范围）必须照旧读得出来，而且范围是<b>未知</b>。
+     * <b>当前版本允许"算不出世界范围"</b>：{@code hasBox == 0} 落盘后必须原样往返成 {@code null}。
      *
-     * <p>只断言「锚点还是文件里那一个」抓不住版本判断写错：范围段读错位置时锚点根本没被碰过，照样相等。
-     * 判据写成 {@code >=} 时这条用例确实会红，但<b>红在 {@code decode} 抛异常</b>——多读走的那 25 字节
-     * 凑出的尺寸有一个是 0，被 {@code PlacementBounds.at} 拒绝，老档案因此会被判损坏并隔离，
-     * 下面那句 {@code assertNull} 根本走不到。所以这里同时断变换矩阵原样读回：那是唯一不靠异常兜底、
-     * 能区分「位置读对了但内容读错了」的断言。</p>
+     * <p>缺框是当前格式域内的合法状态（蓝图读不回来 / 受理时未算出），与旧档无关。若把它判成损坏，
+     * 一份合法的当前投影会被隔离改名——这正是这条用例拦住的反向错误（旧兼容分支删除后最容易踩的就是它）。</p>
      */
     @Test
-    public void versionOneFilesStillLoadWithAnUnknownWorldBox() throws Exception {
-        byte[] v1 = withoutBox(ProjectionCodec.encode(sampleWithBounds()));
+    public void theWorldBoxMayBeUnknownInTheCurrentVersion() throws Exception {
+        Projection decoded = ProjectionCodec.decode(ProjectionCodec.encode(sample()));
 
-        Projection decoded = ProjectionCodec.decode(v1);
-
+        assertNull("hasBox=0 必须原样往返成未知，而不是被当成损坏", decoded.getBounds());
         assertEquals(1L, decoded.getId());
         assertEquals(10, decoded.getOriginX());
         assertEquals(64, decoded.getOriginY());
         assertEquals(-20, decoded.getOriginZ());
-        assertNull("v1 里没有世界范围，只能是未知", decoded.getBounds());
         assertArrayEquals(
             OrthogonalTransform.quarterTurnX().toByteArray(), decoded.getTransform().toByteArray());
     }
 
-    /** 把 v2 存档剥成 v1：去掉世界范围段、版本号改回 1，其余字节原样（含容器表与清单表）。 */
+    /**
+     * <b>v1 文件（有材料清单、没有世界范围）必须被拒绝，并报出它自己的版本号。</b>
+     *
+     * <p>本用例原名 {@code versionOneFilesStillLoadWithAnUnknownWorldBox}（断言 v1 照旧读得出来、
+     * 范围未知）；Q21 裁定就地改写为反向拒收、不删除。v1 与 v0 只差版本字节，因此与上面那条共用同一条
+     * 拒绝链——它多证明一件事：<b>不能把"当前版本也允许缺框"当成"v1 可以读"</b>，缺框合法的前提是版本
+     * 已经是当前版本。</p>
+     */
+    @Test
+    public void versionOneFilesAreRejectedWithTheirActualVersion() throws Exception {
+        byte[] v1 = withoutBox(ProjectionCodec.encode(sampleWithBounds()));
+
+        assertVersionRejectedInPlace(temporaryDirectory(), "1.qzproj", v1, 1);
+    }
+
+    /** 把 v2 存档剥成一份真实的 v1 文件：去掉世界范围段、版本号改回 1，其余字节原样（含容器表与清单表）。 */
     private static byte[] withoutBox(byte[] encoded) {
         int at = 4 + 1 + 8;
         at += 2 + textLength(encoded, at);
@@ -419,7 +430,99 @@ public class ProjectionModelTest {
         assertTrue(ProjectionStore.loadAll(null).isEmpty());
     }
 
+    /**
+     * <b>被拒版本的文件仍占用它的 id（Q11，阻断级）。</b>
+     *
+     * <p>H5 拒档留在原路径却不进"成功加载"集合；若新 id 只由成功加载的投影推算，新建的同 id 投影会以
+     * {@code REPLACE_EXISTING} 覆盖那份承诺不动的存档。占用判据只看文件名：{@code <数字>.qzproj} 计入，
+     * {@code foo.qzproj}（非数字）、{@code <id>.qzproj.broken-*}（隔离件）与 {@code <id>.qzproj.tmp}
+     * （残留临时件）都不计入——隔离后原路径已空出，id 可安全复用。</p>
+     */
+    @Test
+    public void storeCountsEveryProjectionFileNameAsOccupied() throws Exception {
+        File world = temporaryDirectory();
+        Path directory = ProjectionStore.directoryOf(world);
+        Files.createDirectories(directory);
+        // 被拒版本的旧档：内容一个字节都不合法，但文件名仍占着 id 7
+        Files.write(directory.resolve("7.qzproj"), versionZeroFile());
+        // 非数字前缀：按损坏类处理，不计入占用
+        Files.write(directory.resolve("foo.qzproj"), new byte[] { 1, 2, 3 });
+        // 隔离件与残留临时件都不以 .qzproj 结尾，不计入
+        Files.write(directory.resolve("9.qzproj.tmp"), new byte[] { 1, 2, 3 });
+        Files.write(directory.resolve("10.qzproj.broken-20240101-000000"), new byte[] { 1, 2, 3 });
+
+        assertEquals("只有 7.qzproj 是合法名", 1, ProjectionStore.occupiedIds(world).size());
+        assertTrue(ProjectionStore.occupiedIds(world).contains(Long.valueOf(7L)));
+        assertEquals("highest 必须取到被拒档的 id", 7L, ProjectionStore.highestOccupiedId(world));
+        assertTrue("分配 id 的路径兜底必须能看见被拒档", ProjectionStore.exists(world, 7L));
+        assertFalse(ProjectionStore.exists(world, 8L));
+        assertTrue("没有世界目录时占用集为空", ProjectionStore.occupiedIds(null).isEmpty());
+        assertEquals(0L, ProjectionStore.highestOccupiedId(null));
+        assertFalse(ProjectionStore.exists(null, 1L));
+    }
+
     // ------------------------------------------------------------------ 工具
+
+    /**
+     * 走一遍旧格式的完整拒绝链：写入 {@code <文件名>}、装载，断言不加载、原路径字节保留、无隔离件，
+     * 且日志含 id / 实际版本 / 当前支持版本 / 处置指引。v0 与 v1 两条用例共用（它们只差版本字节）。
+     */
+    private static void assertVersionRejectedInPlace(
+        File world, String fileName, byte[] bytes, int expectedVersion) throws Exception {
+        UnsupportedProjectionVersionException rejected = assertThrows(
+            UnsupportedProjectionVersionException.class, () -> ProjectionCodec.decode(bytes));
+        assertEquals("特有异常必须携带文件里读到的实际版本", expectedVersion, rejected.getActualVersion());
+        assertEquals("特有异常必须携带当前支持的版本", 2, rejected.getSupportedVersion());
+
+        Path directory = ProjectionStore.directoryOf(world);
+        Files.createDirectories(directory);
+        Path file = directory.resolve(fileName);
+        Files.write(file, bytes);
+
+        List<Projection> loaded;
+        CapturedWarnings warnings = CapturedWarnings.attach();
+        try {
+            loaded = ProjectionStore.loadAll(world);
+        } finally {
+            warnings.detach();
+        }
+
+        assertTrue("被拒版本的文件不得进入投影表", loaded.isEmpty());
+        assertTrue("被拒版本的文件必须保留原路径（不改名、不隔离）", Files.exists(file));
+        assertArrayEquals("被拒版本的文件字节必须一个都不少", bytes, Files.readAllBytes(file));
+        assertFalse("版本不符不是损坏，不得产生 .broken- 隔离件", hasQuarantinedFile(directory));
+
+        String perFile = firstMessageContaining(warnings.messages, "was NOT loaded");
+        assertTrue("WARN 必须报出投影 id（文件名）：" + perFile, perFile.contains(fileName));
+        assertTrue("WARN 必须报出实际版本：" + perFile, perFile.contains("version " + expectedVersion));
+        assertTrue("WARN 必须报出当前支持版本：" + perFile,
+            perFile.contains("version " + rejected.getSupportedVersion()));
+        assertTrue("WARN 必须自带可操作处置指引：" + perFile,
+            perFile.contains("move it out of the projections directory"));
+        String summary = firstMessageContaining(warnings.messages, "Refused 1 blueprint projection file");
+        assertTrue("汇总拒绝记录必须能对应到文件：" + summary, summary.contains(fileName));
+        assertTrue("汇总拒绝记录必须带版本：" + summary, summary.contains("version " + expectedVersion));
+    }
+
+    private static boolean hasQuarantinedFile(Path directory) throws IOException {
+        try (java.nio.file.DirectoryStream<Path> stream = Files.newDirectoryStream(directory)) {
+            for (Path path : stream) {
+                if (path.getFileName().toString().contains(".broken-")) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private static String firstMessageContaining(List<String> messages, String needle) {
+        for (String message : messages) {
+            if (message.contains(needle)) {
+                return message;
+            }
+        }
+        throw new AssertionError("没有找到包含「" + needle + "」的日志：" + messages);
+    }
 
     private static Projection sample() {
         return new Projection(
@@ -447,5 +550,42 @@ public class ProjectionModelTest {
 
     private static File temporaryDirectory() throws Exception {
         return Files.createTempDirectory("projection-model").toFile();
+    }
+
+    /**
+     * 抓 {@code qz_architect} 这一个 logger 的 WARN 消息（log4j2，本仓日志实现）。
+     *
+     * <p>与 {@code ChunkSupplyTest} 的同名夹具同一条理由：只挂一个内存 Appender 并在 finally 里摘掉，
+     * logger 是进程级单例，夹具必须自己保证不污染其它用例。</p>
+     */
+    private static final class CapturedWarnings extends org.apache.logging.log4j.core.appender.AbstractAppender {
+
+        private final List<String> messages = new ArrayList<String>();
+
+        private CapturedWarnings() {
+            super("qz-test-capture", null, null);
+        }
+
+        @Override
+        public void append(org.apache.logging.log4j.core.LogEvent event) {
+            messages.add(event.getMessage().getFormattedMessage());
+        }
+
+        private static CapturedWarnings attach() {
+            CapturedWarnings appender = new CapturedWarnings();
+            appender.start();
+            coreLogger().addAppender(appender);
+            return appender;
+        }
+
+        private void detach() {
+            coreLogger().removeAppender(this);
+            stop();
+        }
+
+        private static org.apache.logging.log4j.core.Logger coreLogger() {
+            return (org.apache.logging.log4j.core.Logger) org.apache.logging.log4j.LogManager
+                .getLogger(club.heiqi.qz_architect.QzArchitect.MODID);
+        }
     }
 }

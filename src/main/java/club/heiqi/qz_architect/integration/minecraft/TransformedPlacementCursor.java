@@ -9,13 +9,14 @@ import club.heiqi.qz_architect.blueprint.model.BlueprintState;
 import club.heiqi.qz_architect.blueprint.model.TileEntityData;
 import club.heiqi.qz_architect.blueprint.placement.BlueprintStateCursor;
 import club.heiqi.qz_architect.blueprint.placement.PlacementCursorSource;
+import club.heiqi.qz_architect.blueprint.placement.PlacementGroupSource;
 import club.heiqi.qz_architect.blueprint.placement.PlacementSlot;
 import club.heiqi.qz_architect.blueprint.transform.OrthogonalTransform;
 import club.heiqi.qz_architect.blueprint.transform.TransformedDimensions;
 import club.heiqi.qz_architect.integration.minecraft.LegacyBlockStateAdapter.TransformResult;
 
 /** Target-canonical random access over an original blueprint and a Qz orthogonal transform. */
-public final class TransformedPlacementCursor implements PlacementCursorSource {
+public final class TransformedPlacementCursor implements PlacementCursorSource, PlacementGroupSource {
 
     private final BlueprintStateCursor source;
     private final BlueprintHeader sourceHeader;
@@ -86,6 +87,62 @@ public final class TransformedPlacementCursor implements PlacementCursorSource {
         return result.isSupported()
             ? PlacementSlot.supported(result.getState(), result.getTileEntityData())
             : PlacementSlot.unsupported();
+    }
+
+    /**
+     * {@inheritDoc}
+     *
+     * <p><b>显式 kind 白名单</b>（Q14）：只有门 / 双层植物 / 床会给出偏移；活塞（含伸出底座与活塞头）
+     * 一律返回 null。判据来自 {@link LegacyBlockStateAdapter#finiteGroupPartnerOffset}，<b>不</b>复用
+     * {@code compositePartnerOffset != null}——那会把必然整组失败的活塞收进有限组。</p>
+     *
+     * <p>返回的是<b>目标局部坐标</b>下的偏移：源偏移经正向正交变换即可（正交变换只改朝向与轴序，
+     * 不改成员数）。</p>
+     */
+    @Override
+    public int[] targetPartnerOffset(long linearIndex) throws IOException {
+        long[] sourcePosition = sourcePosition(linearIndex);
+        BlueprintState sourceState = source.getState(
+            sourcePosition[0], sourcePosition[1], sourcePosition[2]);
+        int[] sourceOffset = stateAdapter.finiteGroupPartnerOffset(sourceState);
+        if (sourceOffset == null) {
+            return null;
+        }
+        long[] target = transformPosition(linearIndex);
+        long[] partnerTarget = transform.transformPosition(
+            sourcePosition[0] + sourceOffset[0],
+            sourcePosition[1] + sourceOffset[1],
+            sourcePosition[2] + sourceOffset[2],
+            sourceHeader.getSizeX(),
+            sourceHeader.getSizeY(),
+            sourceHeader.getSizeZ());
+        return new int[] {
+            (int) (partnerTarget[0] - target[0]),
+            (int) (partnerTarget[1] - target[1]),
+            (int) (partnerTarget[2] - target[2])
+        };
+    }
+
+    @Override
+    public boolean isCanonicalAnchor(long linearIndex) throws IOException {
+        long[] sourcePosition = sourcePosition(linearIndex);
+        BlueprintState sourceState = source.getState(
+            sourcePosition[0], sourcePosition[1], sourcePosition[2]);
+        return stateAdapter.isCanonicalGroupAnchor(sourceState);
+    }
+
+    private long[] sourcePosition(long linearIndex) {
+        return transform.inversePosition(
+            localX(linearIndex),
+            localY(linearIndex),
+            localZ(linearIndex),
+            sourceHeader.getSizeX(),
+            sourceHeader.getSizeY(),
+            sourceHeader.getSizeZ());
+    }
+
+    private long[] transformPosition(long linearIndex) {
+        return new long[] { localX(linearIndex), localY(linearIndex), localZ(linearIndex) };
     }
 
     private boolean hasCompletePair(

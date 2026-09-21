@@ -24,6 +24,7 @@ import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.RunIdentity;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.RunSnapshot;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.RunWait;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.ProgressStage;
+import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.RunPhase;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.Status;
 import club.heiqi.qz_architect.server.ServerProjectionRegistry.ProjectionJob;
 import club.heiqi.qz_architect.server.ServerProjectionRegistry.ProjectionSettled;
@@ -749,7 +750,8 @@ final class MovingJob implements ProjectionJob {
             forceTerminalStage();
         }
         try {
-            settled.settled(status, movedBlocks, failureDetail);
+            settled.settled(status, status == Status.SUCCESS ? RunPhase.DONE : RunPhase.FAILED,
+                movedBlocks, failureDetail);
         } catch (RuntimeException | LinkageError failure) {
             QzArchitect.LOG.error("Could not report the terminal state of the move for projection "
                 + projection.getId() + " (" + status + ")", failure);
@@ -822,7 +824,8 @@ final class MovingJob implements ProjectionJob {
         QzArchitect.LOG.warn("{} aborted by a new operation for projection {}; the swept/moved part"
             + " has been restored", new Object[] { getClass().getSimpleName(),
                 Long.valueOf(projection.getId()) });
-        return buildNotice(failed);
+        // 被接管：还原完整 = INTERRUPTED（世界已还原成接管前事实），还原不完整 = FAILED（如实报告）
+        return buildNotice(failed, failed ? RunPhase.FAILED : RunPhase.INTERRUPTED);
     }
 
     @Override
@@ -838,7 +841,7 @@ final class MovingJob implements ProjectionJob {
     }
 
     @Override
-    public void closeLedger() {
+    public void releaseResources() {
         try {
             originals.close();
         } catch (IOException failure) {
@@ -877,34 +880,23 @@ final class MovingJob implements ProjectionJob {
             QzArchitect.LOG.error("Server-stop move rollback for projection {} was incomplete",
                 Long.valueOf(projection.getId()));
         }
-        return new RollbackNotice(
-            player.getCommandSenderName(),
-            projection.getDimension(),
-            sourceBounds.minX(),
-            sourceBounds.minY(),
-            sourceBounds.minZ(),
-            sourceBounds.maxX(),
-            sourceBounds.maxY(),
-            sourceBounds.maxZ(),
-            movedBlocks,
-            failed,
-            System.currentTimeMillis());
+        // 停机：还原完整 = CANCELLED（放弃，世界未被改坏），还原不完整 = FAILED
+        return buildNotice(failed, failed ? RunPhase.FAILED : RunPhase.CANCELLED);
     }
 
     /**
-     * 停机回滚中途抛出时的兜底留痕：{@code incomplete=true}（P3 修复要点）。
+     * 停机回滚中途抛出时的兜底留痕：如实标记"回滚不完整"（P3 修复要点）。
      *
      * <p>走到这里说明已经可能改过世界、又没走完还原，作业没有正常留痕。旧实现返回
-     * {@code buildNotice(false)}，于是"回滚途中抛异常、状态未知"会被当成"回滚完整"告知玩家
-     *（注册表按 {@code isIncomplete()} 选文案）。</p>
+     * {@code buildNotice(false)}，于是"回滚途中抛异常、状态未知"会被当成"回滚完整"告知玩家。</p>
      */
     @Override
     public RollbackNotice incompleteRollbackNotice() {
-        return buildNotice(true);
+        return buildNotice(true, RunPhase.FAILED);
     }
 
-    /** 构造一条留痕（停机回滚、接管中止与兜底都走这里，口径一致）。 */
-    private RollbackNotice buildNotice(boolean incomplete) {
+    /** 构造一条作业结果告知（停机回滚、接管中止与兜底都走这里，口径一致）。 */
+    private RollbackNotice buildNotice(boolean incomplete, RunPhase phase) {
         return new RollbackNotice(
             player.getCommandSenderName(),
             projection.getDimension(),
@@ -915,7 +907,10 @@ final class MovingJob implements ProjectionJob {
             sourceBounds.maxY(),
             sourceBounds.maxZ(),
             movedBlocks,
-            incomplete,
+            incomplete ? RollbackNotice.Kind.ROLLBACK_INCOMPLETE : RollbackNotice.Kind.ROLLBACK_COMPLETE,
+            Operation.MOVE,
+            phase,
+            null,
             System.currentTimeMillis());
     }
 }

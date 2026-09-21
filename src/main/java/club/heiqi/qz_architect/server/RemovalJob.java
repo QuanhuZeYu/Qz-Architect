@@ -13,7 +13,6 @@ import club.heiqi.qz_architect.blueprint.placement.PlacementBounds;
 import club.heiqi.qz_architect.blueprint.placement.PlacementSlot;
 import club.heiqi.qz_architect.blueprint.placement.ScopedPlacementCursor;
 import club.heiqi.qz_architect.blueprint.projection.MaterialBuffer;
-import club.heiqi.qz_architect.blueprint.projection.MaterialKey;
 import club.heiqi.qz_architect.blueprint.projection.Projection;
 import club.heiqi.qz_architect.blueprint.projection.ProjectionState;
 import club.heiqi.qz_architect.integration.minecraft.BlockIdentityResolver;
@@ -32,6 +31,7 @@ import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.RunIdentity;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.RunSnapshot;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.RunWait;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.ProgressStage;
+import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.RunPhase;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.Status;
 import club.heiqi.qz_architect.server.ServerProjectionRegistry.PersistSink;
 import club.heiqi.qz_architect.server.ServerProjectionRegistry.ProjectionJob;
@@ -469,10 +469,11 @@ final class RemovalJob implements ProjectionJob {
      * 在这里按精确堆身份并账后原样返还（第 58 路 I2 之前它们被静默销毁——摘 TE 后原版
      * {@code breakBlock} 拿不到 TE）。</p>
      *
-     * <p><b>先对账再发</b>：容器只在建造成功收口时被扣。中止（取消 / 再编辑）与失败回滚路径上，
-     * 已经建成的那批方块的材料账<b>还挂在容器里</b>，而清扫又把它们的成本算了一遍——两份都发就是
-     * 同一批材料发两遍。{@link #reconcileRefund} 负责把这两份并成一份，容器剩下的余额也一并返还
-     *（投影马上要从表里消失，留着就是销毁）。</p>
+     * <p><b>退还输入（2B H4 / Q22）</b>：本次应发的材料责任 = <b>容器未消费余额（available）</b>
+     * + <b>实际清扫回收（swept）</b>，容器剩下的余额照常全额返还（投影马上要从表里消失，留着就是销毁）。
+     * 旧实现的 {@code extra = max(0, 清扫成本 − 容器余额)} 差额逻辑已删除：它的正确前提是"中止成品
+     * 尚未扣款"，而 2B 的写前消费让这个前提不再成立——余额只记未消费部分，再取 max 就会少返。
+     * 已耗损（{@code lost}）不进退款；{@code dropped} 只统计真的清扫到的方块成本。</p>
      *
      * <p>DELIVER 连同并账、发放与落盘保持一次完整结算，不在逐格 deadline 的可抢占边界内；
      * 不能在缺少持久化恢复协议时仅把发放循环拆到下一 tick。</p>
@@ -483,14 +484,14 @@ final class RemovalJob implements ProjectionJob {
      * 它随投影经 {@code PersistSink} 落盘。世界落物与磁盘写无法跨介质原子，因此排序的取舍是：
      * 「谁欠、欠多少」始终留在可持久化的容器里，而「发一件 = 从容器扣一件」。</p>
      * <ol>
-     * <li><b>并账</b>：把清扫差额 {@code extra} 逐条 deposit 进容器——容器由此等于本次全部应发材料
-     *（原余额 + 差额 = {@code max(余额, 清扫成本)}，{@link #reconcileRefund} 的守恒口径不变）；</li>
+     * <li><b>并账</b>：把清扫回收 {@code extra} 逐条 deposit 进容器——容器由此等于本次全部应发材料
+     *（原余额 + 实际清扫回收，见 {@link #reconcileRefund} 的 H4 口径）；</li>
      * <li><b>落盘 ①</b>：成功之前<b>一件都不发</b>。失败即撤回并账、进普通失败回滚链（世界整份还原、
      * 容器回到调用前状态）——即「持久化失败在首次发物前完整回滚」；</li>
      * <li><b>发物 ↔ 扣账</b>：落盘 ① 成功后过点（{@link #deliverStarted}，此后不回滚世界）。逐条发放：
      * <b>发成功才</b>扣账；身份解不出（{@link MaterialIdentities#toStack} 返回 null，含精确堆指纹损坏）
      * 或世界拒收（{@code World.spawnEntityInWorld} 返回 false）的条目 <b>不扣账</b>，责任原样留在容器里。
-     * 三个来源（容器原余额、清扫差额、玩家容器内容物）都已并账进容器，发放统一经 {@code toStack}，
+     * 三个来源（容器原余额、清扫回收、玩家容器内容物）都已并账进容器，发放统一经 {@code toStack}，
      * 不再有"绕开物品注册表直通"的旁路；</li>
      * <li><b>落盘 ② → 删档</b>：发放结束后再落盘一次，把「已发的已扣、未发的仍在」固化；之后
      * {@code SUCCESS} 由注册表删档（删档仍在移出内存表之前，见
@@ -517,10 +518,10 @@ final class RemovalJob implements ProjectionJob {
      */
     private void deliver() {
         MaterialBuffer buffer = projection.getBuffer();
-        MaterialRequirements extra = reconcileRefund(dropped, buffer);
-        // 1) 并账：清扫成本里容器覆盖不到的差额并入容器责任 —— 容器由此等于本次全部应发材料
-        //（返还总量 = 容器原余额 + 差额 = max(余额, 清扫成本)，守恒口径不变）。差额原本只活在本作业的
-        // 内存里：不并账的话，落盘 ① 之后它仍不在真源上，一次发物失败就会丢。
+        MaterialRequirements extra = reconcileRefund(dropped);
+        // 1) 并账：把实际清扫回收全额并入容器责任 —— 容器由此等于本次全部应发材料
+        //（返还 = 原余额 + 实际清扫回收，H4）。清扫回收原本只活在本作业的内存里：不并账的话，
+        // 落盘 ① 之后它仍不在真源上，一次发物失败就会丢。
         for (MaterialRequirements.Entry entry : extra.entries()) {
             buffer.deposit(MaterialIdentities.keyOf(entry.getRequirement()), entry.getCount());
         }
@@ -530,7 +531,7 @@ final class RemovalJob implements ProjectionJob {
         for (ItemStack stack : containerContents) {
             buffer.deposit(MaterialIdentities.keyOf(stack), stack.stackSize);
         }
-        // 2) 落盘 ①：**一件未发之前**先把责任固化。失败 ⇒ 撤回本次全部并账（差额 + 容器内容物）、
+        // 2) 落盘 ①：**一件未发之前**先把责任固化。失败 ⇒ 撤回本次全部并账（清扫回收 + 容器内容物）、
         // 走普通失败回滚链：世界整份还原（容器连内容物一起被账本还原）、容器回到调用前状态。
         if (!persist.persist(projection)) {
             for (MaterialRequirements.Entry entry : extra.entries()) {
@@ -593,36 +594,25 @@ final class RemovalJob implements ProjectionJob {
     }
 
     /**
-     * 算出「本次清扫掉的方块成本」里<b>容器覆盖不到、需要额外发放</b>的那一部分。
+     * 本次交付的<b>清扫回收输入</b>：直接返回实际清扫到的方块成本 {@code swept}。
      *
-     * <p><b>为什么必须对账</b>：容器只在建造成功收口时被扣减（{@code withdrawMaterials}）；
-     * 中止（取消 / 再编辑）与失败回滚路径都不扣，因此"已经建成的那批方块"的材料账<b>仍挂在容器里</b>，
-     * 而清扫又按格把它们的成本累加进 {@code dropped}。两份都发 = 同一批材料发两遍——独立审查实测：
-     * 建造中止后移除投影会凭空造出一份与已建方块等量的材料。</p>
+     * <p><b>为什么不再对账（2B H4 / Q22）</b>：旧口径 {@code extra = max(0, 清扫成本 − 容器余额)}
+     * 的前提是"中止 / 再编辑 / 回滚路径上，已建方块的材料账还挂在容器里，而清扫又按格把它们的成本
+     * 算了一遍"，因此要从容器里冲抵。2B 把消费前移到安装单元的首个世界副作用之前（§4.3）：容器里
+     * 剩下的就是<b>尚未消费</b>的部分，而清扫统计的是<b>当前世界真实回收</b>的方块成本。两者是不同
+     * 事实，取 max 会在余额仍非空时少返；正确口径是相加——
+     * <b>退还 = 容器未消费余额（available）+ 实际清扫回收（swept）</b>，容器余额由交付阶段照常全额发放。</p>
      *
-     * <p><b>口径</b>：容器存量与已清扫方块成本是<b>同一批材料的两种形态</b>（后者是前者的一部分花出去
-     * 的结果），因此两者取较大者返还：容器余额照发，另发 {@code max(0, 清扫成本 − 容器存量)} 的差额。
-     * 于是返还总量 = max(容器存量, 清扫成本) ≤ 玩家实付量。</p>
+     * <p><b>本方法不改动容器</b>，也不做任何按数量/按身份的重建工作：清扫结果本身就是退还输入。
+     * {@code lost}（已耗损、回收不回来的方块）不在这里，也不进退款；{@code dropped} 只统计真的清扫到的
+     * 方块成本。它<b>不是"返还绝不超过玩家实付"的证明</b>：匹配式 REMOVE 不保证被清扫的每块都由本 run
+     * 付费——Q22 只给显式上界：退还 ≤ 容器未消费余额 + 实际清扫回收，且退还 ≥ 0。</p>
      *
-     * <p><b>本方法不改动容器</b>：余额要原样发给玩家——第一次实现写成"先从容器冲抵"，用例立刻抓到
-     * 它会把余额销毁（持有 7 个、清扫 20 个时只发 13 个）。</p>
-     *
-     * @param swept  本次清扫掉的方块成本（按身份聚合）
-     * @param buffer 投影容器（只读）
-     * @return 容器覆盖不到、需要额外发放的部分
+     * @param swept 本次实际清扫到的方块成本（按身份聚合），即本次退还的清扫回收输入
+     * @return {@code swept} 本身；调用方随后把它并入容器、随容器一起发放
      */
-    static MaterialRequirements reconcileRefund(MaterialRequirements swept, MaterialBuffer buffer) {
-        MaterialRequirements extra = new MaterialRequirements();
-        for (MaterialRequirements.Entry entry : swept.entries()) {
-            MaterialKey key = MaterialIdentities.keyOf(entry.getRequirement());
-            long held = buffer.amountOf(key);
-            long missing = (long) entry.getCount() - held;
-            if (missing > 0L) {
-                // 差额已有聚合数量，不能再逐件累加；正差额不会超过该条目的 int 数量。
-                extra.add(entry.getRequirement(), (int) missing);
-            }
-        }
-        return extra;
+    static MaterialRequirements reconcileRefund(MaterialRequirements swept) {
+        return swept;
     }
 
     /**
@@ -975,7 +965,8 @@ final class RemovalJob implements ProjectionJob {
             forceTerminalStage();
         }
         try {
-            settled.settled(status, sweptBlocks, ResultDetail.none());
+            settled.settled(status, status == Status.SUCCESS ? RunPhase.DONE : RunPhase.FAILED,
+                sweptBlocks, ResultDetail.none());
         } catch (RuntimeException | LinkageError failure) {
             QzArchitect.LOG.error("Could not report the terminal state of the removal job for projection "
                 + projection.getId() + " (" + status + ")", failure);
@@ -1049,7 +1040,8 @@ final class RemovalJob implements ProjectionJob {
         QzArchitect.LOG.warn("{} aborted by a new operation for projection {}; the swept/moved part"
             + " has been restored", new Object[] { getClass().getSimpleName(),
                 Long.valueOf(projection.getId()) });
-        return buildNotice(failed);
+        // 被接管：还原完整 = INTERRUPTED（世界已还原成接管前事实），还原不完整 = FAILED（如实报告）
+        return buildNotice(failed, failed ? RunPhase.FAILED : RunPhase.INTERRUPTED);
     }
 
     @Override
@@ -1066,7 +1058,7 @@ final class RemovalJob implements ProjectionJob {
     }
 
     @Override
-    public void closeLedger() {
+    public void releaseResources() {
         try {
             originals.close();
         } catch (IOException failure) {
@@ -1110,23 +1102,23 @@ final class RemovalJob implements ProjectionJob {
             QzArchitect.LOG.error("Server-stop removal rollback for projection {} was incomplete",
                 Long.valueOf(projection.getId()));
         }
-        return buildNotice(failed);
+        // 停机：还原完整 = CANCELLED（放弃，世界未被改坏），还原不完整 = FAILED
+        return buildNotice(failed, failed ? RunPhase.FAILED : RunPhase.CANCELLED);
     }
 
     /**
-     * 停机回滚中途抛出时的兜底留痕：{@code incomplete=true}（P3 修复要点）。
+     * 停机回滚中途抛出时的兜底留痕：如实标记"回滚不完整"（P3 修复要点）。
      *
      * <p>走到这里说明已经可能改过世界、又没走完还原，作业没有正常留痕。旧实现返回
-     * {@code buildNotice(false)}，于是"回滚途中抛异常、状态未知"会被当成"回滚完整"告知玩家
-     *（注册表按 {@code isIncomplete()} 选文案）。</p>
+     * {@code buildNotice(false)}，于是"回滚途中抛异常、状态未知"会被当成"回滚完整"告知玩家。</p>
      */
     @Override
     public RollbackNotice incompleteRollbackNotice() {
-        return buildNotice(true);
+        return buildNotice(true, RunPhase.FAILED);
     }
 
-    /** 构造一条留痕（停机回滚、接管中止与兜底都走这里，口径一致）。 */
-    private RollbackNotice buildNotice(boolean incomplete) {
+    /** 构造一条作业结果告知（停机回滚、接管中止与兜底都走这里，口径一致）。 */
+    private RollbackNotice buildNotice(boolean incomplete, RunPhase phase) {
         return new RollbackNotice(
             player.getCommandSenderName(),
             projection.getDimension(),
@@ -1137,7 +1129,10 @@ final class RemovalJob implements ProjectionJob {
             bounds.maxY(),
             bounds.maxZ(),
             sweptBlocks,
-            incomplete,
+            incomplete ? RollbackNotice.Kind.ROLLBACK_INCOMPLETE : RollbackNotice.Kind.ROLLBACK_COMPLETE,
+            Operation.REMOVE,
+            phase,
+            null,
             System.currentTimeMillis());
     }
 }

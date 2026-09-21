@@ -2,17 +2,72 @@ package club.heiqi.qz_architect.server;
 
 import java.util.Objects;
 
+import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.Operation;
+import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.RunPhase;
+
 /**
- * 一次「停服回滚」的留痕。
+ * <b>一次作业的跨会话结果告知</b>（Q17 泛化后的唯一载体）。
  *
- * <p>服务端停机时正在进行的放置作业会被同步回滚（{@code rollbackImmediatelyForServerStop}），而
- * 发起它的玩家此刻多半已经离线——只写日志的话，玩家下次进世界只会看到地形被改回去过，却不知道
- * 为什么。因此这条记录必须<b>跨会话保留</b>，在玩家下次登录时按名字匹配告知并删除。</p>
+ * <p>它回答的问题不再是"回滚做了没有"，而是"这次作业对世界做了什么处置、结果算不算数"：服务端停机或作业被
+ * 接管时，发起它的玩家此刻往往已经离线，只写日志的话玩家下次进世界只会看到地形变了样却不知道原因。因此这
+ * 条记录必须<b>跨会话保留</b>，在玩家下次登录时按名字匹配告知并删除（读写链见
+ * {@link club.heiqi.qz_architect.integration.minecraft.RollbackNoticeStore}）。</p>
  *
- * <p>范围记的是<b>作用域 AABB</b>（与事务边界同义），格数是尝试还原的格数；{@code incomplete}
- * 表示回滚链中有任何一步失败——那种情况下通知必须如实说明，不能报成「已完整回滚」。</p>
+ * <p><b>三种世界处置结论（{@link Kind}）</b>：回滚完成 / 回滚不完整 / 中断未回滚。MOVE / REMOVE 中止时确有
+ * 还原发生，前两类对它们是真话；BUILD 自 2B 起失败与停机<b>一律保留现场、不回滚</b>，因此它只会用
+ * {@link Kind#INTERRUPTED_NOT_ROLLED_BACK}。<b>不存在</b>"没有回滚事件"的第四种存储，也不为旧
+ * {@code incomplete} 布尔做兼容读——旧字节在当前格式里没有 kind，直接按缺必需字段跳过。</p>
+ *
+ * <p><b>字段契约</b>：{@link #getRestoredBlocks()} 对回滚两类是"尝试还原的格数"，对中断未回滚是"已确认装入
+ * 世界并保留的格数"——它<b>不</b>声称这些格被还原过，完整性一律由 {@link Kind} 表达，不再用裸布尔。玩家 /
+ * 维度 / 作用域 / 时间保留；{@link #getOperation()} 与 {@link #getPhase()} 是这次运行的真实操作与终态相位
+ * （{@link RunPhase#isTerminal()} 必须为真）；{@link #getStorageFailure()} 是独立的持久化健康事实（可空），
+ * 用于"安装已经完成、但终态保存不可靠"这类没有世界处置事件的告知——此时 {@link Kind#NONE}，不硬套中断。</p>
  */
 public final class RollbackNotice {
+
+    /**
+     * 世界处置结论。
+     *
+     * <p>{@link #NONE} 不是第四种存储，而是"本次没有任何世界处置事件"的显式存在标记：它只与
+     * {@link #getStorageFailure()} 一起出现（纯持久化健康告知）。NBT 里 kind 码<b>始终</b>显式写出，因此
+     * 缺字段的旧载体不会被猜成某一类。</p>
+     */
+    public enum Kind {
+        /** 本次没有世界处置事件（只携持久化健康事实）。 */
+        NONE(0),
+        /** 回滚完整完成。 */
+        ROLLBACK_COMPLETE(1),
+        /** 回滚未完整完成。 */
+        ROLLBACK_INCOMPLETE(2),
+        /** 被中断且未回滚（BUILD 停机：已写入的现场全部保留）。 */
+        INTERRUPTED_NOT_ROLLED_BACK(3);
+
+        private final int code;
+
+        Kind(int code) {
+            this.code = code;
+        }
+
+        /** @return 跨格式显式码（NBT 编解码的唯一依据） */
+        public int getCode() {
+            return code;
+        }
+
+        /**
+         * @param code 显式码
+         * @return 对应处置
+         * @throws IllegalArgumentException 未知码（调用方据此拒收该条，不得回退猜测）
+         */
+        public static Kind fromCode(int code) {
+            for (Kind kind : values()) {
+                if (kind.code == code) {
+                    return kind;
+                }
+            }
+            throw new IllegalArgumentException("Unknown job result disposition kind: " + code);
+        }
+    }
 
     private final String playerName;
     private final int dimensionId;
@@ -23,9 +78,28 @@ public final class RollbackNotice {
     private final int maxY;
     private final int maxZ;
     private final long restoredBlocks;
-    private final boolean incomplete;
+    private final Kind kind;
+    private final Operation operation;
+    private final RunPhase phase;
+    private final String storageFailure;
     private final long timestampMillis;
 
+    /**
+     * @param playerName        受影响玩家名（离线玩家按名字匹配）
+     * @param dimensionId       维度
+     * @param minX              作用域 AABB（与事务边界同义）
+     * @param minY              作用域 AABB
+     * @param minZ              作用域 AABB
+     * @param maxX              作用域 AABB
+     * @param maxY              作用域 AABB
+     * @param maxZ              作用域 AABB
+     * @param restoredBlocks    回滚两类 = 尝试还原的格数；中断未回滚 = 已确认装入并保留的格数；非负
+     * @param kind              世界处置结论（{@link Kind#NONE} 表示无世界处置事件）
+     * @param operation         本次运行的真实操作
+     * @param phase             本次运行的终态相位（必须已终态）
+     * @param storageFailure    持久化不可靠事实（可空；非空时必须非空串）
+     * @param timestampMillis   记录时间
+     */
     public RollbackNotice(
         String playerName,
         int dimensionId,
@@ -36,15 +110,28 @@ public final class RollbackNotice {
         int maxY,
         int maxZ,
         long restoredBlocks,
-        boolean incomplete,
+        Kind kind,
+        Operation operation,
+        RunPhase phase,
+        String storageFailure,
         long timestampMillis) {
         this.playerName = Objects.requireNonNull(playerName, "playerName");
         if (playerName.isEmpty()) {
-            throw new IllegalArgumentException("Rollback notice needs a player name");
+            throw new IllegalArgumentException("Notice needs a player name");
         }
         if (restoredBlocks < 0L) {
-            throw new IllegalArgumentException("Restored block count must be non-negative");
+            throw new IllegalArgumentException("Block count must be non-negative");
         }
+        this.kind = Objects.requireNonNull(kind, "kind");
+        this.operation = Objects.requireNonNull(operation, "operation");
+        this.phase = Objects.requireNonNull(phase, "phase");
+        if (!phase.isTerminal()) {
+            throw new IllegalArgumentException("Notice phase must be terminal: " + phase);
+        }
+        if (storageFailure != null && storageFailure.isEmpty()) {
+            throw new IllegalArgumentException("Storage failure detail must not be empty when present");
+        }
+        this.storageFailure = storageFailure;
         this.dimensionId = dimensionId;
         this.minX = minX;
         this.minY = minY;
@@ -53,7 +140,6 @@ public final class RollbackNotice {
         this.maxY = maxY;
         this.maxZ = maxZ;
         this.restoredBlocks = restoredBlocks;
-        this.incomplete = incomplete;
         this.timestampMillis = timestampMillis;
     }
 
@@ -91,16 +177,46 @@ public final class RollbackNotice {
     }
 
     /**
-     * @return 尝试还原的格数 = 作业在 SNAPSHOT 阶段统计的「需要改变的格数」（不是快照覆盖的作用域体积，
-     *         也不是「已确认还原」的格数；完整性看 {@link #isIncomplete()}）
+     * @return 回滚两类 = 尝试还原的格数；中断未回滚 = 已确认装入并保留的格数。它<b>不</b>表达"已还原"，
+     *         完整性/中断事实一律看 {@link #getKind()}。
      */
     public long getRestoredBlocks() {
         return restoredBlocks;
     }
 
-    /** @return 回滚链是否未完整完成 */
+    /** @return 世界处置结论 */
+    public Kind getKind() {
+        return kind;
+    }
+
+    /**
+     * @return 是否回滚未完整完成。
+     *
+     * <p>保留这个布尔是为了让 MOVE / REMOVE 的"已还原 / 不完整"判定不移位；它<b>只</b>对
+     * {@link Kind#ROLLBACK_INCOMPLETE} 为真，中断未回滚与无处置事件都不算"回滚不完整"。</p>
+     */
     public boolean isIncomplete() {
-        return incomplete;
+        return kind == Kind.ROLLBACK_INCOMPLETE;
+    }
+
+    /** @return 是否被中断且未回滚（BUILD 停机：现场保留） */
+    public boolean isInterruptedNotRolledBack() {
+        return kind == Kind.INTERRUPTED_NOT_ROLLED_BACK;
+    }
+
+    /** @return 本次运行的真实操作 */
+    public Operation getOperation() {
+        return operation;
+    }
+
+    /** @return 本次运行的终态相位 */
+    public RunPhase getPhase() {
+        return phase;
+    }
+
+    /** @return 持久化不可靠事实；{@code null} 表示没有存储故障 */
+    public String getStorageFailure() {
+        return storageFailure;
     }
 
     public long getTimestampMillis() {
@@ -124,9 +240,14 @@ public final class RollbackNotice {
             && maxY == that.maxY
             && maxZ == that.maxZ
             && restoredBlocks == that.restoredBlocks
-            && incomplete == that.incomplete
+            && kind == that.kind
+            && operation == that.operation
+            && phase == that.phase
             && timestampMillis == that.timestampMillis
-            && playerName.equals(that.playerName);
+            && playerName.equals(that.playerName)
+            && (storageFailure == null
+                ? that.storageFailure == null
+                : storageFailure.equals(that.storageFailure));
     }
 
     @Override
@@ -140,7 +261,10 @@ public final class RollbackNotice {
         result = 31 * result + maxY;
         result = 31 * result + maxZ;
         result = 31 * result + Long.hashCode(restoredBlocks);
-        result = 31 * result + (incomplete ? 1 : 0);
+        result = 31 * result + kind.hashCode();
+        result = 31 * result + operation.hashCode();
+        result = 31 * result + phase.hashCode();
+        result = 31 * result + (storageFailure == null ? 0 : storageFailure.hashCode());
         result = 31 * result + Long.hashCode(timestampMillis);
         return result;
     }
@@ -149,6 +273,7 @@ public final class RollbackNotice {
     public String toString() {
         return "RollbackNotice{player=" + playerName + ", dimension=" + dimensionId
             + ", range=(" + minX + "," + minY + "," + minZ + ")-(" + maxX + "," + maxY + "," + maxZ
-            + "), restored=" + restoredBlocks + ", incomplete=" + incomplete + "}";
+            + "), blocks=" + restoredBlocks + ", kind=" + kind + ", operation=" + operation
+            + ", phase=" + phase + ", storageFailure=" + storageFailure + "}";
     }
 }

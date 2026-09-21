@@ -29,4 +29,17 @@ public interface PlacementStateResolver {
      * @throws IOException 状态损坏，或没有插件接管且原版语义不成立
      */
     ResolvedState resolve(BlueprintState state) throws IOException;
+
+    /**
+     * <b>段内两趟（固体先、液体后）的液体判据</b>。
+     *
+     * <p>核心不写 MC 方块类名单，因此这个分类只能由平台侧回答。默认实现按"非液体"处理：不实现它的
+     * 平台不会被段内两趟改变行为。</p>
+     *
+     * @param state 已解析的目标状态
+     * @return 该目标格是否是液体
+     */
+    default boolean isLiquid(ResolvedState state) {
+        return false;
+    }
 }

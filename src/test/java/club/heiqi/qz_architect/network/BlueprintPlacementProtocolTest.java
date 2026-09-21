@@ -696,7 +696,7 @@ public class BlueprintPlacementProtocolTest {
     @Test
     public void progressPayloadIsBoundedAndCarriesTheRunIdentity() throws Exception {
         RunSnapshot snapshot = snapshot(9L, Operation.FILL.getCode(), 3L,
-            BlueprintPlacementProtocol.ProgressStage.SNAPSHOT, 512L, 4096L, RunWait.CHUNKS, 7L);
+            BlueprintPlacementProtocol.ProgressStage.FINALIZE, 512L, 4096L, RunWait.CHUNKS, 7L);
         byte[] payload = BlueprintPlacementProtocol.encodeProgressPayload(snapshot);
         assertTrue("上界是防畸形帧的硬上限",
             payload.length <= BlueprintPlacementProtocol.PROGRESS_PAYLOAD_MAX_BYTES);
@@ -708,7 +708,7 @@ public class BlueprintPlacementProtocolTest {
         assertEquals(3L, decoded.getIdentity().getAttempt());
         assertEquals(512L, decoded.getDone());
         assertEquals(4096L, decoded.getTotal());
-        assertEquals(BlueprintPlacementProtocol.ProgressStage.SNAPSHOT, decoded.getStage());
+        assertEquals(BlueprintPlacementProtocol.ProgressStage.FINALIZE, decoded.getStage());
         assertEquals(RunWait.CHUNKS, decoded.getWait());
         assertEquals(7L, decoded.getWaitedMillis());
         // 首失败只走可靠通道：可丢帧的读数里它必须是"无载荷"，绝不能悄悄带上
@@ -722,7 +722,8 @@ public class BlueprintPlacementProtocolTest {
             Operation.FILL.getCode(), 3L, BlueprintPlacementProtocol.ProgressStage.APPLY,
             2L, 10L, RunWait.NONE, 0L));
         // 布局：观测修订号 8 → 身份 24（世代 4 + 投影 8 + 操作 4 + 受理序号 8）→ 相位 32、子相位 33、
-        //      段序号 34、处理量 38、总量 46、等待原因 54、等待时长 55、计数 63（charged/placed/lost 各 8）
+        //      段序号 34（long，Q9）、处理量 42、总量 50、等待原因 58、等待时长 59、计数 67
+        //      （charged/placed/lost 各 8）、警告聚合 91（skipped 8 + warningCount 8；realtime 不带样本与故障事实）
         byte[] badPhase = payload.clone();
         badPhase[32] = (byte) 255;
         assertThrows(IOException.class, () -> BlueprintPlacementProtocol.decodeProgressPayload(badPhase));
@@ -730,14 +731,14 @@ public class BlueprintPlacementProtocolTest {
         badStage[33] = (byte) 255;
         assertThrows(IOException.class, () -> BlueprintPlacementProtocol.decodeProgressPayload(badStage));
         byte[] badWait = payload.clone();
-        badWait[54] = (byte) 255;
+        badWait[58] = (byte) 255;
         assertThrows(IOException.class, () -> BlueprintPlacementProtocol.decodeProgressPayload(badWait));
         byte[] negativeDone = payload.clone();
-        negativeDone[38] = (byte) 0x80;
+        negativeDone[42] = (byte) 0x80;
         assertThrows(IOException.class, () -> BlueprintPlacementProtocol.decodeProgressPayload(negativeDone));
         byte[] unknownCounter = payload.clone();
-        unknownCounter[63] = (byte) 0xFF;
-        unknownCounter[70] = (byte) 0xFE;
+        unknownCounter[67] = (byte) 0xFF;
+        unknownCounter[74] = (byte) 0xFE;
         assertThrows(IOException.class, () -> BlueprintPlacementProtocol.decodeProgressPayload(unknownCounter));
 
         // 构造侧同样拦：未知计数只允许 -1
@@ -991,6 +992,127 @@ public class BlueprintPlacementProtocolTest {
         assertEquals(RunCounters.UNKNOWN, decoded.getPlaced());
         assertNotEquals("未知不是 0", 0L, decoded.getPlaced());
         assertEquals(RunCounters.UNKNOWN, decoded.getLost());
+    }
+
+    /**
+     * <b>RunWarnings 的模型校验（Q8）</b>：负计数拒收；样本超过上界只截断样本、不减聚合总数；
+     * 超长文本按 UTF-8 字节截断且不切断多字节字符。
+     */
+    @Test
+    public void runWarningsModelIsBoundedAndRejectsNegativeCounters() {
+        assertThrows(IllegalArgumentException.class,
+            () -> BlueprintPlacementProtocol.RunWarnings.of(-1L, 0L, null, null));
+        assertThrows(IllegalArgumentException.class,
+            () -> BlueprintPlacementProtocol.RunWarnings.of(0L, -1L, null, null));
+
+        List<String> many = new ArrayList<String>();
+        for (int index = 0; index < BlueprintPlacementProtocol.RunWarnings.MAX_SAMPLES + 5; index++) {
+            many.add("sample-" + index);
+        }
+        BlueprintPlacementProtocol.RunWarnings bounded =
+            BlueprintPlacementProtocol.RunWarnings.of(7L, 11L, many, null);
+        assertEquals("样本被上界截断", BlueprintPlacementProtocol.RunWarnings.MAX_SAMPLES,
+            bounded.getSamples().size());
+        assertEquals("聚合总数不因样本截断而减少", 7L, bounded.getSkippedCount());
+        assertEquals(11L, bounded.getWarningCount());
+
+        StringBuilder longText = new StringBuilder();
+        for (int index = 0; index < 200; index++) {
+            longText.append('中');
+        }
+        BlueprintPlacementProtocol.RunWarnings clipped = BlueprintPlacementProtocol.RunWarnings.of(
+            1L, 1L, java.util.Arrays.asList(longText.toString()), longText.toString());
+        String sample = clipped.getSamples().get(0);
+        assertTrue("样本必须被字节上界截断", sample.getBytes(java.nio.charset.StandardCharsets.UTF_8).length
+            <= BlueprintPlacementProtocol.RunWarnings.MAX_SAMPLE_BYTES);
+        assertFalse("截断不得切断多字节字符", sample.contains("\uFFFD"));
+        assertTrue("存储故障文本同样按字节截断",
+            clipped.getStorageFailure().getBytes(java.nio.charset.StandardCharsets.UTF_8).length
+                <= BlueprintPlacementProtocol.RunWarnings.MAX_STORAGE_FAILURE_BYTES);
+        assertTrue(clipped.isPersistentlyUnreliable());
+        assertFalse("没有故障时不是不可靠",
+            BlueprintPlacementProtocol.RunWarnings.none().isPersistentlyUnreliable());
+        assertTrue(BlueprintPlacementProtocol.RunWarnings.none().isEmpty());
+    }
+
+    /**
+     * <b>可靠视图带完整 warnings（聚合 + 样本 + storageFailure），realtime 进度只带聚合两读数</b>：
+     * 可丢帧的通道不承担"必须到达"的诊断。
+     */
+    @Test
+    public void reliableChannelsCarryWarningsWhileRealtimeOnlyCarriesAggregates() throws Exception {
+        BlueprintPlacementProtocol.RunWarnings warnings = BlueprintPlacementProtocol.RunWarnings.of(
+            3L, 4L, java.util.Arrays.asList("drift at 1,64,-2"), "disk full");
+        RunSnapshot run = new RunSnapshot(new RunIdentity(EPOCH, 9L, Operation.FILL.getCode(), 3L),
+            RunPhase.COMPLETE_WITH_SKIPS, ProgressStage.VERIFY, 0L, 8L, 8L, RunWait.NONE, 0L,
+            new RunCounters(8L, 8L, 0L), warnings, ResultDetail.none(), 1L);
+        ProjectionReadout readout = new ProjectionReadout(
+            9L, "owner", ProjectionState.BUILDING, 0, 0, 64, 0, null,
+            OrthogonalTransform.identity(), null, 8L, 8L, false,
+            java.util.Collections.<ProjectionReadout.MaterialLine>emptyList(), run);
+
+        RunSnapshot shipped = BlueprintPlacementProtocol.decodeView(BlueprintPlacementProtocol.encodeView(
+            new View(java.util.Collections.singletonList(readout), 1L)))
+            .getProjections().get(0).getRun();
+        assertEquals(3L, shipped.getWarnings().getSkippedCount());
+        assertEquals(4L, shipped.getWarnings().getWarningCount());
+        assertEquals(1, shipped.getWarnings().getSamples().size());
+        assertEquals("drift at 1,64,-2", shipped.getWarnings().getSamples().get(0));
+        assertEquals("disk full", shipped.getWarnings().getStorageFailure());
+
+        RunSnapshot realtime = BlueprintPlacementProtocol.decodeProgressPayload(
+            BlueprintPlacementProtocol.encodeProgressPayload(run));
+        assertEquals(3L, realtime.getWarnings().getSkippedCount());
+        assertEquals(4L, realtime.getWarnings().getWarningCount());
+        assertTrue("realtime 不带限量样本", realtime.getWarnings().getSamples().isEmpty());
+        assertNull("realtime 不带存储故障事实", realtime.getWarnings().getStorageFailure());
+    }
+
+    /** 终态 RunOutcome 也随可靠视图携带 storageFailure，可靠查询据此答"持久化不可靠"。 */
+    @Test
+    public void terminalOutcomeCarriesStorageFailureOnTheReliablePath() throws Exception {
+        RunIdentity identity = new RunIdentity(EPOCH, 9L, Operation.FILL.getCode(), 3L);
+        RunOutcome outcome = new RunOutcome(identity, RunPhase.COMPLETE_WITH_SKIPS, Status.SUCCESS,
+            ResultDetail.none(), new RunCounters(8L, 8L, 0L),
+            BlueprintPlacementProtocol.RunWarnings.of(1L, 2L,
+                java.util.Arrays.asList("drift"), "could not persist"));
+        ProjectionReadout readout = new ProjectionReadout(
+            9L, "owner", ProjectionState.MARKED, 0, 0, 64, 0, null,
+            OrthogonalTransform.identity(), null, 8L, 8L, false,
+            java.util.Collections.<ProjectionReadout.MaterialLine>emptyList(), null, outcome);
+
+        RunOutcome shipped = BlueprintPlacementProtocol.decodeView(BlueprintPlacementProtocol.encodeView(
+            new View(java.util.Collections.singletonList(readout), 1L)))
+            .getProjections().get(0).getOutcome();
+        assertNotNull("终态必须随可靠视图下发", shipped);
+        assertEquals("could not persist", shipped.getWarnings().getStorageFailure());
+        assertTrue(shipped.getWarnings().isPersistentlyUnreliable());
+        assertEquals("drift", shipped.getWarnings().getSamples().get(0));
+    }
+
+    /** 非法样本数与非法标志位必须在解码侧拒收（当前格式单一，不做容错读）。 */
+    @Test
+    public void warningsRejectIllegalSampleCountAndFlags() throws Exception {
+        RunSnapshot run = new RunSnapshot(new RunIdentity(EPOCH, 9L, Operation.FILL.getCode(), 3L),
+            RunPhase.INSTALLING, ProgressStage.APPLY, 0L, 1L, 2L, RunWait.NONE, 0L,
+            RunCounters.unknown(), BlueprintPlacementProtocol.RunWarnings.none(),
+            ResultDetail.none(), 1L);
+        ProjectionReadout readout = new ProjectionReadout(
+            9L, "owner", ProjectionState.BUILDING, 0, 0, 64, 0, null,
+            OrthogonalTransform.identity(), null, 1L, 2L, false,
+            java.util.Collections.<ProjectionReadout.MaterialLine>emptyList(), run);
+        byte[] frame = BlueprintPlacementProtocol.encodeView(
+            new View(java.util.Collections.singletonList(readout), 1L));
+        // 先确认干净帧可解：下面的字节偏移锚在真实布局上（warnings 块 + 无定位载荷）
+        BlueprintPlacementProtocol.decodeView(frame);
+
+        byte[] tooMany = frame.clone();
+        tooMany[tooMany.length - 15] = (byte) (BlueprintPlacementProtocol.RunWarnings.MAX_SAMPLES + 1);
+        assertThrows(IOException.class, () -> BlueprintPlacementProtocol.decodeView(tooMany));
+
+        byte[] badFlag = frame.clone();
+        badFlag[badFlag.length - 14] = (byte) 2;
+        assertThrows(IOException.class, () -> BlueprintPlacementProtocol.decodeView(badFlag));
     }
 
     private static final int EPOCH = 7;

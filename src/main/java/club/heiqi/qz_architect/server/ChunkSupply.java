@@ -47,6 +47,10 @@ import club.heiqi.qz_architect.QzArchitect;
  * 已释放的列只往 {@code settled} 留结算结论，保证每列只计一次；{@link #snapshot} 直接读计数桶。
  * 因而推进代价只与当前 PENDING 数相关，读数为常数时间；索引随终态与最终释放移除。</p>
  *
+ * <p>2B 的 BUILD 逐列走 {@link #retire(int, int)} 把已完成列从 {@code settled} 真正遗忘，
+ * 因此 {@code settled} 的条目数与已处理总列数无关（只与活动窗口同阶）；被退休的列落进第五类
+ * 读数桶 {@code retired}，让「各桶之和 == 选区列数」这条自承诺口径继续成立。</p>
+ *
  * <h3>不污染纪律</h3>
  *
  * <p>只有本作业真正触发过加载的区块（{@link Demand#ours}）才会在释放时被标记卸载；世界原本就加载的
@@ -128,9 +132,15 @@ public final class ChunkSupply {
     }
 
     /**
-     * 选区读数：玩家可见的供给进度，四类之和恒等于 {@link #total()}。
+     * 选区读数：玩家可见的供给进度，五类之和恒等于 {@link #total()}。
      *
-     * <p><b>这条恒等式有一个例外，如实登记</b>：三个正项（ready / loading / failed）之和超过
+     * <p><b>{@code retired} 只服务放置侧有界性（2B §3.4 / Q23）</b>：BUILD 的活动窗口逐列
+     * {@link #retire(int, int)} 时把该列从 {@code settled} 真正遗忘，读数上落进这一桶，使
+     * 「各桶之和 == 选区列数」这条自承诺口径仍然成立。捕获侧的 {@code ServerBlueprintCaptureManager}
+     * 从不调用 {@code retire}，所以它看到的 {@code retired} 恒为 0——<b>不得把它当作"已完成"读</b>，
+     * 也不上 capture HUD 文案（Q23）。</p>
+     *
+     * <p><b>这条恒等式有一个例外，如实登记</b>：四个正项（ready / loading / failed / retired）之和超过
      * {@code total} 时，{@code waiting} 被 {@code max(0, …)} 压到 0，和式随之破掉（第 82 路 F82-4
      * 实测：{@code total=1, ready=2} ⇒ 和 = 2）。那是记账已经错到无法自洽的形态——此时既不满足恒等式、
      * 也不满足「任何一项非负」之外的任何口径，函数能做的只有夹到非负并留 WARN。
@@ -145,13 +155,15 @@ public final class ChunkSupply {
         private final long loading;
         private final long waiting;
         private final long failed;
+        private final long retired;
 
-        private Snapshot(long total, long ready, long loading, long waiting, long failed) {
+        private Snapshot(long total, long ready, long loading, long waiting, long failed, long retired) {
             this.total = total;
             this.ready = ready;
             this.loading = loading;
             this.waiting = waiting;
             this.failed = failed;
+            this.retired = retired;
         }
 
         /** @return 本次作业需要触碰的区块列总数（选区尺寸算出，与推进进度无关） */
@@ -159,7 +171,7 @@ public final class ChunkSupply {
             return total;
         }
 
-        /** @return 已经可读过的区块列数（「加载数量」；单调，含已释放的） */
+        /** @return 已经可读过的区块列数（「加载数量」；含已释放的；退休会把它搬进 {@link #retired()}） */
         public long ready() {
             return ready;
         }
@@ -179,10 +191,18 @@ public final class ChunkSupply {
             return failed;
         }
 
+        /**
+         * @return 已被 {@link #retire(int, int)} 真正遗忘结算结论的区块列数（只服务放置侧有界性；
+         *         捕获侧恒为 0，见类注释与 Q23）
+         */
+        public long retired() {
+            return retired;
+        }
+
         @Override
         public String toString() {
             return "ChunkSupplySnapshot[total=" + total + ", ready=" + ready + ", loading=" + loading
-                + ", waiting=" + waiting + ", failed=" + failed + "]";
+                + ", waiting=" + waiting + ", failed=" + failed + ", retired=" + retired + "]";
         }
     }
 
@@ -269,11 +289,11 @@ public final class ChunkSupply {
     /**
      * 已结算的列 → 结算结论（保证读数单调、每列只计一次）。
      *
-     * <p><b>为什么是一张表而不是两张</b>：一列在任一时刻只属于一个桶，这是「四类读数之和恒等于总数」
+     * <p><b>为什么是一张表而不是两张</b>：一列在任一时刻只属于一个桶，这是「各读数桶之和恒等于总数」
      * 这条口径的前提。拆成 settledReady + settledFailed 两张表时，READY → FAILED 迁移会让同一列
      * <b>同时留在两张表里</b>（迁移只改 Demand 的桶，不会把 key 从另一张表里摘掉），而 {@link #demand}
      * 的查表顺序会让重登记命中错误的那一张——第 79 路 F79-1 实测：readyCount 被减成 <b>负数</b>，
-     * 四类之和 ≠ 总数，而 {@link #snapshot} 的 WARN 判据（只看 undecided < 0）永远抓不到。
+     * 各桶之和 ≠ 总数，而 {@link #snapshot} 的 WARN 判据（只看 undecided < 0）永远抓不到。
      * 合并成一张表之后，「一列只有一个桶」是<b>结构保证</b>，不再依赖「记得在两处 remove」。</p>
      */
     private final Map<Long, Settlement> settled = new LinkedHashMap<Long, Settlement>();
@@ -281,12 +301,32 @@ public final class ChunkSupply {
     private long readyCount;
     private long loadingCount;
     private long failedCount;
+    /**
+     * 已退休（结算结论被真正遗忘）的列数：第五类读数桶。
+     *
+     * <p>它只服务放置侧有界性（{@link #retire(int, int)}）；捕获侧从不退休，因此恒为 0。</p>
+     */
+    private long retiredCount;
+    /**
+     * 「刚退休、还可能在下一步被重新登记」的列 key（按插入序淘汰最老，容量
+     * {@link #RETIRED_MEMORY_CAPACITY}）。
+     *
+     * <p>作用只有一个：让 {@link #demand(int, int)} 在重登记时把这一列从 {@code retired} 桶取回，
+     * 避免同一列既算退休又算新桶。上界之所以够用见 {@link #retire(int, int)} 的推理。</p>
+     */
+    private final Set<Long> recentlyRetired = new LinkedHashSet<Long>();
     /** 本作业逻辑持有的「自己加载的」区块数（释放即减，不等原版真的卸掉）。 */
     private int heldCount;
     /** 本次捕获真正触发过生成的区块数（对齐 {@code maxGeneratedChunks}）。 */
     private long generatedCount;
     /** 首个失败的需求：作业收口时要报「哪一块、为什么」，此处保留归因。 */
     private Demand firstFailure;
+    /**
+     * {@link #recentlyRetired} 的容量上限（见 {@link #retire(int, int)}）。
+     *
+     * <p>常量 16 与选区规模无关——伙伴偏移只跨正负 1 列，被淘汰的老列不可能再被重新登记。</p>
+     */
+    private static final int RETIRED_MEMORY_CAPACITY = 16;
 
     /**
      * @param platform 平台端口（唯一的 MC 触点）
@@ -345,11 +385,15 @@ public final class ChunkSupply {
      * 已知给不出来的列只会把同一个失败推迟一 tick，还会让「这一列到底为什么失败」在两次登记之间漂移。
      * 这个变更对唯一的生产调用者（{@code CaptureJob}，每作业一份实例）无行为影响。</p>
      *
+     * <p><b>已被 {@link #retire(int, int)} 退休的列不在这条终态之列</b>：它的结算结论已被真正遗忘，
+     * 重登记按<b>新需求</b>重新判定（这是"settled 不随已处理总列数增长"换来的代价；退休只发生在
+     * 放置侧，且只可能被相邻列紧接着重新触碰，见 retire 的推理）。</p>
+     *
      * @throws IllegalArgumentException 坐标不在本供给层的选区内
      */
     public Demand demand(int chunkX, int chunkZ) {
         if (chunkX < minChunkX || chunkX > maxChunkX || chunkZ < minChunkZ || chunkZ > maxChunkZ) {
-            // 需求坐标从不校验会让「四类之和 == 总列数」这条口径当场失去意义（第 77 路 F7）
+            // 需求坐标从不校验会让「各桶之和 == 总列数」这条口径当场失去意义（第 77 路 F7）
             throw new IllegalArgumentException(
                 "Chunk (" + chunkX + ", " + chunkZ + ") is outside the selection ["
                     + minChunkX + ".." + maxChunkX + "] x [" + minChunkZ + ".." + maxChunkZ + "]");
@@ -362,6 +406,11 @@ public final class ChunkSupply {
         }
         Demand created = new Demand(chunkX, chunkZ, clock.getAsLong());
         created.references = 1;
+        // 曾被退休、又在下一步被重新登记：先把这一列从 retired 桶取回，否则它会同时占两个桶。
+        // recentlyRetired 只记「刚退休」的列且容量有界（见 retire），所以这里的减一不会失配。
+        if (recentlyRetired.remove(Long.valueOf(key))) {
+            retiredCount--;
+        }
         Settlement previous = settled.get(Long.valueOf(key));
         if (previous != null && previous.bucket == Bucket.FAILED) {
             // 这一列已被判定给不出来：重登记当场沿用同一个结论与<b>同一个原因</b>，不重复计数
@@ -439,6 +488,74 @@ public final class ChunkSupply {
         } else {
             // 结论落进唯一那张结算表：一列只有一个桶，重登记时不会再出现「同时命中两张表」
             settled.put(Long.valueOf(key), new Settlement(demand.bucket, demand.failure));
+        }
+    }
+
+    /**
+     * <b>真正遗忘一列已完成列的结算结论</b>（2B 的 BUILD 有界性入口；捕获侧从不调用）。
+     *
+     * <p><b>只允许对已 {@link #release(int, int)} 的列调用</b>：仍被 {@code active} 持有的列不许退休
+     * ——那会让同一列同时留在活动表与 retired 桶里，破坏记账。此时 <b>no-op 并记 WARN</b>；
+     * 选区外的坐标同样 no-op（否则会给派生量 {@code waiting} 记出负数）。</p>
+     *
+     * <p><b>语义</b>：</p>
+     * <ol>
+     *   <li>从 {@code settled} 摘除该列的结算条目——这是"真正遗忘已完成列"，入口的条目数因此
+     *       只与活动窗口同阶、与已处理总列数无关；</li>
+     *   <li>把该列计入第五类读数桶 {@code retired}：原桶（READY / FAILED）随之减一，一列仍只属于
+     *       一个桶；"还没读出结论就放弃"的列本就在派生的 {@code waiting} 里，退休只把它挪进
+     *       {@code retired}；</li>
+     *   <li><b>绝不动 {@link #generatedCount}</b>：它是 run 累计"真正触发过生成"的配额（对齐
+     *       {@code maxGeneratedChunks}），遗忘已完成列不得重置它——重置等于绕过生成限额；</li>
+     *   <li>{@code heldCount} 已在 {@link #release(int, int)} 减过，这里<b>不再重复减</b>。</li>
+     * </ol>
+     *
+     * <p><b>重登记的记忆为什么可以有界</b>：被退休的列若之后又被 {@link #demand(int, int)} 重新登记，
+     * 必须不再重复计数——{@link #recentlyRetired} 记住刚退休的列（容量上限
+     * {@link #RETIRED_MEMORY_CAPACITY}，按插入序淘汰最老），命中时把 key 取回、{@code retiredCount} 减一，
+     * 该列重新进入其它桶。上限之所以够用：本层的重登记只发生在有限伙伴偏移上（伙伴只跨正负 1 列），
+     * 一列被退休后只可能紧接着被邻列重新触碰；等容量被 16 个更晚退休的列挤满时，它已不可能再被
+     * 重新登记。这正是「已释放结论表不随已处理总列数增长」与「每列只计一次」能同时成立的关键。</p>
+     */
+    public void retire(int chunkX, int chunkZ) {
+        if (chunkX < minChunkX || chunkX > maxChunkX || chunkZ < minChunkZ || chunkZ > maxChunkZ) {
+            QzArchitect.LOG.warn(
+                "Chunk ({}, {}) is outside the selection; retire ignored", Integer.valueOf(chunkX),
+                Integer.valueOf(chunkZ));
+            return;
+        }
+        Long key = Long.valueOf(keyOf(chunkX, chunkZ));
+        if (active.containsKey(key)) {
+            QzArchitect.LOG.warn(
+                "Chunk ({}, {}) is still held by an active demand; retire is only allowed after release",
+                Integer.valueOf(chunkX), Integer.valueOf(chunkZ));
+            return;
+        }
+        if (recentlyRetired.contains(key)) {
+            // 已经退休、且还没有被重新登记：结论已在 retired 桶里，不重复计数。
+            return;
+        }
+        Settlement previous = settled.remove(key);
+        if (previous != null) {
+            // 一列只有一个桶：退休把它从原桶搬进 retired，而不是在原桶之外再记一次。
+            if (previous.bucket == Bucket.READY) {
+                readyCount--;
+            } else if (previous.bucket == Bucket.FAILED) {
+                failedCount--;
+            }
+        }
+        retiredCount++;
+        rememberRetired(key);
+    }
+
+    /** 把刚退休的列记进有界记忆，超出容量时淘汰插入序最老的一条。 */
+    private void rememberRetired(Long key) {
+        recentlyRetired.remove(key);
+        recentlyRetired.add(key);
+        if (recentlyRetired.size() > RETIRED_MEMORY_CAPACITY) {
+            Iterator<Long> eldest = recentlyRetired.iterator();
+            eldest.next();
+            eldest.remove();
         }
     }
 
@@ -586,27 +703,29 @@ public final class ChunkSupply {
      * {@link #bookkeepingIsConsistent}，例外见 {@link Snapshot} 类注释。</p>
      */
     public Snapshot snapshot() {
-        long undecided = total - readyCount - loadingCount - failedCount;
-        if (!bookkeepingIsConsistent(readyCount, loadingCount, failedCount, undecided)) {
+        long undecided = total - readyCount - loadingCount - failedCount - retiredCount;
+        if (!bookkeepingIsConsistent(readyCount, loadingCount, failedCount, retiredCount, undecided)) {
             QzArchitect.LOG.warn(
-                "Chunk supply bookkeeping is inconsistent (total={}, ready={}, loading={}, failed={})",
-                Long.valueOf(total), Long.valueOf(readyCount), Long.valueOf(loadingCount), Long.valueOf(failedCount));
-            // 夹取必须**保住「四类之和 == total」**这条 Snapshot 自己承诺的口径（第 81 路 F81-3 实测：
+                "Chunk supply bookkeeping is inconsistent (total={}, ready={}, loading={}, failed={}, retired={})",
+                Long.valueOf(total), Long.valueOf(readyCount), Long.valueOf(loadingCount),
+                Long.valueOf(failedCount), Long.valueOf(retiredCount));
+            // 夹取必须**保住「各桶之和 == total」**这条 Snapshot 自己承诺的口径（第 81 路 F81-3 实测：
             // 逐项夹取而不重算 undecided 会让和式破——注入 ready=-1 时旧式得 64、逐项夹得 65）。
-            // 做法：先把三个正项夹到非负，再用它们**重算** undecided（它是派生量，本就该这么来）。
-            // 唯一的例外是三个正项之和已超过 total（记账错到无法自洽，见 Snapshot 类注释里登记的例外）：
+            // 做法：先把四个正项夹到非负，再用它们**重算** undecided（它是派生量，本就该这么来）。
+            // 唯一的例外是四个正项之和已超过 total（记账错到无法自洽，见 Snapshot 类注释里登记的例外）：
             // 那时 max(0, …) 会把 waiting 压成 0、和式随之破——这是函数能做的全部，WARN 已经留痕。
             long ready = Math.max(0L, readyCount);
             long loading = Math.max(0L, loadingCount);
             long failed = Math.max(0L, failedCount);
-            long waiting = Math.max(0L, total - ready - loading - failed);
-            return new Snapshot(total, ready, loading, waiting, failed);
+            long retired = Math.max(0L, retiredCount);
+            long waiting = Math.max(0L, total - ready - loading - failed - retired);
+            return new Snapshot(total, ready, loading, waiting, failed, retired);
         }
-        return new Snapshot(total, readyCount, loadingCount, undecided, failedCount);
+        return new Snapshot(total, readyCount, loadingCount, undecided, failedCount, retiredCount);
     }
 
     /**
-     * 记账自检判据：<b>四个计数一个都不能为负</b>。
+     * 记账自检判据：<b>五个计数一个都不能为负</b>。
      *
      * <p><b>为什么必须逐项判负，而不是只看 {@code undecided < 0}</b>：第 79 路 F79-1 实测——{@code readyCount}
      * 被多减成 -1 时，{@code undecided = 1 - (-1) - 0 - 2} 恰好仍是 0，于是那条「记账出错要能被发现」的保险
@@ -622,11 +741,12 @@ public final class ChunkSupply {
      * @param ready     已就绪桶计数
      * @param loading   正在准备桶计数
      * @param failed    失败桶计数
-     * @param undecided 还没轮到的列数（由总数减另外三项算出）
-     * @return true 表示四个计数都非负
+     * @param retired   已退休桶计数（2B 新增第五桶，见 {@link #retire(int, int)}）
+     * @param undecided 还没轮到的列数（由总数减另外四项算出）
+     * @return true 表示五个计数都非负
      */
-    static boolean bookkeepingIsConsistent(long ready, long loading, long failed, long undecided) {
-        return ready >= 0L && loading >= 0L && failed >= 0L && undecided >= 0L;
+    static boolean bookkeepingIsConsistent(long ready, long loading, long failed, long retired, long undecided) {
+        return ready >= 0L && loading >= 0L && failed >= 0L && retired >= 0L && undecided >= 0L;
     }
 
     /** @return 首个失败的需求（含位置与原因）；尚未出现失败时为 null */

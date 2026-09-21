@@ -308,6 +308,52 @@ public final class LegacyBlockStateAdapter implements PlacementStateResolver {
         return null;
     }
 
+    /** {@inheritDoc} 液体判据来自方块材质（核心不写 MC 方块类名单）。 */
+    @Override
+    public boolean isLiquid(ResolvedState state) {
+        if (state == null || state.getBlock() == null) {
+            return false;
+        }
+        return state.getBlock().getMaterial() != null && state.getBlock().getMaterial().isLiquid();
+    }
+
+    /**
+     * <b>有限装配组的显式 kind 白名单</b>（Q14）：只收门 / 双层植物 / 床，活塞一律返回 null。
+     *
+     * <p><b>为什么不能复用 {@code compositePartnerOffset != null}</b>：它对伸出活塞底座与活塞头也返回
+     * 偏移，而 {@code transform} 对活塞头无条件、对伸出底座按 EXTENDED 拒绝——按偏移收组会给活塞建出
+     * <b>必然整组失败</b>的组，白占段配额、白报失败。活塞有限支持属 2D。</p>
+     *
+     * @param state 源蓝图状态
+     * @return 目标局部坐标下的伙伴偏移（源坐标下，尚未变换）；非白名单成员返回 null
+     */
+    public int[] finiteGroupPartnerOffset(BlueprintState state) throws IOException {
+        if (state.isEmpty()) {
+            return null;
+        }
+        ResolvedState resolved = resolveVanilla(state);
+        VanillaBlockCatalog.Kind kind = VanillaBlockCatalog.kindOf(resolved.getBlock());
+        if (kind != VanillaBlockCatalog.Kind.DOOR
+            && kind != VanillaBlockCatalog.Kind.DOUBLE_PLANT
+            && kind != VanillaBlockCatalog.Kind.BED) {
+            return null;
+        }
+        return compositePartnerOffset(state);
+    }
+
+    /**
+     * @return 该状态是否是所在有限组的规范锚点（下半 / 脚部，{@code metadata & 8 == 0}）
+     *
+     * <p>与 {@link PlacementItemCostResolver} 的收费半场判据同源（那条判据是私有的，因此由本适配器把
+     * 它折进组描述，核心不直接调用平台的私有静态方法）。</p>
+     */
+    public boolean isCanonicalGroupAnchor(BlueprintState state) throws IOException {
+        if (state.isEmpty()) {
+            return false;
+        }
+        return (resolveVanilla(state).getMetadata() & 8) == 0;
+    }
+
     public boolean isCompatibleCompositePair(BlueprintState first, BlueprintState second) throws IOException {
         ResolvedState firstResolved = resolveVanilla(first);
         ResolvedState secondResolved = resolveVanilla(second);

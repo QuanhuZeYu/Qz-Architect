@@ -98,6 +98,19 @@ final class PlacementChunkGate {
         private final ChunkSupply supply;
         /** 本侧已登记的列；迭代顺序 ＝ 触碰顺序，失败归因取第一个。 */
         private final Map<Long, HeldDemand> held = new LinkedHashMap<Long, HeldDemand>();
+        /**
+         * 登记序：<b>单调递增</b>，不是 {@code held.size()}。
+         *
+         * <p>逐列释放会把条目从 {@code held} 里摘掉，用 {@code held.size()} 当序会让后面的列复用同一个
+         * 序号，失败归因随之漂移（2B 的 BUILD 逐列释放路径）。</p>
+         */
+        private int registrationCounter;
+        /**
+         * 首失败需求：<b>按对象固化</b>，列被逐列释放时不会跟着丢掉。
+         *
+         * <p>释放会从 {@code held} 摘下条目；只留 {@code held} 里的引用会让「已释放列曾失败过」这件事
+         * 在收口时读不出来。</p>
+         */
         private HeldDemand firstFailed;
 
         private DemandSide() {
@@ -105,8 +118,12 @@ final class PlacementChunkGate {
                 platform, minChunkX, maxChunkX, minChunkZ, maxChunkZ, System::currentTimeMillis, this::failed);
         }
 
+        private int nextOrder() {
+            return registrationCounter++;
+        }
+
         private void advance() {
-            supply.advance(ChunkSupplyLimits.fromConfig().withResidentCeiling(columns));
+            supply.advance(ChunkSupplyLimits.fromConfig().withResidentCeiling(residentCeiling));
         }
 
         /**
@@ -120,7 +137,7 @@ final class PlacementChunkGate {
             Long key = Long.valueOf(ChunkSupply.keyOf(chunkX, chunkZ));
             HeldDemand entry = held.get(key);
             if (entry == null) {
-                entry = new HeldDemand(held.size(), supply.demand(chunkX, chunkZ));
+                entry = new HeldDemand(nextOrder(), supply.demand(chunkX, chunkZ));
                 held.put(key, entry);
             }
             ChunkSupply.Demand demand = entry.demand;
@@ -143,13 +160,39 @@ final class PlacementChunkGate {
         }
 
         private void failed(ChunkSupply.Demand demand) {
-            HeldDemand entry = held.get(Long.valueOf(ChunkSupply.keyOf(demand.chunkX(), demand.chunkZ())));
-            entry.demand = demand;
+            Long key = Long.valueOf(ChunkSupply.keyOf(demand.chunkX(), demand.chunkZ()));
+            HeldDemand entry = held.get(key);
+            int order = entry == null ? Integer.MAX_VALUE : entry.order;
+            if (entry != null) {
+                entry.demand = demand;
+            } else {
+                // 逐列释放后重新登记的列不在 held 里：归因仍要记下来，但它没有原始登记序，
+                // 因此排在所有在册列之后（不会顶掉真正的首失败）
+                entry = new HeldDemand(order, demand);
+            }
             // 失败发生序可能与登记序相反（超时先于加载、READY 重登记）。不能直接用 supply.firstFailure()。
-            // 本侧只在最终收口时删除登记，失败又是终态，因此事件上取最小登记序即可保持原归因。
+            // 取最小登记序即可保持原归因；firstFailed 按对象固化，逐列释放不会把它丢掉。
             if (firstFailed == null || entry.order < firstFailed.order) {
                 firstFailed = entry;
             }
+        }
+
+        /**
+         * 逐列释放：把这一列从 held 摘除、交回供给层，并<b>遗忘它的结算结论</b>（真正有界）。
+         *
+         * <p>被摘除的列若将来又被触碰，会按新需求重新走一遍登记与就绪判定；FIRST_FAILED 已按对象固化，
+         * 不受影响。</p>
+         */
+        private void releaseColumn(int blockX, int blockZ) {
+            int chunkX = blockX >> 4;
+            int chunkZ = blockZ >> 4;
+            Long key = Long.valueOf(ChunkSupply.keyOf(chunkX, chunkZ));
+            HeldDemand entry = held.remove(key);
+            if (entry == null) {
+                return;
+            }
+            supply.release(chunkX, chunkZ);
+            supply.retire(chunkX, chunkZ);
         }
 
         private ChunkSupply.Demand firstFailure() {
@@ -159,6 +202,8 @@ final class PlacementChunkGate {
         private void releaseAll() {
             for (HeldDemand entry : held.values()) {
                 supply.release(entry.demand.chunkX(), entry.demand.chunkZ());
+                // 终态兜底同样遗忘结算结论：BUILD 的 settled 必须与已处理总列数无关（2B 有界性判据）
+                supply.retire(entry.demand.chunkX(), entry.demand.chunkZ());
             }
             held.clear();
             firstFailed = null;
@@ -172,6 +217,11 @@ final class PlacementChunkGate {
     private final int maxChunkZ;
     /** 足迹列数：作为供给层的驻留下限（见类注释），构造后不变。 */
     private final int columns;
+    /**
+     * 驻留上限：占位（whole-footprint）模式下等于 {@link #columns}（放置路径按足迹整体驻留）；
+     * BUILD 窗口模式下取活动窗口列数，构造后不变。
+     */
+    private final int residentCeiling;
     /** 前向需求侧：受理后一直在用，语义与旧实现一致。 */
     private final DemandSide forward;
     /** 恢复需求侧：<b>懒建</b>——只有真的进还原链才付第二份记账的成本。 */
@@ -179,13 +229,20 @@ final class PlacementChunkGate {
     private boolean released;
 
     private PlacementChunkGate(
-        ChunkSupplyPlatform platform, int minChunkX, int maxChunkX, int minChunkZ, int maxChunkZ, int columns) {
+        ChunkSupplyPlatform platform,
+        int minChunkX,
+        int maxChunkX,
+        int minChunkZ,
+        int maxChunkZ,
+        int columns,
+        int residentCeiling) {
         this.platform = platform;
         this.minChunkX = minChunkX;
         this.maxChunkX = maxChunkX;
         this.minChunkZ = minChunkZ;
         this.maxChunkZ = maxChunkZ;
         this.columns = columns;
+        this.residentCeiling = residentCeiling;
         this.forward = new DemandSide();
     }
 
@@ -221,7 +278,47 @@ final class PlacementChunkGate {
                     + " placement keeps its whole footprint resident, so that limit does not apply here",
                 Integer.valueOf(columns), Integer.valueOf(configured));
         }
-        return new PlacementChunkGate(platform, minChunkX, maxChunkX, minChunkZ, maxChunkZ, columns);
+        return new PlacementChunkGate(platform, minChunkX, maxChunkX, minChunkZ, maxChunkZ, columns, columns);
+    }
+
+    /**
+     * <b>BUILD 专用窗口入口</b>：驻留上限取活动窗口列数，而不是整个足迹列数。
+     *
+     * <p>BUILD 的段是「一个区块列 × 16 个 Y 层」，同一时刻只需当前段那一列（加上有限伙伴列，至多再一列），
+     * 逐列释放后驻留量与已处理总段数无关。MOVE/REMOVE 继续走 {@link #open(WorldServer, PlacementBounds)}
+     * 与 {@link #open(WorldServer, PlacementBounds, PlacementBounds)} 的 whole-footprint 语义。</p>
+     *
+     * @param windowColumns 活动窗口列数（配置下界 maxResidentChunks &ge; 2 已由配置加载校验）
+     */
+    static PlacementChunkGate openWindow(WorldServer world, PlacementBounds bounds, int windowColumns) {
+        int minChunkX = bounds.minChunkX();
+        int maxChunkX = bounds.maxChunkX();
+        int minChunkZ = bounds.minChunkZ();
+        int maxChunkZ = bounds.maxChunkZ();
+        ChunkSupplyPlatform platform = new MinecraftChunkSupplyPlatform(world);
+        long width = (long) maxChunkX - (long) minChunkX + 1L;
+        long depth = (long) maxChunkZ - (long) minChunkZ + 1L;
+        long total = width * depth;
+        int columns = total > Integer.MAX_VALUE ? Integer.MAX_VALUE : (int) total;
+        // 措辞按 2B 订正：BUILD 上生效的是窗口上限，足迹上限不适用
+        QzArchitect.LOG.info(
+            "Blueprint BUILD footprint is {} chunk column(s); the activity window caps residency at {}"
+                + " column(s) and columns are released as their segments finish",
+            Integer.valueOf(columns), Integer.valueOf(windowColumns));
+        return new PlacementChunkGate(
+            platform, minChunkX, maxChunkX, minChunkZ, maxChunkZ, columns, Math.max(1, windowColumns));
+    }
+
+    /**
+     * 逐列释放（BUILD）：把这一列从持有表摘除、交回供给层并遗忘其结算结论。
+     *
+     * <p>只碰本作业自己登记过的列；未登记时是 no-op。{@link #releaseAll()} 继续作为每个终态出口的幂等兜底。</p>
+     */
+    void releaseColumn(int blockX, int blockZ) {
+        if (released) {
+            return;
+        }
+        forward.releaseColumn(blockX, blockZ);
     }
 
     /**

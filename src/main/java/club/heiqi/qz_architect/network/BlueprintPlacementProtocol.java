@@ -1611,11 +1611,19 @@ public final class BlueprintPlacementProtocol {
         }
     }
 
-    /** 阶段是观测语义，不驱动服务端事务；显式码不依赖枚举顺序。 */
+    /**
+     * 阶段是观测语义，不驱动服务端事务；显式码不依赖枚举顺序。
+     *
+     * <p><b>2B 码表（Q18 裁定，整族替换）</b>：BUILD 的段级准备 / 检查<b>复用</b>
+     * {@link #PREFLIGHT} / {@link #VERIFY}（同一个观测概念，从「全域一次」变成「段级可重复」是频率与范围
+     * 的变化，不是新概念），因此不新增 PREPARE / CHECK，也不引入跨名映射；新增
+     * {@link #RELEASE}（段级活动窗口逐列释放是真新概念）；删除 2B 后无产生点的
+     * SNAPSHOT / ROLLBACK_VERIFY / ROLLBACK_NOTIFY。显式码紧凑重排，留空洞只会成为永久的解释负担。
+     * 依据：D:/Code/MC/Qz工作站/temp/2B-开放问题裁定.md Q18。</p>
+     */
     public enum ProgressStage {
-        PREFLIGHT(1), SNAPSHOT(2), APPLY(3), FINALIZE(4), VERIFY(5), NOTIFY(6),
-        ROLLBACK(7), ROLLBACK_FINALIZE(8), ROLLBACK_VERIFY(9), ROLLBACK_NOTIFY(10),
-        REMOVE(11), MOVE(12);
+        PREFLIGHT(1), APPLY(2), FINALIZE(3), VERIFY(4), NOTIFY(5), RELEASE(6),
+        ROLLBACK(7), ROLLBACK_FINALIZE(8), REMOVE(9), MOVE(10);
 
         private final int code;
 
@@ -1635,8 +1643,9 @@ public final class BlueprintPlacementProtocol {
             throw new IOException("Unknown projection progress stage: " + code);
         }
 
+        /** @return 是否处于"在读世界、还没写"的准备相位（删 SNAPSHOT 后只剩 PREFLIGHT，Q18 连带项） */
         public boolean isPreparing() {
-            return this == PREFLIGHT || this == SNAPSHOT;
+            return this == PREFLIGHT;
         }
     }
 
@@ -1855,6 +1864,127 @@ public final class BlueprintPlacementProtocol {
      * 拿扫描量或 SNAPSHOT 的待修改数冒充会让玩家以为"已建成 N 格"。<b>未知与 0 是两件事</b>，
      * 界面必须分开显示。</p>
      */
+    /**
+     * 与 {@link club.heiqi.qz_architect.network.BlueprintPlacementProtocol.FirstFailure 首失败}
+     * <b>并列</b>的次生观测通道（Q8）：整组跳过、CHECK 漂移等 warning 的<b>有界</b>聚合，以及三态作业结果
+     * 告知要用的持久化健康事实。
+     *
+     * <p><b>为什么不塞进 {@link RunCounters}</b>：那是"件数 / 身份账"（charged / placed / lost），
+     * 与警告、存储故障单位不同，强行相加或互相冒充都会让读数失去意义（Q8 原文）。</p>
+     *
+     * <p><b>为什么必须有界</b>：聚合总数不因样本截断而减少；样本数固定常量上界、每条文本也有字节上界，
+     * 因此本值对象的序列化长度有硬上界，不会被一份巨构的漂移坐标列表撑爆。</p>
+     */
+    public static final class RunWarnings {
+
+        /** 限量样本数上限（常量上界，见类注释）。 */
+        public static final int MAX_SAMPLES = 8;
+
+        /** 单条样本文本的 UTF-8 字节上限。 */
+        public static final int MAX_SAMPLE_BYTES = 128;
+
+        /** 存储故障文本的 UTF-8 字节上限。 */
+        public static final int MAX_STORAGE_FAILURE_BYTES = 256;
+
+        private static final RunWarnings NONE = new RunWarnings(0L, 0L, Collections.<String>emptyList(), null);
+
+        private final long skippedCount;
+        private final long warningCount;
+        private final List<String> samples;
+        private final String storageFailure;
+
+        private RunWarnings(long skippedCount, long warningCount, List<String> samples, String storageFailure) {
+            this.skippedCount = skippedCount;
+            this.warningCount = warningCount;
+            this.samples = samples;
+            this.storageFailure = storageFailure;
+        }
+
+        /** @return 没有跳过、没有 warning、持久化可靠的读法 */
+        public static RunWarnings none() {
+            return NONE;
+        }
+
+        /**
+         * @param skippedCount   整组跳过 / 待补建的聚合总数（&ge; 0；不因样本截断减少）
+         * @param warningCount   warning 聚合总数（&ge; 0）
+         * @param samples        限量样本；超过 {@link #MAX_SAMPLES} 时截断，单条超长时截断
+         * @param storageFailure 可空的"持久化不可靠"事实；null 表示可靠
+         */
+        public static RunWarnings of(
+            long skippedCount, long warningCount, List<String> samples, String storageFailure) {
+            if (skippedCount < 0L || warningCount < 0L) {
+                throw new IllegalArgumentException("Run warnings counters must not be negative: "
+                    + skippedCount + "/" + warningCount);
+            }
+            List<String> bounded = new ArrayList<String>(Math.min(MAX_SAMPLES,
+                samples == null ? 0 : samples.size()));
+            if (samples != null) {
+                for (String sample : samples) {
+                    if (bounded.size() >= MAX_SAMPLES) {
+                        break;
+                    }
+                    bounded.add(clipBytes(sample, MAX_SAMPLE_BYTES));
+                }
+            }
+            return new RunWarnings(skippedCount, warningCount,
+                Collections.unmodifiableList(bounded),
+                storageFailure == null ? null : clipBytes(storageFailure, MAX_STORAGE_FAILURE_BYTES));
+        }
+
+        /** @return 同一份读数但带上持久化故障事实（保留原有跳过 / warning 聚合与样本） */
+        public RunWarnings withStorageFailure(String failure) {
+            if (failure == null) {
+                return this;
+            }
+            return of(skippedCount, warningCount, samples, failure);
+        }
+
+        public long getSkippedCount() {
+            return skippedCount;
+        }
+
+        public long getWarningCount() {
+            return warningCount;
+        }
+
+        /** @return 限量样本（不可变；条目数 &le; {@link #MAX_SAMPLES}） */
+        public List<String> getSamples() {
+            return samples;
+        }
+
+        /** @return 持久化不可靠的事实描述；null ＝ 可靠（或本批没有保存失败） */
+        public String getStorageFailure() {
+            return storageFailure;
+        }
+
+        /** @return 是否已观察到"持久化不可靠" */
+        public boolean isPersistentlyUnreliable() {
+            return storageFailure != null;
+        }
+
+        /** @return 是否完全无警告、无跳过、持久化可靠 */
+        public boolean isEmpty() {
+            return skippedCount == 0L && warningCount == 0L && storageFailure == null;
+        }
+
+        private static String clipBytes(String text, int maxBytes) {
+            if (text == null) {
+                return null;
+            }
+            byte[] raw = text.getBytes(UTF_8);
+            if (raw.length <= maxBytes) {
+                return text;
+            }
+            // 按字节截断后可能切断一个多字节字符：退到最近的合法边界再解码
+            int length = maxBytes;
+            while (length > 0 && (raw[length] & 0xC0) == 0x80) {
+                length--;
+            }
+            return new String(raw, 0, length, UTF_8);
+        }
+    }
+
     public static final class RunCounters {
 
         /** 未知计数。 */
@@ -1915,12 +2045,15 @@ public final class BlueprintPlacementProtocol {
         private final RunIdentity identity;
         private final RunPhase phase;
         private final ProgressStage stage;
-        private final int segmentIndex;
+        /** 整轮内的全局段序号（Q9：three-dimensional segment space 上界远超 int，必须 long）。 */
+        private final long segmentIndex;
         private final long done;
         private final long total;
         private final RunWait wait;
         private final long waitedMillis;
         private final RunCounters counters;
+        /** 次生观测通道（Q8）：与首失败并列，不与计数混同。 */
+        private final RunWarnings warnings;
         private final ResultDetail firstFailure;
         private final long revision;
 
@@ -1931,7 +2064,7 @@ public final class BlueprintPlacementProtocol {
          * 修订号由服务端在一次观测产生时给出，两条通道共用同一水位，客户端只接受更大的那个。</p>
          *
          * @param stage          子相位；该相位没有子相位时为 null
-         * @param segmentIndex   当前段序号；{@code -1} 表示尚无当前段（本批恒为 -1）
+         * @param segmentIndex   整轮内的全局段序号；{@code -1} 表示尚无当前段
          * @param firstFailure   首失败载荷；无失败时用 {@link ResultDetail#none()}
          * @param revision       服务端产生这份读数的观测序号
          */
@@ -1939,12 +2072,32 @@ public final class BlueprintPlacementProtocol {
             RunIdentity identity,
             RunPhase phase,
             ProgressStage stage,
-            int segmentIndex,
+            long segmentIndex,
             long done,
             long total,
             RunWait wait,
             long waitedMillis,
             RunCounters counters,
+            ResultDetail firstFailure,
+            long revision) {
+            this(identity, phase, stage, segmentIndex, done, total, wait, waitedMillis, counters,
+                RunWarnings.none(), firstFailure, revision);
+        }
+
+        /**
+         * @param warnings 次生观测通道（Q8）；无 warning / 无存储故障时用 {@link RunWarnings#none()}
+         */
+        public RunSnapshot(
+            RunIdentity identity,
+            RunPhase phase,
+            ProgressStage stage,
+            long segmentIndex,
+            long done,
+            long total,
+            RunWait wait,
+            long waitedMillis,
+            RunCounters counters,
+            RunWarnings warnings,
             ResultDetail firstFailure,
             long revision) {
             if (revision <= 0L) {
@@ -1970,6 +2123,7 @@ public final class BlueprintPlacementProtocol {
             this.wait = Objects.requireNonNull(wait, "wait");
             this.waitedMillis = waitedMillis;
             this.counters = Objects.requireNonNull(counters, "counters");
+            this.warnings = warnings == null ? RunWarnings.none() : warnings;
             this.firstFailure = firstFailure == null ? ResultDetail.none() : firstFailure;
             this.revision = revision;
         }
@@ -1987,8 +2141,8 @@ public final class BlueprintPlacementProtocol {
             return stage;
         }
 
-        /** @return 当前段序号；{@code -1} ＝ 尚无当前段 */
-        public int getSegmentIndex() {
+        /** @return 整轮内的全局段序号；{@code -1} ＝ 尚无当前段（Q9：三维段空间上界 225000000000000，int 装不下） */
+        public long getSegmentIndex() {
             return segmentIndex;
         }
 
@@ -2011,6 +2165,11 @@ public final class BlueprintPlacementProtocol {
 
         public RunCounters getCounters() {
             return counters;
+        }
+
+        /** @return 次生观测通道（Q8）；无 warning、持久化可靠时为 {@link RunWarnings#none()} */
+        public RunWarnings getWarnings() {
+            return warnings;
         }
 
         /** @return 首失败载荷；无失败时为 {@link ResultDetail#none()} */
@@ -2038,6 +2197,8 @@ public final class BlueprintPlacementProtocol {
         private final Status status;
         private final ResultDetail detail;
         private final RunCounters counters;
+        /** 次生观测通道（Q8）：终态也必须可见存储健康。 */
+        private final RunWarnings warnings;
 
         /**
          * @param phase   终态相位（{@link RunPhase#isTerminal()} 必须为真）
@@ -2046,6 +2207,15 @@ public final class BlueprintPlacementProtocol {
          */
         public RunOutcome(
             RunIdentity identity, RunPhase phase, Status status, ResultDetail detail, RunCounters counters) {
+            this(identity, phase, status, detail, counters, RunWarnings.none());
+        }
+
+        /**
+         * @param warnings 次生观测通道（Q8）：跳过聚合、warning 聚合与可空持久化故障事实
+         */
+        public RunOutcome(
+            RunIdentity identity, RunPhase phase, Status status, ResultDetail detail, RunCounters counters,
+            RunWarnings warnings) {
             this.identity = Objects.requireNonNull(identity, "identity");
             this.phase = Objects.requireNonNull(phase, "phase");
             if (!phase.isTerminal()) {
@@ -2054,6 +2224,7 @@ public final class BlueprintPlacementProtocol {
             this.status = Objects.requireNonNull(status, "status");
             this.detail = detail == null ? ResultDetail.none() : detail;
             this.counters = Objects.requireNonNull(counters, "counters");
+            this.warnings = warnings == null ? RunWarnings.none() : warnings;
         }
 
         public RunIdentity getIdentity() {
@@ -2074,6 +2245,11 @@ public final class BlueprintPlacementProtocol {
 
         public RunCounters getCounters() {
             return counters;
+        }
+
+        /** @return 次生观测通道（Q8）：跳过聚合、warning 聚合与可空持久化故障事实 */
+        public RunWarnings getWarnings() {
+            return warnings;
         }
     }
 
@@ -2849,6 +3025,7 @@ public final class BlueprintPlacementProtocol {
         output.writeInt(outcome.getStatus().getCode());
         writeDetailPayload(output, outcome.getDetail());
         writeCounters(output, outcome.getCounters());
+        writeWarnings(output, outcome.getWarnings(), true);
     }
 
     private static RunOutcome readRunOutcome(DataInputStream input) throws IOException {
@@ -2857,10 +3034,63 @@ public final class BlueprintPlacementProtocol {
         Status status = Status.fromCode(input.readInt());
         ResultDetail detail = readDetailPayload(input);
         RunCounters counters = readCounters(input);
+        RunWarnings warnings = readWarnings(input, true);
         try {
-            return new RunOutcome(identity, phase, status, detail, counters);
+            return new RunOutcome(identity, phase, status, detail, counters, warnings);
         } catch (IllegalArgumentException invalid) {
             throw new IOException("Projection run outcome is invalid", invalid);
+        }
+    }
+
+    /**
+     * 写次生观测通道（Q8）。
+     *
+     * @param withDiagnostics 是否带上限量样本与存储故障事实：可靠通道（终态回执 / 视图）带，
+     *                        realtime 进度只发聚合读数（{@code skippedCount} / {@code warningCount}）
+     */
+    private static void writeWarnings(
+        DataOutputStream output, RunWarnings warnings, boolean withDiagnostics) throws IOException {
+        output.writeLong(warnings.getSkippedCount());
+        output.writeLong(warnings.getWarningCount());
+        if (!withDiagnostics) {
+            return;
+        }
+        List<String> samples = warnings.getSamples();
+        // 样本数由上界常量封顶，编码前再确认一次：超界是模型层缺陷，不能静默写出去
+        output.writeByte(samples.size());
+        for (String sample : samples) {
+            writeText(output, sample, RunWarnings.MAX_SAMPLE_BYTES, "warning sample");
+        }
+        String storageFailure = warnings.getStorageFailure();
+        output.writeByte(storageFailure == null ? 0 : 1);
+        if (storageFailure != null) {
+            writeText(output, storageFailure, RunWarnings.MAX_STORAGE_FAILURE_BYTES, "storage failure");
+        }
+    }
+
+    private static RunWarnings readWarnings(DataInputStream input, boolean withDiagnostics)
+        throws IOException {
+        long skipped = input.readLong();
+        long warningCount = input.readLong();
+        try {
+            if (!withDiagnostics) {
+                return RunWarnings.of(skipped, warningCount, null, null);
+            }
+            int sampleCount = input.readUnsignedByte();
+            if (sampleCount > RunWarnings.MAX_SAMPLES) {
+                throw new IOException("Projection run warnings carry too many samples: " + sampleCount);
+            }
+            List<String> samples = new ArrayList<String>(sampleCount);
+            for (int index = 0; index < sampleCount; index++) {
+                samples.add(readText(input, RunWarnings.MAX_SAMPLE_BYTES));
+            }
+            int hasStorageFailure = readFlag(input, "storage failure flag");
+            String storageFailure = hasStorageFailure == 1
+                ? readText(input, RunWarnings.MAX_STORAGE_FAILURE_BYTES)
+                : null;
+            return RunWarnings.of(skipped, warningCount, samples, storageFailure);
+        } catch (IllegalArgumentException invalid) {
+            throw new IOException("Projection run warnings are invalid", invalid);
         }
     }
 
@@ -2879,12 +3109,13 @@ public final class BlueprintPlacementProtocol {
         ProgressStage stage = snapshot.getStage();
         // 子相位码从 1 开始，0 专门表示"这个相位没有子相位"
         output.writeByte(stage == null ? 0 : stage.getCode());
-        output.writeInt(snapshot.getSegmentIndex());
+        output.writeLong(snapshot.getSegmentIndex());
         output.writeLong(snapshot.getDone());
         output.writeLong(snapshot.getTotal());
         output.writeByte(snapshot.getWait().getCode());
         output.writeLong(snapshot.getWaitedMillis());
         writeCounters(output, snapshot.getCounters());
+        writeWarnings(output, snapshot.getWarnings(), withFirstFailure);
         if (withFirstFailure) {
             writeDetailPayload(output, snapshot.getFirstFailure());
         }
@@ -2900,16 +3131,17 @@ public final class BlueprintPlacementProtocol {
         RunPhase phase = RunPhase.decode(input.readUnsignedByte());
         int stageCode = input.readUnsignedByte();
         ProgressStage stage = stageCode == 0 ? null : ProgressStage.decode(stageCode);
-        int segmentIndex = input.readInt();
+        long segmentIndex = input.readLong();
         long done = input.readLong();
         long total = input.readLong();
         RunWait wait = RunWait.decode(input.readUnsignedByte());
         long waitedMillis = input.readLong();
         RunCounters counters = readCounters(input);
+        RunWarnings warnings = readWarnings(input, withFirstFailure);
         ResultDetail firstFailure = withFirstFailure ? readDetailPayload(input) : ResultDetail.none();
         try {
             return new RunSnapshot(identity, phase, stage, segmentIndex, done, total,
-                wait, waitedMillis, counters, firstFailure, revision);
+                wait, waitedMillis, counters, warnings, firstFailure, revision);
         } catch (IllegalArgumentException invalid) {
             throw new IOException("Projection run snapshot is invalid", invalid);
         }

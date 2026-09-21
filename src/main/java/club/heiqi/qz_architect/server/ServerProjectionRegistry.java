@@ -18,11 +18,14 @@ import club.heiqi.qz_architect.blueprint.job.BlueprintJobStage;
 import club.heiqi.qz_architect.blueprint.job.JobLifecycle;
 import club.heiqi.qz_architect.blueprint.model.Blueprint;
 import club.heiqi.qz_architect.blueprint.model.TileEntityData;
+import club.heiqi.qz_architect.blueprint.placement.AssemblyGroup;
 import club.heiqi.qz_architect.blueprint.placement.PlacementBlueprints;
 import club.heiqi.qz_architect.blueprint.placement.PlacementBounds;
 import club.heiqi.qz_architect.blueprint.placement.PlacementMode;
 import club.heiqi.qz_architect.blueprint.placement.PlacementScope;
 import club.heiqi.qz_architect.blueprint.placement.ScopedPlacementCursor;
+import club.heiqi.qz_architect.blueprint.placement.SegmentGrid;
+import club.heiqi.qz_architect.blueprint.placement.WorldSegment;
 import club.heiqi.qz_architect.blueprint.transform.OrthogonalTransform;
 import club.heiqi.qz_architect.blueprint.transform.TransformedDimensions;
 import club.heiqi.qz_architect.integration.ServerPlacementConfig;
@@ -63,6 +66,7 @@ import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.RunOutcome;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.RunPhase;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.RunSnapshot;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.RunWait;
+import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.RunWarnings;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.ProjectionBox;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.ProjectionReadout;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.Receipt;
@@ -119,6 +123,8 @@ public final class ServerProjectionRegistry {
     static final int VERIFY_PER_TICK = 8192;
     static final int ROLLBACK_PER_TICK = 2048;
     private static final int NOTIFY_PER_TICK = 8192;
+    /** 定义清单只读扫描每 tick 的格数上限（它不得把首段显示推迟到扫完）。 */
+    private static final int MANIFEST_SCAN_PER_TICK = 4096;
 
     /** 多投影并存时单个执行器的预算下限（纳秒）：低于 1 ms 时分片推进几乎不动。 */
     static final long MIN_STAGE_BUDGET_NANOS = 1_000_000L;
@@ -268,6 +274,21 @@ public final class ServerProjectionRegistry {
      * 残留引用混淆。真要做"永不重用"需要一个额外的 id 计数器文件，当前不值得。</p>
      */
     private long nextProjectionId = 1L;
+    /**
+     * H6 的 dirty 队列：按投影 id 至多一项，保存成功才清。
+     *
+     * <p><b>运行期集合，不持久化</b>（重启后材料账以磁盘为准，reserved 归零）。它把"段材料变化"从
+     * "每次都完整重写内联 qzbp"降级为"周期合并 + 终态尝试保存 + 可查询故障"——这是已批准的持久化防线
+     * 降级，必须与 {@code escrowForSegment} 的注释一起读。</p>
+     */
+    private final Set<Long> dirtyProjections = new LinkedHashSet<Long>();
+    /**
+     * 持久化健康事实（Q8 / Q16）：投影 id → 最近一次保存失败的可读原因。
+     *
+     * <p>它让"持久化不可靠"进入终态回执与可靠查询（{@link RunWarnings#getStorageFailure()}），
+     * 而不是只写一行日志——H6 的防线降级必须是<b>可观测</b>的降级。保存成功即清除。</p>
+     */
+    private final Map<Long, String> storageFailures = new LinkedHashMap<Long, String>();
     /** 投影存档所在的世界目录；服务端启动时装填。 */
     private File worldDirectory;
 
@@ -324,11 +345,12 @@ public final class ServerProjectionRegistry {
         int interrupted = 0;
         int rebounded = 0;
         for (Projection projection : ProjectionStore.loadAll(worldDirectory)) {
-            // 存档格式只做加法：VERSION 2 之前没有世界范围。补算一次并写回，此后不再重算——
-            // 否则每次启动都要为每份投影整份解码 qzbp（几十 MB 级），那是白付的启动成本。
+            // hasBox == 0 是当前版本（VERSION 2）域内的合法状态（蓝图读不回来 / 受理时未算出），
+            // 与旧档无关。补算一次并写回，此后不再重算——否则每次启动都要为每份投影整份解码 qzbp
+            //（几十 MB 级），那是白付的启动成本。rebuildBounds 必须保留（Q3）。
             if (projection.getBounds() == null && rebuildBounds(projection)) {
                 rebounded++;
-                persist(projection, "backfilling the world box on load");
+                persist(projection, "rebuilding the world box of a projection whose bounds are unknown");
             }
             if (isInFlight(projection.getState())) {
                 projection.setState(ProjectionState.MARKED);
@@ -339,14 +361,25 @@ public final class ServerProjectionRegistry {
             projections.put(Long.valueOf(projection.getId()), projection);
             highest = Math.max(highest, projection.getId());
         }
-        nextProjectionId = highest + 1L;
+        // **已占用 id 与合法投影是两个判据**（Q11，阻断级）：拒绝加载的旧版本档仍留在原路径，
+        // 它的文件名就是 id，因此必须计入分配水位——否则新建同 id 会以 REPLACE_EXISTING 覆盖那份
+        // "我们承诺不删"的存档。占用扫描只读文件名，与 loadAll 共用同一个 endsWith(SUFFIX) 判据。
+        long occupied = ProjectionStore.highestOccupiedId(worldDirectory);
+        long highestUsed = Math.max(highest, occupied);
+        if (highestUsed >= Long.MAX_VALUE) {
+            QzArchitect.LOG.error("Projection id space is exhausted; no new projection can be created"
+                + " without overwriting an existing save file");
+            nextProjectionId = Long.MAX_VALUE;
+        } else {
+            nextProjectionId = highestUsed + 1L;
+        }
         if (interrupted > 0) {
             QzArchitect.LOG.warn("Reset " + interrupted + " blueprint projection(s) that were still in an"
                 + " in-flight state when the server last stopped; they are back to awaiting fill");
         }
         if (rebounded > 0) {
             QzArchitect.LOG.info("Rebuilt the world box of " + rebounded
-                + " blueprint projection(s) saved by an older format version");
+                + " blueprint projection(s) whose bounds were unknown in the current format");
         }
         if (!projections.isEmpty()) {
             QzArchitect.LOG.info("Loaded " + projections.size() + " blueprint projection(s) from the world save");
@@ -448,10 +481,41 @@ public final class ServerProjectionRegistry {
      *
      * @return 是否写盘成功
      */
+    /** 标脏一份投影（段材料变化 / 定义清单写定 / 终态档位变化）。 */
+    void markDirty(long projectionId) {
+        dirtyProjections.add(Long.valueOf(projectionId));
+    }
+
+    /**
+     * 保存一份到期 dirty 投影（<b>每次调用最多一份</b>，见 {@link #onServerTick}）。
+     *
+     * <p>投影已被删除时直接清 dirty：否则周期任务会把已删档重新写出来。</p>
+     */
+    private void flushDirty() {
+        if (dirtyProjections.isEmpty()) {
+            return;
+        }
+        Long id = dirtyProjections.iterator().next();
+        Projection projection = projections.get(id);
+        if (projection == null) {
+            dirtyProjections.remove(id);
+            return;
+        }
+        persist(projection, "the periodic dirty flush");
+    }
+
     private boolean persist(Projection projection, String what) {
         if (ProjectionStore.save(worldDirectory, projection)) {
+            dirtyProjections.remove(Long.valueOf(projection.getId()));
+            storageFailures.remove(Long.valueOf(projection.getId()));
             return true;
         }
+        // 普通保存失败**不停后续安装**（Q16）：dirty 不清、原始世界与消费不撤回、首失败不被覆盖，
+        // 只把"持久化不可靠"记进独立通道，让终态回执与可靠查询都能看到。
+        storageFailures.put(Long.valueOf(projection.getId()),
+            "save failed after " + what + "; in-memory state is ahead of the world save");
+        // 已知边界（本批登记降级）：完整 encode + 磁盘写仍在主线程、不可中断。flush 只保证"两次保存之间"
+        // 让出主线程，不承诺单次写盘的 deadline 硬上界；此处不把它写成"已满足硬上界"。
         QzArchitect.LOG.error("Could not persist blueprint projection " + projection.getId()
             + " after " + what + "; the in-memory state is ahead of the world save");
         return false;
@@ -479,6 +543,27 @@ public final class ServerProjectionRegistry {
      * @param request 创建请求
      * @param sink    回执端口
      */
+    /**
+     * 分配一个新的投影 id。
+     *
+     * <p><b>占用判据 + 路径兜底</b>（Q11）：{@code nextProjectionId} 起点已含"目录扫描到的最高占用 id"，
+     * 这里再对每个候选做一次目标路径存在性检查（防"路径可解析但不在扫描集里"的漏网），直到空位。
+     * 编号耗尽时返回 {@code -1} —— <b>明确拒绝，绝不回绕覆盖</b>。</p>
+     */
+    private long allocateProjectionId() {
+        for (int guard = 0; guard < 1_000_000; guard++) {
+            long candidate = nextProjectionId;
+            if (candidate <= 0L || candidate >= Long.MAX_VALUE) {
+                return -1L;
+            }
+            nextProjectionId = candidate + 1L;
+            if (!ProjectionStore.exists(worldDirectory, candidate)) {
+                return candidate;
+            }
+        }
+        return -1L;
+    }
+
     public void create(EntityPlayerMP player, CreateRequest request, ReceiptSink sink) {
         Status scopeFailure = scopeFailure(player, request.getDimension());
         if (scopeFailure != null) {
@@ -528,8 +613,16 @@ public final class ServerProjectionRegistry {
                 return;
             }
 
+            long allocatedId = allocateProjectionId();
+            if (allocatedId <= 0L) {
+                // 编号耗尽：明确拒绝而不是回绕覆盖既有文件（Q11）
+                QzArchitect.LOG.error("Rejected projection create {}: the projection id space is exhausted",
+                    Long.valueOf(request.getRequestId()));
+                receiptQuietly(sink, Receipt.created(Status.SERVER_STORAGE_UNAVAILABLE, 0L, request.getRequestId()));
+                return;
+            }
             Projection projection = new Projection(
-                nextProjectionId,
+                allocatedId,
                 ownerIdOf(player),
                 player.getCommandSenderName(),
                 request.getDimension(),
@@ -551,7 +644,6 @@ public final class ServerProjectionRegistry {
                 receiptQuietly(sink, Receipt.created(Status.SERVER_STORAGE_UNAVAILABLE, 0L, request.getRequestId()));
                 return;
             }
-            nextProjectionId++;
             projections.put(Long.valueOf(projection.getId()), projection);
             receiptQuietly(sink, Receipt.created(Status.SUCCESS, projection.getId(), request.getRequestId()));
             broadcastView();
@@ -695,7 +787,7 @@ public final class ServerProjectionRegistry {
 
                     @Override
                     public Status escrow(Projection target, MaterialRequirements required) {
-                        return escrowAndPersist(
+                        return escrowForSegment(
                             target,
                             required,
                             (escrowPlayer, escrowRequired, escrowBuffer) -> {
@@ -706,23 +798,14 @@ public final class ServerProjectionRegistry {
                                 return provided != null ? provided : modeAdapter.escrowMaterials(
                                     escrowPlayer, escrowRequired, escrowBuffer);
                             },
-                            player,
-                            new PersistSink() {
-
-                                @Override
-                                public boolean persist(Projection projection) {
-                                    // 显式限定外部实例：匿名类里的同名方法会遮蔽注册表的 persist
-                                    return ServerProjectionRegistry.this.persist(
-                                        projection, "escrowing the materials of fill " + batchId);
-                                }
-                            });
+                            player);
                     }
                 },
                 new ProjectionSettled() {
 
                     @Override
-                    public void settled(Status status, long changedBlocks, ResultDetail detail) {
-                        onBuildSettled(player, projectionId, status, changedBlocks, detail, state, identity);
+                    public void settled(Status status, RunPhase phase, long placedBlocks, ResultDetail detail) {
+                        onBuildSettled(player, projectionId, status, phase, placedBlocks, detail, state, identity);
                     }
                 });
             // 回滚依据（溢出账本）建不出来 = 这次建造没有安全网，**必须拒绝**。
@@ -735,7 +818,7 @@ public final class ServerProjectionRegistry {
                 // 回退必须是**整份**的：只退 state 不退幂等键会留下部分提交——
                 // 磁盘上没有这次填充，内存里却记着"这个批次已经受理过"
                 jobs.remove(Long.valueOf(projectionId));
-                job.closeLedger();
+                job.releaseResources();
                 // **恢复进入前的状态**，而不是硬写 MARKED：可填充档位现在包含「已完成」，被拒绝的补建
                 // 若把内存降级成 MARKED 而盘上仍是 COMPLETE，就制造了一次状态分叉——玩家只看到
                 // 「服务端存储不可用」，投影却悄悄掉了一档。
@@ -807,6 +890,8 @@ public final class ServerProjectionRegistry {
         projections.remove(Long.valueOf(projection.getId()));
         // 投影已经不存在：它的运行记录随之失效（视图不会再列出它，查询也没有对象可归属）
         runRecords.remove(Long.valueOf(projection.getId()));
+        // 已删档必须同时清 dirty，否则周期保存会把它写回来
+        dirtyProjections.remove(Long.valueOf(projection.getId()));
         receiptQuietly(sink, operationReceipt(Operation.CANCEL, Status.SUCCESS, projection.getId()));
         broadcastView();
     }
@@ -929,7 +1014,7 @@ public final class ServerProjectionRegistry {
                 new ProjectionSettled() {
 
                     @Override
-                    public void settled(Status status, long changedBlocks, ResultDetail detail) {
+                    public void settled(Status status, RunPhase phase, long changedBlocks, ResultDetail detail) {
                         onRemovalSettled(player, projectionId, status, changedBlocks, detail, identity);
                     }
                 });
@@ -939,7 +1024,7 @@ public final class ServerProjectionRegistry {
             if (!persist(projection, "accepting a removal")) {
                 // 回退必须整份：只退 jobs 会把"移除中"留在磁盘上，重启后装载逻辑无从判断它是否还在跑
                 jobs.remove(Long.valueOf(projectionId));
-                job.closeLedger();
+                job.releaseResources();
                 projection.setState(previous);
                 receiptQuietly(sink, operationReceipt(
                     Operation.REMOVE, Status.SERVER_STORAGE_UNAVAILABLE, projectionId));
@@ -1059,7 +1144,7 @@ public final class ServerProjectionRegistry {
                 new ProjectionSettled() {
 
                     @Override
-                    public void settled(Status status, long movedBlocks, ResultDetail detail) {
+                    public void settled(Status status, RunPhase phase, long movedBlocks, ResultDetail detail) {
                         onMoveSettled(
                             player,
                             projectionId,
@@ -1080,7 +1165,7 @@ public final class ServerProjectionRegistry {
             projection.setState(ProjectionState.MOVING);
             if (!persist(projection, "accepting a move")) {
                 jobs.remove(Long.valueOf(projectionId));
-                job.closeLedger();
+                job.releaseResources();
                 projection.setState(previousState);
                 receiptQuietly(sink, operationReceipt(
                     Operation.MOVE, Status.SERVER_STORAGE_UNAVAILABLE, projectionId));
@@ -1131,7 +1216,7 @@ public final class ServerProjectionRegistry {
         RunIdentity identity) {
         ProjectionJob job = jobs.remove(Long.valueOf(projectionId));
         if (job != null) {
-            job.closeLedger();
+            job.releaseResources();
         }
         Projection projection = projections.get(Long.valueOf(projectionId));
         if (projection == null || projection.getState() != ProjectionState.MOVING) {
@@ -1181,7 +1266,7 @@ public final class ServerProjectionRegistry {
         RunIdentity identity) {
         ProjectionJob job = jobs.remove(Long.valueOf(projectionId));
         if (job != null) {
-            job.closeLedger();
+            job.releaseResources();
         }
         Projection projection = projections.get(Long.valueOf(projectionId));
         if (projection == null || projection.getState() != ProjectionState.REMOVING) {
@@ -1191,6 +1276,7 @@ public final class ServerProjectionRegistry {
             projections.remove(Long.valueOf(projectionId));
             // 投影已经不存在了：它的运行记录随之失效（视图不会再列出它，查询也没有对象可归属）
             runRecords.remove(Long.valueOf(projectionId));
+            dirtyProjections.remove(Long.valueOf(projectionId));
             broadcastView();
             notifySettled(player, Operation.REMOVE, projectionId, status, detail,
                 terminalOutcome(Operation.REMOVE, status, detail, identity));
@@ -1238,12 +1324,33 @@ public final class ServerProjectionRegistry {
         QzArchitect.LOG.warn("Projection " + projection.getId() + " had an in-flight job ("
             + running.getClass().getSimpleName() + ", scope " + running.scopeDescription()
             + ", request " + running.requestId() + ") aborted by a new operation");
+        // 接管也要给出这次运行的**终态相位**（§6.1 / M9）：BUILD 保留现场，因此判据是"本 run 是否已开工"
+        //（Q20：首个世界 API 调用点之前置真的单调事实）——未开工 = CANCELLED，已开工 = INTERRUPTED。
+        // 相位写进 RunRecord，随广播视图下发，玩家因此能答出"上一次是怎么结束的"；**不额外发明终态回执**
+        //（"接管不发终态回执"是既有裁定，保留）。
+        RunPhase takeoverPhase = null;
+        if (running instanceof BuildJob) {
+            takeoverPhase = ((BuildJob) running).abortPhase();
+        }
         RollbackNotice notice = running.abortForTakeover();
-        running.closeLedger();
+        running.releaseResources();
+        if (takeoverPhase != null) {
+            RunRecord record = runRecords.get(Long.valueOf(projection.getId()));
+            if (record != null) {
+                Status takeoverStatus = record.outcome == null ? Status.SUCCESS : record.outcome.getStatus();
+                ResultDetail takeoverDetail = record.outcome == null
+                    ? ResultDetail.none() : record.outcome.getDetail();
+                RunCounters takeoverCounters =
+                    record.outcome == null ? RunCounters.unknown() : record.outcome.getCounters();
+                record.outcome = new RunOutcome(
+                    record.identity, takeoverPhase, takeoverStatus, takeoverDetail, takeoverCounters);
+            }
+        }
         if (notice != null && !RollbackNoticeStore.append(worldDirectory, notice)) {
             // 留痕写不进去 = 玩家收不到告知（属静默数据变更），与停机留痕同一条口径
-            QzArchitect.LOG.error("Could not persist the takeover-abort notice under " + worldDirectory
-                + "; the affected player will not be told");
+            // 无法保留跨会话提示：告知存储本身失败时也必须可见（§10.1），不能静默丢
+            QzArchitect.LOG.error("Could not persist the abort job result notice under " + worldDirectory
+                + "; cannot keep the cross-session notice for the affected player");
         }
         // 作业已被拔掉，状态必须跟着事实走：BUILDING / REMOVING / MOVING 的含义是"有执行器正在动它"，
         // 没有执行器推进时它既不会前进、fill 的状态闸门又把它挡在外面（第 58 路 I1 探针实测：
@@ -1276,7 +1383,8 @@ public final class ServerProjectionRegistry {
         EntityPlayerMP player,
         long projectionId,
         Status status,
-        long changedBlocks,
+        RunPhase phase,
+        long placedBlocks,
         ResultDetail detail,
         ProjectionState previousState,
         RunIdentity identity) {
@@ -1290,7 +1398,7 @@ public final class ServerProjectionRegistry {
                 QzArchitect.LOG.warn(
                     "Could not read the final run snapshot of projection " + projectionId, failure);
             }
-            job.closeLedger();
+            job.releaseResources();
         }
         Projection projection = projections.get(Long.valueOf(projectionId));
         if (projection == null || projection.getState() != ProjectionState.BUILDING) {
@@ -1319,15 +1427,32 @@ public final class ServerProjectionRegistry {
         // 终态帧的 status / detail 与 outcome 同源（Receipt 构造器强制引用相等），不会出现
         // "回执说放置失败、终态说回滚失败"这种同帧自相矛盾。身份用受理时冻结的那一个：
         // 末次快照可能读不出来，身份不该跟着它一起丢
+        // 终态相位由执行器给出（COMPLETE_WITH_SKIPS / PARTIAL_ERROR / INTERRUPTED 都有真实产生点）。
+        // 注册表只做一致性校验：相位必须是终态，且不得与状态自相矛盾（成功状态配失败相位）。
+        if (!phase.isTerminal()) {
+            QzArchitect.LOG.error("Blueprint build for projection " + projectionId
+                + " reported a non-terminal phase " + phase + "; recording it as FAILED");
+            phase = status == Status.SUCCESS ? RunPhase.DONE : RunPhase.FAILED;
+        }
+        boolean successStatus = status == Status.SUCCESS || status == Status.NOTHING_PLACEABLE;
+        boolean successPhase = phase == RunPhase.DONE || phase == RunPhase.COMPLETE_WITH_SKIPS;
+        if (successStatus != successPhase) {
+            QzArchitect.LOG.error("Blueprint build for projection " + projectionId + " settled as " + status
+                + " with contradicting phase " + phase + "; the phase follows the status");
+            phase = successStatus ? RunPhase.DONE : RunPhase.FAILED;
+        }
+        RunWarnings warnings = finalSnapshot != null ? finalSnapshot.getWarnings() : RunWarnings.none();
+        String storageFailure = storageFailures.get(Long.valueOf(projectionId));
+        if (storageFailure != null) {
+            warnings = warnings.withStorageFailure(storageFailure);
+        }
         RunOutcome outcome = new RunOutcome(
             identity,
-            // 已知语义毛刺：NOTHING_PLACEABLE（"这一轮没有要放的东西"，不是失败）在这里与真正的失败
-            // 一起落成 FAILED——它照抄的是既有 settlementOf 的口径（该状态在统一生命周期里同样走
-            // Settlement.FAILURE）。2B 收口新结果语义时一并处理，本批不擅自改执行结论。
-            status == Status.SUCCESS ? RunPhase.DONE : RunPhase.FAILED,
+            phase,
             status,
             detail,
-            finalSnapshot != null ? finalSnapshot.getCounters() : RunCounters.unknown());
+            finalSnapshot != null ? finalSnapshot.getCounters() : RunCounters.unknown(),
+            warnings);
         recordOutcome(projectionId, outcome);
         broadcastView();
         notifySettled(player, Operation.FILL, projectionId, status, detail, outcome);
@@ -1356,13 +1481,17 @@ public final class ServerProjectionRegistry {
      */
     private RunOutcome terminalOutcome(
         Operation operation, Status status, ResultDetail detail, RunIdentity identity) {
+        String storageFailure = storageFailures.get(Long.valueOf(identity.getProjectionId()));
         return new RunOutcome(
             identity,
             status == Status.SUCCESS ? RunPhase.DONE : RunPhase.FAILED,
             status,
             detail,
             // 移除 / 移动没有材料件数账：报未知而不是编一个 0
-            RunCounters.unknown());
+            RunCounters.unknown(),
+            storageFailure == null
+                ? RunWarnings.none()
+                : RunWarnings.none().withStorageFailure(storageFailure));
     }
 
     private void notifySettled(EntityPlayerMP player, Operation operation, long projectionId,
@@ -1564,7 +1693,14 @@ public final class ServerProjectionRegistry {
      */
     @SubscribeEvent
     public void onServerTick(TickEvent.ServerTickEvent event) {
-        if (event.phase != TickEvent.Phase.START || jobs.isEmpty()) {
+        if (event.phase != TickEvent.Phase.START) {
+            return;
+        }
+        // H6：**到期 dirty 保存必须先于 jobs 早退**——否则"作业已结束、jobs 已空但仍有 dirty 未落盘"
+        // 这条路径永远走不到（这正是旧实现 jobs.isEmpty() 整方法早退的漏洞）。每次最多完整保存一份投影，
+        // 把主线程被一次 flush 占用的时间钉在"一份投影"上有界；失败的保留 dirty 下一 tick 再试。
+        flushDirty();
+        if (jobs.isEmpty()) {
             return;
         }
         long share = Math.max(MIN_STAGE_BUDGET_NANOS, STAGE_BUDGET_NANOS / jobs.size());
@@ -1631,7 +1767,7 @@ public final class ServerProjectionRegistry {
         } catch (RuntimeException | LinkageError failure) {
             notice = incompleteStopNotice(job, failure);
         } finally {
-            job.closeLedger();
+            job.releaseResources();
         }
         Projection projection = projections.get(Long.valueOf(job.requestId()));
         // 三种在途态用同一判据：停机回滚把作业拔掉之后状态必须跟着事实走。原先只认 BUILDING，
@@ -1644,8 +1780,9 @@ public final class ServerProjectionRegistry {
         }
         if (notice != null && !RollbackNoticeStore.append(directory, notice)) {
             // 留痕写不进去 = 玩家下次登录收不到告知（属静默数据变更），必须留 ERROR（第 50 路审查 O-2）
-            QzArchitect.LOG.error("Could not persist the server-stop rollback notice under " + directory
-                + "; the affected player will not be told");
+            // 无法保留跨会话提示：告知存储本身失败时也必须可见（§10.1），不能静默丢
+            QzArchitect.LOG.error("Could not persist the server-stop job result notice under " + directory
+                + "; cannot keep the cross-session notice for the affected player");
         }
     }
 
@@ -1678,8 +1815,9 @@ public final class ServerProjectionRegistry {
                     // 写回**报告失败**时必须留 ERROR。口径（第 50 路审查 O-2）：append 返回 true 只代表
                     // NBT 原子换名成功——内部 read 失败会隔离旧文件、旧条目随之消失，而且没有 fsync。
                     // 所以这里的增益是「失败可见」，不是「数据一定不丢」。
-                    QzArchitect.LOG.error("Could not keep the undelivered rollback notice for the next login;"
-                        + " it is lost for " + player.getCommandSenderName());
+                    QzArchitect.LOG.error("Could not keep the undelivered job result notice for the next"
+                        + " login; cannot keep the cross-session notice for "
+                        + player.getCommandSenderName());
                 }
             }
         }
@@ -1688,12 +1826,31 @@ public final class ServerProjectionRegistry {
         BlueprintPlacementNetwork.sendView(player, buildView());
     }
 
-    /** 单条停服回滚留痕的投递（文案里带维度与作用域 AABB，见 {@link #onPlayerLoggedIn}）。 */
+    /**
+     * 单条作业结果告知的投递（文案里带维度与作用域 AABB，见 {@link #onPlayerLoggedIn}）。
+     *
+     * <p><b>三种世界处置各用各的文案</b>（Q17）：MOVE / REMOVE 的"已还原 / 回滚不完整"两键原义不变；
+     * 中断未回滚单独一键，绝不借用"已还原"。没有世界处置事件（{@link RollbackNotice.Kind#NONE}）时正文
+     * 只可能是存储健康事实。{@code storageFailure} 非空时额外补一条"持久化不可靠"的独立提示——告知文字
+     * 不掩盖存储故障。</p>
+     */
     private static void deliverRollbackNotice(EntityPlayerMP player, RollbackNotice notice) {
+        String key;
+        switch (notice.getKind()) {
+            case ROLLBACK_INCOMPLETE:
+                key = "qz_architect.placement.rollback.notice_incomplete";
+                break;
+            case INTERRUPTED_NOT_ROLLED_BACK:
+                key = "qz_architect.placement.rollback.notice_interrupted";
+                break;
+            case ROLLBACK_COMPLETE:
+            case NONE:
+            default:
+                key = "qz_architect.placement.rollback.notice";
+                break;
+        }
         player.addChatComponentMessage(new ChatComponentTranslation(
-            notice.isIncomplete()
-                ? "qz_architect.placement.rollback.notice_incomplete"
-                : "qz_architect.placement.rollback.notice",
+            key,
             // 维度要进文案：跨维度建造时只说坐标，玩家无法判断这组范围属于哪个世界
             // （该字段若只落盘不显示，就是「存了不用」）。
             Integer.valueOf(notice.getDimensionId()),
@@ -1704,6 +1861,12 @@ public final class ServerProjectionRegistry {
             Integer.valueOf(notice.getMaxY()),
             Integer.valueOf(notice.getMaxZ()),
             Long.valueOf(notice.getRestoredBlocks())));
+        if (notice.getStorageFailure() != null) {
+            // 终态保存不可靠必须明确告知，不能只写日志（§10.1 / Q16）
+            player.addChatComponentMessage(new ChatComponentTranslation(
+                "qz_architect.placement.rollback.notice_storage",
+                notice.getStorageFailure()));
+        }
     }
 
     /**
@@ -1782,7 +1945,11 @@ public final class ServerProjectionRegistry {
      * 取消与停机放弃在统一终态上同为 {@code CANCELLED}，但语义不同（见 {@link Settlement}）。
      */
     static Settlement settlementOf(Status status) {
-        return status == Status.SUCCESS ? Settlement.SUCCESS : Settlement.FAILURE;
+        // Q1：NOTHING_PLACEABLE 是"这一轮没有要放的东西"（零变更），归 DONE 而不是 FAILED；
+        // 不新增 Settlement 取值——"无变更成功"就是成功。
+        return status == Status.SUCCESS || status == Status.NOTHING_PLACEABLE
+            ? Settlement.SUCCESS
+            : Settlement.FAILURE;
     }
 
     /**
@@ -1896,8 +2063,14 @@ public final class ServerProjectionRegistry {
          */
         RollbackNotice abortForTakeover();
 
-        /** 释放回滚账本的临时件。 */
-        void closeLedger();
+        /**
+         * 释放本作业持有的资源（<b>中性名</b>，Q4）。
+         *
+         * <p>名字此前描述的是 BUILD 的旧事务语义（关闭回滚账本），而 MOVE/REMOVE 也实现它、且它们
+         * 保留账本。改名只改名字与注释，<b>行为一字不动</b>：BUILD 释放活动窗口与运行期预留，
+         * MOVE/REMOVE 仍释放各自的 {@code originals} 账本。</p>
+         */
+        void releaseResources();
 
         /** @return 作业的请求 id（停机日志用） */
         long requestId();
@@ -1915,9 +2088,22 @@ public final class ServerProjectionRegistry {
         File worldDirectory();
     }
 
+    /**
+     * 一次运行的终态端口。
+     *
+     * <p><b>终态相位由执行器给出</b>（§6.1 / M9）：注册表只做一致性校验（相位必须是终态、相位与状态
+     * 不矛盾），不再自行从 {@link Status} 反推——那会把 {@code COMPLETE_WITH_SKIPS} / {@code PARTIAL_ERROR}
+     * / {@code INTERRUPTED} 这三族真实结论压成"成功或失败"。</p>
+     */
     interface ProjectionSettled {
 
-        void settled(Status status, long changedBlocks, ResultDetail detail);
+        /**
+         * @param status       原始终态码（不覆盖首失败原载荷）
+         * @param phase        终态相位（{@link RunPhase#isTerminal()} 必须为真）
+         * @param placedBlocks 本 run 即时确认安装成功的格数（已放置的现场读数）
+         * @param detail       首失败原载荷；无失败时为 {@link ResultDetail#none()}
+         */
+        void settled(Status status, RunPhase phase, long placedBlocks, ResultDetail detail);
     }
 
     /**
@@ -1975,28 +2161,28 @@ public final class ServerProjectionRegistry {
      * @param persist  落盘入口
      * @return null 表示托管成立；否则是让本次填充失败的状态码
      */
-    static Status escrowAndPersist(
+    static Status escrowForSegment(
         Projection projection,
         MaterialRequirements required,
         MaterialProvider provider,
-        EntityPlayerMP player,
-        PersistSink persist) {
-        // 清单先记：它表达"这份投影需要什么"，与这次是否搬得动无关——
-        // 缺料时玩家正是靠它在面板上看到还差多少
-        MaterialIdentities.recordManifest(projection.getManifest(), required);
+        EntityPlayerMP player) {
+        // 段需求只服务"本段从来源补差额"：它不是定义清单，因此**不写 MaterialManifest**
+        //（Q12：清单是整份蓝图的静态属性，段需求是运行态结构，两者物理分离）。
         PlacementModeAdapter.Escrow outcome =
             provider.provide(player, required, projection.getBuffer());
         if (!outcome.getVerdict().isSufficient()) {
             QzArchitect.LOG.warn(
-                "Blueprint projection {} was not filled: {}",
+                "Blueprint projection {} was not filled for this segment: {}",
                 Long.valueOf(projection.getId()),
                 outcome.getVerdict().getDescription());
+            // 来源的原子性由实现自己保证：不足时物品栏与容器都保持调用前状态
             return Status.NOT_ENOUGH_ITEMS;
         }
-        if (!persist.persist(projection)) {
-            outcome.undo();
-            return Status.SERVER_STORAGE_UNAVAILABLE;
-        }
+        // H6（已批准的持久化防线降级）：段材料变化只标脏，由周期保存合并落盘。
+        // **不再**"每次托管立即落盘、否则撤销搬运"——那正是本批撤销的防线。来源搬运本身失败时
+        // （provider 抛异常 / 判不足）仍由既有来源 undo 撤回背包与本次容器变更。
+        // 代价如实登记：普通保存失败或断电可能造成世界、背包、投影磁盘三方分叉，不承诺三方原子。
+        getInstance().markDirty(projection.getId());
         return null;
     }
 
@@ -2004,60 +2190,30 @@ public final class ServerProjectionRegistry {
     // 才能在没有方块注册表的纯 JVM 里跑完整条流水线。生产代码只有 fill 一个构造点；
     static final class BuildJob implements ProjectionJob {
 
-        /** 建造执行相位：控制事务顺序；同名观测阶段只用于解释读数，不驱动迁移。 */
+        /**
+         * 建造的<b>段级子相位</b>（Q18 裁定）。
+         *
+         * <p>六个相位只在<b>一个 16³ 段内</b>循环：PREFLIGHT（段内准备）→ APPLY（写方块）→ FINALIZE
+         * （恢复精确 metadata / TE）→ VERIFY（瞬时只读核对，漂移只记 warning）→ NOTIFY（尽力刷新）
+         * → RELEASE（汇总、释放未开工预留、归还列），然后回 PREFLIGHT 处理下一段。</p>
+         *
+         * <p><b>为什么删掉了旧的两个成员与整条回滚链</b>：SNAPSHOT 拍的是全域 before-image，流式语义下
+         * 没有真源；四个 {@code ROLLBACK_*} 是"失败还原世界"的实现，而 2B 的 BUILD 一律保留现场。统一
+         * 阶段（{@link BlueprintJobStage}）的投影也随之收敛：整轮恒停在 {@code ENCODING}，段级回 PREFLIGHT
+         * 不再产生"统一阶段回边"。{@code DONE} 只是本作业的内部哨兵，不参与相位投影。</p>
+         */
         enum Stage {
             PREFLIGHT,
-            SNAPSHOT,
             APPLY,
             FINALIZE,
             VERIFY,
             NOTIFY,
-            ROLLBACK,
-            ROLLBACK_FINALIZE,
-            ROLLBACK_VERIFY,
-            ROLLBACK_NOTIFY,
+            RELEASE,
             DONE;
 
             /** @return 是否是终态相位（只有 {@link #DONE}） */
             boolean isTerminalPhase() {
                 return this == DONE;
-            }
-
-            /**
-             * <b>推进相位</b>投影到统一生命周期的哪个阶段。
-             *
-             * <p><b>相位 ≠ 统一阶段</b>：相位是建造执行内部的细粒度推进单位，统一阶段
-             * （{@link BlueprintJobStage}）是流水线迁移的唯一控制面。放置的推进相位按语义收拢——预检/快照是「读世界」、写入是
-             * 「产出数据」、终局化/校验/通知都是「收口」、四个 {@code ROLLBACK_*} 都是回滚。</p>
-             *
-             * <p><b>为什么 {@link #DONE} 不在这张表里</b>：独立审查实测，按「每个相位都投影成它的统一阶段」
-             * 接线会在真实路径上抛 10 处非法迁移（{@code SCANNING -> DONE} / {@code ENCODING -> DONE} /
-             * {@code ROLLING_BACK -> DONE}）——因为 {@code DONE} 只说明「结束了」，<b>不说明以什么方式结束</b>。
-             * 终止方式由 {@link Settlement} 表达（成功收口 / 失败收口 / 取消 / 停机放弃），停机路径甚至不经过
-             * {@code complete()}，无法靠相位特判。因此终态相位在这里显式拒绝，逼接线方去想「这次是怎么结束的」。</p>
-             */
-            BlueprintJobStage unifiedProgress() {
-                switch (this) {
-                    case PREFLIGHT:
-                    case SNAPSHOT:
-                        return BlueprintJobStage.SCANNING;
-                    case APPLY:
-                        return BlueprintJobStage.ENCODING;
-                    case FINALIZE:
-                    case VERIFY:
-                    case NOTIFY:
-                        return BlueprintJobStage.FINALIZING;
-                    case ROLLBACK:
-                    case ROLLBACK_FINALIZE:
-                    case ROLLBACK_VERIFY:
-                    case ROLLBACK_NOTIFY:
-                        return BlueprintJobStage.ROLLING_BACK;
-                    case DONE:
-                        throw new IllegalStateException(
-                            "DONE is a terminal phase: settle with a Settlement instead of projecting it");
-                    default:
-                        throw new IllegalStateException("Unmapped placement phase: " + this);
-                }
             }
         }
 
@@ -2069,7 +2225,7 @@ public final class ServerProjectionRegistry {
         private final RunIdentity identity;
         /** 观测序号来源：可靠视图与 realtime 共用同一水位（见 {@link ObservationClock}）。 */
         private final ObservationClock observations;
-        /** 区块闸门：整个足迹先备齐再碰世界（理由见 PlacementChunkGate 类注释）。 */
+        /** 区块闸门：BUILD 走活动窗口模式，逐列释放（理由见 PlacementChunkGate 的窗口入口）。 */
         private final PlacementChunkGate chunks;
         private final ScopedPlacementCursor cursor;
         private final PlacementStateResolver stateAdapter;
@@ -2078,92 +2234,79 @@ public final class ServerProjectionRegistry {
         private final MinecraftTileEntityDataAdapter tileEntityAdapter;
         private final PlacementModeAdapter modeAdapter;
         private final PlacementItemCostResolver itemCostResolver;
-        /** 材料托管端口（见 {@link MaterialEscrow}）。 */
+        /** 材料托管端口（每段一次差额托管，见 {@link MaterialEscrow}）。 */
         private final MaterialEscrow escrow;
         /** 终态端口；生产侧接注册表（更新投影状态），用例侧接记录器（见 {@link ProjectionSettled}）。 */
         private final ProjectionSettled settled;
-        /**
-         * 回滚依据：<b>有界存储</b>（整页溢出到临时文件），内存与作用域体积解耦。
-         *
-         * <p>它必须为整个作用域保留（回滚的唯一数据来源），因此不能像解码产物那样"用过即丢"；
-         * 唯一可行的做法是分页 + 溢出（见 {@link RollbackLedger}）。本作业对该账本的每一次使用都是
-         * <b>整段顺序遍历</b>，与有界存储的访问模式一致。</p>
-         *
-         * <p>构造期创建：世界目录取不到或临时件建不出来时，作业压根不该开始（回滚依据缺失 =
-         * 失败事务无法还原），因此这一失败必须挡在受理点。</p>
-         */
-        private final RollbackLedger originals;
-        /**
-         * 材料需求：<b>按身份聚合</b>，条目数与物品种类同阶，与可放置格数无关。
-         *
-         * <p>原实现是"每格一个 {@code RequiredItemStack}"再在消费处聚合——巨构下那是与体积同阶的
-         * 对象数（设计稿 2.9 点名的同阶内存之一）。需求的三处消费方（物品栏预检、材料明细、扣减）
-         * 本来就只用聚合结果，因此没有理由先攒逐格对象。</p>
-         */
-        private final MaterialRequirements requiredItems = new MaterialRequirements();
-        /**
-         * <b>实际消费</b>：APPLY 真正动手的格才往里累加（开工即消耗），收口扣减用它而不是预检需求。
-         *
-         * <p>预检需求（{@code requiredItems}）只决定「要托管多少差额」；把它同时当扣减依据会制造两个窗口：
-         * 预检时欠建、动手前被别人建好的格会被跳过却照样扣费；预检时已匹配、动手前被拆掉的格会补写却欠费。
-         * 两者都来自「决策时点」与「结算时点」用了不同的判据。</p>
-         */
-        private final MaterialRequirements consumedItems = new MaterialRequirements();
+
+        /** 世界对齐段网格（纯几何，不解析权威 §3.1 之外的语义）。 */
+        private final SegmentGrid segments;
+        /** 活动窗口列数：一个段列 + 至多一个有限伙伴列（构造后不变，与已处理段数无关）。 */
+        private final int windowColumns;
 
         private Stage stage = Stage.PREFLIGHT;
-        /** 迁移的唯一控制面：相位是给客户端看的细粒度读数，见 {@link Stage#unifiedProgress()}。 */
+        /** 迁移的唯一控制面：受理时 CREATED → SCANNING → ENCODING，整轮不再离开 ENCODING。 */
         private final JobLifecycle lifecycle = new JobLifecycle(BlueprintJobStage.CREATED);
         private Status failureStatus;
-        /**
-         * 首个失败相位：<b>只用于日志与用例诊断</b>。
-         *
-         * <p>首个失败相位保留在服务端诊断；实时阶段只描述当前工作——
-         * 同一条 {@code PLACEMENT_FAILED} 出在读世界、写世界还是收口，运维的动作完全不同。</p>
-         */
+        /** 首个失败相位：只用于日志、首失败载荷与用例诊断。 */
         private Stage failureStage;
-        /**
-         * 首个失败的完整根因载荷（原始码 + 阶段 + 可选坐标 + 可选期望/实际）；从未失败过时为 null。
-         *
-         * <p><b>为什么必须与 {@link #failureStatus} 分开存</b>：后者记的是"最近一次非回滚失败"的码
-         * （回滚链上的失败在 {@code failWithDetail} 里直接早退，不写它），并且最终被收口点用来选择终态
-         * ——回滚彻底失败时那里选 {@code ROLLBACK_FAILED}。原始码因此需要第二个去处，否则
-         * 「最初为什么失败」会在收口那一刻被永久丢掉。</p>
-         */
         private ResultDetail firstFailure;
-        private long positionIndex;
-        /**
-         * 回滚/校验游标。**必须是 long**：账本 `size()` 是 long，而作用域格数可以超过 int 域
-         * （巨构下 2^31 格并非天文数字）。用 int 会在超过 2^31 格时静默回绕成负数、
-         * 让回滚在半途“结束”——这是数据安全缺陷，不是性能问题。
-         */
-        private long originalIndex;
-        private long changedBlocks;
-        private boolean writesStarted;
-        private boolean rollbackFailed;
-        /** 投影被取消：终态已在 {@link #abortWithoutRollback()} 落定，推进不再继续。 */
+        private long currentIndex = -1L;
         private boolean aborted;
-        /**
-         * 本执行器这一 tick 的时间预算（纳秒）。默认 {@link #STAGE_BUDGET_NANOS}，多投影并存时由注册表
-         * 按在途数量均分后写进来（见 {@code onServerTick}）。
-         */
         private long stageBudgetNanos = STAGE_BUDGET_NANOS;
         private final CellWorkBudget workBudget = new CellWorkBudget();
         private long actionableSlots;
-        /**
-         * 蓝图<b>非空</b>且「世界已经达成目标」的格数。用于把「无事可做的成功」与「蓝图本来就没内容」
-         * 分开：前者是玩家把建好的投影再填一次，应当成功收口；后者才是 {@code NOTHING_PLACEABLE}。
-         */
+        /** 蓝图非空且世界已达成目标的格数（用于把"无事可做"与"蓝图本来没内容"分开）。 */
         private long matchedContentSlots;
-        private int unsupportedSkipped;
+        private long skippedGroups;
+        private long driftedSlots;
+        private long placedBlocks;
+        /** 次生观测通道的限量样本（Q8）：条目数由 {@link RunWarnings#MAX_SAMPLES} 封顶。 */
+        private final List<String> warningSamples = new ArrayList<String>();
+
+        // ── 段状态（只活在当前段；RELEASE 丢弃） ────────────────────────────────────────────
+        private long segmentOrdinal = SegmentGrid.ABSENT_SEGMENT;
+        private WorldSegment segment;
+        private long cellIndex;
+        /** 0 = 非液体趟，1 = 液体趟（段内固体先、液体后）。 */
+        private int pass;
+        /** 本段已收费的安装单元 token（键 = 锚点域内索引）；RELEASE 丢弃。 */
+        private final Set<Long> chargeToken = new LinkedHashSet<Long>();
+        /** 本段 APPLY 已写方块、等待 FINALIZE 即时确认的格（域内索引）。 */
+        private final Set<Long> appliedCells = new LinkedHashSet<Long>();
+        /** 本段需求（运行期结构，不持久化、不进 MaterialManifest、不进 ProjectionCodec）。 */
+        private MaterialRequirements segmentRequired = new MaterialRequirements();
+        /** 本段已预留量（RELEASE / 终态释放）。 */
+        private MaterialRequirements segmentReserved = new MaterialRequirements();
+        /** 已完成的域内格数（= 已 RELEASE 段的格数和；只增不回退）。 */
+        private long releasedSlots;
+
+        // ── 材料 / 观测 ────────────────────────────────────────────────────────────────
+        /** 本 run 已真实 withdraw 的件数（写前消费的唯一账；失败终态可以 &gt; 0）。 */
+        private long chargedMaterials;
+        private boolean lostKnown = true;
+        private long knownLost;
+        /** 当前安装单元已收费但尚未确认成品的件数（失败归因用）。 */
+        private long unitCharged;
         private Stage lastProgressStage;
+        private long lastProgressSegment = SegmentGrid.ABSENT_SEGMENT;
         private boolean lastProgressWaiting;
         private int progressTicks;
-        /** 本批未推进一分格：区块供给还没轮到（供 {@code advanceStage} 提前退出用）。 */
         private boolean stalled;
+        private boolean waiting;
+        private long waitingSinceNanos;
+        /**
+         * Q20 的「已开工」判据：本 run 是否已在<b>首个可能改世界的 API 调用点</b>置真的单调事实。
+         *
+         * <p>置真时机在<b>调用之前</b>（调用可能抛异常，不能等成功返回）；run 级单调，{@code RELEASE}
+         * 时<b>不</b>与安装单元 token 一起清空。未调用过 → {@code FAILED} / {@code CANCELLED}；调用过
+         * （无论成败）→ {@code PARTIAL_ERROR} / {@code INTERRUPTED}。</p>
+         */
+        private boolean worldWriteEntered;
+        /** 定义清单的全量只读扫描游标（不读世界、不阻塞首段）。 */
+        private long manifestScanIndex;
+        private final MaterialRequirements fullRequired = new MaterialRequirements();
 
-        // 可见性为包内（而非 private）：同包的 BuildJobTest 要构造真实作业并注入状态解析端口，
-        // 才能在没有方块注册表的纯 JVM 里驱动整条流水线。生产代码只有 fill 一个构造点；
-        // 同包新增调用点必须走评审——绕过 fill 就绕过了投影表 / 状态闸门 / 幂等键 / 区块预检。
         BuildJob(
             EntityPlayerMP player,
             Projection projection,
@@ -2178,14 +2321,13 @@ public final class ServerProjectionRegistry {
             PlacementModeAdapter modeAdapter,
             PlacementItemCostResolver itemCostResolver,
             MaterialEscrow escrow,
-            ProjectionSettled settled) throws IOException {
+            ProjectionSettled settled) {
             this.player = player;
             this.projection = projection;
             this.world = world;
             this.bounds = bounds;
             this.identity = identity;
             this.observations = observations;
-            this.chunks = PlacementChunkGate.open(world, bounds);
             this.blockIdentity = blockIdentity;
             this.cursor = cursor;
             this.stateAdapter = stateAdapter;
@@ -2194,11 +2336,24 @@ public final class ServerProjectionRegistry {
             this.itemCostResolver = itemCostResolver;
             this.escrow = escrow;
             this.settled = settled;
-            // 回滚依据的溢出件在作业建立时就创建：拿不到世界目录或建不出临时件时**不该开始作业**
-            // （回滚依据缺失 = 失败事务无法还原），这一失败挡在受理点，由 fill 的兜底映射成状态码
-            this.originals = new RollbackLedger(world.getSaveHandler().getWorldDirectory().toPath(), blockIdentity);
-            // 作业一建好就进入读世界阶段（与捕获侧同形：CREATED 不停留）
+            this.segments = new SegmentGrid(bounds);
+            // 窗口 = min(足迹列数, 1 段列 + 1 有限伙伴列)。Q15 已在配置加载时校验 maxResidentChunks >= 2；
+            // 段是"一个区块列 × 16 个 Y 层"，一个安装组至多再引入一个伙伴列。
+            long footprintColumns =
+                ((long) bounds.maxChunkX() - bounds.minChunkX() + 1L)
+                    * ((long) bounds.maxChunkZ() - bounds.minChunkZ() + 1L);
+            this.windowColumns = (int) Math.max(1L, Math.min(footprintColumns, 2L));
+            this.chunks = PlacementChunkGate.openWindow(world, bounds, windowColumns);
+            // **受理即建首段**：段游标从"尚无当前段"进入第 0 段。段网格由 bounds 推出，因此下标 0
+            // 必然存在；此后每次 RELEASE 进入下一段（segmentOrdinal + 1）。
+            enterSegment(0L);
+            // 运行期组件跨 run 重置：reserved 是"本 run 当前活动段/组锁定但尚未开工"的占用，不是
+            // 第二份资产，也不持久化。新 run 开始时清掉残留预留与上一轮 consumed，amounts 一字不动。
+            projection.getBuffer().beginRun();
+            // 受理：CREATED 不能直接到 ENCODING；受理时同步 CREATED -> SCANNING -> ENCODING。
+            // 此后从首段 PREFLIGHT 到末段 RELEASE 一直停在 ENCODING（段级子相位自行循环）。
             lifecycle.advanceTo(BlueprintJobStage.SCANNING);
+            lifecycle.advanceTo(BlueprintJobStage.ENCODING);
         }
 
         /** 写入本 tick 的时间预算（注册表按在途投影数均分后调用）。 */
@@ -2207,12 +2362,10 @@ public final class ServerProjectionRegistry {
         }
 
         /**
-         * 立即中止推进，<b>不回滚</b>已放置的块。
+         * 立即中止推进，<b>保留已写入的现场</b>（不回滚）。
          *
-         * <p><b>与"取消作业"的区别</b>：旧模型的取消要求尚未越过写入边界，越过了就拒绝——它的目标是
-         * "这次放置当作没发生"。投影级的中止（取消投影 / 再编辑）是另一回事：蓝图 §1.2 明确定案
-         * "已建造的块留在原地"，因此这里直接落终态，不经过 fail/rollback 链。
-         * 回滚的依据（溢出账本）由调用方随后释放。</p>
+         * <p>释放未开工预留、丢弃段状态，并给出终态相位：已调用过世界 API ⇒ {@code INTERRUPTED}，
+         * 否则 {@code CANCELLED}（Q20）。</p>
          */
         public void abortWithoutRollback() {
             if (stage == Stage.DONE) {
@@ -2220,6 +2373,7 @@ public final class ServerProjectionRegistry {
             }
             stage = Stage.DONE;
             aborted = true;
+            releaseAllReservations();
             try {
                 settle(Settlement.ABANDONED);
             } catch (RuntimeException | LinkageError failure) {
@@ -2228,19 +2382,26 @@ public final class ServerProjectionRegistry {
             }
         }
 
+        /** @return 本次接管的终态相位（{@link RunPhase#INTERRUPTED} / {@link RunPhase#CANCELLED}） */
+        RunPhase abortPhase() {
+            return worldWriteEntered ? RunPhase.INTERRUPTED : RunPhase.CANCELLED;
+        }
+
         @Override
         public RollbackNotice abortForTakeover() {
-            // 建造的中止是既定裁定：已建造的块留在原地、材料留在容器里，世界不需要回滚；
-            // 玩家那边投影已经退回待填充，也没有新消息要补。
+            // BUILD 2B 的接管：保留现场、不回滚，因此没有"回滚留痕"要对玩家说。
+            // 终态相位与广播由注册表统一写入（见 abortInFlight）。
             abortWithoutRollback();
             return null;
         }
 
-        public void closeLedger() {
+        /** 释放本作业持有的资源（中性名；BUILD 没有账本，只有窗口列与运行期预留）。 */
+        public void releaseResources() {
+            releaseAllReservations();
             try {
-                originals.close();
-            } catch (IOException failure) {
-                QzArchitect.LOG.warn("Could not release the blueprint rollback ledger", failure);
+                chunks.releaseAll();
+            } catch (RuntimeException | LinkageError failure) {
+                QzArchitect.LOG.warn("Could not release the blueprint activity window", failure);
             }
         }
 
@@ -2248,29 +2409,11 @@ public final class ServerProjectionRegistry {
             workBudget.start(stageBudgetNanos);
             try {
                 if (aborted) {
-                    // 投影已取消：终态在 abortForProjectionCancel() 里落定，这里不再推进
                     return;
                 }
-                // 区块供给每 tick 恰好推进一次（限额按 tick 计）。它放在相位守卫**之前**：四个回滚
-                // 相位同样要读写世界，同样必须让供给层把列备齐。推进的是**当前活动的那一侧**：
-                // 还原链走恢复侧，前向走前向侧（两侧各推一次会把这个旋钮变成两倍，见闸门类注释）。
-                chunks.advance(restoring());
-                if (stage == Stage.ROLLBACK
-                    || stage == Stage.ROLLBACK_FINALIZE
-                    || stage == Stage.ROLLBACK_VERIFY) {
-                    // 恢复侧给不出列 = 回滚确实做不下去：如实按不完整回滚收口（而不是无限等待，
-                    // 也不是把这一列跳过去继续——跳过去就留下了未还原的格子）
-                    Status restoreFailure = chunks.failureStatus(true);
-                    if (restoreFailure != null) {
-                        QzArchitect.LOG.error("Blueprint build job " + projection.getId()
-                            + " could not prepare a chunk for its rollback: " + restoreFailure);
-                        complete(Status.ROLLBACK_FAILED);
-                        return;
-                    }
-                } else if (stage != Stage.ROLLBACK_NOTIFY && stage != Stage.DONE) {
-                    // 区块给不出来只在**前向相位**里算失败：回滚相位必须能跑完，否则失败本身会让
-                    // 作业永远进不了回滚、也永远结算不了（独立实测：把这条判据放在守卫之前时，
-                    // 失败一旦成立就每 tick 在这里早退，ROLLBACK 一次都不跑、终态帧永远不发）
+                // 区块供给每 tick 恰好推进一次（限额按 tick 计）。BUILD 只有前向侧，没有恢复侧。
+                chunks.advance(false);
+                if (stage != Stage.DONE) {
                     Status chunkFailure = chunks.failureStatus(false);
                     if (chunkFailure != null) {
                         failAt(chunkFailure, null, chunks.failureX(false), bounds.minY(), chunks.failureZ(false));
@@ -2286,14 +2429,14 @@ public final class ServerProjectionRegistry {
                         return;
                     }
                 }
-
+                // 段推进优先：清单扫描只在它之后用剩下的预算，且每次有格数硬上限——
+                // 否则一份巨构的清单扫描会把首段的显示一直推迟到扫完（首段不得等全域准备）。
                 advanceStage();
+                advanceManifestScan();
                 publishProgress();
             } catch (StackOverflowError failure) {
                 fail(Status.MALFORMED_BLUEPRINT, failure);
             } catch (IOException failure) {
-                // 回滚依据的读写在快照与回滚链上都会发生；两者失败都必须变成可解释的终态，
-                // 而不是让异常逃出 tick 循环（那会让作业卡在中间阶段、无人清理临时件）
                 fail(Status.PLACEMENT_FAILED, failure);
             } catch (RuntimeException | LinkageError failure) {
                 fail(rejectionStatus(failure), failure);
@@ -2301,16 +2444,42 @@ public final class ServerProjectionRegistry {
         }
 
         /**
-         * 在共享 step 预算内推进当前相位；批次保留计数上界，时间在每格开始前检查。
+         * 定义清单的全量只读扫描（Q12 要求"清单只取决于蓝图"，且不得作为首段的世界屏障）。
          *
-         * <p>首格的最小进展由 {@link CellWorkBudget} 保证，不随批次重新赠送。缺列时 stalled
-         * 立即退出且游标不动；相位变化时也立即退出，完整 APPLY → FINALIZE → VERIFY 不交错。
-         * 阶段末尾的材料结算仍是完整操作，不在逐格可抢占边界内。</p>
+         * <p>它逐格 resolve 成本、写 {@link MaterialManifest}，<b>不读世界、不碰方块、不托管</b>，
+         * 与段推进共享同一 tick 预算：首段不等它扫完就能开始显示。</p>
          */
+        private void advanceManifestScan() {
+            long volume = cursor.getVolume();
+            int scanned = 0;
+            while (manifestScanIndex < volume && scanned < MANIFEST_SCAN_PER_TICK && workBudget.tryStartCell()) {
+                long index = manifestScanIndex++;
+                scanned++;
+                try {
+                    PlacementSlot slot = slot(index);
+                    if (!slot.isSupported()) {
+                        continue;
+                    }
+                    // 清单是"整份冻结定义需要多少"：**不读世界**、不判是否已匹配，只做
+                    // PlacementSlot -> resolve -> itemCostResolver.resolve -> 记入清单。
+                    RequiredItemStack required =
+                        itemCostResolver.resolve(desired(slot), slot.getTileEntityData());
+                    if (required != null) {
+                        fullRequired.add(required);
+                    }
+                } catch (IOException failure) {
+                    // 清单是观测属性：读不出来时如实跳过，不能因此让作业失败
+                    QzArchitect.LOG.warn("Could not scan a blueprint cell into the material manifest for "
+                        + projection.getId(), failure);
+                }
+            }
+            if (manifestScanIndex >= volume && !fullRequired.isEmpty()) {
+                MaterialIdentities.recordManifest(projection.getManifest(), fullRequired);
+            }
+        }
+
         private void advanceStage() throws IOException {
             if (stage == Stage.DONE) {
-                // 终态没有可推进的东西。若不留这个早退，下面的 do-while 会把整个时间预算
-                // 空转到截止（DONE 永远等于 entered）——白烧 5 ms 主线程时间
                 return;
             }
             Stage entered = stage;
@@ -2320,38 +2489,25 @@ public final class ServerProjectionRegistry {
             } while (stage == entered && !stalled && workBudget.hasTimeLeft());
         }
 
-        /** 单批至多推进 {@code *_PER_TICK} 格；到期可在任意格边界提前让出。 */
         private void advanceStageOnce() throws IOException {
             switch (stage) {
                 case PREFLIGHT:
-                    preflight(PREFLIGHT_PER_TICK);
-                    return;
-                case SNAPSHOT:
-                    snapshot(PREFLIGHT_PER_TICK);
+                    prepareSegment(PREFLIGHT_PER_TICK);
                     return;
                 case APPLY:
-                    apply(APPLY_PER_TICK);
+                    applySegment(APPLY_PER_TICK);
                     return;
                 case FINALIZE:
-                    finalizeStates(APPLY_PER_TICK);
+                    finalizeSegment(APPLY_PER_TICK);
                     return;
                 case VERIFY:
-                    verify(VERIFY_PER_TICK);
+                    checkSegment(VERIFY_PER_TICK);
                     return;
                 case NOTIFY:
-                    notifyChanges(NOTIFY_PER_TICK, true);
+                    notifySegment(NOTIFY_PER_TICK);
                     return;
-                case ROLLBACK:
-                    rollback(ROLLBACK_PER_TICK);
-                    return;
-                case ROLLBACK_FINALIZE:
-                    finalizeRollback(ROLLBACK_PER_TICK);
-                    return;
-                case ROLLBACK_VERIFY:
-                    verifyRollback(VERIFY_PER_TICK);
-                    return;
-                case ROLLBACK_NOTIFY:
-                    notifyChanges(NOTIFY_PER_TICK, false);
+                case RELEASE:
+                    releaseSegment();
                     return;
                 case DONE:
                     return;
@@ -2360,14 +2516,639 @@ public final class ServerProjectionRegistry {
             }
         }
 
+        // ── 段游标 ─────────────────────────────────────────────────────────────────────
+
+        /** @return 段序号 {@code next} 是否存在（段网格由 bounds 推出，因此下标即有效段） */
+        private boolean hasSegment(long next) {
+            return next >= 0L && next < segments.segmentCount();
+        }
+
+        private void enterSegment(long ordinal) {
+            segmentOrdinal = ordinal;
+            segment = segments.segment(ordinal);
+            cellIndex = 0L;
+            pass = 0;
+            chargeToken.clear();
+            appliedCells.clear();
+            segmentRequired = new MaterialRequirements();
+            segmentReserved = new MaterialRequirements();
+        }
+
         /**
-         * 观测域进度：阶段变化必发，阶段内每 {@code PROGRESS_TICKS_PER_FRAME} tick 发一次。
-         * 丢帧、跳号、乱序都不影响作业正确性（I4）：客户端只把它当读数。
+         * 段内两趟是否走完；走完第一趟时自动进入液体趟。
+         *
+         * @return true = 本段两趟都完成
          */
+        private boolean segmentPassesFinished() {
+            if (cellIndex < segment.cellCount()) {
+                return false;
+            }
+            if (pass == 0) {
+                pass = 1;
+                cellIndex = 0L;
+                return false;
+            }
+            return true;
+        }
+
+        /** @return 本格是否属于当前趟（不支持的格归非液体趟，交由 STRICT / 宽松分支处置） */
+        private boolean passMatches(PlacementSlot slot) {
+            if (!slot.isSupported()) {
+                return pass == 0;
+            }
+            return pass == (isLiquid(slot) ? 1 : 0);
+        }
+
+        private boolean isLiquid(PlacementSlot slot) {
+            return stateAdapter.isLiquid(desired(slot));
+        }
+
+        /** 世界坐标 → 域内线性索引（与 {@link ScopedPlacementCursor} 的域内映射同一份公式）。 */
+        private long domainIndex(int x, int y, int z) {
+            long domainX = (long) x - bounds.minX();
+            long domainY = (long) y - bounds.minY();
+            long domainZ = (long) z - bounds.minZ();
+            return (domainY * bounds.sizeZ() + domainZ) * bounds.sizeX() + domainX;
+        }
+
+        // ── PREFLIGHT ─────────────────────────────────────────────────────────────────
+
+        private void prepareSegment(int budget) throws IOException {
+            long limit = segment.cellCount();
+            long processed = 0L;
+            while (cellIndex < limit && processed < budget && workBudget.tryStartCell()) {
+                int x = segment.worldX(cellIndex);
+                int y = segment.worldY(cellIndex);
+                int z = segment.worldZ(cellIndex);
+                long index = domainIndex(x, y, z);
+                // 失败现场要能对上这一格：describeFailureStates 用 currentIndex 定位（必须在可能失败的
+                // 操作之前写，否则一次诊断故障会把"根因在哪一格"丢掉）
+                currentIndex = index;
+                PlacementSlot slot = slot(index);
+                if (!passMatches(slot)) {
+                    cellIndex++;
+                    processed++;
+                    continue;
+                }
+                if (!slot.isSupported()) {
+                    if (projection.getMode() == PlacementMode.STRICT) {
+                        failAt(Status.UNSUPPORTED_TRANSFORM, null, x, y, z);
+                        return;
+                    }
+                    cellIndex++;
+                    processed++;
+                    continue;
+                }
+                if (!chunkReady(x, z)) {
+                    stalled = true;
+                    return;
+                }
+                validateTileEntityData(slot);
+                Unit unit = unitAt(index, slot, x, y, z);
+                if (unit == null) {
+                    // 非锚点组员：由锚点所在段拥有并写入
+                    cellIndex++;
+                    processed++;
+                    continue;
+                }
+                if (unit.incomplete) {
+                    if (projection.getMode() == PlacementMode.STRICT) {
+                        failAt(Status.UNSUPPORTED_TRANSFORM, null, x, y, z);
+                        return;
+                    }
+                    skippedGroups++;
+                    addWarningSample("skipped an incomplete assembly group near "
+                        + x + "," + y + "," + z);
+                    cellIndex++;
+                    processed++;
+                    continue;
+                }
+                if (!prepareUnit(unit)) {
+                    return;
+                }
+                cellIndex++;
+                processed++;
+            }
+            if (cellIndex < limit) {
+                return;
+            }
+            if (!segmentPassesFinished()) {
+                return;
+            }
+            // 段需求全知：把差额托管进容器并预留本段额度（写前消费的前提）
+            Status escrowFailure = escrow.escrow(projection, segmentRequired);
+            if (escrowFailure != null) {
+                fail(escrowFailure, null);
+                return;
+            }
+            for (MaterialRequirements.Entry entry : segmentRequired.entries()) {
+                MaterialKey key = MaterialIdentities.keyOf(entry.getRequirement());
+                if (!projection.getBuffer().reserve(key, entry.getCount())) {
+                    fail(Status.NOT_ENOUGH_ITEMS, null);
+                    return;
+                }
+                segmentReserved.add(entry.getRequirement(), entry.getCount());
+            }
+            enterPhase(Stage.APPLY);
+        }
+
+        /**
+         * 段内准备一个安装单元：完整匹配、权限、non-force 冲突、成本归属。
+         *
+         * @return false 表示已按硬失败收口，调用方必须立即返回
+         */
+        private boolean prepareUnit(Unit unit) throws IOException {
+            PlacementSlot anchorSlot = slot(unit.anchorIndex);
+            int ax = worldX(unit.anchorIndex);
+            int ay = worldY(unit.anchorIndex);
+            int az = worldZ(unit.anchorIndex);
+            boolean anchorNeeds = !matchesDesired(anchorSlot, ax, ay, az, true);
+            boolean partnerNeeds = false;
+            PlacementSlot partnerSlot = null;
+            int px = 0;
+            int py = 0;
+            int pz = 0;
+            if (unit.partnerIndex >= 0L) {
+                partnerSlot = slot(unit.partnerIndex);
+                px = worldX(unit.partnerIndex);
+                py = worldY(unit.partnerIndex);
+                pz = worldZ(unit.partnerIndex);
+                partnerNeeds = !matchesDesired(partnerSlot, px, py, pz, true);
+            }
+            if (!anchorNeeds && !partnerNeeds) {
+                if (!anchorSlot.getState().isEmpty()) {
+                    matchedContentSlots++;
+                }
+                if (partnerSlot != null && !partnerSlot.getState().isEmpty()) {
+                    matchedContentSlots++;
+                }
+                // 匹配格零写、零预留、零费用
+                return true;
+            }
+            if (anchorNeeds && !checkEditable(anchorSlot, ax, ay, az)) {
+                return false;
+            }
+            if (partnerNeeds && !checkEditable(partnerSlot, px, py, pz)) {
+                return false;
+            }
+            // 组成本只在规范锚点上收一次（上半/头部零成本）
+            actionableSlots++;
+            addUnitCost(anchorSlot);
+            return true;
+        }
+
+        private boolean checkEditable(PlacementSlot slot, int x, int y, int z) {
+            if (!projection.isForce() && !world.isAirBlock(x, y, z)) {
+                failAt(Status.CONFLICT, null, x, y, z);
+                return false;
+            }
+            if (projection.isForce() || !slot.getState().isEmpty()) {
+                if (!modeAdapter.canEditAt(player, world, x, y, z)) {
+                    failAt(Status.ADVENTURE_DENIED, null, x, y, z);
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        private void addUnitCost(PlacementSlot anchorSlot) throws IOException {
+            RequiredItemStack required =
+                itemCostResolver.resolve(desired(anchorSlot), anchorSlot.getTileEntityData());
+            if (required != null) {
+                segmentRequired.add(required);
+            }
+        }
+
+        // ── APPLY ─────────────────────────────────────────────────────────────────────
+
+        private void applySegment(int budget) throws IOException {
+            long limit = segment.cellCount();
+            long processed = 0L;
+            while (cellIndex < limit && processed < budget && workBudget.tryStartCell()) {
+                int x = segment.worldX(cellIndex);
+                int y = segment.worldY(cellIndex);
+                int z = segment.worldZ(cellIndex);
+                long index = domainIndex(x, y, z);
+                // 失败现场要能对上这一格：describeFailureStates 用 currentIndex 定位（必须在可能失败的
+                // 操作之前写，否则一次诊断故障会把"根因在哪一格"丢掉）
+                currentIndex = index;
+                PlacementSlot slot = slot(index);
+                if (!passMatches(slot) || !slot.isSupported()) {
+                    cellIndex++;
+                    processed++;
+                    continue;
+                }
+                if (!chunkReady(x, z)) {
+                    stalled = true;
+                    return;
+                }
+                Unit unit = unitAt(index, slot, x, y, z);
+                if (unit == null || unit.incomplete) {
+                    cellIndex++;
+                    processed++;
+                    continue;
+                }
+                if (!writeUnit(unit, false)) {
+                    return;
+                }
+                cellIndex++;
+                processed++;
+            }
+            if (cellIndex < limit) {
+                return;
+            }
+            if (!segmentPassesFinished()) {
+                return;
+            }
+            enterPhase(Stage.FINALIZE);
+        }
+
+        // ── FINALIZE ──────────────────────────────────────────────────────────────────
+
+        private void finalizeSegment(int budget) throws IOException {
+            long limit = segment.cellCount();
+            long processed = 0L;
+            while (cellIndex < limit && processed < budget && workBudget.tryStartCell()) {
+                int x = segment.worldX(cellIndex);
+                int y = segment.worldY(cellIndex);
+                int z = segment.worldZ(cellIndex);
+                long index = domainIndex(x, y, z);
+                // 失败现场要能对上这一格：describeFailureStates 用 currentIndex 定位（必须在可能失败的
+                // 操作之前写，否则一次诊断故障会把"根因在哪一格"丢掉）
+                currentIndex = index;
+                PlacementSlot slot = slot(index);
+                if (!passMatches(slot) || !slot.isSupported()) {
+                    cellIndex++;
+                    processed++;
+                    continue;
+                }
+                if (!chunkReady(x, z)) {
+                    stalled = true;
+                    return;
+                }
+                Unit unit = unitAt(index, slot, x, y, z);
+                if (unit == null || unit.incomplete) {
+                    cellIndex++;
+                    processed++;
+                    continue;
+                }
+                if (!writeUnit(unit, true)) {
+                    return;
+                }
+                cellIndex++;
+                processed++;
+            }
+            if (cellIndex < limit) {
+                return;
+            }
+            if (!segmentPassesFinished()) {
+                return;
+            }
+            enterPhase(Stage.VERIFY);
+        }
+
+        /**
+         * 写入一个安装单元。
+         *
+         * <p><b>材料顺序（唯一施工顺序）</b>：{@code reserve} → 首次开工门控 → {@code consume + withdraw}
+         * → <b>世界 API</b>。消费必须在<b>首个可能改世界的调用之前</b>完成；两者之间不得检查预算而主动让出。
+         * token 已打标的单元（APPLY 已收费）在 FINALIZE 不再收费。</p>
+         *
+         * @param finalizePass true ＝ FINALIZE（可首次动手），false ＝ APPLY
+         * @return false 表示已按硬失败收口
+         */
+        private boolean writeUnit(Unit unit, boolean finalizePass) throws IOException {
+            PlacementSlot anchorSlot = slot(unit.anchorIndex);
+            int ax = worldX(unit.anchorIndex);
+            int ay = worldY(unit.anchorIndex);
+            int az = worldZ(unit.anchorIndex);
+            boolean anchorNeeds = !matchesDesired(anchorSlot, ax, ay, az, true);
+            boolean partnerNeeds = false;
+            PlacementSlot partnerSlot = null;
+            int px = 0;
+            int py = 0;
+            int pz = 0;
+            if (unit.partnerIndex >= 0L) {
+                partnerSlot = slot(unit.partnerIndex);
+                px = worldX(unit.partnerIndex);
+                py = worldY(unit.partnerIndex);
+                pz = worldZ(unit.partnerIndex);
+                partnerNeeds = !matchesDesired(partnerSlot, px, py, pz, true);
+            }
+            if (!anchorNeeds && !partnerNeeds) {
+                // 已经达成目标：APPLY 已写过的格在 FINALIZE 这一刻才算"确认成品"
+                if (finalizePass) {
+                    confirmPlaced(unit);
+                }
+                return true;
+            }
+            if (unit.partnerIndex >= 0L && !chunkReady(px, pz)) {
+                stalled = true;
+                return false;
+            }
+            if (anchorNeeds && !checkEditable(anchorSlot, ax, ay, az)) {
+                return false;
+            }
+            if (partnerNeeds && !checkEditable(partnerSlot, px, py, pz)) {
+                return false;
+            }
+            // token 已打标的单元（APPLY 已收费）在 FINALIZE 不再收费
+            if (!chargeToken.contains(Long.valueOf(unit.anchorIndex))) {
+                if (!chargeUnit(unit, anchorSlot)) {
+                    return false;
+                }
+            }
+            // **顺序固定**：下半/脚部（规范锚点，成本所有者）先、上半/头部后
+            if (anchorNeeds && !writeMember(anchorSlot, ax, ay, az, finalizePass)) {
+                return false;
+            }
+            if (partnerNeeds && !writeMember(partnerSlot, px, py, pz, finalizePass)) {
+                return false;
+            }
+            if (finalizePass) {
+                // FINALIZE 首次动手的成员在这一刻才算"即时确认安装成功"
+                if (anchorNeeds) {
+                    placedBlocks++;
+                    appliedCells.remove(Long.valueOf(unit.anchorIndex));
+                }
+                if (partnerNeeds) {
+                    placedBlocks++;
+                    appliedCells.remove(Long.valueOf(unit.partnerIndex));
+                }
+            }
+            return true;
+        }
+
+        /**
+         * 写一个成员。
+         *
+         * <p><b>APPLY</b>：只装方块本体（setBlock flags=0）并即时读回方块身份；metadata 与允许的 TE NBT
+         * 留给 FINALIZE。<b>FINALIZE</b>：恢复精确 metadata 与允许的 TE，再按有效目标判据即时读回核对。
+         * 每个真正可能改世界的调用<b>之前</b>置真 {@link #worldWriteEntered}（Q20）。</p>
+         *
+         * @return false 表示已按硬失败收口
+         */
+        private boolean writeMember(PlacementSlot slot, int x, int y, int z, boolean finalizePass) {
+            ResolvedState desired = desired(slot);
+            if (!finalizePass) {
+                if (world.getBlock(x, y, z) != desired.getBlock()
+                    || world.getBlockMetadata(x, y, z) != desired.getMetadata()) {
+                    worldWriteEntered = true;
+                    world.setBlock(x, y, z, desired.getBlock(), desired.getMetadata(), 0);
+                }
+                if (world.getBlock(x, y, z) != desired.getBlock()) {
+                    lostKnown = false;
+                    failAt(Status.PLACEMENT_FAILED, null, x, y, z);
+                    return false;
+                }
+                appliedCells.add(Long.valueOf(domainIndex(x, y, z)));
+                return true;
+            }
+            // FINALIZE：先确认方块本体还在（跨 tick 可能被外界换掉——force 也不豁免这一条）
+            if (world.getBlock(x, y, z) != desired.getBlock()) {
+                lostKnown = false;
+                failAt(Status.PLACEMENT_FAILED, null, x, y, z);
+                return false;
+            }
+            if (world.getBlockMetadata(x, y, z) != desired.getMetadata()) {
+                worldWriteEntered = true;
+                world.setBlockMetadataWithNotify(x, y, z, desired.getMetadata(), 0);
+            }
+            TileEntityData data = slot.getTileEntityData();
+            if (modeAdapter.restoreTileEntityData(desired.getBlock(), desired.getMetadata(), data)) {
+                worldWriteEntered = true;
+                if (!applyTileEntity(x, y, z, data) || !matches(world, x, y, z, desired, data)) {
+                    lostKnown = false;
+                    failAt(Status.PLACEMENT_FAILED, null, x, y, z);
+                    return false;
+                }
+            } else if (world.getBlock(x, y, z) != desired.getBlock()
+                || world.getBlockMetadata(x, y, z) != desired.getMetadata()) {
+                lostKnown = false;
+                failAt(Status.PLACEMENT_FAILED, null, x, y, z);
+                return false;
+            }
+            return true;
+        }
+
+        /** 对已经达成目标的格做 placed 确认（同格 APPLY/FINALIZE 不重复加；零写匹配格不算）。 */
+        private void confirmPlaced(Unit unit) {
+            if (appliedCells.remove(Long.valueOf(unit.anchorIndex))) {
+                placedBlocks++;
+            }
+            if (unit.partnerIndex >= 0L && appliedCells.remove(Long.valueOf(unit.partnerIndex))) {
+                placedBlocks++;
+            }
+        }
+
+        // ── VERIFY（CHECK：只读核对，漂移只记 warning） ─────────────────────────────────────
+
+        private void checkSegment(int budget) throws IOException {
+            long limit = segment.cellCount();
+            long processed = 0L;
+            while (cellIndex < limit && processed < budget && workBudget.tryStartCell()) {
+                int x = segment.worldX(cellIndex);
+                int y = segment.worldY(cellIndex);
+                int z = segment.worldZ(cellIndex);
+                long index = domainIndex(x, y, z);
+                // 失败现场要能对上这一格：describeFailureStates 用 currentIndex 定位（必须在可能失败的
+                // 操作之前写，否则一次诊断故障会把"根因在哪一格"丢掉）
+                currentIndex = index;
+                PlacementSlot slot = slot(index);
+                if (!passMatches(slot) || !slot.isSupported()) {
+                    cellIndex++;
+                    processed++;
+                    continue;
+                }
+                if (!chunkReady(x, z)) {
+                    stalled = true;
+                    return;
+                }
+                // 只做瞬时只读核对：漂移记 warning / 待补建，不修写、不终止后段、不再次收费
+                if (!matchesDesired(slot, x, y, z, false)) {
+                    driftedSlots++;
+                    addWarningSample("drift after install at " + x + "," + y + "," + z);
+                }
+                cellIndex++;
+                processed++;
+            }
+            if (cellIndex < limit) {
+                return;
+            }
+            if (!segmentPassesFinished()) {
+                return;
+            }
+            enterPhase(Stage.NOTIFY);
+        }
+
+        // ── NOTIFY（尽力而为） ──────────────────────────────────────────────────────────
+
+        private void notifySegment(int budget) {
+            long limit = segment.cellCount();
+            long processed = 0L;
+            while (cellIndex < limit && processed < budget && workBudget.tryStartCell()) {
+                int x = segment.worldX(cellIndex);
+                int y = segment.worldY(cellIndex);
+                int z = segment.worldZ(cellIndex);
+                // 尽力而为：不主动邻居物理激活，不为刷新同步加载
+                if (chunks.loaded(x, z)) {
+                    world.markBlockForUpdate(x, y, z);
+                }
+                cellIndex++;
+                processed++;
+            }
+            if (cellIndex < limit) {
+                return;
+            }
+            if (!segmentPassesFinished()) {
+                return;
+            }
+            enterPhase(Stage.RELEASE);
+        }
+
+        // ── RELEASE ───────────────────────────────────────────────────────────────────
+
+        private void releaseSegment() {
+            WorldSegment finished = segment;
+            releaseSegmentReservations();
+            chargeToken.clear();
+            appliedCells.clear();
+            releasedSlots += finished.cellCount();
+
+            long next = segmentOrdinal + 1L;
+            boolean hasNext = hasSegment(next);
+            boolean nextSharesColumn = hasNext && segments.segment(next).sharesColumnWith(finished);
+            if (!nextSharesColumn) {
+                // 本列的最后使用：逐列 release 并移除 held（有界性的第一落点）
+                chunks.releaseColumn(finished.minWorldX(), finished.minWorldZ());
+            }
+            if (hasNext) {
+                enterSegment(next);
+                enterPhase(Stage.PREFLIGHT);
+                return;
+            }
+            // 整轮收口：成功仅证明本轮处理结束，不证明此刻全域与蓝图一致
+            if (actionableSlots == 0L) {
+                if (matchedContentSlots > 0L) {
+                    complete(Status.SUCCESS, RunPhase.DONE);
+                } else {
+                    complete(Status.NOTHING_PLACEABLE, RunPhase.DONE);
+                }
+                return;
+            }
+            if (skippedGroups > 0L || driftedSlots > 0L) {
+                complete(Status.SUCCESS, RunPhase.COMPLETE_WITH_SKIPS);
+                return;
+            }
+            complete(Status.SUCCESS, RunPhase.DONE);
+        }
+
+        /** 释放本段未开工的预留（不退款给玩家，材料留在投影容器里）。 */
+        private void releaseSegmentReservations() {
+            MaterialBuffer buffer = projection.getBuffer();
+            for (MaterialRequirements.Entry entry : segmentReserved.entries()) {
+                MaterialKey key = MaterialIdentities.keyOf(entry.getRequirement());
+                long remaining = buffer.reservedOf(key);
+                if (remaining > 0L) {
+                    buffer.releaseReservation(key, remaining);
+                }
+            }
+        }
+
+        /** 终态出口的幂等释放：所有预留回到可用余额（取消 / 接管 / 停机 / 硬失败）。 */
+        private void releaseAllReservations() {
+            MaterialBuffer buffer = projection.getBuffer();
+            releaseSegmentReservations();
+            // 段状态被丢弃时，任何残留预留都属于本 run：逐个身份释放干净
+            for (MaterialRequirements.Entry entry : fullRequired.entries()) {
+                MaterialKey key = MaterialIdentities.keyOf(entry.getRequirement());
+                long remaining = buffer.reservedOf(key);
+                if (remaining > 0L) {
+                    buffer.releaseReservation(key, remaining);
+                }
+            }
+            for (MaterialRequirements.Entry entry : segmentRequired.entries()) {
+                MaterialKey key = MaterialIdentities.keyOf(entry.getRequirement());
+                long remaining = buffer.reservedOf(key);
+                if (remaining > 0L) {
+                    buffer.releaseReservation(key, remaining);
+                }
+            }
+        }
+
+        /**
+         * 收费一个安装单元：先全量验证本单元额度，再在不让出、不回调世界的临界段完成扣减。
+         *
+         * @return false 表示预留不足（零写终结，不透支），调用方立即返回
+         */
+        private boolean chargeUnit(Unit unit, PlacementSlot anchorSlot) {
+            RequiredItemStack required;
+            try {
+                required = itemCostResolver.resolve(desired(anchorSlot), anchorSlot.getTileEntityData());
+            } catch (IOException failure) {
+                throw new IllegalStateException("Could not resolve placement item cost", failure);
+            }
+            if (required == null) {
+                // 免费单元：不调用 amount=0 的 withdraw，但仍记录副作用入口与 token
+                chargeToken.add(Long.valueOf(unit.anchorIndex));
+                return true;
+            }
+            MaterialKey key = MaterialIdentities.keyOf(required);
+            long amount = 1L;
+            if (!projection.getBuffer().consumeReserved(key, amount)) {
+                // 写前消费失败 = 预留不足：零写终结，不透支
+                lostKnown = false;
+                failAt(Status.NOT_ENOUGH_ITEMS, null,
+                    worldX(unit.anchorIndex), worldY(unit.anchorIndex), worldZ(unit.anchorIndex));
+                return false;
+            }
+            chargedMaterials += amount;
+            unitCharged = amount;
+            chargeToken.add(Long.valueOf(unit.anchorIndex));
+            return true;
+        }
+
+        // ── 安装单元描述 ───────────────────────────────────────────────────────────────
+
+        /** 一个安装单元：单格或有限组的一对（锚点 + 伙伴）。 */
+        private static final class Unit {
+
+            final long anchorIndex;
+            final long partnerIndex;
+            final boolean incomplete;
+
+            Unit(long anchorIndex, long partnerIndex, boolean incomplete) {
+                this.anchorIndex = anchorIndex;
+                this.partnerIndex = partnerIndex;
+                this.incomplete = incomplete;
+            }
+        }
+
+        /**
+         * @return 本格的安装单元；{@code null} 表示本格不是单元锚点（非锚点组员，由锚点所在段拥有）
+         */
+        private Unit unitAt(long index, PlacementSlot slot, int x, int y, int z) throws IOException {
+            AssemblyGroup group = cursor.groupOf(index);
+            if (!group.isMember()) {
+                return new Unit(index, -1L, false);
+            }
+            if (!cursor.isGroupComplete(index)) {
+                // 裁域后残缺：宽松模式整组跳过并计数，STRICT 硬失败（绝不只写一半）
+                return new Unit(index, -1L, true);
+            }
+            if (!group.isAnchor()) {
+                return null;
+            }
+            return new Unit(index, cursor.partnerDomainIndex(index), false);
+        }
+
+        // ── 观测 ─────────────────────────────────────────────────────────────────────
+
         private void publishProgress() {
-            // 终态只走可靠回执/视图；不能在结算后再广播可丢帧使客户端复活。
-            if (stage == Stage.DONE) return;
-            if (stage == lastProgressStage && stalled == lastProgressWaiting) {
+            if (stage == Stage.DONE) {
+                return;
+            }
+            if (stage == lastProgressStage && segmentOrdinal == lastProgressSegment && stalled == lastProgressWaiting) {
                 progressTicks++;
                 if (progressTicks < PROGRESS_TICKS_PER_FRAME) {
                     return;
@@ -2375,17 +3156,13 @@ public final class ServerProjectionRegistry {
             }
             progressTicks = 0;
             lastProgressStage = stage;
+            lastProgressSegment = segmentOrdinal;
             lastProgressWaiting = stalled;
             try {
-                // 每次真正发布一次读数就取一个观测序号：可靠视图与 realtime 共用这个水位，
-                // 客户端因此能判断两条通道里哪一份更新，而不是让它们互相覆盖
                 RunSnapshot reading = progressReading(observations.tick());
                 projection.setProgress(reading.getDone(), reading.getTotal());
                 BlueprintPlacementNetwork.broadcastProgress(reading);
             } catch (RuntimeException | LinkageError | StackOverflowError observationFailure) {
-                // **观测失败只降级读数，绝不改变业务结论**：本方法在 step 的业务 try 之内，
-                // 让它抛出去会被那里的 catch 当成作业失败（甚至触发回滚）。读数读不出来、
-                // 广播发不出去，都只是"这一次没看到进度"。
                 QzArchitect.LOG.warn("Could not publish the reading of blueprint projection "
                     + projection.getId() + "; the job keeps running", observationFailure);
             }
@@ -2402,44 +3179,31 @@ public final class ServerProjectionRegistry {
         }
 
         /**
-         * @return 运行计数
+         * @return 运行计数。
          *
-         * <p><b>{@code charged} 报的是"真的从容器里扣掉了多少"</b>：{@code consumedItems} 记的是 APPLY
-         * 动过手的格所<b>拟</b>结算的成本，而实际扣减只发生在成功收口那一刻。把拟结算成本报成"已消费"，
-         * 就会在一次失败回滚之后显示一个正数——材料明明还完整留在容器里。成功提交前为 0，提交后等于
-         * 真正扣掉的件数。</p>
-         *
-         * <p>{@code placed / lost} 给不出真实值，必须报未知——拿扫描量或 SNAPSHOT 的待修改数冒充，
-         * 玩家会以为"已建成 N 格"。</p>
+         * <p>{@code charged} 是本 run 真实从容器扣掉的件数之和（写前消费 ⇒ 失败终态可以 &gt; 0）；
+         * {@code placed} 是本 run 曾经即时确认安装成功的唯一格数（CHECK 事后漂移不从它扣回）；
+         * {@code lost} 只在确实已知时报数，信息不完整时报 {@link RunCounters#UNKNOWN}。</p>
          */
         RunCounters counters() {
-            return new RunCounters(
-                committedMaterials, RunCounters.UNKNOWN, RunCounters.UNKNOWN);
+            return new RunCounters(chargedMaterials, placedBlocks, lostKnown ? knownLost : RunCounters.UNKNOWN);
         }
 
-        /** 已真正从容器扣减的件数；只由成功收口写入，因此失败回滚之后它仍是 0。 */
-        private long committedMaterials;
-
         /**
-         * 是否正处于连续等待中。
+         * @return 次生观测通道（Q8）：跳过聚合、warning 聚合与常量上界的限量样本。
          *
-         * <p><b>为什么不用"起点为负"表达"尚未开始等待"</b>：System.nanoTime() 的合法返回值本身可正可负
-         * （JVM 不规定基准点），拿它的符号当哨兵会让起点被反复重置、等待时长永远显示 0。
-         * 表达状态就用状态本身，不要借值域里某个取值兼职。</p>
+         * <p>存储故障事实不在执行器手上（保存发生在注册表），由注册表在收口时合并进 outcome。</p>
          */
-        private boolean waiting;
-        /** 当前连续等待的起点纳秒；只在等待标记为真时有效。 */
-        private long waitingSinceNanos;
+        RunWarnings warnings() {
+            return RunWarnings.of(skippedGroups, driftedSlots, warningSamples, null);
+        }
 
-        /**
-         * @return 当前连续等待已持续的毫秒数
-         *
-         * <p><b>必须用单调时钟</b>：墙上时钟会被校时回拨，回拨之后相减为负，而负时长过不了
-         * {@code RunSnapshot} 的非负校验——一次校时就能把正常作业拖成"观测抛异常"。单调时钟只保证不回退，
-         * 正好只干"量一段持续时间"这一件事。</p>
-         *
-         * <p><b>给时长、不给"开始时刻"</b>：专用服务器与客户端的时钟不同源，传时刻过去必然算错。</p>
-         */
+        private void addWarningSample(String sample) {
+            if (warningSamples.size() < RunWarnings.MAX_SAMPLES) {
+                warningSamples.add(sample);
+            }
+        }
+
         long waitedMillis() {
             if (!stalled) {
                 waiting = false;
@@ -2454,64 +3218,27 @@ public final class ServerProjectionRegistry {
             return elapsed <= 0L ? 0L : elapsed / 1_000_000L;
         }
 
-        /**
-         * 只读当前阶段的真实游标；快照的待修改数绝不能标成已放置。
-         *
-         * @param revision 本次观测的序号（可靠视图与 realtime 共用同一水位，客户端只接受更大的）
-         */
         RunSnapshot progressReading(long revision) {
             if (stage == Stage.DONE) {
-                // 终态：子相位留空、处理量按作用域封顶。这次运行"以什么方式结束"由 RunOutcome 表达，
-                // 快照只回答"最后停在哪"——不能拿 DONE 去查 ProgressStage（它没有对应的子相位）
-                return new RunSnapshot(runIdentity(), runPhaseOf(lifecycle.stage()), null, -1,
-                    cursor.getVolume(), cursor.getVolume(), RunWait.NONE, 0L, counters(),
-                    firstFailure == null ? ResultDetail.none() : firstFailure, revision);
-            }
-            BlueprintPlacementProtocol.ProgressStage phase =
-                BlueprintPlacementProtocol.ProgressStage.valueOf(stage.name());
-            long total;
-            long done;
-            switch (stage) {
-                case ROLLBACK:
-                case ROLLBACK_FINALIZE:
-                    total = originals.size();
-                    done = total - 1L - originalIndex;
-                    break;
-                case NOTIFY:
-                case ROLLBACK_VERIFY:
-                case ROLLBACK_NOTIFY:
-                    total = originals.size();
-                    done = originalIndex;
-                    break;
-                default:
-                    total = cursor.getVolume();
-                    done = positionIndex;
-                    break;
+                return new RunSnapshot(runIdentity(), runPhaseOf(lifecycle.stage()), null,
+                    segmentOrdinal, releasedSlots, cursor.getVolume(), RunWait.NONE, 0L, counters(),
+                    warnings(), firstFailure == null ? ResultDetail.none() : firstFailure, revision);
             }
             return new RunSnapshot(
                 runIdentity(),
                 runPhaseOf(lifecycle.stage()),
-                phase,
-                // 本批还没有空间段：段序号用"尚无当前段"，不伪造一个 0
-                -1,
-                done,
-                total,
+                progressStageOf(stage),
+                segmentOrdinal,
+                releasedSlots,
+                cursor.getVolume(),
                 stalled ? RunWait.CHUNKS : RunWait.NONE,
                 waitedMillis(),
                 counters(),
+                warnings(),
                 firstFailure == null ? ResultDetail.none() : firstFailure,
                 revision);
         }
 
-        /**
-         * 把作业期异常归类成状态码。
-         *
-         * <p><b>必须与 {@code create} / {@code fill} 的 catch 链同源</b>：同一个异常在"受理期解码"与"作业期解码"
-         * 两个时点抛出，不能给出两种状态码。此前只认 {@link MalformedBlueprintException}，
-         * 于是 {@link BlueprintTooLargeException}（调大限额可解决）在作业期被降级成
-         * {@code PLACEMENT_FAILED}，玩家看到的文案从"蓝图超限"变成"放置失败/已回滚"——
-         * 与受理期对同一份蓝图给出的结论自相矛盾。</p>
-         */
         private static Status rejectionStatus(Throwable failure) {
             for (Throwable current = failure; current != null; current = current.getCause()) {
                 if (current instanceof MalformedBlueprintException) {
@@ -2527,555 +3254,12 @@ public final class ServerProjectionRegistry {
             return Status.PLACEMENT_FAILED;
         }
 
-        private boolean isDone() {
-            return stage == Stage.DONE;
-        }
-
-        /** @return 当前相位是否在还原链上（四个 {@code ROLLBACK_*} 相位）。 */
-        private boolean restoring() {
-            return stage == Stage.ROLLBACK
-                || stage == Stage.ROLLBACK_FINALIZE
-                || stage == Stage.ROLLBACK_VERIFY
-                || stage == Stage.ROLLBACK_NOTIFY;
-        }
-
-        /**
-         * 区块可用性判据：还原相位走<b>恢复侧</b>需求，前向相位走前向侧。
-         *
-         * <p>两侧必须分开：供给层对已结算失败的列是终态，复用它会让"一次前向失败"永久堵死回滚
-         *（见 {@link PlacementChunkGate} 类注释「两套需求侧」）。</p>
-         *
-         * <p>前向缺列时顺带做一次<b>有界预取</b>（见 {@link PlacementChunkGate#prefetch}）：按足迹的列序
-         * 登记接下来的 {@code chunksPerTick} 列，只登记需求、不读世界、不推进游标——这正是"调大配置真的
-         * 提高吞吐"的落点。</p>
-         */
+        /** 区块可用性：BUILD 只有前向侧（不再有恢复侧）。 */
         private boolean chunkReady(int x, int z) {
-            if (restoring()) {
-                return chunks.readyForRestore(x, z);
-            }
-            if (chunks.ready(x, z)) {
-                return true;
-            }
-            chunks.prefetch(bounds, x, z, ServerPlacementConfig.getChunksPerTick());
-            return false;
+            return chunks.ready(x, z);
         }
 
-        private void preflight(int budget) {
-            long limit = Math.min(cursor.getVolume(), positionIndex + budget);
-            while (positionIndex < limit && workBudget.tryStartCell()) {
-                PlacementSlot slot = slot(positionIndex);
-                int x = worldX(positionIndex);
-                int y = worldY(positionIndex);
-                int z = worldZ(positionIndex);
-                if (!slot.isSupported()) {
-                    if (projection.getMode() == PlacementMode.STRICT) {
-                        failAt(Status.UNSUPPORTED_TRANSFORM, null, x, y, z);
-                        return;
-                    }
-                    unsupportedSkipped++;
-                    positionIndex++;
-                    continue;
-                }
-                if (!chunkReady(x, z)) {
-                    // 这一列还没轮到（或刚发现已被原版卸掉并退回重新登记）：本 tick 让出，游标不动。
-                    // 失败由 failureStatus() 在 step() 顶部收口——让出与失败是两件事
-                    stalled = true;
-                    return;
-                }
-                validateTileEntityData(slot);
-                // **先判「这一格是不是已经达成目标」，再谈冲突与计费**（用户 2026-09-20 裁定）：
-                // 旧顺序对所有 non-force 非空气先报 CONFLICT，于是「已经建好一部分」的投影再次填充时
-                // 会在第一个已建成的格上被自己的成果挡住——补建永远走不到。
-                // 达成目标的格零写、零费、也不查编辑权限（它不需要再动世界）。
-                if (matchesDesired(slot, x, y, z, true)) {
-                    // 「世界已经达成蓝图」与「蓝图本来就没内容」必须分开：前者是一次无事可做的**成功**
-                    // （玩家把一份建好的投影再填一次），后者才是 NOTHING_PLACEABLE。只统计蓝图非空的格。
-                    if (!slot.getState().isEmpty()) {
-                        matchedContentSlots++;
-                    }
-                } else {
-                    if (!projection.isForce() && !world.isAirBlock(x, y, z)) {
-                        failAt(Status.CONFLICT, null, x, y, z);
-                        return;
-                    }
-                    if (projection.isForce() || !slot.getState().isEmpty()) {
-                        if (!modeAdapter.canEditAt(player, world, x, y, z)) {
-                            failAt(Status.ADVENTURE_DENIED, null, x, y, z);
-                            return;
-                        }
-                        // 只统计「真的需要写」的格：整份投影都已达成目标时它为 0 -> NOTHING_PLACEABLE，
-                        // 而不是把一份已经建好的投影再从头收一次材料。
-                        actionableSlots++;
-                        try {
-                            RequiredItemStack requiredItem =
-                                itemCostResolver.resolve(desired(slot), slot.getTileEntityData());
-                            // null 表示该位置没有物品形态：免费放置，无需求且不消耗
-                            //（所有游戏模式一致）。注意这里直接进聚合集合：逐格对象会与体积同阶
-                            if (requiredItem != null) {
-                                requiredItems.add(requiredItem);
-                            }
-                        } catch (IOException failure) {
-                            throw new IllegalStateException("Could not resolve placement item cost", failure);
-                        }
-                    }
-                }
-                positionIndex++;
-            }
-            if (positionIndex == cursor.getVolume()) {
-                if (actionableSlots == 0L) {
-                    if (matchedContentSlots > 0L) {
-                        // 边界全匹配：这一轮没有任何要动的东西，但世界已经达成蓝图。这是一次
-                        // 「无事可做」的成功——不托管、不扣料、状态进 COMPLETE。玩家把建好的投影
-                        // 再填一次，不该收到「没有可放置方块」；那会同时把失败语义和状态档位一起搞错。
-                        complete(Status.SUCCESS);
-                        return;
-                    }
-                    fail(Status.NOTHING_PLACEABLE, null);
-                    return;
-                }
-                // 需求到这里才全知：材料在这一刻被托管进投影容器（不变量 P5 的唯一入口）。
-                // 失败（材料不足 / 容器落盘不了）时整份拒绝，且此时**还没有写世界**（writesStarted 仍为 false），
-                // 因此不需要回滚链——投影退回待填充，材料仍在物品栏（落盘失败时由托管方原样退回）。
-                Status escrowFailure = escrow.escrow(projection, requiredItems);
-                if (escrowFailure != null) {
-                    fail(escrowFailure, null);
-                    return;
-                }
-                positionIndex = 0L;
-                enterPhase(Stage.SNAPSHOT);
-            }
-        }
-
-        private void snapshot(int budget) throws IOException {
-            long limit = Math.min(cursor.getVolume(), positionIndex + budget);
-            while (positionIndex < limit && workBudget.tryStartCell()) {
-                int x = worldX(positionIndex);
-                int y = worldY(positionIndex);
-                int z = worldZ(positionIndex);
-                if (!chunkReady(x, z)) {
-                    // 这一列还没轮到（或刚发现已被原版卸掉并退回重新登记）：本 tick 让出，游标不动。
-                    // 失败由 failureStatus() 在 step() 顶部收口——让出与失败是两件事
-                    stalled = true;
-                    return;
-                }
-                originals.capture(world, x, y, z);
-                PlacementSlot slot = slot(positionIndex);
-                if (slot.isSupported() && !matchesDesired(slot, x, y, z, true)) {
-                    changedBlocks++;
-                }
-                positionIndex++;
-            }
-            if (positionIndex == cursor.getVolume()) {
-                positionIndex = 0L;
-                enterPhase(Stage.APPLY);
-            }
-        }
-
-        private void apply(int budget) {
-            writesStarted = true;
-            long limit = Math.min(cursor.getVolume(), positionIndex + budget);
-            while (positionIndex < limit && workBudget.tryStartCell()) {
-                PlacementSlot slot = slot(positionIndex);
-                if (!slot.isSupported()) {
-                    positionIndex++;
-                    continue;
-                }
-                int x = worldX(positionIndex);
-                int y = worldY(positionIndex);
-                int z = worldZ(positionIndex);
-                if (!chunkReady(x, z)) {
-                    // 这一列还没轮到（或刚发现已被原版卸掉并退回重新登记）：本 tick 让出，游标不动。
-                    // 失败由 failureStatus() 在 step() 顶部收口——让出与失败是两件事
-                    stalled = true;
-                    return;
-                }
-                // 先判「是不是已经达成目标」：达成即零写跳过——这是补建的落点（预检与写入两处的判据同一份）。
-                if (matchesDesired(slot, x, y, z, true)) {
-                    positionIndex++;
-                    continue;
-                }
-                if (!projection.isForce() && !world.isAirBlock(x, y, z)) {
-                    failAt(Status.CONFLICT, null, x, y, z);
-                    return;
-                }
-
-                club.heiqi.qz_architect.blueprint.model.BlueprintState targetState = slot.getState();
-                if (!projection.isForce() && targetState.isEmpty()) {
-                    positionIndex++;
-                    continue;
-                }
-                // 跨 tick 复核编辑权限：PREFLIGHT 放行与真正动手之间世界可能已经变化（巨构下这两步
-                // 相隔可能几分钟到几十分钟）。只在「确实要写」之前问一次，创造模式恒为 true、无额外代价。
-                if (!modeAdapter.canEditAt(player, world, x, y, z)) {
-                    failAt(Status.ADVENTURE_DENIED, null, x, y, z);
-                    return;
-                }
-                ResolvedState desired = desired(slot);
-                TileEntityData desiredTileEntity = slot.getTileEntityData();
-                Block currentBlock = world.getBlock(x, y, z);
-                int currentMetadata = world.getBlockMetadata(x, y, z);
-                if (currentBlock != desired.getBlock()
-                    || currentMetadata != desired.getMetadata()
-                    || !matchesTileEntity(x, y, z, desiredTileEntity)) {
-                    // **材料按「这一格真的动手」结算**：开工即消耗，且必须在 setBlock 之前记——
-                    // 写入本身可能先改世界或产出掉落再失败，把材料记在写入之后会让那半次动作白拿。
-                    // 预检需求只用于托管差额，扣减一律以这里累加的实际消费为准。
-                    try {
-                        RequiredItemStack charged =
-                            itemCostResolver.resolve(desired, slot.getTileEntityData());
-                        if (charged != null) {
-                            consumedItems.add(charged);
-                        }
-                    } catch (IOException failure) {
-                        throw new IllegalStateException("Could not resolve placement item cost", failure);
-                    }
-                    if (currentBlock != desired.getBlock() || currentMetadata != desired.getMetadata()) {
-                        world.setBlock(x, y, z, desired.getBlock(), desired.getMetadata(), 0);
-                    }
-                    if (world.getBlock(x, y, z) != desired.getBlock()) {
-                        failAt(Status.PLACEMENT_FAILED, null, x, y, z);
-                        return;
-                    }
-                }
-                positionIndex++;
-            }
-            if (positionIndex == cursor.getVolume()) {
-                positionIndex = 0L;
-                enterPhase(Stage.FINALIZE);
-            }
-        }
-
-        private void finalizeStates(int budget) {
-            long limit = Math.min(cursor.getVolume(), positionIndex + budget);
-            while (positionIndex < limit && workBudget.tryStartCell()) {
-                PlacementSlot slot = slot(positionIndex);
-                if (!slot.isSupported()) {
-                    positionIndex++;
-                    continue;
-                }
-                int x = worldX(positionIndex);
-                int y = worldY(positionIndex);
-                int z = worldZ(positionIndex);
-                club.heiqi.qz_architect.blueprint.model.BlueprintState targetState = slot.getState();
-                if (!projection.isForce() && targetState.isEmpty()) {
-                    positionIndex++;
-                    continue;
-                }
-                if (!chunkReady(x, z)) {
-                    // 终局化同样读写世界（getBlock / setBlockMetadataWithNotify / applyTileEntity）：区块
-                    // 没轮到就让出本 tick。第 92 路审查实测，这一相位此前是唯一没有闸门的读写相位
-                    stalled = true;
-                    return;
-                }
-                // **已完整达成目标的格零写**：FINALIZE 原来对所有 supported 非空格无条件 restore metadata +
-                // applyTileEntity，于是「本来就匹配的 TE」会被 readFromNBT / validate / markDirty 重写一遍——
-                // 既违背判定顺序修正的零写承诺，也让未通过 preflight 权限门控的格在跨 tick 变化后被顺手覆盖。
-                // 判据与 PREFLIGHT / APPLY 用同一份 matchesDesired：APPLY 刚写过的格此时 TE 尚未恢复，
-                // 精确比对必然不匹配，因此不会被这里跳过。
-                if (matchesDesired(slot, x, y, z, true)) {
-                    positionIndex++;
-                    continue;
-                }
-                // 跨 tick 复核编辑权限：与 APPLY 同一条理由，只是这一步写的是 metadata 与 TE。
-                if (!modeAdapter.canEditAt(player, world, x, y, z)) {
-                    failAt(Status.ADVENTURE_DENIED, null, x, y, z);
-                    return;
-                }
-                ResolvedState desired = desired(slot);
-                if (world.getBlock(x, y, z) != desired.getBlock()) {
-                    failAt(Status.PLACEMENT_FAILED, null, x, y, z);
-                    return;
-                }
-                if (world.getBlockMetadata(x, y, z) != desired.getMetadata()) {
-                    world.setBlockMetadataWithNotify(x, y, z, desired.getMetadata(), 0);
-                }
-                TileEntityData desiredTileEntity = slot.getTileEntityData();
-                if (modeAdapter.restoreTileEntityData(
-                    desired.getBlock(), desired.getMetadata(), desiredTileEntity)) {
-                    if (!applyTileEntity(x, y, z, desiredTileEntity)
-                        || !matches(world, x, y, z, desired, desiredTileEntity)) {
-                        failAt(Status.PLACEMENT_FAILED, null, x, y, z);
-                        return;
-                    }
-                } else if (world.getBlock(x, y, z) != desired.getBlock()
-                    || world.getBlockMetadata(x, y, z) != desired.getMetadata()) {
-                    failAt(Status.PLACEMENT_FAILED, null, x, y, z);
-                    return;
-                }
-                positionIndex++;
-            }
-            if (positionIndex == cursor.getVolume()) {
-                positionIndex = 0L;
-                enterPhase(Stage.VERIFY);
-            }
-        }
-
-        private void verify(int budget) throws IOException {
-            long limit = Math.min(cursor.getVolume(), positionIndex + budget);
-            while (positionIndex < limit && workBudget.tryStartCell()) {
-                int x = worldX(positionIndex);
-                int y = worldY(positionIndex);
-                int z = worldZ(positionIndex);
-                if (!chunkReady(x, z)) {
-                    // 校验同样要读世界：区块没轮到就让出本 tick。原来这里问的是 world.blockExists，
-                    // 而它在判据之前就已读过方块（matchesDesired / matchesStable）——服务端读一个已卸载
-                    // 的区块会惰性同步加载它，等于绕开 chunksPerTick 节流（机制见 PlacementChunkGate）
-                    stalled = true;
-                    return;
-                }
-                PlacementSlot slot = slot(positionIndex);
-                boolean matches = slot.isSupported()
-                    ? matchesDesired(slot, x, y, z, false)
-                    : originals.get(Math.toIntExact(positionIndex)).matchesStable(world);
-                if (!matches) {
-                    failAt(Status.PLACEMENT_FAILED, null, x, y, z);
-                    return;
-                }
-                positionIndex++;
-            }
-            if (positionIndex == cursor.getVolume()) {
-                originalIndex = 0;
-                enterPhase(Stage.NOTIFY);
-            }
-        }
-
-        /**
-         * 账本读/还原失败的日志口径（第 47 路审查 F5）：<b>只对第一条打完整栈</b>。
-         *
-         * <p>巨构故障下逐条打栈会把主线程拖在日志 I/O 上（64 格实测 256 条 ERROR+堆栈集中在 4 个 tick），
-         * 而作业此时已经注定以 {@code ROLLBACK_FAILED} 收口——后续记录只需计数。</p>
-         */
-        private static void logLedgerFailure(String what, long index, Throwable failure) {
-            QzArchitect.LOG.error("Blueprint " + what + " could not process ledger record " + index, failure);
-        }
-
-        /** 同一批里被跳过的账本记录数（>1 时才补一条汇总，避免逐条打日志）。 */
-        private static void logSkippedLedgerRecords(String what, int unreadable) {
-            if (unreadable > 1) {
-                QzArchitect.LOG.error("Blueprint " + what + " skipped " + (unreadable - 1)
-                    + " further unreadable ledger record(s) in this batch (total " + unreadable + ")");
-            }
-        }
-
-        /** 同一批里没能通知的方块数（>1 时才补一条汇总）。 */
-        private static void logUnnotifiedBlocks(int unnotified) {
-            if (unnotified > 1) {
-                QzArchitect.LOG.warn("Skipped " + (unnotified - 1)
-                    + " further blueprint block update notification(s) in this batch (total " + unnotified + ")");
-            }
-        }
-
-        private void rollback(int budget) throws IOException {
-            int processed = 0;
-            int unreadable = 0;
-            while (originalIndex >= 0L && processed < budget && workBudget.tryStartCell()) {
-                // **账本读取必须在 try 内**（审查报的 P9）。读失败若逃出本方法，会撞上 step() 的 catch
-                // → failWithDetail 的回滚系早退：它只置 rollbackFailed 就返回，本 tick 到此为止。游标虽靠
-                // originalIndex-- 前进了一格，但**本方法的批次预算被彻底绕过**——回滚链退化成每条记录各烧
-                // 一个 tick（实测 8 条记录：32 条异常栈严格 4N，处理 tick 32 个 + 相位切换 4 个 = 36 tick；
-                // 第 47 路审查独立复现 64 格为 256 条栈 / 260 tick。巨构下与永不终结等价）。
-                // 移进 try 后，读失败与还原失败同等对待：如实记 rollbackFailed 并在批内走完。
-                long readIndex = originalIndex;
-                RollbackLedger.Record original;
-                try {
-                    original = originals.get(readIndex);
-                } catch (IOException | RuntimeException | LinkageError failure) {
-                    rollbackFailed = true;
-                    if (unreadable++ == 0) {
-                        logLedgerFailure("rollback", readIndex, failure);
-                    }
-                    // 读不回来的记录没法还原，游标只能前进——否则会永远卡在同一条上
-                    originalIndex--;
-                    processed++;
-                    continue;
-                }
-                if (!chunks.readyForRestore(original.getX(), original.getZ())) {
-                    // F1：这一列现在读不到（作业期间被原版卸掉 / 前向从未备齐）。还原绝不能跳过它——
-                    // 跳过就等于把这一格留在被改过的状态。让出本 tick，**游标不动**，下一 tick 重试同一条。
-                    stalled = true;
-                    return;
-                }
-                originalIndex--;
-                try {
-                    if (!original.restoreBlock(world)) {
-                        rollbackFailed = true;
-                    }
-                } catch (RuntimeException | LinkageError failure) {
-                    rollbackFailed = true;
-                    if (unreadable++ == 0) {
-                        logLedgerFailure("rollback", readIndex, failure);
-                    }
-                }
-                processed++;
-            }
-            logSkippedLedgerRecords("rollback", unreadable);
-            if (originalIndex < 0) {
-                originalIndex = originals.size() - 1;
-                enterPhase(Stage.ROLLBACK_FINALIZE);
-            }
-        }
-
-        private void finalizeRollback(int budget) throws IOException {
-            int processed = 0;
-            int unreadable = 0;
-            while (originalIndex >= 0L && processed < budget && workBudget.tryStartCell()) {
-                long readIndex = originalIndex;   // 同上（P9）：读失败必须在批内处理，别让预算被绕过
-                RollbackLedger.Record original;
-                try {
-                    original = originals.get(readIndex);
-                } catch (IOException | RuntimeException | LinkageError failure) {
-                    rollbackFailed = true;
-                    if (unreadable++ == 0) {
-                        logLedgerFailure("rollback finalization", readIndex, failure);
-                    }
-                    originalIndex--;
-                    processed++;
-                    continue;
-                }
-                if (!chunks.readyForRestore(original.getX(), original.getZ())) {
-                    // 同 rollback：metadata 与 TE 的还原同样要在列可读时做，且游标不动
-                    stalled = true;
-                    return;
-                }
-                originalIndex--;
-                try {
-                    if (!original.restoreData(world)) {
-                        rollbackFailed = true;
-                    }
-                } catch (RuntimeException | LinkageError failure) {
-                    rollbackFailed = true;
-                    if (unreadable++ == 0) {
-                        logLedgerFailure("rollback finalization", readIndex, failure);
-                    }
-                }
-                processed++;
-            }
-            logSkippedLedgerRecords("rollback finalization", unreadable);
-            if (originalIndex < 0) {
-                originalIndex = 0;
-                enterPhase(Stage.ROLLBACK_VERIFY);
-            }
-        }
-
-        private void verifyRollback(int budget) throws IOException {
-            int unreadable = 0;
-            long limit = Math.min(originals.size(), originalIndex + budget);
-            while (originalIndex < limit && workBudget.tryStartCell()) {
-                long readIndex = originalIndex;
-                RollbackLedger.Record original;
-                try {
-                    original = originals.get(readIndex);
-                } catch (IOException | RuntimeException | LinkageError failure) {
-                    rollbackFailed = true;
-                    if (unreadable++ == 0) {
-                        logLedgerFailure("rollback verification", readIndex, failure);
-                    }
-                    originalIndex++;
-                    continue;
-                }
-                if (!chunks.readyForRestore(original.getX(), original.getZ())) {
-                    // 校验要读世界，列不可读时不能把它判成"还原失败"——让出本 tick，游标不动
-                    stalled = true;
-                    return;
-                }
-                originalIndex++;
-                try {
-                    if (!original.matchesStable(world)) {
-                        rollbackFailed = true;
-                        QzArchitect.LOG.error("Blueprint rollback verification failed at " + original.coordinates());
-                    }
-                } catch (RuntimeException | LinkageError failure) {
-                    rollbackFailed = true;
-                    if (unreadable++ == 0) {
-                        logLedgerFailure("rollback verification", readIndex, failure);
-                    }
-                }
-            }
-            logSkippedLedgerRecords("rollback verification", unreadable);
-            if (originalIndex == originals.size()) {
-                originalIndex = 0;
-                enterPhase(Stage.ROLLBACK_NOTIFY);
-            }
-        }
-
-        private void notifyChanges(int budget, boolean committed) throws IOException {
-            int unnotified = 0;
-            long limit = Math.min(originals.size(), originalIndex + budget);
-            while (originalIndex < limit && workBudget.tryStartCell()) {
-                // 本相位的读取同样必须在 try 内（P9 的第四个也是最后一个点，独立收尾时实测漏在这里）：
-                // 读失败逃出去会撞上 step() 的 catch——成功路径上它会**把一个已成功的放置拖进回滚链**
-                // （failWithDetail 在 NOTIFY 相位不早退），回滚路径上则退化成每条记录一个 tick。
-                // 语义上通知相位只做 markBlockForUpdate：本相位既有的容错口径就是「提交路径容忍通知失败、
-                // 回滚路径记为回滚不完整」，读取失败沿用同一口径，不再影响终态选择。
-                long readIndex = originalIndex++;
-                try {
-                    RollbackLedger.Record original = originals.get(readIndex);
-                    if (chunks.loaded(original.getX(), original.getZ())) {
-                        world.markBlockForUpdate(original.getX(), original.getY(), original.getZ());
-                    } else {
-                        // 通知是**尽力而为**：列不在内存就投递不出去。它不改变"世界已还原 / 已提交"的
-                        // 结论——还原链的完整性由 ROLLBACK / ROLLBACK_FINALIZE / ROLLBACK_VERIFY 三个
-                        // 相位各自等待列可用来保证（F1），通知相位不该把一次投递不到报成回滚失败。
-                        unnotified++;
-                    }
-                } catch (IOException | RuntimeException | LinkageError failure) {
-                    if (!committed) {
-                        rollbackFailed = true;
-                    }
-                    if (unnotified++ == 0) {
-                        QzArchitect.LOG.warn("Could not notify blueprint block update at record " + readIndex,
-                            failure);
-                    }
-                }
-            }
-            logUnnotifiedBlocks(unnotified);
-            if (originalIndex != originals.size()) {
-                return;
-            }
-            if (committed) {
-                // 此点之后不再存在失败路径：扣减失败会传播到 fail(PLACEMENT_FAILED) -> 回滚链。
-                withdrawMaterials();
-                complete(Status.SUCCESS);
-            } else {
-                complete(rollbackFailed ? Status.ROLLBACK_FAILED : failureStatus);
-            }
-        }
-
-        /**
-         * 收口扣减：把这份投影的需求从虚拟容器里扣掉（<b>提交路径上唯一的材料动作</b>）。
-         *
-         * <p>材料在 PREFLIGHT 就被托管进容器，这里不再回看物品栏——材料离开玩家只发生在填充那一次。
-         * 扣不动说明容器与需求对不上（例如同一份投影被并发改过），必须抛出去走失败链：
-         * 世界此时已经写好一部分，回滚会连它一起还原；静默吞掉会留下"建好了但账不平"的存档。</p>
-         */
-        private void withdrawMaterials() {
-            MaterialBuffer buffer = projection.getBuffer();
-            // **先全量预检、再扣减**：逐条扣减时中途失败会留下"已扣一部分"的账，而失败路径
-            // （回滚、退回待填充）的语义是"材料留在容器里"——半扣的账既对不上整份需求，
-            // 也说不清玩家还剩多少。预检把扣减变成不会中途失败的临界区（同一线程、单次收口调用）。
-            //
-            // 依据是 {@code consumedItems}（APPLY 真正动过手的格）而不是预检需求：两者在跨 tick 竞态下
-            // 会分叉——预检欠建、动手前被别人建好的格会被跳过，不能再为它扣费；托管多出来的差额
-            // 留在容器里，正是"未消费余额"的天然形态（下次填充按差额补，不会重复搬运）。
-            for (MaterialRequirements.Entry entry : consumedItems.entries()) {
-                MaterialKey key = MaterialIdentities.keyOf(entry.getRequirement());
-                if (!buffer.covers(key, entry.getCount())) {
-                    throw new IllegalStateException("Projection material buffer does not cover "
-                        + entry.getCount() + "x " + key + " at the commit point");
-                }
-            }
-            long withdrawn = 0L;
-            for (MaterialRequirements.Entry entry : consumedItems.entries()) {
-                MaterialKey key = MaterialIdentities.keyOf(entry.getRequirement());
-                if (!buffer.withdraw(key, entry.getCount())) {
-                    throw new IllegalStateException("Projection material withdrawal failed after a"
-                        + " successful pre-check: " + entry.getCount() + "x " + key);
-                }
-                withdrawn += entry.getCount();
-            }
-            // 到这里才算真的扣了：观测层的 charged 只认这个数（上面任何一次抛出都不会走到这里）
-            committedMaterials = withdrawn;
-        }
+        // ── 失败与收口 ─────────────────────────────────────────────────────────────────
 
         private void fail(Status status, Throwable failure) {
             failWithDetail(status, failure, ResultDetail.none());
@@ -3086,28 +3270,18 @@ public final class ServerProjectionRegistry {
         }
 
         /**
-         * 失败收口：记录首个失败阶段与定位载荷，并按 I2 决定「未写入即终态」还是「回滚链」。
+         * 硬失败收口：冻结首失败根因，按 Q20 的开工事实选终态。
          *
-         * @param status  失败码
-         * @param failure 原始异常（可为 null）
-         * @param detail  定位载荷；无定位时用 {@link ResultDetail#none()}
+         * <p>未调用过世界 API ⇒ {@code FAILED}；调用过（无论成败）⇒ {@code PARTIAL_ERROR}。首失败一经冻结
+         * 不再被后续失败覆盖。</p>
          */
         private void failWithDetail(Status status, Throwable failure, ResultDetail detail) {
             if (stage == Stage.DONE) {
                 return;
             }
-            boolean rollbackPhase = stage == Stage.ROLLBACK
-                || stage == Stage.ROLLBACK_FINALIZE
-                || stage == Stage.ROLLBACK_VERIFY
-                || stage == Stage.ROLLBACK_NOTIFY;
-            // 首次失败才是根因：后续失败（尤其是回滚链上的）不得覆盖它，
-            // 无论定位、相位还是现场，玩家/运维要看的都是"第一处出问题的地方"
-            boolean first = !rollbackPhase && failureStage == null;
+            boolean first = failureStage == null;
             if (first) {
-                // **先采现场、后置相位**：采集要读世界与实体 NBT，它自己可能抛（兜底列表见
-                // captureFirstFailure）。若先把 failureStage 置上，逃出来的失败会让下一次 failWithDetail
-                // 认为"首失败已经记过"——真正的原始码被诊断故障顶掉，detailFor 还会发一个空载荷。
-                // 这正是本批要消灭的形态，两件事的顺序因此不能反。
+                // **先采现场、后置相位**：采集自己可能抛，反序会让真正的原始码被诊断故障顶掉
                 ResultDetail captured = captureFirstFailure(status, detail);
                 failureStage = stage;
                 firstFailure = captured;
@@ -3115,51 +3289,32 @@ public final class ServerProjectionRegistry {
             if (failure != null) {
                 QzArchitect.LOG.error("Blueprint build job " + projection.getId() + " failed at phase "
                     + stage + " (" + status + ")" + describeDetail(detail), failure);
-            } else if (first || failureStage == null) {
-                // 业务失败（CONFLICT / PLACEMENT_FAILED …）传进来的异常是 null。旧口径只在异常非 null 时
-                // 打日志，于是「为什么失败」在服务端彻底无痕：2026-09-20 实机事故的日志里只有 5941 条
-                // 回滚复核失败，原始失败码与坐标全丢。首失败必须有可检索的记录，与异常无关，
-                // 现场摘要同样进日志——服务端日志是运维唯一能翻的地方。
+            } else if (first) {
                 QzArchitect.LOG.warn("Blueprint build job " + projection.getId() + " failed at phase "
                     + stage + " (" + status + ")" + describeDetail(detail) + describeSummary(firstFailure));
             }
-            if (rollbackPhase) {
-                rollbackFailed = true;
-                return;
+            if (unitCharged > 0L && lostKnown) {
+                knownLost += unitCharged;
+                unitCharged = 0L;
             }
             failureStatus = status;
-            if (!writesStarted) {
-                complete(status);
-                return;
-            }
-            originalIndex = originals.size() - 1;
-            enterPhase(Stage.ROLLBACK);
+            releaseAllReservations();
+            complete(status, worldWriteEntered ? RunPhase.PARTIAL_ERROR : RunPhase.FAILED);
         }
 
-
-        /**
-         * 进入一个推进相位：相位照常记录给客户端，同时把统一生命周期推到对应阶段。
-         *
-         * <p>终态相位（{@code DONE}）不从这里进——它只说明「结束了」，以什么方式结束由 {@link Settlement} 决定
-         * （独立审查实测：把 DONE 当普通相位投影会在停机路径上抛非法迁移）。</p>
-         */
         private void enterPhase(Stage next) {
             if (next.isTerminalPhase()) {
                 throw new IllegalStateException("Terminal phase must be settled, not entered: " + next);
             }
             stage = next;
-            BlueprintJobStage unified = next.unifiedProgress();
-            if (lifecycle.stage() != unified) {
-                lifecycle.advanceTo(unified);
-            }
+            // **每个段级相位都从段首重新遍历**（非液体趟 → 液体趟）：不重置的话，上一相位结束时
+            // cellIndex 已停在段末，新相位的 while 条件当场为假、整段空转（世界一格都不写）。
+            cellIndex = 0L;
+            pass = 0;
+            // 段级子相位不投影统一阶段：整轮恒停在 ENCODING（Q18；回边来源已删除）
         }
 
-        /**
-         * 终止语义 → 统一终态。同一语义重复结算是幂等的；<b>语义不一致则如实报错</b>
-         * （静默覆盖会让「这次到底是怎么结束的」永远查不出来）。
-         */
         private void settle(Settlement settlement) {
-            // 作业到此结束：把为它加载过的列标记卸载（幂等；只碰本作业自己加载的列，见闸门类注释）
             chunks.releaseAll();
             BlueprintJobStage terminal = ServerProjectionRegistry.terminalStage(settlement);
             if (lifecycle.isTerminal()) {
@@ -3178,86 +3333,39 @@ public final class ServerProjectionRegistry {
             }
         }
 
-        /**
-         * 停机放弃：世界已被同步回滚、玩家拿不到回执。
-         *
-         * <p><b>回滚不完整时不能记成「放弃」</b>：{@code worldRestored == false} 意味着世界停在中间态，
-         * 那与「已还原、只是没回执」是两回事——前者按失败收口才诚实。</p>
-         */
-        private void abandonForServerStop(boolean worldRestored) {
+        private void complete(Status status, RunPhase phase) {
             stage = Stage.DONE;
-            if (lifecycle.isTerminal()) {
-                return;
-            }
-            settle(worldRestored ? Settlement.ABANDONED : Settlement.FAILURE);
-        }
-
-        private void complete(Status status) {
-            // 终态先落定，再投影到统一生命周期，最后回报。两件事解耦（第 47 路审查 F2/F4）：
-            // 生命周期投影是内部记账、回报是作业结论，任何一方失败都不该吞掉另一方。
-            // **口径订正（第 48 路审查 I4 实测）**：不吞回报异常时，异常只穿出**当前这一个 tick**——
-            // 下一 tick 的 onServerTick 照常 closeLedger + 释放 activeJob（实测 escaped=1、firstEscapeTick=0、
-            // activeJob=NULL），所以此前写的「永久 BUSY + 账本临时件泄漏」是把后果说满了。真实代价是
-            // ①服务端零日志（玩家只能等客户端 30 s 本地超时）、②那一帧终态回执永久丢失、
-            // ③异常穿进 tick 循环本身就不该发生。
-            stage = Stage.DONE;
+            releaseAllReservations();
             try {
-                settle(settlementOf(status));
+                // 成败按 **status** 判，相位只区分"放弃"：PARTIAL_ERROR / COMPLETE_WITH_SKIPS 不是
+                // 新的成败维度。按相位判会让一次 PLACEMENT_FAILED 的硬失败落成 DONE
+                //（PARTIAL_ERROR 落到 else -> SUCCESS -> finish(true)）。
+                Settlement settlement = phase == RunPhase.CANCELLED || phase == RunPhase.INTERRUPTED
+                    ? Settlement.ABANDONED
+                    : status == Status.SUCCESS || status == Status.NOTHING_PLACEABLE
+                        ? Settlement.SUCCESS
+                        : Settlement.FAILURE;
+                settle(settlement);
             } catch (RuntimeException | LinkageError failure) {
                 QzArchitect.LOG.error("Blueprint placement job " + projection.getId()
                     + " could not project " + status + " onto the unified lifecycle", failure);
             }
-            reportQuietly(status);
+            reportQuietly(status, phase);
         }
 
-        /**
-         * 回报终态。<b>回报只是通知调用方</b>：它的失败绝不能改变作业结论，也不能让异常穿出 tick 循环
-         * （见 {@link #complete(Status)} 的说明）。生产实现（{@code BlueprintPlacementNetwork.sendResult}）
-         * 在通道未注册时会抛 {@code IllegalStateException}——此时世界已改、材料已扣，服务端至少要留一条
-         * ERROR，而不是让玩家只能等客户端 30 s 本地超时（第 47 路审查 F2 实测「零日志」）。
-         */
-        private void reportQuietly(Status status) {
+        private void reportQuietly(Status status, RunPhase phase) {
             try {
-                // 失败载荷随**终态回执**走：detailFor() 交给收口端口，由它构造 Receipt.settled 发给发起者。
-                // 受理点在填充受理当刻已发过一帧，但那一帧只说明"请求被接下"；"这次填充最终怎么了"
-                // 只能靠这一帧（见 notifySettled 的说明）——它和"投影是唯一真源"不冲突：真源说的是
-                // 状态从投影表读，失败原因仍要有可靠通道送到玩家手上。
-                settled.settled(status, changedBlocks, detailFor());
+                settled.settled(status, phase, placedBlocks, detailFor());
             } catch (RuntimeException | LinkageError failure) {
                 QzArchitect.LOG.error("Could not report the terminal state of blueprint build job "
                     + projection.getId() + " (" + status + ")", failure);
             }
         }
 
-        /**
-         * @return 终态回执携带的载荷：首失败的完整根因（一次性采好，终态码改写也带得走）
-         *
-         * <p>旧口径在这里只带"位置"，且终态级失败（PLACEMENT_FAILED / ROLLBACK_FAILED）强制返回
-         * {@code none}——玩家于是只看到「放置失败 / 回滚未完整」，而「哪一格、期望什么、实际什么」
-         * 随首失败一起被丢掉（2026-09-20 实机事故的第二个信息缺口）。</p>
-         */
         private ResultDetail detailFor() {
             return firstFailure == null ? ResultDetail.none() : firstFailure;
         }
 
-        /**
-         * 首失败载荷：原始码 + 阶段 + 坐标 + 现场摘要。
-         *
-         * <p><b>诊断失败不得覆盖根因</b>：摘要要读世界（可能触发区块加载、读实体 NBT），它自己失败时
-         * 只留一条 WARN，首失败照样按"已知的码 / 阶段 / 坐标、未采集的现场"发出去。少了这条兜底，
-         * 一次诊断故障会把 2026-09-20 那类"原始失败全丢"的事故原样重演一遍。</p>
-         *
-         * <p><b>{@link StackOverflowError} 必须与异常同等对待</b>：读实体 NBT 走的是嵌套结构反序列化，
-         * 深层数据正是抛它的地方。它不属于 {@code Exception}/{@code RuntimeException}/{@code LinkageError}
-         * 中的任何一类，漏在兜底列表外时会穿到 {@code step()} 的兜底，把终态码换成
-         * {@code MALFORMED_BLUEPRINT}、原始码与坐标一起丢（已由定点用例实测）。</p>
-         *
-         * <p><b>兜底面 = 引擎自身的失败面，不是"所有 Error"</b>：这里接的四类与 {@code step()} 的兜底
-         * 逐一对应；其余 {@code Error}（{@code AssertionError}、{@code VirtualMachineError} …）一律放行。
-         * {@code AssertionError} 表示代码缺陷、{@code VirtualMachineError} 表示不可恢复状态，吞掉它们只会把
-         * 必然暴露的问题变成一条"现场未采集"的 WARN。放行时不留半状态——见 {@code failWithDetail} 里
-         * "先采现场、后置相位"的顺序。</p>
-         */
         private ResultDetail captureFirstFailure(Status status, ResultDetail detail) {
             ProgressStage progress = progressStageOf(stage);
             ExpectedActual states = null;
@@ -3274,18 +3382,11 @@ public final class ServerProjectionRegistry {
                 : ResultDetail.failure(failure);
         }
 
-        /**
-         * 失败现场：期望来自蓝图槽位，实际来自世界。
-         *
-         * <p><b>只有坐标确实对得上当前游标那一格时才采</b>：区块供给类失败的坐标是"卡住的那一列"，
-         * 拿它去读蓝图槽位会得到一条张冠李戴的摘要——那比没有摘要更有害。对不上就返回 null
-         * （= 现场未采集），根因照发。</p>
-         */
         private ExpectedActual describeFailureStates(ResultDetail detail) throws IOException {
             if (!detail.isPositioned()) {
                 return null;
             }
-            long index = positionIndex;
+            long index = currentIndex;
             if (index < 0L || index >= cursor.getVolume()) {
                 return null;
             }
@@ -3296,11 +3397,6 @@ public final class ServerProjectionRegistry {
             }
             PlacementSlot slot = slot(index);
             if (!slot.isSupported()) {
-                // 不支持的槽位在 VERIFY 里的判据是"账本原状是否稳定"（{@code matchesStable}），不是"是否
-                // 等于蓝图期望"——这类槽位根本没有目标状态（{@link PlacementSlot#getState()} 直接抛错），
-                // 账本记录也不暴露方块身份。这里如实返回"未采集"：整段现场为 null 时客户端不显示
-                // 期望/实际那一段（见 PlacementFailureText），而不是靠 catch 兜底，更不编一句
-                // "期望 minecraft:air"把"变换无法表达"说成"世界该是空的"。
                 return null;
             }
             ResolvedState target = desired(slot);
@@ -3310,14 +3406,11 @@ public final class ServerProjectionRegistry {
                 describeActual(detail.getX(), detail.getY(), detail.getZ()));
         }
 
-        /** 期望侧：蓝图槽位的规范形态；容器 NBT 被模式刻意忽略时明确写 ignored。 */
         private String describeExpected(ResolvedState target, TileEntityData data) throws IOException {
             String te;
             if (data == null) {
                 te = "none";
             } else if (!modeAdapter.restoreTileEntityData(target.getBlock(), target.getMetadata(), data)) {
-                // 生存/冒险对容器类刻意不恢复 NBT：被忽略的物品栏不是失败原因，摘要必须显式说明，
-                // 否则玩家会照着一份"期望箱子里有 27 组东西"去排查一个与物品栏无关的故障。
                 te = "ignored";
             } else {
                 te = tileEntityAdapter.describe(data);
@@ -3325,11 +3418,9 @@ public final class ServerProjectionRegistry {
             return blockName(target.getBlock()) + "/" + target.getMetadata() + " te=" + te;
         }
 
-        /** 实际侧：世界当前的样子。 */
         private String describeActual(int x, int y, int z) {
             Block block = world.getBlock(x, y, z);
             if (block == null) {
-                // null 方块只在空壳世界之外不该出现；"读不出来"与"是空气"必须分开报
                 return world.isAirBlock(x, y, z) ? "minecraft:air/0 te=none" : "unknown";
             }
             String te = tileEntityAdapter.describe(world, x, y, z);
@@ -3345,18 +3436,11 @@ public final class ServerProjectionRegistry {
             return name == null ? "unknown" : name;
         }
 
-        /**
-         * 执行相位 → 观测阶段的<b>显式</b>映射。
-         *
-         * <p>{@link Stage#DONE} 不在这张表里（它不是可观测阶段，见 {@link Stage#unifiedProgress()}）；
-         * 首失败到达这里时相位一定不是终态——{@code failWithDetail} 在终态相位直接早退。</p>
-         */
+        /** 段级子相位 → 观测阶段（显式表；{@code DONE} 不是可观测阶段）。 */
         private static ProgressStage progressStageOf(Stage phase) {
             switch (phase) {
                 case PREFLIGHT:
                     return ProgressStage.PREFLIGHT;
-                case SNAPSHOT:
-                    return ProgressStage.SNAPSHOT;
                 case APPLY:
                     return ProgressStage.APPLY;
                 case FINALIZE:
@@ -3365,14 +3449,8 @@ public final class ServerProjectionRegistry {
                     return ProgressStage.VERIFY;
                 case NOTIFY:
                     return ProgressStage.NOTIFY;
-                case ROLLBACK:
-                    return ProgressStage.ROLLBACK;
-                case ROLLBACK_FINALIZE:
-                    return ProgressStage.ROLLBACK_FINALIZE;
-                case ROLLBACK_VERIFY:
-                    return ProgressStage.ROLLBACK_VERIFY;
-                case ROLLBACK_NOTIFY:
-                    return ProgressStage.ROLLBACK_NOTIFY;
+                case RELEASE:
+                    return ProgressStage.RELEASE;
                 case DONE:
                 default:
                     throw new IllegalStateException("Terminal phase cannot carry a first failure: " + phase);
@@ -3394,10 +3472,6 @@ public final class ServerProjectionRegistry {
             }
             TileEntityData data = slot.getTileEntityData();
             ResolvedState target = desired(slot);
-            // 精确比对必须先问「这个模式到底会不会把这份 TE 数据写进世界」：生存/冒险对容器类方块
-            // 刻意不恢复 NBT（见 PlacementModeAdapter#restoreTileEntityData），建成后是一个空容器。
-            // 若这里仍拿蓝图 NBT 去比，那些格子会永远被判成「没建成」，于是每次填充都重新收一次材料
-            // ——把「已经建好的箱子」当成欠建项，是比重复收费更糟的语义错误。
             boolean exact = exactTileEntity
                 && modeAdapter.restoreTileEntityData(target.getBlock(), target.getMetadata(), data);
             return world.getBlock(x, y, z) == target.getBlock()
@@ -3420,74 +3494,29 @@ public final class ServerProjectionRegistry {
         }
 
         /**
-         * 停机时的同步回滚。
+         * 停机：<b>保留现场</b>（不回滚），释放未开工预留、丢弃段状态。
          *
-         * @return 需要留给玩家的回滚留痕；未写入过方块（无需回滚）时返回 {@code null}
+         * @return 需要留给玩家的告知；{@code null} 表示没有可告知的处置（本 run 一格未写且无存储故障）
          */
         public RollbackNotice rollbackImmediatelyForServerStop() {
-            if (!writesStarted) {
-                abandonForServerStop(true);
+            boolean entered = worldWriteEntered;
+            releaseAllReservations();
+            stage = Stage.DONE;
+            try {
+                settle(Settlement.ABANDONED);
+            } catch (RuntimeException | LinkageError failure) {
+                QzArchitect.LOG.error("Blueprint build job " + projection.getId()
+                    + " could not project its server-stop abort onto the unified lifecycle", failure);
+            }
+            if (!entered) {
+                // 一格未写：对世界零处置，无需告知
                 return null;
             }
-            boolean failed = false;
-            for (int index = (int) originals.size() - 1; index >= 0; index--) {
-                // 读取进 try（与作业内四个相位同一条口径）：停机路径的账本 I/O 失败必须变成
-                // 「回滚不完整 + 如实留痕」，而不是让异常穿出停服流程
-                try {
-                    RollbackLedger.Record original = originals.get(index);
-                    // 停机不能跨 tick：还原前同步把列备到现在（F1）。备不出来就如实记不完整，
-                    // 绝不"因为列不在内存就把这一格跳过"——跳过等于永久留在被改过的状态。
-                    if (!chunks.restoreReadyNow(original.getX(), original.getZ())
-                        || !original.restoreBlock(world)) {
-                        failed = true;
-                    }
-                } catch (IOException | RuntimeException | LinkageError failure) {
-                    failed = true;
-                    QzArchitect.LOG.error(
-                        "Server-stop blueprint rollback could not process ledger record " + index, failure);
-                }
-            }
-            for (int index = (int) originals.size() - 1; index >= 0; index--) {
-                try {
-                    RollbackLedger.Record original = originals.get(index);
-                    if (!chunks.restoreReadyNow(original.getX(), original.getZ())
-                        || !original.restoreData(world)) {
-                        failed = true;
-                    }
-                } catch (IOException | RuntimeException | LinkageError failure) {
-                    failed = true;
-                    QzArchitect.LOG.error(
-                        "Server-stop blueprint rollback finalization could not process ledger record " + index,
-                        failure);
-                }
-            }
-            // 按索引遍历（而不是 for-each）：有界账本不提供迭代器——它只承诺"按下标顺序读"，
-            // 因为整页可能在两次取值之间被溢出/回读，迭代器的语义在这里没有意义
-            for (long index = 0; index < originals.size(); index++) {
-                try {
-                    RollbackLedger.Record original = originals.get(index);
-                    if (!original.matchesStable(world)) {
-                        failed = true;
-                    }
-                    if (world.getChunkProvider().chunkExists(original.getX() >> 4, original.getZ() >> 4)) {
-                        world.markBlockForUpdate(original.getX(), original.getY(), original.getZ());
-                    }
-                } catch (IOException | RuntimeException | LinkageError failure) {
-                    failed = true;
-                    QzArchitect.LOG.error(
-                        "Server-stop blueprint rollback verification could not process ledger record " + index,
-                        failure);
-                }
-            }
-            if (failed) {
-                QzArchitect.LOG.error("Server-stop rollback for blueprint placement {} was incomplete",
-                    Long.valueOf(projection.getId()));
-            } else {
-                QzArchitect.LOG.info("Server-stop rollback restored {} blocks for blueprint placement {}",
-                    Integer.valueOf(Math.toIntExact(originals.size())), Long.valueOf(projection.getId()));
-            }
-            abandonForServerStop(!failed);
-            // 留痕带作用域 AABB（与事务 bounds 同义）与尝试还原的格数，incomplete 如实透出。
+            QzArchitect.LOG.warn("Server stopped with blueprint placement {} in flight;"
+                + " the blocks already written are kept (BUILD never rolls back), {} block(s) confirmed",
+                Long.valueOf(projection.getId()), Long.valueOf(placedBlocks));
+            // Q17：这是"中断未回滚"，不是"回滚完成"。restoredBlocks 携带的是**已确认装入并保留**的格数，
+            // 处置结论由 kind 表达——旧实现用 false（回滚完整）会让登录文案谎称世界已被还原。
             return new RollbackNotice(
                 player.getCommandSenderName(),
                 projection.getDimension(),
@@ -3497,53 +3526,26 @@ public final class ServerProjectionRegistry {
                 bounds.maxX(),
                 bounds.maxY(),
                 bounds.maxZ(),
-                // 取 SNAPSHOT 阶段统计的「需要改变的格数」，而不是 originals.size()（= 作用域体积）：
-                // 快照对每个位置都记录，体积远大于真正动过的方块数，读起来像「还原了 N 格」。
-                changedBlocks,
-                failed,
+                placedBlocks,
+                RollbackNotice.Kind.INTERRUPTED_NOT_ROLLED_BACK,
+                Operation.FILL,
+                RunPhase.INTERRUPTED,
+                null,
                 System.currentTimeMillis());
         }
 
-        /** @return 该作业所在世界的存档目录（回滚留痕落在其下的 qz_architect/） */
-        /** @return 本次作业的请求 id（停机日志用：没有它就无法定位是哪次放置） */
-        /**
-         * 本执行器服务的投影 id。
-         *
-         * <p>可见性为包内（而非 private）：同包用例要按投影 id 把"停机回滚时账本归谁"核对清楚
-         * （见 {@code PlacementJobTest}）。生产代码只有注册表一个调用点。</p>
-         */
         public long requestId() {
             return projection.getId();
         }
 
-        /** @return 作用域 AABB 的可读描述（停机日志用） */
         public String scopeDescription() {
             return bounds.minX() + "," + bounds.minY() + "," + bounds.minZ()
                 + " .. " + bounds.maxX() + "," + bounds.maxY() + "," + bounds.maxZ();
         }
 
-        /**
-         * 记账本读不回来时的**不完整回滚留痕**。
-         *
-         * <p>用于停机回滚中途因账本 I/O 失败而中断的分支：此时可能已经还原了若干格，但作业
-         * 没走到收口，因此没有正常留痕。这条记录的价值不是"报告成功"，而是让玩家下次登录
-         * 知道世界被改回去过、且**回滚不完整**（{@code incomplete=true}），可以自行核对。</p>
-         *
-         * @return 标记为不完整的留痕
-         */
+        /** BUILD 不再产生"回滚留痕"（保留现场、不回滚），因此显式返回 null。 */
         public RollbackNotice incompleteRollbackNotice() {
-            return new RollbackNotice(
-                player.getCommandSenderName(),
-                projection.getDimension(),
-                bounds.minX(),
-                bounds.minY(),
-                bounds.minZ(),
-                bounds.maxX(),
-                bounds.maxY(),
-                bounds.maxZ(),
-                changedBlocks,
-                true,
-                System.currentTimeMillis());
+            return null;
         }
 
         public File worldDirectory() {
@@ -3573,9 +3575,6 @@ public final class ServerProjectionRegistry {
         private void validateTileEntityData(PlacementSlot slot) {
             try {
                 TileEntityData data = slot.getTileEntityData();
-                // 限额在此按当下运行态取一次，供本次 validate 内部使用（用户口径：改内存即生效）；
-                // 后续 apply/matches 是**另外的调用**，各自再读当下运行态——同一格前后取到不同限额是
-                // 预期行为（设计稿 §4.3），这里刻意不为它们冻结一份快照
                 int[] limits = DecodeLimits.current();
                 tileEntityAdapter.validate(data, limits[0], limits[1]);
                 ResolvedState state = desired(slot);
