@@ -5,6 +5,7 @@ import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertSame;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
 import java.io.ByteArrayOutputStream;
@@ -916,6 +917,36 @@ public class PlacementJobTest {
     @Test
     public void diagnosticStackOverflowKeepsTheFirstFailure() throws Exception {
         assertDiagnosticFailureKeepsTheRootCause(new StackOverflowError("nested tile entity data"));
+    }
+
+    /**
+     * <b>不属于引擎失败面的 {@link Error} 一律放行</b>——包括诊断自己抛的 {@link AssertionError}。
+     *
+     * <p>契约不是"任何诊断故障都保住根因"，而是"诊断的兜底面与引擎自身的失败面一致"：引擎接
+     * {@code IOException / RuntimeException / LinkageError / StackOverflowError}，诊断就接这四类；
+     * {@code AssertionError} 表示代码缺陷、{@code VirtualMachineError} 表示不可恢复状态——吞掉它们只会把
+     * 必然暴露的问题变成一条"现场未采集"的 WARN。独立审查用反射实测过这条会逃出 tick，本用例把它钉住：
+     * 谁把兜底列表扩成"所有 Error"，这里就会红。</p>
+     *
+     * <p>同时钉住"放行也不留半状态"：先采后置的顺序保证 {@code failureStage} 与 {@code firstFailure}
+     * 都停留在"没写下过"。</p>
+     */
+    @Test
+    public void diagnosticAssertionErrorIsNotSwallowed() throws Exception {
+        File dir = Files.createTempDirectory("placement-job-test").toFile();
+        ShellServer server = server("tester");
+        ShellWorld world = world(0, dir);
+        world.blocks.put("0,64,0", shellBlock());
+        world.tileEntityReadFailure = new AssertionError("diagnostic assertion probe");
+        ShellPlayer player = player(server, world, "tester", 0);
+        ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
+        BuildJob job = job(player, world, projection(13L, false, allAirBlueprintQuietly(16)),
+            new FakeCursor(1, 1, 1, true), state -> new ResolvedState(SHELL_BLOCK, 0));
+
+        assertThrows(AssertionError.class, () -> drive(job, 16));
+        assertNull("放行时不得留下半置的相位", readField(job, "failureStage"));
+        assertNull("放行时不得留下半置的首失败载荷", readField(job, "firstFailure"));
+        job.closeLedger();
     }
 
     private void assertDiagnosticFailureKeepsTheRootCause(Throwable injected) throws Exception {

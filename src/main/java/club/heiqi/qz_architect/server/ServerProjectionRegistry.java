@@ -2872,6 +2872,12 @@ public final class ServerProjectionRegistry {
          * 深层数据正是抛它的地方。它不属于 {@code Exception}/{@code RuntimeException}/{@code LinkageError}
          * 中的任何一类，漏在兜底列表外时会穿到 {@code step()} 的兜底，把终态码换成
          * {@code MALFORMED_BLUEPRINT}、原始码与坐标一起丢（已由定点用例实测）。</p>
+         *
+         * <p><b>兜底面 = 引擎自身的失败面，不是"所有 Error"</b>：这里接的四类与 {@code step()} 的兜底
+         * 逐一对应；其余 {@code Error}（{@code AssertionError}、{@code VirtualMachineError} …）一律放行。
+         * {@code AssertionError} 表示代码缺陷、{@code VirtualMachineError} 表示不可恢复状态，吞掉它们只会把
+         * 必然暴露的问题变成一条"现场未采集"的 WARN。放行时不留半状态——见 {@code failWithDetail} 里
+         * "先采现场、后置相位"的顺序。</p>
          */
         private ResultDetail captureFirstFailure(Status status, ResultDetail detail) {
             ProgressStage progress = progressStageOf(stage);

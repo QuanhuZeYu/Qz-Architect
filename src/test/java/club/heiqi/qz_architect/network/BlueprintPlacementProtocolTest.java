@@ -379,8 +379,8 @@ public class BlueprintPlacementProtocolTest {
      * 若不在构造时过一遍同一套编解码，"对象里的字符串"与"线上往返后的字符串"就是两个值——
      * 客户端屏幕会与服务端日志给出不同现场。
      *
-     * <p>同时钉住裁剪的字节模型与写出侧一致：孤立代理按替换后的 1 字节算，而不是按码点区间猜成 3 字节，
-     * 否则一个 491 字节的摘要会被误截并错标 {@code truncated}。</p>
+     * <p>同时钉住裁剪的字节模型与写出侧一致：孤立代理按替换后的 1 字节算，而不是按码点区间猜成 3 字节——
+     * 后者会把一个 511 字节（本可保留）的摘要误截并错标 {@code truncated}。</p>
      */
     @Test
     public void expectedActualNormalizesUnpairedSurrogates() throws Exception {
@@ -390,14 +390,17 @@ public class BlueprintPlacementProtocolTest {
         assertEquals("孤立代理必须按写出侧的实际形态规范化", "?", single.getExpected());
 
         StringBuilder underLimit = new StringBuilder();
-        for (int index = 0; index < 490; index++) {
+        for (int index = 0; index < 510; index++) {
             underLimit.append('a');
         }
         underLimit.append(loneSurrogate);
-        // 490 个 'a' + 替换后的 1 字节 = 491 字节，远未超限：不得截断、不得丢字符
+        // **定点边界**：510 个 'a' + 替换后的 1 字节 = 511 字节，本可原样保留。
+        // 旧口径把孤立代理按码点区间算 3 字节（510 + 3 = 513 > 512），会误截并错标 truncated；
+        // 新口径按替换后的实际字节算，511 <= 512 原样返回。刻意不放更短的串：490 个 'a' 时两个口径
+        // 都不超限（493 <= 512），那一组没有区分力。
         ExpectedActual shortEnough = ExpectedActual.of(underLimit.toString(), null);
-        assertFalse("491 字节的串不得被判超限", shortEnough.isTruncated());
-        assertEquals(491, shortEnough.getExpected().length());
+        assertFalse("511 字节的串不得被判超限", shortEnough.isTruncated());
+        assertEquals(511, shortEnough.getExpected().length());
 
         // 往返后逐字相等：否则客户端看到的与服务端写下的就是两个值
         Receipt decoded = receiptOf(Receipt.settled(Operation.FILL, Status.PLACEMENT_FAILED, 1L,

@@ -1528,15 +1528,22 @@ public class PlacementPlatformWiringTest {
     }
 
     /**
-     * <b>已完成的投影不能被移动，被拒绝后仍是已完成</b>。
+     * <b>已建造的投影被拒绝移动时必须零副作用</b>：档位、进度、锚点、在途执行器一个都不动。
      *
-     * <p>旧版这条的前置是直接 {@code setState(COMPLETE)}，在那个语义下"完成态移动成功后仍是完成"是可达的；
-     * 参数冻结（用户 2026-09-20 裁定）之后它不可达了：{@code COMPLETE} 只可能由一次成功填充产生，而那次填充
-     * 必然让 {@code lastBatchId > 0}，也就是"已建造"——移动从此被拒。测试因此改为钉住真正成立的契约：
-     * 完成态投影的移动被拒，且状态、进度、锚点一个都不动（拒绝必须零副作用）。</p>
+     * <p>旧版这条钉的是"移动成功后仍是完成"（{@code onMoveSettled} 不得把 COMPLETE 降级）；参数冻结
+     * （用户 2026-09-20 裁定）之后那条分支不可达——凡是有 {@code COMPLETE} 的投影必然
+     * {@code lastBatchId > 0}，移动在受理点就被拒。这里改为钉住真正成立的契约：<b>拒绝零副作用</b>。</p>
+     *
+     * <p><b>为什么档位是手工置入的</b>：纯 JVM 里没有方块注册表，「真实成功填充 → COMPLETE」不可达
+     * （同 {@code settlingABuildPersistsTheTerminalState} 的说明）。但判据 {@code hasBeenBuilt} 只看受理批次、
+     * 与档位无关——"已建造"这一前置由<b>真实受理</b>提供，档位只用来验证"拒绝不会改它"。</p>
+     *
+     * <p><b>刻意不驱动 tick</b>：移动是即时拒绝、不存在 move 作业；受理填充留下的那个 BuildJob 与本契约无关，
+     * 驱动它只会让用例依赖一份在纯 JVM 里注定读不到实体数据的作业（旧版正是这样，还顺带把断言变成
+     * "人工状态保持人工状态"）。</p>
      */
     @Test
-    public void moveOfACompletedProjectionIsRejectedAndKeepsItCompleted() throws Exception {
+    public void rejectingAMoveOfABuiltProjectionHasNoSideEffects() throws Exception {
         File dir = temporaryDirectory();
         ShellWorld world = world(0, dir);
         ShellPlayer player = player(server("tester"), world, "tester", 0);
@@ -1547,30 +1554,34 @@ public class PlacementPlatformWiringTest {
         manager().create(player, createRequest(0, false), created);
         long id = created.receipt.getProjectionId();
 
-        // 真实路径：完成态只能来自一次被受理过的填充（判据是受理批次，不变量 P3 不追踪已放置块）
-        Projection projection = projectionsOf(manager()).get(Long.valueOf(id));
+        Projection before = projectionsOf(manager()).get(Long.valueOf(id));
         ReceiptRecorder accepted = new ReceiptRecorder();
         manager().operate(player, OperationRequest.fill(id, 5L), accepted);
         assertEquals("前置：填充必须被受理", Status.SUCCESS, accepted.status());
-        assertTrue("前置：受理后必须算作已建造", projection.getLastBatchId() > 0L);
-        projection.setState(ProjectionState.COMPLETE);
-        projection.setProgress(4096L, 4096L);
-        int originBefore = projection.getOriginX();
+        assertTrue("前置：受理后必须算作已建造", before.getLastBatchId() > 0L);
+        before.setState(ProjectionState.COMPLETE);
+        before.setProgress(4096L, 4096L);
+        int originX = before.getOriginX();
+        int originY = before.getOriginY();
+        int originZ = before.getOriginZ();
+        long done = before.getDone();
+        long total = before.getTotal();
 
         ReceiptRecorder moved = new ReceiptRecorder();
         manager().operate(player, OperationRequest.move(
             id, 64, 64, 64, OrthogonalTransform.identity(), null), moved);
-        assertEquals("已完成的投影不能再移动", Status.ALREADY_BUILT, moved.status());
+
+        assertEquals("已经开始过建造的投影不能再移动", Status.ALREADY_BUILT, moved.status());
         assertTrue("拒绝同样是即时终态帧", moved.receipt.isSettled());
-
-        for (int tick = 0; tick < 64; tick++) {
-            manager().onServerTick(tick());
-        }
-
         Projection after = projectionsOf(manager()).get(Long.valueOf(id));
-        assertNotNull(after);
+        assertNotNull("拒绝不得把投影从表里拿掉", after);
         assertEquals("被拒绝的移动不得改变建造档位", ProjectionState.COMPLETE, after.getState());
-        assertEquals("被拒绝的移动不得改锚点", originBefore, after.getOriginX());
+        assertEquals("被拒绝的移动不得动进度", done, after.getDone());
+        assertEquals("被拒绝的移动不得动进度总量", total, after.getTotal());
+        assertEquals("被拒绝的移动不得改锚点 X", originX, after.getOriginX());
+        assertEquals("被拒绝的移动不得改锚点 Y", originY, after.getOriginY());
+        assertEquals("被拒绝的移动不得改锚点 Z", originZ, after.getOriginZ());
+        assertFalse("被拒绝的移动不得拔掉在途执行器", jobsOf(manager()).isEmpty());
     }
 
     /**
