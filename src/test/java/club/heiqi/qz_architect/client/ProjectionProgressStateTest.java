@@ -899,14 +899,104 @@ public class ProjectionProgressStateTest {
         ProjectionProgressState state = new ProjectionProgressState();
         state.select(1L);
         state.updateView(view(ProjectionState.BUILDING, FILL_RUN));
-        assertTrue(state.exists(1L));
-        assertTrue(state.updateView(new View(Collections.<ProjectionReadout>emptyList(), nextRevision())));
-        // 删除清单之后该 id 有墓碑；服务端的"不存在"回答必须把墓碑也一起清掉
+        RunOutcome done = new RunOutcome(new RunIdentity(EPOCH, 1L, FILL, FILL_RUN),
+            RunPhase.DONE, Status.SUCCESS, ResultDetail.none(), RunCounters.unknown());
+        state.receipt(Receipt.settled(Operation.FILL, 1L, done, nextRevision()));
+        // **前置条件必须先证明"待清除的东西此刻确实在"**：否则后面断的只是调用前就成立的事实，
+        // 把 forget 整个变成空操作也照样绿（astra 变异实验实测：原版用例正是这样失去辨识力的）。
+        assertTrue("前置：该投影此刻存在", state.exists(1L));
+        assertNotNull("前置：终态此刻可查", state.outcome());
+        assertEquals("前置：有效清单里此刻有它", 1, state.effectiveView().getProjections().size());
         state.forget(1L);
-        assertFalse(state.exists(1L));
-        assertNull("记账作废后终态不再可查", state.outcome());
-        // 记账作废之后，一条新的受理可以干净地重建（不会撞上残留墓碑）
+        assertFalse("forget 之后它不再存在", state.exists(1L));
+        assertNull("forget 之后终态不再可查", state.outcome());
+        assertEquals("forget 之后有效清单里不再有它", 0, state.effectiveView().getProjections().size());
+    }
+
+    /**
+     * forget 还必须清掉墓碑：判据用一条"比墓碑旧"的回执——**留着墓碑它必被拒**。
+     *
+     * <p>原版用例末尾用一条序号更大的新受理收尾，那条本来就能越过墓碑，因此证明不了墓碑被清掉。</p>
+     */
+    @Test
+    public void forgetClearsTheTombstoneThatWouldOtherwiseRejectTheStaleReceipt() {
+        ProjectionProgressState state = new ProjectionProgressState();
+        state.select(1L);
+        long firstView = nextRevision();
+        state.updateView(new View(Collections.singletonList(
+            row(1L, ProjectionState.BUILDING, FILL_RUN)), firstView));
+        long deleteRevision = nextRevision();
+        assertTrue(state.updateView(new View(Collections.<ProjectionReadout>emptyList(), deleteRevision)));
+        // 一条"删除之前产生"的旧受理：序号小于墓碑，留着墓碑必被拒
+        RunIdentity stale = new RunIdentity(EPOCH, 1L, FILL, FILL_RUN_2);
+        assertFalse("墓碑仍在时，删除前产生的旧受理不得重建",
+            state.receipt(Receipt.accepted(Operation.FILL, Status.SUCCESS, 1L, stale, firstView)));
+        state.forget(1L);
+        assertTrue("forget 清掉墓碑之后，同一条旧受理才能重建",
+            state.receipt(Receipt.accepted(Operation.FILL, Status.SUCCESS, 1L, stale, firstView)));
+    }
+
+    /**
+     * astra 阻断 D1：连续两轮运行时，**每一轮自己的终态反馈都要交付一次**。
+     *
+     * <p>"本运行是否已交付反馈"属于这一次运行。上一轮交付过就留着标记，会让下一轮
+     * "终态清单先到、回执后到"这条正常路径被判成"已经交付过"——服务端本来就先广播终态清单再发回执，
+     * 而且 COMPLETE 之后允许再次 FILL，所以这条序列不需要任何故障或乱序。</p>
+     */
+    @Test
+    public void eachConsecutiveRunDeliversItsOwnTerminalFeedback() {
+        ProjectionProgressState state = new ProjectionProgressState();
+        state.select(1L);
+        state.updateView(view(ProjectionState.BUILDING, FILL_RUN));
+        RunOutcome first = new RunOutcome(new RunIdentity(EPOCH, 1L, FILL, FILL_RUN),
+            RunPhase.DONE, Status.SUCCESS, ResultDetail.none(), RunCounters.unknown());
+        state.updateView(new View(Collections.singletonList(
+            row(1L, ProjectionState.COMPLETE, FILL_RUN, EPOCH, null, first)), nextRevision()));
+        assertTrue("第一轮：视图抢先 finish 之后回执仍交付反馈",
+            state.receipt(Receipt.settled(Operation.FILL, 1L, first, nextRevision())));
+        assertFalse("第一轮：重复回执不交付第二遍",
+            state.receipt(Receipt.settled(Operation.FILL, 1L, first, nextRevision())));
+
         assertTrue(state.receipt(Receipt.accepted(Operation.FILL, Status.SUCCESS, 1L,
             new RunIdentity(EPOCH, 1L, FILL, FILL_RUN_2), nextRevision())));
+        RunOutcome second = new RunOutcome(new RunIdentity(EPOCH, 1L, FILL, FILL_RUN_2),
+            RunPhase.DONE, Status.SUCCESS, ResultDetail.none(), RunCounters.unknown());
+        state.updateView(new View(Collections.singletonList(
+            row(1L, ProjectionState.COMPLETE, FILL_RUN_2, EPOCH, null, second)), nextRevision()));
+        assertTrue("第二轮自己的终态反馈必须交付（不得继承上一轮的已交付标记）",
+            state.receipt(Receipt.settled(Operation.FILL, 1L, second, nextRevision())));
+    }
+
+    /**
+     * astra 阻断 D2：成功 REMOVE 之后夹一份"较上一份清单新、却较终态旧"的含项清单，
+     * 不得把"它已经不在了"翻转回来。
+     *
+     * <p>存在与不存在是同一事实的两面，必须共用一个水位；无条件置真会让一份旧清单
+     * 把负事实翻回正事实，已删除的投影连同有效行与操作目标一起复活。</p>
+     */
+    @Test
+    public void anOldContainingViewCannotReviveARemovedProjection() {
+        ProjectionProgressState state = new ProjectionProgressState();
+        state.select(1L);
+        long removingView = nextRevision();
+        state.updateView(new View(Collections.singletonList(
+            row(1L, ProjectionState.REMOVING, REMOVE_RUN)), removingView));
+        assertTrue(state.exists(1L));
+        nextRevision();
+        nextRevision();
+        long terminal = nextRevision();
+        RunOutcome removed = new RunOutcome(new RunIdentity(EPOCH, 1L, REMOVE, REMOVE_RUN),
+            RunPhase.DONE, Status.SUCCESS, ResultDetail.none(), RunCounters.unknown());
+        assertTrue(state.receipt(Receipt.settled(Operation.REMOVE, 1L, removed, terminal)));
+        assertFalse("成功 REMOVE 之后不再存在", state.exists(1L));
+
+        long oldContaining = terminal - 1L;
+        assertTrue("它确实比上一份清单新，因此整份会被采纳",
+            state.updateView(viewAt(oldContaining, ProjectionState.REMOVING, REMOVE_RUN)));
+        assertFalse("较旧的含项清单不得复活已删除的投影", state.exists(1L));
+        assertEquals("有效清单里也不得重新出现它", 0, state.effectiveView().getProjections().size());
+
+        assertTrue(state.updateView(new View(Collections.<ProjectionReadout>emptyList(), nextRevision())));
+        assertFalse("删除清单之后它仍然不存在", state.exists(1L));
     }
 }

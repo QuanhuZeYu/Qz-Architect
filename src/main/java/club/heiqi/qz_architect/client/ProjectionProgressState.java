@@ -79,9 +79,13 @@ public final class ProjectionProgressState {
      * 观测序号</b>不大于墓碑（见 {@code receipt}）。序号比墓碑新的回执说明它产生于删除之后，
      * 那不是迟到而是这次删除的后继事实，必须放行（成功的 REMOVE 正是"先广播删除清单、紧接着发终态回执"）。</p>
      *
-     * <p><b>回收</b>：墓碑只在"删除它的那份清单仍是当前清单"期间有意义。采纳更新的清单之后，这些项
-     * 再也拦不下任何东西，{@code updateView} 因此与"失效"同步把它们真正移除——保留长度上界 =
-     * 最近一次清单删除掉的 id 数，与会话内删除总数无关（只判失效而不回收会让这张表随删除历史无界增长）。</p>
+     * <p><b>回收</b>：墓碑只在"删除它的那份清单仍是当前清单"期间有意义。{@code updateView} 采纳一份更新的
+     * 清单时会连同回收它们——保留长度上界 = 最近一次清单删除掉的 id 数，与会话内删除总数无关
+     * （只判失效而不回收会让这张表随删除历史无界增长）。</p>
+     *
+     * <p><b>但回收不等于"墓碑从此拦不下任何东西"</b>：回收之后，一份"删除之前产生、删除之后才到"的旧受理
+     * 又能重建 track，旧终态也能再次作为反馈事实被采纳。换句话说这是一次<b>主动结束的历史保护窗口</b>，
+     * 不是"逻辑上不可能再到"。{@code forget} 是另一种窗口结束条件（服务端明确回答该 id 不存在）。</p>
      *
      * <p><b>已知边界</b>：删除之后的下一份清单到达时墓碑即被回收，此后"删除前产生的旧受理"又能重建
      * track。这条窗口由"清单水位前进不证明该 id 重新存在"决定，本批不声称已关闭；触发它的迟到回执
@@ -126,16 +130,17 @@ public final class ProjectionProgressState {
         long now = System.nanoTime();
         for (ProjectionReadout row : next.getProjections()) {
             Track track = trackOf(row.getId());
-            // **出现在被采纳的清单里 ⇒ 这份投影存在**：present 只有这一个来源（见 Track.present）。
-            // 它在各分支之前置真，因为清单确实列了它；至于这一行**内容**（档位/读数/终态）是否还能采信，
-            // 由下面各分支的屏障各自判断。
-            track.present = true;
+            // **出现在被采纳的清单里 ⇒ 这份投影存在**：present 只有"清单列过它"这一个正向来源。
+            // 但"存在"与"不存在"是同一件事的两面，必须**共用一个水位**才能互相排序——无条件置真会让一份
+            // 较旧、却恰好较新的含项清单把已经成立的"成功 REMOVE ⇒ 它不在了"翻转回来（本轮 astra 阻断 D2）。
+            // 因此这里与 finish 的负事实一样按 Track.presentRevision 比较：只有更新的事实能改写 present。
+            adoptPresence(track, true, next.getRevision());
             RunSnapshot run = row.getRun();
             RunOutcome outcome = row.getOutcome();
             if (outcome != null) {
                 RunIdentity id = outcome.getIdentity();
                 if (adoptRun(track, id)) {
-                    finish(track, outcome);
+                    finish(track, outcome, next.getRevision());
                     adoptReadout(track, row, next.getRevision());
                     track.presenceRevision = Math.max(track.presenceRevision, next.getRevision());
                 } else if (isCurrentRun(track, id)) {
@@ -261,7 +266,7 @@ public final class ProjectionProgressState {
         if (outcome != null) {
             RunIdentity id = outcome.getIdentity();
             if (adoptRun(track, id)) {
-                finish(track, outcome);
+                finish(track, outcome, receipt.getRevision());
                 track.presenceRevision = Math.max(track.presenceRevision, receipt.getRevision());
                 track.feedbackDelivered = true;
                 return true;
@@ -470,6 +475,11 @@ public final class ProjectionProgressState {
         track.revision = -1L;
         track.receivedAt = 0L;
         track.sequence = -1;
+        // **"本运行是否已交付反馈"属于这一次运行，不是投影级事实**：上一轮交付过就留着 true，
+        // 会让下一轮"终态清单先到、回执后到"的那条正常路径（服务端本来就是先广播终态清单再发回执）
+        // 被判成"已经交付过"而丢掉完成/失败提示。此前只有 clearActivity / 换代这类旁路会偶然清掉它，
+        // 而带 outcome 的终态清单并不经过那条旁路（本轮 astra 阻断 D1）。
+        track.feedbackDelivered = false;
         return true;
     }
 
@@ -527,6 +537,27 @@ public final class ProjectionProgressState {
         return true;
     }
 
+    /**
+     * 改写"这份投影是否存在"，**只有比已记录的存在性事实更新时才生效**。
+     *
+     * <p><b>它挡的是什么</b>：较旧的正事实（一份含该 id、但产生于成功 REMOVE 之前的清单）不得翻转
+     * 较新的负事实。判据是观测序号，与"清单整体是否比上一个清单新"无关——一份清单可以整体更新，
+     * 其中某一行却仍然比该投影已知的生命周期事实旧。</p>
+     *
+     * <p><b>没有证明的</b>：这里只保证同源序号可比时的单调性；跨连接、跨世代的序号不可比，
+     * 那由 {@code reset} 与连接层负责，不在本方法的判据内。</p>
+     *
+     * @param present  这条事实声称的存在性
+     * @param revision 该事实的观测序号
+     */
+    private static void adoptPresence(Track track, boolean present, long revision) {
+        if (revision <= track.presentRevision) {
+            return;
+        }
+        track.presentRevision = revision;
+        track.present = present;
+    }
+
     private static void reset(Track track, int epoch) {
         track.epochInitialized = true;
         track.epoch = epoch;
@@ -534,6 +565,9 @@ public final class ProjectionProgressState {
         track.maxAttempt = 0L;
         // 换代后观测序号水位从头开始：上一世代的序号在新世代没有可比性
         track.presenceRevision = 0L;
+        // 存在性水位同样从头开始；present 本身是投影级事实，沿用换代前的取值，
+        // 等新世代的第一份清单来重新声明它是否还在
+        track.presentRevision = -1L;
         track.stateRevision = -1L;
         track.terminal = false;
         track.outcome = null;
@@ -567,7 +601,10 @@ public final class ProjectionProgressState {
         track.feedbackDelivered = false;
     }
 
-    private static void finish(Track track, RunOutcome outcome) {
+    /**
+     * @param revision 带出这条终态的事实的观测序号（视图或回执），用于给存在性事实排序
+     */
+    private static void finish(Track track, RunOutcome outcome, long revision) {
         track.terminal = true;
         track.outcome = outcome;
         track.reading = null;
@@ -580,7 +617,7 @@ public final class ProjectionProgressState {
         // （本轮 astra 阻断 C2：此前的实现把终态一律当成存在性事实，正是这条缺陷）。
         if (outcome.getPhase() == RunPhase.DONE
             && outcome.getIdentity().getOperation() == Operation.REMOVE.getCode()) {
-            track.present = false;
+            adoptPresence(track, false, revision);
         }
     }
 
@@ -705,6 +742,17 @@ public final class ProjectionProgressState {
          * （本轮 astra 阻断 C2）。</p>
          */
         private boolean present;
+        /**
+         * {@link #present} 最后一次被改写时的观测序号；-1 ＝ 还没有任何存在性事实。
+         *
+         * <p><b>为什么存在性也要水位</b>：它是"在 / 不在"这一个事实的两种取值，必须能比较新旧。
+         * 没有它时，清单行无条件置真 ⇒ 一份"比上一次清单新、却比成功 REMOVE 终态旧"的含项清单
+         * 能把负事实翻回正事实，已删除的投影连同有效行与操作目标一起复活（本轮 astra 阻断 D2）。</p>
+         *
+         * <p>它与 {@link #presenceRevision} 分工不同：后者是"清单有没有资格清退 / 删除这条 track"的屏障，
+         * 前者只回答"这份投影现在算不算存在"。</p>
+         */
+        private long presentRevision = -1L;
         /**
          * 这一次运行的<b>终态反馈</b>是否已经交付给玩家；只有带回执的终态才置真。
          *
