@@ -41,6 +41,14 @@ import club.heiqi.qz_architect.integration.minecraft.MinecraftContentRules;
 import club.heiqi.qz_architect.integration.minecraft.MinecraftContributions;
 import club.heiqi.qz_architect.integration.minecraft.MinecraftBlockIdentity;
 import club.heiqi.qz_architect.integration.minecraft.MinecraftPlacementWorldBridge;
+import club.heiqi.qz_architect.blueprint.placement.PlacementObservationPort;
+import club.heiqi.qz_architect.blueprint.placement.PlacementPreparationPort;
+import club.heiqi.qz_architect.blueprint.placement.PreparationResult;
+import club.heiqi.qz_architect.blueprint.placement.StateInstallPort;
+import club.heiqi.qz_architect.blueprint.placement.PropertyRestorePort;
+import club.heiqi.qz_architect.blueprint.placement.ComponentApplyPort;
+import club.heiqi.qz_architect.blueprint.placement.TargetProbePort;
+import club.heiqi.qz_architect.blueprint.placement.EffectOutcome;
 import club.heiqi.qz_architect.integration.minecraft.MaterialIdentities;
 import club.heiqi.qz_architect.integration.minecraft.MaterialRequirements;
 import club.heiqi.qz_architect.integration.minecraft.LegacyBlockStateAdapter.ResolvedState;
@@ -2505,6 +2513,12 @@ public final class ServerProjectionRegistry {
         private final PlacementStateResolver stateAdapter;
         /** 宿主动作与当前判断的观察事实；收费和终态仍由本作业负责。 */
         private final MinecraftPlacementWorldBridge worldBridge;
+        private final PlacementObservationPort worldObservation;
+        private final PlacementPreparationPort preparation;
+        private final StateInstallPort stateInstall;
+        private final PropertyRestorePort propertyRestore;
+        private final ComponentApplyPort componentApply;
+        private final TargetProbePort targetProbe;
         private final MinecraftTileEntityDataAdapter tileEntityAdapter;
         private final PlacementModeAdapter modeAdapter;
         private final PlacementItemCostResolver itemCostResolver;
@@ -2646,6 +2660,12 @@ public final class ServerProjectionRegistry {
             this.identity = identity;
             this.observations = observations;
             this.worldBridge = new MinecraftPlacementWorldBridge(world, stateAdapter, tileEntityAdapter, blockIdentity);
+            this.worldObservation = worldBridge;
+            this.preparation = worldBridge;
+            this.stateInstall = worldBridge;
+            this.propertyRestore = worldBridge;
+            this.componentApply = worldBridge;
+            this.targetProbe = worldBridge;
             this.cursor = cursor;
             this.stateAdapter = stateAdapter;
             this.tileEntityAdapter = tileEntityAdapter;
@@ -2875,7 +2895,7 @@ public final class ServerProjectionRegistry {
         }
 
         private boolean isLiquid(PlacementSlot slot) {
-            return stateAdapter.isLiquid(desired(slot));
+            return prepared(slot).isLiquid();
         }
 
         /** 世界坐标 → 域内线性索引（与 {@link ScopedPlacementCursor} 的域内映射同一份公式）。 */
@@ -3017,7 +3037,7 @@ public final class ServerProjectionRegistry {
         }
 
         private boolean checkEditable(PlacementSlot slot, int x, int y, int z) {
-            if (!projection.isForce() && !worldBridge.isAir(x, y, z)) {
+            if (!projection.isForce() && !worldObservation.isAir(x, y, z)) {
                 failAt(Status.CONFLICT, null, x, y, z);
                 return false;
             }
@@ -3205,30 +3225,25 @@ public final class ServerProjectionRegistry {
                 ResolvedState target = desired(slot);
                 refundVerdict = "write-call@" + x + "," + y + "," + z;
                 if (!finalizePass) {
-                    if (!worldBridge.matchesStateBeforeWrite(x, y, z, target)) {
-                        worldWriteEntered = true;
+                    if (!targetProbe.probeTarget(x, y, z, slot.getContent(), TargetProbePort.Comparison.STATE_BEFORE_WRITE)) {
                         worldBridge.clearObservation();
-                        if (!worldBridge.place(x, y, z, target)) {
-                            return MemberResult.failed(Status.PLACEMENT_FAILED, null, x, y, z);
-                        }
-                        // 只以成功写回执记录变化证据；false/异常不能冒称已证明变化。
-                        receipt.observeWorldChanged();
+                        EffectOutcome outcome = stateInstall.installState(x, y, z, slot.getContent());
+                        MemberResult result = acceptEffect(outcome, receipt, x, y, z);
+                        if (!result.success) return result;
                     }
                     appliedCells.add(Long.valueOf(domainIndex(x, y, z)));
                     return MemberResult.SUCCESS;
                 }
-                worldWriteEntered = true;
                 worldBridge.clearObservation();
-                if (!worldBridge.restoreMetadata(x, y, z, target)) {
-                    return MemberResult.failed(Status.PLACEMENT_FAILED, null, x, y, z);
-                }
+                MemberResult restored = acceptEffect(
+                    propertyRestore.restoreProperties(x, y, z, slot.getContent()), receipt, x, y, z);
+                if (!restored.success) return restored;
                 ComponentData data = slot.getContent().getComponent(ComponentData.BLOCK_ENTITY);
                 if (data != null && modeAdapter.restoreTileEntityData(target.getBlock(), target.getMetadata(), data,
                     classifiedContainer(slot, target))) {
-                    if (!worldBridge.applyComponent(x, y, z, ComponentChange.replace(data))) {
-                        return MemberResult.failed(Status.PLACEMENT_FAILED, null, x, y, z);
-                    }
-                    receipt.observeWorldChanged();
+                    MemberResult applied = acceptEffect(
+                        componentApply.applyComponent(x, y, z, ComponentChange.replace(data)), receipt, x, y, z);
+                    if (!applied.success) return applied;
                 }
                 return MemberResult.SUCCESS;
             } catch (RuntimeException | LinkageError | StackOverflowError failure) {
@@ -3236,6 +3251,22 @@ public final class ServerProjectionRegistry {
                 refundVerdict = "write-exception;actual=unknown";
                 return MemberResult.failed(rejectionStatus(failure), failure, x, y, z);
             }
+        }
+
+        /** 回执只报告调用事实；单元层仍唯一负责成功裁定、退款与终态。 */
+        private MemberResult acceptEffect(EffectOutcome outcome, UnitChargeReceipt receipt, int x, int y, int z) {
+            worldWriteEntered |= outcome.sideEffect() == EffectOutcome.SideEffect.MAY_HAVE_CHANGED;
+            if (outcome.acceptance() == EffectOutcome.Acceptance.REJECTED) {
+                Throwable failure = outcome.cause();
+                if (failure != null) {
+                    worldBridge.clearObservation();
+                    refundVerdict = "write-exception;actual=unknown";
+                }
+                return MemberResult.failed(failure == null ? Status.PLACEMENT_FAILED : rejectionStatus(failure),
+                    failure, x, y, z);
+            }
+            if (outcome.acceptance() == EffectOutcome.Acceptance.ACCEPTED) receipt.observeWorldChanged();
+            return MemberResult.SUCCESS;
         }
 
         private static final class MemberResult {
@@ -3905,12 +3936,14 @@ public final class ServerProjectionRegistry {
             }
         }
 
+        private PreparationResult prepared(PlacementSlot slot) {
+            PreparationResult result = preparation.prepare(slot.getContent());
+            if (!result.isSupported()) throw new IllegalStateException("Transformed placement state cannot be resolved");
+            return result;
+        }
+
         private boolean classifiedContainer(PlacementSlot slot, ResolvedState target) {
-            try {
-                return stateAdapter.isContainer(slot.getContent(), target);
-            } catch (IOException failure) {
-                throw new java.io.UncheckedIOException(failure);
-            }
+            return prepared(slot).isContainer();
         }
 
         private boolean matchesDesired(PlacementSlot slot, int x, int y, int z, boolean exactTileEntity) {
@@ -3918,14 +3951,15 @@ public final class ServerProjectionRegistry {
             refundVerdict = "effective-target-readback@" + x + "," + y + "," + z;
             club.heiqi.qz_architect.blueprint.model.BlueprintState targetState = slot.getState();
             if (!projection.isForce() && targetState.isEmpty()) {
-                return worldBridge.isEmpty(x, y, z);
+                return worldObservation.isEmpty(x, y, z);
             }
             ComponentData data = slot.getContent().getComponent(ComponentData.BLOCK_ENTITY);
             ResolvedState target = desired(slot);
             boolean exact = exactTileEntity
                 && modeAdapter.restoreTileEntityData(target.getBlock(), target.getMetadata(), data,
                     classifiedContainer(slot, target));
-            return worldBridge.matches(x, y, z, target, data, exact);
+            return targetProbe.probeTarget(x, y, z, slot.getContent(), exact
+                ? TargetProbePort.Comparison.EXACT_COMPONENT : TargetProbePort.Comparison.COMPONENT_PRESENCE);
         }
 
         private int worldX(long index) {

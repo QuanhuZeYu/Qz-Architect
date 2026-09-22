@@ -5,6 +5,7 @@ import java.io.IOException;
 import net.minecraft.world.World;
 
 import club.heiqi.qz_architect.blueprint.model.BlueprintContent;
+import club.heiqi.qz_architect.blueprint.placement.EffectOutcome;
 import club.heiqi.qz_architect.integration.minecraft.LegacyBlockStateAdapter.ResolvedState;
 
 /**
@@ -32,14 +33,18 @@ public interface PlacementStateResolver {
     default boolean isContainer(BlueprintContent content, ResolvedState state) throws IOException { return false; }
 
     /** 写调用被世界接受即成功；不回读，也不承诺回调结束后仍保持目标状态。 */
-    default boolean place(World world, int x, int y, int z, ResolvedState target) {
-        return world.setBlock(x, y, z, target.getBlock(), target.getMetadata(), 0);
+    default EffectOutcome place(World world, int x, int y, int z, ResolvedState target) {
+        return world.setBlock(x, y, z, target.getBlock(), target.getMetadata(), 0) ? EffectOutcome.accepted()
+            : EffectOutcome.rejected(EffectOutcome.SideEffect.MAY_HAVE_CHANGED);
     }
 
     /** 恢复 metadata；同值时不调用会返回 false 的原版 setter，写后不再核对。 */
-    default boolean restoreMetadata(World world, int x, int y, int z, ResolvedState target) {
-        return world.getBlockMetadata(x, y, z) == target.getMetadata()
-            || world.setBlockMetadataWithNotify(x, y, z, target.getMetadata(), 0);
+    default EffectOutcome restoreMetadata(World world, int x, int y, int z, ResolvedState target) {
+        if (world.getBlockMetadata(x, y, z) == target.getMetadata()) {
+            return EffectOutcome.noChange(EffectOutcome.SideEffect.NOT_ENTERED);
+        }
+        return world.setBlockMetadataWithNotify(x, y, z, target.getMetadata(), 0) ? EffectOutcome.accepted()
+            : EffectOutcome.rejected(EffectOutcome.SideEffect.MAY_HAVE_CHANGED);
     }
 
     /** 显式校验 API；当前 BUILD 不调用，只保留供独立校验能力使用。 */

@@ -172,6 +172,18 @@ public class CaptureJobTest {
         }
 
         private java.nio.file.Path shardDirectory;
+        private java.nio.file.Path publishedTemporaryFile;
+        private final List<byte[]> publishedFrames = new ArrayList<byte[]>();
+        private int publications;
+        private boolean rejectPublication;
+
+        @Override
+        public void publish(ShardStore shards) throws IOException {
+            publications++;
+            publishedTemporaryFile = shards.file();
+            if (rejectPublication) throw new IOException("Publication rejected");
+            for (int i = 0; i < shards.shardCount(); i++) publishedFrames.add(shards.readShardFrame(i));
+        }
 
         @Override
         public java.nio.file.Path shardDirectory() {
@@ -216,7 +228,7 @@ public class CaptureJobTest {
         assertEquals("真实作业必须以 DONE 终结", JobState.Lifecycle.SUCCEEDED, job.stage());
         assertEquals("完成回调必须恰好触发一次", 1, recorder.calls);
         assertEquals(Status.SUCCESS, recorder.result.getStatus());
-        byte[] qzbp = assemble(recorder.result);
+        byte[] qzbp = assemble(recorder.result, environment);
         assertNotNull("成功回执必须带蓝图字节", qzbp);
         assertNotNull("创建扩展点必须收到作业构造的 header", environment.sourceHeader);
 
@@ -249,24 +261,12 @@ public class CaptureJobTest {
         drive(job, 64);
 
         assertEquals(Status.SUCCESS, recorder.result.getStatus());
-        ShardStore shards = recorder.result.takeShards();
-        assertNotNull("成功路径必须移交片存储", shards);
-        try {
-            assertEquals("32^3 区域 = 8 个 cell，每片 3 个 ⇒ 3 片", 3, shards.shardCount());
-            ByteArrayOutputStream joined = new ByteArrayOutputStream();
-            byte[] headerBytes = recorder.result.takeHeaderBytes();
-            assertNotNull("成功路径必须移交 header 字节", headerBytes);
-            joined.write(headerBytes, 0, headerBytes.length);
-            for (int shard = 0; shard < shards.shardCount(); shard++) {
-                joined.write(ShardHeader.payloadOf(shards.readShardFrame(shard)));
-            }
-            Blueprint decoded = QzbpCodec.read(new ByteArrayInputStream(joined.toByteArray()),
-                BlueprintDecodePolicy.permissive());
-            assertEquals("组装结果必须可解码（header + 全部片）", 32L, decoded.getHeader().getSizeX());
-            assertEquals("32^3 = 8 个 cell", 8L, decoded.getCellCount());
-        } finally {
-            shards.close();
-        }
+        assertEquals("完整 cell 分片应全部进入发布端", 3, environment.publishedFrames.size());
+        Blueprint decoded = QzbpCodec.read(new ByteArrayInputStream(assemble(recorder.result, environment)),
+            BlueprintDecodePolicy.permissive());
+        assertEquals(32L, decoded.getHeader().getSizeX());
+        assertEquals(8L, decoded.getCellCount());
+        assertFalse("发布后临时文件由作业关闭", java.nio.file.Files.exists(environment.publishedTemporaryFile));
     }
 
     @Test
@@ -286,7 +286,7 @@ public class CaptureJobTest {
         assertEquals(Status.CHUNK_READ_FAILED, recorder.result.getStatus());
         assertEquals("失败必须带定位载荷", ResultDetail.Kind.POSITION, recorder.result.getDetail().getKind());
         assertEquals("定位必须指向卡住的那一块", 8, recorder.result.getDetail().getX());
-        assertNull("不得产出残缺蓝图", recorder.result.takeShards());
+        assertTrue("不得发布残缺蓝图", environment.publishedFrames.isEmpty());
     }
 
     /**
@@ -322,7 +322,7 @@ public class CaptureJobTest {
         assertEquals("失败位置必须指向跨出去的那一块（Z）",
             1 * CubicCell.EDGE + CubicCell.EDGE / 2, recorder.result.getDetail().getZ());
         assertEquals("区块确认不了就绝不能读世界", readsBefore, environment.sourceReads);
-        assertNull("不得产出残缺蓝图", recorder.result.takeShards());
+        assertTrue("不得发布残缺蓝图", environment.publishedFrames.isEmpty());
     }
 
     /**
@@ -350,7 +350,7 @@ public class CaptureJobTest {
         assertEquals("失败位置必须指向起点一侧的区块 0",
             0 * CubicCell.EDGE + CubicCell.EDGE / 2, recorder.result.getDetail().getX());
         assertEquals("区块确认不了就绝不能读世界", readsBefore, environment.sourceReads);
-        assertNull("不得产出残缺蓝图", recorder.result.takeShards());
+        assertTrue("不得发布残缺蓝图", environment.publishedFrames.isEmpty());
     }
 
     /** 起点落在区块边界的 16³ 请求：世界范围 15..30，起点格横跨区块 0 与 1。 */
@@ -388,7 +388,7 @@ public class CaptureJobTest {
 
         assertEquals(JobState.Lifecycle.FAILED, job.stage());
         assertEquals(Status.CHUNK_READ_FAILED, recorder.result.getStatus());
-        assertNull("失败回执不得带片存储", recorder.result.takeShards());
+        assertTrue("失败捕获不得发布片", environment.publishedFrames.isEmpty());
     }
 
     /**
@@ -563,21 +563,46 @@ public class CaptureJobTest {
         assertEquals("当前口径：取消不回报终态（留待协议批次）", 0, recorder.calls);
     }
 
-    /** S7-3：整份路径已退役，测试从片存储 + header 组装整份 QZBP（并回收片存储）。 */
-    private static byte[] assemble(ServerBlueprintCaptureManager.Result result) throws IOException {
-        ShardStore shards = result.takeShards();
-        byte[] headerBytes = result.takeHeaderBytes();
-        assertTrue("成功结果必须带片存储与 header", shards != null && headerBytes != null);
-        try {
-            ByteArrayOutputStream joined = new ByteArrayOutputStream();
-            joined.write(headerBytes, 0, headerBytes.length);
-            for (int shard = 0; shard < shards.shardCount(); shard++) {
-                joined.write(ShardHeader.payloadOf(shards.readShardFrame(shard)));
-            }
-            return joined.toByteArray();
-        } finally {
-            shards.close();
-        }
+    /** 从发布端收到的片组装，观察回调不持有任何临时存储。 */
+    private static byte[] assemble(Result result, StubEnvironment environment) throws IOException {
+        ByteArrayOutputStream joined = new ByteArrayOutputStream();
+        joined.write(result.takeHeaderBytes());
+        for (byte[] frame : environment.publishedFrames) joined.write(ShardHeader.payloadOf(frame));
+        return joined.toByteArray();
+    }
+
+    @Test
+    public void observerFailureCannotLeakPublishedTemporaryStorageOrRepeatPublication() throws IOException {
+        StubEnvironment environment = new StubEnvironment();
+        int[] calls = { 0 };
+        CaptureJob job = new CaptureJob(request(16), 64, () -> false, result -> {
+            calls[0]++;
+            assertEquals(Status.SUCCESS, result.getStatus());
+            assertFalse(java.nio.file.Files.exists(environment.publishedTemporaryFile));
+            throw new IllegalStateException("Observer rejected notification");
+        }, environment);
+        drive(job, 64);
+        job.step();
+        assertEquals(JobState.Lifecycle.SUCCEEDED, job.stage());
+        assertEquals(1, calls[0]);
+        assertEquals(1, environment.publications);
+        assertFalse(java.nio.file.Files.exists(environment.publishedTemporaryFile));
+    }
+
+    @Test
+    public void publicationFailureIsFailedBeforeObserverAndStillClosesTemporaryStorage() throws IOException {
+        StubEnvironment environment = new StubEnvironment();
+        environment.rejectPublication = true;
+        Recorder recorder = new Recorder();
+        CaptureJob job = new CaptureJob(request(16), 64, () -> false, recorder, environment);
+        drive(job, 64);
+        job.step();
+        assertEquals(JobState.Lifecycle.FAILED, job.stage());
+        assertEquals(Status.CAPTURE_FAILED, recorder.result.getStatus());
+        assertEquals(1, recorder.calls);
+        assertEquals(1, environment.publications);
+        assertTrue(environment.publishedFrames.isEmpty());
+        assertFalse(java.nio.file.Files.exists(environment.publishedTemporaryFile));
     }
 
     /** 推着真实作业跑到终态；上限只用于防止「永远推进不了」把测试挂死。 */

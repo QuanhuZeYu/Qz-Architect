@@ -31,6 +31,8 @@ import club.heiqi.qz_architect.blueprint.model.Blueprint;
 import club.heiqi.qz_architect.blueprint.model.BlueprintHeader;
 import club.heiqi.qz_architect.blueprint.model.BlueprintState;
 import club.heiqi.qz_architect.blueprint.model.BlueprintContent;
+import club.heiqi.qz_architect.blueprint.placement.EffectOutcome;
+import club.heiqi.qz_architect.blueprint.placement.TargetProbePort;
 import club.heiqi.qz_architect.blueprint.model.ContentId;
 import club.heiqi.qz_architect.blueprint.model.CubicCell;
 import club.heiqi.qz_architect.blueprint.model.PaletteIdVolume;
@@ -142,6 +144,45 @@ public class PlacementJobTest {
         if (rulesScope != null) rulesScope.close();
     }
 
+    /** 真实宿主写返回 false 或回调异常时，不能把已进入世界误报成未写；成功后禁止回读。 */
+    @Test
+    public void placementEffectsPreserveEntryAndOriginalFailureWithoutReadback() throws Exception {
+        ShellWorld world = world(0, new File("."));
+        BlueprintContent content = new FakeCursor(1, 1, 1, true).get(0).getContent();
+        MinecraftPlacementWorldBridge bridge = new MinecraftPlacementWorldBridge(
+            world, state -> new ResolvedState(SHELL_BLOCK, 1), new MinecraftTileEntityDataAdapter(), FAKE_IDENTITY);
+        world.forbidBlockRead = true;
+        world.forbidMetadataRead = true;
+        EffectOutcome accepted = bridge.installState(0, 64, 0, content);
+        assertEquals(EffectOutcome.Acceptance.ACCEPTED, accepted.acceptance());
+        assertEquals(EffectOutcome.SideEffect.MAY_HAVE_CHANGED, accepted.sideEffect());
+        world.rejectedWriteAt = "1,64,0";
+        EffectOutcome rejected = bridge.installState(1, 64, 0, content);
+        assertEquals(EffectOutcome.Acceptance.REJECTED, rejected.acceptance());
+        assertEquals(EffectOutcome.SideEffect.MAY_HAVE_CHANGED, rejected.sideEffect());
+        assertSame(SHELL_BLOCK, world.blocks.get("1,64,0"));
+        RuntimeException failure = new IllegalStateException("宿主回调失败");
+        world.afterWrite = () -> { throw failure; };
+        EffectOutcome failed = bridge.installState(2, 64, 0, content);
+        assertSame(failure, failed.cause());
+        assertEquals(EffectOutcome.SideEffect.MAY_HAVE_CHANGED, failed.sideEffect());
+        assertSame(SHELL_BLOCK, world.blocks.get("2,64,0"));
+        world.afterWrite = null;
+        world.forbidMetadataRead = false;
+        world.afterMetadataWrite = () -> { throw new AssertionError("同值不得调用 setter"); };
+        EffectOutcome unchanged = bridge.restoreProperties(0, 64, 0, content);
+        assertEquals(EffectOutcome.Acceptance.NO_CHANGE, unchanged.acceptance());
+        assertEquals(EffectOutcome.SideEffect.NOT_ENTERED, unchanged.sideEffect());
+
+        java.io.IOException resolutionFailure = new java.io.IOException("目标无法解析");
+        MinecraftPlacementWorldBridge broken = new MinecraftPlacementWorldBridge(
+            world, state -> { throw resolutionFailure; }, new MinecraftTileEntityDataAdapter(), FAKE_IDENTITY);
+        EffectOutcome notEntered = broken.installState(3, 64, 0, content);
+        assertSame(resolutionFailure, notEntered.cause());
+        assertEquals(EffectOutcome.SideEffect.NOT_ENTERED, notEntered.sideEffect());
+        assertFalse(world.blocks.containsKey("3,64,0"));
+    }
+
     /** 搬迁逐格比较不能扩大活世界读取范围，精确与仅检查 TE 存在的分支都应短路。 */
     @Test
     public void placementWorldBridgeShortCircuitsUnreadWorldFields() throws Exception {
@@ -155,7 +196,8 @@ public class PlacementJobTest {
             world.blocks.put("0,64,0", other);
             world.forbidMetadataRead = true;
             bridge.clearObservation();
-            assertFalse(bridge.matches(0, 64, 0, target, null, exact));
+            assertFalse(bridge.probeTarget(0, 64, 0, new FakeCursor(1, 1, 1, true).get(0).getContent(),
+                exact ? TargetProbePort.Comparison.EXACT_COMPONENT : TargetProbePort.Comparison.COMPONENT_PRESENCE));
             assertSame(other, bridge.observedBlock());
             assertFalse("短路时不得声称已经读取 metadata", bridge.observedMetadataKnown());
 
@@ -163,7 +205,8 @@ public class PlacementJobTest {
             world.forbidMetadataRead = false;
             world.metadata.put("0,64,0", Integer.valueOf(0));
             bridge.clearObservation();
-            assertFalse(bridge.matches(0, 64, 0, target, null, exact));
+            assertFalse(bridge.probeTarget(0, 64, 0, new FakeCursor(1, 1, 1, true).get(0).getContent(),
+                exact ? TargetProbePort.Comparison.EXACT_COMPONENT : TargetProbePort.Comparison.COMPONENT_PRESENCE));
             assertSame(SHELL_BLOCK, bridge.observedBlock());
             assertTrue(bridge.observedMetadataKnown());
             assertEquals(0, bridge.observedMetadata());
@@ -179,7 +222,8 @@ public class PlacementJobTest {
             world, state -> target, new MinecraftTileEntityDataAdapter(), FAKE_IDENTITY);
         world.blocks.put("0,64,0", SHELL_BLOCK);
         world.metadata.put("0,64,0", Integer.valueOf(1));
-        assertTrue(bridge.matches(0, 64, 0, target, null, true));
+        assertTrue(bridge.probeTarget(0, 64, 0, new FakeCursor(1, 1, 1, true).get(0).getContent(),
+            TargetProbePort.Comparison.EXACT_COMPONENT));
         assertSame(SHELL_BLOCK, bridge.observedBlock());
         assertTrue(bridge.observedMetadataKnown());
         assertEquals(1, bridge.observedMetadata());
@@ -194,7 +238,8 @@ public class PlacementJobTest {
         world.forbidBlockRead = false;
         Block other = shell(ShellBlock.class);
         world.blocks.put("1,64,0", other);
-        assertFalse(bridge.matches(1, 64, 0, target, null, true));
+        assertFalse(bridge.probeTarget(1, 64, 0, new FakeCursor(1, 1, 1, true).get(0).getContent(),
+            TargetProbePort.Comparison.EXACT_COMPONENT));
         assertSame(other, bridge.observedBlock());
         assertFalse("下一格未读 metadata，上一格的值不能作为已知事实", bridge.observedMetadataKnown());
     }

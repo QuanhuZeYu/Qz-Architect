@@ -6,6 +6,15 @@ import java.util.Objects;
 import net.minecraft.block.Block;
 import net.minecraft.world.World;
 
+import club.heiqi.qz_architect.blueprint.model.BlueprintContent;
+import club.heiqi.qz_architect.blueprint.placement.ComponentApplyPort;
+import club.heiqi.qz_architect.blueprint.placement.EffectOutcome;
+import club.heiqi.qz_architect.blueprint.placement.PlacementObservationPort;
+import club.heiqi.qz_architect.blueprint.placement.PlacementPreparationPort;
+import club.heiqi.qz_architect.blueprint.placement.PreparationResult;
+import club.heiqi.qz_architect.blueprint.placement.PropertyRestorePort;
+import club.heiqi.qz_architect.blueprint.placement.StateInstallPort;
+import club.heiqi.qz_architect.blueprint.placement.TargetProbePort;
 import club.heiqi.qz_architect.blueprint.model.ComponentData;
 import club.heiqi.qz_architect.blueprint.model.ComponentChange;
 import club.heiqi.qz_architect.integration.minecraft.LegacyBlockStateAdapter.ResolvedState;
@@ -15,13 +24,14 @@ import club.heiqi.qz_architect.integration.minecraft.LegacyBlockStateAdapter.Res
  *
  * <p>仅供所属世界的逻辑主线程调用，一个作业持有一个实例。调用者先保证区块可用，
  * 再完成权限、容器门控与首写前收费；本桥不加载区块、不持有账本、不决定业务终态。
- * 写调用的布尔回执原样返回，异常原样交给作业收敛，不回读世界将已接受的写调用改判为失败。</p>
+ * 效果回执区分准备拒绝与已进入宿主调用；保留原始异常，不回读世界将已接受的写调用改判为失败。</p>
  *
  * <p>这是宿主内部装配面，带平台类型的签名不作为无平台公共 API。
  * observation 只记录当前判断本来就读到的事实，供退款诊断使用；不是跨 tick 的世界缓存，
  * 更不是提交凭据。调用者在新判断、进入写调用和异常收敛时清空它。</p>
  */
-public final class MinecraftPlacementWorldBridge {
+public final class MinecraftPlacementWorldBridge implements PlacementObservationPort, PlacementPreparationPort,
+    StateInstallPort, PropertyRestorePort, ComponentApplyPort, TargetProbePort {
 
     private final World world;
     private final PlacementStateResolver states;
@@ -64,8 +74,37 @@ public final class MinecraftPlacementWorldBridge {
         return world.isAirBlock(x, y, z) && world.getTileEntity(x, y, z) == null;
     }
 
+    @Override
+    public PreparationResult prepare(BlueprintContent content) {
+        try {
+            ResolvedState target = states.resolve(content);
+            return target == null ? PreparationResult.unsupported()
+                : PreparationResult.supported(states.isLiquid(target), states.isContainer(content, target));
+        } catch (IOException failure) {
+            throw new java.io.UncheckedIOException(failure);
+        }
+    }
+
+    private ResolvedState resolve(BlueprintContent content) {
+        try {
+            return states.resolve(content);
+        } catch (IOException failure) {
+            throw new java.io.UncheckedIOException(failure);
+        }
+    }
+
+    @Override
+    public boolean probeTarget(int x, int y, int z, BlueprintContent content, Comparison comparison) {
+        Objects.requireNonNull(comparison, "comparison");
+        ResolvedState target = resolve(content);
+        if (target == null) throw new IllegalArgumentException("Unsupported placement target");
+        return comparison == Comparison.STATE_BEFORE_WRITE ? matchesStateBeforeWrite(x, y, z, target)
+            : matches(x, y, z, target, content.getComponent(ComponentData.BLOCK_ENTITY),
+                comparison == Comparison.EXACT_COMPONENT);
+    }
+
     /** APPLY 的事前比较保留两次读取；不与有效目标比较的短路规则混用。 */
-    public boolean matchesStateBeforeWrite(int x, int y, int z, ResolvedState target) {
+    private boolean matchesStateBeforeWrite(int x, int y, int z, ResolvedState target) {
         Block block = world.getBlock(x, y, z);
         int metadata = world.getBlockMetadata(x, y, z);
         observedBlock = block;
@@ -75,7 +114,7 @@ public final class MinecraftPlacementWorldBridge {
     }
 
     /** 门控后的比较方式由作业传入；方块不同时不补读 metadata，metadata 不同时不读 TE。 */
-    public boolean matches(int x, int y, int z, ResolvedState target, ComponentData data, boolean exactTileEntity) {
+    private boolean matches(int x, int y, int z, ResolvedState target, ComponentData data, boolean exactTileEntity) {
         Block block = world.getBlock(x, y, z);
         observedBlock = block;
         if (block != target.getBlock()) return false;
@@ -87,25 +126,46 @@ public final class MinecraftPlacementWorldBridge {
                 : (world.getTileEntity(x, y, z) != null) == (data != null));
     }
 
-    public boolean place(int x, int y, int z, ResolvedState target) {
-        return states.place(world, x, y, z, target);
+    @Override
+    public EffectOutcome installState(int x, int y, int z, BlueprintContent content) {
+        return stateEffect(x, y, z, content, false);
     }
 
-    public boolean restoreMetadata(int x, int y, int z, ResolvedState target) {
-        return states.restoreMetadata(world, x, y, z, target);
+    @Override
+    public EffectOutcome restoreProperties(int x, int y, int z, BlueprintContent content) {
+        return stateEffect(x, y, z, content, true);
+    }
+
+    private EffectOutcome stateEffect(int x, int y, int z, BlueprintContent content, boolean restore) {
+        ResolvedState target;
+        try {
+            target = states.resolve(content);
+            if (target == null) return EffectOutcome.rejected(EffectOutcome.SideEffect.NOT_ENTERED);
+        } catch (IOException | RuntimeException | LinkageError | StackOverflowError failure) {
+            return EffectOutcome.failed(EffectOutcome.SideEffect.NOT_ENTERED, failure);
+        }
+        clearObservation();
+        try {
+            return restore ? states.restoreMetadata(world, x, y, z, target) : states.place(world, x, y, z, target);
+        } catch (RuntimeException | LinkageError | StackOverflowError failure) {
+            return EffectOutcome.failed(EffectOutcome.SideEffect.MAY_HAVE_CHANGED, failure);
+        }
     }
 
     /** 仅执行核心明确允许的效果；旧适配器的 null 移除仅在桥内部生成。 */
-    public boolean applyComponent(int x, int y, int z, ComponentChange change) {
-        Objects.requireNonNull(change, "change");
-        if (!ComponentData.BLOCK_ENTITY.equals(change.getId())) {
-            throw new IllegalArgumentException("Unsupported component: " + change.getId());
+    @Override
+    public EffectOutcome applyComponent(int x, int y, int z, ComponentChange change) {
+        if (change == null || !ComponentData.BLOCK_ENTITY.equals(change.getId())) {
+            return EffectOutcome.failed(EffectOutcome.SideEffect.NOT_ENTERED,
+                new IllegalArgumentException("Unsupported component change"));
         }
         ComponentData data = change.getKind() == ComponentChange.Kind.REMOVE ? null : change.getReplacement();
+        clearObservation();
         try {
-            return tileEntities.apply(world, x, y, z, data);
-        } catch (IOException failure) {
-            throw new IllegalStateException("Could not apply blueprint TileEntity NBT", failure);
+            return tileEntities.apply(world, x, y, z, data) ? EffectOutcome.accepted()
+                : EffectOutcome.rejected(EffectOutcome.SideEffect.MAY_HAVE_CHANGED);
+        } catch (IOException | RuntimeException | LinkageError | StackOverflowError failure) {
+            return EffectOutcome.failed(EffectOutcome.SideEffect.MAY_HAVE_CHANGED, failure);
         }
     }
 

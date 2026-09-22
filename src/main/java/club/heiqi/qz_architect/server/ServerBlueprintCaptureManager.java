@@ -96,61 +96,31 @@ public final class ServerBlueprintCaptureManager {
         Cancellation cancellation,
         Completion completion) {
         if (activeJob != null) {
-            completion.complete(Result.failure(Status.CAPTURE_FAILED));
+            notifyCompletion(completion, Result.failure(Status.CAPTURE_FAILED));
             return;
         }
         Status scopeFailure = scopeFailure(player, request);
         if (scopeFailure != null) {
-            completion.complete(Result.failure(scopeFailure));
+            notifyCompletion(completion, Result.failure(scopeFailure));
             return;
         }
         if (!validBounds(request)) {
-            completion.complete(Result.failure(Status.INVALID_REQUEST));
+            notifyCompletion(completion, Result.failure(Status.INVALID_REQUEST));
             return;
         }
         final Environment environment = environmentFor(player, request);
-        final Path worldDirectory = environment.shardDirectory();
-        // 玩家身份在成功回调里才解析（那里有 try 兜底）：身份缺失按捕获失败收口，不让它从同步段逃逸。
-        final Completion wrapped = new Completion() {
-
-            @Override
-            public void complete(Result result) {
-                if (result.getStatus() == Status.SUCCESS) {
-                    ShardStore shards = result.takeShards();
-                    boolean stored = false;
-                    try {
-                        // 裁定 ①：捕获成功即入库。入库失败按捕获失败收口——「只留在临时件里」不满足
-                        // 新语义，静默降级会让玩家以为存下了，实际重启即失。
-                        storedEntry = ServerBlueprintLibrary.store(
-                            worldDirectory, request, player, System.currentTimeMillis(), shards);
-                        stored = true;
-                    } catch (IOException | RuntimeException failure) {
-                        QzArchitect.LOG.error(
-                            "Could not persist captured blueprint " + request.getRequestId(), failure);
-                    } finally {
-                        // 片已被搬进库，生成期临时件到此为止（下载不再依赖它）
-                        closeQuietly(shards);
-                    }
-                    if (!stored) {
-                        completion.complete(Result.failure(Status.CAPTURE_FAILED));
-                        return;
-                    }
-                }
-                completion.complete(result);
-            }
-        };
         try {
             activeJob = new CaptureJob(
                 request,
                 ServerPlacementConfig.getCellsPerShard(),
                 cancellation,
-                wrapped,
+                completion,
                 environment);
             activeJobOwner = player;
             lastSupplyPushMillis = 0L;
         } catch (IOException | RuntimeException failure) {
             QzArchitect.LOG.error("Could not start server-authoritative capture " + request.getRequestId(), failure);
-            completion.complete(Result.failure(Status.CAPTURE_FAILED));
+            notifyCompletion(completion, Result.failure(Status.CAPTURE_FAILED));
         }
     }
 
@@ -169,6 +139,12 @@ public final class ServerBlueprintCaptureManager {
         // 供给层的平台端口接一次即可（它只持有世界引用，无自己的状态）
         final ChunkSupplyPlatform supplyPlatform = new MinecraftChunkSupplyPlatform(world);
         return new Environment() {
+
+            @Override
+            public void publish(ShardStore shards) throws IOException {
+                storedEntry = ServerBlueprintLibrary.store(
+                    shardDirectory(), request, player, System.currentTimeMillis(), shards);
+            }
 
             @Override
             public Status scopeFailure() {
@@ -266,17 +242,6 @@ public final class ServerBlueprintCaptureManager {
         return storedEntry;
     }
 
-    private void closeQuietly(ShardStore shards) {
-        if (shards == null) {
-            return;
-        }
-        try {
-            shards.close();
-        } catch (IOException failure) {
-            QzArchitect.LOG.warn("Could not release the capture shard store", failure);
-        }
-    }
-
     /**
      * 捕获作业与平台之间的<b>最小端口</b>（用户取向：核心与 MC 无关；可注入才可被仓内用例驱动）。
      *
@@ -305,6 +270,9 @@ public final class ServerBlueprintCaptureManager {
 
         /** @return 片存储临时件的落点目录（S7-2a：按片落盘，内存与档案体积解耦；必须存在且可写） */
         Path shardDirectory();
+
+        /** 同步发布完整档案；只借用片存储，返回后关闭责任仍归作业，不能保存句柄。 */
+        void publish(ShardStore shards) throws IOException;
     }
 
     static final class CaptureJob {
@@ -332,6 +300,8 @@ public final class ServerBlueprintCaptureManager {
         private enum CapturePhase { OBSERVING, ENCODING, PUBLISHING }
         private final JobLifecycle<CapturePhase> lifecycle = new JobLifecycle<CapturePhase>(CapturePhase.OBSERVING);
         private Result pendingResult;
+        /** 发布成功后不重复发布；关闭临时件失败只重试清理。 */
+        private boolean published;
         private boolean cancellationOnly;
         private long cellIndex;
         /**
@@ -371,10 +341,6 @@ public final class ServerBlueprintCaptureManager {
             ByteArrayOutputStream headerBuffer = new ByteArrayOutputStream();
             QzbpBinaryCodec.writeLatestHeader(header, headerBuffer);
             headerBytes = headerBuffer.toByteArray();
-            shards = ShardStore.create(
-                environment.shardDirectory(),
-                ShardPlan.of(header.getCellCount(), cellsPerShard),
-                headerBytes);
             // 供给层的选区 = 本次捕获要触碰的区块列范围（含端点）；真正的准备是按需的，
             // 这里只把范围告诉它，好让 HUD 的「总数」在作业开始时就有值
             supply = new ChunkSupply(
@@ -384,6 +350,10 @@ public final class ServerBlueprintCaptureManager {
                 request.getMinZ() >> 4,
                 request.getMaxZ() >> 4,
                 System::currentTimeMillis);
+            shards = ShardStore.create(
+                environment.shardDirectory(),
+                ShardPlan.of(header.getCellCount(), cellsPerShard),
+                headerBytes);
             lifecycle.retainResponsibility("capture-columns");
             lifecycle.retainResponsibility("capture-shards");
         }
@@ -401,12 +371,12 @@ public final class ServerBlueprintCaptureManager {
             }
             if (lifecycle.isPaused()) return;
             if (lifecycle.state().lifecycle() == JobState.Lifecycle.CREATED) lifecycle.start();
-            Status scopeFailure = environment.scopeFailure();
-            if (scopeFailure != null) {
-                finish(Result.failure(scopeFailure));
-                return;
-            }
             try {
+                Status scopeFailure = environment.scopeFailure();
+                if (scopeFailure != null) {
+                    finish(Result.failure(scopeFailure));
+                    return;
+                }
                 // 每 tick 恰好推进一次：限额（chunksPerTick）是按 tick 计的，重复调用会把限额放大
                 supply.advance(ChunkSupplyLimits.fromConfig());
                 // 穷尽分派：捕获侧只可能停在 SCANNING 或 ENCODING。写成 if/else 时，将来若有作业真的
@@ -438,7 +408,7 @@ public final class ServerBlueprintCaptureManager {
         private void captureCell() throws IOException {
             if (cellIndex == header.getCellCount()) {
                 shards.complete();
-                finish(Result.success(shards, headerBytes));
+                finish(Result.success(headerBytes));
                 return;
             }
             // 先把这一格要读的区块列登记成需求（差分：新需要的登记、不再需要的释放）
@@ -603,12 +573,19 @@ public final class ServerBlueprintCaptureManager {
                 if (success) {
                     lifecycle.phase(CapturePhase.PUBLISHING);
                     lifecycle.lockTermination();
-                    // 完整结果接管片存储；Completion 是受信宿主交付端，必须接管结果的关闭责任。
-                    lifecycle.releaseResponsibility("capture-shards");
-                } else {
-                    shards.close();
-                    lifecycle.releaseResponsibility("capture-shards");
+                    if (!published) {
+                        try {
+                            environment.publish(shards);
+                            published = true;
+                        } catch (IOException | RuntimeException | LinkageError failure) {
+                            pendingResult = Result.failure(Status.CAPTURE_FAILED);
+                            lifecycle.beginDrain(JobState.TerminalIntent.FAILED, failure.toString());
+                            QzArchitect.LOG.error("Could not publish captured blueprint", failure);
+                        }
+                    }
                 }
+                shards.close();
+                lifecycle.releaseResponsibility("capture-shards");
                 lifecycle.completeDrain();
             } catch (IOException | RuntimeException | LinkageError failure) {
                 lifecycle.cleanupFailed(failure.toString());
@@ -616,11 +593,7 @@ public final class ServerBlueprintCaptureManager {
                 return;
             }
             if (!cancellationOnly && pendingResult != null) {
-                try {
-                    completion.complete(pendingResult);
-                } catch (RuntimeException | LinkageError observerFailure) {
-                    QzArchitect.LOG.error("Capture result delivery failed after ownership handoff", observerFailure);
-                }
+                notifyCompletion(completion, pendingResult);
             }
         }
 
@@ -722,6 +695,15 @@ public final class ServerBlueprintCaptureManager {
         boolean isCancelled();
     }
 
+    private static void notifyCompletion(Completion completion, Result result) {
+        try {
+            completion.complete(result);
+        } catch (RuntimeException | LinkageError observerFailure) {
+            QzArchitect.LOG.error("Capture observer failed without changing the settled result", observerFailure);
+        }
+    }
+
+    /** 终态观察者，只接收不可变元数据；不承担发布或临时存储关闭责任。 */
     public interface Completion {
 
         void complete(Result result);
@@ -730,20 +712,18 @@ public final class ServerBlueprintCaptureManager {
     public static final class Result {
 
         private final Status status;
-        private ShardStore shards;
         private final byte[] headerBytes;
         /** 失败定位载荷（哪一块、哪一层出的问题）；成功或无定位时为 {@link ResultDetail#none()}。 */
         private final ResultDetail detail;
 
-        private Result(Status status, ShardStore shards, byte[] headerBytes, ResultDetail detail) {
+        private Result(Status status, byte[] headerBytes, ResultDetail detail) {
             this.status = status;
-            this.shards = shards;
-            this.headerBytes = headerBytes;
+            this.headerBytes = headerBytes == null ? null : headerBytes.clone();
             this.detail = detail == null ? ResultDetail.none() : detail;
         }
 
-        public static Result success(ShardStore shards, byte[] headerBytes) {
-            return new Result(Status.SUCCESS, shards, headerBytes, ResultDetail.none());
+        public static Result success(byte[] headerBytes) {
+            return new Result(Status.SUCCESS, headerBytes, ResultDetail.none());
         }
 
         public static Result failure(Status status) {
@@ -759,7 +739,7 @@ public final class ServerBlueprintCaptureManager {
             if (status == Status.SUCCESS) {
                 throw new IllegalArgumentException("Failure result cannot use SUCCESS");
             }
-            return new Result(status, null, null, detail);
+            return new Result(status, null, detail);
         }
 
         public Status getStatus() {
@@ -769,20 +749,6 @@ public final class ServerBlueprintCaptureManager {
         /** @return 失败定位载荷；无定位时为 {@link ResultDetail#none()}（不是 null，调用方不必判空） */
         public ResultDetail getDetail() {
             return detail;
-        }
-
-        /**
-         * 移交片存储的所有权（调用方负责 {@code close}）。
-         *
-         * <p>是真移交：取出即置空，重复调用返回 null。否则「移交」只是命名——一旦出现第二个持有者调用
-         * {@code close()}，管理器保留的片存储会被连带关掉（第 64 路 R64-O6 实测旧实现返回同一实例）。</p>
-         *
-         * @return 成功结果的片存储；失败结果或已移交时为 null
-         */
-        public ShardStore takeShards() {
-            ShardStore taken = shards;
-            shards = null;
-            return taken;
         }
 
         /**

@@ -319,8 +319,7 @@ public class CapturePlatformWiringTest {
             assertEquals(Status.SUCCESS, recorder.result.getStatus());
             assertEquals("入库后不得留下生成期临时件", 0, shardTempFiles(player));
             assertNotNull("成功捕获必须留下入库条目（下载的身份来源）", manager.storedEntry());
-            assertNull("takeShards 是真移交：包装 Completion 已取走，Result 侧必须为空",
-                recorder.result.takeShards());
+
         } finally {
             registry.restore();
         }
@@ -398,7 +397,7 @@ public class CapturePlatformWiringTest {
 
                 assertEquals("入库失败必须按捕获失败收口", Status.CAPTURE_FAILED, recorder.result.getStatus());
                 assertEquals("失败捕获不得留下生成期临时件", 0, shardTempFiles(player));
-                assertNull("失败捕获不得交付片存储", recorder.result.takeShards());
+                assertNull("失败捕获不得提供成功 header", recorder.result.takeHeaderBytes());
             } finally {
                 Files.deleteIfExists(libraryRoot);
             }
@@ -1068,7 +1067,7 @@ public class CapturePlatformWiringTest {
 
     /**
      * 组装整份 QZBP：走<b>库的按 id 取片</b>（下载的服务端一侧），而不是直接读 {@code Result} 里的片存储
-     * ——后者在 {@code takeShards()} 变成真移交后已拿不到，走库也顺带覆盖「入库 + 按 id 寻址」这条链。
+     * ——完成回执只带元数据，走库同时覆盖「入库 + 按 id 寻址」这条链。
      */
     private static byte[] assemble(
         EntityPlayerMP player, ServerBlueprintCaptureManager manager, byte[] headerBytes) throws Exception {
