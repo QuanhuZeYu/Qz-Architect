@@ -43,6 +43,8 @@ final class BudgetComputation {
     private final long generation;
     private boolean cancelled;
     private IndexedBlueprint definition;
+    /** 最近一次定义租约释放失败的可读原因；成功释放或本无租约时为 null（供清理路径留痕与追踪）。 */
+    private String releaseFailure;
 
     BudgetComputation(Projection projection, CellSource blueprint, MinecraftContentRules states,
         BudgetEnvironment environment, BudgetEnvironment.Snapshot snapshot) {
@@ -74,6 +76,7 @@ final class BudgetComputation {
         return !projection.getTransform().equals(transform) || environment.current() != snapshot;
     }
 
+    /** 撤销推进并尝试收敛定义租约；close 失败时租约责任保留（见 {@link #releaseDefinition()}），可重试。 */
     void cancel() {
         cancelled = true;
         releaseDefinition();
@@ -82,8 +85,49 @@ final class BudgetComputation {
     boolean isDone() {
         BudgetSnapshot budget = projection.getBudget();
         boolean done = cancelled || budget.getGeneration() != generation || budget.getStatus() != BudgetStatus.PARTIAL;
+        // done 只说明「不再推进」；此处顺带发起一次幂等的租约释放，失败时责任仍在本对象上等重试。
         if (done) releaseDefinition();
         return done;
+    }
+
+    /**
+     * 收敛定义租约：<b>close 成功才撤销责任</b>。
+     *
+     * <p><b>失败语义</b>：close 抛出时<b>保留 {@code definition}</b> 并记下 {@link #releaseFailure()}，
+     * 由注册表的撤销点（stopNow / clearBudgets / cancelBudget 等）保留登记、做有界重试——绝不
+     * {@code finally} 置 null 把仍在重试责任中的租约丢掉（那会让溢出临时件与索引句柄无声泄漏）。
+     * 与 {@code BuildJob.releaseDefinition} 同一口径：责任收敛成功才撤销登记。</p>
+     *
+     * <p><b>重试为什么安全</b>：{@code IndexedBlueprint.close} 幂等——租约计数只扣一次，最后一份释放
+     * 失败时同一租约仍可重试清理（见其类注释）；{@code PagedRecordStore.close} 同样把「禁止读写」与
+     * 「清理完成」分开，载体关闭失败保留重试责任。因此重复调用本方法就是重试。</p>
+     *
+     * @return true 表示租约责任已收敛（本无租约或 close 成功），登记方可撤销
+     */
+    boolean releaseDefinition() {
+        if (definition == null) return true;
+        try {
+            definition.close();
+        } catch (IOException | RuntimeException | LinkageError failure) {
+            // 失败原因可追踪：留在本对象上（releaseFailure）并进日志，重试成功即清除。
+            releaseFailure = failure.toString();
+            QzArchitect.LOG.warn("Could not release the budget definition index; the lease is retained for retry",
+                failure);
+            return false;
+        }
+        definition = null;
+        releaseFailure = null;
+        return true;
+    }
+
+    /** @return 定义租约责任是否已收敛（本无租约或 close 已成功）；false ＝ 登记不得撤销 */
+    boolean isConverged() {
+        return definition == null;
+    }
+
+    /** @return 最近一次租约释放失败的可读原因；无失败或收敛成功后为 null */
+    String releaseFailure() {
+        return releaseFailure;
     }
 
     /** @return 本片是否实际提交了预算进度或失败；保存与广播由注册表拥有。 */
@@ -141,17 +185,6 @@ final class BudgetComputation {
             return failed;
         } finally {
             isDone(); // 完成或世代失效时立即释放独立定义租约。
-        }
-    }
-
-    private void releaseDefinition() {
-        if (definition == null) return;
-        try {
-            definition.close();
-        } catch (IOException failure) {
-            QzArchitect.LOG.warn("Could not release budget definition index", failure);
-        } finally {
-            definition = null;
         }
     }
 }

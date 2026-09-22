@@ -134,6 +134,17 @@ public final class ServerProjectionRegistry {
     /** 每个投影的动态补料（REPLENISH 模式）最大并发受理数；高于普通供料，确保建造时的动态补料不被普通供料挤占队列。 */
     private static final int MAX_REPLENISH_PENDING_PER_PROJECTION = 32;
 
+    /**
+     * 停机 / 清理路径对<b>单项资源收敛</b>的有界同步重试次数（含首次尝试）。
+     *
+     * <p>总原则「责任收敛成功才撤销登记」要求释放失败的登记保留并可重试；而停机语义要求
+     * {@link #stopNow()} 最终可收敛——重试必须有界，不允许未收敛责任无限滞留把服务器停机拖死。
+     * 因此每个撤销点对单项至多尝试 {@value #RELEASE_RETRY_ATTEMPTS} 次，仍失败就保留登记与失败原因、
+     * 放行停机（终止条件与兜底写在 {@link #stopNow()}）。运行期另有 tick 收尾重试通道
+     * （{@code step} / {@code advanceSettlement} 内的幂等释放），两者复用同一收敛入口，不新造平行机制。</p>
+     */
+    static final int RELEASE_RETRY_ATTEMPTS = 3;
+
     /** 保存未获服务的队首；成员身份来自现有任务对象，不另造作业生命周期。 */
     private final java.util.ArrayDeque<Object> scheduledWork = new java.util.ArrayDeque<Object>();
 
@@ -505,8 +516,15 @@ public final class ServerProjectionRegistry {
                 return;
             }
             if (running != null) {
-                running.cancel();
-                budgets.remove(id);
+                // 责任收敛成功才撤销登记：旧定义租约 close 失败时保留登记与原因，本次放弃重建
+                //（沿用既有让步「下 tick 再启动解码与重建」），等 tick / 下一次激活先把旧责任收敛掉。
+                if (!convergeBudget(running)) {
+                    QzArchitect.LOG.error("The old budget definition lease of projection {} could not be"
+                        + " released ({}); keeping its registration and postponing the rebuild",
+                        Long.valueOf(projection.getId()), running.releaseFailure());
+                    return;
+                }
+                budgets.remove(id, running);
             }
             CellSource blueprint = decoded == null ? decodeForActiveProjection(projection) : decoded;
             if (projections.get(id) != projection) {
@@ -522,9 +540,14 @@ public final class ServerProjectionRegistry {
             if (projections.get(id) != projection) {
                 return;
             }
-            BudgetComputation running = budgets.remove(id);
-            if (running != null) {
-                running.cancel();
+            BudgetComputation running = budgets.get(id);
+            // 同样「收敛成功才撤销登记」：激活失败不豁免旧租约的释放责任，close 失败保留登记待重试。
+            if (running == null || convergeBudget(running)) {
+                budgets.remove(id);
+            } else {
+                QzArchitect.LOG.error("The failed budget definition lease of projection {} could not be"
+                    + " released ({}); keeping its registration so the responsibility stays traceable"
+                    + " and retryable", Long.valueOf(projection.getId()), running.releaseFailure());
             }
             projection.failBudget(identity);
             markDirty(projection.getId());
@@ -535,19 +558,40 @@ public final class ServerProjectionRegistry {
 
     private void cancelBudget(long projectionId) {
         Long id = Long.valueOf(projectionId);
-        BudgetComputation computation = budgets.remove(id);
-        if (computation != null) {
-            computation.cancel();
+        BudgetComputation computation = budgets.get(id);
+        // 责任收敛成功才撤销登记：定义租约 close 失败时登记与环境快照同进同出地保留，
+        // 由 tick（advanceBudget 的幂等释放）与下一次清理入口重试，绝不「先摘登记再看成败」。
+        if (computation == null || convergeBudget(computation)) {
+            budgets.remove(id);
+            budgetChecks.remove(id);
+            return;
         }
-        budgetChecks.remove(id);
+        QzArchitect.LOG.error("The budget definition lease of projection {} could not be released ({});"
+            + " keeping its registration so the responsibility stays traceable and retryable",
+            id, computation.releaseFailure());
     }
 
+    /**
+     * 撤销全部预算登记：<b>定义租约责任收敛成功才撤销</b>。
+     *
+     * <p>此前无条件 {@code budgets.clear()} 会移除仍有重试责任的预算计算（其定义租约 close 失败、
+     * 责任还挂在对象上），与 {@code stopNow} 的作业登记是同一类责任丢失。现在逐项有界同步重试
+     * （{@link #convergeBudget}），成功才摘登记与对应环境快照；失败原样保留、记录失败原因，等待
+     * 下一次清理入口或 tick 重试。环境重置（{@code budgetEnvironment} / 节拍）与登记撤销无关，照常执行。</p>
+     */
     private void clearBudgets() {
-        for (BudgetComputation computation : budgets.values()) {
-            computation.cancel();
+        for (java.util.Iterator<Map.Entry<Long, BudgetComputation>> iterator = budgets.entrySet().iterator();
+            iterator.hasNext();) {
+            Map.Entry<Long, BudgetComputation> entry = iterator.next();
+            if (convergeBudget(entry.getValue())) {
+                iterator.remove();
+                budgetChecks.remove(entry.getKey());
+            } else {
+                QzArchitect.LOG.error("A budget definition lease could not be released ({}); keeping its"
+                    + " registration so the responsibility stays traceable and retryable",
+                    entry.getValue().releaseFailure());
+            }
         }
-        budgets.clear();
-        budgetChecks.clear();
         budgetEnvironment = new BudgetEnvironment();
         ticksSinceBudgetView = 0;
     }
@@ -559,8 +603,12 @@ public final class ServerProjectionRegistry {
         Projection projection = computation.projection();
         Long id = Long.valueOf(projection.getId());
         if (projections.get(id) != projection || budgets.get(id) != computation) {
-            computation.cancel();
-            budgets.remove(id, computation);
+            // 登记已不属于本计算（换世界会话 / 被替换）：同样收敛成功才撤销自己的条目；
+            // 「被替换」只发生在旧租约已收敛之后（activateBudget / clearBudgets 的守卫），
+            // 因此这里要么无条目可摘、要么自己的条目还在表里等收敛。
+            if (convergeBudget(computation)) {
+                budgets.remove(id, computation);
+            }
             return false;
         }
         ProjectionJob job = jobs.get(id);
@@ -581,7 +629,11 @@ public final class ServerProjectionRegistry {
             changed = true;
         }
         if (computation.isDone()) {
-            budgets.remove(id);
+            // isDone 只说明「不再推进」：定义租约 close 失败时计算仍欠释放责任，收敛成功才撤销登记，
+            // 保留在表里由下一 tick 的 step（isDone 内的幂等释放）重试。
+            if (computation.isConverged()) {
+                budgets.remove(id, computation);
+            }
             if (committed) {
                 // VALID 和 FAILED 都立即保存；partial 贡献与前缀由同一份 Projection checkpoint 保存。
                 persist(projection, "completing the independent blueprint budget");
@@ -1079,11 +1131,55 @@ public final class ServerProjectionRegistry {
             (target, required) -> null, (status, phase, placed, detail) -> {}, BuildJob.Purpose.PREPARE_DEMAND);
     }
 
+    /**
+     * 撤销供料侧登记：<b>动态需求准备器的资源责任收敛成功才撤销</b>。
+     *
+     * <p>{@code demandPreparations} 里的 {@code BuildJob} 持有定义租约 / 窗口列 / 未开工预留，释放失败时
+     * 必须保留登记与失败诊断等待重试（无条件 clear 会把仍在重试责任中的准备器一起丢掉）；逐项走
+     * {@link #converge(ProjectionJob)} 做有界同步重试，成功才摘登记。</p>
+     *
+     * <p>{@code pendingSupplies} 与 {@code supplyRecords} 只是<b>运行记录</b>：供料搬运在
+     * {@code transferSupply} 内同步原子完成（成功即已入账、失败即已回退），它们不持有需要重试的
+     * 资源责任，按「停机零发物」的既有语义随会话清空。</p>
+     */
     private void clearSupplies() {
-        for (BuildJob preparation : demandPreparations.values()) preparation.releaseResources();
-        demandPreparations.clear();
+        for (java.util.Iterator<Map.Entry<Long, BuildJob>> iterator = demandPreparations.entrySet().iterator();
+            iterator.hasNext();) {
+            Map.Entry<Long, BuildJob> entry = iterator.next();
+            if (converge(entry.getValue())) {
+                iterator.remove();
+            } else {
+                QzArchitect.LOG.error("The dynamic demand preparation of projection {} still owns unsettled"
+                    + " resources ({}) after {} bounded attempt(s); the registration is retained so the"
+                    + " responsibility stays traceable and retryable",
+                    new Object[] { entry.getKey(), entry.getValue().convergenceFailure(),
+                        Integer.valueOf(RELEASE_RETRY_ATTEMPTS) });
+            }
+        }
         pendingSupplies.clear();
         supplyRecords.clear();
+    }
+
+    /**
+     * 撤销一个动态需求准备器：<b>资源责任收敛成功才撤销登记</b>。
+     *
+     * <p>释放失败时保留登记与失败原因（{@code JobState.cleanupDiagnostic}）。重试通道有两条：运行期
+     * {@code advanceSupply} 会对残留准备器继续 {@code step} 收尾（内部幂等释放），清理路径
+     * （{@code clearSupplies} / {@link #stopNow()}）做有界同步重试——都不依赖「再 tick 才收敛」才不丢
+     * 责任：清理路径自己就带重试。</p>
+     */
+    private void retirePreparation(Long id) {
+        BuildJob preparation = demandPreparations.get(id);
+        if (preparation == null) {
+            return;
+        }
+        if (converge(preparation)) {
+            demandPreparations.remove(id, preparation);
+        } else {
+            QzArchitect.LOG.warn("The dynamic demand preparation of projection {} could not release its"
+                + " resources ({}); keeping its registration so the responsibility stays traceable and"
+                + " retryable", id, preparation.convergenceFailure());
+        }
     }
 
     private void forgetSupplies(long projectionId) {
@@ -1093,8 +1189,7 @@ public final class ServerProjectionRegistry {
                 projections.containsKey(id) ? Status.STATE_NOT_ALLOWED : Status.PROJECTION_NOT_FOUND);
         }
         supplyRecords.remove(id);
-        BuildJob preparation = demandPreparations.remove(id);
-        if (preparation != null) preparation.releaseResources();
+        retirePreparation(id);
     }
 
     private void finishSupply(SupplyRun run, Status status) {
@@ -1103,8 +1198,7 @@ public final class ServerProjectionRegistry {
         Long id = Long.valueOf(projection.getId());
         // NORMAL 的完成不拥有动态准备器，不能把跨 tick 的 D 准备反复清零。
         if (run.mode == SupplyMode.REPLENISH) {
-            BuildJob preparation = demandPreparations.remove(id);
-            if (preparation != null) preparation.releaseResources();
+            retirePreparation(id);
         }
         if (projections.get(id) == projection) {
             boolean pending = false;
@@ -1168,8 +1262,7 @@ public final class ServerProjectionRegistry {
             return;
         }
         final WorldServer world = (WorldServer) player.worldObj;
-        BuildJob preparation = demandPreparations.remove(Long.valueOf(projection.getId()));
-        if (preparation != null) preparation.releaseResources();
+        retirePreparation(Long.valueOf(projection.getId()));
         final long projectionId = projection.getId();
         IndexedBlueprint definition = null;
         try {
@@ -1423,8 +1516,8 @@ public final class ServerProjectionRegistry {
                 return;
             }
             // 动态需求准备绑定旧位置；未提交来源动作可撤销后在新锚点重算，不动材料与预算。
-            BuildJob preparation = demandPreparations.remove(Long.valueOf(id));
-            if (preparation != null) preparation.releaseResources();
+            // 撤销同样「收敛成功才摘登记」：释放失败的准备器保留登记待重试。
+            retirePreparation(Long.valueOf(id));
             receiptQuietly(sink, operationReceipt(Operation.MOVE, Status.SUCCESS, id));
             broadcastView();
         } catch (IllegalArgumentException failure) {
@@ -1994,12 +2087,95 @@ public final class ServerProjectionRegistry {
         mutate(() -> stopNow());
     }
 
+    /**
+     * 收敛一项作业资源责任：<b>有界同步重试，成功才允许撤销登记</b>。
+     *
+     * <p>重试走 {@link ProjectionJob#releaseResources()} 这个既有幂等收敛入口（失败时作业保持
+     * {@code DRAINING} 与失败诊断，见 {@code BuildJob.drainResources} / {@code BuildJob.releaseDefinition}），
+     * 不新造第二套重试机制；tick 推进（{@code step} 的收尾分支）只是运行期的另一条重试通道，
+     * <b>停机路径不依赖它</b>（停机后不会再有 tick）。</p>
+     *
+     * <p>收敛动作自身抛出也不允许穿出停机 / 清理路径（抛出会让停服本身失败）：只记原因、保留登记。</p>
+     */
+    private static boolean converge(ProjectionJob job) {
+        // 顺序即契约：**先完成收敛动作，成功后才判收敛**（撤销登记的判据），绝不「先看判据说成功」。
+        for (int attempt = 0; attempt < RELEASE_RETRY_ATTEMPTS; attempt++) {
+            if (job.converged()) {
+                return true;
+            }
+            try {
+                job.releaseResources();
+            } catch (RuntimeException | LinkageError failure) {
+                QzArchitect.LOG.warn("Could not converge a blueprint job's resources; the registration stays"
+                    + " retained for a later retry", failure);
+            }
+        }
+        return job.converged();
+    }
+
+    /**
+     * 收敛一项预算定义租约：与 {@link #converge(ProjectionJob)} 同构——有界同步重试，成功才撤销登记。
+     *
+     * <p>重试入口是 {@code cancel} 内的幂等 {@code releaseDefinition}（close 失败保留租约，见
+     * {@code BudgetComputation.releaseDefinition}）；运行期 {@code advanceBudget} 里的 {@code step}
+     * （{@code isDone} 内的释放尝试）是另一条重试通道。</p>
+     */
+    private static boolean convergeBudget(BudgetComputation computation) {
+        // 顺序即契约：cancel 是**必须执行**的收敛动作（置撤销位 + 尝试释放定义租约）——
+        // isConverged 只回答「租约责任」，本无租约的预算计算也必须经过 cancel 才算收敛过；
+        // 若先查判据再动作，无租约的计算会被「空收敛」跳过撤销位，迟到 step 仍能提交预算。
+        for (int attempt = 0; attempt < RELEASE_RETRY_ATTEMPTS; attempt++) {
+            try {
+                computation.cancel();
+            } catch (RuntimeException | LinkageError failure) {
+                QzArchitect.LOG.warn("Could not converge a budget definition lease; the registration stays"
+                    + " retained for a later retry", failure);
+            }
+            if (computation.isConverged()) {
+                return true;
+            }
+        }
+        return computation.isConverged();
+    }
+
+    /**
+     * 停机：<b>责任收敛成功才撤销登记</b>，失败保留登记、记录原因并可重试。
+     *
+     * <p>此前的 {@code jobs.clear()} 会把「仍在 DRAINING」或「释放失败」的作业责任（定义租约、区块列、
+     * 未开工预留）连同可追踪性一起丢弃——作业自己还欠收敛，登记却没了，重试也就无从谈起。现在逐项
+     * 走 {@link #converge(ProjectionJob)}：<b>有界同步重试</b>（不等 tick——停机后不会再有 tick），
+     * 收敛成功才摘登记；失败保留登记与失败诊断（{@code JobState.cleanupDiagnostic}，经
+     * {@code convergenceFailure()} 进日志），供重复停机回调继续重试。</p>
+     *
+     * <p><b>终止条件（停机必须最终可收敛）</b>：单项至多 {@link #RELEASE_RETRY_ATTEMPTS} 次同步尝试即
+     * 放行停机，重试不会把停机无限拖住；重复触发的 {@code onServerStopping()} 会再次逐项重试（收敛入口
+     * 幂等）；永久失败（例如平台句柄确实无法释放）时登记保留到进程退出为止，作为责任可追踪的凭据，
+     * <b>不</b>再无限阻塞——其遗留的自有临时件由下次启动 {@code onServerStarted} 的
+     * {@code TemporaryFileLease.recover} 兜底回收（世界目录与 {@code java.io.tmpdir} 两处），这就是
+     * 永久失败的最终终止条件。</p>
+     */
     private void stopNow() {
         for (ProjectionJob job : new ArrayList<ProjectionJob>(jobs.values())) {
             rollbackOnServerStop(job);
         }
-        jobs.clear();
+        // 收敛成功才撤销作业登记（见方法 javadoc）：失败的作业留在 jobs 里继续承担收敛责任。
+        for (java.util.Iterator<Map.Entry<Long, ProjectionJob>> iterator = jobs.entrySet().iterator();
+            iterator.hasNext();) {
+            Map.Entry<Long, ProjectionJob> entry = iterator.next();
+            ProjectionJob job = entry.getValue();
+            if (converge(job)) {
+                iterator.remove();
+            } else {
+                QzArchitect.LOG.error("Blueprint placement job for projection {} (scope {}, request {}) still"
+                    + " owns unsettled resources after {} bounded server-stop attempt(s) ({}) ; the"
+                    + " registration is retained so the responsibility stays traceable and retryable",
+                    new Object[] { entry.getKey(), job.scopeDescription(), Long.valueOf(job.requestId()),
+                        Integer.valueOf(RELEASE_RETRY_ATTEMPTS), job.convergenceFailure() });
+            }
+        }
         scheduledWork.clear();
+        // 各条目的 onServerStop 责任已在上面的 rollbackOnServerStop 中逐项消费（含「投影已删则责任无主」
+        // 分支）；剩下的只有无作业主体的孤儿条目，清掉即可——不是「未收敛责任」。
         pendingTakeovers.clear();
         clearBudgets();
         // BUILD 的同步结算已结束；预算部分表与前缀也在停机时共同 checkpoint。
@@ -2360,6 +2536,23 @@ public final class ServerProjectionRegistry {
 
         /** @return 停机中止 / 回滚不完整时的留痕；BUILD 恒为 null（它不回滚） */
         RollbackNotice incompleteRollbackNotice();
+
+        /**
+         * @return 本作业的资源责任是否已<b>全部收敛</b>（登记可撤销）
+         *
+         * <p>判据是生命周期终态：{@code completeDrain} 只有在责任集合（{@code responsibilities}）全部
+         * 释放后才允许发布终态，因此 {@code DRAINING} ＝ 仍有未收敛责任（释放失败时由 {@code cleanupFailed}
+         * 留下诊断）。未收敛的作业<b>不得</b>从登记表撤销——否则停机 / 清理路径会把定义租约、区块列与
+         * 未开工预留的责任连同可追踪性一起丢掉。</p>
+         */
+        boolean converged();
+
+        /**
+         * @return 最近一次收敛失败的原因（{@code JobState.cleanupDiagnostic}）；无失败或已收敛后为 null
+         *
+         * <p>失败原因必须可追踪：撤销点保留登记时把它写进日志，而不是只说「释放失败」。</p>
+         */
+        String convergenceFailure();
 
         /** @return 该作业所在世界的存档目录（停机留痕落在其下的 qz_architect/） */
         File worldDirectory();
@@ -2738,6 +2931,16 @@ public final class ServerProjectionRegistry {
             // 终态相位与广播由注册表统一写入（见 abortInFlight）。
             abortWithoutRollback();
             return null;
+        }
+
+        /** 资源责任收敛判据：生命周期到达终态（责任集合清空才可能 {@code completeDrain}）。 */
+        public boolean converged() {
+            return lifecycle.isTerminal();
+        }
+
+        /** @return 最近一次收敛失败的诊断（{@code cleanupFailed} 记录的那次）；无失败或已收敛后为 null */
+        public String convergenceFailure() {
+            return converged() ? null : lifecycle.state().cleanupDiagnostic();
         }
 
         /** 释放本作业的定义租约、窗口列与运行期预留；未决材料先收敛，不保存世界账本。 */
