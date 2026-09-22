@@ -80,16 +80,28 @@ public final class BlueprintStateCursor {
         return new BlueprintContent(getState(x, y, z), getComponents(x, y, z));
     }
 
+    /**
+     * @return 该逻辑格所属的 cell 线性序号（与 {@link #getState} 的读取映射一致；纯几何查询，无 IO）
+     *
+     * <p>预取节拍用它判定「下一格落在哪个 cell」——cell 就是预取单元（§6.7）。线性格序推进时
+     * 此值单调非降（cell 内 16³ 格连续落在同一 cell），正适配按序预取的单调消费契约。</p>
+     */
+    public long cellIndexOf(long linearIndex) {
+        return cellIndexOf(localX(linearIndex), localY(linearIndex), localZ(linearIndex));
+    }
+
+    private long cellIndexOf(long localX, long localY, long localZ) {
+        long cellX = localX / CubicCell.EDGE;
+        long cellY = localY / CubicCell.EDGE;
+        long cellZ = localZ / CubicCell.EDGE;
+        return (cellY * header.getCellCountZ() + cellZ) * header.getCellCountX() + cellX;
+    }
+
     private CubicCell cellAt(long localX, long localY, long localZ) throws java.io.IOException {
         requireCoordinate(localX, header.getSizeX(), "x");
         requireCoordinate(localY, header.getSizeY(), "y");
         requireCoordinate(localZ, header.getSizeZ(), "z");
-
-        long cellX = localX / CubicCell.EDGE;
-        long cellY = localY / CubicCell.EDGE;
-        long cellZ = localZ / CubicCell.EDGE;
-        long cellIndex = (cellY * header.getCellCountZ() + cellZ) * header.getCellCountX() + cellX;
-        return blueprint.getCell(cellIndex);
+        return blueprint.getCell(cellIndexOf(localX, localY, localZ));
     }
 
     private void requireLinearIndex(long linearIndex) {

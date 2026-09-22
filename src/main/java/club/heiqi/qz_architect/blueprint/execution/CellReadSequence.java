@@ -27,10 +27,19 @@ import club.heiqi.qz_architect.blueprint.model.CubicCell;
  */
 public final class CellReadSequence {
 
+    /**
+     * 按序提交的消费面：第 {@code index} 号结果（恰一次、严格升序）。带序号是为了让消费方按位
+     * 落地（预取供给的就绪缓存、逐位失败携带），不必自己数回调次数。
+     */
+    public interface IndexedCompletion {
+
+        void complete(long index, ReadResult<CubicCell> result);
+    }
+
     private final CellReadPort port;
     private final long cellCount;
     private final int window;
-    private final ReadCompletion<CubicCell> sink;
+    private final IndexedCompletion sink;
 
     private final Map<Long, ReadResult<CubicCell>> buffered = new HashMap<Long, ReadResult<CubicCell>>();
     private final Map<Long, PendingRead> pending = new HashMap<Long, PendingRead>();
@@ -39,7 +48,7 @@ public final class CellReadSequence {
     private boolean cancelled;
     private boolean pumping;
 
-    private CellReadSequence(CellReadPort port, long cellCount, int window, ReadCompletion<CubicCell> sink) {
+    private CellReadSequence(CellReadPort port, long cellCount, int window, IndexedCompletion sink) {
         this.port = port;
         this.cellCount = cellCount;
         this.window = window;
@@ -52,11 +61,11 @@ public final class CellReadSequence {
      * @param port           cell 异步读取边界（完成回调经 owner 邮箱投递）
      * @param cellCount      待读 cell 总数（0 = 空序列：立即完成，零回调）
      * @param prefetchWindow 预取窗口上界（已发出未提交数的上限；至少 1）
-     * @param sink           按序接收逐格结果的消费方（恰一次/格，严格升序）
+     * @param sink           按序接收逐格结果的消费方（恰一次/格，严格升序，携带序号）
      * @return 序列句柄（可观测、可取消）
      */
     public static CellReadSequence start(CellReadPort port, long cellCount, int prefetchWindow,
-        ReadCompletion<CubicCell> sink) {
+        IndexedCompletion sink) {
         Objects.requireNonNull(port, "port");
         Objects.requireNonNull(sink, "sink");
         if (cellCount < 0L) {
@@ -132,6 +141,7 @@ public final class CellReadSequence {
         try {
             while (true) {
                 ReadResult<CubicCell> next;
+                long submitted = -1L;
                 long toIssue = -1L;
                 synchronized (this) {
                     if (cancelled) {
@@ -139,6 +149,7 @@ public final class CellReadSequence {
                     }
                     next = buffered.remove(Long.valueOf(nextExpected));
                     if (next != null) {
+                        submitted = nextExpected;
                         nextExpected++;
                     } else if (nextToIssue < cellCount && nextToIssue - nextExpected < window) {
                         toIssue = nextToIssue++;
@@ -147,7 +158,7 @@ public final class CellReadSequence {
                 if (next != null) {
                     // 回调异常不改变读取账本：后续格照常按序交付（与 OwnerMailbox 同一容错口径）
                     try {
-                        sink.complete(next);
+                        sink.complete(submitted, next);
                     } catch (RuntimeException | LinkageError ignored) {
                         // 消费方回调失败不吞掉其余交付。
                     }

@@ -31,8 +31,13 @@ public class CellReadSequenceTest {
         OwnerMailbox mailbox = new OwnerMailbox();
         FakePort port = new FakePort(mailbox);
         List<ReadResult<CubicCell>> seen = new ArrayList<ReadResult<CubicCell>>();
+        List<Long> seenIndexes = new ArrayList<Long>();
         CubicCell[] values = cells(5);
-        CellReadSequence sequence = CellReadSequence.start(port, 5L, 3, seen::add);
+        CellReadSequence sequence = CellReadSequence.start(port, 5L, 3,
+            (index, result) -> {
+                seenIndexes.add(index);
+                seen.add(result);
+            });
 
         assertEquals("启动即预发一个窗口", 3, port.issued.size());
         port.succeed(2L, values[2]);
@@ -52,6 +57,8 @@ public class CellReadSequenceTest {
         mailbox.drain(16);
         assertEquals(5, seen.size());
         for (int index = 0; index < 5; index++) {
+            assertEquals("第 " + index + " 个提交必须携带序号 " + index,
+                index, seenIndexes.get(index).intValue());
             assertSame("第 " + index + " 个提交必须是序号 " + index, values[index], seen.get(index).value());
             assertTrue(sequence.outstanding() <= 3L);
         }
@@ -65,7 +72,7 @@ public class CellReadSequenceTest {
         FakePort port = new FakePort(mailbox);
         List<ReadResult<CubicCell>> seen = new ArrayList<ReadResult<CubicCell>>();
         CubicCell[] values = cells(6);
-        CellReadSequence sequence = CellReadSequence.start(port, 6L, 2, seen::add);
+        CellReadSequence sequence = CellReadSequence.start(port, 6L, 2, (index, result) -> seen.add(result));
 
         assertEquals("窗口 2：启动只发 2 个", 2, port.issued.size());
         assertEquals(2L, sequence.outstanding());
@@ -89,7 +96,7 @@ public class CellReadSequenceTest {
         List<ReadResult<CubicCell>> seen = new ArrayList<ReadResult<CubicCell>>();
         CubicCell[] values = cells(3);
         IOException broken = new IOException("injected read failure");
-        CellReadSequence.start(port, 3L, 3, seen::add);
+        CellReadSequence.start(port, 3L, 3, (index, result) -> seen.add(result));
 
         port.fail(1L, broken);
         mailbox.drain(16);
@@ -112,7 +119,7 @@ public class CellReadSequenceTest {
         FakePort port = new FakePort(mailbox);
         List<ReadResult<CubicCell>> seen = new ArrayList<ReadResult<CubicCell>>();
         CubicCell[] values = cells(4);
-        CellReadSequence sequence = CellReadSequence.start(port, 4L, 2, seen::add);
+        CellReadSequence sequence = CellReadSequence.start(port, 4L, 2, (index, result) -> seen.add(result));
 
         sequence.cancel();
         sequence.cancel();
@@ -128,7 +135,7 @@ public class CellReadSequenceTest {
         OwnerMailbox mailbox = new OwnerMailbox();
         FakePort port = new FakePort(mailbox);
         List<ReadResult<CubicCell>> seen = new ArrayList<ReadResult<CubicCell>>();
-        CellReadSequence sequence = CellReadSequence.start(port, 0L, 4, seen::add);
+        CellReadSequence sequence = CellReadSequence.start(port, 0L, 4, (index, result) -> seen.add(result));
 
         assertTrue(sequence.isDone());
         assertTrue(port.issued.isEmpty());

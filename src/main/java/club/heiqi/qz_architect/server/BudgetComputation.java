@@ -6,6 +6,8 @@ import java.util.Map;
 
 import club.heiqi.qz_architect.QzArchitect;
 import club.heiqi.qz_architect.blueprint.model.CellSource;
+import club.heiqi.qz_architect.blueprint.execution.CellPrefetchFeed;
+import club.heiqi.qz_architect.blueprint.execution.OwnerMailbox;
 import club.heiqi.qz_architect.blueprint.io.IndexedBlueprint;
 import club.heiqi.qz_architect.blueprint.model.ComponentData;
 import club.heiqi.qz_architect.blueprint.model.BlueprintContent;
@@ -33,6 +35,11 @@ import club.heiqi.qz_architect.integration.minecraft.RequiredItemStack;
 final class BudgetComputation {
 
     private static final int CELLS_PER_SLICE = 4096;
+    /**
+     * 受限预取窗口（§6.6）：已发出未提交读取的上限。消费节拍是每片一个 cell（16³ 格），
+     * 窗口 4 提供约四片的读取提前量；与蓝图大小无关，不随巨构扩张。
+     */
+    private static final int PREFETCH_WINDOW = 4;
     private final Projection projection;
     private final OrthogonalTransform transform;
     private final BlueprintStateCursor cursor;
@@ -43,6 +50,8 @@ final class BudgetComputation {
     private final long generation;
     private boolean cancelled;
     private IndexedBlueprint definition;
+    /** 定义来源的受限异步预取供给（IO 域持有来源租约）；内存来源为 null（§6.7 直接读取）。 */
+    private CellPrefetchFeed feed;
     /** 最近一次定义租约释放失败的可读原因；成功释放或本无租约时为 null（供清理路径留痕与追踪）。 */
     private String releaseFailure;
 
@@ -61,9 +70,12 @@ final class BudgetComputation {
         }
         if (blueprint instanceof IndexedBlueprint) {
             definition = ((IndexedBlueprint) blueprint).retain();
-            // 游标必须持有预算自己的租约，不能借用随后会关闭的 BUILD 句柄。
-            this.cursor = new BlueprintStateCursor(definition);
+            // 游标必须持有预算自己的租约，不能借用随后会关闭的 BUILD 句柄。预取供给接管
+            // 该租约的归还责任（§6.7 IO 域持有来源租约），游标经它只消费按序就绪的 cell。
+            this.feed = new CellPrefetchFeed(definition, definition, PREFETCH_WINDOW, new OwnerMailbox());
+            this.cursor = new BlueprintStateCursor(feed);
         } else {
+            // 内存来源直接读取（§6.7）：没有定位 IO 与解码抢跑的余地，不建预取。
             this.cursor = new BlueprintStateCursor(blueprint);
         }
     }
@@ -105,9 +117,18 @@ final class BudgetComputation {
      * @return true 表示租约责任已收敛（本无租约或 close 成功），登记方可撤销
      */
     boolean releaseDefinition() {
-        if (definition == null) return true;
+        if (feed == null && definition == null) return true;
         try {
-            definition.close();
+            if (feed != null) {
+                // feed 接管了来源租约的归还责任（§6.7）；它的 close 幂等、失败保留责任可重试，
+                // 归还的就是同一份 definition 租约（成功后下面的 close 是幂等空操作）。
+                feed.close();
+                feed = null;
+            }
+            if (definition != null) {
+                definition.close();
+            }
+            definition = null;
         } catch (IOException | RuntimeException | LinkageError failure) {
             // 失败原因可追踪：留在本对象上（releaseFailure）并进日志，重试成功即清除。
             releaseFailure = failure.toString();
@@ -115,14 +136,13 @@ final class BudgetComputation {
                 failure);
             return false;
         }
-        definition = null;
         releaseFailure = null;
         return true;
     }
 
     /** @return 定义租约责任是否已收敛（本无租约或 close 已成功）；false ＝ 登记不得撤销 */
     boolean isConverged() {
-        return definition == null;
+        return feed == null && definition == null;
     }
 
     /** @return 最近一次租约释放失败的可读原因；无失败或收敛成功后为 null */
@@ -144,8 +164,19 @@ final class BudgetComputation {
                 while (!definition.isReady() && work.tryStartCell()) definition.advance();
                 if (!definition.isReady()) return false;
             }
+            if (feed != null) {
+                // 校验完成后启动受限预取（幂等）：IO 侧补满窗口，owner 排空回执进入就绪缓存。
+                feed.start();
+                feed.advance(work);
+                feed.drainReady();
+            }
             int scanned = 0;
             while (next < cursor.getVolume() && scanned < CELLS_PER_SLICE && work.tryStartCell()) {
+                if (feed != null && !feed.isCellReady(cursor.cellIndexOf(next))) {
+                    // 预取尚未按位交付到本格：读取仍在 IO 域路上。保存已扫进度等下一片——
+                    // 「主线程只消费就绪结果」（§6.7）；未就绪是推进节拍，不是读取失败。
+                    break;
+                }
                 BlueprintContent sourceContent = cursor.getContent(next);
                 ComponentData sourceData = sourceContent.getComponent(ComponentData.BLOCK_ENTITY);
                 // 变换头颅等实现也会解码 NBT，原始与变换后 payload 都经过运行态限额。
