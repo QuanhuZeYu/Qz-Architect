@@ -16,7 +16,7 @@ import club.heiqi.qz_architect.server.ServerProjectionRegistry.Settlement;
 /**
  * <b>段级相位与统一生命周期的映射必须与真实流水线自洽</b>（S9-2 的纯逻辑那一半，2B 段驱动版）。
  *
- * <p>2B 把 BUILD 改成<b>段驱动</b>：一个 16³ 段内六相位循环（PREFLIGHT → APPLY → FINALIZE → VERIFY →
+ * <p>BUILD 按工作片推进（PREFLIGHT → APPLY → FINALIZE →
  * NOTIFY → RELEASE），段与段之间没有统一阶段回边，因此统一生命周期只在两个时机迁移——
  * <b>受理时</b> {@code CREATED → SCANNING → ENCODING}，<b>整轮结束时</b>按
  * {@link Settlement} 落 {@code DONE} / {@code FAILED} / {@code CANCELLED}。旧实现"每个相位都投影一次统一

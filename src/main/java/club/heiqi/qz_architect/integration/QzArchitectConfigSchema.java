@@ -88,6 +88,8 @@ public final class QzArchitectConfigSchema {
      * 运行态调整。取值 1..{@link #INT_MAX}。</p>
      */
     public static final String CHUNKS_PER_TICK = "chunksPerTick";
+    /** 每 tick 共享协作预算（整数毫秒）；单格与有限组不可抢占，允许超时后让出。 */
+    public static final String PLACEMENT_BUDGET_MILLIS = "placementBudgetMillis";
     /**
      * 区块供给层的<b>持有限额</b>键：一个蓝图作业最多同时持有多少个「自己加载的」区块。
      *
@@ -137,6 +139,7 @@ public final class QzArchitectConfigSchema {
         MAX_DECOMPRESSED_TILE_ENTITY_PAYLOAD_BYTES,
         CELLS_PER_SHARD,
         CHUNKS_PER_TICK,
+        PLACEMENT_BUDGET_MILLIS,
         MAX_RESIDENT_CHUNKS,
         CHUNK_LOAD_TIMEOUT_MILLIS,
         CHUNK_LOAD_RETRIES,
@@ -164,6 +167,7 @@ public final class QzArchitectConfigSchema {
         ranges.put(MAX_DECOMPRESSED_TILE_ENTITY_PAYLOAD_BYTES, new Range(MIN_VALUE, INT_MAX));
         ranges.put(CELLS_PER_SHARD, new Range(MIN_VALUE, INT_MAX));
         ranges.put(CHUNKS_PER_TICK, new Range(MIN_VALUE, INT_MAX));
+        ranges.put(PLACEMENT_BUDGET_MILLIS, new Range(MIN_VALUE, INT_MAX));
         ranges.put(MAX_RESIDENT_CHUNKS, new Range(MIN_VALUE, INT_MAX));
         ranges.put(CHUNK_LOAD_TIMEOUT_MILLIS, new Range(MIN_VALUE, Long.MAX_VALUE));
         ranges.put(CHUNK_LOAD_RETRIES, new Range(MIN_VALUE, INT_MAX));
@@ -287,6 +291,12 @@ public final class QzArchitectConfigSchema {
                     .helper("捕获传输的片上界：每片最多承载多少个 cell（每个 cell = 16×16×16 cube），默认 64；"
                             + "片越小单次重传越便宜、往返次数越多，是运行态可调旋钮，改后立即生效；"
                             + "取值受 int 域限制，超 2147483647 会被拒绝")
+                    .build()
+                .integer(PLACEMENT_BUDGET_MILLIS)
+                    .defaultValue(Long.valueOf(ServerPlacementConfig.DEFAULT_PLACEMENT_BUDGET_MILLIS))
+                    .label(PLACEMENT_BUDGET_MILLIS)
+                    .helper("每 tick 放置相关任务共享时间预算，整数毫秒，默认 10；运行中修改从下一 tick 生效。"
+                            + "不限制每 tick 格数；单格、有限组与提交不可抢占，实际耗时可能超过预算")
                     .build()
                 .integer(CHUNKS_PER_TICK)
                     .defaultValue(Long.valueOf(ServerPlacementConfig.DEFAULT_CHUNKS_PER_TICK))

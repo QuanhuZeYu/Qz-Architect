@@ -491,6 +491,8 @@ public class PlacementJobTest {
         File dir = Files.createTempDirectory("placement-job-test").toFile();
         ShellServer server = server("tester");
         ShellWorld world = world(0, dir);
+        // 必须由setter明确拒绝；返回成功但未保留目标已不再属于放置失败。
+        world.rejectedWriteAt = "0,64,0";
         world.ignoreWrites = true;
         ShellPlayer player = player(server, world, "tester", 0);
         ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
@@ -708,6 +710,65 @@ public class PlacementJobTest {
         job.releaseResources();
     }
 
+    /** 同 tick 跨工作片完成，同时在阶段边界服务缺列作业；用调用计数而非墙钟判断空转。 */
+    @Test
+    public void registryContinuesAcrossSlicesAndYieldsBlockedWork() throws Exception {
+        File dir = Files.createTempDirectory("placement-round-robin").toFile();
+        ShellWorld readyWorld = world(0, dir);
+        ShellWorld blockedWorld = world(0, dir);
+        UnloadingProvider missing = new UnloadingProvider();
+        missing.missing = true;
+        IChunkProvider delegate = missing.provider();
+        int[] checks = { 0 };
+        IChunkProvider counted = (IChunkProvider) Proxy.newProxyInstance(
+            IChunkProvider.class.getClassLoader(), new Class<?>[] { IChunkProvider.class },
+            (proxy, method, args) -> {
+                if ("chunkExists".equals(method.getName()) && ++checks[0] > 16) {
+                    throw new AssertionError("缺列作业在同 tick 重复空转");
+                }
+                return method.invoke(delegate, args);
+            });
+        setField(blockedWorld, ShellWorld.class, "provider", counted);
+        ShellPlayer readyPlayer = player(server("tester"), readyWorld, "tester", 0);
+        ShellPlayer blockedPlayer = player(server("tester"), blockedWorld, "tester", 0);
+        ServerBlueprintLimitRegistry.getInstance().acceptRequest(readyPlayer, 1 << 20);
+        ServerBlueprintLimitRegistry.getInstance().acceptRequest(blockedPlayer, 1 << 20);
+        BuildJob ready = job(readyPlayer, readyWorld, projection(201L, true, allAirBlueprint(1)),
+            new FakeCursor(48, 1, 1), state -> new ResolvedState(SHELL_BLOCK, 0));
+        BuildJob blocked = job(blockedPlayer, blockedWorld, projection(202L, true, allAirBlueprint(1)),
+            new FakeCursor(1, 1, 1), state -> new ResolvedState(SHELL_BLOCK, 0));
+        java.lang.reflect.Constructor<ServerProjectionRegistry> constructor =
+            ServerProjectionRegistry.class.getDeclaredConstructor();
+        constructor.setAccessible(true);
+        ServerProjectionRegistry registry = constructor.newInstance();
+        setField(registry, ServerProjectionRegistry.class, "worldDirectory", dir);
+        jobsOf(registry).put(ready.requestId(), ready);
+        jobsOf(registry).put(blocked.requestId(), blocked);
+        Field budget = ServerPlacementConfig.class.getDeclaredField("placementBudgetMillis");
+        budget.setAccessible(true);
+        Object original = budget.get(null);
+        checks[0] = 0;
+        readyWorld.afterWrite = () -> assertTrue("首任务 APPLY 前应先服务队尾作业", checks[0] > 0);
+        blockedWorld.onBlockAccess = () -> { throw new AssertionError("缺列不得读取世界"); };
+        try {
+            // 使用真实配置的大合法预算排除机器速度波动；生产代码不增加时钟或测试分支。
+            budget.set(null, Integer.valueOf(60_000));
+            registry.onServerTick(new TickEvent.ServerTickEvent(TickEvent.Phase.START));
+            assertTrue("单 tick 应跨过所有阶段及多个工作片", isDone(ready));
+            assertEquals(48L, ((Number) readField(ready, "releasedSlots")).longValue());
+            assertTrue(((Number) readField(ready, "segmentOrdinal")).longValue() > 0L);
+            assertEquals(48, readyWorld.blocks.size());
+            assertEquals(Stage.PREFLIGHT, readField(blocked, "stage"));
+            assertFalse("无进展作业必须让出", blocked.canContinueThisTick());
+            assertEquals("本 tick 新登记需求不得再次刷新加载配额", 0, missing.loadCalls);
+            assertTrue("缺列作业确实被调度", checks[0] > 0);
+        } finally {
+            budget.set(null, original);
+            ready.releaseResources();
+            blocked.releaseResources();
+        }
+    }
+
     /** 实际慢世界回调耗尽全局预算，后继 BUILD 与独立预算都必须等待各自的轮转机会。 */
     @Test
     @SuppressWarnings("unchecked")
@@ -836,7 +897,7 @@ public class PlacementJobTest {
             }
             assertTrue("逐格让出仍必须收敛", isDone(job));
             for (Stage phase : new Stage[] { Stage.PREFLIGHT, Stage.APPLY, Stage.FINALIZE,
-                Stage.VERIFY, Stage.NOTIFY, Stage.RELEASE }) {
+                Stage.NOTIFY, Stage.RELEASE }) {
                 assertTrue("段内相位必须被真实走到：" + phase, yielded.contains(phase));
             }
             assertEquals(Status.SUCCESS, recorder.status);
@@ -938,78 +999,43 @@ public class PlacementJobTest {
         job.releaseResources();
     }
 
-    /**
-     * <b>写入后失败一律保留现场、不下回滚链</b>，终态沿用原始失败码。
-     *
-     * <p>空壳世界把写入丢掉（返回成功但世界不变）⇒ APPLY 复查当场失败。2B 的 BUILD 不再恢复世界，因此
-     * 本条钉住两件事：相位序列里<b>不出现</b>任何 {@code ROLLBACK_*}（删掉恢复侧不能靠"恰好没走到"），
-     * 以及终态是原始失败码 {@code PLACEMENT_FAILED} 而不是被回滚结论改写。</p>
-     */
+    /** 世界接受写调用后，即使回调不保留目标也算放置成功，不进行额外世界核对。 */
     @Test
-    public void failedWriteRunsTheRollbackChainAndKeepsTheOriginalFailureCode() throws Exception {
-        File dir = Files.createTempDirectory("placement-job-test").toFile();
-        ShellServer server = server("tester");
-        ShellWorld world = world(0, dir);
+    public void acceptedWriteDoesNotRequireTheWorldToKeepTheTarget() throws Exception {
+        ShellWorld world = world(0, Files.createTempDirectory("placement-accepted-").toFile());
         world.ignoreWrites = true;
-        ShellPlayer player = player(server, world, "tester", 0);
+        ShellPlayer player = player(server("tester"), world, "tester", 0);
         ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
-        BuildJob job = job(player, world, forcedProjection(), new FakeCursor(2, 2, 2),
+        BuildJob job = job(player, world, forcedProjection(), new FakeCursor(1, 1, 1),
             state -> new ResolvedState(SHELL_BLOCK, 0));
-
-        List<String> phases = new ArrayList<String>();
-        for (int tick = 0; tick < 256 && !isDone(job); tick++) {
-            job.step(PlacementJobTest.tickBudget());
-            String phase = String.valueOf(readField(job, "stage"));
-            if (phases.isEmpty() || !phases.get(phases.size() - 1).equals(phase)) {
-                phases.add(phase);
-            }
-        }
-
-        assertEquals(true, isDone(job));
-        assertFalse("2B 的 BUILD 不再进入回滚链，实测相位序列 " + phases, phases.contains("ROLLBACK"));
-        assertEquals("写后复查必须当场发现世界没变（不是拖到收口相位）", "APPLY",
-            String.valueOf(readField(job, "failureStage")));
-        assertEquals("如实报原始失败码", Status.PLACEMENT_FAILED, recorder.status);
-        assertEquals("调用过世界 API：以 PARTIAL_ERROR 收口", RunPhase.PARTIAL_ERROR, recorder.phase);
-        assertEquals("失败收口", BlueprintJobStage.FAILED, lifecycleStage(job));
-        assertEquals("保留现场：世界未被改写（写入本来就被世界丢掉）", 0, world.blocks.size());
+        // set 成功之后禁止读方块：APPLY、FINALIZE、成功结算及后续阶段均不能回读验证。
+        world.afterWrite = () -> world.forbidBlockRead = true;
+        drive(job, 256);
+        assertTrue(isDone(job));
+        assertEquals(Status.SUCCESS, recorder.status);
+        assertEquals(RunPhase.DONE, recorder.phase);
+        assertEquals(1L, job.counters().getPlaced());
+        assertEquals("成功是调用回执，不是世界快照", 0, world.blocks.size());
         job.releaseResources();
     }
 
-    /**
-     * <b>世界「照记方块、忽略元数据」时，FINALIZE 必须抓到不一致并以硬失败收口。</b>
-     *
-     * <p>本用例让 APPLY 真的写下去（写后复查只看方块，所以通过），再由 FINALIZE 发现元数据对不上 ⇒
-     * 硬失败。BUILD 保留首层已写的四格；后层必须等首层六相位完成才可开始。</p>
-     */
+    /** 保留metadata恢复，但setter接受写入后不回读核对。 */
     @Test
-    public void metadataMismatchIsCaughtAtFinalizeAndRolledBack() throws Exception {
-        File dir = Files.createTempDirectory("placement-job-test").toFile();
-        ShellServer server = server("tester");
-        ShellWorld world = world(0, dir);
+    public void acceptedMetadataRestoreDoesNotRequireAReadbackMatch() throws Exception {
+        ShellWorld world = world(0, Files.createTempDirectory("placement-metadata-").toFile());
         world.ignoreMetadata = true;
-        ShellPlayer player = player(server, world, "tester", 0);
+        ShellPlayer player = player(server("tester"), world, "tester", 0);
         ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
         BuildJob job = job(player, world, forcedProjection(), new FakeCursor(2, 2, 2),
             state -> new ResolvedState(SHELL_BLOCK, 1));
-
-        List<String> phases = new ArrayList<String>();
-        for (int tick = 0; tick < 256 && !isDone(job); tick++) {
-            job.step(PlacementJobTest.tickBudget());
-            String phase = String.valueOf(readField(job, "stage"));
-            if (phases.isEmpty() || !phases.get(phases.size() - 1).equals(phase)) {
-                phases.add(phase);
-            }
-        }
-
-        assertEquals(true, isDone(job));
-        assertEquals("元数据对不上必须在终局化相位被发现", "FINALIZE",
-            String.valueOf(readField(job, "failureStage")));
-        assertEquals("硬失败如实报原始码", Status.PLACEMENT_FAILED, recorder.status);
-        assertEquals("调用过世界 API：PARTIAL_ERROR", RunPhase.PARTIAL_ERROR, recorder.phase);
-        assertFalse("2B 的 BUILD 不回滚，实测相位序列 " + phases, phases.contains("ROLLBACK"));
-        assertEquals("首层终局化失败保留首层四格，不能提前安装后层",
-            4, world.blocks.size());
+        int[] restored = {0};
+        world.afterMetadataWrite = () -> restored[0]++;
+        drive(job, 256);
+        assertTrue(isDone(job));
+        assertEquals(Status.SUCCESS, recorder.status);
+        assertEquals("恢复调用仍执行", 8, restored[0]);
+        assertEquals("成功回执不因世界保留旧metadata而失败", 8L, job.counters().getPlaced());
+        assertEquals(8, world.blocks.size());
         job.releaseResources();
     }
 
@@ -1043,41 +1069,26 @@ public class PlacementJobTest {
         job.releaseResources();
     }
 
-    /**
-     * <b>VERIFY 必须抓到「FINALIZE 之后世界又被改动」，但只累计漂移、不让后段失败。</b>
-     *
-     * <p>2B 起 CHECK 只做瞬时只读核对：漂移不修写、不终止后段、不再次收费，终态以
-     * {@code SUCCESS + COMPLETE_WITH_SKIPS} 如实表达"这一轮装过、事后有漂移"。</p>
-     */
+    /** FINALIZE后世界变化不再引入VERIFY扫描、漂移警告或退款。 */
     @Test
-    public void verifyCatchesWorldChangesMadeAfterFinalize() throws Exception {
-        File dir = Files.createTempDirectory("placement-job-test").toFile();
-        ShellServer server = server("tester");
-        ShellWorld world = world(0, dir);
-        ShellPlayer player = player(server, world, "tester", 0);
+    public void worldChangesAfterFinalizeDoNotTriggerVerificationOrRefund() throws Exception {
+        ShellWorld world = world(0, Files.createTempDirectory("placement-no-verify-").toFile());
+        ShellPlayer player = player(server("tester"), world, "tester", 0);
         ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
         jobCostResolver = CostSeamTestBridge.resolverWithItem(new Item().setUnlocalizedName("test:drift"));
-        BuildJob job = job(player, world, forcedProjection(), new FakeCursor(2, 2, 2),
+        BuildJob job = job(player, world, forcedProjection(), new FakeCursor(1, 1, 1),
             state -> new ResolvedState(SHELL_BLOCK, 0), new RecordingModeAdapter());
-        world.onBlockAccess = expireBudgetOnAccess(job);
-        for (int tick = 0; tick < 64 && !"VERIFY".equals(String.valueOf(readField(job, "stage"))); tick++) {
-            job.step(PlacementJobTest.tickBudget());
-        }
-        assertEquals("必须到达校验相位", "VERIFY", String.valueOf(readField(job, "stage")));
-
+        advanceTo(job, Stage.NOTIFY);
         world.blocks.clear();
+        world.forbidBlockRead = true;
         drive(job, 128);
-
-        assertEquals(true, isDone(job));
-        assertNull("漂移不构成硬失败", readField(job, "failureStatus"));
-        assertTrue("CHECK 必须抓到漂移并计数，实测 " + readField(job, "driftedSlots"),
-            ((Number) readField(job, "driftedSlots")).longValue() > 0L);
-        assertEquals("终态仍是成功", Status.SUCCESS, recorder.status);
-        assertEquals("有漂移时相位是 COMPLETE_WITH_SKIPS",
-            RunPhase.COMPLETE_WITH_SKIPS, recorder.phase);
-        assertEquals("VERIFY 不追溯已成功单元退款", 0L, job.counters().getRefunded());
-        assertEquals("已成功收费仍保持净消费", 8L, job.counters().getNetConsumed());
-        assertEquals("只回报一次", 1, recorder.calls);
+        assertTrue(isDone(job));
+        assertEquals(Status.SUCCESS, recorder.status);
+        assertEquals(RunPhase.DONE, recorder.phase);
+        assertEquals(0L, job.counters().getRefunded());
+        assertEquals(1L, job.counters().getNetConsumed());
+        assertEquals(1L, job.counters().getPlaced());
+        assertEquals(1, recorder.calls);
         job.releaseResources();
     }
 
@@ -1221,41 +1232,23 @@ public class PlacementJobTest {
         job.releaseResources();
     }
 
-    /**
-     * <b>付费单元的幂等：APPLY 已写、FINALIZE 再动手，每单元也只收一次费。</b>
-     *
-     * <p>既有"APPLY 已写、FINALIZE 再动手"的用例用默认免费 resolver，精确凭据的收费防重根本没走到。
-     * 本条注入付费物品：断言每单元恰 1 件、终态仍是原始硬失败码（不得退化成 NOT_ENOUGH_ITEMS）。</p>
-     */
+    /** APPLY与FINALIZE共用同一扣款凭据，成功恢复不重复收费。 */
     @Test
     public void aPaidUnitIsChargedOnceEvenWhenFinalizeWritesAgain() throws Exception {
-        File dir = Files.createTempDirectory("placement-job-test").toFile();
-        ShellServer server = server("tester");
-        ShellWorld world = world(0, dir);
+        ShellWorld world = world(0, Files.createTempDirectory("placement-paid-restore-").toFile());
         world.ignoredMetadataAt = "1,64,0";
-        ShellPlayer player = player(server, world, "tester", 0);
+        ShellPlayer player = player(server("tester"), world, "tester", 0);
         ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
-        RecordingModeAdapter adapter = new RecordingModeAdapter();
-        Item item = new Item().setUnlocalizedName("test:paid");
-        jobCostResolver = CostSeamTestBridge.resolverWithItem(item);
+        jobCostResolver = CostSeamTestBridge.resolverWithItem(new Item().setUnlocalizedName("test:paid"));
         BuildJob job = job(player, world, forcedProjection(), new FakeCursor(2, 2, 2),
-            state -> new ResolvedState(SHELL_BLOCK, 1), adapter);
-
+            state -> new ResolvedState(SHELL_BLOCK, 1), new RecordingModeAdapter());
         drive(job, 256);
-
-        assertEquals("APPLY 已写、FINALIZE 再动手：终态仍是原始硬失败码", Status.PLACEMENT_FAILED,
-            recorder.status);
-        assertFalse("不得退化成 NOT_ENOUGH_ITEMS（token 守卫必须让 FINALIZE 不再收费）",
-            recorder.status == Status.NOT_ENOUGH_ITEMS);
-        assertEquals("首层四格各收一次费；FINALIZE 不得再收一次", 4L,
-            job.counters().getCharged());
-        assertEquals("只有 FINALIZE 明确失败的第二格退款，其余已成功/收尾匹配格不退",
-            1L, job.counters().getRefunded());
-        assertEquals("首层毛收费减退款必须等于净消费", 3L, job.counters().getNetConsumed());
-        assertEquals("前成功单元不得误计耗损", 0L, job.counters().getLost());
-        assertEquals("失败保留现场：首层 APPLY 写的四格必须留着", 4, world.blocks.size());
-        assertEquals("失败发生在终局化相位", "FINALIZE", String.valueOf(readField(job, "failureStage")));
-        jobCostResolver = new PlacementItemCostResolver();
+        assertEquals(Status.SUCCESS, recorder.status);
+        assertEquals("每格收费一次，恢复不重复收费", 8L, job.counters().getCharged());
+        assertEquals(0L, job.counters().getRefunded());
+        assertEquals(8L, job.counters().getNetConsumed());
+        assertEquals(0L, job.counters().getLost());
+        assertEquals(8, world.blocks.size());
         job.releaseResources();
     }
 
@@ -1295,8 +1288,8 @@ public class PlacementJobTest {
         assertEquals("第一个单元已付费", 1L,
             job.counters().getCharged());
         assertEquals("已装成的单元不得被计进耗损", 0L, job.counters().getLost());
-        assertEquals("后单元收费前失败不产生退款", 0L, job.counters().getRefunded());
-        assertEquals("前单元保持净消费", 1L, job.counters().getNetConsumed());
+        assertEquals("前单元尚未完成FINALIZE，退回未完成安装扣款", 1L, job.counters().getRefunded());
+        assertEquals("未完成单元没有净消费", 0L, job.counters().getNetConsumed());
         assertEquals("现场保留：第一个单元的两格必须留着", 2, world.blocks.size());
         jobCostResolver = new PlacementItemCostResolver();
         job.releaseResources();
@@ -1329,8 +1322,12 @@ public class PlacementJobTest {
                     jobCostResolver = CostSeamTestBridge.resolverWithItem(item);
                     BuildJob job = job(player, world, projection, new FakeCursor(1, 1, 1),
                         state -> new ResolvedState(SHELL_BLOCK, 0), new RecordingModeAdapter());
-                    world.rejectedWriteAt = "0,64,0";
-                    world.ignoreWrites = variant == 1;
+                    if (variant == 1) {
+                        world.rejectedWriteAt = "0,64,0";
+                    } else {
+                        advanceTo(job, Stage.FINALIZE);
+                        world.tileEntityReadFailure = new IllegalStateException("恢复失败");
+                    }
                     final int expectedQueued = variant == 3 ? 128 : 0;
                     recorder.afterSettlement = () -> {
                         try {
@@ -1475,7 +1472,7 @@ public class PlacementJobTest {
     /** 写调用拒绝、写后抛异常与读回异常都退款；已写现场不因退款被撤销。 */
     @Test
     public void paidWriteFailuresRefundOnceEvenWhenTheWorldChanged() throws Exception {
-        for (int failureKind = 0; failureKind < 3; failureKind++) {
+        for (int failureKind = 0; failureKind < 2; failureKind++) {
             File dir = Files.createTempDirectory("placement-refund-").toFile();
             ShellWorld world = world(0, dir);
             ShellPlayer player = player(server("tester"), world, "tester", 0);
@@ -1496,9 +1493,6 @@ public class PlacementJobTest {
                 if (kind == 1) {
                     throw new IllegalStateException("写入已改变世界后抛出");
                 }
-                if (kind == 2) {
-                    world.onBlockAccess = () -> { throw new IllegalStateException("写后读回失败"); };
-                }
             };
             drive(job, 256);
             assertTrue(isDone(job));
@@ -1509,10 +1503,8 @@ public class PlacementJobTest {
             assertEquals(1L, projection.getBuffer().amountOf(key));
             assertEquals("写过的现场始终保留", 1, world.blocks.size());
             assertEquals(UnitChargeReceipt.Settlement.REFUNDED, charged[0].getSettlement());
-            assertEquals("未读回的异常不能冒称已证明世界变化",
-                kind == 0 ? UnitChargeReceipt.WorldChangeEvidence.CHANGED
-                    : UnitChargeReceipt.WorldChangeEvidence.UNKNOWN,
-                charged[0].getWorldChangeEvidence());
+            assertEquals("拒绝或异常均没有成功写回执，不能冒称已证明变化",
+                UnitChargeReceipt.WorldChangeEvidence.UNKNOWN, charged[0].getWorldChangeEvidence());
             job.abortWithoutRollback();
             job.step(PlacementJobTest.tickBudget());
             assertEquals("重复异常/中止不会重复退款", 1L, job.counters().getRefunded());
@@ -1536,7 +1528,8 @@ public class PlacementJobTest {
         UnitChargeReceipt[] charged = new UnitChargeReceipt[1];
         world.afterWrite = () -> {
             charged[0] = pendingReceipt(job);
-            // 首成员成功，下一成员的写入被世界丢掉。
+            // 首成员成功，下一成员的写调用明确拒绝。
+            world.rejectedWriteAt = "1,64,0";
             world.ignoreWrites = true;
         };
         drive(job, 256);
@@ -1550,9 +1543,9 @@ public class PlacementJobTest {
         job.releaseResources();
     }
 
-    /** 中止按判定时整组目标结算；外界拆走和补齐都不能被扣款时的状态覆盖。 */
+    /** 中止按调用完成记录结算；外界补齐也不能把尚未完成恢复的单元补判成功。 */
     @Test
-    public void abortSettlesPendingGroupsAgainstTheWorldAtDecisionTime() throws Exception {
+    public void abortRefundsPendingGroupsWithoutReadingTheWorld() throws Exception {
         for (boolean completedByOthers : new boolean[] { false, true }) {
             ShellWorld world = world(0, Files.createTempDirectory("placement-abort-decision-").toFile());
             ShellPlayer player = player(server("tester"), world, "tester", 0);
@@ -1573,12 +1566,12 @@ public class PlacementJobTest {
             if (completedByOthers) {
                 world.blocks.put("1,64,0", SHELL_BLOCK);
             }
+            world.forbidBlockRead = true;
             drive(job, 256);
             assertTrue(isDone(job));
-            assertEquals(completedByOthers ? 0L : 1L, job.counters().getRefunded());
-            assertEquals(completedByOthers ? 1L : 0L, job.counters().getNetConsumed());
-            assertEquals(completedByOthers ? UnitChargeReceipt.Settlement.SUCCEEDED
-                : UnitChargeReceipt.Settlement.REFUNDED, charged.getSettlement());
+            assertEquals(1L, job.counters().getRefunded());
+            assertEquals(0L, job.counters().getNetConsumed());
+            assertEquals(UnitChargeReceipt.Settlement.REFUNDED, charged.getSettlement());
             assertEquals("跨 tick 保留先前变化证据", UnitChargeReceipt.WorldChangeEvidence.CHANGED,
                 charged.getWorldChangeEvidence());
             assertEquals("接管不额外发送 BUILD 终态回执", 0, recorder.calls);
@@ -1608,8 +1601,8 @@ public class PlacementJobTest {
         assertEquals("尚有未决凭据不得先报告终态", 0, recorder.calls);
         drive(job, 256);
         assertEquals(Status.PLACEMENT_FAILED, recorder.status);
-        assertEquals("仅失效的单元退款", 1L, job.counters().getRefunded());
-        assertEquals("其他完整单元保留净消费", 1L, job.counters().getNetConsumed());
+        assertEquals("尚未完成FINALIZE的单元均退款", 2L, job.counters().getRefunded());
+        assertEquals("不通过世界匹配补判成功", 0L, job.counters().getNetConsumed());
         assertEquals(1, recorder.calls);
         job.releaseResources();
     }
@@ -1831,6 +1824,7 @@ public class PlacementJobTest {
         ShellServer server = server("tester");
         ShellWorld world = world(0, dir);
         world.ignoreMetadata = true;
+        world.rejectMetadata = true;
         world.ignoreAirWrites = true;
         ShellPlayer player = player(server, world, "tester", 0);
         ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
@@ -2688,6 +2682,8 @@ public class PlacementJobTest {
         private boolean ignoreWrites;
         /** 元数据是否被世界忽略（方块照记、元数据始终为 0）：用于让「写后复查」通过而让收口相位抓到不一致。 */
         private boolean ignoreMetadata;
+        private boolean rejectMetadata;
+        private boolean forbidBlockRead;
         /** 指定坐标拒绝精确 metadata，其余单元仍能成功。 */
         private String ignoredMetadataAt;
         private String rejectedWriteAt;
@@ -2733,6 +2729,7 @@ public class PlacementJobTest {
 
         @Override
         public Block getBlock(int x, int y, int z) {
+            if (forbidBlockRead) throw new AssertionError("写后不得回读方块");
             if (onBlockAccess != null) {
                 onBlockAccess.run();
             }
@@ -2781,7 +2778,7 @@ public class PlacementJobTest {
             if (afterMetadataWrite != null) {
                 afterMetadataWrite.run();
             }
-            return true;
+            return !rejectMetadata;
         }
 
         private void write(int x, int y, int z, Block block, int meta) {

@@ -1,4 +1,6 @@
 itemGroup.qz_architect=Qz Architect
+config.qz_architect.placementBudgetMillis.label=放置时间预算（毫秒）
+config.qz_architect.placementBudgetMillis.tooltip=每 tick 全部放置相关任务共享，默认 10 毫秒；运行中修改从下一 tick 生效。不限制每 tick 格数；单格、有限组与提交不可抢占，实际耗时可能超过预算。
 item.qz_architect.architect_tool.name=建筑师工具
 item.qz_architect.architect_tool.tooltip=右键瞄准方块：设置/推进蓝图选区（潜行取消）；对空右键：打开蓝图档案与放置面板。
 key.categories.qz_architect=Qz Architect
@@ -189,7 +191,7 @@ qz_architect.placement.console.close=关闭
 qz_architect.placement.console.hint=点击列表里的一份投影把它设为当前操作目标；下面的按钮都作用于它。
 qz_architect.placement.console.row=#%s %s · %s%s
 qz_architect.placement.section.server=服务端读数（权威）
-qz_architect.placement.progress.detail=投影 #%s · %s：本阶段已处理 %s/%s · %s%s
+qz_architect.placement.progress.detail=投影 #%s · 本阶段已处理 %s/%s · %s%s
 qz_architect.placement.progress.latest=最近服务端读数
 qz_architect.placement.progress.stale=读数已过期，等待服务端更新
 qz_architect.placement.progress.waiting_chunks=正在等待区块

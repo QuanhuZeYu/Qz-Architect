@@ -82,7 +82,9 @@ public final class ClientProxy extends CommonProxy {
             captureController.getStatusLine(), captureController.getSupplyLine());
         // 世界内模式的常驻读数：该模式不打开面板，坐标/尺寸/层只能从这里看
         worldModeHud = WorldModeHud.register(placementController.getWorldModeLine());
-        buildProgressHud = BuildProgressHud.register(placementController.getBuildProgressLine());
+        buildProgressHud = BuildProgressHud.register(
+            placementController.getBuildProgressStage(), placementController.getBuildProgressLine(),
+            placementController::refreshBuildProgressLine);
         limitSync = new ClientBlueprintLimitSync(Minecraft.getMinecraft());
         limitSync.register();
     }

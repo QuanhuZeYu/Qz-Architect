@@ -230,6 +230,26 @@ public class ServerPlacementConfigTest {
         assertNotNull(QzArchitectConfigSchema.rangeOfPath("server.cellsPerShard"));
     }
 
+    /** 防止配置只落盘不生效，以及毫秒换算窄化或越界后污染当前预算。 */
+    @Test
+    public void fPlacementBudgetChangesThroughTheCommandAuthority() {
+        ServerConfigMutationService service = ServerConfigMutationService.fromBootstrap();
+        String path = "server." + QzArchitectConfigSchema.PLACEMENT_BUDGET_MILLIS;
+        assertEquals(10_000_000L, ServerPlacementConfig.getPlacementBudgetNanos());
+        try {
+            assertTrue(service.set(path, "17").isSuccess());
+            assertEquals(17_000_000L, ServerPlacementConfig.getPlacementBudgetNanos());
+            assertTrue(service.set(path, Integer.toString(Integer.MAX_VALUE)).isSuccess());
+            assertEquals(Integer.MAX_VALUE * 1_000_000L, ServerPlacementConfig.getPlacementBudgetNanos());
+            assertFalse(service.set(path, "0").isSuccess());
+            assertFalse(service.set(path, "1.5").isSuccess());
+            assertFalse(service.set(path, Long.toString((long) Integer.MAX_VALUE + 1L)).isSuccess());
+            assertEquals(Integer.MAX_VALUE * 1_000_000L, ServerPlacementConfig.getPlacementBudgetNanos());
+        } finally {
+            assertTrue(service.set(path, "10").isSuccess());
+        }
+    }
+
     @Test
     public void fRefundObservationLimitsUseTheCommandAuthorityAndSignalChanges() {
         ServerConfigMutationService service = ServerConfigMutationService.fromBootstrap();

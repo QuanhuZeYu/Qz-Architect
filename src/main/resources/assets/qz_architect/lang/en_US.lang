@@ -1,4 +1,6 @@
 itemGroup.qz_architect=Qz Architect
+config.qz_architect.placementBudgetMillis.label=Placement time budget (ms)
+config.qz_architect.placementBudgetMillis.tooltip=Shared by all placement work each tick; defaults to 10 ms. Runtime changes apply next tick. No per-tick cell limit; individual cells, finite groups and commits cannot be preempted and may overrun the budget.
 item.qz_architect.architect_tool.name=Architect Tool
 item.qz_architect.architect_tool.tooltip=Right-click a block to set/advance the blueprint region (sneak to cancel); right-click the air to open the archive and placement panel.
 key.categories.qz_architect=Qz Architect
@@ -189,7 +191,7 @@ qz_architect.placement.console.close=Close
 qz_architect.placement.console.hint=Click a projection in the list to make it the current target; the buttons below act on it.
 qz_architect.placement.console.row=#%s %s - %s%s
 qz_architect.placement.section.server=SERVER READOUTS // AUTHORITATIVE
-qz_architect.placement.progress.detail=Projection #%s · %s: phase processed %s/%s · %s%s
+qz_architect.placement.progress.detail=Projection #%s · phase processed %s/%s · %s%s
 qz_architect.placement.progress.latest=Latest server reading
 qz_architect.placement.progress.stale=Reading stale; waiting for server update
 qz_architect.placement.progress.waiting_chunks=Waiting for chunks

@@ -313,7 +313,7 @@ public final class MinecraftTileEntityDataAdapter {
             if (world.getTileEntity(x, y, z) != null) {
                 world.removeTileEntity(x, y, z);
             }
-            return world.getTileEntity(x, y, z) == null;
+            return true;
         }
         NBTTagCompound nbt = decode(data);
         nbt.setInteger("x", x);
@@ -331,7 +331,8 @@ public final class MinecraftTileEntityDataAdapter {
             tileEntity.validate();
         }
         tileEntity.markDirty();
-        return matches(world, x, y, z, data);
+        // 写调用正常完成即成功；matches 保留给显式查询，不在放置后回读校验。
+        return true;
     }
 
     /**

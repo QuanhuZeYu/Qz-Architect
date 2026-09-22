@@ -148,11 +148,15 @@ public class BudgetComputationTest {
         BudgetComputation budget = new BudgetComputation(projection, build, new LegacyBlockStateAdapter(),
             new MinecraftTileEntityDataAdapter(), new PlacementItemCostResolver(), environment, environment.current());
         try {
+            assertFalse(build.isReady());
             build.close(); // BUILD先结束，预算自己的游标仍须可用。
-            assertFalse(budget.step(PlacementJobTest.tickBudget()));
+            CellWorkBudget expired = new CellWorkBudget();
+            expired.start(0L);
+            assertFalse(budget.step(expired));
             assertEquals(0L, projection.getBudget().getScannedPrefix());
             assertEquals(BudgetStatus.PARTIAL, projection.getBudget().getStatus());
-            for (int i = 0; i < 32 && !budget.isDone(); i++) budget.step(PlacementJobTest.tickBudget());
+            // 验证完成后直接使用同一份剩余预算，不要求额外等待一个 tick。
+            assertTrue(budget.step(PlacementJobTest.tickBudget()));
             assertEquals(BudgetStatus.VALID, projection.getBudget().getStatus());
             assertEquals(2L, projection.getManifest().needOf(KEY));
             Field definition = BudgetComputation.class.getDeclaredField("definition");

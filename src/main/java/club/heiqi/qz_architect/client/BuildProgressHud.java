@@ -7,8 +7,6 @@ import club.heiqi.uilib.ui.hud.api.HudRegistration;
 import club.heiqi.uilib.ui.hud.api.HudSpec;
 import club.heiqi.uilib.ui.hud.api.HudWindowFactory;
 import club.heiqi.uilib.ui.reactive.Computed;
-import club.heiqi.uilib.ui.reactive.Effect;
-import club.heiqi.uilib.ui.scene.layout.LayoutBox;
 import club.heiqi.uilib.ui.reactive.ReadableSignal;
 import club.heiqi.uilib.ui.scene.node.SceneNode;
 import club.heiqi.uilib.ui.scene.paint.SceneChromeTokens;
@@ -25,24 +23,32 @@ public final class BuildProgressHud implements HudWindowFactory {
 
     private final ReadableSignal<String> line;
 
-    private BuildProgressHud(ReadableSignal<String> line) {
+    private final ReadableSignal<String> stage;
+    private final Runnable refreshText;
+
+    private BuildProgressHud(ReadableSignal<String> stage, ReadableSignal<String> line, Runnable refreshText) {
+        this.stage = stage;
         this.line = line;
+        this.refreshText = refreshText;
     }
 
     /**
      * 注册读数行。
      *
-     * @param line 当前投影阶段读数（与控制台同源，终态或断线清空）
+     * @param stage 当前运行相位与细阶段
+     * @param line 当前投影计数读数（与控制台同源，终态或断线清空）
+     * @param refreshText 资源或语言变化时重新派生读数
      * @return 常驻注册句柄，断线/换世界只清信号，不重注册
      */
-    public static HudRegistration register(ReadableSignal<String> line) {
+    public static HudRegistration register(
+        ReadableSignal<String> stage, ReadableSignal<String> line, Runnable refreshText) {
         return ClientHudService.getInstance().register(
             HudSpec.builder(HUD_ID)
                 // 右上：避开捕获与世界内模式 HUD。
                 .anchor(HudAnchor.TOP_RIGHT)
                 .margin(MARGIN_PX)
                 .build(),
-            new BuildProgressHud(line));
+            new BuildProgressHud(stage, line, refreshText));
     }
 
     @Override
@@ -54,22 +60,8 @@ public final class BuildProgressHud implements HudWindowFactory {
             Computed.create(
                 Boolean.FALSE,
                 () -> Boolean.valueOf(isVisible())),
-            () -> {
-                SceneNode text = new SceneNode();
-                text.setHitTestable(false);
-                text.setFontSize(FONT_SIZE);
-                text.setTextColor(SceneChromeTokens.HUD_TEXT_INFO);
-                rt.bindText(text, line);
-                // 当前 HUD 宿主尚不发布 logicalBox；用布局确定的内容宽（已扣外壳内边距）。
-                // 根填满宿主可用宽，宽度不由文本反推，避免折行宽与收缩外框互相锁住。
-                rt.bind(rt.layoutDoneSignal(), epoch -> Effect.untrack(() -> {
-                    Object cached = root.getCachedLayout();
-                    if (cached instanceof LayoutBox) {
-                        text.setMaxTextWidth(Math.max(1, ((LayoutBox) cached).getWidth()));
-                    }
-                }));
-                return text;
-            });
+            () -> BuildProgressText.create(rt, stage, line,
+                club.heiqi.uilib.ui.reactive.Signal.create(SceneChromeTokens.HUD_TEXT_INFO), FONT_SIZE, refreshText));
         return root;
     }
 

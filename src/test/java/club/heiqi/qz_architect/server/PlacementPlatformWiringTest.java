@@ -20,6 +20,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 
 import org.junit.After;
@@ -587,6 +588,10 @@ public class PlacementPlatformWiringTest {
         }
         assertEquals(Stage.FINALIZE, readField(job, "stage"));
         assertEquals(2L, job.counters().getCharged());
+        assertEquals("两个独立单元均尚未完成FINALIZE", 2,
+            ((Map<?, ?>) readField(job, "pendingUnits")).size());
+        assertEquals("尚无安装单元成功结算", 0L, job.counters().getPlaced());
+        assertEquals("两份材料均已扣出容器", 0L, projection.getBuffer().amountOf(key));
         Path archive = ProjectionStore.directoryOf(dir).resolve(id + ".qzproj");
         ReceiptRecorder queuedSupply = new ReceiptRecorder();
         manager().operate(player, OperationRequest.supply(id, 98L,
@@ -595,8 +600,8 @@ public class PlacementPlatformWiringTest {
         byte[] beforeCancel = Files.readAllBytes(archive);
         ReceiptRecorder cancelled = new ReceiptRecorder();
         manager().operate(player, OperationRequest.cancel(id, 1L), receipt -> {
-            assertEquals("必须先退失败单元再给取消结果", 1L, job.counters().getRefunded());
-            assertEquals("完整单元仍保留净消费", 1L, job.counters().getNetConsumed());
+            assertEquals("必须先退两个未完成单元再给取消结果", 2L, job.counters().getRefunded());
+            assertEquals("世界仍有方块也不能补判未完成单元成功", 0L, job.counters().getNetConsumed());
             cancelled.receipt(receipt);
         });
         assertEquals("未决时不能假报取消完成", 0, cancelled.calls);
@@ -623,15 +628,15 @@ public class PlacementPlatformWiringTest {
         ReceiptRecorder competing = new ReceiptRecorder();
         manager().operate(player, OperationRequest.supply(id, 99L, club.heiqi.qz_architect.blueprint.projection.SupplyMode.REPLENISH), competing);
         assertEquals("结算期拒绝新的材料/安装操作", Status.STATE_NOT_ALLOWED, competing.status());
-        // 请求取消后、判定前外界拆掉第二格：应按这一次读数退第二格，第一格不退。
+        // 两个单元都只完成APPLY：外界拆走第二格不改变结算，两份未完成恢复的扣款都退回B。
         world.blocks.remove("1,64,0");
         player.isDead = dies;
         if (changesDimension) player.dimension = 1;
         if (stops) {
             manager().onServerStopping();
             assertEquals("停机不发送旧会话取消回执", 0, cancelled.calls);
-            assertEquals("停机先收敛未决退款", 1L, job.counters().getRefunded());
-            assertEquals(1L, job.counters().getNetConsumed());
+            assertEquals("停机先收敛两个未决退款", 2L, job.counters().getRefunded());
+            assertEquals(0L, job.counters().getNetConsumed());
         } else {
             for (int tick = 0; tick < 64 && cancelled.calls == 0; tick++) {
                 manager().onServerTick(tick());
@@ -643,7 +648,7 @@ public class PlacementPlatformWiringTest {
                 assertEquals(1, cancelled.calls);
             }
             assertEquals(ProjectionState.CLOSING, projection.getState());
-            assertEquals(1L, projection.getBuffer().amountOf(key));
+            assertEquals(2L, projection.getBuffer().amountOf(key));
             assertTrue(world.spawnedEntities.isEmpty());
             // 实读档案验证责任已落盘，不能仅凭内存 CLOSING 冒称持久。
             invokeLoadProjections();
@@ -651,8 +656,8 @@ public class PlacementPlatformWiringTest {
             assertEquals(ProjectionState.CLOSING, restored.getState());
             assertEquals(player.getUniqueID().toString(), restored.getClosingRecipient());
             assertEquals(1L, restored.getClosingRequestId());
-            assertEquals(Long.valueOf(1L), restored.getClosingOpeningBalance().get(key));
-            assertEquals(1L, restored.getBuffer().amountOf(key));
+            assertEquals(Long.valueOf(2L), restored.getClosingOpeningBalance().get(key));
+            assertEquals(2L, restored.getBuffer().amountOf(key));
             player.isDead = false;
             player.dimension = 0;
             for (OperationRequest request : new OperationRequest[] { OperationRequest.build(id, 2L),
@@ -679,8 +684,8 @@ public class PlacementPlatformWiringTest {
         assertEquals("结算完成后才释放窗口", 0, supply.outstandingDemands());
         assertEquals("退款不改 S", Long.valueOf(7L), projection.getSuppliedTotals().get(key));
         assertEquals("内部返 B 只按最终余额交付一次，不按 lost 再提取", 1, world.spawnedEntities.size());
-        assertEquals(1, ((EntityItem) world.spawnedEntities.get(0)).getEntityItem().stackSize);
-        assertEquals("保留完整单元现场", 1, world.blocks.size());
+        assertEquals("唯一交付包含两份最终余额", 2, ((EntityItem) world.spawnedEntities.get(0)).getEntityItem().stackSize);
+        assertEquals("退款不拆世界，外界未拆走的第一格仍保留", 1, world.blocks.size());
         for (int tick = 0; tick < 24; tick++) {
             manager().onServerTick(tick());
         }

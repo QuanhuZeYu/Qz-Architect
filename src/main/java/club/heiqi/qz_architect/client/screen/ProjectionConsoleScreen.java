@@ -12,6 +12,7 @@ import club.heiqi.qz_architect.blueprint.projection.BudgetStatus;
 import club.heiqi.qz_architect.blueprint.projection.SupplyMode;
 import club.heiqi.qz_architect.client.ClientBlueprintPlacementController;
 import club.heiqi.qz_architect.client.ClientFeedback;
+import club.heiqi.qz_architect.client.BuildProgressText;
 import club.heiqi.qz_architect.client.config.QzArchitectClientConfig;
 import club.heiqi.qz_architect.client.config.QzArchitectClientConfigSchema;
 import club.heiqi.qz_architect.client.placement.PlacementFailureText;
@@ -328,7 +329,9 @@ public final class ProjectionConsoleScreen extends McScreenBridge {
                 () -> controller.supplyProjection(SupplyMode.REPLENISH), replenishment.text);
             materialAction(column, "qz_architect.placement.projection.build_button",
                 "qz_architect.placement.build.hint", controller::buildProjection, mainRunSignal);
-            appendWrapped(column, controller.getBuildProgressLine(), SceneThemes.mutedForeground(runtime));
+            column.appendChild(BuildProgressText.create(runtime, controller.getBuildProgressStage(),
+                controller.getBuildProgressLine(), SceneThemes.mutedForeground(runtime), 12,
+                controller::refreshBuildProgressLine));
             // 主运行失败留在建造区；供料失败只写各自槽，长诊断按当前宽度换行。
             appendWrapped(column, failureSignal, SceneThemes.warningText(runtime));
             return column;
@@ -572,11 +575,9 @@ public final class ProjectionConsoleScreen extends McScreenBridge {
             if (run == null) {
                 return ClientFeedback.describe("qz_architect.placement.run.line.none");
             }
-            String stage = run.getStage() == null
-                ? ""
-                : ClientFeedback.describe(PlacementStatusKeys.stageKey(run.getStage()));
+            // 高频细阶段只在独立的稳定区域显示，摘要不再重复它以免上方折行推动后续读数。
             return ClientFeedback.describe("qz_architect.placement.run.line.active",
-                ClientFeedback.describe(PlacementStatusKeys.runPhaseKey(run.getPhase())), stage)
+                ClientFeedback.describe(PlacementStatusKeys.runPhaseKey(run.getPhase())), "")
                 + (run.getLayerOrder() == null ? "" : " · "
                     + ClientFeedback.describe("qz_architect.placement.layer_order.progress",
                         Long.valueOf(run.getLayerIndex() + 1L)))

@@ -61,6 +61,8 @@ public final class ServerPlacementConfig {
      * 并开放运行态调整：8192 像素宽的巨构要碰 512×512 个区块列，8/tick 是「不卡服」与「不等到天亮」的起点。</p>
      */
     public static final int DEFAULT_CHUNKS_PER_TICK = 8;
+    /** 每 tick 全部放置相关任务共用的协作时间预算（毫秒），不是硬抢占时限。 */
+    public static final int DEFAULT_PLACEMENT_BUDGET_MILLIS = 10;
     /** 本作业同时持有的「自己加载的」区块上限默认值（逻辑记账，不含世界原本加载的）。 */
     public static final int DEFAULT_MAX_RESIDENT_CHUNKS = 256;
     /** 单条区块需求从提出到必须给出结论的上限默认值（毫秒）。 */
@@ -114,6 +116,7 @@ public final class ServerPlacementConfig {
     private static volatile int maxNbtDepth = DEFAULT_MAX_NBT_DEPTH;
     private static volatile int cellsPerShard = DEFAULT_CELLS_PER_SHARD;
     private static volatile int chunksPerTick = DEFAULT_CHUNKS_PER_TICK;
+    private static volatile int placementBudgetMillis = DEFAULT_PLACEMENT_BUDGET_MILLIS;
     private static volatile int maxResidentChunks = DEFAULT_MAX_RESIDENT_CHUNKS;
     private static volatile long chunkLoadTimeoutMillis = DEFAULT_CHUNK_LOAD_TIMEOUT_MILLIS;
     private static volatile int chunkLoadRetries = DEFAULT_CHUNK_LOAD_RETRIES;
@@ -151,6 +154,8 @@ public final class ServerPlacementConfig {
         maxNbtDepth = intOrDefault(QzArchitectConfigSchema.MAX_NBT_DEPTH, DEFAULT_MAX_NBT_DEPTH);
         cellsPerShard = intOrDefault(QzArchitectConfigSchema.CELLS_PER_SHARD, DEFAULT_CELLS_PER_SHARD);
         chunksPerTick = intOrDefault(QzArchitectConfigSchema.CHUNKS_PER_TICK, DEFAULT_CHUNKS_PER_TICK);
+        placementBudgetMillis =
+            intOrDefault(QzArchitectConfigSchema.PLACEMENT_BUDGET_MILLIS, DEFAULT_PLACEMENT_BUDGET_MILLIS);
         // Q15：低于下界的配置**拒绝**（回落内置默认）并明确报出下界，不默默夹大。
         int configuredResident =
             intOrDefault(QzArchitectConfigSchema.MAX_RESIDENT_CHUNKS, DEFAULT_MAX_RESIDENT_CHUNKS);
@@ -222,6 +227,11 @@ public final class ServerPlacementConfig {
     /** 捕获传输的片上界：每片最多承载多少个 cell（每个 cell = 16³ cube），默认 64。 */
     public static int getCellsPerShard() {
         return cellsPerShard;
+    }
+
+    /** 每 tick 开始时读取一次；运行中配置变更从下一 tick 生效。毫秒转纳秒使用 long，整个合法域不溢出。 */
+    public static long getPlacementBudgetNanos() {
+        return placementBudgetMillis * 1_000_000L;
     }
 
     /** 每 tick 最多新发起的区块准备次数：默认 8（同步阻塞，所以这是服务端顿卡的直接旋钮）。 */

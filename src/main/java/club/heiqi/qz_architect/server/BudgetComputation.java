@@ -100,7 +100,7 @@ final class BudgetComputation {
             // 定义尚未完成时只推进校验，绝不发布半份输入的预算或把未就绪当空 cell。
             if (definition != null && !definition.isReady()) {
                 while (!definition.isReady() && work.tryStartCell()) definition.advance();
-                return false;
+                if (!definition.isReady()) return false;
             }
             int scanned = 0;
             while (next < cursor.getVolume() && scanned < CELLS_PER_SLICE && work.tryStartCell()) {

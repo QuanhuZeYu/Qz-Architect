@@ -2,24 +2,22 @@ package club.heiqi.qz_architect.integration.minecraft;
 
 import java.io.IOException;
 
+import net.minecraft.world.World;
+
 import club.heiqi.qz_architect.blueprint.model.BlueprintState;
 import club.heiqi.qz_architect.integration.minecraft.LegacyBlockStateAdapter.ResolvedState;
 
 /**
- * 放置流水线的<b>状态解析端口</b>：把蓝图里的一个格状态解析成「平台可写的方块 + 元数据」。
+ * 放置流水线的平台端口：解析蓝图状态，并提供可重载的方块写入、metadata 恢复和独立校验能力。
  *
- * <p><b>为什么要有这个端口</b>：放置作业此前直接依赖 {@link LegacyBlockStateAdapter} 这个具体类，于是
- * 「作业能不能跑」与「平台能不能解析方块」绑死在一起——纯 JVM 里 {@code Block.blockRegistry} 为空（见
- * {@link LegacyBlockStateAdapter} 的类注释），作业连第一个阶段都进不去，整条放置流水线因此在仓内没有任何
- * 端到端证据。抽成端口后平台实现仍是同一个 {@code LegacyBlockStateAdapter}（生产行为零变化），而用例可以
- * 注入一个不依赖注册表的解析器，把作业驱动到<b>预检相位</b>的终态（{@code NOTHING_PLACEABLE} / {@code CONFLICT}）——
- * 「写入 → 校验 → 成功」那一段仍要经生产变换链（依赖原版注册表），纯 JVM 走不通。</p>
+ * <p>BUILD 先做事前匹配、权限与材料判定，再调用 {@link #place} 和 {@link #restoreMetadata}。
+ * 成功表示写调用被接受，不保证回调后世界仍与目标一致；当前流水线不调用 {@link #verify}。
+ * TileEntity 恢复由 {@link MinecraftTileEntityDataAdapter} 提供，同样不做写后回读。</p>
  *
- * <p><b>可空返回</b>：{@code resolve} 允许返回 {@code null}（插件明确不支持该状态时不回落原版语义），调用方必须
- * 自己处理——放置作业当前把 null 透传下去，最终由异常路径收成 {@code PLACEMENT_FAILED}。</p>
+ * <p>这是 Minecraft integration 端口；平台类型不进入 blueprint 核心。默认写实现保持静默写入，
+ * 实现者可以覆盖写行为；材料结算、容器门控与作业终态仍由编排层负责。</p>
  *
- * <p><b>边界</b>：端口只有解析这一个职责；写世界、读回滚账本、发回执都不在这里——它们各自的依赖是世界
- * 与网络，不构成「必须先注册方块才能跑」的耦合。</p>
+ * <p>{@code resolve} 可返回 null 表示不支持；调用方保留既有拒绝处理。</p>
  */
 public interface PlacementStateResolver {
 
@@ -29,6 +27,23 @@ public interface PlacementStateResolver {
      * @throws IOException 状态损坏，或没有插件接管且原版语义不成立
      */
     ResolvedState resolve(BlueprintState state) throws IOException;
+
+    /** 写调用被世界接受即成功；不回读，也不承诺回调结束后仍保持目标状态。 */
+    default boolean place(World world, int x, int y, int z, ResolvedState target) {
+        return world.setBlock(x, y, z, target.getBlock(), target.getMetadata(), 0);
+    }
+
+    /** 恢复 metadata；同值时不调用会返回 false 的原版 setter，写后不再核对。 */
+    default boolean restoreMetadata(World world, int x, int y, int z, ResolvedState target) {
+        return world.getBlockMetadata(x, y, z) == target.getMetadata()
+            || world.setBlockMetadataWithNotify(x, y, z, target.getMetadata(), 0);
+    }
+
+    /** 显式校验 API；当前 BUILD 不调用，只保留供独立校验能力使用。 */
+    default boolean verify(World world, int x, int y, int z, ResolvedState target) {
+        return world.getBlock(x, y, z) == target.getBlock()
+            && world.getBlockMetadata(x, y, z) == target.getMetadata();
+    }
 
     /**
      * <b>段内两趟（固体先、液体后）的液体判据</b>。

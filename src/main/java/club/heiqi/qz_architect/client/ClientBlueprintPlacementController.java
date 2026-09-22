@@ -84,6 +84,8 @@ public final class ClientBlueprintPlacementController {
     private final ProjectionProgressState progressState = new ProjectionProgressState();
     private final club.heiqi.uilib.ui.reactive.Signal<String> buildProgressLine =
         club.heiqi.uilib.ui.reactive.Signal.create("");
+    private final club.heiqi.uilib.ui.reactive.Signal<String> buildProgressStage =
+        club.heiqi.uilib.ui.reactive.Signal.create("");
     private boolean progressWasStale;
     private String progressLanguage = "";
     private net.minecraft.world.World progressWorld;
@@ -1291,18 +1293,24 @@ public final class ClientBlueprintPlacementController {
         return buildProgressLine;
     }
 
+    public club.heiqi.uilib.ui.reactive.ReadableSignal<String> getBuildProgressStage() {
+        return buildProgressStage;
+    }
+
     /** 由 UILib 场景资源/语言代际变化通知，不在无变化帧重算文案。 */
     public void refreshBuildProgressLine() {
         progressLanguage = minecraft.gameSettings.language;
         progressWasStale = progressState.isStale(System.nanoTime());
         RunSnapshot reading = progressState.reading();
         String text = "";
+        String stageText = "";
         if (reading != null) {
             // 相位来自运行身份（跨作业种类统一），子相位是执行器自己的细粒度读数；两者都显示，
             // 因为它们回答的是不同问题："这次运行到哪一步了"与"这一步内部在做什么"
             String stage = reading.getStage() == null
                 ? ""
                 : " · " + ClientFeedback.describe(PlacementStatusKeys.stageKey(reading.getStage()));
+            stageText = ClientFeedback.describe(PlacementStatusKeys.runPhaseKey(reading.getPhase())) + stage;
             String activity = ClientFeedback.describe(progressWasStale
                 ? "qz_architect.placement.progress.stale"
                 : "qz_architect.placement.progress.latest");
@@ -1325,7 +1333,6 @@ public final class ClientBlueprintPlacementController {
                     Long.valueOf(reading.getWaitedMillis() / 1000L));
             text = ClientFeedback.describe("qz_architect.placement.progress.detail",
                 Long.valueOf(reading.getIdentity().getProjectionId()),
-                ClientFeedback.describe(PlacementStatusKeys.runPhaseKey(reading.getPhase())) + stage,
                 Long.valueOf(reading.getDone()),
                 Long.valueOf(reading.getTotal()),
                 activity,
@@ -1340,6 +1347,7 @@ public final class ClientBlueprintPlacementController {
                 + ClientFeedback.describe("qz_architect.placement.layer_order.progress",
                     Long.valueOf(reading.getLayerIndex() + 1L));
         }
+        setIfChanged(buildProgressStage, stageText);
         setIfChanged(buildProgressLine, text);
     }
 
@@ -1399,6 +1407,7 @@ public final class ClientBlueprintPlacementController {
             progressState.clear();
             currentProjectionId = 0L;
             progressWorld = null;
+            setIfChanged(buildProgressStage, "");
             setIfChanged(buildProgressLine, "");
         } else if (progressWasStale != progressState.isStale(System.nanoTime())
             || !progressLanguage.equals(minecraft.gameSettings.language)) {

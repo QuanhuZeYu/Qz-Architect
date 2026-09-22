@@ -892,8 +892,8 @@ public class MinecraftTileEntityDataAdapterTest {
      * {@code setTileEntity} / {@code removeTileEntity}）加上自洽读写的探针实体后，它可以在纯 JVM 下
      * 被钉住。插件在 {@code onApply} 里把坐标写成 999，核心仍在解析之后按目标格写入。</p>
      *
-     * <p>注意：插件写坏坐标会让随后的 {@code matches} 如实报"不一致"（该格判定失败），这是插件违反
-     * 契约的后果；此处只断言核心写下的坐标不被插件左右。</p>
+     * <p>apply 成功不附带 matches 校验；此处断言核心写下的坐标不被插件左右，
+     * 独立调用 matches 仍可检测与规范 payload 的差异。</p>
      */
     @Test
     public void rCoreWritesTargetCoordinatesAfterPluginProcessing() throws IOException {
@@ -902,7 +902,7 @@ public class MinecraftTileEntityDataAdapterTest {
         StubWorld world = new StubWorld(null);
         TileEntityData data = new TileEntityData(payload(probeNbt(8)));
 
-        FIXED.apply(world, 7, 8, 9, data);
+        assertTrue("写调用完成即成功，不再附带规范payload比较", FIXED.apply(world, 7, 8, 9, data));
 
         TileEntity restored = world.getTileEntity(7, 8, 9);
         assertTrue("实体必须被真的创建出来", restored != null);
