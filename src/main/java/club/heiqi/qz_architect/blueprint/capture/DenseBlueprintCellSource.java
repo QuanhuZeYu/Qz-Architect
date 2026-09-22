@@ -57,7 +57,12 @@ public final class DenseBlueprintCellSource implements CellSource {
 
     /** 活捕获持有的单 cell 累积；与同步 getCell 共用同一组装算法，不把半成品当作 CellSource 值。 */
     public CellCapture beginCell(long cellIndex) {
-        return new CellCapture(new CaptureWorkPlan(header).slice(cellIndex));
+        return beginCell(cellIndex, Long.MAX_VALUE);
+    }
+
+    /** 异步流水线必须在调用前取得对应输入及结果预留。 */
+    public CellCapture beginCell(long cellIndex, long inputLimit) {
+        return new CellCapture(new CaptureWorkPlan(header).slice(cellIndex), inputLimit);
     }
 
     public final class CellCapture {
@@ -68,9 +73,13 @@ public final class DenseBlueprintCellSource implements CellSource {
         private final List<Integer> componentIndices = new ArrayList<Integer>();
         private final List<ComponentData[]> components = new ArrayList<ComponentData[]>();
         private long componentBytes;
+        private final long inputLimit;
+        private long retainedBytes = club.heiqi.qz_architect.blueprint.execution.CellCost.BASE;
         private int index;
 
-        private CellCapture(club.heiqi.qz_architect.blueprint.execution.WorkSlice slice) {
+        private CellCapture(club.heiqi.qz_architect.blueprint.execution.WorkSlice slice, long inputLimit) {
+            if (inputLimit < retainedBytes) throw new IllegalArgumentException("Cell working set cannot fit");
+            this.inputLimit = inputLimit;
             this.slice = slice;
             palette.add(BlueprintState.empty());
         }
@@ -88,8 +97,18 @@ public final class DenseBlueprintCellSource implements CellSource {
                 BlueprintContent content = Objects.requireNonNull(source.readContent(x, y, z), "content source result");
                 BlueprintState state = content.getState();
                 if (!state.isEmpty()) {
+                    policy.requireComponentCount(content.getComponentCount());
+                    long nextCost = retainedBytes;
+                    if (!paletteIds.containsKey(state)) nextCost = Math.addExact(nextCost,
+                        club.heiqi.qz_architect.blueprint.execution.CellCost.state(state));
+                    for (int i = 0; i < content.getComponentCount(); i++) {
+                        nextCost = Math.addExact(nextCost, Math.addExact(128L,
+                            club.heiqi.qz_architect.blueprint.execution.CellCost.component(content.getComponentAt(i))));
+                    }
+                    if (nextCost > inputLimit) throw new club.heiqi.qz_architect.blueprint.io.BlueprintTooLargeException(
+                        "Captured cell exceeds stage input working set");
+                    // 先验证逻辑成本，再复制组件数组或扩张累积；宿主贡献者自己的分配不归本对象控制。
                     ComponentData[] entryComponents = content.getComponents();
-                    policy.requireComponentCount(entryComponents.length);
                     for (ComponentData component : entryComponents) {
                         int size = component.size();
                         if (size > policy.getMaxTileEntityPayloadBytes()) {
@@ -97,6 +116,7 @@ public final class DenseBlueprintCellSource implements CellSource {
                         }
                         componentBytes = policy.consumeCellComponentPayloadBytes(componentBytes, size);
                     }
+                    retainedBytes = nextCost;
                     Integer paletteId = paletteIds.get(state);
                     if (paletteId == null) {
                         paletteId = palette.size();

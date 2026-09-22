@@ -17,6 +17,8 @@ import club.heiqi.qz_architect.blueprint.execution.ExecutionBudget;
 import club.heiqi.qz_architect.blueprint.execution.WorkOperation;
 import club.heiqi.qz_architect.blueprint.execution.WorkSlice;
 import club.heiqi.qz_architect.blueprint.execution.WorkAdvance;
+import club.heiqi.qz_architect.blueprint.execution.StageExecutor;
+import club.heiqi.qz_architect.blueprint.io.BlueprintDecodePolicy;
 import club.heiqi.qz_architect.integration.minecraft.MinecraftContentRules;
 import club.heiqi.qz_architect.integration.minecraft.MinecraftContributions;
 import club.heiqi.qz_architect.blueprint.io.QzbpBinaryCodec;
@@ -80,6 +82,7 @@ public final class ServerBlueprintCaptureManager {
      * （id / 片数 / 摘要 / header），同一时刻只有一个活动作业，因此不存在竞争。</p>
      */
     private BlueprintEntry storedEntry;
+    private static final StageExecutor STAGES = new StageExecutor(1024);
 
     private ServerBlueprintCaptureManager() {}
 
@@ -149,6 +152,12 @@ public final class ServerBlueprintCaptureManager {
             public void publish(ShardStore shards) throws IOException {
                 storedEntry = ServerBlueprintLibrary.store(
                     shardDirectory(), request, player, System.currentTimeMillis(), shards);
+            }
+
+            @Override
+            public String rulesStamp() {
+                MinecraftContentRules rules = MinecraftContributions.current();
+                return rules.snapshot().revision() + ":" + rules.policy().semanticSignature();
             }
 
             @Override
@@ -285,6 +294,8 @@ public final class ServerBlueprintCaptureManager {
 
         /** 按采集口径产出 cell 来源（创建扩展点；无人接管时抛 {@link IOException}） */
         DenseBlueprintCellSource source(BlueprintHeader header) throws IOException;
+        /** owner 检查当前语义水位；worker 不接收宿主规则注册表。 */
+        default String rulesStamp() { return ServerPlacementConfig.decodePolicy().semanticSignature(); }
 
         /** @return 片存储临时件的落点目录（S7-2a：按片落盘，内存与档案体积解耦；必须存在且可写） */
         Path shardDirectory();
@@ -295,7 +306,7 @@ public final class ServerBlueprintCaptureManager {
 
     static final class CaptureJob {
 
-        // 阶段改由统一生命周期枚举表达（捕获侧只有 SCANNING / ENCODING / 终态三种取值）
+        // 同一生命周期持有观察、异步编码/追加、存储完成与owner发布阶段。
 
         private final Request request;
         private final Cancellation cancellation;
@@ -305,6 +316,16 @@ public final class ServerBlueprintCaptureManager {
         private final DenseBlueprintCellSource source;
         private final BlueprintWorkRunner runner;
         private DenseBlueprintCellSource.CellCapture cellCapture;
+        private final StageExecutor.Session stages;
+        private final StageExecutor.StoreLease storeLease;
+        private final String rulesStamp;
+        private final BlueprintDecodePolicy encodingPolicy;
+        private final long storageCost;
+        private StageExecutor.Ticket<StageExecutor.EncodedCell> encodingTicket;
+        private StageExecutor.Ticket<StageExecutor.Receipt> ioTicket;
+        private StageExecutor.Completion<StageExecutor.EncodedCell> encoded;
+        private boolean encodingSubmitted;
+        private int cellByteLimit;
         private CellWorkBudget supplyBudget;
         private boolean continueThisTick;
         /** QZBP header 的字节（客户端组装整份档案时前置；片载荷只承载 cell 字节）。 */
@@ -319,7 +340,7 @@ public final class ServerBlueprintCaptureManager {
         /** 当前 cell 覆盖的区块列（每换一格重算，用来与 {@link #activeColumns} 做差分）。 */
         private final Set<Long> cellColumns = new HashSet<Long>();
 
-        private enum CapturePhase { OBSERVING, ENCODING, PUBLISHING }
+        private enum CapturePhase { OBSERVING, ENCODING, COMPLETING, PUBLISHING }
         private final JobLifecycle<CapturePhase> lifecycle = new JobLifecycle<CapturePhase>(CapturePhase.OBSERVING);
         private Result pendingResult;
         /** 发布成功后不重复发布；关闭临时件失败只重试清理。 */
@@ -359,6 +380,8 @@ public final class ServerBlueprintCaptureManager {
                 request.getOriginZ());
             // 采集口径由端口给出（平台侧＝创建扩展点；第三方可接管、无人接管才回落内置实现）
             source = environment.source(header);
+            rulesStamp = environment.rulesStamp();
+            encodingPolicy = ServerPlacementConfig.decodePolicy();
             runner = new BlueprintWorkRunner(new CaptureWorkPlan(header), new CaptureOperation());
             ByteArrayOutputStream headerBuffer = new ByteArrayOutputStream();
             QzbpBinaryCodec.writeLatestHeader(header, headerBuffer);
@@ -372,12 +395,22 @@ public final class ServerBlueprintCaptureManager {
                 request.getMinZ() >> 4,
                 request.getMaxZ() >> 4,
                 System::currentTimeMillis);
-            shards = ShardStore.create(
-                environment.shardDirectory(),
-                ShardPlan.of(header.getCellCount(), cellsPerShard),
-                headerBytes);
+            ShardPlan plan = ShardPlan.of(header.getCellCount(), cellsPerShard);
+            storageCost = ShardStore.retainedCost(plan, headerBytes.length);
+            STAGES.configure(ServerPlacementConfig.getStageTasks(), ServerPlacementConfig.getStageRetainedBytes());
+            stages = STAGES.open(lifecycle.state().id(), request.getBlueprintId(), 3);
+            storeLease = stages.reserveStore(storageCost, ServerPlacementConfig.getStageRetainedBytes());
+            if (storeLease == null) { stages.close(); throw new IOException("Capture storage stage is backpressured"); }
+            try {
+                shards = ShardStore.create(environment.shardDirectory(), plan, headerBytes);
+                storeLease.bind(shards);
+            } catch (IOException | RuntimeException failure) {
+                stages.close();
+                throw failure;
+            }
             lifecycle.retainResponsibility("capture-columns");
             lifecycle.retainResponsibility("capture-shards");
+            lifecycle.retainResponsibility("capture-stages");
         }
 
         void step(CellWorkBudget work) {
@@ -396,6 +429,12 @@ public final class ServerBlueprintCaptureManager {
             if (lifecycle.isPaused()) return;
             if (lifecycle.state().lifecycle() == JobState.Lifecycle.CREATED) lifecycle.start();
             try {
+                STAGES.configure(ServerPlacementConfig.getStageTasks(), ServerPlacementConfig.getStageRetainedBytes());
+                if (!rulesStamp.equals(environment.rulesStamp())
+                    || (encodingTicket != null && cellByteLimit > ServerPlacementConfig.getStageCellBytes())) {
+                    finish(Result.failure(Status.CAPTURE_FAILED));
+                    return;
+                }
                 Status scopeFailure = environment.scopeFailure();
                 if (scopeFailure != null) {
                     finish(Result.failure(scopeFailure));
@@ -406,9 +445,7 @@ public final class ServerBlueprintCaptureManager {
                     supplyBudget = work;
                     supply.advance(ChunkSupplyLimits.fromConfig(), work);
                 }
-                // 穷尽分派：捕获侧只可能停在 SCANNING 或 ENCODING。写成 if/else 时，将来若有作业真的
-                // 停在 FINALIZING/TRANSFERRING，会被当成「再编码一格」静默做错事；这里让它当场炸成可解释的
-                // 终态（异常由下面的 catch 收成 CAPTURE_FAILED）
+                // 各阶段只消费所属的完成事实；发布及最终清理由 DRAINING 独占。
                 switch (lifecycle.state().phase()) {
                     case OBSERVING:
                         // 供给层按需登记，没有「预扫全选区」这一步——旧实现的 checkChunks() 要求所有区块
@@ -419,11 +456,11 @@ public final class ServerBlueprintCaptureManager {
                     case ENCODING:
                         advanceWork(work);
                         break;
+                    case COMPLETING:
+                        completeStore();
+                        break;
                     default:
-                        // 今天不可达（捕获侧只停在 SCANNING/ENCODING）。**注意口径**：独立审查实测，这条
-                        // default 既不产生编译期提醒（javac 对新增枚举常量不报警），今天也没有用例能观测到
-                        // ——退回 if/else 全仓照样全绿。它的价值只在「将来真的停到新阶段时炸成可解释终态」
-                        // 这一条，别把它当成当前行为的防线。
+                        // PUBLISHING 由 DRAINING 处理，普通推进不得回到发布阶段。
                         throw new IllegalStateException("Unhandled capture stage: " + lifecycle.state().phase());
                 }
             } catch (IOException | RuntimeException | LinkageError failure) {
@@ -439,21 +476,52 @@ public final class ServerBlueprintCaptureManager {
                 QzArchitect.LOG.error("Could not advance capture work", result.failure());
                 finish(Result.failure(Status.CAPTURE_FAILED));
             } else if (result.kind() == WorkAdvance.Kind.PLAN_COMPLETE) {
-                shards.complete();
-                finish(Result.success(headerBytes));
+                lifecycle.phase(CapturePhase.COMPLETING);
+                continueThisTick = true;
             } else {
                 continueThisTick = result.kind() == WorkAdvance.Kind.SLICE_COMPLETE
                     || result.kind() == WorkAdvance.Kind.YIELDED;
             }
         }
 
+        private void completeStore() throws IOException {
+            if (ioTicket == null) {
+                if (storageCost > ServerPlacementConfig.getStageRetainedBytes()) throw new IOException("Storage exceeds stage budget");
+                ioTicket = stages.complete(header.getCellCount(), rulesStamp, shards, ServerPlacementConfig.getStageRetainedBytes());
+                lifecycle.waiting(ioTicket == null ? JobState.Waiting.BACKPRESSURE : JobState.Waiting.IO);
+                return;
+            }
+            StageExecutor.Completion<StageExecutor.Receipt> receipt = stages.receive(ioTicket, header.getCellCount(), rulesStamp);
+            if (receipt == null) { lifecycle.waiting(JobState.Waiting.IO); return; }
+            ioTicket.close(); ioTicket = null;
+            if (!receipt.succeeded()) throw new IOException("Could not complete capture shards", receipt.failure());
+            finish(Result.success(headerBytes));
+        }
+
         private final class CaptureOperation implements WorkOperation {
             @Override public void enter(WorkSlice slice) {
-                activateCellColumns(slice);
-                cellCapture = source.beginCell(slice.ordinal());
+                // 取得任务/字节/完成槽后再建立累积；背压时 enter 不读取世界。
+                cellCapture = null;
             }
 
-            @Override public WorkAdvance prepare(WorkSlice slice) {
+            @Override public WorkAdvance prepare(WorkSlice slice) throws IOException {
+                if (encodingTicket == null && ioTicket == null) {
+                    cellByteLimit = ServerPlacementConfig.getStageCellBytes();
+                    long byteLimit = ServerPlacementConfig.getStageRetainedBytes();
+                    if (Math.addExact(storageCost, Math.multiplyExact(8L, cellByteLimit)) > byteLimit) {
+                        throw new IOException("Single cell and storage cannot fit the stage working set");
+                    }
+                    encodingTicket = stages.reserveEncoding(slice.ordinal(), rulesStamp, cellByteLimit,
+                        cellByteLimit, encodingPolicy, byteLimit);
+                    if (encodingTicket == null) {
+                        lifecycle.waiting(JobState.Waiting.BACKPRESSURE);
+                        return WorkAdvance.waiting(WorkAdvance.Wait.BACKPRESSURE);
+                    }
+                    activateCellColumns(slice);
+                    cellCapture = source.beginCell(slice.ordinal(), cellByteLimit);
+                }
+                // 完整输入冻结后不再持有世界列；在途阶段只等待邮箱，不复读世界。
+                if (encodingSubmitted || ioTicket != null) return WorkAdvance.advanced();
                 noteGeneration();
                 for (ChunkSupply.Demand demand : activeColumns.values()) {
                     if (supply.availability(demand) == ChunkSupply.Conclusion.FAILED) {
@@ -470,21 +538,49 @@ public final class ServerBlueprintCaptureManager {
             }
 
             @Override public WorkAdvance advance(WorkSlice slice, ExecutionBudget budget) throws IOException {
-                if (!cellCapture.isComplete()) {
+                if (!encodingSubmitted && !cellCapture.isComplete()) {
                     cellCapture.advance();
                     return WorkAdvance.advanced();
                 }
-                // 完整 cell 是编码叶子的不可抢占边界；以后可在这里接有界 IO 完成回执。
-                ByteArrayOutputStream cellBytes = new ByteArrayOutputStream();
-                QzbpBinaryCodec.writeLatestCell(header, slice.ordinal(), cellCapture.result(), cellBytes,
-                    ServerPlacementConfig.decodePolicy());
-                shards.appendCell(slice.ordinal(), cellBytes.toByteArray());
-                return WorkAdvance.sliceComplete();
+                if (!encodingSubmitted) {
+                    stages.encode(encodingTicket, header, cellCapture.result());
+                    encodingSubmitted = true;
+                    cellCapture = null;
+                    releaseActiveColumns();
+                    lifecycle.waiting(JobState.Waiting.IO);
+                    return WorkAdvance.waiting(WorkAdvance.Wait.BACKPRESSURE);
+                }
+                if (ioTicket != null) {
+                    StageExecutor.Completion<StageExecutor.Receipt> receipt = stages.receive(ioTicket, slice.ordinal(), rulesStamp);
+                    if (receipt == null) { lifecycle.waiting(JobState.Waiting.IO); return WorkAdvance.waiting(WorkAdvance.Wait.IO); }
+                    ioTicket.close(); ioTicket = null;
+                    if (!receipt.succeeded()) throw new IOException("Could not append captured cell", receipt.failure());
+                    lifecycle.waiting(JobState.Waiting.NONE);
+                    return WorkAdvance.sliceComplete();
+                }
+                if (encoded == null) {
+                    encoded = stages.receive(encodingTicket, slice.ordinal(), rulesStamp);
+                    if (encoded == null) { lifecycle.waiting(JobState.Waiting.IO); return WorkAdvance.waiting(WorkAdvance.Wait.IO); }
+                    if (!encoded.succeeded()) throw new IOException("Could not encode captured cell", encoded.failure());
+                    stages.retainOnlyResult(encodingTicket);
+                }
+                long byteLimit = ServerPlacementConfig.getStageRetainedBytes();
+                if (Math.addExact(storageCost, 2L * encoded.value().size()) > byteLimit) {
+                    throw new IOException("Encoded cell cannot fit the IO stage working set");
+                }
+                ioTicket = stages.append(slice.ordinal(), rulesStamp, shards, encoded.value(), byteLimit);
+                if (ioTicket == null) { lifecycle.waiting(JobState.Waiting.BACKPRESSURE); return WorkAdvance.waiting(WorkAdvance.Wait.BACKPRESSURE); }
+                encodingTicket.close(); encodingTicket = null;
+                // IO 已接管独立字节引用并计费，释放纯结果的邮箱所有权。
+                encoded = null;
+                lifecycle.waiting(JobState.Waiting.IO);
+                return WorkAdvance.waiting(WorkAdvance.Wait.BACKPRESSURE);
             }
 
             @Override public void release(WorkSlice slice) {
                 cellCapture = null;
-                // 相邻 cell 共享列由下一片 enter 差分交接，末片及中止由 job 的 DRAINING 统一释放。
+                encodingSubmitted = false;
+                // 完整输入交给worker前已释放世界列；下一片重新复检和登记。
             }
         }
 
@@ -619,9 +715,11 @@ public final class ServerBlueprintCaptureManager {
         /** 只有各项清理成功才撤销对应责任；失败后下一 tick 继续，不能先宣布取消或失败。 */
         private void drain() {
             try {
+                boolean success = lifecycle.state().terminalIntent() == JobState.TerminalIntent.SUCCEEDED;
+                // 取消/失败先封派发；即使世界列释放暂时失败，串行存储清理也有独立预留责任继续执行。
+                if (!success) stages.close();
                 releaseActiveColumns();
                 lifecycle.releaseResponsibility("capture-columns");
-                boolean success = lifecycle.state().terminalIntent() == JobState.TerminalIntent.SUCCEEDED;
                 if (success) {
                     lifecycle.phase(CapturePhase.PUBLISHING);
                     lifecycle.lockTermination();
@@ -636,10 +734,16 @@ public final class ServerBlueprintCaptureManager {
                         }
                     }
                 }
-                shards.close();
+                stages.close();
+                cellCapture = null; encoded = null; encodingTicket = null; ioTicket = null;
+                if (!storeLease.isClosed() || stages.hasOutstanding()) {
+                    if (storeLease.closeFailure() != null) lifecycle.cleanupFailed(storeLease.closeFailure().toString());
+                    return;
+                }
                 lifecycle.releaseResponsibility("capture-shards");
+                lifecycle.releaseResponsibility("capture-stages");
                 lifecycle.completeDrain();
-            } catch (IOException | RuntimeException | LinkageError failure) {
+            } catch (RuntimeException | LinkageError failure) {
                 lifecycle.cleanupFailed(failure.toString());
                 QzArchitect.LOG.warn("Capture remains draining until owned resources are released", failure);
                 return;

@@ -63,6 +63,9 @@ public final class ServerPlacementConfig {
     public static final int DEFAULT_CHUNKS_PER_TICK = 8;
     /** 每 tick 全部放置相关任务共用的协作时间预算（毫秒），不是硬抢占时限。 */
     public static final int DEFAULT_PLACEMENT_BUDGET_MILLIS = 10;
+    public static final int DEFAULT_STAGE_TASKS = 8;
+    public static final int DEFAULT_STAGE_CELL_BYTES = 16 * 1024 * 1024;
+    public static final long DEFAULT_STAGE_RETAINED_BYTES = 256L * 1024L * 1024L;
     /** 本作业同时持有的「自己加载的」区块上限默认值（逻辑记账，不含世界原本加载的）。 */
     public static final int DEFAULT_MAX_RESIDENT_CHUNKS = 256;
     /** 单条区块需求从提出到必须给出结论的上限默认值（毫秒）。 */
@@ -117,6 +120,12 @@ public final class ServerPlacementConfig {
     private static volatile int cellsPerShard = DEFAULT_CELLS_PER_SHARD;
     private static volatile int chunksPerTick = DEFAULT_CHUNKS_PER_TICK;
     private static volatile int placementBudgetMillis = DEFAULT_PLACEMENT_BUDGET_MILLIS;
+    private static volatile int stageTasks = DEFAULT_STAGE_TASKS;
+    private static volatile int stageCellBytes = DEFAULT_STAGE_CELL_BYTES;
+    private static volatile long stageRetainedBytes = DEFAULT_STAGE_RETAINED_BYTES;
+    public static int getStageTasks() { return stageTasks; }
+    public static int getStageCellBytes() { return stageCellBytes; }
+    public static long getStageRetainedBytes() { return stageRetainedBytes; }
     private static volatile int maxResidentChunks = DEFAULT_MAX_RESIDENT_CHUNKS;
     private static volatile long chunkLoadTimeoutMillis = DEFAULT_CHUNK_LOAD_TIMEOUT_MILLIS;
     private static volatile int chunkLoadRetries = DEFAULT_CHUNK_LOAD_RETRIES;
@@ -152,6 +161,9 @@ public final class ServerPlacementConfig {
      * {@code ServerConfigMutationService} 的 set/reload 成功路径。</p>
      */
     public static void reload() {
+        stageTasks = intOrDefault(QzArchitectConfigSchema.STAGE_TASKS, DEFAULT_STAGE_TASKS);
+        stageCellBytes = intOrDefault(QzArchitectConfigSchema.STAGE_CELL_BYTES, DEFAULT_STAGE_CELL_BYTES);
+        stageRetainedBytes = longOrDefault(QzArchitectConfigSchema.STAGE_RETAINED_BYTES, DEFAULT_STAGE_RETAINED_BYTES);
         maxQzbpBytes = intOrDefault(QzArchitectConfigSchema.MAX_QZBP_BYTES, DEFAULT_MAX_QZBP_BYTES);
         maxNbtDepth = intOrDefault(QzArchitectConfigSchema.MAX_NBT_DEPTH, DEFAULT_MAX_NBT_DEPTH);
         cellsPerShard = intOrDefault(QzArchitectConfigSchema.CELLS_PER_SHARD, DEFAULT_CELLS_PER_SHARD);

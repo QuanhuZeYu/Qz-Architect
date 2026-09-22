@@ -56,6 +56,8 @@ public final class BlueprintLibrary {
     private static final String STAGING_PREFIX = ".staging-";
 
     private final Path root;
+    private final Thread owner = Thread.currentThread();
+    private final Object publicationScope = new Object();
     private final Map<String, BlueprintEntry> entries = new LinkedHashMap<String, BlueprintEntry>();
 
     private BlueprintLibrary(Path root) {
@@ -168,31 +170,83 @@ public final class BlueprintLibrary {
      * @throws IOException 落盘失败，或 id 已存在（覆盖既有蓝图不在本轮语义内）
      */
     public BlueprintEntry store(BlueprintMetadata metadata, ShardStore shards) throws IOException {
+        return acceptStore(prepareStore(metadata).publish(shards));
+    }
+
+    /**
+     * owner 只冻结发布元数据并检查当前索引，不执行文件 IO，也不接管片存储。
+     * 返回值不持有库或索引；可信执行域可把它与已完成存储的独占借用一起交给串行 IO。
+     * 接纳发布任务后应锁定取消，目录发布成功后的档案不属于取消清理对象。
+     */
+    public PreparedStore prepareStore(BlueprintMetadata metadata) throws IOException {
+        requirePublicationOwner();
         Objects.requireNonNull(metadata, "metadata");
-        Objects.requireNonNull(shards, "shards");
-        String id = metadata.id();
-        if (entries.containsKey(id) || Files.exists(root.resolve(id))) {
-            throw new IOException("Blueprint id is already stored: " + id);
+        if (entries.containsKey(metadata.id())) {
+            throw new IOException("Blueprint id is already stored: " + metadata.id());
         }
-        BlueprintEntry entry = BlueprintEntry.of(
-            metadata, shards.shardCount(), shards.overallDigest(), shards.totalBytes(), shards.headerBytes());
-        Files.createDirectories(root);
-        Path staging = Files.createTempDirectory(root, STAGING_PREFIX);
-        boolean moved = false;
-        try {
-            for (int shard = 0; shard < entry.shardCount(); shard++) {
-                Files.write(staging.resolve(shardFileName(shard)), shards.readShardFrame(shard));
-            }
-            Files.write(staging.resolve(META_FILE), renderMeta(entry).getBytes(StandardCharsets.UTF_8));
-            move(staging, root.resolve(id));
-            moved = true;
-        } finally {
-            if (!moved) {
-                deleteQuietly(staging);
-            }
+        return new PreparedStore(root, publicationScope, metadata);
+    }
+
+    /**
+     * owner 接纳已落盘事实，无文件 IO。旧库实例的回执不能写入当前索引；
+     * 重复回执不覆盖其后刷新或可见性变更产生的新条目。丢失回执可由目录扫描恢复。
+     */
+    public BlueprintEntry acceptStore(StoreReceipt receipt) {
+        requirePublicationOwner();
+        Objects.requireNonNull(receipt, "receipt");
+        if (receipt.scope != publicationScope) throw new IllegalArgumentException("Foreign library publication receipt");
+        BlueprintEntry current = entries.get(receipt.entry.id());
+        if (current != null) return current;
+        entries.put(receipt.entry.id(), receipt.entry);
+        return receipt.entry;
+    }
+
+    private void requirePublicationOwner() {
+        if (Thread.currentThread() != owner) throw new IllegalStateException("Library publication has another owner");
+    }
+
+    /** 唯一文件发布回执：只带不可变条目和归属身份，不携带库或可关闭的已发布档案。 */
+    public static final class StoreReceipt {
+        private final Object scope;
+        private final BlueprintEntry entry;
+        private StoreReceipt(Object scope, BlueprintEntry entry) { this.scope = scope; this.entry = entry; }
+        public BlueprintEntry entry() { return entry; }
+    }
+
+    /**
+     * 内置文件发布操作。输入元数据不可变，原子派发位只阻止重复文件效果，不控制业务生命周期。
+     * publish 同步借用存储到返回；调用者负责串行独占，不能同时关闭或追加该存储。
+     */
+    public static final class PreparedStore {
+        private final Path root;
+        private final Object scope;
+        private final BlueprintMetadata metadata;
+        private final java.util.concurrent.atomic.AtomicBoolean started = new java.util.concurrent.atomic.AtomicBoolean();
+        private PreparedStore(Path root, Object scope, BlueprintMetadata metadata) {
+            this.root = root; this.scope = scope; this.metadata = metadata;
         }
-        entries.put(id, entry);
-        return entry;
+        public StoreReceipt publish(ShardStore shards) throws IOException {
+            Objects.requireNonNull(shards, "shards");
+            if (!started.compareAndSet(false, true)) throw new IllegalStateException("Publication already dispatched");
+            String id = metadata.id();
+            if (Files.exists(root.resolve(id))) throw new IOException("Blueprint id is already stored: " + id);
+            BlueprintEntry entry = BlueprintEntry.of(
+                metadata, shards.shardCount(), shards.overallDigest(), shards.totalBytes(), shards.headerBytes());
+            Files.createDirectories(root);
+            Path staging = Files.createTempDirectory(root, STAGING_PREFIX);
+            boolean moved = false;
+            try {
+                for (int shard = 0; shard < entry.shardCount(); shard++) {
+                    Files.write(staging.resolve(shardFileName(shard)), shards.readShardFrame(shard));
+                }
+                Files.write(staging.resolve(META_FILE), renderMeta(entry).getBytes(StandardCharsets.UTF_8));
+                move(staging, root.resolve(id));
+                moved = true;
+            } finally {
+                if (!moved) deleteQuietly(staging);
+            }
+            return new StoreReceipt(scope, entry);
+        }
     }
 
     /**

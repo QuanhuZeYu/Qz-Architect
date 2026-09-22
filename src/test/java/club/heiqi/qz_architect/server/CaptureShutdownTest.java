@@ -22,12 +22,24 @@ import club.heiqi.qz_architect.server.ServerBlueprintCaptureManager.Environment;
 
 /** 停机入口必须保留真实释放失败的作业，重试不能覆盖已经受理的取消。 */
 public class CaptureShutdownTest {
+    private static void awaitStopped(ServerBlueprintCaptureManager manager) {
+        long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(5L);
+        do {
+            manager.onServerStopping();
+            if (manager.scheduledJob() == null) return;
+            java.util.concurrent.locks.LockSupport.parkNanos(1_000_000L);
+        } while (System.nanoTime() < deadline);
+        Assert.assertNull(manager.scheduledJob());
+    }
     @Test
     public void shutdownRetainsUnsettledOwnerAndRetriesWithoutChangingCancellation() throws Exception {
         Path directory = Files.createTempDirectory("capture-shutdown");
         AtomicBoolean cancelled = new AtomicBoolean();
         AtomicBoolean rejectRelease = new AtomicBoolean(true);
         int[] held = { 0 };
+        java.util.concurrent.atomic.AtomicReference<CellWorkBudget> currentWork = new java.util.concurrent.atomic.AtomicReference<CellWorkBudget>();
+        Field deadline = CellWorkBudget.class.getDeclaredField("deadline");
+        deadline.setAccessible(true);
         ChunkSupplyPlatform platform = new ChunkSupplyPlatform() {
             public boolean providerAvailable() { return true; }
             public boolean loaded(int x, int z) { return true; }
@@ -46,7 +58,11 @@ public class CaptureShutdownTest {
             public Status scopeFailure() { return null; }
             public ChunkSupplyPlatform chunkSupplyPlatform() { return platform; }
             public club.heiqi.qz_architect.blueprint.capture.DenseBlueprintCellSource source(BlueprintHeader header) {
-                return CaptureTestSources.cells(header, (x, y, z) -> BlueprintState.empty());
+                return CaptureTestSources.cells(header, (x, y, z) -> {
+                    try { deadline.setLong(currentWork.get(), System.nanoTime()); }
+                    catch (IllegalAccessException failure) { throw new AssertionError(failure); }
+                    return BlueprintState.empty();
+                });
             }
             public Path shardDirectory() { return directory; }
             public void publish(ShardStore shards) { Assert.fail("Cancelled capture cannot publish"); }
@@ -62,7 +78,11 @@ public class CaptureShutdownTest {
         active.setAccessible(true);
         active.set(manager, job);
         try {
-            for (int i = 0; i < 8 && held[0] == 0; i++) job.step(PlacementJobTest.tickBudget());
+            for (int i = 0; i < 8 && held[0] == 0; i++) {
+                CellWorkBudget work = PlacementJobTest.tickBudget();
+                currentWork.set(work);
+                job.step(work);
+            }
             Assert.assertTrue("必须先持有真实供给需求", held[0] > 0);
             cancelled.set(true);
             job.step(PlacementJobTest.tickBudget());
@@ -71,13 +91,13 @@ public class CaptureShutdownTest {
             Assert.assertSame("清理失败不得清空所有者", job, active.get(manager));
             Assert.assertEquals(JobState.Lifecycle.DRAINING, job.stage());
             rejectRelease.set(false);
-            manager.onServerStopping();
+            awaitStopped(manager);
             Assert.assertNull(active.get(manager));
             Assert.assertEquals(JobState.Lifecycle.CANCELLED, job.stage());
             Assert.assertEquals(0, held[0]);
         } finally {
             rejectRelease.set(false);
-            manager.onServerStopping();
+            awaitStopped(manager);
             Path root = directory.resolve(".qz-architect-temporary");
             if (Files.exists(root)) Files.delete(root);
             Files.delete(directory);

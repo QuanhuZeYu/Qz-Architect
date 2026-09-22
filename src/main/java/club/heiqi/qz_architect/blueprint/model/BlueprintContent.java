@@ -33,6 +33,8 @@ public final class BlueprintContent {
     public BlueprintState getState() { return state; }
     public SchemaRef getSchema() { return state.getSchema(); }
     public ComponentData[] getComponents() { return components.clone(); }
+    public int getComponentCount() { return components.length; }
+    public ComponentData getComponentAt(int index) { return components[index]; }
     public ComponentData getComponent(ContentId id) {
         Objects.requireNonNull(id, "id");
         for (ComponentData component : components) if (component.getId().equals(id)) return component;

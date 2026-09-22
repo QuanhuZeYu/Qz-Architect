@@ -92,6 +92,9 @@ public final class QzArchitectConfigSchema {
     public static final String CHUNKS_PER_TICK = "chunksPerTick";
     /** 每 tick 共享协作预算（整数毫秒）；单格与有限组不可抢占，允许超时后让出。 */
     public static final String PLACEMENT_BUDGET_MILLIS = "placementBudgetMillis";
+    public static final String STAGE_TASKS = "stageTasks";
+    public static final String STAGE_CELL_BYTES = "stageCellBytes";
+    public static final String STAGE_RETAINED_BYTES = "stageRetainedBytes";
     /**
      * 区块供给层的<b>持有限额</b>键：一个蓝图作业最多同时持有多少个「自己加载的」区块。
      *
@@ -144,6 +147,7 @@ public final class QzArchitectConfigSchema {
         CELLS_PER_SHARD,
         CHUNKS_PER_TICK,
         PLACEMENT_BUDGET_MILLIS,
+        STAGE_TASKS, STAGE_CELL_BYTES, STAGE_RETAINED_BYTES,
         MAX_RESIDENT_CHUNKS,
         CHUNK_LOAD_TIMEOUT_MILLIS,
         CHUNK_LOAD_RETRIES,
@@ -174,6 +178,9 @@ public final class QzArchitectConfigSchema {
         ranges.put(CELLS_PER_SHARD, new Range(MIN_VALUE, INT_MAX));
         ranges.put(CHUNKS_PER_TICK, new Range(MIN_VALUE, INT_MAX));
         ranges.put(PLACEMENT_BUDGET_MILLIS, new Range(MIN_VALUE, INT_MAX));
+        ranges.put(STAGE_TASKS, new Range(3, 1024));
+        ranges.put(STAGE_CELL_BYTES, new Range(262144, INT_MAX));
+        ranges.put(STAGE_RETAINED_BYTES, new Range(2097152, Long.MAX_VALUE));
         ranges.put(MAX_RESIDENT_CHUNKS, new Range(MIN_VALUE, INT_MAX));
         ranges.put(CHUNK_LOAD_TIMEOUT_MILLIS, new Range(MIN_VALUE, Long.MAX_VALUE));
         ranges.put(CHUNK_LOAD_RETRIES, new Range(MIN_VALUE, INT_MAX));
@@ -307,6 +314,21 @@ public final class QzArchitectConfigSchema {
                     .helper("捕获传输的片上界：每片最多承载多少个 cell（每个 cell = 16×16×16 cube），默认 64；"
                             + "片越小单次重传越便宜、往返次数越多，是运行态可调旋钮，改后立即生效；"
                             + "取值受 int 域限制，超 2147483647 会被拒绝")
+                    .build()
+                .integer(STAGE_TASKS)
+                    .defaultValue(Long.valueOf(ServerPlacementConfig.DEFAULT_STAGE_TASKS))
+                    .label(STAGE_TASKS)
+                    .helper("异步阶段全局任务及完成槽上限，3..1024；含清理专用槽，收紧不撤销在途责任")
+                    .build()
+                .integer(STAGE_CELL_BYTES)
+                    .defaultValue(Long.valueOf(ServerPlacementConfig.DEFAULT_STAGE_CELL_BYTES))
+                    .label(STAGE_CELL_BYTES)
+                    .helper("单cell输入逻辑成本和编码结果的各自字节上限；超大cell明确失败，不永久背压；后续派发读取新值")
+                    .build()
+                .integer(STAGE_RETAINED_BYTES)
+                    .defaultValue(Long.valueOf(ServerPlacementConfig.DEFAULT_STAGE_RETAINED_BYTES))
+                    .label(STAGE_RETAINED_BYTES)
+                    .helper("全局与每作业阶段保留字节预算，包含输入副本、编码扩容/结果及片索引；需能容纳8倍单cell预算及索引")
                     .build()
                 .integer(PLACEMENT_BUDGET_MILLIS)
                     .defaultValue(Long.valueOf(ServerPlacementConfig.DEFAULT_PLACEMENT_BUDGET_MILLIS))

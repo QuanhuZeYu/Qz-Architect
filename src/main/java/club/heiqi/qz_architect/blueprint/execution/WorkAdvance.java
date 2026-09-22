@@ -5,7 +5,7 @@ import java.util.Objects;
 /** 一次推进的事实，不是业务生命周期；计划结束也不代表结算或发布成功。 */
 public final class WorkAdvance {
     public enum Kind { ADVANCED, YIELDED, WAITING, SLICE_COMPLETE, PLAN_COMPLETE, FAILED }
-    public enum Wait { NONE, BUDGET, RESOURCE, BACKPRESSURE, BUSINESS }
+    public enum Wait { NONE, BUDGET, RESOURCE, BACKPRESSURE, IO, BUSINESS }
     private final Kind kind;
     private final Wait waiting;
     private final Throwable failure;

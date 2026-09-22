@@ -72,6 +72,7 @@ public class CaptureJobTest {
         /** 真正发起过的区块加载：同一列被加载多次就是「中途释放过」的证据（第 78 路 M1）。 */
         private final List<Long> loadCalls = new ArrayList<Long>();
         private int sourceReads;
+        private final Thread owner = Thread.currentThread();
         private Runnable afterSourceRead;
         private Status scopeFailure;
         private BlueprintHeader sourceHeader;
@@ -167,6 +168,7 @@ public class CaptureJobTest {
         public club.heiqi.qz_architect.blueprint.capture.DenseBlueprintCellSource source(BlueprintHeader header) {
             sourceHeader = header;
             return club.heiqi.qz_architect.blueprint.capture.CaptureTestSources.cells(header, (x, y, z) -> {
+                org.junit.Assert.assertSame("世界观察不得下放worker", owner, Thread.currentThread());
                 sourceReads++;
                 if (afterSourceRead != null) afterSourceRead.run();
                 return BlueprintState.empty();
@@ -225,7 +227,7 @@ public class CaptureJobTest {
         Recorder recorder = new Recorder();
         CaptureJob job = new CaptureJob(request(16), 64, () -> false, recorder, environment);
 
-        drive(job, 64);
+        drive(job);
 
         assertEquals("真实作业必须以 DONE 终结", JobState.Lifecycle.SUCCEEDED, job.stage());
         assertEquals("完成回调必须恰好触发一次", 1, recorder.calls);
@@ -260,7 +262,7 @@ public class CaptureJobTest {
         Recorder recorder = new Recorder();
         CaptureJob job = new CaptureJob(request(32), 3, () -> false, recorder, environment);
 
-        drive(job, 64);
+        drive(job);
 
         assertEquals(Status.SUCCESS, recorder.result.getStatus());
         assertEquals("完整 cell 分片应全部进入发布端", 3, environment.publishedFrames.size());
@@ -282,7 +284,7 @@ public class CaptureJobTest {
 
         // 编码期这一格要读的区块变得拿不到：供给层重试耗尽后才失败，且失败必须带位置与精确原因
         environment.unreachableChunks.add(Long.valueOf(key(0, 0)));
-        drive(job, 8);
+        drive(job);
 
         assertEquals(JobState.Lifecycle.FAILED, job.stage());
         assertEquals(Status.CHUNK_READ_FAILED, recorder.result.getStatus());
@@ -315,7 +317,7 @@ public class CaptureJobTest {
         // 只让「跨出去的那一块」拿不到：正确的范围检查会登记它，少查一格的实现登记不到
         environment.unreachableChunks.add(Long.valueOf(key(1, 1)));
         int readsBefore = environment.sourceReads;
-        drive(job, 8);
+        drive(job);
 
         assertEquals(JobState.Lifecycle.FAILED, job.stage());
         assertEquals(Status.CHUNK_READ_FAILED, recorder.result.getStatus());
@@ -345,7 +347,7 @@ public class CaptureJobTest {
 
         environment.unreachableChunks.add(Long.valueOf(key(0, 0)));
         int readsBefore = environment.sourceReads;
-        drive(job, 8);
+        drive(job);
 
         assertEquals(JobState.Lifecycle.FAILED, job.stage());
         assertEquals(Status.CHUNK_READ_FAILED, recorder.result.getStatus());
@@ -386,7 +388,7 @@ public class CaptureJobTest {
         Recorder recorder = new Recorder();
         CaptureJob job = new CaptureJob(request(16), 64, () -> false, recorder, environment);
 
-        drive(job, 8);
+        drive(job);
 
         assertEquals(JobState.Lifecycle.FAILED, job.stage());
         assertEquals(Status.CHUNK_READ_FAILED, recorder.result.getStatus());
@@ -405,7 +407,7 @@ public class CaptureJobTest {
         StubEnvironment success = new StubEnvironment();
         success.chunksPreloaded = false;
         Recorder successRecorder = new Recorder();
-        drive(new CaptureJob(request(16), 64, () -> false, successRecorder, success), 32);
+        drive(new CaptureJob(request(16), 64, () -> false, successRecorder, success));
         assertEquals(Status.SUCCESS, successRecorder.result.getStatus());
         assertFalse("成功路径不得留下未释放的区块列", success.unloadCalls.isEmpty());
 
@@ -431,6 +433,7 @@ public class CaptureJobTest {
         cancelledFlag.set(true);
         job.step(PlacementJobTest.tickBudget());
 
+        drive(job);
         assertEquals(JobState.Lifecycle.CANCELLED, job.stage());
         assertFalse("取消路径也必须释放还持有的区块列", cancelled.unloadCalls.isEmpty());
     }
@@ -447,7 +450,7 @@ public class CaptureJobTest {
         StubEnvironment environment = new StubEnvironment();
         environment.chunksPreloaded = false;
         Recorder recorder = new Recorder();
-        drive(new CaptureJob(request(32), 64, () -> false, recorder, environment), 64);
+        drive(new CaptureJob(request(32), 64, () -> false, recorder, environment));
 
         assertEquals(Status.SUCCESS, recorder.result.getStatus());
         assertTrue("作业中途必须释放不再需要的列（32³ 只覆盖 4 个区块列，重复加载就是释放真的发生过的证据），"
@@ -488,7 +491,7 @@ public class CaptureJobTest {
             later.getTotal(), later.getReady() + later.getLoading() + later.getWaiting());
         assertTrue("已读格数不得倒退", later.getCellsDone() >= 0L);
 
-        drive(job, 64);
+        drive(job);
         assertEquals(Status.SUCCESS, recorder.result.getStatus());
         SupplyProgress done = job.supplyProgress();
         assertEquals("跑完之后每个区块列都必须计进「已加载」", done.getTotal(), done.getReady());
@@ -512,7 +515,7 @@ public class CaptureJobTest {
         CaptureJob job = new CaptureJob(request(16), 64, () -> false, recorder, environment);
 
         assertEquals(SupplyStage.READING_EXISTING, job.supplyProgress().getStage());
-        drive(job, 16);
+        drive(job);
 
         assertEquals(Status.SUCCESS, recorder.result.getStatus());
         assertTrue("生成过地形之后必须报「生成新地形」",
@@ -537,7 +540,7 @@ public class CaptureJobTest {
         Recorder recorder = new Recorder();
         CaptureJob job = new CaptureJob(request(16), 64, () -> false, recorder, environment);
 
-        drive(job, 8);
+        drive(job);
 
         assertEquals(JobState.Lifecycle.FAILED, job.stage());
         assertEquals(Status.CHUNK_UNLOADED, recorder.result.getStatus());
@@ -551,7 +554,7 @@ public class CaptureJobTest {
         Recorder recorder = new Recorder();
         CaptureJob job = new CaptureJob(request(16), 64, () -> false, recorder, environment);
 
-        drive(job, 8);
+        drive(job);
 
         assertEquals(JobState.Lifecycle.FAILED, job.stage());
         assertEquals(Status.WORLD_CHANGED, recorder.result.getStatus());
@@ -570,8 +573,9 @@ public class CaptureJobTest {
         AtomicBoolean cancelled = new AtomicBoolean(true);
         CaptureJob job = new CaptureJob(request(16), 64, cancelled::get, recorder, environment);
 
-        drive(job, 8);
+        drive(job);
 
+        drive(job);
         assertEquals(JobState.Lifecycle.CANCELLED, job.stage());
         assertEquals("当前口径：取消不回报终态（留待协议批次）", 0, recorder.calls);
     }
@@ -594,7 +598,7 @@ public class CaptureJobTest {
             assertFalse(java.nio.file.Files.exists(environment.publishedTemporaryFile));
             throw new IllegalStateException("Observer rejected notification");
         }, environment);
-        drive(job, 64);
+        drive(job);
         job.step(PlacementJobTest.tickBudget());
         assertEquals(JobState.Lifecycle.SUCCEEDED, job.stage());
         assertEquals(1, calls[0]);
@@ -608,7 +612,7 @@ public class CaptureJobTest {
         environment.rejectPublication = true;
         Recorder recorder = new Recorder();
         CaptureJob job = new CaptureJob(request(16), 64, () -> false, recorder, environment);
-        drive(job, 64);
+        drive(job);
         job.step(PlacementJobTest.tickBudget());
         assertEquals(JobState.Lifecycle.FAILED, job.stage());
         assertEquals(Status.CAPTURE_FAILED, recorder.result.getStatus());
@@ -639,17 +643,20 @@ public class CaptureJobTest {
         assertEquals("不完整 cell 不计入已编码进度", 0L, job.supplyProgress().getCellsDone());
         assertEquals(0, environment.publications);
         environment.afterSourceRead = null;
-        drive(job, 64);
+        drive(job);
         assertEquals(Status.SUCCESS, recorder.result.getStatus());
         assertEquals("续跑必须从下一位置开始", CubicCell.VOLUME, environment.sourceReads);
         assertEquals(1, environment.publications);
     }
 
     /** 推着真实作业跑到终态；上限只用于防止「永远推进不了」把测试挂死。 */
-    private static void drive(CaptureJob job, int maxTicks) {
-        for (int tick = 0; tick < maxTicks && !job.stage().isTerminal(); tick++) {
+    private static void drive(CaptureJob job) {
+        long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(5L);
+        while (!job.stage().isTerminal() && System.nanoTime() < deadline) {
             job.step(PlacementJobTest.tickBudget());
+            java.util.concurrent.locks.LockSupport.parkNanos(1_000_000L);
         }
+        assertTrue("异步作业必须在测试期限内收敛", job.stage().isTerminal());
     }
 
     /** 起点不对齐 16 的 16³ 请求：世界范围 1..16，横跨区块 0 与 1（cell 会跨块）。 */

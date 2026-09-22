@@ -92,11 +92,23 @@ public class CapturePlatformWiringTest {
     private static void driveTick(ServerBlueprintCaptureManager manager, TickEvent.ServerTickEvent event) {
         ServerProjectionRegistry.getInstance().onServerTick(event);
         manager.onServerTick(event);
+        // 真实worker独立推进，测试驱动不得把连续空转当作异步已经完成。
+        java.util.concurrent.locks.LockSupport.parkNanos(2_000_000L);
+    }
+
+    private static void awaitStop(ServerBlueprintCaptureManager manager) {
+        long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(5L);
+        do {
+            manager.onServerStopping();
+            if (manager.scheduledJob() == null) return;
+            java.util.concurrent.locks.LockSupport.parkNanos(1_000_000L);
+        } while (System.nanoTime() < deadline);
+        assertNull("停机资源必须在测试期限内收敛", manager.scheduledJob());
     }
 
     @After
     public void clearActiveJob() {
-        ServerBlueprintCaptureManager.getInstance().onServerStopping();
+        awaitStop(ServerBlueprintCaptureManager.getInstance());
     }
 
     /**
@@ -205,12 +217,12 @@ public class CapturePlatformWiringTest {
     /**
      * <b>成功路径端到端</b>：注册生产内置适配器后，真实 {@code submit} 必须把作业推完成并交出可解码字节。
      *
-     * <p>顺带钉住两件事：① 扫描按 {@code CHUNKS_PER_TICK} 批量推进——审查实测该常量降到 4 仍能全绿，
-     * 所以本条实际上只把吞吐下限钉在「≥4 个区块/tick」（32³ ＝ 16 区块 ＋ 8 cell，上限 12 tick）；
-     * ② 终态后必须清空作业（再 tick 不二次回执）。</p>
+     * <p>编码及文件 IO 由真实工作线程推进，空转 tick 数不能约束工作线程何时获得调度。
+     * 用测试期限守住最终收敛，保留成功内容可解码及终态后不二次回执的断言；
+     * 区块供给配额由 ChunkSupply 的共享预算回归独立验证。</p>
      */
     @Test
-    public void registeredAdapterDrivesJobToSuccessWithinBoundedTicks() throws Exception {
+    public void registeredAdapterDrivesJobToSuccessWithinDeadline() throws Exception {
         CaptureRegistry registry = new CaptureRegistry();
         try {
             registry.publish();
@@ -222,17 +234,13 @@ public class CapturePlatformWiringTest {
             manager.submit(player, request, () -> false, recorder);
             assertEquals("受理后不得同步回执", 0, recorder.calls);
 
-            int ticks = 0;
-            while (recorder.calls == 0 && ticks < 64) {
+            long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(5L);
+            while (recorder.calls == 0 && System.nanoTime() < deadline) {
                 driveTick(manager, tick(TickEvent.Phase.START));
-                ticks++;
             }
 
+            assertEquals("异步捕获必须在测试期限内给出唯一回执", 1, recorder.calls);
             assertEquals(Status.SUCCESS, recorder.result.getStatus());
-            // 上限从 12 放宽到 20（批次 157）：按需供给下每换一批区块列要多花一个 tick——advance() 在
-            // 读取之前跑，本 tick 刚登记的需求要等下一 tick 才被加载。这条断言守的是「有界 tick 内完成」，
-            // 不是「和旧实现一样快」；实测 14。
-            assertTrue("32³（16 区块 + 8 cell）必须在上限 tick 内完成，实测 " + ticks, ticks <= 20);
 
             byte[] qzbp = assemble(player, manager, recorder.result.takeHeaderBytes());
             Blueprint decoded = QzbpCodec.read(
@@ -293,7 +301,7 @@ public class CapturePlatformWiringTest {
             manager.submit(validPlayer(), request(), () -> false, recorder);
             assertEquals("受理后不得同步回执", 0, recorder.calls);
 
-            manager.onServerStopping();
+            awaitStop(manager);
 
             assertEquals("停止必须回报终态", 1, recorder.calls);
             assertEquals(Status.CAPTURE_FAILED, recorder.result.getStatus());

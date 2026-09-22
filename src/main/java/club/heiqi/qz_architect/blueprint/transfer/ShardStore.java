@@ -10,7 +10,7 @@ import java.util.Objects;
 
 /**
  * 片存储：把逐 cell 的编码字节按 {@link ShardPlan} 切分，顺序落到<b>临时文件</b>，内存只保留片索引
- * （偏移 / 长度 / CRC32）与当前片缓冲。
+ * （偏移 / 长度 / CRC32）；完整 cell 直接串行写入文件，不保留跨 cell 片缓冲。
  *
  * <p><b>为什么落文件而不是内存</b>：设计稿 2.10 的验收判据之一是"服务端峰值内存与档案体积无关"。
  * 整份驻留（既有 {@code LimitedOutputStream} 路径）恰好违反这一条，而"当前片编码完即交网络层"又
@@ -37,7 +37,9 @@ public final class ShardStore implements Closeable {
     private final int[] lengths;
     private final long[] checksums;
 
-    private java.io.ByteArrayOutputStream currentBuffer = new java.io.ByteArrayOutputStream();
+    private final java.util.zip.CRC32 currentChecksum = new java.util.zip.CRC32();
+    private int currentLength;
+    private long currentOffset;
     private int currentShard = -1;
     private int writtenShards;
     private long totalBytes;
@@ -114,9 +116,18 @@ public final class ShardStore implements Closeable {
         if (shard != currentShard) {
             flushCurrentShard();
             currentShard = shard;
-            currentBuffer = new java.io.ByteArrayOutputStream();
+            currentOffset = handle.length();
+            currentLength = 0;
+            currentChecksum.reset();
         }
-        currentBuffer.write(cellBytes);
+        if (cellBytes.length > Integer.MAX_VALUE - currentLength) {
+            throw new IOException("Shard payload exceeds signed int frame capacity");
+        }
+        // 串行 IO 直接追加完整 cell；片界只保存索引/CRC，不累计多 cell 内存缓冲。
+        handle.seek(currentOffset + currentLength);
+        handle.write(cellBytes);
+        currentChecksum.update(cellBytes);
+        currentLength += cellBytes.length;
         digest.update(cellBytes, 0, cellBytes.length);
         totalBytes += cellBytes.length;
         appendedCells++;
@@ -146,6 +157,14 @@ public final class ShardStore implements Closeable {
         digestSnapshot = digest.digest();
         completed = true;
     }
+
+    /** 捕获侧在创建索引数组前将此成本计入独立存储租约；不是全蓝图内容缓存。 */
+    public static long retainedCost(ShardPlan plan, int headerLength) {
+        return Math.addExact(512L, Math.addExact(Math.multiplyExact(20L, plan.shardCount()),
+            Math.multiplyExact(2L, headerLength)));
+    }
+
+    public long retainedCost() { return retainedCost(plan, headerBytes.length); }
 
     /** @return 片数（空蓝图为 0） */
     public int shardCount() {
@@ -223,17 +242,12 @@ public final class ShardStore implements Closeable {
     }
 
     private void flushCurrentShard() throws IOException {
-        if (currentShard < 0 || currentBuffer.size() == 0) {
-            return;
-        }
-        byte[] payload = currentBuffer.toByteArray();
-        handle.seek(handle.length());
-        offsets[currentShard] = handle.getFilePointer();
-        lengths[currentShard] = payload.length;
-        checksums[currentShard] = ShardHeader.crc32(payload);
-        handle.write(payload);
+        if (currentShard < 0 || currentLength == 0) return;
+        offsets[currentShard] = currentOffset;
+        lengths[currentShard] = currentLength;
+        checksums[currentShard] = currentChecksum.getValue();
         writtenShards = Math.max(writtenShards, currentShard + 1);
-        currentBuffer = new java.io.ByteArrayOutputStream();
+        currentLength = 0;
     }
 
     private void requireOpen() {
