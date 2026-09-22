@@ -6,7 +6,7 @@ import java.util.Objects;
 import club.heiqi.qz_architect.blueprint.model.BlueprintHeader;
 import club.heiqi.qz_architect.blueprint.model.CellSource;
 import club.heiqi.qz_architect.blueprint.model.BlueprintState;
-import club.heiqi.qz_architect.blueprint.model.TileEntityData;
+import club.heiqi.qz_architect.blueprint.model.BlueprintContent;
 import club.heiqi.qz_architect.blueprint.placement.BlueprintStateCursor;
 import club.heiqi.qz_architect.blueprint.placement.PlacementCursorSource;
 import club.heiqi.qz_architect.blueprint.placement.PlacementGroupSource;
@@ -74,18 +74,21 @@ public final class TransformedPlacementCursor implements PlacementCursorSource, 
             sourceHeader.getSizeY(),
             sourceHeader.getSizeZ());
         BlueprintState sourceState = source.getState(sourcePosition[0], sourcePosition[1], sourcePosition[2]);
-        TileEntityData sourceTileEntity = source.getTileEntityData(
+        BlueprintContent sourceContent = source.getContent(
             sourcePosition[0], sourcePosition[1], sourcePosition[2]);
+        for (club.heiqi.qz_architect.blueprint.model.ComponentData component : sourceContent.getComponents()) {
+            if (!MinecraftTileEntityDataAdapter.supports(component)) return PlacementSlot.unsupported();
+        }
         int[] partnerOffset = stateAdapter.compositePartnerOffset(sourceState);
         if (partnerOffset != null) {
-            if (!hasCompletePair(sourcePosition, sourceState, sourceTileEntity, partnerOffset)
+            if (!hasCompletePair(sourcePosition, sourceContent, partnerOffset)
                 || !partnerTransformIsSupported(sourcePosition, partnerOffset)) {
                 return PlacementSlot.unsupported();
             }
         }
-        TransformResult result = stateAdapter.transform(sourceState, sourceTileEntity, transform);
+        TransformResult result = stateAdapter.transform(sourceContent, transform);
         return result.isSupported()
-            ? PlacementSlot.supported(result.getState(), result.getTileEntityData())
+            ? PlacementSlot.supported(result.getContent())
             : PlacementSlot.unsupported();
     }
 
@@ -147,8 +150,7 @@ public final class TransformedPlacementCursor implements PlacementCursorSource, 
 
     private boolean hasCompletePair(
         long[] position,
-        BlueprintState state,
-        TileEntityData tileEntityData,
+        BlueprintContent content,
         int[] offset) throws IOException {
         long partnerX = position[0] + offset[0];
         long partnerY = position[1] + offset[1];
@@ -161,13 +163,13 @@ public final class TransformedPlacementCursor implements PlacementCursorSource, 
         BlueprintState partner = source.getState(partnerX, partnerY, partnerZ);
         int[] reverse = stateAdapter.compositePartnerOffset(partner);
         return !partner.isEmpty()
-            && tileEntityData == null
-            && source.getTileEntityData(partnerX, partnerY, partnerZ) == null
+            && content.getComponents().length == 0
+            && source.getComponents(partnerX, partnerY, partnerZ).length == 0
             && reverse != null
             && reverse[0] == -offset[0]
             && reverse[1] == -offset[1]
             && reverse[2] == -offset[2]
-            && stateAdapter.isCompatibleCompositePair(state, partner);
+            && stateAdapter.isCompatibleCompositePair(content.getState(), partner);
     }
 
     private boolean partnerTransformIsSupported(long[] position, int[] offset) throws IOException {
@@ -175,8 +177,7 @@ public final class TransformedPlacementCursor implements PlacementCursorSource, 
         long partnerY = position[1] + offset[1];
         long partnerZ = position[2] + offset[2];
         BlueprintState partner = source.getState(partnerX, partnerY, partnerZ);
-        TileEntityData partnerTileEntity = source.getTileEntityData(partnerX, partnerY, partnerZ);
-        return stateAdapter.transform(partner, partnerTileEntity, transform).isSupported();
+        return stateAdapter.transform(source.getContent(partnerX, partnerY, partnerZ), transform).isSupported();
     }
 
     private void requireLinearIndex(long linearIndex) {

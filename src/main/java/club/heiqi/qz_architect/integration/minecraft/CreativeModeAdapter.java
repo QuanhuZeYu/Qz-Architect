@@ -2,7 +2,7 @@ package club.heiqi.qz_architect.integration.minecraft;
 
 import java.util.Map;
 
-import club.heiqi.qz_architect.blueprint.model.TileEntityData;
+import club.heiqi.qz_architect.blueprint.model.ComponentData;
 import club.heiqi.qz_architect.blueprint.projection.MaterialKey;
 import club.heiqi.qz_architect.integration.minecraft.PlacementModeAdapter.Escrow;
 import club.heiqi.qz_architect.integration.minecraft.PlacementModeAdapter.InventoryVerdict;
@@ -41,7 +41,7 @@ public final class CreativeModeAdapter implements PlacementModeAdapter {
     }
 
     @Override
-    public boolean restoreTileEntityData(Block block, int metadata, TileEntityData tileEntityData) {
+    public boolean restoreTileEntityData(Block block, int metadata, ComponentData tileEntityData) {
         // 创造模式完整克隆 TE NBT（含容器内容）：这是明文设计——创造本就能凭空生成物品，
         // 门控在创造模式下不承担防复制职责。
         return true;

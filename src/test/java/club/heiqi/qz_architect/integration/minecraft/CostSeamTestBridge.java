@@ -3,7 +3,7 @@ package club.heiqi.qz_architect.integration.minecraft;
 import java.io.IOException;
 import java.lang.reflect.Constructor;
 
-import club.heiqi.qz_architect.blueprint.model.TileEntityData;
+import club.heiqi.qz_architect.blueprint.model.ComponentData;
 import club.heiqi.qz_architect.integration.minecraft.LegacyBlockStateAdapter.ResolvedState;
 import net.minecraft.block.Block;
 import net.minecraft.item.Item;
@@ -38,8 +38,8 @@ public final class CostSeamTestBridge {
         return new PlacementItemCostResolver((block, metadata) -> item);
     }
 
-    /** @see PlacementItemCostResolver#tileEntityNbtForCost(Block, int, TileEntityData) */
-    public static NBTTagCompound tileEntityNbtForCost(Block block, int metadata, TileEntityData data)
+    /** @see PlacementItemCostResolver#tileEntityNbtForCost(Block, int, ComponentData) */
+    public static NBTTagCompound tileEntityNbtForCost(Block block, int metadata, ComponentData data)
         throws IOException {
         return PlacementItemCostResolver.tileEntityNbtForCost(block, metadata, data);
     }
@@ -57,7 +57,7 @@ public final class CostSeamTestBridge {
      * @param data     蓝图 TE NBT
      * @return 需求堆携带的 TE NBT；受门控 / 无需求时为 null
      */
-    public static NBTTagCompound resolveTileEntityNbt(Block block, int metadata, Item item, TileEntityData data)
+    public static NBTTagCompound resolveTileEntityNbt(Block block, int metadata, Item item, ComponentData data)
         throws Exception {
         PlacementItemCostResolver resolver = new PlacementItemCostResolver((queried, queriedMetadata) -> item);
         Constructor<ResolvedState> constructor =

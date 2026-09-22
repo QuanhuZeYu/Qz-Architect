@@ -23,7 +23,7 @@ import club.heiqi.config.runtime.DraftBuffer;
 import club.heiqi.qz_architect.blueprint.io.BlueprintDecodePolicy;
 import club.heiqi.qz_architect.client.placement.ClientDecodePolicies;
 import club.heiqi.qz_architect.blueprint.io.MalformedBlueprintException;
-import club.heiqi.qz_architect.blueprint.model.TileEntityData;
+import club.heiqi.qz_architect.blueprint.model.ComponentData;
 import club.heiqi.qz_architect.integration.minecraft.MinecraftTileEntityDataAdapter;
 import net.minecraft.nbt.CompressedStreamTools;
 import net.minecraft.nbt.NBTTagCompound;
@@ -141,7 +141,7 @@ public class ServerPlacementConfigTest {
         // 用例的成败押在某个 NBT 编码长度上。
         NBTTagCompound payload = new NBTTagCompound();
         payload.setString("id", "test:config_te");
-        TileEntityData data = new TileEntityData(encode(payload));
+        ComponentData data = new ComponentData(ComponentData.BLOCK_ENTITY, ComponentData.MINECRAFT_1_7_10_NBT, null, encode(payload));
         int payloadLength = data.getPayload().length;
         long original = ServerPlacementConfig.getMaxDecompressedTileEntityPayloadBytes();
 

@@ -17,7 +17,7 @@ import club.heiqi.qz_architect.blueprint.model.CellSource;
  * <p><b>返回值语义</b>：返回 {@code null} 表示「本次不由我接管」，注册表会继续问下一个；
  * 返回来源即胜出。想显式拒绝（而不是不接管）应抛 {@link IOException}——那会让整次采集失败并如实报错。</p>
  *
- * <p>状态与附加数据分别依赖顶层纯契约 {@link LocalStateSource} 和 {@link LocalTileEntitySource}。
+ * <p>状态与附加数据分别依赖顶层纯契约 {@link LocalStateSource} 和 {@link LocalComponentSource}。
  * 返回的 {@link CellSource} 必须保持本次授权 header 的值与其派生 cell 总数；不匹配时失败，不回落。
  * 读取同步返回完整 cell 或失败。活捕获不承诺快照，
  * 不得作为已经完成输入校验的放置来源。本扩展点只覆盖从世界采集；已有蓝图的变换读取不走本接口。</p>
@@ -36,7 +36,7 @@ public interface BlueprintCaptureAdapter {
     CellSource capture(
         BlueprintHeader header,
         LocalStateSource states,
-        LocalTileEntitySource tileEntities) throws IOException;
+        LocalComponentSource tileEntities) throws IOException;
 
     /**
      * 稳定标识（建议 {@code modid:name} 形态）。

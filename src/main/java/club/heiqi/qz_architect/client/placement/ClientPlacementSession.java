@@ -6,7 +6,8 @@ import java.util.Objects;
 
 import club.heiqi.qz_architect.blueprint.model.Blueprint;
 import club.heiqi.qz_architect.blueprint.model.BlueprintHeader;
-import club.heiqi.qz_architect.blueprint.placement.PlacementBounds;
+import club.heiqi.qz_architect.blueprint.placement.RegionBounds;
+import club.heiqi.qz_architect.integration.minecraft.MinecraftWorldDomain;
 import club.heiqi.qz_architect.blueprint.placement.PlacementMode;
 import club.heiqi.qz_architect.blueprint.placement.LayerOrder;
 import club.heiqi.qz_architect.blueprint.placement.PlacementScope;
@@ -26,7 +27,7 @@ public final class ClientPlacementSession {
     private final BlueprintFileLoader.LoadedBlueprint loadedBlueprint;
     private final int dimension;
     private final LegacyBlockStateAdapter stateAdapter;
-    private PlacementBounds bounds;
+    private RegionBounds bounds;
     private Blueprint previewBlueprint;
     private OrthogonalTransform transform = OrthogonalTransform.identity();
     /**
@@ -55,14 +56,14 @@ public final class ClientPlacementSession {
     public ClientPlacementSession(
         BlueprintFileLoader.LoadedBlueprint loadedBlueprint,
         int dimension,
-        PlacementBounds bounds) {
+        RegionBounds bounds) {
         this(loadedBlueprint, dimension, bounds, new LegacyBlockStateAdapter());
     }
 
     public ClientPlacementSession(
         BlueprintFileLoader.LoadedBlueprint loadedBlueprint,
         int dimension,
-        PlacementBounds bounds,
+        RegionBounds bounds,
         LegacyBlockStateAdapter stateAdapter) {
         this.loadedBlueprint = Objects.requireNonNull(loadedBlueprint, "loadedBlueprint");
         this.dimension = dimension;
@@ -160,14 +161,14 @@ public final class ClientPlacementSession {
             loadedBlueprint.getBlueprint().getHeader().getSizeX(),
             loadedBlueprint.getBlueprint().getHeader().getSizeY(),
             loadedBlueprint.getBlueprint().getHeader().getSizeZ());
-        bounds = PlacementBounds.at(
+        bounds = MinecraftWorldDomain.at(
             bounds.minX(), bounds.minY(), bounds.minZ(),
             dimensions.getSizeX(), dimensions.getSizeY(), dimensions.getSizeZ());
         transform = next;
         previewBlueprint = nextPreview;
     }
 
-    public PlacementBounds getBounds() {
+    public RegionBounds getBounds() {
         return bounds;
     }
 
@@ -178,7 +179,7 @@ public final class ClientPlacementSession {
     }
 
     /** 完整蓝图的世界边界。 */
-    public PlacementBounds scopedBounds() {
+    public RegionBounds scopedBounds() {
         return bounds;
     }
 
@@ -232,7 +233,8 @@ public final class ClientPlacementSession {
             default:
                 throw new AssertionError(facing);
         }
-        bounds = bounds.move(deltaX * step, up * step, deltaZ * step);
+        bounds = MinecraftWorldDomain.current().requireContains(bounds.move(
+            (long) deltaX * step, (long) up * step, (long) deltaZ * step));
     }
 
     public boolean isForce() {

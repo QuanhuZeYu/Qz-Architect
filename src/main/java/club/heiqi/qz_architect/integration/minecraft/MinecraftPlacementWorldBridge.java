@@ -6,7 +6,8 @@ import java.util.Objects;
 import net.minecraft.block.Block;
 import net.minecraft.world.World;
 
-import club.heiqi.qz_architect.blueprint.model.TileEntityData;
+import club.heiqi.qz_architect.blueprint.model.ComponentData;
+import club.heiqi.qz_architect.blueprint.model.ComponentChange;
 import club.heiqi.qz_architect.integration.minecraft.LegacyBlockStateAdapter.ResolvedState;
 
 /**
@@ -74,7 +75,7 @@ public final class MinecraftPlacementWorldBridge {
     }
 
     /** 门控后的比较方式由作业传入；方块不同时不补读 metadata，metadata 不同时不读 TE。 */
-    public boolean matches(int x, int y, int z, ResolvedState target, TileEntityData data, boolean exactTileEntity) {
+    public boolean matches(int x, int y, int z, ResolvedState target, ComponentData data, boolean exactTileEntity) {
         Block block = world.getBlock(x, y, z);
         observedBlock = block;
         if (block != target.getBlock()) return false;
@@ -94,8 +95,13 @@ public final class MinecraftPlacementWorldBridge {
         return states.restoreMetadata(world, x, y, z, target);
     }
 
-    /** 仅在作业允许恢复后调用；null 的移除语义由既有 NBT 适配器统一解释。 */
-    public boolean applyTileEntity(int x, int y, int z, TileEntityData data) {
+    /** 仅执行核心明确允许的效果；旧适配器的 null 移除仅在桥内部生成。 */
+    public boolean applyComponent(int x, int y, int z, ComponentChange change) {
+        Objects.requireNonNull(change, "change");
+        if (!ComponentData.BLOCK_ENTITY.equals(change.getId())) {
+            throw new IllegalArgumentException("Unsupported component: " + change.getId());
+        }
+        ComponentData data = change.getKind() == ComponentChange.Kind.REMOVE ? null : change.getReplacement();
         try {
             return tileEntities.apply(world, x, y, z, data);
         } catch (IOException failure) {
@@ -103,7 +109,7 @@ public final class MinecraftPlacementWorldBridge {
         }
     }
 
-    private boolean matchesTileEntity(int x, int y, int z, TileEntityData data) {
+    private boolean matchesTileEntity(int x, int y, int z, ComponentData data) {
         try {
             return tileEntities.matches(world, x, y, z, data);
         } catch (IOException failure) {
@@ -115,7 +121,7 @@ public final class MinecraftPlacementWorldBridge {
         world.markBlockForUpdate(x, y, z);
     }
 
-    public String describeExpected(ResolvedState target, TileEntityData data, boolean restoreTileEntity)
+    public String describeExpected(ResolvedState target, ComponentData data, boolean restoreTileEntity)
         throws IOException {
         String te = data == null ? "none" : !restoreTileEntity ? "ignored" : tileEntities.describe(data);
         return blockName(target.getBlock()) + "/" + target.getMetadata() + " te=" + te;

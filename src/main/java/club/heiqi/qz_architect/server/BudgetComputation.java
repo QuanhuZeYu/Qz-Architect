@@ -7,7 +7,8 @@ import java.util.Map;
 import club.heiqi.qz_architect.QzArchitect;
 import club.heiqi.qz_architect.blueprint.model.CellSource;
 import club.heiqi.qz_architect.blueprint.io.IndexedBlueprint;
-import club.heiqi.qz_architect.blueprint.model.TileEntityData;
+import club.heiqi.qz_architect.blueprint.model.ComponentData;
+import club.heiqi.qz_architect.blueprint.model.BlueprintContent;
 import club.heiqi.qz_architect.blueprint.placement.BlueprintStateCursor;
 import club.heiqi.qz_architect.blueprint.projection.BudgetSnapshot;
 import club.heiqi.qz_architect.blueprint.projection.BudgetStatus;
@@ -104,10 +105,11 @@ final class BudgetComputation {
             }
             int scanned = 0;
             while (next < cursor.getVolume() && scanned < CELLS_PER_SLICE && work.tryStartCell()) {
-                TileEntityData sourceData = cursor.getTileEntityData(next);
+                BlueprintContent sourceContent = cursor.getContent(next);
+                ComponentData sourceData = sourceContent.getComponent(ComponentData.BLOCK_ENTITY);
                 // 变换头颅等实现也会解码 NBT，原始与变换后 payload 都经过运行态限额。
                 PlacementTileEntityValidation.validatePayload(tileEntities, sourceData);
-                TransformResult transformed = states.transform(cursor.getState(next), sourceData,
+                TransformResult transformed = states.transform(sourceContent,
                     transform);
                 if (!transformed.isSupported()) {
                     throw new IOException("Unsupported budget state at source index " + next);
@@ -116,8 +118,8 @@ final class BudgetComputation {
                 if (state == null) {
                     throw new IOException("Unresolved budget state at source index " + next);
                 }
-                PlacementTileEntityValidation.validate(tileEntities, state, transformed.getTileEntityData());
-                RequiredItemStack required = costs.resolve(state, transformed.getTileEntityData());
+                PlacementTileEntityValidation.validate(tileEntities, state, transformed.getContent().getComponent(ComponentData.BLOCK_ENTITY));
+                RequiredItemStack required = costs.resolve(state, transformed.getContent().getComponent(ComponentData.BLOCK_ENTITY));
                 if (required != null) {
                     MaterialKey key = MaterialIdentities.keyOf(required);
                     Long current = contribution.get(key);

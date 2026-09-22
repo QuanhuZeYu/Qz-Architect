@@ -18,13 +18,13 @@ import club.heiqi.qz_architect.blueprint.model.ContentId;
 import club.heiqi.qz_architect.blueprint.model.CubicCell;
 import club.heiqi.qz_architect.blueprint.model.PaletteIdVolume;
 import club.heiqi.qz_architect.blueprint.model.StateValue;
-import club.heiqi.qz_architect.blueprint.model.TileEntityData;
+import club.heiqi.qz_architect.blueprint.model.ComponentData;
 
 public class QzbpV2CodecTest {
 
     @Test
     public void v2RoundTripsPositionTileEntityDataAndDefendsBytes() throws Exception {
-        TileEntityData data = new TileEntityData(new byte[] { 10, 0, 0, 0 });
+        ComponentData data = new ComponentData(ComponentData.BLOCK_ENTITY, ComponentData.MINECRAFT_1_7_10_NBT, null, new byte[] { 10, 0, 0, 0 });
         Blueprint blueprint = blueprint(cell(data));
         ByteArrayOutputStream output = new ByteArrayOutputStream();
 
@@ -36,9 +36,9 @@ public class QzbpV2CodecTest {
             BlueprintDecodePolicy.permissive());
 
         assertEquals(blueprint, decoded);
-        byte[] leaked = decoded.getCell(0).getTileEntity(0).getPayload();
+        byte[] leaked = decoded.getCell(0).getComponents(0)[0].getPayload();
         leaked[0] = 0;
-        assertArrayEquals(new byte[] { 10, 0, 0, 0 }, decoded.getCell(0).getTileEntity(0).getPayload());
+        assertArrayEquals(new byte[] { 10, 0, 0, 0 }, decoded.getCell(0).getComponents(0)[0].getPayload());
         byte[] trailing = Arrays.copyOf(encoded, encoded.length + 1);
         assertThrows(BlueprintFormatException.class, () -> QzbpCodec.read(
             new ByteArrayInputStream(trailing), BlueprintDecodePolicy.permissive()));
@@ -93,7 +93,7 @@ public class QzbpV2CodecTest {
 
     @Test
     public void incrementalWriterMatchesCanonicalWholeBlueprintWriter() throws Exception {
-        Blueprint blueprint = blueprint(cell(new TileEntityData(new byte[] { 10, 0, 0, 0 })));
+        Blueprint blueprint = blueprint(cell(new ComponentData(ComponentData.BLOCK_ENTITY, ComponentData.MINECRAFT_1_7_10_NBT, null, new byte[] { 10, 0, 0, 0 })));
         ByteArrayOutputStream whole = new ByteArrayOutputStream();
         ByteArrayOutputStream incremental = new ByteArrayOutputStream();
 
@@ -112,7 +112,7 @@ public class QzbpV2CodecTest {
             .build();
     }
 
-    private static CubicCell cell(TileEntityData data) {
+    private static CubicCell cell(ComponentData data) {
         BlueprintState state = BlueprintState.content(
             LegacyBlockStateEncoding.SCHEMA,
             ContentId.parse("test:block"),
@@ -128,6 +128,6 @@ public class QzbpV2CodecTest {
                 new BlueprintState[] { BlueprintState.empty(), state },
                 ids.freeze(),
                 new int[] { 0 },
-                new TileEntityData[] { data });
+                new ComponentData[][] { { data } });
     }
 }

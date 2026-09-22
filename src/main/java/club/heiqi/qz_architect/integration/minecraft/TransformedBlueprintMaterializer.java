@@ -9,7 +9,7 @@ import club.heiqi.qz_architect.blueprint.model.BlueprintState;
 import club.heiqi.qz_architect.blueprint.model.ContentId;
 import club.heiqi.qz_architect.blueprint.model.StateValue;
 import club.heiqi.qz_architect.blueprint.model.SchemaRef;
-import club.heiqi.qz_architect.blueprint.model.TileEntityData;
+import club.heiqi.qz_architect.blueprint.model.ComponentData;
 import club.heiqi.qz_architect.blueprint.transform.OrthogonalTransform;
 import club.heiqi.qz_architect.blueprint.transform.TransformedDimensions;
 import club.heiqi.qz_architect.blueprint.placement.PlacementSlot;
@@ -59,7 +59,7 @@ public final class TransformedBlueprintMaterializer {
             },
             (x, y, z) -> {
                 PlacementSlot slot = cached.get(x, y, z);
-                return slot.isSupported() ? slot.getTileEntityData() : null;
+                return slot.isSupported() ? slot.getContent().getComponents() : new ComponentData[0];
             });
         Blueprint.Builder builder = Blueprint.builder(targetHeader);
         for (long cell = 0; cell < targetHeader.getCellCount(); cell++) {

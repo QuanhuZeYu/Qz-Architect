@@ -5,7 +5,7 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
 
-import club.heiqi.qz_architect.blueprint.model.TileEntityData;
+import club.heiqi.qz_architect.blueprint.model.ComponentData;
 import club.heiqi.qz_architect.blueprint.projection.MaterialKey;
 import net.minecraft.block.Block;
 import net.minecraft.entity.player.EntityPlayerMP;
@@ -54,7 +54,7 @@ public interface PlacementModeAdapter {
      * @param metadata       放置目标格的 metadata（0..15）
      * @param tileEntityData 蓝图里的 TE NBT（可为 null = 蓝图没有该格的 TE 数据）
      */
-    boolean restoreTileEntityData(Block block, int metadata, TileEntityData tileEntityData);
+    boolean restoreTileEntityData(Block block, int metadata, ComponentData tileEntityData);
 
     String modeName();
 

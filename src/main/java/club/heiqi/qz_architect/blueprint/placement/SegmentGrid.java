@@ -3,7 +3,7 @@ package club.heiqi.qz_architect.blueprint.placement;
 import java.util.Objects;
 
 /**
- * 世界对齐 16³ 段网格：把一个 {@link PlacementBounds} 切成不重叠的立方段，并给出一趟遍历的<b>唯一</b>
+ * 世界对齐 16³ 段网格：把一个 {@link RegionBounds} 切成不重叠的立方段，并给出一趟遍历的<b>唯一</b>
  * 段序。
  *
  * <p><b>段键</b>：{@code (worldX >> 4, worldY >> 4, worldZ >> 4)}，段立方体每轴闭区间
@@ -24,7 +24,7 @@ public final class SegmentGrid {
     /** 「尚无当前段」的段序号哨兵。 */
     public static final long ABSENT_SEGMENT = -1L;
 
-    private final PlacementBounds bounds;
+    private final RegionBounds bounds;
     private final int minSegX;
     private final int maxSegX;
     private final int minSegY;
@@ -39,7 +39,7 @@ public final class SegmentGrid {
     /**
      * @param bounds 已按作用域收缩过的世界范围（段只会被裁到它内部）
      */
-    public SegmentGrid(PlacementBounds bounds) {
+    public SegmentGrid(RegionBounds bounds) {
         this.bounds = Objects.requireNonNull(bounds, "bounds");
         minSegX = segmentCoordinate(bounds.minX());
         maxSegX = segmentCoordinate(bounds.maxX());
@@ -62,7 +62,7 @@ public final class SegmentGrid {
     }
 
     /** @return 段网格覆盖的世界范围 */
-    public PlacementBounds bounds() {
+    public RegionBounds bounds() {
         return bounds;
     }
 

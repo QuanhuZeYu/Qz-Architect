@@ -30,10 +30,11 @@ import club.heiqi.qz_architect.blueprint.job.BlueprintJobStage;
 import club.heiqi.qz_architect.blueprint.model.Blueprint;
 import club.heiqi.qz_architect.blueprint.model.BlueprintHeader;
 import club.heiqi.qz_architect.blueprint.model.BlueprintState;
+import club.heiqi.qz_architect.blueprint.model.BlueprintContent;
 import club.heiqi.qz_architect.blueprint.model.ContentId;
 import club.heiqi.qz_architect.blueprint.model.CubicCell;
 import club.heiqi.qz_architect.blueprint.model.PaletteIdVolume;
-import club.heiqi.qz_architect.blueprint.placement.PlacementBounds;
+import club.heiqi.qz_architect.blueprint.placement.RegionBounds;
 import club.heiqi.qz_architect.blueprint.placement.PlacementCursorSource;
 import club.heiqi.qz_architect.blueprint.placement.PlacementGroupSource;
 import club.heiqi.qz_architect.blueprint.placement.PlacementMode;
@@ -42,7 +43,7 @@ import club.heiqi.qz_architect.blueprint.placement.PlacementScope;
 import club.heiqi.qz_architect.blueprint.placement.ScopedPlacementCursor;
 import club.heiqi.qz_architect.blueprint.transform.OrthogonalTransform;
 import club.heiqi.qz_architect.blueprint.transform.TransformedDimensions;
-import club.heiqi.qz_architect.blueprint.model.TileEntityData;
+import club.heiqi.qz_architect.blueprint.model.ComponentData;
 import club.heiqi.qz_architect.integration.ServerPlacementConfig;
 import club.heiqi.qz_architect.integration.minecraft.BlockIdentityResolver;
 import club.heiqi.qz_architect.integration.minecraft.CostSeamTestBridge;
@@ -207,7 +208,7 @@ public class PlacementJobTest {
             ScopedPlacementCursor cursor = new ScopedPlacementCursor(transformed,
                 PlacementScope.full(48, 1, 1), transformed);
             RecordingModeAdapter mode = new RecordingModeAdapter();
-            BuildJob job = new BuildJob(player, projection, world, cursor, PlacementBounds.at(0, 64, 0, 48, 1, 1),
+            BuildJob job = new BuildJob(player, projection, world, cursor, RegionBounds.at(0, 64, 0, 48, 1, 1),
                 runIdentity(projection), OBSERVATIONS, FAKE_IDENTITY, state -> new ResolvedState(SHELL_BLOCK, 0),
                 new MinecraftTileEntityDataAdapter(), mode, jobCostResolver, escrowPort(player, mode), recorder,
                 BuildJob.Purpose.BUILD, definition);
@@ -1385,7 +1386,8 @@ public class PlacementJobTest {
                         world.rejectedWriteAt = "0,64,0";
                     } else {
                         advanceTo(job, Stage.FINALIZE);
-                        world.tileEntityReadFailure = new IllegalStateException("恢复失败");
+                        world.metadata.put("0,64,0", Integer.valueOf(1));
+                        world.rejectMetadata = true;
                     }
                     final int expectedQueued = variant == 3 ? 128 : 0;
                     recorder.afterSettlement = () -> {
@@ -1673,7 +1675,14 @@ public class PlacementJobTest {
         ShellPlayer player = player(server("tester"), world, "tester", 0);
         ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
         jobCostResolver = CostSeamTestBridge.resolverWithItem(new Item().setUnlocalizedName("test:te_failure"));
-        BuildJob job = job(player, world, forcedProjection(), new FakeCursor(1, 1, 1),
+        net.minecraft.nbt.NBTTagCompound nbt = new net.minecraft.nbt.NBTTagCompound();
+        nbt.setString("id", "test:finalize_probe");
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        net.minecraft.nbt.CompressedStreamTools.write(nbt, new java.io.DataOutputStream(bytes));
+        FakeCursor cursor = new FakeCursor(1, 1, 1, true);
+        cursor.components = new ComponentData[] { new ComponentData(ComponentData.BLOCK_ENTITY,
+            ComponentData.MINECRAFT_1_7_10_NBT, null, bytes.toByteArray()) };
+        BuildJob job = job(player, world, forcedProjection(), cursor,
             state -> new ResolvedState(SHELL_BLOCK, 1), new RecordingModeAdapter());
         advanceTo(job, Stage.FINALIZE);
         world.metadata.put("0,64,0", Integer.valueOf(0));
@@ -1685,6 +1694,23 @@ public class PlacementJobTest {
         assertEquals(1, world.blocks.size());
         assertEquals(1L, job.counters().getRefunded());
         assertEquals(0L, job.counters().getNetConsumed());
+        job.releaseResources();
+    }
+
+    /** 缺失组件是 KEEP；metadata 恢复之后不得因隐式移除再触碰 TE。 */
+    @Test
+    public void missingComponentDoesNotInvokeRemoveDuringFinalize() throws Exception {
+        ShellWorld world = world(0, Files.createTempDirectory("placement-component-keep-").toFile());
+        ShellPlayer player = player(server("tester"), world, "tester", 0);
+        ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
+        BuildJob job = job(player, world, forcedProjection(), new FakeCursor(1, 1, 1),
+            state -> new ResolvedState(SHELL_BLOCK, 1), new RecordingModeAdapter());
+        advanceTo(job, Stage.FINALIZE);
+        world.metadata.put("0,64,0", Integer.valueOf(0));
+        world.afterMetadataWrite = () -> world.tileEntityReadFailure = new AssertionError("KEEP 不得调用组件移除");
+        drive(job, 256);
+        assertEquals(Status.SUCCESS, recorder.status);
+        assertEquals(0L, job.counters().getRefunded());
         job.releaseResources();
     }
 
@@ -1989,7 +2015,7 @@ public class PlacementJobTest {
         installChunkWatcher(world, 10, 10);
 
         PlacementChunkGate gate = PlacementChunkGate.openWindow(world,
-            PlacementBounds.at(160, 64, 160, 1, 1, 1), 1);
+            RegionBounds.at(160, 64, 160, 1, 1, 1), 1);
         assertFalse("缺列时不得直接放行", gate.ready(160, 160));
         gate.advance(tickBudget());
         assertTrue("供给层加载后必须放行", gate.ready(160, 160));
@@ -2127,6 +2153,7 @@ public class PlacementJobTest {
         private final long sizeY;
         private final long sizeZ;
         private final boolean firstSlotHasContent;
+        private ComponentData[] components = new ComponentData[0];
 
         private FakeCursor(long sizeX, long sizeY, long sizeZ) {
             this(sizeX, sizeY, sizeZ, false);
@@ -2168,12 +2195,10 @@ public class PlacementJobTest {
         public PlacementSlot get(long index) {
             if (firstSlotHasContent && index == 0L) {
                 // 非 force 模式下只有非空格才算「可放置内容」；解析交给注入的假解析器，不碰注册表
-                return PlacementSlot.supported(
-                    BlueprintState.content(LegacyBlockStateEncoding.SCHEMA, ContentId.parse("qz_architect:probe"), new ContentId[0],
-                        new club.heiqi.qz_architect.blueprint.model.StateValue[0]),
-                    null);
+                return PlacementSlot.supported(new BlueprintContent(BlueprintState.content(LegacyBlockStateEncoding.SCHEMA, ContentId.parse("qz_architect:probe"), new ContentId[0],
+                        new club.heiqi.qz_architect.blueprint.model.StateValue[0]), components));
             }
-            return PlacementSlot.supported(BlueprintState.empty(), null);
+            return PlacementSlot.supported(new BlueprintContent(BlueprintState.empty(), new ComponentData[0]));
         }
     }
 
@@ -2236,12 +2261,10 @@ public class PlacementJobTest {
             // 组员给"有内容"的目标状态，其余格给空状态：非强制投影下空网格子按"已匹配"跳过，
             // 于是断言只落在组本身（写了几格、收几次费）。
             if (offsets.containsKey(Long.valueOf(index))) {
-                return PlacementSlot.supported(
-                    BlueprintState.content(LegacyBlockStateEncoding.SCHEMA, ContentId.parse("qz_architect:group_probe"), new ContentId[0],
-                        new club.heiqi.qz_architect.blueprint.model.StateValue[0]),
-                    null);
+                return PlacementSlot.supported(new BlueprintContent(BlueprintState.content(LegacyBlockStateEncoding.SCHEMA, ContentId.parse("qz_architect:group_probe"), new ContentId[0],
+                        new club.heiqi.qz_architect.blueprint.model.StateValue[0]), new ComponentData[0]));
             }
-            return PlacementSlot.supported(BlueprintState.empty(), null);
+            return PlacementSlot.supported(new BlueprintContent(BlueprintState.empty(), new ComponentData[0]));
         }
 
         @Override
@@ -2291,7 +2314,7 @@ public class PlacementJobTest {
                             new LegacyBlockStateAdapter());
                         assertEquals(18L, source.getDimensions().getSizeX());
                         assertEquals(2L, source.getDimensions().getSizeZ());
-                        PlacementBounds bounds = PlacementBounds.at(-17, 64, 15,
+                        RegionBounds bounds = RegionBounds.at(-17, 64, 15,
                             source.getDimensions().getSizeX(), source.getDimensions().getSizeY(),
                             source.getDimensions().getSizeZ());
                         Projection projection = new Projection(12L, "owner", "tester", 0, -17, 64, 15,
@@ -2517,7 +2540,7 @@ public class PlacementJobTest {
             transformed.getDimensions().getSizeY(),
             transformed.getDimensions().getSizeZ());
         ScopedPlacementCursor cursor = new ScopedPlacementCursor(transformed, scope);
-        PlacementBounds bounds = PlacementBounds.at(
+        RegionBounds bounds = RegionBounds.at(
             0, 64, 0, cursor.getDimensions().getSizeX(), cursor.getDimensions().getSizeY(),
             cursor.getDimensions().getSizeZ());
         return new BuildJob(
@@ -2556,7 +2579,7 @@ public class PlacementJobTest {
         PlacementGroupSource groups = fakeCursor instanceof PlacementGroupSource
             ? (PlacementGroupSource) fakeCursor : null;
         ScopedPlacementCursor cursor = new ScopedPlacementCursor(fakeCursor, scope, groups);
-        PlacementBounds bounds = PlacementBounds.at(
+        RegionBounds bounds = RegionBounds.at(
             0, 64, 0, cursor.getDimensions().getSizeX(), cursor.getDimensions().getSizeY(),
             cursor.getDimensions().getSizeZ());
         // 运行身份只用于观测归属，纯 JVM 用例给一个固定值即可（attempt 必须为正、operation 必须是已知码）
@@ -2662,7 +2685,7 @@ public class PlacementJobTest {
         }
 
         @Override
-        public boolean restoreTileEntityData(Block block, int metadata, TileEntityData tileEntityData) {
+        public boolean restoreTileEntityData(Block block, int metadata, ComponentData tileEntityData) {
             return true;
         }
 

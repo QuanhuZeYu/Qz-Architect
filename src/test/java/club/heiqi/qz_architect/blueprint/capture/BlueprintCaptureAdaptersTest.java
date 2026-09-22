@@ -133,7 +133,7 @@ public class BlueprintCaptureAdaptersTest {
             public CellSource capture(
                 BlueprintHeader header,
                 LocalStateSource states,
-                LocalTileEntitySource tileEntities) {
+                LocalComponentSource tileEntities) {
                 asked.add(id);
                 return result;
             }

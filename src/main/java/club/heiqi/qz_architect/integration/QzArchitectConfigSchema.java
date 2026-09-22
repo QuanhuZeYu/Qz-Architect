@@ -65,6 +65,8 @@ public final class QzArchitectConfigSchema {
      * <p>与 {@link #MAX_DECOMPRESSED_TILE_ENTITY_PAYLOAD_BYTES} 作用在<b>同一份字节</b>上：当前 QZBP wire
      * 里的 TE payload 是<b>未压缩</b> NBT，因此两个键不是"压缩前 / 解压后"的关系；写出侧取两者较小者。</p>
      */
+    public static final String MAX_COMPONENTS_PER_POSITION = "maxComponentsPerPosition";
+    public static final String MAX_CELL_COMPONENT_PAYLOAD_BYTES = "maxCellComponentPayloadBytes";
     public static final String MAX_TILE_ENTITY_PAYLOAD_BYTES = "maxTileEntityPayloadBytes";
     /**
      * 单个 TileEntity 载荷的解码字节上限键。
@@ -135,6 +137,8 @@ public final class QzArchitectConfigSchema {
         MAX_PROPERTIES_PER_STATE,
         MAX_TOTAL_PROPERTIES,
         MAX_DISCRETE_YAW_STEPS,
+        MAX_COMPONENTS_PER_POSITION,
+        MAX_CELL_COMPONENT_PAYLOAD_BYTES,
         MAX_TILE_ENTITY_PAYLOAD_BYTES,
         MAX_DECOMPRESSED_TILE_ENTITY_PAYLOAD_BYTES,
         CELLS_PER_SHARD,
@@ -163,6 +167,8 @@ public final class QzArchitectConfigSchema {
         ranges.put(MAX_PROPERTIES_PER_STATE, new Range(MIN_VALUE, Long.MAX_VALUE));
         ranges.put(MAX_TOTAL_PROPERTIES, new Range(MIN_VALUE, Long.MAX_VALUE));
         ranges.put(MAX_DISCRETE_YAW_STEPS, new Range(MIN_VALUE, Long.MAX_VALUE));
+        ranges.put(MAX_COMPONENTS_PER_POSITION, new Range(MIN_VALUE, INT_MAX));
+        ranges.put(MAX_CELL_COMPONENT_PAYLOAD_BYTES, new Range(MIN_VALUE, INT_MAX));
         ranges.put(MAX_TILE_ENTITY_PAYLOAD_BYTES, new Range(MIN_VALUE, INT_MAX));
         ranges.put(MAX_DECOMPRESSED_TILE_ENTITY_PAYLOAD_BYTES, new Range(MIN_VALUE, INT_MAX));
         ranges.put(CELLS_PER_SHARD, new Range(MIN_VALUE, INT_MAX));
@@ -269,6 +275,16 @@ public final class QzArchitectConfigSchema {
                     .defaultValue(Long.valueOf(BlueprintDecodePolicy.DEFAULT_MAX_DISCRETE_YAW_STEPS))
                     .label(MAX_DISCRETE_YAW_STEPS)
                     .helper("离散朝向（yaw）步数上限，默认取上限（不额外设卡）")
+                    .build()
+                .integer(MAX_COMPONENTS_PER_POSITION)
+                    .defaultValue(Long.valueOf(BlueprintDecodePolicy.DEFAULT_MAX_COMPONENTS_PER_POSITION))
+                    .label(MAX_COMPONENTS_PER_POSITION)
+                    .helper("每个位置的独立组件数上限；编码、解码与捕获接纳共同执行，默认 int 域上限")
+                    .build()
+                .integer(MAX_CELL_COMPONENT_PAYLOAD_BYTES)
+                    .defaultValue(Long.valueOf(BlueprintDecodePolicy.DEFAULT_MAX_CELL_COMPONENT_PAYLOAD_BYTES))
+                    .label(MAX_CELL_COMPONENT_PAYLOAD_BYTES)
+                    .helper("一个 cell 中全部组件载荷的累计字节上限；复制或分配前检查，默认 int 域上限")
                     .build()
                 .integer(MAX_TILE_ENTITY_PAYLOAD_BYTES)
                     .defaultValue(Long.valueOf(BlueprintDecodePolicy.DEFAULT_MAX_TILE_ENTITY_PAYLOAD_BYTES))

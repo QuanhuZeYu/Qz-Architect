@@ -9,7 +9,7 @@ import java.util.Arrays;
 import org.junit.Test;
 
 import club.heiqi.qz_architect.blueprint.io.MalformedBlueprintException;
-import club.heiqi.qz_architect.blueprint.model.TileEntityData;
+import club.heiqi.qz_architect.blueprint.model.ComponentData;
 import net.minecraft.nbt.CompressedStreamTools;
 import net.minecraft.nbt.NBTTagCompound;
 
@@ -39,7 +39,7 @@ public class NbtDepthGuardTest {
 
     @Test
     public void adapterRejectsDeepNbtDuringValidate() throws Exception {
-        TileEntityData data = new TileEntityData(encode(nestedCompound(30)));
+        ComponentData data = new ComponentData(ComponentData.BLOCK_ENTITY, ComponentData.MINECRAFT_1_7_10_NBT, null, encode(nestedCompound(30)));
         MinecraftTileEntityDataAdapter adapter = new MinecraftTileEntityDataAdapter(16, 1024 * 1024);
 
         assertThrows(MalformedBlueprintException.class, () -> adapter.validate(data));
@@ -47,7 +47,7 @@ public class NbtDepthGuardTest {
 
     @Test
     public void adapterRejectsPayloadsBeyondTheDecompressedLimit() throws Exception {
-        TileEntityData data = new TileEntityData(encode(nestedCompound(3)));
+        ComponentData data = new ComponentData(ComponentData.BLOCK_ENTITY, ComponentData.MINECRAFT_1_7_10_NBT, null, encode(nestedCompound(3)));
         MinecraftTileEntityDataAdapter adapter = new MinecraftTileEntityDataAdapter(16, 8);
 
         assertThrows(MalformedBlueprintException.class, () -> adapter.validate(data));
@@ -56,7 +56,7 @@ public class NbtDepthGuardTest {
     @Test
     public void adapterAcceptsShallowNbtWithinLimits() throws Exception {
         NBTTagCompound nbt = nestedCompound(4);
-        TileEntityData data = new TileEntityData(encode(nbt));
+        ComponentData data = new ComponentData(ComponentData.BLOCK_ENTITY, ComponentData.MINECRAFT_1_7_10_NBT, null, encode(nbt));
         MinecraftTileEntityDataAdapter adapter = new MinecraftTileEntityDataAdapter(16, 1024 * 1024);
 
         adapter.validate(data);

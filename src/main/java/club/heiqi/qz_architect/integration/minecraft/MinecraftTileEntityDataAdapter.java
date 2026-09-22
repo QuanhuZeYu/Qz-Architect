@@ -8,7 +8,7 @@ import java.io.IOException;
 import java.util.Objects;
 
 import club.heiqi.qz_architect.blueprint.io.MalformedBlueprintException;
-import club.heiqi.qz_architect.blueprint.model.TileEntityData;
+import club.heiqi.qz_architect.blueprint.model.ComponentData;
 import club.heiqi.qz_architect.integration.ServerPlacementConfig;
 import club.heiqi.qz_architect.integration.minecraft.te.TileEntityCodec;
 import club.heiqi.qz_architect.integration.minecraft.te.TileEntityCodecs;
@@ -114,7 +114,7 @@ public final class MinecraftTileEntityDataAdapter {
         this.fixedMaxDecompressedBytes = maxDecompressedBytes;
     }
 
-    public TileEntityData capture(World world, int x, int y, int z) throws IOException {
+    public ComponentData capture(World world, int x, int y, int z) throws IOException {
         Objects.requireNonNull(world, "world");
         TileEntity tileEntity = world.getTileEntity(x, y, z);
         if (tileEntity == null) {
@@ -143,7 +143,7 @@ public final class MinecraftTileEntityDataAdapter {
      * 一次"本端拒、对端本可接受"的采集会被拦下。取舍是"宁可早报错，也不产出本端读不回的文件"；
      * 需要跨端放宽时，调大本端限额即可（配置真源在运行态，改完即生效）。</p>
      */
-    TileEntityData encodeForStorage(NBTTagCompound nbt) throws IOException {
+    ComponentData encodeForStorage(NBTTagCompound nbt) throws IOException {
         byte[] payload = encode(nbt);
         EffectiveLimits limits = effectiveLimits();
         // 运行态 wire 上限只读一次：预算与"被谁绑住"必须来自同一次读取，否则并发改值时会报出自相矛盾的文案
@@ -153,7 +153,7 @@ public final class MinecraftTileEntityDataAdapter {
         // 写出侧报 "bound by maxNbtDepth (8)" 而运行态该键是 16）
         requireWithinStorageBudget(payload, limits.depth, storageByteBudget(wireLimit, limits),
             bindingLimit(wireLimit, limits), limits.depthBinding());
-        return new TileEntityData(payload);
+        return new ComponentData(ComponentData.BLOCK_ENTITY, ComponentData.MINECRAFT_1_7_10_NBT, null, payload);
     }
 
     /**
@@ -231,7 +231,7 @@ public final class MinecraftTileEntityDataAdapter {
      * ——{@code apply} 写入的就是规范形态，所以"世界 == canonical(payload)"才是正确判据；反过来把
      * 世界侧也规范化，会让"规范化后再规范化结果不同"的实现（非幂等迁移）判出假失败。</p>
      */
-    public boolean matches(World world, int x, int y, int z, TileEntityData data) throws IOException {
+    public boolean matches(World world, int x, int y, int z, ComponentData data) throws IOException {
         if (data == null) {
             return world.getTileEntity(x, y, z) == null;
         }
@@ -256,7 +256,7 @@ public final class MinecraftTileEntityDataAdapter {
      * @return 一行摘要；null 表示没有实体
      * @throws IOException 载荷损坏（调用方按"摘要未采集"处理，不得丢掉根因）
      */
-    public String describe(TileEntityData data) throws IOException {
+    public String describe(ComponentData data) throws IOException {
         if (data == null) {
             return null;
         }
@@ -304,7 +304,7 @@ public final class MinecraftTileEntityDataAdapter {
         return state.getBlock().hasTileEntity(state.getMetadata());
     }
 
-    public void validate(TileEntityData data) throws IOException {
+    public void validate(ComponentData data) throws IOException {
         if (data != null) {
             decode(data);
         }
@@ -316,7 +316,7 @@ public final class MinecraftTileEntityDataAdapter {
      * <p><b>坐标由核心写</b>：{@code x / y / z} 在解析（含插件读入期处理）之后由本方法写入，插件
      * 改写不了目标格——否则"插件的字段处理"就变成了"把实体搬到别处"。</p>
      */
-    public boolean apply(World world, int x, int y, int z, TileEntityData data) throws IOException {
+    public boolean apply(World world, int x, int y, int z, ComponentData data) throws IOException {
         if (data == null) {
             if (world.getTileEntity(x, y, z) != null) {
                 world.removeTileEntity(x, y, z);
@@ -355,8 +355,8 @@ public final class MinecraftTileEntityDataAdapter {
      * 两个提前返回分支（无需变换 / 目标与源相同）返回的是<b>刚过完读入限额的原 payload</b>，
      * 不再重复判定。</p>
      */
-    static TileEntityData transformSkull(
-        TileEntityData data,
+    static ComponentData transformSkull(
+        ComponentData data,
         Integer sourceRotation,
         Integer targetRotation) throws IOException {
         if (data == null) {
@@ -398,7 +398,7 @@ public final class MinecraftTileEntityDataAdapter {
         int wireLimit = ServerPlacementConfig.getMaxTileEntityPayloadBytes();
         requireWithinStorageBudget(payload, effective.depth, storageByteBudget(wireLimit, effective),
             bindingLimit(wireLimit, effective), effective.depthBinding());
-        return new TileEntityData(payload);
+        return new ComponentData(data.getId(), data.getSchema(), data.getSourceFormat(), payload);
     }
 
     private static byte[] encode(NBTTagCompound nbt) throws IOException {
@@ -414,7 +414,7 @@ public final class MinecraftTileEntityDataAdapter {
      *
      * <p><b>每次调用各读一次</b>：不存在"同一次校验内冻结"的语义，也不该有——用户口径是改内存
      * 即生效，同一作业的前后两次调用取到不同限额是<b>预期行为</b>（设计稿 §4.3）。需要"一次调用内
-     * 一致"的调用方自己取一次并向下传（见 {@link #validate(TileEntityData, int, int)}）。</p>
+     * 一致"的调用方自己取一次并向下传（见 {@link #validate(ComponentData, int, int)}）。</p>
      *
      * @return 本次调用生效的限额及来源
      */
@@ -439,7 +439,7 @@ public final class MinecraftTileEntityDataAdapter {
         return effectiveLimits();
     }
 
-    private NBTTagCompound decode(TileEntityData data) throws IOException {
+    private NBTTagCompound decode(ComponentData data) throws IOException {
         EffectiveLimits limits = effectiveLimits();
         return decodeWithin(data, limits.depth, limits.bytes, limits.depthBinding(), limits.bytesBinding());
     }
@@ -498,7 +498,7 @@ public final class MinecraftTileEntityDataAdapter {
      * @param maxDecompressedBytes 单条 payload 字节上限
      * @throws IOException 超限或结构不合法
      */
-    public void validate(TileEntityData data, int maxNbtDepth, int maxDecompressedBytes) throws IOException {
+    public void validate(ComponentData data, int maxNbtDepth, int maxDecompressedBytes) throws IOException {
         if (data != null) {
             // 两个限额由调用方给定，它们既不是配置键的值、也不是构造期固定值，报错必须如实点名这一点
             decodeWithin(data, maxNbtDepth, maxDecompressedBytes,
@@ -520,8 +520,14 @@ public final class MinecraftTileEntityDataAdapter {
      * @return 规范形态的实体 NBT
      * @throws IOException 超限、结构不合法或插件拒绝
      */
-    private static NBTTagCompound decodeWithin(TileEntityData data, int maxNbtDepth, int maxDecompressedBytes,
+    public static boolean supports(ComponentData data) {
+        return data != null && ComponentData.BLOCK_ENTITY.equals(data.getId())
+            && ComponentData.MINECRAFT_1_7_10_NBT.equals(data.getSchema());
+    }
+
+    private static NBTTagCompound decodeWithin(ComponentData data, int maxNbtDepth, int maxDecompressedBytes,
         String depthBinding, String bytesBinding) throws IOException {
+        if (!supports(data)) throw new IOException("Unsupported block entity component schema");
         byte[] payload = data.getPayload();
         requireWithinDecodeLimit(payload, maxNbtDepth, maxDecompressedBytes, depthBinding, bytesBinding);
         DataInputStream input = new DataInputStream(new ByteArrayInputStream(payload));

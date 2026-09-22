@@ -12,6 +12,8 @@ import club.heiqi.qz_architect.blueprint.capture.LegacyBlockStateEncoding;
 import club.heiqi.qz_architect.blueprint.model.Blueprint;
 import club.heiqi.qz_architect.blueprint.model.BlueprintHeader;
 import club.heiqi.qz_architect.blueprint.model.BlueprintState;
+import club.heiqi.qz_architect.blueprint.model.BlueprintContent;
+import club.heiqi.qz_architect.blueprint.model.ComponentData;
 import club.heiqi.qz_architect.blueprint.model.ContentId;
 import club.heiqi.qz_architect.blueprint.model.SchemaRef;
 import club.heiqi.qz_architect.blueprint.transform.OrthogonalTransform;
@@ -46,7 +48,7 @@ public class LegacyBlockStateAdapterTest {
             assertFalse(adapter.isCompatibleCompositePair(legacy, state));
             BlueprintHeader header = new BlueprintHeader(ContentId.parse("test:unknown"), "Unknown", 1, 1, 1);
             DenseBlueprintCellSource cells = new DenseBlueprintCellSource(header, (x, y, z) -> state,
-                (x, y, z) -> null);
+                (x, y, z) -> new club.heiqi.qz_architect.blueprint.model.ComponentData[0]);
             Blueprint blueprint = Blueprint.builder(header).append(cells.getCell(0)).build();
             assertFalse(new TransformedPlacementCursor(blueprint, OrthogonalTransform.identity(), adapter)
                 .get(0).isSupported());
@@ -56,6 +58,27 @@ public class LegacyBlockStateAdapterTest {
             assertFalse(diagnostic.isEmpty());
             assertEquals(ContentId.parse("qz_architect:transform_unsupported"), diagnostic.getType());
         }
+    }
+
+    @Test
+    public void unknownComponentsCannotDisappearAndSchemaCannotBypassNbtGate() throws Exception {
+        BlueprintState state = LegacyBlockStateEncoding.opaque(ContentId.parse("test:block"), 0);
+        LegacyBlockStateAdapter adapter = new LegacyBlockStateAdapter();
+        ComponentData unknown = new ComponentData(ContentId.parse("test:unknown"),
+            ComponentData.MINECRAFT_1_7_10_NBT, null, new byte[] { 1 });
+        ComponentData foreignNbt = new ComponentData(ComponentData.BLOCK_ENTITY,
+            new SchemaRef(ContentId.parse("test:foreign_nbt"), 0), null, new byte[] { 1 });
+        for (ComponentData component : new ComponentData[] { unknown, foreignNbt }) {
+            assertFalse(adapter.transform(new BlueprintContent(state, new ComponentData[] { component }),
+                OrthogonalTransform.identity()).isSupported());
+            org.junit.Assert.assertThrows(java.io.IOException.class,
+                () -> new MinecraftTileEntityDataAdapter().validate(component));
+        }
+        ComponentData malformed = new ComponentData(ComponentData.BLOCK_ENTITY,
+            ComponentData.MINECRAFT_1_7_10_NBT, null, new byte[] { 1 });
+        org.junit.Assert.assertThrows(java.io.IOException.class,
+            () -> adapter.transform(new BlueprintContent(state, new ComponentData[] { malformed }),
+                OrthogonalTransform.identity()));
     }
 
     @Test

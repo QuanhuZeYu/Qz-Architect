@@ -48,7 +48,7 @@ public class QzbpSchemaTest {
 
         BlueprintHeader header = new BlueprintHeader(ContentId.parse("test:schemas"), "Schemas", states.length, 1, 1);
         DenseBlueprintCellSource cells = new DenseBlueprintCellSource(header, (x, y, z) -> states[(int) x],
-            (x, y, z) -> null);
+            (x, y, z) -> new club.heiqi.qz_architect.blueprint.model.ComponentData[0]);
         Blueprint original = Blueprint.builder(header).append(cells.getCell(0)).build();
         assertEquals(states.length + 1, original.getCell(0).getPaletteCount());
         ByteArrayOutputStream whole = new ByteArrayOutputStream();
@@ -84,7 +84,7 @@ public class QzbpSchemaTest {
     public void schemaIdentifiersConsumeSingleAndTotalStringBudgets() throws Exception {
         BlueprintHeader header = new BlueprintHeader(ContentId.parse("t:b"), "N", 1, 1, 1);
         DenseBlueprintCellSource cells = new DenseBlueprintCellSource(header, (x, y, z) -> state(new SchemaRef(FORMAT, 0)),
-            (x, y, z) -> null);
+            (x, y, z) -> new club.heiqi.qz_architect.blueprint.model.ComponentData[0]);
         ByteArrayOutputStream output = new ByteArrayOutputStream();
         QzbpCodec.write(Blueprint.builder(header).append(cells.getCell(0)).build(), output);
         byte[] encoded = output.toByteArray();
@@ -104,7 +104,9 @@ public class QzbpSchemaTest {
         return BlueprintDecodePolicy.builder().maxDimension(Long.MAX_VALUE).maxCellCount(Long.MAX_VALUE)
             .maxStringBytes(single).maxTotalStringBytes(total).maxTotalStates(Long.MAX_VALUE)
             .maxPropertiesPerState(Long.MAX_VALUE).maxTotalProperties(Long.MAX_VALUE)
-            .maxDiscreteYawSteps(Long.MAX_VALUE).maxTileEntityPayloadBytes(Integer.MAX_VALUE)
+            .maxDiscreteYawSteps(Long.MAX_VALUE).maxComponentsPerPosition(BlueprintDecodePolicy.DEFAULT_MAX_COMPONENTS_PER_POSITION)
+            .maxCellComponentPayloadBytes(BlueprintDecodePolicy.DEFAULT_MAX_CELL_COMPONENT_PAYLOAD_BYTES)
+            .maxTileEntityPayloadBytes(Integer.MAX_VALUE)
             .maxDecompressedTileEntityPayloadBytes(Integer.MAX_VALUE).build();
     }
 

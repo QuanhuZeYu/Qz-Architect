@@ -21,7 +21,7 @@ import club.heiqi.qz_architect.blueprint.model.BlueprintState;
 import club.heiqi.qz_architect.blueprint.model.CellSource;
 import club.heiqi.qz_architect.blueprint.model.ContentId;
 import club.heiqi.qz_architect.blueprint.model.CubicCell;
-import club.heiqi.qz_architect.blueprint.model.TileEntityData;
+import club.heiqi.qz_architect.blueprint.model.ComponentData;
 import club.heiqi.qz_architect.blueprint.transfer.ShardPlan;
 import club.heiqi.qz_architect.blueprint.transfer.ShardStore;
 import club.heiqi.qz_architect.integration.ServerPlacementConfig;
@@ -464,7 +464,7 @@ public final class ServerBlueprintCaptureManager {
             // S7-3：整份收集路径已退役——逐格编码后只喂片存储（峰值内存与档案体积解耦）
             CubicCell cell = source.getCell(cellIndex);
             ByteArrayOutputStream cellBytes = new ByteArrayOutputStream();
-            QzbpBinaryCodec.writeLatestCell(header, cellIndex, cell, cellBytes);
+            QzbpBinaryCodec.writeLatestCell(header, cellIndex, cell, cellBytes, ServerPlacementConfig.decodePolicy());
             shards.appendCell(cellIndex, cellBytes.toByteArray());
             cellIndex++;
         }

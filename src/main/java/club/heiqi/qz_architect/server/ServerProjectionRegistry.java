@@ -22,10 +22,12 @@ import club.heiqi.qz_architect.blueprint.job.JobLifecycle;
 import club.heiqi.qz_architect.blueprint.model.Blueprint;
 import club.heiqi.qz_architect.blueprint.model.CellSource;
 import club.heiqi.qz_architect.blueprint.io.IndexedBlueprint;
-import club.heiqi.qz_architect.blueprint.model.TileEntityData;
+import club.heiqi.qz_architect.blueprint.model.ComponentData;
+import club.heiqi.qz_architect.blueprint.model.ComponentChange;
 import club.heiqi.qz_architect.blueprint.placement.AssemblyGroup;
 import club.heiqi.qz_architect.blueprint.placement.PlacementBlueprints;
-import club.heiqi.qz_architect.blueprint.placement.PlacementBounds;
+import club.heiqi.qz_architect.blueprint.placement.RegionBounds;
+import club.heiqi.qz_architect.integration.minecraft.MinecraftWorldDomain;
 import club.heiqi.qz_architect.blueprint.placement.PlacementMode;
 import club.heiqi.qz_architect.blueprint.placement.PlacementScope;
 import club.heiqi.qz_architect.blueprint.placement.ScopedPlacementCursor;
@@ -753,7 +755,7 @@ public final class ServerProjectionRegistry {
             // 创建始终覆盖全域；方向在薄层执行启用前不接受客户端配置。
             // 仍对完整变换后 AABB 检查坐标溢出与世界边界。
             PlacementScope scope = resolveScope(transformed.getDimensions());
-            PlacementBounds bounds = PlacementBounds.at(
+            RegionBounds bounds = MinecraftWorldDomain.at(
                 request.getOriginX() + (int) scope.offsetX(),
                 request.getOriginY() + (int) scope.offsetY(),
                 request.getOriginZ() + (int) scope.offsetZ(),
@@ -818,7 +820,7 @@ public final class ServerProjectionRegistry {
                 Long.valueOf(request.getRequestId()), failure);
             receiptQuietly(sink, Receipt.created(Status.MALFORMED_BLUEPRINT, 0L, request.getRequestId()));
         } catch (IOException | RuntimeException | LinkageError failure) {
-            // 完整蓝图超出世界边界时，PlacementBounds.at 的 IllegalArgumentException 映射为 OUT_OF_BOUNDS。
+            // 完整蓝图超出世界边界时，MinecraftWorldDomain.at 的 IllegalArgumentException 映射为 OUT_OF_BOUNDS。
             Status status = failure instanceof IllegalArgumentException
                 ? Status.OUT_OF_BOUNDS
                 : Status.BLUEPRINT_INVALID;
@@ -1042,7 +1044,7 @@ public final class ServerProjectionRegistry {
             projection.getTransform(), stateAdapter);
         PlacementScope scope = resolveScope(transformed.getDimensions());
         ScopedPlacementCursor cursor = new ScopedPlacementCursor(transformed, scope, transformed);
-        PlacementBounds bounds = PlacementBounds.at(projection.getOriginX(), projection.getOriginY(),
+        RegionBounds bounds = MinecraftWorldDomain.at(projection.getOriginX(), projection.getOriginY(),
             projection.getOriginZ(), cursor.getDimensions().getSizeX(), cursor.getDimensions().getSizeY(),
             cursor.getDimensions().getSizeZ());
         return new BuildJob(run.player, projection, (WorldServer) run.player.worldObj, cursor, bounds,
@@ -1164,7 +1166,7 @@ public final class ServerProjectionRegistry {
             //（整组单 token、一次收费、锚点先写、裁域残缺整组跳过）全部走不到。
             // 移除 / 移动路径不需要组语义，保持两参构造。
             ScopedPlacementCursor cursor = new ScopedPlacementCursor(transformed, scope, transformed);
-            PlacementBounds bounds = PlacementBounds.at(
+            RegionBounds bounds = MinecraftWorldDomain.at(
                 projection.getOriginX() + (int) scope.offsetX(),
                 projection.getOriginY() + (int) scope.offsetY(),
                 projection.getOriginZ() + (int) scope.offsetZ(),
@@ -1384,12 +1386,12 @@ public final class ServerProjectionRegistry {
             Blueprint blueprint = PlacementBlueprints.decode(projection.getQzbp(), ServerPlacementConfig.decodePolicy());
             TransformedPlacementCursor cursor = new TransformedPlacementCursor(
                 blueprint, projection.getTransform(), stateAdapter);
-            PlacementBounds target = PlacementBounds.at(request.getOriginX(), request.getOriginY(), request.getOriginZ(),
+            RegionBounds target = MinecraftWorldDomain.at(request.getOriginX(), request.getOriginY(), request.getOriginZ(),
                 cursor.getDimensions().getSizeX(), cursor.getDimensions().getSizeY(), cursor.getDimensions().getSizeZ());
             int oldX = projection.getOriginX();
             int oldY = projection.getOriginY();
             int oldZ = projection.getOriginZ();
-            PlacementBounds oldBounds = projection.getBounds();
+            RegionBounds oldBounds = projection.getBounds();
             projection.moveTo(request.getOriginX(), request.getOriginY(), request.getOriginZ(), target);
             if (!persist(projection, "提交投影锚点")) {
                 projection.moveTo(oldX, oldY, oldZ, oldBounds);
@@ -1685,7 +1687,7 @@ public final class ServerProjectionRegistry {
      *         投影是玩家资产，看不见框不等于可以把它从列表里抹掉
      */
     private static ProjectionBox boxOf(Projection projection) {
-        PlacementBounds bounds = projection.getBounds();
+        RegionBounds bounds = projection.getBounds();
         return bounds == null ? null
             : new ProjectionBox(
                 bounds.minX(), bounds.minY(), bounds.minZ(), bounds.maxX(), bounds.maxY(), bounds.maxZ());
@@ -2069,7 +2071,7 @@ public final class ServerProjectionRegistry {
         RunPhase phase,
         long placedBlocks,
         String storageFailure) {
-        PlacementBounds bounds = projection.getBounds();
+        RegionBounds bounds = projection.getBounds();
         RollbackNotice notice = new RollbackNotice(
             player.getCommandSenderName(),
             projection.getDimension(),
@@ -2496,7 +2498,7 @@ public final class ServerProjectionRegistry {
         private final EntityPlayerMP player;
         private final Projection projection;
         private final WorldServer world;
-        private final PlacementBounds bounds;
+        private final RegionBounds bounds;
         /** 这次运行的受理序号：实时读数与终态回执都靠它归属（见 {@link RunIdentity}）。 */
         private final RunIdentity identity;
         /** 观测序号来源：可靠视图与 realtime 共用同一水位（见 {@link ObservationClock}）。 */
@@ -2602,7 +2604,7 @@ public final class ServerProjectionRegistry {
             Projection projection,
             WorldServer world,
             ScopedPlacementCursor cursor,
-            PlacementBounds bounds,
+            RegionBounds bounds,
             RunIdentity identity,
             ObservationClock observations,
             BlockIdentityResolver blockIdentity,
@@ -2621,7 +2623,7 @@ public final class ServerProjectionRegistry {
             Projection projection,
             WorldServer world,
             ScopedPlacementCursor cursor,
-            PlacementBounds bounds,
+            RegionBounds bounds,
             RunIdentity identity,
             ObservationClock observations,
             BlockIdentityResolver blockIdentity,
@@ -2636,7 +2638,7 @@ public final class ServerProjectionRegistry {
         }
 
         BuildJob(EntityPlayerMP player, Projection projection, WorldServer world, ScopedPlacementCursor cursor,
-            PlacementBounds bounds, RunIdentity identity, ObservationClock observations,
+            RegionBounds bounds, RunIdentity identity, ObservationClock observations,
             BlockIdentityResolver blockIdentity, PlacementStateResolver stateAdapter,
             MinecraftTileEntityDataAdapter tileEntityAdapter, PlacementModeAdapter modeAdapter,
             PlacementItemCostResolver itemCostResolver, MaterialEscrow escrow, ProjectionSettled settled,
@@ -2664,8 +2666,8 @@ public final class ServerProjectionRegistry {
             this.segments = new LayerSliceGrid(bounds, projection.getLayer(), singleCell);
             // 有限组均为相邻一对：普通片闭包只达本列及四个水平邻列，单格只达一个伙伴列。
             long footprintColumns =
-                ((long) bounds.maxChunkX() - bounds.minChunkX() + 1L)
-                    * ((long) bounds.maxChunkZ() - bounds.minChunkZ() + 1L);
+                ((long) MinecraftWorldDomain.maxChunkX(bounds) - MinecraftWorldDomain.minChunkX(bounds) + 1L)
+                    * ((long) MinecraftWorldDomain.maxChunkZ(bounds) - MinecraftWorldDomain.minChunkZ(bounds) + 1L);
             this.windowColumns = (int) Math.max(1L, Math.min(footprintColumns, singleCell ? 2L : 5L));
             this.chunks = PlacementChunkGate.openWindow(world, bounds, windowColumns);
             // **受理即建首段**：段游标从"尚无当前段"进入第 0 段。段网格由 bounds 推出，因此下标 0
@@ -3039,7 +3041,7 @@ public final class ServerProjectionRegistry {
 
         private void addUnitCost(long anchorIndex, PlacementSlot anchorSlot) throws IOException {
             RequiredItemStack required =
-                itemCostResolver.resolve(desired(anchorSlot), anchorSlot.getTileEntityData());
+                itemCostResolver.resolve(desired(anchorSlot), anchorSlot.getContent().getComponent(ComponentData.BLOCK_ENTITY));
             if (required != null) {
                 segmentRequired.add(required);
                 demand.add(anchorIndex, required);
@@ -3224,9 +3226,9 @@ public final class ServerProjectionRegistry {
                 if (!worldBridge.restoreMetadata(x, y, z, target)) {
                     return MemberResult.failed(Status.PLACEMENT_FAILED, null, x, y, z);
                 }
-                TileEntityData data = slot.getTileEntityData();
-                if (modeAdapter.restoreTileEntityData(target.getBlock(), target.getMetadata(), data)) {
-                    if (!worldBridge.applyTileEntity(x, y, z, data)) {
+                ComponentData data = slot.getContent().getComponent(ComponentData.BLOCK_ENTITY);
+                if (data != null && modeAdapter.restoreTileEntityData(target.getBlock(), target.getMetadata(), data)) {
+                    if (!worldBridge.applyComponent(x, y, z, ComponentChange.replace(data))) {
                         return MemberResult.failed(Status.PLACEMENT_FAILED, null, x, y, z);
                     }
                     receipt.observeWorldChanged();
@@ -3383,7 +3385,7 @@ public final class ServerProjectionRegistry {
         private boolean chargeUnit(Unit unit, PlacementSlot anchorSlot) {
             RequiredItemStack required;
             try {
-                required = itemCostResolver.resolve(desired(anchorSlot), anchorSlot.getTileEntityData());
+                required = itemCostResolver.resolve(desired(anchorSlot), anchorSlot.getContent().getComponent(ComponentData.BLOCK_ENTITY));
             } catch (IOException failure) {
                 throw new IllegalStateException("Could not resolve placement item cost", failure);
             }
@@ -3861,13 +3863,13 @@ public final class ServerProjectionRegistry {
                 return null;
             }
             ResolvedState target = desired(slot);
-            TileEntityData data = slot.getTileEntityData();
+            ComponentData data = slot.getContent().getComponent(ComponentData.BLOCK_ENTITY);
             return ExpectedActual.of(
                 describeExpected(target, data),
                 worldBridge.describeActual(detail.getX(), detail.getY(), detail.getZ()));
         }
 
-        private String describeExpected(ResolvedState target, TileEntityData data) throws IOException {
+        private String describeExpected(ResolvedState target, ComponentData data) throws IOException {
             boolean restore = data != null
                 && modeAdapter.restoreTileEntityData(target.getBlock(), target.getMetadata(), data);
             return worldBridge.describeExpected(target, data, restore);
@@ -3908,7 +3910,7 @@ public final class ServerProjectionRegistry {
             if (!projection.isForce() && targetState.isEmpty()) {
                 return worldBridge.isEmpty(x, y, z);
             }
-            TileEntityData data = slot.getTileEntityData();
+            ComponentData data = slot.getContent().getComponent(ComponentData.BLOCK_ENTITY);
             ResolvedState target = desired(slot);
             boolean exact = exactTileEntity
                 && modeAdapter.restoreTileEntityData(target.getBlock(), target.getMetadata(), data);
@@ -3992,7 +3994,12 @@ public final class ServerProjectionRegistry {
 
         private void validateTileEntityData(PlacementSlot slot) {
             try {
-                TileEntityData data = slot.getTileEntityData();
+                for (ComponentData component : slot.getContent().getComponents()) {
+                    if (!MinecraftTileEntityDataAdapter.supports(component)) {
+                        throw new IllegalArgumentException("Unsupported component: " + component.getId());
+                    }
+                }
+                ComponentData data = slot.getContent().getComponent(ComponentData.BLOCK_ENTITY);
                 PlacementTileEntityValidation.validate(tileEntityAdapter, desired(slot), data);
             } catch (IOException failure) {
                 throw new IllegalArgumentException("Blueprint TileEntity NBT is invalid", failure);

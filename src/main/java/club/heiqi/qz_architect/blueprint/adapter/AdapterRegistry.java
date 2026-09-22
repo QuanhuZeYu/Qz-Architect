@@ -343,6 +343,30 @@ public final class AdapterRegistry<T> {
         return built;
     }
 
+    /** 同包有类型装配使用：版本范围冲突已由 descriptor 层检查，保留全部合法候选。 */
+    void registerCandidate(Iterable<String> types, T adapter, int priority) {
+        requireNotFrozen();
+        for (String type : types) {
+            List<Entry<T>> entries = byType.get(type);
+            if (entries == null) {
+                entries = new ArrayList<Entry<T>>();
+                byType.put(type, entries);
+            }
+            entries.add(new Entry<T>(adapter, type, priority));
+        }
+        index = null;
+        revision++;
+    }
+
+    /** 只读候选表；筛选 schema 和运行时歧义由有类型快照统一裁决。 */
+    List<T> candidates(String type) {
+        List<Entry<T>> entries = byType.get(type);
+        if (entries == null) return Collections.emptyList();
+        List<T> result = new ArrayList<T>(entries.size());
+        for (Entry<T> entry : entries) result.add(entry.adapter);
+        return Collections.unmodifiableList(result);
+    }
+
     private void requireNotFrozen() {
         if (frozen) {
             throw new IllegalStateException(

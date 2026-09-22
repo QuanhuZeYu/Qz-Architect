@@ -289,6 +289,10 @@ public final class ProjectionStore {
             }
             byte[] data = Files.readAllBytes(file);
             Projection projection = ProjectionCodec.decode(data);
+            if (projection.getBounds() != null) {
+                club.heiqi.qz_architect.integration.minecraft.MinecraftWorldDomain.current()
+                    .requireContains(projection.getBounds());
+            }
             // 文件名是分配器的占用真源，正文 id 不一致会让后续保存写入另一份资产。
             if (projection.getId() != fileId.longValue()) {
                 throw new IOException("Projection id does not match its file name");

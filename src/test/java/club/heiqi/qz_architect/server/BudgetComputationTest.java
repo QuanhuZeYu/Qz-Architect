@@ -126,7 +126,7 @@ public class BudgetComputationTest {
                     assertEquals(a.isSupported(), z.isSupported());
                     if (a.isSupported()) {
                         assertEquals(a.getState(), z.getState());
-                        assertEquals(a.getTileEntityData(), z.getTileEntityData());
+                        assertEquals(a.getContent(), z.getContent());
                         if (!a.getState().isEmpty()) content++;
                     }
                 }
@@ -275,8 +275,11 @@ public class BudgetComputationTest {
         Blueprint base = blueprint(state());
         CubicCell cell = base.getCell(0L);
         Blueprint invalid = Blueprint.builder(base.getHeader()).append(new CubicCell(cell.getPalette(),
-            cell.getPaletteIds(), new int[] { 0 }, new club.heiqi.qz_architect.blueprint.model.TileEntityData[] {
-                new club.heiqi.qz_architect.blueprint.model.TileEntityData(new byte[] { 10, 0 }) })).build();
+            cell.getPaletteIds(), new int[] { 0 }, new club.heiqi.qz_architect.blueprint.model.ComponentData[][] { {
+                new club.heiqi.qz_architect.blueprint.model.ComponentData(
+                    club.heiqi.qz_architect.blueprint.model.ComponentData.BLOCK_ENTITY,
+                    club.heiqi.qz_architect.blueprint.model.ComponentData.MINECRAFT_1_7_10_NBT, null,
+                    new byte[] { 10, 0 }) } })).build();
         Projection projection = projection(invalid);
         BudgetEnvironment environment = new BudgetEnvironment();
         begin(projection, environment, 1L);

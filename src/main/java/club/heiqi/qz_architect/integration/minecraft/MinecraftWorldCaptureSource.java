@@ -4,9 +4,9 @@ import java.io.IOException;
 import java.util.Objects;
 
 import club.heiqi.qz_architect.blueprint.capture.LocalStateSource;
-import club.heiqi.qz_architect.blueprint.capture.LocalTileEntitySource;
+import club.heiqi.qz_architect.blueprint.capture.LocalComponentSource;
 import club.heiqi.qz_architect.blueprint.model.BlueprintState;
-import club.heiqi.qz_architect.blueprint.model.TileEntityData;
+import club.heiqi.qz_architect.blueprint.model.ComponentData;
 import net.minecraft.world.World;
 
 /**
@@ -29,7 +29,7 @@ import net.minecraft.world.World;
  * {@code MinecraftTileEntityDataAdapter::capture}，本类不绑死具体实现；同包用例可注入桩来验证
  * 「映射与转发」这段搬迁逻辑（真实方块读取在纯 JVM 里需要方块注册表，测不了）。</p>
  */
-public final class MinecraftWorldCaptureSource implements LocalStateSource, LocalTileEntitySource {
+public final class MinecraftWorldCaptureSource implements LocalStateSource, LocalComponentSource {
 
     /** 读一格方块状态（通常是 {@code LegacyBlockStateAdapter::read}）。 */
     public interface StateReader {
@@ -40,7 +40,7 @@ public final class MinecraftWorldCaptureSource implements LocalStateSource, Loca
     /** 采集一格 TE（通常是 {@code MinecraftTileEntityDataAdapter::capture}）。 */
     public interface TileEntityReader {
 
-        TileEntityData capture(World world, int x, int y, int z) throws IOException;
+        ComponentData capture(World world, int x, int y, int z) throws IOException;
     }
 
     /**
@@ -80,7 +80,8 @@ public final class MinecraftWorldCaptureSource implements LocalStateSource, Loca
     }
 
     @Override
-    public TileEntityData readTileEntity(long x, long y, long z) throws IOException {
-        return tileEntityReader.capture(world, coordinates.x(x), coordinates.y(y), coordinates.z(z));
+    public ComponentData[] readComponents(long x, long y, long z) throws IOException {
+        ComponentData data = tileEntityReader.capture(world, coordinates.x(x), coordinates.y(y), coordinates.z(z));
+        return data == null ? new ComponentData[0] : new ComponentData[] { data };
     }
 }

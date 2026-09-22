@@ -19,12 +19,13 @@ import club.heiqi.qz_architect.blueprint.model.ContentId;
 import club.heiqi.qz_architect.blueprint.model.CubicCell;
 import club.heiqi.qz_architect.blueprint.model.PaletteIdVolume;
 import club.heiqi.qz_architect.blueprint.model.StateValue;
+import club.heiqi.qz_architect.integration.minecraft.MinecraftWorldDomain;
 
 public class PlacementPrimitivesTest {
 
     @Test
     public void boundsPreserveInclusiveDimensionsCentersAndWorldLimits() {
-        PlacementBounds bounds = PlacementBounds.at(-1, 10, 15, 17, 3, 18);
+        RegionBounds bounds = RegionBounds.at(-1, 10, 15, 17, 3, 18);
 
         assertEquals(-1, bounds.minX());
         assertEquals(15, bounds.maxX());
@@ -36,12 +37,12 @@ public class PlacementPrimitivesTest {
         assertEquals(7.5D, bounds.centerX(), 0.0D);
         assertEquals(11.5D, bounds.centerY(), 0.0D);
         assertEquals(24.0D, bounds.centerZ(), 0.0D);
-        assertEquals(-1, bounds.minChunkX());
-        assertEquals(0, bounds.maxChunkX());
-        assertEquals(0, bounds.minChunkZ());
-        assertEquals(2, bounds.maxChunkZ());
+        assertEquals(-1, MinecraftWorldDomain.minChunkX(bounds));
+        assertEquals(0, MinecraftWorldDomain.maxChunkX(bounds));
+        assertEquals(0, MinecraftWorldDomain.minChunkZ(bounds));
+        assertEquals(2, MinecraftWorldDomain.maxChunkZ(bounds));
 
-        PlacementBounds moved = bounds.move(2, -3, 4);
+        RegionBounds moved = bounds.move(2, -3, 4);
         assertEquals(1, moved.minX());
         assertEquals(7, moved.minY());
         assertEquals(19, moved.minZ());
@@ -49,17 +50,29 @@ public class PlacementPrimitivesTest {
         assertEquals(bounds.sizeY(), moved.sizeY());
         assertEquals(bounds.sizeZ(), moved.sizeZ());
 
-        assertThrows(IllegalArgumentException.class, () -> PlacementBounds.at(
-            PlacementBounds.MAX_WORLD_XZ, 0, 0, 2, 1, 1));
-        assertThrows(IllegalArgumentException.class, () -> PlacementBounds.at(0, 255, 0, 1, 2, 1));
-        assertThrows(IllegalArgumentException.class, () -> PlacementBounds.at(
-            PlacementBounds.MIN_WORLD_XZ, 0, 0, 1, 1, 1).move(-1, 0, 0));
+        assertThrows(IllegalArgumentException.class, () -> MinecraftWorldDomain.at(
+            MinecraftWorldDomain.MAX_WORLD_XZ, 0, 0, 2, 1, 1));
+        assertThrows(IllegalArgumentException.class, () -> MinecraftWorldDomain.at(0, 255, 0, 1, 2, 1));
+        assertThrows(IllegalArgumentException.class, () -> MinecraftWorldDomain.current().requireContains(
+            RegionBounds.at(MinecraftWorldDomain.MIN_WORLD_XZ, 0, 0, 1, 1, 1).move(-1, 0, 0)));
+    }
+
+    @Test
+    public void geometryUsesTheSuppliedDomainAndRejectsArithmeticOverflow() {
+        RegionBounds tall = RegionBounds.at(0, -64, 0, 1, 384, 1);
+        WorldDomain otherHost = new WorldDomain(RegionBounds.at(-100, -128, -100, 201, 640, 201), 7);
+        assertSame(tall, otherHost.requireContains(tall));
+        assertThrows(IllegalArgumentException.class, () -> MinecraftWorldDomain.current().requireContains(tall));
+        assertThrows(IllegalArgumentException.class, () -> RegionBounds.at(1, 0, 0, Long.MAX_VALUE, 1, 1));
+        assertThrows(IllegalArgumentException.class, () -> RegionBounds.at(Integer.MAX_VALUE, 0, 0, 2, 1, 1));
+        assertThrows(IllegalArgumentException.class, () -> RegionBounds.at(Integer.MIN_VALUE, 0, 0, 1, 1, 1).move(-1, 0, 0));
+        assertEquals(1L, RegionBounds.at(Integer.MAX_VALUE, 0, 0, 1, 1, 1).sizeX());
     }
 
     @Test
     public void initialBoundsAreInFrontWithFeetAlignedToTheBottom() {
         BlueprintHeader header = new BlueprintHeader(ContentId.parse("test:front"), "Front", 3, 4, 5);
-        PlacementBounds bounds = PlacementBounds.inFrontOf(10.5D, 64.75D, 20.5D, 0.0F, header);
+        RegionBounds bounds = MinecraftWorldDomain.inFrontOf(10.5D, 64.75D, 20.5D, 0.0F, header);
 
         assertEquals(64, bounds.minY());
         assertEquals(3L, bounds.sizeX());

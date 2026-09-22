@@ -5,7 +5,7 @@ import java.io.DataInputStream;
 import java.io.IOException;
 import java.util.Objects;
 
-import club.heiqi.qz_architect.blueprint.model.TileEntityData;
+import club.heiqi.qz_architect.blueprint.model.ComponentData;
 import club.heiqi.qz_architect.integration.minecraft.LegacyBlockStateAdapter.ResolvedState;
 import club.heiqi.qz_architect.integration.minecraft.material.MaterialCostAdapter;
 import club.heiqi.qz_architect.integration.minecraft.material.MaterialCostAdapters;
@@ -81,7 +81,7 @@ public final class PlacementItemCostResolver {
      * 返回该位置所需的物品；当位置免费时返回 null（空气、成对方块的上半部分、
      * 没有任何已注册物品形态的方块）。
      */
-    public RequiredItemStack resolve(ResolvedState state, TileEntityData tileEntityData) throws IOException {
+    public RequiredItemStack resolve(ResolvedState state, ComponentData tileEntityData) throws IOException {
         Objects.requireNonNull(state, "state");
         Block block = state.getBlock();
         int metadata = state.getMetadata();
@@ -262,7 +262,7 @@ public final class PlacementItemCostResolver {
      * @return 需求堆要带的 NBT；受门控时为 null
      * @throws IOException NBT 结构不合法
      */
-    static NBTTagCompound tileEntityNbtForCost(Block block, int metadata, TileEntityData data)
+    static NBTTagCompound tileEntityNbtForCost(Block block, int metadata, ComponentData data)
         throws IOException {
         if (club.heiqi.qz_architect.integration.minecraft.gate.ContainerGateAdapters
             .isContainer(block, metadata)) {
@@ -274,17 +274,15 @@ public final class PlacementItemCostResolver {
     /**
      * 计价只关心"这一格里有没有容器内容"，因此这里独立解一次 NBT。
      *
-     * <p><b>本方法不做限额判定，也不经过 TE 编解码扩展点的规范形态</b>——它是第二条解码路径，
-     * 与 {@code MinecraftTileEntityDataAdapter} 的口径不同。当前成立的前提是调用顺序：放置作业在
-     * 同一个格子上先 {@code validateTileEntityData}（按运行态限额校验）再调 {@code resolve}
-     * （{@code ServerBlueprintPlacementManager:713 → 722}），所以到达这里的 payload 一定已经过限额。
-     * 若将来调整这段顺序、或让本方法在别处被调用，<b>必须</b>补上同样的限额判定，否则这里会变成
-     * 绕过加固层的入口。</p>
+     * <p>先复用可信适配器的 schema、字节与深度门禁，再按既有材料语义读取原始 NBT。
+     * 材料比较不以插件规范化后的字段替换来源字节；公开计价入口也不依赖外部先校验的隐含顺序。</p>
      */
-    private static NBTTagCompound decodeTileEntity(TileEntityData data) throws IOException {
+    private static NBTTagCompound decodeTileEntity(ComponentData data) throws IOException {
         if (data == null) {
             return null;
         }
+        // 公开计价入口也必须经过可信字节/深度/schema 门禁，不能仅信任调用顺序。
+        new MinecraftTileEntityDataAdapter().validate(data);
         DataInputStream input = new DataInputStream(new ByteArrayInputStream(data.getPayload()));
         NBTTagCompound nbt = CompressedStreamTools.read(input);
         if (input.read() != -1) {

@@ -7,7 +7,8 @@ import club.heiqi.qz_architect.blueprint.capture.LegacyBlockStateEncoding;
 import club.heiqi.qz_architect.blueprint.model.BlueprintState;
 import club.heiqi.qz_architect.blueprint.model.ContentId;
 import club.heiqi.qz_architect.blueprint.model.StateValue;
-import club.heiqi.qz_architect.blueprint.model.TileEntityData;
+import club.heiqi.qz_architect.blueprint.model.ComponentData;
+import club.heiqi.qz_architect.blueprint.model.BlueprintContent;
 import club.heiqi.qz_architect.blueprint.transform.OrthogonalTransform;
 import club.heiqi.qz_architect.integration.minecraft.state.BlockStateAdapter;
 import club.heiqi.qz_architect.integration.minecraft.state.BlockStateAdapters;
@@ -36,37 +37,21 @@ public final class LegacyBlockStateAdapter implements PlacementStateResolver {
 
     public static final class TransformResult {
 
-        private static final TransformResult UNSUPPORTED = new TransformResult(null, null);
-        private final BlueprintState state;
-        private final TileEntityData tileEntityData;
+        private static final TransformResult UNSUPPORTED = new TransformResult(null);
+        private final BlueprintContent content;
 
-        private TransformResult(BlueprintState state, TileEntityData tileEntityData) {
-            this.state = state;
-            this.tileEntityData = tileEntityData;
+        private TransformResult(BlueprintContent content) { this.content = content; }
+        private static TransformResult supported(BlueprintState state, ComponentData blockEntity) {
+            return new TransformResult(new BlueprintContent(state,
+                blockEntity == null ? new ComponentData[0] : new ComponentData[] { blockEntity }));
         }
-
-        public static TransformResult supported(BlueprintState state, TileEntityData tileEntityData) {
-            return new TransformResult(Objects.requireNonNull(state, "state"), tileEntityData);
+        public static TransformResult unsupported() { return UNSUPPORTED; }
+        public boolean isSupported() { return content != null; }
+        public BlueprintContent getContent() {
+            if (!isSupported()) throw new IllegalStateException("Unsupported transform has no content");
+            return content;
         }
-
-        public static TransformResult unsupported() {
-            return UNSUPPORTED;
-        }
-
-        public boolean isSupported() {
-            return state != null;
-        }
-
-        public BlueprintState getState() {
-            if (!isSupported()) {
-                throw new IllegalStateException("Unsupported transform has no target state");
-            }
-            return state;
-        }
-
-        public TileEntityData getTileEntityData() {
-            return tileEntityData;
-        }
+        public BlueprintState getState() { return getContent().getState(); }
     }
 
     public static final class ResolvedState {
@@ -219,11 +204,15 @@ public final class LegacyBlockStateAdapter implements PlacementStateResolver {
      * <b>不会</b>被错误地旋转成一个语义不同的方块。插件若要参与变换，需自行提供语义属性
      * 并声明 {@code LegacyBlockStateEncoding.SCHEMA} 的格式与版本——这是本层当前的明确边界。</p>
      */
-    public TransformResult transform(
-        BlueprintState state,
-        TileEntityData tileEntityData,
-        OrthogonalTransform transform) throws IOException {
-        Objects.requireNonNull(state, "state");
+    public TransformResult transform(BlueprintContent content, OrthogonalTransform transform) throws IOException {
+        Objects.requireNonNull(content, "content");
+        // 必须检查完整集合后再取原版组件，未知格式不能被丢掉或借 schema 声明绕过 NBT 校验。
+        for (ComponentData component : content.getComponents()) {
+            if (!MinecraftTileEntityDataAdapter.supports(component)) return TransformResult.unsupported();
+            new MinecraftTileEntityDataAdapter().validate(component);
+        }
+        BlueprintState state = content.getState();
+        ComponentData tileEntityData = content.getComponent(ComponentData.BLOCK_ENTITY);
         Objects.requireNonNull(transform, "transform");
         if (state.isEmpty()) {
             return TransformResult.supported(state, tileEntityData);
@@ -251,7 +240,7 @@ public final class LegacyBlockStateAdapter implements PlacementStateResolver {
         }
         VanillaBlockCatalog.Kind sourceKind = VanillaBlockCatalog.kindOf(source.getBlock());
         StateValue sourceYaw = property(state, LegacyBlockStateEncoding.YAW);
-        TileEntityData validatedTileEntity = tileEntityData;
+        ComponentData validatedTileEntity = tileEntityData;
         if (sourceKind == VanillaBlockCatalog.Kind.SKULL) {
             Integer rotation = sourceYaw == null ? null : Integer.valueOf((int) sourceYaw.getDiscreteYawIndex());
             validatedTileEntity = MinecraftTileEntityDataAdapter.transformSkull(

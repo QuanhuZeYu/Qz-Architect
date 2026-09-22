@@ -11,7 +11,7 @@ import java.util.List;
 import org.junit.Test;
 
 import club.heiqi.qz_architect.blueprint.model.BlueprintState;
-import club.heiqi.qz_architect.blueprint.model.TileEntityData;
+import club.heiqi.qz_architect.blueprint.model.ComponentData;
 import net.minecraft.entity.Entity;
 import net.minecraft.profiler.Profiler;
 import net.minecraft.world.World;
@@ -38,7 +38,7 @@ public class MinecraftWorldCaptureSourceTest {
             world, recorder::readState, recorder::captureTileEntity, offset(1000, 2000, 3000));
 
         source.readState(1, 2, 3);
-        source.readTileEntity(4, 5, 6);
+        source.readComponents(4, 5, 6);
 
         assertSame("世界实例必须原样传给状态读取器（不得替换成别的世界）", world, recorder.stateWorld);
         assertSame("TE 读取同样必须收到同一个世界实例", world, recorder.tileWorld);
@@ -124,12 +124,12 @@ public class MinecraftWorldCaptureSourceTest {
             return BlueprintState.empty();
         }
 
-        private TileEntityData captureTileEntity(World world, int x, int y, int z) {
+        private ComponentData captureTileEntity(World world, int x, int y, int z) {
             tileWorld = world;
             tileX.add(x);
             tileY.add(y);
             tileZ.add(z);
-            return new TileEntityData(new byte[] { 1 });
+            return new ComponentData(ComponentData.BLOCK_ENTITY, ComponentData.MINECRAFT_1_7_10_NBT, null, new byte[] { 1 });
         }
     }
 

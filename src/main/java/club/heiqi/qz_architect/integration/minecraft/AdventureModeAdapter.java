@@ -2,7 +2,7 @@ package club.heiqi.qz_architect.integration.minecraft;
 
 import java.util.Map;
 
-import club.heiqi.qz_architect.blueprint.model.TileEntityData;
+import club.heiqi.qz_architect.blueprint.model.ComponentData;
 import club.heiqi.qz_architect.blueprint.projection.MaterialKey;
 import club.heiqi.qz_architect.integration.minecraft.PlacementModeAdapter.Escrow;
 import net.minecraft.block.Block;
@@ -37,7 +37,7 @@ public final class AdventureModeAdapter implements PlacementModeAdapter {
     }
 
     @Override
-    public boolean restoreTileEntityData(Block block, int metadata, TileEntityData tileEntityData) {
+    public boolean restoreTileEntityData(Block block, int metadata, ComponentData tileEntityData) {
         // 委托给生存实现：容器门控与生存一致（问扩展点，含第三方模组容器）
         return inventoryDelegate.restoreTileEntityData(block, metadata, tileEntityData);
     }

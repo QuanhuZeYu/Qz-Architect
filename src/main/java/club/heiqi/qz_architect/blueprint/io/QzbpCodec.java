@@ -15,6 +15,10 @@ public final class QzbpCodec {
     private QzbpCodec() {}
 
     public static void write(final Blueprint blueprint, OutputStream output) throws IOException {
+        write(blueprint, output, BlueprintDecodePolicy.defaultPolicy());
+    }
+
+    public static void write(final Blueprint blueprint, OutputStream output, BlueprintDecodePolicy policy) throws IOException {
         Objects.requireNonNull(blueprint, "blueprint");
         write(blueprint.getHeader(), new QzbpBinaryCodec.CubicCellSource() {
 
@@ -22,14 +26,19 @@ public final class QzbpCodec {
             public club.heiqi.qz_architect.blueprint.model.CubicCell get(long cellIndex) {
                 return blueprint.getCell(cellIndex);
             }
-        }, output);
+        }, output, policy);
     }
 
     public static void write(
         BlueprintHeader header,
         QzbpBinaryCodec.CubicCellSource source,
         OutputStream output) throws IOException {
-        QzbpBinaryCodec.writeLatest(header, source, output);
+        write(header, source, output, BlueprintDecodePolicy.defaultPolicy());
+    }
+
+    public static void write(BlueprintHeader header, QzbpBinaryCodec.CubicCellSource source,
+        OutputStream output, BlueprintDecodePolicy policy) throws IOException {
+        QzbpBinaryCodec.writeLatest(header, source, output, policy);
     }
 
     public static Blueprint read(InputStream input, BlueprintDecodePolicy policy) throws IOException {
@@ -56,7 +65,12 @@ public final class QzbpCodec {
     }
 
     public static StreamingWriter streamingWriter(BlueprintHeader header, OutputStream output) throws IOException {
-        return new StreamingWriter(header, output);
+        return streamingWriter(header, output, BlueprintDecodePolicy.defaultPolicy());
+    }
+
+    public static StreamingWriter streamingWriter(BlueprintHeader header, OutputStream output,
+        BlueprintDecodePolicy policy) throws IOException {
+        return new StreamingWriter(header, output, policy);
     }
 
     private static void requireEof(InputStream input) throws IOException {
@@ -70,10 +84,12 @@ public final class QzbpCodec {
 
         private final BlueprintHeader header;
         private final OutputStream output;
+        private final BlueprintDecodePolicy policy;
         private long cellIndex;
         private boolean complete;
 
-        private StreamingWriter(BlueprintHeader header, OutputStream output) throws IOException {
+        private StreamingWriter(BlueprintHeader header, OutputStream output, BlueprintDecodePolicy policy) throws IOException {
+            this.policy = Objects.requireNonNull(policy, "policy");
             this.header = Objects.requireNonNull(header, "header");
             this.output = Objects.requireNonNull(output, "output");
             QzbpBinaryCodec.writeLatestHeader(header, output);
@@ -83,7 +99,7 @@ public final class QzbpCodec {
             if (complete || cellIndex >= header.getCellCount()) {
                 throw new IllegalStateException("QZBP streaming writer cannot accept another cell");
             }
-            QzbpBinaryCodec.writeLatestCell(header, cellIndex, cell, output);
+            QzbpBinaryCodec.writeLatestCell(header, cellIndex, cell, output, policy);
             cellIndex++;
         }
 

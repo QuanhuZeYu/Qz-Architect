@@ -11,7 +11,7 @@ import java.util.Objects;
  */
 public final class LayerSliceGrid implements Iterable<WorldSegment> {
 
-    private final PlacementBounds bounds;
+    private final RegionBounds bounds;
     private final LayerOrder order;
     private final int minSegX;
     private final int minSegY;
@@ -24,12 +24,12 @@ public final class LayerSliceGrid implements Iterable<WorldSegment> {
     private final long slices;
     private final int shift;
 
-    public LayerSliceGrid(PlacementBounds bounds, LayerOrder order) {
+    public LayerSliceGrid(RegionBounds bounds, LayerOrder order) {
         this(bounds, order, false);
     }
 
     /** 低驻留配置用单格工作片，任一有限组闭包只需两列；否则使用段与薄层的交集。 */
-    public LayerSliceGrid(PlacementBounds bounds, LayerOrder order, boolean singleCell) {
+    public LayerSliceGrid(RegionBounds bounds, LayerOrder order, boolean singleCell) {
         shift = singleCell ? 0 : 4;
         this.bounds = Objects.requireNonNull(bounds, "bounds");
         this.order = Objects.requireNonNull(order, "order");
@@ -52,7 +52,7 @@ public final class LayerSliceGrid implements Iterable<WorldSegment> {
         slices = Math.multiplyExact(layers, slicesPerLayer);
     }
 
-    public PlacementBounds bounds() { return bounds; }
+    public RegionBounds bounds() { return bounds; }
     public LayerOrder order() { return order; }
     public long layerCount() { return layers; }
     public long sliceCount() { return slices; }
@@ -111,7 +111,7 @@ public final class LayerSliceGrid implements Iterable<WorldSegment> {
         long sizeY = Math.min((long) y + dy, ((long) sy << shift) + edge) - minY;
         long sizeZ = Math.min((long) z + dz, ((long) sz << shift) + edge) - minZ;
         return WorldSegment.clipped(minX >> 4, minY >> 4, minZ >> 4,
-            PlacementBounds.at(minX, minY, minZ, sizeX, sizeY, sizeZ));
+            RegionBounds.at(minX, minY, minZ, sizeX, sizeY, sizeZ));
     }
 
     /** 有效目标坐标所属的唯一层片，供有限组裁决最早归属；没有全域 visited 表。 */

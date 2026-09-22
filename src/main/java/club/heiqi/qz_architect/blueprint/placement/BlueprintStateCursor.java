@@ -6,7 +6,8 @@ import club.heiqi.qz_architect.blueprint.model.BlueprintHeader;
 import club.heiqi.qz_architect.blueprint.model.CellSource;
 import club.heiqi.qz_architect.blueprint.model.BlueprintState;
 import club.heiqi.qz_architect.blueprint.model.CubicCell;
-import club.heiqi.qz_architect.blueprint.model.TileEntityData;
+import club.heiqi.qz_architect.blueprint.model.ComponentData;
+import club.heiqi.qz_architect.blueprint.model.BlueprintContent;
 
 /** Random and canonical linear access over the logical blueprint AABB, excluding cell padding. */
 public final class BlueprintStateCursor {
@@ -58,17 +59,25 @@ public final class BlueprintStateCursor {
     }
 
     /** @throws java.io.IOException 来源按需读取失败 */
-    public TileEntityData getTileEntityData(long linearIndex) throws java.io.IOException {
-        return getTileEntityData(localX(linearIndex), localY(linearIndex), localZ(linearIndex));
+    public ComponentData[] getComponents(long linearIndex) throws java.io.IOException {
+        return getComponents(localX(linearIndex), localY(linearIndex), localZ(linearIndex));
     }
 
     /** @throws java.io.IOException 来源按需读取失败 */
-    public TileEntityData getTileEntityData(long localX, long localY, long localZ) throws java.io.IOException {
+    public ComponentData[] getComponents(long localX, long localY, long localZ) throws java.io.IOException {
         CubicCell cell = cellAt(localX, localY, localZ);
-        return cell.getTileEntity(CubicCell.localIndex(
+        return cell.getComponents(CubicCell.localIndex(
             (int) (localX % CubicCell.EDGE),
             (int) (localY % CubicCell.EDGE),
             (int) (localZ % CubicCell.EDGE)));
+    }
+
+    public BlueprintContent getContent(long linearIndex) throws java.io.IOException {
+        return getContent(localX(linearIndex), localY(linearIndex), localZ(linearIndex));
+    }
+
+    public BlueprintContent getContent(long x, long y, long z) throws java.io.IOException {
+        return new BlueprintContent(getState(x, y, z), getComponents(x, y, z));
     }
 
     private CubicCell cellAt(long localX, long localY, long localZ) throws java.io.IOException {

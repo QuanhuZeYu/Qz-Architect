@@ -61,6 +61,8 @@ public final class ClientDecodePolicies {
             .maxPropertiesPerState(Long.MAX_VALUE)
             .maxTotalProperties(Long.MAX_VALUE)
             .maxDiscreteYawSteps(Long.MAX_VALUE)
+            .maxComponentsPerPosition(BlueprintDecodePolicy.DEFAULT_MAX_COMPONENTS_PER_POSITION)
+            .maxCellComponentPayloadBytes(BlueprintDecodePolicy.DEFAULT_MAX_CELL_COMPONENT_PAYLOAD_BYTES)
             .maxTileEntityPayloadBytes(Long.MAX_VALUE)
             .maxDecompressedTileEntityPayloadBytes(Long.MAX_VALUE)
             .build();

@@ -12,7 +12,9 @@ import club.heiqi.qz_architect.blueprint.model.BlueprintState;
 import club.heiqi.qz_architect.blueprint.model.CellSource;
 import club.heiqi.qz_architect.blueprint.model.CubicCell;
 import club.heiqi.qz_architect.blueprint.model.PaletteIdVolume;
-import club.heiqi.qz_architect.blueprint.model.TileEntityData;
+import club.heiqi.qz_architect.blueprint.model.ComponentData;
+import club.heiqi.qz_architect.blueprint.model.BlueprintContent;
+import club.heiqi.qz_architect.blueprint.io.BlueprintDecodePolicy;
 
 /**
  * 从零起点局部来源同步组装完整的规范稠密 cell。
@@ -22,9 +24,10 @@ import club.heiqi.qz_architect.blueprint.model.TileEntityData;
  */
 public final class DenseBlueprintCellSource implements CellSource {
 
+    private final BlueprintDecodePolicy policy;
     private final BlueprintHeader header;
     private final LocalStateSource stateSource;
-    private final LocalTileEntitySource tileEntitySource;
+    private final LocalComponentSource componentSource;
 
     public DenseBlueprintCellSource(BlueprintHeader header, LocalStateSource stateSource) {
         this(header, stateSource, null);
@@ -33,10 +36,16 @@ public final class DenseBlueprintCellSource implements CellSource {
     public DenseBlueprintCellSource(
         BlueprintHeader header,
         LocalStateSource stateSource,
-        LocalTileEntitySource tileEntitySource) {
+        LocalComponentSource componentSource) {
+        this(header, stateSource, componentSource, BlueprintDecodePolicy.defaultPolicy());
+    }
+
+    public DenseBlueprintCellSource(BlueprintHeader header, LocalStateSource stateSource,
+        LocalComponentSource componentSource, BlueprintDecodePolicy policy) {
+        this.policy = Objects.requireNonNull(policy, "policy");
         this.header = Objects.requireNonNull(header, "header");
         this.stateSource = Objects.requireNonNull(stateSource, "stateSource");
-        this.tileEntitySource = tileEntitySource;
+        this.componentSource = componentSource;
     }
 
     @Override
@@ -62,8 +71,9 @@ public final class DenseBlueprintCellSource implements CellSource {
         palette.add(BlueprintState.empty());
         Map<BlueprintState, Integer> paletteIds = new LinkedHashMap<BlueprintState, Integer>();
         int[] ids = new int[CubicCell.VOLUME];
-        List<Integer> tileEntityIndices = new ArrayList<Integer>();
-        List<TileEntityData> tileEntities = new ArrayList<TileEntityData>();
+        List<Integer> componentIndices = new ArrayList<Integer>();
+        List<ComponentData[]> components = new ArrayList<ComponentData[]>();
+        long componentBytes = 0L;
 
         for (int localY = 0; localY < CubicCell.EDGE; localY++) {
             for (int localZ = 0; localZ < CubicCell.EDGE; localZ++) {
@@ -89,14 +99,22 @@ public final class DenseBlueprintCellSource implements CellSource {
                         palette.add(state);
                     }
                     ids[localIndex] = paletteId;
-                    if (tileEntitySource != null) {
-                        TileEntityData tileEntity = tileEntitySource.readTileEntity(
+                    if (componentSource != null) {
+                        ComponentData[] entryComponents = componentSource.readComponents(
                             baseX + localX,
                             baseY + localY,
                             baseZ + localZ);
-                        if (tileEntity != null) {
-                            tileEntityIndices.add(Integer.valueOf(localIndex));
-                            tileEntities.add(tileEntity);
+                        policy.requireComponentCount(Objects.requireNonNull(entryComponents, "component source result").length);
+                        for (ComponentData component : entryComponents) {
+                            int size = Objects.requireNonNull(component, "component").size();
+                            if (size > policy.getMaxTileEntityPayloadBytes()) {
+                                throw new club.heiqi.qz_architect.blueprint.io.BlueprintTooLargeException("Component payload exceeds capture policy");
+                            }
+                            componentBytes = policy.consumeCellComponentPayloadBytes(componentBytes, size);
+                        }
+                        if (entryComponents.length != 0) {
+                            componentIndices.add(Integer.valueOf(localIndex));
+                            components.add(BlueprintContent.canonicalComponents(entryComponents));
                         }
                     }
                 }
@@ -107,14 +125,14 @@ public final class DenseBlueprintCellSource implements CellSource {
         for (int id : ids) {
             volume.append(id);
         }
-        int[] tileEntityIndexArray = new int[tileEntityIndices.size()];
-        for (int entry = 0; entry < tileEntityIndexArray.length; entry++) {
-            tileEntityIndexArray[entry] = tileEntityIndices.get(entry).intValue();
+        int[] componentIndexArray = new int[componentIndices.size()];
+        for (int entry = 0; entry < componentIndexArray.length; entry++) {
+            componentIndexArray[entry] = componentIndices.get(entry).intValue();
         }
         return new CubicCell(
             palette.toArray(new BlueprintState[palette.size()]),
             volume.freeze(),
-            tileEntityIndexArray,
-            tileEntities.toArray(new TileEntityData[tileEntities.size()]));
+            componentIndexArray,
+            components.toArray(new ComponentData[components.size()][]));
     }
 }

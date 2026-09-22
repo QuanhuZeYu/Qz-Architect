@@ -6,7 +6,7 @@ import java.util.Objects;
 
 import club.heiqi.qz_architect.QzArchitect;
 import club.heiqi.qz_architect.blueprint.model.BlueprintHeader;
-import club.heiqi.qz_architect.blueprint.placement.PlacementBounds;
+import club.heiqi.qz_architect.blueprint.placement.RegionBounds;
 import club.heiqi.qz_architect.blueprint.transform.OrthogonalTransform;
 import club.heiqi.qz_architect.client.ClientBlueprintLimitSync;
 import club.heiqi.qz_architect.client.ClientBlueprintPlacementController;
@@ -876,7 +876,7 @@ public final class BlueprintPlacementScreen extends McScreenBridge {
                 return;
             }
             refreshLimit();
-            PlacementBounds bounds = session.getBounds();
+            RegionBounds bounds = session.getBounds();
             BlueprintHeader header = session.getBlueprint().getHeader();
             fileSignal.set(BlueprintUi.abbreviate(session.getFileName(), 44));
             boundsSignal.set(ClientFeedback.describe(

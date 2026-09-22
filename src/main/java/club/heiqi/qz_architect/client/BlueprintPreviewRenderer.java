@@ -9,7 +9,7 @@ import club.heiqi.qz_architect.client.capture.CaptureRegion;
 import club.heiqi.qz_architect.client.placement.ClientPlacementSession;
 import club.heiqi.qz_architect.client.placement.PlacementGhostPreview;
 import club.heiqi.qz_architect.client.placement.ProjectionVisibility;
-import club.heiqi.qz_architect.blueprint.placement.PlacementBounds;
+import club.heiqi.qz_architect.blueprint.placement.RegionBounds;
 import club.heiqi.qz_architect.blueprint.model.Blueprint;
 import club.heiqi.qz_architect.blueprint.projection.ProjectionState;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.ProjectionBox;
@@ -123,7 +123,7 @@ public final class BlueprintPreviewRenderer {
                 renderShell(region.minX(), region.minY(), region.minZ(), region.maxX(), region.maxY(), region.maxZ());
             }
         } else if (placementController.hasPreviewFor(minecraft.theWorld)) {
-            PlacementBounds bounds = placementController.getPreviewBounds();
+            RegionBounds bounds = placementController.getPreviewBounds();
             if (bounds != null) {
                 PlacementGhostPreview preview = ensureGhostPreview();
                 if (preview != null) {

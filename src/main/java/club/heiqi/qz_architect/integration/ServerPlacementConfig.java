@@ -129,6 +129,8 @@ public final class ServerPlacementConfig {
     private static volatile long maxPropertiesPerState = BlueprintDecodePolicy.DEFAULT_MAX_PROPERTIES_PER_STATE;
     private static volatile long maxTotalProperties = BlueprintDecodePolicy.DEFAULT_MAX_TOTAL_PROPERTIES;
     private static volatile long maxDiscreteYawSteps = BlueprintDecodePolicy.DEFAULT_MAX_DISCRETE_YAW_STEPS;
+    private static volatile long maxComponentsPerPosition = BlueprintDecodePolicy.DEFAULT_MAX_COMPONENTS_PER_POSITION;
+    private static volatile long maxCellComponentPayloadBytes = BlueprintDecodePolicy.DEFAULT_MAX_CELL_COMPONENT_PAYLOAD_BYTES;
     private static volatile long maxTileEntityPayloadBytes =
         BlueprintDecodePolicy.DEFAULT_MAX_TILE_ENTITY_PAYLOAD_BYTES;
     private static volatile long maxDecompressedTileEntityPayloadBytes =
@@ -192,6 +194,10 @@ public final class ServerPlacementConfig {
             QzArchitectConfigSchema.MAX_TOTAL_PROPERTIES, BlueprintDecodePolicy.DEFAULT_MAX_TOTAL_PROPERTIES);
         maxDiscreteYawSteps = longOrDefault(
             QzArchitectConfigSchema.MAX_DISCRETE_YAW_STEPS, BlueprintDecodePolicy.DEFAULT_MAX_DISCRETE_YAW_STEPS);
+        maxComponentsPerPosition = longOrDefault(QzArchitectConfigSchema.MAX_COMPONENTS_PER_POSITION,
+            BlueprintDecodePolicy.DEFAULT_MAX_COMPONENTS_PER_POSITION);
+        maxCellComponentPayloadBytes = longOrDefault(QzArchitectConfigSchema.MAX_CELL_COMPONENT_PAYLOAD_BYTES,
+            BlueprintDecodePolicy.DEFAULT_MAX_CELL_COMPONENT_PAYLOAD_BYTES);
         maxTileEntityPayloadBytes = longOrDefault(
             QzArchitectConfigSchema.MAX_TILE_ENTITY_PAYLOAD_BYTES,
             BlueprintDecodePolicy.DEFAULT_MAX_TILE_ENTITY_PAYLOAD_BYTES);
@@ -278,6 +284,8 @@ public final class ServerPlacementConfig {
             .maxPropertiesPerState(maxPropertiesPerState)
             .maxTotalProperties(maxTotalProperties)
             .maxDiscreteYawSteps(maxDiscreteYawSteps)
+            .maxComponentsPerPosition(maxComponentsPerPosition)
+            .maxCellComponentPayloadBytes(maxCellComponentPayloadBytes)
             .maxTileEntityPayloadBytes(maxTileEntityPayloadBytes)
             .maxDecompressedTileEntityPayloadBytes(maxDecompressedTileEntityPayloadBytes)
             .build();

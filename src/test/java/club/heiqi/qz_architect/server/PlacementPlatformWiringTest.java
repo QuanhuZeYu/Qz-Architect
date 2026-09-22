@@ -32,13 +32,15 @@ import club.heiqi.qz_architect.blueprint.io.QzbpCodec;
 import club.heiqi.qz_architect.blueprint.model.Blueprint;
 import club.heiqi.qz_architect.blueprint.model.BlueprintHeader;
 import club.heiqi.qz_architect.blueprint.model.BlueprintState;
+import club.heiqi.qz_architect.blueprint.model.ComponentData;
+import club.heiqi.qz_architect.blueprint.model.BlueprintContent;
 import club.heiqi.qz_architect.blueprint.model.ContentId;
 import club.heiqi.qz_architect.blueprint.model.CubicCell;
 import club.heiqi.qz_architect.blueprint.model.PaletteIdVolume;
 import club.heiqi.qz_architect.blueprint.job.BlueprintJobStage;
 import club.heiqi.qz_architect.blueprint.job.JobLifecycle;
 import club.heiqi.qz_architect.blueprint.placement.LayerOrder;
-import club.heiqi.qz_architect.blueprint.placement.PlacementBounds;
+import club.heiqi.qz_architect.blueprint.placement.RegionBounds;
 import club.heiqi.qz_architect.blueprint.placement.PlacementMode;
 import club.heiqi.qz_architect.blueprint.placement.PlacementCursorSource;
 import club.heiqi.qz_architect.blueprint.placement.PlacementScope;
@@ -570,11 +572,11 @@ public class PlacementPlatformWiringTest {
             public long localX(long index) { return index; }
             public long localY(long index) { return 0L; }
             public long localZ(long index) { return 0L; }
-            public PlacementSlot get(long index) { return PlacementSlot.supported(BlueprintState.empty(), null); }
+            public PlacementSlot get(long index) { return PlacementSlot.supported(new BlueprintContent(BlueprintState.empty(), new ComponentData[0])); }
         };
         BuildJob job = new BuildJob(player, projection, world,
             new ScopedPlacementCursor(source, PlacementScope.full(2, 1, 1)),
-            PlacementBounds.at(0, 64, 0, 2, 1, 1),
+            RegionBounds.at(0, 64, 0, 2, 1, 1),
             new RunIdentity(1, id, Operation.BUILD.getCode(), 1L),
             new ServerProjectionRegistry.ObservationClock(), shellIdentity(block),
             state -> new ResolvedState(block, 0), new MinecraftTileEntityDataAdapter(),
@@ -1726,7 +1728,7 @@ public class PlacementPlatformWiringTest {
         manager().create(player, createRequest(0, false), created);
         long id = created.receipt.getProjectionId();
         Projection projection = projectionsOf(manager()).get(Long.valueOf(id));
-        PlacementBounds bounds = projection.getBounds();
+        RegionBounds bounds = projection.getBounds();
         useWorldDirectory(null);
         ReceiptRecorder moved = new ReceiptRecorder();
         manager().operate(player, OperationRequest.move(id, 90, 64, 90), moved);

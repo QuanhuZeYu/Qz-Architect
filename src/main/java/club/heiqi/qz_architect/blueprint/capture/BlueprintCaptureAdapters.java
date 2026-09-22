@@ -44,7 +44,7 @@ public final class BlueprintCaptureAdapters {
     public static CellSource capture(
         BlueprintHeader header,
         LocalStateSource states,
-        LocalTileEntitySource tileEntities) throws IOException {
+        LocalComponentSource tileEntities) throws IOException {
         for (BlueprintCaptureAdapter adapter : REGISTRY.fallbacks()) {
             CellSource source = adapter.capture(header, states, tileEntities);
             if (source != null) {

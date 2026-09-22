@@ -18,7 +18,7 @@ import club.heiqi.qz_architect.blueprint.model.ContentId;
 import club.heiqi.qz_architect.blueprint.model.CubicCell;
 import club.heiqi.qz_architect.blueprint.model.PaletteIdVolume;
 import club.heiqi.qz_architect.blueprint.model.StateValue;
-import club.heiqi.qz_architect.blueprint.model.TileEntityData;
+import club.heiqi.qz_architect.blueprint.model.ComponentData;
 import club.heiqi.qz_architect.blueprint.placement.PlacementBlueprints;
 
 /** 多人服务器安全设计 N3/N4 解码器加固的单元测试。 */
@@ -64,6 +64,8 @@ public class QzbpDecodeHardeningTest {
             .maxPropertiesPerState(Long.MAX_VALUE)
             .maxTotalProperties(Long.MAX_VALUE)
             .maxDiscreteYawSteps(Long.MAX_VALUE)
+            .maxComponentsPerPosition(BlueprintDecodePolicy.DEFAULT_MAX_COMPONENTS_PER_POSITION)
+            .maxCellComponentPayloadBytes(BlueprintDecodePolicy.DEFAULT_MAX_CELL_COMPONENT_PAYLOAD_BYTES)
             .maxTileEntityPayloadBytes(Long.MAX_VALUE)
             .maxDecompressedTileEntityPayloadBytes(Long.MAX_VALUE)
             .build();
@@ -71,7 +73,7 @@ public class QzbpDecodeHardeningTest {
 
     @Test
     public void truncatedVarIntAndPayloadAreRejectedAsFormatErrors() throws Exception {
-        byte[] encoded = encode(blueprint(1, 1, 1, "test:ok", "Ok", new TileEntityData(new byte[8])));
+        byte[] encoded = encode(blueprint(1, 1, 1, "test:ok", "Ok", new ComponentData(ComponentData.BLOCK_ENTITY, ComponentData.MINECRAFT_1_7_10_NBT, null, new byte[8])));
 
         byte[] truncatedCellVarInt = Arrays.copyOf(encoded, encoded.length - 9);
         assertThrows(
@@ -111,7 +113,7 @@ public class QzbpDecodeHardeningTest {
      */
     @Test
     public void tileEntityPayloadBeyondPolicyIsTooLarge() throws Exception {
-        byte[] encoded = encode(blueprint(1, 1, 1, "test:te", "Te", new TileEntityData(new byte[8])));
+        byte[] encoded = encode(blueprint(1, 1, 1, "test:te", "Te", new ComponentData(ComponentData.BLOCK_ENTITY, ComponentData.MINECRAFT_1_7_10_NBT, null, new byte[8])));
         BlueprintDecodePolicy tiny = BlueprintDecodePolicy.builder()
             .maxDimension(16)
             .maxCellCount(8)
@@ -121,6 +123,8 @@ public class QzbpDecodeHardeningTest {
             .maxPropertiesPerState(8)
             .maxTotalProperties(64)
             .maxDiscreteYawSteps(16)
+            .maxComponentsPerPosition(BlueprintDecodePolicy.DEFAULT_MAX_COMPONENTS_PER_POSITION)
+            .maxCellComponentPayloadBytes(BlueprintDecodePolicy.DEFAULT_MAX_CELL_COMPONENT_PAYLOAD_BYTES)
             .maxTileEntityPayloadBytes(4)
             .maxDecompressedTileEntityPayloadBytes(64)
             .build();
@@ -142,7 +146,7 @@ public class QzbpDecodeHardeningTest {
         return output.toByteArray();
     }
 
-    private static Blueprint blueprint(long sizeX, long sizeY, long sizeZ, String id, String name, TileEntityData data) {
+    private static Blueprint blueprint(long sizeX, long sizeY, long sizeZ, String id, String name, ComponentData data) {
         BlueprintHeader header = new BlueprintHeader(ContentId.parse(id), name, sizeX, sizeY, sizeZ);
         Blueprint.Builder builder = Blueprint.builder(header);
         // 尺寸是世界方块数，派生 cell 数按 CubicCell.EDGE=16 向上取整；Builder 要求每个派生 cell 都已就位，
@@ -153,7 +157,7 @@ public class QzbpDecodeHardeningTest {
         return builder.build();
     }
 
-    private static CubicCell cell(TileEntityData data) {
+    private static CubicCell cell(ComponentData data) {
         BlueprintState state = BlueprintState.content(
             LegacyBlockStateEncoding.SCHEMA,
             ContentId.parse("test:block"),
@@ -169,7 +173,7 @@ public class QzbpDecodeHardeningTest {
                 new BlueprintState[] { BlueprintState.empty(), state },
                 ids.freeze(),
                 new int[] { 0 },
-                new TileEntityData[] { data });
+                new ComponentData[][] { { data } });
     }
 
     private static String repeat(char value, int count) {

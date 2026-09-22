@@ -13,7 +13,7 @@ import club.heiqi.qz_architect.blueprint.model.Blueprint;
 import club.heiqi.qz_architect.blueprint.model.BlueprintHeader;
 import club.heiqi.qz_architect.blueprint.model.CellRange;
 import club.heiqi.qz_architect.blueprint.model.CubicCell;
-import club.heiqi.qz_architect.blueprint.placement.PlacementBounds;
+import club.heiqi.qz_architect.blueprint.placement.RegionBounds;
 import club.heiqi.qz_architect.blueprint.placement.PlacementScope;
 import club.heiqi.qz_architect.blueprint.placement.ScopedCellRanges;
 import club.heiqi.qz_architect.client.render.DirectGlGhostBackend;
@@ -81,7 +81,7 @@ public final class PlacementGhostPreview {
         occupiedCounts = new int[count];
         unknownCounts = new int[count];
         reportedScanFailures = new BitSet(count);
-        PlacementBounds bounds = session.getBounds();
+        RegionBounds bounds = session.getBounds();
         originX = bounds.minX();
         originY = bounds.minY();
         originZ = bounds.minZ();
@@ -252,7 +252,7 @@ public final class PlacementGhostPreview {
     }
 
     private void syncOrigin() {
-        PlacementBounds bounds = session.getBounds();
+        RegionBounds bounds = session.getBounds();
         if (originX == bounds.minX() && originY == bounds.minY() && originZ == bounds.minZ()) {
             return;
         }

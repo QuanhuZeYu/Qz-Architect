@@ -17,7 +17,7 @@ import java.util.List;
 import org.junit.Test;
 
 import club.heiqi.qz_architect.blueprint.placement.LayerOrder;
-import club.heiqi.qz_architect.blueprint.placement.PlacementBounds;
+import club.heiqi.qz_architect.blueprint.placement.RegionBounds;
 import club.heiqi.qz_architect.blueprint.placement.PlacementMode;
 import club.heiqi.qz_architect.blueprint.transform.OrthogonalTransform;
 import club.heiqi.qz_architect.server.ProjectionStore;
@@ -906,7 +906,7 @@ public class ProjectionModelTest {
     /** 带世界范围的样本：与 {@link #sample()} 的锚点一致。 */
     private static Projection sampleWithBounds() {
         Projection projection = sample();
-        projection.setBounds(PlacementBounds.at(10, 64, -20, 4, 6, 3));
+        projection.setBounds(RegionBounds.at(10, 64, -20, 4, 6, 3));
         return projection;
     }
 

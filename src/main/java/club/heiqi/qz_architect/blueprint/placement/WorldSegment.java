@@ -24,7 +24,7 @@ public final class WorldSegment {
     private final long sizeZ;
     private final long cellCount;
 
-    private WorldSegment(int segX, int segY, int segZ, PlacementBounds bounds) {
+    private WorldSegment(int segX, int segY, int segZ, RegionBounds bounds) {
         this.segX = segX;
         this.segY = segY;
         this.segZ = segZ;
@@ -46,7 +46,7 @@ public final class WorldSegment {
     /**
      * @return 该段与作用域的交集；空交集返回 null（不伪造首段）
      */
-    public static WorldSegment clipped(int segX, int segY, int segZ, PlacementBounds bounds) {
+    public static WorldSegment clipped(int segX, int segY, int segZ, RegionBounds bounds) {
         WorldSegment segment = new WorldSegment(segX, segY, segZ, bounds);
         if (segment.minX > bounds.maxX() || segment.minY > bounds.maxY() || segment.minZ > bounds.maxZ()) {
             return null;

@@ -13,7 +13,7 @@ import org.junit.FixMethodOrder;
 import org.junit.Test;
 import org.junit.runners.MethodSorters;
 
-import club.heiqi.qz_architect.blueprint.model.TileEntityData;
+import club.heiqi.qz_architect.blueprint.model.ComponentData;
 import club.heiqi.qz_architect.integration.minecraft.AdventureModeAdapter;
 import club.heiqi.qz_architect.integration.minecraft.CostSeamTestBridge;
 import club.heiqi.qz_architect.integration.minecraft.CreativeModeAdapter;
@@ -272,7 +272,7 @@ public class ContainerGateAdaptersTest {
     public void gCostResolverSeamConsultsTheGateWithMetadata() throws Exception {
         ContainerGateAdapters.register(
             new MetadataGate("test:cost_seam_gate", MODDED_MACHINE, MACHINE_CONTAINER_METADATA));
-        TileEntityData data = new TileEntityData(encode(sampleTileEntity()));
+        ComponentData data = new ComponentData(ComponentData.BLOCK_ENTITY, ComponentData.MINECRAFT_1_7_10_NBT, null, encode(sampleTileEntity()));
 
         assertNull("受门控的格：需求堆不带 TE NBT（否则蓝图物品栏内容会进入匹配）",
             CostSeamTestBridge.tileEntityNbtForCost(MODDED_MACHINE, MACHINE_CONTAINER_METADATA, data));

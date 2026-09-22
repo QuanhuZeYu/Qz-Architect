@@ -14,7 +14,7 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 
 import club.heiqi.qz_architect.blueprint.placement.LayerOrder;
-import club.heiqi.qz_architect.blueprint.placement.PlacementBounds;
+import club.heiqi.qz_architect.blueprint.placement.RegionBounds;
 import club.heiqi.qz_architect.blueprint.placement.PlacementMode;
 import club.heiqi.qz_architect.blueprint.transform.OrthogonalTransform;
 
@@ -71,7 +71,12 @@ public final class ProjectionCodec {
         output.writeInt(projection.getOriginX());
         output.writeInt(projection.getOriginY());
         output.writeInt(projection.getOriginZ());
-        PlacementBounds bounds = projection.getBounds();
+        RegionBounds bounds = projection.getBounds();
+        // 存档尺寸仍是有符号 int；纯几何可表示更大区间，不能在这里静默缩窄。
+        if (bounds != null && (bounds.sizeX() > Integer.MAX_VALUE || bounds.sizeY() > Integer.MAX_VALUE
+            || bounds.sizeZ() > Integer.MAX_VALUE)) {
+            throw new IOException("Projection bounds exceed save dimension range");
+        }
         output.writeByte(bounds == null ? 0 : 1);
         // 缺框仍是当前格式域内的合法未知；固定宽度空位必须全零，不混入隐藏作用域。
         output.writeInt(bounds == null ? 0 : bounds.minX());
@@ -153,9 +158,9 @@ public final class ProjectionCodec {
         int boxSizeX = input.readInt();
         int boxSizeY = input.readInt();
         int boxSizeZ = input.readInt();
-        PlacementBounds bounds = null;
+        RegionBounds bounds = null;
         if (hasBox) {
-            bounds = PlacementBounds.at(boxMinX, boxMinY, boxMinZ, boxSizeX, boxSizeY, boxSizeZ);
+            bounds = RegionBounds.at(boxMinX, boxMinY, boxMinZ, boxSizeX, boxSizeY, boxSizeZ);
         } else if (boxMinX != 0 || boxMinY != 0 || boxMinZ != 0 || boxSizeX != 0 || boxSizeY != 0 || boxSizeZ != 0) {
             throw new IOException("Unknown projection box must have zero placeholders");
         }

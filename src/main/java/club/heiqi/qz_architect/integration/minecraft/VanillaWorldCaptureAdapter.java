@@ -3,7 +3,7 @@ package club.heiqi.qz_architect.integration.minecraft;
 import club.heiqi.qz_architect.blueprint.capture.BlueprintCaptureAdapter;
 import club.heiqi.qz_architect.blueprint.capture.DenseBlueprintCellSource;
 import club.heiqi.qz_architect.blueprint.capture.LocalStateSource;
-import club.heiqi.qz_architect.blueprint.capture.LocalTileEntitySource;
+import club.heiqi.qz_architect.blueprint.capture.LocalComponentSource;
 import club.heiqi.qz_architect.blueprint.model.BlueprintHeader;
 import club.heiqi.qz_architect.blueprint.model.CellSource;
 
@@ -27,9 +27,10 @@ public final class VanillaWorldCaptureAdapter implements BlueprintCaptureAdapter
     public CellSource capture(
         BlueprintHeader header,
         LocalStateSource states,
-        LocalTileEntitySource tileEntities) {
+        LocalComponentSource tileEntities) {
         // 原版口径就是「逐格直读」：将两个来源交给稠密 cell 构造器
-        return new DenseBlueprintCellSource(header, states, tileEntities);
+        return new DenseBlueprintCellSource(header, states, tileEntities,
+            club.heiqi.qz_architect.integration.ServerPlacementConfig.decodePolicy());
     }
 
     @Override

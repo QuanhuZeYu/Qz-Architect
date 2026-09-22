@@ -6,7 +6,7 @@ import java.util.Map;
 import java.util.Objects;
 
 import club.heiqi.qz_architect.blueprint.placement.LayerOrder;
-import club.heiqi.qz_architect.blueprint.placement.PlacementBounds;
+import club.heiqi.qz_architect.blueprint.placement.RegionBounds;
 import club.heiqi.qz_architect.blueprint.placement.PlacementMode;
 import club.heiqi.qz_architect.blueprint.transform.OrthogonalTransform;
 
@@ -48,7 +48,7 @@ public final class Projection {
      * 首次主动 FILL 解码时按投影自己的参数重建并写回；装载与登录列表只读取已有快照，
      * 不为未知边界主动扫描定义。</p>
      */
-    private PlacementBounds bounds;
+    private RegionBounds bounds;
     private final byte[] qzbp;
     /** 定义字节不可变，摘要首次主动使用才计算；不因列表加载或每次 FILL 重哈希。 */
     private String qzbpDigest;
@@ -156,7 +156,7 @@ public final class Projection {
         return originZ;
     }
 
-    public PlacementBounds getBounds() {
+    public RegionBounds getBounds() {
         return bounds;
     }
 
@@ -165,7 +165,7 @@ public final class Projection {
      *
      * @param bounds 范围；null 表示当前算不出（蓝图读不回来 / 受理时未算出），与旧档无关
      */
-    public void setBounds(PlacementBounds bounds) {
+    public void setBounds(RegionBounds bounds) {
         this.bounds = bounds;
     }
 
@@ -235,7 +235,7 @@ public final class Projection {
     }
 
     /** 锚点与边界同笔提交；平移不修改姿态、层序、预算或材料。 */
-    public void moveTo(int originX, int originY, int originZ, PlacementBounds bounds) {
+    public void moveTo(int originX, int originY, int originZ, RegionBounds bounds) {
         this.originX = originX;
         this.originY = originY;
         this.originZ = originZ;

@@ -25,7 +25,7 @@ import club.heiqi.qz_architect.blueprint.model.BlueprintState;
 import club.heiqi.qz_architect.blueprint.model.ContentId;
 import club.heiqi.qz_architect.blueprint.model.CubicCell;
 import club.heiqi.qz_architect.blueprint.model.PaletteIdVolume;
-import club.heiqi.qz_architect.blueprint.model.TileEntityData;
+import club.heiqi.qz_architect.blueprint.model.ComponentData;
 import club.heiqi.qz_architect.blueprint.placement.PagedRecordStore;
 import club.heiqi.qz_architect.blueprint.placement.PlacementBlueprints;
 
@@ -110,7 +110,9 @@ public class IndexedBlueprintTest {
         for (BlueprintDecodePolicy policy : new BlueprintDecodePolicy[] {
             policy(2, Long.MAX_VALUE, Long.MAX_VALUE),
             policy(Long.MAX_VALUE, 5, Long.MAX_VALUE),
-            policy(Long.MAX_VALUE, Long.MAX_VALUE, 180)
+            policy(Long.MAX_VALUE, Long.MAX_VALUE, 180
+                + ComponentData.BLOCK_ENTITY.toString().length()
+                + ComponentData.MINECRAFT_1_7_10_NBT.getFormatId().toString().length())
         }) {
             assertThrows(BlueprintTooLargeException.class, () -> QzbpCodec.read(new ByteArrayInputStream(small), policy));
             try (IndexedBlueprint lazy = PlacementBlueprints.openBuild(small, policy)) {
@@ -126,7 +128,9 @@ public class IndexedBlueprintTest {
         return BlueprintDecodePolicy.builder().maxDimension(Long.MAX_VALUE).maxCellCount(Long.MAX_VALUE)
             .maxStringBytes(Long.MAX_VALUE).maxTotalStringBytes(strings).maxTotalStates(states)
             .maxPropertiesPerState(Long.MAX_VALUE).maxTotalProperties(properties)
-            .maxDiscreteYawSteps(Long.MAX_VALUE).maxTileEntityPayloadBytes(Integer.MAX_VALUE)
+            .maxDiscreteYawSteps(Long.MAX_VALUE).maxComponentsPerPosition(BlueprintDecodePolicy.DEFAULT_MAX_COMPONENTS_PER_POSITION)
+            .maxCellComponentPayloadBytes(BlueprintDecodePolicy.DEFAULT_MAX_CELL_COMPONENT_PAYLOAD_BYTES)
+            .maxTileEntityPayloadBytes(Integer.MAX_VALUE)
             .maxDecompressedTileEntityPayloadBytes(Integer.MAX_VALUE).build();
     }
 
@@ -138,12 +142,21 @@ public class IndexedBlueprintTest {
         BlueprintHeader header = new BlueprintHeader(ContentId.parse("test:indexed"), "定义", count * 16L, 1, 1);
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         QzbpCodec.StreamingWriter writer = QzbpCodec.streamingWriter(header, out);
+        // 夹具同时用于真实变换；必须有合法实体 ID，不能再靠空 compound 绕过可信 NBT 校验。
+        ByteArrayOutputStream payload = new ByteArrayOutputStream();
+        java.io.DataOutputStream nbt = new java.io.DataOutputStream(payload);
+        nbt.writeByte(10);
+        nbt.writeUTF("");
+        nbt.writeByte(8);
+        nbt.writeUTF("id");
+        nbt.writeUTF("test:entity");
+        nbt.writeByte(0);
         for (int i = 0; i < count; i++) {
             BlueprintState state = LegacyBlockStateEncoding.opaque(ContentId.parse(blockName), i % 16);
             PaletteIdVolume.Builder ids = new PaletteIdVolume.Builder(CubicCell.VOLUME, 2);
             for (int slot = 0; slot < CubicCell.VOLUME; slot++) ids.append(slot == 0 ? 1 : 0);
             writer.append(new CubicCell(new BlueprintState[] { BlueprintState.empty(), state }, ids.freeze(),
-                new int[] { 0 }, new TileEntityData[] { new TileEntityData(new byte[] { 10, 0, 0, 0 }) }));
+                new int[] { 0 }, new ComponentData[][] { { new ComponentData(ComponentData.BLOCK_ENTITY, ComponentData.MINECRAFT_1_7_10_NBT, null, payload.toByteArray()) } }));
         }
         writer.complete();
         return out.toByteArray();

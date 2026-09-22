@@ -13,25 +13,25 @@ public final class CubicCell {
 
     private final BlueprintState[] palette;
     private final PaletteIdVolume paletteIds;
-    private final int[] tileEntityIndices;
-    private final TileEntityData[] tileEntities;
+    private final int[] componentIndices;
+    private final ComponentData[][] components;
     private final int hashCode;
 
     public CubicCell(BlueprintState[] palette, PaletteIdVolume paletteIds) {
-        this(palette, paletteIds, new int[0], new TileEntityData[0]);
+        this(palette, paletteIds, new int[0], new ComponentData[0][]);
     }
 
     public CubicCell(
         BlueprintState[] palette,
         PaletteIdVolume paletteIds,
-        int[] tileEntityIndices,
-        TileEntityData[] tileEntities) {
+        int[] componentIndices,
+        ComponentData[][] components) {
         Objects.requireNonNull(palette, "palette");
         this.paletteIds = Objects.requireNonNull(paletteIds, "paletteIds");
-        Objects.requireNonNull(tileEntityIndices, "tileEntityIndices");
-        Objects.requireNonNull(tileEntities, "tileEntities");
-        if (tileEntityIndices.length != tileEntities.length) {
-            throw new IllegalArgumentException("TileEntity indices and payload counts must match");
+        Objects.requireNonNull(componentIndices, "componentIndices");
+        Objects.requireNonNull(components, "components");
+        if (componentIndices.length != components.length) {
+            throw new IllegalArgumentException("Component indices and payload counts must match");
         }
         if (palette.length < 1 || palette.length > PaletteIdVolume.MAX_PALETTE_COUNT) {
             throw new IllegalArgumentException("Cell palette count must be between 1 and 4097");
@@ -78,24 +78,25 @@ public final class CubicCell {
             throw new IllegalArgumentException("Every non-empty palette state must be referenced");
         }
 
-        this.tileEntityIndices = tileEntityIndices.clone();
-        this.tileEntities = tileEntities.clone();
+        this.componentIndices = componentIndices.clone();
+        this.components = components.clone();
         int previousIndex = -1;
-        for (int entry = 0; entry < this.tileEntityIndices.length; entry++) {
-            int localIndex = this.tileEntityIndices[entry];
+        for (int entry = 0; entry < this.componentIndices.length; entry++) {
+            int localIndex = this.componentIndices[entry];
             if (localIndex <= previousIndex || localIndex >= VOLUME) {
-                throw new IllegalArgumentException("TileEntity local indices must be strictly increasing within the cell");
+                throw new IllegalArgumentException("Component local indices must be strictly increasing within the cell");
             }
             if (paletteIds.get(localIndex) == 0) {
-                throw new IllegalArgumentException("EmptyState cannot carry TileEntity data");
+                throw new IllegalArgumentException("EmptyState cannot carry Component data");
             }
-            Objects.requireNonNull(this.tileEntities[entry], "tileEntity data");
+            this.components[entry] = BlueprintContent.canonicalComponents(this.components[entry]);
+            if (this.components[entry].length == 0) throw new IllegalArgumentException("Sparse component entry must not be empty");
             previousIndex = localIndex;
         }
 
         int result = 31 * Arrays.hashCode(this.palette) + paletteIds.hashCode();
-        result = 31 * result + Arrays.hashCode(this.tileEntityIndices);
-        hashCode = 31 * result + Arrays.hashCode(this.tileEntities);
+        result = 31 * result + Arrays.hashCode(this.componentIndices);
+        hashCode = 31 * result + Arrays.deepHashCode(this.components);
     }
 
     public static int localIndex(int x, int y, int z) {
@@ -133,24 +134,28 @@ public final class CubicCell {
         return palette[getPaletteId(x, y, z)];
     }
 
-    public int getTileEntityCount() {
-        return tileEntityIndices.length;
+    public int getComponentPositionCount() {
+        return componentIndices.length;
     }
 
-    public int getTileEntityLocalIndex(int entry) {
-        return tileEntityIndices[entry];
+    public int getComponentLocalIndex(int entry) {
+        return componentIndices[entry];
     }
 
-    public TileEntityData getTileEntityByEntry(int entry) {
-        return tileEntities[entry];
+    public int getComponentCountByEntry(int entry) { return components[entry].length; }
+
+    public ComponentData getComponentByEntry(int entry, int component) { return components[entry][component]; }
+
+    public ComponentData[] getComponentsByEntry(int entry) {
+        return components[entry].clone();
     }
 
-    public TileEntityData getTileEntity(int localIndex) {
+    public ComponentData[] getComponents(int localIndex) {
         if (localIndex < 0 || localIndex >= VOLUME) {
             throw new IndexOutOfBoundsException("Cell local index: " + localIndex);
         }
-        int entry = Arrays.binarySearch(tileEntityIndices, localIndex);
-        return entry < 0 ? null : tileEntities[entry];
+        int entry = Arrays.binarySearch(componentIndices, localIndex);
+        return entry < 0 ? new ComponentData[0] : components[entry].clone();
     }
 
     @Override
@@ -164,8 +169,8 @@ public final class CubicCell {
         CubicCell that = (CubicCell) other;
         return Arrays.equals(palette, that.palette)
             && paletteIds.equals(that.paletteIds)
-            && Arrays.equals(tileEntityIndices, that.tileEntityIndices)
-            && Arrays.equals(tileEntities, that.tileEntities);
+            && Arrays.equals(componentIndices, that.componentIndices)
+            && Arrays.deepEquals(components, that.components);
     }
 
     @Override

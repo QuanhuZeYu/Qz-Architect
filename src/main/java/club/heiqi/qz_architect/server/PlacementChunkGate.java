@@ -5,7 +5,8 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 
 import club.heiqi.qz_architect.QzArchitect;
-import club.heiqi.qz_architect.blueprint.placement.PlacementBounds;
+import club.heiqi.qz_architect.blueprint.placement.RegionBounds;
+import club.heiqi.qz_architect.integration.minecraft.MinecraftWorldDomain;
 import club.heiqi.qz_architect.integration.ServerPlacementConfig;
 import club.heiqi.qz_architect.integration.minecraft.MinecraftChunkSupplyPlatform;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.Status;
@@ -21,7 +22,7 @@ import net.minecraft.world.WorldServer;
  * 接到放置侧的唯一落点（用户 2026-09-19 裁定 ②：创建侧与放置侧共用同一份区块可用性语义）。</p>
  *
  * <h3>BUILD 活动窗口</h3>
- * <p>{@link #openWindow(WorldServer, PlacementBounds, int)} 持有本工作片的有限组闭包，
+ * <p>{@link #openWindow(WorldServer, RegionBounds, int)} 持有本工作片的有限组闭包，
  * 片收敛后逐列归还，驻留不随已处理总段数增长。窗口列数只抬高供给下限，
  * 真正的有界性来自 {@link #releaseColumn(int, int)}，不恢复世界。</p>
  *
@@ -254,11 +255,11 @@ final class PlacementChunkGate {
      *
      * @param windowColumns 活动窗口列数（配置下界 maxResidentChunks &ge; 2 已由配置加载校验）
      */
-    static PlacementChunkGate openWindow(WorldServer world, PlacementBounds bounds, int windowColumns) {
-        int minChunkX = bounds.minChunkX();
-        int maxChunkX = bounds.maxChunkX();
-        int minChunkZ = bounds.minChunkZ();
-        int maxChunkZ = bounds.maxChunkZ();
+    static PlacementChunkGate openWindow(WorldServer world, RegionBounds bounds, int windowColumns) {
+        int minChunkX = MinecraftWorldDomain.minChunkX(bounds);
+        int maxChunkX = MinecraftWorldDomain.maxChunkX(bounds);
+        int minChunkZ = MinecraftWorldDomain.minChunkZ(bounds);
+        int maxChunkZ = MinecraftWorldDomain.maxChunkZ(bounds);
         ChunkSupplyPlatform platform = new MinecraftChunkSupplyPlatform(world);
         long width = (long) maxChunkX - (long) minChunkX + 1L;
         long depth = (long) maxChunkZ - (long) minChunkZ + 1L;
@@ -318,16 +319,16 @@ final class PlacementChunkGate {
      * @param bounds       这一步的足迹（BUILD 当前窗口作用域）
      * @param columnsAhead 最多预取多少列（调用方取当次 {@code chunksPerTick}）
      */
-    void prefetch(PlacementBounds bounds, int blockX, int blockZ, int columnsAhead) {
+    void prefetch(RegionBounds bounds, int blockX, int blockZ, int columnsAhead) {
         if (released || columnsAhead <= 0) {
             return;
         }
         int chunkX = blockX >> 4;
         int chunkZ = blockZ >> 4;
         int remaining = columnsAhead;
-        for (int z = chunkZ; z <= bounds.maxChunkZ() && remaining > 0; z++) {
-            int firstX = z == chunkZ ? chunkX : bounds.minChunkX();
-            for (int x = firstX; x <= bounds.maxChunkX() && remaining > 0; x++) {
+        for (int z = chunkZ; z <= MinecraftWorldDomain.maxChunkZ(bounds) && remaining > 0; z++) {
+            int firstX = z == chunkZ ? chunkX : MinecraftWorldDomain.minChunkX(bounds);
+            for (int x = firstX; x <= MinecraftWorldDomain.maxChunkX(bounds) && remaining > 0; x++) {
                 forward.ready(x << 4, z << 4);
                 remaining--;
             }

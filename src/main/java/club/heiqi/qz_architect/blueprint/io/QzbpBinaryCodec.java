@@ -20,7 +20,7 @@ import club.heiqi.qz_architect.blueprint.model.CubicCell;
 import club.heiqi.qz_architect.blueprint.model.PaletteIdVolume;
 import club.heiqi.qz_architect.blueprint.model.StateValue;
 import club.heiqi.qz_architect.blueprint.model.SchemaRef;
-import club.heiqi.qz_architect.blueprint.model.TileEntityData;
+import club.heiqi.qz_architect.blueprint.model.ComponentData;
 
 /** Deterministic object and streaming codec for the current QZBP v3 wire. */
 public final class QzbpBinaryCodec {
@@ -56,13 +56,14 @@ public final class QzbpBinaryCodec {
     }
 
     static void writeLatest(BlueprintHeader header, CubicCellSource source, OutputStream output) throws IOException {
-        writeVersion(header, source, output);
+        writeLatest(header, source, output, BlueprintDecodePolicy.defaultPolicy());
     }
 
-    private static void writeVersion(
+    static void writeLatest(
         BlueprintHeader header,
         CubicCellSource source,
-        OutputStream output) throws IOException {
+        OutputStream output, BlueprintDecodePolicy policy) throws IOException {
+        Objects.requireNonNull(policy, "policy");
         Objects.requireNonNull(header, "header");
         Objects.requireNonNull(source, "source");
         Objects.requireNonNull(output, "output");
@@ -74,7 +75,7 @@ public final class QzbpBinaryCodec {
                 throw new BlueprintFormatException("Cell source returned null at index " + cellIndex);
             }
             validatePadding(header, cellIndex, cell);
-            writeCell(output, cell);
+            writeCell(output, cell, policy);
         }
     }
 
@@ -100,6 +101,12 @@ public final class QzbpBinaryCodec {
 
     public static void writeLatestCell(BlueprintHeader header, long cellIndex, CubicCell cell, OutputStream output)
         throws IOException {
+        writeLatestCell(header, cellIndex, cell, output, BlueprintDecodePolicy.defaultPolicy());
+    }
+
+    public static void writeLatestCell(BlueprintHeader header, long cellIndex, CubicCell cell, OutputStream output,
+        BlueprintDecodePolicy policy) throws IOException {
+        Objects.requireNonNull(policy, "policy");
         Objects.requireNonNull(header, "header");
         Objects.requireNonNull(cell, "cell");
         Objects.requireNonNull(output, "output");
@@ -107,7 +114,7 @@ public final class QzbpBinaryCodec {
             throw new BlueprintFormatException("Cell index is outside the blueprint header");
         }
         validatePadding(header, cellIndex, cell);
-        writeCell(output, cell);
+        writeCell(output, cell, policy);
     }
 
     static Blueprint readLatest(InputStream input, BlueprintDecodePolicy policy) throws IOException {
@@ -173,16 +180,27 @@ public final class QzbpBinaryCodec {
     }
 
     /**
-     * 写一个 cell（含其 TE payload）。
+     * 唯一 cell 布局：状态调色板/稠密 ID，随后按位置递增的稀疏组件集合。
+     * 集合内按组件 ID 递增编码 ID、schema ID/version、来源描述可选标志/字符串、载荷长度/字节。
+     * 状态 schema 仍只由调色板保存，不另存第二份完整内容或 TE 表。
      *
-     * <p><b>本方法不复核单条 payload 的字节限额</b>：写出侧的上限由数据来源保证——捕获与语义变换都
-     * 在落成 payload 之前按「wire / 存储上限与解压上限取较小者」判过（
-     * {@code MinecraftTileEntityDataAdapter.encodeForStorage}），读入侧另有
-     * {@link #readCell} 路径上的 wire 上限判定。因此这里只做字节搬运。
-     * 若将来新增"不经过那条判据"的来源（例如直接把外部字节塞进 {@code CubicCell}），
-     * <b>必须</b>在这一层补判，否则会写出自己读不回的档案（独立审查登记备查项）。</p>
+     * <p>复制载荷前执行与解码相同的单载荷、每位置组件数及整个 cell 载荷总量预算。
+     * NBT 的语义、解码深度及坐标盖写仍由可信宿主适配器负责。</p>
      */
-    private static void writeCell(OutputStream output, CubicCell cell) throws IOException {
+    private static void writeCell(OutputStream output, CubicCell cell, BlueprintDecodePolicy policy) throws IOException {
+        // 输出任何 cell 字节及复制 payload 之前检查同一组集合限额；不信任来源已经检查过。
+        long componentBytes = 0L;
+        for (int entry = 0; entry < cell.getComponentPositionCount(); entry++) {
+            int count = cell.getComponentCountByEntry(entry);
+            policy.requireComponentCount(count);
+            for (int component = 0; component < count; component++) {
+                int size = cell.getComponentByEntry(entry, component).size();
+                if (size > policy.getMaxTileEntityPayloadBytes()) {
+                    throw new BlueprintTooLargeException("Component payload byte length exceeds encode policy");
+                }
+                componentBytes = policy.consumeCellComponentPayloadBytes(componentBytes, size);
+            }
+        }
         VarInts.writeVarUInt63(output, cell.getPaletteCount());
         for (int paletteId = 1; paletteId < cell.getPaletteCount(); paletteId++) {
             writeState(output, cell.getPaletteState(paletteId));
@@ -190,12 +208,21 @@ public final class QzbpBinaryCodec {
         for (int localIndex = 0; localIndex < CubicCell.VOLUME; localIndex++) {
             VarInts.writeVarUInt63(output, cell.getPaletteId(localIndex));
         }
-        VarInts.writeVarUInt63(output, cell.getTileEntityCount());
-        for (int entry = 0; entry < cell.getTileEntityCount(); entry++) {
-            TileEntityData data = cell.getTileEntityByEntry(entry);
-            VarInts.writeVarUInt63(output, cell.getTileEntityLocalIndex(entry));
-            VarInts.writeVarUInt63(output, data.size());
-            output.write(data.getPayload());
+        VarInts.writeVarUInt63(output, cell.getComponentPositionCount());
+        for (int entry = 0; entry < cell.getComponentPositionCount(); entry++) {
+            VarInts.writeVarUInt63(output, cell.getComponentLocalIndex(entry));
+            int count = cell.getComponentCountByEntry(entry);
+            VarInts.writeVarUInt63(output, count);
+            for (int component = 0; component < count; component++) {
+                ComponentData data = cell.getComponentByEntry(entry, component);
+                writeString(output, data.getId().toString());
+                writeString(output, data.getSchema().getFormatId().toString());
+                VarInts.writeVarUInt63(output, data.getSchema().getVersion());
+                output.write(data.getSourceFormat() == null ? 0 : 1);
+                if (data.getSourceFormat() != null) writeString(output, data.getSourceFormat());
+                VarInts.writeVarUInt63(output, data.size());
+                output.write(data.getPayload());
+            }
         }
     }
 
@@ -310,7 +337,8 @@ public final class QzbpBinaryCodec {
         }
         int count = (int) countValue;
         int[] tileEntityIndices = new int[count];
-        TileEntityData[] tileEntities = new TileEntityData[count];
+        ComponentData[][] components = new ComponentData[count][];
+        long componentBytes = 0L;
         int previousIndex = -1;
         for (int entry = 0; entry < count; entry++) {
             long localIndexValue = VarInts.readVarUInt63(input);
@@ -321,18 +349,40 @@ public final class QzbpBinaryCodec {
             if (decodedIds[localIndex] == 0) {
                 throw new BlueprintFormatException("EmptyState cannot carry TileEntity data");
             }
-            long payloadLength = VarInts.readVarUInt63(input);
-            if (payloadLength <= 0 || payloadLength > Integer.MAX_VALUE) {
-                throw new BlueprintFormatException("TileEntity payload length cannot fit in a Java byte array");
+            long componentCount = VarInts.readVarUInt63(input);
+            context.policy.requireComponentCount(componentCount);
+            // 不按未受信任的数量预分配；逐项身份/格式/来源串共用累计字符串预算，字节受载荷限额约束。
+            if (componentCount < 1 || componentCount > Integer.MAX_VALUE) {
+                throw new BlueprintFormatException("Invalid component count");
             }
-            context.requireTileEntityPayloadBytes(payloadLength);
+            java.util.List<ComponentData> decodedComponents = new java.util.ArrayList<ComponentData>();
+            ContentId previousComponent = null;
+            for (int component = 0; component < componentCount; component++) {
+                ContentId id = parseContentId(readString(input, context), "component ContentId");
+                if (previousComponent != null && previousComponent.compareTo(id) >= 0) {
+                    throw new BlueprintFormatException("Component IDs must be strictly increasing");
+                }
+                ContentId format = parseContentId(readString(input, context), "component schema ContentId");
+                long version = VarInts.readVarUInt63(input);
+                if (version > Integer.MAX_VALUE) throw new BlueprintFormatException("Component schema version overflow");
+                int hasSource = input.read();
+                if (hasSource != 0 && hasSource != 1) throw new BlueprintFormatException("Invalid source format flag");
+                String source = hasSource == 1 ? readString(input, context) : null;
+                long payloadLength = VarInts.readVarUInt63(input);
+                if (payloadLength > Integer.MAX_VALUE) throw new BlueprintFormatException("Component payload overflow");
+                context.requireTileEntityPayloadBytes(payloadLength);
+                componentBytes = context.policy.consumeCellComponentPayloadBytes(componentBytes, payloadLength);
+                decodedComponents.add(new ComponentData(id, new SchemaRef(format, (int) version), source,
+                    readBytes(input, (int) payloadLength, "component payload")));
+                previousComponent = id;
+            }
+            components[entry] = decodedComponents.toArray(new ComponentData[decodedComponents.size()]);
             tileEntityIndices[entry] = localIndex;
-            tileEntities[entry] = new TileEntityData(readBytes(input, (int) payloadLength, "TileEntity payload"));
             previousIndex = localIndex;
         }
 
         try {
-            return new CubicCell(palette, ids.freeze(), tileEntityIndices, tileEntities);
+            return new CubicCell(palette, ids.freeze(), tileEntityIndices, components);
         } catch (IllegalArgumentException exception) {
             throw new BlueprintFormatException("Invalid canonical CubicCell", exception);
         }

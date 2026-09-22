@@ -14,7 +14,8 @@ import club.heiqi.qz_architect.blueprint.model.Blueprint;
 import club.heiqi.qz_architect.blueprint.model.BlueprintHeader;
 import club.heiqi.qz_architect.blueprint.model.BlueprintState;
 import club.heiqi.qz_architect.blueprint.model.CubicCell;
-import club.heiqi.qz_architect.blueprint.placement.PlacementBounds;
+import club.heiqi.qz_architect.blueprint.placement.RegionBounds;
+import club.heiqi.qz_architect.integration.minecraft.MinecraftWorldDomain;
 import club.heiqi.qz_architect.blueprint.projection.SupplyMode;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.SupplySnapshot;
 import club.heiqi.qz_architect.blueprint.transform.OrthogonalTransform;
@@ -212,7 +213,7 @@ public final class ClientBlueprintPlacementController {
         try {
             BlueprintFileLoader.LoadedBlueprint loaded = fileLoader.load(entry);
             validatePlaceableStates(loaded.getBlueprint());
-            PlacementBounds initialBounds = PlacementBounds.inFrontOf(
+            RegionBounds initialBounds = MinecraftWorldDomain.inFrontOf(
                 minecraft.thePlayer.posX,
                 minecraft.thePlayer.posY,
                 minecraft.thePlayer.posZ,
@@ -629,7 +630,7 @@ public final class ClientBlueprintPlacementController {
         refreshBuildProgressLine();
         lastFailureDetail = ResultDetail.none();
         refreshScreen("qz_architect.placement.status.submitting");
-        PlacementBounds bounds = session.getBounds();
+        RegionBounds bounds = session.getBounds();
         byte[] qzbp = session.getQzbp();
         // 客户端预检：服务端确认过的生效值优先，未确认时回落本地意愿；服务端仍独立做受理校验
         int effectiveLimit = ClientBlueprintLimitSync.preflightMaxBytes();
@@ -1037,7 +1038,7 @@ public final class ClientBlueprintPlacementController {
             setIfChanged(worldModeLine, "");
             return;
         }
-        PlacementBounds bounds = session.getBounds();
+        RegionBounds bounds = session.getBounds();
         BlueprintHeader header = session.getBlueprint().getHeader();
         setIfChanged(worldModeLine, WorldModeReadout.build(
             bounds.minX(),
@@ -1576,7 +1577,7 @@ public final class ClientBlueprintPlacementController {
     }
 
     /** @return 幽灵预览完整蓝图的 AABB（与服务端全域边界同义） */
-    public PlacementBounds getPreviewBounds() {
+    public RegionBounds getPreviewBounds() {
         return session == null ? null : session.scopedBounds();
     }
 

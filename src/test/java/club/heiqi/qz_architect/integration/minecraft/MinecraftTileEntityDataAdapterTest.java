@@ -20,7 +20,7 @@ import org.junit.BeforeClass;
 import org.junit.Test;
 
 import club.heiqi.qz_architect.blueprint.io.MalformedBlueprintException;
-import club.heiqi.qz_architect.blueprint.model.TileEntityData;
+import club.heiqi.qz_architect.blueprint.model.ComponentData;
 import club.heiqi.qz_architect.integration.ServerPlacementConfig;
 import club.heiqi.qz_architect.integration.minecraft.te.TileEntityCodec;
 import club.heiqi.qz_architect.integration.minecraft.te.TileEntityCodecs;
@@ -181,7 +181,7 @@ public class MinecraftTileEntityDataAdapterTest {
 
         NBTTagCompound canonical = MinecraftTileEntityDataAdapter.canonical(sample("test:te_plain"));
         assertEquals(7, canonical.getInteger("Payload"));
-        ADAPTER.validate(new TileEntityData(payload(sample("test:te_plain"))), LIMIT_DEPTH, LIMIT_BYTES);
+        ADAPTER.validate(new ComponentData(ComponentData.BLOCK_ENTITY, ComponentData.MINECRAFT_1_7_10_NBT, null, payload(sample("test:te_plain"))), LIMIT_DEPTH, LIMIT_BYTES);
     }
 
     @Test
@@ -233,7 +233,7 @@ public class MinecraftTileEntityDataAdapterTest {
 
         // 读入路径（validate）必须经过插件：插件拒绝 ⇒ 该 payload 不放行（fail-closed）
         IOException failure = assertThrows(IOException.class,
-            () -> ADAPTER.validate(new TileEntityData(payload(sample("test:te_reject"))), LIMIT_DEPTH, LIMIT_BYTES));
+            () -> ADAPTER.validate(new ComponentData(ComponentData.BLOCK_ENTITY, ComponentData.MINECRAFT_1_7_10_NBT, null, payload(sample("test:te_reject"))), LIMIT_DEPTH, LIMIT_BYTES));
         assertEquals("插件拒绝的原因必须原样报出", "rejected by plugin", failure.getMessage());
     }
 
@@ -243,7 +243,7 @@ public class MinecraftTileEntityDataAdapterTest {
             new RecordingCodec("test:te-null-apply-plugin", true, false));
 
         IOException failure = assertThrows(IOException.class,
-            () -> ADAPTER.validate(new TileEntityData(payload(sample("test:te_null_apply"))), LIMIT_DEPTH, LIMIT_BYTES));
+            () -> ADAPTER.validate(new ComponentData(ComponentData.BLOCK_ENTITY, ComponentData.MINECRAFT_1_7_10_NBT, null, payload(sample("test:te_null_apply"))), LIMIT_DEPTH, LIMIT_BYTES));
         assertTrue(failure.getMessage().contains("returned null from onApply"));
     }
 
@@ -254,7 +254,7 @@ public class MinecraftTileEntityDataAdapterTest {
 
         NBTTagCompound oversized = sample("test:te_limited");
         oversized.setByteArray("Pad", new byte[256]);
-        TileEntityData data = new TileEntityData(payload(oversized));
+        ComponentData data = new ComponentData(ComponentData.BLOCK_ENTITY, ComponentData.MINECRAFT_1_7_10_NBT, null, payload(oversized));
 
         assertThrows("超字节上限必须在解析之前就被拒：" + counter.invocations(),
             MalformedBlueprintException.class, () -> ADAPTER.validate(data, 8, 16));
@@ -266,7 +266,7 @@ public class MinecraftTileEntityDataAdapterTest {
         RecordingCodec counter = new RecordingCodec("test:te-deep-plugin", true, true);
         TileEntityCodecs.register(Collections.singletonList("test:te_deep"), counter);
 
-        TileEntityData data = new TileEntityData(payload(deep("test:te_deep", 6)));
+        ComponentData data = new ComponentData(ComponentData.BLOCK_ENTITY, ComponentData.MINECRAFT_1_7_10_NBT, null, payload(deep("test:te_deep", 6)));
 
         assertThrows("超嵌套深度必须在解析之前就被拒：" + counter.invocations(),
             MalformedBlueprintException.class, () -> ADAPTER.validate(data, 2, 4096));
@@ -280,7 +280,7 @@ public class MinecraftTileEntityDataAdapterTest {
 
         assertThrows("没有实体 id 就无法判定协议与贡献者，必须拒",
             MalformedBlueprintException.class,
-            () -> ADAPTER.validate(new TileEntityData(payload(anonymous)), LIMIT_DEPTH, LIMIT_BYTES));
+            () -> ADAPTER.validate(new ComponentData(ComponentData.BLOCK_ENTITY, ComponentData.MINECRAFT_1_7_10_NBT, null, payload(anonymous)), LIMIT_DEPTH, LIMIT_BYTES));
         assertThrows(MalformedBlueprintException.class,
             () -> MinecraftTileEntityDataAdapter.applyCaptureCodec(anonymous));
     }
@@ -331,14 +331,14 @@ public class MinecraftTileEntityDataAdapterTest {
     /**
      * 采集<b>全路径</b>接线：{@code capture} 必须把载荷交给 {@code encodeForStorage}。
      *
-     * <p>独立审查的变异实测指出过：把 {@code capture} 里那一行改回 {@code new TileEntityData(encode(...))}，
+     * <p>独立审查的变异实测指出过：把 {@code capture} 里那一行改回 {@code new ComponentData(ComponentData.BLOCK_ENTITY, ComponentData.MINECRAFT_1_7_10_NBT, null, encode(...))}，
      * 当时全量用例全绿——判据本体有测试、<b>接线</b>没有。本用例用只实现 3 个抽象方法的 {@code World}
      * 桩 + 已映射的探针实体跑真实 {@code capture}（纯 JVM 可行）。</p>
      */
     @Test
     public void nCaptureGoesThroughTheBudgetCheckAndStripsCoordinates() throws IOException {
         ProbeTileEntity small = new ProbeTileEntity(8);
-        TileEntityData captured = FIXED.capture(new StubWorld(small), 4, 5, 6);
+        ComponentData captured = FIXED.capture(new StubWorld(small), 4, 5, 6);
 
         NBTTagCompound decoded = readNbt(captured.getPayload());
         assertEquals("实体 id 必须留在载荷里（否则读入端无法判定它是谁）",
@@ -356,8 +356,8 @@ public class MinecraftTileEntityDataAdapterTest {
      */
     @Test
     public void oTransformAppliesPluginMigrationToTheProducedPayload() throws IOException {
-        TileEntityData transformed =
-            MinecraftTileEntityDataAdapter.transformSkull(new TileEntityData(payload(markedSkull())), 0, 1);
+        ComponentData transformed =
+            MinecraftTileEntityDataAdapter.transformSkull(new ComponentData(ComponentData.BLOCK_ENTITY, ComponentData.MINECRAFT_1_7_10_NBT, null, payload(markedSkull())), 0, 1);
 
         assertTrue("插件的迁移结果必须出现在变换产出里（证明这条路径确实过 canonical）",
             readNbt(transformed.getPayload()).hasKey("Marker"));
@@ -376,7 +376,7 @@ public class MinecraftTileEntityDataAdapterTest {
             MalformedBlueprintException.class,
             () -> MinecraftTileEntityDataAdapter.transformSkull(
                 // 深度按当前运行态限额构造（默认已提到 512）：写死层数会在限额变动后静默失去意义
-                new TileEntityData(payload(skullNbt(ServerPlacementConfig.getMaxNbtDepth() + 6))), 0, 1));
+                new ComponentData(ComponentData.BLOCK_ENTITY, ComponentData.MINECRAFT_1_7_10_NBT, null, payload(skullNbt(ServerPlacementConfig.getMaxNbtDepth() + 6))), 0, 1));
         assertTrue("静态路径的深度来源必须是运行态键、且以判据段结尾：" + failure.getMessage(),
             failure.getMessage().trim().endsWith(
                 "exceeds the depth limit of " + ServerPlacementConfig.getMaxNbtDepth()
@@ -413,7 +413,7 @@ public class MinecraftTileEntityDataAdapterTest {
         MalformedBlueprintException failure = assertThrows("静态路径读入侧深度超限必须被拒",
             MalformedBlueprintException.class,
             () -> MinecraftTileEntityDataAdapter.transformSkull(
-                new TileEntityData(payload(deepInput)), null, null));
+                new ComponentData(ComponentData.BLOCK_ENTITY, ComponentData.MINECRAFT_1_7_10_NBT, null, payload(deepInput)), null, null));
         assertTrue("读入侧深度必须点名运行态键、且以判据段结尾：" + failure.getMessage(),
             failure.getMessage().trim().endsWith(
                 "exceeds the depth limit of " + depthLimit + " (bound by maxNbtDepth (" + depthLimit + "))"
@@ -436,7 +436,7 @@ public class MinecraftTileEntityDataAdapterTest {
         MalformedBlueprintException failure = assertThrows("变换产出的 payload 必须过写出预算判据",
             MalformedBlueprintException.class,
             () -> MinecraftTileEntityDataAdapter.transformSkull(
-                new TileEntityData(payload(overWireSkull())), 0, 1));
+                new ComponentData(ComponentData.BLOCK_ENTITY, ComponentData.MINECRAFT_1_7_10_NBT, null, payload(overWireSkull())), 0, 1));
         assertTrue("报错要指向写出预算（而不是解码上限）：" + failure.getMessage(),
             failure.getMessage().contains("payload byte limit of"));
     }
@@ -469,7 +469,7 @@ public class MinecraftTileEntityDataAdapterTest {
 
         MalformedBlueprintException failure = assertThrows("解码上限之外的输入必须在读入期就被拒",
             MalformedBlueprintException.class,
-            () -> MinecraftTileEntityDataAdapter.transformSkull(new TileEntityData(payload(oversized)), 0, 1));
+            () -> MinecraftTileEntityDataAdapter.transformSkull(new ComponentData(ComponentData.BLOCK_ENTITY, ComponentData.MINECRAFT_1_7_10_NBT, null, payload(oversized)), 0, 1));
         // 判据段必须是消息的**结尾**：只查子串时，在其后追加"两键取较小者"这类假话仍会通过
         //（独立审查实测 M-READ-MSG-TRAILING-MIN 全量存活）。要求 endsWith 把"段后追加说法"一并封住。
         String expectedTail = "exceeds the decode limit of " + decodeLimit
@@ -526,7 +526,7 @@ public class MinecraftTileEntityDataAdapterTest {
 
         NBTTagCompound withinWire = sample("test:te_within_wire");
         withinWire.setByteArray("Pad", new byte[Math.max(1, wireLimit / 2)]);
-        TileEntityData accepted = generousDecode.encodeForStorage(withinWire);
+        ComponentData accepted = generousDecode.encodeForStorage(withinWire);
         assertTrue("放行结果必须同时落在写出预算与读回侧的 wire 上限内（两侧口径钉在一起）",
             accepted.getPayload().length <= ServerPlacementConfig.getMaxTileEntityPayloadBytes()
                 && accepted.getPayload().length
@@ -564,7 +564,7 @@ public class MinecraftTileEntityDataAdapterTest {
         assertTrue("前置：载荷要落在 (wire, decode] 之间，实际 " + between.length,
             between.length > wireLimit && between.length <= decodeLimit);
 
-        ADAPTER.validate(new TileEntityData(between));
+        ADAPTER.validate(new ComponentData(ComponentData.BLOCK_ENTITY, ComponentData.MINECRAFT_1_7_10_NBT, null, between));
 
         // 反向对照：填充固定 1 MiB 且必须离解码上限足够远（本例默认 4 MiB），这样 +1 字节只会撞上尾随判定
         byte[] control = payload(paddedSkull(1024 * 1024));
@@ -573,7 +573,7 @@ public class MinecraftTileEntityDataAdapterTest {
         byte[] withTrailing = new byte[control.length + 1];
         System.arraycopy(control, 0, withTrailing, 0, control.length);
         IOException failure = assertThrows("反向对照：加一个尾随字节必须被拒——否则上面的放行断言可能是空跑",
-            IOException.class, () -> ADAPTER.validate(new TileEntityData(withTrailing)));
+            IOException.class, () -> ADAPTER.validate(new ComponentData(ComponentData.BLOCK_ENTITY, ComponentData.MINECRAFT_1_7_10_NBT, null, withTrailing)));
         assertTrue("而且必须报的是尾随字节（不是被解码上限拦下）：" + failure.getMessage(),
             failure.getMessage().contains("trailing bytes"));
     }
@@ -651,7 +651,7 @@ public class MinecraftTileEntityDataAdapterTest {
         MinecraftTileEntityDataAdapter small = new MinecraftTileEntityDataAdapter(16, 4096);
         MalformedBlueprintException fixedByte = assertThrows("固定实例的字节上限必须被拒",
             MalformedBlueprintException.class,
-            () -> small.validate(new TileEntityData(payload(paddedSkull(8192)))));
+            () -> small.validate(new ComponentData(ComponentData.BLOCK_ENTITY, ComponentData.MINECRAFT_1_7_10_NBT, null, payload(paddedSkull(8192)))));
         assertTrue("字节上限必须点名构造器：" + fixedByte.getMessage(),
             fixedByte.getMessage().contains("bound by the adapter's fixed decode limit (4096 bytes per instance)"));
         assertFalse("不得把这个值说成配置键：" + fixedByte.getMessage(),
@@ -661,7 +661,7 @@ public class MinecraftTileEntityDataAdapterTest {
         MinecraftTileEntityDataAdapter shallow = new MinecraftTileEntityDataAdapter(8, 1024 * 1024);
         MalformedBlueprintException fixedDepth = assertThrows("固定实例的深度上限必须被拒",
             MalformedBlueprintException.class,
-            () -> shallow.validate(new TileEntityData(payload(deep("test:te_fixed_depth", 12)))));
+            () -> shallow.validate(new ComponentData(ComponentData.BLOCK_ENTITY, ComponentData.MINECRAFT_1_7_10_NBT, null, payload(deep("test:te_fixed_depth", 12)))));
         assertTrue("深度上限必须点名构造器：" + fixedDepth.getMessage(),
             fixedDepth.getMessage().contains("bound by the adapter's fixed depth limit (8 levels per instance)"));
         assertFalse("不得把这个值说成 server limit / maxNbtDepth：" + fixedDepth.getMessage(),
@@ -673,13 +673,13 @@ public class MinecraftTileEntityDataAdapterTest {
         NBTTagCompound big = paddedSkull(payloadBytes);
         MalformedBlueprintException callerByte = assertThrows("调用方给的字节上限必须生效",
             MalformedBlueprintException.class,
-            () -> ADAPTER.validate(new TileEntityData(payload(big)), 16, 1234));
+            () -> ADAPTER.validate(new ComponentData(ComponentData.BLOCK_ENTITY, ComponentData.MINECRAFT_1_7_10_NBT, null, payload(big)), 16, 1234));
         assertTrue("字节上限必须点名调用方传参：" + callerByte.getMessage(),
             callerByte.getMessage().contains("bound by the per-call decode limit (1234 bytes, passed by the caller)"));
 
         MalformedBlueprintException callerDepth = assertThrows("调用方给的深度上限必须生效",
             MalformedBlueprintException.class,
-            () -> ADAPTER.validate(new TileEntityData(payload(deep("test:te_caller_depth", 6))), 4, 1024 * 1024));
+            () -> ADAPTER.validate(new ComponentData(ComponentData.BLOCK_ENTITY, ComponentData.MINECRAFT_1_7_10_NBT, null, payload(deep("test:te_caller_depth", 6))), 4, 1024 * 1024));
         assertTrue("深度上限必须点名调用方传参：" + callerDepth.getMessage(),
             callerDepth.getMessage().contains("bound by the per-call depth limit (4 levels, passed by the caller)"));
 
@@ -714,7 +714,7 @@ public class MinecraftTileEntityDataAdapterTest {
         appendLevels(deepInput, depthLimit + 6);
         MalformedBlueprintException readFailure = assertThrows("无参实例的读入侧深度超限必须被拒",
             MalformedBlueprintException.class,
-            () -> ADAPTER.validate(new TileEntityData(payload(deepInput))));
+            () -> ADAPTER.validate(new ComponentData(ComponentData.BLOCK_ENTITY, ComponentData.MINECRAFT_1_7_10_NBT, null, payload(deepInput))));
         assertTrue("无参实例读入侧必须点名运行态深度键且以判据段结尾：" + readFailure.getMessage(),
             readFailure.getMessage().trim().endsWith(
                 "exceeds the depth limit of " + depthLimit + " (bound by maxNbtDepth (" + depthLimit + "))"
@@ -900,7 +900,7 @@ public class MinecraftTileEntityDataAdapterTest {
         TileEntityCodecs.register(Collections.singletonList(PROBE_ENTITY_ID), new HijackingCodec("test:probe-hijack"));
 
         StubWorld world = new StubWorld(null);
-        TileEntityData data = new TileEntityData(payload(probeNbt(8)));
+        ComponentData data = new ComponentData(ComponentData.BLOCK_ENTITY, ComponentData.MINECRAFT_1_7_10_NBT, null, payload(probeNbt(8)));
 
         assertTrue("写调用完成即成功，不再附带规范payload比较", FIXED.apply(world, 7, 8, 9, data));
 
@@ -1016,7 +1016,7 @@ public class MinecraftTileEntityDataAdapterTest {
             setRuntimeLongField("maxDecompressedTileEntityPayloadBytes", 8192L);
             MalformedBlueprintException failure = assertThrows(
                 "无参实例的读入字节上限必须按运行态解码键判",
-                MalformedBlueprintException.class, () -> ADAPTER.validate(new TileEntityData(overLimit)));
+                MalformedBlueprintException.class, () -> ADAPTER.validate(new ComponentData(ComponentData.BLOCK_ENTITY, ComponentData.MINECRAFT_1_7_10_NBT, null, overLimit)));
             assertTrue("无参实例读入侧必须点名运行态解码键、且以判据段结尾：" + failure.getMessage(),
                 failure.getMessage().trim().endsWith(
                     "exceeds the decode limit of 8192 (bound by maxDecompressedTileEntityPayloadBytes (8192))"
@@ -1024,7 +1024,7 @@ public class MinecraftTileEntityDataAdapterTest {
 
             // 阈值必须真的跟着运行态走（不是"总能拒"）：放宽到恰好等于载荷长度 ⇒ 相等边界必须放行
             setRuntimeLongField("maxDecompressedTileEntityPayloadBytes", (long) overLimit.length);
-            ADAPTER.validate(new TileEntityData(overLimit));
+            ADAPTER.validate(new ComponentData(ComponentData.BLOCK_ENTITY, ComponentData.MINECRAFT_1_7_10_NBT, null, overLimit));
         } finally {
             setRuntimeLongField("maxDecompressedTileEntityPayloadBytes", originalDecode);
             assertEquals("本用例改过运行态解码键，finally 必须还原", originalDecode,
@@ -1090,17 +1090,17 @@ public class MinecraftTileEntityDataAdapterTest {
         assertTrue("前置：本例只压深度，载荷字节远小于字节上限", deepPayload.length < 4096);
 
         // 显式重载入口（调用方传参）
-        ADAPTER.validate(new TileEntityData(deepPayload), depth, 1024 * 1024);
+        ADAPTER.validate(new ComponentData(ComponentData.BLOCK_ENTITY, ComponentData.MINECRAFT_1_7_10_NBT, null, deepPayload), depth, 1024 * 1024);
         assertThrows("上限比真实深度少一层必须拒收（否则放行断言可能是空跑）",
             MalformedBlueprintException.class,
-            () -> ADAPTER.validate(new TileEntityData(deepPayload), depth - 1, 1024 * 1024));
+            () -> ADAPTER.validate(new ComponentData(ComponentData.BLOCK_ENTITY, ComponentData.MINECRAFT_1_7_10_NBT, null, deepPayload), depth - 1, 1024 * 1024));
 
         // 固定实例入口：同一份载荷、同一口径（独立审查的 RD13 变异只改这一支，两代皆存活）
-        new MinecraftTileEntityDataAdapter(depth, 1024 * 1024).validate(new TileEntityData(deepPayload));
+        new MinecraftTileEntityDataAdapter(depth, 1024 * 1024).validate(new ComponentData(ComponentData.BLOCK_ENTITY, ComponentData.MINECRAFT_1_7_10_NBT, null, deepPayload));
         assertThrows("固定实例的深度上限少一层同样必须拒收",
             MalformedBlueprintException.class,
             () -> new MinecraftTileEntityDataAdapter(depth - 1, 1024 * 1024)
-                .validate(new TileEntityData(deepPayload)));
+                .validate(new ComponentData(ComponentData.BLOCK_ENTITY, ComponentData.MINECRAFT_1_7_10_NBT, null, deepPayload)));
     }
 
     /**
@@ -1118,7 +1118,7 @@ public class MinecraftTileEntityDataAdapterTest {
         NBTTagCompound stored = new NBTTagCompound();
         stored.setString("id", CAPTURE_WIRING_ENTITY_ID);
         stored.setInteger("Payload", 7);
-        TileEntityData captured = new MinecraftTileEntityDataAdapter()
+        ComponentData captured = new MinecraftTileEntityDataAdapter()
             .capture(new StubWorld(new NbtBackedTileEntity(stored)), 1, 2, 3);
 
         NBTTagCompound decoded = readNbt(captured.getPayload());
@@ -1146,27 +1146,27 @@ public class MinecraftTileEntityDataAdapterTest {
         try {
             // ① 无参实例：相等放行、多一字节拒收（放宽侧边界）
             setRuntimeLongField("maxDecompressedTileEntityPayloadBytes", (long) limit);
-            ADAPTER.validate(new TileEntityData(probe));
+            ADAPTER.validate(new ComponentData(ComponentData.BLOCK_ENTITY, ComponentData.MINECRAFT_1_7_10_NBT, null, probe));
             setRuntimeLongField("maxDecompressedTileEntityPayloadBytes", (long) limit - 1);
             assertThrows("比上限多一字节必须拒收（放宽侧边界：payload.length - 1 > max 会放行它）",
-                MalformedBlueprintException.class, () -> ADAPTER.validate(new TileEntityData(probe)));
+                MalformedBlueprintException.class, () -> ADAPTER.validate(new ComponentData(ComponentData.BLOCK_ENTITY, ComponentData.MINECRAFT_1_7_10_NBT, null, probe)));
 
             // ② 固定实例：相等放行、多一字节拒收（"只把该支阈值 -1"的变异在这里被接住）
-            new MinecraftTileEntityDataAdapter(16, limit).validate(new TileEntityData(probe));
+            new MinecraftTileEntityDataAdapter(16, limit).validate(new ComponentData(ComponentData.BLOCK_ENTITY, ComponentData.MINECRAFT_1_7_10_NBT, null, probe));
             assertThrows("固定实例的读入上限多一字节必须拒收",
                 MalformedBlueprintException.class,
-                () -> new MinecraftTileEntityDataAdapter(16, limit - 1).validate(new TileEntityData(probe)));
+                () -> new MinecraftTileEntityDataAdapter(16, limit - 1).validate(new ComponentData(ComponentData.BLOCK_ENTITY, ComponentData.MINECRAFT_1_7_10_NBT, null, probe)));
 
             // ③ 显式重载：相等放行、多一字节拒收
-            ADAPTER.validate(new TileEntityData(probe), 16, limit);
+            ADAPTER.validate(new ComponentData(ComponentData.BLOCK_ENTITY, ComponentData.MINECRAFT_1_7_10_NBT, null, probe), 16, limit);
             assertThrows("调用方传参的读入上限多一字节必须拒收",
                 MalformedBlueprintException.class,
-                () -> ADAPTER.validate(new TileEntityData(probe), 16, limit - 1));
+                () -> ADAPTER.validate(new ComponentData(ComponentData.BLOCK_ENTITY, ComponentData.MINECRAFT_1_7_10_NBT, null, probe), 16, limit - 1));
 
             // ④ 读入侧不看运行态 wire 键：把它压到远小于载荷，显式重载与大阈值仍必须放行
             setRuntimeWireLimit(64L);
             setRuntimeLongField("maxDecompressedTileEntityPayloadBytes", (long) limit);
-            ADAPTER.validate(new TileEntityData(probe), 16, limit);
+            ADAPTER.validate(new ComponentData(ComponentData.BLOCK_ENTITY, ComponentData.MINECRAFT_1_7_10_NBT, null, probe), 16, limit);
         } finally {
             setRuntimeLongField("maxDecompressedTileEntityPayloadBytes", originalDecode);
             setRuntimeWireLimit(originalWire);
@@ -1195,7 +1195,7 @@ public class MinecraftTileEntityDataAdapterTest {
             setRuntimeWireLimit(8L * 1024 * 1024);
             setRuntimeLongField("maxDecompressedTileEntityPayloadBytes", 8L * 1024 * 1024);
             int produced = MinecraftTileEntityDataAdapter
-                .transformSkull(new TileEntityData(payload(input)), 0, 1).getPayload().length;
+                .transformSkull(new ComponentData(ComponentData.BLOCK_ENTITY, ComponentData.MINECRAFT_1_7_10_NBT, null, payload(input)), 0, 1).getPayload().length;
             // 产出与入参逐字节等长（变换只改 Rot 的取值）：下界写成入参长度，避免"64 KiB + 46 字节余量"
             // 这种紧边（独立审查指出原写法余量只有 46 字节）
             assertTrue("前置：产出与入参同阶且远小于两侧上限",
@@ -1204,14 +1204,14 @@ public class MinecraftTileEntityDataAdapterTest {
             // ① 相等边界：预算恰好等于产出时必须放行（"预算 -1"的变异在这里被接住）
             setRuntimeWireLimit(produced);
             assertEquals("静态路径的写出预算恰好等于产出时必须放行", produced,
-                MinecraftTileEntityDataAdapter.transformSkull(new TileEntityData(payload(input)), 0, 1)
+                MinecraftTileEntityDataAdapter.transformSkull(new ComponentData(ComponentData.BLOCK_ENTITY, ComponentData.MINECRAFT_1_7_10_NBT, null, payload(input)), 0, 1)
                     .getPayload().length);
 
             // ② wire 键收紧：按运行态 wire 拒，且文案点名该键（"wire 读改成常量"的变异在这里被接住）
             setRuntimeWireLimit((long) produced - 4096);
             MalformedBlueprintException overWire = assertThrows("静态路径必须在运行态 wire 之下拒收",
                 MalformedBlueprintException.class,
-                () -> MinecraftTileEntityDataAdapter.transformSkull(new TileEntityData(payload(input)), 0, 1));
+                () -> MinecraftTileEntityDataAdapter.transformSkull(new ComponentData(ComponentData.BLOCK_ENTITY, ComponentData.MINECRAFT_1_7_10_NBT, null, payload(input)), 0, 1));
             assertTrue("静态路径写出侧必须点名运行态 wire 键且以判据段结尾：" + overWire.getMessage(),
                 overWire.getMessage().trim().endsWith(
                     "payload byte limit of " + (produced - 4096) + " (bound by maxTileEntityPayloadBytes ("
@@ -1223,7 +1223,7 @@ public class MinecraftTileEntityDataAdapterTest {
             MalformedBlueprintException overDecode = assertThrows("静态路径必须按两键较小者拒收",
                 MalformedBlueprintException.class,
                 () -> MinecraftTileEntityDataAdapter.transformSkull(
-                    new TileEntityData(payload(overWireSkull())), 0, 1));
+                    new ComponentData(ComponentData.BLOCK_ENTITY, ComponentData.MINECRAFT_1_7_10_NBT, null, payload(overWireSkull())), 0, 1));
             assertTrue("此时绑定项应是运行态解码键：" + overDecode.getMessage(),
                 overDecode.getMessage().trim().endsWith(
                     "payload byte limit of 4194304"
@@ -1260,11 +1260,11 @@ public class MinecraftTileEntityDataAdapterTest {
             // 顺带证明静态读入侧不看运行态 wire 键
             setRuntimeWireLimit(64L);
             setRuntimeLongField("maxDecompressedTileEntityPayloadBytes", (long) probe.length);
-            MinecraftTileEntityDataAdapter.transformSkull(new TileEntityData(probe), null, null);
+            MinecraftTileEntityDataAdapter.transformSkull(new ComponentData(ComponentData.BLOCK_ENTITY, ComponentData.MINECRAFT_1_7_10_NBT, null, probe), null, null);
             setRuntimeLongField("maxDecompressedTileEntityPayloadBytes", (long) probe.length - 1);
             assertThrows("静态变换读入侧多一字节必须拒收（放宽侧：payload.length - 1 > max 会放行它）",
                 MalformedBlueprintException.class,
-                () -> MinecraftTileEntityDataAdapter.transformSkull(new TileEntityData(probe), null, null));
+                () -> MinecraftTileEntityDataAdapter.transformSkull(new ComponentData(ComponentData.BLOCK_ENTITY, ComponentData.MINECRAFT_1_7_10_NBT, null, probe), null, null));
         } finally {
             setRuntimeLongField("maxDecompressedTileEntityPayloadBytes", originalDecode);
             setRuntimeWireLimit(originalWire);
@@ -1308,7 +1308,7 @@ public class MinecraftTileEntityDataAdapterTest {
             // (a) 无参实例读入侧：深度 tight+1 的载荷
             MalformedBlueprintException readFailure = assertThrows("无参读入侧必须按运行态深度键判",
                 MalformedBlueprintException.class,
-                () -> ADAPTER.validate(new TileEntityData(payload(deep("test:te_depth_src_read", tight)))));
+                () -> ADAPTER.validate(new ComponentData(ComponentData.BLOCK_ENTITY, ComponentData.MINECRAFT_1_7_10_NBT, null, payload(deep("test:te_depth_src_read", tight)))));
             assertTrue("无参读入侧必须点名运行态深度键：" + readFailure.getMessage(),
                 readFailure.getMessage().trim().endsWith(expected));
 
@@ -1324,7 +1324,7 @@ public class MinecraftTileEntityDataAdapterTest {
             MalformedBlueprintException staticFailure = assertThrows("静态写出侧必须按运行态深度键判",
                 MalformedBlueprintException.class,
                 () -> MinecraftTileEntityDataAdapter.transformSkull(
-                    new TileEntityData(payload(skullNbt(tight + 3))), 0, 1));
+                    new ComponentData(ComponentData.BLOCK_ENTITY, ComponentData.MINECRAFT_1_7_10_NBT, null, payload(skullNbt(tight + 3))), 0, 1));
             assertTrue("静态写出侧必须点名运行态深度键：" + staticFailure.getMessage(),
                 staticFailure.getMessage().trim().endsWith(expected));
 

@@ -43,7 +43,8 @@ public final class AtomicBlueprintStore {
 
             @Override
             public void write(OutputStream output) throws IOException {
-                QzbpCodec.write(header, source, output);
+                QzbpCodec.write(header, source, output,
+                    club.heiqi.qz_architect.integration.ServerPlacementConfig.decodePolicy());
             }
         });
     }

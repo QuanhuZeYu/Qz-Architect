@@ -30,7 +30,7 @@ import club.heiqi.qz_architect.blueprint.model.BlueprintState;
 import club.heiqi.qz_architect.blueprint.model.ContentId;
 import club.heiqi.qz_architect.blueprint.model.CubicCell;
 import club.heiqi.qz_architect.blueprint.model.PaletteIdVolume;
-import club.heiqi.qz_architect.blueprint.placement.PlacementBounds;
+import club.heiqi.qz_architect.blueprint.placement.RegionBounds;
 import club.heiqi.qz_architect.blueprint.placement.PlacementMode;
 import club.heiqi.qz_architect.blueprint.placement.PlacementScope;
 import club.heiqi.qz_architect.blueprint.transform.OrthogonalTransform;
@@ -286,7 +286,7 @@ public class ClientPlacementFilesAndSessionTest {
         ClientPlacementSession session = new ClientPlacementSession(
             loaded,
             7,
-            PlacementBounds.at(10, 20, 30, 2, 2, 2));
+            RegionBounds.at(10, 20, 30, 2, 2, 2));
 
         assertEquals(7, session.getDimension());
         assertEquals("session.qzbp", session.getFileName());
@@ -350,7 +350,7 @@ public class ClientPlacementFilesAndSessionTest {
         ClientPlacementSession session = new ClientPlacementSession(
             loaded,
             0,
-            PlacementBounds.at(10, 20, 30, 2, 2, 2));
+            RegionBounds.at(10, 20, 30, 2, 2, 2));
         assertThrows(IllegalArgumentException.class, () -> session.movePlayerSpace(1, 0, 1, 0.0F));
         assertThrows(IllegalArgumentException.class, () -> session.movePlayerSpace(1, 0, 0, Float.NaN));
     }
@@ -365,7 +365,7 @@ public class ClientPlacementFilesAndSessionTest {
         assertThrows(IllegalArgumentException.class, () -> new ClientPlacementSession(
             loaded,
             0,
-            PlacementBounds.at(0, 0, 0, 1, 2, 2)));
+            RegionBounds.at(0, 0, 0, 1, 2, 2)));
     }
 
     @Test
@@ -377,7 +377,7 @@ public class ClientPlacementFilesAndSessionTest {
         ClientPlacementSession session = new ClientPlacementSession(
             loaded,
             0,
-            PlacementBounds.at(10, 20, 30, 17, 17, 17));
+            RegionBounds.at(10, 20, 30, 17, 17, 17));
 
         // 创建只能全域：扫描作用域和外框都保持完整蓝图。
         assertEquals(PlacementScope.full(17, 17, 17), session.scope());
@@ -394,7 +394,7 @@ public class ClientPlacementFilesAndSessionTest {
         ClientPlacementSession session = new ClientPlacementSession(
             loaded,
             0,
-            PlacementBounds.at(10, 20, 30, 2, 3, 4));
+            RegionBounds.at(10, 20, 30, 2, 3, 4));
 
 
         // 变换后仍扫描完整体积，不能留下变换前的裁域。
@@ -417,7 +417,7 @@ public class ClientPlacementFilesAndSessionTest {
         ClientPlacementSession session = new ClientPlacementSession(
             loaded,
             0,
-            PlacementBounds.at(10, 20, 30, 2, 3, 4));
+            RegionBounds.at(10, 20, 30, 2, 3, 4));
 
         session.applyTransform(OrthogonalTransform.quarterTurnY());
         assertEquals(OrthogonalTransform.quarterTurnY(), session.getTransform());
@@ -447,7 +447,7 @@ public class ClientPlacementFilesAndSessionTest {
         ClientPlacementSession session = new ClientPlacementSession(
             loaded,
             0,
-            PlacementBounds.at(10, 20, 30, 2, 3, 4));
+            RegionBounds.at(10, 20, 30, 2, 3, 4));
 
         assertFalse(session.canUndoTransform());
         assertFalse(session.undoTransform());
@@ -479,7 +479,7 @@ public class ClientPlacementFilesAndSessionTest {
         ClientPlacementSession session = new ClientPlacementSession(
             loaded,
             0,
-            PlacementBounds.at(10, 20, 30, 2, 2, 2));
+            RegionBounds.at(10, 20, 30, 2, 2, 2));
 
         // yaw 0 -> facing 0：right 轴映射到 -X，因此 right = -1 时 X 增大。
         session.movePlayerSpace(-1, 0, 0, 16, 0.0F);
@@ -553,7 +553,7 @@ public class ClientPlacementFilesAndSessionTest {
         ClientPlacementSession session = new ClientPlacementSession(
             loaded,
             0,
-            PlacementBounds.at(10, 20, 30, 2, 2, 2));
+            RegionBounds.at(10, 20, 30, 2, 2, 2));
         session.movePlayerSpace(right, up, forward, yaw);
         assertEquals(expectedX, session.getBounds().minX());
         assertEquals(expectedY, session.getBounds().minY());

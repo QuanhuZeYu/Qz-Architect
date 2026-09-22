@@ -140,7 +140,8 @@ final class BudgetEnvironment {
             + policy.getMaxTotalStringBytes() + ";" + policy.getMaxTotalStates() + ";"
             + policy.getMaxPropertiesPerState() + ";" + policy.getMaxTotalProperties() + ";"
             + policy.getMaxDiscreteYawSteps() + ";" + policy.getMaxTileEntityPayloadBytes() + ";"
-            + policy.getMaxDecompressedTileEntityPayloadBytes();
+            + policy.getMaxDecompressedTileEntityPayloadBytes() + ";"
+            + policy.getMaxComponentsPerPosition() + ";" + policy.getMaxCellComponentPayloadBytes();
     }
 
     /** 注册类名只做归属判断；实际实现字节及父类也必须参与证明，每类在此次失效中只哈希一次。 */

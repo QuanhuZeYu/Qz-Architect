@@ -6,7 +6,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 
-import club.heiqi.qz_architect.blueprint.model.TileEntityData;
+import club.heiqi.qz_architect.blueprint.model.ComponentData;
 import club.heiqi.qz_architect.blueprint.projection.MaterialKey;
 import net.minecraft.block.Block;
 import net.minecraft.entity.player.EntityPlayerMP;
@@ -55,7 +55,7 @@ public final class SurvivalModeAdapter implements PlacementModeAdapter {
     }
 
     @Override
-    public boolean restoreTileEntityData(Block block, int metadata, TileEntityData tileEntityData) {
+    public boolean restoreTileEntityData(Block block, int metadata, ComponentData tileEntityData) {
         // 生存模式不克隆容器内容，沿用容器门控扩展点（含第三方模组容器）。
         return !club.heiqi.qz_architect.integration.minecraft.gate.ContainerGateAdapters
             .isContainer(block, metadata);
