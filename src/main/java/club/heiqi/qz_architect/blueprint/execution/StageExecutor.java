@@ -120,6 +120,8 @@ public final class StageExecutor implements AutoCloseable {
         private final String source;
         private final int taskLimit;
         private final Set<Ticket<?>> tickets = new HashSet<Ticket<?>>();
+        /** 普通（非控制）在途票数：接纳 floor 的「零在途」判据。 */
+        private int normalTickets;
         private long generation, attempt, bytes;
         private boolean sealed;
         private StoreLease storage;
@@ -242,16 +244,24 @@ public final class StageExecutor implements AutoCloseable {
                 if (cost > effectiveLimit) throw new BlueprintTooLargeException("Single stage exceeds global byte budget");
                 // 普通额度上限 activeTaskLimit，控制额度上限 taskLimitGlobal，两账分离：
                 // 多会话同时仅持 store（清理票）时不得吃满普通额度，令编码/IO 预留死等。
-                boolean capacityExhausted = control
-                    ? controlOutstanding >= taskLimitGlobal
-                    : outstanding - controlOutstanding >= activeTaskLimit;
+                boolean capacityExhausted;
+                if (control) {
+                    capacityExhausted = controlOutstanding >= taskLimitGlobal;
+                } else if (outstanding - controlOutstanding < activeTaskLimit) {
+                    capacityExhausted = false;
+                } else {
+                    // 常规容量已满：多 session 接纳 floor——只有零普通在途的 session 首任务
+                    // 可占超售槽（≤ SESSION_FLOOR_SLOTS），有界保底，防他方长期占满致工作集停摆。
+                    capacityExhausted = normalTickets > 0
+                        || outstanding - controlOutstanding - activeTaskLimit >= SESSION_FLOOR_SLOTS;
+                }
                 if (tickets.size() >= taskLimit || capacityExhausted
                     || bytes > effectiveLimit - cost || retainedBytes > effectiveLimit - cost) return null;
                 Ticket<T> ticket = new Ticket<T>(this,
                     new StageIdentity(job, generation, work, Math.addExact(attempt, 1L), source, rules), cost, control);
                 attempt = ticket.identity.attempt();
                 tickets.add(ticket); outstanding++;
-                if (control) controlOutstanding++;
+                if (control) controlOutstanding++; else normalTickets++;
                 bytes += cost; retainedBytes += cost;
                 return ticket;
             }
@@ -272,6 +282,15 @@ public final class StageExecutor implements AutoCloseable {
     }
 
     private interface Task<T extends Value> { T run() throws IOException; }
+
+    /**
+     * 多 session 工作集接纳 floor（§6.6 有界预留）：普通额度饱和后，<b>零普通在途</b>的 session
+     * 的首个任务可占用至多这么多的有界超售槽——饱和之下每个 session 仍有保底推进能力，不因别的
+     * session 长期占满普通额度而整个工作集停摆。单 session 行为不变：非零在途照旧按
+     * {@code activeTaskLimit} 拒绝（超售槽不给「再多跑一个」，只给「让我开始跑」）。
+     */
+    private static final int SESSION_FLOOR_SLOTS = 2;
+
     private final int taskLimitGlobal;
     private final ThreadPoolExecutor pure, io;
     private final java.util.concurrent.ScheduledThreadPoolExecutor cleanupRetries;
@@ -372,7 +391,7 @@ public final class StageExecutor implements AutoCloseable {
         ticket.session.tickets.remove(ticket);
         ticket.session.bytes -= ticket.bytes;
         outstanding--;
-        if (ticket.control) controlOutstanding--;
+        if (ticket.control) controlOutstanding--; else ticket.session.normalTickets--;
         retainedBytes -= ticket.bytes;
         shutdownIfDrained();
     }

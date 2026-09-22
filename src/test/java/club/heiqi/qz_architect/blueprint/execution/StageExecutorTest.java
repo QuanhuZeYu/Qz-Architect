@@ -59,6 +59,54 @@ public class StageExecutorTest {
         }
     }
 
+    /** 多 session 接纳 floor：饱和下零在途 session 的首任务仍有保底超售槽；单 session 上限不变。 */
+    @Test
+    public void zeroInflightSessionsKeepTheirAdmissionFloorUnderSaturation() throws Exception {
+        try (StageExecutor executor = new StageExecutor(4)) {
+            executor.configure(3, CAPACITY);
+            StageExecutor.Session alpha = executor.open(JobId.create(), "source", 3);
+            StageExecutor.Session beta = executor.open(JobId.create(), "source", 3);
+            StageExecutor.Session gamma = executor.open(JobId.create(), "source", 3);
+            StageExecutor.Session delta = executor.open(JobId.create(), "source", 3);
+            java.util.List<StageExecutor.Ticket<StageExecutor.EncodedCell>> held =
+                new java.util.ArrayList<StageExecutor.Ticket<StageExecutor.EncodedCell>>();
+            for (int index = 0; index < 3; index++) {
+                StageExecutor.Ticket<StageExecutor.EncodedCell> ticket =
+                    alpha.reserveEncoding(0L, "rules", CellCost.BASE, 1, POLICY, CAPACITY);
+                assertNotNull(ticket);
+                held.add(ticket);
+            }
+            assertNull("单 session 非零在途不得突破普通上限",
+                alpha.reserveEncoding(0L, "rules", CellCost.BASE, 1, POLICY, CAPACITY));
+
+            StageExecutor.Ticket<StageExecutor.EncodedCell> betaFirst =
+                beta.reserveEncoding(0L, "rules", CellCost.BASE, 1, POLICY, CAPACITY);
+            assertNotNull("饱和下零在途 session 的首任务仍有保底超售槽", betaFirst);
+            held.add(betaFirst);
+            StageExecutor.Ticket<StageExecutor.EncodedCell> gammaFirst =
+                gamma.reserveEncoding(0L, "rules", CellCost.BASE, 1, POLICY, CAPACITY);
+            assertNotNull(gammaFirst);
+            held.add(gammaFirst);
+            assertNull("超售槽有界，第四个零在途 session 必须等待",
+                delta.reserveEncoding(0L, "rules", CellCost.BASE, 1, POLICY, CAPACITY));
+
+            betaFirst.close();
+            StageExecutor.Ticket<StageExecutor.EncodedCell> betaAgain =
+                beta.reserveEncoding(0L, "rules", CellCost.BASE, 1, POLICY, CAPACITY);
+            assertNotNull("归零在途的 session 重新获得保底", betaAgain);
+            held.add(betaAgain);
+
+            for (StageExecutor.Ticket<StageExecutor.EncodedCell> ticket : held) {
+                ticket.close();
+            }
+            alpha.close();
+            beta.close();
+            gamma.close();
+            delta.close();
+            assertEquals("票全部归还后在途归零", 0, executor.outstandingTasks());
+        }
+    }
+
     @Test
     public void cancelledStoreClosesAfterRunningWriteAndRetriesWithoutOwnerAdvancement() throws Exception {
         Path dir = Files.createTempDirectory("stage-cleanup");
