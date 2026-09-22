@@ -42,15 +42,16 @@ import java.util.Objects;
  */
 public final class MaterialBuffer {
 
-    private final Map<MaterialKey, Long> amounts = new LinkedHashMap<MaterialKey, Long>();
+    private final Map<MaterialIdentity, Long> amounts = new LinkedHashMap<MaterialIdentity, Long>();
     /** 本 run 已预留（锁定但尚未开工）的量；运行期组件，不持久化。 */
-    private final Map<MaterialKey, Long> reserved = new LinkedHashMap<MaterialKey, Long>();
+    private final Map<MaterialIdentity, Long> reserved = new LinkedHashMap<MaterialIdentity, Long>();
+    private final Map<MaterialRequirement, Long> reservationDemands = new LinkedHashMap<MaterialRequirement, Long>();
     /** 本 run 各身份净消费（真实扣款减退款）；运行期组件，不持久化。 */
-    private final Map<MaterialKey, Long> consumed = new LinkedHashMap<MaterialKey, Long>();
+    private final Map<MaterialIdentity, Long> consumed = new LinkedHashMap<MaterialIdentity, Long>();
     /** 本 run 净消费量，退款同步冲正；总扣款恒等于净消费加已退款。 */
     private long consumedTotal;
-    private final Map<MaterialKey, Long> grossCharged = new LinkedHashMap<MaterialKey, Long>();
-    private final Map<MaterialKey, Long> refunded = new LinkedHashMap<MaterialKey, Long>();
+    private final Map<MaterialIdentity, Long> grossCharged = new LinkedHashMap<MaterialIdentity, Long>();
+    private final Map<MaterialIdentity, Long> refunded = new LinkedHashMap<MaterialIdentity, Long>();
     private long grossChargedTotal;
     private long refundedTotal;
     /** 每个材料账与每次 run 都有独立身份，不靠可回绕的数值世代判定旧凭据。 */
@@ -63,13 +64,13 @@ public final class MaterialBuffer {
      * 凭据结束前禁止其他材料变更；调用方必须在同一临界段保存后 commit，失败则 rollback。
      * 旧 deposit 仍供旧移除/解码消费者使用，不能单独改其溢出语义而留下移除半账。
      */
-    public CreditReceipt credit(Map<MaterialKey, Long> transferred) {
+    public CreditReceipt credit(Map<MaterialIdentity, Long> transferred) {
         requireNoPendingCredit();
-        Map<MaterialKey, Long> copied = copyPositiveAmounts(transferred);
-        Map<MaterialKey, Long> previous = new LinkedHashMap<MaterialKey, Long>();
-        Map<MaterialKey, Long> next = new LinkedHashMap<MaterialKey, Long>();
+        Map<MaterialIdentity, Long> copied = copyPositiveAmounts(transferred);
+        Map<MaterialIdentity, Long> previous = new LinkedHashMap<MaterialIdentity, Long>();
+        Map<MaterialIdentity, Long> next = new LinkedHashMap<MaterialIdentity, Long>();
         long transferredTotal = 0L;
-        for (Map.Entry<MaterialKey, Long> entry : copied.entrySet()) {
+        for (Map.Entry<MaterialIdentity, Long> entry : copied.entrySet()) {
             // 单请求观测也用 long；整向量合计必须在任何余额写入之前可表示。
             transferredTotal = Math.addExact(transferredTotal, entry.getValue().longValue());
             long before = amountOf(entry.getKey());
@@ -91,10 +92,10 @@ public final class MaterialBuffer {
     /** 仅能撤回自身写入的信用；无任意余额 setter，也不以余额相等替代独占凭据身份。 */
     public static final class CreditReceipt {
         private final MaterialBuffer owner;
-        private final Map<MaterialKey, Long> previous;
+        private final Map<MaterialIdentity, Long> previous;
         private boolean settled;
 
-        private CreditReceipt(MaterialBuffer owner, Map<MaterialKey, Long> previous) {
+        private CreditReceipt(MaterialBuffer owner, Map<MaterialIdentity, Long> previous) {
             this.owner = owner;
             this.previous = previous;
         }
@@ -115,7 +116,7 @@ public final class MaterialBuffer {
                 throw new IllegalStateException("Material credit no longer owns its destination");
             }
             if (rollback) {
-                for (Map.Entry<MaterialKey, Long> entry : previous.entrySet()) {
+                for (Map.Entry<MaterialIdentity, Long> entry : previous.entrySet()) {
                     commitAmount(owner.amounts, entry.getKey(), entry.getValue());
                 }
             }
@@ -130,7 +131,7 @@ public final class MaterialBuffer {
      * @param key    物品身份
      * @param amount 数量（> 0）
      */
-    public void deposit(MaterialKey key, long amount) {
+    public void deposit(MaterialIdentity key, long amount) {
         requireNoPendingCredit();
         Objects.requireNonNull(key, "key");
         if (amount <= 0L) {
@@ -144,13 +145,13 @@ public final class MaterialBuffer {
      * @return 该身份当前的<b>未消费总余额</b>（buffer = available + reserved）；无记录返回 0。
      *         <b>不得改成只返回 available</b>——动态缺口必须扣除已有预留。
      */
-    public long amountOf(MaterialKey key) {
+    public long amountOf(MaterialIdentity key) {
         Long current = amounts.get(key);
         return current == null ? 0L : current.longValue();
     }
 
     /** @return 该身份存量是否达到 required */
-    public boolean covers(MaterialKey key, long required) {
+    public boolean covers(MaterialIdentity key, long required) {
         return amountOf(key) >= required;
     }
 
@@ -161,7 +162,7 @@ public final class MaterialBuffer {
      * @param amount 数量（> 0）
      * @return 是否扣减成功
      */
-    public boolean withdraw(MaterialKey key, long amount) {
+    public boolean withdraw(MaterialIdentity key, long amount) {
         requireNoPendingCredit();
         Objects.requireNonNull(key, "key");
         if (amount <= 0L) {
@@ -189,40 +190,39 @@ public final class MaterialBuffer {
      * @param amount 数量（> 0）
      * @return 是否预留成功
      */
-    public boolean reserve(MaterialKey key, long amount) {
+    public boolean reserve(MaterialRequirement requirement, long amount) {
         requireNoPendingCredit();
-        Objects.requireNonNull(key, "key");
-        if (amount <= 0L) {
-            throw new IllegalArgumentException("Reserved material amount must be positive: " + amount);
-        }
-        if (availableOf(key) < amount) {
-            return false;
-        }
-        long locked = reservedOf(key);
-        reserved.put(key, Long.valueOf(Math.addExact(locked, amount)));
+        if (amount <= 0) throw new IllegalArgumentException("Reserved amount must be positive");
+        Map<MaterialRequirement, Long> next = new LinkedHashMap<MaterialRequirement, Long>(reservationDemands);
+        next.put(requirement, Math.addExact(next.getOrDefault(requirement,0L),amount));
+        MaterialAllocation allocation = MaterialAllocation.plan(next,amounts);
+        if (!allocation.missing().isEmpty()) return false;
+        replaceReservations(next,allocation);
         return true;
     }
 
-    /**
-     * 释放未开工的预留（缺料结束、取消、接管、停机都走这里）。
-     *
-     * <p>{@code reserved} 只允许被减到 0，绝不越过——重复释放只会夹到 0，不会把余额记成负债。</p>
-     *
-     * @param key    物品身份
-     * @param amount 数量（> 0）
-     */
-    public void releaseReservation(MaterialKey key, long amount) {
+    public void releaseReservation(MaterialRequirement requirement, long amount) {
         requireNoPendingCredit();
-        Objects.requireNonNull(key, "key");
-        if (amount <= 0L) {
-            throw new IllegalArgumentException("Released reservation amount must be positive: " + amount);
+        if (amount <= 0) throw new IllegalArgumentException("Released amount must be positive");
+        Map<MaterialRequirement, Long> next = new LinkedHashMap<MaterialRequirement, Long>(reservationDemands);
+        long remaining = Math.max(0L,next.getOrDefault(requirement,0L) - amount);
+        if (remaining == 0) next.remove(requirement); else next.put(requirement,remaining);
+        replaceReservations(next,MaterialAllocation.plan(next,amounts));
+    }
+
+    private void replaceReservations(Map<MaterialRequirement, Long> next, MaterialAllocation allocation) {
+        Map<MaterialIdentity, Long> exact = new LinkedHashMap<MaterialIdentity, Long>();
+        for (MaterialRequirement requirement : next.keySet()) {
+            for (Map.Entry<MaterialIdentity, Long> entry : allocation.forRequirement(requirement).entrySet())
+                exact.put(entry.getKey(),Math.addExact(exact.getOrDefault(entry.getKey(),0L),entry.getValue()));
         }
-        long remaining = Math.max(0L, reservedOf(key) - amount);
-        if (remaining == 0L) {
-            reserved.remove(key);
-        } else {
-            reserved.put(key, Long.valueOf(remaining));
-        }
+        reservationDemands.clear(); reservationDemands.putAll(next);
+        reserved.clear(); reserved.putAll(exact);
+    }
+
+    /** 缺口按整个需求集分配；单项匹配余额不能重复用于多个重叠需求。 */
+    public Map<MaterialRequirement, Long> missing(Map<MaterialRequirement, Long> requirements) {
+        return MaterialAllocation.plan(requirements,amounts).missing();
     }
 
     /**
@@ -236,19 +236,48 @@ public final class MaterialBuffer {
      * @return 签发的收费凭据；任一身份余额或预留不足时返回 null 且零改动
      * @throws ArithmeticException 任一身份或累计计数溢出，整单元零改动
      */
-    public UnitChargeReceipt consumeReserved(long unitId, Map<MaterialKey, Long> charges) {
+    public UnitChargeReceipt consumeReserved(long unitId, Map<MaterialRequirement, Long> requests) {
+        requireNoPendingCredit();
+        MaterialAllocation allocation = MaterialAllocation.plan(reservationDemands,amounts);
+        Map<MaterialIdentity, Long> allocated = new LinkedHashMap<MaterialIdentity, Long>();
+        for (MaterialRequirement requirement : reservationDemands.keySet())
+            for (Map.Entry<MaterialIdentity, Long> entry : allocation.forRequirement(requirement).entrySet())
+                allocated.put(entry.getKey(),Math.addExact(allocated.getOrDefault(entry.getKey(),0L),entry.getValue()));
+        Map<MaterialIdentity, Long> charges = new LinkedHashMap<MaterialIdentity, Long>();
+        Map<MaterialRequirement, Long> next = new LinkedHashMap<MaterialRequirement, Long>(reservationDemands);
+        for (Map.Entry<MaterialRequirement, Long> request : requests.entrySet()) {
+            long required = request.getValue();
+            if (required <= 0) throw new IllegalArgumentException("Charge requirement must be positive");
+            long locked = next.getOrDefault(request.getKey(),0L);
+            if (locked < required) return null;
+            if (locked == required) next.remove(request.getKey()); else next.put(request.getKey(),locked - required);
+            for (Map.Entry<MaterialIdentity, Long> entry : allocation.forRequirement(request.getKey()).entrySet()) {
+                long take = Math.min(required,entry.getValue());
+                if (take > 0) charges.put(entry.getKey(),Math.addExact(charges.getOrDefault(entry.getKey(),0L),take));
+                required -= take;
+                if (required == 0) break;
+            }
+            if (required != 0) return null;
+        }
+        UnitChargeReceipt receipt = consumeExact(unitId,charges,allocated);
+        if (receipt != null) replaceReservations(next,MaterialAllocation.plan(next,amounts));
+        return receipt;
+    }
+
+    private UnitChargeReceipt consumeExact(long unitId, Map<MaterialIdentity, Long> charges,
+        Map<MaterialIdentity, Long> allocated) {
         requireNoPendingCredit();
         if (unitId < 0L) {
             throw new IllegalArgumentException("Unit id must be non-negative: " + unitId);
         }
-        Map<MaterialKey, Long> chargedAmounts = copyPositiveAmounts(charges);
+        Map<MaterialIdentity, Long> chargedAmounts = copyPositiveAmounts(charges);
         List<BalanceChange> changes = new ArrayList<BalanceChange>(chargedAmounts.size());
         long chargedTotal = 0L;
-        for (Map.Entry<MaterialKey, Long> entry : chargedAmounts.entrySet()) {
-            MaterialKey key = entry.getKey();
+        for (Map.Entry<MaterialIdentity, Long> entry : chargedAmounts.entrySet()) {
+            MaterialIdentity key = entry.getKey();
             long amount = entry.getValue().longValue();
             long balance = amountOf(key);
-            long locked = reservedOf(key);
+            long locked = allocated.getOrDefault(key,0L);
             if (locked < amount || balance < locked) {
                 return null;
             }
@@ -280,19 +309,19 @@ public final class MaterialBuffer {
      * @return 本次是否提交了退款（免费单元也可用空表结算）；拒绝或重复返回 false 且零改动
      * @throws ArithmeticException 任一余额或计数溢出，账目与凭据均不改变，可在条件恢复后重试
      */
-    public boolean refundConsumed(UnitChargeReceipt receipt, Map<MaterialKey, Long> refundAmounts) {
+    public boolean refundConsumed(UnitChargeReceipt receipt, Map<MaterialIdentity, Long> refundAmounts) {
         requireNoPendingCredit();
         Objects.requireNonNull(receipt, "receipt");
         if (!receipt.belongsTo(this, runToken) || receipt.isSettled()) {
             return false;
         }
-        Map<MaterialKey, Long> requested = copyPositiveAmounts(refundAmounts);
+        Map<MaterialIdentity, Long> requested = copyPositiveAmounts(refundAmounts);
         if (!requested.equals(receipt.getChargedAmounts()) || consumedTotal < receipt.getChargedTotal()) {
             return false;
         }
         List<BalanceChange> changes = new ArrayList<BalanceChange>(requested.size());
-        for (Map.Entry<MaterialKey, Long> entry : requested.entrySet()) {
-            MaterialKey key = entry.getKey();
+        for (Map.Entry<MaterialIdentity, Long> entry : requested.entrySet()) {
+            MaterialIdentity key = entry.getKey();
             long amount = entry.getValue().longValue();
             long net = consumedOf(key);
             if (net < amount) {
@@ -314,11 +343,11 @@ public final class MaterialBuffer {
         return true;
     }
 
-    private static Map<MaterialKey, Long> copyPositiveAmounts(Map<MaterialKey, Long> source) {
+    private static Map<MaterialIdentity, Long> copyPositiveAmounts(Map<MaterialIdentity, Long> source) {
         Objects.requireNonNull(source, "amounts");
-        Map<MaterialKey, Long> copy = new LinkedHashMap<MaterialKey, Long>();
-        for (Map.Entry<MaterialKey, Long> entry : source.entrySet()) {
-            MaterialKey key = Objects.requireNonNull(entry.getKey(), "material key");
+        Map<MaterialIdentity, Long> copy = new LinkedHashMap<MaterialIdentity, Long>();
+        for (Map.Entry<MaterialIdentity, Long> entry : source.entrySet()) {
+            MaterialIdentity key = Objects.requireNonNull(entry.getKey(), "material key");
             Long amount = Objects.requireNonNull(entry.getValue(), "material amount");
             if (amount.longValue() <= 0L) {
                 throw new IllegalArgumentException("Material amount must be positive: " + amount);
@@ -328,7 +357,7 @@ public final class MaterialBuffer {
         return Collections.unmodifiableMap(copy);
     }
 
-    private static void commitAmount(Map<MaterialKey, Long> target, MaterialKey key, Long value) {
+    private static void commitAmount(Map<MaterialIdentity, Long> target, MaterialIdentity key, Long value) {
         if (value.longValue() == 0L) {
             target.remove(key);
         } else {
@@ -339,14 +368,14 @@ public final class MaterialBuffer {
     /** 只存受影响身份的新值；不复制全容器，也不在提交时做装箱或算术。 */
     private static final class BalanceChange {
 
-        private final MaterialKey key;
+        private final MaterialIdentity key;
         private final Long balance;
         private final Long reserved;
         private final Long consumed;
         private final Long grossCharged;
         private final Long refunded;
 
-        private BalanceChange(MaterialKey key, long balance, long reserved, long consumed,
+        private BalanceChange(MaterialIdentity key, long balance, long reserved, long consumed,
             long grossCharged, long refunded) {
             this.key = key;
             this.balance = Long.valueOf(balance);
@@ -358,18 +387,24 @@ public final class MaterialBuffer {
     }
 
     /** @return 本 run 为该身份锁定的预留量（运行期占用，不持久化）；无记录返回 0 */
-    public long reservedOf(MaterialKey key) {
+    public long reservedOf(MaterialIdentity key) {
         Long current = reserved.get(key);
         return current == null ? 0L : current.longValue();
     }
 
     /** @return 当前还能承诺给新单元的额度：{@code buffer − reserved}。 */
-    public long availableOf(MaterialKey key) {
+    public long availableOf(MaterialIdentity key) {
         return amountOf(key) - reservedOf(key);
     }
 
+    public long reservedOf(MaterialRequirement requirement) { return reservationDemands.getOrDefault(requirement,0L); }
+
+    public void releaseAllReservations() {
+        requireNoPendingCredit(); reservationDemands.clear(); reserved.clear();
+    }
+
     /** @return 本 run 该身份净消费（实扣减已退款）；无记录返回 0 */
-    public long consumedOf(MaterialKey key) {
+    public long consumedOf(MaterialIdentity key) {
         Long current = consumed.get(key);
         return current == null ? 0L : current.longValue();
     }
@@ -383,12 +418,12 @@ public final class MaterialBuffer {
         return consumedTotal;
     }
 
-    public long grossChargedOf(MaterialKey key) {
+    public long grossChargedOf(MaterialIdentity key) {
         Long current = grossCharged.get(key);
         return current == null ? 0L : current.longValue();
     }
 
-    public long refundedOf(MaterialKey key) {
+    public long refundedOf(MaterialIdentity key) {
         Long current = refunded.get(key);
         return current == null ? 0L : current.longValue();
     }
@@ -411,6 +446,7 @@ public final class MaterialBuffer {
     public void beginRun() {
         requireNoPendingCredit();
         reserved.clear();
+        reservationDemands.clear();
         consumed.clear();
         grossCharged.clear();
         refunded.clear();
@@ -433,7 +469,7 @@ public final class MaterialBuffer {
     /** @return 按首次存入顺序排列的不可变快照（只含 buffer＝available+reserved，不含 reserved/consumed） */
     public List<Entry> entries() {
         List<Entry> snapshot = new ArrayList<Entry>(amounts.size());
-        for (Map.Entry<MaterialKey, Long> entry : amounts.entrySet()) {
+        for (Map.Entry<MaterialIdentity, Long> entry : amounts.entrySet()) {
             snapshot.add(new Entry(entry.getKey(), entry.getValue().longValue()));
         }
         return Collections.unmodifiableList(snapshot);
@@ -442,16 +478,16 @@ public final class MaterialBuffer {
     /** 一条容器存量：身份 + 数量。 */
     public static final class Entry {
 
-        private final MaterialKey key;
+        private final MaterialIdentity key;
         private final long amount;
 
         // 包内可见：存档解码（ProjectionCodec）要按文件里的顺序重建条目，而 Entry 不对外暴露构造点。
-        Entry(MaterialKey key, long amount) {
+        Entry(MaterialIdentity key, long amount) {
             this.key = key;
             this.amount = amount;
         }
 
-        public MaterialKey getKey() {
+        public MaterialIdentity getKey() {
             return key;
         }
 

@@ -12,7 +12,7 @@ import java.util.Map;
 
 import org.junit.Test;
 
-import club.heiqi.qz_architect.blueprint.projection.MaterialKey;
+import club.heiqi.qz_architect.blueprint.projection.MaterialIdentity;
 import club.heiqi.qz_architect.integration.minecraft.PlacementModeAdapter;
 import club.heiqi.qz_architect.integration.minecraft.PlacementModeAdapter.Escrow;
 import club.heiqi.qz_architect.integration.minecraft.PlacementModeAdapter.InventoryVerdict;
@@ -25,7 +25,7 @@ public class MaterialSourcesTest {
     public void aRegisteredSourceDebitsOnlyTheRequestedGap() {
         TriggeredSource source = new TriggeredSource("source-a", 8L);
         MaterialSources.register(source);
-        Escrow provided = MaterialSources.provide(null, request(source.key, 3L));
+        Escrow provided = MaterialSources.provide(null,club.heiqi.qz_architect.integration.minecraft.MaterialTestValues.requirements(request(source.key, 3L)));
         assertNotNull(provided);
         assertTrue(provided.getVerdict().isSufficient());
         assertEquals(1, source.calls);
@@ -37,7 +37,7 @@ public class MaterialSourcesTest {
     public void sourcesThatDoNotTakeOverAreSkipped() {
         TriggeredSource other = new TriggeredSource("source-unrelated", 8L);
         MaterialSources.register(other);
-        assertNull(MaterialSources.provide(null, request(new MaterialKey("test:unclaimed", 0, null), 1L)));
+        assertNull(MaterialSources.provide(null,club.heiqi.qz_architect.integration.minecraft.MaterialTestValues.requirements(request(club.heiqi.qz_architect.integration.minecraft.MaterialTestValues.identity("test:unclaimed", 0, null), 1L))));
         assertEquals(0, other.calls);
         assertEquals(8L, other.stock);
     }
@@ -49,7 +49,7 @@ public class MaterialSourcesTest {
         TriggeredSource second = new TriggeredSource("source-second", 8L, first.key);
         MaterialSources.register(first);
         MaterialSources.register(second);
-        Escrow provided = MaterialSources.provide(null, request(first.key, 5L));
+        Escrow provided = MaterialSources.provide(null,club.heiqi.qz_architect.integration.minecraft.MaterialTestValues.requirements(request(first.key, 5L)));
         assertNotNull(provided);
         assertFalse(provided.getVerdict().isSufficient());
         assertEquals(request(first.key, 2L), provided.getTransferred());
@@ -65,7 +65,7 @@ public class MaterialSourcesTest {
     /** 扩展来源报告超缺口向量时不能给目标入账，查询层立即撤回来源。 */
     @Test
     public void anOverReportedTransferIsUndoneBeforeItCanReachTheDestination() {
-        final MaterialKey key = new MaterialKey("test:source-overreported", 0, null);
+        final MaterialIdentity key = club.heiqi.qz_architect.integration.minecraft.MaterialTestValues.identity("test:source-overreported", 0, null);
         final long[] stock = { 8L };
         MaterialSources.register(new MaterialSourceAdapter() {
             @Override
@@ -73,37 +73,37 @@ public class MaterialSourcesTest {
                 return "source-overreported";
             }
             @Override
-            public Escrow provide(EntityPlayerMP player, Map<MaterialKey, Long> missing) {
-                if (!missing.containsKey(key)) {
+            public Escrow provide(EntityPlayerMP player, Map<club.heiqi.qz_architect.blueprint.projection.MaterialRequirement, Long> missing) {
+                if (!missing.containsKey(club.heiqi.qz_architect.integration.minecraft.MaterialTestValues.requirement(key))) {
                     return null;
                 }
                 stock[0] -= 4L;
                 return new Escrow(InventoryVerdict.sufficient(), request(key, 4L), () -> stock[0] += 4L);
             }
         });
-        assertThrows(IllegalArgumentException.class, () -> MaterialSources.provide(null, request(key, 3L)));
+        assertThrows(IllegalArgumentException.class, () -> MaterialSources.provide(null,club.heiqi.qz_architect.integration.minecraft.MaterialTestValues.requirements(request(key, 3L))));
         assertEquals(8L, stock[0]);
     }
 
     /** 来源不得改写缺口；回执也必须是不可变的实际量副本。 */
     @Test
     public void sourceRequestsAndReturnedTransfersAreImmutable() {
-        final MaterialKey key = new MaterialKey("test:source-immutable", 0, null);
+        final MaterialIdentity key = club.heiqi.qz_architect.integration.minecraft.MaterialTestValues.identity("test:source-immutable", 0, null);
         MaterialSources.register(new MaterialSourceAdapter() {
             @Override
             public String id() {
                 return "source-immutable";
             }
             @Override
-            public Escrow provide(EntityPlayerMP player, Map<MaterialKey, Long> missing) {
-                if (!missing.containsKey(key)) {
+            public Escrow provide(EntityPlayerMP player, Map<club.heiqi.qz_architect.blueprint.projection.MaterialRequirement, Long> missing) {
+                if (!missing.containsKey(club.heiqi.qz_architect.integration.minecraft.MaterialTestValues.requirement(key))) {
                     return null;
                 }
-                assertThrows(UnsupportedOperationException.class, () -> missing.put(key, Long.valueOf(99L)));
-                return new Escrow(InventoryVerdict.sufficient(), missing, () -> {});
+                assertThrows(UnsupportedOperationException.class, () -> missing.put(club.heiqi.qz_architect.integration.minecraft.MaterialTestValues.requirement(key), Long.valueOf(99L)));
+                return new Escrow(InventoryVerdict.sufficient(), request(key,3L), () -> {});
             }
         });
-        Escrow provided = MaterialSources.provide(null, request(key, 3L));
+        Escrow provided = MaterialSources.provide(null,club.heiqi.qz_architect.integration.minecraft.MaterialTestValues.requirements(request(key, 3L)));
         assertThrows(UnsupportedOperationException.class, () -> provided.getTransferred().clear());
         assertEquals(request(key, 3L), provided.getTransferred());
     }
@@ -114,22 +114,22 @@ public class MaterialSourcesTest {
         assertTrue(MaterialSources.describe().values().toString().contains("source-described"));
     }
 
-    private static Map<MaterialKey, Long> request(MaterialKey key, long count) {
+    private static Map<MaterialIdentity, Long> request(MaterialIdentity key, long count) {
         return Collections.singletonMap(key, Long.valueOf(count));
     }
 
     /** 用独立库存承接来源协议，真实目标信用由核心和 Registry 回归覆盖。 */
     private static final class TriggeredSource implements MaterialSourceAdapter {
         private final String id;
-        private final MaterialKey key;
+        private final MaterialIdentity key;
         private long stock;
         private int calls;
 
         private TriggeredSource(String id, long stock) {
-            this(id, stock, new MaterialKey("test:" + id, 0, null));
+            this(id, stock, club.heiqi.qz_architect.integration.minecraft.MaterialTestValues.identity("test:" + id, 0, null));
         }
 
-        private TriggeredSource(String id, long stock, MaterialKey key) {
+        private TriggeredSource(String id, long stock, MaterialIdentity key) {
             this.id = id;
             this.stock = stock;
             this.key = key;
@@ -141,15 +141,15 @@ public class MaterialSourcesTest {
         }
 
         @Override
-        public PlacementModeAdapter.Escrow provide(EntityPlayerMP player, Map<MaterialKey, Long> missing) {
-            Long requested = missing.get(key);
+        public PlacementModeAdapter.Escrow provide(EntityPlayerMP player, Map<club.heiqi.qz_architect.blueprint.projection.MaterialRequirement, Long> missing) {
+            Long requested = missing.get(club.heiqi.qz_architect.integration.minecraft.MaterialTestValues.requirement(key));
             if (requested == null) {
                 return null;
             }
             calls++;
             long taken = Math.min(stock, requested.longValue());
-            Map<MaterialKey, Long> transferred = taken == 0L
-                ? Collections.<MaterialKey, Long>emptyMap() : request(key, taken);
+            Map<MaterialIdentity, Long> transferred = taken == 0L
+                ? Collections.<MaterialIdentity, Long>emptyMap() : request(key, taken);
             InventoryVerdict verdict = taken == requested.longValue() ? InventoryVerdict.sufficient()
                 : InventoryVerdict.shortage("source shortage");
             Escrow result = new Escrow(verdict, transferred, () -> stock += taken);

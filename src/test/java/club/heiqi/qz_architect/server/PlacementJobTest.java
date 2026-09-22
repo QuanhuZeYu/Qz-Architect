@@ -64,7 +64,7 @@ import club.heiqi.qz_architect.integration.minecraft.PlacementStateResolver;
 import club.heiqi.qz_architect.integration.minecraft.TransformedPlacementCursor;
 import club.heiqi.qz_architect.blueprint.projection.MaterialBuffer;
 import club.heiqi.qz_architect.blueprint.projection.BudgetStatus;
-import club.heiqi.qz_architect.blueprint.projection.MaterialKey;
+import club.heiqi.qz_architect.blueprint.projection.MaterialIdentity;
 import club.heiqi.qz_architect.blueprint.projection.Projection;
 import club.heiqi.qz_architect.blueprint.projection.UnitChargeReceipt;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol;
@@ -466,7 +466,7 @@ public class PlacementJobTest {
         RecordingModeAdapter adapter = new RecordingModeAdapter();
         Item item = new Item().setUnlocalizedName("test:escrow");
         RequiredItemStack held = RequiredItemStack.of(item, 0, null);
-        MaterialKey heldKey = MaterialIdentities.keyOf(held);
+        MaterialIdentity heldKey = MaterialIdentities.requirementOf(held).sample();
         // 真实聚合出八份同身份需求，而替身每身份最多只记 3 份进容器 —— 收口预检必然失败
         jobCostResolver = CostSeamTestBridge.resolverWithItem(item);
         adapter.bufferCap = 3L;
@@ -506,7 +506,7 @@ public class PlacementJobTest {
             projection,
             required,
             (escrowPlayer, escrowRequired) -> new Escrow(
-                InventoryVerdict.shortage("no source material"), Collections.<MaterialKey, Long>emptyMap(), () -> { }),
+                InventoryVerdict.shortage("no source material"), Collections.<MaterialIdentity, Long>emptyMap(), () -> { }),
             null, target -> true, () -> true);
 
         assertEquals(Status.NOT_ENOUGH_ITEMS, failed);
@@ -517,12 +517,12 @@ public class PlacementJobTest {
             projection,
             required,
             (escrowPlayer, escrowRequired) ->
-                adapter.escrowMaterials(escrowPlayer, escrowRequired),
+                adapter.escrowMaterials(escrowPlayer,escrowRequired),
             null, target -> true, () -> true);
 
         assertNull("来源充足必须放行", accepted);
         assertEquals("段差额必须搬进容器",
-            1L, projection.getBuffer().amountOf(MaterialIdentities.keyOf(escrowed)));
+            1L, projection.getBuffer().amountOf(MaterialIdentities.requirementOf(escrowed).sample()));
     }
 
     /** 来源部分可得是真实供入；保存失败必须撤回 S/B 和来源，下一次仍按完整缺口重读。 */
@@ -530,13 +530,13 @@ public class PlacementJobTest {
     public void partialSupplyRollsBackOnSaveFailureAndCommitsExactlyOnce() {
         Projection projection = forcedProjection();
         RequiredItemStack item = RequiredItemStack.of(new Item().setUnlocalizedName("test:partial"), 0, null);
-        MaterialKey key = MaterialIdentities.keyOf(item);
+        MaterialIdentity key = MaterialIdentities.requirementOf(item).sample();
         MaterialRequirements required = new MaterialRequirements();
         required.add(item);
         required.add(item);
         int[] source = { 1 };
         ServerProjectionRegistry.MaterialProvider provider = (player, missing) -> {
-            assertEquals(Long.valueOf(2L), missing.get(key));
+            assertEquals(Long.valueOf(2L), missing.get(club.heiqi.qz_architect.integration.minecraft.MaterialTestValues.requirement(key)));
             source[0]--;
             return new Escrow(InventoryVerdict.shortage("partial"), Collections.singletonMap(key, Long.valueOf(1L)),
                 () -> source[0]++);
@@ -586,7 +586,7 @@ public class PlacementJobTest {
         assertEquals("失败冲正同步归零净消费", 0L, job.counters().getNetConsumed());
         assertEquals("退款不再谎报耗损", 0L, job.counters().getLost());
         assertEquals("首层失败退款与未开工预留全部回到容器，后层未供料",
-            4L, projection.getBuffer().amountOf(MaterialIdentities.keyOf(escrowed)));
+            4L, projection.getBuffer().amountOf(MaterialIdentities.requirementOf(escrowed).sample()));
         job.releaseResources();
     }
 
@@ -1389,7 +1389,7 @@ public class PlacementJobTest {
                     ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
                     Projection projection = forcedProjection();
                     Item item = new Item().setUnlocalizedName("test:observation");
-                    MaterialKey key = MaterialIdentities.keyOf(RequiredItemStack.of(item, 0, null));
+                    MaterialIdentity key = MaterialIdentities.requirementOf(RequiredItemStack.of(item, 0, null)).sample();
                     jobCostResolver = CostSeamTestBridge.resolverWithItem(item);
                     BuildJob job = job(player, world, projection, new FakeCursor(1, 1, 1),
                         state -> new ResolvedState(SHELL_BLOCK, 0), new RecordingModeAdapter());
@@ -1551,7 +1551,7 @@ public class PlacementJobTest {
             ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
             Projection projection = forcedProjection();
             Item item = new Item().setUnlocalizedName("test:write_failure");
-            MaterialKey key = MaterialIdentities.keyOf(RequiredItemStack.of(item, 0, null));
+            MaterialIdentity key = MaterialIdentities.requirementOf(RequiredItemStack.of(item, 0, null)).sample();
             jobCostResolver = CostSeamTestBridge.resolverWithItem(item);
             BuildJob job = job(player, world, projection, new FakeCursor(1, 1, 1),
                 state -> new ResolvedState(SHELL_BLOCK, 0), new RecordingModeAdapter());
@@ -2516,7 +2516,7 @@ public class PlacementJobTest {
                     projection,
                     required,
                     (escrowPlayer, escrowRequired) ->
-                        modeAdapter.escrowMaterials(escrowPlayer, escrowRequired),
+                        modeAdapter.escrowMaterials(escrowPlayer,escrowRequired),
                     player, target -> true, () -> true);
             }
         };
@@ -2662,7 +2662,7 @@ public class PlacementJobTest {
         /** 每个身份最多记进容器的量（用于构造"收口时容器不足"的场景）。 */
         private long bufferCap = Long.MAX_VALUE;
         /** 故意不记进容器的身份（用于构造"多条需求里有一条缺货"的场景）。 */
-        private MaterialKey skippedKey;
+        private MaterialIdentity skippedKey;
         /** 第几次 {@code canEditAt} 调用返回拒绝（-1 ＝ 全放行）；用于让"后一个单元"在收费前失败。 */
         private int denyEditAtCall = -1;
         private int editCalls;
@@ -2674,14 +2674,14 @@ public class PlacementJobTest {
         }
 
         @Override
-        public Escrow escrowMaterials(final EntityPlayerMP player, Map<MaterialKey, Long> missing) {
+        public Escrow escrowMaterials(final EntityPlayerMP player, Map<club.heiqi.qz_architect.blueprint.projection.MaterialRequirement, Long> missing) {
             escrowCalls++;
             lastRequestedTotal = 0L;
-            Map<MaterialKey, Long> transferred = new LinkedHashMap<MaterialKey, Long>();
+            Map<MaterialIdentity, Long> transferred = new LinkedHashMap<MaterialIdentity, Long>();
             boolean complete = true;
-            for (Map.Entry<MaterialKey, Long> entry : missing.entrySet()) {
+            for (Map.Entry<club.heiqi.qz_architect.blueprint.projection.MaterialRequirement, Long> entry : missing.entrySet()) {
                 lastRequestedTotal = Math.addExact(lastRequestedTotal, entry.getValue().longValue());
-                MaterialKey key = entry.getKey();
+                MaterialIdentity key = entry.getKey().sample();
                 long amount = skippedKey != null && skippedKey.equals(key) ? 0L
                     : Math.min(entry.getValue().longValue(), bufferCap);
                 if (amount > 0L) {

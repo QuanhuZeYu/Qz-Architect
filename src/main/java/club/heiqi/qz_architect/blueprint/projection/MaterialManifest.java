@@ -13,18 +13,18 @@ import java.util.Objects;
  */
 public final class MaterialManifest {
 
-    private Map<MaterialKey, Long> needs = Collections.emptyMap();
+    private Map<MaterialRequirement, Long> needs = Collections.emptyMap();
 
     /** 全量校验后整体替换；只供 Projection 恢复快照或开启新代。 */
-    void replace(Map<MaterialKey, Long> replacement) {
+    void replace(Map<MaterialRequirement, Long> replacement) {
         needs = checkedCopy(replacement);
     }
 
     /** 先在副本完成整片校验与算术，再一次提交；任何失败都不留下半片贡献。 */
-    void append(Map<MaterialKey, Long> contributions) {
-        Map<MaterialKey, Long> checked = checkedCopy(contributions);
-        Map<MaterialKey, Long> merged = new LinkedHashMap<MaterialKey, Long>(needs);
-        for (Map.Entry<MaterialKey, Long> entry : checked.entrySet()) {
+    void append(Map<MaterialRequirement, Long> contributions) {
+        Map<MaterialRequirement, Long> checked = checkedCopy(contributions);
+        Map<MaterialRequirement, Long> merged = new LinkedHashMap<MaterialRequirement, Long>(needs);
+        for (Map.Entry<MaterialRequirement, Long> entry : checked.entrySet()) {
             Long previous = merged.get(entry.getKey());
             merged.put(entry.getKey(), Long.valueOf(Math.addExact(
                 previous == null ? 0L : previous.longValue(), entry.getValue().longValue())));
@@ -32,11 +32,11 @@ public final class MaterialManifest {
         needs = merged;
     }
 
-    private static Map<MaterialKey, Long> checkedCopy(Map<MaterialKey, Long> amounts) {
+    private static Map<MaterialRequirement, Long> checkedCopy(Map<MaterialRequirement, Long> amounts) {
         Objects.requireNonNull(amounts, "amounts");
-        Map<MaterialKey, Long> copy = new LinkedHashMap<MaterialKey, Long>();
-        for (Map.Entry<MaterialKey, Long> entry : amounts.entrySet()) {
-            MaterialKey key = Objects.requireNonNull(entry.getKey(), "material key");
+        Map<MaterialRequirement, Long> copy = new LinkedHashMap<MaterialRequirement, Long>();
+        for (Map.Entry<MaterialRequirement, Long> entry : amounts.entrySet()) {
+            MaterialRequirement key = Objects.requireNonNull(entry.getKey(), "material key");
             Long amount = Objects.requireNonNull(entry.getValue(), "material amount");
             if (amount.longValue() <= 0L) {
                 throw new IllegalArgumentException("Material need must be positive: " + amount);
@@ -46,7 +46,7 @@ public final class MaterialManifest {
         return copy;
     }
 
-    public long needOf(MaterialKey key) {
+    public long needOf(MaterialRequirement key) {
         Long need = needs.get(key);
         return need == null ? 0L : need.longValue();
     }
@@ -62,7 +62,7 @@ public final class MaterialManifest {
     /** 按首次贡献顺序返回不可变快照。 */
     public List<Entry> entries() {
         List<Entry> snapshot = new ArrayList<Entry>(needs.size());
-        for (Map.Entry<MaterialKey, Long> entry : needs.entrySet()) {
+        for (Map.Entry<MaterialRequirement, Long> entry : needs.entrySet()) {
             snapshot.add(new Entry(entry.getKey(), entry.getValue().longValue()));
         }
         return Collections.unmodifiableList(snapshot);
@@ -71,15 +71,15 @@ public final class MaterialManifest {
     /** 一条清单条目：身份与需求量。 */
     public static final class Entry {
 
-        private final MaterialKey key;
+        private final MaterialRequirement key;
         private final long need;
 
-        Entry(MaterialKey key, long need) {
+        Entry(MaterialRequirement key, long need) {
             this.key = key;
             this.need = need;
         }
 
-        public MaterialKey getKey() {
+        public MaterialRequirement getKey() {
             return key;
         }
 

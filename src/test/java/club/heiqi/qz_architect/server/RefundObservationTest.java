@@ -16,11 +16,11 @@ import org.junit.Test;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 
-import club.heiqi.qz_architect.blueprint.projection.MaterialKey;
+import club.heiqi.qz_architect.blueprint.projection.MaterialIdentity;
 import club.heiqi.qz_architect.integration.ServerPlacementConfig;
 
 public class RefundObservationTest {
-    static RefundObservation fact(MaterialKey key, String summary) {
+    static RefundObservation fact(MaterialIdentity key, String summary) {
         return new RefundObservation("same-event", 7L, 2, 11L, 13L, -1,
             new int[] {1, 64, 2, 1, 65, 2}, key, Long.MAX_VALUE, summary,
             123456L, 1L, "minecraft:stone", Integer.valueOf(3));
@@ -29,8 +29,8 @@ public class RefundObservationTest {
     @Test
     public void unicodeAndCompleteIdentityStayBoundedWithoutLosingLongAmounts() {
         String huge = String.join("", java.util.Collections.nCopies(20000, "汉😀\"\n"));
-        RefundObservation first = fact(new MaterialKey(huge, 7, huge + "a"), huge);
-        RefundObservation second = fact(new MaterialKey(huge, 7, huge + "b"), huge);
+        RefundObservation first = fact(club.heiqi.qz_architect.integration.minecraft.MaterialTestValues.identity("test:huge", 7, huge + "a"), huge);
+        RefundObservation second = fact(club.heiqi.qz_architect.integration.minecraft.MaterialTestValues.identity("test:huge", 7, huge + "b"), huge);
         byte[] bytes = first.encode();
         assertTrue(bytes.length <= 4096);
         assertEquals(10, bytes[bytes.length - 1]);
@@ -39,11 +39,9 @@ public class RefundObservationTest {
         assertEquals(Long.MAX_VALUE, json.get("amount").getAsLong());
         assertTrue(json.get("summary").getAsString().getBytes(StandardCharsets.UTF_8).length <= 1024);
         assertNotEquals(json.get("identityDigest"), other.get("identityDigest"));
-        assertNotEquals(json.get("nbtIdentityDigest"), other.get("nbtIdentityDigest"));
-        JsonObject absent = json(fact(new MaterialKey("test:item", 0, null), "unknown"));
-        JsonObject empty = json(fact(new MaterialKey("test:item", 0, ""), "unknown"));
+        JsonObject absent = json(fact(club.heiqi.qz_architect.integration.minecraft.MaterialTestValues.identity("test:item", 0, null), "unknown"));
+        JsonObject empty = json(fact(club.heiqi.qz_architect.integration.minecraft.MaterialTestValues.identity("test:item", 0, ""), "unknown"));
         assertNotEquals(absent.get("identityDigest"), empty.get("identityDigest"));
-        assertNotEquals(absent.get("nbtIdentityDigest"), empty.get("nbtIdentityDigest"));
     }
 
     @Test
@@ -115,7 +113,7 @@ public class RefundObservationTest {
         Path directory = world.resolve("refund-observations");
         Files.createDirectories(directory.resolve("refund-2.jsonl"));
         RefundObservationSink sink = new RefundObservationSink(world);
-        sink.publish(fact(new MaterialKey("test:item", 0, null), "unknown"));
+        sink.publish(fact(club.heiqi.qz_architect.integration.minecraft.MaterialTestValues.identity("test:item", 0, null), "unknown"));
         sink.close();
         assertTrue(((java.util.concurrent.atomic.AtomicInteger) field(sink, "dropped")).get() > 0);
         assertFalse(Files.exists(directory.resolve("refund-0.jsonl")));

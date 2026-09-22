@@ -60,7 +60,9 @@ import club.heiqi.qz_architect.blueprint.placement.LayerOrder;
 import club.heiqi.qz_architect.blueprint.placement.LayerSliceGrid;
 import club.heiqi.qz_architect.blueprint.projection.MaterialBuffer;
 import club.heiqi.qz_architect.blueprint.projection.UnitChargeReceipt;
-import club.heiqi.qz_architect.blueprint.projection.MaterialKey;
+import club.heiqi.qz_architect.blueprint.projection.MaterialIdentity;
+import club.heiqi.qz_architect.blueprint.projection.MaterialRequirement;
+import club.heiqi.qz_architect.blueprint.projection.MaterialAllocation;
 import club.heiqi.qz_architect.blueprint.projection.MaterialManifest;
 import club.heiqi.qz_architect.blueprint.projection.BudgetIdentity;
 import club.heiqi.qz_architect.blueprint.projection.BudgetSnapshot;
@@ -384,12 +386,23 @@ public final class ServerProjectionRegistry {
         }
         if (refundObservations != null) refundObservations.close();
         refundObservations = null;
+        recoverTemporaryFiles(java.nio.file.Paths.get(System.getProperty("java.io.tmpdir")));
+        if (worldDirectory != null) recoverTemporaryFiles(worldDirectory.toPath());
         loadProjections();
         if (worldDirectory != null) {
             try { refundObservations = new RefundObservationSink(worldDirectory.toPath()); }
             catch (RuntimeException | LinkageError failure) {
                 QzArchitect.LOG.warn("Refund observations unavailable for this world session", failure);
             }
+        }
+    }
+
+    /** 仅恢复本框架持久登记的临时文件；不能扫描旧前缀或删除已发布蓝图库。 */
+    private static void recoverTemporaryFiles(java.nio.file.Path directory) {
+        try {
+            club.heiqi.qz_architect.blueprint.io.TemporaryFileLease.recover(directory, 64);
+        } catch (IOException | RuntimeException failure) {
+            QzArchitect.LOG.warn("Temporary cleanup remains recorded for a later recovery: " + directory, failure);
         }
     }
 
@@ -1013,13 +1026,13 @@ public final class ServerProjectionRegistry {
             if (!work.hasTimeLeft()) return false;
             final PendingMaterialDemand capturedDemand = demand;
             final long revision = demand == null ? 0L : demand.revision();
-            Map<MaterialKey, Long> obligations = demand == null
-                ? Collections.<MaterialKey, Long>emptyMap() : demand.amounts();
-            Map<MaterialKey, Long> beforeSupply = projection.getSuppliedTotals();
+            Map<MaterialRequirement, Long> obligations = demand == null
+                ? Collections.<MaterialRequirement, Long>emptyMap() : demand.amounts();
+            Map<MaterialIdentity, Long> beforeSupply = projection.getSuppliedTotals();
             Status result = transferSupply(projection, run.player, mode, obligations,
                 () -> projections.get(id) == projection && pendingSupplies.contains(run)
                     && (capturedDemand == null || capturedDemand.revision() == revision));
-            for (Map.Entry<MaterialKey, Long> entry : projection.getSuppliedTotals().entrySet()) {
+            for (Map.Entry<MaterialIdentity, Long> entry : projection.getSuppliedTotals().entrySet()) {
                 // 这是跨身份的观测总数，不是资产账；超界饱和，不能把已持久成功的供料改报失败。
                 long delta = entry.getValue().longValue()
                     - beforeSupply.getOrDefault(entry.getKey(), Long.valueOf(0L)).longValue();
@@ -1096,20 +1109,17 @@ public final class ServerProjectionRegistry {
 
     /** 同一来源提交同时服务显式供料和 BUILD 段末自动动态补料。 */
     private Status transferSupply(Projection projection, EntityPlayerMP player, SupplyMode mode,
-        Map<MaterialKey, Long> demand, java.util.function.BooleanSupplier current) {
+        Map<MaterialRequirement, Long> demand, java.util.function.BooleanSupplier current) {
         if (scopeFailure(player, projection.getDimension()) != null) return Status.WORLD_CHANGED;
         if (!current.getAsBoolean()) return Status.PROJECTION_NOT_FOUND;
-        Map<MaterialKey, Long> missing = new LinkedHashMap<MaterialKey, Long>();
-        Set<MaterialKey> keys = new LinkedHashSet<MaterialKey>(demand.keySet());
+        Map<MaterialRequirement, Long> wanted = new LinkedHashMap<MaterialRequirement, Long>(demand);
         if (mode == SupplyMode.NORMAL) {
-            for (MaterialManifest.Entry entry : projection.getManifest().entries()) keys.add(entry.getKey());
+            wanted.clear();
+            for (MaterialManifest.Entry entry : projection.getManifest().entries()) wanted.put(entry.getKey(),entry.getNeed());
         }
-        for (MaterialKey key : keys) {
-            long amount = mode.missing(projection.getManifest().needOf(key),
-                projection.getSuppliedTotals().getOrDefault(key, Long.valueOf(0L)).longValue(),
-                demand.getOrDefault(key, Long.valueOf(0L)).longValue(), projection.getBuffer().amountOf(key));
-            if (amount > 0L) missing.put(key, Long.valueOf(amount));
-        }
+        Map<MaterialRequirement, Long> missing = mode == SupplyMode.NORMAL
+            ? MaterialAllocation.plan(wanted,projection.getSuppliedTotals()).missing()
+            : projection.getBuffer().missing(wanted);
         Status result = commitSupply(projection, missing, (sourcePlayer, gap) -> {
             PlacementModeAdapter.Escrow receipt = MaterialSources.provide(sourcePlayer, gap);
             return receipt != null ? receipt : PlacementModeAdapterFactory.forPlayer(sourcePlayer)
@@ -1353,7 +1363,7 @@ public final class ServerProjectionRegistry {
     /** 只在 R1-D 收敛后冻结最终责任；正常终结与停机共用，不在这里向玩家发物。 */
     private static void lockClosing(Projection projection, String recipient, long requestId) {
         if (projection.getState() == ProjectionState.CLOSING) return;
-        Map<MaterialKey, Long> opening = new LinkedHashMap<MaterialKey, Long>();
+        Map<MaterialIdentity, Long> opening = new LinkedHashMap<MaterialIdentity, Long>();
         for (MaterialBuffer.Entry entry : projection.getBuffer().entries()) {
             opening.put(entry.getKey(), Long.valueOf(entry.getAmount()));
         }
@@ -1744,7 +1754,7 @@ public final class ServerProjectionRegistry {
             : preparation == null ? null : preparation.demand;
         DemandStatus demandStatus = pendingDemand == null ? DemandStatus.UNKNOWN
             : pendingDemand.isComplete() ? DemandStatus.VALID : DemandStatus.PREPARING;
-        Map<MaterialKey, Long> demand = pendingDemand == null ? Collections.<MaterialKey, Long>emptyMap()
+        Map<MaterialRequirement, Long> demand = pendingDemand == null ? Collections.<MaterialRequirement, Long>emptyMap()
             : pendingDemand.amounts();
         MaterialManifest manifest = projection.getManifest();
         BudgetSnapshot budget = projection.getBudget();
@@ -1753,31 +1763,35 @@ public final class ServerProjectionRegistry {
             new ArrayList<ProjectionReadout.MaterialLine>(manifest.size() + buffer.size());
         boolean truncated = false;
         if (!manifest.isEmpty() || !buffer.isEmpty() || !demand.isEmpty() || !projection.getSuppliedTotals().isEmpty()) {
-            Set<MaterialKey> keys = new LinkedHashSet<MaterialKey>(demand.keySet());
-            keys.addAll(projection.getSuppliedTotals().keySet());
-            for (MaterialManifest.Entry entry : manifest.entries()) {
-                keys.add(entry.getKey());
+            Set<MaterialRequirement> keys = new LinkedHashSet<MaterialRequirement>(demand.keySet());
+            for (MaterialManifest.Entry entry : manifest.entries()) keys.add(entry.getKey());
+            Map<MaterialIdentity, Long> balances = new LinkedHashMap<MaterialIdentity, Long>();
+            for (MaterialBuffer.Entry entry : buffer.entries()) balances.put(entry.getKey(),entry.getAmount());
+            Set<MaterialIdentity> assets = new LinkedHashSet<MaterialIdentity>(balances.keySet());
+            assets.addAll(projection.getSuppliedTotals().keySet());
+            for (MaterialIdentity identity : assets) {
+                boolean described = false;
+                for (MaterialRequirement key : keys) if (key.matches(identity)) { described = true; break; }
+                if (!described) keys.add(MaterialRequirement.exact(identity));
             }
-            for (MaterialBuffer.Entry entry : buffer.entries()) {
-                keys.add(entry.getKey());
-            }
-            for (MaterialKey key : keys) {
-                if (lines.size() >= BlueprintPlacementProtocol.VIEW_MAX_MATERIAL_ENTRIES) {
-                    truncated = true;
-                    break;
-                }
+            Map<MaterialRequirement, Long> capacities = new LinkedHashMap<MaterialRequirement, Long>();
+            for (MaterialRequirement key : keys) capacities.put(key,Long.MAX_VALUE);
+            MaterialAllocation visibleBalance = MaterialAllocation.plan(capacities,balances);
+            MaterialAllocation visibleSupply = MaterialAllocation.plan(capacities,projection.getSuppliedTotals());
+            Map<MaterialRequirement, Long> missing = buffer.missing(demand);
+            for (MaterialRequirement key : keys) {
+                if (lines.size() >= BlueprintPlacementProtocol.VIEW_MAX_MATERIAL_ENTRIES) { truncated = true; break; }
+                long balance = 0L, supplied = 0L;
+                for (long amount : visibleBalance.forRequirement(key).values()) balance = Math.addExact(balance,amount);
+                for (long amount : visibleSupply.forRequirement(key).values()) supplied = Math.addExact(supplied,amount);
+                MaterialIdentity sample = key.sample();
                 lines.add(new ProjectionReadout.MaterialLine(
-                    key.getName(),
-                    key.getDamage(),
-                    key.getNbtFingerprint() != null,
-                    demand.getOrDefault(key, Long.valueOf(0L)).longValue(),
-                    buffer.amountOf(key),
+                    MaterialIdentities.name(sample), MaterialIdentities.damage(sample),
+                    key.isExact() ? MaterialIdentities.hasTag(sample) : key.requiredComponents().length != 0,
+                    demand.getOrDefault(key,0L), balance,
                     budget.getStatus() == BudgetStatus.UNKNOWN ? 0L : manifest.needOf(key),
                     budget.getStatus() == BudgetStatus.VALID ? manifest.needOf(key) : 0L,
-                    projection.getSuppliedTotals().getOrDefault(key, Long.valueOf(0L)).longValue(),
-                    SupplyMode.REPLENISH.missing(0L, 0L,
-                        demand.getOrDefault(key, Long.valueOf(0L)).longValue(), buffer.amountOf(key)),
-                    0L));
+                    supplied, missing.getOrDefault(key,0L), 0L));
             }
         }
         // 在途读执行器的快照；读不出来时仍然交出已冻结的身份（读数可以缺失，身份不可以）。
@@ -2375,7 +2389,7 @@ public final class ServerProjectionRegistry {
     interface MaterialProvider {
 
         PlacementModeAdapter.Escrow provide(
-            EntityPlayerMP player, Map<MaterialKey, Long> missing);
+            EntityPlayerMP player, Map<MaterialRequirement, Long> missing);
     }
 
     /** 落盘入口：生产实现写世界存档目录；用例可注入恒定失败以覆盖撤销分支。 */
@@ -2404,17 +2418,16 @@ public final class ServerProjectionRegistry {
     static Status escrowForSegment(Projection projection, MaterialRequirements required,
         MaterialProvider provider, EntityPlayerMP player, PersistSink persistence,
         java.util.function.BooleanSupplier current) {
-        Map<MaterialKey, Long> missing = new LinkedHashMap<MaterialKey, Long>();
+        Map<MaterialRequirement, Long> wanted = new LinkedHashMap<MaterialRequirement, Long>();
         for (MaterialRequirements.Entry entry : required.entries()) {
-            MaterialKey key = MaterialIdentities.keyOf(entry.getRequirement());
-            long gap = SupplyMode.REPLENISH.missing(0L, 0L, entry.getCount(), projection.getBuffer().amountOf(key));
-            if (gap > 0L) missing.put(key, Long.valueOf(gap));
+            MaterialRequirement key = MaterialIdentities.requirementOf(entry.getRequirement());
+            wanted.put(key,Math.addExact(wanted.getOrDefault(key,0L),(long) entry.getCount()));
         }
-        return commitSupply(projection, missing, provider, player, persistence, current);
+        return commitSupply(projection, projection.getBuffer().missing(wanted), provider, player, persistence, current);
     }
 
     /** 来源只扣来源；S/B 同笔提交，保存失败撤销两边，合法 partial 保留。 */
-    private static Status commitSupply(Projection projection, Map<MaterialKey, Long> missing,
+    private static Status commitSupply(Projection projection, Map<MaterialRequirement, Long> missing,
         MaterialProvider provider, EntityPlayerMP player, PersistSink persistence,
         java.util.function.BooleanSupplier current) {
         if (!current.getAsBoolean()) return Status.PROJECTION_NOT_FOUND;
@@ -2945,7 +2958,7 @@ public final class ServerProjectionRegistry {
                 return;
             }
             for (MaterialRequirements.Entry entry : segmentRequired.entries()) {
-                MaterialKey key = MaterialIdentities.keyOf(entry.getRequirement());
+                MaterialRequirement key = MaterialIdentities.requirementOf(entry.getRequirement());
                 if (!projection.getBuffer().reserve(key, entry.getCount())) {
                     fail(Status.NOT_ENOUGH_ITEMS, null);
                     return;
@@ -3337,7 +3350,7 @@ public final class ServerProjectionRegistry {
         private void releaseSegmentReservations() {
             MaterialBuffer buffer = projection.getBuffer();
             for (MaterialRequirements.Entry entry : segmentReserved.entries()) {
-                MaterialKey key = MaterialIdentities.keyOf(entry.getRequirement());
+                MaterialRequirement key = MaterialIdentities.requirementOf(entry.getRequirement());
                 long remaining = buffer.reservedOf(key);
                 if (remaining > 0L) {
                     buffer.releaseReservation(key, remaining);
@@ -3351,14 +3364,8 @@ public final class ServerProjectionRegistry {
             demand.clear();
             MaterialBuffer buffer = projection.getBuffer();
             releaseSegmentReservations();
-            // 预留是容器运行账的责任，不依赖预算表或段需求是否完整；结算已在此之前收敛。
-            for (MaterialBuffer.Entry entry : buffer.entries()) {
-                MaterialKey key = entry.getKey();
-                long remaining = buffer.reservedOf(key);
-                if (remaining > 0L) {
-                    buffer.releaseReservation(key, remaining);
-                }
-            }
+            // 剩余预留由容器的需求归属账释放，不把精确库存条目当作需求。
+            buffer.releaseAllReservations();
         }
 
         /**
@@ -3373,8 +3380,8 @@ public final class ServerProjectionRegistry {
             } catch (IOException failure) {
                 throw new IllegalStateException("Could not resolve placement item cost", failure);
             }
-            Map<MaterialKey, Long> amounts = required == null ? Collections.<MaterialKey, Long>emptyMap()
-                : Collections.singletonMap(MaterialIdentities.keyOf(required), Long.valueOf(1L));
+            Map<MaterialRequirement, Long> amounts = required == null ? Collections.<MaterialRequirement, Long>emptyMap()
+                : Collections.singletonMap(MaterialIdentities.requirementOf(required), Long.valueOf(1L));
             UnitChargeReceipt receipt;
             try {
                 receipt = projection.getBuffer().consumeReserved(unit.anchorIndex, amounts);
@@ -3430,8 +3437,8 @@ public final class ServerProjectionRegistry {
                 pending.receipt.markSuccessful();
                 confirmPlaced(pending.unit);
             } else {
-                Map<MaterialKey, Long> remaining = new LinkedHashMap<MaterialKey, Long>();
-                for (Map.Entry<MaterialKey, Long> entry : pending.receipt.getChargedAmounts().entrySet()) {
+                Map<MaterialIdentity, Long> remaining = new LinkedHashMap<MaterialIdentity, Long>();
+                for (Map.Entry<MaterialIdentity, Long> entry : pending.receipt.getChargedAmounts().entrySet()) {
                     Long refunded = pending.receipt.getRefundedAmounts().get(entry.getKey());
                     long amount = entry.getValue().longValue() - (refunded == null ? 0L : refunded.longValue());
                     if (amount > 0L) {
@@ -3461,7 +3468,7 @@ public final class ServerProjectionRegistry {
             pending.verdict = refundVerdict;
         }
 
-        private void rememberRefund(PendingUnit pending, Map<MaterialKey, Long> amounts) {
+        private void rememberRefund(PendingUnit pending, Map<MaterialIdentity, Long> amounts) {
             if (refundSink == null) return;
             try {
                 long sequence = ++refundSequence;
@@ -3473,7 +3480,7 @@ public final class ServerProjectionRegistry {
                     : new int[] {worldX(unit.anchorIndex), worldY(unit.anchorIndex), worldZ(unit.anchorIndex),
                         worldX(unit.partnerIndex), worldY(unit.partnerIndex), worldZ(unit.partnerIndex)};
                 String block = pending.block == null ? null : Block.blockRegistry.getNameForObject(pending.block);
-                for (Map.Entry<MaterialKey, Long> entry : amounts.entrySet()) {
+                for (Map.Entry<MaterialIdentity, Long> entry : amounts.entrySet()) {
                     if (refundFacts.size() >= RefundObservationSink.HARD_QUEUE_RECORDS) {
                         refundSink.drop();
                         break;

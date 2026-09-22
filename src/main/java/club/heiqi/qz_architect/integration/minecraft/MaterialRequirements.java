@@ -19,7 +19,7 @@ import net.minecraft.item.Item;
  * 再聚合一次。用户裁定①要"无上限"，这一条与解码产物一样属于"与体积同阶"的内存，
  * 必须一起拆掉（设计稿 2.9）。</p>
  *
- * <p><b>语义完全等价</b>：聚合键仍是 {@link RequiredItemStack#identityKey()}（物品 + 损害值 + NBT），
+ * <p><b>语义完全等价</b>：聚合键仍是 {@link RequiredItemStack#requirement()}（物品 + 损害值 + NBT），
  * 计数语义与原 {@code SurvivalModeAdapter.aggregate} 逐项一致；插入顺序保留，因此材料明细的行序
  * 与既有实现相同。</p>
  *
@@ -28,7 +28,7 @@ import net.minecraft.item.Item;
  */
 public final class MaterialRequirements {
 
-    private final Map<Object, Entry> entries = new LinkedHashMap<Object, Entry>();
+    private final Map<club.heiqi.qz_architect.blueprint.projection.MaterialRequirement, Entry> entries = new LinkedHashMap<club.heiqi.qz_architect.blueprint.projection.MaterialRequirement, Entry>();
     private long total;
 
     /** 记入一份需求（同一身份自动合并计数）。 */
@@ -50,7 +50,7 @@ public final class MaterialRequirements {
         if (count == 0) {
             return;
         }
-        Object key = requirement.identityKey();
+        club.heiqi.qz_architect.blueprint.projection.MaterialRequirement key = requirement.requirement();
         Entry entry = entries.get(key);
         int combined = Math.addExact(entry == null ? 0 : entry.count, count);
         long combinedTotal = Math.addExact(total, (long) count);

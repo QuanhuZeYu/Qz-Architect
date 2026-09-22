@@ -1059,19 +1059,11 @@ public class CapturePlatformWiringTest {
         }
     }
 
-    /** 存档目录里的片存储临时件个数（{@code .qzshards-*.tmp}）。 */
+    /** 统计片存储仍持有或待清理的归属目录，避免只检查旧文件前缀而漏报泄漏。 */
     private static int shardTempFiles(EntityPlayerMP player) {
         java.io.File directory = player.worldObj.getSaveHandler().getWorldDirectory();
-        String[] names = directory.list();
-        int count = 0;
-        if (names != null) {
-            for (String name : names) {
-                if (name.startsWith(".qzshards-")) {
-                    count++;
-                }
-            }
-        }
-        return count;
+        String[] names = new java.io.File(directory, ".qz-architect-temporary").list();
+        return names == null ? 0 : names.length;
     }
 
     /**

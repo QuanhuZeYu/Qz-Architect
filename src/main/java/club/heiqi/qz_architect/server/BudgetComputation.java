@@ -12,7 +12,7 @@ import club.heiqi.qz_architect.blueprint.model.BlueprintContent;
 import club.heiqi.qz_architect.blueprint.placement.BlueprintStateCursor;
 import club.heiqi.qz_architect.blueprint.projection.BudgetSnapshot;
 import club.heiqi.qz_architect.blueprint.projection.BudgetStatus;
-import club.heiqi.qz_architect.blueprint.projection.MaterialKey;
+import club.heiqi.qz_architect.blueprint.projection.MaterialRequirement;
 import club.heiqi.qz_architect.blueprint.projection.Projection;
 import club.heiqi.qz_architect.blueprint.transform.OrthogonalTransform;
 import club.heiqi.qz_architect.integration.minecraft.MinecraftContentRules;
@@ -93,7 +93,7 @@ final class BudgetComputation {
         }
         long prefix = projection.getBudget().getScannedPrefix();
         long next = prefix;
-        Map<MaterialKey, Long> contribution = new LinkedHashMap<MaterialKey, Long>();
+        Map<MaterialRequirement, Long> contribution = new LinkedHashMap<MaterialRequirement, Long>();
         try {
             // 定义尚未完成时只推进校验，绝不发布半份输入的预算或把未就绪当空 cell。
             if (definition != null && !definition.isReady()) {
@@ -118,7 +118,7 @@ final class BudgetComputation {
                 PlacementTileEntityValidation.validate(tileEntities, state, transformed.value().getComponent(ComponentData.BLOCK_ENTITY));
                 RequiredItemStack required = states.cost(transformed.value(), state);
                 if (required != null) {
-                    MaterialKey key = MaterialIdentities.keyOf(required);
+                    MaterialRequirement key = MaterialIdentities.requirementOf(required);
                     Long current = contribution.get(key);
                     contribution.put(key, Long.valueOf(Math.addExact(current == null ? 0L : current.longValue(), 1L)));
                 }

@@ -4,8 +4,6 @@ import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.RandomAccessFile;
 import java.nio.ByteBuffer;
-import java.nio.file.Files;
-import java.nio.file.Path;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
@@ -180,14 +178,15 @@ public final class IndexedBlueprint implements CellSource, AutoCloseable {
     /** 只在首个索引页溢出时建文件；从不扫描或清扫临时目录中的其他文件。 */
     private static final class IndexPages implements PagedRecordStore.PageSink {
 
-        private Path path;
+        private TemporaryFileLease lease;
         private RandomAccessFile file;
 
         @Override
         public long append(long pageIndex, byte[] page) throws IOException {
             if (file == null) {
-                path = Files.createTempFile("qz-architect-definition-", ".idx");
-                file = new RandomAccessFile(path.toFile(), "rw");
+                if (lease == null) lease = TemporaryFileLease.create(
+                    java.nio.file.Paths.get(System.getProperty("java.io.tmpdir")));
+                file = new RandomAccessFile(lease.path().toFile(), "rw");
             }
             long offset = file.length();
             file.seek(offset);
@@ -214,9 +213,9 @@ public final class IndexedBlueprint implements CellSource, AutoCloseable {
                 file.close();
                 file = null;
             }
-            if (path != null) {
-                Files.deleteIfExists(path);
-                path = null;
+            if (lease != null) {
+                lease.close();
+                lease = null;
             }
         }
     }

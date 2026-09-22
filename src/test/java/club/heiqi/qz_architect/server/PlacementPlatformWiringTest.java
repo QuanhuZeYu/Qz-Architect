@@ -47,7 +47,7 @@ import club.heiqi.qz_architect.blueprint.placement.PlacementScope;
 import club.heiqi.qz_architect.blueprint.placement.PlacementSlot;
 import club.heiqi.qz_architect.blueprint.placement.ScopedPlacementCursor;
 import club.heiqi.qz_architect.blueprint.transform.TransformedDimensions;
-import club.heiqi.qz_architect.blueprint.projection.MaterialKey;
+import club.heiqi.qz_architect.blueprint.projection.MaterialIdentity;
 import club.heiqi.qz_architect.blueprint.projection.BudgetStatus;
 import club.heiqi.qz_architect.blueprint.projection.Projection;
 import club.heiqi.qz_architect.blueprint.projection.ProjectionCodec;
@@ -461,7 +461,7 @@ public class PlacementPlatformWiringTest {
         assertTrue(((java.util.Map<?, ?>) readField(manager(), "demandPreparations")).isEmpty());
         for (ReceiptRecorder recorder : normals) assertFalse(recorder.receipt.isSettled());
         long generation = projection.beginBudget("queue-test", 1L);
-        projection.advanceBudget(generation, 0L, 1L, Collections.<MaterialKey, Long>emptyMap());
+        projection.advanceBudget(generation, 0L, 1L,club.heiqi.qz_architect.integration.minecraft.MaterialTestValues.requirements(Collections.<MaterialIdentity, Long>emptyMap()));
         for (int tick = 0; tick < 128 && !((List<?>) readField(manager(), "pendingSupplies")).isEmpty(); tick++) {
             CellWorkBudget work = PlacementJobTest.tickBudget();
             java.util.Set<BuildJob> prepared = new java.util.HashSet<BuildJob>();
@@ -524,7 +524,7 @@ public class PlacementPlatformWiringTest {
     @Test
     public void pendingDemandResolvesUnitsOnceAndReleasesItsGeneration() throws Exception {
         RequiredItemStack required = RequiredItemStack.of(registeredItem("test:pending_demand"), 0, null);
-        MaterialKey key = MaterialIdentities.keyOf(required);
+        club.heiqi.qz_architect.blueprint.projection.MaterialRequirement key = MaterialIdentities.requirementOf(required);
         PendingMaterialDemand demand = new PendingMaterialDemand();
         demand.add(10L, required);
         demand.add(11L, required);
@@ -573,7 +573,7 @@ public class PlacementPlatformWiringTest {
         long id = created.receipt.getProjectionId();
         Projection projection = projectionsOf(manager()).get(Long.valueOf(id));
         Item item = registeredItem("test:cancel_pending");
-        MaterialKey key = MaterialIdentities.keyOf(RequiredItemStack.of(item, 0, null));
+        MaterialIdentity key = MaterialIdentities.requirementOf(RequiredItemStack.of(item, 0, null)).sample();
         projection.getBuffer().deposit(key, 2L);
         projection.setSuppliedTotals(Collections.singletonMap(key, Long.valueOf(7L)));
         Block block = shell(ShellBlock.class);
@@ -1208,10 +1208,10 @@ public class PlacementPlatformWiringTest {
         Projection projection = new Projection(
             6L, "owner", "Owner", 0, 0, 64, 0,
             OrthogonalTransform.identity(), null, PlacementMode.STRICT, false, qzbp(), 0L);
-        MaterialKey stone = new MaterialKey("minecraft:stone", 0, null);
-        MaterialKey leftover = new MaterialKey("minecraft:dirt", 0, null);
+        MaterialIdentity stone = club.heiqi.qz_architect.integration.minecraft.MaterialTestValues.identity("minecraft:stone", 0, null);
+        MaterialIdentity leftover = club.heiqi.qz_architect.integration.minecraft.MaterialTestValues.identity("minecraft:dirt", 0, null);
         long generation = projection.beginBudget("readout-fixture", 128L);
-        projection.advanceBudget(generation, 0L, 128L, Collections.singletonMap(stone, Long.valueOf(128L)));
+        projection.advanceBudget(generation, 0L, 128L,club.heiqi.qz_architect.integration.minecraft.MaterialTestValues.requirements(Collections.singletonMap(stone, Long.valueOf(128L))));
         projection.getBuffer().deposit(stone, 64L);
         projection.getBuffer().deposit(leftover, 5L);
         projectionsOf(manager()).put(Long.valueOf(6L), projection);
@@ -1240,12 +1240,12 @@ public class PlacementPlatformWiringTest {
             7L, "owner", "Owner", 0, 0, 64, 0,
             OrthogonalTransform.identity(), null, PlacementMode.STRICT, false, qzbp(), 0L);
         int oversized = BlueprintPlacementProtocol.VIEW_MAX_MATERIAL_ENTRIES + 3;
-        java.util.Map<MaterialKey, Long> contributions = new java.util.LinkedHashMap<MaterialKey, Long>();
+        java.util.Map<MaterialIdentity, Long> contributions = new java.util.LinkedHashMap<MaterialIdentity, Long>();
         for (int index = 0; index < oversized; index++) {
-            contributions.put(new MaterialKey("test:item" + index, 0, null), Long.valueOf(1L));
+            contributions.put(club.heiqi.qz_architect.integration.minecraft.MaterialTestValues.identity("test:item" + index, 0, null), Long.valueOf(1L));
         }
         long generation = projection.beginBudget("readout-fixture", oversized);
-        projection.advanceBudget(generation, 0L, oversized, contributions);
+        projection.advanceBudget(generation, 0L, oversized,club.heiqi.qz_architect.integration.minecraft.MaterialTestValues.requirements(contributions));
         projectionsOf(manager()).put(Long.valueOf(7L), projection);
 
         ProjectionReadout readout = manager().buildView().getProjections().get(0);
@@ -1695,7 +1695,7 @@ public class PlacementPlatformWiringTest {
         manager().create(player, createRequest(0, false), created);
         long id = created.receipt.getProjectionId();
         Projection projection = projectionsOf(manager()).get(Long.valueOf(id));
-        MaterialKey key = MaterialIdentities.keyOf(new ItemStack(registeredItem("test:balance"), 1, 0));
+        MaterialIdentity key = MaterialIdentities.keyOf(new ItemStack(registeredItem("test:balance"), 1, 0));
         projection.getBuffer().deposit(key, 73L);
         projection.setSuppliedTotals(Collections.singletonMap(key, Long.valueOf(100L)));
         Object budget = projection.getBudget();
@@ -1761,10 +1761,10 @@ public class PlacementPlatformWiringTest {
         manager().create(player, createRequest(0, false), created);
         long id = created.receipt.getProjectionId();
         Projection projection = projectionsOf(manager()).get(Long.valueOf(id));
-        MaterialKey paid = MaterialIdentities.keyOf(new ItemStack(registeredItem("test:paid"), 1, 0));
-        MaterialKey rejected = MaterialIdentities.keyOf(new ItemStack(registeredItem("test:rejected"), 1, 0));
-        MaterialKey missing = new MaterialKey("test:missing", 0, null);
-        MaterialKey huge = MaterialIdentities.keyOf(new ItemStack(registeredItem("test:huge"), 1, 0));
+        MaterialIdentity paid = MaterialIdentities.keyOf(new ItemStack(registeredItem("test:paid"), 1, 0));
+        MaterialIdentity rejected = MaterialIdentities.keyOf(new ItemStack(registeredItem("test:rejected"), 1, 0));
+        MaterialIdentity missing = club.heiqi.qz_architect.integration.minecraft.MaterialTestValues.identity("test:missing", 0, null);
+        MaterialIdentity huge = MaterialIdentities.keyOf(new ItemStack(registeredItem("test:huge"), 1, 0));
         projection.getBuffer().deposit(paid, 4L);
         projection.getBuffer().deposit(rejected, 5L);
         projection.getBuffer().deposit(missing, 6L);
@@ -1816,7 +1816,7 @@ public class PlacementPlatformWiringTest {
         manager().create(player, createRequest(0, false), created);
         long id = created.receipt.getProjectionId();
         Projection projection = projectionsOf(manager()).get(Long.valueOf(id));
-        MaterialKey key = MaterialIdentities.keyOf(new ItemStack(registeredItem("test:save"), 1, 0));
+        MaterialIdentity key = MaterialIdentities.keyOf(new ItemStack(registeredItem("test:save"), 1, 0));
         projection.getBuffer().deposit(key, 2L);
         useWorldDirectory(null);
         ReceiptRecorder ended = new ReceiptRecorder();
@@ -1857,7 +1857,7 @@ public class PlacementPlatformWiringTest {
         manager().create(player, createRequest(0, false), created);
         long id = created.receipt.getProjectionId();
         Projection projection = projectionsOf(manager()).get(Long.valueOf(id));
-        MaterialKey key = MaterialIdentities.keyOf(new ItemStack(registeredItem("test:delete"), 1, 0));
+        MaterialIdentity key = MaterialIdentities.keyOf(new ItemStack(registeredItem("test:delete"), 1, 0));
         projection.getBuffer().deposit(key, 3L);
         File blocked = temporaryDirectory();
         Path obstacle = ProjectionStore.directoryOf(blocked).resolve(id + ".qzproj");

@@ -96,16 +96,16 @@ public final class ProjectionCodec {
         // 旧 FILL 的批次仍独立保存；新请求字段在业务切换前不影响它。
         output.writeLong(projection.getLastBatchId());
         output.writeLong(projection.getCreatedAtMillis());
-        Map<MaterialKey, Long> buffer = new LinkedHashMap<MaterialKey, Long>();
+        Map<MaterialIdentity, Long> buffer = new LinkedHashMap<MaterialIdentity, Long>();
         for (MaterialBuffer.Entry entry : projection.getBuffer().entries()) {
             buffer.put(entry.getKey(), Long.valueOf(entry.getAmount()));
         }
         writeAmounts(output, buffer, "container");
-        Map<MaterialKey, Long> manifest = new LinkedHashMap<MaterialKey, Long>();
+        Map<MaterialRequirement, Long> manifest = new LinkedHashMap<MaterialRequirement, Long>();
         for (MaterialManifest.Entry entry : projection.getManifest().entries()) {
             manifest.put(entry.getKey(), Long.valueOf(entry.getNeed()));
         }
-        writeAmounts(output, manifest, "manifest");
+        writeRequirements(output, manifest);
         BudgetSnapshot budget = projection.getBudget();
         output.writeByte(budgetCode(budget.getStatus()));
         output.writeLong(budget.getGeneration());
@@ -175,17 +175,17 @@ public final class ProjectionCodec {
         long total = input.readLong();
         long lastBatchId = input.readLong();
         long createdAt = input.readLong();
-        Map<MaterialKey, Long> buffer = readAmounts(input, "container");
-        Map<MaterialKey, Long> manifest = readAmounts(input, "manifest");
+        Map<MaterialIdentity, Long> buffer = readAmounts(input, "container");
+        Map<MaterialRequirement, Long> manifest = readRequirements(input);
         BudgetSnapshot budget = new BudgetSnapshot(
             budgetOf(input.readUnsignedByte()), input.readLong(), readText(input), input.readLong(), input.readLong());
-        Map<MaterialKey, Long> supplied = readAmounts(input, "supplied totals");
+        Map<MaterialIdentity, Long> supplied = readAmounts(input, "supplied totals");
         long lastSupplyRequestId = input.readLong();
         long lastBuildRequestId = input.readLong();
         boolean buildAccepted = readFlag(input, "build accepted");
         String closingRecipient = readText(input);
         long closingRequestId = input.readLong();
-        Map<MaterialKey, Long> openingBalance = readAmounts(input, "closing opening balance");
+        Map<MaterialIdentity, Long> openingBalance = readAmounts(input, "closing opening balance");
         int qzbpLength = input.readInt();
         if (qzbpLength <= 0 || qzbpLength != input.available()) {
             throw new IOException("Projection blueprint byte length does not match the file");
@@ -198,7 +198,7 @@ public final class ProjectionCodec {
         projection.setState(state);
         projection.setProgress(done, total);
         projection.setLastBatchId(lastBatchId);
-        for (Map.Entry<MaterialKey, Long> entry : buffer.entrySet()) {
+        for (Map.Entry<MaterialIdentity, Long> entry : buffer.entrySet()) {
             projection.getBuffer().deposit(entry.getKey(), entry.getValue().longValue());
         }
         projection.restoreBudget(budget, manifest);
@@ -320,13 +320,13 @@ public final class ProjectionCodec {
         return flag == 1;
     }
 
-    private static void writeAmounts(DataOutputStream output, Map<MaterialKey, Long> amounts, String field)
+    private static void writeAmounts(DataOutputStream output, Map<MaterialIdentity, Long> amounts, String field)
         throws IOException {
         if (amounts.size() > MAX_BUFFER_ENTRIES) {
             throw new IOException("Projection " + field + " entry count is too large: " + amounts.size());
         }
         output.writeInt(amounts.size());
-        for (Map.Entry<MaterialKey, Long> entry : amounts.entrySet()) {
+        for (Map.Entry<MaterialIdentity, Long> entry : amounts.entrySet()) {
             if (entry.getValue().longValue() <= 0L) {
                 throw new IOException("Projection " + field + " amount must be positive");
             }
@@ -335,14 +335,14 @@ public final class ProjectionCodec {
         }
     }
 
-    private static Map<MaterialKey, Long> readAmounts(DataInputStream input, String field) throws IOException {
+    private static Map<MaterialIdentity, Long> readAmounts(DataInputStream input, String field) throws IOException {
         int count = input.readInt();
         if (count < 0 || count > MAX_BUFFER_ENTRIES) {
             throw new IOException("Projection " + field + " entry count is out of range: " + count);
         }
-        Map<MaterialKey, Long> amounts = new LinkedHashMap<MaterialKey, Long>();
+        Map<MaterialIdentity, Long> amounts = new LinkedHashMap<MaterialIdentity, Long>();
         for (int index = 0; index < count; index++) {
-            MaterialKey key = readKey(input);
+            MaterialIdentity key = readKey(input);
             long amount = input.readLong();
             if (amount <= 0L || amounts.put(key, Long.valueOf(amount)) != null) {
                 throw new IOException("Projection " + field + " has a non-positive amount or duplicate material key");
@@ -351,21 +351,55 @@ public final class ProjectionCodec {
         return amounts;
     }
 
-    private static void writeKey(DataOutputStream output, MaterialKey key) throws IOException {
-        writeText(output, key.getName());
-        output.writeInt(key.getDamage());
-        String fingerprint = key.getNbtFingerprint();
-        output.writeByte(fingerprint == null ? 0 : 1);
-        if (fingerprint != null) {
-            writeString(output, fingerprint, MAX_FINGERPRINT_BYTES);
-        }
+    private static void writeKey(DataOutputStream output, MaterialIdentity key) throws IOException {
+        byte[] bytes = MaterialValueCodec.bytes(key);
+        if (bytes.length > MAX_FINGERPRINT_BYTES) throw new IOException("Material identity exceeds projection field budget");
+        output.writeInt(bytes.length); output.write(bytes);
     }
 
-    private static MaterialKey readKey(DataInputStream input) throws IOException {
-        String name = readText(input);
-        int damage = input.readInt();
-        String fingerprint = readFlag(input, "material NBT") ? readString(input, MAX_FINGERPRINT_BYTES) : null;
-        return new MaterialKey(name, damage, fingerprint);
+    private static MaterialIdentity readKey(DataInputStream input) throws IOException {
+        int length = input.readInt();
+        if (length <= 0 || length > MAX_FINGERPRINT_BYTES || length > input.available()) throw new IOException("Invalid material identity length");
+        byte[] bytes = new byte[length]; input.readFully(bytes);
+        DataInputStream value = new DataInputStream(new ByteArrayInputStream(bytes));
+        MaterialIdentity identity = MaterialValueCodec.read(value);
+        if (value.available() != 0 || !java.util.Arrays.equals(bytes,MaterialValueCodec.bytes(identity)))
+            throw new IOException("Material identity is not canonical");
+        return identity;
+    }
+
+    private static void writeRequirements(DataOutputStream out, Map<MaterialRequirement, Long> requirements) throws IOException {
+        if (requirements.size() > MAX_BUFFER_ENTRIES) throw new IOException("Manifest is too large");
+        out.writeInt(requirements.size());
+        for (Map.Entry<MaterialRequirement, Long> entry : requirements.entrySet()) {
+            if (entry.getValue() <= 0) throw new IOException("Manifest amount must be positive");
+            MaterialRequirement requirement = entry.getKey();
+            out.writeBoolean(requirement.isExact()); writeKey(out,requirement.sample());
+            club.heiqi.qz_architect.blueprint.model.ContentId[] ids = requirement.requiredComponents();
+            out.writeInt(ids.length);
+            for (club.heiqi.qz_architect.blueprint.model.ContentId id : ids) writeText(out,id.toString());
+            out.writeLong(entry.getValue());
+        }
+    }
+    private static Map<MaterialRequirement, Long> readRequirements(DataInputStream in) throws IOException {
+        int count = in.readInt();
+        if (count < 0 || count > MAX_BUFFER_ENTRIES) throw new IOException("Invalid manifest size");
+        Map<MaterialRequirement, Long> requirements = new LinkedHashMap<MaterialRequirement, Long>();
+        for (int i = 0; i < count; i++) {
+            boolean exact = readFlag(in,"material requirement"); MaterialIdentity sample = readKey(in);
+            int size = in.readInt();
+            if (size < 0 || size > sample.getContent().getComponents().length || exact && size != 0)
+                throw new IOException("Invalid required component count");
+            club.heiqi.qz_architect.blueprint.model.ContentId[] ids = new club.heiqi.qz_architect.blueprint.model.ContentId[size];
+            for (int n = 0; n < size; n++) {
+                ids[n] = club.heiqi.qz_architect.blueprint.model.ContentId.parse(readText(in));
+                if (n > 0 && ids[n - 1].compareTo(ids[n]) >= 0) throw new IOException("Noncanonical required component order");
+            }
+            MaterialRequirement requirement = exact ? MaterialRequirement.exact(sample) : MaterialRequirement.matching(sample,ids);
+            long amount = in.readLong();
+            if (amount <= 0 || requirements.put(requirement,amount) != null) throw new IOException("Invalid manifest entry");
+        }
+        return requirements;
     }
 
     private static void writeText(DataOutputStream output, String text) throws IOException {

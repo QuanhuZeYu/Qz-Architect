@@ -28,15 +28,15 @@ public final class UnitChargeReceipt {
     private final MaterialBuffer owner;
     private final Object runToken;
     private final long unitId;
-    private final Map<MaterialKey, Long> chargedAmounts;
+    private final Map<MaterialIdentity, Long> chargedAmounts;
     private final long chargedTotal;
-    private Map<MaterialKey, Long> refundedAmounts = Collections.emptyMap();
+    private Map<MaterialIdentity, Long> refundedAmounts = Collections.emptyMap();
     private long refundedTotal;
     private Settlement settlement = Settlement.PENDING;
     private WorldChangeEvidence worldChangeEvidence = WorldChangeEvidence.UNKNOWN;
 
     // 只接收材料账已复制并验证的不可变向量，不向调用方开放伪造入口。
-    UnitChargeReceipt(MaterialBuffer owner, Object runToken, long unitId, Map<MaterialKey, Long> chargedAmounts,
+    UnitChargeReceipt(MaterialBuffer owner, Object runToken, long unitId, Map<MaterialIdentity, Long> chargedAmounts,
         long chargedTotal) {
         this.owner = owner;
         this.runToken = runToken;
@@ -49,11 +49,11 @@ public final class UnitChargeReceipt {
         return unitId;
     }
 
-    public Map<MaterialKey, Long> getChargedAmounts() {
+    public Map<MaterialIdentity, Long> getChargedAmounts() {
         return chargedAmounts;
     }
 
-    public Map<MaterialKey, Long> getRefundedAmounts() {
+    public Map<MaterialIdentity, Long> getRefundedAmounts() {
         return refundedAmounts;
     }
 

@@ -41,7 +41,7 @@ public class IndexedBlueprintTest {
             validate(lazy);
             Object shared = field(lazy, "definition");
             PagedRecordStore<?> index = (PagedRecordStore<?>) field(shared, "index");
-            spill = (Path) field(field(index, "sink"), "path");
+            spill = ((TemporaryFileLease) field(field(index, "sink"), "lease")).path();
             assertTrue(Files.exists(spill));
             List<Integer> order = new ArrayList<Integer>();
             for (int i = 0; i < lazy.getCellCount(); i++) order.add(Integer.valueOf(i));
@@ -167,7 +167,7 @@ public class IndexedBlueprintTest {
     }
 
     private static Path spill(IndexedBlueprint lazy) throws Exception {
-        return (Path) field(field(field(lazy, "definition"), "index"), "sink", "path");
+        return ((TemporaryFileLease) field(field(field(lazy, "definition"), "index"), "sink", "lease")).path();
     }
 
     private static Object field(Object target, String... names) throws Exception {

@@ -7,7 +7,8 @@ import java.util.Map;
 import java.util.Objects;
 
 import club.heiqi.qz_architect.blueprint.model.ComponentData;
-import club.heiqi.qz_architect.blueprint.projection.MaterialKey;
+import club.heiqi.qz_architect.blueprint.projection.MaterialIdentity;
+import club.heiqi.qz_architect.blueprint.projection.MaterialRequirement;
 import net.minecraft.block.Block;
 import net.minecraft.entity.player.EntityPlayerMP;
 import net.minecraft.item.ItemStack;
@@ -33,7 +34,7 @@ public final class SurvivalModeAdapter implements PlacementModeAdapter {
     }
 
     @Override
-    public Escrow escrowMaterials(final EntityPlayerMP player, Map<MaterialKey, Long> missing) {
+    public Escrow escrowMaterials(final EntityPlayerMP player, Map<MaterialRequirement, Long> missing) {
         final Escrow outcome = escrow(wrap(player.inventory.mainInventory), missing);
         try {
             if (!outcome.getTransferred().isEmpty()) {
@@ -71,48 +72,41 @@ public final class SurvivalModeAdapter implements PlacementModeAdapter {
      * 同一物理堆只能分配一次，避免无 NBT 与精确 NBT 的重叠需求虚增 transferred。
      * 部分可得照常扣取；只要回调抛出，来源自己恢复所有已尝试写入的槽位。
      */
-    static Escrow escrow(final ConsumableInventory inventory, Map<MaterialKey, Long> missing) {
+    static Escrow escrow(final ConsumableInventory inventory, Map<MaterialRequirement, Long> missing) {
         Objects.requireNonNull(inventory, "inventory");
-        Map<MaterialKey, Long> requested = new LinkedHashMap<MaterialKey, Long>();
-        for (Map.Entry<MaterialKey, Long> entry : Objects.requireNonNull(missing, "missing").entrySet()) {
-            MaterialKey key = Objects.requireNonNull(entry.getKey(), "material key");
-            Long count = Objects.requireNonNull(entry.getValue(), "material amount");
-            if (count.longValue() <= 0L) {
-                throw new IllegalArgumentException("Missing material amount must be positive");
-            }
-            requested.put(key, count);
-        }
+        Objects.requireNonNull(missing, "missing");
         final Map<Integer, ItemStack> previous = new LinkedHashMap<Integer, ItemStack>();
         final Map<Integer, ItemStack> next = new LinkedHashMap<Integer, ItemStack>();
-        Map<MaterialKey, Long> transferred = new LinkedHashMap<MaterialKey, Long>();
+        Map<MaterialIdentity, Long> stock = new LinkedHashMap<MaterialIdentity, Long>();
+        for (int i = 0; i < inventory.size(); i++) {
+            ItemStack stack = ItemStack.copyItemStack(inventory.slot(i));
+            if (stack == null || stack.stackSize <= 0) continue;
+            previous.put(i,stack);
+            MaterialIdentity identity = MaterialIdentities.keyOf(stack);
+            stock.put(identity,Math.addExact(stock.getOrDefault(identity,0L),(long) stack.stackSize));
+        }
+        club.heiqi.qz_architect.blueprint.projection.MaterialAllocation plan =
+            club.heiqi.qz_architect.blueprint.projection.MaterialAllocation.plan(missing,stock);
+        Map<MaterialIdentity, Long> transferred = new LinkedHashMap<MaterialIdentity, Long>();
+        for (MaterialRequirement requirement : missing.keySet()) {
+            for (Map.Entry<MaterialIdentity, Long> entry : plan.forRequirement(requirement).entrySet())
+                transferred.put(entry.getKey(),Math.addExact(transferred.getOrDefault(entry.getKey(),0L),entry.getValue()));
+        }
+        Map<MaterialIdentity, Long> remaining = new LinkedHashMap<MaterialIdentity, Long>(transferred);
+        for (Map.Entry<Integer, ItemStack> entry : previous.entrySet()) {
+            ItemStack stack = entry.getValue();
+            MaterialIdentity identity = MaterialIdentities.keyOf(stack);
+            long amount = remaining.getOrDefault(identity,0L);
+            if (amount == 0) continue;
+            int take = (int) Math.min(amount,(long) stack.stackSize);
+            ItemStack reduced = ItemStack.copyItemStack(stack); reduced.stackSize -= take;
+            next.put(entry.getKey(),reduced.stackSize == 0 ? null : reduced);
+            remaining.put(identity,amount - take);
+        }
         StringBuilder shortages = new StringBuilder();
-        for (Map.Entry<MaterialKey, Long> entry : requested.entrySet()) {
-            long remaining = entry.getValue().longValue();
-            for (int index = 0; index < inventory.size() && remaining > 0L; index++) {
-                Integer slot = Integer.valueOf(index);
-                ItemStack stack = next.containsKey(slot) ? next.get(slot) : inventory.slot(index);
-                if (stack == null || stack.stackSize <= 0 || !MaterialIdentities.matches(entry.getKey(), stack)) {
-                    continue;
-                }
-                int take = (int) Math.min(remaining, (long) stack.stackSize);
-                if (!previous.containsKey(slot)) {
-                    previous.put(slot, ItemStack.copyItemStack(stack));
-                }
-                ItemStack reduced = ItemStack.copyItemStack(stack);
-                reduced.stackSize -= take;
-                next.put(slot, reduced.stackSize == 0 ? null : reduced);
-                remaining -= take;
-            }
-            long taken = entry.getValue().longValue() - remaining;
-            if (taken > 0L) {
-                transferred.put(entry.getKey(), Long.valueOf(taken));
-            }
-            if (remaining > 0L) {
-                if (shortages.length() > 0) {
-                    shortages.append("; ");
-                }
-                shortages.append(remaining).append("x ").append(entry.getKey());
-            }
+        for (Map.Entry<MaterialRequirement, Long> entry : plan.missing().entrySet()) {
+            if (shortages.length() > 0) shortages.append("; ");
+            shortages.append(entry.getValue()).append("x ").append(entry.getKey());
         }
         final List<Integer> attempted = new ArrayList<Integer>(next.size());
         InventoryVerdict verdict = shortages.length() == 0 ? InventoryVerdict.sufficient()

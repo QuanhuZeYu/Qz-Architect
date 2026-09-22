@@ -65,36 +65,9 @@ public final class RequiredItemStack {
             && tileEntityNbt.equals(stack.getTagCompound().getCompoundTag(BLOCK_ENTITY_TAG));
     }
 
-    /** 聚合键：相等的需求共享相同的身份键（物品、损害值、NBT）。 */
-    public Object identityKey() {
-        return new Identity(item, damage, tileEntityNbt);
+    /** 聚合显式需求谓词；它不能作为余额或退款身份。 */
+    public club.heiqi.qz_architect.blueprint.projection.MaterialRequirement requirement() {
+        return MaterialIdentities.requirementOf(this);
     }
 
-    private static final class Identity {
-
-        private final Item item;
-        private final int damage;
-        private final NBTTagCompound nbt;
-
-        private Identity(Item item, int damage, NBTTagCompound nbt) {
-            this.item = item;
-            this.damage = damage;
-            this.nbt = nbt;
-        }
-
-        @Override
-        public boolean equals(Object other) {
-            if (this == other) return true;
-            if (!(other instanceof Identity)) return false;
-            Identity that = (Identity) other;
-            return item == that.item
-                && damage == that.damage
-                && Objects.equals(nbt, that.nbt);
-        }
-
-        @Override
-        public int hashCode() {
-            return 31 * (31 * item.hashCode() + damage) + Objects.hashCode(nbt);
-        }
-    }
 }

@@ -41,7 +41,7 @@ import club.heiqi.qz_architect.blueprint.model.PaletteIdVolume;
 import club.heiqi.qz_architect.blueprint.placement.PlacementMode;
 import club.heiqi.qz_architect.blueprint.projection.BudgetIdentity;
 import club.heiqi.qz_architect.blueprint.projection.BudgetStatus;
-import club.heiqi.qz_architect.blueprint.projection.MaterialKey;
+import club.heiqi.qz_architect.blueprint.projection.MaterialIdentity;
 import club.heiqi.qz_architect.blueprint.projection.Projection;
 import club.heiqi.qz_architect.blueprint.projection.ProjectionCodec;
 import club.heiqi.qz_architect.blueprint.transform.OrthogonalTransform;
@@ -71,7 +71,7 @@ import sun.misc.Unsafe;
 public class BudgetComputationTest {
 
     private static final String BLOCK_NAME = "budget_test:solid";
-    private static final MaterialKey KEY = new MaterialKey("budget_test:item", 0, null);
+    private static final MaterialIdentity KEY = club.heiqi.qz_architect.integration.minecraft.MaterialTestValues.identity("budget_test:item", 0, null);
     private ContentRulesTestSupport rulesScope;
     private Object savedBlocks;
     private Object savedItems;
@@ -164,7 +164,7 @@ public class BudgetComputationTest {
             // 验证完成后直接使用同一份剩余预算，不要求额外等待一个 tick。
             assertTrue(budget.step(PlacementJobTest.tickBudget()));
             assertEquals(BudgetStatus.VALID, projection.getBudget().getStatus());
-            assertEquals(2L, projection.getManifest().needOf(KEY));
+            assertEquals(2L, projection.getManifest().needOf(club.heiqi.qz_architect.integration.minecraft.MaterialTestValues.requirement(KEY)));
             Field definition = BudgetComputation.class.getDeclaredField("definition");
             definition.setAccessible(true);
             org.junit.Assert.assertNull(definition.get(budget));
@@ -198,12 +198,12 @@ public class BudgetComputationTest {
                 assertEquals(identity, BudgetIdentity.create(moved.getQzbpDigest(), moved.getTransform(),
                     current.policy, current.fingerprint));
                 assertEquals(generation, projection.getBudget().getGeneration());
-                assertEquals(1L, projection.getManifest().needOf(KEY));
+                assertEquals(1L, projection.getManifest().needOf(club.heiqi.qz_architect.integration.minecraft.MaterialTestValues.requirement(KEY)));
             }
         }
         assertTrue(computation.step(PlacementJobTest.tickBudget()));
         assertEquals(BudgetStatus.VALID, projection.getBudget().getStatus());
-        assertEquals(2L, projection.getManifest().needOf(KEY));
+        assertEquals(2L, projection.getManifest().needOf(club.heiqi.qz_architect.integration.minecraft.MaterialTestValues.requirement(KEY)));
         assertEquals(generation, projection.getBudget().getGeneration());
     }
 
@@ -226,13 +226,13 @@ public class BudgetComputationTest {
         assertTrue(first.step(PlacementJobTest.tickBudget()));
         assertEquals(BudgetStatus.PARTIAL, projection.getBudget().getStatus());
         assertEquals(1L, projection.getBudget().getScannedPrefix());
-        assertEquals(1L, projection.getManifest().needOf(KEY));
+        assertEquals(1L, projection.getManifest().needOf(club.heiqi.qz_architect.integration.minecraft.MaterialTestValues.requirement(KEY)));
         Projection restored = ProjectionCodec.decode(ProjectionCodec.encode(projection));
         BudgetComputation resumed = computation(restored, blueprint, environment);
         assertTrue(resumed.step(PlacementJobTest.tickBudget()));
         assertEquals(BudgetStatus.VALID, restored.getBudget().getStatus());
         assertEquals(2L, restored.getBudget().getScannedPrefix());
-        assertEquals(2L, restored.getManifest().needOf(KEY));
+        assertEquals(2L, restored.getManifest().needOf(club.heiqi.qz_architect.integration.minecraft.MaterialTestValues.requirement(KEY)));
         assertEquals(9L, restored.getBuffer().amountOf(KEY));
         assertFalse("完整后再次推进不重记贡献", resumed.step(PlacementJobTest.tickBudget()));
     }
@@ -251,7 +251,7 @@ public class BudgetComputationTest {
         computation.step(PlacementJobTest.tickBudget());
         assertEquals(BudgetStatus.FAILED, projection.getBudget().getStatus());
         assertEquals(1L, projection.getBudget().getScannedPrefix());
-        assertEquals(1L, projection.getManifest().needOf(KEY));
+        assertEquals(1L, projection.getManifest().needOf(club.heiqi.qz_architect.integration.minecraft.MaterialTestValues.requirement(KEY)));
         assertFalse(computation.step(PlacementJobTest.tickBudget()));
     }
 
@@ -272,12 +272,12 @@ public class BudgetComputationTest {
         fail[0] = false;
         MinecraftContributions.invalidate();
         long generation = projection.beginBudget("overflow", 2L);
-        projection.advanceBudget(generation, 0L, 1L, Collections.singletonMap(KEY, Long.valueOf(Long.MAX_VALUE)));
+        projection.advanceBudget(generation, 0L, 1L,club.heiqi.qz_architect.integration.minecraft.MaterialTestValues.requirements(Collections.singletonMap(KEY, Long.valueOf(Long.MAX_VALUE))));
         BudgetComputation overflow = computation(projection, blueprint, environment);
         overflow.step(PlacementJobTest.tickBudget());
         assertEquals(BudgetStatus.FAILED, projection.getBudget().getStatus());
         assertEquals(1L, projection.getBudget().getScannedPrefix());
-        assertEquals(Long.MAX_VALUE, projection.getManifest().needOf(KEY));
+        assertEquals(Long.MAX_VALUE, projection.getManifest().needOf(club.heiqi.qz_architect.integration.minecraft.MaterialTestValues.requirement(KEY)));
     }
 
     @Test
@@ -402,7 +402,7 @@ public class BudgetComputationTest {
         Projection projection = projection(blueprint);
         projection.getBuffer().deposit(KEY, 9L);
         long previous = projection.beginBudget("old-definition", 2L);
-        projection.advanceBudget(previous, 0L, 1L, Collections.singletonMap(KEY, Long.valueOf(80L)));
+        projection.advanceBudget(previous, 0L, 1L,club.heiqi.qz_architect.integration.minecraft.MaterialTestValues.requirements(Collections.singletonMap(KEY, Long.valueOf(80L))));
         rulesScope.publish();
         File directory = Files.createTempDirectory("budget-independent").toFile();
         ServerProjectionRegistry registry = registry(directory);
@@ -415,11 +415,11 @@ public class BudgetComputationTest {
             registry.onServerTick(new TickEvent.ServerTickEvent(TickEvent.Phase.START));
         }
         assertEquals(BudgetStatus.VALID, projection.getBudget().getStatus());
-        assertEquals(2L, projection.getManifest().needOf(KEY));
+        assertEquals(2L, projection.getManifest().needOf(club.heiqi.qz_architect.integration.minecraft.MaterialTestValues.requirement(KEY)));
         assertEquals(9L, projection.getBuffer().amountOf(KEY));
         Projection saved = ProjectionStore.loadAll(directory).get(0);
         assertEquals("无 BUILD 终态也必须立即保存", BudgetStatus.VALID, saved.getBudget().getStatus());
-        assertEquals(2L, saved.getManifest().needOf(KEY));
+        assertEquals(2L, saved.getManifest().needOf(club.heiqi.qz_architect.integration.minecraft.MaterialTestValues.requirement(KEY)));
     }
 
     @Test

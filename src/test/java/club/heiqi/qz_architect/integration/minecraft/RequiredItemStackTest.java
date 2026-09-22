@@ -68,19 +68,19 @@ public class RequiredItemStackTest {
         RequiredItemStack otherDamage = RequiredItemStack.of(ITEM, 1, nbt);
         RequiredItemStack noNbt = RequiredItemStack.of(ITEM, 0, null);
 
-        assertEquals(first.identityKey(), same.identityKey());
-        assertEquals(first.identityKey().hashCode(), same.identityKey().hashCode());
-        assertNotEquals(first.identityKey(), otherDamage.identityKey());
-        assertNotEquals(first.identityKey(), noNbt.identityKey());
+        assertEquals(first.requirement(), same.requirement());
+        assertEquals(first.requirement().hashCode(), same.requirement().hashCode());
+        assertNotEquals(first.requirement(), otherDamage.requirement());
+        assertNotEquals(first.requirement(), noNbt.requirement());
 
         Map<Object, Integer> counts = new HashMap<Object, Integer>();
         for (RequiredItemStack entry : new RequiredItemStack[] { first, same, noNbt }) {
-            Object key = entry.identityKey();
+            Object key = entry.requirement();
             counts.put(key, Integer.valueOf(counts.getOrDefault(key, Integer.valueOf(0)).intValue() + 1));
         }
         assertEquals(2, counts.size());
-        assertEquals(Integer.valueOf(2), counts.get(first.identityKey()));
-        assertEquals(Integer.valueOf(1), counts.get(noNbt.identityKey()));
+        assertEquals(Integer.valueOf(2), counts.get(first.requirement()));
+        assertEquals(Integer.valueOf(1), counts.get(noNbt.requirement()));
     }
 
     @Test

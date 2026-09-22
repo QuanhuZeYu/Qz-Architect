@@ -3,7 +3,8 @@ package club.heiqi.qz_architect.integration.minecraft;
 import java.util.Map;
 
 import club.heiqi.qz_architect.blueprint.model.ComponentData;
-import club.heiqi.qz_architect.blueprint.projection.MaterialKey;
+import club.heiqi.qz_architect.blueprint.projection.MaterialIdentity;
+import club.heiqi.qz_architect.blueprint.projection.MaterialRequirement;
 import club.heiqi.qz_architect.integration.minecraft.PlacementModeAdapter.Escrow;
 import club.heiqi.qz_architect.integration.minecraft.PlacementModeAdapter.InventoryVerdict;
 import net.minecraft.block.Block;
@@ -30,9 +31,14 @@ public final class CreativeModeAdapter implements PlacementModeAdapter {
     }
 
     @Override
-    public Escrow escrowMaterials(EntityPlayerMP player, Map<MaterialKey, Long> missing) {
+    public Escrow escrowMaterials(EntityPlayerMP player, Map<MaterialRequirement, Long> missing) {
         // 创造同样给出实际转入向量；S/B 统一由 Projection 提交，来源没有库存可扣。
-        return new Escrow(InventoryVerdict.sufficient(), missing, new Runnable() {
+        Map<MaterialIdentity, Long> created = new java.util.LinkedHashMap<MaterialIdentity, Long>();
+        for (Map.Entry<MaterialRequirement, Long> entry : missing.entrySet()) {
+            MaterialIdentity identity = entry.getKey().sample();
+            created.put(identity,Math.addExact(created.getOrDefault(identity,0L),entry.getValue()));
+        }
+        return new Escrow(InventoryVerdict.sufficient(), created, new Runnable() {
             @Override
             public void run() {
                 // 创造来源无库存，目标信用由投影凭据单独撤回。

@@ -3,7 +3,8 @@ package club.heiqi.qz_architect.integration.minecraft;
 import java.util.Map;
 
 import club.heiqi.qz_architect.blueprint.model.ComponentData;
-import club.heiqi.qz_architect.blueprint.projection.MaterialKey;
+import club.heiqi.qz_architect.blueprint.projection.MaterialIdentity;
+import club.heiqi.qz_architect.blueprint.projection.MaterialRequirement;
 import club.heiqi.qz_architect.integration.minecraft.PlacementModeAdapter.Escrow;
 import net.minecraft.block.Block;
 import net.minecraft.entity.player.EntityPlayerMP;
@@ -32,7 +33,7 @@ public final class AdventureModeAdapter implements PlacementModeAdapter {
 
     @Override
     public Escrow escrowMaterials(
-        EntityPlayerMP player, Map<MaterialKey, Long> missing) {
+        EntityPlayerMP player, Map<MaterialRequirement, Long> missing) {
         return inventoryDelegate.escrowMaterials(player, missing);
     }
 

@@ -20,8 +20,8 @@ import club.heiqi.qz_architect.blueprint.transform.OrthogonalTransform;
 /** 材料账的实际原子性与收费凭据隔离回归；只通过生产 API 构造边界，不改私有字段。 */
 public class MaterialBufferRefundTest {
 
-    private static final MaterialKey STONE = new MaterialKey("minecraft:stone", 0, null);
-    private static final MaterialKey CHEST = new MaterialKey("minecraft:chest", 0, "{Items:[]}");
+    private static final MaterialIdentity STONE = club.heiqi.qz_architect.integration.minecraft.MaterialTestValues.identity("minecraft:stone", 0, null);
+    private static final MaterialIdentity CHEST = club.heiqi.qz_architect.integration.minecraft.MaterialTestValues.identity("minecraft:chest", 0, "{Items:[]}");
 
     /** 后一个身份预留不足时，前一个身份不能已经扣掉或被记入消费。 */
     @Test
@@ -29,14 +29,14 @@ public class MaterialBufferRefundTest {
         MaterialBuffer buffer = new MaterialBuffer();
         buffer.deposit(STONE, 5L);
         buffer.deposit(CHEST, 5L);
-        assertTrue(buffer.reserve(STONE, 3L));
-        assertTrue(buffer.reserve(CHEST, 2L));
-        assertNull(buffer.consumeReserved(0L, pair(3L, 3L)));
+        assertTrue(buffer.reserve(club.heiqi.qz_architect.blueprint.projection.MaterialRequirement.exact(STONE), 3L));
+        assertTrue(buffer.reserve(club.heiqi.qz_architect.blueprint.projection.MaterialRequirement.exact(CHEST), 2L));
+        assertNull(buffer.consumeReserved(0L,club.heiqi.qz_architect.integration.minecraft.MaterialTestValues.exactRequests(pair(3L, 3L))));
         assertBalance(buffer, STONE, 5L, 3L, 0L, 0L, 0L);
         assertBalance(buffer, CHEST, 5L, 2L, 0L, 0L, 0L);
         assertTotals(buffer, 0L, 0L, 0L);
-        assertTrue(buffer.reserve(CHEST, 1L));
-        assertNotNull(buffer.consumeReserved(0L, pair(3L, 3L)));
+        assertTrue(buffer.reserve(club.heiqi.qz_architect.blueprint.projection.MaterialRequirement.exact(CHEST), 1L));
+        assertNotNull(buffer.consumeReserved(0L,club.heiqi.qz_architect.integration.minecraft.MaterialTestValues.exactRequests(pair(3L, 3L))));
         assertBalance(buffer, STONE, 2L, 0L, 3L, 3L, 0L);
         assertBalance(buffer, CHEST, 2L, 0L, 3L, 3L, 0L);
         assertTotals(buffer, 6L, 0L, 6L);
@@ -48,9 +48,9 @@ public class MaterialBufferRefundTest {
         MaterialBuffer buffer = new MaterialBuffer();
         buffer.deposit(STONE, Long.MAX_VALUE);
         buffer.deposit(CHEST, 1L);
-        assertTrue(buffer.reserve(STONE, Long.MAX_VALUE));
-        assertTrue(buffer.reserve(CHEST, 1L));
-        assertThrows(ArithmeticException.class, () -> buffer.consumeReserved(1L, pair(Long.MAX_VALUE, 1L)));
+        assertTrue(buffer.reserve(club.heiqi.qz_architect.blueprint.projection.MaterialRequirement.exact(STONE), Long.MAX_VALUE));
+        assertTrue(buffer.reserve(club.heiqi.qz_architect.blueprint.projection.MaterialRequirement.exact(CHEST), 1L));
+        assertThrows(ArithmeticException.class, () -> buffer.consumeReserved(1L,club.heiqi.qz_architect.integration.minecraft.MaterialTestValues.exactRequests(pair(Long.MAX_VALUE, 1L))));
         assertBalance(buffer, STONE, Long.MAX_VALUE, Long.MAX_VALUE, 0L, 0L, 0L);
         assertBalance(buffer, CHEST, 1L, 1L, 0L, 0L, 0L);
         assertTotals(buffer, 0L, 0L, 0L);
@@ -59,14 +59,14 @@ public class MaterialBufferRefundTest {
     /** 先前收费已占满计数时，再供入也不能绕过累计边界并在最后一步留下半账。 */
     @Test
     public void accumulatedNetOverflowDoesNotDebitOrReleaseReservations() {
-        for (MaterialKey nextKey : new MaterialKey[] { STONE, CHEST }) {
+        for (MaterialIdentity nextKey : new MaterialIdentity[] { STONE, CHEST }) {
             MaterialBuffer buffer = new MaterialBuffer();
             buffer.deposit(STONE, Long.MAX_VALUE);
-            assertTrue(buffer.reserve(STONE, Long.MAX_VALUE));
-            assertNotNull(buffer.consumeReserved(1L, one(STONE, Long.MAX_VALUE)));
+            assertTrue(buffer.reserve(club.heiqi.qz_architect.blueprint.projection.MaterialRequirement.exact(STONE), Long.MAX_VALUE));
+            assertNotNull(buffer.consumeReserved(1L,club.heiqi.qz_architect.integration.minecraft.MaterialTestValues.exactRequests(one(STONE, Long.MAX_VALUE))));
             buffer.deposit(nextKey, 1L);
-            assertTrue(buffer.reserve(nextKey, 1L));
-            assertThrows(ArithmeticException.class, () -> buffer.consumeReserved(2L, one(nextKey, 1L)));
+            assertTrue(buffer.reserve(club.heiqi.qz_architect.blueprint.projection.MaterialRequirement.exact(nextKey), 1L));
+            assertThrows(ArithmeticException.class, () -> buffer.consumeReserved(2L,club.heiqi.qz_architect.integration.minecraft.MaterialTestValues.exactRequests(one(nextKey, 1L))));
             assertEquals(1L, buffer.amountOf(nextKey));
             assertEquals(1L, buffer.reservedOf(nextKey));
             assertEquals(Long.MAX_VALUE, buffer.consumedOf(STONE));
@@ -78,18 +78,18 @@ public class MaterialBufferRefundTest {
     /** 净消费已退到零也不能让总扣款溢出；总计和逐身份计数都要在扣款前校验。 */
     @Test
     public void grossOverflowAfterRefundCannotChargeAgain() {
-        for (MaterialKey nextKey : new MaterialKey[] { STONE, CHEST }) {
+        for (MaterialIdentity nextKey : new MaterialIdentity[] { STONE, CHEST }) {
             MaterialBuffer buffer = new MaterialBuffer();
             buffer.deposit(STONE, Long.MAX_VALUE);
-            assertTrue(buffer.reserve(STONE, Long.MAX_VALUE));
-            UnitChargeReceipt first = buffer.consumeReserved(1L, one(STONE, Long.MAX_VALUE));
+            assertTrue(buffer.reserve(club.heiqi.qz_architect.blueprint.projection.MaterialRequirement.exact(STONE), Long.MAX_VALUE));
+            UnitChargeReceipt first = buffer.consumeReserved(1L,club.heiqi.qz_architect.integration.minecraft.MaterialTestValues.exactRequests(one(STONE, Long.MAX_VALUE)));
             assertTrue(buffer.refundConsumed(first, first.getChargedAmounts()));
             if (nextKey == CHEST) {
                 buffer.deposit(CHEST, 1L);
             }
-            assertTrue(buffer.reserve(nextKey, 1L));
+            assertTrue(buffer.reserve(club.heiqi.qz_architect.blueprint.projection.MaterialRequirement.exact(nextKey), 1L));
             long balance = buffer.amountOf(nextKey);
-            assertThrows(ArithmeticException.class, () -> buffer.consumeReserved(2L, one(nextKey, 1L)));
+            assertThrows(ArithmeticException.class, () -> buffer.consumeReserved(2L,club.heiqi.qz_architect.integration.minecraft.MaterialTestValues.exactRequests(one(nextKey, 1L))));
             assertEquals(balance, buffer.amountOf(nextKey));
             assertEquals(1L, buffer.reservedOf(nextKey));
             assertEquals(0L, buffer.consumedOf(nextKey));
@@ -103,10 +103,10 @@ public class MaterialBufferRefundTest {
         MaterialBuffer buffer = new MaterialBuffer();
         buffer.deposit(STONE, 10L);
         buffer.deposit(CHEST, 8L);
-        assertTrue(buffer.reserve(STONE, 6L));
-        assertTrue(buffer.reserve(CHEST, 5L));
-        Map<MaterialKey, Long> requested = pair(3L, 4L);
-        UnitChargeReceipt receipt = buffer.consumeReserved(27L, requested);
+        assertTrue(buffer.reserve(club.heiqi.qz_architect.blueprint.projection.MaterialRequirement.exact(STONE), 6L));
+        assertTrue(buffer.reserve(club.heiqi.qz_architect.blueprint.projection.MaterialRequirement.exact(CHEST), 5L));
+        Map<MaterialIdentity, Long> requested = pair(3L, 4L);
+        UnitChargeReceipt receipt = buffer.consumeReserved(27L,club.heiqi.qz_architect.integration.minecraft.MaterialTestValues.exactRequests(requested));
         requested.clear();
         assertEquals(27L, receipt.getUnitId());
         assertEquals(pair(3L, 4L), receipt.getChargedAmounts());
@@ -135,14 +135,14 @@ public class MaterialBufferRefundTest {
         MaterialBuffer buffer = new MaterialBuffer();
         buffer.deposit(STONE, 3L);
         buffer.deposit(CHEST, 4L);
-        assertTrue(buffer.reserve(STONE, 3L));
-        assertTrue(buffer.reserve(CHEST, 4L));
-        UnitChargeReceipt receipt = buffer.consumeReserved(1L, pair(3L, 4L));
+        assertTrue(buffer.reserve(club.heiqi.qz_architect.blueprint.projection.MaterialRequirement.exact(STONE), 3L));
+        assertTrue(buffer.reserve(club.heiqi.qz_architect.blueprint.projection.MaterialRequirement.exact(CHEST), 4L));
+        UnitChargeReceipt receipt = buffer.consumeReserved(1L,club.heiqi.qz_architect.integration.minecraft.MaterialTestValues.exactRequests(pair(3L, 4L)));
         assertFalse(buffer.refundConsumed(receipt, one(STONE, 3L)));
         assertFalse(buffer.refundConsumed(receipt, pair(2L, 4L)));
         assertFalse(buffer.refundConsumed(receipt, pair(4L, 4L)));
-        Map<MaterialKey, Long> differentNbt = one(STONE, 3L);
-        differentNbt.put(new MaterialKey("minecraft:chest", 0, null), Long.valueOf(4L));
+        Map<MaterialIdentity, Long> differentNbt = one(STONE, 3L);
+        differentNbt.put(club.heiqi.qz_architect.integration.minecraft.MaterialTestValues.identity("minecraft:chest", 0, null), Long.valueOf(4L));
         assertFalse(buffer.refundConsumed(receipt, differentNbt));
         assertThrows(IllegalArgumentException.class, () -> buffer.refundConsumed(receipt, pair(3L, -1L)));
         assertFalse(receipt.isSettled());
@@ -159,13 +159,13 @@ public class MaterialBufferRefundTest {
         MaterialBuffer buffer = new MaterialBuffer();
         buffer.deposit(STONE, 3L);
         buffer.deposit(CHEST, 4L);
-        assertTrue(buffer.reserve(STONE, 3L));
-        assertTrue(buffer.reserve(CHEST, 4L));
-        UnitChargeReceipt receipt = buffer.consumeReserved(1L, pair(3L, 4L));
+        assertTrue(buffer.reserve(club.heiqi.qz_architect.blueprint.projection.MaterialRequirement.exact(STONE), 3L));
+        assertTrue(buffer.reserve(club.heiqi.qz_architect.blueprint.projection.MaterialRequirement.exact(CHEST), 4L));
+        UnitChargeReceipt receipt = buffer.consumeReserved(1L,club.heiqi.qz_architect.integration.minecraft.MaterialTestValues.exactRequests(pair(3L, 4L)));
         buffer.deposit(STONE, 5L);
         buffer.deposit(CHEST, Long.MAX_VALUE);
-        assertTrue(buffer.reserve(STONE, 2L));
-        assertTrue(buffer.reserve(CHEST, 1L));
+        assertTrue(buffer.reserve(club.heiqi.qz_architect.blueprint.projection.MaterialRequirement.exact(STONE), 2L));
+        assertTrue(buffer.reserve(club.heiqi.qz_architect.blueprint.projection.MaterialRequirement.exact(CHEST), 1L));
         assertThrows(ArithmeticException.class, () -> buffer.refundConsumed(receipt, receipt.getChargedAmounts()));
         assertBalance(buffer, STONE, 5L, 2L, 3L, 3L, 0L);
         assertBalance(buffer, CHEST, Long.MAX_VALUE, 1L, 4L, 4L, 0L);
@@ -184,18 +184,18 @@ public class MaterialBufferRefundTest {
     public void oldRunAndForeignBufferReceiptsCannotRefundCurrentCharges() {
         MaterialBuffer buffer = new MaterialBuffer();
         buffer.deposit(STONE, 10L);
-        assertTrue(buffer.reserve(STONE, 4L));
-        UnitChargeReceipt old = buffer.consumeReserved(9L, one(STONE, 4L));
+        assertTrue(buffer.reserve(club.heiqi.qz_architect.blueprint.projection.MaterialRequirement.exact(STONE), 4L));
+        UnitChargeReceipt old = buffer.consumeReserved(9L,club.heiqi.qz_architect.integration.minecraft.MaterialTestValues.exactRequests(one(STONE, 4L)));
         buffer.beginRun();
         assertBalance(buffer, STONE, 6L, 0L, 0L, 0L, 0L);
         assertTotals(buffer, 0L, 0L, 0L);
-        assertTrue(buffer.reserve(STONE, 4L));
-        UnitChargeReceipt current = buffer.consumeReserved(9L, one(STONE, 4L));
+        assertTrue(buffer.reserve(club.heiqi.qz_architect.blueprint.projection.MaterialRequirement.exact(STONE), 4L));
+        UnitChargeReceipt current = buffer.consumeReserved(9L,club.heiqi.qz_architect.integration.minecraft.MaterialTestValues.exactRequests(one(STONE, 4L)));
         assertFalse(buffer.refundConsumed(old, old.getChargedAmounts()));
         MaterialBuffer other = new MaterialBuffer();
         other.deposit(STONE, 8L);
-        assertTrue(other.reserve(STONE, 4L));
-        UnitChargeReceipt otherReceipt = other.consumeReserved(9L, one(STONE, 4L));
+        assertTrue(other.reserve(club.heiqi.qz_architect.blueprint.projection.MaterialRequirement.exact(STONE), 4L));
+        UnitChargeReceipt otherReceipt = other.consumeReserved(9L,club.heiqi.qz_architect.integration.minecraft.MaterialTestValues.exactRequests(one(STONE, 4L)));
         assertFalse(other.refundConsumed(current, current.getChargedAmounts()));
         assertBalance(other, STONE, 4L, 0L, 4L, 4L, 0L);
         assertTrue(other.refundConsumed(otherReceipt, otherReceipt.getChargedAmounts()));
@@ -209,12 +209,12 @@ public class MaterialBufferRefundTest {
     public void aSuccessfulUnitCannotBeRefundedByLaterFailure() {
         MaterialBuffer buffer = new MaterialBuffer();
         buffer.deposit(STONE, 5L);
-        assertTrue(buffer.reserve(STONE, 5L));
-        UnitChargeReceipt succeeded = buffer.consumeReserved(1L, one(STONE, 2L));
+        assertTrue(buffer.reserve(club.heiqi.qz_architect.blueprint.projection.MaterialRequirement.exact(STONE), 5L));
+        UnitChargeReceipt succeeded = buffer.consumeReserved(1L,club.heiqi.qz_architect.integration.minecraft.MaterialTestValues.exactRequests(one(STONE, 2L)));
         assertTrue(succeeded.markSuccessful());
         assertFalse(succeeded.markSuccessful());
         assertFalse(buffer.refundConsumed(succeeded, succeeded.getChargedAmounts()));
-        UnitChargeReceipt failed = buffer.consumeReserved(2L, one(STONE, 3L));
+        UnitChargeReceipt failed = buffer.consumeReserved(2L,club.heiqi.qz_architect.integration.minecraft.MaterialTestValues.exactRequests(one(STONE, 3L)));
         assertTrue(buffer.refundConsumed(failed, failed.getChargedAmounts()));
         assertEquals(UnitChargeReceipt.Settlement.SUCCEEDED, succeeded.getSettlement());
         assertTrue(succeeded.isSettled());
@@ -227,12 +227,12 @@ public class MaterialBufferRefundTest {
     @Test
     public void zeroCostUnitsSettleWithoutCreatingAssets() {
         MaterialBuffer buffer = new MaterialBuffer();
-        UnitChargeReceipt success = buffer.consumeReserved(0L, Collections.<MaterialKey, Long>emptyMap());
+        UnitChargeReceipt success = buffer.consumeReserved(0L,club.heiqi.qz_architect.integration.minecraft.MaterialTestValues.exactRequests(Collections.<MaterialIdentity, Long>emptyMap()));
         assertTrue(success.markSuccessful());
-        assertFalse(buffer.refundConsumed(success, Collections.<MaterialKey, Long>emptyMap()));
-        UnitChargeReceipt failed = buffer.consumeReserved(1L, Collections.<MaterialKey, Long>emptyMap());
-        assertTrue(buffer.refundConsumed(failed, Collections.<MaterialKey, Long>emptyMap()));
-        assertFalse(buffer.refundConsumed(failed, Collections.<MaterialKey, Long>emptyMap()));
+        assertFalse(buffer.refundConsumed(success, Collections.<MaterialIdentity, Long>emptyMap()));
+        UnitChargeReceipt failed = buffer.consumeReserved(1L,club.heiqi.qz_architect.integration.minecraft.MaterialTestValues.exactRequests(Collections.<MaterialIdentity, Long>emptyMap()));
+        assertTrue(buffer.refundConsumed(failed, Collections.<MaterialIdentity, Long>emptyMap()));
+        assertFalse(buffer.refundConsumed(failed, Collections.<MaterialIdentity, Long>emptyMap()));
         assertTrue(buffer.isEmpty());
         assertEquals(0L, failed.getRefundedTotal());
         assertTotals(buffer, 0L, 0L, 0L);
@@ -246,8 +246,8 @@ public class MaterialBufferRefundTest {
         projection.setSuppliedTotals(one(STONE, 80L));
         MaterialBuffer buffer = projection.getBuffer();
         buffer.deposit(STONE, 40L);
-        assertTrue(buffer.reserve(STONE, 10L));
-        UnitChargeReceipt receipt = buffer.consumeReserved(1L, one(STONE, 10L));
+        assertTrue(buffer.reserve(club.heiqi.qz_architect.blueprint.projection.MaterialRequirement.exact(STONE), 10L));
+        UnitChargeReceipt receipt = buffer.consumeReserved(1L,club.heiqi.qz_architect.integration.minecraft.MaterialTestValues.exactRequests(one(STONE, 10L)));
         assertTrue(buffer.refundConsumed(receipt, receipt.getChargedAmounts()));
         Projection decoded = ProjectionCodec.decode(ProjectionCodec.encode(projection));
         assertEquals(one(STONE, 80L), decoded.getSuppliedTotals());
@@ -255,19 +255,19 @@ public class MaterialBufferRefundTest {
         assertFalse(decoded.getBuffer().refundConsumed(receipt, receipt.getChargedAmounts()));
     }
 
-    private static Map<MaterialKey, Long> one(MaterialKey key, long amount) {
-        Map<MaterialKey, Long> amounts = new LinkedHashMap<MaterialKey, Long>();
+    private static Map<MaterialIdentity, Long> one(MaterialIdentity key, long amount) {
+        Map<MaterialIdentity, Long> amounts = new LinkedHashMap<MaterialIdentity, Long>();
         amounts.put(key, Long.valueOf(amount));
         return amounts;
     }
 
-    private static Map<MaterialKey, Long> pair(long stone, long chest) {
-        Map<MaterialKey, Long> amounts = one(STONE, stone);
+    private static Map<MaterialIdentity, Long> pair(long stone, long chest) {
+        Map<MaterialIdentity, Long> amounts = one(STONE, stone);
         amounts.put(CHEST, Long.valueOf(chest));
         return amounts;
     }
 
-    private static void assertBalance(MaterialBuffer buffer, MaterialKey key, long balance, long reserved,
+    private static void assertBalance(MaterialBuffer buffer, MaterialIdentity key, long balance, long reserved,
         long consumed, long gross, long refunded) {
         assertEquals(balance, buffer.amountOf(key));
         assertEquals(reserved, buffer.reservedOf(key));

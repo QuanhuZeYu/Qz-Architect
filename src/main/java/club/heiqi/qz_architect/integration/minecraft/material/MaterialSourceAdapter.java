@@ -2,7 +2,8 @@ package club.heiqi.qz_architect.integration.minecraft.material;
 
 import java.util.Map;
 
-import club.heiqi.qz_architect.blueprint.projection.MaterialKey;
+import club.heiqi.qz_architect.blueprint.projection.MaterialIdentity;
+import club.heiqi.qz_architect.blueprint.projection.MaterialRequirement;
 import club.heiqi.qz_architect.integration.minecraft.PlacementModeAdapter;
 import net.minecraft.entity.player.EntityPlayerMP;
 
@@ -18,5 +19,5 @@ public interface MaterialSourceAdapter {
 
     String id();
 
-    PlacementModeAdapter.Escrow provide(EntityPlayerMP player, Map<MaterialKey, Long> missing);
+    PlacementModeAdapter.Escrow provide(EntityPlayerMP player, Map<MaterialRequirement, Long> missing);
 }

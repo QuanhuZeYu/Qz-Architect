@@ -14,7 +14,7 @@ import org.junit.Test;
 
 import club.heiqi.qz_architect.blueprint.placement.LayerOrder;
 import club.heiqi.qz_architect.blueprint.placement.PlacementMode;
-import club.heiqi.qz_architect.blueprint.projection.MaterialKey;
+import club.heiqi.qz_architect.blueprint.projection.MaterialIdentity;
 import club.heiqi.qz_architect.blueprint.projection.Projection;
 import club.heiqi.qz_architect.blueprint.transform.OrthogonalTransform;
 import club.heiqi.qz_architect.integration.minecraft.PlacementModeAdapter.Escrow;
@@ -32,9 +32,9 @@ public class PlacementInventoryLogicTest {
     public void escrowTakesOnlyTheSuppliedGapAndDoesNotWriteTheDestination() {
         ItemStack[] stacks = { new ItemStack(PLAIN_ITEM, 5, 0) };
         Projection projection = projection();
-        MaterialKey stone = key(PLAIN_ITEM, 0, null);
+        MaterialIdentity stone = key(PLAIN_ITEM, 0, null);
         projection.getBuffer().deposit(stone, 1L);
-        Escrow outcome = SurvivalModeAdapter.escrow(SurvivalModeAdapter.wrap(stacks), one(stone, 2L));
+        Escrow outcome = SurvivalModeAdapter.escrow(SurvivalModeAdapter.wrap(stacks),club.heiqi.qz_architect.integration.minecraft.MaterialTestValues.requirements(one(stone, 2L)));
         assertTrue(outcome.getVerdict().isSufficient());
         assertEquals(one(stone, 2L), outcome.getTransferred());
         assertEquals(3, stacks[0].stackSize);
@@ -49,7 +49,7 @@ public class PlacementInventoryLogicTest {
     public void anEmptyGapDoesNotTakeMaterials() {
         ItemStack[] stacks = { new ItemStack(PLAIN_ITEM, 2, 0) };
         Escrow outcome = SurvivalModeAdapter.escrow(
-            SurvivalModeAdapter.wrap(stacks), Collections.<MaterialKey, Long>emptyMap());
+            SurvivalModeAdapter.wrap(stacks),club.heiqi.qz_architect.integration.minecraft.MaterialTestValues.requirements(Collections.<MaterialIdentity, Long>emptyMap()));
         assertTrue(outcome.getVerdict().isSufficient());
         assertTrue(outcome.getTransferred().isEmpty());
         outcome.undo();
@@ -60,9 +60,9 @@ public class PlacementInventoryLogicTest {
     @Test
     public void shortageTransfersTheAvailablePartAndCanUndoIt() {
         ItemStack[] stacks = { new ItemStack(PLAIN_ITEM, 2, 0) };
-        MaterialKey stone = key(PLAIN_ITEM, 0, null);
+        MaterialIdentity stone = key(PLAIN_ITEM, 0, null);
         Escrow outcome = SurvivalModeAdapter.escrow(
-            SurvivalModeAdapter.wrap(stacks), one(stone, Long.MAX_VALUE));
+            SurvivalModeAdapter.wrap(stacks),club.heiqi.qz_architect.integration.minecraft.MaterialTestValues.requirements(one(stone, Long.MAX_VALUE)));
         assertFalse(outcome.getVerdict().isSufficient());
         assertEquals(one(stone, 2L), outcome.getTransferred());
         assertNull(stacks[0]);
@@ -80,12 +80,12 @@ public class PlacementInventoryLogicTest {
         nbt.setString("id", "Chest");
         ItemStack[] stacks = { new ItemStack(TAGGED_ITEM, 1, 0) };
         stacks[0].setTagInfo(RequiredItemStack.BLOCK_ENTITY_TAG, nbt.copy());
-        MaterialKey plain = key(TAGGED_ITEM, 0, null);
-        Map<MaterialKey, Long> missing = one(plain, 1L);
+        MaterialIdentity plain = key(TAGGED_ITEM, 0, null);
+        Map<MaterialIdentity, Long> missing = one(plain, 1L);
         missing.put(key(TAGGED_ITEM, 0, nbt), Long.valueOf(1L));
-        Escrow outcome = SurvivalModeAdapter.escrow(SurvivalModeAdapter.wrap(stacks), missing);
+        Escrow outcome = SurvivalModeAdapter.escrow(SurvivalModeAdapter.wrap(stacks),club.heiqi.qz_architect.integration.minecraft.MaterialTestValues.requirements(missing));
         assertFalse(outcome.getVerdict().isSufficient());
-        assertEquals(one(plain, 1L), outcome.getTransferred());
+        assertEquals(one(key(TAGGED_ITEM, 0, nbt), 1L), outcome.getTransferred());
         assertNull(stacks[0]);
         outcome.undo();
         assertEquals(1, stacks[0].stackSize);
@@ -95,10 +95,10 @@ public class PlacementInventoryLogicTest {
     @Test
     public void failedDestinationSaveRollsBackBothLedgersThenTheSource() {
         ItemStack[] stacks = { new ItemStack(PLAIN_ITEM, 5, 0) };
-        MaterialKey stone = key(PLAIN_ITEM, 0, null);
+        MaterialIdentity stone = key(PLAIN_ITEM, 0, null);
         Projection projection = projection();
         projection.creditSupply(one(stone, 1L)).commit();
-        Escrow outcome = SurvivalModeAdapter.escrow(SurvivalModeAdapter.wrap(stacks), one(stone, 2L));
+        Escrow outcome = SurvivalModeAdapter.escrow(SurvivalModeAdapter.wrap(stacks),club.heiqi.qz_architect.integration.minecraft.MaterialTestValues.requirements(one(stone, 2L)));
         Projection.SupplyCredit credit = projection.creditSupply(outcome.getTransferred());
         assertEquals(one(stone, 3L), projection.getSuppliedTotals());
         assertEquals(3L, projection.getBuffer().amountOf(stone));
@@ -114,26 +114,26 @@ public class PlacementInventoryLogicTest {
         NBTTagCompound nbt = new NBTTagCompound();
         nbt.setString("id", "Chest");
         ItemStack[] stacks = { new ItemStack(TAGGED_ITEM, 1, 0) };
-        Map<MaterialKey, Long> missing = one(key(TAGGED_ITEM, 0, nbt), 1L);
-        Escrow absent = SurvivalModeAdapter.escrow(SurvivalModeAdapter.wrap(stacks), missing);
+        Map<MaterialIdentity, Long> missing = one(key(TAGGED_ITEM, 0, nbt), 1L);
+        Escrow absent = SurvivalModeAdapter.escrow(SurvivalModeAdapter.wrap(stacks),club.heiqi.qz_architect.integration.minecraft.MaterialTestValues.requirements(missing));
         assertFalse(absent.getVerdict().isSufficient());
         assertTrue(absent.getTransferred().isEmpty());
         stacks[0].setTagInfo(RequiredItemStack.BLOCK_ENTITY_TAG, nbt.copy());
-        Escrow matched = SurvivalModeAdapter.escrow(SurvivalModeAdapter.wrap(stacks), missing);
+        Escrow matched = SurvivalModeAdapter.escrow(SurvivalModeAdapter.wrap(stacks),club.heiqi.qz_architect.integration.minecraft.MaterialTestValues.requirements(missing));
         assertTrue(matched.getVerdict().isSufficient());
         assertEquals(missing, matched.getTransferred());
         assertNull(stacks[0]);
     }
 
     @Test
-    public void plainRequirementEscrowsTaggedStackUnderThePlainIdentity() {
+    public void plainRequirementEscrowsTaggedStackUnderItsExactIdentity() {
         NBTTagCompound nbt = new NBTTagCompound();
         nbt.setString("id", "Chest");
         ItemStack[] stacks = { new ItemStack(TAGGED_ITEM, 1, 0) };
         stacks[0].setTagInfo(RequiredItemStack.BLOCK_ENTITY_TAG, nbt.copy());
-        Map<MaterialKey, Long> missing = one(key(TAGGED_ITEM, 0, null), 1L);
-        Escrow outcome = SurvivalModeAdapter.escrow(SurvivalModeAdapter.wrap(stacks), missing);
-        assertEquals(missing, outcome.getTransferred());
+        Map<MaterialIdentity, Long> missing = one(key(TAGGED_ITEM, 0, null), 1L);
+        Escrow outcome = SurvivalModeAdapter.escrow(SurvivalModeAdapter.wrap(stacks),club.heiqi.qz_architect.integration.minecraft.MaterialTestValues.requirements(missing));
+        assertEquals(one(key(TAGGED_ITEM, 0, nbt), 1L), outcome.getTransferred());
         assertNull(stacks[0]);
     }
 
@@ -159,9 +159,9 @@ public class PlacementInventoryLogicTest {
                 }
             }
         };
-        Map<MaterialKey, Long> missing = one(key(PLAIN_ITEM, 0, null), 1L);
+        Map<MaterialIdentity, Long> missing = one(key(PLAIN_ITEM, 0, null), 1L);
         missing.put(key(TAGGED_ITEM, 0, null), Long.valueOf(1L));
-        assertThrows(IllegalStateException.class, () -> SurvivalModeAdapter.escrow(inventory, missing));
+        assertThrows(IllegalStateException.class, () -> SurvivalModeAdapter.escrow(inventory,club.heiqi.qz_architect.integration.minecraft.MaterialTestValues.requirements(missing)));
         assertEquals(1, stacks[0].stackSize);
         assertEquals(1, stacks[1].stackSize);
     }
@@ -169,13 +169,13 @@ public class PlacementInventoryLogicTest {
     /** 创造转入同样由 Projection 记 S，超过 int 的额度完整传递。 */
     @Test
     public void creativeTransferUsesTheSameSupplyCredit() {
-        MaterialKey stone = key(PLAIN_ITEM, 0, null);
+        MaterialIdentity stone = key(PLAIN_ITEM, 0, null);
         long count = (long) Integer.MAX_VALUE + 1L;
-        Escrow outcome = CreativeModeAdapter.INSTANCE.escrowMaterials(null, one(stone, count));
+        Escrow outcome = CreativeModeAdapter.INSTANCE.escrowMaterials(null,club.heiqi.qz_architect.integration.minecraft.MaterialTestValues.requirements(one(stone, count)));
         assertEquals(count, outcome.getTransferredTotal());
-        Map<MaterialKey, Long> excessive = one(stone, Long.MAX_VALUE);
+        Map<MaterialIdentity, Long> excessive = one(stone, Long.MAX_VALUE);
         excessive.put(key(TAGGED_ITEM, 0, null), Long.valueOf(1L));
-        assertThrows(ArithmeticException.class, () -> CreativeModeAdapter.INSTANCE.escrowMaterials(null, excessive));
+        assertThrows(ArithmeticException.class, () -> CreativeModeAdapter.INSTANCE.escrowMaterials(null,club.heiqi.qz_architect.integration.minecraft.MaterialTestValues.requirements(excessive)));
         Projection projection = projection();
         projection.creditSupply(outcome.getTransferred()).commit();
         assertEquals(one(stone, count), projection.getSuppliedTotals());
@@ -196,17 +196,34 @@ public class PlacementInventoryLogicTest {
         assertEquals(5_000, required.entries().get(0).getCount());
     }
 
+    @Test
+    public void compoundInsertionOrderAndNestedListsHaveOneExactIdentity() {
+        NBTTagCompound left = new NBTTagCompound(), right = new NBTTagCompound();
+        // Aa/BB是已知Java字符串哈希碰撞，能暴露直接按HashMap遍历编码的问题。
+        left.setString("Aa","first"); left.setString("BB","second");
+        right.setString("BB","second"); right.setString("Aa","first");
+        net.minecraft.nbt.NBTTagList first = new net.minecraft.nbt.NBTTagList(); first.appendTag(left);
+        net.minecraft.nbt.NBTTagList second = new net.minecraft.nbt.NBTTagList(); second.appendTag(right);
+        NBTTagCompound one = new NBTTagCompound(), two = new NBTTagCompound();
+        one.setTag("list",first); two.setTag("list",second);
+        MaterialIdentity a = MaterialIdentities.identity("test:canonical",0,one);
+        MaterialIdentity b = MaterialIdentities.identity("test:canonical",0,two);
+        assertEquals(a,b); assertEquals(0,a.compareTo(b));
+        right.setString("Aa","changed");
+        assertFalse(a.equals(MaterialIdentities.identity("test:canonical",0,two)));
+    }
+
     private static Projection projection() {
         return new Projection(1L, "owner", "Owner", 0, 0, 0, 0, OrthogonalTransform.identity(),
             LayerOrder.DEFAULT, PlacementMode.STRICT, false, new byte[] { 1 }, 0L);
     }
 
-    private static MaterialKey key(Item item, int damage, NBTTagCompound nbt) {
-        return MaterialIdentities.keyOf(RequiredItemStack.of(item, damage, nbt));
+    private static MaterialIdentity key(Item item, int damage, NBTTagCompound nbt) {
+        return MaterialIdentities.requirementOf(RequiredItemStack.of(item, damage, nbt)).sample();
     }
 
-    private static Map<MaterialKey, Long> one(MaterialKey key, long count) {
-        Map<MaterialKey, Long> missing = new LinkedHashMap<MaterialKey, Long>();
+    private static Map<MaterialIdentity, Long> one(MaterialIdentity key, long count) {
+        Map<MaterialIdentity, Long> missing = new LinkedHashMap<MaterialIdentity, Long>();
         missing.put(key, Long.valueOf(count));
         return missing;
     }

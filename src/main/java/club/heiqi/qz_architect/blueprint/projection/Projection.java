@@ -69,7 +69,7 @@ public final class Projection {
      */
     private long lastBatchId;
     /** 实际累计供入 S，与预算和余额独立；允许 S 大于重算后的预算 M。 */
-    private Map<MaterialKey, Long> suppliedTotals = Collections.emptyMap();
+    private Map<MaterialIdentity, Long> suppliedTotals = Collections.emptyMap();
     /** 仅存在于供料提交与保存之间，不持久化，也不允许跨 tick 留存。 */
     private SupplyCredit pendingSupply;
     private long lastSupplyRequestId;
@@ -78,7 +78,7 @@ public final class Projection {
     /** 终结责任随 CLOSING 持久化，剩余 B 始终欠同一取消者。 */
     private String closingRecipient = "";
     private long closingRequestId;
-    private Map<MaterialKey, Long> closingOpeningBalance = Collections.emptyMap();
+    private Map<MaterialIdentity, Long> closingOpeningBalance = Collections.emptyMap();
     private BudgetSnapshot budget = BudgetSnapshot.UNKNOWN;
 
     /**
@@ -251,12 +251,12 @@ public final class Projection {
         this.lastBatchId = lastBatchId;
     }
 
-    public Map<MaterialKey, Long> getSuppliedTotals() {
+    public Map<MaterialIdentity, Long> getSuppliedTotals() {
         return suppliedTotals;
     }
 
     /** 存档恢复用；运行时供料必须经 creditSupply，不能用整表 setter 伪造撤回。 */
-    public void setSuppliedTotals(Map<MaterialKey, Long> suppliedTotals) {
+    public void setSuppliedTotals(Map<MaterialIdentity, Long> suppliedTotals) {
         requireNoPendingSupply();
         this.suppliedTotals = copyAmounts(suppliedTotals);
     }
@@ -266,16 +266,16 @@ public final class Projection {
      * 调用方先后核验来源动作前后的投影/请求/需求身份，在共享材料临界段保存后结束凭据。
      * 保存失败先 rollback 再撤回来源；预算、预留、消费与 buildAccepted 均不因供料改变。
      */
-    public SupplyCredit creditSupply(Map<MaterialKey, Long> transferred) {
+    public SupplyCredit creditSupply(Map<MaterialIdentity, Long> transferred) {
         requireNoPendingSupply();
-        Map<MaterialKey, Long> copied = copyAmounts(transferred);
-        Map<MaterialKey, Long> next = new LinkedHashMap<MaterialKey, Long>(suppliedTotals);
-        for (Map.Entry<MaterialKey, Long> entry : copied.entrySet()) {
+        Map<MaterialIdentity, Long> copied = copyAmounts(transferred);
+        Map<MaterialIdentity, Long> next = new LinkedHashMap<MaterialIdentity, Long>(suppliedTotals);
+        for (Map.Entry<MaterialIdentity, Long> entry : copied.entrySet()) {
             Long before = next.get(entry.getKey());
             next.put(entry.getKey(), Long.valueOf(Math.addExact(
                 before == null ? 0L : before.longValue(), entry.getValue().longValue())));
         }
-        Map<MaterialKey, Long> nextTotals = Collections.unmodifiableMap(next);
+        Map<MaterialIdentity, Long> nextTotals = Collections.unmodifiableMap(next);
         SupplyCredit receipt = new SupplyCredit(this, suppliedTotals);
         receipt.destination = buffer.credit(copied);
         suppliedTotals = nextTotals;
@@ -292,11 +292,11 @@ public final class Projection {
     /** 供料目标凭据只持有本笔历史；余额锁阻止后续材料变更覆盖撤回依据。 */
     public static final class SupplyCredit {
         private final Projection owner;
-        private final Map<MaterialKey, Long> previousTotals;
+        private final Map<MaterialIdentity, Long> previousTotals;
         private MaterialBuffer.CreditReceipt destination;
         private boolean settled;
 
-        private SupplyCredit(Projection owner, Map<MaterialKey, Long> previousTotals) {
+        private SupplyCredit(Projection owner, Map<MaterialIdentity, Long> previousTotals) {
             this.owner = owner;
             this.previousTotals = previousTotals;
         }
@@ -361,15 +361,15 @@ public final class Projection {
         return closingRequestId;
     }
 
-    public Map<MaterialKey, Long> getClosingOpeningBalance() {
+    public Map<MaterialIdentity, Long> getClosingOpeningBalance() {
         return closingOpeningBalance;
     }
 
     /** 接收者、请求身份和期初余额共同构成责任，必须一次提交；空责任使用空串、0 与空表。 */
-    public void setClosing(String recipient, long requestId, Map<MaterialKey, Long> openingBalance) {
+    public void setClosing(String recipient, long requestId, Map<MaterialIdentity, Long> openingBalance) {
         Objects.requireNonNull(recipient, "recipient");
         requireNonNegative(requestId, "closingRequestId");
-        Map<MaterialKey, Long> copy = copyAmounts(openingBalance);
+        Map<MaterialIdentity, Long> copy = copyAmounts(openingBalance);
         if (recipient.isEmpty() ? requestId != 0L || !copy.isEmpty() : requestId == 0L) {
             throw new IllegalArgumentException("Incomplete projection closing responsibility");
         }
@@ -397,7 +397,7 @@ public final class Projection {
     public long beginBudget(String identity, long expectedVolume) {
         long generation = Math.addExact(budget.getGeneration(), 1L);
         BudgetSnapshot next = new BudgetSnapshot(BudgetStatus.PARTIAL, generation, identity, 0L, expectedVolume);
-        manifest.replace(Collections.<MaterialKey, Long>emptyMap());
+        manifest.replace(Collections.<MaterialRequirement, Long>emptyMap());
         budget = next;
         return generation;
     }
@@ -407,7 +407,7 @@ public final class Projection {
      * 调用方在服务端主线程串行推进；全量算术完成前不提交正文或元信息。
      */
     public boolean advanceBudget(long generation, long expectedPrefix, long nextPrefix,
-        Map<MaterialKey, Long> contributions) {
+        Map<MaterialRequirement, Long> contributions) {
         if (!acceptsBudgetPrefix(generation, expectedPrefix)) {
             return false;
         }
@@ -426,7 +426,7 @@ public final class Projection {
     public long failBudget(String identity) {
         long generation = Math.addExact(budget.getGeneration(), 1L);
         BudgetSnapshot next = new BudgetSnapshot(BudgetStatus.FAILED, generation, identity, 0L, 0L);
-        manifest.replace(Collections.<MaterialKey, Long>emptyMap());
+        manifest.replace(Collections.<MaterialRequirement, Long>emptyMap());
         budget = next;
         return generation;
     }
@@ -447,7 +447,7 @@ public final class Projection {
     }
 
     /** codec 已验证的元信息与完整正文一次恢复；不提供给运行生产者绕开世代约束。 */
-    void restoreBudget(BudgetSnapshot restored, Map<MaterialKey, Long> amounts) {
+    void restoreBudget(BudgetSnapshot restored, Map<MaterialRequirement, Long> amounts) {
         Objects.requireNonNull(restored, "budget");
         // P1/P2 的 UNKNOWN 可能带旧尾扫正文，首次主动使用才重置；已知新代零前缀则不可能有贡献。
         if (restored.getStatus() != BudgetStatus.UNKNOWN && restored.getScannedPrefix() == 0L
@@ -458,11 +458,11 @@ public final class Projection {
         budget = restored;
     }
 
-    private static Map<MaterialKey, Long> copyAmounts(Map<MaterialKey, Long> amounts) {
+    private static Map<MaterialIdentity, Long> copyAmounts(Map<MaterialIdentity, Long> amounts) {
         Objects.requireNonNull(amounts, "amounts");
-        Map<MaterialKey, Long> copy = new LinkedHashMap<MaterialKey, Long>();
-        for (Map.Entry<MaterialKey, Long> entry : amounts.entrySet()) {
-            MaterialKey key = Objects.requireNonNull(entry.getKey(), "material key");
+        Map<MaterialIdentity, Long> copy = new LinkedHashMap<MaterialIdentity, Long>();
+        for (Map.Entry<MaterialIdentity, Long> entry : amounts.entrySet()) {
+            MaterialIdentity key = Objects.requireNonNull(entry.getKey(), "material key");
             Long amount = Objects.requireNonNull(entry.getValue(), "material amount");
             if (amount.longValue() <= 0L) {
                 throw new IllegalArgumentException("Material amount must be positive: " + amount);

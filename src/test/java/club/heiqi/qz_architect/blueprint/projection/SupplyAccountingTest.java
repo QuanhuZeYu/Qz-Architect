@@ -18,8 +18,8 @@ import club.heiqi.qz_architect.blueprint.transform.OrthogonalTransform;
 /** 实际供入、消费、退款及动态补料的同一份账，覆盖后项溢出与可撤信用的真实回归。 */
 public class SupplyAccountingTest {
 
-    private static final MaterialKey STONE = new MaterialKey("minecraft:stone", 0, null);
-    private static final MaterialKey CHEST = new MaterialKey("minecraft:chest", 0, null);
+    private static final MaterialIdentity STONE = club.heiqi.qz_architect.integration.minecraft.MaterialTestValues.identity("minecraft:stone", 0, null);
+    private static final MaterialIdentity CHEST = club.heiqi.qz_architect.integration.minecraft.MaterialTestValues.identity("minecraft:chest", 0, null);
 
     @Test
     public void normalAndReplenishUseIndependentWatermarksIncludingRefunds() throws Exception {
@@ -29,10 +29,10 @@ public class SupplyAccountingTest {
         long normal = SupplyMode.NORMAL.missing(80L, supplied(projection), 0L, buffer.amountOf(STONE));
         assertEquals(50L, normal);
         projection.creditSupply(one(STONE, normal)).commit();
-        assertTrue(buffer.reserve(STONE, 50L));
-        UnitChargeReceipt success = buffer.consumeReserved(1L, one(STONE, 40L));
+        assertTrue(buffer.reserve(club.heiqi.qz_architect.blueprint.projection.MaterialRequirement.exact(STONE), 50L));
+        UnitChargeReceipt success = buffer.consumeReserved(1L,club.heiqi.qz_architect.integration.minecraft.MaterialTestValues.exactRequests(one(STONE, 40L)));
         assertTrue(success.markSuccessful());
-        UnitChargeReceipt failed = buffer.consumeReserved(2L, one(STONE, 10L));
+        UnitChargeReceipt failed = buffer.consumeReserved(2L,club.heiqi.qz_architect.integration.minecraft.MaterialTestValues.exactRequests(one(STONE, 10L)));
         assertTrue(buffer.refundConsumed(failed, failed.getChargedAmounts()));
         assertEquals(80L, supplied(projection));
         assertEquals(40L, buffer.amountOf(STONE));
@@ -56,7 +56,7 @@ public class SupplyAccountingTest {
     public void dynamicGapIncludesReservedAndDoesNotNeedBudget() {
         Projection projection = projection();
         projection.creditSupply(one(STONE, 40L)).commit();
-        assertTrue(projection.getBuffer().reserve(STONE, 30L));
+        assertTrue(projection.getBuffer().reserve(club.heiqi.qz_architect.blueprint.projection.MaterialRequirement.exact(STONE), 30L));
         assertEquals(30L, SupplyMode.REPLENISH.missing(0L, 40L, 70L, projection.getBuffer().amountOf(STONE)));
         assertEquals(Long.MAX_VALUE, SupplyMode.REPLENISH.missing(0L, Long.MAX_VALUE, Long.MAX_VALUE, 0L));
         assertEquals(0L, SupplyMode.NORMAL.missing(0L, Long.MAX_VALUE, Long.MAX_VALUE, 0L));
@@ -98,18 +98,18 @@ public class SupplyAccountingTest {
         Projection projection = projection();
         MaterialBuffer buffer = projection.getBuffer();
         projection.creditSupply(pair(10L, 4L)).commit();
-        assertTrue(buffer.reserve(STONE, 6L));
-        UnitChargeReceipt charge = buffer.consumeReserved(1L, one(STONE, 2L));
-        Map<MaterialKey, Long> transferred = pair(3L, 2L);
+        assertTrue(buffer.reserve(club.heiqi.qz_architect.blueprint.projection.MaterialRequirement.exact(STONE), 6L));
+        UnitChargeReceipt charge = buffer.consumeReserved(1L,club.heiqi.qz_architect.integration.minecraft.MaterialTestValues.exactRequests(one(STONE, 2L)));
+        Map<MaterialIdentity, Long> transferred = pair(3L, 2L);
         Projection.SupplyCredit credit = projection.creditSupply(transferred);
         transferred.clear();
         assertEquals(11L, buffer.amountOf(STONE));
         assertEquals(pair(13L, 6L), projection.getSuppliedTotals());
         assertThrows(IllegalStateException.class, () -> buffer.deposit(STONE, 1L));
         assertThrows(IllegalStateException.class, () -> buffer.withdraw(STONE, 1L));
-        assertThrows(IllegalStateException.class, () -> buffer.reserve(STONE, 1L));
-        assertThrows(IllegalStateException.class, () -> buffer.releaseReservation(STONE, 1L));
-        assertThrows(IllegalStateException.class, () -> buffer.consumeReserved(2L, one(STONE, 1L)));
+        assertThrows(IllegalStateException.class, () -> buffer.reserve(club.heiqi.qz_architect.blueprint.projection.MaterialRequirement.exact(STONE), 1L));
+        assertThrows(IllegalStateException.class, () -> buffer.releaseReservation(club.heiqi.qz_architect.blueprint.projection.MaterialRequirement.exact(STONE), 1L));
+        assertThrows(IllegalStateException.class, () -> buffer.consumeReserved(2L,club.heiqi.qz_architect.integration.minecraft.MaterialTestValues.exactRequests(one(STONE, 1L))));
         assertThrows(IllegalStateException.class, () -> buffer.refundConsumed(charge, charge.getChargedAmounts()));
         assertThrows(IllegalStateException.class, buffer::beginRun);
         assertThrows(IllegalStateException.class, () -> buffer.credit(one(STONE, 1L)));
@@ -132,8 +132,8 @@ public class SupplyAccountingTest {
     @Test
     public void emptyCreditsSettleAndCannotRevokeACommittedTransfer() {
         Projection projection = projection();
-        projection.creditSupply(Collections.<MaterialKey, Long>emptyMap()).rollback();
-        projection.creditSupply(Collections.<MaterialKey, Long>emptyMap()).commit();
+        projection.creditSupply(Collections.<MaterialIdentity, Long>emptyMap()).rollback();
+        projection.creditSupply(Collections.<MaterialIdentity, Long>emptyMap()).commit();
         Projection.SupplyCredit credit = projection.creditSupply(one(STONE, 3L));
         credit.commit();
         credit.commit();
@@ -163,14 +163,14 @@ public class SupplyAccountingTest {
             LayerOrder.DEFAULT, PlacementMode.STRICT, false, new byte[] { 1 }, 0L);
     }
 
-    private static Map<MaterialKey, Long> one(MaterialKey key, long amount) {
-        Map<MaterialKey, Long> result = new LinkedHashMap<MaterialKey, Long>();
+    private static Map<MaterialIdentity, Long> one(MaterialIdentity key, long amount) {
+        Map<MaterialIdentity, Long> result = new LinkedHashMap<MaterialIdentity, Long>();
         result.put(key, Long.valueOf(amount));
         return result;
     }
 
-    private static Map<MaterialKey, Long> pair(long stone, long chest) {
-        Map<MaterialKey, Long> result = one(STONE, stone);
+    private static Map<MaterialIdentity, Long> pair(long stone, long chest) {
+        Map<MaterialIdentity, Long> result = one(STONE, stone);
         result.put(CHEST, Long.valueOf(chest));
         return result;
     }

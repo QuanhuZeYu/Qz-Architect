@@ -6,7 +6,8 @@ import java.util.Map;
 import java.util.Objects;
 
 import club.heiqi.qz_architect.blueprint.model.ComponentData;
-import club.heiqi.qz_architect.blueprint.projection.MaterialKey;
+import club.heiqi.qz_architect.blueprint.projection.MaterialIdentity;
+import club.heiqi.qz_architect.blueprint.projection.MaterialRequirement;
 import net.minecraft.block.Block;
 import net.minecraft.entity.player.EntityPlayerMP;
 import net.minecraft.world.WorldServer;
@@ -37,7 +38,7 @@ public interface PlacementModeAdapter {
      * 返回前的回调异常由来源自行回滚；返回后保存失败调用 undo，仅恢复本笔来源。
      * shortage 不表示没有副作用，调用方始终以 transferred 入账，不能按 verdict 丢弃部分实转。
      */
-    Escrow escrowMaterials(EntityPlayerMP player, Map<MaterialKey, Long> missing);
+    Escrow escrowMaterials(EntityPlayerMP player, Map<MaterialRequirement, Long> missing);
 
     /**
      * FINALIZE 逐位置调用：该模式是否把 {@code tileEntityData} 的蓝图 TileEntity NBT
@@ -91,18 +92,18 @@ public interface PlacementModeAdapter {
     final class Escrow {
 
         private final InventoryVerdict verdict;
-        private final Map<MaterialKey, Long> transferred;
+        private final Map<MaterialIdentity, Long> transferred;
         private final long transferredTotal;
         private final Runnable undo;
         private boolean undone;
 
-        public Escrow(InventoryVerdict verdict, Map<MaterialKey, Long> transferred, Runnable undo) {
+        public Escrow(InventoryVerdict verdict, Map<MaterialIdentity, Long> transferred, Runnable undo) {
             this.verdict = Objects.requireNonNull(verdict, "verdict");
             this.undo = Objects.requireNonNull(undo, "undo");
-            Map<MaterialKey, Long> copy = new LinkedHashMap<MaterialKey, Long>();
+            Map<MaterialIdentity, Long> copy = new LinkedHashMap<MaterialIdentity, Long>();
             long total = 0L;
-            for (Map.Entry<MaterialKey, Long> entry : Objects.requireNonNull(transferred, "transferred").entrySet()) {
-                MaterialKey key = Objects.requireNonNull(entry.getKey(), "material key");
+            for (Map.Entry<MaterialIdentity, Long> entry : Objects.requireNonNull(transferred, "transferred").entrySet()) {
+                MaterialIdentity key = Objects.requireNonNull(entry.getKey(), "material key");
                 Long amount = Objects.requireNonNull(entry.getValue(), "material amount");
                 if (amount.longValue() <= 0L) {
                     throw new IllegalArgumentException("Transferred amount must be positive");
@@ -118,7 +119,7 @@ public interface PlacementModeAdapter {
             return verdict;
         }
 
-        public Map<MaterialKey, Long> getTransferred() {
+        public Map<MaterialIdentity, Long> getTransferred() {
             return transferred;
         }
 
@@ -128,13 +129,14 @@ public interface PlacementModeAdapter {
         }
 
         /** 验证来源没有越过给定缺口；调用方发现违约时仍须撤回来源。 */
-        public void validateAgainst(Map<MaterialKey, Long> missing) {
-            for (Map.Entry<MaterialKey, Long> entry : transferred.entrySet()) {
-                Long limit = missing.get(entry.getKey());
-                if (limit == null || entry.getValue().longValue() > limit.longValue()) {
-                    throw new IllegalArgumentException("Source transferred material outside the requested gap");
-                }
-            }
+        public void validateAgainst(Map<MaterialRequirement, Long> missing) {
+            club.heiqi.qz_architect.blueprint.projection.MaterialAllocation plan =
+                club.heiqi.qz_architect.blueprint.projection.MaterialAllocation.plan(missing,transferred);
+            long assigned = 0L;
+            for (MaterialRequirement requirement : missing.keySet())
+                for (long amount : plan.forRequirement(requirement).values()) assigned = Math.addExact(assigned,amount);
+            if (assigned != transferredTotal)
+                throw new IllegalArgumentException("Source transferred material outside the requested gap");
         }
 
         /** 仅第一次执行来源撤回；异常上抛，禁止再次执行旧快照而覆盖之后的来源变化。 */

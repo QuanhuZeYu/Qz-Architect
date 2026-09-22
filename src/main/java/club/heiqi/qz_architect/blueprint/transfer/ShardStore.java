@@ -3,7 +3,6 @@ package club.heiqi.qz_architect.blueprint.transfer;
 import java.io.Closeable;
 import java.io.IOException;
 import java.io.RandomAccessFile;
-import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
@@ -30,6 +29,7 @@ public final class ShardStore implements Closeable {
 
     private final ShardPlan plan;
     private final Path file;
+    private final club.heiqi.qz_architect.blueprint.io.TemporaryFileLease lease;
     private final RandomAccessFile handle;
     private final MessageDigest digest;
     private final byte[] headerBytes;
@@ -49,9 +49,11 @@ public final class ShardStore implements Closeable {
     /** 收尾时冻结的整份摘要（{@link MessageDigest#digest()} 会终结摘要器，不能反复调用）。 */
     private byte[] digestSnapshot;
 
-    private ShardStore(ShardPlan plan, Path file, RandomAccessFile handle, MessageDigest digest, byte[] headerBytes) {
+    private ShardStore(ShardPlan plan, club.heiqi.qz_architect.blueprint.io.TemporaryFileLease lease,
+        RandomAccessFile handle, MessageDigest digest, byte[] headerBytes) {
         this.plan = plan;
-        this.file = file;
+        this.lease = lease;
+        this.file = lease.path();
         this.handle = handle;
         this.digest = digest;
         this.headerBytes = headerBytes;
@@ -72,17 +74,22 @@ public final class ShardStore implements Closeable {
         Objects.requireNonNull(directory, "directory");
         Objects.requireNonNull(plan, "plan");
         Objects.requireNonNull(headerBytes, "headerBytes");
-        Path file = Files.createTempFile(directory, ".qzshards-", ".tmp");
+        club.heiqi.qz_architect.blueprint.io.TemporaryFileLease lease =
+            club.heiqi.qz_architect.blueprint.io.TemporaryFileLease.create(directory);
+        RandomAccessFile handle = null;
         try {
-            RandomAccessFile handle = new RandomAccessFile(file.toFile(), "rw");
+            handle = new RandomAccessFile(lease.path().toFile(), "rw");
             MessageDigest digest = sha256();
             // 整份档案摘要 = header + 全部 cell 字节：接收侧拿到的是这两段拼起来的 .qzbp 字节，
             // 摘要若不含 header，客户端「到齐后整体校验」在真实链路上永远失败。此前只 update cell 字节，
             // 第 67 路的端到端用例（真保留件 → 编排 → 解码器）实测到这条必然失败。
             digest.update(headerBytes, 0, headerBytes.length);
-            return new ShardStore(plan, file, handle, digest, headerBytes.clone());
+            return new ShardStore(plan, lease, handle, digest, headerBytes.clone());
         } catch (IOException | RuntimeException failure) {
-            Files.deleteIfExists(file);
+            try {
+                if (handle != null) handle.close();
+                lease.close();
+            } catch (IOException cleanup) { failure.addSuppressed(cleanup); }
             throw failure;
         }
     }
@@ -210,7 +217,8 @@ public final class ShardStore implements Closeable {
         if (cleanupComplete) return;
         closed = true;
         handle.close();
-        Files.deleteIfExists(file);
+        // 数据句柄关闭后，删除失败可经持久归属记录交接，不再依赖作业继续存在。
+        lease.close();
         cleanupComplete = true;
     }
 

@@ -5,7 +5,7 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 
-import club.heiqi.qz_architect.blueprint.projection.MaterialKey;
+import club.heiqi.qz_architect.blueprint.projection.MaterialIdentity;
 
 /** 已退款的单身份诊断事实；不是账本、恢复输入或退款资格。只在可靠结果发布后编码。 */
 final class RefundObservation {
@@ -15,7 +15,7 @@ final class RefundObservation {
     final long projectionId, runId, receiptId, time, sequence;
     final int epoch, dimension;
     final int[] coordinates;
-    final MaterialKey material;
+    final MaterialIdentity material;
     final long amount;
     final String summary;
     final String actualBlock;
@@ -33,7 +33,7 @@ final class RefundObservation {
     }
 
     RefundObservation(String eventId, long projectionId, int epoch, long runId, long receiptId,
-        int dimension, int[] coordinates, MaterialKey material, long amount, String summary,
+        int dimension, int[] coordinates, MaterialIdentity material, long amount, String summary,
         long time, long sequence, String actualBlock, Integer actualMetadata) {
         this.eventId = eventId;
         this.projectionId = projectionId;
@@ -65,11 +65,9 @@ final class RefundObservation {
             out.raw(",\"partner\":[" + coordinates[3] + "," + coordinates[4] + "," + coordinates[5] + "]");
         }
         out.raw(",\"item\":");
-        out.string(material.getName(), 256);
-        out.raw(",\"damage\":" + material.getDamage() + ",\"identityDigest\":");
-        out.string(digest(material.getName(), Integer.toString(material.getDamage()), material.getNbtFingerprint()), 64);
-        out.raw(",\"nbtIdentityDigest\":");
-        out.string(digest(material.getNbtFingerprint()), 64);
+        out.string(material.getType().toString(), 256);
+        out.raw(",\"identityDigest\":");
+        out.string(digest(java.util.Base64.getEncoder().encodeToString(material.encode())), 64);
         out.raw(",\"amount\":" + amount + ",\"summary\":");
         out.string(stateSummary(), MAX_SUMMARY_BYTES);
         out.raw(",\"time\":" + time + ",\"sequence\":" + sequence + "}\n");

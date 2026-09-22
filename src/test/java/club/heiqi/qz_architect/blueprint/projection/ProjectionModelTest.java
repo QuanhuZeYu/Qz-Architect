@@ -39,12 +39,12 @@ public class ProjectionModelTest {
     @Test
     public void bufferAccumulatesByDistinctIdentity() {
         MaterialBuffer buffer = new MaterialBuffer();
-        buffer.deposit(new MaterialKey("minecraft:stone", 0, null), 3L);
-        buffer.deposit(new MaterialKey("minecraft:stone", 0, null), 4L);
-        buffer.deposit(new MaterialKey("minecraft:stone", 3, null), 1L);
+        buffer.deposit(club.heiqi.qz_architect.integration.minecraft.MaterialTestValues.identity("minecraft:stone", 0, null), 3L);
+        buffer.deposit(club.heiqi.qz_architect.integration.minecraft.MaterialTestValues.identity("minecraft:stone", 0, null), 4L);
+        buffer.deposit(club.heiqi.qz_architect.integration.minecraft.MaterialTestValues.identity("minecraft:stone", 3, null), 1L);
 
-        assertEquals(7L, buffer.amountOf(new MaterialKey("minecraft:stone", 0, null)));
-        assertEquals(1L, buffer.amountOf(new MaterialKey("minecraft:stone", 3, null)));
+        assertEquals(7L, buffer.amountOf(club.heiqi.qz_architect.integration.minecraft.MaterialTestValues.identity("minecraft:stone", 0, null)));
+        assertEquals(1L, buffer.amountOf(club.heiqi.qz_architect.integration.minecraft.MaterialTestValues.identity("minecraft:stone", 3, null)));
         assertEquals(2, buffer.size());
     }
 
@@ -56,7 +56,7 @@ public class ProjectionModelTest {
     @Test
     public void withdrawIsAllOrNothing() {
         MaterialBuffer buffer = new MaterialBuffer();
-        MaterialKey stone = new MaterialKey("minecraft:stone", 0, null);
+        MaterialIdentity stone = club.heiqi.qz_architect.integration.minecraft.MaterialTestValues.identity("minecraft:stone", 0, null);
         buffer.deposit(stone, 5L);
 
         assertFalse(buffer.withdraw(stone, 6L));
@@ -70,7 +70,7 @@ public class ProjectionModelTest {
     @Test
     public void bufferRejectsNonPositiveAmounts() {
         MaterialBuffer buffer = new MaterialBuffer();
-        MaterialKey stone = new MaterialKey("minecraft:stone", 0, null);
+        MaterialIdentity stone = club.heiqi.qz_architect.integration.minecraft.MaterialTestValues.identity("minecraft:stone", 0, null);
         assertThrows(IllegalArgumentException.class, () -> buffer.deposit(stone, 0L));
         assertThrows(IllegalArgumentException.class, () -> buffer.deposit(stone, -1L));
         buffer.deposit(stone, 1L);
@@ -85,9 +85,9 @@ public class ProjectionModelTest {
      */
     @Test
     public void materialIdentitySeparatesNbtFingerprints() {
-        MaterialKey plain = new MaterialKey("minecraft:chest", 0, null);
-        MaterialKey first = new MaterialKey("minecraft:chest", 0, "{Items:[1]}");
-        MaterialKey second = new MaterialKey("minecraft:chest", 0, "{Items:[2]}");
+        MaterialIdentity plain = club.heiqi.qz_architect.integration.minecraft.MaterialTestValues.identity("minecraft:chest", 0, null);
+        MaterialIdentity first = club.heiqi.qz_architect.integration.minecraft.MaterialTestValues.identity("minecraft:chest", 0, "{Items:[1]}");
+        MaterialIdentity second = club.heiqi.qz_architect.integration.minecraft.MaterialTestValues.identity("minecraft:chest", 0, "{Items:[2]}");
 
         assertFalse(plain.equals(first));
         assertFalse(first.equals(second));
@@ -103,26 +103,26 @@ public class ProjectionModelTest {
     @Test
     public void manifestCommitsEachPrefixOnceAndResetsTheEntireGeneration() throws Exception {
         Projection projection = sample();
-        MaterialKey stone = new MaterialKey("minecraft:stone", 0, null);
-        MaterialKey dirt = new MaterialKey("minecraft:dirt", 0, null);
+        MaterialIdentity stone = club.heiqi.qz_architect.integration.minecraft.MaterialTestValues.identity("minecraft:stone", 0, null);
+        MaterialIdentity dirt = club.heiqi.qz_architect.integration.minecraft.MaterialTestValues.identity("minecraft:dirt", 0, null);
         projection.getBuffer().deposit(stone, 40L);
         projection.setSuppliedTotals(java.util.Collections.singletonMap(stone, Long.valueOf(80L)));
         long old = projection.beginBudget("first", 10L);
-        assertTrue(projection.advanceBudget(old, 0L, 4L, java.util.Collections.singletonMap(stone, 6L)));
-        assertFalse(projection.advanceBudget(old, 0L, 4L, java.util.Collections.singletonMap(stone, 6L)));
+        assertTrue(projection.advanceBudget(old, 0L, 4L,club.heiqi.qz_architect.integration.minecraft.MaterialTestValues.requirements(java.util.Collections.singletonMap(stone, 6L))));
+        assertFalse(projection.advanceBudget(old, 0L, 4L,club.heiqi.qz_architect.integration.minecraft.MaterialTestValues.requirements(java.util.Collections.singletonMap(stone, 6L))));
         Projection resumed = ProjectionCodec.decode(ProjectionCodec.encode(projection));
-        assertFalse(resumed.advanceBudget(old, 0L, 4L, java.util.Collections.singletonMap(stone, 6L)));
-        assertTrue(resumed.advanceBudget(old, 4L, 10L, java.util.Collections.singletonMap(stone, 4L)));
-        assertEquals(10L, resumed.getManifest().needOf(stone));
+        assertFalse(resumed.advanceBudget(old, 0L, 4L,club.heiqi.qz_architect.integration.minecraft.MaterialTestValues.requirements(java.util.Collections.singletonMap(stone, 6L))));
+        assertTrue(resumed.advanceBudget(old, 4L, 10L,club.heiqi.qz_architect.integration.minecraft.MaterialTestValues.requirements(java.util.Collections.singletonMap(stone, 4L))));
+        assertEquals(10L, resumed.getManifest().needOf(club.heiqi.qz_architect.integration.minecraft.MaterialTestValues.requirement(stone)));
         assertEquals(BudgetStatus.VALID, resumed.getBudget().getStatus());
         long next = resumed.beginBudget("second", 10L);
         assertTrue(resumed.getManifest().isEmpty());
         assertEquals(0L, resumed.getBudget().getScannedPrefix());
-        assertFalse(resumed.advanceBudget(old, 4L, 10L, java.util.Collections.singletonMap(stone, 4L)));
+        assertFalse(resumed.advanceBudget(old, 4L, 10L,club.heiqi.qz_architect.integration.minecraft.MaterialTestValues.requirements(java.util.Collections.singletonMap(stone, 4L))));
         assertFalse(resumed.failBudget(old, 4L));
-        assertTrue(resumed.advanceBudget(next, 0L, 10L, java.util.Collections.singletonMap(dirt, 2L)));
-        assertEquals(0L, resumed.getManifest().needOf(stone));
-        assertEquals(2L, resumed.getManifest().needOf(dirt));
+        assertTrue(resumed.advanceBudget(next, 0L, 10L,club.heiqi.qz_architect.integration.minecraft.MaterialTestValues.requirements(java.util.Collections.singletonMap(dirt, 2L))));
+        assertEquals(0L, resumed.getManifest().needOf(club.heiqi.qz_architect.integration.minecraft.MaterialTestValues.requirement(stone)));
+        assertEquals(2L, resumed.getManifest().needOf(club.heiqi.qz_architect.integration.minecraft.MaterialTestValues.requirement(dirt)));
         assertEquals(40L, resumed.getBuffer().amountOf(stone));
         assertEquals(Long.valueOf(80L), resumed.getSuppliedTotals().get(stone));
     }
@@ -131,26 +131,24 @@ public class ProjectionModelTest {
     @Test
     public void manifestRejectsInvalidOrOverflowingSlicesAtomically() {
         Projection projection = sample();
-        MaterialKey stone = new MaterialKey("minecraft:stone", 0, null);
-        MaterialKey dirt = new MaterialKey("minecraft:dirt", 0, null);
+        MaterialIdentity stone = club.heiqi.qz_architect.integration.minecraft.MaterialTestValues.identity("minecraft:stone", 0, null);
+        MaterialIdentity dirt = club.heiqi.qz_architect.integration.minecraft.MaterialTestValues.identity("minecraft:dirt", 0, null);
         long generation = projection.beginBudget("overflow", 10L);
-        assertTrue(projection.advanceBudget(generation, 0L, 1L,
-            java.util.Collections.singletonMap(stone, Long.MAX_VALUE)));
-        java.util.Map<MaterialKey, Long> slice = new java.util.LinkedHashMap<MaterialKey, Long>();
+        assertTrue(projection.advanceBudget(generation, 0L, 1L,club.heiqi.qz_architect.integration.minecraft.MaterialTestValues.requirements(java.util.Collections.singletonMap(stone, Long.MAX_VALUE))));
+        java.util.Map<MaterialIdentity, Long> slice = new java.util.LinkedHashMap<MaterialIdentity, Long>();
         slice.put(dirt, 2L);
         slice.put(stone, 1L);
-        assertThrows(ArithmeticException.class, () -> projection.advanceBudget(generation, 1L, 2L, slice));
-        assertEquals(0L, projection.getManifest().needOf(dirt));
-        assertEquals(Long.MAX_VALUE, projection.getManifest().needOf(stone));
+        assertThrows(ArithmeticException.class, () -> projection.advanceBudget(generation, 1L, 2L,club.heiqi.qz_architect.integration.minecraft.MaterialTestValues.requirements(slice)));
+        assertEquals(0L, projection.getManifest().needOf(club.heiqi.qz_architect.integration.minecraft.MaterialTestValues.requirement(dirt)));
+        assertEquals(Long.MAX_VALUE, projection.getManifest().needOf(club.heiqi.qz_architect.integration.minecraft.MaterialTestValues.requirement(stone)));
         assertEquals(1L, projection.getBudget().getScannedPrefix());
         for (long amount : new long[] { 0L, -1L }) {
-            assertThrows(IllegalArgumentException.class, () -> projection.advanceBudget(generation, 1L, 2L,
-                java.util.Collections.singletonMap(dirt, amount)));
+            assertThrows(IllegalArgumentException.class, () -> projection.advanceBudget(generation, 1L, 2L,club.heiqi.qz_architect.integration.minecraft.MaterialTestValues.requirements(java.util.Collections.singletonMap(dirt, amount))));
         }
-        assertThrows(IllegalArgumentException.class, () -> projection.advanceBudget(generation, 1L, 1L, slice));
-        assertThrows(IllegalArgumentException.class, () -> projection.advanceBudget(generation, 1L, 11L, slice));
+        assertThrows(IllegalArgumentException.class, () -> projection.advanceBudget(generation, 1L, 1L,club.heiqi.qz_architect.integration.minecraft.MaterialTestValues.requirements(slice)));
+        assertThrows(IllegalArgumentException.class, () -> projection.advanceBudget(generation, 1L, 11L,club.heiqi.qz_architect.integration.minecraft.MaterialTestValues.requirements(slice)));
         assertTrue(projection.failBudget(generation, 1L));
-        assertFalse(projection.advanceBudget(generation, 1L, 2L, java.util.Collections.singletonMap(dirt, 2L)));
+        assertFalse(projection.advanceBudget(generation, 1L, 2L,club.heiqi.qz_architect.integration.minecraft.MaterialTestValues.requirements(java.util.Collections.singletonMap(dirt, 2L))));
         assertEquals(1L, projection.getBudget().getScannedPrefix());
         assertEquals(BudgetStatus.FAILED, projection.getBudget().getStatus());
     }
@@ -160,8 +158,7 @@ public class ProjectionModelTest {
     public void undecodableBlueprintFailureHasNoFabricatedVolume() throws Exception {
         Projection projection = sample();
         long old = projection.beginBudget("before-error", 10L);
-        assertTrue(projection.advanceBudget(old, 0L, 4L,
-            java.util.Collections.singletonMap(new MaterialKey("minecraft:stone", 0, null), 5L)));
+        assertTrue(projection.advanceBudget(old, 0L, 4L,club.heiqi.qz_architect.integration.minecraft.MaterialTestValues.requirements(java.util.Collections.singletonMap(club.heiqi.qz_architect.integration.minecraft.MaterialTestValues.identity("minecraft:stone", 0, null), 5L))));
         long failed = projection.failBudget("decode-error");
         Projection decoded = ProjectionCodec.decode(ProjectionCodec.encode(projection));
         assertTrue(failed > old);
@@ -183,13 +180,13 @@ public class ProjectionModelTest {
         projection.setState(ProjectionState.BUILDING);
         projection.setProgress(128L, 4096L);
         projection.setLastBatchId(99L);
-        projection.getBuffer().deposit(new MaterialKey("minecraft:stone", 0, null), 64L);
-        projection.getBuffer().deposit(new MaterialKey("minecraft:chest", 3, "{Items:[]}"), 2L);
+        projection.getBuffer().deposit(club.heiqi.qz_architect.integration.minecraft.MaterialTestValues.identity("minecraft:stone", 0, null), 64L);
+        projection.getBuffer().deposit(club.heiqi.qz_architect.integration.minecraft.MaterialTestValues.identity("minecraft:chest", 3, "{Items:[]}"), 2L);
         long generation = projection.beginBudget("roundtrip", 4096L);
-        java.util.Map<MaterialKey, Long> needs = new java.util.LinkedHashMap<MaterialKey, Long>();
-        needs.put(new MaterialKey("minecraft:stone", 0, null), 128L);
-        needs.put(new MaterialKey("minecraft:chest", 3, "{Items:[]}"), 4L);
-        projection.advanceBudget(generation, 0L, 4096L, needs);
+        java.util.Map<MaterialIdentity, Long> needs = new java.util.LinkedHashMap<MaterialIdentity, Long>();
+        needs.put(club.heiqi.qz_architect.integration.minecraft.MaterialTestValues.identity("minecraft:stone", 0, null), 128L);
+        needs.put(club.heiqi.qz_architect.integration.minecraft.MaterialTestValues.identity("minecraft:chest", 3, "{Items:[]}"), 4L);
+        projection.advanceBudget(generation, 0L, 4096L,club.heiqi.qz_architect.integration.minecraft.MaterialTestValues.requirements(needs));
 
         Projection decoded = ProjectionCodec.decode(ProjectionCodec.encode(projection));
 
@@ -210,11 +207,11 @@ public class ProjectionModelTest {
         assertEquals(4096L, decoded.getTotal());
         assertEquals(99L, decoded.getLastBatchId());
         assertArrayEquals(QZBP, decoded.getQzbp());
-        assertEquals(64L, decoded.getBuffer().amountOf(new MaterialKey("minecraft:stone", 0, null)));
-        assertEquals(2L, decoded.getBuffer().amountOf(new MaterialKey("minecraft:chest", 3, "{Items:[]}")));
+        assertEquals(64L, decoded.getBuffer().amountOf(club.heiqi.qz_architect.integration.minecraft.MaterialTestValues.identity("minecraft:stone", 0, null)));
+        assertEquals(2L, decoded.getBuffer().amountOf(club.heiqi.qz_architect.integration.minecraft.MaterialTestValues.identity("minecraft:chest", 3, "{Items:[]}")));
         assertEquals("材料清单必须逐条往返（玩家重登后要看需要什么）",
-            128L, decoded.getManifest().needOf(new MaterialKey("minecraft:stone", 0, null)));
-        assertEquals(4L, decoded.getManifest().needOf(new MaterialKey("minecraft:chest", 3, "{Items:[]}")));
+            128L, decoded.getManifest().needOf(club.heiqi.qz_architect.integration.minecraft.MaterialTestValues.requirement(club.heiqi.qz_architect.integration.minecraft.MaterialTestValues.identity("minecraft:stone", 0, null))));
+        assertEquals(4L, decoded.getManifest().needOf(club.heiqi.qz_architect.integration.minecraft.MaterialTestValues.requirement(club.heiqi.qz_architect.integration.minecraft.MaterialTestValues.identity("minecraft:chest", 3, "{Items:[]}"))));
         assertEquals(2, decoded.getManifest().size());
     }
 
@@ -308,14 +305,13 @@ public class ProjectionModelTest {
      * 身份加载——文件既不抛异常也不被隔离，资产降级没有任何痕迹。</p>
      */
     @Test
-    public void codecRejectsAnInvalidMaterialFingerprintFlag() throws Exception {
+    public void codecRejectsAnInvalidMaterialIdentityLength() throws Exception {
         Projection projection = sample();
-        projection.getBuffer().deposit(new MaterialKey("minecraft:stone", 0, null), 1L);
+        projection.getBuffer().deposit(club.heiqi.qz_architect.integration.minecraft.MaterialTestValues.identity("minecraft:stone", 0, null), 1L);
         byte[] encoded = ProjectionCodec.encode(projection);
 
-        int flagAt = fingerprintFlagOffset(encoded);
-        assertEquals("前置：该偏移处应当是合法的 0", 0, encoded[flagAt]);
-        encoded[flagAt] = 7;
+        int identityAt = fieldOffsets(encoded).get("buffer").intValue() + 4;
+        java.nio.ByteBuffer.wrap(encoded).putInt(identityAt,Integer.MAX_VALUE);
 
         assertThrows(IOException.class, () -> ProjectionCodec.decode(encoded));
     }
@@ -385,24 +381,6 @@ public class ProjectionModelTest {
         return ((data[at] & 0xFF) << 8) | (data[at + 1] & 0xFF);
     }
 
-    /** 按存档布局定位「第一条容器条目的指纹标志位」（布局即契约，见 {@link #versionZeroFile()}）。 */
-    private static int fingerprintFlagOffset(byte[] encoded) {
-        int at = 4 + 1 + 8;
-        at += 2 + "00000000-0000-0000-0000-0000000000aa".length();
-        at += 2 + "Tester".length();
-        at += 4 * 4;
-        // VERSION 2 起：世界范围段写在 origin 之后、变换矩阵之前（标志位 + 6 个 int，长度恒定）
-        at += 1 + 6 * 4;
-        at += 9;
-        at += 2; // v3 层序只保存 axis / direction，不带裁域字段
-        at += 1 + 1 + 1;
-        at += 8 * 4;
-        at += 4;
-        int nameLength = ((encoded[at] & 0xFF) << 8) | (encoded[at + 1] & 0xFF);
-        at += 2 + nameLength + 4;
-        return at;
-    }
-
     /** 状态码是持久化契约：显式映射、可逆，且不由枚举声明顺序决定。 */
     @Test
     public void stateCodesRoundTrip() throws Exception {
@@ -415,8 +393,8 @@ public class ProjectionModelTest {
     /** v3 必须完整保留将来供料、预算与终结所需的责任，不把 S 夹到 M。 */
     @Test
     public void futureAssetFieldsRoundTripWithoutClampingSupplyToBudget() throws Exception {
-        MaterialKey stone = new MaterialKey("minecraft:stone", 0, null);
-        MaterialKey chest = new MaterialKey("minecraft:chest", 0, "{Items:[]}");
+        MaterialIdentity stone = club.heiqi.qz_architect.integration.minecraft.MaterialTestValues.identity("minecraft:stone", 0, null);
+        MaterialIdentity chest = club.heiqi.qz_architect.integration.minecraft.MaterialTestValues.identity("minecraft:chest", 0, "{Items:[]}");
         for (BudgetStatus status : BudgetStatus.values()) {
             Projection projection = sample();
             projection.setState(ProjectionState.CLOSING);
@@ -430,8 +408,7 @@ public class ProjectionModelTest {
                 java.util.Collections.singletonMap(chest, Long.valueOf(20L)));
             if (status != BudgetStatus.UNKNOWN) {
                 long generation = projection.beginBudget("qzbp/transform/policy/environment", 100L);
-                projection.advanceBudget(generation, 0L, status == BudgetStatus.VALID ? 100L : 12L,
-                    java.util.Collections.singletonMap(stone, 60L));
+                projection.advanceBudget(generation, 0L, status == BudgetStatus.VALID ? 100L : 12L,club.heiqi.qz_architect.integration.minecraft.MaterialTestValues.requirements(java.util.Collections.singletonMap(stone, 60L)));
                 if (status == BudgetStatus.FAILED) {
                     projection.failBudget(generation, 12L);
                 }
@@ -439,7 +416,7 @@ public class ProjectionModelTest {
 
             Projection decoded = ProjectionCodec.decode(ProjectionCodec.encode(projection));
             assertEquals(projection.getSuppliedTotals(), decoded.getSuppliedTotals());
-            assertEquals(status == BudgetStatus.UNKNOWN ? 0L : 60L, decoded.getManifest().needOf(stone));
+            assertEquals(status == BudgetStatus.UNKNOWN ? 0L : 60L, decoded.getManifest().needOf(club.heiqi.qz_architect.integration.minecraft.MaterialTestValues.requirement(stone)));
             assertEquals(17L, decoded.getBuffer().amountOf(chest));
             assertEquals(31L, decoded.getLastSupplyRequestId());
             assertEquals(47L, decoded.getLastBuildRequestId());
@@ -462,7 +439,7 @@ public class ProjectionModelTest {
         Projection projection = new Projection(2L, "owner", "Owner", 0, 0, 0, 0,
             OrthogonalTransform.identity(), null, PlacementMode.STRICT, false, QZBP, 0L);
         long generation = projection.beginBudget("free-blueprint", 8L);
-        projection.advanceBudget(generation, 0L, 8L, java.util.Collections.<MaterialKey, Long>emptyMap());
+        projection.advanceBudget(generation, 0L, 8L,club.heiqi.qz_architect.integration.minecraft.MaterialTestValues.requirements(java.util.Collections.<MaterialIdentity, Long>emptyMap()));
         Projection decoded = ProjectionCodec.decode(ProjectionCodec.encode(projection));
         assertEquals(LayerOrder.DEFAULT, decoded.getLayer());
         assertEquals(1, decoded.getLayer().getAxis());
@@ -584,9 +561,9 @@ public class ProjectionModelTest {
         int tail = offsets.get("supplied").intValue();
         output.write(encoded, tail, encoded.length - tail);
         Projection decoded = ProjectionCodec.decode(bytes.toByteArray());
-        MaterialKey stone = new MaterialKey("minecraft:stone", 0, null);
+        MaterialIdentity stone = club.heiqi.qz_architect.integration.minecraft.MaterialTestValues.identity("minecraft:stone", 0, null);
         assertEquals(BudgetStatus.UNKNOWN, decoded.getBudget().getStatus());
-        assertEquals(60L, decoded.getManifest().needOf(stone));
+        assertEquals(60L, decoded.getManifest().needOf(club.heiqi.qz_architect.integration.minecraft.MaterialTestValues.requirement(stone)));
         assertEquals(40L, decoded.getBuffer().amountOf(stone));
         decoded.beginBudget("fresh", 100L);
         assertTrue(decoded.getManifest().isEmpty());
@@ -638,10 +615,10 @@ public class ProjectionModelTest {
 
     private static Projection assetSample() {
         Projection projection = sample();
-        MaterialKey stone = new MaterialKey("minecraft:stone", 0, null);
+        MaterialIdentity stone = club.heiqi.qz_architect.integration.minecraft.MaterialTestValues.identity("minecraft:stone", 0, null);
         projection.getBuffer().deposit(stone, 40L);
         long generation = projection.beginBudget("identity", 100L);
-        projection.advanceBudget(generation, 0L, 12L, java.util.Collections.singletonMap(stone, 60L));
+        projection.advanceBudget(generation, 0L, 12L,club.heiqi.qz_architect.integration.minecraft.MaterialTestValues.requirements(java.util.Collections.singletonMap(stone, 60L)));
         projection.setSuppliedTotals(java.util.Collections.singletonMap(stone, Long.valueOf(80L)));
         projection.setClosing("00000000-0000-0000-0000-0000000000bb", 5L,
             java.util.Collections.singletonMap(stone, Long.valueOf(40L)));
@@ -696,10 +673,11 @@ public class ProjectionModelTest {
         offsets.put(table, Integer.valueOf(encoded.length - input.available()));
         int count = input.readInt();
         for (int index = 0; index < count; index++) {
-            skipText(input);
-            input.readInt();
-            if (input.readUnsignedByte() == 1) {
-                skipText(input);
+            if ("manifest".equals(table)) input.readUnsignedByte();
+            input.skipBytes(input.readInt());
+            if ("manifest".equals(table)) {
+                int components = input.readInt();
+                for (int n = 0; n < components; n++) skipText(input);
             }
             input.readLong();
         }

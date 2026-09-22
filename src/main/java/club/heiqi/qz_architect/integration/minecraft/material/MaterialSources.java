@@ -6,7 +6,7 @@ import java.util.Map;
 import java.util.Objects;
 
 import club.heiqi.qz_architect.blueprint.adapter.AdapterRegistry;
-import club.heiqi.qz_architect.blueprint.projection.MaterialKey;
+import club.heiqi.qz_architect.blueprint.projection.MaterialRequirement;
 import club.heiqi.qz_architect.integration.minecraft.PlacementModeAdapter;
 import net.minecraft.entity.player.EntityPlayerMP;
 
@@ -64,17 +64,17 @@ public final class MaterialSources {
      * @return 托管凭据；<b>无人接管时返回 null</b>（调用方回落默认物品栏语义）
      */
     public static PlacementModeAdapter.Escrow provide(
-        EntityPlayerMP player, Map<MaterialKey, Long> missing) {
-        Map<MaterialKey, Long> copy = new LinkedHashMap<MaterialKey, Long>();
-        for (Map.Entry<MaterialKey, Long> entry : Objects.requireNonNull(missing, "missing").entrySet()) {
-            MaterialKey key = Objects.requireNonNull(entry.getKey(), "material key");
+        EntityPlayerMP player, Map<MaterialRequirement, Long> missing) {
+        Map<MaterialRequirement, Long> copy = new LinkedHashMap<MaterialRequirement, Long>();
+        for (Map.Entry<MaterialRequirement, Long> entry : Objects.requireNonNull(missing, "missing").entrySet()) {
+            MaterialRequirement key = Objects.requireNonNull(entry.getKey(), "material key");
             Long amount = Objects.requireNonNull(entry.getValue(), "material amount");
             if (amount.longValue() <= 0L) {
                 throw new IllegalArgumentException("Missing material amount must be positive");
             }
             copy.put(key, amount);
         }
-        Map<MaterialKey, Long> requested = Collections.unmodifiableMap(copy);
+        Map<MaterialRequirement, Long> requested = Collections.unmodifiableMap(copy);
         for (MaterialSourceAdapter source : REGISTRY.fallbacks()) {
             PlacementModeAdapter.Escrow provided = source.provide(player, requested);
             if (provided != null) {
