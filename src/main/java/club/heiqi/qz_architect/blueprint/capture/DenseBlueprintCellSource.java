@@ -65,6 +65,16 @@ public final class DenseBlueprintCellSource implements CellSource {
         return new CellCapture(new CaptureWorkPlan(header).slice(cellIndex), inputLimit);
     }
 
+    /**
+     * 活观察的异步读取边界（§6.5 观察阶段）：与本来源同一个 {@link LocalContentSource}，
+     * 观察回执经 owner 邮箱投递（值为封闭不可变 {@link ObservationResult}）。消费方按
+     * {@link CellCapture#nextX()} 的位置发请求、用 {@link CellCapture#accept} 落累积。
+     */
+    public LocalCaptureReadPort observationPort(
+        club.heiqi.qz_architect.blueprint.execution.OwnerMailbox mailbox) {
+        return new LocalCaptureReadPort(source, mailbox);
+    }
+
     public final class CellCapture {
         private final club.heiqi.qz_architect.blueprint.execution.WorkSlice slice;
         private final List<BlueprintState> palette = new ArrayList<BlueprintState>();
@@ -88,13 +98,43 @@ public final class DenseBlueprintCellSource implements CellSource {
 
         /** 一次最多观察一个位置；只在本格完整校验后前移游标，失败由作业弃置累积。 */
         public void advance() throws IOException {
+            BlueprintContent content = null;
+            if (nextNeedsObservation()) {
+                content = Objects.requireNonNull(
+                    source.readContent(nextX(), nextY(), nextZ()), "content source result");
+            }
+            accept(content);
+        }
+
+        /** 下一观察位置的局部 X（与 {@link #accept} 成对）。 */
+        public long nextX() {
+            return slice.minX() + (index % CubicCell.EDGE);
+        }
+
+        /** 下一观察位置的局部 Y。 */
+        public long nextY() {
+            return slice.minY() + (index / CubicCell.EDGE / CubicCell.EDGE);
+        }
+
+        /** 下一观察位置的局部 Z。 */
+        public long nextZ() {
+            return slice.minZ() + (index / CubicCell.EDGE % CubicCell.EDGE);
+        }
+
+        /** 下一位置是否值得观察（域外位置不读世界、按空气推进）。 */
+        public boolean nextNeedsObservation() {
+            return !isComplete()
+                && nextX() <= slice.maxX() && nextY() <= slice.maxY() && nextZ() <= slice.maxZ();
+        }
+
+        /**
+         * 消费一个观察结果并前移游标（恰一位置）：{@code content} 为 null 表示域外位置。
+         * 经 {@link CaptureReadPort} 取得的结果必须对应 {@code nextX/nextY/nextZ} 的位置——
+         * 观察与累积同在 owner 域，封闭不可变内容不外泄活对象（§6.5 观察阶段）。
+         */
+        public void accept(BlueprintContent content) throws IOException {
             if (isComplete()) throw new IllegalStateException("Cell capture is complete");
-            int localX = index % CubicCell.EDGE;
-            int localZ = index / CubicCell.EDGE % CubicCell.EDGE;
-            int localY = index / CubicCell.EDGE / CubicCell.EDGE;
-            long x = slice.minX() + localX, y = slice.minY() + localY, z = slice.minZ() + localZ;
-            if (x <= slice.maxX() && y <= slice.maxY() && z <= slice.maxZ()) {
-                BlueprintContent content = Objects.requireNonNull(source.readContent(x, y, z), "content source result");
+            if (content != null) {
                 BlueprintState state = content.getState();
                 if (!state.isEmpty()) {
                     policy.requireComponentCount(content.getComponentCount());

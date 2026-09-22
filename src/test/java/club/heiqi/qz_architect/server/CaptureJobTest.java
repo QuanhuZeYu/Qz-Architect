@@ -740,6 +740,19 @@ public class CaptureJobTest {
             job.step(PlacementJobTest.tickBudget()).kind());
     }
 
+    /** 观察失败必须响亮归因（经 CaptureReadPort 回执逐位携带），不吞成空气或空 cell。 */
+    @Test
+    public void observationFailureIsLoud() throws Exception {
+        StubEnvironment environment = new StubEnvironment();
+        Recorder recorder = new Recorder();
+        CaptureJob job = new CaptureJob(request(16), 64, () -> false, recorder, environment);
+        environment.afterSourceRead = () -> {
+            throw new IllegalStateException("injected observation failure");
+        };
+        drive(job);
+        assertEquals("观察失败必须按捕获失败收口", JobState.Lifecycle.FAILED, job.stage());
+    }
+
     /** board 面的捕获工厂：测试工厂用与纯值同选区的协议请求；生产翻译属宿主授权入口职责。 */
     private static BlueprintJobBoard captureBoard(Recorder recorder, StubEnvironment environment) {
         return new BlueprintJobBoard(1, new BlueprintJobBoard.JobFactory() {

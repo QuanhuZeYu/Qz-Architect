@@ -11,6 +11,13 @@ import java.util.Set;
 
 import club.heiqi.qz_architect.QzArchitect;
 import club.heiqi.qz_architect.blueprint.capture.DenseBlueprintCellSource;
+import club.heiqi.qz_architect.blueprint.capture.LocalCaptureReadPort;
+import club.heiqi.qz_architect.blueprint.capture.ObservationResult;
+import club.heiqi.qz_architect.blueprint.execution.OwnerMailbox;
+import club.heiqi.qz_architect.blueprint.execution.PendingRead;
+import club.heiqi.qz_architect.blueprint.execution.ReadResult;
+import club.heiqi.qz_architect.blueprint.model.BlueprintContent;
+import club.heiqi.qz_architect.blueprint.placement.RegionBounds;
 import club.heiqi.qz_architect.blueprint.capture.CaptureWorkPlan;
 import club.heiqi.qz_architect.blueprint.execution.BlueprintWorkRunner;
 import club.heiqi.qz_architect.blueprint.execution.ExecutionBudget;
@@ -317,6 +324,15 @@ public final class ServerBlueprintCaptureManager {
         private final DenseBlueprintCellSource source;
         private final BlueprintWorkRunner runner;
         private DenseBlueprintCellSource.CellCapture cellCapture;
+        /** 活观察边界（§6.5 观察阶段）：位置观察经 ReadTicket 责任边界回执，不在观察栈外裸读世界。 */
+        private final LocalCaptureReadPort observations;
+        private final OwnerMailbox observationMailbox;
+        /** 观察只读授权作用域（＝本次捕获选区）；越界位置不发请求，由累积按空气推进。 */
+        private final RegionBounds observationScope;
+        private PendingRead pendingObservation;
+        /** 到达的观察回执（恰一消费）：封闭不可变值与失败二选一。 */
+        private ObservationResult observed;
+        private Throwable observationFailure;
         private final StageExecutor.Session stages;
         private final StageExecutor.StoreLease storeLease;
         private final String rulesStamp;
@@ -381,6 +397,12 @@ public final class ServerBlueprintCaptureManager {
                 request.getOriginZ());
             // 采集口径由端口给出（平台侧＝创建扩展点；第三方可接管、无人接管才回落内置实现）
             source = environment.source(header);
+            observationMailbox = new OwnerMailbox();
+            observations = source.observationPort(observationMailbox);
+            observationScope = RegionBounds.at(request.getMinX(), request.getMinY(), request.getMinZ(),
+                request.getMaxX() - request.getMinX() + 1L,
+                request.getMaxY() - request.getMinY() + 1L,
+                request.getMaxZ() - request.getMinZ() + 1L);
             rulesStamp = environment.rulesStamp();
             encodingPolicy = ServerPlacementConfig.decodePolicy();
             runner = new BlueprintWorkRunner(new CaptureWorkPlan(header), new CaptureOperation());
@@ -520,6 +542,44 @@ public final class ServerBlueprintCaptureManager {
             return WorkAdvance.advanced();
         }
 
+        /** 下一位置的观察请求（域内）：回执经 owner 邮箱恰一次交付给 {@link #consumeObservation}。 */
+        private void requestNextObservation() {
+            final long x = cellCapture.nextX(), y = cellCapture.nextY(), z = cellCapture.nextZ();
+            pendingObservation = observations.request(x, y, z, observationScope, result -> {
+                if (result.kind() == ReadResult.Kind.SUCCEEDED) {
+                    observed = result.value();
+                } else if (result.kind() == ReadResult.Kind.FAILED) {
+                    observationFailure = result.failure();
+                } else {
+                    observationFailure = new IOException("Capture observation was cancelled");
+                }
+            });
+        }
+
+        /** 排空观察回执并恰一消费进累积；观察失败响亮上抛（不吞成空气、不当空 cell）。 */
+        private boolean consumeObservation() throws IOException {
+            observationMailbox.drain(16);
+            if (observationFailure != null) {
+                Throwable failure = observationFailure;
+                observationFailure = null;
+                throw failure instanceof IOException ? (IOException) failure
+                    : new IOException("Could not observe capture position", failure);
+            }
+            if (observed == null) {
+                return false;
+            }
+            BlueprintContent content = observed.content();
+            try {
+                observed.close();
+            } catch (Exception leaseFailure) {
+                throw new IOException("Could not release the observation lease", leaseFailure);
+            }
+            observed = null;
+            pendingObservation = null;
+            cellCapture.accept(content);
+            return true;
+        }
+
         private final class CaptureOperation implements WorkOperation {
             @Override public void enter(WorkSlice slice) {
                 // 取得任务/字节/完成槽后再建立累积；背压时 enter 不读取世界。
@@ -561,8 +621,17 @@ public final class ServerBlueprintCaptureManager {
 
             @Override public WorkAdvance advance(WorkSlice slice, ExecutionBudget budget) throws IOException {
                 if (!encodingSubmitted && !cellCapture.isComplete()) {
-                    cellCapture.advance();
-                    return WorkAdvance.advanced();
+                    // 观察经 CaptureReadPort 责任边界（§6.5）：请求-回执恰一次、失败响亮；
+                    // 累积仍同步在 owner，一次最多推进一个位置（与旧同步节拍等价）。
+                    if (consumeObservation()) return WorkAdvance.advanced();
+                    if (!cellCapture.nextNeedsObservation()) {
+                        cellCapture.accept(null);
+                        return WorkAdvance.advanced();
+                    }
+                    if (pendingObservation == null) requestNextObservation();
+                    observations.advance(budget);
+                    if (consumeObservation()) return WorkAdvance.advanced();
+                    return WorkAdvance.waiting(WorkAdvance.Wait.IO);
                 }
                 if (!encodingSubmitted) {
                     stages.encode(encodingTicket, header, cellCapture.result());
@@ -758,6 +827,13 @@ public final class ServerBlueprintCaptureManager {
                 }
                 stages.close();
                 cellCapture = null; encoded = null; encodingTicket = null; ioTicket = null;
+                // 在途观察按请求语义取消：迟到回执由 ReadTicket 责任收敛，不再喂给已弃置的累积。
+                if (pendingObservation != null) {
+                    pendingObservation.cancel();
+                    pendingObservation = null;
+                }
+                observed = null;
+                observationFailure = null;
                 if (!storeLease.isClosed() || stages.hasOutstanding()) {
                     if (storeLease.closeFailure() != null) lifecycle.cleanupFailed(storeLease.closeFailure().toString());
                     return;
