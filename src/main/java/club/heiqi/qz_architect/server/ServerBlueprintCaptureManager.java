@@ -25,6 +25,7 @@ import club.heiqi.qz_architect.blueprint.io.QzbpBinaryCodec;
 import club.heiqi.qz_architect.blueprint.io.QzbpCodec;
 import club.heiqi.qz_architect.blueprint.job.JobState;
 import club.heiqi.qz_architect.blueprint.job.JobControl;
+import club.heiqi.qz_architect.blueprint.job.BlueprintJob;
 import club.heiqi.qz_architect.blueprint.job.JobLifecycle;
 import club.heiqi.qz_architect.blueprint.library.BlueprintEntry;
 import club.heiqi.qz_architect.blueprint.model.BlueprintHeader;
@@ -304,7 +305,7 @@ public final class ServerBlueprintCaptureManager {
         void publish(ShardStore shards) throws IOException;
     }
 
-    static final class CaptureJob {
+    static final class CaptureJob implements BlueprintJob {
 
         // 同一生命周期持有观察、异步编码/追加、存储完成与owner发布阶段。
 
@@ -413,32 +414,51 @@ public final class ServerBlueprintCaptureManager {
             lifecycle.retainResponsibility("capture-stages");
         }
 
-        void step(CellWorkBudget work) {
+        /** 可信装配契约（{@link BlueprintJob}）：推进事实如实上报，业务终态仍由 DRAINING 发布。 */
+        @Override
+        public JobLifecycle<?> lifecycle() {
+            return lifecycle;
+        }
+
+        /**
+         * 可信装配推进入口：装配必须传本仓宿主预算（{@link CellWorkBudget}）——格/区块配额是
+         * 公平调度的细粒度预算，核心契约只声明零平台的 {@link ExecutionBudget}。
+         */
+        @Override
+        public WorkAdvance advance(ExecutionBudget budget) {
+            return step((CellWorkBudget) budget);
+        }
+
+        /**
+         * 推进一步并如实报告推进事实：预算不足与暂停按等待上报，业务失败的收口仍是
+         * 「完成了一次推进动作」（失败结论经生命周期发布），推进异常才报 {@code FAILED}。
+         */
+        WorkAdvance step(CellWorkBudget work) {
             continueThisTick = false;
-            if (!work.hasTimeLeft()) return;
+            if (!work.hasTimeLeft()) return WorkAdvance.waiting(WorkAdvance.Wait.BUDGET);
             if (lifecycle.isTerminal()) {
-                return;
+                return WorkAdvance.planComplete();
             }
             if (cancellation.isCancelled()) lifecycle.requestControl(JobControl.CANCEL);
             lifecycle.acceptControls(true);
             if (lifecycle.state().lifecycle() == JobState.Lifecycle.DRAINING) {
                 cancellationOnly = lifecycle.state().terminalIntent() == JobState.TerminalIntent.CANCELLED;
                 drain();
-                return;
+                return lifecycle.isTerminal() ? WorkAdvance.planComplete() : WorkAdvance.advanced();
             }
-            if (lifecycle.isPaused()) return;
+            if (lifecycle.isPaused()) return WorkAdvance.waiting(WorkAdvance.Wait.BUSINESS);
             if (lifecycle.state().lifecycle() == JobState.Lifecycle.CREATED) lifecycle.start();
             try {
                 STAGES.configure(ServerPlacementConfig.getStageTasks(), ServerPlacementConfig.getStageRetainedBytes());
                 if (!rulesStamp.equals(environment.rulesStamp())
                     || (encodingTicket != null && cellByteLimit > ServerPlacementConfig.getStageCellBytes())) {
                     finish(Result.failure(Status.CAPTURE_FAILED));
-                    return;
+                    return WorkAdvance.advanced();
                 }
                 Status scopeFailure = environment.scopeFailure();
                 if (scopeFailure != null) {
                     finish(Result.failure(scopeFailure));
-                    return;
+                    return WorkAdvance.advanced();
                 }
                 // 每 tick 恰好推进一次：限额（chunksPerTick）是按 tick 计的，重复调用会把限额放大
                 if (supplyBudget != work) {
@@ -452,13 +472,11 @@ public final class ServerBlueprintCaptureManager {
                         // 先全部加载完才准进编码，正是实机 501×93×501 当场失败的原因（裁定 ①）
                         lifecycle.phase(CapturePhase.ENCODING);
                         continueThisTick = true;
-                        break;
+                        return WorkAdvance.advanced();
                     case ENCODING:
-                        advanceWork(work);
-                        break;
+                        return advanceWork(work);
                     case COMPLETING:
-                        completeStore();
-                        break;
+                        return completeStore();
                     default:
                         // PUBLISHING 由 DRAINING 处理，普通推进不得回到发布阶段。
                         throw new IllegalStateException("Unhandled capture stage: " + lifecycle.state().phase());
@@ -467,10 +485,11 @@ public final class ServerBlueprintCaptureManager {
                 QzArchitect.LOG.error("Server-authoritative blueprint capture failed for request "
                     + request.getRequestId(), failure);
                 finish(Result.failure(Status.CAPTURE_FAILED));
+                return WorkAdvance.failed(failure);
             }
         }
 
-        private void advanceWork(CellWorkBudget work) throws IOException {
+        private WorkAdvance advanceWork(CellWorkBudget work) throws IOException {
             WorkAdvance result = runner.advance(work);
             if (result.kind() == WorkAdvance.Kind.FAILED) {
                 QzArchitect.LOG.error("Could not advance capture work", result.failure());
@@ -482,20 +501,23 @@ public final class ServerBlueprintCaptureManager {
                 continueThisTick = result.kind() == WorkAdvance.Kind.SLICE_COMPLETE
                     || result.kind() == WorkAdvance.Kind.YIELDED;
             }
+            return result;
         }
 
-        private void completeStore() throws IOException {
+        private WorkAdvance completeStore() throws IOException {
             if (ioTicket == null) {
                 if (storageCost > ServerPlacementConfig.getStageRetainedBytes()) throw new IOException("Storage exceeds stage budget");
                 ioTicket = stages.complete(header.getCellCount(), rulesStamp, shards, ServerPlacementConfig.getStageRetainedBytes());
                 lifecycle.waiting(ioTicket == null ? JobState.Waiting.BACKPRESSURE : JobState.Waiting.IO);
-                return;
+                return WorkAdvance.waiting(ioTicket == null
+                    ? WorkAdvance.Wait.BACKPRESSURE : WorkAdvance.Wait.IO);
             }
             StageExecutor.Completion<StageExecutor.Receipt> receipt = stages.receive(ioTicket, header.getCellCount(), rulesStamp);
-            if (receipt == null) { lifecycle.waiting(JobState.Waiting.IO); return; }
+            if (receipt == null) { lifecycle.waiting(JobState.Waiting.IO); return WorkAdvance.waiting(WorkAdvance.Wait.IO); }
             ioTicket.close(); ioTicket = null;
             if (!receipt.succeeded()) throw new IOException("Could not complete capture shards", receipt.failure());
             finish(Result.success(headerBytes));
+            return WorkAdvance.advanced();
         }
 
         private final class CaptureOperation implements WorkOperation {

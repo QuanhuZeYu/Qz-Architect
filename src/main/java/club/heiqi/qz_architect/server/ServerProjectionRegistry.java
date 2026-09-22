@@ -52,6 +52,7 @@ import club.heiqi.qz_architect.blueprint.placement.EffectOutcome;
 import club.heiqi.qz_architect.blueprint.placement.PlacementWorkPlan;
 import club.heiqi.qz_architect.blueprint.execution.BlueprintWorkRunner;
 import club.heiqi.qz_architect.blueprint.execution.ExecutionBudget;
+import club.heiqi.qz_architect.blueprint.job.BlueprintJob;
 import club.heiqi.qz_architect.blueprint.execution.WorkOperation;
 import club.heiqi.qz_architect.blueprint.execution.WorkSlice;
 import club.heiqi.qz_architect.blueprint.execution.WorkAdvance;
@@ -2482,8 +2483,11 @@ public final class ServerProjectionRegistry {
     /** 注册表调度的 BUILD 生命周期端口；世界恢复专属消费者已删除。 */
     interface ProjectionJob {
 
-        /** 推进一步（注册表每 tick 调用）。 */
-        void step(CellWorkBudget work);
+        /**
+         * 推进一步（注册表每 tick 调用）并如实报告推进事实：预算不足与暂停按等待上报，
+         * 业务失败的收口仍是「完成了一次推进动作」，推进异常才报 {@code FAILED}。
+         */
+        WorkAdvance step(CellWorkBudget work);
 
         /**
          * 取一次运行快照：这次运行的身份、相位、处理量与计数。
@@ -2674,7 +2678,7 @@ public final class ServerProjectionRegistry {
 
     // 可见性为包内：同包用例（而非 private）：同包用例要驱动真实的建造阶段机（注入状态解析端口），
     // 才能在没有方块注册表的纯 JVM 里跑完整条流水线。生产代码只有 fill 一个构造点；
-    static final class BuildJob implements ProjectionJob {
+    static final class BuildJob implements ProjectionJob, BlueprintJob {
 
         /**
          * 建造的<b>段级子相位</b>（Q18 裁定）。
@@ -2963,20 +2967,35 @@ public final class ServerProjectionRegistry {
                 && !(purpose == Purpose.PREPARE_DEMAND && demand.isComplete());
         }
 
-        public void step(CellWorkBudget work) {
+        /** 可信装配契约（{@link BlueprintJob}）：装配必须传本仓宿主预算（{@link CellWorkBudget}）。 */
+        @Override
+        public JobLifecycle<?> lifecycle() {
+            return lifecycle;
+        }
+
+        @Override
+        public WorkAdvance advance(ExecutionBudget budget) {
+            return step((CellWorkBudget) budget);
+        }
+
+        @Override
+        public WorkAdvance step(CellWorkBudget work) {
             continueThisTick = false;
             Stage entered = stage();
             workBudget = work;
-            if (!work.hasTimeLeft()) return;
+            if (!work.hasTimeLeft()) {
+                return WorkAdvance.waiting(
+                    WorkAdvance.Wait.BUDGET);
+            }
             if (lifecycle.state().lifecycle() == JobState.Lifecycle.CREATED) lifecycle.start();
             try {
                 if (stage() == Stage.DONE || (purpose == Purpose.PREPARE_DEMAND && demand.isComplete())) {
-                    return;
+                    return WorkAdvance.planComplete();
                 }
                 if (stage() == Stage.SETTLING) {
                     advanceSettlement(false);
                     publishProgress();
-                    return;
+                    return WorkAdvance.advanced();
                 }
                 if (stage() == Stage.DEFINITION) {
                     while (stage() == Stage.DEFINITION && work.hasTimeLeft()) {
@@ -2984,7 +3003,7 @@ public final class ServerProjectionRegistry {
                         if (definition.isReady()) lifecycle.phase(Stage.PREFLIGHT);
                     }
                     publishProgress();
-                    return;
+                    return WorkAdvance.advanced();
                 }
                 // 同一共享预算代表同一 tick；阶段重入不能刷新区块加载配额。
                 if (chunkAdvanceBudget != work) {
@@ -2995,33 +3014,38 @@ public final class ServerProjectionRegistry {
                     Status chunkFailure = chunks.failureStatus();
                     if (chunkFailure != null) {
                         failAt(chunkFailure, null, chunks.failureX(), bounds.minY(), chunks.failureZ());
-                        return;
+                        // 业务失败的收口仍是「完成了一次推进动作」，结论经生命周期发布
+                        return WorkAdvance.advanced();
                     }
                     Status scopeFailure = ServerProjectionRegistry.scopeFailure(player, projection.getDimension());
                     if (scopeFailure != null) {
                         fail(scopeFailure, null);
-                        return;
+                        return WorkAdvance.advanced();
                     }
                     if (player.worldObj != world) {
                         fail(Status.WORLD_CHANGED, null);
-                        return;
+                        return WorkAdvance.advanced();
                     }
                 }
-                advanceWork();
+                WorkAdvance result = advanceWork();
                 publishProgress();
+                return result;
             } catch (StackOverflowError failure) {
                 fail(Status.MALFORMED_BLUEPRINT, failure);
+                return WorkAdvance.failed(failure);
             } catch (IOException failure) {
                 fail(rejectionStatus(failure), failure);
+                return WorkAdvance.failed(failure);
             } catch (RuntimeException | LinkageError failure) {
                 fail(rejectionStatus(failure), failure);
+                return WorkAdvance.failed(failure);
             } finally {
                 continueThisTick = stage() != entered && stage() != Stage.DONE && stage() != Stage.SETTLING
                     && !stalled && failureStatus == null;
             }
         }
 
-        private void advanceWork() {
+        private WorkAdvance advanceWork() {
             WorkAdvance result = runner.advance(workBudget);
             if (result.kind() == WorkAdvance.Kind.FAILED) {
                 Throwable failure = result.failure();
@@ -3031,6 +3055,7 @@ public final class ServerProjectionRegistry {
             } else if (result.kind() == WorkAdvance.Kind.SLICE_COMPLETE) {
                 enterPhase(Stage.PREFLIGHT);
             }
+            return result;
         }
 
         /** 只保留片内业务操作；共用执行器负责重复推进、让出和片序消费。 */

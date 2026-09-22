@@ -20,7 +20,22 @@ import org.junit.Test;
 import club.heiqi.qz_architect.blueprint.capture.DenseBlueprintCellSource;
 import club.heiqi.qz_architect.blueprint.io.BlueprintDecodePolicy;
 import club.heiqi.qz_architect.blueprint.io.QzbpCodec;
+import club.heiqi.qz_architect.blueprint.execution.WorkAdvance;
+import club.heiqi.qz_architect.blueprint.job.BlueprintJob;
+import club.heiqi.qz_architect.blueprint.job.BlueprintJobBoard;
+import club.heiqi.qz_architect.blueprint.job.CaptureOptions;
+import club.heiqi.qz_architect.blueprint.job.CaptureRequest;
+import club.heiqi.qz_architect.blueprint.job.ControlReceipt;
+import club.heiqi.qz_architect.blueprint.job.EventSubscription;
+import club.heiqi.qz_architect.blueprint.job.JobControl;
+import club.heiqi.qz_architect.blueprint.job.JobDriver;
+import club.heiqi.qz_architect.blueprint.job.JobHandle;
+import club.heiqi.qz_architect.blueprint.job.JobSnapshot;
 import club.heiqi.qz_architect.blueprint.job.JobState;
+import club.heiqi.qz_architect.blueprint.job.PlacementRequest;
+import club.heiqi.qz_architect.blueprint.job.SubmissionResult;
+import club.heiqi.qz_architect.blueprint.model.ContentId;
+import club.heiqi.qz_architect.blueprint.placement.RegionBounds;
 import club.heiqi.qz_architect.blueprint.model.Blueprint;
 import club.heiqi.qz_architect.blueprint.model.BlueprintHeader;
 import club.heiqi.qz_architect.blueprint.model.BlueprintState;
@@ -647,6 +662,111 @@ public class CaptureJobTest {
         assertEquals(Status.SUCCESS, recorder.result.getStatus());
         assertEquals("续跑必须从下一位置开始", CubicCell.VOLUME, environment.sourceReads);
         assertEquals(1, environment.publications);
+    }
+
+    /** §6.4 公共三能力面：board 提交接纳真实捕获作业，经 JobDriver 推进到终态，快照/订阅同源。 */
+    @Test
+    public void theJobBoardDrivesARealCaptureThroughItsPublicFaces() throws Exception {
+        StubEnvironment environment = new StubEnvironment();
+        Recorder recorder = new Recorder();
+        BlueprintJobBoard board = captureBoard(recorder, environment);
+        SubmissionResult submission = board.submitCapture(captureRequest());
+        assertTrue("结构合法的捕获提交必须被接纳", submission.accepted());
+        JobHandle handle = submission.handle();
+        List<JobSnapshot> seen = new ArrayList<JobSnapshot>();
+        EventSubscription subscription = handle.subscribe(seen::add);
+        assertFalse(subscription.isCancelled());
+        assertFalse(handle.snapshot().isTerminal());
+
+        long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(5L);
+        while (!handle.snapshot().isTerminal() && System.nanoTime() < deadline) {
+            for (JobDriver driver : board.drivers()) {
+                driver.advance(PlacementJobTest.tickBudget());
+            }
+            java.util.concurrent.locks.LockSupport.parkNanos(1_000_000L);
+        }
+        assertTrue("board 面必须把真实作业推到终态", handle.snapshot().isTerminal());
+        assertEquals(JobState.Lifecycle.SUCCEEDED, handle.snapshot().lifecycle());
+        assertEquals(Status.SUCCESS, recorder.result.getStatus());
+        assertTrue("订阅必须收到终态快照", seen.get(seen.size() - 1).isTerminal());
+        long previous = Long.MIN_VALUE;
+        for (JobSnapshot snapshot : seen) {
+            assertTrue("快照水位必须单调前进", snapshot.revision() > previous);
+            previous = snapshot.revision();
+        }
+        assertNotNull("终态登记保留可恢复查询", board.handle(handle.id()));
+    }
+
+    /** §6.4 控制面：board 的 CANCEL 请求排队，作业在推进节拍受理并以 CANCELLED 收口。 */
+    @Test
+    public void theJobBoardCancelRequestReachesARealCaptureJob() throws Exception {
+        StubEnvironment environment = new StubEnvironment();
+        Recorder recorder = new Recorder();
+        BlueprintJobBoard board = captureBoard(recorder, environment);
+        JobHandle handle = board.submitCapture(captureRequest()).handle();
+        assertEquals(ControlReceipt.QUEUED, handle.requestControl(JobControl.CANCEL));
+
+        long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(5L);
+        while (!handle.snapshot().isTerminal() && System.nanoTime() < deadline) {
+            for (JobDriver driver : board.drivers()) {
+                driver.advance(PlacementJobTest.tickBudget());
+            }
+            java.util.concurrent.locks.LockSupport.parkNanos(1_000_000L);
+        }
+        assertTrue("取消必须收敛到终态", handle.snapshot().isTerminal());
+        assertEquals(JobState.Lifecycle.CANCELLED, handle.snapshot().lifecycle());
+    }
+
+    /** 推进事实如实上报：首步推进、预算耗尽按等待上报、终态后报计划完成。 */
+    @Test
+    public void stepReportsAdvanceFactsFaithfully() throws Exception {
+        StubEnvironment environment = new StubEnvironment();
+        Recorder recorder = new Recorder();
+        CaptureJob job = new CaptureJob(request(16), 64, () -> false, recorder, environment);
+        WorkAdvance first = job.step(PlacementJobTest.tickBudget());
+        assertEquals("首步跨入编码阶段是推进动作", WorkAdvance.Kind.ADVANCED, first.kind());
+
+        CellWorkBudget spent = PlacementJobTest.tickBudget();
+        java.lang.reflect.Field deadline = CellWorkBudget.class.getDeclaredField("deadline");
+        deadline.setAccessible(true);
+        deadline.setLong(spent, System.nanoTime());
+        WorkAdvance waiting = job.step(spent);
+        assertEquals(WorkAdvance.Kind.WAITING, waiting.kind());
+        assertEquals("预算耗尽必须按预算等待上报", WorkAdvance.Wait.BUDGET, waiting.waiting());
+
+        drive(job);
+        assertEquals(JobState.Lifecycle.SUCCEEDED, job.stage());
+        assertEquals("终态后推进报计划完成", WorkAdvance.Kind.PLAN_COMPLETE,
+            job.step(PlacementJobTest.tickBudget()).kind());
+    }
+
+    /** board 面的捕获工厂：测试工厂用与纯值同选区的协议请求；生产翻译属宿主授权入口职责。 */
+    private static BlueprintJobBoard captureBoard(Recorder recorder, StubEnvironment environment) {
+        return new BlueprintJobBoard(1, new BlueprintJobBoard.JobFactory() {
+
+            @Override
+            public BlueprintJob openCapture(CaptureRequest request) {
+                try {
+                    return new CaptureJob(request(16), 64, () -> false, recorder, environment);
+                } catch (IOException failure) {
+                    throw new IllegalStateException(failure);
+                }
+            }
+
+            @Override
+            public BlueprintJob openPlacement(PlacementRequest request) {
+                throw new UnsupportedOperationException("捕获用例不走放置提交面");
+            }
+        });
+    }
+
+    private static CaptureRequest captureRequest() {
+        return new CaptureRequest(
+            RegionBounds.at(0, 0, 0, 16, 16, 16),
+            0L,
+            0L,
+            0L,
+            new CaptureOptions(ContentId.parse("qz_architect:capture_job_test"), "capture-job-test"));
     }
 
     /** 推着真实作业跑到终态；上限只用于防止「永远推进不了」把测试挂死。 */
