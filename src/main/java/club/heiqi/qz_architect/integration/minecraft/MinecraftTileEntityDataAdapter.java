@@ -79,11 +79,15 @@ public final class MinecraftTileEntityDataAdapter {
 
     static final String RUNTIME_DECODE_LIMIT_NAME = "maxDecompressedTileEntityPayloadBytes";
 
+    private final club.heiqi.qz_architect.blueprint.adapter.AdapterRegistry<TileEntityCodec> boundCodecs;
+    private final int fixedWireBytes;
     private final int fixedMaxNbtDepth;
     private final int fixedMaxDecompressedBytes;
 
     /** 每次调用实时读运行态的适配器（仓内生产路径默认用这个）。 */
     public MinecraftTileEntityDataAdapter() {
+        this.boundCodecs = null;
+        this.fixedWireBytes = 0;
         this.fixedMaxNbtDepth = 0;
         this.fixedMaxDecompressedBytes = 0;
     }
@@ -104,6 +108,13 @@ public final class MinecraftTileEntityDataAdapter {
      * @throws IllegalArgumentException 任一参数小于 1
      */
     public MinecraftTileEntityDataAdapter(int maxNbtDepth, int maxDecompressedBytes) {
+        this(maxNbtDepth, maxDecompressedBytes, 0, null);
+    }
+
+    MinecraftTileEntityDataAdapter(int maxNbtDepth, int maxDecompressedBytes, int wireBytes,
+        club.heiqi.qz_architect.blueprint.adapter.AdapterRegistry<TileEntityCodec> codecs) {
+        this.fixedWireBytes = wireBytes;
+        this.boundCodecs = codecs;
         if (maxNbtDepth < 1) {
             throw new IllegalArgumentException("maxNbtDepth must be at least 1");
         }
@@ -123,7 +134,7 @@ public final class MinecraftTileEntityDataAdapter {
         NBTTagCompound nbt = new NBTTagCompound();
         tileEntity.writeToNBT(nbt);
         removeCoordinates(nbt);
-        return encodeForStorage(applyCaptureCodec(nbt));
+        return encodeForStorage(applyCaptureCodec(nbt, codecLookup()));
     }
 
     /**
@@ -148,7 +159,7 @@ public final class MinecraftTileEntityDataAdapter {
         EffectiveLimits limits = effectiveLimits();
         // 运行态 wire 上限只读一次：预算与"被谁绑住"必须来自同一次读取，否则并发改值时会报出自相矛盾的文案
         //（独立审查的竞态探针实测：27,025 次尝试里 5,643 次出现"limit of 1048576 (bound by … (2097152))"）
-        int wireLimit = ServerPlacementConfig.getMaxTileEntityPayloadBytes();
+        int wireLimit = fixedWireBytes > 0 ? fixedWireBytes : ServerPlacementConfig.getMaxTileEntityPayloadBytes();
         // 深度上限同样按来源报：固定实例/调用方给的值不是配置键（独立审查实测过漏传这一处的后果——
         // 写出侧报 "bound by maxNbtDepth (8)" 而运行态该键是 16）
         requireWithinStorageBudget(payload, limits.depth, storageByteBudget(wireLimit, limits),
@@ -355,7 +366,11 @@ public final class MinecraftTileEntityDataAdapter {
      * 两个提前返回分支（无需变换 / 目标与源相同）返回的是<b>刚过完读入限额的原 payload</b>，
      * 不再重复判定。</p>
      */
-    static ComponentData transformSkull(
+    static ComponentData transformSkull(ComponentData data, Integer sourceRotation, Integer targetRotation) throws IOException {
+        return new MinecraftTileEntityDataAdapter().transformSkullBound(data, sourceRotation, targetRotation);
+    }
+
+    ComponentData transformSkullBound(
         ComponentData data,
         Integer sourceRotation,
         Integer targetRotation) throws IOException {
@@ -363,10 +378,11 @@ public final class MinecraftTileEntityDataAdapter {
             throw new IOException("Skull transform requires TileEntity NBT");
         }
         // 静态入口没有实例字段可用，故显式取一次运行态值；与实例路径同源同语义
-        int[] limits = DecodeLimits.current();
+        EffectiveLimits fixed = effectiveLimits();
+        int[] limits = new int[] { fixed.depth, fixed.bytes };
         NBTTagCompound nbt = decodeWithin(data, limits[0], limits[1],
             RUNTIME_DEPTH_LIMIT_NAME + " (" + limits[0] + ")",
-            RUNTIME_DECODE_LIMIT_NAME + " (" + limits[1] + ")");
+            RUNTIME_DECODE_LIMIT_NAME + " (" + limits[1] + ")", codecLookup());
         if (!nbt.hasKey("id", 8) || !"Skull".equals(nbt.getString("id"))
             || !nbt.hasKey("SkullType", 1) || !nbt.hasKey("Rot", 1)) {
             throw new IOException("Skull TileEntity NBT is missing its canonical fields");
@@ -395,7 +411,7 @@ public final class MinecraftTileEntityDataAdapter {
         byte[] payload = encode(nbt);
         // 本方法是静态入口，取到的一定是运行态值：来源显式为"非固定实例"；wire 上限同样只读一次
         EffectiveLimits effective = new EffectiveLimits(limits[0], limits[1], false);
-        int wireLimit = ServerPlacementConfig.getMaxTileEntityPayloadBytes();
+        int wireLimit = fixedWireBytes > 0 ? fixedWireBytes : ServerPlacementConfig.getMaxTileEntityPayloadBytes();
         requireWithinStorageBudget(payload, effective.depth, storageByteBudget(wireLimit, effective),
             bindingLimit(wireLimit, effective), effective.depthBinding());
         return new ComponentData(data.getId(), data.getSchema(), data.getSourceFormat(), payload);
@@ -441,7 +457,7 @@ public final class MinecraftTileEntityDataAdapter {
 
     private NBTTagCompound decode(ComponentData data) throws IOException {
         EffectiveLimits limits = effectiveLimits();
-        return decodeWithin(data, limits.depth, limits.bytes, limits.depthBinding(), limits.bytesBinding());
+        return decodeWithin(data, limits.depth, limits.bytes, limits.depthBinding(), limits.bytesBinding(), codecLookup());
     }
 
     /**
@@ -503,7 +519,7 @@ public final class MinecraftTileEntityDataAdapter {
             // 两个限额由调用方给定，它们既不是配置键的值、也不是构造期固定值，报错必须如实点名这一点
             decodeWithin(data, maxNbtDepth, maxDecompressedBytes,
                 "the per-call depth limit (" + maxNbtDepth + " levels, passed by the caller)",
-                "the per-call decode limit (" + maxDecompressedBytes + " bytes, passed by the caller)");
+                "the per-call decode limit (" + maxDecompressedBytes + " bytes, passed by the caller)", codecLookup());
         }
     }
 
@@ -525,8 +541,12 @@ public final class MinecraftTileEntityDataAdapter {
             && ComponentData.MINECRAFT_1_7_10_NBT.equals(data.getSchema());
     }
 
+    private java.util.function.Function<String, TileEntityCodec> codecLookup() {
+        return boundCodecs == null ? TileEntityCodecs::lookup : boundCodecs::lookup;
+    }
+
     private static NBTTagCompound decodeWithin(ComponentData data, int maxNbtDepth, int maxDecompressedBytes,
-        String depthBinding, String bytesBinding) throws IOException {
+        String depthBinding, String bytesBinding, java.util.function.Function<String, TileEntityCodec> codecs) throws IOException {
         if (!supports(data)) throw new IOException("Unsupported block entity component schema");
         byte[] payload = data.getPayload();
         requireWithinDecodeLimit(payload, maxNbtDepth, maxDecompressedBytes, depthBinding, bytesBinding);
@@ -535,7 +555,7 @@ public final class MinecraftTileEntityDataAdapter {
         if (input.read() != -1) {
             throw new IOException("TileEntity NBT has trailing bytes");
         }
-        return canonical(nbt);
+        return canonical(nbt, codecs);
     }
 
     /**
@@ -556,12 +576,17 @@ public final class MinecraftTileEntityDataAdapter {
      * @throws IOException 无实体 id、贡献者返回 null 或改了实体 id
      */
     static NBTTagCompound applyCaptureCodec(NBTTagCompound nbt) throws IOException {
+        return applyCaptureCodec(nbt, TileEntityCodecs::lookup);
+    }
+
+    private static NBTTagCompound applyCaptureCodec(NBTTagCompound nbt,
+        java.util.function.Function<String, TileEntityCodec> codecs) throws IOException {
         String entityId = nbt.getString("id");
         if (entityId.isEmpty()) {
             throw new MalformedBlueprintException(
                 "TileEntity NBT has no entity id; cannot tell which codec contributes to it");
         }
-        TileEntityCodec codec = TileEntityCodecs.lookup(entityId);
+        TileEntityCodec codec = codecs.apply(entityId);
         if (codec == null) {
             return nbt;
         }
@@ -592,6 +617,11 @@ public final class MinecraftTileEntityDataAdapter {
      * @throws IOException 无实体 id，或贡献者返回 null
      */
     static NBTTagCompound canonical(NBTTagCompound nbt) throws IOException {
+        return canonical(nbt, TileEntityCodecs::lookup);
+    }
+
+    private static NBTTagCompound canonical(NBTTagCompound nbt,
+        java.util.function.Function<String, TileEntityCodec> codecs) throws IOException {
         if (nbt == null) {
             throw new MalformedBlueprintException("TileEntity NBT root tag is missing");
         }
@@ -599,7 +629,7 @@ public final class MinecraftTileEntityDataAdapter {
         if (entityId.isEmpty()) {
             throw new MalformedBlueprintException("TileEntity NBT has no entity id");
         }
-        TileEntityCodec codec = TileEntityCodecs.lookup(entityId);
+        TileEntityCodec codec = codecs.apply(entityId);
         if (codec == null) {
             return nbt;
         }

@@ -25,7 +25,7 @@ public class DenseBlueprintCellSourceTest {
         BlueprintHeader header = header(1, 1, 1);
         BlueprintState stone = state("test:stone");
         List<String> calls = new ArrayList<String>();
-        DenseBlueprintCellSource source = new DenseBlueprintCellSource(header, (x, y, z) -> {
+        DenseBlueprintCellSource source = club.heiqi.qz_architect.blueprint.capture.CaptureTestSources.cells(header, (x, y, z) -> {
             calls.add(x + "," + y + "," + z);
             return stone;
         });
@@ -46,7 +46,7 @@ public class DenseBlueprintCellSourceTest {
     public void paletteUsesFirstAppearanceOrderAndReusesEqualStates() throws Exception {
         BlueprintState first = state("test:first");
         BlueprintState second = state("test:second");
-        DenseBlueprintCellSource source = new DenseBlueprintCellSource(
+        DenseBlueprintCellSource source = club.heiqi.qz_architect.blueprint.capture.CaptureTestSources.cells(
             header(3, 1, 1),
             (x, y, z) -> x == 1 ? second : first);
 
@@ -66,7 +66,7 @@ public class DenseBlueprintCellSourceTest {
         long[][] firstCoordinates = new long[8][];
         for (long cellIndex = 0; cellIndex < header.getCellCount(); cellIndex++) {
             final long current = cellIndex;
-            DenseBlueprintCellSource source = new DenseBlueprintCellSource(header, (x, y, z) -> {
+            DenseBlueprintCellSource source = club.heiqi.qz_architect.blueprint.capture.CaptureTestSources.cells(header, (x, y, z) -> {
                 if (firstCoordinates[(int) current] == null) {
                     firstCoordinates[(int) current] = new long[] { x, y, z };
                 }
@@ -85,7 +85,7 @@ public class DenseBlueprintCellSourceTest {
 
     @Test
     public void fullCellSupports4096UniqueStatesWithShortIds() throws Exception {
-        DenseBlueprintCellSource source = new DenseBlueprintCellSource(
+        DenseBlueprintCellSource source = club.heiqi.qz_architect.blueprint.capture.CaptureTestSources.cells(
             header(16, 16, 16),
             (x, y, z) -> state("test:block_" + ((y * 16L + z) * 16L + x)));
 
@@ -101,10 +101,10 @@ public class DenseBlueprintCellSourceTest {
     @Test
     public void sourceFailuresAndInvalidIndicesPropagate() {
         IOException failure = new IOException("source failed");
-        DenseBlueprintCellSource throwing = new DenseBlueprintCellSource(header(1, 1, 1), (x, y, z) -> {
+        DenseBlueprintCellSource throwing = club.heiqi.qz_architect.blueprint.capture.CaptureTestSources.cells(header(1, 1, 1), (x, y, z) -> {
             throw failure;
         });
-        DenseBlueprintCellSource nullState = new DenseBlueprintCellSource(header(1, 1, 1), (x, y, z) -> null);
+        DenseBlueprintCellSource nullState = club.heiqi.qz_architect.blueprint.capture.CaptureTestSources.cells(header(1, 1, 1), (x, y, z) -> null);
 
         assertSame(failure, assertThrows(IOException.class, () -> throwing.getCell(0)));
         assertThrows(NullPointerException.class, () -> nullState.getCell(0));

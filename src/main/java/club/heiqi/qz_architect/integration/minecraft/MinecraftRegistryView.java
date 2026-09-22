@@ -1,0 +1,48 @@
+package club.heiqi.qz_architect.integration.minecraft;
+
+import java.util.Collections;
+import java.util.IdentityHashMap;
+import java.util.LinkedHashMap;
+import java.util.Map;
+import net.minecraft.block.Block;
+import net.minecraft.item.Item;
+import club.heiqi.qz_architect.blueprint.model.ContentId;
+
+/** owner 绑定时复制注册映射与基础物品映射；对象当前是否仍注册在应用边界另查。 */
+final class MinecraftRegistryView {
+    private final Map<ContentId, Block> blocks;
+    private final Map<Block, ContentId> names;
+    private final Map<Block, Item> placementItems;
+
+    MinecraftRegistryView() {
+        Map<ContentId, Block> byId = new LinkedHashMap<ContentId, Block>();
+        Map<Block, ContentId> byBlock = new IdentityHashMap<Block, ContentId>();
+        Map<Block, Item> items = new IdentityHashMap<Block, Item>();
+        for (Object name : Block.blockRegistry.getKeys()) {
+            Object value = Block.blockRegistry.getObject(name);
+            if (!(value instanceof Block)) continue;
+            Block block = (Block) value;
+            ContentId id = ContentId.parse(name.toString());
+            byId.put(id, block);
+            byBlock.put(block, id);
+            items.put(block, PlacementItemCostResolver.placementItem(block));
+        }
+        blocks = Collections.unmodifiableMap(byId);
+        names = Collections.unmodifiableMap(byBlock);
+        placementItems = Collections.unmodifiableMap(items);
+    }
+    Block block(ContentId id) { return blocks.get(id); }
+    ContentId name(Block block) { return names.get(block); }
+    Item placementItem(Block block) { return placementItems.get(block); }
+    java.util.Set<ContentId> ids() { return blocks.keySet(); }
+    String signature() {
+        java.util.List<String> facts = new java.util.ArrayList<String>();
+        for (Map.Entry<ContentId, Block> entry : blocks.entrySet()) {
+            Item item = placementItems.get(entry.getValue());
+            facts.add(entry.getKey() + ":" + entry.getValue().getClass().getName() + ":"
+                + (item == null ? "free" : String.valueOf(Item.itemRegistry.getNameForObject(item))));
+        }
+        Collections.sort(facts);
+        return club.heiqi.qz_architect.blueprint.projection.BudgetIdentity.fingerprint(facts);
+    }
+}

@@ -6,9 +6,8 @@ import java.io.IOException;
 import java.util.Objects;
 
 import club.heiqi.qz_architect.blueprint.model.ComponentData;
+import club.heiqi.qz_architect.blueprint.model.BlueprintContent;
 import club.heiqi.qz_architect.integration.minecraft.LegacyBlockStateAdapter.ResolvedState;
-import club.heiqi.qz_architect.integration.minecraft.material.MaterialCostAdapter;
-import club.heiqi.qz_architect.integration.minecraft.material.MaterialCostAdapters;
 import net.minecraft.block.Block;
 import net.minecraft.init.Blocks;
 import net.minecraft.init.Items;
@@ -51,10 +50,16 @@ import net.minecraft.nbt.NBTTagCompound;
 public final class PlacementItemCostResolver {
 
     private final ItemLookup itemLookup;
+    private final MinecraftContentRules rules;
 
     /** 生产路径：物品形态来自原版映射表（{@link #placementItem}）。 */
     public PlacementItemCostResolver() {
-        this(null);
+        this(MinecraftContributions.current());
+    }
+
+    public PlacementItemCostResolver(MinecraftContentRules rules) {
+        this.rules = Objects.requireNonNull(rules, "rules");
+        this.itemLookup = null;
     }
 
     /**
@@ -68,6 +73,7 @@ public final class PlacementItemCostResolver {
      */
     PlacementItemCostResolver(ItemLookup itemLookup) {
         this.itemLookup = itemLookup;
+        this.rules = null;
     }
 
     /** 物品形态查询入口；默认实现是原版映射表。 */
@@ -81,7 +87,9 @@ public final class PlacementItemCostResolver {
      * 返回该位置所需的物品；当位置免费时返回 null（空气、成对方块的上半部分、
      * 没有任何已注册物品形态的方块）。
      */
-    public RequiredItemStack resolve(ResolvedState state, ComponentData tileEntityData) throws IOException {
+    public RequiredItemStack resolve(BlueprintContent content, ResolvedState state) throws IOException {
+        if (rules != null) return rules.cost(content, state);
+        ComponentData tileEntityData = content.getComponent(ComponentData.BLOCK_ENTITY);
         Objects.requireNonNull(state, "state");
         Block block = state.getBlock();
         int metadata = state.getMetadata();
@@ -93,42 +101,10 @@ public final class PlacementItemCostResolver {
             return null;
         }
 
-        // 先问扩展点：按方块注册名命中的插件优先；无人接管才回落下面的原版计价表。
-        // NBT 策略不交给插件（容器剥离属信任边界，见 MaterialCostAdapter 的类注释）。
-        Item item;
-        int damage;
-        MaterialCostAdapter adapter = lookupAdapter(block);
-        if (adapter != null) {
-            MaterialCostAdapter.Result priced = adapter.resolve(state);
-            if (priced == null) {
-                throw new IOException("Material cost adapter returned null for " + block);
-            }
-            if (priced.isFree()) {
-                return null;
-            }
-            item = priced.getItem();
-            damage = priced.getDamage();
-        } else {
-            item = itemLookup == null ? placementItem(block) : itemLookup.itemFor(block, metadata);
-            if (item == null) {
-                // 完全没有物品形态：免费放置，无需求且不消耗。
-                return null;
-            }
-            damage = itemDamageForPlacement(block, metadata);
-        }
-
+        Item item = itemLookup.itemFor(block, metadata);
+        if (item == null) return null;
+        int damage = itemDamageForPlacement(block, metadata);
         return RequiredItemStack.of(item, damage, tileEntityNbtForCost(block, metadata, tileEntityData));
-    }
-
-    /**
-     * 按方块注册名查计价插件。
-     *
-     * <p>方块在注册表里没有名字时返回 null（回落原版）——那种方块本来就无法被插件按名声明，
-     * 而"没有注册名"在正常加载的整合包里不可达。</p>
-     */
-    private static MaterialCostAdapter lookupAdapter(Block block) {
-        Object name = Block.blockRegistry.getNameForObject(block);
-        return name == null ? null : MaterialCostAdapters.lookup(name.toString());
     }
 
     /**
@@ -136,7 +112,7 @@ public final class PlacementItemCostResolver {
      * 上半/头部那一半由 metadata 第 8 位标识（与
      * {@code LegacyBlockStateAdapter.compositePartnerOffset} 推导 PART token 所用的位相同）。
      */
-    private static boolean isPartnerUpperHalf(Block block, int metadata) {
+    static boolean isPartnerUpperHalf(Block block, int metadata) {
         return (block == Blocks.wooden_door || block == Blocks.iron_door
             || block == Blocks.double_plant || block == Blocks.bed)
             && (metadata & 8) != 0;
@@ -147,7 +123,7 @@ public final class PlacementItemCostResolver {
      * 它也服务于模组方块与重映射表之外的原版方块）；在 1.7.10 将真实物品注册到别处
      * 或以不同身份注册的情况下做特殊处理。方块完全没有物品形态时返回 null。
      */
-    private static Item placementItem(Block block) {
+    static Item placementItem(Block block) {
         if (block == Blocks.grass) {
             // 草方块只能作为拾取物品；生存模式通过放置泥土来产生该方块。
             return Item.getItemFromBlock(Blocks.dirt);
@@ -242,7 +218,7 @@ public final class PlacementItemCostResolver {
      *（metadata 1）归一化为物品损害值 0（BlockDirt.getDamageValue），而 damageDropped
      * 始终返回 0，永远无法匹配 podzol 物品。
      */
-    private static int itemDamageForPlacement(Block block, int metadata) {
+    static int itemDamageForPlacement(Block block, int metadata) {
         if (block == Blocks.dirt) {
             return metadata == 1 ? 0 : metadata;
         }
@@ -264,10 +240,16 @@ public final class PlacementItemCostResolver {
      */
     static NBTTagCompound tileEntityNbtForCost(Block block, int metadata, ComponentData data)
         throws IOException {
-        if (club.heiqi.qz_architect.integration.minecraft.gate.ContainerGateAdapters
+        return tileEntityNbtForCost(block, metadata, data, new MinecraftTileEntityDataAdapter(), false);
+    }
+
+    static NBTTagCompound tileEntityNbtForCost(Block block, int metadata, ComponentData data,
+        MinecraftTileEntityDataAdapter adapter, boolean boundContainer) throws IOException {
+        if (boundContainer || club.heiqi.qz_architect.integration.minecraft.gate.ContainerGateAdapters
             .isContainer(block, metadata)) {
             return null;
         }
+        adapter.validate(data);
         return decodeTileEntity(data);
     }
 
@@ -282,7 +264,6 @@ public final class PlacementItemCostResolver {
             return null;
         }
         // 公开计价入口也必须经过可信字节/深度/schema 门禁，不能仅信任调用顺序。
-        new MinecraftTileEntityDataAdapter().validate(data);
         DataInputStream input = new DataInputStream(new ByteArrayInputStream(data.getPayload()));
         NBTTagCompound nbt = CompressedStreamTools.read(input);
         if (input.read() != -1) {

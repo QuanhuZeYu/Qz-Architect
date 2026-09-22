@@ -119,8 +119,9 @@ public class GhostModelResolversTest {
     private static final class EmptyStates implements GhostStateView {
 
         @Override
-        public BlueprintState get(long localX, long localY, long localZ) {
-            return BlueprintState.empty();
+        public club.heiqi.qz_architect.blueprint.model.BlueprintContent content(long localX, long localY, long localZ) {
+            return new club.heiqi.qz_architect.blueprint.model.BlueprintContent(BlueprintState.empty(),
+                new club.heiqi.qz_architect.blueprint.model.ComponentData[0]);
         }
     }
 }

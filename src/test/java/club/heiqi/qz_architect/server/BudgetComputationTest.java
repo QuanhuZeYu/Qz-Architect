@@ -50,9 +50,17 @@ import club.heiqi.qz_architect.integration.minecraft.MinecraftTileEntityDataAdap
 import club.heiqi.qz_architect.integration.minecraft.PlacementItemCostResolver;
 import club.heiqi.qz_architect.integration.minecraft.gate.ContainerGateAdapters;
 import club.heiqi.qz_architect.integration.minecraft.gate.GateStateTestBridge;
-import club.heiqi.qz_architect.integration.minecraft.material.MaterialCostAdapter;
-import club.heiqi.qz_architect.integration.minecraft.material.MaterialCostAdapters;
-import club.heiqi.qz_architect.integration.minecraft.state.BlockStateAdapters;
+import club.heiqi.qz_architect.integration.minecraft.MinecraftContributions;
+import club.heiqi.qz_architect.integration.minecraft.MinecraftContentRules;
+import club.heiqi.qz_architect.integration.minecraft.ContentRulesTestSupport;
+import club.heiqi.qz_architect.integration.minecraft.MinecraftContentCapabilities;
+import club.heiqi.qz_architect.integration.minecraft.MaterialPrice;
+import club.heiqi.qz_architect.blueprint.adapter.BoundContribution;
+import club.heiqi.qz_architect.blueprint.adapter.ContentSelection;
+import club.heiqi.qz_architect.blueprint.adapter.ContributionDescriptor;
+import club.heiqi.qz_architect.blueprint.adapter.ConversionResult;
+import club.heiqi.qz_architect.blueprint.adapter.RuleSnapshot;
+import club.heiqi.qz_architect.blueprint.adapter.SchemaRange;
 import cpw.mods.fml.common.registry.FMLControlledNamespacedRegistry;
 import cpw.mods.fml.common.gameevent.TickEvent;
 import net.minecraft.block.Block;
@@ -64,7 +72,7 @@ public class BudgetComputationTest {
 
     private static final String BLOCK_NAME = "budget_test:solid";
     private static final MaterialKey KEY = new MaterialKey("budget_test:item", 0, null);
-    private final List<RegistrySnapshot> adapterSnapshots = new ArrayList<RegistrySnapshot>();
+    private ContentRulesTestSupport rulesScope;
     private Object savedBlocks;
     private Object savedItems;
     private GateStateTestBridge.Snapshot gates;
@@ -78,8 +86,7 @@ public class BudgetComputationTest {
         copyRegistry(savedItems, Item.itemRegistry);
         copyRegistry(Block.blockRegistry, freshRegistry(Block.class, 4095, 0, (char) 1));
         copyRegistry(Item.itemRegistry, freshRegistry(Item.class, 31999, 4096, (char) 2));
-        adapterSnapshots.add(new RegistrySnapshot(BlockStateAdapters.class));
-        adapterSnapshots.add(new RegistrySnapshot(MaterialCostAdapters.class));
+        rulesScope = new ContentRulesTestSupport();
         gates = GateStateTestBridge.snapshot();
         Field contributors = ContainerGateAdapters.class.getDeclaredField("CONTRIBUTORS");
         contributors.setAccessible(true);
@@ -95,9 +102,7 @@ public class BudgetComputationTest {
 
     @After
     public void restoreRegistries() throws Exception {
-        for (RegistrySnapshot snapshot : adapterSnapshots) {
-            snapshot.restore();
-        }
+        rulesScope.close();
         GateStateTestBridge.restore(gates);
         copyRegistry(Block.blockRegistry, savedBlocks);
         copyRegistry(Item.itemRegistry, savedItems);
@@ -117,9 +122,9 @@ public class BudgetComputationTest {
                 OrthogonalTransform.identity(), OrthogonalTransform.quarterTurnY(), OrthogonalTransform.mirrorX()
             }) {
                 TransformedPlacementCursor expected = new TransformedPlacementCursor(eager, transform,
-                    new LegacyBlockStateAdapter());
+                    club.heiqi.qz_architect.integration.minecraft.ContentRulesTestSupport.rules());
                 TransformedPlacementCursor actual = new TransformedPlacementCursor(lazy, transform,
-                    new LegacyBlockStateAdapter());
+                    club.heiqi.qz_architect.integration.minecraft.ContentRulesTestSupport.rules());
                 for (long i = expected.getVolume() - 1; i >= 0; i--) {
                     PlacementSlot a = expected.get(i);
                     PlacementSlot z = actual.get(i);
@@ -140,13 +145,14 @@ public class BudgetComputationTest {
         price(false, null);
         Blueprint blueprint = blueprint(state(), state());
         Projection projection = projection(blueprint);
+        rulesScope.publish();
+        rulesScope.publish();
         BudgetEnvironment environment = new BudgetEnvironment();
         begin(projection, environment, 2L);
         club.heiqi.qz_architect.blueprint.io.IndexedBlueprint build =
             club.heiqi.qz_architect.blueprint.placement.PlacementBlueprints.openBuild(projection.getQzbp(),
                 club.heiqi.qz_architect.blueprint.io.BlueprintDecodePolicy.defaultPolicy());
-        BudgetComputation budget = new BudgetComputation(projection, build, new LegacyBlockStateAdapter(),
-            new MinecraftTileEntityDataAdapter(), new PlacementItemCostResolver(), environment, environment.current());
+        BudgetComputation budget = new BudgetComputation(projection, build, environment.current().rules, environment, environment.current());
         try {
             assertFalse(build.isReady());
             build.close(); // BUILD先结束，预算自己的游标仍须可用。
@@ -174,6 +180,7 @@ public class BudgetComputationTest {
         price(false, BudgetComputationTest::slowCost);
         Blueprint blueprint = blueprint(state(), state());
         Projection projection = projection(blueprint);
+        rulesScope.publish();
         BudgetEnvironment environment = new BudgetEnvironment();
         begin(projection, environment, 2L);
         BudgetComputation computation = computation(projection, blueprint, environment);
@@ -206,6 +213,7 @@ public class BudgetComputationTest {
         Blueprint blueprint = blueprint(state(), state());
         Projection projection = projection(blueprint);
         projection.getBuffer().deposit(KEY, 9L);
+        rulesScope.publish();
         BudgetEnvironment environment = new BudgetEnvironment();
         begin(projection, environment, 2L);
         BudgetComputation first = computation(projection, blueprint, environment);
@@ -235,6 +243,7 @@ public class BudgetComputationTest {
         Blueprint broken = blueprint(state(), BlueprintState.content(LegacyBlockStateEncoding.SCHEMA, ContentId.parse("budget_test:unsupported"),
             new ContentId[0], new club.heiqi.qz_architect.blueprint.model.StateValue[0]));
         Projection projection = projection(broken);
+        rulesScope.publish();
         BudgetEnvironment environment = new BudgetEnvironment();
         begin(projection, environment, 2L);
         BudgetComputation computation = computation(projection, broken, environment);
@@ -248,9 +257,11 @@ public class BudgetComputationTest {
 
     @Test
     public void aCostCallbackFailureAndOverflowKeepTheLastCommittedPrefix() throws Exception {
-        price(false, () -> { throw new IllegalArgumentException("broken cost"); });
+        boolean[] fail = { true };
+        price(false, () -> { if (fail[0]) throw new IllegalArgumentException("broken cost"); });
         Blueprint blueprint = blueprint(state(), state());
         Projection projection = projection(blueprint);
+        rulesScope.publish();
         BudgetEnvironment environment = new BudgetEnvironment();
         begin(projection, environment, 2L);
         assertTrue(computation(projection, blueprint, environment).step(PlacementJobTest.tickBudget()));
@@ -258,7 +269,8 @@ public class BudgetComputationTest {
         assertEquals(0L, projection.getBudget().getScannedPrefix());
         assertTrue(projection.getManifest().isEmpty());
         // 用生产注册入口替换高优先级规则，给后续片制造 long 聚合溢出。
-        MaterialCostAdapters.register(Collections.singletonList(BLOCK_NAME), new Cost(false, null), 10);
+        fail[0] = false;
+        MinecraftContributions.invalidate();
         long generation = projection.beginBudget("overflow", 2L);
         projection.advanceBudget(generation, 0L, 1L, Collections.singletonMap(KEY, Long.valueOf(Long.MAX_VALUE)));
         BudgetComputation overflow = computation(projection, blueprint, environment);
@@ -281,6 +293,7 @@ public class BudgetComputationTest {
                     club.heiqi.qz_architect.blueprint.model.ComponentData.MINECRAFT_1_7_10_NBT, null,
                     new byte[] { 10, 0 }) } })).build();
         Projection projection = projection(invalid);
+        rulesScope.publish();
         BudgetEnvironment environment = new BudgetEnvironment();
         begin(projection, environment, 1L);
         computation(projection, invalid, environment).step(PlacementJobTest.tickBudget());
@@ -295,6 +308,7 @@ public class BudgetComputationTest {
         price(false, () -> inCallback[0].cancel());
         Blueprint blueprint = blueprint(state());
         Projection projection = projection(blueprint);
+        rulesScope.publish();
         BudgetEnvironment environment = new BudgetEnvironment();
         begin(projection, environment, 1L);
         inCallback[0] = computation(projection, blueprint, environment);
@@ -310,12 +324,13 @@ public class BudgetComputationTest {
     @Test
     public void unknownRulesReuseOnlyWithinSessionAndInvalidateOnRevision() throws Exception {
         price(false, null);
+        rulesScope.publish();
         BudgetEnvironment environment = new BudgetEnvironment();
         BudgetEnvironment.Snapshot before = environment.current();
         assertSame("每次查询不重新哈希环境", before, environment.current());
         assertNotEquals("未签名成本不能跨会话伪造命中", before.fingerprint,
             new BudgetEnvironment().current().fingerprint);
-        MaterialCostAdapters.invalidate();
+        MinecraftContributions.invalidate();
         assertNotEquals("同一会话的 revision 变化也必须失效", before.fingerprint,
             environment.current().fingerprint);
         Blueprint blueprint = blueprint(state());
@@ -356,7 +371,8 @@ public class BudgetComputationTest {
             // 没有外部贡献者，方块与物品都用原版类；无 ItemBlock 形态沿同源规则免费。
             Blueprint blueprint = blueprint(state());
             Projection projection = projection(blueprint);
-            BudgetEnvironment first = new BudgetEnvironment();
+            rulesScope.publish();
+        BudgetEnvironment first = new BudgetEnvironment();
             begin(projection, first, 1L);
             assertTrue(computation(projection, blueprint, first).step(PlacementJobTest.tickBudget()));
             assertEquals(BudgetStatus.VALID, projection.getBudget().getStatus());
@@ -387,6 +403,7 @@ public class BudgetComputationTest {
         projection.getBuffer().deposit(KEY, 9L);
         long previous = projection.beginBudget("old-definition", 2L);
         projection.advanceBudget(previous, 0L, 1L, Collections.singletonMap(KEY, Long.valueOf(80L)));
+        rulesScope.publish();
         File directory = Files.createTempDirectory("budget-independent").toFile();
         ServerProjectionRegistry registry = registry(directory);
         projections(registry).put(Long.valueOf(projection.getId()), projection);
@@ -406,26 +423,17 @@ public class BudgetComputationTest {
     }
 
     @Test
-    public void failedSignatureIsCachedAndDoesNotEscapeTheTick() throws Exception {
-        int[] signatureCalls = { 0 };
-        MaterialCostAdapters.register(Collections.singletonList(BLOCK_NAME), new MaterialCostAdapter() {
-            @Override public String id() { return "budget_test:bad-signature"; }
-            @Override public String budgetSemanticSignature() {
-                signatureCalls[0]++;
-                throw new IllegalStateException("signature failed");
-            }
-            @Override public Result resolve(LegacyBlockStateAdapter.ResolvedState state) { return Result.free(); }
+    public void failedBindingCannotReplacePublishedRules() throws Exception {
+        boolean[] reject = { false };
+        registerCost("binding", () -> {
+            if (reject[0]) throw new IllegalStateException("binding failed");
+            return (content, resolved) -> ConversionResult.supported(MaterialPrice.free());
         });
-        BudgetEnvironment environment = new BudgetEnvironment();
-        BudgetEnvironment.Snapshot first = environment.current();
-        assertSame(first, environment.current());
-        assertEquals(1, signatureCalls[0]);
-        Blueprint blueprint = blueprint(state());
-        Projection projection = projection(blueprint);
-        begin(projection, environment, 1L);
-        assertTrue(computation(projection, blueprint, environment).step(PlacementJobTest.tickBudget()));
-        assertEquals(BudgetStatus.VALID, projection.getBudget().getStatus());
-        assertEquals(1, signatureCalls[0]);
+        rulesScope.publish();
+        RuleSnapshot published = MinecraftContributions.snapshot();
+        reject[0] = true;
+        org.junit.Assert.assertThrows(IllegalStateException.class, MinecraftContributions::invalidate);
+        assertSame(published, MinecraftContributions.snapshot());
     }
 
     private static ServerProjectionRegistry registry(File directory) throws Exception {
@@ -469,18 +477,22 @@ public class BudgetComputationTest {
     }
 
     private void price(boolean free, Runnable callback) {
-        MaterialCostAdapters.register(Collections.singletonList(BLOCK_NAME), new Cost(free, callback));
+        registerCost("price:" + free, () -> {
+            final Item boundItem = item;
+            return (content, resolved) -> {
+                if (callback != null) callback.run();
+                return ConversionResult.supported(free ? MaterialPrice.free() : MaterialPrice.of(boundItem, 0));
+            };
+        });
     }
 
-    private final class Cost implements MaterialCostAdapter {
-        private final boolean free;
-        private final Runnable callback;
-        Cost(boolean free, Runnable callback) { this.free = free; this.callback = callback; }
-        @Override public String id() { return "budget_test:cost"; }
-        @Override public Result resolve(LegacyBlockStateAdapter.ResolvedState state) throws IOException {
-            if (callback != null) callback.run();
-            return free ? Result.free() : Result.of(item, 0);
-        }
+    private void registerCost(String signature, java.util.function.Supplier<MinecraftContentCapabilities.Cost> binder) {
+        ContentId id = ContentId.parse("budget_test:cost");
+        MinecraftContributions.register(id, MinecraftContentCapabilities.COST, () -> new BoundContribution<>(
+            new ContributionDescriptor<>(id, MinecraftContentCapabilities.COST,
+                ContentSelection.indexed(Collections.singletonList(ContentId.parse(BLOCK_NAME))),
+                SchemaRange.exactly(LegacyBlockStateEncoding.SCHEMA), 10, signature,
+                ContributionDescriptor.ExecutionDomain.OWNER_THREAD), binder.get()));
     }
 
     private static BlueprintState state() {
@@ -515,8 +527,7 @@ public class BudgetComputationTest {
     }
 
     private static BudgetComputation computation(Projection projection, Blueprint blueprint, BudgetEnvironment environment) {
-        return new BudgetComputation(projection, blueprint, new LegacyBlockStateAdapter(),
-            new MinecraftTileEntityDataAdapter(), new PlacementItemCostResolver(), environment, environment.current());
+        return new BudgetComputation(projection, blueprint, environment.current().rules, environment, environment.current());
     }
 
     private static Object freshRegistry(Class<?> type, int maximum, int minimum, char discriminator) throws Exception {

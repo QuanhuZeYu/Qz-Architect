@@ -47,7 +47,7 @@ public class QzbpSchemaTest {
         assertThrows(NullPointerException.class, () -> state(null));
 
         BlueprintHeader header = new BlueprintHeader(ContentId.parse("test:schemas"), "Schemas", states.length, 1, 1);
-        DenseBlueprintCellSource cells = new DenseBlueprintCellSource(header, (x, y, z) -> states[(int) x],
+        DenseBlueprintCellSource cells = club.heiqi.qz_architect.blueprint.capture.CaptureTestSources.cells(header, (x, y, z) -> states[(int) x],
             (x, y, z) -> new club.heiqi.qz_architect.blueprint.model.ComponentData[0]);
         Blueprint original = Blueprint.builder(header).append(cells.getCell(0)).build();
         assertEquals(states.length + 1, original.getCell(0).getPaletteCount());
@@ -83,7 +83,7 @@ public class QzbpSchemaTest {
     @Test
     public void schemaIdentifiersConsumeSingleAndTotalStringBudgets() throws Exception {
         BlueprintHeader header = new BlueprintHeader(ContentId.parse("t:b"), "N", 1, 1, 1);
-        DenseBlueprintCellSource cells = new DenseBlueprintCellSource(header, (x, y, z) -> state(new SchemaRef(FORMAT, 0)),
+        DenseBlueprintCellSource cells = club.heiqi.qz_architect.blueprint.capture.CaptureTestSources.cells(header, (x, y, z) -> state(new SchemaRef(FORMAT, 0)),
             (x, y, z) -> new club.heiqi.qz_architect.blueprint.model.ComponentData[0]);
         ByteArrayOutputStream output = new ByteArrayOutputStream();
         QzbpCodec.write(Blueprint.builder(header).append(cells.getCell(0)).build(), output);

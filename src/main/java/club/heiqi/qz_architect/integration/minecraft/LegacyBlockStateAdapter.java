@@ -9,9 +9,8 @@ import club.heiqi.qz_architect.blueprint.model.ContentId;
 import club.heiqi.qz_architect.blueprint.model.StateValue;
 import club.heiqi.qz_architect.blueprint.model.ComponentData;
 import club.heiqi.qz_architect.blueprint.model.BlueprintContent;
+import club.heiqi.qz_architect.blueprint.adapter.ConversionResult;
 import club.heiqi.qz_architect.blueprint.transform.OrthogonalTransform;
-import club.heiqi.qz_architect.integration.minecraft.state.BlockStateAdapter;
-import club.heiqi.qz_architect.integration.minecraft.state.BlockStateAdapters;
 import net.minecraft.block.Block;
 import net.minecraft.block.BlockDoor;
 import net.minecraft.block.BlockDoublePlant;
@@ -28,30 +27,28 @@ import net.minecraft.world.World;
  * LaunchClassLoader；未注册时 resolve 会如实抛 {@code IOException}）。这些行为当前无自动化证据，
  * 需实机或带注册表的构建验证；纯 JVM 只覆盖非注册表方块的目录分类。
  */
-public final class LegacyBlockStateAdapter implements PlacementStateResolver {
+public final class LegacyBlockStateAdapter {
 
     private static final String LOWER = "lower";
     private static final String UPPER = "upper";
     private static final String FOOT = "foot";
     private static final String HEAD = "head";
 
-    public static final class TransformResult {
+    private final MinecraftRegistryView registry;
+    private final MinecraftTileEntityDataAdapter components;
 
-        private static final TransformResult UNSUPPORTED = new TransformResult(null);
-        private final BlueprintContent content;
+    public LegacyBlockStateAdapter() {
+        this(new MinecraftRegistryView(), new MinecraftTileEntityDataAdapter());
+    }
 
-        private TransformResult(BlueprintContent content) { this.content = content; }
-        private static TransformResult supported(BlueprintState state, ComponentData blockEntity) {
-            return new TransformResult(new BlueprintContent(state,
-                blockEntity == null ? new ComponentData[0] : new ComponentData[] { blockEntity }));
-        }
-        public static TransformResult unsupported() { return UNSUPPORTED; }
-        public boolean isSupported() { return content != null; }
-        public BlueprintContent getContent() {
-            if (!isSupported()) throw new IllegalStateException("Unsupported transform has no content");
-            return content;
-        }
-        public BlueprintState getState() { return getContent().getState(); }
+    LegacyBlockStateAdapter(MinecraftRegistryView registry, MinecraftTileEntityDataAdapter components) {
+        this.registry = registry;
+        this.components = components;
+    }
+
+    private static ConversionResult<BlueprintContent> transformed(BlueprintState state, ComponentData component) {
+        return ConversionResult.supported(new BlueprintContent(state,
+            component == null ? new ComponentData[0] : new ComponentData[] { component }));
     }
 
     public static final class ResolvedState {
@@ -97,7 +94,7 @@ public final class LegacyBlockStateAdapter implements PlacementStateResolver {
             return BlueprintState.empty();
         }
 
-        Object registryName = Block.blockRegistry.getNameForObject(block);
+        Object registryName = registry.name(block);
         if (registryName == null) {
             throw new IOException("Block has no Forge registry name");
         }
@@ -117,41 +114,12 @@ public final class LegacyBlockStateAdapter implements PlacementStateResolver {
         }
     }
 
-    /**
-     * 解析一个蓝图状态（原版语义）。
-     *
-     * <p><b>插件优先</b>：本类是状态适配扩展点的<b>内置默认实现</b>
-     * （扩展点见 {@code integration.minecraft.state.BlockStateAdapters}）——先问注册表里有没有插件
-     * 按内容 ID 接管了这个状态，有就交给它；插件明确说不支持时如实回报 {@code null}
-     * （<b>不</b>回落原版语义，否则"我接管这个 ID 但处理不了"会被静默变成"按原版放"）；
-     * 只有<b>没有任何插件接管</b>时才走本类的原版语义。这样第三方插件能逐个 ID 扩展，
-     * 而不会把其余方块一并接管掉。</p>
-     *
-     * <p><b>为什么原版语义不放进注册表</b>：它需要的是"注册表里任意方块"这一类无法预先枚举的输入，
-     * 属兜底而非索引项；{@link club.heiqi.qz_architect.blueprint.adapter.AdapterRegistry#registerFallback}
-     * 的兜底槽位留给第三方（本类不占用它，避免"原版必须先注册才能工作"的隐式依赖）。</p>
-     *
-     * @param state 蓝图状态；空态解析为空气
-     * @return 解析结果；插件或旧宿主不支持内容格式时为 {@code null}
-     * @throws IOException 状态损坏，或没有插件接管且原版语义不成立
-     */
+    /** 原版已注册贡献者的算法；本类不查询其它贡献者，不拥有隐藏兜底。 */
     public ResolvedState resolve(BlueprintState state) throws IOException {
-        Objects.requireNonNull(state, "state");
-        if (!state.isEmpty()) {
-            BlockStateAdapter.Result plugin = BlockStateAdapters.resolveIfRegistered(state);
-            if (plugin != null) {
-                return plugin.isSupported()
-                    ? new ResolvedState(plugin.getBlock(), plugin.getMetadata())
-                    : null;
-            }
-        }
-        if (!state.isEmpty() && !LegacyBlockStateEncoding.SCHEMA.equals(state.getSchema())) {
-            return null;
-        }
+        if (!state.isEmpty() && !LegacyBlockStateEncoding.SCHEMA.equals(state.getSchema())) return null;
         return resolveVanilla(state);
     }
 
-    /** 原版语义解析：本类的兜底路径，只处理没有插件接管的状态。 */
     private ResolvedState resolveVanilla(BlueprintState state) throws IOException {
         Objects.requireNonNull(state, "state");
         if (state.isEmpty()) {
@@ -177,10 +145,10 @@ public final class LegacyBlockStateAdapter implements PlacementStateResolver {
         }
 
         String registryName = state.getType().toString();
-        if (!Block.blockRegistry.containsKey(registryName)) {
+        if (registry.block(state.getType()) == null) {
             throw new IOException("Blueprint block is not registered: " + registryName);
         }
-        Object registered = Block.blockRegistry.getObject(registryName);
+        Object registered = registry.block(state.getType());
         if (!(registered instanceof Block) || registered == Blocks.air) {
             throw new IOException("Blueprint content state does not resolve to a non-air block: " + registryName);
         }
@@ -204,32 +172,32 @@ public final class LegacyBlockStateAdapter implements PlacementStateResolver {
      * <b>不会</b>被错误地旋转成一个语义不同的方块。插件若要参与变换，需自行提供语义属性
      * 并声明 {@code LegacyBlockStateEncoding.SCHEMA} 的格式与版本——这是本层当前的明确边界。</p>
      */
-    public TransformResult transform(BlueprintContent content, OrthogonalTransform transform) throws IOException {
+    public ConversionResult<BlueprintContent> transform(BlueprintContent content, OrthogonalTransform transform) throws IOException {
         Objects.requireNonNull(content, "content");
         // 必须检查完整集合后再取原版组件，未知格式不能被丢掉或借 schema 声明绕过 NBT 校验。
         for (ComponentData component : content.getComponents()) {
-            if (!MinecraftTileEntityDataAdapter.supports(component)) return TransformResult.unsupported();
-            new MinecraftTileEntityDataAdapter().validate(component);
+            if (!MinecraftTileEntityDataAdapter.supports(component)) return ConversionResult.unsupported("Vanilla content cannot represent this transform");
+            components.validate(component);
         }
         BlueprintState state = content.getState();
         ComponentData tileEntityData = content.getComponent(ComponentData.BLOCK_ENTITY);
         Objects.requireNonNull(transform, "transform");
         if (state.isEmpty()) {
-            return TransformResult.supported(state, tileEntityData);
+            return transformed(state, tileEntityData);
         }
         if (!LegacyBlockStateEncoding.SCHEMA.equals(state.getSchema())) {
-            return TransformResult.unsupported();
+            return ConversionResult.unsupported("Vanilla content cannot represent this transform");
         }
         StateValue opaque = property(state, LegacyBlockStateEncoding.ORIENTATION_OPAQUE);
         if (opaque == null || opaque.getKind() != StateValue.Kind.BOOLEAN) {
-            return TransformResult.unsupported();
+            return ConversionResult.unsupported("Vanilla content cannot represent this transform");
         }
         ResolvedState source = resolveVanilla(state);
         if (opaque.getBoolean()) {
             if (VanillaBlockCatalog.canPassOpaque(source.getBlock(), source.getMetadata())) {
-                return TransformResult.supported(state, tileEntityData);
+                return transformed(state, tileEntityData);
             }
-            return TransformResult.unsupported();
+            return ConversionResult.unsupported("Vanilla content cannot represent this transform");
         }
         int rawMetadata = required(
             state,
@@ -243,7 +211,7 @@ public final class LegacyBlockStateAdapter implements PlacementStateResolver {
         ComponentData validatedTileEntity = tileEntityData;
         if (sourceKind == VanillaBlockCatalog.Kind.SKULL) {
             Integer rotation = sourceYaw == null ? null : Integer.valueOf((int) sourceYaw.getDiscreteYawIndex());
-            validatedTileEntity = MinecraftTileEntityDataAdapter.transformSkull(
+            validatedTileEntity = components.transformSkullBound(
                 tileEntityData,
                 rotation,
                 rotation);
@@ -251,28 +219,28 @@ public final class LegacyBlockStateAdapter implements PlacementStateResolver {
         if (sourceKind == VanillaBlockCatalog.Kind.PISTON_HEAD
             || sourceKind == VanillaBlockCatalog.Kind.PISTON_BASE
                 && required(state, LegacyBlockStateEncoding.EXTENDED, StateValue.Kind.BOOLEAN).getBoolean()) {
-            return TransformResult.unsupported();
+            return ConversionResult.unsupported("Vanilla content cannot represent this transform");
         }
         if (transform.isIdentity()) {
-            return TransformResult.supported(state, validatedTileEntity);
+            return transformed(state, validatedTileEntity);
         }
         BlueprintState transformed = transformSemanticState(source.getBlock(), state, transform);
         if (transformed == null) {
-            return TransformResult.unsupported();
+            return ConversionResult.unsupported("Vanilla content cannot represent this transform");
         }
         try {
             resolveVanilla(transformed);
             if (sourceKind == VanillaBlockCatalog.Kind.SKULL) {
                 StateValue targetYaw = property(transformed, LegacyBlockStateEncoding.YAW);
-                validatedTileEntity = MinecraftTileEntityDataAdapter.transformSkull(
+                validatedTileEntity = components.transformSkullBound(
                     tileEntityData,
                     sourceYaw == null ? null : Integer.valueOf((int) sourceYaw.getDiscreteYawIndex()),
                     targetYaw == null ? null : Integer.valueOf((int) targetYaw.getDiscreteYawIndex()));
             }
         } catch (IOException exception) {
-            return TransformResult.unsupported();
+            return ConversionResult.unsupported("Vanilla content cannot represent this transform");
         }
-        return TransformResult.supported(transformed, validatedTileEntity);
+        return transformed(transformed, validatedTileEntity);
     }
 
     public int[] compositePartnerOffset(BlueprintState state) throws IOException {
@@ -309,7 +277,6 @@ public final class LegacyBlockStateAdapter implements PlacementStateResolver {
     }
 
     /** {@inheritDoc} 液体判据来自方块材质（核心不写 MC 方块类名单）。 */
-    @Override
     public boolean isLiquid(ResolvedState state) {
         if (state == null || state.getBlock() == null) {
             return false;

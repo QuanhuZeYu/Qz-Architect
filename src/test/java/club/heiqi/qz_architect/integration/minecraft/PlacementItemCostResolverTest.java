@@ -24,7 +24,7 @@ import net.minecraft.block.material.Material;
  */
 public class PlacementItemCostResolverTest {
 
-    private final PlacementItemCostResolver resolver = new PlacementItemCostResolver();
+    private final PlacementItemCostResolver resolver = new PlacementItemCostResolver((block, metadata) -> null);
 
     @Test
     public void unregisteredBlocksWithoutItemFormsAreFree() throws Exception {
@@ -35,6 +35,9 @@ public class PlacementItemCostResolverTest {
         ResolvedState modState = constructor.newInstance(modBlock, Integer.valueOf(0));
 
         // 没有已注册的物品形态（getItemFromBlock 为 null）：免费放置，不抛异常。
-        assertNull(resolver.resolve(modState, null));
+        assertNull(resolver.resolve(new club.heiqi.qz_architect.blueprint.model.BlueprintContent(
+            club.heiqi.qz_architect.blueprint.capture.LegacyBlockStateEncoding.opaque(
+                club.heiqi.qz_architect.blueprint.model.ContentId.parse("test:block"), 0),
+            new club.heiqi.qz_architect.blueprint.model.ComponentData[0]), modState));
     }
 }

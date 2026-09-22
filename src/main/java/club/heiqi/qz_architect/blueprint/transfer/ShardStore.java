@@ -45,6 +45,7 @@ public final class ShardStore implements Closeable {
     private long appendedCells;
     private boolean completed;
     private boolean closed;
+    private boolean cleanupComplete;
     /** 收尾时冻结的整份摘要（{@link MessageDigest#digest()} 会终结摘要器，不能反复调用）。 */
     private byte[] digestSnapshot;
 
@@ -206,15 +207,11 @@ public final class ShardStore implements Closeable {
 
     @Override
     public void close() throws IOException {
-        if (closed) {
-            return;
-        }
+        if (cleanupComplete) return;
         closed = true;
-        try {
-            handle.close();
-        } finally {
-            Files.deleteIfExists(file);
-        }
+        handle.close();
+        Files.deleteIfExists(file);
+        cleanupComplete = true;
     }
 
     private void flushCurrentShard() throws IOException {

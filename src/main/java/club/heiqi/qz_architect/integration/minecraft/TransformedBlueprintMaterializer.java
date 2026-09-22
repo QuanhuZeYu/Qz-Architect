@@ -28,7 +28,7 @@ public final class TransformedBlueprintMaterializer {
     public static Blueprint materialize(
         Blueprint source,
         OrthogonalTransform transform,
-        LegacyBlockStateAdapter stateAdapter) throws IOException {
+        MinecraftContentRules stateAdapter) throws IOException {
         final TransformedPlacementCursor cursor = new TransformedPlacementCursor(source, transform, stateAdapter);
         TransformedDimensions dimensions = cursor.getDimensions();
         BlueprintHeader sourceHeader = source.getHeader();
@@ -55,12 +55,9 @@ public final class TransformedBlueprintMaterializer {
             targetHeader,
             (x, y, z) -> {
                 PlacementSlot slot = cached.get(x, y, z);
-                return slot.isSupported() ? slot.getState() : UNSUPPORTED;
-            },
-            (x, y, z) -> {
-                PlacementSlot slot = cached.get(x, y, z);
-                return slot.isSupported() ? slot.getContent().getComponents() : new ComponentData[0];
-            });
+                return slot.isSupported() ? slot.getContent()
+                    : new club.heiqi.qz_architect.blueprint.model.BlueprintContent(UNSUPPORTED, new ComponentData[0]);
+            }, stateAdapter.policy());
         Blueprint.Builder builder = Blueprint.builder(targetHeader);
         for (long cell = 0; cell < targetHeader.getCellCount(); cell++) {
             builder.append(cells.getCell(cell));

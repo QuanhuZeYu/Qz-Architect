@@ -54,7 +54,7 @@ public interface PlacementModeAdapter {
      * @param metadata       放置目标格的 metadata（0..15）
      * @param tileEntityData 蓝图里的 TE NBT（可为 null = 蓝图没有该格的 TE 数据）
      */
-    boolean restoreTileEntityData(Block block, int metadata, ComponentData tileEntityData);
+    boolean restoreTileEntityData(Block block, int metadata, ComponentData tileEntityData, boolean classifiedContainer);
 
     String modeName();
 

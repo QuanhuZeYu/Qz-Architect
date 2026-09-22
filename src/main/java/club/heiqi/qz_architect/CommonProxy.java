@@ -1,14 +1,11 @@
 package club.heiqi.qz_architect;
 
-import club.heiqi.qz_architect.blueprint.capture.BlueprintCaptureAdapters;
+import club.heiqi.qz_architect.integration.minecraft.MinecraftContributions;
 import club.heiqi.qz_architect.integration.QzArchitectCommand;
 import club.heiqi.qz_architect.integration.QzArchitectConfigBootstrap;
 import club.heiqi.qz_architect.integration.ServerConfigMutationService;
 import club.heiqi.qz_architect.integration.ServerPlacementConfig;
-import club.heiqi.qz_architect.integration.minecraft.VanillaWorldCaptureAdapter;
 import club.heiqi.qz_architect.integration.minecraft.gate.ContainerGateAdapters;
-import club.heiqi.qz_architect.integration.minecraft.material.MaterialCostAdapters;
-import club.heiqi.qz_architect.integration.minecraft.state.BlockStateAdapters;
 import club.heiqi.qz_architect.integration.minecraft.material.MaterialSources;
 import club.heiqi.qz_architect.integration.minecraft.te.TileEntityCodecs;
 import club.heiqi.qz_architect.item.ArchitectItems;
@@ -35,6 +32,7 @@ public class CommonProxy {
         QzArchitectConfigBootstrap.bootstrap(event.getModConfigurationDirectory());
         ServerPlacementConfig.reload();
         ArchitectItems.register();
+        MinecraftContributions.registerVanilla();
         BlueprintCaptureNetwork.register();
         BlueprintLibraryNetwork.register();
         BlueprintPlacementNetwork.register();
@@ -76,15 +74,10 @@ public class CommonProxy {
      * 详见 {@code ClientGhostModels} 的类注释。</p>
      */
     public void loadComplete(FMLLoadCompleteEvent event) {
-        BlockStateAdapters.freeze();
-        MaterialCostAdapters.freeze();
         ContainerGateAdapters.freeze();
         TileEntityCodecs.freeze();
         MaterialSources.freeze();
-        // 创建扩展点的内置贡献者**最后注册**：询问顺序 ＝ 注册顺序，因此第三方（preInit/init 注册）
-        // 排在它前面 —— 「第三方可接管、原版兜底」是顺序的产物，不是特权（同 VanillaContainerGate 形态）
-        BlueprintCaptureAdapters.register(VanillaWorldCaptureAdapter.INSTANCE);
-        BlueprintCaptureAdapters.freeze();
+        MinecraftContributions.freeze();
         QzArchitect.LOG.info("扩展点注册窗口已关闭：状态适配 / 材料成本 / 容器门控 / TE 编解码 / 蓝图创建");
     }
 

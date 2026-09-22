@@ -120,22 +120,12 @@ final class PlacementChunkGate {
                 held.put(key, entry);
             }
             ChunkSupply.Demand demand = entry.demand;
-            if (demand.conclusion() == ChunkSupply.Conclusion.FAILED) {
+            ChunkSupply.Conclusion availability = supply.availability(demand);
+            if (availability == ChunkSupply.Conclusion.FAILED) {
                 // 已结算失败的重登记没有新的迁移事件，直接接住它沿用的终态。
                 failed(demand);
             }
-            if (demand.conclusion() != ChunkSupply.Conclusion.READY) {
-                // PENDING：还没轮到，下一 tick 继续；FAILED：交给 failureStatus() 让作业收口
-                return false;
-            }
-            if (platform.loaded(chunkX, chunkZ)) {
-                return true;
-            }
-            // 结论过期（见类注释）：退回重新登记。release 把「已就绪」留在读数里，随后的 demand 把可用性
-            // 判回 PENDING，下一次 advance 会真正再 load 一次。
-            supply.release(chunkX, chunkZ);
-            entry.demand = supply.demand(chunkX, chunkZ);
-            return false;
+            return availability == ChunkSupply.Conclusion.READY;
         }
 
         private void failed(ChunkSupply.Demand demand) {
@@ -166,12 +156,13 @@ final class PlacementChunkGate {
             int chunkX = blockX >> 4;
             int chunkZ = blockZ >> 4;
             Long key = Long.valueOf(ChunkSupply.keyOf(chunkX, chunkZ));
-            HeldDemand entry = held.remove(key);
+            HeldDemand entry = held.get(key);
             if (entry == null) {
                 return;
             }
             supply.release(chunkX, chunkZ);
             supply.retire(chunkX, chunkZ);
+            held.remove(key);
         }
 
         private ChunkSupply.Demand firstFailure() {
@@ -198,8 +189,8 @@ final class PlacementChunkGate {
                 supply.release(entry.demand.chunkX(), entry.demand.chunkZ());
                 // 终态兜底同样遗忘结算结论：BUILD 的 settled 必须与已处理总列数无关（2B 有界性判据）
                 supply.retire(entry.demand.chunkX(), entry.demand.chunkZ());
+                held.remove(Long.valueOf(ChunkSupply.keyOf(entry.demand.chunkX(), entry.demand.chunkZ())));
             }
-            held.clear();
             firstFailed = null;
         }
     }
@@ -223,6 +214,7 @@ final class PlacementChunkGate {
     /** 前向需求侧：受理后一直在用，语义与旧实现一致。 */
     private final DemandSide forward;
     private boolean released;
+    private boolean cleanupComplete;
 
     private PlacementChunkGate(
         ChunkSupplyPlatform platform,
@@ -370,11 +362,10 @@ final class PlacementChunkGate {
      * （终态不受影响）。</p>
      */
     void releaseAll() {
-        if (released) {
-            return;
-        }
+        if (cleanupComplete) return;
         released = true;
         forward.releaseAll();
+        cleanupComplete = true;
     }
 
     private ChunkSupply.Demand firstFailure() {

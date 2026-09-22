@@ -39,22 +39,26 @@ public final class MinecraftGhostModelResolver implements GhostModelResolver {
     private static final int[] OFFSET_Y = { -1, 1, 0, 0, 0, 0 };
     private static final int[] OFFSET_Z = { 0, 0, -1, 1, 0, 0 };
 
-    private final LegacyBlockStateAdapter stateAdapter = new LegacyBlockStateAdapter();
     private final Set<BlueprintState> reportedFailures = new HashSet<BlueprintState>();
     /** 已经报过"没有精确适配器"的方块（渲染类型 + 内容 ID，理由见 {@link UnsupportedGhostBlocks}）。 */
     private final UnsupportedGhostBlocks reportedUnsupported = new UnsupportedGhostBlocks();
     private BlueprintBlockAccess access;
     private GhostStateView accessStates;
+    private final club.heiqi.qz_architect.integration.minecraft.MinecraftContentRules rules;
+
+    public MinecraftGhostModelResolver(club.heiqi.qz_architect.integration.minecraft.MinecraftContentRules rules) {
+        this.rules = java.util.Objects.requireNonNull(rules, "rules");
+    }
 
     @Override
     public boolean append(GhostModelContext context, GhostMesh.Builder output) {
         if (accessStates != context.getStates()) {
             accessStates = context.getStates();
-            access = new BlueprintBlockAccess(accessStates, stateAdapter);
+            access = new BlueprintBlockAccess(accessStates, rules);
         }
         BlueprintState state = context.getState();
         try {
-            ResolvedState resolved = access.resolve(state);
+            ResolvedState resolved = access.resolve(accessStates.content(context.getLocalX(), context.getLocalY(), context.getLocalZ()));
             Block block = resolved.getBlock();
             int renderType = block.getRenderType();
             GhostMesh.Builder blockOutput = GhostMesh.builder();

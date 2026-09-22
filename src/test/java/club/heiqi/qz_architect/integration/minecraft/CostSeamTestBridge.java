@@ -64,7 +64,10 @@ public final class CostSeamTestBridge {
             ResolvedState.class.getDeclaredConstructor(Block.class, int.class);
         constructor.setAccessible(true);
         ResolvedState state = constructor.newInstance(block, Integer.valueOf(metadata));
-        RequiredItemStack required = resolver.resolve(state, data);
+        RequiredItemStack required = resolver.resolve(new club.heiqi.qz_architect.blueprint.model.BlueprintContent(
+            club.heiqi.qz_architect.blueprint.capture.LegacyBlockStateEncoding.opaque(
+                club.heiqi.qz_architect.blueprint.model.ContentId.parse("test:cost"), metadata),
+            data == null ? new ComponentData[0] : new ComponentData[] { data }), state);
         return required == null ? null : required.getTileEntityNbt();
     }
 }

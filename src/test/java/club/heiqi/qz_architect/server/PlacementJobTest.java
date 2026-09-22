@@ -26,7 +26,7 @@ import org.junit.Test;
 
 import club.heiqi.qz_architect.blueprint.capture.LegacyBlockStateEncoding;
 import club.heiqi.qz_architect.blueprint.io.QzbpCodec;
-import club.heiqi.qz_architect.blueprint.job.BlueprintJobStage;
+import club.heiqi.qz_architect.blueprint.job.JobState;
 import club.heiqi.qz_architect.blueprint.model.Blueprint;
 import club.heiqi.qz_architect.blueprint.model.BlueprintHeader;
 import club.heiqi.qz_architect.blueprint.model.BlueprintState;
@@ -131,6 +131,16 @@ import sun.misc.Unsafe;
  * 网络层的同一个端口，因此「作业报了什么终态」被真实覆盖，「这一帧怎么编码上线」不在本类覆盖面内。</p>
  */
 public class PlacementJobTest {
+    private club.heiqi.qz_architect.integration.minecraft.ContentRulesTestSupport rulesScope;
+
+    @org.junit.Before public void publishContentRules() throws Exception {
+        rulesScope = new club.heiqi.qz_architect.integration.minecraft.ContentRulesTestSupport();
+        rulesScope.publish();
+    }
+
+    @org.junit.After public void restoreContentRules() {
+        if (rulesScope != null) rulesScope.close();
+    }
 
     /** 搬迁逐格比较不能扩大活世界读取范围，精确与仅检查 TE 存在的分支都应短路。 */
     @Test
@@ -204,7 +214,7 @@ public class PlacementJobTest {
             club.heiqi.qz_architect.blueprint.io.IndexedBlueprint definition =
                 club.heiqi.qz_architect.blueprint.placement.PlacementBlueprints.openBuild(input, policy);
             TransformedPlacementCursor transformed = new TransformedPlacementCursor(definition,
-                projection.getTransform(), new LegacyBlockStateAdapter());
+                projection.getTransform(), club.heiqi.qz_architect.integration.minecraft.ContentRulesTestSupport.rules());
             ScopedPlacementCursor cursor = new ScopedPlacementCursor(transformed,
                 PlacementScope.full(48, 1, 1), transformed);
             RecordingModeAdapter mode = new RecordingModeAdapter();
@@ -216,7 +226,7 @@ public class PlacementJobTest {
                 CellWorkBudget expired = new CellWorkBudget();
                 expired.start(0L);
                 job.step(expired);
-                assertEquals(Stage.DEFINITION, readField(job, "stage"));
+                assertEquals(Stage.DEFINITION, jobState(job).phase());
                 assertFalse(definition.isReady());
                 drive(job, 32);
                 assertTrue(isDone(job));
@@ -254,7 +264,7 @@ public class PlacementJobTest {
      */
     private final Recorder recorder = new Recorder();
     /** 作业用的计价器；用例可换成「每个方块都有物品形态」的版本（纯 JVM 里生产版对一切都是免费）。 */
-    private PlacementItemCostResolver jobCostResolver = new PlacementItemCostResolver();
+    private PlacementItemCostResolver jobCostResolver = CostSeamTestBridge.resolverWithItem(null);
 
     /** 空世界里的方块替身：只为让「解析结果」非空，不参与任何注册表查询。 */
     private static final Block SHELL_BLOCK = shellBlock();
@@ -293,7 +303,7 @@ public class PlacementJobTest {
         assertTrue("作业必须在 64 tick 内终结", isDone(job));
         // Q1：没有可放置内容是一次**成功的空操作**（DONE），不再降级为失败
         assertEquals("没有可放置内容必须如实成码", Status.NOTHING_PLACEABLE, recorder.status);
-        assertEquals("空操作以 DONE 收口", BlueprintJobStage.DONE, lifecycleStage(job));
+        assertEquals("空操作以 DONE 收口", JobState.Lifecycle.SUCCEEDED, lifecycleStage(job));
         // 用例名与 javadoc 声称「不写世界、不消费」，这里补上对应断言（第 47 路审查 F6：此前叙事大于断言）
         assertEquals("没有可放置内容时不得写世界", 0, world.blocks.size());
         assertEquals("没有可放置内容时不得扣料", 0L,
@@ -370,7 +380,7 @@ public class PlacementJobTest {
             job.counters().getCharged());
         assertTrue("成功路径容器必须扣空", projection.getBuffer().isEmpty());
         assertTrue("BUILD 不再写预算；独立预算任务负责完整性和保存", projection.getManifest().isEmpty());
-        jobCostResolver = new PlacementItemCostResolver();
+        jobCostResolver = CostSeamTestBridge.resolverWithItem(null);
         job.releaseResources();
     }
 
@@ -403,7 +413,7 @@ public class PlacementJobTest {
 
         assertEquals("八格里有两格已经建好：只该为其余六格真实扣料", 6L,
             job.counters().getCharged());
-        jobCostResolver = new PlacementItemCostResolver();
+        jobCostResolver = CostSeamTestBridge.resolverWithItem(null);
         job.releaseResources();
     }
 
@@ -472,7 +482,7 @@ public class PlacementJobTest {
             job.counters().getCharged());
         assertEquals("容器里那 3 件必须原样留着",
             3L, projection.getBuffer().amountOf(heldKey));
-        jobCostResolver = new PlacementItemCostResolver();
+        jobCostResolver = CostSeamTestBridge.resolverWithItem(null);
         job.releaseResources();
     }
 
@@ -566,7 +576,7 @@ public class PlacementJobTest {
         BuildJob job = job(player, world, projection, new FakeCursor(2, 2, 2),
             state -> new ResolvedState(SHELL_BLOCK, 0), adapter);
         drive(job, 256);
-        jobCostResolver = new PlacementItemCostResolver();
+        jobCostResolver = CostSeamTestBridge.resolverWithItem(null);
 
         assertEquals("失败必须如实成码", Status.PLACEMENT_FAILED, recorder.status);
         assertEquals("保留现场：失败以 PARTIAL_ERROR 收口，不做回滚", RunPhase.PARTIAL_ERROR, recorder.phase);
@@ -667,13 +677,12 @@ public class PlacementJobTest {
     /**
      * <b>停机入口必须真的把 BUILD 的结果告知落盘</b>（第 49 路审查 I-1 的 2B 形态）。
      *
-     * <p>做法：把在途作业挂到在途执行器表，并把它的 {@code lifecycle} 字段注入为 {@code null}——停机
-     * 结算会抛错（被作业内部的兜底接住），但"告诉世界发生了什么"这件事不得依赖结算成功。断言
-     * {@code onServerStopping} 不抛、执行器被释放、世界保留现场，并且入口真的落下「中断未回滚」告知
-     * （把这条 dispatch 改成 null，本用例立刻红）。</p>
+     * <p>将真实在途作业挂到执行器表，断言停机完成结算与资源释放、保留世界现场，
+     * 并落下「中断未回滚」告知。不可把唯一状态聚合反射置空：那会制造生产构造不可能产生的对象，
+     * 无法检验任何合法迁移。异常留痕分支由独立 ProjectionJob 失败用例覆盖。</p>
      */
     @Test
-    public void serverStopFallbackIsWiredIntoTheStopEntryPoint() throws Exception {
+    public void serverStopSettlesRealJobAndPersistsInterruptionNotice() throws Exception {
         File dir = Files.createTempDirectory("placement-job-test").toFile();
         ShellServer server = server("tester");
         ShellWorld world = world(0, dir);
@@ -688,7 +697,6 @@ public class PlacementJobTest {
         assertFalse("前置：作业必须真的写过世界", world.blocks.isEmpty());
         int writtenAtStop = world.blocks.size();
 
-        setField(job, BuildJob.class, "lifecycle", null);
         ServerProjectionRegistry manager = ServerProjectionRegistry.getInstance();
         Map<Long, ProjectionJob> jobs = jobsOf(manager);
         jobs.put(Long.valueOf(job.requestId()), job);
@@ -717,9 +725,13 @@ public class PlacementJobTest {
     }
 
     /** 读作业的统一生命周期阶段（接线的可观测结果）。 */
-    private static BlueprintJobStage lifecycleStage(BuildJob job) throws Exception {
+    private static JobState.Lifecycle lifecycleStage(BuildJob job) throws Exception {
+        return jobState(job).lifecycle();
+    }
+
+    private static JobState<?> jobState(BuildJob job) throws Exception {
         Object lifecycle = readField(job, "lifecycle");
-        return (BlueprintJobStage) lifecycle.getClass().getMethod("stage").invoke(lifecycle);
+        return (JobState<?>) lifecycle.getClass().getMethod("state").invoke(lifecycle);
     }
 
     /**
@@ -742,7 +754,7 @@ public class PlacementJobTest {
         List<String> phases = new ArrayList<String>();
         for (int tick = 0; tick < 16 && !isDone(job); tick++) {
             job.step(PlacementJobTest.tickBudget());
-            String phase = String.valueOf(readField(job, "stage"));
+            String phase = String.valueOf(jobState(job).phase());
             if (phases.isEmpty() || !phases.get(phases.size() - 1).equals(phase)) {
                 phases.add(phase);
             }
@@ -751,7 +763,7 @@ public class PlacementJobTest {
         assertTrue("作业必须终结", isDone(job));
         assertEquals("冲突必须如实成码", "CONFLICT", String.valueOf(readField(job, "failureStatus")));
         assertEquals("失败必须定位在预检相位", "PREFLIGHT", String.valueOf(readField(job, "failureStage")));
-        assertEquals("失败收口同样落到统一终态", BlueprintJobStage.FAILED, lifecycleStage(job));
+        assertEquals("失败收口同样落到统一终态", JobState.Lifecycle.FAILED, lifecycleStage(job));
         assertEquals("未调用过世界 API：零写以 FAILED 收口", RunPhase.FAILED, recorder.phase);
         // 用例 javadoc 声称「不得进入回滚」，这里补上对应断言（第 47 路审查 F6）
         assertFalse("未写入即终态，不得进入回滚链，实测相位序列 " + phases, phases.contains("ROLLBACK"));
@@ -819,7 +831,7 @@ public class PlacementJobTest {
             assertEquals(48L, ((Number) readField(ready, "releasedSlots")).longValue());
             assertTrue(((Number) readField(ready, "segmentOrdinal")).longValue() > 0L);
             assertEquals(48, readyWorld.blocks.size());
-            assertEquals(Stage.PREFLIGHT, readField(blocked, "stage"));
+            assertEquals(Stage.PREFLIGHT, jobState(blocked).phase());
             assertFalse("无进展作业必须让出", blocked.canContinueThisTick());
             assertEquals("本 tick 新登记需求不得再次刷新加载配额", 0, missing.loadCalls);
             assertTrue("缺列作业确实被调度", checks[0] > 0);
@@ -871,8 +883,7 @@ public class PlacementJobTest {
         BudgetEnvironment.Snapshot snapshot = environment.current();
         budgetProjection.beginBudget("scheduler-test", 1L);
         BudgetComputation computation = new BudgetComputation(budgetProjection, blueprint,
-            new LegacyBlockStateAdapter(), new MinecraftTileEntityDataAdapter(),
-            new PlacementItemCostResolver(), environment, snapshot);
+            snapshot.rules, environment, snapshot);
         projections.put(budgetProjection.getId(), budgetProjection);
         ((Map<Long, BudgetComputation>) readField(registry, "budgets")).put(budgetProjection.getId(), computation);
         int[] accesses = { 0, 0 };
@@ -928,13 +939,13 @@ public class PlacementJobTest {
         Set<Stage> yielded = java.util.EnumSet.noneOf(Stage.class);
         try {
             for (int tick = 0; tick < 128 && !isDone(job); tick++) {
-                Stage entered = (Stage) readField(job, "stage");
+                Stage entered = (Stage) jobState(job).phase();
                 yielded.add(entered);
                 long before = ((Number) readField(job, "cellIndex")).longValue();
                 long beforePlaced = job.progressReading(1L).getCounters().getPlaced();
                 int beforePass = ((Number) readField(job, "pass")).intValue();
                 job.step(PlacementJobTest.tickBudget());
-                if (!isDone(job) && readField(job, "stage") == entered) {
+                if (!isDone(job) && jobState(job).phase() == entered) {
                     int afterPass = ((Number) readField(job, "pass")).intValue();
                     long after = ((Number) readField(job, "cellIndex")).longValue();
                     if (afterPass == beforePass) {
@@ -1051,7 +1062,7 @@ public class PlacementJobTest {
         assertNull("成功路径不得留下失败码", readField(job, "failureStatus"));
         assertEquals("成功必须恰好回报一次终态", 1, recorder.calls);
         assertEquals("回报的终态码必须是 SUCCESS", Status.SUCCESS, recorder.status);
-        assertEquals("成功收口必须落到统一终态 DONE", BlueprintJobStage.DONE, lifecycleStage(job));
+        assertEquals("成功收口必须落到统一终态 DONE", JobState.Lifecycle.SUCCEEDED, lifecycleStage(job));
         assertEquals("成功相位是 DONE", RunPhase.DONE, recorder.phase);
         assertEquals("八格都要被即时确认安装成功", 8L,
             ((Number) readField(job, "placedBlocks")).longValue());
@@ -1119,7 +1130,7 @@ public class PlacementJobTest {
 
         job.step(PlacementJobTest.tickBudget());
         // 段驱动：PREFLIGHT 走完即进 APPLY（不再有 SNAPSHOT）
-        assertEquals("预检必须先在空气世界里通过", "APPLY", String.valueOf(readField(job, "stage")));
+        assertEquals("预检必须先在空气世界里通过", "APPLY", String.valueOf(jobState(job).phase()));
         world.air = false;
 
         drive(job, 8);
@@ -1191,7 +1202,7 @@ public class PlacementJobTest {
         assertEquals("两段合计只记锚点一份（伙伴自身不得另收）", 1L, adapter.escrowedTotal);
         assertEquals("整组两格都即时确认安装成功", 2L,
             ((Number) readField(job, "placedBlocks")).longValue());
-        jobCostResolver = new PlacementItemCostResolver();
+        jobCostResolver = CostSeamTestBridge.resolverWithItem(null);
         job.releaseResources();
     }
 
@@ -1351,7 +1362,7 @@ public class PlacementJobTest {
         assertEquals("前单元尚未完成FINALIZE，退回未完成安装扣款", 1L, job.counters().getRefunded());
         assertEquals("未完成单元没有净消费", 0L, job.counters().getNetConsumed());
         assertEquals("现场保留：第一个单元的两格必须留着", 2, world.blocks.size());
-        jobCostResolver = new PlacementItemCostResolver();
+        jobCostResolver = CostSeamTestBridge.resolverWithItem(null);
         job.releaseResources();
     }
 
@@ -1433,7 +1444,7 @@ public class PlacementJobTest {
             }
         } finally {
             setField(registry, ServerProjectionRegistry.class, "refundObservations", previous);
-            jobCostResolver = new PlacementItemCostResolver();
+            jobCostResolver = CostSeamTestBridge.resolverWithItem(null);
         }
     }
 
@@ -1498,7 +1509,7 @@ public class PlacementJobTest {
             }
         } finally {
             setField(singleton, ServerProjectionRegistry.class, "refundObservations", previous);
-            jobCostResolver = new PlacementItemCostResolver();
+            jobCostResolver = CostSeamTestBridge.resolverWithItem(null);
         }
     }
 
@@ -1740,10 +1751,10 @@ public class PlacementJobTest {
     }
 
     private static void advanceTo(BuildJob job, Stage target) throws Exception {
-        for (int tick = 0; tick < 128 && readField(job, "stage") != target && !isDone(job); tick++) {
+        for (int tick = 0; tick < 128 && jobState(job).phase() != target && !isDone(job); tick++) {
             job.step(PlacementJobTest.tickBudget());
         }
-        assertEquals("必须真实推进到目标阶段", target, readField(job, "stage"));
+        assertEquals("必须真实推进到目标阶段", target, jobState(job).phase());
     }
 
     private static UnitChargeReceipt pendingReceipt(BuildJob job) {
@@ -2311,7 +2322,7 @@ public class PlacementJobTest {
                         QzbpCodec.write(blueprint, bytes);
                         OrthogonalTransform transform = OrthogonalTransform.quarterTurnY();
                         TransformedPlacementCursor source = new TransformedPlacementCursor(blueprint, transform,
-                            new LegacyBlockStateAdapter());
+                            club.heiqi.qz_architect.integration.minecraft.ContentRulesTestSupport.rules());
                         assertEquals(18L, source.getDimensions().getSizeX());
                         assertEquals(2L, source.getDimensions().getSizeZ());
                         RegionBounds bounds = RegionBounds.at(-17, 64, 15,
@@ -2383,7 +2394,7 @@ public class PlacementJobTest {
             }
         } finally {
             resident.set(null, previous);
-            jobCostResolver = new PlacementItemCostResolver();
+            jobCostResolver = CostSeamTestBridge.resolverWithItem(null);
         }
     }
 
@@ -2415,7 +2426,7 @@ public class PlacementJobTest {
             boolean checked = false;
             for (int tick = 0; tick < 512 && !isDone(job); tick++) {
                 job.step(PlacementJobTest.tickBudget());
-                if (!checked && readField(job, "stage") == Stage.RELEASE && world.blocks.size() == 2) {
+                if (!checked && jobState(job).phase() == Stage.RELEASE && world.blocks.size() == 2) {
                     assertEquals(anchor, world.writeOrder.get(0));
                     assertEquals(partner, world.writeOrder.get(1));
                     assertTrue(world.notifications.contains(anchor));
@@ -2431,7 +2442,7 @@ public class PlacementJobTest {
             assertEquals(2, world.blocks.size());
             job.releaseResources();
         }
-        jobCostResolver = new PlacementItemCostResolver();
+        jobCostResolver = CostSeamTestBridge.resolverWithItem(null);
     }
 
     /** 强制模式投影：空状态也会被真的写下去。 */
@@ -2534,7 +2545,7 @@ public class PlacementJobTest {
         Blueprint blueprint = club.heiqi.qz_architect.blueprint.placement.PlacementBlueprints
             .decode(projection.getQzbp(), club.heiqi.qz_architect.integration.ServerPlacementConfig.decodePolicy());
         TransformedPlacementCursor transformed = new TransformedPlacementCursor(
-            blueprint, projection.getTransform(), new LegacyBlockStateAdapter());
+            blueprint, projection.getTransform(), club.heiqi.qz_architect.integration.minecraft.ContentRulesTestSupport.rules());
         PlacementScope scope = PlacementScope.full(
             transformed.getDimensions().getSizeX(),
             transformed.getDimensions().getSizeY(),
@@ -2630,7 +2641,7 @@ public class PlacementJobTest {
     }
 
     private static boolean isDone(BuildJob job) throws Exception {
-        return "DONE".equals(String.valueOf(readField(job, "stage")));
+        return "DONE".equals(String.valueOf(jobState(job).phase()));
     }
 
     /**
@@ -2685,7 +2696,7 @@ public class PlacementJobTest {
         }
 
         @Override
-        public boolean restoreTileEntityData(Block block, int metadata, ComponentData tileEntityData) {
+        public boolean restoreTileEntityData(Block block, int metadata, ComponentData tileEntityData, boolean classifiedContainer) {
             return true;
         }
 

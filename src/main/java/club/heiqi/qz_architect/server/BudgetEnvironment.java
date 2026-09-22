@@ -19,8 +19,8 @@ import club.heiqi.qz_architect.integration.minecraft.MaterialIdentities;
 import club.heiqi.qz_architect.integration.minecraft.MinecraftTileEntityDataAdapter;
 import club.heiqi.qz_architect.integration.minecraft.PlacementItemCostResolver;
 import club.heiqi.qz_architect.integration.minecraft.gate.ContainerGateAdapters;
-import club.heiqi.qz_architect.integration.minecraft.material.MaterialCostAdapters;
-import club.heiqi.qz_architect.integration.minecraft.state.BlockStateAdapters;
+import club.heiqi.qz_architect.integration.minecraft.MinecraftContributions;
+import club.heiqi.qz_architect.integration.minecraft.MinecraftContentRules;
 import cpw.mods.fml.common.Loader;
 import cpw.mods.fml.common.ModContainer;
 import net.minecraft.block.Block;
@@ -42,12 +42,14 @@ final class BudgetEnvironment {
     private Snapshot cached;
 
     Snapshot current() {
-        long stateRevision = BlockStateAdapters.revision();
-        long costRevision = MaterialCostAdapters.revision();
+        MinecraftContentRules rules = MinecraftContributions.current();
+        long stateRevision = rules.snapshot().revision();
+        long costRevision = stateRevision;
         long gateRevision = ContainerGateAdapters.revision();
         String policy = policyFingerprint();
         if (cached != null && cached.stateRevision == stateRevision && cached.costRevision == costRevision
-            && cached.gateRevision == gateRevision && cached.policy.equals(policy)) {
+            && cached.gateRevision == gateRevision && cached.policy.equals(policy)
+            && cached.rules.snapshot().semanticFingerprint().equals(rules.snapshot().semanticFingerprint())) {
             return cached;
         }
         // 门面 invalidate 同时使平台映射快照失效；昂贵读取只在首次主动使用或水位改变时发生。
@@ -59,8 +61,8 @@ final class BudgetEnvironment {
         String costs = null;
         String gates = null;
         try {
-            states = BlockStateAdapters.semanticFingerprint();
-            costs = MaterialCostAdapters.semanticFingerprint();
+            states = rules.snapshot().semanticFingerprint();
+            costs = states;
             gates = ContainerGateAdapters.semanticFingerprint();
         } catch (RuntimeException | LinkageError | StackOverflowError failure) {
             // 签名也是外部回调。故障按当前水位缓存为不可证明，不让它中断 BUILD 或每 tick 重试。
@@ -80,7 +82,7 @@ final class BudgetEnvironment {
             environmentFields.add(stateRevision + ":" + costRevision + ":" + gateRevision);
         }
         String environment = BudgetIdentity.fingerprint(environmentFields);
-        cached = new Snapshot(stateRevision, costRevision, gateRevision, policy, environment);
+        cached = new Snapshot(stateRevision, costRevision, gateRevision, policy, environment, rules);
         return cached;
     }
 
@@ -187,13 +189,15 @@ final class BudgetEnvironment {
     }
 
     static final class Snapshot {
+        final MinecraftContentRules rules;
         final long stateRevision;
         final long costRevision;
         final long gateRevision;
         final String policy;
         final String fingerprint;
 
-        Snapshot(long stateRevision, long costRevision, long gateRevision, String policy, String fingerprint) {
+        Snapshot(long stateRevision, long costRevision, long gateRevision, String policy, String fingerprint, MinecraftContentRules rules) {
+            this.rules = rules;
             this.stateRevision = stateRevision;
             this.costRevision = costRevision;
             this.gateRevision = gateRevision;

@@ -38,7 +38,10 @@ import net.minecraft.nbt.NBTTagCompound;
  * 恢复（{@code apply}）都基于它。因此钩子必须是确定的：同一 payload + 同一注册集合 ⇒ 同一结果。
  * 依赖世界状态或随机数的实现，会让"刚放下去就判定不一致"变成随机现象。</p>
  */
-public interface TileEntityCodec {
+public interface TileEntityCodec extends club.heiqi.qz_architect.blueprint.adapter.BudgetSemanticContributor {
+
+    /** owner 绑定解释配置及执行闭包；仅配置不可变的实现可以返回自身。不得在结果内读取当前全局规则。 */
+    TileEntityCodec bind();
 
     /** @return 稳定标识；<b>请同时覆写 {@code toString()} 返回同一个值</b>（诊断快照与冲突报错读的是 {@code toString()}） */
     String id();

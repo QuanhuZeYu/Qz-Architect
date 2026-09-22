@@ -69,6 +69,7 @@ public class TileEntityCodecsTest {
 
     /** 只关心注册表语义的插件：钩子原样返回。 */
     private static final class NamedCodec implements TileEntityCodec {
+        @Override public TileEntityCodec bind() { return this; }
 
         private final String name;
 

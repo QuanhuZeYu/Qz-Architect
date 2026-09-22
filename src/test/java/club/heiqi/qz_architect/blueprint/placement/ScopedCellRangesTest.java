@@ -152,7 +152,7 @@ public class ScopedCellRangesTest {
         long sizeZ = 17L;
         Blueprint blueprint = emptyBlueprint(sizeX, sizeY, sizeZ);
         TransformedPlacementCursor source = new TransformedPlacementCursor(
-            blueprint, OrthogonalTransform.identity(), new LegacyBlockStateAdapter());
+            blueprint, OrthogonalTransform.identity(), club.heiqi.qz_architect.integration.minecraft.ContentRulesTestSupport.rules());
         PlacementScope scope = PlacementScope.of(
             PlacementScope.AXIS_Y, 10, 10, sizeX, sizeY, sizeZ);
         ScopedPlacementCursor serverCursor = new ScopedPlacementCursor(source, scope);

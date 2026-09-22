@@ -17,7 +17,7 @@ import club.heiqi.qz_architect.QzArchitect;
 import club.heiqi.qz_architect.blueprint.io.BlueprintFormatException;
 import club.heiqi.qz_architect.blueprint.io.BlueprintTooLargeException;
 import club.heiqi.qz_architect.blueprint.io.MalformedBlueprintException;
-import club.heiqi.qz_architect.blueprint.job.BlueprintJobStage;
+import club.heiqi.qz_architect.blueprint.job.JobState;
 import club.heiqi.qz_architect.blueprint.job.JobLifecycle;
 import club.heiqi.qz_architect.blueprint.model.Blueprint;
 import club.heiqi.qz_architect.blueprint.model.CellSource;
@@ -37,7 +37,8 @@ import club.heiqi.qz_architect.blueprint.transform.OrthogonalTransform;
 import club.heiqi.qz_architect.blueprint.transform.TransformedDimensions;
 import club.heiqi.qz_architect.integration.ServerPlacementConfig;
 import club.heiqi.qz_architect.integration.minecraft.BlockIdentityResolver;
-import club.heiqi.qz_architect.integration.minecraft.LegacyBlockStateAdapter;
+import club.heiqi.qz_architect.integration.minecraft.MinecraftContentRules;
+import club.heiqi.qz_architect.integration.minecraft.MinecraftContributions;
 import club.heiqi.qz_architect.integration.minecraft.MinecraftBlockIdentity;
 import club.heiqi.qz_architect.integration.minecraft.MinecraftPlacementWorldBridge;
 import club.heiqi.qz_architect.integration.minecraft.MaterialIdentities;
@@ -264,8 +265,6 @@ public final class ServerProjectionRegistry {
         return port != null ? port : NETWORK_TERMINAL_RECEIPT;
     }
 
-    private final LegacyBlockStateAdapter stateAdapter = new LegacyBlockStateAdapter();
-    private final MinecraftTileEntityDataAdapter tileEntityAdapter = new MinecraftTileEntityDataAdapter();
     private boolean registered;
     /**
      * 投影表：以投影 id 为键（蓝图 §4.1）。
@@ -491,8 +490,7 @@ public final class ServerProjectionRegistry {
                 projection.beginBudget(identity, volume);
                 markDirty(projection.getId());
             }
-            budgets.put(id, new BudgetComputation(projection, blueprint, stateAdapter, tileEntityAdapter,
-                new PlacementItemCostResolver(), budgetEnvironment, environment));
+            budgets.put(id, new BudgetComputation(projection, blueprint, environment.rules, budgetEnvironment, environment));
         } catch (IOException | RuntimeException | LinkageError | StackOverflowError failure) {
             if (projections.get(id) != projection) {
                 return;
@@ -539,7 +537,7 @@ public final class ServerProjectionRegistry {
             return false;
         }
         ProjectionJob job = jobs.get(id);
-        if (job instanceof BuildJob && ((BuildJob) job).stage == BuildJob.Stage.SETTLING) {
+        if (job instanceof BuildJob && ((BuildJob) job).stage() == BuildJob.Stage.SETTLING) {
             return false;
         }
         if (computation.environmentChanged()) {
@@ -642,7 +640,7 @@ public final class ServerProjectionRegistry {
             return;
         }
         ProjectionJob running = jobs.get(id);
-        if (running instanceof BuildJob && ((BuildJob) running).stage == BuildJob.Stage.SETTLING) {
+        if (running instanceof BuildJob && ((BuildJob) running).stage() == BuildJob.Stage.SETTLING) {
             // 结算全部提交前不保存收尾中间态，也不阻塞其他投影的周期保存。
             dirtyProjections.remove(id);
             dirtyProjections.add(id);
@@ -751,7 +749,7 @@ public final class ServerProjectionRegistry {
             // 在段划分落地之前，创建路径继续整份解码。
             Blueprint blueprint = PlacementBlueprints.decode(qzbp, ServerPlacementConfig.decodePolicy());
             TransformedPlacementCursor transformed = new TransformedPlacementCursor(
-                blueprint, request.getTransform(), stateAdapter);
+                blueprint, request.getTransform(), MinecraftContributions.current());
             // 创建始终覆盖全域；方向在薄层执行启用前不接受客户端配置。
             // 仍对完整变换后 AABB 检查坐标溢出与世界边界。
             PlacementScope scope = resolveScope(transformed.getDimensions());
@@ -977,7 +975,7 @@ public final class ServerProjectionRegistry {
         ProjectionJob activeJob = jobs.get(id);
         // 未决材料先收敛；接管后的可靠供料收尾由 forgetSupplies 统一完成，不抢先保存中间账。
         if (pendingTakeovers.containsKey(id)
-            || (activeJob instanceof BuildJob && ((BuildJob) activeJob).stage == BuildJob.Stage.SETTLING)) return false;
+            || (activeJob instanceof BuildJob && ((BuildJob) activeJob).stage() == BuildJob.Stage.SETTLING)) return false;
         try {
             if (scopeFailure(run.player, projection.getDimension()) != null) {
                 finishSupply(run, Status.WORLD_CHANGED);
@@ -1003,7 +1001,7 @@ public final class ServerProjectionRegistry {
                     }
                     if (prepared.add(preparation)) preparation.step(work);
                     if (preparation.canContinueThisTick()) prepared.remove(preparation);
-                    if (preparation.stage == BuildJob.Stage.DONE) {
+                    if (preparation.stage() == BuildJob.Stage.DONE) {
                         finishSupply(run, preparation.failureStatus == null
                             ? Status.PLACEMENT_FAILED : preparation.failureStatus);
                         return false;
@@ -1040,16 +1038,17 @@ public final class ServerProjectionRegistry {
     private BuildJob prepareDemand(SupplyRun run) throws IOException {
         Projection projection = run.projection;
         Blueprint blueprint = decodeForActiveProjection(projection);
+        MinecraftContentRules rules = MinecraftContributions.current();
         TransformedPlacementCursor transformed = new TransformedPlacementCursor(blueprint,
-            projection.getTransform(), stateAdapter);
+            projection.getTransform(), rules);
         PlacementScope scope = resolveScope(transformed.getDimensions());
         ScopedPlacementCursor cursor = new ScopedPlacementCursor(transformed, scope, transformed);
         RegionBounds bounds = MinecraftWorldDomain.at(projection.getOriginX(), projection.getOriginY(),
             projection.getOriginZ(), cursor.getDimensions().getSizeX(), cursor.getDimensions().getSizeY(),
             cursor.getDimensions().getSizeZ());
         return new BuildJob(run.player, projection, (WorldServer) run.player.worldObj, cursor, bounds,
-            run.identity, observations, MinecraftBlockIdentity.INSTANCE, stateAdapter, tileEntityAdapter,
-            PlacementModeAdapterFactory.forPlayer(run.player), new PlacementItemCostResolver(),
+            run.identity, observations, MinecraftBlockIdentity.INSTANCE, rules, rules.components(),
+            PlacementModeAdapterFactory.forPlayer(run.player), new PlacementItemCostResolver(rules),
             (target, required) -> null, (status, phase, placed, detail) -> {}, BuildJob.Purpose.PREPARE_DEMAND);
     }
 
@@ -1157,8 +1156,9 @@ public final class ServerProjectionRegistry {
                 receiptQuietly(sink, operationReceipt(Operation.BUILD, Status.PROJECTION_NOT_FOUND, projectionId));
                 return;
             }
+            MinecraftContentRules rules = MinecraftContributions.current();
             TransformedPlacementCursor transformed = new TransformedPlacementCursor(
-                blueprint, projection.getTransform(), stateAdapter);
+                blueprint, projection.getTransform(), rules);
             PlacementScope scope = resolveScope(transformed.getDimensions());
             // 第三参必须给 transformed：它是唯一同时掌握源配对信息与目标坐标的一方
             //（{@code PlacementGroupSource}）。只传前两参会让 groupSource 恒 null ⇒
@@ -1198,10 +1198,10 @@ public final class ServerProjectionRegistry {
                 identity,
                 observations,
                 MinecraftBlockIdentity.INSTANCE,
-                stateAdapter,
-                tileEntityAdapter,
+                rules,
+                rules.components(),
                 modeAdapter,
-                new PlacementItemCostResolver(),
+                new PlacementItemCostResolver(rules),
                 new MaterialEscrow() {
 
                     @Override
@@ -1385,7 +1385,7 @@ public final class ServerProjectionRegistry {
         try {
             Blueprint blueprint = PlacementBlueprints.decode(projection.getQzbp(), ServerPlacementConfig.decodePolicy());
             TransformedPlacementCursor cursor = new TransformedPlacementCursor(
-                blueprint, projection.getTransform(), stateAdapter);
+                blueprint, projection.getTransform(), MinecraftContributions.current());
             RegionBounds target = MinecraftWorldDomain.at(request.getOriginX(), request.getOriginY(), request.getOriginZ(),
                 cursor.getDimensions().getSizeX(), cursor.getDimensions().getSizeY(), cursor.getDimensions().getSizeZ());
             int oldX = projection.getOriginX();
@@ -1462,7 +1462,7 @@ public final class ServerProjectionRegistry {
         if (running instanceof BuildJob) {
             BuildJob build = (BuildJob) running;
             build.abortWithoutRollback();
-            if (build.stage != BuildJob.Stage.DONE) {
+            if (build.stage() != BuildJob.Stage.DONE) {
                 pendingTakeovers.put(id, takeover);
                 return false;
             }
@@ -1910,7 +1910,7 @@ public final class ServerProjectionRegistry {
                 if (jobs.get(Long.valueOf(job.requestId())) != job) continue;
                 job.step(work);
                 if (job instanceof BuildJob && ((BuildJob) job).canContinueThisTick()) yielded.remove(worker);
-                if (job instanceof BuildJob && ((BuildJob) job).stage == BuildJob.Stage.DONE) {
+                if (job instanceof BuildJob && ((BuildJob) job).stage() == BuildJob.Stage.DONE) {
                     PendingTakeover continuation = pendingTakeovers.remove(Long.valueOf(job.requestId()));
                     if (continuation != null) {
                         Projection projection = projections.get(Long.valueOf(job.requestId()));
@@ -2173,39 +2173,21 @@ public final class ServerProjectionRegistry {
      */
     static final int EPOCH = new java.util.Random().nextInt();
 
-    /**
-     * 统一生命周期阶段 → 跨端运行相位。
-     *
-     * <p>BUILD 内部相位投影到这张表上，客户端不依赖执行器内部阶段。{@link BlueprintJobStage#TRANSFERRING} 当前没有放置侧产生点，
-     * 映射到 {@link RunPhase#PREPARING} 而不是抛错——真接上传送阶段时这里要一并复核。</p>
-     */
-    static RunPhase runPhaseOf(BlueprintJobStage stage) {
-        switch (stage) {
-            case CREATED:
-                return RunPhase.ACCEPTED;
-            case SCANNING:
-            case TRANSFERRING:
-                return RunPhase.PREPARING;
-            case ENCODING:
-                return RunPhase.INSTALLING;
-            case FINALIZING:
-                return RunPhase.FINALIZING;
-            case ROLLING_BACK:
-                return RunPhase.ROLLING_BACK;
-            case PAUSED:
-                return RunPhase.PAUSED;
-            case DONE:
-                return RunPhase.DONE;
-            case CANCELLED:
-                return RunPhase.CANCELLED;
-            case FAILED:
-                return RunPhase.FAILED;
-            default:
-                // 静默兜底会让新阶段悄悄被当成"失败"：显式列出全部取值，新增阶段时必须回来接线
-                //（与 BuildJob.progressStageOf 同一条做法：段级子相位 → 跨端阶段同样显式列全）
-                throw new IllegalStateException("Unmapped blueprint job stage: " + stage);
+    /** 唯一状态聚合到跨端读数的显式映射；不以 ordinal 作为协议稳定码。 */
+    static RunPhase runPhaseOf(JobState<BuildJob.Stage> state) {
+        switch (state.lifecycle()) {
+            case CREATED: return RunPhase.ACCEPTED;
+            case RUNNING:
+                return state.phase() == BuildJob.Stage.DEFINITION ? RunPhase.PREPARING : RunPhase.INSTALLING;
+            case PAUSED: return RunPhase.PAUSED;
+            case DRAINING: return RunPhase.FINALIZING;
+            case SUCCEEDED: return RunPhase.DONE;
+            case FAILED: return RunPhase.FAILED;
+            case CANCELLED: return RunPhase.CANCELLED;
+            default: throw new IllegalStateException("Unmapped job lifecycle: " + state.lifecycle());
         }
     }
+
 
     /**
      * 结果码 → 终止语义。相位 {@code DONE} 只负责「结束了」，方式由这张映射定；
@@ -2247,21 +2229,20 @@ public final class ServerProjectionRegistry {
     /**
      * 终止语义 → 统一终态。
      *
-     * <p>成功与失败走 {@link club.heiqi.qz_architect.blueprint.job.JobLifecycle#finish(boolean)}（成功必经收口
-     * 阶段）；取消与停机放弃都是 {@code CANCELLED}——停机时世界已被同步回滚，玩家没拿到回执，把它记成「失败」
-     * 会与真实失败混淆。放置侧的取消在统一语义里只有一种终态，这里不额外发明状态码。</p>
+     * <p>这里仅形成终结意图；成功、失败、取消都必须通过 DRAINING 收敛未决单元和资源责任。
+     * 停机保留已写现场；首个实质失败不能被后来的取消意图覆盖。</p>
      */
-    static BlueprintJobStage terminalStage(Settlement settlement) {
+    static JobState.TerminalIntent terminalStage(Settlement settlement) {
         if (settlement == null) {
             throw new IllegalArgumentException("Settlement must not be null");
         }
         switch (settlement) {
             case SUCCESS:
-                return BlueprintJobStage.DONE;
+                return JobState.TerminalIntent.SUCCEEDED;
             case FAILURE:
-                return BlueprintJobStage.FAILED;
+                return JobState.TerminalIntent.FAILED;
             case ABANDONED:
-                return BlueprintJobStage.CANCELLED;
+                return JobState.TerminalIntent.CANCELLED;
             default:
                 throw new IllegalStateException("Unmapped settlement: " + settlement);
         }
@@ -2476,8 +2457,8 @@ public final class ServerProjectionRegistry {
          *
          * <p><b>为什么删掉了旧的两个成员与整条回滚链</b>：SNAPSHOT 拍的是全域 before-image，流式语义下
          * 没有真源；四个 {@code ROLLBACK_*} 是"失败还原世界"的实现，而 2B 的 BUILD 一律保留现场。统一
-         * 阶段（{@link BlueprintJobStage}）的投影也随之收敛：整轮恒停在 {@code ENCODING}，段级回 PREFLIGHT
-         * 不再产生"统一阶段回边"。{@code DONE} 只是本作业的内部哨兵，不参与相位投影。</p>
+         * 工作阶段保存在同一 {@link JobState} 中；片循环不改变 RUNNING 生命周期。
+         * {@code DONE} 只在结算与资源责任全部收敛后设置，不作为提前终结的控制面。</p>
          */
         enum Stage {
             DEFINITION,
@@ -2524,9 +2505,9 @@ public final class ServerProjectionRegistry {
         /** 本 run 组闭包窗口：普通薄片至多五列，低配置单格至多两列；与全域尺寸无关。 */
         private final int windowColumns;
 
-        private Stage stage = Stage.PREFLIGHT;
-        /** 迁移的唯一控制面：受理时 CREATED → SCANNING → ENCODING，整轮不再离开 ENCODING。 */
-        private final JobLifecycle lifecycle = new JobLifecycle(BlueprintJobStage.CREATED);
+        /** 业务阶段与未决责任在同一个状态聚合中发布。 */
+        private final JobLifecycle<Stage> lifecycle = new JobLifecycle<Stage>(Stage.PREFLIGHT);
+        private Stage stage() { return lifecycle.state().phase(); }
         private Status failureStatus;
         /** 首个失败相位：只用于日志、首失败载荷与用例诊断。 */
         private Stage failureStage;
@@ -2678,9 +2659,10 @@ public final class ServerProjectionRegistry {
             if (purpose == Purpose.BUILD) projection.getBuffer().beginRun();
             // 受理：CREATED 不能直接到 ENCODING；受理时同步 CREATED -> SCANNING -> ENCODING。
             // 此后从首段 PREFLIGHT 到末段 RELEASE 一直停在 ENCODING（段级子相位自行循环）。
-            lifecycle.advanceTo(BlueprintJobStage.SCANNING);
-            lifecycle.advanceTo(BlueprintJobStage.ENCODING);
-            if (definition != null) stage = Stage.DEFINITION;
+            lifecycle.retainResponsibility("build-window");
+            lifecycle.retainResponsibility("build-reservations");
+            if (definition != null) lifecycle.retainResponsibility("build-definition");
+            if (definition != null) lifecycle.phase(Stage.DEFINITION);
         }
 
         /**
@@ -2689,7 +2671,7 @@ public final class ServerProjectionRegistry {
          * <p>只请求停止新安装，未决凭据经后续 tick 判定后才释放预留、发布终态。</p>
          */
         public void abortWithoutRollback() {
-            if (stage == Stage.DONE) {
+            if (stage() == Stage.DONE) {
                 return;
             }
             aborted = true;
@@ -2712,39 +2694,40 @@ public final class ServerProjectionRegistry {
 
         /** 释放本作业的定义租约、窗口列与运行期预留；未决材料先收敛，不保存世界账本。 */
         public void releaseResources() {
-            if (!pendingUnits.isEmpty()) {
-                return;
+            if (!pendingUnits.isEmpty() || lifecycle.isTerminal()) return;
+            if (lifecycle.state().lifecycle() != JobState.Lifecycle.DRAINING) {
+                lifecycle.beginDrain(purpose == Purpose.PREPARE_DEMAND && demand.isComplete()
+                    ? JobState.TerminalIntent.SUCCEEDED : JobState.TerminalIntent.CANCELLED, null);
+                lifecycle.phase(Stage.SETTLING);
             }
-            releaseAllReservations();
-            releaseDefinition();
-            try {
-                chunks.releaseAll();
-            } catch (RuntimeException | LinkageError failure) {
-                QzArchitect.LOG.warn("Could not release the blueprint activity window", failure);
+            if (drainResources()) {
+                lifecycle.phase(Stage.DONE);
+                lifecycle.completeDrain();
             }
         }
 
         /** 上次 step 已跨过阶段边界且未阻塞；只允许外层公平轮转继续，不赠送新预算。 */
         boolean canContinueThisTick() {
-            return continueThisTick && stage != Stage.DONE
+            return continueThisTick && stage() != Stage.DONE
                 && !(purpose == Purpose.PREPARE_DEMAND && demand.isComplete());
         }
 
         public void step(CellWorkBudget work) {
             continueThisTick = false;
-            Stage entered = stage;
+            Stage entered = stage();
             workBudget = work;
             if (!work.hasTimeLeft()) return;
+            if (lifecycle.state().lifecycle() == JobState.Lifecycle.CREATED) lifecycle.start();
             try {
-                if (stage == Stage.DONE || (purpose == Purpose.PREPARE_DEMAND && demand.isComplete())) {
+                if (stage() == Stage.DONE || (purpose == Purpose.PREPARE_DEMAND && demand.isComplete())) {
                     return;
                 }
-                if (stage == Stage.SETTLING) {
+                if (stage() == Stage.SETTLING) {
                     advanceSettlement(false);
                     publishProgress();
                     return;
                 }
-                if (stage == Stage.DEFINITION) {
+                if (stage() == Stage.DEFINITION) {
                     advanceStage();
                     publishProgress();
                     return;
@@ -2754,7 +2737,7 @@ public final class ServerProjectionRegistry {
                     chunkAdvanceBudget = work;
                     chunks.advance(work);
                 }
-                if (stage != Stage.DONE) {
+                if (stage() != Stage.DONE) {
                     Status chunkFailure = chunks.failureStatus();
                     if (chunkFailure != null) {
                         failAt(chunkFailure, null, chunks.failureX(), bounds.minY(), chunks.failureZ());
@@ -2779,32 +2762,32 @@ public final class ServerProjectionRegistry {
             } catch (RuntimeException | LinkageError failure) {
                 fail(rejectionStatus(failure), failure);
             } finally {
-                continueThisTick = stage != entered && stage != Stage.DONE && stage != Stage.SETTLING
+                continueThisTick = stage() != entered && stage() != Stage.DONE && stage() != Stage.SETTLING
                     && !stalled && failureStatus == null;
             }
         }
 
         private void advanceStage() throws IOException {
-            if (stage == Stage.DONE || !workBudget.hasTimeLeft()) {
+            if (stage() == Stage.DONE || !workBudget.hasTimeLeft()) {
                 return;
             }
-            Stage entered = stage;
+            Stage entered = stage();
             do {
                 stalled = false;
                 long beforeIndex = cellIndex;
                 int beforePass = pass;
                 advanceStageOnce();
                 // DEFINITION.advance 每次成功都消费一个定义 cell；其它阶段必须推进游标/趟次或迁移。
-                if (stage == entered && entered != Stage.DEFINITION
+                if (stage() == entered && entered != Stage.DEFINITION
                     && cellIndex == beforeIndex && pass == beforePass) stalled = true;
-            } while (stage == entered && !stalled && workBudget.hasTimeLeft());
+            } while (stage() == entered && !stalled && workBudget.hasTimeLeft());
         }
 
         private void advanceStageOnce() throws IOException {
-            switch (stage) {
+            switch (stage()) {
                 case DEFINITION:
                     if (!definition.isReady()) definition.advance();
-                    if (definition.isReady()) stage = Stage.PREFLIGHT;
+                    if (definition.isReady()) lifecycle.phase(Stage.PREFLIGHT);
                     return;
                 case PREFLIGHT:
                     prepareSegment();
@@ -2827,7 +2810,7 @@ public final class ServerProjectionRegistry {
                 case DONE:
                     return;
                 default:
-                    throw new AssertionError(stage);
+                    throw new AssertionError(stage());
             }
         }
 
@@ -2951,7 +2934,7 @@ public final class ServerProjectionRegistry {
             // 段需求全知：把差额托管进容器并预留本段额度（写前消费的前提）
             demand.complete();
             if (purpose == Purpose.PREPARE_DEMAND) {
-                stage = Stage.APPLY;
+                lifecycle.phase(Stage.APPLY);
                 return;
             }
             // 末格回调可以耗尽时间；来源事务是下一项工作，不能借末格的原子边界越界启动。
@@ -3041,7 +3024,7 @@ public final class ServerProjectionRegistry {
 
         private void addUnitCost(long anchorIndex, PlacementSlot anchorSlot) throws IOException {
             RequiredItemStack required =
-                itemCostResolver.resolve(desired(anchorSlot), anchorSlot.getContent().getComponent(ComponentData.BLOCK_ENTITY));
+                itemCostResolver.resolve(anchorSlot.getContent(), desired(anchorSlot));
             if (required != null) {
                 segmentRequired.add(required);
                 demand.add(anchorIndex, required);
@@ -3227,7 +3210,8 @@ public final class ServerProjectionRegistry {
                     return MemberResult.failed(Status.PLACEMENT_FAILED, null, x, y, z);
                 }
                 ComponentData data = slot.getContent().getComponent(ComponentData.BLOCK_ENTITY);
-                if (data != null && modeAdapter.restoreTileEntityData(target.getBlock(), target.getMetadata(), data)) {
+                if (data != null && modeAdapter.restoreTileEntityData(target.getBlock(), target.getMetadata(), data,
+                    classifiedContainer(slot, target))) {
                     if (!worldBridge.applyComponent(x, y, z, ComponentChange.replace(data))) {
                         return MemberResult.failed(Status.PLACEMENT_FAILED, null, x, y, z);
                     }
@@ -3385,7 +3369,7 @@ public final class ServerProjectionRegistry {
         private boolean chargeUnit(Unit unit, PlacementSlot anchorSlot) {
             RequiredItemStack required;
             try {
-                required = itemCostResolver.resolve(desired(anchorSlot), anchorSlot.getContent().getComponent(ComponentData.BLOCK_ENTITY));
+                required = itemCostResolver.resolve(anchorSlot.getContent(), desired(anchorSlot));
             } catch (IOException failure) {
                 throw new IllegalStateException("Could not resolve placement item cost", failure);
             }
@@ -3406,6 +3390,7 @@ public final class ServerProjectionRegistry {
             }
             demand.resolve(unit.anchorIndex);
             pendingUnits.put(Long.valueOf(unit.anchorIndex), new PendingUnit(unit, receipt));
+            lifecycle.retainResponsibility("unit:" + unit.anchorIndex);
             return true;
         }
 
@@ -3466,6 +3451,7 @@ public final class ServerProjectionRegistry {
                 appliedCells.remove(Long.valueOf(pending.unit.partnerIndex));
             }
             pendingUnits.remove(Long.valueOf(anchorIndex));
+            lifecycle.releaseResponsibility("unit:" + anchorIndex);
         }
 
         private void captureRefundDecision(PendingUnit pending) {
@@ -3550,17 +3536,17 @@ public final class ServerProjectionRegistry {
 
         private void publishProgress() {
             if (purpose == Purpose.PREPARE_DEMAND) return;
-            if (stage == Stage.DONE) {
+            if (stage() == Stage.DONE) {
                 return;
             }
-            if (stage == lastProgressStage && segmentOrdinal == lastProgressSegment && stalled == lastProgressWaiting) {
+            if (stage() == lastProgressStage && segmentOrdinal == lastProgressSegment && stalled == lastProgressWaiting) {
                 progressTicks++;
                 if (progressTicks < PROGRESS_TICKS_PER_FRAME) {
                     return;
                 }
             }
             progressTicks = 0;
-            lastProgressStage = stage;
+            lastProgressStage = stage();
             lastProgressSegment = segmentOrdinal;
             lastProgressWaiting = stalled;
             try {
@@ -3626,16 +3612,16 @@ public final class ServerProjectionRegistry {
         }
 
         RunSnapshot progressReading(long revision) {
-            if (stage == Stage.DONE) {
-                return new RunSnapshot(runIdentity(), runPhaseOf(lifecycle.stage()), null,
+            if (stage() == Stage.DONE) {
+                return new RunSnapshot(runIdentity(), runPhaseOf(lifecycle.state()), null,
                     segmentOrdinal, releasedSlots, cursor.getVolume(), RunWait.NONE, 0L, counters(),
                     warnings(), firstFailure == null ? ResultDetail.none() : firstFailure, revision,
                     projection.getLayer(), segments.layerOrdinal(segmentOrdinal));
             }
             return new RunSnapshot(
                 runIdentity(),
-                runPhaseOf(lifecycle.stage()),
-                progressStageOf(stage == Stage.SETTLING ? settlementSource : stage),
+                runPhaseOf(lifecycle.state()),
+                progressStageOf(stage() == Stage.SETTLING ? settlementSource : stage()),
                 segmentOrdinal,
                 releasedSlots,
                 cursor.getVolume(),
@@ -3685,10 +3671,10 @@ public final class ServerProjectionRegistry {
          * 不再被后续失败覆盖。</p>
          */
         private void failWithDetail(Status status, Throwable failure, ResultDetail detail) {
-            if (stage == Stage.DONE) {
+            if (stage() == Stage.DONE) {
                 return;
             }
-            if (stage == Stage.SETTLING) {
+            if (stage() == Stage.SETTLING) {
                 // 供给异常后只检查已驻留列，仍按共享预算逐凭据收敛；同步全量仅属于真正停机。
                 advanceSettlement(false);
                 return;
@@ -3700,28 +3686,30 @@ public final class ServerProjectionRegistry {
             if (first) {
                 // **先采现场、后置相位**：采集自己可能抛，反序会让真正的原始码被诊断故障顶掉
                 ResultDetail captured = captureFirstFailure(status, detail);
-                failureStage = stage;
+                failureStage = stage();
                 firstFailure = captured;
             }
             if (failure != null) {
                 QzArchitect.LOG.error("Blueprint build job " + projection.getId() + " failed at phase "
-                    + stage + " (" + status + ")" + describeDetail(detail), failure);
+                    + stage() + " (" + status + ")" + describeDetail(detail), failure);
             } else if (first) {
                 QzArchitect.LOG.warn("Blueprint build job " + projection.getId() + " failed at phase "
-                    + stage + " (" + status + ")" + describeDetail(detail) + describeSummary(firstFailure));
+                    + stage() + " (" + status + ")" + describeDetail(detail) + describeSummary(firstFailure));
             }
             failureStatus = status;
             beginSettlement(status, worldWriteEntered ? RunPhase.PARTIAL_ERROR : RunPhase.FAILED);
         }
 
         private void beginSettlement(Status status, RunPhase phase) {
-            if (stage == Stage.DONE || stage == Stage.SETTLING) {
+            if (stage() == Stage.DONE || stage() == Stage.SETTLING) {
                 return;
             }
-            settlementSource = stage;
+            settlementSource = stage();
             settlementStatus = status;
             settlementPhase = phase;
-            stage = Stage.SETTLING;
+            lifecycle.beginDrain(terminalStage(settlementFor(status, phase)),
+                status == Status.SUCCESS || status == Status.NOTHING_PLACEABLE ? null : status.name());
+            lifecycle.phase(Stage.SETTLING);
             if (pendingUnits.isEmpty()) {
                 complete(status, phase);
             }
@@ -3751,53 +3739,40 @@ public final class ServerProjectionRegistry {
             if (next.isTerminalPhase()) {
                 throw new IllegalStateException("Terminal phase must be settled, not entered: " + next);
             }
-            stage = next;
+            lifecycle.phase(next);
             // **每个段级相位都从段首重新遍历**（非液体趟 → 液体趟）：不重置的话，上一相位结束时
             // cellIndex 已停在段末，新相位的 while 条件当场为假、整段空转（世界一格都不写）。
             cellIndex = 0L;
             pass = 0;
-            // 段级子相位不投影统一阶段：整轮恒停在 ENCODING（Q18；回边来源已删除）
+            // 工作片内阶段保留在同一聚合中；层片循环不产生生命周期回退。
         }
 
-        private void settle(Settlement settlement) {
-            chunks.releaseAll();
-            BlueprintJobStage terminal = ServerProjectionRegistry.terminalStage(settlement);
-            if (lifecycle.isTerminal()) {
-                if (lifecycle.stage() != terminal) {
-                    throw new IllegalStateException(
-                        "Job already settled as " + lifecycle.stage() + ", cannot settle as " + settlement);
-                }
-                return;
-            }
-            if (terminal == BlueprintJobStage.DONE) {
-                lifecycle.finish(true);
-            } else if (terminal == BlueprintJobStage.FAILED) {
-                lifecycle.finish(false);
-            } else {
-                lifecycle.advanceTo(terminal);
-            }
+        private static Settlement settlementFor(Status status, RunPhase phase) {
+            if (status != Status.SUCCESS && status != Status.NOTHING_PLACEABLE) return Settlement.FAILURE;
+            return phase == RunPhase.CANCELLED || phase == RunPhase.INTERRUPTED ? Settlement.ABANDONED : Settlement.SUCCESS;
         }
 
         private void complete(Status status, RunPhase phase) {
-            if (!pendingUnits.isEmpty()) {
-                throw new IllegalStateException("Cannot publish an unsettled build result");
+            if (lifecycle.isTerminal()) return;
+            if (!pendingUnits.isEmpty()) throw new IllegalStateException("Cannot publish an unsettled build result");
+            if (lifecycle.state().lifecycle() != JobState.Lifecycle.DRAINING) {
+                settlementSource = stage();
+                settlementStatus = status;
+                settlementPhase = phase;
+                lifecycle.beginDrain(terminalStage(settlementFor(status, phase)),
+                    status == Status.SUCCESS || status == Status.NOTHING_PLACEABLE ? null : status.name());
+                lifecycle.phase(Stage.SETTLING);
             }
-            stage = Stage.DONE;
-            releaseAllReservations();
-            releaseDefinition();
-            try {
-                // 成败按 **status** 判，相位只区分"放弃"：PARTIAL_ERROR / COMPLETE_WITH_SKIPS 不是
-                // 新的成败维度。按相位判会让一次 PLACEMENT_FAILED 的硬失败落成 DONE
-                //（PARTIAL_ERROR 落到 else -> SUCCESS -> finish(true)）。
-                Settlement settlement = phase == RunPhase.CANCELLED || phase == RunPhase.INTERRUPTED
-                    ? Settlement.ABANDONED
-                    : status == Status.SUCCESS || status == Status.NOTHING_PLACEABLE
-                        ? Settlement.SUCCESS
-                        : Settlement.FAILURE;
-                settle(settlement);
-            } catch (RuntimeException | LinkageError failure) {
-                QzArchitect.LOG.error("Blueprint placement job " + projection.getId()
-                    + " could not project " + status + " onto the unified lifecycle", failure);
+            if (!drainResources()) return;
+            lifecycle.phase(Stage.DONE);
+            lifecycle.completeDrain();
+            if (lifecycle.state().terminalIntent() == JobState.TerminalIntent.FAILED) {
+                if (status == Status.SUCCESS || status == Status.NOTHING_PLACEABLE) {
+                    status = failureStatus == null ? Status.PLACEMENT_FAILED : failureStatus;
+                }
+                if (phase == RunPhase.CANCELLED || phase == RunPhase.INTERRUPTED) {
+                    phase = worldWriteEntered ? RunPhase.PARTIAL_ERROR : RunPhase.FAILED;
+                }
             }
             if (!aborted) {
                 reportQuietly(status, phase);
@@ -3805,14 +3780,33 @@ public final class ServerProjectionRegistry {
             }
         }
 
-        private void releaseDefinition() {
-            if (definition == null) return;
+        /** 释放成功才撤销责任；异常保留 DRAINING，后续 tick 继续收敛。 */
+        private boolean drainResources() {
+            try {
+                releaseAllReservations();
+                lifecycle.releaseResponsibility("build-reservations");
+                if (!releaseDefinition()) return false;
+                chunks.releaseAll();
+                lifecycle.releaseResponsibility("build-window");
+                return lifecycle.state().responsibilities().isEmpty();
+            } catch (RuntimeException | LinkageError failure) {
+                lifecycle.cleanupFailed(failure.toString());
+                QzArchitect.LOG.warn("BUILD remains draining until owned resources are released", failure);
+                return false;
+            }
+        }
+
+        private boolean releaseDefinition() {
+            if (definition == null) return true;
             try {
                 definition.close();
-            } catch (IOException failure) {
-                QzArchitect.LOG.warn("Could not release BUILD definition index", failure);
-            } finally {
                 definition = null;
+                lifecycle.releaseResponsibility("build-definition");
+                return true;
+            } catch (IOException failure) {
+                lifecycle.cleanupFailed(failure.toString());
+                QzArchitect.LOG.warn("Could not release BUILD definition index; ownership retained", failure);
+                return false;
             }
         }
 
@@ -3830,7 +3824,7 @@ public final class ServerProjectionRegistry {
         }
 
         private ResultDetail captureFirstFailure(Status status, ResultDetail detail) {
-            ProgressStage progress = progressStageOf(stage);
+            ProgressStage progress = progressStageOf(stage());
             ExpectedActual states = null;
             try {
                 states = describeFailureStates(detail);
@@ -3865,13 +3859,14 @@ public final class ServerProjectionRegistry {
             ResolvedState target = desired(slot);
             ComponentData data = slot.getContent().getComponent(ComponentData.BLOCK_ENTITY);
             return ExpectedActual.of(
-                describeExpected(target, data),
+                describeExpected(slot, target, data),
                 worldBridge.describeActual(detail.getX(), detail.getY(), detail.getZ()));
         }
 
-        private String describeExpected(ResolvedState target, ComponentData data) throws IOException {
+        private String describeExpected(PlacementSlot slot, ResolvedState target, ComponentData data) throws IOException {
             boolean restore = data != null
-                && modeAdapter.restoreTileEntityData(target.getBlock(), target.getMetadata(), data);
+                && modeAdapter.restoreTileEntityData(target.getBlock(), target.getMetadata(), data,
+                    classifiedContainer(slot, target));
             return worldBridge.describeExpected(target, data, restore);
         }
 
@@ -3897,9 +3892,17 @@ public final class ServerProjectionRegistry {
 
         private ResolvedState desired(PlacementSlot slot) {
             try {
-                return stateAdapter.resolve(slot.getState());
+                return stateAdapter.resolve(slot.getContent());
             } catch (IOException failure) {
                 throw new IllegalStateException("Transformed placement state cannot be resolved", failure);
+            }
+        }
+
+        private boolean classifiedContainer(PlacementSlot slot, ResolvedState target) {
+            try {
+                return stateAdapter.isContainer(slot.getContent(), target);
+            } catch (IOException failure) {
+                throw new java.io.UncheckedIOException(failure);
             }
         }
 
@@ -3913,7 +3916,8 @@ public final class ServerProjectionRegistry {
             ComponentData data = slot.getContent().getComponent(ComponentData.BLOCK_ENTITY);
             ResolvedState target = desired(slot);
             boolean exact = exactTileEntity
-                && modeAdapter.restoreTileEntityData(target.getBlock(), target.getMetadata(), data);
+                && modeAdapter.restoreTileEntityData(target.getBlock(), target.getMetadata(), data,
+                    classifiedContainer(slot, target));
             return worldBridge.matches(x, y, z, target, data, exact);
         }
 
@@ -3937,7 +3941,7 @@ public final class ServerProjectionRegistry {
         public RollbackNotice rollbackImmediatelyForServerStop() {
             boolean entered = worldWriteEntered;
             abortWithoutRollback();
-            if (stage == Stage.SETTLING) {
+            if (stage() == Stage.SETTLING) {
                 advanceSettlement(true);
             }
             if (!entered) {

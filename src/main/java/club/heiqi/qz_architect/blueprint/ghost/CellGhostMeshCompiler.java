@@ -113,20 +113,22 @@ public final class CellGhostMeshCompiler {
     private final class BlueprintView implements GhostStateView {
 
         @Override
-        public BlueprintState get(long localX, long localY, long localZ) {
+        public club.heiqi.qz_architect.blueprint.model.BlueprintContent content(long localX, long localY, long localZ) {
             if (localX < 0 || localX >= header.getSizeX()
                 || localY < 0 || localY >= header.getSizeY()
                 || localZ < 0 || localZ >= header.getSizeZ()) {
-                return BlueprintState.empty();
+                return new club.heiqi.qz_architect.blueprint.model.BlueprintContent(BlueprintState.empty(),
+                    new club.heiqi.qz_architect.blueprint.model.ComponentData[0]);
             }
             long cellX = localX / CubicCell.EDGE;
             long cellY = localY / CubicCell.EDGE;
             long cellZ = localZ / CubicCell.EDGE;
             long index = (cellY * header.getCellCountZ() + cellZ) * header.getCellCountX() + cellX;
-            return blueprint.getCell(index).getState(
-                (int) (localX % CubicCell.EDGE),
-                (int) (localY % CubicCell.EDGE),
-                (int) (localZ % CubicCell.EDGE));
+            CubicCell cell = blueprint.getCell(index);
+            int localIndex = CubicCell.localIndex((int) (localX % CubicCell.EDGE),
+                (int) (localY % CubicCell.EDGE), (int) (localZ % CubicCell.EDGE));
+            return new club.heiqi.qz_architect.blueprint.model.BlueprintContent(
+                cell.getPaletteState(cell.getPaletteId(localIndex)), cell.getComponents(localIndex));
         }
     }
 }

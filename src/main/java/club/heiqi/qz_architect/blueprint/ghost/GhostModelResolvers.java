@@ -21,7 +21,16 @@ import club.heiqi.qz_architect.blueprint.adapter.AdapterRegistry;
  */
 public final class GhostModelResolvers implements GhostModelResolver {
 
-    private final AdapterRegistry<GhostModelResolver> registry = AdapterRegistry.create("ghost-model");
+    private final AdapterRegistry<GhostModelResolver> registry;
+
+    public GhostModelResolvers() { registry = AdapterRegistry.create("ghost-model"); }
+
+    private GhostModelResolvers(AdapterRegistry<GhostModelResolver> registry) { this.registry = registry; }
+
+    /** 为一次预览装配独立模型闭包，复用既有索引与兜底顺序。 */
+    public GhostModelResolvers bind(java.util.function.Function<GhostModelResolver, GhostModelResolver> binder) {
+        return new GhostModelResolvers(registry.bind(binder));
+    }
 
     /**
      * 注册一个按内容 ID 索引的模型贡献者。

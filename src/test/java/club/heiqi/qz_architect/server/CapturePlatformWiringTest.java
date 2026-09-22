@@ -27,8 +27,6 @@ import java.util.UUID;
 import org.junit.After;
 import org.junit.Test;
 
-import club.heiqi.qz_architect.blueprint.capture.BlueprintCaptureAdapter;
-import club.heiqi.qz_architect.blueprint.capture.BlueprintCaptureAdapters;
 import club.heiqi.qz_architect.blueprint.io.BlueprintDecodePolicy;
 import club.heiqi.qz_architect.blueprint.library.BlueprintAccess;
 import club.heiqi.qz_architect.blueprint.library.BlueprintEntry;
@@ -42,7 +40,6 @@ import club.heiqi.qz_architect.blueprint.model.Blueprint;
 import club.heiqi.qz_architect.client.capture.CaptureReception;
 import club.heiqi.qz_architect.client.capture.ShardReceptionDriver;
 import club.heiqi.qz_architect.integration.ServerPlacementConfig;
-import club.heiqi.qz_architect.integration.minecraft.VanillaWorldCaptureAdapter;
 import club.heiqi.qz_architect.network.BlueprintCaptureProtocol.Request;
 import cpw.mods.fml.common.gameevent.TickEvent;
 import club.heiqi.qz_architect.network.BlueprintCaptureProtocol.Status;
@@ -210,7 +207,7 @@ public class CapturePlatformWiringTest {
     public void registeredAdapterDrivesJobToSuccessWithinBoundedTicks() throws Exception {
         CaptureRegistry registry = new CaptureRegistry();
         try {
-            registry.register(VanillaWorldCaptureAdapter.INSTANCE);
+            registry.publish();
             Recorder recorder = new Recorder();
             ServerBlueprintCaptureManager manager = ServerBlueprintCaptureManager.getInstance();
 
@@ -254,7 +251,7 @@ public class CapturePlatformWiringTest {
     public void onServerTickIgnoresNonStartPhase() throws Exception {
         CaptureRegistry registry = new CaptureRegistry();
         try {
-            registry.register(VanillaWorldCaptureAdapter.INSTANCE);
+            registry.publish();
             Recorder recorder = new Recorder();
             ServerBlueprintCaptureManager manager = ServerBlueprintCaptureManager.getInstance();
 
@@ -283,7 +280,7 @@ public class CapturePlatformWiringTest {
     public void serverStoppingReportsFailureForJobInFlight() throws Exception {
         CaptureRegistry registry = new CaptureRegistry();
         try {
-            registry.register(VanillaWorldCaptureAdapter.INSTANCE);
+            registry.publish();
             Recorder recorder = new Recorder();
             ServerBlueprintCaptureManager manager = ServerBlueprintCaptureManager.getInstance();
 
@@ -310,7 +307,7 @@ public class CapturePlatformWiringTest {
     public void aSuccessfulCaptureLeavesNoShardTemporaryFile() throws Exception {
         CaptureRegistry registry = new CaptureRegistry();
         try {
-            registry.register(VanillaWorldCaptureAdapter.INSTANCE);
+            registry.publish();
             Recorder recorder = new Recorder();
             ServerBlueprintCaptureManager manager = ServerBlueprintCaptureManager.getInstance();
             EntityPlayerMP player = validPlayer();
@@ -339,7 +336,7 @@ public class CapturePlatformWiringTest {
     public void aSuccessfulCaptureIsPersistedIntoTheBlueprintLibrary() throws Exception {
         CaptureRegistry registry = new CaptureRegistry();
         try {
-            registry.register(VanillaWorldCaptureAdapter.INSTANCE);
+            registry.publish();
             Recorder recorder = new Recorder();
             ServerBlueprintCaptureManager manager = ServerBlueprintCaptureManager.getInstance();
             EntityPlayerMP player = validPlayer();
@@ -386,7 +383,7 @@ public class CapturePlatformWiringTest {
     public void aFailedLibraryStoreEndsTheCaptureWithCaptureFailed() throws Exception {
         CaptureRegistry registry = new CaptureRegistry();
         try {
-            registry.register(VanillaWorldCaptureAdapter.INSTANCE);
+            registry.publish();
             Recorder recorder = new Recorder();
             ServerBlueprintCaptureManager manager = ServerBlueprintCaptureManager.getInstance();
             EntityPlayerMP player = validPlayer();
@@ -420,7 +417,7 @@ public class CapturePlatformWiringTest {
     public void aCreatorWithoutAUniqueIdEndsTheCaptureWithCaptureFailed() throws Exception {
         CaptureRegistry registry = new CaptureRegistry();
         try {
-            registry.register(VanillaWorldCaptureAdapter.INSTANCE);
+            registry.publish();
             Recorder recorder = new Recorder();
             ServerBlueprintCaptureManager manager = ServerBlueprintCaptureManager.getInstance();
             EntityPlayerMP player = validPlayer();
@@ -452,7 +449,7 @@ public class CapturePlatformWiringTest {
     public void consecutiveCapturesAreBothStoredInsteadOfReplacingEachOther() throws Exception {
         CaptureRegistry registry = new CaptureRegistry();
         try {
-            registry.register(VanillaWorldCaptureAdapter.INSTANCE);
+            registry.publish();
             ServerBlueprintCaptureManager manager = ServerBlueprintCaptureManager.getInstance();
             EntityPlayerMP player = validPlayer();
 
@@ -493,7 +490,7 @@ public class CapturePlatformWiringTest {
     public void aCancelledCaptureLeavesNoShardTemporaryFile() throws Exception {
         CaptureRegistry registry = new CaptureRegistry();
         try {
-            registry.register(VanillaWorldCaptureAdapter.INSTANCE);
+            registry.publish();
             Recorder recorder = new Recorder();
             ServerBlueprintCaptureManager manager = ServerBlueprintCaptureManager.getInstance();
             EntityPlayerMP player = validPlayer();
@@ -519,7 +516,7 @@ public class CapturePlatformWiringTest {
     public void aFailedCaptureLeavesNoShardTemporaryFile() throws Exception {
         CaptureRegistry registry = new CaptureRegistry();
         try {
-            registry.register(VanillaWorldCaptureAdapter.INSTANCE);
+            registry.publish();
             Recorder recorder = new Recorder();
             ServerBlueprintCaptureManager manager = ServerBlueprintCaptureManager.getInstance();
             Set<Long> missing = new HashSet<Long>();
@@ -663,26 +660,10 @@ public class CapturePlatformWiringTest {
      * 夹具只借用注册表的兜底列表并原样还原，与仓内「改全局状态必须回写」的既有口径一致。</p>
      */
     private static final class CaptureRegistry {
-
-        private final List<Object> live;
-        private final List<Object> snapshot;
-
-        @SuppressWarnings("unchecked")
-        private CaptureRegistry() throws Exception {
-            Object registry = field(BlueprintCaptureAdapters.class, "REGISTRY").get(null);
-            live = (List<Object>) field(registry.getClass(), "unindexed").get(registry);
-            snapshot = new ArrayList<Object>(live);
-            live.clear();
-        }
-
-        private void register(BlueprintCaptureAdapter adapter) {
-            BlueprintCaptureAdapters.register(adapter);
-        }
-
-        private void restore() {
-            live.clear();
-            live.addAll(snapshot);
-        }
+        private final club.heiqi.qz_architect.integration.minecraft.ContentRulesTestSupport rules;
+        private CaptureRegistry() throws Exception { rules = new club.heiqi.qz_architect.integration.minecraft.ContentRulesTestSupport(); }
+        private void publish() { rules.publish(); }
+        private void restore() { rules.close(); }
     }
 
     // ------------------------------------------------------------------ 空壳
@@ -919,7 +900,7 @@ public class CapturePlatformWiringTest {
         int original = ServerPlacementConfig.getCellsPerShard();
         try {
             setStaticInt(ServerPlacementConfig.class, "cellsPerShard", 3);
-            registry.register(VanillaWorldCaptureAdapter.INSTANCE);
+            registry.publish();
             Recorder recorder = new Recorder();
             ServerBlueprintCaptureManager manager = ServerBlueprintCaptureManager.getInstance();
             EntityPlayerMP player = validPlayer();
@@ -948,7 +929,7 @@ public class CapturePlatformWiringTest {
     public void aMissingLibraryShardIsALoudFailure() throws Exception {
         CaptureRegistry registry = new CaptureRegistry();
         try {
-            registry.register(VanillaWorldCaptureAdapter.INSTANCE);
+            registry.publish();
             Recorder recorder = new Recorder();
             ServerBlueprintCaptureManager manager = ServerBlueprintCaptureManager.getInstance();
             EntityPlayerMP player = validPlayer();
@@ -987,7 +968,7 @@ public class CapturePlatformWiringTest {
     public void theStoredShardsFlowThroughTheReceptionDriverIntoADecodableBlueprint() throws Exception {
         CaptureRegistry registry = new CaptureRegistry();
         try {
-            registry.register(VanillaWorldCaptureAdapter.INSTANCE);
+            registry.publish();
             Recorder recorder = new Recorder();
             ServerBlueprintCaptureManager manager = ServerBlueprintCaptureManager.getInstance();
             EntityPlayerMP player = validPlayer();
@@ -1153,7 +1134,7 @@ public class CapturePlatformWiringTest {
     public void supplyProgressPushesImmediatelyThenThrottlesToOnePerInterval() throws Exception {
         CaptureRegistry registry = new CaptureRegistry();
         try {
-            registry.register(VanillaWorldCaptureAdapter.INSTANCE);
+            registry.publish();
             ServerBlueprintCaptureManager manager = ServerBlueprintCaptureManager.getInstance();
             EntityPlayerMP owner = validPlayer();
             manager.submit(owner, request(32), () -> false, new Recorder());
@@ -1194,7 +1175,7 @@ public class CapturePlatformWiringTest {
     public void pushedSupplyProgressCarriesTheRealJobReadouts() throws Exception {
         CaptureRegistry registry = new CaptureRegistry();
         try {
-            registry.register(VanillaWorldCaptureAdapter.INSTANCE);
+            registry.publish();
             ServerBlueprintCaptureManager manager = ServerBlueprintCaptureManager.getInstance();
             manager.submit(validPlayer(), request(32), () -> false, new Recorder());
 

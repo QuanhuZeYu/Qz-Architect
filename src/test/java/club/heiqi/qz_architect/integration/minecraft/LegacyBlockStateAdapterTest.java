@@ -33,21 +33,18 @@ public class LegacyBlockStateAdapterTest {
     @Test
     public void unknownSchemasRemainUnsupportedThroughPlacementAndPreview() throws Exception {
         BlueprintState legacy = LegacyBlockStateEncoding.opaque(ContentId.parse("minecraft:stone"), 0);
-        LegacyBlockStateAdapter adapter = new LegacyBlockStateAdapter();
+        MinecraftContentRules adapter = ContentRulesTestSupport.rules();
         // 内容 ID 和属性完全相同也不得把未知格式或未知版本解释成旧宿主状态。
         for (SchemaRef schema : new SchemaRef[] {
             new SchemaRef(ContentId.parse("test:foreign_state"), 0),
             new SchemaRef(LegacyBlockStateEncoding.SCHEMA.getFormatId(), 1) }) {
             BlueprintState state = BlueprintState.content(schema, legacy.getType(),
                 legacy.getPropertyKeys(), legacy.getPropertyValues());
-            assertNull(adapter.resolve(state));
-            assertNull(adapter.compositePartnerOffset(state));
-            assertNull(adapter.finiteGroupPartnerOffset(state));
-            assertFalse(adapter.isCanonicalGroupAnchor(state));
-            assertFalse(adapter.isCompatibleCompositePair(state, legacy));
-            assertFalse(adapter.isCompatibleCompositePair(legacy, state));
+            assertNull(adapter.resolve(new BlueprintContent(state, new ComponentData[0])));
+            org.junit.Assert.assertThrows(java.io.IOException.class,
+                () -> adapter.relations(new BlueprintContent(state, new ComponentData[0])));
             BlueprintHeader header = new BlueprintHeader(ContentId.parse("test:unknown"), "Unknown", 1, 1, 1);
-            DenseBlueprintCellSource cells = new DenseBlueprintCellSource(header, (x, y, z) -> state,
+            DenseBlueprintCellSource cells = club.heiqi.qz_architect.blueprint.capture.CaptureTestSources.cells(header, (x, y, z) -> state,
                 (x, y, z) -> new club.heiqi.qz_architect.blueprint.model.ComponentData[0]);
             Blueprint blueprint = Blueprint.builder(header).append(cells.getCell(0)).build();
             assertFalse(new TransformedPlacementCursor(blueprint, OrthogonalTransform.identity(), adapter)
@@ -63,14 +60,14 @@ public class LegacyBlockStateAdapterTest {
     @Test
     public void unknownComponentsCannotDisappearAndSchemaCannotBypassNbtGate() throws Exception {
         BlueprintState state = LegacyBlockStateEncoding.opaque(ContentId.parse("test:block"), 0);
-        LegacyBlockStateAdapter adapter = new LegacyBlockStateAdapter();
+        MinecraftContentRules adapter = ContentRulesTestSupport.rules();
         ComponentData unknown = new ComponentData(ContentId.parse("test:unknown"),
             ComponentData.MINECRAFT_1_7_10_NBT, null, new byte[] { 1 });
         ComponentData foreignNbt = new ComponentData(ComponentData.BLOCK_ENTITY,
             new SchemaRef(ContentId.parse("test:foreign_nbt"), 0), null, new byte[] { 1 });
         for (ComponentData component : new ComponentData[] { unknown, foreignNbt }) {
-            assertFalse(adapter.transform(new BlueprintContent(state, new ComponentData[] { component }),
-                OrthogonalTransform.identity()).isSupported());
+            assertEquals(club.heiqi.qz_architect.blueprint.adapter.ConversionResult.Kind.UNSUPPORTED,
+                adapter.transform(new BlueprintContent(state, new ComponentData[] { component }), OrthogonalTransform.identity()).kind());
             org.junit.Assert.assertThrows(java.io.IOException.class,
                 () -> new MinecraftTileEntityDataAdapter().validate(component));
         }

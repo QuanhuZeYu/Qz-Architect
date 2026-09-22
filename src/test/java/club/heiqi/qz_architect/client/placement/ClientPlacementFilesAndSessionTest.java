@@ -38,6 +38,16 @@ import club.heiqi.qz_architect.client.placement.BlueprintFileLoader.Entry;
 import club.heiqi.qz_architect.client.placement.BlueprintFileLoader.LoadedBlueprint;
 
 public class ClientPlacementFilesAndSessionTest {
+    private club.heiqi.qz_architect.integration.minecraft.ContentRulesTestSupport rulesScope;
+
+    @org.junit.Before public void publishContentRules() throws Exception {
+        rulesScope = new club.heiqi.qz_architect.integration.minecraft.ContentRulesTestSupport();
+        rulesScope.publish();
+    }
+
+    @org.junit.After public void restoreContentRules() {
+        if (rulesScope != null) rulesScope.close();
+    }
 
     @Rule
     public final TemporaryFolder temporaryFolder = new TemporaryFolder();

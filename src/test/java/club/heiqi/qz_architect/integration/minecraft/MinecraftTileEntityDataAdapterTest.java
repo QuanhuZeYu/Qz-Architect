@@ -1463,6 +1463,7 @@ public class MinecraftTileEntityDataAdapterTest {
 
     /** 可配置插件：记录读入期调用次数，采集期可按需写字段或返回 null。 */
     private static final class RecordingCodec implements TileEntityCodec {
+        @Override public TileEntityCodec bind() { return this; }
 
         private final String name;
         private final boolean captureAddsField;
@@ -1511,6 +1512,7 @@ public class MinecraftTileEntityDataAdapterTest {
 
     /** 读入期拒绝一切：用来证明 validate 确实经过插件（fail-closed）。 */
     private static final class RejectingCodec implements TileEntityCodec {
+        @Override public TileEntityCodec bind() { return this; }
 
         private final String name;
 
@@ -1541,6 +1543,7 @@ public class MinecraftTileEntityDataAdapterTest {
 
     /** 采集期篡改实体 id：必须被核心拒绝。 */
     private static final class IdentityChangingCodec implements TileEntityCodec {
+        @Override public TileEntityCodec bind() { return this; }
 
         private final String name;
 
@@ -1697,6 +1700,7 @@ public class MinecraftTileEntityDataAdapterTest {
      * 里的头颅载荷；两个变换用例（迁移被固化 / 产出超限被拒）因此共用一个实例。</p>
      */
     private static final class SkullTestCodec implements TileEntityCodec {
+        @Override public TileEntityCodec bind() { return this; }
 
         @Override
         public String id() {
@@ -1748,6 +1752,7 @@ public class MinecraftTileEntityDataAdapterTest {
 
     /** 违约插件：在 {@code onApply} 里改写目标坐标，用来验证"坐标由核心在解析之后写入"。 */
     private static final class HijackingCodec implements TileEntityCodec {
+        @Override public TileEntityCodec bind() { return this; }
 
         private final String name;
 
@@ -1781,6 +1786,7 @@ public class MinecraftTileEntityDataAdapterTest {
 
     /** 采集期把载荷吹大：用来验证"插件产出也要过预算判据"。 */
     private static final class InflatingCodec implements TileEntityCodec {
+        @Override public TileEntityCodec bind() { return this; }
 
         private final String name;
 
@@ -1812,6 +1818,7 @@ public class MinecraftTileEntityDataAdapterTest {
 
     /** 读入期迁移：旧字段名 → 新字段名 + 打版本戳（规范形态的定义）。 */
     private static final class MigratingCodec implements TileEntityCodec {
+        @Override public TileEntityCodec bind() { return this; }
 
         private final String name;
 

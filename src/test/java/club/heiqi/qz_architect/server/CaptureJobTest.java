@@ -20,7 +20,7 @@ import org.junit.Test;
 import club.heiqi.qz_architect.blueprint.capture.DenseBlueprintCellSource;
 import club.heiqi.qz_architect.blueprint.io.BlueprintDecodePolicy;
 import club.heiqi.qz_architect.blueprint.io.QzbpCodec;
-import club.heiqi.qz_architect.blueprint.job.BlueprintJobStage;
+import club.heiqi.qz_architect.blueprint.job.JobState;
 import club.heiqi.qz_architect.blueprint.model.Blueprint;
 import club.heiqi.qz_architect.blueprint.model.BlueprintHeader;
 import club.heiqi.qz_architect.blueprint.model.BlueprintState;
@@ -165,7 +165,7 @@ public class CaptureJobTest {
         @Override
         public CellSource source(BlueprintHeader header) {
             sourceHeader = header;
-            return new DenseBlueprintCellSource(header, (x, y, z) -> {
+            return club.heiqi.qz_architect.blueprint.capture.CaptureTestSources.cells(header, (x, y, z) -> {
                 sourceReads++;
                 return BlueprintState.empty();
             });
@@ -213,7 +213,7 @@ public class CaptureJobTest {
 
         drive(job, 64);
 
-        assertEquals("真实作业必须以 DONE 终结", BlueprintJobStage.DONE, job.stage());
+        assertEquals("真实作业必须以 DONE 终结", JobState.Lifecycle.SUCCEEDED, job.stage());
         assertEquals("完成回调必须恰好触发一次", 1, recorder.calls);
         assertEquals(Status.SUCCESS, recorder.result.getStatus());
         byte[] qzbp = assemble(recorder.result);
@@ -276,13 +276,13 @@ public class CaptureJobTest {
         CaptureJob job = new CaptureJob(request(16), 64, () -> false, recorder, environment);
 
         job.step();
-        assertEquals("第一 tick 就进编码（不再预扫全选区区块）", BlueprintJobStage.ENCODING, job.stage());
+        assertEquals("第一 tick 就进编码（不再预扫全选区区块）", JobState.Lifecycle.RUNNING, job.stage());
 
         // 编码期这一格要读的区块变得拿不到：供给层重试耗尽后才失败，且失败必须带位置与精确原因
         environment.unreachableChunks.add(Long.valueOf(key(0, 0)));
         drive(job, 8);
 
-        assertEquals(BlueprintJobStage.FAILED, job.stage());
+        assertEquals(JobState.Lifecycle.FAILED, job.stage());
         assertEquals(Status.CHUNK_READ_FAILED, recorder.result.getStatus());
         assertEquals("失败必须带定位载荷", ResultDetail.Kind.POSITION, recorder.result.getDetail().getKind());
         assertEquals("定位必须指向卡住的那一块", 8, recorder.result.getDetail().getX());
@@ -308,14 +308,14 @@ public class CaptureJobTest {
         CaptureJob job = new CaptureJob(unalignedRequest(), 64, () -> false, recorder, environment);
 
         job.step();
-        assertEquals("第一 tick 就进编码（不再预扫全选区区块）", BlueprintJobStage.ENCODING, job.stage());
+        assertEquals("第一 tick 就进编码（不再预扫全选区区块）", JobState.Lifecycle.RUNNING, job.stage());
 
         // 只让「跨出去的那一块」拿不到：正确的范围检查会登记它，少查一格的实现登记不到
         environment.unreachableChunks.add(Long.valueOf(key(1, 1)));
         int readsBefore = environment.sourceReads;
         drive(job, 8);
 
-        assertEquals(BlueprintJobStage.FAILED, job.stage());
+        assertEquals(JobState.Lifecycle.FAILED, job.stage());
         assertEquals(Status.CHUNK_READ_FAILED, recorder.result.getStatus());
         assertEquals("失败位置必须指向跨出去的那一块（X）",
             1 * CubicCell.EDGE + CubicCell.EDGE / 2, recorder.result.getDetail().getX());
@@ -339,13 +339,13 @@ public class CaptureJobTest {
         CaptureJob job = new CaptureJob(startAlignedRequest(), 64, () -> false, recorder, environment);
 
         job.step();
-        assertEquals("第一 tick 就进编码（不再预扫全选区区块）", BlueprintJobStage.ENCODING, job.stage());
+        assertEquals("第一 tick 就进编码（不再预扫全选区区块）", JobState.Lifecycle.RUNNING, job.stage());
 
         environment.unreachableChunks.add(Long.valueOf(key(0, 0)));
         int readsBefore = environment.sourceReads;
         drive(job, 8);
 
-        assertEquals(BlueprintJobStage.FAILED, job.stage());
+        assertEquals(JobState.Lifecycle.FAILED, job.stage());
         assertEquals(Status.CHUNK_READ_FAILED, recorder.result.getStatus());
         assertEquals("失败位置必须指向起点一侧的区块 0",
             0 * CubicCell.EDGE + CubicCell.EDGE / 2, recorder.result.getDetail().getX());
@@ -386,7 +386,7 @@ public class CaptureJobTest {
 
         drive(job, 8);
 
-        assertEquals(BlueprintJobStage.FAILED, job.stage());
+        assertEquals(JobState.Lifecycle.FAILED, job.stage());
         assertEquals(Status.CHUNK_READ_FAILED, recorder.result.getStatus());
         assertNull("失败回执不得带片存储", recorder.result.takeShards());
     }
@@ -418,7 +418,7 @@ public class CaptureJobTest {
         cancelledFlag.set(true);
         job.step();
 
-        assertEquals(BlueprintJobStage.CANCELLED, job.stage());
+        assertEquals(JobState.Lifecycle.CANCELLED, job.stage());
         assertFalse("取消路径也必须释放还持有的区块列", cancelled.unloadCalls.isEmpty());
     }
 
@@ -526,7 +526,7 @@ public class CaptureJobTest {
 
         drive(job, 8);
 
-        assertEquals(BlueprintJobStage.FAILED, job.stage());
+        assertEquals(JobState.Lifecycle.FAILED, job.stage());
         assertEquals(Status.CHUNK_UNLOADED, recorder.result.getStatus());
     }
 
@@ -540,7 +540,7 @@ public class CaptureJobTest {
 
         drive(job, 8);
 
-        assertEquals(BlueprintJobStage.FAILED, job.stage());
+        assertEquals(JobState.Lifecycle.FAILED, job.stage());
         assertEquals(Status.WORLD_CHANGED, recorder.result.getStatus());
     }
 
@@ -559,7 +559,7 @@ public class CaptureJobTest {
 
         drive(job, 8);
 
-        assertEquals(BlueprintJobStage.CANCELLED, job.stage());
+        assertEquals(JobState.Lifecycle.CANCELLED, job.stage());
         assertEquals("当前口径：取消不回报终态（留待协议批次）", 0, recorder.calls);
     }
 

@@ -26,26 +26,16 @@ public final class DenseBlueprintCellSource implements CellSource {
 
     private final BlueprintDecodePolicy policy;
     private final BlueprintHeader header;
-    private final LocalStateSource stateSource;
-    private final LocalComponentSource componentSource;
+    private final LocalContentSource source;
 
-    public DenseBlueprintCellSource(BlueprintHeader header, LocalStateSource stateSource) {
-        this(header, stateSource, null);
+    public DenseBlueprintCellSource(BlueprintHeader header, LocalContentSource source) {
+        this(header, source, BlueprintDecodePolicy.defaultPolicy());
     }
 
-    public DenseBlueprintCellSource(
-        BlueprintHeader header,
-        LocalStateSource stateSource,
-        LocalComponentSource componentSource) {
-        this(header, stateSource, componentSource, BlueprintDecodePolicy.defaultPolicy());
-    }
-
-    public DenseBlueprintCellSource(BlueprintHeader header, LocalStateSource stateSource,
-        LocalComponentSource componentSource, BlueprintDecodePolicy policy) {
-        this.policy = Objects.requireNonNull(policy, "policy");
+    public DenseBlueprintCellSource(BlueprintHeader header, LocalContentSource source, BlueprintDecodePolicy policy) {
         this.header = Objects.requireNonNull(header, "header");
-        this.stateSource = Objects.requireNonNull(stateSource, "stateSource");
-        this.componentSource = componentSource;
+        this.source = Objects.requireNonNull(source, "source");
+        this.policy = Objects.requireNonNull(policy, "policy");
     }
 
     @Override
@@ -84,9 +74,9 @@ public final class DenseBlueprintCellSource implements CellSource {
                         continue;
                     }
 
-                    BlueprintState state = Objects.requireNonNull(
-                        stateSource.readState(baseX + localX, baseY + localY, baseZ + localZ),
-                        "state source result");
+                    BlueprintContent content = Objects.requireNonNull(
+                        source.readContent(baseX + localX, baseY + localY, baseZ + localZ), "content source result");
+                    BlueprintState state = content.getState();
                     if (state.isEmpty()) {
                         ids[localIndex] = 0;
                         continue;
@@ -99,11 +89,8 @@ public final class DenseBlueprintCellSource implements CellSource {
                         palette.add(state);
                     }
                     ids[localIndex] = paletteId;
-                    if (componentSource != null) {
-                        ComponentData[] entryComponents = componentSource.readComponents(
-                            baseX + localX,
-                            baseY + localY,
-                            baseZ + localZ);
+                    {
+                        ComponentData[] entryComponents = content.getComponents();
                         policy.requireComponentCount(Objects.requireNonNull(entryComponents, "component source result").length);
                         for (ComponentData component : entryComponents) {
                             int size = Objects.requireNonNull(component, "component").size();

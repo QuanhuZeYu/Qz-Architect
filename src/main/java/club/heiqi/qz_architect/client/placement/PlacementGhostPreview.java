@@ -40,7 +40,7 @@ public final class PlacementGhostPreview {
     private final BlueprintHeader header;
     private final CellGhostMeshCompiler compiler;
     /** 模型解析走扩展点：内置原版形状适配是兜底贡献者，插件按内容 ID 注册即可优先命中。 */
-    private final club.heiqi.qz_architect.blueprint.ghost.GhostModelResolver resolver = ClientGhostModels.resolvers();
+    private final club.heiqi.qz_architect.blueprint.ghost.GhostModelResolver resolver;
     private final DirectGlGhostBackend backend;
     private final BitSet[] occupied;
     private final BitSet[] unknown;
@@ -67,6 +67,7 @@ public final class PlacementGhostPreview {
 
     public PlacementGhostPreview(ClientPlacementSession session) {
         this.session = session;
+        resolver = ClientGhostModels.resolvers(session.stateAdapter);
         blueprint = session.getBlueprint();
         header = blueprint.getHeader();
         compiler = new CellGhostMeshCompiler(blueprint);

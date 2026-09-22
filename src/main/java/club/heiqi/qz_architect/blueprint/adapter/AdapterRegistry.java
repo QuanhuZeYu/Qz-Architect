@@ -30,6 +30,7 @@ import java.util.Map;
 public final class AdapterRegistry<T> {
 
     private final String extensionPoint;
+    private final java.util.function.Function<? super T, String> identity;
     private final Map<String, List<Entry<T>>> byType = new LinkedHashMap<String, List<Entry<T>>>();
     private final List<Entry<T>> unindexed = new ArrayList<Entry<T>>();
     private Map<String, Entry<T>> index;
@@ -38,8 +39,9 @@ public final class AdapterRegistry<T> {
     private long fingerprintRevision = -1L;
     private String semanticFingerprint;
 
-    private AdapterRegistry(String extensionPoint) {
+    private AdapterRegistry(String extensionPoint, java.util.function.Function<? super T, String> identity) {
         this.extensionPoint = extensionPoint;
+        this.identity = java.util.Objects.requireNonNull(identity, "identity");
     }
 
     /**
@@ -51,7 +53,12 @@ public final class AdapterRegistry<T> {
         if (extensionPoint == null || extensionPoint.isEmpty()) {
             throw new IllegalArgumentException("Extension point name must not be empty");
         }
-        return new AdapterRegistry<T>(extensionPoint);
+        return create(extensionPoint, String::valueOf);
+    }
+
+    public static <T> AdapterRegistry<T> create(String extensionPoint,
+        java.util.function.Function<? super T, String> identity) {
+        return new AdapterRegistry<T>(extensionPoint, identity);
     }
 
     /** 默认优先级：内置实现用它注册，第三方不写优先级时也落在这里。 */
@@ -305,7 +312,7 @@ public final class AdapterRegistry<T> {
                 if (line.length() > 0) {
                     line.append(", ");
                 }
-                line.append(candidate.adapter).append(" (priority ").append(candidate.priority).append(')');
+                line.append(identity.apply(candidate.adapter)).append(" (priority ").append(candidate.priority).append(')');
             }
             described.put(entry.getKey(), line.toString());
         }
@@ -317,11 +324,29 @@ public final class AdapterRegistry<T> {
                 if (fallbacks.length() > 0) {
                     fallbacks.append(", ");
                 }
-                fallbacks.append(entry.adapter).append(" (priority ").append(entry.priority).append(')');
+                fallbacks.append(identity.apply(entry.adapter)).append(" (priority ").append(entry.priority).append(')');
             }
             described.put("<fallback>", fallbacks.toString());
         }
         return Collections.unmodifiableMap(described);
+    }
+
+    /** owner 上绑定每个实现一次并复制索引；结果不持有旧注册表，发布后不能改变解释。 */
+    public AdapterRegistry<T> bind(java.util.function.Function<T, T> binder) {
+        AdapterRegistry<T> result = create(extensionPoint, identity);
+        Map<T, T> copies = new java.util.IdentityHashMap<T, T>();
+        for (Map.Entry<String, List<Entry<T>>> row : byType.entrySet()) {
+            for (Entry<T> entry : row.getValue()) {
+                T bound = copies.computeIfAbsent(entry.adapter, value -> java.util.Objects.requireNonNull(binder.apply(value), "bound"));
+                result.registerCandidate(Collections.singletonList(row.getKey()), bound, entry.priority);
+            }
+        }
+        for (Entry<T> entry : unindexed) {
+            T bound = copies.computeIfAbsent(entry.adapter, value -> java.util.Objects.requireNonNull(binder.apply(value), "bound"));
+            result.registerFallback(bound);
+        }
+        result.freeze();
+        return result;
     }
 
     private Map<String, Entry<T>> index() {

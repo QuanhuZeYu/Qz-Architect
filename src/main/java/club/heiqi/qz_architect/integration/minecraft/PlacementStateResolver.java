@@ -4,7 +4,7 @@ import java.io.IOException;
 
 import net.minecraft.world.World;
 
-import club.heiqi.qz_architect.blueprint.model.BlueprintState;
+import club.heiqi.qz_architect.blueprint.model.BlueprintContent;
 import club.heiqi.qz_architect.integration.minecraft.LegacyBlockStateAdapter.ResolvedState;
 
 /**
@@ -26,7 +26,10 @@ public interface PlacementStateResolver {
      * @return 解析结果（平台方块 + 元数据）
      * @throws IOException 状态损坏，或没有插件接管且原版语义不成立
      */
-    ResolvedState resolve(BlueprintState state) throws IOException;
+    ResolvedState resolve(BlueprintContent content) throws IOException;
+
+    /** 同一解释快照声明的容器事实；安全门在应用时还要检查当前运行态。 */
+    default boolean isContainer(BlueprintContent content, ResolvedState state) throws IOException { return false; }
 
     /** 写调用被世界接受即成功；不回读，也不承诺回调结束后仍保持目标状态。 */
     default boolean place(World world, int x, int y, int z, ResolvedState target) {

@@ -13,7 +13,8 @@ import club.heiqi.qz_architect.blueprint.placement.LayerOrder;
 import club.heiqi.qz_architect.blueprint.placement.PlacementScope;
 import club.heiqi.qz_architect.blueprint.transform.OrthogonalTransform;
 import club.heiqi.qz_architect.blueprint.transform.TransformedDimensions;
-import club.heiqi.qz_architect.integration.minecraft.LegacyBlockStateAdapter;
+import club.heiqi.qz_architect.integration.minecraft.MinecraftContentRules;
+import club.heiqi.qz_architect.integration.minecraft.MinecraftContributions;
 import club.heiqi.qz_architect.integration.minecraft.TransformedBlueprintMaterializer;
 
 /** Client-only transient origin, force and camera state for one already decoded blueprint. */
@@ -26,7 +27,7 @@ public final class ClientPlacementSession {
 
     private final BlueprintFileLoader.LoadedBlueprint loadedBlueprint;
     private final int dimension;
-    private final LegacyBlockStateAdapter stateAdapter;
+    final MinecraftContentRules stateAdapter;
     private RegionBounds bounds;
     private Blueprint previewBlueprint;
     private OrthogonalTransform transform = OrthogonalTransform.identity();
@@ -57,14 +58,14 @@ public final class ClientPlacementSession {
         BlueprintFileLoader.LoadedBlueprint loadedBlueprint,
         int dimension,
         RegionBounds bounds) {
-        this(loadedBlueprint, dimension, bounds, new LegacyBlockStateAdapter());
+        this(loadedBlueprint, dimension, bounds, MinecraftContributions.current());
     }
 
     public ClientPlacementSession(
         BlueprintFileLoader.LoadedBlueprint loadedBlueprint,
         int dimension,
         RegionBounds bounds,
-        LegacyBlockStateAdapter stateAdapter) {
+        MinecraftContentRules stateAdapter) {
         this.loadedBlueprint = Objects.requireNonNull(loadedBlueprint, "loadedBlueprint");
         this.dimension = dimension;
         this.bounds = Objects.requireNonNull(bounds, "bounds");

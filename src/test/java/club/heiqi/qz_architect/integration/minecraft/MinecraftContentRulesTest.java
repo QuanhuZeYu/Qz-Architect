@@ -1,0 +1,210 @@
+package club.heiqi.qz_architect.integration.minecraft;
+
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertSame;
+import static org.junit.Assert.assertTrue;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNotEquals;
+import static org.junit.Assert.assertThrows;
+import static org.junit.Assert.assertArrayEquals;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.List;
+import java.lang.reflect.Constructor;
+import java.lang.reflect.Method;
+import org.junit.Test;
+import cpw.mods.fml.common.registry.FMLControlledNamespacedRegistry;
+import net.minecraft.block.Block;
+import net.minecraft.block.material.Material;
+import net.minecraft.item.Item;
+import net.minecraft.world.World;
+import net.minecraft.world.WorldSettings;
+import net.minecraft.world.WorldType;
+import net.minecraft.world.WorldProvider;
+import net.minecraft.profiler.Profiler;
+import net.minecraft.entity.Entity;
+import net.minecraft.world.chunk.IChunkProvider;
+import club.heiqi.qz_architect.blueprint.adapter.BoundContribution;
+import club.heiqi.qz_architect.blueprint.adapter.Capability;
+import club.heiqi.qz_architect.blueprint.adapter.ContentRelations;
+import club.heiqi.qz_architect.blueprint.adapter.ContentSelection;
+import club.heiqi.qz_architect.blueprint.adapter.ContributionDescriptor;
+import club.heiqi.qz_architect.blueprint.adapter.ContributionRegistry;
+import club.heiqi.qz_architect.blueprint.adapter.ConversionResult;
+import club.heiqi.qz_architect.blueprint.adapter.SchemaRange;
+import club.heiqi.qz_architect.blueprint.capture.DenseBlueprintCellSource;
+import club.heiqi.qz_architect.blueprint.capture.LegacyBlockStateEncoding;
+import club.heiqi.qz_architect.blueprint.model.Blueprint;
+import club.heiqi.qz_architect.blueprint.model.BlueprintContent;
+import club.heiqi.qz_architect.blueprint.model.BlueprintHeader;
+import club.heiqi.qz_architect.blueprint.model.BlueprintState;
+import club.heiqi.qz_architect.blueprint.model.ComponentData;
+import club.heiqi.qz_architect.blueprint.model.ContentId;
+import club.heiqi.qz_architect.blueprint.model.RelativeOffset;
+import club.heiqi.qz_architect.blueprint.model.SchemaRef;
+import club.heiqi.qz_architect.blueprint.model.StateValue;
+import club.heiqi.qz_architect.blueprint.transform.OrthogonalTransform;
+
+/** 真实捕获→完整cell→变换/关系→宿主解析/成本闭环，及旧快照不受重新绑定影响。 */
+public class MinecraftContentRulesTest {
+    private static final ContentId HOST = ContentId.parse("content_test:host");
+    private static final ContentId BLUEPRINT = ContentId.parse("content_test:blueprint");
+    private static final ContentId OWNER = ContentId.parse("content_test:provider");
+    private static final ContentId PART = ContentId.parse("content_test:part");
+    private static final SchemaRef SCHEMA = new SchemaRef(ContentId.parse("content_test:format"), 0);
+
+    @Test public void oneBundleBindsBothSidesAndAllInterpretationsForWholePreparation() throws Exception {
+        try (HostRegistry host = new HostRegistry()) {
+            ContributionRegistry registry = new ContributionRegistry();
+            MinecraftContributions.registerVanilla(registry);
+            int[] configuration = { 1 };
+            int[] binds = { 0 };
+            registry.register(OWNER, Arrays.<Capability<?>>asList(MinecraftContentCapabilities.CAPTURE,
+                MinecraftContentCapabilities.RESOLVE, MinecraftContentCapabilities.TRANSFORM,
+                MinecraftContentCapabilities.RELATIONS, MinecraftContentCapabilities.COST,
+                MinecraftContentCapabilities.CLASSIFY), () -> {
+                    int value = configuration[0];
+                    binds[0]++;
+                    ContentRelations relations = new ContentRelations() {
+                        public RelativeOffset partner(BlueprintContent content) { return groupPartner(content); }
+                        public RelativeOffset groupPartner(BlueprintContent content) {
+                            return new RelativeOffset(content.getState().getPropertyValue(0).getInteger() == 0 ? 1 : -1, 0, 0);
+                        }
+                        public boolean compatible(BlueprintContent first, BlueprintContent second) {
+                            return first.getState().getPropertyValue(0).getInteger() != second.getState().getPropertyValue(0).getInteger();
+                        }
+                        public boolean canonicalAnchor(BlueprintContent content) { return content.getState().getPropertyValue(0).getInteger() == 0; }
+                    };
+                    return Arrays.<BoundContribution<?>>asList(
+                        binding(MinecraftContentCapabilities.CAPTURE, HOST, MinecraftContentCapabilities.OBSERVATION, value,
+                            (world,x,y,z) -> ConversionResult.supported(content(x))),
+                        binding(MinecraftContentCapabilities.RESOLVE, BLUEPRINT, SCHEMA, value,
+                            content -> ConversionResult.supported(new LegacyBlockStateAdapter.ResolvedState(host.block, value))),
+                        binding(MinecraftContentCapabilities.TRANSFORM, BLUEPRINT, SCHEMA, value,
+                            (content, transform) -> ConversionResult.supported(content)),
+                        binding(MinecraftContentCapabilities.RELATIONS, BLUEPRINT, SCHEMA, value, relations),
+                        binding(MinecraftContentCapabilities.COST, BLUEPRINT, SCHEMA, value,
+                            (content, resolved) -> ConversionResult.supported(MaterialPrice.of(host.item, value))),
+                        binding(MinecraftContentCapabilities.CLASSIFY, BLUEPRINT, SCHEMA, value,
+                            (content, resolved) -> true));
+                });
+            registry.freeze();
+            assertEquals(1, binds[0]);
+            MinecraftContentRules first = new MinecraftContentRules(registry.snapshot());
+            ProbeWorld world = world(host.block);
+            world.alternate = host.alternate;
+            BlueprintHeader header = new BlueprintHeader(ContentId.parse("content_test:blueprint_file"), "P", 3, 1, 1);
+            DenseBlueprintCellSource source = new DenseBlueprintCellSource(header,
+                (x,y,z) -> first.capture(world, Math.toIntExact(x), Math.toIntExact(y), Math.toIntExact(z)), first.policy());
+            Blueprint blueprint = Blueprint.builder(header).append(source.getCell(0)).build();
+            TransformedPlacementCursor cursor = new TransformedPlacementCursor(blueprint, OrthogonalTransform.identity(), first);
+            BlueprintContent target = cursor.get(0).getContent();
+            assertEquals(BLUEPRINT, target.getState().getType());
+            BlueprintContent vanillaTarget = cursor.get(2).getContent();
+            assertEquals(ContentId.parse("content_test:alternate"), vanillaTarget.getState().getType());
+            assertSame(host.alternate, first.resolve(vanillaTarget).getBlock());
+            assertTrue(first.isContainer(target, first.resolve(target)));
+            assertFalse(SurvivalModeAdapter.INSTANCE.restoreTileEntityData(host.block, 1, null,
+                first.isContainer(target, first.resolve(target))));
+            assertArrayEquals(new int[] { 1, 0, 0 }, cursor.targetPartnerOffset(0));
+            assertTrue(cursor.isCanonicalAnchor(0));
+            assertFalse(cursor.isCanonicalAnchor(1));
+            assertEquals(1, first.resolve(target).getMetadata());
+            assertEquals(1, first.cost(target, first.resolve(target)).getDamage());
+            configuration[0] = 2;
+            registry.invalidate();
+            MinecraftContentRules second = new MinecraftContentRules(registry.snapshot());
+            assertEquals(2, binds[0]);
+            assertNotEquals(first.snapshot().semanticFingerprint(), second.snapshot().semanticFingerprint());
+            assertEquals(1, first.resolve(target).getMetadata());
+            assertEquals(1, first.cost(target, first.resolve(target)).getDamage());
+            assertEquals(2, second.resolve(target).getMetadata());
+            assertEquals(2, second.cost(target, second.resolve(target)).getDamage());
+            host.removeBlocks();
+            assertThrows(java.io.IOException.class, () -> first.resolve(target));
+        }
+    }
+
+    @Test public void explicitRefusalAndWrongSchemaNeverFallBackToVanilla() throws Exception {
+        try (HostRegistry host = new HostRegistry()) {
+            ContributionRegistry registry = new ContributionRegistry();
+            MinecraftContributions.registerVanilla(registry);
+            int[] calls = { 0 };
+            registry.register(OWNER, MinecraftContentCapabilities.RESOLVE, () -> binding(
+                MinecraftContentCapabilities.RESOLVE, HOST, LegacyBlockStateEncoding.SCHEMA, 1,
+                content -> { calls[0]++; return ConversionResult.unsupported("explicit refusal"); }));
+            registry.freeze();
+            MinecraftContentRules rules = new MinecraftContentRules(registry.snapshot());
+            BlueprintContent vanilla = new BlueprintContent(LegacyBlockStateEncoding.opaque(HOST, 0), new ComponentData[0]);
+            assertNotNull(new LegacyBlockStateAdapter().resolve(vanilla.getState()));
+            assertNull(rules.resolve(vanilla));
+            BlueprintContent foreign = new BlueprintContent(BlueprintState.content(SCHEMA, HOST,
+                new ContentId[0], new StateValue[0]), new ComponentData[0]);
+            assertNull(rules.resolve(foreign));
+            assertEquals(1, calls[0]);
+            assertTrue(rules.snapshot().descriptors().stream().anyMatch(value -> value.id().equals(OWNER)));
+        }
+    }
+
+    private static BlueprintContent content(int x) {
+        return new BlueprintContent(BlueprintState.content(SCHEMA, BLUEPRINT,
+            new ContentId[] { PART }, new StateValue[] { StateValue.integer(x) }), new ComponentData[0]);
+    }
+    private static <T> BoundContribution<T> binding(Capability<T> capability, ContentId content, SchemaRef schema, int version, T value) {
+        return new BoundContribution<T>(new ContributionDescriptor<T>(OWNER, capability,
+            ContentSelection.indexed(Collections.singletonList(content)), SchemaRange.exactly(schema), 10,
+            "configuration=" + version, ContributionDescriptor.ExecutionDomain.OWNER_THREAD), value);
+    }
+    private static ProbeWorld world(Block block) throws Exception {
+        java.lang.reflect.Field field = sun.misc.Unsafe.class.getDeclaredField("theUnsafe");
+        field.setAccessible(true);
+        ProbeWorld world = (ProbeWorld) ((sun.misc.Unsafe) field.get(null)).allocateInstance(ProbeWorld.class);
+        world.block = block;
+        return world;
+    }
+    private static final class ProbeWorld extends World {
+        private Block block;
+        private Block alternate;
+        ProbeWorld(Block block) { super(null, "content", (WorldProvider) null,
+            new WorldSettings(0L, WorldSettings.GameType.CREATIVE, false, false, WorldType.FLAT), (Profiler) null); this.block = block; }
+        public boolean isAirBlock(int x,int y,int z) { return false; }
+        public Block getBlock(int x,int y,int z) { return x == 2 ? alternate : block; }
+        public net.minecraft.tileentity.TileEntity getTileEntity(int x,int y,int z) { return null; }
+        public int getBlockMetadata(int x,int y,int z) { return 0; }
+        protected IChunkProvider createChunkProvider() { throw new UnsupportedOperationException(); }
+        protected int func_152379_p() { return 0; }
+        public Entity getEntityByID(int id) { return null; }
+    }
+    private static final class HostRegistry implements AutoCloseable {
+        final Block block = new Block(Material.rock) {};
+        final Item item = new Item();
+        final Block alternate = new Block(Material.rock) {};
+        final Object blocks;
+        final Object items;
+        HostRegistry() throws Exception {
+            blocks = fresh(Block.class, 4095, 0, (char)1);
+            items = fresh(Item.class, 31999, 4096, (char)2);
+            copy(blocks, Block.blockRegistry); copy(items, Item.itemRegistry);
+            removeBlocks(); copy(Item.itemRegistry, fresh(Item.class, 31999, 4096, (char)2));
+            add(Block.blockRegistry, 1, HOST.toString(), block);
+            add(Block.blockRegistry, 2, "content_test:alternate", alternate);
+            add(Item.itemRegistry, 4096, "content_test:item", item);
+        }
+        void removeBlocks() throws Exception { copy(Block.blockRegistry, fresh(Block.class, 4095, 0, (char)1)); }
+        public void close() throws Exception { copy(Block.blockRegistry, blocks); copy(Item.itemRegistry, items); }
+        static Object fresh(Class<?> type, int max, int min, char kind) throws Exception {
+            Constructor<?> c = FMLControlledNamespacedRegistry.class.getDeclaredConstructor(String.class,int.class,int.class,Class.class,char.class);
+            c.setAccessible(true); return c.newInstance(null,max,min,type,kind);
+        }
+        static void copy(Object target,Object source) throws Exception {
+            Method m = FMLControlledNamespacedRegistry.class.getDeclaredMethod("set",FMLControlledNamespacedRegistry.class);
+            m.setAccessible(true); m.invoke(target,source);
+        }
+        static void add(Object registry,int id,String name,Object value) throws Exception {
+            Method m = FMLControlledNamespacedRegistry.class.getDeclaredMethod("addObjectRaw",int.class,String.class,Object.class);
+            m.setAccessible(true); m.invoke(registry,id,name,value);
+        }
+    }
+}

@@ -65,6 +65,7 @@ public class ChunkSupplyTest {
         private final Set<Long> loadedByLease = new HashSet<Long>();
         private boolean providerAvailable = true;
         private int failNextLoads;
+        private boolean failNextUnload;
         private Runnable onLoad;
         private int resident = 7;
 
@@ -131,6 +132,10 @@ public class ChunkSupplyTest {
 
         @Override
         public void markUnload(int chunkX, int chunkZ) {
+            if (failNextUnload) {
+                failNextUnload = false;
+                throw new IllegalStateException("simulated unload failure");
+            }
             unloadCalls.add(Long.valueOf(key(chunkX, chunkZ)));
             pendingUnload.add(Long.valueOf(key(chunkX, chunkZ)));
         }
@@ -175,6 +180,47 @@ public class ChunkSupplyTest {
 
     private static long key(int chunkX, int chunkZ) {
         return ((long) chunkX << 32) ^ (chunkZ & 0xFFFFFFFFL);
+    }
+
+    @Test
+    public void unloadFailureRetainsCleanupWithoutReleasingSharedHolderTwice() {
+        FakePlatform platform = new FakePlatform();
+        ChunkSupply supply = supply(platform, new FakeClock());
+        supply.demand(0, 0);
+        supply.advance(defaults());
+        platform.failNextUnload = true;
+        try {
+            supply.release(0, 0);
+            Assert.fail("应保留卸载失败");
+        } catch (IllegalStateException expected) {
+            Assert.assertEquals("simulated unload failure", expected.getMessage());
+        }
+        Assert.assertTrue(platform.holders.isEmpty());
+        supply.release(0, 0);
+        Assert.assertEquals(1, platform.unloadCalls.size());
+        supply.release(0, 0);
+        Assert.assertEquals(1, platform.unloadCalls.size());
+    }
+
+    /** 资源失效必须重用原需求；否则每次复检都会泄漏一次引用。 */
+    @Test
+    public void lostChunkIsReacquiredWithoutAddingAReference() {
+        FakePlatform platform = new FakePlatform();
+        ChunkSupply supply = supply(platform, new FakeClock());
+        ChunkSupply.Demand demand = supply.demand(0, 0);
+        supply.advance(defaults());
+        Assert.assertEquals(ChunkSupply.Conclusion.READY, supply.availability(demand));
+        platform.loaded.remove(Long.valueOf(key(0, 0)));
+        Assert.assertEquals(ChunkSupply.Conclusion.PENDING, supply.availability(demand));
+        Assert.assertEquals(ChunkSupply.Conclusion.PENDING, supply.availability(demand));
+        supply.advance(defaults());
+        Assert.assertEquals(ChunkSupply.Conclusion.READY, supply.availability(demand));
+        Assert.assertEquals(2, platform.loadCalls.size());
+        supply.release(0, 0);
+        Assert.assertTrue(platform.holders.isEmpty());
+        Assert.assertEquals(1, platform.unloadCalls.size());
+        supply.release(0, 0);
+        Assert.assertEquals(1, platform.unloadCalls.size());
     }
 
     @Test

@@ -226,7 +226,7 @@ public final class ChunkSupply {
 
         private final int chunkX;
         private final int chunkZ;
-        private final long requestedAt;
+        private long requestedAt;
 
         private Conclusion conclusion = Conclusion.PENDING;
         /**
@@ -246,6 +246,7 @@ public final class ChunkSupply {
         private boolean held;
         /** 本作业是否已在平台端口登记共享持有；只有它被登记过，释放时才需要撤销（见 release）。 */
         private boolean retained;
+        private boolean unloadPending;
 
         private Demand(int chunkX, int chunkZ, long requestedAt) {
             this.chunkX = chunkX;
@@ -463,6 +464,31 @@ public final class ChunkSupply {
         return created;
     }
 
+    /** 每次观察或效果前复检同一需求；失效重排队不重复登记作业引用。 */
+    public Conclusion availability(Demand demand) {
+        if (active.get(keyOf(demand.chunkX, demand.chunkZ)) != demand || demand.references <= 0) {
+            return Conclusion.PENDING;
+        }
+        if (demand.conclusion != Conclusion.READY) return demand.conclusion;
+        if (!platform.providerAvailable()) {
+            fail(demand, Failure.PROVIDER_UNAVAILABLE);
+            return demand.conclusion;
+        }
+        if (platform.loaded(demand.chunkX, demand.chunkZ)) return Conclusion.READY;
+        // 宿主资源已经消失，只撤销旧宿主持有记录；作业需求身份与引用数保持不变。
+        if (demand.retained) {
+            platform.releaseRetained(demand.chunkX, demand.chunkZ);
+            demand.retained = false;
+        }
+        if (demand.ours && demand.held) heldCount--;
+        demand.held = false;
+        demand.conclusion = Conclusion.PENDING;
+        demand.requestedAt = clock.getAsLong();
+        demand.attempts = 0;
+        pending.add(demand);
+        return Conclusion.PENDING;
+    }
+
     /**
      * 撤销一次需求（引用计数减一）。归零时：本作业加载过的区块标记卸载，世界原本加载的一概不碰。
      *
@@ -478,24 +504,27 @@ public final class ChunkSupply {
      * <p>条目同时从活动表结算出去，并进 {@code settled} 以保住读数的单调性：没读出结论就放弃的列回到
      * 「未轮到」，已读出结论的列<b>不退数</b>。</p>
      */
+
     public void release(int chunkX, int chunkZ) {
         long key = keyOf(chunkX, chunkZ);
         Demand demand = active.get(key);
         if (demand == null) {
             return;
         }
-        demand.references--;
+        if (demand.references > 0) demand.references--;
         if (demand.references > 0) {
             return;
         }
         if (demand.retained) {
-            demand.retained = false;
             // 共享持有：同一列可能同时被多个作业 / 多条采集需求持有。只有最后一个持有者释放、且这一列
             // 确实是本层加载出来的，才允许交给平台标记卸载（世界原本加载的列一律不碰）。平台那边还会
             // 再叠加"当前有玩家在看 / 有强制加载票据"两条判据，见 ChunkSupplyPlatform#releaseRetained。
-            if (platform.releaseRetained(chunkX, chunkZ)) {
-                platform.markUnload(chunkX, chunkZ);
-            }
+            demand.unloadPending = platform.releaseRetained(chunkX, chunkZ);
+            demand.retained = false;
+        }
+        if (demand.unloadPending) {
+            platform.markUnload(chunkX, chunkZ);
+            demand.unloadPending = false;
         }
         if (demand.ours && demand.held) {
             heldCount--;

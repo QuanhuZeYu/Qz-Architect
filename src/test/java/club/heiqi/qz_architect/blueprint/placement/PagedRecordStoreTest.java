@@ -140,6 +140,26 @@ public class PagedRecordStoreTest {
     }
 
     @Test
+    public void failedCloseRetainsCleanupResponsibilityWithoutReopeningTheStore() throws Exception {
+        int[] attempts = { 0 };
+        PagedRecordStore.PageSink sink = new PagedRecordStore.PageSink() {
+            @Override public long append(long page, byte[] bytes) { return 0L; }
+            @Override public byte[] read(long page, long offset) { return new byte[0]; }
+            @Override public void close() throws IOException {
+                attempts[0]++;
+                if (attempts[0] == 1) throw new IOException("temporary close failure");
+            }
+        };
+        PagedRecordStore<String> store = new PagedRecordStore<String>(1, 1, sink, strings());
+        store.add("owned");
+        assertThrows(IOException.class, store::close);
+        assertThrows(IllegalStateException.class, () -> store.get(0L));
+        store.close();
+        store.close();
+        assertEquals("只重试尚未成功的清理，成功后释放幂等", 2, attempts[0]);
+    }
+
+    @Test
     public void constructingWithInvalidBoundsIsRejected() {
         MemorySink sink = new MemorySink();
         assertThrows(IllegalArgumentException.class,

@@ -10,10 +10,13 @@ import java.util.Map;
 import java.util.Set;
 
 import club.heiqi.qz_architect.QzArchitect;
-import club.heiqi.qz_architect.blueprint.capture.BlueprintCaptureAdapters;
+import club.heiqi.qz_architect.blueprint.capture.DenseBlueprintCellSource;
+import club.heiqi.qz_architect.integration.minecraft.MinecraftContentRules;
+import club.heiqi.qz_architect.integration.minecraft.MinecraftContributions;
 import club.heiqi.qz_architect.blueprint.io.QzbpBinaryCodec;
 import club.heiqi.qz_architect.blueprint.io.QzbpCodec;
-import club.heiqi.qz_architect.blueprint.job.BlueprintJobStage;
+import club.heiqi.qz_architect.blueprint.job.JobState;
+import club.heiqi.qz_architect.blueprint.job.JobControl;
 import club.heiqi.qz_architect.blueprint.job.JobLifecycle;
 import club.heiqi.qz_architect.blueprint.library.BlueprintEntry;
 import club.heiqi.qz_architect.blueprint.model.BlueprintHeader;
@@ -49,8 +52,6 @@ public final class ServerBlueprintCaptureManager {
     private static final int MAX_WORLD_XZ_EXCLUSIVE = 30_000_000;
     private static final ServerBlueprintCaptureManager INSTANCE = new ServerBlueprintCaptureManager();
 
-    private final LegacyBlockStateAdapter stateAdapter = new LegacyBlockStateAdapter();
-    private final MinecraftTileEntityDataAdapter tileEntityAdapter = new MinecraftTileEntityDataAdapter();
     /**
      * 供给进度的推送间隔（毫秒）。
      *
@@ -188,10 +189,10 @@ public final class ServerBlueprintCaptureManager {
             public CellSource source(BlueprintHeader header) throws IOException {
                 // 平台侧读取收拢到 MinecraftWorldCaptureSource（此前是与客户端逐字重复的匿名实现）；
                 // 坐标语义仍由本处给：服务端只做 int 溢出检查，客户端那版还带区域范围检查
+                MinecraftContentRules rules = MinecraftContributions.current();
                 MinecraftWorldCaptureSource captureSource = new MinecraftWorldCaptureSource(
                     world,
-                    stateAdapter::read,
-                    tileEntityAdapter::capture,
+                    rules,
                     new MinecraftWorldCaptureSource.LocalToWorld() {
 
                         @Override
@@ -209,14 +210,7 @@ public final class ServerBlueprintCaptureManager {
                             return coordinate(request.getMinZ(), localZ);
                         }
                     });
-                // 采集口径交给创建扩展点决定（第三方可接管；无人接管才回落内置的原版实现）
-                CellSource cells = BlueprintCaptureAdapters.capture(
-                    header, captureSource, captureSource);
-                if (cells == null) {
-                    // 冻结后内置实现总在链上，取不到只可能是加载期没接上——如实报错，不猜一个来源
-                    throw new IOException("No blueprint capture adapter accepted the capture request");
-                }
-                return cells;
+                return new DenseBlueprintCellSource(header, captureSource, rules.policy());
             }
         };
     }
@@ -335,7 +329,10 @@ public final class ServerBlueprintCaptureManager {
         /** 当前 cell 覆盖的区块列（每换一格重算，用来与 {@link #activeColumns} 做差分）。 */
         private final Set<Long> cellColumns = new HashSet<Long>();
 
-        private final JobLifecycle lifecycle = new JobLifecycle(BlueprintJobStage.CREATED);
+        private enum CapturePhase { OBSERVING, ENCODING, PUBLISHING }
+        private final JobLifecycle<CapturePhase> lifecycle = new JobLifecycle<CapturePhase>(CapturePhase.OBSERVING);
+        private Result pendingResult;
+        private boolean cancellationOnly;
         private long cellIndex;
         /**
          * 本次作业是否已需要新生成地形（HUD 的「当前阶段」读数）。
@@ -387,25 +384,23 @@ public final class ServerBlueprintCaptureManager {
                 request.getMinZ() >> 4,
                 request.getMaxZ() >> 4,
                 System::currentTimeMillis);
-            // 作业一建好就进入扫描阶段（CREATED 不停留）；此后每次状态迁移都是取消的受理点
-            lifecycle.advanceTo(BlueprintJobStage.SCANNING);
+            lifecycle.retainResponsibility("capture-columns");
+            lifecycle.retainResponsibility("capture-shards");
         }
 
         void step() {
             if (lifecycle.isTerminal()) {
                 return;
             }
-            if (cancellation.isCancelled()) {
-                // 迁移点受理取消：仍是静默结束（不回报终态）——本批只把「阶段」换成显式生命周期，
-                // 行为不变；「取消必须回报终态」属协议面，留给后续批次与 wire 一起改。
-                // 片存储必须在这里就地回收：取消走的是终态迁移而不是 finish()，漏掉 close() 会让世界
-                // 存档目录每次取消（客户端 cancel / 流超时）留下一个 .qzshards-*.tmp，文件句柄滞留到
-                // GC（第 64 路 R64-I1 实测：失败路径无残留，取消路径有）。
-                releaseActiveColumns();
-                closeShardsQuietly();
-                lifecycle.advanceTo(BlueprintJobStage.CANCELLED);
+            if (cancellation.isCancelled()) lifecycle.requestControl(JobControl.CANCEL);
+            lifecycle.acceptControls(true);
+            if (lifecycle.state().lifecycle() == JobState.Lifecycle.DRAINING) {
+                cancellationOnly = lifecycle.state().terminalIntent() == JobState.TerminalIntent.CANCELLED;
+                drain();
                 return;
             }
+            if (lifecycle.isPaused()) return;
+            if (lifecycle.state().lifecycle() == JobState.Lifecycle.CREATED) lifecycle.start();
             Status scopeFailure = environment.scopeFailure();
             if (scopeFailure != null) {
                 finish(Result.failure(scopeFailure));
@@ -417,11 +412,11 @@ public final class ServerBlueprintCaptureManager {
                 // 穷尽分派：捕获侧只可能停在 SCANNING 或 ENCODING。写成 if/else 时，将来若有作业真的
                 // 停在 FINALIZING/TRANSFERRING，会被当成「再编码一格」静默做错事；这里让它当场炸成可解释的
                 // 终态（异常由下面的 catch 收成 CAPTURE_FAILED）
-                switch (lifecycle.stage()) {
-                    case SCANNING:
+                switch (lifecycle.state().phase()) {
+                    case OBSERVING:
                         // 供给层按需登记，没有「预扫全选区」这一步——旧实现的 checkChunks() 要求所有区块
                         // 先全部加载完才准进编码，正是实机 501×93×501 当场失败的原因（裁定 ①）
-                        lifecycle.advanceTo(BlueprintJobStage.ENCODING);
+                        lifecycle.phase(CapturePhase.ENCODING);
                         break;
                     case ENCODING:
                         captureCell();
@@ -431,7 +426,7 @@ public final class ServerBlueprintCaptureManager {
                         // default 既不产生编译期提醒（javac 对新增枚举常量不报警），今天也没有用例能观测到
                         // ——退回 if/else 全仓照样全绿。它的价值只在「将来真的停到新阶段时炸成可解释终态」
                         // 这一条，别把它当成当前行为的防线。
-                        throw new IllegalStateException("Unhandled capture stage: " + lifecycle.stage());
+                        throw new IllegalStateException("Unhandled capture stage: " + lifecycle.state().phase());
                 }
             } catch (IOException | RuntimeException | LinkageError failure) {
                 QzArchitect.LOG.error("Server-authoritative blueprint capture failed for request "
@@ -451,13 +446,13 @@ public final class ServerBlueprintCaptureManager {
             // 供给层的三类结论：失败带位置收口；未就绪<b>让出本 tick</b>（不是失败）；全就绪才读
             noteGeneration();
             for (ChunkSupply.Demand demand : activeColumns.values()) {
-                if (demand.conclusion() == ChunkSupply.Conclusion.FAILED) {
+                if (supply.availability(demand) == ChunkSupply.Conclusion.FAILED) {
                     finish(Result.failure(chunkFailureStatus(demand.failure()), chunkPosition(demand, cellIndex)));
                     return;
                 }
             }
             for (ChunkSupply.Demand demand : activeColumns.values()) {
-                if (demand.conclusion() != ChunkSupply.Conclusion.READY) {
+                if (supply.availability(demand) != ChunkSupply.Conclusion.READY) {
                     return;
                 }
             }
@@ -528,10 +523,11 @@ public final class ServerBlueprintCaptureManager {
 
         /** 作业结束时释放还持有的区块列（成功与失败都要做：释放即标记卸载，不污染世界）。 */
         private void releaseActiveColumns() {
-            for (Map.Entry<Long, ChunkSupply.Demand> entry : activeColumns.entrySet()) {
+            for (Iterator<Map.Entry<Long, ChunkSupply.Demand>> iterator = activeColumns.entrySet().iterator(); iterator.hasNext();) {
+                Map.Entry<Long, ChunkSupply.Demand> entry = iterator.next();
                 supply.release(columnX(entry.getKey().longValue()), columnZ(entry.getKey().longValue()));
+                iterator.remove();
             }
-            activeColumns.clear();
             cellColumns.clear();
         }
 
@@ -588,32 +584,43 @@ public final class ServerBlueprintCaptureManager {
         }
 
         private void finish(Result result) {
-            if (lifecycle.isTerminal()) {
-                return;
+            if (lifecycle.isTerminal()) return;
+            if (pendingResult == null || (pendingResult.getStatus() == Status.SUCCESS && result.getStatus() != Status.SUCCESS)) {
+                pendingResult = result;
             }
-            // 成功与失败分别落到两个终态（此前都写成 DONE，从状态上区分不开）；成功必经 FINALIZING 收口。
-            // 这条规则由 JobLifecycle.finish 持有：S9-1 首版把收口写在调用方、漏掉后成功路径 100% 失败
-            // （异常被 step 的 catch 吞成 CAPTURE_FAILED）而单测全绿——留在调用方就只能靠端到端复现才发现。
-            //
-            // 注意口径：FINALIZING 是状态机层面的收口<b>阶段</b>，不代表数据完整性被校验。独立审查实测：
-            // 删掉 captureCell 里的 writer.complete() 后字节与终态都不变（逐格 append 早已写完、输出流是
-            // 内存流，那次调用只是 flush ＋ 自检 cellIndex）。真正保证字节完整的是「cellIndex 必须走满才
-            // 允许收尾」这条推进判据，不是这一跳。
-            // 无论成功失败，作业一结束就不再持有任何区块列：释放即标记卸载，世界原本加载的一概不碰
-            releaseActiveColumns();
-            lifecycle.finish(result.getStatus() == Status.SUCCESS);
-            if (result.getStatus() != Status.SUCCESS) {
-                // 失败 / 取消路径不留片存储临时件（成功路径的所有权随 Result 移交出去）
-                closeShardsQuietly();
-            }
-            completion.complete(result);
+            lifecycle.beginDrain(result.getStatus() == Status.SUCCESS
+                ? JobState.TerminalIntent.SUCCEEDED : JobState.TerminalIntent.FAILED,
+                result.getStatus() == Status.SUCCESS ? null : result.getStatus().name());
+            drain();
         }
 
-        private void closeShardsQuietly() {
+        /** 只有各项清理成功才撤销对应责任；失败后下一 tick 继续，不能先宣布取消或失败。 */
+        private void drain() {
             try {
-                shards.close();
-            } catch (IOException failure) {
-                QzArchitect.LOG.warn("Could not release the capture shard store", failure);
+                releaseActiveColumns();
+                lifecycle.releaseResponsibility("capture-columns");
+                boolean success = lifecycle.state().terminalIntent() == JobState.TerminalIntent.SUCCEEDED;
+                if (success) {
+                    lifecycle.phase(CapturePhase.PUBLISHING);
+                    lifecycle.lockTermination();
+                    // 完整结果接管片存储；Completion 是受信宿主交付端，必须接管结果的关闭责任。
+                    lifecycle.releaseResponsibility("capture-shards");
+                } else {
+                    shards.close();
+                    lifecycle.releaseResponsibility("capture-shards");
+                }
+                lifecycle.completeDrain();
+            } catch (IOException | RuntimeException | LinkageError failure) {
+                lifecycle.cleanupFailed(failure.toString());
+                QzArchitect.LOG.warn("Capture remains draining until owned resources are released", failure);
+                return;
+            }
+            if (!cancellationOnly && pendingResult != null) {
+                try {
+                    completion.complete(pendingResult);
+                } catch (RuntimeException | LinkageError observerFailure) {
+                    QzArchitect.LOG.error("Capture result delivery failed after ownership handoff", observerFailure);
+                }
             }
         }
 
@@ -650,8 +657,8 @@ public final class ServerBlueprintCaptureManager {
          * {@link ServerBlueprintCaptureManager#submit}，不要直接构造作业。同包还有若干生产类（放置管理器、限额登记等）
          * 在可见性上够得着它，因此<b>同包新增调用点必须走评审</b>——绕过 {@code submit} 就绕过了作用域与边界校验。</p>
          */
-        BlueprintJobStage stage() {
-            return lifecycle.stage();
+        JobState.Lifecycle stage() {
+            return lifecycle.state().lifecycle();
         }
     }
 

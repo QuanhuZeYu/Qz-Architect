@@ -34,7 +34,7 @@ public class QzbpComponentsTest {
         bytes[0] = 99;
         ComponentData[] reused = { z, a };
         BlueprintHeader header = new BlueprintHeader(ContentId.parse("test:components"), "Components", 2, 1, 1);
-        DenseBlueprintCellSource source = new DenseBlueprintCellSource(header, (x, y, q) -> STATE,
+        DenseBlueprintCellSource source = club.heiqi.qz_architect.blueprint.capture.CaptureTestSources.cells(header, (x, y, q) -> STATE,
             (x, y, q) -> {
                 if (x == 1) reused[0] = new ComponentData(ContentId.parse("test:b"), FORMAT, null, new byte[] { 4 });
                 return reused;
@@ -101,10 +101,10 @@ public class QzbpComponentsTest {
             componentPolicy(1, 8), componentPolicy(2, 7) }) {
             BlueprintHeader header = new BlueprintHeader(ContentId.parse("test:limits"), "L", 1, 1, 1);
             ComponentData[] components = { a, b };
-            DenseBlueprintCellSource source = new DenseBlueprintCellSource(header, (x, y, z) -> STATE,
+            DenseBlueprintCellSource source = club.heiqi.qz_architect.blueprint.capture.CaptureTestSources.cells(header, (x, y, z) -> STATE,
                 (x, y, z) -> components, limited);
             assertThrows(BlueprintTooLargeException.class, () -> source.getCell(0));
-            CubicCell cell = new DenseBlueprintCellSource(header, (x, y, z) -> STATE,
+            CubicCell cell = club.heiqi.qz_architect.blueprint.capture.CaptureTestSources.cells(header, (x, y, z) -> STATE,
                 (x, y, z) -> components).getCell(0);
             Blueprint blueprint = Blueprint.builder(header).append(cell).build();
             assertThrows(BlueprintTooLargeException.class,
@@ -116,7 +116,7 @@ public class QzbpComponentsTest {
         byte[] encoded = encode(a, b);
         QzbpCodec.read(new ByteArrayInputStream(encoded), componentPolicy(2, 8));
         BlueprintHeader header = new BlueprintHeader(ContentId.parse("test:across"), "Across", 2, 1, 1);
-        DenseBlueprintCellSource across = new DenseBlueprintCellSource(header, (x, y, z) -> STATE,
+        DenseBlueprintCellSource across = club.heiqi.qz_architect.blueprint.capture.CaptureTestSources.cells(header, (x, y, z) -> STATE,
             (x, y, z) -> new ComponentData[] { a }, componentPolicy(1, 7));
         assertThrows(BlueprintTooLargeException.class, () -> across.getCell(0));
     }
@@ -140,7 +140,7 @@ public class QzbpComponentsTest {
 
     private static byte[] encode(ComponentData... components) throws Exception {
         BlueprintHeader header = new BlueprintHeader(ContentId.parse("test:c"), "C", 1, 1, 1);
-        DenseBlueprintCellSource source = new DenseBlueprintCellSource(header, (x, y, z) -> STATE, (x, y, z) -> components);
+        DenseBlueprintCellSource source = club.heiqi.qz_architect.blueprint.capture.CaptureTestSources.cells(header, (x, y, z) -> STATE, (x, y, z) -> components);
         ByteArrayOutputStream output = new ByteArrayOutputStream();
         QzbpCodec.write(Blueprint.builder(header).append(source.getCell(0)).build(), output);
         return output.toByteArray();

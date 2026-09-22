@@ -37,7 +37,7 @@ import club.heiqi.qz_architect.blueprint.model.BlueprintContent;
 import club.heiqi.qz_architect.blueprint.model.ContentId;
 import club.heiqi.qz_architect.blueprint.model.CubicCell;
 import club.heiqi.qz_architect.blueprint.model.PaletteIdVolume;
-import club.heiqi.qz_architect.blueprint.job.BlueprintJobStage;
+import club.heiqi.qz_architect.blueprint.job.JobState;
 import club.heiqi.qz_architect.blueprint.job.JobLifecycle;
 import club.heiqi.qz_architect.blueprint.placement.LayerOrder;
 import club.heiqi.qz_architect.blueprint.placement.RegionBounds;
@@ -132,8 +132,12 @@ public class PlacementPlatformWiringTest {
      *（它是类不是接口，Proxy 代理不了），静默发送路径一律靠 {@code channel == null} 短路。
      * 需要断言发送内容的链路走各自的端口（如终态回执的 {@code TerminalReceipt}）。</p>
      */
+    private club.heiqi.qz_architect.integration.minecraft.ContentRulesTestSupport contentRules;
+
     @Before
     public void captureChannel() throws Exception {
+        contentRules = new club.heiqi.qz_architect.integration.minecraft.ContentRulesTestSupport();
+        contentRules.publish();
         channelBefore = channelField().get(null);
         worldDirectoryBefore = registryWorldDirectory();
         installedRegistry = itemRegistryField().get(null);
@@ -149,6 +153,7 @@ public class PlacementPlatformWiringTest {
     /** 每个用例结束都还原静态通道、物品注册表、终态回执端口、投影表与在途执行器，避免状态串场。 */
     @After
     public void releaseActiveJob() throws Exception {
+        // 退出时仍让停机路径使用本次已绑定规则。
         channelField().set(null, channelBefore);
         resetTerminalReceipt();
         try {
@@ -159,6 +164,7 @@ public class PlacementPlatformWiringTest {
         projectionsOf(manager()).clear();
         jobsOf(manager()).clear();
         setField(manager(), ServerProjectionRegistry.class, "worldDirectory", worldDirectoryBefore);
+        if (contentRules != null) contentRules.close();
         setField(manager(), ServerProjectionRegistry.class, "nextProjectionId", Long.valueOf(1L));
         dirtyProjectionsOf(manager()).clear();
         storageFailuresOf(manager()).clear();
@@ -351,46 +357,51 @@ public class PlacementPlatformWiringTest {
         assertTrue("迟到任务与周期保存均不能复活存档", ProjectionStore.loadAll(dir).isEmpty());
     }
 
-    /** 签名回调重入 CANCEL 只排队；BUILD 受理离开临界段后删除且不能复活。 */
+    /** 规则绑定回调重入 CANCEL 只排队；BUILD 受理离开临界段后删除且不能复活。 */
     @Test
     public void buildCannotResurrectProjectionDeletedInsideBudgetSignature() throws Exception {
-        BudgetComputationTest.RegistrySnapshot snapshot = new BudgetComputationTest.RegistrySnapshot(
-            club.heiqi.qz_architect.integration.minecraft.material.MaterialCostAdapters.class);
-        try {
+        try (club.heiqi.qz_architect.integration.minecraft.ContentRulesTestSupport scope =
+            new club.heiqi.qz_architect.integration.minecraft.ContentRulesTestSupport()) {
             File dir = temporaryDirectory();
             ShellWorld world = world(0, dir);
             ShellPlayer player = player(server("tester"), world, "tester", 0);
             ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
             useWorldDirectory(dir);
+            long[] id = { 0L };
+            ReceiptRecorder cancelled = new ReceiptRecorder();
+            club.heiqi.qz_architect.blueprint.model.ContentId owner = club.heiqi.qz_architect.blueprint.model.ContentId.parse("budget_test:reentrant");
+            club.heiqi.qz_architect.integration.minecraft.MinecraftContributions.register(owner,
+                club.heiqi.qz_architect.integration.minecraft.MinecraftContentCapabilities.COST, () -> {
+                    if (id[0] != 0L) {
+                        manager().operate(player, OperationRequest.cancel(id[0], 1L), cancelled);
+                        assertEquals("重入不能在绑定回调内同步删除", 0, cancelled.calls);
+                    }
+                    return new club.heiqi.qz_architect.blueprint.adapter.BoundContribution<>(
+                        new club.heiqi.qz_architect.blueprint.adapter.ContributionDescriptor<>(owner,
+                            club.heiqi.qz_architect.integration.minecraft.MinecraftContentCapabilities.COST,
+                            club.heiqi.qz_architect.blueprint.adapter.ContentSelection.indexed(Collections.singletonList(owner)),
+                            club.heiqi.qz_architect.blueprint.adapter.SchemaRange.exactly(club.heiqi.qz_architect.blueprint.capture.LegacyBlockStateEncoding.SCHEMA),
+                            0, "reentrant-v1", club.heiqi.qz_architect.blueprint.adapter.ContributionDescriptor.ExecutionDomain.OWNER_THREAD),
+                        (content, resolved) -> club.heiqi.qz_architect.blueprint.adapter.ConversionResult.supported(
+                            club.heiqi.qz_architect.integration.minecraft.MaterialPrice.free()));
+                });
+            scope.publish();
             ReceiptRecorder created = new ReceiptRecorder();
             manager().create(player, createRequest(0, false), created);
-            long id = created.receipt.getProjectionId();
-            ReceiptRecorder cancelled = new ReceiptRecorder();
-            club.heiqi.qz_architect.integration.minecraft.material.MaterialCostAdapters.register(
-                Collections.singletonList("budget_test:signature-throws"),
-                new club.heiqi.qz_architect.integration.minecraft.material.MaterialCostAdapter() {
-                    @Override public String id() { return "budget_test:throws"; }
-                    @Override public String budgetSemanticSignature() {
-                        manager().operate(player, OperationRequest.cancel(id, 1L), cancelled);
-                        assertEquals("重入不能在签名回调内同步删除", 0, cancelled.calls);
-                        throw new IllegalStateException("signature computation failed");
-                    }
-                    @Override public Result resolve(ResolvedState state) { return Result.free(); }
-                });
+            id[0] = created.receipt.getProjectionId();
+            club.heiqi.qz_architect.integration.minecraft.gate.ContainerGateAdapters.invalidate();
             ReceiptRecorder build = new ReceiptRecorder();
-            manager().operate(player, OperationRequest.build(id, 1L), build);
-            // 预算签名抛异常会让 activateBudget 内部 catch，不影响 BUILD 受理继续
-            assertEquals("BUILD 受理状态", Status.SUCCESS, build.status());
-            assertEquals("回调入队留到下一材料安全点，不能无界排空", 0, cancelled.calls);
+            manager().operate(player, OperationRequest.build(id[0], 1L), build);
+            assertEquals(Status.SUCCESS, build.status());
+            assertEquals(0, cancelled.calls);
+            id[0] = 0L;
             manager().onServerTick(tick());
             assertEquals(Status.SUCCESS, cancelled.status());
-            assertTrue("CANCEL 后投影必须消失", projectionsOf(manager()).isEmpty());
-            assertTrue("CANCEL 后不能留下孤立 BUILD 执行器", jobsOf(manager()).isEmpty());
-            assertTrue("CANCEL 后不能留下被删除投影的预算任务", ((java.util.Map<?, ?>) readField(manager(), "budgets")).isEmpty());
+            assertTrue(projectionsOf(manager()).isEmpty());
+            assertTrue(jobsOf(manager()).isEmpty());
+            assertTrue(((java.util.Map<?, ?>) readField(manager(), "budgets")).isEmpty());
             manager().onServerTick(tick());
-            assertTrue("周期保存不得复活已删投影", ProjectionStore.loadAll(dir).isEmpty());
-        } finally {
-            snapshot.restore();
+            assertTrue(ProjectionStore.loadAll(dir).isEmpty());
         }
     }
 
@@ -586,10 +597,10 @@ public class PlacementPlatformWiringTest {
         jobsOf(manager()).put(Long.valueOf(id), job);
         projection.setState(ProjectionState.BUILDING);
         assertTrue(ProjectionStore.save(dir, projection));
-        for (int tick = 0; tick < 64 && readField(job, "stage") != Stage.FINALIZE; tick++) {
+        for (int tick = 0; tick < 64 && ((JobLifecycle<?>) readField(job, "lifecycle")).state().phase() != Stage.FINALIZE; tick++) {
             job.step(PlacementJobTest.tickBudget());
         }
-        assertEquals(Stage.FINALIZE, readField(job, "stage"));
+        assertEquals(Stage.FINALIZE, ((JobLifecycle<?>) readField(job, "lifecycle")).state().phase());
         assertEquals(2L, job.counters().getCharged());
         assertEquals("两个独立单元均尚未完成FINALIZE", 2,
             ((Map<?, ?>) readField(job, "pendingUnits")).size());
@@ -608,7 +619,7 @@ public class PlacementPlatformWiringTest {
             cancelled.receipt(receipt);
         });
         assertEquals("未决时不能假报取消完成", 0, cancelled.calls);
-        assertEquals(Stage.SETTLING, readField(job, "stage"));
+        assertEquals(Stage.SETTLING, ((JobLifecycle<?>) readField(job, "lifecycle")).state().phase());
         assertTrue(jobsOf(manager()).containsKey(Long.valueOf(id)));
         assertTrue(projectionsOf(manager()).containsKey(Long.valueOf(id)));
         PlacementChunkGate gate = (PlacementChunkGate) readField(job, "chunks");
@@ -1278,9 +1289,9 @@ public class PlacementPlatformWiringTest {
         assertTrue("必须是终态帧", terminal.receipt.isSettled());
         assertEquals(Operation.BUILD, terminal.receipt.getOperation());
         assertEquals("终态帧必须指向这次填充的投影", id, terminal.receipt.getProjectionId());
-        // wire 合法而平台状态语义缺失，确定以解析失败收口；不依赖 Blocks.air 的测试期取值。
-        assertEquals("建造失败必须以真实失败码收口到终态帧",
-            Status.PLACEMENT_FAILED, terminal.receipt.getStatus());
+        // wire 合法但该内容未注册变换能力，必须在任何宿主写入前明确拒绝。
+        assertEquals("缺失贡献能力必须以真实失败码收口到终态帧",
+            Status.UNSUPPORTED_TRANSFORM, terminal.receipt.getStatus());
     }
 
     /**

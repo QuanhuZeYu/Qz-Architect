@@ -54,7 +54,7 @@ public final class RuleSnapshot {
             Capability<?> capability = descriptor.capability();
             AdapterRegistry<BoundContribution<?>> index = built.get(capability);
             if (index == null) {
-                index = AdapterRegistry.create(capability.id().toString());
+                index = AdapterRegistry.create(capability.id().toString(), bindingValue -> bindingValue.descriptor().id().toString());
                 built.put(capability, index);
             }
             if (descriptor.selection().isFallback()) {

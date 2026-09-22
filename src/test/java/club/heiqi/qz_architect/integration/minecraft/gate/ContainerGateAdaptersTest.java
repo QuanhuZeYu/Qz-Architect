@@ -202,19 +202,19 @@ public class ContainerGateAdaptersTest {
 
         assertFalse("生存模式：受门控的格不恢复 TE（接线必须问扩展点，含第三方贡献者）",
             SurvivalModeAdapter.INSTANCE.restoreTileEntityData(
-                MODDED_MACHINE, MACHINE_CONTAINER_METADATA, null));
+                MODDED_MACHINE, MACHINE_CONTAINER_METADATA, null, false));
         assertTrue("生存模式：同一方块未受门控的 metadata 照常恢复 TE",
             SurvivalModeAdapter.INSTANCE.restoreTileEntityData(
-                MODDED_MACHINE, MACHINE_CONTAINER_METADATA + 1, null));
+                MODDED_MACHINE, MACHINE_CONTAINER_METADATA + 1, null, false));
         assertTrue("创造模式不承担防复制职责：门控对它不生效",
             CreativeModeAdapter.INSTANCE.restoreTileEntityData(
-                MODDED_MACHINE, MACHINE_CONTAINER_METADATA, null));
+                MODDED_MACHINE, MACHINE_CONTAINER_METADATA, null, false));
         assertFalse("冒险模式与生存一致（委托路径也要有防线）",
             AdventureModeAdapter.INSTANCE.restoreTileEntityData(
-                MODDED_MACHINE, MACHINE_CONTAINER_METADATA, null));
+                MODDED_MACHINE, MACHINE_CONTAINER_METADATA, null, false));
         assertTrue("冒险模式在同一方块未受门控的 metadata 上照常恢复",
             AdventureModeAdapter.INSTANCE.restoreTileEntityData(
-                MODDED_MACHINE, MACHINE_CONTAINER_METADATA + 1, null));
+                MODDED_MACHINE, MACHINE_CONTAINER_METADATA + 1, null, false));
     }
 
     /**

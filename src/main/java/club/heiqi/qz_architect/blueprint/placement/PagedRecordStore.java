@@ -98,6 +98,7 @@ public final class PagedRecordStore<T> implements AutoCloseable {
     private long size;
     private long spilledBytes;
     private boolean closed;
+    private boolean cleanupComplete;
 
     /** {@link #spilledOffsets} 中"无有效副本"的标记（偏移 0 是合法偏移，故用 -1）。 */
     private static final long NO_SPILL = -1L;
@@ -205,14 +206,13 @@ public final class PagedRecordStore<T> implements AutoCloseable {
 
     @Override
     public void close() throws IOException {
-        if (closed) {
-            return;
-        }
+        if (cleanupComplete) return;
         closed = true;
         resident.clear();
         spilledOffsets = new long[0];
-
+        // 禁止再读写与清理完成是两件事；sink 失败仍保留重试责任。
         sink.close();
+        cleanupComplete = true;
     }
 
     /**

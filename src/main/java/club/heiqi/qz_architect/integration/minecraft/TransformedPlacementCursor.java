@@ -13,7 +13,8 @@ import club.heiqi.qz_architect.blueprint.placement.PlacementGroupSource;
 import club.heiqi.qz_architect.blueprint.placement.PlacementSlot;
 import club.heiqi.qz_architect.blueprint.transform.OrthogonalTransform;
 import club.heiqi.qz_architect.blueprint.transform.TransformedDimensions;
-import club.heiqi.qz_architect.integration.minecraft.LegacyBlockStateAdapter.TransformResult;
+import club.heiqi.qz_architect.blueprint.adapter.ConversionResult;
+import club.heiqi.qz_architect.blueprint.model.RelativeOffset;
 
 /** Target-canonical random access over an original blueprint and a Qz orthogonal transform. */
 public final class TransformedPlacementCursor implements PlacementCursorSource, PlacementGroupSource {
@@ -21,14 +22,14 @@ public final class TransformedPlacementCursor implements PlacementCursorSource, 
     private final BlueprintStateCursor source;
     private final BlueprintHeader sourceHeader;
     private final OrthogonalTransform transform;
-    private final LegacyBlockStateAdapter stateAdapter;
+    private final MinecraftContentRules stateAdapter;
     private final TransformedDimensions dimensions;
     private final long volume;
 
     public TransformedPlacementCursor(
         CellSource blueprint,
         OrthogonalTransform transform,
-        LegacyBlockStateAdapter stateAdapter) {
+        MinecraftContentRules stateAdapter) {
         source = new BlueprintStateCursor(Objects.requireNonNull(blueprint, "blueprint"));
         sourceHeader = blueprint.getHeader();
         this.transform = Objects.requireNonNull(transform, "transform");
@@ -79,17 +80,16 @@ public final class TransformedPlacementCursor implements PlacementCursorSource, 
         for (club.heiqi.qz_architect.blueprint.model.ComponentData component : sourceContent.getComponents()) {
             if (!MinecraftTileEntityDataAdapter.supports(component)) return PlacementSlot.unsupported();
         }
-        int[] partnerOffset = stateAdapter.compositePartnerOffset(sourceState);
+        ConversionResult<BlueprintContent> result = stateAdapter.transform(sourceContent, transform);
+        if (result.kind() != ConversionResult.Kind.SUPPORTED) return PlacementSlot.unsupported();
+        int[] partnerOffset = offset(stateAdapter.relations(sourceContent).partner(sourceContent));
         if (partnerOffset != null) {
             if (!hasCompletePair(sourcePosition, sourceContent, partnerOffset)
                 || !partnerTransformIsSupported(sourcePosition, partnerOffset)) {
                 return PlacementSlot.unsupported();
             }
         }
-        TransformResult result = stateAdapter.transform(sourceContent, transform);
-        return result.isSupported()
-            ? PlacementSlot.supported(result.getContent())
-            : PlacementSlot.unsupported();
+        return PlacementSlot.supported(result.value());
     }
 
     /**
@@ -105,9 +105,8 @@ public final class TransformedPlacementCursor implements PlacementCursorSource, 
     @Override
     public int[] targetPartnerOffset(long linearIndex) throws IOException {
         long[] sourcePosition = sourcePosition(linearIndex);
-        BlueprintState sourceState = source.getState(
-            sourcePosition[0], sourcePosition[1], sourcePosition[2]);
-        int[] sourceOffset = stateAdapter.finiteGroupPartnerOffset(sourceState);
+        BlueprintContent content = source.getContent(sourcePosition[0], sourcePosition[1], sourcePosition[2]);
+        int[] sourceOffset = offset(stateAdapter.relations(content).groupPartner(content));
         if (sourceOffset == null) {
             return null;
         }
@@ -129,9 +128,8 @@ public final class TransformedPlacementCursor implements PlacementCursorSource, 
     @Override
     public boolean isCanonicalAnchor(long linearIndex) throws IOException {
         long[] sourcePosition = sourcePosition(linearIndex);
-        BlueprintState sourceState = source.getState(
-            sourcePosition[0], sourcePosition[1], sourcePosition[2]);
-        return stateAdapter.isCanonicalGroupAnchor(sourceState);
+        BlueprintContent content = source.getContent(sourcePosition[0], sourcePosition[1], sourcePosition[2]);
+        return stateAdapter.relations(content).canonicalAnchor(content);
     }
 
     private long[] sourcePosition(long linearIndex) {
@@ -160,16 +158,15 @@ public final class TransformedPlacementCursor implements PlacementCursorSource, 
             || partnerZ < 0 || partnerZ >= sourceHeader.getSizeZ()) {
             return false;
         }
-        BlueprintState partner = source.getState(partnerX, partnerY, partnerZ);
-        int[] reverse = stateAdapter.compositePartnerOffset(partner);
-        return !partner.isEmpty()
-            && content.getComponents().length == 0
-            && source.getComponents(partnerX, partnerY, partnerZ).length == 0
+        BlueprintContent partner = source.getContent(partnerX, partnerY, partnerZ);
+        int[] reverse = offset(stateAdapter.relations(partner).partner(partner));
+        return !partner.getState().isEmpty()
             && reverse != null
             && reverse[0] == -offset[0]
             && reverse[1] == -offset[1]
             && reverse[2] == -offset[2]
-            && stateAdapter.isCompatibleCompositePair(content.getState(), partner);
+            && stateAdapter.relations(content).compatible(content, partner)
+            && stateAdapter.relations(partner).compatible(partner, content);
     }
 
     private boolean partnerTransformIsSupported(long[] position, int[] offset) throws IOException {
@@ -177,7 +174,11 @@ public final class TransformedPlacementCursor implements PlacementCursorSource, 
         long partnerY = position[1] + offset[1];
         long partnerZ = position[2] + offset[2];
         BlueprintState partner = source.getState(partnerX, partnerY, partnerZ);
-        return stateAdapter.transform(source.getContent(partnerX, partnerY, partnerZ), transform).isSupported();
+        return stateAdapter.transform(source.getContent(partnerX, partnerY, partnerZ), transform).kind() == ConversionResult.Kind.SUPPORTED;
+    }
+
+    private static int[] offset(RelativeOffset offset) {
+        return offset == null ? null : new int[] { Math.toIntExact(offset.x()), Math.toIntExact(offset.y()), Math.toIntExact(offset.z()) };
     }
 
     private void requireLinearIndex(long linearIndex) {

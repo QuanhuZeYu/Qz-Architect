@@ -15,9 +15,9 @@ import club.heiqi.qz_architect.blueprint.projection.BudgetStatus;
 import club.heiqi.qz_architect.blueprint.projection.MaterialKey;
 import club.heiqi.qz_architect.blueprint.projection.Projection;
 import club.heiqi.qz_architect.blueprint.transform.OrthogonalTransform;
-import club.heiqi.qz_architect.integration.minecraft.LegacyBlockStateAdapter;
+import club.heiqi.qz_architect.integration.minecraft.MinecraftContentRules;
 import club.heiqi.qz_architect.integration.minecraft.LegacyBlockStateAdapter.ResolvedState;
-import club.heiqi.qz_architect.integration.minecraft.LegacyBlockStateAdapter.TransformResult;
+import club.heiqi.qz_architect.blueprint.adapter.ConversionResult;
 import club.heiqi.qz_architect.integration.minecraft.MaterialIdentities;
 import club.heiqi.qz_architect.integration.minecraft.MinecraftTileEntityDataAdapter;
 import club.heiqi.qz_architect.integration.minecraft.PlacementItemCostResolver;
@@ -36,24 +36,21 @@ final class BudgetComputation {
     private final Projection projection;
     private final OrthogonalTransform transform;
     private final BlueprintStateCursor cursor;
-    private final LegacyBlockStateAdapter states;
+    private final MinecraftContentRules states;
     private final MinecraftTileEntityDataAdapter tileEntities;
-    private final PlacementItemCostResolver costs;
     private final BudgetEnvironment environment;
     private final BudgetEnvironment.Snapshot snapshot;
     private final long generation;
     private boolean cancelled;
     private IndexedBlueprint definition;
 
-    BudgetComputation(Projection projection, CellSource blueprint, LegacyBlockStateAdapter states,
-        MinecraftTileEntityDataAdapter tileEntities, PlacementItemCostResolver costs,
+    BudgetComputation(Projection projection, CellSource blueprint, MinecraftContentRules states,
         BudgetEnvironment environment, BudgetEnvironment.Snapshot snapshot) {
         this.projection = projection;
         this.transform = projection.getTransform();
         BlueprintStateCursor checked = new BlueprintStateCursor(blueprint);
         this.states = states;
-        this.tileEntities = tileEntities;
-        this.costs = costs;
+        this.tileEntities = states.components();
         this.environment = environment;
         this.snapshot = snapshot;
         this.generation = projection.getBudget().getGeneration();
@@ -109,17 +106,17 @@ final class BudgetComputation {
                 ComponentData sourceData = sourceContent.getComponent(ComponentData.BLOCK_ENTITY);
                 // 变换头颅等实现也会解码 NBT，原始与变换后 payload 都经过运行态限额。
                 PlacementTileEntityValidation.validatePayload(tileEntities, sourceData);
-                TransformResult transformed = states.transform(sourceContent,
+                ConversionResult<BlueprintContent> transformed = states.transform(sourceContent,
                     transform);
-                if (!transformed.isSupported()) {
+                if (transformed.kind() != ConversionResult.Kind.SUPPORTED) {
                     throw new IOException("Unsupported budget state at source index " + next);
                 }
-                ResolvedState state = states.resolve(transformed.getState());
+                ResolvedState state = states.resolve(transformed.value());
                 if (state == null) {
                     throw new IOException("Unresolved budget state at source index " + next);
                 }
-                PlacementTileEntityValidation.validate(tileEntities, state, transformed.getContent().getComponent(ComponentData.BLOCK_ENTITY));
-                RequiredItemStack required = costs.resolve(state, transformed.getContent().getComponent(ComponentData.BLOCK_ENTITY));
+                PlacementTileEntityValidation.validate(tileEntities, state, transformed.value().getComponent(ComponentData.BLOCK_ENTITY));
+                RequiredItemStack required = states.cost(transformed.value(), state);
                 if (required != null) {
                     MaterialKey key = MaterialIdentities.keyOf(required);
                     Long current = contribution.get(key);

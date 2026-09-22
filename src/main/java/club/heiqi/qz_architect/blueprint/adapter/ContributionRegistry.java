@@ -19,10 +19,64 @@ public final class ContributionRegistry {
         BoundContribution<T> bind();
     }
 
-    private final AdapterRegistry<Registration<?>> registrations = AdapterRegistry.create("content-contributions");
+    private final AdapterRegistry<Registration<?>> registrations = AdapterRegistry.create("content-contributions", registration -> registration.id.toString());
     private final List<String> registrationKeys = new ArrayList<String>();
     private final Map<ContentId, Capability<?>> capabilities = new HashMap<ContentId, Capability<?>>();
     private volatile RuleSnapshot published;
+    private long bindingGeneration;
+
+    @FunctionalInterface
+    public interface BundleProvider {
+        /** 一次绑定同一贡献者的全部能力，冻结同一配置与执行闭包后整体返回。 */
+        List<BoundContribution<?>> bind();
+    }
+
+    public synchronized void register(ContentId id, List<Capability<?>> capabilities, BundleProvider provider) {
+        Objects.requireNonNull(id, "id");
+        Objects.requireNonNull(capabilities, "capabilities");
+        Objects.requireNonNull(provider, "provider");
+        if (registrations.isFrozen()) throw new IllegalStateException("Content registrations are frozen");
+        // 在任何写入前检查整个bundle，防止后项冲突留下半个贡献者。
+        Map<ContentId, Capability<?>> pendingTypes = new HashMap<ContentId, Capability<?>>(this.capabilities);
+        for (Capability<?> capability : capabilities) {
+            Objects.requireNonNull(capability, "capability");
+            Capability<?> previous = pendingTypes.put(capability.id(), capability);
+            if (previous != null && !previous.equals(capability)) {
+                throw new IllegalArgumentException("Capability id has conflicting Java types: " + capability.id());
+            }
+            if (registrationKeys.contains(capability.id() + "/" + id)) {
+                throw new IllegalStateException("Duplicate content capability: " + id + "/" + capability.id());
+            }
+        }
+        final Map<Capability<?>, BoundContribution<?>> values = new HashMap<Capability<?>, BoundContribution<?>>();
+        final long[] generation = { -1L };
+        final java.util.Set<Capability<?>> declared = new java.util.HashSet<Capability<?>>(capabilities);
+        if (declared.isEmpty() || declared.size() != capabilities.size()) throw new IllegalArgumentException("Invalid capability bundle");
+        for (Capability<?> capability : capabilities) {
+            registerBundleMember(id, capability, () -> {
+                if (generation[0] != bindingGeneration) {
+                    Map<Capability<?>, BoundContribution<?>> next = new HashMap<Capability<?>, BoundContribution<?>>();
+                    for (BoundContribution<?> value : Objects.requireNonNull(provider.bind(), "bundle")) {
+                        if (!id.equals(value.descriptor().id()) || !declared.contains(value.descriptor().capability())
+                            || next.put(value.descriptor().capability(), value) != null) {
+                            throw new IllegalArgumentException("Bundle changed declared ownership: " + id);
+                        }
+                    }
+                    if (!next.keySet().equals(declared)) throw new IllegalArgumentException("Incomplete capability bundle: " + id);
+                    values.clear();
+                    values.putAll(next);
+                    generation[0] = bindingGeneration;
+                }
+                return values.get(capability);
+            });
+        }
+    }
+
+    @SuppressWarnings({ "unchecked", "rawtypes" })
+    private void registerBundleMember(ContentId id, Capability capability,
+        java.util.function.Supplier<BoundContribution<?>> supplier) {
+        register(id, capability, () -> supplier.get());
+    }
 
     public synchronized <T> void register(ContentId id, Capability<T> capability, Provider<T> provider) {
         Objects.requireNonNull(id, "id");
@@ -63,6 +117,7 @@ public final class ContributionRegistry {
     public boolean isFrozen() { return registrations.isFrozen(); }
 
     private RuleSnapshot assemble() {
+        bindingGeneration++;
         List<BoundContribution<?>> bound = new ArrayList<BoundContribution<?>>();
         for (String key : registrationKeys) bound.add(registrations.lookup(key).bind());
         return new RuleSnapshot(registrations.revision(), bound);

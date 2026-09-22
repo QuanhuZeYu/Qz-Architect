@@ -107,9 +107,12 @@ public final class IndexedBlueprint implements CellSource, AutoCloseable {
 
     @Override
     public void close() throws IOException {
-        if (closed) return;
-        closed = true;
-        if (--definition.leases == 0) definition.release();
+        if (!closed) {
+            closed = true;
+            definition.leases--;
+        }
+        // 租约计数仅扣一次；最后一份释放失败时，同一租约仍可重试清理。
+        if (definition.leases == 0) definition.release();
     }
 
     private void requireOpen() {
@@ -207,11 +210,12 @@ public final class IndexedBlueprint implements CellSource, AutoCloseable {
 
         @Override
         public void close() throws IOException {
-            try {
-                if (file != null) file.close();
-            } finally {
+            if (file != null) {
+                file.close();
                 file = null;
-                if (path != null) Files.deleteIfExists(path);
+            }
+            if (path != null) {
+                Files.deleteIfExists(path);
                 path = null;
             }
         }

@@ -8,7 +8,8 @@ import java.util.Objects;
 import club.heiqi.qz_architect.blueprint.ghost.GhostStateView;
 import club.heiqi.qz_architect.blueprint.model.BlueprintState;
 import club.heiqi.qz_architect.blueprint.model.ContentId;
-import club.heiqi.qz_architect.integration.minecraft.LegacyBlockStateAdapter;
+import club.heiqi.qz_architect.integration.minecraft.MinecraftContentRules;
+import club.heiqi.qz_architect.blueprint.model.BlueprintContent;
 import club.heiqi.qz_architect.integration.minecraft.LegacyBlockStateAdapter.ResolvedState;
 import cpw.mods.fml.relauncher.Side;
 import cpw.mods.fml.relauncher.SideOnly;
@@ -26,21 +27,22 @@ final class BlueprintBlockAccess implements IBlockAccess {
     private static final ContentId TRANSFORM_UNSUPPORTED = ContentId.parse("qz_architect:transform_unsupported");
 
     private final GhostStateView states;
-    private final LegacyBlockStateAdapter stateAdapter;
-    private final Map<BlueprintState, ResolvedState> resolved = new HashMap<BlueprintState, ResolvedState>();
+    private final MinecraftContentRules stateAdapter;
+    private final Map<BlueprintContent, ResolvedState> resolved = new HashMap<BlueprintContent, ResolvedState>();
 
-    BlueprintBlockAccess(GhostStateView states, LegacyBlockStateAdapter stateAdapter) {
+    BlueprintBlockAccess(GhostStateView states, MinecraftContentRules stateAdapter) {
         this.states = Objects.requireNonNull(states, "states");
         this.stateAdapter = Objects.requireNonNull(stateAdapter, "stateAdapter");
     }
 
-    ResolvedState resolve(BlueprintState state) {
+    ResolvedState resolve(BlueprintContent state) {
         ResolvedState result = resolved.get(state);
         if (result != null) {
             return result;
         }
         try {
             result = stateAdapter.resolve(state);
+            if (result == null) throw new IOException("Unsupported ghost content");
         } catch (IOException failure) {
             throw new IllegalArgumentException("Blueprint state cannot be adapted for ghost rendering", failure);
         }
@@ -51,7 +53,7 @@ final class BlueprintBlockAccess implements IBlockAccess {
     @Override
     public Block getBlock(int x, int y, int z) {
         BlueprintState state = states.get(x, y, z);
-        return isTransformDiagnostic(state) ? Blocks.air : resolve(state).getBlock();
+        return isTransformDiagnostic(state) ? Blocks.air : resolve(states.content(x, y, z)).getBlock();
     }
 
     @Override
@@ -67,7 +69,7 @@ final class BlueprintBlockAccess implements IBlockAccess {
     @Override
     public int getBlockMetadata(int x, int y, int z) {
         BlueprintState state = states.get(x, y, z);
-        return isTransformDiagnostic(state) ? 0 : resolve(state).getMetadata();
+        return isTransformDiagnostic(state) ? 0 : resolve(states.content(x, y, z)).getMetadata();
     }
 
     @Override

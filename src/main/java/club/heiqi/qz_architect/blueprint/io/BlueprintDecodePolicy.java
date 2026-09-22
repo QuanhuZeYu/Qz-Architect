@@ -100,6 +100,14 @@ public final class BlueprintDecodePolicy {
         return new Builder();
     }
 
+    /** 稳定规则签名使用完整限额，不以 hashCode 代替精确配置。 */
+    public String semanticSignature() {
+        return maxDimension + ":" + maxCellCount + ":" + maxStringBytes + ":" + maxTotalStringBytes + ":"
+            + maxTotalStates + ":" + maxPropertiesPerState + ":" + maxTotalProperties + ":" + maxDiscreteYawSteps + ":"
+            + maxTileEntityPayloadBytes + ":" + maxDecompressedTileEntityPayloadBytes + ":"
+            + maxComponentsPerPosition + ":" + maxCellComponentPayloadBytes;
+    }
+
     public long getMaxComponentsPerPosition() { return maxComponentsPerPosition; }
     public long getMaxCellComponentPayloadBytes() { return maxCellComponentPayloadBytes; }
 

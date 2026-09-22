@@ -25,6 +25,9 @@ import cpw.mods.fml.relauncher.SideOnly;
 public final class ClientGhostModels {
 
     private static final GhostModelResolvers RESOLVERS = new GhostModelResolvers();
+    private static final GhostModelResolver VANILLA_BINDING = (context, output) -> {
+        throw new IllegalStateException("Vanilla ghost model must be bound to preview rules");
+    };
     private static boolean vanillaRegistered;
 
     private ClientGhostModels() {}
@@ -70,13 +73,13 @@ public final class ClientGhostModels {
      *
      * @return 预览渲染应使用的解析器
      */
-    public static GhostModelResolver resolvers() {
+    public static GhostModelResolver resolvers(club.heiqi.qz_architect.integration.minecraft.MinecraftContentRules rules) {
         if (!vanillaRegistered) {
             vanillaRegistered = true;
-            RESOLVERS.registerFallback(new MinecraftGhostModelResolver());
+            RESOLVERS.registerFallback(VANILLA_BINDING);
             RESOLVERS.freeze();
         }
-        return RESOLVERS;
+        return RESOLVERS.bind(value -> value == VANILLA_BINDING ? new MinecraftGhostModelResolver(rules) : value);
     }
 
     /** @return 注册窗口是否已关闭 */

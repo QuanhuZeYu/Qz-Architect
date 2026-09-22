@@ -1,0 +1,157 @@
+package club.heiqi.qz_architect.integration.minecraft;
+
+import java.io.IOException;
+import java.util.Objects;
+import net.minecraft.block.Block;
+import net.minecraft.init.Blocks;
+import net.minecraft.world.World;
+import club.heiqi.qz_architect.blueprint.adapter.Capability;
+import club.heiqi.qz_architect.blueprint.adapter.ContentRelations;
+import club.heiqi.qz_architect.blueprint.adapter.ContentTransform;
+import club.heiqi.qz_architect.blueprint.adapter.ConversionResult;
+import club.heiqi.qz_architect.blueprint.adapter.RuleSnapshot;
+import club.heiqi.qz_architect.blueprint.model.BlueprintContent;
+import club.heiqi.qz_architect.blueprint.model.BlueprintState;
+import club.heiqi.qz_architect.blueprint.model.ComponentData;
+import club.heiqi.qz_architect.blueprint.model.ContentId;
+import club.heiqi.qz_architect.blueprint.model.RelativeOffset;
+import club.heiqi.qz_architect.blueprint.transform.OrthogonalTransform;
+import club.heiqi.qz_architect.integration.minecraft.LegacyBlockStateAdapter.ResolvedState;
+
+/** 一次创建/准备/预算/安装共用的内容规则会话；未声明能力及明确拒绝都不回落其它贡献者。 */
+public final class MinecraftContentRules implements PlacementStateResolver {
+    private final RuleSnapshot snapshot;
+    private final MinecraftContributions.TrustedComponents trusted;
+
+    public MinecraftContentRules(RuleSnapshot snapshot) {
+        this.snapshot = Objects.requireNonNull(snapshot, "snapshot");
+        RuleSnapshot.Selection<MinecraftContributions.TrustedComponents> binding = snapshot.select(
+            MinecraftContributions.TRUST, MinecraftContributions.TRUST_ID, MinecraftContentCapabilities.OBSERVATION);
+        if (binding.kind() != RuleSnapshot.SelectionKind.SELECTED) throw new IllegalArgumentException("Missing trusted component binding");
+        trusted = binding.implementation();
+    }
+    @Override public boolean isLiquid(ResolvedState state) {
+        if (state == null || state.getBlock() == null) return false;
+        return state.getBlock().getMaterial() != null && state.getBlock().getMaterial().isLiquid();
+    }
+    public RuleSnapshot snapshot() { return snapshot; }
+    public MinecraftTileEntityDataAdapter components() { return trusted.adapter; }
+    public club.heiqi.qz_architect.blueprint.io.BlueprintDecodePolicy policy() { return trusted.policy; }
+
+    public BlueprintContent capture(World world, int x, int y, int z) throws IOException {
+        if (world.isAirBlock(x, y, z)) return new BlueprintContent(BlueprintState.empty(), new ComponentData[0]);
+        Block block = world.getBlock(x, y, z);
+        Object name = block == null ? null : Block.blockRegistry.getNameForObject(block);
+        if (name == null) throw new IOException("Unregistered host content at capture position");
+        ContentId id = ContentId.parse(name.toString());
+        RuleSnapshot.Selection<MinecraftContentCapabilities.Capture> selected = snapshot.select(
+            MinecraftContentCapabilities.CAPTURE, id, MinecraftContentCapabilities.OBSERVATION);
+        MinecraftContentCapabilities.Capture encoder = selected(selected, "capture", id);
+        BlueprintContent result = supported(encoder.capture(world, x, y, z), "capture", id);
+        // 创建可以保存未知组件，但只对已支持格式执行可信NBT验证；存储预算不因未知而取消。
+        trusted.policy.requireComponentCount(result.getComponents().length);
+        long bytes = 0L;
+        for (ComponentData component : result.getComponents()) {
+            bytes = trusted.policy.consumeCellComponentPayloadBytes(bytes, component.size());
+            if (MinecraftTileEntityDataAdapter.supports(component)) trusted.adapter.validate(component);
+        }
+        return result;
+    }
+
+    public ResolvedState resolve(BlueprintContent content) throws IOException {
+        if (content.getState().isEmpty()) return new ResolvedState(Blocks.air, 0);
+        validate(content);
+        RuleSnapshot.Selection<MinecraftContentCapabilities.Resolve> selection = select(MinecraftContentCapabilities.RESOLVE, content);
+        if (selection.kind() != RuleSnapshot.SelectionKind.SELECTED) return null;
+        ConversionResult<ResolvedState> result = selection.implementation().resolve(content);
+        if (result.kind() == ConversionResult.Kind.FAILED) throw failure(result, "resolve");
+        if (result.kind() != ConversionResult.Kind.SUPPORTED) return null;
+        ResolvedState state = result.value();
+        // 解释来自快照，注册对象可用性来自提交时的宿主；失效对象不能继续用于世界写。
+        Object name = state.getBlock() == null ? null : Block.blockRegistry.getNameForObject(state.getBlock());
+        if (state.getBlock() != Blocks.air && (name == null || Block.blockRegistry.getObject(name) != state.getBlock())) {
+            throw new IOException("Resolved block is no longer registered");
+        }
+        return state;
+    }
+
+    public ConversionResult<BlueprintContent> transform(BlueprintContent content, OrthogonalTransform transform) throws IOException {
+        if (content.getState().isEmpty()) return ConversionResult.supported(content);
+        for (ComponentData component : content.getComponents()) {
+            if (!MinecraftTileEntityDataAdapter.supports(component)) return ConversionResult.unsupported("Unsupported component schema: " + component.getId());
+        }
+        validate(content);
+        RuleSnapshot.Selection<ContentTransform> selection = select(MinecraftContentCapabilities.TRANSFORM, content);
+        if (selection.kind() != RuleSnapshot.SelectionKind.SELECTED) return ConversionResult.unsupported("No content transform capability");
+        ConversionResult<BlueprintContent> result = Objects.requireNonNull(selection.implementation().transform(content, transform), "transform result");
+        if (result.kind() == ConversionResult.Kind.FAILED) throw failure(result, "transform");
+        if (result.kind() == ConversionResult.Kind.SUPPORTED) {
+            validate(result.value());
+            // SUPPORTED 不能悄悄丢掉输入的组件身份；有损结果由外层策略处理。
+            for (ComponentData component : content.getComponents()) {
+                if (result.value().getComponent(component.getId()) == null) {
+                    throw new IOException("Supported transform dropped component " + component.getId());
+                }
+            }
+        }
+        return result;
+    }
+
+    public ContentRelations relations(BlueprintContent content) throws IOException {
+        if (content.getState().isEmpty()) return EMPTY_RELATIONS;
+        return selected(select(MinecraftContentCapabilities.RELATIONS, content), "relations", content.getState().getType());
+    }
+
+    @Override public boolean isContainer(BlueprintContent content, ResolvedState state) throws IOException {
+        return !content.getState().isEmpty() && selected(select(MinecraftContentCapabilities.CLASSIFY, content),
+            "classification", content.getState().getType()).isContainer(content, state);
+    }
+
+    public RequiredItemStack cost(BlueprintContent content, ResolvedState state) throws IOException {
+        if (content.getState().isEmpty() || state.getBlock() == Blocks.air) return null;
+        validate(content);
+        MaterialPrice price = supported(selected(select(MinecraftContentCapabilities.COST, content),
+            "cost", content.getState().getType()).cost(content, state), "cost", content.getState().getType());
+        boolean container = selected(select(MinecraftContentCapabilities.CLASSIFY, content), "classification",
+            content.getState().getType()).isContainer(content, state);
+        if (price.isFree()) return null;
+        Object itemName = net.minecraft.item.Item.itemRegistry.getNameForObject(price.getItem());
+        if (itemName == null || net.minecraft.item.Item.itemRegistry.getObject(itemName) != price.getItem()) {
+            throw new IOException("Priced item is no longer registered");
+        }
+        return RequiredItemStack.of(price.getItem(), price.getDamage(), PlacementItemCostResolver.tileEntityNbtForCost(
+            state.getBlock(), state.getMetadata(), content.getComponent(ComponentData.BLOCK_ENTITY), trusted.adapter, container));
+    }
+
+    private void validate(BlueprintContent content) throws IOException {
+        ComponentData[] components = content.getComponents();
+        trusted.policy.requireComponentCount(components.length);
+        long bytes = 0L;
+        for (ComponentData component : components) {
+            bytes = trusted.policy.consumeCellComponentPayloadBytes(bytes, component.size());
+            trusted.adapter.validate(component);
+        }
+    }
+    private <T> RuleSnapshot.Selection<T> select(Capability<T> capability, BlueprintContent content) {
+        return snapshot.select(capability, content.getState().getType(), content.getSchema());
+    }
+    private static <T> T selected(RuleSnapshot.Selection<T> selection, String operation, ContentId id) throws IOException {
+        if (selection.kind() != RuleSnapshot.SelectionKind.SELECTED) throw new IOException("Unsupported " + operation + ": " + id);
+        return selection.implementation();
+    }
+    private static <T> T supported(ConversionResult<T> result, String operation, ContentId id) throws IOException {
+        Objects.requireNonNull(result, "conversion result");
+        if (result.kind() == ConversionResult.Kind.FAILED) throw failure(result, operation);
+        if (result.kind() != ConversionResult.Kind.SUPPORTED) throw new IOException(operation + " rejected " + id + ": " + result.diagnostic());
+        return result.value();
+    }
+    private static IOException failure(ConversionResult<?> result, String operation) {
+        return new IOException("Content " + operation + " failed", result.cause());
+    }
+    private static final ContentRelations EMPTY_RELATIONS = new ContentRelations() {
+        public RelativeOffset partner(BlueprintContent content) { return null; }
+        public RelativeOffset groupPartner(BlueprintContent content) { return null; }
+        public boolean compatible(BlueprintContent first, BlueprintContent second) { return false; }
+        public boolean canonicalAnchor(BlueprintContent content) { return true; }
+    };
+}

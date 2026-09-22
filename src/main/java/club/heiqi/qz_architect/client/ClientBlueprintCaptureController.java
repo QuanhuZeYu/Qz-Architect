@@ -12,7 +12,9 @@ import java.util.UUID;
 import org.lwjgl.input.Keyboard;
 
 import club.heiqi.qz_architect.QzArchitect;
-import club.heiqi.qz_architect.blueprint.capture.BlueprintCaptureAdapters;
+import club.heiqi.qz_architect.blueprint.capture.DenseBlueprintCellSource;
+import club.heiqi.qz_architect.integration.minecraft.MinecraftContentRules;
+import club.heiqi.qz_architect.integration.minecraft.MinecraftContributions;
 import club.heiqi.qz_architect.blueprint.model.BlueprintHeader;
 import club.heiqi.qz_architect.blueprint.model.BlueprintNameRules;
 import club.heiqi.qz_architect.blueprint.model.BlueprintState;
@@ -83,8 +85,6 @@ public final class ClientBlueprintCaptureController {
      * 那段时间（正是最长的供给阶段）没有地方放读数。</p>
      */
     private final Signal<String> supplyLine = Signal.create("");
-    private final LegacyBlockStateAdapter stateAdapter = new LegacyBlockStateAdapter();
-    private final MinecraftTileEntityDataAdapter tileEntityAdapter = new MinecraftTileEntityDataAdapter();
 
     private WorldClient selectionWorld;
     private int selectionDimension;
@@ -403,10 +403,10 @@ public final class ClientBlueprintCaptureController {
                 originY(region),
                 originZ(region));
             // 与服务端共用同一个平台实现；坐标仍用带区域范围检查的 region 版本（两端语义有意不同）
-            MinecraftWorldCaptureSource captureSource = new MinecraftWorldCaptureSource(
+            MinecraftContentRules rules = MinecraftContributions.current();
+                MinecraftWorldCaptureSource captureSource = new MinecraftWorldCaptureSource(
                 world,
-                stateAdapter::read,
-                tileEntityAdapter::capture,
+                rules,
                 new MinecraftWorldCaptureSource.LocalToWorld() {
 
                     @Override
@@ -424,12 +424,7 @@ public final class ClientBlueprintCaptureController {
                         return region.worldZ(localZ);
                     }
                 });
-            // 与服务端同一条链：创建扩展点决定采集口径，无人接管才回落内置原版实现
-            CellSource source = BlueprintCaptureAdapters.capture(
-                header, captureSource, captureSource);
-            if (source == null) {
-                throw new IOException("No blueprint capture adapter accepted the capture request");
-            }
+            CellSource source = new DenseBlueprintCellSource(header, captureSource, rules.policy());
             saved = store.save(header, source::getCell, "capture-" + identity.token);
         } catch (IOException | RuntimeException failure) {
             QzArchitect.LOG.error("Blueprint capture failed", failure);

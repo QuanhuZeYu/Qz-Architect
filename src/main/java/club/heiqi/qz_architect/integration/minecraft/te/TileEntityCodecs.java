@@ -22,9 +22,13 @@ import club.heiqi.qz_architect.blueprint.adapter.AdapterRegistry;
 public final class TileEntityCodecs {
 
     private static final AdapterRegistry<TileEntityCodec> REGISTRY =
-        AdapterRegistry.create("tile-entity-codec");
+        AdapterRegistry.create("tile-entity-codec", TileEntityCodec::id);
 
     private TileEntityCodecs() {}
+
+    /** 整次内容规则装配使用同一冻结 NBT 能力集合。 */
+    public static AdapterRegistry<TileEntityCodec> bind() { return REGISTRY.bind(TileEntityCodec::bind); }
+    public static long revision() { return REGISTRY.revision(); }
 
     /**
      * 注册一个按实体 id 索引的编解码插件（默认优先级）。

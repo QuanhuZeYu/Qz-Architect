@@ -40,7 +40,8 @@ import club.heiqi.qz_architect.client.screen.BlueprintGroupScreen;
 import club.heiqi.qz_architect.client.screen.BlueprintNameScreen;
 import club.heiqi.qz_architect.client.screen.BlueprintPlacementScreen;
 import club.heiqi.qz_architect.client.screen.ProjectionConsoleScreen;
-import club.heiqi.qz_architect.integration.minecraft.LegacyBlockStateAdapter;
+import club.heiqi.qz_architect.integration.minecraft.MinecraftContentRules;
+import club.heiqi.qz_architect.integration.minecraft.MinecraftContributions;
 import club.heiqi.qz_architect.network.BlueprintPlacementNetwork;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol;
 import club.heiqi.qz_architect.blueprint.transfer.BlueprintDigest;
@@ -74,7 +75,6 @@ public final class ClientBlueprintPlacementController {
     private final Minecraft minecraft;
     private final BlueprintFileLoader fileLoader;
     private final AtomicBlueprintStore blueprintStore;
-    private final LegacyBlockStateAdapter stateAdapter = new LegacyBlockStateAdapter();
 
     private WorldClient sessionWorld;
     private ClientPlacementSession session;
@@ -212,7 +212,8 @@ public final class ClientBlueprintPlacementController {
         }
         try {
             BlueprintFileLoader.LoadedBlueprint loaded = fileLoader.load(entry);
-            validatePlaceableStates(loaded.getBlueprint());
+            MinecraftContentRules rules = MinecraftContributions.current();
+            validatePlaceableStates(loaded.getBlueprint(), rules);
             RegionBounds initialBounds = MinecraftWorldDomain.inFrontOf(
                 minecraft.thePlayer.posX,
                 minecraft.thePlayer.posY,
@@ -220,7 +221,7 @@ public final class ClientBlueprintPlacementController {
                 minecraft.thePlayer.rotationYaw,
                 loaded.getBlueprint().getHeader());
             sessionWorld = minecraft.theWorld;
-            session = new ClientPlacementSession(loaded, sessionWorld.provider.dimensionId, initialBounds, stateAdapter);
+            session = new ClientPlacementSession(loaded, sessionWorld.provider.dimensionId, initialBounds, rules);
             placementScreen = new BlueprintPlacementScreen(this);
             final BlueprintPlacementScreen screen = placementScreen;
             UiScreenManager.getInstance().enqueue(new Runnable() {
@@ -1637,12 +1638,13 @@ public final class ClientBlueprintPlacementController {
         return true;
     }
 
-    private void validatePlaceableStates(Blueprint blueprint) throws IOException {
+    private void validatePlaceableStates(Blueprint blueprint, MinecraftContentRules rules) throws IOException {
         for (long cellIndex = 0; cellIndex < blueprint.getCellCount(); cellIndex++) {
             CubicCell cell = blueprint.getCell(cellIndex);
-            for (int paletteId = 1; paletteId < cell.getPaletteCount(); paletteId++) {
-                BlueprintState state = cell.getPaletteState(paletteId);
-                stateAdapter.resolve(state);
+            for (int index = 0; index < CubicCell.VOLUME; index++) {
+                BlueprintState state = cell.getPaletteState(cell.getPaletteId(index));
+                if (!state.isEmpty() && rules.resolve(new club.heiqi.qz_architect.blueprint.model.BlueprintContent(
+                    state, cell.getComponents(index))) == null) throw new IOException("Unsupported blueprint content");
             }
         }
     }
