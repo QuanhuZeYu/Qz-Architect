@@ -61,8 +61,36 @@ final class MaterialValueCodec {
         out.writeUTF(schema.getFormatId().toString()); out.writeInt(schema.getVersion());
     }
     private static SchemaRef readSchema(DataInputStream in) throws IOException { return new SchemaRef(ContentId.parse(in.readUTF()),in.readInt()); }
+    /**
+     * StateValue 种类的 wire 稳定码（材料身份持久化的规范值编码）。
+     *
+     * <p><b>显式映射，不读 ordinal</b>（§6.4：枚举 ordinal 不作为 wire 稳定码）：重排或插入
+     * {@link StateValue.Kind} 不得改变这些码值，新增种类只能追加新码、既有码永不复用。
+     * 读侧 {@link #readValue} 用同一表；码值契约由 {@code MaterialValueCodecTest} 钉住。</p>
+     */
+    private static final int WIRE_DIRECTION = 0;
+    private static final int WIRE_AXIS = 1;
+    private static final int WIRE_DIRECTION_SET = 2;
+    private static final int WIRE_DISCRETE_YAW = 3;
+    private static final int WIRE_BOOLEAN = 4;
+    private static final int WIRE_INTEGER = 5;
+    private static final int WIRE_TOKEN = 6;
+
+    private static int valueKindCode(StateValue.Kind kind) {
+        switch (kind) {
+            case DIRECTION: return WIRE_DIRECTION;
+            case AXIS: return WIRE_AXIS;
+            case DIRECTION_SET: return WIRE_DIRECTION_SET;
+            case DISCRETE_YAW: return WIRE_DISCRETE_YAW;
+            case BOOLEAN: return WIRE_BOOLEAN;
+            case INTEGER: return WIRE_INTEGER;
+            case TOKEN: return WIRE_TOKEN;
+            default: throw new IllegalStateException("Unknown material property kind: " + kind);
+        }
+    }
+
     private static void writeValue(DataOutputStream out,StateValue value) throws IOException {
-        out.writeByte(value.getKind().ordinal());
+        out.writeByte(valueKindCode(value.getKind()));
         switch (value.getKind()) {
             case DIRECTION: out.writeByte(value.getDirection().getCode()); break;
             case AXIS: out.writeByte(value.getAxis().getCode()); break;
@@ -76,13 +104,13 @@ final class MaterialValueCodec {
     }
     private static StateValue readValue(DataInputStream in) throws IOException {
         switch (in.readUnsignedByte()) {
-            case 0: return StateValue.direction(StateValue.Direction.fromCode(in.readUnsignedByte()));
-            case 1: return StateValue.axis(StateValue.Axis.fromCode(in.readUnsignedByte()));
-            case 2: return StateValue.directionSet(in.readUnsignedByte());
-            case 3: return StateValue.discreteYaw(in.readLong(),in.readLong());
-            case 4: int flag = in.readUnsignedByte(); if (flag > 1) throw new IOException("Invalid material boolean"); return StateValue.booleanValue(flag != 0);
-            case 5: return StateValue.integer(in.readInt());
-            case 6: return StateValue.token(in.readUTF());
+            case WIRE_DIRECTION: return StateValue.direction(StateValue.Direction.fromCode(in.readUnsignedByte()));
+            case WIRE_AXIS: return StateValue.axis(StateValue.Axis.fromCode(in.readUnsignedByte()));
+            case WIRE_DIRECTION_SET: return StateValue.directionSet(in.readUnsignedByte());
+            case WIRE_DISCRETE_YAW: return StateValue.discreteYaw(in.readLong(),in.readLong());
+            case WIRE_BOOLEAN: int flag = in.readUnsignedByte(); if (flag > 1) throw new IOException("Invalid material boolean"); return StateValue.booleanValue(flag != 0);
+            case WIRE_INTEGER: return StateValue.integer(in.readInt());
+            case WIRE_TOKEN: return StateValue.token(in.readUTF());
             default: throw new IOException("Unknown material property kind");
         }
     }

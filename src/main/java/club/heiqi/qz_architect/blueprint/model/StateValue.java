@@ -9,6 +9,11 @@ import java.util.Objects;
 /** An immutable, explicitly tagged blueprint state property value. */
 public final class StateValue {
 
+    /**
+     * 属性种类。<b>ordinal 不是 wire 稳定码</b>（§6.4）：持久化与协议映射一律显式编码
+     * （材料身份的映射见 {@code MaterialValueCodec.valueKindCode}），重排或插入本枚举
+     * 不得改变既有 wire 码值。
+     */
     public enum Kind {
         DIRECTION,
         AXIS,
