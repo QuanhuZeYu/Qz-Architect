@@ -27,6 +27,7 @@ import club.heiqi.qz_architect.blueprint.projection.SupplyMode;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.SupplySnapshot;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.DemandStatus;
 import club.heiqi.qz_architect.blueprint.transform.OrthogonalTransform;
+import club.heiqi.qz_architect.blueprint.transfer.ShardHeader;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.CreateIntent;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.ShardFrame;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.UploadStatus;
@@ -63,6 +64,9 @@ public class BlueprintPlacementProtocolTest {
 
     private static final byte[] QZBP = { 9, 8, 7, 6, 5 };
 
+    /** QZBP 头部字节（会话元数据）：长度非负且小于 totalBytes（构造值域）。 */
+    private static final byte[] HEADER = { 9, 8, 7 };
+
     /** 32 字节内容摘要：用递增字节而不是全 0，"摘要被写错位"才会被抓到。 */
     private static final byte[] DIGEST = digest();
 
@@ -82,7 +86,7 @@ public class BlueprintPlacementProtocolTest {
 
     // ------------------------------------------------------------------ 创建
 
-    /** 创建意图往返：放置参数、内容标识与声明字节数都要逐字回来。 */
+    /** 创建意图往返：放置参数、内容标识、声明字节数与统一 cell 计划字段都要逐字回来。 */
     @Test
     public void createRoundTrips() throws Exception {
         CreateIntent intent = create();
@@ -102,50 +106,118 @@ public class BlueprintPlacementProtocolTest {
         assertEquals(OrthogonalTransform.quarterTurnY(), decoded.getTransform());
         assertArrayEquals(DIGEST, decoded.getDigest());
         assertEquals(QZBP.length, decoded.getTotalBytes());
-        // 帧里没有任何蓝图字节：字节只经分片通道送达，配上字节后才成为业务层的创建请求
+        // 统一 cell 计划字段（会话身份：计划及完整性元数据）逐字回来
+        assertEquals(2L, decoded.getCellCount());
+        assertEquals(2, decoded.getCellsPerShard());
+        assertArrayEquals(HEADER, decoded.getHeaderBytes());
+        assertEquals(1, decoded.plan().shardCount());
+        // 帧里没有任何 cell 字节：cell 只经分片通道送达，配上字节后才成为业务层的创建请求
         assertArrayEquals(QZBP, decoded.toCreateRequest(QZBP).getQzbp());
     }
 
     /**
-     * <b>创建帧的大小与蓝图大小无关</b>。
+     * decode 严格校验计划字段值域：负 cell 数、非正 cellsPerShard、头部长度越界都在分配前拒绝。
+     *
+     * <p>畸形帧只写到非法字段为止：值域检查必须先于头部字节分配（声明长度在分配前检查），
+     * 否则一个 4 字节声明就能让接收侧先分配再发现错。</p>
+     */
+    @Test
+    public void createDecodeRejectsOutOfRangePlanFields() throws Exception {
+        assertThrows(IOException.class,
+            () -> BlueprintPlacementProtocol.decodeCreate(craftedCreate(-1L, 2, HEADER.length)));
+        assertThrows(IOException.class,
+            () -> BlueprintPlacementProtocol.decodeCreate(craftedCreate(2L, 0, HEADER.length)));
+        assertThrows(IOException.class,
+            () -> BlueprintPlacementProtocol.decodeCreate(craftedCreate(2L, 2, QZBP.length)));
+        assertThrows(IOException.class,
+            () -> BlueprintPlacementProtocol.decodeCreate(craftedCreate(2L, 2, -1)));
+    }
+
+    /**
+     * <b>创建帧的大小与 cell 数据量无关</b>：它只随 QZBP 头部元数据（会话身份的一部分）伸缩。
      *
      * <p>这是 2026-09-20 那次实机失败的防线：整包发送 27,047,028 字节撞上 UILib 普通逻辑消息的
-     * 16 MiB 上限，提交当场失败。只要创建帧还想装下字节，这个断言立刻就会失败。</p>
+     * 16 MiB 上限，提交当场失败。只要创建帧还想装下 cell 字节，这个断言立刻就会失败。</p>
      */
     @Test
     public void createFrameNeverCarriesTheBlueprint() throws Exception {
         byte[] small = BlueprintPlacementProtocol.encodeCreate(intent(5L));
         byte[] huge = BlueprintPlacementProtocol.encodeCreate(intent(2_000_000_000L));
 
-        assertEquals("帧大小只由放置参数与内容标识决定，与蓝图字节数无关", small.length, huge.length);
+        assertEquals("帧大小只由放置参数、内容标识与头部元数据决定，与 cell 字节数无关", small.length, huge.length);
         assertTrue("创建帧必须是百字节量级，实际 " + huge.length, huge.length < 128);
         assertTrue(
-            "单片必须远小于 UILib 的 16 MiB 普通逻辑消息上限",
-            club.heiqi.qz_architect.blueprint.transfer.UploadPlan.SHARD_BYTES < 16 * 1024 * 1024);
+            "完整片帧（通道上限 + 片头上界）必须远小于 UILib 的 16 MiB 普通逻辑消息上限",
+            BlueprintPlacementProtocol.MAX_UPLOAD_SHARD_BYTES + 64L < 16L * 1024 * 1024);
     }
 
-    /** 分片往返：摘要、片号与片字节都要逐字回来。 */
+    /** 分片往返：摘要、片号与完整片帧（片头＋完整 cell 边界载荷）都要逐字回来。 */
     @Test
     public void shardRoundTrips() throws Exception {
         byte[] payload = new byte[1024];
         for (int i = 0; i < payload.length; i++) {
             payload[i] = (byte) i;
         }
-        byte[] frame = BlueprintPlacementProtocol.encodeShard(new ShardFrame(DIGEST, 7, payload));
+        // 载荷是完整片帧：ShardHeader 帧形态（UploadShards.frame(i) 的产物）
+        byte[] shardFrame = ShardHeader
+            .of(7, 8, 21L, 28L, payload.length, ShardHeader.crc32(payload))
+            .frame(payload);
+        byte[] frame = BlueprintPlacementProtocol.encodeShard(new ShardFrame(DIGEST, 7, shardFrame));
 
         assertEquals(BlueprintPlacementProtocol.KIND_UPLOAD_SHARD, BlueprintPlacementProtocol.messageKind(frame));
         ShardFrame decoded = BlueprintPlacementProtocol.decodeShard(frame);
         assertArrayEquals(DIGEST, decoded.getDigest());
         assertEquals(7, decoded.getShardIndex());
-        assertArrayEquals(payload, decoded.getPayload());
+        assertArrayEquals(shardFrame, decoded.getPayload());
+        // 片帧里的 cell 边界与载荷逐字回来
+        ShardHeader header = ShardHeader.decode(decoded.getPayload());
+        assertEquals(21L, header.fromCell());
+        assertEquals(28L, header.toCell());
+        assertArrayEquals(payload, ShardHeader.payloadOf(decoded.getPayload()));
     }
 
-    /** 片长超过一片的上限必须拒绝：否则一个声明长度就能让接收侧先分配再发现错。 */
+    /**
+     * 超通道容量的片帧必须拒绝，且<b>声明长度在分配前检查</b>：否则一个声明长度就能让接收侧先分配
+     * 再发现错。两道闸各有各的红：wire 帧声明长度上界（通道上限＋片头上界）与片头声明的载荷上界。
+     */
     @Test
     public void oversizedShardIsRejected() throws Exception {
-        byte[] frame = BlueprintPlacementProtocol.encodeShard(
-            new ShardFrame(DIGEST, 0, new byte[club.heiqi.qz_architect.blueprint.transfer.UploadPlan.SHARD_BYTES + 1]));
+        // 第一道：wire 帧声明长度超过完整片帧的上界，未分配即拒绝
+        java.io.ByteArrayOutputStream bytes = new java.io.ByteArrayOutputStream();
+        java.io.DataOutputStream output = new java.io.DataOutputStream(bytes);
+        output.writeInt(0x515A504C);
+        output.writeByte(0);
+        output.writeByte(BlueprintPlacementProtocol.KIND_UPLOAD_SHARD);
+        output.write(DIGEST);
+        output.writeInt(0);
+        output.writeInt(BlueprintPlacementProtocol.MAX_UPLOAD_SHARD_BYTES + 65);
+        output.flush();
+        assertThrows(IOException.class, () -> BlueprintPlacementProtocol.decodeShard(bytes.toByteArray()));
+
+        // 第二道：片帧本身成形合法，但片头声明的载荷超通道上限
+        byte[] payload = new byte[BlueprintPlacementProtocol.MAX_UPLOAD_SHARD_BYTES + 1];
+        byte[] shardFrame = ShardHeader
+            .of(0, 1, 0L, 1L, payload.length, ShardHeader.crc32(payload))
+            .frame(payload);
+        byte[] frame = BlueprintPlacementProtocol.encodeShard(new ShardFrame(DIGEST, 0, shardFrame));
         assertThrows(IOException.class, () -> BlueprintPlacementProtocol.decodeShard(frame));
+
+        // 编解码成对：自己解不了的帧也不许发出去
+        assertThrows(IOException.class,
+            () -> BlueprintPlacementProtocol.encodeShard(new ShardFrame(DIGEST, 0, new byte[BlueprintPlacementProtocol.MAX_UPLOAD_SHARD_BYTES + 65])));
+    }
+
+    /** 片帧畸形时解码保持 fail-fast 精确原因：坏 magic 说 magic，不许统一改写成笼统截断。 */
+    @Test
+    public void malformedShardFramesKeepTheirPreciseReason() throws Exception {
+        byte[] frame = BlueprintPlacementProtocol.encodeShard(new ShardFrame(DIGEST, 0, new byte[] { 1, 2, 3, 4, 5, 6, 7, 8 }));
+        try {
+            BlueprintPlacementProtocol.decodeShard(frame);
+            throw new AssertionError("畸形片帧未拒绝");
+        } catch (IOException expected) {
+            assertTrue("拒绝原因必须点名 magic：" + expected.getMessage(),
+                String.valueOf(expected.getMessage()).contains("magic"));
+        }
     }
 
     /** 上传答复往返：已收位图是断点续传的全部依据，一个位都不能错。 */
@@ -188,7 +260,21 @@ public class BlueprintPlacementProtocolTest {
     public void createRejectsNonPositiveRequestId() {
         assertThrows(IllegalArgumentException.class, ()
             -> new CreateIntent(0L, 0, 0, 0, 0, false, PlacementMode.STRICT,
-                OrthogonalTransform.identity(), DIGEST, QZBP.length));
+                OrthogonalTransform.identity(), DIGEST, QZBP.length, 2L, 2, HEADER));
+    }
+
+    /** 计划与头部字段的构造值域：负 cell 数、非正 cellsPerShard、头部长度越界都在构造时拒绝。 */
+    @Test
+    public void createRejectsOutOfRangePlanFields() {
+        assertThrows(IllegalArgumentException.class, ()
+            -> new CreateIntent(1L, 0, 0, 0, 0, false, PlacementMode.STRICT,
+                OrthogonalTransform.identity(), DIGEST, QZBP.length, -1L, 2, HEADER));
+        assertThrows(IllegalArgumentException.class, ()
+            -> new CreateIntent(1L, 0, 0, 0, 0, false, PlacementMode.STRICT,
+                OrthogonalTransform.identity(), DIGEST, QZBP.length, 2L, 0, HEADER));
+        assertThrows(IllegalArgumentException.class, ()
+            -> new CreateIntent(1L, 0, 0, 0, 0, false, PlacementMode.STRICT,
+                OrthogonalTransform.identity(), DIGEST, QZBP.length, 2L, 2, new byte[QZBP.length]));
     }
 
     // ------------------------------------------------------------------ 操作
@@ -756,7 +842,7 @@ public class BlueprintPlacementProtocolTest {
         for (int a = 0; a < 3; a++) for (LayerOrder.Direction d : LayerOrder.Direction.values()) {
             LayerOrder order = new LayerOrder(a, d);
             CreateIntent intent = new CreateIntent(1L, 0, -17, 32, 15, false, PlacementMode.STRICT,
-                OrthogonalTransform.identity(), new byte[32], 1L, order);
+                OrthogonalTransform.identity(), new byte[32], 1L, 1L, 1, new byte[0], order);
             CreateIntent decoded = BlueprintPlacementProtocol.decodeCreate(BlueprintPlacementProtocol.encodeCreate(intent));
             assertTrue(decoded.getLayerOrder().equals(order));
             assertTrue(decoded.toCreateRequest(new byte[1]).getLayerOrder().equals(order));
@@ -1515,13 +1601,40 @@ public class BlueprintPlacementProtocolTest {
     private static CreateIntent intent(long totalBytes) {
         return new CreateIntent(
             42L, -1, 10, 64, -20, true, PlacementMode.SKIP_UNPLACEABLE,
-            OrthogonalTransform.quarterTurnY(), DIGEST.clone(), totalBytes);
+            OrthogonalTransform.quarterTurnY(), DIGEST.clone(), totalBytes, 1L, 1, HEADER);
     }
 
     private static CreateIntent create() {
         return new CreateIntent(
             42L, -1, 10, 64, -20, true, PlacementMode.SKIP_UNPLACEABLE,
-            OrthogonalTransform.quarterTurnY(), DIGEST.clone(), QZBP.length);
+            OrthogonalTransform.quarterTurnY(), DIGEST.clone(), QZBP.length, 2L, 2, HEADER);
+    }
+
+    /**
+     * 手工拼一帧创建帧，只写到计划字段为止：decode 的值域检查必须先于头部字节分配与后续读取，
+     * 坏字段当场拒绝，不靠尾随字节检查兜底。
+     */
+    private static byte[] craftedCreate(long cellCount, int cellsPerShard, int headerLength) throws IOException {
+        java.io.ByteArrayOutputStream bytes = new java.io.ByteArrayOutputStream();
+        java.io.DataOutputStream output = new java.io.DataOutputStream(bytes);
+        output.writeInt(0x515A504C);
+        output.writeByte(0);
+        output.writeByte(BlueprintPlacementProtocol.KIND_PROJECTION_CREATE);
+        output.writeLong(42L);
+        output.writeInt(-1);
+        output.writeInt(10);
+        output.writeInt(64);
+        output.writeInt(-20);
+        output.writeByte(1);
+        output.writeByte(PlacementMode.SKIP_UNPLACEABLE.getCode());
+        output.write(OrthogonalTransform.quarterTurnY().toByteArray());
+        output.write(DIGEST);
+        output.writeLong(QZBP.length);
+        output.writeLong(cellCount);
+        output.writeInt(cellsPerShard);
+        output.writeInt(headerLength);
+        output.flush();
+        return bytes.toByteArray();
     }
 
     private static byte[] digest() {

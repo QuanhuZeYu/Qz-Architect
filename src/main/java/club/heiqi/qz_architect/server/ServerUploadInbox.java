@@ -1,5 +1,6 @@
 package club.heiqi.qz_architect.server;
 
+import java.io.IOException;
 import java.nio.file.Path;
 import java.security.MessageDigest;
 import java.util.Arrays;
@@ -12,9 +13,9 @@ import java.util.Set;
 
 import club.heiqi.qz_architect.QzArchitect;
 import club.heiqi.qz_architect.blueprint.transfer.BlueprintDigest;
-import club.heiqi.qz_architect.blueprint.transfer.UploadAssembler;
+import club.heiqi.qz_architect.blueprint.transfer.ShardPlan;
 import club.heiqi.qz_architect.blueprint.transfer.UploadContentCache;
-import club.heiqi.qz_architect.blueprint.transfer.UploadPlan;
+import club.heiqi.qz_architect.blueprint.transfer.UploadReception;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.CreateIntent;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.CreateRequest;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.ShardFrame;
@@ -36,9 +37,10 @@ import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.UploadStatus;
  * 摘要不符 ⇒ 回一条创建失败回执（{@code MALFORMED_BLUEPRINT}），客户端据此结束本次提交。上传<b>不</b>
  * 自造失败码——同一件事在玩家那里只该有一种说法。</p>
  *
- * <p><b>声明值不换取分配</b>：begin 声明的字节数只用于两处——与业务限额比一次、与已收片数核对；
- * 真正的内存占用严格等于对端送来的字节（见 {@link UploadAssembler}）。一个 begin 帧加一个合法片
- * 撬不动任何大分配。</p>
+ * <p><b>有界接收，声明值不换取分配</b>：begin 声明的字节数只用于两处——与业务限额比一次、与已收
+ * 进度核对；收片走 {@link UploadReception} 的有界接收会话（片头校验＋逐片 CRC、重复/乱序可校验接收、
+ * 同片号冲突载荷拒绝不静默覆盖、逐片落临时存储），不以拼成整包内存数组作为完成条件。收齐且整体
+ * 摘要（header 纳入双方相同口径）通过才产出一次。一个 begin 帧加一个合法片撬不动任何大分配。</p>
  *
  * <p><b>本类不碰网络</b>：回发、交付与限额查询都经 {@link Uplink}，仓内用例可以用假实现直接压
  * "乱序 / 缺片 / 摘要不符 / 命中复用 / 重发 begin 不重复创建"，不必起服务端。</p>
@@ -118,10 +120,29 @@ public final class ServerUploadInbox<P> {
         expireIdleSessions(now);
         String owner = uplink.ownerOf(player);
         missingSessionWarned.remove(owner);
-        UploadPlan plan = intent.plan();
+        ShardPlan plan;
+        try {
+            plan = intent.plan();
+        } catch (IllegalArgumentException malformed) {
+            // 声明的计划在自己的值域里就不成立（片数超出 int 域）：畸形声明，按既有失败答复口径拒绝
+            QzArchitect.LOG.warn("Rejected blueprint upload from {}: its cell plan is out of range", owner);
+            dropSession(owner);
+            uplink.reject(player, intent.getRequestId(), Status.MALFORMED_BLUEPRINT);
+            return;
+        }
+        if (plan.shardCount() <= 0) {
+            // 空计划没有片可收，位图答复也要求正片数；「0 个 cell 却声明了待送字节」是自相矛盾的声明
+            QzArchitect.LOG.warn(
+                "Rejected blueprint upload from {}: declared {} bytes with an empty cell plan",
+                owner,
+                Long.valueOf(intent.getTotalBytes()));
+            dropSession(owner);
+            uplink.reject(player, intent.getRequestId(), Status.MALFORMED_BLUEPRINT);
+            return;
+        }
 
-        // 拼接结果只能是单块连续内存，只能寻址到 int：按业务结论当场拒绝，
-        // 而不是等收齐拼接时才炸——那时客户端已经白传了整份字节。
+        // 收齐产出仍是一次性整档字节（单块连续内存，只能寻址到 int）：按业务结论当场拒绝，
+        // 而不是等收齐产出时才炸——那时客户端已经白传了整份字节。
         if (intent.getTotalBytes() > Integer.MAX_VALUE) {
             QzArchitect.LOG.warn(
                 "Rejected blueprint upload from {}: declared {} bytes, above what one buffer can hold",
@@ -180,42 +201,65 @@ public final class ServerUploadInbox<P> {
 
         Session existing = sessions.get(owner);
         if (existing != null && Arrays.equals(existing.digest, intent.getDigest())) {
-            if (existing.plan.totalBytes() != intent.getTotalBytes()) {
-                // 同一个摘要声明了两种长度：两者不可能都对。不能静默沿用旧规划——
-                // 沿用会让收齐后的 toCreateRequest 抛 IAE，客户端只等到一句超时。
+            if (!existing.sameIdentity(intent)) {
+                // 会话身份绑定内容、计划及完整性元数据（§8.2）：同一个摘要声明了两种计划或长度，
+                // 两者不可能都对。不能静默沿用旧计划——沿用会让收齐后的 toCreateRequest 抛 IAE，
+                // 客户端只等到一句超时。强制重划分必须终止旧计划并使用新身份，不能沿用旧位图。
                 QzArchitect.LOG.warn(
-                    "Rejected blueprint upload from {}: digest {} was already in flight for {} bytes but now declares {}",
+                    "Rejected blueprint upload from {}: digest {} was already in flight for {} bytes / {} cells"
+                        + " but now declares {} bytes / {} cells",
                     owner,
                     BlueprintDigest.hex(intent.getDigest()),
-                    Long.valueOf(existing.plan.totalBytes()),
-                    Long.valueOf(intent.getTotalBytes()));
+                    Long.valueOf(existing.totalBytes),
+                    Long.valueOf(existing.plan.cellCount()),
+                    Long.valueOf(intent.getTotalBytes()),
+                    Long.valueOf(plan.cellCount()));
                 dropSession(owner);
                 uplink.reject(player, intent.getRequestId(), Status.MALFORMED_BLUEPRINT);
                 return;
             }
             // 同一份字节的又一次提交（改了位置、或上一次答复没到）：沿用已收进度，只补缺片。
+            // 在途计划不可变，片大小配置变化只作用于新会话。
             existing.latest = intent;
             existing.lastActivity = now;
             QzArchitect.LOG.info(
                 "Blueprint upload from {} resumed: {} of {} shards already here",
                 owner,
-                Integer.valueOf(existing.assembler.receivedShards()),
+                Integer.valueOf(plan.shardCount() - existing.reception.missingShards().length),
                 Integer.valueOf(plan.shardCount()));
             status(player, existing, UploadStatus.STATE_NEED_SHARDS);
             return;
         }
 
         dropSession(owner);
-        sessions.put(owner, new Session(intent.getDigest(), plan, UploadAssembler.forPlan(plan), intent, now));
-        status(player, sessions.get(owner), UploadStatus.STATE_NEED_SHARDS);
+        Session session;
+        try {
+            session = new Session(
+                intent,
+                new UploadReception(cache.root(), plan, intent.getHeaderBytes(), intent.getDigest()),
+                now);
+        } catch (IOException failure) {
+            // 临时片存储建不起来＝服务端存储不可用（磁盘/目录只读）。与"蓝图无效"在玩家那里的处方
+            // 完全不同（错误提示即操作指南），不能混用 MALFORMED_BLUEPRINT。
+            QzArchitect.LOG.warn(
+                "Could not open a blueprint upload session for {}: {}", owner, failure.toString());
+            uplink.reject(player, intent.getRequestId(), Status.SERVER_STORAGE_UNAVAILABLE);
+            return;
+        }
+        sessions.put(owner, session);
+        status(player, session, UploadStatus.STATE_NEED_SHARDS);
     }
 
     /**
-     * 收到一片字节。
+     * 收到一片（完整片帧：片头＋完整 cell 边界载荷）。
      *
      * <p><b>没有会话时静默丢弃</b>：片可能来自一次已被超时清掉的旧上传，也可能是可靠通道的重发。
      * 这时候回一条失败会平白打断一次正常上传的收尾——真正要处理"会话没了"的是客户端重发 begin，
      * 而重发本来就是它的既定动作。</p>
+     *
+     * <p><b>冲突载荷不静默覆盖</b>（§8.2）：同片号不同载荷、片级校验或逐片 CRC 不过，接收会话随即
+     * 失败（{@link UploadReception} 契约），按既有失败答复口径（{@code MALFORMED_BLUEPRINT}）回报，
+     * 不产出半成品。重复与乱序片可校验接收（重传会重发），不影响会话。</p>
      *
      * @param player 提交者
      * @param shard  分片
@@ -244,30 +288,48 @@ public final class ServerUploadInbox<P> {
             return;
         }
         if (!Arrays.equals(session.digest, shard.getDigest())) {
-            // 摘要不同就是另一份蓝图：混进同一个缓冲等于把两份内容拼在一起
+            // 摘要不同就是另一份蓝图：混进同一个会话等于把两份内容拼在一起
             QzArchitect.LOG.warn(
                 "Discarding a blueprint shard from {}: it belongs to digest {}, not to the upload in flight",
                 owner,
                 BlueprintDigest.hex(shard.getDigest()));
             return;
         }
-        if (shard.getShardIndex() >= session.plan.shardCount() || session.assembler.isComplete()) {
-            // 越界片是协议错；已收齐后的片是重发的尾巴。两者都不该改动缓冲。
+        if (shard.getShardIndex() >= session.plan.shardCount() || session.reception.isComplete()) {
+            // 越界片是协议错；已收齐后的片是重发的尾巴。两者都不该改动会话缓冲。
             return;
         }
+        int missingBefore = session.reception.missingShards().length;
+        boolean accepted;
         try {
-            session.assembler.accept(shard.getShardIndex(), shard.getPayload());
-        } catch (IllegalArgumentException malformed) {
+            accepted = session.reception.accept(shard.getPayload());
+        } catch (IOException | RuntimeException malformed) {
+            // 片帧本身畸形（片头解析不了）：丢这一片，会话不动——重发的完整片帧会补上它。
             QzArchitect.LOG.warn(
-                "Discarding blueprint shard {} from {}: its length does not match the upload plan",
+                "Discarding a malformed blueprint shard frame {} from {}",
                 Integer.valueOf(shard.getShardIndex()),
                 owner,
                 malformed);
             return;
         }
+        if (!accepted) {
+            // 同片号冲突载荷或片级校验失败：会话随即失败（不静默覆盖、不产出半成品），
+            // 按既有失败答复口径回报，让客户端结束本次提交。
+            QzArchitect.LOG.warn(
+                "Blueprint upload from {} failed on shard {}: {}; the session is dropped",
+                owner,
+                Integer.valueOf(shard.getShardIndex()),
+                session.reception.failure());
+            long requestId = session.latest.getRequestId();
+            dropSession(owner);
+            uplink.reject(player, requestId, Status.MALFORMED_BLUEPRINT);
+            return;
+        }
         // 只在**真的收下了一片**之后续期：否则反复重发同一片就能让一个声明了 2 GiB 的会话永不超时
-        session.lastActivity = System.currentTimeMillis();
-        if (session.assembler.isComplete()) {
+        if (session.reception.missingShards().length < missingBefore) {
+            session.lastActivity = System.currentTimeMillis();
+        }
+        if (session.reception.isComplete()) {
             finish(player, owner, session);
         }
     }
@@ -279,20 +341,24 @@ public final class ServerUploadInbox<P> {
 
     private void finish(P player, String owner, Session session) {
         CreateIntent intent = session.latest;
-        byte[] bytes = session.assembler.assemble();
-        dropSession(owner);
-        if (!MessageDigest.isEqual(BlueprintDigest.sha256(bytes), intent.getDigest())) {
-            // 字节齐了但内容对不上：片数与片长都已按声明核对过，这不是网络抖动，而是这份内容本身
-            // 与客户端声明的摘要不是一回事。只能作废，让客户端重来。
+        byte[] bytes;
+        try {
+            // 收齐且整体摘要（header 纳入双方相同口径：sha256(整档)）通过才产出一次；
+            // 校验失败不产出半成品蓝图（UploadReception 契约）。
+            bytes = session.reception.assemble();
+        } catch (IOException | RuntimeException failure) {
+            // 字节齐了但内容对不上：片帧已逐片校验过，这不是网络抖动，而是这份内容本身与客户端
+            // 声明的摘要不是一回事。只能作废，让客户端重来。
             QzArchitect.LOG.warn(
-                "Blueprint upload from {} failed verification: {} bytes received, digest {} declared, {} computed",
+                "Blueprint upload from {} failed verification (digest {} declared): {}",
                 owner,
-                Integer.valueOf(bytes.length),
                 BlueprintDigest.hex(intent.getDigest()),
-                BlueprintDigest.hex(BlueprintDigest.sha256(bytes)));
+                failure.toString());
+            dropSession(owner);
             uplink.reject(player, intent.getRequestId(), Status.MALFORMED_BLUEPRINT);
             return;
         }
+        dropSession(owner);
         // 缓存写失败只影响"下次要不要再传一遍"，不能影响这一次的创建
         if (!cache.put(intent.getDigest(), bytes)) {
             QzArchitect.LOG.warn(
@@ -319,11 +385,25 @@ public final class ServerUploadInbox<P> {
                 session.latest.getRequestId(),
                 state,
                 session.plan.shardCount(),
-                session.assembler.receivedBitmap()));
+                receivedBitmap(session)));
     }
 
+    /** @return 已收片号位图（断点续传的全部依据：客户端只补发其中为 0 的片） */
+    private static BitSet receivedBitmap(Session session) {
+        BitSet bitmap = new BitSet(session.plan.shardCount());
+        bitmap.set(0, session.plan.shardCount());
+        for (int missing : session.reception.missingShards()) {
+            bitmap.clear(missing);
+        }
+        return bitmap;
+    }
+
+    /** 收敛一个会话：只清它自己拥有的资源（临时片存储），不删库中蓝图、不影响他人租约。 */
     private void dropSession(String owner) {
-        sessions.remove(owner);
+        Session session = sessions.remove(owner);
+        if (session != null) {
+            session.close();
+        }
     }
 
     private void expireIdleSessions(long now) {
@@ -335,6 +415,7 @@ public final class ServerUploadInbox<P> {
                     "Dropped a stale blueprint upload from {}: no progress for {} ms",
                     entry.getKey(),
                     Long.valueOf(now - entry.getValue().lastActivity));
+                entry.getValue().close();
                 entries.remove();
             }
         }
@@ -356,18 +437,42 @@ public final class ServerUploadInbox<P> {
     private static final class Session {
 
         private final byte[] digest;
-        private final UploadPlan plan;
-        private final UploadAssembler assembler;
+        /** 统一 cell 计划（§8.1）：会话内不可变，强制重划分必须换新身份。 */
+        private final ShardPlan plan;
+        /** 完整性元数据：会话身份的一部分（§8.2）。 */
+        private final long totalBytes;
+        private final byte[] headerBytes;
+        /** 有界接收会话：片头校验＋逐片 CRC、冲突拒绝、逐片落临时存储、收齐且整体摘要通过才产出一次。 */
+        private final UploadReception reception;
         private CreateIntent latest;
         private long lastActivity;
 
-        private Session(
-            byte[] digest, UploadPlan plan, UploadAssembler assembler, CreateIntent latest, long now) {
-            this.digest = digest.clone();
-            this.plan = plan;
-            this.assembler = assembler;
-            this.latest = latest;
+        private Session(CreateIntent first, UploadReception reception, long now) {
+            this.digest = first.getDigest();
+            this.plan = first.plan();
+            this.totalBytes = first.getTotalBytes();
+            this.headerBytes = first.getHeaderBytes();
+            this.reception = reception;
+            this.latest = first;
             this.lastActivity = now;
+        }
+
+        /** 会话身份绑定内容、计划及完整性元数据：任一不同即不是同一次会话，不得沿用旧位图。 */
+        private boolean sameIdentity(CreateIntent intent) {
+            return totalBytes == intent.getTotalBytes()
+                && plan.cellCount() == intent.getCellCount()
+                && plan.cellsPerShard() == intent.getCellsPerShard()
+                && Arrays.equals(headerBytes, intent.getHeaderBytes());
+        }
+
+        /** 收敛本会话拥有的资源；close 幂等（UploadReception 契约）。 */
+        private void close() {
+            try {
+                reception.close();
+            } catch (IOException | RuntimeException failure) {
+                QzArchitect.LOG.warn("Could not clean up a blueprint upload session's temporary store: {}",
+                    failure.toString());
+            }
         }
     }
 

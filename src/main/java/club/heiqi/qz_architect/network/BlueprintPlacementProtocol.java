@@ -22,7 +22,8 @@ import club.heiqi.qz_architect.blueprint.projection.BudgetStatus;
 import club.heiqi.qz_architect.blueprint.projection.ProjectionState;
 import club.heiqi.qz_architect.blueprint.projection.SupplyMode;
 import club.heiqi.qz_architect.blueprint.transform.OrthogonalTransform;
-import club.heiqi.qz_architect.blueprint.transfer.UploadPlan;
+import club.heiqi.qz_architect.blueprint.transfer.ShardHeader;
+import club.heiqi.qz_architect.blueprint.transfer.ShardPlan;
 
 /**
  * 投影操作协议（承载于单条 Qz-UILib 消息内的严格二进制帧格式）。
@@ -65,7 +66,7 @@ public final class BlueprintPlacementProtocol {
     /** S2C：服务端回发夹取后的生效上限（帧体 = 一个有符号 int）。 */
     public static final int KIND_LIMIT_RESULT = 42;
 
-    /** C2S：上传一片蓝图字节（帧体 = 摘要 + 片号 + 片字节）。 */
+    /** C2S：上传一片蓝图（帧体 = 摘要 + 片号 + 完整片帧，即 ShardHeader 帧）。 */
     public static final int KIND_UPLOAD_SHARD = 61;
     /** S2C：一次上传的答复——"还缺这些片"或"别发了"（帧体 = 请求 id + 状态 + 已收位图）。 */
     public static final int KIND_UPLOAD_STATUS = 62;
@@ -74,13 +75,22 @@ public final class BlueprintPlacementProtocol {
     public static final int DIGEST_BYTES = 32;
 
     /**
-     * 上传片数上限：按 {@link UploadPlan#SHARD_BYTES} 字节一片折算值域上限，真实片数远在其下。
+     * 单片通道载荷硬上限：{@value} 字节（512 KiB）。
+     *
+     * <p>沿用原「字节切片」时代的片大小数值，语义改为<b>通道上限</b>：统一 cell 分片（§8.1）的运行态
+     * {@code cellsPerShard} 计划在其内自适应——完整片帧的载荷与单 cell 都不得超过它，发送侧超限
+     * 明确拒绝（{@code UploadShards}），接收侧的声明长度在分配前按同一口径检查（{@link #decodeShard}）。</p>
+     */
+    public static final int MAX_UPLOAD_SHARD_BYTES = 512 * 1024;
+
+    /**
+     * 上传片数上限：按单片至少 1 字节折算值域上限，真实片数远在其下。
      *
      * <p>它只用来挡住"用荒谬片数让接收侧预分配位图"的帧，<b>不是</b>业务限额——业务限额是
      * {@code maxQzbpBytes}。写 {@code + 1} 是因为整份字节数取到 {@code Integer.MAX_VALUE} 时有余数，
      * 那种长度恰好多出一片，按整除写会把自己声明的最大值挡在门外。</p>
      */
-    public static final int MAX_UPLOAD_SHARDS = Integer.MAX_VALUE / UploadPlan.SHARD_BYTES + 1;
+    public static final int MAX_UPLOAD_SHARDS = Integer.MAX_VALUE / MAX_UPLOAD_SHARD_BYTES + 1;
 
     /** 视图里单份投影的材料条目上限；超出即截断并置 truncated。 */
     public static final int VIEW_MAX_MATERIAL_ENTRIES = 512;
@@ -343,16 +353,19 @@ public final class BlueprintPlacementProtocol {
     }
 
     /**
-     * 创建投影的<b>意图</b>：放置参数齐全，但<b>不含蓝图字节</b>；字节走分片通道。
+     * 创建投影的<b>意图</b>：放置参数齐全，但<b>不含 cell 字节</b>；cell 字节走统一 cell 分片通道。
      *
      * <p><b>为什么把这两件事拆开</b>：2026-09-20 实机日志实证——整包发送 27,047,028 字节撞上 UILib 普通
      * 逻辑消息的 16 MiB 上限，提交当场失败（用户反馈"我要求的分片传输呢？怎么会一次性传这么大？"）。
-     * 整包发送被推翻后，单帧大小与蓝图大小再无关系：线上创建帧恒为百字节量级，字节按
-     * {@link UploadPlan#SHARD_BYTES} 一片分次送达。</p>
+     * 整包发送被推翻后，线上创建帧只随 QZBP 头部元数据（{@code headerBytes}）伸缩，与 cell 数据量无关；
+     * cell 字节按统一 cell 计划（{@link #plan()}，片边界落在完整 cell 边界）分次送达。</p>
      *
-     * <p>{@code digest} 是整份 QZBP（header + cell 字节）的 SHA-256。它承担两件事：服务端据此判断
-     * "这份字节我已经有了"（命中则整份免传，直接进创建），以及收齐后校验收到的字节确实就是声明的
-     * 这一份（不符即拒，见 {@code ServerUploadInbox}）。</p>
+     * <p><b>会话身份绑定内容、计划及完整性元数据</b>（设计 §8.2）：{@code digest} 是整份 QZBP
+     * （header + cell 字节）的 SHA-256，服务端据此判断"这份字节我已经有了"（命中则整份免传，直接进
+     * 创建），并在收齐后校验收到的字节确实就是声明的这一份（不符即拒，见 {@code ServerUploadInbox}）；
+     * {@code cellCount}/{@code cellsPerShard} 是统一 cell 计划；{@code totalBytes}/{@code headerBytes}
+     * 是完整性元数据（整体摘要与重组口径）。同一摘要换了一种计划或长度声明就是另一次会话身份，
+     * 不得沿用旧进度。</p>
      */
     public static final class CreateIntent {
 
@@ -367,18 +380,27 @@ public final class BlueprintPlacementProtocol {
         private final LayerOrder layerOrder;
         private final byte[] digest;
         private final long totalBytes;
+        /** 统一 cell 计划：整份 QZBP 的完整 cell 数（每个 cell 是一个 16³ cube）。 */
+        private final long cellCount;
+        /** 统一 cell 计划：每片最多包含的 cell 数（运行态可调；变化只作用于新会话）。 */
+        private final int cellsPerShard;
+        /** QZBP 头部字节（cell 流之前的部分）；重组时它排在所有片载荷之前。 */
+        private final byte[] headerBytes;
 
         /**
-         * @param requestId  客户端生成的请求 id（正数，只用于把回执对上是哪次创建）
-         * @param dimension  目标维度
-         * @param originX    完整变换后蓝图 AABB 的 min X
-         * @param originY    完整变换后蓝图 AABB 的 min Y
-         * @param originZ    完整变换后蓝图 AABB 的 min Z
-         * @param force      是否强制覆盖非 air 位置
-         * @param mode       不可表达槽的处理模式
-         * @param transform  正交变换
-         * @param digest     整份蓝图的 SHA-256（恰 {@value #DIGEST_BYTES} 字节）
-         * @param totalBytes 待送达的蓝图字节数（正数）
+         * @param requestId   客户端生成的请求 id（正数，只用于把回执对上是哪次创建）
+         * @param dimension   目标维度
+         * @param originX     完整变换后蓝图 AABB 的 min X
+         * @param originY     完整变换后蓝图 AABB 的 min Y
+         * @param originZ     完整变换后蓝图 AABB 的 min Z
+         * @param force       是否强制覆盖非 air 位置
+         * @param mode        不可表达槽的处理模式
+         * @param transform   正交变换
+         * @param digest      整份蓝图的 SHA-256（恰 {@value #DIGEST_BYTES} 字节）
+         * @param totalBytes  待送达的蓝图字节数（正数）
+         * @param cellCount   整份 QZBP 的完整 cell 数（非负）
+         * @param cellsPerShard 每片 cell 上限（正数）
+         * @param headerBytes QZBP 头部字节（长度非负且小于 totalBytes）
          */
         public CreateIntent(
             long requestId,
@@ -390,8 +412,12 @@ public final class BlueprintPlacementProtocol {
             PlacementMode mode,
             OrthogonalTransform transform,
             byte[] digest,
-            long totalBytes) {
-            this(requestId, dimension, originX, originY, originZ, force, mode, transform, digest, totalBytes, LayerOrder.DEFAULT);
+            long totalBytes,
+            long cellCount,
+            int cellsPerShard,
+            byte[] headerBytes) {
+            this(requestId, dimension, originX, originY, originZ, force, mode, transform, digest, totalBytes,
+                cellCount, cellsPerShard, headerBytes, LayerOrder.DEFAULT);
         }
 
         public CreateIntent(
@@ -404,12 +430,28 @@ public final class BlueprintPlacementProtocol {
             PlacementMode mode,
             OrthogonalTransform transform,
             byte[] digest,
-            long totalBytes, LayerOrder layerOrder) {
+            long totalBytes,
+            long cellCount,
+            int cellsPerShard,
+            byte[] headerBytes,
+            LayerOrder layerOrder) {
             if (requestId <= 0L) {
                 throw new IllegalArgumentException("Create request id must be positive: " + requestId);
             }
             if (totalBytes <= 0L) {
                 throw new IllegalArgumentException("Create intent byte count must be positive: " + totalBytes);
+            }
+            if (cellCount < 0L) {
+                throw new IllegalArgumentException("Create intent cell count must not be negative: " + cellCount);
+            }
+            if (cellsPerShard <= 0) {
+                throw new IllegalArgumentException("Create intent cells per shard must be positive: " + cellsPerShard);
+            }
+            byte[] header = Objects.requireNonNull(headerBytes, "headerBytes").clone();
+            // 头部是档案的真前缀，长度必须落在 [0, totalBytes)；wire 解码对声明长度按同一值域在分配前检查
+            if (header.length < 0 || header.length >= totalBytes) {
+                throw new IllegalArgumentException("Create intent header bytes must be shorter than the archive: "
+                    + header.length + " >= " + totalBytes);
             }
             this.requestId = requestId;
             this.dimension = dimension;
@@ -422,6 +464,9 @@ public final class BlueprintPlacementProtocol {
             this.layerOrder = Objects.requireNonNull(layerOrder, "layerOrder");
             this.digest = requireDigest(digest);
             this.totalBytes = totalBytes;
+            this.cellCount = cellCount;
+            this.cellsPerShard = cellsPerShard;
+            this.headerBytes = header;
         }
 
         public LayerOrder getLayerOrder() { return layerOrder; }
@@ -468,9 +513,24 @@ public final class BlueprintPlacementProtocol {
             return totalBytes;
         }
 
-        /** @return 分片规划；片数由声明字节数推出，不单独上线（两个字段就能说两种话） */
-        public UploadPlan plan() {
-            return UploadPlan.of(totalBytes);
+        /** @return 整份 QZBP 的完整 cell 数 */
+        public long getCellCount() {
+            return cellCount;
+        }
+
+        /** @return 每片 cell 上限（运行态可调项，会话内不可变） */
+        public int getCellsPerShard() {
+            return cellsPerShard;
+        }
+
+        /** @return QZBP 头部字节副本（重组时排在所有片载荷之前） */
+        public byte[] getHeaderBytes() {
+            return headerBytes.clone();
+        }
+
+        /** @return 统一 cell 分片计划；片边界落在完整 cell 边界（§8.1） */
+        public ShardPlan plan() {
+            return ShardPlan.of(cellCount, cellsPerShard);
         }
 
         /**
@@ -490,10 +550,11 @@ public final class BlueprintPlacementProtocol {
     }
 
     /**
-     * 一片蓝图字节（C2S）。
+     * 一片蓝图（C2S）：payload 是<b>完整片帧</b>——{@link ShardHeader} 帧（片头＋完整 cell 边界载荷），
+     * 即 {@code UploadShards.frame(i)} 的产物。片边界落在完整 cell 边界，不拆坏 cell（§8.1/§8.2）。
      *
      * <p><b>片里为什么带摘要</b>：服务端按玩家存一份进行中的上传，片里没有摘要时，玩家在中途改了
-     * 蓝图重新提交，两批片会混进同一个重组缓冲——那正是"错误数据混进蓝图"的入口。带上摘要后，
+     * 蓝图重新提交，两批片会混进同一个重组会话——那正是"错误数据混进蓝图"的入口。带上摘要后，
      * 片自己就说明了它属于哪次上传。</p>
      */
     public static final class ShardFrame {
@@ -504,8 +565,8 @@ public final class BlueprintPlacementProtocol {
 
         /**
          * @param digest     所属上传的整份摘要（恰 {@value #DIGEST_BYTES} 字节）
-         * @param shardIndex 片号（非负；上界由上传规划定，不在这里）
-         * @param payload    片字节
+         * @param shardIndex 片号（非负；上界由统一 cell 计划定，不在这里）
+         * @param payload    完整片帧（{@link ShardHeader} 帧：片头＋完整 cell 边界载荷）
          */
         public ShardFrame(byte[] digest, int shardIndex, byte[] payload) {
             if (shardIndex < 0) {
@@ -2533,7 +2594,8 @@ public final class BlueprintPlacementProtocol {
      */
     public static byte[] encodeCreate(CreateIntent intent) throws IOException {
         Objects.requireNonNull(intent, "intent");
-        ByteArrayOutputStream bytes = new ByteArrayOutputStream(96);
+        byte[] headerBytes = intent.getHeaderBytes();
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream(96 + headerBytes.length);
         DataOutputStream output = new DataOutputStream(bytes);
         writeHeader(output, KIND_PROJECTION_CREATE);
         output.writeLong(intent.getRequestId());
@@ -2546,6 +2608,11 @@ public final class BlueprintPlacementProtocol {
         output.write(intent.getTransform().toByteArray());
         output.write(intent.getDigest());
         output.writeLong(intent.getTotalBytes());
+        // 统一 cell 计划与头部元数据：会话身份的一部分（设计 §8.2）
+        output.writeLong(intent.getCellCount());
+        output.writeInt(intent.getCellsPerShard());
+        output.writeInt(headerBytes.length);
+        output.write(headerBytes);
         writeLayerOrder(output, intent.getLayerOrder());
         output.flush();
         return bytes.toByteArray();
@@ -2573,11 +2640,26 @@ public final class BlueprintPlacementProtocol {
             OrthogonalTransform transform = OrthogonalTransform.decode(matrix);
             byte[] digest = readDigest(input);
             long totalBytes = input.readLong();
+            // 统一 cell 计划与头部元数据：值域严格校验，声明长度在分配前检查
+            long cellCount = input.readLong();
+            int cellsPerShard = input.readInt();
+            int headerLength = input.readInt();
+            if (cellCount < 0L) {
+                throw new IOException("Projection create frame declares a negative cell count: " + cellCount);
+            }
+            if (cellsPerShard <= 0) {
+                throw new IOException("Projection create frame declares a non-positive cells per shard: " + cellsPerShard);
+            }
+            if (headerLength < 0 || headerLength >= totalBytes) {
+                throw new IOException("Projection create frame declares out-of-range header bytes: " + headerLength);
+            }
+            byte[] headerBytes = new byte[headerLength];
+            input.readFully(headerBytes);
             LayerOrder layerOrder = readLayerOrder(input);
             requireEof(input);
             return new CreateIntent(
                 requestId, dimension, originX, originY, originZ, forceCode == 1, mode, transform, digest,
-                totalBytes, layerOrder);
+                totalBytes, cellCount, cellsPerShard, headerBytes, layerOrder);
         } catch (IllegalArgumentException failure) {
             throw new IOException("Projection create frame carries an invalid transform or mode", failure);
         }
@@ -2591,6 +2673,11 @@ public final class BlueprintPlacementProtocol {
     public static byte[] encodeShard(ShardFrame shard) throws IOException {
         Objects.requireNonNull(shard, "shard");
         byte[] payload = shard.getPayload();
+        // 与解码侧同一值域（一侧放宽就等于给畸形帧开门）：本仓诚实产片来自 UploadShards.frame(i)，
+        // 载荷 ≤ 通道上限、帧长 ≤ 上限 + 片头上界，这里只是把"自己解不了的帧绝不发出去"钉住。
+        if (payload.length <= 0 || payload.length > MAX_UPLOAD_SHARD_BYTES + 64) {
+            throw new IOException("Upload shard frame length is out of range: " + payload.length);
+        }
         ByteArrayOutputStream bytes = new ByteArrayOutputStream(payload.length + 48);
         DataOutputStream output = new DataOutputStream(bytes);
         writeHeader(output, KIND_UPLOAD_SHARD);
@@ -2614,17 +2701,24 @@ public final class BlueprintPlacementProtocol {
         byte[] digest = readDigest(input);
         int shardIndex = input.readInt();
         int length = input.readInt();
-        // 片长的真源是上传规划；这里只挡住"大得不可能是一片"的帧，免得对端用一个
-        // 声明长度让接收侧先分配再发现错。上界取片大小本身，语义就是"一片不可能更大"。
-        if (length <= 0 || length > UploadPlan.SHARD_BYTES) {
-            throw new IOException("Upload shard payload length is out of range: " + length);
+        // 载荷是完整片帧（片头＋载荷）：帧长上界 = 通道载荷硬上限 + 片头上界（64 字节）。
+        // 声明长度在分配前检查，免得对端用一个声明长度让接收侧先分配再发现错。
+        if (length <= 0 || length > MAX_UPLOAD_SHARD_BYTES + 64) {
+            throw new IOException("Upload shard frame length is out of range: " + length);
         }
         if (length != input.available()) {
-            throw new IOException("Upload shard payload length does not match the frame");
+            throw new IOException("Upload shard frame length does not match the frame");
         }
         byte[] payload = new byte[length];
         input.readFully(payload);
         requireEof(input);
+        // 片头解析维持 fail-fast 精确原因：ShardHeader.decode 抛的 BlueprintFormatException（IOException
+        // 子类）各自带具体原因（坏 magic 说 magic、截断说 end of stream），不得统一改写吞掉。
+        ShardHeader header = ShardHeader.decode(payload);
+        // 声明载荷超通道上限：同样在分配载荷之前拒绝
+        if (header.payloadBytes() > MAX_UPLOAD_SHARD_BYTES) {
+            throw new IOException("Upload shard payload exceeds the channel capacity: " + header.payloadBytes());
+        }
         try {
             return new ShardFrame(digest, shardIndex, payload);
         } catch (IllegalArgumentException failure) {

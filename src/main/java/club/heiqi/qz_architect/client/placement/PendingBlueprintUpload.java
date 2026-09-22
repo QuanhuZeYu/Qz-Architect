@@ -1,12 +1,15 @@
 package club.heiqi.qz_architect.client.placement;
 
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.BitSet;
 import java.util.Collections;
 import java.util.List;
 import java.util.Objects;
 
-import club.heiqi.qz_architect.blueprint.transfer.UploadPlan;
+import club.heiqi.qz_architect.blueprint.io.BlueprintDecodePolicy;
+import club.heiqi.qz_architect.blueprint.transfer.UploadShards;
+import club.heiqi.qz_architect.network.BlueprintPlacementProtocol;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.CreateIntent;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.ShardFrame;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.UploadStatus;
@@ -29,7 +32,8 @@ import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.UploadStatus;
 public final class PendingBlueprintUpload {
 
     private final CreateIntent intent;
-    private final byte[] qzbp;
+    /** 统一 cell 分片（§8.1）：可信 QZBP 解析提供完整 cell 边界，按需产完整片帧。 */
+    private final UploadShards shards;
     private final BitSet sent;
     private final long createdAt;
     private long lastActivity;
@@ -37,14 +41,21 @@ public final class PendingBlueprintUpload {
     private boolean done;
 
     /**
-     * @param intent 创建意图（含内容摘要与总字节数）
+     * @param intent 创建意图（含内容摘要与统一 cell 计划）
      * @param qzbp   待上传的完整字节
      * @param now    提交时刻（毫秒，调用方同源的时钟）
+     * @throws IOException qzbp 不能通过可信 QZBP 解析（解析即验证），或单 cell / 片超出通道容量
      */
-    public PendingBlueprintUpload(CreateIntent intent, byte[] qzbp, long now) {
+    public PendingBlueprintUpload(CreateIntent intent, byte[] qzbp, long now) throws IOException {
         this.intent = Objects.requireNonNull(intent, "intent");
-        this.qzbp = Objects.requireNonNull(qzbp, "qzbp");
-        this.sent = new BitSet(intent.plan().shardCount());
+        // 构造时可信解析（验证强度不因分片降低）：片边界落在完整 cell 边界，单 cell 超通道容量
+        // 在这里明确拒绝，不拆坏 cell、不扩大缓冲（§8.2）；整体摘要即整档 SHA-256。
+        this.shards = UploadShards.of(
+            Objects.requireNonNull(qzbp, "qzbp"),
+            BlueprintDecodePolicy.defaultPolicy(),
+            intent.plan().cellsPerShard(),
+            BlueprintPlacementProtocol.MAX_UPLOAD_SHARD_BYTES);
+        this.sent = new BitSet(shards.shardCount());
         this.createdAt = now;
         this.lastActivity = now;
     }
@@ -110,19 +121,15 @@ public final class PendingBlueprintUpload {
         if (done || limit <= 0 || !maySend(now, negotiationTimeoutMillis)) {
             return Collections.emptyList();
         }
-        UploadPlan plan = intent.plan();
-        List<ShardFrame> shards = new ArrayList<ShardFrame>(limit);
-        for (int index = 0; index < plan.shardCount() && shards.size() < limit; index++) {
+        List<ShardFrame> frames = new ArrayList<ShardFrame>(limit);
+        for (int index = 0; index < shards.shardCount() && frames.size() < limit; index++) {
             if (sent.get(index)) {
                 continue;
             }
-            int offset = plan.offsetOf(index);
-            int length = plan.lengthOf(index);
-            byte[] payload = new byte[length];
-            System.arraycopy(qzbp, offset, payload, 0, length);
-            shards.add(new ShardFrame(intent.getDigest(), index, payload));
+            // 完整片帧（ShardHeader 帧：片头＋完整 cell 边界载荷），按需读取（frame(i)）
+            frames.add(new ShardFrame(intent.getDigest(), index, shards.frame(index)));
         }
-        return shards;
+        return frames;
     }
 
     /**

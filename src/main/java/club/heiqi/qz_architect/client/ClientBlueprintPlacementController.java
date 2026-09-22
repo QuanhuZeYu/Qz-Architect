@@ -42,9 +42,12 @@ import club.heiqi.qz_architect.client.screen.BlueprintPlacementScreen;
 import club.heiqi.qz_architect.client.screen.ProjectionConsoleScreen;
 import club.heiqi.qz_architect.integration.minecraft.MinecraftContentRules;
 import club.heiqi.qz_architect.integration.minecraft.MinecraftContributions;
+import club.heiqi.qz_architect.integration.ServerPlacementConfig;
 import club.heiqi.qz_architect.network.BlueprintPlacementNetwork;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol;
+import club.heiqi.qz_architect.blueprint.io.BlueprintDecodePolicy;
 import club.heiqi.qz_architect.blueprint.transfer.BlueprintDigest;
+import club.heiqi.qz_architect.blueprint.transfer.UploadShards;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.CreateIntent;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.Operation;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.OperationRequest;
@@ -642,8 +645,15 @@ public final class ClientBlueprintPlacementController {
             return;
         }
         try {
-            // 提交的是"意图"：放置参数 + 内容标识，不含字节本身。服务端据此判断这份字节它有没有，
-            // 命中就一个字节都不用传（用户 2026-09-20 要求），否则回位图让客户端分片补发。
+            // 提交的是"意图"：放置参数 + 内容标识 + 统一 cell 计划，不含 cell 字节本身。服务端据此
+            // 判断这份字节它有没有，命中就一个字节都不用传（用户 2026-09-20 要求），否则回位图让
+            // 客户端按缺片补发。计划字段（cellCount / cellsPerShard / headerBytes）来自可信 QZBP 解析。
+            // cellsPerShard 客户端没有专属配置入口（QzArchitectClientConfig 只有重试策略），采用与服务端
+            // 一致的默认口径；计划随意图声明、会话内不变，服务端按声明计划收片，两端无需同源配置。
+            int cellsPerShard = ServerPlacementConfig.DEFAULT_CELLS_PER_SHARD;
+            UploadShards probe = UploadShards.of(
+                qzbp, BlueprintDecodePolicy.defaultPolicy(), cellsPerShard,
+                BlueprintPlacementProtocol.MAX_UPLOAD_SHARD_BYTES);
             CreateIntent intent = new CreateIntent(
                 requestId,
                 session.getDimension(),
@@ -654,10 +664,14 @@ public final class ClientBlueprintPlacementController {
                 session.getPlacementMode(),
                 session.getTransform(),
                 BlueprintDigest.sha256(qzbp),
-                qzbp.length, session.getLayerOrder());
+                qzbp.length,
+                probe.plan().cellCount(),
+                cellsPerShard,
+                probe.headerBytes(),
+                session.getLayerOrder());
             pendingUpload = new PendingBlueprintUpload(intent, qzbp, System.currentTimeMillis());
             BlueprintPlacementNetwork.sendCreateIntent(intent);
-        } catch (RuntimeException failure) {
+        } catch (IOException | RuntimeException failure) {
             pendingUpload = null;
             session.endSubmit();
             QzArchitect.LOG.error("Could not send the projection create intent", failure);
