@@ -138,6 +138,84 @@ public class CellPrefetchFeedTest {
         assertEquals("重试成功后不得重复归还", 2, flaky.attempts.get());
     }
 
+    /**
+     * 非法上界必须在取得推进权之前被拒绝：否则它会变成一次「永不归还」的推进——端口此后
+     * {@code beginAdvance} 恒 false，消费方静默停住（审查 A1）。
+     */
+    @Test
+    public void aNonPositiveBoundNeitherAdvancesNorHoldsTheAdvanceRight() throws Exception {
+        IndexedBlueprint lease = validated(IndexedBlueprintTest.encodedCells(2));
+        CellPrefetchFeed feed = new CellPrefetchFeed(lease, lease, 2, new OwnerMailbox());
+        feed.start();
+        try {
+            feed.requestAdvance((port, maxReads) -> port.advanceBounded(maxReads), 0);
+            fail("非法上界必须响亮拒绝，而不是静默占住推进权");
+        } catch (IllegalArgumentException expected) {
+            // 契约违规在取权之前暴露
+        }
+        assertTrue("推进权不得被非法请求占住，否则端口此后永不推进",
+            feed.requestAdvance((port, maxReads) -> port.advanceBounded(maxReads), 2));
+        feed.drainReady();
+        assertTrue(feed.isCellReady(0L));
+        feed.close();
+    }
+
+    /**
+     * 在途读取结束前不得归还来源租约（审查 B1）：§6.7「IO 域持有来源租约并在其完成回执处收敛」，
+     * §6.6「取消是请求语义」——已开始的读取不能中断，所以责任留到它结束之后，重复 close 即重试。
+     */
+    @Test
+    public void closeRetainsTheLeaseWhileAReadIsStillInFlight() throws Exception {
+        IndexedBlueprint source = validated(IndexedBlueprintTest.encodedCells(2));
+        CountingLease lease = new CountingLease();
+        CellPrefetchFeed feed = new CellPrefetchFeed(source, lease, 2, new OwnerMailbox());
+        feed.start();
+        final SerialCellReadPort[] pump = new SerialCellReadPort[1];
+        assertTrue(feed.requestAdvance((port, maxReads) -> {
+            pump[0] = port;
+        }, 2));
+        try {
+            feed.close();
+            fail("在途读取结束前不得归还来源租约");
+        } catch (IOException expected) {
+            // 责任保留在本对象上
+        }
+        assertEquals("在途期间不得归还租约", 0, lease.closes.get());
+        pump[0].endAdvance();
+        feed.close();
+        assertEquals("在途读取结束后重试即可归还", 1, lease.closes.get());
+    }
+
+    /** 丢弃必须覆盖全部「已排队但还没开始读」的请求：归还租约后它们不得再去碰来源。 */
+    @Test
+    public void discardingPendingRequestsStopsReadsThatHaveNotStarted() {
+        final AtomicInteger reads = new AtomicInteger();
+        CellSource source = new CellSource() {
+
+            @Override
+            public BlueprintHeader getHeader() {
+                return new BlueprintHeader(ContentId.parse("qz_architect:prefetch_test"), "read", 1, 1, 1);
+            }
+
+            @Override
+            public long getCellCount() {
+                return 2L;
+            }
+
+            @Override
+            public CubicCell getCell(long cellIndex) {
+                reads.incrementAndGet();
+                throw new AssertionError("a discarded request must not read the source");
+            }
+        };
+        SerialCellReadPort port = new SerialCellReadPort(source, new OwnerMailbox());
+        port.request(0L, result -> { });
+        port.request(1L, result -> { });
+        assertEquals("丢弃必须覆盖全部未开始的请求", 2, port.discardPending());
+        assertEquals("丢弃后推进不得再读来源", 0, port.advanceBounded(2));
+        assertEquals(0, reads.get());
+    }
+
     private static IndexedBlueprint validated(byte[] qzbp) throws IOException {
         IndexedBlueprint source = new IndexedBlueprint(qzbp, BlueprintDecodePolicy.defaultPolicy());
         while (!source.isReady()) {

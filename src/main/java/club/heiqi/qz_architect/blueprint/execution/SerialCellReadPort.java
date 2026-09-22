@@ -93,10 +93,12 @@ public final class SerialCellReadPort implements CellReadPort {
      * <p>无论成败都在出口归还推进权；已取消的请求计入循环但不计入返回值。</p>
      */
     public int advanceBounded(int maxReads) {
-        if (maxReads < 1) {
-            throw new IllegalArgumentException("Read bound must be positive: " + maxReads);
-        }
+        // 守卫必须在 try 内：本方法承诺「无论成败都在出口归还推进权」，把参数校验放在 try 之前
+        // 会让非法上界变成一次「永不归还」——端口此后 beginAdvance 恒 false，消费方静默停住。
         try {
+            if (maxReads < 1) {
+                throw new IllegalArgumentException("Read bound must be positive: " + maxReads);
+            }
             int served = 0;
             while (served < maxReads) {
                 Work work = poll();
@@ -107,6 +109,30 @@ public final class SerialCellReadPort implements CellReadPort {
         } finally {
             endAdvance();
         }
+    }
+
+    /** @return 是否有在途推进（租约/来源释放前的顺序判据，见 {@link #discardPending()}） */
+    public boolean isAdvancing() {
+        return advancing.get();
+    }
+
+    /**
+     * 丢弃<b>尚未开始</b>的请求：不再读取来源，登记按取消交付。
+     *
+     * <p>收敛路径用它在归还来源租约<b>之前</b>切断「已排队但还没读」的读取（§6.6「取消先关闭新派发
+     * 入口」）。<b>已经开始的</b>那一次读取不能中断（取消是请求语义），因此调用方还须用
+     * {@link #isAdvancing()} 判断是否仍有在途读取，并把租约归还责任留到它结束之后。</p>
+     *
+     * @return 被丢弃的请求数
+     */
+    public int discardPending() {
+        int discarded = 0;
+        Work work;
+        while ((work = poll()) != null) {
+            work.ticket.cancel();
+            discarded++;
+        }
+        return discarded;
     }
 
     private Work poll() {

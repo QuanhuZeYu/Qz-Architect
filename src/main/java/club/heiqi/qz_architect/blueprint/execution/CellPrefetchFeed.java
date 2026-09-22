@@ -111,6 +111,10 @@ public final class CellPrefetchFeed implements CellSource, AutoCloseable {
      */
     public boolean requestAdvance(ReadPump pump, int maxReads) {
         Objects.requireNonNull(pump, "pump");
+        if (maxReads < 1) {
+            // 契约违规必须在取推进权之前暴露：否则非法上界会在执行域里变成一次「永不归还」的推进。
+            throw new IllegalArgumentException("Read bound must be positive: " + maxReads);
+        }
         if (!started || closed || !port.beginAdvance()) {
             return false;
         }
@@ -211,6 +215,14 @@ public final class CellPrefetchFeed implements CellSource, AutoCloseable {
             return;
         }
         cancel();
+        // 归还租约前先切断「已排队但还没开始读」的请求（§6.6「取消先关闭新派发入口」）：
+        // 否则 IO 域仍会把队列里的请求真读一遍，而来源可能在租约归还后就被关闭。
+        port.discardPending();
+        if (port.isAdvancing()) {
+            // 已经开始的读取不能中断（取消是请求语义，§6.6）：「IO 域持有来源租约并在其完成回执处
+            // 收敛」（§6.7）。本轮不归还租约，责任保留在本对象上，重复 close 即重试。
+            throw new IOException("Prefetch reads are still in flight; the source lease is retained for retry");
+        }
         try {
             lease.close();
         } catch (IOException failure) {
