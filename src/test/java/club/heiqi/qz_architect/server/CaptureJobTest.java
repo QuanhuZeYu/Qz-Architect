@@ -257,6 +257,29 @@ public class CaptureJobTest {
     }
 
     /**
+     * 世界最小角远离原点的捕获必须成功（回归防线）。
+     *
+     * <p>观察作用域是<b>蓝图局部坐标</b>：{@code CellCapture} 的 nextX/Y/Z 落在 DenseBlueprintCellSource
+     * 的零起点坐标系里，平台平移只发生在 {@code LocalToWorld} 一处。若拿请求的世界最小角当作用域，
+     * 任何非零 min 的选区都会在首个位置 {@code (0,0,0)} 被判越界，整次捕获以 CAPTURE_FAILED 终结。
+     * 此前所有成功路径用例都从世界原点开始（min=0 时两者恰好重合），这条路径因此零覆盖。</p>
+     */
+    @Test
+    public void captureSucceedsWhenTheWorldSelectionIsAwayFromTheOrigin() throws IOException {
+        StubEnvironment environment = new StubEnvironment();
+        Recorder recorder = new Recorder();
+        CaptureJob job = new CaptureJob(offsetRequest(), 64, () -> false, recorder, environment);
+
+        drive(job);
+
+        assertEquals("世界坐标不得参与观察作用域判定", JobState.Lifecycle.SUCCEEDED, job.stage());
+        assertEquals(Status.SUCCESS, recorder.result.getStatus());
+        Blueprint decoded = QzbpCodec.read(new ByteArrayInputStream(assemble(recorder.result, environment)),
+            BlueprintDecodePolicy.permissive());
+        assertEquals(16L, decoded.getHeader().getSizeX());
+    }
+
+    /**
      * <b>编码期区块丢失必须被发现</b>——逐格推进时每格都复查区块。
      *
      * <p>为什么单列：桩此前只能表达「全局可用／不可用」，扫描期一旦通过就再没机会表达「之后才丢失」；
@@ -812,6 +835,24 @@ public class CaptureJobTest {
 
     private static long key(int chunkX, int chunkZ) {
         return ((long) chunkX << 32) ^ (chunkZ & 0xffffffffL);
+    }
+
+    /** 世界最小角远离原点的 16³ 请求：局部坐标仍从 0 起（回归防线用）。 */
+    private static Request offsetRequest() {
+        return new Request(
+            5L,
+            0,
+            100,
+            64,
+            100,
+            115,
+            79,
+            115,
+            "qz_architect:capture_job_offset",
+            "capture-job-offset",
+            0L,
+            0L,
+            0L);
     }
 
     private static Request request(int size) {

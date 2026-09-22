@@ -26,6 +26,7 @@ import org.junit.Test;
 import club.heiqi.qz_architect.blueprint.io.BlueprintDecodePolicy;
 import club.heiqi.qz_architect.blueprint.io.IndexedBlueprint;
 import club.heiqi.qz_architect.blueprint.io.IndexedBlueprintTest;
+import club.heiqi.qz_architect.blueprint.execution.WorkAdvance;
 import club.heiqi.qz_architect.blueprint.model.BlueprintContent;
 import club.heiqi.qz_architect.blueprint.model.BlueprintState;
 import club.heiqi.qz_architect.blueprint.model.ComponentData;
@@ -55,6 +56,7 @@ import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.Operation;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.ResultDetail;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.RunIdentity;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.RunPhase;
+import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.RunSnapshot;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.Status;
 import club.heiqi.qz_architect.server.ServerProjectionRegistry.BuildJob;
 import club.heiqi.qz_architect.server.ServerProjectionRegistry.MaterialEscrow;
@@ -63,6 +65,7 @@ import club.heiqi.qz_architect.server.ServerProjectionRegistry.ProjectionSettled
 import net.minecraft.block.Block;
 import net.minecraft.entity.player.EntityPlayerMP;
 import net.minecraft.world.WorldServer;
+import cpw.mods.fml.common.gameevent.TickEvent;
 import net.minecraft.world.storage.ISaveHandler;
 import sun.misc.Unsafe;
 
@@ -235,6 +238,111 @@ public class StopConvergenceRetentionTest {
         assertEquals("BUILD 停机放弃不发终态回执", 0, settledCalls[0]);
     }
 
+    /**
+     * <b>跨世界会话隔离</b>：停机未收敛、被保留下来的作业登记不得再被新世界会话推进。
+     *
+     * <p><b>它防的真实回归</b>：装载（{@code loadProjections}）只清 projections / runRecords /
+     * budgets / supplies，{@code jobs} 里为责任保留的旧作业（owner 线程与旧 world / player 引用在构造时
+     * 就已固定）会被 {@code tickNow} 的 {@code jobs.values()} 全量入队并 {@code step}——用户同 JVM
+     * 重开世界后，新服务端线程推进旧作业会撞 {@code JobLifecycle} 的 owner 守卫，旧世界引用还长期参与
+     * 新会话调度。这里断言调度行为本身：同一会话内登记必被推进，换会话后一次也不得再推进。</p>
+     *
+     * <p>用替身而不是真实 {@link BuildJob}：要断言的只是「注册表调度了谁」，计数是唯一不被别的失败分支
+     * 掩盖的证据（真实 BuildJob 被误调度时先抛的是它自己的阶段异常）。</p>
+     */
+    @Test
+    public void aJobLeftUnsettledByThePreviousWorldSessionIsNotScheduledAgain() throws Exception {
+        File directory = Files.createTempDirectory("stop-converge-session").toFile();
+        ServerProjectionRegistry registry = registry(directory);
+        CountingJob job = new CountingJob(41L, directory);
+        jobs(registry).put(Long.valueOf(job.requestId()), job);
+
+        // 同一会话内：登记即活动项，tick 必须推进它（隔离不得误伤正常调度）
+        registry.onServerTick(new TickEvent.ServerTickEvent(TickEvent.Phase.START));
+        assertEquals("本会话登记的作业必须被调度", 1, job.steps);
+
+        // 装载 = 换世界会话（唯一会话边界）：登记保留，但只欠收敛，不得再被当作可推进活动项
+        invokeLoadProjections(registry);
+        assertSame("换世界会话不得抹掉未收敛的作业登记", job,
+            jobs(registry).get(Long.valueOf(job.requestId())));
+        registry.onServerTick(new TickEvent.ServerTickEvent(TickEvent.Phase.START));
+        assertEquals("新会话不得推进上一会话遗留的作业", 1, job.steps);
+    }
+
+    /** 只用于调度隔离断言的作业替身：{@code step} 计数，其余入口被走到即说明用例已偏离场景。 */
+    private static final class CountingJob implements ProjectionJob {
+
+        private final long requestId;
+        private final File directory;
+        int steps;
+
+        CountingJob(long requestId, File directory) {
+            this.requestId = requestId;
+            this.directory = directory;
+        }
+
+        @Override
+        public WorkAdvance step(CellWorkBudget work) {
+            steps++;
+            return WorkAdvance.yielded();
+        }
+
+        @Override
+        public RunSnapshot snapshot(long revision) {
+            throw new AssertionError("调度隔离用例只驱动 step");
+        }
+
+        @Override
+        public void abortWithoutRollback() {
+            throw new AssertionError("调度隔离用例只驱动 step");
+        }
+
+        @Override
+        public RollbackNotice abortForTakeover() {
+            throw new AssertionError("调度隔离用例只驱动 step");
+        }
+
+        @Override
+        public void releaseResources() {
+            throw new AssertionError("调度隔离用例只驱动 step");
+        }
+
+        @Override
+        public long requestId() {
+            return requestId;
+        }
+
+        @Override
+        public String scopeDescription() {
+            return "counting-stub";
+        }
+
+        @Override
+        public RollbackNotice rollbackImmediatelyForServerStop() {
+            throw new AssertionError("调度隔离用例只驱动 step");
+        }
+
+        @Override
+        public RollbackNotice incompleteRollbackNotice() {
+            throw new AssertionError("调度隔离用例只驱动 step");
+        }
+
+        @Override
+        public boolean converged() {
+            return false;
+        }
+
+        @Override
+        public String convergenceFailure() {
+            return "counting-stub still owns resources";
+        }
+
+        @Override
+        public File worldDirectory() {
+            return directory;
+        }
+    }
+
     /** 整页溢出载体端口：close 按开关抛出，模拟载体删除 / 句柄关闭失败（读写照常透传）。 */
     private static final class RejectingPageSink implements PagedRecordStore.PageSink {
 
@@ -370,6 +478,13 @@ public class StopConvergenceRetentionTest {
         ServerProjectionRegistry registry = constructor.newInstance();
         setField(registry, "worldDirectory", directory);
         return registry;
+    }
+
+    /** 直调装载入口表达「换了一个世界会话」：生产侧由 {@code onServerStarted} 触发。 */
+    private static void invokeLoadProjections(ServerProjectionRegistry registry) throws Exception {
+        java.lang.reflect.Method method = ServerProjectionRegistry.class.getDeclaredMethod("loadProjections");
+        method.setAccessible(true);
+        method.invoke(registry);
     }
 
     @SuppressWarnings("unchecked")

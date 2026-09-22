@@ -174,6 +174,44 @@ public class BudgetComputationTest {
         }
     }
 
+    /**
+     * 跨 cell 蓝图的预算是<b>能收敛</b>的（回归防线）。
+     *
+     * <p>线性格序 x→z→y 在 16³ 边界回绕，同一 cell 会被反复访问：32×1×2 的格序前 32 格属于 cell 0、
+     * 后 32 格先回 cell 0 再进 cell 1。而受限预取只保证 <b>cell 单调消费</b>（{@code CellPrefetchFeed}
+     * 淘汰更早的位且不补发），因此扫描必须按 cell 序推进。旧实现按格序问
+     * {@code isCellReady(cellIndexOf(next))}，会在换行处等到一个已被淘汰的 cell 并永远停在 PARTIAL——
+     * 该缺陷在此用例下可见：按格序的实现在第 32 格 break，此后每片都同样 break。</p>
+     */
+    @Test
+    public void budgetAcrossCellsConvergesInsteadOfWaitingForeverOnAnEvictedCell() throws Exception {
+        price(false, null);
+        Blueprint blueprint = filledBlueprint(32, 1, 2, state());
+        Projection projection = projection(blueprint);
+        rulesScope.publish();
+        BudgetEnvironment environment = new BudgetEnvironment();
+        long volume = 32L * 1L * 2L;
+        begin(projection, environment, volume);
+        IndexedBlueprint build =
+            club.heiqi.qz_architect.blueprint.placement.PlacementBlueprints.openBuild(projection.getQzbp(),
+                BlueprintDecodePolicy.defaultPolicy());
+        BudgetComputation budget = new BudgetComputation(projection, build, environment.current().rules, environment, environment.current());
+        try {
+            long slices = 0L;
+            while (projection.getBudget().getStatus() == BudgetStatus.PARTIAL && slices < 64L) {
+                budget.step(PlacementJobTest.tickBudget());
+                slices++;
+            }
+            assertEquals(BudgetStatus.VALID, projection.getBudget().getStatus());
+            assertEquals(volume, projection.getBudget().getScannedPrefix());
+            assertEquals(volume,
+                projection.getManifest().needOf(club.heiqi.qz_architect.integration.minecraft.MaterialTestValues.requirement(KEY)));
+        } finally {
+            budget.cancel();
+            build.close();
+        }
+    }
+
     /** 改变施工方向不改变预算身份和贡献，已算前缀可继续而不重复计价。 */
     @Test
     public void layerDirectionDoesNotInvalidateOrDuplicateBudgetContributions() throws Exception {
@@ -511,6 +549,37 @@ public class BudgetComputationTest {
             ids.append(index < states.length ? palette.indexOf(states[index]) : 0);
         }
         return Blueprint.builder(header).append(new CubicCell(palette.toArray(new BlueprintState[0]), ids.freeze())).build();
+    }
+
+    /**
+     * 逐格填满的跨 cell 蓝图：cell 序与 header 一致，<b>padding 恒为空</b>（蓝图 AABB 外的格不得非空）。
+     */
+    private static Blueprint filledBlueprint(int sizeX, int sizeY, int sizeZ, BlueprintState fill) {
+        BlueprintHeader header = new BlueprintHeader(ContentId.parse("budget_test:blueprint"), "budget", sizeX, sizeY, sizeZ);
+        BlueprintState[] palette = new BlueprintState[] { BlueprintState.empty(), fill };
+        Blueprint.Builder builder = Blueprint.builder(header);
+        for (long ordinal = 0L; ordinal < header.getCellCount(); ordinal++) {
+            long originX = header.getCellX(ordinal) * CubicCell.EDGE;
+            long originY = header.getCellY(ordinal) * CubicCell.EDGE;
+            long originZ = header.getCellZ(ordinal) * CubicCell.EDGE;
+            int[] idsByIndex = new int[CubicCell.VOLUME];
+            for (int localX = 0; localX < CubicCell.EDGE; localX++) {
+                for (int localY = 0; localY < CubicCell.EDGE; localY++) {
+                    for (int localZ = 0; localZ < CubicCell.EDGE; localZ++) {
+                        boolean inside = originX + localX < sizeX
+                            && originY + localY < sizeY
+                            && originZ + localZ < sizeZ;
+                        idsByIndex[CubicCell.localIndex(localX, localY, localZ)] = inside ? 1 : 0;
+                    }
+                }
+            }
+            PaletteIdVolume.Builder ids = new PaletteIdVolume.Builder(CubicCell.VOLUME, palette.length);
+            for (int index = 0; index < CubicCell.VOLUME; index++) {
+                ids.append(idsByIndex[index]);
+            }
+            builder.append(new CubicCell(palette, ids.freeze()));
+        }
+        return builder.build();
     }
 
     private static Projection projection(Blueprint blueprint) throws IOException {

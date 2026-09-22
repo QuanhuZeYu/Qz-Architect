@@ -89,8 +89,21 @@ public final class BlueprintPlacementProtocol {
      * <p>它只用来挡住"用荒谬片数让接收侧预分配位图"的帧，<b>不是</b>业务限额——业务限额是
      * {@code maxQzbpBytes}。写 {@code + 1} 是因为整份字节数取到 {@code Integer.MAX_VALUE} 时有余数，
      * 那种长度恰好多出一片，按整除写会把自己声明的最大值挡在门外。</p>
+     *
+     * <p>片数完全由客户端声明决定（{@code cellCount / cellsPerShard}），接收侧却要按它分配位图与
+     * 三个 per-shard 数组，因此受理期（{@code ServerUploadInbox.begin}）也按同一常量夹取计划片数，
+     * 与 {@link #decodeUploadStatus} 的值域同源。</p>
      */
     public static final int MAX_UPLOAD_SHARDS = Integer.MAX_VALUE / MAX_UPLOAD_SHARD_BYTES + 1;
+
+    /**
+     * 创建帧头部字节上限（服务端可信；2026-09-23 审查 P1-3）。
+     *
+     * <p>创建帧只随 QZBP 头部元数据伸缩——ContentId、名称（≤ 64 UTF-8 字节）、尺寸与原点，诚实创建帧
+     * 在百字节量级；取值与单通道容量同阶。声明长度不得作为分配依据：{@link #decodeCreate} 先用本帧
+     * 实际剩余字节、再用本上限夹取。</p>
+     */
+    public static final int MAX_CREATE_HEADER_BYTES = MAX_UPLOAD_SHARD_BYTES;
 
     /** 视图里单份投影的材料条目上限；超出即截断并置 truncated。 */
     public static final int VIEW_MAX_MATERIAL_ENTRIES = 512;
@@ -2640,7 +2653,7 @@ public final class BlueprintPlacementProtocol {
             OrthogonalTransform transform = OrthogonalTransform.decode(matrix);
             byte[] digest = readDigest(input);
             long totalBytes = input.readLong();
-            // 统一 cell 计划与头部元数据：值域严格校验，声明长度在分配前检查
+            // 统一 cell 计划与头部元数据：值域严格校验，声明长度在分配前按实际剩余帧长与服务端可信上限夹取
             long cellCount = input.readLong();
             int cellsPerShard = input.readInt();
             int headerLength = input.readInt();
@@ -2650,7 +2663,20 @@ public final class BlueprintPlacementProtocol {
             if (cellsPerShard <= 0) {
                 throw new IOException("Projection create frame declares a non-positive cells per shard: " + cellsPerShard);
             }
-            if (headerLength < 0 || headerLength >= totalBytes) {
+            // 声明长度不得作为分配依据（审查 P1-3）：短帧声明 totalBytes=2147483647、headerLength=2147483646
+            // 会让接收侧先分配约 2 GiB，再由 readFully 发现 EOF。分配上界只取两个服务端可信量：
+            //   ① 本帧实际剩余字节 input.available()——已到达的字节，短帧声明再大也分配不出来；
+            //   ② 协议可信的创建帧头部上限 MAX_CREATE_HEADER_BYTES——创建帧只随 QZBP 元数据伸缩。
+            int remainingFrameBytes = input.available();
+            if (headerLength < 0 || headerLength > remainingFrameBytes) {
+                throw new IOException("Projection create frame declares " + headerLength
+                    + " header bytes but only " + remainingFrameBytes + " bytes remain in the frame");
+            }
+            if (headerLength > MAX_CREATE_HEADER_BYTES) {
+                throw new IOException("Projection create frame header exceeds the trusted limit: "
+                    + headerLength + " > " + MAX_CREATE_HEADER_BYTES);
+            }
+            if (headerLength >= totalBytes) {
                 throw new IOException("Projection create frame declares out-of-range header bytes: " + headerLength);
             }
             byte[] headerBytes = new byte[headerLength];

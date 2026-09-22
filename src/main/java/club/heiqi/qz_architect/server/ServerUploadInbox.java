@@ -11,10 +11,12 @@ import java.util.Map;
 import java.util.Set;
 
 import club.heiqi.qz_architect.QzArchitect;
+import club.heiqi.qz_architect.blueprint.io.BlueprintFormatException;
 import club.heiqi.qz_architect.blueprint.transfer.BlueprintDigest;
 import club.heiqi.qz_architect.blueprint.transfer.ShardPlan;
 import club.heiqi.qz_architect.blueprint.transfer.UploadContentCache;
 import club.heiqi.qz_architect.blueprint.transfer.UploadReception;
+import club.heiqi.qz_architect.network.BlueprintPlacementProtocol;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.CreateIntent;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.CreateRequest;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.ShardFrame;
@@ -36,10 +38,14 @@ import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.UploadStatus;
  * 摘要不符 ⇒ 回一条创建失败回执（{@code MALFORMED_BLUEPRINT}），客户端据此结束本次提交。上传<b>不</b>
  * 自造失败码——同一件事在玩家那里只该有一种说法。</p>
  *
- * <p><b>有界接收，声明值不换取分配</b>：begin 声明的字节数只用于两处——与业务限额比一次、与已收
- * 进度核对；收片走 {@link UploadReception} 的有界接收会话（片头校验＋逐片 CRC、重复/乱序可校验接收、
- * 同片号冲突载荷拒绝不静默覆盖、逐片落临时存储），不以拼成整包内存数组作为完成条件。收齐且整体
- * 摘要（header 纳入双方相同口径）通过才产出一次。一个 begin 帧加一个合法片撬不动任何大分配。</p>
+ * <p><b>有界接收，声明值不换取分配</b>：begin 声明的字节数只用于三处——与业务限额比一次、与已收
+ * 进度核对、作为 {@link UploadReception} 的强制收片预算；计划的片数先过协议可信上限
+ * （{@code MAX_UPLOAD_SHARDS}，与 UploadStatus 位图字段的值域同源），否则一个百字节 begin 帧就能让
+ * 接收侧按荒谬片数预分配位图与三个 per-shard 数组（片数完全由客户端声明决定，声明字节是免费的，
+ * 所以夹取只能靠绝对上限，不能靠"与声明总字节成比例"）。收片走 {@link UploadReception} 的有界接收会话
+ * （片头校验＋逐片 CRC、重复/乱序可校验接收、同片号冲突载荷拒绝不静默覆盖、逐片落临时存储），
+ * 不以拼成整包内存数组作为完成条件。收齐且整体摘要（header 纳入双方相同口径）通过才产出一次。
+ * 一个 begin 帧加一个合法片撬不动任何大分配。</p>
  *
  * <p><b>本类不碰网络</b>：回发、交付与限额查询都经 {@link Uplink}，仓内用例可以用假实现直接压
  * "乱序 / 缺片 / 摘要不符 / 命中复用 / 重发 begin 不重复创建"，不必起服务端。</p>
@@ -135,6 +141,19 @@ public final class ServerUploadInbox<P> {
                 "Rejected blueprint upload from {}: declared {} bytes with an empty cell plan",
                 owner,
                 Long.valueOf(intent.getTotalBytes()));
+            dropSession(owner);
+            uplink.reject(player, intent.getRequestId(), Status.MALFORMED_BLUEPRINT);
+            return;
+        }
+        if (plan.shardCount() > BlueprintPlacementProtocol.MAX_UPLOAD_SHARDS) {
+            // 片数完全由客户端声明决定，接收侧却要按它分配位图与三个 per-shard 数组；声明字节是免费的，
+            // 夹取只能靠绝对上限（审查 P1-4）。该上限与 UploadStatus 位图字段的值域同源：超过它的计划
+            // 本来就无法被客户端解码，当场拒绝比收齐后卡死更诚实。
+            QzArchitect.LOG.warn(
+                "Rejected blueprint upload from {}: its plan declares {} shards, above the protocol limit {}",
+                owner,
+                Integer.valueOf(plan.shardCount()),
+                Integer.valueOf(BlueprintPlacementProtocol.MAX_UPLOAD_SHARDS));
             dropSession(owner);
             uplink.reject(player, intent.getRequestId(), Status.MALFORMED_BLUEPRINT);
             return;
@@ -235,8 +254,18 @@ public final class ServerUploadInbox<P> {
         try {
             session = new Session(
                 intent,
-                new UploadReception(cache.root(), plan, intent.getHeaderBytes(), intent.getDigest()),
+                new UploadReception(cache.root(), plan, intent.getTotalBytes(), intent.getHeaderBytes(),
+                    intent.getDigest()),
                 now);
+        } catch (BlueprintFormatException malformedDeclaration) {
+            // 声明的计划与字节数自相矛盾（片数的资源成本超出声明预算）：畸形声明，不是存储故障——
+            // 两者在玩家那里的处方完全不同，不能混用 SERVER_STORAGE_UNAVAILABLE。
+            QzArchitect.LOG.warn(
+                "Rejected blueprint upload from {}: its declared plan and byte count are inconsistent: {}",
+                owner,
+                malformedDeclaration.toString());
+            uplink.reject(player, intent.getRequestId(), Status.MALFORMED_BLUEPRINT);
+            return;
         } catch (IOException failure) {
             // 临时片存储建不起来＝服务端存储不可用（磁盘/目录只读）。与"蓝图无效"在玩家那里的处方
             // 完全不同（错误提示即操作指南），不能混用 MALFORMED_BLUEPRINT。

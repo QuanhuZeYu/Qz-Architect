@@ -399,7 +399,10 @@ public final class ServerBlueprintCaptureManager {
             source = environment.source(header);
             observationMailbox = new OwnerMailbox();
             observations = source.observationPort(observationMailbox);
-            observationScope = RegionBounds.at(request.getMinX(), request.getMinY(), request.getMinZ(),
+            // 作用域是**蓝图局部坐标**（零起点），不是世界坐标：本来源族（DenseBlueprintCellSource）
+            // 的 CellCapture 产出局部位置给 LocalContentSource，平台平移只发生在上面 LocalToWorld 一处。
+            // 用世界最小角建域会让任何不含局部原点的选区在首次读取即被判越界（表现为 CAPTURE_FAILED）。
+            observationScope = RegionBounds.at(0, 0, 0,
                 request.getMaxX() - request.getMinX() + 1L,
                 request.getMaxY() - request.getMinY() + 1L,
                 request.getMaxZ() - request.getMinZ() + 1L);

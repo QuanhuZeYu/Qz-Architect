@@ -90,8 +90,10 @@ public final class BlueprintStateCursor {
     /**
      * @return 该逻辑格所属的 cell 线性序号（与 {@link #getState} 的读取映射一致；纯几何查询，无 IO）
      *
-     * <p>预取节拍用它判定「下一格落在哪个 cell」——cell 就是预取单元（§6.7）。线性格序推进时
-     * 此值单调非降（cell 内 16³ 格连续落在同一 cell），正适配按序预取的单调消费契约。</p>
+     * <p><b>不要假设它沿线性格序单调</b>：线性格序 x→z→y 在 16³ 边界回绕，序号会反复回退
+     * （例：sizeX=32、sizeZ=16 时为 0,1,0,1…）。按序预取供给（{@code CellPrefetchFeed}）只保证
+     * <b>cell 单调消费</b>，因此消费方必须按 cell 序推进（见 {@code BudgetComputation} 的扫描游标），
+     * 不能按格序推进后拿本方法去问「下一格就绪了没」——那会在换行处永远等不到已淘汰的 cell。</p>
      */
     public long cellIndexOf(long linearIndex) {
         return cellIndexOf(localX(linearIndex), localY(linearIndex), localZ(linearIndex));

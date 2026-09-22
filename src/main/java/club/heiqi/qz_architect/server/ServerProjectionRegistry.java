@@ -303,6 +303,21 @@ public final class ServerProjectionRegistry {
     private final Map<Long, Projection> projections = new LinkedHashMap<Long, Projection>();
     /** 在途建造执行器：只有 {@link ProjectionState#BUILDING} 的投影会出现在这里。 */
     private final Map<Long, ProjectionJob> jobs = new LinkedHashMap<Long, ProjectionJob>();
+    /**
+     * 上一个世界会话遗留、仍欠资源收敛的作业登记（<b>按对象身份</b>，不是第二套生命周期）。
+     *
+     * <p><b>为什么需要它</b>：{@link #stopNow()} 对收敛失败的作业保留登记（见该方法 javadoc），
+     * 而 {@link #loadProjections()} 是「换了一个世界会话」的唯一边界。作业对象在构造时就绑定了
+     * owner 线程与旧 {@code world} / {@code player}：新世界会话若把它当作可推进活动项，owner 守卫会
+     * 抛出，旧世界引用还会长期参与新会话调度。</p>
+     *
+     * <p>因此装载时把「装载前已存在的登记」整体标成<b>只欠收敛</b>：活动集 = {@code jobs} 减去本集合，
+     * 待收敛集 = 本集合；两者共用同一个 {@link #converge(ProjectionJob)} 有界重试入口（与
+     * {@code budgets} / {@code demandPreparations} 的「收敛成功才撤销登记」同构，不新造状态机）。
+     * 本会话新登记的作业永远不在此集合里，会话内的推进 / 读取 / 接管语义因此不受影响。</p>
+     */
+    private final Set<ProjectionJob> carriedOverJobs =
+        Collections.newSetFromMap(new java.util.IdentityHashMap<ProjectionJob, Boolean>());
     /** 预算不是 BUILD 的尾扫；每投影至多一项，删除和世界会话结束时撤销。 */
     private final Map<Long, BudgetComputation> budgets = new LinkedHashMap<Long, BudgetComputation>();
     private final Map<Long, BudgetEnvironment.Snapshot> budgetChecks =
@@ -441,6 +456,14 @@ public final class ServerProjectionRegistry {
         // 装载 = 换了一个世界会话：旧世界的运行身份与终态绝不能配给新世界里复用的投影 id
         runRecords.clear();
         clearSupplies();
+        // 装载 = 换了一个世界会话：停机未收敛而保留的作业登记只欠收敛，绝不进入本会话的活动调度
+        // （owner 线程与旧 world / player 引用见 carriedOverJobs 的说明）；本会话新登记的作业不受影响。
+        carriedOverJobs.addAll(jobs.values());
+        if (!carriedOverJobs.isEmpty()) {
+            QzArchitect.LOG.warn("Carrying over " + carriedOverJobs.size() + " blueprint placement job"
+                + " registration(s) left unsettled by the previous world session; they stay excluded from"
+                + " this session's scheduling and are only retried through the bounded convergence entry");
+        }
         long highest = 0L;
         int interrupted = 0;
         for (Projection projection : ProjectionStore.loadAll(worldDirectory)) {
@@ -612,7 +635,7 @@ public final class ServerProjectionRegistry {
             }
             return false;
         }
-        ProjectionJob job = jobs.get(id);
+        ProjectionJob job = currentSessionJob(id.longValue());
         if (job instanceof BuildJob && ((BuildJob) job).stage() == BuildJob.Stage.SETTLING) {
             return false;
         }
@@ -719,7 +742,7 @@ public final class ServerProjectionRegistry {
             dirtyProjections.remove(id);
             return;
         }
-        ProjectionJob running = jobs.get(id);
+        ProjectionJob running = currentSessionJob(id.longValue());
         if (running instanceof BuildJob && ((BuildJob) running).stage() == BuildJob.Stage.SETTLING) {
             // 结算全部提交前不保存收尾中间态，也不阻塞其他投影的周期保存。
             dirtyProjections.remove(id);
@@ -1052,7 +1075,7 @@ public final class ServerProjectionRegistry {
             finishSupply(run, Status.PROJECTION_NOT_FOUND);
             return false;
         }
-        ProjectionJob activeJob = jobs.get(id);
+        ProjectionJob activeJob = currentSessionJob(projection.getId());
         // 未决材料先收敛；接管后的可靠供料收尾由 forgetSupplies 统一完成，不抢先保存中间账。
         if (pendingTakeovers.containsKey(id)
             || (activeJob instanceof BuildJob && ((BuildJob) activeJob).stage() == BuildJob.Stage.SETTLING)) return false;
@@ -1069,7 +1092,7 @@ public final class ServerProjectionRegistry {
                 }
                 if (projection.getBudget().getStatus() != BudgetStatus.VALID) return false;
             } else {
-                ProjectionJob job = jobs.get(id);
+                ProjectionJob job = currentSessionJob(projection.getId());
                 if (job instanceof BuildJob) {
                     demand = ((BuildJob) job).demand;
                     if (!demand.isComplete()) return false;
@@ -1572,7 +1595,7 @@ public final class ServerProjectionRegistry {
     /** 停 BUILD 并按 R1-D 收敛未决后释放预留；未收敛时续操作排队，不清凭据。 */
     private boolean abortInFlight(Projection projection, PendingTakeover takeover) {
         Long id = Long.valueOf(projection.getId());
-        ProjectionJob running = jobs.get(id);
+        ProjectionJob running = currentSessionJob(projection.getId());
         if (running == null) {
             forgetSupplies(projection.getId());
             return true;
@@ -1830,7 +1853,7 @@ public final class ServerProjectionRegistry {
      * 于是后续读数全被拒——一次观测故障被放大成整轮读数丢失。</p>
      */
     private RunSnapshot snapshotOf(long projectionId, long revision) {
-        ProjectionJob job = jobs.get(Long.valueOf(projectionId));
+        ProjectionJob job = currentSessionJob(projectionId);
         if (job == null) {
             return null;
         }
@@ -1856,7 +1879,7 @@ public final class ServerProjectionRegistry {
     }
 
     private ProjectionReadout readoutOf(Projection projection, long revision) {
-        ProjectionJob active = jobs.get(Long.valueOf(projection.getId()));
+        ProjectionJob active = currentSessionJob(projection.getId());
         BuildJob preparation = demandPreparations.get(Long.valueOf(projection.getId()));
         PendingMaterialDemand pendingDemand = active instanceof BuildJob ? ((BuildJob) active).demand
             : preparation == null ? null : preparation.demand;
@@ -1981,6 +2004,18 @@ public final class ServerProjectionRegistry {
         return PlacementScope.full(dimensions.getSizeX(), dimensions.getSizeY(), dimensions.getSizeZ());
     }
 
+    /**
+     * @return 该投影在<b>当前世界会话</b>里的在途执行器；上一会话遗留、只欠收敛的登记返回 null。
+     *
+     * <p>注册表里所有「当前在途执行器是谁」的读取（推进、读数、落盘节拍、预算 / 供料闸门、接管中止）
+     * 都必须走这里：判据只有一条（见 {@link #carriedOverJobs}），否则漏掉一个入口就会把旧会话的作业
+     * （owner 线程与旧 world / player 引用在构造时已固定）当成今天的活动项。</p>
+     */
+    private ProjectionJob currentSessionJob(long projectionId) {
+        ProjectionJob job = jobs.get(Long.valueOf(projectionId));
+        return job != null && carriedOverJobs.contains(job) ? null : job;
+    }
+
     /** 同一 tick 只设一次协作预算，队首保留在上次尚未服务的位置；慢回调返回后不再启动新任务。 */
     @SubscribeEvent
     public void onServerTick(TickEvent.ServerTickEvent event) {
@@ -2006,8 +2041,11 @@ public final class ServerProjectionRegistry {
             flushDirty();
         }
         // 有进展者在阶段/工作片边界回到队尾；缺列或无进展者本 tick 让出，防止空转。
+        // 上一世界会话遗留、仍欠收敛的登记不在此列：它们只走停机的有界收敛入口（见 carriedOverJobs）。
         List<Object> active = new ArrayList<Object>();
-        active.addAll(jobs.values());
+        for (ProjectionJob job : jobs.values()) {
+            if (!carriedOverJobs.contains(job)) active.add(job);
+        }
         active.addAll(budgets.values());
         ServerBlueprintCaptureManager captures = ServerBlueprintCaptureManager.getInstance();
         ServerBlueprintCaptureManager.CaptureJob capture = captures.scheduledJob();
@@ -2036,7 +2074,7 @@ public final class ServerProjectionRegistry {
                 if (pendingSupplies.contains(run) && advanceSupply(run, work, prepared)) yielded.remove(worker);
             } else {
                 ProjectionJob job = (ProjectionJob) worker;
-                if (jobs.get(Long.valueOf(job.requestId())) != job) continue;
+                if (currentSessionJob(job.requestId()) != job) continue;
                 job.step(work);
                 if (job instanceof BuildJob && ((BuildJob) job).canContinueThisTick()) yielded.remove(worker);
                 if (job instanceof BuildJob && ((BuildJob) job).stage() == BuildJob.Stage.DONE) {
@@ -2140,6 +2178,20 @@ public final class ServerProjectionRegistry {
     }
 
     /**
+     * 未收敛登记的停机留痕：沿用既有口径（投影 id / 作用域 / 有界尝试次数 / 失败诊断）。
+     *
+     * <p>收敛失败既可能来自本会话的作业，也可能来自上一会话遗留、只欠收敛的登记；两者都在
+     * {@link #stopNow()} 里保留登记并走这里记 ERROR，便于运维按 requestId 定位是哪一次放置。</p>
+     */
+    private static void reportUnconvergedJob(ProjectionJob job) {
+        QzArchitect.LOG.error("Blueprint placement job for projection {} (scope {}, request {}) still"
+            + " owns unsettled resources after {} bounded server-stop attempt(s) ({}) ; the"
+            + " registration is retained so the responsibility stays traceable and retryable",
+            new Object[] { Long.valueOf(job.requestId()), job.scopeDescription(), Long.valueOf(job.requestId()),
+                Integer.valueOf(RELEASE_RETRY_ATTEMPTS), job.convergenceFailure() });
+    }
+
+    /**
      * 停机：<b>责任收敛成功才撤销登记</b>，失败保留登记、记录原因并可重试。
      *
      * <p>此前的 {@code jobs.clear()} 会把「仍在 DRAINING」或「释放失败」的作业责任（定义租约、区块列、
@@ -2147,6 +2199,10 @@ public final class ServerProjectionRegistry {
      * 走 {@link #converge(ProjectionJob)}：<b>有界同步重试</b>（不等 tick——停机后不会再有 tick），
      * 收敛成功才摘登记；失败保留登记与失败诊断（{@code JobState.cleanupDiagnostic}，经
      * {@code convergenceFailure()} 进日志），供重复停机回调继续重试。</p>
+     *
+     * <p><b>跨世界会话</b>：{@link #loadProjections()} 把装载前已存在的登记整体标进
+     * {@link #carriedOverJobs}——它们只欠资源收敛，既不参与新会话的活动调度，也不在本会话重复消费
+     * 只属于旧会话的停机中止（见方法体）；这里的逐项收敛对两者一视同仁：成功才摘登记，失败继续保留。</p>
      *
      * <p><b>终止条件（停机必须最终可收敛）</b>：单项至多 {@link #RELEASE_RETRY_ATTEMPTS} 次同步尝试即
      * 放行停机，重试不会把停机无限拖住；重复触发的 {@code onServerStopping()} 会再次逐项重试（收敛入口
@@ -2157,7 +2213,11 @@ public final class ServerProjectionRegistry {
      */
     private void stopNow() {
         for (ProjectionJob job : new ArrayList<ProjectionJob>(jobs.values())) {
-            rollbackOnServerStop(job);
+            // 上一会话遗留的登记只欠资源收敛：它的停机中止（世界现场 / 留痕 / 投影归一）已在它自己的
+            // 会话终止时消费过；在本会话重跑 rollbackOnServerStop，会拿旧作业去改写本会话的同名投影。
+            if (!carriedOverJobs.contains(job)) {
+                rollbackOnServerStop(job);
+            }
         }
         // 收敛成功才撤销作业登记（见方法 javadoc）：失败的作业留在 jobs 里继续承担收敛责任。
         for (java.util.Iterator<Map.Entry<Long, ProjectionJob>> iterator = jobs.entrySet().iterator();
@@ -2166,12 +2226,19 @@ public final class ServerProjectionRegistry {
             ProjectionJob job = entry.getValue();
             if (converge(job)) {
                 iterator.remove();
+                carriedOverJobs.remove(job);
             } else {
-                QzArchitect.LOG.error("Blueprint placement job for projection {} (scope {}, request {}) still"
-                    + " owns unsettled resources after {} bounded server-stop attempt(s) ({}) ; the"
-                    + " registration is retained so the responsibility stays traceable and retryable",
-                    new Object[] { entry.getKey(), job.scopeDescription(), Long.valueOf(job.requestId()),
-                        Integer.valueOf(RELEASE_RETRY_ATTEMPTS), job.convergenceFailure() });
+                reportUnconvergedJob(job);
+            }
+        }
+        // 上一会话遗留、但 id 槽位已被本会话新作业接管的登记已不在 jobs 里：责任同样不能丢，
+        // 继续走同一个有界收敛入口（owner 线程若已不存在，只会记 WARN 并保留到进程退出）。
+        for (ProjectionJob job : new ArrayList<ProjectionJob>(carriedOverJobs)) {
+            if (jobs.containsValue(job)) continue;
+            if (converge(job)) {
+                carriedOverJobs.remove(job);
+            } else {
+                reportUnconvergedJob(job);
             }
         }
         scheduledWork.clear();

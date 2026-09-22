@@ -650,6 +650,8 @@ public final class ClientBlueprintPlacementController {
             // 客户端按缺片补发。计划字段（cellCount / cellsPerShard / headerBytes）来自可信 QZBP 解析。
             // cellsPerShard 客户端没有专属配置入口（QzArchitectClientConfig 只有重试策略），采用与服务端
             // 一致的默认口径；计划随意图声明、会话内不变，服务端按声明计划收片，两端无需同源配置。
+            // 但声明值必须取**产片计划自己的**每片 cell 数：合片超通道容量时 UploadShards 会收缩计划，
+            // 意图里若仍写原始上界，服务端就会按另一份计划校片界，所有片都会被判 cell 区间不符。
             int cellsPerShard = ServerPlacementConfig.DEFAULT_CELLS_PER_SHARD;
             UploadShards probe = UploadShards.of(
                 qzbp, BlueprintDecodePolicy.defaultPolicy(), cellsPerShard,
@@ -666,7 +668,7 @@ public final class ClientBlueprintPlacementController {
                 BlueprintDigest.sha256(qzbp),
                 qzbp.length,
                 probe.plan().cellCount(),
-                cellsPerShard,
+                probe.plan().cellsPerShard(),
                 probe.headerBytes(),
                 session.getLayerOrder());
             pendingUpload = new PendingBlueprintUpload(intent, qzbp, System.currentTimeMillis());

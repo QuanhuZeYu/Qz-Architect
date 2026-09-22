@@ -6,8 +6,11 @@ import java.util.Map;
 
 import club.heiqi.qz_architect.QzArchitect;
 import club.heiqi.qz_architect.blueprint.model.CellSource;
+import club.heiqi.qz_architect.blueprint.capture.CaptureWorkPlan;
 import club.heiqi.qz_architect.blueprint.execution.CellPrefetchFeed;
 import club.heiqi.qz_architect.blueprint.execution.OwnerMailbox;
+import club.heiqi.qz_architect.blueprint.execution.WorkPlan;
+import club.heiqi.qz_architect.blueprint.execution.WorkSlice;
 import club.heiqi.qz_architect.blueprint.io.IndexedBlueprint;
 import club.heiqi.qz_architect.blueprint.model.ComponentData;
 import club.heiqi.qz_architect.blueprint.model.BlueprintContent;
@@ -49,6 +52,11 @@ final class BudgetComputation {
     private final BudgetEnvironment.Snapshot snapshot;
     private final long generation;
     private boolean cancelled;
+    /**
+     * 扫描遍历计划：与预取供给用同一套 cell 序与边缘裁剪（{@link CaptureWorkPlan}），
+     * 因此「消费到哪个 cell」恒等于「预取到哪个 cell」。
+     */
+    private final WorkPlan plan;
     private IndexedBlueprint definition;
     /** 定义来源的受限异步预取供给（IO 域持有来源租约）；内存来源为 null（§6.7 直接读取）。 */
     private CellPrefetchFeed feed;
@@ -59,6 +67,7 @@ final class BudgetComputation {
         BudgetEnvironment environment, BudgetEnvironment.Snapshot snapshot) {
         this.projection = projection;
         this.transform = projection.getTransform();
+        this.plan = new CaptureWorkPlan(blueprint.getHeader());
         BlueprintStateCursor checked = new BlueprintStateCursor(blueprint);
         this.states = states;
         this.tileEntities = states.components();
@@ -150,6 +159,41 @@ final class BudgetComputation {
         return releaseFailure;
     }
 
+    /** 扫描游标：已扫描格数 → (cell 序, cell 内局部格序)。 */
+    private static final class ScanCursor {
+        private long cell;
+        private long offset;
+    }
+
+    /**
+     * 把「已扫描格数」定位回扫描游标（片间续扫与恢复续算共用同一映射）。
+     *
+     * <p>按 cell 序累加各 cell 的有效格数（边缘裁剪已含在计划里），每片只调用一次；cell 数由蓝图
+     * 尺寸决定，不在逐格热路径上。</p>
+     */
+    private ScanCursor locateScanCursor(long scannedCells) {
+        ScanCursor located = new ScanCursor();
+        long remaining = scannedCells;
+        while (located.cell < plan.sliceCount()) {
+            long volume = sliceVolume(located.cell);
+            if (remaining < volume) {
+                break;
+            }
+            remaining -= volume;
+            located.cell++;
+        }
+        located.offset = remaining;
+        return located;
+    }
+
+    /** @return 该 cell 在蓝图内的有效格数（边缘 cell 的裁剪已由计划给出） */
+    private long sliceVolume(long cellIndex) {
+        WorkSlice slice = plan.slice(cellIndex);
+        return Math.multiplyExact(
+            Math.multiplyExact(slice.maxX() - slice.minX() + 1L, slice.maxY() - slice.minY() + 1L),
+            slice.maxZ() - slice.minZ() + 1L);
+    }
+
     /** @return 本片是否实际提交了预算进度或失败；保存与广播由注册表拥有。 */
     boolean step(CellWorkBudget work) {
         if (!work.hasTimeLeft() || isDone() || environmentChanged()) {
@@ -171,13 +215,34 @@ final class BudgetComputation {
                 feed.drainReady();
             }
             int scanned = 0;
+            // 扫描顺序与预取单元同源：按 cell 序推进、cell 内按局部格序（§6.6「仅提交当前期望的
+            // 序号」）。线性格序在 16³ 边界回绕，cell 序号会反复回退——旧实现据此判 isCellReady
+            // 会在换行处永远等不到该 cell（预取按单调契约已淘汰它且不再补发），预算因此无法收敛。
+            ScanCursor scan = locateScanCursor(prefix);
+            WorkSlice cellSlice = null;
+            long cellDx = 0L;
+            long cellDy = 0L;
+            long cellDz = 0L;
             while (next < cursor.getVolume() && scanned < CELLS_PER_SLICE && work.tryStartCell()) {
-                if (feed != null && !feed.isCellReady(cursor.cellIndexOf(next))) {
+                if (scan.cell >= plan.sliceCount()) {
+                    break;
+                }
+                if (cellSlice == null || cellSlice.ordinal() != scan.cell) {
+                    cellSlice = plan.slice(scan.cell);
+                    cellDx = cellSlice.maxX() - cellSlice.minX() + 1L;
+                    cellDy = cellSlice.maxY() - cellSlice.minY() + 1L;
+                    cellDz = cellSlice.maxZ() - cellSlice.minZ() + 1L;
+                }
+                if (feed != null && !feed.isCellReady(scan.cell)) {
                     // 预取尚未按位交付到本格：读取仍在 IO 域路上。保存已扫进度等下一片——
                     // 「主线程只消费就绪结果」（§6.7）；未就绪是推进节拍，不是读取失败。
                     break;
                 }
-                BlueprintContent sourceContent = cursor.getContent(next);
+                // cell 内局部格序：x 最快、z 次、y 最慢（与全局线性格序同轴序，格内序确定）。
+                long localX = cellSlice.minX() + scan.offset % cellDx;
+                long localZ = cellSlice.minZ() + scan.offset / cellDx % cellDz;
+                long localY = cellSlice.minY() + scan.offset / (cellDx * cellDz);
+                BlueprintContent sourceContent = cursor.getContent(localX, localY, localZ);
                 ComponentData sourceData = sourceContent.getComponent(ComponentData.BLOCK_ENTITY);
                 // 变换头颅等实现也会解码 NBT，原始与变换后 payload 都经过运行态限额。
                 PlacementTileEntityValidation.validatePayload(tileEntities, sourceData);
@@ -199,6 +264,11 @@ final class BudgetComputation {
                 }
                 next++;
                 scanned++;
+                scan.offset++;
+                if (scan.offset == cellDx * cellDy * cellDz) {
+                    scan.cell++;
+                    scan.offset = 0L;
+                }
             }
             if (next == prefix || cancelled || environmentChanged()) {
                 return false;

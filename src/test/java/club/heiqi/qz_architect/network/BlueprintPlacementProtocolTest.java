@@ -131,6 +131,21 @@ public class BlueprintPlacementProtocolTest {
             () -> BlueprintPlacementProtocol.decodeCreate(craftedCreate(2L, 2, QZBP.length)));
         assertThrows(IOException.class,
             () -> BlueprintPlacementProtocol.decodeCreate(craftedCreate(2L, 2, -1)));
+        // 短帧声明巨额总长与巨额头部：分配上界只能是本帧实际剩余字节（审查 P1-3）
+        assertThrows(IOException.class, () -> BlueprintPlacementProtocol.decodeCreate(
+            craftedCreate((long) Integer.MAX_VALUE, 2L, 2, Integer.MAX_VALUE - 1)));
+    }
+
+    /**
+     * 头部声明超过服务端可信上限即拒绝，即使帧里真的带着那么多字节（审查 P1-3）：上限是协议常量，
+     * 不随客户端声明变化——旧实现按声明照单分配，并解出一份"合法"的创建意图。
+     */
+    @Test
+    public void createDecodeRejectsAHeaderAboveTheTrustedLimit() throws Exception {
+        // 对照组：同一拼法、头部在可信上限内，正常解出
+        assertEquals(64, BlueprintPlacementProtocol.decodeCreate(createWithHeader(64)).getHeaderBytes().length);
+        assertThrows(IOException.class, () -> BlueprintPlacementProtocol.decodeCreate(
+            createWithHeader(BlueprintPlacementProtocol.MAX_CREATE_HEADER_BYTES + 1)));
     }
 
     /**
@@ -1615,6 +1630,12 @@ public class BlueprintPlacementProtocolTest {
      * 坏字段当场拒绝，不靠尾随字节检查兜底。
      */
     private static byte[] craftedCreate(long cellCount, int cellsPerShard, int headerLength) throws IOException {
+        return craftedCreate(QZBP.length, cellCount, cellsPerShard, headerLength);
+    }
+
+    /** 同上，但声明总长也由调用方给定：用于"短帧声明巨额总长与头部"这一分配放大场景。 */
+    private static byte[] craftedCreate(long totalBytes, long cellCount, int cellsPerShard, int headerLength)
+        throws IOException {
         java.io.ByteArrayOutputStream bytes = new java.io.ByteArrayOutputStream();
         java.io.DataOutputStream output = new java.io.DataOutputStream(bytes);
         output.writeInt(0x515A504C);
@@ -1629,10 +1650,37 @@ public class BlueprintPlacementProtocolTest {
         output.writeByte(PlacementMode.SKIP_UNPLACEABLE.getCode());
         output.write(OrthogonalTransform.quarterTurnY().toByteArray());
         output.write(DIGEST);
-        output.writeLong(QZBP.length);
+        output.writeLong(totalBytes);
         output.writeLong(cellCount);
         output.writeInt(cellsPerShard);
         output.writeInt(headerLength);
+        output.flush();
+        return bytes.toByteArray();
+    }
+
+    /** 手工拼一帧"头部字节真的存在"的创建帧：用于验证头部可信上限。 */
+    private static byte[] createWithHeader(int headerLength) throws IOException {
+        java.io.ByteArrayOutputStream bytes = new java.io.ByteArrayOutputStream();
+        java.io.DataOutputStream output = new java.io.DataOutputStream(bytes);
+        output.writeInt(0x515A504C);
+        output.writeByte(0);
+        output.writeByte(BlueprintPlacementProtocol.KIND_PROJECTION_CREATE);
+        output.writeLong(42L);
+        output.writeInt(-1);
+        output.writeInt(10);
+        output.writeInt(64);
+        output.writeInt(-20);
+        output.writeByte(1);
+        output.writeByte(PlacementMode.SKIP_UNPLACEABLE.getCode());
+        output.write(OrthogonalTransform.quarterTurnY().toByteArray());
+        output.write(DIGEST);
+        output.writeLong(2L * headerLength); // 声明总长远大于头部：值域检查放行，只有可信上限能挡
+        output.writeLong(1L);
+        output.writeInt(1);
+        output.writeInt(headerLength);
+        output.write(new byte[headerLength]);
+        output.writeByte(0); // LayerOrder：轴 0
+        output.writeByte(0); // 升序
         output.flush();
         return bytes.toByteArray();
     }
