@@ -9,6 +9,7 @@ import club.heiqi.qz_architect.blueprint.model.CellSource;
 import club.heiqi.qz_architect.blueprint.capture.CaptureWorkPlan;
 import club.heiqi.qz_architect.blueprint.execution.CellPrefetchFeed;
 import club.heiqi.qz_architect.blueprint.execution.OwnerMailbox;
+import club.heiqi.qz_architect.blueprint.execution.ReadPump;
 import club.heiqi.qz_architect.blueprint.execution.WorkPlan;
 import club.heiqi.qz_architect.blueprint.execution.WorkSlice;
 import club.heiqi.qz_architect.blueprint.io.IndexedBlueprint;
@@ -60,11 +61,27 @@ final class BudgetComputation {
     private IndexedBlueprint definition;
     /** 定义来源的受限异步预取供给（IO 域持有来源租约）；内存来源为 null（§6.7 直接读取）。 */
     private CellPrefetchFeed feed;
+    /**
+     * 索引读取的串行 IO 执行域（§6.5「文件读写／索引」）；null = 同步路径（内存来源、纯 JVM 夹具）。
+     *
+     * <p>非 null 时 owner <b>不</b>自己读盘：推进挂到 IO 域，owner 只排空回执。</p>
+     */
+    private final ReadPump pump;
     /** 最近一次定义租约释放失败的可读原因；成功释放或本无租约时为 null（供清理路径留痕与追踪）。 */
     private String releaseFailure;
 
+    /** 同步路径（内存来源与纯 JVM 夹具）：不建预取，或由 owner 自己按协作预算推进。 */
     BudgetComputation(Projection projection, CellSource blueprint, MinecraftContentRules states,
         BudgetEnvironment environment, BudgetEnvironment.Snapshot snapshot) {
+        this(projection, blueprint, states, environment, snapshot, null);
+    }
+
+    /**
+     * @param pump 索引读取的串行 IO 执行域（§6.5）；null = 在 owner 线程内同步推进（仅内存来源或夹具）
+     */
+    BudgetComputation(Projection projection, CellSource blueprint, MinecraftContentRules states,
+        BudgetEnvironment environment, BudgetEnvironment.Snapshot snapshot, ReadPump pump) {
+        this.pump = pump;
         this.projection = projection;
         this.transform = projection.getTransform();
         this.plan = new CaptureWorkPlan(blueprint.getHeader());
@@ -209,9 +226,15 @@ final class BudgetComputation {
                 if (!definition.isReady()) return false;
             }
             if (feed != null) {
-                // 校验完成后启动受限预取（幂等）：IO 侧补满窗口，owner 排空回执进入就绪缓存。
+                // 校验完成后启动受限预取（幂等）。owner 只做两件事：把推进挂到 IO 域、排空已到的回执；
+                // 读取本身不得在本线程发生——「文件读写／索引」属 SERIAL_IO（§6.5），主线程只消费
+                // 就绪结果（§6.7）。pump 为空只在内存来源或纯 JVM 夹具上出现。
                 feed.start();
-                feed.advance(work);
+                if (pump != null) {
+                    feed.requestAdvance(pump, PREFETCH_WINDOW);
+                } else {
+                    feed.advance(work);
+                }
                 feed.drainReady();
             }
             int scanned = 0;

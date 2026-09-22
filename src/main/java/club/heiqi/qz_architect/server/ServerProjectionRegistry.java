@@ -56,6 +56,7 @@ import club.heiqi.qz_architect.blueprint.job.BlueprintJob;
 import club.heiqi.qz_architect.blueprint.execution.WorkOperation;
 import club.heiqi.qz_architect.blueprint.execution.WorkSlice;
 import club.heiqi.qz_architect.blueprint.execution.WorkAdvance;
+import club.heiqi.qz_architect.blueprint.execution.StageExecutor;
 import club.heiqi.qz_architect.integration.minecraft.MaterialIdentities;
 import club.heiqi.qz_architect.integration.minecraft.MaterialRequirements;
 import club.heiqi.qz_architect.integration.minecraft.LegacyBlockStateAdapter.ResolvedState;
@@ -318,6 +319,16 @@ public final class ServerProjectionRegistry {
      */
     private final Set<ProjectionJob> carriedOverJobs =
         Collections.newSetFromMap(new java.util.IdentityHashMap<ProjectionJob, Boolean>());
+    /**
+     * 索引读取的串行 IO 执行域（设计 §6.5「文件读写／索引」）：预算的磁盘读取在这里推进，
+     * owner（服务端主线程）只消费按序就绪的 cell（§6.7「主线程只消费就绪结果」）。
+     *
+     * <p><b>为什么是常驻实例</b>：与 {@code ServerBlueprintCaptureManager.STAGES} 同口径——执行域跨世界
+     * 会话复用，daemon 工作线程在首个泵任务到达时才创建；停机不关闭它，因为停机后仍要收敛未完成的
+     * 读取责任。它只承载「按次数上界推进一个读取端口」这一种内置动作（{@code ReadPump}），
+     * 外部无法借它提交任意任务。</p>
+     */
+    private final StageExecutor budgetReads = new StageExecutor(64);
     /** 预算不是 BUILD 的尾扫；每投影至多一项，删除和世界会话结束时撤销。 */
     private final Map<Long, BudgetComputation> budgets = new LinkedHashMap<Long, BudgetComputation>();
     private final Map<Long, BudgetEnvironment.Snapshot> budgetChecks =
@@ -559,7 +570,8 @@ public final class ServerProjectionRegistry {
                 projection.beginBudget(identity, volume);
                 markDirty(projection.getId());
             }
-            budgets.put(id, new BudgetComputation(projection, blueprint, environment.rules, budgetEnvironment, environment));
+            budgets.put(id, new BudgetComputation(projection, blueprint, environment.rules, budgetEnvironment,
+                environment, budgetReads::pumpReads));
         } catch (IOException | RuntimeException | LinkageError | StackOverflowError failure) {
             if (projections.get(id) != projection) {
                 return;

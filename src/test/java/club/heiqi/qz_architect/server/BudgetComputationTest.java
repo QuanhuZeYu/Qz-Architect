@@ -552,6 +552,62 @@ public class BudgetComputationTest {
     }
 
     /**
+     * 磁盘来源的索引读取必须挂到串行 IO 域（回归防线，设计 §6.5「文件读写／索引」）。
+     *
+     * <p>owner（服务端主线程）只做两件事：登记推进、排空回执。因此在本用例里「IO 域」由测试线程
+     * 显式扮演——owner 的 step 跑完而 IO 域一次都没执行时，前缀必须仍是 0；若读取退回 owner 线程，
+     * 这条断言立刻失败。</p>
+     */
+    @Test
+    public void indexedBudgetReadsOnTheIoDomainAndTheOwnerOnlyConsumesReadyCells() throws Exception {
+        price(false, null);
+        Blueprint blueprint = filledBlueprint(32, 1, 2, state());
+        Projection projection = projection(blueprint);
+        rulesScope.publish();
+        BudgetEnvironment environment = new BudgetEnvironment();
+        long volume = 32L * 1L * 2L;
+        begin(projection, environment, volume);
+        IndexedBlueprint build =
+            club.heiqi.qz_architect.blueprint.placement.PlacementBlueprints.openBuild(projection.getQzbp(),
+                BlueprintDecodePolicy.defaultPolicy());
+        final List<club.heiqi.qz_architect.blueprint.execution.SerialCellReadPort> pumped =
+            new ArrayList<club.heiqi.qz_architect.blueprint.execution.SerialCellReadPort>();
+        final List<Integer> bounds = new ArrayList<Integer>();
+        BudgetComputation budget = new BudgetComputation(projection, build, environment.current().rules, environment,
+            environment.current(), (port, maxReads) -> {
+                pumped.add(port);
+                bounds.add(Integer.valueOf(maxReads));
+            });
+        try {
+            budget.step(PlacementJobTest.tickBudget());
+            assertFalse("owner 必须把读取交给执行域", pumped.isEmpty());
+            assertEquals("IO 域尚未执行时 owner 不得有任何进度", 0L, projection.getBudget().getScannedPrefix());
+            long slices = 0L;
+            while (projection.getBudget().getStatus() == BudgetStatus.PARTIAL && slices < 64L) {
+                runPumpedReads(pumped, bounds);
+                budget.step(PlacementJobTest.tickBudget());
+                slices++;
+            }
+            runPumpedReads(pumped, bounds);
+            assertEquals(BudgetStatus.VALID, projection.getBudget().getStatus());
+            assertEquals(volume, projection.getBudget().getScannedPrefix());
+        } finally {
+            budget.cancel();
+            build.close();
+        }
+    }
+
+    /** 扮演 IO 域：按请求的每次上界执行受限推进（读完后归还推进权，owner 下一片可再请求）。 */
+    private static void runPumpedReads(List<club.heiqi.qz_architect.blueprint.execution.SerialCellReadPort> pumped,
+        List<Integer> bounds) {
+        for (int index = 0; index < pumped.size(); index++) {
+            pumped.get(index).advanceBounded(bounds.get(index).intValue());
+        }
+        pumped.clear();
+        bounds.clear();
+    }
+
+    /**
      * 逐格填满的跨 cell 蓝图：cell 序与 header 一致，<b>padding 恒为空</b>（蓝图 AABB 外的格不得非空）。
      */
     private static Blueprint filledBlueprint(int sizeX, int sizeY, int sizeZ, BlueprintState fill) {

@@ -2,6 +2,7 @@ package club.heiqi.qz_architect.blueprint.execution;
 
 import java.util.ArrayDeque;
 import java.util.Objects;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import club.heiqi.qz_architect.blueprint.model.CellSource;
 import club.heiqi.qz_architect.blueprint.model.CubicCell;
@@ -23,6 +24,11 @@ public final class SerialCellReadPort implements CellReadPort {
     private final OwnerMailbox mailbox;
     private final long cellCount;
     private final ArrayDeque<Work> queue = new ArrayDeque<Work>();
+    /**
+     * 推进权：同一端口同一时刻至多一个在途推进。owner 的同步入口与 IO 域的异步入口共用它，
+     * 因此「owner 每 tick 请求一次」与「IO 域正在读」不会并发碰共享 seek 句柄（§6.5）。
+     */
+    private final AtomicBoolean advancing = new AtomicBoolean();
 
     public SerialCellReadPort(CellSource source, OwnerMailbox mailbox) {
         this.source = Objects.requireNonNull(source, "source");
@@ -43,25 +49,83 @@ public final class SerialCellReadPort implements CellReadPort {
         return ticket;
     }
 
-    /** 由单一读取所有者在自己的执行域推进；已取消的请求跳过读取，不产生值。 */
+    /** @return true = 本次取得推进权；false = 已有在途推进（调用方本 tick 不必重复请求） */
+    public boolean beginAdvance() {
+        return advancing.compareAndSet(false, true);
+    }
+
+    /** 归还推进权：提交被拒时由调用方归还，动作完成时由执行域归还。 */
+    public void endAdvance() {
+        advancing.set(false);
+    }
+
+    /**
+     * 由单一读取所有者在自己的执行域推进；已取消的请求跳过读取，不产生值。
+     *
+     * <p>它用于 owner 线程的同步路径（内存/测试夹具）。生产的磁盘来源应经 {@link #advanceBounded(int)}
+     * 挂到串行 IO 域——owner 的协作预算不能跨线程驱动，见 {@code ReadPump}。</p>
+     */
     public int advance(ExecutionBudget budget) {
         Objects.requireNonNull(budget, "budget");
-        int served = 0;
-        while (budget.hasTimeLeft()) {
-            Work work;
-            synchronized (queue) {
-                work = queue.pollFirst();
-            }
-            if (work == null) break;
-            if (work.ticket.isDone()) continue;
-            try {
-                work.ticket.succeed(source.getCell(work.cellIndex));
-            } catch (Exception failure) {
-                work.ticket.fail(failure);
-            }
-            served++;
+        if (!beginAdvance()) {
+            return 0;
         }
-        return served;
+        try {
+            int served = 0;
+            while (budget.hasTimeLeft()) {
+                Work work = poll();
+                if (work == null) break;
+                if (serve(work)) served++;
+            }
+            return served;
+        } finally {
+            endAdvance();
+        }
+    }
+
+    /**
+     * 按<b>读取次数上界</b>推进（串行 IO 域入口）。
+     *
+     * <p>为什么不是 {@link ExecutionBudget}：协作预算属于 owner 域，把 owner 的 deadline 交给工作线程
+     * 等于让 worker 依赖 owner 的时钟（§6.5「阶段线程属性」）。IO 域用自己的上限——每次推进至多读
+     * {@code maxReads} 个请求，随后归还推进权并回队列尾，owner 下一 tick 再请求。</p>
+     *
+     * <p>无论成败都在出口归还推进权；已取消的请求计入循环但不计入返回值。</p>
+     */
+    public int advanceBounded(int maxReads) {
+        if (maxReads < 1) {
+            throw new IllegalArgumentException("Read bound must be positive: " + maxReads);
+        }
+        try {
+            int served = 0;
+            while (served < maxReads) {
+                Work work = poll();
+                if (work == null) break;
+                if (serve(work)) served++;
+            }
+            return served;
+        } finally {
+            endAdvance();
+        }
+    }
+
+    private Work poll() {
+        synchronized (queue) {
+            return queue.pollFirst();
+        }
+    }
+
+    /** @return 该请求是否被记入推进数（已取消的请求不读世界、不产生值） */
+    private boolean serve(Work work) {
+        if (work.ticket.isDone()) {
+            return false;
+        }
+        try {
+            work.ticket.succeed(source.getCell(work.cellIndex));
+        } catch (Exception failure) {
+            work.ticket.fail(failure);
+        }
+        return true;
     }
 
     private static final class Work {

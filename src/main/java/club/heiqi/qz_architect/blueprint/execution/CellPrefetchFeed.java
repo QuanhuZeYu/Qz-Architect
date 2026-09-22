@@ -102,6 +102,29 @@ public final class CellPrefetchFeed implements CellSource, AutoCloseable {
     }
 
     /**
+     * 把一次受限推进挂到串行 IO 域（§6.5 文件读写／索引）：owner <b>不</b>在这里读盘。
+     *
+     * <p>幂等：已有在途推进（{@link SerialCellReadPort#beginAdvance()} 未归还）时直接返回 false，
+     * 因此 owner 每 tick 无脑调用即可——窗口由序列自身的有界重排保证，重复请求不会放大在途读取数。</p>
+     *
+     * @return true 表示本次已受理；false 表示未启动/已收敛/已有在途/提交被拒（均可下一 tick 重试）
+     */
+    public boolean requestAdvance(ReadPump pump, int maxReads) {
+        Objects.requireNonNull(pump, "pump");
+        if (!started || closed || !port.beginAdvance()) {
+            return false;
+        }
+        try {
+            pump.submit(port, maxReads);
+            return true;
+        } catch (RuntimeException rejected) {
+            // 执行域已收敛或队列已满：归还推进权，由 owner 下一 tick 重试（背压而非静默丢读取）。
+            port.endAdvance();
+            return false;
+        }
+    }
+
+    /**
      * owner 排空完成回执（按序结果进入就绪缓存）；返回实际执行的回执数。
      *
      * <p><b>排空节流即背压</b>：就绪缓存越过「窗口＋当前可重读一格」的高水位就停止排空——

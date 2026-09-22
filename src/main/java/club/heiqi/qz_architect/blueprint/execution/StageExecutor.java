@@ -299,6 +299,8 @@ public final class StageExecutor implements AutoCloseable {
     private long retainedByteLimit = Long.MAX_VALUE;
     private int outstanding;
     private int controlOutstanding;
+    /** 在途的索引读取推进（{@link #pumpReads}）：不建票据、不占额度，但使执行域不提前关闭。 */
+    private int pumpsInFlight;
     private long retainedBytes;
     private boolean closed;
 
@@ -395,13 +397,48 @@ public final class StageExecutor implements AutoCloseable {
         retainedBytes -= ticket.bytes;
         shutdownIfDrained();
     }
+    /**
+     * 把一次受限索引读取挂到串行 IO 域（设计 §6.5「文件读写／索引」的 SERIAL_IO 阶段）。
+     *
+     * <p>动作类型固定为 {@link SerialCellReadPort#advanceBounded(int)}——本类仍不接受任意任务。
+     * 该动作不产出需要 owner 接收的值，因此不建票据、不占普通/控制额度（它不是业务进度，只是把等待
+     * 搬到 IO 域）；但它计入在途推进，使执行域在泵未收敛前不被 {@link #shutdownIfDrained()} 提前关闭。</p>
+     *
+     * @throws IllegalStateException                    执行域已关闭
+     * @throws java.util.concurrent.RejectedExecutionException IO 域已收敛或队列已满；调用方须归还推进权
+     */
+    public void pumpReads(SerialCellReadPort port, int maxReads) {
+        Objects.requireNonNull(port, "port");
+        synchronized (this) {
+            if (closed) throw new IllegalStateException("Stage executor closed");
+            pumpsInFlight++;
+        }
+        try {
+            io.execute(() -> {
+                try {
+                    port.advanceBounded(maxReads);
+                } finally {
+                    synchronized (StageExecutor.this) {
+                        pumpsInFlight--;
+                        shutdownIfDrained();
+                    }
+                }
+            });
+        } catch (RuntimeException rejected) {
+            synchronized (this) {
+                pumpsInFlight--;
+            }
+            throw rejected;
+        }
+    }
+
     /** 只封执行域；不中断在途 IO。各作业仍须先完成自己的存储关闭责任。 */
     @Override public synchronized void close() {
         closed = true;
         shutdownIfDrained();
     }
     private void shutdownIfDrained() {
-        if (closed && outstanding == 0 && pendingRetirements.isEmpty()) {
+        if (closed && outstanding == 0 && pendingRetirements.isEmpty() && pumpsInFlight == 0) {
             pure.shutdown(); io.shutdown(); cleanupRetries.shutdown();
         }
     }
