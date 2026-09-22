@@ -11,9 +11,11 @@ import club.heiqi.qz_architect.blueprint.model.CubicCell;
  * 所有者串行消费请求——共享 seek 句柄不并发（§6.5 文件读写／索引阶段）。完成后把
  * {@link ReadResult} 投递 owner 邮箱，由 owner 交付回调。
  *
- * <p>既有的 {@code IndexedBlueprint} 当前要求主线程串行使用，因此在索引构建、只读定位读取
- * 与缓存所有者分离（§6.7）之前，推进者必须是该来源认可的单一执行域；分离完成后本类可直接
- * 挂到 IO 域推进。</p>
+ * <p><b>挂 IO 域的前提已具备</b>：{@code IndexedBlueprint} 的三所有者分离（索引构建 / 只读定位
+ * 读取 / 缓存所有者）落地后，ready 之后的 {@code getCell} 线程安全；本类的「单一读取所有者」约束
+ * 仍然成立——它是共享 seek 句柄的串行要求（§6.5 文件读写／索引阶段），与来源是否线程安全无关。
+ * 本类因此可直接作为 IO 执行域（SERIAL_IO）的推进任务挂载，配合 {@link CellReadSequence} 的
+ * 有界预取即 §6.7 的异步预取衔接。</p>
  */
 public final class SerialCellReadPort implements CellReadPort {
 
