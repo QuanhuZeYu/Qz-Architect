@@ -847,7 +847,7 @@ public class PlacementPlatformWiringTest {
         setTerminalReceipt(terminal);
 
         ReceiptRecorder created = new ReceiptRecorder();
-        manager().create(player, createRequest(0, false), created);
+        manager().create(player, createRequest(0, false, unresolvableQzbp()), created);
         long id = created.receipt.getProjectionId();
         ReceiptRecorder accepted = new ReceiptRecorder();
         manager().operate(player, OperationRequest.build(id, 1L), accepted);
@@ -896,7 +896,7 @@ public class PlacementPlatformWiringTest {
         useWorldDirectory(dir);
 
         ReceiptRecorder created = new ReceiptRecorder();
-        manager().create(player, createRequest(0, false), created);
+        manager().create(player, createRequest(0, false, unresolvableQzbp()), created);
         long id = created.receipt.getProjectionId();
         ReceiptRecorder accepted = new ReceiptRecorder();
         manager().operate(player, OperationRequest.build(id, 1L), accepted);
@@ -1254,7 +1254,7 @@ public class PlacementPlatformWiringTest {
         setTerminalReceipt(terminal);
 
         ReceiptRecorder created = new ReceiptRecorder();
-        manager().create(player, createRequest(0, false), created);
+        manager().create(player, createRequest(0, false, unresolvableQzbp()), created);
         long id = created.receipt.getProjectionId();
 
         ReceiptRecorder accepted = new ReceiptRecorder();
@@ -1270,8 +1270,7 @@ public class PlacementPlatformWiringTest {
         assertTrue("必须是终态帧", terminal.receipt.isSettled());
         assertEquals(Operation.BUILD, terminal.receipt.getOperation());
         assertEquals("终态帧必须指向这次填充的投影", id, terminal.receipt.getProjectionId());
-        // 纯 JVM 里没有方块注册表：逐格状态解析解不出目标状态，建造只能以解析失败收口
-        //（「全空气 ⇒ 没有可放置内容」由 PlacementJobTest 注入状态解析端口覆盖）
+        // wire 合法而平台状态语义缺失，确定以解析失败收口；不依赖 Blocks.air 的测试期取值。
         assertEquals("建造失败必须以真实失败码收口到终态帧",
             Status.PLACEMENT_FAILED, terminal.receipt.getStatus());
     }
@@ -1292,7 +1291,7 @@ public class PlacementPlatformWiringTest {
         useWorldDirectory(dir);
 
         ReceiptRecorder created = new ReceiptRecorder();
-        manager().create(player, createRequest(0, false), created);
+        manager().create(player, createRequest(0, false, unresolvableQzbp()), created);
         long id = created.receipt.getProjectionId();
 
         TerminalRecorder firstTerminal = new TerminalRecorder();
@@ -1343,7 +1342,7 @@ public class PlacementPlatformWiringTest {
         setTerminalReceipt(terminal);
 
         ReceiptRecorder created = new ReceiptRecorder();
-        manager().create(player, createRequest(0, false), created);
+        manager().create(player, createRequest(0, false, unresolvableQzbp()), created);
         long id = created.receipt.getProjectionId();
 
         ReceiptRecorder accepted = new ReceiptRecorder();
@@ -1453,6 +1452,8 @@ public class PlacementPlatformWiringTest {
     public void theJobWaitsUntilTheChunkSupplyPreparesTheFootprint() throws Exception {
         File dir = temporaryDirectory();
         ShellWorld world = world(0, dir, false);
+        // 故障发生在列就绪后的世界读取，不能让坏定义在 chunkReady 之前抢先收口。
+        world.onBlockAccess = () -> { throw new IllegalStateException("simulated target read failure"); };
         ShellPlayer player = player(server("tester"), world, "tester", 0);
         ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
         useWorldDirectory(dir);
@@ -1460,7 +1461,7 @@ public class PlacementPlatformWiringTest {
         setTerminalReceipt(terminal);
 
         ReceiptRecorder created = new ReceiptRecorder();
-        manager().create(player, createRequest(0, false), created);
+        manager().create(player, createRequest(0, true), created);
         long id = created.receipt.getProjectionId();
         ReceiptRecorder accepted = new ReceiptRecorder();
         manager().operate(player, OperationRequest.build(id, 9L), accepted);
@@ -1482,7 +1483,7 @@ public class PlacementPlatformWiringTest {
             manager().onServerTick(tick());
         }
         assertNotNull("列可读之后必须自己跑到终态，而不是等玩家再点一次", terminal.receipt);
-        // 纯 JVM 里没有方块注册表：逐格状态解析解不出目标状态，建造只能以解析失败收口
+        // 即使原版空气身份被其他夹具预热，列就绪后的读取故障也会确定进入失败终态。
         assertEquals(Status.PLACEMENT_FAILED, terminal.receipt.getStatus());
     }
 
@@ -1979,6 +1980,23 @@ public class PlacementPlatformWiringTest {
     private static CreateRequest createRequest(int dimension, boolean force, byte[] qzbp) {
         return new CreateRequest(11L, dimension, 0, 64, 0, force, PlacementMode.STRICT,
             OrthogonalTransform.identity(), qzbp);
+    }
+
+    /**
+     * 需要确定失败终态的夹具：wire 合法，但内容缺少平台 metadata 语义。
+     * 不能依赖 Blocks.air 恰为 null 来制造失败；其他用例曾临时写过该 static final，
+     * JVM 热编译后即使还原字段，也不保证所有既编译调用点读取相同对象。
+     */
+    private static byte[] unresolvableQzbp() throws Exception {
+        BlueprintHeader header = new BlueprintHeader(ContentId.parse("test:invalid_target"), "invalid", 1, 1, 1);
+        BlueprintState state = BlueprintState.content(ContentId.parse("test:invalid_target"),
+            new ContentId[0], new club.heiqi.qz_architect.blueprint.model.StateValue[0]);
+        PaletteIdVolume.Builder ids = new PaletteIdVolume.Builder(CubicCell.VOLUME, 2);
+        for (int i = 0; i < CubicCell.VOLUME; i++) ids.append(i == 0 ? 1 : 0);
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        QzbpCodec.write(Blueprint.builder(header).append(new CubicCell(
+            new BlueprintState[] { BlueprintState.empty(), state }, ids.freeze())).build(), out);
+        return out.toByteArray();
     }
 
     /** 16 立方全空气蓝图：只用于让受理链走到底，内容不参与断言。 */

@@ -7,6 +7,7 @@ import java.util.Objects;
 import club.heiqi.qz_architect.blueprint.io.BlueprintDecodePolicy;
 import club.heiqi.qz_architect.blueprint.io.BlueprintFormatException;
 import club.heiqi.qz_architect.blueprint.io.QzbpCodec;
+import club.heiqi.qz_architect.blueprint.io.IndexedBlueprint;
 import club.heiqi.qz_architect.blueprint.model.Blueprint;
 
 /** Shared resource limits and strict framing required by every placement QZBP consumer. */
@@ -32,6 +33,22 @@ public final class PlacementBlueprints {
         }
         new BlueprintStateCursor(blueprint);
         return blueprint;
+    }
+
+    /** BUILD 专用入口：头部先校验，调用方按共享预算推进完整性屏障后才消费 cell。 */
+    public static IndexedBlueprint openBuild(byte[] qzbp, BlueprintDecodePolicy policy) throws IOException {
+        IndexedBlueprint source = new IndexedBlueprint(qzbp, policy);
+        try {
+            new BlueprintStateCursor(source);
+            return source;
+        } catch (RuntimeException | LinkageError failure) {
+            try {
+                source.close();
+            } catch (IOException cleanup) {
+                failure.addSuppressed(cleanup);
+            }
+            throw failure;
+        }
     }
 
     /** 严格默认限额（十项保守硬上限），替代 permissive；服务器可用配置覆盖放宽。 */

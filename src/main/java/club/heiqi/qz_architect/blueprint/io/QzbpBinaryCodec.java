@@ -161,15 +161,11 @@ public final class QzbpBinaryCodec {
         Objects.requireNonNull(input, "input");
         Objects.requireNonNull(policy, "policy");
         Objects.requireNonNull(sink, "sink");
-        DecodeContext context = new DecodeContext(policy);
-        BlueprintHeader header = readHeader(input, context);
-        context.requireCellCount(header.getCellCount());
-
+        CellReader reader = new CellReader(input, policy);
+        BlueprintHeader header = reader.getHeader();
         sink.begin(header, header.getCellCount());
         for (long cellIndex = 0; cellIndex < header.getCellCount(); cellIndex++) {
-            CubicCell cell = readCell(input, context);
-            validatePadding(header, cellIndex, cell);
-            sink.accept(cellIndex, cell);
+            sink.accept(cellIndex, reader.readNext());
         }
         sink.complete();
         return header;
@@ -534,6 +530,48 @@ public final class QzbpBinaryCodec {
     private static int validLocalSize(long dimension, long cellCoordinate) {
         long cellStart = cellCoordinate * CubicCell.EDGE;
         return (int) Math.min(CubicCell.EDGE, dimension - cellStart);
+    }
+
+    /** 同一输入的分步解析会话：累计额度跨全部 cell 保留，完成含严格 EOF 检查。 */
+    public static final class CellReader {
+
+        private final InputStream input;
+        private final DecodeContext context;
+        private final BlueprintHeader header;
+        private long next;
+
+        public CellReader(InputStream input, BlueprintDecodePolicy policy) throws IOException {
+            this.input = Objects.requireNonNull(input, "input");
+            context = new DecodeContext(Objects.requireNonNull(policy, "policy"));
+            header = readHeader(input, context);
+            context.requireCellCount(header.getCellCount());
+        }
+
+        public BlueprintHeader getHeader() {
+            return header;
+        }
+
+        public CubicCell readNext() throws IOException {
+            if (next >= header.getCellCount()) throw new IllegalStateException("No remaining QZBP cell");
+            CubicCell cell = readCell(input, context);
+            validatePadding(header, next, cell);
+            next++;
+            return cell;
+        }
+
+        public void complete() throws IOException {
+            if (next != header.getCellCount()) throw new IllegalStateException("Incomplete QZBP input");
+            if (input.read() != -1) throw new BlueprintFormatException("QZBP has trailing bytes");
+        }
+    }
+
+    /** 仅供已完成全输入校验的索引回读；此处局部复核不取代 CellReader 的累计额度屏障。 */
+    static CubicCell readIndexedCell(InputStream input, BlueprintDecodePolicy policy,
+        BlueprintHeader header, long index) throws IOException {
+        CubicCell cell = readCell(input, new DecodeContext(policy));
+        validatePadding(header, index, cell);
+        if (input.read() != -1) throw new BlueprintFormatException("Indexed cell has trailing bytes");
+        return cell;
     }
 
     private static final class DecodeContext {

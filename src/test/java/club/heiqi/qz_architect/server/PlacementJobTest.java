@@ -128,6 +128,49 @@ import sun.misc.Unsafe;
  */
 public class PlacementJobTest {
 
+    @Test
+    public void indexedDefinitionRejectsTailAndCumulativeLimitBeforeAnyWorldWrite() throws Exception {
+        byte[] valid = club.heiqi.qz_architect.blueprint.io.IndexedBlueprintTest.encodedCells(3);
+        for (int variant = 0; variant < 3; variant++) {
+            byte[] input = variant == 0 ? java.util.Arrays.copyOf(valid, valid.length + 1)
+                : variant == 1 ? java.util.Arrays.copyOf(valid, valid.length - 1) : valid;
+            club.heiqi.qz_architect.blueprint.io.BlueprintDecodePolicy policy = variant == 2
+                ? club.heiqi.qz_architect.blueprint.io.IndexedBlueprintTest.policy(2, Long.MAX_VALUE, Long.MAX_VALUE)
+                : club.heiqi.qz_architect.blueprint.io.BlueprintDecodePolicy.defaultPolicy();
+            ShellWorld world = world(0, Files.createTempDirectory("indexed-job-test").toFile());
+            ShellPlayer player = player(server("tester"), world, "tester", 0);
+            Projection projection = blueprintProjection(input);
+            club.heiqi.qz_architect.blueprint.io.IndexedBlueprint definition =
+                club.heiqi.qz_architect.blueprint.placement.PlacementBlueprints.openBuild(input, policy);
+            TransformedPlacementCursor transformed = new TransformedPlacementCursor(definition,
+                projection.getTransform(), new LegacyBlockStateAdapter());
+            ScopedPlacementCursor cursor = new ScopedPlacementCursor(transformed,
+                PlacementScope.full(48, 1, 1), transformed);
+            RecordingModeAdapter mode = new RecordingModeAdapter();
+            BuildJob job = new BuildJob(player, projection, world, cursor, PlacementBounds.at(0, 64, 0, 48, 1, 1),
+                runIdentity(projection), OBSERVATIONS, FAKE_IDENTITY, state -> new ResolvedState(SHELL_BLOCK, 0),
+                new MinecraftTileEntityDataAdapter(), mode, jobCostResolver, escrowPort(player, mode), recorder,
+                BuildJob.Purpose.BUILD, definition);
+            try {
+                CellWorkBudget expired = new CellWorkBudget();
+                expired.start(0L);
+                job.step(expired);
+                assertEquals(Stage.DEFINITION, readField(job, "stage"));
+                assertFalse(definition.isReady());
+                drive(job, 32);
+                assertTrue(isDone(job));
+                assertEquals(variant == 2 ? Status.BLUEPRINT_TOO_LARGE : Status.BLUEPRINT_INVALID, recorder.status);
+                assertEquals(RunPhase.FAILED, recorder.phase);
+                assertTrue(world.blocks.isEmpty());
+                assertEquals(0, mode.escrowCalls);
+                assertEquals(0L, job.counters().getCharged());
+                assertThrows(IllegalStateException.class, () -> definition.getCell(0));
+            } finally {
+                job.releaseResources();
+            }
+        }
+    }
+
     private static final Unsafe U = unsafe();
 
     /** 账本用的方块身份替身（纯 JVM 里没有方块注册表；生产实现仍走注册表，见端口 javadoc）。 */

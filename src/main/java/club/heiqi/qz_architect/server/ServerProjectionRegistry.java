@@ -20,6 +20,8 @@ import club.heiqi.qz_architect.blueprint.io.MalformedBlueprintException;
 import club.heiqi.qz_architect.blueprint.job.BlueprintJobStage;
 import club.heiqi.qz_architect.blueprint.job.JobLifecycle;
 import club.heiqi.qz_architect.blueprint.model.Blueprint;
+import club.heiqi.qz_architect.blueprint.model.CellSource;
+import club.heiqi.qz_architect.blueprint.io.IndexedBlueprint;
 import club.heiqi.qz_architect.blueprint.model.TileEntityData;
 import club.heiqi.qz_architect.blueprint.placement.AssemblyGroup;
 import club.heiqi.qz_architect.blueprint.placement.PlacementBlueprints;
@@ -472,7 +474,7 @@ public final class ServerProjectionRegistry {
     }
 
     /** 创建持久受理后或首次主动 FILL 时检查身份；预算失败不外溢成 BUILD 失败。 */
-    private void activateBudget(Projection projection, Blueprint decoded) {
+    private void activateBudget(Projection projection, CellSource decoded) {
         Long id = Long.valueOf(projection.getId());
         if (projections.get(id) != projection) {
             return;
@@ -500,7 +502,7 @@ public final class ServerProjectionRegistry {
                 running.cancel();
                 budgets.remove(id);
             }
-            Blueprint blueprint = decoded == null ? decodeForActiveProjection(projection) : decoded;
+            CellSource blueprint = decoded == null ? decodeForActiveProjection(projection) : decoded;
             if (projections.get(id) != projection) {
                 return;
             }
@@ -1163,8 +1165,10 @@ public final class ServerProjectionRegistry {
         BuildJob preparation = demandPreparations.remove(Long.valueOf(projection.getId()));
         if (preparation != null) preparation.releaseResources();
         final long projectionId = projection.getId();
+        IndexedBlueprint definition = null;
         try {
-            Blueprint blueprint = decodeForActiveProjection(projection);
+            definition = PlacementBlueprints.openBuild(projection.getQzbp(), ServerPlacementConfig.decodePolicy());
+            IndexedBlueprint blueprint = definition;
             activateBudget(projection, blueprint);
             if (projections.get(Long.valueOf(projectionId)) != projection) {
                 receiptQuietly(sink, operationReceipt(Operation.BUILD, Status.PROJECTION_NOT_FOUND, projectionId));
@@ -1237,11 +1241,11 @@ public final class ServerProjectionRegistry {
                     public void settled(Status status, RunPhase phase, long placedBlocks, ResultDetail detail) {
                         onBuildSettled(player, projectionId, status, phase, placedBlocks, detail, state, identity);
                     }
-                });
-            // 受理成立即把作业入表：BUILD 2B 不再持有溢出账本，也就没有"回滚依据建不出来"这条拒绝理由。
-            // 下面 catch 里的 SERVER_STORAGE_UNAVAILABLE 服务的是受理落盘失败（文案指向服务端存储，
-            // 而不是"蓝图无效"，否则玩家会反复缩小蓝图重试）。
+                }, BuildJob.Purpose.BUILD, definition);
+            // 定义索引由作业分步准备；它只定位蓝图，不是世界回滚账本。
+            // 完整性失败按原解码分类，索引 I/O 与受理保存故障保留存储失败语义。
             jobs.put(Long.valueOf(projectionId), job);
+            definition = null; // 资源责任转交 BuildJob；失败受理也由它统一释放。
             long previousBatchId = projection.getLastBuildRequestId();
             projection.setLastBuildRequestId(request.getRequestId());
             boolean previouslyAccepted = projection.isBuildAccepted();
@@ -1282,7 +1286,17 @@ public final class ServerProjectionRegistry {
                 return;
             }
             QzArchitect.LOG.error("Rejected fill for projection " + projectionId, failure);
-            receiptQuietly(sink, operationReceipt(Operation.BUILD, Status.SERVER_STORAGE_UNAVAILABLE, projectionId));
+            Status status = BuildJob.rejectionStatus(failure);
+            receiptQuietly(sink, operationReceipt(Operation.BUILD,
+                status == Status.PLACEMENT_FAILED ? Status.SERVER_STORAGE_UNAVAILABLE : status, projectionId));
+        } finally {
+            if (definition != null) {
+                try {
+                    definition.close();
+                } catch (IOException cleanup) {
+                    QzArchitect.LOG.warn("Could not release unaccepted BUILD definition", cleanup);
+                }
+            }
         }
     }
 
@@ -2472,7 +2486,8 @@ public final class ServerProjectionRegistry {
          *
          * <p>六个相位只在<b>一个有界轴向工作片内</b>循环：PREFLIGHT（段内准备）→ APPLY（写方块）→ FINALIZE
          * （恢复精确 metadata / TE）→ VERIFY（瞬时只读核对，漂移只记 warning）→ NOTIFY（尽力刷新）
-         * → RELEASE（汇总、释放未开工预留、归还列），然后回 PREFLIGHT 处理下一段。</p>
+         * → RELEASE（汇总、释放未开工预留、归还列），然后回 PREFLIGHT 处理下一段。
+         * BUILD 先经过 DEFINITION 完整校验屏障，共用 tick deadline；观测仍映为准备阶段。</p>
          *
          * <p><b>为什么删掉了旧的两个成员与整条回滚链</b>：SNAPSHOT 拍的是全域 before-image，流式语义下
          * 没有真源；四个 {@code ROLLBACK_*} 是"失败还原世界"的实现，而 2B 的 BUILD 一律保留现场。统一
@@ -2480,6 +2495,7 @@ public final class ServerProjectionRegistry {
          * 不再产生"统一阶段回边"。{@code DONE} 只是本作业的内部哨兵，不参与相位投影。</p>
          */
         enum Stage {
+            DEFINITION,
             PREFLIGHT,
             APPLY,
             FINALIZE,
@@ -2506,6 +2522,8 @@ public final class ServerProjectionRegistry {
         /** 区块闸门：BUILD 走活动窗口模式，逐列释放（理由见 PlacementChunkGate 的窗口入口）。 */
         private final PlacementChunkGate chunks;
         private final ScopedPlacementCursor cursor;
+        /** BUILD 自有定义租约；预算若复用会持有另一份，不互相借用生命周期。 */
+        private IndexedBlueprint definition;
         private final PlacementStateResolver stateAdapter;
         /** 账本的方块身份解析（计账要用稳定注册名，见 {@link BlockIdentityResolver}）。 */
         private final BlockIdentityResolver blockIdentity;
@@ -2634,6 +2652,17 @@ public final class ServerProjectionRegistry {
             PlacementItemCostResolver itemCostResolver,
             MaterialEscrow escrow,
             ProjectionSettled settled, Purpose purpose) {
+            this(player, projection, world, cursor, bounds, identity, observations, blockIdentity,
+                stateAdapter, tileEntityAdapter, modeAdapter, itemCostResolver, escrow, settled, purpose, null);
+        }
+
+        BuildJob(EntityPlayerMP player, Projection projection, WorldServer world, ScopedPlacementCursor cursor,
+            PlacementBounds bounds, RunIdentity identity, ObservationClock observations,
+            BlockIdentityResolver blockIdentity, PlacementStateResolver stateAdapter,
+            MinecraftTileEntityDataAdapter tileEntityAdapter, PlacementModeAdapter modeAdapter,
+            PlacementItemCostResolver itemCostResolver, MaterialEscrow escrow, ProjectionSettled settled,
+            Purpose purpose, IndexedBlueprint definition) {
+            this.definition = definition;
             this.purpose = purpose;
             this.player = player;
             this.projection = projection;
@@ -2670,6 +2699,7 @@ public final class ServerProjectionRegistry {
             // 此后从首段 PREFLIGHT 到末段 RELEASE 一直停在 ENCODING（段级子相位自行循环）。
             lifecycle.advanceTo(BlueprintJobStage.SCANNING);
             lifecycle.advanceTo(BlueprintJobStage.ENCODING);
+            if (definition != null) stage = Stage.DEFINITION;
         }
 
         /**
@@ -2699,12 +2729,13 @@ public final class ServerProjectionRegistry {
             return null;
         }
 
-        /** 释放本作业持有的资源（中性名；BUILD 没有账本，只有窗口列与运行期预留）。 */
+        /** 释放本作业的定义租约、窗口列与运行期预留；未决材料先收敛，不保存世界账本。 */
         public void releaseResources() {
             if (!pendingUnits.isEmpty()) {
                 return;
             }
             releaseAllReservations();
+            releaseDefinition();
             try {
                 chunks.releaseAll();
             } catch (RuntimeException | LinkageError failure) {
@@ -2722,6 +2753,11 @@ public final class ServerProjectionRegistry {
                 if (stage == Stage.SETTLING) {
                     if (!settlementLoadedOnly) chunks.advance(work);
                     advanceSettlement(false);
+                    publishProgress();
+                    return;
+                }
+                if (stage == Stage.DEFINITION) {
+                    advanceStage();
                     publishProgress();
                     return;
                 }
@@ -2748,7 +2784,7 @@ public final class ServerProjectionRegistry {
             } catch (StackOverflowError failure) {
                 fail(Status.MALFORMED_BLUEPRINT, failure);
             } catch (IOException failure) {
-                fail(Status.PLACEMENT_FAILED, failure);
+                fail(rejectionStatus(failure), failure);
             } catch (RuntimeException | LinkageError failure) {
                 fail(rejectionStatus(failure), failure);
             }
@@ -2767,6 +2803,10 @@ public final class ServerProjectionRegistry {
 
         private void advanceStageOnce() throws IOException {
             switch (stage) {
+                case DEFINITION:
+                    if (!definition.isReady()) definition.advance();
+                    if (definition.isReady()) stage = Stage.PREFLIGHT;
+                    return;
                 case PREFLIGHT:
                     prepareSegment(PREFLIGHT_PER_TICK);
                     return;
@@ -3877,6 +3917,7 @@ public final class ServerProjectionRegistry {
             }
             stage = Stage.DONE;
             releaseAllReservations();
+            releaseDefinition();
             try {
                 // 成败按 **status** 判，相位只区分"放弃"：PARTIAL_ERROR / COMPLETE_WITH_SKIPS 不是
                 // 新的成败维度。按相位判会让一次 PLACEMENT_FAILED 的硬失败落成 DONE
@@ -3894,6 +3935,17 @@ public final class ServerProjectionRegistry {
             if (!aborted) {
                 reportQuietly(status, phase);
                 publishRefundObservations();
+            }
+        }
+
+        private void releaseDefinition() {
+            if (definition == null) return;
+            try {
+                definition.close();
+            } catch (IOException failure) {
+                QzArchitect.LOG.warn("Could not release BUILD definition index", failure);
+            } finally {
+                definition = null;
             }
         }
 
@@ -3983,6 +4035,7 @@ public final class ServerProjectionRegistry {
         /** 段级子相位 → 观测阶段（显式表；{@code DONE} 不是可观测阶段）。 */
         private static ProgressStage progressStageOf(Stage phase) {
             switch (phase) {
+                case DEFINITION:
                 case PREFLIGHT:
                     return ProgressStage.PREFLIGHT;
                 case APPLY:

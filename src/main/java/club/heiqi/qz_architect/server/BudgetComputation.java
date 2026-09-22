@@ -5,7 +5,8 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 
 import club.heiqi.qz_architect.QzArchitect;
-import club.heiqi.qz_architect.blueprint.model.Blueprint;
+import club.heiqi.qz_architect.blueprint.model.CellSource;
+import club.heiqi.qz_architect.blueprint.io.IndexedBlueprint;
 import club.heiqi.qz_architect.blueprint.model.TileEntityData;
 import club.heiqi.qz_architect.blueprint.placement.BlueprintStateCursor;
 import club.heiqi.qz_architect.blueprint.projection.BudgetSnapshot;
@@ -41,21 +42,29 @@ final class BudgetComputation {
     private final BudgetEnvironment.Snapshot snapshot;
     private final long generation;
     private boolean cancelled;
+    private IndexedBlueprint definition;
 
-    BudgetComputation(Projection projection, Blueprint blueprint, LegacyBlockStateAdapter states,
+    BudgetComputation(Projection projection, CellSource blueprint, LegacyBlockStateAdapter states,
         MinecraftTileEntityDataAdapter tileEntities, PlacementItemCostResolver costs,
         BudgetEnvironment environment, BudgetEnvironment.Snapshot snapshot) {
         this.projection = projection;
         this.transform = projection.getTransform();
-        this.cursor = new BlueprintStateCursor(blueprint);
+        BlueprintStateCursor checked = new BlueprintStateCursor(blueprint);
         this.states = states;
         this.tileEntities = tileEntities;
         this.costs = costs;
         this.environment = environment;
         this.snapshot = snapshot;
         this.generation = projection.getBudget().getGeneration();
-        if (cursor.getVolume() != projection.getBudget().getExpectedVolume()) {
+        if (checked.getVolume() != projection.getBudget().getExpectedVolume()) {
             throw new IllegalArgumentException("Budget volume does not match blueprint");
+        }
+        if (blueprint instanceof IndexedBlueprint) {
+            definition = ((IndexedBlueprint) blueprint).retain();
+            // 游标必须持有预算自己的租约，不能借用随后会关闭的 BUILD 句柄。
+            this.cursor = new BlueprintStateCursor(definition);
+        } else {
+            this.cursor = new BlueprintStateCursor(blueprint);
         }
     }
 
@@ -69,11 +78,14 @@ final class BudgetComputation {
 
     void cancel() {
         cancelled = true;
+        releaseDefinition();
     }
 
     boolean isDone() {
         BudgetSnapshot budget = projection.getBudget();
-        return cancelled || budget.getGeneration() != generation || budget.getStatus() != BudgetStatus.PARTIAL;
+        boolean done = cancelled || budget.getGeneration() != generation || budget.getStatus() != BudgetStatus.PARTIAL;
+        if (done) releaseDefinition();
+        return done;
     }
 
     /** @return 本片是否实际提交了预算进度或失败；保存与广播由注册表拥有。 */
@@ -85,6 +97,11 @@ final class BudgetComputation {
         long next = prefix;
         Map<MaterialKey, Long> contribution = new LinkedHashMap<MaterialKey, Long>();
         try {
+            // 定义尚未完成时只推进校验，绝不发布半份输入的预算或把未就绪当空 cell。
+            if (definition != null && !definition.isReady()) {
+                while (!definition.isReady() && work.tryStartCell()) definition.advance();
+                return false;
+            }
             int scanned = 0;
             while (next < cursor.getVolume() && scanned < CELLS_PER_SLICE && work.tryStartCell()) {
                 TileEntityData sourceData = cursor.getTileEntityData(next);
@@ -123,6 +140,19 @@ final class BudgetComputation {
                     + projection.getId() + " at source index " + next, failure);
             }
             return failed;
+        } finally {
+            isDone(); // 完成或世代失效时立即释放独立定义租约。
+        }
+    }
+
+    private void releaseDefinition() {
+        if (definition == null) return;
+        try {
+            definition.close();
+        } catch (IOException failure) {
+            QzArchitect.LOG.warn("Could not release budget definition index", failure);
+        } finally {
+            definition = null;
         }
     }
 }

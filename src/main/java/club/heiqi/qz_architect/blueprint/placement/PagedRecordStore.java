@@ -210,6 +210,7 @@ public final class PagedRecordStore<T> implements AutoCloseable {
         }
         closed = true;
         resident.clear();
+        spilledOffsets = new long[0];
 
         sink.close();
     }

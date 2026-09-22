@@ -26,6 +26,12 @@ import org.junit.Test;
 
 import club.heiqi.qz_architect.blueprint.capture.LegacyBlockStateEncoding;
 import club.heiqi.qz_architect.blueprint.io.QzbpCodec;
+import club.heiqi.qz_architect.blueprint.io.IndexedBlueprint;
+import club.heiqi.qz_architect.blueprint.io.IndexedBlueprintTest;
+import club.heiqi.qz_architect.blueprint.io.BlueprintDecodePolicy;
+import club.heiqi.qz_architect.blueprint.placement.PlacementBlueprints;
+import club.heiqi.qz_architect.blueprint.placement.PlacementSlot;
+import club.heiqi.qz_architect.integration.minecraft.TransformedPlacementCursor;
 import club.heiqi.qz_architect.blueprint.model.Blueprint;
 import club.heiqi.qz_architect.blueprint.model.BlueprintHeader;
 import club.heiqi.qz_architect.blueprint.model.BlueprintState;
@@ -95,6 +101,67 @@ public class BudgetComputationTest {
         GateStateTestBridge.restore(gates);
         copyRegistry(Block.blockRegistry, savedBlocks);
         copyRegistry(Item.itemRegistry, savedItems);
+    }
+
+    @Test
+    public void eagerAndIndexedHaveTheSameEffectiveTargets() throws Exception {
+        byte[] bytes = IndexedBlueprintTest.encodedCells(6, BLOCK_NAME);
+        Blueprint eager = PlacementBlueprints.decode(bytes);
+        try (IndexedBlueprint lazy = PlacementBlueprints.openBuild(bytes, BlueprintDecodePolicy.defaultPolicy())) {
+            org.junit.Assert.assertThrows(IllegalStateException.class, () -> lazy.getCell(0));
+            // 调用方修改原数组不能破坏已经交给来源的定义。
+            java.util.Arrays.fill(bytes, (byte) 0);
+            while (!lazy.isReady()) lazy.advance();
+            long content = 0;
+            for (OrthogonalTransform transform : new OrthogonalTransform[] {
+                OrthogonalTransform.identity(), OrthogonalTransform.quarterTurnY(), OrthogonalTransform.mirrorX()
+            }) {
+                TransformedPlacementCursor expected = new TransformedPlacementCursor(eager, transform,
+                    new LegacyBlockStateAdapter());
+                TransformedPlacementCursor actual = new TransformedPlacementCursor(lazy, transform,
+                    new LegacyBlockStateAdapter());
+                for (long i = expected.getVolume() - 1; i >= 0; i--) {
+                    PlacementSlot a = expected.get(i);
+                    PlacementSlot z = actual.get(i);
+                    assertEquals(a.isSupported(), z.isSupported());
+                    if (a.isSupported()) {
+                        assertEquals(a.getState(), z.getState());
+                        assertEquals(a.getTileEntityData(), z.getTileEntityData());
+                        if (!a.getState().isEmpty()) content++;
+                    }
+                }
+            }
+            assertTrue("确实比较了非空有效目标，不能只比较不支持/空气", content > 0);
+        }
+    }
+
+    @Test
+    public void indexedBudgetOwnsLeaseAndWaitsForValidationWithoutPublishingPrefix() throws Exception {
+        price(false, null);
+        Blueprint blueprint = blueprint(state(), state());
+        Projection projection = projection(blueprint);
+        BudgetEnvironment environment = new BudgetEnvironment();
+        begin(projection, environment, 2L);
+        club.heiqi.qz_architect.blueprint.io.IndexedBlueprint build =
+            club.heiqi.qz_architect.blueprint.placement.PlacementBlueprints.openBuild(projection.getQzbp(),
+                club.heiqi.qz_architect.blueprint.io.BlueprintDecodePolicy.defaultPolicy());
+        BudgetComputation budget = new BudgetComputation(projection, build, new LegacyBlockStateAdapter(),
+            new MinecraftTileEntityDataAdapter(), new PlacementItemCostResolver(), environment, environment.current());
+        try {
+            build.close(); // BUILD先结束，预算自己的游标仍须可用。
+            assertFalse(budget.step(PlacementJobTest.tickBudget()));
+            assertEquals(0L, projection.getBudget().getScannedPrefix());
+            assertEquals(BudgetStatus.PARTIAL, projection.getBudget().getStatus());
+            for (int i = 0; i < 32 && !budget.isDone(); i++) budget.step(PlacementJobTest.tickBudget());
+            assertEquals(BudgetStatus.VALID, projection.getBudget().getStatus());
+            assertEquals(2L, projection.getManifest().needOf(KEY));
+            Field definition = BudgetComputation.class.getDeclaredField("definition");
+            definition.setAccessible(true);
+            org.junit.Assert.assertNull(definition.get(budget));
+        } finally {
+            budget.cancel();
+            build.close();
+        }
     }
 
     /** 改变施工方向不改变预算身份和贡献，已算前缀可继续而不重复计价。 */
@@ -254,12 +321,12 @@ public class BudgetComputationTest {
         ServerProjectionRegistry registry = registry(directory);
         invoke(registry, "loadProjections", new Class<?>[0]);
         Projection loaded = projections(registry).get(Long.valueOf(1L));
-        invoke(registry, "activateBudget", new Class<?>[] { Projection.class, Blueprint.class }, loaded, blueprint);
+        invoke(registry, "activateBudget", new Class<?>[] { Projection.class, club.heiqi.qz_architect.blueprint.model.CellSource.class }, loaded, blueprint);
         assertEquals(completedGeneration + 1L, loaded.getBudget().getGeneration());
         assertEquals(BudgetStatus.PARTIAL, loaded.getBudget().getStatus());
         assertTrue(loaded.getManifest().isEmpty());
         long resumedGeneration = loaded.getBudget().getGeneration();
-        invoke(registry, "activateBudget", new Class<?>[] { Projection.class, Blueprint.class }, loaded, blueprint);
+        invoke(registry, "activateBudget", new Class<?>[] { Projection.class, club.heiqi.qz_architect.blueprint.model.CellSource.class }, loaded, blueprint);
         assertEquals("同会话再次主动检查不得反复重算", resumedGeneration, loaded.getBudget().getGeneration());
     }
 
@@ -297,7 +364,7 @@ public class BudgetComputationTest {
             invoke(registry, "loadProjections", new Class<?>[0]);
             Projection loaded = projections(registry).get(Long.valueOf(restored.getId()));
             long generation = loaded.getBudget().getGeneration();
-            invoke(registry, "activateBudget", new Class<?>[] { Projection.class, Blueprint.class }, loaded, null);
+            invoke(registry, "activateBudget", new Class<?>[] { Projection.class, club.heiqi.qz_architect.blueprint.model.CellSource.class }, loaded, null);
             assertEquals("可信 VALID(empty) 重启命中不重开世代", generation, loaded.getBudget().getGeneration());
             assertTrue("命中不建立扫描任务", budgets(registry).isEmpty());
         } finally {
@@ -316,7 +383,7 @@ public class BudgetComputationTest {
         File directory = Files.createTempDirectory("budget-independent").toFile();
         ServerProjectionRegistry registry = registry(directory);
         projections(registry).put(Long.valueOf(projection.getId()), projection);
-        invoke(registry, "activateBudget", new Class<?>[] { Projection.class, Blueprint.class }, projection, blueprint);
+        invoke(registry, "activateBudget", new Class<?>[] { Projection.class, club.heiqi.qz_architect.blueprint.model.CellSource.class }, projection, blueprint);
         assertEquals(previous + 1L, projection.getBudget().getGeneration());
         assertEquals(0L, projection.getBudget().getScannedPrefix());
         assertTrue("错身份不能混入旧贡献", projection.getManifest().isEmpty());
