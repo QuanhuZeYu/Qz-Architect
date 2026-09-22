@@ -2,9 +2,19 @@ package club.heiqi.qz_architect.integration.minecraft;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNull;
 
 import org.junit.Test;
 
+import club.heiqi.qz_architect.blueprint.capture.DenseBlueprintCellSource;
+import club.heiqi.qz_architect.blueprint.capture.LegacyBlockStateEncoding;
+import club.heiqi.qz_architect.blueprint.model.Blueprint;
+import club.heiqi.qz_architect.blueprint.model.BlueprintHeader;
+import club.heiqi.qz_architect.blueprint.model.BlueprintState;
+import club.heiqi.qz_architect.blueprint.model.ContentId;
+import club.heiqi.qz_architect.blueprint.model.SchemaRef;
+import club.heiqi.qz_architect.blueprint.transform.OrthogonalTransform;
 import net.minecraft.block.Block;
 import net.minecraft.block.material.Material;
 
@@ -17,6 +27,36 @@ import net.minecraft.block.material.Material;
  * 实机或带注册表的构建验证，见 {@link LegacyBlockStateAdapter} 与 {@link VanillaBlockCatalog} 类注释。
  */
 public class LegacyBlockStateAdapterTest {
+
+    @Test
+    public void unknownSchemasRemainUnsupportedThroughPlacementAndPreview() throws Exception {
+        BlueprintState legacy = LegacyBlockStateEncoding.opaque(ContentId.parse("minecraft:stone"), 0);
+        LegacyBlockStateAdapter adapter = new LegacyBlockStateAdapter();
+        // 内容 ID 和属性完全相同也不得把未知格式或未知版本解释成旧宿主状态。
+        for (SchemaRef schema : new SchemaRef[] {
+            new SchemaRef(ContentId.parse("test:foreign_state"), 0),
+            new SchemaRef(LegacyBlockStateEncoding.SCHEMA.getFormatId(), 1) }) {
+            BlueprintState state = BlueprintState.content(schema, legacy.getType(),
+                legacy.getPropertyKeys(), legacy.getPropertyValues());
+            assertNull(adapter.resolve(state));
+            assertNull(adapter.compositePartnerOffset(state));
+            assertNull(adapter.finiteGroupPartnerOffset(state));
+            assertFalse(adapter.isCanonicalGroupAnchor(state));
+            assertFalse(adapter.isCompatibleCompositePair(state, legacy));
+            assertFalse(adapter.isCompatibleCompositePair(legacy, state));
+            BlueprintHeader header = new BlueprintHeader(ContentId.parse("test:unknown"), "Unknown", 1, 1, 1);
+            DenseBlueprintCellSource cells = new DenseBlueprintCellSource(header, (x, y, z) -> state,
+                (x, y, z) -> null);
+            Blueprint blueprint = Blueprint.builder(header).append(cells.getCell(0)).build();
+            assertFalse(new TransformedPlacementCursor(blueprint, OrthogonalTransform.identity(), adapter)
+                .get(0).isSupported());
+            Blueprint preview = TransformedBlueprintMaterializer.materialize(blueprint,
+                OrthogonalTransform.identity(), adapter);
+            BlueprintState diagnostic = preview.getCell(0).getPaletteState(1);
+            assertFalse(diagnostic.isEmpty());
+            assertEquals(ContentId.parse("qz_architect:transform_unsupported"), diagnostic.getType());
+        }
+    }
 
     @Test
     public void exactCatalogDoesNotTreatArbitraryBlocksAsVanillaSubtypes() {

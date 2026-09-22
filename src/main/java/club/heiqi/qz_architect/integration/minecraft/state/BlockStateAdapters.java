@@ -128,6 +128,10 @@ public final class BlockStateAdapters {
         if (adapter == null) {
             return null;
         }
+        // 已接管内容 ID 的贡献者不支持此格式时，必须保留拒绝，不能视为无人接管。
+        if (!adapter.supportsSchema(state.getSchema())) {
+            return BlockStateAdapter.Result.unsupported();
+        }
         BlockStateAdapter.Result result = adapter.resolve(state);
         return result == null ? BlockStateAdapter.Result.unsupported() : result;
     }

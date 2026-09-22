@@ -1,6 +1,8 @@
 package club.heiqi.qz_architect.integration.minecraft;
 
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
@@ -11,9 +13,11 @@ import org.junit.FixMethodOrder;
 import org.junit.Test;
 import org.junit.runners.MethodSorters;
 
+import club.heiqi.qz_architect.blueprint.capture.LegacyBlockStateEncoding;
 import club.heiqi.qz_architect.blueprint.model.BlueprintState;
 import club.heiqi.qz_architect.blueprint.model.ContentId;
 import club.heiqi.qz_architect.blueprint.model.StateValue;
+import club.heiqi.qz_architect.blueprint.model.SchemaRef;
 import club.heiqi.qz_architect.integration.minecraft.state.BlockStateAdapter;
 import club.heiqi.qz_architect.integration.minecraft.state.BlockStateAdapters;
 
@@ -32,6 +36,7 @@ public class BlockStateAdaptersTest {
 
     private static BlueprintState state(String type) {
         return BlueprintState.content(
+            LegacyBlockStateEncoding.SCHEMA,
             ContentId.parse(type),
             new ContentId[0],
             new StateValue[0]);
@@ -79,6 +84,46 @@ public class BlockStateAdaptersTest {
         assertThrows(IllegalArgumentException.class, () -> BlockStateAdapters.resolve(null));
     }
 
+    @Test
+    public void eClaimedContentRequiresExplicitSchemaSupportBeforeResolve() throws Exception {
+        SchemaRef custom = new SchemaRef(ContentId.parse("test:plugin_format"), 3);
+        net.minecraft.block.Block block = new net.minecraft.block.Block(net.minecraft.block.material.Material.rock) {};
+        int[] calls = { 0 };
+        BlockStateAdapters.register(Collections.singletonList("test:schema_claimed"), new BlockStateAdapter() {
+            @Override
+            public boolean supportsSchema(SchemaRef schema) {
+                return custom.equals(schema);
+            }
+
+            @Override
+            public Result resolve(BlueprintState state) {
+                calls[0]++;
+                return Result.supported(block, 7);
+            }
+
+            @Override
+            public String id() {
+                return "test:schema_plugin";
+            }
+        });
+        LegacyBlockStateAdapter host = new LegacyBlockStateAdapter();
+        BlueprintState legacy = LegacyBlockStateEncoding.opaque(ContentId.parse("test:schema_claimed"), 0);
+        // 已有贡献者但格式不支持，不能调用其解析器，也不能回落到旧宿主。
+        assertFalse(BlockStateAdapters.resolveIfRegistered(legacy).isSupported());
+        assertNull(host.resolve(legacy));
+        assertEquals(0, calls[0]);
+        BlueprintState owned = BlueprintState.content(custom, legacy.getType(),
+            legacy.getPropertyKeys(), legacy.getPropertyValues());
+        LegacyBlockStateAdapter.ResolvedState resolved = host.resolve(owned);
+        assertSame(block, resolved.getBlock());
+        assertEquals(7, resolved.getMetadata());
+        assertEquals(1, calls[0]);
+        BlueprintState future = BlueprintState.content(new SchemaRef(custom.getFormatId(), 4),
+            owned.getType(), owned.getPropertyKeys(), owned.getPropertyValues());
+        assertNull(host.resolve(future));
+        assertEquals(1, calls[0]);
+    }
+
     /** 冻结必须关闭注册窗口；放在最后执行（{@code z} 前缀 + 名字序）。 */
     @Test
     public void zFreezeClosesTheRegistrationWindow() {
@@ -94,6 +139,11 @@ public class BlockStateAdaptersTest {
     }
 
     private static final class NamedAdapter implements BlockStateAdapter {
+
+        @Override
+        public boolean supportsSchema(SchemaRef schema) {
+            return LegacyBlockStateEncoding.SCHEMA.equals(schema);
+        }
 
         private final String name;
         private final boolean supported;

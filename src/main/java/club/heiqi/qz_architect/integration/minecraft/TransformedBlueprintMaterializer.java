@@ -8,6 +8,7 @@ import club.heiqi.qz_architect.blueprint.model.BlueprintHeader;
 import club.heiqi.qz_architect.blueprint.model.BlueprintState;
 import club.heiqi.qz_architect.blueprint.model.ContentId;
 import club.heiqi.qz_architect.blueprint.model.StateValue;
+import club.heiqi.qz_architect.blueprint.model.SchemaRef;
 import club.heiqi.qz_architect.blueprint.model.TileEntityData;
 import club.heiqi.qz_architect.blueprint.transform.OrthogonalTransform;
 import club.heiqi.qz_architect.blueprint.transform.TransformedDimensions;
@@ -17,6 +18,7 @@ import club.heiqi.qz_architect.blueprint.placement.PlacementSlot;
 public final class TransformedBlueprintMaterializer {
 
     private static final BlueprintState UNSUPPORTED = BlueprintState.content(
+        new SchemaRef(ContentId.parse("qz_architect:preview_diagnostic"), 0),
         ContentId.parse("qz_architect:transform_unsupported"),
         new ContentId[0],
         new StateValue[0]);

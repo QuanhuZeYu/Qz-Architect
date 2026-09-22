@@ -27,6 +27,7 @@ import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
 
+import club.heiqi.qz_architect.blueprint.capture.LegacyBlockStateEncoding;
 import club.heiqi.qz_architect.blueprint.io.QzbpCodec;
 import club.heiqi.qz_architect.blueprint.model.Blueprint;
 import club.heiqi.qz_architect.blueprint.model.BlueprintHeader;
@@ -1994,7 +1995,7 @@ public class PlacementPlatformWiringTest {
      */
     private static byte[] unresolvableQzbp() throws Exception {
         BlueprintHeader header = new BlueprintHeader(ContentId.parse("test:invalid_target"), "invalid", 1, 1, 1);
-        BlueprintState state = BlueprintState.content(ContentId.parse("test:invalid_target"),
+        BlueprintState state = BlueprintState.content(LegacyBlockStateEncoding.SCHEMA, ContentId.parse("test:invalid_target"),
             new ContentId[0], new club.heiqi.qz_architect.blueprint.model.StateValue[0]);
         PaletteIdVolume.Builder ids = new PaletteIdVolume.Builder(CubicCell.VOLUME, 2);
         for (int i = 0; i < CubicCell.VOLUME; i++) ids.append(i == 0 ? 1 : 0);

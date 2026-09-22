@@ -3,7 +3,7 @@ package club.heiqi.qz_architect.blueprint.model;
 import java.util.Arrays;
 import java.util.Objects;
 
-/** Empty space or a typed, canonically ordered content state. */
+/** 明确空状态或带格式身份、属性规范排序的不可变内容状态。 */
 public final class BlueprintState {
 
     public enum Kind {
@@ -14,6 +14,8 @@ public final class BlueprintState {
     private static final BlueprintState EMPTY = new BlueprintState();
 
     private final Kind kind;
+    // 状态是内容格式的唯一真源；未来内容外壳应从状态派生，不再复制 schema。
+    private final SchemaRef schema;
     private final ContentId type;
     private final ContentId[] propertyKeys;
     private final StateValue[] propertyValues;
@@ -21,14 +23,16 @@ public final class BlueprintState {
 
     private BlueprintState() {
         kind = Kind.EMPTY;
+        schema = null;
         type = null;
         propertyKeys = new ContentId[0];
         propertyValues = new StateValue[0];
         hashCode = 1;
     }
 
-    private BlueprintState(ContentId type, ContentId[] propertyKeys, StateValue[] propertyValues) {
+    private BlueprintState(SchemaRef schema, ContentId type, ContentId[] propertyKeys, StateValue[] propertyValues) {
         this.kind = Kind.CONTENT;
+        this.schema = Objects.requireNonNull(schema, "schema");
         this.type = Objects.requireNonNull(type, "type");
         Objects.requireNonNull(propertyKeys, "propertyKeys");
         Objects.requireNonNull(propertyValues, "propertyValues");
@@ -48,7 +52,8 @@ public final class BlueprintState {
             previous = key;
         }
 
-        int result = 31 + type.hashCode();
+        int result = 31 + schema.hashCode();
+        result = 31 * result + type.hashCode();
         result = 31 * result + Arrays.hashCode(this.propertyKeys);
         result = 31 * result + Arrays.hashCode(this.propertyValues);
         hashCode = result;
@@ -58,8 +63,8 @@ public final class BlueprintState {
         return EMPTY;
     }
 
-    public static BlueprintState content(ContentId type, ContentId[] propertyKeys, StateValue[] propertyValues) {
-        return new BlueprintState(type, propertyKeys, propertyValues);
+    public static BlueprintState content(SchemaRef schema, ContentId type, ContentId[] propertyKeys, StateValue[] propertyValues) {
+        return new BlueprintState(schema, type, propertyKeys, propertyValues);
     }
 
     public Kind getKind() {
@@ -68,6 +73,11 @@ public final class BlueprintState {
 
     public boolean isEmpty() {
         return kind == Kind.EMPTY;
+    }
+
+    public SchemaRef getSchema() {
+        requireContent();
+        return schema;
     }
 
     public ContentId getType() {
@@ -105,6 +115,7 @@ public final class BlueprintState {
         }
         BlueprintState that = (BlueprintState) other;
         return kind == that.kind
+            && Objects.equals(schema, that.schema)
             && Objects.equals(type, that.type)
             && Arrays.equals(propertyKeys, that.propertyKeys)
             && Arrays.equals(propertyValues, that.propertyValues);
@@ -117,7 +128,7 @@ public final class BlueprintState {
 
     @Override
     public String toString() {
-        return isEmpty() ? "EMPTY" : "CONTENT(" + type + ", properties=" + propertyKeys.length + ')';
+        return isEmpty() ? "EMPTY" : "CONTENT(" + type + ", schema=" + schema + ", properties=" + propertyKeys.length + ')';
     }
 
     private void requireContent() {

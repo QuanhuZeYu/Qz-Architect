@@ -147,7 +147,7 @@ public final class LegacyBlockStateAdapter implements PlacementStateResolver {
      * 的兜底槽位留给第三方（本类不占用它，避免"原版必须先注册才能工作"的隐式依赖）。</p>
      *
      * @param state 蓝图状态；空态解析为空气
-     * @return 解析结果；注册表里的插件明确不支持时为 {@code null}
+     * @return 解析结果；插件或旧宿主不支持内容格式时为 {@code null}
      * @throws IOException 状态损坏，或没有插件接管且原版语义不成立
      */
     public ResolvedState resolve(BlueprintState state) throws IOException {
@@ -160,6 +160,9 @@ public final class LegacyBlockStateAdapter implements PlacementStateResolver {
                     : null;
             }
         }
+        if (!state.isEmpty() && !LegacyBlockStateEncoding.SCHEMA.equals(state.getSchema())) {
+            return null;
+        }
         return resolveVanilla(state);
     }
 
@@ -168,6 +171,10 @@ public final class LegacyBlockStateAdapter implements PlacementStateResolver {
         Objects.requireNonNull(state, "state");
         if (state.isEmpty()) {
             return new ResolvedState(Blocks.air, 0);
+        }
+        // 所有旧宿主解释共用门禁；公开 resolve 在进入此处前已优先查询插件。
+        if (!LegacyBlockStateEncoding.SCHEMA.equals(state.getSchema())) {
+            throw new IOException("Unsupported legacy state schema: " + state.getSchema());
         }
         StateValue metadataValue = property(state, LegacyBlockStateEncoding.LEGACY_METADATA);
         StateValue opaqueValue = property(state, LegacyBlockStateEncoding.ORIENTATION_OPAQUE);
@@ -210,7 +217,7 @@ public final class LegacyBlockStateAdapter implements PlacementStateResolver {
      * （朝向、轴、连接位等），而插件接管的内容 ID 是否带这些属性、如何变换，本类无从得知。
      * 因此插件提供的状态若没有原版语义，会在变换后落到"不可表达"（fail-closed、如实计数），
      * <b>不会</b>被错误地旋转成一个语义不同的方块。插件若要参与变换，需自行提供语义属性
-     * （见 {@code LegacyBlockStateEncoding} 的键集）——这是本层当前的明确边界。</p>
+     * 并声明 {@code LegacyBlockStateEncoding.SCHEMA} 的格式与版本——这是本层当前的明确边界。</p>
      */
     public TransformResult transform(
         BlueprintState state,
@@ -220,6 +227,9 @@ public final class LegacyBlockStateAdapter implements PlacementStateResolver {
         Objects.requireNonNull(transform, "transform");
         if (state.isEmpty()) {
             return TransformResult.supported(state, tileEntityData);
+        }
+        if (!LegacyBlockStateEncoding.SCHEMA.equals(state.getSchema())) {
+            return TransformResult.unsupported();
         }
         StateValue opaque = property(state, LegacyBlockStateEncoding.ORIENTATION_OPAQUE);
         if (opaque == null || opaque.getKind() != StateValue.Kind.BOOLEAN) {
@@ -277,7 +287,8 @@ public final class LegacyBlockStateAdapter implements PlacementStateResolver {
     }
 
     public int[] compositePartnerOffset(BlueprintState state) throws IOException {
-        if (state.isEmpty()) return null;
+        // 关系未知不等于空内容；游标继续交给 transform 报告该格不可表达。
+        if (state.isEmpty() || !LegacyBlockStateEncoding.SCHEMA.equals(state.getSchema())) return null;
         ResolvedState resolved = resolveVanilla(state);
         VanillaBlockCatalog.Kind kind = VanillaBlockCatalog.kindOf(resolved.getBlock());
         if (kind == VanillaBlockCatalog.Kind.DOOR || kind == VanillaBlockCatalog.Kind.DOUBLE_PLANT) {
@@ -328,7 +339,7 @@ public final class LegacyBlockStateAdapter implements PlacementStateResolver {
      * @return 目标局部坐标下的伙伴偏移（源坐标下，尚未变换）；非白名单成员返回 null
      */
     public int[] finiteGroupPartnerOffset(BlueprintState state) throws IOException {
-        if (state.isEmpty()) {
+        if (state.isEmpty() || !LegacyBlockStateEncoding.SCHEMA.equals(state.getSchema())) {
             return null;
         }
         ResolvedState resolved = resolveVanilla(state);
@@ -348,13 +359,18 @@ public final class LegacyBlockStateAdapter implements PlacementStateResolver {
      * 它折进组描述，核心不直接调用平台的私有静态方法）。</p>
      */
     public boolean isCanonicalGroupAnchor(BlueprintState state) throws IOException {
-        if (state.isEmpty()) {
+        if (state.isEmpty() || !LegacyBlockStateEncoding.SCHEMA.equals(state.getSchema())) {
             return false;
         }
         return (resolveVanilla(state).getMetadata() & 8) == 0;
     }
 
     public boolean isCompatibleCompositePair(BlueprintState first, BlueprintState second) throws IOException {
+        if (first.isEmpty() || second.isEmpty()
+            || !LegacyBlockStateEncoding.SCHEMA.equals(first.getSchema())
+            || !LegacyBlockStateEncoding.SCHEMA.equals(second.getSchema())) {
+            return false;
+        }
         ResolvedState firstResolved = resolveVanilla(first);
         ResolvedState secondResolved = resolveVanilla(second);
         VanillaBlockCatalog.Kind firstKind = VanillaBlockCatalog.kindOf(firstResolved.getBlock());
@@ -644,7 +660,7 @@ public final class LegacyBlockStateAdapter implements PlacementStateResolver {
                 }
             }
         }
-        BlueprintState transformed = BlueprintState.content(state.getType(), keys, values);
+        BlueprintState transformed = BlueprintState.content(state.getSchema(), state.getType(), keys, values);
         StateValue upright = property(transformed, LegacyBlockStateEncoding.UPRIGHT);
         if (upright != null) {
             StateValue.Direction vertical = upright.getDirection();

@@ -10,6 +10,7 @@ import java.util.Arrays;
 
 import org.junit.Test;
 
+import club.heiqi.qz_architect.blueprint.capture.LegacyBlockStateEncoding;
 import club.heiqi.qz_architect.blueprint.model.Blueprint;
 import club.heiqi.qz_architect.blueprint.model.BlueprintHeader;
 import club.heiqi.qz_architect.blueprint.model.BlueprintState;
@@ -154,6 +155,7 @@ public class QzbpDecodeHardeningTest {
 
     private static CubicCell cell(TileEntityData data) {
         BlueprintState state = BlueprintState.content(
+            LegacyBlockStateEncoding.SCHEMA,
             ContentId.parse("test:block"),
             new ContentId[0],
             new StateValue[0]);

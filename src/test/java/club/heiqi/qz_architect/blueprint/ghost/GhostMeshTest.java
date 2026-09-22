@@ -9,6 +9,7 @@ import java.util.BitSet;
 
 import org.junit.Test;
 
+import club.heiqi.qz_architect.blueprint.capture.LegacyBlockStateEncoding;
 import club.heiqi.qz_architect.blueprint.model.Blueprint;
 import club.heiqi.qz_architect.blueprint.model.BlueprintHeader;
 import club.heiqi.qz_architect.blueprint.model.BlueprintState;
@@ -66,6 +67,7 @@ public class GhostMeshTest {
     @Test
     public void cellCompilerExcludesPaddingAndPreservesUnsupportedSlots() {
         BlueprintState state = BlueprintState.content(
+            LegacyBlockStateEncoding.SCHEMA,
             ContentId.parse("test:block"), new ContentId[0], new StateValue[0]);
         Blueprint blueprint = Blueprint.builder(new BlueprintHeader(ContentId.parse("test:ghost"), "Ghost", 17, 1, 1))
             .append(cellWith(state))

@@ -10,6 +10,8 @@ import static org.junit.Assert.assertTrue;
 
 import org.junit.Test;
 
+import club.heiqi.qz_architect.blueprint.capture.LegacyBlockStateEncoding;
+
 public class BlueprintModelTest {
 
     @Test
@@ -88,8 +90,9 @@ public class BlueprintModelTest {
         ContentId second = ContentId.parse("test:b");
         ContentId[] keys = { first, second };
         StateValue[] values = { StateValue.booleanValue(true), StateValue.integer(7) };
-        BlueprintState state = BlueprintState.content(type, keys, values);
+        BlueprintState state = BlueprintState.content(LegacyBlockStateEncoding.SCHEMA, type, keys, values);
         BlueprintState equal = BlueprintState.content(
+            LegacyBlockStateEncoding.SCHEMA,
             ContentId.parse("test:block"),
             new ContentId[] { ContentId.parse("test:a"), ContentId.parse("test:b") },
             new StateValue[] { StateValue.booleanValue(true), StateValue.integer(7) });
@@ -113,13 +116,13 @@ public class BlueprintModelTest {
 
         assertThrows(
             IllegalArgumentException.class,
-            () -> BlueprintState.content(type, new ContentId[] { second, first }, values));
+            () -> BlueprintState.content(LegacyBlockStateEncoding.SCHEMA, type, new ContentId[] { second, first }, values));
         assertThrows(
             IllegalArgumentException.class,
-            () -> BlueprintState.content(type, new ContentId[] { first, first }, values));
+            () -> BlueprintState.content(LegacyBlockStateEncoding.SCHEMA, type, new ContentId[] { first, first }, values));
         assertThrows(
             IllegalArgumentException.class,
-            () -> BlueprintState.content(type, new ContentId[] { first }, values));
+            () -> BlueprintState.content(LegacyBlockStateEncoding.SCHEMA, type, new ContentId[] { first }, values));
     }
 
     @Test
@@ -298,6 +301,7 @@ public class BlueprintModelTest {
 
     private static BlueprintState state(String path) {
         return BlueprintState.content(
+            LegacyBlockStateEncoding.SCHEMA,
             ContentId.parse("test:" + path),
             new ContentId[0],
             new StateValue[0]);

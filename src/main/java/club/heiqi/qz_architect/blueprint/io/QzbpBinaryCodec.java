@@ -19,6 +19,7 @@ import club.heiqi.qz_architect.blueprint.model.ContentId;
 import club.heiqi.qz_architect.blueprint.model.CubicCell;
 import club.heiqi.qz_architect.blueprint.model.PaletteIdVolume;
 import club.heiqi.qz_architect.blueprint.model.StateValue;
+import club.heiqi.qz_architect.blueprint.model.SchemaRef;
 import club.heiqi.qz_architect.blueprint.model.TileEntityData;
 
 /** Deterministic object and streaming codec for the current QZBP v3 wire. */
@@ -198,10 +199,17 @@ public final class QzbpBinaryCodec {
         }
     }
 
+    /**
+     * 唯一现行状态体布局：schema 格式 ID 字符串、非负 int 范围的 VarUInt63 语义版本、
+     * 内容 ID 字符串、属性数及按键严格递增的属性。空态只有隐式调色板槽位 0，没有状态体。
+     * 完整、流式与索引路径共用此布局；schema 字符串和其他字符串共用解码预算。
+     */
     private static void writeState(OutputStream output, BlueprintState state) throws IOException {
         if (state == null || state.isEmpty()) {
             throw new BlueprintFormatException("Only content states may have a QZBP state body");
         }
+        writeString(output, state.getSchema().getFormatId().toString());
+        VarInts.writeVarUInt63(output, state.getSchema().getVersion());
         writeString(output, state.getType().toString());
         VarInts.writeVarUInt63(output, state.getPropertyCount());
         ContentId previous = null;
@@ -331,6 +339,13 @@ public final class QzbpBinaryCodec {
     }
 
     private static BlueprintState readState(InputStream input, DecodeContext context) throws IOException {
+        ContentId formatId = parseContentId(readString(input, context), "state schema ContentId");
+        long schemaVersion = VarInts.readVarUInt63(input);
+        // 缩窄到模型版本之前校验，避免溢出值伪装为合法版本。
+        if (schemaVersion > Integer.MAX_VALUE) {
+            throw new BlueprintFormatException("State schema version exceeds non-negative integer range");
+        }
+        SchemaRef schema = new SchemaRef(formatId, (int) schemaVersion);
         ContentId type = parseContentId(readString(input, context), "state ContentId");
         long propertyCountValue = VarInts.readVarUInt63(input);
         context.consumeProperties(propertyCountValue);
@@ -351,7 +366,7 @@ public final class QzbpBinaryCodec {
             previous = key;
         }
         try {
-            return BlueprintState.content(type, keys, values);
+            return BlueprintState.content(schema, type, keys, values);
         } catch (IllegalArgumentException exception) {
             throw new BlueprintFormatException("Invalid content state", exception);
         }

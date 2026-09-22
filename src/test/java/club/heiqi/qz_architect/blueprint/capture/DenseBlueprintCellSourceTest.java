@@ -117,7 +117,7 @@ public class DenseBlueprintCellSourceTest {
     }
 
     private static BlueprintState state(String id) {
-        return BlueprintState.content(ContentId.parse(id), new ContentId[0], new StateValue[0]);
+        return BlueprintState.content(LegacyBlockStateEncoding.SCHEMA, ContentId.parse(id), new ContentId[0], new StateValue[0]);
     }
 
     private static void assertCoordinates(long[] actual, long x, long y, long z) {

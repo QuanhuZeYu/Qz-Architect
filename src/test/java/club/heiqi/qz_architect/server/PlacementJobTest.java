@@ -24,6 +24,7 @@ import java.util.UUID;
 
 import org.junit.Test;
 
+import club.heiqi.qz_architect.blueprint.capture.LegacyBlockStateEncoding;
 import club.heiqi.qz_architect.blueprint.io.QzbpCodec;
 import club.heiqi.qz_architect.blueprint.job.BlueprintJobStage;
 import club.heiqi.qz_architect.blueprint.model.Blueprint;
@@ -860,7 +861,7 @@ public class PlacementJobTest {
         // 调度公平性以明确失败作为预算获服务的证据，不依赖原版注册表，也不改写内容常量。
         // 旧夹具用 Unsafe 临时改写 static final Blocks.air，恢复字段不能保证已折叠的读取失效；
         // 为隔离这种全局身份污染风险，直接使用缺少宿主语义的内容。
-        BlueprintState unsupported = BlueprintState.content(ContentId.parse("qz_architect:scheduler_unsupported"),
+        BlueprintState unsupported = BlueprintState.content(LegacyBlockStateEncoding.SCHEMA, ContentId.parse("qz_architect:scheduler_unsupported"),
             new ContentId[0], new club.heiqi.qz_architect.blueprint.model.StateValue[0]);
         Blueprint blueprint = Blueprint.builder(header(1)).append(
             new CubicCell(new BlueprintState[] { BlueprintState.empty(), unsupported }, ids.freeze())).build();
@@ -2168,7 +2169,7 @@ public class PlacementJobTest {
             if (firstSlotHasContent && index == 0L) {
                 // 非 force 模式下只有非空格才算「可放置内容」；解析交给注入的假解析器，不碰注册表
                 return PlacementSlot.supported(
-                    BlueprintState.content(ContentId.parse("qz_architect:probe"), new ContentId[0],
+                    BlueprintState.content(LegacyBlockStateEncoding.SCHEMA, ContentId.parse("qz_architect:probe"), new ContentId[0],
                         new club.heiqi.qz_architect.blueprint.model.StateValue[0]),
                     null);
             }
@@ -2236,7 +2237,7 @@ public class PlacementJobTest {
             // 于是断言只落在组本身（写了几格、收几次费）。
             if (offsets.containsKey(Long.valueOf(index))) {
                 return PlacementSlot.supported(
-                    BlueprintState.content(ContentId.parse("qz_architect:group_probe"), new ContentId[0],
+                    BlueprintState.content(LegacyBlockStateEncoding.SCHEMA, ContentId.parse("qz_architect:group_probe"), new ContentId[0],
                         new club.heiqi.qz_architect.blueprint.model.StateValue[0]),
                     null);
             }

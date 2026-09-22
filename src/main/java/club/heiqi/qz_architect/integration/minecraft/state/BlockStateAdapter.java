@@ -3,6 +3,7 @@ package club.heiqi.qz_architect.integration.minecraft.state;
 import java.io.IOException;
 
 import club.heiqi.qz_architect.blueprint.model.BlueprintState;
+import club.heiqi.qz_architect.blueprint.model.SchemaRef;
 import net.minecraft.block.Block;
 
 /**
@@ -13,9 +14,9 @@ import net.minecraft.block.Block;
  * 也是捕获能否读懂世界的入口。</p>
  *
  * <p><b>为什么是插件</b>：用户 2026-09-17 裁定「模组方块使用类似插件注入的通道，可以无上限添加适配；
- * 可能框架需要重构成插件形式，原版的也做成插件；尽可能多的动态化」。因此原版适配只是
- * {@link BlockStateAdapters} 里的<b>兜底贡献者</b>，与第三方插件走同一条注册与查询路径——
- * 它不再享有"写死在核心类里"的隐藏特权。</p>
+ * 可能框架需要重构成插件形式，原版的也做成插件；尽可能多的动态化」。当前先查询
+ * {@link BlockStateAdapters} 的显式贡献者，无人接管时才进入旧宿主解析；
+ * 原版贡献者统一注册仍是后续迁移目标。</p>
  *
  * <p><b>实现要求</b>：无状态、可重入、对同一输入结论稳定。不确定时必须返回
  * {@link Result#unsupported()}，让上层按"未适配"如实计数与回报——猜一个近似方块放下去是数据损坏，
@@ -25,12 +26,17 @@ public interface BlockStateAdapter extends club.heiqi.qz_architect.blueprint.ada
 
     /**
      * 把状态翻译为"可放置"或"不支持"。
+     * 插件须明确校验 {@link BlueprintState#getSchema()} 的格式与版本，只解释自身支持的语义；
+     * 按内容 ID 被选中不代表支持任意格式。插件先于旧宿主 schema 守卫执行，因此可支持自有格式。
      *
      * @param state 待翻译的蓝图状态（调用方已过滤空态）
      * @return 支持时给出方块与 metadata；不支持时明确为空
      * @throws IOException 状态本身损坏（属性缺失、取值非法、注册表里查不到等）
      */
     Result resolve(BlueprintState state) throws IOException;
+
+    /** 明确声明支持的格式及语义版本；注册表在调用 resolve 前检查，不支持时不回落旧宿主。 */
+    boolean supportsSchema(SchemaRef schema);
 
     /**
      * 适配器的稳定标识：用于诊断输出与重复注册报错。

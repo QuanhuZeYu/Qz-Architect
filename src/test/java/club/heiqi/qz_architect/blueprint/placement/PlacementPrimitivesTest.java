@@ -9,6 +9,7 @@ import java.util.Arrays;
 
 import org.junit.Test;
 
+import club.heiqi.qz_architect.blueprint.capture.LegacyBlockStateEncoding;
 import club.heiqi.qz_architect.blueprint.io.BlueprintFormatException;
 import club.heiqi.qz_architect.blueprint.io.QzbpCodec;
 import club.heiqi.qz_architect.blueprint.model.Blueprint;
@@ -118,6 +119,7 @@ public class PlacementPrimitivesTest {
 
     private static BlueprintState state(String path) {
         return BlueprintState.content(
+            LegacyBlockStateEncoding.SCHEMA,
             ContentId.parse("test:" + path),
             new ContentId[0],
             new StateValue[0]);

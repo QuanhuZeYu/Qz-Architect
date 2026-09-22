@@ -232,7 +232,7 @@ public class BudgetComputationTest {
     @Test
     public void unsupportedAndCostErrorsFailWithoutPublishingAnIncompleteTotal() throws Exception {
         price(false, BudgetComputationTest::slowCost);
-        Blueprint broken = blueprint(state(), BlueprintState.content(ContentId.parse("budget_test:unsupported"),
+        Blueprint broken = blueprint(state(), BlueprintState.content(LegacyBlockStateEncoding.SCHEMA, ContentId.parse("budget_test:unsupported"),
             new ContentId[0], new club.heiqi.qz_architect.blueprint.model.StateValue[0]));
         Projection projection = projection(broken);
         BudgetEnvironment environment = new BudgetEnvironment();

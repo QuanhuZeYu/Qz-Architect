@@ -8,6 +8,7 @@ import java.util.Collections;
 
 import org.junit.Test;
 
+import club.heiqi.qz_architect.blueprint.capture.LegacyBlockStateEncoding;
 import club.heiqi.qz_architect.blueprint.model.BlueprintState;
 import club.heiqi.qz_architect.blueprint.model.ContentId;
 import club.heiqi.qz_architect.blueprint.model.StateValue;
@@ -20,7 +21,7 @@ import club.heiqi.qz_architect.blueprint.model.StateValue;
 public class GhostModelResolversTest {
 
     private static BlueprintState state(String type) {
-        return BlueprintState.content(ContentId.parse(type), new ContentId[0], new StateValue[0]);
+        return BlueprintState.content(LegacyBlockStateEncoding.SCHEMA, ContentId.parse(type), new ContentId[0], new StateValue[0]);
     }
 
     @Test
