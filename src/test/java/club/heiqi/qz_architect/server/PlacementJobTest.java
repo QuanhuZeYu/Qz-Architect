@@ -51,6 +51,7 @@ import club.heiqi.qz_architect.integration.minecraft.MaterialIdentities;
 import club.heiqi.qz_architect.integration.minecraft.MaterialRequirements;
 import club.heiqi.qz_architect.integration.minecraft.RequiredItemStack;
 import club.heiqi.qz_architect.integration.minecraft.MinecraftTileEntityDataAdapter;
+import club.heiqi.qz_architect.integration.minecraft.MinecraftPlacementWorldBridge;
 import club.heiqi.qz_architect.integration.minecraft.PlacementModeAdapter;
 import club.heiqi.qz_architect.integration.minecraft.PlacementModeAdapter.Escrow;
 import club.heiqi.qz_architect.integration.minecraft.PlacementModeAdapter.InventoryVerdict;
@@ -60,6 +61,7 @@ import club.heiqi.qz_architect.integration.minecraft.PlacementModeAdapterFactory
 import club.heiqi.qz_architect.integration.minecraft.PlacementStateResolver;
 import club.heiqi.qz_architect.integration.minecraft.TransformedPlacementCursor;
 import club.heiqi.qz_architect.blueprint.projection.MaterialBuffer;
+import club.heiqi.qz_architect.blueprint.projection.BudgetStatus;
 import club.heiqi.qz_architect.blueprint.projection.MaterialKey;
 import club.heiqi.qz_architect.blueprint.projection.Projection;
 import club.heiqi.qz_architect.blueprint.projection.UnitChargeReceipt;
@@ -127,6 +129,63 @@ import sun.misc.Unsafe;
  * 网络层的同一个端口，因此「作业报了什么终态」被真实覆盖，「这一帧怎么编码上线」不在本类覆盖面内。</p>
  */
 public class PlacementJobTest {
+
+    /** 搬迁逐格比较不能扩大活世界读取范围，精确与仅检查 TE 存在的分支都应短路。 */
+    @Test
+    public void placementWorldBridgeShortCircuitsUnreadWorldFields() throws Exception {
+        ShellWorld world = world(0, new File("."));
+        ResolvedState target = new ResolvedState(SHELL_BLOCK, 1);
+        MinecraftPlacementWorldBridge bridge = new MinecraftPlacementWorldBridge(
+            world, state -> target, new MinecraftTileEntityDataAdapter(), FAKE_IDENTITY);
+        Block other = shell(ShellBlock.class);
+        world.tileEntityReadFailure = new AssertionError("状态不匹配时不得读取 TE");
+        for (boolean exact : new boolean[] { false, true }) {
+            world.blocks.put("0,64,0", other);
+            world.forbidMetadataRead = true;
+            bridge.clearObservation();
+            assertFalse(bridge.matches(0, 64, 0, target, null, exact));
+            assertSame(other, bridge.observedBlock());
+            assertFalse("短路时不得声称已经读取 metadata", bridge.observedMetadataKnown());
+
+            world.blocks.put("0,64,0", SHELL_BLOCK);
+            world.forbidMetadataRead = false;
+            world.metadata.put("0,64,0", Integer.valueOf(0));
+            bridge.clearObservation();
+            assertFalse(bridge.matches(0, 64, 0, target, null, exact));
+            assertSame(SHELL_BLOCK, bridge.observedBlock());
+            assertTrue(bridge.observedMetadataKnown());
+            assertEquals(0, bridge.observedMetadata());
+        }
+    }
+
+    /** 收尾清空只丢弃观察，不得重新读世界，也不能让下一格继承上一格的 metadata。 */
+    @Test
+    public void placementWorldBridgeClearsObservationWithoutReadingWorld() throws Exception {
+        ShellWorld world = world(0, new File("."));
+        ResolvedState target = new ResolvedState(SHELL_BLOCK, 1);
+        MinecraftPlacementWorldBridge bridge = new MinecraftPlacementWorldBridge(
+            world, state -> target, new MinecraftTileEntityDataAdapter(), FAKE_IDENTITY);
+        world.blocks.put("0,64,0", SHELL_BLOCK);
+        world.metadata.put("0,64,0", Integer.valueOf(1));
+        assertTrue(bridge.matches(0, 64, 0, target, null, true));
+        assertSame(SHELL_BLOCK, bridge.observedBlock());
+        assertTrue(bridge.observedMetadataKnown());
+        assertEquals(1, bridge.observedMetadata());
+
+        world.forbidBlockRead = true;
+        world.forbidMetadataRead = true;
+        world.tileEntityReadFailure = new AssertionError("清空观察不得读取 TE");
+        bridge.clearObservation();
+        assertNull(bridge.observedBlock());
+        assertFalse(bridge.observedMetadataKnown());
+
+        world.forbidBlockRead = false;
+        Block other = shell(ShellBlock.class);
+        world.blocks.put("1,64,0", other);
+        assertFalse(bridge.matches(1, 64, 0, target, null, true));
+        assertSame(other, bridge.observedBlock());
+        assertFalse("下一格未读 metadata，上一格的值不能作为已知事实", bridge.observedMetadataKnown());
+    }
 
     @Test
     public void indexedDefinitionRejectsTailAndCumulativeLimitBeforeAnyWorldWrite() throws Exception {
@@ -796,10 +855,15 @@ public class PlacementJobTest {
         Map<Long, Projection> projections = (Map<Long, Projection>) readField(registry, "projections");
         projections.put(firstProjection.getId(), firstProjection);
         projections.put(secondProjection.getId(), secondProjection);
-        PaletteIdVolume.Builder ids = new PaletteIdVolume.Builder(CubicCell.VOLUME, 1);
-        for (int i = 0; i < CubicCell.VOLUME; i++) ids.append(0);
+        PaletteIdVolume.Builder ids = new PaletteIdVolume.Builder(CubicCell.VOLUME, 2);
+        for (int i = 0; i < CubicCell.VOLUME; i++) ids.append(i == 0 ? 1 : 0);
+        // 调度公平性以明确失败作为预算获服务的证据，不依赖原版注册表，也不改写内容常量。
+        // 旧夹具用 Unsafe 临时改写 static final Blocks.air，恢复字段不能保证已折叠的读取失效；
+        // 为隔离这种全局身份污染风险，直接使用缺少宿主语义的内容。
+        BlueprintState unsupported = BlueprintState.content(ContentId.parse("qz_architect:scheduler_unsupported"),
+            new ContentId[0], new club.heiqi.qz_architect.blueprint.model.StateValue[0]);
         Blueprint blueprint = Blueprint.builder(header(1)).append(
-            new CubicCell(new BlueprintState[] { BlueprintState.empty() }, ids.freeze())).build();
+            new CubicCell(new BlueprintState[] { BlueprintState.empty(), unsupported }, ids.freeze())).build();
         Projection budgetProjection = projection(103L, true, allAirBlueprint(1));
         BudgetEnvironment environment = new BudgetEnvironment();
         BudgetEnvironment.Snapshot snapshot = environment.current();
@@ -812,23 +876,17 @@ public class PlacementJobTest {
         int[] accesses = { 0, 0 };
         firstWorld.onBlockAccess = () -> { accesses[0]++; slowWorldCallback(); };
         secondWorld.onBlockAccess = () -> { accesses[1]++; slowWorldCallback(); };
-        Field air = net.minecraft.init.Blocks.class.getDeclaredField("air");
-        Object base = U.staticFieldBase(air);
-        long offset = U.staticFieldOffset(air);
-        Object original = U.getObject(base, offset);
-        U.putObject(base, offset, SHELL_BLOCK);
         try {
             registry.onServerTick(new TickEvent.ServerTickEvent(TickEvent.Phase.START));
             assertTrue("首任务确实进入慢世界回调", accesses[0] > 0);
             assertEquals("同 tick 后继 BUILD 零开工", 0, accesses[1]);
-            assertEquals("独立预算不能重获一份时间", 0L, budgetProjection.getBudget().getScannedPrefix());
+            assertEquals("独立预算不能重获一份时间", BudgetStatus.PARTIAL, budgetProjection.getBudget().getStatus());
             registry.onServerTick(new TickEvent.ServerTickEvent(TickEvent.Phase.START));
             assertTrue("下一 tick 队尾 BUILD 获得机会", accesses[1] > 0);
-            assertEquals("第二个慢回调后预算仍不能开工", 0L, budgetProjection.getBudget().getScannedPrefix());
+            assertEquals("第二个慢回调后预算仍不能开工", BudgetStatus.PARTIAL, budgetProjection.getBudget().getStatus());
             registry.onServerTick(new TickEvent.ServerTickEvent(TickEvent.Phase.START));
-            assertEquals("第三 tick 预算也获得队首机会", 1L, budgetProjection.getBudget().getScannedPrefix());
+            assertEquals("第三 tick 预算获服务并报告不可解析内容", BudgetStatus.FAILED, budgetProjection.getBudget().getStatus());
         } finally {
-            U.putObject(base, offset, original);
             first.releaseResources();
             second.releaseResources();
         }
@@ -2684,6 +2742,7 @@ public class PlacementJobTest {
         private boolean ignoreMetadata;
         private boolean rejectMetadata;
         private boolean forbidBlockRead;
+        private boolean forbidMetadataRead;
         /** 指定坐标拒绝精确 metadata，其余单元仍能成功。 */
         private String ignoredMetadataAt;
         private String rejectedWriteAt;
@@ -2738,6 +2797,7 @@ public class PlacementJobTest {
 
         @Override
         public int getBlockMetadata(int x, int y, int z) {
+            if (forbidMetadataRead) throw new AssertionError("短路比较不得读取 metadata");
             Integer recorded = metadata.get(at(x, y, z));
             return recorded == null ? 0 : recorded.intValue();
         }

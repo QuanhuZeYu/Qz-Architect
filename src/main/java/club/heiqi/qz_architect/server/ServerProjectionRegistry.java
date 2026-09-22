@@ -37,6 +37,7 @@ import club.heiqi.qz_architect.integration.ServerPlacementConfig;
 import club.heiqi.qz_architect.integration.minecraft.BlockIdentityResolver;
 import club.heiqi.qz_architect.integration.minecraft.LegacyBlockStateAdapter;
 import club.heiqi.qz_architect.integration.minecraft.MinecraftBlockIdentity;
+import club.heiqi.qz_architect.integration.minecraft.MinecraftPlacementWorldBridge;
 import club.heiqi.qz_architect.integration.minecraft.MaterialIdentities;
 import club.heiqi.qz_architect.integration.minecraft.MaterialRequirements;
 import club.heiqi.qz_architect.integration.minecraft.LegacyBlockStateAdapter.ResolvedState;
@@ -2506,8 +2507,8 @@ public final class ServerProjectionRegistry {
         /** BUILD 自有定义租约；预算若复用会持有另一份，不互相借用生命周期。 */
         private IndexedBlueprint definition;
         private final PlacementStateResolver stateAdapter;
-        /** 账本的方块身份解析（计账要用稳定注册名，见 {@link BlockIdentityResolver}）。 */
-        private final BlockIdentityResolver blockIdentity;
+        /** 宿主动作与当前判断的观察事实；收费和终态仍由本作业负责。 */
+        private final MinecraftPlacementWorldBridge worldBridge;
         private final MinecraftTileEntityDataAdapter tileEntityAdapter;
         private final PlacementModeAdapter modeAdapter;
         private final PlacementItemCostResolver itemCostResolver;
@@ -2557,9 +2558,6 @@ public final class ServerProjectionRegistry {
         private final List<RefundObservation> refundFacts = new ArrayList<RefundObservation>();
         private final RefundObservationSink refundSink = INSTANCE.refundObservations;
         private long refundSequence;
-        private Block observedBlock;
-        private int observedMetadata;
-        private boolean observedMetadataKnown;
         private String refundVerdict = "unknown";
         /** 本段 APPLY 已写方块、等待 FINALIZE 即时确认的格（域内索引）。 */
         private final Set<Long> appliedCells = new LinkedHashSet<Long>();
@@ -2651,7 +2649,7 @@ public final class ServerProjectionRegistry {
             this.bounds = bounds;
             this.identity = identity;
             this.observations = observations;
-            this.blockIdentity = blockIdentity;
+            this.worldBridge = new MinecraftPlacementWorldBridge(world, stateAdapter, tileEntityAdapter, blockIdentity);
             this.cursor = cursor;
             this.stateAdapter = stateAdapter;
             this.tileEntityAdapter = tileEntityAdapter;
@@ -3021,7 +3019,7 @@ public final class ServerProjectionRegistry {
         }
 
         private boolean checkEditable(PlacementSlot slot, int x, int y, int z) {
-            if (!projection.isForce() && !world.isAirBlock(x, y, z)) {
+            if (!projection.isForce() && !worldBridge.isAir(x, y, z)) {
                 failAt(Status.CONFLICT, null, x, y, z);
                 return false;
             }
@@ -3139,8 +3137,7 @@ public final class ServerProjectionRegistry {
         /** 首副作用前收费；同一凭据跨 APPLY/FINALIZE，整组结果提交后才释放。 */
         private boolean writeUnit(Unit unit, boolean finalizePass) {
             activeUnit = unit;
-            observedBlock = null;
-            observedMetadataKnown = false;
+            worldBridge.clearObservation();
             refundVerdict = "installation-failed";
             int ax = worldX(unit.anchorIndex);
             int ay = worldY(unit.anchorIndex);
@@ -3193,8 +3190,7 @@ public final class ServerProjectionRegistry {
                 }
                 return true;
             } catch (RuntimeException | LinkageError | StackOverflowError failure) {
-                observedBlock = null;
-                observedMetadataKnown = false;
+                worldBridge.clearObservation();
                 refundVerdict = "decision-exception;actual=unknown";
                 settleUnit(unit.anchorIndex, false);
                 failAt(rejectionStatus(failure), failure, ax, ay, az);
@@ -3211,16 +3207,10 @@ public final class ServerProjectionRegistry {
                 ResolvedState target = desired(slot);
                 refundVerdict = "write-call@" + x + "," + y + "," + z;
                 if (!finalizePass) {
-                    Block beforeBlock = world.getBlock(x, y, z);
-                    int beforeMetadata = world.getBlockMetadata(x, y, z);
-                    observedBlock = beforeBlock;
-                    observedMetadata = beforeMetadata;
-                    observedMetadataKnown = true;
-                    if (beforeBlock != target.getBlock() || beforeMetadata != target.getMetadata()) {
+                    if (!worldBridge.matchesStateBeforeWrite(x, y, z, target)) {
                         worldWriteEntered = true;
-                        observedBlock = null;
-                        observedMetadataKnown = false;
-                        if (!stateAdapter.place(world, x, y, z, target)) {
+                        worldBridge.clearObservation();
+                        if (!worldBridge.place(x, y, z, target)) {
                             return MemberResult.failed(Status.PLACEMENT_FAILED, null, x, y, z);
                         }
                         // 只以成功写回执记录变化证据；false/异常不能冒称已证明变化。
@@ -3230,22 +3220,20 @@ public final class ServerProjectionRegistry {
                     return MemberResult.SUCCESS;
                 }
                 worldWriteEntered = true;
-                observedBlock = null;
-                observedMetadataKnown = false;
-                if (!stateAdapter.restoreMetadata(world, x, y, z, target)) {
+                worldBridge.clearObservation();
+                if (!worldBridge.restoreMetadata(x, y, z, target)) {
                     return MemberResult.failed(Status.PLACEMENT_FAILED, null, x, y, z);
                 }
                 TileEntityData data = slot.getTileEntityData();
                 if (modeAdapter.restoreTileEntityData(target.getBlock(), target.getMetadata(), data)) {
-                    if (!applyTileEntity(x, y, z, data)) {
+                    if (!worldBridge.applyTileEntity(x, y, z, data)) {
                         return MemberResult.failed(Status.PLACEMENT_FAILED, null, x, y, z);
                     }
                     receipt.observeWorldChanged();
                 }
                 return MemberResult.SUCCESS;
             } catch (RuntimeException | LinkageError | StackOverflowError failure) {
-                observedBlock = null;
-                observedMetadataKnown = false;
+                worldBridge.clearObservation();
                 refundVerdict = "write-exception;actual=unknown";
                 return MemberResult.failed(rejectionStatus(failure), failure, x, y, z);
             }
@@ -3288,7 +3276,7 @@ public final class ServerProjectionRegistry {
 
         private void notifyMember(long index) {
             int x = worldX(index), z = worldZ(index);
-            if (chunks.loaded(x, z)) world.markBlockForUpdate(x, worldY(index), z);
+            if (chunks.loaded(x, z)) worldBridge.notifyClient(x, worldY(index), z);
         }
 
         private void notifySegment() throws IOException {
@@ -3479,9 +3467,9 @@ public final class ServerProjectionRegistry {
         }
 
         private void captureRefundDecision(PendingUnit pending) {
-            pending.block = observedBlock;
-            pending.metadata = observedMetadata;
-            pending.metadataKnown = observedMetadataKnown;
+            pending.block = worldBridge.observedBlock();
+            pending.metadata = worldBridge.observedMetadata();
+            pending.metadataKnown = worldBridge.observedMetadataKnown();
             pending.verdict = refundVerdict;
         }
 
@@ -3745,8 +3733,7 @@ public final class ServerProjectionRegistry {
                 PendingUnit pending = pendingUnits.values().iterator().next();
                 if (pending.result == UnitResult.PENDING) {
                     // FINALIZE 尚未完成：退款保留现场。不得通过世界回读把未完成的调用补判成功。
-                    observedBlock = null;
-                    observedMetadataKnown = false;
+                    worldBridge.clearObservation();
                     refundVerdict = "installation-incomplete;actual=unknown";
                     captureRefundDecision(pending);
                     pending.result = UnitResult.FAILED;
@@ -3877,37 +3864,13 @@ public final class ServerProjectionRegistry {
             TileEntityData data = slot.getTileEntityData();
             return ExpectedActual.of(
                 describeExpected(target, data),
-                describeActual(detail.getX(), detail.getY(), detail.getZ()));
+                worldBridge.describeActual(detail.getX(), detail.getY(), detail.getZ()));
         }
 
         private String describeExpected(ResolvedState target, TileEntityData data) throws IOException {
-            String te;
-            if (data == null) {
-                te = "none";
-            } else if (!modeAdapter.restoreTileEntityData(target.getBlock(), target.getMetadata(), data)) {
-                te = "ignored";
-            } else {
-                te = tileEntityAdapter.describe(data);
-            }
-            return blockName(target.getBlock()) + "/" + target.getMetadata() + " te=" + te;
-        }
-
-        private String describeActual(int x, int y, int z) {
-            Block block = world.getBlock(x, y, z);
-            if (block == null) {
-                return world.isAirBlock(x, y, z) ? "minecraft:air/0 te=none" : "unknown";
-            }
-            String te = tileEntityAdapter.describe(world, x, y, z);
-            return blockName(block) + "/" + world.getBlockMetadata(x, y, z)
-                + " te=" + (te == null ? "none" : te);
-        }
-
-        private String blockName(Block block) {
-            if (block == null) {
-                return "minecraft:air";
-            }
-            String name = blockIdentity.nameOf(block);
-            return name == null ? "unknown" : name;
+            boolean restore = data != null
+                && modeAdapter.restoreTileEntityData(target.getBlock(), target.getMetadata(), data);
+            return worldBridge.describeExpected(target, data, restore);
         }
 
         /** 段级子相位 → 观测阶段（显式表；{@code DONE} 不是可观测阶段）。 */
@@ -3939,28 +3902,17 @@ public final class ServerProjectionRegistry {
         }
 
         private boolean matchesDesired(PlacementSlot slot, int x, int y, int z, boolean exactTileEntity) {
-            observedBlock = null;
-            observedMetadataKnown = false;
+            worldBridge.clearObservation();
             refundVerdict = "effective-target-readback@" + x + "," + y + "," + z;
             club.heiqi.qz_architect.blueprint.model.BlueprintState targetState = slot.getState();
             if (!projection.isForce() && targetState.isEmpty()) {
-                return world.isAirBlock(x, y, z) && world.getTileEntity(x, y, z) == null;
+                return worldBridge.isEmpty(x, y, z);
             }
             TileEntityData data = slot.getTileEntityData();
             ResolvedState target = desired(slot);
             boolean exact = exactTileEntity
                 && modeAdapter.restoreTileEntityData(target.getBlock(), target.getMetadata(), data);
-            // 只保留判定本来要读的值，保留原短路顺序；不得为了摘要补读 metadata/TE。
-            Block actualBlock = world.getBlock(x, y, z);
-            observedBlock = actualBlock;
-            if (actualBlock != target.getBlock()) return false;
-            int actualMetadata = world.getBlockMetadata(x, y, z);
-            observedMetadata = actualMetadata;
-            observedMetadataKnown = true;
-            return actualMetadata == target.getMetadata()
-                && (exact
-                    ? matchesTileEntity(x, y, z, data)
-                    : (world.getTileEntity(x, y, z) != null) == (data != null));
+            return worldBridge.matches(x, y, z, target, data, exact);
         }
 
         private int worldX(long index) {
@@ -4044,22 +3996,6 @@ public final class ServerProjectionRegistry {
                 PlacementTileEntityValidation.validate(tileEntityAdapter, desired(slot), data);
             } catch (IOException failure) {
                 throw new IllegalArgumentException("Blueprint TileEntity NBT is invalid", failure);
-            }
-        }
-
-        private boolean applyTileEntity(int x, int y, int z, TileEntityData data) {
-            try {
-                return tileEntityAdapter.apply(world, x, y, z, data);
-            } catch (IOException failure) {
-                throw new IllegalStateException("Could not apply blueprint TileEntity NBT", failure);
-            }
-        }
-
-        private boolean matchesTileEntity(int x, int y, int z, TileEntityData data) {
-            try {
-                return tileEntityAdapter.matches(world, x, y, z, data);
-            } catch (IOException failure) {
-                throw new IllegalStateException("Could not verify blueprint TileEntity NBT", failure);
             }
         }
     }
