@@ -77,7 +77,14 @@ public final class BlueprintStateCursor {
     }
 
     public BlueprintContent getContent(long x, long y, long z) throws java.io.IOException {
-        return new BlueprintContent(getState(x, y, z), getComponents(x, y, z));
+        // 单次 cellAt 提取状态与组件：原实现经 getState＋getComponents 各走一次 cellAt，
+        // 同一位置重复解码/缓存查找（安装流水的格消费点高频调用）。
+        CubicCell cell = cellAt(x, y, z);
+        int localX = (int) (x % CubicCell.EDGE);
+        int localY = (int) (y % CubicCell.EDGE);
+        int localZ = (int) (z % CubicCell.EDGE);
+        return new BlueprintContent(cell.getState(localX, localY, localZ),
+            cell.getComponents(CubicCell.localIndex(localX, localY, localZ)));
     }
 
     /**

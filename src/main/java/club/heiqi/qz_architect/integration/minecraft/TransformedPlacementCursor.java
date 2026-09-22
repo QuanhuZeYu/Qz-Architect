@@ -74,7 +74,7 @@ public final class TransformedPlacementCursor implements PlacementCursorSource, 
             sourceHeader.getSizeX(),
             sourceHeader.getSizeY(),
             sourceHeader.getSizeZ());
-        BlueprintState sourceState = source.getState(sourcePosition[0], sourcePosition[1], sourcePosition[2]);
+        // 单次内容读取：曾在此再调一次 getState 取 sourceState，其值无人使用（每格一次冗余 cellAt）
         BlueprintContent sourceContent = source.getContent(
             sourcePosition[0], sourcePosition[1], sourcePosition[2]);
         for (club.heiqi.qz_architect.blueprint.model.ComponentData component : sourceContent.getComponents()) {
