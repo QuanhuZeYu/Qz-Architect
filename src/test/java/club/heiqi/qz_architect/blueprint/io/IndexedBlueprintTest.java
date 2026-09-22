@@ -43,18 +43,20 @@ public class IndexedBlueprintTest {
             PagedRecordStore<?> index = (PagedRecordStore<?>) field(shared, "index");
             spill = ((TemporaryFileLease) field(field(index, "sink"), "lease")).path();
             assertTrue(Files.exists(spill));
+            // §6.7 分离后缓存 Map 归 CellCache 所有（唯一可变读路径），断言强度不变。
+            Map<?, ?> cache = (Map<?, ?>) field(field(shared, "cache"), "cells");
             List<Integer> order = new ArrayList<Integer>();
             for (int i = 0; i < lazy.getCellCount(); i++) order.add(Integer.valueOf(i));
             Collections.shuffle(order, new Random(10));
             for (Integer i : order) {
                 assertEquals(eager.getCell(i.longValue()), lazy.getCell(i.longValue()));
                 assertTrue(index.getResidentPageCount() <= 2);
-                assertTrue(((Map<?, ?>) field(shared, "cells")).size() <= 2);
+                assertTrue(cache.size() <= 2);
             }
             // 破坏更早的 cell，后方随机访问仍成功，证明不会从头重新解析前缀。
             int start = ((int[]) index.get(0))[0];
             ((byte[]) field(shared, "bytes"))[start] = 0;
-            ((Map<?, ?>) field(shared, "cells")).clear();
+            cache.clear();
             assertEquals(eager.getCell(768), lazy.getCell(768));
         }
         assertFalse(Files.exists(spill));
