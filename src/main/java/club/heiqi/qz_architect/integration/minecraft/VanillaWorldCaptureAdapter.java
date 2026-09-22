@@ -2,8 +2,10 @@ package club.heiqi.qz_architect.integration.minecraft;
 
 import club.heiqi.qz_architect.blueprint.capture.BlueprintCaptureAdapter;
 import club.heiqi.qz_architect.blueprint.capture.DenseBlueprintCellSource;
-import club.heiqi.qz_architect.blueprint.io.QzbpBinaryCodec;
+import club.heiqi.qz_architect.blueprint.capture.LocalStateSource;
+import club.heiqi.qz_architect.blueprint.capture.LocalTileEntitySource;
 import club.heiqi.qz_architect.blueprint.model.BlueprintHeader;
+import club.heiqi.qz_architect.blueprint.model.CellSource;
 
 /**
  * 内置的原版蓝图创建适配器：把给定来源逐 cell 读成蓝图。
@@ -22,10 +24,10 @@ public final class VanillaWorldCaptureAdapter implements BlueprintCaptureAdapter
     private VanillaWorldCaptureAdapter() {}
 
     @Override
-    public QzbpBinaryCodec.CubicCellSource capture(
+    public CellSource capture(
         BlueprintHeader header,
-        DenseBlueprintCellSource.LocalStateSource states,
-        DenseBlueprintCellSource.LocalTileEntitySource tileEntities) {
+        LocalStateSource states,
+        LocalTileEntitySource tileEntities) {
         // 原版口径就是「逐格直读」：将两个来源交给稠密 cell 构造器
         return new DenseBlueprintCellSource(header, states, tileEntities);
     }

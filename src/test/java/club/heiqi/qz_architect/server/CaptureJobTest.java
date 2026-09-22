@@ -19,15 +19,15 @@ import org.junit.Test;
 
 import club.heiqi.qz_architect.blueprint.capture.DenseBlueprintCellSource;
 import club.heiqi.qz_architect.blueprint.io.BlueprintDecodePolicy;
-import club.heiqi.qz_architect.blueprint.io.QzbpBinaryCodec;
 import club.heiqi.qz_architect.blueprint.io.QzbpCodec;
-import club.heiqi.qz_architect.blueprint.transfer.ShardHeader;
-import club.heiqi.qz_architect.blueprint.transfer.ShardStore;
 import club.heiqi.qz_architect.blueprint.job.BlueprintJobStage;
 import club.heiqi.qz_architect.blueprint.model.Blueprint;
-import club.heiqi.qz_architect.blueprint.model.CubicCell;
 import club.heiqi.qz_architect.blueprint.model.BlueprintHeader;
 import club.heiqi.qz_architect.blueprint.model.BlueprintState;
+import club.heiqi.qz_architect.blueprint.model.CellSource;
+import club.heiqi.qz_architect.blueprint.model.CubicCell;
+import club.heiqi.qz_architect.blueprint.transfer.ShardHeader;
+import club.heiqi.qz_architect.blueprint.transfer.ShardStore;
 import club.heiqi.qz_architect.network.BlueprintCaptureProtocol.Request;
 import club.heiqi.qz_architect.network.BlueprintCaptureProtocol.ResultDetail;
 import club.heiqi.qz_architect.network.BlueprintCaptureProtocol.Status;
@@ -163,7 +163,7 @@ public class CaptureJobTest {
         };
 
         @Override
-        public QzbpBinaryCodec.CubicCellSource source(BlueprintHeader header) {
+        public CellSource source(BlueprintHeader header) {
             sourceHeader = header;
             return new DenseBlueprintCellSource(header, (x, y, z) -> {
                 sourceReads++;

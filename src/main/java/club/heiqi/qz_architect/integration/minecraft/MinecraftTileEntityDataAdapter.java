@@ -296,6 +296,14 @@ public final class MinecraftTileEntityDataAdapter {
         return entityId.isEmpty() ? body : entityId + "#" + body;
     }
 
+    /**
+     * 当前宿主状态是否声明方块实体。只报告事实，不决定缺少载荷是否拒绝。
+     * 调用者仍须先校验载荷限额；不缓存此查询，也不捕获宿主回调异常。
+     */
+    public boolean hasTileEntity(LegacyBlockStateAdapter.ResolvedState state) {
+        return state.getBlock().hasTileEntity(state.getMetadata());
+    }
+
     public void validate(TileEntityData data) throws IOException {
         if (data != null) {
             decode(data);

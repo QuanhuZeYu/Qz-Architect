@@ -30,7 +30,7 @@ public class DenseBlueprintCellSourceTest {
             return stone;
         });
 
-        CubicCell cell = source.get(0);
+        CubicCell cell = source.getCell(0);
 
         assertEquals(1, calls.size());
         assertEquals("0,0,0", calls.get(0));
@@ -50,7 +50,7 @@ public class DenseBlueprintCellSourceTest {
             header(3, 1, 1),
             (x, y, z) -> x == 1 ? second : first);
 
-        CubicCell cell = source.get(0);
+        CubicCell cell = source.getCell(0);
 
         assertEquals(3, cell.getPaletteCount());
         assertEquals(first, cell.getPaletteState(1));
@@ -72,7 +72,7 @@ public class DenseBlueprintCellSourceTest {
                 }
                 return BlueprintState.empty();
             });
-            source.get(cellIndex);
+            source.getCell(cellIndex);
         }
 
         assertCoordinates(firstCoordinates[0], 0, 0, 0);
@@ -89,7 +89,7 @@ public class DenseBlueprintCellSourceTest {
             header(16, 16, 16),
             (x, y, z) -> state("test:block_" + ((y * 16L + z) * 16L + x)));
 
-        CubicCell cell = source.get(0);
+        CubicCell cell = source.getCell(0);
 
         assertEquals(4097, cell.getPaletteCount());
         assertFalse(cell.getPaletteState(4096).isEmpty());
@@ -106,10 +106,10 @@ public class DenseBlueprintCellSourceTest {
         });
         DenseBlueprintCellSource nullState = new DenseBlueprintCellSource(header(1, 1, 1), (x, y, z) -> null);
 
-        assertSame(failure, assertThrows(IOException.class, () -> throwing.get(0)));
-        assertThrows(NullPointerException.class, () -> nullState.get(0));
-        assertThrows(IndexOutOfBoundsException.class, () -> throwing.get(-1));
-        assertThrows(IndexOutOfBoundsException.class, () -> throwing.get(1));
+        assertSame(failure, assertThrows(IOException.class, () -> throwing.getCell(0)));
+        assertThrows(NullPointerException.class, () -> nullState.getCell(0));
+        assertThrows(IndexOutOfBoundsException.class, () -> throwing.getCell(-1));
+        assertThrows(IndexOutOfBoundsException.class, () -> throwing.getCell(1));
     }
 
     private static BlueprintHeader header(long sizeX, long sizeY, long sizeZ) {

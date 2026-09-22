@@ -20,7 +20,8 @@ final class PlacementTileEntityValidation {
     static void validate(MinecraftTileEntityDataAdapter adapter, ResolvedState state, TileEntityData data)
         throws IOException {
         validatePayload(adapter, data);
-        if (data == null && state.getBlock().hasTileEntity(state.getMetadata())) {
+        // 限额与缺失载荷的拒绝策略留在共享入口；宿主仅报告当前状态的 TE 能力。
+        if (data == null && adapter.hasTileEntity(state)) {
             throw new IllegalArgumentException("Blueprint omits required TileEntity NBT");
         }
     }

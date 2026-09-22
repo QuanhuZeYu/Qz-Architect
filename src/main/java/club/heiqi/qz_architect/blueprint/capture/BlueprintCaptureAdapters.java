@@ -5,8 +5,8 @@ import java.util.List;
 import java.util.Map;
 
 import club.heiqi.qz_architect.blueprint.adapter.AdapterRegistry;
-import club.heiqi.qz_architect.blueprint.io.QzbpBinaryCodec;
 import club.heiqi.qz_architect.blueprint.model.BlueprintHeader;
+import club.heiqi.qz_architect.blueprint.model.CellSource;
 
 /**
  * 蓝图创建扩展点的注册表与查询入口。
@@ -41,13 +41,17 @@ public final class BlueprintCaptureAdapters {
      *
      * @return 采集来源；<b>无人接管时返回 null</b>（调用方必须如实报错，不得猜一个来源）
      */
-    public static QzbpBinaryCodec.CubicCellSource capture(
+    public static CellSource capture(
         BlueprintHeader header,
-        DenseBlueprintCellSource.LocalStateSource states,
-        DenseBlueprintCellSource.LocalTileEntitySource tileEntities) throws IOException {
+        LocalStateSource states,
+        LocalTileEntitySource tileEntities) throws IOException {
         for (BlueprintCaptureAdapter adapter : REGISTRY.fallbacks()) {
-            QzbpBinaryCodec.CubicCellSource source = adapter.capture(header, states, tileEntities);
+            CellSource source = adapter.capture(header, states, tileEntities);
             if (source != null) {
+                // 接纳来源前守住本次授权的头部与范围；无效输出是失败，不继续询问后续适配器。
+                if (!header.equals(source.getHeader()) || source.getCellCount() != header.getCellCount()) {
+                    throw new IOException("Capture source header or cell count does not match the capture request");
+                }
                 return source;
             }
         }

@@ -11,14 +11,14 @@ import java.util.Set;
 
 import club.heiqi.qz_architect.QzArchitect;
 import club.heiqi.qz_architect.blueprint.capture.BlueprintCaptureAdapters;
-import club.heiqi.qz_architect.blueprint.library.BlueprintEntry;
-import club.heiqi.qz_architect.blueprint.capture.DenseBlueprintCellSource;
 import club.heiqi.qz_architect.blueprint.io.QzbpBinaryCodec;
 import club.heiqi.qz_architect.blueprint.io.QzbpCodec;
 import club.heiqi.qz_architect.blueprint.job.BlueprintJobStage;
 import club.heiqi.qz_architect.blueprint.job.JobLifecycle;
+import club.heiqi.qz_architect.blueprint.library.BlueprintEntry;
 import club.heiqi.qz_architect.blueprint.model.BlueprintHeader;
 import club.heiqi.qz_architect.blueprint.model.BlueprintState;
+import club.heiqi.qz_architect.blueprint.model.CellSource;
 import club.heiqi.qz_architect.blueprint.model.ContentId;
 import club.heiqi.qz_architect.blueprint.model.CubicCell;
 import club.heiqi.qz_architect.blueprint.model.TileEntityData;
@@ -185,7 +185,7 @@ public final class ServerBlueprintCaptureManager {
             }
 
             @Override
-            public QzbpBinaryCodec.CubicCellSource source(BlueprintHeader header) throws IOException {
+            public CellSource source(BlueprintHeader header) throws IOException {
                 // 平台侧读取收拢到 MinecraftWorldCaptureSource（此前是与客户端逐字重复的匿名实现）；
                 // 坐标语义仍由本处给：服务端只做 int 溢出检查，客户端那版还带区域范围检查
                 MinecraftWorldCaptureSource captureSource = new MinecraftWorldCaptureSource(
@@ -210,8 +210,8 @@ public final class ServerBlueprintCaptureManager {
                         }
                     });
                 // 采集口径交给创建扩展点决定（第三方可接管；无人接管才回落内置的原版实现）
-                QzbpBinaryCodec.CubicCellSource cells = BlueprintCaptureAdapters.capture(
-                    header, captureSource.stateSource(), captureSource.tileEntitySource());
+                CellSource cells = BlueprintCaptureAdapters.capture(
+                    header, captureSource, captureSource);
                 if (cells == null) {
                     // 冻结后内置实现总在链上，取不到只可能是加载期没接上——如实报错，不猜一个来源
                     throw new IOException("No blueprint capture adapter accepted the capture request");
@@ -307,7 +307,7 @@ public final class ServerBlueprintCaptureManager {
         ChunkSupplyPlatform chunkSupplyPlatform();
 
         /** 按采集口径产出 cell 来源（创建扩展点；无人接管时抛 {@link IOException}） */
-        QzbpBinaryCodec.CubicCellSource source(BlueprintHeader header) throws IOException;
+        CellSource source(BlueprintHeader header) throws IOException;
 
         /** @return 片存储临时件的落点目录（S7-2a：按片落盘，内存与档案体积解耦；必须存在且可写） */
         Path shardDirectory();
@@ -322,7 +322,7 @@ public final class ServerBlueprintCaptureManager {
         private final Completion completion;
         private final Environment environment;
         private final BlueprintHeader header;
-        private final QzbpBinaryCodec.CubicCellSource source;
+        private final CellSource source;
         /** QZBP header 的字节（客户端组装整份档案时前置；片载荷只承载 cell 字节）。 */
         private final byte[] headerBytes;
         /** 片存储（S7-2a）：逐 cell 落盘，内存与档案体积解耦；片可重传、可乱序读。 */
@@ -462,7 +462,7 @@ public final class ServerBlueprintCaptureManager {
                 }
             }
             // S7-3：整份收集路径已退役——逐格编码后只喂片存储（峰值内存与档案体积解耦）
-            CubicCell cell = source.get(cellIndex);
+            CubicCell cell = source.getCell(cellIndex);
             ByteArrayOutputStream cellBytes = new ByteArrayOutputStream();
             QzbpBinaryCodec.writeLatestCell(header, cellIndex, cell, cellBytes);
             shards.appendCell(cellIndex, cellBytes.toByteArray());

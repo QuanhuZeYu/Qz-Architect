@@ -37,8 +37,8 @@ public class MinecraftWorldCaptureSourceTest {
         MinecraftWorldCaptureSource source = new MinecraftWorldCaptureSource(
             world, recorder::readState, recorder::captureTileEntity, offset(1000, 2000, 3000));
 
-        source.stateSource().get(1, 2, 3);
-        source.tileEntitySource().get(4, 5, 6);
+        source.readState(1, 2, 3);
+        source.readTileEntity(4, 5, 6);
 
         assertSame("世界实例必须原样传给状态读取器（不得替换成别的世界）", world, recorder.stateWorld);
         assertSame("TE 读取同样必须收到同一个世界实例", world, recorder.tileWorld);
@@ -60,7 +60,7 @@ public class MinecraftWorldCaptureSourceTest {
             new StubWorld(), recorder::readState, recorder::captureTileEntity, offset(0, 0, 0));
 
         IOException thrown = assertThrows("读取器的异常必须原样透传（不包装、不吞掉）",
-            IOException.class, () -> source.stateSource().get(0, 0, 0));
+            IOException.class, () -> source.readState(0, 0, 0));
         assertSame("必须抛同一个异常实例", failure, thrown);
     }
 

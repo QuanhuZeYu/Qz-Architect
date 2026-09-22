@@ -13,11 +13,10 @@ import org.lwjgl.input.Keyboard;
 
 import club.heiqi.qz_architect.QzArchitect;
 import club.heiqi.qz_architect.blueprint.capture.BlueprintCaptureAdapters;
-import club.heiqi.qz_architect.blueprint.capture.DenseBlueprintCellSource;
-import club.heiqi.qz_architect.blueprint.io.QzbpBinaryCodec;
 import club.heiqi.qz_architect.blueprint.model.BlueprintHeader;
 import club.heiqi.qz_architect.blueprint.model.BlueprintNameRules;
 import club.heiqi.qz_architect.blueprint.model.BlueprintState;
+import club.heiqi.qz_architect.blueprint.model.CellSource;
 import club.heiqi.qz_architect.blueprint.model.ContentId;
 import club.heiqi.qz_architect.client.capture.AtomicBlueprintStore;
 import club.heiqi.qz_architect.client.capture.CapturePreview;
@@ -29,12 +28,12 @@ import club.heiqi.qz_architect.client.screen.BlueprintNameScreen;
 import club.heiqi.qz_architect.integration.minecraft.LegacyBlockStateAdapter;
 import club.heiqi.qz_architect.integration.minecraft.MinecraftTileEntityDataAdapter;
 import club.heiqi.qz_architect.integration.minecraft.MinecraftWorldCaptureSource;
-import club.heiqi.qz_architect.network.BlueprintCaptureNetwork;
 import club.heiqi.qz_architect.network.BlueprintCaptureNetwork.CaptureCall;
-import club.heiqi.qz_architect.network.BlueprintCaptureProtocol;
+import club.heiqi.qz_architect.network.BlueprintCaptureNetwork;
 import club.heiqi.qz_architect.network.BlueprintCaptureProtocol.ResultDetail;
 import club.heiqi.qz_architect.network.BlueprintCaptureProtocol.Status;
 import club.heiqi.qz_architect.network.BlueprintCaptureProtocol.SupplyProgress;
+import club.heiqi.qz_architect.network.BlueprintCaptureProtocol;
 import club.heiqi.uilib.ui.reactive.ReadableSignal;
 import club.heiqi.uilib.ui.reactive.Signal;
 import club.heiqi.uilib.ui.screen.UiScreenManager;
@@ -426,12 +425,12 @@ public final class ClientBlueprintCaptureController {
                     }
                 });
             // 与服务端同一条链：创建扩展点决定采集口径，无人接管才回落内置原版实现
-            QzbpBinaryCodec.CubicCellSource source = BlueprintCaptureAdapters.capture(
-                header, captureSource.stateSource(), captureSource.tileEntitySource());
+            CellSource source = BlueprintCaptureAdapters.capture(
+                header, captureSource, captureSource);
             if (source == null) {
                 throw new IOException("No blueprint capture adapter accepted the capture request");
             }
-            saved = store.save(header, source, "capture-" + identity.token);
+            saved = store.save(header, source::getCell, "capture-" + identity.token);
         } catch (IOException | RuntimeException failure) {
             QzArchitect.LOG.error("Blueprint capture failed", failure);
             notifyPlayer("qz_architect.capture.failed");

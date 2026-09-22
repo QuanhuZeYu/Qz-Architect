@@ -3,7 +3,8 @@ package club.heiqi.qz_architect.integration.minecraft;
 import java.io.IOException;
 import java.util.Objects;
 
-import club.heiqi.qz_architect.blueprint.capture.DenseBlueprintCellSource;
+import club.heiqi.qz_architect.blueprint.capture.LocalStateSource;
+import club.heiqi.qz_architect.blueprint.capture.LocalTileEntitySource;
 import club.heiqi.qz_architect.blueprint.model.BlueprintState;
 import club.heiqi.qz_architect.blueprint.model.TileEntityData;
 import net.minecraft.world.World;
@@ -21,15 +22,14 @@ import net.minecraft.world.World;
  * <b>不能顺手统一</b>（那会改变行为），因此映射由调用方以 {@link LocalToWorld} 传入；本类只负责
  * 「先映射、再读」。这条差异是搬迁时逐字保留下来的，不是遗留物。</p>
  *
- * <p><b>为什么不是「一个类实现两个接口」</b>：{@code LocalStateSource.get} 与 {@code LocalTileEntitySource.get}
- * 是<b>同名不同返回类型</b>的方法，Java 不允许一个类同时实现（本类首版就栽在这里，编译期直接报重复方法），
- * 因此暴露 {@link #stateSource()} 与 {@link #tileEntitySource()} 两个视图；构造入口仍是一个。</p>
+ * <p>同一宿主桥分别实现状态与附加数据读取契约，共用世界绑定和坐标映射。
+ * 每次读取独立观察活世界，不承诺快照；调用方负责世界可用性与线程约束。</p>
  *
  * <p><b>读取器用函数式接口而不是具体适配器类</b>：调用方传 {@code LegacyBlockStateAdapter::read} 与
  * {@code MinecraftTileEntityDataAdapter::capture}，本类不绑死具体实现；同包用例可注入桩来验证
  * 「映射与转发」这段搬迁逻辑（真实方块读取在纯 JVM 里需要方块注册表，测不了）。</p>
  */
-public final class MinecraftWorldCaptureSource {
+public final class MinecraftWorldCaptureSource implements LocalStateSource, LocalTileEntitySource {
 
     /** 读一格方块状态（通常是 {@code LegacyBlockStateAdapter::read}）。 */
     public interface StateReader {
@@ -58,43 +58,29 @@ public final class MinecraftWorldCaptureSource {
         int z(long localZ);
     }
 
-    private final DenseBlueprintCellSource.LocalStateSource stateSource;
-    private final DenseBlueprintCellSource.LocalTileEntitySource tileEntitySource;
+    private final World world;
+    private final StateReader stateReader;
+    private final TileEntityReader tileEntityReader;
+    private final LocalToWorld coordinates;
 
     public MinecraftWorldCaptureSource(
         final World world,
         final StateReader stateReader,
         final TileEntityReader tileEntityReader,
         final LocalToWorld coordinates) {
-        Objects.requireNonNull(world, "world");
-        Objects.requireNonNull(stateReader, "stateReader");
-        Objects.requireNonNull(tileEntityReader, "tileEntityReader");
-        Objects.requireNonNull(coordinates, "coordinates");
-        // 两个接口的 get(long,long,long) 同名不同返回类型，Java 不允许一个类同时实现 ⇒
-        // 用两个**来源视图**暴露，构造入口仍是一个（坐标映射只有一份，收拢目标不变）
-        this.stateSource = new DenseBlueprintCellSource.LocalStateSource() {
-
-            @Override
-            public BlueprintState get(long x, long y, long z) throws IOException {
-                return stateReader.read(world, coordinates.x(x), coordinates.y(y), coordinates.z(z));
-            }
-        };
-        this.tileEntitySource = new DenseBlueprintCellSource.LocalTileEntitySource() {
-
-            @Override
-            public TileEntityData get(long x, long y, long z) throws IOException {
-                return tileEntityReader.capture(world, coordinates.x(x), coordinates.y(y), coordinates.z(z));
-            }
-        };
+        this.world = Objects.requireNonNull(world, "world");
+        this.stateReader = Objects.requireNonNull(stateReader, "stateReader");
+        this.tileEntityReader = Objects.requireNonNull(tileEntityReader, "tileEntityReader");
+        this.coordinates = Objects.requireNonNull(coordinates, "coordinates");
     }
 
-    /** 蓝图状态来源；调用方把它与 {@link #tileEntitySource()} 一起交给 {@code DenseBlueprintCellSource}。 */
-    public DenseBlueprintCellSource.LocalStateSource stateSource() {
-        return stateSource;
+    @Override
+    public BlueprintState readState(long x, long y, long z) throws IOException {
+        return stateReader.read(world, coordinates.x(x), coordinates.y(y), coordinates.z(z));
     }
 
-    /** TE 字节来源。 */
-    public DenseBlueprintCellSource.LocalTileEntitySource tileEntitySource() {
-        return tileEntitySource;
+    @Override
+    public TileEntityData readTileEntity(long x, long y, long z) throws IOException {
+        return tileEntityReader.capture(world, coordinates.x(x), coordinates.y(y), coordinates.z(z));
     }
 }

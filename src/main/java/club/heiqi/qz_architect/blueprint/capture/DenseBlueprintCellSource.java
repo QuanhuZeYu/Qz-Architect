@@ -7,25 +7,20 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 
-import club.heiqi.qz_architect.blueprint.io.QzbpBinaryCodec;
 import club.heiqi.qz_architect.blueprint.model.BlueprintHeader;
 import club.heiqi.qz_architect.blueprint.model.BlueprintState;
+import club.heiqi.qz_architect.blueprint.model.CellSource;
 import club.heiqi.qz_architect.blueprint.model.CubicCell;
 import club.heiqi.qz_architect.blueprint.model.PaletteIdVolume;
 import club.heiqi.qz_architect.blueprint.model.TileEntityData;
 
-/** Builds canonical dense cells from a zero-based local state source. */
-public final class DenseBlueprintCellSource implements QzbpBinaryCodec.CubicCellSource {
-
-    public interface LocalStateSource {
-
-        BlueprintState get(long x, long y, long z) throws IOException;
-    }
-
-    public interface LocalTileEntitySource {
-
-        TileEntityData get(long x, long y, long z) throws IOException;
-    }
+/**
+ * 从零起点局部来源同步组装完整的规范稠密 cell。
+ *
+ * <p>每次读取重新观察来源，不缓存快照；活捕获尚未发布，不承诺跨格或跨调用一致性。
+ * getCell 只返回完整 cell 或抛出异常，不返回半成品，也不等待未来 tick。</p>
+ */
+public final class DenseBlueprintCellSource implements CellSource {
 
     private final BlueprintHeader header;
     private final LocalStateSource stateSource;
@@ -45,7 +40,17 @@ public final class DenseBlueprintCellSource implements QzbpBinaryCodec.CubicCell
     }
 
     @Override
-    public CubicCell get(long cellIndex) throws IOException {
+    public BlueprintHeader getHeader() {
+        return header;
+    }
+
+    @Override
+    public long getCellCount() {
+        return header.getCellCount();
+    }
+
+    @Override
+    public CubicCell getCell(long cellIndex) throws IOException {
         long baseX = Math.multiplyExact(header.getCellX(cellIndex), CubicCell.EDGE);
         long baseY = Math.multiplyExact(header.getCellY(cellIndex), CubicCell.EDGE);
         long baseZ = Math.multiplyExact(header.getCellZ(cellIndex), CubicCell.EDGE);
@@ -70,7 +75,7 @@ public final class DenseBlueprintCellSource implements QzbpBinaryCodec.CubicCell
                     }
 
                     BlueprintState state = Objects.requireNonNull(
-                        stateSource.get(baseX + localX, baseY + localY, baseZ + localZ),
+                        stateSource.readState(baseX + localX, baseY + localY, baseZ + localZ),
                         "state source result");
                     if (state.isEmpty()) {
                         ids[localIndex] = 0;
@@ -85,7 +90,7 @@ public final class DenseBlueprintCellSource implements QzbpBinaryCodec.CubicCell
                     }
                     ids[localIndex] = paletteId;
                     if (tileEntitySource != null) {
-                        TileEntityData tileEntity = tileEntitySource.get(
+                        TileEntityData tileEntity = tileEntitySource.readTileEntity(
                             baseX + localX,
                             baseY + localY,
                             baseZ + localZ);

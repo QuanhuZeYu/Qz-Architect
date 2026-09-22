@@ -61,7 +61,7 @@ public final class TransformedBlueprintMaterializer {
             });
         Blueprint.Builder builder = Blueprint.builder(targetHeader);
         for (long cell = 0; cell < targetHeader.getCellCount(); cell++) {
-            builder.append(cells.get(cell));
+            builder.append(cells.getCell(cell));
         }
         return builder.build();
     }

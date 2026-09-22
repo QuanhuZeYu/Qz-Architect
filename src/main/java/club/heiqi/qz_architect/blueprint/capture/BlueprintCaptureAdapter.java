@@ -2,16 +2,14 @@ package club.heiqi.qz_architect.blueprint.capture;
 
 import java.io.IOException;
 
-import club.heiqi.qz_architect.blueprint.io.QzbpBinaryCodec;
 import club.heiqi.qz_architect.blueprint.model.BlueprintHeader;
+import club.heiqi.qz_architect.blueprint.model.CellSource;
 
 /**
- * <b>蓝图创建适配器</b>（用户裁定的第六类扩展点）：决定「一片区域怎么读成蓝图」。
+ * 现有蓝图捕获来源的装配接口：将局部状态与附加数据来源组合为 cell 来源。
  *
- * <p><b>它与状态适配的分工</b>：状态适配（{@code BlueprintStateAdapter}）回答「<b>这一格</b>是什么」，
- * 按内容 ID 索引；创建适配器回答「<b>这片区域怎么读</b>」，不按 ID 索引——它管的是采集口径本身
- * （例如某个模组的多方块结构必须一次读多格才能判定每格形态，或某类世界需要不同的读取来源）。
- * 两者可以叠加：创建适配器内部照样可以走状态适配。</p>
+ * <p>本接口保留现有整次捕获来源的选择规则；它不是逐内容贡献者分派契约。
+ * 逐内容分派由后续内容适配迁移负责，不以接管整片区域作为多方块支持方式。</p>
  *
  * <p><b>纯契约</b>：只接收蓝图侧数据（蓝图头 ＋ 两个来源视图），<b>不得</b>出现 {@code net.minecraft}
  * 类型——与其它扩展点同口径（见 {@code AGENTS.md} §设计取向第一条与第二条）。</p>
@@ -19,10 +17,10 @@ import club.heiqi.qz_architect.blueprint.model.BlueprintHeader;
  * <p><b>返回值语义</b>：返回 {@code null} 表示「本次不由我接管」，注册表会继续问下一个；
  * 返回来源即胜出。想显式拒绝（而不是不接管）应抛 {@link IOException}——那会让整次采集失败并如实报错。</p>
  *
- * <p><b>两条已知边界（如实登记）</b>：① 两个来源视图目前挂在 {@link DenseBlueprintCellSource} 下
- * （历史位置），第三方实现契约就得引用这个原版实现类的内部接口名——视图本身是纯核心类型，将来若第三方
- * 接入变多，可把它们提为核心顶层类型（届时是纯搬迁）；② 本扩展点只覆盖<b>从世界采集</b>这条路径；
- * 「从已有蓝图读」不算创建（例如放置路径的变换读取），因此不走本扩展点。</p>
+ * <p>状态与附加数据分别依赖顶层纯契约 {@link LocalStateSource} 和 {@link LocalTileEntitySource}。
+ * 返回的 {@link CellSource} 必须保持本次授权 header 的值与其派生 cell 总数；不匹配时失败，不回落。
+ * 读取同步返回完整 cell 或失败。活捕获不承诺快照，
+ * 不得作为已经完成输入校验的放置来源。本扩展点只覆盖从世界采集；已有蓝图的变换读取不走本接口。</p>
  */
 public interface BlueprintCaptureAdapter {
 
@@ -35,10 +33,10 @@ public interface BlueprintCaptureAdapter {
      * @return 采集来源；返回 {@code null} 表示不接管
      * @throws IOException 采集失败或显式拒绝
      */
-    QzbpBinaryCodec.CubicCellSource capture(
+    CellSource capture(
         BlueprintHeader header,
-        DenseBlueprintCellSource.LocalStateSource states,
-        DenseBlueprintCellSource.LocalTileEntitySource tileEntities) throws IOException;
+        LocalStateSource states,
+        LocalTileEntitySource tileEntities) throws IOException;
 
     /**
      * 稳定标识（建议 {@code modid:name} 形态）。

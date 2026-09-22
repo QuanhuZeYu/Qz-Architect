@@ -14,8 +14,9 @@ import java.util.Map;
 
 import org.junit.Test;
 
-import club.heiqi.qz_architect.blueprint.io.QzbpBinaryCodec;
 import club.heiqi.qz_architect.blueprint.model.BlueprintHeader;
+import club.heiqi.qz_architect.blueprint.model.CellSource;
+import club.heiqi.qz_architect.blueprint.model.ContentId;
 import club.heiqi.qz_architect.blueprint.model.CubicCell;
 
 /**
@@ -36,14 +37,34 @@ import club.heiqi.qz_architect.blueprint.model.CubicCell;
  */
 public class BlueprintCaptureAdaptersTest {
 
-    /** 桩来源：只用来断言「哪个适配器的返回值胜出」，不参与真实读取。 */
-    private static final QzbpBinaryCodec.CubicCellSource SOURCE = new QzbpBinaryCodec.CubicCellSource() {
+    private static final BlueprintHeader HEADER = header("Capture");
+    private static final StubCellSource SOURCE = new StubCellSource();
+
+    /** 来源桩同时用于选择顺序与授权范围的回归检查，不参与 cell 读取。 */
+    private static final class StubCellSource implements CellSource {
+
+        private long cellCount = HEADER.getCellCount();
 
         @Override
-        public CubicCell get(long cellIndex) {
+        public BlueprintHeader getHeader() {
+            // 相等但不是同一个对象，来源接纳必须按值判定。
+            return header("Capture");
+        }
+
+        @Override
+        public long getCellCount() {
+            return cellCount;
+        }
+
+        @Override
+        public CubicCell getCell(long cellIndex) {
             return null;
         }
-    };
+    }
+
+    private static BlueprintHeader header(String name) {
+        return new BlueprintHeader(ContentId.parse("test:capture"), name, 1, 1, 1);
+    }
 
     @Test
     public void asksInRegistrationOrderAndStopsAtTheFirstNonNull() throws IOException {
@@ -51,7 +72,7 @@ public class BlueprintCaptureAdaptersTest {
         BlueprintCaptureAdapters.register(adapter("test:third_party", asked, null));
         BlueprintCaptureAdapters.register(adapter("test:builtin", asked, SOURCE));
 
-        QzbpBinaryCodec.CubicCellSource result = BlueprintCaptureAdapters.capture(null, null, null);
+        CellSource result = BlueprintCaptureAdapters.capture(HEADER, null, null);
 
         assertEquals("必须按注册顺序询问：先第三方、后内置", Arrays.asList("test:third_party", "test:builtin"), asked);
         assertSame("第一个返回非 null 的适配器胜出", SOURCE, result);
@@ -59,9 +80,24 @@ public class BlueprintCaptureAdaptersTest {
         // 短路：再加一个「总是接管」的适配器，它排在后面，因此这一次也不该被问到
         asked.clear();
         BlueprintCaptureAdapters.register(adapter("test:greedy", asked, SOURCE));
-        assertSame("已有人接管时结果不变", SOURCE, BlueprintCaptureAdapters.capture(null, null, null));
+        assertSame("已有人接管时结果不变", SOURCE, BlueprintCaptureAdapters.capture(HEADER, null, null));
         assertEquals("已有人接管后不得继续问后面的适配器",
             Arrays.asList("test:third_party", "test:builtin"), asked);
+
+        // 返回头部不能改变本次授权元数据；拒绝后不得询问 greedy。
+        asked.clear();
+        assertThrows(IOException.class, () -> BlueprintCaptureAdapters.capture(header("Changed"), null, null));
+        assertEquals(Arrays.asList("test:third_party", "test:builtin"), asked);
+
+        // 头部相等仍不能接受另一个 cell 范围；与成功路径复用同一注册链，避免静态注册残留。
+        asked.clear();
+        SOURCE.cellCount = 0;
+        try {
+            assertThrows(IOException.class, () -> BlueprintCaptureAdapters.capture(HEADER, null, null));
+            assertEquals(Arrays.asList("test:third_party", "test:builtin"), asked);
+        } finally {
+            SOURCE.cellCount = HEADER.getCellCount();
+        }
     }
 
     @Test
@@ -90,14 +126,14 @@ public class BlueprintCaptureAdaptersTest {
 
     /** 记录被问过的 id；{@code result} 为 null 表示「不接管」。 */
     private static BlueprintCaptureAdapter adapter(
-        final String id, final List<String> asked, final QzbpBinaryCodec.CubicCellSource result) {
+        final String id, final List<String> asked, final CellSource result) {
         return new BlueprintCaptureAdapter() {
 
             @Override
-            public QzbpBinaryCodec.CubicCellSource capture(
+            public CellSource capture(
                 BlueprintHeader header,
-                DenseBlueprintCellSource.LocalStateSource states,
-                DenseBlueprintCellSource.LocalTileEntitySource tileEntities) {
+                LocalStateSource states,
+                LocalTileEntitySource tileEntities) {
                 asked.add(id);
                 return result;
             }
