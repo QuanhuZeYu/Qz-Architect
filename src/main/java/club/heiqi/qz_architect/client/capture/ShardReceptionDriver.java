@@ -1,10 +1,9 @@
 package club.heiqi.qz_architect.client.capture;
 
 import java.io.IOException;
-import java.security.MessageDigest;
-import java.security.NoSuchAlgorithmException;
 import java.util.Objects;
 
+import club.heiqi.qz_architect.blueprint.transfer.BlueprintDigest;
 import club.heiqi.qz_architect.blueprint.transfer.ShardRetryPolicy;
 
 /**
@@ -232,7 +231,8 @@ public final class ShardReceptionDriver {
      * 到齐后的收口：整体摘要校验 → 交付并删除暂存；不符或拼接失败则整目录丢弃。
      *
      * <p>「不产出半成品档案」的落点就在这里：摘要不符时先 {@code discard()} 再回调失败，交付面永远拿不到
-     * 半成品。校验用 {@link MessageDigest#isEqual}（常量时间比较）。</p>
+     * 半成品。摘要的算法与比较统一走 {@link BlueprintDigest}（{@code sha256} + {@code matches}）——
+     * 与发送侧（{@code ShardStore} 增量摘要）同一实现，口径分叉在这里没有任何容身之处。</p>
      */
     private void finish() {
         if (finished) {
@@ -241,7 +241,7 @@ public final class ShardReceptionDriver {
         finished = true;
         try {
             byte[] bytes = reception.assemble(headerBytes);
-            if (!MessageDigest.isEqual(sha256(bytes), digest)) {
+            if (!BlueprintDigest.matches(BlueprintDigest.sha256(bytes), digest)) {
                 reception.discard();
                 outcome.failed(new IOException("Assembled blueprint digest does not match"));
                 return;
@@ -251,14 +251,6 @@ public final class ShardReceptionDriver {
         } catch (IOException | RuntimeException failure) {
             reception.discard();
             outcome.failed(failure);
-        }
-    }
-
-    private static byte[] sha256(byte[] bytes) {
-        try {
-            return MessageDigest.getInstance("SHA-256").digest(bytes);
-        } catch (NoSuchAlgorithmException impossible) {
-            throw new IllegalStateException("SHA-256 must be available", impossible);
         }
     }
 }

@@ -3,19 +3,19 @@ package club.heiqi.qz_architect.client.capture;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.IOException;
-import java.security.MessageDigest;
-import java.security.NoSuchAlgorithmException;
 import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Objects;
 
 import club.heiqi.qz_architect.QzArchitect;
 import club.heiqi.qz_architect.blueprint.io.BlueprintFormatException;
+import club.heiqi.qz_architect.blueprint.transfer.BlueprintDigest;
 import club.heiqi.qz_architect.blueprint.transfer.ShardBitmap;
 import club.heiqi.qz_architect.blueprint.transfer.ShardHeader;
 
@@ -97,7 +97,9 @@ public final class CaptureReception {
         Objects.requireNonNull(gameDirectory, "gameDirectory");
         Objects.requireNonNull(headerBytes, "headerBytes");
         ShardBitmap received = ShardBitmap.of(shardCount);
-        byte[] fingerprint = sha256(headerBytes);
+        // 会话身份指纹 = header 的 SHA-256（header 含 blueprintId / 尺寸 / 原点，足以区分两次捕获）；
+        // 摘要实现统一走 BlueprintDigest，与整体摘要同一入口（口径分叉无容身之处）。
+        byte[] fingerprint = BlueprintDigest.sha256(headerBytes);
         Path directory = pendingRoot(gameDirectory).resolve(SESSION_PREFIX + normalizeBlueprintId(blueprintId));
         // 续收判据是「指纹值相符」，不是「指纹文件存在」（第 68 路 F1 实测 ADOPTED_STALE_SHARD）：
         // deleteSessionBestEffort 尽力而为，删除失败时旧目录会连指纹带片一起留下，旧实现据此 restore，
@@ -158,22 +160,13 @@ public final class CaptureReception {
         return true;
     }
 
-    /** @return header 的 SHA-256（会话身份指纹；header 含 blueprintId / 尺寸 / 原点，足以区分两次捕获） */
-    private static byte[] sha256(byte[] bytes) {
-        try {
-            return MessageDigest.getInstance("SHA-256").digest(bytes);
-        } catch (NoSuchAlgorithmException impossible) {
-            throw new IllegalStateException("SHA-256 must be available", impossible);
-        }
-    }
-
     private static boolean fingerprintMatches(Path directory, byte[] fingerprint) {
         Path file = directory.resolve(SESSION_FILE);
         if (!Files.isRegularFile(file)) {
             return false;
         }
         try {
-            return MessageDigest.isEqual(Files.readAllBytes(file), fingerprint);
+            return BlueprintDigest.matches(Files.readAllBytes(file), fingerprint);
         } catch (IOException | RuntimeException unreadable) {
             return false;
         }
@@ -258,7 +251,8 @@ public final class CaptureReception {
         }
         ShardHeader.payloadOf(frame);
         Path target = directory.resolve(shardFileName(shardIndex));
-        if (Files.exists(target) && MessageDigest.isEqual(Files.readAllBytes(target), frame)) {
+        // 帧字节判重不是摘要比较：整帧逐字节相等用 Arrays.equals（摘要比较的口径在 BlueprintDigest.matches）
+        if (Files.exists(target) && Arrays.equals(Files.readAllBytes(target), frame)) {
             received.markReceived(shardIndex);
             return false;
         }

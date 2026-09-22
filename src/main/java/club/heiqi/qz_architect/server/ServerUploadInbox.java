@@ -2,7 +2,6 @@ package club.heiqi.qz_architect.server;
 
 import java.io.IOException;
 import java.nio.file.Path;
-import java.security.MessageDigest;
 import java.util.Arrays;
 import java.util.BitSet;
 import java.util.HashSet;
@@ -169,7 +168,7 @@ public final class ServerUploadInbox<P> {
 
         Delivered previous = delivered.get(owner);
         if (previous != null && previous.requestId == intent.getRequestId()
-            && Arrays.equals(previous.digest, intent.getDigest())) {
+            && BlueprintDigest.matches(previous.digest, intent.getDigest())) {
             // 同一次提交的重发：它已经被交付过了。再交付一次就是"玩家点一下、世界里多出两个投影"。
             // 摘要也要一并相同——客户端重启后请求 id 会从头数，只比 id 会把一次新的提交误判成重发。
             uplink.status(
@@ -181,7 +180,7 @@ public final class ServerUploadInbox<P> {
 
         byte[] cached = cache.find(intent.getDigest());
         if (cached != null && cached.length == intent.getTotalBytes()) {
-            if (MessageDigest.isEqual(BlueprintDigest.sha256(cached), intent.getDigest())) {
+            if (BlueprintDigest.matches(BlueprintDigest.sha256(cached), intent.getDigest())) {
                 dropSession(owner);
                 QzArchitect.LOG.info(
                     "Blueprint upload from {} reuses cached content ({} bytes, digest {}): nothing to transfer",
@@ -200,7 +199,7 @@ public final class ServerUploadInbox<P> {
         }
 
         Session existing = sessions.get(owner);
-        if (existing != null && Arrays.equals(existing.digest, intent.getDigest())) {
+        if (existing != null && BlueprintDigest.matches(existing.digest, intent.getDigest())) {
             if (!existing.sameIdentity(intent)) {
                 // 会话身份绑定内容、计划及完整性元数据（§8.2）：同一个摘要声明了两种计划或长度，
                 // 两者不可能都对。不能静默沿用旧计划——沿用会让收齐后的 toCreateRequest 抛 IAE，
@@ -273,7 +272,7 @@ public final class ServerUploadInbox<P> {
         Session session = sessions.get(owner);
         if (session == null) {
             Delivered last = delivered.get(owner);
-            if (last != null && Arrays.equals(last.digest, shard.getDigest())) {
+            if (last != null && BlueprintDigest.matches(last.digest, shard.getDigest())) {
                 // 刚交付完同一份内容：这批片来自"答复还在路上"或协商超时后的盲发，不是异常。
                 // 命中缓存时它们注定白跑（客户端最多在协商窗口内等 1 秒）——静默丢弃即可。
                 return;
@@ -287,7 +286,7 @@ public final class ServerUploadInbox<P> {
             }
             return;
         }
-        if (!Arrays.equals(session.digest, shard.getDigest())) {
+        if (!BlueprintDigest.matches(session.digest, shard.getDigest())) {
             // 摘要不同就是另一份蓝图：混进同一个会话等于把两份内容拼在一起
             QzArchitect.LOG.warn(
                 "Discarding a blueprint shard from {}: it belongs to digest {}, not to the upload in flight",

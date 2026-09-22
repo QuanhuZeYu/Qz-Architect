@@ -3,7 +3,6 @@ package club.heiqi.qz_architect.blueprint.transfer;
 import java.io.IOException;
 import java.io.RandomAccessFile;
 import java.nio.file.Path;
-import java.util.Arrays;
 import java.util.Objects;
 
 import club.heiqi.qz_architect.blueprint.io.BlueprintFormatException;
@@ -128,7 +127,9 @@ public final class UploadReception implements AutoCloseable {
         if (produced) {
             throw new IllegalStateException("Upload archive was already handed out");
         }
-        byte[] archive = new byte[Math.addExact(headerBytes.length, (int) written)];
+        // written 是 long 累计，上界可达 2^31（4096 片 × 512 KiB）超出 int 域：(int) 先截断成负数
+        // 会让 addExact 的防线失效、退化成 NegativeArraySizeException。toIntExact 在分配前响亮拒绝。
+        byte[] archive = new byte[Math.addExact(headerBytes.length, Math.toIntExact(written))];
         int cursor = headerBytes.length;
         System.arraycopy(headerBytes, 0, archive, 0, headerBytes.length);
         for (int shard = 0; shard < plan.shardCount(); shard++) {
@@ -137,7 +138,7 @@ public final class UploadReception implements AutoCloseable {
             cursor += payloadBytes[shard];
         }
         // 整体校验（header 纳入双方相同口径）：失败即会话失败，不产出半成品蓝图，也不可重试出结果。
-        if (!Arrays.equals(BlueprintDigest.sha256(archive), expectedDigest)) {
+        if (!BlueprintDigest.matches(BlueprintDigest.sha256(archive), expectedDigest)) {
             failure = "archive failed its overall digest check";
             throw new BlueprintFormatException("Upload archive failed its overall digest check");
         }

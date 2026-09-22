@@ -5,7 +5,6 @@ import java.io.IOException;
 import java.io.RandomAccessFile;
 import java.nio.file.Path;
 import java.security.MessageDigest;
-import java.security.NoSuchAlgorithmException;
 import java.util.Objects;
 
 /**
@@ -81,7 +80,7 @@ public final class ShardStore implements Closeable {
         RandomAccessFile handle = null;
         try {
             handle = new RandomAccessFile(lease.path().toFile(), "rw");
-            MessageDigest digest = sha256();
+            MessageDigest digest = BlueprintDigest.newDigest();
             // 整份档案摘要 = header + 全部 cell 字节：接收侧拿到的是这两段拼起来的 .qzbp 字节，
             // 摘要若不含 header，客户端「到齐后整体校验」在真实链路上永远失败。此前只 update cell 字节，
             // 第 67 路的端到端用例（真保留件 → 编排 → 解码器）实测到这条必然失败。
@@ -253,14 +252,6 @@ public final class ShardStore implements Closeable {
     private void requireOpen() {
         if (closed) {
             throw new IllegalStateException("Shard store is closed");
-        }
-    }
-
-    private static MessageDigest sha256() {
-        try {
-            return MessageDigest.getInstance("SHA-256");
-        } catch (NoSuchAlgorithmException impossible) {
-            throw new IllegalStateException("SHA-256 must be available", impossible);
         }
     }
 }

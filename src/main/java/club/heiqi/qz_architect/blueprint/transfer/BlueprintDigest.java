@@ -19,6 +19,23 @@ public final class BlueprintDigest {
     private BlueprintDigest() {}
 
     /**
+     * 新建一个流式摘要器：整份内容很长、边写边算时用它（{@link ShardStore} 的整份摘要）；
+     * 一次性字节走 {@link #sha256(byte[])}。
+     *
+     * <p><b>算法获取只在本类发生</b>：这是「两端共用一个实现」的落点——任何一侧再自己写
+     * {@code MessageDigest.getInstance("SHA-256")} 都会重新引入口径分叉的风险（见类注释）。</p>
+     */
+    public static MessageDigest newDigest() {
+        try {
+            return MessageDigest.getInstance(ALGORITHM);
+        } catch (NoSuchAlgorithmException impossible) {
+            // SHA-256 是 JRE 必备算法，拿不到说明运行环境已损坏；没有内容标识就没有"命中免传"，
+            // 只能让这次上传失败（调用方按失败回执处理），而不是悄悄退化成每次都全量传。
+            throw new IllegalStateException("SHA-256 is not available in this JRE", impossible);
+        }
+    }
+
+    /**
      * @param bytes 待摘要的字节
      * @return SHA-256 摘要（32 字节）
      */
@@ -26,13 +43,18 @@ public final class BlueprintDigest {
         if (bytes == null) {
             throw new IllegalArgumentException("Cannot digest null bytes");
         }
-        try {
-            return MessageDigest.getInstance(ALGORITHM).digest(bytes);
-        } catch (NoSuchAlgorithmException impossible) {
-            // SHA-256 是 JRE 必备算法，拿不到说明运行环境已损坏；没有内容标识就没有"命中免传"，
-            // 只能让这次上传失败（调用方按失败回执处理），而不是悄悄退化成每次都全量传。
-            throw new IllegalStateException("SHA-256 is not available in this JRE", impossible);
-        }
+        return newDigest().digest(bytes);
+    }
+
+    /**
+     * 摘要比较的唯一口径：委托 {@link MessageDigest#isEqual}（常量时间，长度不等即不等）。
+     *
+     * <p>整份摘要的每一处比对（下载侧收口、上传侧收齐、缓存命中判据）都走这里——比较方式也是口径
+     * 的一部分，散落的 {@code Arrays.equals} 会让「相等的判据」出现第二套写法。注意它只服务<b>摘要</b>：
+     * 帧字节的判重不是摘要比较，直接用 {@code Arrays.equals}。</p>
+     */
+    public static boolean matches(byte[] left, byte[] right) {
+        return MessageDigest.isEqual(left, right);
     }
 
     /** @return 小写十六进制文本；{@code null} 输入返回 {@code null} */
