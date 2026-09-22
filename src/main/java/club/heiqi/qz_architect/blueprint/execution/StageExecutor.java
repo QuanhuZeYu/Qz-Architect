@@ -21,7 +21,7 @@ import club.heiqi.qz_architect.blueprint.transfer.ShardStore;
 /**
  * 有界阶段执行域。外部只能提交内置纯编码和串行存储动作，不能提交 Runnable/世界闭包。
  * 预留同时覆盖排队、运行及邮箱驻留；后台只投递回执，不调用作业或改变业务生命周期。
- * 容量计数属于线程安全资源租约，业务状态、身份代次及派发决定仍只由 owner 修改。
+ * 容量计数属于线程安全资源租约，普通阶段额度与控制清理额度分账，互不挤占；业务状态、身份代次及派发决定仍只由 owner 修改。
  */
 public final class StageExecutor implements AutoCloseable {
     public enum Domain { PURE_WORKER, SERIAL_IO }
@@ -60,6 +60,8 @@ public final class StageExecutor implements AutoCloseable {
     public final class Ticket<T extends Value> implements AutoCloseable {
         private final Session session;
         private final StageIdentity identity;
+        /** 控制票（存储清理责任）不占普通阶段额度，防止多会话仅持 store 时饿死编码/IO。 */
+        private final boolean control;
         private long bytes;
         private StoreLease storeLease;
         private boolean submitted, discarded, released, delivered;
@@ -67,8 +69,8 @@ public final class StageExecutor implements AutoCloseable {
         private int outputLimit;
         private BlueprintDecodePolicy encodingPolicy;
         private Completion<T> completion;
-        private Ticket(Session session, StageIdentity identity, long bytes) {
-            this.session = session; this.identity = identity; this.bytes = bytes;
+        private Ticket(Session session, StageIdentity identity, long bytes, boolean control) {
+            this.session = session; this.identity = identity; this.bytes = bytes; this.control = control;
         }
         public StageIdentity identity() { return identity; }
         @Override public void close() {
@@ -77,7 +79,7 @@ public final class StageExecutor implements AutoCloseable {
         }
     }
 
-    /** 存储责任先占一个独立完成槽；owner 停止后，关闭仍在串行 IO 队列中自动完成。 */
+    /** 存储责任先占一张控制票（独立于普通阶段额度）；owner 停止后，关闭仍在串行 IO 队列中自动完成。 */
     public final class StoreLease {
         private final Session session;
         private final Ticket<Receipt> cleanup;
@@ -140,7 +142,8 @@ public final class StageExecutor implements AutoCloseable {
         public StoreLease reserveStore(long retainedInputBytes, long byteLimit) throws BlueprintTooLargeException {
             requireOwner();
             if (storage != null) throw new IllegalStateException("Session already owns a store");
-            Ticket<Receipt> ticket = reserve(-1L, "storage-cleanup", retainedInputBytes, byteLimit, false);
+            // 清理责任走控制额度：store 关闭绝不能与编码/IO 争普通槽而在多会话下死等。
+            Ticket<Receipt> ticket = reserve(-1L, "storage-cleanup", retainedInputBytes, byteLimit, false, true);
             if (ticket == null) return null;
             storage = new StoreLease(this, ticket);
             return storage;
@@ -164,7 +167,7 @@ public final class StageExecutor implements AutoCloseable {
             Objects.requireNonNull(policy, "policy");
             if (work < 0 || inputLimit < 0 || outputLimit < 1) throw new IllegalArgumentException("Invalid stage cost");
             long cost = Math.addExact(Math.multiplyExact(4L, inputLimit), Math.multiplyExact(4L, outputLimit));
-            Ticket<EncodedCell> ticket = reserve(work, rules, cost, byteLimit, false);
+            Ticket<EncodedCell> ticket = reserve(work, rules, cost, byteLimit, false, false);
             if (ticket != null) {
                 ticket.inputLimit = inputLimit;
                 ticket.outputLimit = outputLimit;
@@ -192,7 +195,7 @@ public final class StageExecutor implements AutoCloseable {
             requireOwner();
             requireStore(store);
             byte[] bytes = cell.requireBytes();
-            Ticket<Receipt> ticket = reserve(work, rules, bytes.length, byteLimit, false);
+            Ticket<Receipt> ticket = reserve(work, rules, bytes.length, byteLimit, false, false);
             if (ticket != null) {
                 dispatch(ticket, Domain.SERIAL_IO, () -> { store.appendCell(work, bytes); return Receipt.DONE; });
             }
@@ -201,7 +204,7 @@ public final class StageExecutor implements AutoCloseable {
         public Ticket<Receipt> complete(long work, String rules, ShardStore store, long byteLimit)
             throws BlueprintTooLargeException {
             requireStore(store);
-            Ticket<Receipt> ticket = reserve(work, rules, 0L, byteLimit, false);
+            Ticket<Receipt> ticket = reserve(work, rules, 0L, byteLimit, false, false);
             if (ticket != null) dispatch(ticket, Domain.SERIAL_IO, () -> { store.complete(); return Receipt.DONE; });
             return ticket;
         }
@@ -227,8 +230,8 @@ public final class StageExecutor implements AutoCloseable {
                 throw new IllegalStateException("Store is not exclusively owned by this session");
             }
         }
-        private <T extends Value> Ticket<T> reserve(long work, String rules, long cost, long byteLimit, boolean cleanup)
-            throws BlueprintTooLargeException {
+        private <T extends Value> Ticket<T> reserve(long work, String rules, long cost, long byteLimit,
+            boolean cleanup, boolean control) throws BlueprintTooLargeException {
             requireOwner();
             if (byteLimit < 1 || cost < 0 || cost > byteLimit) {
                 throw new BlueprintTooLargeException("Stage input/result reservation exceeds retained byte budget");
@@ -237,12 +240,19 @@ public final class StageExecutor implements AutoCloseable {
                 if (closed || (sealed && !cleanup)) throw new IllegalStateException("Stage dispatch is sealed");
                 long effectiveLimit = Math.min(byteLimit, retainedByteLimit);
                 if (cost > effectiveLimit) throw new BlueprintTooLargeException("Single stage exceeds global byte budget");
-                if (tickets.size() >= taskLimit || outstanding >= activeTaskLimit
+                // 普通额度上限 activeTaskLimit，控制额度上限 taskLimitGlobal，两账分离：
+                // 多会话同时仅持 store（清理票）时不得吃满普通额度，令编码/IO 预留死等。
+                boolean capacityExhausted = control
+                    ? controlOutstanding >= taskLimitGlobal
+                    : outstanding - controlOutstanding >= activeTaskLimit;
+                if (tickets.size() >= taskLimit || capacityExhausted
                     || bytes > effectiveLimit - cost || retainedBytes > effectiveLimit - cost) return null;
                 Ticket<T> ticket = new Ticket<T>(this,
-                    new StageIdentity(job, generation, work, Math.addExact(attempt, 1L), source, rules), cost);
+                    new StageIdentity(job, generation, work, Math.addExact(attempt, 1L), source, rules), cost, control);
                 attempt = ticket.identity.attempt();
-                tickets.add(ticket); outstanding++; bytes += cost; retainedBytes += cost;
+                tickets.add(ticket); outstanding++;
+                if (control) controlOutstanding++;
+                bytes += cost; retainedBytes += cost;
                 return ticket;
             }
         }
@@ -269,6 +279,7 @@ public final class StageExecutor implements AutoCloseable {
     private int activeTaskLimit;
     private long retainedByteLimit = Long.MAX_VALUE;
     private int outstanding;
+    private int controlOutstanding;
     private long retainedBytes;
     private boolean closed;
 
@@ -285,8 +296,9 @@ public final class StageExecutor implements AutoCloseable {
         });
         cleanupRetries.setRemoveOnCancelPolicy(true);
     }
+    /** 普通与控制额度之和至多 2*taskLimitGlobal，队列按该上限留足容量，派发不因队列满被拒。 */
     private static ThreadPoolExecutor executor(String name, int slots) {
-        return new ThreadPoolExecutor(1, 1, 0L, TimeUnit.MILLISECONDS, new ArrayBlockingQueue<Runnable>(slots), work -> {
+        return new ThreadPoolExecutor(1, 1, 0L, TimeUnit.MILLISECONDS, new ArrayBlockingQueue<Runnable>(slots * 2), work -> {
             Thread thread = new Thread(work, name);
             thread.setDaemon(true);
             return thread;
@@ -304,6 +316,7 @@ public final class StageExecutor implements AutoCloseable {
         if (tasks < 3 || tasks > taskLimitGlobal || bytes < 1L) throw new IllegalArgumentException("Invalid stage capacity");
         activeTaskLimit = tasks; retainedByteLimit = bytes;
     }
+    /** 总在途预留数（普通＋控制）。 */
     public synchronized int outstandingTasks() { return outstanding; }
     public synchronized long retainedBytes() { return retainedBytes; }
 
@@ -335,7 +348,7 @@ public final class StageExecutor implements AutoCloseable {
             if (failure == null) pendingRetirements.remove(lease);
             else if (!lease.retryScheduled) {
                 lease.retryScheduled = true;
-                // 每份已接纳存储至多一个延迟重试；控制槽独立于普通进度，owner 已停止也继续收敛。
+                // 每份已接纳存储至多一个延迟重试；控制票独立于普通进度，owner 已停止也继续收敛。
                 cleanupRetries.schedule(() -> {
                     synchronized (StageExecutor.this) {
                         lease.retryScheduled = false;
@@ -358,7 +371,9 @@ public final class StageExecutor implements AutoCloseable {
         ticket.released = true;
         ticket.session.tickets.remove(ticket);
         ticket.session.bytes -= ticket.bytes;
-        outstanding--; retainedBytes -= ticket.bytes;
+        outstanding--;
+        if (ticket.control) controlOutstanding--;
+        retainedBytes -= ticket.bytes;
         shutdownIfDrained();
     }
     /** 只封执行域；不中断在途 IO。各作业仍须先完成自己的存储关闭责任。 */

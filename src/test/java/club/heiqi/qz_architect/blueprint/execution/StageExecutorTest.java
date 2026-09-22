@@ -138,6 +138,43 @@ public class StageExecutorTest {
         }
     }
 
+    @Test
+    public void storeCleanupReservationsDoNotStarveOrdinaryStageWork() throws Exception {
+        // 回归：清理票走独立控制额度。两个会话仅持 store（各占一张清理票）占满控制额度时，
+        // 普通编码预留仍必须成功，否则多会话并发捕获会在「等清理槽释放、清理又等普通槽」上死等。
+        // finally 必须先收敛会话与清理责任再删目录：失败路径若不收敛，删目录异常会遮蔽真正断言失败。
+        Path dir = Files.createTempDirectory("stage-cleanup-quota");
+        StageExecutor executor = new StageExecutor(2);
+        ShardPlan plan = ShardPlan.of(1L, 1);
+        StageExecutor.Session one = executor.open(JobId.create(), "source", 2);
+        StageExecutor.Session two = executor.open(JobId.create(), "source", 2);
+        StageExecutor.Session three = executor.open(JobId.create(), "source", 2);
+        StageExecutor.StoreLease leaseOne = one.reserveStore(ShardStore.retainedCost(plan, 0), CAPACITY);
+        StageExecutor.StoreLease leaseTwo = two.reserveStore(ShardStore.retainedCost(plan, 0), CAPACITY);
+        try {
+            assertNotNull(leaseOne);
+            assertNotNull(leaseTwo);
+            leaseOne.bind(ShardStore.create(dir, plan, new byte[0]));
+            leaseTwo.bind(ShardStore.create(dir, plan, new byte[0]));
+            assertNull("控制额度上限是全局槽位数，超出的清理预留必须被拒",
+                three.reserveStore(ShardStore.retainedCost(plan, 0), CAPACITY));
+            assertNotNull("清理票占满控制额度时普通编码仍必须可预留",
+                one.reserveEncoding(0L, "rules", CellCost.BASE, 1, POLICY, CAPACITY));
+            assertNotNull("清理票占满控制额度时普通编码仍必须可预留",
+                two.reserveEncoding(0L, "rules", CellCost.BASE, 1, POLICY, CAPACITY));
+            one.close(); two.close(); three.close();
+            await(() -> leaseOne.isClosed() && leaseTwo.isClosed() && executor.outstandingTasks() == 0);
+        } finally {
+            one.close(); two.close(); three.close();
+            executor.close();
+            if (leaseOne != null) await(leaseOne::isClosed);
+            if (leaseTwo != null) await(leaseTwo::isClosed);
+            Path root = dir.resolve(".qz-architect-temporary");
+            if (Files.exists(root)) Files.delete(root);
+            Files.delete(dir);
+        }
+    }
+
     private static <T extends StageExecutor.Value> StageExecutor.Completion<T> receive(
         StageExecutor.Session session, StageExecutor.Ticket<T> ticket) throws Exception {
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5L);
