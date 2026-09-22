@@ -50,76 +50,79 @@ public final class DenseBlueprintCellSource implements CellSource {
 
     @Override
     public CubicCell getCell(long cellIndex) throws IOException {
-        long baseX = Math.multiplyExact(header.getCellX(cellIndex), CubicCell.EDGE);
-        long baseY = Math.multiplyExact(header.getCellY(cellIndex), CubicCell.EDGE);
-        long baseZ = Math.multiplyExact(header.getCellZ(cellIndex), CubicCell.EDGE);
-        long availableX = header.getSizeX() - baseX;
-        long availableY = header.getSizeY() - baseY;
-        long availableZ = header.getSizeZ() - baseZ;
+        CellCapture capture = beginCell(cellIndex);
+        while (!capture.isComplete()) capture.advance();
+        return capture.result();
+    }
 
-        List<BlueprintState> palette = new ArrayList<BlueprintState>();
-        palette.add(BlueprintState.empty());
-        Map<BlueprintState, Integer> paletteIds = new LinkedHashMap<BlueprintState, Integer>();
-        int[] ids = new int[CubicCell.VOLUME];
-        List<Integer> componentIndices = new ArrayList<Integer>();
-        List<ComponentData[]> components = new ArrayList<ComponentData[]>();
-        long componentBytes = 0L;
+    /** 活捕获持有的单 cell 累积；与同步 getCell 共用同一组装算法，不把半成品当作 CellSource 值。 */
+    public CellCapture beginCell(long cellIndex) {
+        return new CellCapture(new CaptureWorkPlan(header).slice(cellIndex));
+    }
 
-        for (int localY = 0; localY < CubicCell.EDGE; localY++) {
-            for (int localZ = 0; localZ < CubicCell.EDGE; localZ++) {
-                for (int localX = 0; localX < CubicCell.EDGE; localX++) {
-                    int localIndex = CubicCell.localIndex(localX, localY, localZ);
-                    if (localX >= availableX || localY >= availableY || localZ >= availableZ) {
-                        ids[localIndex] = 0;
-                        continue;
+    public final class CellCapture {
+        private final club.heiqi.qz_architect.blueprint.execution.WorkSlice slice;
+        private final List<BlueprintState> palette = new ArrayList<BlueprintState>();
+        private final Map<BlueprintState, Integer> paletteIds = new LinkedHashMap<BlueprintState, Integer>();
+        private final int[] ids = new int[CubicCell.VOLUME];
+        private final List<Integer> componentIndices = new ArrayList<Integer>();
+        private final List<ComponentData[]> components = new ArrayList<ComponentData[]>();
+        private long componentBytes;
+        private int index;
+
+        private CellCapture(club.heiqi.qz_architect.blueprint.execution.WorkSlice slice) {
+            this.slice = slice;
+            palette.add(BlueprintState.empty());
+        }
+
+        public boolean isComplete() { return index == CubicCell.VOLUME; }
+
+        /** 一次最多观察一个位置；只在本格完整校验后前移游标，失败由作业弃置累积。 */
+        public void advance() throws IOException {
+            if (isComplete()) throw new IllegalStateException("Cell capture is complete");
+            int localX = index % CubicCell.EDGE;
+            int localZ = index / CubicCell.EDGE % CubicCell.EDGE;
+            int localY = index / CubicCell.EDGE / CubicCell.EDGE;
+            long x = slice.minX() + localX, y = slice.minY() + localY, z = slice.minZ() + localZ;
+            if (x <= slice.maxX() && y <= slice.maxY() && z <= slice.maxZ()) {
+                BlueprintContent content = Objects.requireNonNull(source.readContent(x, y, z), "content source result");
+                BlueprintState state = content.getState();
+                if (!state.isEmpty()) {
+                    ComponentData[] entryComponents = content.getComponents();
+                    policy.requireComponentCount(entryComponents.length);
+                    for (ComponentData component : entryComponents) {
+                        int size = component.size();
+                        if (size > policy.getMaxTileEntityPayloadBytes()) {
+                            throw new club.heiqi.qz_architect.blueprint.io.BlueprintTooLargeException("Component payload exceeds capture policy");
+                        }
+                        componentBytes = policy.consumeCellComponentPayloadBytes(componentBytes, size);
                     }
-
-                    BlueprintContent content = Objects.requireNonNull(
-                        source.readContent(baseX + localX, baseY + localY, baseZ + localZ), "content source result");
-                    BlueprintState state = content.getState();
-                    if (state.isEmpty()) {
-                        ids[localIndex] = 0;
-                        continue;
-                    }
-
                     Integer paletteId = paletteIds.get(state);
                     if (paletteId == null) {
                         paletteId = palette.size();
                         paletteIds.put(state, paletteId);
                         palette.add(state);
                     }
-                    ids[localIndex] = paletteId;
-                    {
-                        ComponentData[] entryComponents = content.getComponents();
-                        policy.requireComponentCount(Objects.requireNonNull(entryComponents, "component source result").length);
-                        for (ComponentData component : entryComponents) {
-                            int size = Objects.requireNonNull(component, "component").size();
-                            if (size > policy.getMaxTileEntityPayloadBytes()) {
-                                throw new club.heiqi.qz_architect.blueprint.io.BlueprintTooLargeException("Component payload exceeds capture policy");
-                            }
-                            componentBytes = policy.consumeCellComponentPayloadBytes(componentBytes, size);
-                        }
-                        if (entryComponents.length != 0) {
-                            componentIndices.add(Integer.valueOf(localIndex));
-                            components.add(BlueprintContent.canonicalComponents(entryComponents));
-                        }
+                    ids[index] = paletteId;
+                    if (entryComponents.length != 0) {
+                        componentIndices.add(Integer.valueOf(index));
+                        components.add(BlueprintContent.canonicalComponents(entryComponents));
                     }
                 }
             }
+            index++;
         }
 
-        PaletteIdVolume.Builder volume = new PaletteIdVolume.Builder(CubicCell.VOLUME, palette.size());
-        for (int id : ids) {
-            volume.append(id);
+        public CubicCell result() {
+            if (!isComplete()) throw new IllegalStateException("Cell capture is incomplete");
+            PaletteIdVolume.Builder volume = new PaletteIdVolume.Builder(CubicCell.VOLUME, palette.size());
+            for (int id : ids) volume.append(id);
+            int[] componentIndexArray = new int[componentIndices.size()];
+            for (int entry = 0; entry < componentIndexArray.length; entry++) {
+                componentIndexArray[entry] = componentIndices.get(entry).intValue();
+            }
+            return new CubicCell(palette.toArray(new BlueprintState[palette.size()]), volume.freeze(),
+                componentIndexArray, components.toArray(new ComponentData[components.size()][]));
         }
-        int[] componentIndexArray = new int[componentIndices.size()];
-        for (int entry = 0; entry < componentIndexArray.length; entry++) {
-            componentIndexArray[entry] = componentIndices.get(entry).intValue();
-        }
-        return new CubicCell(
-            palette.toArray(new BlueprintState[palette.size()]),
-            volume.freeze(),
-            componentIndexArray,
-            components.toArray(new ComponentData[components.size()][]));
     }
 }

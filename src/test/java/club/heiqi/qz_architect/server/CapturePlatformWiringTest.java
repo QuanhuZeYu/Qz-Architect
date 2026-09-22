@@ -88,6 +88,12 @@ public class CapturePlatformWiringTest {
 
     private static final Unsafe UNSAFE = unsafe();
 
+    /** 与生产一样由全局队列推进，捕获事件只发布观察。 */
+    private static void driveTick(ServerBlueprintCaptureManager manager, TickEvent.ServerTickEvent event) {
+        ServerProjectionRegistry.getInstance().onServerTick(event);
+        manager.onServerTick(event);
+    }
+
     @After
     public void clearActiveJob() {
         ServerBlueprintCaptureManager.getInstance().onServerStopping();
@@ -155,7 +161,7 @@ public class CapturePlatformWiringTest {
         assertEquals("拒绝必须同步回执", 1, recorder.calls);
         assertEquals(Status.WORLD_CHANGED, recorder.result.getStatus());
 
-        ServerBlueprintCaptureManager.getInstance().onServerTick(tick());
+        driveTick(ServerBlueprintCaptureManager.getInstance(), tick());
         assertEquals("被拒绝的请求不得在 tick 里复活", 1, recorder.calls);
         assertEquals(Status.WORLD_CHANGED, recorder.result.getStatus());
     }
@@ -218,7 +224,7 @@ public class CapturePlatformWiringTest {
 
             int ticks = 0;
             while (recorder.calls == 0 && ticks < 64) {
-                manager.onServerTick(tick(TickEvent.Phase.START));
+                driveTick(manager, tick(TickEvent.Phase.START));
                 ticks++;
             }
 
@@ -234,7 +240,7 @@ public class CapturePlatformWiringTest {
             assertEquals("解码尺寸必须与请求一致", 32L, decoded.getHeader().getSizeX());
             assertEquals("32 立方体是 8 个 cell", 8L, decoded.getCellCount());
 
-            manager.onServerTick(tick(TickEvent.Phase.START));
+            driveTick(manager, tick(TickEvent.Phase.START));
             assertEquals("终态后不得二次回执", 1, recorder.calls);
         } finally {
             registry.restore();
@@ -257,12 +263,12 @@ public class CapturePlatformWiringTest {
 
             manager.submit(validPlayer(), request(), () -> false, recorder);
             for (int i = 0; i < 3; i++) {
-                manager.onServerTick(tick(TickEvent.Phase.END));
+                driveTick(manager, tick(TickEvent.Phase.END));
             }
             assertEquals("END 相位不得推进作业", 0, recorder.calls);
 
             for (int i = 0; i < 8 && recorder.calls == 0; i++) {
-                manager.onServerTick(tick(TickEvent.Phase.START));
+                driveTick(manager, tick(TickEvent.Phase.START));
             }
             assertEquals("START 相位必须正常推进", Status.SUCCESS, recorder.result.getStatus());
         } finally {
@@ -501,7 +507,7 @@ public class CapturePlatformWiringTest {
             assertEquals("受理即落一份片存储临时件", 1, shardTempFiles(player));
 
             cancelled.set(true);
-            manager.onServerTick(tick(TickEvent.Phase.START));
+            driveTick(manager, tick(TickEvent.Phase.START));
 
             assertEquals("取消仍是静默结束（本批口径）", 0, recorder.calls);
             assertEquals("取消必须回收片存储临时件", 0, shardTempFiles(player));
@@ -1054,7 +1060,7 @@ public class CapturePlatformWiringTest {
     /** 驱动作业到回执（或 tick 上限用尽）。终态后管理器在同一 tick 内清空 activeJob，故无需补 tick。 */
     private static void drive(ServerBlueprintCaptureManager manager, Recorder recorder, int limit) {
         for (int ticks = 0; ticks < limit && recorder.calls == 0; ticks++) {
-            manager.onServerTick(tick(TickEvent.Phase.START));
+            driveTick(manager, tick(TickEvent.Phase.START));
         }
     }
 

@@ -102,7 +102,7 @@ final class PlacementChunkGate {
         }
 
         private void advance(CellWorkBudget work) {
-            supply.advance(ChunkSupplyLimits.fromConfig().withResidentCeiling(residentCeiling), work::hasTimeLeft);
+            supply.advance(ChunkSupplyLimits.fromConfig().withResidentCeiling(residentCeiling), work);
         }
 
         /**

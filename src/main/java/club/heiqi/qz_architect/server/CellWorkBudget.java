@@ -8,19 +8,31 @@ package club.heiqi.qz_architect.server;
  * 注册表每 tick 新建一个实例并读取当下配置；同一实例贯穿该 tick 的所有轮次，阶段重入不重置截止时间，
  * 区块供给也用该实例身份避免重复刷新每 tick 加载配额。</p>
  */
-final class CellWorkBudget {
+final class CellWorkBudget implements club.heiqi.qz_architect.blueprint.execution.ExecutionBudget {
 
     private long deadline;
+    private int remainingChunks;
 
     void start(long budgetNanos) {
         deadline = System.nanoTime() + budgetNanos;
+        remainingChunks = club.heiqi.qz_architect.integration.ServerPlacementConfig.getChunksPerTick();
     }
+
+    /** 全局轮转中的所有供给者共用列配额，阶段重入不能重置。 */
+    boolean tryStartChunk() {
+        if (!hasTimeLeft() || remainingChunks <= 0) return false;
+        remainingChunks--;
+        return true;
+    }
+
+    boolean hasChunkCapacity() { return remainingChunks > 0; }
 
     boolean tryStartCell() {
         return hasTimeLeft();
     }
 
-    boolean hasTimeLeft() {
+    @Override
+    public boolean hasTimeLeft() {
         return System.nanoTime() - deadline < 0L;
     }
 }

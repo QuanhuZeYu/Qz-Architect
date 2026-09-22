@@ -630,8 +630,18 @@ public final class ChunkSupply {
         advance(limits, () -> true);
     }
 
-    /** 放置侧在列之间让出；捕获侧保留原有计数限额入口。已进入的单列平台调用不可抢占。 */
+    /** 已进入的单列平台调用不可抢占；时间检查不消费列配额。 */
     void advance(ChunkSupplyLimits limits, java.util.function.BooleanSupplier hasTimeLeft) {
+        advance(limits, hasTimeLeft, () -> true);
+    }
+
+    /** 创建、放置与供料共享同 tick 的截止时间及列配额。 */
+    void advance(ChunkSupplyLimits limits, CellWorkBudget work) {
+        advance(limits, work::hasTimeLeft, work::tryStartChunk);
+    }
+
+    private void advance(ChunkSupplyLimits limits, java.util.function.BooleanSupplier hasTimeLeft,
+        java.util.function.BooleanSupplier acquireChunk) {
         if (!hasTimeLeft.getAsBoolean() || pending.isEmpty()) {
             return;
         }
@@ -655,6 +665,7 @@ public final class ChunkSupply {
                 // 本 tick 到此为止：剩下的留到下一 tick，既不是失败也不是空转
                 return;
             }
+            if (!acquireChunk.getAsBoolean()) return;
             Demand demand = work.next();
             advanceOne(demand, limits);
             if (demand.conclusion != Conclusion.PENDING) {

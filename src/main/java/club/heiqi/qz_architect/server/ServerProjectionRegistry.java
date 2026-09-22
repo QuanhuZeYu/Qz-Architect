@@ -49,6 +49,12 @@ import club.heiqi.qz_architect.blueprint.placement.PropertyRestorePort;
 import club.heiqi.qz_architect.blueprint.placement.ComponentApplyPort;
 import club.heiqi.qz_architect.blueprint.placement.TargetProbePort;
 import club.heiqi.qz_architect.blueprint.placement.EffectOutcome;
+import club.heiqi.qz_architect.blueprint.placement.PlacementWorkPlan;
+import club.heiqi.qz_architect.blueprint.execution.BlueprintWorkRunner;
+import club.heiqi.qz_architect.blueprint.execution.ExecutionBudget;
+import club.heiqi.qz_architect.blueprint.execution.WorkOperation;
+import club.heiqi.qz_architect.blueprint.execution.WorkSlice;
+import club.heiqi.qz_architect.blueprint.execution.WorkAdvance;
 import club.heiqi.qz_architect.integration.minecraft.MaterialIdentities;
 import club.heiqi.qz_architect.integration.minecraft.MaterialRequirements;
 import club.heiqi.qz_architect.integration.minecraft.LegacyBlockStateAdapter.ResolvedState;
@@ -1909,6 +1915,9 @@ public final class ServerProjectionRegistry {
         List<Object> active = new ArrayList<Object>();
         active.addAll(jobs.values());
         active.addAll(budgets.values());
+        ServerBlueprintCaptureManager captures = ServerBlueprintCaptureManager.getInstance();
+        ServerBlueprintCaptureManager.CaptureJob capture = captures.scheduledJob();
+        if (capture != null) active.add(capture);
         for (SupplyMode mode : new SupplyMode[] { SupplyMode.REPLENISH, SupplyMode.NORMAL }) {
             for (SupplyRun run : pendingSupplies) if (run.mode == mode) active.add(run);
         }
@@ -1922,7 +1931,11 @@ public final class ServerProjectionRegistry {
             Object worker = scheduledWork.removeFirst();
             scheduledWork.addLast(worker);
             if (!yielded.add(worker)) continue;
-            if (worker instanceof BudgetComputation) {
+            if (worker instanceof ServerBlueprintCaptureManager.CaptureJob) {
+                ServerBlueprintCaptureManager.CaptureJob job = (ServerBlueprintCaptureManager.CaptureJob) worker;
+                captures.advance(job, work);
+                if (job.canContinueThisTick()) yielded.remove(worker);
+            } else if (worker instanceof BudgetComputation) {
                 if (advanceBudget((BudgetComputation) worker, work)) yielded.remove(worker);
             } else if (worker instanceof SupplyRun) {
                 SupplyRun run = (SupplyRun) worker;
@@ -1942,6 +1955,8 @@ public final class ServerProjectionRegistry {
                     }
                 }
             }
+            // 列配额用尽时保留下一位在队首，不能扫空整队后让同一作业下 tick 再独占供给。
+            if (!work.hasChunkCapacity()) break;
         }
     }
 
@@ -2529,6 +2544,7 @@ public final class ServerProjectionRegistry {
 
         /** 世界对齐段网格（纯几何，不解析权威 §3.1 之外的语义）。 */
         private final LayerSliceGrid segments;
+        private final BlueprintWorkRunner runner;
         /** 本 run 组闭包窗口：普通薄片至多五列，低配置单格至多两列；与全域尺寸无关。 */
         private final int windowColumns;
 
@@ -2557,7 +2573,7 @@ public final class ServerProjectionRegistry {
         private final List<String> warningSamples = new ArrayList<String>();
 
         // ── 段状态（只活在当前段；RELEASE 丢弃） ────────────────────────────────────────────
-        private long segmentOrdinal = SegmentGrid.ABSENT_SEGMENT;
+        private long segmentOrdinal;
         private WorldSegment segment;
         private long cellIndex;
         /** 0 = 非液体趟，1 = 液体趟（段内固体先、液体后）。 */
@@ -2684,9 +2700,8 @@ public final class ServerProjectionRegistry {
                     * ((long) MinecraftWorldDomain.maxChunkZ(bounds) - MinecraftWorldDomain.minChunkZ(bounds) + 1L);
             this.windowColumns = (int) Math.max(1L, Math.min(footprintColumns, singleCell ? 2L : 5L));
             this.chunks = PlacementChunkGate.openWindow(world, bounds, windowColumns);
-            // **受理即建首段**：段游标从"尚无当前段"进入第 0 段。段网格由 bounds 推出，因此下标 0
-            // 必然存在；此后每次 RELEASE 进入下一段（segmentOrdinal + 1）。
-            enterSegment(0L);
+            // 定义屏障之后才取得首片；片序、资源等待与换片统一交给共用执行器。
+            this.runner = new BlueprintWorkRunner(new PlacementWorkPlan(segments), new BuildOperation());
             // 运行期组件跨 run 重置：reserved 是"本 run 当前活动段/组锁定但尚未开工"的占用，不是
             // 第二份资产，也不持久化。新 run 开始时清掉残留预留与上一轮 consumed，amounts 一字不动。
             if (purpose == Purpose.BUILD) projection.getBuffer().beginRun();
@@ -2761,7 +2776,10 @@ public final class ServerProjectionRegistry {
                     return;
                 }
                 if (stage() == Stage.DEFINITION) {
-                    advanceStage();
+                    while (stage() == Stage.DEFINITION && work.hasTimeLeft()) {
+                        if (!definition.isReady()) definition.advance();
+                        if (definition.isReady()) lifecycle.phase(Stage.PREFLIGHT);
+                    }
                     publishProgress();
                     return;
                 }
@@ -2786,7 +2804,7 @@ public final class ServerProjectionRegistry {
                         return;
                     }
                 }
-                advanceStage();
+                advanceWork();
                 publishProgress();
             } catch (StackOverflowError failure) {
                 fail(Status.MALFORMED_BLUEPRINT, failure);
@@ -2800,63 +2818,62 @@ public final class ServerProjectionRegistry {
             }
         }
 
-        private void advanceStage() throws IOException {
-            if (stage() == Stage.DONE || !workBudget.hasTimeLeft()) {
-                return;
+        private void advanceWork() {
+            WorkAdvance result = runner.advance(workBudget);
+            if (result.kind() == WorkAdvance.Kind.FAILED) {
+                Throwable failure = result.failure();
+                fail(failure instanceof StackOverflowError ? Status.MALFORMED_BLUEPRINT : rejectionStatus(failure), failure);
+            } else if (result.kind() == WorkAdvance.Kind.PLAN_COMPLETE) {
+                completePlan();
+            } else if (result.kind() == WorkAdvance.Kind.SLICE_COMPLETE) {
+                enterPhase(Stage.PREFLIGHT);
             }
-            Stage entered = stage();
-            do {
+        }
+
+        /** 只保留片内业务操作；共用执行器负责重复推进、让出和片序消费。 */
+        private final class BuildOperation implements WorkOperation {
+            @Override public void enter(WorkSlice slice) { enterSegment(slice); }
+
+            @Override public WorkAdvance prepare(WorkSlice slice) {
+                // 安装单元的闭包由 unitReady 按实际内容发现，不能按几何域预加载整片。
+                Status failure = chunks.failureStatus();
+                if (failure != null) {
+                    failAt(failure, null, chunks.failureX(), bounds.minY(), chunks.failureZ());
+                    return WorkAdvance.waiting(WorkAdvance.Wait.BUSINESS);
+                }
+                return WorkAdvance.advanced();
+            }
+
+            @Override public WorkAdvance advance(WorkSlice slice, ExecutionBudget budget) throws IOException {
+                Stage entered = stage();
                 stalled = false;
                 long beforeIndex = cellIndex;
                 int beforePass = pass;
-                advanceStageOnce();
-                // DEFINITION.advance 每次成功都消费一个定义 cell；其它阶段必须推进游标/趟次或迁移。
-                if (stage() == entered && entered != Stage.DEFINITION
-                    && cellIndex == beforeIndex && pass == beforePass) stalled = true;
-            } while (stage() == entered && !stalled && workBudget.hasTimeLeft());
-        }
-
-        private void advanceStageOnce() throws IOException {
-            switch (stage()) {
-                case DEFINITION:
-                    if (!definition.isReady()) definition.advance();
-                    if (definition.isReady()) lifecycle.phase(Stage.PREFLIGHT);
-                    return;
-                case PREFLIGHT:
-                    prepareSegment();
-                    return;
-                case APPLY:
-                    applySegment();
-                    return;
-                case FINALIZE:
-                    finalizeSegment();
-                    return;
-                case NOTIFY:
-                    notifySegment();
-                    return;
-                case RELEASE:
-                    releaseSegment();
-                    return;
-                case SETTLING:
-                    advanceSettlement(false);
-                    return;
-                case DONE:
-                    return;
-                default:
-                    throw new AssertionError(stage());
+                switch (entered) {
+                    case PREFLIGHT: prepareSegment(); break;
+                    case APPLY: applySegment(); break;
+                    case FINALIZE: finalizeSegment(); break;
+                    case NOTIFY: notifySegment(); break;
+                    case RELEASE: return WorkAdvance.sliceComplete();
+                    default: throw new IllegalStateException("Cannot advance build work in " + entered);
+                }
+                if (stage() != entered) return WorkAdvance.yielded();
+                if (stalled) return WorkAdvance.waiting(WorkAdvance.Wait.RESOURCE);
+                if (cellIndex != beforeIndex || pass != beforePass) return WorkAdvance.advanced();
+                return WorkAdvance.waiting(budget.hasTimeLeft() ? WorkAdvance.Wait.BUSINESS : WorkAdvance.Wait.BUDGET);
             }
+
+            @Override public void release(WorkSlice slice) { releaseSegment(); }
         }
 
         // ── 段游标 ─────────────────────────────────────────────────────────────────────
 
-        /** @return 段序号 {@code next} 是否存在（段网格由 bounds 推出，因此下标即有效段） */
-        private boolean hasSegment(long next) {
-            return next >= 0L && next < segments.sliceCount();
-        }
-
-        private void enterSegment(long ordinal) {
-            segmentOrdinal = ordinal;
-            segment = segments.slice(ordinal);
+        private void enterSegment(WorkSlice slice) {
+            segmentOrdinal = slice.ordinal();
+            int x = Math.toIntExact(slice.minX()), y = Math.toIntExact(slice.minY()), z = Math.toIntExact(slice.minZ());
+            segment = WorldSegment.clipped(x >> 4, y >> 4, z >> 4,
+                RegionBounds.at(x, y, z, slice.maxX() - slice.minX() + 1L,
+                    slice.maxY() - slice.minY() + 1L, slice.maxZ() - slice.minZ() + 1L));
             cellIndex = 0L;
             pass = 0;
             if (!pendingUnits.isEmpty()) {
@@ -2910,7 +2927,7 @@ public final class ServerProjectionRegistry {
 
         private void prepareSegment() throws IOException {
             long limit = segment.cellCount();
-            while (cellIndex < limit && workBudget.tryStartCell()) {
+            if (cellIndex < limit && workBudget.tryStartCell()) {
                 int x = segment.worldX(cellIndex);
                 int y = segment.worldY(cellIndex);
                 int z = segment.worldZ(cellIndex);
@@ -2921,7 +2938,7 @@ public final class ServerProjectionRegistry {
                 PlacementSlot slot = slot(index);
                 if (!passMatches(slot)) {
                     cellIndex++;
-                    continue;
+                    return;
                 }
                 if (!slot.isSupported()) {
                     if (projection.getMode() == PlacementMode.STRICT) {
@@ -2929,7 +2946,7 @@ public final class ServerProjectionRegistry {
                         return;
                     }
                     cellIndex++;
-                    continue;
+                    return;
                 }
                 if (!chunkReady(x, z)) {
                     stalled = true;
@@ -2940,7 +2957,7 @@ public final class ServerProjectionRegistry {
                 if (unit == null) {
                     // 非锚点组员：由锚点所在段拥有并写入
                     cellIndex++;
-                    continue;
+                    return;
                 }
                 if (unit.incomplete) {
                     if (projection.getMode() == PlacementMode.STRICT) {
@@ -2951,7 +2968,7 @@ public final class ServerProjectionRegistry {
                     addWarningSample("skipped an incomplete assembly group near "
                         + x + "," + y + "," + z);
                     cellIndex++;
-                    continue;
+                    return;
                 }
                 if (!prepareUnit(unit)) {
                     return;
@@ -3068,7 +3085,7 @@ public final class ServerProjectionRegistry {
 
         private void applySegment() throws IOException {
             long limit = segment.cellCount();
-            while (cellIndex < limit && workBudget.tryStartCell()) {
+            if (cellIndex < limit && workBudget.tryStartCell()) {
                 int x = segment.worldX(cellIndex);
                 int y = segment.worldY(cellIndex);
                 int z = segment.worldZ(cellIndex);
@@ -3079,7 +3096,7 @@ public final class ServerProjectionRegistry {
                 PlacementSlot slot = slot(index);
                 if (!passMatches(slot) || !slot.isSupported()) {
                     cellIndex++;
-                    continue;
+                    return;
                 }
                 if (!chunkReady(x, z)) {
                     stalled = true;
@@ -3088,7 +3105,7 @@ public final class ServerProjectionRegistry {
                 Unit unit = unitAt(index, slot, x, y, z);
                 if (unit == null || unit.incomplete) {
                     cellIndex++;
-                    continue;
+                    return;
                 }
                 if (!writeUnit(unit, false)) {
                     return;
@@ -3108,7 +3125,7 @@ public final class ServerProjectionRegistry {
 
         private void finalizeSegment() throws IOException {
             long limit = segment.cellCount();
-            while (cellIndex < limit && workBudget.tryStartCell()) {
+            if (cellIndex < limit && workBudget.tryStartCell()) {
                 int x = segment.worldX(cellIndex);
                 int y = segment.worldY(cellIndex);
                 int z = segment.worldZ(cellIndex);
@@ -3119,7 +3136,7 @@ public final class ServerProjectionRegistry {
                 PlacementSlot slot = slot(index);
                 if (!passMatches(slot) || !slot.isSupported()) {
                     cellIndex++;
-                    continue;
+                    return;
                 }
                 if (!chunkReady(x, z)) {
                     stalled = true;
@@ -3128,7 +3145,7 @@ public final class ServerProjectionRegistry {
                 Unit unit = unitAt(index, slot, x, y, z);
                 if (unit == null || unit.incomplete) {
                     cellIndex++;
-                    continue;
+                    return;
                 }
                 if (!writeUnit(unit, true)) {
                     return;
@@ -3311,7 +3328,7 @@ public final class ServerProjectionRegistry {
 
         private void notifySegment() throws IOException {
             long limit = segment.cellCount();
-            while (cellIndex < limit && workBudget.tryStartCell()) {
+            if (cellIndex < limit && workBudget.tryStartCell()) {
                 int x = segment.worldX(cellIndex);
                 int y = segment.worldY(cellIndex);
                 int z = segment.worldZ(cellIndex);
@@ -3346,8 +3363,6 @@ public final class ServerProjectionRegistry {
             appliedCells.clear();
             releasedSlots += finished.cellCount();
 
-            long next = segmentOrdinal + 1L;
-            boolean hasNext = hasSegment(next);
             // 本片全部组已结算；按供块记账列序归还整个闭包，未来层可重新登记。
             List<Long> orderedColumns = new ArrayList<Long>(touchedColumns);
             orderedColumns.sort((left, right) -> {
@@ -3358,11 +3373,9 @@ public final class ServerProjectionRegistry {
             for (Long column : orderedColumns) {
                 chunks.releaseColumn((int) (column.longValue() >> 32) << 4, (int) column.longValue() << 4);
             }
-            if (hasNext) {
-                enterSegment(next);
-                enterPhase(Stage.PREFLIGHT);
-                return;
-            }
+        }
+
+        private void completePlan() {
             // 整轮收口：成功仅证明本轮处理结束，不证明此刻全域与蓝图一致。
             // 有整组跳过的轮次报 COMPLETE_WITH_SKIPS，不得误归"无内容 DONE"
             //（全部组都被裁域跳过时 actionableSlots 与 matchedContentSlots 都为 0）。

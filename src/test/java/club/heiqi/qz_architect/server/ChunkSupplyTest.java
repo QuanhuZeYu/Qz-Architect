@@ -223,6 +223,32 @@ public class ChunkSupplyTest {
         Assert.assertEquals(1, platform.unloadCalls.size());
     }
 
+    /** 两个真实供给实例必须消费同一计数配额，不能因重入或换作业重获加载次数。 */
+    @Test
+    public void independentSuppliesShareTheSameTickChunkQuota() throws Exception {
+        FakePlatform firstPlatform = new FakePlatform();
+        FakePlatform secondPlatform = new FakePlatform();
+        ChunkSupply first = supply(firstPlatform, new FakeClock());
+        ChunkSupply second = supply(secondPlatform, new FakeClock());
+        ChunkSupply.Demand firstDemand = first.demand(0, 0);
+        ChunkSupply.Demand secondDemand = second.demand(1, 0);
+        CellWorkBudget work = PlacementJobTest.tickBudget();
+        java.lang.reflect.Field remaining = CellWorkBudget.class.getDeclaredField("remainingChunks");
+        remaining.setAccessible(true);
+        remaining.setInt(work, 1);
+        first.advance(defaults(), work);
+        second.advance(defaults(), work);
+        first.advance(defaults(), work);
+        Assert.assertEquals(ChunkSupply.Conclusion.READY, firstDemand.conclusion());
+        Assert.assertEquals(ChunkSupply.Conclusion.PENDING, secondDemand.conclusion());
+        Assert.assertEquals(1, firstPlatform.loadCalls.size());
+        Assert.assertEquals(0, secondPlatform.loadCalls.size());
+        second.advance(defaults(), PlacementJobTest.tickBudget());
+        Assert.assertEquals(ChunkSupply.Conclusion.READY, secondDemand.conclusion());
+        first.release(0, 0);
+        second.release(1, 0);
+    }
+
     @Test
     public void slowLoadLeavesTheNextColumnPendingUntilANewBudget() {
         FakePlatform platform = new FakePlatform();

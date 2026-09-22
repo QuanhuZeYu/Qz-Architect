@@ -934,17 +934,54 @@ public class PlacementJobTest {
         int[] accesses = { 0, 0 };
         firstWorld.onBlockAccess = () -> { accesses[0]++; slowWorldCallback(); };
         secondWorld.onBlockAccess = () -> { accesses[1]++; slowWorldCallback(); };
+        int[] captureReads = { 0 };
+        ServerBlueprintCaptureManager captures = ServerBlueprintCaptureManager.getInstance();
+        assertNull(captures.scheduledJob());
+        ServerBlueprintCaptureManager.CaptureJob capture = new ServerBlueprintCaptureManager.CaptureJob(
+            new club.heiqi.qz_architect.network.BlueprintCaptureProtocol.Request(104L, 0, 0, 0, 0, 15, 15, 15,
+                "qz_architect:scheduler_capture", "capture", 0L, 0L, 0L), 64, () -> false, result -> {},
+            new ServerBlueprintCaptureManager.Environment() {
+                public club.heiqi.qz_architect.network.BlueprintCaptureProtocol.Status scopeFailure() { return null; }
+                public java.nio.file.Path shardDirectory() { return dir.toPath(); }
+                public void publish(club.heiqi.qz_architect.blueprint.transfer.ShardStore shards) {}
+                public club.heiqi.qz_architect.blueprint.capture.DenseBlueprintCellSource source(BlueprintHeader header) {
+                    return club.heiqi.qz_architect.blueprint.capture.CaptureTestSources.cells(header, (x, y, z) -> {
+                        captureReads[0]++;
+                        return BlueprintState.empty();
+                    });
+                }
+                public ChunkSupplyPlatform chunkSupplyPlatform() {
+                    return new ChunkSupplyPlatform() {
+                        public boolean providerAvailable() { return true; }
+                        public boolean loaded(int x, int z) { return true; }
+                        public boolean generated(int x, int z) { return true; }
+                        public void load(int x, int z) {}
+                        public void retain(int x, int z, boolean loaded) {}
+                        public boolean releaseRetained(int x, int z) { return false; }
+                        public void markUnload(int x, int z) {}
+                        public int residentChunks() { return 0; }
+                    };
+                }
+            });
+        setField(captures, ServerBlueprintCaptureManager.class, "activeJob", capture);
+        setField(captures, ServerBlueprintCaptureManager.class, "activeJobOwner", firstPlayer);
         try {
             registry.onServerTick(new TickEvent.ServerTickEvent(TickEvent.Phase.START));
             assertTrue("首任务确实进入慢世界回调", accesses[0] > 0);
             assertEquals("同 tick 后继 BUILD 零开工", 0, accesses[1]);
+            assertEquals("捕获不得从独立tick入口重获截止时间", 0, captureReads[0]);
             assertEquals("独立预算不能重获一份时间", BudgetStatus.PARTIAL, budgetProjection.getBudget().getStatus());
             registry.onServerTick(new TickEvent.ServerTickEvent(TickEvent.Phase.START));
             assertTrue("下一 tick 队尾 BUILD 获得机会", accesses[1] > 0);
             assertEquals("第二个慢回调后预算仍不能开工", BudgetStatus.PARTIAL, budgetProjection.getBudget().getStatus());
             registry.onServerTick(new TickEvent.ServerTickEvent(TickEvent.Phase.START));
             assertEquals("第三 tick 预算获服务并报告不可解析内容", BudgetStatus.FAILED, budgetProjection.getBudget().getStatus());
+            for (int i = 0; i < 8 && captureReads[0] == 0; i++) {
+                registry.onServerTick(new TickEvent.ServerTickEvent(TickEvent.Phase.START));
+            }
+            assertTrue("慢 BUILD 不能跨tick饿死捕获", captureReads[0] > 0);
         } finally {
+            captures.onServerStopping();
             first.releaseResources();
             second.releaseResources();
         }

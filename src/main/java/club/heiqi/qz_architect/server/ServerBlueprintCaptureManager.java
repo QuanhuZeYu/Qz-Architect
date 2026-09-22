@@ -11,6 +11,12 @@ import java.util.Set;
 
 import club.heiqi.qz_architect.QzArchitect;
 import club.heiqi.qz_architect.blueprint.capture.DenseBlueprintCellSource;
+import club.heiqi.qz_architect.blueprint.capture.CaptureWorkPlan;
+import club.heiqi.qz_architect.blueprint.execution.BlueprintWorkRunner;
+import club.heiqi.qz_architect.blueprint.execution.ExecutionBudget;
+import club.heiqi.qz_architect.blueprint.execution.WorkOperation;
+import club.heiqi.qz_architect.blueprint.execution.WorkSlice;
+import club.heiqi.qz_architect.blueprint.execution.WorkAdvance;
 import club.heiqi.qz_architect.integration.minecraft.MinecraftContentRules;
 import club.heiqi.qz_architect.integration.minecraft.MinecraftContributions;
 import club.heiqi.qz_architect.blueprint.io.QzbpBinaryCodec;
@@ -21,7 +27,6 @@ import club.heiqi.qz_architect.blueprint.job.JobLifecycle;
 import club.heiqi.qz_architect.blueprint.library.BlueprintEntry;
 import club.heiqi.qz_architect.blueprint.model.BlueprintHeader;
 import club.heiqi.qz_architect.blueprint.model.BlueprintState;
-import club.heiqi.qz_architect.blueprint.model.CellSource;
 import club.heiqi.qz_architect.blueprint.model.ContentId;
 import club.heiqi.qz_architect.blueprint.model.CubicCell;
 import club.heiqi.qz_architect.blueprint.model.ComponentData;
@@ -162,7 +167,7 @@ public final class ServerBlueprintCaptureManager {
             }
 
             @Override
-            public CellSource source(BlueprintHeader header) throws IOException {
+            public DenseBlueprintCellSource source(BlueprintHeader header) throws IOException {
                 // 平台侧读取收拢到 MinecraftWorldCaptureSource（此前是与客户端逐字重复的匿名实现）；
                 // 坐标语义仍由本处给：服务端只做 int 溢出检查，客户端那版还带区域范围检查
                 MinecraftContentRules rules = MinecraftContributions.current();
@@ -196,7 +201,15 @@ public final class ServerBlueprintCaptureManager {
         if (event.phase != TickEvent.Phase.START || activeJob == null) {
             return;
         }
-        activeJob.step();
+        pushSupplyProgress(System.currentTimeMillis(), BlueprintCaptureNetwork::sendSupplyProgress);
+    }
+
+    CaptureJob scheduledJob() { return activeJob; }
+
+    /** 唯一推进入口由全局公平队列调用，捕获事件订阅本身不再创建预算或推进世界。 */
+    void advance(CaptureJob expected, CellWorkBudget work) {
+        if (activeJob != expected) return;
+        activeJob.step(work);
         if (activeJob.isDone()) {
             // 终态不再推读数：HUD 的收口由捕获回执承担（成功清行 / 失败出归因文案），
             // 多推一帧「已就绪 n/n」只会在回执到达前闪一下
@@ -232,6 +245,11 @@ public final class ServerBlueprintCaptureManager {
     public void onServerStopping() {
         if (activeJob != null) {
             activeJob.stop();
+            if (!activeJob.isDone()) {
+                // 停机回调不是清理成功的证明。保留原 owner 作业，后续同线程收敛不得丢引用。
+                QzArchitect.LOG.error("Capture shutdown still has unsettled resources; job ownership retained");
+                return;
+            }
             activeJob = null;
         }
         activeJobOwner = null;
@@ -266,7 +284,7 @@ public final class ServerBlueprintCaptureManager {
         ChunkSupplyPlatform chunkSupplyPlatform();
 
         /** 按采集口径产出 cell 来源（创建扩展点；无人接管时抛 {@link IOException}） */
-        CellSource source(BlueprintHeader header) throws IOException;
+        DenseBlueprintCellSource source(BlueprintHeader header) throws IOException;
 
         /** @return 片存储临时件的落点目录（S7-2a：按片落盘，内存与档案体积解耦；必须存在且可写） */
         Path shardDirectory();
@@ -284,7 +302,11 @@ public final class ServerBlueprintCaptureManager {
         private final Completion completion;
         private final Environment environment;
         private final BlueprintHeader header;
-        private final CellSource source;
+        private final DenseBlueprintCellSource source;
+        private final BlueprintWorkRunner runner;
+        private DenseBlueprintCellSource.CellCapture cellCapture;
+        private CellWorkBudget supplyBudget;
+        private boolean continueThisTick;
         /** QZBP header 的字节（客户端组装整份档案时前置；片载荷只承载 cell 字节）。 */
         private final byte[] headerBytes;
         /** 片存储（S7-2a）：逐 cell 落盘，内存与档案体积解耦；片可重传、可乱序读。 */
@@ -303,7 +325,6 @@ public final class ServerBlueprintCaptureManager {
         /** 发布成功后不重复发布；关闭临时件失败只重试清理。 */
         private boolean published;
         private boolean cancellationOnly;
-        private long cellIndex;
         /**
          * 本次作业是否已需要新生成地形（HUD 的「当前阶段」读数）。
          *
@@ -338,6 +359,7 @@ public final class ServerBlueprintCaptureManager {
                 request.getOriginZ());
             // 采集口径由端口给出（平台侧＝创建扩展点；第三方可接管、无人接管才回落内置实现）
             source = environment.source(header);
+            runner = new BlueprintWorkRunner(new CaptureWorkPlan(header), new CaptureOperation());
             ByteArrayOutputStream headerBuffer = new ByteArrayOutputStream();
             QzbpBinaryCodec.writeLatestHeader(header, headerBuffer);
             headerBytes = headerBuffer.toByteArray();
@@ -358,7 +380,9 @@ public final class ServerBlueprintCaptureManager {
             lifecycle.retainResponsibility("capture-shards");
         }
 
-        void step() {
+        void step(CellWorkBudget work) {
+            continueThisTick = false;
+            if (!work.hasTimeLeft()) return;
             if (lifecycle.isTerminal()) {
                 return;
             }
@@ -378,7 +402,10 @@ public final class ServerBlueprintCaptureManager {
                     return;
                 }
                 // 每 tick 恰好推进一次：限额（chunksPerTick）是按 tick 计的，重复调用会把限额放大
-                supply.advance(ChunkSupplyLimits.fromConfig());
+                if (supplyBudget != work) {
+                    supplyBudget = work;
+                    supply.advance(ChunkSupplyLimits.fromConfig(), work);
+                }
                 // 穷尽分派：捕获侧只可能停在 SCANNING 或 ENCODING。写成 if/else 时，将来若有作业真的
                 // 停在 FINALIZING/TRANSFERRING，会被当成「再编码一格」静默做错事；这里让它当场炸成可解释的
                 // 终态（异常由下面的 catch 收成 CAPTURE_FAILED）
@@ -387,9 +414,10 @@ public final class ServerBlueprintCaptureManager {
                         // 供给层按需登记，没有「预扫全选区」这一步——旧实现的 checkChunks() 要求所有区块
                         // 先全部加载完才准进编码，正是实机 501×93×501 当场失败的原因（裁定 ①）
                         lifecycle.phase(CapturePhase.ENCODING);
+                        continueThisTick = true;
                         break;
                     case ENCODING:
-                        captureCell();
+                        advanceWork(work);
                         break;
                     default:
                         // 今天不可达（捕获侧只停在 SCANNING/ENCODING）。**注意口径**：独立审查实测，这条
@@ -405,34 +433,62 @@ public final class ServerBlueprintCaptureManager {
             }
         }
 
-        private void captureCell() throws IOException {
-            if (cellIndex == header.getCellCount()) {
+        private void advanceWork(CellWorkBudget work) throws IOException {
+            WorkAdvance result = runner.advance(work);
+            if (result.kind() == WorkAdvance.Kind.FAILED) {
+                QzArchitect.LOG.error("Could not advance capture work", result.failure());
+                finish(Result.failure(Status.CAPTURE_FAILED));
+            } else if (result.kind() == WorkAdvance.Kind.PLAN_COMPLETE) {
                 shards.complete();
                 finish(Result.success(headerBytes));
-                return;
+            } else {
+                continueThisTick = result.kind() == WorkAdvance.Kind.SLICE_COMPLETE
+                    || result.kind() == WorkAdvance.Kind.YIELDED;
             }
-            // 先把这一格要读的区块列登记成需求（差分：新需要的登记、不再需要的释放）
-            activateCellColumns(cellIndex);
-            // 供给层的三类结论：失败带位置收口；未就绪<b>让出本 tick</b>（不是失败）；全就绪才读
-            noteGeneration();
-            for (ChunkSupply.Demand demand : activeColumns.values()) {
-                if (supply.availability(demand) == ChunkSupply.Conclusion.FAILED) {
-                    finish(Result.failure(chunkFailureStatus(demand.failure()), chunkPosition(demand, cellIndex)));
-                    return;
-                }
-            }
-            for (ChunkSupply.Demand demand : activeColumns.values()) {
-                if (supply.availability(demand) != ChunkSupply.Conclusion.READY) {
-                    return;
-                }
-            }
-            // S7-3：整份收集路径已退役——逐格编码后只喂片存储（峰值内存与档案体积解耦）
-            CubicCell cell = source.getCell(cellIndex);
-            ByteArrayOutputStream cellBytes = new ByteArrayOutputStream();
-            QzbpBinaryCodec.writeLatestCell(header, cellIndex, cell, cellBytes, ServerPlacementConfig.decodePolicy());
-            shards.appendCell(cellIndex, cellBytes.toByteArray());
-            cellIndex++;
         }
+
+        private final class CaptureOperation implements WorkOperation {
+            @Override public void enter(WorkSlice slice) {
+                activateCellColumns(slice);
+                cellCapture = source.beginCell(slice.ordinal());
+            }
+
+            @Override public WorkAdvance prepare(WorkSlice slice) {
+                noteGeneration();
+                for (ChunkSupply.Demand demand : activeColumns.values()) {
+                    if (supply.availability(demand) == ChunkSupply.Conclusion.FAILED) {
+                        finish(Result.failure(chunkFailureStatus(demand.failure()), chunkPosition(demand, slice.ordinal())));
+                        return WorkAdvance.waiting(WorkAdvance.Wait.BUSINESS);
+                    }
+                }
+                for (ChunkSupply.Demand demand : activeColumns.values()) {
+                    if (supply.availability(demand) != ChunkSupply.Conclusion.READY) {
+                        return WorkAdvance.waiting(WorkAdvance.Wait.RESOURCE);
+                    }
+                }
+                return WorkAdvance.advanced();
+            }
+
+            @Override public WorkAdvance advance(WorkSlice slice, ExecutionBudget budget) throws IOException {
+                if (!cellCapture.isComplete()) {
+                    cellCapture.advance();
+                    return WorkAdvance.advanced();
+                }
+                // 完整 cell 是编码叶子的不可抢占边界；以后可在这里接有界 IO 完成回执。
+                ByteArrayOutputStream cellBytes = new ByteArrayOutputStream();
+                QzbpBinaryCodec.writeLatestCell(header, slice.ordinal(), cellCapture.result(), cellBytes,
+                    ServerPlacementConfig.decodePolicy());
+                shards.appendCell(slice.ordinal(), cellBytes.toByteArray());
+                return WorkAdvance.sliceComplete();
+            }
+
+            @Override public void release(WorkSlice slice) {
+                cellCapture = null;
+                // 相邻 cell 共享列由下一片 enter 差分交接，末片及中止由 job 的 DRAINING 统一释放。
+            }
+        }
+
+        boolean canContinueThisTick() { return continueThisTick && !lifecycle.isTerminal(); }
 
         /**
          * 把「这一格要读的区块列」登记成需求，并把上一格不再需要的列释放掉。
@@ -441,23 +497,15 @@ public final class ServerBlueprintCaptureManager {
          * 语义，而相邻 cell 通常共用 1~4 个区块列；全量重登记会把共用列反复释放又登记，凭空多出
          * 「标记卸载 → 撤销卸载」的往返。差分只动真正变化的列。</p>
          *
-         * <p><b>同一格会回来多次</b>：供给层没就绪时本格会让出 tick，下一 tick 再进 {@code captureCell}。
-         * 这不构成问题——差分是<b>幂等</b>的：{@code activeColumns} 里已经有该格需要的列时既不会重复
-         * demand，也不会误释放（第 78 路实测：早先那个「已处理过的格直接跳过」的守卫删掉后行为完全不变，
-         * 属于无用状态）。</p>
+         * <p>共用执行器每片只调用一次 enter；等待与逐位置续跑不重新登记需求。
+         * 差分本身仍然幂等，避免释放失败重入时增加引用计数。</p>
          */
-        private void activateCellColumns(long index) {
+        private void activateCellColumns(WorkSlice slice) {
             cellColumns.clear();
-            long localMinX = header.getCellX(index) * CubicCell.EDGE;
-            long localMinZ = header.getCellZ(index) * CubicCell.EDGE;
-            int worldMinX = coordinate(request.getMinX(), localMinX);
-            int worldMinZ = coordinate(request.getMinZ(), localMinZ);
-            int worldMaxX = coordinate(
-                request.getMinX(),
-                Math.min(header.getSizeX() - 1L, localMinX + CubicCell.EDGE - 1L));
-            int worldMaxZ = coordinate(
-                request.getMinZ(),
-                Math.min(header.getSizeZ() - 1L, localMinZ + CubicCell.EDGE - 1L));
+            int worldMinX = coordinate(request.getMinX(), slice.minX());
+            int worldMinZ = coordinate(request.getMinZ(), slice.minZ());
+            int worldMaxX = coordinate(request.getMinX(), slice.maxX());
+            int worldMaxZ = coordinate(request.getMinZ(), slice.maxZ());
             for (int x = worldMinX >> 4; x <= worldMaxX >> 4; x++) {
                 for (int z = worldMinZ >> 4; z <= worldMaxZ >> 4; z++) {
                     cellColumns.add(Long.valueOf(columnKey(x, z)));
@@ -548,7 +596,11 @@ public final class ServerBlueprintCaptureManager {
         }
 
         private void stop() {
-            if (!lifecycle.isTerminal()) {
+            if (lifecycle.isTerminal()) return;
+            if (lifecycle.state().lifecycle() == JobState.Lifecycle.DRAINING) {
+                // 已发布、已取消或已失败的作业只续清理，不把既定结果改成停机失败。
+                drain();
+            } else {
                 finish(Result.failure(Status.CAPTURE_FAILED));
             }
         }
@@ -619,7 +671,7 @@ public final class ServerBlueprintCaptureManager {
                 snapshot.loading(),
                 snapshot.waiting(),
                 supply.generatedChunks(),
-                cellIndex,
+                runner.completedSlices(),
                 header.getCellCount());
         }
 
