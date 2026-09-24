@@ -1210,8 +1210,13 @@ public class PlacementJobTest {
         BuildJob job = job(player, world, target, new FakeCursor(2, 2, 2, true),
             state -> new ResolvedState(SHELL_BLOCK, 0));
 
-        job.step(PlacementJobTest.tickBudget());
-        // 段驱动：PREFLIGHT 走完即进 APPLY（不再有 SNAPSHOT）
+        Field planningMode = ServerPlacementConfig.class.getDeclaredField("segmentActionPlanning");
+        planningMode.setAccessible(true);
+        Object previousPlanningMode = planningMode.get(null);
+        planningMode.set(null, Integer.valueOf(0));
+        try {
+            job.step(PlacementJobTest.tickBudget());
+        // 动态备用模式：PREFLIGHT 走完即进 APPLY（不再有 SNAPSHOT）
         assertEquals("预检必须先在空气世界里通过", "APPLY", String.valueOf(jobState(job).phase()));
         world.air = false;
 
@@ -1219,7 +1224,10 @@ public class PlacementJobTest {
         assertEquals(true, isDone(job));
         assertEquals("写入相位必须重新判定冲突", "CONFLICT", String.valueOf(readField(job, "failureStatus")));
         assertEquals("冲突定位在写入相位", "APPLY", String.valueOf(readField(job, "failureStage")));
-        job.releaseResources();
+        } finally {
+            planningMode.set(null, previousPlanningMode);
+            job.releaseResources();
+        }
     }
 
     /** FINALIZE后世界变化不再引入VERIFY扫描、漂移警告或退款。 */
@@ -2285,6 +2293,11 @@ public class PlacementJobTest {
         }
 
         @Override
+        public boolean isEmpty(long index) {
+            return !(firstSlotHasContent && index == 0L);
+        }
+
+        @Override
         public PlacementSlot get(long index) {
             if (firstSlotHasContent && index == 0L) {
                 // 非 force 模式下只有非空格才算「可放置内容」；解析交给注入的假解析器，不碰注册表
@@ -2347,6 +2360,11 @@ public class PlacementJobTest {
         @Override
         public long localY(long index) {
             return index / (sizeX * sizeZ);
+        }
+
+        @Override
+        public boolean isEmpty(long index) {
+            return !offsets.containsKey(Long.valueOf(index));
         }
 
         @Override

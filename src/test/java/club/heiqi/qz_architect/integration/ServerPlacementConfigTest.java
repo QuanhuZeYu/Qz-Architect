@@ -344,6 +344,26 @@ public class ServerPlacementConfigTest {
         }
     }
 
+    @Test
+    public void iSegmentActionPlanningDefaultsOnAndAcceptsOnlyZeroOrOne() {
+        assertTrue(ServerPlacementConfig.isSegmentActionPlanningEnabled());
+        assertTrue(QzArchitectConfigSchema.paths().contains("server." + QzArchitectConfigSchema.SEGMENT_ACTION_PLANNING));
+        assertEquals(0L, QzArchitectConfigSchema.range(QzArchitectConfigSchema.SEGMENT_ACTION_PLANNING).min());
+        assertEquals(1L, QzArchitectConfigSchema.range(QzArchitectConfigSchema.SEGMENT_ACTION_PLANNING).max());
+
+        ConfigManager manager = QzArchitectConfigBootstrap.manager();
+        try {
+            setRuntimeInteger(manager, QzArchitectConfigSchema.SEGMENT_ACTION_PLANNING, 0L);
+            assertFalse(ServerPlacementConfig.isSegmentActionPlanningEnabled());
+            setRuntimeInteger(manager, QzArchitectConfigSchema.SEGMENT_ACTION_PLANNING, 1L);
+            assertTrue(ServerPlacementConfig.isSegmentActionPlanningEnabled());
+            ServerConfigMutationService service = ServerConfigMutationService.fromBootstrap();
+            assertFalse(service.set("server." + QzArchitectConfigSchema.SEGMENT_ACTION_PLANNING, "2").isSuccess());
+        } finally {
+            setRuntimeInteger(manager, QzArchitectConfigSchema.SEGMENT_ACTION_PLANNING, 1L);
+        }
+    }
+
     /** 走指令同款写路径：draft/save 落盘后刷新运行态（{@code ServerConfigMutationService.applyToRuntime} 的等价物）。 */
     private static void setRuntimeInteger(ConfigManager manager, String key, long value) {
         DraftBuffer draft = manager.openDraft();

@@ -63,6 +63,8 @@ public final class ServerPlacementConfig {
     public static final int DEFAULT_CHUNKS_PER_TICK = 8;
     /** 每 tick 全部放置相关任务共用的协作时间预算（毫秒），不是硬抢占时限。 */
     public static final int DEFAULT_PLACEMENT_BUDGET_MILLIS = 10;
+    /** 默认启用段准备阶段动作预规划；0 切回动态策略。 */
+    public static final int DEFAULT_SEGMENT_ACTION_PLANNING = 1;
     public static final int DEFAULT_STAGE_TASKS = 8;
     public static final int DEFAULT_STAGE_CELL_BYTES = 16 * 1024 * 1024;
     public static final long DEFAULT_STAGE_RETAINED_BYTES = 256L * 1024L * 1024L;
@@ -120,6 +122,7 @@ public final class ServerPlacementConfig {
     private static volatile int cellsPerShard = DEFAULT_CELLS_PER_SHARD;
     private static volatile int chunksPerTick = DEFAULT_CHUNKS_PER_TICK;
     private static volatile int placementBudgetMillis = DEFAULT_PLACEMENT_BUDGET_MILLIS;
+    private static volatile int segmentActionPlanning = DEFAULT_SEGMENT_ACTION_PLANNING;
     private static volatile int stageTasks = DEFAULT_STAGE_TASKS;
     private static volatile int stageCellBytes = DEFAULT_STAGE_CELL_BYTES;
     private static volatile long stageRetainedBytes = DEFAULT_STAGE_RETAINED_BYTES;
@@ -170,6 +173,8 @@ public final class ServerPlacementConfig {
         chunksPerTick = intOrDefault(QzArchitectConfigSchema.CHUNKS_PER_TICK, DEFAULT_CHUNKS_PER_TICK);
         placementBudgetMillis =
             intOrDefault(QzArchitectConfigSchema.PLACEMENT_BUDGET_MILLIS, DEFAULT_PLACEMENT_BUDGET_MILLIS);
+        segmentActionPlanning =
+            intOrDefault(QzArchitectConfigSchema.SEGMENT_ACTION_PLANNING, DEFAULT_SEGMENT_ACTION_PLANNING);
         // Q15：低于下界的配置**拒绝**（回落内置默认）并明确报出下界，不默默夹大。
         int configuredResident =
             intOrDefault(QzArchitectConfigSchema.MAX_RESIDENT_CHUNKS, DEFAULT_MAX_RESIDENT_CHUNKS);
@@ -245,6 +250,11 @@ public final class ServerPlacementConfig {
     /** 捕获传输的片上界：每片最多承载多少个 cell（每个 cell = 16³ cube），默认 64。 */
     public static int getCellsPerShard() {
         return cellsPerShard;
+    }
+
+    /** 当前段是否使用段准备阶段冻结动作计划；配置只在新段准备时读取。 */
+    public static boolean isSegmentActionPlanningEnabled() {
+        return segmentActionPlanning != 0;
     }
 
     /** 每 tick 开始时读取一次；运行中配置变更从下一 tick 生效。毫秒转纳秒使用 long，整个合法域不溢出。 */

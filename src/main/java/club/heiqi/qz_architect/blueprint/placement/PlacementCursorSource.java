@@ -39,4 +39,13 @@ public interface PlacementCursorSource {
      * @throws IOException 变换或状态解析失败
      */
     PlacementSlot get(long linearIndex) throws IOException;
+
+    /**
+     * 读取变换后坐标对应的静态空气事实，不解析内容、组件或平台状态。
+     *
+     * @param linearIndex 线性序下标
+     * @return 蓝图格是否为空
+     * @throws IOException 蓝图读取失败
+     */
+    boolean isEmpty(long linearIndex) throws IOException;
 }

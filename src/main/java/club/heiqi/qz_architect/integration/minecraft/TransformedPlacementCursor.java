@@ -63,6 +63,12 @@ public final class TransformedPlacementCursor implements PlacementCursorSource, 
         return linearIndex / dimensions.getSizeX() / dimensions.getSizeZ();
     }
 
+    @Override
+    public boolean isEmpty(long linearIndex) throws IOException {
+        long[] position = sourcePosition(linearIndex);
+        return source.getState(position[0], position[1], position[2]).isEmpty();
+    }
+
     public PlacementSlot get(long linearIndex) throws IOException {
         long targetX = localX(linearIndex);
         long targetY = localY(linearIndex);

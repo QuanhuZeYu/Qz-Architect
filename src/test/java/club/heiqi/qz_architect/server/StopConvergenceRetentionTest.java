@@ -423,6 +423,11 @@ public class StopConvergenceRetentionTest {
         }
 
         @Override
+        public boolean isEmpty(long index) {
+            return true;
+        }
+
+        @Override
         public PlacementSlot get(long index) {
             return PlacementSlot.supported(new BlueprintContent(BlueprintState.empty(), new ComponentData[0]));
         }

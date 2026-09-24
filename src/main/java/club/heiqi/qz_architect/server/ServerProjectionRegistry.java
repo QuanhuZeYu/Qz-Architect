@@ -70,6 +70,7 @@ import club.heiqi.qz_architect.integration.minecraft.RequiredItemStack;
 import club.heiqi.qz_architect.integration.minecraft.RollbackNoticeStore;
 import club.heiqi.qz_architect.integration.minecraft.TransformedPlacementCursor;
 import club.heiqi.qz_architect.blueprint.placement.PlacementSlot;
+import club.heiqi.qz_architect.blueprint.placement.PlacementActionPlan;
 import club.heiqi.qz_architect.network.BlueprintPlacementNetwork;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol;
 import club.heiqi.qz_architect.blueprint.placement.LayerOrder;
@@ -2875,6 +2876,9 @@ public final class ServerProjectionRegistry {
         private MaterialRequirements segmentRequired = new MaterialRequirements();
         /** 本段已预留量（RELEASE / 终态释放）。 */
         private MaterialRequirements segmentReserved = new MaterialRequirements();
+        /** 当前段冻结动作；只在段级预规划模式存在，RELEASE 后丢弃。 */
+        private PlacementActionPlan.Builder segmentActionBuilder;
+        private PlacementActionPlan segmentActionPlan;
         /** 已完成的域内格数（= 已 RELEASE 段的格数和；只增不回退）。 */
         private long releasedSlots;
 
@@ -3191,6 +3195,9 @@ public final class ServerProjectionRegistry {
             demand.clear();
             segmentRequired = new MaterialRequirements();
             segmentReserved = new MaterialRequirements();
+            segmentActionPlan = null;
+            segmentActionBuilder = ServerPlacementConfig.isSegmentActionPlanningEnabled()
+                ? PlacementActionPlan.builder(cursor.getVolume()) : null;
         }
 
         /**
@@ -3211,6 +3218,22 @@ public final class ServerProjectionRegistry {
         }
 
         /** @return 本格是否属于当前趟（不支持的格归非液体趟，交由 STRICT / 宽松分支处置） */
+        private boolean isSkipAction(PlacementActionPlan.ActionKind kind) {
+            return kind == PlacementActionPlan.ActionKind.SKIP_AIR
+                || kind == PlacementActionPlan.ActionKind.SKIP_MATCHED
+                || kind == PlacementActionPlan.ActionKind.SKIP_OCCUPIED;
+        }
+
+        private void recordAction(Unit unit, PlacementActionPlan.ActionKind kind) {
+            if (segmentActionBuilder == null || segmentActionBuilder.isRegistered(unit.anchorIndex)) return;
+            if (unit.partnerIndex >= 0L) {
+                if (segmentActionBuilder.isRegistered(unit.partnerIndex)) return;
+                segmentActionBuilder.putAtomic(unit.anchorIndex, unit.partnerIndex, kind);
+            } else {
+                segmentActionBuilder.put(unit.anchorIndex, kind);
+            }
+        }
+
         private boolean passMatches(PlacementSlot slot) {
             if (!slot.isSupported()) {
                 return pass == 0;
@@ -3259,6 +3282,14 @@ public final class ServerProjectionRegistry {
                     stalled = true;
                     return;
                 }
+                if (segmentActionBuilder != null && !projection.isForce() && cursor.isEmpty(index)
+                    && worldObservation.isAir(x, y, z)) {
+                    if (!segmentActionBuilder.isRegistered(index)) {
+                        segmentActionBuilder.put(index, PlacementActionPlan.ActionKind.SKIP_AIR);
+                    }
+                    cellIndex++;
+                    return;
+                }
                 validateTileEntityData(slot);
                 Unit unit = unitAt(index, slot, x, y, z);
                 if (unit == null) {
@@ -3290,6 +3321,10 @@ public final class ServerProjectionRegistry {
             }
             // 段需求全知：把差额托管进容器并预留本段额度（写前消费的前提）
             demand.complete();
+            if (segmentActionBuilder != null) {
+                segmentActionPlan = segmentActionBuilder.freeze();
+                segmentActionBuilder = null;
+            }
             if (purpose == Purpose.PREPARE_DEMAND) {
                 lifecycle.phase(Stage.APPLY);
                 return;
@@ -3339,6 +3374,7 @@ public final class ServerProjectionRegistry {
                 partnerNeeds = !matchesDesired(partnerSlot, px, py, pz, true);
             }
             if (!anchorNeeds && !partnerNeeds) {
+                recordAction(unit, PlacementActionPlan.ActionKind.SKIP_MATCHED);
                 if (!anchorSlot.getState().isEmpty()) {
                     matchedContentSlots++;
                 }
@@ -3356,6 +3392,12 @@ public final class ServerProjectionRegistry {
             }
             // 组成本只在规范锚点上收一次（上半/头部零成本）
             actionableSlots++;
+            PlacementActionPlan.ActionKind kind = PlacementActionPlan.ActionKind.PLACE;
+            if (projection.isForce() && (!worldObservation.isAir(ax, ay, az)
+                || (unit.partnerIndex >= 0L && !worldObservation.isAir(px, py, pz)))) {
+                kind = PlacementActionPlan.ActionKind.REMOVE_THEN_PLACE;
+            }
+            recordAction(unit, kind);
             addUnitCost(unit.anchorIndex, anchorSlot);
             return true;
         }
@@ -3400,6 +3442,11 @@ public final class ServerProjectionRegistry {
                 // 失败现场要能对上这一格：describeFailureStates 用 currentIndex 定位（必须在可能失败的
                 // 操作之前写，否则一次诊断故障会把"根因在哪一格"丢掉）
                 currentIndex = index;
+                PlacementActionPlan.Action planned = segmentActionPlan == null ? null : segmentActionPlan.actionAt(index);
+                if (planned != null && isSkipAction(planned.kind())) {
+                    cellIndex++;
+                    return;
+                }
                 PlacementSlot slot = slot(index);
                 if (!passMatches(slot) || !slot.isSupported()) {
                     cellIndex++;
@@ -3440,6 +3487,11 @@ public final class ServerProjectionRegistry {
                 // 失败现场要能对上这一格：describeFailureStates 用 currentIndex 定位（必须在可能失败的
                 // 操作之前写，否则一次诊断故障会把"根因在哪一格"丢掉）
                 currentIndex = index;
+                PlacementActionPlan.Action planned = segmentActionPlan == null ? null : segmentActionPlan.actionAt(index);
+                if (planned != null && isSkipAction(planned.kind())) {
+                    cellIndex++;
+                    return;
+                }
                 PlacementSlot slot = slot(index);
                 if (!passMatches(slot) || !slot.isSupported()) {
                     cellIndex++;
@@ -3494,20 +3546,24 @@ public final class ServerProjectionRegistry {
                 PlacementSlot partnerSlot = unit.partnerIndex < 0L ? null : slot(unit.partnerIndex);
                 // FINALIZE 只继续本轮写回执，不把世界后续变化重新解释成成功或失败。
                 if (finalizePass && !pendingUnits.containsKey(Long.valueOf(unit.anchorIndex))) return true;
+                PlacementActionPlan.Action planned = segmentActionPlan == null ? null : segmentActionPlan.actionAt(unit.anchorIndex);
+                boolean frozenWrite = !finalizePass && planned != null
+                    && (planned.kind() == PlacementActionPlan.ActionKind.PLACE
+                        || planned.kind() == PlacementActionPlan.ActionKind.REMOVE_THEN_PLACE);
                 boolean anchorNeeds = finalizePass ? appliedCells.contains(Long.valueOf(unit.anchorIndex))
-                    : !matchesDesired(anchorSlot, ax, ay, az, true);
+                    : frozenWrite || !matchesDesired(anchorSlot, ax, ay, az, true);
                 boolean partnerNeeds = partnerSlot != null && (finalizePass
                     ? appliedCells.contains(Long.valueOf(unit.partnerIndex))
-                    : !matchesDesired(partnerSlot, px, py, pz, true));
+                    : frozenWrite || !matchesDesired(partnerSlot, px, py, pz, true));
                 if (!anchorNeeds && !partnerNeeds) {
                     demand.resolve(unit.anchorIndex);
                     return true;
                 }
-                if (anchorNeeds && !(finalizePass ? checkWritePermission(anchorSlot, ax, ay, az)
+                if (anchorNeeds && !(finalizePass || frozenWrite ? checkWritePermission(anchorSlot, ax, ay, az)
                     : checkEditable(anchorSlot, ax, ay, az))) {
                     return false;
                 }
-                if (partnerNeeds && !(finalizePass ? checkWritePermission(partnerSlot, px, py, pz)
+                if (partnerNeeds && !(finalizePass || frozenWrite ? checkWritePermission(partnerSlot, px, py, pz)
                     : checkEditable(partnerSlot, px, py, pz))) {
                     return false;
                 }
@@ -3517,9 +3573,9 @@ public final class ServerProjectionRegistry {
                 UnitChargeReceipt receipt = pendingUnits.get(Long.valueOf(unit.anchorIndex)).receipt;
                 // 有限组不在成员间让出，规范锚点（成本所有者）始终先写。
                 MemberResult result = anchorNeeds
-                    ? writeMember(anchorSlot, ax, ay, az, finalizePass, receipt) : MemberResult.SUCCESS;
+                    ? writeMember(anchorSlot, ax, ay, az, finalizePass, frozenWrite, receipt) : MemberResult.SUCCESS;
                 if (result.success && partnerNeeds) {
-                    result = writeMember(partnerSlot, px, py, pz, finalizePass, receipt);
+                    result = writeMember(partnerSlot, px, py, pz, finalizePass, frozenWrite, receipt);
                 }
                 if (!result.success) {
                     settleUnit(unit.anchorIndex, false);
@@ -3544,12 +3600,12 @@ public final class ServerProjectionRegistry {
 
         /** 成员只返回写结果；退款与终态均由单元层统一提交。 */
         private MemberResult writeMember(
-            PlacementSlot slot, int x, int y, int z, boolean finalizePass, UnitChargeReceipt receipt) {
+            PlacementSlot slot, int x, int y, int z, boolean finalizePass, boolean frozenWrite, UnitChargeReceipt receipt) {
             try {
                 ResolvedState target = desired(slot);
                 refundVerdict = "write-call@" + x + "," + y + "," + z;
                 if (!finalizePass) {
-                    if (!targetProbe.probeTarget(x, y, z, slot.getContent(), TargetProbePort.Comparison.STATE_BEFORE_WRITE)) {
+                    if (frozenWrite || !targetProbe.probeTarget(x, y, z, slot.getContent(), TargetProbePort.Comparison.STATE_BEFORE_WRITE)) {
                         worldBridge.clearObservation();
                         EffectOutcome outcome = stateInstall.installState(x, y, z, slot.getContent());
                         MemberResult result = acceptEffect(outcome, receipt, x, y, z);

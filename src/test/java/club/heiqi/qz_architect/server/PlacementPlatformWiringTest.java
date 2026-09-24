@@ -583,6 +583,7 @@ public class PlacementPlatformWiringTest {
             public long localX(long index) { return index; }
             public long localY(long index) { return 0L; }
             public long localZ(long index) { return 0L; }
+            public boolean isEmpty(long index) { return true; }
             public PlacementSlot get(long index) { return PlacementSlot.supported(new BlueprintContent(BlueprintState.empty(), new ComponentData[0])); }
         };
         BuildJob job = new BuildJob(player, projection, world,

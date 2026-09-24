@@ -92,6 +92,8 @@ public final class QzArchitectConfigSchema {
     public static final String CHUNKS_PER_TICK = "chunksPerTick";
     /** 每 tick 共享协作预算（整数毫秒）；单格与有限组不可抢占，允许超时后让出。 */
     public static final String PLACEMENT_BUDGET_MILLIS = "placementBudgetMillis";
+    /** 当前段是否在准备阶段冻结动作计划；0 保留为逐原子单元动态读取策略。 */
+    public static final String SEGMENT_ACTION_PLANNING = "segmentActionPlanning";
     public static final String STAGE_TASKS = "stageTasks";
     public static final String STAGE_CELL_BYTES = "stageCellBytes";
     public static final String STAGE_RETAINED_BYTES = "stageRetainedBytes";
@@ -147,6 +149,7 @@ public final class QzArchitectConfigSchema {
         CELLS_PER_SHARD,
         CHUNKS_PER_TICK,
         PLACEMENT_BUDGET_MILLIS,
+        SEGMENT_ACTION_PLANNING,
         STAGE_TASKS, STAGE_CELL_BYTES, STAGE_RETAINED_BYTES,
         MAX_RESIDENT_CHUNKS,
         CHUNK_LOAD_TIMEOUT_MILLIS,
@@ -178,6 +181,7 @@ public final class QzArchitectConfigSchema {
         ranges.put(CELLS_PER_SHARD, new Range(MIN_VALUE, INT_MAX));
         ranges.put(CHUNKS_PER_TICK, new Range(MIN_VALUE, INT_MAX));
         ranges.put(PLACEMENT_BUDGET_MILLIS, new Range(MIN_VALUE, INT_MAX));
+        ranges.put(SEGMENT_ACTION_PLANNING, new Range(0L, 1L));
         ranges.put(STAGE_TASKS, new Range(3, 1024));
         ranges.put(STAGE_CELL_BYTES, new Range(262144, INT_MAX));
         ranges.put(STAGE_RETAINED_BYTES, new Range(2097152, Long.MAX_VALUE));
@@ -335,6 +339,11 @@ public final class QzArchitectConfigSchema {
                     .label(PLACEMENT_BUDGET_MILLIS)
                     .helper("每 tick 放置相关任务共享时间预算，整数毫秒，默认 10；运行中修改从下一 tick 生效。"
                             + "不限制每 tick 格数；单格、有限组与提交不可抢占，实际耗时可能超过预算")
+                    .build()
+                .integer(SEGMENT_ACTION_PLANNING)
+                    .defaultValue(Long.valueOf(ServerPlacementConfig.DEFAULT_SEGMENT_ACTION_PLANNING))
+                    .label(SEGMENT_ACTION_PLANNING)
+                    .helper("段准备后冻结动作计划；默认启用。设为 0 时切回逐原子单元动态读取策略，仅影响新开始的段或 run")
                     .build()
                 .integer(CHUNKS_PER_TICK)
                     .defaultValue(Long.valueOf(ServerPlacementConfig.DEFAULT_CHUNKS_PER_TICK))

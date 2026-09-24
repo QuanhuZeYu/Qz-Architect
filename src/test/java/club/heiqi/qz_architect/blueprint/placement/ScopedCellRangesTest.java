@@ -192,6 +192,19 @@ public class ScopedCellRangesTest {
         assertEquals(sizeX * sizeZ, clientDomain.size());
     }
 
+    @Test
+    public void scopedCursorExposesAirFactThroughSourceIndex() throws Exception {
+        Blueprint blueprint = emptyBlueprint(4, 2, 3);
+        TransformedPlacementCursor source = new TransformedPlacementCursor(
+            blueprint, OrthogonalTransform.identity(), club.heiqi.qz_architect.integration.minecraft.ContentRulesTestSupport.rules());
+        ScopedPlacementCursor cursor = new ScopedPlacementCursor(
+            source, PlacementScope.of(PlacementScope.AXIS_Y, 1, 1, 4, 2, 3));
+
+        assertTrue(cursor.isEmpty(0L));
+        assertTrue(cursor.isEmpty(cursor.getVolume() - 1L));
+        assertThrows(IndexOutOfBoundsException.class, () -> cursor.isEmpty(cursor.getVolume()));
+    }
+
     /** 作用域描述的是一段子体积：偏移、尺寸与体积是服务端事务 bounds 的输入。 */
     @Test
     public void scopeOffsetsAndSizesDescribeTheSubVolume() {

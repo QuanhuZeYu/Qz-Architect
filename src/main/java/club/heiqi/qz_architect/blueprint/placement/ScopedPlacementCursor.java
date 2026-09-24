@@ -104,6 +104,11 @@ public final class ScopedPlacementCursor {
         return source.get(sourceIndex(index));
     }
 
+    /** 读取域内索引对应的空气事实；索引映射与 {@link #get(long)} 相同。 */
+    public boolean isEmpty(long index) throws IOException {
+        return source.isEmpty(sourceIndex(index));
+    }
+
     /**
      * 取该域内格的有限组定义。
      *
