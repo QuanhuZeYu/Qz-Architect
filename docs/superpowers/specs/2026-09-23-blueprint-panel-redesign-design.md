@@ -120,7 +120,7 @@
 - 当前段计划动作数。
 - 材料不足是否只是等待，以及动作类型未改变的事实。
 
-现有 `RunSnapshot` / `RunCounters` 需要增加以下运行读数：
+现有 `RunSnapshot` 需要新增独立的 `BuildActionCounters` 和当前段运行信息；现有 `RunCounters` 继续只表达材料占用与消耗账。`BuildActionCounters` 至少包含：
 
 - `skippedAir`
 - `skippedMatched`
@@ -128,9 +128,14 @@
 - `placed`
 - `removedThenPlaced`
 - `failed`
+
+`RunSnapshot` 还需要提供：
+
 - 当前段状态。
 - 当前段计划动作数。
 - 生效策略标志。
+
+客户端通过 `RunSnapshot.getActionCounters()` 读取动作统计，通过现有 `getCounters()` 读取材料账。
 
 这些字段是作业运行读数，不是新的逐格已放置账本。旧客户端忽略新增数据；新客户端遇到缺少这些字段的旧服务端时显示“运行统计不可用”，不得把缺失显示成零。
 
