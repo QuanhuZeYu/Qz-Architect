@@ -198,6 +198,7 @@ qz_architect.placement.section.console=已放置蓝图
 qz_architect.placement.section.projection_selection=投影选择
 qz_architect.placement.section.run_summary=运行摘要
 qz_architect.placement.section.action_stats=动作统计
+qz_architect.placement.section.failure_context=失败诊断
 qz_architect.placement.section.materials=材料
 qz_architect.placement.console.close=关闭
 qz_architect.placement.console.hint=点击列表里的一份投影把它设为当前操作目标；下面的按钮都作用于它。

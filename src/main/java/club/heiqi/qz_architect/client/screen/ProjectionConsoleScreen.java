@@ -177,9 +177,9 @@ public final class ProjectionConsoleScreen extends McScreenBridge {
 
         private SceneNode buildPanel() {
             SceneNode panel = SceneNode.column(10);
-            panel.setPercentWidth(34);
-            panel.setMinWidth(360);
-            panel.setMaxWidth(480);
+            panel.setPercentWidth(52);
+            panel.setMinWidth(520);
+            panel.setMaxWidth(760);
             panel.setFillParentHeight(true);
             panel.setPadding(16);
             panel.setHitTestable(false);
@@ -198,8 +198,10 @@ public final class ProjectionConsoleScreen extends McScreenBridge {
                 content.appendChild(section("qz_architect.placement.section.projection_selection"));
                 content.appendChild(grid());
                 content.appendChild(section("qz_architect.placement.section.run_summary"));
+                appendWrapped(content, mainRunSignal, SceneThemes.foreground(runtime));
                 appendWrapped(content, controller.getBuildProgressStage(), SceneThemes.foreground(runtime));
                 appendWrapped(content, controller.getBuildProgressLine(), SceneThemes.mutedForeground(runtime));
+                appendWrapped(content, statusSignal, SceneThemes.warningText(runtime));
                 content.appendChild(section("qz_architect.placement.section.action_stats"));
                 appendWrapped(content, controller.getBuildActionSummary(), SceneThemes.mutedForeground(runtime));
                 content.appendChild(section("qz_architect.placement.section.materials"));
@@ -212,7 +214,8 @@ public final class ProjectionConsoleScreen extends McScreenBridge {
                 SceneNode material = boundText(materialDetailSignal, SceneThemes.mutedForeground(runtime), 12, 0);
                 content.appendChild(material);
                 BlueprintUi.bindWrapping(runtime, content, material);
-                appendWrapped(content, statusSignal, SceneThemes.warningText(runtime));
+                content.appendChild(section("qz_architect.placement.section.failure_context"));
+                appendWrapped(content, failureSignal, SceneThemes.warningText(runtime));
                 content.appendChild(section("qz_architect.placement.section.position"));
                 appendWrapped(content, moveTargetSignal, SceneThemes.foreground(runtime));
                 content.appendChild(movementPad());
