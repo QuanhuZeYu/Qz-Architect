@@ -92,7 +92,9 @@ import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.FirstFailure;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.Operation;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.OperationRequest;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.ProgressStage;
+import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.BuildActionCounters;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.RunCounters;
+import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.SegmentPlanState;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.RunIdentity;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.RunOutcome;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.RunPhase;
@@ -2846,6 +2848,12 @@ public final class ServerProjectionRegistry {
         private long matchedContentSlots;
         private long skippedGroups;
         private long placedBlocks;
+        private long skippedAirActions;
+        private long skippedMatchedActions;
+        private long skippedOccupiedActions;
+        private long placedActions;
+        private long removedThenPlacedActions;
+        private long failedActions;
         /** 次生观测通道的限量样本（Q8）：条目数由 {@link RunWarnings#MAX_SAMPLES} 封顶。 */
         private final List<String> warningSamples = new ArrayList<String>();
 
@@ -3286,6 +3294,7 @@ public final class ServerProjectionRegistry {
                     && worldObservation.isAir(x, y, z)) {
                     if (!segmentActionBuilder.isRegistered(index)) {
                         segmentActionBuilder.put(index, PlacementActionPlan.ActionKind.SKIP_AIR);
+                        skippedAirActions++;
                     }
                     cellIndex++;
                     return;
@@ -3374,6 +3383,7 @@ public final class ServerProjectionRegistry {
                 partnerNeeds = !matchesDesired(partnerSlot, px, py, pz, true);
             }
             if (!anchorNeeds && !partnerNeeds) {
+                skippedMatchedActions++;
                 recordAction(unit, PlacementActionPlan.ActionKind.SKIP_MATCHED);
                 if (!anchorSlot.getState().isEmpty()) {
                     matchedContentSlots++;
@@ -3396,6 +3406,11 @@ public final class ServerProjectionRegistry {
             if (projection.isForce() && (!worldObservation.isAir(ax, ay, az)
                 || (unit.partnerIndex >= 0L && !worldObservation.isAir(px, py, pz)))) {
                 kind = PlacementActionPlan.ActionKind.REMOVE_THEN_PLACE;
+            }
+            if (kind == PlacementActionPlan.ActionKind.REMOVE_THEN_PLACE) {
+                removedThenPlacedActions++;
+            } else {
+                placedActions++;
             }
             recordAction(unit, kind);
             addUnitCost(unit.anchorIndex, anchorSlot);
@@ -3578,6 +3593,7 @@ public final class ServerProjectionRegistry {
                     result = writeMember(partnerSlot, px, py, pz, finalizePass, frozenWrite, receipt);
                 }
                 if (!result.success) {
+                    failedActions++;
                     settleUnit(unit.anchorIndex, false);
                     failAt(result.status, result.failure, result.x, result.y, result.z);
                     return false;
@@ -4001,6 +4017,18 @@ public final class ServerProjectionRegistry {
          *
          * <p>存储故障事实不在执行器手上（保存发生在注册表），由注册表在收口时合并进 outcome。</p>
          */
+        BuildActionCounters actionCounters() {
+            return new BuildActionCounters(skippedAirActions, skippedMatchedActions, skippedOccupiedActions,
+                placedActions, removedThenPlacedActions, failedActions);
+        }
+
+        private SegmentPlanState segmentPlanState() {
+            if (segmentActionBuilder != null) return SegmentPlanState.PREPARING;
+            if (segmentActionPlan != null) return stage() == Stage.APPLY || stage() == Stage.FINALIZE
+                ? SegmentPlanState.EXECUTING : SegmentPlanState.FROZEN;
+            return SegmentPlanState.NONE;
+        }
+
         RunWarnings warnings() {
             return RunWarnings.of(skippedGroups, 0L, warningSamples, null);
         }
@@ -4030,7 +4058,8 @@ public final class ServerProjectionRegistry {
                 return new RunSnapshot(runIdentity(), runPhaseOf(lifecycle.state()), null,
                     segmentOrdinal, releasedSlots, cursor.getVolume(), RunWait.NONE, 0L, counters(),
                     warnings(), firstFailure == null ? ResultDetail.none() : firstFailure, revision,
-                    projection.getLayer(), segments.layerOrdinal(segmentOrdinal));
+                    projection.getLayer(), segments.layerOrdinal(segmentOrdinal), actionCounters(), segmentPlanState(),
+                    segmentActionPlan == null ? -1L : segmentActionPlan.actions().size(), ServerPlacementConfig.isSegmentActionPlanningEnabled());
             }
             return new RunSnapshot(
                 runIdentity(),
@@ -4044,7 +4073,8 @@ public final class ServerProjectionRegistry {
                 counters(),
                 warnings(),
                 firstFailure == null ? ResultDetail.none() : firstFailure,
-                revision, projection.getLayer(), segments.layerOrdinal(segmentOrdinal));
+                revision, projection.getLayer(), segments.layerOrdinal(segmentOrdinal), actionCounters(), segmentPlanState(),
+                segmentActionPlan == null ? -1L : segmentActionPlan.actions().size(), ServerPlacementConfig.isSegmentActionPlanningEnabled());
         }
 
         private static Status rejectionStatus(Throwable failure) {

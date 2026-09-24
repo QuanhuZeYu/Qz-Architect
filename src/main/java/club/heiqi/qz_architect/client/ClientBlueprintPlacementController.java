@@ -90,6 +90,8 @@ public final class ClientBlueprintPlacementController {
         club.heiqi.uilib.ui.reactive.Signal.create("");
     private final club.heiqi.uilib.ui.reactive.Signal<String> buildProgressStage =
         club.heiqi.uilib.ui.reactive.Signal.create("");
+    private final club.heiqi.uilib.ui.reactive.Signal<String> buildActionSummary =
+        club.heiqi.uilib.ui.reactive.Signal.create("");
     private boolean progressWasStale;
     private String progressLanguage = "";
     private net.minecraft.world.World progressWorld;
@@ -1315,6 +1317,10 @@ public final class ClientBlueprintPlacementController {
         return buildProgressStage;
     }
 
+    public club.heiqi.uilib.ui.reactive.ReadableSignal<String> getBuildActionSummary() {
+        return buildActionSummary;
+    }
+
     /** 由 UILib 场景资源/语言代际变化通知，不在无变化帧重算文案。 */
     public void refreshBuildProgressLine() {
         progressLanguage = minecraft.gameSettings.language;
@@ -1340,7 +1346,7 @@ public final class ClientBlueprintPlacementController {
                     countText(reading.getCounters().getPlaced()),
                     countText(reading.getCounters().getCharged()),
                     countText(reading.getCounters().getRefunded()),
-                    countText(reading.getCounters().getNetConsumed()))
+                    countText(reading.getCounters().getNetConsumed())) + actionText(reading)
                 : ClientFeedback.describe("qz_architect.placement.run.counters",
                     countText(reading.getCounters().getPlaced()),
                     countText(reading.getCounters().getCharged()));
@@ -1367,6 +1373,7 @@ public final class ClientBlueprintPlacementController {
         }
         setIfChanged(buildProgressStage, stageText);
         setIfChanged(buildProgressLine, text);
+        setIfChanged(buildActionSummary, reading == null ? "" : actionText(reading));
     }
 
     /**
@@ -1376,6 +1383,18 @@ public final class ClientBlueprintPlacementController {
      * <p><b>覆盖登记</b>：本方法是客户端私有静态路径（依赖客户端会话与本地化装载），纯 JVM 没有判据
      * ——<b>仅实机覆盖</b>，本仓不为它硬凑测试。</p>
      */
+    private static String actionText(RunSnapshot reading) {
+        if (!reading.hasActionCounters()) {
+            return ClientFeedback.describe("qz_architect.placement.run.actions_unavailable");
+        }
+        BlueprintPlacementProtocol.BuildActionCounters actions = reading.getActionCounters();
+        return ClientFeedback.describe("qz_architect.placement.run.actions",
+            countText(actions.getSkippedAir()), countText(actions.getSkippedMatched()),
+            countText(actions.getSkippedOccupied()), countText(actions.getPlaced()),
+            countText(actions.getRemovedThenPlaced()), countText(actions.getFailed()),
+            reading.getSegmentPlanState().name(), countText(reading.getSegmentPlannedActions()));
+    }
+
     private static String storageText(RunWarnings warnings) {
         return warnings != null && warnings.isPersistentlyUnreliable()
             ? ClientFeedback.describe("qz_architect.placement.run.storage_unreliable")
@@ -1427,6 +1446,7 @@ public final class ClientBlueprintPlacementController {
             progressWorld = null;
             setIfChanged(buildProgressStage, "");
             setIfChanged(buildProgressLine, "");
+            setIfChanged(buildActionSummary, "");
         } else if (progressWasStale != progressState.isStale(System.nanoTime())
             || !progressLanguage.equals(minecraft.gameSettings.language)) {
             refreshBuildProgressLine();

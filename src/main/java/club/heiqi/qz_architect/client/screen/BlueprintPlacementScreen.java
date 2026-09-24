@@ -304,6 +304,10 @@ public final class BlueprintPlacementScreen extends McScreenBridge {
             panel.appendChild(rule(SceneThemes.borderDefault(runtime)));
 
             SceneScrollContainer.attach(runtime, panel, 2, 10, 0x00000000, 0, content -> {
+                content.appendChild(section("qz_architect.placement.section.blueprint"));
+                content.appendChild(readout(fileSignal));
+                content.appendChild(section("qz_architect.placement.section.preflight"));
+                content.appendChild(readout(ghostSummarySignal));
                 content.appendChild(section("qz_architect.placement.section.position"));
                 content.appendChild(readout(boundsSignal));
                 content.appendChild(boundText(sizeSignal, SceneThemes.foreground(runtime), 13, 22));
@@ -325,22 +329,22 @@ public final class BlueprintPlacementScreen extends McScreenBridge {
                     18));
                 content.appendChild(movementButtons());
                 content.appendChild(sectionRule());
+                content.appendChild(section("qz_architect.placement.section.position"));
                 content.appendChild(section("qz_architect.placement.section.transform"));
                 content.appendChild(readout(poseSignal));
                 content.appendChild(transformButtons());
-                content.appendChild(sectionRule());
                 content.appendChild(section("qz_architect.placement.section.camera"));
                 content.appendChild(readout(cameraSignal));
                 content.appendChild(stepRow(
                     "qz_architect.placement.step.angle", angleStepIndex, angleStepOptions));
                 content.appendChild(cameraButtons());
                 content.appendChild(sectionRule());
+                content.appendChild(section("qz_architect.placement.section.strategy"));
                 content.appendChild(section("qz_architect.placement.section.policy"));
                 mountForceToggle(content);
                 mountSkipToggle(content);
                 content.appendChild(policyHint());
                 content.appendChild(boundText(limitSignal, SceneThemes.foreground(runtime), 12, 18));
-                content.appendChild(sectionRule());
                 content.appendChild(section("qz_architect.placement.layer_order.title"));
                 SceneNode layerRow = SceneNode.row(8);
                 layerRow.setPreferredHeight(32);
@@ -352,7 +356,7 @@ public final class BlueprintPlacementScreen extends McScreenBridge {
                     layerDirection, java.util.Arrays.asList("− → +", "+ → −"), editableSignal,
                     index -> controller.setLayerOrder(layerAxis.get().intValue(), index == 1))));
                 content.appendChild(layerRow);
-                content.appendChild(sectionRule());
+                content.appendChild(section("qz_architect.placement.section.preflight"));
                 content.appendChild(section("qz_architect.placement.section.server"));
                 content.appendChild(BlueprintUi.text(
                     runtime,

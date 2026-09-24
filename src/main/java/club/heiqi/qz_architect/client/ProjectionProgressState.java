@@ -14,6 +14,8 @@ import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.SupplySnapshot
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.Operation;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.ProjectionReadout;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.Receipt;
+import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.BuildActionCounters;
+import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.SegmentPlanState;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.RunIdentity;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.RunOutcome;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.RunPhase;
@@ -414,6 +416,28 @@ public final class ProjectionProgressState {
     public RunSnapshot reading() {
         Track track = tracks.get(Long.valueOf(target));
         return track == null ? null : track.reading;
+    }
+
+    /** 动作账只来自服务端快照；旧快照缺扩展时返回 null，绝不把未知显示成零。 */
+    public BuildActionCounters actionCounters() {
+        RunSnapshot snapshot = reading();
+        return snapshot == null || !snapshot.hasActionCounters() ? null : snapshot.getActionCounters();
+    }
+
+    /** 当前段计划状态只来自当前读数，不跨段缓存。 */
+    public SegmentPlanState segmentPlanState() {
+        RunSnapshot snapshot = reading();
+        return snapshot == null ? SegmentPlanState.UNKNOWN : snapshot.getSegmentPlanState();
+    }
+
+    public long segmentPlannedActions() {
+        RunSnapshot snapshot = reading();
+        return snapshot == null ? -1L : snapshot.getSegmentPlannedActions();
+    }
+
+    public boolean segmentActionPlanningEnabled() {
+        RunSnapshot snapshot = reading();
+        return snapshot != null && snapshot.isSegmentActionPlanningEnabled();
     }
 
     public boolean isStale(long now) {

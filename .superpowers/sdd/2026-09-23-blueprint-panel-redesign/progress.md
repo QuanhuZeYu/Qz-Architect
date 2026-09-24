@@ -16,5 +16,9 @@
 
 - 裁决：动作统计扩展放在旧 layer 标志之前，使用 0x7F marker + version；旧快照读取 0/1 layer 标志仍可解析，缺扩展映射为 UNKNOWN。错误代价：若无 marker，可靠视图后续字段会被误读。
 - 裁决：将 PROGRESS_PAYLOAD_MAX_BYTES 从 160 提升到 256，以容纳固定动作账和段信息扩展；仍保留硬上界与尾随字节拒绝。错误代价：若不提升，服务端真实统计会在编码前被拒绝。
-- 任务 1：完成（测试：gradlew.bat test --tests *BlueprintPlacementProtocolTest → 70 tests completed, BUILD SUCCESSFUL；RED 阶段先因缺失 BuildActionCounters/RunSnapshot getter 编译失败）。
-- 任务 2：进行中。
+- 任务 1：完成（协议模型、显式 marker/version 扩展、旧快照未知语义；70 项协议测试通过；RED 阶段先因缺失模型与 getter 编译失败）。
+- 任务 2：完成（BUILD 作业累计动作账、当前段状态和计划数进入 RunSnapshot；PlacementJobTest 通过）。
+- 任务 3：完成（ProjectionProgressState 与控制器提供独立动作统计信号；客户端乱序/丢帧测试通过）。
+- 任务 4：完成（放置面板补齐蓝图摘要、预检结果、位置与姿态、建造策略、提交区的顶层标题与分组）。
+- 任务 5：完成（建造面板投影选择、运行摘要、动作统计、材料、位置、底部控制区；建造入口移出材料区，动作统计绑定独立信号）。
+- 任务 6：进行中。
