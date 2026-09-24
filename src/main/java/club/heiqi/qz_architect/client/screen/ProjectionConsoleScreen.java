@@ -195,7 +195,14 @@ public final class ProjectionConsoleScreen extends McScreenBridge {
             panel.appendChild(BlueprintUi.rule(runtime, SceneThemes.borderDefault(runtime)));
 
             SceneScrollContainer.attach(runtime, panel, 2, 10, 0x00000000, 0, content -> {
+                content.appendChild(section("qz_architect.placement.section.projection_selection"));
                 content.appendChild(grid());
+                content.appendChild(section("qz_architect.placement.section.run_summary"));
+                appendWrapped(content, controller.getBuildProgressStage(), SceneThemes.foreground(runtime));
+                appendWrapped(content, controller.getBuildProgressLine(), SceneThemes.mutedForeground(runtime));
+                content.appendChild(section("qz_architect.placement.section.action_stats"));
+                appendWrapped(content, controller.getBuildActionSummary(), SceneThemes.mutedForeground(runtime));
+                content.appendChild(section("qz_architect.placement.section.materials"));
                 content.appendChild(materialActions());
                 appendWrapped(content, layerOrderSignal, SceneThemes.foreground(runtime));
                 SceneNode budget = boundText(budgetSignal, SceneThemes.foreground(runtime), 12, 0);
@@ -327,11 +334,6 @@ public final class ProjectionConsoleScreen extends McScreenBridge {
             materialAction(column, "qz_architect.placement.projection.replenish_button",
                 "qz_architect.placement.supply.replenish_hint",
                 () -> controller.supplyProjection(SupplyMode.REPLENISH), replenishment.text);
-            materialAction(column, "qz_architect.placement.projection.build_button",
-                "qz_architect.placement.build.hint", controller::buildProjection, mainRunSignal);
-            column.appendChild(BuildProgressText.create(runtime, controller.getBuildProgressStage(),
-                controller.getBuildProgressLine(), SceneThemes.mutedForeground(runtime), 12,
-                controller::refreshBuildProgressLine));
             // 主运行失败留在建造区；供料失败只写各自槽，长诊断按当前宽度换行。
             appendWrapped(column, failureSignal, SceneThemes.warningText(runtime));
             return column;
@@ -352,6 +354,12 @@ public final class ProjectionConsoleScreen extends McScreenBridge {
 
         private SceneNode actions() {
             SceneNode column = SceneNode.column(6);
+            column.appendChild(BuildProgressText.create(runtime, controller.getBuildProgressStage(),
+                controller.getBuildProgressLine(), SceneThemes.mutedForeground(runtime), 12,
+                controller::refreshBuildProgressLine));
+            column.appendChild(buttonRow(
+                new Button("qz_architect.placement.projection.build_button", 150, operationsEnabled,
+                    controller::buildProjection)));
             column.appendChild(buttonRow(
                 new Button("qz_architect.placement.projection.reedit_button", 150, operationsEnabled,
                     controller::reeditProjection)));

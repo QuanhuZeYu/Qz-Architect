@@ -122,7 +122,7 @@ public final class BlueprintPlacementProtocol {
      *
      * <p>上界覆盖修订号、身份、阶段、计数及警告聚合；新增退款读数也受同一上界约束。</p>
      */
-    public static final int PROGRESS_PAYLOAD_MAX_BYTES = 160;
+    public static final int PROGRESS_PAYLOAD_MAX_BYTES = 256;
 
     private static final Charset UTF_8 = Charset.forName("UTF-8");
 
@@ -2252,6 +2252,61 @@ public final class BlueprintPlacementProtocol {
         }
     }
 
+    /** BUILD 作业动作结果累计；未知值保持为 -1，不与零动作混淆。 */
+    public static final class BuildActionCounters {
+
+        public static final long UNKNOWN = -1L;
+        private static final BuildActionCounters ALL_UNKNOWN =
+            new BuildActionCounters(UNKNOWN, UNKNOWN, UNKNOWN, UNKNOWN, UNKNOWN, UNKNOWN);
+
+        private final long skippedAir;
+        private final long skippedMatched;
+        private final long skippedOccupied;
+        private final long placed;
+        private final long removedThenPlaced;
+        private final long failed;
+
+        public BuildActionCounters(long skippedAir, long skippedMatched, long skippedOccupied,
+            long placed, long removedThenPlaced, long failed) {
+            this.skippedAir = counter(skippedAir, "skippedAir");
+            this.skippedMatched = counter(skippedMatched, "skippedMatched");
+            this.skippedOccupied = counter(skippedOccupied, "skippedOccupied");
+            this.placed = counter(placed, "placed");
+            this.removedThenPlaced = counter(removedThenPlaced, "removedThenPlaced");
+            this.failed = counter(failed, "failed");
+        }
+
+        private static long counter(long value, String name) {
+            if (value < UNKNOWN) {
+                throw new IllegalArgumentException("Build action counter below unknown marker: " + name);
+            }
+            return value;
+        }
+
+        public static BuildActionCounters unknown() { return ALL_UNKNOWN; }
+        public long getSkippedAir() { return skippedAir; }
+        public long getSkippedMatched() { return skippedMatched; }
+        public long getSkippedOccupied() { return skippedOccupied; }
+        public long getPlaced() { return placed; }
+        public long getRemovedThenPlaced() { return removedThenPlaced; }
+        public long getFailed() { return failed; }
+    }
+
+    /** 当前段动作计划的生命周期；UNKNOWN 只表示旧快照没有扩展数据。 */
+    public enum SegmentPlanState {
+        UNKNOWN(0), NONE(1), PREPARING(2), FROZEN(3), EXECUTING(4);
+
+        private final int code;
+        SegmentPlanState(int code) { this.code = code; }
+        public int getCode() { return code; }
+        private static SegmentPlanState decode(int code) throws IOException {
+            for (SegmentPlanState state : values()) {
+                if (state.code == code) return state;
+            }
+            throw new IOException("Unknown segment plan state: " + code);
+        }
+    }
+
     public static final class RunCounters {
 
         /** 未知计数。 */
@@ -2352,6 +2407,11 @@ public final class BlueprintPlacementProtocol {
         private final RunWarnings warnings;
         private final ResultDetail firstFailure;
         private final long revision;
+        private final BuildActionCounters actionCounters;
+        private final SegmentPlanState segmentPlanState;
+        private final long segmentPlannedActions;
+        private final boolean segmentActionPlanningEnabled;
+        private final boolean hasActionStatsExtension;
 
         /**
          * <p><b>为什么快照要带修订号</b>：同一次运行的读数会从两条通道到达——可靠视图（查询）与
@@ -2413,6 +2473,26 @@ public final class BlueprintPlacementProtocol {
             RunWarnings warnings,
             ResultDetail firstFailure,
             long revision, LayerOrder layerOrder, long layerIndex) {
+            this(identity, phase, stage, segmentIndex, done, total, wait, waitedMillis, counters, warnings,
+                firstFailure, revision, layerOrder, layerIndex, null, SegmentPlanState.UNKNOWN, -1L, false);
+        }
+
+        /** 带动作统计和当前段策略读数的扩展快照。 */
+        public RunSnapshot(
+            RunIdentity identity,
+            RunPhase phase,
+            ProgressStage stage,
+            long segmentIndex,
+            long done,
+            long total,
+            RunWait wait,
+            long waitedMillis,
+            RunCounters counters,
+            RunWarnings warnings,
+            ResultDetail firstFailure,
+            long revision, LayerOrder layerOrder, long layerIndex,
+            BuildActionCounters actionCounters, SegmentPlanState segmentPlanState,
+            long segmentPlannedActions, boolean segmentActionPlanningEnabled) {
             if (layerOrder == null ? layerIndex != -1L : layerIndex < 0L
                 || identity.getOperation() != Operation.BUILD.getCode()) {
                 throw new IllegalArgumentException("Invalid build layer progress");
@@ -2433,6 +2513,9 @@ public final class BlueprintPlacementProtocol {
             if (waitedMillis < 0L) {
                 throw new IllegalArgumentException("Waited millis must not be negative: " + waitedMillis);
             }
+            if (segmentPlannedActions < -1L) {
+                throw new IllegalArgumentException("Segment planned actions below absent marker: " + segmentPlannedActions);
+            }
             this.identity = Objects.requireNonNull(identity, "identity");
             this.phase = Objects.requireNonNull(phase, "phase");
             this.stage = stage;
@@ -2445,6 +2528,11 @@ public final class BlueprintPlacementProtocol {
             this.warnings = warnings == null ? RunWarnings.none() : warnings;
             this.firstFailure = firstFailure == null ? ResultDetail.none() : firstFailure;
             this.revision = revision;
+            this.actionCounters = actionCounters;
+            this.segmentPlanState = Objects.requireNonNull(segmentPlanState, "segmentPlanState");
+            this.segmentPlannedActions = segmentPlannedActions;
+            this.segmentActionPlanningEnabled = segmentActionPlanningEnabled;
+            this.hasActionStatsExtension = actionCounters != null;
         }
 
         public RunIdentity getIdentity() {
@@ -2485,6 +2573,12 @@ public final class BlueprintPlacementProtocol {
         public RunCounters getCounters() {
             return counters;
         }
+
+        public boolean hasActionCounters() { return hasActionStatsExtension; }
+        public BuildActionCounters getActionCounters() { return actionCounters; }
+        public SegmentPlanState getSegmentPlanState() { return segmentPlanState; }
+        public long getSegmentPlannedActions() { return segmentPlannedActions; }
+        public boolean isSegmentActionPlanningEnabled() { return segmentActionPlanningEnabled; }
 
         /** @return 次生观测通道（Q8）；无 warning、持久化可靠时为 {@link RunWarnings#none()} */
         public RunWarnings getWarnings() {
@@ -3612,6 +3706,9 @@ public final class BlueprintPlacementProtocol {
         return new LayerOrder(axis, direction == 0 ? LayerOrder.Direction.ASCENDING : LayerOrder.Direction.DESCENDING);
     }
 
+    private static final int RUN_SNAPSHOT_EXTENSION_MARKER = 0x7F;
+    private static final int RUN_SNAPSHOT_EXTENSION_VERSION = 1;
+
     private static void writeRunSnapshot(
         DataOutputStream output, RunSnapshot snapshot, boolean withFirstFailure) throws IOException {
         // 修订号先写：它是两条通道共用的水位，客户端在解析其余字段之前就能判断这条读数要不要采纳
@@ -3630,6 +3727,20 @@ public final class BlueprintPlacementProtocol {
         writeWarnings(output, snapshot.getWarnings(), withFirstFailure);
         if (withFirstFailure) {
             writeDetailPayload(output, snapshot.getFirstFailure());
+        }
+        if (snapshot.hasActionCounters()) {
+            BuildActionCounters actions = snapshot.getActionCounters();
+            output.writeByte(RUN_SNAPSHOT_EXTENSION_MARKER);
+            output.writeByte(RUN_SNAPSHOT_EXTENSION_VERSION);
+            output.writeLong(actions.getSkippedAir());
+            output.writeLong(actions.getSkippedMatched());
+            output.writeLong(actions.getSkippedOccupied());
+            output.writeLong(actions.getPlaced());
+            output.writeLong(actions.getRemovedThenPlaced());
+            output.writeLong(actions.getFailed());
+            output.writeByte(snapshot.getSegmentPlanState().getCode());
+            output.writeLong(snapshot.getSegmentPlannedActions());
+            output.writeBoolean(snapshot.isSegmentActionPlanningEnabled());
         }
         output.writeBoolean(snapshot.getLayerOrder() != null);
         if (snapshot.getLayerOrder() != null) {
@@ -3656,11 +3767,35 @@ public final class BlueprintPlacementProtocol {
         RunCounters counters = readCounters(input);
         RunWarnings warnings = readWarnings(input, withFirstFailure);
         ResultDetail firstFailure = withFirstFailure ? readDetailPayload(input) : ResultDetail.none();
-        LayerOrder layerOrder = readFlag(input, "layer progress") == 1 ? readLayerOrder(input) : null;
+        int extensionOrLayer = input.readUnsignedByte();
+        BuildActionCounters actionCounters = null;
+        SegmentPlanState segmentPlanState = SegmentPlanState.UNKNOWN;
+        long segmentPlannedActions = -1L;
+        boolean segmentActionPlanningEnabled = false;
+        int layerFlag;
+        if (extensionOrLayer == RUN_SNAPSHOT_EXTENSION_MARKER) {
+            int extensionVersion = input.readUnsignedByte();
+            if (extensionVersion != RUN_SNAPSHOT_EXTENSION_VERSION) {
+                throw new IOException("Unknown projection run snapshot extension version: " + extensionVersion);
+            }
+            actionCounters = new BuildActionCounters(input.readLong(), input.readLong(), input.readLong(),
+                input.readLong(), input.readLong(), input.readLong());
+            segmentPlanState = SegmentPlanState.decode(input.readUnsignedByte());
+            segmentPlannedActions = input.readLong();
+            segmentActionPlanningEnabled = input.readBoolean();
+            layerFlag = readFlag(input, "layer progress");
+        } else {
+            layerFlag = extensionOrLayer;
+            if (layerFlag != 0 && layerFlag != 1) {
+                throw new IOException("Invalid layer progress flag: " + layerFlag);
+            }
+        }
+        LayerOrder layerOrder = layerFlag == 1 ? readLayerOrder(input) : null;
         long layerIndex = layerOrder == null ? -1L : input.readLong();
         try {
             return new RunSnapshot(identity, phase, stage, segmentIndex, done, total,
-                wait, waitedMillis, counters, warnings, firstFailure, revision, layerOrder, layerIndex);
+                wait, waitedMillis, counters, warnings, firstFailure, revision, layerOrder, layerIndex,
+                actionCounters, segmentPlanState, segmentPlannedActions, segmentActionPlanningEnabled);
         } catch (IllegalArgumentException invalid) {
             throw new IOException("Projection run snapshot is invalid", invalid);
         }
