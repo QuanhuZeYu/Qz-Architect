@@ -194,9 +194,20 @@ public final class ProjectionConsoleScreen extends McScreenBridge {
                 SceneThemes.mutedForeground(runtime));
             panel.appendChild(BlueprintUi.rule(runtime, SceneThemes.borderDefault(runtime)));
 
-            SceneScrollContainer.attach(runtime, panel, 2, 10, 0x00000000, 0, content -> {
-                content.appendChild(section("qz_architect.placement.section.projection_selection"));
-                content.appendChild(grid());
+            SceneNode workspace = SceneNode.row(12);
+            workspace.setFillParentWidth(true);
+            workspace.setFlexGrow(1);
+            SceneNode queue = SceneNode.column(8);
+            queue.setPreferredWidth(250);
+            queue.setPadding(10);
+            BlueprintUi.bindSurface(runtime, queue, SceneTheme.Role.GROUP);
+            queue.appendChild(section("qz_architect.placement.section.projection_selection"));
+            queue.appendChild(grid());
+            queue.appendChild(boundText(mainRunSignal, SceneThemes.mutedForeground(runtime), 12, 48));
+            workspace.appendChild(queue);
+            SceneNode detail = SceneNode.column();
+            detail.setFlexGrow(1);
+            SceneScrollContainer.attach(runtime, detail, 2, 10, 0x00000000, 0, content -> {
                 content.appendChild(section("qz_architect.placement.section.run_summary"));
                 appendWrapped(content, mainRunSignal, SceneThemes.foreground(runtime));
                 appendWrapped(content, controller.getBuildProgressStage(), SceneThemes.foreground(runtime));
@@ -228,6 +239,8 @@ public final class ProjectionConsoleScreen extends McScreenBridge {
 
 
             });
+            workspace.appendChild(detail);
+            panel.appendChild(workspace);
 
             panel.appendChild(BlueprintUi.rule(runtime, SceneThemes.borderDefault(runtime)));
             panel.appendChild(closeRow());

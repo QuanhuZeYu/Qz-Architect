@@ -285,9 +285,9 @@ public final class BlueprintPlacementScreen extends McScreenBridge {
 
         private SceneNode buildPanel() {
             SceneNode panel = SceneNode.column(10);
-            panel.setPercentWidth(30);
-            panel.setMinWidth(340);
-            panel.setMaxWidth(440);
+            panel.setPercentWidth(72);
+            panel.setMinWidth(720);
+            panel.setMaxWidth(1080);
             panel.setFillParentHeight(true);
             panel.setPadding(16);
             panel.setHitTestable(false);
@@ -304,7 +304,11 @@ public final class BlueprintPlacementScreen extends McScreenBridge {
             panel.appendChild(boundText(fileSignal, SceneThemes.foreground(runtime), 14, 24));
             panel.appendChild(rule(SceneThemes.borderDefault(runtime)));
 
-            SceneScrollContainer.attach(runtime, panel, 2, 10, 0x00000000, 0, content -> {
+            SceneNode workspace = SceneNode.row(12);
+            workspace.setFillParentWidth(true);
+            workspace.setFlexGrow(1);
+            workspace.appendChild(spaceSummaryCard());
+            SceneScrollContainer.attach(runtime, workspace, 2, 10, 0x00000000, 0, content -> {
                 content.appendChild(section("qz_architect.placement.section.blueprint"));
                 content.appendChild(readout(fileSignal));
                 content.appendChild(section("qz_architect.placement.section.preflight"));
@@ -372,6 +376,7 @@ public final class BlueprintPlacementScreen extends McScreenBridge {
                 BlueprintUi.bindWrapping(runtime, content, failure);
                 content.appendChild(statusCard());
             });
+            panel.appendChild(workspace);
 
             panel.appendChild(BlueprintUi.boundText(runtime, submitSummarySignal, SceneThemes.mutedForeground(runtime), 12, 34));
             panel.appendChild(rule(SceneThemes.borderDefault(runtime)));
@@ -677,6 +682,25 @@ public final class BlueprintPlacementScreen extends McScreenBridge {
          * 投影表，与本地有没有会话毫无关系，已随 {@code ProjectionConsoleScreen} 拆出去，那个面板
          * 有自己的入口。</p>
          */
+        private SceneNode spaceSummaryCard() {
+            SceneNode card = SceneNode.column(8);
+            card.setPreferredWidth(300);
+            card.setPadding(14);
+            BlueprintUi.bindSurface(runtime, card, SceneTheme.Role.GROUP);
+            card.appendChild(BlueprintUi.text(runtime, ClientFeedback.describe("qz_architect.placement.editor.preview"), SceneThemes.foreground(runtime), 16, 24));
+            card.appendChild(section("qz_architect.placement.section.blueprint"));
+            card.appendChild(readout(fileSignal));
+            card.appendChild(section("qz_architect.placement.section.position"));
+            card.appendChild(readout(boundsSignal));
+            card.appendChild(boundText(sizeSignal, SceneThemes.foreground(runtime), 13, 22));
+            card.appendChild(section("qz_architect.placement.section.preflight"));
+            card.appendChild(readout(ghostSummarySignal));
+            card.appendChild(BlueprintUi.text(runtime, ClientFeedback.describe("qz_architect.placement.ghost.legend"), SceneThemes.mutedForeground(runtime), 12, 46));
+            card.appendChild(section("qz_architect.placement.section.status"));
+            card.appendChild(statusCard());
+            return card;
+        }
+
         private SceneNode actionButtons() {
             SceneNode row = SceneNode.row(8);
             row.setPreferredHeight(38);
