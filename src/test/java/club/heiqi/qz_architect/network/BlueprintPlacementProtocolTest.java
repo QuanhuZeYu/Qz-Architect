@@ -33,7 +33,9 @@ import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.ShardFrame;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.UploadStatus;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.Operation;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.OperationRequest;
+import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.BuildActionCounters;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.RunCounters;
+import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.SegmentPlanState;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.RunIdentity;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.RunOutcome;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.RunPhase;
@@ -1137,6 +1139,49 @@ public class BlueprintPlacementProtocolTest {
         assertThrows(IllegalArgumentException.class, () -> new Receipt(
             Operation.BUILD, Status.SUCCESS, 9L, 0L, ResultDetail.none(),
             new RunIdentity(EPOCH, 10L, Operation.BUILD.getCode(), 3L), null, false, 11L));
+    }
+
+    @Test
+    public void actionCountersAndSegmentPlanningRoundTripWithoutChangingMaterialCounters() throws Exception {
+        RunSnapshot snapshot = new RunSnapshot(new RunIdentity(EPOCH, 9L, Operation.BUILD.getCode(), 3L),
+            RunPhase.INSTALLING, ProgressStage.APPLY, 4L, 2L, 10L, RunWait.NONE, 0L,
+            new RunCounters(17L, 5L, 1L, 2L, 15L, 20L), RunWarnings.none(), ResultDetail.none(), 2L,
+            null, -1L, new BuildActionCounters(3L, 4L, 1L, 5L, 2L, 6L),
+            SegmentPlanState.FROZEN, 7L, true);
+
+        RunSnapshot decoded = BlueprintPlacementProtocol.decodeProgressPayload(
+            BlueprintPlacementProtocol.encodeProgressPayload(snapshot));
+        assertTrue(decoded.hasActionCounters());
+        assertEquals(3L, decoded.getActionCounters().getSkippedAir());
+        assertEquals(4L, decoded.getActionCounters().getSkippedMatched());
+        assertEquals(1L, decoded.getActionCounters().getSkippedOccupied());
+        assertEquals(5L, decoded.getActionCounters().getPlaced());
+        assertEquals(2L, decoded.getActionCounters().getRemovedThenPlaced());
+        assertEquals(6L, decoded.getActionCounters().getFailed());
+        assertEquals(SegmentPlanState.FROZEN, decoded.getSegmentPlanState());
+        assertEquals(7L, decoded.getSegmentPlannedActions());
+        assertTrue(decoded.isSegmentActionPlanningEnabled());
+        assertEquals(17L, decoded.getCounters().getCharged());
+        assertEquals(5L, decoded.getCounters().getPlaced());
+        assertEquals(1L, decoded.getCounters().getLost());
+        assertEquals(2L, decoded.getCounters().getRefunded());
+        assertEquals(15L, decoded.getCounters().getNetConsumed());
+        assertEquals(20L, decoded.getCounters().getSupplied());
+    }
+
+    @Test
+    public void oldSnapshotWithoutActionExtensionKeepsMaterialCountersAndReportsUnknownStats() throws Exception {
+        RunSnapshot decoded = BlueprintPlacementProtocol.decodeProgressPayload(
+            BlueprintPlacementProtocol.encodeProgressPayload(new RunSnapshot(
+                new RunIdentity(EPOCH, 9L, Operation.BUILD.getCode(), 3L),
+                RunPhase.INSTALLING, ProgressStage.APPLY, -1L, 2L, 10L, RunWait.NONE, 0L,
+                new RunCounters(4L, RunCounters.UNKNOWN, RunCounters.UNKNOWN), ResultDetail.none(), 1L)));
+        assertFalse(decoded.hasActionCounters());
+        assertEquals(SegmentPlanState.UNKNOWN, decoded.getSegmentPlanState());
+        assertEquals(-1L, decoded.getSegmentPlannedActions());
+        assertEquals(4L, decoded.getCounters().getCharged());
+        assertEquals(RunCounters.UNKNOWN, decoded.getCounters().getPlaced());
+        assertEquals(RunCounters.UNKNOWN, decoded.getCounters().getLost());
     }
 
     /** 未知计数（-1）必须与 0 区分开：界面据此显示"未统计"而不是"一个都没建成"。 */
