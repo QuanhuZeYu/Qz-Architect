@@ -221,6 +221,7 @@ public final class BlueprintPlacementScreen extends McScreenBridge {
         private final Signal<String> statusHintSignal = Signal.create("");
         private final Signal<String> limitSignal = Signal.create("");
         private final Signal<String> failureSignal = Signal.create("");
+        private final Signal<String> submitSummarySignal = Signal.create("");
 
 
         private PlacementGhostStats lastGhostStats;
@@ -372,6 +373,7 @@ public final class BlueprintPlacementScreen extends McScreenBridge {
                 content.appendChild(statusCard());
             });
 
+            panel.appendChild(BlueprintUi.boundText(runtime, submitSummarySignal, SceneThemes.mutedForeground(runtime), 12, 34));
             panel.appendChild(rule(SceneThemes.borderDefault(runtime)));
             panel.appendChild(actionButtons());
             return panel;
@@ -899,6 +901,12 @@ public final class BlueprintPlacementScreen extends McScreenBridge {
                 Float.valueOf(session.getPitchOffset())));
             statusSignal.set(ClientFeedback.describe(statusKey));
             statusHintSignal.set(statusHint(statusKey));
+            submitSummarySignal.set(ClientFeedback.describe(
+                "qz_architect.placement.submit.summary",
+                bounds.minX(), bounds.minY(), bounds.minZ(),
+                header.getSizeX(), header.getSizeY(), header.getSizeZ(),
+                session.isForce() ? ClientFeedback.describe("qz_architect.placement.force")
+                    : ClientFeedback.describe("qz_architect.placement.policy.normal")));
             poseSignal.set(ClientFeedback.describe(
                 "qz_architect.placement.readout.pose", describePose(session.getTransform())));
             undoEnabledSignal.set(Boolean.valueOf(
