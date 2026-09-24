@@ -207,7 +207,6 @@ public final class BlueprintPlacementProtocol {
         NOT_ENOUGH_ITEMS(14),
         NOTHING_PLACEABLE(15),
         PLACEMENT_FAILED(16),
-        ROLLBACK_FAILED(17),
         /** 玩家换了维度（跨维度接管同一份投影不受支持）。 */
         WORLD_CHANGED(18),
         /**
@@ -817,9 +816,8 @@ public final class BlueprintPlacementProtocol {
             /**
              * 首次失败的完整根因。
              *
-             * <p><b>为什么终态码不够</b>：世界已经写了一部分的失败会走回滚链，最终收口码变成
-             * {@code ROLLBACK_FAILED}——玩家与运维从那一个码里读不出「最初是哪一格、因为什么判失败」。
-             * 首失败因此随回执一起走，且只记第一次（后续失败、尤其回滚链上的，不覆盖它）。</p>
+             * <p><b>为什么终态码不够</b>：世界已经写了一部分时，终态码仍可能只表达通用失败；
+             * 首失败因此随回执一起走，且只记第一次，不被后续失败覆盖。</p>
              */
             FAILURE
         }

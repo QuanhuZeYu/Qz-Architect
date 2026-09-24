@@ -66,8 +66,6 @@ public final class PlacementStatusKeys {
                 return "qz_architect.placement.result.nothing_placeable";
             case PLACEMENT_FAILED:
                 return "qz_architect.placement.result.failed";
-            case ROLLBACK_FAILED:
-                return "qz_architect.placement.result.rollback_failed";
             case WORLD_CHANGED:
                 return "qz_architect.placement.result.world_changed";
             case SERVER_STORAGE_UNAVAILABLE:

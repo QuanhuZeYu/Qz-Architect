@@ -182,9 +182,9 @@ public class PlacementJobTest {
         }
     }
 
-    /** 组合清理任一成员失败时必须恢复已清除成员，不能留下半单元现场或掉落信用。 */
+    /** 覆盖移除按成员推进；前一成员已清除后，后一成员拒绝不会恢复前一成员。 */
     @Test
-    public void atomicRemovalRestoresFirstMemberWhenSecondRemovalIsRejected() throws Exception {
+    public void removalKeepsEarlierWorldChangesWhenLaterRemovalIsRejected() throws Exception {
         ShellWorld world = world(0, new File("."));
         world.allowAirRemoval = true;
         world.blocks.put("0,64,0", SHELL_BLOCK);
@@ -192,31 +192,25 @@ public class PlacementJobTest {
         world.rejectedWriteAt = "1,64,0";
         MinecraftPlacementWorldBridge bridge = new MinecraftPlacementWorldBridge(world,
             content -> new ResolvedState(SHELL_BLOCK, 0), new MinecraftTileEntityDataAdapter(), FAKE_IDENTITY);
-        MinecraftPlacementWorldBridge.RemovalResult result = bridge.removeAndCollectAtomic(
-            new int[][] { { 0, 64, 0 }, { 1, 64, 0 } });
-        assertEquals(MinecraftPlacementWorldBridge.RemovalResult.Acceptance.REJECTED, result.acceptance());
-        assertTrue("第一个成员必须恢复", world.blocks.containsKey("0,64,0"));
-        assertTrue("第二个成员必须保持", world.blocks.containsKey("1,64,0"));
-        assertTrue("失败事务不得暴露可信用掉落", result.materialIdentities().isEmpty());
+        MinecraftPlacementWorldBridge.RemovalResult first = bridge.removeAndCollect(0, 64, 0);
+        MinecraftPlacementWorldBridge.RemovalResult second = bridge.removeAndCollect(1, 64, 0);
+        assertEquals(MinecraftPlacementWorldBridge.RemovalResult.Acceptance.REMOVED, first.acceptance());
+        assertEquals(MinecraftPlacementWorldBridge.RemovalResult.Acceptance.REJECTED, second.acceptance());
+        assertFalse("前一成员的已发生变化必须保留", world.blocks.containsKey("0,64,0"));
+        assertFalse("拒绝写入已进入宿主后，实际清除结果必须保留", world.blocks.containsKey("1,64,0"));
     }
 
-    /** 覆盖安装失败后的组合补偿必须清除当前部分安装并恢复原成员。 */
+    /** 单成员移除成功后不携带任何原子回滚责任。 */
     @Test
-    public void atomicRemovalRollbackRestoresTheWholeUnit() throws Exception {
+    public void removalDoesNotCreateRollbackResponsibility() throws Exception {
         ShellWorld world = world(0, new File("."));
         world.allowAirRemoval = true;
         world.blocks.put("0,64,0", SHELL_BLOCK);
-        world.blocks.put("1,64,0", SHELL_BLOCK);
         MinecraftPlacementWorldBridge bridge = new MinecraftPlacementWorldBridge(world,
             content -> new ResolvedState(SHELL_BLOCK, 0), new MinecraftTileEntityDataAdapter(), FAKE_IDENTITY);
-        MinecraftPlacementWorldBridge.RemovalResult result = bridge.removeAndCollectAtomic(
-            new int[][] { { 0, 64, 0 }, { 1, 64, 0 } });
+        MinecraftPlacementWorldBridge.RemovalResult result = bridge.removeAndCollect(0, 64, 0);
         assertEquals(MinecraftPlacementWorldBridge.RemovalResult.Acceptance.REMOVED, result.acceptance());
-        assertTrue("补偿前组合应为空", world.blocks.isEmpty());
-        world.blocks.put("0,64,0", SHELL_BLOCK);
-        assertTrue("组合补偿必须完整恢复", bridge.rollbackLastAtomicRemoval());
-        assertEquals("两个成员都应恢复", 2, world.blocks.size());
-        assertTrue(world.blocks.containsKey("1,64,0"));
+        assertTrue("移除后当前位置应为空", world.blocks.isEmpty());
     }
 
     /** 精确匹配的 REMOVE 才能清理世界；清理计数独立于 BUILD 材料账。 */
@@ -410,7 +404,7 @@ public class PlacementJobTest {
      * 终态记录器：接在作业的终态回报端口上，每个用例一份。
      *
      * <p>为什么要有它：终态码此前只出现在发往玩家的那一帧里，而纯 JVM 没有网络通道——仓内因此只能读
-     * 「回滚前的失败码」{@code failureStatus}，{@code ROLLBACK_FAILED} 这条分支怎么改都没反应。
+     * 「回滚前的失败码」{@code failureStatus}，当前实际首失败码 这条分支怎么改都没反应。
      * 端口化之后，这里读到的就是生产路径上真实回报的那一份 {@link Result}。</p>
      */
     private final Recorder recorder = new Recorder();
@@ -2118,7 +2112,7 @@ public class PlacementJobTest {
     /**
      * <b>失败保留现场、终态就是首失败原始码，且首失败载荷与可靠回执都不得被改写。</b>
      *
-     * <p>旧实现把终态码改写成 {@code ROLLBACK_FAILED}（世界停在中间态）；2B 的 BUILD 不回滚，终态就是
+     * <p>旧实现把终态码改写成 当前实际首失败码（世界停在中间态）；2B 的 BUILD 不回滚，终态就是
      * 首失败原始码，但"最初为什么失败"（原始码 + 阶段 + 坐标 + 现场）仍必须原样在载荷里，并经协议往返。</p>
      */
     @Test

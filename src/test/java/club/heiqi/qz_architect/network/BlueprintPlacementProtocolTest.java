@@ -399,7 +399,7 @@ public class BlueprintPlacementProtocolTest {
     /**
      * <b>首失败往返</b>：原始码、阶段、坐标、期望/实际必须逐字回来。
      *
-     * <p>为什么这条不能只靠服务端日志：回滚再次失败时终态码会变成 {@code ROLLBACK_FAILED}，
+     * <p>为什么这条不能只靠服务端日志：覆盖失败保留现场时终态码仍是实际首个失败类别，
      * 「最初为什么失败」只在这份载荷里——它在 wire 上丢一个字段，实机上就永久丢一条根因。</p>
      */
     @Test
@@ -407,11 +407,11 @@ public class BlueprintPlacementProtocolTest {
         ExpectedActual states = ExpectedActual.of(
             "minecraft:chest/3 te=ignored",
             "minecraft:chest/3 te=minecraft:chest#{Items:[1x minecraft:stone]}");
-        Receipt decoded = receiptOf(Receipt.settled(Operation.BUILD, Status.ROLLBACK_FAILED, 7L,
+        Receipt decoded = receiptOf(Receipt.settled(Operation.BUILD, Status.PLACEMENT_FAILED, 7L,
             ResultDetail.failure(
                 new FirstFailure(Status.CONFLICT, ProgressStage.APPLY, states), 12, 64, -30)));
 
-        assertEquals(Status.ROLLBACK_FAILED, decoded.getStatus());
+        assertEquals(Status.PLACEMENT_FAILED, decoded.getStatus());
         assertEquals(ResultDetail.Kind.FAILURE, decoded.getDetail().getKind());
         assertTrue("首失败必须带坐标", decoded.getDetail().isPositioned());
         assertEquals(12, decoded.getDetail().getX());
@@ -1105,14 +1105,14 @@ public class BlueprintPlacementProtocolTest {
         assertNull("受理帧没有终态", accepted.getOutcome());
         assertFalse(accepted.isSettled());
 
-        RunOutcome outcome = new RunOutcome(identity, RunPhase.FAILED, Status.ROLLBACK_FAILED,
+        RunOutcome outcome = new RunOutcome(identity, RunPhase.PARTIAL_ERROR, Status.PLACEMENT_FAILED,
             ResultDetail.failure(new FirstFailure(Status.CONFLICT, ProgressStage.APPLY), 1, 64, -2),
             new RunCounters(7L, RunCounters.UNKNOWN, RunCounters.UNKNOWN));
         Receipt settled = receiptOf(Receipt.settled(Operation.BUILD, 9L, outcome, 8L));
         assertEquals("终态帧的运行身份与终态同源", identity, settled.getRun());
         assertEquals(identity, settled.getOutcome().getIdentity());
-        assertEquals(RunPhase.FAILED, settled.getOutcome().getPhase());
-        assertEquals(Status.ROLLBACK_FAILED, settled.getOutcome().getStatus());
+        assertEquals(RunPhase.PARTIAL_ERROR, settled.getOutcome().getPhase());
+        assertEquals(Status.PLACEMENT_FAILED, settled.getOutcome().getStatus());
         assertEquals(7L, settled.getOutcome().getCounters().getCharged());
         assertEquals(Status.CONFLICT,
             settled.getOutcome().getDetail().getFailure().getOriginalStatus());

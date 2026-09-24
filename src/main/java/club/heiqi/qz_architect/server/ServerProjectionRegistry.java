@@ -1820,7 +1820,7 @@ public final class ServerProjectionRegistry {
             return;
         }
         if (status != Status.SUCCESS) {
-            // 失败终态必须留痕，不再要求「有位置」才打：终态码本身（含 ROLLBACK_FAILED）与首失败定位
+            // 失败终态必须留痕，不再要求「有位置」才打：终态码本身与首失败定位
             // 都是「这次建造为什么结束」的凭据，二者缺一就会退化成 2026-09-20 那种「只看到回滚未完整」。
             QzArchitect.LOG.warn("Blueprint build for projection " + projectionId + " ended with " + status
                 + describeDetail(detail));
@@ -3431,18 +3431,32 @@ public final class ServerProjectionRegistry {
                         failAt(Status.ADVENTURE_DENIED, null, x, y, z);
                         return WorkAdvance.advanced();
                     }
-                    int[][] positions = partner == null ? new int[][] {{ x, y, z }}
-                        : new int[][] {{ x, y, z }, { px, py, pz }};
-                    MinecraftPlacementWorldBridge.RemovalResult removal = worldBridge.removeAndCollectAtomic(positions);
+                    MinecraftPlacementWorldBridge.RemovalResult removal = worldBridge.removeAndCollect(x, y, z);
                     if (removal.acceptance() == MinecraftPlacementWorldBridge.RemovalResult.Acceptance.FAILED
                         || removal.acceptance() == MinecraftPlacementWorldBridge.RemovalResult.Acceptance.REJECTED) {
                         failAt(removal.acceptance() == MinecraftPlacementWorldBridge.RemovalResult.Acceptance.FAILED
                             ? rejectionStatus(removal.cause()) : Status.PLACEMENT_FAILED, removal.cause(), x, y, z);
                         return WorkAdvance.advanced();
                     }
-                    creditRemoval(removal);
-                    removedBlocks += partner == null ? 1L : 2L;
-                    worldWriteEntered = true;
+                    if (removal.acceptance() == MinecraftPlacementWorldBridge.RemovalResult.Acceptance.REMOVED) {
+                        creditRemoval(removal.materialIdentities());
+                        removedBlocks++;
+                        worldWriteEntered = true;
+                    }
+                    if (partner != null) {
+                        removal = worldBridge.removeAndCollect(px, py, pz);
+                        if (removal.acceptance() == MinecraftPlacementWorldBridge.RemovalResult.Acceptance.FAILED
+                            || removal.acceptance() == MinecraftPlacementWorldBridge.RemovalResult.Acceptance.REJECTED) {
+                            failAt(removal.acceptance() == MinecraftPlacementWorldBridge.RemovalResult.Acceptance.FAILED
+                                ? rejectionStatus(removal.cause()) : Status.PLACEMENT_FAILED, removal.cause(), px, py, pz);
+                            return WorkAdvance.advanced();
+                        }
+                        if (removal.acceptance() == MinecraftPlacementWorldBridge.RemovalResult.Acceptance.REMOVED) {
+                            creditRemoval(removal.materialIdentities());
+                            removedBlocks++;
+                            worldWriteEntered = true;
+                        }
+                    }
                     removalProcessed.add(Long.valueOf(index));
                     if (unit.partnerIndex >= 0L) removalProcessed.add(Long.valueOf(unit.partnerIndex));
                     cellIndex++;
@@ -3457,9 +3471,16 @@ public final class ServerProjectionRegistry {
             return WorkAdvance.sliceComplete();
         }
 
-        private void creditRemoval(MinecraftPlacementWorldBridge.RemovalResult removal) {
-            Map<MaterialIdentity, Long> materials = removal.materialIdentities();
+        private void creditRemoval(Map<MaterialIdentity, Long> materials) {
             if (!materials.isEmpty()) projection.getBuffer().credit(materials).commit();
+        }
+
+        private static void mergeMaterials(Map<MaterialIdentity, Long> target, Map<MaterialIdentity, Long> additions) {
+            for (Map.Entry<MaterialIdentity, Long> entry : additions.entrySet()) {
+                Long before = target.get(entry.getKey());
+                long current = before == null ? 0L : before.longValue();
+                target.put(entry.getKey(), Long.valueOf(Math.addExact(current, entry.getValue().longValue())));
+            }
         }
 
         // ── PREFLIGHT ─────────────────────────────────────────────────────────────────
@@ -3806,44 +3827,21 @@ public final class ServerProjectionRegistry {
                     return false;
                 }
                 UnitChargeReceipt receipt = pendingUnits.get(Long.valueOf(unit.anchorIndex)).receipt;
-                boolean removalPrepared = false;
-                MinecraftPlacementWorldBridge.RemovalResult preparedRemoval = null;
-                if (!finalizePass && frozenWrite && projection.isForce()) {
-                    List<int[]> removalPositions = new ArrayList<int[]>();
-                    if (anchorNeeds && !worldObservation.isAir(ax, ay, az)) removalPositions.add(new int[] { ax, ay, az });
-                    if (partnerNeeds && !worldObservation.isAir(px, py, pz)) removalPositions.add(new int[] { px, py, pz });
-                    if (!removalPositions.isEmpty()) {
-                        MinecraftPlacementWorldBridge.RemovalResult removal = worldBridge.removeAndCollectAtomic(
-                            removalPositions.toArray(new int[removalPositions.size()][]));
-                        if (removal.acceptance() == MinecraftPlacementWorldBridge.RemovalResult.Acceptance.FAILED
-                            || removal.acceptance() == MinecraftPlacementWorldBridge.RemovalResult.Acceptance.REJECTED) {
-                            settleUnit(unit.anchorIndex, false);
-                            failAt(removal.acceptance() == MinecraftPlacementWorldBridge.RemovalResult.Acceptance.FAILED
-                                ? rejectionStatus(removal.cause()) : Status.PLACEMENT_FAILED, removal.cause(), ax, ay, az);
-                            return false;
-                        }
-                        preparedRemoval = removal;
-                        removalPrepared = true;
-                        worldWriteEntered = true;
-                    }
-                }
+                Map<MaterialIdentity, Long> removedMaterials = new LinkedHashMap<MaterialIdentity, Long>();
                 // 有限组不在成员间让出，规范锚点（成本所有者）始终先写。
                 MemberResult result = anchorNeeds
-                    ? writeMember(anchorSlot, ax, ay, az, finalizePass, frozenWrite, receipt, removalPrepared) : MemberResult.SUCCESS;
+                    ? writeMember(anchorSlot, ax, ay, az, finalizePass, frozenWrite, receipt, removedMaterials) : MemberResult.SUCCESS;
                 if (result.success && partnerNeeds) {
-                    result = writeMember(partnerSlot, px, py, pz, finalizePass, frozenWrite, receipt, removalPrepared);
+                    result = writeMember(partnerSlot, px, py, pz, finalizePass, frozenWrite, receipt, removedMaterials);
                 }
                 if (!result.success) {
-                    if (removalPrepared && !worldBridge.rollbackLastAtomicRemoval()) {
-                        result = MemberResult.failed(Status.ROLLBACK_FAILED, result.failure, result.x, result.y, result.z);
-                    }
                     failedActions++;
                     settleUnit(unit.anchorIndex, false);
                     failAt(result.status, result.failure, result.x, result.y, result.z);
                     return false;
                 }
-                if (preparedRemoval != null && !preparedRemoval.materialIdentities().isEmpty()) {
-                    creditRemoval(preparedRemoval);
+                if (!removedMaterials.isEmpty()) {
+                    creditRemoval(removedMaterials);
                 }
                 if (finalizePass) {
                     // 全部必要写调用已成功，不回读整组，也不撤销回调之后的世界演化。
@@ -3864,11 +3862,11 @@ public final class ServerProjectionRegistry {
         /** 成员只返回写结果；退款与终态均由单元层统一提交。 */
         private MemberResult writeMember(
             PlacementSlot slot, int x, int y, int z, boolean finalizePass, boolean frozenWrite,
-            UnitChargeReceipt receipt, boolean removalPrepared) {
+            UnitChargeReceipt receipt, Map<MaterialIdentity, Long> removedMaterials) {
             try {
                 ResolvedState target = desired(slot);
                 refundVerdict = "write-call@" + x + "," + y + "," + z;
-                if (!removalPrepared && !finalizePass && frozenWrite && projection.isForce()
+                if (!finalizePass && frozenWrite && projection.isForce()
                     && !worldObservation.isAir(x, y, z)) {
                     MinecraftPlacementWorldBridge.RemovalResult removal = worldBridge.removeAndCollect(x, y, z);
                     if (removal.acceptance() == MinecraftPlacementWorldBridge.RemovalResult.Acceptance.FAILED) {
@@ -3877,10 +3875,8 @@ public final class ServerProjectionRegistry {
                     if (removal.acceptance() == MinecraftPlacementWorldBridge.RemovalResult.Acceptance.REJECTED) {
                         return MemberResult.failed(Status.PLACEMENT_FAILED, null, x, y, z);
                     }
-                    if (!removal.materialIdentities().isEmpty()) {
-                        club.heiqi.qz_architect.blueprint.projection.MaterialBuffer.CreditReceipt credit =
-                            projection.getBuffer().credit(removal.materialIdentities());
-                        credit.commit();
+                    if (removal.acceptance() == MinecraftPlacementWorldBridge.RemovalResult.Acceptance.REMOVED) {
+                        mergeMaterials(removedMaterials, removal.materialIdentities());
                     }
                     if (slot.getState().isEmpty()) {
                         return MemberResult.SUCCESS;
