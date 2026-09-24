@@ -177,9 +177,9 @@ public final class ProjectionConsoleScreen extends McScreenBridge {
 
         private SceneNode buildPanel() {
             SceneNode panel = SceneNode.column(10);
-            panel.setPercentWidth(52);
-            panel.setMinWidth(520);
-            panel.setMaxWidth(760);
+            panel.setPercentWidth(92);
+            panel.setMinWidth(420);
+            panel.setMaxWidth(960);
             panel.setFillParentHeight(true);
             panel.setPadding(16);
             panel.setHitTestable(false);
@@ -198,7 +198,9 @@ public final class ProjectionConsoleScreen extends McScreenBridge {
             workspace.setFillParentWidth(true);
             workspace.setFlexGrow(1);
             SceneNode queue = SceneNode.column(8);
-            queue.setPreferredWidth(250);
+            queue.setPercentWidth(30);
+            queue.setMinWidth(180);
+            queue.setMaxWidth(280);
             queue.setPadding(10);
             BlueprintUi.bindSurface(runtime, queue, SceneTheme.Role.GROUP);
             queue.appendChild(section("qz_architect.placement.section.projection_selection"));

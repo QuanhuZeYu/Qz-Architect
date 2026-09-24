@@ -285,8 +285,8 @@ public final class BlueprintPlacementScreen extends McScreenBridge {
 
         private SceneNode buildPanel() {
             SceneNode panel = SceneNode.column(10);
-            panel.setPercentWidth(72);
-            panel.setMinWidth(720);
+            panel.setPercentWidth(92);
+            panel.setMinWidth(420);
             panel.setMaxWidth(1080);
             panel.setFillParentHeight(true);
             panel.setPadding(16);
@@ -684,7 +684,9 @@ public final class BlueprintPlacementScreen extends McScreenBridge {
          */
         private SceneNode spaceSummaryCard() {
             SceneNode card = SceneNode.column(8);
-            card.setPreferredWidth(300);
+            card.setPercentWidth(34);
+            card.setMinWidth(190);
+            card.setMaxWidth(320);
             card.setPadding(14);
             BlueprintUi.bindSurface(runtime, card, SceneTheme.Role.GROUP);
             card.appendChild(BlueprintUi.text(runtime, ClientFeedback.describe("qz_architect.placement.editor.preview"), SceneThemes.foreground(runtime), 16, 24));
