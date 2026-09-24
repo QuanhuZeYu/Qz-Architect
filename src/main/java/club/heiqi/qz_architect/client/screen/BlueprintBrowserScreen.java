@@ -239,7 +239,7 @@ public final class BlueprintBrowserScreen extends McScreenBridge {
         if (surface.consumeRefreshRequest()) {
             controller.refreshBrowser();
         }
-        BlueprintFileLoader.Entry selected = surface.consumeSelection();
+        BlueprintFileLoader.Entry selected = surface.consumeOpenRequest();
         if (selected != null) {
             controller.selectBlueprint(selected);
         } else if (surface.consumeCloseRequest()) {
@@ -326,6 +326,7 @@ public final class BlueprintBrowserScreen extends McScreenBridge {
         private final SceneNode root;
         private final Signal<List<BlueprintFileLoader.Entry>> entriesSignal;
         private final Signal<BlueprintFileLoader.Entry> selectedEntry = Signal.create(null);
+        private final Signal<Boolean> openRequested = Signal.create(Boolean.FALSE);
         private final Signal<BlueprintFileLoader.Entry> renameRequested = Signal.create(null);
         private final Signal<Boolean> closeRequested = Signal.create(Boolean.FALSE);
         private final Signal<Boolean> folderRequested = Signal.create(Boolean.FALSE);
@@ -519,10 +520,13 @@ public final class BlueprintBrowserScreen extends McScreenBridge {
 
             panel.appendChild(columnHeader(valueTextHeight, pageEntries));
 
+            SceneNode workArea = SceneNode.row(12);
+            workArea.setFillParentWidth(true);
+            workArea.setFlexGrow(1);
+
             SceneNode listArea = SceneNode.column(ROW_GAP);
-            listArea.setFillParentWidth(true);
             listArea.setFlexGrow(1);
-            panel.appendChild(listArea);
+            workArea.appendChild(listArea);
 
             SceneNode rowsHost = SceneNode.column(ROW_GAP);
             rowsHost.setFillParentWidth(true);
@@ -544,6 +548,10 @@ public final class BlueprintBrowserScreen extends McScreenBridge {
                     () -> Boolean.valueOf(visibleEntries.get().isEmpty())),
                 this::emptyState);
 
+            SceneNode preview = previewPane();
+            preview.setPreferredWidth(220);
+            workArea.appendChild(preview);
+            panel.appendChild(workArea);
             panel.appendChild(pager(pageIndex, pageCount));
             // 分隔线用中性边框色，不用 accent（理由见 BlueprintPlacementScreen 同处注释）。
             panel.appendChild(BlueprintUi.rule(runtime, SceneThemes.borderDefault(runtime)));
@@ -1046,6 +1054,37 @@ public final class BlueprintBrowserScreen extends McScreenBridge {
             return card;
         }
 
+        private SceneNode previewPane() {
+            SceneNode card = SceneNode.column(8);
+            card.setPadding(12);
+            card.setPreferredWidth(220);
+            BlueprintUi.bindSurface(runtime, card, SceneTheme.Role.GROUP);
+            card.appendChild(BlueprintUi.text(runtime, ClientFeedback.describe("qz_architect.placement.browser.preview.title"), SceneThemes.foreground(runtime), 14, 22));
+            SceneNode body = SceneNode.column(4);
+            body.setFillParentWidth(true);
+            card.appendChild(body);
+            runtime.show(body, Computed.create(Boolean.FALSE, () -> selectedEntry.get() == null), () -> BlueprintUi.text(runtime, ClientFeedback.describe("qz_architect.placement.browser.preview.empty"), SceneThemes.mutedForeground(runtime), 12, 40));
+            runtime.show(body, Computed.create(Boolean.FALSE, () -> selectedEntry.get() != null), () -> {
+                SceneNode details = SceneNode.column(4);
+                details.setFillParentWidth(true);
+                details.appendChild(BlueprintUi.boundText(runtime, Computed.create("", () -> previewName(selectedEntry.get())), SceneThemes.foreground(runtime), 14, 24));
+                details.appendChild(BlueprintUi.boundText(runtime, Computed.create("", () -> previewDetails(selectedEntry.get())), SceneThemes.mutedForeground(runtime), 12, 72));
+                return details;
+            });
+            return card;
+        }
+
+        private static String previewName(BlueprintFileLoader.Entry entry) {
+            if (entry == null) return ClientFeedback.describe("qz_architect.placement.browser.preview.empty");
+            String name = entry.getDisplayName();
+            return name == null || name.isEmpty() ? entry.getFileName() : name;
+        }
+
+        private static String previewDetails(BlueprintFileLoader.Entry entry) {
+            if (entry == null) return "";
+            return ClientFeedback.describe("qz_architect.placement.browser.preview.details", sizeText(entry), BlueprintUi.formatBytes(entry.getByteLength()), timestampText(entry));
+        }
+
         private SceneNode pager(
             ReadableSignal<Integer> pageIndex, ReadableSignal<Integer> pageCount) {
             SceneNode row = SceneNode.row(8);
@@ -1099,6 +1138,9 @@ public final class BlueprintBrowserScreen extends McScreenBridge {
             row.setFillParentWidth(true);
             row.setPreferredHeight(BUTTON_HEIGHT + 4);
             row.setMainAxisAlign(MainAxisAlign.END);
+            mountLabeledButton(row, "qz_architect.placement.browser.open_selected",
+                Computed.create(Boolean.FALSE, () -> Boolean.valueOf(selectedEntry.get() != null)),
+                () -> openRequested.set(Boolean.TRUE), SceneButtonVariant.PRIMARY);
             mountLabeledButton(row, "qz_architect.placement.browser.open_folder",
                 BlueprintUi.ALWAYS_ENABLED,
                 () -> folderRequested.set(Boolean.TRUE), SceneButtonVariant.STANDARD);
@@ -1223,6 +1265,16 @@ public final class BlueprintBrowserScreen extends McScreenBridge {
 
         private BlueprintFileLoader.Entry consumeSelection() {
             return consumeEntry(selectedEntry);
+        }
+
+        private BlueprintFileLoader.Entry consumeOpenRequest() {
+            if (openRequested.get() != Boolean.TRUE) {
+                return null;
+            }
+            openRequested.set(Boolean.FALSE);
+            BlueprintFileLoader.Entry value = selectedEntry.get();
+            runtime.flush();
+            return value;
         }
 
         private BlueprintFileLoader.Entry consumeRenameRequest() {
