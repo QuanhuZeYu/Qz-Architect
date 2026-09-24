@@ -220,7 +220,7 @@ public class ProjectionProgressStateTest {
 
     private static final int BUILD = Operation.BUILD.getCode();
     private static final int MOVE = Operation.MOVE.getCode();
-    private static final int REMOVE = Operation.CANCEL.getCode();
+    private static final int REMOVE = Operation.REMOVE.getCode();
 
     @Test
     public void rejectedRequestDoesNotHideActiveJobAndViewEndsIt() {
@@ -890,7 +890,7 @@ public class ProjectionProgressStateTest {
         RunOutcome removed = new RunOutcome(new RunIdentity(EPOCH, 1L, REMOVE, REMOVE_RUN),
             RunPhase.DONE, Status.SUCCESS, ResultDetail.none(), RunCounters.unknown());
         assertTrue("成功 REMOVE 的终态反馈不得被墓碑吞掉",
-            state.receipt(Receipt.settled(Operation.CANCEL, 1L, removed, deleteRevision + 1)));
+            state.receipt(Receipt.settled(Operation.REMOVE, 1L, removed, deleteRevision + 1)));
         assertNotNull("终态原因与首失败必须可查", state.outcome());
     }
 
@@ -974,7 +974,7 @@ public class ProjectionProgressStateTest {
         assertTrue("在途投影存在", state.exists(1L));
         RunOutcome removed = new RunOutcome(new RunIdentity(EPOCH, 1L, REMOVE, REMOVE_RUN),
             RunPhase.DONE, Status.SUCCESS, ResultDetail.none(), RunCounters.unknown());
-        assertTrue(state.receipt(Receipt.settled(Operation.CANCEL, 1L, removed, terminal)));
+        assertTrue(state.receipt(Receipt.settled(Operation.REMOVE, 1L, removed, terminal)));
         assertFalse("成功 REMOVE 之后投影不再存在", state.exists(1L));
         // 删除清单后到：它比终态旧，存在性屏障保住了运行记账（终态与首失败仍可查）
         assertTrue(state.updateView(new View(Collections.<ProjectionReadout>emptyList(), deletionView)));
@@ -1135,7 +1135,7 @@ public class ProjectionProgressStateTest {
         long terminal = nextRevision();
         RunOutcome removed = new RunOutcome(new RunIdentity(EPOCH, 1L, REMOVE, REMOVE_RUN),
             RunPhase.DONE, Status.SUCCESS, ResultDetail.none(), RunCounters.unknown());
-        assertTrue(state.receipt(Receipt.settled(Operation.CANCEL, 1L, removed, terminal)));
+        assertTrue(state.receipt(Receipt.settled(Operation.REMOVE, 1L, removed, terminal)));
         assertFalse("成功 REMOVE 之后不再存在", state.exists(1L));
 
         long oldContaining = terminal - 1L;
@@ -1170,7 +1170,7 @@ public class ProjectionProgressStateTest {
         RunOutcome removed = new RunOutcome(new RunIdentity(EPOCH, 1L, REMOVE, REMOVE_RUN),
             RunPhase.DONE, Status.SUCCESS, ResultDetail.none(), RunCounters.unknown());
         assertTrue("前置：成功 REMOVE 的终态回执形成负水位 100",
-            state.receipt(Receipt.settled(Operation.CANCEL, 1L, removed, 100L)));
+            state.receipt(Receipt.settled(Operation.REMOVE, 1L, removed, 100L)));
         assertFalse("前置：旧世代已删除", state.exists(1L));
 
         int nextEpoch = EPOCH + 1;
@@ -1211,7 +1211,7 @@ public class ProjectionProgressStateTest {
         RunOutcome staleRemoved = new RunOutcome(new RunIdentity(EPOCH, 1L, REMOVE, REMOVE_RUN),
             RunPhase.DONE, Status.SUCCESS, ResultDetail.none(), RunCounters.unknown());
         assertFalse("旧尝试的终态不能替代较新的欠款事实",
-            state.receipt(Receipt.settled(Operation.CANCEL, 1L, staleRemoved, 5L)));
+            state.receipt(Receipt.settled(Operation.REMOVE, 1L, staleRemoved, 5L)));
         assertTrue("较旧的成功 REMOVE 回执不得翻转更晚的含项清单事实", state.exists(1L));
         assertEquals("有效行也不得因此消失", 1, state.effectiveView().getProjections().size());
     }
@@ -1272,7 +1272,7 @@ public class ProjectionProgressStateTest {
         RunOutcome removed = new RunOutcome(new RunIdentity(EPOCH, 1L, REMOVE, REMOVE_RUN),
             RunPhase.DONE, Status.SUCCESS, ResultDetail.none(), RunCounters.unknown());
         assertTrue("前置：成功 REMOVE 的终态回执把旧世代屏障抬到 100",
-            state.receipt(Receipt.settled(Operation.CANCEL, 1L, removed, 100L)));
+            state.receipt(Receipt.settled(Operation.REMOVE, 1L, removed, 100L)));
 
         // 新世代首份含项清单 rev20：经 adoptEpoch 换代（reset 归零屏障）后重新声明存在
         int nextEpoch = EPOCH + 1;

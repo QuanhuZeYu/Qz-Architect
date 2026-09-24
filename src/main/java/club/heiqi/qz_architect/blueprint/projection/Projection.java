@@ -74,6 +74,8 @@ public final class Projection {
     private SupplyCredit pendingSupply;
     private long lastSupplyRequestId;
     private long lastBuildRequestId;
+    /** 最近一次已受理的 REMOVE 请求水位，跨重启防止重复清扫。 */
+    private long lastRemoveRequestId;
     private boolean buildAccepted;
     /** 终结责任随 CLOSING 持久化，剩余 B 始终欠同一取消者。 */
     private String closingRecipient = "";
@@ -343,6 +345,15 @@ public final class Projection {
     public void setLastBuildRequestId(long requestId) {
         requireNonNegative(requestId, "lastBuildRequestId");
         lastBuildRequestId = requestId;
+    }
+
+    public long getLastRemoveRequestId() {
+        return lastRemoveRequestId;
+    }
+
+    public void setLastRemoveRequestId(long requestId) {
+        requireNonNegative(requestId, "lastRemoveRequestId");
+        lastRemoveRequestId = requestId;
     }
 
     public boolean isBuildAccepted() {

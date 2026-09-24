@@ -115,6 +115,7 @@ public final class ProjectionCodec {
         writeAmounts(output, projection.getSuppliedTotals(), "supplied totals");
         output.writeLong(projection.getLastSupplyRequestId());
         output.writeLong(projection.getLastBuildRequestId());
+        output.writeLong(projection.getLastRemoveRequestId());
         output.writeByte(projection.isBuildAccepted() ? 1 : 0);
         writeText(output, projection.getClosingRecipient());
         output.writeLong(projection.getClosingRequestId());
@@ -182,6 +183,7 @@ public final class ProjectionCodec {
         Map<MaterialIdentity, Long> supplied = readAmounts(input, "supplied totals");
         long lastSupplyRequestId = input.readLong();
         long lastBuildRequestId = input.readLong();
+        long lastRemoveRequestId = input.readLong();
         boolean buildAccepted = readFlag(input, "build accepted");
         String closingRecipient = readText(input);
         long closingRequestId = input.readLong();
@@ -205,6 +207,7 @@ public final class ProjectionCodec {
         projection.setSuppliedTotals(supplied);
         projection.setLastSupplyRequestId(lastSupplyRequestId);
         projection.setLastBuildRequestId(lastBuildRequestId);
+        projection.setLastRemoveRequestId(lastRemoveRequestId);
         projection.setBuildAccepted(buildAccepted);
         projection.setClosing(closingRecipient, closingRequestId, openingBalance);
         validateResponsibility(projection);

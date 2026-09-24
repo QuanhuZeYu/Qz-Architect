@@ -302,7 +302,10 @@ public class BlueprintPlacementProtocolTest {
         assertEquals(
             Operation.CANCEL,
             roundTrip(OperationRequest.cancel(7L, 12L)).getOperation());
-        assertThrows(IOException.class, () -> Operation.fromCode(3));
+        OperationRequest remove = roundTrip(OperationRequest.remove(7L, 13L));
+        assertEquals(Operation.REMOVE, remove.getOperation());
+        assertEquals(13L, remove.getRequestId());
+        assertEquals(Operation.REMOVE, Operation.fromCode(3));
         assertEquals(
             Operation.REEDIT,
             roundTrip(OperationRequest.of(7L, Operation.REEDIT)).getOperation());
@@ -671,7 +674,8 @@ public class BlueprintPlacementProtocolTest {
         assertEquals(1, Operation.FILL.getCode());
         assertEquals(6, Operation.BUILD.getCode());
         assertEquals(2, Operation.CANCEL.getCode());
-        assertThrows(IOException.class, () -> Operation.fromCode(3));
+        assertEquals(Operation.REMOVE, Operation.fromCode(3));
+        assertEquals(3, Operation.REMOVE.getCode());
         assertEquals(4, Operation.REEDIT.getCode());
         assertEquals(5, Operation.MOVE.getCode());
         for (Operation operation : Operation.values()) {

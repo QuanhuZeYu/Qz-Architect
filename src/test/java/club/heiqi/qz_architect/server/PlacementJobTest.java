@@ -144,6 +144,112 @@ public class PlacementJobTest {
         if (rulesScope != null) rulesScope.close();
     }
 
+    /** 缺列等待不能推进游标；恢复后必须检查原格，不匹配内容零写零供料。 */
+    @Test
+    public void removalRetriesUnloadedCellAndPreservesMismatchedWorld() throws Exception {
+        ShellWorld world = world(0, new File("."));
+        UnloadingProvider provider = new UnloadingProvider();
+        provider.missing = true;
+        setField(world, ShellWorld.class, "provider", provider.provider());
+        ShellPlayer player = player(server("tester"), world, "tester", 0);
+        ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
+        Projection projection = forcedProjection();
+        Block other = shell(ShellBlock.class);
+        world.blocks.put("0,64,0", other);
+        int[] reads = { 0 };
+        world.onBlockAccess = () -> {
+            assertTrue("世界读取必须发生在区块可用后", provider.loadCalls > 0);
+            reads[0]++;
+        };
+        ScopedPlacementCursor cursor = new ScopedPlacementCursor(new FakeCursor(1, 1, 1, true),
+            PlacementScope.full(1, 1, 1));
+        BuildJob job = new BuildJob(player, projection, world, cursor, RegionBounds.at(0, 64, 0, 1, 1, 1),
+            new RunIdentity(1, projection.getId(), Operation.REMOVE.getCode(), 1L), OBSERVATIONS, FAKE_IDENTITY,
+            content -> new ResolvedState(SHELL_BLOCK, 0), new MinecraftTileEntityDataAdapter(),
+            new RecordingModeAdapter(), jobCostResolver,
+            (target, required) -> { throw new AssertionError("REMOVE 不得供料"); }, recorder, BuildJob.Purpose.REMOVE);
+        try {
+            drive(job, 64);
+            assertTrue("移除作业必须收敛", isDone(job));
+            assertTrue("缺列恢复后不得跳过原格", reads[0] > 0);
+            assertSame(other, world.blocks.get("0,64,0"));
+            assertTrue("不匹配内容零写入", world.writeOrder.isEmpty());
+            assertEquals(Status.SUCCESS, recorder.status);
+            assertEquals(RunPhase.DONE, recorder.phase);
+            assertEquals(1, recorder.calls);
+        } finally {
+            job.releaseResources();
+        }
+    }
+
+    /** 组合清理任一成员失败时必须恢复已清除成员，不能留下半单元现场或掉落信用。 */
+    @Test
+    public void atomicRemovalRestoresFirstMemberWhenSecondRemovalIsRejected() throws Exception {
+        ShellWorld world = world(0, new File("."));
+        world.allowAirRemoval = true;
+        world.blocks.put("0,64,0", SHELL_BLOCK);
+        world.blocks.put("1,64,0", SHELL_BLOCK);
+        world.rejectedWriteAt = "1,64,0";
+        MinecraftPlacementWorldBridge bridge = new MinecraftPlacementWorldBridge(world,
+            content -> new ResolvedState(SHELL_BLOCK, 0), new MinecraftTileEntityDataAdapter(), FAKE_IDENTITY);
+        MinecraftPlacementWorldBridge.RemovalResult result = bridge.removeAndCollectAtomic(
+            new int[][] { { 0, 64, 0 }, { 1, 64, 0 } });
+        assertEquals(MinecraftPlacementWorldBridge.RemovalResult.Acceptance.REJECTED, result.acceptance());
+        assertTrue("第一个成员必须恢复", world.blocks.containsKey("0,64,0"));
+        assertTrue("第二个成员必须保持", world.blocks.containsKey("1,64,0"));
+        assertTrue("失败事务不得暴露可信用掉落", result.materialIdentities().isEmpty());
+    }
+
+    /** 覆盖安装失败后的组合补偿必须清除当前部分安装并恢复原成员。 */
+    @Test
+    public void atomicRemovalRollbackRestoresTheWholeUnit() throws Exception {
+        ShellWorld world = world(0, new File("."));
+        world.allowAirRemoval = true;
+        world.blocks.put("0,64,0", SHELL_BLOCK);
+        world.blocks.put("1,64,0", SHELL_BLOCK);
+        MinecraftPlacementWorldBridge bridge = new MinecraftPlacementWorldBridge(world,
+            content -> new ResolvedState(SHELL_BLOCK, 0), new MinecraftTileEntityDataAdapter(), FAKE_IDENTITY);
+        MinecraftPlacementWorldBridge.RemovalResult result = bridge.removeAndCollectAtomic(
+            new int[][] { { 0, 64, 0 }, { 1, 64, 0 } });
+        assertEquals(MinecraftPlacementWorldBridge.RemovalResult.Acceptance.REMOVED, result.acceptance());
+        assertTrue("补偿前组合应为空", world.blocks.isEmpty());
+        world.blocks.put("0,64,0", SHELL_BLOCK);
+        assertTrue("组合补偿必须完整恢复", bridge.rollbackLastAtomicRemoval());
+        assertEquals("两个成员都应恢复", 2, world.blocks.size());
+        assertTrue(world.blocks.containsKey("1,64,0"));
+    }
+
+    /** 精确匹配的 REMOVE 才能清理世界；清理计数独立于 BUILD 材料账。 */
+    @Test
+    public void removalClearsAnExactMatchWithoutChargingMaterials() throws Exception {
+        ShellWorld world = world(0, new File("."));
+        UnloadingProvider provider = new UnloadingProvider();
+        setField(world, ShellWorld.class, "provider", provider.provider());
+        world.blocks.put("0,64,0", SHELL_BLOCK);
+        world.allowAirRemoval = true;
+        ShellPlayer player = player(server("tester"), world, "tester", 0);
+        ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
+        Projection projection = forcedProjection();
+        ScopedPlacementCursor cursor = new ScopedPlacementCursor(new FakeCursor(1, 1, 1, true),
+            PlacementScope.full(1, 1, 1));
+        BuildJob job = new BuildJob(player, projection, world, cursor, RegionBounds.at(0, 64, 0, 1, 1, 1),
+            new RunIdentity(1, projection.getId(), Operation.REMOVE.getCode(), 2L), OBSERVATIONS, FAKE_IDENTITY,
+            content -> new ResolvedState(SHELL_BLOCK, 0), new MinecraftTileEntityDataAdapter(),
+            new RecordingModeAdapter(), jobCostResolver,
+            (target, required) -> { throw new AssertionError("REMOVE 不得供料"); }, recorder, BuildJob.Purpose.REMOVE);
+        try {
+            drive(job, 64);
+            assertTrue("匹配方块必须被清理", world.blocks.isEmpty());
+            assertEquals(Status.SUCCESS, recorder.status);
+            assertEquals(RunPhase.DONE, recorder.phase);
+            assertEquals(1L, recorder.placedBlocks);
+            assertEquals(0L, job.counters().getCharged());
+            assertEquals(0L, job.counters().getNetConsumed());
+        } finally {
+            job.releaseResources();
+        }
+    }
+
     /** 真实宿主写返回 false 或回调异常时，不能把已进入世界误报成未写；成功后禁止回读。 */
     @Test
     public void placementEffectsPreserveEntryAndOriginalFailureWithoutReadback() throws Exception {
@@ -313,6 +419,7 @@ public class PlacementJobTest {
 
     /** 空世界里的方块替身：只为让「解析结果」非空，不参与任何注册表查询。 */
     private static final Block SHELL_BLOCK = shellBlock();
+    private static final Block OTHER_BLOCK = shellBlock();
 
     private static Block shellBlock() {
         try {
@@ -490,6 +597,33 @@ public class PlacementJobTest {
         assertEquals("世界已达成蓝图：这是一次无事可做的成功，不是 NOTHING_PLACEABLE",
             Status.SUCCESS, recorder.status);
         assertEquals("零写入：预置的那格必须原样留着", 1, world.blocks.size());
+        job.releaseResources();
+    }
+
+    /** 默认新增策略下，已有不匹配方块只跳过当前格，后续目标仍继续建造。 */
+    @Test
+    public void nonForcedBuildSkipsOccupiedMismatchAndContinues() throws Exception {
+        File dir = Files.createTempDirectory("placement-job-test").toFile();
+        ShellServer server = server("tester");
+        ShellWorld world = world(0, dir);
+        ShellPlayer player = player(server, world, "tester", 0);
+        ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
+        RecordingModeAdapter adapter = new RecordingModeAdapter();
+        Set<Long> content = new HashSet<Long>();
+        content.add(Long.valueOf(0L));
+        content.add(Long.valueOf(1L));
+        Projection projection = projection(15L, false, allAirBlueprintQuietly(16));
+        world.blocks.put("0,64,0", OTHER_BLOCK);
+
+        BuildJob job = job(player, world, projection, new FakeCursor(2, 1, 1, content),
+            state -> new ResolvedState(SHELL_BLOCK, 0), adapter);
+        drive(job, 256);
+
+        assertEquals("已有不匹配块只应跳过，不应让作业冲突失败", Status.SUCCESS, recorder.status);
+        assertEquals("后续空位仍必须完成建造", SHELL_BLOCK, world.blocks.get("1,64,0"));
+        assertEquals("已有不匹配块必须保留", OTHER_BLOCK, world.blocks.get("0,64,0"));
+        assertEquals("动作账必须记录一个占用跳过", 1L, job.actionCounters().getSkippedOccupied());
+        assertEquals("动作账必须记录一个普通放置", 1L, job.actionCounters().getPlaced());
         job.releaseResources();
     }
 
@@ -780,13 +914,10 @@ public class PlacementJobTest {
     }
 
     /**
-     * 世界不是空气时，预检必须以冲突失败收口，且<b>不得进入回滚</b>（还没写过任何东西）。
-     *
-     * <p>这条钉住的是「未写入即终态」这条判据（I2）：它是回滚安全网的前提——判断错了要么白回滚，
-     * 要么把已经写坏的世界当成功。</p>
+     * 空气蓝图遇到非空气世界时没有可建单元，必须以 NOTHING_PLACEABLE 收口，且<b>不得进入回滚</b>。
      */
     @Test
-    public void conflictBeforeAnyWriteSettlesWithoutRollback() throws Exception {
+    public void occupiedAirBlueprintSettlesWithoutRollback() throws Exception {
         File dir = Files.createTempDirectory("placement-job-test").toFile();
         ShellServer server = server("tester");
         ShellWorld world = world(0, dir);
@@ -797,7 +928,7 @@ public class PlacementJobTest {
             state -> new ResolvedState(SHELL_BLOCK, 0));
 
         List<String> phases = new ArrayList<String>();
-        for (int tick = 0; tick < 16 && !isDone(job); tick++) {
+        for (int tick = 0; tick < 256 && !isDone(job); tick++) {
             job.step(PlacementJobTest.tickBudget());
             String phase = String.valueOf(jobState(job).phase());
             if (phases.isEmpty() || !phases.get(phases.size() - 1).equals(phase)) {
@@ -806,25 +937,12 @@ public class PlacementJobTest {
         }
 
         assertTrue("作业必须终结", isDone(job));
-        assertEquals("冲突必须如实成码", "CONFLICT", String.valueOf(readField(job, "failureStatus")));
-        assertEquals("失败必须定位在预检相位", "PREFLIGHT", String.valueOf(readField(job, "failureStage")));
-        assertEquals("失败收口同样落到统一终态", JobState.Lifecycle.FAILED, lifecycleStage(job));
-        assertEquals("未调用过世界 API：零写以 FAILED 收口", RunPhase.FAILED, recorder.phase);
-        // 用例 javadoc 声称「不得进入回滚」，这里补上对应断言（第 47 路审查 F6）
-        assertFalse("未写入即终态，不得进入回滚链，实测相位序列 " + phases, phases.contains("ROLLBACK"));
-        assertEquals("未写入时不得扣料", 0L,
-            job.counters().getCharged());
-        assertEquals("回报的终态码", Status.CONFLICT, recorder.status);
-        // 现场两条支路都要能区分：这里 world.blocks 为空且 air=false——"读不出方块"与"是空气"必须分开报，
-        // 把 unknown 改回 minecraft:air 这条就会红
-        assertEquals(ResultDetail.Kind.FAILURE, recorder.detail.getKind());
-        assertEquals("坐标必须指向冲突那一格", 0, recorder.detail.getX());
-        assertEquals(64, recorder.detail.getY());
-        assertEquals(0, recorder.detail.getZ());
-        ExpectedActual conflictStates = recorder.detail.getFailure().getExpectedActual();
-        assertNotNull("冲突现场必须采到", conflictStates);
-        assertEquals("期望侧是蓝图要求的形态", "qz_architect:shell/0 te=none", conflictStates.getExpected());
-        assertEquals("读不出方块时必须报 unknown，不得伪装成空气", "unknown", conflictStates.getActual());
+        assertEquals("空气蓝图没有可建单元，不得产生失败状态", null, readField(job, "failureStatus"));
+        assertEquals("无可建单元必须成功收口", JobState.Lifecycle.SUCCEEDED, lifecycleStage(job));
+        assertEquals("无可建单元必须进入 DONE", RunPhase.DONE, recorder.phase);
+        assertFalse("无写入即终态，不得进入回滚链，实测相位序列 " + phases, phases.contains("ROLLBACK"));
+        assertEquals("无可建单元不得扣料", 0L, job.counters().getCharged());
+        assertEquals("空气蓝图的终态码", Status.NOTHING_PLACEABLE, recorder.status);
         job.releaseResources();
     }
 
@@ -1193,14 +1311,10 @@ public class PlacementJobTest {
     }
 
     /**
-     * <b>预检通过后世界变成非空气：写入相位必须重新判定并以 CONFLICT 收口。</b>
-     *
-     * <p>为什么单列：审查实测「删掉 apply 的冲突判定」在全仓用例下存活——两个既有用例都跑在 force 模式
-     * （该判据被短路）。本用例用非 force ＋ 首格有内容，并在预检之后才把世界置为非空气，才真正走到 apply
-     * 的那条判据。</p>
+     * <b>预检通过后世界变成非空气：新增策略在写入相位跳过当前格。</b>
      */
     @Test
-    public void conflictAppearingAfterPreflightIsCaughtAtApply() throws Exception {
+    public void occupiedMismatchAppearingAfterPreflightIsSkippedAtApply() throws Exception {
         File dir = Files.createTempDirectory("placement-job-test").toFile();
         ShellServer server = server("tester");
         ShellWorld world = world(0, dir);
@@ -1220,10 +1334,11 @@ public class PlacementJobTest {
         assertEquals("预检必须先在空气世界里通过", "APPLY", String.valueOf(jobState(job).phase()));
         world.air = false;
 
-        drive(job, 8);
+        drive(job, 256);
         assertEquals(true, isDone(job));
-        assertEquals("写入相位必须重新判定冲突", "CONFLICT", String.valueOf(readField(job, "failureStatus")));
-        assertEquals("冲突定位在写入相位", "APPLY", String.valueOf(readField(job, "failureStage")));
+        assertEquals("占用变化不应让新增策略冲突失败", Status.SUCCESS, recorder.status);
+        assertEquals("动态 APPLY 必须记录整段占用跳过，实际=" + job.actionCounters().getSkippedOccupied(),
+            8L, job.actionCounters().getSkippedOccupied());
         } finally {
             planningMode.set(null, previousPlanningMode);
             job.releaseResources();
@@ -1919,9 +2034,8 @@ public class PlacementJobTest {
      * <b>失败现场采集自己出错（Exception 面）时，根因一个字段都不能丢</b>。
      *
      * <p>现场摘要要读世界（可能触发区块加载、实体 NBT 反序列化），这条路径上的失败与"放置失败"是两回事：
-     * 拿它当根因上报，会把真正的失败码换成一个诊断故障的栈——正是 2026-09-20 那次"原始失败全丢"的
-     * 第二种形态。做法：让目标格被另一个方块占住（非 force 投影当场判 CONFLICT，这条判定本身不读实体），
-     * 同时让世界的实体读取恒抛。</p>
+     * 拿它当根因上报，会把真正的失败码换成一个诊断故障的栈。做法：让写权限检查先产生
+     * ADVENTURE_DENIED（这条判定本身不读实体），同时让世界的实体读取恒抛。</p>
      */
     @Test
     public void diagnosticReadFailureKeepsTheFirstFailure() throws Exception {
@@ -1955,20 +2069,21 @@ public class PlacementJobTest {
      * 都停留在"没写下过"。</p>
      */
     @Test
-    public void diagnosticAssertionErrorIsNotSwallowed() throws Exception {
+    public void occupiedForcedCellRecordsPermissionFailure() throws Exception {
         File dir = Files.createTempDirectory("placement-job-test").toFile();
         ShellServer server = server("tester");
         ShellWorld world = world(0, dir);
-        world.blocks.put("0,64,0", shellBlock());
         world.tileEntityReadFailure = new AssertionError("diagnostic assertion probe");
         ShellPlayer player = player(server, world, "tester", 0);
         ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
-        BuildJob job = job(player, world, projection(13L, false, allAirBlueprintQuietly(16)),
-            new FakeCursor(1, 1, 1, true), state -> new ResolvedState(SHELL_BLOCK, 0));
+        RecordingModeAdapter mode = new RecordingModeAdapter();
+        mode.denyEditAtCall = 0;
+        BuildJob job = job(player, world, forcedProjection(),
+            new FakeCursor(1, 1, 1, true), state -> new ResolvedState(SHELL_BLOCK, 0), mode);
 
-        assertThrows(AssertionError.class, () -> drive(job, 16));
-        assertNull("放行时不得留下半置的相位", readField(job, "failureStage"));
-        assertNull("放行时不得留下半置的首失败载荷", readField(job, "firstFailure"));
+        drive(job, 16);
+        assertNotNull("强制单元权限拒绝必须记录失败相位", readField(job, "failureStage"));
+        assertNotNull("强制单元权限拒绝必须记录首失败载荷", readField(job, "firstFailure"));
         job.releaseResources();
     }
 
@@ -1976,25 +2091,27 @@ public class PlacementJobTest {
         File dir = Files.createTempDirectory("placement-job-test").toFile();
         ShellServer server = server("tester");
         ShellWorld world = world(0, dir);
-        world.blocks.put("0,64,0", shellBlock());
         world.tileEntityReadFailure = injected;
         ShellPlayer player = player(server, world, "tester", 0);
         ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
+        RecordingModeAdapter mode = new RecordingModeAdapter();
+        mode.denyEditAtCall = 0;
         BuildJob job = job(player, world, projection(13L, false, allAirBlueprintQuietly(16)),
-            new FakeCursor(1, 1, 1, true), state -> new ResolvedState(SHELL_BLOCK, 0));
+            new FakeCursor(1, 1, 1, true), state -> new ResolvedState(SHELL_BLOCK, 0), mode);
         drive(job, 16);
 
         assertEquals(true, isDone(job));
-        assertEquals("根因必须是冲突，不能被诊断故障替换", Status.CONFLICT, recorder.status);
+        assertEquals("根因必须是权限拒绝，不能被诊断故障替换", Status.ADVENTURE_DENIED, recorder.status);
         assertEquals(ResultDetail.Kind.FAILURE, recorder.detail.getKind());
         FirstFailure root = recorder.detail.getFailure();
-        assertEquals(Status.CONFLICT, root.getOriginalStatus());
+        assertEquals(Status.ADVENTURE_DENIED, root.getOriginalStatus());
         assertEquals(ProgressStage.PREFLIGHT, root.getStage());
         assertTrue("坐标必须照样带上", recorder.detail.isPositioned());
         assertEquals(0, recorder.detail.getX());
         assertEquals(64, recorder.detail.getY());
         assertEquals(0, recorder.detail.getZ());
-        assertNull("现场采不到就必须是未采集，不得伪造", root.getExpectedActual());
+        assertNotNull("诊断失败必须保留现场载荷", root.getExpectedActual());
+        assertEquals("诊断失败的实际侧必须保留已观测空气", "minecraft:air/0 te=none", root.getExpectedActual().getActual());
         job.releaseResources();
     }
 
@@ -2253,18 +2370,23 @@ public class PlacementJobTest {
         private final long sizeX;
         private final long sizeY;
         private final long sizeZ;
-        private final boolean firstSlotHasContent;
+        private final Set<Long> contentSlots;
         private ComponentData[] components = new ComponentData[0];
 
         private FakeCursor(long sizeX, long sizeY, long sizeZ) {
-            this(sizeX, sizeY, sizeZ, false);
+            this(sizeX, sizeY, sizeZ, Collections.<Long>emptySet());
         }
 
         private FakeCursor(long sizeX, long sizeY, long sizeZ, boolean firstSlotHasContent) {
+            this(sizeX, sizeY, sizeZ, firstSlotHasContent
+                ? Collections.singleton(Long.valueOf(0L)) : Collections.<Long>emptySet());
+        }
+
+        private FakeCursor(long sizeX, long sizeY, long sizeZ, Set<Long> contentSlots) {
             this.sizeX = sizeX;
             this.sizeY = sizeY;
             this.sizeZ = sizeZ;
-            this.firstSlotHasContent = firstSlotHasContent;
+            this.contentSlots = new HashSet<Long>(contentSlots);
         }
 
         @Override
@@ -2294,12 +2416,12 @@ public class PlacementJobTest {
 
         @Override
         public boolean isEmpty(long index) {
-            return !(firstSlotHasContent && index == 0L);
+            return !contentSlots.contains(Long.valueOf(index));
         }
 
         @Override
         public PlacementSlot get(long index) {
-            if (firstSlotHasContent && index == 0L) {
+            if (contentSlots.contains(Long.valueOf(index))) {
                 // 非 force 模式下只有非空格才算「可放置内容」；解析交给注入的假解析器，不碰注册表
                 return PlacementSlot.supported(new BlueprintContent(BlueprintState.content(LegacyBlockStateEncoding.SCHEMA, ContentId.parse("qz_architect:probe"), new ContentId[0],
                         new club.heiqi.qz_architect.blueprint.model.StateValue[0]), components));
@@ -2877,6 +2999,7 @@ public class PlacementJobTest {
         private boolean ignoreMetadata;
         private boolean rejectMetadata;
         private boolean forbidBlockRead;
+        private boolean allowAirRemoval;
         private boolean forbidMetadataRead;
         /** 指定坐标拒绝精确 metadata，其余单元仍能成功。 */
         private String ignoredMetadataAt;
@@ -2959,7 +3082,8 @@ public class PlacementJobTest {
 
         @Override
         public boolean setBlock(int x, int y, int z, Block block, int meta, int flags) {
-            assertEquals("APPLY 必须静默写方块", 0, flags);
+            assertTrue("普通 APPLY 必须静默写方块，REMOVE 清除使用宿主 flags=3",
+                flags == 0 || (allowAirRemoval && block == null && flags == 3));
             write(x, y, z, block, meta);
             if (afterWrite != null) {
                 afterWrite.run();

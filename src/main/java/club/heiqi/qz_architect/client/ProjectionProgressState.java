@@ -735,12 +735,11 @@ public final class ProjectionProgressState {
         track.revision = -1L;
         track.receivedAt = 0L;
         track.requestPending = false;
-        // **成功的 CANCEL 说明这份投影已经被移除了**：它是"存在性"的反面证据，而不是"它还在"的证据。
-        // 把这条终态当成存在事实，控制器就会长期保留一个已经删掉的操作目标——Fill 只检查 id>0 就发包，
-        // 服务端对不存在的 id 只回 PROJECTION_NOT_FOUND 且不补清单，客户端也没有周期查询
-        // （本轮 astra 阻断 C2：此前的实现把终态一律当成存在性事实，正是这条缺陷）。
+        // 成功的 REMOVE 说明这份投影已经被移除；CANCEL 也保留同一删除墓碑语义。
+        // 终态是存在性的反面证据，而不是投影仍存在的事实。
         if (outcome.getPhase() == RunPhase.DONE
-            && outcome.getIdentity().getOperation() == Operation.CANCEL.getCode()) {
+            && (outcome.getIdentity().getOperation() == Operation.CANCEL.getCode()
+                || outcome.getIdentity().getOperation() == Operation.REMOVE.getCode())) {
             adoptPresence(track, false, revision);
         }
     }

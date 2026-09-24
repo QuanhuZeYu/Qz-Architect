@@ -41,7 +41,7 @@ import club.heiqi.qz_architect.blueprint.transfer.ShardPlan;
  * {@code 4x} 协商、{@code 6x} 字节上传。</p>
  *
  * <p>FILL 仅负责供料，BUILD 独立启动建造；两个供料模式与建造各自持有请求及运行身份。
- * CANCEL 为唯一终结，REMOVE 码 3 已删除，MOVE 只传锚点。</p>
+ * CANCEL 负责取消并结算容器，REMOVE 负责清理仍匹配蓝图的世界内容后再结算，MOVE 只传锚点。</p>
  *
  * <p><b>进度走 realtime 通道</b>，载荷<b>不含帧头</b>（见 {@link #encodeProgressPayload}）。</p>
  */
@@ -141,7 +141,8 @@ public final class BlueprintPlacementProtocol {
         FILL(1),
         /** 终结投影：向取消者交付最终 B，全部交付后删档，不拆世界。 */
         CANCEL(2),
-        // 码 3 已删除，不作为 CANCEL 的别名。
+        /** 移除投影仍匹配蓝图的世界内容，再向所有者结算容器材料。 */
+        REMOVE(3),
         /** 再编辑：将可重编辑状态归一为 MARKED，不重开定义编辑会话。 */
         REEDIT(4),
         /** 移动：只提交锚点与边界，零世界写。 */
@@ -728,7 +729,8 @@ public final class BlueprintPlacementProtocol {
             if (operation == Operation.CREATE) {
                 throw new IllegalArgumentException("CREATE is not a projection operation");
             }
-            if ((operation == Operation.FILL || operation == Operation.BUILD || operation == Operation.CANCEL) && requestId <= 0L) {
+            if ((operation == Operation.FILL || operation == Operation.BUILD
+                || operation == Operation.CANCEL || operation == Operation.REMOVE) && requestId <= 0L) {
                 throw new IllegalArgumentException("Operation request id must be positive: " + requestId);
             }
             this.requestId = requestId;
@@ -764,6 +766,11 @@ public final class BlueprintPlacementProtocol {
         /** 终结请求持有明确请求号；重试保留服务端已锁定的责任身份。 */
         public static OperationRequest cancel(long projectionId, long requestId) {
             return new OperationRequest(projectionId, Operation.CANCEL, requestId, 0, 0, 0);
+        }
+
+        /** 移除请求持有明确请求号，用于服务端幂等收敛。 */
+        public static OperationRequest remove(long projectionId, long requestId) {
+            return new OperationRequest(projectionId, Operation.REMOVE, requestId, 0, 0, 0);
         }
 
         /** MOVE 只传锚点，不携带姿态和层序。 */
@@ -2925,6 +2932,7 @@ public final class BlueprintPlacementProtocol {
                 output.writeByte(supplyModeCode(request.getSupplyMode()));
                 break;
             case CANCEL:
+            case REMOVE:
             case BUILD:
                 output.writeLong(request.getRequestId());
                 break;
@@ -2972,6 +2980,10 @@ public final class BlueprintPlacementProtocol {
                     long closingRequestId = input.readLong();
                     requireEof(input);
                     return OperationRequest.cancel(projectionId, closingRequestId);
+                case REMOVE:
+                    long removeRequestId = input.readLong();
+                    requireEof(input);
+                    return OperationRequest.remove(projectionId, removeRequestId);
                 case REEDIT:
                     requireEof(input);
                     return OperationRequest.of(projectionId, operation);

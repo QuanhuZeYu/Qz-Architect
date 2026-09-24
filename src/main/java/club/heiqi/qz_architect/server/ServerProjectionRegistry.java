@@ -994,6 +994,9 @@ public final class ServerProjectionRegistry {
             case CANCEL:
                 cancelProjection(player, projection, request, sink);
                 return;
+            case REMOVE:
+                removeProjection(player, projection, request, sink);
+                return;
             case REEDIT:
                 reedit(player, projection, sink);
                 return;
@@ -1465,6 +1468,115 @@ public final class ServerProjectionRegistry {
             });
         if (!abortInFlight(projection, takeover)) return;
         finishClosing(player, projection, request, sink);
+    }
+
+    /**
+     * REMOVE 的异步入口：先冻结并持久化 CLOSING 责任，再由 BuildJob 分段清扫；重复请求在 CLOSING 边界拒绝。
+     */
+    private void removeProjection(EntityPlayerMP player, Projection projection, OperationRequest request, ReceiptSink sink) {
+        long id = projection.getId();
+        if (!projection.getOwnerId().equals(ownerIdOf(player))) {
+            receiptQuietly(sink, operationReceipt(Operation.REMOVE, Status.OWNER_ONLY, id));
+            return;
+        }
+        if (request.getRequestId() <= projection.getLastRemoveRequestId()) {
+            receiptQuietly(sink, operationReceipt(Operation.REMOVE, Status.STALE_BATCH, id));
+            return;
+        }
+        if (projection.getState() == ProjectionState.CLOSING) {
+            receiptQuietly(sink, operationReceipt(Operation.REMOVE, Status.STATE_NOT_ALLOWED, id));
+            return;
+        }
+        if (currentSessionJob(id) != null || pendingTakeovers.containsKey(Long.valueOf(id))) {
+            receiptQuietly(sink, operationReceipt(Operation.REMOVE, Status.STATE_NOT_ALLOWED, id));
+            return;
+        }
+        if (player.worldObj == null || player.dimension != projection.getDimension()
+            || !(player.worldObj instanceof WorldServer)) {
+            receiptQuietly(sink, operationReceipt(Operation.REMOVE, Status.WORLD_CHANGED, id));
+            return;
+        }
+        if (scopeFailure(player, projection.getDimension()) != null) {
+            receiptQuietly(sink, operationReceipt(Operation.REMOVE, Status.WORLD_CHANGED, id));
+            return;
+        }
+        IndexedBlueprint definition = null;
+        try {
+            definition = PlacementBlueprints.openBuild(projection.getQzbp(), ServerPlacementConfig.decodePolicy());
+            MinecraftContentRules rules = MinecraftContributions.current();
+            TransformedPlacementCursor transformed = new TransformedPlacementCursor(
+                definition, projection.getTransform(), rules);
+            PlacementScope placementScope = PlacementScope.full(transformed.getDimensions().getSizeX(),
+                transformed.getDimensions().getSizeY(), transformed.getDimensions().getSizeZ());
+            ScopedPlacementCursor cursor = new ScopedPlacementCursor(transformed, placementScope, transformed);
+            RegionBounds bounds = MinecraftWorldDomain.at(projection.getOriginX(), projection.getOriginY(),
+                projection.getOriginZ(), cursor.getDimensions().getSizeX(), cursor.getDimensions().getSizeY(),
+                cursor.getDimensions().getSizeZ());
+            final long requestId = request.getRequestId();
+            final RunIdentity identity = new RunIdentity(EPOCH, id, Operation.REMOVE.getCode(), allocateAttempt());
+            projection.setLastRemoveRequestId(requestId);
+            lockClosing(projection, ownerIdOf(player), requestId);
+            if (!persist(projection, "受理 REMOVE 并冻结 CLOSING 责任")) {
+                receiptQuietly(sink, operationReceipt(Operation.REMOVE, Status.SERVER_STORAGE_UNAVAILABLE, id));
+                return;
+            }
+            ProjectionJob job = new BuildJob(player, projection, (WorldServer) player.worldObj, cursor, bounds, identity,
+                observations, MinecraftBlockIdentity.INSTANCE, rules, rules.components(),
+                PlacementModeAdapterFactory.forPlayer(player), new PlacementItemCostResolver(rules),
+                new MaterialEscrow() {
+                    @Override public Status escrow(Projection target, MaterialRequirements required) { return null; }
+                }, new ProjectionSettled() {
+                    @Override public void settled(Status status, RunPhase phase, long removed, ResultDetail detail) {
+                        onRemoveSettled(player, projection, request, sink, identity, status, phase, removed, detail);
+                    }
+                }, BuildJob.Purpose.REMOVE, definition);
+            jobs.put(Long.valueOf(id), job);
+            definition = null;
+            runRecords.put(Long.valueOf(id), new RunRecord(identity));
+            receiptQuietly(sink, Receipt.accepted(Operation.REMOVE, Status.SUCCESS, id, identity, observations.tick()));
+            broadcastView();
+        } catch (IOException | RuntimeException | LinkageError | StackOverflowError failure) {
+            QzArchitect.LOG.warn("无法受理 REMOVE " + id, failure);
+            receiptQuietly(sink, operationReceipt(Operation.REMOVE, BuildJob.rejectionStatus(failure), id));
+        } finally {
+            if (definition != null) {
+                try { definition.close(); } catch (IOException cleanup) { QzArchitect.LOG.warn("无法释放 REMOVE 定义", cleanup); }
+            }
+        }
+    }
+
+    /** 清理结束后先保存容器；交付或删档失败继续保留 CLOSING，不重复执行清理。 */
+    private void onRemoveSettled(EntityPlayerMP player, Projection projection, OperationRequest request,
+        ReceiptSink sink, RunIdentity identity, Status status, RunPhase phase, long removed, ResultDetail detail) {
+        long id = projection.getId();
+        if (projections.get(Long.valueOf(id)) != projection) return;
+        if (!persist(projection, "保存 REMOVE 清理结果与容器余额")) {
+            status = Status.SERVER_STORAGE_UNAVAILABLE;
+        } else if (status == Status.SUCCESS && phase == RunPhase.DONE) {
+            Status scope = scopeFailure(player, projection.getDimension());
+            status = scope != null ? scope : BalanceSettlement.deliver(player, projection,
+                target -> persist(target, "保存 REMOVE 交付结果"));
+            if (status == Status.SUCCESS) {
+                cancelBudget(id);
+                forgetSupplies(id);
+                if (ProjectionStore.delete(worldDirectory, id)) {
+                    projections.remove(Long.valueOf(id));
+                    ProjectionJob finishedJob = jobs.remove(Long.valueOf(id));
+                    if (finishedJob != null) finishedJob.releaseResources();
+                    dirtyProjections.remove(Long.valueOf(id));
+                    storageFailures.remove(Long.valueOf(id));
+                } else {
+                    status = Status.SERVER_STORAGE_UNAVAILABLE;
+                }
+            }
+        }
+        if (status != Status.SUCCESS && phase == RunPhase.DONE) {
+            phase = removed > 0L ? RunPhase.PARTIAL_ERROR : RunPhase.FAILED;
+        }
+        RunOutcome outcome = new RunOutcome(identity, phase, status, detail, RunCounters.unknown());
+        recordOutcome(id, outcome);
+        broadcastView();
+        receiptQuietly(sink, Receipt.settled(Operation.REMOVE, id, outcome, observations.tick()));
     }
 
     /** 已受理的取消在跨 tick 收敛后必须形成责任，玩家离开不能把它退回可建造状态。 */
@@ -2848,6 +2960,8 @@ public final class ServerProjectionRegistry {
         private long matchedContentSlots;
         private long skippedGroups;
         private long placedBlocks;
+        /** REMOVE 已实际破坏并收取掉落的方块数；不进入 BUILD 材料账。 */
+        private long removedBlocks;
         private long skippedAirActions;
         private long skippedMatchedActions;
         private long skippedOccupiedActions;
@@ -2887,6 +3001,10 @@ public final class ServerProjectionRegistry {
         /** 当前段冻结动作；只在段级预规划模式存在，RELEASE 后丢弃。 */
         private PlacementActionPlan.Builder segmentActionBuilder;
         private PlacementActionPlan segmentActionPlan;
+        /** 动态模式下当前段已判定为占用跳过的原子单元；段释放时丢弃。 */
+        private final Set<Long> dynamicSkippedOccupied = new LinkedHashSet<Long>();
+        /** REMOVE 当前片已处理的原子单元；段释放时丢弃，避免组合方块重复清理。 */
+        private final Set<Long> removalProcessed = new LinkedHashSet<Long>();
         /** 已完成的域内格数（= 已 RELEASE 段的格数和；只增不回退）。 */
         private long releasedSlots;
 
@@ -2908,7 +3026,7 @@ public final class ServerProjectionRegistry {
          */
         private boolean worldWriteEntered;
 
-        enum Purpose { BUILD, PREPARE_DEMAND }
+        enum Purpose { BUILD, PREPARE_DEMAND, REMOVE }
         private final Purpose purpose;
 
         BuildJob(
@@ -3168,6 +3286,7 @@ public final class ServerProjectionRegistry {
                 stalled = false;
                 long beforeIndex = cellIndex;
                 int beforePass = pass;
+                if (purpose == Purpose.REMOVE) return advanceRemoval(slice, budget);
                 switch (entered) {
                     case PREFLIGHT: prepareSegment(); break;
                     case APPLY: applySegment(); break;
@@ -3204,6 +3323,8 @@ public final class ServerProjectionRegistry {
             segmentRequired = new MaterialRequirements();
             segmentReserved = new MaterialRequirements();
             segmentActionPlan = null;
+            dynamicSkippedOccupied.clear();
+            removalProcessed.clear();
             segmentActionBuilder = ServerPlacementConfig.isSegmentActionPlanningEnabled()
                 ? PlacementActionPlan.builder(cursor.getVolume()) : null;
         }
@@ -3259,6 +3380,86 @@ public final class ServerProjectionRegistry {
             long domainY = (long) y - bounds.minY();
             long domainZ = (long) z - bounds.minZ();
             return (domainY * bounds.sizeZ() + domainZ) * bounds.sizeX() + domainX;
+        }
+
+        // ── REMOVE：分段清理（不产生 BUILD 材料需求） ─────────────────────────────────────
+
+        private WorkAdvance advanceRemoval(WorkSlice slice, ExecutionBudget budget) throws IOException {
+            long limit = segment.cellCount();
+            if (cellIndex < limit && workBudget.tryStartCell()) {
+                int x = segment.worldX(cellIndex);
+                int y = segment.worldY(cellIndex);
+                int z = segment.worldZ(cellIndex);
+                long index = domainIndex(x, y, z);
+                currentIndex = index;
+                try {
+                    PlacementSlot slot = slot(index);
+                    if (!slot.isSupported() || slot.getState().isEmpty()) {
+                        cellIndex++;
+                        return WorkAdvance.advanced();
+                    }
+                    if (!chunkReady(x, z)) {
+                        stalled = true;
+                        return WorkAdvance.waiting(WorkAdvance.Wait.RESOURCE);
+                    }
+                    Unit unit = unitAt(index, slot, x, y, z);
+                    if (unit == null || unit.incomplete || unit.anchorIndex != index
+                        || removalProcessed.contains(Long.valueOf(index))) {
+                        cellIndex++;
+                        return WorkAdvance.advanced();
+                    }
+                    int px = unit.partnerIndex < 0L ? x : worldX(unit.partnerIndex);
+                    int py = unit.partnerIndex < 0L ? y : worldY(unit.partnerIndex);
+                    int pz = unit.partnerIndex < 0L ? z : worldZ(unit.partnerIndex);
+                    if (unit.partnerIndex >= 0L && !chunkReady(px, pz)) {
+                        stalled = true;
+                        return WorkAdvance.waiting(WorkAdvance.Wait.RESOURCE);
+                    }
+                    boolean anchorMatch = targetProbe.probeTarget(x, y, z, slot.getContent(),
+                        TargetProbePort.Comparison.EXACT_COMPONENT);
+                    PlacementSlot partner = unit.partnerIndex < 0L ? null : slot(unit.partnerIndex);
+                    boolean partnerMatch = partner == null || targetProbe.probeTarget(px, py, pz, partner.getContent(),
+                        TargetProbePort.Comparison.EXACT_COMPONENT);
+                    if (!anchorMatch || !partnerMatch) {
+                        removalProcessed.add(Long.valueOf(index));
+                        if (unit.partnerIndex >= 0L) removalProcessed.add(Long.valueOf(unit.partnerIndex));
+                        cellIndex++;
+                        return WorkAdvance.advanced();
+                    }
+                    if (!modeAdapter.canEditAt(player, world, x, y, z)
+                        || (partner != null && !modeAdapter.canEditAt(player, world, px, py, pz))) {
+                        failAt(Status.ADVENTURE_DENIED, null, x, y, z);
+                        return WorkAdvance.advanced();
+                    }
+                    int[][] positions = partner == null ? new int[][] {{ x, y, z }}
+                        : new int[][] {{ x, y, z }, { px, py, pz }};
+                    MinecraftPlacementWorldBridge.RemovalResult removal = worldBridge.removeAndCollectAtomic(positions);
+                    if (removal.acceptance() == MinecraftPlacementWorldBridge.RemovalResult.Acceptance.FAILED
+                        || removal.acceptance() == MinecraftPlacementWorldBridge.RemovalResult.Acceptance.REJECTED) {
+                        failAt(removal.acceptance() == MinecraftPlacementWorldBridge.RemovalResult.Acceptance.FAILED
+                            ? rejectionStatus(removal.cause()) : Status.PLACEMENT_FAILED, removal.cause(), x, y, z);
+                        return WorkAdvance.advanced();
+                    }
+                    creditRemoval(removal);
+                    removedBlocks += partner == null ? 1L : 2L;
+                    worldWriteEntered = true;
+                    removalProcessed.add(Long.valueOf(index));
+                    if (unit.partnerIndex >= 0L) removalProcessed.add(Long.valueOf(unit.partnerIndex));
+                    cellIndex++;
+                    return WorkAdvance.advanced();
+                } catch (RuntimeException | LinkageError failure) {
+                    failAt(rejectionStatus(failure), failure, x, y, z);
+                    return WorkAdvance.advanced();
+                }
+            }
+            if (cellIndex < limit) return stalled ? WorkAdvance.waiting(WorkAdvance.Wait.RESOURCE)
+                : WorkAdvance.waiting(budget.hasTimeLeft() ? WorkAdvance.Wait.BUSINESS : WorkAdvance.Wait.BUDGET);
+            return WorkAdvance.sliceComplete();
+        }
+
+        private void creditRemoval(MinecraftPlacementWorldBridge.RemovalResult removal) {
+            Map<MaterialIdentity, Long> materials = removal.materialIdentities();
+            if (!materials.isEmpty()) projection.getBuffer().credit(materials).commit();
         }
 
         // ── PREFLIGHT ─────────────────────────────────────────────────────────────────
@@ -3394,11 +3595,22 @@ public final class ServerProjectionRegistry {
                 // 匹配格零写、零预留、零费用
                 return true;
             }
-            if (anchorNeeds && !checkEditable(anchorSlot, ax, ay, az)) {
+            // 先校验权限和区块写入边界；权限失败必须保留首失败诊断，不能被占用跳过吞掉。
+            if (anchorNeeds && !checkWritePermission(anchorSlot, ax, ay, az)) {
                 return false;
             }
-            if (partnerNeeds && !checkEditable(partnerSlot, px, py, pz)) {
+            if (partnerNeeds && !checkWritePermission(partnerSlot, px, py, pz)) {
                 return false;
+            }
+            if (!projection.isForce()
+                && ((anchorNeeds && !worldObservation.isAir(ax, ay, az))
+                    || (partnerNeeds && !worldObservation.isAir(px, py, pz)))) {
+                skippedOccupiedActions++;
+                recordAction(unit, PlacementActionPlan.ActionKind.SKIP_OCCUPIED);
+                if (segmentActionBuilder == null) {
+                    dynamicSkippedOccupied.add(Long.valueOf(unit.anchorIndex));
+                }
+                return true;
             }
             // 组成本只在规范锚点上收一次（上半/头部零成本）
             actionableSlots++;
@@ -3556,6 +3768,7 @@ public final class ServerProjectionRegistry {
                 int px = unit.partnerIndex < 0L ? ax : worldX(unit.partnerIndex);
                 int py = unit.partnerIndex < 0L ? ay : worldY(unit.partnerIndex);
                 int pz = unit.partnerIndex < 0L ? az : worldZ(unit.partnerIndex);
+                if (dynamicSkippedOccupied.contains(Long.valueOf(unit.anchorIndex))) return true;
                 if (!unitReady(unit)) return false;
                 PlacementSlot anchorSlot = slot(unit.anchorIndex);
                 PlacementSlot partnerSlot = unit.partnerIndex < 0L ? null : slot(unit.partnerIndex);
@@ -3574,6 +3787,13 @@ public final class ServerProjectionRegistry {
                     demand.resolve(unit.anchorIndex);
                     return true;
                 }
+                if (!finalizePass && !frozenWrite && !projection.isForce()
+                    && ((anchorNeeds && !worldObservation.isAir(ax, ay, az))
+                        || (partnerNeeds && !worldObservation.isAir(px, py, pz)))) {
+                    // 动态模式下预检与 APPLY 之间若出现占用，仍按新增策略跳过当前原子单元。
+                    skippedOccupiedActions++;
+                    return true;
+                }
                 if (anchorNeeds && !(finalizePass || frozenWrite ? checkWritePermission(anchorSlot, ax, ay, az)
                     : checkEditable(anchorSlot, ax, ay, az))) {
                     return false;
@@ -3586,17 +3806,44 @@ public final class ServerProjectionRegistry {
                     return false;
                 }
                 UnitChargeReceipt receipt = pendingUnits.get(Long.valueOf(unit.anchorIndex)).receipt;
+                boolean removalPrepared = false;
+                MinecraftPlacementWorldBridge.RemovalResult preparedRemoval = null;
+                if (!finalizePass && frozenWrite && projection.isForce()) {
+                    List<int[]> removalPositions = new ArrayList<int[]>();
+                    if (anchorNeeds && !worldObservation.isAir(ax, ay, az)) removalPositions.add(new int[] { ax, ay, az });
+                    if (partnerNeeds && !worldObservation.isAir(px, py, pz)) removalPositions.add(new int[] { px, py, pz });
+                    if (!removalPositions.isEmpty()) {
+                        MinecraftPlacementWorldBridge.RemovalResult removal = worldBridge.removeAndCollectAtomic(
+                            removalPositions.toArray(new int[removalPositions.size()][]));
+                        if (removal.acceptance() == MinecraftPlacementWorldBridge.RemovalResult.Acceptance.FAILED
+                            || removal.acceptance() == MinecraftPlacementWorldBridge.RemovalResult.Acceptance.REJECTED) {
+                            settleUnit(unit.anchorIndex, false);
+                            failAt(removal.acceptance() == MinecraftPlacementWorldBridge.RemovalResult.Acceptance.FAILED
+                                ? rejectionStatus(removal.cause()) : Status.PLACEMENT_FAILED, removal.cause(), ax, ay, az);
+                            return false;
+                        }
+                        preparedRemoval = removal;
+                        removalPrepared = true;
+                        worldWriteEntered = true;
+                    }
+                }
                 // 有限组不在成员间让出，规范锚点（成本所有者）始终先写。
                 MemberResult result = anchorNeeds
-                    ? writeMember(anchorSlot, ax, ay, az, finalizePass, frozenWrite, receipt) : MemberResult.SUCCESS;
+                    ? writeMember(anchorSlot, ax, ay, az, finalizePass, frozenWrite, receipt, removalPrepared) : MemberResult.SUCCESS;
                 if (result.success && partnerNeeds) {
-                    result = writeMember(partnerSlot, px, py, pz, finalizePass, frozenWrite, receipt);
+                    result = writeMember(partnerSlot, px, py, pz, finalizePass, frozenWrite, receipt, removalPrepared);
                 }
                 if (!result.success) {
+                    if (removalPrepared && !worldBridge.rollbackLastAtomicRemoval()) {
+                        result = MemberResult.failed(Status.ROLLBACK_FAILED, result.failure, result.x, result.y, result.z);
+                    }
                     failedActions++;
                     settleUnit(unit.anchorIndex, false);
                     failAt(result.status, result.failure, result.x, result.y, result.z);
                     return false;
+                }
+                if (preparedRemoval != null && !preparedRemoval.materialIdentities().isEmpty()) {
+                    creditRemoval(preparedRemoval);
                 }
                 if (finalizePass) {
                     // 全部必要写调用已成功，不回读整组，也不撤销回调之后的世界演化。
@@ -3616,10 +3863,29 @@ public final class ServerProjectionRegistry {
 
         /** 成员只返回写结果；退款与终态均由单元层统一提交。 */
         private MemberResult writeMember(
-            PlacementSlot slot, int x, int y, int z, boolean finalizePass, boolean frozenWrite, UnitChargeReceipt receipt) {
+            PlacementSlot slot, int x, int y, int z, boolean finalizePass, boolean frozenWrite,
+            UnitChargeReceipt receipt, boolean removalPrepared) {
             try {
                 ResolvedState target = desired(slot);
                 refundVerdict = "write-call@" + x + "," + y + "," + z;
+                if (!removalPrepared && !finalizePass && frozenWrite && projection.isForce()
+                    && !worldObservation.isAir(x, y, z)) {
+                    MinecraftPlacementWorldBridge.RemovalResult removal = worldBridge.removeAndCollect(x, y, z);
+                    if (removal.acceptance() == MinecraftPlacementWorldBridge.RemovalResult.Acceptance.FAILED) {
+                        return MemberResult.failed(rejectionStatus(removal.cause()), removal.cause(), x, y, z);
+                    }
+                    if (removal.acceptance() == MinecraftPlacementWorldBridge.RemovalResult.Acceptance.REJECTED) {
+                        return MemberResult.failed(Status.PLACEMENT_FAILED, null, x, y, z);
+                    }
+                    if (!removal.materialIdentities().isEmpty()) {
+                        club.heiqi.qz_architect.blueprint.projection.MaterialBuffer.CreditReceipt credit =
+                            projection.getBuffer().credit(removal.materialIdentities());
+                        credit.commit();
+                    }
+                    if (slot.getState().isEmpty()) {
+                        return MemberResult.SUCCESS;
+                    }
+                }
                 if (!finalizePass) {
                     if (frozenWrite || !targetProbe.probeTarget(x, y, z, slot.getContent(), TargetProbePort.Comparison.STATE_BEFORE_WRITE)) {
                         worldBridge.clearObservation();
@@ -3755,6 +4021,10 @@ public final class ServerProjectionRegistry {
         }
 
         private void completePlan() {
+            if (purpose == Purpose.REMOVE) {
+                complete(Status.SUCCESS, RunPhase.DONE);
+                return;
+            }
             // 整轮收口：成功仅证明本轮处理结束，不证明此刻全域与蓝图一致。
             // 有整组跳过的轮次报 COMPLETE_WITH_SKIPS，不得误归"无内容 DONE"
             //（全部组都被裁域跳过时 actionableSlots 与 matchedContentSlots 都为 0）。
@@ -4256,7 +4526,7 @@ public final class ServerProjectionRegistry {
 
         private void reportQuietly(Status status, RunPhase phase) {
             try {
-                settled.settled(status, phase, placedBlocks, detailFor());
+                settled.settled(status, phase, purpose == Purpose.REMOVE ? removedBlocks : placedBlocks, detailFor());
             } catch (RuntimeException | LinkageError failure) {
                 QzArchitect.LOG.error("Could not report the terminal state of blueprint build job "
                     + projection.getId() + " (" + status + ")", failure);

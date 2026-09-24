@@ -626,6 +626,18 @@ public class ProjectionModelTest {
         return projection;
     }
 
+    /** REMOVE 水位独立于 BUILD，随投影落盘恢复，不能在重启后重新受理同一请求。 */
+    @Test
+    public void codecPreservesIndependentRemoveRequestWatermark() throws Exception {
+        Projection projection = assetSample();
+        projection.setLastBuildRequestId(7L);
+        projection.setLastRemoveRequestId(23L);
+        Projection decoded = ProjectionCodec.decode(ProjectionCodec.encode(projection));
+        assertEquals(7L, decoded.getLastBuildRequestId());
+        assertEquals(23L, decoded.getLastRemoveRequestId());
+        assertThrows(IllegalArgumentException.class, () -> projection.setLastRemoveRequestId(-1L));
+    }
+
     /** 按字段解析位置，变异测试不依赖样本字符串长度或手算偏移。 */
     private static java.util.Map<String, Integer> fieldOffsets(byte[] encoded) throws Exception {
         java.util.Map<String, Integer> offsets = new java.util.LinkedHashMap<String, Integer>();
@@ -654,7 +666,7 @@ public class ProjectionModelTest {
             input.readLong();
         }
         locateTable(encoded, input, offsets, "supplied");
-        for (String field : new String[] { "lastSupplyRequestId", "lastBuildRequestId" }) {
+        for (String field : new String[] { "lastSupplyRequestId", "lastBuildRequestId", "lastRemoveRequestId" }) {
             offsets.put(field, Integer.valueOf(encoded.length - input.available()));
             input.readLong();
         }

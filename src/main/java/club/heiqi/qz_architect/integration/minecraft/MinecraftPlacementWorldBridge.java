@@ -1,9 +1,15 @@
 package club.heiqi.qz_architect.integration.minecraft;
 
 import java.io.IOException;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
+import java.util.Map;
+import java.util.LinkedHashMap;
 import java.util.Objects;
 
 import net.minecraft.block.Block;
+import net.minecraft.item.ItemStack;
 import net.minecraft.world.World;
 
 import club.heiqi.qz_architect.blueprint.model.BlueprintContent;
@@ -40,6 +46,8 @@ public final class MinecraftPlacementWorldBridge implements PlacementObservation
     private Block observedBlock;
     private int observedMetadata;
     private boolean observedMetadataKnown;
+    private List<BlockSnapshot> lastAtomicSnapshots = Collections.emptyList();
+    private List<int[]> lastAtomicCoordinates = Collections.emptyList();
 
     public MinecraftPlacementWorldBridge(World world, PlacementStateResolver states,
         MinecraftTileEntityDataAdapter tileEntities, BlockIdentityResolver identities) {
@@ -72,6 +80,143 @@ public final class MinecraftPlacementWorldBridge implements PlacementObservation
 
     public boolean isEmpty(int x, int y, int z) {
         return world.isAirBlock(x, y, z) && world.getTileEntity(x, y, z) == null;
+    }
+
+    /**
+     * 破坏一个当前方块并捕获其掉落；掉落只返回给服务端编排层，桥不直接投递玩家背包。
+     * 调用者必须在同一逻辑主线程完成容器入账，失败时按 MAY_HAVE_CHANGED 保留现场责任。
+     */
+    public RemovalResult removeAndCollect(int x, int y, int z) {
+        clearObservation();
+        try {
+            Block block = world.getBlock(x, y, z);
+            if (block == null || world.isAirBlock(x, y, z)) {
+                return RemovalResult.noChange();
+            }
+            int metadata = world.getBlockMetadata(x, y, z);
+            List<ItemStack> drops = block.getDrops(world, x, y, z, metadata, 0);
+            if (!world.setBlockToAir(x, y, z)) {
+                return RemovalResult.rejected(drops);
+            }
+            world.markBlockForUpdate(x, y, z);
+            return RemovalResult.removed(drops);
+        } catch (RuntimeException | LinkageError | StackOverflowError failure) {
+            return RemovalResult.failed(failure);
+        }
+    }
+
+    /**
+     * 以一个组合单元为边界破坏多个成员；任一成员失败则恢复已经清除的成员，且不返回掉落信用。
+     * 世界回调已经进入后，恢复只表达尽力而为的宿主补偿，调用方仍必须把失败作为部分错误留痕。
+     */
+    public RemovalResult removeAndCollectAtomic(int[][] positions) {
+        if (positions == null || positions.length == 0) return RemovalResult.noChange();
+        List<BlockSnapshot> snapshots = new ArrayList<BlockSnapshot>();
+        List<ItemStack> drops = new ArrayList<ItemStack>();
+        try {
+            for (int[] position : positions) {
+                if (position == null || position.length != 3) return RemovalResult.failed(
+                    new IllegalArgumentException("组合成员坐标无效"));
+                int x = position[0], y = position[1], z = position[2];
+                Block block = world.getBlock(x, y, z);
+                if (block == null || world.isAirBlock(x, y, z)) return RemovalResult.noChange();
+                int metadata = world.getBlockMetadata(x, y, z);
+                snapshots.add(new BlockSnapshot(x, y, z, block, metadata));
+            }
+            for (BlockSnapshot snapshot : snapshots) {
+                List<ItemStack> memberDrops = snapshot.block.getDrops(world, snapshot.x, snapshot.y,
+                    snapshot.z, snapshot.metadata, 0);
+                if (!world.setBlockToAir(snapshot.x, snapshot.y, snapshot.z)) {
+                    restoreSnapshots(snapshots);
+                    return RemovalResult.rejected(Collections.<ItemStack>emptyList());
+                }
+                drops.addAll(memberDrops == null ? Collections.<ItemStack>emptyList() : memberDrops);
+                world.markBlockForUpdate(snapshot.x, snapshot.y, snapshot.z);
+            }
+            lastAtomicSnapshots = new ArrayList<BlockSnapshot>(snapshots);
+            lastAtomicCoordinates = new ArrayList<int[]>();
+            for (int[] position : positions) lastAtomicCoordinates.add(position.clone());
+            return RemovalResult.removed(drops);
+        } catch (RuntimeException | LinkageError | StackOverflowError failure) {
+            restoreSnapshots(snapshots);
+            return RemovalResult.failed(failure);
+        }
+    }
+
+    /** 清除当前安装结果并恢复最近一次组合破坏前的成员；返回 false 表示补偿不完整。 */
+    public boolean rollbackLastAtomicRemoval() {
+        if (lastAtomicSnapshots.isEmpty()) return true;
+        boolean complete = true;
+        for (int[] position : lastAtomicCoordinates) {
+            try {
+                if (!world.setBlockToAir(position[0], position[1], position[2])) complete = false;
+            } catch (RuntimeException | LinkageError failure) {
+                complete = false;
+            }
+        }
+        for (BlockSnapshot snapshot : lastAtomicSnapshots) {
+            try {
+                if (!world.setBlock(snapshot.x, snapshot.y, snapshot.z, snapshot.block, snapshot.metadata, 0)) {
+                    complete = false;
+                }
+            } catch (RuntimeException | LinkageError failure) {
+                complete = false;
+            }
+        }
+        lastAtomicSnapshots = Collections.emptyList();
+        lastAtomicCoordinates = Collections.emptyList();
+        return complete;
+    }
+
+    private void restoreSnapshots(List<BlockSnapshot> snapshots) {
+        for (BlockSnapshot snapshot : snapshots) {
+            try {
+                world.setBlock(snapshot.x, snapshot.y, snapshot.z, snapshot.block, snapshot.metadata, 0);
+            } catch (RuntimeException | LinkageError ignored) {
+                // 恢复失败由调用方按部分错误留痕，不能覆盖首个破坏失败。
+            }
+        }
+    }
+
+    private static final class BlockSnapshot {
+        final int x, y, z, metadata;
+        final Block block;
+        BlockSnapshot(int x, int y, int z, Block block, int metadata) {
+            this.x = x; this.y = y; this.z = z; this.metadata = metadata; this.block = block;
+        }
+    }
+
+    /** 平台掉落结果；不可变快照避免调用方修改宿主返回列表。 */
+    public static final class RemovalResult {
+        public enum Acceptance { NO_CHANGE, REMOVED, REJECTED, FAILED }
+        private final Acceptance acceptance;
+        private final List<ItemStack> drops;
+        private final Throwable cause;
+        private RemovalResult(Acceptance acceptance, List<ItemStack> drops, Throwable cause) {
+            this.acceptance = acceptance;
+            this.drops = Collections.unmodifiableList(new ArrayList<ItemStack>(drops));
+            this.cause = cause;
+        }
+        public static RemovalResult noChange() { return new RemovalResult(Acceptance.NO_CHANGE, Collections.<ItemStack>emptyList(), null); }
+        private static RemovalResult removed(List<ItemStack> drops) { return new RemovalResult(Acceptance.REMOVED, drops == null ? Collections.<ItemStack>emptyList() : drops, null); }
+        private static RemovalResult rejected(List<ItemStack> drops) { return new RemovalResult(Acceptance.REJECTED, drops == null ? Collections.<ItemStack>emptyList() : drops, null); }
+        private static RemovalResult failed(Throwable cause) { return new RemovalResult(Acceptance.FAILED, Collections.<ItemStack>emptyList(), cause); }
+        public Acceptance acceptance() { return acceptance; }
+        public List<ItemStack> drops() { return drops; }
+        public Throwable cause() { return cause; }
+
+        /** 将宿主掉落聚合为材料身份；不修改容器，也不吞掉无法识别的物品。 */
+        public Map<club.heiqi.qz_architect.blueprint.projection.MaterialIdentity, Long> materialIdentities() {
+            Map<club.heiqi.qz_architect.blueprint.projection.MaterialIdentity, Long> result =
+                new LinkedHashMap<club.heiqi.qz_architect.blueprint.projection.MaterialIdentity, Long>();
+            for (ItemStack drop : drops) {
+                if (drop == null || drop.stackSize <= 0) continue;
+                club.heiqi.qz_architect.blueprint.projection.MaterialIdentity key = MaterialIdentities.keyOf(drop);
+                long before = result.containsKey(key) ? result.get(key).longValue() : 0L;
+                result.put(key, Long.valueOf(Math.addExact(before, (long) drop.stackSize)));
+            }
+            return Collections.unmodifiableMap(result);
+        }
     }
 
     @Override
