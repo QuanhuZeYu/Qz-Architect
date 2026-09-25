@@ -103,11 +103,12 @@ public final class PlacementSegmentLedger {
     }
 
     private void put(String key, Entry entry) throws IOException {
-        entries.put(key, entry);
+        Entry previous = entries.put(key, entry);
         try {
             persist();
         } catch (IOException failure) {
-            entries.remove(key);
+            if (previous == null) entries.remove(key);
+            else entries.put(key, previous);
             throw failure;
         }
     }
