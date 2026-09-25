@@ -23,6 +23,8 @@ import club.heiqi.qz_architect.client.ClientBlueprintLimitSync;
 import club.heiqi.qz_architect.client.capture.AtomicBlueprintStore;
 import club.heiqi.qz_architect.client.config.QzArchitectClientConfig;
 import club.heiqi.qz_architect.client.placement.BlueprintFileLoader;
+import club.heiqi.qz_architect.client.placement.ClientDecodePolicies;
+import club.heiqi.qz_architect.client.placement.PendingBlueprintOpen;
 import club.heiqi.qz_architect.client.placement.ClientPlacementSession;
 import club.heiqi.qz_architect.client.placement.ClientPlacementSession.CameraAngles;
 import club.heiqi.qz_architect.client.placement.PendingBlueprintUpload;
@@ -115,6 +117,10 @@ public final class ClientBlueprintPlacementController {
      */
     private long nextRequestId = System.currentTimeMillis();
     private PendingBlueprintUpload pendingUpload;
+    private PendingBlueprintOpen pendingOpen;
+    private BlueprintFileLoader.Entry openEntry;
+    private WorldClient openWorld;
+    private GuiScreen openScreen;
 
     /**
      * 世界内放置模式（裁定④）：WASD 屏幕平面、滚轮视线进深，**唯一入口是建筑师工具物品**。
@@ -212,44 +218,92 @@ public final class ClientBlueprintPlacementController {
     }
 
     public void selectBlueprint(BlueprintFileLoader.Entry entry) {
-        if (!canStartPlacement()) {
+        if (entry == null || !canStartPlacement()) return;
+        if (pendingOpen != null) {
+            notifyFeedback(false, "qz_architect.placement.browser.loading");
             return;
         }
         try {
-            BlueprintFileLoader.LoadedBlueprint loaded = fileLoader.load(entry);
-            MinecraftContentRules rules = MinecraftContributions.current();
-            validatePlaceableStates(loaded.getBlueprint(), rules);
-            RegionBounds initialBounds = MinecraftWorldDomain.inFrontOf(
-                minecraft.thePlayer.posX,
-                minecraft.thePlayer.posY,
-                minecraft.thePlayer.posZ,
-                minecraft.thePlayer.rotationYaw,
-                loaded.getBlueprint().getHeader());
-            sessionWorld = minecraft.theWorld;
-            session = new ClientPlacementSession(loaded, sessionWorld.provider.dimensionId, initialBounds, rules);
-            placementScreen = new BlueprintPlacementScreen(this);
-            final BlueprintPlacementScreen screen = placementScreen;
-            UiScreenManager.getInstance().enqueue(new Runnable() {
+            pendingOpen = new PendingBlueprintOpen(fileLoader, entry,
+                ClientDecodePolicies.localRead(minecraft.isSingleplayer()), MinecraftContributions.current());
+            openEntry = entry;
+            openWorld = minecraft.theWorld;
+            openScreen = minecraft.currentScreen;
+            notifyFeedback(false, "qz_architect.placement.browser.loading");
+        } catch (RuntimeException | LinkageError failure) {
+            reportOpenFailure(entry, failure);
+        }
+    }
 
-                @Override
-                public void run() {
-                    minecraft.displayGuiScreen(screen);
+    /** 关屏立即撤销归属，避免旧任务在重开同一界面或切换世界后提交会话。 */
+    public void cancelBlueprintOpen(GuiScreen screen) {
+        if (pendingOpen != null && openScreen == screen) clearPendingOpen();
+    }
+
+    private void clearPendingOpen() {
+        if (pendingOpen != null) pendingOpen.cancel();
+        pendingOpen = null;
+        openEntry = null;
+        openWorld = null;
+        openScreen = null;
+    }
+
+    private void driveBlueprintOpen() {
+        if (pendingOpen == null) return;
+        if (minecraft.theWorld != openWorld || minecraft.thePlayer == null
+            || minecraft.currentScreen != openScreen) {
+            clearPendingOpen();
+            return;
+        }
+        BlueprintFileLoader.Entry entry = openEntry;
+        try {
+            // 注册表扩展点只在客户端线程调用；单次解析是不可抢占的最小工作单位。
+            pendingOpen.advance(System.nanoTime() + 2_000_000L);
+            if (pendingOpen.state() != PendingBlueprintOpen.State.READY) return;
+            final PendingBlueprintOpen ready = pendingOpen;
+            final GuiScreen source = openScreen;
+            final WorldClient sourceWorld = openWorld;
+            // 保留归属到 UI 队列实际交付，队列等待期间的 ESC / 世界切换仍能取消。
+            UiScreenManager.getInstance().enqueue(() -> {
+                if (pendingOpen != ready) return;
+                if (minecraft.currentScreen != source || minecraft.theWorld != sourceWorld
+                    || !canStartPlacement()) {
+                    clearPendingOpen();
+                    return;
+                }
+                try {
+                    BlueprintFileLoader.LoadedBlueprint loaded = ready.loaded();
+                    RegionBounds bounds = MinecraftWorldDomain.inFrontOf(
+                        minecraft.thePlayer.posX, minecraft.thePlayer.posY, minecraft.thePlayer.posZ,
+                        minecraft.thePlayer.rotationYaw, loaded.getBlueprint().getHeader());
+                    sessionWorld = sourceWorld;
+                    session = new ClientPlacementSession(loaded, sourceWorld.provider.dimensionId, bounds, ready.rules());
+                    placementScreen = new BlueprintPlacementScreen(this);
+                    clearPendingOpen();
+                    minecraft.displayGuiScreen(placementScreen);
+                } catch (IllegalArgumentException failure) {
+                    clearPendingOpen();
+                    QzArchitect.LOG.warn("Could not create initial placement bounds for " + entry.getPath(), failure);
+                    notifyFeedback(true, "qz_architect.placement.result.out_of_bounds");
+                } catch (RuntimeException | LinkageError failure) {
+                    clearPendingOpen();
+                    reportOpenFailure(entry, failure);
                 }
             });
-        } catch (IllegalArgumentException failure) {
-            QzArchitect.LOG.warn("Could not create initial placement bounds for " + entry.getPath(), failure);
-            notifyFeedback(true, "qz_architect.placement.result.out_of_bounds");
         } catch (IOException | RuntimeException | LinkageError failure) {
-            // 失败分类只在 PlacementOpenFailure 里判一次（含「可下载但当前不可放置」与真·损坏的分野，
-            // 以及该记 WARN 还是 ERROR）；此处不做就地三元，分类本身因此可被单测遍历覆盖。
-            PlacementOpenFailure openFailure = PlacementOpenFailure.of(failure);
-            if (openFailure.isBudgetExceeded()) {
-                QzArchitect.LOG.warn("Blueprint exceeds the local placement budget: " + entry.getPath(), failure);
-            } else {
-                QzArchitect.LOG.error("Could not open blueprint for placement: " + entry.getPath(), failure);
-            }
-            notifyFeedback(true, openFailure.translationKey(), entry.getFileName());
+            clearPendingOpen();
+            reportOpenFailure(entry, failure);
         }
+    }
+
+    private void reportOpenFailure(BlueprintFileLoader.Entry entry, Throwable failure) {
+        PlacementOpenFailure openFailure = PlacementOpenFailure.of(failure);
+        if (openFailure.isBudgetExceeded()) {
+            QzArchitect.LOG.warn("Blueprint exceeds the local placement budget: " + entry.getPath(), failure);
+        } else {
+            QzArchitect.LOG.error("Could not open blueprint for placement: " + entry.getPath(), failure);
+        }
+        notifyFeedback(true, openFailure.translationKey(), entry.getFileName());
     }
 
     public void renameBlueprint(BlueprintFileLoader.Entry entry, GuiScreen returnScreen) {
@@ -1438,6 +1492,7 @@ public final class ClientBlueprintPlacementController {
     @SubscribeEvent
     public void onClientTick(TickEvent.ClientTickEvent event) {
         if (event.phase != TickEvent.Phase.END) return;
+        driveBlueprintOpen();
         // 投影观测不属于编辑会话：提交/关屏后 session 为空，仍须检测断线与读数过期。
         if (minecraft.theWorld == null || minecraft.thePlayer == null
             || (progressWorld != null && minecraft.theWorld != progressWorld)) {

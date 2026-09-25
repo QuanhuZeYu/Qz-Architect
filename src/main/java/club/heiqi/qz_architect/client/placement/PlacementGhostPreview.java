@@ -156,9 +156,11 @@ public final class PlacementGhostPreview {
      * @param deadlineNanos {@link System#nanoTime()} 语义的截止时刻
      */
     public void scanUntil(WorldClient world, long deadlineNanos) {
+        // 同一 tick 的世界读数不会因重复绕圈更准确；小蓝图扫完一轮立即让出预算。
+        int remaining = occupied.length;
         do {
             scanNextCell(world);
-        } while (System.nanoTime() - deadlineNanos < 0L);
+        } while (--remaining > 0 && System.nanoTime() - deadlineNanos < 0L);
     }
 
     /**

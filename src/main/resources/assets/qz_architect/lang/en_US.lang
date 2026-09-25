@@ -45,6 +45,7 @@ qz_architect.placement.browser.size_unknown=unknown
 qz_architect.placement.browser.refresh=Refresh
 qz_architect.placement.browser.open_folder=Open blueprint folder
 qz_architect.placement.browser.open_selected=Open and place
+qz_architect.placement.browser.loading=Reading blueprint…
 qz_architect.placement.browser.preview.title=Selected blueprint
 qz_architect.placement.browser.preview.empty=Select a blueprint to view its summary.
 qz_architect.placement.browser.preview.details=Size: %s\nFile size: %s\nUpdated: %s

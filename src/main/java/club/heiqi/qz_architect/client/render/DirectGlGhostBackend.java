@@ -1,10 +1,12 @@
 package club.heiqi.qz_architect.client.render;
 
 import java.nio.FloatBuffer;
+import java.util.BitSet;
 
 import org.lwjgl.BufferUtils;
 import org.lwjgl.opengl.GL11;
 import org.lwjgl.opengl.GL13;
+import org.lwjgl.opengl.GL14;
 
 import club.heiqi.qz_architect.blueprint.ghost.GhostFrustum;
 import club.heiqi.qz_architect.blueprint.ghost.GhostMesh;
@@ -32,6 +34,10 @@ public final class DirectGlGhostBackend {
         0, 0, 0, 1
     };
 
+    private static final float OCCLUDED_ALPHA = 0.025F;
+
+    /** 只收集已有 GPU 几何的 cell；列表替换/释放同步更新，不缓存相机或资源状态。 */
+    private final BitSet drawableCells = new BitSet();
     private final int[][] lists;
     private final long[][] generations;
     private final FloatBuffer modelViewBuffer = BufferUtils.createFloatBuffer(16);
@@ -118,9 +124,26 @@ public final class DirectGlGhostBackend {
                     GL11.glEnable(GL11.GL_TEXTURE_2D);
                     GL11.glBindTexture(GL11.GL_TEXTURE_2D, atlasTexture);
                     GL11.glTexEnvi(GL11.GL_TEXTURE_ENV, GL11.GL_TEXTURE_ENV_MODE, GL11.GL_MODULATE);
+                    // 先写最近投影面的深度，保留纹理 alpha test 的镂空；真实世界深度也参与遮挡。
+                    // 所有 cell 先完成深度，再着色，避免 cell 提交顺序影响前后面亮度。
+                    GL11.glColorMask(false, false, false, false);
+                    GL11.glDepthMask(true);
+                    GL11.glDepthFunc(GL11.GL_LEQUAL);
+                    renderLayer(MODEL, modelGeneration, visibleCount, 1.0F, 1.0F, 1.0F, 1.0F);
+                    GL11.glColorMask(true, true, true, true);
+                    GL11.glDepthMask(false);
+
+                    // 显示列表自带顶点 alpha，不能靠 glColor 衰减；常量混合不需复制网格或列表。
+                    GL11.glDepthFunc(GL11.GL_GREATER);
+                    GL14.glBlendColor(0.0F, 0.0F, 0.0F, OCCLUDED_ALPHA);
+                    GL11.glBlendFunc(0x8003, 0x8004);
+                    renderLayer(MODEL, modelGeneration, visibleCount, 1.0F, 1.0F, 1.0F, 1.0F);
+                    GL11.glDepthFunc(GL11.GL_LEQUAL);
+                    GL11.glBlendFunc(GL11.GL_SRC_ALPHA, GL11.GL_ONE_MINUS_SRC_ALPHA);
                     renderLayer(MODEL, modelGeneration, visibleCount, 1.0F, 1.0F, 1.0F, 1.0F);
                 }
 
+                GL11.glDepthFunc(GL11.GL_LEQUAL);
                 GL11.glDisable(GL11.GL_TEXTURE_2D);
                 GL11.glDisable(GL11.GL_CULL_FACE);
                 GL11.glPolygonMode(GL11.GL_FRONT_AND_BACK, GL11.GL_LINE);
@@ -171,7 +194,8 @@ public final class DirectGlGhostBackend {
         double renderY,
         double renderZ) {
         int count = 0;
-        for (int cellIndex = 0; cellIndex < lists.length; cellIndex++) {
+        for (int cellIndex = drawableCells.nextSetBit(0); cellIndex >= 0;
+            cellIndex = drawableCells.nextSetBit(cellIndex + 1)) {
             double x = originX + header.getCellX(cellIndex) * CubicCell.EDGE - renderX;
             double y = originY + header.getCellY(cellIndex) * CubicCell.EDGE - renderY;
             double z = originZ + header.getCellZ(cellIndex) * CubicCell.EDGE - renderZ;
@@ -252,6 +276,7 @@ public final class DirectGlGhostBackend {
             }
         }
         lists[cellIndex][layer] = list;
+        drawableCells.set(cellIndex);
         generations[cellIndex][layer] = generation;
     }
 
@@ -262,6 +287,10 @@ public final class DirectGlGhostBackend {
             lists[cellIndex][layer] = 0;
         }
         generations[cellIndex][layer] = 0L;
+        for (int remaining : lists[cellIndex]) {
+            if (remaining != 0) return;
+        }
+        drawableCells.clear(cellIndex);
     }
 
     private void requireCell(int cellIndex) {

@@ -248,6 +248,12 @@ public final class BlueprintBrowserScreen extends McScreenBridge {
     }
 
     @Override
+    public void onGuiClosed() {
+        controller.cancelBlueprintOpen(this);
+        super.onGuiClosed();
+    }
+
+    @Override
     public void drawDefaultBackground() {}
 
     /** 界面内反馈：错误用 ERROR toast、其余用 SUCCESS toast，不依赖聊天栏是否被顶走。 */

@@ -19,6 +19,7 @@ import java.util.Objects;
 
 import club.heiqi.qz_architect.QzArchitect;
 import club.heiqi.qz_architect.blueprint.io.QzbpCodec;
+import club.heiqi.qz_architect.blueprint.io.BlueprintDecodePolicy;
 import club.heiqi.qz_architect.blueprint.model.Blueprint;
 import club.heiqi.qz_architect.blueprint.model.BlueprintGroupNames;
 import club.heiqi.qz_architect.blueprint.model.BlueprintHeader;
@@ -222,7 +223,13 @@ public final class BlueprintFileLoader {
     }
 
     public LoadedBlueprint load(Entry entry) throws IOException {
+        return load(entry, ClientDecodePolicies.localRead(singleplayer));
+    }
+
+    /** 策略由客户端线程捕获；后台读取不访问运行态配置或 Minecraft 对象。 */
+    public LoadedBlueprint load(Entry entry, BlueprintDecodePolicy policy) throws IOException {
         Objects.requireNonNull(entry, "entry");
+        Objects.requireNonNull(policy, "policy");
         Path path;
         try {
             path = BlueprintPaths.requireInside(directory, entry.getPath(), "Blueprint file to load");
@@ -240,7 +247,7 @@ public final class BlueprintFileLoader {
         if (qzbp.length != size) {
             throw new IOException("Blueprint file changed while it was being read");
         }
-        Blueprint blueprint = PlacementBlueprints.decode(qzbp, ClientDecodePolicies.localRead(singleplayer));
+        Blueprint blueprint = PlacementBlueprints.decode(qzbp, policy);
         return new LoadedBlueprint(path, qzbp, blueprint);
     }
 
