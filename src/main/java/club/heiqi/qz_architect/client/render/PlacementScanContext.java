@@ -1,0 +1,98 @@
+package club.heiqi.qz_architect.client.render;
+
+import java.util.Objects;
+
+import club.heiqi.qz_architect.blueprint.model.StateValue;
+import club.heiqi.qz_architect.blueprint.placement.RegionBounds;
+import club.heiqi.qz_architect.blueprint.transform.OrthogonalTransform;
+import club.heiqi.qz_architect.client.placement.ClientPlacementSession;
+
+/** 当前 placement 域的世界轴扫描上下文；不持有 GL 状态，也不缓存蓝图 cell。 */
+public final class PlacementScanContext {
+
+    private final StateValue.Direction axisDirection;
+    private final int axisStart;
+    private final int axisStep;
+    private final long layerCount;
+
+    private PlacementScanContext(
+        StateValue.Direction axisDirection,
+        int axisStart,
+        int axisStep,
+        long layerCount) {
+        this.axisDirection = Objects.requireNonNull(axisDirection, "axisDirection");
+        this.axisStart = axisStart;
+        this.axisStep = axisStep;
+        if (layerCount <= 0L) {
+            throw new IllegalArgumentException("Scan layer count must be positive");
+        }
+        this.layerCount = layerCount;
+    }
+
+    public static PlacementScanContext from(ClientPlacementSession session) {
+        Objects.requireNonNull(session, "session");
+        return from(session.getTransform(), session.scopedBounds());
+    }
+
+    public static PlacementScanContext from(OrthogonalTransform transform, RegionBounds bounds) {
+        Objects.requireNonNull(transform, "transform");
+        Objects.requireNonNull(bounds, "bounds");
+        StateValue.Direction direction = transform.transformDirection(StateValue.Direction.NORTH);
+        switch (direction) {
+            case DOWN:
+                return new PlacementScanContext(direction, bounds.maxY(), -1, bounds.sizeY());
+            case UP:
+                return new PlacementScanContext(direction, bounds.minY(), 1, bounds.sizeY());
+            case NORTH:
+                return new PlacementScanContext(direction, bounds.maxZ(), -1, bounds.sizeZ());
+            case SOUTH:
+                return new PlacementScanContext(direction, bounds.minZ(), 1, bounds.sizeZ());
+            case WEST:
+                return new PlacementScanContext(direction, bounds.maxX(), -1, bounds.sizeX());
+            case EAST:
+                return new PlacementScanContext(direction, bounds.minX(), 1, bounds.sizeX());
+            default:
+                throw new AssertionError(direction);
+        }
+    }
+
+    public StateValue.Direction axisDirection() {
+        return axisDirection;
+    }
+
+    /** 后侧第一层的世界坐标。后续层通过 {@link #axisStep()} 推进。 */
+    public int axisStart() {
+        return axisStart;
+    }
+
+    public int axisStep() {
+        return axisStep;
+    }
+
+    public long layerCount() {
+        return layerCount;
+    }
+
+    public long axisCoordinate(long layer) {
+        if (layer < 0L || layer >= layerCount) {
+            throw new IndexOutOfBoundsException("Scan layer: " + layer);
+        }
+        return (long) axisStart + (long) axisStep * layer;
+    }
+
+    /** 返回归一化相位对应的层中心坐标；相位范围为 [0, 1)。 */
+    public double scanCoordinate(double phase) {
+        if (!(phase >= 0.0D && phase < 1.0D)) {
+            throw new IllegalArgumentException("Scan phase must be in [0, 1)");
+        }
+        return (double) axisStart + 0.5D + axisStep * phase * layerCount;
+    }
+
+    /** 返回周期内的归一化相位，范围为 [0, 1)。 */
+    public double normalizedPosition(long elapsedNanos, long periodNanos) {
+        if (periodNanos <= 0L) {
+            throw new IllegalArgumentException("Scan period must be positive");
+        }
+        return Math.floorMod(elapsedNanos, periodNanos) / (double) periodNanos;
+    }
+}

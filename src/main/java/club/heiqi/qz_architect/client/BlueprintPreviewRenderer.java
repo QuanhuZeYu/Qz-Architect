@@ -10,8 +10,12 @@ import club.heiqi.qz_architect.client.config.QzArchitectClientConfig;
 import club.heiqi.qz_architect.blueprint.model.StateValue;
 import club.heiqi.qz_architect.client.placement.ClientPlacementSession;
 import club.heiqi.qz_architect.client.placement.PlacementGhostPreview;
+import club.heiqi.qz_architect.client.render.GhostRenderContext;
+import club.heiqi.qz_architect.client.render.PlacementGhostShader;
+import club.heiqi.qz_architect.client.render.PlacementScanContext;
 import club.heiqi.qz_architect.client.placement.ProjectionVisibility;
 import club.heiqi.qz_architect.blueprint.placement.RegionBounds;
+import club.heiqi.qz_architect.blueprint.transform.OrthogonalTransform;
 import club.heiqi.qz_architect.blueprint.model.Blueprint;
 import club.heiqi.qz_architect.blueprint.projection.ProjectionState;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.ProjectionBox;
@@ -26,6 +30,7 @@ import net.minecraft.client.Minecraft;
 import net.minecraft.client.renderer.entity.RenderManager;
 import net.minecraft.client.renderer.texture.ITextureObject;
 import net.minecraft.client.renderer.texture.TextureMap;
+import net.minecraft.client.multiplayer.WorldClient;
 import net.minecraftforge.client.event.RenderWorldLastEvent;
 import net.minecraftforge.client.event.TextureStitchEvent;
 import net.minecraftforge.common.MinecraftForge;
@@ -67,6 +72,8 @@ public final class BlueprintPreviewRenderer {
     private PlacementGhostPreview ghostPreview;
     private ClientPlacementSession failedGhostSession;
     private Blueprint failedGhostBlueprint;
+    private PlacementGhostShader ghostShader;
+    private WorldClient ghostShaderWorld;
 
     public BlueprintPreviewRenderer(
         ClientBlueprintCaptureController controller,
@@ -89,6 +96,9 @@ public final class BlueprintPreviewRenderer {
         if (minecraft == null || minecraft.theWorld == null
             || !placementController.hasPreviewFor(minecraft.theWorld)) {
             scanSession = null;
+            scanBounds = null;
+            scanTransform = null;
+            scanContext = null;
             scanElapsedNanos = 0L;
             scanLastNanos = 0L;
         } else if (minecraft.isGamePaused() || controller.hasPreviewFor(minecraft.theWorld)) {
@@ -109,8 +119,9 @@ public final class BlueprintPreviewRenderer {
 
     @SubscribeEvent
     public void onTextureStitchPre(TextureStitchEvent.Pre event) {
-        if (isBlockAtlas(event.map) && ghostPreview != null) {
-            ghostPreview.invalidateModels();
+        if (isBlockAtlas(event.map)) {
+            if (ghostPreview != null) ghostPreview.invalidateModels();
+            disposeGhostShader();
         }
     }
 
@@ -127,6 +138,10 @@ public final class BlueprintPreviewRenderer {
         if (minecraft == null || minecraft.theWorld == null || minecraft.thePlayer == null) {
             return;
         }
+        if (!placementController.hasPreviewFor(minecraft.theWorld)) {
+            disposeGhostShader();
+            ghostShaderWorld = null;
+        }
         if (controller.hasPreviewFor(minecraft.theWorld)) {
             CaptureRegion region = controller.getPreviewRegion();
             if (region != null) {
@@ -135,20 +150,17 @@ public final class BlueprintPreviewRenderer {
         } else if (placementController.hasPreviewFor(minecraft.theWorld)) {
             RegionBounds bounds = placementController.getPreviewBounds();
             if (bounds != null) {
+                ClientPlacementSession session = placementController.getSession();
+                renderPlacementShell(bounds, session);
                 PlacementGhostPreview preview = ensureGhostPreview();
                 if (preview != null) {
                     try {
                         preview.compileUntil(System.nanoTime() + GHOST_COMPILE_BUDGET_NANOS);
-                        preview.render(
-                            RenderManager.renderPosX,
-                            RenderManager.renderPosY,
-                            RenderManager.renderPosZ,
-                            blockAtlasTexture(minecraft));
+                        renderGhostPreview(preview, minecraft, bounds, session);
                     } catch (RuntimeException | LinkageError failure) {
                         failGhostPreview(failure);
                     }
                 }
-                renderPlacementShell(bounds, placementController.getSession());
             }
         }
         // 已放置投影的框与"当前会话"无关：提交成功后会话就结束了，而投影留在世界里。
@@ -223,6 +235,49 @@ public final class BlueprintPreviewRenderer {
         return ghostPreview;
     }
 
+    private void renderGhostPreview(
+        PlacementGhostPreview preview,
+        Minecraft minecraft,
+        RegionBounds bounds,
+        ClientPlacementSession session) {
+        int atlasTexture = blockAtlasTexture(minecraft);
+        GhostRenderContext context = ghostRenderContext(minecraft, bounds, session);
+        try {
+            preview.render(
+                RenderManager.renderPosX,
+                RenderManager.renderPosY,
+                RenderManager.renderPosZ,
+                atlasTexture,
+                context);
+        } catch (RuntimeException | LinkageError shaderFailure) {
+            PlacementGhostShader shader = context.shader();
+            if (shader == null) {
+                throw shaderFailure;
+            }
+            shader.disable(shaderFailure);
+            QzArchitect.LOG.warn("Blueprint ghost shader failed at runtime; retrying with fixed-function rendering", shaderFailure);
+            try {
+                // 后端恢复 program 自身也可能失败；先解绑，避免重试结束时重新绑定失败 program。
+                shader.unbind();
+                preview.render(
+                    RenderManager.renderPosX,
+                    RenderManager.renderPosY,
+                    RenderManager.renderPosZ,
+                    atlasTexture,
+                    GhostRenderContext.fixedFunction());
+            } catch (RuntimeException | LinkageError fallbackFailure) {
+                fallbackFailure.addSuppressed(shaderFailure);
+                throw fallbackFailure;
+            } finally {
+                try {
+                    shader.dispose();
+                } catch (RuntimeException | LinkageError disposeFailure) {
+                    QzArchitect.LOG.warn("Unable to release the failed blueprint ghost shader", disposeFailure);
+                }
+            }
+        }
+    }
+
     private void failGhostPreview(Throwable failure) {
         failedGhostSession = placementController.getSession();
         failedGhostBlueprint = failedGhostSession == null ? null : failedGhostSession.getBlueprint();
@@ -247,9 +302,44 @@ public final class BlueprintPreviewRenderer {
         return texture == null ? 0 : texture.getGlTextureId();
     }
 
+    private GhostRenderContext ghostRenderContext(Minecraft minecraft, RegionBounds bounds, ClientPlacementSession session) {
+        if (session == null) return GhostRenderContext.fixedFunction();
+        if (ghostShaderWorld != minecraft.theWorld) {
+            disposeGhostShader();
+            ghostShaderWorld = minecraft.theWorld;
+        }
+        if (ghostShader == null) {
+            ghostShader = PlacementGhostShader.compile(minecraft.getResourceManager());
+        }
+        if (!ghostShader.isUsable() || scanContext == null) return GhostRenderContext.fixedFunction();
+        StateValue.Direction direction = scanContext.axisDirection();
+        float axisX = direction == StateValue.Direction.EAST ? 1.0F
+            : direction == StateValue.Direction.WEST ? -1.0F : 0.0F;
+        float axisY = direction == StateValue.Direction.UP ? 1.0F
+            : direction == StateValue.Direction.DOWN ? -1.0F : 0.0F;
+        float axisZ = direction == StateValue.Direction.SOUTH ? 1.0F
+            : direction == StateValue.Direction.NORTH ? -1.0F : 0.0F;
+        double scanCoordinate = scanContext.scanCoordinate(scanPhase);
+        float scanX = axisX == 0.0F ? 0.0F : (float) (scanCoordinate - RenderManager.renderPosX);
+        float scanY = axisY == 0.0F ? 0.0F : (float) (scanCoordinate - RenderManager.renderPosY);
+        float scanZ = axisZ == 0.0F ? 0.0F : (float) (scanCoordinate - RenderManager.renderPosZ);
+        return GhostRenderContext.shader(ghostShader, scanX, scanY, scanZ, axisX, axisY, axisZ, 0.75F, 0.85F, RED, GREEN, BLUE);
+    }
+
+    private void disposeGhostShader() {
+        if (ghostShader != null) {
+            ghostShader.dispose();
+            ghostShader = null;
+        }
+    }
+
     private ClientPlacementSession scanSession;
+    private RegionBounds scanBounds;
+    private OrthogonalTransform scanTransform;
+    private PlacementScanContext scanContext;
     private long scanLastNanos;
     private long scanElapsedNanos;
+    private double scanPhase;
     private static final long SCAN_PERIOD_NANOS = 2_400_000_000L;
 
     private void renderPlacementShell(RegionBounds bounds, ClientPlacementSession session) {
@@ -257,8 +347,12 @@ public final class BlueprintPreviewRenderer {
             RED, GREEN, BLUE, true, (float) QzArchitectClientConfig.blueprintOutlineWidth());
         if (session == null) return;
         long now = System.nanoTime();
-        if (scanSession != session) {
+        OrthogonalTransform transform = session.getTransform();
+        if (scanSession != session || !bounds.equals(scanBounds) || !transform.equals(scanTransform)) {
             scanSession = session;
+            scanBounds = bounds;
+            scanTransform = transform;
+            scanContext = PlacementScanContext.from(session);
             scanElapsedNanos = 0L;
             scanLastNanos = 0L;
         }
@@ -269,31 +363,30 @@ public final class BlueprintPreviewRenderer {
             scanElapsedNanos = (scanElapsedNanos + delta) % SCAN_PERIOD_NANOS;
         }
         scanLastNanos = now;
-        renderScanPlane(bounds, session, (double) scanElapsedNanos / SCAN_PERIOD_NANOS);
+        scanPhase = scanContext.normalizedPosition(scanElapsedNanos, SCAN_PERIOD_NANOS);
+        renderScanPlane(bounds, scanContext, scanPhase);
     }
 
-    /** 局部前向采用 NORTH；扫描面沿当前姿态映射后的方向，从后侧向前侧循环。 */
-    private static void renderScanPlane(RegionBounds bounds, ClientPlacementSession session, double phase) {
-        StateValue.Direction direction = session.getTransform().transformDirection(StateValue.Direction.NORTH);
+    /** 扫描面沿当前姿态映射后的方向，从完整 placement 域的后侧向前侧循环。 */
+    private static void renderScanPlane(RegionBounds bounds, PlacementScanContext context, double phase) {
+        StateValue.Direction direction = context.axisDirection();
         int axis = direction == StateValue.Direction.EAST || direction == StateValue.Direction.WEST ? 0
             : direction == StateValue.Direction.UP || direction == StateValue.Direction.DOWN ? 1 : 2;
-        boolean positive = direction == StateValue.Direction.EAST || direction == StateValue.Direction.UP
-            || direction == StateValue.Direction.SOUTH;
         double minX = bounds.minX() - RenderManager.renderPosX;
         double minY = bounds.minY() - RenderManager.renderPosY;
         double minZ = bounds.minZ() - RenderManager.renderPosZ;
         double maxX = bounds.maxX() + 1.0D - RenderManager.renderPosX;
         double maxY = bounds.maxY() + 1.0D - RenderManager.renderPosY;
         double maxZ = bounds.maxZ() + 1.0D - RenderManager.renderPosZ;
-        double t = positive ? phase : 1.0D - phase;
-        if (axis == 0) minX = maxX = minX + (maxX - minX) * t;
-        else if (axis == 1) minY = maxY = minY + (maxY - minY) * t;
-        else minZ = maxZ = minZ + (maxZ - minZ) * t;
+        double scanCoordinate = context.scanCoordinate(phase);
+        if (axis == 0) minX = maxX = scanCoordinate - RenderManager.renderPosX;
+        else if (axis == 1) minY = maxY = scanCoordinate - RenderManager.renderPosY;
+        else minZ = maxZ = scanCoordinate - RenderManager.renderPosZ;
         GL11.glPushAttrib(GL11.GL_ALL_ATTRIB_BITS);
         try {
             GL11.glDisable(GL11.GL_TEXTURE_2D);
             GL11.glDisable(GL11.GL_LIGHTING);
-            GL11.glDisable(GL11.GL_DEPTH_TEST);
+            GL11.glEnable(GL11.GL_DEPTH_TEST);
             GL11.glDisable(GL11.GL_CULL_FACE);
             GL11.glDisable(GL11.GL_ALPHA_TEST);
             GL11.glDisable(GL11.GL_FOG);
@@ -371,7 +464,7 @@ public final class BlueprintPreviewRenderer {
                     GL11.glDisable(GL11.GL_LIGHTING);
                     GL11.glDisable(GL11.GL_CULL_FACE);
                     GL11.glDisable(GL11.GL_ALPHA_TEST);
-                    GL11.glDisable(GL11.GL_DEPTH_TEST);
+                    GL11.glEnable(GL11.GL_DEPTH_TEST);
                     GL11.glDisable(GL11.GL_FOG);
                     GL11.glEnable(GL11.GL_BLEND);
                     GL11.glBlendFunc(GL11.GL_SRC_ALPHA, GL11.GL_ONE_MINUS_SRC_ALPHA);
