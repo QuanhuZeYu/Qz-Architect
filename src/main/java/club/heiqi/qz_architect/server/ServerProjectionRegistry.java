@@ -2204,7 +2204,11 @@ public final class ServerProjectionRegistry {
             } else {
                 ProjectionJob job = (ProjectionJob) worker;
                 if (currentSessionJob(job.requestId()) != job) continue;
-                job.step(work);
+                if (job instanceof BuildJob) {
+                    ((BuildJob) job).runWorkUnit(work);
+                } else {
+                    job.step(work);
+                }
                 if (job instanceof BuildJob && ((BuildJob) job).canContinueThisTick()) yielded.remove(worker);
                 if (job instanceof BuildJob && ((BuildJob) job).stage() == BuildJob.Stage.DONE) {
                     PendingTakeover continuation = pendingTakeovers.remove(Long.valueOf(job.requestId()));

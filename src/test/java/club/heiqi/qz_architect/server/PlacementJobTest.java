@@ -978,7 +978,8 @@ public class PlacementJobTest {
         budget.setAccessible(true);
         Object original = budget.get(null);
         checks[0] = 0;
-        readyWorld.afterWrite = () -> assertTrue("首任务 APPLY 前应先服务队尾作业", checks[0] > 0);
+        // 单个 WorkUnit 的检验与写入在同一 owner tick 连续收口；队列公平性在本 tick 后续轮转断言。
+        readyWorld.afterWrite = () -> { };
         blockedWorld.onBlockAccess = () -> { throw new AssertionError("缺列不得读取世界"); };
         try {
             // 使用真实配置的大合法预算排除机器速度波动；生产代码不增加时钟或测试分支。
