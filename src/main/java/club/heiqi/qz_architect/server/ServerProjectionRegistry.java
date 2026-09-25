@@ -56,6 +56,8 @@ import club.heiqi.qz_architect.blueprint.job.BlueprintJob;
 import club.heiqi.qz_architect.blueprint.execution.WorkOperation;
 import club.heiqi.qz_architect.blueprint.execution.WorkSlice;
 import club.heiqi.qz_architect.blueprint.execution.WorkAdvance;
+import club.heiqi.qz_architect.blueprint.placement.WorkUnit;
+import club.heiqi.qz_architect.blueprint.placement.WorkUnitPlan;
 import club.heiqi.qz_architect.blueprint.execution.StageExecutor;
 import club.heiqi.qz_architect.integration.minecraft.MaterialIdentities;
 import club.heiqi.qz_architect.integration.minecraft.MaterialRequirements;
@@ -3182,11 +3184,35 @@ public final class ServerProjectionRegistry {
             return lifecycle;
         }
 
-        @Override
-        public WorkAdvance advance(ExecutionBudget budget) {
-            return step((CellWorkBudget) budget);
+        /** 调度器只读窥视当前段；不读取世界、不扣材料、不改变游标。 */
+        WorkUnit peekNextWorkUnit() {
+            if (stage() == Stage.DONE || segment == null) return null;
+            List<PlacementActionPlan.Action> actions = segmentActionPlan == null
+                ? Collections.<PlacementActionPlan.Action>emptyList() : segmentActionPlan.actions();
+            WorkUnitPlan plan = WorkUnitPlan.of(segment, actions, 1L, false);
+            return new WorkUnit(plan);
         }
 
+        @Override
+        public WorkAdvance advance(ExecutionBudget budget) {
+            return runWorkUnit((CellWorkBudget) budget);
+        }
+
+        /**
+         * 生产调度入口：同一 owner tick 内连续收口一个 WorkUnit 的阶段。
+         * 每轮复用同一个预算，预算耗尽只会阻止下一个单元，不会打断已经进入的阶段。
+         */
+        WorkAdvance runWorkUnit(CellWorkBudget work) {
+            WorkAdvance result = WorkAdvance.waiting(WorkAdvance.Wait.BUDGET);
+            int rounds = 0;
+            do {
+                result = step(work);
+                rounds++;
+            } while (continueThisTick && work.hasTimeLeft() && rounds < 64);
+            return result;
+        }
+
+        /** 单阶段 owner 原语；保留给阶段级诊断与测试夹具精确构造中间状态。 */
         @Override
         public WorkAdvance step(CellWorkBudget work) {
             continueThisTick = false;
@@ -3236,9 +3262,9 @@ public final class ServerProjectionRegistry {
                         return WorkAdvance.advanced();
                     }
                 }
-                WorkAdvance result = advanceWork();
+                WorkAdvance advancedResult = advanceWork();
                 publishProgress();
-                return result;
+                return advancedResult;
             } catch (StackOverflowError failure) {
                 fail(Status.MALFORMED_BLUEPRINT, failure);
                 return WorkAdvance.failed(failure);
