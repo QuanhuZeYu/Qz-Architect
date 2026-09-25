@@ -217,7 +217,11 @@ public final class BlueprintPlacementScreen extends McScreenBridge {
         private final Signal<Boolean> skipSignal;
         private final Signal<Boolean> editableSignal;
         private final Signal<UiAction> actionSignal = Signal.create(null);
-        private final Signal<String> ghostSummarySignal = Signal.create("");
+        private final Signal<String> totalCellsSignal = Signal.create("—");
+        private final Signal<String> occupiedCellsSignal = Signal.create("—");
+        private final Signal<String> unsupportedCellsSignal = Signal.create("—");
+        private final Signal<String> unknownCellsSignal = Signal.create("—");
+        private final Signal<Boolean> diagnosticsSignal = Signal.create(Boolean.FALSE);
         private final Signal<String> statusHintSignal = Signal.create("");
         private final Signal<String> limitSignal = Signal.create("");
         private final Signal<String> failureSignal = Signal.create("");
@@ -302,6 +306,7 @@ public final class BlueprintPlacementScreen extends McScreenBridge {
                 runtime, ClientFeedback.describe("qz_architect.placement.title"),
                 SceneThemes.foreground(runtime), 23, 30));
             panel.appendChild(boundText(fileSignal, SceneThemes.foreground(runtime), 14, 24));
+            panel.appendChild(statusCard());
             panel.appendChild(rule(SceneThemes.borderDefault(runtime)));
 
             SceneNode workspace = SceneNode.row(12);
@@ -309,21 +314,6 @@ public final class BlueprintPlacementScreen extends McScreenBridge {
             workspace.setFlexGrow(1);
             workspace.appendChild(spaceSummaryCard());
             SceneScrollContainer.attach(runtime, workspace, 2, 10, 0x00000000, 0, content -> {
-                content.appendChild(section("qz_architect.placement.section.blueprint"));
-                content.appendChild(readout(fileSignal));
-                content.appendChild(section("qz_architect.placement.section.preflight"));
-                content.appendChild(readout(ghostSummarySignal));
-                content.appendChild(section("qz_architect.placement.section.position"));
-                content.appendChild(readout(boundsSignal));
-                content.appendChild(boundText(sizeSignal, SceneThemes.foreground(runtime), 13, 22));
-                content.appendChild(BlueprintUi.text(
-                    runtime,
-                    ClientFeedback.describe("qz_architect.placement.ghost.legend"),
-                    SceneThemes.mutedForeground(runtime),
-                    12,
-                    30));
-                content.appendChild(BlueprintUi.boundText(
-                    runtime, ghostSummarySignal, SceneThemes.foreground(runtime), 12, 34));
                 content.appendChild(stepRow(
                     "qz_architect.placement.step.move", moveStepIndex, moveStepOptions));
                 content.appendChild(BlueprintUi.text(
@@ -334,22 +324,20 @@ public final class BlueprintPlacementScreen extends McScreenBridge {
                     18));
                 content.appendChild(movementButtons());
                 content.appendChild(sectionRule());
-                content.appendChild(section("qz_architect.placement.section.position"));
                 content.appendChild(section("qz_architect.placement.section.transform"));
                 content.appendChild(readout(poseSignal));
                 content.appendChild(transformButtons());
                 content.appendChild(section("qz_architect.placement.section.camera"));
+                mountCameraFollowToggle(content);
                 content.appendChild(readout(cameraSignal));
                 content.appendChild(stepRow(
                     "qz_architect.placement.step.angle", angleStepIndex, angleStepOptions));
                 content.appendChild(cameraButtons());
                 content.appendChild(sectionRule());
-                content.appendChild(section("qz_architect.placement.section.strategy"));
                 content.appendChild(section("qz_architect.placement.section.policy"));
                 mountForceToggle(content);
                 mountSkipToggle(content);
                 content.appendChild(policyHint());
-                content.appendChild(boundText(limitSignal, SceneThemes.foreground(runtime), 12, 18));
                 content.appendChild(section("qz_architect.placement.layer_order.title"));
                 SceneNode layerRow = SceneNode.row(8);
                 layerRow.setPreferredHeight(32);
@@ -361,20 +349,23 @@ public final class BlueprintPlacementScreen extends McScreenBridge {
                     layerDirection, java.util.Arrays.asList("− → +", "+ → −"), editableSignal,
                     index -> controller.setLayerOrder(layerAxis.get().intValue(), index == 1))));
                 content.appendChild(layerRow);
-                content.appendChild(section("qz_architect.placement.section.preflight"));
-                content.appendChild(section("qz_architect.placement.section.server"));
-                content.appendChild(BlueprintUi.text(
-                    runtime,
-                    ClientFeedback.describe("qz_architect.placement.detail.authority"),
-                    SceneThemes.mutedForeground(runtime),
-                    11,
-                    16));
-                // 失败行按容器宽折行（与进度行同口径，复用 BlueprintUi 既有能力，不新增抽象）：
-                // 载荷最长是"首码 + 阶段 + 坐标 + 两条 512 字节摘要"，固定行高 + 不换行会把尾部裁掉
-                SceneNode failure = boundText(failureSignal, SceneThemes.warningText(runtime), 12, 0);
-                content.appendChild(failure);
-                BlueprintUi.bindWrapping(runtime, content, failure);
-                content.appendChild(statusCard());
+                runtime.mount(content, SceneToggle.create(runtime, new SceneToggle.Props(
+                    diagnosticsSignal, Signal.create(ClientFeedback.describe("qz_architect.placement.diagnostics")),
+                    Signal.create(Boolean.TRUE), diagnosticsSignal::set)));
+                runtime.show(content, diagnosticsSignal, () -> {
+                    SceneNode detail = SceneNode.column(6);
+                    detail.setFillParentWidth(true);
+                    SceneNode legend = BlueprintUi.text(runtime,
+                        ClientFeedback.describe("qz_architect.placement.ghost.legend"),
+                        SceneThemes.mutedForeground(runtime), 12, 0);
+                    detail.appendChild(legend);
+                    BlueprintUi.bindWrapping(runtime, detail, legend);
+                    detail.appendChild(boundText(limitSignal, SceneThemes.mutedForeground(runtime), 12, 20));
+                    SceneNode failure = boundText(failureSignal, SceneThemes.warningText(runtime), 12, 0);
+                    detail.appendChild(failure);
+                    BlueprintUi.bindWrapping(runtime, detail, failure);
+                    return detail;
+                });
             });
             panel.appendChild(workspace);
 
@@ -595,32 +586,39 @@ public final class BlueprintPlacementScreen extends McScreenBridge {
         }
 
         private SceneNode transformButtons() {
+            // 操作列在最小面板宽度下仍需可点击：每个变换动作独占一行，避免固定宽度按钮被裁剪。
             SceneNode column = SceneNode.column(5);
-            column.setPreferredHeight(151);
-            SceneNode rotations = controlRow();
-            mountButton(rotations, "qz_architect.placement.transform.rotate_x", editableSignal,
-                new UiAction(UiAction.TRANSFORM, 0, 0, 0), 104);
-            mountButton(rotations, "qz_architect.placement.transform.rotate_y", editableSignal,
-                new UiAction(UiAction.TRANSFORM, 1, 0, 0), 104);
-            mountButton(rotations, "qz_architect.placement.transform.rotate_z", editableSignal,
-                new UiAction(UiAction.TRANSFORM, 2, 0, 0), 104);
-            column.appendChild(rotations);
-            SceneNode mirrors = controlRow();
-            mountButton(mirrors, "qz_architect.placement.transform.mirror_x", editableSignal,
-                new UiAction(UiAction.TRANSFORM, 3, 0, 0), 104);
-            mountButton(mirrors, "qz_architect.placement.transform.mirror_y", editableSignal,
-                new UiAction(UiAction.TRANSFORM, 4, 0, 0), 104);
-            mountButton(mirrors, "qz_architect.placement.transform.mirror_z", editableSignal,
-                new UiAction(UiAction.TRANSFORM, 5, 0, 0), 104);
-            column.appendChild(mirrors);
-            SceneNode reset = SceneNode.row(6);
-            reset.setPreferredHeight(34);
-            mountButton(reset, "qz_architect.placement.transform.reset", editableSignal,
-                new UiAction(UiAction.RESET_TRANSFORM, 0, 0, 0), 154);
-            mountButton(reset, "qz_architect.placement.transform.undo", undoEnabledSignal,
-                new UiAction(UiAction.UNDO, 0, 0, 0), 154);
-            column.appendChild(reset);
+            column.setPreferredHeight(307);
+            appendTransformButton(column, "qz_architect.placement.transform.rotate_x",
+                new UiAction(UiAction.TRANSFORM, 0, 0, 0));
+            appendTransformButton(column, "qz_architect.placement.transform.rotate_y",
+                new UiAction(UiAction.TRANSFORM, 1, 0, 0));
+            appendTransformButton(column, "qz_architect.placement.transform.rotate_z",
+                new UiAction(UiAction.TRANSFORM, 2, 0, 0));
+            appendTransformButton(column, "qz_architect.placement.transform.mirror_x",
+                new UiAction(UiAction.TRANSFORM, 3, 0, 0));
+            appendTransformButton(column, "qz_architect.placement.transform.mirror_y",
+                new UiAction(UiAction.TRANSFORM, 4, 0, 0));
+            appendTransformButton(column, "qz_architect.placement.transform.mirror_z",
+                new UiAction(UiAction.TRANSFORM, 5, 0, 0));
+            appendTransformButton(column, "qz_architect.placement.transform.reset",
+                new UiAction(UiAction.RESET_TRANSFORM, 0, 0, 0));
+            appendTransformButton(column, "qz_architect.placement.transform.undo",
+                new UiAction(UiAction.UNDO, 0, 0, 0), undoEnabledSignal);
             return column;
+        }
+
+        private void appendTransformButton(SceneNode parent, String key, UiAction action) {
+            appendTransformButton(parent, key, action, editableSignal);
+        }
+
+        private void appendTransformButton(
+            SceneNode parent, String key, UiAction action, Signal<Boolean> enabled) {
+            SceneNode row = SceneNode.row(0);
+            row.setFillParentWidth(true);
+            row.setPreferredHeight(34);
+            mountButton(row, key, enabled, action, -1);
+            parent.appendChild(row);
         }
 
         private static SceneNode controlRow() {
@@ -651,6 +649,25 @@ public final class BlueprintPlacementScreen extends McScreenBridge {
                 () -> Boolean.TRUE.equals(forceSignal.get()) ? warning.get() : normal.get(),
                 hint::setTextColor);
             return hint;
+        }
+
+        private void mountCameraFollowToggle(SceneNode parent) {
+            Signal<Boolean> follow = Signal.create(Boolean.valueOf(QzArchitectClientConfig.followPlacementCamera()));
+            runtime.bindComputed(() -> {
+                QzArchitectClientConfig.preferenceRevision().get();
+                return Boolean.valueOf(QzArchitectClientConfig.followPlacementCamera());
+            }, follow::set);
+            MountHandle handle = runtime.mount(parent, SceneToggle.create(runtime, new SceneToggle.Props(
+                follow,
+                Signal.create(ClientFeedback.describe("config.qz_architect.followPlacementCamera.label")),
+                editableSignal,
+                next -> {
+                    if (!QzArchitectClientConfig.setFollowPlacementCamera(Boolean.TRUE.equals(next))) {
+                        toast(true, ClientFeedback.describe("qz_architect.placement.preference_save_failed"));
+                    }
+                    follow.set(Boolean.valueOf(QzArchitectClientConfig.followPlacementCamera()));
+                })));
+            handle.getRoot().setPreferredHeight(30);
         }
 
         private void mountForceToggle(SceneNode parent) {
@@ -687,20 +704,32 @@ public final class BlueprintPlacementScreen extends McScreenBridge {
             card.setPercentWidth(34);
             card.setMinWidth(190);
             card.setMaxWidth(320);
-            card.setPadding(14);
-            BlueprintUi.bindSurface(runtime, card, SceneTheme.Role.GROUP);
-            card.appendChild(BlueprintUi.text(runtime, ClientFeedback.describe("qz_architect.placement.editor.preview"), SceneThemes.foreground(runtime), 16, 24));
-            card.appendChild(section("qz_architect.placement.section.blueprint"));
-            card.appendChild(readout(fileSignal));
-            card.appendChild(section("qz_architect.placement.section.position"));
-            card.appendChild(readout(boundsSignal));
-            card.appendChild(boundText(sizeSignal, SceneThemes.foreground(runtime), 13, 22));
-            card.appendChild(section("qz_architect.placement.section.preflight"));
-            card.appendChild(readout(ghostSummarySignal));
-            card.appendChild(BlueprintUi.text(runtime, ClientFeedback.describe("qz_architect.placement.ghost.legend"), SceneThemes.mutedForeground(runtime), 12, 46));
-            card.appendChild(section("qz_architect.placement.section.status"));
-            card.appendChild(statusCard());
+            card.setFillParentHeight(true);
+            SceneScrollContainer.attach(runtime, card, 10, 8, 0x00000000, 0, content -> {
+                content.appendChild(BlueprintUi.text(runtime, ClientFeedback.describe("qz_architect.placement.editor.preview"), SceneThemes.foreground(runtime), 16, 24));
+                content.appendChild(section("qz_architect.placement.section.position"));
+                content.appendChild(readout(boundsSignal));
+                content.appendChild(boundText(sizeSignal, SceneThemes.foreground(runtime), 13, 22));
+                content.appendChild(section("qz_architect.placement.section.preflight"));
+                content.appendChild(metric("qz_architect.placement.metric.total", totalCellsSignal, false));
+                content.appendChild(metric("qz_architect.placement.metric.occupied", occupiedCellsSignal, true));
+                content.appendChild(metric("qz_architect.placement.metric.unsupported", unsupportedCellsSignal, true));
+                content.appendChild(metric("qz_architect.placement.metric.unknown", unknownCellsSignal, true));
+            });
             return card;
+        }
+
+        private SceneNode metric(String key, Signal<String> count, boolean warning) {
+            SceneNode row = SceneNode.column(2);
+            row.setPadding(8);
+            row.setPreferredHeight(58);
+            row.setFillParentWidth(true);
+            BlueprintUi.bindSurface(runtime, row, SceneTheme.Role.GROUP);
+            row.appendChild(boundText(count, warning ? SceneThemes.warningText(runtime)
+                : SceneThemes.foreground(runtime), 19, 26));
+            row.appendChild(BlueprintUi.text(runtime, ClientFeedback.describe(key),
+                SceneThemes.mutedForeground(runtime), 11, 16));
+            return row;
         }
 
         private SceneNode actionButtons() {
@@ -756,18 +785,13 @@ public final class BlueprintPlacementScreen extends McScreenBridge {
 
         private SceneNode statusCard() {
             SceneNode card = SceneNode.column(4);
-            card.setPreferredHeight(58);
             card.setPadding(9);
             card.setHitTestable(false);
             BlueprintUi.bindSurface(runtime, card, SceneTheme.Role.GROUP);
-            card.appendChild(BlueprintUi.text(
-                runtime,
-                ClientFeedback.describe("qz_architect.placement.section.status"),
-                SceneThemes.foreground(runtime),
-                12,
-                16));
-            card.appendChild(boundText(statusSignal, SceneThemes.foreground(runtime), 13, 24));
-            card.appendChild(boundText(statusHintSignal, SceneThemes.warningText(runtime), 12, 30));
+            card.appendChild(boundText(statusSignal, SceneThemes.foreground(runtime), 16, 28));
+            SceneNode hint = boundText(statusHintSignal, SceneThemes.warningText(runtime), 12, 0);
+            card.appendChild(hint);
+            BlueprintUi.bindWrapping(runtime, card, hint);
             return card;
         }
 
@@ -828,8 +852,10 @@ public final class BlueprintPlacementScreen extends McScreenBridge {
                 SceneButtonVariant.STANDARD)));
             if (width > 0) {
                 handle.getRoot().setPreferredWidth(width);
-            } else {
+            } else if (width == 0) {
                 handle.getRoot().setPercentWidth(47);
+            } else {
+                handle.getRoot().setFillParentWidth(true);
             }
             handle.getRoot().setPreferredHeight(34);
         }
@@ -844,12 +870,10 @@ public final class BlueprintPlacementScreen extends McScreenBridge {
                 return;
             }
             lastGhostStats = stats;
-            ghostSummarySignal.set(ClientFeedback.describe(
-                "qz_architect.placement.ghost.summary",
-                Long.valueOf(stats.getTotalCells()),
-                Long.valueOf(stats.getOccupiedCells()),
-                Long.valueOf(stats.getUnsupportedCells()),
-                Long.valueOf(stats.getUnknownCells())));
+            totalCellsSignal.set(Long.toString(stats.getTotalCells()));
+            occupiedCellsSignal.set(Long.toString(stats.getOccupiedCells()));
+            unsupportedCellsSignal.set(Long.toString(stats.getUnsupportedCells()));
+            unknownCellsSignal.set(Long.toString(stats.getUnknownCells()));
         }
 
         /**
@@ -865,7 +889,11 @@ public final class BlueprintPlacementScreen extends McScreenBridge {
         void updateServerReadouts(ClientBlueprintPlacementController controller) {
             // 只剩"这次提交失败在哪一格"：投影列表与建造进度归投影面板（它有自己的入口），
             // 会话面板的读数不该跟着服务端投影表走
-            setIfChanged(failureSignal, PlacementFailureText.describe(controller.getLastFailureDetail()));
+            String detail = PlacementFailureText.describe(controller.getLastFailureDetail());
+            if (!detail.equals(failureSignal.get()) && controller.getLastFailureDetail() != null) {
+                diagnosticsSignal.set(Boolean.TRUE);
+            }
+            setIfChanged(failureSignal, detail);
         }
 
         private static void setIfChanged(Signal<String> signal, String text) {

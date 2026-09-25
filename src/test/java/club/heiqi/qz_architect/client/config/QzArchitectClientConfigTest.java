@@ -49,6 +49,8 @@ public class QzArchitectClientConfigTest {
         "  defaultMoveStep: 99",
         "  defaultAngleStep: 4.5",
         "  showCaptureHud: true",
+        "  followPlacementCamera: true",
+        "  blueprintOutlineWidth: 3",
         "  showToasts: false",
         "  welcomeShown: false",
         "  maxBlueprintBytes: 8.388608E6",
@@ -176,6 +178,22 @@ public class QzArchitectClientConfigTest {
         assertEquals(2, QzArchitectClientConfig.shardRetryPolicy().maxAttempts());
         assertEquals(0L, QzArchitectClientConfig.shardRetryPolicy().backoffBaseMillis());
         assertEquals("退避基数 0 表示立即重试", 0L, QzArchitectClientConfig.shardRetryPolicy().delayMillis(3));
+    }
+
+    @Test
+    public void fPlacementPreferencesPersistAndRejectInvalidWidths() throws Exception {
+        assertTrue(QzArchitectClientConfig.followPlacementCamera());
+        assertEquals(3, QzArchitectClientConfig.blueprintOutlineWidth());
+        assertTrue(QzArchitectClientConfig.setFollowPlacementCamera(false));
+        assertFalse(QzArchitectClientConfig.followPlacementCamera());
+        assertFalse(Config.load(clientYaml()).get(path(QzArchitectClientConfigSchema.FOLLOW_PLACEMENT_CAMERA)).asBoolean());
+        assertTrue(save(QzArchitectClientConfigSchema.BLUEPRINT_OUTLINE_WIDTH, 1));
+        assertEquals(1, QzArchitectClientConfig.blueprintOutlineWidth());
+        assertTrue(save(QzArchitectClientConfigSchema.BLUEPRINT_OUTLINE_WIDTH, 8));
+        assertEquals(8, QzArchitectClientConfig.blueprintOutlineWidth());
+        assertFalse(save(QzArchitectClientConfigSchema.BLUEPRINT_OUTLINE_WIDTH, 0));
+        assertFalse(save(QzArchitectClientConfigSchema.BLUEPRINT_OUTLINE_WIDTH, 9));
+        assertEquals(8, QzArchitectClientConfig.blueprintOutlineWidth());
     }
 
     /** 走配置页同款草稿保存；返回是否成功（不抛异常）。 */

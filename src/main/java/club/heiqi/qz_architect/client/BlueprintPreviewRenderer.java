@@ -6,6 +6,8 @@ import org.lwjgl.opengl.GL11;
 
 import club.heiqi.qz_architect.QzArchitect;
 import club.heiqi.qz_architect.client.capture.CaptureRegion;
+import club.heiqi.qz_architect.client.config.QzArchitectClientConfig;
+import club.heiqi.qz_architect.blueprint.model.StateValue;
 import club.heiqi.qz_architect.client.placement.ClientPlacementSession;
 import club.heiqi.qz_architect.client.placement.PlacementGhostPreview;
 import club.heiqi.qz_architect.client.placement.ProjectionVisibility;
@@ -84,6 +86,14 @@ public final class BlueprintPreviewRenderer {
             return;
         }
         Minecraft minecraft = Minecraft.getMinecraft();
+        if (minecraft == null || minecraft.theWorld == null
+            || !placementController.hasPreviewFor(minecraft.theWorld)) {
+            scanSession = null;
+            scanElapsedNanos = 0L;
+            scanLastNanos = 0L;
+        } else if (minecraft.isGamePaused() || controller.hasPreviewFor(minecraft.theWorld)) {
+            scanLastNanos = 0L;
+        }
         PlacementGhostPreview preview = ensureGhostPreview();
         if (preview != null && minecraft != null && minecraft.theWorld != null
             && placementController.hasPreviewFor(minecraft.theWorld)) {
@@ -138,7 +148,7 @@ public final class BlueprintPreviewRenderer {
                         failGhostPreview(failure);
                     }
                 }
-                renderShell(bounds.minX(), bounds.minY(), bounds.minZ(), bounds.maxX(), bounds.maxY(), bounds.maxZ());
+                renderPlacementShell(bounds, placementController.getSession());
             }
         }
         // 已放置投影的框与"当前会话"无关：提交成功后会话就结束了，而投影留在世界里。
@@ -174,7 +184,7 @@ public final class BlueprintPreviewRenderer {
             float[] color = boxColor(readout.getState());
             renderBox(
                 box.getMinX(), box.getMinY(), box.getMinZ(), box.getMaxX(), box.getMaxY(), box.getMaxZ(),
-                color[0], color[1], color[2], false);
+                color[0], color[1], color[2], false, 2.0F);
         }
     }
 
@@ -237,9 +247,93 @@ public final class BlueprintPreviewRenderer {
         return texture == null ? 0 : texture.getGlTextureId();
     }
 
+    private ClientPlacementSession scanSession;
+    private long scanLastNanos;
+    private long scanElapsedNanos;
+    private static final long SCAN_PERIOD_NANOS = 2_400_000_000L;
+
+    private void renderPlacementShell(RegionBounds bounds, ClientPlacementSession session) {
+        renderBox(bounds.minX(), bounds.minY(), bounds.minZ(), bounds.maxX(), bounds.maxY(), bounds.maxZ(),
+            RED, GREEN, BLUE, true, (float) QzArchitectClientConfig.blueprintOutlineWidth());
+        if (session == null) return;
+        long now = System.nanoTime();
+        if (scanSession != session) {
+            scanSession = session;
+            scanElapsedNanos = 0L;
+            scanLastNanos = 0L;
+        }
+        // 只累计连续可见帧；暂停、退出和停止绘制后不补播消失期间的时间。
+        long delta = now - scanLastNanos;
+        if (scanLastNanos != 0L && delta >= 0L && delta < 250_000_000L
+            && !Minecraft.getMinecraft().isGamePaused()) {
+            scanElapsedNanos = (scanElapsedNanos + delta) % SCAN_PERIOD_NANOS;
+        }
+        scanLastNanos = now;
+        renderScanPlane(bounds, session, (double) scanElapsedNanos / SCAN_PERIOD_NANOS);
+    }
+
+    /** 局部前向采用 NORTH；扫描面沿当前姿态映射后的方向，从后侧向前侧循环。 */
+    private static void renderScanPlane(RegionBounds bounds, ClientPlacementSession session, double phase) {
+        StateValue.Direction direction = session.getTransform().transformDirection(StateValue.Direction.NORTH);
+        int axis = direction == StateValue.Direction.EAST || direction == StateValue.Direction.WEST ? 0
+            : direction == StateValue.Direction.UP || direction == StateValue.Direction.DOWN ? 1 : 2;
+        boolean positive = direction == StateValue.Direction.EAST || direction == StateValue.Direction.UP
+            || direction == StateValue.Direction.SOUTH;
+        double minX = bounds.minX() - RenderManager.renderPosX;
+        double minY = bounds.minY() - RenderManager.renderPosY;
+        double minZ = bounds.minZ() - RenderManager.renderPosZ;
+        double maxX = bounds.maxX() + 1.0D - RenderManager.renderPosX;
+        double maxY = bounds.maxY() + 1.0D - RenderManager.renderPosY;
+        double maxZ = bounds.maxZ() + 1.0D - RenderManager.renderPosZ;
+        double t = positive ? phase : 1.0D - phase;
+        if (axis == 0) minX = maxX = minX + (maxX - minX) * t;
+        else if (axis == 1) minY = maxY = minY + (maxY - minY) * t;
+        else minZ = maxZ = minZ + (maxZ - minZ) * t;
+        GL11.glPushAttrib(GL11.GL_ALL_ATTRIB_BITS);
+        try {
+            GL11.glDisable(GL11.GL_TEXTURE_2D);
+            GL11.glDisable(GL11.GL_LIGHTING);
+            GL11.glDisable(GL11.GL_DEPTH_TEST);
+            GL11.glDisable(GL11.GL_CULL_FACE);
+            GL11.glDisable(GL11.GL_ALPHA_TEST);
+            GL11.glDisable(GL11.GL_FOG);
+            GL11.glEnable(GL11.GL_BLEND);
+            GL11.glBlendFunc(GL11.GL_SRC_ALPHA, GL11.GL_ONE_MINUS_SRC_ALPHA);
+            GL11.glDepthMask(false);
+            GL11.glLineWidth((float) QzArchitectClientConfig.blueprintOutlineWidth());
+            GL11.glColor4f(RED, GREEN, BLUE, 0.12F);
+            GL11.glBegin(GL11.GL_QUADS);
+            scanVertices(axis, minX, minY, minZ, maxX, maxY, maxZ);
+            GL11.glEnd();
+            GL11.glColor4f(RED, GREEN, BLUE, 0.85F);
+            GL11.glBegin(GL11.GL_LINE_LOOP);
+            scanVertices(axis, minX, minY, minZ, maxX, maxY, maxZ);
+            GL11.glEnd();
+        } finally {
+            GL11.glPopAttrib();
+        }
+    }
+
+    private static void scanVertices(int axis, double x0, double y0, double z0, double x1, double y1, double z1) {
+        GL11.glVertex3d(x0, y0, z0);
+        if (axis == 0) {
+            GL11.glVertex3d(x0, y1, z0);
+            GL11.glVertex3d(x0, y1, z1);
+            GL11.glVertex3d(x0, y0, z1);
+        } else if (axis == 1) {
+            GL11.glVertex3d(x1, y0, z0);
+            GL11.glVertex3d(x1, y0, z1);
+            GL11.glVertex3d(x0, y0, z1);
+        } else {
+            GL11.glVertex3d(x1, y0, z0);
+            GL11.glVertex3d(x1, y1, z0);
+            GL11.glVertex3d(x0, y1, z0);
+        }
+    }
+
     /** 本地会话（还没交付的那一份）的外壳：默认色，铺面 + 描边。 */
     private static void renderShell(int worldMinX, int worldMinY, int worldMinZ, int worldMaxX, int worldMaxY, int worldMaxZ) {
-        renderBox(worldMinX, worldMinY, worldMinZ, worldMaxX, worldMaxY, worldMaxZ, RED, GREEN, BLUE, true);
+        renderBox(worldMinX, worldMinY, worldMinZ, worldMaxX, worldMaxY, worldMaxZ, RED, GREEN, BLUE, true, 2.0F);
     }
 
     /**
@@ -257,7 +351,8 @@ public final class BlueprintPreviewRenderer {
         float red,
         float green,
         float blue,
-        boolean fill) {
+        boolean fill,
+        float lineWidth) {
         double minX = (double) worldMinX - RenderManager.renderPosX;
         double minY = (double) worldMinY - RenderManager.renderPosY;
         double minZ = (double) worldMinZ - RenderManager.renderPosZ;
@@ -281,7 +376,7 @@ public final class BlueprintPreviewRenderer {
                     GL11.glEnable(GL11.GL_BLEND);
                     GL11.glBlendFunc(GL11.GL_SRC_ALPHA, GL11.GL_ONE_MINUS_SRC_ALPHA);
                     GL11.glDepthMask(false);
-                    GL11.glLineWidth(2.0F);
+                    GL11.glLineWidth(lineWidth);
 
                     if (fill) {
                         drawFaces(minX, minY, minZ, maxX, maxY, maxZ, red, green, blue);

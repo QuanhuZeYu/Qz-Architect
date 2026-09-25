@@ -56,6 +56,8 @@ public final class QzArchitectClientConfig {
     private static volatile ConfigManager manager;
     private static volatile File yamlFile;
 
+    private static volatile boolean followPlacementCamera = true;
+    private static volatile int blueprintOutlineWidth = QzArchitectClientConfigSchema.DEFAULT_OUTLINE_WIDTH;
     private static volatile boolean showCaptureHud = QzArchitectClientConfigSchema.DEFAULT_SHOW_CAPTURE_HUD;
     private static volatile boolean showToasts = QzArchitectClientConfigSchema.DEFAULT_SHOW_TOASTS;
     private static volatile boolean welcomeShown = QzArchitectClientConfigSchema.DEFAULT_WELCOME_SHOWN;
@@ -148,6 +150,31 @@ public final class QzArchitectClientConfig {
      */
     public static ReadableSignal<Integer> preferenceRevision() {
         return REVISION;
+    }
+
+    public static boolean followPlacementCamera() {
+        return followPlacementCamera;
+    }
+
+    public static int blueprintOutlineWidth() {
+        return blueprintOutlineWidth;
+    }
+
+    /** 保存成功才改变运行态，写盘失败保持原值。 */
+    public static boolean setFollowPlacementCamera(boolean enabled) {
+        ConfigManager current = manager;
+        if (current == null) {
+            return false;
+        }
+        try {
+            DraftBuffer draft = current.openDraft();
+            draft.setDraft(QzArchitectClientConfigSchema.path(
+                QzArchitectClientConfigSchema.FOLLOW_PLACEMENT_CAMERA), Boolean.valueOf(enabled));
+            return current.save(draft).isSuccess();
+        } catch (RuntimeException failure) {
+            QzArchitect.LOG.warn("Could not persist placement camera preference", failure);
+            return false;
+        }
     }
 
     /** @return 捕获状态 HUD 是否显示（读不到回落内置默认） */
@@ -259,6 +286,11 @@ public final class QzArchitectClientConfig {
         if (current == null) {
             return;
         }
+        followPlacementCamera = booleanOrDefault(current,
+            QzArchitectClientConfigSchema.FOLLOW_PLACEMENT_CAMERA, true);
+        blueprintOutlineWidth = intOrDefault(QzArchitectClientConfigSchema.BLUEPRINT_OUTLINE_WIDTH,
+            QzArchitectClientConfigSchema.MIN_OUTLINE_WIDTH, QzArchitectClientConfigSchema.MAX_OUTLINE_WIDTH,
+            QzArchitectClientConfigSchema.DEFAULT_OUTLINE_WIDTH);
         showCaptureHud = booleanOrDefault(current, QzArchitectClientConfigSchema.SHOW_CAPTURE_HUD,
                 QzArchitectClientConfigSchema.DEFAULT_SHOW_CAPTURE_HUD);
         showToasts = booleanOrDefault(current, QzArchitectClientConfigSchema.SHOW_TOASTS,

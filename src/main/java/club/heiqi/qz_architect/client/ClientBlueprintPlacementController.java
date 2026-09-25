@@ -1539,7 +1539,8 @@ public final class ClientBlueprintPlacementController {
             applyWorldModeInput();
             return;
         }
-        if (placementScreen != null && minecraft.currentScreen == placementScreen) {
+        if (placementScreen != null && minecraft.currentScreen == placementScreen
+            && QzArchitectClientConfig.followPlacementCamera()) {
             CameraAngles angles = session.lookAt(
                 minecraft.thePlayer.posX,
                 minecraft.thePlayer.posY + minecraft.thePlayer.getEyeHeight(),

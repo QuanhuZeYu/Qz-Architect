@@ -12,7 +12,7 @@ import club.heiqi.qz_architect.client.placement.ClientPlacementSession;
 /**
  * Qz-Architect 客户端偏好 Schema（纯配置层，零 MC / LWJGL / UILib UI 依赖）。
  *
- * <p>9 个键同属 {@value #SECTION} 区块，全路径为 {@code client.<key>}。落点是<b>独立文件</b>
+ * <p>配置键同属 {@value #SECTION} 区块，全路径为 {@code client.<key>}。落点是<b>独立文件</b>
  * {@code config/qz_architect_client.yaml}，与承载 13 项服务端解码限额的 {@code config/qz_architect.yaml}
  * 分开存储：配置页的保存是「整份草稿写回本文件」，若两个区块同文件，客户端界面的一次保存就会重写服务端
  * 限额文件，既与「运维写入口只有指令 /qz_architect config」的既有契约冲突，也会在联机客户端上把本地那份
@@ -40,6 +40,12 @@ public final class QzArchitectClientConfigSchema {
 
     /** 放置面板移动步长的默认档位键。 */
     public static final String DEFAULT_MOVE_STEP = "defaultMoveStep";
+    /** 面板视角随动与蓝图包围盒线宽（像素）。 */
+    public static final String FOLLOW_PLACEMENT_CAMERA = "followPlacementCamera";
+    public static final String BLUEPRINT_OUTLINE_WIDTH = "blueprintOutlineWidth";
+    public static final int DEFAULT_OUTLINE_WIDTH = 3;
+    public static final int MIN_OUTLINE_WIDTH = 1;
+    public static final int MAX_OUTLINE_WIDTH = 8;
     /** 放置面板视角步长的默认档位键。 */
     public static final String DEFAULT_ANGLE_STEP = "defaultAngleStep";
     /** 捕获状态 HUD 开关键。 */
@@ -127,8 +133,10 @@ public final class QzArchitectClientConfigSchema {
     public static final List<String> ANGLE_STEP_LADDER =
         Collections.unmodifiableList(Arrays.asList("5", "45", "90"));
 
-    /** 9 个键名（保序）；{@link #paths()} 与代理渲染器的覆盖集合以此为准。 */
+    /** 配置键名（保序）；{@link #paths()} 与代理渲染器的覆盖集合以此为准。 */
     private static final List<String> KEYS = Collections.unmodifiableList(Arrays.asList(
+        FOLLOW_PLACEMENT_CAMERA,
+        BLUEPRINT_OUTLINE_WIDTH,
         DEFAULT_MOVE_STEP,
         DEFAULT_ANGLE_STEP,
         SHOW_CAPTURE_HUD,
@@ -155,6 +163,17 @@ public final class QzArchitectClientConfigSchema {
             .title("Qz Architect 客户端偏好")
             .section(SECTION)
                 .title("客户端")
+                .bool(FOLLOW_PLACEMENT_CAMERA)
+                    .defaultValue(Boolean.TRUE)
+                    .label(FOLLOW_PLACEMENT_CAMERA)
+                    .helper("打开投影放置面板时，视角跟随蓝图中心")
+                    .build()
+                .integer(BLUEPRINT_OUTLINE_WIDTH)
+                    .defaultValue(Long.valueOf(DEFAULT_OUTLINE_WIDTH))
+                    .range(MIN_OUTLINE_WIDTH, MAX_OUTLINE_WIDTH)
+                    .label(BLUEPRINT_OUTLINE_WIDTH)
+                    .helper("蓝图包围盒与扫描线的宽度（像素）")
+                    .build()
                 .integer(DEFAULT_MOVE_STEP)
                     .defaultValue(Long.valueOf(DEFAULT_MOVE_STEP_VALUE))
                     .range(MIN_MOVE_STEP, MAX_MOVE_STEP)
@@ -220,7 +239,7 @@ public final class QzArchitectClientConfigSchema {
     }
 
     /**
-     * 9 个键的全路径（保序，{@code client.<key>}）。
+     * 配置键的全路径（保序，{@code client.<key>}）。
      *
      * @return 不可变全路径列表
      */
@@ -235,7 +254,7 @@ public final class QzArchitectClientConfigSchema {
     /**
      * 键名转全路径。
      *
-     * @param key 9 个键之一
+     * @param key 配置键之一
      * @return {@code client.<key>}
      */
     public static String path(String key) {
