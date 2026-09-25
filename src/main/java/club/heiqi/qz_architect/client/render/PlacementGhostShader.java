@@ -33,6 +33,8 @@ public final class PlacementGhostShader {
     private final int stateTint;
     private final int scanColor;
     private Throwable failure;
+    private boolean disabled;
+    private boolean disposed;
 
     private PlacementGhostShader(
         int program,
@@ -114,7 +116,7 @@ public final class PlacementGhostShader {
     }
 
     public boolean isUsable() {
-        return program != 0;
+        return program != 0 && !disabled;
     }
 
     public Throwable failure() {
@@ -165,7 +167,18 @@ public final class PlacementGhostShader {
         if (isUsable()) GL20.glUniform4f(scanColor, red, green, blue, alpha);
     }
 
+    /** 禁用当前 program，让 renderer 在本帧改用 fixed-function。 */
+    public void disable(Throwable failure) {
+        disabled = true;
+        this.failure = failure;
+    }
+
     public void dispose() {
+        if (disposed) {
+            return;
+        }
+        disposed = true;
+        disabled = true;
         if (program != 0) {
             GL20.glDeleteProgram(program);
         }

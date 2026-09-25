@@ -15,6 +15,7 @@ import club.heiqi.qz_architect.client.render.PlacementGhostShader;
 import club.heiqi.qz_architect.client.render.PlacementScanContext;
 import club.heiqi.qz_architect.client.placement.ProjectionVisibility;
 import club.heiqi.qz_architect.blueprint.placement.RegionBounds;
+import club.heiqi.qz_architect.blueprint.transform.OrthogonalTransform;
 import club.heiqi.qz_architect.blueprint.model.Blueprint;
 import club.heiqi.qz_architect.blueprint.projection.ProjectionState;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.ProjectionBox;
@@ -96,6 +97,7 @@ public final class BlueprintPreviewRenderer {
             || !placementController.hasPreviewFor(minecraft.theWorld)) {
             scanSession = null;
             scanBounds = null;
+            scanTransform = null;
             scanContext = null;
             scanElapsedNanos = 0L;
             scanLastNanos = 0L;
@@ -154,12 +156,7 @@ public final class BlueprintPreviewRenderer {
                 if (preview != null) {
                     try {
                         preview.compileUntil(System.nanoTime() + GHOST_COMPILE_BUDGET_NANOS);
-                        preview.render(
-                            RenderManager.renderPosX,
-                            RenderManager.renderPosY,
-                            RenderManager.renderPosZ,
-                            blockAtlasTexture(minecraft),
-                            ghostRenderContext(minecraft, bounds, session));
+                        renderGhostPreview(preview, minecraft, bounds, session);
                     } catch (RuntimeException | LinkageError failure) {
                         failGhostPreview(failure);
                     }
@@ -238,6 +235,47 @@ public final class BlueprintPreviewRenderer {
         return ghostPreview;
     }
 
+    private void renderGhostPreview(
+        PlacementGhostPreview preview,
+        Minecraft minecraft,
+        RegionBounds bounds,
+        ClientPlacementSession session) {
+        int atlasTexture = blockAtlasTexture(minecraft);
+        GhostRenderContext context = ghostRenderContext(minecraft, bounds, session);
+        try {
+            preview.render(
+                RenderManager.renderPosX,
+                RenderManager.renderPosY,
+                RenderManager.renderPosZ,
+                atlasTexture,
+                context);
+        } catch (RuntimeException | LinkageError shaderFailure) {
+            PlacementGhostShader shader = context.shader();
+            if (shader == null) {
+                throw shaderFailure;
+            }
+            shader.disable(shaderFailure);
+            QzArchitect.LOG.warn("Blueprint ghost shader failed at runtime; retrying with fixed-function rendering", shaderFailure);
+            try {
+                preview.render(
+                    RenderManager.renderPosX,
+                    RenderManager.renderPosY,
+                    RenderManager.renderPosZ,
+                    atlasTexture,
+                    GhostRenderContext.fixedFunction());
+            } catch (RuntimeException | LinkageError fallbackFailure) {
+                fallbackFailure.addSuppressed(shaderFailure);
+                throw fallbackFailure;
+            } finally {
+                try {
+                    shader.dispose();
+                } catch (RuntimeException | LinkageError disposeFailure) {
+                    QzArchitect.LOG.warn("Unable to release the failed blueprint ghost shader", disposeFailure);
+                }
+            }
+        }
+    }
+
     private void failGhostPreview(Throwable failure) {
         failedGhostSession = placementController.getSession();
         failedGhostBlueprint = failedGhostSession == null ? null : failedGhostSession.getBlueprint();
@@ -295,6 +333,7 @@ public final class BlueprintPreviewRenderer {
 
     private ClientPlacementSession scanSession;
     private RegionBounds scanBounds;
+    private OrthogonalTransform scanTransform;
     private PlacementScanContext scanContext;
     private long scanLastNanos;
     private long scanElapsedNanos;
@@ -306,9 +345,11 @@ public final class BlueprintPreviewRenderer {
             RED, GREEN, BLUE, true, (float) QzArchitectClientConfig.blueprintOutlineWidth());
         if (session == null) return;
         long now = System.nanoTime();
-        if (scanSession != session || !bounds.equals(scanBounds)) {
+        OrthogonalTransform transform = session.getTransform();
+        if (scanSession != session || !bounds.equals(scanBounds) || !transform.equals(scanTransform)) {
             scanSession = session;
             scanBounds = bounds;
+            scanTransform = transform;
             scanContext = PlacementScanContext.from(session);
             scanElapsedNanos = 0L;
             scanLastNanos = 0L;
