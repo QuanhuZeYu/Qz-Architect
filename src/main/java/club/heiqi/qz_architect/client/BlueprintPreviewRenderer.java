@@ -257,6 +257,8 @@ public final class BlueprintPreviewRenderer {
             shader.disable(shaderFailure);
             QzArchitect.LOG.warn("Blueprint ghost shader failed at runtime; retrying with fixed-function rendering", shaderFailure);
             try {
+                // 后端恢复 program 自身也可能失败；先解绑，避免重试结束时重新绑定失败 program。
+                shader.unbind();
                 preview.render(
                     RenderManager.renderPosX,
                     RenderManager.renderPosY,

@@ -7,6 +7,7 @@ import org.lwjgl.BufferUtils;
 import org.lwjgl.opengl.GL11;
 import org.lwjgl.opengl.GL13;
 import org.lwjgl.opengl.GL20;
+import org.lwjgl.opengl.GLContext;
 
 import club.heiqi.qz_architect.blueprint.ghost.GhostFrustum;
 import club.heiqi.qz_architect.blueprint.ghost.GhostMesh;
@@ -120,9 +121,12 @@ public final class DirectGlGhostBackend {
         GL11.glPushAttrib(GL11.GL_ALL_ATTRIB_BITS);
         try {
             int activeTexture = GL11.glGetInteger(GL13.GL_ACTIVE_TEXTURE);
-            int previousProgram = GL11.glGetInteger(GL20.GL_CURRENT_PROGRAM);
+            boolean supportsPrograms = GLContext.getCapabilities().OpenGL20;
+            int previousProgram = supportsPrograms ? GL11.glGetInteger(GL20.GL_CURRENT_PROGRAM) : 0;
             PlacementGhostShader shader = context == null ? null : context.shader();
             try {
+                // program 不属于 attrib 栈；固定管线和冲突线框必须显式选择 program 0。
+                if (supportsPrograms) GL20.glUseProgram(0);
                 GL11.glMatrixMode(GL11.GL_MODELVIEW);
                 GL13.glActiveTexture(GL13.GL_TEXTURE0);
                 GL11.glDisable(GL11.GL_LIGHTING);
@@ -165,7 +169,6 @@ public final class DirectGlGhostBackend {
                     renderLayer(MODEL, modelGeneration, visibleCount, 1.0F, 1.0F, 1.0F, 1.0F, context);
                     if (shader != null) shader.unbind();
                 }
-                if (shader != null) GL20.glUseProgram(previousProgram);
 
                 GL11.glDepthFunc(GL11.GL_LEQUAL);
                 GL11.glDisable(GL11.GL_TEXTURE_2D);
@@ -178,10 +181,13 @@ public final class DirectGlGhostBackend {
                 renderLayer(UNKNOWN, conflictGeneration, visibleCount, 1.0F, 0.85F, 0.0F, 0.8F, null);
             } finally {
                 try {
-                    if (shader != null) GL20.glUseProgram(previousProgram);
-                    GL13.glActiveTexture(activeTexture);
+                    if (supportsPrograms) GL20.glUseProgram(previousProgram);
                 } finally {
-                    GL11.glMatrixMode(matrixMode);
+                    try {
+                        GL13.glActiveTexture(activeTexture);
+                    } finally {
+                        GL11.glMatrixMode(matrixMode);
+                    }
                 }
             }
         } finally {

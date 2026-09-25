@@ -6,6 +6,7 @@ import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
 
+import org.lwjgl.opengl.GL11;
 import org.lwjgl.opengl.GL20;
 
 import cpw.mods.fml.relauncher.Side;
@@ -130,7 +131,8 @@ public final class PlacementGhostShader {
     }
 
     public void unbind() {
-        if (isUsable()) {
+        // 禁用只阻止再次使用，失败 program 仍可能绑定；降级前必须能解绑。
+        if (program != 0) {
             GL20.glUseProgram(0);
         }
     }
@@ -177,11 +179,15 @@ public final class PlacementGhostShader {
         if (disposed) {
             return;
         }
-        disposed = true;
         disabled = true;
         if (program != 0) {
+            // 删除仍绑定的 program 只会延迟释放；失败时保留可重试状态。
+            if (GL11.glGetInteger(GL20.GL_CURRENT_PROGRAM) == program) {
+                GL20.glUseProgram(0);
+            }
             GL20.glDeleteProgram(program);
         }
+        disposed = true;
     }
 
     private static int compileShader(int type, String source) {

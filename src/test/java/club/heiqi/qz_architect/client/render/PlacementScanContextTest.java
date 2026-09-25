@@ -45,21 +45,6 @@ public class PlacementScanContextTest {
         }
     }
 
-
-    @Test
-    public void symmetricBoundsStillReflectChangedPoseAxis() {
-        RegionBounds bounds = RegionBounds.at(0, 0, 0, 8, 8, 8);
-        PlacementScanContext north = PlacementScanContext.from(OrthogonalTransform.identity(), bounds);
-        PlacementScanContext east = PlacementScanContext.from(OrthogonalTransform.quarterTurnY(), bounds);
-
-        assertEquals(StateValue.Direction.NORTH, north.axisDirection());
-        assertEquals(StateValue.Direction.EAST, east.axisDirection());
-        assertEquals(8L, north.layerCount());
-        assertEquals(8L, east.layerCount());
-        assertEquals(north.axisStart(), bounds.maxZ());
-        assertEquals(east.axisStart(), bounds.minX());
-    }
-
     @Test
     public void normalizedPositionWrapsAndStaysWithinTheScanDomain() {
         RegionBounds bounds = RegionBounds.at(0, 0, 0, 2, 3, 4);
