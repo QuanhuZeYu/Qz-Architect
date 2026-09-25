@@ -17,6 +17,7 @@ import club.heiqi.qz_architect.blueprint.placement.RegionBounds;
 import club.heiqi.qz_architect.blueprint.placement.PlacementScope;
 import club.heiqi.qz_architect.blueprint.placement.ScopedCellRanges;
 import club.heiqi.qz_architect.client.render.DirectGlGhostBackend;
+import club.heiqi.qz_architect.client.render.GhostRenderContext;
 import club.heiqi.qz_architect.integration.minecraft.client.ClientGhostModels;
 import cpw.mods.fml.relauncher.Side;
 import cpw.mods.fml.relauncher.SideOnly;
@@ -212,10 +213,14 @@ public final class PlacementGhostPreview {
     }
 
     public void render(double renderX, double renderY, double renderZ, int atlasTexture) {
+        render(renderX, renderY, renderZ, atlasTexture, GhostRenderContext.fixedFunction());
+    }
+
+    public void render(double renderX, double renderY, double renderZ, int atlasTexture, GhostRenderContext context) {
         syncOrigin();
         syncScope();
         backend.render(header, originX, originY, originZ, renderX, renderY, renderZ,
-            atlasTexture, session.isForce(), modelGeneration, conflictGeneration);
+            atlasTexture, session.isForce(), context, modelGeneration, conflictGeneration);
     }
 
     public void invalidateModels() {

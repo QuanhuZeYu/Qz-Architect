@@ -6,7 +6,7 @@ import java.util.BitSet;
 import org.lwjgl.BufferUtils;
 import org.lwjgl.opengl.GL11;
 import org.lwjgl.opengl.GL13;
-import org.lwjgl.opengl.GL14;
+import org.lwjgl.opengl.GL20;
 
 import club.heiqi.qz_architect.blueprint.ghost.GhostFrustum;
 import club.heiqi.qz_architect.blueprint.ghost.GhostMesh;
@@ -34,7 +34,6 @@ public final class DirectGlGhostBackend {
         0, 0, 0, 1
     };
 
-    private static final float OCCLUDED_ALPHA = 0.025F;
 
     /** 只收集已有 GPU 几何的 cell；列表替换/释放同步更新，不缓存相机或资源状态。 */
     private final BitSet drawableCells = new BitSet();
@@ -88,6 +87,23 @@ public final class DirectGlGhostBackend {
         boolean force,
         long modelGeneration,
         long conflictGeneration) {
+        render(header, originX, originY, originZ, renderX, renderY, renderZ, atlasTexture, force,
+            GhostRenderContext.fixedFunction(), modelGeneration, conflictGeneration);
+    }
+
+    public void render(
+        BlueprintHeader header,
+        int originX,
+        int originY,
+        int originZ,
+        double renderX,
+        double renderY,
+        double renderZ,
+        int atlasTexture,
+        boolean force,
+        GhostRenderContext context,
+        long modelGeneration,
+        long conflictGeneration) {
         modelViewBuffer.clear();
         projectionBuffer.clear();
         GL11.glGetFloat(GL11.GL_MODELVIEW_MATRIX, modelViewBuffer);
@@ -104,6 +120,8 @@ public final class DirectGlGhostBackend {
         GL11.glPushAttrib(GL11.GL_ALL_ATTRIB_BITS);
         try {
             int activeTexture = GL11.glGetInteger(GL13.GL_ACTIVE_TEXTURE);
+            int previousProgram = GL11.glGetInteger(GL20.GL_CURRENT_PROGRAM);
+            PlacementGhostShader shader = context == null ? null : context.shader();
             try {
                 GL11.glMatrixMode(GL11.GL_MODELVIEW);
                 GL13.glActiveTexture(GL13.GL_TEXTURE0);
@@ -124,36 +142,43 @@ public final class DirectGlGhostBackend {
                     GL11.glEnable(GL11.GL_TEXTURE_2D);
                     GL11.glBindTexture(GL11.GL_TEXTURE_2D, atlasTexture);
                     GL11.glTexEnvi(GL11.GL_TEXTURE_ENV, GL11.GL_TEXTURE_ENV_MODE, GL11.GL_MODULATE);
+                    if (shader != null) {
+                        shader.bind();
+                        shader.setAtlasUnit(0);
+                        shader.setScanOrigin(context.scanOriginX(), context.scanOriginY(), context.scanOriginZ());
+                        shader.setScanAxis(context.scanAxisX(), context.scanAxisY(), context.scanAxisZ());
+                        shader.setScanBand(context.scanBand());
+                        shader.setScanStrength(context.scanStrength());
+                        shader.setScanColor(context.scanColorR(), context.scanColorG(), context.scanColorB(), 1.0F);
+                        shader.setStateTint(1.0F, 1.0F, 1.0F, 1.0F);
+                    }
                     // 先写最近投影面的深度，保留纹理 alpha test 的镂空；真实世界深度也参与遮挡。
                     // 所有 cell 先完成深度，再着色，避免 cell 提交顺序影响前后面亮度。
                     GL11.glColorMask(false, false, false, false);
                     GL11.glDepthMask(true);
                     GL11.glDepthFunc(GL11.GL_LEQUAL);
-                    renderLayer(MODEL, modelGeneration, visibleCount, 1.0F, 1.0F, 1.0F, 1.0F);
+                    renderLayer(MODEL, modelGeneration, visibleCount, 1.0F, 1.0F, 1.0F, 1.0F, context);
                     GL11.glColorMask(true, true, true, true);
-                    GL11.glDepthMask(false);
-
-                    // 显示列表自带顶点 alpha，不能靠 glColor 衰减；常量混合不需复制网格或列表。
-                    GL11.glDepthFunc(GL11.GL_GREATER);
-                    GL14.glBlendColor(0.0F, 0.0F, 0.0F, OCCLUDED_ALPHA);
-                    GL11.glBlendFunc(0x8003, 0x8004);
-                    renderLayer(MODEL, modelGeneration, visibleCount, 1.0F, 1.0F, 1.0F, 1.0F);
+                    GL11.glDepthMask(true);
                     GL11.glDepthFunc(GL11.GL_LEQUAL);
                     GL11.glBlendFunc(GL11.GL_SRC_ALPHA, GL11.GL_ONE_MINUS_SRC_ALPHA);
-                    renderLayer(MODEL, modelGeneration, visibleCount, 1.0F, 1.0F, 1.0F, 1.0F);
+                    renderLayer(MODEL, modelGeneration, visibleCount, 1.0F, 1.0F, 1.0F, 1.0F, context);
+                    if (shader != null) shader.unbind();
                 }
+                if (shader != null) GL20.glUseProgram(previousProgram);
 
                 GL11.glDepthFunc(GL11.GL_LEQUAL);
                 GL11.glDisable(GL11.GL_TEXTURE_2D);
                 GL11.glDisable(GL11.GL_CULL_FACE);
                 GL11.glPolygonMode(GL11.GL_FRONT_AND_BACK, GL11.GL_LINE);
                 GL11.glLineWidth(1.8F);
-                renderLayer(UNSUPPORTED, modelGeneration, visibleCount, 1.0F, 0.05F, 0.8F, 0.9F);
+                renderLayer(UNSUPPORTED, modelGeneration, visibleCount, 1.0F, 0.05F, 0.8F, 0.9F, null);
                 renderLayer(OCCUPIED, conflictGeneration, visibleCount,
-                    1.0F, force ? 0.55F : 0.0F, 0.0F, 0.95F);
-                renderLayer(UNKNOWN, conflictGeneration, visibleCount, 1.0F, 0.85F, 0.0F, 0.8F);
+                    1.0F, force ? 0.55F : 0.0F, 0.0F, 0.95F, null);
+                renderLayer(UNKNOWN, conflictGeneration, visibleCount, 1.0F, 0.85F, 0.0F, 0.8F, null);
             } finally {
                 try {
+                    if (shader != null) GL20.glUseProgram(previousProgram);
                     GL13.glActiveTexture(activeTexture);
                 } finally {
                     GL11.glMatrixMode(matrixMode);
@@ -217,7 +242,7 @@ public final class DirectGlGhostBackend {
         return count;
     }
 
-    private void renderLayer(int layer, long generation, int visibleCount, float red, float green, float blue, float alpha) {
+    private void renderLayer(int layer, long generation, int visibleCount, float red, float green, float blue, float alpha, GhostRenderContext context) {
         GL11.glColor4f(red, green, blue, alpha);
         for (int visible = 0; visible < visibleCount; visible++) {
             int list = lists[visibleCells[visible]][layer];
@@ -227,6 +252,8 @@ public final class DirectGlGhostBackend {
             GL11.glPushMatrix();
             try {
                 GL11.glTranslated(visibleX[visible], visibleY[visible], visibleZ[visible]);
+                PlacementGhostShader shader = context == null ? null : context.shader();
+                if (shader != null) shader.setCellOrigin((float) visibleX[visible], (float) visibleY[visible], (float) visibleZ[visible]);
                 GL11.glCallList(list);
             } finally {
                 GL11.glPopMatrix();
