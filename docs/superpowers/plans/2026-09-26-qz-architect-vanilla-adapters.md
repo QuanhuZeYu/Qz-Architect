@@ -140,7 +140,7 @@ interface VanillaComponentRule {
 // resolve 由定义传入绑定时已核对的 registeredBlock，族规则不重新查询全局注册表。
 ```
 
-- [ ] 编码测试遍历 metadata 0–15，断言只保存一个属性；负数、16、非整数、额外属性、错误 schema/version 必须拒绝。可存储但该族非法的 metadata 留给解析/安装能力判定，不在编码时擅自改值。
+- [x] 编码测试遍历 metadata 0–15，断言只保存一个属性；负数、16、非整数、额外属性、错误 schema/version 必须拒绝。可存储但该族非法的 metadata 留给解析/安装能力判定，不在编码时擅自改值。
 
 ```java
 for (int metadata = 0; metadata < 16; metadata++) {
@@ -151,12 +151,12 @@ for (int metadata = 0; metadata < 16; metadata++) {
 }
 ```
 
-- [ ] 运行 VanillaBlockStateEncodingTest，确认失败后实现唯一 schema 和 metadata 编码。状态内容 ID 必须保持原始注册名；不序列化 direction、axis、role、opaque 副本。
-- [ ] 从现有绑定提取通用可信服务和非原版兜底，原版新绑定先不接入生产入口。目录在真实 registry 绑定时按 Blocks 对象身份确认原版，再核对真实注册名；同名不同对象、继承同类均不自动认领。
-- [ ] 删除静态空目录永久缓存；注册未就绪时明确拒绝本次绑定，后续正常初始化可重新绑定。每个原版身份必须唯一归属，重复与缺失定义报绑定错误，不能默认 INVARIANT。
-- [ ] 在已有 ContributionRegistryTest 夹具增加：明确 UNSUPPORTED 不触发低优先级实现；同一 ID 多能力按既有选择生效；失效后旧快照仍用旧闭包，新快照获得新数据。目录测试分别建立未就绪与已就绪观察，不靠全局修改注册表污染其他测试。
-- [ ] HostContentContributor 保留非原版原有 schema/metadata/TE 语义，选择器明确排除原版对象和旧原版身份；TRUST 对所有内容仍可选，不依赖原版目录。原版身份拒绝后不得向 host 再发起选择。
-- [ ] 运行 VanillaBlockStateEncodingTest、VanillaContentCatalogTest、MinecraftContentRulesTest、ContributionRegistryTest；完整 build 后提交：`重构：建立原版状态定义与独立宿主绑定`。
+- [x] 运行 VanillaBlockStateEncodingTest，确认失败后实现唯一 schema 和 metadata 编码。状态内容 ID 必须保持原始注册名；不序列化 direction、axis、role、opaque 副本。
+- [x] 从现有绑定提取通用可信服务和非原版兜底，原版新绑定先不接入生产入口。目录在真实 registry 绑定时按 Blocks 对象身份确认原版，再核对真实注册名；同名不同对象、继承同类均不自动认领。
+- [x] 删除静态空目录永久缓存；注册未就绪时明确拒绝本次绑定，后续正常初始化可重新绑定。每个原版身份必须唯一归属，重复与缺失定义报绑定错误，不能默认 INVARIANT。
+- [x] 在已有 ContributionRegistryTest 夹具增加：明确 UNSUPPORTED 不触发低优先级实现；同一 ID 多能力按既有选择生效；失效后旧快照仍用旧闭包，新快照获得新数据。目录测试分别建立未就绪与已就绪观察，不靠全局修改注册表污染其他测试。
+- [x] HostContentContributor 保留非原版原有 schema/metadata/TE 语义，选择器明确排除原版对象和旧原版身份；TRUST 对所有内容仍可选，不依赖原版目录。原版身份拒绝后不得向 host 再发起选择。
+- [x] 运行 VanillaBlockStateEncodingTest、VanillaContentCatalogTest、MinecraftContentRulesTest、ContributionRegistryTest；完整 build 后提交：`重构：建立原版状态定义与独立宿主绑定`。
 
 ## 任务 3：基础、运行、轴与形态内容族
 

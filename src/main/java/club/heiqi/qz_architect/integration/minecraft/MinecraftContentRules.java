@@ -21,12 +21,12 @@ import club.heiqi.qz_architect.integration.minecraft.ResolvedBlockState;
 /** 一次创建/准备/预算/安装共用的内容规则会话；未声明能力及明确拒绝都不回落其它贡献者。 */
 public final class MinecraftContentRules implements PlacementStateResolver {
     private final RuleSnapshot snapshot;
-    private final MinecraftContributions.TrustedComponents trusted;
+    private final TrustedComponentServices trusted;
 
     public MinecraftContentRules(RuleSnapshot snapshot) {
         this.snapshot = Objects.requireNonNull(snapshot, "snapshot");
-        RuleSnapshot.Selection<MinecraftContributions.TrustedComponents> binding = snapshot.select(
-            MinecraftContributions.TRUST, MinecraftContributions.TRUST_ID, MinecraftContentCapabilities.OBSERVATION);
+        RuleSnapshot.Selection<TrustedComponentServices> binding = snapshot.select(
+            TrustedComponentServices.CAPABILITY, TrustedComponentServices.ID, MinecraftContentCapabilities.OBSERVATION);
         if (binding.kind() != RuleSnapshot.SelectionKind.SELECTED) throw new IllegalArgumentException("Missing trusted component binding");
         trusted = binding.implementation();
     }

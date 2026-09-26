@@ -1,0 +1,49 @@
+package club.heiqi.qz_architect.integration.minecraft.vanilla;
+
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertSame;
+import static org.junit.Assert.assertThrows;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.Map;
+import net.minecraft.block.Block;
+import net.minecraft.block.material.Material;
+import org.junit.Test;
+import club.heiqi.qz_architect.blueprint.adapter.ConversionResult;
+import club.heiqi.qz_architect.blueprint.model.ComponentData;
+import club.heiqi.qz_architect.blueprint.model.ContentId;
+import club.heiqi.qz_architect.integration.minecraft.ResolvedBlockState;
+
+/** 绑定只消费传入的观察；空观察不会永久缓存，也不污染 JVM 的全局原版注册表。 */
+public class VanillaContentCatalogTest {
+    private static final ContentId STONE = ContentId.parse("minecraft:stone");
+    private static final class Stone extends Block { Stone() { super(Material.rock); } }
+    @Test public void missingRegistryCanBeRetriedAndSameNameOrSubclassDoesNotClaimIdentity() throws Exception {
+        Block block = new Stone();
+        Map<ContentId, Block> vanilla = Collections.singletonMap(STONE, block);
+        VanillaContentDefinition definition = VanillaContentDefinition.pending(STONE, block);
+        assertThrows(IllegalStateException.class, () -> new VanillaContentCatalog(vanilla, Collections.emptyMap(), Arrays.asList(definition)));
+        assertThrows(IllegalStateException.class, () -> new VanillaContentCatalog(vanilla, Collections.singletonMap(STONE, new Stone()), Arrays.asList(definition)));
+        VanillaContentCatalog ready = new VanillaContentCatalog(vanilla, vanilla, Arrays.asList(definition));
+        assertSame(definition, ready.definition(STONE));
+        assertSame(block, ready.definition(STONE).block());
+        assertEquals(11, VanillaBlockStateEncoding.metadata(definition.capture(new ResolvedBlockState(block, 11), new ComponentData[0]).getState()));
+        assertThrows(IllegalArgumentException.class, () -> definition.capture(new ResolvedBlockState(new Stone(), 0), new ComponentData[0]));
+        assertEquals(ConversionResult.Kind.UNSUPPORTED, definition.resolve(VanillaBlockStateEncoding.encode(STONE, 11)).kind());
+    }
+    @Test public void definitionsAreCompleteUniqueAndBoundToOneExactIdentity() {
+        Block block = new Stone();
+        Map<ContentId, Block> vanilla = Collections.singletonMap(STONE, block);
+        VanillaContentDefinition definition = VanillaContentDefinition.pending(STONE, block);
+        assertThrows(IllegalStateException.class, () -> new VanillaContentCatalog(vanilla, vanilla, Collections.emptyList()));
+        assertThrows(IllegalStateException.class, () -> new VanillaContentCatalog(vanilla, vanilla, Arrays.asList(definition, definition)));
+        assertThrows(IllegalStateException.class, () -> new VanillaContentCatalog(vanilla, vanilla,
+            Arrays.asList(VanillaContentDefinition.pending(STONE, new Stone()))));
+        Map<ContentId, Block> aliases = new LinkedHashMap<ContentId, Block>(vanilla);
+        ContentId alias = ContentId.parse("minecraft:alias");
+        aliases.put(alias, block);
+        assertThrows(IllegalStateException.class, () -> new VanillaContentCatalog(aliases, aliases,
+            Arrays.asList(definition, VanillaContentDefinition.pending(alias, block))));
+    }
+}

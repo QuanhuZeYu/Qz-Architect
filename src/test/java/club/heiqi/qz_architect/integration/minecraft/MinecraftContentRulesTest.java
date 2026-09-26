@@ -34,6 +34,7 @@ import club.heiqi.qz_architect.blueprint.adapter.ContentSelection;
 import club.heiqi.qz_architect.blueprint.adapter.ContributionDescriptor;
 import club.heiqi.qz_architect.blueprint.adapter.ContributionRegistry;
 import club.heiqi.qz_architect.blueprint.adapter.ConversionResult;
+import club.heiqi.qz_architect.blueprint.adapter.RuleSnapshot;
 import club.heiqi.qz_architect.blueprint.adapter.SchemaRange;
 import club.heiqi.qz_architect.blueprint.capture.DenseBlueprintCellSource;
 import club.heiqi.qz_architect.blueprint.capture.LegacyBlockStateEncoding;
@@ -172,6 +173,27 @@ public class MinecraftContentRulesTest {
                 assertSame(outcome, rules.cost(content, resolved));
                 assertSame(outcome, new PlacementItemCostResolver(rules).resolve(content, resolved));
             }
+        }
+    }
+
+    @Test public void hostFallbackExcludesReservedVanillaNamesWhileTrustRemainsAvailable() throws Exception {
+        try (HostRegistry host = new HostRegistry()) {
+            HostRegistry.add(Block.blockRegistry, 3, "minecraft:stone", new Block(Material.rock) {});
+            ContributionRegistry registry = new ContributionRegistry();
+            TrustedComponentServices.register(registry);
+            HostContentContributor.register(registry);
+            registry.freeze();
+            RuleSnapshot snapshot = registry.snapshot();
+            MinecraftContentRules rules = new MinecraftContentRules(snapshot);
+            assertNotNull(rules.components());
+            assertEquals(RuleSnapshot.SelectionKind.SELECTED, snapshot.select(MinecraftContentCapabilities.CAPTURE,
+                HOST, MinecraftContentCapabilities.OBSERVATION).kind());
+            assertEquals(RuleSnapshot.SelectionKind.SELECTED, snapshot.select(MinecraftContentCapabilities.RESOLVE,
+                HOST, LegacyBlockStateEncoding.SCHEMA).kind());
+            assertNotEquals(RuleSnapshot.SelectionKind.SELECTED, snapshot.select(MinecraftContentCapabilities.CAPTURE,
+                ContentId.parse("minecraft:stone"), MinecraftContentCapabilities.OBSERVATION).kind());
+            assertNotEquals(RuleSnapshot.SelectionKind.SELECTED, snapshot.select(MinecraftContentCapabilities.RESOLVE,
+                ContentId.parse("minecraft:stone"), LegacyBlockStateEncoding.SCHEMA).kind());
         }
     }
 

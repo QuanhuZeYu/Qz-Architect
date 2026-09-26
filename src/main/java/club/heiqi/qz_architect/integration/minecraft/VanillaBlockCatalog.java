@@ -5,6 +5,9 @@ import java.lang.reflect.Modifier;
 import java.util.Collections;
 import java.util.IdentityHashMap;
 import java.util.Set;
+import java.util.Map;
+import java.util.LinkedHashMap;
+import club.heiqi.qz_architect.blueprint.model.ContentId;
 
 import net.minecraft.block.Block;
 import net.minecraft.init.Blocks;
@@ -15,9 +18,9 @@ import net.minecraft.init.Blocks;
  * <p>目录由 {@code Blocks} 的已注册方块身份构成；注册表未初始化时目录只含 null 身份，因此分类结论
  * 只能在实机或带注册表的构建里验证，纯 JVM 只覆盖“非注册表方块按 MOD_PASSTHROUGH 透传”。
  */
-final class VanillaBlockCatalog {
+public final class VanillaBlockCatalog {
 
-    private static final Set<Block> VANILLA_BLOCKS = collectVanillaBlocks();
+    private static volatile Set<Block> vanillaBlocks;
 
     enum Kind {
         ROTATED_PILLAR,
@@ -130,7 +133,14 @@ final class VanillaBlockCatalog {
     }
 
     static boolean isVanilla(Block block) {
-        return VANILLA_BLOCKS.contains(block);
+        if (block == null) return false;
+        Set<Block> identities = vanillaBlocks;
+        if (identities == null) {
+            identities = collectVanillaBlocks();
+            // 尚未就绪的观察不能成为永久目录；下一次绑定重新观察。
+            if (!identities.isEmpty() && !identities.contains(null)) vanillaBlocks = identities;
+        }
+        return identities.contains(block);
     }
 
     static boolean canPassOpaque(Block block, int metadata) {
@@ -159,6 +169,21 @@ final class VanillaBlockCatalog {
 
     private static boolean hasPendingOrientationCodec(Block block) {
         return block == Blocks.piston_extension;
+    }
+
+    /** 原版字段与注册名在 1.7.10 一一对应；值必须再与绑定注册表按对象身份核对。 */
+    public static Map<ContentId, Block> identities() {
+        Map<ContentId, Block> result = new LinkedHashMap<>();
+        try {
+            for (Field field : Blocks.class.getFields()) {
+                if (Modifier.isStatic(field.getModifiers()) && Block.class.isAssignableFrom(field.getType())) {
+                    result.put(ContentId.parse("minecraft:" + field.getName()), (Block) field.get(null));
+                }
+            }
+        } catch (IllegalAccessException exception) {
+            throw new IllegalStateException("Cannot observe vanilla identities", exception);
+        }
+        return Collections.unmodifiableMap(result);
     }
 
     private static Set<Block> collectVanillaBlocks() {

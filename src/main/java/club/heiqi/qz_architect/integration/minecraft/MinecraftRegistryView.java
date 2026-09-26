@@ -9,12 +9,12 @@ import net.minecraft.item.Item;
 import club.heiqi.qz_architect.blueprint.model.ContentId;
 
 /** owner 绑定时复制注册映射与基础物品映射；对象当前是否仍注册在应用边界另查。 */
-final class MinecraftRegistryView {
+public final class MinecraftRegistryView {
     private final Map<ContentId, Block> blocks;
     private final Map<Block, ContentId> names;
     private final Map<Block, Item> placementItems;
 
-    MinecraftRegistryView() {
+    public MinecraftRegistryView() {
         Map<ContentId, Block> byId = new LinkedHashMap<ContentId, Block>();
         Map<Block, ContentId> byBlock = new IdentityHashMap<Block, ContentId>();
         Map<Block, Item> items = new IdentityHashMap<Block, Item>();
@@ -31,7 +31,8 @@ final class MinecraftRegistryView {
         names = Collections.unmodifiableMap(byBlock);
         placementItems = Collections.unmodifiableMap(items);
     }
-    Block block(ContentId id) { return blocks.get(id); }
+    public Map<ContentId, Block> blocks() { return blocks; }
+    public Block block(ContentId id) { return blocks.get(id); }
     ContentId name(Block block) { return names.get(block); }
     Item placementItem(Block block) { return placementItems.get(block); }
     java.util.Set<ContentId> ids() { return blocks.keySet(); }
