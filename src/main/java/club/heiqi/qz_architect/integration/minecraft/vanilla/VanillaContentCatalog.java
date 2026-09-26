@@ -11,18 +11,22 @@ import net.minecraft.block.Block;
 import net.minecraft.item.Item;
 import club.heiqi.qz_architect.blueprint.model.ContentId;
 import club.heiqi.qz_architect.integration.minecraft.MinecraftRegistryView;
+import club.heiqi.qz_architect.integration.minecraft.MinecraftTileEntityDataAdapter;
 import club.heiqi.qz_architect.integration.minecraft.VanillaBlockCatalog;
 
 /** 绑定观察中的每个原版对象必须恰有一个定义；失败不发布也不缓存空目录。 */
 public final class VanillaContentCatalog {
     private final Map<ContentId, VanillaContentDefinition> definitions;
-    public static VanillaContentCatalog bind(MinecraftRegistryView registry) {
-        return new VanillaContentCatalog(VanillaBlockCatalog.identities(), registry.blocks(), registry.items());
+    public static VanillaContentCatalog bind(MinecraftRegistryView registry, MinecraftTileEntityDataAdapter trusted) {
+        return new VanillaContentCatalog(VanillaBlockCatalog.identities(), registry.blocks(), registry.items(), trusted);
     }
     VanillaContentCatalog(Map<ContentId, Block> vanilla, Map<ContentId, Block> observed, Map<ContentId, Item> items) {
-        this(vanilla, observed, definitions(vanilla, new VanillaMaterialRules(items)));
+        this(vanilla, observed, items, new MinecraftTileEntityDataAdapter());
     }
-    private static Collection<VanillaContentDefinition> definitions(Map<ContentId, Block> vanilla, VanillaMaterialRules materials) {
+    VanillaContentCatalog(Map<ContentId, Block> vanilla, Map<ContentId, Block> observed, Map<ContentId, Item> items, MinecraftTileEntityDataAdapter trusted) {
+        this(vanilla, observed, definitions(vanilla, new VanillaMaterialRules(items, trusted), trusted));
+    }
+    private static Collection<VanillaContentDefinition> definitions(Map<ContentId, Block> vanilla, VanillaMaterialRules materials, MinecraftTileEntityDataAdapter trusted) {
         Collection<VanillaContentDefinition> definitions = new ArrayList<>();
         for (Map.Entry<ContentId, Block> entry : vanilla.entrySet()) {
             if (entry.getValue() == null) throw new IllegalStateException("Vanilla registry is not ready: " + entry.getKey());
@@ -34,7 +38,7 @@ public final class VanillaContentCatalog {
             VanillaStateRule rail = RailFamily.ruleFor(entry.getKey());
             if (rail != null) rule = rail;
             definitions.add(rule == null ? VanillaContentDefinition.pending(entry.getKey(), entry.getValue())
-                : VanillaContentDefinition.withStates(entry.getKey(), entry.getValue(), rule, materials));
+                : VanillaContentDefinition.withStates(entry.getKey(), entry.getValue(), rule, materials, trusted));
         }
         return definitions;
     }

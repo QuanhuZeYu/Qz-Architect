@@ -53,12 +53,10 @@ public final class VanillaContentDefinition {
         public boolean compatible(BlueprintContent first, BlueprintContent second) { return false; }
         public boolean canonicalAnchor(BlueprintContent content) { return true; }
     };
-    static VanillaContentDefinition withStates(ContentId id, Block block, VanillaStateRule states, VanillaMaterialRules materials) {
-        return new VanillaContentDefinition(id, block, states,
-            (source, target, transform) -> source.getComponentCount() == 0
-                ? ConversionResult.supported(source.getComponents())
-                : ConversionResult.unsupported("原版组件字段规则尚未安装: " + id),
-            materials::price, (source, resolved) -> block.hasTileEntity(resolved.getMetadata()));
+    static VanillaContentDefinition withStates(ContentId id, Block block, VanillaStateRule states, VanillaMaterialRules materials,
+        club.heiqi.qz_architect.integration.minecraft.MinecraftTileEntityDataAdapter trusted) {
+        return new VanillaContentDefinition(id, block, states, VanillaTileEntityRules.forBlock(id, trusted),
+            materials::price, (source, resolved) -> VanillaTileEntityRules.isContainer(id));
     }
     // 目录在任务3—6逐项装入规则，任务8接入生产前删除此施工占位；绝不默认恒等恢复。
     static VanillaContentDefinition pending(ContentId id, Block block) {

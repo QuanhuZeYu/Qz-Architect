@@ -45,6 +45,34 @@ public class VanillaContentCatalogTest {
         assertEquals(ConversionResult.Kind.UNSUPPORTED, catalog.definition(unknown).resolve(VanillaBlockStateEncoding.encode(unknown, 0)).kind());
         assertEquals(ConversionResult.Kind.UNSUPPORTED, catalog.definition(STONE).resolve(VanillaBlockStateEncoding.encode(STONE, 11)).kind());
     }
+    @Test public void catalogSeparatesInventoriesFromPayloadsAndUsesBoundLimits() throws Exception {
+        Map<ContentId, Block> vanilla = new LinkedHashMap<>();
+        for (String name : new String[] { "chest", "ender_chest", "standing_sign", "flower_pot", "jukebox", "noteblock", "command_block" }) {
+            vanilla.put(ContentId.parse("minecraft:" + name), new Stone());
+        }
+        VanillaContentCatalog catalog = new VanillaContentCatalog(vanilla, vanilla, Collections.emptyMap(),
+            new club.heiqi.qz_architect.integration.minecraft.MinecraftTileEntityDataAdapter(16, 4096));
+        for (String name : new String[] { "chest", "ender_chest", "standing_sign", "flower_pot", "jukebox", "noteblock", "command_block" }) {
+            ContentId id = ContentId.parse("minecraft:" + name);
+            int meta = name.endsWith("chest") ? 2 : 0;
+            VanillaContentDefinition definition = catalog.definition(id);
+            club.heiqi.qz_architect.blueprint.model.BlueprintContent content = VanillaTileEntityRulesTest.content(name, meta,
+                VanillaTileEntityRulesTest.tag(VanillaTileEntityRules.entityIdFor(id)));
+            assertEquals(ConversionResult.Kind.SUPPORTED, definition.resolve(content.getState()).kind());
+            assertEquals(name.endsWith("chest"), definition.classify().isContainer(content, new ResolvedBlockState(vanilla.get(id), meta)));
+            assertEquals(ConversionResult.Kind.SUPPORTED, definition.components().transform(content, content.getState(),
+                club.heiqi.qz_architect.blueprint.transform.OrthogonalTransform.identity()).kind());
+        }
+        ContentId signId = ContentId.parse("minecraft:standing_sign");
+        net.minecraft.nbt.NBTTagCompound sign = VanillaTileEntityRulesTest.tag("Sign");
+        sign.setString("Text1", String.join("", Collections.nCopies(100, "文字")));
+        club.heiqi.qz_architect.blueprint.model.BlueprintContent content = VanillaTileEntityRulesTest.content("standing_sign", 0, sign);
+        VanillaContentCatalog limited = new VanillaContentCatalog(vanilla, vanilla, Collections.emptyMap(),
+            new club.heiqi.qz_architect.integration.minecraft.MinecraftTileEntityDataAdapter(16, 64));
+        assertThrows(java.io.IOException.class, () -> limited.definition(signId).components().transform(content, content.getState(),
+            club.heiqi.qz_architect.blueprint.transform.OrthogonalTransform.identity()));
+        assertThrows(java.io.IOException.class, () -> limited.definition(signId).cost().cost(content, new ResolvedBlockState(vanilla.get(signId), 0)));
+    }
     @Test public void definitionsAreCompleteUniqueAndBoundToOneExactIdentity() {
         Block block = new Stone();
         Map<ContentId, Block> vanilla = Collections.singletonMap(STONE, block);

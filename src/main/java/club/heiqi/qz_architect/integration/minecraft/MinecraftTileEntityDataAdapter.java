@@ -354,67 +354,14 @@ public final class MinecraftTileEntityDataAdapter {
         return true;
     }
 
-    /**
-     * 头颅朝向的语义变换（唯一的原版 TE 特例，也是第三条 NBT 解码路径）。
-     *
-     * <p><b>口径（独立审查实测纠正过一次）</b>：本路径复用 {@link #decodeWithin}，因此
-     * <b>既</b>判限额（字节 + 深度 + 尾随）<b>也</b>执行插件读入期处理（{@link #canonical}，
-     * 即 {@code TileEntityCodec.onApply}）。也就是说"变换不做 schema 迁移"这个曾经写在注释里的
-     * 说法与实现相反：插件若在 {@code onApply} 里迁移 schema，变换路径同样会迁移。要求不变——
-     * 钩子必须<b>确定且幂等</b>（同一 payload 重复经过得到同一结果）。
-     * 产出侧额外做一件事：<b>需要改写时</b>重新编码后过一次写出预算，避免变换把 payload 推出限额；
-     * 两个提前返回分支（无需变换 / 目标与源相同）返回的是<b>刚过完读入限额的原 payload</b>，
-     * 不再重复判定。</p>
-     */
+    /** 旧宿主入口仍使用同一可信实例；字段解释由原版组件规则承担。 */
     static ComponentData transformSkull(ComponentData data, Integer sourceRotation, Integer targetRotation) throws IOException {
         return new MinecraftTileEntityDataAdapter().transformSkullBound(data, sourceRotation, targetRotation);
     }
 
-    ComponentData transformSkullBound(
-        ComponentData data,
-        Integer sourceRotation,
-        Integer targetRotation) throws IOException {
-        if (data == null) {
-            throw new IOException("Skull transform requires TileEntity NBT");
-        }
-        // 静态入口没有实例字段可用，故显式取一次运行态值；与实例路径同源同语义
-        EffectiveLimits fixed = effectiveLimits();
-        int[] limits = new int[] { fixed.depth, fixed.bytes };
-        NBTTagCompound nbt = decodeWithin(data, limits[0], limits[1],
-            RUNTIME_DEPTH_LIMIT_NAME + " (" + limits[0] + ")",
-            RUNTIME_DECODE_LIMIT_NAME + " (" + limits[1] + ")", codecLookup());
-        if (!nbt.hasKey("id", 8) || !"Skull".equals(nbt.getString("id"))
-            || !nbt.hasKey("SkullType", 1) || !nbt.hasKey("Rot", 1)) {
-            throw new IOException("Skull TileEntity NBT is missing its canonical fields");
-        }
-        int skullType = nbt.getByte("SkullType") & 255;
-        int rotation = nbt.getByte("Rot") & 255;
-        if (skullType > 4) {
-            throw new IOException("Skull TileEntity NBT has an invalid type");
-        }
-        if (sourceRotation == null) {
-            if (targetRotation != null) throw new IOException("Wall skull cannot transform into a floor skull");
-            return data;
-        }
-        int expectedSource = sourceRotation.intValue();
-        if (expectedSource < 0 || expectedSource > 15 || rotation != expectedSource) {
-            throw new IOException("Skull semantic yaw does not match TileEntity rotation");
-        }
-        if (targetRotation == null) throw new IOException("Floor skull cannot transform into a wall skull");
-        int target = targetRotation.intValue();
-        if (target < 0 || target > 15) throw new IOException("Skull target rotation is outside 0..15");
-        if (target == expectedSource) return data;
-        nbt.setByte("Rot", (byte) target);
-        // 变换产出的 payload 同样要过预算：少了这一步，插件（onApply 在这条路径上确实会被调用，
-        // 见方法注释）或字段长度变化都能造出本端读不回的结果（独立审查实测：注入 5 MB 后直接落成
-        // payload，超限却无人拦）。
-        byte[] payload = encode(nbt);
-        // 本方法是静态入口，取到的一定是运行态值：来源显式为"非固定实例"；wire 上限同样只读一次
-        EffectiveLimits effective = new EffectiveLimits(limits[0], limits[1], false);
-        int wireLimit = fixedWireBytes > 0 ? fixedWireBytes : ServerPlacementConfig.getMaxTileEntityPayloadBytes();
-        requireWithinStorageBudget(payload, effective.depth, storageByteBudget(wireLimit, effective),
-            bindingLimit(wireLimit, effective), effective.depthBinding());
-        return new ComponentData(data.getId(), data.getSchema(), data.getSourceFormat(), payload);
+    ComponentData transformSkullBound(ComponentData data, Integer sourceRotation, Integer targetRotation) throws IOException {
+        return club.heiqi.qz_architect.integration.minecraft.vanilla.VanillaTileEntityRules.transformSkull(
+            this, data, sourceRotation, targetRotation);
     }
 
     private static byte[] encode(NBTTagCompound nbt) throws IOException {
@@ -453,6 +400,23 @@ public final class MinecraftTileEntityDataAdapter {
      */
     EffectiveLimits effectiveLimitsForTest() {
         return effectiveLimits();
+    }
+
+    /** 字段规则的受限读入口；每次返回独立的规范 NBT，不暴露共享可变对象。 */
+    public NBTTagCompound readFields(ComponentData data) throws IOException {
+        return decode(data);
+    }
+
+    /** 字段规则写回仍须保持实体与组件身份、剥离坐标，并重新通过本端存储预算。 */
+    public ComponentData writeFields(ComponentData source, NBTTagCompound fields) throws IOException {
+        NBTTagCompound original = decode(source);
+        if (fields == null || !original.getString("id").equals(fields.getString("id"))) {
+            throw new IOException("字段变换不得改换 TileEntity 身份");
+        }
+        NBTTagCompound copy = (NBTTagCompound) fields.copy();
+        copy.removeTag("x"); copy.removeTag("y"); copy.removeTag("z");
+        ComponentData encoded = encodeForStorage(copy);
+        return new ComponentData(source.getId(), source.getSchema(), source.getSourceFormat(), encoded.getPayload());
     }
 
     private NBTTagCompound decode(ComponentData data) throws IOException {

@@ -64,6 +64,48 @@ public class VanillaMaterialRulesTest {
         }
         assertEquals(ConversionResult.Kind.UNSUPPORTED, rules.price(content("log", 5), new ResolvedBlockState(null, 9)).kind());
     }
+    @Test public void skullUsesItemOwnerAndNeverWholeWorldPayload() throws Exception {
+        Item skull = new Item(); Map<ContentId, Item> items = new HashMap<>(); items.put(id("skull"), skull);
+        VanillaMaterialRules rules = new VanillaMaterialRules(items);
+        net.minecraft.nbt.NBTTagCompound nbt = VanillaTileEntityRulesTest.tag("Skull");
+        nbt.setByte("SkullType", (byte)3); nbt.setByte("Rot", (byte)9); nbt.setInteger("x", 123);
+        net.minecraft.nbt.NBTTagCompound owner = new net.minecraft.nbt.NBTTagCompound(); owner.setString("Name", "Builder"); nbt.setTag("Owner", owner);
+        BlueprintContent content = VanillaTileEntityRulesTest.content("skull", 1, nbt);
+        MaterialPrice price = rules.price(content, new ResolvedBlockState(null, 1)).value();
+        RequiredItemStack required = price.items().get(0);
+        net.minecraft.nbt.NBTTagCompound expected = new net.minecraft.nbt.NBTTagCompound(); expected.setTag("SkullOwner", owner);
+        assertSame(skull, required.getItem()); assertEquals(3, required.getDamage()); assertEquals(1, required.getCount());
+        assertEquals(expected, required.getItemTag());
+        nbt.setByte("SkullType", (byte)5);
+        assertEquals(ConversionResult.Kind.UNSUPPORTED, rules.price(VanillaTileEntityRulesTest.content("skull", 1, nbt), new ResolvedBlockState(null, 1)).kind());
+    }
+    @Test public void potAndRecordRequireBasePlusPayloadButEmptyOnlyBase() throws Exception {
+        try (club.heiqi.qz_architect.integration.minecraft.RegisteredPriceFixture fixture = new club.heiqi.qz_architect.integration.minecraft.RegisteredPriceFixture()) {
+            Map<ContentId, Item> items = new HashMap<>();
+            Item pot = new Item(), jukebox = new Item(); items.put(id("flower_pot"), pot); items.put(id("jukebox"), jukebox);
+            items.put(ContentId.parse("price_test:first"), fixture.first); items.put(ContentId.parse("price_test:second"), fixture.second);
+            VanillaMaterialRules rules = new VanillaMaterialRules(items);
+            net.minecraft.nbt.NBTTagCompound nbt = VanillaTileEntityRulesTest.tag("FlowerPot");
+            nbt.setInteger("Item", 4096); nbt.setInteger("Data", 2);
+            MaterialPrice filled = rules.price(VanillaTileEntityRulesTest.content("flower_pot", 0, nbt), new ResolvedBlockState(null, 0)).value();
+            assertEquals(2, filled.items().size()); assertSame(pot, filled.items().get(0).getItem());
+            assertSame(fixture.first, filled.items().get(1).getItem()); assertEquals(2, filled.items().get(1).getDamage());
+            assertEquals(1, filled.items().get(1).getCount());
+            nbt.setInteger("Item", 0);
+            assertEquals(1, rules.price(VanillaTileEntityRulesTest.content("flower_pot", 0, nbt), new ResolvedBlockState(null, 0)).value().items().size());
+            nbt.setInteger("Item", 7777);
+            assertEquals(ConversionResult.Kind.UNSUPPORTED, rules.price(VanillaTileEntityRulesTest.content("flower_pot", 0, nbt), new ResolvedBlockState(null, 0)).kind());
+            net.minecraft.nbt.NBTTagCompound record = VanillaTileEntityRulesTest.tag("RecordPlayer");
+            net.minecraft.item.ItemStack stack = new net.minecraft.item.ItemStack(fixture.second, 1, 0);
+            net.minecraft.nbt.NBTTagCompound custom = new net.minecraft.nbt.NBTTagCompound(); custom.setString("displayName", "唱片"); stack.setTagCompound(custom);
+            record.setTag("RecordItem", stack.writeToNBT(new net.minecraft.nbt.NBTTagCompound()));
+            MaterialPrice disc = rules.price(VanillaTileEntityRulesTest.content("jukebox", 1, record), new ResolvedBlockState(null, 1)).value();
+            assertEquals(2, disc.items().size()); assertSame(jukebox, disc.items().get(0).getItem());
+            assertSame(fixture.second, disc.items().get(1).getItem()); assertEquals(custom, disc.items().get(1).getItemTag());
+            record.removeTag("RecordItem");
+            assertEquals(1, rules.price(VanillaTileEntityRulesTest.content("jukebox", 0, record), new ResolvedBlockState(null, 0)).value().items().size());
+        }
+    }
     private static ContentId id(String name) { return ContentId.parse("minecraft:" + name); }
     private static BlueprintContent content(String name, int meta) {
         return new BlueprintContent(VanillaBlockStateEncoding.encode(id(name), meta), new ComponentData[0]);

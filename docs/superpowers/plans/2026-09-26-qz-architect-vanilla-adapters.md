@@ -226,8 +226,8 @@ assertEquals(ConversionResult.Kind.UNSUPPORTED,
 
 **消费：** VanillaComponentRule、可信组件服务、既有 TileEntityCodec.onCapture/onApply。**产出：** VanillaTileEntityRules.forEntityId(String, MinecraftTileEntityDataAdapter) 返回对应 VanillaComponentRule，第二参数是当前快照的可信服务；组合变换先得到目标 state，再变换组件，保持组件身份。通用安全封装仍由 MinecraftTileEntityDataAdapter 独占。
 
-- [ ] 按持久化类型逐项列出规则：Chest/Hopper/Furnace/Trap/Dropper/Cauldron、Sign/Skull/Music/RecordPlayer/FlowerPot/EnchantTable/Beacon/MobSpawner/Comparator/DLDetector/Control/EnderChest、Piston。实体字符串以 1.7.10 实际 writeToNBT/register 映射复核，不仅凭此清单拼写。
-- [ ] 在现有 TE 夹具先添加头颅地面 Rot 与墙面朝向的组合变换，以及告示牌文字、熔炉进度、唱片/花盆负载的保留断言。原版持久字段相同而未持久动画不同不能声称运行过程一致。
+- [x] 按持久化类型逐项列出规则：Chest/Hopper/Furnace/Trap/Dropper/Cauldron、Sign/Skull/Music/RecordPlayer/FlowerPot/EnchantTable/Beacon/MobSpawner/Comparator/DLDetector/Control/EnderChest、Piston。实体字符串以 1.7.10 实际 writeToNBT/register 映射复核，不仅凭此清单拼写。
+- [x] 在现有 TE 夹具先添加头颅地面 Rot 与墙面朝向的组合变换，以及告示牌文字、熔炉进度、唱片/花盆负载的保留断言。原版持久字段相同而未持久动画不同不能声称运行过程一致。
 
 ```java
 // source/targetState 来自头颅夹具，trusted 是当前绑定的 MinecraftTileEntityDataAdapter。
@@ -239,11 +239,11 @@ assertEquals(source.getComponents().length, transformed.value().length);
 for (ComponentData component : transformed.value()) trusted.validate(component);
 ```
 
-- [ ] 运行 VanillaTileEntityRulesTest 与 MinecraftTileEntityDataAdapterTest，观察预期失败，再把旧 transformSkull 的字段解释迁到对应原版规则；安全预算、深度、尾随、TE id 与坐标写入继续复用可信层。每份空间字段只变换一次，变换后重新检查预算。
-- [ ] 替换“整份 TE NBT 当物品 NBT”的原版路径：世界朝向/坐标/燃烧进度不进物品需求；头颅类型/玩家数据仅按真实原版物品格式进入根标签；容器内容受模式门控。花盆中的物品、唱片机内唱片等未被门控的可携带负载，以 MaterialPrice.ofItems 同时计入基础物品和附载物品；空负载只计基础物品。不能漏算附载，也不能因为旧接口只支持一种物品就把本可计价的状态判为不可恢复；确实无合法物品映射时才返回不支持计价，创造仍按恢复能力处理。
-- [ ] 末影箱只恢复方块本身持久数据，不复制玩家库存；命令方块保留既有权限约束；动态活塞需检查嵌套状态、方向、进度与成员闭包的必要运行上下文，证据不足时报具体不可恢复原因。稳定活塞另由任务 6 接入。
-- [ ] 复用限额夹具覆盖边界内/超限、错误实体 id、尾随字节、目标坐标重定位；同一恶意组件在创造与生存都必须先被拒绝，不能被门控掩盖。无需为每个无特殊字段 TE 重复同构测试。
-- [ ] 运行 VanillaTileEntityRulesTest、MinecraftTileEntityDataAdapterTest、TileEntityCodecsTest；完整 build 后提交：`功能：统一原版组件变换与物品数据语义`。
+- [x] 运行 VanillaTileEntityRulesTest 与 MinecraftTileEntityDataAdapterTest，观察预期失败，再把旧 transformSkull 的字段解释迁到对应原版规则；安全预算、深度、尾随、TE id 与坐标写入继续复用可信层。每份空间字段只变换一次，变换后重新检查预算。
+- [x] 替换“整份 TE NBT 当物品 NBT”的原版路径：世界朝向/坐标/燃烧进度不进物品需求；头颅类型/玩家数据仅按真实原版物品格式进入根标签；容器内容受模式门控。花盆中的物品、唱片机内唱片等未被门控的可携带负载，以 MaterialPrice.ofItems 同时计入基础物品和附载物品；空负载只计基础物品。不能漏算附载，也不能因为旧接口只支持一种物品就把本可计价的状态判为不可恢复；确实无合法物品映射时才返回不支持计价，创造仍按恢复能力处理。
+- [x] 末影箱只恢复方块本身持久数据，不复制玩家库存；命令方块保留既有权限约束；动态活塞需检查嵌套状态、方向、进度与成员闭包的必要运行上下文，证据不足时报具体不可恢复原因。稳定活塞另由任务 6 接入。
+- [ ] 复用限额夹具覆盖边界内/超限、错误实体 id、尾随字节、目标坐标重定位；同一恶意组件在创造与生存都必须先被拒绝，不能被门控掩盖。无需为每个无特殊字段 TE 重复同构测试。（可信层回归已通过；模式调用链矩阵随任务 6/8 接入。）
+- [x] 运行 VanillaTileEntityRulesTest、MinecraftTileEntityDataAdapterTest、TileEntityCodecsTest；完整 build 后提交：`功能：统一原版组件变换与物品数据语义`。
 
 ## 任务 6：有效目标、成对结构与共享计价路径
 

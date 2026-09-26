@@ -1244,15 +1244,14 @@ public class MinecraftTileEntityDataAdapterTest {
      * <p>为什么需要它：{@code ccc} 覆盖了无参 / 固定实例 / 显式重载三个入口，但<b>静态变换入口</b>的读入
      * 字节相等边界两代全绿——独立审查的 S15（载荷恰等于运行态解码上限时被拒）在 HEAD 与父提交都没有
      * 响应；{@code pp} 只能抓"阈值 ≠ 运行态值"（消息里的数字），抓不到"相等时该放行却拒"。
-     * 这里走提前返回支（{@code transformSkull(data, null, null)}），与 {@code oo2} 同一条分层路径：
-     * 该支在读入之后直接返回、不经过写出预算，因此异常只可能来自读入判据。</p>
+     * 受限字段读取仅检查读入预算；任何组件重编码（含恒等）另需检查存储预算。</p>
      *
      * <p><b>重叠覆盖（不要读成唯一防线）</b>：函数体里"把运行态 wire 压到 64"只证明该入口不看 wire；
      * 独立审查的隔离变异实测，同一个变异在<b>引入本条之前的提交</b>上已被 {@code eee} 杀掉。
      * 本条真正<b>唯一承重</b>的是"相等放行"与"多一字节拒收"那两块（两块互不替代，已逐块删除验证）。</p>
      */
     @Test
-    public void fffStaticTransformReadByteLimitIsInclusiveAtItsBoundary() throws Exception {
+    public void fffFieldReadByteLimitIsInclusiveAndTransformAlsoChecksStorage() throws Exception {
         byte[] probe = payload(paddedSkull(4096));
         long originalDecode = runtimeLongField("maxDecompressedTileEntityPayloadBytes");
         long originalWire = runtimeWireLimit();
@@ -1260,7 +1259,10 @@ public class MinecraftTileEntityDataAdapterTest {
             // 顺带证明静态读入侧不看运行态 wire 键
             setRuntimeWireLimit(64L);
             setRuntimeLongField("maxDecompressedTileEntityPayloadBytes", (long) probe.length);
-            MinecraftTileEntityDataAdapter.transformSkull(new ComponentData(ComponentData.BLOCK_ENTITY, ComponentData.MINECRAFT_1_7_10_NBT, null, probe), null, null);
+            ComponentData data = new ComponentData(ComponentData.BLOCK_ENTITY, ComponentData.MINECRAFT_1_7_10_NBT, null, probe);
+            new MinecraftTileEntityDataAdapter().readFields(data);
+            // 组件重编码（含恒等）要判写出预算，不能沿用旧头颅提前返回绕过 wire。
+            assertThrows(MalformedBlueprintException.class, () -> MinecraftTileEntityDataAdapter.transformSkull(data, null, null));
             setRuntimeLongField("maxDecompressedTileEntityPayloadBytes", (long) probe.length - 1);
             assertThrows("静态变换读入侧多一字节必须拒收（放宽侧：payload.length - 1 > max 会放行它）",
                 MalformedBlueprintException.class,

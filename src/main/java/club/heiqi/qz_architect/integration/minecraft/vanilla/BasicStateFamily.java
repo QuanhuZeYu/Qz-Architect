@@ -25,15 +25,15 @@ public final class BasicStateFamily extends MetadataStateFamily {
             + "ice snow clay fence netherrack soul_sand glowstone iron_bars glass_pane melon_block "
             + "mycelium waterlily nether_brick nether_brick_fence enchanting_table end_portal end_stone dragon_egg "
             + "redstone_lamp lit_redstone_lamp emerald_ore emerald_block beacon redstone_block "
-            + "quartz_ore hardened_clay coal_block packed_ice redstone_ore lit_redstone_ore");
+            + "quartz_ore hardened_clay coal_block packed_ice redstone_ore lit_redstone_ore noteblock");
         add(result, 0xFFFF, "wool stained_glass stained_glass_pane stained_hardened_clay carpet flowing_water water "
-            + "flowing_lava lava fire redstone_wire leaves light_weighted_pressure_plate heavy_weighted_pressure_plate reeds cactus daylight_detector");
+            + "flowing_lava lava fire redstone_wire leaves light_weighted_pressure_plate heavy_weighted_pressure_plate reeds cactus daylight_detector flower_pot");
         add(result, 0x00FF, "wheat carrots potatoes pumpkin_stem melon_stem farmland snow_layer brewing_stand");
         add(result, 0x003F, "planks monster_egg");
         add(result, 0x3F3F, "sapling");
         add(result, 0x3333, "leaves2");
         add(result, 0x0007, "dirt sandstone tallgrass");
-        add(result, 0x0003, "sand stone_pressure_plate wooden_pressure_plate cobblestone_wall tnt jukebox");
+        add(result, 0x0003, "sand stone_pressure_plate wooden_pressure_plate cobblestone_wall tnt jukebox command_block");
         add(result, 0x000F, "stonebrick nether_wart cauldron");
         add(result, 0x01FF, "red_flower");
         add(result, 0x007F, "cake");
