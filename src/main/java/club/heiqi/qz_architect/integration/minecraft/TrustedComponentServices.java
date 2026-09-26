@@ -32,13 +32,20 @@ public final class TrustedComponentServices {
         signature = BudgetIdentity.fingerprint(Arrays.asList(policy.semanticSignature(), "depth=" + depth,
             nbt == null ? "unsigned-nbt:" + UUID.randomUUID() : nbt));
     }
-    public static void register(ContributionRegistry registry) {
+    public MinecraftTileEntityDataAdapter adapter() { return adapter; }
+    public String signature() { return signature; }
+
+    /** 先注册服务再注册消费者；每次装配先建立新实例，消费者只把当代实例捕获进闭包。 */
+    public static java.util.function.Supplier<TrustedComponentServices> register(ContributionRegistry registry) {
+        final TrustedComponentServices[] current = { null };
         registry.register(ID, CAPABILITY, () -> {
             TrustedComponentServices value = new TrustedComponentServices(ServerPlacementConfig.decodePolicy(),
                 ServerPlacementConfig.getMaxNbtDepth(), TileEntityCodecs.bind());
+            current[0] = value;
             return new BoundContribution<>(new ContributionDescriptor<>(ID, CAPABILITY,
                 ContentSelection.indexed(Collections.singletonList(ID)), SchemaRange.exactly(MinecraftContentCapabilities.OBSERVATION),
                 0, value.signature, ContributionDescriptor.ExecutionDomain.OWNER_THREAD), value);
         });
+        return () -> java.util.Objects.requireNonNull(current[0], "Trusted services must bind before content contributors");
     }
 }

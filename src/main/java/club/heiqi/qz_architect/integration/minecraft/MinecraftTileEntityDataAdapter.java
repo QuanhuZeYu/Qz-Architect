@@ -127,7 +127,11 @@ public final class MinecraftTileEntityDataAdapter {
 
     public ComponentData capture(World world, int x, int y, int z) throws IOException {
         Objects.requireNonNull(world, "world");
-        TileEntity tileEntity = world.getTileEntity(x, y, z);
+        return capture(world.getTileEntity(x, y, z));
+    }
+
+    /** 在世界入口只观察一次 TE，立即序列化为不可变组件，不保留实例供后续重读。 */
+    public ComponentData capture(TileEntity tileEntity) throws IOException {
         if (tileEntity == null) {
             return null;
         }

@@ -38,7 +38,7 @@ public final class RegisteredPriceFixture implements AutoCloseable {
             price = includeSecond ? MaterialPrice.ofItems(Arrays.asList(RequiredItemStack.ofItemTag(first, 0, 2, null),
                 RequiredItemStack.ofItemTag(second, 0, 3, null))) : MaterialPrice.of(first, 0, 2, null);
             ContributionRegistry registry = new ContributionRegistry();
-            MinecraftContributions.registerVanilla(registry);
+            HostContentContributor.register(registry);
             bind(registry, MinecraftContentCapabilities.COST, (content, state) -> ConversionResult.supported(price));
             bind(registry, MinecraftContentCapabilities.CLASSIFY, (content, state) -> false);
             registry.freeze();

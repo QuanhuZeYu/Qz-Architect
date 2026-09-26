@@ -39,15 +39,20 @@ public final class MinecraftContentRules implements PlacementStateResolver {
     public club.heiqi.qz_architect.blueprint.io.BlueprintDecodePolicy policy() { return trusted.policy; }
 
     public BlueprintContent capture(World world, int x, int y, int z) throws IOException {
-        if (world.isAirBlock(x, y, z)) return new BlueprintContent(BlueprintState.empty(), new ComponentData[0]);
         Block block = world.getBlock(x, y, z);
+        if (block == Blocks.air) return new BlueprintContent(BlueprintState.empty(), new ComponentData[0]);
         Object name = block == null ? null : Block.blockRegistry.getNameForObject(block);
         if (name == null) throw new IOException("Unregistered host content at capture position");
         ContentId id = ContentId.parse(name.toString());
         RuleSnapshot.Selection<MinecraftContentCapabilities.Capture> selected = snapshot.select(
             MinecraftContentCapabilities.CAPTURE, id, MinecraftContentCapabilities.OBSERVATION);
         MinecraftContentCapabilities.Capture encoder = selected(selected, "capture", id);
-        BlueprintContent result = supported(encoder.capture(world, x, y, z), "capture", id);
+        int metadata = world.getBlockMetadata(x, y, z);
+        ComponentData componentData = trusted.adapter.capture(world.getTileEntity(x, y, z));
+        MinecraftContentObservation observation = new MinecraftContentObservation(id,
+            new ResolvedBlockState(block, metadata), componentData == null ? new ComponentData[0]
+                : new ComponentData[] { componentData }, x, y, z);
+        BlueprintContent result = supported(encoder.capture(observation), "capture", id);
         // 创建可以保存未知组件，但只对已支持格式执行可信NBT验证；存储预算不因未知而取消。
         trusted.policy.requireComponentCount(result.getComponents().length);
         long bytes = 0L;
@@ -68,7 +73,7 @@ public final class MinecraftContentRules implements PlacementStateResolver {
         if (content.getState().isEmpty()) return ConversionResult.supported(new ResolvedBlockState(Blocks.air, 0));
         validate(content);
         RuleSnapshot.Selection<MinecraftContentCapabilities.Resolve> selection = select(MinecraftContentCapabilities.RESOLVE, content);
-        if (selection.kind() != RuleSnapshot.SelectionKind.SELECTED) return ConversionResult.unsupported("No content restoration capability");
+        if (selection.kind() != RuleSnapshot.SelectionKind.SELECTED) return ConversionResult.unsupported("No content restoration capability for " + content.getSchema() + "; 请重新捕获蓝图");
         ConversionResult<ResolvedBlockState> result = Objects.requireNonNull(selection.implementation().resolve(content), "restoration result");
         if (result.kind() == ConversionResult.Kind.FAILED) throw failure(result, "resolve");
         if (result.kind() != ConversionResult.Kind.SUPPORTED) return result;
@@ -88,7 +93,7 @@ public final class MinecraftContentRules implements PlacementStateResolver {
             if (!MinecraftTileEntityDataAdapter.supports(component)) return ConversionResult.unsupported("Unsupported component schema: " + component.getId());
         }
         RuleSnapshot.Selection<ContentTransform> selection = select(MinecraftContentCapabilities.TRANSFORM, content);
-        if (selection.kind() != RuleSnapshot.SelectionKind.SELECTED) return ConversionResult.unsupported("No content transform capability");
+        if (selection.kind() != RuleSnapshot.SelectionKind.SELECTED) return ConversionResult.unsupported("No content transform capability for " + content.getSchema() + "; 请重新捕获蓝图");
         ConversionResult<BlueprintContent> result = Objects.requireNonNull(selection.implementation().transform(content, transform), "transform result");
         if (result.kind() == ConversionResult.Kind.FAILED) throw failure(result, "transform");
         if (result.kind() == ConversionResult.Kind.SUPPORTED) {
@@ -139,21 +144,13 @@ public final class MinecraftContentRules implements PlacementStateResolver {
             "cost", content.getState().getType()).cost(content, state), "cost result");
         if (result.kind() != ConversionResult.Kind.SUPPORTED) return result;
         MaterialPrice price = result.value();
-        boolean container = selected(select(MinecraftContentCapabilities.CLASSIFY, content), "classification",
-            content.getState().getType()).isContainer(content, state);
-        // 旧贡献者尚不生成物品数据；统一入口切换时把这段宿主约定迁回宿主贡献者。
-        java.util.List<RequiredItemStack> items = new java.util.ArrayList<RequiredItemStack>();
         for (RequiredItemStack item : price.items()) {
             Object name = net.minecraft.item.Item.itemRegistry.getNameForObject(item.getItem());
             if (name == null || net.minecraft.item.Item.itemRegistry.getObject(name) != item.getItem()) {
                 throw new IOException("Priced item is no longer registered");
             }
-            net.minecraft.nbt.NBTTagCompound data = PlacementItemCostResolver.tileEntityNbtForCost(
-                state.getBlock(), state.getMetadata(), content.getComponent(ComponentData.BLOCK_ENTITY), trusted.adapter, container);
-            items.add(item.getItemTag() != null || data == null ? item
-                : RequiredItemStack.of(item.getItem(), item.getDamage(), item.getCount(), data));
         }
-        return ConversionResult.supported(MaterialPrice.ofItems(items));
+        return result;
     }
 
     @Override public void validate(BlueprintContent content) throws IOException {

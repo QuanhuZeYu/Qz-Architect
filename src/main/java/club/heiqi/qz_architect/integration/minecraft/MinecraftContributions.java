@@ -34,8 +34,9 @@ public final class MinecraftContributions {
 
     /** 宿主可为独立解释环境装配自己的注册表；仍复用相同的内容边界与可信安全能力。 */
     public static void registerVanilla(ContributionRegistry registry) {
-        TrustedComponentServices.register(registry);
-        HostContentContributor.registerLegacy(registry);
+        java.util.function.Supplier<TrustedComponentServices> trusted = TrustedComponentServices.register(registry);
+        club.heiqi.qz_architect.integration.minecraft.vanilla.VanillaContentContributor.register(registry, trusted);
+        HostContentContributor.register(registry, trusted);
     }
 
     public static synchronized void freeze() {

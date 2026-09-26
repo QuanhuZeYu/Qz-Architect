@@ -26,7 +26,7 @@ public final class MinecraftRegistryView {
             ContentId id = ContentId.parse(name.toString());
             byId.put(id, block);
             byBlock.put(block, id);
-            items.put(block, PlacementItemCostResolver.placementItem(block));
+            items.put(block, Item.getItemFromBlock(block));
         }
         Map<ContentId, Item> byItemId = new LinkedHashMap<>();
         for (Object name : Item.itemRegistry.getKeys()) {
@@ -44,12 +44,15 @@ public final class MinecraftRegistryView {
     ContentId name(Block block) { return names.get(block); }
     Item placementItem(Block block) { return placementItems.get(block); }
     java.util.Set<ContentId> ids() { return blocks.keySet(); }
-    String signature() {
+    public String signature() {
         java.util.List<String> facts = new java.util.ArrayList<String>();
         for (Map.Entry<ContentId, Block> entry : blocks.entrySet()) {
             Item item = placementItems.get(entry.getValue());
             facts.add(entry.getKey() + ":" + entry.getValue().getClass().getName() + ":"
-                + (item == null ? "free" : String.valueOf(Item.itemRegistry.getNameForObject(item))));
+                + (item == null ? "unsupported" : String.valueOf(Item.itemRegistry.getNameForObject(item))));
+        }
+        for (Map.Entry<ContentId, Item> entry : registeredItems.entrySet()) {
+            facts.add("item=" + entry.getKey() + ":" + entry.getValue().getClass().getName());
         }
         Collections.sort(facts);
         return club.heiqi.qz_architect.blueprint.projection.BudgetIdentity.fingerprint(facts);

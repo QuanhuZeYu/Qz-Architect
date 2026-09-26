@@ -114,23 +114,8 @@ import net.minecraft.world.storage.ISaveHandler;
 import sun.misc.Unsafe;
 
 /**
- * <b>放置流水线的仓内端到端防线</b>——本仓最危险的一条链（它会写世界）此前在仓内零覆盖。
- *
- * <p><b>为什么能在这里跑起来</b>：放置作业原先硬依赖具体类 {@link LegacyBlockStateAdapter}，而纯 JVM 里
- * {@code Block.blockRegistry} 为空（{@code Blocks.air} 实测为 null），作业连第一个阶段都进不去。抽出
- * {@link PlacementStateResolver} 端口后，本用例注入一个不碰注册表的解析器，用 MC 空壳（{@code Unsafe}
- * 分配、构造器不执行）驱动<b>真实作业类</b>。</p>
- *
- * <p><b>实测覆盖到哪一步（口径随能力订正过一次，以实测为准）</b>：第一版只有预检相位的两条终态路径；
- * 记账端口（{@link BlockIdentityResolver}）与游标端口（{@link PlacementCursorSource}）落地后，本类已能推着真实作业
- * 走完「预检 → 快照 → 写入 → 终局化 → 校验 → 通知 → 成功」，以及三条失败路径（写后冲突、终局化元数据不符、
- * 校验相位抓到世界又被改动）与整条回滚链（含回滚不完整、账本读失败）。<b>仍不由本类覆盖</b>：真实方块注册表 /
- * TE 语义（用 {@code FakeBlockIdentity} 与合成方块顶上）、{@code submit} 的受理校验、以及真实世界的持久化行为。</p>
- *
- * <p><b>边界（如实声明）</b>：① 世界是空壳（{@code isAirBlock} 默认恒真、写入可按开关丢弃，用来制造「写失败」），
- * 所以不校验真实方块写入与回滚内容；② 走的是直接构造作业，<b>不覆盖</b> {@code submit} 的受理校验
- * （作用域 / 上限 / 队忙 / 区块预检）；③ 终态断言读的是作业的终态回报端口（{@link ProjectionSettled}）——那正是生产侧接
- * 网络层的同一个端口，因此「作业报了什么终态」被真实覆盖，「这一帧怎么编码上线」不在本类覆盖面内。</p>
+ * 以合成世界驱动真实放置作业，覆盖预检、扣料、分步写入、失败结算与终态通知。
+ * 解析与成本策略由端口注入；真实注册表、原版TE回调与世界持久化仍需运行环境验证。
  */
 public class PlacementJobTest {
     private club.heiqi.qz_architect.integration.minecraft.ContentRulesTestSupport rulesScope;
@@ -487,15 +472,7 @@ public class PlacementJobTest {
         }
     }
 
-    /**
-     * 全空气蓝图铺在全空气世界上：流水线必须跑到终态、如实报「没有可放置内容」，且不写世界、不记账。
-     *
-     * <p>这是纯 JVM 里能走到的最远一步：<b>写入 → 校验 → 成功</b>这一段要经过生产变换链
-     * （{@code LegacyBlockStateAdapter.transform} 要求状态带 {@code LegacyBlockStateEncoding} 的原版语义属性，
-     * 且解析回退到 {@code Blocks.air}），而纯 JVM 里 {@code Block.blockRegistry} 为空——实测报
-     * {@code Blueprint state does not contain canonical legacy metadata semantics} 或解析出 null 方块。
-     * 因此「真的写下去并校验通过」仍只能由实机覆盖，本用例覆盖的是终止语义与作用域内的记账行为。</p>
-     */
+    /** 全空气蓝图必须如实结束为无可放置内容，并且不写世界、不记账。 */
     @Test
     public void nothingPlaceableEndsWithoutWritingOrRollback() throws Exception {
         File dir = Files.createTempDirectory("placement-job-test").toFile();

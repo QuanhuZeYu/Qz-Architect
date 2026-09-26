@@ -45,7 +45,6 @@ import club.heiqi.qz_architect.blueprint.projection.MaterialIdentity;
 import club.heiqi.qz_architect.blueprint.projection.Projection;
 import club.heiqi.qz_architect.blueprint.projection.ProjectionCodec;
 import club.heiqi.qz_architect.blueprint.transform.OrthogonalTransform;
-import club.heiqi.qz_architect.integration.minecraft.LegacyBlockStateAdapter;
 import club.heiqi.qz_architect.integration.minecraft.MinecraftTileEntityDataAdapter;
 import club.heiqi.qz_architect.integration.minecraft.PlacementItemCostResolver;
 import club.heiqi.qz_architect.integration.minecraft.gate.ContainerGateAdapters;
@@ -511,7 +510,8 @@ public class BudgetComputationTest {
         controller.set(emptyLoader, new cpw.mods.fml.common.LoadController(emptyLoader));
         loaderInstance.set(null, emptyLoader);
         try {
-            // 没有外部贡献者，方块与物品都用原版类；无 ItemBlock 形态沿同源规则免费。
+            // 免材料来自有签名的明确策略；缺少物品形态本身不构成免费证据。
+            price(true, null);
             Blueprint blueprint = blueprint(state());
             Projection projection = projection(blueprint);
             rulesScope.publish();

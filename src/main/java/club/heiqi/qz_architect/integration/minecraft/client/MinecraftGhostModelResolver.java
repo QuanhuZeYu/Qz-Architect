@@ -10,7 +10,6 @@ import club.heiqi.qz_architect.blueprint.ghost.GhostModelResolver;
 import club.heiqi.qz_architect.blueprint.ghost.GhostStateView;
 import club.heiqi.qz_architect.blueprint.ghost.UnsupportedGhostBlocks;
 import club.heiqi.qz_architect.blueprint.model.BlueprintState;
-import club.heiqi.qz_architect.integration.minecraft.LegacyBlockStateAdapter;
 import club.heiqi.qz_architect.integration.minecraft.ResolvedBlockState;
 import cpw.mods.fml.relauncher.Side;
 import cpw.mods.fml.relauncher.SideOnly;

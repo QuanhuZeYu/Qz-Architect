@@ -58,20 +58,5 @@ public final class VanillaContentDefinition {
         return new VanillaContentDefinition(id, block, states, VanillaTileEntityRules.forBlock(id, trusted),
             materials::price, (source, resolved) -> VanillaTileEntityRules.isContainer(id));
     }
-    // 目录在任务3—6逐项装入规则，任务8接入生产前删除此施工占位；绝不默认恒等恢复。
-    static VanillaContentDefinition pending(ContentId id, Block block) {
-        String reason = "Vanilla content rule is not installed: " + id;
-        VanillaStateRule states = new VanillaStateRule() {
-            public ConversionResult<ResolvedBlockState> resolve(BlueprintState state, Block registeredBlock) {
-                return ConversionResult.unsupported(reason);
-            }
-            public ConversionResult<BlueprintState> transform(BlueprintState state, OrthogonalTransform transform) {
-                return ConversionResult.unsupported(reason);
-            }
-            public ContentRelations relations() { return SINGLE; }
-        };
-        return new VanillaContentDefinition(id, block, states,
-            (source, target, transform) -> ConversionResult.unsupported(reason),
-            (source, resolved) -> ConversionResult.unsupported(reason), (source, resolved) -> false);
-    }
+
 }

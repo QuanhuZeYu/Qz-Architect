@@ -60,7 +60,7 @@ public class MinecraftContentRulesTest {
     @Test public void oneBundleBindsBothSidesAndAllInterpretationsForWholePreparation() throws Exception {
         try (HostRegistry host = new HostRegistry()) {
             ContributionRegistry registry = new ContributionRegistry();
-            MinecraftContributions.registerVanilla(registry);
+            HostContentContributor.register(registry);
             int[] configuration = { 1 };
             int[] binds = { 0 };
             registry.register(OWNER, Arrays.<Capability<?>>asList(MinecraftContentCapabilities.CAPTURE,
@@ -81,7 +81,7 @@ public class MinecraftContentRulesTest {
                     };
                     return Arrays.<BoundContribution<?>>asList(
                         binding(MinecraftContentCapabilities.CAPTURE, HOST, MinecraftContentCapabilities.OBSERVATION, value,
-                            (world,x,y,z) -> ConversionResult.supported(content(x))),
+                            observation -> ConversionResult.supported(content(observation.x()))),
                         binding(MinecraftContentCapabilities.RESOLVE, BLUEPRINT, SCHEMA, value,
                             content -> ConversionResult.supported(new ResolvedBlockState(host.block, value))),
                         binding(MinecraftContentCapabilities.TRANSFORM, BLUEPRINT, SCHEMA, value,
@@ -132,7 +132,7 @@ public class MinecraftContentRulesTest {
     @Test public void explicitRefusalAndWrongSchemaNeverFallBackToVanilla() throws Exception {
         try (HostRegistry host = new HostRegistry()) {
             ContributionRegistry registry = new ContributionRegistry();
-            MinecraftContributions.registerVanilla(registry);
+            HostContentContributor.register(registry);
             int[] calls = { 0 };
             registry.register(OWNER, MinecraftContentCapabilities.RESOLVE, () -> binding(
                 MinecraftContentCapabilities.RESOLVE, HOST, LegacyBlockStateEncoding.SCHEMA, 1,
@@ -159,7 +159,7 @@ public class MinecraftContentRulesTest {
                     Collections.singletonList(PART), "恢复会丢失运行位"));
             for (ConversionResult<ResolvedBlockState> refusal : refusals) {
                 ContributionRegistry registry = new ContributionRegistry();
-                MinecraftContributions.registerVanilla(registry);
+                HostContentContributor.register(registry);
                 registry.register(OWNER, MinecraftContentCapabilities.TRANSFORM, () -> binding(
                     MinecraftContentCapabilities.TRANSFORM, BLUEPRINT, SCHEMA, 0,
                     (cell, transform) -> ConversionResult.supported(cell)));
@@ -191,7 +191,7 @@ public class MinecraftContentRulesTest {
         try (HostRegistry host = new HostRegistry()) {
             IOException cause = new IOException("恢复器故障");
             ContributionRegistry registry = new ContributionRegistry();
-            MinecraftContributions.registerVanilla(registry);
+            HostContentContributor.register(registry);
             registry.register(OWNER, MinecraftContentCapabilities.TRANSFORM, () -> binding(
                 MinecraftContentCapabilities.TRANSFORM, BLUEPRINT, SCHEMA, 0,
                 (cell, transform) -> ConversionResult.supported(cell)));
@@ -220,7 +220,7 @@ public class MinecraftContentRulesTest {
                 ConversionResult.failed(new IOException("计价失败")));
             for (ConversionResult<MaterialPrice> outcome : outcomes) {
                 ContributionRegistry registry = new ContributionRegistry();
-                MinecraftContributions.registerVanilla(registry);
+                HostContentContributor.register(registry);
                 registry.register(OWNER, MinecraftContentCapabilities.COST, () -> binding(
                     MinecraftContentCapabilities.COST, BLUEPRINT, SCHEMA, 0, (cell, state) -> outcome));
                 registry.freeze();
@@ -236,7 +236,6 @@ public class MinecraftContentRulesTest {
         try (HostRegistry host = new HostRegistry()) {
             HostRegistry.add(Block.blockRegistry, 3, "minecraft:stone", new Block(Material.rock) {});
             ContributionRegistry registry = new ContributionRegistry();
-            TrustedComponentServices.register(registry);
             HostContentContributor.register(registry);
             registry.freeze();
             RuleSnapshot snapshot = registry.snapshot();
@@ -250,6 +249,19 @@ public class MinecraftContentRulesTest {
                 ContentId.parse("minecraft:stone"), MinecraftContentCapabilities.OBSERVATION).kind());
             assertNotEquals(RuleSnapshot.SelectionKind.SELECTED, snapshot.select(MinecraftContentCapabilities.RESOLVE,
                 ContentId.parse("minecraft:stone"), LegacyBlockStateEncoding.SCHEMA).kind());
+        }
+    }
+
+    @Test public void captureObservesBlockMetadataAndTileEntityOnlyOnce() throws Exception {
+        try (HostRegistry host = new HostRegistry()) {
+            ContributionRegistry registry = new ContributionRegistry();
+            HostContentContributor.register(registry);
+            registry.freeze();
+            ProbeWorld world = world(host.block);
+            BlueprintContent captured = new MinecraftContentRules(registry.snapshot()).capture(world, 0, 64, 0);
+            assertEquals(HOST, captured.getState().getType());
+            assertArrayEquals(new int[] { 1, 1, 1, 0 }, new int[] {
+                world.blockReads, world.metadataReads, world.tileReads, world.airReads });
         }
     }
 
@@ -268,12 +280,13 @@ public class MinecraftContentRulesTest {
     private static final class ProbeWorld extends World {
         private Block block;
         private Block alternate;
+        private int blockReads, metadataReads, tileReads, airReads;
         ProbeWorld(Block block) { super(null, "content", (WorldProvider) null,
             new WorldSettings(0L, WorldSettings.GameType.CREATIVE, false, false, WorldType.FLAT), (Profiler) null); this.block = block; }
-        public boolean isAirBlock(int x,int y,int z) { return false; }
-        public Block getBlock(int x,int y,int z) { return x == 2 ? alternate : block; }
-        public net.minecraft.tileentity.TileEntity getTileEntity(int x,int y,int z) { return null; }
-        public int getBlockMetadata(int x,int y,int z) { return 0; }
+        public boolean isAirBlock(int x,int y,int z) { airReads++; return false; }
+        public Block getBlock(int x,int y,int z) { blockReads++; return x == 2 ? alternate : block; }
+        public net.minecraft.tileentity.TileEntity getTileEntity(int x,int y,int z) { tileReads++; return null; }
+        public int getBlockMetadata(int x,int y,int z) { metadataReads++; return 0; }
         protected IChunkProvider createChunkProvider() { throw new UnsupportedOperationException(); }
         protected int func_152379_p() { return 0; }
         public Entity getEntityByID(int id) { return null; }

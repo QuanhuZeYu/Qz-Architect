@@ -1,0 +1,185 @@
+package club.heiqi.qz_architect.integration.minecraft.vanilla;
+
+import static org.junit.Assert.*;
+import java.lang.reflect.Constructor;
+import java.lang.reflect.Method;
+import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.Map;
+import java.util.function.Supplier;
+import org.junit.Test;
+import cpw.mods.fml.common.registry.FMLControlledNamespacedRegistry;
+import net.minecraft.block.Block;
+import net.minecraft.block.material.Material;
+import net.minecraft.item.Item;
+import net.minecraft.nbt.NBTTagCompound;
+import net.minecraft.tileentity.TileEntity;
+import net.minecraft.world.World;
+import club.heiqi.qz_architect.blueprint.adapter.BoundContribution;
+import club.heiqi.qz_architect.blueprint.adapter.ContributionDescriptor;
+import club.heiqi.qz_architect.blueprint.adapter.ContributionRegistry;
+import club.heiqi.qz_architect.blueprint.adapter.ContentSelection;
+import club.heiqi.qz_architect.blueprint.adapter.ConversionResult;
+import club.heiqi.qz_architect.blueprint.adapter.RuleSnapshot;
+import club.heiqi.qz_architect.blueprint.adapter.SchemaRange;
+import club.heiqi.qz_architect.blueprint.capture.LegacyBlockStateEncoding;
+import club.heiqi.qz_architect.blueprint.model.Blueprint;
+import club.heiqi.qz_architect.blueprint.model.BlueprintContent;
+import club.heiqi.qz_architect.blueprint.model.BlueprintHeader;
+import club.heiqi.qz_architect.blueprint.model.ComponentData;
+import club.heiqi.qz_architect.blueprint.model.ContentId;
+import club.heiqi.qz_architect.blueprint.transform.OrthogonalTransform;
+import club.heiqi.qz_architect.integration.minecraft.HostContentContributor;
+import club.heiqi.qz_architect.integration.minecraft.MaterialPrice;
+import club.heiqi.qz_architect.integration.minecraft.MinecraftContentRules;
+import club.heiqi.qz_architect.integration.minecraft.MinecraftContentCapabilities;
+import club.heiqi.qz_architect.integration.minecraft.MinecraftRegistryView;
+import club.heiqi.qz_architect.integration.minecraft.PlacementTargetResolver;
+import club.heiqi.qz_architect.integration.minecraft.TrustedComponentServices;
+import club.heiqi.qz_architect.integration.minecraft.TransformedPlacementCursor;
+import club.heiqi.qz_architect.integration.minecraft.TransformedBlueprintMaterializer;
+
+/** 非空目录穿过真实贡献装配与公共消费端口；夹具对象不冒充实机注册初始化证据。 */
+public class VanillaContentContributorTest {
+    private static final ContentId FURNACE = ContentId.parse("minecraft:lit_furnace");
+    @Test public void capturedFurnaceFlowsThroughIdentityRotationPreviewAndSurvivalPrice() throws Exception {
+        try (Fixture fixture = new Fixture()) {
+            ContributionRegistry registry = fixture.registry();
+            registry.freeze();
+            MinecraftContentRules rules = new MinecraftContentRules(registry.snapshot());
+            ObservedWorld world = world(fixture.blocks.get(FURNACE));
+            BlueprintContent captured = rules.capture(world, 11, 12, 13);
+            assertArrayEquals(new int[] { 1, 1, 1 }, new int[] { world.blockReads, world.metadataReads, world.tileReads });
+            assertEquals(VanillaBlockStateEncoding.SCHEMA, captured.getState().getSchema());
+            assertEquals(2, VanillaBlockStateEncoding.metadata(captured.getState()));
+            world.tile.burn = 0;
+            assertEquals(120, rules.components().readFields(captured.getComponent(ComponentData.BLOCK_ENTITY)).getShort("BurnTime"));
+            assertFalse(rules.components().readFields(captured.getComponent(ComponentData.BLOCK_ENTITY)).hasKey("x"));
+            BlueprintContent identity = rules.transform(captured, OrthogonalTransform.identity()).value();
+            assertSame(world.block, rules.resolve(identity).getBlock());
+            BlueprintContent rotated = rules.transform(captured, OrthogonalTransform.quarterTurnY()).value();
+            assertEquals(5, rules.resolve(rotated).getMetadata());
+            assertEquals(120, rules.components().readFields(rotated.getComponent(ComponentData.BLOCK_ENTITY)).getShort("BurnTime"));
+            BlueprintHeader header = new BlueprintHeader(ContentId.parse("test:furnace"), "Furnace", 1, 1, 1);
+            club.heiqi.qz_architect.blueprint.capture.DenseBlueprintCellSource cells =
+                club.heiqi.qz_architect.blueprint.capture.CaptureTestSources.cells(header, (x,y,z) -> captured.getState(),
+                    (x,y,z) -> captured.getComponents());
+            Blueprint blueprint = Blueprint.builder(header).append(cells.getCell(0)).build();
+            assertTrue(new TransformedPlacementCursor(blueprint, OrthogonalTransform.identity(), rules).get(0).isSupported());
+            Blueprint preview = TransformedBlueprintMaterializer.materialize(blueprint, OrthogonalTransform.quarterTurnY(), rules);
+            assertSame(world.block, rules.resolve(new BlueprintContent(preview.getCell(0).getPaletteState(preview.getCell(0).getPaletteId(0)), preview.getCell(0).getComponents(0))).getBlock());
+            BlueprintContent budget = new PlacementTargetResolver(rules).prepareMaterialBudget(rotated).value().getContent();
+            assertEquals(0, budget.getComponentCount());
+            MaterialPrice price = rules.cost(budget, rules.resolve(budget)).value();
+            assertEquals(1, price.items().size());
+            assertSame(fixture.item, price.items().get(0).getItem());
+            assertEquals(1, price.items().get(0).getCount());
+            assertNull(price.items().get(0).getItemTag());
+        }
+    }
+    @Test public void oldVanillaSchemaNeverFallsBackAndCostCanBeOverriddenAlone() throws Exception {
+        try (Fixture fixture = new Fixture()) {
+            ContributionRegistry registry = fixture.registry();
+            int[] calls = { 0 };
+            ContentId plugin = ContentId.parse("test:cost_override");
+            registry.register(plugin, MinecraftContentCapabilities.COST, () -> new BoundContribution<>(
+                new ContributionDescriptor<>(plugin, MinecraftContentCapabilities.COST, ContentSelection.indexed(Collections.singleton(FURNACE)),
+                    SchemaRange.exactly(VanillaBlockStateEncoding.SCHEMA), 10, "cost-only", ContributionDescriptor.ExecutionDomain.OWNER_THREAD),
+                (source, resolved) -> { calls[0]++; return ConversionResult.supported(MaterialPrice.of(fixture.item, 0, 3, null)); }));
+            registry.freeze();
+            MinecraftContentRules rules = new MinecraftContentRules(registry.snapshot());
+            BlueprintContent old = new BlueprintContent(LegacyBlockStateEncoding.opaque(FURNACE, 2), new ComponentData[0]);
+            ConversionResult<BlueprintContent> rejected = rules.transform(old, OrthogonalTransform.identity());
+            assertEquals(ConversionResult.Kind.UNSUPPORTED, rejected.kind());
+            assertTrue(rejected.diagnostic().contains("重新捕获"));
+            assertNull(rules.resolve(old));
+            BlueprintContent content = rules.capture(world(fixture.blocks.get(FURNACE)), 0, 0, 0);
+            assertEquals(ConversionResult.Kind.SUPPORTED, rules.transform(content, OrthogonalTransform.identity()).kind());
+            assertEquals(3, rules.cost(content, rules.resolve(content)).value().items().get(0).getCount());
+            assertEquals(1, calls[0]);
+            assertTrue(rules.isContainer(content, rules.resolve(content)));
+        }
+    }
+    @Test public void failedRebindDoesNotPublishPartialTrustedServicesOrReplaceOldSnapshot() throws Exception {
+        try (Fixture fixture = new Fixture()) {
+            ContributionRegistry registry = fixture.registry();
+            registry.freeze();
+            RuleSnapshot before = registry.snapshot();
+            MinecraftContentRules old = new MinecraftContentRules(before);
+            BlueprintContent captured = old.capture(world(fixture.blocks.get(FURNACE)), 0, 0, 0);
+            fixture.failBind = true;
+            assertThrows(IllegalStateException.class, registry::invalidate);
+            assertSame(before, registry.snapshot());
+            assertEquals(ConversionResult.Kind.SUPPORTED, old.transform(captured, OrthogonalTransform.identity()).kind());
+            fixture.failBind = false;
+            registry.invalidate();
+            MinecraftContentRules next = new MinecraftContentRules(registry.snapshot());
+            assertNotSame(old.components(), next.components());
+            assertEquals(ConversionResult.Kind.SUPPORTED, old.transform(captured, OrthogonalTransform.identity()).kind());
+            assertEquals(ConversionResult.Kind.SUPPORTED, next.transform(captured, OrthogonalTransform.identity()).kind());
+        }
+    }
+    private static ObservedWorld world(Block block) throws Exception {
+        java.lang.reflect.Field field = sun.misc.Unsafe.class.getDeclaredField("theUnsafe"); field.setAccessible(true);
+        ObservedWorld world = (ObservedWorld) ((sun.misc.Unsafe) field.get(null)).allocateInstance(ObservedWorld.class);
+        world.block = block; world.tile = new ObservedTile(); return world;
+    }
+    private static final class ObservedTile extends TileEntity {
+        int burn = 120;
+        public void writeToNBT(NBTTagCompound fields) {
+            fields.setString("id", "Furnace"); fields.setShort("BurnTime", (short) burn);
+            fields.setInteger("x", 11); fields.setInteger("y", 12); fields.setInteger("z", 13);
+        }
+    }
+    private static final class ObservedWorld extends World {
+        Block block; ObservedTile tile; int blockReads, metadataReads, tileReads;
+        ObservedWorld() { super(null, "fixture", (net.minecraft.world.WorldProvider) null, (net.minecraft.world.WorldSettings) null, null); }
+        public Block getBlock(int x,int y,int z) { blockReads++; return block; }
+        public int getBlockMetadata(int x,int y,int z) { metadataReads++; return 2; }
+        public TileEntity getTileEntity(int x,int y,int z) { tileReads++; return tile; }
+        protected net.minecraft.world.chunk.IChunkProvider createChunkProvider() { throw new UnsupportedOperationException(); }
+        protected int func_152379_p() { return 0; }
+        public net.minecraft.entity.Entity getEntityByID(int id) { return null; }
+    }
+    private static final class Fixture implements AutoCloseable {
+        final Map<ContentId, Block> blocks = new LinkedHashMap<>();
+        final Item item = new Item();
+        final Object previousBlocks, previousItems;
+        boolean failBind;
+        Fixture() throws Exception {
+            previousBlocks = fresh(Block.class, 4095, 0, (char) 1);
+            previousItems = fresh(Item.class, 31999, 4096, (char) 2);
+            copy(previousBlocks, Block.blockRegistry); copy(previousItems, Item.itemRegistry);
+            copy(Block.blockRegistry, fresh(Block.class, 4095, 0, (char) 1));
+            copy(Item.itemRegistry, fresh(Item.class, 31999, 4096, (char) 2));
+            try {
+                blocks.put(FURNACE, new Block(Material.rock) {});
+                add(Block.blockRegistry, 62, FURNACE.toString(), blocks.get(FURNACE));
+                add(Item.itemRegistry, 4096, "minecraft:furnace", item);
+            } catch (Exception failure) { close(); throw failure; }
+        }
+        ContributionRegistry registry() {
+            ContributionRegistry registry = new ContributionRegistry();
+            Supplier<TrustedComponentServices> services = TrustedComponentServices.register(registry);
+            VanillaContentContributor.register(registry, services, (view, trusted) -> {
+                if (failBind) throw new IllegalStateException("fixture binding failed");
+                return new VanillaContentCatalog(blocks, view.blocks(), view.items(), trusted);
+            });
+            HostContentContributor.register(registry, services);
+            return registry;
+        }
+        static Object fresh(Class<?> type, int max, int min, char kind) throws Exception {
+            Constructor<?> c = FMLControlledNamespacedRegistry.class.getDeclaredConstructor(String.class,int.class,int.class,Class.class,char.class);
+            c.setAccessible(true); return c.newInstance(null,max,min,type,kind);
+        }
+        static void copy(Object target,Object source) throws Exception {
+            Method m = FMLControlledNamespacedRegistry.class.getDeclaredMethod("set",FMLControlledNamespacedRegistry.class);
+            m.setAccessible(true); m.invoke(target,source);
+        }
+        static void add(Object registry,int id,String name,Object value) throws Exception {
+            Method m = FMLControlledNamespacedRegistry.class.getDeclaredMethod("addObjectRaw",int.class,String.class,Object.class);
+            m.setAccessible(true); m.invoke(registry,id,name,value);
+        }
+        public void close() throws Exception { copy(Block.blockRegistry,previousBlocks); copy(Item.itemRegistry,previousItems); }
+    }
+}

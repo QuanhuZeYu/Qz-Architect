@@ -135,7 +135,7 @@ public class CaptureRecoveryInspectorTest {
     private static MinecraftContentRules rules(MinecraftContentRulesTest.HostRegistry host,
         ConversionResult<ResolvedBlockState> refusal) {
         ContributionRegistry registry = new ContributionRegistry();
-        MinecraftContributions.registerVanilla(registry);
+        HostContentContributor.register(registry);
         registry.register(OWNER, MinecraftContentCapabilities.TRANSFORM, () -> binding(
             MinecraftContentCapabilities.TRANSFORM, (source, transform) -> ConversionResult.supported(source)));
         registry.register(OWNER, MinecraftContentCapabilities.RESOLVE, () -> binding(

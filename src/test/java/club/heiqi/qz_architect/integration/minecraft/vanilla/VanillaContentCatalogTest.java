@@ -18,11 +18,16 @@ import club.heiqi.qz_architect.integration.minecraft.ResolvedBlockState;
 /** 绑定只消费传入的观察；空观察不会永久缓存，也不污染 JVM 的全局原版注册表。 */
 public class VanillaContentCatalogTest {
     private static final ContentId STONE = ContentId.parse("minecraft:stone");
+    private static VanillaContentDefinition definition(ContentId id, Block block) {
+        return VanillaContentDefinition.withStates(id, block, BasicStateFamily.ruleFor(STONE),
+            new VanillaMaterialRules(Collections.emptyMap(), new club.heiqi.qz_architect.integration.minecraft.MinecraftTileEntityDataAdapter()),
+            new club.heiqi.qz_architect.integration.minecraft.MinecraftTileEntityDataAdapter());
+    }
     private static final class Stone extends Block { Stone() { super(Material.rock); } }
     @Test public void missingRegistryCanBeRetriedAndSameNameOrSubclassDoesNotClaimIdentity() throws Exception {
         Block block = new Stone();
         Map<ContentId, Block> vanilla = Collections.singletonMap(STONE, block);
-        VanillaContentDefinition definition = VanillaContentDefinition.pending(STONE, block);
+        VanillaContentDefinition definition = definition(STONE, block);
         assertThrows(IllegalStateException.class, () -> new VanillaContentCatalog(vanilla, Collections.emptyMap(), Arrays.asList(definition)));
         assertThrows(IllegalStateException.class, () -> new VanillaContentCatalog(vanilla, Collections.singletonMap(STONE, new Stone()), Arrays.asList(definition)));
         VanillaContentCatalog ready = new VanillaContentCatalog(vanilla, vanilla, Arrays.asList(definition));
@@ -34,7 +39,7 @@ public class VanillaContentCatalogTest {
     }
     @Test public void boundCatalogInstallsExplicitFamiliesAndRetainsUnknownRejection() throws Exception {
         Map<ContentId, Block> vanilla = new LinkedHashMap<>();
-        for (String name : new String[] { "stone", "log", "furnace", "torch", "rail", "future_block" }) vanilla.put(ContentId.parse("minecraft:" + name), new Stone());
+        for (String name : new String[] { "stone", "log", "furnace", "torch", "rail" }) vanilla.put(ContentId.parse("minecraft:" + name), new Stone());
         VanillaContentCatalog catalog = new VanillaContentCatalog(vanilla, vanilla, Collections.<ContentId, net.minecraft.item.Item>emptyMap());
         for (String name : new String[] { "stone", "log", "furnace", "torch", "rail" }) {
             ContentId id = ContentId.parse("minecraft:" + name);
@@ -42,7 +47,8 @@ public class VanillaContentCatalogTest {
             assertEquals(ConversionResult.Kind.SUPPORTED, catalog.definition(id).resolve(VanillaBlockStateEncoding.encode(id, meta)).kind());
         }
         ContentId unknown = ContentId.parse("minecraft:future_block");
-        assertEquals(ConversionResult.Kind.UNSUPPORTED, catalog.definition(unknown).resolve(VanillaBlockStateEncoding.encode(unknown, 0)).kind());
+        vanilla.put(unknown, new Stone());
+        assertThrows(IllegalStateException.class, () -> new VanillaContentCatalog(vanilla, vanilla, Collections.emptyMap()));
         assertEquals(ConversionResult.Kind.UNSUPPORTED, catalog.definition(STONE).resolve(VanillaBlockStateEncoding.encode(STONE, 11)).kind());
     }
     @Test public void catalogSeparatesInventoriesFromPayloadsAndUsesBoundLimits() throws Exception {
@@ -76,15 +82,15 @@ public class VanillaContentCatalogTest {
     @Test public void definitionsAreCompleteUniqueAndBoundToOneExactIdentity() {
         Block block = new Stone();
         Map<ContentId, Block> vanilla = Collections.singletonMap(STONE, block);
-        VanillaContentDefinition definition = VanillaContentDefinition.pending(STONE, block);
+        VanillaContentDefinition definition = definition(STONE, block);
         assertThrows(IllegalStateException.class, () -> new VanillaContentCatalog(vanilla, vanilla, Collections.emptyList()));
         assertThrows(IllegalStateException.class, () -> new VanillaContentCatalog(vanilla, vanilla, Arrays.asList(definition, definition)));
         assertThrows(IllegalStateException.class, () -> new VanillaContentCatalog(vanilla, vanilla,
-            Arrays.asList(VanillaContentDefinition.pending(STONE, new Stone()))));
+            Arrays.asList(definition(STONE, new Stone()))));
         Map<ContentId, Block> aliases = new LinkedHashMap<ContentId, Block>(vanilla);
         ContentId alias = ContentId.parse("minecraft:alias");
         aliases.put(alias, block);
         assertThrows(IllegalStateException.class, () -> new VanillaContentCatalog(aliases, aliases,
-            Arrays.asList(definition, VanillaContentDefinition.pending(alias, block))));
+            Arrays.asList(definition, definition(alias, block))));
     }
 }

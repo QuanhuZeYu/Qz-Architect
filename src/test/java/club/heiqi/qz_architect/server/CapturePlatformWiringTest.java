@@ -75,7 +75,7 @@ import sun.misc.Unsafe;
  * 再通过字段偏移注入 {@code worldObj}/{@code dimension}/{@code isDead}/{@code mcServer}/{@code provider}/
  * {@code playerEntityList}。于是真实生产类 {@code submit}/ {@code environmentFor} 被原样执行；成功路径注册的是
  * <b>生产内置适配器</b> {@code VanillaWorldCaptureAdapter}，世界读取链（{@code MinecraftWorldCaptureSource} →
- * {@code LegacyBlockStateAdapter.read} → 空壳的 {@code isAirBlock}）因此真的被走到，那四个覆写不是死代码。</p>
+ * {@code MinecraftContentRules.capture} → 空壳的 {@code getBlock}）因此真的被走到。</p>
  *
  * <p><b>边界（如实声明）</b>：空壳世界一律回答「空气 / 无 TE」，因此不校验真实方块与 TE 的采集口径，
  * 也不覆盖真实注册表里「第三方先于内置被询问」的顺序（那条由 {@code BlueprintCaptureAdaptersTest} 覆盖）；

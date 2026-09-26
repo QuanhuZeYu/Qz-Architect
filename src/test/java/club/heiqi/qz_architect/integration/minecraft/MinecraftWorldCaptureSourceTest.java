@@ -39,10 +39,10 @@ public class MinecraftWorldCaptureSourceTest {
         RuntimeException failure;
         ProbeWorld() { super(null, "capture", (WorldProvider) null,
             new WorldSettings(0L, WorldSettings.GameType.CREATIVE, false, false, WorldType.FLAT), (Profiler) null); }
-        public boolean isAirBlock(int x, int y, int z) {
+        public net.minecraft.block.Block getBlock(int x, int y, int z) {
             if (failure != null) throw failure;
             observed = x + "," + y + "," + z;
-            return true;
+            return net.minecraft.init.Blocks.air;
         }
         protected IChunkProvider createChunkProvider() { throw new UnsupportedOperationException(); }
         protected int func_152379_p() { return 0; }

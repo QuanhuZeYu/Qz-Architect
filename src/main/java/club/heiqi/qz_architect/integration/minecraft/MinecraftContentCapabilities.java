@@ -1,7 +1,6 @@
 package club.heiqi.qz_architect.integration.minecraft;
 
 import java.io.IOException;
-import net.minecraft.world.World;
 import club.heiqi.qz_architect.blueprint.adapter.Capability;
 import club.heiqi.qz_architect.blueprint.adapter.ContentTransform;
 import club.heiqi.qz_architect.blueprint.adapter.ContentRelations;
@@ -22,7 +21,7 @@ public final class MinecraftContentCapabilities {
     public static final Capability<Classify> CLASSIFY = capability("classify", Classify.class);
 
     @FunctionalInterface public interface Capture {
-        ConversionResult<BlueprintContent> capture(World world, int x, int y, int z) throws IOException;
+        ConversionResult<BlueprintContent> capture(MinecraftContentObservation observation) throws IOException;
     }
     @FunctionalInterface public interface Resolve {
         ConversionResult<ResolvedBlockState> resolve(BlueprintContent content) throws IOException;
