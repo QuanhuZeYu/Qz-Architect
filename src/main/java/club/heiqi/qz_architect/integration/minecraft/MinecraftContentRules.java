@@ -16,7 +16,7 @@ import club.heiqi.qz_architect.blueprint.model.ComponentData;
 import club.heiqi.qz_architect.blueprint.model.ContentId;
 import club.heiqi.qz_architect.blueprint.model.RelativeOffset;
 import club.heiqi.qz_architect.blueprint.transform.OrthogonalTransform;
-import club.heiqi.qz_architect.integration.minecraft.LegacyBlockStateAdapter.ResolvedState;
+import club.heiqi.qz_architect.integration.minecraft.ResolvedBlockState;
 
 /** 一次创建/准备/预算/安装共用的内容规则会话；未声明能力及明确拒绝都不回落其它贡献者。 */
 public final class MinecraftContentRules implements PlacementStateResolver {
@@ -30,7 +30,7 @@ public final class MinecraftContentRules implements PlacementStateResolver {
         if (binding.kind() != RuleSnapshot.SelectionKind.SELECTED) throw new IllegalArgumentException("Missing trusted component binding");
         trusted = binding.implementation();
     }
-    @Override public boolean isLiquid(ResolvedState state) {
+    @Override public boolean isLiquid(ResolvedBlockState state) {
         if (state == null || state.getBlock() == null) return false;
         return state.getBlock().getMaterial() != null && state.getBlock().getMaterial().isLiquid();
     }
@@ -58,15 +58,15 @@ public final class MinecraftContentRules implements PlacementStateResolver {
         return result;
     }
 
-    public ResolvedState resolve(BlueprintContent content) throws IOException {
-        if (content.getState().isEmpty()) return new ResolvedState(Blocks.air, 0);
+    public ResolvedBlockState resolve(BlueprintContent content) throws IOException {
+        if (content.getState().isEmpty()) return new ResolvedBlockState(Blocks.air, 0);
         validate(content);
         RuleSnapshot.Selection<MinecraftContentCapabilities.Resolve> selection = select(MinecraftContentCapabilities.RESOLVE, content);
         if (selection.kind() != RuleSnapshot.SelectionKind.SELECTED) return null;
-        ConversionResult<ResolvedState> result = selection.implementation().resolve(content);
+        ConversionResult<ResolvedBlockState> result = selection.implementation().resolve(content);
         if (result.kind() == ConversionResult.Kind.FAILED) throw failure(result, "resolve");
         if (result.kind() != ConversionResult.Kind.SUPPORTED) return null;
-        ResolvedState state = result.value();
+        ResolvedBlockState state = result.value();
         // 解释来自快照，注册对象可用性来自提交时的宿主；失效对象不能继续用于世界写。
         Object name = state.getBlock() == null ? null : Block.blockRegistry.getNameForObject(state.getBlock());
         if (state.getBlock() != Blocks.air && (name == null || Block.blockRegistry.getObject(name) != state.getBlock())) {
@@ -102,25 +102,33 @@ public final class MinecraftContentRules implements PlacementStateResolver {
         return selected(select(MinecraftContentCapabilities.RELATIONS, content), "relations", content.getState().getType());
     }
 
-    @Override public boolean isContainer(BlueprintContent content, ResolvedState state) throws IOException {
+    @Override public boolean isContainer(BlueprintContent content, ResolvedBlockState state) throws IOException {
         return !content.getState().isEmpty() && selected(select(MinecraftContentCapabilities.CLASSIFY, content),
             "classification", content.getState().getType()).isContainer(content, state);
     }
 
-    public RequiredItemStack cost(BlueprintContent content, ResolvedState state) throws IOException {
-        if (content.getState().isEmpty() || state.getBlock() == Blocks.air) return null;
+    public ConversionResult<MaterialPrice> cost(BlueprintContent content, ResolvedBlockState state) throws IOException {
+        if (content.getState().isEmpty() || state.getBlock() == Blocks.air) return ConversionResult.supported(MaterialPrice.free());
         validate(content);
-        MaterialPrice price = supported(selected(select(MinecraftContentCapabilities.COST, content),
-            "cost", content.getState().getType()).cost(content, state), "cost", content.getState().getType());
+        ConversionResult<MaterialPrice> result = Objects.requireNonNull(selected(select(MinecraftContentCapabilities.COST, content),
+            "cost", content.getState().getType()).cost(content, state), "cost result");
+        if (result.kind() != ConversionResult.Kind.SUPPORTED) return result;
+        MaterialPrice price = result.value();
         boolean container = selected(select(MinecraftContentCapabilities.CLASSIFY, content), "classification",
             content.getState().getType()).isContainer(content, state);
-        if (price.isFree()) return null;
-        Object itemName = net.minecraft.item.Item.itemRegistry.getNameForObject(price.getItem());
-        if (itemName == null || net.minecraft.item.Item.itemRegistry.getObject(itemName) != price.getItem()) {
-            throw new IOException("Priced item is no longer registered");
+        // 旧贡献者尚不生成物品数据；统一入口切换时把这段宿主约定迁回宿主贡献者。
+        java.util.List<RequiredItemStack> items = new java.util.ArrayList<RequiredItemStack>();
+        for (RequiredItemStack item : price.items()) {
+            Object name = net.minecraft.item.Item.itemRegistry.getNameForObject(item.getItem());
+            if (name == null || net.minecraft.item.Item.itemRegistry.getObject(name) != item.getItem()) {
+                throw new IOException("Priced item is no longer registered");
+            }
+            net.minecraft.nbt.NBTTagCompound data = PlacementItemCostResolver.tileEntityNbtForCost(
+                state.getBlock(), state.getMetadata(), content.getComponent(ComponentData.BLOCK_ENTITY), trusted.adapter, container);
+            items.add(item.getItemTag() != null || data == null ? item
+                : RequiredItemStack.of(item.getItem(), item.getDamage(), item.getCount(), data));
         }
-        return RequiredItemStack.of(price.getItem(), price.getDamage(), PlacementItemCostResolver.tileEntityNbtForCost(
-            state.getBlock(), state.getMetadata(), content.getComponent(ComponentData.BLOCK_ENTITY), trusted.adapter, container));
+        return ConversionResult.supported(MaterialPrice.ofItems(items));
     }
 
     private void validate(BlueprintContent content) throws IOException {

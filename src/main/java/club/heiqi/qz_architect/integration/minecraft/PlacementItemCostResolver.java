@@ -7,7 +7,7 @@ import java.util.Objects;
 
 import club.heiqi.qz_architect.blueprint.model.ComponentData;
 import club.heiqi.qz_architect.blueprint.model.BlueprintContent;
-import club.heiqi.qz_architect.integration.minecraft.LegacyBlockStateAdapter.ResolvedState;
+import club.heiqi.qz_architect.blueprint.adapter.ConversionResult;
 import net.minecraft.block.Block;
 import net.minecraft.init.Blocks;
 import net.minecraft.init.Items;
@@ -32,7 +32,7 @@ import net.minecraft.nbt.NBTTagCompound;
  * 1.7.10 物品注册表中——回落到 {@code Item.getItemFromBlock}，与任何其他方块一样计费。
  * 模组方块遵循同一规则：有 ItemBlock 形态就计费，没有物品形态就免费。
  *
- * <p>映射消费蓝图的 {@link ResolvedState} 与原始 TileEntity NBT，从不读取写入后的世界状态
+ * <p>映射消费蓝图的 {@link ResolvedBlockState} 与原始 TileEntity NBT，从不读取写入后的世界状态
  *（见设计文档与踩坑 2 的交互）。
  *
  * <p>被容器门控判定为容器的方块在解析时<b>不携带</b> TileEntity NBT：生存模式需求
@@ -84,27 +84,29 @@ public final class PlacementItemCostResolver {
     }
 
     /**
-     * 返回该位置所需的物品；当位置免费时返回 null（空气、成对方块的上半部分、
-     * 没有任何已注册物品形态的方块）。
+     * 返回安装单元的材料集合，并保留贡献者的不支持、有损与失败分类。
+     * 旧宿主入口的空气、伙伴及无物品映射仍按原约定返回明确免费的空集合；
+     * 新原版贡献者在统一切换时负责拒绝无法可靠计价的状态。
      */
-    public RequiredItemStack resolve(BlueprintContent content, ResolvedState state) throws IOException {
+    public ConversionResult<MaterialPrice> resolve(BlueprintContent content, ResolvedBlockState state) throws IOException {
         if (rules != null) return rules.cost(content, state);
         ComponentData tileEntityData = content.getComponent(ComponentData.BLOCK_ENTITY);
         Objects.requireNonNull(state, "state");
         Block block = state.getBlock();
         int metadata = state.getMetadata();
         if (block == Blocks.air) {
-            return null;
+            return ConversionResult.supported(MaterialPrice.free());
         }
 
         if (isPartnerUpperHalf(block, metadata)) {
-            return null;
+            return ConversionResult.supported(MaterialPrice.free());
         }
 
         Item item = itemLookup.itemFor(block, metadata);
-        if (item == null) return null;
+        if (item == null) return ConversionResult.supported(MaterialPrice.free());
         int damage = itemDamageForPlacement(block, metadata);
-        return RequiredItemStack.of(item, damage, tileEntityNbtForCost(block, metadata, tileEntityData));
+        return ConversionResult.supported(MaterialPrice.ofItems(java.util.Collections.singletonList(
+            RequiredItemStack.of(item, damage, tileEntityNbtForCost(block, metadata, tileEntityData)))));
     }
 
     /**

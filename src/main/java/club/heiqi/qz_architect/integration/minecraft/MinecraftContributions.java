@@ -66,7 +66,7 @@ public final class MinecraftContributions {
                 java.util.List<BoundContribution<?>> result = new java.util.ArrayList<BoundContribution<?>>();
                 result.add(builtin(value, MinecraftContentCapabilities.CAPTURE, MinecraftContentCapabilities.OBSERVATION, value.capture()));
                 result.add(builtin(value, MinecraftContentCapabilities.RESOLVE, LegacyBlockStateEncoding.SCHEMA, content -> {
-                    LegacyBlockStateAdapter.ResolvedState resolved = value.states.resolve(content.getState());
+                    ResolvedBlockState resolved = value.states.resolve(content.getState());
                     return resolved == null ? ConversionResult.unsupported("Vanilla schema is unsupported") : ConversionResult.supported(resolved);
                 }));
                 result.add(builtin(value, MinecraftContentCapabilities.TRANSFORM, LegacyBlockStateEncoding.SCHEMA, value.states::transform));
@@ -157,7 +157,7 @@ public final class MinecraftContributions {
                         ? MaterialPrice.free()
                         : MaterialPrice.of(item, PlacementItemCostResolver.itemDamageForPlacement(block, metadata));
                     gate[metadata] = ContainerGateAdapters.isContainer(block, metadata);
-                    facts.add(id + ":" + metadata + ":" + (cost[metadata].isFree() ? "free" : cost[metadata].getDamage())
+                    facts.add(id + ":" + metadata + ":" + (cost[metadata].isFree() ? "free" : cost[metadata].items().get(0).getDamage())
                         + ":container=" + gate[metadata]);
                 }
                 prices.put(block, cost);
@@ -173,12 +173,12 @@ public final class MinecraftContributions {
                     data == null ? new ComponentData[0] : new ComponentData[] { data }));
             };
         }
-        MaterialPrice price(LegacyBlockStateAdapter.ResolvedState state) throws IOException {
+        MaterialPrice price(ResolvedBlockState state) throws IOException {
             MaterialPrice[] values = prices.get(state.getBlock());
             if (values == null) throw new IOException("Block is absent from bound cost rules");
             return values[state.getMetadata()];
         }
-        boolean isContainer(LegacyBlockStateAdapter.ResolvedState state) throws IOException {
+        boolean isContainer(ResolvedBlockState state) throws IOException {
             boolean[] values = containers.get(state.getBlock());
             if (values == null) throw new IOException("Block is absent from bound classification rules");
             return values[state.getMetadata()];

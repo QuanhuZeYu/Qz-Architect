@@ -9,7 +9,7 @@ import club.heiqi.qz_architect.blueprint.adapter.ConversionResult;
 import club.heiqi.qz_architect.blueprint.model.BlueprintContent;
 import club.heiqi.qz_architect.blueprint.model.ContentId;
 import club.heiqi.qz_architect.blueprint.model.SchemaRef;
-import club.heiqi.qz_architect.integration.minecraft.LegacyBlockStateAdapter.ResolvedState;
+import club.heiqi.qz_architect.integration.minecraft.ResolvedBlockState;
 
 /** 宿主能力令牌；World/Block/Item 只存在于 integration。解析结果不授予写世界权限。 */
 public final class MinecraftContentCapabilities {
@@ -25,13 +25,13 @@ public final class MinecraftContentCapabilities {
         ConversionResult<BlueprintContent> capture(World world, int x, int y, int z) throws IOException;
     }
     @FunctionalInterface public interface Resolve {
-        ConversionResult<ResolvedState> resolve(BlueprintContent content) throws IOException;
+        ConversionResult<ResolvedBlockState> resolve(BlueprintContent content) throws IOException;
     }
     @FunctionalInterface public interface Cost {
-        ConversionResult<MaterialPrice> cost(BlueprintContent content, ResolvedState state) throws IOException;
+        ConversionResult<MaterialPrice> cost(BlueprintContent content, ResolvedBlockState state) throws IOException;
     }
     @FunctionalInterface public interface Classify {
-        boolean isContainer(BlueprintContent content, ResolvedState state) throws IOException;
+        boolean isContainer(BlueprintContent content, ResolvedBlockState state) throws IOException;
     }
     private static <T> Capability<T> capability(String name, Class<T> type) {
         return new Capability<T>(ContentId.parse("qz_architect:" + name), type);

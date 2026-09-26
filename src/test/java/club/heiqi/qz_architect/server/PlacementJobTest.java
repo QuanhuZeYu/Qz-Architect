@@ -50,7 +50,7 @@ import club.heiqi.qz_architect.integration.ServerPlacementConfig;
 import club.heiqi.qz_architect.integration.minecraft.BlockIdentityResolver;
 import club.heiqi.qz_architect.integration.minecraft.CostSeamTestBridge;
 import club.heiqi.qz_architect.integration.minecraft.LegacyBlockStateAdapter;
-import club.heiqi.qz_architect.integration.minecraft.LegacyBlockStateAdapter.ResolvedState;
+import club.heiqi.qz_architect.integration.minecraft.ResolvedBlockState;
 import club.heiqi.qz_architect.integration.minecraft.MaterialIdentities;
 import club.heiqi.qz_architect.integration.minecraft.MaterialRequirements;
 import club.heiqi.qz_architect.integration.minecraft.RequiredItemStack;
@@ -165,7 +165,7 @@ public class PlacementJobTest {
             PlacementScope.full(1, 1, 1));
         BuildJob job = new BuildJob(player, projection, world, cursor, RegionBounds.at(0, 64, 0, 1, 1, 1),
             new RunIdentity(1, projection.getId(), Operation.REMOVE.getCode(), 1L), OBSERVATIONS, FAKE_IDENTITY,
-            content -> new ResolvedState(SHELL_BLOCK, 0), new MinecraftTileEntityDataAdapter(),
+            content -> new ResolvedBlockState(SHELL_BLOCK, 0), new MinecraftTileEntityDataAdapter(),
             new RecordingModeAdapter(), jobCostResolver,
             (target, required) -> { throw new AssertionError("REMOVE 不得供料"); }, recorder, BuildJob.Purpose.REMOVE);
         try {
@@ -191,7 +191,7 @@ public class PlacementJobTest {
         world.blocks.put("1,64,0", SHELL_BLOCK);
         world.rejectedWriteAt = "1,64,0";
         MinecraftPlacementWorldBridge bridge = new MinecraftPlacementWorldBridge(world,
-            content -> new ResolvedState(SHELL_BLOCK, 0), new MinecraftTileEntityDataAdapter(), FAKE_IDENTITY);
+            content -> new ResolvedBlockState(SHELL_BLOCK, 0), new MinecraftTileEntityDataAdapter(), FAKE_IDENTITY);
         MinecraftPlacementWorldBridge.RemovalResult first = bridge.removeAndCollect(0, 64, 0);
         MinecraftPlacementWorldBridge.RemovalResult second = bridge.removeAndCollect(1, 64, 0);
         assertEquals(MinecraftPlacementWorldBridge.RemovalResult.Acceptance.REMOVED, first.acceptance());
@@ -207,7 +207,7 @@ public class PlacementJobTest {
         world.allowAirRemoval = true;
         world.blocks.put("0,64,0", SHELL_BLOCK);
         MinecraftPlacementWorldBridge bridge = new MinecraftPlacementWorldBridge(world,
-            content -> new ResolvedState(SHELL_BLOCK, 0), new MinecraftTileEntityDataAdapter(), FAKE_IDENTITY);
+            content -> new ResolvedBlockState(SHELL_BLOCK, 0), new MinecraftTileEntityDataAdapter(), FAKE_IDENTITY);
         MinecraftPlacementWorldBridge.RemovalResult result = bridge.removeAndCollect(0, 64, 0);
         assertEquals(MinecraftPlacementWorldBridge.RemovalResult.Acceptance.REMOVED, result.acceptance());
         assertTrue("移除后当前位置应为空", world.blocks.isEmpty());
@@ -228,7 +228,7 @@ public class PlacementJobTest {
             PlacementScope.full(1, 1, 1));
         BuildJob job = new BuildJob(player, projection, world, cursor, RegionBounds.at(0, 64, 0, 1, 1, 1),
             new RunIdentity(1, projection.getId(), Operation.REMOVE.getCode(), 2L), OBSERVATIONS, FAKE_IDENTITY,
-            content -> new ResolvedState(SHELL_BLOCK, 0), new MinecraftTileEntityDataAdapter(),
+            content -> new ResolvedBlockState(SHELL_BLOCK, 0), new MinecraftTileEntityDataAdapter(),
             new RecordingModeAdapter(), jobCostResolver,
             (target, required) -> { throw new AssertionError("REMOVE 不得供料"); }, recorder, BuildJob.Purpose.REMOVE);
         try {
@@ -250,7 +250,7 @@ public class PlacementJobTest {
         ShellWorld world = world(0, new File("."));
         BlueprintContent content = new FakeCursor(1, 1, 1, true).get(0).getContent();
         MinecraftPlacementWorldBridge bridge = new MinecraftPlacementWorldBridge(
-            world, state -> new ResolvedState(SHELL_BLOCK, 1), new MinecraftTileEntityDataAdapter(), FAKE_IDENTITY);
+            world, state -> new ResolvedBlockState(SHELL_BLOCK, 1), new MinecraftTileEntityDataAdapter(), FAKE_IDENTITY);
         world.forbidBlockRead = true;
         world.forbidMetadataRead = true;
         EffectOutcome accepted = bridge.installState(0, 64, 0, content);
@@ -287,7 +287,7 @@ public class PlacementJobTest {
     @Test
     public void placementWorldBridgeShortCircuitsUnreadWorldFields() throws Exception {
         ShellWorld world = world(0, new File("."));
-        ResolvedState target = new ResolvedState(SHELL_BLOCK, 1);
+        ResolvedBlockState target = new ResolvedBlockState(SHELL_BLOCK, 1);
         MinecraftPlacementWorldBridge bridge = new MinecraftPlacementWorldBridge(
             world, state -> target, new MinecraftTileEntityDataAdapter(), FAKE_IDENTITY);
         Block other = shell(ShellBlock.class);
@@ -317,7 +317,7 @@ public class PlacementJobTest {
     @Test
     public void placementWorldBridgeClearsObservationWithoutReadingWorld() throws Exception {
         ShellWorld world = world(0, new File("."));
-        ResolvedState target = new ResolvedState(SHELL_BLOCK, 1);
+        ResolvedBlockState target = new ResolvedBlockState(SHELL_BLOCK, 1);
         MinecraftPlacementWorldBridge bridge = new MinecraftPlacementWorldBridge(
             world, state -> target, new MinecraftTileEntityDataAdapter(), FAKE_IDENTITY);
         world.blocks.put("0,64,0", SHELL_BLOCK);
@@ -364,7 +364,7 @@ public class PlacementJobTest {
                 PlacementScope.full(48, 1, 1), transformed);
             RecordingModeAdapter mode = new RecordingModeAdapter();
             BuildJob job = new BuildJob(player, projection, world, cursor, RegionBounds.at(0, 64, 0, 48, 1, 1),
-                runIdentity(projection), OBSERVATIONS, FAKE_IDENTITY, state -> new ResolvedState(SHELL_BLOCK, 0),
+                runIdentity(projection), OBSERVATIONS, FAKE_IDENTITY, state -> new ResolvedBlockState(SHELL_BLOCK, 0),
                 new MinecraftTileEntityDataAdapter(), mode, jobCostResolver, escrowPort(player, mode), recorder,
                 BuildJob.Purpose.BUILD, definition);
             try {
@@ -440,7 +440,7 @@ public class PlacementJobTest {
         ShellPlayer player = player(server, world, "tester", 0);
         ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
         Projection target = blueprintProjection(allAirBlueprint(16));
-        BuildJob job = job(player, world, target, state -> new ResolvedState(SHELL_BLOCK, 0));
+        BuildJob job = job(player, world, target, state -> new ResolvedBlockState(SHELL_BLOCK, 0));
 
         for (int tick = 0; tick < 256 && !isDone(job); tick++) {
             job.step(PlacementJobTest.tickBudget());
@@ -473,7 +473,7 @@ public class PlacementJobTest {
         ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
         Projection target = forcedProjection();
         BuildJob job = job(player, world, target, new FakeCursor(2, 2, 2),
-            state -> new ResolvedState(SHELL_BLOCK, 0));
+            state -> new ResolvedBlockState(SHELL_BLOCK, 0));
 
         // 每 tick 只推一格：让进度在作业未结束时就真的写回投影（终态那一步 publishProgress 会跳过）
         world.onBlockAccess = expireBudgetOnAccess(job);
@@ -515,7 +515,7 @@ public class PlacementJobTest {
         jobCostResolver = CostSeamTestBridge.resolverWithItem(item);
 
         BuildJob job = job(player, world, projection, new FakeCursor(2, 2, 2),
-            state -> new ResolvedState(SHELL_BLOCK, 0), adapter);
+            state -> new ResolvedBlockState(SHELL_BLOCK, 0), adapter);
         drive(job, 256);
 
         assertEquals("必须成功收口", Status.SUCCESS, recorder.status);
@@ -554,7 +554,7 @@ public class PlacementJobTest {
         world.blocks.put("1,64,0", SHELL_BLOCK);
 
         BuildJob job = job(player, world, projection, new FakeCursor(2, 2, 2),
-            state -> new ResolvedState(SHELL_BLOCK, 0), adapter);
+            state -> new ResolvedBlockState(SHELL_BLOCK, 0), adapter);
         drive(job, 256);
 
         assertEquals("八格里有两格已经建好：只该为其余六格真实扣料", 6L,
@@ -585,7 +585,7 @@ public class PlacementJobTest {
         world.blocks.put("0,64,0", SHELL_BLOCK);
 
         BuildJob job = job(player, world, projection, new FakeCursor(2, 2, 2, true),
-            state -> new ResolvedState(SHELL_BLOCK, 0), adapter);
+            state -> new ResolvedBlockState(SHELL_BLOCK, 0), adapter);
         drive(job, 256);
 
         assertEquals("世界已达成蓝图：这是一次无事可做的成功，不是 NOTHING_PLACEABLE",
@@ -610,7 +610,7 @@ public class PlacementJobTest {
         world.blocks.put("0,64,0", OTHER_BLOCK);
 
         BuildJob job = job(player, world, projection, new FakeCursor(2, 1, 1, content),
-            state -> new ResolvedState(SHELL_BLOCK, 0), adapter);
+            state -> new ResolvedBlockState(SHELL_BLOCK, 0), adapter);
         drive(job, 256);
 
         assertEquals("已有不匹配块只应跳过，不应让作业冲突失败", Status.SUCCESS, recorder.status);
@@ -646,7 +646,7 @@ public class PlacementJobTest {
         Projection projection = forcedProjection();
 
         BuildJob job = job(player, world, projection, new FakeCursor(2, 2, 2),
-            state -> new ResolvedState(SHELL_BLOCK, 0), adapter);
+            state -> new ResolvedBlockState(SHELL_BLOCK, 0), adapter);
         drive(job, 256);
 
         // 逐单元原子：PREFLIGHT 段末按本段需求 reserve，容器只有 3 件时整段预留不成立
@@ -747,7 +747,7 @@ public class PlacementJobTest {
         jobCostResolver = CostSeamTestBridge.resolverWithItem(item);
 
         BuildJob job = job(player, world, projection, new FakeCursor(2, 2, 2),
-            state -> new ResolvedState(SHELL_BLOCK, 0), adapter);
+            state -> new ResolvedBlockState(SHELL_BLOCK, 0), adapter);
         drive(job, 256);
         jobCostResolver = CostSeamTestBridge.resolverWithItem(null);
 
@@ -778,7 +778,7 @@ public class PlacementJobTest {
         ShellPlayer player = player(server, world, "tester", 0);
         ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
         BuildJob job = job(player, world, forcedProjection(), new FakeCursor(2, 2, 2),
-            state -> new ResolvedState(SHELL_BLOCK, 0));
+            state -> new ResolvedBlockState(SHELL_BLOCK, 0));
         // 每 tick 只推一格，让作业停在"写了若干格但未收口"的在途态（停机路径的真实前置）
         world.onBlockAccess = expireBudgetOnAccess(job);
         for (int tick = 0; tick < 64 && !isDone(job) && world.blocks.isEmpty(); tick++) {
@@ -828,7 +828,7 @@ public class PlacementJobTest {
         ShellPlayer player = player(server, world, "tester", 0);
         ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
         BuildJob job = job(player, world, forcedProjection(), new FakeCursor(2, 2, 2),
-            state -> new ResolvedState(SHELL_BLOCK, 0));
+            state -> new ResolvedBlockState(SHELL_BLOCK, 0));
         world.onBlockAccess = expireBudgetOnAccess(job);
         for (int tick = 0; tick < 64 && !isDone(job) && world.blocks.isEmpty(); tick++) {
             job.step(PlacementJobTest.tickBudget());
@@ -862,7 +862,7 @@ public class PlacementJobTest {
         ShellPlayer player = player(server, world, "tester", 0);
         ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
         BuildJob job = job(player, world, forcedProjection(), new FakeCursor(2, 2, 2),
-            state -> new ResolvedState(SHELL_BLOCK, 0));
+            state -> new ResolvedBlockState(SHELL_BLOCK, 0));
         world.onBlockAccess = expireBudgetOnAccess(job);
         for (int tick = 0; tick < 64 && !isDone(job) && world.blocks.isEmpty(); tick++) {
             job.step(PlacementJobTest.tickBudget());
@@ -919,7 +919,7 @@ public class PlacementJobTest {
         ShellPlayer player = player(server, world, "tester", 0);
         ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
         BuildJob job = job(player, world, blueprintProjection(allAirBlueprint(16)),
-            state -> new ResolvedState(SHELL_BLOCK, 0));
+            state -> new ResolvedBlockState(SHELL_BLOCK, 0));
 
         List<String> phases = new ArrayList<String>();
         for (int tick = 0; tick < 256 && !isDone(job); tick++) {
@@ -964,9 +964,9 @@ public class PlacementJobTest {
         ServerBlueprintLimitRegistry.getInstance().acceptRequest(readyPlayer, 1 << 20);
         ServerBlueprintLimitRegistry.getInstance().acceptRequest(blockedPlayer, 1 << 20);
         BuildJob ready = job(readyPlayer, readyWorld, projection(201L, true, allAirBlueprint(1)),
-            new FakeCursor(48, 1, 1), state -> new ResolvedState(SHELL_BLOCK, 0));
+            new FakeCursor(48, 1, 1), state -> new ResolvedBlockState(SHELL_BLOCK, 0));
         BuildJob blocked = job(blockedPlayer, blockedWorld, projection(202L, true, allAirBlueprint(1)),
-            new FakeCursor(1, 1, 1), state -> new ResolvedState(SHELL_BLOCK, 0));
+            new FakeCursor(1, 1, 1), state -> new ResolvedBlockState(SHELL_BLOCK, 0));
         java.lang.reflect.Constructor<ServerProjectionRegistry> constructor =
             ServerProjectionRegistry.class.getDeclaredConstructor();
         constructor.setAccessible(true);
@@ -1014,9 +1014,9 @@ public class PlacementJobTest {
         Projection firstProjection = projection(101L, true, allAirBlueprint(1));
         Projection secondProjection = projection(102L, true, allAirBlueprint(1));
         BuildJob first = job(firstPlayer, firstWorld, firstProjection, new FakeCursor(1, 1, 1),
-            state -> new ResolvedState(SHELL_BLOCK, 0));
+            state -> new ResolvedBlockState(SHELL_BLOCK, 0));
         BuildJob second = job(secondPlayer, secondWorld, secondProjection, new FakeCursor(1, 1, 1),
-            state -> new ResolvedState(SHELL_BLOCK, 0));
+            state -> new ResolvedBlockState(SHELL_BLOCK, 0));
         java.lang.reflect.Constructor<ServerProjectionRegistry> constructor =
             ServerProjectionRegistry.class.getDeclaredConstructor();
         constructor.setAccessible(true);
@@ -1129,7 +1129,7 @@ public class PlacementJobTest {
         RecordingModeAdapter adapter = new RecordingModeAdapter();
         jobCostResolver = CostSeamTestBridge.resolverWithItem(new Item().setUnlocalizedName("test:budgeted"));
         BuildJob job = job(player, world, projection, new FakeCursor(2, 2, 2),
-            state -> new ResolvedState(SHELL_BLOCK, 0), adapter);
+            state -> new ResolvedBlockState(SHELL_BLOCK, 0), adapter);
         world.onBlockAccess = expireBudgetOnAccess(job);
         Set<Stage> yielded = java.util.EnumSet.noneOf(Stage.class);
         try {
@@ -1191,7 +1191,7 @@ public class PlacementJobTest {
         provider.missing = true;
         world.provider = provider.provider();
         BuildJob job = job(player, world, forcedProjection(), new FakeCursor(2, 2, 2),
-            state -> new ResolvedState(SHELL_BLOCK, 0));
+            state -> new ResolvedBlockState(SHELL_BLOCK, 0));
         provider.onLoad = expireBudgetOnAccess(job);
         try {
             job.step(PlacementJobTest.tickBudget());
@@ -1250,7 +1250,7 @@ public class PlacementJobTest {
         ShellPlayer player = player(server, world, "tester", 0);
         ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
         BuildJob job = job(player, world, forcedProjection(), new FakeCursor(2, 2, 2),
-            state -> new ResolvedState(SHELL_BLOCK, 0));
+            state -> new ResolvedBlockState(SHELL_BLOCK, 0));
         drive(job, 256);
 
         assertEquals("写入 → 校验 → 通知必须真的走完", true, isDone(job));
@@ -1273,7 +1273,7 @@ public class PlacementJobTest {
         ShellPlayer player = player(server("tester"), world, "tester", 0);
         ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
         BuildJob job = job(player, world, forcedProjection(), new FakeCursor(1, 1, 1),
-            state -> new ResolvedState(SHELL_BLOCK, 0));
+            state -> new ResolvedBlockState(SHELL_BLOCK, 0));
         // set 成功之后禁止读方块：APPLY、FINALIZE、成功结算及后续阶段均不能回读验证。
         world.afterWrite = () -> world.forbidBlockRead = true;
         drive(job, 256);
@@ -1293,7 +1293,7 @@ public class PlacementJobTest {
         ShellPlayer player = player(server("tester"), world, "tester", 0);
         ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
         BuildJob job = job(player, world, forcedProjection(), new FakeCursor(2, 2, 2),
-            state -> new ResolvedState(SHELL_BLOCK, 1));
+            state -> new ResolvedBlockState(SHELL_BLOCK, 1));
         int[] restored = {0};
         world.afterMetadataWrite = () -> restored[0]++;
         drive(job, 256);
@@ -1317,7 +1317,7 @@ public class PlacementJobTest {
         ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
         Projection target = projection(13L, false, allAirBlueprintQuietly(16));
         BuildJob job = job(player, world, target, new FakeCursor(2, 2, 2, true),
-            state -> new ResolvedState(SHELL_BLOCK, 0));
+            state -> new ResolvedBlockState(SHELL_BLOCK, 0));
 
         Field planningMode = ServerPlacementConfig.class.getDeclaredField("segmentActionPlanning");
         planningMode.setAccessible(true);
@@ -1348,7 +1348,7 @@ public class PlacementJobTest {
         ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
         jobCostResolver = CostSeamTestBridge.resolverWithItem(new Item().setUnlocalizedName("test:drift"));
         BuildJob job = job(player, world, forcedProjection(), new FakeCursor(1, 1, 1),
-            state -> new ResolvedState(SHELL_BLOCK, 0), new RecordingModeAdapter());
+            state -> new ResolvedBlockState(SHELL_BLOCK, 0), new RecordingModeAdapter());
         advanceTo(job, Stage.NOTIFY);
         world.blocks.clear();
         world.forbidBlockRead = true;
@@ -1390,7 +1390,7 @@ public class PlacementJobTest {
             .member(16L, 0, 0, -1, false);
 
         BuildJob job = job(player, world, groupProjection(), groups,
-            state -> new ResolvedState(SHELL_BLOCK, 0), adapter);
+            state -> new ResolvedBlockState(SHELL_BLOCK, 0), adapter);
         drive(job, 256);
 
         assertEquals("完整组必须成功收口", Status.SUCCESS, recorder.status);
@@ -1421,7 +1421,7 @@ public class PlacementJobTest {
 
         // 裁域只覆盖 source z=0..15：锚点在域内、伙伴（z=16）被裁掉 ⇒ 组不完整
         BuildJob job = jobInScope(player, world, groupProjection(), groups,
-            PlacementScope.full(1, 1, 16), state -> new ResolvedState(SHELL_BLOCK, 0), adapter);
+            PlacementScope.full(1, 1, 16), state -> new ResolvedBlockState(SHELL_BLOCK, 0), adapter);
         drive(job, 256);
 
         assertEquals("STRICT 下裁域残缺组必须硬失败", Status.UNSUPPORTED_TRANSFORM, recorder.status);
@@ -1444,7 +1444,7 @@ public class PlacementJobTest {
             .member(16L, 0, 0, -1, false);
 
         BuildJob job = jobInScope(player, world, weakProjection(), groups,
-            PlacementScope.full(1, 1, 16), state -> new ResolvedState(SHELL_BLOCK, 0), adapter);
+            PlacementScope.full(1, 1, 16), state -> new ResolvedBlockState(SHELL_BLOCK, 0), adapter);
         drive(job, 256);
 
         assertTrue("作业必须终结", isDone(job));
@@ -1480,7 +1480,7 @@ public class PlacementJobTest {
             .member(47L, 0, 0, 1, false);
 
         BuildJob job = job(player, world, groupProjection(), groups,
-            state -> new ResolvedState(SHELL_BLOCK, 0));
+            state -> new ResolvedBlockState(SHELL_BLOCK, 0));
 
         int windowColumns = ((Number) readField(job, "windowColumns")).intValue();
         int maxOutstanding = 0;
@@ -1506,21 +1506,31 @@ public class PlacementJobTest {
     /** APPLY与FINALIZE共用同一扣款凭据，成功恢复不重复收费。 */
     @Test
     public void aPaidUnitIsChargedOnceEvenWhenFinalizeWritesAgain() throws Exception {
-        ShellWorld world = world(0, Files.createTempDirectory("placement-paid-restore-").toFile());
-        world.ignoredMetadataAt = "1,64,0";
-        ShellPlayer player = player(server("tester"), world, "tester", 0);
-        ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
-        jobCostResolver = CostSeamTestBridge.resolverWithItem(new Item().setUnlocalizedName("test:paid"));
-        BuildJob job = job(player, world, forcedProjection(), new FakeCursor(2, 2, 2),
-            state -> new ResolvedState(SHELL_BLOCK, 1), new RecordingModeAdapter());
-        drive(job, 256);
-        assertEquals(Status.SUCCESS, recorder.status);
-        assertEquals("每格收费一次，恢复不重复收费", 8L, job.counters().getCharged());
-        assertEquals(0L, job.counters().getRefunded());
-        assertEquals(8L, job.counters().getNetConsumed());
-        assertEquals(0L, job.counters().getLost());
-        assertEquals(8, world.blocks.size());
-        job.releaseResources();
+        try (club.heiqi.qz_architect.integration.minecraft.RegisteredPriceFixture cost =
+            new club.heiqi.qz_architect.integration.minecraft.RegisteredPriceFixture(false)) {
+            ShellWorld world = world(0, Files.createTempDirectory("placement-paid-restore-").toFile());
+            world.ignoredMetadataAt = "1,64,0";
+            ShellPlayer player = player(server("tester"), world, "tester", 0);
+            ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
+            Projection projection = forcedProjection();
+            jobCostResolver = cost.resolver;
+            Set<Long> content = new HashSet<Long>();
+            for (long index = 0; index < 8; index++) content.add(index);
+            RecordingModeAdapter mode = new RecordingModeAdapter();
+            BuildJob job = job(player, world, projection, new FakeCursor(2, 2, 2, content),
+                state -> new ResolvedBlockState(SHELL_BLOCK, 1), mode);
+            drive(job, 256);
+            long expected = Math.multiplyExact(8L, cost.price.items().get(0).getCount());
+            assertEquals(Status.SUCCESS, recorder.status);
+            assertEquals("每单元两件，恢复不重复收费", expected, job.counters().getCharged());
+            assertEquals(expected, mode.escrowedTotal);
+            assertEquals(0L, job.counters().getRefunded());
+            assertEquals(expected, job.counters().getNetConsumed());
+            assertEquals(Long.valueOf(expected), projection.getSuppliedTotals().get(cost.price.items().get(0).requirement().sample()));
+            assertEquals(0L, job.counters().getLost());
+            assertEquals(8, world.blocks.size());
+            job.releaseResources();
+        }
     }
 
     /**
@@ -1552,7 +1562,7 @@ public class PlacementJobTest {
             .member(3L, -1, 0, 0, false);
 
         BuildJob job = job(player, world, groupProjection(), groups,
-            state -> new ResolvedState(SHELL_BLOCK, 0), adapter);
+            state -> new ResolvedBlockState(SHELL_BLOCK, 0), adapter);
         drive(job, 256);
 
         assertEquals("第二个单元在收费前被拒必须如实成码", Status.ADVENTURE_DENIED, recorder.status);
@@ -1592,7 +1602,7 @@ public class PlacementJobTest {
                     MaterialIdentity key = MaterialIdentities.requirementOf(RequiredItemStack.of(item, 0, null)).sample();
                     jobCostResolver = CostSeamTestBridge.resolverWithItem(item);
                     BuildJob job = job(player, world, projection, new FakeCursor(1, 1, 1),
-                        state -> new ResolvedState(SHELL_BLOCK, 0), new RecordingModeAdapter());
+                        state -> new ResolvedBlockState(SHELL_BLOCK, 0), new RecordingModeAdapter());
                     if (variant == 1) {
                         world.rejectedWriteAt = "0,64,0";
                     } else {
@@ -1673,7 +1683,7 @@ public class PlacementJobTest {
                     Projection projection = forcedProjection();
                     jobCostResolver = CostSeamTestBridge.resolverWithItem(new Item().setUnlocalizedName("test:terminal"));
                     BuildJob job = job(player, world, projection, new FakeCursor(1, 1, 1),
-                        state -> new ResolvedState(SHELL_BLOCK, 0), new RecordingModeAdapter());
+                        state -> new ResolvedBlockState(SHELL_BLOCK, 0), new RecordingModeAdapter());
                     advanceTo(job, Stage.FINALIZE);
                     world.blocks.clear();
                     projection.setState(club.heiqi.qz_architect.blueprint.projection.ProjectionState.BUILDING);
@@ -1745,21 +1755,23 @@ public class PlacementJobTest {
     @Test
     public void paidWriteFailuresRefundOnceEvenWhenTheWorldChanged() throws Exception {
         for (int failureKind = 0; failureKind < 2; failureKind++) {
+            try (club.heiqi.qz_architect.integration.minecraft.RegisteredPriceFixture cost =
+                new club.heiqi.qz_architect.integration.minecraft.RegisteredPriceFixture(false)) {
             File dir = Files.createTempDirectory("placement-refund-").toFile();
             ShellWorld world = world(0, dir);
             ShellPlayer player = player(server("tester"), world, "tester", 0);
             ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
             Projection projection = forcedProjection();
-            Item item = new Item().setUnlocalizedName("test:write_failure");
+            Item item = cost.first;
             MaterialIdentity key = MaterialIdentities.requirementOf(RequiredItemStack.of(item, 0, null)).sample();
-            jobCostResolver = CostSeamTestBridge.resolverWithItem(item);
-            BuildJob job = job(player, world, projection, new FakeCursor(1, 1, 1),
-                state -> new ResolvedState(SHELL_BLOCK, 0), new RecordingModeAdapter());
+            jobCostResolver = cost.resolver;
+            BuildJob job = job(player, world, projection, new FakeCursor(1, 1, 1, true),
+                state -> new ResolvedBlockState(SHELL_BLOCK, 0), new RecordingModeAdapter());
             UnitChargeReceipt[] charged = new UnitChargeReceipt[1];
             final int kind = failureKind;
             world.rejectedWriteAt = kind == 0 ? "0,64,0" : null;
             world.afterWrite = () -> {
-                assertEquals("首个世界副作用前已经完整扣账", 1L, job.counters().getCharged());
+                assertEquals("首个世界副作用前已经完整扣账", 2L, job.counters().getCharged());
                 assertEquals(0L, projection.getBuffer().amountOf(key));
                 charged[0] = pendingReceipt(job);
                 if (kind == 1) {
@@ -1769,17 +1781,72 @@ public class PlacementJobTest {
             drive(job, 256);
             assertTrue(isDone(job));
             assertEquals(Status.PLACEMENT_FAILED, recorder.status);
-            assertEquals(1L, job.counters().getCharged());
-            assertEquals(1L, job.counters().getRefunded());
+            assertEquals(2L, job.counters().getCharged());
+            assertEquals(2L, job.counters().getRefunded());
             assertEquals(0L, job.counters().getNetConsumed());
-            assertEquals(1L, projection.getBuffer().amountOf(key));
+            assertEquals(2L, projection.getBuffer().amountOf(key));
             assertEquals("写过的现场始终保留", 1, world.blocks.size());
             assertEquals(UnitChargeReceipt.Settlement.REFUNDED, charged[0].getSettlement());
             assertEquals("拒绝或异常均没有成功写回执，不能冒称已证明变化",
                 UnitChargeReceipt.WorldChangeEvidence.UNKNOWN, charged[0].getWorldChangeEvidence());
             job.abortWithoutRollback();
             job.step(PlacementJobTest.tickBudget());
-            assertEquals("重复异常/中止不会重复退款", 1L, job.counters().getRefunded());
+            assertEquals("重复异常/中止不会重复退款", 2L, job.counters().getRefunded());
+            assertEquals("退款不改累计来源供入", Long.valueOf(2L), projection.getSuppliedTotals().get(key));
+            job.releaseResources();
+            }
+        }
+    }
+
+    @Test
+    public void multiItemUnitChargesTogetherAndRefundsOnlyOnce() throws Exception {
+        try (club.heiqi.qz_architect.integration.minecraft.RegisteredPriceFixture cost =
+            new club.heiqi.qz_architect.integration.minecraft.RegisteredPriceFixture()) {
+            ShellWorld world = world(0, Files.createTempDirectory("placement-multi-refund-").toFile());
+            ShellPlayer player = player(server("tester"), world, "tester", 0);
+            ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
+            Projection projection = forcedProjection();
+            jobCostResolver = cost.resolver;
+            BuildJob job = job(player, world, projection, new FakeCursor(1, 1, 1, true),
+                state -> new ResolvedBlockState(SHELL_BLOCK, 0), new RecordingModeAdapter());
+            long total = cost.price.requirements().values().stream().mapToLong(Long::longValue).sum();
+            world.afterWrite = () -> {
+                assertEquals("首个副作用前扣掉整个需求集合", total, job.counters().getCharged());
+                assertTrue(projection.getBuffer().isEmpty());
+                throw new IllegalStateException("收费后写入失败");
+            };
+            drive(job, 256);
+            assertEquals(Status.PLACEMENT_FAILED, recorder.status);
+            assertEquals(total, job.counters().getRefunded());
+            for (Map.Entry<club.heiqi.qz_architect.blueprint.projection.MaterialRequirement, Long> item : cost.price.requirements().entrySet()) {
+                assertEquals(item.getValue().longValue(), projection.getBuffer().amountOf(item.getKey().sample()));
+            }
+            job.abortWithoutRollback();
+            job.step(tickBudget());
+            assertEquals("重复收口不重复退款", total, job.counters().getRefunded());
+            job.releaseResources();
+        }
+    }
+
+    @Test
+    public void missingOnePriceItemPreventsEveryWorldWriteAndCharge() throws Exception {
+        try (club.heiqi.qz_architect.integration.minecraft.RegisteredPriceFixture cost =
+            new club.heiqi.qz_architect.integration.minecraft.RegisteredPriceFixture()) {
+            ShellWorld world = world(0, Files.createTempDirectory("placement-multi-shortage-").toFile());
+            ShellPlayer player = player(server("tester"), world, "tester", 0);
+            ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
+            Projection projection = forcedProjection();
+            RecordingModeAdapter mode = new RecordingModeAdapter();
+            mode.skippedKey = cost.price.items().get(1).requirement().sample();
+            jobCostResolver = cost.resolver;
+            BuildJob job = job(player, world, projection, new FakeCursor(1, 1, 1, true),
+                state -> new ResolvedBlockState(SHELL_BLOCK, 0), mode);
+            drive(job, 256);
+            assertEquals(Status.NOT_ENOUGH_ITEMS, recorder.status);
+            assertTrue(world.blocks.isEmpty());
+            assertEquals(0L, job.counters().getCharged());
+            assertEquals(0L, job.counters().getRefunded());
+            assertEquals(2L, projection.getBuffer().amountOf(cost.price.items().get(0).requirement().sample()));
             job.releaseResources();
         }
     }
@@ -1796,7 +1863,7 @@ public class PlacementJobTest {
         GroupCursor group = new GroupCursor(2, 1, 1)
             .member(0L, 1, 0, 0, true).member(1L, -1, 0, 0, false);
         BuildJob job = job(player, world, projection, group,
-            state -> new ResolvedState(SHELL_BLOCK, 0), new RecordingModeAdapter());
+            state -> new ResolvedBlockState(SHELL_BLOCK, 0), new RecordingModeAdapter());
         UnitChargeReceipt[] charged = new UnitChargeReceipt[1];
         world.afterWrite = () -> {
             charged[0] = pendingReceipt(job);
@@ -1827,7 +1894,7 @@ public class PlacementJobTest {
             GroupCursor group = new GroupCursor(2, 1, 1)
                 .member(0L, 1, 0, 0, true).member(1L, -1, 0, 0, false);
             BuildJob job = job(player, world, projection, group,
-                state -> new ResolvedState(SHELL_BLOCK, 1), new RecordingModeAdapter());
+                state -> new ResolvedBlockState(SHELL_BLOCK, 1), new RecordingModeAdapter());
             advanceTo(job, Stage.FINALIZE);
             UnitChargeReceipt charged = pendingReceipt(job);
             assertEquals(UnitChargeReceipt.WorldChangeEvidence.CHANGED, charged.getWorldChangeEvidence());
@@ -1864,7 +1931,7 @@ public class PlacementJobTest {
                 failNextResolution[0] = false;
                 throw new IllegalStateException("段扫描解析失败");
             }
-            return new ResolvedState(SHELL_BLOCK, 1);
+            return new ResolvedBlockState(SHELL_BLOCK, 1);
         }, new RecordingModeAdapter());
         advanceTo(job, Stage.FINALIZE);
         world.blocks.remove("0,64,0");
@@ -1894,7 +1961,7 @@ public class PlacementJobTest {
         cursor.components = new ComponentData[] { new ComponentData(ComponentData.BLOCK_ENTITY,
             ComponentData.MINECRAFT_1_7_10_NBT, null, bytes.toByteArray()) };
         BuildJob job = job(player, world, forcedProjection(), cursor,
-            state -> new ResolvedState(SHELL_BLOCK, 1), new RecordingModeAdapter());
+            state -> new ResolvedBlockState(SHELL_BLOCK, 1), new RecordingModeAdapter());
         advanceTo(job, Stage.FINALIZE);
         world.metadata.put("0,64,0", Integer.valueOf(0));
         world.afterMetadataWrite = () -> world.tileEntityReadFailure = new IllegalStateException("TE恢复失败");
@@ -1915,7 +1982,7 @@ public class PlacementJobTest {
         ShellPlayer player = player(server("tester"), world, "tester", 0);
         ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
         BuildJob job = job(player, world, forcedProjection(), new FakeCursor(1, 1, 1),
-            state -> new ResolvedState(SHELL_BLOCK, 1), new RecordingModeAdapter());
+            state -> new ResolvedBlockState(SHELL_BLOCK, 1), new RecordingModeAdapter());
         advanceTo(job, Stage.FINALIZE);
         world.metadata.put("0,64,0", Integer.valueOf(0));
         world.afterMetadataWrite = () -> world.tileEntityReadFailure = new AssertionError("KEEP 不得调用组件移除");
@@ -1935,7 +2002,7 @@ public class PlacementJobTest {
         ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
         jobCostResolver = CostSeamTestBridge.resolverWithItem(new Item().setUnlocalizedName("test:stop"));
         BuildJob job = job(player, world, forcedProjection(), new FakeCursor(1, 1, 1),
-            state -> new ResolvedState(SHELL_BLOCK, 0), new RecordingModeAdapter());
+            state -> new ResolvedBlockState(SHELL_BLOCK, 0), new RecordingModeAdapter());
         advanceTo(job, Stage.FINALIZE);
         UnitChargeReceipt charged = pendingReceipt(job);
         provider.missing = true;
@@ -1984,7 +2051,7 @@ public class PlacementJobTest {
         ShellPlayer player = player(server, world, "tester", 0);
         ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
         BuildJob job = job(player, world, forcedProjection(), new FakeCursor(2, 2, 2),
-            state -> new ResolvedState(SHELL_BLOCK, 0));
+            state -> new ResolvedBlockState(SHELL_BLOCK, 0));
         world.onBlockAccess = expireBudgetOnAccess(job);
         drive(job, 512);
 
@@ -2008,14 +2075,14 @@ public class PlacementJobTest {
         ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
 
         BuildJob before = job(player, world, forcedProjection(), new FakeCursor(2, 2, 2),
-            state -> new ResolvedState(SHELL_BLOCK, 0));
+            state -> new ResolvedBlockState(SHELL_BLOCK, 0));
         before.step(PlacementJobTest.tickBudget());
         assertEquals("前置：还没调用过世界 API", Boolean.FALSE, readField(before, "worldWriteEntered"));
         assertEquals("写前接管是 CANCELLED", RunPhase.CANCELLED, before.abortPhase());
         before.releaseResources();
 
         BuildJob after = job(player, world, forcedProjection(), new FakeCursor(2, 2, 2),
-            state -> new ResolvedState(SHELL_BLOCK, 0));
+            state -> new ResolvedBlockState(SHELL_BLOCK, 0));
         for (int tick = 0; tick < 64 && !Boolean.TRUE.equals(readField(after, "worldWriteEntered"));
             tick++) {
             after.step(PlacementJobTest.tickBudget());
@@ -2074,7 +2141,7 @@ public class PlacementJobTest {
         RecordingModeAdapter mode = new RecordingModeAdapter();
         mode.denyEditAtCall = 0;
         BuildJob job = job(player, world, forcedProjection(),
-            new FakeCursor(1, 1, 1, true), state -> new ResolvedState(SHELL_BLOCK, 0), mode);
+            new FakeCursor(1, 1, 1, true), state -> new ResolvedBlockState(SHELL_BLOCK, 0), mode);
 
         drive(job, 16);
         assertNotNull("强制单元权限拒绝必须记录失败相位", readField(job, "failureStage"));
@@ -2092,7 +2159,7 @@ public class PlacementJobTest {
         RecordingModeAdapter mode = new RecordingModeAdapter();
         mode.denyEditAtCall = 0;
         BuildJob job = job(player, world, projection(13L, false, allAirBlueprintQuietly(16)),
-            new FakeCursor(1, 1, 1, true), state -> new ResolvedState(SHELL_BLOCK, 0), mode);
+            new FakeCursor(1, 1, 1, true), state -> new ResolvedBlockState(SHELL_BLOCK, 0), mode);
         drive(job, 16);
 
         assertEquals(true, isDone(job));
@@ -2127,7 +2194,7 @@ public class PlacementJobTest {
         ShellPlayer player = player(server, world, "tester", 0);
         ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
         BuildJob job = job(player, world, forcedProjection(), new FakeCursor(2, 2, 2),
-            state -> new ResolvedState(SHELL_BLOCK, 1));
+            state -> new ResolvedBlockState(SHELL_BLOCK, 1));
         drive(job, 256);
 
         assertEquals(true, isDone(job));
@@ -2189,7 +2256,7 @@ public class PlacementJobTest {
                 ShellPlayer player = player(server("tester"), world, "tester", 0);
                 ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
                 BuildJob job = job(player, world, forcedProjection(), new FakeCursor(16 * 8, 1, 1),
-                    state -> new ResolvedState(SHELL_BLOCK, 0));
+                    state -> new ResolvedBlockState(SHELL_BLOCK, 0));
 
                 int windowColumns = ((Number) readField(job, "windowColumns")).intValue();
                 int maxPerTick = 0;
@@ -2551,7 +2618,7 @@ public class PlacementJobTest {
                         RecordingModeAdapter adapter = new RecordingModeAdapter();
                         jobCostResolver = CostSeamTestBridge.resolverWithItem(new Item().setUnlocalizedName("test:layers"));
                         BuildJob job = new BuildJob(player, projection, world, cursor, bounds, runIdentity(projection),
-                            OBSERVATIONS, FAKE_IDENTITY, state -> new ResolvedState(SHELL_BLOCK, 0),
+                            OBSERVATIONS, FAKE_IDENTITY, state -> new ResolvedBlockState(SHELL_BLOCK, 0),
                             new MinecraftTileEntityDataAdapter(), adapter, jobCostResolver, escrowPort(player, adapter), recorder);
                         int frozenWindow = ((Number) readField(job, "windowColumns")).intValue();
                         assertEquals(ceiling < 5 ? 2 : 5, frozenWindow);
@@ -2593,7 +2660,7 @@ public class PlacementJobTest {
                         job.releaseResources();
                         if (ceiling >= 5) {
                             BuildJob next = new BuildJob(player, projection, world, cursor, bounds, runIdentity(projection),
-                                OBSERVATIONS, FAKE_IDENTITY, state -> new ResolvedState(SHELL_BLOCK, 0),
+                                OBSERVATIONS, FAKE_IDENTITY, state -> new ResolvedBlockState(SHELL_BLOCK, 0),
                                 new MinecraftTileEntityDataAdapter(), adapter, jobCostResolver, escrowPort(player, adapter), recorder);
                             assertEquals("降配置后的新运行实际选择两列单格片", 2,
                                 ((Number) readField(next, "windowColumns")).intValue());
@@ -2637,7 +2704,7 @@ public class PlacementJobTest {
                 seed.getMode(), seed.isForce(), seed.getQzbp(), seed.getCreatedAtMillis());
             RecordingModeAdapter adapter = new RecordingModeAdapter();
             jobCostResolver = CostSeamTestBridge.resolverWithItem(new Item().setUnlocalizedName("test:reverse_group"));
-            BuildJob job = job(player, world, projection, groups, state -> new ResolvedState(SHELL_BLOCK, 0), adapter);
+            BuildJob job = job(player, world, projection, groups, state -> new ResolvedBlockState(SHELL_BLOCK, 0), adapter);
             String anchor = groups.localX(first) + "," + (64 + groups.localY(first)) + "," + groups.localZ(first);
             String partner = groups.localX(second) + "," + (64 + groups.localY(second)) + "," + groups.localZ(second);
             boolean checked = false;

@@ -23,7 +23,7 @@ import club.heiqi.qz_architect.blueprint.placement.StateInstallPort;
 import club.heiqi.qz_architect.blueprint.placement.TargetProbePort;
 import club.heiqi.qz_architect.blueprint.model.ComponentData;
 import club.heiqi.qz_architect.blueprint.model.ComponentChange;
-import club.heiqi.qz_architect.integration.minecraft.LegacyBlockStateAdapter.ResolvedState;
+import club.heiqi.qz_architect.integration.minecraft.ResolvedBlockState;
 
 /**
  * 放置作业的 Minecraft 宿主动作桥；复用状态与 NBT 适配器，集中观察、效果提交及诊断。
@@ -139,7 +139,7 @@ public final class MinecraftPlacementWorldBridge implements PlacementObservation
     @Override
     public PreparationResult prepare(BlueprintContent content) {
         try {
-            ResolvedState target = states.resolve(content);
+            ResolvedBlockState target = states.resolve(content);
             return target == null ? PreparationResult.unsupported()
                 : PreparationResult.supported(states.isLiquid(target), states.isContainer(content, target));
         } catch (IOException failure) {
@@ -147,7 +147,7 @@ public final class MinecraftPlacementWorldBridge implements PlacementObservation
         }
     }
 
-    private ResolvedState resolve(BlueprintContent content) {
+    private ResolvedBlockState resolve(BlueprintContent content) {
         try {
             return states.resolve(content);
         } catch (IOException failure) {
@@ -158,7 +158,7 @@ public final class MinecraftPlacementWorldBridge implements PlacementObservation
     @Override
     public boolean probeTarget(int x, int y, int z, BlueprintContent content, Comparison comparison) {
         Objects.requireNonNull(comparison, "comparison");
-        ResolvedState target = resolve(content);
+        ResolvedBlockState target = resolve(content);
         if (target == null) throw new IllegalArgumentException("Unsupported placement target");
         return comparison == Comparison.STATE_BEFORE_WRITE ? matchesStateBeforeWrite(x, y, z, target)
             : matches(x, y, z, target, content.getComponent(ComponentData.BLOCK_ENTITY),
@@ -166,7 +166,7 @@ public final class MinecraftPlacementWorldBridge implements PlacementObservation
     }
 
     /** APPLY 的事前比较保留两次读取；不与有效目标比较的短路规则混用。 */
-    private boolean matchesStateBeforeWrite(int x, int y, int z, ResolvedState target) {
+    private boolean matchesStateBeforeWrite(int x, int y, int z, ResolvedBlockState target) {
         Block block = world.getBlock(x, y, z);
         int metadata = world.getBlockMetadata(x, y, z);
         observedBlock = block;
@@ -176,7 +176,7 @@ public final class MinecraftPlacementWorldBridge implements PlacementObservation
     }
 
     /** 门控后的比较方式由作业传入；方块不同时不补读 metadata，metadata 不同时不读 TE。 */
-    private boolean matches(int x, int y, int z, ResolvedState target, ComponentData data, boolean exactTileEntity) {
+    private boolean matches(int x, int y, int z, ResolvedBlockState target, ComponentData data, boolean exactTileEntity) {
         Block block = world.getBlock(x, y, z);
         observedBlock = block;
         if (block != target.getBlock()) return false;
@@ -199,7 +199,7 @@ public final class MinecraftPlacementWorldBridge implements PlacementObservation
     }
 
     private EffectOutcome stateEffect(int x, int y, int z, BlueprintContent content, boolean restore) {
-        ResolvedState target;
+        ResolvedBlockState target;
         try {
             target = states.resolve(content);
             if (target == null) return EffectOutcome.rejected(EffectOutcome.SideEffect.NOT_ENTERED);
@@ -243,7 +243,7 @@ public final class MinecraftPlacementWorldBridge implements PlacementObservation
         world.markBlockForUpdate(x, y, z);
     }
 
-    public String describeExpected(ResolvedState target, ComponentData data, boolean restoreTileEntity)
+    public String describeExpected(ResolvedBlockState target, ComponentData data, boolean restoreTileEntity)
         throws IOException {
         String te = data == null ? "none" : !restoreTileEntity ? "ignored" : tileEntities.describe(data);
         return blockName(target.getBlock()) + "/" + target.getMetadata() + " te=" + te;

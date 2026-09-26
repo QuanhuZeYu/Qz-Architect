@@ -246,6 +246,27 @@ public class BudgetComputationTest {
     }
 
     @Test
+    public void budgetAggregatesAllPriceItemsAndTheirQuantities() throws Exception {
+        registerCost("multi-quantity", () -> (content, resolved) -> ConversionResult.supported(
+            MaterialPrice.ofItems(java.util.Arrays.asList(
+                club.heiqi.qz_architect.integration.minecraft.RequiredItemStack.ofItemTag(item, 0, 2, null),
+                club.heiqi.qz_architect.integration.minecraft.RequiredItemStack.ofItemTag(item, 1, 3, null)))));
+        Blueprint blueprint = blueprint(state(), state());
+        Projection projection = projection(blueprint);
+        rulesScope.publish();
+        BudgetEnvironment environment = new BudgetEnvironment();
+        begin(projection, environment, 2L);
+        BudgetComputation computation = computation(projection, blueprint, environment);
+        assertTrue(computation.step(PlacementJobTest.tickBudget()));
+        assertEquals(BudgetStatus.VALID, projection.getBudget().getStatus());
+        for (int damage = 0; damage < 2; damage++) {
+            club.heiqi.qz_architect.blueprint.projection.MaterialRequirement key =
+                club.heiqi.qz_architect.integration.minecraft.RequiredItemStack.ofItemTag(item, damage, 1, null).requirement();
+            assertEquals(Math.multiplyExact(2L, damage == 0 ? 2L : 3L), projection.getManifest().needOf(key));
+        }
+    }
+
+    @Test
     public void boundedPrefixCheckpointResumesExactlyOnceAndKeepsTheBalance() throws Exception {
         price(false, BudgetComputationTest::slowCost);
         Blueprint blueprint = blueprint(state(), state());

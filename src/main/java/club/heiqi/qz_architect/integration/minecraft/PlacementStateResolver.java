@@ -6,7 +6,7 @@ import net.minecraft.world.World;
 
 import club.heiqi.qz_architect.blueprint.model.BlueprintContent;
 import club.heiqi.qz_architect.blueprint.placement.EffectOutcome;
-import club.heiqi.qz_architect.integration.minecraft.LegacyBlockStateAdapter.ResolvedState;
+import club.heiqi.qz_architect.integration.minecraft.ResolvedBlockState;
 
 /**
  * 放置流水线的平台端口：解析蓝图状态，并提供可重载的方块写入、metadata 恢复和独立校验能力。
@@ -27,19 +27,19 @@ public interface PlacementStateResolver {
      * @return 解析结果（平台方块 + 元数据）
      * @throws IOException 状态损坏，或没有插件接管且原版语义不成立
      */
-    ResolvedState resolve(BlueprintContent content) throws IOException;
+    ResolvedBlockState resolve(BlueprintContent content) throws IOException;
 
     /** 同一解释快照声明的容器事实；安全门在应用时还要检查当前运行态。 */
-    default boolean isContainer(BlueprintContent content, ResolvedState state) throws IOException { return false; }
+    default boolean isContainer(BlueprintContent content, ResolvedBlockState state) throws IOException { return false; }
 
     /** 写调用被世界接受即成功；不回读，也不承诺回调结束后仍保持目标状态。 */
-    default EffectOutcome place(World world, int x, int y, int z, ResolvedState target) {
+    default EffectOutcome place(World world, int x, int y, int z, ResolvedBlockState target) {
         return world.setBlock(x, y, z, target.getBlock(), target.getMetadata(), 0) ? EffectOutcome.accepted()
             : EffectOutcome.rejected(EffectOutcome.SideEffect.MAY_HAVE_CHANGED);
     }
 
     /** 恢复 metadata；同值时不调用会返回 false 的原版 setter，写后不再核对。 */
-    default EffectOutcome restoreMetadata(World world, int x, int y, int z, ResolvedState target) {
+    default EffectOutcome restoreMetadata(World world, int x, int y, int z, ResolvedBlockState target) {
         if (world.getBlockMetadata(x, y, z) == target.getMetadata()) {
             return EffectOutcome.noChange(EffectOutcome.SideEffect.NOT_ENTERED);
         }
@@ -48,7 +48,7 @@ public interface PlacementStateResolver {
     }
 
     /** 显式校验 API；当前 BUILD 不调用，只保留供独立校验能力使用。 */
-    default boolean verify(World world, int x, int y, int z, ResolvedState target) {
+    default boolean verify(World world, int x, int y, int z, ResolvedBlockState target) {
         return world.getBlock(x, y, z) == target.getBlock()
             && world.getBlockMetadata(x, y, z) == target.getMetadata();
     }
@@ -62,7 +62,7 @@ public interface PlacementStateResolver {
      * @param state 已解析的目标状态
      * @return 该目标格是否是液体
      */
-    default boolean isLiquid(ResolvedState state) {
+    default boolean isLiquid(ResolvedBlockState state) {
         return false;
     }
 }

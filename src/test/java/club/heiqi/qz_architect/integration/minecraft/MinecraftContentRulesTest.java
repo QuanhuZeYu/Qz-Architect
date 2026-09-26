@@ -9,6 +9,7 @@ import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNotEquals;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertArrayEquals;
+import java.io.IOException;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
@@ -81,7 +82,7 @@ public class MinecraftContentRulesTest {
                         binding(MinecraftContentCapabilities.CAPTURE, HOST, MinecraftContentCapabilities.OBSERVATION, value,
                             (world,x,y,z) -> ConversionResult.supported(content(x))),
                         binding(MinecraftContentCapabilities.RESOLVE, BLUEPRINT, SCHEMA, value,
-                            content -> ConversionResult.supported(new LegacyBlockStateAdapter.ResolvedState(host.block, value))),
+                            content -> ConversionResult.supported(new ResolvedBlockState(host.block, value))),
                         binding(MinecraftContentCapabilities.TRANSFORM, BLUEPRINT, SCHEMA, value,
                             (content, transform) -> ConversionResult.supported(content)),
                         binding(MinecraftContentCapabilities.RELATIONS, BLUEPRINT, SCHEMA, value, relations),
@@ -112,16 +113,16 @@ public class MinecraftContentRulesTest {
             assertTrue(cursor.isCanonicalAnchor(0));
             assertFalse(cursor.isCanonicalAnchor(1));
             assertEquals(1, first.resolve(target).getMetadata());
-            assertEquals(1, first.cost(target, first.resolve(target)).getDamage());
+            assertEquals(1, first.cost(target, first.resolve(target)).value().items().get(0).getDamage());
             configuration[0] = 2;
             registry.invalidate();
             MinecraftContentRules second = new MinecraftContentRules(registry.snapshot());
             assertEquals(2, binds[0]);
             assertNotEquals(first.snapshot().semanticFingerprint(), second.snapshot().semanticFingerprint());
             assertEquals(1, first.resolve(target).getMetadata());
-            assertEquals(1, first.cost(target, first.resolve(target)).getDamage());
+            assertEquals(1, first.cost(target, first.resolve(target)).value().items().get(0).getDamage());
             assertEquals(2, second.resolve(target).getMetadata());
-            assertEquals(2, second.cost(target, second.resolve(target)).getDamage());
+            assertEquals(2, second.cost(target, second.resolve(target)).value().items().get(0).getDamage());
             host.removeBlocks();
             assertThrows(java.io.IOException.class, () -> first.resolve(target));
         }
@@ -152,6 +153,28 @@ public class MinecraftContentRulesTest {
         return new BlueprintContent(BlueprintState.content(SCHEMA, BLUEPRINT,
             new ContentId[] { PART }, new StateValue[] { StateValue.integer(x) }), new ComponentData[0]);
     }
+    @Test public void pricingPreservesRejectionLossAndFailureInsteadOfMakingThemFree() throws Exception {
+        try (HostRegistry host = new HostRegistry()) {
+            BlueprintContent content = new BlueprintContent(BlueprintState.content(SCHEMA, BLUEPRINT,
+                new ContentId[0], new StateValue[0]), new ComponentData[0]);
+            List<ConversionResult<MaterialPrice>> outcomes = Arrays.asList(
+                ConversionResult.unsupported("没有可靠的物品映射"),
+                ConversionResult.lossy(MaterialPrice.free(), Collections.singletonList(PART), "不能恢复附载"),
+                ConversionResult.failed(new IOException("计价失败")));
+            for (ConversionResult<MaterialPrice> outcome : outcomes) {
+                ContributionRegistry registry = new ContributionRegistry();
+                MinecraftContributions.registerVanilla(registry);
+                registry.register(OWNER, MinecraftContentCapabilities.COST, () -> binding(
+                    MinecraftContentCapabilities.COST, BLUEPRINT, SCHEMA, 0, (cell, state) -> outcome));
+                registry.freeze();
+                MinecraftContentRules rules = new MinecraftContentRules(registry.snapshot());
+                ResolvedBlockState resolved = new ResolvedBlockState(host.block, 0);
+                assertSame(outcome, rules.cost(content, resolved));
+                assertSame(outcome, new PlacementItemCostResolver(rules).resolve(content, resolved));
+            }
+        }
+    }
+
     private static <T> BoundContribution<T> binding(Capability<T> capability, ContentId content, SchemaRef schema, int version, T value) {
         return new BoundContribution<T>(new ContributionDescriptor<T>(OWNER, capability,
             ContentSelection.indexed(Collections.singletonList(content)), SchemaRange.exactly(schema), 10,

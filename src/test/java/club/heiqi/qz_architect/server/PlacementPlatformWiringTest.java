@@ -55,7 +55,7 @@ import club.heiqi.qz_architect.blueprint.projection.ProjectionState;
 import club.heiqi.qz_architect.blueprint.transform.OrthogonalTransform;
 import club.heiqi.qz_architect.integration.minecraft.BlockIdentityResolver;
 import club.heiqi.qz_architect.integration.minecraft.CostSeamTestBridge;
-import club.heiqi.qz_architect.integration.minecraft.LegacyBlockStateAdapter.ResolvedState;
+import club.heiqi.qz_architect.integration.minecraft.ResolvedBlockState;
 import club.heiqi.qz_architect.integration.minecraft.MinecraftTileEntityDataAdapter;
 import club.heiqi.qz_architect.integration.minecraft.PlacementModeAdapterFactory;
 import club.heiqi.qz_architect.server.ServerProjectionRegistry.BuildJob;
@@ -526,9 +526,11 @@ public class PlacementPlatformWiringTest {
         RequiredItemStack required = RequiredItemStack.of(registeredItem("test:pending_demand"), 0, null);
         club.heiqi.qz_architect.blueprint.projection.MaterialRequirement key = MaterialIdentities.requirementOf(required);
         PendingMaterialDemand demand = new PendingMaterialDemand();
-        demand.add(10L, required);
-        demand.add(11L, required);
-        demand.add(10L, required);
+        club.heiqi.qz_architect.integration.minecraft.MaterialPrice price =
+            club.heiqi.qz_architect.integration.minecraft.MaterialPrice.ofItems(Collections.singletonList(required));
+        demand.add(10L, price);
+        demand.add(11L, price);
+        demand.add(10L, price);
         demand.complete();
         assertEquals(Long.valueOf(2L), demand.amounts().get(key));
         long revision = demand.revision();
@@ -591,7 +593,7 @@ public class PlacementPlatformWiringTest {
             RegionBounds.at(0, 64, 0, 2, 1, 1),
             new RunIdentity(1, id, Operation.BUILD.getCode(), 1L),
             new ServerProjectionRegistry.ObservationClock(), shellIdentity(block),
-            state -> new ResolvedState(block, 0), new MinecraftTileEntityDataAdapter(),
+            state -> new ResolvedBlockState(block, 0), new MinecraftTileEntityDataAdapter(),
             PlacementModeAdapterFactory.forPlayer(player), CostSeamTestBridge.resolverWithItem(item),
             (target, required) -> null,
             (status, phase, placed, detail) -> { throw new AssertionError("接管不能额外发送 BUILD 终态"); });

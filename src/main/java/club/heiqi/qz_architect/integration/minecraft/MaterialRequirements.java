@@ -33,7 +33,7 @@ public final class MaterialRequirements {
 
     /** 记入一份需求（同一身份自动合并计数）。 */
     public void add(RequiredItemStack requirement) {
-        add(requirement, 1);
+        add(requirement, Objects.requireNonNull(requirement, "requirement").getCount());
     }
 
     /**
@@ -62,7 +62,7 @@ public final class MaterialRequirements {
         total = combinedTotal;
     }
 
-    /** @return 已记入的<b>格数</b>（不是条目数） */
+    /** @return 已记入的物品总数量（不是格数或身份条目数） */
     public long getTotalCount() {
         return total;
     }

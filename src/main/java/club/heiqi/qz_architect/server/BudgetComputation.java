@@ -22,12 +22,12 @@ import club.heiqi.qz_architect.blueprint.projection.MaterialRequirement;
 import club.heiqi.qz_architect.blueprint.projection.Projection;
 import club.heiqi.qz_architect.blueprint.transform.OrthogonalTransform;
 import club.heiqi.qz_architect.integration.minecraft.MinecraftContentRules;
-import club.heiqi.qz_architect.integration.minecraft.LegacyBlockStateAdapter.ResolvedState;
+import club.heiqi.qz_architect.integration.minecraft.ResolvedBlockState;
 import club.heiqi.qz_architect.blueprint.adapter.ConversionResult;
 import club.heiqi.qz_architect.integration.minecraft.MaterialIdentities;
 import club.heiqi.qz_architect.integration.minecraft.MinecraftTileEntityDataAdapter;
 import club.heiqi.qz_architect.integration.minecraft.PlacementItemCostResolver;
-import club.heiqi.qz_architect.integration.minecraft.RequiredItemStack;
+import club.heiqi.qz_architect.integration.minecraft.MaterialPrice;
 
 /**
  * 与 BUILD 生命周期独立的全域预算任务；片提交同时推进贡献表和规范源序前缀。
@@ -274,16 +274,18 @@ final class BudgetComputation {
                 if (transformed.kind() != ConversionResult.Kind.SUPPORTED) {
                     throw new IOException("Unsupported budget state at source index " + next);
                 }
-                ResolvedState state = states.resolve(transformed.value());
+                ResolvedBlockState state = states.resolve(transformed.value());
                 if (state == null) {
                     throw new IOException("Unresolved budget state at source index " + next);
                 }
                 PlacementTileEntityValidation.validate(tileEntities, state, transformed.value().getComponent(ComponentData.BLOCK_ENTITY));
-                RequiredItemStack required = states.cost(transformed.value(), state);
-                if (required != null) {
-                    MaterialRequirement key = MaterialIdentities.requirementOf(required);
-                    Long current = contribution.get(key);
-                    contribution.put(key, Long.valueOf(Math.addExact(current == null ? 0L : current.longValue(), 1L)));
+                ConversionResult<MaterialPrice> price = states.cost(transformed.value(), state);
+                if (price.kind() != ConversionResult.Kind.SUPPORTED) {
+                    throw new IOException("Could not price budget state at source index " + next + ": " + price.diagnostic(), price.cause());
+                }
+                for (Map.Entry<MaterialRequirement, Long> item : price.value().requirements().entrySet()) {
+                    MaterialRequirement key = item.getKey();
+                    contribution.put(key, Math.addExact(contribution.getOrDefault(key, 0L), item.getValue()));
                 }
                 next++;
                 scanned++;

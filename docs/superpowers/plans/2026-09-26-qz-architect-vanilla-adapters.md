@@ -1,6 +1,6 @@
 # 原版捕获与放置适配器重写实施计划
 
-> **面向 agent 执行者：** 必需子技能：使用 subagent-driven-development（推荐）或 executing-plans，按任务逐个实施本计划。步骤用复选框（`- [ ]`）语法跟踪。用户尚未选择执行方式；本计划建议原生执行，任何子代理派发须先取得用户授权。
+> **面向 agent 执行者：** 必需子技能：使用 subagent-driven-development（推荐）或 executing-plans，按任务逐个实施本计划。步骤用复选框（`- [ ]`）语法跟踪。用户已选择 A 原生执行；在隔离 worktree 内连续完成本计划，任何子代理派发须先取得用户授权。
 
 **目标：** 按内容族统一原版捕获、状态变换、组件、材料与安装语义，在既有作业框架内忠实恢复可表达的现场，并明确报告不能恢复的内容。
 
@@ -8,7 +8,7 @@
 
 **技术栈：** Minecraft 1.7.10、Forge 10.13.4.1614、MCP stable_12、GTNH 2.9.0-beta-3；JDK 25、jabel、Java 8 bytecode；JUnit 4、仓库 Gradle wrapper。
 
-**Spec：** [已认可设计规格](../specs/2026-09-26-qz-architect-vanilla-adapters-design.md)。用户已回复“认可”；本计划仍待评审。
+**Spec：** [已认可设计规格](../specs/2026-09-26-qz-architect-vanilla-adapters-design.md)。设计与实施计划已认可，按 executing-plans 原生执行。
 
 **观测基线：** main / 632275d；工作目录为 D:/Code/MC/Qz工作站，业务仓为 D:/Code/MC/Qz-Architect。执行时重新读取 Git、[AGENTS.md](../../../AGENTS.md) 与工作站规范，保留协作者改动。以下方法位置以名称为准，行号只帮助定位。
 
@@ -88,8 +88,8 @@
 
 **消费：** 现有 MaterialRequirement、MaterialIdentity、UnitChargeReceipt、RequiredItemStack.requirement()。**产出：** ResolvedBlockState(Block,int)、getBlock()/getMetadata()；RequiredItemStack.ofItemTag(Item,int,int,NBTTagCompound)、getCount()/getItemTag()；MaterialPrice.of(Item,int,int,NBTTagCompound)、ofItems(List<RequiredItemStack>)、items()、requirements()。MaterialPrice 是一个安装单元的不可变需求集合；items() 返回不可变列表，requirements() 返回按需求身份合并的 Map<MaterialRequirement,Long>。原有 of 重载默认数量 1；free() 为空集合，只表示明确无需材料，不能表示缺映射。MinecraftContentRules.cost(BlueprintContent,ResolvedBlockState) 与 PlacementItemCostResolver.resolve(BlueprintContent,ResolvedBlockState) 统一返回 ConversionResult<MaterialPrice>，逐条验证注册身份并保留不支持/失败分类；旧原版规则暂以单元素集合接入，任务 8 再一次切换。
 
-- [ ] 抽取旧 ResolvedState 为独立 final 类型，全量替换生产与测试引用；保留 Block 身份及 metadata 语义，不把原版族类型暴露到公共 API。
-- [ ] 在材料回归夹具中先钉住数量与身份分离：需求数量不同仍匹配同一物品；数量参与汇总/扣料，不参与物品身份。
+- [x] 抽取旧 ResolvedState 为独立 final 类型，全量替换生产与测试引用；保留 Block 身份及 metadata 语义，不把原版族类型暴露到公共 API。
+- [x] 在材料回归夹具中先钉住数量与身份分离：需求数量不同仍匹配同一物品；数量参与汇总/扣料，不参与物品身份。
 
 ```java
 Item item = new Item() {};
@@ -101,8 +101,8 @@ amounts.add(required);
 assertEquals(2, amounts.entries().iterator().next().getCount());
 ```
 
-- [ ] 运行 PlacementItemCostResolverTest，确认新数量断言先失败；实现正数数量检查、防御复制和物品根标签匹配。ofItemTag 使用 MaterialIdentities.ROOT_TAG，旧 TE 工厂继续使用 BLOCK_ENTITY_TAG；二者不能混淆。无标签需求仍不要求物品没有标签。
-- [ ] 修改 MaterialRequirements.add(required) 读取 getCount()；有显式 count 的 add 重载把它视为总数量，不再乘一次。PendingMaterialDemand.add(long anchor, MaterialPrice price) 按安装单元保存完整需求 map，resolve(anchor) 原子移除该单元的所有数量，不能再按单个 key 减 1。segmentRequired 遍历 items() 聚合；预算和 chargeUnit 使用 requirements() 的完整 map，全部需求一起预留/扣除，缺任一物品时零写入。消费与退款继续使用原凭据记录的真实精确物品，不重造物品。
+- [x] 运行 PlacementItemCostResolverTest，确认新数量断言先失败；实现正数数量检查、防御复制和物品根标签匹配。ofItemTag 使用 MaterialIdentities.ROOT_TAG，旧 TE 工厂继续使用 BLOCK_ENTITY_TAG；二者不能混淆。无标签需求仍不要求物品没有标签。
+- [x] 修改 MaterialRequirements.add(required) 读取 getCount()；有显式 count 的 add 重载把它视为总数量，不再乘一次。PendingMaterialDemand.add(long anchor, MaterialPrice price) 按安装单元保存完整需求 map，resolve(anchor) 原子移除该单元的所有数量，不能再按单个 key 减 1。segmentRequired 遍历 items() 聚合；预算和 chargeUnit 使用 requirements() 的完整 map，全部需求一起预留/扣除，缺任一物品时零写入。消费与退款继续使用原凭据记录的真实精确物品，不重造物品。
 
 ```java
 MaterialPrice price = MaterialPrice.ofItems(Arrays.asList(
@@ -113,8 +113,8 @@ assertEquals(Long.valueOf(1L), amounts.get(MaterialIdentities.requirementOf(pric
 assertEquals(Long.valueOf(2L), amounts.get(MaterialIdentities.requirementOf(price.items().get(1))));
 ```
 
-- [ ] 上述 baseItem/payloadItem 使用现有夹具中两个已注册且身份不同的物品；新增多物品原子性用例：缺附载物品时不扣基础物品；完整收费后失败则每项按原凭据退一次。将既有单物品成功/退款需求改成数量 2，断言预算、预留、首写扣料与退款均为 2，退款重复调用不增加余额、S 不变。加总使用 Math.addExact，溢出走现有硬失败出口。
-- [ ] 运行上述材料、预算和 PlacementJobTest；运行完整 build。提交：`重构：解耦宿主状态并贯通材料数量`。
+- [x] 上述 baseItem/payloadItem 使用现有夹具中两个已注册且身份不同的物品；新增多物品原子性用例：缺附载物品时不扣基础物品；完整收费后失败则每项按原凭据退一次。将既有单物品成功/退款需求改成数量 2，断言预算、预留、首写扣料与退款均为 2，退款重复调用不增加余额、S 不变。加总使用 Math.addExact，溢出走现有硬失败出口。
+- [x] 运行上述材料、预算和 PlacementJobTest；运行完整 build。提交：`重构：解耦宿主状态并贯通材料数量`。
 
 ## 任务 2：新状态格式、绑定目录与宿主边界
 

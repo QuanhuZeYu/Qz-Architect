@@ -311,7 +311,7 @@ public final class MinecraftTileEntityDataAdapter {
      * 当前宿主状态是否声明方块实体。只报告事实，不决定缺少载荷是否拒绝。
      * 调用者仍须先校验载荷限额；不缓存此查询，也不捕获宿主回调异常。
      */
-    public boolean hasTileEntity(LegacyBlockStateAdapter.ResolvedState state) {
+    public boolean hasTileEntity(ResolvedBlockState state) {
         return state.getBlock().hasTileEntity(state.getMetadata());
     }
 

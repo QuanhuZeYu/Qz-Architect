@@ -51,35 +51,6 @@ public final class LegacyBlockStateAdapter {
             component == null ? new ComponentData[0] : new ComponentData[] { component }));
     }
 
-    public static final class ResolvedState {
-
-        private final Block block;
-        private final int metadata;
-
-        /**
-         * 构造解析结果。
-         *
-         * <p><b>为什么是 public</b>：{@link PlacementStateResolver} 是公开端口，它的返回类型必须能被
-         * 实现者构造——否则端口只是「只有本仓能实现的接口」。第三方实现（自定义方块语义）同样要能给出解析结果。
-         * 本仓自带实现在 {@code LegacyBlockStateAdapter} 内有三处构造点（原版语义、插件接管、空态）。</p>
-         *
-         * <p><b>刻意不校验 {@code block} 非空</b>：{@code resolve} 契约允许返回 null（插件明确不支持），而纯 JVM 里
-         * {@code Blocks.air} 也是 null——加 {@code requireNonNull} 会把「返回 null」变成抛 NPE，属行为变更（独立审查实测）。</p>
-         */
-        public ResolvedState(Block block, int metadata) {
-            this.block = block;
-            this.metadata = metadata;
-        }
-
-        public Block getBlock() {
-            return block;
-        }
-
-        public int getMetadata() {
-            return metadata;
-        }
-    }
-
     public BlueprintState read(World world, int x, int y, int z) throws IOException {
         Objects.requireNonNull(world, "world");
         if (world.isAirBlock(x, y, z)) {
@@ -115,15 +86,15 @@ public final class LegacyBlockStateAdapter {
     }
 
     /** 原版已注册贡献者的算法；本类不查询其它贡献者，不拥有隐藏兜底。 */
-    public ResolvedState resolve(BlueprintState state) throws IOException {
+    public ResolvedBlockState resolve(BlueprintState state) throws IOException {
         if (!state.isEmpty() && !LegacyBlockStateEncoding.SCHEMA.equals(state.getSchema())) return null;
         return resolveVanilla(state);
     }
 
-    private ResolvedState resolveVanilla(BlueprintState state) throws IOException {
+    private ResolvedBlockState resolveVanilla(BlueprintState state) throws IOException {
         Objects.requireNonNull(state, "state");
         if (state.isEmpty()) {
-            return new ResolvedState(Blocks.air, 0);
+            return new ResolvedBlockState(Blocks.air, 0);
         }
         // 所有旧宿主解释共用门禁；公开 resolve 在进入此处前已优先查询插件。
         if (!LegacyBlockStateEncoding.SCHEMA.equals(state.getSchema())) {
@@ -160,7 +131,7 @@ public final class LegacyBlockStateAdapter {
         } else if (state.getPropertyCount() != 2) {
             throw new IOException("Opaque legacy state must not carry transform semantics");
         }
-        return new ResolvedState(block, metadata);
+        return new ResolvedBlockState(block, metadata);
     }
 
     /**
@@ -192,7 +163,7 @@ public final class LegacyBlockStateAdapter {
         if (opaque == null || opaque.getKind() != StateValue.Kind.BOOLEAN) {
             return ConversionResult.unsupported("Vanilla content cannot represent this transform");
         }
-        ResolvedState source = resolveVanilla(state);
+        ResolvedBlockState source = resolveVanilla(state);
         if (opaque.getBoolean()) {
             if (VanillaBlockCatalog.canPassOpaque(source.getBlock(), source.getMetadata())) {
                 return transformed(state, tileEntityData);
@@ -246,7 +217,7 @@ public final class LegacyBlockStateAdapter {
     public int[] compositePartnerOffset(BlueprintState state) throws IOException {
         // 关系未知不等于空内容；游标继续交给 transform 报告该格不可表达。
         if (state.isEmpty() || !LegacyBlockStateEncoding.SCHEMA.equals(state.getSchema())) return null;
-        ResolvedState resolved = resolveVanilla(state);
+        ResolvedBlockState resolved = resolveVanilla(state);
         VanillaBlockCatalog.Kind kind = VanillaBlockCatalog.kindOf(resolved.getBlock());
         if (kind == VanillaBlockCatalog.Kind.DOOR || kind == VanillaBlockCatalog.Kind.DOUBLE_PLANT) {
             String part = required(state, LegacyBlockStateEncoding.PART, StateValue.Kind.TOKEN).getToken();
@@ -277,7 +248,7 @@ public final class LegacyBlockStateAdapter {
     }
 
     /** {@inheritDoc} 液体判据来自方块材质（核心不写 MC 方块类名单）。 */
-    public boolean isLiquid(ResolvedState state) {
+    public boolean isLiquid(ResolvedBlockState state) {
         if (state == null || state.getBlock() == null) {
             return false;
         }
@@ -298,7 +269,7 @@ public final class LegacyBlockStateAdapter {
         if (state.isEmpty() || !LegacyBlockStateEncoding.SCHEMA.equals(state.getSchema())) {
             return null;
         }
-        ResolvedState resolved = resolveVanilla(state);
+        ResolvedBlockState resolved = resolveVanilla(state);
         VanillaBlockCatalog.Kind kind = VanillaBlockCatalog.kindOf(resolved.getBlock());
         if (kind != VanillaBlockCatalog.Kind.DOOR
             && kind != VanillaBlockCatalog.Kind.DOUBLE_PLANT
@@ -327,8 +298,8 @@ public final class LegacyBlockStateAdapter {
             || !LegacyBlockStateEncoding.SCHEMA.equals(second.getSchema())) {
             return false;
         }
-        ResolvedState firstResolved = resolveVanilla(first);
-        ResolvedState secondResolved = resolveVanilla(second);
+        ResolvedBlockState firstResolved = resolveVanilla(first);
+        ResolvedBlockState secondResolved = resolveVanilla(second);
         VanillaBlockCatalog.Kind firstKind = VanillaBlockCatalog.kindOf(firstResolved.getBlock());
         VanillaBlockCatalog.Kind secondKind = VanillaBlockCatalog.kindOf(secondResolved.getBlock());
         if (firstKind == VanillaBlockCatalog.Kind.DOOR || firstKind == VanillaBlockCatalog.Kind.DOUBLE_PLANT) {

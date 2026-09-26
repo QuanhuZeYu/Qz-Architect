@@ -61,7 +61,7 @@ import club.heiqi.qz_architect.blueprint.placement.WorkUnitPlan;
 import club.heiqi.qz_architect.blueprint.execution.StageExecutor;
 import club.heiqi.qz_architect.integration.minecraft.MaterialIdentities;
 import club.heiqi.qz_architect.integration.minecraft.MaterialRequirements;
-import club.heiqi.qz_architect.integration.minecraft.LegacyBlockStateAdapter.ResolvedState;
+import club.heiqi.qz_architect.integration.minecraft.ResolvedBlockState;
 import club.heiqi.qz_architect.integration.minecraft.MinecraftTileEntityDataAdapter;
 import club.heiqi.qz_architect.integration.minecraft.PlacementItemCostResolver;
 import club.heiqi.qz_architect.integration.minecraft.PlacementModeAdapter;
@@ -69,6 +69,7 @@ import club.heiqi.qz_architect.integration.minecraft.PlacementStateResolver;
 import club.heiqi.qz_architect.integration.minecraft.PlacementModeAdapterFactory;
 import club.heiqi.qz_architect.integration.minecraft.material.MaterialSources;
 import club.heiqi.qz_architect.integration.minecraft.RequiredItemStack;
+import club.heiqi.qz_architect.integration.minecraft.MaterialPrice;
 import club.heiqi.qz_architect.integration.minecraft.RollbackNoticeStore;
 import club.heiqi.qz_architect.integration.minecraft.TransformedPlacementCursor;
 import club.heiqi.qz_architect.blueprint.placement.PlacementSlot;
@@ -3700,12 +3701,9 @@ public final class ServerProjectionRegistry {
         }
 
         private void addUnitCost(long anchorIndex, PlacementSlot anchorSlot) throws IOException {
-            RequiredItemStack required =
-                itemCostResolver.resolve(anchorSlot.getContent(), desired(anchorSlot));
-            if (required != null) {
-                segmentRequired.add(required);
-                demand.add(anchorIndex, required);
-            }
+            MaterialPrice price = unitPrice(anchorSlot);
+            for (RequiredItemStack item : price.items()) segmentRequired.add(item);
+            demand.add(anchorIndex, price);
         }
 
         // ── APPLY ─────────────────────────────────────────────────────────────────────
@@ -3894,7 +3892,7 @@ public final class ServerProjectionRegistry {
             PlacementSlot slot, int x, int y, int z, boolean finalizePass, boolean frozenWrite,
             UnitChargeReceipt receipt, Map<MaterialIdentity, Long> removedMaterials) {
             try {
-                ResolvedState target = desired(slot);
+                ResolvedBlockState target = desired(slot);
                 refundVerdict = "write-call@" + x + "," + y + "," + z;
                 if (!finalizePass && frozenWrite && projection.isForce()
                     && !worldObservation.isAir(x, y, z)) {
@@ -4087,20 +4085,29 @@ public final class ServerProjectionRegistry {
             buffer.releaseAllReservations();
         }
 
+        /** 预留与首写收费共用同一安装单元价格，拒绝结果不能折成免费。 */
+        private MaterialPrice unitPrice(PlacementSlot slot) throws IOException {
+            club.heiqi.qz_architect.blueprint.adapter.ConversionResult<MaterialPrice> result =
+                itemCostResolver.resolve(slot.getContent(), desired(slot));
+            if (result.kind() != club.heiqi.qz_architect.blueprint.adapter.ConversionResult.Kind.SUPPORTED) {
+                throw new IOException("Could not price placement unit: " + result.diagnostic(), result.cause());
+            }
+            return result.value();
+        }
+
         /**
          * 收费一个安装单元：先全量验证本单元额度，再在不让出、不回调世界的临界段完成扣减。
          *
          * @return false 表示预留不足（零写终结，不透支），调用方立即返回
          */
         private boolean chargeUnit(Unit unit, PlacementSlot anchorSlot) {
-            RequiredItemStack required;
+            MaterialPrice price;
             try {
-                required = itemCostResolver.resolve(anchorSlot.getContent(), desired(anchorSlot));
+                price = unitPrice(anchorSlot);
             } catch (IOException failure) {
                 throw new IllegalStateException("Could not resolve placement item cost", failure);
             }
-            Map<MaterialRequirement, Long> amounts = required == null ? Collections.<MaterialRequirement, Long>emptyMap()
-                : Collections.singletonMap(MaterialIdentities.requirementOf(required), Long.valueOf(1L));
+            Map<MaterialRequirement, Long> amounts = price.requirements();
             UnitChargeReceipt receipt;
             try {
                 receipt = projection.getBuffer().consumeReserved(unit.anchorIndex, amounts);
@@ -4596,14 +4603,14 @@ public final class ServerProjectionRegistry {
             if (!slot.isSupported()) {
                 return null;
             }
-            ResolvedState target = desired(slot);
+            ResolvedBlockState target = desired(slot);
             ComponentData data = slot.getContent().getComponent(ComponentData.BLOCK_ENTITY);
             return ExpectedActual.of(
                 describeExpected(slot, target, data),
                 worldBridge.describeActual(detail.getX(), detail.getY(), detail.getZ()));
         }
 
-        private String describeExpected(PlacementSlot slot, ResolvedState target, ComponentData data) throws IOException {
+        private String describeExpected(PlacementSlot slot, ResolvedBlockState target, ComponentData data) throws IOException {
             boolean restore = data != null
                 && modeAdapter.restoreTileEntityData(target.getBlock(), target.getMetadata(), data,
                     classifiedContainer(slot, target));
@@ -4630,7 +4637,7 @@ public final class ServerProjectionRegistry {
             }
         }
 
-        private ResolvedState desired(PlacementSlot slot) {
+        private ResolvedBlockState desired(PlacementSlot slot) {
             try {
                 return stateAdapter.resolve(slot.getContent());
             } catch (IOException failure) {
@@ -4644,7 +4651,7 @@ public final class ServerProjectionRegistry {
             return result;
         }
 
-        private boolean classifiedContainer(PlacementSlot slot, ResolvedState target) {
+        private boolean classifiedContainer(PlacementSlot slot, ResolvedBlockState target) {
             return prepared(slot).isContainer();
         }
 
@@ -4656,7 +4663,7 @@ public final class ServerProjectionRegistry {
                 return worldObservation.isEmpty(x, y, z);
             }
             ComponentData data = slot.getContent().getComponent(ComponentData.BLOCK_ENTITY);
-            ResolvedState target = desired(slot);
+            ResolvedBlockState target = desired(slot);
             boolean exact = exactTileEntity
                 && modeAdapter.restoreTileEntityData(target.getBlock(), target.getMetadata(), data,
                     classifiedContainer(slot, target));

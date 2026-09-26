@@ -6,7 +6,7 @@ import java.lang.reflect.Constructor;
 
 import org.junit.Test;
 
-import club.heiqi.qz_architect.integration.minecraft.LegacyBlockStateAdapter.ResolvedState;
+import club.heiqi.qz_architect.integration.minecraft.ResolvedBlockState;
 import net.minecraft.block.Block;
 import net.minecraft.block.material.Material;
 
@@ -24,20 +24,37 @@ import net.minecraft.block.material.Material;
  */
 public class PlacementItemCostResolverTest {
 
+    @Test
+    public void quantityDoesNotChangeMatchingAndItemTagIsDefensivelyCopied() {
+        net.minecraft.item.Item item = new net.minecraft.item.Item();
+        net.minecraft.nbt.NBTTagCompound tag = new net.minecraft.nbt.NBTTagCompound();
+        tag.setInteger("variant", 7);
+        RequiredItemStack required = RequiredItemStack.ofItemTag(item, 0, 2, tag);
+        net.minecraft.item.ItemStack stack = new net.minecraft.item.ItemStack(item, 1, 0);
+        stack.setTagCompound((net.minecraft.nbt.NBTTagCompound) tag.copy());
+        tag.setInteger("variant", 9);
+        org.junit.Assert.assertEquals(2, required.getCount());
+        org.junit.Assert.assertTrue(required.matches(stack));
+        required.getItemTag().setInteger("variant", 10);
+        org.junit.Assert.assertTrue(required.matches(stack));
+        stack.getTagCompound().setInteger("variant", 8);
+        org.junit.Assert.assertFalse(required.matches(stack));
+    }
+
     private final PlacementItemCostResolver resolver = new PlacementItemCostResolver((block, metadata) -> null);
 
     @Test
     public void unregisteredBlocksWithoutItemFormsAreFree() throws Exception {
         Block modBlock = new Block(Material.rock) {};
-        Constructor<ResolvedState> constructor =
-            ResolvedState.class.getDeclaredConstructor(Block.class, int.class);
+        Constructor<ResolvedBlockState> constructor =
+            ResolvedBlockState.class.getDeclaredConstructor(Block.class, int.class);
         constructor.setAccessible(true);
-        ResolvedState modState = constructor.newInstance(modBlock, Integer.valueOf(0));
+        ResolvedBlockState modState = constructor.newInstance(modBlock, Integer.valueOf(0));
 
         // 没有已注册的物品形态（getItemFromBlock 为 null）：免费放置，不抛异常。
-        assertNull(resolver.resolve(new club.heiqi.qz_architect.blueprint.model.BlueprintContent(
+        org.junit.Assert.assertTrue(resolver.resolve(new club.heiqi.qz_architect.blueprint.model.BlueprintContent(
             club.heiqi.qz_architect.blueprint.capture.LegacyBlockStateEncoding.opaque(
                 club.heiqi.qz_architect.blueprint.model.ContentId.parse("test:block"), 0),
-            new club.heiqi.qz_architect.blueprint.model.ComponentData[0]), modState));
+            new club.heiqi.qz_architect.blueprint.model.ComponentData[0]), modState).value().isFree());
     }
 }

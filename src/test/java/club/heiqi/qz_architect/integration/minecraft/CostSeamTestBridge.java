@@ -4,7 +4,7 @@ import java.io.IOException;
 import java.lang.reflect.Constructor;
 
 import club.heiqi.qz_architect.blueprint.model.ComponentData;
-import club.heiqi.qz_architect.integration.minecraft.LegacyBlockStateAdapter.ResolvedState;
+import club.heiqi.qz_architect.integration.minecraft.ResolvedBlockState;
 import net.minecraft.block.Block;
 import net.minecraft.item.Item;
 import net.minecraft.nbt.NBTTagCompound;
@@ -17,7 +17,7 @@ import net.minecraft.nbt.NBTTagCompound;
  * 放一层桥：生产可见性不变，链路仍可被承重用例覆盖。</p>
  *
  * <p><b>与反射注入的分工</b>：本桥走<b>生产提供的注入口</b>（{@code PlacementItemCostResolver(ItemLookup)}、
- * 包内可见），只用反射构造包内可见的 {@code ResolvedState}——依赖的是生产 API 的可见性，生产代码里
+ * 包内可见），只用反射构造包内可见的 {@code ResolvedBlockState}——依赖的是生产 API 的可见性，生产代码里
  * 没有为测试开的口子；<b>不</b>用反射直接改生产字段，那样会把"注入口是否被调用"这条接线一起绕过。
  * 清场类的工作（回滚进程级门控状态）另见 {@code GateStateTestBridge}，那是纯测试夹具，不参与判据。</p>
  */
@@ -60,14 +60,14 @@ public final class CostSeamTestBridge {
     public static NBTTagCompound resolveTileEntityNbt(Block block, int metadata, Item item, ComponentData data)
         throws Exception {
         PlacementItemCostResolver resolver = new PlacementItemCostResolver((queried, queriedMetadata) -> item);
-        Constructor<ResolvedState> constructor =
-            ResolvedState.class.getDeclaredConstructor(Block.class, int.class);
+        Constructor<ResolvedBlockState> constructor =
+            ResolvedBlockState.class.getDeclaredConstructor(Block.class, int.class);
         constructor.setAccessible(true);
-        ResolvedState state = constructor.newInstance(block, Integer.valueOf(metadata));
-        RequiredItemStack required = resolver.resolve(new club.heiqi.qz_architect.blueprint.model.BlueprintContent(
+        ResolvedBlockState state = constructor.newInstance(block, Integer.valueOf(metadata));
+        MaterialPrice price = resolver.resolve(new club.heiqi.qz_architect.blueprint.model.BlueprintContent(
             club.heiqi.qz_architect.blueprint.capture.LegacyBlockStateEncoding.opaque(
                 club.heiqi.qz_architect.blueprint.model.ContentId.parse("test:cost"), metadata),
-            data == null ? new ComponentData[0] : new ComponentData[] { data }), state);
-        return required == null ? null : required.getTileEntityNbt();
+            data == null ? new ComponentData[0] : new ComponentData[] { data }), state).value();
+        return price.isFree() ? null : price.items().get(0).getTileEntityNbt();
     }
 }
