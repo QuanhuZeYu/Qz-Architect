@@ -166,8 +166,8 @@ for (int metadata = 0; metadata < 16; metadata++) {
 
 **消费：** VanillaStateRule、VanillaBlockStateEncoding、MaterialPrice。**产出：** 各族实现 resolve/transform/relations；VanillaMaterialRules.price(BlueprintContent,ResolvedBlockState) 返回 ConversionResult<MaterialPrice>。每个目录条目显式选择族和材料规则，不按类名猜规则。
 
-- [ ] 从真实原版 Blocks 身份逐项分配目录：基础/颜色/种类、作物阶段、液体 level、红石强度与亮灭身份；柱轴、石英、楼梯、半砖、铁砧、蘑菇形态、传送门轴；六向/水平朝向方块。只把证明不含空间语义的条目标为恒等映射。
-- [ ] 先给轴和形态规则写独立预期案例。下例使用一份完整 metadata 记录，期望来自原版位定义，不从被测规则计算。
+- [x] 从真实原版 Blocks 身份逐项分配目录：基础/颜色/种类、作物阶段、液体 level、红石强度与亮灭身份；柱轴、石英、楼梯、半砖、铁砧、蘑菇形态、传送门轴；六向/水平朝向方块。只把证明不含空间语义的条目标为恒等映射。
+- [x] 先给轴和形态规则写独立预期案例。下例使用一份完整 metadata 记录，期望来自原版位定义，不从被测规则计算。
 
 ```java
 BlueprintState input = VanillaBlockStateEncoding.encode(ContentId.parse("minecraft:log"), 5);
@@ -178,9 +178,9 @@ assertEquals(9, VanillaBlockStateEncoding.metadata(result.value()));
 assertEquals(input, family.transform(result.value(), OrthogonalTransform.quarterTurnY().inverse()).value());
 ```
 
-- [ ] 运行 VanillaStateFamiliesTest，确认新规则缺失/预期失败后实现规则。临时语义从输入 metadata 解码；只替换已解释位，保留种类、开关、强度和阶段。映射结果不在原版合法域则返回带理由的 UNSUPPORTED；恒等变换同样验证可恢复性。
-- [ ] 给楼梯上下翻转、半砖上下、石英轴、铁砧方向/损坏、蘑菇内外形态、水平朝向变成竖直等分别加入独立输入/预期；逆变换只补充性质验证，不代替这些案例。
-- [ ] 实现材料语义：亮灭熔炉/红石灯/红石火把归一物品；作物按种子/作物物品而非生长 metadata；双半砖归一半砖物品与数量 2。液体、火、传送门等无普通安装物品的状态按实际映射返回不可计价，绝不能 item==null → free；创造是否收费由核心模式决定。
+- [x] 运行 VanillaStateFamiliesTest，确认新规则缺失/预期失败后实现规则。临时语义从输入 metadata 解码；只替换已解释位，保留种类、开关、强度和阶段。映射结果不在原版合法域则返回带理由的 UNSUPPORTED；恒等变换同样验证可恢复性。
+- [x] 给楼梯上下翻转、半砖上下、石英轴、铁砧方向/损坏、蘑菇内外形态、水平朝向变成竖直等分别加入独立输入/预期；逆变换只补充性质验证，不代替这些案例。
+- [x] 实现材料语义：亮灭熔炉/红石灯/红石火把归一物品；作物按种子/作物物品而非生长 metadata；双半砖归一半砖物品与数量 2。液体、火、传送门等无普通安装物品的状态按实际映射返回不可计价，绝不能 item==null → free；创造是否收费由核心模式决定。
 
 ```java
 // price 的返回值先由内容族判定是否有合法安装物品。
@@ -188,9 +188,9 @@ if (item == null) return ConversionResult.unsupported("No material mapping for "
 return ConversionResult.supported(MaterialPrice.of(item, damage, count, itemTag));
 ```
 
-- [ ] 在 VanillaMaterialRulesTest 复用真实物品映射可用的夹具，断言双半砖=同变体半砖 2、作物阶段不改变种子、点燃身份不改变材料；测试注册表为空时只验证纯映射数据，不把未注册对象声称为真实注册集成通过。
-- [ ] 对随机/计划刻上下文逐项检查：可由当前状态正常继续演化就支持；需要缺失计划刻才能完整构造的特殊运行状态保存数据并给出具体不支持原因，不整体关闭运行状态族。
-- [ ] 运行 VanillaStateFamiliesTest、VanillaMaterialRulesTest 和既有变换测试；完整 build 后提交：`功能：实现原版基础与形态内容族`。
+- [x] 在 VanillaMaterialRulesTest 复用真实物品映射可用的夹具，断言双半砖=同变体半砖 2、作物阶段不改变种子、点燃身份不改变材料；测试注册表为空时只验证纯映射数据，不把未注册对象声称为真实注册集成通过。
+- [x] 对随机/计划刻上下文逐项检查：可由当前状态正常继续演化就支持；需要缺失计划刻才能完整构造的特殊运行状态保存数据并给出具体不支持原因，不整体关闭运行状态族。
+- [x] 运行 VanillaStateFamiliesTest、VanillaMaterialRulesTest 和既有变换测试；完整 build 后提交：`功能：实现原版基础与形态内容族`。
 
 ## 任务 4：附着、连接与轨道规则
 

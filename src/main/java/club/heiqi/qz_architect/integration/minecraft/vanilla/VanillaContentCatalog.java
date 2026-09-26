@@ -8,6 +8,7 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Set;
 import net.minecraft.block.Block;
+import net.minecraft.item.Item;
 import club.heiqi.qz_architect.blueprint.model.ContentId;
 import club.heiqi.qz_architect.integration.minecraft.MinecraftRegistryView;
 import club.heiqi.qz_architect.integration.minecraft.VanillaBlockCatalog;
@@ -16,13 +17,22 @@ import club.heiqi.qz_architect.integration.minecraft.VanillaBlockCatalog;
 public final class VanillaContentCatalog {
     private final Map<ContentId, VanillaContentDefinition> definitions;
     public static VanillaContentCatalog bind(MinecraftRegistryView registry) {
-        Map<ContentId, Block> vanilla = VanillaBlockCatalog.identities();
-        Collection<VanillaContentDefinition> definitions = new ArrayList<VanillaContentDefinition>();
+        return new VanillaContentCatalog(VanillaBlockCatalog.identities(), registry.blocks(), registry.items());
+    }
+    VanillaContentCatalog(Map<ContentId, Block> vanilla, Map<ContentId, Block> observed, Map<ContentId, Item> items) {
+        this(vanilla, observed, definitions(vanilla, new VanillaMaterialRules(items)));
+    }
+    private static Collection<VanillaContentDefinition> definitions(Map<ContentId, Block> vanilla, VanillaMaterialRules materials) {
+        Collection<VanillaContentDefinition> definitions = new ArrayList<>();
         for (Map.Entry<ContentId, Block> entry : vanilla.entrySet()) {
             if (entry.getValue() == null) throw new IllegalStateException("Vanilla registry is not ready: " + entry.getKey());
-            definitions.add(VanillaContentDefinition.pending(entry.getKey(), entry.getValue()));
+            VanillaStateRule rule = BasicStateFamily.ruleFor(entry.getKey());
+            if (AxisShapeFamily.contains(entry.getKey())) rule = new AxisShapeFamily();
+            if (DirectionalFamily.contains(entry.getKey())) rule = new DirectionalFamily();
+            definitions.add(rule == null ? VanillaContentDefinition.pending(entry.getKey(), entry.getValue())
+                : VanillaContentDefinition.withStates(entry.getKey(), entry.getValue(), rule, materials));
         }
-        return new VanillaContentCatalog(vanilla, registry.blocks(), definitions);
+        return definitions;
     }
     VanillaContentCatalog(Map<ContentId, Block> vanilla, Map<ContentId, Block> observed,
         Collection<VanillaContentDefinition> entries) {

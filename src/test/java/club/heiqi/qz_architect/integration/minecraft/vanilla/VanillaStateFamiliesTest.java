@@ -1,0 +1,110 @@
+package club.heiqi.qz_architect.integration.minecraft.vanilla;
+
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNull;
+import org.junit.Test;
+import club.heiqi.qz_architect.blueprint.adapter.ConversionResult;
+import club.heiqi.qz_architect.blueprint.model.BlueprintState;
+import club.heiqi.qz_architect.blueprint.model.ContentId;
+import club.heiqi.qz_architect.blueprint.transform.OrthogonalTransform;
+
+/** 独立预期来自原版 metadata 的方向、变体和面纹理定义，逆变换仅作补充。 */
+public class VanillaStateFamiliesTest {
+    private static final OrthogonalTransform Y = OrthogonalTransform.quarterTurnY();
+    private static final OrthogonalTransform X = OrthogonalTransform.quarterTurnX();
+    private static final OrthogonalTransform FLIP = OrthogonalTransform.mirrorY();
+    @Test public void pillarsKeepSpeciesAndBarkWhileAxesRotate() throws Exception {
+        VanillaStateRule rule = new AxisShapeFamily();
+        expect(rule, "log", 5, Y, 9);
+        expect(rule, "log", 13, X, 13);
+        expect(rule, "log2", 5, Y, 9);
+        expect(rule, "hay_block", 0, X, 8);
+        reject(rule, "log2", 2, OrthogonalTransform.identity());
+        reject(rule, "hay_block", 12, OrthogonalTransform.identity());
+    }
+    @Test public void stairsSlabsAndQuartzHaveIndependentShapeCases() throws Exception {
+        VanillaStateRule rule = new AxisShapeFamily();
+        expect(rule, "oak_stairs", 0, Y, 2);
+        expect(rule, "oak_stairs", 2, FLIP, 6);
+        expect(rule, "stone_slab", 3, FLIP, 11);
+        expect(rule, "wooden_slab", 13, FLIP, 5);
+        expect(rule, "double_stone_slab", 9, Y, 9);
+        expect(rule, "quartz_block", 3, Y, 4);
+        expect(rule, "quartz_block", 2, X, 4);
+        reject(rule, "oak_stairs", 0, X);
+        reject(rule, "wooden_slab", 6, Y);
+        reject(rule, "quartz_block", 5, Y);
+    }
+    @Test public void anvilDamageAndMushroomFacesSurviveSupportedTransforms() throws Exception {
+        VanillaStateRule rule = new AxisShapeFamily();
+        expect(rule, "anvil", 8, Y, 9);
+        expect(rule, "anvil", 11, OrthogonalTransform.mirrorX(), 9);
+        reject(rule, "anvil", 12, OrthogonalTransform.identity());
+        reject(rule, "anvil", 8, FLIP);
+        expect(rule, "brown_mushroom_block", 1, Y, 3);
+        expect(rule, "red_mushroom_block", 1, OrthogonalTransform.mirrorX(), 3);
+        expect(rule, "red_mushroom_block", 14, X, 14);
+        expect(rule, "red_mushroom_block", 15, X, 15);
+        reject(rule, "brown_mushroom_block", 5, FLIP);
+        reject(rule, "brown_mushroom_block", 10, X);
+        reject(rule, "brown_mushroom_block", 11, OrthogonalTransform.identity());
+        expect(rule, "portal", 1, Y, 2);
+        reject(rule, "portal", 1, OrthogonalTransform.quarterTurnZ());
+        reject(rule, "portal", 0, OrthogonalTransform.identity());
+    }
+    @Test public void facingChangesPreserveRuntimeBitsAndRejectUnrepresentableUp() throws Exception {
+        VanillaStateRule rule = new DirectionalFamily();
+        expect(rule, "dispenser", 10, Y, 13);
+        expect(rule, "dropper", 9, X, 10);
+        expect(rule, "lit_furnace", 2, Y, 5);
+        expect(rule, "powered_repeater", 12, Y, 13);
+        expect(rule, "powered_comparator", 12, Y, 13);
+        expect(rule, "cocoa", 8, Y, 9);
+        expect(rule, "hopper", 10, Y, 13);
+        reject(rule, "hopper", 8, X);
+        reject(rule, "hopper", 10, FLIP);
+        reject(rule, "hopper", 0, FLIP);
+        reject(rule, "chest", 2, X);
+        reject(rule, "furnace", 10, OrthogonalTransform.identity());
+        reject(rule, "dispenser", 6, OrthogonalTransform.identity());
+        reject(rule, "cocoa", 12, OrthogonalTransform.identity());
+    }
+    @Test public void basicRulesKeepStageLevelAndVariantAndNeverClaimUnknownContent() throws Exception {
+        for (String name : new String[] { "wool", "flowing_water", "fire", "redstone_wire", "leaves" }) {
+            VanillaStateRule rule = BasicStateFamily.ruleFor(id(name));
+            assertNotNull(rule);
+            expect(rule, name, 13, Y, 13);
+        }
+        expect(BasicStateFamily.ruleFor(id("wheat")), "wheat", 7, Y, 7);
+        expect(BasicStateFamily.ruleFor(id("sapling")), "sapling", 13, Y, 13);
+        reject(BasicStateFamily.ruleFor(id("sapling")), "sapling", 14, Y);
+        reject(BasicStateFamily.ruleFor(id("wheat")), "wheat", 8, OrthogonalTransform.identity());
+        assertNull(BasicStateFamily.ruleFor(id("unknown")));
+        assertNull(BasicStateFamily.ruleFor(ContentId.parse("mod:stone")));
+    }
+    private static ContentId id(String name) { return ContentId.parse("minecraft:" + name); }
+    @Test public void latchedDispenseCannotRecoverItsMissingScheduledAction() throws Exception {
+        VanillaStateRule rule = new DirectionalFamily();
+        for (String name : new String[] { "dispenser", "dropper" }) {
+            assertEquals(2, rule.resolve(VanillaBlockStateEncoding.encode(id(name), 2), null).value().getMetadata());
+            assertEquals(ConversionResult.Kind.UNSUPPORTED, rule.resolve(VanillaBlockStateEncoding.encode(id(name), 10), null).kind());
+        }
+        assertEquals(ConversionResult.Kind.UNSUPPORTED,
+            new AxisShapeFamily().resolve(VanillaBlockStateEncoding.encode(id("anvil"), 12), null).kind());
+    }
+    private static void expect(VanillaStateRule rule, String name, int meta, OrthogonalTransform transform, int want)
+        throws Exception {
+        BlueprintState input = VanillaBlockStateEncoding.encode(id(name), meta);
+        ConversionResult<BlueprintState> result = rule.transform(input, transform);
+        assertEquals(name + ":" + meta, ConversionResult.Kind.SUPPORTED, result.kind());
+        assertEquals(want, VanillaBlockStateEncoding.metadata(result.value()));
+        assertEquals(input, rule.transform(result.value(), transform.inverse()).value());
+
+    }
+    private static void reject(VanillaStateRule rule, String name, int meta, OrthogonalTransform transform)
+        throws Exception {
+        assertEquals(name + ":" + meta, ConversionResult.Kind.UNSUPPORTED,
+            rule.transform(VanillaBlockStateEncoding.encode(id(name), meta), transform).kind());
+    }
+}

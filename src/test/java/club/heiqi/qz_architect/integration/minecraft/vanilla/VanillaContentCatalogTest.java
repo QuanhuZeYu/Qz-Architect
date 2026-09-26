@@ -32,6 +32,19 @@ public class VanillaContentCatalogTest {
         assertThrows(IllegalArgumentException.class, () -> definition.capture(new ResolvedBlockState(new Stone(), 0), new ComponentData[0]));
         assertEquals(ConversionResult.Kind.UNSUPPORTED, definition.resolve(VanillaBlockStateEncoding.encode(STONE, 11)).kind());
     }
+    @Test public void boundCatalogInstallsExplicitFamiliesAndRetainsUnknownRejection() throws Exception {
+        Map<ContentId, Block> vanilla = new LinkedHashMap<>();
+        for (String name : new String[] { "stone", "log", "furnace", "future_block" }) vanilla.put(ContentId.parse("minecraft:" + name), new Stone());
+        VanillaContentCatalog catalog = new VanillaContentCatalog(vanilla, vanilla, Collections.<ContentId, net.minecraft.item.Item>emptyMap());
+        for (String name : new String[] { "stone", "log", "furnace" }) {
+            ContentId id = ContentId.parse("minecraft:" + name);
+            int meta = name.equals("stone") ? 0 : name.equals("log") ? 5 : 2;
+            assertEquals(ConversionResult.Kind.SUPPORTED, catalog.definition(id).resolve(VanillaBlockStateEncoding.encode(id, meta)).kind());
+        }
+        ContentId unknown = ContentId.parse("minecraft:future_block");
+        assertEquals(ConversionResult.Kind.UNSUPPORTED, catalog.definition(unknown).resolve(VanillaBlockStateEncoding.encode(unknown, 0)).kind());
+        assertEquals(ConversionResult.Kind.UNSUPPORTED, catalog.definition(STONE).resolve(VanillaBlockStateEncoding.encode(STONE, 11)).kind());
+    }
     @Test public void definitionsAreCompleteUniqueAndBoundToOneExactIdentity() {
         Block block = new Stone();
         Map<ContentId, Block> vanilla = Collections.singletonMap(STONE, block);
