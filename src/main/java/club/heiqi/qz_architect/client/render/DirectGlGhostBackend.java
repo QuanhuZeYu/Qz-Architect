@@ -9,6 +9,7 @@ import org.lwjgl.opengl.GL13;
 import org.lwjgl.opengl.GL20;
 import org.lwjgl.opengl.GLContext;
 
+import club.heiqi.qz_architect.client.config.QzArchitectClientConfig;
 import club.heiqi.qz_architect.blueprint.ghost.GhostFrustum;
 import club.heiqi.qz_architect.blueprint.ghost.GhostMesh;
 import club.heiqi.qz_architect.blueprint.model.BlueprintHeader;
@@ -42,6 +43,7 @@ public final class DirectGlGhostBackend {
     private final long[][] generations;
     private final FloatBuffer modelViewBuffer = BufferUtils.createFloatBuffer(16);
     private final FloatBuffer projectionBuffer = BufferUtils.createFloatBuffer(16);
+    private final FloatBuffer opacityColor = BufferUtils.createFloatBuffer(4);
     private final float[] modelMatrix = new float[16];
     private final float[] projectionMatrix = new float[16];
     private final GhostFrustum frustum = GhostFrustum.from(IDENTITY, IDENTITY);
@@ -128,6 +130,9 @@ public final class DirectGlGhostBackend {
                 // program 不属于 attrib 栈；固定管线和冲突线框必须显式选择 program 0。
                 if (supportsPrograms) GL20.glUseProgram(0);
                 GL11.glMatrixMode(GL11.GL_MODELVIEW);
+                // lightmap 单元不能参与深度预通道；降级颜色通道会借用它调制统一 alpha。
+                GL13.glActiveTexture(GL13.GL_TEXTURE1);
+                GL11.glDisable(GL11.GL_TEXTURE_2D);
                 GL13.glActiveTexture(GL13.GL_TEXTURE0);
                 GL11.glDisable(GL11.GL_LIGHTING);
                 GL11.glDisable(GL11.GL_FOG);
@@ -141,7 +146,9 @@ public final class DirectGlGhostBackend {
                 GL11.glEnable(GL11.GL_ALPHA_TEST);
                 GL11.glAlphaFunc(GL11.GL_GREATER, 0.05F);
 
-                if (atlasTexture > 0) {
+                float opacity = QzArchitectClientConfig.blueprintHologramOpacity();
+                // 完全透明时连深度也不提交，避免不可见模型遮挡冲突提示或后续渲染。
+                if (atlasTexture > 0 && opacity > 0.0F) {
                     GL11.glPolygonMode(GL11.GL_FRONT_AND_BACK, GL11.GL_FILL);
                     GL11.glEnable(GL11.GL_TEXTURE_2D);
                     GL11.glBindTexture(GL11.GL_TEXTURE_2D, atlasTexture);
@@ -163,13 +170,25 @@ public final class DirectGlGhostBackend {
                     GL11.glDepthFunc(GL11.GL_LEQUAL);
                     renderLayer(MODEL, modelGeneration, visibleCount, 1.0F, 1.0F, 1.0F, 1.0F, context);
                     GL11.glColorMask(true, true, true, true);
-                    GL11.glDepthMask(true);
+                    GL11.glDepthMask(false);
                     GL11.glDepthFunc(GL11.GL_LEQUAL);
                     GL11.glBlendFunc(GL11.GL_SRC_ALPHA, GL11.GL_ONE_MINUS_SRC_ALPHA);
+                    // 颜色与深度使用同一材质镂空阈值，不随全息透明度改变孔洞形状。
+                    GL11.glAlphaFunc(GL11.GL_GREATER, 0.05F * opacity);
+                    if (shader != null) {
+                        shader.setStateTint(1.0F, 1.0F, 1.0F, opacity);
+                    } else {
+                        applyFixedFunctionOpacity(atlasTexture, opacity);
+                    }
                     renderLayer(MODEL, modelGeneration, visibleCount, 1.0F, 1.0F, 1.0F, 1.0F, context);
                     if (shader != null) shader.unbind();
+                    GL13.glActiveTexture(GL13.GL_TEXTURE1);
+                    GL11.glDisable(GL11.GL_TEXTURE_2D);
+                    GL13.glActiveTexture(GL13.GL_TEXTURE0);
                 }
 
+                GL11.glDepthMask(false);
+                GL11.glAlphaFunc(GL11.GL_GREATER, 0.05F);
                 GL11.glDepthFunc(GL11.GL_LEQUAL);
                 GL11.glDisable(GL11.GL_TEXTURE_2D);
                 GL11.glDisable(GL11.GL_CULL_FACE);
@@ -214,6 +233,32 @@ public final class DirectGlGhostBackend {
         for (int cell = 0; cell < lists.length; cell++) {
             clearCell(cell);
         }
+    }
+
+    /**
+     * 固定管线的第二纹理单元只乘统一 alpha，RGB 原样传递；不采样第二份材质。
+     * display list 的逐顶点 glColor 会覆盖外部颜色，因此不能用外层 glColor 设置不透明度。
+     * 本方法所有纹理状态受 render 的 GL_ALL_ATTRIB_BITS 保护；退出模型通道即禁用第二单元。
+     */
+    private void applyFixedFunctionOpacity(int atlasTexture, float opacity) {
+        GL13.glActiveTexture(GL13.GL_TEXTURE1);
+        GL11.glEnable(GL11.GL_TEXTURE_2D);
+        GL11.glBindTexture(GL11.GL_TEXTURE_2D, atlasTexture);
+        GL11.glTexEnvi(GL11.GL_TEXTURE_ENV, GL11.GL_TEXTURE_ENV_MODE, GL13.GL_COMBINE);
+        GL11.glTexEnvi(GL11.GL_TEXTURE_ENV, GL13.GL_COMBINE_RGB, GL11.GL_REPLACE);
+        GL11.glTexEnvi(GL11.GL_TEXTURE_ENV, GL13.GL_SOURCE0_RGB, GL13.GL_PREVIOUS);
+        GL11.glTexEnvi(GL11.GL_TEXTURE_ENV, GL13.GL_OPERAND0_RGB, GL11.GL_SRC_COLOR);
+        GL11.glTexEnvi(GL11.GL_TEXTURE_ENV, GL13.GL_RGB_SCALE, 1);
+        GL11.glTexEnvi(GL11.GL_TEXTURE_ENV, GL13.GL_COMBINE_ALPHA, GL11.GL_MODULATE);
+        GL11.glTexEnvi(GL11.GL_TEXTURE_ENV, GL13.GL_SOURCE0_ALPHA, GL13.GL_PREVIOUS);
+        GL11.glTexEnvi(GL11.GL_TEXTURE_ENV, GL13.GL_OPERAND0_ALPHA, GL11.GL_SRC_ALPHA);
+        GL11.glTexEnvi(GL11.GL_TEXTURE_ENV, GL13.GL_SOURCE1_ALPHA, GL13.GL_CONSTANT);
+        GL11.glTexEnvi(GL11.GL_TEXTURE_ENV, GL13.GL_OPERAND1_ALPHA, GL11.GL_SRC_ALPHA);
+        GL11.glTexEnvi(GL11.GL_TEXTURE_ENV, GL11.GL_ALPHA_SCALE, 1);
+        opacityColor.clear();
+        opacityColor.put(1.0F).put(1.0F).put(1.0F).put(opacity).flip();
+        GL11.glTexEnv(GL11.GL_TEXTURE_ENV, GL11.GL_TEXTURE_ENV_COLOR, opacityColor);
+        GL13.glActiveTexture(GL13.GL_TEXTURE0);
     }
 
     private int collectVisible(

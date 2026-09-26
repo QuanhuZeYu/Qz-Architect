@@ -51,6 +51,7 @@ public class QzArchitectClientConfigTest {
         "  showCaptureHud: true",
         "  followPlacementCamera: true",
         "  blueprintOutlineWidth: 3",
+        "  blueprintHologramOpacity: 70",
         "  showToasts: false",
         "  welcomeShown: false",
         "  maxBlueprintBytes: 8.388608E6",
@@ -194,6 +195,25 @@ public class QzArchitectClientConfigTest {
         assertFalse(save(QzArchitectClientConfigSchema.BLUEPRINT_OUTLINE_WIDTH, 0));
         assertFalse(save(QzArchitectClientConfigSchema.BLUEPRINT_OUTLINE_WIDTH, 9));
         assertEquals(8, QzArchitectClientConfig.blueprintOutlineWidth());
+    }
+
+    @Test
+    public void gHologramOpacityDefaultsPersistsAndReloadsWithinPercentBounds() throws Exception {
+        assertEquals(0.70F, QzArchitectClientConfig.blueprintHologramOpacity(), 0.000001F);
+        assertTrue(save(QzArchitectClientConfigSchema.BLUEPRINT_HOLOGRAM_OPACITY, 0));
+        assertEquals(0.0F, QzArchitectClientConfig.blueprintHologramOpacity(), 0.0F);
+        assertTrue(save(QzArchitectClientConfigSchema.BLUEPRINT_HOLOGRAM_OPACITY, 100));
+        assertEquals(1.0F, QzArchitectClientConfig.blueprintHologramOpacity(), 0.0F);
+        assertFalse(save(QzArchitectClientConfigSchema.BLUEPRINT_HOLOGRAM_OPACITY, -1));
+        assertFalse(save(QzArchitectClientConfigSchema.BLUEPRINT_HOLOGRAM_OPACITY, 101));
+        assertEquals(1.0F, QzArchitectClientConfig.blueprintHologramOpacity(), 0.0F);
+        // 模拟外部编辑后从配置页重载，必须同步更新渲染侧快照。
+        String saved = new String(Files.readAllBytes(clientYaml().toPath()), StandardCharsets.UTF_8);
+        String changed = saved.replace("blueprintHologramOpacity: 100", "blueprintHologramOpacity: 37");
+        assertFalse(saved.equals(changed));
+        Files.write(clientYaml().toPath(), changed.getBytes(StandardCharsets.UTF_8));
+        manager.reloadDraftFromDisk();
+        assertEquals(0.37F, QzArchitectClientConfig.blueprintHologramOpacity(), 0.000001F);
     }
 
     /** 走配置页同款草稿保存；返回是否成功（不抛异常）。 */

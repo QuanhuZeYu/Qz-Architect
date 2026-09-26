@@ -16,6 +16,7 @@ import club.heiqi.qz_architect.client.render.PlacementBoundsRenderer;
 import club.heiqi.qz_architect.client.render.PlacementScanContext;
 import club.heiqi.qz_architect.client.placement.ProjectionVisibility;
 import club.heiqi.qz_architect.blueprint.placement.RegionBounds;
+import club.heiqi.qz_architect.blueprint.placement.LayerOrder;
 import club.heiqi.qz_architect.blueprint.transform.OrthogonalTransform;
 import club.heiqi.qz_architect.blueprint.model.Blueprint;
 import club.heiqi.qz_architect.blueprint.projection.ProjectionState;
@@ -99,6 +100,7 @@ public final class BlueprintPreviewRenderer {
             scanSession = null;
             scanBounds = null;
             scanTransform = null;
+            scanLayerOrder = null;
             scanContext = null;
             scanElapsedNanos = 0L;
             scanLastNanos = 0L;
@@ -344,6 +346,7 @@ public final class BlueprintPreviewRenderer {
     private ClientPlacementSession scanSession;
     private RegionBounds scanBounds;
     private OrthogonalTransform scanTransform;
+    private LayerOrder scanLayerOrder;
     private PlacementScanContext scanContext;
     private long scanLastNanos;
     private long scanElapsedNanos;
@@ -355,10 +358,13 @@ public final class BlueprintPreviewRenderer {
         if (session == null) return;
         long now = System.nanoTime();
         OrthogonalTransform transform = session.getTransform();
-        if (scanSession != session || !bounds.equals(scanBounds) || !transform.equals(scanTransform)) {
+        LayerOrder layerOrder = session.getLayerOrder();
+        if (scanSession != session || !bounds.equals(scanBounds) || !transform.equals(scanTransform)
+            || !layerOrder.equals(scanLayerOrder)) {
             scanSession = session;
             scanBounds = bounds;
             scanTransform = transform;
+            scanLayerOrder = layerOrder;
             scanContext = PlacementScanContext.from(session);
             scanElapsedNanos = 0L;
             scanLastNanos = 0L;

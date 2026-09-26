@@ -7,6 +7,8 @@ import java.util.Objects;
 import club.heiqi.qz_architect.QzArchitect;
 import club.heiqi.qz_architect.blueprint.model.BlueprintHeader;
 import club.heiqi.qz_architect.blueprint.placement.RegionBounds;
+import club.heiqi.qz_architect.blueprint.placement.LayerOrder;
+import club.heiqi.qz_architect.blueprint.placement.PlacementScope;
 import club.heiqi.qz_architect.blueprint.transform.OrthogonalTransform;
 import club.heiqi.qz_architect.client.ClientBlueprintLimitSync;
 import club.heiqi.qz_architect.client.ClientBlueprintPlacementController;
@@ -25,6 +27,7 @@ import club.heiqi.uilib.ui.scene.control.SceneButton;
 import club.heiqi.uilib.ui.scene.control.SceneButtonVariant;
 import club.heiqi.uilib.ui.scene.control.SceneScrollContainer;
 import club.heiqi.uilib.ui.scene.control.SceneToast;
+import club.heiqi.uilib.ui.scene.control.SceneSelect;
 import club.heiqi.uilib.ui.scene.control.SceneSegmented;
 import club.heiqi.uilib.ui.scene.control.SceneToggle;
 import club.heiqi.uilib.ui.scene.control.SceneTooltip;
@@ -206,8 +209,15 @@ public final class BlueprintPlacementScreen extends McScreenBridge {
             QzArchitectClientConfigSchema.MOVE_STEP_LADDER, defaultMoveStep);
         private final List<String> angleStepOptions = QzArchitectClientConfigSchema.ladderWith(
             QzArchitectClientConfigSchema.ANGLE_STEP_LADDER, defaultAngleStep);
-        private final Signal<Integer> layerAxis = Signal.create(Integer.valueOf(1));
-        private final Signal<Integer> layerDirection = Signal.create(Integer.valueOf(0));
+        // 标签与值保持同序；这里表达世界方向，旋转/镜像不改变选项含义。
+        private final List<LayerOrder> layerOrders = java.util.Collections.unmodifiableList(Arrays.asList(
+            new LayerOrder(PlacementScope.AXIS_Y, LayerOrder.Direction.ASCENDING),
+            new LayerOrder(PlacementScope.AXIS_Y, LayerOrder.Direction.DESCENDING),
+            new LayerOrder(PlacementScope.AXIS_X, LayerOrder.Direction.ASCENDING),
+            new LayerOrder(PlacementScope.AXIS_X, LayerOrder.Direction.DESCENDING),
+            new LayerOrder(PlacementScope.AXIS_Z, LayerOrder.Direction.ASCENDING),
+            new LayerOrder(PlacementScope.AXIS_Z, LayerOrder.Direction.DESCENDING)));
+        private final Signal<Integer> layerOrderIndex = Signal.create(Integer.valueOf(0));
 
         private final Signal<Integer> moveStepIndex =
             Signal.create(Integer.valueOf(selectedIndex(moveStepOptions, defaultMoveStep)));
@@ -342,12 +352,12 @@ public final class BlueprintPlacementScreen extends McScreenBridge {
                 SceneNode layerRow = SceneNode.row(8);
                 layerRow.setPreferredHeight(32);
                 layerRow.setFillParentWidth(true);
-                BlueprintUi.mount(runtime, layerRow, SceneSegmented.create(runtime, new SceneSegmented.Props(
-                    layerAxis, java.util.Arrays.asList("X", "Y", "Z"), editableSignal,
-                    index -> controller.setLayerOrder(index, layerDirection.get().intValue() == 1))));
-                BlueprintUi.mount(runtime, layerRow, SceneSegmented.create(runtime, new SceneSegmented.Props(
-                    layerDirection, java.util.Arrays.asList("− → +", "+ → −"), editableSignal,
-                    index -> controller.setLayerOrder(layerAxis.get().intValue(), index == 1))));
+                BlueprintUi.mount(runtime, layerRow, SceneSelect.create(runtime, new SceneSelect.Props(
+                    layerOrderIndex, Arrays.asList("-Y~+Y", "+Y~-Y", "-X~+X", "+X~-X", "-Z~+Z", "+Z~-Z"),
+                    editableSignal, index -> {
+                        LayerOrder order = layerOrders.get(index.intValue());
+                        controller.setLayerOrder(order.getAxis(), order.getDirection() == LayerOrder.Direction.DESCENDING);
+                    })));
                 content.appendChild(layerRow);
                 runtime.mount(content, SceneToggle.create(runtime, new SceneToggle.Props(
                     diagnosticsSignal, Signal.create(ClientFeedback.describe("qz_architect.placement.diagnostics")),
@@ -967,9 +977,7 @@ public final class BlueprintPlacementScreen extends McScreenBridge {
                 !session.isSubmitting() && session.canUndoTransform()));
             forceSignal.set(Boolean.valueOf(session.isForce()));
             skipSignal.set(Boolean.valueOf(session.isSkipUnplaceable()));
-            layerAxis.set(Integer.valueOf(session.getLayerOrder().getAxis()));
-            layerDirection.set(Integer.valueOf(session.getLayerOrder().getDirection()
-                == club.heiqi.qz_architect.blueprint.placement.LayerOrder.Direction.ASCENDING ? 0 : 1));
+            layerOrderIndex.set(Integer.valueOf(layerOrders.indexOf(session.getLayerOrder())));
             // 与业务侧同一判据（会话自己说了算），UI 不复制判断
             editableSignal.set(Boolean.valueOf(session.isEditable()));
             runtime.flush();

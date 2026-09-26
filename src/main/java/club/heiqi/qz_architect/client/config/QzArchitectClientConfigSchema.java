@@ -46,6 +46,11 @@ public final class QzArchitectClientConfigSchema {
     public static final int DEFAULT_OUTLINE_WIDTH = 3;
     public static final int MIN_OUTLINE_WIDTH = 1;
     public static final int MAX_OUTLINE_WIDTH = 8;
+    /** 全息模型不透明度：落盘用整数百分比，绘制时统一调制，不烘焙进模型缓存。 */
+    public static final String BLUEPRINT_HOLOGRAM_OPACITY = "blueprintHologramOpacity";
+    public static final int DEFAULT_HOLOGRAM_OPACITY = 70;
+    public static final int MIN_HOLOGRAM_OPACITY = 0;
+    public static final int MAX_HOLOGRAM_OPACITY = 100;
     /** 放置面板视角步长的默认档位键。 */
     public static final String DEFAULT_ANGLE_STEP = "defaultAngleStep";
     /** 捕获状态 HUD 开关键。 */
@@ -137,6 +142,7 @@ public final class QzArchitectClientConfigSchema {
     private static final List<String> KEYS = Collections.unmodifiableList(Arrays.asList(
         FOLLOW_PLACEMENT_CAMERA,
         BLUEPRINT_OUTLINE_WIDTH,
+        BLUEPRINT_HOLOGRAM_OPACITY,
         DEFAULT_MOVE_STEP,
         DEFAULT_ANGLE_STEP,
         SHOW_CAPTURE_HUD,
@@ -173,6 +179,12 @@ public final class QzArchitectClientConfigSchema {
                     .range(MIN_OUTLINE_WIDTH, MAX_OUTLINE_WIDTH)
                     .label(BLUEPRINT_OUTLINE_WIDTH)
                     .helper("蓝图包围盒与扫描线的宽度（像素）")
+                    .build()
+                .integer(BLUEPRINT_HOLOGRAM_OPACITY)
+                    .defaultValue(Long.valueOf(DEFAULT_HOLOGRAM_OPACITY))
+                    .range(MIN_HOLOGRAM_OPACITY, MAX_HOLOGRAM_OPACITY)
+                    .label(BLUEPRINT_HOLOGRAM_OPACITY)
+                    .helper("蓝图全息模型不透明度（0–100%，默认 70%）；保存后生效，0 隐藏模型，范围框与冲突提示不受影响")
                     .build()
                 .integer(DEFAULT_MOVE_STEP)
                     .defaultValue(Long.valueOf(DEFAULT_MOVE_STEP_VALUE))

@@ -18,7 +18,8 @@ import net.minecraft.util.MathHelper;
 @SideOnly(Side.CLIENT)
 final class VanillaMechanicalGhostModels {
 
-    private static final float GHOST_ALPHA = 0.55F;
+    // 全息不透明度由绘制阶段统一调制；几何缓存只保存模型自身的 alpha。
+    private static final float GHOST_ALPHA = 1.0F;
     private static final int[] OFFSET_X = { 0, 0, 0, 0, -1, 1 };
     private static final int[] OFFSET_Y = { -1, 1, 0, 0, 0, 0 };
     private static final int[] OFFSET_Z = { 0, 0, -1, 1, 0, 0 };

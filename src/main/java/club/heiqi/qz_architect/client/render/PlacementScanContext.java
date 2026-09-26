@@ -4,7 +4,8 @@ import java.util.Objects;
 
 import club.heiqi.qz_architect.blueprint.model.StateValue;
 import club.heiqi.qz_architect.blueprint.placement.RegionBounds;
-import club.heiqi.qz_architect.blueprint.transform.OrthogonalTransform;
+import club.heiqi.qz_architect.blueprint.placement.LayerOrder;
+import club.heiqi.qz_architect.blueprint.placement.PlacementScope;
 import club.heiqi.qz_architect.client.placement.ClientPlacementSession;
 
 /** 当前 placement 域的世界轴扫描上下文；不持有 GL 状态，也不缓存蓝图 cell。 */
@@ -31,13 +32,28 @@ public final class PlacementScanContext {
 
     public static PlacementScanContext from(ClientPlacementSession session) {
         Objects.requireNonNull(session, "session");
-        return from(session.getTransform(), session.scopedBounds());
+        return from(session.getLayerOrder(), session.scopedBounds());
     }
 
-    public static PlacementScanContext from(OrthogonalTransform transform, RegionBounds bounds) {
-        Objects.requireNonNull(transform, "transform");
+    /** 层序已经是世界轴语义；蓝图旋转/镜像只影响 bounds，不再变换所选方向。 */
+    public static PlacementScanContext from(LayerOrder order, RegionBounds bounds) {
+        Objects.requireNonNull(order, "order");
         Objects.requireNonNull(bounds, "bounds");
-        StateValue.Direction direction = transform.transformDirection(StateValue.Direction.NORTH);
+        boolean ascending = order.getDirection() == LayerOrder.Direction.ASCENDING;
+        StateValue.Direction direction;
+        switch (order.getAxis()) {
+            case PlacementScope.AXIS_X:
+                direction = ascending ? StateValue.Direction.EAST : StateValue.Direction.WEST;
+                break;
+            case PlacementScope.AXIS_Y:
+                direction = ascending ? StateValue.Direction.UP : StateValue.Direction.DOWN;
+                break;
+            case PlacementScope.AXIS_Z:
+                direction = ascending ? StateValue.Direction.SOUTH : StateValue.Direction.NORTH;
+                break;
+            default:
+                throw new AssertionError(order.getAxis());
+        }
         switch (direction) {
             case DOWN:
                 return new PlacementScanContext(direction, bounds.maxY(), -1, bounds.sizeY());
@@ -60,7 +76,7 @@ public final class PlacementScanContext {
         return axisDirection;
     }
 
-    /** 后侧第一层的世界坐标。后续层通过 {@link #axisStep()} 推进。 */
+    /** 所选层序第一层的世界坐标。后续层通过 {@link #axisStep()} 推进。 */
     public int axisStart() {
         return axisStart;
     }

@@ -58,6 +58,7 @@ public final class QzArchitectClientConfig {
 
     private static volatile boolean followPlacementCamera = true;
     private static volatile int blueprintOutlineWidth = QzArchitectClientConfigSchema.DEFAULT_OUTLINE_WIDTH;
+    private static volatile float blueprintHologramOpacity = QzArchitectClientConfigSchema.DEFAULT_HOLOGRAM_OPACITY / 100.0F;
     private static volatile boolean showCaptureHud = QzArchitectClientConfigSchema.DEFAULT_SHOW_CAPTURE_HUD;
     private static volatile boolean showToasts = QzArchitectClientConfigSchema.DEFAULT_SHOW_TOASTS;
     private static volatile boolean welcomeShown = QzArchitectClientConfigSchema.DEFAULT_WELCOME_SHOWN;
@@ -158,6 +159,11 @@ public final class QzArchitectClientConfig {
 
     public static int blueprintOutlineWidth() {
         return blueprintOutlineWidth;
+    }
+
+    /** 渲染侧只读归一化快照；由保存/重载事件刷新，不要求重建模型或显示列表。 */
+    public static float blueprintHologramOpacity() {
+        return blueprintHologramOpacity;
     }
 
     /** 保存成功才改变运行态，写盘失败保持原值。 */
@@ -291,6 +297,9 @@ public final class QzArchitectClientConfig {
         blueprintOutlineWidth = intOrDefault(QzArchitectClientConfigSchema.BLUEPRINT_OUTLINE_WIDTH,
             QzArchitectClientConfigSchema.MIN_OUTLINE_WIDTH, QzArchitectClientConfigSchema.MAX_OUTLINE_WIDTH,
             QzArchitectClientConfigSchema.DEFAULT_OUTLINE_WIDTH);
+        blueprintHologramOpacity = intOrDefault(QzArchitectClientConfigSchema.BLUEPRINT_HOLOGRAM_OPACITY,
+            QzArchitectClientConfigSchema.MIN_HOLOGRAM_OPACITY, QzArchitectClientConfigSchema.MAX_HOLOGRAM_OPACITY,
+            QzArchitectClientConfigSchema.DEFAULT_HOLOGRAM_OPACITY) / 100.0F;
         showCaptureHud = booleanOrDefault(current, QzArchitectClientConfigSchema.SHOW_CAPTURE_HUD,
                 QzArchitectClientConfigSchema.DEFAULT_SHOW_CAPTURE_HUD);
         showToasts = booleanOrDefault(current, QzArchitectClientConfigSchema.SHOW_TOASTS,

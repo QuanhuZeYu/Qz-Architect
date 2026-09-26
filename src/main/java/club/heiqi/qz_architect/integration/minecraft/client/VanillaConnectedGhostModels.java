@@ -17,7 +17,8 @@ import net.minecraftforge.common.util.ForgeDirection;
 @SideOnly(Side.CLIENT)
 final class VanillaConnectedGhostModels {
 
-    private static final float ALPHA = 0.55F;
+    // 全息不透明度由绘制阶段统一调制；几何缓存只保存模型自身的 alpha。
+    private static final float ALPHA = 1.0F;
 
     private VanillaConnectedGhostModels() {}
 
