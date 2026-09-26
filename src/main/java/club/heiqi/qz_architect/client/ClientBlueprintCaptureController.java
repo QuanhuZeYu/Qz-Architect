@@ -100,6 +100,11 @@ public final class ClientBlueprintCaptureController {
     private long pendingSubmittedAtMillis;
     private CaptureIdentity pendingIdentity;
     private WorldClient pendingWorld;
+    private club.heiqi.qz_architect.integration.minecraft.CaptureRecoveryInspector localRecovery;
+    private WorldClient localRecoveryWorld;
+    private Path localRecoveryPath;
+    private boolean localRecoveryFinishing;
+    private boolean localRecoveryInterrupted;
     private int pendingDimension;
 
     public ClientBlueprintCaptureController(Minecraft minecraft) {
@@ -119,6 +124,7 @@ public final class ClientBlueprintCaptureController {
         }
 
         WorldClient world = minecraft.theWorld;
+        advanceLocalRecovery(world);
         if (selectionWorld != null
             && (selectionWorld != world || world == null || selectionDimension != world.provider.dimensionId)) {
             clearSelection();
@@ -162,6 +168,7 @@ public final class ClientBlueprintCaptureController {
 
     /** 单键状态机：无选区 → 设第一角；已有第一角 → 进入预览；预览中 → 确认保存。 */
     private void advanceCapture(WorldClient world) {
+        if (localRecovery != null) { notifyPlayer("qz_architect.capture.recovery_checking"); return; }
         if (previewSession.isActive()) {
             confirmPreview(world);
             return;
@@ -175,6 +182,10 @@ public final class ClientBlueprintCaptureController {
 
     /** 潜行 + 捕获键：取消预览或清除已设的第一角。 */
     private void cancelSelection() {
+        if (localRecovery != null) {
+            localRecoveryInterrupted = true; localRecoveryFinishing = true;
+            return;
+        }
         if (previewSession.isActive()) {
             cancelPreview();
             return;
@@ -386,7 +397,12 @@ public final class ClientBlueprintCaptureController {
         final CaptureRegion region,
         CaptureIdentity identity,
         String name) {
+        if (localRecovery != null) {
+            notifyPlayer("qz_architect.capture.recovery_checking");
+            return;
+        }
         Path saved;
+        MinecraftContentRules rules;
         try {
             if (!allChunksLoaded(world, region)) {
                 notifyPlayer("qz_architect.capture.chunk_unloaded");
@@ -403,8 +419,8 @@ public final class ClientBlueprintCaptureController {
                 originY(region),
                 originZ(region));
             // 与服务端共用同一个平台实现；坐标仍用带区域范围检查的 region 版本（两端语义有意不同）
-            MinecraftContentRules rules = MinecraftContributions.current();
-                MinecraftWorldCaptureSource captureSource = new MinecraftWorldCaptureSource(
+            rules = MinecraftContributions.current();
+            MinecraftWorldCaptureSource captureSource = new MinecraftWorldCaptureSource(
                 world,
                 rules,
                 new MinecraftWorldCaptureSource.LocalToWorld() {
@@ -437,7 +453,61 @@ public final class ClientBlueprintCaptureController {
         }
         previewSession.confirm();
         clearSelection();
-        notifyPlayer("qz_architect.capture.saved", relativeDisplayPath(saved));
+        beginLocalRecovery(saved, rules, world);
+    }
+
+    /** 文件已经原子保存；检查只借用存储，不再次调用活世界来源。检查中断也保留已保存观察。 */
+    private void beginLocalRecovery(Path saved, MinecraftContentRules rules, WorldClient world) {
+        try {
+            localRecovery = club.heiqi.qz_architect.integration.minecraft.CaptureRecoveryInspector.open(
+                saved, new byte[0], rules,
+                club.heiqi.qz_architect.network.BlueprintPlacementProtocol.RunWarnings.MAX_SAMPLES);
+            localRecoveryWorld = world; localRecoveryPath = saved;
+            localRecoveryFinishing = false; localRecoveryInterrupted = false;
+            setStatus(ClientFeedback.describe("qz_architect.capture.recovery_checking"));
+        } catch (IOException | RuntimeException | LinkageError failure) {
+            QzArchitect.LOG.error("Could not inspect saved capture", failure);
+            notifyPlayer("qz_architect.capture.saved", relativeDisplayPath(saved));
+            notifyPlayer("qz_architect.capture.recovery_unchecked");
+        }
+    }
+
+    private void advanceLocalRecovery(WorldClient world) {
+        if (localRecovery == null) return;
+        if (world != localRecoveryWorld || minecraft.thePlayer == null) {
+            localRecoveryInterrupted = true; localRecoveryFinishing = true;
+        }
+        if (!localRecoveryFinishing) {
+            long deadline = System.nanoTime()
+                + club.heiqi.qz_architect.integration.ServerPlacementConfig.getPlacementBudgetNanos();
+            try {
+                localRecovery.advance(() -> System.nanoTime() - deadline < 0L);
+                localRecoveryFinishing = localRecovery.isComplete();
+            } catch (IOException | RuntimeException | LinkageError failure) {
+                QzArchitect.LOG.error("Saved capture recovery inspection failed", failure);
+                localRecoveryInterrupted = true; localRecoveryFinishing = true;
+            }
+        }
+        if (!localRecoveryFinishing) return;
+        try {
+            localRecovery.close();
+        } catch (IOException | RuntimeException failure) {
+            QzArchitect.LOG.error("Could not release capture inspection; retaining cleanup responsibility", failure);
+            return;
+        }
+        long affected = localRecovery.affectedPositions();
+        for (club.heiqi.qz_architect.blueprint.placement.PlacementDiagnostic diagnostic : localRecovery.diagnostics()) {
+            QzArchitect.LOG.warn(diagnostic.toString());
+        }
+        Path saved = localRecoveryPath;
+        boolean notify = world == localRecoveryWorld && minecraft.thePlayer != null;
+        localRecovery = null; localRecoveryWorld = null; localRecoveryPath = null;
+        setStatus("");
+        if (notify) {
+            notifyPlayer("qz_architect.capture.saved", relativeDisplayPath(saved));
+            if (localRecoveryInterrupted) notifyPlayer("qz_architect.capture.recovery_unchecked");
+            else if (affected > 0) notifyPlayer("qz_architect.capture.recovery_incomplete", affected);
+        }
     }
 
     /**

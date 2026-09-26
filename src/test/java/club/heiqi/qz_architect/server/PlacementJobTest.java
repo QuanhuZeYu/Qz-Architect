@@ -1118,6 +1118,9 @@ public class PlacementJobTest {
             new club.heiqi.qz_architect.network.BlueprintCaptureProtocol.Request(104L, 0, 0, 0, 0, 15, 15, 15,
                 "qz_architect:scheduler_capture", "capture", 0L, 0L, 0L), 64, () -> false, result -> {},
             new ServerBlueprintCaptureManager.Environment() {
+            public club.heiqi.qz_architect.integration.minecraft.MinecraftContentRules recoveryRules() {
+                return club.heiqi.qz_architect.integration.minecraft.ContentRulesTestSupport.rules();
+            }
                 public club.heiqi.qz_architect.network.BlueprintCaptureProtocol.Status scopeFailure() { return null; }
                 public java.nio.file.Path shardDirectory() { return dir.toPath(); }
                 public void publish(club.heiqi.qz_architect.blueprint.transfer.ShardStore shards) {}
@@ -1152,7 +1155,7 @@ public class PlacementJobTest {
             assertTrue("下一 tick 队尾 BUILD 获得机会", accesses[1] > 0);
             assertEquals("第二个慢回调后预算仍不能开工", BudgetStatus.PARTIAL, budgetProjection.getBudget().getStatus());
             registry.onServerTick(new TickEvent.ServerTickEvent(TickEvent.Phase.START));
-            assertEquals("第三 tick 预算获服务并报告不可解析内容", BudgetStatus.FAILED, budgetProjection.getBudget().getStatus());
+            assertEquals("第三 tick 预算获服务，不可恢复内容不计需求", BudgetStatus.VALID, budgetProjection.getBudget().getStatus());
             for (int i = 0; i < 8 && captureReads[0] == 0; i++) {
                 registry.onServerTick(new TickEvent.ServerTickEvent(TickEvent.Phase.START));
             }
@@ -1472,15 +1475,19 @@ public class PlacementJobTest {
 
     /** 模式准备之后必须再次问关系能力；源组完整不能授权破坏后的有效目标。 */
     @Test
-    public void effectivePairConflictPreventsEveryPriceAndWorldWrite() throws Exception {
+    public void effectivePairConflictSkipsThePairAndInstallsIndependentContent() throws Exception {
         ShellWorld world = world(0, Files.createTempDirectory("effective-pair-conflict-").toFile());
         ShellPlayer player = player(server("tester"), world, "tester", 0);
         ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
         GroupCursor groups = new GroupCursor(1, 1, 32)
             .member(15L, 0, 0, 1, true).member(16L, 0, 0, -1, false);
+        groups.offsets.put(Long.valueOf(17L), null); // 无伙伴的独立单格，紧邻失配组。
         int[] checks = { 0 };
+        int[] prices = { 0 };
+        Item item = new Item().setUnlocalizedName("test:independent");
         jobCostResolver = CostSeamTestBridge.resolverWithLookup((block, metadata) -> {
-            throw new AssertionError("失配组不得计价");
+            prices[0]++;
+            return item;
         });
         BuildJob job = job(player, world, groupProjection(), groups, new PlacementStateResolver() {
             public ResolvedBlockState resolve(BlueprintContent content) { return new ResolvedBlockState(SHELL_BLOCK, 0); }
@@ -1491,15 +1498,18 @@ public class PlacementJobTest {
         }, new RecordingModeAdapter());
         drive(job, 256);
         assertTrue(checks[0] > 0);
-        assertEquals(Status.UNSUPPORTED_TRANSFORM, recorder.status);
-        assertTrue(world.blocks.isEmpty());
-        assertEquals(0L, job.counters().getCharged());
+        assertEquals(RunPhase.COMPLETE_WITH_SKIPS, recorder.phase);
+        assertEquals(1L, ((Number) readField(job, "skippedGroups")).longValue());
+        assertEquals("失配组不能连带跳过独立单格", 1, world.blocks.size());
+        assertEquals("0,64,17", world.writeOrder.get(0));
+        assertEquals("只有独立单格参与计价", 1, prices[0]);
+        assertEquals(1L, job.counters().getCharged());
         job.releaseResources();
     }
 
-    /** <b>裁域裁掉一半：STRICT 必须硬失败，绝不写半组。</b> */
+    /** STRICT 的占位策略不改变恢复能力不足：裁域残缺组跳过，绝不写半组。 */
     @Test
-    public void aGroupCutByTheScopeFailsHardInStrictModeWithoutWritingHalf() throws Exception {
+    public void aGroupCutByTheScopeIsSkippedInStrictModeWithoutWritingHalf() throws Exception {
         File dir = Files.createTempDirectory("placement-job-test").toFile();
         ShellServer server = server("tester");
         ShellWorld world = world(0, dir);
@@ -1515,8 +1525,9 @@ public class PlacementJobTest {
             PlacementScope.full(1, 1, 16), state -> new ResolvedBlockState(SHELL_BLOCK, 0), adapter);
         drive(job, 256);
 
-        assertEquals("STRICT 下裁域残缺组必须硬失败", Status.UNSUPPORTED_TRANSFORM, recorder.status);
-        assertEquals("失败发生在段级准备相位", "PREFLIGHT", String.valueOf(readField(job, "failureStage")));
+        assertEquals(RunPhase.COMPLETE_WITH_SKIPS, recorder.phase);
+        assertNull(readField(job, "failureStatus"));
+        assertEquals(1L, ((Number) readField(job, "skippedGroups")).longValue());
         assertEquals("绝不写半组", 0, world.blocks.size());
         job.releaseResources();
     }

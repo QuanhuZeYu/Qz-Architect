@@ -55,6 +55,9 @@ public class CaptureShutdownTest {
             public int residentChunks() { return held[0]; }
         };
         Environment environment = new Environment() {
+            public club.heiqi.qz_architect.integration.minecraft.MinecraftContentRules recoveryRules() {
+                return club.heiqi.qz_architect.integration.minecraft.ContentRulesTestSupport.rules();
+            }
             public Status scopeFailure() { return null; }
             public ChunkSupplyPlatform chunkSupplyPlatform() { return platform; }
             public club.heiqi.qz_architect.blueprint.capture.DenseBlueprintCellSource source(BlueprintHeader header) {

@@ -110,29 +110,35 @@ final class BudgetComputation {
         }
     }
 
-    /** null 只表示伙伴尚未就绪；安全、转换与计价错误均保留 cause 向任务失败通道传播。 */
+    /** null 只表示伙伴尚未就绪；不可恢复组不计需求，安全与实现错误保留 cause 向任务失败通道传播。 */
     private MaterialPrice priceAt(BlueprintContent source, long x, long y, long z) throws IOException {
         if (source.getState().isEmpty()) return MaterialPrice.free();
-        BlueprintContent transformed = supported(assemblies.transform(source, transform), "transform budget member");
+        BlueprintContent transformed = recoverable(assemblies.transform(source, transform), "transform budget member");
+        if (transformed == null) return MaterialPrice.free();
         club.heiqi.qz_architect.blueprint.model.RelativeOffset offset = states.relations(source).partner(source);
         BlueprintContent transformedPartner = null;
         if (offset != null) {
             long px = Math.addExact(x, offset.x()), py = Math.addExact(y, offset.y()), pz = Math.addExact(z, offset.z());
             if (px < 0 || py < 0 || pz < 0 || px >= sourceHeader.getSizeX()
                 || py >= sourceHeader.getSizeY() || pz >= sourceHeader.getSizeZ()) {
-                throw new IOException("Budget assembly partner is outside the blueprint at " + x + "," + y + "," + z);
+                return MaterialPrice.free();
             }
             BlueprintContent partner = companionContent(px, py, pz);
             if (partner == null) return null;
-            transformedPartner = supported(assemblies.transform(partner, transform), "transform budget partner");
+            transformedPartner = recoverable(assemblies.transform(partner, transform), "transform budget partner");
+            if (transformedPartner == null) return MaterialPrice.free();
             if (!assemblies.completePair(source, partner) || !assemblies.completePair(transformed, transformedPartner)) {
-                throw new IOException("Budget assembly is incomplete or incompatible at " + x + "," + y + "," + z);
+                return MaterialPrice.free();
             }
         }
-        BlueprintContent effective = supported(targets.prepareMaterialBudget(transformed), "prepare budget target").getContent();
+        club.heiqi.qz_architect.blueprint.placement.EffectivePlacementTarget target =
+            recoverable(targets.prepareMaterialBudget(transformed), "prepare budget target");
+        if (target == null) return MaterialPrice.free();
+        BlueprintContent effective = target.getContent();
         if (transformedPartner != null) {
-            BlueprintContent partner = supported(targets.prepareMaterialBudget(transformedPartner), "prepare budget partner").getContent();
-            if (!assemblies.completePair(effective, partner)) throw new IOException("Effective budget assembly is incompatible");
+            club.heiqi.qz_architect.blueprint.placement.EffectivePlacementTarget partner =
+                recoverable(targets.prepareMaterialBudget(transformedPartner), "prepare budget partner");
+            if (partner == null || !assemblies.completePair(effective, partner.getContent())) return MaterialPrice.free();
         }
         // 组需求由规范锚点提供；每个成员仍独立过完整的安全、恢复和模式准备校验。
         if (!assemblies.providesGroupPrice(effective)) return MaterialPrice.free();
@@ -151,6 +157,11 @@ final class BudgetComputation {
         int cx = (int) (x % 16), cy = (int) (y % 16), cz = (int) (z % 16);
         return new BlueprintContent(cell.getState(cx, cy, cz), cell.getComponents(
             club.heiqi.qz_architect.blueprint.model.CubicCell.localIndex(cx, cy, cz)));
+    }
+
+    private static <T> T recoverable(ConversionResult<T> result, String operation) throws IOException {
+        if (result.kind() == ConversionResult.Kind.FAILED) return supported(result, operation);
+        return result.kind() == ConversionResult.Kind.SUPPORTED ? result.value() : null;
     }
 
     private static <T> T supported(ConversionResult<T> result, String operation) throws IOException {

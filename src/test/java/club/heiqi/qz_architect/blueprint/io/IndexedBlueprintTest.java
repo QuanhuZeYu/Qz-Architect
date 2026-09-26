@@ -33,6 +33,32 @@ public class IndexedBlueprintTest {
 
 
     @Test
+    public void savedCaptureSupportsSplitHeaderAndIndependentLeasesWithoutOwningTheArchive() throws Exception {
+        byte[] archive = encodedCells(769);
+        QzbpCellRanges ranges = QzbpCellRanges.scan(archive, BlueprintDecodePolicy.defaultPolicy());
+        byte[] prefix = Arrays.copyOf(archive, ranges.headerBytes());
+        Path saved = Files.createTempFile("qz-capture-cells-", ".bin");
+        try {
+            Files.write(saved, Arrays.copyOfRange(archive, prefix.length, archive.length));
+            IndexedBlueprint owner = new IndexedBlueprint(saved, prefix, BlueprintDecodePolicy.defaultPolicy());
+            try (IndexedBlueprint lease = owner.retain()) {
+                owner.close();
+                validate(lease);
+                Blueprint eager = PlacementBlueprints.decode(archive);
+                assertEquals(eager.getCell(768), lease.getCell(768));
+                assertEquals(eager.getCell(0), lease.getCell(0));
+            }
+            assertTrue(Files.exists(saved));
+            // 关闭最后一份租约必须释放输入句柄；Windows 下带打开句柄的档案不能删除。
+            Files.delete(saved);
+            Files.write(saved, Arrays.copyOf(archive, archive.length + 1));
+            try (IndexedBlueprint invalid = new IndexedBlueprint(saved, new byte[0], BlueprintDecodePolicy.defaultPolicy())) {
+                assertThrows(BlueprintFormatException.class, () -> validate(invalid));
+            }
+        } finally { Files.deleteIfExists(saved); }
+    }
+
+    @Test
     public void randomReadsUseBoundedPagesAndCellsWithoutRescanning() throws Exception {
         byte[] bytes = encodedCells(769);
         Blueprint eager = PlacementBlueprints.decode(bytes);
@@ -54,8 +80,8 @@ public class IndexedBlueprintTest {
                 assertTrue(cache.size() <= 2);
             }
             // 破坏更早的 cell，后方随机访问仍成功，证明不会从头重新解析前缀。
-            int start = ((int[]) index.get(0))[0];
-            ((byte[]) field(shared, "bytes"))[start] = 0;
+            int start = Math.toIntExact(((long[]) index.get(0))[0]);
+            ((byte[]) field(field(shared, "archive"), "bytes"))[start] = 0;
             cache.clear();
             assertEquals(eager.getCell(768), lazy.getCell(768));
         }

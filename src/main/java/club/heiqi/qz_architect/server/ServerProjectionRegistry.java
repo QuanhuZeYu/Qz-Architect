@@ -3539,10 +3539,7 @@ public final class ServerProjectionRegistry {
                     return;
                 }
                 if (!slot.isSupported()) {
-                    if (projection.getMode() == PlacementMode.STRICT) {
-                        failAt(Status.UNSUPPORTED_TRANSFORM, null, x, y, z);
-                        return;
-                    }
+                    if (ownsAssembly(index)) recordRecoverySkip(index, slot, "Unsupported placement target");
                     cellIndex++;
                     return;
                 }
@@ -3566,13 +3563,7 @@ public final class ServerProjectionRegistry {
                     return;
                 }
                 if (unit.incomplete) {
-                    if (projection.getMode() == PlacementMode.STRICT) {
-                        failAt(Status.UNSUPPORTED_TRANSFORM, null, x, y, z);
-                        return;
-                    }
-                    skippedGroups++;
-                    addWarningSample("skipped an incomplete assembly group near "
-                        + x + "," + y + "," + z);
+                    recordRecoverySkip(index, slot, "UNSUPPORTED: incomplete or incompatible effective assembly");
                     cellIndex++;
                     return;
                 }
@@ -4264,8 +4255,9 @@ public final class ServerProjectionRegistry {
             if (!group.isMember()) {
                 return new Unit(index, -1L, false);
             }
+            if (!ownsAssembly(index)) return null;
             if (!cursor.isGroupComplete(index)) {
-                // 裁域后残缺：宽松模式整组跳过并计数，STRICT 硬失败（绝不只写一半）
+                // 能力不足与占位冲突分开：所有模式都跳过不可恢复组。
                 return new Unit(index, -1L, true);
             }
             long partner = cursor.partnerDomainIndex(index);
@@ -4276,6 +4268,27 @@ public final class ServerProjectionRegistry {
             if (segments.compare(x, y, z, worldX(partner), worldY(partner), worldZ(partner)) > 0) return null;
             // 几何上最早的成员拥有安装权；成本与组内写入顺序始终归规范锚点。
             return group.isAnchor() ? new Unit(index, partner, false) : new Unit(partner, index, false);
+        }
+
+        /** 遍历最早的组员记一次跳过；跨段同样使用本轮冻结的遍历顺序。 */
+        private boolean ownsAssembly(long index) throws IOException {
+            long partner = cursor.partnerDomainIndex(index);
+            return partner < 0L || segments.compare(worldX(index), worldY(index), worldZ(index),
+                worldX(partner), worldY(partner), worldZ(partner)) <= 0;
+        }
+
+        private void recordRecoverySkip(long index, PlacementSlot slot, String reason) throws IOException {
+            skippedGroups++;
+            if (warningSamples.size() >= RunWarnings.MAX_SAMPLES) return;
+            club.heiqi.qz_architect.blueprint.placement.PlacementDiagnostic diagnostic = slot.getDiagnostic();
+            if (diagnostic == null && slot.isSupported() && !slot.getState().isEmpty()) {
+                diagnostic = new club.heiqi.qz_architect.blueprint.placement.PlacementDiagnostic(
+                    slot.getState().getType(), cursor.originalIndex(index), cursor.targetIndex(index),
+                    "effective-assembly", "partner=" + cursor.partnerDomainIndex(index), reason);
+            }
+            String sample = diagnostic == null ? reason + " target=" + cursor.targetIndex(index) : diagnostic.toString();
+            addWarningSample(sample);
+            QzArchitect.LOG.warn("Blueprint recovery skipped: " + sample);
         }
 
         // ── 观测 ─────────────────────────────────────────────────────────────────────
@@ -4757,7 +4770,11 @@ public final class ServerProjectionRegistry {
                         throw new IOException("Could not prepare placement target: " + prepared.diagnostic(), prepared.cause());
                     }
                     result = prepared.kind() == club.heiqi.qz_architect.blueprint.adapter.ConversionResult.Kind.SUPPORTED
-                        ? PlacementSlot.effective(prepared.value()) : PlacementSlot.unsupported();
+                        ? PlacementSlot.effective(prepared.value())
+                        : PlacementSlot.unsupported(new club.heiqi.qz_architect.blueprint.placement.PlacementDiagnostic(
+                            source.getState().getType(), cursor.originalIndex(index), cursor.targetIndex(index),
+                            "effective-target", "partner=" + cursor.partnerDomainIndex(index),
+                            prepared.kind() + ": " + prepared.diagnostic()));
                 }
                 effectiveSlots.put(index, result);
                 return result;

@@ -17,6 +17,9 @@ public final class PlacementAssemblyRules {
         ConversionResult<BlueprintContent> result = rules.transform(source, transform);
         if (result.kind() != ConversionResult.Kind.SUPPORTED) return result;
         BlueprintContent target = result.value();
+        if (!rules.hasRelations(source) || !rules.hasRelations(target)) {
+            return ConversionResult.unsupported("No content assembly relations capability");
+        }
         ContentRelations before = rules.relations(source);
         ContentRelations after = rules.relations(target);
         if (!Objects.equals(transformedOffset(before.partner(source), transform), after.partner(target))

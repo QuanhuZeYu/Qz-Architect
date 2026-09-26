@@ -109,7 +109,7 @@ public class BudgetComputationTest {
     }
 
     @Test
-    public void budgetRejectsIncompleteOrConflictingPairsBeforePricing() throws Exception {
+    public void budgetSkipsIncompleteOrConflictingPairsBeforePricing() throws Exception {
         java.util.concurrent.atomic.AtomicInteger prices = new java.util.concurrent.atomic.AtomicInteger();
         pairRules(false, prices);
         rulesScope.publish();
@@ -119,7 +119,9 @@ public class BudgetComputationTest {
             begin(projection, environment, source.getHeader().getSizeX());
             BudgetComputation computation = computation(projection, source, environment);
             computation.step(PlacementJobTest.tickBudget());
-            assertEquals(BudgetStatus.FAILED, projection.getBudget().getStatus());
+            assertEquals(BudgetStatus.VALID, projection.getBudget().getStatus());
+            assertEquals(source.getHeader().getSizeX(), projection.getBudget().getScannedPrefix());
+            assertTrue(projection.getManifest().isEmpty());
             assertEquals("伙伴未闭合不能调用成本能力", 0, prices.get());
         }
     }
@@ -135,7 +137,7 @@ public class BudgetComputationTest {
     }
 
     @Test
-    public void budgetRejectsAContributorThatDoesNotTransformItsPairRelation() throws Exception {
+    public void budgetSkipsAContributorThatDoesNotTransformItsPairRelation() throws Exception {
         java.util.concurrent.atomic.AtomicInteger prices = new java.util.concurrent.atomic.AtomicInteger();
         pairRules(true, prices);
         rulesScope.publish();
@@ -144,7 +146,9 @@ public class BudgetComputationTest {
         BudgetEnvironment environment = new BudgetEnvironment();
         begin(projection, environment, 2L);
         computation(projection, source, environment).step(PlacementJobTest.tickBudget());
-        assertEquals(BudgetStatus.FAILED, projection.getBudget().getStatus());
+        assertEquals(BudgetStatus.VALID, projection.getBudget().getStatus());
+        assertEquals(2L, projection.getBudget().getScannedPrefix());
+        assertTrue(projection.getManifest().isEmpty());
         assertEquals(0, prices.get());
     }
 
@@ -377,7 +381,7 @@ public class BudgetComputationTest {
     }
 
     @Test
-    public void unsupportedAndCostErrorsFailWithoutPublishingAnIncompleteTotal() throws Exception {
+    public void unsupportedContentDoesNotBlockTheBudgetOfIndependentContent() throws Exception {
         price(false, BudgetComputationTest::slowCost);
         Blueprint broken = blueprint(state(), BlueprintState.content(LegacyBlockStateEncoding.SCHEMA, ContentId.parse("budget_test:unsupported"),
             new ContentId[0], new club.heiqi.qz_architect.blueprint.model.StateValue[0]));
@@ -388,8 +392,8 @@ public class BudgetComputationTest {
         BudgetComputation computation = computation(projection, broken, environment);
         computation.step(PlacementJobTest.tickBudget());
         computation.step(PlacementJobTest.tickBudget());
-        assertEquals(BudgetStatus.FAILED, projection.getBudget().getStatus());
-        assertEquals(1L, projection.getBudget().getScannedPrefix());
+        assertEquals(BudgetStatus.VALID, projection.getBudget().getStatus());
+        assertEquals(2L, projection.getBudget().getScannedPrefix());
         assertEquals(1L, projection.getManifest().needOf(club.heiqi.qz_architect.integration.minecraft.MaterialTestValues.requirement(KEY)));
         assertFalse(computation.step(PlacementJobTest.tickBudget()));
     }

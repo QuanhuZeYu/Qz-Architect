@@ -1292,9 +1292,11 @@ public class PlacementPlatformWiringTest {
         assertTrue("必须是终态帧", terminal.receipt.isSettled());
         assertEquals(Operation.BUILD, terminal.receipt.getOperation());
         assertEquals("终态帧必须指向这次填充的投影", id, terminal.receipt.getProjectionId());
-        // wire 合法但该内容未注册变换能力，必须在任何宿主写入前明确拒绝。
-        assertEquals("缺失贡献能力必须以真实失败码收口到终态帧",
-            Status.UNSUPPORTED_TRANSFORM, terminal.receipt.getStatus());
+        // wire 合法但该内容没有恢复能力；预算不能提前把可诊断的跳过变成硬失败。
+        assertEquals(Status.SUCCESS, terminal.receipt.getStatus());
+        assertEquals(club.heiqi.qz_architect.network.BlueprintPlacementProtocol.RunPhase.COMPLETE_WITH_SKIPS,
+            terminal.receipt.getOutcome().getPhase());
+        assertTrue(terminal.receipt.getOutcome().getWarnings().getSkippedCount() > 0L);
     }
 
     /**

@@ -100,6 +100,10 @@ public final class ScopedPlacementCursor {
      * @return 槽位
      * @throws IOException 蓝图读取失败
      */
+    public long originalIndex(long index) { return source.originalIndex(sourceIndex(index)); }
+
+    public long targetIndex(long index) { return sourceIndex(index); }
+
     public PlacementSlot get(long index) throws IOException {
         return source.get(sourceIndex(index));
     }

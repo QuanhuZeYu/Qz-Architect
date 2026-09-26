@@ -59,28 +59,34 @@ public final class MinecraftContentRules implements PlacementStateResolver {
     }
 
     public ResolvedBlockState resolve(BlueprintContent content) throws IOException {
-        if (content.getState().isEmpty()) return new ResolvedBlockState(Blocks.air, 0);
+        ConversionResult<ResolvedBlockState> result = restoration(content);
+        return result.kind() == ConversionResult.Kind.SUPPORTED ? result.value() : null;
+    }
+
+    /** 保留能力结果供变换与恢复检查消费；安装端的 nullable 解析接口不承担诊断传递。 */
+    public ConversionResult<ResolvedBlockState> restoration(BlueprintContent content) throws IOException {
+        if (content.getState().isEmpty()) return ConversionResult.supported(new ResolvedBlockState(Blocks.air, 0));
         validate(content);
         RuleSnapshot.Selection<MinecraftContentCapabilities.Resolve> selection = select(MinecraftContentCapabilities.RESOLVE, content);
-        if (selection.kind() != RuleSnapshot.SelectionKind.SELECTED) return null;
-        ConversionResult<ResolvedBlockState> result = selection.implementation().resolve(content);
+        if (selection.kind() != RuleSnapshot.SelectionKind.SELECTED) return ConversionResult.unsupported("No content restoration capability");
+        ConversionResult<ResolvedBlockState> result = Objects.requireNonNull(selection.implementation().resolve(content), "restoration result");
         if (result.kind() == ConversionResult.Kind.FAILED) throw failure(result, "resolve");
-        if (result.kind() != ConversionResult.Kind.SUPPORTED) return null;
+        if (result.kind() != ConversionResult.Kind.SUPPORTED) return result;
         ResolvedBlockState state = result.value();
         // 解释来自快照，注册对象可用性来自提交时的宿主；失效对象不能继续用于世界写。
         Object name = state.getBlock() == null ? null : Block.blockRegistry.getNameForObject(state.getBlock());
         if (state.getBlock() != Blocks.air && (name == null || Block.blockRegistry.getObject(name) != state.getBlock())) {
             throw new IOException("Resolved block is no longer registered");
         }
-        return state;
+        return result;
     }
 
     public ConversionResult<BlueprintContent> transform(BlueprintContent content, OrthogonalTransform transform) throws IOException {
+        validateComponents(content, true);
         if (content.getState().isEmpty()) return ConversionResult.supported(content);
         for (ComponentData component : content.getComponents()) {
             if (!MinecraftTileEntityDataAdapter.supports(component)) return ConversionResult.unsupported("Unsupported component schema: " + component.getId());
         }
-        validate(content);
         RuleSnapshot.Selection<ContentTransform> selection = select(MinecraftContentCapabilities.TRANSFORM, content);
         if (selection.kind() != RuleSnapshot.SelectionKind.SELECTED) return ConversionResult.unsupported("No content transform capability");
         ConversionResult<BlueprintContent> result = Objects.requireNonNull(selection.implementation().transform(content, transform), "transform result");
@@ -93,8 +99,23 @@ public final class MinecraftContentRules implements PlacementStateResolver {
                     throw new IOException("Supported transform dropped component " + component.getId());
                 }
             }
+            // 恒等变换也必须证明能恢复；能解释几何不代表拥有重建运行上下文的能力。
+            ConversionResult<ResolvedBlockState> restored = restoration(result.value());
+            switch (restored.kind()) {
+                case UNCLAIMED: return ConversionResult.unclaimed();
+                case UNSUPPORTED: return ConversionResult.unsupported(restored.diagnostic());
+                case LOSSY: return ConversionResult.lossy(result.value(), restored.losses(), restored.diagnostic());
+                case SUPPORTED: break;
+                default: throw new IOException("Unexpected restoration result: " + restored.kind());
+            }
         }
         return result;
+    }
+
+    /** 能力缺失只用于拒绝后的组定位；成功恢复仍要求关系能力明确存在。 */
+    public boolean hasRelations(BlueprintContent content) {
+        return content.getState().isEmpty() || select(MinecraftContentCapabilities.RELATIONS, content).kind()
+            == RuleSnapshot.SelectionKind.SELECTED;
     }
 
     public ContentRelations relations(BlueprintContent content) throws IOException {
@@ -136,12 +157,16 @@ public final class MinecraftContentRules implements PlacementStateResolver {
     }
 
     @Override public void validate(BlueprintContent content) throws IOException {
+        validateComponents(content, false);
+    }
+
+    private void validateComponents(BlueprintContent content, boolean allowUnknown) throws IOException {
         ComponentData[] components = content.getComponents();
         trusted.policy.requireComponentCount(components.length);
         long bytes = 0L;
         for (ComponentData component : components) {
             bytes = trusted.policy.consumeCellComponentPayloadBytes(bytes, component.size());
-            trusted.adapter.validate(component);
+            if (!allowUnknown || MinecraftTileEntityDataAdapter.supports(component)) trusted.adapter.validate(component);
         }
     }
     private <T> RuleSnapshot.Selection<T> select(Capability<T> capability, BlueprintContent content) {

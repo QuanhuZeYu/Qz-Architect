@@ -11,6 +11,7 @@ import club.heiqi.qz_architect.blueprint.placement.BlueprintStateCursor;
 import club.heiqi.qz_architect.blueprint.placement.PlacementCursorSource;
 import club.heiqi.qz_architect.blueprint.placement.PlacementGroupSource;
 import club.heiqi.qz_architect.blueprint.placement.PlacementSlot;
+import club.heiqi.qz_architect.blueprint.placement.PlacementDiagnostic;
 import club.heiqi.qz_architect.blueprint.transform.OrthogonalTransform;
 import club.heiqi.qz_architect.blueprint.transform.TransformedDimensions;
 import club.heiqi.qz_architect.blueprint.adapter.ConversionResult;
@@ -85,16 +86,14 @@ public final class TransformedPlacementCursor implements PlacementCursorSource, 
         // 单次内容读取：曾在此再调一次 getState 取 sourceState，其值无人使用（每格一次冗余 cellAt）
         BlueprintContent sourceContent = source.getContent(
             sourcePosition[0], sourcePosition[1], sourcePosition[2]);
-        for (club.heiqi.qz_architect.blueprint.model.ComponentData component : sourceContent.getComponents()) {
-            if (!MinecraftTileEntityDataAdapter.supports(component)) return PlacementSlot.unsupported();
-        }
         ConversionResult<BlueprintContent> result = assemblies.transform(sourceContent, transform);
-        if (result.kind() != ConversionResult.Kind.SUPPORTED) return PlacementSlot.unsupported();
+        if (result.kind() != ConversionResult.Kind.SUPPORTED) {
+            return refused(sourceContent, linearIndex, "transform", result.kind() + ": " + result.diagnostic());
+        }
         int[] partnerOffset = offset(stateAdapter.relations(sourceContent).partner(sourceContent));
         if (partnerOffset != null) {
-            if (!hasCompletePair(sourcePosition, sourceContent, result.value(), partnerOffset)) {
-                return PlacementSlot.unsupported();
-            }
+            String problem = pairProblem(sourcePosition, sourceContent, result.value(), partnerOffset);
+            if (problem != null) return refused(sourceContent, linearIndex, "assembly", problem);
         }
         return PlacementSlot.supported(result.value());
     }
@@ -112,6 +111,7 @@ public final class TransformedPlacementCursor implements PlacementCursorSource, 
     public int[] targetPartnerOffset(long linearIndex) throws IOException {
         long[] sourcePosition = sourcePosition(linearIndex);
         BlueprintContent content = source.getContent(sourcePosition[0], sourcePosition[1], sourcePosition[2]);
+        if (!stateAdapter.hasRelations(content)) return null;
         return offset(PlacementAssemblyRules.transformedOffset(stateAdapter.relations(content).groupPartner(content), transform));
     }
 
@@ -138,7 +138,20 @@ public final class TransformedPlacementCursor implements PlacementCursorSource, 
         return new long[] { localX(linearIndex), localY(linearIndex), localZ(linearIndex) };
     }
 
-    private boolean hasCompletePair(
+    @Override public long originalIndex(long linearIndex) {
+        long[] p = sourcePosition(linearIndex);
+        return p[0] + sourceHeader.getSizeX() * (p[2] + sourceHeader.getSizeZ() * p[1]);
+    }
+
+    private PlacementSlot refused(BlueprintContent content, long index, String stage, String reason) throws IOException {
+        RelativeOffset partner = "assembly".equals(stage) ? stateAdapter.relations(content).groupPartner(content) : null;
+        String group = !"assembly".equals(stage) ? "unknown"
+            : partner == null ? "single" : "offset=" + partner.x() + "," + partner.y() + "," + partner.z();
+        return PlacementSlot.unsupported(new PlacementDiagnostic(content.getState().getType(),
+            originalIndex(index), index, stage, group, reason));
+    }
+
+    private String pairProblem(
         long[] position,
         BlueprintContent content,
         BlueprintContent target,
@@ -149,12 +162,15 @@ public final class TransformedPlacementCursor implements PlacementCursorSource, 
         if (partnerX < 0 || partnerX >= sourceHeader.getSizeX()
             || partnerY < 0 || partnerY >= sourceHeader.getSizeY()
             || partnerZ < 0 || partnerZ >= sourceHeader.getSizeZ()) {
-            return false;
+            return "UNSUPPORTED: assembly partner is outside the captured selection";
         }
         BlueprintContent partner = source.getContent(partnerX, partnerY, partnerZ);
         ConversionResult<BlueprintContent> transformedPartner = assemblies.transform(partner, transform);
-        return transformedPartner.kind() == ConversionResult.Kind.SUPPORTED
-            && assemblies.completePair(content, partner) && assemblies.completePair(target, transformedPartner.value());
+        if (transformedPartner.kind() != ConversionResult.Kind.SUPPORTED) {
+            return "Partner " + transformedPartner.kind() + ": " + transformedPartner.diagnostic();
+        }
+        return assemblies.completePair(content, partner) && assemblies.completePair(target, transformedPartner.value())
+            ? null : "UNSUPPORTED: assembly observations or transformed members are incompatible";
     }
 
     private static int[] offset(RelativeOffset offset) {

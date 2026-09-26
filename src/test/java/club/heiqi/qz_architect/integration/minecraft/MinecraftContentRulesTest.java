@@ -150,6 +150,62 @@ public class MinecraftContentRulesTest {
         }
     }
 
+    @Test public void identityTransformRequiresRestorationAndPreservesItsRefusal() throws Exception {
+        try (HostRegistry host = new HostRegistry()) {
+            BlueprintContent source = content(0);
+            List<ConversionResult<ResolvedBlockState>> refusals = Arrays.asList(
+                ConversionResult.unsupported("缺少恢复上下文"),
+                ConversionResult.lossy(new ResolvedBlockState(host.block, 0),
+                    Collections.singletonList(PART), "恢复会丢失运行位"));
+            for (ConversionResult<ResolvedBlockState> refusal : refusals) {
+                ContributionRegistry registry = new ContributionRegistry();
+                MinecraftContributions.registerVanilla(registry);
+                registry.register(OWNER, MinecraftContentCapabilities.TRANSFORM, () -> binding(
+                    MinecraftContentCapabilities.TRANSFORM, BLUEPRINT, SCHEMA, 0,
+                    (cell, transform) -> ConversionResult.supported(cell)));
+                registry.register(OWNER, MinecraftContentCapabilities.RESOLVE, () -> binding(
+                    MinecraftContentCapabilities.RESOLVE, BLUEPRINT, SCHEMA, 0, cell -> refusal));
+                registry.freeze();
+                ConversionResult<BlueprintContent> result = new MinecraftContentRules(registry.snapshot())
+                    .transform(source, OrthogonalTransform.identity());
+                assertEquals(refusal.kind(), result.kind());
+                assertEquals(refusal.diagnostic(), result.diagnostic());
+                assertEquals(refusal.losses(), result.losses());
+                MinecraftContentRules rules = new MinecraftContentRules(registry.snapshot());
+                BlueprintHeader header = new BlueprintHeader(ContentId.parse("content_test:diagnostics"), "D", 3, 1, 1);
+                DenseBlueprintCellSource cells = new DenseBlueprintCellSource(header, (x,y,z) -> source, rules.policy());
+                TransformedPlacementCursor cursor = new TransformedPlacementCursor(cells, OrthogonalTransform.mirrorX(), rules);
+                club.heiqi.qz_architect.blueprint.placement.PlacementSlot slot = cursor.get(0);
+                assertFalse(slot.isSupported());
+                assertEquals(BLUEPRINT, slot.getDiagnostic().getContentId());
+                assertEquals(2L, slot.getDiagnostic().getSourceIndex());
+                assertEquals(0L, slot.getDiagnostic().getTargetIndex());
+                assertEquals("transform", slot.getDiagnostic().getStage());
+                assertTrue(slot.getDiagnostic().getReason().contains(refusal.kind().name()));
+                assertTrue(slot.getDiagnostic().getReason().contains(refusal.diagnostic()));
+            }
+        }
+    }
+
+    @Test public void restorationFailureRetainsTheOriginalCause() throws Exception {
+        try (HostRegistry host = new HostRegistry()) {
+            IOException cause = new IOException("恢复器故障");
+            ContributionRegistry registry = new ContributionRegistry();
+            MinecraftContributions.registerVanilla(registry);
+            registry.register(OWNER, MinecraftContentCapabilities.TRANSFORM, () -> binding(
+                MinecraftContentCapabilities.TRANSFORM, BLUEPRINT, SCHEMA, 0,
+                (cell, transform) -> ConversionResult.supported(cell)));
+            registry.register(OWNER, MinecraftContentCapabilities.RESOLVE, () -> binding(
+                MinecraftContentCapabilities.RESOLVE, BLUEPRINT, SCHEMA, 0,
+                cell -> ConversionResult.failed(cause)));
+            registry.freeze();
+            MinecraftContentRules rules = new MinecraftContentRules(registry.snapshot());
+            IOException failure = assertThrows(IOException.class,
+                () -> rules.transform(content(0), OrthogonalTransform.identity()));
+            assertSame(cause, failure.getCause());
+        }
+    }
+
     private static BlueprintContent content(int x) {
         return new BlueprintContent(BlueprintState.content(SCHEMA, BLUEPRINT,
             new ContentId[] { PART }, new StateValue[] { StateValue.integer(x) }), new ComponentData[0]);
