@@ -48,6 +48,10 @@ public final class VanillaMaterialRules {
             }
         }
         String name = id.getPath();
+        VanillaStateRule paired = PairedStructureFamily.ruleFor(id);
+        if (paired != null && paired.relations().groupPartner(content) != null && !paired.relations().canonicalAnchor(content)) {
+            return ConversionResult.supported(MaterialPrice.free());
+        }
         String itemName = itemName(name);
         if (itemName == null) return ConversionResult.unsupported("没有普通安装物品: " + id);
         Item item = items.get(ContentId.parse("minecraft:" + itemName));
@@ -142,6 +146,7 @@ public final class VanillaMaterialRules {
             case "quartz_block": return meta > 2 ? 2 : meta;
             case "anvil": return meta >> 2;
             case "cocoa": return 3;
+            case "double_plant":
             case "planks": case "sand": case "sandstone": case "tallgrass": case "red_flower":
             case "wool": case "stonebrick": case "monster_egg": case "cobblestone_wall": case "carpet":
             case "stained_glass": case "stained_glass_pane": case "stained_hardened_clay": return meta;

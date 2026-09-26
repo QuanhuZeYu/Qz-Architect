@@ -29,8 +29,17 @@ public interface PlacementStateResolver {
      */
     ResolvedBlockState resolve(BlueprintContent content) throws IOException;
 
-    /** 同一解释快照声明的容器事实；安全门在应用时还要检查当前运行态。 */
+    /** 绑定实现的内容结构与预算验证；平台组件的可信验证由准备器统一执行。 */
+    default void validate(BlueprintContent content) throws IOException {}
+
+    /** 同一解释快照声明的容器事实；有效目标在工作片内冻结该判定。 */
     default boolean isContainer(BlueprintContent content, ResolvedBlockState state) throws IOException { return false; }
+
+    /**
+     * 在已由组来源确认的配对上复核模式有效目标。只有能解释内容关系的绑定覆写此方法；
+     * 纯宿主动作端口仍信任调用方提供的完整组。不得在这里读取世界或计价。
+     */
+    default boolean isCompatibleAssembly(BlueprintContent first, BlueprintContent second) throws IOException { return true; }
 
     /** 写调用被世界接受即成功；不回读，也不承诺回调结束后仍保持目标状态。 */
     default EffectOutcome place(World world, int x, int y, int z, ResolvedBlockState target) {

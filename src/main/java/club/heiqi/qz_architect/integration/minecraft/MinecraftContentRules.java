@@ -102,6 +102,10 @@ public final class MinecraftContentRules implements PlacementStateResolver {
         return selected(select(MinecraftContentCapabilities.RELATIONS, content), "relations", content.getState().getType());
     }
 
+    @Override public boolean isCompatibleAssembly(BlueprintContent first, BlueprintContent second) throws IOException {
+        return new PlacementAssemblyRules(this).completePair(first, second);
+    }
+
     @Override public boolean isContainer(BlueprintContent content, ResolvedBlockState state) throws IOException {
         return !content.getState().isEmpty() && selected(select(MinecraftContentCapabilities.CLASSIFY, content),
             "classification", content.getState().getType()).isContainer(content, state);
@@ -131,7 +135,7 @@ public final class MinecraftContentRules implements PlacementStateResolver {
         return ConversionResult.supported(MaterialPrice.ofItems(items));
     }
 
-    private void validate(BlueprintContent content) throws IOException {
+    @Override public void validate(BlueprintContent content) throws IOException {
         ComponentData[] components = content.getComponents();
         trusted.policy.requireComponentCount(components.length);
         long bytes = 0L;

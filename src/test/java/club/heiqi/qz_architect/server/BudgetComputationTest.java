@@ -109,6 +109,86 @@ public class BudgetComputationTest {
     }
 
     @Test
+    public void budgetRejectsIncompleteOrConflictingPairsBeforePricing() throws Exception {
+        java.util.concurrent.atomic.AtomicInteger prices = new java.util.concurrent.atomic.AtomicInteger();
+        pairRules(false, prices);
+        rulesScope.publish();
+        for (Blueprint source : new Blueprint[] { blueprint(pairState(0)), blueprint(pairState(0), pairState(0)) }) {
+            Projection projection = projection(source);
+            BudgetEnvironment environment = new BudgetEnvironment();
+            begin(projection, environment, source.getHeader().getSizeX());
+            BudgetComputation computation = computation(projection, source, environment);
+            computation.step(PlacementJobTest.tickBudget());
+            assertEquals(BudgetStatus.FAILED, projection.getBudget().getStatus());
+            assertEquals("伙伴未闭合不能调用成本能力", 0, prices.get());
+        }
+    }
+
+    @Test
+    public void cursorRejectsAContributorThatDoesNotTransformItsPairRelation() throws Exception {
+        pairRules(true, new java.util.concurrent.atomic.AtomicInteger());
+        rulesScope.publish();
+        Blueprint source = blueprint(pairState(0), pairState(1));
+        TransformedPlacementCursor cursor = new TransformedPlacementCursor(source, OrthogonalTransform.mirrorX(),
+            new club.heiqi.qz_architect.integration.minecraft.MinecraftContentRules(MinecraftContributions.snapshot()));
+        assertFalse("变换成功还必须复核目标关系", cursor.get(0L).isSupported());
+    }
+
+    @Test
+    public void budgetRejectsAContributorThatDoesNotTransformItsPairRelation() throws Exception {
+        java.util.concurrent.atomic.AtomicInteger prices = new java.util.concurrent.atomic.AtomicInteger();
+        pairRules(true, prices);
+        rulesScope.publish();
+        Blueprint source = blueprint(pairState(0), pairState(1));
+        Projection projection = projection(source, OrthogonalTransform.mirrorX());
+        BudgetEnvironment environment = new BudgetEnvironment();
+        begin(projection, environment, 2L);
+        computation(projection, source, environment).step(PlacementJobTest.tickBudget());
+        assertEquals(BudgetStatus.FAILED, projection.getBudget().getStatus());
+        assertEquals(0, prices.get());
+    }
+
+    @Test
+    public void mirroredPairAcrossCellsConvergesOnTheIoDomainAndPricesOnlyTheAnchor() throws Exception {
+        java.util.concurrent.atomic.AtomicInteger prices = new java.util.concurrent.atomic.AtomicInteger();
+        pairRules(false, prices);
+        rulesScope.publish();
+        BlueprintHeader header = new BlueprintHeader(ContentId.parse("budget_test:pair"), "pair", 32, 1, 1);
+        Blueprint.Builder builder = Blueprint.builder(header);
+        for (int cell = 0; cell < 2; cell++) {
+            PaletteIdVolume.Builder ids = new PaletteIdVolume.Builder(CubicCell.VOLUME, 2);
+            for (int i = 0; i < CubicCell.VOLUME; i++) ids.append(i == (cell == 0 ? 15 : 0) ? 1 : 0);
+            builder.append(new CubicCell(new BlueprintState[] { BlueprintState.empty(), pairState(cell) }, ids.freeze()));
+        }
+        Blueprint source = builder.build();
+        Projection projection = projection(source, OrthogonalTransform.mirrorX());
+        BudgetEnvironment environment = new BudgetEnvironment();
+        begin(projection, environment, 32L);
+        IndexedBlueprint indexed = PlacementBlueprints.openBuild(projection.getQzbp(), BlueprintDecodePolicy.defaultPolicy());
+        List<club.heiqi.qz_architect.blueprint.execution.SerialCellReadPort> pumped = new ArrayList<>();
+        List<Integer> bounds = new ArrayList<>();
+        BudgetComputation computation = new BudgetComputation(projection, indexed, environment.current().rules,
+            environment, environment.current(), (port, maxReads) -> { pumped.add(port); bounds.add(maxReads); });
+        try {
+            computation.step(PlacementJobTest.tickBudget());
+            assertEquals(0L, projection.getBudget().getScannedPrefix());
+            for (int i = 0; i < 64 && projection.getBudget().getStatus() == BudgetStatus.PARTIAL; i++) {
+                runPumpedReads(pumped, bounds);
+                computation.step(PlacementJobTest.tickBudget());
+            }
+            runPumpedReads(pumped, bounds);
+            assertEquals(BudgetStatus.VALID, projection.getBudget().getStatus());
+            assertEquals(32L, projection.getBudget().getScannedPrefix());
+            assertEquals(2L, projection.getManifest().needOf(
+                club.heiqi.qz_architect.integration.minecraft.MaterialTestValues.requirement(KEY)));
+            assertEquals("完整需求只在锚点计价", 1, prices.get());
+        } finally {
+            runPumpedReads(pumped, bounds);
+            computation.cancel(); indexed.close();
+        }
+    }
+
+    @Test
     public void eagerAndIndexedHaveTheSameEffectiveTargets() throws Exception {
         byte[] bytes = IndexedBlueprintTest.encodedCells(6, BLOCK_NAME);
         Blueprint eager = PlacementBlueprints.decode(bytes);
@@ -554,6 +634,49 @@ public class BudgetComputationTest {
                 ContributionDescriptor.ExecutionDomain.OWNER_THREAD), binder.get()));
     }
 
+    private void pairRules(boolean brokenTransform, java.util.concurrent.atomic.AtomicInteger prices) {
+        club.heiqi.qz_architect.blueprint.adapter.ContentRelations relations = new club.heiqi.qz_architect.blueprint.adapter.ContentRelations() {
+            public club.heiqi.qz_architect.blueprint.model.RelativeOffset partner(club.heiqi.qz_architect.blueprint.model.BlueprintContent content) {
+                int value = pairMetadata(content);
+                return new club.heiqi.qz_architect.blueprint.model.RelativeOffset((value == 0 || value == 3) ? 1 : -1, 0, 0);
+            }
+            public club.heiqi.qz_architect.blueprint.model.RelativeOffset groupPartner(club.heiqi.qz_architect.blueprint.model.BlueprintContent content) { return partner(content); }
+            public boolean canonicalAnchor(club.heiqi.qz_architect.blueprint.model.BlueprintContent content) { return (pairMetadata(content) & 1) == 0; }
+            public boolean compatible(club.heiqi.qz_architect.blueprint.model.BlueprintContent a, club.heiqi.qz_architect.blueprint.model.BlueprintContent b) {
+                return !b.getState().isEmpty() && (pairMetadata(a) ^ pairMetadata(b)) == 1;
+            }
+        };
+        pairCapability(MinecraftContentCapabilities.RELATIONS, relations);
+        pairCapability(MinecraftContentCapabilities.TRANSFORM, (content, transform) -> {
+            int value = pairMetadata(content);
+            if (!brokenTransform && transform.equals(OrthogonalTransform.mirrorX())) value ^= 2;
+            return ConversionResult.supported(new club.heiqi.qz_architect.blueprint.model.BlueprintContent(pairState(value), content.getComponents()));
+        });
+        registerCost("pair", () -> (content, resolved) -> {
+            prices.incrementAndGet();
+            return ConversionResult.supported(relations.canonicalAnchor(content)
+                ? MaterialPrice.of(item, 0, 2, null) : MaterialPrice.free());
+        });
+    }
+
+    private <T> void pairCapability(club.heiqi.qz_architect.blueprint.adapter.Capability<T> capability, T implementation) {
+        ContentId id = ContentId.parse("budget_test:pair_" + capability.id().getPath());
+        MinecraftContributions.register(id, capability, () -> new BoundContribution<>(new ContributionDescriptor<>(
+            id, capability, ContentSelection.indexed(Collections.singletonList(ContentId.parse(BLOCK_NAME))),
+            SchemaRange.exactly(LegacyBlockStateEncoding.SCHEMA), 10, "pair",
+            ContributionDescriptor.ExecutionDomain.OWNER_THREAD), implementation));
+    }
+
+    private static int pairMetadata(club.heiqi.qz_architect.blueprint.model.BlueprintContent content) {
+        BlueprintState state = content.getState();
+        for (int i = 0; i < state.getPropertyCount(); i++) {
+            if (state.getPropertyKey(i).equals(LegacyBlockStateEncoding.LEGACY_METADATA)) return state.getPropertyValue(i).getInteger();
+        }
+        throw new AssertionError("Missing pair metadata");
+    }
+
+    private static BlueprintState pairState(int metadata) { return LegacyBlockStateEncoding.opaque(ContentId.parse(BLOCK_NAME), metadata); }
+
     private static BlueprintState state() {
         return LegacyBlockStateEncoding.opaque(ContentId.parse(BLOCK_NAME), 0);
     }
@@ -660,9 +783,13 @@ public class BudgetComputationTest {
     }
 
     private static Projection projection(Blueprint blueprint) throws IOException {
+        return projection(blueprint, OrthogonalTransform.identity());
+    }
+
+    private static Projection projection(Blueprint blueprint, OrthogonalTransform transform) throws IOException {
         ByteArrayOutputStream bytes = new ByteArrayOutputStream();
         QzbpCodec.write(blueprint, bytes);
-        return new Projection(1L, "owner", "Owner", 0, 0, 64, 0, OrthogonalTransform.identity(), null,
+        return new Projection(1L, "owner", "Owner", 0, 0, 64, 0, transform, null,
             PlacementMode.STRICT, false, bytes.toByteArray(), 0L);
     }
 

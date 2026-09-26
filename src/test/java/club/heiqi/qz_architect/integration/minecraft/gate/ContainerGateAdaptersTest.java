@@ -186,13 +186,10 @@ public class ContainerGateAdaptersTest {
     }
 
     /**
-     * 接线 + metadata 贯穿：贡献者能按 metadata 区分同一个方块，模式适配器确实问扩展点。
-     *
-     * <p>把 {@code SurvivalModeAdapter} 的调用点改回直接问 {@code VanillaContainerBlocks}，
-     * 或把 metadata 丢掉（只传 Block），本用例都会失败。</p>
+     * metadata 贯穿门控绑定；模式只消费冻结分类，不在同一作业内重读全局贡献者。
      */
     @Test
-    public void eMetadataReachesContributorsAndTheModeAdapterConsultsTheGate() {
+    public void eMetadataReachesContributorsAndTheModeAdapterUsesFrozenClassification() {
         ContainerGateAdapters.register(
             new MetadataGate("test:meta_machine", MODDED_MACHINE, MACHINE_CONTAINER_METADATA));
 
@@ -200,7 +197,10 @@ public class ContainerGateAdaptersTest {
         assertFalse("同一方块别的 metadata 不是容器（判定必须拿到 metadata）",
             ContainerGateAdapters.isContainer(MODDED_MACHINE, MACHINE_CONTAINER_METADATA + 1));
 
-        assertFalse("生存模式：受门控的格不恢复 TE（接线必须问扩展点，含第三方贡献者）",
+        assertFalse("生存模式消费绑定时冻结的容器事实",
+            SurvivalModeAdapter.INSTANCE.restoreTileEntityData(
+                MODDED_MACHINE, MACHINE_CONTAINER_METADATA, null, true));
+        assertTrue("同一个宿主也不能覆盖冻结的非容器事实",
             SurvivalModeAdapter.INSTANCE.restoreTileEntityData(
                 MODDED_MACHINE, MACHINE_CONTAINER_METADATA, null, false));
         assertTrue("生存模式：同一方块未受门控的 metadata 照常恢复 TE",
@@ -211,7 +211,7 @@ public class ContainerGateAdaptersTest {
                 MODDED_MACHINE, MACHINE_CONTAINER_METADATA, null, false));
         assertFalse("冒险模式与生存一致（委托路径也要有防线）",
             AdventureModeAdapter.INSTANCE.restoreTileEntityData(
-                MODDED_MACHINE, MACHINE_CONTAINER_METADATA, null, false));
+                MODDED_MACHINE, MACHINE_CONTAINER_METADATA, null, true));
         assertTrue("冒险模式在同一方块未受门控的 metadata 上照常恢复",
             AdventureModeAdapter.INSTANCE.restoreTileEntityData(
                 MODDED_MACHINE, MACHINE_CONTAINER_METADATA + 1, null, false));

@@ -2934,6 +2934,10 @@ public final class ServerProjectionRegistry {
         private final TargetProbePort targetProbe;
         private final MinecraftTileEntityDataAdapter tileEntityAdapter;
         private final PlacementModeAdapter modeAdapter;
+        private final club.heiqi.qz_architect.integration.minecraft.PlacementTargetResolver targetResolver;
+        // 仅保留当前工作片及相邻成对闭包；未决组结算完成后随片释放。
+        private final Map<Long, PlacementSlot> effectiveSlots = new LinkedHashMap<Long, PlacementSlot>();
+        private final Map<PlacementSlot, MaterialPrice> effectivePrices = new LinkedHashMap<PlacementSlot, MaterialPrice>();
         private final PlacementItemCostResolver itemCostResolver;
         /** 材料托管端口（每段一次差额托管，见 {@link MaterialEscrow}）。 */
         private final MaterialEscrow escrow;
@@ -3099,6 +3103,7 @@ public final class ServerProjectionRegistry {
             this.stateAdapter = stateAdapter;
             this.tileEntityAdapter = tileEntityAdapter;
             this.modeAdapter = modeAdapter;
+            this.targetResolver = new club.heiqi.qz_architect.integration.minecraft.PlacementTargetResolver(stateAdapter, tileEntityAdapter);
             this.itemCostResolver = itemCostResolver;
             this.escrow = escrow;
             this.settled = settled;
@@ -3349,6 +3354,8 @@ public final class ServerProjectionRegistry {
                 throw new IllegalStateException("Cannot release unsettled unit charges");
             }
             appliedCells.clear();
+            effectiveSlots.clear();
+            effectivePrices.clear();
             touchedColumns.clear();
             demand.clear();
             segmentRequired = new MaterialRequirements();
@@ -3552,7 +3559,6 @@ public final class ServerProjectionRegistry {
                     cellIndex++;
                     return;
                 }
-                validateTileEntityData(slot);
                 Unit unit = unitAt(index, slot, x, y, z);
                 if (unit == null) {
                     // 非锚点组员：由锚点所在段拥有并写入
@@ -3617,8 +3623,6 @@ public final class ServerProjectionRegistry {
         private boolean prepareUnit(Unit unit) throws IOException {
             if (!unitReady(unit)) return false;
             PlacementSlot anchorSlot = slot(unit.anchorIndex);
-            validateTileEntityData(anchorSlot);
-            if (unit.partnerIndex >= 0L) validateTileEntityData(slot(unit.partnerIndex));
             int ax = worldX(unit.anchorIndex);
             int ay = worldY(unit.anchorIndex);
             int az = worldZ(unit.anchorIndex);
@@ -3925,8 +3929,7 @@ public final class ServerProjectionRegistry {
                     propertyRestore.restoreProperties(x, y, z, slot.getContent()), receipt, x, y, z);
                 if (!restored.success) return restored;
                 ComponentData data = slot.getContent().getComponent(ComponentData.BLOCK_ENTITY);
-                if (data != null && modeAdapter.restoreTileEntityData(target.getBlock(), target.getMetadata(), data,
-                    classifiedContainer(slot, target))) {
+                if (data != null) {
                     MemberResult applied = acceptEffect(
                         componentApply.applyComponent(x, y, z, ComponentChange.replace(data)), receipt, x, y, z);
                     if (!applied.success) return applied;
@@ -4030,6 +4033,8 @@ public final class ServerProjectionRegistry {
                 throw new IllegalStateException("Cannot release unsettled unit charges");
             }
             appliedCells.clear();
+            effectiveSlots.clear();
+            effectivePrices.clear();
             releasedSlots += finished.cellCount();
 
             // 本片全部组已结算；按供块记账列序归还整个闭包，未来层可重新登记。
@@ -4087,11 +4092,15 @@ public final class ServerProjectionRegistry {
 
         /** 预留与首写收费共用同一安装单元价格，拒绝结果不能折成免费。 */
         private MaterialPrice unitPrice(PlacementSlot slot) throws IOException {
+            if (!modeAdapter.requiresMaterials()) return MaterialPrice.free();
+            MaterialPrice cached = effectivePrices.get(slot);
+            if (cached != null) return cached;
             club.heiqi.qz_architect.blueprint.adapter.ConversionResult<MaterialPrice> result =
                 itemCostResolver.resolve(slot.getContent(), desired(slot));
             if (result.kind() != club.heiqi.qz_architect.blueprint.adapter.ConversionResult.Kind.SUPPORTED) {
                 throw new IOException("Could not price placement unit: " + result.diagnostic(), result.cause());
             }
+            effectivePrices.put(slot, result.value());
             return result.value();
         }
 
@@ -4260,6 +4269,10 @@ public final class ServerProjectionRegistry {
                 return new Unit(index, -1L, true);
             }
             long partner = cursor.partnerDomainIndex(index);
+            PlacementSlot other = slot(partner);
+            if (!other.isSupported() || !stateAdapter.isCompatibleAssembly(slot.getContent(), other.getContent())) {
+                return new Unit(index, -1L, true);
+            }
             if (segments.compare(x, y, z, worldX(partner), worldY(partner), worldZ(partner)) > 0) return null;
             // 几何上最早的成员拥有安装权；成本与组内写入顺序始终归规范锚点。
             return group.isAnchor() ? new Unit(index, partner, false) : new Unit(partner, index, false);
@@ -4534,6 +4547,8 @@ public final class ServerProjectionRegistry {
                 lifecycle.releaseResponsibility("build-reservations");
                 if (!releaseDefinition()) return false;
                 chunks.releaseAll();
+                effectiveSlots.clear();
+                effectivePrices.clear();
                 lifecycle.releaseResponsibility("build-window");
                 return lifecycle.state().responsibilities().isEmpty();
             } catch (RuntimeException | LinkageError failure) {
@@ -4611,10 +4626,7 @@ public final class ServerProjectionRegistry {
         }
 
         private String describeExpected(PlacementSlot slot, ResolvedBlockState target, ComponentData data) throws IOException {
-            boolean restore = data != null
-                && modeAdapter.restoreTileEntityData(target.getBlock(), target.getMetadata(), data,
-                    classifiedContainer(slot, target));
-            return worldBridge.describeExpected(target, data, restore);
+            return worldBridge.describeExpected(target, data, data != null);
         }
 
         /** 段级子相位 → 观测阶段（显式表；{@code DONE} 不是可观测阶段）。 */
@@ -4651,10 +4663,6 @@ public final class ServerProjectionRegistry {
             return result;
         }
 
-        private boolean classifiedContainer(PlacementSlot slot, ResolvedBlockState target) {
-            return prepared(slot).isContainer();
-        }
-
         private boolean matchesDesired(PlacementSlot slot, int x, int y, int z, boolean exactTileEntity) {
             worldBridge.clearObservation();
             refundVerdict = "effective-target-readback@" + x + "," + y + "," + z;
@@ -4662,13 +4670,11 @@ public final class ServerProjectionRegistry {
             if (!projection.isForce() && targetState.isEmpty()) {
                 return worldObservation.isEmpty(x, y, z);
             }
-            ComponentData data = slot.getContent().getComponent(ComponentData.BLOCK_ENTITY);
-            ResolvedBlockState target = desired(slot);
-            boolean exact = exactTileEntity
-                && modeAdapter.restoreTileEntityData(target.getBlock(), target.getMetadata(), data,
-                    classifiedContainer(slot, target));
-            return targetProbe.probeTarget(x, y, z, slot.getContent(), exact
-                ? TargetProbePort.Comparison.EXACT_COMPONENT : TargetProbePort.Comparison.COMPONENT_PRESENCE);
+            TargetProbePort.Comparison comparison = slot.getComparison();
+            if (!exactTileEntity && comparison == TargetProbePort.Comparison.EXACT_COMPONENT) {
+                comparison = TargetProbePort.Comparison.COMPONENT_PRESENCE;
+            }
+            return targetProbe.probeTarget(x, y, z, slot.getContent(), comparison);
         }
 
         private int worldX(long index) {
@@ -4739,24 +4745,24 @@ public final class ServerProjectionRegistry {
         }
 
         private PlacementSlot slot(long index) {
+            PlacementSlot cached = effectiveSlots.get(index);
+            if (cached != null) return cached;
             try {
-                return cursor.get(index);
-            } catch (IOException failure) {
-                throw new IllegalStateException("Could not transform blueprint placement state", failure);
-            }
-        }
-
-        private void validateTileEntityData(PlacementSlot slot) {
-            try {
-                for (ComponentData component : slot.getContent().getComponents()) {
-                    if (!MinecraftTileEntityDataAdapter.supports(component)) {
-                        throw new IllegalArgumentException("Unsupported component: " + component.getId());
+                PlacementSlot source = cursor.get(index);
+                PlacementSlot result = source;
+                if (source.isSupported() && purpose != Purpose.REMOVE) {
+                    club.heiqi.qz_architect.blueprint.adapter.ConversionResult<club.heiqi.qz_architect.blueprint.placement.EffectivePlacementTarget> prepared =
+                        targetResolver.prepare(source.getContent(), modeAdapter);
+                    if (prepared.kind() == club.heiqi.qz_architect.blueprint.adapter.ConversionResult.Kind.FAILED) {
+                        throw new IOException("Could not prepare placement target: " + prepared.diagnostic(), prepared.cause());
                     }
+                    result = prepared.kind() == club.heiqi.qz_architect.blueprint.adapter.ConversionResult.Kind.SUPPORTED
+                        ? PlacementSlot.effective(prepared.value()) : PlacementSlot.unsupported();
                 }
-                ComponentData data = slot.getContent().getComponent(ComponentData.BLOCK_ENTITY);
-                PlacementTileEntityValidation.validate(tileEntityAdapter, desired(slot), data);
+                effectiveSlots.put(index, result);
+                return result;
             } catch (IOException failure) {
-                throw new IllegalArgumentException("Blueprint TileEntity NBT is invalid", failure);
+                throw new IllegalStateException("Could not prepare blueprint placement target", failure);
             }
         }
     }

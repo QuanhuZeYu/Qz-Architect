@@ -32,8 +32,8 @@ import club.heiqi.qz_architect.integration.minecraft.MaterialPrice;
 /**
  * 与 BUILD 生命周期独立的全域预算任务；片提交同时推进贡献表和规范源序前缀。
  *
- * <p>不使用放置游标的组完整性筛选，不读取世界、权限或模式供料。每格只问“必须放时”的同源成本，
- * 包括原有免费上半/无物品形态规则；不可解释格使本世代 FAILED，绝不 skip 后发布完整预算。
+ * <p>与 BUILD 共用组闭合判据，固定生存有效目标；组内所有成员预检后只在锚点计完整需求。
+ * 不读取世界、权限或玩家供料；不可解释格使本世代 FAILED，绝不 skip 后发布完整预算。
  * 取消位与 Projection 的世代/前缀共同拒绝删除、接管或规则失效后的迟到提交。</p>
  */
 final class BudgetComputation {
@@ -48,7 +48,9 @@ final class BudgetComputation {
     private final OrthogonalTransform transform;
     private final BlueprintStateCursor cursor;
     private final MinecraftContentRules states;
-    private final MinecraftTileEntityDataAdapter tileEntities;
+    private final club.heiqi.qz_architect.blueprint.model.BlueprintHeader sourceHeader;
+    private final club.heiqi.qz_architect.integration.minecraft.PlacementAssemblyRules assemblies;
+    private final club.heiqi.qz_architect.integration.minecraft.PlacementTargetResolver targets;
     private final BudgetEnvironment environment;
     private final BudgetEnvironment.Snapshot snapshot;
     private final long generation;
@@ -87,7 +89,9 @@ final class BudgetComputation {
         this.plan = new CaptureWorkPlan(blueprint.getHeader());
         BlueprintStateCursor checked = new BlueprintStateCursor(blueprint);
         this.states = states;
-        this.tileEntities = states.components();
+        this.sourceHeader = blueprint.getHeader();
+        this.assemblies = new club.heiqi.qz_architect.integration.minecraft.PlacementAssemblyRules(states);
+        this.targets = new club.heiqi.qz_architect.integration.minecraft.PlacementTargetResolver(states);
         this.environment = environment;
         this.snapshot = snapshot;
         this.generation = projection.getBudget().getGeneration();
@@ -104,6 +108,56 @@ final class BudgetComputation {
             // 内存来源直接读取（§6.7）：没有定位 IO 与解码抢跑的余地，不建预取。
             this.cursor = new BlueprintStateCursor(blueprint);
         }
+    }
+
+    /** null 只表示伙伴尚未就绪；安全、转换与计价错误均保留 cause 向任务失败通道传播。 */
+    private MaterialPrice priceAt(BlueprintContent source, long x, long y, long z) throws IOException {
+        if (source.getState().isEmpty()) return MaterialPrice.free();
+        BlueprintContent transformed = supported(assemblies.transform(source, transform), "transform budget member");
+        club.heiqi.qz_architect.blueprint.model.RelativeOffset offset = states.relations(source).partner(source);
+        BlueprintContent transformedPartner = null;
+        if (offset != null) {
+            long px = Math.addExact(x, offset.x()), py = Math.addExact(y, offset.y()), pz = Math.addExact(z, offset.z());
+            if (px < 0 || py < 0 || pz < 0 || px >= sourceHeader.getSizeX()
+                || py >= sourceHeader.getSizeY() || pz >= sourceHeader.getSizeZ()) {
+                throw new IOException("Budget assembly partner is outside the blueprint at " + x + "," + y + "," + z);
+            }
+            BlueprintContent partner = companionContent(px, py, pz);
+            if (partner == null) return null;
+            transformedPartner = supported(assemblies.transform(partner, transform), "transform budget partner");
+            if (!assemblies.completePair(source, partner) || !assemblies.completePair(transformed, transformedPartner)) {
+                throw new IOException("Budget assembly is incomplete or incompatible at " + x + "," + y + "," + z);
+            }
+        }
+        BlueprintContent effective = supported(targets.prepareMaterialBudget(transformed), "prepare budget target").getContent();
+        if (transformedPartner != null) {
+            BlueprintContent partner = supported(targets.prepareMaterialBudget(transformedPartner), "prepare budget partner").getContent();
+            if (!assemblies.completePair(effective, partner)) throw new IOException("Effective budget assembly is incompatible");
+        }
+        // 组需求由规范锚点提供；每个成员仍独立过完整的安全、恢复和模式准备校验。
+        if (!assemblies.providesGroupPrice(effective)) return MaterialPrice.free();
+        ResolvedBlockState resolved = states.resolve(effective);
+        if (resolved == null) throw new IOException("Unresolved effective budget target");
+        return supported(states.cost(effective, resolved), "price effective budget target");
+    }
+
+    private BlueprintContent companionContent(long x, long y, long z) throws IOException {
+        if (feed == null) return cursor.getContent(x, y, z);
+        long linearIndex = Math.addExact(x, Math.multiplyExact(sourceHeader.getSizeX(),
+            Math.addExact(z, Math.multiplyExact(y, sourceHeader.getSizeZ()))));
+        long cellIndex = cursor.cellIndexOf(linearIndex);
+        if (!feed.requestCompanion(cellIndex)) return null;
+        club.heiqi.qz_architect.blueprint.model.CubicCell cell = feed.getCompanion(cellIndex);
+        int cx = (int) (x % 16), cy = (int) (y % 16), cz = (int) (z % 16);
+        return new BlueprintContent(cell.getState(cx, cy, cz), cell.getComponents(
+            club.heiqi.qz_architect.blueprint.model.CubicCell.localIndex(cx, cy, cz)));
+    }
+
+    private static <T> T supported(ConversionResult<T> result, String operation) throws IOException {
+        if (result.kind() != ConversionResult.Kind.SUPPORTED) {
+            throw new IOException("Could not " + operation + ": " + result.diagnostic(), result.cause());
+        }
+        return result.value();
     }
 
     Projection projection() {
@@ -266,24 +320,9 @@ final class BudgetComputation {
                 long localZ = cellSlice.minZ() + scan.offset / cellDx % cellDz;
                 long localY = cellSlice.minY() + scan.offset / (cellDx * cellDz);
                 BlueprintContent sourceContent = cursor.getContent(localX, localY, localZ);
-                ComponentData sourceData = sourceContent.getComponent(ComponentData.BLOCK_ENTITY);
-                // 变换头颅等实现也会解码 NBT，原始与变换后 payload 都经过运行态限额。
-                PlacementTileEntityValidation.validatePayload(tileEntities, sourceData);
-                ConversionResult<BlueprintContent> transformed = states.transform(sourceContent,
-                    transform);
-                if (transformed.kind() != ConversionResult.Kind.SUPPORTED) {
-                    throw new IOException("Unsupported budget state at source index " + next);
-                }
-                ResolvedBlockState state = states.resolve(transformed.value());
-                if (state == null) {
-                    throw new IOException("Unresolved budget state at source index " + next);
-                }
-                PlacementTileEntityValidation.validate(tileEntities, state, transformed.value().getComponent(ComponentData.BLOCK_ENTITY));
-                ConversionResult<MaterialPrice> price = states.cost(transformed.value(), state);
-                if (price.kind() != ConversionResult.Kind.SUPPORTED) {
-                    throw new IOException("Could not price budget state at source index " + next + ": " + price.diagnostic(), price.cause());
-                }
-                for (Map.Entry<MaterialRequirement, Long> item : price.value().requirements().entrySet()) {
+                MaterialPrice price = priceAt(sourceContent, localX, localY, localZ);
+                if (price == null) break; // 伙伴仍在同一串行 IO 端口读取；当前格不提交、不计价。
+                for (Map.Entry<MaterialRequirement, Long> item : price.requirements().entrySet()) {
                     MaterialRequirement key = item.getKey();
                     contribution.put(key, Math.addExact(contribution.getOrDefault(key, 0L), item.getValue()));
                 }

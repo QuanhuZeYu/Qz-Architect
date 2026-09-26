@@ -46,6 +46,11 @@ public final class CellPrefetchFeed implements CellSource, AutoCloseable {
     /** 就绪缓存（owner 域）：按位完成的结果；消费单调，{@link #getCell} 顺带淘汰更早的位。 */
     private final Map<Long, ReadResult<CubicCell>> ready = new LinkedHashMap<Long, ReadResult<CubicCell>>();
     private CellReadSequence sequence;
+    // 随机伙伴只占一个独立槽；仍由同一串行端口读，回执不受顺序预取高水位阻塞。
+    private final OwnerMailbox companionMailbox = new OwnerMailbox();
+    private long companionIndex = -1L;
+    private PendingRead companionRead;
+    private ReadResult<CubicCell> companionResult;
     private boolean started;
     private boolean closed;
 
@@ -138,7 +143,7 @@ public final class CellPrefetchFeed implements CellSource, AutoCloseable {
      * 节流不会饿死消费者（窗口 ≥ 1 时消费位自身不占窗口，留一格给重读）。</p>
      */
     public int drainReady() {
-        int drained = 0;
+        int drained = companionMailbox.drain(1);
         while (ready.size() <= window) {
             int ran = mailbox.drain(1);
             if (ran == 0) {
@@ -154,6 +159,34 @@ public final class CellPrefetchFeed implements CellSource, AutoCloseable {
      */
     public boolean isCellReady(long cellIndex) {
         return ready.containsKey(cellIndex);
+    }
+
+    /**
+     * 请求一个伙伴 cell；返回其是否已就绪，绝不在 owner 同步读取。
+     * 同时只允许一个未完成请求；完成后切换索引即释放旧伙伴。伙伴消费不移动顺序预取位。
+     */
+    public boolean requestCompanion(long cellIndex) {
+        if (!started || closed) throw new IllegalStateException("Prefetch feed is not active");
+        if (cellIndex < 0 || cellIndex >= getCellCount()) throw new IndexOutOfBoundsException("Cell " + cellIndex);
+        if (ready.containsKey(cellIndex)) return true;
+        if (companionIndex == cellIndex) return companionResult != null;
+        if (companionRead != null && companionResult == null) {
+            throw new IllegalStateException("Another companion read is pending");
+        }
+        companionIndex = cellIndex;
+        companionResult = null;
+        companionRead = port.request(cellIndex, companionMailbox, result -> {
+            if (!closed) companionResult = result;
+        });
+        return false;
+    }
+
+    /** 只消费已请求的伙伴，不淘汰当前或更早的顺序消费位。 */
+    public CubicCell getCompanion(long cellIndex) throws IOException {
+        if (closed) throw new IllegalStateException("Prefetch feed is closed");
+        ReadResult<CubicCell> result = ready.get(cellIndex);
+        if (result == null && companionIndex == cellIndex) result = companionResult;
+        return readResult(cellIndex, result);
     }
 
     /** {@inheritDoc} */
@@ -178,10 +211,13 @@ public final class CellPrefetchFeed implements CellSource, AutoCloseable {
             throw new IllegalStateException("Prefetch feed is closed");
         }
         ReadResult<CubicCell> result = ready.get(cellIndex);
-        if (result == null) {
-            throw new IllegalStateException("Cell " + cellIndex + " is not prefetched yet");
-        }
+        if (result == null) throw new IllegalStateException("Cell " + cellIndex + " is not prefetched yet");
         evictBelow(cellIndex);
+        return readResult(cellIndex, result);
+    }
+
+    private static CubicCell readResult(long cellIndex, ReadResult<CubicCell> result) throws IOException {
+        if (result == null) throw new IllegalStateException("Cell " + cellIndex + " is not prefetched yet");
         if (result.kind() == ReadResult.Kind.SUCCEEDED) {
             return result.value();
         }
@@ -200,6 +236,7 @@ public final class CellPrefetchFeed implements CellSource, AutoCloseable {
 
     /** 请求取消：停止预取并取消在途读取（请求语义）；就绪缓存保留（已交付的值仍可消费）。幂等。 */
     public void cancel() {
+        if (companionRead != null) companionRead.cancel();
         if (sequence != null) {
             sequence.cancel();
         }
@@ -235,6 +272,10 @@ public final class CellPrefetchFeed implements CellSource, AutoCloseable {
             throw new IOException("Could not return the source lease", failure);
         }
         closed = true;
+        ready.clear();
+        companionResult = null;
+        companionRead = null;
+        companionMailbox.drain(1);
     }
 
     /** 单调消费契约下淘汰更早的位；回退访问因此按未就绪拒绝（见类注释）。 */

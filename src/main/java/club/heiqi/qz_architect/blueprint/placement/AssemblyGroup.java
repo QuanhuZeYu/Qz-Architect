@@ -3,12 +3,11 @@ package club.heiqi.qz_architect.blueprint.placement;
 /**
  * 有限装配组的<b>纯数据描述</b>：一个格在目标局部坐标下相对其唯一伙伴的偏移，以及它是不是该组的规范锚点。
  *
- * <p><b>为什么只有两个成员</b>：门 / 双层植物 / 床都是<b>一对</b>方块（{@code groupSpanColumns &isin; {1, 2}}）；
- * 2B 只收这三种显式 kind（Q14：<b>不得</b>以 {@code compositePartnerOffset != null} 为收组判据——那会把
- * 必然整组失败的活塞也收进来），活塞支持留 2D。核心不知道 MC 类型：偏移与锚点判据都由平台侧折进
- * {@link PlacementGroupSource} 的实现。</p>
+ * <p>只表达明确的一对成员；内容贡献者通过 {@link PlacementGroupSource} 给出偏移与锚点，
+ * 核心不识别 Minecraft 类型，也不将普通邻接或支撑关系扩大成组。
+ * 原版门、双层植物、床和稳定伸出活塞均可由同一契约表达。</p>
  *
- * <p><b>规范锚点</b>是成本所有者与写入顺序的第一个：下半 / 脚部（{@code metadata & 8 == 0}）那一半。
+ * <p><b>规范锚点</b>是成本所有者与写入顺序的第一个：下半 / 脚部 / 活塞基座等由内容规则指定的成员。
  * 组的价格只在锚点上收一次。</p>
  */
 public final class AssemblyGroup {

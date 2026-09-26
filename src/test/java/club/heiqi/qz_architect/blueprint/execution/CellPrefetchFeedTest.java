@@ -32,6 +32,36 @@ public class CellPrefetchFeedTest {
     private static final ExecutionBudget ONCE_PER_CALL = () -> true;
 
     @Test
+    public void companionReadsCrossTheWindowWithoutAdvancingConsumption() throws Exception {
+        byte[] bytes = IndexedBlueprintTest.encodedCells(20);
+        Blueprint eager = QzbpCodec.read(new ByteArrayInputStream(bytes), BlueprintDecodePolicy.defaultPolicy());
+        IndexedBlueprint lease = validated(bytes);
+        CellPrefetchFeed feed = new CellPrefetchFeed(lease, lease, 2, new OwnerMailbox());
+        feed.start();
+        // 先填满就绪窗口；伙伴回执不能被顺序预取的背压饿死。
+        for (int i = 0; i < 4; i++) { feed.advance(ONCE_PER_CALL); feed.drainReady(); }
+        assertFalse(feed.requestCompanion(19L));
+        for (int i = 0; i < 8 && !feed.requestCompanion(19L); i++) {
+            feed.advance(ONCE_PER_CALL); feed.drainReady();
+        }
+        assertTrue(feed.requestCompanion(19L));
+        assertEquals(eager.getCell(19L), feed.getCompanion(19L));
+        assertEquals(eager.getCell(0L), feed.getCell(0L));
+        // 伙伴读取不淘汰当前消费位，也不能让整份来源驻留。
+        assertFalse(feed.isCellReady(10L));
+        for (long index = 1L; index < 20L; index++) {
+            while (!feed.isCellReady(index)) { feed.advance(ONCE_PER_CALL); feed.drainReady(); }
+            feed.getCell(index);
+        }
+        assertFalse(feed.requestCompanion(0L));
+        feed.advance(ONCE_PER_CALL); feed.drainReady();
+        assertTrue(feed.requestCompanion(0L));
+        assertEquals(eager.getCell(0L), feed.getCompanion(0L));
+        feed.close();
+        assertThrows(IllegalStateException.class, () -> feed.requestCompanion(1L));
+    }
+
+    @Test
     public void prefetchedCellsMatchDirectReadsInMonotonicOrder() throws Exception {
         byte[] qzbp = IndexedBlueprintTest.encodedCells(5);
         Blueprint eager = QzbpCodec.read(new ByteArrayInputStream(qzbp), BlueprintDecodePolicy.defaultPolicy());

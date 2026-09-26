@@ -162,7 +162,7 @@ public final class MinecraftPlacementWorldBridge implements PlacementObservation
         if (target == null) throw new IllegalArgumentException("Unsupported placement target");
         return comparison == Comparison.STATE_BEFORE_WRITE ? matchesStateBeforeWrite(x, y, z, target)
             : matches(x, y, z, target, content.getComponent(ComponentData.BLOCK_ENTITY),
-                comparison == Comparison.EXACT_COMPONENT);
+                comparison);
     }
 
     /** APPLY 的事前比较保留两次读取；不与有效目标比较的短路规则混用。 */
@@ -176,7 +176,7 @@ public final class MinecraftPlacementWorldBridge implements PlacementObservation
     }
 
     /** 门控后的比较方式由作业传入；方块不同时不补读 metadata，metadata 不同时不读 TE。 */
-    private boolean matches(int x, int y, int z, ResolvedBlockState target, ComponentData data, boolean exactTileEntity) {
+    private boolean matches(int x, int y, int z, ResolvedBlockState target, ComponentData data, Comparison comparison) {
         Block block = world.getBlock(x, y, z);
         observedBlock = block;
         if (block != target.getBlock()) return false;
@@ -184,8 +184,9 @@ public final class MinecraftPlacementWorldBridge implements PlacementObservation
         observedMetadata = metadata;
         observedMetadataKnown = true;
         return metadata == target.getMetadata()
-            && (exactTileEntity ? matchesTileEntity(x, y, z, data)
-                : (world.getTileEntity(x, y, z) != null) == (data != null));
+            && (comparison == Comparison.EXACT_COMPONENT ? matchesTileEntity(x, y, z, data)
+                : (world.getTileEntity(x, y, z) != null) == (comparison == Comparison.HOST_COMPONENT_PRESENCE
+                    ? target.getBlock().hasTileEntity(target.getMetadata()) : data != null));
     }
 
     @Override

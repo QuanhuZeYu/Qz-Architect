@@ -38,7 +38,12 @@ public final class SerialCellReadPort implements CellReadPort {
 
     @Override
     public PendingRead request(long cellIndex, ReadCompletion<CubicCell> completion) {
-        ReadTicket<CubicCell> ticket = new ReadTicket<CubicCell>(mailbox, completion);
+        return request(cellIndex, mailbox, completion);
+    }
+
+    // 共用串行读取所有者；独立消费窗口使用自己的 owner 邮箱，避免一种背压饿死另一种读取。
+    PendingRead request(long cellIndex, OwnerMailbox delivery, ReadCompletion<CubicCell> completion) {
+        ReadTicket<CubicCell> ticket = new ReadTicket<CubicCell>(delivery, completion);
         if (cellIndex < 0 || cellIndex >= cellCount) {
             ticket.fail(new IndexOutOfBoundsException("Cell " + cellIndex));
             return ticket;

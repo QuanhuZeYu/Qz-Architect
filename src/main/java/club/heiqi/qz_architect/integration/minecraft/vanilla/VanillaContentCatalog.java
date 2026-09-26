@@ -37,6 +37,8 @@ public final class VanillaContentCatalog {
             if (attachment != null) rule = attachment;
             VanillaStateRule rail = RailFamily.ruleFor(entry.getKey());
             if (rail != null) rule = rail;
+            VanillaStateRule paired = PairedStructureFamily.ruleFor(entry.getKey());
+            if (paired != null) rule = paired;
             definitions.add(rule == null ? VanillaContentDefinition.pending(entry.getKey(), entry.getValue())
                 : VanillaContentDefinition.withStates(entry.getKey(), entry.getValue(), rule, materials, trusted));
         }

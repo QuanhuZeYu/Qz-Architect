@@ -144,6 +144,49 @@ public class PlacementJobTest {
         if (rulesScope != null) rulesScope.close();
     }
 
+    @Test
+    public void creativeBuildDoesNotRequireAConvertibleItem() throws Exception {
+        ShellWorld world = world(0, new File("."));
+        ShellPlayer player = player(server("tester"), world, "tester", 0);
+        ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
+        Projection projection = forcedProjection();
+        jobCostResolver = CostSeamTestBridge.resolverWithLookup((block, metadata) -> {
+            throw new AssertionError("创造 BUILD 不得计价");
+        });
+        BuildJob job = job(player, world, projection, new FakeCursor(1, 1, 1, true),
+            content -> new ResolvedBlockState(SHELL_BLOCK, 0),
+            club.heiqi.qz_architect.integration.minecraft.CreativeModeAdapter.INSTANCE);
+        try {
+            drive(job, 64);
+            assertTrue(isDone(job));
+            assertEquals(Status.SUCCESS, recorder.status);
+            assertEquals(1L, job.counters().getPlaced());
+            assertEquals(0L, job.counters().getCharged());
+        } finally { job.releaseResources(); }
+    }
+
+    @Test
+    public void workingSliceFreezesModeDecisionAndUnitPrice() throws Exception {
+        ShellWorld world = world(0, new File("."));
+        ShellPlayer player = player(server("tester"), world, "tester", 0);
+        ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
+        int[] prices = { 0 };
+        Item item = new Item().setUnlocalizedName("test:frozen_price");
+        jobCostResolver = CostSeamTestBridge.resolverWithLookup((block, metadata) -> {
+            prices[0]++;
+            return item;
+        });
+        RecordingModeAdapter mode = new RecordingModeAdapter();
+        BuildJob job = job(player, world, forcedProjection(), new FakeCursor(1, 1, 1, true),
+            content -> new ResolvedBlockState(SHELL_BLOCK, 0), mode);
+        try {
+            drive(job, 64);
+            assertEquals(Status.SUCCESS, recorder.status);
+            assertEquals("匹配、预留和写入共用有效目标", 1, mode.restoreCalls);
+            assertEquals("预留和首写使用同一价格", 1, prices[0]);
+        } finally { job.releaseResources(); }
+    }
+
     /** 缺列等待不能推进游标；恢复后必须检查原格，不匹配内容零写零供料。 */
     @Test
     public void removalRetriesUnloadedCellAndPreservesMismatchedWorld() throws Exception {
@@ -283,7 +326,26 @@ public class PlacementJobTest {
         assertFalse(world.blocks.containsKey("3,64,0"));
     }
 
-    /** 搬迁逐格比较不能扩大活世界读取范围，精确与仅检查 TE 存在的分支都应短路。 */
+    @Test
+    public void omittedComponentPresenceFollowsTheHostBlockInsteadOfTheEmptyPayload() throws Exception {
+        ShellWorld world = world(0, new File("."));
+        ShellBlock container = shell(ShellBlock.class); container.hasTile = true;
+        ResolvedBlockState target = new ResolvedBlockState(container, 0);
+        BlueprintContent content = new FakeCursor(1, 1, 1, true).get(0).getContent();
+        MinecraftPlacementWorldBridge bridge = new MinecraftPlacementWorldBridge(
+            world, state -> target, new MinecraftTileEntityDataAdapter(), FAKE_IDENTITY);
+        world.blocks.put("0,64,0", container);
+        assertFalse("缺少宿主应有的实体必须不匹配", bridge.probeTarget(0, 64, 0, content, TargetProbePort.Comparison.HOST_COMPONENT_PRESENCE));
+        world.tileEntity = new TileEntity();
+        assertTrue("省略 payload 仍应接受默认实体", bridge.probeTarget(0, 64, 0, content, TargetProbePort.Comparison.HOST_COMPONENT_PRESENCE));
+        assertFalse(bridge.probeTarget(0, 64, 0, content, TargetProbePort.Comparison.COMPONENT_PRESENCE));
+        container.hasTile = false;
+        assertFalse("不带实体的宿主不能接受多余实体", bridge.probeTarget(0, 64, 0, content, TargetProbePort.Comparison.HOST_COMPONENT_PRESENCE));
+        world.tileEntity = null;
+        assertTrue(bridge.probeTarget(0, 64, 0, content, TargetProbePort.Comparison.HOST_COMPONENT_PRESENCE));
+    }
+
+    /** 搬迁逐格比较不能扩大活世界读取范围，所有组件比较分支都应短路。 */
     @Test
     public void placementWorldBridgeShortCircuitsUnreadWorldFields() throws Exception {
         ShellWorld world = world(0, new File("."));
@@ -292,12 +354,14 @@ public class PlacementJobTest {
             world, state -> target, new MinecraftTileEntityDataAdapter(), FAKE_IDENTITY);
         Block other = shell(ShellBlock.class);
         world.tileEntityReadFailure = new AssertionError("状态不匹配时不得读取 TE");
-        for (boolean exact : new boolean[] { false, true }) {
+        for (TargetProbePort.Comparison comparison : new TargetProbePort.Comparison[] {
+            TargetProbePort.Comparison.EXACT_COMPONENT, TargetProbePort.Comparison.COMPONENT_PRESENCE,
+            TargetProbePort.Comparison.HOST_COMPONENT_PRESENCE }) {
             world.blocks.put("0,64,0", other);
             world.forbidMetadataRead = true;
             bridge.clearObservation();
             assertFalse(bridge.probeTarget(0, 64, 0, new FakeCursor(1, 1, 1, true).get(0).getContent(),
-                exact ? TargetProbePort.Comparison.EXACT_COMPONENT : TargetProbePort.Comparison.COMPONENT_PRESENCE));
+                comparison));
             assertSame(other, bridge.observedBlock());
             assertFalse("短路时不得声称已经读取 metadata", bridge.observedMetadataKnown());
 
@@ -306,7 +370,7 @@ public class PlacementJobTest {
             world.metadata.put("0,64,0", Integer.valueOf(0));
             bridge.clearObservation();
             assertFalse(bridge.probeTarget(0, 64, 0, new FakeCursor(1, 1, 1, true).get(0).getContent(),
-                exact ? TargetProbePort.Comparison.EXACT_COMPONENT : TargetProbePort.Comparison.COMPONENT_PRESENCE));
+                comparison));
             assertSame(SHELL_BLOCK, bridge.observedBlock());
             assertTrue(bridge.observedMetadataKnown());
             assertEquals(0, bridge.observedMetadata());
@@ -1403,6 +1467,33 @@ public class PlacementJobTest {
         assertEquals("整组两格都即时确认安装成功", 2L,
             ((Number) readField(job, "placedBlocks")).longValue());
         jobCostResolver = CostSeamTestBridge.resolverWithItem(null);
+        job.releaseResources();
+    }
+
+    /** 模式准备之后必须再次问关系能力；源组完整不能授权破坏后的有效目标。 */
+    @Test
+    public void effectivePairConflictPreventsEveryPriceAndWorldWrite() throws Exception {
+        ShellWorld world = world(0, Files.createTempDirectory("effective-pair-conflict-").toFile());
+        ShellPlayer player = player(server("tester"), world, "tester", 0);
+        ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
+        GroupCursor groups = new GroupCursor(1, 1, 32)
+            .member(15L, 0, 0, 1, true).member(16L, 0, 0, -1, false);
+        int[] checks = { 0 };
+        jobCostResolver = CostSeamTestBridge.resolverWithLookup((block, metadata) -> {
+            throw new AssertionError("失配组不得计价");
+        });
+        BuildJob job = job(player, world, groupProjection(), groups, new PlacementStateResolver() {
+            public ResolvedBlockState resolve(BlueprintContent content) { return new ResolvedBlockState(SHELL_BLOCK, 0); }
+            public boolean isCompatibleAssembly(BlueprintContent first, BlueprintContent second) {
+                checks[0]++;
+                return false;
+            }
+        }, new RecordingModeAdapter());
+        drive(job, 256);
+        assertTrue(checks[0] > 0);
+        assertEquals(Status.UNSUPPORTED_TRANSFORM, recorder.status);
+        assertTrue(world.blocks.isEmpty());
+        assertEquals(0L, job.counters().getCharged());
         job.releaseResources();
     }
 
@@ -2939,6 +3030,7 @@ public class PlacementJobTest {
      */
     private static final class RecordingModeAdapter implements PlacementModeAdapter {
 
+        private int restoreCalls;
         private int escrowCalls;
         private long lastRequestedTotal;
         /** 所有 escrow 调用携带的需求件数之和（多段时逐段累加；末次调用可能只带空需求）。 */
@@ -2981,6 +3073,7 @@ public class PlacementJobTest {
 
         @Override
         public boolean restoreTileEntityData(Block block, int metadata, ComponentData tileEntityData, boolean classifiedContainer) {
+            restoreCalls++;
             return true;
         }
 
@@ -3038,6 +3131,7 @@ public class PlacementJobTest {
     // ------------------------------------------------------------------ 空壳
 
     public static final class ShellBlock extends Block {
+        private boolean hasTile;
 
         private ShellBlock() {
             super(null);
@@ -3045,7 +3139,7 @@ public class PlacementJobTest {
 
         @Override
         public boolean hasTileEntity(int metadata) {
-            return false;
+            return hasTile;
         }
     }
 
@@ -3076,6 +3170,7 @@ public class PlacementJobTest {
         private Runnable onBlockAccess;
         /** 读实体要抛的异常；null 表示正常返回 null（诊断故障面：Exception 与 Error 都要能压）。 */
         private Throwable tileEntityReadFailure;
+        private TileEntity tileEntity;
         /** 写入顺序（"锚点先写"这类顺序判据靠它；null 时只记账不记序）。 */
         private java.util.List<String> writeOrder;
         private Set<String> notifications;
@@ -3133,7 +3228,7 @@ public class PlacementJobTest {
             if (tileEntityReadFailure != null) {
                 throw (RuntimeException) tileEntityReadFailure;
             }
-            return null;
+            return tileEntity;
         }
 
         @Override

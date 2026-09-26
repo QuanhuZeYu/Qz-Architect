@@ -38,6 +38,10 @@ public final class CostSeamTestBridge {
         return new PlacementItemCostResolver((block, metadata) -> item);
     }
 
+    public static PlacementItemCostResolver resolverWithLookup(java.util.function.BiFunction<Block, Integer, Item> lookup) {
+        return new PlacementItemCostResolver((block, metadata) -> lookup.apply(block, metadata));
+    }
+
     /** @see PlacementItemCostResolver#tileEntityNbtForCost(Block, int, ComponentData) */
     public static NBTTagCompound tileEntityNbtForCost(Block block, int metadata, ComponentData data)
         throws IOException {

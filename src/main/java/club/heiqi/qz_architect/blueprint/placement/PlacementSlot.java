@@ -8,7 +8,16 @@ import club.heiqi.qz_architect.blueprint.model.BlueprintState;
 public final class PlacementSlot {
     private static final PlacementSlot UNSUPPORTED = new PlacementSlot(null);
     private final BlueprintContent content;
-    private PlacementSlot(BlueprintContent content) { this.content = content; }
+    private final TargetProbePort.Comparison comparison;
+    private PlacementSlot(BlueprintContent content) { this(content, TargetProbePort.Comparison.EXACT_COMPONENT); }
+    private PlacementSlot(BlueprintContent content, TargetProbePort.Comparison comparison) {
+        this.content = content;
+        this.comparison = comparison;
+    }
+    public static PlacementSlot effective(EffectivePlacementTarget target) {
+        return new PlacementSlot(target.getContent(), target.getComparison());
+    }
+    public TargetProbePort.Comparison getComparison() { return comparison; }
     public static PlacementSlot supported(BlueprintContent content) {
         return new PlacementSlot(Objects.requireNonNull(content, "content"));
     }

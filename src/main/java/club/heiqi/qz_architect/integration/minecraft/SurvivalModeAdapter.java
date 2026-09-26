@@ -57,9 +57,8 @@ public final class SurvivalModeAdapter implements PlacementModeAdapter {
 
     @Override
     public boolean restoreTileEntityData(Block block, int metadata, ComponentData tileEntityData, boolean classifiedContainer) {
-        // 生存模式不克隆容器内容，沿用容器门控扩展点（含第三方模组容器）。
-        return !classifiedContainer && !club.heiqi.qz_architect.integration.minecraft.gate.ContainerGateAdapters
-            .isContainer(block, metadata);
+        // 分类已由本次作业的冻结贡献快照给出，不在这里热读全局注册表。
+        return !classifiedContainer;
     }
 
     @Override

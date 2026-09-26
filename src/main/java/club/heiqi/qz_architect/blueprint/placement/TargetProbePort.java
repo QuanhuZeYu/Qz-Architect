@@ -9,6 +9,8 @@ public interface TargetProbePort {
         STATE_BEFORE_WRITE,
         /** 状态匹配后只比较组件是否存在。 */
         COMPONENT_PRESENCE,
+        /** 状态匹配后按宿主是否应有组件判断；省略组件不等于世界中必须没有组件。 */
+        HOST_COMPONENT_PRESENCE,
         /** 状态匹配后按宿主规范比较完整组件。 */
         EXACT_COMPONENT
     }

@@ -23,6 +23,7 @@ public final class TransformedPlacementCursor implements PlacementCursorSource, 
     private final BlueprintHeader sourceHeader;
     private final OrthogonalTransform transform;
     private final MinecraftContentRules stateAdapter;
+    private final PlacementAssemblyRules assemblies;
     private final TransformedDimensions dimensions;
     private final long volume;
 
@@ -34,6 +35,7 @@ public final class TransformedPlacementCursor implements PlacementCursorSource, 
         sourceHeader = blueprint.getHeader();
         this.transform = Objects.requireNonNull(transform, "transform");
         this.stateAdapter = Objects.requireNonNull(stateAdapter, "stateAdapter");
+        assemblies = new PlacementAssemblyRules(stateAdapter);
         dimensions = transform.transformDimensions(
             sourceHeader.getSizeX(), sourceHeader.getSizeY(), sourceHeader.getSizeZ());
         volume = Math.multiplyExact(Math.multiplyExact(
@@ -86,12 +88,11 @@ public final class TransformedPlacementCursor implements PlacementCursorSource, 
         for (club.heiqi.qz_architect.blueprint.model.ComponentData component : sourceContent.getComponents()) {
             if (!MinecraftTileEntityDataAdapter.supports(component)) return PlacementSlot.unsupported();
         }
-        ConversionResult<BlueprintContent> result = stateAdapter.transform(sourceContent, transform);
+        ConversionResult<BlueprintContent> result = assemblies.transform(sourceContent, transform);
         if (result.kind() != ConversionResult.Kind.SUPPORTED) return PlacementSlot.unsupported();
         int[] partnerOffset = offset(stateAdapter.relations(sourceContent).partner(sourceContent));
         if (partnerOffset != null) {
-            if (!hasCompletePair(sourcePosition, sourceContent, partnerOffset)
-                || !partnerTransformIsSupported(sourcePosition, partnerOffset)) {
+            if (!hasCompletePair(sourcePosition, sourceContent, result.value(), partnerOffset)) {
                 return PlacementSlot.unsupported();
             }
         }
@@ -101,9 +102,8 @@ public final class TransformedPlacementCursor implements PlacementCursorSource, 
     /**
      * {@inheritDoc}
      *
-     * <p><b>显式 kind 白名单</b>（Q14）：只有门 / 双层植物 / 床会给出偏移；活塞（含伸出底座与活塞头）
-     * 一律返回 null。判据来自 {@link LegacyBlockStateAdapter#finiteGroupPartnerOffset}，<b>不</b>复用
-     * {@code compositePartnerOffset != null}——那会把必然整组失败的活塞收进有限组。</p>
+     * <p>只消费贡献者明确声明的 groupPartner；普通伙伴依赖不自动成为有限安装组。
+     * 使用纯偏移变换，使域外缺件仍能交给裁域闭合检查，而不在坐标变换中提前越界。</p>
      *
      * <p>返回的是<b>目标局部坐标</b>下的偏移：源偏移经正向正交变换即可（正交变换只改朝向与轴序，
      * 不改成员数）。</p>
@@ -112,30 +112,16 @@ public final class TransformedPlacementCursor implements PlacementCursorSource, 
     public int[] targetPartnerOffset(long linearIndex) throws IOException {
         long[] sourcePosition = sourcePosition(linearIndex);
         BlueprintContent content = source.getContent(sourcePosition[0], sourcePosition[1], sourcePosition[2]);
-        int[] sourceOffset = offset(stateAdapter.relations(content).groupPartner(content));
-        if (sourceOffset == null) {
-            return null;
-        }
-        long[] target = transformPosition(linearIndex);
-        long[] partnerTarget = transform.transformPosition(
-            sourcePosition[0] + sourceOffset[0],
-            sourcePosition[1] + sourceOffset[1],
-            sourcePosition[2] + sourceOffset[2],
-            sourceHeader.getSizeX(),
-            sourceHeader.getSizeY(),
-            sourceHeader.getSizeZ());
-        return new int[] {
-            (int) (partnerTarget[0] - target[0]),
-            (int) (partnerTarget[1] - target[1]),
-            (int) (partnerTarget[2] - target[2])
-        };
+        return offset(PlacementAssemblyRules.transformedOffset(stateAdapter.relations(content).groupPartner(content), transform));
     }
 
     @Override
     public boolean isCanonicalAnchor(long linearIndex) throws IOException {
         long[] sourcePosition = sourcePosition(linearIndex);
         BlueprintContent content = source.getContent(sourcePosition[0], sourcePosition[1], sourcePosition[2]);
-        return stateAdapter.relations(content).canonicalAnchor(content);
+        ConversionResult<BlueprintContent> target = assemblies.transform(content, transform);
+        return target.kind() != ConversionResult.Kind.SUPPORTED
+            || stateAdapter.relations(target.value()).canonicalAnchor(target.value());
     }
 
     private long[] sourcePosition(long linearIndex) {
@@ -155,6 +141,7 @@ public final class TransformedPlacementCursor implements PlacementCursorSource, 
     private boolean hasCompletePair(
         long[] position,
         BlueprintContent content,
+        BlueprintContent target,
         int[] offset) throws IOException {
         long partnerX = position[0] + offset[0];
         long partnerY = position[1] + offset[1];
@@ -165,22 +152,9 @@ public final class TransformedPlacementCursor implements PlacementCursorSource, 
             return false;
         }
         BlueprintContent partner = source.getContent(partnerX, partnerY, partnerZ);
-        int[] reverse = offset(stateAdapter.relations(partner).partner(partner));
-        return !partner.getState().isEmpty()
-            && reverse != null
-            && reverse[0] == -offset[0]
-            && reverse[1] == -offset[1]
-            && reverse[2] == -offset[2]
-            && stateAdapter.relations(content).compatible(content, partner)
-            && stateAdapter.relations(partner).compatible(partner, content);
-    }
-
-    private boolean partnerTransformIsSupported(long[] position, int[] offset) throws IOException {
-        long partnerX = position[0] + offset[0];
-        long partnerY = position[1] + offset[1];
-        long partnerZ = position[2] + offset[2];
-        BlueprintState partner = source.getState(partnerX, partnerY, partnerZ);
-        return stateAdapter.transform(source.getContent(partnerX, partnerY, partnerZ), transform).kind() == ConversionResult.Kind.SUPPORTED;
+        ConversionResult<BlueprintContent> transformedPartner = assemblies.transform(partner, transform);
+        return transformedPartner.kind() == ConversionResult.Kind.SUPPORTED
+            && assemblies.completePair(content, partner) && assemblies.completePair(target, transformedPartner.value());
     }
 
     private static int[] offset(RelativeOffset offset) {

@@ -222,7 +222,7 @@ public class MinecraftContentRulesTest {
         protected int func_152379_p() { return 0; }
         public Entity getEntityByID(int id) { return null; }
     }
-    private static final class HostRegistry implements AutoCloseable {
+    static final class HostRegistry implements AutoCloseable {
         final Block block = new Block(Material.rock) {};
         final Item item = new Item();
         final Block alternate = new Block(Material.rock) {};
