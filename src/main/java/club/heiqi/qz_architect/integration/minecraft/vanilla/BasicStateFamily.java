@@ -16,6 +16,13 @@ public final class BasicStateFamily extends MetadataStateFamily {
     protected int map(ContentId source, int meta, OrthogonalTransform transform) {
         return id.equals(source) && (allowed & (1 << meta)) != 0 ? meta : -1;
     }
+    @Override protected String restorationProblem(ContentId source, int meta) {
+        // 压力板仅在实体检测时续排释放刻；直接写入非零信号不会重新建立该计划。
+        if (id.getPath().endsWith("pressure_plate") && meta != 0) {
+            return "触发中的压力板缺少实体复检计划刻，无法可靠恢复: " + id;
+        }
+        return null;
+    }
     private static Map<ContentId, BasicStateFamily> rules() {
         Map<ContentId, BasicStateFamily> result = new HashMap<>();
         // 无运行位的方块只接受原版实际使用的零值，捕获仍保存其他值供诊断。

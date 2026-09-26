@@ -2038,9 +2038,9 @@ public final class BlueprintPlacementProtocol {
      * MOVE 的搬运都投影到这张表上，客户端因此不必知道每种作业自己的相位名。子相位仍走
      * {@link ProgressStage}，两者一起到达客户端。</p>
      *
-     * <p>{@code COMPLETE_WITH_SKIPS} / {@code PARTIAL_ERROR} / {@code INTERRUPTED} 本批<b>没有产生点</b>
-     * ——它们是"保留已建现场"这一族终态，要等执行语义切换的那一批才会被执行器产生。
-     * 这里先定义是因为客户端界面与文案要一次性定型，不能等到那时再改第二遍协议。</p>
+     * <p>{@code COMPLETE_WITH_SKIPS} 表示跳过不可恢复的安装组后完成，其余成功单元仍保留；
+     * {@code PARTIAL_ERROR} / {@code INTERRUPTED} 表示执行失败或中断后保留已建现场。
+     * 这些终态沿用现有 wire 码，诊断明细由作业结果与日志承载。</p>
      */
     public enum RunPhase {
         /** 已受理、尚未推进。 */

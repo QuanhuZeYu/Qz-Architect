@@ -18,7 +18,7 @@ public final class AttachmentFamily extends MetadataStateFamily {
     public static VanillaStateRule ruleFor(ContentId id) {
         switch (id.getPath()) {
             case "torch": case "redstone_torch": case "unlit_redstone_torch": case "stone_button": case "wooden_button":
-            case "lever": case "trapdoor": case "vine": case "ladder": case "standing_sign": case "wall_sign": case "skull":
+            case "lever": case "trapdoor": case "vine": case "ladder": case "standing_sign": case "wall_sign": case "skull": case "tripwire":
                 return new AttachmentFamily();
             default: return null;
         }
@@ -53,6 +53,9 @@ public final class AttachmentFamily extends MetadataStateFamily {
                 return result;
             case "ladder": case "wall_sign":
                 return wall(meta, transform);
+            case "tripwire":
+                // 触发、悬空、连接、解除四位均为运行状态；水平丝线没有上下翻转形态。
+                return upright(transform) ? meta : -1;
             case "standing_sign":
                 // 原版零位朝南；核心离散角零位朝北，先后各偏移半周。
                 return upright(transform) ? ((int) transform.transformDiscreteYaw(16, (meta + 8) & 15) + 8) & 15 : -1;
@@ -64,6 +67,10 @@ public final class AttachmentFamily extends MetadataStateFamily {
         }
     }
     protected String restorationProblem(ContentId id, int meta) {
+        if ("tripwire".equals(id.getPath()) && (meta & 1) != 0) {
+            // 检测实体时才安排复检刻；只恢复触发位无法重建释放时机。
+            return "触发中的绊线缺少实体复检计划刻，无法可靠恢复: " + id;
+        }
         if (("stone_button".equals(id.getPath()) || "wooden_button".equals(id.getPath())) && (meta & 8) != 0) {
             // BlockButton.onBlockActivated 才安排释放刻；仅写回按下位会让按钮保持按下。
             return "按下的按钮缺少释放计划刻，无法可靠恢复: " + id;

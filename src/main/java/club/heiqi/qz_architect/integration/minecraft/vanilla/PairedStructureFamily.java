@@ -15,6 +15,15 @@ public final class PairedStructureFamily extends MetadataStateFamily {
     public static VanillaStateRule ruleFor(ContentId id) {
         if (!"minecraft".equals(id.getNamespace())) return null;
         switch (id.getPath()) {
+            case "piston_extension": return new MetadataStateFamily() {
+                // BlockPistonBase 写入的是被搬运方块的 metadata，并非活塞朝向；不能按低三位旋转。
+                protected int map(ContentId source, int meta, OrthogonalTransform transform) {
+                    return id.equals(source) && transform.isIdentity() ? meta : -1;
+                }
+                protected String restorationProblem(ContentId source, int meta) {
+                    return "运动活塞缺少完整搬运链与更新上下文，无法可靠恢复: " + source;
+                }
+            };
             case "wooden_door": case "iron_door": case "bed": case "double_plant":
             case "piston": case "sticky_piston": case "piston_head": return new PairedStructureFamily();
             default: return null;

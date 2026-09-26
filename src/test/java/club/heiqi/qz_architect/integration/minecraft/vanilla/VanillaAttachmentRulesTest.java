@@ -39,6 +39,12 @@ public class VanillaAttachmentRulesTest {
         expect(rule, "standing_sign", 0, Y, 4);
         expect(rule, "standing_sign", 1, MX, 15);
         expect(rule, "wall_sign", 2, Y, 5);
+        expect(rule, "tripwire", 14, Y, 14);
+        expect(rule, "tripwire", 15, MX, 15);
+        reject(rule, "tripwire", 0, X);
+        reject(rule, "tripwire", 0, MY);
+        assertEquals(ConversionResult.Kind.UNSUPPORTED, rule.resolve(state("tripwire", 15), null).kind());
+        assertEquals(ConversionResult.Kind.SUPPORTED, rule.resolve(state("tripwire", 14), null).kind());
         expect(rule, "skull", 10, Y, 13);
         reject(rule, "skull", 1, MY);
         assertEquals(ConversionResult.Kind.UNSUPPORTED, rule.resolve(state("stone_button", 9), null).kind());

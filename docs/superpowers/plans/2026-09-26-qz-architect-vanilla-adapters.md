@@ -242,7 +242,7 @@ for (ComponentData component : transformed.value()) trusted.validate(component);
 - [x] 运行 VanillaTileEntityRulesTest 与 MinecraftTileEntityDataAdapterTest，观察预期失败，再把旧 transformSkull 的字段解释迁到对应原版规则；安全预算、深度、尾随、TE id 与坐标写入继续复用可信层。每份空间字段只变换一次，变换后重新检查预算。
 - [x] 替换“整份 TE NBT 当物品 NBT”的原版路径：世界朝向/坐标/燃烧进度不进物品需求；头颅类型/玩家数据仅按真实原版物品格式进入根标签；容器内容受模式门控。花盆中的物品、唱片机内唱片等未被门控的可携带负载，以 MaterialPrice.ofItems 同时计入基础物品和附载物品；空负载只计基础物品。不能漏算附载，也不能因为旧接口只支持一种物品就把本可计价的状态判为不可恢复；确实无合法物品映射时才返回不支持计价，创造仍按恢复能力处理。
 - [x] 末影箱只恢复方块本身持久数据，不复制玩家库存；命令方块保留既有权限约束；动态活塞需检查嵌套状态、方向、进度与成员闭包的必要运行上下文，证据不足时报具体不可恢复原因。稳定活塞另由任务 6 接入。
-- [ ] 复用限额夹具覆盖边界内/超限、错误实体 id、尾随字节、目标坐标重定位；同一恶意组件在创造与生存都必须先被拒绝，不能被门控掩盖。无需为每个无特殊字段 TE 重复同构测试。（可信层回归已通过；模式调用链矩阵随任务 6/8 接入。）
+- [x] 复用限额夹具覆盖边界内/超限、错误实体 id、尾随字节、目标坐标重定位；同一恶意组件在创造与生存都必须先被拒绝，不能被门控掩盖。无需为每个无特殊字段 TE 重复同构测试。（可信层回归已通过；模式调用链矩阵随任务 6/8 接入。）
 - [x] 运行 VanillaTileEntityRulesTest、MinecraftTileEntityDataAdapterTest、TileEntityCodecsTest；完整 build 后提交：`功能：统一原版组件变换与物品数据语义`。
 
 ## 任务 6：有效目标、成对结构与共享计价路径
@@ -255,7 +255,7 @@ for (ComponentData component : transformed.value()) trusted.validate(component);
 
 **消费：** 已安全校验且变换的 BlueprintContent、冻结规则与模式、ContentRelations、PlacementGroupSource。**产出：** EffectivePlacementTarget(BlueprintContent,ContentId[],TargetProbePort.Comparison)、getContent()/getOmittedComponents()/getComparison()；PlacementTargetResolver.prepare(BlueprintContent transformed, PlacementModeAdapter mode) throws IOException 与 prepareMaterialBudget(BlueprintContent transformed) throws IOException 均返回 ConversionResult<EffectivePlacementTarget>。模式新增 requiresMaterials()；创造 false，生存/冒险 true。prepareMaterialBudget 固定采用现有生存/冒险容器门控口径，和 prepare 共用内部处理函数，不构造虚假玩家。EffectivePlacementTarget 只保存不可变通用内容、明确省略的组件 ID 与比较方式。
 
-- [ ] 给现有成对测试加“缺件/成员冲突/跨片/部分匹配/镜像锚点换位/数量 2”的用例；给有效目标加同一熔炉内容在生存与创造下的匹配、价格、组件写入一致性用例。
+- [x] 给现有成对测试加“缺件/成员冲突/跨片/部分匹配/镜像锚点换位/数量 2”的用例；给有效目标加同一熔炉内容在生存与创造下的匹配、价格、组件写入一致性用例。
 
 ```java
 ConversionResult<EffectivePlacementTarget> result = resolver.prepare(transformed, mode);
@@ -269,15 +269,15 @@ if (result.kind() == ConversionResult.Kind.SUPPORTED) {
 }
 ```
 
-- [ ] 运行 PlacementTargetResolverTest、VanillaAssemblyRulesTest 与相关 PlacementJobTest，先观察预期失败。实现 prepare 顺序：验证原输入及转换输出 → 分类 → 按模式去除允许省略的组件 → 再验证 → 解析有效状态；不能把 FAILED、损坏或超限压成 unsupported/null。
-- [ ] 门、床、双层植物、稳定伸出活塞基座/头实现相对位置、角色、相容性、成本锚点与顺序。门镜像调整铰链；活塞核对朝向、extended/sticky 与头部类型。普通邻接不成组，缩回活塞按单格处理；运动活塞不因稳定对通过就放行。
-- [ ] 从捕获内容建立关系，变换后重算伙伴位置并复核闭合；组员各自有效目标与组件全部预检通过才计价/写入。锚点统一给整组成本，成员侧不收费；不从世界补成员，不主动越界写入。成对接口仍为现有 RelativeOffset/AssemblyGroup，不增加任意依赖图。
-- [ ] 为 TargetProbePort.Comparison 增加 HOST_COMPONENT_PRESENCE：在 state/metadata 匹配后，由宿主 resolved block 的 hasTileEntity 判定应有 TE，忽略省略组件的数据。省略 TE NBT 不等于要求世界不存在 TE；箱子/熔炉生存模式必须验证这一点。精确组件与普通无组件目标仍使用原有比较方式。
-- [ ] 把现有 BUILD 作业的 prepare、probe、FINALIZE、VERIFY 与中止读回改为消费工作片内同一有效目标及比较方式；不得在各阶段重复调用 restoreTileEntityData 得到不同门控结论。缓存限于已有工作片/闭包生命周期，不驻留全蓝图。
-- [ ] BudgetComputation 使用 prepareMaterialBudget，保留源基准预算的生存材料口径；复用 BUILD 的组检查/计价函数，先验证组再累加锚点完整需求集合。生存/冒险 BUILD 的同一内容必须得到相同有效目标及需求；创造 BUILD 按创造有效目标准备、直接免材料，不因源预算中不可计价项拒绝恢复。模式造成的省略/不计价须显示清楚；源预算不随当前玩家模式/位置/平移改变，不改 S/B 契约。预算政策与规则快照冻结并进入签名，其他政策不得误用缓存。
-- [ ] 更新 BudgetEnvironment 的旧实现类名指纹及 policyFingerprint，包含内容定义/物品数量/组件规则/有效目标政策；仅在绑定失效时重算，旧作业不切换到新价格。
-- [ ] 对第二成员写失败和 FINALIZE TE 硬失败验证：锚点现场保留、全组本次收费按凭据退一次、成功前组不退款、S 不变；取消/接管/停机复用现有待结算路径，按同一整组有效目标收敛后发终态。
-- [ ] 运行 PlacementTargetResolverTest、VanillaAssemblyRulesTest、PlacementJobTest、BudgetComputationTest；完整 build 后提交：`功能：统一有效目标与原版组合安装计价`。
+- [x] 运行 PlacementTargetResolverTest、VanillaAssemblyRulesTest 与相关 PlacementJobTest，先观察预期失败。实现 prepare 顺序：验证原输入及转换输出 → 分类 → 按模式去除允许省略的组件 → 再验证 → 解析有效状态；不能把 FAILED、损坏或超限压成 unsupported/null。
+- [x] 门、床、双层植物、稳定伸出活塞基座/头实现相对位置、角色、相容性、成本锚点与顺序。门镜像调整铰链；活塞核对朝向、extended/sticky 与头部类型。普通邻接不成组，缩回活塞按单格处理；运动活塞不因稳定对通过就放行。
+- [x] 从捕获内容建立关系，变换后重算伙伴位置并复核闭合；组员各自有效目标与组件全部预检通过才计价/写入。锚点统一给整组成本，成员侧不收费；不从世界补成员，不主动越界写入。成对接口仍为现有 RelativeOffset/AssemblyGroup，不增加任意依赖图。
+- [x] 为 TargetProbePort.Comparison 增加 HOST_COMPONENT_PRESENCE：在 state/metadata 匹配后，由宿主 resolved block 的 hasTileEntity 判定应有 TE，忽略省略组件的数据。省略 TE NBT 不等于要求世界不存在 TE；箱子/熔炉生存模式必须验证这一点。精确组件与普通无组件目标仍使用原有比较方式。
+- [x] 把现有 BUILD 作业的 prepare、probe、FINALIZE、VERIFY 与中止读回改为消费工作片内同一有效目标及比较方式；不得在各阶段重复调用 restoreTileEntityData 得到不同门控结论。缓存限于已有工作片/闭包生命周期，不驻留全蓝图。
+- [x] BudgetComputation 使用 prepareMaterialBudget，保留源基准预算的生存材料口径；复用 BUILD 的组检查/计价函数，先验证组再累加锚点完整需求集合。生存/冒险 BUILD 的同一内容必须得到相同有效目标及需求；创造 BUILD 按创造有效目标准备、直接免材料，不因源预算中不可计价项拒绝恢复。模式造成的省略/不计价须显示清楚；源预算不随当前玩家模式/位置/平移改变，不改 S/B 契约。预算政策与规则快照冻结并进入签名，其他政策不得误用缓存。
+- [x] 更新 BudgetEnvironment 的旧实现类名指纹及 policyFingerprint，包含内容定义/物品数量/组件规则/有效目标政策；仅在绑定失效时重算，旧作业不切换到新价格。
+- [x] 对第二成员写失败和 FINALIZE TE 硬失败验证：锚点现场保留、全组本次收费按凭据退一次、成功前组不退款、S 不变；取消/接管/停机复用现有待结算路径，按同一整组有效目标收敛后发终态。
+- [x] 运行 PlacementTargetResolverTest、VanillaAssemblyRulesTest、PlacementJobTest、BudgetComputationTest；完整 build 后提交：`功能：统一有效目标与原版组合安装计价`。
 
 ## 任务 7：恢复诊断贯穿捕获、转换与作业结果
 
@@ -287,7 +287,7 @@ if (result.kind() == ConversionResult.Kind.SUPPORTED) {
 
 **消费：** ConversionResult.Kind、原始内容身份/源位置/目标位置、装配关系与已有作业事件/结果通道。**产出：** PlacementDiagnostic(ContentId,long,long,String,String,String)：内容 ID、源索引、目标索引、阶段、组标识、原因；PlacementSlot.getDiagnostic()。索引到坐标由已知蓝图维度/投影锚点转换。CaptureRecoveryInspector 检查存储后的 CellSource 与已绑定 MinecraftContentRules，不读 World。
 
-- [ ] 在游标回归夹具返回 UNSUPPORTED、LOSSY、FAILED 三种结果，先断言原因和阶段能到达最终结果，FAILED 原始 cause 未被抹去；LOSSY 未授权时不写入。位置/组可定位且明细受现有限额约束。
+- [x] 在游标回归夹具返回 UNSUPPORTED、LOSSY、FAILED 三种结果，先断言原因和阶段能到达最终结果，FAILED 原始 cause 未被抹去；LOSSY 未授权时不写入。位置/组可定位且明细受现有限额约束。
 
 ```java
 switch (converted.kind()) {
@@ -299,12 +299,12 @@ switch (converted.kind()) {
 }
 ```
 
-- [ ] 运行 MinecraftContentRulesTest 与 CaptureRecoveryInspectorTest，确认预期失败；实现时复用 PlacementSlot.supported(BlueprintContent)，新增携带诊断的不支持工厂。不能用无原因 unsupported 槽位吞掉分类。
-- [ ] 捕获单格一次读取 block、metadata、TE，构造不可变观察并交定义编码；通用可信组件服务先规范化/校验，异常使捕获失败。避免原版规则再单独从 World 读取另一个时刻的方块状态。
-- [ ] 在捕获完成前对已保存 CellSource 做预算化恢复检查，沿既有分片/游标生命周期推进；组合截断与冲突只增加恢复诊断，不改内容、不扩大选区。检查不重新读世界；跨 tick 不相容夹具中断言原观察两成员仍保留。
-- [ ] 有效但不可恢复的单元整组跳过，其余合法单元继续；严格占位冲突策略仍按现有语义处理，不能把能力不足冒充占位冲突。安全拒绝/FAILED 则进入硬失败收口，保留此前已完成单元。
-- [ ] 使用既有事件/结果说明携带总数与有界详情；没有可容纳文本的 wire 字段时在现有本地结果/服务端日志保留详情，使用既有不完整结果语义，不偷偷改错误码。用户可看到存在未恢复项，不能显示“完整还原”。
-- [ ] 运行 CaptureRecoveryInspectorTest、MinecraftContentRulesTest、PlacementJobTest；完整 build 后提交：`功能：保留原版恢复能力诊断与失败分类`。
+- [x] 运行 MinecraftContentRulesTest 与 CaptureRecoveryInspectorTest，确认预期失败；实现时复用 PlacementSlot.supported(BlueprintContent)，新增携带诊断的不支持工厂。不能用无原因 unsupported 槽位吞掉分类。
+- [x] 捕获单格一次读取 block、metadata、TE，构造不可变观察并交定义编码；通用可信组件服务先规范化/校验，异常使捕获失败。避免原版规则再单独从 World 读取另一个时刻的方块状态。
+- [x] 在捕获完成前对已保存 CellSource 做预算化恢复检查，沿既有分片/游标生命周期推进；组合截断与冲突只增加恢复诊断，不改内容、不扩大选区。检查不重新读世界；跨 tick 不相容夹具中断言原观察两成员仍保留。
+- [x] 有效但不可恢复的单元整组跳过，其余合法单元继续；严格占位冲突策略仍按现有语义处理，不能把能力不足冒充占位冲突。安全拒绝/FAILED 则进入硬失败收口，保留此前已完成单元。
+- [x] 使用既有事件/结果说明携带总数与有界详情；没有可容纳文本的 wire 字段时在现有本地结果/服务端日志保留详情，使用既有不完整结果语义，不偷偷改错误码。用户可看到存在未恢复项，不能显示“完整还原”。
+- [x] 运行 CaptureRecoveryInspectorTest、MinecraftContentRulesTest、PlacementJobTest；完整 build 后提交：`功能：保留原版恢复能力诊断与失败分类`。
 
 ## 任务 8：一次切换新原版贡献者并清理旧路径
 
@@ -315,7 +315,7 @@ switch (converted.kind()) {
 
 **消费：** 任务 1–7 全部规则与公共端口。**产出：** VanillaContentContributor.register(ContributionRegistry)，按普通 bundle 绑定 CAPTURE/RESOLVE/TRANSFORM/RELATIONS/COST/CLASSIFY；所有原版入口只认新 schema。
 
-- [ ] 用贡献者集成夹具写旧原版 schema 拒绝测试，覆盖捕获后的恒等安装、预算、旋转和预览解析；非原版旧宿主内容按原有语义仍可解析。伪装为原版的模组注册项不能自动获得原版定义。
+- [x] 用贡献者集成夹具写旧原版 schema 拒绝测试，覆盖捕获后的恒等安装、预算、旋转和预览解析；非原版旧宿主内容按原有语义仍可解析。伪装为原版的模组注册项不能自动获得原版定义。
 
 ```java
 ConversionResult<BlueprintContent> result = rules.transform(oldVanilla,
@@ -325,12 +325,12 @@ assertTrue(result.diagnostic().contains("重新捕获"));
 assertEquals(0, hostFallbackInvocationCount);
 ```
 
-- [ ] 运行 MinecraftContentRulesTest，确认先失败；将生产 registerVanilla 切为新贡献者，TRUST 与 Host 独立注册。原版每能力仍遵守公共优先级，第三方指定能力覆盖照常生效；不能因原版内部统一定义强制要求插件覆盖整套能力。
-- [ ] 非原版确实还需要的旧格式字段与编码迁到 HostContentContributor 所属宿主实现，保留非原版格式语义；移除旧适配器中的原版规则和嵌套状态类型。删旧测试时将有价值回归迁到新族测试，不丢回归。
-- [ ] 统一捕获控制器、服务端输入验证、预算、放置、客户端预览与环境签名；旧原版拒绝显示重新捕获理由，不能变空气。核心不 import 原版目录，也不残留旧类名字符串的指纹漏项。
-- [ ] 搜索 LegacyBlockStateAdapter、LegacyBlockStateEncoding、VanillaBlockCatalog 的生产引用逐条审查；新原版路径不得依赖它们。删除已无调用的旧原版实现，保留文档中的历史描述只能明确标为历史。
-- [ ] 复用 BlueprintPlatformIndependenceTest 与仓库 dedicated-server 类加载守卫，确认新 shared 类型不会拉起客户端；预览仅消费规则产物，不增加渲染管线改动。
-- [ ] 运行所有新增原版测试、MinecraftContentRulesTest、BlueprintPlatformIndependenceTest；完整 build 后提交：`重构：切换原版适配器并移除旧原版编码`。
+- [x] 运行 MinecraftContentRulesTest，确认先失败；将生产 registerVanilla 切为新贡献者，TRUST 与 Host 独立注册。原版每能力仍遵守公共优先级，第三方指定能力覆盖照常生效；不能因原版内部统一定义强制要求插件覆盖整套能力。
+- [x] 非原版确实还需要的旧格式字段与编码迁到 HostContentContributor 所属宿主实现，保留非原版格式语义；移除旧适配器中的原版规则和嵌套状态类型。删旧测试时将有价值回归迁到新族测试，不丢回归。
+- [x] 统一捕获控制器、服务端输入验证、预算、放置、客户端预览与环境签名；旧原版拒绝显示重新捕获理由，不能变空气。核心不 import 原版目录，也不残留旧类名字符串的指纹漏项。
+- [x] 搜索 LegacyBlockStateAdapter、LegacyBlockStateEncoding、VanillaBlockCatalog 的生产引用逐条审查；新原版路径不得依赖它们。删除已无调用的旧原版实现，保留文档中的历史描述只能明确标为历史。
+- [x] 复用 BlueprintPlatformIndependenceTest 与仓库 dedicated-server 类加载守卫，确认新 shared 类型不会拉起客户端；预览仅消费规则产物，不增加渲染管线改动。
+- [x] 运行所有新增原版测试、MinecraftContentRulesTest、BlueprintPlatformIndependenceTest；完整 build 后提交：`重构：切换原版适配器并移除旧原版编码`。
 
 ## 任务 9：覆盖收口、完整验证与接入说明
 
@@ -354,7 +354,7 @@ assertEquals(registeredVanillaIds.size(), distinctDefinitionIds.size());
 - [ ] 审查八类验收：基础变体、朝向轴形态、附着连接、成对结构、运行状态、容器机器 TE、其他原版 TE、活塞临时状态。检查每个身份的完整 metadata 保留与材料结论，而非仅统计文件或方法实现。
 - [ ] 执行 `gradlew.bat build`，预期退出码 0、所有测试/check 通过；记录命令、退出码与报告路径。验证安全失败不被弱模式吞掉、退款单元不重复返还、预览同 schema、模式切换不复用错误预算。已通过的检查不无故重复。
 - [ ] 更新使用说明：旧原版蓝图需重新捕获；“保存成功”不等于“完整恢复”；生存/冒险容器省略项；真实受限状态与诊断入口。把字段位定义、运行上下文判断和局部失败原因放入对应源码注释；接入说明展示普通贡献者、唯一内容定义与可信服务边界。
-- [ ] 实机仅在用户另行授权后进行：代表样例包含门铰链/床/双植物/稳定与运动活塞、上下楼梯/升降轨、地面与墙面头颅、燃烧熔炉/箱子、液体/红石/作物、告示牌/花盆/唱片机。记录捕获内容、恒等及可表达旋转/镜像、模式、缺件、失败现场与后续 tick；逐项区分瞬时恢复与自然演化。未运行项保留“未验证”，不据此声称全部原版实机通过。
+- [ ] **实机未验证（未获本轮授权，作为后续验收项保留）**。实机仅在用户另行授权后进行：代表样例包含门铰链/床/双植物/稳定与运动活塞、上下楼梯/升降轨、地面与墙面头颅、燃烧熔炉/箱子、液体/红石/作物、告示牌/花盆/唱片机。记录捕获内容、恒等及可表达旋转/镜像、模式、缺件、失败现场与后续 tick；逐项区分瞬时恢复与自然演化。未运行项保留“未验证”，不据此声称全部原版实机通过。
 - [ ] `git diff --check` 与当前 Git 状态复核，通过后提交：`文档：记录原版适配器能力与验证边界`。若本任务包含测试代码，则提交前同样要求完整 build；汇总实现完成项、受限能力、实机待证项、提交与 issue 状态。
 
 ## 自审映射与交接

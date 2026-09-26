@@ -34,5 +34,12 @@ public final class RailFamily extends MetadataStateFamily {
         }
         return -1;
     }
+    @Override protected String restorationProblem(ContentId id, int meta) {
+        // onBlockAdded 的检测先于最终 metadata 恢复；重新写回触发位并不续排矿车复检刻。
+        if (id.getPath().equals("detector_rail") && (meta & 8) != 0) {
+            return "触发中的探测铁轨缺少矿车与复检计划刻，无法可靠恢复: " + id;
+        }
+        return null;
+    }
     private static int bit(Direction direction) { return 1 << direction.getCode(); }
 }

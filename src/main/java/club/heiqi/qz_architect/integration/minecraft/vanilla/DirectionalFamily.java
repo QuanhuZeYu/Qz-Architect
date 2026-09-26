@@ -21,6 +21,9 @@ public final class DirectionalFamily extends MetadataStateFamily {
         if ((id.getPath().equals("dispenser") || id.getPath().equals("dropper")) && (meta & 8) != 0) {
             return "触发中的发射器/投掷器缺少计划刻上下文，无法判断是否仍需执行发射: " + id;
         }
+        if (id.getPath().equals("tripwire_hook") && (meta & 8) != 0) {
+            return "触发中的绊线钩缺少完整丝线与实体复检上下文，无法可靠恢复: " + id;
+        }
         return null;
     }
     protected int map(ContentId id, int meta, OrthogonalTransform transform) {

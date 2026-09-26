@@ -83,6 +83,19 @@ public class VanillaStateFamiliesTest {
         assertNull(BasicStateFamily.ruleFor(id("unknown")));
         assertNull(BasicStateFamily.ruleFor(ContentId.parse("mod:stone")));
     }
+    @Test public void triggeredEntitySensorsRequireTheirMissingReleaseContext() throws Exception {
+        for (String name : new String[] { "stone_pressure_plate", "wooden_pressure_plate",
+            "light_weighted_pressure_plate", "heavy_weighted_pressure_plate", "tripwire_hook", "detector_rail" }) {
+            VanillaStateRule rule = BasicStateFamily.ruleFor(id(name));
+            if (rule == null) rule = name.equals("tripwire_hook") ? new DirectionalFamily() : new RailFamily();
+            int active = name.endsWith("pressure_plate") ? 1 : 8;
+            BlueprintState input = VanillaBlockStateEncoding.encode(id(name), active);
+            assertEquals(name, input, rule.transform(input, OrthogonalTransform.identity()).value());
+            assertEquals(name, ConversionResult.Kind.UNSUPPORTED, rule.resolve(input, null).kind());
+            assertEquals(name, ConversionResult.Kind.SUPPORTED,
+                rule.resolve(VanillaBlockStateEncoding.encode(id(name), 0), null).kind());
+        }
+    }
     private static ContentId id(String name) { return ContentId.parse("minecraft:" + name); }
     @Test public void latchedDispenseCannotRecoverItsMissingScheduledAction() throws Exception {
         VanillaStateRule rule = new DirectionalFamily();
