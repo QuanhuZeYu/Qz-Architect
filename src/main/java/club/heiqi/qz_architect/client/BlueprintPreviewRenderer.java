@@ -12,6 +12,7 @@ import club.heiqi.qz_architect.client.placement.ClientPlacementSession;
 import club.heiqi.qz_architect.client.placement.PlacementGhostPreview;
 import club.heiqi.qz_architect.client.render.GhostRenderContext;
 import club.heiqi.qz_architect.client.render.PlacementGhostShader;
+import club.heiqi.qz_architect.client.render.PlacementBoundsRenderer;
 import club.heiqi.qz_architect.client.render.PlacementScanContext;
 import club.heiqi.qz_architect.client.placement.ProjectionVisibility;
 import club.heiqi.qz_architect.blueprint.placement.RegionBounds;
@@ -151,15 +152,22 @@ public final class BlueprintPreviewRenderer {
             RegionBounds bounds = placementController.getPreviewBounds();
             if (bounds != null) {
                 ClientPlacementSession session = placementController.getSession();
-                renderPlacementShell(bounds, session);
-                PlacementGhostPreview preview = ensureGhostPreview();
-                if (preview != null) {
-                    try {
-                        preview.compileUntil(System.nanoTime() + GHOST_COMPILE_BUDGET_NANOS);
-                        renderGhostPreview(preview, minecraft, bounds, session);
-                    } catch (RuntimeException | LinkageError failure) {
-                        failGhostPreview(failure);
+                updatePlacementScan(bounds, session);
+                try {
+                    PlacementGhostPreview preview = ensureGhostPreview();
+                    if (preview != null) {
+                        try {
+                            preview.compileUntil(System.nanoTime() + GHOST_COMPILE_BUDGET_NANOS);
+                            renderGhostPreview(preview, minecraft, bounds, session);
+                        } catch (RuntimeException | LinkageError failure) {
+                            failGhostPreview(failure);
+                        }
                     }
+                } finally {
+                    // 使用 ghost 写入的深度遮挡背边；模型或 shader 失败也仍可定位范围。
+                    PlacementBoundsRenderer.render(bounds,
+                        RenderManager.renderPosX, RenderManager.renderPosY, RenderManager.renderPosZ,
+                        RED, GREEN, BLUE, (float) QzArchitectClientConfig.blueprintOutlineWidth());
                 }
             }
         }
@@ -342,9 +350,8 @@ public final class BlueprintPreviewRenderer {
     private double scanPhase;
     private static final long SCAN_PERIOD_NANOS = 2_400_000_000L;
 
-    private void renderPlacementShell(RegionBounds bounds, ClientPlacementSession session) {
-        renderBox(bounds.minX(), bounds.minY(), bounds.minZ(), bounds.maxX(), bounds.maxY(), bounds.maxZ(),
-            RED, GREEN, BLUE, true, (float) QzArchitectClientConfig.blueprintOutlineWidth());
+    /** 扫描时钟仅驱动模型着色，与范围框的几何和绘制完全分离。 */
+    private void updatePlacementScan(RegionBounds bounds, ClientPlacementSession session) {
         if (session == null) return;
         long now = System.nanoTime();
         OrthogonalTransform transform = session.getTransform();
@@ -364,67 +371,9 @@ public final class BlueprintPreviewRenderer {
         }
         scanLastNanos = now;
         scanPhase = scanContext.normalizedPosition(scanElapsedNanos, SCAN_PERIOD_NANOS);
-        renderScanPlane(bounds, scanContext, scanPhase);
     }
 
-    /** 扫描面沿当前姿态映射后的方向，从完整 placement 域的后侧向前侧循环。 */
-    private static void renderScanPlane(RegionBounds bounds, PlacementScanContext context, double phase) {
-        StateValue.Direction direction = context.axisDirection();
-        int axis = direction == StateValue.Direction.EAST || direction == StateValue.Direction.WEST ? 0
-            : direction == StateValue.Direction.UP || direction == StateValue.Direction.DOWN ? 1 : 2;
-        double minX = bounds.minX() - RenderManager.renderPosX;
-        double minY = bounds.minY() - RenderManager.renderPosY;
-        double minZ = bounds.minZ() - RenderManager.renderPosZ;
-        double maxX = bounds.maxX() + 1.0D - RenderManager.renderPosX;
-        double maxY = bounds.maxY() + 1.0D - RenderManager.renderPosY;
-        double maxZ = bounds.maxZ() + 1.0D - RenderManager.renderPosZ;
-        double scanCoordinate = context.scanCoordinate(phase);
-        if (axis == 0) minX = maxX = scanCoordinate - RenderManager.renderPosX;
-        else if (axis == 1) minY = maxY = scanCoordinate - RenderManager.renderPosY;
-        else minZ = maxZ = scanCoordinate - RenderManager.renderPosZ;
-        GL11.glPushAttrib(GL11.GL_ALL_ATTRIB_BITS);
-        try {
-            GL11.glDisable(GL11.GL_TEXTURE_2D);
-            GL11.glDisable(GL11.GL_LIGHTING);
-            GL11.glEnable(GL11.GL_DEPTH_TEST);
-            GL11.glDisable(GL11.GL_CULL_FACE);
-            GL11.glDisable(GL11.GL_ALPHA_TEST);
-            GL11.glDisable(GL11.GL_FOG);
-            GL11.glEnable(GL11.GL_BLEND);
-            GL11.glBlendFunc(GL11.GL_SRC_ALPHA, GL11.GL_ONE_MINUS_SRC_ALPHA);
-            GL11.glDepthMask(false);
-            GL11.glLineWidth((float) QzArchitectClientConfig.blueprintOutlineWidth());
-            GL11.glColor4f(RED, GREEN, BLUE, 0.12F);
-            GL11.glBegin(GL11.GL_QUADS);
-            scanVertices(axis, minX, minY, minZ, maxX, maxY, maxZ);
-            GL11.glEnd();
-            GL11.glColor4f(RED, GREEN, BLUE, 0.85F);
-            GL11.glBegin(GL11.GL_LINE_LOOP);
-            scanVertices(axis, minX, minY, minZ, maxX, maxY, maxZ);
-            GL11.glEnd();
-        } finally {
-            GL11.glPopAttrib();
-        }
-    }
-
-    private static void scanVertices(int axis, double x0, double y0, double z0, double x1, double y1, double z1) {
-        GL11.glVertex3d(x0, y0, z0);
-        if (axis == 0) {
-            GL11.glVertex3d(x0, y1, z0);
-            GL11.glVertex3d(x0, y1, z1);
-            GL11.glVertex3d(x0, y0, z1);
-        } else if (axis == 1) {
-            GL11.glVertex3d(x1, y0, z0);
-            GL11.glVertex3d(x1, y0, z1);
-            GL11.glVertex3d(x0, y0, z1);
-        } else {
-            GL11.glVertex3d(x1, y0, z0);
-            GL11.glVertex3d(x1, y1, z0);
-            GL11.glVertex3d(x0, y1, z0);
-        }
-    }
-
-    /** 本地会话（还没交付的那一份）的外壳：默认色，铺面 + 描边。 */
+    /** 采集选区的外壳：默认色，铺面 + 描边。 */
     private static void renderShell(int worldMinX, int worldMinY, int worldMinZ, int worldMaxX, int worldMaxY, int worldMaxZ) {
         renderBox(worldMinX, worldMinY, worldMinZ, worldMaxX, worldMaxY, worldMaxZ, RED, GREEN, BLUE, true, 2.0F);
     }
