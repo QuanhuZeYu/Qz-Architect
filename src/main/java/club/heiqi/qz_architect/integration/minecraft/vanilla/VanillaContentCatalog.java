@@ -29,6 +29,10 @@ public final class VanillaContentCatalog {
             VanillaStateRule rule = BasicStateFamily.ruleFor(entry.getKey());
             if (AxisShapeFamily.contains(entry.getKey())) rule = new AxisShapeFamily();
             if (DirectionalFamily.contains(entry.getKey())) rule = new DirectionalFamily();
+            VanillaStateRule attachment = AttachmentFamily.ruleFor(entry.getKey());
+            if (attachment != null) rule = attachment;
+            VanillaStateRule rail = RailFamily.ruleFor(entry.getKey());
+            if (rail != null) rule = rail;
             definitions.add(rule == null ? VanillaContentDefinition.pending(entry.getKey(), entry.getValue())
                 : VanillaContentDefinition.withStates(entry.getKey(), entry.getValue(), rule, materials));
         }

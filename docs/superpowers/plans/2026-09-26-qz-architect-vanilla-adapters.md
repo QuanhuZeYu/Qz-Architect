@@ -200,7 +200,7 @@ return ConversionResult.supported(MaterialPrice.of(item, damage, count, itemTag)
 
 **消费：** VanillaStateRule、OrthogonalTransform.transformDirection/transformDirectionMask。**产出：** AttachmentFamily、RailFamily 的完整状态映射；普通支撑条件不返回装配成员。
 
-- [ ] 添加火把/按钮附着面、按钮按下位、拉杆附着面与旋转轴、活板门上下/开启、藤蔓多面、轨道直线/弯道/升降/供电的独立案例。轨道类型决定合法形态域，动力轨不得接受普通轨弯道。
+- [x] 添加火把/按钮附着面、按钮按下位、拉杆附着面与旋转轴、活板门上下/开启、藤蔓多面、轨道直线/弯道/升降/供电的独立案例。轨道类型决定合法形态域，动力轨不得接受普通轨弯道。
 
 ```java
 RailFamily family = new RailFamily();
@@ -213,10 +213,10 @@ assertEquals(ConversionResult.Kind.UNSUPPORTED,
     family.transform(rail, OrthogonalTransform.quarterTurnX()).kind());
 ```
 
-- [ ] 运行 VanillaAttachmentRulesTest，先观察规则/断言失败，再实现几何面与轴变换。角度可表达但无原版 metadata 编码时整格拒绝，不改成附近“看起来差不多”的状态。
-- [ ] 用现有主轴旋转/镜像生成闭包，验证受支持结果逆变换恢复完整 metadata；独立预期固定升东轨→升南轨、X 镜像→升西轨以及供电位保持。生成闭包的程序去重矩阵，不凭固定数量声称全覆盖。
-- [ ] 支撑在既有执行点检查；禁止为了支撑主动补写选区外，普通相邻方块、双箱、红石连接不升级成 AssemblyGroup。目标被回调改变仍遵循既有硬失败/瞬时核对语义。
-- [ ] 运行 VanillaAttachmentRulesTest、VanillaStateFamiliesTest；完整 build 后提交：`功能：实现原版附着与轨道空间变换`。
+- [x] 运行 VanillaAttachmentRulesTest，先观察规则/断言失败，再实现几何面与轴变换。角度可表达但无原版 metadata 编码时整格拒绝，不改成附近“看起来差不多”的状态。
+- [x] 用现有主轴旋转/镜像生成闭包，验证受支持结果逆变换恢复完整 metadata；独立预期固定升东轨→升南轨、X 镜像→升西轨以及供电位保持。生成闭包的程序去重矩阵，不凭固定数量声称全覆盖。
+- [x] 支撑在既有执行点检查；禁止为了支撑主动补写选区外，普通相邻方块、双箱、红石连接不升级成 AssemblyGroup。目标被回调改变仍遵循既有硬失败/瞬时核对语义。
+- [x] 运行 VanillaAttachmentRulesTest、VanillaStateFamiliesTest；完整 build 后提交：`功能：实现原版附着与轨道空间变换`。
 
 ## 任务 5：原版 TE 字段规则与物品数据边界
 

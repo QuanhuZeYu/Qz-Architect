@@ -34,9 +34,9 @@ public class VanillaContentCatalogTest {
     }
     @Test public void boundCatalogInstallsExplicitFamiliesAndRetainsUnknownRejection() throws Exception {
         Map<ContentId, Block> vanilla = new LinkedHashMap<>();
-        for (String name : new String[] { "stone", "log", "furnace", "future_block" }) vanilla.put(ContentId.parse("minecraft:" + name), new Stone());
+        for (String name : new String[] { "stone", "log", "furnace", "torch", "rail", "future_block" }) vanilla.put(ContentId.parse("minecraft:" + name), new Stone());
         VanillaContentCatalog catalog = new VanillaContentCatalog(vanilla, vanilla, Collections.<ContentId, net.minecraft.item.Item>emptyMap());
-        for (String name : new String[] { "stone", "log", "furnace" }) {
+        for (String name : new String[] { "stone", "log", "furnace", "torch", "rail" }) {
             ContentId id = ContentId.parse("minecraft:" + name);
             int meta = name.equals("stone") ? 0 : name.equals("log") ? 5 : 2;
             assertEquals(ConversionResult.Kind.SUPPORTED, catalog.definition(id).resolve(VanillaBlockStateEncoding.encode(id, meta)).kind());
