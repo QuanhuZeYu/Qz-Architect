@@ -1,11 +1,13 @@
 package club.heiqi.qz_architect.integration.minecraft;
 
 import java.io.IOException;
+import java.util.List;
 import java.util.Objects;
 import net.minecraft.block.Block;
 import net.minecraft.init.Blocks;
 import net.minecraft.world.World;
 import club.heiqi.qz_architect.blueprint.adapter.Capability;
+import club.heiqi.qz_architect.blueprint.adapter.ContentMigration;
 import club.heiqi.qz_architect.blueprint.adapter.ContentRelations;
 import club.heiqi.qz_architect.blueprint.adapter.ContentTransform;
 import club.heiqi.qz_architect.blueprint.adapter.ConversionResult;
@@ -14,7 +16,9 @@ import club.heiqi.qz_architect.blueprint.model.BlueprintContent;
 import club.heiqi.qz_architect.blueprint.model.BlueprintState;
 import club.heiqi.qz_architect.blueprint.model.ComponentData;
 import club.heiqi.qz_architect.blueprint.model.ContentId;
+import club.heiqi.qz_architect.blueprint.model.EnvironmentManifest;
 import club.heiqi.qz_architect.blueprint.model.RelativeOffset;
+import club.heiqi.qz_architect.blueprint.model.SourceManifest;
 import club.heiqi.qz_architect.blueprint.transform.OrthogonalTransform;
 import club.heiqi.qz_architect.integration.minecraft.ResolvedBlockState;
 
@@ -35,6 +39,14 @@ public final class MinecraftContentRules implements PlacementStateResolver {
         return state.getBlock().getMaterial() != null && state.getBlock().getMaterial().isLiquid();
     }
     public RuleSnapshot snapshot() { return snapshot; }
+
+    /** Minecraft 规则层只编排显式迁移；候选结果的 LOSSY/FAILED 语义交给上层策略保留。 */
+    public club.heiqi.qz_architect.blueprint.model.ConversionResult<BlueprintContent> migrate(
+        BlueprintContent content, SourceManifest origin, EnvironmentManifest target,
+        List<? extends ContentMigration> migrations) throws IOException {
+        return ContentMigration.firstClaimed(content, origin, target, migrations);
+    }
+
     public MinecraftTileEntityDataAdapter components() { return trusted.adapter; }
     public club.heiqi.qz_architect.blueprint.io.BlueprintDecodePolicy policy() { return trusted.policy; }
 

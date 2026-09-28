@@ -9,12 +9,13 @@ import java.util.Map;
 import java.util.Set;
 import java.util.TreeSet;
 import club.heiqi.qz_architect.blueprint.model.ContentId;
+import club.heiqi.qz_architect.blueprint.model.EnvironmentManifest;
 import club.heiqi.qz_architect.blueprint.model.SchemaRef;
 import club.heiqi.qz_architect.blueprint.projection.BudgetIdentity;
 
 /** 所有关联能力的同一不可变规则水位；在途作业持有本值，发布新规则不改变旧解释。 */
 public final class RuleSnapshot {
-    public enum SelectionKind { UNCLAIMED, UNSUPPORTED_SCHEMA, SELECTED }
+    public enum SelectionKind { UNCLAIMED, UNSUPPORTED_SCHEMA, UNSUPPORTED_ENVIRONMENT, SELECTED }
 
     public static final class Selection<T> {
         private final SelectionKind kind;
@@ -37,9 +38,19 @@ public final class RuleSnapshot {
     private final String fingerprint;
     private final Map<Capability<?>, AdapterRegistry<BoundContribution<?>>> indices;
     private final List<ContributionDescriptor<?>> descriptors;
+    private final EnvironmentManifest sourceEnvironment;
+    private final EnvironmentManifest targetEnvironment;
+    private final String contractVersion;
 
     RuleSnapshot(long revision, List<BoundContribution<?>> bindings) {
+        this(revision, bindings, EnvironmentManifest.unknown(), EnvironmentManifest.unknown());
+    }
+
+    RuleSnapshot(long revision, List<BoundContribution<?>> bindings, EnvironmentManifest sourceEnvironment,
+        EnvironmentManifest targetEnvironment) {
         this.revision = revision;
+        this.sourceEnvironment = java.util.Objects.requireNonNull(sourceEnvironment, "sourceEnvironment");
+        this.targetEnvironment = java.util.Objects.requireNonNull(targetEnvironment, "targetEnvironment");
         Map<Capability<?>, AdapterRegistry<BoundContribution<?>>> built =
             new HashMap<Capability<?>, AdapterRegistry<BoundContribution<?>>>();
         List<ContributionDescriptor<?>> descriptions = new ArrayList<ContributionDescriptor<?>>();
@@ -73,6 +84,9 @@ public final class RuleSnapshot {
             signatures.add(Integer.toString(descriptor.priority()));
             signatures.add(descriptor.executionDomain().name());
             signatures.add(descriptor.fingerprint());
+            signatures.add(descriptor.ownership().signature());
+            signatures.add(descriptor.adapterSupport() == null ? "no-adapter-support"
+                : descriptor.adapterSupport().schemas().toString() + "@" + descriptor.adapterSupport().contractVersion());
         }
         // 按所有版本切换边界验证最高优先级，允许较高优先级完整覆盖较低优先级的歧义。
         for (BoundContribution<?> binding : ordered) {
@@ -83,12 +97,31 @@ public final class RuleSnapshot {
         for (AdapterRegistry<BoundContribution<?>> index : built.values()) index.freeze();
         this.indices = Collections.unmodifiableMap(built);
         this.descriptors = Collections.unmodifiableList(descriptions);
+        this.contractVersion = contractIdentity(descriptions);
+        signatures.add("source=" + environmentIdentity(sourceEnvironment));
+        signatures.add("target=" + environmentIdentity(targetEnvironment));
+        signatures.add("contracts=" + contractVersion);
         this.fingerprint = BudgetIdentity.fingerprint(signatures);
     }
 
     public long revision() { return revision; }
     public String semanticFingerprint() { return fingerprint; }
     public List<ContributionDescriptor<?>> descriptors() { return descriptors; }
+    public EnvironmentManifest sourceEnvironment() { return sourceEnvironment; }
+    public EnvironmentManifest targetEnvironment() { return targetEnvironment; }
+    public String contractVersion() { return contractVersion; }
+
+    /** 在既有内容选择后复核声明的来源/目标环境；不把环境声明当成内容迁移结果。 */
+    public <T> Selection<T> select(Capability<T> capability, ContentId content, SchemaRef schema,
+        EnvironmentManifest source, EnvironmentManifest target) {
+        Selection<T> selected = select(capability, content, schema);
+        if (selected.kind() != SelectionKind.SELECTED || selected.descriptor().adapterSupport() == null) return selected;
+        AdapterSupport support = selected.descriptor().adapterSupport();
+        if (!support.acceptsSource(source, schema) || !support.acceptsTarget(target)) {
+            return new Selection<T>(SelectionKind.UNSUPPORTED_ENVIRONMENT, selected.descriptor(), null);
+        }
+        return selected;
+    }
 
     public <T> Selection<T> select(Capability<T> capability, ContentId content, SchemaRef schema) {
         java.util.Objects.requireNonNull(content, "content");
@@ -108,6 +141,32 @@ public final class RuleSnapshot {
         if (winner == null) return new Selection<T>(claimed ? SelectionKind.UNSUPPORTED_SCHEMA : SelectionKind.UNCLAIMED,
             null, null);
         return new Selection<T>(SelectionKind.SELECTED, winner.descriptor(), capability.type().cast(winner.implementation()));
+    }
+
+    private static String contractIdentity(List<ContributionDescriptor<?>> descriptions) {
+        Set<String> contracts = new TreeSet<String>();
+        for (ContributionDescriptor<?> descriptor : descriptions) {
+            if (descriptor.adapterSupport() != null) contracts.add(descriptor.adapterSupport().contractVersion());
+        }
+        if (contracts.isEmpty()) return "none";
+        StringBuilder result = new StringBuilder();
+        for (String contract : contracts) {
+            if (result.length() > 0) result.append(',');
+            result.append(contract);
+        }
+        return result.toString();
+    }
+
+    private static String environmentIdentity(EnvironmentManifest environment) {
+        StringBuilder result = new StringBuilder();
+        result.append(environment.isKnown()).append('|')
+            .append(environment.minecraftVersion()).append('|')
+            .append(environment.loader()).append('|')
+            .append(environment.loaderVersion());
+        for (Map.Entry<String, String> entry : new java.util.TreeMap<String, String>(environment.modVersions()).entrySet()) {
+            result.append('|').append(entry.getKey()).append('=').append(entry.getValue());
+        }
+        return result.toString();
     }
 
     private static BoundContribution<?> winner(List<BoundContribution<?>> candidates, ContentId content, SchemaRef schema) {

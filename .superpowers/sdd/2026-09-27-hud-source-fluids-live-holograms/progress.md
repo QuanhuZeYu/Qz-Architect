@@ -27,7 +27,17 @@
 - 裁决：槽位快照按 `ContentId` 规范排序后冻结，避免编码顺序影响身份；未知效果的重复持久回放通过已结算状态拒绝，不会重复增加退款。
 - 提交：已完成独立本地提交，提交说明：`功能：定义库存语义与交付责任`。
 
-任务 3：未开始
+## 任务 3：已完成
+
+- 失败测试：先运行 `gradlew.bat test --tests club.heiqi.qz_architect.blueprint.adapter.AdapterSupportTest --tests club.heiqi.qz_architect.blueprint.adapter.ContentMigrationTest`，在适配器声明、字段所有权和迁移契约尚未实现时由 `compileTestJava` 失败，报告 17 个缺失符号；判定为契约缺失红灯。
+- 最小实现：新增 `AdapterSupport`、`ContentOwnership`、`ContentMigration`；版本 matcher 使用调用方提供的原始字符串 `Comparator`，字段所有权防止跨组件重复认领并隔离 `archiveOnly`，候选链只有 `UNCLAIMED` 可继续，`LOSSY`、`UNSUPPORTED`、`FAILED` 均保留并停止。
+- 快照接入：`ContributionDescriptor` 保留旧构造器并增加适配范围、所有权和迁移绑定；`ContributionRegistry` 支持按来源/目标 `EnvironmentManifest` 冻结和失效；`RuleSnapshot` 增加 `UNSUPPORTED_ENVIRONMENT`、环境代、`contractVersion`、字段所有权和适配范围身份；Minecraft 规则层增加显式迁移候选链入口，继续保留旧 `blueprint.adapter.ConversionResult` 边界。
+- 回归修复：完整构建首次暴露旧测试夹具会反射清空新增非 `final` 环境字段，旧无参 `freeze()` 因此把 `null` 传入 `assemble`；无参 `freeze()`/`invalidate()` 现在只在兼容回落路径使用 `EnvironmentManifest.unknown()`，显式带参入口仍拒绝 `null`。
+- 筛选测试：`gradlew.bat test --tests club.heiqi.qz_architect.blueprint.adapter.AdapterSupportTest --tests club.heiqi.qz_architect.blueprint.adapter.ContentMigrationTest --tests club.heiqi.qz_architect.server.CapturePlatformWiringTest --tests club.heiqi.qz_architect.server.PlacementJobTest --tests club.heiqi.qz_architect.server.StopConvergenceRetentionTest` — `BUILD SUCCESSFUL`。
+- 完整验证：`gradlew.bat build` — `BUILD SUCCESSFUL`；`git diff --check` 和 `blueprint/**` 平台导入检查随后执行。
+- 裁决：旧快照对象继续保留旧来源/目标环境和语义身份；适配器声明只用于候选筛选，选择到真实绑定后再次复核来源、目标和 schema；缺失或拒绝的迁移结果不降级为空气或可执行结果。
+- 提交：待提交，提交说明：`功能：声明适配范围并接入语义迁移`。
+
 任务 4：未开始
 任务 5：未开始
 任务 6：未开始
