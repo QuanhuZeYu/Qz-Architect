@@ -2,6 +2,7 @@ package club.heiqi.qz_architect.blueprint.capture;
 
 import java.util.Objects;
 import club.heiqi.qz_architect.blueprint.model.BlueprintContent;
+import club.heiqi.qz_architect.blueprint.model.SourceManifest;
 
 /**
  * 一次活世界观察的有限不可变观察数据（位置＋封闭内容）及其资源租约。
@@ -30,6 +31,11 @@ public final class ObservationResult implements AutoCloseable {
     public long y() { return y; }
     public long z() { return z; }
     public BlueprintContent content() { return content; }
+
+    /** 本次观察携带的来源快照，包含环境、适配器契约和捕获代。 */
+    public SourceManifest source() { return content.source(); }
+
+    public long observationGeneration() { return source().captureGeneration(); }
 
     /** 归还本次观察持有的世界读取租约；幂等，未持租约时为空操作。 */
     @Override public void close() throws Exception {

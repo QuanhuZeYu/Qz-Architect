@@ -75,6 +75,13 @@ public final class DenseBlueprintCellSource implements CellSource {
         return new LocalCaptureReadPort(source, mailbox);
     }
 
+    /** 为同次捕获固定来源代；跨代观察会以失败完成，不会交给执行端。 */
+    public LocalCaptureReadPort observationPort(
+        club.heiqi.qz_architect.blueprint.execution.OwnerMailbox mailbox,
+        club.heiqi.qz_architect.blueprint.model.SourceManifest expectedSource) {
+        return new LocalCaptureReadPort(source, mailbox, expectedSource);
+    }
+
     public final class CellCapture {
         private final club.heiqi.qz_architect.blueprint.execution.WorkSlice slice;
         private final List<BlueprintState> palette = new ArrayList<BlueprintState>();
