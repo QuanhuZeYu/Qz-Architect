@@ -126,7 +126,7 @@ public final class MaterialIdentities {
             return bytes.toByteArray();
         } catch (IOException failure) { throw new IllegalArgumentException("Invalid material NBT", failure); }
     }
-    private static NBTTagCompound decodeTag(byte[] bytes) throws IOException {
+    static NBTTagCompound decodeTag(byte[] bytes) throws IOException {
         // 持久化内容仍是不可信输入，必须先经过同一纯字节深度/体积扫描器。
         int depth = club.heiqi.qz_architect.integration.ServerPlacementConfig.getMaxNbtDepth();
         long maximum = club.heiqi.qz_architect.integration.ServerPlacementConfig.decodePolicy().getMaxDecompressedTileEntityPayloadBytes();

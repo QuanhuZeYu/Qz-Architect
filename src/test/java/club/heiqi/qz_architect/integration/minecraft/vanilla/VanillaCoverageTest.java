@@ -67,8 +67,19 @@ public class VanillaCoverageTest {
             assertNotNull(definition.states().relations());
             int expressible = 0, recoverable = 0;
             for (int meta = 0; meta < 16; meta++) {
-                BlueprintContent captured = definition.capture(new ResolvedBlockState(definition.block(), meta), components(id, meta));
-                assertEquals(meta, VanillaBlockStateEncoding.metadata(captured.getState()));
+                club.heiqi.qz_architect.blueprint.model.ConversionResult<BlueprintContent> capturedResult =
+                    definition.capture(new ResolvedBlockState(definition.block(), meta), components(id, meta));
+                assertTrue(id + ": " + meta + ": " + capturedResult.kind(),
+                    capturedResult.kind() == club.heiqi.qz_architect.blueprint.model.ConversionResult.Kind.SUPPORTED
+                        || capturedResult.kind() == club.heiqi.qz_architect.blueprint.model.ConversionResult.Kind.UNSUPPORTED);
+                if (capturedResult.kind() == club.heiqi.qz_architect.blueprint.model.ConversionResult.Kind.UNSUPPORTED) {
+                    assertFalse("拒绝必须说明原因: " + id + ":" + meta, capturedResult.diagnostic().isEmpty());
+                    continue;
+                }
+                BlueprintContent captured = capturedResult.value();
+                assertFalse("持久状态不得泄漏 metadata: " + id + ":" + meta,
+                    captured.getState().getPropertyCount() == 1
+                        && VanillaBlockStateEncoding.METADATA.equals(captured.getState().getPropertyKey(0)));
                 ConversionResult<ResolvedBlockState> restored = definition.resolve(captured.getState());
                 decided(id, restored);
                 if (id.getPath().equals("piston_extension")) {

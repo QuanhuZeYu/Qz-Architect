@@ -120,4 +120,54 @@ public class VanillaStateFamiliesTest {
         assertEquals(name + ":" + meta, ConversionResult.Kind.UNSUPPORTED,
             rule.transform(VanillaBlockStateEncoding.encode(id(name), meta), transform).kind());
     }
+    @Test public void captureStoresStairHalfAndFacingAsNamedSemantics() throws Exception {
+        club.heiqi.qz_architect.blueprint.model.ConversionResult<BlueprintState> result =
+            new AxisShapeFamily().capture(id("oak_stairs"), 6);
+        assertEquals(club.heiqi.qz_architect.blueprint.model.ConversionResult.Kind.SUPPORTED, result.kind());
+        BlueprintState state = result.value();
+        assertEquals("qz_architect:facing", propertyKey(state, "qz_architect:facing"));
+        assertEquals(club.heiqi.qz_architect.blueprint.model.StateValue.Direction.SOUTH,
+            property(state, "qz_architect:facing").getDirection());
+        assertEquals("top", property(state, "qz_architect:half").getToken());
+        assertEquals(ConversionResult.Kind.SUPPORTED,
+            new AxisShapeFamily().transform(state, Y).kind());
+    }
+
+    @Test public void captureStoresLogAxisAndSpeciesWithoutMetadataResidue() throws Exception {
+        club.heiqi.qz_architect.blueprint.model.ConversionResult<BlueprintState> result =
+            new AxisShapeFamily().capture(id("log"), 5);
+        assertEquals(club.heiqi.qz_architect.blueprint.model.ConversionResult.Kind.SUPPORTED, result.kind());
+        BlueprintState state = result.value();
+        assertEquals("spruce", property(state, "qz_architect:variant").getToken());
+        assertEquals(club.heiqi.qz_architect.blueprint.model.StateValue.Axis.X,
+            property(state, "qz_architect:axis").getAxis());
+        for (int i = 0; i < state.getPropertyCount(); i++) {
+            if (VanillaBlockStateEncoding.METADATA.equals(state.getPropertyKey(i))) {
+                throw new AssertionError("持久状态不应残留 metadata 属性");
+            }
+        }
+    }
+
+    @Test public void captureRejectsIllegalRailShapeAndUnexplainedPressureBits() throws Exception {
+        club.heiqi.qz_architect.blueprint.model.ConversionResult<BlueprintState> rail =
+            new RailFamily().capture(id("rail"), 10);
+        assertEquals(club.heiqi.qz_architect.blueprint.model.ConversionResult.Kind.UNSUPPORTED, rail.kind());
+        club.heiqi.qz_architect.blueprint.model.ConversionResult<BlueprintState> plate =
+            BasicStateFamily.ruleFor(id("stone_pressure_plate")).capture(id("stone_pressure_plate"), 2);
+        assertEquals(club.heiqi.qz_architect.blueprint.model.ConversionResult.Kind.UNSUPPORTED, plate.kind());
+    }
+
+    private static String propertyKey(BlueprintState state, String expected) {
+        for (int i = 0; i < state.getPropertyCount(); i++) {
+            if (expected.equals(state.getPropertyKey(i).toString())) return expected;
+        }
+        throw new AssertionError("缺少属性: " + expected);
+    }
+    private static club.heiqi.qz_architect.blueprint.model.StateValue property(BlueprintState state, String key) {
+        for (int i = 0; i < state.getPropertyCount(); i++) {
+            if (key.equals(state.getPropertyKey(i).toString())) return state.getPropertyValue(i);
+        }
+        throw new AssertionError("缺少属性: " + key);
+    }
+
 }

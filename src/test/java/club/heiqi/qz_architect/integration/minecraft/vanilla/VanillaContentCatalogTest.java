@@ -33,7 +33,10 @@ public class VanillaContentCatalogTest {
         VanillaContentCatalog ready = new VanillaContentCatalog(vanilla, vanilla, Arrays.asList(definition));
         assertSame(definition, ready.definition(STONE));
         assertSame(block, ready.definition(STONE).block());
-        assertEquals(11, VanillaBlockStateEncoding.metadata(definition.capture(new ResolvedBlockState(block, 11), new ComponentData[0]).getState()));
+        club.heiqi.qz_architect.blueprint.model.ConversionResult<club.heiqi.qz_architect.blueprint.model.BlueprintContent> captured =
+            definition.capture(new ResolvedBlockState(block, 11), new ComponentData[0]);
+        assertEquals(club.heiqi.qz_architect.blueprint.model.ConversionResult.Kind.UNSUPPORTED, captured.kind());
+        assertEquals(true, !captured.diagnostic().isEmpty());
         assertThrows(IllegalArgumentException.class, () -> definition.capture(new ResolvedBlockState(new Stone(), 0), new ComponentData[0]));
         assertEquals(ConversionResult.Kind.UNSUPPORTED, definition.resolve(VanillaBlockStateEncoding.encode(STONE, 11)).kind());
     }

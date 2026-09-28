@@ -13,6 +13,30 @@ public final class BasicStateFamily extends MetadataStateFamily {
     private final int allowed;
     private BasicStateFamily(ContentId id, int allowed) { this.id = id; this.allowed = allowed; }
     public static VanillaStateRule ruleFor(ContentId id) { return RULES.get(id); }
+    @Override protected club.heiqi.qz_architect.blueprint.model.ConversionResult<club.heiqi.qz_architect.blueprint.model.BlueprintState> captureState(ContentId source, int metadata) {
+        if (!id.equals(source) || (allowed & (1 << metadata)) == 0) {
+            return club.heiqi.qz_architect.blueprint.model.ConversionResult.unsupported("基础状态含未解释 metadata 位: " + source + ":" + metadata);
+        }
+        if (id.getPath().endsWith("pressure_plate")) {
+            return club.heiqi.qz_architect.blueprint.model.ConversionResult.supported(semantic(id,
+                new String[] { "powered" }, new club.heiqi.qz_architect.blueprint.model.StateValue[] {
+                    club.heiqi.qz_architect.blueprint.model.StateValue.booleanValue(metadata != 0) }));
+        }
+        if (metadata == 0) {
+            // 无额外状态位的合法零态由内容身份本身完整表达；其它 metadata 仍须进入专门状态族。
+            return club.heiqi.qz_architect.blueprint.model.ConversionResult.supported(semantic(id,
+                new String[0], new club.heiqi.qz_architect.blueprint.model.StateValue[0]));
+        }
+        return club.heiqi.qz_architect.blueprint.model.ConversionResult.unsupported("基础状态没有逐字段语义声明: " + id);
+    }
+
+    @Override protected int semanticMetadata(club.heiqi.qz_architect.blueprint.model.BlueprintState state) {
+        if (!id.equals(state.getType())) return -1;
+        if (!id.getPath().endsWith("pressure_plate")) return state.getPropertyCount() == 0 ? 0 : -1;
+        Boolean powered = bool(state, "powered");
+        return powered == null ? -1 : powered.booleanValue() ? 1 : 0;
+    }
+
     protected int map(ContentId source, int meta, OrthogonalTransform transform) {
         return id.equals(source) && (allowed & (1 << meta)) != 0 ? meta : -1;
     }

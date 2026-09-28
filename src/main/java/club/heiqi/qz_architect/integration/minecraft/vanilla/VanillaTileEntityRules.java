@@ -86,8 +86,10 @@ public final class VanillaTileEntityRules {
             return ConversionResult.unsupported("动态活塞缺少相邻成员、碰撞实体及本次运动上下文，无法可靠续接进度");
         }
         if (entity.equals("Skull")) {
-            int from = VanillaBlockStateEncoding.metadata(source.getState()) & 7;
-            int to = VanillaBlockStateEncoding.metadata(target) & 7;
+            VanillaStateRule skullStates = AttachmentFamily.ruleFor(source.getState().getType());
+            if (skullStates == null) return ConversionResult.unsupported("头颅状态族未注册");
+            int from = skullStates.metadata(source.getState()) & 7;
+            int to = skullStates.metadata(target) & 7;
             if (from < 1 || from > 5 || to < 1 || to > 5 || (from == 1) != (to == 1)) {
                 return ConversionResult.unsupported("头颅地面/墙面角色无法表达该变换");
             }

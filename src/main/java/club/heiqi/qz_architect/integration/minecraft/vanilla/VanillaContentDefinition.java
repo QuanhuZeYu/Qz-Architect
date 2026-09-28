@@ -37,12 +37,26 @@ public final class VanillaContentDefinition {
     public VanillaComponentRule components() { return components; }
     public MinecraftContentCapabilities.Cost cost() { return cost; }
     public MinecraftContentCapabilities.Classify classify() { return classify; }
-    public BlueprintContent capture(ResolvedBlockState observed, ComponentData[] data) {
+    public club.heiqi.qz_architect.blueprint.model.ConversionResult<BlueprintContent> capture(ResolvedBlockState observed, ComponentData[] data) {
         if (observed.getBlock() != block) throw new IllegalArgumentException("Observed block differs from bound vanilla identity");
-        return new BlueprintContent(VanillaBlockStateEncoding.encode(id, observed.getMetadata()), data);
+        club.heiqi.qz_architect.blueprint.model.ConversionResult<BlueprintState> state = states.capture(id, observed.getMetadata());
+        switch (state.kind()) {
+            case SUPPORTED:
+                return club.heiqi.qz_architect.blueprint.model.ConversionResult.supported(new BlueprintContent(state.value(), data));
+            case UNCLAIMED:
+                return club.heiqi.qz_architect.blueprint.model.ConversionResult.unclaimed();
+            case UNSUPPORTED:
+                return club.heiqi.qz_architect.blueprint.model.ConversionResult.unsupported(state.diagnostic());
+            case FAILED:
+                return club.heiqi.qz_architect.blueprint.model.ConversionResult.failed(state.cause());
+            case LOSSY:
+                return club.heiqi.qz_architect.blueprint.model.ConversionResult.lossy(
+                    new BlueprintContent(state.value(), data), state.losses(), state.diagnostic());
+            default:
+                throw new IllegalArgumentException("Unknown conversion result: " + state.kind());
+        }
     }
     public ConversionResult<ResolvedBlockState> resolve(BlueprintState state) throws IOException {
-        VanillaBlockStateEncoding.metadata(state);
         if (!id.equals(state.getType())) return ConversionResult.unsupported("Content differs from bound vanilla identity");
         return states.resolve(state, block);
     }
@@ -56,7 +70,7 @@ public final class VanillaContentDefinition {
     static VanillaContentDefinition withStates(ContentId id, Block block, VanillaStateRule states, VanillaMaterialRules materials,
         club.heiqi.qz_architect.integration.minecraft.MinecraftTileEntityDataAdapter trusted) {
         return new VanillaContentDefinition(id, block, states, VanillaTileEntityRules.forBlock(id, trusted),
-            materials::price, (source, resolved) -> VanillaTileEntityRules.isContainer(id));
+            (source, resolved) -> materials.price(source, resolved, states), (source, resolved) -> VanillaTileEntityRules.isContainer(id));
     }
 
 }

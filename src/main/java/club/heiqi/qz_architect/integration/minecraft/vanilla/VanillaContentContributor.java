@@ -24,6 +24,7 @@ import club.heiqi.qz_architect.blueprint.transform.OrthogonalTransform;
 import club.heiqi.qz_architect.integration.minecraft.MinecraftContentCapabilities;
 import club.heiqi.qz_architect.integration.minecraft.MinecraftRegistryView;
 import club.heiqi.qz_architect.integration.minecraft.MinecraftTileEntityDataAdapter;
+import club.heiqi.qz_architect.integration.minecraft.ResolvedBlockState;
 import club.heiqi.qz_architect.integration.minecraft.TrustedComponentServices;
 
 /** 普通 indexed bundle；原版没有调度特权，单能力可以被更高优先级贡献者覆盖。 */
@@ -44,7 +45,7 @@ public final class VanillaContentContributor {
                 String signature = "vanilla-1.7.10-v1:" + view.signature() + ":" + trusted.signature();
                 List<BoundContribution<?>> result = new ArrayList<>();
                 result.add(bound(catalog, signature, MinecraftContentCapabilities.CAPTURE, MinecraftContentCapabilities.OBSERVATION,
-                    observation -> ConversionResult.supported(catalog.definition(observation.id()).capture(observation.state(), observation.components()))));
+                    observation -> capture(catalog.definition(observation.id()), observation.state(), observation.components())));
                 result.add(bound(catalog, signature, MinecraftContentCapabilities.RESOLVE, VanillaBlockStateEncoding.SCHEMA,
                     source -> catalog.definition(source.getState().getType()).resolve(source.getState())));
                 result.add(bound(catalog, signature, MinecraftContentCapabilities.TRANSFORM, VanillaBlockStateEncoding.SCHEMA,
@@ -67,6 +68,18 @@ public final class VanillaContentContributor {
         SchemaRef schema, T implementation) {
         return new BoundContribution<>(new ContributionDescriptor<>(ID, capability, ContentSelection.indexed(catalog.ids()),
             SchemaRange.exactly(schema), 0, signature, ContributionDescriptor.ExecutionDomain.OWNER_THREAD), implementation);
+    }
+    private static ConversionResult<BlueprintContent> capture(VanillaContentDefinition definition, ResolvedBlockState observed,
+        ComponentData[] components) {
+        club.heiqi.qz_architect.blueprint.model.ConversionResult<BlueprintContent> result = definition.capture(observed, components);
+        switch (result.kind()) {
+            case SUPPORTED: return ConversionResult.supported(result.value());
+            case UNCLAIMED: return ConversionResult.unclaimed();
+            case UNSUPPORTED: return ConversionResult.unsupported(result.diagnostic());
+            case FAILED: return ConversionResult.failed(result.cause());
+            case LOSSY: return ConversionResult.lossy(result.value(), result.losses(), result.diagnostic());
+            default: throw new IllegalArgumentException("Unknown conversion result: " + result.kind());
+        }
     }
     private static ConversionResult<BlueprintContent> transform(VanillaContentDefinition definition, BlueprintContent source,
         OrthogonalTransform transform) throws IOException {

@@ -33,8 +33,12 @@ public final class VanillaMaterialRules {
         numericItems = Collections.unmodifiableMap(numeric);
     }
     public ConversionResult<MaterialPrice> price(BlueprintContent content, ResolvedBlockState resolved) throws IOException {
+        return price(content, resolved, null);
+    }
+    public ConversionResult<MaterialPrice> price(BlueprintContent content, ResolvedBlockState resolved, VanillaStateRule states)
+        throws IOException {
         ContentId id = content.getState().getType();
-        int meta = VanillaBlockStateEncoding.metadata(content.getState());
+        int meta = states == null ? VanillaBlockStateEncoding.metadata(content.getState()) : states.metadata(content.getState());
         if (!"minecraft".equals(id.getNamespace()) || meta != resolved.getMetadata()) {
             return ConversionResult.unsupported("原版材料与有效目标状态不一致: " + id);
         }

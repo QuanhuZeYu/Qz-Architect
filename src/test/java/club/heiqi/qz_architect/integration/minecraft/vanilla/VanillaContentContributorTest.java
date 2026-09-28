@@ -51,7 +51,7 @@ public class VanillaContentContributorTest {
             BlueprintContent captured = rules.capture(world, 11, 12, 13);
             assertArrayEquals(new int[] { 1, 1, 1 }, new int[] { world.blockReads, world.metadataReads, world.tileReads });
             assertEquals(VanillaBlockStateEncoding.SCHEMA, captured.getState().getSchema());
-            assertEquals(2, VanillaBlockStateEncoding.metadata(captured.getState()));
+            assertEquals(2, new DirectionalFamily().metadata(captured.getState()));
             world.tile.burn = 0;
             assertEquals(120, rules.components().readFields(captured.getComponent(ComponentData.BLOCK_ENTITY)).getShort("BurnTime"));
             assertFalse(rules.components().readFields(captured.getComponent(ComponentData.BLOCK_ENTITY)).hasKey("x"));

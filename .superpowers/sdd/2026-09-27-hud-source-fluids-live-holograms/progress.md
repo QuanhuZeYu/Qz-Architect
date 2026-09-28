@@ -38,7 +38,17 @@
 - 裁决：旧快照对象继续保留旧来源/目标环境和语义身份；适配器声明只用于候选筛选，选择到真实绑定后再次复核来源、目标和 schema；缺失或拒绝的迁移结果不降级为空气或可执行结果。
 - 提交：待提交，提交说明：`功能：声明适配范围并接入语义迁移`。
 
-任务 4：未开始
+## 任务 4：已完成
+
+- 失败测试：先运行任务四筛选测试，生产状态族和物品语义尚未完整接入时由编译与覆盖断言失败；随后按真实反馈补齐 double_stone_slab、hay、quartz、slab、anvil、mushroom、portal 的显式状态与逆编码，并修复 VanillaTileEntityRules 对 skull 组件的裸 metadata 读取。
+- 最小实现：原版方块持久状态统一通过 VanillaStateRule 的 capture/metadata 接口表达；轴、半部、形状、品种、方向集合、damage、boolean 和有域整数均保存为显式属性。蘑菇盖额外保存 pattern，并校验其与 faces 一致，解决多个原版 metadata 共享同一方向集合造成的恒等变换丢失。
+- 物品语义：新增 MinecraftItemSemantics、VanillaItemSemantics 和 NativeReferenceProof；物品捕获保留来源与完整性，恢复校验 item schema、damage、数量和根 NBT，数字 id/Count/Damage 无 NativeReferenceProof 时返回 UNSUPPORTED，不把未证明的数字引用作为生存执行输入。
+- 组件与材料边界：配对结构、tile entity 和材料规则通过状态族反编码显式状态；仅保留明确的 capture/resolve 兼容边界，不把持久语义重新降级为唯一 qz_architect:metadata 属性。运动活塞保存 carried_metadata 观察值，但因缺少搬运上下文继续拒绝恢复。
+- 测试：任务四核心筛选测试 VanillaStateFamiliesTest、VanillaCoverageTest、VanillaContentCatalogTest、MinecraftItemSemanticsTest — 18 tests completed, 1 skipped，BUILD SUCCESSFUL；furnace contributor 定向回归 — BUILD SUCCESSFUL。
+- 回归修复：完整构建暴露 VanillaContentContributorTest 仍直接调用旧 VanillaBlockStateEncoding.metadata(...)；测试断言已迁移到 DirectionalFamily.metadata(...)，保留 lit furnace metadata 为 2 的原意。
+- 完整验证：gradlew.bat build --no-daemon — BUILD SUCCESSFUL，1091 tests completed, 3 skipped；git diff --check — 通过；blueprint/** 平台导入检查 — 0 条 net.minecraft / net.minecraftforge import；工作树路径检查仅包含本任务的 src/main、src/test 和本进度笔记。
+- 提交：待提交，提交说明：功能：持久化原版方块与物品语义。
+
 任务 5：未开始
 任务 6：未开始
 任务 7：未开始

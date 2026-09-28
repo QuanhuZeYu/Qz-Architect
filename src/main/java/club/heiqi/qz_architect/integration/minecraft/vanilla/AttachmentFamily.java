@@ -1,6 +1,8 @@
 package club.heiqi.qz_architect.integration.minecraft.vanilla;
 
+import club.heiqi.qz_architect.blueprint.model.BlueprintState;
 import club.heiqi.qz_architect.blueprint.model.ContentId;
+import club.heiqi.qz_architect.blueprint.model.StateValue;
 import club.heiqi.qz_architect.blueprint.model.StateValue.Direction;
 import club.heiqi.qz_architect.blueprint.transform.OrthogonalTransform;
 
@@ -15,7 +17,12 @@ public final class AttachmentFamily extends MetadataStateFamily {
     // 关态手柄的有向偏转；只保留无向轴会把镜像误当成同一状态，或偷偷翻转电源位。
     private static final Direction[] LEVER_LEAN = { Direction.EAST, Direction.UP, Direction.UP, Direction.UP,
         Direction.UP, Direction.SOUTH, Direction.EAST, Direction.SOUTH };
+    private static final String[] LEVER_MOUNTS = { "floor_east", "wall_west", "wall_east", "wall_north",
+        "wall_south", "ceiling_south", "ceiling_east", "floor_south" };
+
+    public static boolean contains(ContentId id) { return id != null && "minecraft".equals(id.getNamespace()) && ruleFor(id) != null; }
     public static VanillaStateRule ruleFor(ContentId id) {
+        if (id == null) return null;
         switch (id.getPath()) {
             case "torch": case "redstone_torch": case "unlit_redstone_torch": case "stone_button": case "wooden_button":
             case "lever": case "trapdoor": case "vine": case "ladder": case "standing_sign": case "wall_sign": case "skull": case "tripwire":
@@ -23,6 +30,101 @@ public final class AttachmentFamily extends MetadataStateFamily {
             default: return null;
         }
     }
+
+    @Override protected club.heiqi.qz_architect.blueprint.model.ConversionResult<BlueprintState> captureState(ContentId id, int meta) {
+        String name = id.getPath();
+        switch (name) {
+            case "torch": case "redstone_torch": case "unlit_redstone_torch":
+                return meta >= 1 && meta <= 5 ? supported(id, new String[] { "facing" }, StateValue.direction(TORCH[meta]))
+                    : unsupported("火把附着面含未解释 metadata 位: " + meta);
+            case "stone_button": case "wooden_button": {
+                int side = meta & 7;
+                return side >= 1 && side <= 4 ? supported(id, new String[] { "facing", "powered" },
+                    StateValue.direction(TORCH[side]), StateValue.booleanValue((meta & 8) != 0))
+                    : unsupported("按钮附着面含未解释 metadata 位: " + meta);
+            }
+            case "lever": {
+                int mount = meta & 7;
+                return mount < LEVER_MOUNTS.length ? supported(id, new String[] { "mount", "powered" },
+                    StateValue.token(LEVER_MOUNTS[mount]), StateValue.booleanValue((meta & 8) != 0))
+                    : unsupported("拉杆安装姿态含未解释 metadata 位: " + meta);
+            }
+            case "trapdoor":
+                return supported(id, new String[] { "facing", "half", "open" }, StateValue.direction(TRAPDOOR[meta & 3]),
+                    StateValue.token((meta & 8) == 0 ? "bottom" : "top"), StateValue.booleanValue((meta & 4) != 0));
+            case "vine":
+                return supported(id, new String[] { "faces" }, StateValue.directionSet(vineMask(meta)));
+            case "ladder": case "wall_sign":
+                return meta >= 2 && meta <= 5 ? supported(id, new String[] { "facing" }, StateValue.direction(WALL[meta - 2]))
+                    : unsupported("墙面附着方向含未解释 metadata 位: " + meta);
+            case "standing_sign":
+                return StateValue.discreteYaw(16, meta) == null ? unsupported("告示牌旋转不可表达: " + meta)
+                    : supported(id, new String[] { "rotation" }, StateValue.discreteYaw(16, meta));
+            case "skull": {
+                Direction facing = meta == 1 ? Direction.UP : meta >= 2 && meta <= 5 ? WALL[meta - 2] : null;
+                return facing == null ? unsupported("头颅附着方向含未解释 metadata 位: " + meta)
+                    : supported(id, new String[] { "facing" }, StateValue.direction(facing));
+            }
+            case "tripwire":
+                return supported(id, new String[] { "attached", "disarmed", "powered", "suspended" },
+                    StateValue.booleanValue((meta & 2) != 0), StateValue.booleanValue((meta & 4) != 0),
+                    StateValue.booleanValue((meta & 8) != 0), StateValue.booleanValue((meta & 1) != 0));
+            default: return unsupported("附着状态族未声明身份: " + id);
+        }
+    }
+
+    @Override protected int semanticMetadata(BlueprintState state) {
+        if (state == null || !contains(state.getType())) return -1;
+        String name = state.getType().getPath();
+        switch (name) {
+            case "torch": case "redstone_torch": case "unlit_redstone_torch":
+                return attachment(direction(state, "facing"), 5);
+            case "stone_button": case "wooden_button": {
+                int side = attachment(direction(state, "facing"), 4); Boolean powered = bool(state, "powered");
+                return side < 0 || powered == null ? -1 : side | (powered.booleanValue() ? 8 : 0);
+            }
+            case "lever": {
+                String mount = token(state, "mount"); Boolean powered = bool(state, "powered");
+                int value = index(LEVER_MOUNTS, mount);
+                return value < 0 || powered == null ? -1 : value | (powered.booleanValue() ? 8 : 0);
+            }
+            case "trapdoor": {
+                int side = directionIndex(TRAPDOOR, direction(state, "facing"));
+                String half = token(state, "half"); Boolean open = bool(state, "open");
+                return side < 0 || open == null || !("bottom".equals(half) || "top".equals(half)) ? -1
+                    : side | (open.booleanValue() ? 4 : 0) | ("top".equals(half) ? 8 : 0);
+            }
+            case "vine": {
+                StateValue faces = property(state, "faces");
+                if (faces == null || faces.getKind() != StateValue.Kind.DIRECTION_SET) return -1;
+                int value = 0;
+                for (int i = 0; i < VINE.length; i++) if (faces.containsDirection(VINE[i])) value |= 1 << i;
+                return value;
+            }
+            case "ladder": case "wall_sign":
+                return wall(direction(state, "facing"));
+            case "standing_sign": {
+                StateValue rotation = property(state, "rotation");
+                return rotation != null && rotation.getKind() == StateValue.Kind.DISCRETE_YAW
+                    && rotation.getDiscreteYawStepCount() == 16 ? (int) rotation.getDiscreteYawIndex() : -1;
+            }
+            case "skull": {
+                Direction facing = direction(state, "facing");
+                if (facing == Direction.UP) return 1;
+                int wall = directionIndex(WALL, facing);
+                return wall < 0 ? -1 : wall + 2;
+            }
+            case "tripwire": {
+                Boolean attached = bool(state, "attached"), disarmed = bool(state, "disarmed"),
+                    powered = bool(state, "powered"), suspended = bool(state, "suspended");
+                return attached == null || disarmed == null || powered == null || suspended == null ? -1
+                    : (suspended.booleanValue() ? 1 : 0) | (attached.booleanValue() ? 2 : 0)
+                    | (disarmed.booleanValue() ? 4 : 0) | (powered.booleanValue() ? 8 : 0);
+            }
+            default: return -1;
+        }
+    }
+
     protected int map(ContentId id, int meta, OrthogonalTransform transform) {
         switch (id.getPath()) {
             case "torch": case "redstone_torch": case "unlit_redstone_torch":
@@ -66,6 +168,7 @@ public final class AttachmentFamily extends MetadataStateFamily {
             default: return -1;
         }
     }
+
     protected String restorationProblem(ContentId id, int meta) {
         if ("tripwire".equals(id.getPath()) && (meta & 1) != 0) {
             // 检测实体时才安排复检刻；只恢复触发位无法重建释放时机。
@@ -77,13 +180,43 @@ public final class AttachmentFamily extends MetadataStateFamily {
         }
         return null;
     }
+
+    private static club.heiqi.qz_architect.blueprint.model.ConversionResult<BlueprintState> supported(ContentId id,
+        String[] names, StateValue... values) {
+        return club.heiqi.qz_architect.blueprint.model.ConversionResult.supported(semantic(id, names, values));
+    }
+    private static club.heiqi.qz_architect.blueprint.model.ConversionResult<BlueprintState> unsupported(String reason) {
+        return club.heiqi.qz_architect.blueprint.model.ConversionResult.unsupported(reason);
+    }
+    private static int vineMask(int meta) {
+        int value = 0;
+        for (int i = 0; i < VINE.length; i++) if ((meta & (1 << i)) != 0) value |= 1 << VINE[i].getCode();
+        return value;
+    }
+    private static int attachment(Direction value, int max) {
+        if (value == null) return -1;
+        for (int i = 1; i <= max; i++) if (TORCH[i] == value) return i;
+        return -1;
+    }
     private static int attachment(int meta, int max, OrthogonalTransform transform) {
         if (meta < 1 || meta > max) return -1;
-        int target = directionIndex(TORCH, transform.transformDirection(TORCH[meta]));
-        return target >= 1 && target <= max ? target : -1;
+        return attachment(transform.transformDirection(TORCH[meta]), max);
+    }
+    private static int wall(Direction value) {
+        int index = directionIndex(WALL, value);
+        return index < 0 ? -1 : index + 2;
     }
     private static int wall(int meta, OrthogonalTransform transform) {
         if (meta < 2 || meta > 5 || !upright(transform)) return -1;
-        return 2 + directionIndex(WALL, transform.transformDirection(WALL[meta - 2]));
+        return wall(transform.transformDirection(WALL[meta - 2]));
+    }
+    private static int index(String[] values, String value) {
+        if (value == null) return -1;
+        for (int i = 0; i < values.length; i++) if (values[i].equals(value)) return i;
+        return -1;
+    }
+    private static Direction direction(BlueprintState state, String name) {
+        StateValue value = property(state, name);
+        return value != null && value.getKind() == StateValue.Kind.DIRECTION ? value.getDirection() : null;
     }
 }

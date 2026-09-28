@@ -1,6 +1,7 @@
 package club.heiqi.qz_architect.integration.minecraft.vanilla;
 
 import club.heiqi.qz_architect.blueprint.model.ContentId;
+import club.heiqi.qz_architect.blueprint.model.StateValue;
 import club.heiqi.qz_architect.blueprint.model.StateValue.Direction;
 import club.heiqi.qz_architect.blueprint.transform.OrthogonalTransform;
 
@@ -19,6 +20,38 @@ public final class RailFamily extends MetadataStateFamily {
             default: return null;
         }
     }
+    private static final String[] SHAPES = { "straight_ns", "straight_ew", "ascending_east", "ascending_west",
+        "ascending_north", "ascending_south", "curve_se", "curve_sw", "curve_nw", "curve_ne" };
+
+    @Override protected club.heiqi.qz_architect.blueprint.model.ConversionResult<club.heiqi.qz_architect.blueprint.model.BlueprintState> captureState(ContentId id, int metadata) {
+        String name = id.getPath();
+        if (!(name.equals("rail") || name.equals("golden_rail") || name.equals("detector_rail") || name.equals("activator_rail"))) {
+            return club.heiqi.qz_architect.blueprint.model.ConversionResult.unsupported("未知轨道内容: " + id);
+        }
+        int shape = name.equals("rail") ? metadata : metadata & 7;
+        int limit = name.equals("rail") ? CONNECTIONS.length : 6;
+        if (shape < 0 || shape >= limit) return club.heiqi.qz_architect.blueprint.model.ConversionResult.unsupported("轨道形状含未解释位: " + metadata);
+        if (name.equals("rail")) {
+            return club.heiqi.qz_architect.blueprint.model.ConversionResult.supported(semantic(id,
+                new String[] { "shape" }, new club.heiqi.qz_architect.blueprint.model.StateValue[] { StateValue.token(SHAPES[shape]) }));
+        }
+        return club.heiqi.qz_architect.blueprint.model.ConversionResult.supported(semantic(id,
+            new String[] { "powered", "shape" }, new club.heiqi.qz_architect.blueprint.model.StateValue[] {
+                StateValue.booleanValue((metadata & 8) != 0), StateValue.token(SHAPES[shape]) }));
+    }
+
+    @Override protected int semanticMetadata(club.heiqi.qz_architect.blueprint.model.BlueprintState state) {
+        String name = state.getType().getPath();
+        String shapeName = token(state, "shape");
+        int shape = -1;
+        for (int i = 0; i < SHAPES.length; i++) if (SHAPES[i].equals(shapeName)) shape = i;
+        int limit = name.equals("rail") ? CONNECTIONS.length : 6;
+        if (shape < 0 || shape >= limit) return -1;
+        if (name.equals("rail")) return shape;
+        Boolean powered = bool(state, "powered");
+        return powered == null ? -1 : shape | (powered.booleanValue() ? 8 : 0);
+    }
+
     protected int map(ContentId id, int meta, OrthogonalTransform transform) {
         String name = id.getPath();
         if (!("rail".equals(name) || "golden_rail".equals(name) || "detector_rail".equals(name)
