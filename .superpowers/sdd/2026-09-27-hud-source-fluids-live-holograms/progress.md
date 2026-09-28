@@ -14,9 +14,19 @@
 - 失败修复：第一次 GREEN 编译反馈缺少 `CaptureObservation` 的 `SourceManifest` import；补充唯一缺失 import 后复跑通过。
 - 筛选测试：`gradlew.bat test --tests club.heiqi.qz_architect.blueprint.model.BlueprintContentTest --tests club.heiqi.qz_architect.blueprint.capture.CaptureCompletenessTest --tests club.heiqi.qz_architect.server.CaptureJobTest --tests club.heiqi.qz_architect.integration.minecraft.CaptureRecoveryInspectorTest` — `BUILD SUCCESSFUL`。
 - 完整验证：`gradlew.bat build` — `BUILD SUCCESSFUL`；`git diff --check` — 通过；`blueprint/**` 平台导入检查 — `0` 条 `net.minecraft` / `net.minecraftforge` import。
-- 提交：待本地提交，提交说明：`功能：建立来源观察与内容完整性值`。
+- 提交：`8629db7`，提交说明：`功能：建立来源观察与内容完整性值`。
 
-任务 2：未开始
+## 任务 2：已完成
+
+- 失败测试：先运行 `gradlew.bat test --tests club.heiqi.qz_architect.blueprint.inventory.InventoryContentsTest --tests club.heiqi.qz_architect.blueprint.projection.InventoryTransferTest`，在库存槽位、编码器、交付责任类型尚未实现时由 `compileTestJava` 失败，报告 39 个缺失符号；判定为生产契约缺失红灯。
+- 最小实现：新增不可变 `InventoryContents`/`Slot`，显式区分 `EMPTY`、`PRESENT`、`UNOBSERVED`，拒绝重复槽位、非正数量并用 `Math.addExact` 拒绝总量溢出；新增 `InventoryComponentCodec` 的 inventory `VERSION=0` 编码，使用稳定槽位 ID、显式槽位标签、数量和显式 `StateValue` wire 标签，未知组件 schema 只保留原始 schema/payload，不递归解释物品包。
+- 责任契约：新增 `TransferKey`、`InventoryAction`、`SettlementState`、`InventoryTransfer` 和 `InventoryEffect`；`charged = delivered + noEffect + unknown`，交付与回收分离，只有无效果证明可一次性领取退款，未知效果进入持久 `SETTLING`，`RESERVED` 取消产生全额可领取责任。
+- 测试覆盖：重复槽位、非正 `PRESENT`、`long` 溢出、`EMPTY`/`UNOBSERVED` 区分、v0 编解码稳定往返、重复 `beginAttempt`、重复/超额回执、交付 3 个后剩余 2 个无效果只退款一次、`RESERVED` 取消、未知效果结算和重复回放拒绝、`DELIVERY`/`RECLAIM` 映射分离。
+- 筛选测试：`gradlew.bat test --tests club.heiqi.qz_architect.blueprint.inventory.InventoryContentsTest --tests club.heiqi.qz_architect.blueprint.inventory.InventoryTransferTest` — `BUILD SUCCESSFUL`。
+- 完整验证：`gradlew.bat build` — `BUILD SUCCESSFUL`；`git diff --check` — 通过；`blueprint/**` 平台导入检查 — `0` 条 `net.minecraft` / `net.minecraftforge` import。
+- 裁决：槽位快照按 `ContentId` 规范排序后冻结，避免编码顺序影响身份；未知效果的重复持久回放通过已结算状态拒绝，不会重复增加退款。
+- 提交：已完成独立本地提交，提交说明：`功能：定义库存语义与交付责任`。
+
 任务 3：未开始
 任务 4：未开始
 任务 5：未开始

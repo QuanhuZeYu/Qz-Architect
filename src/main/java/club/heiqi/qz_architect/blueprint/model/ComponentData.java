@@ -3,7 +3,7 @@ package club.heiqi.qz_architect.blueprint.model;
 import java.util.Arrays;
 import java.util.Objects;
 
-/** 有身份的不可变组件字节；声明格式不授予解码或应用权限，限额由可信边界执行。 */
+/** 有身份的不可变组件字节；payload 由所属 codec 按 schema 拥有，声明格式不授予猜读、解码或应用权限，未知 schema 只能原样保留。 */
 public final class ComponentData {
     public static final ContentId BLOCK_ENTITY = ContentId.parse("minecraft:block_entity");
     public static final SchemaRef MINECRAFT_1_7_10_NBT =
