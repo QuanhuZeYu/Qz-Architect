@@ -346,7 +346,7 @@ void ProjectionSubscription.invalidate(InvalidationReason reason);
   - 门禁只挡 CREATE：能力被拒或未声明的会话仍可对已有投影发操作（沿既有归属/作用域检查）；计划步骤 1「普通客户端不能请求未授权投影」随任务 13 订阅授权落地，勾选时不算完成。
   - `readText` 宽松 UTF-8 替换：只会导致多一次拒绝，不会放行，暂不改。
 
-## 任务 10：持久化投影库存与结算责任（本轮实现，待独立评审）
+## 任务 10：持久化投影库存与结算责任（提交 bad94c0，已评审并修复）
 
 - 实现：
   - 新建 `SettlementRecord`（含 `Origin`：来源适配器 ID、契约、有效目标代）、`ReclaimRecord`、`PersistentInventoryLedger`、`InventoryRecovery`；`Projection` 持有责任账（`getInventoryLedger()`），账与容器 B 同一份存档提交。
@@ -368,3 +368,21 @@ void ProjectionSubscription.invalidate(InvalidationReason reason);
   - CLOSING 期间若将来有 SETTLING 被解决为无效果，返还入账会超过冻结期初余额，写侧会拒绝落盘：需在任务 12 生产者落地时定下「终结后的返还归属」（并入交付或记新责任）。
   - 终结条目作为幂等键永久保留，上限 65536 条，满额拒绝新扣款；键粒度由任务 11/12 生产者决定后再评估回收。
   - 已交付 / 未交付 / 未知 / 返还四个合计只有测试消费者，显示消费者随 HUD（任务 13/14）接入。
+
+### 任务 10 评审（a031392f）与修复提交
+
+- 评审结论：无阻断；重要 4 条、次要 8 条。以下在「修复：任务 10 评审意见」提交中处理：
+  - 重要 1（删档丢 SETTLING）：取消 `finishClosing` 与 REMOVE `onRemoveSettled` 删档前经 `retainsUnresolvedTransfers` 守卫——仍有未证明效果的责任时保留存档与 CLOSING，回报 `STATE_NOT_ALLOWED`（复用既有码，不新增 wire 码），责任被证明后下一次终结请求删档。账新增 `hasUnresolvedTransfers()`。
+  - 重要 2（reserve 布尔歧义）：同键同条款但已离开 RESERVED（尝试中、未知、已终结/已撤回）一律 `IllegalStateException`、零改动；false 只表示「仍为 RESERVED 的重放，扣款仍在，可继续 beginAttempt」。约束任务 11/12 生产者：键必须带每次尝试的代，不能跨重试复用。
+  - 重要 3（重放失败仍冻结）：`lockClosing` 改为返回 boolean，自己执行重放，失败即不冻结、不改状态；取消回报 `SERVER_STORAGE_UNAVAILABLE`，REMOVE 在冻结失败时回报存储不可用且不推进 `lastRemoveRequestId`，停机接管记 ERROR 且不落盘。`replayInventory` javadoc 改为如实描述「失败前已收敛的条目留在内存，仍是合法状态」。
+  - 重要 4（解码逐状态不变量无证据）：新增 `restoreRejectsCountsThatFitTheChargeButNotTheirState`，每条篡改记录都不超过扣款合计，并先以同形状合法记录做基线；变异验证：把 `InventoryTransfer.restore` 的逐状态判据改为恒真后该用例失败（已还原）。
+  - 次要 5：解码同时捕获 `ArithmeticException` 转 IOException。
+  - 次要 7：RESERVED / ATTEMPTING / CANCELLED 带原因即拒收。
+  - 次要 11：`Origin` javadoc 写明契约代以字符串保存、只做相等比较。
+  - 次要 12：`creditReturns` 预检阶段显式检查未决信用凭据（`MaterialBuffer.requireNoPendingCredit` 改为包内可见），新增用例。
+- 证据：红——新测试编译失败（`hasUnresolvedTransfers` 找不到符号，3 处）；绿——筛选 55 测试 0 失败；`gradlew.bat build --no-daemon` 1175 测试 0 失败 3 跳过；`git diff --check` 通过。
+- 未处理（登记）：
+  - 次要 6（责任段字节上界 / 终结条目回收）：随任务 11/12 生产者确定键粒度后再定，已在承接债务中。
+  - 次要 8（接管后重放不广播）：调用方随后都会广播，影响小，不改。
+  - 次要 9（无消费者 API）：合计与 `reclaims()` 显示消费者随任务 13/14；`resolveUnknown*` 的解决路径随任务 12/13。需在最终汇报请用户在「计划要求分开显示」与「无消费者不建」之间拍板。
+  - 次要 10：S 断言在 S 为空的前提下偏弱、v3 伪造旧档用例价值低、`InventoryReplayWiringTest` 反射与临时目录不清理——暂不改，最终评审再看。
