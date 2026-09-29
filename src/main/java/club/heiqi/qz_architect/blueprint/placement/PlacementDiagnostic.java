@@ -11,6 +11,17 @@ public final class PlacementDiagnostic {
     private final String stage;
     private final String group;
     private final String reason;
+    /**
+     * 未被观察的位置没有内容身份：诊断用固定身份占位，既不伪装成任何具体方块，也不伪装成空气。
+     */
+    public static final ContentId NO_CONTENT = ContentId.parse("qz_architect:no_content");
+
+    /** 无内容身份的诊断工厂；只有确实没有观察到内容的定位才该用它。 */
+    public static PlacementDiagnostic withoutContent(long sourceIndex, long targetIndex,
+        String stage, String group, String reason) {
+        return new PlacementDiagnostic(NO_CONTENT, sourceIndex, targetIndex, stage, group, reason);
+    }
+
     public PlacementDiagnostic(ContentId contentId, long sourceIndex, long targetIndex,
         String stage, String group, String reason) {
         this.contentId = Objects.requireNonNull(contentId, "contentId");

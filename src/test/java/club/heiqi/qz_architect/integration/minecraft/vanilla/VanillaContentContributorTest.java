@@ -22,13 +22,18 @@ import club.heiqi.qz_architect.blueprint.adapter.ContentSelection;
 import club.heiqi.qz_architect.blueprint.adapter.ConversionResult;
 import club.heiqi.qz_architect.blueprint.adapter.RuleSnapshot;
 import club.heiqi.qz_architect.blueprint.adapter.SchemaRange;
+import club.heiqi.qz_architect.blueprint.capture.CaptureCell;
 import club.heiqi.qz_architect.blueprint.capture.CaptureCompleteness;
 import club.heiqi.qz_architect.blueprint.capture.CaptureIgnoreReason;
 import club.heiqi.qz_architect.blueprint.capture.LegacyBlockStateEncoding;
 import club.heiqi.qz_architect.blueprint.model.Blueprint;
 import club.heiqi.qz_architect.blueprint.model.BlueprintContent;
 import club.heiqi.qz_architect.blueprint.model.BlueprintHeader;
+import club.heiqi.qz_architect.blueprint.model.BlueprintState;
 import club.heiqi.qz_architect.blueprint.model.ComponentData;
+import club.heiqi.qz_architect.blueprint.model.CubicCell;
+import club.heiqi.qz_architect.blueprint.model.PaletteIdVolume;
+import club.heiqi.qz_architect.blueprint.placement.PlacementSlot;
 import club.heiqi.qz_architect.blueprint.model.ContentId;
 import club.heiqi.qz_architect.blueprint.model.EnvironmentManifest;
 import club.heiqi.qz_architect.blueprint.model.SourceManifest;
@@ -165,6 +170,47 @@ public class VanillaContentContributorTest {
             assertEquals("变换另存不得把来源代降级为 unknown", source, materialized.getSource());
             assertEquals(41L, materialized.getSource().captureGeneration());
         }
+    }
+
+    @Test public void ignoredAndUnobservedPositionsNeverBecomeExecutableTargets() throws Exception {
+        try (Fixture fixture = new Fixture()) {
+            ContributionRegistry registry = fixture.registry();
+            registry.freeze();
+            MinecraftContentRules rules = new MinecraftContentRules(registry.snapshot());
+            BlueprintContent captured = rules.capture(world(fixture.blocks.get(FURNACE)), 0, 0, 0);
+            BlueprintHeader header = new BlueprintHeader(ContentId.parse("test:capture_kinds"), "Kinds", 3, 1, 1);
+            Blueprint blueprint = Blueprint.builder(header)
+                .append(cellWithCaptureKinds(captured.getState(), captured.getComponents())).build();
+            TransformedPlacementCursor cursor =
+                new TransformedPlacementCursor(blueprint, OrthogonalTransform.identity(), rules);
+
+            PlacementSlot observed0 = cursor.get(0);
+            assertTrue("普通观察位置仍照常安装: " + observed0.getDiagnostic(), observed0.isSupported());
+            PlacementSlot ignored = cursor.get(1);
+            assertFalse("明确忽略的位置不得成为可执行目标", ignored.isSupported());
+            assertEquals("ignored", ignored.getDiagnostic().getStage());
+            assertTrue("忽略原因必须传到诊断", ignored.getDiagnostic().getReason().contains("流动"));
+            assertFalse("明确忽略的位置不是空气，不得参与清理", cursor.isEmpty(1));
+            PlacementSlot unobserved = cursor.get(2);
+            assertFalse("未观察的位置不得成为可执行目标", unobserved.isSupported());
+            assertEquals("unobserved", unobserved.getDiagnostic().getStage());
+            assertFalse("未观察的位置不是空气，不得被清理或覆盖", cursor.isEmpty(2));
+        }
+    }
+
+    /** 一个 cell：x=0 普通观察（带必要组件）、x=1 明确忽略（原始状态仍占调色板）、x=2 未观察（调色板为空）。 */
+    private static CubicCell cellWithCaptureKinds(BlueprintState observed, ComponentData[] observedComponents) {
+        PaletteIdVolume.Builder ids = new PaletteIdVolume.Builder(CubicCell.VOLUME, 2);
+        for (int index = 0; index < CubicCell.VOLUME; index++) {
+            ids.append(index == 0 || index == 1 ? 1 : 0);
+        }
+        BlueprintContent original = new BlueprintContent(observed, new ComponentData[0]);
+        return new CubicCell(new BlueprintState[] { BlueprintState.empty(), observed }, ids.freeze(),
+            new int[] { 0 }, new ComponentData[][] { observedComponents },
+            new CaptureCell[] {
+                CaptureCell.ignored(1, CaptureIgnoreReason.undeterminedFluid(original,
+                    "流体处于流动状态，只有可证明的源流体才能被捕获")),
+                CaptureCell.unobserved(2, "该位置未被观察") });
     }
 
     private static SourceManifest capturedSource() {

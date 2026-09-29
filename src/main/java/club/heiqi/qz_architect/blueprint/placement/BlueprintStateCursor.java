@@ -7,6 +7,7 @@ import club.heiqi.qz_architect.blueprint.model.CellSource;
 import club.heiqi.qz_architect.blueprint.model.BlueprintState;
 import club.heiqi.qz_architect.blueprint.model.CubicCell;
 import club.heiqi.qz_architect.blueprint.model.ComponentData;
+import club.heiqi.qz_architect.blueprint.capture.CaptureCell;
 import club.heiqi.qz_architect.blueprint.model.BlueprintContent;
 
 /** Random and canonical linear access over the logical blueprint AABB, excluding cell padding. */
@@ -74,6 +75,21 @@ public final class BlueprintStateCursor {
 
     public BlueprintContent getContent(long linearIndex) throws java.io.IOException {
         return getContent(localX(linearIndex), localY(linearIndex), localZ(linearIndex));
+    }
+
+    /**
+     * @return 该逻辑格的显式捕获记录；普通 cell 数据权威时返回 null
+     * @throws java.io.IOException 来源按需读取失败
+     */
+    public CaptureCell getCaptureCell(long linearIndex) throws java.io.IOException {
+        return getCaptureCell(localX(linearIndex), localY(linearIndex), localZ(linearIndex));
+    }
+
+    /** @throws java.io.IOException 来源按需读取失败 */
+    public CaptureCell getCaptureCell(long localX, long localY, long localZ) throws java.io.IOException {
+        CubicCell cell = cellAt(localX, localY, localZ);
+        return cell.getCaptureCell(CubicCell.localIndex(
+            (int) (localX % CubicCell.EDGE), (int) (localY % CubicCell.EDGE), (int) (localZ % CubicCell.EDGE)));
     }
 
     public BlueprintContent getContent(long x, long y, long z) throws java.io.IOException {

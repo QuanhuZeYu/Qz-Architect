@@ -3,6 +3,7 @@ package club.heiqi.qz_architect.integration.minecraft;
 import java.io.IOException;
 import java.util.Objects;
 
+import club.heiqi.qz_architect.blueprint.capture.CaptureCell;
 import club.heiqi.qz_architect.blueprint.model.BlueprintHeader;
 import club.heiqi.qz_architect.blueprint.model.CellSource;
 import club.heiqi.qz_architect.blueprint.model.BlueprintState;
@@ -69,23 +70,23 @@ public final class TransformedPlacementCursor implements PlacementCursorSource, 
     @Override
     public boolean isEmpty(long linearIndex) throws IOException {
         long[] position = sourcePosition(linearIndex);
+        // 明确忽略与未观察的位置不是"空气"：它们不参与清理，也不得被覆盖（设计 §5.2）。
+        // 未观察位置在 cell 里被强制置空，若不在这里拦，清理段会把它当成待清空的空气格。
+        CaptureCell capture = source.getCaptureCell(position[0], position[1], position[2]);
+        if (capture != null && capture.kind() != CaptureCell.Kind.OBSERVED) return false;
         return source.getState(position[0], position[1], position[2]).isEmpty();
     }
 
     public PlacementSlot get(long linearIndex) throws IOException {
-        long targetX = localX(linearIndex);
-        long targetY = localY(linearIndex);
-        long targetZ = localZ(linearIndex);
-        long[] sourcePosition = transform.inversePosition(
-            targetX,
-            targetY,
-            targetZ,
-            sourceHeader.getSizeX(),
-            sourceHeader.getSizeY(),
-            sourceHeader.getSizeZ());
+        long[] sourcePosition = sourcePosition(linearIndex);
         // 单次内容读取：曾在此再调一次 getState 取 sourceState，其值无人使用（每格一次冗余 cellAt）
         BlueprintContent sourceContent = source.getContent(
             sourcePosition[0], sourcePosition[1], sourcePosition[2]);
+        // 明确忽略与未观察的位置永不成为可执行目标：没有可安装内容，诊断保留原因并指向来源格。
+        CaptureCell capture = source.getCaptureCell(sourcePosition[0], sourcePosition[1], sourcePosition[2]);
+        if (capture != null && capture.kind() != CaptureCell.Kind.OBSERVED) {
+            return PlacementSlot.unsupported(unexecutableDiagnostic(sourceContent, capture, linearIndex));
+        }
         ConversionResult<BlueprintContent> result = assemblies.transform(sourceContent, transform);
         if (result.kind() != ConversionResult.Kind.SUPPORTED) {
             return refused(sourceContent, linearIndex, "transform", result.kind() + ": " + result.diagnostic());
@@ -122,6 +123,24 @@ public final class TransformedPlacementCursor implements PlacementCursorSource, 
         ConversionResult<BlueprintContent> target = assemblies.transform(content, transform);
         return target.kind() != ConversionResult.Kind.SUPPORTED
             || stateAdapter.relations(target.value()).canonicalAnchor(target.value());
+    }
+
+    /**
+     * 不可执行位置的诊断：明确忽略仍保留原内容身份，未观察没有内容身份（不伪装成任何方块）。
+     */
+    private PlacementDiagnostic unexecutableDiagnostic(BlueprintContent original, CaptureCell capture, long index)
+        throws IOException {
+        String stage = captureStage(capture.kind());
+        if (capture.kind() == CaptureCell.Kind.IGNORED) {
+            return new PlacementDiagnostic(original.getState().getType(), originalIndex(index), index, stage,
+                "unknown", capture.diagnostic());
+        }
+        return PlacementDiagnostic.withoutContent(originalIndex(index), index, stage, "unknown",
+            capture.diagnostic());
+    }
+
+    private static String captureStage(CaptureCell.Kind kind) {
+        return kind == CaptureCell.Kind.IGNORED ? "ignored" : "unobserved";
     }
 
     private long[] sourcePosition(long linearIndex) {
