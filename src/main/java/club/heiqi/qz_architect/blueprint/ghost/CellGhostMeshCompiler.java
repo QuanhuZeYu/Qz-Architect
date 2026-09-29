@@ -3,6 +3,7 @@ package club.heiqi.qz_architect.blueprint.ghost;
 import java.util.BitSet;
 import java.util.Objects;
 
+import club.heiqi.qz_architect.blueprint.capture.CaptureCell;
 import club.heiqi.qz_architect.blueprint.model.Blueprint;
 import club.heiqi.qz_architect.blueprint.model.BlueprintHeader;
 import club.heiqi.qz_architect.blueprint.model.BlueprintState;
@@ -54,13 +55,21 @@ public final class CellGhostMeshCompiler {
         for (int y = range.minY(); y < range.maxY(); y++) {
             for (int z = range.minZ(); z < range.maxZ(); z++) {
                 for (int x = range.minX(); x < range.maxX(); x++) {
+                    int localIndex = CubicCell.localIndex(x, y, z);
+                    // 明确忽略与未观察的位置不参与全息：与服务端放置门禁同口径（设计 §5.2）。
+                    // 忽略位置的原状态仍占调色板，不在这里拦就会被渲染成一个"可安装的方块"，
+                    // 与服务端拒绝安装它直接矛盾；未观察位置则不能伪装成空气被"画成什么都没有"。
+                    CaptureCell capture = cell.getCaptureCell(localIndex);
+                    if (capture != null && capture.kind() != CaptureCell.Kind.OBSERVED) {
+                        continue;
+                    }
                     BlueprintState state = cell.getState(x, y, z);
                     if (state.isEmpty()) {
                         continue;
                     }
                     GhostModelContext context = new GhostModelContext(states, state, startX + x, startY + y, startZ + z);
                     if (!resolver.append(context, mesh)) {
-                        unsupported.set(CubicCell.localIndex(x, y, z));
+                        unsupported.set(localIndex);
                     }
                 }
             }
