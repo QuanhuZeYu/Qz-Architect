@@ -250,3 +250,23 @@ void ProjectionSubscription.invalidate(InvalidationReason reason);
 **步骤 5**：运行筛选测试、完整 build、diff --check；提交信息：`功能：建立能力协商与投影授权`。
 
 **分层裁决（父代理给出，实施时必须遵守）**：`CapabilityManifest`/`CapabilityNegotiation`/`ConnectionEpoch` 必须是**平台无关的值类型**（可序列化、无 `net.minecraft*` 依赖），`EntityPlayerMP`/`View` 出现在 `authorize(...)` 签名里，说明该方法是**服务端胶水层**的职责（放 `server/**` 或网络握手处），不得把平台类型下沉进核心值类型；`CapabilityManifest.serverCapabilities(EnvironmentManifest, RuleSnapshot)` 只声明协议能力与观察粒度，不复制 `EnvironmentManifest`/`RuleSnapshot` 已有信息。
+
+### 任务 9 `CapabilityManifest` 值形状设计（第 40 轮取证，实现前先读本条）
+
+**已取证事实**：
+- `EnvironmentManifest` 只含 `minecraftVersion`/`loader`/`loaderVersion`/`modVersions`，**不含能力集**；在 `ContributionRegistry` 中以 source/target 两份存在，默认 `unknown()`（`EnvironmentManifest.java:10-11`）。
+- `ContributionRegistry`（`blueprint/adapter/ContributionRegistry.java`）持有：`registrationKeys`（已注册内容身份）、`capabilities: Map<ContentId, Capability<?>>`（内容 → 能力声明）、`bindingGeneration`（绑定代）、`published: RuleSnapshot`；注释明确「加载期有类型注册、owner 上绑定与原子发布、运行期只读快照」。
+- `MinecraftContentCapabilities` 定义 7 个能力种类：`OBSERVATION`（`SchemaRef(minecraft:1.7.10/world_co…, 0)`）与 `capture`/`resolve`/`transform`/`relations`/`cost`/`classify`/`fluid_source`，每个都是带 id 的 `Capability<T>`。
+
+**设计裁决**：`CapabilityManifest` 是**协议面声明**，不是 `EnvironmentManifest` 的复制品；最小字段：
+1. `int formatVersion` —— 协议能力，取 QZBP `FORMAT_VERSION=3`，不另造兼容版本；
+2. `EnvironmentManifest environment` —— 来源环境事实，`unknown()` **不得**当通配符；
+3. `long rulesGeneration` —— 规则/绑定代，仅用于丢弃过期增量，不进协议常量；
+4. `Map<ContentId, Set<ContentId>> contents` —— 内容身份 → 该内容声明支持的能力种类 id（取自 `ContributionRegistry.capabilities` 与 `registrationKeys`）；
+5. 观察粒度：由 `OBSERVATION` schema 与捕获粒度事实决定，**实现前先按 `CaptureCompleteness`/捕获链确认取值**（不确定就不要造枚举，先用既有 schema 表达）。
+
+**查询面**（最小）：`supportsContent(ContentId)`、`supportsCapability(ContentId content, ContentId kind)`、`supportsProtocol(int formatVersion)`。
+
+**待确认（实现前必读 `ContributionRegistry` 50-167 行）**：`registrationKeys`/`capabilities`/`bindingGeneration`/`sourceEnvironment` 是否已有公开读取面；**若无，则 `serverCapabilities(...)` 作为 `ContributionRegistry` 的方法原地读取私有字段**，不得为协议面新开 getter 暴露内部结构（避免把内部可变状态变成公共契约）。
+
+**`CapabilityNegotiation.Result` 形状**：结果必须能区分 `MATCHED`（交集完整）/`PARTIAL`（交集可用但有缺失）/`REJECTED`（版本不匹配或无可交集）；携带 `agreed`（内容与能力种类取交）与 `rejections`（逐条诊断：版本不匹配 / 内容缺失 / 能力种类缺失，计划步骤 2 要求「被服务端拒绝并保留诊断」）。**拒绝不得静默降级**（计划步骤 2 原文）。
