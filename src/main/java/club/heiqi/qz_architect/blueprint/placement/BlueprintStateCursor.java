@@ -81,10 +81,6 @@ public final class BlueprintStateCursor {
      * @return 该逻辑格的显式捕获记录；普通 cell 数据权威时返回 null
      * @throws java.io.IOException 来源按需读取失败
      */
-    public CaptureCell getCaptureCell(long linearIndex) throws java.io.IOException {
-        return getCaptureCell(localX(linearIndex), localY(linearIndex), localZ(linearIndex));
-    }
-
     /** @throws java.io.IOException 来源按需读取失败 */
     public CaptureCell getCaptureCell(long localX, long localY, long localZ) throws java.io.IOException {
         CubicCell cell = cellAt(localX, localY, localZ);

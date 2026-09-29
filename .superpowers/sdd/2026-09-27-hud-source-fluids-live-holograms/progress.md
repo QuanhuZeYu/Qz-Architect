@@ -136,3 +136,21 @@
 任务 14：未开始
 任务 15：未开始
 任务 16：未开始
+
+- 增量 2 计划（SOURCE 流体生成源需求；必须整链落地，不得半修）：
+  - 断点链：`BudgetComputation.priceAt:147` = `supported(states.cost(effective, resolved), "price effective budget target")` —— `states.cost` 对水/岩浆走 `VanillaMaterialRules.price` 的方块分支（`:64-78`），`itemName("water")` 为 null → UNSUPPORTED → `supported(...)` 抛 IOException → **含源流体的一代预算整体 FAILED**；`VanillaMaterialRules.fluidPrice:38-55` 与 `priceFluid:56` 已能产出 `MaterialPrice.ofFluid(new FluidRequirement(fluid, units, qz_architect:fluid_units))`，但全仓只有测试调用者。
+  - 计划：①`VanillaMaterialRules.price` 开头加分液体分支：由状态取 `metadata` 经 `VanillaFluidSourceAdapter` 判定，可靠源 → `fluidPrice(observation, 1)`（每个源方块 1 单位），非源或无法判定 → UNSUPPORTED 并带 cause（不回落 free）；②`BudgetComputation` 对流体需求不再抛 IOException，改为把 `FluidRequirement` 计入计量；③需求侧接线（评审 I1）：`MaterialBuffer:239,267,281` 与 `PendingMaterialDemand:17-25`、`ServerProjectionRegistry:3700,4110` 目前会静默忽略「只有流体」的价格 —— 必须一并消费或显式拒绝，否则就是「生成了需求但没人记账」的半修。三条同属一个提交。
+  - 验收测试（与既有能力层用例呼应，不在能力层重复）：含 SOURCE 流体的蓝图在 `BudgetComputation` 上不再整体 FAILED，且预算里出现 `FluidRequirement`（水/岩浆、单位数 = 源方块数）；FLOWING/忽略位置（增量 1 已挡在目标外）不产生任何流体需求；未知不降格为 free。
+
+
+- 增量 1 补充缺口（本轮只读核查发现，待修）：`blueprint/ghost/CellGhostMeshCompiler.compile:54-67` 逐格只读 `cell.getState(x,y,z)`，**同样不查捕获记录** —— 明确忽略的位置（`acceptIgnored` 把原始状态放回调色板）会在客户端全息预览里被渲染成方块，而服务端增量 1 已拒绝安装它，预览与实际不一致；未观察的位置（调色板强制空）在全息里表现为「那里什么都没有」，同样把未观察伪装成空气。这属设计 §5.2「明确忽略位置不参与…全息」的同类缺口，容器是 `CellGhostMeshCompiler` + 全息结果计数；修法与增量 1 同口径（非 `OBSERVED` 不入网格），诊断口径归 `PlacementDiagnostic` 的 stage 五桶（任务 15/16 的计数），不在本类新造桶。
+
+
+## 任务 9-16 路线图（读计划 277-372 行后记录；只记与当前增量相邻的边界，细节执行时再读原文）
+
+- 任务 9（能力协商/服务端授权/连接代）：新建 `CapabilityManifest`/`CapabilityNegotiation`/`ProjectionSubscription`/`ConnectionEpoch`；承接我方 IMP-3（写侧字符串预算与 2 参 `streamingWriter` 的宽松默认）与本增量 2a 未决的「限额运行态协商」。
+- 任务 10（持久库存/来源责任/重启恢复）：`PersistentInventoryLedger`/`InventoryRecovery`/`SettlementRecord`/`ReclaimRecord`；步骤 4 明确要求「refundedAmounts 不得直接别名 chargedAmounts」与「RETURN 物料只进投影容器」，即我此前记录的退款语义缺口在任务 10 落地。
+- 任务 11（放置桥/流体 APPLY/组件 VERIFY）：新建 `MinecraftFluidPlacementAdapter`/`PlacementContainerTransaction`；步骤 1/4 正是本增量 2a 有意不做的部分（容器供料、返桶、SETTLING）；同任务要求把 `matchesStateBeforeWrite` 收敛为单一匹配入口。
+- 任务 12（固定流水线 BUILD/付款/持久 SETTLING）：`BuildStage{PREFLIGHT,APPLY,FINALIZE,VERIFY,NOTIFY,RELEASE}` 与 `BuildUnitSettlement`/`SettlementScheduler`；我方增量 2a 的流体义务记账必须能被这一流水线消费，届时检查 `PendingMaterialDemand` 的流体读数是否有真实消费者（否则就是新的死路）。
+- 任务 13-16：尚未读原文，执行到该任务前再读（避免以过期摘要替代原文）。
+

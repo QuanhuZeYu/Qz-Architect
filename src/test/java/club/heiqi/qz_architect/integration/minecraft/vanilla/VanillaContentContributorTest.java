@@ -151,7 +151,7 @@ public class VanillaContentContributorTest {
             assertEquals(WATER, source.getState().getType());
         }
     }
-    @Test public void materializePreservesTheCapturedSourceManifest() throws Exception {
+    @Test public void previewMaterializationPreservesTheCapturedSourceManifest() throws Exception {
         try (Fixture fixture = new Fixture()) {
             ContributionRegistry registry = fixture.registry();
             registry.freeze();
@@ -170,6 +170,63 @@ public class VanillaContentContributorTest {
             assertEquals("变换另存不得把来源代降级为 unknown", source, materialized.getSource());
             assertEquals(41L, materialized.getSource().captureGeneration());
         }
+    }
+
+    @Test public void previewMaterializationKeepsIgnoredPositionsAsUnknownInsteadOfAFakeIdentity() throws Exception {
+        try (Fixture fixture = new Fixture()) {
+            ContributionRegistry registry = fixture.registry();
+            registry.freeze();
+            MinecraftContentRules rules = new MinecraftContentRules(registry.snapshot());
+            BlueprintContent captured = rules.capture(world(fixture.blocks.get(FURNACE)), 0, 0, 0);
+            BlueprintHeader header = new BlueprintHeader(ContentId.parse("test:preview_kinds"), "Kinds", 3, 1, 1);
+            Blueprint blueprint = Blueprint.builder(header)
+                .append(cellWithCaptureKinds(captured.getState(), captured.getComponents())).build();
+
+            Blueprint materialized = TransformedBlueprintMaterializer.materialize(
+                blueprint, OrthogonalTransform.identity(), rules);
+
+            // 预览物化曾把不可执行位置落成 qz_architect:transform_unsupported 常量内容：原状态与忽略
+            // 原因双失，旋转预览还会把它画成一个「不支持」标记。现在必须按忽略语义保留身份与原因。
+            CubicCell cell = materialized.getCell(0);
+            CaptureCell ignored = cell.getCaptureCell(1);
+            assertTrue("预览物化必须保留忽略记录", ignored != null);
+            assertEquals(CaptureCell.Kind.IGNORED, ignored.kind());
+            assertEquals(CaptureIgnoreReason.Kind.UNSUPPORTED, ignored.reason().kind());
+            assertEquals("忽略位置必须保留原内容身份，不得伪造占位方块", FURNACE,
+                cell.getPaletteState(cell.getPaletteId(1)).getType());
+        }
+    }
+
+    @Test public void ignoredPositionWithoutOriginalContentStillYieldsADiagnostic() throws Exception {
+        try (Fixture fixture = new Fixture()) {
+            ContributionRegistry registry = fixture.registry();
+            registry.freeze();
+            MinecraftContentRules rules = new MinecraftContentRules(registry.snapshot());
+            BlueprintHeader header = new BlueprintHeader(ContentId.parse("test:unrecoverable_ignore"), "Unrecoverable", 2, 1, 1);
+            Blueprint blueprint = Blueprint.builder(header).append(cellWithUnrecoverableIgnore()).build();
+            TransformedPlacementCursor cursor =
+                new TransformedPlacementCursor(blueprint, OrthogonalTransform.identity(), rules);
+
+            // 读取失败时原内容不可得、调色板只能置空：该位置没有内容身份，取 getType() 会抛
+            // IllegalStateException（不是 IOException，会直穿只捕 IOException 的放置/预览/验收入口）。
+            PlacementSlot ignored = cursor.get(1);
+            assertFalse(ignored.isSupported());
+            assertEquals("ignored", ignored.getDiagnostic().getStage());
+            assertEquals(club.heiqi.qz_architect.blueprint.placement.PlacementDiagnostic.NO_CONTENT,
+                ignored.getDiagnostic().getContentId());
+            assertTrue("忽略原因必须传到诊断", ignored.getDiagnostic().getReason().contains("读取"));
+        }
+    }
+
+    /** localIndex 1：明确忽略但原内容不可得（readFailure 无 originalContent，调色板只能置空）。 */
+    private static CubicCell cellWithUnrecoverableIgnore() {
+        PaletteIdVolume.Builder ids = new PaletteIdVolume.Builder(CubicCell.VOLUME, 1);
+        for (int index = 0; index < CubicCell.VOLUME; index++) {
+            ids.append(0);
+        }
+        return new CubicCell(new BlueprintState[] { BlueprintState.empty() }, ids.freeze(),
+            new int[0], new ComponentData[0][],
+            new CaptureCell[] { CaptureCell.ignored(1, CaptureIgnoreReason.readFailure("读取该位置失败")) });
     }
 
     @Test public void ignoredAndUnobservedPositionsNeverBecomeExecutableTargets() throws Exception {

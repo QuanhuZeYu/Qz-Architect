@@ -67,8 +67,13 @@ public final class CaptureRecoveryInspector implements AutoCloseable {
                 PlacementSlot slot = cursor.get(index);
                 inspected++;
                 if (!slot.isSupported()) {
-                    affected++;
-                    if (diagnostics.size() < sampleLimit) diagnostics.add(slot.getDiagnostic());
+                    // 明确忽略与未观察是设计允许的捕获结果，不是"恢复不完整"：它们不该触发客户端的
+                    // recovery_incomplete 提示（设计 67/77 行要求静默），只有真正无法表达的位置才算受影响。
+                    String stage = slot.getDiagnostic().getStage();
+                    if (!"ignored".equals(stage) && !"unobserved".equals(stage)) {
+                        affected++;
+                        if (diagnostics.size() < sampleLimit) diagnostics.add(slot.getDiagnostic());
+                    }
                 }
             }
             local++;

@@ -131,7 +131,10 @@ public final class TransformedPlacementCursor implements PlacementCursorSource, 
     private PlacementDiagnostic unexecutableDiagnostic(BlueprintContent original, CaptureCell capture, long index)
         throws IOException {
         String stage = captureStage(capture.kind());
-        if (capture.kind() == CaptureCell.Kind.IGNORED) {
+        // 明确忽略但原状态未能取得时（CaptureIgnoreReason.readFailure 无 originalContent，调色板被置空），
+        // 位置同样没有内容身份；直接取 getType() 会抛 IllegalStateException("EmptyState has no content type")，
+        // 而它不是 IOException，会直穿只捕 IOException 的放置/预览/验收入口。
+        if (capture.kind() == CaptureCell.Kind.IGNORED && !original.getState().isEmpty()) {
             return new PlacementDiagnostic(original.getState().getType(), originalIndex(index), index, stage,
                 "unknown", capture.diagnostic());
         }
