@@ -19,6 +19,8 @@ import java.util.Set;
 
 import org.junit.Test;
 
+import club.heiqi.qz_architect.blueprint.model.ContentId;
+import club.heiqi.qz_architect.blueprint.model.EnvironmentManifest;
 import club.heiqi.qz_architect.blueprint.placement.PlacementMode;
 import club.heiqi.qz_architect.blueprint.placement.LayerOrder;
 import club.heiqi.qz_architect.blueprint.projection.BudgetStatus;
@@ -1397,6 +1399,69 @@ public class BlueprintPlacementProtocolTest {
         byte[] result = BlueprintPlacementProtocol.encodeLimitResult(4096);
         assertEquals(BlueprintPlacementProtocol.KIND_LIMIT_RESULT, BlueprintPlacementProtocol.messageKind(result));
         assertEquals(4096, BlueprintPlacementProtocol.decodeLimitResult(result));
+    }
+
+    // ------------------------------------------------------------------ 能力声明
+
+    private static CapabilityManifest declaredCapabilities(String contract, EnvironmentManifest environment) {
+        java.util.Map<ContentId, Set<ContentId>> contents = new java.util.LinkedHashMap<ContentId, Set<ContentId>>();
+        contents.put(ContentId.parse("minecraft:stone"), new LinkedHashSet<ContentId>(Arrays.asList(
+            ContentId.parse("qz_architect:resolve"), ContentId.parse("qz_architect:transform"))));
+        contents.put(ContentId.parse("minecraft:water"),
+            new LinkedHashSet<ContentId>(Arrays.asList(ContentId.parse("qz_architect:fluid_source"))));
+        return CapabilityManifest.of(BlueprintPlacementProtocol.protocolVersion(), contract, 42L, environment, contents);
+    }
+
+    /** 能力声明往返：协议版本、契约版本（含缺失）、规则代、环境事实与内容 → 能力种类逐项保留。 */
+    @Test
+    public void capabilityDeclarationRoundTrips() throws Exception {
+        java.util.Map<String, String> mods = new java.util.LinkedHashMap<String, String>();
+        mods.put("qz_architect", "0.1.0");
+        CapabilityManifest known = declaredCapabilities("1.7.10-1",
+            EnvironmentManifest.known("1.7.10", "forge", "10.13.4.1614", mods));
+        byte[] frame = BlueprintPlacementProtocol.encodeCapabilityDeclaration(known);
+        assertEquals(BlueprintPlacementProtocol.KIND_CAPABILITY_DECLARE, BlueprintPlacementProtocol.messageKind(frame));
+        assertEquals(known, BlueprintPlacementProtocol.decodeCapabilityDeclaration(frame));
+
+        // 契约缺失与未知环境必须原样到达服务端，由协商拒绝，不能在线上被补成某个默认值
+        CapabilityManifest bare = declaredCapabilities(null, EnvironmentManifest.unknown());
+        assertEquals(bare, BlueprintPlacementProtocol.decodeCapabilityDeclaration(
+            BlueprintPlacementProtocol.encodeCapabilityDeclaration(bare)));
+    }
+
+    /** 声明条目数超出上限在分配前拒绝；尾随字节与非法内容标识同样拒绝。 */
+    @Test
+    public void capabilityDeclarationRejectsOversizedAndMalformedFrames() throws Exception {
+        byte[] valid = BlueprintPlacementProtocol.encodeCapabilityDeclaration(
+            declaredCapabilities("1.7.10-1", EnvironmentManifest.unknown()));
+        assertThrows(IOException.class,
+            () -> BlueprintPlacementProtocol.decodeCapabilityDeclaration(Arrays.copyOf(valid, valid.length + 1)));
+
+        java.io.ByteArrayOutputStream bytes = new java.io.ByteArrayOutputStream();
+        java.io.DataOutputStream output = new java.io.DataOutputStream(bytes);
+        output.write(valid, 0, 6); // 同一帧头与 kind
+        output.writeInt(BlueprintPlacementProtocol.protocolVersion());
+        output.writeByte(0); // 无契约
+        output.writeLong(0L);
+        output.writeByte(0); // 未知环境
+        output.writeInt(BlueprintPlacementProtocol.CAPABILITY_MAX_CONTENTS + 1);
+        byte[] oversized = bytes.toByteArray();
+        assertThrows(IOException.class, () -> BlueprintPlacementProtocol.decodeCapabilityDeclaration(oversized));
+
+        java.io.ByteArrayOutputStream malformedBytes = new java.io.ByteArrayOutputStream();
+        java.io.DataOutputStream malformed = new java.io.DataOutputStream(malformedBytes);
+        malformed.write(valid, 0, 6);
+        malformed.writeInt(BlueprintPlacementProtocol.protocolVersion());
+        malformed.writeByte(0);
+        malformed.writeLong(0L);
+        malformed.writeByte(0);
+        malformed.writeInt(1);
+        byte[] badId = "no-namespace".getBytes("UTF-8");
+        malformed.writeShort(badId.length);
+        malformed.write(badId);
+        malformed.writeShort(0);
+        byte[] malformedFrame = malformedBytes.toByteArray();
+        assertThrows(IOException.class, () -> BlueprintPlacementProtocol.decodeCapabilityDeclaration(malformedFrame));
     }
 
     /** 旧裁域字节以及提前塞入的方向字段都不属于 P1 的创建帧。 */

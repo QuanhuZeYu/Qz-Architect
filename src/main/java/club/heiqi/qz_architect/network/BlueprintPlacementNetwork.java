@@ -4,9 +4,12 @@ import java.io.IOException;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.UUID;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import club.heiqi.qz_architect.QzArchitect;
+import club.heiqi.qz_architect.blueprint.model.EnvironmentManifest;
+import club.heiqi.qz_architect.integration.minecraft.MinecraftContributions;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.CreateIntent;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.CreateRequest;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.OperationRequest;
@@ -19,6 +22,7 @@ import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.UploadStatus;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.View;
 import club.heiqi.qz_architect.server.ServerBlueprintLimitRegistry;
 import club.heiqi.qz_architect.server.ServerProjectionRegistry;
+import club.heiqi.qz_architect.server.ServerSessionRegistry;
 import club.heiqi.qz_architect.server.ServerUploadInbox;
 import club.heiqi.uilib.net.api.NetChannel;
 import club.heiqi.uilib.net.api.NetChannelId;
@@ -339,21 +343,32 @@ public final class BlueprintPlacementNetwork {
 
     /** 客户端会话代号：重连/换世界后，上一会话排队进主线程的入站任务必须作废。 */
     private static final SessionEpochs clientSession = new SessionEpochs();
-    /** 服务端会话代号：同一进程内 integrated server 与客户端各自独立。 */
-    private static final SessionEpochs serverSession = new SessionEpochs();
-
-    private static SessionEpochs sessions(NetSide side) {
-        return side == NetSide.SERVER ? serverSession : clientSession;
-    }
 
     /**
      * 会话换代：由连接生命周期（换世界、断线、玩家登出/登入）调用。
      *
      * <p>上游 {@code NetReceiveContext} 不提供会话标识，所以换代只能由业务仓显式推进；
-     * 换代之后，上一会话排队进主线程的任务在<b>执行前</b>被丢弃，不会污染新会话的观察水位。</p>
+     * 换代之后，上一会话排队进主线程的任务在<b>执行前</b>被丢弃，不会污染新会话的观察水位。
+     * 服务端按玩家持有会话代号（{@link ServerSessionRegistry}），登出即作废。</p>
      */
     public static void advanceClientSession() {
         clientSession.advance();
+    }
+
+    /**
+     * 客户端声明本端内容能力（C2S），每个连接至少一次；服务端据此协商并决定是否受理创建。
+     *
+     * <p>清单与服务端同一构造：两端各自以本进程冻结的规则快照声明，环境事实当前没有运行期来源，
+     * 如实声明为未知（未知不是通配符，协商也不以它放行）。</p>
+     */
+    public static void sendCapabilityDeclaration() {
+        requireRegistered();
+        try {
+            channel.toServer().sendBinary(BlueprintPlacementProtocol.encodeCapabilityDeclaration(
+                CapabilityManifest.serverCapabilities(EnvironmentManifest.unknown(), MinecraftContributions.snapshot())));
+        } catch (IOException exception) {
+            throw new IllegalStateException("Could not encode the capability declaration", exception);
+        }
     }
 
     private static void handleInbound(NetMessage message, NetReceiveContext context) {
@@ -364,13 +379,12 @@ public final class BlueprintPlacementNetwork {
         final byte[] frame = message.getBody().getBytes();
         final NetSide side = context.getSide();
         final Object sender = context.getSenderPlayer();
-        final SessionEpochs epochs = sessions(side);
-        final ConnectionEpoch session = epochs.current();
+        final SessionGuard guard = captureSession(side, sender);
         context.runOnMainThread(new Runnable() {
 
             @Override
             public void run() {
-                if (!epochs.isCurrent(session)) {
+                if (!guard.isCurrent()) {
                     QzArchitect.LOG.warn("Discarding inbound frame queued by a previous session");
                     return;
                 }
@@ -385,18 +399,44 @@ public final class BlueprintPlacementNetwork {
         }
         final byte[] payload = message.getPayload();
         final int sequence = message.getSequence();
-        final SessionEpochs epochs = sessions(context.getSide());
-        final ConnectionEpoch session = epochs.current();
+        final SessionGuard guard = captureSession(context.getSide(), context.getSenderPlayer());
         context.runOnMainThread(new Runnable() {
 
             @Override
             public void run() {
-                if (!epochs.isCurrent(session)) {
+                if (!guard.isCurrent()) {
                     return;
                 }
                 dispatchProgress(payload, sequence);
             }
         });
+    }
+
+    /**
+     * 在网络线程捕获发送方当前会话代号。
+     *
+     * <p>服务端按发送玩家取代号；没有玩家身份的服务端帧在分发处本就被丢弃，这里不为它建会话。</p>
+     */
+    private static SessionGuard captureSession(NetSide side, Object sender) {
+        if (side != NetSide.SERVER) {
+            final ConnectionEpoch epoch = clientSession.current();
+            return () -> clientSession.isCurrent(epoch);
+        }
+        if (!(sender instanceof EntityPlayerMP)) {
+            return () -> true;
+        }
+        final UUID player = ((EntityPlayerMP) sender).getUniqueID();
+        if (player == null) {
+            return () -> true;
+        }
+        final ConnectionEpoch epoch = ServerSessionRegistry.getInstance().epochOf(player);
+        return () -> ServerSessionRegistry.getInstance().isCurrent(player, epoch);
+    }
+
+    /** 入站任务执行前的会话校验。 */
+    private interface SessionGuard {
+
+        boolean isCurrent();
     }
 
     private static void dispatchProgress(byte[] payload, int sequence) {
@@ -418,6 +458,14 @@ public final class BlueprintPlacementNetwork {
                 }
                 final EntityPlayerMP requester = (EntityPlayerMP) sender;
                 final CreateIntent intent = BlueprintPlacementProtocol.decodeCreate(frame);
+                String refusal = ServerSessionRegistry.getInstance().refusal(requester.getUniqueID());
+                if (refusal != null) {
+                    // 能力未协商通过：内容语义两端不一致时受理创建就是在猜，拒绝并保留原因
+                    QzArchitect.LOG.warn("Refusing projection create from {}: {}",
+                        requester.getCommandSenderName(), refusal);
+                    sendReceipt(requester, Receipt.created(Status.CAPABILITY_REJECTED, 0L, intent.getRequestId()));
+                    return;
+                }
                 final ServerUploadInbox<EntityPlayerMP> inbox = uploadInbox();
                 if (inbox == null) {
                     // 世界目录都定位不到（服务端还没起来 / 存档目录不可用）：受理就是撒谎，只能当场拒绝
@@ -458,6 +506,15 @@ public final class BlueprintPlacementNetwork {
                 }
                 ServerBlueprintLimitRegistry.getInstance()
                     .acceptRequest((EntityPlayerMP) sender, BlueprintPlacementProtocol.decodeLimitRequest(frame));
+                return;
+            }
+            if (side == NetSide.SERVER && kind == BlueprintPlacementProtocol.KIND_CAPABILITY_DECLARE) {
+                if (!(sender instanceof EntityPlayerMP) || ((EntityPlayerMP) sender).getUniqueID() == null) {
+                    QzArchitect.LOG.warn("Discarding capability declaration without a player identity");
+                    return;
+                }
+                ServerSessionRegistry.getInstance().declare(((EntityPlayerMP) sender).getUniqueID(),
+                    BlueprintPlacementProtocol.decodeCapabilityDeclaration(frame));
                 return;
             }
             if (side == NetSide.CLIENT && kind == BlueprintPlacementProtocol.KIND_PROJECTION_RECEIPT) {

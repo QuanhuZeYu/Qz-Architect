@@ -17,6 +17,7 @@ import club.heiqi.qz_architect.network.BlueprintPlacementProtocol;
 import club.heiqi.qz_architect.server.ServerBlueprintCaptureManager;
 import club.heiqi.qz_architect.server.ServerBlueprintLimitRegistry;
 import club.heiqi.qz_architect.server.ServerProjectionRegistry;
+import club.heiqi.qz_architect.server.ServerSessionRegistry;
 import cpw.mods.fml.common.event.FMLInitializationEvent;
 import cpw.mods.fml.common.event.FMLLoadCompleteEvent;
 import cpw.mods.fml.common.event.FMLPostInitializationEvent;
@@ -47,6 +48,7 @@ public class CommonProxy {
         ServerBlueprintCaptureManager.getInstance().register();
         ServerProjectionRegistry.getInstance().register();
         ServerBlueprintLimitRegistry.getInstance().register();
+        ServerSessionRegistry.getInstance().register();
     }
 
     public void postInit(FMLPostInitializationEvent event) {}
@@ -93,6 +95,7 @@ public class CommonProxy {
         ServerBlueprintCaptureManager.getInstance().onServerStopping();
         ServerProjectionRegistry.getInstance().onServerStopping();
         ServerBlueprintLimitRegistry.getInstance().clear();
+        ServerSessionRegistry.getInstance().clear();
     }
 
     /**

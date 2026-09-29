@@ -38,6 +38,8 @@ public final class PlacementStatusKeys {
                 return "qz_architect.placement.result.state_not_allowed";
             case STALE_BATCH:
                 return "qz_architect.placement.result.stale_batch";
+            case CAPABILITY_REJECTED:
+                return "qz_architect.placement.result.capability_rejected";
             case BLUEPRINT_INVALID:
                 return "qz_architect.placement.result.blueprint_invalid";
             case BLUEPRINT_TOO_LARGE:

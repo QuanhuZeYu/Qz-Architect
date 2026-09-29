@@ -24,6 +24,10 @@ import net.minecraft.client.Minecraft;
  * 换了连接立即失效（新连接的上限可能不同）。提交前预检与界面展示都用
  * {@link #preflightMaxBytes()}：本地意愿与服务端生效值取更严的一侧；未确认时只用本地意愿，
  * 服务端始终是权威判定方。</p>
+ *
+ * <h3>能力声明随连接提交</h3>
+ * <p>新连接上先发本端内容能力声明（{@link BlueprintPlacementNetwork#sendCapabilityDeclaration()}），
+ * 再发上限请求；服务端未收到可用声明时拒绝创建投影。两者共用同一条「换了连接」判据，不另建连接事件接线。</p>
  */
 public final class ClientBlueprintLimitSync {
 
@@ -103,6 +107,11 @@ public final class ClientBlueprintLimitSync {
             effectiveMaxBytes = UNCONFIRMED;
         }
         try {
+            if (endpoint != submittedEndpoint) {
+                // 能力声明与上限请求同一判据：每个连接至少一次，失败随上限请求一起在下一 tick 重试；
+                // 可靠通道保序，声明一定先于玩家之后发起的创建到达服务端
+                BlueprintPlacementNetwork.sendCapabilityDeclaration();
+            }
             BlueprintPlacementNetwork.sendLimitRequest(requested);
             submittedEndpoint = endpoint;
             submittedMaxBytes = requested;

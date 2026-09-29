@@ -12,10 +12,16 @@ import java.nio.charset.CodingErrorAction;
 import java.util.ArrayList;
 import java.util.BitSet;
 import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.UUID;
 
+import club.heiqi.qz_architect.blueprint.model.ContentId;
+import club.heiqi.qz_architect.blueprint.model.EnvironmentManifest;
 import club.heiqi.qz_architect.blueprint.placement.PlacementMode;
 import club.heiqi.qz_architect.blueprint.placement.LayerOrder;
 import club.heiqi.qz_architect.blueprint.projection.BudgetStatus;
@@ -73,6 +79,17 @@ public final class BlueprintPlacementProtocol {
     public static final int KIND_LIMIT_REQUEST = 41;
     /** S2C：服务端回发夹取后的生效上限（帧体 = 一个有符号 int）。 */
     public static final int KIND_LIMIT_RESULT = 42;
+    /** C2S：客户端内容能力声明（协议版本、契约版本、规则代、环境事实、内容 → 能力种类）。 */
+    public static final int KIND_CAPABILITY_DECLARE = 43;
+
+    /** 能力声明里内容条目数上限（分配前按它拒绝，不信任声明计数）。 */
+    public static final int CAPABILITY_MAX_CONTENTS = 16384;
+    /** 能力声明里单条内容的能力种类数上限。 */
+    public static final int CAPABILITY_MAX_KINDS = 64;
+    /** 能力声明里环境模组表条目数上限。 */
+    public static final int CAPABILITY_MAX_MODS = 1024;
+    /** 能力声明里每段文本（标识、版本）的 UTF-8 字节上限。 */
+    public static final int CAPABILITY_TEXT_MAX_BYTES = 256;
 
     /** C2S：上传一片蓝图（帧体 = 摘要 + 片号 + 完整片帧，即 ShardHeader 帧）。 */
     public static final int KIND_UPLOAD_SHARD = 61;
@@ -199,6 +216,12 @@ public final class BlueprintPlacementProtocol {
         STATE_NOT_ALLOWED(3),
         /** 填充批次号不递增：重复投递的旧批次，不产生第二次材料搬运。 */
         STALE_BATCH(4),
+        /**
+         * 能力声明缺失或协商被拒：两端对内容语义没有共同约定，服务端不受理创建。
+         *
+         * <p>诊断（缺失 / 协议版本 / 契约版本 / 内容与能力种类）留在服务端日志；客户端文案只说明原因类别。</p>
+         */
+        CAPABILITY_REJECTED(5),
         BLUEPRINT_INVALID(6),
         BLUEPRINT_TOO_LARGE(7),
         MALFORMED_BLUEPRINT(8),
@@ -2703,6 +2726,7 @@ public final class BlueprintPlacementProtocol {
             || kind == KIND_PROJECTION_VIEW
             || kind == KIND_LIMIT_REQUEST
             || kind == KIND_LIMIT_RESULT
+            || kind == KIND_CAPABILITY_DECLARE
             || kind == KIND_UPLOAD_SHARD
             || kind == KIND_UPLOAD_STATUS;
     }
@@ -3417,6 +3441,133 @@ public final class BlueprintPlacementProtocol {
      */
     public static int decodeLimitResult(byte[] frame) throws IOException {
         return decodeLimitFrame(frame, KIND_LIMIT_RESULT);
+    }
+
+    /**
+     * 编码客户端能力声明（C2S）。
+     *
+     * <p>帧体：协议版本 int、契约版本（存在标志 + 文本；缺失原样传递，由协商拒绝而不是补默认值）、
+     * 规则代 long、环境事实（已知标志 + 版本与模组表）、内容条目（计数 + 内容标识 + 能力种类表）。
+     * 规则代只让服务端知道声明基于哪一代规则，不参与协议版本判定。</p>
+     *
+     * @param manifest 本端能力清单
+     * @return 完整帧
+     * @throws IOException 条目数或文本长度超出上限
+     */
+    public static byte[] encodeCapabilityDeclaration(CapabilityManifest manifest) throws IOException {
+        Objects.requireNonNull(manifest, "manifest");
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream(256);
+        DataOutputStream output = new DataOutputStream(bytes);
+        writeHeader(output, KIND_CAPABILITY_DECLARE);
+        output.writeInt(manifest.formatVersion());
+        String contract = manifest.contractVersion();
+        output.writeByte(contract == null ? 0 : 1);
+        if (contract != null) {
+            writeText(output, contract, CAPABILITY_TEXT_MAX_BYTES, "capability contract version");
+        }
+        output.writeLong(manifest.rulesGeneration());
+        EnvironmentManifest environment = manifest.environment();
+        output.writeByte(environment.isKnown() ? 1 : 0);
+        if (environment.isKnown()) {
+            writeText(output, environment.minecraftVersion(), CAPABILITY_TEXT_MAX_BYTES, "environment version");
+            writeText(output, environment.loader(), CAPABILITY_TEXT_MAX_BYTES, "environment loader");
+            writeText(output, environment.loaderVersion(), CAPABILITY_TEXT_MAX_BYTES, "environment loader version");
+            Map<String, String> mods = environment.modVersions();
+            if (mods.size() > CAPABILITY_MAX_MODS) {
+                throw new IOException("Capability declaration lists too many mods: " + mods.size());
+            }
+            output.writeShort(mods.size());
+            for (Map.Entry<String, String> mod : mods.entrySet()) {
+                writeText(output, mod.getKey(), CAPABILITY_TEXT_MAX_BYTES, "environment mod id");
+                writeText(output, mod.getValue(), CAPABILITY_TEXT_MAX_BYTES, "environment mod version");
+            }
+        }
+        Map<ContentId, Set<ContentId>> contents = manifest.contents();
+        if (contents.size() > CAPABILITY_MAX_CONTENTS) {
+            throw new IOException("Capability declaration lists too many contents: " + contents.size());
+        }
+        output.writeInt(contents.size());
+        for (Map.Entry<ContentId, Set<ContentId>> content : contents.entrySet()) {
+            writeText(output, content.getKey().toString(), CAPABILITY_TEXT_MAX_BYTES, "capability content id");
+            if (content.getValue().size() > CAPABILITY_MAX_KINDS) {
+                throw new IOException("Capability declaration lists too many kinds for " + content.getKey());
+            }
+            output.writeShort(content.getValue().size());
+            for (ContentId kind : content.getValue()) {
+                writeText(output, kind.toString(), CAPABILITY_TEXT_MAX_BYTES, "capability kind id");
+            }
+        }
+        output.flush();
+        return bytes.toByteArray();
+    }
+
+    /**
+     * 解码客户端能力声明；计数先按上限拒绝再分配，内容标识不合规范即拒绝整帧。
+     *
+     * @param frame 能力声明帧
+     * @return 对端能力清单
+     * @throws IOException 帧头、kind、上限、标识或尾随字节不合法
+     */
+    public static CapabilityManifest decodeCapabilityDeclaration(byte[] frame) throws IOException {
+        DataInputStream input = input(frame);
+        requireHeader(input);
+        requireKind(input, KIND_CAPABILITY_DECLARE);
+        int formatVersion = input.readInt();
+        String contract = readFlag(input, "capability contract flag") == 1
+            ? readText(input, CAPABILITY_TEXT_MAX_BYTES) : null;
+        long rulesGeneration = input.readLong();
+        EnvironmentManifest environment = EnvironmentManifest.unknown();
+        if (readFlag(input, "capability environment flag") == 1) {
+            String minecraftVersion = readText(input, CAPABILITY_TEXT_MAX_BYTES);
+            String loader = readText(input, CAPABILITY_TEXT_MAX_BYTES);
+            String loaderVersion = readText(input, CAPABILITY_TEXT_MAX_BYTES);
+            int modCount = input.readUnsignedShort();
+            if (modCount > CAPABILITY_MAX_MODS) {
+                throw new IOException("Capability declaration lists too many mods: " + modCount);
+            }
+            Map<String, String> mods = new LinkedHashMap<String, String>();
+            for (int index = 0; index < modCount; index++) {
+                String modId = readText(input, CAPABILITY_TEXT_MAX_BYTES);
+                if (mods.put(modId, readText(input, CAPABILITY_TEXT_MAX_BYTES)) != null) {
+                    throw new IOException("Capability declaration repeats mod " + modId);
+                }
+            }
+            try {
+                environment = EnvironmentManifest.known(minecraftVersion, loader, loaderVersion, mods);
+            } catch (IllegalArgumentException invalid) {
+                throw new IOException("Capability declaration carries an invalid environment", invalid);
+            }
+        }
+        int contentCount = input.readInt();
+        if (contentCount < 0 || contentCount > CAPABILITY_MAX_CONTENTS) {
+            throw new IOException("Capability declaration lists an invalid content count: " + contentCount);
+        }
+        Map<ContentId, Set<ContentId>> contents = new LinkedHashMap<ContentId, Set<ContentId>>();
+        for (int index = 0; index < contentCount; index++) {
+            ContentId content = readContentId(input);
+            int kindCount = input.readUnsignedShort();
+            if (kindCount > CAPABILITY_MAX_KINDS) {
+                throw new IOException("Capability declaration lists too many kinds for " + content);
+            }
+            Set<ContentId> kinds = new LinkedHashSet<ContentId>();
+            for (int kind = 0; kind < kindCount; kind++) {
+                kinds.add(readContentId(input));
+            }
+            if (contents.put(content, kinds) != null) {
+                throw new IOException("Capability declaration repeats content " + content);
+            }
+        }
+        requireEof(input);
+        return CapabilityManifest.of(formatVersion, contract, rulesGeneration, environment, contents);
+    }
+
+    private static ContentId readContentId(DataInputStream input) throws IOException {
+        String raw = readText(input, CAPABILITY_TEXT_MAX_BYTES);
+        try {
+            return ContentId.parse(raw);
+        } catch (IllegalArgumentException invalid) {
+            throw new IOException("Capability declaration carries an invalid content id", invalid);
+        }
     }
 
     private static int supplyModeCode(SupplyMode mode) {

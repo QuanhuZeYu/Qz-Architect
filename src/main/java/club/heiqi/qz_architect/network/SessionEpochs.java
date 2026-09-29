@@ -5,9 +5,11 @@ package club.heiqi.qz_architect.network;
  *
  * <p>上游 {@code NetReceiveContext} 不提供会话标识，因此换代由业务仓在连接生命周期事件上显式推进；
  * 入站任务在接收时捕获当前代号，执行前比对。</p>
+ *
+ * <p>捕获发生在网络线程、换代发生在主线程，因此当前代号必须 volatile；换代只由主线程推进。</p>
  */
 public final class SessionEpochs {
-    private ConnectionEpoch current = ConnectionEpoch.of(0L);
+    private volatile ConnectionEpoch current = ConnectionEpoch.of(0L);
 
     public ConnectionEpoch current() { return current; }
 
