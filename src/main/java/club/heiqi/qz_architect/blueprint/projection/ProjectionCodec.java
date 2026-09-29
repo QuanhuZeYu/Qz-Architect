@@ -277,7 +277,8 @@ public final class ProjectionCodec {
 
     /**
      * 库存责任段：条目数，随后每条依次为键、动作码、材料身份、来源（适配器 ID、契约、目标代）、
-     * 扣款/已交付/无效果/未知四个计数、状态码、原因、返还额与未入账返还。原样保存，解码逐条重验。
+     * 扣款/已交付/无效果/未知四个计数、状态码、原因、返还额与未入账返还，最后是合法返回物
+     * （存在标志；存在时为身份与每单位返回数）、返回物数额与未入账返回物。原样保存，解码逐条重验。
      */
     private static void writeLedger(DataOutputStream output, List<SettlementRecord> records) throws IOException {
         if (records.size() > PersistentInventoryLedger.MAX_TRANSFERS) {
@@ -299,6 +300,14 @@ public final class ProjectionCodec {
             writeString(output, record.cause(), PersistentInventoryLedger.MAX_CAUSE_BYTES);
             output.writeLong(record.returnAmount());
             output.writeLong(record.unclaimedReturn());
+            SettlementRecord.LegalReturn legal = record.legalReturn();
+            output.writeByte(legal.isPresent() ? 1 : 0);
+            if (legal.isPresent()) {
+                writeKey(output, legal.identity());
+                output.writeLong(legal.perUnit());
+            }
+            output.writeLong(record.legalReturnAmount());
+            output.writeLong(record.unclaimedLegalReturn());
         }
     }
 
@@ -323,8 +332,13 @@ public final class ProjectionCodec {
             String cause = readString(input, PersistentInventoryLedger.MAX_CAUSE_BYTES);
             long returnAmount = input.readLong();
             long unclaimedReturn = input.readLong();
+            SettlementRecord.LegalReturn legal = readFlag(input, "legal return")
+                ? SettlementRecord.LegalReturn.of(readKey(input), input.readLong())
+                : SettlementRecord.LegalReturn.none();
+            long legalAmount = input.readLong();
+            long unclaimedLegal = input.readLong();
             records.add(new SettlementRecord(projectionId, key, action, identity, origin, charged, delivered,
-                noEffect, unknown, state, cause, returnAmount, unclaimedReturn));
+                noEffect, unknown, state, cause, returnAmount, unclaimedReturn, legal, legalAmount, unclaimedLegal));
         }
         return records;
     }

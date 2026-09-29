@@ -5,6 +5,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 import club.heiqi.qz_architect.blueprint.adapter.ConversionResult;
+import club.heiqi.qz_architect.blueprint.fluid.FluidSourceObservation;
 import club.heiqi.qz_architect.blueprint.model.BlueprintContent;
 import club.heiqi.qz_architect.blueprint.model.ComponentData;
 import club.heiqi.qz_architect.blueprint.model.ContentId;
@@ -39,6 +40,14 @@ public final class PlacementTargetResolver {
             transformed, new ContentId[0], Comparison.EXACT_COMPONENT));
         ResolvedBlockState state = rules.resolve(transformed);
         if (state == null) return ConversionResult.unsupported("Cannot resolve transformed placement target");
+        // 流体目标只接受同一快照可证明的源；流动、下落或无法判定的液体在 APPLY 前就被排除，所有模式一致。
+        if (rules.isLiquid(state)) {
+            FluidSourceObservation fluid = rules.observeFluid(transformed.getState().getType(), state);
+            if (fluid == null || !fluid.isReliableSource()) {
+                return ConversionResult.unsupported("Ignored non-source fluid target: "
+                    + transformed.getState().getType());
+            }
+        }
         if (transformed.getComponent(ComponentData.BLOCK_ENTITY) == null && components.hasTileEntity(state)) {
             throw new IOException("Blueprint omits required TileEntity NBT");
         }

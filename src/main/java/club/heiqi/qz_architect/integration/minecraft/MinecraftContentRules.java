@@ -12,6 +12,7 @@ import club.heiqi.qz_architect.blueprint.adapter.ContentRelations;
 import club.heiqi.qz_architect.blueprint.adapter.ContentTransform;
 import club.heiqi.qz_architect.blueprint.adapter.ConversionResult;
 import club.heiqi.qz_architect.blueprint.fluid.FluidCapturePolicy;
+import club.heiqi.qz_architect.blueprint.fluid.FluidSourceObservation;
 import club.heiqi.qz_architect.blueprint.adapter.RuleSnapshot;
 import club.heiqi.qz_architect.blueprint.model.BlueprintContent;
 import club.heiqi.qz_architect.blueprint.model.BlueprintState;
@@ -40,6 +41,20 @@ public final class MinecraftContentRules implements PlacementStateResolver {
         return state.getBlock().getMaterial() != null && state.getBlock().getMaterial().isLiquid();
     }
     public RuleSnapshot snapshot() { return snapshot; }
+
+    /**
+     * 放置侧的源判定与捕获侧同一入口：只有该身份在快照中选中了 FLUID_SOURCE 能力才可能证明为源。
+     * 目标解释不读世界，观察坐标恒为原点，能力实现不得依赖坐标。
+     */
+    @Override public FluidSourceObservation observeFluid(ContentId id, ResolvedBlockState state) throws IOException {
+        Objects.requireNonNull(id, "id");
+        if (!isLiquid(state)) return null;
+        RuleSnapshot.Selection<MinecraftContentCapabilities.FluidSource> selection = snapshot.select(
+            MinecraftContentCapabilities.FLUID_SOURCE, id, MinecraftContentCapabilities.OBSERVATION);
+        if (selection.kind() != RuleSnapshot.SelectionKind.SELECTED) return null;
+        return Objects.requireNonNull(selection.implementation().observe(
+            new MinecraftContentObservation(id, state, new ComponentData[0], 0, 0, 0)), "fluid source observation");
+    }
 
     /** Minecraft 规则层只编排显式迁移；候选结果的 LOSSY/FAILED 语义交给上层策略保留。 */
     public club.heiqi.qz_architect.blueprint.model.ConversionResult<BlueprintContent> migrate(

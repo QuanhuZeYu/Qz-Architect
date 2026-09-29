@@ -4,7 +4,9 @@ import java.io.IOException;
 
 import net.minecraft.world.World;
 
+import club.heiqi.qz_architect.blueprint.fluid.FluidSourceObservation;
 import club.heiqi.qz_architect.blueprint.model.BlueprintContent;
+import club.heiqi.qz_architect.blueprint.model.ContentId;
 import club.heiqi.qz_architect.blueprint.placement.EffectOutcome;
 import club.heiqi.qz_architect.integration.minecraft.ResolvedBlockState;
 
@@ -73,5 +75,20 @@ public interface PlacementStateResolver {
      */
     default boolean isLiquid(ResolvedBlockState state) {
         return false;
+    }
+
+    /**
+     * 按同一解释快照观察液体状态的源性质；只看方块与 metadata，不读坐标。
+     *
+     * <p>默认返回 null：不声明源判定的平台无法证明任何液体目标是源，准备阶段会把液体目标排除，
+     * 而不是把流动或下落状态当作源放置。</p>
+     *
+     * @param id 目标内容的宿主身份
+     * @param state 已解析的目标状态
+     * @return 源观察；非液体、或没有可用的源判定能力时为 null
+     * @throws IOException 源判定能力本身失败
+     */
+    default FluidSourceObservation observeFluid(ContentId id, ResolvedBlockState state) throws IOException {
+        return null;
     }
 }

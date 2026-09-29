@@ -9,6 +9,10 @@ import java.util.Map;
 import net.minecraft.item.Item;
 import org.junit.Test;
 import club.heiqi.qz_architect.blueprint.adapter.ConversionResult;
+import club.heiqi.qz_architect.blueprint.fluid.FluidContainerOffer;
+import club.heiqi.qz_architect.blueprint.fluid.FluidContainerPolicy;
+import club.heiqi.qz_architect.blueprint.fluid.FluidContainerReturn;
+import club.heiqi.qz_architect.blueprint.fluid.FluidRequirement;
 import club.heiqi.qz_architect.blueprint.fluid.FluidSourceObservation;
 import club.heiqi.qz_architect.blueprint.fluid.RawContent;
 import club.heiqi.qz_architect.blueprint.model.StateValue;
@@ -34,15 +38,20 @@ public class VanillaMaterialRulesTest {
         assertEquals(ConversionResult.Kind.UNSUPPORTED, rules.fluidPrice(
             FluidSourceObservation.source(id("water"), new StateValue[0]), 0L).kind());
     }
-    @Test public void sourceFluidBlocksPriceOneUnitPerBlock() throws Exception {
+    /** 单位契约：一个源方块恰好是一桶；计价与桶适配器必须同口径，否则每个源都会被拒为"部分需求"。 */
+    @Test public void sourceFluidBlocksPriceExactlyOneBucketPerBlock() throws Exception {
         VanillaMaterialRules rules = new VanillaMaterialRules(new HashMap<ContentId, Item>());
         for (String fluid : new String[] { "water", "lava" }) {
             ConversionResult<MaterialPrice> price = price(rules, fluid, 0);
             assertEquals(ConversionResult.Kind.SUPPORTED, price.kind());
             assertFalse(price.value().isFree());
             assertEquals(1, price.value().fluidRequirements().size());
-            assertEquals(id(fluid), price.value().fluidRequirements().get(0).fluid());
-            assertEquals(1L, price.value().fluidRequirements().get(0).units());
+            FluidRequirement requirement = price.value().fluidRequirements().get(0);
+            assertEquals(id(fluid), requirement.fluid());
+            assertEquals(VanillaFluidContainerAdapter.BUCKET_UNITS, requirement.units());
+            assertEquals(0L, FluidContainerPolicy.consume(FluidContainerOffer.consumable(id("bucket"), id(fluid),
+                VanillaFluidContainerAdapter.BUCKET_UNITS, FluidContainerReturn.empty(id("bucket"))), requirement)
+                .remainingUnits());
         }
     }
     @Test public void flowingAndFallingFluidBlocksAreRejectedWithKindAndMetadata() throws Exception {

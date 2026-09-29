@@ -6,7 +6,8 @@ import java.util.Objects;
  * 一条库存转移责任的不可变快照：重启重放与展示只读它，不回头猜世界。
  *
  * <p>计数恒满足 charged = delivered + noEffect + unknown + 未交付；returnAmount 只在责任终结后
- * 等于已证明的无效果数，unclaimedReturn 是其中尚未入账回投影容器的部分。</p>
+ * 等于已证明的无效果数，unclaimedReturn 是其中尚未入账回投影容器的部分。合法返回物另成一条线：
+ * legalReturnAmount 只在终结后等于 delivered × perUnit。</p>
  */
 public final class SettlementRecord {
 
@@ -52,6 +53,53 @@ public final class SettlementRecord {
         }
     }
 
+    /**
+     * 扣款时与原供料一起冻结的合法返回物（如倒出水后的空桶）：每个已交付单位返回 perUnit 个。
+     *
+     * <p>只在责任终结时按已交付数一次形成；证明无效果的单位退的是原供料，不产生返回物。</p>
+     */
+    public static final class LegalReturn {
+        private static final LegalReturn NONE = new LegalReturn(null, 0L);
+        private final MaterialIdentity identity;
+        private final long perUnit;
+
+        private LegalReturn(MaterialIdentity identity, long perUnit) {
+            this.identity = identity;
+            this.perUnit = perUnit;
+        }
+
+        public static LegalReturn none() { return NONE; }
+
+        public static LegalReturn of(MaterialIdentity identity, long perUnit) {
+            Objects.requireNonNull(identity, "identity");
+            if (perUnit <= 0L) throw new IllegalArgumentException("Legal return per unit must be positive: " + perUnit);
+            return new LegalReturn(identity, perUnit);
+        }
+
+        public boolean isPresent() { return identity != null; }
+        /** 返回物身份；{@link #none()} 时为 null。 */
+        public MaterialIdentity identity() { return identity; }
+        public long perUnit() { return perUnit; }
+
+        @Override
+        public boolean equals(Object other) {
+            if (this == other) return true;
+            if (!(other instanceof LegalReturn)) return false;
+            LegalReturn that = (LegalReturn) other;
+            return perUnit == that.perUnit && Objects.equals(identity, that.identity);
+        }
+
+        @Override
+        public int hashCode() {
+            return Objects.hash(identity, Long.valueOf(perUnit));
+        }
+
+        @Override
+        public String toString() {
+            return isPresent() ? identity + "x" + perUnit : "none";
+        }
+    }
+
     private final long projectionId;
     private final TransferKey key;
     private final InventoryAction action;
@@ -65,10 +113,21 @@ public final class SettlementRecord {
     private final String cause;
     private final long returnAmount;
     private final long unclaimedReturn;
+    private final LegalReturn legalReturn;
+    private final long legalReturnAmount;
+    private final long unclaimedLegalReturn;
 
     SettlementRecord(long projectionId, TransferKey key, InventoryAction action, MaterialIdentity identity,
         Origin origin, long chargedCount, long deliveredCount, long noEffectCount, long unknownCount,
         SettlementState state, String cause, long returnAmount, long unclaimedReturn) {
+        this(projectionId, key, action, identity, origin, chargedCount, deliveredCount, noEffectCount, unknownCount,
+            state, cause, returnAmount, unclaimedReturn, LegalReturn.none(), 0L, 0L);
+    }
+
+    SettlementRecord(long projectionId, TransferKey key, InventoryAction action, MaterialIdentity identity,
+        Origin origin, long chargedCount, long deliveredCount, long noEffectCount, long unknownCount,
+        SettlementState state, String cause, long returnAmount, long unclaimedReturn, LegalReturn legalReturn,
+        long legalReturnAmount, long unclaimedLegalReturn) {
         this.projectionId = projectionId;
         this.key = Objects.requireNonNull(key, "key");
         this.action = Objects.requireNonNull(action, "action");
@@ -82,6 +141,9 @@ public final class SettlementRecord {
         this.cause = Objects.requireNonNull(cause, "cause");
         this.returnAmount = returnAmount;
         this.unclaimedReturn = unclaimedReturn;
+        this.legalReturn = Objects.requireNonNull(legalReturn, "legalReturn");
+        this.legalReturnAmount = legalReturnAmount;
+        this.unclaimedLegalReturn = unclaimedLegalReturn;
     }
 
     public long projectionId() { return projectionId; }
@@ -100,6 +162,11 @@ public final class SettlementRecord {
     public String cause() { return cause; }
     public long returnAmount() { return returnAmount; }
     public long unclaimedReturn() { return unclaimedReturn; }
+    public LegalReturn legalReturn() { return legalReturn; }
+    /** 终结时按已交付数形成的返回物数量；未终结或没有返回物时为 0。 */
+    public long legalReturnAmount() { return legalReturnAmount; }
+    /** 尚未入账回投影容器的返回物；整笔一次入账，只会是 legalReturnAmount 或 0。 */
+    public long unclaimedLegalReturn() { return unclaimedLegalReturn; }
 
     @Override
     public boolean equals(Object other) {
@@ -109,7 +176,9 @@ public final class SettlementRecord {
         return projectionId == that.projectionId && chargedCount == that.chargedCount
             && deliveredCount == that.deliveredCount && noEffectCount == that.noEffectCount
             && unknownCount == that.unknownCount && returnAmount == that.returnAmount
-            && unclaimedReturn == that.unclaimedReturn && key.equals(that.key) && action == that.action
+            && unclaimedReturn == that.unclaimedReturn && legalReturnAmount == that.legalReturnAmount
+            && unclaimedLegalReturn == that.unclaimedLegalReturn && legalReturn.equals(that.legalReturn)
+            && key.equals(that.key) && action == that.action
             && identity.equals(that.identity) && origin.equals(that.origin) && state == that.state
             && cause.equals(that.cause);
     }
@@ -123,6 +192,7 @@ public final class SettlementRecord {
     public String toString() {
         return "SettlementRecord{" + projectionId + "/" + key + " " + action + " " + state + " charged=" + chargedCount
             + " delivered=" + deliveredCount + " noEffect=" + noEffectCount + " unknown=" + unknownCount
-            + " return=" + unclaimedReturn + "/" + returnAmount + "}";
+            + " return=" + unclaimedReturn + "/" + returnAmount
+            + " legal=" + legalReturn + " " + unclaimedLegalReturn + "/" + legalReturnAmount + "}";
     }
 }

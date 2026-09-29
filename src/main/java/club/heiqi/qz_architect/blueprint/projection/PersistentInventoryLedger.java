@@ -21,6 +21,9 @@ import java.util.Objects;
  * <p><b>写前约定</b>（给生产者）：世界写之前先把责任推进到 ATTEMPTING 并落盘。于是重启时仍为 RESERVED
  * 的责任一定没碰过世界，可以整笔撤回；ATTEMPTING 的余下单位只能转未知，见 {@link InventoryRecovery}。</p>
  *
+ * <p>容器供料可带合法返回物（{@link SettlementRecord.LegalReturn}）：效果确认后按已交付数在终结时一次形成，
+ * 与无效果返还一样只进 B、不计入 S；证明无效果只退原供料，未知两条线都不动。</p>
+ *
  * <p>同一 {@link TransferKey} 以相同条款重放是幂等的（不二次扣款）；条款不同即拒绝。
  * 所有可失败的检查先于任何改动，失败即零改动。</p>
  */
@@ -54,10 +57,22 @@ public final class PersistentInventoryLedger {
      */
     public boolean reserve(TransferKey key, InventoryAction action, long count, MaterialIdentity identity,
         SettlementRecord.Origin origin) {
+        return reserve(key, action, count, identity, origin, SettlementRecord.LegalReturn.none());
+    }
+
+    /**
+     * 同 {@link #reserve(TransferKey, InventoryAction, long, MaterialIdentity, SettlementRecord.Origin)}，
+     * 并把合法返回物作为条款的一部分一起冻结；同键重放时返回物不同即条款不同。
+     *
+     * @throws IllegalArgumentException 另含：扣款数 × 每单位返回数无法计数
+     */
+    public boolean reserve(TransferKey key, InventoryAction action, long count, MaterialIdentity identity,
+        SettlementRecord.Origin origin, SettlementRecord.LegalReturn legalReturn) {
         Objects.requireNonNull(key, "key");
         Objects.requireNonNull(action, "action");
         Objects.requireNonNull(identity, "identity");
         Objects.requireNonNull(origin, "origin");
+        Objects.requireNonNull(legalReturn, "legalReturn");
         if (action != InventoryAction.DELIVERY) {
             throw new IllegalArgumentException("Only DELIVERY charges the projection container: " + action);
         }
@@ -65,7 +80,8 @@ public final class PersistentInventoryLedger {
         Entry existing = entries.get(key);
         if (existing != null) {
             if (existing.action == action && existing.transfer.chargedCount() == count
-                && existing.identity.equals(identity) && existing.origin.equals(origin)) {
+                && existing.identity.equals(identity) && existing.origin.equals(origin)
+                && existing.legal.equals(legalReturn)) {
                 if (existing.transfer.settlementState() != SettlementState.RESERVED) {
                     throw new IllegalStateException("Transfer key " + key + " already left RESERVED: "
                         + existing.transfer.settlementState());
@@ -77,14 +93,22 @@ public final class PersistentInventoryLedger {
         requireEncodable(key.value(), MAX_KEY_BYTES, "transfer key");
         requireEncodable(origin.adapterId(), MAX_ORIGIN_BYTES, "origin adapter id");
         requireEncodable(origin.contract(), MAX_ORIGIN_BYTES, "origin contract");
+        requireCountableReturn(count, legalReturn);
         if (entries.size() >= MAX_TRANSFERS) {
             throw new IllegalStateException("Projection inventory ledger is full");
         }
         if (buffer.availableOf(identity) < count || !buffer.withdraw(identity, count)) {
             throw new IllegalStateException("Projection container cannot cover the transfer " + key);
         }
-        entries.put(key, new Entry(action, identity, origin, InventoryTransfer.reserved(key, count), ""));
+        entries.put(key, new Entry(action, identity, origin, legalReturn, InventoryTransfer.reserved(key, count), ""));
         return true;
+    }
+
+    /** B 的未预留余额是否足以支付 count 个该身份；只读，不预留。 */
+    public boolean covers(MaterialIdentity identity, long count) {
+        Objects.requireNonNull(identity, "identity");
+        if (count <= 0L) throw new IllegalArgumentException("Covered count must be positive: " + count);
+        return buffer.availableOf(identity) >= count;
     }
 
     /** 世界写之前调用，并由调用方先落盘（写前约定）。 */
@@ -137,7 +161,7 @@ public final class PersistentInventoryLedger {
     }
 
     /**
-     * 把所有未入账返还整笔放回 B；全量溢出预检通过后才改动，否则零改动抛出。
+     * 把所有未入账返还（无效果退回的原供料与合法返回物）整笔放回 B；全量溢出预检通过后才改动，否则零改动抛出。
      *
      * @return 是否有返还入账
      */
@@ -145,18 +169,28 @@ public final class PersistentInventoryLedger {
         buffer.requireNoPendingCredit();
         Map<MaterialIdentity, Long> after = new LinkedHashMap<MaterialIdentity, Long>();
         for (Entry entry : entries.values()) {
-            if (entry.unclaimedReturn == 0L) continue;
-            Long before = after.get(entry.identity);
-            long base = before == null ? buffer.amountOf(entry.identity) : before.longValue();
-            after.put(entry.identity, Long.valueOf(Math.addExact(base, entry.unclaimedReturn)));
+            addPending(after, entry.identity, entry.unclaimedReturn);
+            addPending(after, entry.legal.identity(), entry.unclaimedLegal);
         }
         if (after.isEmpty()) return false;
         for (Entry entry : entries.values()) {
-            if (entry.unclaimedReturn == 0L) continue;
-            buffer.creditReturn(entry.identity, entry.unclaimedReturn);
-            entry.unclaimedReturn = 0L;
+            if (entry.unclaimedReturn > 0L) {
+                buffer.creditReturn(entry.identity, entry.unclaimedReturn);
+                entry.unclaimedReturn = 0L;
+            }
+            if (entry.unclaimedLegal > 0L) {
+                buffer.creditReturn(entry.legal.identity(), entry.unclaimedLegal);
+                entry.unclaimedLegal = 0L;
+            }
         }
         return true;
+    }
+
+    private void addPending(Map<MaterialIdentity, Long> after, MaterialIdentity identity, long amount) {
+        if (amount == 0L) return;
+        Long before = after.get(identity);
+        long base = before == null ? buffer.amountOf(identity) : before.longValue();
+        after.put(identity, Long.valueOf(Math.addExact(base, amount)));
     }
 
     /**
@@ -171,7 +205,7 @@ public final class PersistentInventoryLedger {
         List<SettlementRecord> pending = new ArrayList<SettlementRecord>();
         for (Map.Entry<TransferKey, Entry> entry : entries.entrySet()) {
             Entry value = entry.getValue();
-            if (!value.transfer.isResolved() || value.unclaimedReturn > 0L) {
+            if (!value.transfer.isResolved() || value.unclaimedReturn > 0L || value.unclaimedLegal > 0L) {
                 pending.add(snapshot(entry.getKey(), value));
             }
         }
@@ -231,7 +265,7 @@ public final class PersistentInventoryLedger {
         for (Entry entry : entries.values()) {
             SettlementState state = entry.transfer.settlementState();
             if (state == SettlementState.RESERVED || state == SettlementState.ATTEMPTING
-                || entry.unclaimedReturn > 0L) {
+                || entry.unclaimedReturn > 0L || entry.unclaimedLegal > 0L) {
                 return true;
             }
         }
@@ -305,9 +339,19 @@ public final class PersistentInventoryLedger {
             || record.unclaimedReturn() != 0L && record.unclaimedReturn() != record.returnAmount()) {
             throw new IllegalArgumentException("Return does not match the proven no-effect count");
         }
-        Entry entry = new Entry(record.action(), record.identity(), record.origin(), transfer, record.cause());
+        SettlementRecord.LegalReturn legal = record.legalReturn();
+        requireCountableReturn(record.chargedCount(), legal);
+        long expectedLegal = transfer.isResolved() && legal.isPresent()
+            ? transfer.deliveredCount() * legal.perUnit() : 0L;
+        if (record.legalReturnAmount() != expectedLegal || record.unclaimedLegalReturn() != 0L
+            && record.unclaimedLegalReturn() != record.legalReturnAmount()) {
+            throw new IllegalArgumentException("Legal return does not match the delivered count");
+        }
+        Entry entry = new Entry(record.action(), record.identity(), record.origin(), legal, transfer, record.cause());
         entry.returnAmount = record.returnAmount();
         entry.unclaimedReturn = record.unclaimedReturn();
+        entry.legalAmount = record.legalReturnAmount();
+        entry.unclaimedLegal = record.unclaimedLegalReturn();
         entries.put(record.key(), entry);
     }
 
@@ -317,12 +361,31 @@ public final class PersistentInventoryLedger {
         return entry;
     }
 
-    /** 责任终结时一次性取出无效果数形成返还；之后 takeRefundable 恒为 0，不会形成第二笔。 */
+    /**
+     * 责任终结时一次性取出无效果数形成返还；之后 takeRefundable 恒为 0，不会形成第二笔。
+     * 合法返回物同在终结时按已交付数形成；终结只发生一次，已形成的数额不会被重算。
+     */
     private static void settle(Entry entry) {
         long refundable = entry.transfer.takeRefundable();
         if (refundable > 0L) {
             entry.returnAmount = refundable;
             entry.unclaimedReturn = refundable;
+        }
+        if (entry.transfer.isResolved() && entry.legal.isPresent() && entry.legalAmount == 0L) {
+            // 扣款时已预检 charged × perUnit 可计数，delivered ≤ charged，这里不会溢出。
+            long formed = entry.transfer.deliveredCount() * entry.legal.perUnit();
+            entry.legalAmount = formed;
+            entry.unclaimedLegal = formed;
+        }
+    }
+
+    /** 返回物数额必须能按扣款数计出，否则终结时无法形成（也写不进存档）。 */
+    private static void requireCountableReturn(long count, SettlementRecord.LegalReturn legal) {
+        if (!legal.isPresent()) return;
+        try {
+            Math.multiplyExact(count, legal.perUnit());
+        } catch (ArithmeticException overflow) {
+            throw new IllegalArgumentException("Legal return cannot be counted for " + count + " units", overflow);
         }
     }
 
@@ -330,7 +393,8 @@ public final class PersistentInventoryLedger {
         InventoryTransfer transfer = entry.transfer;
         return new SettlementRecord(projectionId, key, entry.action, entry.identity, entry.origin,
             transfer.chargedCount(), transfer.deliveredCount(), transfer.noEffectCount(), transfer.unknownCount(),
-            transfer.settlementState(), entry.cause, entry.returnAmount, entry.unclaimedReturn);
+            transfer.settlementState(), entry.cause, entry.returnAmount, entry.unclaimedReturn, entry.legal,
+            entry.legalAmount, entry.unclaimedLegal);
     }
 
     /** 与存档写侧同一口径（严格 UTF-8、字节上限），保证登记成功的责任一定写得出去。 */
@@ -350,16 +414,20 @@ public final class PersistentInventoryLedger {
         private final InventoryAction action;
         private final MaterialIdentity identity;
         private final SettlementRecord.Origin origin;
+        private final SettlementRecord.LegalReturn legal;
         private final InventoryTransfer transfer;
         private String cause;
         private long returnAmount;
         private long unclaimedReturn;
+        private long legalAmount;
+        private long unclaimedLegal;
 
         private Entry(InventoryAction action, MaterialIdentity identity, SettlementRecord.Origin origin,
-            InventoryTransfer transfer, String cause) {
+            SettlementRecord.LegalReturn legal, InventoryTransfer transfer, String cause) {
             this.action = action;
             this.identity = identity;
             this.origin = origin;
+            this.legal = legal;
             this.transfer = transfer;
             this.cause = cause;
         }

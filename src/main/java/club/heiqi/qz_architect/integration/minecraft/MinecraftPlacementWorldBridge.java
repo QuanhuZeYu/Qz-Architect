@@ -12,9 +12,13 @@ import net.minecraft.block.Block;
 import net.minecraft.item.ItemStack;
 import net.minecraft.world.World;
 
+import club.heiqi.qz_architect.blueprint.fluid.FluidSourceObservation;
 import club.heiqi.qz_architect.blueprint.model.BlueprintContent;
+import club.heiqi.qz_architect.blueprint.model.ContentId;
 import club.heiqi.qz_architect.blueprint.placement.ComponentApplyPort;
 import club.heiqi.qz_architect.blueprint.placement.EffectOutcome;
+import club.heiqi.qz_architect.blueprint.placement.EffectivePlacementTarget;
+import club.heiqi.qz_architect.blueprint.placement.ObservedWorldCell;
 import club.heiqi.qz_architect.blueprint.placement.PlacementObservationPort;
 import club.heiqi.qz_architect.blueprint.placement.PlacementPreparationPort;
 import club.heiqi.qz_architect.blueprint.placement.PreparationResult;
@@ -157,12 +161,76 @@ public final class MinecraftPlacementWorldBridge implements PlacementObservation
 
     @Override
     public boolean probeTarget(int x, int y, int z, BlueprintContent content, Comparison comparison) {
+        return matchTarget(x, y, z, content, comparison);
+    }
+
+    /** APPLY 写前比较：只看状态（液体按源语义），不读组件。 */
+    public boolean matchesStateBeforeWrite(ObservedWorldCell cell, EffectivePlacementTarget target) {
+        Objects.requireNonNull(cell, "cell");
+        Objects.requireNonNull(target, "target");
+        return matchTarget(cell.x(), cell.y(), cell.z(), target.getContent(), Comparison.STATE_BEFORE_WRITE);
+    }
+
+    /** VERIFY 与跳过判定的单一入口：按有效目标冻结的比较方式观察该格此刻是否满足。 */
+    @Override
+    public boolean matches(ObservedWorldCell cell, EffectivePlacementTarget target) {
+        Objects.requireNonNull(cell, "cell");
+        Objects.requireNonNull(target, "target");
+        return matchTarget(cell.x(), cell.y(), cell.z(), target.getContent(), target.getComparison());
+    }
+
+    /**
+     * 目标的流体解释：非液体为 null；液体按同一解释快照观察源性质（无判定能力时也为 null）。
+     *
+     * @throws IllegalArgumentException 目标无法解析
+     */
+    public FluidSourceObservation targetFluid(EffectivePlacementTarget target) {
+        BlueprintContent content = Objects.requireNonNull(target, "target").getContent();
+        ResolvedBlockState resolved = resolve(content);
+        if (resolved == null) throw new IllegalArgumentException("Unsupported placement target");
+        return fluidOf(content.getState().getType(), resolved);
+    }
+
+    private boolean matchTarget(int x, int y, int z, BlueprintContent content, Comparison comparison) {
         Objects.requireNonNull(comparison, "comparison");
         ResolvedBlockState target = resolve(content);
         if (target == null) throw new IllegalArgumentException("Unsupported placement target");
+        if (states.isLiquid(target)) {
+            // 液体只有源目标可比较；流动/下落目标本应在准备阶段排除，送到这里即拒绝，不答成"已满足"。
+            FluidSourceObservation wanted = fluidOf(content.getState().getType(), target);
+            if (wanted == null || !wanted.isReliableSource()) {
+                throw new IllegalArgumentException("Non-source fluid target cannot be matched");
+            }
+            return matchesFluidSource(x, y, z, wanted.fluid());
+        }
         return comparison == Comparison.STATE_BEFORE_WRITE ? matchesStateBeforeWrite(x, y, z, target)
             : matches(x, y, z, target, content.getComponent(ComponentData.BLOCK_ENTITY),
                 comparison);
+    }
+
+    /** 世界格按源语义满足目标流体：任何可证明为同一流体源的状态都算（原版流动水的 0 级也是水源）。 */
+    private boolean matchesFluidSource(int x, int y, int z, ContentId fluid) {
+        Block block = world.getBlock(x, y, z);
+        int metadata = world.getBlockMetadata(x, y, z);
+        observedBlock = block;
+        observedMetadata = metadata;
+        observedMetadataKnown = true;
+        if (block == null) return false;
+        ResolvedBlockState actual = new ResolvedBlockState(block, metadata);
+        if (!states.isLiquid(actual)) return false;
+        String name = identities.nameOf(block);
+        if (name == null) return false;
+        FluidSourceObservation seen = fluidOf(ContentId.parse(name), actual);
+        return seen != null && seen.isReliableSource() && seen.fluid().equals(fluid);
+    }
+
+    private FluidSourceObservation fluidOf(ContentId id, ResolvedBlockState state) {
+        if (!states.isLiquid(state)) return null;
+        try {
+            return states.observeFluid(id, state);
+        } catch (IOException failure) {
+            throw new java.io.UncheckedIOException(failure);
+        }
     }
 
     /** APPLY 的事前比较保留两次读取；不与有效目标比较的短路规则混用。 */

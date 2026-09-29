@@ -10,6 +10,8 @@ import club.heiqi.qz_architect.blueprint.fluid.FluidContainerReturn;
 import club.heiqi.qz_architect.blueprint.fluid.FluidRequirement;
 import club.heiqi.qz_architect.blueprint.model.ContentId;
 import club.heiqi.qz_architect.blueprint.model.EnvironmentManifest;
+import club.heiqi.qz_architect.blueprint.projection.MaterialIdentity;
+import club.heiqi.qz_architect.integration.minecraft.MaterialIdentities;
 import club.heiqi.qz_architect.integration.minecraft.MinecraftFluidContainerAdapter;
 
 /**
@@ -23,7 +25,8 @@ public final class VanillaFluidContainerAdapter implements MinecraftFluidContain
     private static final ContentId LAVA = ContentId.parse("minecraft:lava");
     private static final ContentId BUCKET = ContentId.parse("minecraft:bucket");
     private static final ContentId UNKNOWN = ContentId.parse("qz_architect:unknown_container");
-    private static final long BUCKET_UNITS = 1000L;
+    /** 一桶 = 一个源方块 = 1000 流体单位；材料计价与容器供料共用这一口径。 */
+    static final long BUCKET_UNITS = 1000L;
 
     @Override public FluidContainerOffer inspect(ItemStack stack, EnvironmentManifest target) {
         if (stack == null || stack.getItem() == null) {
@@ -46,6 +49,16 @@ public final class VanillaFluidContainerAdapter implements MinecraftFluidContain
 
     @Override public FluidContainerAction consume(ItemStack stack, FluidRequirement requirement) {
         return FluidContainerPolicy.consume(inspect(stack, EnvironmentManifest.unknown()), requirement);
+    }
+
+    /** 倒空的桶是唯一合法返回物，按注册名入账（无 damage、无 NBT）；部分充填不属于原版桶语义。 */
+    @Override public MaterialIdentity legalReturn(FluidContainerAction action) {
+        FluidContainerReturn declared = action.returnValue();
+        switch (declared.kind()) {
+            case NONE: return null;
+            case EMPTY: return MaterialIdentities.identity(declared.container().toString(), 0, null);
+            default: throw new IllegalArgumentException("原版桶不产生部分充填的返回物: " + declared.kind());
+        }
     }
 
     private static String identity(Item item) {
