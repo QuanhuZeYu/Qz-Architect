@@ -184,3 +184,9 @@
 - 任务 11：`MinecraftFluidPlacementAdapter`/`PlacementContainerTransaction`；容器供料、返桶、SETTLING；目标端「已有蓝图中的非源流体派生为忽略」容器在此。
 - 任务 12：`BuildStage{PREFLIGHT,APPLY,FINALIZE,VERIFY,NOTIFY,RELEASE}`、`BuildUnitSettlement`、`SettlementScheduler`；`PendingMaterialDemand` 的流体读数需要在这里找到真实消费者，否则是死路。
 - 任务 13-16：未读原文，执行前先读（不以摘要代替原文）。
+
+## 交接点（第 15 轮）
+
+- 在途：独立评审子代理 `ac1852fa`（范围 `a979e45`→`4f5c8c0`，静态口径、禁跑构建以免争锁与污染 test-results）。报告落地后按 `receiving-code-review` 逐条处置，并把处置结果回填本台账（含被驳回项的反证）。
+- 下一步（新上下文窗口起点）：先复读计划 277-303 行原文，再进入任务 9（能力协商/服务端授权/连接代），不以本台账摘要代替原文。任务 9 步骤 1 必须先写失败测试，并承接两处已登记欠账：IMP-3（写侧 `maxStringBytes`/`maxTotalStringBytes` 累加器与 2 参 `streamingWriter` 的宽松默认）、以及任务 8 步骤 3 缺的 `targetGeneration` 字段。
+- 本窗口结束时的仓库状态：HEAD `4f5c8c0`，工作树干净，`git diff --check` 干净；任务 1-7 完成，任务 8 已落增量一/二/三与评审修复（`30f989f`、`a979e45`、`cbf92cc`、`f512e13`），步骤 1 的模式范围与步骤 5 的五桶已按取证归入任务 12，步骤 3 的迁移顺序与两个字段仍欠。
