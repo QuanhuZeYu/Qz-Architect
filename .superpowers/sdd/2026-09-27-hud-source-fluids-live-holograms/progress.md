@@ -270,3 +270,9 @@ void ProjectionSubscription.invalidate(InvalidationReason reason);
 **待确认（实现前必读 `ContributionRegistry` 50-167 行）**：`registrationKeys`/`capabilities`/`bindingGeneration`/`sourceEnvironment` 是否已有公开读取面；**若无，则 `serverCapabilities(...)` 作为 `ContributionRegistry` 的方法原地读取私有字段**，不得为协议面新开 getter 暴露内部结构（避免把内部可变状态变成公共契约）。
 
 **`CapabilityNegotiation.Result` 形状**：结果必须能区分 `MATCHED`（交集完整）/`PARTIAL`（交集可用但有缺失）/`REJECTED`（版本不匹配或无可交集）；携带 `agreed`（内容与能力种类取交）与 `rejections`（逐条诊断：版本不匹配 / 内容缺失 / 能力种类缺失，计划步骤 2 要求「被服务端拒绝并保留诊断」）。**拒绝不得静默降级**（计划步骤 2 原文）。
+
+### 任务 9 实现起步（第 41 轮）——**工作树含未提交新文件，接手前先看 `git status`**
+
+- 已建 `src/main/java/club/heiqi/qz_architect/network/CapabilityManifest.java`（119 行，平台无关值类型，`gradlew compileJava` EXIT=0）：字段 `formatVersion`/`contractVersion`/`rulesGeneration`/`environment`/`contents`；`serverCapabilities(...)` 从 `RuleSnapshot.descriptors()`（`descriptor().id()` + `descriptor().capability().id()`）枚举内容与能力种类、`snapshot.revision()` 取规则代、`snapshot.contractVersion()` 取契约版本；查询面 `supportsContent`/`supportsCapability`/`supportsProtocol`；`unknown()` 环境不被当作通配符；`contractVersion` 允许为 null（表示无契约可比较，由协商拒绝）。
+- **计划偏离（容器 = 任务 9 步骤 3）**：计划接口形状为 `serverCapabilities(EnvironmentManifest, RuleSnapshot)`，实现为 `serverCapabilities(int formatVersion, EnvironmentManifest, RuleSnapshot)`。原因（取证）：三个协议版本常量 `BlueprintPlacementProtocol.VERSION=0`、`BlueprintCaptureProtocol.VERSION=2`、`QzbpBinaryCodec.FORMAT_VERSION=3` **全部是 private**，清单既不硬编码版本，也不应为取值方便把协议类私有常量开放成公共契约；由调用方（协议实现处，能读到自己私有的版本常量）传入。
+- 未提交原因：消费者 `CapabilityNegotiation` 与三类失败测试尚未写，单独提交会留下无消费者的类型（违反「无消费者不建」）。**下一窗口顺序**：写 `CapabilityNegotiation` + `CapabilityNegotiationTest`（先红：版本不匹配 / 内容缺失 / 能力种类缺失均被拒并保留诊断、无静默降级）→ 最小实现 → 与 `CapabilityManifest` 一并提交（提交信息按计划步骤 5：`功能：建立能力协商与投影授权`，但本提交只含能力协商部分，投影授权在后续提交）。
