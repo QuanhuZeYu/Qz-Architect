@@ -72,6 +72,6 @@ final class PendingMaterialDemand {
     boolean isComplete() { return complete; }
     long revision() { return revision; }
     Map<MaterialRequirement, Long> amounts() { return Collections.unmodifiableMap(new LinkedHashMap<MaterialRequirement, Long>(amounts)); }
-    /** 只读流体义务快照（供 HUD/诊断读取）；容器的供给与消耗属后续增量，不在此表记账。 */
+    /** 只读流体义务快照：供真实动态供料、BUILD 容器规划和缺料读数消费；此表不记资产账。 */
     Map<FluidRequirement, Long> fluidAmounts() { return Collections.unmodifiableMap(new LinkedHashMap<FluidRequirement, Long>(fluidAmounts)); }
 }

@@ -428,7 +428,7 @@ void ProjectionSubscription.invalidate(InvalidationReason reason);
 - **无消费者的已建能力（第一增量的目标）**：`blueprint/placement/PlacementVerification.verify(PlacementActionPlan, PlacementObservationPort)`（`:16`）与 `blueprint/placement/VerificationResult` **全仓无生产调用**（唯一相关命中是 `PlacementActionPlan:79` 调用同类的 `isSkip`）；任务 11 账本亦自记「`applyFluid` 与 `verify` 的生产消费者随任务 12 接入」。
 - **第一增量（下一窗口执行，先红后绿）**：把 VERIFY 接进 BUILD 流水线 —— ①读 `BuildJob` 的阶段驱动循环（tick/advance 与各相位处理，`:3195` 附近的 `BlueprintWorkRunner(new PlacementWorkPlan(segments), new BuildOperation())`）与 `server/PlacementJobTest` 的夹具入口（注释 `:2953-2954` 已说明同包用例要驱动真实建造阶段机、注入状态解析端口）；②**先写失败测试**：VERIFY 相位存在且顺序为 FINALIZE → VERIFY → NOTIFY；`VerificationResult` 的 warning/不一致成员**不得**退掉已判成功的单元（对照计划 379 行「VERIFY warning 不退已判成功单元」）；③实现最小接线（VERIFY 消费 `PlacementVerification.verify`，结果并入既有结算/通知路径，不新建并行结算结构）；④筛选测试 + 完整 build + `git diff --check` + 单独提交。
 
-### 任务 12 第一增量裁定：VERIFY 不接在建造流水线上（实测推翻计划 371 行的一种读法）
+### 任务 12 第一增量旧裁定（已被下述主控更正取代，保留历史）
 
 - 尝试：按计划 379 行「VERIFY warning 不退已判成功单元」，把 `Stage.VERIFY` 插在 FINALIZE 之后、NOTIFY 之前，由 `PlacementVerification.verify(segmentActionPlan, worldObservation)` 做段级核对，只记 warning 样本、不退款。
 - **既有裁定反证**：`PlacementJobTest.worldChangesAfterFinalizeDoNotTriggerVerificationOrRefund`（`:1387-1408`，注释原文「FINALIZE后世界变化不再引入VERIFY扫描、漂移警告或退款」）要求 FINALIZE 之后不得再引入核对；实测插入后该用例改报「必须真实推进到目标阶段 expected:<NOTIFY> but was:<DONE>」——阶段粒度变化使 `advanceTo(NOTIFY)` 观察不到 NOTIFY。
@@ -437,3 +437,18 @@ void ProjectionSubscription.invalidate(InvalidationReason reason);
 - **偏离记录（容器＝任务 12 步骤 3）**：任务 12 不新建 `BuildStage`，也不在建造阶段机新增 VERIFY 相位；计划 371 行 `BuildStage` 六成员里，VERIFY 由任务 13 的观察服务承担，其余五成员已由既有 `BuildJob.Stage` 覆盖。
 - **本增量唯一有效红证据**：桩状态下 `PlacementJobTest` 63 tests completed, 1 failed，断言消息 `必须真实推进到目标阶段 expected:<VERIFY> but was:<DONE>`。
 - **环境踩坑（务必遵守）**：本机 cmd 的当前目录搜索被禁用，`cmd.exe /c gradlew.bat` 报 `'gradlew.bat' is not recognized as an internal or external command`，会让 gradle **根本没启动**而读取到**过期 XML**、把旧结果误读为红。调用 gradle 必须用 `gradlew.bat` 的**绝对路径**（实测绝对路径 EXIT=0）。
+
+### 任务 12 主控更正：恢复瞬时只读 VERIFY
+
+- 旧“不接 VERIFY”裁定已撤销；AGENTS 固定流水线与原计划 371/379 行优先于旧测试。`advanceTo` 未观察到短暂阶段是夹具粒度问题，不能变更规范。
+- 在既有 `BuildJob.Stage` 补 `FINALIZE → VERIFY → NOTIFY`，PREFLIGHT 冻结候选写成员有效目标；只核对实际写入成员。观察漂移只记 warning，不退款。逐成员复用 `PlacementVerification`，遵守同一工作预算。
+- 来源供料必须实际进入 S/B：容器贡献声明合法样本，流体需求统一转换给现有 escrow、动态补料及材料读数。缺料失败仍保留需求，重新 BUILD 可从真实玩家主物品栏补料。
+
+### 任务 12 实现与验证完成
+
+- 真实行为红：`fluidOnlyBuildWithoutContainerMustNotWriteForFree` 曾在无容器时写世界一次、收费为零；修复后缺料零世界写，需求读数保留，补水桶后实际来源供入 S/B，交付仅返空桶。
+- 流体首写前持久 ATTEMPTING；可信无效果返原料一次，新尝试使用新 TransferKey。已知 ACCEPTED/NOT_ENTERED 的结果保存失败，经生产 SETTLING 重试在存储恢复后收敛，不重复写世界或返还。
+- 原版同步写没有可信事后回执查询：真正 UNKNOWN 持久未决，重启重放、取消、停机、当前空气或流走不构成无效果证明。直接 resolveUnknownDelivered 仅验证账本 API 与 CLOSING 收款人，不宣称生产恢复能力。
+- VERIFY 核对实际成功成员（含跨片伙伴），预检冻结全部候选目标；漂移与可识别的不可读仅计 warning，不追溯退款。修复 FINALIZE 消费 appliedCells 导致核验漏成员，以及终态释放预留误清未消费需求。
+- 最终筛选 EXIT=0：4 suites / 72 tests / 0 failures / 0 errors / 0 skipped。完整 build EXIT=0：163 suites / 1221 tests / 0 failures / 0 errors / 3 skipped；统计来自当次 XML 程序汇总。初次完整 build 仅因新增测试通配导入违反 Checkstyle 失败，修复后已全量重跑。
+- 未启动实机；任务 13–16 未实施。任务无对应 issue：本仓尚无远端与 issue 体系，本次由编号设计任务派工。原始日志与最终提交哈希见工作站 task-12-report.md。

@@ -39,10 +39,12 @@ public final class PersistentInventoryLedger {
 
     private final long projectionId;
     private final MaterialBuffer buffer;
+    private final Projection projection;
     private final Map<TransferKey, Entry> entries = new LinkedHashMap<TransferKey, Entry>();
 
-    PersistentInventoryLedger(long projectionId, MaterialBuffer buffer) {
-        this.projectionId = projectionId;
+    PersistentInventoryLedger(Projection projection, MaterialBuffer buffer) {
+        this.projection = Objects.requireNonNull(projection, "projection");
+        this.projectionId = projection.getId();
         this.buffer = Objects.requireNonNull(buffer, "buffer");
     }
 
@@ -173,6 +175,8 @@ public final class PersistentInventoryLedger {
             addPending(after, entry.legal.identity(), entry.unclaimedLegal);
         }
         if (after.isEmpty()) return false;
+        // 两边全部通过溢出预检后，在同一个 owner 临界段提交余额与取消者归属。
+        projection.includeClosingReturns(after);
         for (Entry entry : entries.values()) {
             if (entry.unclaimedReturn > 0L) {
                 buffer.creditReturn(entry.identity, entry.unclaimedReturn);

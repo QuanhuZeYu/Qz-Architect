@@ -18,6 +18,9 @@ public final class CostSeamTestBridge {
         if (item == null) return new PlacementItemCostResolver((content, state) -> ConversionResult.supported(MaterialPrice.free()));
         return resolverWithLookup((block, metadata) -> item);
     }
+    public static PlacementItemCostResolver resolverWithPrice(MaterialPrice price) {
+        return new PlacementItemCostResolver((content, state) -> ConversionResult.supported(price));
+    }
     public static PlacementItemCostResolver resolverWithLookup(java.util.function.BiFunction<Block, Integer, Item> lookup) {
         MinecraftTileEntityDataAdapter components = new MinecraftTileEntityDataAdapter();
         return new PlacementItemCostResolver((content, state) -> {

@@ -34,11 +34,11 @@ import club.heiqi.qz_architect.integration.minecraft.vanilla.VanillaFluidSourceA
  * 流体放置用例的共享夹具：临时换入只含原版水、流动水、石头与三种桶/木棍的注册表，
  * 以及一个按坐标记账的内存世界。关闭时恢复原注册表。
  */
-final class FluidPlacementFixture implements AutoCloseable {
+public final class FluidPlacementFixture implements AutoCloseable {
     static final SchemaRef SCHEMA = new SchemaRef(ContentId.parse("fluid_test:state"), 0);
     static final ContentId META = ContentId.parse("fluid_test:meta");
 
-    final Block water = new Block(Material.water) {};
+    public final Block water = new Block(Material.water) {};
     final Block flowingWater = new Block(Material.water) {};
     final Block stone = new Block(Material.rock) {};
     final Item waterBucket = new Item();
@@ -51,7 +51,7 @@ final class FluidPlacementFixture implements AutoCloseable {
     /** 覆写后可让宿主写调用在进入世界前被拒绝；null 走默认 setBlock。 */
     Supplier<EffectOutcome> placeOutcome;
 
-    FluidPlacementFixture() throws Exception {
+    public FluidPlacementFixture() throws Exception {
         blocks = MinecraftContentRulesTest.HostRegistry.fresh(Block.class, 4095, 0, (char) 1);
         items = MinecraftContentRulesTest.HostRegistry.fresh(Item.class, 31999, 4096, (char) 2);
         MinecraftContentRulesTest.HostRegistry.copy(blocks, Block.blockRegistry);

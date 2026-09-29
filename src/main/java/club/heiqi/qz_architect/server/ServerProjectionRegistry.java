@@ -82,6 +82,16 @@ import club.heiqi.qz_architect.blueprint.projection.InventoryRecovery;
 import club.heiqi.qz_architect.blueprint.projection.MaterialBuffer;
 import club.heiqi.qz_architect.blueprint.projection.UnitChargeReceipt;
 import club.heiqi.qz_architect.blueprint.projection.MaterialIdentity;
+import club.heiqi.qz_architect.blueprint.fluid.FluidContainerTransaction;
+import club.heiqi.qz_architect.blueprint.fluid.FluidRequirement;
+import club.heiqi.qz_architect.blueprint.placement.InventoryEffect;
+import club.heiqi.qz_architect.blueprint.placement.ObservedWorldCell;
+import club.heiqi.qz_architect.blueprint.placement.EffectivePlacementTarget;
+import club.heiqi.qz_architect.blueprint.model.ContentId;
+import club.heiqi.qz_architect.blueprint.projection.PersistentInventoryLedger;
+import club.heiqi.qz_architect.blueprint.projection.TransferKey;
+import club.heiqi.qz_architect.integration.minecraft.MinecraftFluidPlacementAdapter;
+import club.heiqi.qz_architect.integration.minecraft.WorldWriteContext;
 import club.heiqi.qz_architect.blueprint.projection.MaterialRequirement;
 import club.heiqi.qz_architect.blueprint.projection.MaterialAllocation;
 import club.heiqi.qz_architect.blueprint.projection.MaterialManifest;
@@ -237,6 +247,7 @@ public final class ServerProjectionRegistry {
 
         private final RunIdentity identity;
         private RunOutcome outcome;
+        private Map<MaterialRequirement, Long> remainingDemand = Collections.emptyMap();
 
         RunRecord(RunIdentity identity) {
             this.identity = identity;
@@ -1111,6 +1122,7 @@ public final class ServerProjectionRegistry {
                 return false;
             }
             PendingMaterialDemand demand = null;
+            BuildJob demandOwner = null;
             if (mode == SupplyMode.NORMAL) {
                 if (projection.getBudget().getStatus() == BudgetStatus.FAILED) {
                     finishSupply(run, Status.BLUEPRINT_INVALID);
@@ -1120,7 +1132,8 @@ public final class ServerProjectionRegistry {
             } else {
                 ProjectionJob job = currentSessionJob(projection.getId());
                 if (job instanceof BuildJob) {
-                    demand = ((BuildJob) job).demand;
+                    demandOwner = (BuildJob) job;
+                    demand = demandOwner.demand;
                     if (!demand.isComplete()) return false;
                 } else {
                     BuildJob preparation = demandPreparations.get(id);
@@ -1135,6 +1148,7 @@ public final class ServerProjectionRegistry {
                             ? Status.PLACEMENT_FAILED : preparation.failureStatus);
                         return false;
                     }
+                    demandOwner = preparation;
                     demand = preparation.demand;
                     if (!demand.isComplete()) return preparation.canContinueThisTick();
                 }
@@ -1142,8 +1156,8 @@ public final class ServerProjectionRegistry {
             if (!work.hasTimeLeft()) return false;
             final PendingMaterialDemand capturedDemand = demand;
             final long revision = demand == null ? 0L : demand.revision();
-            Map<MaterialRequirement, Long> obligations = demand == null
-                ? Collections.<MaterialRequirement, Long>emptyMap() : demand.amounts();
+            Map<MaterialRequirement, Long> obligations = demandOwner == null
+                ? Collections.<MaterialRequirement, Long>emptyMap() : demandOwner.supplyDemand();
             Map<MaterialIdentity, Long> beforeSupply = projection.getSuppliedTotals();
             Status result = transferSupply(projection, run.player, mode, obligations,
                 () -> projections.get(id) == projection && pendingSupplies.contains(run)
@@ -1882,6 +1896,11 @@ public final class ServerProjectionRegistry {
         ProjectionJob job = jobs.remove(Long.valueOf(projectionId));
         RunSnapshot finalSnapshot = null;
         if (job != null) {
+            // 终态保留本片尚未满足的真实义务；不持有整个执行器或重读世界。
+            RunRecord completed = runRecords.get(Long.valueOf(projectionId));
+            if (completed != null && job instanceof BuildJob) {
+                completed.remainingDemand = ((BuildJob) job).supplyDemand();
+            }
             // 终态回执要带这次运行的计数与身份，所以在丢弃执行器之前取一次快照
             try {
                 finalSnapshot = job.snapshot(observations.tick());
@@ -2084,12 +2103,14 @@ public final class ServerProjectionRegistry {
     private ProjectionReadout readoutOf(Projection projection, long revision) {
         ProjectionJob active = currentSessionJob(projection.getId());
         BuildJob preparation = demandPreparations.get(Long.valueOf(projection.getId()));
-        PendingMaterialDemand pendingDemand = active instanceof BuildJob ? ((BuildJob) active).demand
-            : preparation == null ? null : preparation.demand;
-        DemandStatus demandStatus = pendingDemand == null ? DemandStatus.UNKNOWN
+        BuildJob demandOwner = active instanceof BuildJob ? (BuildJob) active : preparation;
+        PendingMaterialDemand pendingDemand = demandOwner == null ? null : demandOwner.demand;
+        RunRecord completed = runRecords.get(Long.valueOf(projection.getId()));
+        DemandStatus demandStatus = pendingDemand == null
+            ? completed == null || completed.remainingDemand.isEmpty() ? DemandStatus.UNKNOWN : DemandStatus.VALID
             : pendingDemand.isComplete() ? DemandStatus.VALID : DemandStatus.PREPARING;
-        Map<MaterialRequirement, Long> demand = pendingDemand == null ? Collections.<MaterialRequirement, Long>emptyMap()
-            : pendingDemand.amounts();
+        Map<MaterialRequirement, Long> demand = demandOwner != null ? demandOwner.supplyDemand()
+            : completed == null ? Collections.<MaterialRequirement, Long>emptyMap() : completed.remainingDemand;
         MaterialManifest manifest = projection.getManifest();
         BudgetSnapshot budget = projection.getBudget();
         MaterialBuffer buffer = projection.getBuffer();
@@ -2958,7 +2979,7 @@ public final class ServerProjectionRegistry {
          * 建造的<b>段级子相位</b>（Q18 裁定）。
          *
          * <p>相位只在<b>一个有界轴向工作片内</b>循环：PREFLIGHT（段内准备）→ APPLY（写方块）→ FINALIZE
-         * （恢复允许的 TE）→ NOTIFY（尽力刷新）
+         * （恢复允许的 TE）→ VERIFY（瞬时只读核对）→ NOTIFY（尽力刷新）
          * → RELEASE（汇总、释放未开工预留、归还列），然后回 PREFLIGHT 处理下一段。
          * BUILD 先经过 DEFINITION 完整校验屏障，共用 tick deadline；观测仍映为准备阶段。</p>
          *
@@ -2972,6 +2993,7 @@ public final class ServerProjectionRegistry {
             PREFLIGHT,
             APPLY,
             FINALIZE,
+            VERIFY,
             NOTIFY,
             RELEASE,
             SETTLING,
@@ -3070,6 +3092,10 @@ public final class ServerProjectionRegistry {
         private String refundVerdict = "unknown";
         /** 本段 APPLY 已写方块、等待 FINALIZE 即时确认的格（域内索引）。 */
         private final Set<Long> appliedCells = new LinkedHashSet<Long>();
+        /** PREFLIGHT 冻结候选写成员；VERIFY 只观察实际写入集合，不用跳过成员伪造绑定。 */
+        private final Map<Long, EffectivePlacementTarget> verificationTargets = new LinkedHashMap<>();
+        private long verificationWarnings;
+        private final List<Long> verificationMembers = new ArrayList<>();
         /**
          * 本段触碰过的区块列键（{@link ChunkSupply#keyOf}）：RELEASE 时排序归还<b>全部已收敛闭包列</b>。
          *
@@ -3080,6 +3106,11 @@ public final class ServerProjectionRegistry {
         /** 本段需求（运行期结构，不持久化、不进 MaterialManifest、不进 ProjectionCodec）。 */
         private final PendingMaterialDemand demand = new PendingMaterialDemand();
         private MaterialRequirements segmentRequired = new MaterialRequirements();
+        /** 当前片的容器条款在 PREFLIGHT 冻结；扣款只发生于 APPLY 的首副作用前。 */
+        private final Map<Long, FluidRequirement> fluidRequirements = new LinkedHashMap<>();
+        private final Map<Long, FluidContainerTransaction> fluidTransactions = new LinkedHashMap<>();
+        private final MinecraftContentRules fluidRules;
+        private boolean fluidPersistencePending;
         /** 本段已预留量（RELEASE / 终态释放）。 */
         private MaterialRequirements segmentReserved = new MaterialRequirements();
         /** 当前段冻结动作；只在段级预规划模式存在，RELEASE 后丢弃。 */
@@ -3174,6 +3205,8 @@ public final class ServerProjectionRegistry {
             this.targetProbe = worldBridge;
             this.cursor = cursor;
             this.stateAdapter = stateAdapter;
+            this.fluidRules = stateAdapter instanceof MinecraftContentRules ? (MinecraftContentRules) stateAdapter
+                : MinecraftContributions.isFrozen() ? MinecraftContributions.current() : null;
             this.tileEntityAdapter = tileEntityAdapter;
             this.modeAdapter = modeAdapter;
             this.targetResolver = new club.heiqi.qz_architect.integration.minecraft.PlacementTargetResolver(stateAdapter, tileEntityAdapter);
@@ -3400,6 +3433,7 @@ public final class ServerProjectionRegistry {
                     case PREFLIGHT: prepareSegment(); break;
                     case APPLY: applySegment(); break;
                     case FINALIZE: finalizeSegment(); break;
+                    case VERIFY: verifySegment(); break;
                     case NOTIFY: notifySegment(); break;
                     case RELEASE: return WorkAdvance.sliceComplete();
                     default: throw new IllegalStateException("Cannot advance build work in " + entered);
@@ -3427,11 +3461,15 @@ public final class ServerProjectionRegistry {
                 throw new IllegalStateException("Cannot release unsettled unit charges");
             }
             appliedCells.clear();
+            verificationTargets.clear();
+            verificationMembers.clear();
             effectiveSlots.clear();
             effectivePrices.clear();
             touchedColumns.clear();
             demand.clear();
             segmentRequired = new MaterialRequirements();
+            fluidRequirements.clear();
+            fluidTransactions.clear();
             segmentReserved = new MaterialRequirements();
             segmentActionPlan = null;
             dynamicSkippedOccupied.clear();
@@ -3663,7 +3701,25 @@ public final class ServerProjectionRegistry {
             }
             // 末格回调可以耗尽时间；来源事务是下一项工作，不能借末格的原子边界越界启动。
             if (!workBudget.hasTimeLeft()) return;
-            Status escrowFailure = escrow.escrow(projection, segmentRequired);
+            MaterialRequirements supply = segmentRequired;
+            if (!demand.fluidAmounts().isEmpty()) {
+                if (fluidRules == null) { fail(Status.NOT_ENOUGH_ITEMS, null); return; }
+                supply = new MaterialRequirements();
+                for (MaterialRequirements.Entry entry : segmentRequired.entries()) {
+                    supply.add(entry.getRequirement(), entry.getCount());
+                }
+                Map<MaterialRequirement, Long> planned = fluidRules.planFluidSupply(demand.amounts(),
+                    demand.fluidAmounts(), projection.getBuffer());
+                for (Map.Entry<MaterialRequirement, Long> entry : planned.entrySet()) {
+                    long additional = entry.getValue() - demand.amounts().getOrDefault(entry.getKey(), 0L);
+                    if (additional > 0L) {
+                        net.minecraft.item.ItemStack sample = MaterialIdentities.toStack(entry.getKey().sample(), 1L);
+                        supply.add(RequiredItemStack.ofItemTag(sample.getItem(), sample.getItemDamage(), 1,
+                            sample.getTagCompound()), Math.toIntExact(additional));
+                    }
+                }
+            }
+            Status escrowFailure = escrow.escrow(projection, supply);
             if (escrowFailure != null) {
                 fail(escrowFailure, null);
                 return;
@@ -3676,6 +3732,7 @@ public final class ServerProjectionRegistry {
                 }
                 segmentReserved.add(entry.getRequirement(), entry.getCount());
             }
+            if (!prepareFluidPayments()) return;
             enterPhase(Stage.APPLY);
         }
 
@@ -3703,6 +3760,9 @@ public final class ServerProjectionRegistry {
                 pz = worldZ(unit.partnerIndex);
                 partnerNeeds = !matchesDesired(partnerSlot, px, py, pz, true);
             }
+            // 动态轮次中的当前匹配可能在 APPLY 前改变，所有候选成员都保留冻结目标。
+            verificationTargets.put(unit.anchorIndex, verificationTarget(anchorSlot));
+            if (partnerSlot != null) verificationTargets.put(unit.partnerIndex, verificationTarget(partnerSlot));
             if (!anchorNeeds && !partnerNeeds) {
                 skippedMatchedActions++;
                 recordAction(unit, PlacementActionPlan.ActionKind.SKIP_MATCHED);
@@ -3745,6 +3805,9 @@ public final class ServerProjectionRegistry {
                 placedActions++;
             }
             recordAction(unit, kind);
+            if (unit.partnerIndex >= 0L && !unitPrice(anchorSlot).fluidRequirements().isEmpty()) {
+                throw new IOException("Unsupported grouped fluid unit");
+            }
             addUnitCost(unit.anchorIndex, anchorSlot);
             return true;
         }
@@ -3768,8 +3831,21 @@ public final class ServerProjectionRegistry {
             return true;
         }
 
+        /** 将冻结的流体义务翻译为实际容器需求，供 BUILD、补料和材料读数共用。 */
+        private Map<MaterialRequirement, Long> supplyDemand() {
+            if (demand.fluidAmounts().isEmpty() || fluidRules == null) return demand.amounts();
+            return fluidRules.planFluidSupply(demand.amounts(), demand.fluidAmounts(), projection.getBuffer());
+        }
+
         private void addUnitCost(long anchorIndex, PlacementSlot anchorSlot) throws IOException {
             MaterialPrice price = unitPrice(anchorSlot);
+            if (!price.fluidRequirements().isEmpty()) {
+                // 现有容器事务恰好对应一个源单元；不把复合价格降格为空物品价格。
+                if (price.fluidRequirements().size() != 1 || !price.items().isEmpty()) {
+                    throw new IOException("Unsupported composite fluid unit price");
+                }
+                fluidRequirements.put(Long.valueOf(anchorIndex), price.fluidRequirements().get(0));
+            }
             for (RequiredItemStack item : price.items()) segmentRequired.add(item);
             demand.add(anchorIndex, price);
         }
@@ -3861,7 +3937,31 @@ public final class ServerProjectionRegistry {
             if (!segmentPassesFinished()) {
                 return;
             }
-            enterPhase(Stage.NOTIFY);
+            verificationMembers.addAll(appliedCells);
+            enterPhase(Stage.VERIFY);
+        }
+
+        private EffectivePlacementTarget verificationTarget(PlacementSlot slot) {
+            return new EffectivePlacementTarget(slot.getContent(), new ContentId[0], slot.getComparison());
+        }
+
+        /** 瞬时只读核对只产生 warning；漂移、流走或不可读均不能撤销已确认交付。 */
+        private void verifySegment() {
+            if (cellIndex < verificationMembers.size() && workBudget.tryStartCell()) {
+                long index = verificationMembers.get(Math.toIntExact(cellIndex));
+                int x = worldX(index), y = worldY(index), z = worldZ(index);
+                if (!chunkReady(x, z)) { stalled = true; return; }
+                EffectivePlacementTarget target = verificationTargets.get(index);
+                if (target == null) throw new IllegalStateException("Written member has no verification binding: " + index);
+                boolean matched = club.heiqi.qz_architect.blueprint.placement.PlacementVerification.verifyMember(
+                    worldObservation, PlacementActionPlan.ActionKind.PLACE, new ObservedWorldCell(x, y, z), target);
+                if (!matched) {
+                    verificationWarnings++;
+                    addWarningSample("VERIFY: target changed or unobservable @ " + x + "," + y + "," + z);
+                }
+                cellIndex++;
+            }
+            if (cellIndex >= verificationMembers.size()) enterPhase(Stage.NOTIFY);
         }
 
         /** 几何拥有者未必是规范锚点；任何整组读写之前先登记并等齐两列。 */
@@ -3919,6 +4019,13 @@ public final class ServerProjectionRegistry {
                     : checkEditable(partnerSlot, px, py, pz))) {
                     return false;
                 }
+                if (fluidRequirements.containsKey(Long.valueOf(unit.anchorIndex))) {
+                    if (unit.partnerIndex >= 0L) {
+                        failAt(Status.PLACEMENT_FAILED, new IllegalStateException("Unsupported grouped fluid unit"), ax, ay, az);
+                        return false;
+                    }
+                    return finalizePass || writeFluidUnit(unit, anchorSlot, ax, ay, az);
+                }
                 if (!pendingUnits.containsKey(Long.valueOf(unit.anchorIndex)) && !chargeUnit(unit, anchorSlot)) {
                     return false;
                 }
@@ -3955,6 +4062,98 @@ public final class ServerProjectionRegistry {
             }
         }
 
+        /** 只读冻结整片的容器分配；同一 B 单位不能承诺给两个安装单元。 */
+        private boolean prepareFluidPayments() {
+            if (fluidRequirements.isEmpty()) return true;
+            Map<MaterialIdentity, Long> selected = new LinkedHashMap<>();
+            for (Map.Entry<Long, FluidRequirement> requirement : fluidRequirements.entrySet()) {
+                TransferKey key = TransferKey.of("build:" + projection.getId() + ":" + java.util.UUID.randomUUID());
+                FluidContainerTransaction transaction = null;
+                for (MaterialBuffer.Entry entry : projection.getBuffer().entries()) {
+                    MaterialIdentity identity = entry.getKey();
+                    if (projection.getBuffer().availableOf(identity) <= selected.getOrDefault(identity, 0L)) continue;
+                    if (fluidRules == null) {
+                        fail(Status.PLACEMENT_FAILED, new IllegalStateException("Missing fluid container rules"));
+                        return false;
+                    }
+                    club.heiqi.qz_architect.blueprint.adapter.ConversionResult<FluidContainerTransaction> candidate =
+                        fluidRules.freezeFluidContainer(identity, requirement.getValue(), key);
+                    if (candidate.kind() == club.heiqi.qz_architect.blueprint.adapter.ConversionResult.Kind.SUPPORTED) {
+                        transaction = candidate.value();
+                        selected.put(identity, Math.addExact(selected.getOrDefault(identity, 0L), 1L));
+                        break;
+                    }
+                    if (candidate.kind() == club.heiqi.qz_architect.blueprint.adapter.ConversionResult.Kind.FAILED) {
+                        fail(Status.PLACEMENT_FAILED, candidate.cause());
+                        return false;
+                    }
+                }
+                if (transaction == null) {
+                    fail(Status.NOT_ENOUGH_ITEMS, null);
+                    return false;
+                }
+                fluidTransactions.put(requirement.getKey(), transaction);
+            }
+            return true;
+        }
+
+        /** 复用流体事务的唯一世界写点；普通 UnitChargeReceipt 不参与流体付款。 */
+        private boolean writeFluidUnit(Unit unit, PlacementSlot slot, int x, int y, int z) {
+            FluidContainerTransaction transaction = fluidTransactions.get(Long.valueOf(unit.anchorIndex));
+            if (!lifecycle.state().responsibilities().contains("build-fluid-settlement")) {
+                lifecycle.retainResponsibility("build-fluid-settlement");
+            }
+            fluidPersistencePending = true;
+            InventoryEffect effect = new MinecraftFluidPlacementAdapter().applyFluid(transaction.requirement(), transaction,
+                new WorldWriteContext(worldBridge, new ObservedWorldCell(x, y, z),
+                    new EffectivePlacementTarget(slot.getContent(), new ContentId[0], slot.getComparison()),
+                    projection.getInventoryLedger(), () -> {
+                        if (!persistFluidState("fluid attempting")) return false;
+                        return true;
+                    }));
+            if (effect.disposition() == InventoryEffect.Disposition.CHARGED) {
+                demand.resolve(unit.anchorIndex);
+            }
+            worldWriteEntered |= effect.unknown() || !effect.confirmed().isEmpty();
+            if (!effect.confirmed().isEmpty()) {
+                placedBlocks++;
+                appliedCells.add(Long.valueOf(unit.anchorIndex));
+            }
+            boolean saved = persistFluidState("fluid outcome");
+            if (effect.unknown() || !saved) {
+                failAt(Status.PLACEMENT_FAILED, null, x, y, z);
+                return false;
+            }
+            if (!effect.confirmed().isEmpty()) return true;
+            if (effect.disposition() == InventoryEffect.Disposition.ALREADY_SATISFIED) {
+                demand.resolve(unit.anchorIndex);
+                return true;
+            }
+            failAt(effect.disposition() == InventoryEffect.Disposition.AWAITING_MATERIAL
+                ? Status.NOT_ENOUGH_ITEMS : Status.PLACEMENT_FAILED, null, x, y, z);
+            return false;
+        }
+
+        private boolean persistFluidState(String reason) {
+            fluidPersistencePending = true;
+            if (!ServerProjectionRegistry.getInstance().persist(projection, reason)) return false;
+            fluidPersistencePending = false;
+            return true;
+        }
+
+        /** 未知只接受账本中的明确证明；不读取世界，也不把停机或取消当作无效果。 */
+        private boolean drainFluidResponsibility() {
+            PersistentInventoryLedger ledger = projection.getInventoryLedger();
+            boolean credited = ledger.creditReturns();
+            if (credited || fluidPersistencePending || !ledger.hasUnresolvedTransfers()) {
+                if (lifecycle.state().responsibilities().contains("build-fluid-settlement")
+                    && !persistFluidState("fluid settlement")) return false;
+            }
+            if (ledger.hasUnresolvedTransfers()) return false;
+            lifecycle.releaseResponsibility("build-fluid-settlement");
+            return true;
+        }
+
         /** 成员只返回写结果；退款与终态均由单元层统一提交。 */
         private MemberResult writeMember(
             PlacementSlot slot, int x, int y, int z, boolean finalizePass, boolean frozenWrite,
@@ -3975,6 +4174,7 @@ public final class ServerProjectionRegistry {
                         mergeMaterials(removedMaterials, removal.materialIdentities());
                     }
                     if (slot.getState().isEmpty()) {
+                        appliedCells.add(Long.valueOf(domainIndex(x, y, z)));
                         return MemberResult.SUCCESS;
                     }
                 }
@@ -4048,9 +4248,11 @@ public final class ServerProjectionRegistry {
         /** 对写调用已成功的格做 placed 确认（同格 APPLY/FINALIZE 不重复加；零写匹配格不算）。 */
         private void confirmPlaced(Unit unit) {
             if (appliedCells.remove(Long.valueOf(unit.anchorIndex))) {
+                verificationMembers.add(unit.anchorIndex);
                 placedBlocks++;
             }
             if (unit.partnerIndex >= 0L && appliedCells.remove(Long.valueOf(unit.partnerIndex))) {
+                verificationMembers.add(unit.partnerIndex);
                 placedBlocks++;
             }
         }
@@ -4097,6 +4299,8 @@ public final class ServerProjectionRegistry {
                 throw new IllegalStateException("Cannot release unsettled unit charges");
             }
             appliedCells.clear();
+            verificationTargets.clear();
+            verificationMembers.clear();
             effectiveSlots.clear();
             effectivePrices.clear();
             releasedSlots += finished.cellCount();
@@ -4147,7 +4351,7 @@ public final class ServerProjectionRegistry {
         /** 终态出口的幂等释放：所有预留回到可用余额（取消 / 接管 / 停机 / 硬失败）。 */
         private void releaseAllReservations() {
             if (purpose == Purpose.PREPARE_DEMAND) return;
-            demand.clear();
+            // 释放的是预留；未消费义务仍供失败后的读数与补料使用。
             MaterialBuffer buffer = projection.getBuffer();
             releaseSegmentReservations();
             // 剩余预留由容器的需求归属账释放，不把精确库存条目当作需求。
@@ -4432,7 +4636,7 @@ public final class ServerProjectionRegistry {
         }
 
         RunWarnings warnings() {
-            return RunWarnings.of(skippedGroups, 0L, warningSamples, null);
+            return RunWarnings.of(skippedGroups, verificationWarnings, warningSamples, null);
         }
 
         private void addWarningSample(String sample) {
@@ -4629,6 +4833,7 @@ public final class ServerProjectionRegistry {
         /** 释放成功才撤销责任；异常保留 DRAINING，后续 tick 继续收敛。 */
         private boolean drainResources() {
             try {
+                if (!drainFluidResponsibility()) return false;
                 releaseAllReservations();
                 lifecycle.releaseResponsibility("build-reservations");
                 if (!releaseDefinition()) return false;
@@ -4725,6 +4930,8 @@ public final class ServerProjectionRegistry {
                     return ProgressStage.APPLY;
                 case FINALIZE:
                     return ProgressStage.FINALIZE;
+                case VERIFY:
+                    return ProgressStage.VERIFY;
                 case NOTIFY:
                     return ProgressStage.NOTIFY;
                 case RELEASE:

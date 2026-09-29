@@ -83,6 +83,7 @@ import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.RunPhase;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.RunWait;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.Status;
 import club.heiqi.qz_architect.server.ServerProjectionRegistry.ProjectionJob;
+import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.ProjectionReadout;
 import club.heiqi.qz_architect.server.ServerProjectionRegistry.ProjectionSettled;
 import club.heiqi.qz_architect.server.ServerProjectionRegistry.MaterialEscrow;
 import club.heiqi.qz_architect.server.ServerProjectionRegistry.PersistSink;
@@ -127,6 +128,20 @@ public class PlacementJobTest {
 
     @org.junit.After public void restoreContentRules() {
         if (rulesScope != null) rulesScope.close();
+    }
+
+    /** 真实 BUILD 的 fluid-only 价格不能被空物品需求表抵销。 */
+    @Test
+    public void fluidOnlyBuildWithoutContainerMustNotWriteForFree() throws Exception {
+        try (FluidBuildFixture f = new FluidBuildFixture(0)) {
+            f.drive();
+            assertTrue("没有流体容器时不得写世界", !f.hasWorld());
+            assertEquals(Status.NOT_ENOUGH_ITEMS, f.status());
+            assertEquals(0L, f.job.counters().getCharged());
+            assertFalse(f.projection.getInventoryLedger().hasUnresolvedTransfers());
+            assertEquals(1L, f.readout().getMaterials().get(0).getRunDemand());
+            assertEquals(1L, f.readout().getMaterials().get(0).getRunMissing());
+        }
     }
 
     @Test
@@ -1309,7 +1324,7 @@ public class PlacementJobTest {
         job.releaseResources();
     }
 
-    /** 世界接受写调用后，即使回调不保留目标也算放置成功，不进行额外世界核对。 */
+    /** 世界接受写调用后即确认交付；VERIFY 可读出漂移但不得追溯退款。 */
     @Test
     public void acceptedWriteDoesNotRequireTheWorldToKeepTheTarget() throws Exception {
         ShellWorld world = world(0, Files.createTempDirectory("placement-accepted-").toFile());
@@ -1318,14 +1333,17 @@ public class PlacementJobTest {
         ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
         BuildJob job = job(player, world, forcedProjection(), new FakeCursor(1, 1, 1),
             state -> new ResolvedBlockState(SHELL_BLOCK, 0));
-        // set 成功之后禁止读方块：APPLY、FINALIZE、成功结算及后续阶段均不能回读验证。
+        // APPLY/FINALIZE 的收费结论不得依赖回读；进入只读 VERIFY 后才恢复观察。
         world.afterWrite = () -> world.forbidBlockRead = true;
+        advanceTo(job, Stage.VERIFY);
+        world.forbidBlockRead = false;
         drive(job, 256);
         assertTrue(isDone(job));
         assertEquals(Status.SUCCESS, recorder.status);
         assertEquals(RunPhase.DONE, recorder.phase);
         assertEquals(1L, job.counters().getPlaced());
         assertEquals("成功是调用回执，不是世界快照", 0, world.blocks.size());
+        assertEquals(1L, job.warnings().getWarningCount());
         job.releaseResources();
     }
 
@@ -1386,16 +1404,15 @@ public class PlacementJobTest {
 
     /** FINALIZE后世界变化不再引入VERIFY扫描、漂移警告或退款。 */
     @Test
-    public void worldChangesAfterFinalizeDoNotTriggerVerificationOrRefund() throws Exception {
+    public void worldChangesAfterFinalizeProduceVerificationWarningWithoutRefund() throws Exception {
         ShellWorld world = world(0, Files.createTempDirectory("placement-no-verify-").toFile());
         ShellPlayer player = player(server("tester"), world, "tester", 0);
         ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
         jobCostResolver = CostSeamTestBridge.resolverWithItem(new Item().setUnlocalizedName("test:drift"));
         BuildJob job = job(player, world, forcedProjection(), new FakeCursor(1, 1, 1),
             state -> new ResolvedBlockState(SHELL_BLOCK, 0), new RecordingModeAdapter());
-        advanceTo(job, Stage.NOTIFY);
+        advanceTo(job, Stage.VERIFY);
         world.blocks.clear();
-        world.forbidBlockRead = true;
         drive(job, 128);
         assertTrue(isDone(job));
         assertEquals(Status.SUCCESS, recorder.status);
@@ -1403,6 +1420,7 @@ public class PlacementJobTest {
         assertEquals(0L, job.counters().getRefunded());
         assertEquals(1L, job.counters().getNetConsumed());
         assertEquals(1L, job.counters().getPlaced());
+        assertEquals(1L, job.warnings().getWarningCount());
         assertEquals(1, recorder.calls);
         job.releaseResources();
     }
@@ -2065,6 +2083,8 @@ public class PlacementJobTest {
         advanceTo(job, Stage.FINALIZE);
         world.metadata.put("0,64,0", Integer.valueOf(0));
         world.afterMetadataWrite = () -> world.tileEntityReadFailure = new AssertionError("KEEP 不得调用组件移除");
+        advanceTo(job, Stage.VERIFY);
+        world.tileEntityReadFailure = null;
         drive(job, 256);
         assertEquals(Status.SUCCESS, recorder.status);
         assertEquals(0L, job.counters().getRefunded());
@@ -2841,6 +2861,108 @@ public class PlacementJobTest {
             return allAirBlueprint(size);
         } catch (Exception failure) {
             throw new AssertionError(failure);
+        }
+    }
+
+    /** 任务12复用同一真实阶段机夹具；只替换宿主世界，存档使用临时目录中的真实 ProjectionStore。 */
+    static final class FluidBuildFixture implements AutoCloseable {
+        static {
+            // WorldServer/Blocks 必须在临时宿主注册表换入前初始化，沿用原有 ShellWorld 的初始化次序。
+            try { Class.forName("net.minecraft.world.WorldServer"); }
+            catch (ClassNotFoundException failure) { throw new AssertionError(failure); }
+        }
+        final PlacementJobTest owner = new PlacementJobTest();
+        final club.heiqi.qz_architect.integration.minecraft.FluidPlacementFixture registry =
+            new club.heiqi.qz_architect.integration.minecraft.FluidPlacementFixture();
+        final club.heiqi.qz_architect.integration.minecraft.ContentRulesTestSupport rules =
+            new club.heiqi.qz_architect.integration.minecraft.ContentRulesTestSupport();
+        final File directory = Files.createTempDirectory("fluid-build-").toFile();
+        final Object previousDirectory;
+        final ShellWorld world = world(0, directory);
+        final ShellPlayer player = player(server("tester"), world, "tester", 0);
+        final Projection projection = forcedProjection();
+        final MaterialIdentity water = MaterialIdentities.identity("minecraft:water_bucket", 0, null);
+        final MaterialIdentity bucket = MaterialIdentities.identity("minecraft:bucket", 0, null);
+        java.util.function.Supplier<EffectOutcome> outcome;
+        Runnable beforeWrite;
+        int writes;
+        BuildJob job;
+        FluidBuildFixture(long supply) throws Exception {
+            club.heiqi.qz_architect.integration.minecraft.MinecraftContributions.register(
+                club.heiqi.qz_architect.integration.minecraft.vanilla.VanillaFluidContainerAdapter.contributionId(),
+                club.heiqi.qz_architect.integration.minecraft.MinecraftContentCapabilities.FLUID_CONTAINER,
+                club.heiqi.qz_architect.integration.minecraft.vanilla.VanillaFluidContainerAdapter::binding);
+            rules.publish();
+            previousDirectory = readField(ServerProjectionRegistry.getInstance(), "worldDirectory");
+            setField(ServerProjectionRegistry.getInstance(), ServerProjectionRegistry.class, "worldDirectory", directory);
+            ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
+            if (supply > 0) projection.getBuffer().deposit(water, supply);
+            owner.jobCostResolver = CostSeamTestBridge.resolverWithPrice(
+                club.heiqi.qz_architect.integration.minecraft.MaterialPrice.ofFluid(
+                    new club.heiqi.qz_architect.blueprint.fluid.FluidRequirement(ContentId.parse("minecraft:water"),
+                        1000L, ContentId.parse("qz_architect:fluid_units"))));
+            restart();
+        }
+        void restart() throws Exception {
+            job = owner.job(player, world, projection, new FakeCursor(1, 1, 1, true), new PlacementStateResolver() {
+                @Override public ResolvedBlockState resolve(BlueprintContent content) {
+                    return new ResolvedBlockState(registry.water, 0);
+                }
+                @Override public boolean isLiquid(ResolvedBlockState state) { return state.getBlock() == registry.water; }
+                @Override public club.heiqi.qz_architect.blueprint.fluid.FluidSourceObservation observeFluid(
+                    ContentId id, ResolvedBlockState state) {
+                    return isLiquid(state) ? club.heiqi.qz_architect.blueprint.fluid.FluidSourceObservation.source(
+                        ContentId.parse("minecraft:water"), new club.heiqi.qz_architect.blueprint.model.StateValue[0]) : null;
+                }
+                @Override public EffectOutcome place(World target, int x, int y, int z, ResolvedBlockState state) {
+                    if (beforeWrite != null) beforeWrite.run();
+                    writes++;
+                    return outcome == null ? PlacementStateResolver.super.place(target, x, y, z, state) : outcome.get();
+                }
+            }, club.heiqi.qz_architect.integration.minecraft.SurvivalModeAdapter.INSTANCE);
+        }
+        @SuppressWarnings("unchecked")
+        ProjectionReadout readout() throws Exception {
+            ServerProjectionRegistry server = ServerProjectionRegistry.getInstance();
+            Map<Long, ProjectionJob> jobs = (Map<Long, ProjectionJob>) readField(server, "jobs");
+            ProjectionJob previous = jobs.put(projection.getId(), job);
+            try {
+                java.lang.reflect.Method method = ServerProjectionRegistry.class.getDeclaredMethod("readoutOf", Projection.class, long.class);
+                method.setAccessible(true);
+                return (ProjectionReadout) method.invoke(server, projection, 1L);
+            } finally {
+                if (previous == null) jobs.remove(projection.getId());
+                else jobs.put(projection.getId(), previous);
+            }
+        }
+        void restoreStorage() throws Exception {
+            setField(ServerProjectionRegistry.getInstance(), ServerProjectionRegistry.class, "worldDirectory", directory);
+        }
+        void supplyWater() { player.inventory.mainInventory[0] = MaterialIdentities.toStack(water, 1L); }
+        boolean sourceEmpty() { return player.inventory.mainInventory[0] == null; }
+        void drive() throws Exception { PlacementJobTest.drive(job, 64); }
+        void until(Stage phase) throws Exception { advanceTo(job, phase); }
+        Stage phase() { return (Stage) job.lifecycle().state().phase(); }
+        int terminalCalls() { return owner.recorder.calls; }
+        Status status() { return owner.recorder.status; }
+        void setPresent() { world.blocks.put("0,64,0", registry.water); }
+        void clearWorld() { world.blocks.clear(); }
+        boolean hasWorld() { return !world.blocks.isEmpty(); }
+        Projection disk() { List<Projection> values = ProjectionStore.loadAll(directory); return values.isEmpty() ? null : values.get(0); }
+        void breakStorage() throws Exception {
+            File unavailable = new File(directory, "not-directory");
+            Files.write(unavailable.toPath(), new byte[] {1});
+            setField(ServerProjectionRegistry.getInstance(), ServerProjectionRegistry.class, "worldDirectory", unavailable);
+        }
+        @Override public void close() throws Exception {
+            job.releaseResources();
+            setField(ServerProjectionRegistry.getInstance(), ServerProjectionRegistry.class, "worldDirectory", previousDirectory);
+            rules.close(); registry.close();
+            try (java.util.stream.Stream<java.nio.file.Path> paths = Files.walk(directory.toPath())) {
+                paths.sorted(java.util.Comparator.reverseOrder()).forEach(path -> {
+                    try { Files.deleteIfExists(path); } catch (java.io.IOException failure) { throw new RuntimeException(failure); }
+                });
+            }
         }
     }
 

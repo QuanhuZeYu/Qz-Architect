@@ -37,6 +37,7 @@ public final class MinecraftContributions {
         java.util.function.Supplier<TrustedComponentServices> trusted = TrustedComponentServices.register(registry);
         club.heiqi.qz_architect.integration.minecraft.vanilla.VanillaContentContributor.register(registry, trusted);
         HostContentContributor.register(registry, trusted);
+        club.heiqi.qz_architect.integration.minecraft.vanilla.VanillaFluidContainerAdapter.register(registry);
     }
 
     public static synchronized void freeze() {

@@ -130,7 +130,7 @@ public final class Projection {
         this.qzbp = Objects.requireNonNull(qzbp, "qzbp").clone();
         requireNonNegative(createdAtMillis, "createdAtMillis");
         this.createdAtMillis = createdAtMillis;
-        this.inventoryLedger = new PersistentInventoryLedger(id, buffer);
+        this.inventoryLedger = new PersistentInventoryLedger(this, buffer);
     }
 
     public long getId() {
@@ -397,6 +397,17 @@ public final class Projection {
         closingRecipient = recipient;
         closingRequestId = requestId;
         closingOpeningBalance = copy;
+    }
+
+    /** 迟到的已证明返还仍属于同一取消者；重放已清零的返还不会再次扩张期初责任。 */
+    void includeClosingReturns(Map<MaterialIdentity, Long> returnedBalances) {
+        if (closingRecipient.isEmpty()) return;
+        Map<MaterialIdentity, Long> updated = new LinkedHashMap<MaterialIdentity, Long>(closingOpeningBalance);
+        for (Map.Entry<MaterialIdentity, Long> entry : returnedBalances.entrySet()) {
+            long returned = Math.subtractExact(entry.getValue().longValue(), buffer.amountOf(entry.getKey()));
+            updated.put(entry.getKey(), Math.addExact(updated.getOrDefault(entry.getKey(), 0L), returned));
+        }
+        closingOpeningBalance = Collections.unmodifiableMap(updated);
     }
 
     public BudgetSnapshot getBudget() {

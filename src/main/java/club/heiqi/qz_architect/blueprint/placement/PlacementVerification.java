@@ -25,7 +25,7 @@ public final class PlacementVerification {
                 PlacementActionPlan.Binding binding = plan.binding(member.longValue());
                 if (binding == null) throw new IllegalStateException("Written member has no binding: " + member);
                 ObservedWorldCell cell = binding.cell();
-                if (observe(observation, kind, cell, binding.target())) {
+                if (verifyMember(observation, kind, cell, binding.target())) {
                     matched++;
                 } else {
                     mismatched.add(member);
@@ -35,13 +35,14 @@ public final class PlacementVerification {
         return new VerificationResult(matched, mismatched);
     }
 
-    private static boolean observe(PlacementObservationPort observation, PlacementActionPlan.ActionKind kind,
+    /** 流式阶段机逐成员核对，复用与整计划一致的异常和匹配语义。 */
+    public static boolean verifyMember(PlacementObservationPort observation, PlacementActionPlan.ActionKind kind,
         ObservedWorldCell cell, EffectivePlacementTarget target) {
         try {
             return kind == PlacementActionPlan.ActionKind.REMOVE_MATCHED
                 ? observation.isEmpty(cell.x(), cell.y(), cell.z())
                 : observation.matches(cell, target);
-        } catch (RuntimeException unobservable) {
+        } catch (RuntimeException | LinkageError unobservable) {
             return false;
         }
     }

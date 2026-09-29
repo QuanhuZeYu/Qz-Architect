@@ -21,6 +21,9 @@ public final class MinecraftContentCapabilities {
     public static final Capability<Cost> COST = capability("cost", Cost.class);
     public static final Capability<Classify> CLASSIFY = capability("classify", Classify.class);
     public static final Capability<FluidSource> FLUID_SOURCE = capability("fluid_source", FluidSource.class);
+    /** 容器消费协议属于物品身份能力；编排层不识别桶名或容量。 */
+    public static final Capability<MinecraftFluidContainerAdapter> FLUID_CONTAINER =
+        capability("fluid_container", MinecraftFluidContainerAdapter.class);
 
     @FunctionalInterface public interface Capture {
         ConversionResult<BlueprintContent> capture(MinecraftContentObservation observation) throws IOException;

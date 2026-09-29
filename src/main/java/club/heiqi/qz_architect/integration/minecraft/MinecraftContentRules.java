@@ -1,5 +1,19 @@
 package club.heiqi.qz_architect.integration.minecraft;
 
+import club.heiqi.qz_architect.blueprint.adapter.ContributionDescriptor;
+import club.heiqi.qz_architect.blueprint.fluid.FluidContainerTransaction;
+import club.heiqi.qz_architect.blueprint.fluid.FluidRequirement;
+import club.heiqi.qz_architect.blueprint.projection.MaterialAllocation;
+import club.heiqi.qz_architect.blueprint.projection.MaterialBuffer;
+import club.heiqi.qz_architect.blueprint.projection.MaterialIdentity;
+import club.heiqi.qz_architect.blueprint.projection.MaterialRequirement;
+import club.heiqi.qz_architect.blueprint.projection.SettlementRecord;
+import club.heiqi.qz_architect.blueprint.projection.TransferKey;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.Map;
+import java.util.Set;
+
 import java.io.IOException;
 import java.util.List;
 import java.util.Objects;
@@ -36,6 +50,81 @@ public final class MinecraftContentRules implements PlacementStateResolver {
         if (binding.kind() != RuleSnapshot.SelectionKind.SELECTED) throw new IllegalArgumentException("Missing trusted component binding");
         trusted = binding.implementation();
     }
+    /** 将有界流体义务规划为来源可搬运的精确物品；不扣料、不写账或世界。 */
+    public Map<MaterialRequirement, Long> planFluidSupply(
+        Map<MaterialRequirement, Long> ordinary,
+        Map<FluidRequirement, Long> fluids,
+        MaterialBuffer buffer) {
+        Map<MaterialRequirement, Long> wanted =
+            new LinkedHashMap<>(ordinary);
+        Map<MaterialIdentity, Long> stock = new LinkedHashMap<>();
+        for (MaterialBuffer.Entry entry : buffer.entries()) {
+            stock.put(entry.getKey(), buffer.availableOf(entry.getKey()));
+        }
+        MaterialAllocation allocation =
+            MaterialAllocation.plan(ordinary, stock);
+        for (MaterialRequirement item : ordinary.keySet()) {
+            for (Map.Entry<MaterialIdentity, Long> paid
+                : allocation.forRequirement(item).entrySet()) stock.put(paid.getKey(), stock.get(paid.getKey()) - paid.getValue());
+        }
+        for (Map.Entry<FluidRequirement, Long> entry : fluids.entrySet()) {
+            FluidRequirement fluid = entry.getKey();
+            if (entry.getValue() % fluid.units() != 0L) throw new IllegalArgumentException("Partial fluid obligation");
+            long left = entry.getValue() / fluid.units();
+            Set<MaterialIdentity> candidates =
+                new LinkedHashSet<>(stock.keySet());
+            Set<MaterialIdentity> sourceCandidates = new LinkedHashSet<>();
+            for (ContributionDescriptor<?> descriptor : snapshot.descriptors()) {
+                if (!descriptor.capability().equals(MinecraftContentCapabilities.FLUID_CONTAINER)) continue;
+                for (ContentId id : descriptor.selection().ids()) {
+                    RuleSnapshot.Selection<MinecraftFluidContainerAdapter> selected = snapshot.select(
+                        MinecraftContentCapabilities.FLUID_CONTAINER, id, MinecraftContentCapabilities.OBSERVATION);
+                    if (selected.kind() == RuleSnapshot.SelectionKind.SELECTED) {
+                        sourceCandidates.addAll(selected.implementation().supplyCandidates(fluid));
+                    }
+                }
+            }
+            candidates.addAll(sourceCandidates);
+            MaterialIdentity fallback = null;
+            for (MaterialIdentity candidate : candidates) {
+                if (freezeFluidContainer(candidate, fluid,
+                    TransferKey.of("supply-plan")).kind()
+                    != ConversionResult.Kind.SUPPORTED) continue;
+                if (fallback == null || !sourceCandidates.contains(fallback) && sourceCandidates.contains(candidate)) {
+                    fallback = candidate;
+                }
+                long use = Math.min(left, stock.getOrDefault(candidate, 0L));
+                if (use == 0L) continue;
+                MaterialRequirement item =
+                    MaterialRequirement.exact(candidate);
+                wanted.put(item, Math.addExact(wanted.getOrDefault(item, 0L), use));
+                stock.put(candidate, stock.get(candidate) - use);
+                left -= use;
+                if (left == 0L) break;
+            }
+            if (left > 0L) {
+                if (fallback == null) throw new IllegalArgumentException("No supported fluid supply container: " + fluid.fluid());
+                MaterialRequirement item =
+                    MaterialRequirement.exact(fallback);
+                wanted.put(item, Math.addExact(wanted.getOrDefault(item, 0L), left));
+            }
+        }
+        return wanted;
+    }
+
+    /** 由本 run 的冻结快照解释容器，不在 BUILD 编排层识别具体物品。 */
+    public ConversionResult<FluidContainerTransaction> freezeFluidContainer(
+        MaterialIdentity supply,
+        FluidRequirement requirement,
+        TransferKey key) {
+        RuleSnapshot.Selection<MinecraftFluidContainerAdapter> selected = snapshot.select(
+            MinecraftContentCapabilities.FLUID_CONTAINER, supply.getType(), MinecraftContentCapabilities.OBSERVATION);
+        if (selected.kind() != RuleSnapshot.SelectionKind.SELECTED) return ConversionResult.unclaimed();
+        return PlacementContainerTransaction.freeze(selected.implementation(), supply, requirement, key,
+            new SettlementRecord.Origin(
+                selected.descriptor().id().toString(), selected.descriptor().fingerprint(), snapshot.revision()));
+    }
+
     @Override public boolean isLiquid(ResolvedBlockState state) {
         if (state == null || state.getBlock() == null) return false;
         return state.getBlock().getMaterial() != null && state.getBlock().getMaterial().isLiquid();
