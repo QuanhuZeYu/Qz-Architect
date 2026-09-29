@@ -117,7 +117,8 @@ public class QzbpSchemaTest {
 
     private static void rejectVersion(byte[] version) throws Exception {
         ByteArrayOutputStream output = new ByteArrayOutputStream();
-        QzbpBinaryCodec.writeLatestHeader(new BlueprintHeader(ContentId.parse("test:bad"), "Bad", 1, 1, 1), output);
+        QzbpBinaryCodec.writeLatestHeader(new BlueprintHeader(ContentId.parse("test:bad"), "Bad", 1, 1, 1),
+            output, BlueprintDecodePolicy.defaultPolicy());
         VarInts.writeVarUInt63(output, 2);
         byte[] format = FORMAT.toString().getBytes(StandardCharsets.UTF_8);
         VarInts.writeVarUInt63(output, format.length);

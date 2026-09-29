@@ -24,7 +24,7 @@ public final class VanillaFluidSourceAdapter implements MinecraftFluidSourceAdap
 
     @Override public FluidSourceObservation observe(Block block, int metadata) {
         ContentId fluid = fluidId(block);
-        if (fluid == null || metadata < 0) {
+        if (fluid == null || metadata < 0 || metadata > 15) {
             return FluidSourceObservation.unknown(UNKNOWN,
                 "无法把该方块与 metadata 证明为原版流体源", raw(block, metadata));
         }
@@ -38,7 +38,7 @@ public final class VanillaFluidSourceAdapter implements MinecraftFluidSourceAdap
 
     /** 原版 BlockLiquid 语义：bit 3 为下落，低 3 位为液面等级，等级 0 才是可证明的源。 */
     public static FluidSourceObservation.Kind classify(int metadata) {
-        if (metadata < 0) {
+        if (metadata < 0 || metadata > 15) {
             return FluidSourceObservation.Kind.UNKNOWN;
         }
         if ((metadata & 8) != 0) {

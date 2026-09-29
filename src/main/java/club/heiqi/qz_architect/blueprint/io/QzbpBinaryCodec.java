@@ -78,7 +78,7 @@ public final class QzbpBinaryCodec {
         Objects.requireNonNull(source, "source");
         Objects.requireNonNull(output, "output");
 
-        writeHeader(output, header);
+        writeHeader(output, header, policy);
         for (long cellIndex = 0; cellIndex < header.getCellCount(); cellIndex++) {
             CubicCell cell = source.get(cellIndex);
             if (cell == null) {
@@ -89,7 +89,8 @@ public final class QzbpBinaryCodec {
         }
     }
 
-    private static void writeHeader(OutputStream output, BlueprintHeader header) throws IOException {
+    private static void writeHeader(OutputStream output, BlueprintHeader header, BlueprintDecodePolicy policy)
+        throws IOException {
         output.write(MAGIC);
         VarInts.writeVarUInt63(output, FORMAT_VERSION);
         writeString(output, header.getId().toString());
@@ -101,13 +102,15 @@ public final class QzbpBinaryCodec {
         VarInts.writeVarUInt63(output, header.getOriginX() + 1L);
         VarInts.writeVarUInt63(output, header.getOriginY() + 1L);
         VarInts.writeVarUInt63(output, header.getOriginZ() + 1L);
-        writeSourceManifest(output, header.getSource());
+        writeSourceManifest(output, header.getSource(), policy);
     }
 
-    public static void writeLatestHeader(BlueprintHeader header, OutputStream output) throws IOException {
+    public static void writeLatestHeader(BlueprintHeader header, OutputStream output,
+        BlueprintDecodePolicy policy) throws IOException {
         Objects.requireNonNull(header, "header");
         Objects.requireNonNull(output, "output");
-        writeHeader(output, header);
+        Objects.requireNonNull(policy, "policy");
+        writeHeader(output, header, policy);
     }
 
     public static void writeLatestCell(BlueprintHeader header, long cellIndex, CubicCell cell, OutputStream output)
@@ -237,14 +240,18 @@ public final class QzbpBinaryCodec {
             }
         }
         VarInts.writeVarUInt63(output, cell.getCapturePositionCount());
+        // 捕获记录与 TE 组件共享同一份 cell 级载荷预算，与解码侧的单一累加器同源：
+        // 否则写侧每份捕获内容各自重置，解出同一份文件会因累计超限而失败。
+        long[] nestedComponentBytes = new long[] { componentBytes };
         for (int entry = 0; entry < cell.getCapturePositionCount(); entry++) {
             CaptureCell capture = cell.getCaptureByEntry(entry);
             VarInts.writeVarUInt63(output, capture.localIndex());
-            writeCaptureCell(output, capture, policy);
+            writeCaptureCell(output, capture, policy, nestedComponentBytes);
         }
     }
 
-    private static void writeCaptureCell(OutputStream output, CaptureCell capture, BlueprintDecodePolicy policy) throws IOException {
+    private static void writeCaptureCell(OutputStream output, CaptureCell capture, BlueprintDecodePolicy policy,
+        long[] componentBytes) throws IOException {
         switch (capture.kind()) {
             case UNOBSERVED:
                 output.write(1);
@@ -252,11 +259,11 @@ public final class QzbpBinaryCodec {
                 return;
             case IGNORED:
                 output.write(2);
-                writeCaptureIgnoreReason(output, capture.reason(), policy, 0);
+                writeCaptureIgnoreReason(output, capture.reason(), policy, 0, componentBytes);
                 return;
             case OBSERVED:
                 output.write(3);
-                writeBlueprintContent(output, capture.content(), policy, 0);
+                writeBlueprintContent(output, capture.content(), policy, 0, componentBytes);
                 return;
             default:
                 throw new AssertionError(capture.kind());
@@ -264,25 +271,25 @@ public final class QzbpBinaryCodec {
     }
 
     private static void writeCaptureIgnoreReason(OutputStream output, CaptureIgnoreReason reason,
-        BlueprintDecodePolicy policy, int depth) throws IOException {
+        BlueprintDecodePolicy policy, int depth, long[] componentBytes) throws IOException {
         if (depth > 8) throw new BlueprintFormatException("Capture reason nesting exceeds the wire limit");
         VarInts.writeVarUInt63(output, reasonKindCode(reason.kind()));
         writeString(output, reason.cause());
         BlueprintContent original = reason.originalContent();
         output.write(original == null ? 0 : 1);
-        if (original != null) writeBlueprintContent(output, original, policy, depth + 1);
+        if (original != null) writeBlueprintContent(output, original, policy, depth + 1, componentBytes);
     }
 
     private static void writeBlueprintContent(OutputStream output, BlueprintContent content,
-        BlueprintDecodePolicy policy, int depth) throws IOException {
+        BlueprintDecodePolicy policy, int depth, long[] componentBytes) throws IOException {
         if (depth > 8) throw new BlueprintFormatException("Capture content nesting exceeds the wire limit");
         int kind = content.getKind() == BlueprintContent.Kind.EMPTY ? 1
             : content.getKind() == BlueprintContent.Kind.CONTENT ? 2 : 3;
         output.write(kind);
-        writeSourceManifest(output, content.getSource());
+        writeSourceManifest(output, content.getSource(), policy);
         writeCompleteness(output, content.getCompleteness());
         if (content.getKind() == BlueprintContent.Kind.UNKNOWN) {
-            writeCaptureIgnoreReason(output, content.getReason(), policy, depth + 1);
+            writeCaptureIgnoreReason(output, content.getReason(), policy, depth + 1, componentBytes);
             return;
         }
         if (content.getKind() == BlueprintContent.Kind.CONTENT) {
@@ -291,12 +298,11 @@ public final class QzbpBinaryCodec {
         ComponentData[] values = content.getComponents();
         policy.requireComponentCount(values.length);
         VarInts.writeVarUInt63(output, values.length);
-        long componentBytes = 0L;
         for (ComponentData value : values) {
             if (value.size() > policy.getMaxTileEntityPayloadBytes()) {
                 throw new BlueprintTooLargeException("Nested component payload byte length exceeds encode policy");
             }
-            componentBytes = policy.consumeCellComponentPayloadBytes(componentBytes, value.size());
+            componentBytes[0] = policy.consumeCellComponentPayloadBytes(componentBytes[0], value.size());
             writeComponent(output, value);
         }
     }
@@ -699,7 +705,16 @@ public final class QzbpBinaryCodec {
         }
     }
 
-    private static void writeSourceManifest(OutputStream output, SourceManifest source) throws IOException {
+    /** 写侧与解码侧同点的清单限额：超限必须在本地报错，而不是产出上传后才被拒绝的文件。 */
+    private static void requireManifestEntries(BlueprintDecodePolicy policy, long count, String what)
+        throws BlueprintTooLargeException {
+        if (count > policy.getMaxManifestEntries()) {
+            throw new BlueprintTooLargeException(what + " exceeds encode policy");
+        }
+    }
+
+    private static void writeSourceManifest(OutputStream output, SourceManifest source,
+        BlueprintDecodePolicy policy) throws IOException {
         Objects.requireNonNull(source, "source");
         VarInts.writeVarUInt63(output, sourceOriginCode(source.getOrigin()));
         EnvironmentManifest environment = source.getEnvironment();
@@ -709,6 +724,8 @@ public final class QzbpBinaryCodec {
             writeString(output, environment.getLoader());
             writeString(output, environment.getLoaderVersion());
             Map<String, String> mods = new TreeMap<String, String>(environment.getModVersions());
+            // 写侧执行与解码侧同点的清单限额：超限在本地报错，而不是上传后才被服务端拒绝。
+            requireManifestEntries(policy, mods.size(), "environment mod count");
             VarInts.writeVarUInt63(output, mods.size());
             for (Map.Entry<String, String> entry : mods.entrySet()) {
                 writeString(output, entry.getKey());
@@ -716,11 +733,13 @@ public final class QzbpBinaryCodec {
             }
         }
         List<SourceManifest.AdapterUse> uses = source.getUses();
+        requireManifestEntries(policy, uses.size(), "adapter use count");
         VarInts.writeVarUInt63(output, uses.size());
         for (SourceManifest.AdapterUse use : uses) {
             writeString(output, use.getAdapterId().toString());
             writeString(output, use.getContractVersion());
             List<SchemaRef> schemas = use.getSchemas();
+            requireManifestEntries(policy, schemas.size(), "adapter schema count");
             VarInts.writeVarUInt63(output, schemas.size());
             for (SchemaRef schema : schemas) {
                 writeString(output, schema.getFormatId().toString());

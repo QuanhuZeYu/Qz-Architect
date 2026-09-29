@@ -437,7 +437,7 @@ public final class ServerBlueprintCaptureManager {
             encodingPolicy = recoveryRules.policy();
             runner = new BlueprintWorkRunner(new CaptureWorkPlan(header), new CaptureOperation());
             ByteArrayOutputStream headerBuffer = new ByteArrayOutputStream();
-            QzbpBinaryCodec.writeLatestHeader(header, headerBuffer);
+            QzbpBinaryCodec.writeLatestHeader(header, headerBuffer, encodingPolicy);
             headerBytes = headerBuffer.toByteArray();
             // 供给层的选区 = 本次捕获要触碰的区块列范围（含端点）；真正的准备是按需的，
             // 这里只把范围告诉它，好让 HUD 的「总数」在作业开始时就有值

@@ -92,7 +92,7 @@ public final class QzbpCodec {
             this.policy = Objects.requireNonNull(policy, "policy");
             this.header = Objects.requireNonNull(header, "header");
             this.output = Objects.requireNonNull(output, "output");
-            QzbpBinaryCodec.writeLatestHeader(header, output);
+            QzbpBinaryCodec.writeLatestHeader(header, output, policy);
         }
 
         public void append(CubicCell cell) throws IOException {

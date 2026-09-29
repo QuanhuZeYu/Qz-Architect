@@ -49,7 +49,7 @@ public final class TransformedBlueprintMaterializer {
             dimensions.getSizeZ(),
             mappedOrigin[0],
             mappedOrigin[1],
-            mappedOrigin[2]);
+            mappedOrigin[2]).withSource(sourceHeader.getSource());
         final CachedSlot cached = new CachedSlot(cursor, dimensions);
         DenseBlueprintCellSource cells = new DenseBlueprintCellSource(
             targetHeader,

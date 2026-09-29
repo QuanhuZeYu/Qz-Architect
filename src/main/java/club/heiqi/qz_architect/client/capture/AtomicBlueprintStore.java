@@ -145,7 +145,7 @@ public final class AtomicBlueprintStore {
             header.getSizeZ(),
             header.getOriginX(),
             header.getOriginY(),
-            header.getOriginZ());
+            header.getOriginZ()).withSource(header.getSource());
         return rewriteInPlace(normalized, renamedHeader, blueprint);
     }
 

@@ -124,6 +124,57 @@ public final class QzbpSemanticPreservationTest {
     }
 
     @Test
+    public void 捕获载荷预算在整个cell上共享且写侧同源() throws Exception {
+        BlueprintDecodePolicy shared = cellPayloadBudget(1000L);
+
+        Blueprint fits = SemanticBlueprintFixtures.blueprintWithObservedCaptures(
+            SemanticBlueprintFixtures.contentWithComponentPayload(400),
+            SemanticBlueprintFixtures.contentWithComponentPayload(400));
+        ByteArrayOutputStream output = new ByteArrayOutputStream();
+        QzbpCodec.write(fits, output, shared);
+        Blueprint decoded = QzbpCodec.read(new ByteArrayInputStream(output.toByteArray()), shared);
+        assertEquals(2, decoded.getCell(0).getCapturePositionCount());
+
+        Blueprint exceeds = SemanticBlueprintFixtures.blueprintWithObservedCaptures(
+            SemanticBlueprintFixtures.contentWithComponentPayload(600),
+            SemanticBlueprintFixtures.contentWithComponentPayload(600));
+        assertThrows("超出 cell 预算的捕获载荷必须在写出前拒绝，而不是写出一个自己读不回来的文件",
+            BlueprintTooLargeException.class,
+            () -> QzbpCodec.write(exceeds, new ByteArrayOutputStream(), shared));
+    }
+
+    @Test
+    public void 清单超过写侧限额时在本地拒绝() throws Exception {
+        BlueprintDecodePolicy limited = policy(
+            BlueprintDecodePolicy.DEFAULT_MAX_CELL_COMPONENT_PAYLOAD_BYTES, 0L);
+
+        assertThrows(BlueprintTooLargeException.class,
+            () -> QzbpCodec.write(SemanticBlueprintFixtures.blueprint(), new ByteArrayOutputStream(), limited));
+    }
+
+    private static BlueprintDecodePolicy cellPayloadBudget(long cellPayloadBytes) {
+        return policy(cellPayloadBytes, BlueprintDecodePolicy.DEFAULT_MAX_MANIFEST_ENTRIES);
+    }
+
+    private static BlueprintDecodePolicy policy(long cellPayloadBytes, long manifestEntries) {
+        return BlueprintDecodePolicy.builder()
+            .maxDimension(BlueprintDecodePolicy.DEFAULT_MAX_DIMENSION)
+            .maxCellCount(BlueprintDecodePolicy.DEFAULT_MAX_CELL_COUNT)
+            .maxStringBytes(BlueprintDecodePolicy.DEFAULT_MAX_STRING_BYTES)
+            .maxTotalStringBytes(BlueprintDecodePolicy.DEFAULT_MAX_TOTAL_STRING_BYTES)
+            .maxTotalStates(BlueprintDecodePolicy.DEFAULT_MAX_TOTAL_STATES)
+            .maxPropertiesPerState(BlueprintDecodePolicy.DEFAULT_MAX_PROPERTIES_PER_STATE)
+            .maxTotalProperties(BlueprintDecodePolicy.DEFAULT_MAX_TOTAL_PROPERTIES)
+            .maxDiscreteYawSteps(BlueprintDecodePolicy.DEFAULT_MAX_DISCRETE_YAW_STEPS)
+            .maxComponentsPerPosition(BlueprintDecodePolicy.DEFAULT_MAX_COMPONENTS_PER_POSITION)
+            .maxCellComponentPayloadBytes(cellPayloadBytes)
+            .maxTileEntityPayloadBytes(BlueprintDecodePolicy.DEFAULT_MAX_TILE_ENTITY_PAYLOAD_BYTES)
+            .maxDecompressedTileEntityPayloadBytes(BlueprintDecodePolicy.DEFAULT_MAX_DECOMPRESSED_TILE_ENTITY_PAYLOAD_BYTES)
+            .maxManifestEntries(manifestEntries)
+            .build();
+    }
+
+    @Test
     public void 截断载荷必须拒绝而不是产生半成品() throws Exception {
         byte[] encoded = encode(SemanticBlueprintFixtures.blueprint());
         byte[] truncated = new byte[encoded.length - 1];

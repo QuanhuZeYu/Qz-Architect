@@ -63,8 +63,9 @@ public class VanillaFluidAdapterTest {
     }
 
     @After public void restoreRegistries() throws Exception {
-        swap(Block.class, previousBlocks);
-        swap(Item.class, previousItems);
+        // 夹具可能在中途失败，未建立的快照不得以 null 回写（会掩盖原始失败）。
+        if (previousBlocks != null) swap(Block.class, previousBlocks);
+        if (previousItems != null) swap(Item.class, previousItems);
     }
 
     @Test public void onlyMetadataLevelZeroIsAProvenSource() {
@@ -73,6 +74,7 @@ public class VanillaFluidAdapterTest {
         assertEquals(FluidSourceObservation.Kind.FLOWING, sources.observe(flowingWater, 1).kind());
         assertEquals(FluidSourceObservation.Kind.FALLING, sources.observe(water, 8).kind());
         assertEquals(FluidSourceObservation.Kind.FALLING, sources.observe(lava, 9).kind());
+        assertEquals(FluidSourceObservation.Kind.SOURCE, sources.observe(flowingWater, 0).kind());
         assertEquals(WATER, sources.observe(flowingWater, 0).getFluid());
         assertEquals(LAVA, sources.observe(lava, 0).getFluid());
     }
@@ -90,6 +92,8 @@ public class VanillaFluidAdapterTest {
 
     @Test public void nullBlockIsUnknownInsteadOfFalselyMatchingUninitializedStatics() {
         assertEquals(FluidSourceObservation.Kind.UNKNOWN, sources.observe(null, 0).kind());
+        assertEquals(FluidSourceObservation.Kind.UNKNOWN, sources.observe(water, 16).kind());
+        assertEquals(FluidSourceObservation.Kind.UNKNOWN, VanillaFluidSourceAdapter.classify(16));
     }
 
     @Test public void vanillaBucketsProvideOneThousandUnitsAndReturnEmptyBucket() {
@@ -123,9 +127,10 @@ public class VanillaFluidAdapterTest {
 
     private Object freshRegistriesAndSwap(Class<?> type, int max, int min, char kind, boolean block)
         throws Exception {
+        Object global = block ? Block.blockRegistry : Item.itemRegistry;
         Object previous = fresh(type, max, min, kind);
-        copy(block ? Block.blockRegistry : Item.itemRegistry, previous);
-        copy(block ? Block.blockRegistry : Item.itemRegistry, fresh(type, max, min, kind));
+        copy(previous, global);
+        copy(global, fresh(type, max, min, kind));
         return previous;
     }
 

@@ -88,13 +88,20 @@ final class SemanticBlueprintFixtures {
     }
 
     static Blueprint blueprintWithObservedCapture(BlueprintContent content) {
+        return blueprintWithObservedCaptures(content, null);
+    }
+
+    /** 同一 cell 内两条观察捕获记录：用于验证捕获载荷预算在整个 cell 上共享。 */
+    static Blueprint blueprintWithObservedCaptures(BlueprintContent first, BlueprintContent second) {
         BlueprintHeader header = new BlueprintHeader(
             ContentId.parse("qz_architect:observed-capture"), "观察捕获夹具", 16, 16, 16, 0, 0, 0);
         BlueprintState[] palette = new BlueprintState[] { BlueprintState.empty() };
         PaletteIdVolume.Builder ids = new PaletteIdVolume.Builder(CubicCell.VOLUME, palette.length);
         for (int index = 0; index < CubicCell.VOLUME; index++) ids.append(0);
-        CubicCell cell = new CubicCell(palette, ids.freeze(), new int[0], new ComponentData[0][0],
-            new CaptureCell[] { CaptureCell.observed(0, content) });
+        CaptureCell[] captures = second == null
+            ? new CaptureCell[] { CaptureCell.observed(0, first) }
+            : new CaptureCell[] { CaptureCell.observed(0, first), CaptureCell.observed(1, second) };
+        CubicCell cell = new CubicCell(palette, ids.freeze(), new int[0], new ComponentData[0][0], captures);
         return Blueprint.builder(header).source(source()).append(cell).build();
     }
 

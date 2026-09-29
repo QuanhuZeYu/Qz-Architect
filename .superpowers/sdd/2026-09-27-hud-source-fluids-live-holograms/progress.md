@@ -69,8 +69,22 @@
 - 筛选测试：`blueprint.fluid.*`、`VanillaFluidAdapterTest`、`VanillaMaterialRulesTest`、`VanillaContentContributorTest`、`MinecraftContentRulesTest`、`BudgetComputationTest` — `BUILD SUCCESSFUL`。
 - 完整验证：`gradlew.bat build --no-daemon` — `BUILD SUCCESSFUL`；`git diff --check` — 通过。
 - 裁决（含未接线项）：计划文件列出的 `VanillaContentContributor` 本轮未改——流体能力目前没有生产消费者，按「不写无消费者接线」留给消费它的任务七（捕获排除非源）与任务十一（流体 APPLY）在各自任务内绑定，避免先占位再重构。**风险移交**：`MaterialPrice` 现在可能只带流体需求，而 `PendingMaterialDemand`、`BudgetComputation`、`ServerProjectionRegistry` 仍只迭代 `items()`；当前 `fluidPrice` 尚无生产调用者，故该路径不可达，但任务八（`PendingMaterialDemand`）与任务十一必须在接入流体需求时显式拒绝或计价，禁止把流体需求静默当空气。
-- 提交：待本次本地提交，提交说明：`功能：接入源流体语义与容器供料`。
-任务 7：未开始
+- 提交：45b5c01，提交说明：`功能：接入源流体语义与容器供料`（不含 issue 引用；本仓当前无对应 issue 编号，改动来源为实施计划任务六）。
+
+### 任务 6 评审补正（独立子代理 23ed3cf8 只读评审）
+
+- 评审结论：**有条件通过**，并指出「任务 6：已完成」在提交 45b5c01 点上不成立——步骤 3 后半句「SOURCE、FLOWING、UNKNOWN 进入 `BlueprintContent` 的显式语义」未落地（B3），当时 `VanillaFluidSourceAdapter` / `MinecraftFluid*Adapter` 在 `src/main` 无任何调用者。该判定成立，我的上一轮裁决（把接线推给任务七）与计划任务 7 步骤 1 的「再次排除」措辞冲突，予以更正。
+- 补正提交：b56eff2（`功能：捕获侧显式忽略非源流体`）——`LiquidStateFamily` 声明 level/falling；`FluidCapturePolicy` 把流动/下落/无法判定转为显式忽略并保留原始内容；`MinecraftContentCapabilities.FLUID_SOURCE` + `MinecraftContentRules.fluidDisposition` + 原版贡献者绑定接通捕获侧；`VanillaContentContributorTest.nonSourceFluidIsCapturedAsExplicitIgnoreInsteadOfAirOrBlock` 先红后绿。至此任务 6 步骤 3 的验收句才真正满足。
+- 其余评审项的处置：B1（写侧捕获载荷预算每条重置、读侧整 cell 共享）、B2（写侧不校验 `maxManifestEntries`）、B4（重命名/变换重建 header 丢失 `SourceManifest`）、I3（本批测试替身还原方向写反）、I4（`classify` 接受 metadata 16）在本轮修复，见下一条提交；I1（`MaterialPrice` 流体需求在四处既有消费点被静默忽略）确认属实且风险面比原台账更大（`PendingMaterialDemand` 会用空表占位污染 anchor），仍按计划归属移交任务八/十一；I2（明确忽略与可执行 palette 同位置）留给任务八在匹配/需求/全息消费点固定判据；I5（容器 `container` 字段对 PARTIAL 返回物的语义）留注释说明，当前唯一生产路径（CONSUMABLE 整桶）不受影响；I6（计划文件清单陈旧：`BlueprintCellCodec.java` 不存在、`NbtDepthScanner`/`BlueprintLibrary` 未改、Mod 容器无声明入口）确认为计划文本与实现的命名分歧，以实际实现为准。
+- 评审方法学备注：评审者未运行 gradle（评审期间工作树被本会话并发修改），其结论均基于逐行核对与 BigInt 代码验算；本轮所有修复均由本地 `build` 与筛选测试独立复核。
+
+## 任务 7：进行中
+
+- 已完成（b56eff2 与随后的评审修复提交）：捕获侧液体身份与源判定的显式语义（见上）；`blueprint/**` 平台 import 保持 0 条。
+- 已由既有实现与测试覆盖、无需重建的部分：逐格观察已是一次读取（`VanillaContentContributorTest` 断言 `blockReads/metadataReads/tileReads == 1`）；观察经 `CaptureReadPort` 责任边界请求-回执恰一次、失败响亮；捕获协议 `VERSION=2` 的业务分片、校验、断点续收与整体丢弃已在 `BlueprintCaptureProtocol`/`CaptureReception` 落地；同一来源代经 `LocalCaptureReadPort(expectedSource)` 锁定，跨代观察抛错。
+- 命名分歧裁决：计划点名的 `CaptureObservationPort` / `CaptureChunkCoordinator` / `CaptureRegionReader` / `MinecraftCaptureWorldBridge` 分别对应既有 `CaptureReadPort` + `LocalCaptureReadPort`、`CaptureJob` 内建区块列协调、`MinecraftWorldCaptureSource` + 区块供给平台；按「上层语义对齐既有实现实体、不为容忍旧抽象新增缝补」，不新建同名重复类型，仅在后续任务需要时扩展既有实体。
+- 待办（本任务剩余）：区块卸载/超时/订阅停止使旧结果失效的世代判据；每个 cell 保存观察来源、完整性与失效代；TE 所有权由贡献者声明（不得由任意 NBT 猜测）的显式断言。
+
 任务 8：未开始
 任务 9：未开始
 任务 10：未开始
