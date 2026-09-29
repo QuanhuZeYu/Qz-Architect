@@ -223,3 +223,10 @@
 - 第 28 轮整体验证（分支最新绿证据点）：`HEAD 880d83a`、工作树干净下 `gradlew build` EXIT=0（BUILD SUCCESSFUL in 33s，含 checkstyle）；随后 `gradlew test --rerun-tasks` EXIT=0（BUILD SUCCESSFUL in 49s）。说明：本仓 Gradle 仅在**有失败**时打印 `N tests completed, M failed`，无该行 + EXIT=0 即全部通过；`--rerun-tasks` 保证测试任务真的重新执行而非 UP-TO-DATE。
 
 - 第 32 轮处置：窄边界委派 `94b5e5c5`（迁移先于变换接线，任务书限 8 步、要求找不到红用例即如实报告）连续 3 轮 running、**零文件产出**，已中断。结论：该子代理通道在本会话内不可用（此前 `77c4e57d` 5 轮零产出、`ac1852fa` 8 轮零结论）。**「迁移先于变换」改由后续窗口内联实施**，锚点已在上方固化（`ContentMigration.java:14` 接口 / `MinecraftContentRules.java:45` 生产实现且全仓无调用者 / 插入点 `TransformedPlacementCursor.get` 读源内容之后变换之前），止损规则：若无法构造「只有先迁移后变换才正确」的红用例，则不改生产代码，改为在台账登记「迁移顺序无法在当前用例集下证伪」并转任务 9。
+
+### 任务 8 步骤 3 遗留「迁移先于变换」——判定为当前不可证伪，关闭该遗留项（第 36 轮取证）
+
+- 取证：`ContentMigration`（`blueprint/adapter/ContentMigration.java`）是 `@FunctionalInterface`，其 `migrate(source, origin, target)` 由 `firstClaimed(source, origin, target, candidates)` 编排：**逐个候选调用，只有 `UNCLAIMED` 才交给下一个候选**，全未认领则返回 `unclaimed()`。`MinecraftContentRules.migrate:45-49` 只是 `ContentMigration.firstClaimed(...)` 的直通编排，**必须由调用方传入 `List<? extends ContentMigration>`**。
+- 取证：全仓**没有任何 `ContentMigration` 的生产实现**（grep `migrate` 仅命中该接口、上述编排、以及 `MinecraftTileEntityDataAdapterTest` 里的 `MigratingCodec`——那是 TE NBT 的编解码测试替身，与 `ContentMigration` 无关）。
+- 判定：在候选迁移为空的前提下，把 `migrate(...)` 接进 `TransformedPlacementCursor.get` 只会得到 `unclaimed()`，**没有任何可观察行为**，因此「只有先迁移后变换才正确」的红用例**当前不可构造**；为了让一行代码被调用而新建一个迁移候选，属于投机接缝（违反「无消费者不建」）。按上一轮固化的止损规则：**不改生产代码**，遗留项就此关闭并转为条件触发项。
+- 条件触发项（有真实需求时执行）：当出现**真实的语义迁移候选**（例如旧版本蓝图 schema 升级、异种 schema 的显式折算）时，在 `TransformedPlacementCursor.get` 的「读源内容之后、变换之前」插入 `stateAdapter.migrate(sourceContent, origin, target, candidates)`：`SUPPORTED`/`LOSSY` 继续原流程（LOSSY 是否可执行由上层策略决定，见 `ContentMigration.isExecutable`），`FAILED`/不支持保留 cause 走既有诊断路径，`UNCLAIMED` 视为「无迁移」继续原流程；并同步扩展 `LegacyBlockStateAdapterTest` 的未知 schema 语义（不得被迁移拯救）。
