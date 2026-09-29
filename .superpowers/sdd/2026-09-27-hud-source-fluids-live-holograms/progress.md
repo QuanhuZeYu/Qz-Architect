@@ -386,3 +386,27 @@ void ProjectionSubscription.invalidate(InvalidationReason reason);
   - 次要 8（接管后重放不广播）：调用方随后都会广播，影响小，不改。
   - 次要 9（无消费者 API）：合计与 `reclaims()` 显示消费者随任务 13/14；`resolveUnknown*` 的解决路径随任务 12/13。需在最终汇报请用户在「计划要求分开显示」与「无消费者不建」之间拍板。
   - 次要 10：S 断言在 S 为空的前提下偏弱、v3 伪造旧档用例价值低、`InventoryReplayWiringTest` 反射与临时目录不清理——暂不改，最终评审再看。
+
+## 任务 11：放置桥与流体容器事务（提交 b8514fb）
+
+- 实现：
+  - 放置桥单一匹配入口 `matchTarget`：`probeTarget`、`matchesStateBeforeWrite(ObservedWorldCell, 有效目标)`、`matches(ObservedWorldCell, 有效目标)` 共用。液体目标先经同一解释快照观察源性质，非源目标（流动/下落/无法判定）拒绝比较（IAE）而不是答成「已满足」；世界格按源语义比较（任何可证明为同一流体源的状态都算，原版流动水 0 级也是水源）；固体保持方块、精确 metadata、组件存在性/精确组件比较不变。`targetFluid(有效目标)` 给 APPLY 复核用。
+  - `PlacementStateResolver.observeFluid(id, state)` 默认 null（不声明源判定的平台无法证明任何液体为源）；`MinecraftContentRules` 覆写为经 FLUID_SOURCE 能力观察（与捕获侧同一入口，坐标恒为原点）。`PlacementTargetResolver.prepare` 在三种模式下一致把非源液体目标判为 UNSUPPORTED。
+  - 核心：`ObservedWorldCell`、`VerificationResult`、`PlacementVerification.verify`（跳过类不参与；放置类走端口 `matches`；REMOVE_MATCHED 要求 `isEmpty`；写入成员无绑定即 ISE）；`PlacementObservationPort` 增 `matches`；`PlacementActionPlan.Builder.bind` 为写入成员冻结核对绑定（跳过类 IAE、目标与动作不符 IAE、未登记/重复绑定 ISE），计划只读暴露 `binding(index)`。
+  - `InventoryEffect.Disposition`（CHARGED / ALREADY_SATISFIED / AWAITING_MATERIAL / NOT_APPLICABLE），原构造器即 CHARGED；`notCharged` 不带任何计数。
+  - 账本合法返回物：`SettlementRecord.LegalReturn`（身份 + 每单位返回数，none 为空）作为冻结条款的一部分（同键重放返回物不同即条款不同）；终结时按 delivered × perUnit 一次形成，`creditReturns` 两条线全量预检后整笔入 B（不计 S）；`requiresReplay`/`pendingSettlements` 计入未入账返回物；扣款前预检 charged × perUnit 可计数（否则 IAE、零改动）；`covers` 只读查 B 余额。存档每条记录末尾追加：存在标志（0/1）、[身份 + 每单位数]、返回物数额、未入账返回物；恢复重验数额 = 终结时 delivered × perUnit、未入账只能为 0 或整笔、none 必须为 0。VERSION 4 未发布，原地扩展。
+  - `blueprint/fluid/FluidContainerTransaction`：一个事务 = 一个原供料单位；`of` 要求动作为同一需求、整份消耗且无剩余、非部分充填、返回物身份与声明一致（EMPTY ⇔ 非 null）。`integration/minecraft/PlacementContainerTransaction.freeze` 只读：物品无法还原、容器不支持、流体/容量不符、部分充填一律 UNSUPPORTED，不碰 B。
+  - `MinecraftFluidContainerAdapter.legalReturn`（原版：EMPTY → 空桶身份，NONE → null，PARTIAL → IAE）。
+  - `MinecraftFluidPlacementAdapter.applyFluid(需求, 事务, WorldWriteContext)`：事务需求不符 IAE → 目标非同流体可证明源 NOT_APPLICABLE → 写前比较已满足 ALREADY_SATISFIED（不扣款不写）→ B 不足 AWAITING_MATERIAL → 扣款（同键已扣 ISE，键须每次尝试新代）→ ATTEMPTING → 写前落盘钩子（false 或抛出即不进世界，证明无效果退原供料）→ 世界写：ACCEPTED 交付并入空桶；NOT_ENTERED 退原供料一次；其余 SETTLING（原因只记异常类名或回执种类以保证有界可编码，完整异常写日志），不退款、不回滚。返还入账失败（溢出/未决信用）留账等重放。
+  - 单位契约：原版源液体计价由 1 改为 `VanillaFluidContainerAdapter.BUCKET_UNITS`（一源方块 = 一桶 = 1000 单位），与容器供料同一口径；`VanillaMaterialRulesTest` 改为断言一桶恰好整份满足一个源方块的需求。
+- 证据：
+  - 红：新测试先于实现编译失败（`ObservedWorldCell`、`PlacementVerification`、`FluidContainerTransaction`、`LegalReturn`、`observeFluid` 覆写等找不到符号 / 不覆盖超类方法）。
+  - 绿：筛选 5 个测试类 37 测试 0 失败；`gradlew.bat build --no-daemon` 1204 测试 0 失败 3 跳过；`git diff --check` 通过。
+- 计划偏离（记录）：
+  - 未新建独立 `PlacementWorldBridge` 接口：桥已是唯一实现，匹配入口加在既有 `PlacementObservationPort`（核心 VERIFY 只依赖端口）。
+  - VERIFY 做成核心静态 `PlacementVerification.verify(计划, 端口)`，绑定随计划冻结，不放进桥。
+  - 生存模式容器 NBT 省略已由既有模式适配器处理，本任务不改 `MinecraftTileEntityDataAdapter`、`PlacementItemCostResolver`。
+  - 创造模式不经过容器事务，由任务 12 编排层绕过；`applyFluid` 与 `verify` 的生产消费者随任务 12 接入。
+  - `reclaims()` 仍只列无效果返还，不列合法返回物（二者身份不同，混列会重键）；显示消费者随任务 13/14 定。
+- 承接债务（任务 12）：CLOSING 冻结期初余额之后才入账的合法返回物同样会超过期初（与任务 10 债务同源）；每次尝试的转移键代；SETTLING 解决路径。
+- 最终汇报需请用户确认：流体单位契约「一源方块 = 1000 单位」。
