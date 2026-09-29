@@ -198,3 +198,10 @@
 - 第 21 轮处置：任务 9 第一段子代理 `77c4e57d` 连续约 5 轮 running 且**始终未落任何文件**（工作树全程干净），已中断。任务 9 改由后续窗口内联实施（工作树干净、无回退成本）；其已产出的可复用清单见上一条，不重复侦察。
 
 - 第 22 轮处置：评审子代理 `ac1852fa`（第 15 轮派出）连续约 8 轮 running、零结论，已中断。范围 `a979e45`→`d5d6bd9` 的**独立评审欠账仍未结清**。下一窗口重派时必须收窄：只读 `f512e13` 与 `a979e45` 的关键文件，禁止全仓探索式 grep，报告 ≤800 字，并先声明 HEAD 与 `git status --porcelain`。固定复核要点：①`f512e13` 提交信息里「临时回退四处生产修复后 12 tests completed, 2 failed」的因果是否成立；②`PendingMaterialDemand.fluidAmounts()` 是否有真实生产消费者（无消费者即死路，需给出最小修复方向）；③`PlacementDiagnostic.NO_CONTENT`/`withoutContent` 是否有解析型消费者；④`CellGhostMeshCompiler` 的门禁与 `TransformedPlacementCursor.get/isEmpty` 是否同口径（非 OBSERVED 一律不可执行且不入网格）；⑤`TransformedBlueprintMaterializer` 按 `getStage()` 的 `ignored`/`unobserved` 分流是否与设计 66/67 行一致。
+
+- 评审欠账部分结清（第 24 轮，静态取证，未跑构建）：
+  - ②`PendingMaterialDemand.fluidAmounts()`（`:76`，package-private）的生产消费者**为零**，只有 `PendingMaterialDemandTest` 断言它；对照组是物品侧 `amounts()` 有真实消费者 `ServerProjectionRegistry:1141`（读数口径）。裁决：流体记账本身是真的（`add`/`resolve`/`clear` 三处维护并有测试），但**读数不对称**——流体义务目前无处可见。任务 12 必须把它接进同一读数，或显式拒绝流体义务；不得长期只被测试读到。
+  - ③`PlacementDiagnostic.withoutContent` 有唯一生产调用点 `TransformedPlacementCursor:141`（非死 API）；`NO_CONTENT` 只被 `withoutContent:22` 使用并被测试断言 `getContentId()`，**没有解析型消费者**，仅经 `toString()` 进 RunWarnings 样本。裁决：保留常量（它表达「该位置没有内容身份」），但任何解析/匹配路径都不得把它当作可解析身份。
+  - ④门禁同口径已复核：`TransformedPlacementCursor.get:86-89`（非 OBSERVED → `unsupported`）与 `CellGhostMeshCompiler:62-65`（非 OBSERVED → 不入网格）判据一致；`isEmpty:75-77` 对非 OBSERVED 恒 false（不清理、不覆盖）。
+  - ⑤物化器按 `getStage()` 的 `ignored`/`unobserved` 分流与设计 66/67 行一致，且由既有 `LegacyBlockStateAdapterTest`（设计 66 位置标记）与我新增用例（设计 67 忽略不显示）双向锁定；`f512e13` 的红证据因果见该提交说明与台账红证据条目。
+  - 仍未结清：①`f512e13` 提交信息「临时回退四处生产修复后 12 tests completed, 2 failed」的**现场复现**（本轮为静态，未重跑）。
