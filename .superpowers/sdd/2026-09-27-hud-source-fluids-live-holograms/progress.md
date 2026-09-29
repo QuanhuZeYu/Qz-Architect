@@ -288,3 +288,10 @@ void ProjectionSubscription.invalidate(InvalidationReason reason);
 **本增量范围（下一窗口执行）**：把 `buildView()` 改为按观察者生成（`buildView(EntityPlayerMP viewer)`，只含 `ownerIdOf(viewer)` 拥有且 `scopeFailure(viewer, projectionDimension) == null` 的投影；无权限者的视图为空），`broadcastView()` 改为逐玩家生成并 `sendView(player, view)`，`:2468` 同改；新增失败测试证明「A 玩家看不到 B 玩家的投影读数」与「维度不符/无权限时视图为空」，红证据必须是断言失败。
 
 **待确认（实现前读）**：投影对象类型与其 `getOwnerId()`/`getDimension()` 访问器、`View`/`ProjectionReadout` 的构造形态（`BlueprintPlacementProtocol:1838/1851`）、以及 `buildView()` 现有调用点里是否有必须保留全局视图的路径（例如服务端自用的读数）。
+
+### 修正第 44 轮判定：投影视图不按归属过滤是既有设计，不是「安全缺口」（第 45 轮取证）
+
+- 反证：`network/BlueprintPlacementNetwork.broadcastView:231-245` 的注释明确写「权限默认开放（蓝图 §1.4），因此视图**不按归属者过滤**；面板上显示归属者名字由视图内容承担」。
+- 设计原文（`docs/superpowers/specs/2026-09-27-hud-source-fluids-live-holograms-design.md`）：第 85 行「服务端**已授权向该客户端公开**、当前维度且进入现有视距裁剪的投影均可显示剩余内容」；第 87 行「延续现有可见性过滤，**不扩大查看、编辑或建造权限**。离开范围、切换维度、投影删除与断开连接释放相关观察和 GPU 资源。MOVE 或其他目标变更生成新代观察，旧位置结果立即失效」；第 91 行「服务端对不可见组件提供**经授权、限额且版本化**的核对结果，只发送显示所需的状态和原因，**不因全息订阅泄露完整库存**」；第 151 行「服务端独立核验**范围、身份、权限、数量、规则代与订阅负载**，客户端不能凭进度回包取得建造许可」；第 175 行「普通客户端不能请求未授权内容或库存」。
+- **裁决（取代第 44 轮）**：不改 `buildView()` 的全局视图语义 —— 那是既有且书面记录的设计（可见性＝已授权公开 + 当前维度 + 既有视距裁剪）。任务 9 的授权闭包要保护的是**请求**（内容/库存核对、建造许可），不是投影框的可见性。`ProjectionSubscription` 的失效触发点按设计 87 行：**离开视距范围、切换维度、投影删除、断开连接、目标代变更**（旧结果立即失效）。
+- **下一增量落点（下一窗口执行）**：先侦察「内容/库存核对请求」的受理路径（在 `ServerProjectionRegistry` 的请求分发处），确认它是否已按范围/身份/权限/规则代/数量核验；未核验者用 `ProjectionSubscription` + 既有 `scopeFailure:2565`/`ownerIdOf:2123` 收口，并为「未授权请求被拒且保留诊断」写失败测试。**不要再动 `buildView`/`broadcastView`。**
