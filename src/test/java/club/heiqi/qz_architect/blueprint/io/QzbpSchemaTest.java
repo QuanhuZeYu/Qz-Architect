@@ -107,7 +107,8 @@ public class QzbpSchemaTest {
             .maxDiscreteYawSteps(Long.MAX_VALUE).maxComponentsPerPosition(BlueprintDecodePolicy.DEFAULT_MAX_COMPONENTS_PER_POSITION)
             .maxCellComponentPayloadBytes(BlueprintDecodePolicy.DEFAULT_MAX_CELL_COMPONENT_PAYLOAD_BYTES)
             .maxTileEntityPayloadBytes(Integer.MAX_VALUE)
-            .maxDecompressedTileEntityPayloadBytes(Integer.MAX_VALUE).build();
+            .maxDecompressedTileEntityPayloadBytes(Integer.MAX_VALUE)
+            .maxManifestEntries(Long.MAX_VALUE).build();
     }
 
     private static BlueprintState state(SchemaRef schema) {

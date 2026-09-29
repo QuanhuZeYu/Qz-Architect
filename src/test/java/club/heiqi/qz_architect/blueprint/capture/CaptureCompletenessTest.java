@@ -3,6 +3,7 @@ package club.heiqi.qz_architect.blueprint.capture;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNotEquals;
 import static org.junit.Assert.assertSame;
+import static org.junit.Assert.assertThrows;
 
 import java.util.Collections;
 
@@ -36,6 +37,12 @@ public class CaptureCompletenessTest {
         assertEquals(CaptureCell.Kind.IGNORED, ignored.kind());
         assertEquals("chunk was unloaded before read", unobserved.cause());
         assertSame(air, ignored.reason().originalContent());
+    }
+
+    @Test
+    public void completenessCountsRejectLongOverflow() {
+        assertThrows(IllegalArgumentException.class, () ->
+            CaptureCompleteness.partial(0L, Long.MAX_VALUE, Long.MAX_VALUE, 2L));
     }
 
     @Test

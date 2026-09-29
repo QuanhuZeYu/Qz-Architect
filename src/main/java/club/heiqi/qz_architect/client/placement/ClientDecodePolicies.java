@@ -65,6 +65,7 @@ public final class ClientDecodePolicies {
             .maxCellComponentPayloadBytes(BlueprintDecodePolicy.DEFAULT_MAX_CELL_COMPONENT_PAYLOAD_BYTES)
             .maxTileEntityPayloadBytes(Long.MAX_VALUE)
             .maxDecompressedTileEntityPayloadBytes(Long.MAX_VALUE)
+            .maxManifestEntries(BlueprintDecodePolicy.DEFAULT_MAX_MANIFEST_ENTRIES)
             .build();
     }
 

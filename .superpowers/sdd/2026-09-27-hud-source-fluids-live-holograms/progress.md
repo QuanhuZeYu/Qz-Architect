@@ -36,7 +36,7 @@
 - 筛选测试：`gradlew.bat test --tests club.heiqi.qz_architect.blueprint.adapter.AdapterSupportTest --tests club.heiqi.qz_architect.blueprint.adapter.ContentMigrationTest --tests club.heiqi.qz_architect.server.CapturePlatformWiringTest --tests club.heiqi.qz_architect.server.PlacementJobTest --tests club.heiqi.qz_architect.server.StopConvergenceRetentionTest` — `BUILD SUCCESSFUL`。
 - 完整验证：`gradlew.bat build` — `BUILD SUCCESSFUL`；`git diff --check` 和 `blueprint/**` 平台导入检查随后执行。
 - 裁决：旧快照对象继续保留旧来源/目标环境和语义身份；适配器声明只用于候选筛选，选择到真实绑定后再次复核来源、目标和 schema；缺失或拒绝的迁移结果不降级为空气或可执行结果。
-- 提交：待提交，提交说明：`功能：声明适配范围并接入语义迁移`。
+- 提交：`58b2a3f`，提交说明：`功能：声明适配范围并接入语义迁移`。
 
 ## 任务 4：已完成
 
@@ -47,9 +47,17 @@
 - 测试：任务四核心筛选测试 VanillaStateFamiliesTest、VanillaCoverageTest、VanillaContentCatalogTest、MinecraftItemSemanticsTest — 18 tests completed, 1 skipped，BUILD SUCCESSFUL；furnace contributor 定向回归 — BUILD SUCCESSFUL。
 - 回归修复：完整构建暴露 VanillaContentContributorTest 仍直接调用旧 VanillaBlockStateEncoding.metadata(...)；测试断言已迁移到 DirectionalFamily.metadata(...)，保留 lit furnace metadata 为 2 的原意。
 - 完整验证：gradlew.bat build --no-daemon — BUILD SUCCESSFUL，1091 tests completed, 3 skipped；git diff --check — 通过；blueprint/** 平台导入检查 — 0 条 net.minecraft / net.minecraftforge import；工作树路径检查仅包含本任务的 src/main、src/test 和本进度笔记。
-- 提交：待提交，提交说明：功能：持久化原版方块与物品语义。
+- 提交：57d9aa5，提交说明：功能：持久化原版方块与物品语义。
 
-任务 5：未开始
+## 任务 5：已完成
+
+- 失败测试：新增 `CaptureCompletenessTest.completenessCountsRejectLongOverflow`，当前直接 long 加法会回绕，测试先以 `AssertionError` 失败；新增配置 getter 红测在 `compileTestJava` 以“找不到 `getMaxManifestEntries()`”失败。
+- 最小实现：`CaptureCompleteness` 使用不溢出的减法顺序校验计数；QZBP v3 的 capture wire 拒绝未知 kind、非法 reason、重复/逆序 local index、高位 reason code 和超限嵌套载荷；`reasonKind(long)`、`sourceOrigin(long)` 在窄化前校验值域。
+- 配置接线：`QzArchitectConfigSchema` 声明 `maxManifestEntries`、值域和生成字段；`ServerPlacementConfig.reload()`、getter 与 `decodePolicy()` 读取同一运行态值；真实临时 `config/qz_architect.yaml` 测试写入 `17` 后四段链路均读到 `17`，测试收尾恢复默认。
+- 筛选测试：QZBP 语义、索引、解码加固、组件、Schema、配置和平台边界测试 — `BUILD SUCCESSFUL`。
+- 完整验证：`gradlew.bat build --no-daemon` — `BUILD SUCCESSFUL`；`git diff --check` — 通过；`blueprint/**` 平台 import 检查 — `0` 条 `net.minecraft` / `net.minecraftforge`。
+- 裁决：未知 schema、未知组件、未观察、明确忽略和损坏载荷保持不同语义；v3 不提供 v1/v2 猜测解码；服务端限额来自配置 Schema/YAML 与 `/qz_architect config` 写路径，不使用 JVM 系统属性覆盖。
+- 提交：已完成本地提交，提交说明：`功能：统一 QZBP v3 编解码与限额`。
 任务 6：未开始
 任务 7：未开始
 任务 8：未开始

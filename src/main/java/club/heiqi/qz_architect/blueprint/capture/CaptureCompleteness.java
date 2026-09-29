@@ -16,7 +16,8 @@ public final class CaptureCompleteness {
         if (total < 0L || observed < 0L || unobserved < 0L || ignored < 0L) {
             throw new IllegalArgumentException("Completeness counts must not be negative");
         }
-        if (observed + unobserved + ignored != total) {
+        if (observed > total || unobserved > total - observed
+            || ignored != total - observed - unobserved) {
             throw new IllegalArgumentException("Completeness counts must add up to total");
         }
         this.total = total;

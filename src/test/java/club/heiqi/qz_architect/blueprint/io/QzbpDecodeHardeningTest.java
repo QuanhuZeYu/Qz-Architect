@@ -68,6 +68,7 @@ public class QzbpDecodeHardeningTest {
             .maxCellComponentPayloadBytes(BlueprintDecodePolicy.DEFAULT_MAX_CELL_COMPONENT_PAYLOAD_BYTES)
             .maxTileEntityPayloadBytes(Long.MAX_VALUE)
             .maxDecompressedTileEntityPayloadBytes(Long.MAX_VALUE)
+            .maxManifestEntries(Long.MAX_VALUE)
             .build();
     }
 
@@ -127,6 +128,7 @@ public class QzbpDecodeHardeningTest {
             .maxCellComponentPayloadBytes(BlueprintDecodePolicy.DEFAULT_MAX_CELL_COMPONENT_PAYLOAD_BYTES)
             .maxTileEntityPayloadBytes(4)
             .maxDecompressedTileEntityPayloadBytes(64)
+            .maxManifestEntries(Long.MAX_VALUE)
             .build();
 
         assertThrows(

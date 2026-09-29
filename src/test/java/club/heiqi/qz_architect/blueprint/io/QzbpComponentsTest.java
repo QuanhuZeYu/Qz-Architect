@@ -126,7 +126,8 @@ public class QzbpComponentsTest {
             .maxStringBytes(1024).maxTotalStringBytes(4096).maxTotalStates(16)
             .maxPropertiesPerState(16).maxTotalProperties(64).maxDiscreteYawSteps(16)
             .maxComponentsPerPosition(count).maxCellComponentPayloadBytes(total)
-            .maxTileEntityPayloadBytes(4).maxDecompressedTileEntityPayloadBytes(1024).build();
+            .maxTileEntityPayloadBytes(4).maxDecompressedTileEntityPayloadBytes(1024)
+            .maxManifestEntries(Long.MAX_VALUE).build();
     }
 
     private static BlueprintDecodePolicy policy(long bytes, long stringBytes) {
@@ -135,7 +136,8 @@ public class QzbpComponentsTest {
             .maxTotalStates(16).maxPropertiesPerState(16).maxTotalProperties(64).maxDiscreteYawSteps(16)
             .maxComponentsPerPosition(BlueprintDecodePolicy.DEFAULT_MAX_COMPONENTS_PER_POSITION)
             .maxCellComponentPayloadBytes(BlueprintDecodePolicy.DEFAULT_MAX_CELL_COMPONENT_PAYLOAD_BYTES)
-            .maxTileEntityPayloadBytes(bytes).maxDecompressedTileEntityPayloadBytes(1024).build();
+            .maxTileEntityPayloadBytes(bytes).maxDecompressedTileEntityPayloadBytes(1024)
+            .maxManifestEntries(Long.MAX_VALUE).build();
     }
 
     private static byte[] encode(ComponentData... components) throws Exception {

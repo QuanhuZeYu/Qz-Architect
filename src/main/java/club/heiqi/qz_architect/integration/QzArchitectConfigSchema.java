@@ -75,6 +75,8 @@ public final class QzArchitectConfigSchema {
      * {@link #MAX_TILE_ENTITY_PAYLOAD_BYTES} 作用在同一份字节上。</p>
      */
     public static final String MAX_DECOMPRESSED_TILE_ENTITY_PAYLOAD_BYTES = "maxDecompressedTileEntityPayloadBytes";
+    /** 来源清单条目数量上限键。 */
+    public static final String MAX_MANIFEST_ENTRIES = "maxManifestEntries";
     /**
      * 捕获传输的<b>片上界</b>键：每片最多承载多少个 cell（每个 cell = 16×16×16 cube）。
      *
@@ -146,6 +148,7 @@ public final class QzArchitectConfigSchema {
         MAX_CELL_COMPONENT_PAYLOAD_BYTES,
         MAX_TILE_ENTITY_PAYLOAD_BYTES,
         MAX_DECOMPRESSED_TILE_ENTITY_PAYLOAD_BYTES,
+        MAX_MANIFEST_ENTRIES,
         CELLS_PER_SHARD,
         CHUNKS_PER_TICK,
         PLACEMENT_BUDGET_MILLIS,
@@ -178,6 +181,7 @@ public final class QzArchitectConfigSchema {
         ranges.put(MAX_CELL_COMPONENT_PAYLOAD_BYTES, new Range(MIN_VALUE, INT_MAX));
         ranges.put(MAX_TILE_ENTITY_PAYLOAD_BYTES, new Range(MIN_VALUE, INT_MAX));
         ranges.put(MAX_DECOMPRESSED_TILE_ENTITY_PAYLOAD_BYTES, new Range(MIN_VALUE, INT_MAX));
+        ranges.put(MAX_MANIFEST_ENTRIES, new Range(MIN_VALUE, Long.MAX_VALUE));
         ranges.put(CELLS_PER_SHARD, new Range(MIN_VALUE, INT_MAX));
         ranges.put(CHUNKS_PER_TICK, new Range(MIN_VALUE, INT_MAX));
         ranges.put(PLACEMENT_BUDGET_MILLIS, new Range(MIN_VALUE, INT_MAX));
@@ -311,6 +315,11 @@ public final class QzArchitectConfigSchema {
                     .helper("单个 TileEntity 载荷的解码字节上限（当前 payload 未压缩，故与存储字节同量），"
                             + "默认 int 域上限（不额外设卡）；与 maxTileEntityPayloadBytes 取较小者生效；"
                             + "取值受 int 域限制，超 2147483647 会被拒绝")
+                    .build()
+                .integer(MAX_MANIFEST_ENTRIES)
+                    .defaultValue(Long.valueOf(BlueprintDecodePolicy.DEFAULT_MAX_MANIFEST_ENTRIES))
+                    .label(MAX_MANIFEST_ENTRIES)
+                    .helper("来源清单条目数量上限；默认 long 域上限（不额外设卡）")
                     .build()
                 .integer(CELLS_PER_SHARD)
                     .defaultValue(Long.valueOf(ServerPlacementConfig.DEFAULT_CELLS_PER_SHARD))

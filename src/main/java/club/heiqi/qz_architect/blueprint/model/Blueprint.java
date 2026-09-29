@@ -21,9 +21,9 @@ public final class Blueprint implements CellSource {
     private final SourceManifest source;
 
     private Blueprint(BlueprintHeader header, Map<Long, CubicCell[]> pages, SourceManifest source) {
-        this.header = header;
-        this.pages = Collections.unmodifiableMap(pages);
         this.source = Objects.requireNonNull(source, "source");
+        this.header = header.withSource(this.source);
+        this.pages = Collections.unmodifiableMap(pages);
     }
 
     public static Builder builder(BlueprintHeader header) {
@@ -90,12 +90,13 @@ public final class Blueprint implements CellSource {
 
         private final BlueprintHeader header;
         private final Map<Long, CubicCell[]> pages = new HashMap<Long, CubicCell[]>();
-        private SourceManifest source = SourceManifest.unknown();
+        private SourceManifest source;
         private long size;
         private boolean built;
 
         public Builder(BlueprintHeader header) {
             this.header = Objects.requireNonNull(header, "header");
+            this.source = header.getSource();
         }
 
         public Builder source(SourceManifest source) {
