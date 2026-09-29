@@ -194,3 +194,5 @@
 - 在途（第 16 轮）：①评审子代理 `ac1852fa`（范围 `a979e45`→`4f5c8c0`，静态口径）；②任务 9 第一段实现子代理 `77c4e57d`（只写失败测试并交回既有能力清单 + 拟新增签名 + 设计歧义裁决建议，禁止 commit）。注意：77c4e57d 在工作树里写测试期间，工作树会带未提交的失败测试，这是刻意的 TDD 中间态，不代表分支可用状态 —— 接手者须先看 `git status` 与子代理报告，再决定继续实现或回退。
 
 - 任务 9 第一段阶段性产出（子代理 77c4e57d，2026 轮次报告，尚未落文件）：已读计划 277-303 与设计 89-97 原文；**可复用清单（勿新造）**：`BlueprintLibraryNetwork.serve`（既有服主 + OP 权限判据）、`ServerProjectionRegistry` 的 `scopeFailure`/`ownerIdOf`/`View`、`ProjectionVisibility`、`EnvironmentManifest`、`Capability`、`AdapterSupport`。它估计还需 3-4 步：定清授权闭包落点 → 写 3 个测试类 → 取红行 → 出报告。父代理据此判定：任务 9 的授权闭包应落在既有 `ServerProjectionRegistry` 视图/权限判据之上，不新建平行授权体系。
+
+- 第 21 轮处置：任务 9 第一段子代理 `77c4e57d` 连续约 5 轮 running 且**始终未落任何文件**（工作树全程干净），已中断。任务 9 改由后续窗口内联实施（工作树干净、无回退成本）；其已产出的可复用清单见上一条，不重复侦察。
