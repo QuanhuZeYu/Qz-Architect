@@ -15,6 +15,7 @@ import club.heiqi.qz_architect.blueprint.fluid.FluidRequirement;
 import club.heiqi.qz_architect.blueprint.fluid.FluidSourceObservation;
 import club.heiqi.qz_architect.blueprint.model.BlueprintContent;
 import club.heiqi.qz_architect.blueprint.model.ContentId;
+import club.heiqi.qz_architect.blueprint.model.StateValue;
 import club.heiqi.qz_architect.integration.minecraft.MaterialPrice;
 import club.heiqi.qz_architect.integration.minecraft.ResolvedBlockState;
 
@@ -76,6 +77,17 @@ public final class VanillaMaterialRules {
             }
         }
         String name = id.getPath();
+        // 原版液体方块：只有可证明的源（低 3 位为 0 且无下落位）才按「每源方块 1 单位」计价；
+        // 流动、下落与未知状态一律拒绝，绝不回落 free，也不在本规则里抛异常。
+        if ("water".equals(name) || "lava".equals(name)) {
+            ContentId fluid = ContentId.parse("minecraft:" + name);
+            FluidSourceObservation.Kind kind = VanillaFluidSourceAdapter.classify(meta);
+            if (kind != FluidSourceObservation.Kind.SOURCE) {
+                return ConversionResult.unsupported("非源原版流体不能作为供料: " + fluid
+                    + "（" + kind + "，metadata " + meta + "）");
+            }
+            return fluidPrice(FluidSourceObservation.source(fluid, new StateValue[] { StateValue.integer(meta) }), 1L);
+        }
         VanillaStateRule paired = PairedStructureFamily.ruleFor(id);
         if (paired != null && paired.relations().groupPartner(content) != null && !paired.relations().canonicalAnchor(content)) {
             return ConversionResult.supported(MaterialPrice.free());

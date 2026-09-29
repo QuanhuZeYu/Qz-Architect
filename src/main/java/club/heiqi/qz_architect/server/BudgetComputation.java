@@ -112,6 +112,13 @@ final class BudgetComputation {
 
     /** null 只表示伙伴尚未就绪；不可恢复组不计需求，安全与实现错误保留 cause 向任务失败通道传播。 */
     private MaterialPrice priceAt(BlueprintContent source, long x, long y, long z) throws IOException {
+        // §5.2：明确忽略与未观察的位置不进入材料需求。位置是否有权威内容由捕获记录决定，调色板里的
+        // 原状态只用于保留身份，不能拿来计价，否则忽略位置会凭空产生需求（流体尤其会在计价处失败）。
+        // 这与「未知状态不得降格为免费」不冲突：那里是内容性质未知，这里是该位置本就不参与需求。
+        club.heiqi.qz_architect.blueprint.capture.CaptureCell capture = cursor.getCaptureCell(x, y, z);
+        if (capture != null && capture.kind() != club.heiqi.qz_architect.blueprint.capture.CaptureCell.Kind.OBSERVED) {
+            return MaterialPrice.free();
+        }
         if (source.getState().isEmpty()) return MaterialPrice.free();
         BlueprintContent transformed = recoverable(assemblies.transform(source, transform), "transform budget member");
         if (transformed == null) return MaterialPrice.free();

@@ -3,6 +3,7 @@ package club.heiqi.qz_architect.integration.minecraft.vanilla;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertSame;
+import static org.junit.Assert.assertTrue;
 import java.util.HashMap;
 import java.util.Map;
 import net.minecraft.item.Item;
@@ -32,6 +33,26 @@ public class VanillaMaterialRulesTest {
             FluidSourceObservation.unknown(id("water"), "无法证明为源流体", RawContent.bytes(new byte[] { 1 })), 1000L).kind());
         assertEquals(ConversionResult.Kind.UNSUPPORTED, rules.fluidPrice(
             FluidSourceObservation.source(id("water"), new StateValue[0]), 0L).kind());
+    }
+    @Test public void sourceFluidBlocksPriceOneUnitPerBlock() throws Exception {
+        VanillaMaterialRules rules = new VanillaMaterialRules(new HashMap<ContentId, Item>());
+        for (String fluid : new String[] { "water", "lava" }) {
+            ConversionResult<MaterialPrice> price = price(rules, fluid, 0);
+            assertEquals(ConversionResult.Kind.SUPPORTED, price.kind());
+            assertFalse(price.value().isFree());
+            assertEquals(1, price.value().fluidRequirements().size());
+            assertEquals(id(fluid), price.value().fluidRequirements().get(0).fluid());
+            assertEquals(1L, price.value().fluidRequirements().get(0).units());
+        }
+    }
+    @Test public void flowingAndFallingFluidBlocksAreRejectedWithKindAndMetadata() throws Exception {
+        VanillaMaterialRules rules = new VanillaMaterialRules(new HashMap<ContentId, Item>());
+        for (int meta : new int[] { 1, 7, 8, 9, 15 }) {
+            ConversionResult<MaterialPrice> rejected = price(rules, "water", meta);
+            assertEquals("metadata " + meta, ConversionResult.Kind.UNSUPPORTED, rejected.kind());
+            assertTrue(rejected.diagnostic(), rejected.diagnostic().contains(VanillaFluidSourceAdapter.classify(meta).name()));
+            assertTrue(rejected.diagnostic(), rejected.diagnostic().contains("metadata " + meta));
+        }
     }
     @Test public void doubleSlabsRequireTwoItemsOfTheirVariant() throws Exception {
         Item stone = new Item();
@@ -75,7 +96,9 @@ public class VanillaMaterialRulesTest {
         expect(rules, "quartz_block", 4, items.get(id("quartz_block")), 2, 1);
         expect(rules, "dirt", 2, items.get(id("dirt")), 2, 1);
         expect(rules, "dirt", 1, items.get(id("dirt")), 0, 1);
-        for (String name : new String[] { "stone", "water", "fire", "portal" }) {
+        // 源水/岩浆已按流体单位供给（见 fluidPrice 与容器增量），故不在本名单：名单保留既无物品、
+        // 也无流体路径的原版身份，证明「没有供给路径就必须拒绝、绝不回落 free」这条原意没有搬走。
+        for (String name : new String[] { "stone", "fire", "portal" }) {
             assertEquals(ConversionResult.Kind.UNSUPPORTED, price(rules, name, 0).kind());
         }
         assertEquals(ConversionResult.Kind.UNSUPPORTED, rules.price(content("log", 5), new ResolvedBlockState(null, 9)).kind());
