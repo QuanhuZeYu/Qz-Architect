@@ -196,3 +196,5 @@
 - 任务 9 第一段阶段性产出（子代理 77c4e57d，2026 轮次报告，尚未落文件）：已读计划 277-303 与设计 89-97 原文；**可复用清单（勿新造）**：`BlueprintLibraryNetwork.serve`（既有服主 + OP 权限判据）、`ServerProjectionRegistry` 的 `scopeFailure`/`ownerIdOf`/`View`、`ProjectionVisibility`、`EnvironmentManifest`、`Capability`、`AdapterSupport`。它估计还需 3-4 步：定清授权闭包落点 → 写 3 个测试类 → 取红行 → 出报告。父代理据此判定：任务 9 的授权闭包应落在既有 `ServerProjectionRegistry` 视图/权限判据之上，不新建平行授权体系。
 
 - 第 21 轮处置：任务 9 第一段子代理 `77c4e57d` 连续约 5 轮 running 且**始终未落任何文件**（工作树全程干净），已中断。任务 9 改由后续窗口内联实施（工作树干净、无回退成本）；其已产出的可复用清单见上一条，不重复侦察。
+
+- 第 22 轮处置：评审子代理 `ac1852fa`（第 15 轮派出）连续约 8 轮 running、零结论，已中断。范围 `a979e45`→`d5d6bd9` 的**独立评审欠账仍未结清**。下一窗口重派时必须收窄：只读 `f512e13` 与 `a979e45` 的关键文件，禁止全仓探索式 grep，报告 ≤800 字，并先声明 HEAD 与 `git status --porcelain`。固定复核要点：①`f512e13` 提交信息里「临时回退四处生产修复后 12 tests completed, 2 failed」的因果是否成立；②`PendingMaterialDemand.fluidAmounts()` 是否有真实生产消费者（无消费者即死路，需给出最小修复方向）；③`PlacementDiagnostic.NO_CONTENT`/`withoutContent` 是否有解析型消费者；④`CellGhostMeshCompiler` 的门禁与 `TransformedPlacementCursor.get/isEmpty` 是否同口径（非 OBSERVED 一律不可执行且不入网格）；⑤`TransformedBlueprintMaterializer` 按 `getStage()` 的 `ignored`/`unobserved` 分流是否与设计 66/67 行一致。
