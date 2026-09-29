@@ -154,3 +154,14 @@
 - 任务 12（固定流水线 BUILD/付款/持久 SETTLING）：`BuildStage{PREFLIGHT,APPLY,FINALIZE,VERIFY,NOTIFY,RELEASE}` 与 `BuildUnitSettlement`/`SettlementScheduler`；我方增量 2a 的流体义务记账必须能被这一流水线消费，届时检查 `PendingMaterialDemand` 的流体读数是否有真实消费者（否则就是新的死路）。
 - 任务 13-16：尚未读原文，执行到该任务前再读（避免以过期摘要替代原文）。
 
+## 任务 8 增量二/三 与评审后修复（提交 a979e45、cbf92cc、f512e13）
+
+- 增量二 a979e45（源流体需求）：VanillaMaterialRules.price 在物品查表前分辨原版液体，可证明的源→每方块 1 单位；流动/下落/未知→UNSUPPORTED 带 kind+metadata；PendingMaterialDemand 流体自成一表，与物品同一次提交落账、可读可撤销；BudgetComputation.priceAt 在计价前查捕获记录（评审 I1：忽略与未观察位置不产生需求）。
+- 增量三 cbf92cc（全息门禁）：CellGhostMeshCompiler 对非 OBSERVED 位置不入网格，与服务端放置门禁同口径。
+- 评审后修复 f512e13：B1（忽略位置空态崩溃）已修并有用例；I3 按设计 66 行（无法解释→可见位置标记）与 67/105/111 行（明确忽略→不显示模型、冲突标记或清理提示）**分流**，既有 LegacyBlockStateAdapterTest 的位置标记断言保持不变；I4（恢复检查器不再把忽略/未观察计入 affected，避免误报 recovery_incomplete）；T1 删除无消费者的 linearIndex 版 getCaptureCell；T3 用例改名。
+- 红证据：临时回退四处生产修复后复跑 → `12 tests completed, 2 failed`，失败正是 ignoredPositionWithoutOriginalContentStillYieldsADiagnostic（B1）与 previewMaterializationKeepsIgnoredPositionsAsUnknownInsteadOfAFakeIdentity（I3）；回退态下 LegacyBlockStateAdapterTest 通过（证明位置标记语义被保留）。全息门禁的红证据同法取得。
+- 欠账（显式容器，不静默跳过）：
+  - I1 与 I4 的实现修复**尚无回归用例**：I1 需要 BudgetComputationTest 的注册表/投影夹具，I4 需要 CaptureRecoveryInspector 夹具；容器 = 任务 9 前的夹具整理，或任务 12 的 BUILD 流水线用例一并覆盖。
+  - 目标端「已有蓝图中的可识别非源流体派生为忽略」（设计 §5.2）目前仍是 UNSUPPORTED → 整代预算失败：这是 loud failure 而非静默 free，属有意保留；容器 = 任务 11（MinecraftFluidPlacementAdapter / 放置桥单一匹配入口）。
+  - 上述三个提交的文件集互不相交，完整 build 在全部改动同时存在时通过；未对每个提交单独复跑构建。
+- `VanillaCoverageTest` 覆盖表按流体语义更新（源 = SUPPORTED；非源 = UNSUPPORTED 且诊断含「非源原版流体」），属增量二的测试面。
