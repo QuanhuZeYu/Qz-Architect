@@ -168,3 +168,19 @@
 
 - 红证据（全息门禁）：把 CellGhostMeshCompiler 临时还原为门禁前版本（`git show a979e45:<path>` 写入，随后 `git checkout --` 恢复）→ `GhostMeshTest > ignoredPositionsAreNotRenderedAsGhosts FAILED`，`5 tests completed, 1 failed`；恢复后筛选复跑 BUILD SUCCESSFUL。
 - 提交态验证：a7b5099 与 11ccc86 之后再复跑 integration.minecraft.*、server.*、blueprint.*、client.* → BUILD SUCCESSFUL；`git diff --check` 干净、工作树干净。
+
+## 任务 8 步骤 1「模式范围外目标排除」裁决（本轮取证，非假设）
+
+- 事实：`PlacementMode`（STRICT / SKIP_UNPLACEABLE）只在客户端产生（`ClientPlacementSession:107-112`），经 `PlacementRequest.mode()`（`PlacementRequest:22/41`）与 `BlueprintJobBoard:98` 下行；**服务端全仓没有任何 `PlacementMode` 的比较**（grep 命中只有枚举定义与客户端）。
+- 事实：流水线当前无条件按「跳过」处理不支持目标 —— `ServerProjectionRegistry.passMatches:3404-3408` 让不支持槽位只在 pass 0 参与；`:3541-3545` 记 `recordRecoverySkip(index, slot, "Unsupported placement target")` 后 `cellIndex++` 返回；`:3722-3725` 在另一个 pass 里静默跳过。也就是说现状等价于恒定 SKIP_UNPLACEABLE。
+- 裁决：本项不能在「解析器加一个参数」的层面落地。STRICT 要求的「模式范围外不排除」是**预检期**语义（存在不可执行目标时不得静默跳过），而 `:3404-3545` 的 pass 机制属 BUILD 流水线的 APPLY 阶段。容器 = 任务 12（`BuildStage.PREFLIGHT`、`PlacementWorkPlan`、`BuildPipelineTest`，计划 359-372 行）与之同批，一起把 `PlacementMode` 接进有效目标集合与诊断桶，不在此处造第二套跳过开关。
+- 与任务 8 步骤 5 的耦合：「缺料/不支持/待确认/无效目标/明确忽略」五桶的分母口径由同一处（有效目标集合）决定，故五桶与模式范围同批实现；`BudgetComputation` 的 `MaterialPrice.free()` 回落点（`:115/117/124/129/131/136/141`）与 `BudgetComputationTest:382-398` 固化的「未知降格为 free」断言也须在同批改行为并同步断言。
+
+## 剩余工作索引（供后续轮次直接执行，不重复侦察）
+
+- 任务 8：①模式范围/五桶（容器=任务 12，见上）；②迁移先于变换（`MinecraftContentRules.migrate` 无生产调用者，插入点 `TransformedPlacementCursor.get:80-100`，须保持 `LegacyBlockStateAdapterTest` 的未知 schema 不受迁移拯救）；③`EffectivePlacementTarget` 缺 `targetGeneration`（依赖任务 9 的连接代/规则代）与 `executionCapability`；④I1/I4 回归用例夹具。
+- 任务 9（能力协商/授权/连接代）：新建 `CapabilityManifest`/`CapabilityNegotiation`/`ProjectionSubscription`/`ConnectionEpoch`；承接 IMP-3（写侧字符串预算 + 2 参 `streamingWriter` 宽松默认）与 task 8 的 generation 字段。
+- 任务 10：`PersistentInventoryLedger`/`InventoryRecovery`/`SettlementRecord`/`ReclaimRecord`；退款语义（`refundedAmounts` 不得别名 `chargedAmounts`）落在步骤 4。
+- 任务 11：`MinecraftFluidPlacementAdapter`/`PlacementContainerTransaction`；容器供料、返桶、SETTLING；目标端「已有蓝图中的非源流体派生为忽略」容器在此。
+- 任务 12：`BuildStage{PREFLIGHT,APPLY,FINALIZE,VERIFY,NOTIFY,RELEASE}`、`BuildUnitSettlement`、`SettlementScheduler`；`PendingMaterialDemand` 的流体读数需要在这里找到真实消费者，否则是死路。
+- 任务 13-16：未读原文，执行前先读（不以摘要代替原文）。
