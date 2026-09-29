@@ -30,6 +30,8 @@ import club.heiqi.qz_architect.blueprint.model.BlueprintContent;
 import club.heiqi.qz_architect.blueprint.model.BlueprintHeader;
 import club.heiqi.qz_architect.blueprint.model.ComponentData;
 import club.heiqi.qz_architect.blueprint.model.ContentId;
+import club.heiqi.qz_architect.blueprint.model.EnvironmentManifest;
+import club.heiqi.qz_architect.blueprint.model.SourceManifest;
 import club.heiqi.qz_architect.blueprint.transform.OrthogonalTransform;
 import club.heiqi.qz_architect.integration.minecraft.HostContentContributor;
 import club.heiqi.qz_architect.integration.minecraft.MaterialPrice;
@@ -144,6 +146,32 @@ public class VanillaContentContributorTest {
             assertEquals(WATER, source.getState().getType());
         }
     }
+    @Test public void materializePreservesTheCapturedSourceManifest() throws Exception {
+        try (Fixture fixture = new Fixture()) {
+            ContributionRegistry registry = fixture.registry();
+            registry.freeze();
+            MinecraftContentRules rules = new MinecraftContentRules(registry.snapshot());
+            BlueprintContent captured = rules.capture(world(fixture.blocks.get(FURNACE)), 0, 0, 0);
+            SourceManifest source = capturedSource();
+            BlueprintHeader header = new BlueprintHeader(FURNACE, "Furnace", 1, 1, 1);
+            club.heiqi.qz_architect.blueprint.capture.DenseBlueprintCellSource cells =
+                club.heiqi.qz_architect.blueprint.capture.CaptureTestSources.cells(header,
+                    (x, y, z) -> captured.getState(), (x, y, z) -> captured.getComponents());
+            Blueprint blueprint = Blueprint.builder(header).source(source).append(cells.getCell(0)).build();
+
+            Blueprint materialized = TransformedBlueprintMaterializer.materialize(
+                blueprint, OrthogonalTransform.quarterTurnY(), rules);
+
+            assertEquals("变换另存不得把来源代降级为 unknown", source, materialized.getSource());
+            assertEquals(41L, materialized.getSource().captureGeneration());
+        }
+    }
+
+    private static SourceManifest capturedSource() {
+        return new SourceManifest(SourceManifest.CaptureOrigin.CLIENT, EnvironmentManifest.unknown(),
+            Collections.<SourceManifest.AdapterUse>emptyList(), 41L);
+    }
+
     @Test public void capturePathRecordsExplicitIgnoreInsteadOfFailingTheCell() throws Exception {
         try (Fixture fixture = new Fixture()) {
             ContributionRegistry registry = fixture.registry();

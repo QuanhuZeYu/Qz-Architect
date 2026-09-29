@@ -85,7 +85,10 @@ public final class MinecraftContentRules implements PlacementStateResolver {
         RuleSnapshot.Selection<MinecraftContentCapabilities.FluidSource> selection = snapshot.select(
             MinecraftContentCapabilities.FLUID_SOURCE, id, MinecraftContentCapabilities.OBSERVATION);
         if (selection.kind() != RuleSnapshot.SelectionKind.SELECTED) {
-            return FluidCapturePolicy.preserveUnprovable(captured, "没有宿主声明该液体的源流体判定能力");
+            // Mod 液体不是"猜测删除"，而是明确忽略并保留原始内容（设计 §5.1）：诊断直接指出声明入口，
+            // 让 Mod 作者知道该绑定 MinecraftContentCapabilities.FLUID_SOURCE 才能判定源性质。
+            return FluidCapturePolicy.preserveUnprovable(captured,
+                "没有宿主声明该液体的源流体判定能力（Mod 液体需绑定 FLUID_SOURCE 能力）");
         }
         MinecraftContentCapabilities.FluidSource sources = Objects.requireNonNull(
             selection.implementation(), "fluid source implementation");

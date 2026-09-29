@@ -138,7 +138,7 @@ public final class QzbpSemanticPreservationTest {
         Blueprint exceeds = SemanticBlueprintFixtures.blueprintWithObservedCaptures(
             SemanticBlueprintFixtures.contentWithComponentPayload(600),
             SemanticBlueprintFixtures.contentWithComponentPayload(600));
-        assertThrows("超出 cell 预算的捕获载荷必须在写出前拒绝，而不是写出一个自己读不回来的文件",
+        assertThrows("超出 cell 预算的捕获载荷必须在写出该 cell 的途中拒绝，不得产出可读回的成品文件",
             BlueprintTooLargeException.class,
             () -> QzbpCodec.write(exceeds, new ByteArrayOutputStream(), shared));
     }
