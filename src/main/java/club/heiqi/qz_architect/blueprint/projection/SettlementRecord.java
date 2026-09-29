@@ -10,7 +10,11 @@ import java.util.Objects;
  */
 public final class SettlementRecord {
 
-    /** 来源适配器 ID、其契约代与写入时的有效目标代；存档原样保存，不以新规则重解释。 */
+    /**
+     * 来源适配器 ID、其契约代与写入时的有效目标代；存档原样保存，不以新规则重解释。
+     *
+     * <p>契约代以适配器声明的契约版本字符串保存（不同适配器的版本形如 "none"、"1.2"），只做相等比较。</p>
+     */
     public static final class Origin {
         private final String adapterId;
         private final String contract;

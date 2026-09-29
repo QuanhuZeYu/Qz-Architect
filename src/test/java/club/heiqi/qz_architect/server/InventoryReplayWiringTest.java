@@ -82,11 +82,49 @@ public class InventoryReplayWiringTest {
         Method lock = ServerProjectionRegistry.class.getDeclaredMethod("lockClosing",
             Projection.class, String.class, long.class);
         lock.setAccessible(true);
-        lock.invoke(null, projection, OWNER, Long.valueOf(7L));
+        assertEquals(Boolean.TRUE, lock.invoke(null, projection, OWNER, Long.valueOf(7L)));
 
         assertEquals(ProjectionState.CLOSING, projection.getState());
         assertEquals(Long.valueOf(10L), projection.getClosingOpeningBalance().get(ITEM));
         assertTrue(projection.getInventoryLedger().pendingSettlements(3L).isEmpty());
+    }
+
+    @Test
+    public void closingIsNotFrozenWhenTheReplayCannotCreditItsReturns() throws Exception {
+        Projection projection = projection(4L, Long.MAX_VALUE - 4L);
+        PersistentInventoryLedger ledger = projection.getInventoryLedger();
+        ledger.reserve(TransferKey.of("d"), InventoryAction.DELIVERY, 4L, ITEM, ORIGIN);
+        ledger.beginAttempt(TransferKey.of("d"));
+        ledger.recordNoEffect(TransferKey.of("d"), 4L);
+        projection.getBuffer().deposit(ITEM, 8L);
+        ProjectionState before = projection.getState();
+
+        Method lock = ServerProjectionRegistry.class.getDeclaredMethod("lockClosing",
+            Projection.class, String.class, long.class);
+        lock.setAccessible(true);
+
+        // 返还入账溢出：不能冻结一份永远存不下来的 CLOSING，调用方据此回报存储不可用。
+        assertEquals(Boolean.FALSE, lock.invoke(null, projection, OWNER, Long.valueOf(8L)));
+        assertEquals(before, projection.getState());
+        assertTrue(projection.getClosingOpeningBalance().isEmpty());
+        assertEquals(Long.MAX_VALUE, projection.getBuffer().amountOf(ITEM));
+    }
+
+    @Test
+    public void closingKeepsTheArchiveWhileAnEffectIsStillUnknown() throws Exception {
+        Projection projection = projection(5L, 10L);
+        PersistentInventoryLedger ledger = projection.getInventoryLedger();
+        ledger.reserve(TransferKey.of("e"), InventoryAction.DELIVERY, 4L, ITEM, ORIGIN);
+        ledger.beginAttempt(TransferKey.of("e"));
+        ledger.markUnknown(TransferKey.of("e"), 4L, "timeout");
+
+        Method retains = ServerProjectionRegistry.class.getDeclaredMethod("retainsUnresolvedTransfers",
+            Projection.class);
+        retains.setAccessible(true);
+        assertEquals("删档会丢掉已扣款、效果未知的责任", Boolean.TRUE, retains.invoke(null, projection));
+
+        ledger.resolveUnknownDelivered(TransferKey.of("e"), 4L);
+        assertEquals(Boolean.FALSE, retains.invoke(null, projection));
     }
 
     private static ServerProjectionRegistry registry(File directory) throws Exception {

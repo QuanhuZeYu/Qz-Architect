@@ -1471,8 +1471,12 @@ public final class ServerProjectionRegistry {
         PendingTakeover takeover = new PendingTakeover(
             () -> finishClosing(player, projection, request, sink),
             () -> {
-                lockClosing(projection, recipient, request.getRequestId());
-                persist(projection, "停机保存已受理的终结责任");
+                if (lockClosing(projection, recipient, request.getRequestId())) {
+                    persist(projection, "停机保存已受理的终结责任");
+                } else {
+                    QzArchitect.LOG.error("Projection " + id + " could not freeze its accepted cancellation during"
+                        + " server stop because its inventory responsibility could not be replayed");
+                }
             });
         if (!abortInFlight(projection, takeover)) return;
         finishClosing(player, projection, request, sink);
@@ -1522,8 +1526,11 @@ public final class ServerProjectionRegistry {
                 cursor.getDimensions().getSizeZ());
             final long requestId = request.getRequestId();
             final RunIdentity identity = new RunIdentity(EPOCH, id, Operation.REMOVE.getCode(), allocateAttempt());
+            if (!lockClosing(projection, ownerIdOf(player), requestId)) {
+                receiptQuietly(sink, operationReceipt(Operation.REMOVE, Status.SERVER_STORAGE_UNAVAILABLE, id));
+                return;
+            }
             projection.setLastRemoveRequestId(requestId);
-            lockClosing(projection, ownerIdOf(player), requestId);
             if (!persist(projection, "受理 REMOVE 并冻结 CLOSING 责任")) {
                 receiptQuietly(sink, operationReceipt(Operation.REMOVE, Status.SERVER_STORAGE_UNAVAILABLE, id));
                 return;
@@ -1564,6 +1571,9 @@ public final class ServerProjectionRegistry {
             Status scope = scopeFailure(player, projection.getDimension());
             status = scope != null ? scope : BalanceSettlement.deliver(player, projection,
                 target -> persist(target, "保存 REMOVE 交付结果"));
+            if (status == Status.SUCCESS && retainsUnresolvedTransfers(projection)) {
+                status = Status.STATE_NOT_ALLOWED;
+            }
             if (status == Status.SUCCESS) {
                 cancelBudget(id);
                 forgetSupplies(id);
@@ -1596,10 +1606,12 @@ public final class ServerProjectionRegistry {
         boolean deletionOnly = projection.getState() == ProjectionState.CLOSING
             && projection.getBuffer().isEmpty() && !dirtyProjections.contains(Long.valueOf(id))
             && !storageFailures.containsKey(Long.valueOf(id));
-        lockClosing(projection, recipient, request.getRequestId());
+        boolean locked = lockClosing(projection, recipient, request.getRequestId());
         // 每次主动重试先保存当前剩余责任；交付后保存失败不能回补已扣 B。
         Status status;
-        if (deletionOnly) {
+        if (!locked) {
+            status = Status.SERVER_STORAGE_UNAVAILABLE;
+        } else if (deletionOnly) {
             status = Status.SUCCESS;
         } else if (scopeFailure(player, projection.getDimension()) != null) {
             status = persist(projection, "保存等待取消者返回的终结责任")
@@ -1607,6 +1619,9 @@ public final class ServerProjectionRegistry {
         } else {
             status = BalanceSettlement.deliver(player, projection,
                 target -> persist(target, "保存终结责任与交付结果"));
+        }
+        if (status == Status.SUCCESS && retainsUnresolvedTransfers(projection)) {
+            status = Status.STATE_NOT_ALLOWED;
         }
         if (status == Status.SUCCESS) {
             if (ProjectionStore.delete(worldDirectory, id)) {
@@ -1626,11 +1641,23 @@ public final class ServerProjectionRegistry {
         receiptQuietly(sink, Receipt.settled(Operation.CANCEL, id, outcome, observations.tick()));
     }
 
-    /** 只在 R1-D 收敛后冻结最终责任；正常终结与停机共用，不在这里向玩家发物。 */
-    private static void lockClosing(Projection projection, String recipient, long requestId) {
-        if (projection.getState() == ProjectionState.CLOSING) return;
+    /**
+     * 只在 R1-D 收敛后冻结最终责任；正常终结与停机共用，不在这里向玩家发物。
+     *
+     * @return false 表示库存责任重放失败而没有冻结：带着未入账返还的 CLOSING 永远写不进存档，
+     *         调用方必须按存储不可用回报，不能继续交付或删档
+     */
+    private static boolean lockClosing(Projection projection, String recipient, long requestId) {
+        if (projection.getState() == ProjectionState.CLOSING) return true;
         // 期初余额冻结的是重放后的 B：未尝试的扣款撤回、返还入账之后再冻结，未知责任保持 SETTLING。
-        replayInventory(projection);
+        try {
+            InventoryRecovery.replay(projection,
+                projection.getInventoryLedger().pendingSettlements(projection.getId()));
+        } catch (RuntimeException failure) {
+            QzArchitect.LOG.error("Could not replay the inventory responsibility of projection "
+                + projection.getId() + " before closing it; the closing is not frozen", failure);
+            return false;
+        }
         Map<MaterialIdentity, Long> opening = new LinkedHashMap<MaterialIdentity, Long>();
         for (MaterialBuffer.Entry entry : projection.getBuffer().entries()) {
             opening.put(entry.getKey(), Long.valueOf(entry.getAmount()));
@@ -1638,13 +1665,28 @@ public final class ServerProjectionRegistry {
         projection.setClosing(recipient, requestId, opening);
         projection.setState(ProjectionState.CLOSING);
         projection.setProgress(0L, 0L);
+        return true;
+    }
+
+    /**
+     * 终结删档前的守卫：仍有已扣款、效果未证明的责任（SETTLING）时保留存档与 CLOSING。
+     *
+     * <p>删档会让这份持久责任连同存档一起消失，之后再无处解决或追溯；因此交付完成也只回报
+     * {@link Status#STATE_NOT_ALLOWED}，等责任被证明后由下一次终结请求删档。</p>
+     */
+    private static boolean retainsUnresolvedTransfers(Projection projection) {
+        if (!projection.getInventoryLedger().hasUnresolvedTransfers()) return false;
+        QzArchitect.LOG.warn("Projection " + projection.getId() + " keeps its archive while closing: an inventory"
+            + " transfer is still unresolved");
+        return true;
     }
 
     /**
      * 重放库存责任（{@link InventoryRecovery}）；调用时不得有生产者持有这些责任。
      *
-     * <p>重放失败（如入账溢出）只记录，不阻断装载或终结：存档仍是重放前的状态，下次重放幂等地再来；
-     * 未重放完的 CLOSING 会被存档写侧拒绝，不会带着不完整的责任落盘。</p>
+     * <p>重放失败（如入账溢出）只记录，不阻断装载或接管。失败前已收敛的条目（RESERVED 撤回、ATTEMPTING
+     * 转未知）留在内存里，它们仍是合法状态，之后任何一次落盘都会带上；只有返还尚未入账，下次重放幂等地再来。
+     * 终结走 {@link #lockClosing} 自己的重放，失败即不冻结。</p>
      *
      * @return 是否改动了责任账或容器
      */

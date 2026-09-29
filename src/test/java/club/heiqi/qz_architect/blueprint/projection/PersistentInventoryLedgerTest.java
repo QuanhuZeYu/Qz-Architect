@@ -146,4 +146,82 @@ public class PersistentInventoryLedgerTest {
         assertEquals(receipt.getChargedAmounts(), receipt.getRefundedAmounts());
         assertNotSame(receipt.getChargedAmounts(), receipt.getRefundedAmounts());
     }
+
+    @Test
+    public void reservingAKeyThatAlreadyLeftReservedIsRejectedWithoutCharging() {
+        Projection projection = projectionWith(10L);
+        PersistentInventoryLedger ledger = projection.getInventoryLedger();
+        ledger.reserve(KEY, InventoryAction.DELIVERY, 4L, CHEST_ITEM, ORIGIN);
+        assertTrue(ledger.recover(KEY));
+        assertEquals(6L, projection.getBuffer().amountOf(CHEST_ITEM));
+
+        // 已撤回的键再以同条款登记：不能答成"已扣款待续"，否则生产者会在未扣款时写世界。
+        assertThrows(IllegalStateException.class,
+            () -> ledger.reserve(KEY, InventoryAction.DELIVERY, 4L, CHEST_ITEM, ORIGIN));
+        assertEquals(6L, projection.getBuffer().amountOf(CHEST_ITEM));
+
+        TransferKey attempting = TransferKey.of("unit-12/slot-4");
+        ledger.reserve(attempting, InventoryAction.DELIVERY, 2L, CHEST_ITEM, ORIGIN);
+        ledger.beginAttempt(attempting);
+        assertThrows(IllegalStateException.class,
+            () -> ledger.reserve(attempting, InventoryAction.DELIVERY, 2L, CHEST_ITEM, ORIGIN));
+        assertEquals(4L, projection.getBuffer().amountOf(CHEST_ITEM));
+    }
+
+    @Test
+    public void unresolvedTransfersStayVisibleUntilTheirEffectIsProven() {
+        Projection projection = projectionWith(10L);
+        PersistentInventoryLedger ledger = projection.getInventoryLedger();
+        assertFalse(ledger.hasUnresolvedTransfers());
+        ledger.reserve(KEY, InventoryAction.DELIVERY, 4L, CHEST_ITEM, ORIGIN);
+        ledger.beginAttempt(KEY);
+        ledger.markUnknown(KEY, 4L, "timeout");
+        assertTrue("未知效果仍是持久责任", ledger.hasUnresolvedTransfers());
+        ledger.resolveUnknownNoEffect(KEY, 4L);
+        assertFalse(ledger.hasUnresolvedTransfers());
+    }
+
+    @Test
+    public void creditingReturnsWhileAMaterialCreditIsOpenChangesNothing() {
+        Projection projection = projectionWith(10L);
+        PersistentInventoryLedger ledger = projection.getInventoryLedger();
+        ledger.reserve(KEY, InventoryAction.DELIVERY, 4L, CHEST_ITEM, ORIGIN);
+        ledger.beginAttempt(KEY);
+        ledger.recordNoEffect(KEY, 4L);
+        projection.getBuffer().credit(Collections.singletonMap(CHEST_ITEM, Long.valueOf(1L)));
+
+        assertThrows(IllegalStateException.class, ledger::creditReturns);
+        assertEquals(7L, projection.getBuffer().amountOf(CHEST_ITEM));
+        assertEquals(4L, ledger.reclaims().get(0).unclaimed());
+    }
+
+    @Test
+    public void restoreRejectsCountsThatFitTheChargeButNotTheirState() {
+        // 基线：同一形状的合法记录都能恢复，下面的拒绝只来自逐状态不变量，而不是合计超过扣款。
+        restorable(record(5L, 1L, 0L, 0L, SettlementState.ATTEMPTING, "", 0L, 0L));
+        restorable(record(5L, 1L, 0L, 4L, SettlementState.SETTLING, "timeout", 0L, 0L));
+        restorable(record(5L, 3L, 2L, 0L, SettlementState.SETTLED, "", 2L, 2L));
+        restorable(record(5L, 0L, 5L, 0L, SettlementState.CANCELLED, "", 5L, 0L));
+
+        rejected(record(5L, 1L, 0L, 2L, SettlementState.SETTLING, "timeout", 0L, 0L));
+        rejected(record(5L, 1L, 4L, 0L, SettlementState.CANCELLED, "", 4L, 0L));
+        rejected(record(5L, 3L, 2L, 0L, SettlementState.SETTLED, "", 1L, 1L));
+        rejected(record(5L, 1L, 0L, 4L, SettlementState.SETTLING, "", 0L, 0L));
+        rejected(record(5L, 1L, 0L, 0L, SettlementState.ATTEMPTING, "timeout", 0L, 0L));
+        rejected(record(5L, 0L, 5L, 0L, SettlementState.CANCELLED, "timeout", 5L, 0L));
+    }
+
+    private static SettlementRecord record(long charged, long delivered, long noEffect, long unknown,
+        SettlementState state, String cause, long returned, long unclaimed) {
+        return new SettlementRecord(9L, KEY, InventoryAction.DELIVERY, CHEST_ITEM, ORIGIN, charged, delivered,
+            noEffect, unknown, state, cause, returned, unclaimed);
+    }
+
+    private static void restorable(SettlementRecord record) {
+        projectionWith(0L).getInventoryLedger().restore(record);
+    }
+
+    private static void rejected(SettlementRecord record) {
+        assertThrows(IllegalArgumentException.class, () -> projectionWith(0L).getInventoryLedger().restore(record));
+    }
 }

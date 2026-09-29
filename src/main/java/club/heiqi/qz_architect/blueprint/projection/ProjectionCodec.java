@@ -142,8 +142,8 @@ public final class ProjectionCodec {
         }
         try {
             return decodeBody(input);
-        } catch (IllegalArgumentException failure) {
-            // 所有模型守卫失败都是文件损坏，统一交给存储层隔离，不能漏成半份投影。
+        } catch (IllegalArgumentException | ArithmeticException failure) {
+            // 所有模型守卫失败（含计数合计溢出）都是文件损坏，统一交给存储层隔离，不能漏成半份投影。
             throw new IOException("Invalid projection field", failure);
         }
     }

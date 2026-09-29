@@ -83,7 +83,8 @@ public final class MaterialBuffer {
         return receipt;
     }
 
-    private void requireNoPendingCredit() {
+    /** 包内可见：库存责任账入账返还前先显式检查，而不是依赖第一次写入抛出。 */
+    void requireNoPendingCredit() {
         if (pendingCredit != null) {
             throw new IllegalStateException("Material credit must settle before another mutation");
         }

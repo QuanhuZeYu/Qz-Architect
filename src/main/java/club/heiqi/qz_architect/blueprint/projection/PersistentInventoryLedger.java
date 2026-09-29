@@ -46,9 +46,11 @@ public final class PersistentInventoryLedger {
     /**
      * 从 B 扣款并登记一条 DELIVERY 责任。
      *
-     * @return true 表示本次新扣款；false 表示同键同条款的重放，没有任何改动
+     * @return true 表示本次新扣款；false 表示同键同条款、且仍为 RESERVED 的重放——扣款仍在、没有任何改动，
+     *         可以继续 {@link #beginAttempt}
      * @throws IllegalArgumentException 动作不是 DELIVERY、数量非正、文本超出存档预算，或同键条款不同
-     * @throws IllegalStateException    B 的未预留余额不足，或责任条数已满；均零改动
+     * @throws IllegalStateException    B 的未预留余额不足、责任条数已满，或该键已离开 RESERVED（尝试中、
+     *                                  未知或已终结——已撤回的键不能被答成"已扣款待续"）；均零改动
      */
     public boolean reserve(TransferKey key, InventoryAction action, long count, MaterialIdentity identity,
         SettlementRecord.Origin origin) {
@@ -64,6 +66,10 @@ public final class PersistentInventoryLedger {
         if (existing != null) {
             if (existing.action == action && existing.transfer.chargedCount() == count
                 && existing.identity.equals(identity) && existing.origin.equals(origin)) {
+                if (existing.transfer.settlementState() != SettlementState.RESERVED) {
+                    throw new IllegalStateException("Transfer key " + key + " already left RESERVED: "
+                        + existing.transfer.settlementState());
+                }
                 return false;
             }
             throw new IllegalArgumentException("Transfer key " + key + " was already charged with other terms");
@@ -136,6 +142,7 @@ public final class PersistentInventoryLedger {
      * @return 是否有返还入账
      */
     public boolean creditReturns() {
+        buffer.requireNoPendingCredit();
         Map<MaterialIdentity, Long> after = new LinkedHashMap<MaterialIdentity, Long>();
         for (Entry entry : entries.values()) {
             if (entry.unclaimedReturn == 0L) continue;
@@ -211,6 +218,14 @@ public final class PersistentInventoryLedger {
         return total;
     }
 
+    /** 是否还有尚未证明效果的责任（未尝试、尝试中或未知）；带着它们删档会丢掉已扣款的持久责任。 */
+    public boolean hasUnresolvedTransfers() {
+        for (Entry entry : entries.values()) {
+            if (!entry.transfer.isResolved()) return true;
+        }
+        return false;
+    }
+
     /** 是否还有必须先重放才能冻结终结责任的条目：未尝试、尝试中或返还未入账。 */
     boolean requiresReplay() {
         for (Entry entry : entries.values()) {
@@ -278,6 +293,12 @@ public final class PersistentInventoryLedger {
             record.deliveredCount(), record.noEffectCount(), record.unknownCount(), record.state());
         if (record.state() == SettlementState.SETTLING && record.cause().isEmpty()) {
             throw new IllegalArgumentException("Unknown effect needs a cause");
+        }
+        // 原因只在转入未知时写下；从未进入 SETTLING 的状态带原因即为篡改。
+        boolean neverUnknown = record.state() == SettlementState.RESERVED
+            || record.state() == SettlementState.ATTEMPTING || record.state() == SettlementState.CANCELLED;
+        if (neverUnknown && !record.cause().isEmpty()) {
+            throw new IllegalArgumentException("Only an unknown effect carries a cause");
         }
         long expectedReturn = transfer.isResolved() ? transfer.noEffectCount() : 0L;
         if (record.returnAmount() != expectedReturn
