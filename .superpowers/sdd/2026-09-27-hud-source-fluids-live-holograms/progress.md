@@ -165,3 +165,6 @@
   - 目标端「已有蓝图中的可识别非源流体派生为忽略」（设计 §5.2）目前仍是 UNSUPPORTED → 整代预算失败：这是 loud failure 而非静默 free，属有意保留；容器 = 任务 11（MinecraftFluidPlacementAdapter / 放置桥单一匹配入口）。
   - 上述三个提交的文件集互不相交，完整 build 在全部改动同时存在时通过；未对每个提交单独复跑构建。
 - `VanillaCoverageTest` 覆盖表按流体语义更新（源 = SUPPORTED；非源 = UNSUPPORTED 且诊断含「非源原版流体」），属增量二的测试面。
+
+- 红证据（全息门禁）：把 CellGhostMeshCompiler 临时还原为门禁前版本（`git show a979e45:<path>` 写入，随后 `git checkout --` 恢复）→ `GhostMeshTest > ignoredPositionsAreNotRenderedAsGhosts FAILED`，`5 tests completed, 1 failed`；恢复后筛选复跑 BUILD SUCCESSFUL。
+- 提交态验证：a7b5099 与 11ccc86 之后再复跑 integration.minecraft.*、server.*、blueprint.*、client.* → BUILD SUCCESSFUL；`git diff --check` 干净、工作树干净。
