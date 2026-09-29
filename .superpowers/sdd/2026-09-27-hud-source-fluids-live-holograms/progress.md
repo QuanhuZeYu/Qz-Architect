@@ -410,3 +410,13 @@ void ProjectionSubscription.invalidate(InvalidationReason reason);
   - `reclaims()` 仍只列无效果返还，不列合法返回物（二者身份不同，混列会重键）；显示消费者随任务 13/14 定。
 - 承接债务（任务 12）：CLOSING 冻结期初余额之后才入账的合法返回物同样会超过期初（与任务 10 债务同源）；每次尝试的转移键代；SETTLING 解决路径。
 - 最终汇报需请用户确认：流体单位契约「一源方块 = 1000 单位」。
+
+### 任务 11 评审（独立评审 b8514fb；修复提交 ffcce4c）
+
+- 评审结论：无阻断；重要 1 条、次要 3 条、测试缺口若干，均对照源码核实。
+  - 重要 1（REMOVE 遇非源液体硬失败）：属实——REMOVE 的 `slot()` 不经有效目标准备，`probeTarget` 对流动/下落液体目标抛 IAE，被移除循环的 `catch` 转为 `failAt`，与 spec §8「忽略位置不清理已有方块」冲突。修复：`probeTarget`（未经准备的探测入口）对非源液体目标答「不匹配」，移除循环据此跳过；`matches` 与写前比较仍严格拒绝。
+  - 次要 2（写前落盘只捕获 RuntimeException）：属实，改为与桥同口径捕获 `RuntimeException | LinkageError | StackOverflowError`，按证明无效果结算。
+  - 次要 3（VERIFY 单成员异常中断整段）：属实，`PlacementVerification` 对单成员观察异常记为该成员不一致；缺绑定仍 ISE（结构错误，不是观察失败）。未在 `bind` 处校验目标可比较——核心 `bind` 无从解释液体，准备阶段已排除，VERIFY 兜底即可。
+  - 次要 4（flowing_* 0 级源计价缺口）：属实，计价分支按静止流体 id 接受 `flowing_water`/`flowing_lava` 的 0 级；`VanillaCoverageTest` 把 flowing_* 从「无物品边界」移到流体分支（非 0 级仍须显式拒绝并说明原因）。
+  - 测试缺口：补 MAY_HAVE_CHANGED 非异常拒绝 → SETTLING（原因 `world-write-rejected`）、写前落盘抛 Error、返还推迟留账、未落盘尝试后账本已终结、重启后 SETTLING → `resolveUnknownDelivered` 合法返回物只形成一次；删去 `BUCKET_UNITS` 自证断言。REMOVE 回归以桥契约测试覆盖（`probeTarget` 答 false 时移除循环的跳过路径已由既有 `removalRetriesUnloadedCellAndPreservesMismatchedWorld` 覆盖）。
+- 证据：红——4 个新测试失败（NoClassDefFoundError 穿透、2 处 IAE、flowing_water 计价 UNSUPPORTED）；首次完整 build 暴露 `VanillaCoverageTest` 旧边界断言，按新语义调整；绿——筛选 6 类 101 测试 0 失败；`gradlew.bat build --no-daemon` 1211 测试 0 失败 3 跳过；`git diff --check` 通过。
