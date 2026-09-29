@@ -219,3 +219,5 @@
 4. 版本约束（断言级）：QZBP `FORMAT_VERSION=3`、捕获 `VERSION=2`、放置 `VERSION=0` 三处常量不得改动；连接代与规则代只用于写入消息与客户端缓存键、丢弃过期增量，**不另造兼容版本**。
 
 注意：三个测试类一旦引用尚不存在的类型（`CapabilityManifest`/`CapabilityNegotiation`/`ProjectionSubscription`/`ConnectionEpoch`），必须先建最小类型骨架再写字面量无关的断言，使红证据是**断言失败**而非编译失败；每个新类型在同一提交内必须有生产消费者，无消费者不建。
+
+- 第 28 轮整体验证（分支最新绿证据点）：`HEAD 880d83a`、工作树干净下 `gradlew build` EXIT=0（BUILD SUCCESSFUL in 33s，含 checkstyle）；随后 `gradlew test --rerun-tasks` EXIT=0（BUILD SUCCESSFUL in 49s）。说明：本仓 Gradle 仅在**有失败**时打印 `N tests completed, M failed`，无该行 + EXIT=0 即全部通过；`--rerun-tasks` 保证测试任务真的重新执行而非 UP-TO-DATE。
