@@ -113,12 +113,27 @@ public class VanillaCoverageTest {
                     decided(id, price);
                     // 无普通物品的身份是显式材料边界；其余有效夹具不能以任意拒绝掩盖缺实现。
                     String name = id.getPath();
-                    boolean noItem = name.equals("air") || name.equals("water") || name.equals("flowing_water")
-                        || name.equals("lava") || name.equals("flowing_lava") || name.equals("fire")
+                    boolean fluid = name.equals("water") || name.equals("lava");
+                    boolean noItem = name.equals("air") || name.equals("flowing_water")
+                        || name.equals("flowing_lava") || name.equals("fire")
                         || name.equals("portal") || name.equals("end_portal");
-                    assertEquals("材料结论: " + id + ":" + meta,
-                        noItem ? ConversionResult.Kind.UNSUPPORTED : ConversionResult.Kind.SUPPORTED, price.kind());
-                    if (noItem) assertTrue(price.diagnostic().contains("没有普通安装物品"));
+                    if (fluid) {
+                        // 原版水/岩浆只有可证明的源（低 3 位 0 且无下落位）按流体单位供料；
+                        // 其余 metadata 必须显式拒绝并说明非源原因，绝不静默 SUPPORTED。
+                        if (meta == 0) {
+                            assertEquals("源流体必须按单位供料: " + id + ":" + meta,
+                                ConversionResult.Kind.SUPPORTED, price.kind());
+                        } else {
+                            assertEquals("非源流体必须显式拒绝: " + id + ":" + meta,
+                                ConversionResult.Kind.UNSUPPORTED, price.kind());
+                            assertTrue("非源流体拒绝必须说明原因: " + id + ":" + meta,
+                                price.diagnostic().contains("非源原版流体"));
+                        }
+                    } else {
+                        assertEquals("材料结论: " + id + ":" + meta,
+                            noItem ? ConversionResult.Kind.UNSUPPORTED : ConversionResult.Kind.SUPPORTED, price.kind());
+                        if (noItem) assertTrue(price.diagnostic().contains("没有普通安装物品"));
+                    }
                     definition.classify().isContainer(captured, restored.value());
                 }
             }
