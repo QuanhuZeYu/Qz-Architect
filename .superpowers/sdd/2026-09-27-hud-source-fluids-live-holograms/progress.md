@@ -230,3 +230,23 @@
 - 取证：全仓**没有任何 `ContentMigration` 的生产实现**（grep `migrate` 仅命中该接口、上述编排、以及 `MinecraftTileEntityDataAdapterTest` 里的 `MigratingCodec`——那是 TE NBT 的编解码测试替身，与 `ContentMigration` 无关）。
 - 判定：在候选迁移为空的前提下，把 `migrate(...)` 接进 `TransformedPlacementCursor.get` 只会得到 `unclaimed()`，**没有任何可观察行为**，因此「只有先迁移后变换才正确」的红用例**当前不可构造**；为了让一行代码被调用而新建一个迁移候选，属于投机接缝（违反「无消费者不建」）。按上一轮固化的止损规则：**不改生产代码**，遗留项就此关闭并转为条件触发项。
 - 条件触发项（有真实需求时执行）：当出现**真实的语义迁移候选**（例如旧版本蓝图 schema 升级、异种 schema 的显式折算）时，在 `TransformedPlacementCursor.get` 的「读源内容之后、变换之前」插入 `stateAdapter.migrate(sourceContent, origin, target, candidates)`：`SUPPORTED`/`LOSSY` 继续原流程（LOSSY 是否可执行由上层策略决定，见 `ContentMigration.isExecutable`），`FAILED`/不支持保留 cause 走既有诊断路径，`UNCLAIMED` 视为「无迁移」继续原流程；并同步扩展 `LegacyBlockStateAdapterTest` 的未知 schema 语义（不得被迁移拯救）。
+
+## 任务 9 原文固化（第 39 轮，逐字摘自计划 277-303 行；下一窗口无需再读文档）
+
+**文件**：修改 `blueprint/adapter/RuleSnapshot.java`、`ContributionRegistry.java`、`network/BlueprintPlacementProtocol.java`、`BlueprintPlacementNetwork.java`；**新建** `network/CapabilityManifest.java`、`CapabilityNegotiation.java`、`ProjectionSubscription.java`、`ConnectionEpoch.java`；修改 `server/ServerProjectionRegistry.java`、`ProjectionStore.java`；**新建** `src/test/java/club/heiqi/qz_architect/network/CapabilityNegotiationTest.java`、`ProjectionAuthorizationTest.java`、`ProjectionSubscriptionTest.java`。
+
+**接口（逐字）**：
+~~~java
+CapabilityManifest serverCapabilities(EnvironmentManifest environment, RuleSnapshot snapshot);
+CapabilityNegotiation.Result negotiate(CapabilityManifest client, CapabilityManifest server);
+ProjectionSubscription authorize(EntityPlayerMP player, long projectionId, View view, ConnectionEpoch epoch);
+void ProjectionSubscription.invalidate(InvalidationReason reason);
+~~~
+
+**步骤 1**：普通客户端不能请求未授权投影、内容或库存；规则代、维度、玩家权限、重连和策略变化会让订阅失效；旧 connection epoch 的回包不能覆盖新观察。
+**步骤 2**：能力声明缺失、契约版本不匹配、视距裁剪外和跨维度请求均被服务端拒绝并保留诊断。
+**步骤 3**：只公开声明支持的 schema、模型、流体容器、观察粒度和协议能力；服务端以玩家、维度、投影状态、视距和权限生成授权闭包。
+**步骤 4**：把连接代和规则代写入网络消息与客户端缓存键；捕获/放置协议版本常量保持规定值；消息的业务代用于丢弃过期增量，不另造兼容版本。
+**步骤 5**：运行筛选测试、完整 build、diff --check；提交信息：`功能：建立能力协商与投影授权`。
+
+**分层裁决（父代理给出，实施时必须遵守）**：`CapabilityManifest`/`CapabilityNegotiation`/`ConnectionEpoch` 必须是**平台无关的值类型**（可序列化、无 `net.minecraft*` 依赖），`EntityPlayerMP`/`View` 出现在 `authorize(...)` 签名里，说明该方法是**服务端胶水层**的职责（放 `server/**` 或网络握手处），不得把平台类型下沉进核心值类型；`CapabilityManifest.serverCapabilities(EnvironmentManifest, RuleSnapshot)` 只声明协议能力与观察粒度，不复制 `EnvironmentManifest`/`RuleSnapshot` 已有信息。
