@@ -337,6 +337,25 @@ public final class BlueprintPlacementNetwork {
         }
     }
 
+    /** 客户端会话代号：重连/换世界后，上一会话排队进主线程的入站任务必须作废。 */
+    private static final SessionEpochs clientSession = new SessionEpochs();
+    /** 服务端会话代号：同一进程内 integrated server 与客户端各自独立。 */
+    private static final SessionEpochs serverSession = new SessionEpochs();
+
+    private static SessionEpochs sessions(NetSide side) {
+        return side == NetSide.SERVER ? serverSession : clientSession;
+    }
+
+    /**
+     * 会话换代：由连接生命周期（换世界、断线、玩家登出/登入）调用。
+     *
+     * <p>上游 {@code NetReceiveContext} 不提供会话标识，所以换代只能由业务仓显式推进；
+     * 换代之后，上一会话排队进主线程的任务在<b>执行前</b>被丢弃，不会污染新会话的观察水位。</p>
+     */
+    public static void advanceClientSession() {
+        clientSession.advance();
+    }
+
     private static void handleInbound(NetMessage message, NetReceiveContext context) {
         if (message == null || context == null || !message.getContentType().isBinary()) {
             QzArchitect.LOG.warn("Discarding non-binary Architect projection message");
@@ -345,10 +364,16 @@ public final class BlueprintPlacementNetwork {
         final byte[] frame = message.getBody().getBytes();
         final NetSide side = context.getSide();
         final Object sender = context.getSenderPlayer();
+        final SessionEpochs epochs = sessions(side);
+        final ConnectionEpoch session = epochs.current();
         context.runOnMainThread(new Runnable() {
 
             @Override
             public void run() {
+                if (!epochs.isCurrent(session)) {
+                    QzArchitect.LOG.warn("Discarding inbound frame queued by a previous session");
+                    return;
+                }
                 dispatchOnMainThread(frame, side, sender);
             }
         });
@@ -360,10 +385,15 @@ public final class BlueprintPlacementNetwork {
         }
         final byte[] payload = message.getPayload();
         final int sequence = message.getSequence();
+        final SessionEpochs epochs = sessions(context.getSide());
+        final ConnectionEpoch session = epochs.current();
         context.runOnMainThread(new Runnable() {
 
             @Override
             public void run() {
+                if (!epochs.isCurrent(session)) {
+                    return;
+                }
                 dispatchProgress(payload, sequence);
             }
         });

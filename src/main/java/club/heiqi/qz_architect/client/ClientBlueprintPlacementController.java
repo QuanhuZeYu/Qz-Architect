@@ -1302,6 +1302,7 @@ public final class ClientBlueprintPlacementController {
         }
         if (progressWorld != null && progressWorld != minecraft.theWorld) {
             progressState.clear();
+            BlueprintPlacementNetwork.advanceClientSession();
             currentProjectionId = 0L;
         }
         // **先采纳、再改任何 UI 缓存与操作目标**：状态类会拒绝迟到的旧清单，而当前目标与 select 目标
@@ -1497,6 +1498,8 @@ public final class ClientBlueprintPlacementController {
         if (minecraft.theWorld == null || minecraft.thePlayer == null
             || (progressWorld != null && minecraft.theWorld != progressWorld)) {
             progressState.clear();
+            // 会话换代：上一会话排队进主线程的入站任务在执行前被丢弃，不会污染新会话的观察水位。
+            BlueprintPlacementNetwork.advanceClientSession();
             currentProjectionId = 0L;
             progressWorld = null;
             setIfChanged(buildProgressStage, "");
