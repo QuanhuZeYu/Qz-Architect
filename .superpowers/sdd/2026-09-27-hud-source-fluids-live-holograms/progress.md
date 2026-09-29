@@ -205,3 +205,6 @@
   - ④门禁同口径已复核：`TransformedPlacementCursor.get:86-89`（非 OBSERVED → `unsupported`）与 `CellGhostMeshCompiler:62-65`（非 OBSERVED → 不入网格）判据一致；`isEmpty:75-77` 对非 OBSERVED 恒 false（不清理、不覆盖）。
   - ⑤物化器按 `getStage()` 的 `ignored`/`unobserved` 分流与设计 66/67 行一致，且由既有 `LegacyBlockStateAdapterTest`（设计 66 位置标记）与我新增用例（设计 67 忽略不显示）双向锁定；`f512e13` 的红证据因果见该提交说明与台账红证据条目。
   - 仍未结清：①`f512e13` 提交信息「临时回退四处生产修复后 12 tests completed, 2 failed」的**现场复现**（本轮为静态，未重跑）。
+
+- ①已结清（第 25 轮，**现场复现**）：把四处修复临时还原为修复前版本（`git show cbf92cc:<path>` 写入 `TransformedPlacementCursor`、`TransformedBlueprintMaterializer`、`CaptureRecoveryInspector`、`BlueprintStateCursor`，随后 `git checkout --` 恢复）→ 复跑 `VanillaContentContributorTest` + `LegacyBlockStateAdapterTest`：`12 tests completed, 2 failed`，失败正是 `previewMaterializationKeepsIgnoredPositionsAsUnknownInsteadOfAFakeIdentity` 与 `ignoredPositionWithoutOriginalContentStillYieldsADiagnostic`；回退态下 `LegacyBlockStateAdapterTest` 通过（设计 66 的位置标记未被误删）。结论：`f512e13` 提交信息与台账的红证据描述**完全可复现**。
+- 评审批次五项要点 ①②③④⑤**全部结清**；本批独立评审欠账（原 `ac1852fa` 未交回）以「父代理静态取证 + 现场复现」方式补足，结论已逐条写入本台账。
