@@ -221,3 +221,5 @@
 注意：三个测试类一旦引用尚不存在的类型（`CapabilityManifest`/`CapabilityNegotiation`/`ProjectionSubscription`/`ConnectionEpoch`），必须先建最小类型骨架再写字面量无关的断言，使红证据是**断言失败**而非编译失败；每个新类型在同一提交内必须有生产消费者，无消费者不建。
 
 - 第 28 轮整体验证（分支最新绿证据点）：`HEAD 880d83a`、工作树干净下 `gradlew build` EXIT=0（BUILD SUCCESSFUL in 33s，含 checkstyle）；随后 `gradlew test --rerun-tasks` EXIT=0（BUILD SUCCESSFUL in 49s）。说明：本仓 Gradle 仅在**有失败**时打印 `N tests completed, M failed`，无该行 + EXIT=0 即全部通过；`--rerun-tasks` 保证测试任务真的重新执行而非 UP-TO-DATE。
+
+- 第 32 轮处置：窄边界委派 `94b5e5c5`（迁移先于变换接线，任务书限 8 步、要求找不到红用例即如实报告）连续 3 轮 running、**零文件产出**，已中断。结论：该子代理通道在本会话内不可用（此前 `77c4e57d` 5 轮零产出、`ac1852fa` 8 轮零结论）。**「迁移先于变换」改由后续窗口内联实施**，锚点已在上方固化（`ContentMigration.java:14` 接口 / `MinecraftContentRules.java:45` 生产实现且全仓无调用者 / 插入点 `TransformedPlacementCursor.get` 读源内容之后变换之前），止损规则：若无法构造「只有先迁移后变换才正确」的红用例，则不改生产代码，改为在台账登记「迁移顺序无法在当前用例集下证伪」并转任务 9。
