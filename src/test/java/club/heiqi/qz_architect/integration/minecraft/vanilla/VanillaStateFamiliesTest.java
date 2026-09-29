@@ -1,8 +1,10 @@
 package club.heiqi.qz_architect.integration.minecraft.vanilla;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertTrue;
 import org.junit.Test;
 import club.heiqi.qz_architect.blueprint.adapter.ConversionResult;
 import club.heiqi.qz_architect.blueprint.model.BlueprintState;
@@ -71,7 +73,7 @@ public class VanillaStateFamiliesTest {
         reject(rule, "cocoa", 12, OrthogonalTransform.identity());
     }
     @Test public void basicRulesKeepStageLevelAndVariantAndNeverClaimUnknownContent() throws Exception {
-        for (String name : new String[] { "wool", "flowing_water", "fire", "redstone_wire", "leaves" }) {
+        for (String name : new String[] { "wool", "fire", "redstone_wire", "leaves" }) {
             VanillaStateRule rule = BasicStateFamily.ruleFor(id(name));
             assertNotNull(rule);
             expect(rule, name, 13, Y, 13);
@@ -95,6 +97,25 @@ public class VanillaStateFamiliesTest {
             assertEquals(name, ConversionResult.Kind.SUPPORTED,
                 rule.resolve(VanillaBlockStateEncoding.encode(id(name), 0), null).kind());
         }
+    }
+    @Test public void liquidRulesDeclareLevelAndFallingRatherThanRejectingNonZeroMetadata() throws Exception {
+        LiquidStateFamily rule = new LiquidStateFamily();
+        assertTrue(LiquidStateFamily.contains(id("water")));
+        assertTrue(LiquidStateFamily.contains(id("flowing_lava")));
+        assertFalse(LiquidStateFamily.contains(ContentId.parse("mod:acid")));
+        expect(rule, "flowing_water", 13, Y, 13);
+        expect(rule, "lava", 8, Y, 8);
+        BlueprintState flowing = rule.capture(id("water"), 3).value();
+        assertEquals(Integer.valueOf(3), MetadataStateFamily.integer(flowing, "level"));
+        assertEquals(Boolean.FALSE, MetadataStateFamily.bool(flowing, "falling"));
+        assertEquals(3, rule.metadata(flowing));
+        BlueprintState falling = rule.capture(id("flowing_lava"), 11).value();
+        assertEquals(Integer.valueOf(3), MetadataStateFamily.integer(falling, "level"));
+        assertEquals(Boolean.TRUE, MetadataStateFamily.bool(falling, "falling"));
+        assertEquals(11, rule.metadata(falling));
+        assertEquals(club.heiqi.qz_architect.blueprint.model.ConversionResult.Kind.UNSUPPORTED,
+            rule.capture(ContentId.parse("mod:acid"), 0).kind());
+        assertNull(BasicStateFamily.ruleFor(id("water")));
     }
     private static ContentId id(String name) { return ContentId.parse("minecraft:" + name); }
     @Test public void latchedDispenseCannotRecoverItsMissingScheduledAction() throws Exception {

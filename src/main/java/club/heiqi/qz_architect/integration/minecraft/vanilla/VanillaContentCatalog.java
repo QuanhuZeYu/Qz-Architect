@@ -30,6 +30,7 @@ public final class VanillaContentCatalog {
         for (Map.Entry<ContentId, Block> entry : vanilla.entrySet()) {
             if (entry.getValue() == null) throw new IllegalStateException("Vanilla registry is not ready: " + entry.getKey());
             VanillaStateRule rule = BasicStateFamily.ruleFor(entry.getKey());
+            if (LiquidStateFamily.contains(entry.getKey())) rule = new LiquidStateFamily();
             if (AxisShapeFamily.contains(entry.getKey())) rule = new AxisShapeFamily();
             if (DirectionalFamily.contains(entry.getKey())) rule = new DirectionalFamily();
             VanillaStateRule attachment = AttachmentFamily.ruleFor(entry.getKey());

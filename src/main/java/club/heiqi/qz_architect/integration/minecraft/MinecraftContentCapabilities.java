@@ -5,6 +5,7 @@ import club.heiqi.qz_architect.blueprint.adapter.Capability;
 import club.heiqi.qz_architect.blueprint.adapter.ContentTransform;
 import club.heiqi.qz_architect.blueprint.adapter.ContentRelations;
 import club.heiqi.qz_architect.blueprint.adapter.ConversionResult;
+import club.heiqi.qz_architect.blueprint.fluid.FluidSourceObservation;
 import club.heiqi.qz_architect.blueprint.model.BlueprintContent;
 import club.heiqi.qz_architect.blueprint.model.ContentId;
 import club.heiqi.qz_architect.blueprint.model.SchemaRef;
@@ -19,6 +20,7 @@ public final class MinecraftContentCapabilities {
     public static final Capability<ContentRelations> RELATIONS = capability("relations", ContentRelations.class);
     public static final Capability<Cost> COST = capability("cost", Cost.class);
     public static final Capability<Classify> CLASSIFY = capability("classify", Classify.class);
+    public static final Capability<FluidSource> FLUID_SOURCE = capability("fluid_source", FluidSource.class);
 
     @FunctionalInterface public interface Capture {
         ConversionResult<BlueprintContent> capture(MinecraftContentObservation observation) throws IOException;
@@ -31,6 +33,10 @@ public final class MinecraftContentCapabilities {
     }
     @FunctionalInterface public interface Classify {
         boolean isContainer(BlueprintContent content, ResolvedBlockState state) throws IOException;
+    }
+    /** 宿主声明液体能否被证明为源；未声明或无法判定的液体在捕获侧只能被显式忽略。 */
+    @FunctionalInterface public interface FluidSource {
+        FluidSourceObservation observe(MinecraftContentObservation observation) throws IOException;
     }
     private static <T> Capability<T> capability(String name, Class<T> type) {
         return new Capability<T>(ContentId.parse("qz_architect:" + name), type);

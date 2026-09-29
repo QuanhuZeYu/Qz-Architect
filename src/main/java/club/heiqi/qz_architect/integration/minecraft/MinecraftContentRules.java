@@ -11,6 +11,7 @@ import club.heiqi.qz_architect.blueprint.adapter.ContentMigration;
 import club.heiqi.qz_architect.blueprint.adapter.ContentRelations;
 import club.heiqi.qz_architect.blueprint.adapter.ContentTransform;
 import club.heiqi.qz_architect.blueprint.adapter.ConversionResult;
+import club.heiqi.qz_architect.blueprint.fluid.FluidCapturePolicy;
 import club.heiqi.qz_architect.blueprint.adapter.RuleSnapshot;
 import club.heiqi.qz_architect.blueprint.model.BlueprintContent;
 import club.heiqi.qz_architect.blueprint.model.BlueprintState;
@@ -72,7 +73,24 @@ public final class MinecraftContentRules implements PlacementStateResolver {
             bytes = trusted.policy.consumeCellComponentPayloadBytes(bytes, component.size());
             if (MinecraftTileEntityDataAdapter.supports(component)) trusted.adapter.validate(component);
         }
+        if (block.getMaterial() != null && block.getMaterial().isLiquid()) {
+            result = fluidDisposition(id, observation, result);
+        }
         return result;
+    }
+
+    /** 液体在捕获侧只接受可证明的源；流动、下落与无法判定的液体转为显式忽略并保留原始内容。 */
+    private BlueprintContent fluidDisposition(ContentId id, MinecraftContentObservation observation,
+        BlueprintContent captured) throws IOException {
+        RuleSnapshot.Selection<MinecraftContentCapabilities.FluidSource> selection = snapshot.select(
+            MinecraftContentCapabilities.FLUID_SOURCE, id, MinecraftContentCapabilities.OBSERVATION);
+        if (selection.kind() != RuleSnapshot.SelectionKind.SELECTED) {
+            return FluidCapturePolicy.preserveUnprovable(captured, "没有宿主声明该液体的源流体判定能力");
+        }
+        MinecraftContentCapabilities.FluidSource sources = Objects.requireNonNull(
+            selection.implementation(), "fluid source implementation");
+        return FluidCapturePolicy.preserveIfProven(
+            Objects.requireNonNull(sources.observe(observation), "fluid source observation"), captured);
     }
 
     public ResolvedBlockState resolve(BlueprintContent content) throws IOException {

@@ -57,8 +57,8 @@ public final class BasicStateFamily extends MetadataStateFamily {
             + "mycelium waterlily nether_brick nether_brick_fence enchanting_table end_portal end_stone dragon_egg "
             + "redstone_lamp lit_redstone_lamp emerald_ore emerald_block beacon redstone_block "
             + "quartz_ore hardened_clay coal_block packed_ice redstone_ore lit_redstone_ore noteblock");
-        add(result, 0xFFFF, "wool stained_glass stained_glass_pane stained_hardened_clay carpet flowing_water water "
-            + "flowing_lava lava fire redstone_wire leaves light_weighted_pressure_plate heavy_weighted_pressure_plate reeds cactus daylight_detector flower_pot");
+        // 液体由 LiquidStateFamily 声明 level/falling，不再归入「只接受零值」的基础族。
+        add(result, 0xFFFF, "wool stained_glass stained_glass_pane stained_hardened_clay carpet fire redstone_wire leaves light_weighted_pressure_plate heavy_weighted_pressure_plate reeds cactus daylight_detector flower_pot");
         add(result, 0x00FF, "wheat carrots potatoes pumpkin_stem melon_stem farmland snow_layer brewing_stand");
         add(result, 0x003F, "planks monster_egg");
         add(result, 0x3F3F, "sapling");

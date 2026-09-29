@@ -38,11 +38,13 @@ public final class VanillaContentContributor {
         BiFunction<MinecraftRegistryView, MinecraftTileEntityDataAdapter, VanillaContentCatalog> catalogs) {
         registry.register(ID, Arrays.<Capability<?>>asList(MinecraftContentCapabilities.CAPTURE,
             MinecraftContentCapabilities.RESOLVE, MinecraftContentCapabilities.TRANSFORM,
-            MinecraftContentCapabilities.RELATIONS, MinecraftContentCapabilities.COST, MinecraftContentCapabilities.CLASSIFY), () -> {
+            MinecraftContentCapabilities.RELATIONS, MinecraftContentCapabilities.COST, MinecraftContentCapabilities.CLASSIFY,
+            MinecraftContentCapabilities.FLUID_SOURCE), () -> {
                 TrustedComponentServices trusted = services.get();
                 MinecraftRegistryView view = new MinecraftRegistryView();
                 VanillaContentCatalog catalog = catalogs.apply(view, trusted.adapter());
                 String signature = "vanilla-1.7.10-v1:" + view.signature() + ":" + trusted.signature();
+                VanillaFluidSourceAdapter fluidSources = new VanillaFluidSourceAdapter();
                 List<BoundContribution<?>> result = new ArrayList<>();
                 result.add(bound(catalog, signature, MinecraftContentCapabilities.CAPTURE, MinecraftContentCapabilities.OBSERVATION,
                     observation -> capture(catalog.definition(observation.id()), observation.state(), observation.components())));
@@ -61,6 +63,9 @@ public final class VanillaContentContributor {
                     (source, resolved) -> catalog.definition(source.getState().getType()).cost().cost(source, resolved)));
                 result.add(bound(catalog, signature, MinecraftContentCapabilities.CLASSIFY, VanillaBlockStateEncoding.SCHEMA,
                     (source, resolved) -> catalog.definition(source.getState().getType()).classify().isContainer(source, resolved)));
+                result.add(bound(catalog, signature, MinecraftContentCapabilities.FLUID_SOURCE, MinecraftContentCapabilities.OBSERVATION,
+                    observation -> fluidSources.observe(observation.state().getBlock(),
+                        observation.state().getMetadata())));
                 return result;
             });
     }

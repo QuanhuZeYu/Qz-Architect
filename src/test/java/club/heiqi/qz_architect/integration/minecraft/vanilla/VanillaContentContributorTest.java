@@ -22,6 +22,8 @@ import club.heiqi.qz_architect.blueprint.adapter.ContentSelection;
 import club.heiqi.qz_architect.blueprint.adapter.ConversionResult;
 import club.heiqi.qz_architect.blueprint.adapter.RuleSnapshot;
 import club.heiqi.qz_architect.blueprint.adapter.SchemaRange;
+import club.heiqi.qz_architect.blueprint.capture.CaptureCompleteness;
+import club.heiqi.qz_architect.blueprint.capture.CaptureIgnoreReason;
 import club.heiqi.qz_architect.blueprint.capture.LegacyBlockStateEncoding;
 import club.heiqi.qz_architect.blueprint.model.Blueprint;
 import club.heiqi.qz_architect.blueprint.model.BlueprintContent;
@@ -42,6 +44,7 @@ import club.heiqi.qz_architect.integration.minecraft.TransformedBlueprintMateria
 /** 非空目录穿过真实贡献装配与公共消费端口；夹具对象不冒充实机注册初始化证据。 */
 public class VanillaContentContributorTest {
     private static final ContentId FURNACE = ContentId.parse("minecraft:lit_furnace");
+    private static final ContentId WATER = ContentId.parse("minecraft:water");
     @Test public void capturedFurnaceFlowsThroughIdentityRotationPreviewAndSurvivalPrice() throws Exception {
         try (Fixture fixture = new Fixture()) {
             ContributionRegistry registry = fixture.registry();
@@ -119,10 +122,35 @@ public class VanillaContentContributorTest {
             assertEquals(ConversionResult.Kind.SUPPORTED, next.transform(captured, OrthogonalTransform.identity()).kind());
         }
     }
+    @Test public void nonSourceFluidIsCapturedAsExplicitIgnoreInsteadOfAirOrBlock() throws Exception {
+        try (Fixture fixture = new Fixture()) {
+            ContributionRegistry registry = fixture.registry();
+            registry.freeze();
+            MinecraftContentRules rules = new MinecraftContentRules(registry.snapshot());
+            BlueprintContent flowing = rules.capture(world(fixture.blocks.get(WATER), 3), 0, 0, 0);
+            assertEquals(BlueprintContent.Kind.UNKNOWN, flowing.kind());
+            assertFalse("忽略的流体不是空气", flowing.isEmpty());
+            assertEquals(CaptureIgnoreReason.Kind.UNDETERMINED_FLUID, flowing.reason().kind());
+            assertEquals(WATER, flowing.reason().originalContent().getState().getType());
+            assertEquals(CaptureCompleteness.complete(1L), flowing.completeness());
+
+            BlueprintContent falling = rules.capture(world(fixture.blocks.get(WATER), 8), 0, 0, 0);
+            assertEquals(CaptureIgnoreReason.Kind.UNDETERMINED_FLUID, falling.reason().kind());
+            assertTrue(falling.reason().cause().contains("下落"));
+
+            BlueprintContent source = rules.capture(world(fixture.blocks.get(WATER), 0), 0, 0, 0);
+            assertEquals(BlueprintContent.Kind.CONTENT, source.kind());
+            assertEquals(VanillaBlockStateEncoding.SCHEMA, source.getState().getSchema());
+            assertEquals(WATER, source.getState().getType());
+        }
+    }
     private static ObservedWorld world(Block block) throws Exception {
+        return world(block, 2);
+    }
+    private static ObservedWorld world(Block block, int metadata) throws Exception {
         java.lang.reflect.Field field = sun.misc.Unsafe.class.getDeclaredField("theUnsafe"); field.setAccessible(true);
         ObservedWorld world = (ObservedWorld) ((sun.misc.Unsafe) field.get(null)).allocateInstance(ObservedWorld.class);
-        world.block = block; world.tile = new ObservedTile(); return world;
+        world.block = block; world.tile = new ObservedTile(); world.metadata = metadata; return world;
     }
     private static final class ObservedTile extends TileEntity {
         int burn = 120;
@@ -132,10 +160,10 @@ public class VanillaContentContributorTest {
         }
     }
     private static final class ObservedWorld extends World {
-        Block block; ObservedTile tile; int blockReads, metadataReads, tileReads;
+        Block block; ObservedTile tile; int metadata = 2; int blockReads, metadataReads, tileReads;
         ObservedWorld() { super(null, "fixture", (net.minecraft.world.WorldProvider) null, (net.minecraft.world.WorldSettings) null, null); }
         public Block getBlock(int x,int y,int z) { blockReads++; return block; }
-        public int getBlockMetadata(int x,int y,int z) { metadataReads++; return 2; }
+        public int getBlockMetadata(int x,int y,int z) { metadataReads++; return metadata; }
         public TileEntity getTileEntity(int x,int y,int z) { tileReads++; return tile; }
         protected net.minecraft.world.chunk.IChunkProvider createChunkProvider() { throw new UnsupportedOperationException(); }
         protected int func_152379_p() { return 0; }
@@ -155,6 +183,8 @@ public class VanillaContentContributorTest {
             try {
                 blocks.put(FURNACE, new Block(Material.rock) {});
                 add(Block.blockRegistry, 62, FURNACE.toString(), blocks.get(FURNACE));
+                blocks.put(WATER, new Block(Material.water) {});
+                add(Block.blockRegistry, 64, WATER.toString(), blocks.get(WATER));
                 add(Item.itemRegistry, 4096, "minecraft:furnace", item);
             } catch (Exception failure) { close(); throw failure; }
         }
