@@ -25,6 +25,16 @@ public final class VanillaTileEntityRules {
         if (!ENTITIES.contains(entityId)) return null;
         return (source, target, transform) -> transform(entityId, trusted, source, target, transform);
     }
+    /**
+     * 该原版身份是否声明了 TileEntity 组件所有权。
+     *
+     * <p>捕获侧的判定依据：未声明的身份不得把位置上恰好存在的任意 NBT 收成自己的组件
+     * （那属于他人载荷，既不是本身份的可恢复数据，也不是可证明的组件）。</p>
+     */
+    public static boolean ownsComponents(ContentId id) {
+        return entityIdFor(id) != null;
+    }
+
     public static VanillaComponentRule forBlock(ContentId id, MinecraftTileEntityDataAdapter trusted) {
         String entity = entityIdFor(id);
         if (entity != null) return forEntityId(entity, trusted);

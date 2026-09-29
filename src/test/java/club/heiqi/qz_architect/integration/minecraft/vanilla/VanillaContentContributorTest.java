@@ -144,6 +144,44 @@ public class VanillaContentContributorTest {
             assertEquals(WATER, source.getState().getType());
         }
     }
+    @Test public void capturePathRecordsExplicitIgnoreInsteadOfFailingTheCell() throws Exception {
+        try (Fixture fixture = new Fixture()) {
+            ContributionRegistry registry = fixture.registry();
+            registry.freeze();
+            MinecraftContentRules rules = new MinecraftContentRules(registry.snapshot());
+            ObservedWorld observed = world(fixture.blocks.get(WATER), 3);
+            BlueprintHeader header = new BlueprintHeader(ContentId.parse("test:flowing_water_cell"), "Flowing", 1, 1, 1);
+            club.heiqi.qz_architect.blueprint.capture.DenseBlueprintCellSource cells =
+                new club.heiqi.qz_architect.blueprint.capture.DenseBlueprintCellSource(
+                    header, (x, y, z) -> rules.capture(observed, 0, 0, 0), rules.policy());
+
+            club.heiqi.qz_architect.blueprint.model.CubicCell cell = cells.getCell(0);
+
+            club.heiqi.qz_architect.blueprint.capture.CaptureCell ignored = cell.getCaptureCell(0);
+            assertTrue("非源液体必须落成显式捕获记录", ignored != null);
+            assertEquals(club.heiqi.qz_architect.blueprint.capture.CaptureCell.Kind.IGNORED, ignored.kind());
+            assertEquals(CaptureIgnoreReason.Kind.UNDETERMINED_FLUID, ignored.reason().kind());
+            assertEquals(WATER, ignored.reason().originalContent().getState().getType());
+            assertEquals("明确忽略不得用空气 palette 代替", WATER,
+                cell.getPaletteState(cell.getPaletteId(0)).getType());
+        }
+    }
+
+    @Test public void tileEntityIsCapturedOnlyWhenTheContributorDeclaresOwnership() throws Exception {
+        try (Fixture fixture = new Fixture()) {
+            ContributionRegistry registry = fixture.registry();
+            registry.freeze();
+            MinecraftContentRules rules = new MinecraftContentRules(registry.snapshot());
+            // 世界里的 TileEntity 存在且带 NBT，但水没有声明组件所有权：不得由任意 NBT 猜测出组件。
+            ObservedWorld observed = world(fixture.blocks.get(WATER), 0);
+
+            BlueprintContent source = rules.capture(observed, 0, 0, 0);
+
+            assertEquals(BlueprintContent.Kind.CONTENT, source.kind());
+            assertEquals("未声明的 TileEntity 不得被猜测成组件", 0, source.getComponentCount());
+        }
+    }
+
     private static ObservedWorld world(Block block) throws Exception {
         return world(block, 2);
     }

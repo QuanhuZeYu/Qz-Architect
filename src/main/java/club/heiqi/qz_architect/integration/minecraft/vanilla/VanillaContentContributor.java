@@ -47,7 +47,11 @@ public final class VanillaContentContributor {
                 VanillaFluidSourceAdapter fluidSources = new VanillaFluidSourceAdapter();
                 List<BoundContribution<?>> result = new ArrayList<>();
                 result.add(bound(catalog, signature, MinecraftContentCapabilities.CAPTURE, MinecraftContentCapabilities.OBSERVATION,
-                    observation -> capture(catalog.definition(observation.id()), observation.state(), observation.components())));
+                    observation -> capture(catalog.definition(observation.id()), observation.state(),
+                        // 组件所有权由声明决定：未声明 TileEntity 的身份只按方块状态捕获，
+                        // 不把该位置上恰好存在的任意 NBT 猜测成自己的组件。
+                        VanillaTileEntityRules.ownsComponents(observation.id())
+                            ? observation.components() : new ComponentData[0])));
                 result.add(bound(catalog, signature, MinecraftContentCapabilities.RESOLVE, VanillaBlockStateEncoding.SCHEMA,
                     source -> catalog.definition(source.getState().getType()).resolve(source.getState())));
                 result.add(bound(catalog, signature, MinecraftContentCapabilities.TRANSFORM, VanillaBlockStateEncoding.SCHEMA,
