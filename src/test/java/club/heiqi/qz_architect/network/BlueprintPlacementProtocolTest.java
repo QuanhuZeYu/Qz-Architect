@@ -1403,65 +1403,85 @@ public class BlueprintPlacementProtocolTest {
 
     // ------------------------------------------------------------------ 能力声明
 
-    private static CapabilityManifest declaredCapabilities(String contract, EnvironmentManifest environment) {
+    private static CapabilityManifest declaredCapabilities(String contract) {
         java.util.Map<ContentId, Set<ContentId>> contents = new java.util.LinkedHashMap<ContentId, Set<ContentId>>();
         contents.put(ContentId.parse("minecraft:stone"), new LinkedHashSet<ContentId>(Arrays.asList(
             ContentId.parse("qz_architect:resolve"), ContentId.parse("qz_architect:transform"))));
         contents.put(ContentId.parse("minecraft:water"),
             new LinkedHashSet<ContentId>(Arrays.asList(ContentId.parse("qz_architect:fluid_source"))));
-        return CapabilityManifest.of(BlueprintPlacementProtocol.protocolVersion(), contract, 42L, environment, contents);
+        return CapabilityManifest.of(BlueprintPlacementProtocol.protocolVersion(), contract, 42L,
+            EnvironmentManifest.unknown(), contents);
     }
 
-    /** 能力声明往返：协议版本、契约版本（含缺失）、规则代、环境事实与内容 → 能力种类逐项保留。 */
+    /** 能力声明往返：协议版本、契约版本（含缺失）、规则代与内容 → 能力种类逐项保留。 */
     @Test
     public void capabilityDeclarationRoundTrips() throws Exception {
-        java.util.Map<String, String> mods = new java.util.LinkedHashMap<String, String>();
-        mods.put("qz_architect", "0.1.0");
-        CapabilityManifest known = declaredCapabilities("1.7.10-1",
-            EnvironmentManifest.known("1.7.10", "forge", "10.13.4.1614", mods));
-        byte[] frame = BlueprintPlacementProtocol.encodeCapabilityDeclaration(known);
+        CapabilityManifest declared = declaredCapabilities("1.7.10-1");
+        byte[] frame = BlueprintPlacementProtocol.encodeCapabilityDeclaration(declared);
         assertEquals(BlueprintPlacementProtocol.KIND_CAPABILITY_DECLARE, BlueprintPlacementProtocol.messageKind(frame));
-        assertEquals(known, BlueprintPlacementProtocol.decodeCapabilityDeclaration(frame));
+        assertEquals(declared, BlueprintPlacementProtocol.decodeCapabilityDeclaration(frame));
 
-        // 契约缺失与未知环境必须原样到达服务端，由协商拒绝，不能在线上被补成某个默认值
-        CapabilityManifest bare = declaredCapabilities(null, EnvironmentManifest.unknown());
+        // 契约缺失必须原样到达服务端，由协商拒绝，不能在线上被补成某个默认值
+        CapabilityManifest bare = declaredCapabilities(null);
         assertEquals(bare, BlueprintPlacementProtocol.decodeCapabilityDeclaration(
             BlueprintPlacementProtocol.encodeCapabilityDeclaration(bare)));
     }
 
-    /** 声明条目数超出上限在分配前拒绝；尾随字节与非法内容标识同样拒绝。 */
+    /** 能力声明帧头：同一帧头与 kind、协议版本、无契约、规则代，随后是内容计数。 */
+    private static java.io.DataOutputStream declarationPrefix(java.io.ByteArrayOutputStream bytes, byte[] valid)
+        throws IOException {
+        java.io.DataOutputStream output = new java.io.DataOutputStream(bytes);
+        output.write(valid, 0, 6);
+        output.writeInt(BlueprintPlacementProtocol.protocolVersion());
+        output.writeByte(0);
+        output.writeLong(0L);
+        return output;
+    }
+
+    private static void writeId(java.io.DataOutputStream output, String id) throws IOException {
+        byte[] raw = id.getBytes("UTF-8");
+        output.writeShort(raw.length);
+        output.write(raw);
+    }
+
+    /** 条目数超出上限整帧拒绝（其后跟足合法条目，去掉上限检查就会解码成功）；尾随字节、非法标识与重复种类同样拒绝。 */
     @Test
     public void capabilityDeclarationRejectsOversizedAndMalformedFrames() throws Exception {
-        byte[] valid = BlueprintPlacementProtocol.encodeCapabilityDeclaration(
-            declaredCapabilities("1.7.10-1", EnvironmentManifest.unknown()));
+        byte[] valid = BlueprintPlacementProtocol.encodeCapabilityDeclaration(declaredCapabilities("1.7.10-1"));
         assertThrows(IOException.class,
             () -> BlueprintPlacementProtocol.decodeCapabilityDeclaration(Arrays.copyOf(valid, valid.length + 1)));
 
         java.io.ByteArrayOutputStream bytes = new java.io.ByteArrayOutputStream();
-        java.io.DataOutputStream output = new java.io.DataOutputStream(bytes);
-        output.write(valid, 0, 6); // 同一帧头与 kind
-        output.writeInt(BlueprintPlacementProtocol.protocolVersion());
-        output.writeByte(0); // 无契约
-        output.writeLong(0L);
-        output.writeByte(0); // 未知环境
-        output.writeInt(BlueprintPlacementProtocol.CAPABILITY_MAX_CONTENTS + 1);
-        byte[] oversized = bytes.toByteArray();
-        assertThrows(IOException.class, () -> BlueprintPlacementProtocol.decodeCapabilityDeclaration(oversized));
+        java.io.DataOutputStream output = declarationPrefix(bytes, valid);
+        // 内容条目本身合法、种类都互不相同，只有种类数超限
+        int kinds = BlueprintPlacementProtocol.CAPABILITY_MAX_KINDS + 1;
+        output.writeInt(1);
+        writeId(output, "minecraft:stone");
+        output.writeShort(kinds);
+        for (int index = 0; index < kinds; index++) {
+            writeId(output, "qz_architect:kind_" + index);
+        }
+        byte[] oversizedFrame = bytes.toByteArray();
+        assertThrows(IOException.class, () -> BlueprintPlacementProtocol.decodeCapabilityDeclaration(oversizedFrame));
 
         java.io.ByteArrayOutputStream malformedBytes = new java.io.ByteArrayOutputStream();
-        java.io.DataOutputStream malformed = new java.io.DataOutputStream(malformedBytes);
-        malformed.write(valid, 0, 6);
-        malformed.writeInt(BlueprintPlacementProtocol.protocolVersion());
-        malformed.writeByte(0);
-        malformed.writeLong(0L);
-        malformed.writeByte(0);
+        java.io.DataOutputStream malformed = declarationPrefix(malformedBytes, valid);
         malformed.writeInt(1);
-        byte[] badId = "no-namespace".getBytes("UTF-8");
-        malformed.writeShort(badId.length);
-        malformed.write(badId);
+        writeId(malformed, "no-namespace");
         malformed.writeShort(0);
         byte[] malformedFrame = malformedBytes.toByteArray();
         assertThrows(IOException.class, () -> BlueprintPlacementProtocol.decodeCapabilityDeclaration(malformedFrame));
+
+        java.io.ByteArrayOutputStream repeatedBytes = new java.io.ByteArrayOutputStream();
+        java.io.DataOutputStream repeated = declarationPrefix(repeatedBytes, valid);
+        repeated.writeInt(1);
+        writeId(repeated, "minecraft:stone");
+        repeated.writeShort(2);
+        writeId(repeated, "qz_architect:resolve");
+        writeId(repeated, "qz_architect:resolve");
+        byte[] repeatedFrame = repeatedBytes.toByteArray();
+        assertThrows("重复的能力种类整帧拒绝，不得静默去重", IOException.class,
+            () -> BlueprintPlacementProtocol.decodeCapabilityDeclaration(repeatedFrame));
     }
 
     /** 旧裁域字节以及提前塞入的方向字段都不属于 P1 的创建帧。 */

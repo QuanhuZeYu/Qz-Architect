@@ -127,15 +127,7 @@
   - 本轮验证：`gradlew.bat build --no-daemon` 见下条提交说明；筛选复跑 `client.capture.*`、`integration.minecraft.vanilla.*`、`MinecraftContentRulesTest`、`blueprint.io.*`、`blueprint.capture.*` — 全绿；`git diff --check` 通过。
 - 待办（本任务剩余）：复核任务 7 步骤 4（捕获协议 VERSION=2 的业务分片、校验、断点续收与整体丢弃、片边界落在 cell、失败不产出半成品）在 `BlueprintCaptureProtocol` + `CaptureReception` 中的既有实现与用例证据，并在台账写下结论；处置独立评审（子代理 47793895）对本批提交的意见。
 
-任务 8：未开始
-任务 9：未开始
-任务 10：未开始
-任务 11：未开始
-任务 12：未开始
-任务 13：未开始
-任务 14：未开始
-任务 15：未开始
-任务 16：未开始
+（此处原有「任务 8-16：未开始」的旧占位行已过时删除；各任务真实状态以对应章节与 `git log` 为准。）
 
 - 增量 2 计划（SOURCE 流体生成源需求；必须整链落地，不得半修）：
   - 断点链：`BudgetComputation.priceAt:147` = `supported(states.cost(effective, resolved), "price effective budget target")` —— `states.cost` 对水/岩浆走 `VanillaMaterialRules.price` 的方块分支（`:64-78`），`itemName("water")` 为 null → UNSUPPORTED → `supported(...)` 抛 IOException → **含源流体的一代预算整体 FAILED**；`VanillaMaterialRules.fluidPrice:38-55` 与 `priceFluid:56` 已能产出 `MaterialPrice.ofFluid(new FluidRequirement(fluid, units, qz_architect:fluid_units))`，但全仓只有测试调用者。
@@ -321,3 +313,35 @@ void ProjectionSubscription.invalidate(InvalidationReason reason);
 2. 在 `handleInbound`/`handleProgress` 里于网络线程捕获当前代号，进入 `runOnMainThread` 的 Runnable 内**执行前**校验：非当前代号直接丢弃并记日志。
 3. 换代触发点必须同批接上（否则守卫是死代码）：服务端在 `onPlayerLoggedIn`/`onPlayerLoggedOut` 换代（按玩家），客户端在断连事件换代。
 4. 完整体检：筛选测试 + `gradlew build` + `git diff --check`，提交信息按计划步骤 4 口径（连接代只用于丢弃过期增量，协议版本常量不动）。
+
+## 任务 9：主体已完成（提交 c6bf3ee、9ae51f2、722adad）
+
+- `722adad`「功能：建立能力协商与投影授权（能力声明上线与每玩家连接代）」：
+  - 协议：新增 `KIND_CAPABILITY_DECLARE=43`（C2S），编解码带界（内容 ≤16384、种类 ≤64、模组 ≤1024、文本 ≤256 字节），拒绝重复模组/内容、非法 ContentId、非法环境与尾随字节；新增结果码 `CAPABILITY_REJECTED(5)` 与中英文案。placement VERSION=0 不动。
+  - 服务端：新建 `server/ServerSessionRegistry`（每玩家会话：进程级单调连接代 + 最近一次能力协商结果；登出即移除，重登必得新代）。网络线程懒建会话，登录事件前到达的帧不会被丢。
+  - 网络：移除全局 serverSession，`captureSession(side, sender)` 在网络线程捕获代号、主线程执行前校验；CREATE 在能力缺失/被拒时回 `CAPABILITY_REJECTED` 并记 warn；其余操作仍走既有归属/作用域检查。
+  - 客户端：`ClientBlueprintLimitSync` 在「换了连接」判据上先发能力声明、再发上限请求（可靠通道保序）。
+  - 红证据：桩实现下 `77 tests completed, 5 failed`（全部为断言失败）；绿：筛选通过，`gradlew.bat build --no-daemon` BUILD SUCCESSFUL，`git diff --check` 通过。
+- 裁决与转移：
+  - 授权保护「请求」（内容/库存检查、建造权限），不改变投影视图可见性；`buildView`/`broadcastView` 全局广播语义未动。
+  - `ProjectionSubscription`/`authorize(player, projectionId, View, epoch)` 目前只有测试消费者 → 转任务 13（全息/HUD 订阅）接真实消费者；规则代写入读数/客户端缓存键同转任务 13。
+  - IMP-3 写侧字符串预算仍未落地（任务 9 的能力声明未涉及 QZBP 写侧），继续作为承接债务，在任务 16 前处置或登记为阻塞。
+- 已送独立评审（只读子代理 a46635ee），重点：正常配置下两端清单须协商为 MATCHED，不得误拒 CREATE。
+
+### 任务 9 评审（a46635ee）与修复提交
+
+- 评审结论：正常配置（integrated / 同 jar 专用服）不会误拒 CREATE；另有以下问题，均在「修复：任务 9 评审意见」提交中处理：
+  - 会话懒建竞态：旧连接在登出后才读到的帧会为已登出玩家新建会话，重登后被沿用。修复：会话绑定玩家实例；登录事件 `begin(uuid, 实例)` 开会话（同实例懒建的会话沿用，保住首帧声明），网络线程 `epochOf(uuid, 实例)` 对非所属实例返回 null（帧被丢弃）；`end(uuid, 实例)` 只结束所属实例的会话（顶号时旧实例迟到的登出不作废新会话）。残留：旧实例迟到帧懒建的会话按 UUID 占一项，下次登录或停服时清除（已写入类注释）。
+  - 重复能力种类被静默去重 → 整帧拒绝；「分配前拒绝」注释改为「限制单帧条目数」。
+  - 测试接缝：去掉 `Supplier<CapabilityManifest>` 构造参数，`declare` 直接用本进程冻结快照；测试改用 `ContentRulesTestSupport` 发布规则。
+  - 无消费者字段：环境事实从声明帧移除（两端只能声明未知、服务端只用自身环境），删除 `CAPABILITY_MAX_MODS`；编码遇已知环境显式拒绝而非静默丢弃。规则代保留在帧内（生产者为真实快照代号），消费者转任务 13（读数 / 客户端缓存键）；`Result.agreed()`/PARTIAL 同转任务 13 授权消费。
+  - 客户端声明与上限请求各自记账、各自重试，互不连带失效。
+  - 文案改为与实际判据一致（未声明 / 协议版本或适配契约不一致 / 无共同内容）。
+  - 测试：超限用例改为种类数超限且后随足量合法条目（去掉上限检查即解码成功）；新增重复种类拒绝；删除中文诊断字面量断言；新增「两端独立装配（单测只能装配宿主贡献者，原版目录需要方块注册表）必须协商通过」；新增旧实例迟到帧、顶号迟到登出、首帧先于登录三条会话用例。
+  - 红证据：新测试先于实现编译失败（`begin(UUID,Object)` 等 18 个找不到符号）；绿：筛选通过，完整 build 1149 测试 0 失败，`git diff --check` 通过。
+- 登记为债务 / 待用户确认（未改）：
+  - 契约版本是全体贡献者契约拼接串的整体相等比较：将来只在服务端装一个带 `AdapterSupport` 的第三方适配器，会让所有客户端创建被整体拒绝，与「内容取交集、不支持记 PARTIAL」矛盾。当前无任何生产 `AdapterSupport`，恒为 "none"，不会触发；应在首个 `AdapterSupport` 生产者落地时改为按贡献者逐项比较。
+  - 判据实际拦不住「内容 id 相同、语义不同」的两个构建（契约恒 none、实验期协议版本不递增）。
+  - 新 wire kind 43 与结果码 5（原空码位）属于 wire 协议 / 错误码语义变更：计划批准了能力声明与服务端拒绝，但具体码值需在最终汇报中请用户确认。
+  - 门禁只挡 CREATE：能力被拒或未声明的会话仍可对已有投影发操作（沿既有归属/作用域检查）；计划步骤 1「普通客户端不能请求未授权投影」随任务 13 订阅授权落地，勾选时不算完成。
+  - `readText` 宽松 UTF-8 替换：只会导致多一次拒绝，不会放行，暂不改。

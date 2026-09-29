@@ -429,7 +429,8 @@ public final class BlueprintPlacementNetwork {
         if (player == null) {
             return () -> true;
         }
-        final ConnectionEpoch epoch = ServerSessionRegistry.getInstance().epochOf(player);
+        // 会话已属于同一玩家的另一个实例（旧连接的迟到帧）时代号为 null，isCurrent 必然为假，帧被丢弃
+        final ConnectionEpoch epoch = ServerSessionRegistry.getInstance().epochOf(player, sender);
         return () -> ServerSessionRegistry.getInstance().isCurrent(player, epoch);
     }
 
