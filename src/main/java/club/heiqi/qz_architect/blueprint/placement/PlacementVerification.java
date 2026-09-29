@@ -7,6 +7,7 @@ import java.util.Objects;
 /**
  * VERIFY：对计划中每个写入成员做一次瞬时观察。放置类动作按绑定目标经端口的单一匹配入口比较，
  * 移除类动作要求格为空；跳过类动作没有写入，不参与核对。结果只描述这一刻，不回滚、不退款。
+ * 单个成员无法观察（目标不可比较、组件读取失败）只记为该成员不一致，不中断整段核对。
  */
 public final class PlacementVerification {
     private PlacementVerification() {}
@@ -24,10 +25,7 @@ public final class PlacementVerification {
                 PlacementActionPlan.Binding binding = plan.binding(member.longValue());
                 if (binding == null) throw new IllegalStateException("Written member has no binding: " + member);
                 ObservedWorldCell cell = binding.cell();
-                boolean consistent = kind == PlacementActionPlan.ActionKind.REMOVE_MATCHED
-                    ? observation.isEmpty(cell.x(), cell.y(), cell.z())
-                    : observation.matches(cell, binding.target());
-                if (consistent) {
+                if (observe(observation, kind, cell, binding.target())) {
                     matched++;
                 } else {
                     mismatched.add(member);
@@ -35,6 +33,17 @@ public final class PlacementVerification {
             }
         }
         return new VerificationResult(matched, mismatched);
+    }
+
+    private static boolean observe(PlacementObservationPort observation, PlacementActionPlan.ActionKind kind,
+        ObservedWorldCell cell, EffectivePlacementTarget target) {
+        try {
+            return kind == PlacementActionPlan.ActionKind.REMOVE_MATCHED
+                ? observation.isEmpty(cell.x(), cell.y(), cell.z())
+                : observation.matches(cell, target);
+        } catch (RuntimeException unobservable) {
+            return false;
+        }
     }
 
     static boolean isSkip(PlacementActionPlan.ActionKind kind) {

@@ -87,7 +87,8 @@ public final class MinecraftFluidPlacementAdapter {
     private static boolean persistAttempt(WorldWriteContext context) {
         try {
             return context.writeAhead().getAsBoolean();
-        } catch (RuntimeException failure) {
+        } catch (RuntimeException | LinkageError | StackOverflowError failure) {
+            // 与放置桥同口径：落盘钩子的任何可恢复失败都证明世界未被触碰，不能让账本停在 ATTEMPTING。
             QzArchitect.LOG.error("Could not persist the fluid attempt; the world is left untouched", failure);
             return false;
         }

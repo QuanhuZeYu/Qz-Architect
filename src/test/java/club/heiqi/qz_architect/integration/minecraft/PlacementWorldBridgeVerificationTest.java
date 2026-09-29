@@ -29,6 +29,7 @@ import club.heiqi.qz_architect.blueprint.placement.ObservedWorldCell;
 import club.heiqi.qz_architect.blueprint.placement.PlacementActionPlan;
 import club.heiqi.qz_architect.blueprint.placement.PlacementActionPlan.ActionKind;
 import club.heiqi.qz_architect.blueprint.placement.PlacementVerification;
+import club.heiqi.qz_architect.blueprint.placement.TargetProbePort;
 import club.heiqi.qz_architect.blueprint.placement.VerificationResult;
 import club.heiqi.qz_architect.integration.minecraft.FluidPlacementFixture.CellWorld;
 import club.heiqi.qz_architect.integration.minecraft.vanilla.VanillaFluidSourceAdapter;
@@ -88,6 +89,45 @@ public class PlacementWorldBridgeVerificationTest {
             assertNull(bridge.targetFluid(target("minecraft:stone", 0)));
             assertEquals(FluidSourceObservation.Kind.FLOWING,
                 bridge.targetFluid(target("minecraft:flowing_water", 3)).kind());
+        }
+    }
+
+    /** REMOVE 不经有效目标准备：旧蓝图里的流动/下落液体格按"忽略"跳过，不清理现场，也不让整份作业失败。 */
+    @Test
+    public void removalProbeTreatsANonSourceFluidTargetAsNeverMatched() throws Exception {
+        try (FluidPlacementFixture fixture = new FluidPlacementFixture()) {
+            CellWorld world = CellWorld.create();
+            MinecraftPlacementWorldBridge bridge = fixture.bridge(world);
+            world.put(0, 64, 0, fixture.water, 3);
+
+            for (TargetProbePort.Comparison comparison : TargetProbePort.Comparison.values()) {
+                assertFalse(comparison.name(),
+                    bridge.probeTarget(0, 64, 0, content("minecraft:flowing_water", 3), comparison));
+                assertFalse(comparison.name(), bridge.probeTarget(0, 64, 0, content("minecraft:water", 8), comparison));
+            }
+            world.put(0, 64, 0, fixture.water, 0);
+            assertTrue("源目标照常按源语义比较",
+                bridge.probeTarget(0, 64, 0, content("minecraft:water", 0), TargetProbePort.Comparison.EXACT_COMPONENT));
+        }
+    }
+
+    /** 单个成员无法核对（目标不可比较、组件读取失败）只记为该成员不一致，不中断整段 VERIFY。 */
+    @Test
+    public void aMemberThatCannotBeObservedIsReportedAloneAsAMismatch() throws Exception {
+        try (FluidPlacementFixture fixture = new FluidPlacementFixture()) {
+            CellWorld world = CellWorld.create();
+            MinecraftPlacementWorldBridge bridge = fixture.bridge(world);
+            PlacementActionPlan.Builder builder = PlacementActionPlan.builder(2L);
+            builder.put(0L, ActionKind.PLACE).bind(0L, A, target("minecraft:flowing_water", 3));
+            builder.put(1L, ActionKind.PLACE).bind(1L, B, target("minecraft:stone", 0));
+            PlacementActionPlan plan = builder.freeze();
+            world.put(0, 64, 0, fixture.water, 3);
+            world.put(1, 64, 0, fixture.stone, 0);
+
+            VerificationResult result = PlacementVerification.verify(plan, bridge);
+
+            assertEquals(Collections.singletonList(Long.valueOf(0L)), result.mismatchedIndices());
+            assertEquals(1, result.matchedCount());
         }
     }
 

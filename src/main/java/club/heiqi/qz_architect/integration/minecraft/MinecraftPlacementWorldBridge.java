@@ -159,8 +159,19 @@ public final class MinecraftPlacementWorldBridge implements PlacementObservation
         }
     }
 
+    /**
+     * 未经有效目标准备的探测（REMOVE 等）：流动/下落等非源液体目标没有可比较的源语义，答"不匹配"，
+     * 调用方据此跳过该格而不清理现场；{@link #matches} 与写前比较对这类目标仍严格拒绝。
+     */
     @Override
     public boolean probeTarget(int x, int y, int z, BlueprintContent content, Comparison comparison) {
+        Objects.requireNonNull(comparison, "comparison");
+        ResolvedBlockState target = resolve(content);
+        if (target == null) throw new IllegalArgumentException("Unsupported placement target");
+        if (states.isLiquid(target)) {
+            FluidSourceObservation wanted = fluidOf(content.getState().getType(), target);
+            if (wanted == null || !wanted.isReliableSource()) return false;
+        }
         return matchTarget(x, y, z, content, comparison);
     }
 

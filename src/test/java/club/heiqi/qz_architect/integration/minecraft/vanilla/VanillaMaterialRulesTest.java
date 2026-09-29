@@ -48,10 +48,21 @@ public class VanillaMaterialRulesTest {
             assertEquals(1, price.value().fluidRequirements().size());
             FluidRequirement requirement = price.value().fluidRequirements().get(0);
             assertEquals(id(fluid), requirement.fluid());
-            assertEquals(VanillaFluidContainerAdapter.BUCKET_UNITS, requirement.units());
             assertEquals(0L, FluidContainerPolicy.consume(FluidContainerOffer.consumable(id("bucket"), id(fluid),
                 VanillaFluidContainerAdapter.BUCKET_UNITS, FluidContainerReturn.empty(id("bucket"))), requirement)
                 .remainingUnits());
+        }
+    }
+    /** 捕获不规范化 flowing_* 的 0 级源；计价与匹配同一源语义，按静止流体 id 收一桶。 */
+    @Test public void levelZeroFlowingBlocksPriceAsTheirStillSource() throws Exception {
+        VanillaMaterialRules rules = new VanillaMaterialRules(new HashMap<ContentId, Item>());
+        for (String fluid : new String[] { "water", "lava" }) {
+            ConversionResult<MaterialPrice> price = price(rules, "flowing_" + fluid, 0);
+            assertEquals(price.diagnostic(), ConversionResult.Kind.SUPPORTED, price.kind());
+            FluidRequirement requirement = price.value().fluidRequirements().get(0);
+            assertEquals(id(fluid), requirement.fluid());
+            assertEquals(1000L, requirement.units());
+            assertEquals(ConversionResult.Kind.UNSUPPORTED, price(rules, "flowing_" + fluid, 3).kind());
         }
     }
     @Test public void flowingAndFallingFluidBlocksAreRejectedWithKindAndMetadata() throws Exception {

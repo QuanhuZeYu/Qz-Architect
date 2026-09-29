@@ -113,12 +113,12 @@ public class VanillaCoverageTest {
                     decided(id, price);
                     // 无普通物品的身份是显式材料边界；其余有效夹具不能以任意拒绝掩盖缺实现。
                     String name = id.getPath();
-                    boolean fluid = name.equals("water") || name.equals("lava");
-                    boolean noItem = name.equals("air") || name.equals("flowing_water")
-                        || name.equals("flowing_lava") || name.equals("fire")
+                    boolean fluid = name.equals("water") || name.equals("lava")
+                        || name.equals("flowing_water") || name.equals("flowing_lava");
+                    boolean noItem = name.equals("air") || name.equals("fire")
                         || name.equals("portal") || name.equals("end_portal");
                     if (fluid) {
-                        // 原版水/岩浆只有可证明的源（低 3 位 0 且无下落位）按流体单位供料；
+                        // 原版水/岩浆（含未规范化的 flowing_* 0 级源）只有可证明的源（低 3 位 0 且无下落位）按流体单位供料；
                         // 其余 metadata 必须显式拒绝并说明非源原因，绝不静默 SUPPORTED。
                         if (meta == 0) {
                             assertEquals("源流体必须按单位供料: " + id + ":" + meta,

@@ -79,8 +79,10 @@ public final class VanillaMaterialRules {
         String name = id.getPath();
         // 原版液体方块：只有可证明的源（低 3 位为 0 且无下落位）才计价，一个源方块 = 一桶 = 1000 单位，
         // 与容器供料同一口径；流动、下落与未知状态一律拒绝，绝不回落 free，也不在本规则里抛异常。
-        if ("water".equals(name) || "lava".equals(name)) {
-            ContentId fluid = ContentId.parse("minecraft:" + name);
+        // 捕获不规范化 flowing_* 的 0 级源，它与匹配同一源语义，按静止流体 id 计价。
+        String still = name.startsWith("flowing_") ? name.substring("flowing_".length()) : name;
+        if ("water".equals(still) || "lava".equals(still)) {
+            ContentId fluid = ContentId.parse("minecraft:" + still);
             FluidSourceObservation.Kind kind = VanillaFluidSourceAdapter.classify(meta);
             if (kind != FluidSourceObservation.Kind.SOURCE) {
                 return ConversionResult.unsupported("非源原版流体不能作为供料: " + fluid

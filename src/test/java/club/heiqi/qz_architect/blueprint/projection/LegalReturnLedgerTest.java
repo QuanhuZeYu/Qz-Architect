@@ -90,6 +90,27 @@ public class LegalReturnLedgerTest {
     }
 
     @Test
+    public void anUnknownEffectProvenAfterARestartCreditsTheLegalReturnOnce() throws Exception {
+        Projection projection = projectionWith(1L);
+        PersistentInventoryLedger ledger = projection.getInventoryLedger();
+        ledger.reserve(KEY, InventoryAction.DELIVERY, 1L, WATER_BUCKET, ORIGIN, BUCKET);
+        ledger.beginAttempt(KEY);
+        ledger.markUnknown(KEY, 1L, "setBlock 抛出异常");
+
+        Projection restarted = ProjectionCodec.decode(ProjectionCodec.encode(projection));
+        PersistentInventoryLedger reloaded = restarted.getInventoryLedger();
+        assertEquals(SettlementState.SETTLING, reloaded.pendingSettlements(9L).get(0).state());
+        reloaded.resolveUnknownDelivered(KEY, 1L);
+
+        assertTrue(reloaded.creditReturns());
+        assertFalse("返回物只入账一次", reloaded.creditReturns());
+        assertEquals(0L, restarted.getBuffer().amountOf(WATER_BUCKET));
+        assertEquals(1L, restarted.getBuffer().amountOf(EMPTY_BUCKET));
+        assertTrue(restarted.getSuppliedTotals().isEmpty());
+        assertTrue(reloaded.pendingSettlements(9L).isEmpty());
+    }
+
+    @Test
     public void legalReturnIsPartOfTheFrozenTerms() {
         Projection projection = projectionWith(3L);
         PersistentInventoryLedger ledger = projection.getInventoryLedger();

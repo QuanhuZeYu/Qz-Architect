@@ -172,6 +172,60 @@ public class MinecraftFluidPlacementAdapterTest {
             assertEquals(Collections.singletonMap(WATER_BUCKET, Long.valueOf(1L)), effect.provenNoEffect());
             assertEquals(0, scene.world.writes);
             assertEquals(1L, scene.amount(WATER_BUCKET));
+            assertTrue("责任已终结，不留 ATTEMPTING 待重放", scene.ledger.pendingSettlements(9L).isEmpty());
+        }
+    }
+
+    /** 写前落盘抛出链接错误或栈溢出同样证明世界未被触碰：退原供料一次，账本不停在 ATTEMPTING。 */
+    @Test
+    public void aWriteAheadErrorIsProvenNoEffect() throws Exception {
+        for (Error thrown : new Error[] { new NoClassDefFoundError("存档类"), new StackOverflowError() }) {
+            try (Scene scene = new Scene()) {
+                scene.projection.getBuffer().deposit(WATER_BUCKET, 1L);
+
+                InventoryEffect effect = new MinecraftFluidPlacementAdapter().applyFluid(ONE_SOURCE, scene.transaction,
+                    new WorldWriteContext(scene.bridge, CELL, target("minecraft:water", 0), scene.ledger,
+                        () -> { throw thrown; }));
+
+                assertEquals(Collections.singletonMap(WATER_BUCKET, Long.valueOf(1L)), effect.provenNoEffect());
+                assertEquals(0, scene.world.writes);
+                assertEquals(1L, scene.amount(WATER_BUCKET));
+                assertTrue(scene.ledger.pendingSettlements(9L).isEmpty());
+            }
+        }
+    }
+
+    /** 进入宿主后的非异常拒绝不能证明世界未变：保持 SETTLING，原因只记回执种类。 */
+    @Test
+    public void aRejectionThatMayHaveChangedTheWorldStaysUnknown() throws Exception {
+        try (Scene scene = new Scene()) {
+            scene.projection.getBuffer().deposit(WATER_BUCKET, 1L);
+            scene.fixture.placeOutcome = () -> EffectOutcome.rejected(EffectOutcome.SideEffect.MAY_HAVE_CHANGED);
+
+            InventoryEffect effect = scene.apply(target("minecraft:water", 0));
+
+            assertTrue(effect.unknown());
+            SettlementRecord pending = scene.ledger.pendingSettlements(9L).get(0);
+            assertEquals(SettlementState.SETTLING, pending.state());
+            assertEquals("world-write-rejected", pending.cause());
+            assertEquals(0L, scene.amount(WATER_BUCKET));
+            assertEquals(0L, scene.amount(EMPTY_BUCKET));
+        }
+    }
+
+    /** B 中已有待入账返还时，本次返还推迟到结算重放，不重试也不丢弃。 */
+    @Test
+    public void aDeferredCreditStaysPendingForReplay() throws Exception {
+        try (Scene scene = new Scene()) {
+            scene.projection.getBuffer().deposit(WATER_BUCKET, 1L);
+            scene.projection.getBuffer().deposit(EMPTY_BUCKET, Long.MAX_VALUE);
+
+            InventoryEffect effect = scene.apply(target("minecraft:water", 0));
+
+            assertEquals(Collections.singletonMap(WATER_BUCKET, Long.valueOf(1L)), effect.confirmed());
+            assertSame(scene.fixture.water, scene.world.getBlock(0, 64, 0));
+            assertEquals(Long.MAX_VALUE, scene.amount(EMPTY_BUCKET));
+            assertEquals(1L, scene.ledger.pendingSettlements(9L).get(0).unclaimedLegalReturn());
         }
     }
 
