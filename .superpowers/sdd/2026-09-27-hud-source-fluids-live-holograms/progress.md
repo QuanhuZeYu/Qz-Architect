@@ -208,3 +208,14 @@
 
 - ①已结清（第 25 轮，**现场复现**）：把四处修复临时还原为修复前版本（`git show cbf92cc:<path>` 写入 `TransformedPlacementCursor`、`TransformedBlueprintMaterializer`、`CaptureRecoveryInspector`、`BlueprintStateCursor`，随后 `git checkout --` 恢复）→ 复跑 `VanillaContentContributorTest` + `LegacyBlockStateAdapterTest`：`12 tests completed, 2 failed`，失败正是 `previewMaterializationKeepsIgnoredPositionsAsUnknownInsteadOfAFakeIdentity` 与 `ignoredPositionWithoutOriginalContentStillYieldsADiagnostic`；回退态下 `LegacyBlockStateAdapterTest` 通过（设计 66 的位置标记未被误删）。结论：`f512e13` 提交信息与台账的红证据描述**完全可复现**。
 - 评审批次五项要点 ①②③④⑤**全部结清**；本批独立评审欠账（原 `ac1852fa` 未交回）以「父代理静态取证 + 现场复现」方式补足，结论已逐条写入本台账。
+
+## 任务 9 步骤 1 测试清单（下一窗口直接写，勿再侦察）
+
+判据来自计划 298-301 行与设计 89-97 行原文；授权一律复用既有能力，不新造权限体系。
+
+1. `CapabilityNegotiationTest`（新建 `src/test/java/club/heiqi/qz_architect/network/`）：能力清单只公开声明支持的 schema、模型、流体容器、观察粒度与协议能力；**契约版本不匹配**与**能力缺失**都必须被拒绝并保留诊断（不得静默降级）。
+2. `ProjectionAuthorizationTest`（新建）：普通客户端不能请求未授权的投影/内容/库存；视距裁剪外与跨维度请求被拒。判据复用 `ServerProjectionRegistry` 的 `scopeFailure`/`ownerIdOf`/`View` 与 `BlueprintLibraryNetwork.serve` 的服主 + OP 判据。
+3. `ProjectionSubscriptionTest`（新建）：规则代、维度、玩家权限、重连与策略变化使订阅失效（`InvalidationReason`）；**旧 connection epoch 的回包不能覆盖新观察** —— 用例应编排出「epoch A 发请求 → epoch B 建立 → A 的回包到达 → 断言新观察未被污染」的时序，而不是只测单个方法。
+4. 版本约束（断言级）：QZBP `FORMAT_VERSION=3`、捕获 `VERSION=2`、放置 `VERSION=0` 三处常量不得改动；连接代与规则代只用于写入消息与客户端缓存键、丢弃过期增量，**不另造兼容版本**。
+
+注意：三个测试类一旦引用尚不存在的类型（`CapabilityManifest`/`CapabilityNegotiation`/`ProjectionSubscription`/`ConnectionEpoch`），必须先建最小类型骨架再写字面量无关的断言，使红证据是**断言失败**而非编译失败；每个新类型在同一提交内必须有生产消费者，无消费者不建。
