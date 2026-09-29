@@ -427,3 +427,13 @@ void ProjectionSubscription.invalidate(InvalidationReason reason);
 - **裁决（偏离记录，容器＝任务 12 步骤 3）**：**不新建 `server/BuildStage.java`**。新建平行枚举会与既有 `BuildJob.Stage` 重复，且既有枚举已含 DEFINITION/SETTLING/DONE 三个计划未列的语义；按仓规「上层语义应对齐已存在的实现实体」与「必须优先复用既有能力」，改为**在既有阶段机上补 VERIFY 相位**。若后续证明需要独立文件，再按该容器的评审意见回退。
 - **无消费者的已建能力（第一增量的目标）**：`blueprint/placement/PlacementVerification.verify(PlacementActionPlan, PlacementObservationPort)`（`:16`）与 `blueprint/placement/VerificationResult` **全仓无生产调用**（唯一相关命中是 `PlacementActionPlan:79` 调用同类的 `isSkip`）；任务 11 账本亦自记「`applyFluid` 与 `verify` 的生产消费者随任务 12 接入」。
 - **第一增量（下一窗口执行，先红后绿）**：把 VERIFY 接进 BUILD 流水线 —— ①读 `BuildJob` 的阶段驱动循环（tick/advance 与各相位处理，`:3195` 附近的 `BlueprintWorkRunner(new PlacementWorkPlan(segments), new BuildOperation())`）与 `server/PlacementJobTest` 的夹具入口（注释 `:2953-2954` 已说明同包用例要驱动真实建造阶段机、注入状态解析端口）；②**先写失败测试**：VERIFY 相位存在且顺序为 FINALIZE → VERIFY → NOTIFY；`VerificationResult` 的 warning/不一致成员**不得**退掉已判成功的单元（对照计划 379 行「VERIFY warning 不退已判成功单元」）；③实现最小接线（VERIFY 消费 `PlacementVerification.verify`，结果并入既有结算/通知路径，不新建并行结算结构）；④筛选测试 + 完整 build + `git diff --check` + 单独提交。
+
+### 任务 12 第一增量裁定：VERIFY 不接在建造流水线上（实测推翻计划 371 行的一种读法）
+
+- 尝试：按计划 379 行「VERIFY warning 不退已判成功单元」，把 `Stage.VERIFY` 插在 FINALIZE 之后、NOTIFY 之前，由 `PlacementVerification.verify(segmentActionPlan, worldObservation)` 做段级核对，只记 warning 样本、不退款。
+- **既有裁定反证**：`PlacementJobTest.worldChangesAfterFinalizeDoNotTriggerVerificationOrRefund`（`:1387-1408`，注释原文「FINALIZE后世界变化不再引入VERIFY扫描、漂移警告或退款」）要求 FINALIZE 之后不得再引入核对；实测插入后该用例改报「必须真实推进到目标阶段 expected:<NOTIFY> but was:<DONE>」——阶段粒度变化使 `advanceTo(NOTIFY)` 观察不到 NOTIFY。
+- **实测规模**：插入后 `PlacementJobTest` 由「63 tests completed, 1 failed（我的红）」变为「63 tests completed, 21 failed」，多数为 `PLACEMENT_FAILED`。直接原因：`PlacementVerification.verify` 对**没有冻结绑定**的写入成员抛 ISE（其 javadoc 自述「写入成员没有冻结绑定……没有目标就无从核对」），说明段级动作计划在建造路径上并不保证每个写入成员都有绑定。
+- **裁定**：**撤销本次接线**（枚举成员、switch 分支、`verifySegment`、`recordVerificationMismatch`、进度映射、导入、新增测试一并撤销），`ServerProjectionRegistry` 恢复原样，`PlacementJobTest` 全绿（`BUILD SUCCESSFUL`）。`PlacementVerification.verify` 的生产消费者不在这里，按计划任务 13 的服务端持久观察（`ProjectionObservationService`/`ObservationInvalidation`）接入，届时另起增量先红后绿。
+- **偏离记录（容器＝任务 12 步骤 3）**：任务 12 不新建 `BuildStage`，也不在建造阶段机新增 VERIFY 相位；计划 371 行 `BuildStage` 六成员里，VERIFY 由任务 13 的观察服务承担，其余五成员已由既有 `BuildJob.Stage` 覆盖。
+- **本增量唯一有效红证据**：桩状态下 `PlacementJobTest` 63 tests completed, 1 failed，断言消息 `必须真实推进到目标阶段 expected:<VERIFY> but was:<DONE>`。
+- **环境踩坑（务必遵守）**：本机 cmd 的当前目录搜索被禁用，`cmd.exe /c gradlew.bat` 报 `'gradlew.bat' is not recognized as an internal or external command`，会让 gradle **根本没启动**而读取到**过期 XML**、把旧结果误读为红。调用 gradle 必须用 `gradlew.bat` 的**绝对路径**（实测绝对路径 EXIT=0）。
