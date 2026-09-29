@@ -303,3 +303,21 @@ void ProjectionSubscription.invalidate(InvalidationReason reason);
 - 另见 43-47 行：「epoch 只由可靠通道建立……realtime 帧必须匹配一个已经由视图或回执建立起来的 epoch，自己不能凭空建立世代；建立之后旧世代的帧一律拒收」「换代由连接层（重连、换世界时的 `clear()`）保证被观察到」。
 - **结论**：已提交的 `ConnectionEpoch`/`ProjectionSubscription`（`4acfe7c`）**不是重复机制**，正好补上既有代码点名缺失的『连接层会话 generation』；计划步骤 4「把连接代和规则代写入网络消息与客户端缓存键」与该缺口是同一件事。**不要**再在客户端造第二套水位判定。
 - **下一增量（下一窗口执行）**：读 `network/BlueprintPlacementNetwork` 的解码/分发与主线程调度路径（`:438` 解码后 `QzArchitect.proxy.onProjectionView`；查 `addScheduledTask`/`schedule` 一类入口）与 `ServerProjectionRegistry.onPlayerLoggedIn:2438`，确定：①每连接/每登录如何分配会话代号（重连即换代）；②帧与排队回调如何携带该代号；③过期代号的任务在**执行前**被丢弃而不是执行后再纠正。**先写失败测试**：旧会话代号的排队回调（或帧）不得改变新会话建立的观察水位。
+
+### 任务 9 连接层会话代号：可行性结论与增量范围（第 47 轮取证）
+
+**上游事实（Qz-UILib，`D:/Code/MC/Qz-UILib`）**：
+- `net/api/NetReceiveContext.java`（57 行）只暴露 `getSide()`/`getSenderPlayer()`/`getSenderPlayerAs()`/`runOnMainThread(Runnable)`，**没有连接/会话标识**，`service` 字段私有且无访问器。
+- `net/api/NetService.java`：`sendCapabilityHandshakeToServer()`/`sendCapabilityHandshakeToPlayer(Object)`（`:295/:304`）是**传输层**握手（`sendMeta`），与任务 9 的**内容层**能力清单（内容→能力种类、契约版本、规则代）不同层，**不构成重复**；若将来要让清单上线，现有握手/信封是天然载体（记此备查）。断连由上游内部通知：`net/transport/vanilla/VanillaMixinTransport.java:89-93` → `NetService.onClientDisconnected()`（`:311`，仅失败 pending 请求/流，不携带会话代号）。
+- 结论：想从 `NetReceiveContext` 直接拿到会话代号必须**改上游公共 API**（属于「公共兼容承诺」这一高影响边界，需用户确认）。**本轮裁决：不走跨仓改动**，改由业务仓自持会话代号。
+
+**业务仓可用信号（本地即可实现）**：
+- 服务端已有钩子：`ServerProjectionRegistry.onPlayerLoggedIn:2438`、`ServerBlueprintLimitRegistry.onPlayerLoggedOut:121`（注释还明确「`NetReceiveContext.runOnMainThread` 队列内，因此同一玩家的连续请求按到达顺序处理」）。
+- 客户端：全仓**没有** `ClientDisconnectionFromServerEvent` 监听（grep 无命中），但可本地新增一个断连监听，或复用客户端既有的连接重建路径。
+- 排队点（缺口所在）：`network/BlueprintPlacementNetwork.handleInbound:340-355` 与 `handleProgress:357-370` 在**网络线程**取 `frame`/`side`/`sender`/`sequence` 后 `context.runOnMainThread(...)`，**捕获的内容里没有会话代号**，故旧连接的排队任务会在新会话里照常执行 —— 这正是 `ProjectionProgressState` 文档 57-60 行登记的那个窗口。
+
+**本增量范围（下一窗口执行，一个提交）**：
+1. 新建 `network/SessionEpochs`（平台无关）：`current()`、`advance()`、`isCurrent(ConnectionEpoch)`；**先写失败测试**（测试类 `SessionEpochsTest`，红用桩、绿用实现，红证据必须是断言失败）。
+2. 在 `handleInbound`/`handleProgress` 里于网络线程捕获当前代号，进入 `runOnMainThread` 的 Runnable 内**执行前**校验：非当前代号直接丢弃并记日志。
+3. 换代触发点必须同批接上（否则守卫是死代码）：服务端在 `onPlayerLoggedIn`/`onPlayerLoggedOut` 换代（按玩家），客户端在断连事件换代。
+4. 完整体检：筛选测试 + `gradlew build` + `git diff --check`，提交信息按计划步骤 4 口径（连接代只用于丢弃过期增量，协议版本常量不动）。
