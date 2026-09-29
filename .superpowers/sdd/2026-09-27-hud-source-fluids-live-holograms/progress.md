@@ -276,3 +276,15 @@ void ProjectionSubscription.invalidate(InvalidationReason reason);
 - 已建 `src/main/java/club/heiqi/qz_architect/network/CapabilityManifest.java`（119 行，平台无关值类型，`gradlew compileJava` EXIT=0）：字段 `formatVersion`/`contractVersion`/`rulesGeneration`/`environment`/`contents`；`serverCapabilities(...)` 从 `RuleSnapshot.descriptors()`（`descriptor().id()` + `descriptor().capability().id()`）枚举内容与能力种类、`snapshot.revision()` 取规则代、`snapshot.contractVersion()` 取契约版本；查询面 `supportsContent`/`supportsCapability`/`supportsProtocol`；`unknown()` 环境不被当作通配符；`contractVersion` 允许为 null（表示无契约可比较，由协商拒绝）。
 - **计划偏离（容器 = 任务 9 步骤 3）**：计划接口形状为 `serverCapabilities(EnvironmentManifest, RuleSnapshot)`，实现为 `serverCapabilities(int formatVersion, EnvironmentManifest, RuleSnapshot)`。原因（取证）：三个协议版本常量 `BlueprintPlacementProtocol.VERSION=0`、`BlueprintCaptureProtocol.VERSION=2`、`QzbpBinaryCodec.FORMAT_VERSION=3` **全部是 private**，清单既不硬编码版本，也不应为取值方便把协议类私有常量开放成公共契约；由调用方（协议实现处，能读到自己私有的版本常量）传入。
 - 未提交原因：消费者 `CapabilityNegotiation` 与三类失败测试尚未写，单独提交会留下无消费者的类型（违反「无消费者不建」）。**下一窗口顺序**：写 `CapabilityNegotiation` + `CapabilityNegotiationTest`（先红：版本不匹配 / 内容缺失 / 能力种类缺失均被拒并保留诊断、无静默降级）→ 最小实现 → 与 `CapabilityManifest` 一并提交（提交信息按计划步骤 5：`功能：建立能力协商与投影授权`，但本提交只含能力协商部分，投影授权在后续提交）。
+
+### 任务 9 服务端授权闭包：取证与裁决（第 44 轮，实现前必读）
+
+**真实缺口（有行号）**：`ServerProjectionRegistry.buildView():1943-1951` 把**全部投影**装进同一份 `View`；`broadcastView():1938-1939` 把这份全局视图广播给**所有**玩家；`:2468` 又以 `sendView(player, buildView())` 把同一份发给单个玩家。也就是说当前没有任何按玩家/权限/维度的过滤 —— 任何客户端都能收到别人投影的读数（`ProjectionReadout`）。这就是「普通客户端不能请求未授权投影、内容或库存」要修的点。
+
+**既有授权原语（复用，勿新造）**：`scopeFailure(EntityPlayerMP, int requestedDimension)`（`ServerProjectionRegistry:2565`，包内静态）、`ownerIdOf(EntityPlayerMP)`（`:2123`）、投影归属比对 `projection.getOwnerId().equals(ownerIdOf(player))`（`:1481/1639/1687`）、逐位置建造权限 `PlacementModeAdapter.canEditAt(player, world, x, y, z)`（`:3467/3690`）。
+
+**视距裁决（不要再造一套服务端裁剪）**：`client/placement/ProjectionVisibility`（44 行，**平台无关**，只依赖 `BlueprintPlacementProtocol.ProjectionBox`）的注释明确写着「取舍在客户端，因为画不画是渲染决定；服务端只负责说清楚『这里有一份投影、它占哪几格』」，其 `withinReach` 已被 `BlueprintPreviewRenderer:199-203` 用于按客户端可视距离裁剪预览。计划第 3 步要求「服务端以玩家、维度、投影状态、视距和权限生成授权闭包」——**裁决**：视距在授权闭包里只作为**授予范围的界**（参与订阅 scope 与缓存键），**不在服务端重复实现一遍可见性裁剪**；否则会出现两份「多远算看得见」的定义（框架正确优先于运行效率，重复判据是缝补）。因此本增量**不迁移也不复制** `ProjectionVisibility`，服务端过滤只做**归属 + 维度 + 权限**三项硬门禁。
+
+**本增量范围（下一窗口执行）**：把 `buildView()` 改为按观察者生成（`buildView(EntityPlayerMP viewer)`，只含 `ownerIdOf(viewer)` 拥有且 `scopeFailure(viewer, projectionDimension) == null` 的投影；无权限者的视图为空），`broadcastView()` 改为逐玩家生成并 `sendView(player, view)`，`:2468` 同改；新增失败测试证明「A 玩家看不到 B 玩家的投影读数」与「维度不符/无权限时视图为空」，红证据必须是断言失败。
+
+**待确认（实现前读）**：投影对象类型与其 `getOwnerId()`/`getDimension()` 访问器、`View`/`ProjectionReadout` 的构造形态（`BlueprintPlacementProtocol:1838/1851`）、以及 `buildView()` 现有调用点里是否有必须保留全局视图的路径（例如服务端自用的读数）。
