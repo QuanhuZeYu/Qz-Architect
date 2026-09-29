@@ -51,6 +51,14 @@ public final class BlueprintPlacementProtocol {
     /** 发布前恒为 0（未发布 ⇒ 直接推翻旧定义，不递增）。 */
     private static final int VERSION = 0;
 
+    /**
+     * 包内读取协议版本。
+     *
+     * <p>能力清单与协议实现同包：清单需要知道"现在说的是哪个协议版本"，但版本常量不应为此开放成公共契约，
+     * 也不应在清单里硬编码一份副本。</p>
+     */
+    static int protocolVersion() { return VERSION; }
+
     /** C2S：创建投影（提交蓝图 → 服务端持久化标记）。 */
     public static final int KIND_PROJECTION_CREATE = 10;
     /** C2S：投影操作（供料 / 建造 / 终结 / 再编辑 / 移动）。 */

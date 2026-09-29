@@ -41,8 +41,7 @@ public final class CapabilityManifest {
      * <p>协议版本由调用方（协议实现处，才能读到自己私有的版本常量）传入：本类型不硬编码任何协议版本，
      * 也不为取值方便把协议类的私有常量开放成公共契约。</p>
      */
-    public static CapabilityManifest serverCapabilities(int formatVersion, EnvironmentManifest environment,
-        RuleSnapshot snapshot) {
+    public static CapabilityManifest serverCapabilities(EnvironmentManifest environment, RuleSnapshot snapshot) {
         Objects.requireNonNull(snapshot, "snapshot");
         Map<ContentId, Set<ContentId>> declared = new LinkedHashMap<ContentId, Set<ContentId>>();
         for (ContributionDescriptor<?> descriptor : snapshot.descriptors()) {
@@ -53,8 +52,8 @@ public final class CapabilityManifest {
             }
             capabilities.add(descriptor.capability().id());
         }
-        return new CapabilityManifest(formatVersion, snapshot.contractVersion(), snapshot.revision(),
-            environment, declared);
+        return new CapabilityManifest(BlueprintPlacementProtocol.protocolVersion(), snapshot.contractVersion(),
+            snapshot.revision(), environment, declared);
     }
 
     /** 显式构造：测试与对端声明使用；能力集合必须自带归属，不从外部可变集合借引用。 */
