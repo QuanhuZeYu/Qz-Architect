@@ -564,7 +564,8 @@ public final class ServerProjectionRegistry {
                 environment.policy, environment.fingerprint);
             BudgetEnvironment.Snapshot previous = budgetChecks.put(id, environment);
             BudgetSnapshot saved = projection.getBudget();
-            boolean same = saved.getIdentity().equals(identity) && (previous == null || previous == environment);
+            boolean same = projection.hasSemanticBudget() && saved.getIdentity().equals(identity)
+                && (previous == null || previous == environment);
             if (same && saved.getStatus() == BudgetStatus.VALID) {
                 return;
             }
@@ -1124,6 +1125,10 @@ public final class ServerProjectionRegistry {
             PendingMaterialDemand demand = null;
             BuildJob demandOwner = null;
             if (mode == SupplyMode.NORMAL) {
+                if (!projection.hasSemanticBudget() || budgetChecks.get(id) != budgetEnvironment.current()) {
+                    activateBudget(projection, null);
+                    return false;
+                }
                 if (projection.getBudget().getStatus() == BudgetStatus.FAILED) {
                     finishSupply(run, Status.BLUEPRINT_INVALID);
                     return false;
@@ -1156,12 +1161,16 @@ public final class ServerProjectionRegistry {
             if (!work.hasTimeLeft()) return false;
             final PendingMaterialDemand capturedDemand = demand;
             final long revision = demand == null ? 0L : demand.revision();
+            final BudgetEnvironment.Snapshot sourceEnvironment = mode == SupplyMode.NORMAL ? budgetChecks.get(id) : null;
+            final long sourceGeneration = projection.getBudget().getGeneration();
             Map<MaterialRequirement, Long> obligations = demandOwner == null
                 ? Collections.<MaterialRequirement, Long>emptyMap() : demandOwner.supplyDemand();
             Map<MaterialIdentity, Long> beforeSupply = projection.getSuppliedTotals();
             Status result = transferSupply(projection, run.player, mode, obligations,
                 () -> projections.get(id) == projection && pendingSupplies.contains(run)
-                    && (capturedDemand == null || capturedDemand.revision() == revision));
+                    && (capturedDemand == null || capturedDemand.revision() == revision)
+                    && (sourceEnvironment == null || sourceEnvironment == budgetEnvironment.current()
+                        && sourceGeneration == projection.getBudget().getGeneration()));
             for (Map.Entry<MaterialIdentity, Long> entry : projection.getSuppliedTotals().entrySet()) {
                 // 这是跨身份的观测总数，不是资产账；超界饱和，不能把已持久成功的供料改报失败。
                 long delta = entry.getValue().longValue()
@@ -1288,6 +1297,16 @@ public final class ServerProjectionRegistry {
         if (mode == SupplyMode.NORMAL) {
             wanted.clear();
             for (MaterialManifest.Entry entry : projection.getManifest().entries()) wanted.put(entry.getKey(),entry.getNeed());
+            if (!projection.getManifest().fluidRequirements().isEmpty()) {
+                // NORMAL 按来源预算/S 供料；已消费的 B 不能让同一来源义务再次搬运。
+                MaterialBuffer supplied = new MaterialBuffer();
+                for (Map.Entry<MaterialIdentity, Long> entry : projection.getSuppliedTotals().entrySet()) {
+                    supplied.deposit(entry.getKey(), entry.getValue());
+                }
+                BudgetEnvironment.Snapshot environment = budgetChecks.get(Long.valueOf(projection.getId()));
+                if (environment == null) return Status.BLUEPRINT_INVALID;
+                wanted = environment.rules.planFluidSupply(wanted, projection.getManifest().fluidRequirements(), supplied);
+            }
         }
         Map<MaterialRequirement, Long> missing = mode == SupplyMode.NORMAL
             ? MaterialAllocation.plan(wanted,projection.getSuppliedTotals()).missing()
@@ -3760,6 +3779,8 @@ public final class ServerProjectionRegistry {
                 pz = worldZ(unit.partnerIndex);
                 partnerNeeds = !matchesDesired(partnerSlot, px, py, pz, true);
             }
+            // 同代价格是资源类别的权威；匹配只免除当前需求，不能免除漂移后的付款。
+            unitPrice(anchorSlot);
             // 动态轮次中的当前匹配可能在 APPLY 前改变，所有候选成员都保留冻结目标。
             verificationTargets.put(unit.anchorIndex, verificationTarget(anchorSlot));
             if (partnerSlot != null) verificationTargets.put(unit.partnerIndex, verificationTarget(partnerSlot));
@@ -4019,12 +4040,18 @@ public final class ServerProjectionRegistry {
                     : checkEditable(partnerSlot, px, py, pz))) {
                     return false;
                 }
-                if (fluidRequirements.containsKey(Long.valueOf(unit.anchorIndex))) {
+                if (!unitPrice(anchorSlot).fluidRequirements().isEmpty()) {
                     if (unit.partnerIndex >= 0L) {
                         failAt(Status.PLACEMENT_FAILED, new IllegalStateException("Unsupported grouped fluid unit"), ax, ay, az);
                         return false;
                     }
-                    return finalizePass || writeFluidUnit(unit, anchorSlot, ax, ay, az);
+                    if (finalizePass) return true;
+                    if (!fluidTransactions.containsKey(Long.valueOf(unit.anchorIndex))) {
+                        // DYNAMIC 预检匹配后发生漂移：重新登记需求并冻结付款，缺料必须零写退出。
+                        addUnitCost(unit.anchorIndex, anchorSlot);
+                        if (!prepareFluidPayments()) return false;
+                    }
+                    return writeFluidUnit(unit, anchorSlot, ax, ay, az);
                 }
                 if (!pendingUnits.containsKey(Long.valueOf(unit.anchorIndex)) && !chargeUnit(unit, anchorSlot)) {
                     return false;
@@ -4051,7 +4078,7 @@ public final class ServerProjectionRegistry {
                     settleUnit(unit.anchorIndex, true);
                 }
                 return true;
-            } catch (RuntimeException | LinkageError | StackOverflowError failure) {
+            } catch (IOException | RuntimeException | LinkageError | StackOverflowError failure) {
                 worldBridge.clearObservation();
                 refundVerdict = "decision-exception;actual=unknown";
                 settleUnit(unit.anchorIndex, false);
@@ -4066,7 +4093,14 @@ public final class ServerProjectionRegistry {
         private boolean prepareFluidPayments() {
             if (fluidRequirements.isEmpty()) return true;
             Map<MaterialIdentity, Long> selected = new LinkedHashMap<>();
+            for (Map.Entry<Long, FluidContainerTransaction> existing : fluidTransactions.entrySet()) {
+                if (demand.contains(existing.getKey())) {
+                    MaterialIdentity identity = existing.getValue().supply();
+                    selected.put(identity, Math.addExact(selected.getOrDefault(identity, 0L), 1L));
+                }
+            }
             for (Map.Entry<Long, FluidRequirement> requirement : fluidRequirements.entrySet()) {
+                if (fluidTransactions.containsKey(requirement.getKey())) continue;
                 TransferKey key = TransferKey.of("build:" + projection.getId() + ":" + java.util.UUID.randomUUID());
                 FluidContainerTransaction transaction = null;
                 for (MaterialBuffer.Entry entry : projection.getBuffer().entries()) {

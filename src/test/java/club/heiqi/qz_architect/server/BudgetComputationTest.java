@@ -495,7 +495,7 @@ public class BudgetComputationTest {
     }
 
     @Test
-    public void trustedFreeBudgetHasStableIdentityAcrossSessions() throws Exception {
+    public void trustedIdentityStillRequiresSemanticBudgetAfterRestore() throws Exception {
         // Forge 的 Loader 构造器硬转 LaunchClassLoader；Gradle JUnit 没有启动器，直接调用会
         // ClassCastException 并正确降级成不可证明环境。这里只补齐空模组平台事实，不伪造预算指纹。
         Field loaderInstance = cpw.mods.fml.common.Loader.class.getDeclaredField("instance");
@@ -531,8 +531,13 @@ public class BudgetComputationTest {
             Projection loaded = projections(registry).get(Long.valueOf(restored.getId()));
             long generation = loaded.getBudget().getGeneration();
             invoke(registry, "activateBudget", new Class<?>[] { Projection.class, club.heiqi.qz_architect.blueprint.model.CellSource.class }, loaded, null);
-            assertEquals("可信 VALID(empty) 重启命中不重开世代", generation, loaded.getBudget().getGeneration());
-            assertTrue("命中不建立扫描任务", budgets(registry).isEmpty());
+            // 旧正文不能区分明确免费与被忽略的纯流体；指纹可信也不能证明语义预算完整。
+            assertEquals("恢复后重算缺失的语义正文", Math.addExact(generation, 1L), loaded.getBudget().getGeneration());
+            assertFalse("建立独立扫描任务", budgets(registry).isEmpty());
+            long rebuilt = loaded.getBudget().getGeneration();
+            invoke(registry, "activateBudget", new Class<?>[] { Projection.class,
+                club.heiqi.qz_architect.blueprint.model.CellSource.class }, loaded, null);
+            assertEquals("同会话只重算一次", rebuilt, loaded.getBudget().getGeneration());
         } finally {
             loaderInstance.set(null, previousLoader);
         }

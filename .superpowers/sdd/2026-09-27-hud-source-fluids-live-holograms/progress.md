@@ -452,3 +452,12 @@ void ProjectionSubscription.invalidate(InvalidationReason reason);
 - VERIFY 核对实际成功成员（含跨片伙伴），预检冻结全部候选目标；漂移与可识别的不可读仅计 warning，不追溯退款。修复 FINALIZE 消费 appliedCells 导致核验漏成员，以及终态释放预留误清未消费需求。
 - 最终筛选 EXIT=0：4 suites / 72 tests / 0 failures / 0 errors / 0 skipped。完整 build EXIT=0：163 suites / 1221 tests / 0 failures / 0 errors / 3 skipped；统计来自当次 XML 程序汇总。初次完整 build 仅因新增测试通配导入违反 Checkstyle 失败，修复后已全量重跑。
 - 未启动实机；任务 13–16 未实施。任务无对应 issue：本仓尚无远端与 issue 体系，本次由编号设计任务派工。原始日志与最终提交哈希见工作站 task-12-report.md。
+
+### 任务 12 首轮评审修复：动态流体付款与 NORMAL 来源供料
+
+- Important 1 有效红：真实 DYNAMIC 在 PREFLIGHT 匹配后、APPLY 前源消失，无容器仍免费写一次；有容器也未在首写前扣除。修复以同代冻结价格识别流体资源，漂移重新登记 D 并选取整件事务；无事务零写、保留需求，有事务复用持久 ATTEMPTING。现有未消费事务参与容器分配，避免重复承诺；未漂移匹配在 DYNAMIC/冻结模式均零费。
+- Important 2 有效红：真实 NORMAL 的纯流体来源预算已 VALID、请求 SUCCESS，主栏两水桶仍为两桶。来源预算现独立累计语义流体，物品与流体在同一代次/前缀门整片原子提交；NORMAL 使用同代容器贡献者把预算映射为精确物品需求，以 S 抵扣，经既有 escrow 写入 S/B 与磁盘。实际取走一桶后，B 即使已消费，重复 NORMAL 仍不会过供。
+- 持久缓存裁决：当前格式不保存语义流体正文，恢复后 VALID/PARTIAL 主动重算；不能从空物品正文证明蓝图免费。代价是重启首次使用多一次扫描，同会话复用完整语义预算；规则代与预算代在供料提交前再次核对。未修改协议版本。
+- Minor：旧测试注释改为 FINALIZE 后瞬时只读 VERIFY 记录漂移 warning、不追溯退款。
+- 相关筛选 EXIT=0：7 suites / 175 tests / 0 failures / 0 errors / 0 skipped。最终完整 build（含 checkstyleMain/checkstyleTest）EXIT=0：163 suites / 1225 tests / 0 failures / 0 errors / 3 skipped；当次 XML 程序汇总并归档。流体片溢出、重复/迟到前缀、换代清空、恢复重算与既有普通收费/持久结算均通过。
+- 原始红/绿/build 日志、逐次 XML 汇总及最终提交见工作站 task-12-fix-report.md。仅本地增量提交，未实机验证；提交后等待独立复评，未放行任务 13。

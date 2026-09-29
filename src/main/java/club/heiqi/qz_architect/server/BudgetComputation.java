@@ -4,6 +4,8 @@ import java.io.IOException;
 import java.util.LinkedHashMap;
 import java.util.Map;
 
+import club.heiqi.qz_architect.blueprint.fluid.FluidRequirement;
+
 import club.heiqi.qz_architect.QzArchitect;
 import club.heiqi.qz_architect.blueprint.model.CellSource;
 import club.heiqi.qz_architect.blueprint.capture.CaptureWorkPlan;
@@ -291,6 +293,7 @@ final class BudgetComputation {
         long prefix = projection.getBudget().getScannedPrefix();
         long next = prefix;
         Map<MaterialRequirement, Long> contribution = new LinkedHashMap<MaterialRequirement, Long>();
+        Map<FluidRequirement, Long> fluids = new LinkedHashMap<>();
         try {
             // 定义尚未完成时只推进校验，绝不发布半份输入的预算或把未就绪当空 cell。
             if (definition != null && !definition.isReady()) {
@@ -340,6 +343,9 @@ final class BudgetComputation {
                 BlueprintContent sourceContent = cursor.getContent(localX, localY, localZ);
                 MaterialPrice price = priceAt(sourceContent, localX, localY, localZ);
                 if (price == null) break; // 伙伴仍在同一串行 IO 端口读取；当前格不提交、不计价。
+                for (FluidRequirement fluid : price.fluidRequirements()) {
+                    fluids.put(fluid, Math.addExact(fluids.getOrDefault(fluid, 0L), fluid.units()));
+                }
                 for (Map.Entry<MaterialRequirement, Long> item : price.requirements().entrySet()) {
                     MaterialRequirement key = item.getKey();
                     contribution.put(key, Math.addExact(contribution.getOrDefault(key, 0L), item.getValue()));
@@ -355,7 +361,7 @@ final class BudgetComputation {
             if (next == prefix || cancelled || environmentChanged()) {
                 return false;
             }
-            return projection.advanceBudget(generation, prefix, next, contribution);
+            return projection.advanceBudget(generation, prefix, next, contribution, fluids);
         } catch (IOException | RuntimeException | LinkageError | StackOverflowError failure) {
             if (cancelled || environmentChanged()) {
                 return false;

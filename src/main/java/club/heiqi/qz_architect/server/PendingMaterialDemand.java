@@ -70,6 +70,7 @@ final class PendingMaterialDemand {
     void clear() { units.clear(); fluidUnits.clear(); amounts.clear(); fluidAmounts.clear(); complete = false; revision++; }
     void complete() { complete = true; revision++; }
     boolean isComplete() { return complete; }
+    boolean contains(long anchor) { return units.containsKey(anchor) || fluidUnits.containsKey(anchor); }
     long revision() { return revision; }
     Map<MaterialRequirement, Long> amounts() { return Collections.unmodifiableMap(new LinkedHashMap<MaterialRequirement, Long>(amounts)); }
     /** 只读流体义务快照：供真实动态供料、BUILD 容器规划和缺料读数消费；此表不记资产账。 */

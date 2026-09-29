@@ -153,6 +153,40 @@ public class ProjectionModelTest {
         assertEquals(BudgetStatus.FAILED, projection.getBudget().getStatus());
     }
 
+    /** 流体与物品贡献共享提交门；溢出不能留下半片，迟到片不能伪装完整。 */
+    @Test
+    public void semanticFluidBudgetCommitsAtomicallyAndResetsWithGeneration() throws Exception {
+        Projection projection = sample();
+        club.heiqi.qz_architect.blueprint.fluid.FluidRequirement fluid =
+            new club.heiqi.qz_architect.blueprint.fluid.FluidRequirement(
+                club.heiqi.qz_architect.blueprint.model.ContentId.parse("minecraft:water"), 1000L,
+                club.heiqi.qz_architect.blueprint.model.ContentId.parse("qz_architect:fluid_units"));
+        MaterialRequirement stone = club.heiqi.qz_architect.integration.minecraft.MaterialTestValues.requirement(
+            club.heiqi.qz_architect.integration.minecraft.MaterialTestValues.identity("minecraft:stone", 0, null));
+        long generation = projection.beginBudget("fluids", 4L);
+        long maximum = Long.MAX_VALUE / fluid.units() * fluid.units();
+        assertTrue(projection.advanceBudget(generation, 0L, 1L, java.util.Collections.emptyMap(),
+            java.util.Collections.singletonMap(fluid, maximum)));
+        assertFalse(projection.advanceBudget(generation, 0L, 1L, java.util.Collections.emptyMap(),
+            java.util.Collections.singletonMap(fluid, 1000L)));
+        assertThrows(ArithmeticException.class, () -> projection.advanceBudget(generation, 1L, 2L,
+            java.util.Collections.singletonMap(stone, 2L), java.util.Collections.singletonMap(fluid, 1000L)));
+        assertEquals(1L, projection.getBudget().getScannedPrefix());
+        assertEquals(0L, projection.getManifest().needOf(stone));
+        assertEquals(Long.valueOf(maximum), projection.getManifest().fluidRequirements().get(fluid));
+        Projection restored = ProjectionCodec.decode(ProjectionCodec.encode(projection));
+        assertFalse(restored.hasSemanticBudget());
+        assertTrue(projection.hasSemanticBudget());
+        long next = projection.beginBudget("fluids-next", 4L);
+        assertTrue(projection.getManifest().isEmpty());
+        assertFalse(projection.advanceBudget(generation, 1L, 2L, java.util.Collections.emptyMap(),
+            java.util.Collections.singletonMap(fluid, 1000L)));
+        assertTrue(projection.advanceBudget(next, 0L, 4L, java.util.Collections.emptyMap(),
+            java.util.Collections.singletonMap(fluid, 1000L)));
+        assertEquals(BudgetStatus.VALID, projection.getBudget().getStatus());
+        assertFalse(projection.getManifest().isEmpty());
+    }
+
     /** 解析失败连体积都未知时，不得借伪造体积或旧贡献展示进度。 */
     @Test
     public void undecodableBlueprintFailureHasNoFabricatedVolume() throws Exception {

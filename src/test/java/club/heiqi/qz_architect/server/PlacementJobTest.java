@@ -1402,7 +1402,7 @@ public class PlacementJobTest {
         }
     }
 
-    /** FINALIZE后世界变化不再引入VERIFY扫描、漂移警告或退款。 */
+    /** FINALIZE 后由瞬时只读 VERIFY 记录漂移 warning，不追溯退款。 */
     @Test
     public void worldChangesAfterFinalizeProduceVerificationWarningWithoutRefund() throws Exception {
         ShellWorld world = world(0, Files.createTempDirectory("placement-no-verify-").toFile());

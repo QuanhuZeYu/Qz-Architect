@@ -405,6 +405,105 @@ public class PlacementPlatformWiringTest {
         }
     }
 
+    /** NORMAL 使用完整来源预算；目标已匹配也必须实际取料，消费 B 后重复请求仍按 S 抵扣。 */
+    @Test
+    public void normalFluidSupplyUsesSourceBudgetAndCumulativeSupply() throws Exception {
+        try (club.heiqi.qz_architect.integration.minecraft.FluidPlacementFixture host =
+                 new club.heiqi.qz_architect.integration.minecraft.FluidPlacementFixture();
+             club.heiqi.qz_architect.integration.minecraft.ContentRulesTestSupport scope =
+                 new club.heiqi.qz_architect.integration.minecraft.ContentRulesTestSupport()) {
+            ContentId sourceId = ContentId.parse("normal_test:water_source");
+            ContentId water = ContentId.parse("minecraft:water");
+            Block source = new Block(net.minecraft.block.material.Material.water) {};
+            Method raw = FMLControlledNamespacedRegistry.class.getDeclaredMethod(
+                "addObjectRaw", int.class, String.class, Object.class);
+            raw.setAccessible(true);
+            raw.invoke(Block.blockRegistry, 20, sourceId.toString(), source);
+            club.heiqi.qz_architect.integration.minecraft.MinecraftContributions.register(sourceId,
+                club.heiqi.qz_architect.integration.minecraft.MinecraftContentCapabilities.COST, () ->
+                    new club.heiqi.qz_architect.blueprint.adapter.BoundContribution<>(
+                        new club.heiqi.qz_architect.blueprint.adapter.ContributionDescriptor<>(sourceId,
+                            club.heiqi.qz_architect.integration.minecraft.MinecraftContentCapabilities.COST,
+                            club.heiqi.qz_architect.blueprint.adapter.ContentSelection.indexed(Collections.singletonList(sourceId)),
+                            club.heiqi.qz_architect.blueprint.adapter.SchemaRange.exactly(LegacyBlockStateEncoding.SCHEMA),
+                            10, "normal-fluid-cost-v1",
+                            club.heiqi.qz_architect.blueprint.adapter.ContributionDescriptor.ExecutionDomain.OWNER_THREAD),
+                        (content, resolved) -> club.heiqi.qz_architect.blueprint.adapter.ConversionResult.supported(
+                            club.heiqi.qz_architect.integration.minecraft.MaterialPrice.ofFluid(
+                                new club.heiqi.qz_architect.blueprint.fluid.FluidRequirement(water, 1000L,
+                                    ContentId.parse("qz_architect:fluid_units"))))));
+            club.heiqi.qz_architect.integration.minecraft.MinecraftContributions.register(sourceId,
+                club.heiqi.qz_architect.integration.minecraft.MinecraftContentCapabilities.FLUID_SOURCE, () ->
+                    new club.heiqi.qz_architect.blueprint.adapter.BoundContribution<>(
+                        new club.heiqi.qz_architect.blueprint.adapter.ContributionDescriptor<>(sourceId,
+                            club.heiqi.qz_architect.integration.minecraft.MinecraftContentCapabilities.FLUID_SOURCE,
+                            club.heiqi.qz_architect.blueprint.adapter.ContentSelection.indexed(Collections.singletonList(sourceId)),
+                            club.heiqi.qz_architect.blueprint.adapter.SchemaRange.exactly(
+                                club.heiqi.qz_architect.integration.minecraft.MinecraftContentCapabilities.OBSERVATION),
+                            10, "normal-fluid-source-v1",
+                            club.heiqi.qz_architect.blueprint.adapter.ContributionDescriptor.ExecutionDomain.OWNER_THREAD),
+                        observation -> club.heiqi.qz_architect.blueprint.fluid.FluidSourceObservation.source(
+                            water, new club.heiqi.qz_architect.blueprint.model.StateValue[0])));
+            club.heiqi.qz_architect.integration.minecraft.MinecraftContributions.register(
+                club.heiqi.qz_architect.integration.minecraft.vanilla.VanillaFluidContainerAdapter.contributionId(),
+                club.heiqi.qz_architect.integration.minecraft.MinecraftContentCapabilities.FLUID_CONTAINER,
+                club.heiqi.qz_architect.integration.minecraft.vanilla.VanillaFluidContainerAdapter::binding);
+            scope.publish();
+            BlueprintHeader header = new BlueprintHeader(sourceId, "normal-fluid", 1, 1, 1);
+            PaletteIdVolume.Builder ids = new PaletteIdVolume.Builder(CubicCell.VOLUME, 2);
+            for (int i = 0; i < CubicCell.VOLUME; i++) ids.append(i == 0 ? 1 : 0);
+            ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+            QzbpCodec.write(Blueprint.builder(header).append(new CubicCell(new BlueprintState[] {
+                BlueprintState.empty(), LegacyBlockStateEncoding.opaque(sourceId, 0) }, ids.freeze())).build(), bytes);
+            File dir = temporaryDirectory();
+            ShellWorld world = world(0, dir);
+            ShellPlayer player = player(server("tester"), world, "tester", 0);
+            setField(player, net.minecraft.entity.player.EntityPlayer.class, "capabilities",
+                new net.minecraft.entity.player.PlayerCapabilities());
+            Item waterBucket = (Item) Item.itemRegistry.getObject("minecraft:water_bucket");
+            player.inventory.mainInventory[0] = new ItemStack(waterBucket, 2, 0);
+            world.setBlock(0, 64, 0, source, 0, 2);
+            ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
+            useWorldDirectory(dir);
+            ReceiptRecorder created = new ReceiptRecorder();
+            manager().create(player, createRequest(0, false, bytes.toByteArray()), created);
+            assertEquals(Status.SUCCESS, created.status());
+            long id = created.receipt.getProjectionId();
+            Projection projection = projectionsOf(manager()).get(Long.valueOf(id));
+            ReceiptRecorder normal = new ReceiptRecorder();
+            manager().operate(player, OperationRequest.supply(id, 1L,
+                club.heiqi.qz_architect.blueprint.projection.SupplyMode.NORMAL), normal);
+            for (int i = 0; i < 256 && !normal.receipt.isSettled(); i++) manager().onServerTick(tick());
+            assertTrue("NORMAL 必须收敛", normal.receipt.isSettled());
+            assertEquals(BudgetStatus.VALID, projection.getBudget().getStatus());
+            assertEquals(Status.SUCCESS, normal.status());
+            assertFalse("纯流体来源预算不能表示成空需求", projection.getManifest().isEmpty());
+            assertEquals(1, projection.getManifest().fluidRequirements().size());
+            MaterialIdentity bucket = club.heiqi.qz_architect.integration.minecraft.MaterialTestValues.identity(
+                "minecraft:water_bucket", 0, null);
+            assertEquals("来源流体预算必须实际取走主栏一桶", 1, player.inventory.mainInventory[0].stackSize);
+            assertEquals(1L, projection.getBuffer().amountOf(bucket));
+            assertEquals(Long.valueOf(1L), projection.getSuppliedTotals().get(bucket));
+            Projection restored = ProjectionStore.loadAll(dir).get(0);
+            assertEquals(Long.valueOf(1L), restored.getSuppliedTotals().get(bucket));
+            assertFalse("持久格式未包含流体正文，恢复后必须重算", restored.hasSemanticBudget());
+            long generation = restored.getBudget().getGeneration();
+            projectionsOf(manager()).put(Long.valueOf(id), restored);
+            projection = restored;
+            assertTrue(projection.getBuffer().withdraw(bucket, 1L));
+            ReceiptRecorder repeat = new ReceiptRecorder();
+            manager().operate(player, OperationRequest.supply(id, 2L,
+                club.heiqi.qz_architect.blueprint.projection.SupplyMode.NORMAL), repeat);
+            for (int i = 0; i < 256 && !repeat.receipt.isSettled(); i++) manager().onServerTick(tick());
+            assertTrue(repeat.receipt.isSettled());
+            assertEquals(Status.SUCCESS, repeat.status());
+            assertTrue(projection.getBudget().getGeneration() > generation);
+            assertFalse(projection.getManifest().fluidRequirements().isEmpty());
+            assertEquals("B 已消费，NORMAL 仍按累计 S 防止过供", 1, player.inventory.mainInventory[0].stackSize);
+            assertEquals(0L, projection.getBuffer().amountOf(bucket));
+        }
+    }
+
     /** 等待完整预算的正常请求占满配额，也不能阻塞动态；高请求号完成不作废已受理低号。 */
     @Test
     public void dynamicSupplyPassesAFullNormalQueueWithoutInvalidatingOlderRequests() throws Exception {

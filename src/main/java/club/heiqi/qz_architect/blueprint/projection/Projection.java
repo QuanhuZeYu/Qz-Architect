@@ -3,6 +3,8 @@ package club.heiqi.qz_architect.blueprint.projection;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.Map;
+
+import club.heiqi.qz_architect.blueprint.fluid.FluidRequirement;
 import java.util.Objects;
 
 import club.heiqi.qz_architect.blueprint.placement.LayerOrder;
@@ -84,6 +86,8 @@ public final class Projection {
     private long closingRequestId;
     private Map<MaterialIdentity, Long> closingOpeningBalance = Collections.emptyMap();
     private BudgetSnapshot budget = BudgetSnapshot.UNKNOWN;
+    // 当前持久格式只保存物品正文；恢复后必须重算完整语义预算，禁止沿用旧 VALID/PARTIAL。
+    private boolean semanticBudget;
 
     /**
      * @param id        投影 id（服务端分配，全局唯一且跨重启不重用）
@@ -414,6 +418,10 @@ public final class Projection {
         return budget;
     }
 
+    public boolean hasSemanticBudget() {
+        return semanticBudget;
+    }
+
     /** 完整定义的 SHA-256；同一投影只计算一次，纯平移与层序不会失效。 */
     public String getQzbpDigest() {
         if (qzbpDigest == null) {
@@ -428,6 +436,7 @@ public final class Projection {
         BudgetSnapshot next = new BudgetSnapshot(BudgetStatus.PARTIAL, generation, identity, 0L, expectedVolume);
         manifest.replace(Collections.<MaterialRequirement, Long>emptyMap());
         budget = next;
+        semanticBudget = true;
         return generation;
     }
 
@@ -437,6 +446,12 @@ public final class Projection {
      */
     public boolean advanceBudget(long generation, long expectedPrefix, long nextPrefix,
         Map<MaterialRequirement, Long> contributions) {
+        return advanceBudget(generation, expectedPrefix, nextPrefix, contributions, Collections.emptyMap());
+    }
+
+    public boolean advanceBudget(long generation, long expectedPrefix, long nextPrefix,
+        Map<MaterialRequirement, Long> contributions,
+        Map<FluidRequirement, Long> fluidContributions) {
         if (!acceptsBudgetPrefix(generation, expectedPrefix)) {
             return false;
         }
@@ -446,7 +461,7 @@ public final class Projection {
         BudgetStatus status = nextPrefix == budget.getExpectedVolume() ? BudgetStatus.VALID : BudgetStatus.PARTIAL;
         BudgetSnapshot next = new BudgetSnapshot(status, generation, budget.getIdentity(), nextPrefix,
             budget.getExpectedVolume());
-        manifest.append(contributions);
+        manifest.append(contributions, fluidContributions);
         budget = next;
         return true;
     }
@@ -457,6 +472,7 @@ public final class Projection {
         BudgetSnapshot next = new BudgetSnapshot(BudgetStatus.FAILED, generation, identity, 0L, 0L);
         manifest.replace(Collections.<MaterialRequirement, Long>emptyMap());
         budget = next;
+        semanticBudget = true;
         return generation;
     }
 
@@ -485,6 +501,7 @@ public final class Projection {
         }
         manifest.replace(amounts);
         budget = restored;
+        semanticBudget = false;
     }
 
     private static Map<MaterialIdentity, Long> copyAmounts(Map<MaterialIdentity, Long> amounts) {
