@@ -8,6 +8,9 @@ import java.util.Map;
 import net.minecraft.item.Item;
 import org.junit.Test;
 import club.heiqi.qz_architect.blueprint.adapter.ConversionResult;
+import club.heiqi.qz_architect.blueprint.fluid.FluidSourceObservation;
+import club.heiqi.qz_architect.blueprint.fluid.RawContent;
+import club.heiqi.qz_architect.blueprint.model.StateValue;
 import club.heiqi.qz_architect.blueprint.model.BlueprintContent;
 import club.heiqi.qz_architect.blueprint.model.ComponentData;
 import club.heiqi.qz_architect.blueprint.model.ContentId;
@@ -17,6 +20,19 @@ import club.heiqi.qz_architect.integration.minecraft.ResolvedBlockState;
 
 /** 用冻结物品观察检验纯映射；不将局部物品对象冒称为完整原版注册表集成。 */
 public class VanillaMaterialRulesTest {
+    @Test public void sourceFluidUsesUnitsAndNonSourceNeverBecomesFree() {
+        VanillaMaterialRules rules = new VanillaMaterialRules(new HashMap<ContentId, Item>());
+        ConversionResult<MaterialPrice> source = rules.fluidPrice(
+            FluidSourceObservation.source(id("water"), new StateValue[] { StateValue.integer(0) }), 2000L);
+        assertEquals(ConversionResult.Kind.SUPPORTED, source.kind());
+        assertEquals(2000L, source.value().fluidRequirements().get(0).units());
+        assertEquals(ConversionResult.Kind.UNSUPPORTED, rules.fluidPrice(
+            FluidSourceObservation.flowing(id("water"), new StateValue[] { StateValue.integer(1) }), 1000L).kind());
+        assertEquals(ConversionResult.Kind.UNSUPPORTED, rules.fluidPrice(
+            FluidSourceObservation.unknown(id("water"), "无法证明为源流体", RawContent.bytes(new byte[] { 1 })), 1000L).kind());
+        assertEquals(ConversionResult.Kind.UNSUPPORTED, rules.fluidPrice(
+            FluidSourceObservation.source(id("water"), new StateValue[0]), 0L).kind());
+    }
     @Test public void doubleSlabsRequireTwoItemsOfTheirVariant() throws Exception {
         Item stone = new Item();
         Item wood = new Item();

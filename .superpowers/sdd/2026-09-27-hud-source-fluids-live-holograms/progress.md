@@ -58,7 +58,18 @@
 - 完整验证：`gradlew.bat build --no-daemon` — `BUILD SUCCESSFUL`；`git diff --check` — 通过；`blueprint/**` 平台 import 检查 — `0` 条 `net.minecraft` / `net.minecraftforge`。
 - 裁决：未知 schema、未知组件、未观察、明确忽略和损坏载荷保持不同语义；v3 不提供 v1/v2 猜测解码；服务端限额来自配置 Schema/YAML 与 `/qz_architect config` 写路径，不使用 JVM 系统属性覆盖。
 - 提交：已完成本地提交，提交说明：`功能：统一 QZBP v3 编解码与限额`。
-任务 6：未开始
+
+## 任务 6：已完成
+
+- 失败测试：新增 `FluidSourceObservationTest`、`FluidContainerPolicyTest`，在 `blueprint.fluid` 生产类型尚未实现时由 `compileTestJava` 报 30 个缺失符号；随后 `VanillaFluidAdapterTest` 首次运行以两个 `AssertionError` 暴露真实缺陷——`fluidId` 用 `block == Blocks.water` 恒等比较，纯 JVM 未 bootstrap 时 `Blocks.*` 全为 `null`，`Blocks.stone` 因此被误判为水源；水桶同样因 `Items.water_bucket` 为 `null` 被报 UNSUPPORTED。
+- 最小实现：新增不可变 `RawContent`、`FluidSourceObservation`（SOURCE/FLOWING/FALLING/UNKNOWN，UNKNOWN 必须同时给出 cause 与原始内容，其余状态不得携带未知诊断）、`FluidRequirement`（按流体身份+单位+schema，拒绝非正数量）、`FluidContainerReturn`（NONE/EMPTY/PARTIAL）、`FluidContainerOffer`（REUSABLE/CONSUMABLE/PARTIAL/UNSUPPORTED）、`FluidContainerAction`、`FluidContainerPolicy`（执行前校验身份、容量与余量守恒，整桶容器不能证明部分余量即拒绝）。
+- 边界适配器：新增 `MinecraftFluidSourceAdapter`、`MinecraftFluidContainerAdapter` 与 `VanillaFluidSourceAdapter`、`VanillaFluidContainerAdapter`；身份改为按**原版注册名**解析（`minecraft:water`/`flowing_water`/`lava`/`flowing_lava`、`minecraft:water_bucket`/`lava_bucket`），空方块与空注册身份一律 UNKNOWN 并保留原始名+metadata，不再依赖静态字段恒等。metadata 语义抽成纯函数：bit 3 为下落、低 3 位等级 0 才是可证明的源。
+- 计价接入：`MaterialPrice` 增加不可变流体需求集合与 `ofFluid`/`ofFluids`/`fluidRequirements()`（`isFree()` 同时考虑物品与流体）；`VanillaMaterialRules.fluidPrice(observation, units)` 只为可证明的原版水/岩浆源生成按单位需求，flowing/下落/未知/非正数量返回 UNSUPPORTED 并保留诊断。
+- 测试替身的修复依据：`VanillaFluidAdapterTest` 改用仓库既有 `FMLControlledNamespacedRegistry` 替身（同 `VanillaContentContributorTest`/`RegisteredPriceFixture`），按注册名注册替身方块与桶，并在 `@After` 还原全局注册表；恒等比较缺陷因此有了可复现证据。
+- 筛选测试：`blueprint.fluid.*`、`VanillaFluidAdapterTest`、`VanillaMaterialRulesTest`、`VanillaContentContributorTest`、`MinecraftContentRulesTest`、`BudgetComputationTest` — `BUILD SUCCESSFUL`。
+- 完整验证：`gradlew.bat build --no-daemon` — `BUILD SUCCESSFUL`；`git diff --check` — 通过。
+- 裁决（含未接线项）：计划文件列出的 `VanillaContentContributor` 本轮未改——流体能力目前没有生产消费者，按「不写无消费者接线」留给消费它的任务七（捕获排除非源）与任务十一（流体 APPLY）在各自任务内绑定，避免先占位再重构。**风险移交**：`MaterialPrice` 现在可能只带流体需求，而 `PendingMaterialDemand`、`BudgetComputation`、`ServerProjectionRegistry` 仍只迭代 `items()`；当前 `fluidPrice` 尚无生产调用者，故该路径不可达，但任务八（`PendingMaterialDemand`）与任务十一必须在接入流体需求时显式拒绝或计价，禁止把流体需求静默当空气。
+- 提交：待本次本地提交，提交说明：`功能：接入源流体语义与容器供料`。
 任务 7：未开始
 任务 8：未开始
 任务 9：未开始

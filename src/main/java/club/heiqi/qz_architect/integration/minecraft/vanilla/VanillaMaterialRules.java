@@ -11,6 +11,8 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 import net.minecraft.item.Item;
 import club.heiqi.qz_architect.blueprint.adapter.ConversionResult;
+import club.heiqi.qz_architect.blueprint.fluid.FluidRequirement;
+import club.heiqi.qz_architect.blueprint.fluid.FluidSourceObservation;
 import club.heiqi.qz_architect.blueprint.model.BlueprintContent;
 import club.heiqi.qz_architect.blueprint.model.ContentId;
 import club.heiqi.qz_architect.integration.minecraft.MaterialPrice;
@@ -31,6 +33,28 @@ public final class VanillaMaterialRules {
             if (id > 0) numeric.put(id, item);
         }
         numericItems = Collections.unmodifiableMap(numeric);
+    }
+    /** 可靠源流体按单位计价；flowing、下落和未知观察均拒绝供料。 */
+    public ConversionResult<MaterialPrice> fluidPrice(FluidSourceObservation observation, long units) {
+        if (observation == null) return ConversionResult.unsupported("流体观察为空");
+        if (!observation.isReliableSource()) {
+            String cause = observation.cause();
+            return ConversionResult.unsupported(cause == null ? "非源流体不能作为供料" : cause);
+        }
+        String path = observation.fluid().getPath();
+        if (!("water".equals(path) || "lava".equals(path))
+            || !"minecraft".equals(observation.fluid().getNamespace())) {
+            return ConversionResult.unsupported("原版材料规则不支持该流体: " + observation.fluid());
+        }
+        try {
+            return ConversionResult.supported(MaterialPrice.ofFluid(new FluidRequirement(observation.fluid(), units,
+                ContentId.parse("qz_architect:fluid_units"))));
+        } catch (IllegalArgumentException exception) {
+            return ConversionResult.unsupported(exception.getMessage());
+        }
+    }
+    public ConversionResult<MaterialPrice> priceFluid(FluidSourceObservation observation, long units) {
+        return fluidPrice(observation, units);
     }
     public ConversionResult<MaterialPrice> price(BlueprintContent content, ResolvedBlockState resolved) throws IOException {
         return price(content, resolved, null);
