@@ -78,6 +78,7 @@ import club.heiqi.qz_architect.network.BlueprintPlacementNetwork;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol;
 import club.heiqi.qz_architect.blueprint.placement.LayerOrder;
 import club.heiqi.qz_architect.blueprint.placement.LayerSliceGrid;
+import club.heiqi.qz_architect.blueprint.projection.InventoryRecovery;
 import club.heiqi.qz_architect.blueprint.projection.MaterialBuffer;
 import club.heiqi.qz_architect.blueprint.projection.UnitChargeReceipt;
 import club.heiqi.qz_architect.blueprint.projection.MaterialIdentity;
@@ -485,11 +486,15 @@ public final class ServerProjectionRegistry {
         int interrupted = 0;
         for (Projection projection : ProjectionStore.loadAll(worldDirectory)) {
             // 装载只恢复存档，不解码蓝图、校验预算或补框；未知范围在首次主动 FILL 时补齐。
+            // 先重放库存责任再决定可执行阶段：上个会话的生产者已不存在。
+            boolean replayed = replayInventory(projection);
             if (isInFlight(projection.getState())) {
                 projection.setState(ProjectionState.MARKED);
                 projection.setProgress(0L, 0L);
                 interrupted++;
                 persist(projection, "resetting an interrupted job on load");
+            } else if (replayed) {
+                persist(projection, "replaying inventory responsibility on load");
             }
             projections.put(Long.valueOf(projection.getId()), projection);
             highest = Math.max(highest, projection.getId());
@@ -1624,6 +1629,8 @@ public final class ServerProjectionRegistry {
     /** 只在 R1-D 收敛后冻结最终责任；正常终结与停机共用，不在这里向玩家发物。 */
     private static void lockClosing(Projection projection, String recipient, long requestId) {
         if (projection.getState() == ProjectionState.CLOSING) return;
+        // 期初余额冻结的是重放后的 B：未尝试的扣款撤回、返还入账之后再冻结，未知责任保持 SETTLING。
+        replayInventory(projection);
         Map<MaterialIdentity, Long> opening = new LinkedHashMap<MaterialIdentity, Long>();
         for (MaterialBuffer.Entry entry : projection.getBuffer().entries()) {
             opening.put(entry.getKey(), Long.valueOf(entry.getAmount()));
@@ -1631,6 +1638,25 @@ public final class ServerProjectionRegistry {
         projection.setClosing(recipient, requestId, opening);
         projection.setState(ProjectionState.CLOSING);
         projection.setProgress(0L, 0L);
+    }
+
+    /**
+     * 重放库存责任（{@link InventoryRecovery}）；调用时不得有生产者持有这些责任。
+     *
+     * <p>重放失败（如入账溢出）只记录，不阻断装载或终结：存档仍是重放前的状态，下次重放幂等地再来；
+     * 未重放完的 CLOSING 会被存档写侧拒绝，不会带着不完整的责任落盘。</p>
+     *
+     * @return 是否改动了责任账或容器
+     */
+    private static boolean replayInventory(Projection projection) {
+        try {
+            return InventoryRecovery.replay(projection,
+                projection.getInventoryLedger().pendingSettlements(projection.getId()));
+        } catch (RuntimeException failure) {
+            QzArchitect.LOG.error("Could not replay the inventory responsibility of projection "
+                + projection.getId(), failure);
+            return false;
+        }
     }
 
     /** 纯标记平移：只提交锚点与边界，零世界写，S/B 与预算身份不变。 */
@@ -1771,7 +1797,9 @@ public final class ServerProjectionRegistry {
             QzArchitect.LOG.error("Could not persist the abort job result notice under " + worldDirectory
                 + "; cannot keep the cross-session notice for the affected player");
         }
-        // BUILD 已停止并完成内部结算；CLOSING 从不经此归一。
+        // BUILD 已停止并完成内部结算；CLOSING 从不经此归一。被中止作业持有的库存责任随之重放；
+        // CLOSING 的责任在冻结前已重放，此后再入账会越过冻结的期初余额，因此不在这里重放。
+        boolean replayed = projection.getState() != ProjectionState.CLOSING && replayInventory(projection);
         if (isInFlight(projection.getState())) {
             projection.setState(ProjectionState.MARKED);
             projection.setProgress(0L, 0L);
@@ -1781,6 +1809,9 @@ public final class ServerProjectionRegistry {
                     + " resolves it the same way (in-flight states are reset to awaiting fill)");
             }
             broadcastView();
+        } else if (replayed && !persist(projection, "replaying inventory responsibility after a takeover")) {
+            QzArchitect.LOG.error("Projection " + projection.getId() + " replayed its inventory responsibility"
+                + " after a takeover, but the world save could not be updated; a restart replays it again");
         }
         if (running instanceof BuildJob) ((BuildJob) running).publishRefundObservations();
         return true;

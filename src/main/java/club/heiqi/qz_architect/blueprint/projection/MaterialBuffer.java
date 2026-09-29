@@ -339,8 +339,23 @@ public final class MaterialBuffer {
         }
         consumedTotal = nextConsumedTotal;
         refundedTotal = nextRefundedTotal;
-        receipt.commitRefund();
+        receipt.commitRefund(requested);
         return true;
+    }
+
+    /**
+     * 库存责任账专用：把已证明无效果的返还整笔放回余额 B。
+     *
+     * <p>它不是供入（不经 {@link #credit}，调用方也不得据此增加 S），也不是单元退款（不动净消费与退款计数）。
+     * 溢出时抛出且零改动。</p>
+     */
+    void creditReturn(MaterialIdentity key, long amount) {
+        requireNoPendingCredit();
+        Objects.requireNonNull(key, "key");
+        if (amount <= 0L) {
+            throw new IllegalArgumentException("Returned material amount must be positive: " + amount);
+        }
+        amounts.put(key, Long.valueOf(Math.addExact(amountOf(key), amount)));
     }
 
     private static Map<MaterialIdentity, Long> copyPositiveAmounts(Map<MaterialIdentity, Long> source) {

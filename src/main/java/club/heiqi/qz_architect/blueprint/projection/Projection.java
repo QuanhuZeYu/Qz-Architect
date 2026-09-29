@@ -55,6 +55,8 @@ public final class Projection {
     private final PlacementMode mode;
     private final boolean force;
     private final MaterialBuffer buffer = new MaterialBuffer();
+    /** 库存转移责任账；扣款、返还只经它改动同一容器 B，并随投影同一份存档提交。 */
+    private final PersistentInventoryLedger inventoryLedger;
     /** 材料预算正文；与 budget 元信息经本实体同一次提交。 */
     private final MaterialManifest manifest = new MaterialManifest();
     private final long createdAtMillis;
@@ -128,6 +130,7 @@ public final class Projection {
         this.qzbp = Objects.requireNonNull(qzbp, "qzbp").clone();
         requireNonNegative(createdAtMillis, "createdAtMillis");
         this.createdAtMillis = createdAtMillis;
+        this.inventoryLedger = new PersistentInventoryLedger(id, buffer);
     }
 
     public long getId() {
@@ -203,6 +206,10 @@ public final class Projection {
 
     public MaterialBuffer getBuffer() {
         return buffer;
+    }
+
+    public PersistentInventoryLedger getInventoryLedger() {
+        return inventoryLedger;
     }
 
     public MaterialManifest getManifest() {

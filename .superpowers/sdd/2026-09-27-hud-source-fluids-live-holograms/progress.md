@@ -345,3 +345,26 @@ void ProjectionSubscription.invalidate(InvalidationReason reason);
   - 新 wire kind 43 与结果码 5（原空码位）属于 wire 协议 / 错误码语义变更：计划批准了能力声明与服务端拒绝，但具体码值需在最终汇报中请用户确认。
   - 门禁只挡 CREATE：能力被拒或未声明的会话仍可对已有投影发操作（沿既有归属/作用域检查）；计划步骤 1「普通客户端不能请求未授权投影」随任务 13 订阅授权落地，勾选时不算完成。
   - `readText` 宽松 UTF-8 替换：只会导致多一次拒绝，不会放行，暂不改。
+
+## 任务 10：持久化投影库存与结算责任（本轮实现，待独立评审）
+
+- 实现：
+  - 新建 `SettlementRecord`（含 `Origin`：来源适配器 ID、契约、有效目标代）、`ReclaimRecord`、`PersistentInventoryLedger`、`InventoryRecovery`；`Projection` 持有责任账（`getInventoryLedger()`），账与容器 B 同一份存档提交。
+  - 责任口径：`reserve` 只接受 DELIVERY，按未预留余额从 B 扣款；同键同条款重放返回 false 且不二次扣款，条款不同拒绝；已交付永不返还；无效果只在责任终结时一次性形成一笔返还（每键至多一笔）；`markUnknown` 必须覆盖全部余下单位，转 SETTLING 并记原因，不退款；返还经 `MaterialBuffer.creditReturn` 回到 B，不计入 S。
+  - 重放（`InventoryRecovery.replay`）：RESERVED 整笔撤回，ATTEMPTING 余下单位转未知（原因 `interrupted-during-attempt`），SETTLING 原样，最后入账未入账返还；幂等。写前约定写进类注释：生产者在世界写之前先把责任推进到 ATTEMPTING 并落盘。
+  - 存档 `ProjectionCodec` VERSION 3→4：在期初余额之后、蓝图之前追加责任段，原样保存键、动作码、材料身份、来源三元组、四个计数、状态码、原因、返还额与未入账返还；解码经 `InventoryTransfer.restore` 逐条重验计数与状态，不一致即损坏；动作码/状态码显式冻结。CLOSING 带未尝试、尝试中或未入账返还时写读两侧都拒绝。
+  - `UnitChargeReceipt` 退款向量改为材料账预检时复制的独立不可变向量，不再别名扣款向量（提交阶段仍不分配）。
+  - 注册表：装载时先重放再归一在途状态（有改动即落盘）；`lockClosing`（取消 / REMOVE / 停机接管共用）先重放再冻结期初余额；接管中止在途作业后重放（CLOSING 除外）并落盘。重放失败只记录，不阻断装载。
+- 证据：
+  - 红：桩实现下筛选 47 测试 21 失败（UnsupportedOperationException 与版本/别名断言失败）；注册表接线测试在撤掉接线后 2 失败（`expected:<10> but was:<6>`）。
+  - 绿：筛选 63 测试 0 失败；`gradlew.bat build --no-daemon` BUILD SUCCESSFUL，1169 测试 0 失败 3 跳过；`git diff --check` 通过。
+- 计划偏离（记录，未请示即采用的最小形状）：
+  - `reserve` 多一个 `SettlementRecord.Origin` 参数：计划步骤 3 要求保存来源适配器 ID/契约代与有效目标代，只能在登记时传入；返回 boolean（新扣款 / 幂等重放）而非计划签名中的 `PersistentInventoryLedger`。
+  - `replay(ProjectionSnapshot, …)` 映射为 `replay(Projection, …)`：仓内没有 `ProjectionSnapshot` 类型，不为此新建。
+  - 未修改 `ProjectionState`、`ProjectionStore`：未出现需要新投影状态或新存储行为的判据（v3 旧档照既有版本拒收链留在原处，已加 v3 拒收用例）。
+  - 新增 `server/InventoryReplayWiringTest`（计划未列）：钉住装载与冻结终结责任前的重放接线。
+- 承接债务：
+  - 责任账尚无生产者（任务 11/12 的容器事务与建造扣款接入）；BUILD 未因 SETTLING 设闸——无解决路径时设闸会永久卡死投影，待生产者与解决路径落地时再定。
+  - CLOSING 期间若将来有 SETTLING 被解决为无效果，返还入账会超过冻结期初余额，写侧会拒绝落盘：需在任务 12 生产者落地时定下「终结后的返还归属」（并入交付或记新责任）。
+  - 终结条目作为幂等键永久保留，上限 65536 条，满额拒绝新扣款；键粒度由任务 11/12 生产者决定后再评估回收。
+  - 已交付 / 未交付 / 未知 / 返还四个合计只有测试消费者，显示消费者随 HUD（任务 13/14）接入。

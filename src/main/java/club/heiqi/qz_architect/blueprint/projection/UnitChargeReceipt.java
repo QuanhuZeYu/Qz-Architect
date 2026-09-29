@@ -99,9 +99,13 @@ public final class UnitChargeReceipt {
         return owner == buffer && runToken == currentRunToken;
     }
 
-    /** 材料账已完成所有可失败预检后调用；提交阶段不分配、不运算、不访问世界。 */
-    void commitRefund() {
-        refundedAmounts = chargedAmounts;
+    /**
+     * 材料账已完成所有可失败预检后调用；提交阶段不分配、不运算、不访问世界。
+     *
+     * @param refunded 材料账预检时已复制的不可变退款向量；不得别名扣款向量，两者是两份独立记录
+     */
+    void commitRefund(Map<MaterialIdentity, Long> refunded) {
+        refundedAmounts = refunded;
         refundedTotal = chargedTotal;
         settlement = Settlement.REFUNDED;
     }

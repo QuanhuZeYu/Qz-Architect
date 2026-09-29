@@ -27,6 +27,53 @@ public final class InventoryTransfer {
     public static InventoryTransfer reserved(TransferKey key, long chargedCount) {
         return new InventoryTransfer(key, chargedCount);
     }
+
+    /**
+     * 存档恢复：按状态逐条重验计数不变量，任何一条不符即拒绝，不把不一致的回执宽松读成某个状态。
+     *
+     * <p>SETTLING 要求余下单位全部已归入未知（责任账写入未知时即如此）；终结状态的无效果返还视为已取出，
+     * 由外层返还记录承接，不会第二次取出。</p>
+     */
+    static InventoryTransfer restore(TransferKey key, long chargedCount, long deliveredCount, long noEffectCount,
+        long unknownCount, SettlementState state) {
+        InventoryTransfer transfer = new InventoryTransfer(key, chargedCount);
+        if (deliveredCount < 0L || noEffectCount < 0L || unknownCount < 0L) {
+            throw new IllegalArgumentException("Inventory transfer counts must be non-negative");
+        }
+        long accounted = Math.addExact(Math.addExact(deliveredCount, noEffectCount), unknownCount);
+        if (accounted > chargedCount) {
+            throw new IllegalArgumentException("Inventory transfer receipts exceed the charged count");
+        }
+        boolean valid;
+        switch (Objects.requireNonNull(state, "state")) {
+            case RESERVED:
+                valid = accounted == 0L;
+                break;
+            case ATTEMPTING:
+                valid = unknownCount == 0L && accounted < chargedCount;
+                break;
+            case SETTLING:
+                valid = unknownCount > 0L && accounted == chargedCount;
+                break;
+            case SETTLED:
+                valid = unknownCount == 0L && accounted == chargedCount;
+                break;
+            case CANCELLED:
+                valid = deliveredCount == 0L && unknownCount == 0L && noEffectCount == chargedCount;
+                break;
+            default:
+                valid = false;
+        }
+        if (!valid) {
+            throw new IllegalArgumentException("Inventory transfer counts do not match state " + state);
+        }
+        transfer.deliveredCount = deliveredCount;
+        transfer.noEffectCount = noEffectCount;
+        transfer.unknownCount = unknownCount;
+        transfer.state = state;
+        transfer.refundedNoEffectCount = transfer.isResolved() ? noEffectCount : 0L;
+        return transfer;
+    }
     public TransferKey key() { return key; }
     public TransferKey getKey() { return key; }
     public long chargedCount() { return chargedCount; }

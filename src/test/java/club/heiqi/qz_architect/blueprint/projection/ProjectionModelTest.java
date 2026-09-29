@@ -390,7 +390,7 @@ public class ProjectionModelTest {
         assertThrows(IOException.class, () -> ProjectionCodec.stateOf(9));
     }
 
-    /** v3 必须完整保留将来供料、预算与终结所需的责任，不把 S 夹到 M。 */
+    /** 当前格式必须完整保留将来供料、预算与终结所需的责任，不把 S 夹到 M。 */
     @Test
     public void futureAssetFieldsRoundTripWithoutClampingSupplyToBudget() throws Exception {
         MaterialIdentity stone = club.heiqi.qz_architect.integration.minecraft.MaterialTestValues.identity("minecraft:stone", 0, null);
@@ -455,6 +455,31 @@ public class ProjectionModelTest {
         assertVersionRejectedInPlace(world, "5.qzproj", versionTwoFile(5L), 2);
         assertEquals(5L, ProjectionStore.highestOccupiedId(world));
         assertTrue(ProjectionStore.exists(world, 5L));
+    }
+
+    /** v3 没有库存责任段；它不能被当成"责任为空"的 v4 读入，原档仍占 id。 */
+    @Test
+    public void versionThreeFilesWithoutTheInventoryLedgerAreRejectedInPlace() throws Exception {
+        File world = temporaryDirectory();
+        assertVersionRejectedInPlace(world, "1.qzproj", versionThreeFile(), 3);
+        assertTrue(ProjectionStore.exists(world, 1L));
+    }
+
+    /**
+     * 把空责任段的 v4 存档剥成一份真实的 v3 文件：v3 与 v4 只差蓝图长度之前的责任段
+     * （空段只有一个为 0 的条目数），去掉它并把版本号改回 3，其余字节原样。
+     */
+    private static byte[] versionThreeFile() throws Exception {
+        byte[] encoded = ProjectionCodec.encode(sample());
+        int ledgerAt = encoded.length - QZBP.length - 4 - 4;
+        for (int index = ledgerAt; index < ledgerAt + 4; index++) {
+            assertEquals("空责任段必须全零", 0, encoded[index]);
+        }
+        byte[] stripped = new byte[encoded.length - 4];
+        System.arraycopy(encoded, 0, stripped, 0, ledgerAt);
+        System.arraycopy(encoded, ledgerAt + 4, stripped, ledgerAt, encoded.length - ledgerAt - 4);
+        stripped[4] = 3;
+        return stripped;
     }
 
     /** 测试间共用真实 v2 文件，完全独立于 v3 写侧；不靠替换新版本头伪造旧档。 */
@@ -824,7 +849,7 @@ public class ProjectionModelTest {
         UnsupportedProjectionVersionException rejected = assertThrows(
             UnsupportedProjectionVersionException.class, () -> ProjectionCodec.decode(bytes));
         assertEquals("特有异常必须携带文件里读到的实际版本", expectedVersion, rejected.getActualVersion());
-        assertEquals("特有异常必须携带当前支持的版本", 3, rejected.getSupportedVersion());
+        assertEquals("特有异常必须携带当前支持的版本", 4, rejected.getSupportedVersion());
 
         Path directory = ProjectionStore.directoryOf(world);
         Files.createDirectories(directory);
