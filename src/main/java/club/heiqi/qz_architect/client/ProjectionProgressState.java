@@ -835,6 +835,11 @@ public final class ProjectionProgressState {
             row.getIdentity(), row.isBudgetEnabled(), row.getClosingRecipient(), row.getClosingRequestId(),
             row.getBudgetStatus(), row.getBudgetGeneration(), row.getBudgetScannedPrefix(), row.getBudgetExpectedVolume(),
             row.getDemandStatus(), supplies, row.getLayerOrder());
+        // 观察摘要属于同一份授权 readout，重组材料供给行时不能把它丢掉。
+        if (row.getObservation().isPresent()) {
+            track.composedReadout.withObservation(row.getObservation()).withBlueprintDigest(row.getBlueprintDigest());
+            if (row.getObservationDelta() != null) { track.composedReadout.withObservationDelta(row.getObservationDelta()); }
+        }
         return track.composedReadout;
     }
 

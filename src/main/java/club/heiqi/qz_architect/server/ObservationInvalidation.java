@@ -39,10 +39,20 @@ public final class ObservationInvalidation {
     private final CellKey cell;
     private final InvalidationReason reason;
     private final long sequence;
+    private final long connectionEpoch;
+    private final int dimension;
     private ObservationInvalidation(long projectionId, ChunkPos chunk, CellKey cell, InvalidationReason reason, long sequence) {
+        this(projectionId, chunk, cell, reason, sequence, 0L);
+    }
+    private ObservationInvalidation(long projectionId, ChunkPos chunk, CellKey cell, InvalidationReason reason, long sequence, long connectionEpoch) {
+        this(projectionId, chunk, cell, reason, sequence, connectionEpoch, chunk.getDimension());
+    }
+    private ObservationInvalidation(long projectionId, ChunkPos chunk, CellKey cell, InvalidationReason reason, long sequence, long connectionEpoch, int dimension) {
+        this.dimension = dimension;
         if (projectionId <= 0L || sequence <= 0L) throw new IllegalArgumentException("失效事件身份无效");
         this.projectionId = projectionId; this.chunk = chunk; this.cell = cell;
         this.reason = Objects.requireNonNull(reason, "reason"); this.sequence = sequence;
+        this.connectionEpoch = connectionEpoch;
     }
     public static ObservationInvalidation chunk(long projectionId, ChunkPos chunk, InvalidationReason reason, long sequence) {
         return new ObservationInvalidation(projectionId, Objects.requireNonNull(chunk, "chunk"), null, reason, sequence);
@@ -50,13 +60,24 @@ public final class ObservationInvalidation {
     public static ObservationInvalidation cell(long projectionId, CellKey cell, InvalidationReason reason, long sequence) {
         Objects.requireNonNull(cell, "cell"); return new ObservationInvalidation(projectionId, cell.chunk(), cell, reason, sequence);
     }
+    public static ObservationInvalidation projection(long projectionId, int dimension, InvalidationReason reason, long sequence) {
+        return new ObservationInvalidation(projectionId, null, null, reason, sequence, 0L, dimension);
+    }
+    public boolean isProjectionInvalidation() { return chunk == null && cell == null; }
+    public int getDimension() { return dimension; }
     public long projectionId() { return projectionId; } public long getProjectionId() { return projectionId; }
     public ChunkPos chunk() { return chunk; } public ChunkPos getChunk() { return chunk; }
     public CellKey cell() { return cell; } public CellKey getCell() { return cell; }
     public InvalidationReason reason() { return reason; } public InvalidationReason getReason() { return reason; }
     public long sequence() { return sequence; } public long getSequence() { return sequence; }
-    public boolean isChunkInvalidation() { return cell == null; }
-    public Object coalescingKey() { return cell == null ? chunk : cell; }
-    @Override public boolean equals(Object o) { if (!(o instanceof ObservationInvalidation)) return false; ObservationInvalidation i=(ObservationInvalidation)o; return projectionId==i.projectionId&&Objects.equals(chunk,i.chunk)&&Objects.equals(cell,i.cell)&&reason==i.reason; }
-    @Override public int hashCode() { return Objects.hash(projectionId, chunk, cell, reason); }
+    /** 服务端失效流可供多个订阅者共享；传输层在发送/解码时绑定收件连接代。 */
+    public ObservationInvalidation forConnection(long epoch) {
+        if (epoch <= 0L) { throw new IllegalArgumentException("收件连接代必须为正"); }
+        return new ObservationInvalidation(projectionId, chunk, cell, reason, sequence, epoch, dimension);
+    }
+    public long getConnectionEpoch() { return connectionEpoch; }
+    public boolean isChunkInvalidation() { return cell == null && chunk != null; }
+    public Object coalescingKey() { return isProjectionInvalidation() ? Integer.valueOf(dimension) : cell == null ? chunk : cell; }
+    @Override public boolean equals(Object o) { if (!(o instanceof ObservationInvalidation)) return false; ObservationInvalidation i=(ObservationInvalidation)o; return projectionId==i.projectionId&&dimension==i.dimension&&Objects.equals(chunk,i.chunk)&&Objects.equals(cell,i.cell)&&reason==i.reason; }
+    @Override public int hashCode() { return Objects.hash(projectionId, dimension, chunk, cell, reason); }
 }

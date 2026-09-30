@@ -16,6 +16,12 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.util.List;
+import java.util.Collections;
+
+import club.heiqi.qz_architect.blueprint.projection.BudgetIdentity;
+import club.heiqi.qz_architect.blueprint.projection.ProjectionState;
+import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.ProjectionBox;
+import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.ProjectionReadout;
 
 import org.junit.Rule;
 import org.junit.Test;
@@ -286,6 +292,36 @@ public class ClientPlacementFilesAndSessionTest {
         }
         out.write((int) declared);
         return out.toByteArray();
+    }
+
+    @Test
+    public void projectionModelBindingRequiresContentTransformAndExactBounds() throws Exception {
+        Path game = temporaryFolder.newFolder("projection-model-identity").toPath();
+        writeBlueprint(game, "model.qzbp", emptyBlueprint("model", 2, 2, 2));
+        BlueprintFileLoader loader = new BlueprintFileLoader(game);
+        LoadedBlueprint loaded = loader.load(loader.list().getEntries().get(0));
+        ClientPlacementSession session = new ClientPlacementSession(loaded, 0, RegionBounds.at(0, 64, 0, 2, 2, 2));
+        ProjectionBox exactBox = new ProjectionBox(0, 64, 0, 1, 65, 1);
+        String digest = BudgetIdentity.digest(loaded.getQzbp());
+
+        assertFalse("几何相同但没有内容身份证据，只能用 marker", session.acceptsProjectionTarget(
+            modelTarget("", OrthogonalTransform.identity(), exactBox)));
+        assertFalse("不同蓝图即使尺寸相同也不能共用模型", session.acceptsProjectionTarget(
+            modelTarget(BudgetIdentity.digest(new byte[] { 1, 2, 3 }), OrthogonalTransform.identity(), exactBox)));
+        assertTrue(session.acceptsProjectionTarget(modelTarget(digest, OrthogonalTransform.identity(), exactBox)));
+        assertFalse("范围覆盖不能代替完整位置一致", session.acceptsProjectionTarget(
+            modelTarget(digest, OrthogonalTransform.identity(), new ProjectionBox(0, 64, 0, 2, 65, 1))));
+        assertFalse("立方蓝图旋转不改变尺寸，但姿态不同仍不能共用模型", session.acceptsProjectionTarget(
+            modelTarget(digest, OrthogonalTransform.quarterTurnY(), exactBox)));
+    }
+
+    private static ProjectionTargetView modelTarget(String digest, OrthogonalTransform transform, ProjectionBox box) {
+        ProjectionReadout readout = new ProjectionReadout(17L, "Tester", ProjectionState.MARKED,
+            0, 0, 64, 0, box, transform, 0L, 0L, false, Collections.<ProjectionReadout.MaterialLine>emptyList())
+            .withBlueprintDigest(digest)
+            .withObservation(new ProjectionReadout.ObservationSummary(1L, 1L, 1L, 1L, 1L, 1L,
+                0L, 0L, 0L, 8L, 0L, 0L, false, ""));
+        return new ProjectionTargetView(readout).observeReadout(readout);
     }
 
     @Test

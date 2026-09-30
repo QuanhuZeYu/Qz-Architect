@@ -29,6 +29,9 @@ import club.heiqi.qz_architect.client.placement.ClientPlacementSession;
 import club.heiqi.qz_architect.client.placement.ClientPlacementSession.CameraAngles;
 import club.heiqi.qz_architect.client.placement.PendingBlueprintUpload;
 import club.heiqi.qz_architect.client.placement.PlacementGhostStats;
+import club.heiqi.qz_architect.client.placement.ProjectionObservationClient;
+import club.heiqi.qz_architect.network.ObservationDelta;
+import club.heiqi.qz_architect.server.ObservationInvalidation;
 import club.heiqi.qz_architect.client.placement.PlacementOpenFailure;
 import club.heiqi.qz_architect.client.placement.PlacementStatusKeys;
 import club.heiqi.qz_architect.client.placement.PlayerMovementSuppressor;
@@ -88,6 +91,8 @@ public final class ClientBlueprintPlacementController {
     private PlacementGhostStats ghostStats = PlacementGhostStats.EMPTY;
     /** 服务端权威的投影视图（观测域；只读，不驱动状态迁移）。 */
     private final ProjectionProgressState progressState = new ProjectionProgressState();
+    /** 持久投影观察镜像；不随临时蓝图编辑 session 清除。 */
+    private final ProjectionObservationClient observationClient = new ProjectionObservationClient();
     private final club.heiqi.uilib.ui.reactive.Signal<String> buildProgressLine =
         club.heiqi.uilib.ui.reactive.Signal.create("");
     private final club.heiqi.uilib.ui.reactive.Signal<String> buildProgressStage =
@@ -829,6 +834,7 @@ public final class ClientBlueprintPlacementController {
         currentProjectionId = projectionId;
         // 进度是"当前投影"的读数：换了目标之后旧的进度不再适用，下一次 realtime 帧会补上新的
         progressState.select(currentProjectionId);
+        observationClient.select(currentProjectionId);
         refreshBuildProgressLine();
     }
 
@@ -1298,12 +1304,17 @@ public final class ClientBlueprintPlacementController {
      */
     public void onProjectionView(View view) {
         if (view == null) {
+            progressState.clear();
+            currentProjectionId = 0L;
+            observationClient.reset();
+            refreshBuildProgressLine();
             return;
         }
         if (progressWorld != null && progressWorld != minecraft.theWorld) {
             progressState.clear();
             BlueprintPlacementNetwork.advanceClientSession();
             currentProjectionId = 0L;
+            observationClient.reset();
         }
         // **先采纳、再改任何 UI 缓存与操作目标**：状态类会拒绝迟到的旧清单，而当前目标与 select 目标
         // 都只能建立在"这份清单被采纳"之后。否则一份被拒的旧空清单会在被拒之前就把目标清零——
@@ -1313,6 +1324,9 @@ public final class ClientBlueprintPlacementController {
         if (!progressState.updateView(view)) {
             return;
         }
+        // 同代存在性屏障通过后才同步观察授权；必须消费被采纳的有效清单，不能用迟到原始清单
+        // 把屏障保住的投影提前释放。
+        observationClient.updateView(progressState.effectiveView(), view);
         // **目标是否还在，要问被采纳的事实、不是问刚收到的这份清单**：清单可能因为存在性屏障而"没看见"
         // 一份仍有运行事实的投影（它比该投影已知的事实旧）。只按清单清目标，会把正在跑的投影从操作目标里
         // 抹掉——状态类内部其实是知道的（本轮 astra 阻断 B3 的消费侧）。exists 已经同时含"清单列过它"
@@ -1324,6 +1338,7 @@ public final class ClientBlueprintPlacementController {
             currentProjectionId = pickOwnProjection(progressState.effectiveView());
         }
         progressState.select(currentProjectionId);
+        observationClient.select(currentProjectionId);
         refreshBuildProgressLine();
     }
 
@@ -1475,6 +1490,19 @@ public final class ClientBlueprintPlacementController {
         return progressState.effectiveView();
     }
 
+    public ProjectionObservationClient getProjectionObservationClient() {
+        return observationClient;
+    }
+
+    /** 接收传输层解码后的逐格事实；没有这条入口就不会产生 SATISFIED。 */
+    public boolean onObservationDelta(ProjectionReadout readout, ObservationDelta delta) {
+        return observationClient.apply(readout, delta);
+    }
+
+    public boolean onObservationInvalidation(ObservationInvalidation invalidation) {
+        return observationClient.enqueue(invalidation);
+    }
+
     /** @return 面板操作的目标投影 id；0 表示当前没有可操作的投影 */
     public long getCurrentProjectionId() {
         return currentProjectionId;
@@ -1501,6 +1529,7 @@ public final class ClientBlueprintPlacementController {
             // 会话换代：上一会话排队进主线程的入站任务在执行前被丢弃，不会污染新会话的观察水位。
             BlueprintPlacementNetwork.advanceClientSession();
             currentProjectionId = 0L;
+            observationClient.reset();
             progressWorld = null;
             setIfChanged(buildProgressStage, "");
             setIfChanged(buildProgressLine, "");

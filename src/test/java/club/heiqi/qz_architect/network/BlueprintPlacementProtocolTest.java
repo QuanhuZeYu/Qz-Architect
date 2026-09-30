@@ -905,8 +905,8 @@ public class BlueprintPlacementProtocolTest {
         byte[] frame = BlueprintPlacementProtocol.encodeView(
             new View(java.util.Collections.singletonList(identityOnly), 1L));
         // 身份是这一项的最后一段（正文 24 字节），标志位紧在它之前
-        // 任务十三在 readout 末尾新增 1 字节 observation presence flag（无摘要也写 0），尾部定位整体多减 1
-        int flagsAt = frame.length - 29 - 1;
+        // 尾部含 readout 的 observation presence 和 View 的授权清单标志，各占 1 字节
+        int flagsAt = frame.length - 29 - 2;
         assertEquals(4, frame[flagsAt]);
         byte[] contradictory = frame.clone();
         contradictory[flagsAt] = (byte) 3; // HAS_RUN | HAS_OUTCOME：两个分支同时声明
@@ -1319,11 +1319,11 @@ public class BlueprintPlacementProtocolTest {
         BlueprintPlacementProtocol.decodeView(frame);
 
         byte[] tooMany = frame.clone();
-        tooMany[tooMany.length - 20] = (byte) (BlueprintPlacementProtocol.RunWarnings.MAX_SAMPLES + 1);
+        tooMany[tooMany.length - 21] = (byte) (BlueprintPlacementProtocol.RunWarnings.MAX_SAMPLES + 1);
         assertThrows(IOException.class, () -> BlueprintPlacementProtocol.decodeView(tooMany));
 
         byte[] badFlag = frame.clone();
-        badFlag[badFlag.length - 19] = (byte) 2;
+        badFlag[badFlag.length - 20] = (byte) 2;
         assertThrows(IOException.class, () -> BlueprintPlacementProtocol.decodeView(badFlag));
     }
 
@@ -1601,8 +1601,8 @@ public class BlueprintPlacementProtocolTest {
         byte[] frame = BlueprintPlacementProtocol.encodeView(new View(java.util.Collections.singletonList(
             budgetReadout(BudgetStatus.PARTIAL, 7L, 19L, 101L)), 1L));
         // 空材料、无责任、无运行：状态后为三个 long，再接责任与运行两个标志。
-        // 任务十三在 readout 末尾新增 1 字节 observation presence flag（无摘要也写 0），尾部定位整体多减 1
-        int statusAt = frame.length - 4 - 3 * Long.BYTES - 3 - 1;
+        // 尾部含 readout 的 observation presence 和 View 的授权清单标志，各占 1 字节
+        int statusAt = frame.length - 4 - 3 * Long.BYTES - 3 - 2;
         byte[] invalidStatus = frame.clone();
         invalidStatus[statusAt] = (byte) 255;
         assertThrows(IOException.class, () -> BlueprintPlacementProtocol.decodeView(invalidStatus));

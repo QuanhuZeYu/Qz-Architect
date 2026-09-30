@@ -7,6 +7,7 @@ import club.heiqi.qz_architect.blueprint.placement.RegionBounds;
 import club.heiqi.qz_architect.blueprint.placement.LayerOrder;
 import club.heiqi.qz_architect.blueprint.placement.PlacementScope;
 import club.heiqi.qz_architect.client.placement.ClientPlacementSession;
+import club.heiqi.qz_architect.blueprint.ghost.TargetRenderState;
 
 /** 当前 placement 域的世界轴扫描上下文；不持有 GL 状态，也不缓存蓝图 cell。 */
 public final class PlacementScanContext {
@@ -110,5 +111,19 @@ public final class PlacementScanContext {
             throw new IllegalArgumentException("Scan period must be positive");
         }
         return Math.floorMod(elapsedNanos, periodNanos) / (double) periodNanos;
+    }
+
+    /** 状态驱动 marker 的共享颜色；这里不读取世界，也不改变服务端分类。 */
+    public static float[] tintOf(TargetRenderState state) {
+        Objects.requireNonNull(state, "state");
+        switch (state) {
+            case MISSING: return new float[] { 1.0F, 0.42F, 0.18F };
+            case CONTENT_PENDING: return new float[] { 0.30F, 0.82F, 1.0F };
+            case UNOBSERVED: return new float[] { 1.0F, 0.88F, 0.28F };
+            case UNSUPPORTED: return new float[] { 0.92F, 0.32F, 1.0F };
+            case SATISFIED:
+            case IGNORED: return new float[] { 0.0F, 0.0F, 0.0F };
+            default: throw new IllegalStateException("Unknown target render state");
+        }
     }
 }

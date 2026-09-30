@@ -3,6 +3,7 @@ package club.heiqi.qz_architect.server;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertNotSame;
 import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
@@ -27,6 +28,8 @@ import club.heiqi.qz_architect.blueprint.placement.TargetProbePort;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.ProjectionReadout;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.View;
 import club.heiqi.qz_architect.network.ConnectionEpoch;
+import club.heiqi.qz_architect.network.ObservationDelta;
+import club.heiqi.qz_architect.blueprint.ghost.TargetRenderState;
 import club.heiqi.qz_architect.network.ProjectionSubscription;
 
 /**
@@ -36,7 +39,127 @@ import club.heiqi.qz_architect.network.ProjectionSubscription;
  */
 public class ProjectionObservationServiceTest {
 
+    @Test
+    public void projectionCountAdmissionStopsBeforeViewEncodingLimit() {
+        assertTrue(ServerProjectionRegistry.acceptsProjectionCount(256));
+        assertFalse(ServerProjectionRegistry.acceptsProjectionCount(257));
+    }
+
+    @Test
+    public void observationBoundsAreClippedToServerChunkViewDistance() {
+        RegionBounds projection = RegionBounds.at(-128, 0, -128, 257, 256, 257);
+
+        RegionBounds clipped = ServerProjectionRegistry.clipToServerView(projection, 0, 0, 2);
+
+        assertEquals(-32, clipped.minX());
+        assertEquals(32, clipped.maxX());
+        assertEquals(-32, clipped.minZ());
+        assertEquals(32, clipped.maxZ());
+        assertEquals(256L, clipped.sizeY());
+    }
+
+
+    @Test
+    public void invalidationPollingIsIsolatedPerConnection() {
+        ProjectionObservationService service = new ProjectionObservationService();
+        install(service, new TestPlane(1, 1, 1).target(0), new FakeWorld().load(0, 0).satisfied(cell(0)));
+        RegionBounds bounds = RegionBounds.at(0, 64, 0, 1, 1, 1);
+        ConnectionEpoch first = ConnectionEpoch.of(11L);
+        ConnectionEpoch second = ConnectionEpoch.of(12L);
+        service.ensureSubscribed(PROJECTION, 0, first, bounds);
+        service.ensureSubscribed(PROJECTION, 0, second, bounds);
+
+        service.invalidateCell(PROJECTION, 0, 0, 64, 0, ObservationInvalidation.InvalidationReason.BLOCK_CHANGE);
+
+        java.util.List<ObservationInvalidation> firstEvents =
+            service.pollInvalidations(PROJECTION, first, 8);
+        java.util.List<ObservationInvalidation> secondEvents =
+            service.pollInvalidations(PROJECTION, second, 8);
+        assertEquals(1, firstEvents.size());
+        assertEquals(1, secondEvents.size());
+        assertEquals(11L, firstEvents.get(0).getConnectionEpoch());
+        assertEquals(12L, secondEvents.get(0).getConnectionEpoch());
+    }
+
+
     private static final long PROJECTION = 7L;
+
+    @Test
+    public void mergedInvalidationsRetainTheLatestRealWatermark() {
+        ProjectionObservationService service = new ProjectionObservationService();
+        install(service, new TestPlane(1, 1, 1).target(0), new FakeWorld().load(0, 0).satisfied(cell(0)));
+        service.drainInvalidations(PROJECTION);
+        service.invalidateCell(PROJECTION, 0, 0, 64, 0, ObservationInvalidation.InvalidationReason.BLOCK_CHANGE);
+        service.invalidateCell(PROJECTION, 0, 0, 64, 0, ObservationInvalidation.InvalidationReason.BLOCK_CHANGE);
+        java.util.List<ObservationInvalidation> events = service.drainInvalidations(PROJECTION);
+        assertEquals(1, events.size());
+        assertEquals(service.snapshot(PROJECTION).getInvalidationSequence(), events.get(0).getSequence());
+    }
+
+    @Test
+    public void stoppedSubscriptionRetainsOneEpochBoundInvalidation() {
+        ProjectionObservationService service = new ProjectionObservationService();
+        install(service, new TestPlane(1, 1, 1).target(0), new FakeWorld().load(0, 0).satisfied(cell(0)));
+        RegionBounds bounds = RegionBounds.at(0, 64, 0, 1, 1, 1);
+        ConnectionEpoch recipient = ConnectionEpoch.of(13L);
+        service.ensureSubscribed(PROJECTION, 0, recipient, bounds);
+
+        service.subscriptionStopped(PROJECTION, recipient, ProjectionSubscription.InvalidationReason.PERMISSION);
+
+        java.util.List<ObservationInvalidation> events = service.pollInvalidations(PROJECTION, recipient, 8);
+        assertEquals(1, events.size());
+        assertEquals(ObservationInvalidation.InvalidationReason.SUBSCRIPTION_STOPPED,
+            events.get(0).getReason());
+        assertEquals(13L, events.get(0).getConnectionEpoch());
+        assertNull(service.authorizedView(PROJECTION, recipient));
+    }
+
+    @Test
+    public void authorizedSummaryCountsOnlyCellsInsideRequestedView() {
+        ProjectionObservationService service = new ProjectionObservationService();
+        TestPlane plane = new TestPlane(3, 1, 1).target(0).target(1).excluded(2);
+        FakeWorld world = new FakeWorld().load(0, 0).satisfied(cell(0)).missing(cell(1));
+        install(service, plane, world);
+        service.advance(PROJECTION, new ProjectionObservationService.ObservationBudget(64));
+
+        RegionBounds full = RegionBounds.at(0, 64, 0, 3, 1, 1);
+        RegionBounds narrow = RegionBounds.at(0, 64, 0, 1, 1, 1);
+        ConnectionEpoch recipient = ConnectionEpoch.of(6L);
+        service.ensureSubscribed(PROJECTION, 0, recipient, full);
+
+        ProjectionObservationService.Readout readout = service.readout(PROJECTION, narrow, recipient);
+
+        assertTrue(readout.isAuthorized());
+        assertEquals(1, readout.state().candidateCount());
+        assertEquals(1, readout.state().getSatisfiedCount());
+        assertEquals(0, readout.state().getMissingCount());
+        assertEquals(0, readout.state().excludedCount());
+    }
+
+    @Test
+    public void authorizedFactPagesContainPositionsAndBindTheRecipientConnection() {
+        ProjectionObservationService service = new ProjectionObservationService();
+        TestPlane plane = new TestPlane(3, 1, 1).target(0).target(1).excluded(2);
+        FakeWorld world = new FakeWorld().load(0, 0).satisfied(cell(0)).missing(cell(1));
+        install(service, plane, world);
+        service.advance(PROJECTION, new ProjectionObservationService.ObservationBudget(64));
+        RegionBounds bounds = RegionBounds.at(0, 64, 0, 3, 1, 1);
+        ConnectionEpoch recipient = ConnectionEpoch.of(5L);
+        service.ensureSubscribed(PROJECTION, 0, recipient, bounds);
+
+        ObservationDelta first = service.delta(PROJECTION, bounds, recipient, 1);
+        assertNotNull(first);
+        assertEquals(1, first.getStates().size());
+        assertEquals(0, first.getStates().get(0).getIndex());
+        assertEquals(TargetRenderState.SATISFIED, first.getStates().get(0).getState());
+        assertEquals(5L, first.getConnectionEpoch());
+        assertEquals(TargetRenderState.MISSING, service.delta(PROJECTION, bounds, recipient, 1)
+            .getStates().get(1).getState());
+        assertEquals(TargetRenderState.IGNORED, service.delta(PROJECTION, bounds, recipient, 1)
+            .getStates().get(2).getState());
+        assertNull("未授权收件连接不能获得位置与排除状态",
+            service.delta(PROJECTION, bounds, ConnectionEpoch.of(99L), 1));
+    }
 
     @Test
     public void fiveBucketsAreExclusiveAndSumToCandidateCount() {
@@ -77,6 +200,7 @@ public class ProjectionObservationServiceTest {
         assertEquals(0, state.getSatisfiedCount());
         assertEquals(1, state.getMissingCount());
         assertFalse(state.isGloballyComplete());
+        assertEquals(service.drainInvalidations(PROJECTION).get(0).getSequence(), state.getInvalidationSequence());
     }
 
     /**

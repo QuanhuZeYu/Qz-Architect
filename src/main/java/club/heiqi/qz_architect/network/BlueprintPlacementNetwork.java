@@ -20,6 +20,8 @@ import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.ShardFrame;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.Status;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.UploadStatus;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.View;
+import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.ProjectionInvalidation;
+import club.heiqi.qz_architect.server.ObservationInvalidation;
 import club.heiqi.qz_architect.server.ServerBlueprintLimitRegistry;
 import club.heiqi.qz_architect.server.ServerProjectionRegistry;
 import club.heiqi.qz_architect.server.ServerSessionRegistry;
@@ -228,6 +230,18 @@ public final class BlueprintPlacementNetwork {
             @Override
             public byte[] encode() throws IOException {
                 return BlueprintPlacementProtocol.encodeView(view);
+            }
+        });
+    }
+
+    /** 服务端向一个已绑定连接代的玩家发送局部观察失效。 */
+    public static void sendInvalidation(EntityPlayerMP player, ObservationInvalidation invalidation) {
+        if (player == null || invalidation == null || channel == null
+            || invalidation.getConnectionEpoch() <= 0L) return;
+        sendSafely(player, "projection invalidation", new FrameEncoder() {
+            @Override
+            public byte[] encode() throws IOException {
+                return BlueprintPlacementProtocol.encodeInvalidation(toWireInvalidation(invalidation));
             }
         });
     }
@@ -449,6 +463,42 @@ public final class BlueprintPlacementNetwork {
         }
     }
 
+    private static ProjectionInvalidation toWireInvalidation(ObservationInvalidation invalidation) {
+        ProjectionInvalidation.InvalidationReason reason = ProjectionInvalidation.InvalidationReason.valueOf(
+            invalidation.getReason().name());
+        if (invalidation.isProjectionInvalidation()) {
+            return ProjectionInvalidation.projection(invalidation.getProjectionId(), invalidation.getDimension(),
+                reason, invalidation.getSequence(), invalidation.getConnectionEpoch());
+        }
+        if (invalidation.isChunkInvalidation()) {
+            return ProjectionInvalidation.chunk(invalidation.getProjectionId(), invalidation.getDimension(),
+                invalidation.getChunk().getX(), invalidation.getChunk().getZ(), reason,
+                invalidation.getSequence(), invalidation.getConnectionEpoch());
+        }
+        return ProjectionInvalidation.cell(invalidation.getProjectionId(), invalidation.getDimension(),
+            invalidation.getCell().getX(), invalidation.getCell().getY(), invalidation.getCell().getZ(), reason,
+            invalidation.getSequence(), invalidation.getConnectionEpoch());
+    }
+
+    private static ObservationInvalidation fromWireInvalidation(ProjectionInvalidation invalidation) {
+        ObservationInvalidation.InvalidationReason reason = ObservationInvalidation.InvalidationReason.valueOf(
+            invalidation.getReason().name());
+        ObservationInvalidation result;
+        if (invalidation.getScope() == ProjectionInvalidation.Scope.PROJECTION) {
+            result = ObservationInvalidation.projection(invalidation.getProjectionId(), invalidation.getDimension(),
+                reason, invalidation.getSequence());
+        } else if (invalidation.getScope() == ProjectionInvalidation.Scope.CHUNK) {
+            result = ObservationInvalidation.chunk(invalidation.getProjectionId(),
+                new ObservationInvalidation.ChunkPos(invalidation.getDimension(), invalidation.getChunkX(),
+                    invalidation.getChunkZ()), reason, invalidation.getSequence());
+        } else {
+            result = ObservationInvalidation.cell(invalidation.getProjectionId(),
+                new ObservationInvalidation.CellKey(invalidation.getDimension(), invalidation.getCellX(),
+                    invalidation.getCellY(), invalidation.getCellZ()), reason, invalidation.getSequence());
+        }
+        return result.forConnection(invalidation.getConnectionEpoch());
+    }
+
     private static void dispatchOnMainThread(byte[] frame, NetSide side, Object sender) {
         try {
             int kind = BlueprintPlacementProtocol.messageKind(frame);
@@ -520,6 +570,15 @@ public final class BlueprintPlacementNetwork {
             }
             if (side == NetSide.CLIENT && kind == BlueprintPlacementProtocol.KIND_PROJECTION_RECEIPT) {
                 QzArchitect.proxy.onProjectionReceipt(BlueprintPlacementProtocol.decodeReceipt(frame));
+                return;
+            }
+            if (side == NetSide.CLIENT && kind == BlueprintPlacementProtocol.KIND_PROJECTION_INVALIDATION) {
+                try {
+                    QzArchitect.proxy.onProjectionInvalidation(fromWireInvalidation(
+                        BlueprintPlacementProtocol.decodeInvalidation(frame)));
+                } catch (IOException | RuntimeException failure) {
+                    QzArchitect.LOG.warn("Discarding invalid Architect projection invalidation frame", failure);
+                }
                 return;
             }
             if (side == NetSide.CLIENT && kind == BlueprintPlacementProtocol.KIND_PROJECTION_VIEW) {

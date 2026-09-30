@@ -14,6 +14,7 @@ import club.heiqi.qz_architect.client.capture.CaptureReception;
 import club.heiqi.qz_architect.client.config.QzArchitectClientConfig;
 import club.heiqi.qz_architect.network.BlueprintCaptureProtocol;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol;
+import club.heiqi.qz_architect.server.ObservationInvalidation;
 import club.heiqi.uilib.ui.hud.api.HudRegistration;
 import cpw.mods.fml.common.event.FMLInitializationEvent;
 import cpw.mods.fml.common.event.FMLPreInitializationEvent;
@@ -155,6 +156,13 @@ public final class ClientProxy extends CommonProxy {
     public void onProjectionReceipt(BlueprintPlacementProtocol.Receipt receipt) {
         if (placementController != null) {
             placementController.onProjectionReceipt(receipt);
+        }
+    }
+
+    @Override
+    public void onProjectionInvalidation(ObservationInvalidation invalidation) {
+        if (placementController != null) {
+            placementController.onObservationInvalidation(invalidation);
         }
     }
 

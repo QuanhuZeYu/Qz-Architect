@@ -16,6 +16,8 @@ import club.heiqi.qz_architect.blueprint.placement.EffectivePlacementTarget;
 import club.heiqi.qz_architect.blueprint.placement.ObservedWorldCell;
 import club.heiqi.qz_architect.blueprint.placement.RegionBounds;
 import club.heiqi.qz_architect.network.ConnectionEpoch;
+import club.heiqi.qz_architect.network.ObservationDelta;
+import club.heiqi.qz_architect.blueprint.ghost.TargetRenderState;
 import club.heiqi.qz_architect.network.ProjectionSubscription;
 
 /**
@@ -241,20 +243,40 @@ public final class ProjectionObservationService {
         return true;
     }
 
+    private static ObservationInvalidation.InvalidationReason stopReason(
+        ProjectionSubscription.InvalidationReason reason) {
+        switch (reason) {
+            case PERMISSION: return ObservationInvalidation.InvalidationReason.PERMISSION;
+            case RECONNECT: return ObservationInvalidation.InvalidationReason.RECONNECT;
+            case DIMENSION: return ObservationInvalidation.InvalidationReason.MOVE;
+            case RULE_GENERATION: return ObservationInvalidation.InvalidationReason.RULE_GENERATION;
+            default: return ObservationInvalidation.InvalidationReason.SUBSCRIPTION_STOPPED;
+        }
+    }
+
     /** 订阅停止（旧入口）：停止该投影的全部授权，当前满足读数立即失效并重新收敛；不改变材料账。 */
     public synchronized void subscriptionStopped(long projectionId, ProjectionSubscription.InvalidationReason reason) {
         Session session = sessions.get(Long.valueOf(projectionId));
         if (session == null) return;
+        boolean changed = false;
         for (Authorization authorization : session.authorizations.values()) {
-            authorization.subscription.invalidate(reason);
+            if (authorization.subscription.isActive()) {
+                authorization.subscription.invalidate(reason);
+                changed = true;
+            }
         }
-        session.authorizations.clear();
+        if (!changed) return;
         resetFacts(session, session.generation.nextConnection(session.generation.connectionEpoch()),
             ObservationInvalidation.InvalidationReason.SUBSCRIPTION_STOPPED);
+        for (Authorization authorization : session.authorizations.values()) {
+            if (!authorization.subscription.isActive()) {
+                authorization.invalidationCutoffSequence = session.lastInvalidationSequence;
+            }
+        }
     }
 
     /**
-     * 按连接代精确停止（注册表登出 / 顶号使用）：只移除该连接代的授权。
+     * 按连接代精确停止（注册表登出 / 顶号使用）：先标记该连接代失效并保留一次终止事件，投递后移除。
      *
      * <p>仍有其他在线连接持有效授权时不得清全局事实——那些事实对其余连接仍然成立；只有最后一个
      * 授权也停止时才让当前读数重新收敛。</p>
@@ -263,12 +285,23 @@ public final class ProjectionObservationService {
         ProjectionSubscription.InvalidationReason reason) {
         Session session = sessions.get(Long.valueOf(projectionId));
         if (session == null || epoch == null) return;
-        Authorization removed = session.authorizations.remove(epoch);
-        if (removed == null) return;
+        Authorization removed = session.authorizations.get(epoch);
+        if (removed == null || !removed.subscription.isActive()) return;
         removed.subscription.invalidate(reason);
-        if (session.hasActiveAuthorization()) return;
+        if (session.hasActiveAuthorization()) {
+            long sequence = ++invalidationSequence;
+            removed.terminalInvalidation = ObservationInvalidation.projection(session.projectionId, session.dimension,
+                stopReason(reason), sequence);
+            removed.invalidationCutoffSequence = sequence;
+            return;
+        }
         resetFacts(session, session.generation.nextConnection(session.generation.connectionEpoch()),
             ObservationInvalidation.InvalidationReason.SUBSCRIPTION_STOPPED);
+        for (Authorization authorization : session.authorizations.values()) {
+            if (!authorization.subscription.isActive()) {
+                authorization.invalidationCutoffSequence = session.lastInvalidationSequence;
+            }
+        }
     }
 
     /** 区块生命周期失效：只清理本区块与相邻区块的格，不重扫无关区域。 */
@@ -398,6 +431,9 @@ public final class ProjectionObservationService {
         roundRobinCursor++;
         for (int offset = 0; offset < count && budget.remaining() > 0; offset++) {
             Session session = ordered.get((start + offset) % count);
+            if (!session.hasActiveAuthorization()) {
+                continue;
+            }
             sessionsConsidered++;
             if (advanceSession(session, budget)) {
                 // 有进展者本 tick 交回队尾，其余公平让出由预算决定
@@ -551,15 +587,18 @@ public final class ProjectionObservationService {
         // 分母按完整目标面重置（含体积溢出诊断），不是按已扫描子集清零。
         session.initializeCounts();
         session.markStateChanged();
-        recordInvalidation(session, ObservationInvalidation.cell(session.projectionId,
-            new ObservationInvalidation.CellKey(session.dimension, session.region.minX(),
-                session.region.minY(), session.region.minZ()), reason, ++invalidationSequence));
+        recordInvalidation(session, ObservationInvalidation.projection(session.projectionId,
+            session.dimension, reason, ++invalidationSequence));
     }
 
     private void recordInvalidation(Session session, ObservationInvalidation invalidation) {
-        // 同一投影下按格/区块合并：重复事件只保留首次，队列有界。
-        for (ObservationInvalidation existing : session.invalidations) {
-            if (existing.equals(invalidation)) return;
+        session.lastInvalidationSequence = invalidation.getSequence();
+        // 同一投影下按格/区块合并；快照水位必须包含所有已产生的事件。
+        for (int index = 0; index < session.invalidations.size(); index++) {
+            if (session.invalidations.get(index).equals(invalidation)) {
+                session.invalidations.set(index, invalidation);
+                return;
+            }
         }
         session.invalidations.add(invalidation);
         if (session.invalidations.size() > 256) {
@@ -575,11 +614,79 @@ public final class ProjectionObservationService {
         return drained;
     }
 
+    /**
+     * 按收件连接代轮询失效；不同授权各自推进游标，不能像旧的全局 drain 那样互相消费。
+     * 失效历史仍受有界 coalescing 保护，若历史已被压缩，后续 View 水位会触发保守重同步。
+     */
+    public synchronized List<ObservationInvalidation> pollInvalidations(long projectionId,
+        ConnectionEpoch epoch, int limit) {
+        if (limit <= 0 || epoch == null) return Collections.emptyList();
+        Session session = sessions.get(Long.valueOf(projectionId));
+        if (session == null) return Collections.emptyList();
+        Authorization authorization = session.authorization(epoch);
+        if (authorization == null) return Collections.emptyList();
+        List<ObservationInvalidation> result = new ArrayList<ObservationInvalidation>();
+        if (authorization.terminalInvalidation != null
+            && authorization.terminalInvalidation.getSequence() > authorization.lastDeliveredInvalidationSequence) {
+            result.add(authorization.terminalInvalidation.forConnection(epoch.value()));
+            authorization.lastDeliveredInvalidationSequence = authorization.terminalInvalidation.getSequence();
+            authorization.terminalInvalidation = null;
+        }
+        if (result.size() < limit) {
+            for (ObservationInvalidation invalidation : session.invalidations) {
+                if (invalidation.getSequence() <= authorization.lastDeliveredInvalidationSequence
+                    || invalidation.getSequence() > authorization.invalidationCutoffSequence) continue;
+                result.add(invalidation.forConnection(epoch.value()));
+                authorization.lastDeliveredInvalidationSequence = invalidation.getSequence();
+                if (result.size() >= limit) break;
+            }
+        }
+        if (!authorization.subscription.isActive() && authorization.terminalInvalidation == null
+            && !hasPendingInvalidation(session, authorization)) {
+            session.authorizations.remove(epoch);
+        }
+        return result;
+    }
+
+    private static boolean hasPendingInvalidation(Session session, Authorization authorization) {
+        for (ObservationInvalidation invalidation : session.invalidations) {
+            if (invalidation.getSequence() > authorization.lastDeliveredInvalidationSequence
+                && invalidation.getSequence() <= authorization.invalidationCutoffSequence) return true;
+        }
+        return false;
+    }
+
+    /** 当前连接代获准的服务端范围；返回 null 表示没有 active 授权。 */
+    public synchronized RegionBounds authorizedView(long projectionId, ConnectionEpoch epoch) {
+        Session session = sessions.get(Long.valueOf(projectionId));
+        if (session == null || epoch == null) return null;
+        Authorization authorization = session.authorization(epoch);
+        if (authorization == null || !authorization.subscription.isActive()) return null;
+        return authorization.view == null ? session.region : authorization.view;
+    }
+
+    /** 玩家移动或服务端视距变化时只替换范围，不重置连接代、分页游标或事实代。 */
+    public synchronized boolean updateSubscriptionView(long projectionId, ConnectionEpoch epoch,
+        RegionBounds view) {
+        Session session = sessions.get(Long.valueOf(projectionId));
+        if (session == null || epoch == null || view == null) return false;
+        Authorization authorization = session.authorization(epoch);
+        if (authorization == null || !authorization.subscription.isActive()) return false;
+        authorization.view = view;
+        return true;
+    }
+
+    /** @return 当前是否仍有任一连接代获得观察授权。 */
+    public synchronized boolean hasActiveAuthorization(long projectionId) {
+        Session session = sessions.get(Long.valueOf(projectionId));
+        return session != null && session.hasActiveAuthorization();
+    }
+
     /** 权威读数：完整分母 + 五桶；不因局部扫描宣称全局完成。 */
     public synchronized ObservedTargetState snapshot(long projectionId) {
         Session session = sessions.get(Long.valueOf(projectionId));
         if (session == null) {
-            return new ObservedTargetState(projectionId, ObservationGeneration.initial(), null,
+            return new ObservedTargetState(projectionId, ObservationGeneration.initial(), 0L, null,
                 Collections.<ObservedTargetState.CellState>emptyList(), 0, 0, false, "未安装观察面");
         }
         return snapshot(session);
@@ -596,6 +703,43 @@ public final class ProjectionObservationService {
         return state;
     }
 
+    /** 只为授权范围物化聚合计数；范围外 cell 不得影响客户端摘要。 */
+    private ObservedTargetState snapshot(Session session, RegionBounds view) {
+        if (view == null || (contains(session.region, view) && contains(view, session.region))) {
+            return snapshot(session);
+        }
+        long volume = session.plane.volume();
+        if (volume < 0L || volume > Integer.MAX_VALUE) {
+            return new ObservedTargetState(session.projectionId, session.generation,
+                session.lastInvalidationSequence, view, Collections.<ObservedTargetState.CellState>emptyList(),
+                0, 0, false, session.volumeOverflow);
+        }
+        List<ObservedTargetState.CellState> cells = new ArrayList<ObservedTargetState.CellState>();
+        int candidateCount = 0;
+        int excludedCount = 0;
+        for (int index = 0; index < (int) volume; index++) {
+            int x = session.plane.worldX(index);
+            int y = session.plane.worldY(index);
+            int z = session.plane.worldZ(index);
+            if (x < view.minX() || x > view.maxX() || y < view.minY() || y > view.maxY()
+                || z < view.minZ() || z > view.maxZ()) continue;
+            PlannedCell plan = session.plans.get(Long.valueOf(index));
+            if (plan != null && plan.kind() == Kind.EXCLUDED) {
+                excludedCount++;
+                continue;
+            }
+            candidateCount++;
+            ObservedTargetState.CellState fact = session.facts.get(Long.valueOf(index));
+            if (fact != null) cells.add(fact);
+        }
+        boolean complete = session.volumeOverflow == null && session.enumerated && session.dirty.isEmpty()
+            && session.recheck.isEmpty() && session.pendingCells.isEmpty();
+        String diagnostic = complete ? null : session.volumeOverflow != null
+            ? session.volumeOverflow : incompleteDiagnostic(session);
+        return new ObservedTargetState(session.projectionId, session.generation,
+            session.lastInvalidationSequence, view, cells, candidateCount, excludedCount, complete, diagnostic);
+    }
+
     private ObservedTargetState materializeSnapshot(Session session) {
         List<ObservedTargetState.CellState> cells =
             new ArrayList<ObservedTargetState.CellState>(session.facts.values());
@@ -606,7 +750,7 @@ public final class ProjectionObservationService {
             && session.recheck.isEmpty() && session.pendingCells.isEmpty();
         String diagnostic = complete ? null
             : session.volumeOverflow != null ? session.volumeOverflow : incompleteDiagnostic(session);
-        return new ObservedTargetState(session.projectionId, session.generation, session.region,
+        return new ObservedTargetState(session.projectionId, session.generation, session.lastInvalidationSequence, session.region,
             cells, session.candidateCount, session.excludedCount, complete, diagnostic);
     }
 
@@ -644,7 +788,7 @@ public final class ProjectionObservationService {
         if (view != null && !contains(granted, view)) {
             return new Readout(empty(session), false, "请求范围超出授权视距");
         }
-        return new Readout(snapshot(session), true, null);
+        return new Readout(snapshot(session, view == null ? granted : view), true, null);
     }
 
     /**
@@ -659,15 +803,49 @@ public final class ProjectionObservationService {
         advanceSession(session, budget == null ? new ObservationBudget(0) : budget);
         ObservedTargetState state = snapshot(session);
         if (request != null && !session.generation.accepts(request)) {
-            return new ObservedTargetState(state.projectionId(), state.generation(), state.region(),
+            return new ObservedTargetState(state.projectionId(), state.generation(), state.getInvalidationSequence(), state.region(),
                 state.cells(), state.candidateCount(), state.excludedCount(), state.isComplete(),
                 "已丢弃旧代观察请求");
         }
         return state;
     }
 
+    /** 按收件订阅轮转有界事实页；未规划位置明确 UNOBSERVED，忽略位置来自实际计划。 */
+    public synchronized ObservationDelta delta(long projectionId, RegionBounds view, ConnectionEpoch epoch, int maxCells) {
+        if (maxCells <= 0 || maxCells > ObservationDelta.MAX_STATES) {
+            throw new IllegalArgumentException("逐格观察页预算超出协议限额");
+        }
+        Readout authorized = readout(projectionId, view, epoch);
+        if (!authorized.isAuthorized()) { return null; }
+        Session session = sessions.get(Long.valueOf(projectionId));
+        if (session == null || session.volumeOverflow != null) { return null; }
+        Authorization authorization = session.authorization(epoch);
+        long volume = session.plane.volume();
+        if (volume <= 0L || volume > Integer.MAX_VALUE) { return null; }
+        ObservationGeneration generation = session.generation;
+        ObservationDelta.Builder result = ObservationDelta.builder(projectionId)
+            .generation(generation.targetGeneration(), generation.ruleGeneration(), generation.observationGeneration(),
+                epoch.value(), generation.chunkEpoch(), generation.batch())
+            .invalidationSequence(session.lastInvalidationSequence);
+        int count = (int) Math.min(volume, maxCells);
+        for (int slot = 0; slot < count; slot++) {
+            int index = (int) ((authorization.nextPageIndex + (long) slot) % volume);
+            int x = session.plane.worldX(index), y = session.plane.worldY(index), z = session.plane.worldZ(index);
+            if (view != null && (x < view.minX() || x > view.maxX() || y < view.minY() || y > view.maxY()
+                || z < view.minZ() || z > view.maxZ())) { continue; }
+            PlannedCell plan = session.plans.get(Long.valueOf(index));
+            ObservedTargetState.CellState fact = session.facts.get(Long.valueOf(index));
+            TargetRenderState state = plan != null && plan.kind() == Kind.EXCLUDED ? TargetRenderState.IGNORED
+                : fact == null ? TargetRenderState.UNOBSERVED : TargetRenderState.valueOf(fact.status().name());
+            result.state(index, state);
+        }
+        authorization.nextPageIndex = (int) ((authorization.nextPageIndex + (long) count) % volume);
+        result.complete(count >= volume);
+        return result.build();
+    }
+
     private ObservedTargetState empty(Session session) {
-        return new ObservedTargetState(session.projectionId, session.generation, session.region,
+        return new ObservedTargetState(session.projectionId, session.generation, session.lastInvalidationSequence, session.region,
             Collections.<ObservedTargetState.CellState>emptyList(), 0, 0, false, "未授权");
     }
 
@@ -701,6 +879,7 @@ public final class ProjectionObservationService {
         private final Set<Long> recheck = new LinkedHashSet<Long>();
         private final List<ObservationInvalidation.CellKey> pendingCells =
             new ArrayList<ObservationInvalidation.CellKey>();
+        private long lastInvalidationSequence;
         private final List<ObservationInvalidation> invalidations = new ArrayList<ObservationInvalidation>();
         private long nextIndex;
         private boolean enumerated;
@@ -822,7 +1001,11 @@ public final class ProjectionObservationService {
     /** 一次连接代的授权：订阅生命周期与授予该连接的请求范围。 */
     private static final class Authorization {
         private final ProjectionSubscription subscription;
-        private final RegionBounds view;
+        private RegionBounds view;
+        private int nextPageIndex;
+        private long lastDeliveredInvalidationSequence;
+        private long invalidationCutoffSequence = Long.MAX_VALUE;
+        private ObservationInvalidation terminalInvalidation;
 
         private Authorization(ProjectionSubscription subscription, RegionBounds view) {
             this.subscription = subscription;

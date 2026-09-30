@@ -6,6 +6,7 @@ import java.util.Objects;
 
 import club.heiqi.qz_architect.blueprint.model.Blueprint;
 import club.heiqi.qz_architect.blueprint.model.BlueprintHeader;
+import club.heiqi.qz_architect.blueprint.projection.BudgetIdentity;
 import club.heiqi.qz_architect.blueprint.placement.RegionBounds;
 import club.heiqi.qz_architect.integration.minecraft.MinecraftWorldDomain;
 import club.heiqi.qz_architect.blueprint.placement.PlacementMode;
@@ -26,6 +27,7 @@ public final class ClientPlacementSession {
     public static final int MAX_MOVE_STEP = 16;
 
     private final BlueprintFileLoader.LoadedBlueprint loadedBlueprint;
+    private final String blueprintDigest;
     private final int dimension;
     final MinecraftContentRules stateAdapter;
     private RegionBounds bounds;
@@ -67,6 +69,7 @@ public final class ClientPlacementSession {
         RegionBounds bounds,
         MinecraftContentRules stateAdapter) {
         this.loadedBlueprint = Objects.requireNonNull(loadedBlueprint, "loadedBlueprint");
+        this.blueprintDigest = BudgetIdentity.digest(loadedBlueprint.getQzbp());
         this.dimension = dimension;
         this.bounds = Objects.requireNonNull(bounds, "bounds");
         this.stateAdapter = Objects.requireNonNull(stateAdapter, "stateAdapter");
@@ -171,6 +174,22 @@ public final class ClientPlacementSession {
 
     public RegionBounds getBounds() {
         return bounds;
+    }
+
+    /** 缺少内容归属证明时只能用 marker；范围重叠或尺寸相同不代表同一蓝图。 */
+    public boolean acceptsProjectionTarget(ProjectionTargetView view) {
+        if (view == null || view.isReleased() || !view.isAuthorized() || view.getReadout() == null
+            || view.getReadout().getDimension() != dimension
+            || !blueprintDigest.equals(view.getReadout().getBlueprintDigest())
+            || !transform.equals(view.getReadout().getTransform())
+            || view.getReadout().getOriginX() != bounds.minX()
+            || view.getReadout().getOriginY() != bounds.minY()
+            || view.getReadout().getOriginZ() != bounds.minZ()) { return false; }
+        return view.getMinX() == bounds.minX() && view.getMinY() == bounds.minY()
+            && view.getMinZ() == bounds.minZ()
+            && (long) view.getMinX() + view.getSizeX() - 1L == bounds.maxX()
+            && (long) view.getMinY() + view.getSizeY() - 1L == bounds.maxY()
+            && (long) view.getMinZ() + view.getSizeZ() - 1L == bounds.maxZ();
     }
 
     /** 创建预览始终扫描完整变换后蓝图，与服务端全域建造一致。 */

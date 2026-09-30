@@ -75,6 +75,7 @@ public final class ObservedTargetState {
 
     private final long projectionId;
     private final ObservationGeneration generation;
+    private final long invalidationSequence;
     private final RegionBounds region;
     private final List<CellState> cells;
     private final EnumMap<Status, Integer> counts;
@@ -88,8 +89,11 @@ public final class ObservedTargetState {
      * @param candidateCount 参与分母的目标位置总数（完整目标集，不是已扫描子集）
      * @param excludedCount  明确忽略 / 模式外 / 非源流体等不参与进度统计的位置数
      */
-    public ObservedTargetState(long projectionId, ObservationGeneration generation, RegionBounds region,
+    public ObservedTargetState(long projectionId, ObservationGeneration generation, long invalidationSequence,
+        RegionBounds region,
         List<CellState> cells, int candidateCount, int excludedCount, boolean complete, String diagnostic) {
+        if (invalidationSequence < 0L) { throw new IllegalArgumentException("失效序列不得为负"); }
+        this.invalidationSequence = invalidationSequence;
         if (candidateCount < 0 || excludedCount < 0) {
             throw new IllegalArgumentException("观察计数不得为负");
         }
@@ -119,6 +123,8 @@ public final class ObservedTargetState {
 
     public long projectionId() { return projectionId; }
     public long getProjectionId() { return projectionId; }
+    /** 快照已覆盖的服务端失效流序列，不是观察 batch。 */
+    public long getInvalidationSequence() { return invalidationSequence; }
     public ObservationGeneration generation() { return generation; }
     public ObservationGeneration getGeneration() { return generation; }
     public RegionBounds region() { return region; }

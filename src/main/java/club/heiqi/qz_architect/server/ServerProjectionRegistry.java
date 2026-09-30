@@ -142,6 +142,7 @@ import club.heiqi.qz_architect.blueprint.fluid.FluidSourceObservation;
 import club.heiqi.qz_architect.blueprint.model.BlueprintState;
 import club.heiqi.qz_architect.blueprint.placement.PlacementDiagnostic;
 import club.heiqi.qz_architect.network.ConnectionEpoch;
+import club.heiqi.qz_architect.network.ObservationDelta;
 import club.heiqi.qz_architect.network.ProjectionSubscription;
 
 /**
@@ -278,6 +279,11 @@ public final class ServerProjectionRegistry {
      */
     private final Map<UUID, ConnectionEpoch> observationEpochs =
         new LinkedHashMap<UUID, ConnectionEpoch>();
+    /** 每条连接代独立的 View round-robin 游标；不让列表头部投影长期占用分页预算。 */
+    private final Map<Long, Integer> observationViewCursors =
+        new LinkedHashMap<Long, Integer>();
+    /** 已无授权但仍需先发送 SUBSCRIPTION_STOPPED 的观察面；发送后才释放事实队列和定义租约。 */
+    private final Set<Long> observationResetsAfterInvalidation = new LinkedHashSet<Long>();
     /** 每投影的单调观察代水位：卸载 / 重装 / MOVE 后新代必须严格前滚（见 ObservationGenerationSeeds）。 */
     private final ObservationGenerationSeeds observationSeeds = new ObservationGenerationSeeds();
     /** 本框架是否已在本进程的 MinecraftForge 事件总线上注册。 */
@@ -539,6 +545,12 @@ public final class ServerProjectionRegistry {
         long highest = 0L;
         int interrupted = 0;
         for (Projection projection : ProjectionStore.loadAll(worldDirectory)) {
+            highest = Math.max(highest, projection.getId());
+            if (!acceptsProjectionCount(projections.size() + 1)) {
+                QzArchitect.LOG.error("Skipped projection {} on load: projection count exceeds VIEW_MAX_PROJECTIONS",
+                    Long.valueOf(projection.getId()));
+                continue;
+            }
             // 装载只恢复存档，不解码蓝图、校验预算或补框；未知范围在首次主动 FILL 时补齐。
             // 先重放库存责任再决定可执行阶段：上个会话的生产者已不存在。
             boolean replayed = replayInventory(projection);
@@ -551,7 +563,6 @@ public final class ServerProjectionRegistry {
                 persist(projection, "replaying inventory responsibility on load");
             }
             projections.put(Long.valueOf(projection.getId()), projection);
-            highest = Math.max(highest, projection.getId());
         }
         // **已占用 id 与合法投影是两个判据**（Q11，阻断级）：拒绝加载的旧版本档仍留在原路径，
         // 它的文件名就是 id，因此必须计入分配水位——否则新建同 id 会以 REPLACE_EXISTING 覆盖那份
@@ -906,6 +917,13 @@ public final class ServerProjectionRegistry {
         Status scopeFailure = scopeFailure(player, request.getDimension());
         if (scopeFailure != null) {
             receiptQuietly(sink, Receipt.created(scopeFailure, 0L, request.getRequestId()));
+            return;
+        }
+
+        if (!acceptsProjectionCount(projections.size() + 1)) {
+            QzArchitect.LOG.warn("Rejected projection create {}: projection count exceeds VIEW_MAX_PROJECTIONS",
+                Long.valueOf(request.getRequestId()));
+            receiptQuietly(sink, Receipt.created(Status.STATE_NOT_ALLOWED, 0L, request.getRequestId()));
             return;
         }
 
@@ -2110,7 +2128,8 @@ public final class ServerProjectionRegistry {
         long revision = observations.tick();
         List<ProjectionReadout> readouts = new ArrayList<ProjectionReadout>(projections.size());
         for (Projection projection : projections.values()) {
-            readouts.add(readoutOf(projection, revision));
+            // 公开广播只同步投影元数据；观察摘要与逐格事实必须走 buildView(player) 的连接代授权路径。
+            readouts.add(readoutOf(projection, revision, ProjectionReadout.ObservationSummary.empty()));
         }
         return new View(readouts, revision);
     }
@@ -2126,14 +2145,53 @@ public final class ServerProjectionRegistry {
         long revision = observations.tick();
         ConnectionEpoch epoch = player == null || player.getUniqueID() == null ? null
             : ServerSessionRegistry.getInstance().epochOf(player.getUniqueID(), player);
-        List<ProjectionReadout> readouts = new ArrayList<ProjectionReadout>(projections.size());
-        for (Projection projection : projections.values()) {
-            ProjectionReadout.ObservationSummary observation = epoch == null
-                ? ProjectionReadout.ObservationSummary.empty()
-                : observationSummaryFor(projectionObservations, projection.getId(), projection.getBounds(), epoch);
-            readouts.add(readoutOf(projection, revision, observation));
+        Map<Long, RegionBounds> authorizedViews = new LinkedHashMap<Long, RegionBounds>();
+        List<Projection> ordered = new ArrayList<Projection>(projections.values());
+        for (Projection projection : ordered) {
+            if (epoch == null) continue;
+            RegionBounds view = projectionObservations.authorizedView(projection.getId(), epoch);
+            if (view != null && projection.getDimension() == player.dimension) {
+                authorizedViews.put(Long.valueOf(projection.getId()), view);
+            }
         }
-        return new View(readouts, revision);
+        Map<Long, ObservationDelta> deltas = new LinkedHashMap<Long, ObservationDelta>();
+        if (epoch != null && !ordered.isEmpty() && !authorizedViews.isEmpty()) {
+            long cursorKey = epoch.value();
+            int start = observationViewCursors.containsKey(Long.valueOf(cursorKey))
+                ? observationViewCursors.get(Long.valueOf(cursorKey)).intValue() : 0;
+            int eligibleRemaining = authorizedViews.size();
+            int remaining = ObservationDelta.MAX_STATES;
+            int nextCursor = start;
+            for (int offset = 0; offset < ordered.size() && remaining > 0; offset++) {
+                int index = (start + offset) % ordered.size();
+                Projection projection = ordered.get(index);
+                RegionBounds view = authorizedViews.get(Long.valueOf(projection.getId()));
+                if (view == null) continue;
+                int allocation = Math.max(1, remaining / Math.max(1, eligibleRemaining));
+                ObservationDelta delta = projectionObservations.delta(projection.getId(), view, epoch, allocation);
+                if (delta != null) {
+                    deltas.put(Long.valueOf(projection.getId()), delta);
+                    remaining -= Math.max(1, delta.getStates().size());
+                } else {
+                    remaining -= 1;
+                }
+                eligibleRemaining--;
+                nextCursor = (index + 1) % ordered.size();
+            }
+            observationViewCursors.put(Long.valueOf(cursorKey), Integer.valueOf(nextCursor));
+        }
+        List<ProjectionReadout> readouts = new ArrayList<ProjectionReadout>(projections.size());
+        for (Projection projection : ordered) {
+            RegionBounds view = epoch == null ? null : authorizedViews.get(Long.valueOf(projection.getId()));
+            ProjectionReadout.ObservationSummary observation = view == null || epoch == null
+                ? ProjectionReadout.ObservationSummary.empty()
+                : observationSummaryFor(projectionObservations, projection.getId(), view, epoch);
+            ProjectionReadout readout = readoutOf(projection, revision, observation);
+            ObservationDelta delta = deltas.get(Long.valueOf(projection.getId()));
+            if (delta != null) readout.withObservationDelta(delta);
+            readouts.add(readout);
+        }
+        return new View(readouts, revision, true);
     }
 
     /**
@@ -2285,7 +2343,7 @@ public final class ServerProjectionRegistry {
             budget.getExpectedVolume(), demandStatus, supplySnapshots(projection.getId(), revision), projection.getLayer());
         // 观察摘要随既有读数下发：公开投影框与既有广播语义不变，只增加服务端已确认的目标分桶。
         return observation != null && observation.isPresent()
-            ? readout.withObservation(observation) : readout;
+            ? readout.withObservation(observation).withBlueprintDigest(projection.getQzbpDigest()) : readout;
     }
 
     /**
@@ -2356,25 +2414,55 @@ public final class ServerProjectionRegistry {
      */
     private void advanceObservation() {
         MinecraftServer server = MinecraftServer.getServer();
-        if (server == null || projections.isEmpty() || !MinecraftContributions.isFrozen()) {
-            return;
-        }
+        if (server == null) { return; }
+        // 清单生命周期独立于事实计算；空表也必须撤回所有观察授权。
         observationTick++;
-        long ruleRevision = Math.max(1L, MinecraftContributions.current().snapshot().revision());
-        int preparationUnits = OBSERVATION_PREPARATION_UNITS_PER_TICK;
-        for (Projection projection : projections.values()) {
-            preparationUnits -= ensureObservation(projection, server, ruleRevision, preparationUnits);
-            if (!projectionObservations.isInstalled(projection.getId())) {
-                continue;
+        refreshOnlineObservationAuthorizations(server);
+        if (!projections.isEmpty() && MinecraftContributions.isFrozen()) {
+            long ruleRevision = Math.max(1L, MinecraftContributions.current().snapshot().revision());
+            int preparationUnits = OBSERVATION_PREPARATION_UNITS_PER_TICK;
+            for (Projection projection : projections.values()) {
+                long projectionId = projection.getId();
+                if (!projectionObservations.hasActiveAuthorization(projectionId)) {
+                    dropObservationPreparation(projectionId);
+                    if (projectionObservations.isInstalled(projectionId)) {
+                        observationResetsAfterInvalidation.add(Long.valueOf(projectionId));
+                    }
+                    continue;
+                }
+                observationResetsAfterInvalidation.remove(Long.valueOf(projectionId));
+                preparationUnits -= ensureObservation(projection, server, ruleRevision, preparationUnits);
+                if (!projectionObservations.isInstalled(projectionId)) {
+                    continue;
+                }
+                ObservationGeneration generation = projectionObservations.generation(projectionId);
+                if (generation != null && generation.ruleGeneration() != ruleRevision) {
+                    // 对齐到内容快照的实际修订号，而不是无参 +1：否则每 tick 都判不等、反复清空事实。
+                    projectionObservations.onRuleGeneration(projectionId, ruleRevision);
+                }
             }
-            ObservationGeneration generation = projectionObservations.generation(projection.getId());
-            if (generation != null && generation.ruleGeneration() != ruleRevision) {
-                // 对齐到内容快照的实际修订号，而不是无参 +1：否则每 tick 都判不等、反复清空事实。
-                projectionObservations.onRuleGeneration(projection.getId(), ruleRevision);
+            projectionObservations.tick(
+                new ProjectionObservationService.ObservationBudget(OBSERVATION_CELLS_PER_TICK));
+        }
+        // 即便没有运行中的 BUILD 也持续轮转事实页；公开广播不具备观察授权语义。
+        if (observationTick % PROGRESS_TICKS_PER_FRAME == 0L) {
+            Object manager = server.getConfigurationManager();
+            if (manager instanceof net.minecraft.server.management.ServerConfigurationManager) {
+                for (Object candidate : ((net.minecraft.server.management.ServerConfigurationManager) manager).playerEntityList) {
+                    if (candidate instanceof EntityPlayerMP) {
+                        EntityPlayerMP player = (EntityPlayerMP) candidate;
+                        BlueprintPlacementNetwork.sendView(player, buildView(player));
+                        sendPendingObservationInvalidations(player, 64);
+                    }
+                }
+            }
+            for (Long projectionId : new ArrayList<Long>(observationResetsAfterInvalidation)) {
+                if (!projectionObservations.hasActiveAuthorization(projectionId.longValue())) {
+                    resetObservation(projectionId.longValue());
+                }
+                observationResetsAfterInvalidation.remove(projectionId);
             }
         }
-        projectionObservations.tick(
-            new ProjectionObservationService.ObservationBudget(OBSERVATION_CELLS_PER_TICK));
     }
 
     /**
@@ -2492,6 +2580,32 @@ public final class ServerProjectionRegistry {
         }
     }
 
+    private void refreshOnlineObservationAuthorizations(MinecraftServer server) {
+        Object manager = server.getConfigurationManager();
+        if (!(manager instanceof net.minecraft.server.management.ServerConfigurationManager)) return;
+        for (Object candidate : ((net.minecraft.server.management.ServerConfigurationManager) manager).playerEntityList) {
+            if (candidate instanceof EntityPlayerMP) {
+                authorizeObservation((EntityPlayerMP) candidate);
+            }
+        }
+    }
+
+    private void sendPendingObservationInvalidations(EntityPlayerMP player, int limit) {
+        if (player == null || limit <= 0 || player.getUniqueID() == null) return;
+        ConnectionEpoch epoch = ServerSessionRegistry.getInstance().epochOf(player.getUniqueID(), player);
+        if (epoch == null) return;
+        int remaining = limit;
+        for (Projection projection : projections.values()) {
+            if (remaining <= 0) break;
+            List<ObservationInvalidation> pending = projectionObservations.pollInvalidations(
+                projection.getId(), epoch, remaining);
+            for (ObservationInvalidation invalidation : pending) {
+                BlueprintPlacementNetwork.sendInvalidation(player, invalidation);
+            }
+            remaining -= pending.size();
+        }
+    }
+
     /**
      * 安装成功后为同维度在线玩家补一次观察授权。
      *
@@ -2513,15 +2627,10 @@ public final class ServerProjectionRegistry {
                 continue;
             }
             EntityPlayerMP player = (EntityPlayerMP) candidate;
-            if (player.dimension != projection.getDimension() || player.getUniqueID() == null) {
+            if (player.getUniqueID() == null) {
                 continue;
             }
-            ConnectionEpoch epoch = ServerSessionRegistry.getInstance().epochOf(player.getUniqueID(), player);
-            if (epoch == null) {
-                continue;
-            }
-            projectionObservations.ensureSubscribed(
-                projection.getId(), projection.getDimension(), epoch, view);
+            refreshObservationAuthorization(player, projection);
         }
     }
 
@@ -2553,6 +2662,36 @@ public final class ServerProjectionRegistry {
             ObservationInvalidation.InvalidationReason.BUILD_WRITE);
     }
 
+    static boolean acceptsProjectionCount(int count) {
+        return count >= 0 && count <= BlueprintPlacementProtocol.VIEW_MAX_PROJECTIONS;
+    }
+
+    /** 将投影范围裁剪到服务端 view distance；客户端 renderDistance 不能扩大该授权。 */
+    static RegionBounds clipToServerView(RegionBounds projection, int playerX, int playerZ, int viewDistanceChunks) {
+        if (projection == null) return null;
+        long radius = Math.max(1L, (long) viewDistanceChunks) * 16L;
+        long minX = Math.max((long) projection.minX(), (long) playerX - radius);
+        long maxX = Math.min((long) projection.maxX(), (long) playerX + radius);
+        long minZ = Math.max((long) projection.minZ(), (long) playerZ - radius);
+        long maxZ = Math.min((long) projection.maxZ(), (long) playerZ + radius);
+        if (minX > maxX || minZ > maxZ) return null;
+        return RegionBounds.at((int) minX, projection.minY(), (int) minZ,
+            maxX - minX + 1L, projection.sizeY(), maxZ - minZ + 1L);
+    }
+
+    private static int serverViewDistance(EntityPlayerMP player) {
+        MinecraftServer server = MinecraftServer.getServer();
+        if (server == null || server.getConfigurationManager() == null) return 2;
+        return Math.max(1, server.getConfigurationManager().getViewDistance());
+    }
+
+    private static RegionBounds authorizedObservationBounds(EntityPlayerMP player, Projection projection,
+        int viewDistanceChunks) {
+        if (player == null || projection == null || player.dimension != projection.getDimension()) return null;
+        return clipToServerView(projection.getBounds(), (int) Math.floor(player.posX),
+            (int) Math.floor(player.posZ), viewDistanceChunks);
+    }
+
     /** 授权该玩家在现有视距内的投影观察；订阅绑定本次连接的连接代。 */
     private void authorizeObservation(EntityPlayerMP player) {
         if (player.getUniqueID() == null) {
@@ -2572,12 +2711,22 @@ public final class ServerProjectionRegistry {
             }
         }
         for (Projection projection : projections.values()) {
-            if (projection.getDimension() != player.dimension || projection.getBounds() == null) {
-                continue;
-            }
-            projectionObservations.subscribe(projection.getId(),
-                ProjectionSubscription.active(projection.getId(), projection.getDimension(), epoch),
-                projection.getBounds());
+            refreshObservationAuthorization(player, projection);
+        }
+    }
+
+    private void refreshObservationAuthorization(EntityPlayerMP player, Projection projection) {
+        if (player == null || projection == null || player.getUniqueID() == null) return;
+        ConnectionEpoch epoch = ServerSessionRegistry.getInstance().epochOf(player.getUniqueID(), player);
+        if (epoch == null) return;
+        RegionBounds view = authorizedObservationBounds(player, projection, serverViewDistance(player));
+        if (view == null) {
+            projectionObservations.subscriptionStopped(projection.getId(), epoch,
+                ProjectionSubscription.InvalidationReason.DIMENSION);
+            return;
+        }
+        if (!projectionObservations.updateSubscriptionView(projection.getId(), epoch, view)) {
+            projectionObservations.ensureSubscribed(projection.getId(), projection.getDimension(), epoch, view);
         }
     }
 
@@ -2610,12 +2759,15 @@ public final class ServerProjectionRegistry {
         observationRetryAfter.clear();
         observationFailures.clear();
         observationEpochs.clear();
+        observationViewCursors.clear();
+        observationResetsAfterInvalidation.clear();
         // 水位属于当前世界会话：换世界 / 停机必须清空，否则新世界里复用的投影 id 会继承旧世界的代。
         observationSeeds.clear();
     }
 
     /** 释放单个投影的观察面；MOVE 或删除后旧位置读数不得残留。 */
     private void resetObservation(long projectionId) {
+        observationResetsAfterInvalidation.remove(Long.valueOf(projectionId));
         // 卸载前先记下当前水位：单格 / 区块 / 规则 / 连接换代不经过安装路径，不记下来重装就会回退。
         observationSeeds.record(projectionId, projectionObservations.generation(projectionId));
         projectionObservations.uninstall(projectionId);
@@ -2655,15 +2807,19 @@ public final class ServerProjectionRegistry {
         }
         ProjectionObservationService.Readout readout = service.readout(projectionId, view, epoch);
         return readout.isAuthorized() && readout.state() != null
-            ? summaryOf(readout.state())
+            ? summaryOf(readout.state(), epoch.value())
             : ProjectionReadout.ObservationSummary.empty();
     }
 
     private static ProjectionReadout.ObservationSummary summaryOf(ObservedTargetState state) {
+        return summaryOf(state, state.generation().connectionEpoch().value());
+    }
+
+    private static ProjectionReadout.ObservationSummary summaryOf(ObservedTargetState state, long recipientEpoch) {
         ObservationGeneration generation = state.generation();
         return new ProjectionReadout.ObservationSummary(
             generation.targetGeneration(), generation.ruleGeneration(), generation.observationGeneration(),
-            generation.connectionEpoch().value(), generation.chunkEpoch(), generation.batch(),
+            recipientEpoch, generation.chunkEpoch(), generation.batch(),
             state.getSatisfiedCount(), state.getMissingCount(), state.getContentPendingCount(),
             state.getUnobservedCount(), state.getUnsupportedCount(), state.excludedCount(),
             state.isComplete(), state.diagnostic());

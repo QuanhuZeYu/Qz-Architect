@@ -161,7 +161,12 @@ public final class DirectGlGhostBackend {
                         shader.setScanBand(context.scanBand());
                         shader.setScanStrength(context.scanStrength());
                         shader.setScanColor(context.scanColorR(), context.scanColorG(), context.scanColorB(), 1.0F);
-                        shader.setStateTint(1.0F, 1.0F, 1.0F, 1.0F);
+                        if (context.targetState() == null) {
+                            shader.setStateTint(1.0F, 1.0F, 1.0F, 1.0F);
+                        } else {
+                            shader.setTargetState(context.targetState());
+                        }
+                        shader.setGlobalOpacity(1.0F);
                     }
                     // 先写最近投影面的深度，保留纹理 alpha test 的镂空；真实世界深度也参与遮挡。
                     // 所有 cell 先完成深度，再着色，避免 cell 提交顺序影响前后面亮度。
@@ -176,7 +181,7 @@ public final class DirectGlGhostBackend {
                     // 颜色与深度使用同一材质镂空阈值，不随全息透明度改变孔洞形状。
                     GL11.glAlphaFunc(GL11.GL_GREATER, 0.05F * opacity);
                     if (shader != null) {
-                        shader.setStateTint(1.0F, 1.0F, 1.0F, opacity);
+                        shader.setGlobalOpacity(opacity);
                     } else {
                         applyFixedFunctionOpacity(atlasTexture, opacity);
                     }

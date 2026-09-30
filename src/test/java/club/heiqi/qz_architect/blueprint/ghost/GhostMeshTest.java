@@ -110,6 +110,51 @@ public class GhostMeshTest {
     }
 
     @Test
+    public void mixedCellTracksModelReadinessPerTargetNotPerBatch() {
+        BlueprintState state = BlueprintState.content(LegacyBlockStateEncoding.SCHEMA,
+            ContentId.parse("test:block"), new ContentId[0], new StateValue[0]);
+        PaletteIdVolume.Builder ids = new PaletteIdVolume.Builder(CubicCell.VOLUME, 2);
+        for (int index = 0; index < CubicCell.VOLUME; index++) { ids.append(index < 3 ? 1 : 0); }
+        Blueprint blueprint = Blueprint.builder(new BlueprintHeader(ContentId.parse("test:mixed_models"), "Mixed", 3, 1, 1))
+            .append(new CubicCell(new BlueprintState[] { BlueprintState.empty(), state }, ids.freeze())).build();
+        CellGhostMeshCompiler.Result result = new CellGhostMeshCompiler(blueprint).compile(0L, (context, mesh) -> {
+            if (context.getLocalX() == 0L) {
+                for (int vertex = 0; vertex < 4; vertex++) { mesh.vertex(vertex, 0, 0, 0, 0, 1, 1, 1, 1); }
+                return true;
+            }
+            return context.getLocalX() == 1L;
+        });
+        assertEquals(1, result.getMesh().getQuadCount());
+        assertTrue(result.getModeledPositions().get(0));
+        assertFalse("解析器成功但没有产出几何，仍需 marker", result.getModeledPositions().get(1));
+        assertFalse("同批次其它目标有模型不能隐藏不支持目标", result.getModeledPositions().get(2));
+    }
+
+    @Test
+    public void cellCompilerHonorsAuthoritativeVisibleMask() {
+        BlueprintState state = BlueprintState.content(
+            LegacyBlockStateEncoding.SCHEMA,
+            ContentId.parse("test:block"), new ContentId[0], new StateValue[0]);
+        Blueprint blueprint = Blueprint.builder(new BlueprintHeader(ContentId.parse("test:mask"), "Mask", 2, 1, 1))
+            .append(cellWith(state))
+            .build();
+        CellGhostMeshCompiler compiler = new CellGhostMeshCompiler(blueprint);
+        GhostModelResolver resolver = (context, output) -> {
+            for (int vertex = 0; vertex < 4; vertex++) {
+                output.vertex(vertex, 0, 0, 0, 0, 1, 1, 1, 1);
+            }
+            return true;
+        };
+        BitSet visible = new BitSet(CubicCell.VOLUME);
+        visible.set(CubicCell.localIndex(0, 0, 0));
+
+        CellGhostMeshCompiler.Result result = compiler.compile(0, resolver,
+            CellRange.of(0, 0, 0, 2, 1, 1), visible);
+
+        assertEquals("满足位置不能进入 MISSING 模型 mesh", 1, result.getMesh().getQuadCount());
+    }
+
+    @Test
     public void ignoredPositionsAreNotRenderedAsGhosts() {
         BlueprintState state = BlueprintState.content(
             LegacyBlockStateEncoding.SCHEMA,

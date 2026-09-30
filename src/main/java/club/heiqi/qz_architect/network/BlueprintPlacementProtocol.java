@@ -28,6 +28,7 @@ import club.heiqi.qz_architect.blueprint.projection.BudgetStatus;
 import club.heiqi.qz_architect.blueprint.projection.ProjectionState;
 import club.heiqi.qz_architect.blueprint.projection.SupplyMode;
 import club.heiqi.qz_architect.blueprint.transform.OrthogonalTransform;
+import club.heiqi.qz_architect.blueprint.ghost.TargetRenderState;
 import club.heiqi.qz_architect.blueprint.transfer.ShardHeader;
 import club.heiqi.qz_architect.blueprint.transfer.ShardPlan;
 
@@ -74,6 +75,8 @@ public final class BlueprintPlacementProtocol {
 
     /** S2C：投影视图同步（列表 + 每项读数）。 */
     public static final int KIND_PROJECTION_VIEW = 21;
+    /** S2C：投影事实局部失效；与 View 共用 placement-v1 可靠通道。 */
+    public static final int KIND_PROJECTION_INVALIDATION = 22;
 
     /** C2S：客户端愿意发送的蓝图字节上限（帧体 = 一个有符号 int）。 */
     public static final int KIND_LIMIT_REQUEST = 41;
@@ -1647,6 +1650,8 @@ public final class BlueprintPlacementProtocol {
          */
         private final RunIdentity identity;
         private ObservationSummary observation;
+        private String blueprintDigest = "";
+        private ObservationDelta observationDelta;
 
         /**
          * @param box       投影在世界里的范围；null ＝ 服务端暂时算不出（不画框，读数照旧）
@@ -1862,8 +1867,29 @@ public final class BlueprintPlacementProtocol {
         /** 返回附带观察摘要的读数；旧构造器仍保留空摘要语义。 */
         public ProjectionReadout withObservation(ObservationSummary observation) {
             this.observation = Objects.requireNonNull(observation, "observation");
+            if (observationDelta != null && !observationDelta.matches(this.observation)) { observationDelta = null; }
             return this;
         }
+
+        public ProjectionReadout withBlueprintDigest(String digest) {
+            Objects.requireNonNull(digest, "digest");
+            if (!digest.isEmpty() && !digest.matches("[0-9a-f]{64}")) {
+                throw new IllegalArgumentException("蓝图身份必须为空或 SHA-256 十六进制摘要");
+            }
+            blueprintDigest = digest;
+            return this;
+        }
+
+        public String getBlueprintDigest() { return blueprintDigest; }
+        public ProjectionReadout withObservationDelta(ObservationDelta delta) {
+            Objects.requireNonNull(delta, "delta");
+            if (delta.getProjectionId() != id || !delta.matches(observation) || delta.getInvalidationSequence() < 0L) {
+                throw new IllegalArgumentException("逐格观察页必须与授权摘要同代并携带真实失效水位");
+            }
+            observationDelta = delta;
+            return this;
+        }
+        public ObservationDelta getObservationDelta() { return observationDelta; }
 
         public long getId() {
             return id;
@@ -1954,10 +1980,98 @@ public final class BlueprintPlacementProtocol {
      * <p>读数一律来自这里（蓝图 §5：投影是唯一真源，客户端不自行推断）。列表按投影 id 升序，
      * 天然稳定，不依赖服务端容器顺序。</p>
      */
+    /**
+     * S2C 局部失效载荷。服务端在编码前必须绑定收件连接代，客户端不得把它当作跨连接事实。
+     */
+    public static final class ProjectionInvalidation {
+
+        public enum Scope {
+            PROJECTION(0), CHUNK(1), CELL(2);
+
+            private final int code;
+
+            Scope(int code) { this.code = code; }
+            public int getCode() { return code; }
+
+            private static Scope fromCode(int code) throws IOException {
+                for (Scope scope : values()) if (scope.code == code) return scope;
+                throw new IOException("Unknown projection invalidation scope: " + code);
+            }
+        }
+
+        public enum InvalidationReason {
+            CHUNK_LOAD, CHUNK_UNLOAD, BLOCK_CHANGE, BUILD_WRITE, TARGET_CHANGE,
+            SUBSCRIPTION_STOPPED, MOVE, RECONNECT, PERMISSION, RULE_GENERATION,
+            PROJECTION_DELETED, TICK_RECHECK
+        }
+
+        private final long projectionId;
+        private final int dimension;
+        private final Scope scope;
+        private final int chunkX;
+        private final int chunkZ;
+        private final int cellX;
+        private final int cellY;
+        private final int cellZ;
+        private final InvalidationReason reason;
+        private final long sequence;
+        private final long connectionEpoch;
+
+        private ProjectionInvalidation(long projectionId, int dimension, Scope scope,
+            int chunkX, int chunkZ, int cellX, int cellY, int cellZ,
+            InvalidationReason reason, long sequence, long connectionEpoch) {
+            if (projectionId <= 0L || sequence <= 0L || connectionEpoch <= 0L) {
+                throw new IllegalArgumentException("Projection invalidation identity is invalid");
+            }
+            this.projectionId = projectionId;
+            this.dimension = dimension;
+            this.scope = Objects.requireNonNull(scope, "scope");
+            this.chunkX = chunkX;
+            this.chunkZ = chunkZ;
+            this.cellX = cellX;
+            this.cellY = cellY;
+            this.cellZ = cellZ;
+            this.reason = Objects.requireNonNull(reason, "reason");
+            this.sequence = sequence;
+            this.connectionEpoch = connectionEpoch;
+        }
+
+        public static ProjectionInvalidation projection(long projectionId, int dimension,
+            InvalidationReason reason, long sequence, long connectionEpoch) {
+            return new ProjectionInvalidation(projectionId, dimension, Scope.PROJECTION,
+                0, 0, 0, 0, 0, reason, sequence, connectionEpoch);
+        }
+
+        public static ProjectionInvalidation chunk(long projectionId, int dimension, int chunkX, int chunkZ,
+            InvalidationReason reason, long sequence, long connectionEpoch) {
+            return new ProjectionInvalidation(projectionId, dimension, Scope.CHUNK,
+                chunkX, chunkZ, 0, 0, 0, reason, sequence, connectionEpoch);
+        }
+
+        public static ProjectionInvalidation cell(long projectionId, int dimension, int cellX, int cellY, int cellZ,
+            InvalidationReason reason, long sequence, long connectionEpoch) {
+            return new ProjectionInvalidation(projectionId, dimension, Scope.CELL,
+                cellX >> 4, cellZ >> 4, cellX, cellY, cellZ, reason, sequence, connectionEpoch);
+        }
+
+        public long getProjectionId() { return projectionId; }
+        public int getDimension() { return dimension; }
+        public Scope getScope() { return scope; }
+        public int getChunkX() { return chunkX; }
+        public int getChunkZ() { return chunkZ; }
+        public int getCellX() { return cellX; }
+        public int getCellY() { return cellY; }
+        public int getCellZ() { return cellZ; }
+        public InvalidationReason getReason() { return reason; }
+        public long getSequence() { return sequence; }
+        public long getConnectionEpoch() { return connectionEpoch; }
+    }
+
     public static final class View {
 
         private final List<ProjectionReadout> projections;
         private final long revision;
+        private final boolean observationAuthorization;
 
         /**
          * <p><b>视图也带观测修订号</b>：完整清单的"新旧"必须可判定。清单里没有某份投影，只有在
@@ -1968,6 +2082,10 @@ public final class BlueprintPlacementProtocol {
          * @param revision    服务端产生这份清单时的观测序号（与 {@link RunSnapshot#getRevision()} 同一水位）
          */
         public View(List<ProjectionReadout> projections, long revision) {
+            this(projections, revision, false);
+        }
+        public View(List<ProjectionReadout> projections, long revision, boolean observationAuthorization) {
+            this.observationAuthorization = observationAuthorization;
             if (revision <= 0L) {
                 // 观测序号取正值域是**协议约定**，不是算术推论：0 与负数整段留给"不携带观测水位"的语义
                 //（回执用 0 表示创建/拒绝/即时操作）与客户端"还没收到过"的哨兵（-1）。
@@ -1977,6 +2095,9 @@ public final class BlueprintPlacementProtocol {
             this.projections = Collections.unmodifiableList(new ArrayList<ProjectionReadout>(projections));
             this.revision = revision;
         }
+
+        /** 公开框清单不是内容授权清单；只有一对一发送的清单能授予或撤销观察。 */
+        public boolean isObservationAuthorization() { return observationAuthorization; }
 
         public List<ProjectionReadout> getProjections() {
             return projections;
@@ -2812,6 +2933,7 @@ public final class BlueprintPlacementProtocol {
             || kind == KIND_PROJECTION_OPERATION
             || kind == KIND_PROJECTION_RECEIPT
             || kind == KIND_PROJECTION_VIEW
+            || kind == KIND_PROJECTION_INVALIDATION
             || kind == KIND_LIMIT_REQUEST
             || kind == KIND_LIMIT_RESULT
             || kind == KIND_CAPABILITY_DECLARE
@@ -3210,6 +3332,69 @@ public final class BlueprintPlacementProtocol {
      * @return 完整帧
      * @throws IOException 条目数或文本超界
      */
+    /** 编码 S2C 局部失效帧（不允许未绑定连接代的事件上网）。 */
+    public static byte[] encodeInvalidation(ProjectionInvalidation invalidation) throws IOException {
+        Objects.requireNonNull(invalidation, "invalidation");
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream(64);
+        DataOutputStream output = new DataOutputStream(bytes);
+        writeHeader(output, KIND_PROJECTION_INVALIDATION);
+        output.writeLong(invalidation.getProjectionId());
+        output.writeInt(invalidation.getDimension());
+        output.writeByte(invalidation.getScope().getCode());
+        if (invalidation.getScope() == ProjectionInvalidation.Scope.CHUNK) {
+            output.writeInt(invalidation.getChunkX());
+            output.writeInt(invalidation.getChunkZ());
+        } else if (invalidation.getScope() == ProjectionInvalidation.Scope.CELL) {
+            output.writeInt(invalidation.getCellX());
+            output.writeInt(invalidation.getCellY());
+            output.writeInt(invalidation.getCellZ());
+        }
+        output.writeByte(invalidation.getReason().ordinal());
+        output.writeLong(invalidation.getSequence());
+        output.writeLong(invalidation.getConnectionEpoch());
+        output.flush();
+        return bytes.toByteArray();
+    }
+
+    /** 解码 S2C 局部失效帧；scope、reason、身份与尾随字节全部严格校验。 */
+    public static ProjectionInvalidation decodeInvalidation(byte[] frame) throws IOException {
+        DataInputStream input = input(frame);
+        requireHeader(input);
+        requireKind(input, KIND_PROJECTION_INVALIDATION);
+        long projectionId = input.readLong();
+        int dimension = input.readInt();
+        ProjectionInvalidation.Scope scope = ProjectionInvalidation.Scope.fromCode(input.readUnsignedByte());
+        int chunkX = 0;
+        int chunkZ = 0;
+        int cellX = 0;
+        int cellY = 0;
+        int cellZ = 0;
+        if (scope == ProjectionInvalidation.Scope.CHUNK) {
+            chunkX = input.readInt();
+            chunkZ = input.readInt();
+        } else if (scope == ProjectionInvalidation.Scope.CELL) {
+            cellX = input.readInt();
+            cellY = input.readInt();
+            cellZ = input.readInt();
+            chunkX = cellX >> 4;
+            chunkZ = cellZ >> 4;
+        }
+        int reasonCode = input.readUnsignedByte();
+        if (reasonCode >= ProjectionInvalidation.InvalidationReason.values().length) {
+            throw new IOException("Unknown projection invalidation reason: " + reasonCode);
+        }
+        long sequence = input.readLong();
+        long connectionEpoch = input.readLong();
+        requireEof(input);
+        try {
+            return new ProjectionInvalidation(projectionId, dimension, scope, chunkX, chunkZ,
+                cellX, cellY, cellZ, ProjectionInvalidation.InvalidationReason.values()[reasonCode],
+                sequence, connectionEpoch);
+        } catch (IllegalArgumentException invalid) {
+            throw new IOException("Projection invalidation identity is invalid", invalid);
+        }
+    }
+
     public static byte[] encodeView(View view) throws IOException {
         Objects.requireNonNull(view, "view");
         List<ProjectionReadout> projections = view.getProjections();
@@ -3311,8 +3496,11 @@ public final class BlueprintPlacementProtocol {
             output.writeByte(observation.isPresent() ? READOUT_OBSERVATION_PRESENT : 0);
             if (observation.isPresent()) {
                 writeObservationSummary(output, observation);
+                writeText(output, readout.getBlueprintDigest(), 64, "blueprint digest");
+                writeObservationDelta(output, readout);
             }
         }
+        output.writeByte(view.isObservationAuthorization() ? 1 : 0);
         output.flush();
         return bytes.toByteArray();
     }
@@ -3442,21 +3630,28 @@ public final class BlueprintPlacementProtocol {
                 }
                 LayerOrder layerOrder = readLayerOrder(input);
                 ProjectionReadout.ObservationSummary observation = ProjectionReadout.ObservationSummary.empty();
+                String blueprintDigest = "";
+                ObservationDelta delta = null;
                 if (readFlag(input, "observation present flag") == READOUT_OBSERVATION_PRESENT) {
                     observation = readObservationSummary(input);
+                    blueprintDigest = readText(input, 64);
+                    delta = readObservationDelta(input, id, box, observation);
                 }
                 ProjectionReadout readout = new ProjectionReadout(
                     id, ownerName, state, dimension, originX, originY, originZ, box,
                     transform, done, total, truncated, materials, run, outcome, identity,
                     budgetEnabled, closingRecipient, closingRequestId,
                     budgetStatus, generation, scannedPrefix, expectedVolume, demandStatus, supplies, layerOrder);
-                projections.add(readout.withObservation(observation));
+                readout.withObservation(observation).withBlueprintDigest(blueprintDigest);
+                if (delta != null) { readout.withObservationDelta(delta); }
+                projections.add(readout);
             } catch (IllegalArgumentException invalid) {
                 throw new IOException("Projection readout is invalid", invalid);
             }
         }
+        boolean observationAuthorization = readFlag(input, "observation authorization flag") == 1;
         requireEof(input);
-        return new View(projections, revision);
+        return new View(projections, revision, observationAuthorization);
     }
 
     /**
@@ -3975,6 +4170,72 @@ public final class BlueprintPlacementProtocol {
         } catch (IllegalArgumentException invalid) {
             throw new IOException("Projection observation summary is invalid", invalid);
         }
+    }
+
+    private static long observationVolume(ProjectionBox box) throws IOException {
+        if (box == null) { return 0L; }
+        try {
+            return Math.multiplyExact(Math.multiplyExact((long) box.getMaxX() - box.getMinX() + 1L,
+                (long) box.getMaxY() - box.getMinY() + 1L), (long) box.getMaxZ() - box.getMinZ() + 1L);
+        } catch (ArithmeticException overflow) { throw new IOException("观察范围体积溢出", overflow); }
+    }
+
+    private static void writeObservationDelta(DataOutputStream output, ProjectionReadout readout) throws IOException {
+        ObservationDelta delta = readout.getObservationDelta();
+        output.writeByte(delta == null ? 0 : 1);
+        if (delta == null) { return; }
+        if (!delta.matches(readout.getObservation()) || delta.getInvalidationSequence() < 0L) {
+            throw new IOException("逐格观察页与摘要不同代或缺失失效水位");
+        }
+        output.writeLong(delta.getInvalidationSequence());
+        output.writeByte(delta.isComplete() ? 1 : 0);
+        output.writeShort(delta.getStates().size());
+        long volume = observationVolume(readout.getBox());
+        for (ObservationDelta.CellState cell : delta.getStates().values()) {
+            if (cell.getIndex() >= volume) { throw new IOException("逐格观察索引超出投影范围"); }
+            output.writeInt(cell.getIndex());
+            switch (cell.getState()) {
+                case SATISFIED: output.writeByte(0); break;
+                case MISSING: output.writeByte(1); break;
+                case CONTENT_PENDING: output.writeByte(2); break;
+                case UNOBSERVED: output.writeByte(3); break;
+                case UNSUPPORTED: output.writeByte(4); break;
+                case IGNORED: output.writeByte(5); break;
+                default: throw new IOException("未知逐格观察状态");
+            }
+        }
+    }
+
+    private static ObservationDelta readObservationDelta(DataInputStream input, long id, ProjectionBox box,
+        ProjectionReadout.ObservationSummary summary) throws IOException {
+        if (readFlag(input, "observation delta flag") == 0) { return null; }
+        long sequence = input.readLong();
+        if (sequence < 0L) { throw new IOException("失效水位不得为负"); }
+        boolean complete = readFlag(input, "observation delta complete flag") == 1;
+        int count = input.readUnsignedShort();
+        if (count > ObservationDelta.MAX_STATES) { throw new IOException("逐格观察页超过协议限额"); }
+        ObservationDelta.Builder builder = ObservationDelta.builder(id)
+            .generation(summary.getTargetGeneration(), summary.getRuleGeneration(), summary.getObservationGeneration(),
+                summary.getConnectionEpoch(), summary.getChunkEpoch(), summary.getBatch())
+            .invalidationSequence(sequence).complete(complete);
+        java.util.Set<Integer> seen = new java.util.HashSet<Integer>();
+        long volume = observationVolume(box);
+        for (int slot = 0; slot < count; slot++) {
+            int index = input.readInt();
+            if (index < 0 || index >= volume || !seen.add(index)) { throw new IOException("逐格观察索引重复或越界"); }
+            TargetRenderState state;
+            switch (input.readUnsignedByte()) {
+                case 0: state = TargetRenderState.SATISFIED; break;
+                case 1: state = TargetRenderState.MISSING; break;
+                case 2: state = TargetRenderState.CONTENT_PENDING; break;
+                case 3: state = TargetRenderState.UNOBSERVED; break;
+                case 4: state = TargetRenderState.UNSUPPORTED; break;
+                case 5: state = TargetRenderState.IGNORED; break;
+                default: throw new IOException("未知逐格观察状态");
+            }
+            builder.state(index, state);
+        }
+        return builder.build();
     }
 
     private static void writeLayerOrder(DataOutputStream output, LayerOrder order) throws IOException {
