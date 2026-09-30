@@ -1,5 +1,6 @@
 package club.heiqi.qz_architect.server;
 
+import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotEquals;
 import static org.junit.Assert.assertNotNull;
@@ -142,5 +143,49 @@ public class ServerSessionRegistryTest {
 
         assertTrue(registry.isCurrent(player, early));
         assertNull(registry.refusal(player));
+    }
+
+    /**
+     * 登出归属判定：事件实例仍是当前会话、且观察表记录的正是这一代时，登出才拥有该连接代。
+     * 这是 {@code onPlayerLoggedOut} 的纯函数入口，顶号时序在这里一次钉死。
+     */
+    @Test
+    public void 相同连接代返回该代() {
+        assertEquals("同一连接代的登出必须返回该代",
+            ConnectionEpoch.of(7L), ServerProjectionRegistry.logoutEpoch(
+                ConnectionEpoch.of(7L), ConnectionEpoch.of(7L)));
+    }
+
+    /** 旧顶号实例：会话注册表已把该 UUID 的会话换给新实例，epochOf 对新实例之外返回 null，登出不得认领任何代。 */
+    @Test
+    public void 旧顶号实例无会话代时返回空() {
+        assertNull("旧实例被顶号后不得认领新会话的连接代",
+            ServerProjectionRegistry.logoutEpoch(null, ConnectionEpoch.of(7L)));
+    }
+
+    /** 观察表里没有条目时同样没有可认领的代，不能凭会话代就去停订阅。 */
+    @Test
+    public void 观察表无记录时返回空() {
+        assertNull("表中没有记录时本次登出不拥有任何连接代",
+            ServerProjectionRegistry.logoutEpoch(ConnectionEpoch.of(7L), null));
+    }
+
+    /** 表中记录的是新会话的另一代：本次登出属于旧连接，不得按代停掉新连接的订阅。 */
+    @Test
+    public void 记录代不同返回空() {
+        assertNull("记录代不同说明本事件不属于该条目",
+            ServerProjectionRegistry.logoutEpoch(ConnectionEpoch.of(6L), ConnectionEpoch.of(7L)));
+    }
+
+    /** 新连接代替换旧连接代时返回旧代；首次登录或同代重复事件不产生清理动作。 */
+    @Test
+    public void 新登录只回收被替换的旧观察代() {
+        ConnectionEpoch oldEpoch = ConnectionEpoch.of(41L);
+        ConnectionEpoch newEpoch = ConnectionEpoch.of(42L);
+
+        assertEquals(oldEpoch, ServerProjectionRegistry.replacedObservationEpoch(oldEpoch, newEpoch));
+        assertNull(ServerProjectionRegistry.replacedObservationEpoch(oldEpoch, oldEpoch));
+        assertNull(ServerProjectionRegistry.replacedObservationEpoch(null, newEpoch));
+        assertNull(ServerProjectionRegistry.replacedObservationEpoch(oldEpoch, null));
     }
 }

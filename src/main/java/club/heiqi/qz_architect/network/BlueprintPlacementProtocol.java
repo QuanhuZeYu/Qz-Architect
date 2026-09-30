@@ -146,6 +146,16 @@ public final class BlueprintPlacementProtocol {
      * <p>上界覆盖修订号、身份、阶段、计数及警告聚合；新增退款读数也受同一上界约束。</p>
      */
     public static final int PROGRESS_PAYLOAD_MAX_BYTES = 256;
+    /**
+     * 每条 readout 尾部的观察摘要 presence flag：0 = 无摘要，1 = 紧跟一份
+     * {@link ProjectionReadout.ObservationSummary}。
+     *
+     * <p><b>为什么是显式 presence flag 而不是 marker + available()</b>：readout 在视图里连续排列，
+     * 前一条的 available() 永远大于 0（后面还有下一条），用 available() 判断会把下一条的 id 首字节
+     * 误当成扩展起始。显式 flag 让"本条有没有摘要"与"后面还有没有条目"解耦，尾随字节仍由
+     * {@code requireEof} 拒绝。</p>
+     */
+    private static final int READOUT_OBSERVATION_PRESENT = 1;
 
     private static final Charset UTF_8 = Charset.forName("UTF-8");
 
@@ -1528,6 +1538,74 @@ public final class BlueprintPlacementProtocol {
             public long getClosingOpeningBalance() { return closingOpeningBalance; }
         }
 
+        /** 持久观察摘要：只表示服务端已经观察到的目标事实，并携带拒绝旧代读数所需的全部水位。 */
+        public static final class ObservationSummary {
+            private final long targetGeneration;
+            private final long ruleGeneration;
+            private final long observationGeneration;
+            private final long connectionEpoch;
+            private final long chunkEpoch;
+            private final long batch;
+            private final long satisfied;
+            private final long missing;
+            private final long contentPending;
+            private final long unobserved;
+            private final long unsupported;
+            private final long ignored;
+            private final boolean complete;
+            private final String diagnostic;
+
+            public ObservationSummary(long targetGeneration, long ruleGeneration, long observationGeneration,
+                long connectionEpoch, long chunkEpoch, long batch, long satisfied, long missing,
+                long contentPending, long unobserved, long unsupported, long ignored, boolean complete,
+                String diagnostic) {
+                if (targetGeneration < 0L || ruleGeneration < 0L || observationGeneration < 0L
+                    || connectionEpoch < 0L || chunkEpoch < 0L || batch < 0L || satisfied < 0L
+                    || missing < 0L || contentPending < 0L || unobserved < 0L || unsupported < 0L
+                    || ignored < 0L) {
+                    throw new IllegalArgumentException("Observation summary counts must not be negative");
+                }
+                this.targetGeneration = targetGeneration;
+                this.ruleGeneration = ruleGeneration;
+                this.observationGeneration = observationGeneration;
+                this.connectionEpoch = connectionEpoch;
+                this.chunkEpoch = chunkEpoch;
+                this.batch = batch;
+                this.satisfied = satisfied;
+                this.missing = missing;
+                this.contentPending = contentPending;
+                this.unobserved = unobserved;
+                this.unsupported = unsupported;
+                this.ignored = ignored;
+                this.complete = complete;
+                this.diagnostic = diagnostic == null ? "" : diagnostic;
+            }
+
+            public static ObservationSummary empty() {
+                return new ObservationSummary(0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, false, "");
+            }
+            public boolean isPresent() {
+                return targetGeneration != 0L || ruleGeneration != 0L || observationGeneration != 0L
+                    || connectionEpoch != 0L || chunkEpoch != 0L || batch != 0L || satisfied != 0L
+                    || missing != 0L || contentPending != 0L || unobserved != 0L || unsupported != 0L
+                    || ignored != 0L || complete || !diagnostic.isEmpty();
+            }
+            public long getTargetGeneration() { return targetGeneration; }
+            public long getRuleGeneration() { return ruleGeneration; }
+            public long getObservationGeneration() { return observationGeneration; }
+            public long getConnectionEpoch() { return connectionEpoch; }
+            public long getChunkEpoch() { return chunkEpoch; }
+            public long getBatch() { return batch; }
+            public long getSatisfied() { return satisfied; }
+            public long getMissing() { return missing; }
+            public long getContentPending() { return contentPending; }
+            public long getUnobserved() { return unobserved; }
+            public long getUnsupported() { return unsupported; }
+            public long getIgnored() { return ignored; }
+            public boolean isComplete() { return complete; }
+            public String getDiagnostic() { return diagnostic; }
+        }
+
         private final long id;
         private final String ownerName;
         private final ProjectionState state;
@@ -1568,6 +1646,7 @@ public final class BlueprintPlacementProtocol {
          * 变成"这次运行不存在"——客户端于是丢掉归属，后续读数全被拒。</p>
          */
         private final RunIdentity identity;
+        private ObservationSummary observation;
 
         /**
          * @param box       投影在世界里的范围；null ＝ 服务端暂时算不出（不画框，读数照旧）
@@ -1777,6 +1856,13 @@ public final class BlueprintPlacementProtocol {
             this.run = run;
             this.outcome = outcome;
             this.identity = identity;
+            this.observation = ObservationSummary.empty();
+        }
+
+        /** 返回附带观察摘要的读数；旧构造器仍保留空摘要语义。 */
+        public ProjectionReadout withObservation(ObservationSummary observation) {
+            this.observation = Objects.requireNonNull(observation, "observation");
+            return this;
         }
 
         public long getId() {
@@ -1855,6 +1941,10 @@ public final class BlueprintPlacementProtocol {
         /** @return 该投影当前运行的身份；null ＝ 服务端没有关于它的运行信息 */
         public RunIdentity getIdentity() {
             return identity;
+        }
+
+        public ObservationSummary getObservation() {
+            return observation;
         }
     }
 
@@ -3217,6 +3307,11 @@ public final class BlueprintPlacementProtocol {
                 }
             }
             writeLayerOrder(output, readout.getLayerOrder());
+            ProjectionReadout.ObservationSummary observation = readout.getObservation();
+            output.writeByte(observation.isPresent() ? READOUT_OBSERVATION_PRESENT : 0);
+            if (observation.isPresent()) {
+                writeObservationSummary(output, observation);
+            }
         }
         output.flush();
         return bytes.toByteArray();
@@ -3345,11 +3440,17 @@ public final class BlueprintPlacementProtocol {
                     RunOutcome supplyOutcome = supplyKind == 2 ? readRunOutcome(input) : null;
                     supplies.add(new SupplySnapshot(mode, supplyRequestId, supplyIdentity, supplyRun, supplyOutcome));
                 }
-                projections.add(new ProjectionReadout(
+                LayerOrder layerOrder = readLayerOrder(input);
+                ProjectionReadout.ObservationSummary observation = ProjectionReadout.ObservationSummary.empty();
+                if (readFlag(input, "observation present flag") == READOUT_OBSERVATION_PRESENT) {
+                    observation = readObservationSummary(input);
+                }
+                ProjectionReadout readout = new ProjectionReadout(
                     id, ownerName, state, dimension, originX, originY, originZ, box,
                     transform, done, total, truncated, materials, run, outcome, identity,
                     budgetEnabled, closingRecipient, closingRequestId,
-                    budgetStatus, generation, scannedPrefix, expectedVolume, demandStatus, supplies, readLayerOrder(input)));
+                    budgetStatus, generation, scannedPrefix, expectedVolume, demandStatus, supplies, layerOrder);
+                projections.add(readout.withObservation(observation));
             } catch (IllegalArgumentException invalid) {
                 throw new IOException("Projection readout is invalid", invalid);
             }
@@ -3833,6 +3934,49 @@ public final class BlueprintPlacementProtocol {
      * @param withFirstFailure 是否带上首失败载荷：视图项带（可靠通道），realtime 进度不带
      *                         ——可丢帧的读数不承担"必须到达"的语义，首失败只走可靠通道
      */
+    private static void writeObservationSummary(DataOutputStream output,
+        ProjectionReadout.ObservationSummary summary) throws IOException {
+        output.writeLong(summary.getTargetGeneration());
+        output.writeLong(summary.getRuleGeneration());
+        output.writeLong(summary.getObservationGeneration());
+        output.writeLong(summary.getConnectionEpoch());
+        output.writeLong(summary.getChunkEpoch());
+        output.writeLong(summary.getBatch());
+        output.writeLong(summary.getSatisfied());
+        output.writeLong(summary.getMissing());
+        output.writeLong(summary.getContentPending());
+        output.writeLong(summary.getUnobserved());
+        output.writeLong(summary.getUnsupported());
+        output.writeLong(summary.getIgnored());
+        output.writeByte(summary.isComplete() ? 1 : 0);
+        writeText(output, summary.getDiagnostic(), 512, "observation diagnostic");
+    }
+
+    private static ProjectionReadout.ObservationSummary readObservationSummary(DataInputStream input)
+        throws IOException {
+        long targetGeneration = input.readLong();
+        long ruleGeneration = input.readLong();
+        long observationGeneration = input.readLong();
+        long connectionEpoch = input.readLong();
+        long chunkEpoch = input.readLong();
+        long batch = input.readLong();
+        long satisfied = input.readLong();
+        long missing = input.readLong();
+        long contentPending = input.readLong();
+        long unobserved = input.readLong();
+        long unsupported = input.readLong();
+        long ignored = input.readLong();
+        boolean complete = readFlag(input, "observation complete flag") == 1;
+        String diagnostic = readText(input, 512);
+        try {
+            return new ProjectionReadout.ObservationSummary(targetGeneration, ruleGeneration,
+                observationGeneration, connectionEpoch, chunkEpoch, batch, satisfied, missing,
+                contentPending, unobserved, unsupported, ignored, complete, diagnostic);
+        } catch (IllegalArgumentException invalid) {
+            throw new IOException("Projection observation summary is invalid", invalid);
+        }
+    }
+
     private static void writeLayerOrder(DataOutputStream output, LayerOrder order) throws IOException {
         output.writeByte(order.getAxis());
         output.writeByte(order.getDirection() == LayerOrder.Direction.ASCENDING ? 0 : 1);
