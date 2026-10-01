@@ -13,7 +13,7 @@
 | 历史报告 | 已交付或已收口的设计稿与过程材料 | [历史报告/README.md](历史报告/README.md) |
 | 规划 | **现行规划**（后续实施的依据，会随裁定更新） | [规划/放置系统-规划蓝图-2026-09-18.md](规划/放置系统-规划蓝图-2026-09-18.md)；同分区另有 [规划/创建与放置原语接口-设计-2026-09-22.md](规划/创建与放置原语接口-设计-2026-09-22.md)（现行重构设计，已按其实施顺序施工；落地契约以最近源码注释为准） |
 | 原版适配器设计与实施依据 | 原版贡献者、内容族与恢复诊断已接入；现行接入边界见下文和源码注释，使用与兼容说明见根 README | [设计规格](superpowers/specs/2026-09-26-qz-architect-vanilla-adapters-design.md)；[实施计划](superpowers/plans/2026-09-26-qz-architect-vanilla-adapters.md) |
-| HUD、源流体与动态全息设计与实施计划 | 任务卡片与操作提示、UILib 编辑、仅源流体捕获与生存供料、持久投影动态匹配；规格已获认可，实施计划提交评审，尚未实现 | [设计规格](superpowers/specs/2026-09-27-hud-source-fluids-live-holograms-design.md)；[统一实施计划](superpowers/plans/2026-09-27-hud-source-fluids-live-holograms.md) |
+| HUD、源流体与动态全息设计与实施计划 | 任务卡片与操作提示、UILib 编辑、仅源流体捕获与生存供料、持久投影动态匹配；核心能力已按统一计划原生落地；运行态与编辑态复用 UILib，观察与结算只消费服务端事实；游戏内视觉、流动与 Mod 容器回调仍待实机验证 | [设计规格](superpowers/specs/2026-09-27-hud-source-fluids-live-holograms-design.md)；[统一实施计划](superpowers/plans/2026-09-27-hud-source-fluids-live-holograms.md) |
 | 目的纲领 | 后续一切功能改进的目的驱动参考基准（长期纲领，现行要求） | [历史报告/规划与设计/核心诉求-目的驱动纲领-2026-09-16.md](历史报告/规划与设计/核心诉求-目的驱动纲领-2026-09-16.md) |
 
 ## 文档职责分工

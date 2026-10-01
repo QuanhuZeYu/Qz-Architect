@@ -2423,7 +2423,7 @@ public final class ServerProjectionRegistry {
             int preparationUnits = OBSERVATION_PREPARATION_UNITS_PER_TICK;
             for (Projection projection : projections.values()) {
                 long projectionId = projection.getId();
-                if (!projectionObservations.hasActiveAuthorization(projectionId)) {
+                if (onlineObservationEpoch(projection, server) == null) {
                     dropObservationPreparation(projectionId);
                     if (projectionObservations.isInstalled(projectionId)) {
                         observationResetsAfterInvalidation.add(Long.valueOf(projectionId));
@@ -2431,15 +2431,18 @@ public final class ServerProjectionRegistry {
                     continue;
                 }
                 observationResetsAfterInvalidation.remove(Long.valueOf(projectionId));
+                ObservationGeneration installed = projectionObservations.generation(projectionId);
+                if (installed != null && installed.ruleGeneration() != ruleRevision) {
+                    // 新代必须换掉冻结解释闭包，先投递旧事实失效，再按同一准备预算重装。
+                    projectionObservations.onRuleGeneration(projectionId, ruleRevision);
+                    sendObservationInvalidationsBeforeReset(server, projectionId);
+                    resetObservation(projectionId);
+                }
                 preparationUnits -= ensureObservation(projection, server, ruleRevision, preparationUnits);
                 if (!projectionObservations.isInstalled(projectionId)) {
                     continue;
                 }
-                ObservationGeneration generation = projectionObservations.generation(projectionId);
-                if (generation != null && generation.ruleGeneration() != ruleRevision) {
-                    // 对齐到内容快照的实际修订号，而不是无参 +1：否则每 tick 都判不等、反复清空事实。
-                    projectionObservations.onRuleGeneration(projectionId, ruleRevision);
-                }
+
             }
             projectionObservations.tick(
                 new ProjectionObservationService.ObservationBudget(OBSERVATION_CELLS_PER_TICK));
@@ -2513,7 +2516,7 @@ public final class ServerProjectionRegistry {
     private void installPreparedObservation(Projection projection, MinecraftServer server, long ruleRevision,
         ObservationPreparation preparation, long id) {
         RegionBounds bounds = projection.getBounds();
-        ConnectionEpoch epoch = epochOfDimension(server, projection.getDimension());
+        ConnectionEpoch epoch = onlineObservationEpoch(projection, server);
         WorldServer world = server.worldServerForDimension(projection.getDimension());
         if (bounds == null || epoch == null || world == null) {
             return;
@@ -2590,6 +2593,19 @@ public final class ServerProjectionRegistry {
         }
     }
 
+    private void sendObservationInvalidationsBeforeReset(MinecraftServer server, long projectionId) {
+        for (Object candidate : server.getConfigurationManager().playerEntityList) {
+            if (!(candidate instanceof EntityPlayerMP)) continue;
+            EntityPlayerMP player = (EntityPlayerMP) candidate;
+            if (player.getUniqueID() == null) continue;
+            ConnectionEpoch epoch = ServerSessionRegistry.getInstance().epochOf(player.getUniqueID(), player);
+            if (epoch == null) continue;
+            for (ObservationInvalidation invalidation : projectionObservations.pollInvalidations(projectionId, epoch, 256)) {
+                BlueprintPlacementNetwork.sendInvalidation(player, invalidation);
+            }
+        }
+    }
+
     private void sendPendingObservationInvalidations(EntityPlayerMP player, int limit) {
         if (player == null || limit <= 0 || player.getUniqueID() == null) return;
         ConnectionEpoch epoch = ServerSessionRegistry.getInstance().epochOf(player.getUniqueID(), player);
@@ -2604,6 +2620,18 @@ public final class ServerProjectionRegistry {
             }
             remaining -= pending.size();
         }
+    }
+
+    /** 安装意愿仅来自实例绑定且处于视距内的连接；不代替装配后的逐连接授权。 */
+    private static ConnectionEpoch onlineObservationEpoch(Projection projection, MinecraftServer server) {
+        for (Object candidate : server.getConfigurationManager().playerEntityList) {
+            if (!(candidate instanceof EntityPlayerMP)) continue;
+            EntityPlayerMP player = (EntityPlayerMP) candidate;
+            if (player.getUniqueID() == null) continue;
+            ConnectionEpoch epoch = ServerSessionRegistry.getInstance().epochOf(player.getUniqueID(), player);
+            if (epoch != null && authorizedObservationBounds(player, projection, serverViewDistance(player)) != null) return epoch;
+        }
+        return null;
     }
 
     /**
@@ -2632,28 +2660,6 @@ public final class ServerProjectionRegistry {
             }
             refreshObservationAuthorization(player, projection);
         }
-    }
-
-    /** @return 该维度第一个在线玩家的连接代；没有玩家时 null（不观察无人看的维度）。 */
-    private static ConnectionEpoch epochOfDimension(MinecraftServer server, int dimension) {
-        Object manager = server.getConfigurationManager();
-        if (!(manager instanceof net.minecraft.server.management.ServerConfigurationManager)) {
-            return null;
-        }
-        for (Object candidate : ((net.minecraft.server.management.ServerConfigurationManager) manager).playerEntityList) {
-            if (!(candidate instanceof EntityPlayerMP)) {
-                continue;
-            }
-            EntityPlayerMP player = (EntityPlayerMP) candidate;
-            if (player.dimension != dimension || player.getUniqueID() == null) {
-                continue;
-            }
-            ConnectionEpoch epoch = ServerSessionRegistry.getInstance().epochOf(player.getUniqueID(), player);
-            if (epoch != null) {
-                return epoch;
-            }
-        }
-        return null;
     }
 
     /** BUILD 写后局部失效：只把该格标脏，由观察预算重新收敛。 */
@@ -2822,7 +2828,33 @@ public final class ServerProjectionRegistry {
             recipientEpoch, generation.chunkEpoch(), generation.batch(),
             state.getSatisfiedCount(), state.getMissingCount(), state.getContentPendingCount(),
             state.getUnobservedCount(), state.getUnsupportedCount(), state.excludedCount(),
-            state.isComplete(), state.diagnostic());
+            state.isComplete(), observationDiagnostic(state));
+    }
+
+    /** 只汇总授权读数内的事实；规划完整也不能吞掉不支持或待确认的具体原因。 */
+    private static String observationDiagnostic(ObservedTargetState state) {
+        StringBuilder evidence = new StringBuilder(512);
+        appendDiagnostic(evidence, state.diagnostic());
+        for (ObservedTargetState.CellState fact : state.cells()) {
+            if (fact.status() == ObservedTargetState.Status.SATISFIED
+                || fact.status() == ObservedTargetState.Status.MISSING) continue;
+            if (evidence.length() > 0) evidence.append("\n");
+            appendDiagnostic(evidence, fact.status() + " @ " + fact.cell());
+            appendDiagnostic(evidence, " [");
+            appendDiagnostic(evidence, fact.source());
+            appendDiagnostic(evidence, "] ");
+            appendDiagnostic(evidence, fact.cause());
+            // 构造先限字符数，再复用既有512字节码点安全裁剪，不能复制Mod的任意长异常。
+            if (evidence.length() >= 512) break;
+        }
+        if (evidence.length() == 0) return "";
+        return ExpectedActual.of("诊断摘要（超限部分省略）\n" + evidence, null).getExpected();
+    }
+
+    private static void appendDiagnostic(StringBuilder evidence, String text) {
+        if (text != null && evidence.length() < 512) {
+            evidence.append(text, 0, Math.min(text.length(), 512 - evidence.length()));
+        }
     }
 
     /** 区块生命周期事件：只影响本维度已安装的观察面，不强制加载、不重扫无关区域。 */

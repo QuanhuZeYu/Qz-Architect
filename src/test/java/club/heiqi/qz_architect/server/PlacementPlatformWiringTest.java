@@ -2183,6 +2183,88 @@ public class PlacementPlatformWiringTest {
         }
     }
 
+    @Test
+    public void productionRuleRevisionRebuildsTheActualObservationSnapshot() throws Exception {
+        File dir = temporaryDirectory();
+        Field singleton = null;
+        for (Field field : MinecraftServer.class.getDeclaredFields()) {
+            if (java.lang.reflect.Modifier.isStatic(field.getModifiers()) && field.getType() == MinecraftServer.class) {
+                singleton = field;
+                break;
+            }
+        }
+        assertNotNull(singleton);
+        singleton.setAccessible(true);
+        Object previousServer = singleton.get(null);
+        try (club.heiqi.qz_architect.integration.minecraft.FluidPlacementFixture registry =
+                 new club.heiqi.qz_architect.integration.minecraft.FluidPlacementFixture();
+             club.heiqi.qz_architect.integration.minecraft.ContentRulesTestSupport scope =
+                 new club.heiqi.qz_architect.integration.minecraft.ContentRulesTestSupport()) {
+            ContentId id = ContentId.parse("observation_test:frozen_rules");
+            Block block = shell(ShellBlock.class);
+            Method raw = FMLControlledNamespacedRegistry.class.getDeclaredMethod(
+                "addObjectRaw", int.class, String.class, Object.class);
+            raw.setAccessible(true);
+            raw.invoke(Block.blockRegistry, 20, id.toString(), block);
+            java.util.concurrent.atomic.AtomicInteger wantedMetadata = new java.util.concurrent.atomic.AtomicInteger();
+            club.heiqi.qz_architect.integration.minecraft.MinecraftContributions.register(id,
+                club.heiqi.qz_architect.integration.minecraft.MinecraftContentCapabilities.RESOLVE, () -> {
+                    int frozenMetadata = wantedMetadata.get();
+                    return new club.heiqi.qz_architect.blueprint.adapter.BoundContribution<>(
+                        new club.heiqi.qz_architect.blueprint.adapter.ContributionDescriptor<>(id,
+                            club.heiqi.qz_architect.integration.minecraft.MinecraftContentCapabilities.RESOLVE,
+                            club.heiqi.qz_architect.blueprint.adapter.ContentSelection.indexed(Collections.singletonList(id)),
+                            club.heiqi.qz_architect.blueprint.adapter.SchemaRange.exactly(LegacyBlockStateEncoding.SCHEMA),
+                            10, "frozen-rules-" + frozenMetadata,
+                            club.heiqi.qz_architect.blueprint.adapter.ContributionDescriptor.ExecutionDomain.OWNER_THREAD),
+                        content -> club.heiqi.qz_architect.blueprint.adapter.ConversionResult.supported(
+                            new club.heiqi.qz_architect.integration.minecraft.ResolvedBlockState(block, frozenMetadata)));
+                });
+            scope.publish();
+            BlueprintHeader header = new BlueprintHeader(id, "frozen-rules", 1, 1, 1);
+            PaletteIdVolume.Builder ids = new PaletteIdVolume.Builder(CubicCell.VOLUME, 2);
+            for (int i = 0; i < CubicCell.VOLUME; i++) ids.append(i == 0 ? 1 : 0);
+            ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+            QzbpCodec.write(Blueprint.builder(header).append(new CubicCell(new BlueprintState[] {
+                BlueprintState.empty(), LegacyBlockStateEncoding.opaque(id, 0) }, ids.freeze())).build(), bytes);
+            ShellWorld world = world(0, dir);
+            world.setBlock(0, 64, 0, block, 0, 2);
+            ShellServer server = server("rule-revision");
+            server.overrideWorld = world;
+            ShellPlayer player = player(server, world, "rule-revision", 0);
+            player.posY = 64;
+            ServerSessionRegistry.getInstance().begin(player.id, player);
+            singleton.set(null, server);
+            ServerBlueprintLimitRegistry.getInstance().acceptRequest(player, 1 << 20);
+            useWorldDirectory(dir);
+            ReceiptRecorder created = new ReceiptRecorder();
+            manager().create(player, createRequest(0, false, bytes.toByteArray()), created);
+            assertEquals(Status.SUCCESS, created.status());
+            long projectionId = created.receipt.getProjectionId();
+            Method advance = ServerProjectionRegistry.class.getDeclaredMethod("advanceObservation");
+            advance.setAccessible(true);
+            Field serviceField = ServerProjectionRegistry.class.getDeclaredField("projectionObservations");
+            serviceField.setAccessible(true);
+            ProjectionObservationService observations = (ProjectionObservationService) serviceField.get(manager());
+            for (int tick = 0; tick < 64; tick++) advance.invoke(manager());
+            assertTrue(observations.isInstalled(projectionId));
+            ObservedTargetState before = observations.snapshot(projectionId);
+            assertEquals("初始真实解释必须满足", 1, before.getSatisfiedCount());
+            wantedMetadata.set(1);
+            club.heiqi.qz_architect.integration.minecraft.MinecraftContributions.invalidate();
+            for (int tick = 0; tick < 64; tick++) advance.invoke(manager());
+            ObservedTargetState after = observations.snapshot(projectionId);
+            assertTrue(after.generation().ruleGeneration() > before.generation().ruleGeneration());
+            assertEquals("新代必须使用重新绑定的解释器", 0, after.getSatisfiedCount());
+            assertEquals(1, after.getMissingCount());
+            ServerSessionRegistry.getInstance().end(player.id, player);
+        } finally {
+            manager().onServerStopping();
+            singleton.set(null, previousServer);
+
+        }
+    }
+
     // ------------------------------------------------------------------ 空壳
 
     public static final class ShellBlock extends Block {

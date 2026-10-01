@@ -50,6 +50,18 @@ import club.heiqi.qz_architect.integration.minecraft.TransformedBlueprintMateria
 
 /** 非空目录穿过真实贡献装配与公共消费端口；夹具对象不冒充实机注册初始化证据。 */
 public class VanillaContentContributorTest {
+    /** 复用真实原版贡献者；局部宿主对象只留在测试夹具内。 */
+    public static MinecraftContentRules fluidRules(Block water) {
+        ContributionRegistry registry = new ContributionRegistry();
+        Supplier<TrustedComponentServices> services = TrustedComponentServices.register(registry);
+        Map<ContentId, Block> blocks = Collections.singletonMap(ContentId.parse("minecraft:water"), water);
+        VanillaContentContributor.register(registry, services, (view, trusted) ->
+            new VanillaContentCatalog(blocks, view.blocks(), view.items(), trusted));
+        HostContentContributor.register(registry, services);
+        registry.freeze();
+        return new MinecraftContentRules(registry.snapshot());
+    }
+
     private static final ContentId FURNACE = ContentId.parse("minecraft:lit_furnace");
     private static final ContentId WATER = ContentId.parse("minecraft:water");
     @Test public void capturedFurnaceFlowsThroughIdentityRotationPreviewAndSurvivalPrice() throws Exception {

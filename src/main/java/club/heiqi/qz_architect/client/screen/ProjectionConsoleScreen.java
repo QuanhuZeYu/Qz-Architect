@@ -117,6 +117,9 @@ public final class ProjectionConsoleScreen extends McScreenBridge {
         private final Signal<Integer> highlight = Signal.create(Integer.valueOf(-1));
         private final Signal<String> moveTargetSignal = Signal.create("");
         private final Signal<String> failureSignal = Signal.create("");
+        private final Signal<String> observationSignal = Signal.create("");
+        private long lastObservationRevision = -1L;
+        private long lastObservationProjection;
         private final Signal<String> budgetSignal = Signal.create("");
         private final Signal<String> mainRunSignal = Signal.create("");
         /** 本地化文案随语言与资源纪元失效；仅保存本面板使用的有限键。 */
@@ -228,6 +231,7 @@ public final class ProjectionConsoleScreen extends McScreenBridge {
                 content.appendChild(material);
                 BlueprintUi.bindWrapping(runtime, content, material);
                 content.appendChild(section("qz_architect.placement.section.failure_context"));
+                appendWrapped(content, observationSignal, SceneThemes.mutedForeground(runtime));
                 appendWrapped(content, failureSignal, SceneThemes.warningText(runtime));
                 content.appendChild(section("qz_architect.placement.section.position"));
                 appendWrapped(content, moveTargetSignal, SceneThemes.foreground(runtime));
@@ -522,6 +526,15 @@ public final class ProjectionConsoleScreen extends McScreenBridge {
                     Integer.valueOf(controller.getMoveTargetY()),
                     Integer.valueOf(controller.getMoveTargetZ()))
                 : "");
+            long observationRevision = controller.getHudContentRevision().get().longValue();
+            long observationProjection = selected == null ? 0L : selected.getId();
+            if (observationRevision != lastObservationRevision || observationProjection != lastObservationProjection
+                || environmentChanged) {
+                setIfChanged(observationSignal, selected == null ? ""
+                    : PlacementFailureText.observation(controller.getObservationSummary(observationProjection)));
+                lastObservationRevision = observationRevision;
+                lastObservationProjection = observationProjection;
+            }
             setIfChanged(failureSignal, PlacementFailureText.describe(controller.getLastFailureDetail()));
             boolean moving = controller.isMoving();
             boolean enabled = selected != null && selected.getState()

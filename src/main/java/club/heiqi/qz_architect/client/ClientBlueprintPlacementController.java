@@ -1459,6 +1459,12 @@ public final class ClientBlueprintPlacementController {
      * 构建统一任务卡片的事实快照：状态来自运行相位/终态，进度来自服务端目标读数。
      * 不使用 buildProgressLine 反推状态；该行只是本地化后的详情文本。
      */
+    /** HUD 与控制台共用经失效水位屏障接受的摘要，不读取公共视图里的旧摘要。 */
+    public ProjectionReadout.ObservationSummary getObservationSummary(long projectionId) {
+        club.heiqi.qz_architect.client.placement.ProjectionTargetView target = observationClient.view(projectionId);
+        return target == null ? ProjectionReadout.ObservationSummary.empty() : target.observationSummary();
+    }
+
     public HudContentModel buildHudContentSnapshot() {
         long projectionId = hudFocusController.current().getProjectionId();
         // 请求还未被服务端受理时，历史终态保留在控制台但不覆盖新操作的任务状态。
@@ -1488,9 +1494,7 @@ public final class ClientBlueprintPlacementController {
         } else if (reading != null && reading.getWait() != RunWait.NONE) {
             blocker = ClientFeedback.describe(PlacementStatusKeys.runWaitKey(reading.getWait()));
         }
-        club.heiqi.qz_architect.client.placement.ProjectionTargetView target = observationClient.view(projectionId);
-        ProjectionReadout.ObservationSummary observation = target == null
-            ? ProjectionReadout.ObservationSummary.empty() : target.observationSummary();
+        ProjectionReadout.ObservationSummary observation = getObservationSummary(projectionId);
         long done = -1L;
         long total = -1L;
         String progress = ClientFeedback.describe("qz_architect.hud.condition.unobserved");

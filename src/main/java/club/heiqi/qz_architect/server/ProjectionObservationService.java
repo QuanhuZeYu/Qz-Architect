@@ -453,6 +453,9 @@ public final class ProjectionObservationService {
         // 未加载格的周期复查：把复查集合重新排队，由同一预算消费；recheck 清空参与完成判定与诊断。
         if (++session.ticksSinceRecheck >= RECHECK_PERIOD_TICKS) {
             session.ticksSinceRecheck = 0L;
+            if (session.enumerated && session.remainingRechecks == 0L) {
+                session.remainingRechecks = session.plane.volume();
+            }
             if (!session.recheck.isEmpty()) {
                 session.dirty.addAll(session.recheck);
                 session.recheck.clear();
@@ -469,8 +472,9 @@ public final class ProjectionObservationService {
             if (!session.enumerated) session.markStateChanged();
             session.enumerated = true;
         }
-        Iterator<Long> dirty = session.dirty.iterator();
-        while (dirty.hasNext() && budget.consume()) {
+        while (!session.dirty.isEmpty() && budget.consume()) {
+            // 事实回调可能同步增删 dirty，迭代器只用于出队，不跨越回调。
+            Iterator<Long> dirty = session.dirty.iterator();
             long index = dirty.next().longValue();
             dirty.remove();
             // dirty 清空立即改变完成判定 / 诊断。planAndObserve 对未变事实可能不置脏
@@ -478,6 +482,14 @@ public final class ProjectionObservationService {
             // 集合的可见变化单独置脏。
             if (session.dirty.isEmpty()) session.markStateChanged();
             changed |= planAndObserve(session, index);
+        }
+        // 宿主不一定为metadata或TE变化发事件；低频轮转只消费剩余格预算，不复制全域队列。
+        while (session.remainingRechecks > 0L && budget.consume()) {
+            long index = session.recheckIndex++;
+            session.remainingRechecks--;
+            if (session.recheckIndex >= session.plane.volume()) session.recheckIndex = 0L;
+            PlannedCell plan = session.plans.get(Long.valueOf(index));
+            if (plan != null && plan.kind() == Kind.TARGET) changed |= planAndObserve(session, index);
         }
         return changed;
     }
@@ -511,17 +523,17 @@ public final class ProjectionObservationService {
             return false;
         }
         if (plan.kind() == Kind.PENDING) {
-            session.putFact(index, new ObservedTargetState.CellState(cell,
+            recordFact(session, index, new ObservedTargetState.CellState(cell,
                 ObservedTargetState.Status.UNOBSERVED, session.generation, plan.source(), plan.cause()));
             return true;
         }
         if (plan.kind() == Kind.UNSUPPORTED) {
-            session.putFact(index, new ObservedTargetState.CellState(cell,
+            recordFact(session, index, new ObservedTargetState.CellState(cell,
                 ObservedTargetState.Status.UNSUPPORTED, session.generation, plan.source(), plan.cause()));
             return true;
         }
         if (!session.world.chunkLoaded(x, z)) {
-            session.putFact(index, new ObservedTargetState.CellState(cell,
+            recordFact(session, index, new ObservedTargetState.CellState(cell,
                 ObservedTargetState.Status.UNOBSERVED, session.generation, "chunk",
                 "区块未加载，不强制加载，等待区块事件或周期复查"));
             session.recheck.add(Long.valueOf(index));
@@ -531,7 +543,7 @@ public final class ProjectionObservationService {
         if (!session.world.observationAvailable(worldCell, plan.target())) {
             // 世界尚未给出任何事实（例如同区块目标面已加载但该格尚未被捕获）：这属于"未知"，
             // 必须记 UNOBSERVED 并进入复查，绝不能当作 MISSING——否则未知会被当成缺失。
-            session.putFact(index, new ObservedTargetState.CellState(cell,
+            recordFact(session, index, new ObservedTargetState.CellState(cell,
                 ObservedTargetState.Status.UNOBSERVED, session.generation, "world",
                 "观察事实不可用，未知不能当缺失"));
             session.recheck.add(Long.valueOf(index));
@@ -558,7 +570,7 @@ public final class ProjectionObservationService {
             source = "world";
             cause = "观察读取失败: " + failure;
         }
-        session.putFact(index, new ObservedTargetState.CellState(cell, status,
+        recordFact(session, index, new ObservedTargetState.CellState(cell, status,
             session.generation, source, cause));
         return true;
     }
@@ -583,12 +595,31 @@ public final class ProjectionObservationService {
         session.pendingCells.clear();
         session.plans.clear();
         session.nextIndex = 0L;
+        session.recheckIndex = 0L;
+        session.remainingRechecks = 0L;
         session.enumerated = false;
         // 分母按完整目标面重置（含体积溢出诊断），不是按已扫描子集清零。
         session.initializeCounts();
         session.markStateChanged();
         recordInvalidation(session, ObservationInvalidation.projection(session.projectionId,
             session.dimension, reason, ++invalidationSequence));
+    }
+
+    private void recordFact(Session session, long index, ObservedTargetState.CellState fact) {
+        ObservedTargetState.CellState previous = session.facts.get(Long.valueOf(index));
+        if (previous != null) {
+            boolean sameContent = previous.status() == fact.status()
+                && Objects.equals(previous.source(), fact.source()) && Objects.equals(previous.cause(), fact.cause());
+            if (sameContent && previous.generation().equals(fact.generation())) return;
+            if (!sameContent) {
+                ObservationInvalidation.CellKey cell = fact.cell();
+                invalidateCell(session.projectionId, session.dimension, cell.x(), cell.y(), cell.z(),
+                    ObservationInvalidation.InvalidationReason.BLOCK_CHANGE);
+                session.dirty.remove(Long.valueOf(index));
+                fact = new ObservedTargetState.CellState(cell, fact.status(), session.generation, fact.source(), fact.cause());
+            }
+        }
+        session.putFact(index, fact);
     }
 
     private void recordInvalidation(Session session, ObservationInvalidation invalidation) {
@@ -886,6 +917,8 @@ public final class ProjectionObservationService {
         private int candidateCount;
         private int excludedCount;
         private long ticksSinceRecheck;
+        private long recheckIndex;
+        private long remainingRechecks;
         /** 按连接代保存的有效授权：多玩家同时在线时互不覆盖。 */
         private final Map<ConnectionEpoch, Authorization> authorizations =
             new LinkedHashMap<ConnectionEpoch, Authorization>();

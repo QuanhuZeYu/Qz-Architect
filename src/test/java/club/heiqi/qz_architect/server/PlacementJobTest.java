@@ -2904,7 +2904,11 @@ public class PlacementJobTest {
             restart();
         }
         void restart() throws Exception {
-            job = owner.job(player, world, projection, new FakeCursor(1, 1, 1, true), new PlacementStateResolver() {
+            restart(new FakeCursor(1, 1, 1, true), owner.jobCostResolver);
+        }
+        void restart(PlacementCursorSource cursor, PlacementItemCostResolver pricing) throws Exception {
+            owner.jobCostResolver = pricing;
+            job = owner.job(player, world, projection, cursor, new PlacementStateResolver() {
                 @Override public ResolvedBlockState resolve(BlueprintContent content) {
                     return new ResolvedBlockState(registry.water, 0);
                 }

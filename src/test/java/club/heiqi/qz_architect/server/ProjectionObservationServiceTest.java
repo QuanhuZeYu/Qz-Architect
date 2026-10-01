@@ -203,6 +203,41 @@ public class ProjectionObservationServiceTest {
         assertEquals(service.drainInvalidations(PROJECTION).get(0).getSequence(), state.getInvalidationSequence());
     }
 
+    @Test
+    public void loadedTargetChangesConvergeWithoutHostEventsWithinTheBudget() {
+        ProjectionObservationService service = new ProjectionObservationService();
+        TestPlane plane = new TestPlane(2, 1, 1).target(0).target(1);
+        FakeWorld world = new FakeWorld().load(0, 0).satisfied(cell(0)).satisfied(cell(1));
+        install(service, plane, world);
+        service.advance(PROJECTION, new ProjectionObservationService.ObservationBudget(2));
+        ObservedTargetState before = service.snapshot(PROJECTION);
+        world.missing(cell(0)).missing(cell(1));
+        for (int tick = 0; tick < 39; tick++) {
+            service.advance(PROJECTION, new ProjectionObservationService.ObservationBudget(0));
+        }
+        service.advance(PROJECTION, new ProjectionObservationService.ObservationBudget(1));
+        ObservedTargetState first = service.snapshot(PROJECTION);
+        assertEquals("每次复查仍只消费给定格预算", 1, first.getSatisfiedCount());
+        service.advance(PROJECTION, new ProjectionObservationService.ObservationBudget(1));
+        ObservedTargetState after = service.snapshot(PROJECTION);
+        assertEquals("宿主漏通知时也必须收敛", 0, after.getSatisfiedCount());
+        assertEquals(2, after.getMissingCount());
+        assertTrue(after.generation().observationGeneration() > before.generation().observationGeneration());
+        assertFalse(service.drainInvalidations(PROJECTION).isEmpty());
+
+        world.loaded.clear();
+        for (int tick = 0; tick < 40; tick++) {
+            service.advance(PROJECTION, new ProjectionObservationService.ObservationBudget(2));
+        }
+        assertEquals(2, service.snapshot(PROJECTION).getUnobservedCount());
+        world.load(0, 0);
+        // 同 tick 恢复两格会同步推进失效；消费队列不能被事实回调破坏迭代器。
+        for (int tick = 0; tick < 40; tick++) {
+            service.advance(PROJECTION, new ProjectionObservationService.ObservationBudget(2));
+        }
+        assertEquals(2, service.snapshot(PROJECTION).getMissingCount());
+    }
+
     /**
      * BUILD_WRITE 是逐格世界写，不是目标定义变化：只失效该格，不推进 targetGeneration，
      * 也不得借整面 reset 清空无关事实（整面失效只属于 MOVE / 删除 / 目标重新定义）。
@@ -262,6 +297,15 @@ public class ProjectionObservationServiceTest {
         ObservedTargetState state = service.snapshot(PROJECTION);
         assertEquals(2, state.getUnobservedCount());
         assertFalse("待确认不能推断完成", state.isGloballyComplete());
+        RegionBounds bounds = RegionBounds.at(0, 64, 0, 2, 1, 1);
+        ConnectionEpoch epoch = ConnectionEpoch.of(5L);
+        service.ensureSubscribed(PROJECTION, 0, epoch, bounds);
+        ProjectionReadout.ObservationSummary summary =
+            ServerProjectionRegistry.observationSummaryFor(service, PROJECTION, bounds, epoch);
+        String evidence = club.heiqi.qz_architect.client.placement.PlacementFailureText.observation(summary);
+        assertTrue("生产事实的原因必须到达控制台", evidence.contains("捕获缺失"));
+        assertTrue(evidence.contains("capture"));
+        assertTrue(evidence.contains("1,64,0"));
     }
 
     @Test
