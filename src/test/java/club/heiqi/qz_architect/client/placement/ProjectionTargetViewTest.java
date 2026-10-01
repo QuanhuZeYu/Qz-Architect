@@ -66,6 +66,7 @@ public class ProjectionTargetViewTest {
             ObservationInvalidation.InvalidationReason.RULE_GENERATION, 2L).forConnection(1L);
 
         assertEquals(0, view.invalidate(reset));
+        assertFalse("摘要失效不能等待大投影逐格维护完成", view.observationSummary().isPresent());
         assertEquals(ProjectionTargetView.MAX_RESYNC_CELLS_PER_MAINTENANCE,
             view.maintainInvalidation(ProjectionTargetView.MAX_RESYNC_CELLS_PER_MAINTENANCE));
         assertEquals(TargetRenderState.UNOBSERVED, view.stateAt(0));
@@ -285,6 +286,71 @@ public class ProjectionTargetViewTest {
         assertEquals(ProjectionTargetView.RenderMode.NONE, view.renderMode(1, true, true));
         assertEquals(1L, view.stats().getUnsupported());
         assertEquals(1L, view.stats().getIgnored());
+    }
+
+    @Test
+    public void directInvalidationEntrypointsCannotBypassSummaryInvalidation() {
+        ObservationInvalidation[] invalidations = {
+            ObservationInvalidation.cell(40L, new ObservationInvalidation.CellKey(0, 0, 64, 0),
+                ObservationInvalidation.InvalidationReason.BLOCK_CHANGE, 11L).forConnection(1L),
+            ObservationInvalidation.chunk(40L, new ObservationInvalidation.ChunkPos(0, 0, 0),
+                ObservationInvalidation.InvalidationReason.CHUNK_UNLOAD, 11L).forConnection(1L),
+            ObservationInvalidation.projection(40L, 0,
+                ObservationInvalidation.InvalidationReason.RULE_GENERATION, 11L).forConnection(1L)
+        };
+        for (ObservationInvalidation invalidation : invalidations) {
+            for (boolean overflow : new boolean[] { false, true }) {
+                ProjectionReadout readout = readout(40L);
+                ProjectionTargetView view = new ProjectionTargetView(readout).apply(readout,
+                    ObservationDelta.builder(40L).generation(1L, 1L, 1L, 1L, 1L, 1L)
+                        .invalidationSequence(10L).state(0, TargetRenderState.SATISFIED).build());
+                assertTrue(view.observationSummary().isPresent());
+                if (overflow) { view.markUnobservedThrough(invalidation); } else { view.invalidate(invalidation); }
+                assertFalse("直接失效和溢出重同步不能绕过全域摘要水位", view.observationSummary().isPresent());
+                assertEquals(TargetRenderState.UNOBSERVED, view.stateAt(0));
+            }
+        }
+    }
+
+    @Test
+    public void summaryOnlyAndCoarseFallbackNeedConfirmedWatermarkOrNewConnection() {
+        for (boolean coarse : new boolean[] { false, true }) {
+            ProjectionReadout readout = coarse ? largeReadout(41L, 2049, 2049) : readout(41L);
+            long unobserved = coarse ? 4_198_401L : 2L;
+            ProjectionTargetView view = new ProjectionTargetView(readout).observeReadout(readout);
+            assertEquals(coarse, view.isCoarseFallback());
+            assertTrue("无逐格页仍可显示服务端全域摘要", view.observationSummary().isPresent());
+            assertEquals(unobserved, view.observationSummary().getUnobserved());
+            assertEquals(TargetRenderState.UNOBSERVED, view.stateAt(0));
+            view.invalidate(ObservationInvalidation.projection(41L, 0,
+                ObservationInvalidation.InvalidationReason.BLOCK_CHANGE, 9L).forConnection(1L));
+            assertFalse(view.observationSummary().isPresent());
+            ProjectionReadout later = (coarse ? largeReadout(41L, 2049, 2049) : readout(41L))
+                .withObservation(new ProjectionReadout.ObservationSummary(
+                    1L, 1L, 1L, 1L, 1L, 2L, 0L, 0L, 0L, unobserved, 0L, 0L, false, ""));
+            view.observeReadout(later);
+            assertFalse("仅摘要没有失效流水位，不能自行恢复", view.observationSummary().isPresent());
+            view.apply(later, ObservationDelta.builder(41L).generation(1L, 1L, 1L, 1L, 1L, 1L)
+                .invalidationSequence(9L).state(0, TargetRenderState.SATISFIED).build());
+            assertFalse(view.wasLastApplyAccepted());
+            assertFalse(view.observationSummary().isPresent());
+            view.apply(later, ObservationDelta.builder(41L).generation(1L, 1L, 1L, 1L, 1L, 2L)
+                .invalidationSequence(9L).build());
+            assertTrue("合法空事实页仍可确认全域摘要水位", view.wasLastApplyAccepted());
+            assertTrue(view.observationSummary().isPresent());
+            assertEquals(TargetRenderState.UNOBSERVED, view.stateAt(0));
+            view.invalidateSummary(ObservationInvalidation.projection(41L, 0,
+                ObservationInvalidation.InvalidationReason.BLOCK_CHANGE, 10L).forConnection(1L));
+            assertFalse(view.observationSummary().isPresent());
+            ProjectionReadout reconnected = (coarse ? largeReadout(41L, 2049, 2049) : readout(41L))
+                .withObservation(new ProjectionReadout.ObservationSummary(
+                    1L, 1L, 1L, 2L, 1L, 1L, 0L, 0L, 0L, unobserved, 0L, 0L, false, ""));
+            view.observeReadout(reconnected);
+            assertTrue("新连接不能继承旧连接的失效水位", view.observationSummary().isPresent());
+            view.invalidateSummary(ObservationInvalidation.projection(41L, 0,
+                ObservationInvalidation.InvalidationReason.BLOCK_CHANGE, 100L).forConnection(1L));
+            assertTrue(view.observationSummary().isPresent());
+        }
     }
 
     private static ProjectionReadout largeReadout(long id, int sizeX, int sizeZ) {

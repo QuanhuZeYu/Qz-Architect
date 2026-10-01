@@ -52,6 +52,8 @@ public final class ProjectionTargetView {
     private int renderCursor;
     private int lastMarkerProbes;
     private long revision = 1L;
+    private long summaryInvalidatedThrough = -1L;
+    private long summaryFactSequence = -1L;
     private long lastResyncThrough = -1L;
     private int pendingResyncCursor = -1;
     private long pendingResyncSequence = -1L;
@@ -121,6 +123,10 @@ public final class ProjectionTargetView {
             clearStates();
             hasGeneration = false;
         }
+        if (current.isPresent() && observation.getConnectionEpoch() != current.getConnectionEpoch()) {
+            summaryInvalidatedThrough = -1L;
+            summaryFactSequence = -1L;
+        }
         readout = nextReadout;
         accepted = true;
         return this;
@@ -175,6 +181,7 @@ public final class ProjectionTargetView {
         hasGeneration = true;
         accepted = true;
         lastApplyAccepted = true;
+        summaryFactSequence = Math.max(summaryFactSequence, delta.getInvalidationSequence());
         // readout 只携带有界事实页：水位前进但没有局部事件时，先保守失效未覆盖的旧事实。
         if (delta.getInvalidationSequence() > lastResyncThrough) {
             resyncThrough(delta.getInvalidationSequence());
@@ -228,6 +235,18 @@ public final class ProjectionTargetView {
     public long getRevision() { return revision; }
     public boolean isReleased() { return released; }
     public ProjectionReadout getReadout() { return readout; }
+
+    /** 全域摘要不同于有界逐格事实页；失效后只由覆盖同一失效流水位的事实重新确认。 */
+    public ProjectionReadout.ObservationSummary observationSummary() {
+        return !released && accepted && summaryInvalidatedThrough <= summaryFactSequence
+            ? readout.getObservation() : ProjectionReadout.ObservationSummary.empty();
+    }
+
+    public void invalidateSummary(ObservationInvalidation invalidation) {
+        if (acceptsInvalidation(invalidation)) {
+            summaryInvalidatedThrough = Math.max(summaryInvalidatedThrough, invalidation.getSequence());
+        }
+    }
     public BitSet dirtyCells() { return (BitSet) dirty.clone(); }
     public int pollDirtyCell() {
         int index = dirty.nextSetBit(0);
@@ -289,6 +308,7 @@ public final class ProjectionTargetView {
     /** 把区块或单格失效转换为待确认，不允许旧满足事实继续隐藏目标。 */
     public int invalidate(ObservationInvalidation invalidation) {
         if (!acceptsInvalidation(invalidation)) { return 0; }
+        invalidateSummary(invalidation);
         if (invalidation.isProjectionInvalidation()) { return resyncThrough(invalidation.getSequence(), true); }
         int changed = 0;
         if (invalidation.getCell() != null) {
@@ -337,6 +357,7 @@ public final class ProjectionTargetView {
     /** 溢出时仅清理尚未覆盖该序列的事实，迟到信号不能覆盖较新观察。 */
     public int markUnobservedThrough(ObservationInvalidation invalidation) {
         if (!acceptsInvalidation(invalidation)) { return 0; }
+        invalidateSummary(invalidation);
         return resyncThrough(invalidation.getSequence(), invalidation.isProjectionInvalidation());
     }
 

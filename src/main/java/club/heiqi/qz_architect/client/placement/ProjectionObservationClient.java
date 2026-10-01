@@ -152,7 +152,9 @@ public final class ProjectionObservationClient {
     public boolean enqueue(ObservationInvalidation invalidation) {
         if (released || invalidation == null) { return false; }
         ProjectionTargetView view = views.get(invalidation.getProjectionId());
-        return view != null && view.acceptsInvalidation(invalidation) && invalidations.enqueue(invalidation);
+        if (view == null || !view.acceptsInvalidation(invalidation)) return false;
+        view.invalidateSummary(invalidation);
+        return invalidations.enqueue(invalidation);
     }
     public int pendingInvalidations() { return invalidations.size(); }
 

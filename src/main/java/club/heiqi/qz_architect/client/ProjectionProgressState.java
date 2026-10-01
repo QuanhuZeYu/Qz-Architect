@@ -242,6 +242,7 @@ public final class ProjectionProgressState {
         Track track = operation == Operation.FILL ? supplyTrack(projection, mode) : projection;
         track.requestId = requestId;
         track.requestPending = true;
+        track.localFailureKey = null;
     }
 
     /** 无身份的拒绝只回答对应请求，不能清掉同意图的新请求。 */
@@ -407,15 +408,44 @@ public final class ProjectionProgressState {
     }
 
     /** @return 当前目标最近一次运行终态；没有过终态时为 null */
-    public RunOutcome outcome() {
-        Track track = tracks.get(Long.valueOf(target));
+    public RunOutcome outcome() { return outcome(target); }
+
+    public RunOutcome outcome(long projectionId) {
+        Track track = tracks.get(Long.valueOf(projectionId));
         return track == null ? null : track.outcome;
     }
 
     /** @return 当前目标的最近一次读数；无则 null */
-    public RunSnapshot reading() {
-        Track track = tracks.get(Long.valueOf(target));
+    public RunSnapshot reading() { return reading(target); }
+
+    public RunSnapshot reading(long projectionId) {
+        Track track = tracks.get(Long.valueOf(projectionId));
         return track == null ? null : track.reading;
+    }
+
+    /** @return 当前目标最近一次被采纳的投影读数；任务卡的目标进度只从此权威镜像读取 */
+    public ProjectionReadout readout() { return readout(target); }
+
+    public ProjectionReadout readout(long projectionId) {
+        Track track = tracks.get(Long.valueOf(projectionId));
+        return track == null ? null : track.readout;
+    }
+
+    /** 请求级失败不终结已有运行；HUD 保留本次请求错误，下一次请求清除。 */
+    public String requestFailureKey(long projectionId) {
+        Track track = tracks.get(Long.valueOf(projectionId));
+        if (track == null) return null;
+        if (track.localFailureKey != null) return track.localFailureKey;
+        Receipt receipt = track.lastReceipt;
+        return receipt != null && receipt.getOperation() == Operation.BUILD
+            && receipt.getRequestId() == track.requestId && !track.requestPending
+            && receipt.getRun() == null && receipt.getStatus() != club.heiqi.qz_architect.network.BlueprintPlacementProtocol.Status.SUCCESS
+            ? club.heiqi.qz_architect.client.placement.PlacementStatusKeys.keyOf(receipt.getStatus()) : null;
+    }
+
+    public void requestFailed(long projectionId, String key) {
+        Track track = tracks.get(Long.valueOf(projectionId));
+        if (track != null) { track.localFailureKey = key; track.requestPending = false; }
     }
 
     /** 动作账只来自服务端快照；旧快照缺扩展时返回 null，绝不把未知显示成零。 */
@@ -450,8 +480,10 @@ public final class ProjectionProgressState {
         return track != null && track.reading == null && !track.terminal && isInFlight(stateOf(target));
     }
 
-    public boolean isRequestPending() {
-        Track track = tracks.get(Long.valueOf(target));
+    public boolean isRequestPending() { return isRequestPending(target); }
+
+    public boolean isRequestPending(long projectionId) {
+        Track track = tracks.get(Long.valueOf(projectionId));
         return track != null && track.requestPending;
     }
 
@@ -904,6 +936,7 @@ public final class ProjectionProgressState {
         private long requestId;
         private long runRequestId;
         private Receipt lastReceipt;
+        private String localFailureKey;
 
         /**
          * 世代是否已经建立。

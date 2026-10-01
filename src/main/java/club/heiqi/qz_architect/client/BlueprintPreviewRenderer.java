@@ -98,6 +98,11 @@ public final class BlueprintPreviewRenderer {
         FMLCommonHandler.instance().bus().register(this);
     }
 
+    public void unregister() {
+        MinecraftForge.EVENT_BUS.unregister(this);
+        FMLCommonHandler.instance().bus().unregister(this);
+    }
+
     @SubscribeEvent
     public void onClientTick(TickEvent.ClientTickEvent event) {
         if (event.phase != TickEvent.Phase.END) {

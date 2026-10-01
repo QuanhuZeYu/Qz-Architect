@@ -60,6 +60,8 @@ import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.ProjectionRead
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.Receipt;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.View;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.RunSnapshot;
+import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.RunOutcome;
+import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.RunPhase;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.RunWarnings;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.RunWait;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.ResultDetail;
@@ -99,6 +101,14 @@ public final class ClientBlueprintPlacementController {
         club.heiqi.uilib.ui.reactive.Signal.create("");
     private final club.heiqi.uilib.ui.reactive.Signal<String> buildActionSummary =
         club.heiqi.uilib.ui.reactive.Signal.create("");
+    /** 统一任务 HUD 的关注状态；进度帧不直接写入。 */
+    private final HudFocusController hudFocusController = new HudFocusController();
+    private final club.heiqi.uilib.ui.reactive.Signal<Long> hudContentRevision =
+        club.heiqi.uilib.ui.reactive.Signal.create(Long.valueOf(0L));
+    private long hudRevision;
+    private OperationFocus buildOperationFocus;
+    private long buildOperationRequestId;
+    private OperationFocus worldModeOperationFocus;
     private boolean progressWasStale;
     private String progressLanguage = "";
     private net.minecraft.world.World progressWorld;
@@ -198,6 +208,15 @@ public final class ClientBlueprintPlacementController {
         // 滚轮走 Forge 总线：{@code MouseEvent} 由 {@code ForgeHooksClient.postMouseEvent()} 发布，
         // 同仓先例是 BlueprintPreviewRenderer（同样两条总线都注册）。
         MinecraftForge.EVENT_BUS.register(this);
+    }
+
+    public void unregister() {
+        clearPendingOpen();
+        clearMoveSession();
+        clearSession();
+        observationClient.reset();
+        FMLCommonHandler.instance().bus().unregister(this);
+        MinecraftForge.EVENT_BUS.unregister(this);
     }
 
     public void openBrowser() {
@@ -592,6 +611,7 @@ public final class ClientBlueprintPlacementController {
             moveOffsetX += right * step;
             moveOffsetY += up * step;
             moveOffsetZ += forward * step;
+            refreshWorldModeLine();
             refreshScreen("qz_architect.placement.status.moving");
             return;
         }
@@ -689,6 +709,7 @@ public final class ClientBlueprintPlacementController {
             requestId = 1L;
         }
         session.beginSubmit(requestId);
+        // CREATE 只提交本地预览，不冒充已有投影的 BUILD。
         // 只清"这一次提交"的读数：投影视图与"当前投影"是服务端投影表的镜像，不属于本地会话
         // （清了会让刚创建的投影被忘掉，见 clearSession 的说明）
         progressState.select(currentProjectionId);
@@ -701,6 +722,7 @@ public final class ClientBlueprintPlacementController {
         int effectiveLimit = ClientBlueprintLimitSync.preflightMaxBytes();
         if (qzbp.length > effectiveLimit) {
             session.endSubmit();
+            finishBuildOperation();
             notifyFeedback(true, "qz_architect.placement.result.blueprint_too_large");
             refreshScreen("qz_architect.placement.result.blueprint_too_large");
             return;
@@ -737,6 +759,7 @@ public final class ClientBlueprintPlacementController {
         } catch (IOException | RuntimeException failure) {
             pendingUpload = null;
             session.endSubmit();
+            finishBuildOperation();
             QzArchitect.LOG.error("Could not send the projection create intent", failure);
             refreshScreen("qz_architect.placement.status.send_failed");
         }
@@ -757,6 +780,7 @@ public final class ClientBlueprintPlacementController {
         if (session != null && session.isSubmitting()) {
             session.endSubmit();
         }
+        finishBuildOperation();
         notifyFeedback(true, "qz_architect.placement.status.send_failed");
         refreshScreen("qz_architect.placement.status.send_failed");
     }
@@ -777,17 +801,28 @@ public final class ClientBlueprintPlacementController {
         }
         try {
             long requestId = Math.max(System.currentTimeMillis(), Math.addExact(lastOperationRequestId, 1L));
+            lastOperationRequestId = requestId;
+            progressState.requested(currentProjectionId, operation, mode, requestId);
             BlueprintPlacementNetwork.sendOperation(operation == Operation.FILL
                 ? OperationRequest.supply(currentProjectionId, requestId, mode)
                 : OperationRequest.build(currentProjectionId, requestId));
             lastOperationRequestId = requestId;
-            progressState.requested(currentProjectionId, operation, mode, requestId);
+            if (operation == Operation.BUILD) {
+                buildOperationRequestId = requestId;
+                buildOperationFocus = OperationFocus.build(currentProjectionId);
+                hudFocusController.beginOperation(buildOperationFocus);
+            }
             progressWorld = minecraft.theWorld;
             refreshBuildProgressLine();
             if (operation == Operation.BUILD) {
                 refreshScreen("qz_architect.placement.status.build_request_pending");
             }
         } catch (RuntimeException failure) {
+            if (operation == Operation.BUILD) {
+                progressState.requestFailed(currentProjectionId, "qz_architect.placement.status.send_failed");
+                finishBuildOperation();
+                refreshBuildProgressLine();
+            }
             QzArchitect.LOG.error("Could not send the projection material operation", failure);
             notifyFeedback(true, "qz_architect.placement.status.send_failed");
         }
@@ -811,6 +846,7 @@ public final class ClientBlueprintPlacementController {
         try {
             BlueprintPlacementNetwork.sendOperation(
                 OperationRequest.cancel(currentProjectionId, Math.max(System.currentTimeMillis(), ++lastOperationRequestId)));
+            finishBuildOperation();
             refreshScreen("qz_architect.placement.status.cancelling");
         } catch (RuntimeException failure) {
             QzArchitect.LOG.error("Could not send the projection cancel request", failure);
@@ -821,17 +857,18 @@ public final class ClientBlueprintPlacementController {
     /**
      * 把某份投影选为面板的当前操作目标（投影控制台列表点击）。
      *
-     * <p>与 {@link #onProjectionView} 的自动挑选是两条路：自动挑选只在"本地还没有目标"时兜底，
+     * <p>视图同步不会猜选目标；
      * 这里则是玩家的显式选择，必须无条件生效——包括选中别人的投影（权限默认开放，
      * 填充他人的投影是允许的）。</p>
      *
      * @param projectionId 投影 id；&lt;= 0 或与当前目标相同则不做任何事
      */
     public void selectProjection(long projectionId) {
-        if (projectionId <= 0L || projectionId == currentProjectionId) {
+        if (projectionId <= 0L) {
             return;
         }
         currentProjectionId = projectionId;
+        hudFocusController.selectProjection(projectionId);
         // 进度是"当前投影"的读数：换了目标之后旧的进度不再适用，下一次 realtime 帧会补上新的
         progressState.select(currentProjectionId);
         observationClient.select(currentProjectionId);
@@ -854,7 +891,7 @@ public final class ClientBlueprintPlacementController {
     private int moveOffsetZ;
 
     /**
-     * 「移动」按钮：进入移动模式（蓝图 §1.2：投影<b>连同已建造的块</b>一起搬）。
+     * 「移动」按钮：只预览并提交投影锚点平移，既有世界方块和材料账不变。
      *
      * <p><b>为什么以视图里的锚点/姿态/层为基准</b>：移动只改位置——姿态与层规格原样回传，
      * 否则"移动"会顺带把投影转个方向。这三样都由视图下发（{@code ProjectionReadout}）。</p>
@@ -869,6 +906,7 @@ public final class ClientBlueprintPlacementController {
             return;
         }
         movingProjectionId = target.getId();
+        hudFocusController.beginOperation(OperationFocus.move(movingProjectionId));
         moveBaseX = target.getOriginX();
         moveBaseY = target.getOriginY();
         moveBaseZ = target.getOriginZ();
@@ -876,6 +914,7 @@ public final class ClientBlueprintPlacementController {
         moveOffsetX = 0;
         moveOffsetY = 0;
         moveOffsetZ = 0;
+        refreshWorldModeLine();
         refreshScreen("qz_architect.placement.status.moving");
     }
 
@@ -940,6 +979,9 @@ public final class ClientBlueprintPlacementController {
     }
 
     private void clearMoveSession() {
+        if (movingProjectionId > 0L) {
+            hudFocusController.finishOperation(OperationFocus.move(movingProjectionId));
+        }
         movingProjectionId = 0L;
         moveBaseX = 0;
         moveBaseY = 0;
@@ -948,6 +990,7 @@ public final class ClientBlueprintPlacementController {
         moveOffsetX = 0;
         moveOffsetY = 0;
         moveOffsetZ = 0;
+        refreshWorldModeLine();
     }
 
     /**
@@ -1060,6 +1103,11 @@ public final class ClientBlueprintPlacementController {
     public void toggleWorldMode() {
         if (worldMode.isActive()) {
             worldMode.exit();
+            refreshWorldModeLine();
+            if (worldModeOperationFocus != null) {
+                hudFocusController.finishOperation(worldModeOperationFocus);
+                worldModeOperationFocus = null;
+            }
             // 丢弃本 tick 未消费的滚动残值：模式已退出，残值不该影响下次进入后的第一次决策
             wheelGesture.reset();
             PlayerMovementSuppressor.uninstall(minecraft.thePlayer);
@@ -1083,6 +1131,10 @@ public final class ClientBlueprintPlacementController {
             return;
         }
         worldMode.enter();
+        // 本地蓝图会话尚无持久投影身份；旧选择只用于结束后的关注恢复。
+        worldModeOperationFocus = OperationFocus.move(0L);
+        hudFocusController.beginOperation(worldModeOperationFocus);
+        refreshWorldModeLine();
         PlayerMovementSuppressor.install(minecraft.thePlayer);
         // 进入即关屏：世界内模式的定义就是"不打开 Screen"
         minecraft.displayGuiScreen(null);
@@ -1113,13 +1165,28 @@ public final class ClientBlueprintPlacementController {
     }
 
     private void refreshWorldModeLine() {
+        if (isMoving()) {
+            ProjectionReadout row = progressState.readout(movingProjectionId);
+            club.heiqi.qz_architect.network.BlueprintPlacementProtocol.ProjectionBox box = row == null ? null : row.getBox();
+            if (box == null) {
+                setIfChanged(worldModeLine, ClientFeedback.describe("qz_architect.hud.move_origin",
+                    getMoveTargetX(), getMoveTargetY(), getMoveTargetZ()));
+                return;
+            }
+            setIfChanged(worldModeLine, WorldModeReadout.build(getMoveTargetX(), getMoveTargetY(), getMoveTargetZ(),
+                box == null ? 0L : (long) box.getMaxX() - box.getMinX() + 1L,
+                box == null ? 0L : (long) box.getMaxY() - box.getMinY() + 1L,
+                box == null ? 0L : (long) box.getMaxZ() - box.getMinZ() + 1L,
+                row == null ? "" : describeLayerOrder(row.getLayerOrder())));
+            return;
+        }
         if (!worldMode.isActive() || session == null) {
             setIfChanged(worldModeLine, "");
             return;
         }
         RegionBounds bounds = session.getBounds();
         BlueprintHeader header = session.getBlueprint().getHeader();
-        setIfChanged(worldModeLine, WorldModeReadout.build(
+        setIfChanged(worldModeLine, session.getFileName() + " · " + WorldModeReadout.build(
             bounds.minX(),
             bounds.minY(),
             bounds.minZ(),
@@ -1178,6 +1245,7 @@ public final class ClientBlueprintPlacementController {
         if (upload.isExpired(now, UPLOAD_TOTAL_TIMEOUT_MILLIS)) {
             pendingUpload = null;
             session.endSubmit();
+            finishBuildOperation();
             lastFailureDetail = ResultDetail.none();
             notifyFeedback(true, "qz_architect.placement.result.submit_timeout");
             refreshScreen("qz_architect.placement.result.submit_timeout");
@@ -1226,7 +1294,8 @@ public final class ClientBlueprintPlacementController {
             }
             if (receipt.getStatus() == Status.SUCCESS) {
                 pendingUpload = null;
-                currentProjectionId = receipt.getProjectionId();
+                currentProjectionId = 0L;
+                selectProjection(receipt.getProjectionId());
                 lastFailureDetail = ResultDetail.none();
                 session.endSubmit();
                 notifyFeedback(
@@ -1239,6 +1308,7 @@ public final class ClientBlueprintPlacementController {
             }
             pendingUpload = null;
             session.endSubmit();
+            finishBuildOperation();
             lastFailureDetail = receipt.getDetail();
             String failureKey = PlacementStatusKeys.keyOf(receipt.getStatus());
             notifyFeedback(true, failureKey);
@@ -1246,15 +1316,23 @@ public final class ClientBlueprintPlacementController {
             return;
         }
 
-        if (receipt.getRun() == null && receipt.getRequestId() > 0L
+        if ((receipt.getOperation() == Operation.BUILD || receipt.getOperation() == Operation.FILL)
+            && receipt.getRun() == null && receipt.getRequestId() > 0L
             && !progressState.isCurrentRequest(receipt)) { return; }
 
+        if (receipt.getOperation() == Operation.BUILD && buildOperationFocus != null
+            && receipt.getProjectionId() == buildOperationFocus.getProjectionId()
+            && receipt.getRequestId() == buildOperationRequestId
+            && (receipt.isSettled() || receipt.getStatus() != Status.SUCCESS)) {
+            finishBuildOperation();
+        }
         // 服务端对**该 id 本身**给出"不存在"的权威回答：存在性屏障只能按序号说"这份清单没资格宣布它
         // 消失"，而这句回答比任何清单水位都直接。继续留在死目标上只会反复失败——Fill 只检查 id>0 就发包，
         // 服务端对不存在的 id 直接回 PROJECTION_NOT_FOUND 且不补清单，客户端也没有周期查询
         // （本轮 astra 阻断 C2 的后半）。
         if (receipt.getStatus() == Status.PROJECTION_NOT_FOUND) {
             progressState.forget(receipt.getProjectionId());
+            hudFocusController.invalidateProjection(receipt.getProjectionId());
             if (receipt.getProjectionId() == currentProjectionId) {
                 currentProjectionId = 0L;
                 progressState.select(0L);
@@ -1297,23 +1375,26 @@ public final class ClientBlueprintPlacementController {
     /**
      * 投影视图同步（S2C 观测域）：只更新读数，不驱动状态迁移。
      *
-     * <p>「当前投影」随视图收敛：视图里没有它了（被取消 / 移除 / 是别的服务端建的）就换一个，
-     * 避免面板对着已经不存在的投影发指令。</p>
+     * <p>当前投影失效时清除关注，不猜选其他投影；旧清单没有失效已知目标的权限。</p>
      *
      * @param view 投影视图
      */
     public void onProjectionView(View view) {
         if (view == null) {
+            long invalidatedProjection = currentProjectionId;
             progressState.clear();
             currentProjectionId = 0L;
+            hudFocusController.invalidateProjection(invalidatedProjection);
             observationClient.reset();
             refreshBuildProgressLine();
             return;
         }
         if (progressWorld != null && progressWorld != minecraft.theWorld) {
+            long invalidatedProjection = currentProjectionId;
             progressState.clear();
             BlueprintPlacementNetwork.advanceClientSession();
             currentProjectionId = 0L;
+            hudFocusController.invalidateProjection(invalidatedProjection);
             observationClient.reset();
         }
         // **先采纳、再改任何 UI 缓存与操作目标**：状态类会拒绝迟到的旧清单，而当前目标与 select 目标
@@ -1332,39 +1413,13 @@ public final class ClientBlueprintPlacementController {
         // 抹掉——状态类内部其实是知道的（本轮 astra 阻断 B3 的消费侧）。exists 已经同时含"清单列过它"
         // 与"屏障没让它消失"两重含义，因此这里只问它一次。
         if (currentProjectionId > 0L && !progressState.exists(currentProjectionId)) {
+            long invalidatedProjection = currentProjectionId;
             currentProjectionId = 0L;
-        }
-        if (currentProjectionId <= 0L) {
-            currentProjectionId = pickOwnProjection(progressState.effectiveView());
+            hudFocusController.invalidateProjection(invalidatedProjection);
         }
         progressState.select(currentProjectionId);
         observationClient.select(currentProjectionId);
         refreshBuildProgressLine();
-    }
-
-    /**
-     * 本地没有"当前投影"时挑一个默认目标：<b>只挑自己的</b>（归属者名 == 本机玩家名），
-     * 多个里取 id 最大的那个（最新创建）。
-     *
-     * <p><b>为什么不取列表第一项</b>：多投影并存时第一项可能是别人最旧的投影，而权限默认开放——
-     * 面板上的「填充建造」会拿自己的材料去打别人的投影。目标错位比"没有目标"难排查得多，
-     * 因此宁可留空（面板显示"当前没有投影"、按钮点了给提示）也不替玩家猜一个不是他的。
-     * 批 A2 的投影控制台面板会把它换成显式列表选择。</p>
-     *
-     * @return 当前玩家自己最新的投影 id；没有则 0
-     */
-    private long pickOwnProjection(View view) {
-        String self = minecraft.thePlayer == null ? null : minecraft.thePlayer.getCommandSenderName();
-        if (self == null || view == null) {
-            return 0L;
-        }
-        long latest = 0L;
-        for (ProjectionReadout readout : view.getProjections()) {
-            if (self.equals(readout.getOwnerName()) && readout.getId() > latest) {
-                latest = readout.getId();
-            }
-        }
-        return latest;
     }
 
     /**
@@ -1391,8 +1446,92 @@ public final class ClientBlueprintPlacementController {
         return buildActionSummary;
     }
 
+    /** @return 统一任务卡片当前关注的投影；焦点由用户操作选择。 */
+    public club.heiqi.uilib.ui.reactive.ReadableSignal<HudFocus> getHudFocus() {
+        return hudFocusController.focus();
+    }
+
+    public HudFocusController getHudFocusController() {
+        return hudFocusController;
+    }
+
+    /**
+     * 构建统一任务卡片的事实快照：状态来自运行相位/终态，进度来自服务端目标读数。
+     * 不使用 buildProgressLine 反推状态；该行只是本地化后的详情文本。
+     */
+    public HudContentModel buildHudContentSnapshot() {
+        long projectionId = hudFocusController.current().getProjectionId();
+        // 请求还未被服务端受理时，历史终态保留在控制台但不覆盖新操作的任务状态。
+        boolean requested = progressState.isRequestPending(projectionId);
+        RunSnapshot reading = requested ? null : progressState.reading(projectionId);
+        RunOutcome outcome = requested ? null : progressState.outcome(projectionId);
+        ProjectionReadout readout = progressState.readout(projectionId);
+        if (projectionId <= 0L || readout == null && reading == null && outcome == null
+            && !progressState.isAwaiting() && !progressState.isRequestPending()) {
+            return HudContentModel.empty();
+        }
+        HudContentModel.State state = HudContentModel.State.RUNNING;
+        String blocker = "";
+        if (reading != null && reading.getPhase() == RunPhase.FINALIZING
+            || readout != null && readout.getState() == club.heiqi.qz_architect.blueprint.projection.ProjectionState.CLOSING) {
+            state = HudContentModel.State.SETTLING;
+            blocker = ClientFeedback.describe("qz_architect.hud.condition.settling");
+        } else if (progressState.requestFailureKey(projectionId) != null) {
+            state = HudContentModel.State.FAILED;
+            blocker = ClientFeedback.describe(progressState.requestFailureKey(projectionId));
+        } else if (outcome != null) {
+            state = outcome.getPhase() == RunPhase.DONE || outcome.getPhase() == RunPhase.COMPLETE_WITH_SKIPS
+                ? HudContentModel.State.COMPLETE : HudContentModel.State.FAILED;
+            if (state == HudContentModel.State.FAILED) {
+                blocker = ClientFeedback.describe(PlacementStatusKeys.keyOf(outcome.getStatus()));
+            }
+        } else if (reading != null && reading.getWait() != RunWait.NONE) {
+            blocker = ClientFeedback.describe(PlacementStatusKeys.runWaitKey(reading.getWait()));
+        }
+        club.heiqi.qz_architect.client.placement.ProjectionTargetView target = observationClient.view(projectionId);
+        ProjectionReadout.ObservationSummary observation = target == null
+            ? ProjectionReadout.ObservationSummary.empty() : target.observationSummary();
+        long done = -1L;
+        long total = -1L;
+        String progress = ClientFeedback.describe("qz_architect.hud.condition.unobserved");
+        if (observation.isPresent()) {
+            done = observation.getSatisfied();
+            total = Math.addExact(Math.addExact(done, observation.getMissing()),
+                Math.addExact(observation.getContentPending(), Math.addExact(observation.getUnobserved(), observation.getUnsupported())));
+            progress = total == 0L
+                ? ClientFeedback.describe(observation.isComplete() ? "qz_architect.hud.progress.no_target"
+                    : "qz_architect.hud.condition.unobserved")
+                : ClientFeedback.describe("qz_architect.hud.progress.target", Long.valueOf(done), Long.valueOf(total));
+            if (blocker.isEmpty()) {
+                if (observation.getUnobserved() > 0L) blocker = ClientFeedback.describe("qz_architect.hud.condition.unobserved");
+                else if (observation.getUnsupported() > 0L) blocker = ClientFeedback.describe("qz_architect.hud.condition.unsupported");
+                else if (observation.getContentPending() > 0L) blocker = ClientFeedback.describe("qz_architect.hud.condition.content_pending");
+            }
+        }
+        if (!observation.isPresent() && blocker.isEmpty()) {
+            blocker = ClientFeedback.describe("qz_architect.hud.condition.unobserved");
+        }
+        String detail = requested ? ClientFeedback.describe("qz_architect.placement.progress.requested", projectionId)
+            : reading != null ? ClientFeedback.describe(PlacementStatusKeys.runPhaseKey(reading.getPhase()))
+            : outcome != null ? ClientFeedback.describe(PlacementStatusKeys.runPhaseKey(outcome.getPhase()))
+            : ClientFeedback.describe("qz_architect.hud.task.build");
+        return HudContentModel.builder().kind(HudContentModel.Kind.BUILD).projection(projectionId)
+            .state(state).title(ClientFeedback.describe("qz_architect.hud.task.projection", Long.valueOf(projectionId)))
+            .detail(detail).blocker(blocker).progress(done, total).progressText(progress).build();
+    }
+
     /** 由 UILib 场景资源/语言代际变化通知，不在无变化帧重算文案。 */
+    public club.heiqi.uilib.ui.reactive.ReadableSignal<Long> getHudContentRevision() { return hudContentRevision; }
+
+    private void invalidateHudContent() { hudContentRevision.set(Long.valueOf(++hudRevision)); }
+
+    public void refreshHudText() {
+        refreshWorldModeLine();
+        refreshBuildProgressLine();
+    }
+
     public void refreshBuildProgressLine() {
+        invalidateHudContent();
         progressLanguage = minecraft.gameSettings.language;
         progressWasStale = progressState.isStale(System.nanoTime());
         RunSnapshot reading = progressState.reading();
@@ -1431,6 +1570,12 @@ public final class ClientBlueprintPlacementController {
                 Long.valueOf(reading.getTotal()),
                 activity,
                 counted + wait + storageText(reading.getWarnings()));
+        } else if (progressState.outcome() != null) {
+            RunOutcome outcome = progressState.outcome();
+            stageText = ClientFeedback.describe(PlacementStatusKeys.runPhaseKey(outcome.getPhase()));
+            text = ClientFeedback.describe("qz_architect.placement.progress.terminal",
+                Long.valueOf(outcome.getIdentity().getProjectionId()), stageText,
+                ClientFeedback.describe(PlacementStatusKeys.keyOf(outcome.getStatus())));
         } else if (progressState.isAwaiting()) {
             text = ClientFeedback.describe("qz_architect.placement.progress.awaiting", Long.valueOf(currentProjectionId));
         } else if (progressState.isRequestPending()) {
@@ -1496,11 +1641,15 @@ public final class ClientBlueprintPlacementController {
 
     /** 接收传输层解码后的逐格事实；没有这条入口就不会产生 SATISFIED。 */
     public boolean onObservationDelta(ProjectionReadout readout, ObservationDelta delta) {
-        return observationClient.apply(readout, delta);
+        boolean accepted = observationClient.apply(readout, delta);
+        if (accepted) invalidateHudContent();
+        return accepted;
     }
 
     public boolean onObservationInvalidation(ObservationInvalidation invalidation) {
-        return observationClient.enqueue(invalidation);
+        boolean accepted = observationClient.enqueue(invalidation);
+        if (accepted) invalidateHudContent();
+        return accepted;
     }
 
     /** @return 面板操作的目标投影 id；0 表示当前没有可操作的投影 */
@@ -1528,7 +1677,10 @@ public final class ClientBlueprintPlacementController {
             progressState.clear();
             // 会话换代：上一会话排队进主线程的入站任务在执行前被丢弃，不会污染新会话的观察水位。
             BlueprintPlacementNetwork.advanceClientSession();
+            long invalidatedProjection = currentProjectionId;
             currentProjectionId = 0L;
+            finishBuildOperation();
+            hudFocusController.invalidateProjection(invalidatedProjection);
             observationClient.reset();
             progressWorld = null;
             setIfChanged(buildProgressStage, "");
@@ -1655,15 +1807,15 @@ public final class ClientBlueprintPlacementController {
         // 在"重算"那一步就按住移动分量（1.7.10 没有玩家输入更新事件，这是最小可行接法）。
         PlayerMovementSuppressor.install(minecraft.thePlayer);
         WorldModeController.Decision decision = worldMode.decide(new WorldModeController.Snapshot(
-            org.lwjgl.input.Keyboard.isKeyDown(minecraft.gameSettings.keyBindForward.getKeyCode()),
-            org.lwjgl.input.Keyboard.isKeyDown(minecraft.gameSettings.keyBindBack.getKeyCode()),
-            org.lwjgl.input.Keyboard.isKeyDown(minecraft.gameSettings.keyBindLeft.getKeyCode()),
-            org.lwjgl.input.Keyboard.isKeyDown(minecraft.gameSettings.keyBindRight.getKeyCode()),
+            minecraft.gameSettings.keyBindForward.getIsKeyPressed(),
+            minecraft.gameSettings.keyBindBack.getIsKeyPressed(),
+            minecraft.gameSettings.keyBindLeft.getIsKeyPressed(),
+            minecraft.gameSettings.keyBindRight.getIsKeyPressed(),
             // 滚轮增量来自 Forge 鼠标事件的本 tick 累积，一次取走并归一（见 readWheelStep）
             readWheelStep(),
             minecraft.thePlayer.rotationYaw,
             minecraft.thePlayer.rotationPitch,
-            org.lwjgl.input.Keyboard.isKeyDown(minecraft.gameSettings.keyBindJump.getKeyCode())));
+            minecraft.gameSettings.keyBindJump.getIsKeyPressed()));
         if (decision == null) {
             return;
         }
@@ -1789,10 +1941,25 @@ public final class ClientBlueprintPlacementController {
         }
     }
 
+    private void finishBuildOperation() {
+        OperationFocus operation = buildOperationFocus;
+        buildOperationFocus = null;
+        buildOperationRequestId = 0L;
+        if (operation != null) {
+            hudFocusController.finishOperation(operation);
+        }
+    }
+
     private void clearSession() {
+        finishBuildOperation();
+        if (worldModeOperationFocus != null) {
+            hudFocusController.finishOperation(worldModeOperationFocus);
+            worldModeOperationFocus = null;
+        }
         // 会话结束必须一并退出世界内模式并**解除移动抑制**：否则玩家会带着"被按住的 WASD"留在世界里
         // （退世界、切维度、提交成功、回滚失败等所有清会话路径都会走到这里，是最可靠的收口点）
         worldMode.exit();
+        setIfChanged(worldModeLine, "");
         PlayerMovementSuppressor.uninstall(minecraft.thePlayer);
         // 会话没了，模式的输入残值也必须一起清（第 52 路审查 F-3：此前只在退出模式那条路径清，
         // 「提交成功 / 退世界 / 切维度」这些直接清会话的路径会把残值留到下一次进入）

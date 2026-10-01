@@ -66,6 +66,12 @@ public final class ClientBlueprintLimitSync {
         registered = true;
     }
 
+    public synchronized void unregister() {
+        if (!registered) return;
+        FMLCommonHandler.instance().bus().unregister(this);
+        registered = false;
+    }
+
     /**
      * 记录服务端下发的生效值（客户端主线程调用）。
      *

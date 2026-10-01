@@ -135,6 +135,7 @@ public class ProjectionObservationClientTest {
         client.updateView(new View(Collections.singletonList(old), 1L, true));
         assertTrue(client.enqueue(ObservationInvalidation.cell(27L, new ObservationInvalidation.CellKey(0, 0, 64, 0),
             ObservationInvalidation.InvalidationReason.BLOCK_CHANGE, 99L).forConnection(1L)));
+        assertFalse(client.view(27L).observationSummary().isPresent());
         ProjectionReadout current = readout(27L).withObservation(new ProjectionReadout.ObservationSummary(
             1L, 1L, 1L, 2L, 1L, 1L, 0L, 0L, 0L, 2L, 0L, 0L, false, ""));
         client.updateView(new View(Collections.singletonList(current), 2L, true));
@@ -142,12 +143,15 @@ public class ProjectionObservationClientTest {
             .invalidationSequence(0L).state(0, TargetRenderState.SATISFIED).build()));
         client.drain(8);
         assertEquals(TargetRenderState.SATISFIED, client.view(27L).stateAt(0));
+        assertTrue("旧连接积压事件不能屏蔽当前连接摘要", client.view(27L).observationSummary().isPresent());
         assertFalse(client.apply(old, ObservationDelta.builder(27L).generation(1L, 1L, 1L, 1L, 1L, 1L)
             .invalidationSequence(100L).state(0, TargetRenderState.MISSING).build()));
         assertFalse(client.enqueue(ObservationInvalidation.cell(27L, new ObservationInvalidation.CellKey(0, 0, 64, 0),
             ObservationInvalidation.InvalidationReason.BLOCK_CHANGE, 100L).forConnection(1L)));
+        assertTrue(client.view(27L).observationSummary().isPresent());
         assertTrue(client.enqueue(ObservationInvalidation.cell(27L, new ObservationInvalidation.CellKey(0, 0, 64, 0),
             ObservationInvalidation.InvalidationReason.BLOCK_CHANGE, 1L).forConnection(2L)));
+        assertFalse(client.view(27L).observationSummary().isPresent());
         client.drain(8);
         assertEquals(TargetRenderState.UNOBSERVED, client.view(27L).stateAt(0));
     }
@@ -220,6 +224,82 @@ public class ProjectionObservationClientTest {
         assertTrue(client.isReleased());
         assertEquals(0, client.size());
         assertFalse(client.apply(readout, delta));
+    }
+
+    @Test
+    public void acceptedWatermarkRestoresGlobalSummaryWithoutWaitingForDelayedDrain() {
+        ProjectionObservationClient client = new ProjectionObservationClient(1);
+        ProjectionReadout initial = readout(42L).withObservation(new ProjectionReadout.ObservationSummary(
+            1L, 1L, 1L, 1L, 1L, 1L, 2L, 0L, 0L, 0L, 0L, 0L, true, ""));
+        client.observeReadout(initial);
+        assertTrue(client.apply(initial, fact(initial, 10L, 0, TargetRenderState.SATISFIED)));
+        assertEquals("全域摘要不能被有界事实页 stats 替换", 2L, client.view(42L).observationSummary().getSatisfied());
+        assertEquals(1L, client.view(42L).stats().getSatisfied());
+        assertTrue(client.enqueue(ObservationInvalidation.cell(42L, new ObservationInvalidation.CellKey(0, 0, 64, 0),
+            ObservationInvalidation.InvalidationReason.BLOCK_CHANGE, 11L).forConnection(1L)));
+        assertFalse("入队立即隐藏摘要，不等待 drain", client.view(42L).observationSummary().isPresent());
+        assertFalse(client.enqueue(ObservationInvalidation.cell(42L, new ObservationInvalidation.CellKey(0, 1, 64, 0),
+            ObservationInvalidation.InvalidationReason.BLOCK_CHANGE, 13L).forConnection(1L)));
+        assertTrue(client.enqueue(ObservationInvalidation.cell(42L, new ObservationInvalidation.CellKey(0, 0, 64, 0),
+            ObservationInvalidation.InvalidationReason.BLOCK_CHANGE, 12L).forConnection(1L)));
+        ProjectionReadout later = readout(42L).withObservation(new ProjectionReadout.ObservationSummary(
+            1L, 1L, 1L, 1L, 1L, 2L, 1L, 1L, 0L, 0L, 0L, 0L, true, ""));
+        assertTrue(client.apply(later, fact(later, 12L, 0, TargetRenderState.MISSING)));
+        assertFalse("accepted delta 未覆盖溢出水位仍不能恢复摘要", client.view(42L).observationSummary().isPresent());
+        client.observeReadout(later);
+        assertFalse("同代同 batch 的无 delta readout 不能恢复摘要", client.view(42L).observationSummary().isPresent());
+        assertTrue(client.apply(later, fact(later, 13L, 1, TargetRenderState.SATISFIED)));
+        assertTrue(client.view(42L).observationSummary().isPresent());
+        assertEquals(1L, client.view(42L).observationSummary().getSatisfied());
+        assertEquals(1L, client.view(42L).observationSummary().getMissing());
+        client.drain(8);
+        assertTrue("迟到 drain/overflow 不能屏蔽覆盖同一流水位的摘要", client.view(42L).observationSummary().isPresent());
+        assertEquals("全域重同步只清除旧局部事实，不改写服务端全域计数",
+            TargetRenderState.UNOBSERVED, client.view(42L).stateAt(0));
+        assertEquals(1L, client.view(42L).observationSummary().getMissing());
+        assertEquals(TargetRenderState.SATISFIED, client.view(42L).stateAt(1));
+        assertFalse(client.apply(initial, fact(initial, 100L, 0, TargetRenderState.MISSING)));
+        assertEquals(2L, client.view(42L).observationSummary().getBatch());
+        assertTrue(client.enqueue(ObservationInvalidation.chunk(42L, new ObservationInvalidation.ChunkPos(0, 0, 0),
+            ObservationInvalidation.InvalidationReason.BLOCK_CHANGE, 12L).forConnection(1L)));
+        assertTrue("迟到局部失效不能屏蔽更鲜全域事实", client.view(42L).observationSummary().isPresent());
+        client.drain(8);
+        assertTrue(client.view(42L).observationSummary().isPresent());
+    }
+
+    @Test
+    public void sameConnectionGenerationChangesCannotClearOutstandingSummaryWatermark() {
+        long[][] generations = {
+            { 2L, 1L, 1L, 1L }, { 1L, 2L, 1L, 1L }, { 1L, 1L, 2L, 1L }, { 1L, 1L, 1L, 2L }
+        };
+        for (long[] generation : generations) {
+            ProjectionObservationClient client = new ProjectionObservationClient(8);
+            ProjectionReadout old = readout(43L);
+            client.observeReadout(old);
+            assertTrue(client.apply(old, fact(old, 5L, 0, TargetRenderState.SATISFIED)));
+            client.enqueue(ObservationInvalidation.projection(43L, 0,
+                ObservationInvalidation.InvalidationReason.RULE_GENERATION, 9L).forConnection(1L));
+            ProjectionReadout current = readout(43L).withObservation(new ProjectionReadout.ObservationSummary(
+                generation[0], generation[1], generation[2], 1L, generation[3], 2L,
+                1L, 1L, 0L, 0L, 0L, 0L, true, ""));
+            client.updateView(new View(Collections.singletonList(current), 2L, true));
+            assertFalse("同连接换代不能清除尚未覆盖的失效流", client.view(43L).observationSummary().isPresent());
+            assertFalse(client.apply(old, fact(old, 100L, 0, TargetRenderState.SATISFIED)));
+            assertFalse(client.view(43L).observationSummary().isPresent());
+            assertTrue(client.apply(current, fact(current, 8L, 0, TargetRenderState.MISSING)));
+            assertFalse(client.view(43L).observationSummary().isPresent());
+            assertTrue(client.apply(current, fact(current, 9L, 1, TargetRenderState.SATISFIED)));
+            assertTrue(client.view(43L).observationSummary().isPresent());
+            client.drain(8);
+            assertTrue(client.view(43L).observationSummary().isPresent());
+        }
+    }
+
+    private static ObservationDelta fact(ProjectionReadout readout, long sequence, int index, TargetRenderState state) {
+        ProjectionReadout.ObservationSummary summary = readout.getObservation();
+        return ObservationDelta.builder(readout.getId()).generation(summary.getTargetGeneration(), summary.getRuleGeneration(),
+            summary.getObservationGeneration(), summary.getConnectionEpoch(), summary.getChunkEpoch(), summary.getBatch())
+            .invalidationSequence(sequence).state(index, state).build();
     }
 
     private static ProjectionReadout largeReadout(long id) {
