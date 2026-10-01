@@ -4,6 +4,12 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.nio.file.Path;
 import java.util.HashSet;
+import java.util.List;
+import java.util.Collections;
+import java.util.ArrayList;
+import club.heiqi.qz_architect.integration.minecraft.CaptureRecoveryInspector;
+import club.heiqi.qz_architect.blueprint.placement.PlacementDiagnostic;
+import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.RunWarnings;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -43,7 +49,6 @@ import club.heiqi.qz_architect.blueprint.model.ComponentData;
 import club.heiqi.qz_architect.blueprint.transfer.ShardPlan;
 import club.heiqi.qz_architect.blueprint.transfer.ShardStore;
 import club.heiqi.qz_architect.integration.ServerPlacementConfig;
-import club.heiqi.qz_architect.integration.minecraft.LegacyBlockStateAdapter;
 import club.heiqi.qz_architect.integration.minecraft.MinecraftChunkSupplyPlatform;
 import club.heiqi.qz_architect.integration.minecraft.MinecraftTileEntityDataAdapter;
 import club.heiqi.qz_architect.integration.minecraft.MinecraftWorldCaptureSource;
@@ -130,7 +135,17 @@ public final class ServerBlueprintCaptureManager {
                 request,
                 ServerPlacementConfig.getCellsPerShard(),
                 cancellation,
-                completion,
+                result -> {
+                    if (result.getRecoveryAffectedPositions() > 0) {
+                        try {
+                            player.addChatMessage(new net.minecraft.util.ChatComponentTranslation(
+                                "qz_architect.capture.recovery_incomplete", result.getRecoveryAffectedPositions()));
+                        } catch (RuntimeException | LinkageError observerFailure) {
+                            QzArchitect.LOG.error("Could not notify capture recovery diagnostics", observerFailure);
+                        }
+                    }
+                    completion.complete(result);
+                },
                 environment);
             activeJobOwner = player;
             lastSupplyPushMillis = 0L;
@@ -155,6 +170,13 @@ public final class ServerBlueprintCaptureManager {
         // 供给层的平台端口接一次即可（它只持有世界引用，无自己的状态）
         final ChunkSupplyPlatform supplyPlatform = new MinecraftChunkSupplyPlatform(world);
         return new Environment() {
+
+            @Override
+            public MinecraftContentRules recoveryRules() {
+                if (capturedRules == null) capturedRules = MinecraftContributions.current();
+                return capturedRules;
+            }
+            private MinecraftContentRules capturedRules;
 
             @Override
             public void publish(ShardStore shards) throws IOException {
@@ -187,7 +209,7 @@ public final class ServerBlueprintCaptureManager {
             public DenseBlueprintCellSource source(BlueprintHeader header) throws IOException {
                 // 平台侧读取收拢到 MinecraftWorldCaptureSource（此前是与客户端逐字重复的匿名实现）；
                 // 坐标语义仍由本处给：服务端只做 int 溢出检查，客户端那版还带区域范围检查
-                MinecraftContentRules rules = MinecraftContributions.current();
+                MinecraftContentRules rules = recoveryRules();
                 MinecraftWorldCaptureSource captureSource = new MinecraftWorldCaptureSource(
                     world,
                     rules,
@@ -304,6 +326,8 @@ public final class ServerBlueprintCaptureManager {
         DenseBlueprintCellSource source(BlueprintHeader header) throws IOException;
         /** owner 检查当前语义水位；worker 不接收宿主规则注册表。 */
         default String rulesStamp() { return ServerPlacementConfig.decodePolicy().semanticSignature(); }
+        /** 与观察编码共享的冻结规则；检查存储数据不得重取另一份快照。 */
+        MinecraftContentRules recoveryRules();
 
         /** @return 片存储临时件的落点目录（S7-2a：按片落盘，内存与档案体积解耦；必须存在且可写） */
         Path shardDirectory();
@@ -337,6 +361,8 @@ public final class ServerBlueprintCaptureManager {
         private final StageExecutor.StoreLease storeLease;
         private final String rulesStamp;
         private final BlueprintDecodePolicy encodingPolicy;
+        private final MinecraftContentRules recoveryRules;
+        private CaptureRecoveryInspector recovery;
         private final long storageCost;
         private StageExecutor.Ticket<StageExecutor.EncodedCell> encodingTicket;
         private StageExecutor.Ticket<StageExecutor.Receipt> ioTicket;
@@ -357,7 +383,7 @@ public final class ServerBlueprintCaptureManager {
         /** 当前 cell 覆盖的区块列（每换一格重算，用来与 {@link #activeColumns} 做差分）。 */
         private final Set<Long> cellColumns = new HashSet<Long>();
 
-        private enum CapturePhase { OBSERVING, ENCODING, COMPLETING, PUBLISHING }
+        private enum CapturePhase { OBSERVING, ENCODING, COMPLETING, INSPECTING, PUBLISHING }
         private final JobLifecycle<CapturePhase> lifecycle = new JobLifecycle<CapturePhase>(CapturePhase.OBSERVING);
         private Result pendingResult;
         /** 发布成功后不重复发布；关闭临时件失败只重试清理。 */
@@ -407,10 +433,11 @@ public final class ServerBlueprintCaptureManager {
                 request.getMaxY() - request.getMinY() + 1L,
                 request.getMaxZ() - request.getMinZ() + 1L);
             rulesStamp = environment.rulesStamp();
-            encodingPolicy = ServerPlacementConfig.decodePolicy();
+            recoveryRules = environment.recoveryRules();
+            encodingPolicy = recoveryRules.policy();
             runner = new BlueprintWorkRunner(new CaptureWorkPlan(header), new CaptureOperation());
             ByteArrayOutputStream headerBuffer = new ByteArrayOutputStream();
-            QzbpBinaryCodec.writeLatestHeader(header, headerBuffer);
+            QzbpBinaryCodec.writeLatestHeader(header, headerBuffer, encodingPolicy);
             headerBytes = headerBuffer.toByteArray();
             // 供给层的选区 = 本次捕获要触碰的区块列范围（含端点）；真正的准备是按需的，
             // 这里只把范围告诉它，好让 HUD 的「总数」在作业开始时就有值
@@ -502,6 +529,8 @@ public final class ServerBlueprintCaptureManager {
                         return advanceWork(work);
                     case COMPLETING:
                         return completeStore();
+                    case INSPECTING:
+                        return inspectRecovery(work);
                     default:
                         // PUBLISHING 由 DRAINING 处理，普通推进不得回到发布阶段。
                         throw new IllegalStateException("Unhandled capture stage: " + lifecycle.state().phase());
@@ -541,7 +570,24 @@ public final class ServerBlueprintCaptureManager {
             if (receipt == null) { lifecycle.waiting(JobState.Waiting.IO); return WorkAdvance.waiting(WorkAdvance.Wait.IO); }
             ioTicket.close(); ioTicket = null;
             if (!receipt.succeeded()) throw new IOException("Could not complete capture shards", receipt.failure());
-            finish(Result.success(headerBytes));
+            recovery = CaptureRecoveryInspector.open(shards.file(), headerBytes, recoveryRules, RunWarnings.MAX_SAMPLES);
+            lifecycle.phase(CapturePhase.INSPECTING);
+            continueThisTick = true;
+            return WorkAdvance.advanced();
+        }
+
+        private WorkAdvance inspectRecovery(CellWorkBudget work) throws IOException {
+            recovery.advance(work);
+            if (recovery.isComplete()) {
+                if (recovery.affectedPositions() > 0) {
+                    QzArchitect.LOG.warn("Captured blueprint " + request.getBlueprintId() + " has "
+                        + recovery.affectedPositions() + " positions with incomplete recovery capability");
+                    for (PlacementDiagnostic diagnostic : recovery.diagnostics()) QzArchitect.LOG.warn(diagnostic.toString());
+                }
+                Result result = Result.success(headerBytes, recovery.affectedPositions(), recovery.diagnostics());
+                recovery.close(); recovery = null;
+                finish(result);
+            } else continueThisTick = true;
             return WorkAdvance.advanced();
         }
 
@@ -811,6 +857,8 @@ public final class ServerBlueprintCaptureManager {
             try {
                 boolean success = lifecycle.state().terminalIntent() == JobState.TerminalIntent.SUCCEEDED;
                 // 取消/失败先封派发；即使世界列释放暂时失败，串行存储清理也有独立预留责任继续执行。
+                // 先关闭检查句柄，再允许异步存储删除临时档案；关闭失败保留责任供下一轮重试。
+                if (recovery != null) { recovery.close(); recovery = null; }
                 if (!success) stages.close();
                 releaseActiveColumns();
                 lifecycle.releaseResponsibility("capture-columns");
@@ -844,7 +892,7 @@ public final class ServerBlueprintCaptureManager {
                 lifecycle.releaseResponsibility("capture-shards");
                 lifecycle.releaseResponsibility("capture-stages");
                 lifecycle.completeDrain();
-            } catch (RuntimeException | LinkageError failure) {
+            } catch (IOException | RuntimeException | LinkageError failure) {
                 lifecycle.cleanupFailed(failure.toString());
                 QzArchitect.LOG.warn("Capture remains draining until owned resources are released", failure);
                 return;
@@ -970,10 +1018,18 @@ public final class ServerBlueprintCaptureManager {
 
         private final Status status;
         private final byte[] headerBytes;
+        private final long recoveryAffectedPositions;
+        private final List<PlacementDiagnostic> recoveryDiagnostics;
         /** 失败定位载荷（哪一块、哪一层出的问题）；成功或无定位时为 {@link ResultDetail#none()}。 */
         private final ResultDetail detail;
 
         private Result(Status status, byte[] headerBytes, ResultDetail detail) {
+            this(status, headerBytes, detail, 0L, Collections.<PlacementDiagnostic>emptyList());
+        }
+
+        private Result(Status status, byte[] headerBytes, ResultDetail detail, long affected, List<PlacementDiagnostic> diagnostics) {
+            recoveryAffectedPositions = affected;
+            recoveryDiagnostics = Collections.unmodifiableList(new ArrayList<PlacementDiagnostic>(diagnostics));
             this.status = status;
             this.headerBytes = headerBytes == null ? null : headerBytes.clone();
             this.detail = detail == null ? ResultDetail.none() : detail;
@@ -982,6 +1038,13 @@ public final class ServerBlueprintCaptureManager {
         public static Result success(byte[] headerBytes) {
             return new Result(Status.SUCCESS, headerBytes, ResultDetail.none());
         }
+
+        private static Result success(byte[] headerBytes, long affected, List<PlacementDiagnostic> diagnostics) {
+            return new Result(Status.SUCCESS, headerBytes, ResultDetail.none(), affected, diagnostics);
+        }
+
+        public long getRecoveryAffectedPositions() { return recoveryAffectedPositions; }
+        public List<PlacementDiagnostic> getRecoveryDiagnostics() { return recoveryDiagnostics; }
 
         public static Result failure(Status status) {
             return failure(status, ResultDetail.none());

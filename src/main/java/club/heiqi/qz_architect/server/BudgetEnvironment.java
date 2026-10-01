@@ -115,10 +115,30 @@ final class BudgetEnvironment {
             for (String implementation : new String[] { LegacyBlockStateAdapter.class.getName(),
                 PlacementItemCostResolver.class.getName(), MinecraftTileEntityDataAdapter.class.getName(),
                 MaterialIdentities.class.getName(),
-                "club.heiqi.qz_architect.integration.minecraft.VanillaBlockCatalog",
+                "club.heiqi.qz_architect.integration.minecraft.HostContentContributor",
+                "club.heiqi.qz_architect.integration.minecraft.MinecraftRegistryView",
+                "club.heiqi.qz_architect.integration.minecraft.vanilla.VanillaContentContributor",
+                "club.heiqi.qz_architect.integration.minecraft.vanilla.VanillaIdentities",
                 "club.heiqi.qz_architect.blueprint.capture.LegacyBlockStateEncoding",
                 "club.heiqi.qz_architect.integration.minecraft.gate.VanillaContainerGate",
-                "club.heiqi.qz_architect.integration.minecraft.VanillaContainerBlocks" }) {
+                "club.heiqi.qz_architect.integration.minecraft.VanillaContainerBlocks",
+                "club.heiqi.qz_architect.integration.minecraft.MinecraftContentRules",
+                "club.heiqi.qz_architect.integration.minecraft.PlacementTargetResolver",
+                "club.heiqi.qz_architect.integration.minecraft.PlacementAssemblyRules",
+                "club.heiqi.qz_architect.integration.minecraft.SurvivalModeAdapter",
+                "club.heiqi.qz_architect.integration.minecraft.TrustedComponentServices",
+                "club.heiqi.qz_architect.integration.minecraft.vanilla.VanillaContentCatalog",
+                "club.heiqi.qz_architect.integration.minecraft.vanilla.VanillaContentDefinition",
+                "club.heiqi.qz_architect.integration.minecraft.vanilla.VanillaBlockStateEncoding",
+                "club.heiqi.qz_architect.integration.minecraft.vanilla.VanillaMaterialRules",
+                "club.heiqi.qz_architect.integration.minecraft.vanilla.VanillaTileEntityRules",
+                "club.heiqi.qz_architect.integration.minecraft.vanilla.MetadataStateFamily",
+                "club.heiqi.qz_architect.integration.minecraft.vanilla.BasicStateFamily",
+                "club.heiqi.qz_architect.integration.minecraft.vanilla.DirectionalFamily",
+                "club.heiqi.qz_architect.integration.minecraft.vanilla.AxisShapeFamily",
+                "club.heiqi.qz_architect.integration.minecraft.vanilla.AttachmentFamily",
+                "club.heiqi.qz_architect.integration.minecraft.vanilla.RailFamily",
+                "club.heiqi.qz_architect.integration.minecraft.vanilla.PairedStructureFamily" }) {
                 facts.add("implementation=" + implementation + ":" + classDigest(implementation));
             }
         } catch (IOException | RuntimeException | LinkageError | StackOverflowError failure) {
@@ -136,7 +156,7 @@ final class BudgetEnvironment {
 
     private static String policyFingerprint() {
         BlueprintDecodePolicy policy = ServerPlacementConfig.decodePolicy();
-        return "source-canonical-v1;cost-container-stripping-v1;"
+        return "source-canonical-v2;survival-effective-target-v1;finite-assembly-v1;quantity-price-v1;"
             + ServerPlacementConfig.getMaxNbtDepth() + ";" + policy.getMaxDimension() + ";"
             + policy.getMaxCellCount() + ";" + policy.getMaxStringBytes() + ";"
             + policy.getMaxTotalStringBytes() + ";" + policy.getMaxTotalStates() + ";"

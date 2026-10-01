@@ -29,6 +29,7 @@ public final class BlueprintHeader {
     private final long cellCountY;
     private final long cellCountZ;
     private final long cellCount;
+    private final SourceManifest source;
 
     /**
      * 以 AABB min 为原点的构造器（原点 = 局部 (0,0,0)）。
@@ -37,7 +38,7 @@ public final class BlueprintHeader {
      * 不是从文件里读出来的意图锚点。新代码若知道真实锚点，应使用八参构造器。</p>
      */
     public BlueprintHeader(ContentId id, String name, long sizeX, long sizeY, long sizeZ) {
-        this(id, name, sizeX, sizeY, sizeZ, 0L, 0L, 0L);
+        this(id, name, sizeX, sizeY, sizeZ, 0L, 0L, 0L, SourceManifest.unknown());
     }
 
     /**
@@ -57,6 +58,20 @@ public final class BlueprintHeader {
         long originX,
         long originY,
         long originZ) {
+        this(id, name, sizeX, sizeY, sizeZ, originX, originY, originZ, SourceManifest.unknown());
+    }
+
+    /** 包含捕获来源快照的 header 构造器。 */
+    public BlueprintHeader(
+        ContentId id,
+        String name,
+        long sizeX,
+        long sizeY,
+        long sizeZ,
+        long originX,
+        long originY,
+        long originZ,
+        SourceManifest source) {
         this.id = Objects.requireNonNull(id, "id");
         StateValue.requireStrictUnicode(name, "name");
         if (name.isEmpty()) {
@@ -75,6 +90,7 @@ public final class BlueprintHeader {
         this.originX = originX;
         this.originY = originY;
         this.originZ = originZ;
+        this.source = Objects.requireNonNull(source, "source");
         cellCountX = cellCountForDimension(sizeX);
         cellCountY = cellCountForDimension(sizeY);
         cellCountZ = cellCountForDimension(sizeZ);
@@ -118,6 +134,19 @@ public final class BlueprintHeader {
     /** @return 放置原点的局部 Z（0 ≤ originZ &lt; sizeZ） */
     public long getOriginZ() {
         return originZ;
+    }
+
+    /** 捕获来源快照；未知来源由默认构造器明确表示。 */
+    public SourceManifest getSource() {
+        return source;
+    }
+
+    public SourceManifest source() {
+        return source;
+    }
+
+    public BlueprintHeader withSource(SourceManifest value) {
+        return new BlueprintHeader(id, name, sizeX, sizeY, sizeZ, originX, originY, originZ, value);
     }
 
     public long getCellCountX() {
@@ -167,12 +196,14 @@ public final class BlueprintHeader {
             && originY == that.originY
             && originZ == that.originZ
             && id.equals(that.id)
-            && name.equals(that.name);
+            && name.equals(that.name)
+            && source.equals(that.source);
     }
 
     @Override
     public int hashCode() {
         int result = 31 * id.hashCode() + name.hashCode();
+        result = 31 * result + source.hashCode();
         result = 31 * result + hashLong(sizeX);
         result = 31 * result + hashLong(sizeY);
         result = 31 * result + hashLong(sizeZ);

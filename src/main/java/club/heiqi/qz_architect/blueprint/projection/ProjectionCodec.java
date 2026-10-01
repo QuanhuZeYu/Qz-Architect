@@ -10,7 +10,9 @@ import java.nio.CharBuffer;
 import java.nio.charset.CharacterCodingException;
 import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 
 import club.heiqi.qz_architect.blueprint.placement.LayerOrder;
@@ -43,10 +45,11 @@ public final class ProjectionCodec {
 
     private static final int MAGIC = 0x515A504A; // QZPJ
     /**
-     * 唯一权威存档布局；与 wire 版本独立。v3 冻结全域层序、预算、实际供入与终结责任。
+     * 唯一权威存档布局；与 wire 版本独立。v3 冻结全域层序、预算、实际供入与终结责任；
+     * v4 追加库存转移责任段（状态、来源、键、目标代、原因与返还）。
      * 版本必须先于任何正文解析，旧版不迁移、不试读；后续状态只追加码，已有码永不重用。
      */
-    private static final int VERSION = 3;
+    private static final int VERSION = 4;
     private static final int MAX_TEXT_BYTES = 4096;
     /** NBT 二进制指纹可能长于普通文本，其长度由无符号 short 封顶。 */
     private static final int MAX_FINGERPRINT_BYTES = 65535;
@@ -120,6 +123,7 @@ public final class ProjectionCodec {
         writeText(output, projection.getClosingRecipient());
         output.writeLong(projection.getClosingRequestId());
         writeAmounts(output, projection.getClosingOpeningBalance(), "closing opening balance");
+        writeLedger(output, projection.getInventoryLedger().records());
         // 蓝图始终放最后；精确长度校验同时拒绝截断与尾随字节。
         output.writeInt(qzbp.length);
         output.write(qzbp);
@@ -138,8 +142,8 @@ public final class ProjectionCodec {
         }
         try {
             return decodeBody(input);
-        } catch (IllegalArgumentException failure) {
-            // 所有模型守卫失败都是文件损坏，统一交给存储层隔离，不能漏成半份投影。
+        } catch (IllegalArgumentException | ArithmeticException failure) {
+            // 所有模型守卫失败（含计数合计溢出）都是文件损坏，统一交给存储层隔离，不能漏成半份投影。
             throw new IOException("Invalid projection field", failure);
         }
     }
@@ -188,6 +192,7 @@ public final class ProjectionCodec {
         String closingRecipient = readText(input);
         long closingRequestId = input.readLong();
         Map<MaterialIdentity, Long> openingBalance = readAmounts(input, "closing opening balance");
+        List<SettlementRecord> ledger = readLedger(input, id);
         int qzbpLength = input.readInt();
         if (qzbpLength <= 0 || qzbpLength != input.available()) {
             throw new IOException("Projection blueprint byte length does not match the file");
@@ -210,6 +215,9 @@ public final class ProjectionCodec {
         projection.setLastRemoveRequestId(lastRemoveRequestId);
         projection.setBuildAccepted(buildAccepted);
         projection.setClosing(closingRecipient, closingRequestId, openingBalance);
+        for (SettlementRecord record : ledger) {
+            projection.getInventoryLedger().restore(record);
+        }
         validateResponsibility(projection);
         return projection;
     }
@@ -219,6 +227,10 @@ public final class ProjectionCodec {
             throw new IOException("Closing state and responsibility must be present together");
         }
         if (projection.getState() == ProjectionState.CLOSING) {
+            // 期初余额是重放之后的 B；仍有未尝试、尝试中或未入账返还时冻结的责任就不完整。
+            if (projection.getInventoryLedger().requiresReplay()) {
+                throw new IOException("Closing responsibility was frozen before inventory replay");
+            }
             for (MaterialBuffer.Entry entry : projection.getBuffer().entries()) {
                 Long opening = projection.getClosingOpeningBalance().get(entry.getKey());
                 if (opening == null || entry.getAmount() > opening.longValue()) {
@@ -260,6 +272,119 @@ public final class ProjectionCodec {
                 return ProjectionState.CLOSING;
             default:
                 throw new IOException("Unknown projection state code: " + code);
+        }
+    }
+
+    /**
+     * 库存责任段：条目数，随后每条依次为键、动作码、材料身份、来源（适配器 ID、契约、目标代）、
+     * 扣款/已交付/无效果/未知四个计数、状态码、原因、返还额与未入账返还，最后是合法返回物
+     * （存在标志；存在时为身份与每单位返回数）、返回物数额与未入账返回物。原样保存，解码逐条重验。
+     */
+    private static void writeLedger(DataOutputStream output, List<SettlementRecord> records) throws IOException {
+        if (records.size() > PersistentInventoryLedger.MAX_TRANSFERS) {
+            throw new IOException("Projection inventory ledger is too large: " + records.size());
+        }
+        output.writeInt(records.size());
+        for (SettlementRecord record : records) {
+            writeString(output, record.key().value(), PersistentInventoryLedger.MAX_KEY_BYTES);
+            output.writeByte(actionCode(record.action()));
+            writeKey(output, record.identity());
+            writeString(output, record.origin().adapterId(), PersistentInventoryLedger.MAX_ORIGIN_BYTES);
+            writeString(output, record.origin().contract(), PersistentInventoryLedger.MAX_ORIGIN_BYTES);
+            output.writeLong(record.origin().targetGeneration());
+            output.writeLong(record.chargedCount());
+            output.writeLong(record.deliveredCount());
+            output.writeLong(record.noEffectCount());
+            output.writeLong(record.unknownCount());
+            output.writeByte(settlementCode(record.state()));
+            writeString(output, record.cause(), PersistentInventoryLedger.MAX_CAUSE_BYTES);
+            output.writeLong(record.returnAmount());
+            output.writeLong(record.unclaimedReturn());
+            SettlementRecord.LegalReturn legal = record.legalReturn();
+            output.writeByte(legal.isPresent() ? 1 : 0);
+            if (legal.isPresent()) {
+                writeKey(output, legal.identity());
+                output.writeLong(legal.perUnit());
+            }
+            output.writeLong(record.legalReturnAmount());
+            output.writeLong(record.unclaimedLegalReturn());
+        }
+    }
+
+    private static List<SettlementRecord> readLedger(DataInputStream input, long projectionId) throws IOException {
+        int count = input.readInt();
+        if (count < 0 || count > PersistentInventoryLedger.MAX_TRANSFERS) {
+            throw new IOException("Projection inventory ledger size is out of range: " + count);
+        }
+        List<SettlementRecord> records = new ArrayList<SettlementRecord>(Math.min(count, 64));
+        for (int index = 0; index < count; index++) {
+            TransferKey key = TransferKey.of(readString(input, PersistentInventoryLedger.MAX_KEY_BYTES));
+            InventoryAction action = actionOf(input.readUnsignedByte());
+            MaterialIdentity identity = readKey(input);
+            SettlementRecord.Origin origin = new SettlementRecord.Origin(
+                readString(input, PersistentInventoryLedger.MAX_ORIGIN_BYTES),
+                readString(input, PersistentInventoryLedger.MAX_ORIGIN_BYTES), input.readLong());
+            long charged = input.readLong();
+            long delivered = input.readLong();
+            long noEffect = input.readLong();
+            long unknown = input.readLong();
+            SettlementState state = settlementOf(input.readUnsignedByte());
+            String cause = readString(input, PersistentInventoryLedger.MAX_CAUSE_BYTES);
+            long returnAmount = input.readLong();
+            long unclaimedReturn = input.readLong();
+            SettlementRecord.LegalReturn legal = readFlag(input, "legal return")
+                ? SettlementRecord.LegalReturn.of(readKey(input), input.readLong())
+                : SettlementRecord.LegalReturn.none();
+            long legalAmount = input.readLong();
+            long unclaimedLegal = input.readLong();
+            records.add(new SettlementRecord(projectionId, key, action, identity, origin, charged, delivered,
+                noEffect, unknown, state, cause, returnAmount, unclaimedReturn, legal, legalAmount, unclaimedLegal));
+        }
+        return records;
+    }
+
+    /** 只有 DELIVERY 会形成持久责任；码显式冻结。 */
+    private static int actionCode(InventoryAction action) throws IOException {
+        if (action == InventoryAction.DELIVERY) return 0;
+        throw new IOException("Unpersisted inventory action: " + action);
+    }
+
+    private static InventoryAction actionOf(int code) throws IOException {
+        if (code == 0) return InventoryAction.DELIVERY;
+        throw new IOException("Unknown inventory action code: " + code);
+    }
+
+    private static int settlementCode(SettlementState state) {
+        switch (state) {
+            case RESERVED:
+                return 0;
+            case ATTEMPTING:
+                return 1;
+            case SETTLING:
+                return 2;
+            case SETTLED:
+                return 3;
+            case CANCELLED:
+                return 4;
+            default:
+                throw new IllegalArgumentException("Unmapped settlement state: " + state);
+        }
+    }
+
+    private static SettlementState settlementOf(int code) throws IOException {
+        switch (code) {
+            case 0:
+                return SettlementState.RESERVED;
+            case 1:
+                return SettlementState.ATTEMPTING;
+            case 2:
+                return SettlementState.SETTLING;
+            case 3:
+                return SettlementState.SETTLED;
+            case 4:
+                return SettlementState.CANCELLED;
+            default:
+                throw new IOException("Unknown settlement state code: " + code);
         }
     }
 

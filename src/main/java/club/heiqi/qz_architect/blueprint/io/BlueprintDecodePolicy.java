@@ -26,6 +26,7 @@ public final class BlueprintDecodePolicy {
     public static final long DEFAULT_MAX_DISCRETE_YAW_STEPS = Long.MAX_VALUE;
     public static final long DEFAULT_MAX_TILE_ENTITY_PAYLOAD_BYTES = Integer.MAX_VALUE;
     public static final long DEFAULT_MAX_DECOMPRESSED_TILE_ENTITY_PAYLOAD_BYTES = Integer.MAX_VALUE;
+    public static final long DEFAULT_MAX_MANIFEST_ENTRIES = Long.MAX_VALUE;
 
     public static final long DEFAULT_MAX_COMPONENTS_PER_POSITION = Integer.MAX_VALUE;
     public static final long DEFAULT_MAX_CELL_COMPONENT_PAYLOAD_BYTES = Integer.MAX_VALUE;
@@ -42,6 +43,7 @@ public final class BlueprintDecodePolicy {
     private final long maxDiscreteYawSteps;
     private final long maxTileEntityPayloadBytes;
     private final long maxDecompressedTileEntityPayloadBytes;
+    private final long maxManifestEntries;
 
     private BlueprintDecodePolicy(Builder builder) {
         maxComponentsPerPosition = builder.maxComponentsPerPosition;
@@ -56,6 +58,7 @@ public final class BlueprintDecodePolicy {
         maxDiscreteYawSteps = builder.maxDiscreteYawSteps;
         maxTileEntityPayloadBytes = builder.maxTileEntityPayloadBytes;
         maxDecompressedTileEntityPayloadBytes = builder.maxDecompressedTileEntityPayloadBytes;
+        maxManifestEntries = builder.maxManifestEntries;
     }
 
     public static BlueprintDecodePolicy permissive() {
@@ -72,6 +75,7 @@ public final class BlueprintDecodePolicy {
             .maxCellComponentPayloadBytes(BlueprintDecodePolicy.DEFAULT_MAX_CELL_COMPONENT_PAYLOAD_BYTES)
             .maxTileEntityPayloadBytes(Long.MAX_VALUE)
             .maxDecompressedTileEntityPayloadBytes(Long.MAX_VALUE)
+            .maxManifestEntries(Long.MAX_VALUE)
             .build();
     }
 
@@ -93,6 +97,7 @@ public final class BlueprintDecodePolicy {
             .maxCellComponentPayloadBytes(BlueprintDecodePolicy.DEFAULT_MAX_CELL_COMPONENT_PAYLOAD_BYTES)
             .maxTileEntityPayloadBytes(DEFAULT_MAX_TILE_ENTITY_PAYLOAD_BYTES)
             .maxDecompressedTileEntityPayloadBytes(DEFAULT_MAX_DECOMPRESSED_TILE_ENTITY_PAYLOAD_BYTES)
+            .maxManifestEntries(DEFAULT_MAX_MANIFEST_ENTRIES)
             .build();
     }
 
@@ -105,7 +110,7 @@ public final class BlueprintDecodePolicy {
         return maxDimension + ":" + maxCellCount + ":" + maxStringBytes + ":" + maxTotalStringBytes + ":"
             + maxTotalStates + ":" + maxPropertiesPerState + ":" + maxTotalProperties + ":" + maxDiscreteYawSteps + ":"
             + maxTileEntityPayloadBytes + ":" + maxDecompressedTileEntityPayloadBytes + ":"
-            + maxComponentsPerPosition + ":" + maxCellComponentPayloadBytes;
+            + maxComponentsPerPosition + ":" + maxCellComponentPayloadBytes + ":" + maxManifestEntries;
     }
 
     public long getMaxComponentsPerPosition() { return maxComponentsPerPosition; }
@@ -167,6 +172,10 @@ public final class BlueprintDecodePolicy {
         return maxDecompressedTileEntityPayloadBytes;
     }
 
+    public long getMaxManifestEntries() {
+        return maxManifestEntries;
+    }
+
     @Override
     public boolean equals(Object other) {
         if (this == other) {
@@ -187,7 +196,8 @@ public final class BlueprintDecodePolicy {
             && maxTotalProperties == that.maxTotalProperties
             && maxDiscreteYawSteps == that.maxDiscreteYawSteps
             && maxTileEntityPayloadBytes == that.maxTileEntityPayloadBytes
-            && maxDecompressedTileEntityPayloadBytes == that.maxDecompressedTileEntityPayloadBytes;
+            && maxDecompressedTileEntityPayloadBytes == that.maxDecompressedTileEntityPayloadBytes
+            && maxManifestEntries == that.maxManifestEntries;
     }
 
     @Override
@@ -204,6 +214,7 @@ public final class BlueprintDecodePolicy {
         result = 31 * result + hashLong(maxDiscreteYawSteps);
         result = 31 * result + hashLong(maxTileEntityPayloadBytes);
         result = 31 * result + hashLong(maxDecompressedTileEntityPayloadBytes);
+        result = 31 * result + hashLong(maxManifestEntries);
         return result;
     }
 
@@ -227,6 +238,7 @@ public final class BlueprintDecodePolicy {
         private long maxDiscreteYawSteps;
         private long maxTileEntityPayloadBytes;
         private long maxDecompressedTileEntityPayloadBytes;
+        private long maxManifestEntries;
         private boolean hasMaxDimension;
         private boolean hasMaxCellCount;
         private boolean hasMaxStringBytes;
@@ -237,6 +249,7 @@ public final class BlueprintDecodePolicy {
         private boolean hasMaxDiscreteYawSteps;
         private boolean hasMaxTileEntityPayloadBytes;
         private boolean hasMaxDecompressedTileEntityPayloadBytes;
+        private boolean hasMaxManifestEntries;
 
         private Builder() {}
 
@@ -317,6 +330,13 @@ public final class BlueprintDecodePolicy {
             return this;
         }
 
+        public Builder maxManifestEntries(long value) {
+            requireUnset(hasMaxManifestEntries, "maxManifestEntries");
+            maxManifestEntries = requireNonNegative(value, "maxManifestEntries");
+            hasMaxManifestEntries = true;
+            return this;
+        }
+
         public Builder maxDecompressedTileEntityPayloadBytes(long value) {
             requireUnset(hasMaxDecompressedTileEntityPayloadBytes, "maxDecompressedTileEntityPayloadBytes");
             maxDecompressedTileEntityPayloadBytes = requireNonNegative(value, "maxDecompressedTileEntityPayloadBytes");
@@ -335,7 +355,8 @@ public final class BlueprintDecodePolicy {
                 || !hasMaxTotalProperties
                 || !hasMaxDiscreteYawSteps
                 || !hasMaxTileEntityPayloadBytes
-                || !hasMaxDecompressedTileEntityPayloadBytes) {
+                || !hasMaxDecompressedTileEntityPayloadBytes
+                || !hasMaxManifestEntries) {
                 throw new IllegalStateException("All blueprint decode limits must be explicitly set");
             }
             return new BlueprintDecodePolicy(this);

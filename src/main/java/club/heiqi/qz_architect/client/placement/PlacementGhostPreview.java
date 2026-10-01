@@ -1,7 +1,10 @@
 package club.heiqi.qz_architect.client.placement;
 
+import club.heiqi.qz_architect.blueprint.ghost.TargetRenderState;
+
 import java.util.ArrayDeque;
 import java.util.BitSet;
+import java.util.Arrays;
 import java.util.Queue;
 
 import club.heiqi.qz_architect.QzArchitect;
@@ -43,9 +46,12 @@ public final class PlacementGhostPreview {
     /** 模型解析走扩展点：内置原版形状适配是兜底贡献者，插件按内容 ID 注册即可优先命中。 */
     private final club.heiqi.qz_architect.blueprint.ghost.GhostModelResolver resolver;
     private final DirectGlGhostBackend backend;
+    /** 可选的服务端逐格事实；绑定后扫描器不再读取 WorldClient 判定匹配。 */
+    private ProjectionTargetView authoritativeView;
     private final BitSet[] occupied;
     private final BitSet[] unknown;
     private final boolean[] conflictDirty;
+    private final BitSet[] modeledPositions;
     private final boolean[] conflictQueued;
     private final int[] unsupportedCounts;
     /** 每 cell 的占用/未知计数（与 BitSet 同步维护，避免每帧遍历 4096 位）。 */
@@ -74,6 +80,7 @@ public final class PlacementGhostPreview {
         compiler = new CellGhostMeshCompiler(blueprint);
         ranges = ScopedCellRanges.of(session.scope(), header);
         int count = Math.toIntExact(header.getCellCount());
+        modeledPositions = new BitSet[count];
         backend = new DirectGlGhostBackend(count);
         occupied = new BitSet[count];
         unknown = new BitSet[count];
@@ -94,6 +101,49 @@ public final class PlacementGhostPreview {
         return session == candidate && blueprint == candidate.getBlueprint();
     }
 
+    public void setAuthoritativeTargetView(ProjectionTargetView view) {
+        if (view != null && !session.acceptsProjectionTarget(view)) {
+            throw new IllegalArgumentException("Target view does not cover the placement session");
+        }
+        if (authoritativeView == view) { return; }
+        authoritativeView = view;
+        invalidateModels();
+        nextScanCell = 0;
+        conflictGeneration++;
+        if (conflictGeneration == 0L) { conflictGeneration = 1L; }
+        conflictQueue.clear();
+        reportedScanFailures.clear();
+        totalUnsupported = 0;
+        for (int cell = 0; cell < conflictQueued.length; cell++) {
+            conflictDirty[cell] = false;
+            conflictQueued[cell] = false;
+        }
+        initializeUnknown();
+    }
+
+    public ProjectionTargetView getAuthoritativeTargetView() {
+        return authoritativeView;
+    }
+
+    /** 模型尚未编译到的 MISSING 格仍由 renderer 以 marker 保持可见。 */
+    public boolean hasCompiledModelAt(int worldX, int worldY, int worldZ) {
+        long localX = (long) worldX - originX;
+        long localY = (long) worldY - originY;
+        long localZ = (long) worldZ - originZ;
+        if (localX < 0L || localY < 0L || localZ < 0L
+            || localX >= header.getSizeX() || localY >= header.getSizeY() || localZ >= header.getSizeZ()) {
+            return false;
+        }
+        int cellX = (int) (localX / CubicCell.EDGE);
+        int cellY = (int) (localY / CubicCell.EDGE);
+        int cellZ = (int) (localZ / CubicCell.EDGE);
+        int cell = (int) ((cellY * header.getCellCountZ() + cellZ) * header.getCellCountX() + cellX);
+        int localIndex = CubicCell.localIndex((int) (localX % CubicCell.EDGE),
+            (int) (localY % CubicCell.EDGE), (int) (localZ % CubicCell.EDGE));
+        return cell < nextModelCell && ranges.range(cell) != null && modeledPositions[cell] != null
+            && modeledPositions[cell].get(localIndex);
+    }
+
     public void scanNextCell(WorldClient world) {
         syncOrigin();
         syncScope();
@@ -107,7 +157,9 @@ public final class PlacementGhostPreview {
             int cellY = originY + (int) header.getCellY(cellIndex) * CubicCell.EDGE;
             int cellZ = originZ + (int) header.getCellZ(cellIndex) * CubicCell.EDGE;
             try {
-                if (!chunksLoaded(
+                if (authoritativeView != null) {
+                    scanAuthoritative(nextUnknown, cellX, cellY, cellZ, range);
+                } else if (!chunksLoaded(
                     world, cellX + range.minX(), cellZ + range.minZ(), range.widthX(), range.widthZ())) {
                     fill(nextUnknown, range);
                 } else {
@@ -200,9 +252,14 @@ public final class PlacementGhostPreview {
         if (nextModelCell < occupied.length) {
             int cell = nextModelCell++;
             CellRange range = ranges.range(cell);
-            Result result = compiler.compile(cell, resolver, range);
+            BitSet authoritativeModelMask = authoritativeView == null
+                ? null : missingModelMask(cell, range);
+            Result result = authoritativeModelMask == null
+                ? compiler.compile(cell, resolver, range)
+                : compiler.compile(cell, resolver, range, authoritativeModelMask);
             GhostMesh diagnostic = VoxelSurfaceMesher.mesh(result.getUnsupported(), result.getRange(), 0xFF26D9, 1.0F);
             backend.compileModel(cell, result.getMesh(), diagnostic, modelGeneration);
+            modeledPositions[cell] = result.getModeledPositions();
             totalUnsupported -= unsupportedCounts[cell];
             unsupportedCounts[cell] = result.getUnsupportedCount();
             totalUnsupported += unsupportedCounts[cell];
@@ -229,6 +286,7 @@ public final class PlacementGhostPreview {
             modelGeneration = 1L;
         }
         nextModelCell = 0;
+        Arrays.fill(modeledPositions, null);
     }
 
     public void dispose() {
@@ -243,6 +301,39 @@ public final class PlacementGhostPreview {
      */
     public PlacementGhostStats stats() {
         return new PlacementGhostStats(ranges.volume(), totalOccupied, totalUnknown, totalUnsupported);
+    }
+
+    private void scanAuthoritative(BitSet unknownMask, int cellX, int cellY, int cellZ, CellRange range) {
+        for (int y = range.minY(); y < range.maxY(); y++) {
+            for (int z = range.minZ(); z < range.maxZ(); z++) {
+                for (int x = range.minX(); x < range.maxX(); x++) {
+                    TargetRenderState state = authoritativeView.stateAtWorld(cellX + x, cellY + y, cellZ + z);
+                    if (state == TargetRenderState.UNOBSERVED
+                        || state == TargetRenderState.CONTENT_PENDING
+                        || state == TargetRenderState.UNSUPPORTED) {
+                        unknownMask.set(CubicCell.localIndex(x, y, z));
+                    }
+                }
+            }
+        }
+    }
+
+    private BitSet missingModelMask(int cell, CellRange range) {
+        int cellX = originX + (int) header.getCellX(cell) * CubicCell.EDGE;
+        int cellY = originY + (int) header.getCellY(cell) * CubicCell.EDGE;
+        int cellZ = originZ + (int) header.getCellZ(cell) * CubicCell.EDGE;
+        BitSet mask = new BitSet(CubicCell.VOLUME);
+        for (int y = range.minY(); y < range.maxY(); y++) {
+            for (int z = range.minZ(); z < range.maxZ(); z++) {
+                for (int x = range.minX(); x < range.maxX(); x++) {
+                    TargetRenderState state = authoritativeView.stateAtWorld(cellX + x, cellY + y, cellZ + z);
+                    if (state == TargetRenderState.MISSING) {
+                        mask.set(CubicCell.localIndex(x, y, z));
+                    }
+                }
+            }
+        }
+        return mask;
     }
 
     private void compileConflict(int cell) {

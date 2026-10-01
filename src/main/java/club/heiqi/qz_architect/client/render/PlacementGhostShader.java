@@ -9,6 +9,7 @@ import java.nio.charset.StandardCharsets;
 import org.lwjgl.opengl.GL11;
 import org.lwjgl.opengl.GL20;
 
+import club.heiqi.qz_architect.blueprint.ghost.TargetRenderState;
 import cpw.mods.fml.relauncher.Side;
 import cpw.mods.fml.relauncher.SideOnly;
 import net.minecraft.client.resources.IResource;
@@ -32,6 +33,7 @@ public final class PlacementGhostShader {
     private final int scanBand;
     private final int scanStrength;
     private final int stateTint;
+    private final int globalOpacity;
     private final int scanColor;
     private Throwable failure;
     private boolean disabled;
@@ -46,6 +48,7 @@ public final class PlacementGhostShader {
         int scanBand,
         int scanStrength,
         int stateTint,
+        int globalOpacity,
         int scanColor) {
         this.program = program;
         this.atlas = atlas;
@@ -55,11 +58,12 @@ public final class PlacementGhostShader {
         this.scanBand = scanBand;
         this.scanStrength = scanStrength;
         this.stateTint = stateTint;
+        this.globalOpacity = globalOpacity;
         this.scanColor = scanColor;
     }
 
     private PlacementGhostShader(Throwable failure) {
-        this(0, -1, -1, -1, -1, -1, -1, -1, -1);
+        this(0, -1, -1, -1, -1, -1, -1, -1, -1, -1);
         this.failure = failure;
     }
 
@@ -94,6 +98,7 @@ public final class PlacementGhostShader {
                 requireUniform(program, "uScanBand"),
                 requireUniform(program, "uScanStrength"),
                 requireUniform(program, "uStateTint"),
+                requireUniform(program, "uGlobalOpacity"),
                 requireUniform(program, "uScanColor"));
             GL20.glDeleteShader(vertexShader);
             GL20.glDeleteShader(fragmentShader);
@@ -165,8 +170,37 @@ public final class PlacementGhostShader {
         if (isUsable()) GL20.glUniform4f(stateTint, red, green, blue, alpha);
     }
 
+    public void setGlobalOpacity(float opacity) {
+        if (isUsable()) GL20.glUniform1f(globalOpacity, opacity);
+    }
+
     public void setScanColor(float red, float green, float blue, float alpha) {
         if (isUsable()) GL20.glUniform4f(scanColor, red, green, blue, alpha);
+    }
+
+    /** 根据权威逐格分类设置统一 tint；模型/marker 后端仍可在 shader 失败时降级。 */
+    public void setTargetState(TargetRenderState state) {
+        if (state == null) { return; }
+        switch (state) {
+            case MISSING:
+                setStateTint(1.0F, 0.42F, 0.18F, 0.78F);
+                break;
+            case CONTENT_PENDING:
+                setStateTint(0.30F, 0.82F, 1.0F, 0.64F);
+                break;
+            case UNOBSERVED:
+                setStateTint(1.0F, 0.88F, 0.28F, 0.52F);
+                break;
+            case UNSUPPORTED:
+                setStateTint(0.92F, 0.32F, 1.0F, 0.72F);
+                break;
+            case SATISFIED:
+            case IGNORED:
+                setStateTint(0.0F, 0.0F, 0.0F, 0.0F);
+                break;
+            default:
+                throw new IllegalStateException("Unknown target render state");
+        }
     }
 
     /** 禁用当前 program，让 renderer 在本帧改用 fixed-function。 */

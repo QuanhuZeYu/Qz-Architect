@@ -5,6 +5,7 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotEquals;
 import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
@@ -75,7 +76,7 @@ import sun.misc.Unsafe;
  * 再通过字段偏移注入 {@code worldObj}/{@code dimension}/{@code isDead}/{@code mcServer}/{@code provider}/
  * {@code playerEntityList}。于是真实生产类 {@code submit}/ {@code environmentFor} 被原样执行；成功路径注册的是
  * <b>生产内置适配器</b> {@code VanillaWorldCaptureAdapter}，世界读取链（{@code MinecraftWorldCaptureSource} →
- * {@code LegacyBlockStateAdapter.read} → 空壳的 {@code isAirBlock}）因此真的被走到，那四个覆写不是死代码。</p>
+ * {@code MinecraftContentRules.capture} → 空壳的 {@code getBlock}）因此真的被走到。</p>
  *
  * <p><b>边界（如实声明）</b>：空壳世界一律回答「空气 / 无 TE」，因此不校验真实方块与 TE 的采集口径，
  * 也不覆盖真实注册表里「第三方先于内置被询问」的顺序（那条由 {@code BlueprintCaptureAdaptersTest} 覆盖）；
@@ -104,6 +105,42 @@ public class CapturePlatformWiringTest {
             java.util.concurrent.locks.LockSupport.parkNanos(1_000_000L);
         } while (System.nanoTime() < deadline);
         assertNull("停机资源必须在测试期限内收敛", manager.scheduledJob());
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void emptyRegistryStillAdvancesObservationHeartbeat() throws Exception {
+        ServerProjectionRegistry registry = ServerProjectionRegistry.getInstance();
+        Field singleton = null;
+        for (Field field : MinecraftServer.class.getDeclaredFields()) {
+            if (java.lang.reflect.Modifier.isStatic(field.getModifiers()) && field.getType() == MinecraftServer.class) { singleton = field; break; }
+        }
+        assertNotNull("原生 server 单例端口必须存在", singleton);
+        singleton.setAccessible(true);
+        Object previousServer = singleton.get(null);
+        Field projectionField = ServerProjectionRegistry.class.getDeclaredField("projections");
+        projectionField.setAccessible(true);
+        java.util.Map<Object, Object> projections = (java.util.Map<Object, Object>) projectionField.get(registry);
+        java.util.Map<Object, Object> previousProjections = new java.util.LinkedHashMap<Object, Object>(projections);
+        Field tickField = ServerProjectionRegistry.class.getDeclaredField("observationTick");
+        tickField.setAccessible(true);
+        long previousTick = tickField.getLong(registry);
+        java.lang.reflect.Method advance = ServerProjectionRegistry.class.getDeclaredMethod("advanceObservation");
+        advance.setAccessible(true);
+        try {
+            ShellServer server = server(true, "Tester");
+            singleton.set(null, server);
+            assertSame(server, MinecraftServer.getServer());
+            projections.clear();
+            for (int tick = 0; tick < ServerProjectionRegistry.PROGRESS_TICKS_PER_FRAME; tick++) { advance.invoke(registry); }
+            assertEquals("空表也要驱动授权清单心跳，不能保留已撤销的旧观察",
+                previousTick + ServerProjectionRegistry.PROGRESS_TICKS_PER_FRAME, tickField.getLong(registry));
+        } finally {
+            singleton.set(null, previousServer);
+            projections.clear();
+            projections.putAll(previousProjections);
+            tickField.setLong(registry, previousTick);
+        }
     }
 
     @After
@@ -515,7 +552,11 @@ public class CapturePlatformWiringTest {
             assertEquals("受理即落一份片存储临时件", 1, shardTempFiles(player));
 
             cancelled.set(true);
-            driveTick(manager, tick(TickEvent.Phase.START));
+            // 片租约关闭由 worker 异步完成；单 tick 加固定休眠不是资源已收敛的事实。
+            long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(5L);
+            do { driveTick(manager, tick(TickEvent.Phase.START)); }
+            while (manager.scheduledJob() != null && System.nanoTime() < deadline);
+            assertNull("取消责任必须在测试期限内收敛", manager.scheduledJob());
 
             assertEquals("取消仍是静默结束（本批口径）", 0, recorder.calls);
             assertEquals("取消必须回收片存储临时件", 0, shardTempFiles(player));

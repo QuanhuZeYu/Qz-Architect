@@ -64,6 +64,7 @@ public class ServerPlacementConfigTest {
         "  maxDiscreteYawSteps: 64",
         "  maxTileEntityPayloadBytes: 1048576",
         "  maxDecompressedTileEntityPayloadBytes: 4194304",
+        "  maxManifestEntries: 17",
         "") + "\n";
 
     @After
@@ -83,6 +84,7 @@ public class ServerPlacementConfigTest {
         assertEquals(64, ServerPlacementConfig.getCellsPerShard());
         assertEquals(Integer.MAX_VALUE, ServerPlacementConfig.getMaxTileEntityPayloadBytes());
         assertEquals(Integer.MAX_VALUE, ServerPlacementConfig.getMaxDecompressedTileEntityPayloadBytes());
+        assertEquals(Long.MAX_VALUE, ServerPlacementConfig.getMaxManifestEntries());
         assertEquals(BlueprintDecodePolicy.defaultPolicy(), ServerPlacementConfig.decodePolicy());
         // exceedsMaxQzbpBytes 的「为真」路径在默认下不可达（形参是 int、上限也是 int 域），收紧运行态的
         // 验证放在 c 用例——本用例是 @FixMethodOrder 的第一条，此时配置层还没 bootstrap，cannot 用它。
@@ -114,6 +116,9 @@ public class ServerPlacementConfigTest {
         assertEquals(16777216, ServerPlacementConfig.getMaxQzbpBytes());
         assertEquals(512, ServerPlacementConfig.getMaxNbtDepth());
         assertEquals(131072L, ServerPlacementConfig.decodePolicy().getMaxStringBytes());
+        assertEquals(17L, QzArchitectConfigBootstrap.longValue(QzArchitectConfigSchema.MAX_MANIFEST_ENTRIES).longValue());
+        assertEquals(17L, ServerPlacementConfig.getMaxManifestEntries());
+        assertEquals(17L, ServerPlacementConfig.decodePolicy().getMaxManifestEntries());
 
         assertTrue("整表保存必须成功", manager.save(manager.openDraft()).isSuccess());
         String saved = new String(Files.readAllBytes(yaml.toPath()), StandardCharsets.UTF_8);
@@ -384,6 +389,7 @@ public class ServerPlacementConfigTest {
     private static void writeBackStringBytes(ConfigManager manager) {
         DraftBuffer draft = manager.openDraft();
         draft.setDraft(QzArchitectConfigSchema.path(QzArchitectConfigSchema.MAX_STRING_BYTES), Long.valueOf(65536L));
+        draft.setDraft(QzArchitectConfigSchema.path(QzArchitectConfigSchema.MAX_MANIFEST_ENTRIES), Long.valueOf(Long.MAX_VALUE));
         assertTrue(manager.save(draft).isSuccess());
         ServerPlacementConfig.reload();
         assertEquals(65536L, ServerPlacementConfig.decodePolicy().getMaxStringBytes());

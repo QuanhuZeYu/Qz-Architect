@@ -8,11 +8,21 @@ import java.nio.CharBuffer;
 import java.nio.charset.CharacterCodingException;
 import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.LinkedHashMap;
 import java.util.Objects;
 import java.util.Set;
+import java.util.TreeMap;
 
+import club.heiqi.qz_architect.blueprint.capture.CaptureCell;
+import club.heiqi.qz_architect.blueprint.capture.CaptureCompleteness;
+import club.heiqi.qz_architect.blueprint.capture.CaptureIgnoreReason;
 import club.heiqi.qz_architect.blueprint.model.Blueprint;
+import club.heiqi.qz_architect.blueprint.model.BlueprintContent;
 import club.heiqi.qz_architect.blueprint.model.BlueprintHeader;
 import club.heiqi.qz_architect.blueprint.model.BlueprintState;
 import club.heiqi.qz_architect.blueprint.model.ContentId;
@@ -21,21 +31,21 @@ import club.heiqi.qz_architect.blueprint.model.PaletteIdVolume;
 import club.heiqi.qz_architect.blueprint.model.StateValue;
 import club.heiqi.qz_architect.blueprint.model.SchemaRef;
 import club.heiqi.qz_architect.blueprint.model.ComponentData;
+import club.heiqi.qz_architect.blueprint.model.EnvironmentManifest;
+import club.heiqi.qz_architect.blueprint.model.SourceManifest;
 
-/** Deterministic object and streaming codec for the current QZBP v3 wire. */
+/** QZBP v3 的确定性对象与流式编解码器；所有读取路径共享同一 header/cell 语义。 */
 public final class QzbpBinaryCodec {
 
     private static final byte[] MAGIC = { 'Q', 'Z', 'B', 'P' };
     /**
      * 当前格式版本。
      *
-     * <p><b>为什么升到 3</b>：header 增加了放置原点三个字段（{@code originX/Y/Z}，各以
-     * {@link VarInts#readVarUInt63} / {@link VarInts#writeVarUInt63} 的<b>无符号</b> LEB128 承载，
-     * 值取「局部坐标 + 1」以避开 0；解码端减 1 并把域校验交给
-     * {@link club.heiqi.qz_architect.blueprint.model.BlueprintHeader}）。实验阶段不背兼容包袱
-     * （Qz-Architect AGENTS.md）：<b>不提供 v1/v2 解码入口</b>——旧件读到版本 2 时明确报
-     * 「不支持的格式版本」，而不是猜一个原点出来。原点是「蓝图自身的锚点」，缺失时按 AABB min
-     * 解释虽可行，但那会让同一个文件在不同版本下产生不同的放置锚点，属静默行为分叉，故拒绝。</p>
+     * <p><b>v3 变更</b>：header 增加放置原点 {@code originX/Y/Z}，并在同一 header 中保存
+     * {@link SourceManifest}；捕获 cell 还保留 {@code UNOBSERVED}、{@code IGNORED} 和未知载荷的原始语义。
+     * 原点使用 {@link VarInts#readVarUInt63} / {@link VarInts#writeVarUInt63} 的无符号 LEB128 承载，
+     * 值取「局部坐标 + 1」以避开 0，解码端减 1 后由 {@link BlueprintHeader} 校验。
+     * 实验阶段不提供 v1/v2 解码入口；旧件读到其它版本时明确拒绝，避免静默解释分叉。</p>
      */
     private static final long FORMAT_VERSION = 3;
 
@@ -68,7 +78,7 @@ public final class QzbpBinaryCodec {
         Objects.requireNonNull(source, "source");
         Objects.requireNonNull(output, "output");
 
-        writeHeader(output, header);
+        writeHeader(output, header, policy);
         for (long cellIndex = 0; cellIndex < header.getCellCount(); cellIndex++) {
             CubicCell cell = source.get(cellIndex);
             if (cell == null) {
@@ -79,7 +89,8 @@ public final class QzbpBinaryCodec {
         }
     }
 
-    private static void writeHeader(OutputStream output, BlueprintHeader header) throws IOException {
+    private static void writeHeader(OutputStream output, BlueprintHeader header, BlueprintDecodePolicy policy)
+        throws IOException {
         output.write(MAGIC);
         VarInts.writeVarUInt63(output, FORMAT_VERSION);
         writeString(output, header.getId().toString());
@@ -91,12 +102,15 @@ public final class QzbpBinaryCodec {
         VarInts.writeVarUInt63(output, header.getOriginX() + 1L);
         VarInts.writeVarUInt63(output, header.getOriginY() + 1L);
         VarInts.writeVarUInt63(output, header.getOriginZ() + 1L);
+        writeSourceManifest(output, header.getSource(), policy);
     }
 
-    public static void writeLatestHeader(BlueprintHeader header, OutputStream output) throws IOException {
+    public static void writeLatestHeader(BlueprintHeader header, OutputStream output,
+        BlueprintDecodePolicy policy) throws IOException {
         Objects.requireNonNull(header, "header");
         Objects.requireNonNull(output, "output");
-        writeHeader(output, header);
+        Objects.requireNonNull(policy, "policy");
+        writeHeader(output, header, policy);
     }
 
     public static void writeLatestCell(BlueprintHeader header, long cellIndex, CubicCell cell, OutputStream output)
@@ -154,9 +168,10 @@ public final class QzbpBinaryCodec {
         long originX = readOrigin(input, "originX");
         long originY = readOrigin(input, "originY");
         long originZ = readOrigin(input, "originZ");
+        SourceManifest source = readSourceManifest(input, context);
 
         try {
-            return new BlueprintHeader(id, name, sizeX, sizeY, sizeZ, originX, originY, originZ);
+            return new BlueprintHeader(id, name, sizeX, sizeY, sizeZ, originX, originY, originZ, source);
         } catch (IllegalArgumentException exception) {
             throw new BlueprintFormatException("Invalid QZBP blueprint header", exception);
         }
@@ -223,6 +238,99 @@ public final class QzbpBinaryCodec {
                 VarInts.writeVarUInt63(output, data.size());
                 output.write(data.getPayload());
             }
+        }
+        VarInts.writeVarUInt63(output, cell.getCapturePositionCount());
+        // 捕获记录与 TE 组件共享同一份 cell 级载荷预算，与解码侧的单一累加器同源：
+        // 否则写侧每份捕获内容各自重置，解出同一份文件会因累计超限而失败。
+        long[] nestedComponentBytes = new long[] { componentBytes };
+        for (int entry = 0; entry < cell.getCapturePositionCount(); entry++) {
+            CaptureCell capture = cell.getCaptureByEntry(entry);
+            VarInts.writeVarUInt63(output, capture.localIndex());
+            writeCaptureCell(output, capture, policy, nestedComponentBytes);
+        }
+    }
+
+    private static void writeCaptureCell(OutputStream output, CaptureCell capture, BlueprintDecodePolicy policy,
+        long[] componentBytes) throws IOException {
+        switch (capture.kind()) {
+            case UNOBSERVED:
+                output.write(1);
+                writeString(output, capture.cause());
+                return;
+            case IGNORED:
+                output.write(2);
+                writeCaptureIgnoreReason(output, capture.reason(), policy, 0, componentBytes);
+                return;
+            case OBSERVED:
+                output.write(3);
+                writeBlueprintContent(output, capture.content(), policy, 0, componentBytes);
+                return;
+            default:
+                throw new AssertionError(capture.kind());
+        }
+    }
+
+    private static void writeCaptureIgnoreReason(OutputStream output, CaptureIgnoreReason reason,
+        BlueprintDecodePolicy policy, int depth, long[] componentBytes) throws IOException {
+        if (depth > 8) throw new BlueprintFormatException("Capture reason nesting exceeds the wire limit");
+        VarInts.writeVarUInt63(output, reasonKindCode(reason.kind()));
+        writeString(output, reason.cause());
+        BlueprintContent original = reason.originalContent();
+        output.write(original == null ? 0 : 1);
+        if (original != null) writeBlueprintContent(output, original, policy, depth + 1, componentBytes);
+    }
+
+    private static void writeBlueprintContent(OutputStream output, BlueprintContent content,
+        BlueprintDecodePolicy policy, int depth, long[] componentBytes) throws IOException {
+        if (depth > 8) throw new BlueprintFormatException("Capture content nesting exceeds the wire limit");
+        int kind = content.getKind() == BlueprintContent.Kind.EMPTY ? 1
+            : content.getKind() == BlueprintContent.Kind.CONTENT ? 2 : 3;
+        output.write(kind);
+        writeSourceManifest(output, content.getSource(), policy);
+        writeCompleteness(output, content.getCompleteness());
+        if (content.getKind() == BlueprintContent.Kind.UNKNOWN) {
+            writeCaptureIgnoreReason(output, content.getReason(), policy, depth + 1, componentBytes);
+            return;
+        }
+        if (content.getKind() == BlueprintContent.Kind.CONTENT) {
+            writeState(output, content.getState());
+        }
+        ComponentData[] values = content.getComponents();
+        policy.requireComponentCount(values.length);
+        VarInts.writeVarUInt63(output, values.length);
+        for (ComponentData value : values) {
+            if (value.size() > policy.getMaxTileEntityPayloadBytes()) {
+                throw new BlueprintTooLargeException("Nested component payload byte length exceeds encode policy");
+            }
+            componentBytes[0] = policy.consumeCellComponentPayloadBytes(componentBytes[0], value.size());
+            writeComponent(output, value);
+        }
+    }
+
+    private static void writeCompleteness(OutputStream output, CaptureCompleteness completeness) throws IOException {
+        VarInts.writeVarUInt63(output, completeness.getTotal());
+        VarInts.writeVarUInt63(output, completeness.getObserved());
+        VarInts.writeVarUInt63(output, completeness.getUnobserved());
+        VarInts.writeVarUInt63(output, completeness.getIgnored());
+    }
+
+    private static void writeComponent(OutputStream output, ComponentData data) throws IOException {
+        writeString(output, data.getId().toString());
+        writeString(output, data.getSchema().getFormatId().toString());
+        VarInts.writeVarUInt63(output, data.getSchema().getVersion());
+        output.write(data.getSourceFormat() == null ? 0 : 1);
+        if (data.getSourceFormat() != null) writeString(output, data.getSourceFormat());
+        VarInts.writeVarUInt63(output, data.size());
+        output.write(data.getPayload());
+    }
+
+    private static long reasonKindCode(CaptureIgnoreReason.Kind kind) {
+        switch (kind) {
+            case UNKNOWN_SCHEMA: return 1L;
+            case UNDETERMINED_FLUID: return 2L;
+            case UNSUPPORTED: return 3L;
+            case READ_FAILURE: return 4L;
+            default: throw new AssertionError(kind);
         }
     }
 
@@ -381,11 +489,143 @@ public final class QzbpBinaryCodec {
             previousIndex = localIndex;
         }
 
+        long captureCountValue = VarInts.readVarUInt63(input);
+        if (captureCountValue > CubicCell.VOLUME) {
+            throw new BlueprintFormatException("CubicCell capture record count exceeds its slot count");
+        }
+        int captureCount = (int) captureCountValue;
+        CaptureCell[] captureCells = new CaptureCell[captureCount];
+        long previousCaptureIndex = -1L;
+        long[] nestedComponentBytes = new long[] { componentBytes };
+        for (int entry = 0; entry < captureCount; entry++) {
+            long localIndex = VarInts.readVarUInt63(input);
+            if (localIndex >= CubicCell.VOLUME || localIndex <= previousCaptureIndex) {
+                throw new BlueprintFormatException("Capture local indices are not strictly increasing");
+            }
+            int kind = readRequired(input, "capture cell kind");
+            try {
+                if (kind == 1) {
+                    captureCells[entry] = CaptureCell.unobserved(localIndex, readString(input, context));
+                } else if (kind == 2) {
+                    captureCells[entry] = CaptureCell.ignored(localIndex,
+                        readCaptureIgnoreReason(input, context, nestedComponentBytes, 0));
+                } else if (kind == 3) {
+                    captureCells[entry] = CaptureCell.observed(localIndex,
+                        readBlueprintContent(input, context, nestedComponentBytes, 0));
+                } else {
+                    throw new BlueprintFormatException("Unknown capture cell kind: " + kind);
+                }
+            } catch (IllegalArgumentException exception) {
+                throw new BlueprintFormatException("Invalid capture cell", exception);
+            }
+            previousCaptureIndex = localIndex;
+        }
+
         try {
-            return new CubicCell(palette, ids.freeze(), tileEntityIndices, components);
+            return new CubicCell(palette, ids.freeze(), tileEntityIndices, components, captureCells);
         } catch (IllegalArgumentException exception) {
             throw new BlueprintFormatException("Invalid canonical CubicCell", exception);
         }
+    }
+
+    private static CaptureIgnoreReason readCaptureIgnoreReason(InputStream input, DecodeContext context,
+        long[] componentBytes, int depth) throws IOException {
+        if (depth > 8) throw new BlueprintFormatException("Capture reason nesting exceeds the wire limit");
+        CaptureIgnoreReason.Kind kind = reasonKind(VarInts.readVarUInt63(input));
+        String cause = readString(input, context);
+        int hasOriginal = readRequired(input, "capture original content flag");
+        if (hasOriginal != 0 && hasOriginal != 1) {
+            throw new BlueprintFormatException("Capture original content flag must be zero or one");
+        }
+        BlueprintContent original = hasOriginal == 1
+            ? readBlueprintContent(input, context, componentBytes, depth + 1) : null;
+        try {
+            switch (kind) {
+                case UNKNOWN_SCHEMA: return CaptureIgnoreReason.unknownSchema(original, cause);
+                case UNDETERMINED_FLUID: return CaptureIgnoreReason.undeterminedFluid(original, cause);
+                case UNSUPPORTED: return CaptureIgnoreReason.unsupported(original, cause);
+                case READ_FAILURE:
+                    if (original != null) throw new BlueprintFormatException("READ_FAILURE cannot carry original content");
+                    return CaptureIgnoreReason.readFailure(cause);
+                default: throw new AssertionError(kind);
+            }
+        } catch (IllegalArgumentException exception) {
+            throw new BlueprintFormatException("Invalid capture ignore reason", exception);
+        }
+    }
+
+    private static CaptureIgnoreReason.Kind reasonKind(long code) throws BlueprintFormatException {
+        if (code < 1L || code > 4L) {
+            throw new BlueprintFormatException("Unknown capture ignore reason: " + code);
+        }
+        switch ((int) code) {
+            case 1: return CaptureIgnoreReason.Kind.UNKNOWN_SCHEMA;
+            case 2: return CaptureIgnoreReason.Kind.UNDETERMINED_FLUID;
+            case 3: return CaptureIgnoreReason.Kind.UNSUPPORTED;
+            case 4: return CaptureIgnoreReason.Kind.READ_FAILURE;
+            default: throw new BlueprintFormatException("Unknown capture ignore reason: " + code);
+        }
+    }
+
+    private static BlueprintContent readBlueprintContent(InputStream input, DecodeContext context,
+        long[] componentBytes, int depth) throws IOException {
+        if (depth > 8) throw new BlueprintFormatException("Capture content nesting exceeds the wire limit");
+        int kind = readRequired(input, "blueprint content kind");
+        SourceManifest source = readSourceManifest(input, context);
+        long total = VarInts.readVarUInt63(input);
+        long observed = VarInts.readVarUInt63(input);
+        long unobserved = VarInts.readVarUInt63(input);
+        long ignored = VarInts.readVarUInt63(input);
+        CaptureCompleteness completeness;
+        try {
+            completeness = CaptureCompleteness.partial(total, observed, unobserved, ignored);
+        } catch (IllegalArgumentException exception) {
+            throw new BlueprintFormatException("Invalid capture completeness", exception);
+        }
+        try {
+            if (kind == 3) {
+                CaptureIgnoreReason reason = readCaptureIgnoreReason(input, context, componentBytes, depth + 1);
+                return BlueprintContent.unknown(source, reason, completeness);
+            }
+            if (kind != 1 && kind != 2) throw new BlueprintFormatException("Unknown blueprint content kind: " + kind);
+            BlueprintState state = kind == 1 ? BlueprintState.empty() : readState(input, context);
+            long componentCountValue = VarInts.readVarUInt63(input);
+            context.policy.requireComponentCount(componentCountValue);
+            if (componentCountValue > Integer.MAX_VALUE) throw new BlueprintFormatException("Content component count overflow");
+            int componentCount = (int) componentCountValue;
+            Map<ContentId, ComponentData> values = new LinkedHashMap<ContentId, ComponentData>();
+            ContentId previous = null;
+            for (int index = 0; index < componentCount; index++) {
+                ComponentData component = readComponent(input, context, componentBytes);
+                if (previous != null && previous.compareTo(component.getId()) >= 0) {
+                    throw new BlueprintFormatException("Content component IDs must be strictly increasing");
+                }
+                if (values.put(component.getId(), component) != null) {
+                    throw new BlueprintFormatException("Content contains duplicate component identity");
+                }
+                previous = component.getId();
+            }
+            return BlueprintContent.state(state, values, source, completeness);
+        } catch (IllegalArgumentException exception) {
+            throw new BlueprintFormatException("Invalid blueprint content", exception);
+        }
+    }
+
+    private static ComponentData readComponent(InputStream input, DecodeContext context, long[] componentBytes)
+        throws IOException {
+        ContentId id = parseContentId(readString(input, context), "nested component ContentId");
+        ContentId format = parseContentId(readString(input, context), "nested component schema ContentId");
+        long version = VarInts.readVarUInt63(input);
+        if (version > Integer.MAX_VALUE) throw new BlueprintFormatException("Nested component schema version overflow");
+        int hasSource = readRequired(input, "nested component source format flag");
+        if (hasSource != 0 && hasSource != 1) throw new BlueprintFormatException("Invalid nested component source format flag");
+        String source = hasSource == 1 ? readString(input, context) : null;
+        long payloadLength = VarInts.readVarUInt63(input);
+        if (payloadLength > Integer.MAX_VALUE) throw new BlueprintFormatException("Nested component payload overflow");
+        context.requireTileEntityPayloadBytes(payloadLength);
+        componentBytes[0] = context.policy.consumeCellComponentPayloadBytes(componentBytes[0], payloadLength);
+        return new ComponentData(id, new SchemaRef(format, (int) version), source,
+            readBytes(input, (int) payloadLength, "nested component payload"));
     }
 
     private static BlueprintState readState(InputStream input, DecodeContext context) throws IOException {
@@ -462,6 +702,134 @@ public final class QzbpBinaryCodec {
             }
         } catch (IllegalArgumentException exception) {
             throw new BlueprintFormatException("Invalid state value payload", exception);
+        }
+    }
+
+    /** 写侧与解码侧同点的清单限额：超限必须在本地报错，而不是产出上传后才被拒绝的文件。 */
+    private static void requireManifestEntries(BlueprintDecodePolicy policy, long count, String what)
+        throws BlueprintTooLargeException {
+        if (count > policy.getMaxManifestEntries()) {
+            throw new BlueprintTooLargeException(what + " exceeds encode policy");
+        }
+    }
+
+    private static void writeSourceManifest(OutputStream output, SourceManifest source,
+        BlueprintDecodePolicy policy) throws IOException {
+        Objects.requireNonNull(source, "source");
+        VarInts.writeVarUInt63(output, sourceOriginCode(source.getOrigin()));
+        EnvironmentManifest environment = source.getEnvironment();
+        output.write(environment.isKnown() ? 1 : 0);
+        if (environment.isKnown()) {
+            writeString(output, environment.getMinecraftVersion());
+            writeString(output, environment.getLoader());
+            writeString(output, environment.getLoaderVersion());
+            Map<String, String> mods = new TreeMap<String, String>(environment.getModVersions());
+            // 写侧执行与解码侧同点的清单限额：超限在本地报错，而不是上传后才被服务端拒绝。
+            requireManifestEntries(policy, mods.size(), "environment mod count");
+            VarInts.writeVarUInt63(output, mods.size());
+            for (Map.Entry<String, String> entry : mods.entrySet()) {
+                writeString(output, entry.getKey());
+                writeString(output, entry.getValue());
+            }
+        }
+        List<SourceManifest.AdapterUse> uses = source.getUses();
+        requireManifestEntries(policy, uses.size(), "adapter use count");
+        VarInts.writeVarUInt63(output, uses.size());
+        for (SourceManifest.AdapterUse use : uses) {
+            writeString(output, use.getAdapterId().toString());
+            writeString(output, use.getContractVersion());
+            List<SchemaRef> schemas = use.getSchemas();
+            requireManifestEntries(policy, schemas.size(), "adapter schema count");
+            VarInts.writeVarUInt63(output, schemas.size());
+            for (SchemaRef schema : schemas) {
+                writeString(output, schema.getFormatId().toString());
+                VarInts.writeVarUInt63(output, schema.getVersion());
+            }
+        }
+        VarInts.writeVarUInt63(output, source.getCaptureGeneration());
+    }
+
+    private static SourceManifest readSourceManifest(InputStream input, DecodeContext context) throws IOException {
+        long originCode = VarInts.readVarUInt63(input);
+        SourceManifest.CaptureOrigin origin = sourceOrigin(originCode);
+        int knownCode = readRequired(input, "environment known flag");
+        if (knownCode != 0 && knownCode != 1) {
+            throw new BlueprintFormatException("Environment known flag must be zero or one");
+        }
+        EnvironmentManifest environment;
+        if (knownCode == 0) {
+            environment = EnvironmentManifest.unknown();
+        } else {
+            String minecraftVersion = readString(input, context);
+            String loader = readString(input, context);
+            String loaderVersion = readString(input, context);
+            long modCount = VarInts.readVarUInt63(input);
+            context.requireManifestEntries(modCount, "environment mod count");
+            Map<String, String> mods = new TreeMap<String, String>();
+            for (long index = 0; index < modCount; index++) {
+                String modId = readString(input, context);
+                String version = readString(input, context);
+                if (mods.put(modId, version) != null) {
+                    throw new BlueprintFormatException("Environment manifest contains duplicate mod id");
+                }
+            }
+            try {
+                environment = EnvironmentManifest.known(minecraftVersion, loader, loaderVersion, mods);
+            } catch (IllegalArgumentException exception) {
+                throw new BlueprintFormatException("Invalid environment manifest", exception);
+            }
+        }
+        long useCount = VarInts.readVarUInt63(input);
+        context.requireManifestEntries(useCount, "adapter use count");
+        List<SourceManifest.AdapterUse> uses = new ArrayList<SourceManifest.AdapterUse>();
+        for (long index = 0; index < useCount; index++) {
+            ContentId adapterId = parseContentId(readString(input, context), "adapter ContentId");
+            String contractVersion = readString(input, context);
+            long schemaCount = VarInts.readVarUInt63(input);
+            context.requireManifestEntries(schemaCount, "adapter schema count");
+            List<SchemaRef> schemas = new ArrayList<SchemaRef>();
+            for (long schemaIndex = 0; schemaIndex < schemaCount; schemaIndex++) {
+                ContentId formatId = parseContentId(readString(input, context), "schema ContentId");
+                long version = VarInts.readVarUInt63(input);
+                if (version > Integer.MAX_VALUE) {
+                    throw new BlueprintFormatException("Schema version exceeds Java integer range");
+                }
+                schemas.add(new SchemaRef(formatId, (int) version));
+            }
+            try {
+                uses.add(new SourceManifest.AdapterUse(adapterId, contractVersion, schemas));
+            } catch (IllegalArgumentException exception) {
+                throw new BlueprintFormatException("Invalid adapter use", exception);
+            }
+        }
+        long generation = VarInts.readVarUInt63(input);
+        try {
+            return new SourceManifest(origin, environment, uses, generation);
+        } catch (IllegalArgumentException exception) {
+            throw new BlueprintFormatException("Invalid source manifest", exception);
+        }
+    }
+
+    private static long sourceOriginCode(SourceManifest.CaptureOrigin origin) throws BlueprintFormatException {
+        switch (origin) {
+            case INTEGRATED_SERVER: return 0L;
+            case DEDICATED_SERVER: return 1L;
+            case CLIENT: return 2L;
+            case UNKNOWN: return 3L;
+            default: throw new BlueprintFormatException("Unknown capture origin");
+        }
+    }
+
+    private static SourceManifest.CaptureOrigin sourceOrigin(long code) throws BlueprintFormatException {
+        if (code < 0L || code > 3L) {
+            throw new BlueprintFormatException("Unknown capture origin code: " + code);
+        }
+        switch ((int) code) {
+            case 0: return SourceManifest.CaptureOrigin.INTEGRATED_SERVER;
+            case 1: return SourceManifest.CaptureOrigin.DEDICATED_SERVER;
+            case 2: return SourceManifest.CaptureOrigin.CLIENT;
+            case 3: return SourceManifest.CaptureOrigin.UNKNOWN;
+            default: throw new BlueprintFormatException("Unknown capture origin code: " + code);
         }
     }
 
@@ -648,6 +1016,12 @@ public final class QzbpBinaryCodec {
 
         private DecodeContext(BlueprintDecodePolicy policy) {
             this.policy = policy;
+        }
+
+        private void requireManifestEntries(long value, String name) throws BlueprintTooLargeException {
+            if (value > policy.getMaxManifestEntries()) {
+                throw new BlueprintTooLargeException(name + " exceeds decode policy");
+            }
         }
 
         private void requireDimension(long value, String name) throws BlueprintTooLargeException {

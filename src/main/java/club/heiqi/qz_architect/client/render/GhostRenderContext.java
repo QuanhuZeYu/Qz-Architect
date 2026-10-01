@@ -2,6 +2,8 @@ package club.heiqi.qz_architect.client.render;
 
 import java.util.Objects;
 
+import club.heiqi.qz_architect.blueprint.ghost.TargetRenderState;
+
 import cpw.mods.fml.relauncher.Side;
 import cpw.mods.fml.relauncher.SideOnly;
 
@@ -21,6 +23,7 @@ public final class GhostRenderContext {
     private final float scanColorR;
     private final float scanColorG;
     private final float scanColorB;
+    private final TargetRenderState targetState;
 
     private GhostRenderContext(
         PlacementGhostShader shader,
@@ -34,7 +37,8 @@ public final class GhostRenderContext {
         float scanStrength,
         float scanColorR,
         float scanColorG,
-        float scanColorB) {
+        float scanColorB,
+        TargetRenderState targetState) {
         this.shader = shader;
         this.scanOriginX = scanOriginX;
         this.scanOriginY = scanOriginY;
@@ -47,11 +51,12 @@ public final class GhostRenderContext {
         this.scanColorR = scanColorR;
         this.scanColorG = scanColorG;
         this.scanColorB = scanColorB;
+        this.targetState = targetState;
     }
 
     public static GhostRenderContext fixedFunction() {
         return new GhostRenderContext(null, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 1.0F,
-            0.75F, 0.0F, 0.10F, 0.78F, 1.0F);
+            0.75F, 0.0F, 0.10F, 0.78F, 1.0F, null);
     }
 
     public static GhostRenderContext shader(
@@ -71,11 +76,21 @@ public final class GhostRenderContext {
             Objects.requireNonNull(shader, "shader"),
             scanOriginX, scanOriginY, scanOriginZ,
             scanAxisX, scanAxisY, scanAxisZ,
-            scanBand, scanStrength, scanColorR, scanColorG, scanColorB);
+            scanBand, scanStrength, scanColorR, scanColorG, scanColorB, null);
     }
 
     public PlacementGhostShader shader() {
         return shader != null && shader.isUsable() ? shader : null;
+    }
+
+    public GhostRenderContext withTargetState(TargetRenderState state) {
+        return new GhostRenderContext(shader, scanOriginX, scanOriginY, scanOriginZ,
+            scanAxisX, scanAxisY, scanAxisZ, scanBand, scanStrength,
+            scanColorR, scanColorG, scanColorB, state);
+    }
+
+    public TargetRenderState targetState() {
+        return targetState;
     }
 
     public float scanOriginX() { return scanOriginX; }

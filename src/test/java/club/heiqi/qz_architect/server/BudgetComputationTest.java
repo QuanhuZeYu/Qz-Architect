@@ -45,7 +45,6 @@ import club.heiqi.qz_architect.blueprint.projection.MaterialIdentity;
 import club.heiqi.qz_architect.blueprint.projection.Projection;
 import club.heiqi.qz_architect.blueprint.projection.ProjectionCodec;
 import club.heiqi.qz_architect.blueprint.transform.OrthogonalTransform;
-import club.heiqi.qz_architect.integration.minecraft.LegacyBlockStateAdapter;
 import club.heiqi.qz_architect.integration.minecraft.MinecraftTileEntityDataAdapter;
 import club.heiqi.qz_architect.integration.minecraft.PlacementItemCostResolver;
 import club.heiqi.qz_architect.integration.minecraft.gate.ContainerGateAdapters;
@@ -106,6 +105,90 @@ public class BudgetComputationTest {
         GateStateTestBridge.restore(gates);
         copyRegistry(Block.blockRegistry, savedBlocks);
         copyRegistry(Item.itemRegistry, savedItems);
+    }
+
+    @Test
+    public void budgetSkipsIncompleteOrConflictingPairsBeforePricing() throws Exception {
+        java.util.concurrent.atomic.AtomicInteger prices = new java.util.concurrent.atomic.AtomicInteger();
+        pairRules(false, prices);
+        rulesScope.publish();
+        for (Blueprint source : new Blueprint[] { blueprint(pairState(0)), blueprint(pairState(0), pairState(0)) }) {
+            Projection projection = projection(source);
+            BudgetEnvironment environment = new BudgetEnvironment();
+            begin(projection, environment, source.getHeader().getSizeX());
+            BudgetComputation computation = computation(projection, source, environment);
+            computation.step(PlacementJobTest.tickBudget());
+            assertEquals(BudgetStatus.VALID, projection.getBudget().getStatus());
+            assertEquals(source.getHeader().getSizeX(), projection.getBudget().getScannedPrefix());
+            assertTrue(projection.getManifest().isEmpty());
+            assertEquals("伙伴未闭合不能调用成本能力", 0, prices.get());
+        }
+    }
+
+    @Test
+    public void cursorRejectsAContributorThatDoesNotTransformItsPairRelation() throws Exception {
+        pairRules(true, new java.util.concurrent.atomic.AtomicInteger());
+        rulesScope.publish();
+        Blueprint source = blueprint(pairState(0), pairState(1));
+        TransformedPlacementCursor cursor = new TransformedPlacementCursor(source, OrthogonalTransform.mirrorX(),
+            new club.heiqi.qz_architect.integration.minecraft.MinecraftContentRules(MinecraftContributions.snapshot()));
+        assertFalse("变换成功还必须复核目标关系", cursor.get(0L).isSupported());
+    }
+
+    @Test
+    public void budgetSkipsAContributorThatDoesNotTransformItsPairRelation() throws Exception {
+        java.util.concurrent.atomic.AtomicInteger prices = new java.util.concurrent.atomic.AtomicInteger();
+        pairRules(true, prices);
+        rulesScope.publish();
+        Blueprint source = blueprint(pairState(0), pairState(1));
+        Projection projection = projection(source, OrthogonalTransform.mirrorX());
+        BudgetEnvironment environment = new BudgetEnvironment();
+        begin(projection, environment, 2L);
+        computation(projection, source, environment).step(PlacementJobTest.tickBudget());
+        assertEquals(BudgetStatus.VALID, projection.getBudget().getStatus());
+        assertEquals(2L, projection.getBudget().getScannedPrefix());
+        assertTrue(projection.getManifest().isEmpty());
+        assertEquals(0, prices.get());
+    }
+
+    @Test
+    public void mirroredPairAcrossCellsConvergesOnTheIoDomainAndPricesOnlyTheAnchor() throws Exception {
+        java.util.concurrent.atomic.AtomicInteger prices = new java.util.concurrent.atomic.AtomicInteger();
+        pairRules(false, prices);
+        rulesScope.publish();
+        BlueprintHeader header = new BlueprintHeader(ContentId.parse("budget_test:pair"), "pair", 32, 1, 1);
+        Blueprint.Builder builder = Blueprint.builder(header);
+        for (int cell = 0; cell < 2; cell++) {
+            PaletteIdVolume.Builder ids = new PaletteIdVolume.Builder(CubicCell.VOLUME, 2);
+            for (int i = 0; i < CubicCell.VOLUME; i++) ids.append(i == (cell == 0 ? 15 : 0) ? 1 : 0);
+            builder.append(new CubicCell(new BlueprintState[] { BlueprintState.empty(), pairState(cell) }, ids.freeze()));
+        }
+        Blueprint source = builder.build();
+        Projection projection = projection(source, OrthogonalTransform.mirrorX());
+        BudgetEnvironment environment = new BudgetEnvironment();
+        begin(projection, environment, 32L);
+        IndexedBlueprint indexed = PlacementBlueprints.openBuild(projection.getQzbp(), BlueprintDecodePolicy.defaultPolicy());
+        List<club.heiqi.qz_architect.blueprint.execution.SerialCellReadPort> pumped = new ArrayList<>();
+        List<Integer> bounds = new ArrayList<>();
+        BudgetComputation computation = new BudgetComputation(projection, indexed, environment.current().rules,
+            environment, environment.current(), (port, maxReads) -> { pumped.add(port); bounds.add(maxReads); });
+        try {
+            computation.step(PlacementJobTest.tickBudget());
+            assertEquals(0L, projection.getBudget().getScannedPrefix());
+            for (int i = 0; i < 64 && projection.getBudget().getStatus() == BudgetStatus.PARTIAL; i++) {
+                runPumpedReads(pumped, bounds);
+                computation.step(PlacementJobTest.tickBudget());
+            }
+            runPumpedReads(pumped, bounds);
+            assertEquals(BudgetStatus.VALID, projection.getBudget().getStatus());
+            assertEquals(32L, projection.getBudget().getScannedPrefix());
+            assertEquals(2L, projection.getManifest().needOf(
+                club.heiqi.qz_architect.integration.minecraft.MaterialTestValues.requirement(KEY)));
+            assertEquals("完整需求只在锚点计价", 1, prices.get());
+        } finally {
+            runPumpedReads(pumped, bounds);
+            computation.cancel(); indexed.close();
+        }
     }
 
     @Test
@@ -246,6 +329,27 @@ public class BudgetComputationTest {
     }
 
     @Test
+    public void budgetAggregatesAllPriceItemsAndTheirQuantities() throws Exception {
+        registerCost("multi-quantity", () -> (content, resolved) -> ConversionResult.supported(
+            MaterialPrice.ofItems(java.util.Arrays.asList(
+                club.heiqi.qz_architect.integration.minecraft.RequiredItemStack.ofItemTag(item, 0, 2, null),
+                club.heiqi.qz_architect.integration.minecraft.RequiredItemStack.ofItemTag(item, 1, 3, null)))));
+        Blueprint blueprint = blueprint(state(), state());
+        Projection projection = projection(blueprint);
+        rulesScope.publish();
+        BudgetEnvironment environment = new BudgetEnvironment();
+        begin(projection, environment, 2L);
+        BudgetComputation computation = computation(projection, blueprint, environment);
+        assertTrue(computation.step(PlacementJobTest.tickBudget()));
+        assertEquals(BudgetStatus.VALID, projection.getBudget().getStatus());
+        for (int damage = 0; damage < 2; damage++) {
+            club.heiqi.qz_architect.blueprint.projection.MaterialRequirement key =
+                club.heiqi.qz_architect.integration.minecraft.RequiredItemStack.ofItemTag(item, damage, 1, null).requirement();
+            assertEquals(Math.multiplyExact(2L, damage == 0 ? 2L : 3L), projection.getManifest().needOf(key));
+        }
+    }
+
+    @Test
     public void boundedPrefixCheckpointResumesExactlyOnceAndKeepsTheBalance() throws Exception {
         price(false, BudgetComputationTest::slowCost);
         Blueprint blueprint = blueprint(state(), state());
@@ -276,7 +380,7 @@ public class BudgetComputationTest {
     }
 
     @Test
-    public void unsupportedAndCostErrorsFailWithoutPublishingAnIncompleteTotal() throws Exception {
+    public void unsupportedContentDoesNotBlockTheBudgetOfIndependentContent() throws Exception {
         price(false, BudgetComputationTest::slowCost);
         Blueprint broken = blueprint(state(), BlueprintState.content(LegacyBlockStateEncoding.SCHEMA, ContentId.parse("budget_test:unsupported"),
             new ContentId[0], new club.heiqi.qz_architect.blueprint.model.StateValue[0]));
@@ -287,8 +391,8 @@ public class BudgetComputationTest {
         BudgetComputation computation = computation(projection, broken, environment);
         computation.step(PlacementJobTest.tickBudget());
         computation.step(PlacementJobTest.tickBudget());
-        assertEquals(BudgetStatus.FAILED, projection.getBudget().getStatus());
-        assertEquals(1L, projection.getBudget().getScannedPrefix());
+        assertEquals(BudgetStatus.VALID, projection.getBudget().getStatus());
+        assertEquals(2L, projection.getBudget().getScannedPrefix());
         assertEquals(1L, projection.getManifest().needOf(club.heiqi.qz_architect.integration.minecraft.MaterialTestValues.requirement(KEY)));
         assertFalse(computation.step(PlacementJobTest.tickBudget()));
     }
@@ -391,7 +495,7 @@ public class BudgetComputationTest {
     }
 
     @Test
-    public void trustedFreeBudgetHasStableIdentityAcrossSessions() throws Exception {
+    public void trustedIdentityStillRequiresSemanticBudgetAfterRestore() throws Exception {
         // Forge 的 Loader 构造器硬转 LaunchClassLoader；Gradle JUnit 没有启动器，直接调用会
         // ClassCastException 并正确降级成不可证明环境。这里只补齐空模组平台事实，不伪造预算指纹。
         Field loaderInstance = cpw.mods.fml.common.Loader.class.getDeclaredField("instance");
@@ -406,7 +510,8 @@ public class BudgetComputationTest {
         controller.set(emptyLoader, new cpw.mods.fml.common.LoadController(emptyLoader));
         loaderInstance.set(null, emptyLoader);
         try {
-            // 没有外部贡献者，方块与物品都用原版类；无 ItemBlock 形态沿同源规则免费。
+            // 免材料来自有签名的明确策略；缺少物品形态本身不构成免费证据。
+            price(true, null);
             Blueprint blueprint = blueprint(state());
             Projection projection = projection(blueprint);
             rulesScope.publish();
@@ -426,8 +531,13 @@ public class BudgetComputationTest {
             Projection loaded = projections(registry).get(Long.valueOf(restored.getId()));
             long generation = loaded.getBudget().getGeneration();
             invoke(registry, "activateBudget", new Class<?>[] { Projection.class, club.heiqi.qz_architect.blueprint.model.CellSource.class }, loaded, null);
-            assertEquals("可信 VALID(empty) 重启命中不重开世代", generation, loaded.getBudget().getGeneration());
-            assertTrue("命中不建立扫描任务", budgets(registry).isEmpty());
+            // 旧正文不能区分明确免费与被忽略的纯流体；指纹可信也不能证明语义预算完整。
+            assertEquals("恢复后重算缺失的语义正文", Math.addExact(generation, 1L), loaded.getBudget().getGeneration());
+            assertFalse("建立独立扫描任务", budgets(registry).isEmpty());
+            long rebuilt = loaded.getBudget().getGeneration();
+            invoke(registry, "activateBudget", new Class<?>[] { Projection.class,
+                club.heiqi.qz_architect.blueprint.model.CellSource.class }, loaded, null);
+            assertEquals("同会话只重算一次", rebuilt, loaded.getBudget().getGeneration());
         } finally {
             loaderInstance.set(null, previousLoader);
         }
@@ -532,6 +642,49 @@ public class BudgetComputationTest {
                 SchemaRange.exactly(LegacyBlockStateEncoding.SCHEMA), 10, signature,
                 ContributionDescriptor.ExecutionDomain.OWNER_THREAD), binder.get()));
     }
+
+    private void pairRules(boolean brokenTransform, java.util.concurrent.atomic.AtomicInteger prices) {
+        club.heiqi.qz_architect.blueprint.adapter.ContentRelations relations = new club.heiqi.qz_architect.blueprint.adapter.ContentRelations() {
+            public club.heiqi.qz_architect.blueprint.model.RelativeOffset partner(club.heiqi.qz_architect.blueprint.model.BlueprintContent content) {
+                int value = pairMetadata(content);
+                return new club.heiqi.qz_architect.blueprint.model.RelativeOffset((value == 0 || value == 3) ? 1 : -1, 0, 0);
+            }
+            public club.heiqi.qz_architect.blueprint.model.RelativeOffset groupPartner(club.heiqi.qz_architect.blueprint.model.BlueprintContent content) { return partner(content); }
+            public boolean canonicalAnchor(club.heiqi.qz_architect.blueprint.model.BlueprintContent content) { return (pairMetadata(content) & 1) == 0; }
+            public boolean compatible(club.heiqi.qz_architect.blueprint.model.BlueprintContent a, club.heiqi.qz_architect.blueprint.model.BlueprintContent b) {
+                return !b.getState().isEmpty() && (pairMetadata(a) ^ pairMetadata(b)) == 1;
+            }
+        };
+        pairCapability(MinecraftContentCapabilities.RELATIONS, relations);
+        pairCapability(MinecraftContentCapabilities.TRANSFORM, (content, transform) -> {
+            int value = pairMetadata(content);
+            if (!brokenTransform && transform.equals(OrthogonalTransform.mirrorX())) value ^= 2;
+            return ConversionResult.supported(new club.heiqi.qz_architect.blueprint.model.BlueprintContent(pairState(value), content.getComponents()));
+        });
+        registerCost("pair", () -> (content, resolved) -> {
+            prices.incrementAndGet();
+            return ConversionResult.supported(relations.canonicalAnchor(content)
+                ? MaterialPrice.of(item, 0, 2, null) : MaterialPrice.free());
+        });
+    }
+
+    private <T> void pairCapability(club.heiqi.qz_architect.blueprint.adapter.Capability<T> capability, T implementation) {
+        ContentId id = ContentId.parse("budget_test:pair_" + capability.id().getPath());
+        MinecraftContributions.register(id, capability, () -> new BoundContribution<>(new ContributionDescriptor<>(
+            id, capability, ContentSelection.indexed(Collections.singletonList(ContentId.parse(BLOCK_NAME))),
+            SchemaRange.exactly(LegacyBlockStateEncoding.SCHEMA), 10, "pair",
+            ContributionDescriptor.ExecutionDomain.OWNER_THREAD), implementation));
+    }
+
+    private static int pairMetadata(club.heiqi.qz_architect.blueprint.model.BlueprintContent content) {
+        BlueprintState state = content.getState();
+        for (int i = 0; i < state.getPropertyCount(); i++) {
+            if (state.getPropertyKey(i).equals(LegacyBlockStateEncoding.LEGACY_METADATA)) return state.getPropertyValue(i).getInteger();
+        }
+        throw new AssertionError("Missing pair metadata");
+    }
+
+    private static BlueprintState pairState(int metadata) { return LegacyBlockStateEncoding.opaque(ContentId.parse(BLOCK_NAME), metadata); }
 
     private static BlueprintState state() {
         return LegacyBlockStateEncoding.opaque(ContentId.parse(BLOCK_NAME), 0);
@@ -639,9 +792,13 @@ public class BudgetComputationTest {
     }
 
     private static Projection projection(Blueprint blueprint) throws IOException {
+        return projection(blueprint, OrthogonalTransform.identity());
+    }
+
+    private static Projection projection(Blueprint blueprint, OrthogonalTransform transform) throws IOException {
         ByteArrayOutputStream bytes = new ByteArrayOutputStream();
         QzbpCodec.write(blueprint, bytes);
-        return new Projection(1L, "owner", "Owner", 0, 0, 64, 0, OrthogonalTransform.identity(), null,
+        return new Projection(1L, "owner", "Owner", 0, 0, 64, 0, transform, null,
             PlacementMode.STRICT, false, bytes.toByteArray(), 0L);
     }
 

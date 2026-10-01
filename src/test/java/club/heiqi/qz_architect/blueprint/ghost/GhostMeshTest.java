@@ -9,11 +9,15 @@ import java.util.BitSet;
 
 import org.junit.Test;
 
+import club.heiqi.qz_architect.blueprint.capture.CaptureCell;
+import club.heiqi.qz_architect.blueprint.capture.CaptureIgnoreReason;
 import club.heiqi.qz_architect.blueprint.capture.LegacyBlockStateEncoding;
 import club.heiqi.qz_architect.blueprint.model.Blueprint;
+import club.heiqi.qz_architect.blueprint.model.BlueprintContent;
 import club.heiqi.qz_architect.blueprint.model.BlueprintHeader;
 import club.heiqi.qz_architect.blueprint.model.BlueprintState;
 import club.heiqi.qz_architect.blueprint.model.CellRange;
+import club.heiqi.qz_architect.blueprint.model.ComponentData;
 import club.heiqi.qz_architect.blueprint.model.ContentId;
 import club.heiqi.qz_architect.blueprint.model.CubicCell;
 import club.heiqi.qz_architect.blueprint.model.PaletteIdVolume;
@@ -103,6 +107,87 @@ public class GhostMeshTest {
         CellGhostMeshCompiler.Result excluded = compiler.compile(0, resolver, CellRange.of(1, 0, 0, 2, 1, 1));
         assertEquals(0, excluded.getMesh().getQuadCount());
         assertEquals(0, excluded.getUnsupportedCount());
+    }
+
+    @Test
+    public void mixedCellTracksModelReadinessPerTargetNotPerBatch() {
+        BlueprintState state = BlueprintState.content(LegacyBlockStateEncoding.SCHEMA,
+            ContentId.parse("test:block"), new ContentId[0], new StateValue[0]);
+        PaletteIdVolume.Builder ids = new PaletteIdVolume.Builder(CubicCell.VOLUME, 2);
+        for (int index = 0; index < CubicCell.VOLUME; index++) { ids.append(index < 3 ? 1 : 0); }
+        Blueprint blueprint = Blueprint.builder(new BlueprintHeader(ContentId.parse("test:mixed_models"), "Mixed", 3, 1, 1))
+            .append(new CubicCell(new BlueprintState[] { BlueprintState.empty(), state }, ids.freeze())).build();
+        CellGhostMeshCompiler.Result result = new CellGhostMeshCompiler(blueprint).compile(0L, (context, mesh) -> {
+            if (context.getLocalX() == 0L) {
+                for (int vertex = 0; vertex < 4; vertex++) { mesh.vertex(vertex, 0, 0, 0, 0, 1, 1, 1, 1); }
+                return true;
+            }
+            return context.getLocalX() == 1L;
+        });
+        assertEquals(1, result.getMesh().getQuadCount());
+        assertTrue(result.getModeledPositions().get(0));
+        assertFalse("解析器成功但没有产出几何，仍需 marker", result.getModeledPositions().get(1));
+        assertFalse("同批次其它目标有模型不能隐藏不支持目标", result.getModeledPositions().get(2));
+    }
+
+    @Test
+    public void cellCompilerHonorsAuthoritativeVisibleMask() {
+        BlueprintState state = BlueprintState.content(
+            LegacyBlockStateEncoding.SCHEMA,
+            ContentId.parse("test:block"), new ContentId[0], new StateValue[0]);
+        Blueprint blueprint = Blueprint.builder(new BlueprintHeader(ContentId.parse("test:mask"), "Mask", 2, 1, 1))
+            .append(cellWith(state))
+            .build();
+        CellGhostMeshCompiler compiler = new CellGhostMeshCompiler(blueprint);
+        GhostModelResolver resolver = (context, output) -> {
+            for (int vertex = 0; vertex < 4; vertex++) {
+                output.vertex(vertex, 0, 0, 0, 0, 1, 1, 1, 1);
+            }
+            return true;
+        };
+        BitSet visible = new BitSet(CubicCell.VOLUME);
+        visible.set(CubicCell.localIndex(0, 0, 0));
+
+        CellGhostMeshCompiler.Result result = compiler.compile(0, resolver,
+            CellRange.of(0, 0, 0, 2, 1, 1), visible);
+
+        assertEquals("满足位置不能进入 MISSING 模型 mesh", 1, result.getMesh().getQuadCount());
+    }
+
+    @Test
+    public void ignoredPositionsAreNotRenderedAsGhosts() {
+        BlueprintState state = BlueprintState.content(
+            LegacyBlockStateEncoding.SCHEMA,
+            ContentId.parse("test:block"), new ContentId[0], new StateValue[0]);
+        // 尺寸必须是 2（不是 1）：localIndex 1 的格只有在有效范围内才会被编译，否则用例没有判别力。
+        Blueprint blueprint = Blueprint.builder(new BlueprintHeader(ContentId.parse("test:ghost_kinds"), "Ghost", 2, 1, 1))
+            .append(cellWithIgnoredPosition(state))
+            .build();
+        CellGhostMeshCompiler compiler = new CellGhostMeshCompiler(blueprint);
+        GhostModelResolver resolver = (context, output) -> {
+            for (int vertex = 0; vertex < 4; vertex++) {
+                output.vertex(vertex, 0, 0, 0, 0, 1, 1, 1, 1);
+            }
+            return true;
+        };
+
+        CellGhostMeshCompiler.Result result = compiler.compile(0, resolver);
+
+        // 明确忽略的位置原状态仍占调色板；不拦就会渲染成第二个 quad，与服务端拒绝安装它矛盾。
+        assertEquals("明确忽略的位置不得进入全息网格", 1, result.getMesh().getQuadCount());
+    }
+
+    /** 一个 cell：localIndex 0 普通观察、localIndex 1 明确忽略（原状态仍占调色板）。 */
+    private static CubicCell cellWithIgnoredPosition(BlueprintState state) {
+        PaletteIdVolume.Builder ids = new PaletteIdVolume.Builder(CubicCell.VOLUME, 2);
+        for (int index = 0; index < CubicCell.VOLUME; index++) {
+            ids.append(index == 0 || index == 1 ? 1 : 0);
+        }
+        BlueprintContent original = new BlueprintContent(state, new ComponentData[0]);
+        return new CubicCell(new BlueprintState[] { BlueprintState.empty(), state }, ids.freeze(),
+            new int[0], new ComponentData[0][],
+            new CaptureCell[] { CaptureCell.ignored(1, CaptureIgnoreReason.undeterminedFluid(original,
+                "流体处于流动状态，只有可证明的源流体才能被捕获")) });
     }
 
     private static CubicCell cellWith(BlueprintState state) {

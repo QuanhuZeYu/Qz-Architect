@@ -10,7 +10,7 @@ import club.heiqi.qz_architect.blueprint.model.BlueprintState;
 import club.heiqi.qz_architect.blueprint.model.ContentId;
 import club.heiqi.qz_architect.integration.minecraft.MinecraftContentRules;
 import club.heiqi.qz_architect.blueprint.model.BlueprintContent;
-import club.heiqi.qz_architect.integration.minecraft.LegacyBlockStateAdapter.ResolvedState;
+import club.heiqi.qz_architect.integration.minecraft.ResolvedBlockState;
 import cpw.mods.fml.relauncher.Side;
 import cpw.mods.fml.relauncher.SideOnly;
 import net.minecraft.block.Block;
@@ -28,15 +28,15 @@ final class BlueprintBlockAccess implements IBlockAccess {
 
     private final GhostStateView states;
     private final MinecraftContentRules stateAdapter;
-    private final Map<BlueprintContent, ResolvedState> resolved = new HashMap<BlueprintContent, ResolvedState>();
+    private final Map<BlueprintContent, ResolvedBlockState> resolved = new HashMap<BlueprintContent, ResolvedBlockState>();
 
     BlueprintBlockAccess(GhostStateView states, MinecraftContentRules stateAdapter) {
         this.states = Objects.requireNonNull(states, "states");
         this.stateAdapter = Objects.requireNonNull(stateAdapter, "stateAdapter");
     }
 
-    ResolvedState resolve(BlueprintContent state) {
-        ResolvedState result = resolved.get(state);
+    ResolvedBlockState resolve(BlueprintContent state) {
+        ResolvedBlockState result = resolved.get(state);
         if (result != null) {
             return result;
         }

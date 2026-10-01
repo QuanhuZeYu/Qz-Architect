@@ -17,6 +17,8 @@ import club.heiqi.qz_architect.network.BlueprintPlacementProtocol;
 import club.heiqi.qz_architect.server.ServerBlueprintCaptureManager;
 import club.heiqi.qz_architect.server.ServerBlueprintLimitRegistry;
 import club.heiqi.qz_architect.server.ServerProjectionRegistry;
+import club.heiqi.qz_architect.server.ServerSessionRegistry;
+import club.heiqi.qz_architect.server.ObservationInvalidation;
 import cpw.mods.fml.common.event.FMLInitializationEvent;
 import cpw.mods.fml.common.event.FMLLoadCompleteEvent;
 import cpw.mods.fml.common.event.FMLPostInitializationEvent;
@@ -47,6 +49,7 @@ public class CommonProxy {
         ServerBlueprintCaptureManager.getInstance().register();
         ServerProjectionRegistry.getInstance().register();
         ServerBlueprintLimitRegistry.getInstance().register();
+        ServerSessionRegistry.getInstance().register();
     }
 
     public void postInit(FMLPostInitializationEvent event) {}
@@ -93,6 +96,7 @@ public class CommonProxy {
         ServerBlueprintCaptureManager.getInstance().onServerStopping();
         ServerProjectionRegistry.getInstance().onServerStopping();
         ServerBlueprintLimitRegistry.getInstance().clear();
+        ServerSessionRegistry.getInstance().clear();
     }
 
     /**
@@ -113,6 +117,8 @@ public class CommonProxy {
      * @param view 投影视图
      */
     public void onProjectionView(BlueprintPlacementProtocol.View view) {}
+
+    public void onProjectionInvalidation(ObservationInvalidation invalidation) {}
 
     /**
      * 一次蓝图上传的答复（S2C，传输控制域）。

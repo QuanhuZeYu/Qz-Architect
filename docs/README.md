@@ -12,7 +12,8 @@
 | 反馈层 | 排查同类故障 | 存量合集 [反馈层/踩坑记录.md](反馈层/踩坑记录.md)；新增的跨模块踩坑按 [AGENTS.md](../AGENTS.md) 口径落 `docs/反馈层/errors/` |
 | 历史报告 | 已交付或已收口的设计稿与过程材料 | [历史报告/README.md](历史报告/README.md) |
 | 规划 | **现行规划**（后续实施的依据，会随裁定更新） | [规划/放置系统-规划蓝图-2026-09-18.md](规划/放置系统-规划蓝图-2026-09-18.md)；同分区另有 [规划/创建与放置原语接口-设计-2026-09-22.md](规划/创建与放置原语接口-设计-2026-09-22.md)（现行重构设计，已按其实施顺序施工；落地契约以最近源码注释为准） |
-| 设计与实施评审 | 原版适配器设计规格已认可；实施计划待评审与执行方式选择，产品代码尚未实施 | [设计规格](superpowers/specs/2026-09-26-qz-architect-vanilla-adapters-design.md)；[实施计划](superpowers/plans/2026-09-26-qz-architect-vanilla-adapters.md) |
+| 原版适配器设计与实施依据 | 原版贡献者、内容族与恢复诊断已接入；现行接入边界见下文和源码注释，使用与兼容说明见根 README | [设计规格](superpowers/specs/2026-09-26-qz-architect-vanilla-adapters-design.md)；[实施计划](superpowers/plans/2026-09-26-qz-architect-vanilla-adapters.md) |
+| HUD、源流体与动态全息设计与实施计划 | 任务卡片与操作提示、UILib 编辑、仅源流体捕获与生存供料、持久投影动态匹配；核心能力已按统一计划原生落地；运行态与编辑态复用 UILib，观察与结算只消费服务端事实；游戏内视觉、流动与 Mod 容器回调仍待实机验证 | [设计规格](superpowers/specs/2026-09-27-hud-source-fluids-live-holograms-design.md)；[统一实施计划](superpowers/plans/2026-09-27-hud-source-fluids-live-holograms.md) |
 | 目的纲领 | 后续一切功能改进的目的驱动参考基准（长期纲领，现行要求） | [历史报告/规划与设计/核心诉求-目的驱动纲领-2026-09-16.md](历史报告/规划与设计/核心诉求-目的驱动纲领-2026-09-16.md) |
 
 ## 文档职责分工
@@ -26,6 +27,16 @@
 - [历史报告/README.md](历史报告/README.md)：归档件清单、逐份落地状态，以及「与实时源码的偏差」标注。
 
 施工过程与一次性结论不进长期文档，需要跨轮恢复时写短任务笔记；独立文档只保留跨模块设计原则，以及有独立读者的使用、接入、兼容与发布说明。
+
+## 内容适配器接入
+
+原版是普通的 indexed 贡献者，通过现有 `ContributionRegistry`、bundle 和 `RuleSnapshot` 发布能力。一次世界观察先保存方块、metadata 与即时序列化的持久组件，再进入纯状态处理；蓝图核心不持有 Minecraft/Forge 对象。每个原版身份必须绑定唯一且完整的 `VanillaContentDefinition`，缺少定义或注册对象不匹配会使整次绑定失败，不发布空目录。注册名使用固定标识与可重混淆的直接字段引用；注册观察及可信服务在每代绑定中重建，不缓存未初始化结果。
+
+模组适配器沿用同一套能力入口：捕获与解析、状态/组件变换、有限成员关系、材料数量与真实物品根 NBT、容器分类。安全校验、整体变换、模式有效目标依次完成，匹配、预算与安装消费相同目标。成对成员只表达本内容族的有限闭包，不递归引入支撑或邻接依赖。`TrustedComponentServices` 是所有消费者共用的可信组件服务；模式省略不得绕过原始 NBT 的安全检查。
+
+有 indexed 候选时，其不支持结论不能回退到宿主 opaque 规则；原版保留身份及对象不会被非原版宿主贡献者再次认领。旧原版状态 schema 不升级猜测，明确要求重新捕获；状态不可表达、数据无法可靠恢复、可信解码/规则执行失败分别保留诊断和失败分类。扩展规则后应覆盖非空目录、合法 metadata、可逆空间变换、组件安全、模式有效目标及安装组成本，测试替身不得填入生产注册表。
+
+接入入口：[原版贡献者](../src/main/java/club/heiqi/qz_architect/integration/minecraft/vanilla/VanillaContentContributor.java)、[内容定义](../src/main/java/club/heiqi/qz_architect/integration/minecraft/vanilla/VanillaContentDefinition.java)、[可信服务](../src/main/java/club/heiqi/qz_architect/integration/minecraft/TrustedComponentServices.java)、[覆盖守卫](../src/test/java/club/heiqi/qz_architect/integration/minecraft/vanilla/VanillaCoverageTest.java)。
 
 ## 构建与验证
 

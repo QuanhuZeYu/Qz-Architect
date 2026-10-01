@@ -9,6 +9,7 @@ import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNotEquals;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertArrayEquals;
+import java.io.IOException;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
@@ -33,6 +34,7 @@ import club.heiqi.qz_architect.blueprint.adapter.ContentSelection;
 import club.heiqi.qz_architect.blueprint.adapter.ContributionDescriptor;
 import club.heiqi.qz_architect.blueprint.adapter.ContributionRegistry;
 import club.heiqi.qz_architect.blueprint.adapter.ConversionResult;
+import club.heiqi.qz_architect.blueprint.adapter.RuleSnapshot;
 import club.heiqi.qz_architect.blueprint.adapter.SchemaRange;
 import club.heiqi.qz_architect.blueprint.capture.DenseBlueprintCellSource;
 import club.heiqi.qz_architect.blueprint.capture.LegacyBlockStateEncoding;
@@ -58,7 +60,7 @@ public class MinecraftContentRulesTest {
     @Test public void oneBundleBindsBothSidesAndAllInterpretationsForWholePreparation() throws Exception {
         try (HostRegistry host = new HostRegistry()) {
             ContributionRegistry registry = new ContributionRegistry();
-            MinecraftContributions.registerVanilla(registry);
+            HostContentContributor.register(registry);
             int[] configuration = { 1 };
             int[] binds = { 0 };
             registry.register(OWNER, Arrays.<Capability<?>>asList(MinecraftContentCapabilities.CAPTURE,
@@ -79,9 +81,9 @@ public class MinecraftContentRulesTest {
                     };
                     return Arrays.<BoundContribution<?>>asList(
                         binding(MinecraftContentCapabilities.CAPTURE, HOST, MinecraftContentCapabilities.OBSERVATION, value,
-                            (world,x,y,z) -> ConversionResult.supported(content(x))),
+                            observation -> ConversionResult.supported(content(observation.x()))),
                         binding(MinecraftContentCapabilities.RESOLVE, BLUEPRINT, SCHEMA, value,
-                            content -> ConversionResult.supported(new LegacyBlockStateAdapter.ResolvedState(host.block, value))),
+                            content -> ConversionResult.supported(new ResolvedBlockState(host.block, value))),
                         binding(MinecraftContentCapabilities.TRANSFORM, BLUEPRINT, SCHEMA, value,
                             (content, transform) -> ConversionResult.supported(content)),
                         binding(MinecraftContentCapabilities.RELATIONS, BLUEPRINT, SCHEMA, value, relations),
@@ -112,16 +114,16 @@ public class MinecraftContentRulesTest {
             assertTrue(cursor.isCanonicalAnchor(0));
             assertFalse(cursor.isCanonicalAnchor(1));
             assertEquals(1, first.resolve(target).getMetadata());
-            assertEquals(1, first.cost(target, first.resolve(target)).getDamage());
+            assertEquals(1, first.cost(target, first.resolve(target)).value().items().get(0).getDamage());
             configuration[0] = 2;
             registry.invalidate();
             MinecraftContentRules second = new MinecraftContentRules(registry.snapshot());
             assertEquals(2, binds[0]);
             assertNotEquals(first.snapshot().semanticFingerprint(), second.snapshot().semanticFingerprint());
             assertEquals(1, first.resolve(target).getMetadata());
-            assertEquals(1, first.cost(target, first.resolve(target)).getDamage());
+            assertEquals(1, first.cost(target, first.resolve(target)).value().items().get(0).getDamage());
             assertEquals(2, second.resolve(target).getMetadata());
-            assertEquals(2, second.cost(target, second.resolve(target)).getDamage());
+            assertEquals(2, second.cost(target, second.resolve(target)).value().items().get(0).getDamage());
             host.removeBlocks();
             assertThrows(java.io.IOException.class, () -> first.resolve(target));
         }
@@ -130,7 +132,7 @@ public class MinecraftContentRulesTest {
     @Test public void explicitRefusalAndWrongSchemaNeverFallBackToVanilla() throws Exception {
         try (HostRegistry host = new HostRegistry()) {
             ContributionRegistry registry = new ContributionRegistry();
-            MinecraftContributions.registerVanilla(registry);
+            HostContentContributor.register(registry);
             int[] calls = { 0 };
             registry.register(OWNER, MinecraftContentCapabilities.RESOLVE, () -> binding(
                 MinecraftContentCapabilities.RESOLVE, HOST, LegacyBlockStateEncoding.SCHEMA, 1,
@@ -148,10 +150,121 @@ public class MinecraftContentRulesTest {
         }
     }
 
+    @Test public void identityTransformRequiresRestorationAndPreservesItsRefusal() throws Exception {
+        try (HostRegistry host = new HostRegistry()) {
+            BlueprintContent source = content(0);
+            List<ConversionResult<ResolvedBlockState>> refusals = Arrays.asList(
+                ConversionResult.unsupported("缺少恢复上下文"),
+                ConversionResult.lossy(new ResolvedBlockState(host.block, 0),
+                    Collections.singletonList(PART), "恢复会丢失运行位"));
+            for (ConversionResult<ResolvedBlockState> refusal : refusals) {
+                ContributionRegistry registry = new ContributionRegistry();
+                HostContentContributor.register(registry);
+                registry.register(OWNER, MinecraftContentCapabilities.TRANSFORM, () -> binding(
+                    MinecraftContentCapabilities.TRANSFORM, BLUEPRINT, SCHEMA, 0,
+                    (cell, transform) -> ConversionResult.supported(cell)));
+                registry.register(OWNER, MinecraftContentCapabilities.RESOLVE, () -> binding(
+                    MinecraftContentCapabilities.RESOLVE, BLUEPRINT, SCHEMA, 0, cell -> refusal));
+                registry.freeze();
+                ConversionResult<BlueprintContent> result = new MinecraftContentRules(registry.snapshot())
+                    .transform(source, OrthogonalTransform.identity());
+                assertEquals(refusal.kind(), result.kind());
+                assertEquals(refusal.diagnostic(), result.diagnostic());
+                assertEquals(refusal.losses(), result.losses());
+                MinecraftContentRules rules = new MinecraftContentRules(registry.snapshot());
+                BlueprintHeader header = new BlueprintHeader(ContentId.parse("content_test:diagnostics"), "D", 3, 1, 1);
+                DenseBlueprintCellSource cells = new DenseBlueprintCellSource(header, (x,y,z) -> source, rules.policy());
+                TransformedPlacementCursor cursor = new TransformedPlacementCursor(cells, OrthogonalTransform.mirrorX(), rules);
+                club.heiqi.qz_architect.blueprint.placement.PlacementSlot slot = cursor.get(0);
+                assertFalse(slot.isSupported());
+                assertEquals(BLUEPRINT, slot.getDiagnostic().getContentId());
+                assertEquals(2L, slot.getDiagnostic().getSourceIndex());
+                assertEquals(0L, slot.getDiagnostic().getTargetIndex());
+                assertEquals("transform", slot.getDiagnostic().getStage());
+                assertTrue(slot.getDiagnostic().getReason().contains(refusal.kind().name()));
+                assertTrue(slot.getDiagnostic().getReason().contains(refusal.diagnostic()));
+            }
+        }
+    }
+
+    @Test public void restorationFailureRetainsTheOriginalCause() throws Exception {
+        try (HostRegistry host = new HostRegistry()) {
+            IOException cause = new IOException("恢复器故障");
+            ContributionRegistry registry = new ContributionRegistry();
+            HostContentContributor.register(registry);
+            registry.register(OWNER, MinecraftContentCapabilities.TRANSFORM, () -> binding(
+                MinecraftContentCapabilities.TRANSFORM, BLUEPRINT, SCHEMA, 0,
+                (cell, transform) -> ConversionResult.supported(cell)));
+            registry.register(OWNER, MinecraftContentCapabilities.RESOLVE, () -> binding(
+                MinecraftContentCapabilities.RESOLVE, BLUEPRINT, SCHEMA, 0,
+                cell -> ConversionResult.failed(cause)));
+            registry.freeze();
+            MinecraftContentRules rules = new MinecraftContentRules(registry.snapshot());
+            IOException failure = assertThrows(IOException.class,
+                () -> rules.transform(content(0), OrthogonalTransform.identity()));
+            assertSame(cause, failure.getCause());
+        }
+    }
+
     private static BlueprintContent content(int x) {
         return new BlueprintContent(BlueprintState.content(SCHEMA, BLUEPRINT,
             new ContentId[] { PART }, new StateValue[] { StateValue.integer(x) }), new ComponentData[0]);
     }
+    @Test public void pricingPreservesRejectionLossAndFailureInsteadOfMakingThemFree() throws Exception {
+        try (HostRegistry host = new HostRegistry()) {
+            BlueprintContent content = new BlueprintContent(BlueprintState.content(SCHEMA, BLUEPRINT,
+                new ContentId[0], new StateValue[0]), new ComponentData[0]);
+            List<ConversionResult<MaterialPrice>> outcomes = Arrays.asList(
+                ConversionResult.unsupported("没有可靠的物品映射"),
+                ConversionResult.lossy(MaterialPrice.free(), Collections.singletonList(PART), "不能恢复附载"),
+                ConversionResult.failed(new IOException("计价失败")));
+            for (ConversionResult<MaterialPrice> outcome : outcomes) {
+                ContributionRegistry registry = new ContributionRegistry();
+                HostContentContributor.register(registry);
+                registry.register(OWNER, MinecraftContentCapabilities.COST, () -> binding(
+                    MinecraftContentCapabilities.COST, BLUEPRINT, SCHEMA, 0, (cell, state) -> outcome));
+                registry.freeze();
+                MinecraftContentRules rules = new MinecraftContentRules(registry.snapshot());
+                ResolvedBlockState resolved = new ResolvedBlockState(host.block, 0);
+                assertSame(outcome, rules.cost(content, resolved));
+                assertSame(outcome, new PlacementItemCostResolver(rules).resolve(content, resolved));
+            }
+        }
+    }
+
+    @Test public void hostFallbackExcludesReservedVanillaNamesWhileTrustRemainsAvailable() throws Exception {
+        try (HostRegistry host = new HostRegistry()) {
+            HostRegistry.add(Block.blockRegistry, 3, "minecraft:stone", new Block(Material.rock) {});
+            ContributionRegistry registry = new ContributionRegistry();
+            HostContentContributor.register(registry);
+            registry.freeze();
+            RuleSnapshot snapshot = registry.snapshot();
+            MinecraftContentRules rules = new MinecraftContentRules(snapshot);
+            assertNotNull(rules.components());
+            assertEquals(RuleSnapshot.SelectionKind.SELECTED, snapshot.select(MinecraftContentCapabilities.CAPTURE,
+                HOST, MinecraftContentCapabilities.OBSERVATION).kind());
+            assertEquals(RuleSnapshot.SelectionKind.SELECTED, snapshot.select(MinecraftContentCapabilities.RESOLVE,
+                HOST, LegacyBlockStateEncoding.SCHEMA).kind());
+            assertNotEquals(RuleSnapshot.SelectionKind.SELECTED, snapshot.select(MinecraftContentCapabilities.CAPTURE,
+                ContentId.parse("minecraft:stone"), MinecraftContentCapabilities.OBSERVATION).kind());
+            assertNotEquals(RuleSnapshot.SelectionKind.SELECTED, snapshot.select(MinecraftContentCapabilities.RESOLVE,
+                ContentId.parse("minecraft:stone"), LegacyBlockStateEncoding.SCHEMA).kind());
+        }
+    }
+
+    @Test public void captureObservesBlockMetadataAndTileEntityOnlyOnce() throws Exception {
+        try (HostRegistry host = new HostRegistry()) {
+            ContributionRegistry registry = new ContributionRegistry();
+            HostContentContributor.register(registry);
+            registry.freeze();
+            ProbeWorld world = world(host.block);
+            BlueprintContent captured = new MinecraftContentRules(registry.snapshot()).capture(world, 0, 64, 0);
+            assertEquals(HOST, captured.getState().getType());
+            assertArrayEquals(new int[] { 1, 1, 1, 0 }, new int[] {
+                world.blockReads, world.metadataReads, world.tileReads, world.airReads });
+        }
+    }
+
     private static <T> BoundContribution<T> binding(Capability<T> capability, ContentId content, SchemaRef schema, int version, T value) {
         return new BoundContribution<T>(new ContributionDescriptor<T>(OWNER, capability,
             ContentSelection.indexed(Collections.singletonList(content)), SchemaRange.exactly(schema), 10,
@@ -167,17 +280,18 @@ public class MinecraftContentRulesTest {
     private static final class ProbeWorld extends World {
         private Block block;
         private Block alternate;
+        private int blockReads, metadataReads, tileReads, airReads;
         ProbeWorld(Block block) { super(null, "content", (WorldProvider) null,
             new WorldSettings(0L, WorldSettings.GameType.CREATIVE, false, false, WorldType.FLAT), (Profiler) null); this.block = block; }
-        public boolean isAirBlock(int x,int y,int z) { return false; }
-        public Block getBlock(int x,int y,int z) { return x == 2 ? alternate : block; }
-        public net.minecraft.tileentity.TileEntity getTileEntity(int x,int y,int z) { return null; }
-        public int getBlockMetadata(int x,int y,int z) { return 0; }
+        public boolean isAirBlock(int x,int y,int z) { airReads++; return false; }
+        public Block getBlock(int x,int y,int z) { blockReads++; return x == 2 ? alternate : block; }
+        public net.minecraft.tileentity.TileEntity getTileEntity(int x,int y,int z) { tileReads++; return null; }
+        public int getBlockMetadata(int x,int y,int z) { metadataReads++; return 0; }
         protected IChunkProvider createChunkProvider() { throw new UnsupportedOperationException(); }
         protected int func_152379_p() { return 0; }
         public Entity getEntityByID(int id) { return null; }
     }
-    private static final class HostRegistry implements AutoCloseable {
+    static final class HostRegistry implements AutoCloseable {
         final Block block = new Block(Material.rock) {};
         final Item item = new Item();
         final Block alternate = new Block(Material.rock) {};

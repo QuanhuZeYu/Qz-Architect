@@ -16,6 +16,7 @@ import java.nio.file.Files;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.util.Arrays;
+import java.util.Collections;
 
 import org.junit.Rule;
 import org.junit.Test;
@@ -25,6 +26,8 @@ import club.heiqi.qz_architect.blueprint.io.BlueprintDecodePolicy;
 import club.heiqi.qz_architect.blueprint.io.QzbpCodec;
 import club.heiqi.qz_architect.blueprint.model.Blueprint;
 import club.heiqi.qz_architect.blueprint.model.BlueprintHeader;
+import club.heiqi.qz_architect.blueprint.model.EnvironmentManifest;
+import club.heiqi.qz_architect.blueprint.model.SourceManifest;
 import club.heiqi.qz_architect.blueprint.model.BlueprintState;
 import club.heiqi.qz_architect.blueprint.model.ContentId;
 import club.heiqi.qz_architect.blueprint.model.CubicCell;
@@ -110,6 +113,29 @@ public class AtomicBlueprintStoreTest {
             IllegalArgumentException.class,
             () -> store.save(header(), index -> emptyCell(), "../outside"));
         assertFalse(Files.exists(store.getDirectory()));
+    }
+
+    @Test
+    public void renamePreservesTheCapturedSourceManifest() throws Exception {
+        File gameDirectory = temporaryFolder.newFolder("rename-source-game");
+        AtomicBlueprintStore store = new AtomicBlueprintStore(gameDirectory);
+        SourceManifest source = capturedSource();
+        BlueprintHeader header = new BlueprintHeader(ContentId.parse("qz_architect:capture/test"), "Capture",
+            1, 1, 1, 0, 0, 0, source);
+        Path saved = store.save(header, index -> emptyCell(), "capture-source");
+
+        store.rename(saved, "新名字");
+
+        try (java.io.InputStream input = Files.newInputStream(saved)) {
+            Blueprint decoded = QzbpCodec.read(input, BlueprintDecodePolicy.permissive());
+            assertEquals("重命名不得把来源代降级为 unknown", source, decoded.getSource());
+            assertEquals(41L, decoded.getSource().captureGeneration());
+        }
+    }
+
+    private static SourceManifest capturedSource() {
+        return new SourceManifest(SourceManifest.CaptureOrigin.CLIENT, EnvironmentManifest.unknown(),
+            Collections.<SourceManifest.AdapterUse>emptyList(), 41L);
     }
 
     @Test

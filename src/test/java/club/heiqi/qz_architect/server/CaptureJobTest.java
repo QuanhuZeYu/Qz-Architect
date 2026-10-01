@@ -73,6 +73,9 @@ public class CaptureJobTest {
 
     /** 与内置原版创建贡献者同形的稠密来源：只吃 header，不碰世界。 */
     private static final class StubEnvironment implements Environment {
+            public club.heiqi.qz_architect.integration.minecraft.MinecraftContentRules recoveryRules() {
+                return club.heiqi.qz_architect.integration.minecraft.ContentRulesTestSupport.rules();
+            }
 
         private boolean providerAvailable = true;
         /** true = 世界里本来就有需要的区块（旧用例的「已加载」口径）。 */
@@ -87,6 +90,7 @@ public class CaptureJobTest {
         /** 真正发起过的区块加载：同一列被加载多次就是「中途释放过」的证据（第 78 路 M1）。 */
         private final List<Long> loadCalls = new ArrayList<Long>();
         private int sourceReads;
+        private BlueprintState observedState = BlueprintState.empty();
         private final Thread owner = Thread.currentThread();
         private Runnable afterSourceRead;
         private Status scopeFailure;
@@ -186,7 +190,7 @@ public class CaptureJobTest {
                 org.junit.Assert.assertSame("世界观察不得下放worker", owner, Thread.currentThread());
                 sourceReads++;
                 if (afterSourceRead != null) afterSourceRead.run();
-                return BlueprintState.empty();
+                return observedState;
             });
         }
 
@@ -236,6 +240,55 @@ public class CaptureJobTest {
      * {@code advanceTo(DONE/FAILED)}（即 87418c3 的写法），本用例会以
      * {@code CAPTURE_FAILED / qzbp=null} 失败——独立审查已用真实生产类端到端验证过同一变异。</p>
      */
+    @Test
+    public void savedUnsupportedObservationsArePublishedWithBoundedDiagnosticsWithoutReadingWorldAgain() throws Exception {
+        StubEnvironment environment = new StubEnvironment();
+        environment.observedState = BlueprintState.content(
+            new club.heiqi.qz_architect.blueprint.model.SchemaRef(ContentId.parse("fixture:observed"), 0),
+            ContentId.parse("fixture:unrecoverable"), new ContentId[0],
+            new club.heiqi.qz_architect.blueprint.model.StateValue[0]);
+        Recorder recorder = new Recorder();
+        int size = 3;
+        CaptureJob job = new CaptureJob(request(size), 64, () -> false, recorder, environment);
+        drive(job);
+        long volume = Math.multiplyExact(Math.multiplyExact((long) size, size), size);
+        assertEquals(Status.SUCCESS, recorder.result.getStatus());
+        assertEquals("只读最初观察；保存后检查不得再次访问世界", volume, environment.sourceReads);
+        assertEquals(volume, recorder.result.getRecoveryAffectedPositions());
+        assertEquals(club.heiqi.qz_architect.network.BlueprintPlacementProtocol.RunWarnings.MAX_SAMPLES,
+            recorder.result.getRecoveryDiagnostics().size());
+        assertEquals(1, environment.publications);
+        Blueprint decoded = QzbpCodec.read(new ByteArrayInputStream(assemble(recorder.result, environment)),
+            BlueprintDecodePolicy.permissive());
+        assertEquals(environment.observedState, decoded.getCell(0).getState(0, 0, 0));
+    }
+
+    @Test
+    public void cancellationDuringSavedRecoveryInspectionClosesArchiveBeforeDeletingStore() throws Exception {
+        StubEnvironment environment = new StubEnvironment();
+        Recorder recorder = new Recorder();
+        AtomicBoolean cancelled = new AtomicBoolean(false);
+        CaptureJob job = new CaptureJob(request(16), 64, () -> cancelled.get(), recorder, environment);
+        java.lang.reflect.Field recovery = CaptureJob.class.getDeclaredField("recovery");
+        recovery.setAccessible(true);
+        long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(5L);
+        while (recovery.get(job) == null && !job.stage().isTerminal() && System.nanoTime() < deadline) {
+            job.step(PlacementJobTest.tickBudget());
+            java.util.concurrent.locks.LockSupport.parkNanos(1_000_000L);
+        }
+        assertNotNull("确实在已保存、尚未发布时取消", recovery.get(job));
+        java.lang.reflect.Field shards = CaptureJob.class.getDeclaredField("shards");
+        shards.setAccessible(true);
+        java.nio.file.Path archive = ((ShardStore) shards.get(job)).file();
+        assertTrue(java.nio.file.Files.exists(archive));
+        cancelled.set(true);
+        drive(job);
+        assertEquals(JobState.Lifecycle.CANCELLED, job.stage());
+        assertEquals(0, environment.publications);
+        assertEquals("取消沿既有撤销通道收口", 0, recorder.calls);
+        assertFalse("关闭检查句柄后才能删除临时存储", java.nio.file.Files.exists(archive));
+    }
+
     @Test
     public void realJobProducesDecodableBlueprintAndEndsDone() throws IOException {
         StubEnvironment environment = new StubEnvironment();

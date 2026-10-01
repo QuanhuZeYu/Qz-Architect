@@ -12,6 +12,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.UUID;
 
 import club.heiqi.qz_architect.QzArchitect;
 import club.heiqi.qz_architect.blueprint.io.BlueprintFormatException;
@@ -61,7 +62,7 @@ import club.heiqi.qz_architect.blueprint.placement.WorkUnitPlan;
 import club.heiqi.qz_architect.blueprint.execution.StageExecutor;
 import club.heiqi.qz_architect.integration.minecraft.MaterialIdentities;
 import club.heiqi.qz_architect.integration.minecraft.MaterialRequirements;
-import club.heiqi.qz_architect.integration.minecraft.LegacyBlockStateAdapter.ResolvedState;
+import club.heiqi.qz_architect.integration.minecraft.ResolvedBlockState;
 import club.heiqi.qz_architect.integration.minecraft.MinecraftTileEntityDataAdapter;
 import club.heiqi.qz_architect.integration.minecraft.PlacementItemCostResolver;
 import club.heiqi.qz_architect.integration.minecraft.PlacementModeAdapter;
@@ -69,6 +70,7 @@ import club.heiqi.qz_architect.integration.minecraft.PlacementStateResolver;
 import club.heiqi.qz_architect.integration.minecraft.PlacementModeAdapterFactory;
 import club.heiqi.qz_architect.integration.minecraft.material.MaterialSources;
 import club.heiqi.qz_architect.integration.minecraft.RequiredItemStack;
+import club.heiqi.qz_architect.integration.minecraft.MaterialPrice;
 import club.heiqi.qz_architect.integration.minecraft.RollbackNoticeStore;
 import club.heiqi.qz_architect.integration.minecraft.TransformedPlacementCursor;
 import club.heiqi.qz_architect.blueprint.placement.PlacementSlot;
@@ -77,9 +79,20 @@ import club.heiqi.qz_architect.network.BlueprintPlacementNetwork;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol;
 import club.heiqi.qz_architect.blueprint.placement.LayerOrder;
 import club.heiqi.qz_architect.blueprint.placement.LayerSliceGrid;
+import club.heiqi.qz_architect.blueprint.projection.InventoryRecovery;
 import club.heiqi.qz_architect.blueprint.projection.MaterialBuffer;
 import club.heiqi.qz_architect.blueprint.projection.UnitChargeReceipt;
 import club.heiqi.qz_architect.blueprint.projection.MaterialIdentity;
+import club.heiqi.qz_architect.blueprint.fluid.FluidContainerTransaction;
+import club.heiqi.qz_architect.blueprint.fluid.FluidRequirement;
+import club.heiqi.qz_architect.blueprint.placement.InventoryEffect;
+import club.heiqi.qz_architect.blueprint.placement.ObservedWorldCell;
+import club.heiqi.qz_architect.blueprint.placement.EffectivePlacementTarget;
+import club.heiqi.qz_architect.blueprint.model.ContentId;
+import club.heiqi.qz_architect.blueprint.projection.PersistentInventoryLedger;
+import club.heiqi.qz_architect.blueprint.projection.TransferKey;
+import club.heiqi.qz_architect.integration.minecraft.MinecraftFluidPlacementAdapter;
+import club.heiqi.qz_architect.integration.minecraft.WorldWriteContext;
 import club.heiqi.qz_architect.blueprint.projection.MaterialRequirement;
 import club.heiqi.qz_architect.blueprint.projection.MaterialAllocation;
 import club.heiqi.qz_architect.blueprint.projection.MaterialManifest;
@@ -120,7 +133,17 @@ import net.minecraft.nbt.NBTTagCompound;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.tileentity.TileEntity;
 import net.minecraft.util.ChatComponentTranslation;
+import net.minecraft.world.World;
 import net.minecraft.world.WorldServer;
+import net.minecraftforge.common.MinecraftForge;
+import net.minecraftforge.event.world.BlockEvent;
+import net.minecraftforge.event.world.ChunkEvent;
+import club.heiqi.qz_architect.blueprint.fluid.FluidSourceObservation;
+import club.heiqi.qz_architect.blueprint.model.BlueprintState;
+import club.heiqi.qz_architect.blueprint.placement.PlacementDiagnostic;
+import club.heiqi.qz_architect.network.ConnectionEpoch;
+import club.heiqi.qz_architect.network.ObservationDelta;
+import club.heiqi.qz_architect.network.ProjectionSubscription;
 
 /**
  * 服务端投影表：持有全部已创建投影，并在服务端线程上推进它们。
@@ -229,12 +252,49 @@ public final class ServerProjectionRegistry {
     }
 
     private final ObservationClock observations = new ObservationClock();
+    /** 每 tick 观察推进的格预算：规划与观察共用，防止一次 tick 全量扫描（见 ProjectionObservationService）。 */
+    private static final int OBSERVATION_CELLS_PER_TICK = 96;
+    /** 持久投影观察：只汇总匹配事实，不接管 BUILD、付款或终结。 */
+    private final ProjectionObservationService projectionObservations = new ProjectionObservationService();
+    /** 每 tick 观察准备（打开 + 索引屏障推进）的共享单位预算；与观察格预算分开，总量固定。 */
+    private static final int OBSERVATION_PREPARATION_UNITS_PER_TICK = 64;
+    /** 观察面持有的定义租约；与 BUILD 的定义租约分开释放，不共享生命周期。 */
+    private final Map<Long, IndexedBlueprint> observationDefinitions = new LinkedHashMap<Long, IndexedBlueprint>();
+    /** 跨 tick 准备中的定义租约：ready 前不构造游标、不安装；失败 / 卸载 / 停机必须关闭。 */
+    private final Map<Long, ObservationPreparation> observationPreparations =
+        new LinkedHashMap<Long, ObservationPreparation>();
+    /** 装配失败后的重试 tick 水位（按投影）；退避期内不重开定义、不每 tick 刷 WARN。 */
+    private final Map<Long, Long> observationRetryAfter = new LinkedHashMap<Long, Long>();
+    /** 连续装配失败次数，驱动有界指数退避。 */
+    private final Map<Long, Integer> observationFailures = new LinkedHashMap<Long, Integer>();
+    /** 观察专用 tick 计数，不受预算视图节流影响。 */
+    private long observationTick;
+    /**
+     * 登录时冻结的观察订阅代，按<b>玩家 UUID</b>存放：同一 UUID 顶号时新实例的登录会覆盖旧实例条目。
+     *
+     * <p><b>为什么登出必须再验一次会话</b>：只按 UUID 存放时，旧实例的登出事件可能晚于新实例登录，
+     * 直接 {@code remove(UUID)} 会取到新会话的代并误停新连接。{@link #onPlayerLoggedOut} 因此先用
+     * {@link ServerSessionRegistry#epochOf} 确认事件实例仍是当前会话，再只移除与本会话同代的条目。
+     * 所有读写都在服务端主线程，无需同步。</p>
+     */
+    private final Map<UUID, ConnectionEpoch> observationEpochs =
+        new LinkedHashMap<UUID, ConnectionEpoch>();
+    /** 每条连接代独立的 View round-robin 游标；不让列表头部投影长期占用分页预算。 */
+    private final Map<Long, Integer> observationViewCursors =
+        new LinkedHashMap<Long, Integer>();
+    /** 已无授权但仍需先发送 SUBSCRIPTION_STOPPED 的观察面；发送后才释放事实队列和定义租约。 */
+    private final Set<Long> observationResetsAfterInvalidation = new LinkedHashSet<Long>();
+    /** 每投影的单调观察代水位：卸载 / 重装 / MOVE 后新代必须严格前滚（见 ObservationGenerationSeeds）。 */
+    private final ObservationGenerationSeeds observationSeeds = new ObservationGenerationSeeds();
+    /** 本框架是否已在本进程的 MinecraftForge 事件总线上注册。 */
+    private boolean forgeObservationRegistered;
 
     /** 一份投影的最新运行：身份在受理时冻结，终态在收口时补上。 */
     private static final class RunRecord {
 
         private final RunIdentity identity;
         private RunOutcome outcome;
+        private Map<MaterialRequirement, Long> remainingDemand = Collections.emptyMap();
 
         RunRecord(RunIdentity identity) {
             this.identity = identity;
@@ -467,6 +527,8 @@ public final class ServerProjectionRegistry {
     private void loadProjections() {
         // 队列闭包携带旧玩家与请求，绝不能跨世界会话按复用 id 执行。
         materialChanges.clear();
+        // 观察面与定义租约同样属于旧世界会话：换世界即释放，不跨会话复用。
+        releaseObservationState();
         clearBudgets();
         projections.clear();
         // 装载 = 换了一个世界会话：旧世界的运行身份与终态绝不能配给新世界里复用的投影 id
@@ -483,15 +545,24 @@ public final class ServerProjectionRegistry {
         long highest = 0L;
         int interrupted = 0;
         for (Projection projection : ProjectionStore.loadAll(worldDirectory)) {
+            highest = Math.max(highest, projection.getId());
+            if (!acceptsProjectionCount(projections.size() + 1)) {
+                QzArchitect.LOG.error("Skipped projection {} on load: projection count exceeds VIEW_MAX_PROJECTIONS",
+                    Long.valueOf(projection.getId()));
+                continue;
+            }
             // 装载只恢复存档，不解码蓝图、校验预算或补框；未知范围在首次主动 FILL 时补齐。
+            // 先重放库存责任再决定可执行阶段：上个会话的生产者已不存在。
+            boolean replayed = replayInventory(projection);
             if (isInFlight(projection.getState())) {
                 projection.setState(ProjectionState.MARKED);
                 projection.setProgress(0L, 0L);
                 interrupted++;
                 persist(projection, "resetting an interrupted job on load");
+            } else if (replayed) {
+                persist(projection, "replaying inventory responsibility on load");
             }
             projections.put(Long.valueOf(projection.getId()), projection);
-            highest = Math.max(highest, projection.getId());
         }
         // **已占用 id 与合法投影是两个判据**（Q11，阻断级）：拒绝加载的旧版本档仍留在原路径，
         // 它的文件名就是 id，因此必须计入分配水位——否则新建同 id 会以 REPLACE_EXISTING 覆盖那份
@@ -547,7 +618,8 @@ public final class ServerProjectionRegistry {
                 environment.policy, environment.fingerprint);
             BudgetEnvironment.Snapshot previous = budgetChecks.put(id, environment);
             BudgetSnapshot saved = projection.getBudget();
-            boolean same = saved.getIdentity().equals(identity) && (previous == null || previous == environment);
+            boolean same = projection.hasSemanticBudget() && saved.getIdentity().equals(identity)
+                && (previous == null || previous == environment);
             if (same && saved.getStatus() == BudgetStatus.VALID) {
                 return;
             }
@@ -796,6 +868,9 @@ public final class ServerProjectionRegistry {
             return;
         }
         FMLCommonHandler.instance().bus().register(this);
+        // 区块装卸与方块事件只在 MinecraftForge 事件总线上发布；单独注册并单独注销（见 onServerStopping）。
+        MinecraftForge.EVENT_BUS.register(this);
+        forgeObservationRegistered = true;
         registered = true;
     }
 
@@ -842,6 +917,13 @@ public final class ServerProjectionRegistry {
         Status scopeFailure = scopeFailure(player, request.getDimension());
         if (scopeFailure != null) {
             receiptQuietly(sink, Receipt.created(scopeFailure, 0L, request.getRequestId()));
+            return;
+        }
+
+        if (!acceptsProjectionCount(projections.size() + 1)) {
+            QzArchitect.LOG.warn("Rejected projection create {}: projection count exceeds VIEW_MAX_PROJECTIONS",
+                Long.valueOf(request.getRequestId()));
+            receiptQuietly(sink, Receipt.created(Status.STATE_NOT_ALLOWED, 0L, request.getRequestId()));
             return;
         }
 
@@ -1105,7 +1187,12 @@ public final class ServerProjectionRegistry {
                 return false;
             }
             PendingMaterialDemand demand = null;
+            BuildJob demandOwner = null;
             if (mode == SupplyMode.NORMAL) {
+                if (!projection.hasSemanticBudget() || budgetChecks.get(id) != budgetEnvironment.current()) {
+                    activateBudget(projection, null);
+                    return false;
+                }
                 if (projection.getBudget().getStatus() == BudgetStatus.FAILED) {
                     finishSupply(run, Status.BLUEPRINT_INVALID);
                     return false;
@@ -1114,7 +1201,8 @@ public final class ServerProjectionRegistry {
             } else {
                 ProjectionJob job = currentSessionJob(projection.getId());
                 if (job instanceof BuildJob) {
-                    demand = ((BuildJob) job).demand;
+                    demandOwner = (BuildJob) job;
+                    demand = demandOwner.demand;
                     if (!demand.isComplete()) return false;
                 } else {
                     BuildJob preparation = demandPreparations.get(id);
@@ -1129,6 +1217,7 @@ public final class ServerProjectionRegistry {
                             ? Status.PLACEMENT_FAILED : preparation.failureStatus);
                         return false;
                     }
+                    demandOwner = preparation;
                     demand = preparation.demand;
                     if (!demand.isComplete()) return preparation.canContinueThisTick();
                 }
@@ -1136,12 +1225,16 @@ public final class ServerProjectionRegistry {
             if (!work.hasTimeLeft()) return false;
             final PendingMaterialDemand capturedDemand = demand;
             final long revision = demand == null ? 0L : demand.revision();
-            Map<MaterialRequirement, Long> obligations = demand == null
-                ? Collections.<MaterialRequirement, Long>emptyMap() : demand.amounts();
+            final BudgetEnvironment.Snapshot sourceEnvironment = mode == SupplyMode.NORMAL ? budgetChecks.get(id) : null;
+            final long sourceGeneration = projection.getBudget().getGeneration();
+            Map<MaterialRequirement, Long> obligations = demandOwner == null
+                ? Collections.<MaterialRequirement, Long>emptyMap() : demandOwner.supplyDemand();
             Map<MaterialIdentity, Long> beforeSupply = projection.getSuppliedTotals();
             Status result = transferSupply(projection, run.player, mode, obligations,
                 () -> projections.get(id) == projection && pendingSupplies.contains(run)
-                    && (capturedDemand == null || capturedDemand.revision() == revision));
+                    && (capturedDemand == null || capturedDemand.revision() == revision)
+                    && (sourceEnvironment == null || sourceEnvironment == budgetEnvironment.current()
+                        && sourceGeneration == projection.getBudget().getGeneration()));
             for (Map.Entry<MaterialIdentity, Long> entry : projection.getSuppliedTotals().entrySet()) {
                 // 这是跨身份的观测总数，不是资产账；超界饱和，不能把已持久成功的供料改报失败。
                 long delta = entry.getValue().longValue()
@@ -1268,6 +1361,16 @@ public final class ServerProjectionRegistry {
         if (mode == SupplyMode.NORMAL) {
             wanted.clear();
             for (MaterialManifest.Entry entry : projection.getManifest().entries()) wanted.put(entry.getKey(),entry.getNeed());
+            if (!projection.getManifest().fluidRequirements().isEmpty()) {
+                // NORMAL 按来源预算/S 供料；已消费的 B 不能让同一来源义务再次搬运。
+                MaterialBuffer supplied = new MaterialBuffer();
+                for (Map.Entry<MaterialIdentity, Long> entry : projection.getSuppliedTotals().entrySet()) {
+                    supplied.deposit(entry.getKey(), entry.getValue());
+                }
+                BudgetEnvironment.Snapshot environment = budgetChecks.get(Long.valueOf(projection.getId()));
+                if (environment == null) return Status.BLUEPRINT_INVALID;
+                wanted = environment.rules.planFluidSupply(wanted, projection.getManifest().fluidRequirements(), supplied);
+            }
         }
         Map<MaterialRequirement, Long> missing = mode == SupplyMode.NORMAL
             ? MaterialAllocation.plan(wanted,projection.getSuppliedTotals()).missing()
@@ -1465,8 +1568,12 @@ public final class ServerProjectionRegistry {
         PendingTakeover takeover = new PendingTakeover(
             () -> finishClosing(player, projection, request, sink),
             () -> {
-                lockClosing(projection, recipient, request.getRequestId());
-                persist(projection, "停机保存已受理的终结责任");
+                if (lockClosing(projection, recipient, request.getRequestId())) {
+                    persist(projection, "停机保存已受理的终结责任");
+                } else {
+                    QzArchitect.LOG.error("Projection " + id + " could not freeze its accepted cancellation during"
+                        + " server stop because its inventory responsibility could not be replayed");
+                }
             });
         if (!abortInFlight(projection, takeover)) return;
         finishClosing(player, projection, request, sink);
@@ -1516,8 +1623,11 @@ public final class ServerProjectionRegistry {
                 cursor.getDimensions().getSizeZ());
             final long requestId = request.getRequestId();
             final RunIdentity identity = new RunIdentity(EPOCH, id, Operation.REMOVE.getCode(), allocateAttempt());
+            if (!lockClosing(projection, ownerIdOf(player), requestId)) {
+                receiptQuietly(sink, operationReceipt(Operation.REMOVE, Status.SERVER_STORAGE_UNAVAILABLE, id));
+                return;
+            }
             projection.setLastRemoveRequestId(requestId);
-            lockClosing(projection, ownerIdOf(player), requestId);
             if (!persist(projection, "受理 REMOVE 并冻结 CLOSING 责任")) {
                 receiptQuietly(sink, operationReceipt(Operation.REMOVE, Status.SERVER_STORAGE_UNAVAILABLE, id));
                 return;
@@ -1558,11 +1668,15 @@ public final class ServerProjectionRegistry {
             Status scope = scopeFailure(player, projection.getDimension());
             status = scope != null ? scope : BalanceSettlement.deliver(player, projection,
                 target -> persist(target, "保存 REMOVE 交付结果"));
+            if (status == Status.SUCCESS && retainsUnresolvedTransfers(projection)) {
+                status = Status.STATE_NOT_ALLOWED;
+            }
             if (status == Status.SUCCESS) {
                 cancelBudget(id);
                 forgetSupplies(id);
                 if (ProjectionStore.delete(worldDirectory, id)) {
                     projections.remove(Long.valueOf(id));
+                    resetObservation(id);
                     ProjectionJob finishedJob = jobs.remove(Long.valueOf(id));
                     if (finishedJob != null) finishedJob.releaseResources();
                     dirtyProjections.remove(Long.valueOf(id));
@@ -1590,10 +1704,12 @@ public final class ServerProjectionRegistry {
         boolean deletionOnly = projection.getState() == ProjectionState.CLOSING
             && projection.getBuffer().isEmpty() && !dirtyProjections.contains(Long.valueOf(id))
             && !storageFailures.containsKey(Long.valueOf(id));
-        lockClosing(projection, recipient, request.getRequestId());
+        boolean locked = lockClosing(projection, recipient, request.getRequestId());
         // 每次主动重试先保存当前剩余责任；交付后保存失败不能回补已扣 B。
         Status status;
-        if (deletionOnly) {
+        if (!locked) {
+            status = Status.SERVER_STORAGE_UNAVAILABLE;
+        } else if (deletionOnly) {
             status = Status.SUCCESS;
         } else if (scopeFailure(player, projection.getDimension()) != null) {
             status = persist(projection, "保存等待取消者返回的终结责任")
@@ -1602,9 +1718,13 @@ public final class ServerProjectionRegistry {
             status = BalanceSettlement.deliver(player, projection,
                 target -> persist(target, "保存终结责任与交付结果"));
         }
+        if (status == Status.SUCCESS && retainsUnresolvedTransfers(projection)) {
+            status = Status.STATE_NOT_ALLOWED;
+        }
         if (status == Status.SUCCESS) {
             if (ProjectionStore.delete(worldDirectory, id)) {
                 projections.remove(Long.valueOf(id));
+                resetObservation(id);
                 runRecords.remove(Long.valueOf(id));
                 forgetSupplies(id);
                 dirtyProjections.remove(Long.valueOf(id));
@@ -1620,9 +1740,23 @@ public final class ServerProjectionRegistry {
         receiptQuietly(sink, Receipt.settled(Operation.CANCEL, id, outcome, observations.tick()));
     }
 
-    /** 只在 R1-D 收敛后冻结最终责任；正常终结与停机共用，不在这里向玩家发物。 */
-    private static void lockClosing(Projection projection, String recipient, long requestId) {
-        if (projection.getState() == ProjectionState.CLOSING) return;
+    /**
+     * 只在 R1-D 收敛后冻结最终责任；正常终结与停机共用，不在这里向玩家发物。
+     *
+     * @return false 表示库存责任重放失败而没有冻结：带着未入账返还的 CLOSING 永远写不进存档，
+     *         调用方必须按存储不可用回报，不能继续交付或删档
+     */
+    private static boolean lockClosing(Projection projection, String recipient, long requestId) {
+        if (projection.getState() == ProjectionState.CLOSING) return true;
+        // 期初余额冻结的是重放后的 B：未尝试的扣款撤回、返还入账之后再冻结，未知责任保持 SETTLING。
+        try {
+            InventoryRecovery.replay(projection,
+                projection.getInventoryLedger().pendingSettlements(projection.getId()));
+        } catch (RuntimeException failure) {
+            QzArchitect.LOG.error("Could not replay the inventory responsibility of projection "
+                + projection.getId() + " before closing it; the closing is not frozen", failure);
+            return false;
+        }
         Map<MaterialIdentity, Long> opening = new LinkedHashMap<MaterialIdentity, Long>();
         for (MaterialBuffer.Entry entry : projection.getBuffer().entries()) {
             opening.put(entry.getKey(), Long.valueOf(entry.getAmount()));
@@ -1630,6 +1764,40 @@ public final class ServerProjectionRegistry {
         projection.setClosing(recipient, requestId, opening);
         projection.setState(ProjectionState.CLOSING);
         projection.setProgress(0L, 0L);
+        return true;
+    }
+
+    /**
+     * 终结删档前的守卫：仍有已扣款、效果未证明的责任（SETTLING）时保留存档与 CLOSING。
+     *
+     * <p>删档会让这份持久责任连同存档一起消失，之后再无处解决或追溯；因此交付完成也只回报
+     * {@link Status#STATE_NOT_ALLOWED}，等责任被证明后由下一次终结请求删档。</p>
+     */
+    private static boolean retainsUnresolvedTransfers(Projection projection) {
+        if (!projection.getInventoryLedger().hasUnresolvedTransfers()) return false;
+        QzArchitect.LOG.warn("Projection " + projection.getId() + " keeps its archive while closing: an inventory"
+            + " transfer is still unresolved");
+        return true;
+    }
+
+    /**
+     * 重放库存责任（{@link InventoryRecovery}）；调用时不得有生产者持有这些责任。
+     *
+     * <p>重放失败（如入账溢出）只记录，不阻断装载或接管。失败前已收敛的条目（RESERVED 撤回、ATTEMPTING
+     * 转未知）留在内存里，它们仍是合法状态，之后任何一次落盘都会带上；只有返还尚未入账，下次重放幂等地再来。
+     * 终结走 {@link #lockClosing} 自己的重放，失败即不冻结。</p>
+     *
+     * @return 是否改动了责任账或容器
+     */
+    private static boolean replayInventory(Projection projection) {
+        try {
+            return InventoryRecovery.replay(projection,
+                projection.getInventoryLedger().pendingSettlements(projection.getId()));
+        } catch (RuntimeException failure) {
+            QzArchitect.LOG.error("Could not replay the inventory responsibility of projection "
+                + projection.getId(), failure);
+            return false;
+        }
     }
 
     /** 纯标记平移：只提交锚点与边界，零世界写，S/B 与预算身份不变。 */
@@ -1671,6 +1839,8 @@ public final class ServerProjectionRegistry {
             // 动态需求准备绑定旧位置；未提交来源动作可撤销后在新锚点重算，不动材料与预算。
             // 撤销同样「收敛成功才摘登记」：释放失败的准备器保留登记待重试。
             retirePreparation(Long.valueOf(id));
+            // MOVE 生成新代观察：旧位置读数立即失效，观察面在下一个 tick 按新锚点重建。
+            resetObservation(id);
             receiptQuietly(sink, operationReceipt(Operation.MOVE, Status.SUCCESS, id));
             broadcastView();
         } catch (IllegalArgumentException failure) {
@@ -1770,7 +1940,9 @@ public final class ServerProjectionRegistry {
             QzArchitect.LOG.error("Could not persist the abort job result notice under " + worldDirectory
                 + "; cannot keep the cross-session notice for the affected player");
         }
-        // BUILD 已停止并完成内部结算；CLOSING 从不经此归一。
+        // BUILD 已停止并完成内部结算；CLOSING 从不经此归一。被中止作业持有的库存责任随之重放；
+        // CLOSING 的责任在冻结前已重放，此后再入账会越过冻结的期初余额，因此不在这里重放。
+        boolean replayed = projection.getState() != ProjectionState.CLOSING && replayInventory(projection);
         if (isInFlight(projection.getState())) {
             projection.setState(ProjectionState.MARKED);
             projection.setProgress(0L, 0L);
@@ -1780,6 +1952,9 @@ public final class ServerProjectionRegistry {
                     + " resolves it the same way (in-flight states are reset to awaiting fill)");
             }
             broadcastView();
+        } else if (replayed && !persist(projection, "replaying inventory responsibility after a takeover")) {
+            QzArchitect.LOG.error("Projection " + projection.getId() + " replayed its inventory responsibility"
+                + " after a takeover, but the world save could not be updated; a restart replays it again");
         }
         if (running instanceof BuildJob) ((BuildJob) running).publishRefundObservations();
         return true;
@@ -1808,6 +1983,11 @@ public final class ServerProjectionRegistry {
         ProjectionJob job = jobs.remove(Long.valueOf(projectionId));
         RunSnapshot finalSnapshot = null;
         if (job != null) {
+            // 终态保留本片尚未满足的真实义务；不持有整个执行器或重读世界。
+            RunRecord completed = runRecords.get(Long.valueOf(projectionId));
+            if (completed != null && job instanceof BuildJob) {
+                completed.remainingDemand = ((BuildJob) job).supplyDemand();
+            }
             // 终态回执要带这次运行的计数与身份，所以在丢弃执行器之前取一次快照
             try {
                 finalSnapshot = job.snapshot(observations.tick());
@@ -1877,6 +2057,9 @@ public final class ServerProjectionRegistry {
             finalSnapshot != null ? finalSnapshot.getCounters() : RunCounters.unknown(),
             warnings);
         recordOutcome(projectionId, outcome);
+        // BUILD 写点已在写入时逐格 onBuildCellWritten -> invalidateCell 失效：本轮结束不得再做整面
+        // 失效，整面 reset 会清空无关事实、把小范围刷新放大成全投影重扫，违背局部刷新口径；
+        // 只有目标定义变化（MOVE / 删除 / 重新定义）才走 invalidateAll。
         broadcastView();
         notifySettled(player, Operation.BUILD, projectionId, status, detail, outcome);
     }
@@ -1945,9 +2128,70 @@ public final class ServerProjectionRegistry {
         long revision = observations.tick();
         List<ProjectionReadout> readouts = new ArrayList<ProjectionReadout>(projections.size());
         for (Projection projection : projections.values()) {
-            readouts.add(readoutOf(projection, revision));
+            // 公开广播只同步投影元数据；观察摘要与逐格事实必须走 buildView(player) 的连接代授权路径。
+            readouts.add(readoutOf(projection, revision, ProjectionReadout.ObservationSummary.empty()));
         }
         return new View(readouts, revision);
+    }
+
+    /**
+     * 某个玩家连接的授权视图：观察摘要由服务端按该玩家的连接代与授权视距判定后携带。
+     *
+     * <p><b>为什么不改 {@link #buildView()} / {@code broadcastView}</b>：公开投影框、材料行与既有广播
+     * 语义不得收窄。登录是既有的 per-player 发送路径，只有这里按连接代裁剪观察摘要；未授权的玩家
+     * 不携带任何观察摘要（也不泄露位置与明细）。观察摘要取自 {@code readout}，不是全局 {@code snapshot}。</p>
+     */
+    View buildView(EntityPlayerMP player) {
+        long revision = observations.tick();
+        ConnectionEpoch epoch = player == null || player.getUniqueID() == null ? null
+            : ServerSessionRegistry.getInstance().epochOf(player.getUniqueID(), player);
+        Map<Long, RegionBounds> authorizedViews = new LinkedHashMap<Long, RegionBounds>();
+        List<Projection> ordered = new ArrayList<Projection>(projections.values());
+        for (Projection projection : ordered) {
+            if (epoch == null) continue;
+            RegionBounds view = projectionObservations.authorizedView(projection.getId(), epoch);
+            if (view != null && projection.getDimension() == player.dimension) {
+                authorizedViews.put(Long.valueOf(projection.getId()), view);
+            }
+        }
+        Map<Long, ObservationDelta> deltas = new LinkedHashMap<Long, ObservationDelta>();
+        if (epoch != null && !ordered.isEmpty() && !authorizedViews.isEmpty()) {
+            long cursorKey = epoch.value();
+            int start = observationViewCursors.containsKey(Long.valueOf(cursorKey))
+                ? observationViewCursors.get(Long.valueOf(cursorKey)).intValue() : 0;
+            int eligibleRemaining = authorizedViews.size();
+            int remaining = ObservationDelta.MAX_STATES;
+            int nextCursor = start;
+            for (int offset = 0; offset < ordered.size() && remaining > 0; offset++) {
+                int index = (start + offset) % ordered.size();
+                Projection projection = ordered.get(index);
+                RegionBounds view = authorizedViews.get(Long.valueOf(projection.getId()));
+                if (view == null) continue;
+                int allocation = Math.max(1, remaining / Math.max(1, eligibleRemaining));
+                ObservationDelta delta = projectionObservations.delta(projection.getId(), view, epoch, allocation);
+                if (delta != null) {
+                    deltas.put(Long.valueOf(projection.getId()), delta);
+                    remaining -= Math.max(1, delta.getStates().size());
+                } else {
+                    remaining -= 1;
+                }
+                eligibleRemaining--;
+                nextCursor = (index + 1) % ordered.size();
+            }
+            observationViewCursors.put(Long.valueOf(cursorKey), Integer.valueOf(nextCursor));
+        }
+        List<ProjectionReadout> readouts = new ArrayList<ProjectionReadout>(projections.size());
+        for (Projection projection : ordered) {
+            RegionBounds view = epoch == null ? null : authorizedViews.get(Long.valueOf(projection.getId()));
+            ProjectionReadout.ObservationSummary observation = view == null || epoch == null
+                ? ProjectionReadout.ObservationSummary.empty()
+                : observationSummaryFor(projectionObservations, projection.getId(), view, epoch);
+            ProjectionReadout readout = readoutOf(projection, revision, observation);
+            ObservationDelta delta = deltas.get(Long.valueOf(projection.getId()));
+            if (delta != null) readout.withObservationDelta(delta);
+            readouts.add(readout);
+        }
+        return new View(readouts, revision, true);
     }
 
     /**
@@ -2008,14 +2252,26 @@ public final class ServerProjectionRegistry {
     }
 
     private ProjectionReadout readoutOf(Projection projection, long revision) {
+        return readoutOf(projection, revision, observationSummary(projection.getId()));
+    }
+
+    /**
+     * 带调用方给定观察摘要的读数：登录一对一下发时传按该玩家连接代判定出的摘要，广播时传服务端全局摘要。
+     *
+     * <p><b>公开语义不变</b>：投影框、材料行、在途快照、状态与进度都照旧；观察摘要只是可选附加段。</p>
+     */
+    private ProjectionReadout readoutOf(Projection projection, long revision,
+        ProjectionReadout.ObservationSummary observation) {
         ProjectionJob active = currentSessionJob(projection.getId());
         BuildJob preparation = demandPreparations.get(Long.valueOf(projection.getId()));
-        PendingMaterialDemand pendingDemand = active instanceof BuildJob ? ((BuildJob) active).demand
-            : preparation == null ? null : preparation.demand;
-        DemandStatus demandStatus = pendingDemand == null ? DemandStatus.UNKNOWN
+        BuildJob demandOwner = active instanceof BuildJob ? (BuildJob) active : preparation;
+        PendingMaterialDemand pendingDemand = demandOwner == null ? null : demandOwner.demand;
+        RunRecord completed = runRecords.get(Long.valueOf(projection.getId()));
+        DemandStatus demandStatus = pendingDemand == null
+            ? completed == null || completed.remainingDemand.isEmpty() ? DemandStatus.UNKNOWN : DemandStatus.VALID
             : pendingDemand.isComplete() ? DemandStatus.VALID : DemandStatus.PREPARING;
-        Map<MaterialRequirement, Long> demand = pendingDemand == null ? Collections.<MaterialRequirement, Long>emptyMap()
-            : pendingDemand.amounts();
+        Map<MaterialRequirement, Long> demand = demandOwner != null ? demandOwner.supplyDemand()
+            : completed == null ? Collections.<MaterialRequirement, Long>emptyMap() : completed.remainingDemand;
         MaterialManifest manifest = projection.getManifest();
         BudgetSnapshot budget = projection.getBudget();
         MaterialBuffer buffer = projection.getBuffer();
@@ -2061,7 +2317,7 @@ public final class ServerProjectionRegistry {
         RunIdentity identity = run != null ? run.getIdentity()
             : record == null ? null : record.identity;
         RunOutcome outcome = run == null && record != null ? record.outcome : null;
-        return new ProjectionReadout(
+        ProjectionReadout readout = new ProjectionReadout(
             projection.getId(),
             projection.getOwnerName(),
             projection.getState(),
@@ -2085,6 +2341,9 @@ public final class ServerProjectionRegistry {
             budget.getGeneration(),
             budget.getScannedPrefix(),
             budget.getExpectedVolume(), demandStatus, supplySnapshots(projection.getId(), revision), projection.getLayer());
+        // 观察摘要随既有读数下发：公开投影框与既有广播语义不变，只增加服务端已确认的目标分桶。
+        return observation != null && observation.isPresent()
+            ? readout.withObservation(observation).withBlueprintDigest(projection.getQzbpDigest()) : readout;
     }
 
     /**
@@ -2145,7 +2404,633 @@ public final class ServerProjectionRegistry {
         return job != null && carriedOverJobs.contains(job) ? null : job;
     }
 
-    /** 同一 tick 只设一次协作预算，队首保留在上次尚未服务的位置；慢回调返回后不再启动新任务。 */
+    // ── 持久投影观察（任务 13） ────────────────────────────────────────────────────────
+
+    /**
+     * 服务端 tick 的观察推进：懒装配观察面（同维度有玩家且投影有范围），再按统一格预算推进。
+     *
+     * <p>观察不接管 BUILD、付款或终结；装配失败只影响读数质量，不改变业务结论。规则代变化由内容
+     * 注册表修订号驱动，旧解释立即失效并重新收敛。未加载区块只记待确认，不强制加载。</p>
+     */
+    private void advanceObservation() {
+        MinecraftServer server = MinecraftServer.getServer();
+        if (server == null) { return; }
+        // 清单生命周期独立于事实计算；空表也必须撤回所有观察授权。
+        observationTick++;
+        refreshOnlineObservationAuthorizations(server);
+        if (!projections.isEmpty() && MinecraftContributions.isFrozen()) {
+            long ruleRevision = Math.max(1L, MinecraftContributions.current().snapshot().revision());
+            int preparationUnits = OBSERVATION_PREPARATION_UNITS_PER_TICK;
+            for (Projection projection : projections.values()) {
+                long projectionId = projection.getId();
+                if (onlineObservationEpoch(projection, server) == null) {
+                    dropObservationPreparation(projectionId);
+                    if (projectionObservations.isInstalled(projectionId)) {
+                        observationResetsAfterInvalidation.add(Long.valueOf(projectionId));
+                    }
+                    continue;
+                }
+                observationResetsAfterInvalidation.remove(Long.valueOf(projectionId));
+                ObservationGeneration installed = projectionObservations.generation(projectionId);
+                if (installed != null && installed.ruleGeneration() != ruleRevision) {
+                    // 新代必须换掉冻结解释闭包，先投递旧事实失效，再按同一准备预算重装。
+                    projectionObservations.onRuleGeneration(projectionId, ruleRevision);
+                    sendObservationInvalidationsBeforeReset(server, projectionId);
+                    resetObservation(projectionId);
+                }
+                preparationUnits -= ensureObservation(projection, server, ruleRevision, preparationUnits);
+                if (!projectionObservations.isInstalled(projectionId)) {
+                    continue;
+                }
+
+            }
+            projectionObservations.tick(
+                new ProjectionObservationService.ObservationBudget(OBSERVATION_CELLS_PER_TICK));
+        }
+        // 即便没有运行中的 BUILD 也持续轮转事实页；公开广播不具备观察授权语义。
+        if (observationTick % PROGRESS_TICKS_PER_FRAME == 0L) {
+            Object manager = server.getConfigurationManager();
+            if (manager instanceof net.minecraft.server.management.ServerConfigurationManager) {
+                for (Object candidate : ((net.minecraft.server.management.ServerConfigurationManager) manager).playerEntityList) {
+                    if (candidate instanceof EntityPlayerMP) {
+                        EntityPlayerMP player = (EntityPlayerMP) candidate;
+                        BlueprintPlacementNetwork.sendView(player, buildView(player));
+                        sendPendingObservationInvalidations(player, 64);
+                    }
+                }
+            }
+            for (Long projectionId : new ArrayList<Long>(observationResetsAfterInvalidation)) {
+                if (!projectionObservations.hasActiveAuthorization(projectionId.longValue())) {
+                    resetObservation(projectionId.longValue());
+                }
+                observationResetsAfterInvalidation.remove(projectionId);
+            }
+        }
+    }
+
+    /**
+     * 懒装配一份投影的观察面：先跨 tick 推进索引屏障（{@link ObservationPreparation}），ready 之后才
+     * 构造游标并安装。`IndexedBlueprint#getCell` 在 ready 之前抛异常，提前构造游标会把整格误判为不支持。
+     *
+     * <p>打开 / 推进失败按有界退避重试，退避期内不重开定义、不每 tick 刷 WARN；失败与卸载都在这里
+     * 关闭租约。观察预算与装配预算分开：准备消耗 {@code OBSERVATION_PREPARATION_UNITS_PER_TICK}，
+     * 观察消耗 {@code OBSERVATION_CELLS_PER_TICK}，总量都不随投影数增长。</p>
+     *
+     * @return 本次消耗的索引推进单位数
+     */
+    private int ensureObservation(Projection projection, MinecraftServer server, long ruleRevision, int budget) {
+        long id = projection.getId();
+        if (projectionObservations.isInstalled(id) || projection.getBounds() == null) {
+            return 0;
+        }
+        ObservationPreparation preparation = observationPreparations.get(Long.valueOf(id));
+        if (preparation == null) {
+            Long retryAfter = observationRetryAfter.get(Long.valueOf(id));
+            if (retryAfter != null && observationTick < retryAfter.longValue()) {
+                return 0;
+            }
+            try {
+                preparation = ObservationPreparation.open(
+                    projection.getQzbp(), PlacementBlueprints.decodePolicy());
+                observationPreparations.put(Long.valueOf(id), preparation);
+            } catch (IOException | RuntimeException | LinkageError failure) {
+                recordObservationPreparationFailure(id, failure);
+                return 0;
+            }
+        }
+        int used = 0;
+        try {
+            used = preparation.advance(Math.max(0, budget));
+        } catch (IOException | RuntimeException | LinkageError failure) {
+            recordObservationPreparationFailure(id, failure);
+            dropObservationPreparation(id);
+            return 0;
+        }
+        if (preparation.isReady()) {
+            installPreparedObservation(projection, server, ruleRevision, preparation, id);
+        }
+        return used;
+    }
+
+    /** 准备就绪后构造游标并安装；失败关闭已取出的租约并退避，条件不足则保留准备等下个 tick。 */
+    private void installPreparedObservation(Projection projection, MinecraftServer server, long ruleRevision,
+        ObservationPreparation preparation, long id) {
+        RegionBounds bounds = projection.getBounds();
+        ConnectionEpoch epoch = onlineObservationEpoch(projection, server);
+        WorldServer world = server.worldServerForDimension(projection.getDimension());
+        if (bounds == null || epoch == null || world == null) {
+            return;
+        }
+        MinecraftContentRules rules = MinecraftContributions.current();
+        IndexedBlueprint definition = null;
+        try {
+            definition = preparation.detach();
+            TransformedPlacementCursor transformed =
+                new TransformedPlacementCursor(definition, projection.getTransform(), rules);
+            ScopedPlacementCursor cursor = new ScopedPlacementCursor(
+                transformed, resolveScope(transformed.getDimensions()), transformed);
+            MinecraftPlacementWorldBridge bridge = new MinecraftPlacementWorldBridge(
+                world, rules, new MinecraftTileEntityDataAdapter(), MinecraftBlockIdentity.INSTANCE);
+            ObservationGeneration generation = observationSeeds.next(id, ruleRevision, epoch);
+            projectionObservations.install(id, projection.getDimension(), bounds,
+                new ObservationPlane(projection, cursor, rules, bounds),
+                new WorldObservation(world, bridge), generation);
+            observationDefinitions.put(Long.valueOf(id), definition);
+            // 所有权已移交观察面：finally 不得再关它。
+            definition = null;
+            observationSeeds.record(id, generation);
+            observationFailures.remove(Long.valueOf(id));
+            observationRetryAfter.remove(Long.valueOf(id));
+            // 懒装配补授权：首玩家登录可能早于本次安装，那时 subscribe 已被静默丢弃。
+            subscribeOnlinePlayers(projection, server, bounds);
+        } catch (RuntimeException | LinkageError failure) {
+            recordObservationPreparationFailure(id, failure);
+        } finally {
+            if (definition != null) {
+                try {
+                    definition.close();
+                } catch (IOException failure) {
+                    QzArchitect.LOG.warn("Could not release an uninstalled observation definition lease", failure);
+                }
+            }
+            dropObservationPreparation(id);
+        }
+    }
+
+    /** 记录一次装配失败并按有界指数退避安排重试；退避期内不重开定义。 */
+    private void recordObservationPreparationFailure(long projectionId, Throwable failure) {
+        Long key = Long.valueOf(projectionId);
+        int failures = observationFailures.containsKey(key)
+            ? observationFailures.get(key).intValue() + 1 : 1;
+        observationFailures.put(key, Integer.valueOf(failures));
+        long delay = ObservationPreparation.retryDelayTicks(failures);
+        observationRetryAfter.put(key, Long.valueOf(observationTick + delay));
+        QzArchitect.LOG.warn("Could not prepare the persistent observation plane for projection "
+            + projectionId + "; retrying in " + delay + " ticks", failure);
+    }
+
+    /** 关闭并移除一份准备中的租约；未准备好或已失败都必须真正关闭，已移交时为无操作。 */
+    private void dropObservationPreparation(long projectionId) {
+        ObservationPreparation preparation = observationPreparations.remove(Long.valueOf(projectionId));
+        if (preparation == null) {
+            return;
+        }
+        try {
+            preparation.close();
+        } catch (IOException failure) {
+            QzArchitect.LOG.warn("Could not release an observation preparation lease for projection "
+                + projectionId, failure);
+        }
+    }
+
+    private void refreshOnlineObservationAuthorizations(MinecraftServer server) {
+        Object manager = server.getConfigurationManager();
+        if (!(manager instanceof net.minecraft.server.management.ServerConfigurationManager)) return;
+        for (Object candidate : ((net.minecraft.server.management.ServerConfigurationManager) manager).playerEntityList) {
+            if (candidate instanceof EntityPlayerMP) {
+                authorizeObservation((EntityPlayerMP) candidate);
+            }
+        }
+    }
+
+    private void sendObservationInvalidationsBeforeReset(MinecraftServer server, long projectionId) {
+        for (Object candidate : server.getConfigurationManager().playerEntityList) {
+            if (!(candidate instanceof EntityPlayerMP)) continue;
+            EntityPlayerMP player = (EntityPlayerMP) candidate;
+            if (player.getUniqueID() == null) continue;
+            ConnectionEpoch epoch = ServerSessionRegistry.getInstance().epochOf(player.getUniqueID(), player);
+            if (epoch == null) continue;
+            for (ObservationInvalidation invalidation : projectionObservations.pollInvalidations(projectionId, epoch, 256)) {
+                BlueprintPlacementNetwork.sendInvalidation(player, invalidation);
+            }
+        }
+    }
+
+    private void sendPendingObservationInvalidations(EntityPlayerMP player, int limit) {
+        if (player == null || limit <= 0 || player.getUniqueID() == null) return;
+        ConnectionEpoch epoch = ServerSessionRegistry.getInstance().epochOf(player.getUniqueID(), player);
+        if (epoch == null) return;
+        int remaining = limit;
+        for (Projection projection : projections.values()) {
+            if (remaining <= 0) break;
+            List<ObservationInvalidation> pending = projectionObservations.pollInvalidations(
+                projection.getId(), epoch, remaining);
+            for (ObservationInvalidation invalidation : pending) {
+                BlueprintPlacementNetwork.sendInvalidation(player, invalidation);
+            }
+            remaining -= pending.size();
+        }
+    }
+
+    /** 安装意愿仅来自实例绑定且处于视距内的连接；不代替装配后的逐连接授权。 */
+    private static ConnectionEpoch onlineObservationEpoch(Projection projection, MinecraftServer server) {
+        for (Object candidate : server.getConfigurationManager().playerEntityList) {
+            if (!(candidate instanceof EntityPlayerMP)) continue;
+            EntityPlayerMP player = (EntityPlayerMP) candidate;
+            if (player.getUniqueID() == null) continue;
+            ConnectionEpoch epoch = ServerSessionRegistry.getInstance().epochOf(player.getUniqueID(), player);
+            if (epoch != null && authorizedObservationBounds(player, projection, serverViewDistance(player)) != null) return epoch;
+        }
+        return null;
+    }
+
+    /**
+     * 安装成功后为同维度在线玩家补一次观察授权。
+     *
+     * <p><b>为什么需要</b>：观察面是懒装配的——玩家登录那一刻 session 可能还不存在，
+     * {@link ProjectionObservationService#subscribe} 会把那次订阅静默丢弃；在线新建投影同样要等下一个 tick
+     * 才装配。装配成功后按每个玩家当前会话的连接代补订阅，否则读数会永久停在"没有有效订阅"。</p>
+     *
+     * <p>逐一代补，不互相覆盖：{@link ProjectionObservationService#ensureSubscribed} 只对"该连接代自己
+     * 已有有效授权"返回 false，其他连接代一律新增，先登录者已拿到的授权不因后来者失效。这里只读在线玩家
+     * 列表，不读世界、不加载区块。</p>
+     */
+    private void subscribeOnlinePlayers(Projection projection, MinecraftServer server, RegionBounds view) {
+        Object manager = server.getConfigurationManager();
+        if (!(manager instanceof net.minecraft.server.management.ServerConfigurationManager)) {
+            return;
+        }
+        for (Object candidate : ((net.minecraft.server.management.ServerConfigurationManager) manager).playerEntityList) {
+            if (!(candidate instanceof EntityPlayerMP)) {
+                continue;
+            }
+            EntityPlayerMP player = (EntityPlayerMP) candidate;
+            if (player.getUniqueID() == null) {
+                continue;
+            }
+            refreshObservationAuthorization(player, projection);
+        }
+    }
+
+    /** BUILD 写后局部失效：只把该格标脏，由观察预算重新收敛。 */
+    void onBuildCellWritten(Projection projection, int x, int y, int z) {
+        projectionObservations.invalidateCell(projection.getId(), projection.getDimension(), x, y, z,
+            ObservationInvalidation.InvalidationReason.BUILD_WRITE);
+    }
+
+    static boolean acceptsProjectionCount(int count) {
+        return count >= 0 && count <= BlueprintPlacementProtocol.VIEW_MAX_PROJECTIONS;
+    }
+
+    /** 将投影范围裁剪到服务端 view distance；客户端 renderDistance 不能扩大该授权。 */
+    static RegionBounds clipToServerView(RegionBounds projection, int playerX, int playerZ, int viewDistanceChunks) {
+        if (projection == null) return null;
+        long radius = Math.max(1L, (long) viewDistanceChunks) * 16L;
+        long minX = Math.max((long) projection.minX(), (long) playerX - radius);
+        long maxX = Math.min((long) projection.maxX(), (long) playerX + radius);
+        long minZ = Math.max((long) projection.minZ(), (long) playerZ - radius);
+        long maxZ = Math.min((long) projection.maxZ(), (long) playerZ + radius);
+        if (minX > maxX || minZ > maxZ) return null;
+        return RegionBounds.at((int) minX, projection.minY(), (int) minZ,
+            maxX - minX + 1L, projection.sizeY(), maxZ - minZ + 1L);
+    }
+
+    private static int serverViewDistance(EntityPlayerMP player) {
+        MinecraftServer server = MinecraftServer.getServer();
+        if (server == null || server.getConfigurationManager() == null) return 2;
+        return Math.max(1, server.getConfigurationManager().getViewDistance());
+    }
+
+    private static RegionBounds authorizedObservationBounds(EntityPlayerMP player, Projection projection,
+        int viewDistanceChunks) {
+        if (player == null || projection == null || player.dimension != projection.getDimension()) return null;
+        return clipToServerView(projection.getBounds(), (int) Math.floor(player.posX),
+            (int) Math.floor(player.posZ), viewDistanceChunks);
+    }
+
+    /** 授权该玩家在现有视距内的投影观察；订阅绑定本次连接的连接代。 */
+    private void authorizeObservation(EntityPlayerMP player) {
+        if (player.getUniqueID() == null) {
+            return;
+        }
+        ConnectionEpoch epoch = ServerSessionRegistry.getInstance().epochOf(player.getUniqueID(), player);
+        if (epoch == null) {
+            return;
+        }
+        ConnectionEpoch replaced = replacedObservationEpoch(observationEpochs.put(player.getUniqueID(), epoch), epoch);
+        if (replaced != null) {
+            // 新实例先登录、旧实例后登出时，旧实例的 logout 不再拥有当前会话；在这里回收旧代，
+            // 既不误停新代，也不让 dead epoch 永久占住观察授权。
+            for (Projection projection : projections.values()) {
+                projectionObservations.subscriptionStopped(projection.getId(), replaced,
+                    ProjectionSubscription.InvalidationReason.RECONNECT);
+            }
+        }
+        for (Projection projection : projections.values()) {
+            refreshObservationAuthorization(player, projection);
+        }
+    }
+
+    private void refreshObservationAuthorization(EntityPlayerMP player, Projection projection) {
+        if (player == null || projection == null || player.getUniqueID() == null) return;
+        ConnectionEpoch epoch = ServerSessionRegistry.getInstance().epochOf(player.getUniqueID(), player);
+        if (epoch == null) return;
+        RegionBounds view = authorizedObservationBounds(player, projection, serverViewDistance(player));
+        if (view == null) {
+            projectionObservations.subscriptionStopped(projection.getId(), epoch,
+                ProjectionSubscription.InvalidationReason.DIMENSION);
+            return;
+        }
+        if (!projectionObservations.updateSubscriptionView(projection.getId(), epoch, view)) {
+            projectionObservations.ensureSubscribed(projection.getId(), projection.getDimension(), epoch, view);
+        }
+    }
+
+    /** 新连接代替换旧连接代时返回旧代；首次登录或同代重复事件不产生清理动作。 */
+    static ConnectionEpoch replacedObservationEpoch(ConnectionEpoch previous, ConnectionEpoch current) {
+        if (previous == null || current == null || previous.equals(current)) {
+            return null;
+        }
+        return previous;
+    }
+
+    /** 释放全部观察面与定义租约（换世界会话 / 停机）；不影响任何材料或终结责任。 */
+    private void releaseObservationState() {
+        projectionObservations.uninstallAll();
+        for (IndexedBlueprint definition : observationDefinitions.values()) {
+            try {
+                definition.close();
+            } catch (IOException failure) {
+                QzArchitect.LOG.warn("Could not release a persistent observation definition lease", failure);
+            }
+        }
+        observationDefinitions.clear();
+        // 跨 tick 准备中的租约也要关闭：否则换世界 / 停机后文件句柄与索引临时文件泄漏，且静态注册表在
+        // 新世界会话里复用同一投影 id 时会消费上一会话的定义。先复制键集，避免边遍历边移除。
+        for (Long preparationId : new ArrayList<Long>(observationPreparations.keySet())) {
+            dropObservationPreparation(preparationId.longValue());
+        }
+        observationPreparations.clear();
+        // 退避负缓存同样属于当前世界会话：新会话里旧 id 的失败不该压住新投影的重试。
+        observationRetryAfter.clear();
+        observationFailures.clear();
+        observationEpochs.clear();
+        observationViewCursors.clear();
+        observationResetsAfterInvalidation.clear();
+        // 水位属于当前世界会话：换世界 / 停机必须清空，否则新世界里复用的投影 id 会继承旧世界的代。
+        observationSeeds.clear();
+    }
+
+    /** 释放单个投影的观察面；MOVE 或删除后旧位置读数不得残留。 */
+    private void resetObservation(long projectionId) {
+        observationResetsAfterInvalidation.remove(Long.valueOf(projectionId));
+        // 卸载前先记下当前水位：单格 / 区块 / 规则 / 连接换代不经过安装路径，不记下来重装就会回退。
+        observationSeeds.record(projectionId, projectionObservations.generation(projectionId));
+        projectionObservations.uninstall(projectionId);
+        IndexedBlueprint definition = observationDefinitions.remove(Long.valueOf(projectionId));
+        if (definition != null) {
+            try {
+                definition.close();
+            } catch (IOException failure) {
+                QzArchitect.LOG.warn("Could not release the observation definition lease of projection "
+                    + projectionId, failure);
+            }
+        }
+        // 尚未 ready 的准备租约同样归本次卸载所有；留着会泄漏句柄，MOVE 后也会带着旧卸载目标继续推进。
+        dropObservationPreparation(projectionId);
+        observationRetryAfter.remove(Long.valueOf(projectionId));
+        observationFailures.remove(Long.valueOf(projectionId));
+    }
+
+    /** 投影读数中的观察摘要；未安装观察面时为空摘要（协议侧据此不写该段）。 */
+    private ProjectionReadout.ObservationSummary observationSummary(long projectionId) {
+        if (!projectionObservations.isInstalled(projectionId)) {
+            return ProjectionReadout.ObservationSummary.empty();
+        }
+        return summaryOf(projectionObservations.snapshot(projectionId));
+    }
+
+    /**
+     * 授权观察摘要：走 {@code readout}，只有该连接代持有效订阅且请求范围落在授权视距内才返回事实。
+     *
+     * <p>未授权返回空摘要（{@code isPresent() == false}），协议侧因此不写观察段，不泄露位置与明细。
+     * 这是 {@code readout} 的真实消费点（登录一对一发送），不是摆设接口。</p>
+     */
+    static ProjectionReadout.ObservationSummary observationSummaryFor(ProjectionObservationService service,
+        long projectionId, RegionBounds view, ConnectionEpoch epoch) {
+        if (service == null || epoch == null) {
+            return ProjectionReadout.ObservationSummary.empty();
+        }
+        ProjectionObservationService.Readout readout = service.readout(projectionId, view, epoch);
+        return readout.isAuthorized() && readout.state() != null
+            ? summaryOf(readout.state(), epoch.value())
+            : ProjectionReadout.ObservationSummary.empty();
+    }
+
+    private static ProjectionReadout.ObservationSummary summaryOf(ObservedTargetState state) {
+        return summaryOf(state, state.generation().connectionEpoch().value());
+    }
+
+    private static ProjectionReadout.ObservationSummary summaryOf(ObservedTargetState state, long recipientEpoch) {
+        ObservationGeneration generation = state.generation();
+        return new ProjectionReadout.ObservationSummary(
+            generation.targetGeneration(), generation.ruleGeneration(), generation.observationGeneration(),
+            recipientEpoch, generation.chunkEpoch(), generation.batch(),
+            state.getSatisfiedCount(), state.getMissingCount(), state.getContentPendingCount(),
+            state.getUnobservedCount(), state.getUnsupportedCount(), state.excludedCount(),
+            state.isComplete(), observationDiagnostic(state));
+    }
+
+    /** 只汇总授权读数内的事实；规划完整也不能吞掉不支持或待确认的具体原因。 */
+    private static String observationDiagnostic(ObservedTargetState state) {
+        StringBuilder evidence = new StringBuilder(512);
+        appendDiagnostic(evidence, state.diagnostic());
+        for (ObservedTargetState.CellState fact : state.cells()) {
+            if (fact.status() == ObservedTargetState.Status.SATISFIED
+                || fact.status() == ObservedTargetState.Status.MISSING) continue;
+            if (evidence.length() > 0) evidence.append("\n");
+            appendDiagnostic(evidence, fact.status() + " @ " + fact.cell());
+            appendDiagnostic(evidence, " [");
+            appendDiagnostic(evidence, fact.source());
+            appendDiagnostic(evidence, "] ");
+            appendDiagnostic(evidence, fact.cause());
+            // 构造先限字符数，再复用既有512字节码点安全裁剪，不能复制Mod的任意长异常。
+            if (evidence.length() >= 512) break;
+        }
+        if (evidence.length() == 0) return "";
+        return ExpectedActual.of("诊断摘要（超限部分省略）\n" + evidence, null).getExpected();
+    }
+
+    private static void appendDiagnostic(StringBuilder evidence, String text) {
+        if (text != null && evidence.length() < 512) {
+            evidence.append(text, 0, Math.min(text.length(), 512 - evidence.length()));
+        }
+    }
+
+    /** 区块生命周期事件：只影响本维度已安装的观察面，不强制加载、不重扫无关区域。 */
+    @SubscribeEvent
+    public void onObservationChunkLoad(ChunkEvent.Load event) {
+        if (!(event.world instanceof WorldServer)) {
+            return;
+        }
+        projectionObservations.invalidateChunkAll(event.world.provider.dimensionId,
+            event.getChunk().xPosition, event.getChunk().zPosition,
+            ObservationInvalidation.InvalidationReason.CHUNK_LOAD);
+    }
+
+    @SubscribeEvent
+    public void onObservationChunkUnload(ChunkEvent.Unload event) {
+        if (!(event.world instanceof WorldServer)) {
+            return;
+        }
+        projectionObservations.invalidateChunkAll(event.world.provider.dimensionId,
+            event.getChunk().xPosition, event.getChunk().zPosition,
+            ObservationInvalidation.InvalidationReason.CHUNK_UNLOAD);
+    }
+
+    /**
+     * 方块破坏事件：第三方改动也会让该格旧读数失效。
+     *
+     * <p>放置走同一条路由（见 {@link #onObservationBlockPlace}）：破坏与放置都是该格的第三方世界变更，
+     * 必须立即失效该格旧事实，不能只靠周期复查补漏——否则放置成功后旧事实会继续停在 SATISFIED。</p>
+     */
+    @SubscribeEvent
+    public void onObservationBlockBreak(BlockEvent.BreakEvent event) {
+        routeBlockChange(event);
+    }
+
+    /**
+     * 方块放置事件：与破坏一致，第三方放置成功后立即失效该格旧事实。
+     *
+     * <p>限定 {@link WorldServer}，只把受影响格标脏；不强制加载区块、不全量重扫。</p>
+     */
+    @SubscribeEvent
+    public void onObservationBlockPlace(BlockEvent.PlaceEvent event) {
+        routeBlockChange(event);
+    }
+
+    /** 破坏 / 放置共用的路由：非服务端世界一律不处理，只把该格标脏。 */
+    private void routeBlockChange(BlockEvent event) {
+        if (event == null || !(event.world instanceof WorldServer)) {
+            return;
+        }
+        projectionObservations.invalidateCellAt(event.world.provider.dimensionId, event.x, event.y, event.z,
+            ObservationInvalidation.InvalidationReason.BLOCK_CHANGE);
+    }
+
+    /** 完整目标面：由真实变换游标 + 内容规则装配，不接触 World，也不假定运行期放置模式。 */
+    private static final class ObservationPlane implements ProjectionObservationService.TargetPlane {
+
+        private final Projection projection;
+        private final ScopedPlacementCursor cursor;
+        private final MinecraftContentRules rules;
+        private final RegionBounds bounds;
+
+        private ObservationPlane(Projection projection, ScopedPlacementCursor cursor,
+            MinecraftContentRules rules, RegionBounds bounds) {
+            this.projection = projection;
+            this.cursor = cursor;
+            this.rules = rules;
+            this.bounds = bounds;
+        }
+
+        @Override public long volume() { return cursor.getVolume(); }
+
+        @Override public int worldX(long index) { return (int) ((long) bounds.minX() + cursor.domainX(index)); }
+
+        @Override public int worldY(long index) { return (int) ((long) bounds.minY() + cursor.domainY(index)); }
+
+        @Override public int worldZ(long index) { return (int) ((long) bounds.minZ() + cursor.domainZ(index)); }
+
+        @Override public long indexOf(int x, int y, int z) {
+            long dx = (long) x - bounds.minX();
+            long dy = (long) y - bounds.minY();
+            long dz = (long) z - bounds.minZ();
+            long sizeX = bounds.sizeX();
+            long sizeY = bounds.sizeY();
+            long sizeZ = bounds.sizeZ();
+            if (dx < 0L || dy < 0L || dz < 0L || dx >= sizeX || dy >= sizeY || dz >= sizeZ) {
+                return -1L;
+            }
+            return (dy * sizeZ + dz) * sizeX + dx;
+        }
+
+        @Override public ProjectionObservationService.PlannedCell plan(long index) throws IOException {
+            PlacementSlot slot = cursor.get(index);
+            if (!slot.isSupported()) {
+                PlacementDiagnostic diagnostic = slot.getDiagnostic();
+                String stage = diagnostic == null ? "unsupported" : diagnostic.getStage();
+                String reason = diagnostic == null ? "目标位置没有可用内容" : diagnostic.getReason();
+                if ("ignored".equals(stage)) {
+                    return ProjectionObservationService.PlannedCell.excluded("capture", reason);
+                }
+                if ("unobserved".equals(stage)) {
+                    return ProjectionObservationService.PlannedCell.pending("capture", reason);
+                }
+                return ProjectionObservationService.PlannedCell.unsupported("target", reason);
+            }
+            BlueprintState state = slot.getState();
+            if (state.isEmpty() && !projection.isForce()) {
+                // 非强制模式下空格不是清理目标：模式外位置不进入分母。
+                return ProjectionObservationService.PlannedCell.excluded("mode", "非强制模式下空格不构成目标");
+            }
+            ResolvedBlockState resolved = rules.resolve(slot.getContent());
+            if (resolved == null) {
+                return ProjectionObservationService.PlannedCell.unsupported("target", "无法解析目标内容");
+            }
+            if (rules.isLiquid(resolved)) {
+                FluidSourceObservation fluid = rules.observeFluid(state.getType(), resolved);
+                if (fluid == null || !fluid.isReliableSource()) {
+                    // 非源流体（流动 / 下落 / 无法判定）不参与目标进度，也不伪装成缺失。
+                    return ProjectionObservationService.PlannedCell.excluded("fluid",
+                        fluid == null ? "无法可靠判定流体源" : fluid.getCause());
+                }
+            }
+            if (slot.getContent().getComponent(ComponentData.BLOCK_ENTITY) == null
+                && rules.components().hasTileEntity(resolved)) {
+                return ProjectionObservationService.PlannedCell.unsupported("target", "蓝图遗漏必需的 TileEntity NBT");
+            }
+            // 观察无法重建 BUILD / VERIFY 的运行期模式：持久 Projection 不保存 GameType——模式在受理当刻由
+            // PlacementModeAdapterFactory.forPlayer 从玩家实例取，而观察是懒装配的，安装时既拿不到那个玩家
+            // 也拿不到当时代。凭空取 survival 会把 Creative 的"恢复完整 TE / 精确组件"说成 host-presence，
+            // 凭空取 creative 又会把 survival 刻意省略 TE 说成必须精确匹配——两者都会把观察事实说反。
+            // 因此这里不虚构模式，直接采用游标对该槽位给出的比较口径（TransformedPlacementCursor 对可执行
+            // 槽位一律给 EXACT_COMPONENT）：组件不匹配只计入 CONTENT_PENDING，绝不虚报满足。
+            // 已知限制：survival 下省略 TE 的容器会长期停在 CONTENT_PENDING；要消除它必须让 Projection
+            // 持久保存 BUILD 模式，属独立改动，不在本批用猜测改 BUILD 语义。
+            EffectivePlacementTarget observed = new EffectivePlacementTarget(
+                slot.getContent(), new ContentId[0], slot.getComparison());
+            return ProjectionObservationService.PlannedCell.target(observed, "target");
+        }
+    }
+
+    /** 真实世界观察：复用放置世界桥的匹配语义，区块未加载时调用方不会读世界。 */
+    private static final class WorldObservation implements ProjectionObservationService.ObservationWorld {
+
+        private final WorldServer world;
+        private final MinecraftPlacementWorldBridge bridge;
+
+        private WorldObservation(WorldServer world, MinecraftPlacementWorldBridge bridge) {
+            this.world = world;
+            this.bridge = bridge;
+        }
+
+        @Override public boolean chunkLoaded(int x, int z) {
+            return world.getChunkProvider() != null && world.getChunkProvider().chunkExists(x >> 4, z >> 4);
+        }
+
+        // 真实世界桥总能给出"读到了什么"这一事实：未加载区块已在调用方拦截，到这里区块必定已驻留，
+        // 状态/组件匹配结果就是可信的观察事实，不存在"未知"分支。
+        @Override public boolean observationAvailable(ObservedWorldCell cell, EffectivePlacementTarget target) {
+            return true;
+        }
+
+        @Override public boolean stateMatches(ObservedWorldCell cell, EffectivePlacementTarget target) {
+            return bridge.matchesStateBeforeWrite(cell, target);
+        }
+
+        @Override public boolean contentMatches(ObservedWorldCell cell, EffectivePlacementTarget target) {
+            return bridge.matches(cell, target);
+        }
+    }
+
+    /**
+     * 服务端 tick：同一 tick 只设一次协作预算，队首保留在上次尚未服务的位置；慢回调返回后不再启动新任务。
+     *
+     * <p><b>注解必须落在这个 public 方法上</b>：本方法经 {@code FMLCommonHandler.instance().bus()}
+     * 触达（见 {@link #register()}）。注解一旦游离到别的成员上，{@code tickNow} / BUILD 推进 / dirty
+     * 落盘 / 观察收敛整条流水线就永远不会被触发。</p>
+     */
     @SubscribeEvent
     public void onServerTick(TickEvent.ServerTickEvent event) {
         mutate(() -> tickNow(event));
@@ -2161,6 +3046,8 @@ public final class ServerProjectionRegistry {
         // 整方法早退的漏洞）。每次最多完整保存一份投影，把主线程被一次 flush 占用的时间钉在
         // "一份投影"上有界；失败的保留 dirty 并移到队尾，下个节拍再试。
         // 已登记降级：完整 encode + 磁盘写仍在主线程、不可中断，因此这里不声称"deadline 已有硬上界"。
+        // 观察推进在作业推进之前：它只读已加载区块、按独立格预算收敛，不占用 BUILD 预算也不改变材料账。
+        advanceObservation();
         CellWorkBudget work = new CellWorkBudget();
         work.start(ServerPlacementConfig.getPlacementBudgetNanos());
         ticksSinceBudgetView++;
@@ -2256,7 +3143,15 @@ public final class ServerProjectionRegistry {
      * 却不知道原因。</p>
      */
     public void onServerStopping() {
-        mutate(() -> stopNow());
+        mutate(() -> {
+            stopNow();
+            // 观察面与定义租约随世界会话结束释放；Forge 注册同步注销，避免重复注册与停机后回调。
+            releaseObservationState();
+            if (forgeObservationRegistered) {
+                MinecraftForge.EVENT_BUS.unregister(this);
+                forgeObservationRegistered = false;
+            }
+        });
     }
 
     /**
@@ -2464,7 +3359,56 @@ public final class ServerProjectionRegistry {
         }
         // 登录即同步一次投影视图：投影跨会话持久（不变量 P1），客户端刚上线时本地没有任何投影读数，
         // 而它需要立刻知道"世界上还有哪些我（或别人）标记过的投影"
-        BlueprintPlacementNetwork.sendView(player, buildView());
+        // 登录即建立本次连接的观察订阅（授权 + 连接代），断开时只停自己的那一代。
+        authorizeObservation(player);
+        // 一对一下发按该玩家连接代裁剪观察摘要；无参 buildView() 仍保留给广播，公开投影框 / 材料行不变。
+        BlueprintPlacementNetwork.sendView(player, buildView(player));
+    }
+
+    /**
+     * 登出：立即失效该连接的观察读数并允许重新收敛；不影响 BUILD、材料与终结责任。
+     *
+     * <p><b>顶号时序</b>：新实例登录会写 {@code observationEpochs[UUID] = epoch2}，旧实例的登出事件
+     * 可能在其后到达。此时会话注册表已把该 UUID 的会话换给新实例，{@code epochOf} 对旧实例返回
+     * {@code null}——本次登出不得移除 epoch2 条目，更不得停新连接的订阅。</p>
+     */
+    @SubscribeEvent
+    public void onPlayerLoggedOut(PlayerEvent.PlayerLoggedOutEvent event) {
+        if (!(event.player instanceof EntityPlayerMP)) {
+            return;
+        }
+        EntityPlayerMP player = (EntityPlayerMP) event.player;
+        UUID playerId = player.getUniqueID();
+        if (playerId == null) {
+            return;
+        }
+        // 只有事件实例仍是当前会话（旧实例被顶号后 epochOf 返回 null），且表中条目正是这一代，
+        // 本次登出才拥有它——只 remove 匹配项，绝不按 UUID 无条件移除新会话的条目。
+        ConnectionEpoch epoch = logoutEpoch(
+            ServerSessionRegistry.getInstance().epochOf(playerId, player), observationEpochs.get(playerId));
+        if (epoch == null) {
+            return;
+        }
+        observationEpochs.remove(playerId);
+        for (Projection projection : projections.values()) {
+            // 精确移除该连接代的授权：不能拿 subscribedEpoch（任一授权）去停掉该投影的全部订阅。
+            projectionObservations.subscriptionStopped(projection.getId(), epoch,
+                ProjectionSubscription.InvalidationReason.RECONNECT);
+        }
+    }
+
+    /**
+     * 登出归属判定（纯函数，包内可见以便用例直接钉住顶号时序）。
+     *
+     * @param sessionEpoch 会话注册表给出的“该实例当前会话代”；旧实例被顶号后为 {@code null}
+     * @param storedEpoch  观察表中按 UUID 记录的连接代；没有记录时为 {@code null}
+     * @return 只有事件实例仍是当前会话、且表中记录的正是这一代时返回该代；否则返回 {@code null}
+     */
+    static ConnectionEpoch logoutEpoch(ConnectionEpoch sessionEpoch, ConnectionEpoch storedEpoch) {
+        if (sessionEpoch == null || storedEpoch == null || !sessionEpoch.equals(storedEpoch)) {
+            return null;
+        }
+        return storedEpoch;
     }
 
     /**
@@ -2884,7 +3828,7 @@ public final class ServerProjectionRegistry {
          * 建造的<b>段级子相位</b>（Q18 裁定）。
          *
          * <p>相位只在<b>一个有界轴向工作片内</b>循环：PREFLIGHT（段内准备）→ APPLY（写方块）→ FINALIZE
-         * （恢复允许的 TE）→ NOTIFY（尽力刷新）
+         * （恢复允许的 TE）→ VERIFY（瞬时只读核对）→ NOTIFY（尽力刷新）
          * → RELEASE（汇总、释放未开工预留、归还列），然后回 PREFLIGHT 处理下一段。
          * BUILD 先经过 DEFINITION 完整校验屏障，共用 tick deadline；观测仍映为准备阶段。</p>
          *
@@ -2898,6 +3842,7 @@ public final class ServerProjectionRegistry {
             PREFLIGHT,
             APPLY,
             FINALIZE,
+            VERIFY,
             NOTIFY,
             RELEASE,
             SETTLING,
@@ -2933,6 +3878,10 @@ public final class ServerProjectionRegistry {
         private final TargetProbePort targetProbe;
         private final MinecraftTileEntityDataAdapter tileEntityAdapter;
         private final PlacementModeAdapter modeAdapter;
+        private final club.heiqi.qz_architect.integration.minecraft.PlacementTargetResolver targetResolver;
+        // 仅保留当前工作片及相邻成对闭包；未决组结算完成后随片释放。
+        private final Map<Long, PlacementSlot> effectiveSlots = new LinkedHashMap<Long, PlacementSlot>();
+        private final Map<PlacementSlot, MaterialPrice> effectivePrices = new LinkedHashMap<PlacementSlot, MaterialPrice>();
         private final PlacementItemCostResolver itemCostResolver;
         /** 材料托管端口（每段一次差额托管，见 {@link MaterialEscrow}）。 */
         private final MaterialEscrow escrow;
@@ -2992,6 +3941,10 @@ public final class ServerProjectionRegistry {
         private String refundVerdict = "unknown";
         /** 本段 APPLY 已写方块、等待 FINALIZE 即时确认的格（域内索引）。 */
         private final Set<Long> appliedCells = new LinkedHashSet<Long>();
+        /** PREFLIGHT 冻结候选写成员；VERIFY 只观察实际写入集合，不用跳过成员伪造绑定。 */
+        private final Map<Long, EffectivePlacementTarget> verificationTargets = new LinkedHashMap<>();
+        private long verificationWarnings;
+        private final List<Long> verificationMembers = new ArrayList<>();
         /**
          * 本段触碰过的区块列键（{@link ChunkSupply#keyOf}）：RELEASE 时排序归还<b>全部已收敛闭包列</b>。
          *
@@ -3002,6 +3955,11 @@ public final class ServerProjectionRegistry {
         /** 本段需求（运行期结构，不持久化、不进 MaterialManifest、不进 ProjectionCodec）。 */
         private final PendingMaterialDemand demand = new PendingMaterialDemand();
         private MaterialRequirements segmentRequired = new MaterialRequirements();
+        /** 当前片的容器条款在 PREFLIGHT 冻结；扣款只发生于 APPLY 的首副作用前。 */
+        private final Map<Long, FluidRequirement> fluidRequirements = new LinkedHashMap<>();
+        private final Map<Long, FluidContainerTransaction> fluidTransactions = new LinkedHashMap<>();
+        private final MinecraftContentRules fluidRules;
+        private boolean fluidPersistencePending;
         /** 本段已预留量（RELEASE / 终态释放）。 */
         private MaterialRequirements segmentReserved = new MaterialRequirements();
         /** 当前段冻结动作；只在段级预规划模式存在，RELEASE 后丢弃。 */
@@ -3096,8 +4054,11 @@ public final class ServerProjectionRegistry {
             this.targetProbe = worldBridge;
             this.cursor = cursor;
             this.stateAdapter = stateAdapter;
+            this.fluidRules = stateAdapter instanceof MinecraftContentRules ? (MinecraftContentRules) stateAdapter
+                : MinecraftContributions.isFrozen() ? MinecraftContributions.current() : null;
             this.tileEntityAdapter = tileEntityAdapter;
             this.modeAdapter = modeAdapter;
+            this.targetResolver = new club.heiqi.qz_architect.integration.minecraft.PlacementTargetResolver(stateAdapter, tileEntityAdapter);
             this.itemCostResolver = itemCostResolver;
             this.escrow = escrow;
             this.settled = settled;
@@ -3321,6 +4282,7 @@ public final class ServerProjectionRegistry {
                     case PREFLIGHT: prepareSegment(); break;
                     case APPLY: applySegment(); break;
                     case FINALIZE: finalizeSegment(); break;
+                    case VERIFY: verifySegment(); break;
                     case NOTIFY: notifySegment(); break;
                     case RELEASE: return WorkAdvance.sliceComplete();
                     default: throw new IllegalStateException("Cannot advance build work in " + entered);
@@ -3348,9 +4310,15 @@ public final class ServerProjectionRegistry {
                 throw new IllegalStateException("Cannot release unsettled unit charges");
             }
             appliedCells.clear();
+            verificationTargets.clear();
+            verificationMembers.clear();
+            effectiveSlots.clear();
+            effectivePrices.clear();
             touchedColumns.clear();
             demand.clear();
             segmentRequired = new MaterialRequirements();
+            fluidRequirements.clear();
+            fluidTransactions.clear();
             segmentReserved = new MaterialRequirements();
             segmentActionPlan = null;
             dynamicSkippedOccupied.clear();
@@ -3531,10 +4499,7 @@ public final class ServerProjectionRegistry {
                     return;
                 }
                 if (!slot.isSupported()) {
-                    if (projection.getMode() == PlacementMode.STRICT) {
-                        failAt(Status.UNSUPPORTED_TRANSFORM, null, x, y, z);
-                        return;
-                    }
+                    if (ownsAssembly(index)) recordRecoverySkip(index, slot, "Unsupported placement target");
                     cellIndex++;
                     return;
                 }
@@ -3551,7 +4516,6 @@ public final class ServerProjectionRegistry {
                     cellIndex++;
                     return;
                 }
-                validateTileEntityData(slot);
                 Unit unit = unitAt(index, slot, x, y, z);
                 if (unit == null) {
                     // 非锚点组员：由锚点所在段拥有并写入
@@ -3559,13 +4523,7 @@ public final class ServerProjectionRegistry {
                     return;
                 }
                 if (unit.incomplete) {
-                    if (projection.getMode() == PlacementMode.STRICT) {
-                        failAt(Status.UNSUPPORTED_TRANSFORM, null, x, y, z);
-                        return;
-                    }
-                    skippedGroups++;
-                    addWarningSample("skipped an incomplete assembly group near "
-                        + x + "," + y + "," + z);
+                    recordRecoverySkip(index, slot, "UNSUPPORTED: incomplete or incompatible effective assembly");
                     cellIndex++;
                     return;
                 }
@@ -3592,7 +4550,25 @@ public final class ServerProjectionRegistry {
             }
             // 末格回调可以耗尽时间；来源事务是下一项工作，不能借末格的原子边界越界启动。
             if (!workBudget.hasTimeLeft()) return;
-            Status escrowFailure = escrow.escrow(projection, segmentRequired);
+            MaterialRequirements supply = segmentRequired;
+            if (!demand.fluidAmounts().isEmpty()) {
+                if (fluidRules == null) { fail(Status.NOT_ENOUGH_ITEMS, null); return; }
+                supply = new MaterialRequirements();
+                for (MaterialRequirements.Entry entry : segmentRequired.entries()) {
+                    supply.add(entry.getRequirement(), entry.getCount());
+                }
+                Map<MaterialRequirement, Long> planned = fluidRules.planFluidSupply(demand.amounts(),
+                    demand.fluidAmounts(), projection.getBuffer());
+                for (Map.Entry<MaterialRequirement, Long> entry : planned.entrySet()) {
+                    long additional = entry.getValue() - demand.amounts().getOrDefault(entry.getKey(), 0L);
+                    if (additional > 0L) {
+                        net.minecraft.item.ItemStack sample = MaterialIdentities.toStack(entry.getKey().sample(), 1L);
+                        supply.add(RequiredItemStack.ofItemTag(sample.getItem(), sample.getItemDamage(), 1,
+                            sample.getTagCompound()), Math.toIntExact(additional));
+                    }
+                }
+            }
+            Status escrowFailure = escrow.escrow(projection, supply);
             if (escrowFailure != null) {
                 fail(escrowFailure, null);
                 return;
@@ -3605,6 +4581,7 @@ public final class ServerProjectionRegistry {
                 }
                 segmentReserved.add(entry.getRequirement(), entry.getCount());
             }
+            if (!prepareFluidPayments()) return;
             enterPhase(Stage.APPLY);
         }
 
@@ -3616,8 +4593,6 @@ public final class ServerProjectionRegistry {
         private boolean prepareUnit(Unit unit) throws IOException {
             if (!unitReady(unit)) return false;
             PlacementSlot anchorSlot = slot(unit.anchorIndex);
-            validateTileEntityData(anchorSlot);
-            if (unit.partnerIndex >= 0L) validateTileEntityData(slot(unit.partnerIndex));
             int ax = worldX(unit.anchorIndex);
             int ay = worldY(unit.anchorIndex);
             int az = worldZ(unit.anchorIndex);
@@ -3634,6 +4609,11 @@ public final class ServerProjectionRegistry {
                 pz = worldZ(unit.partnerIndex);
                 partnerNeeds = !matchesDesired(partnerSlot, px, py, pz, true);
             }
+            // 同代价格是资源类别的权威；匹配只免除当前需求，不能免除漂移后的付款。
+            unitPrice(anchorSlot);
+            // 动态轮次中的当前匹配可能在 APPLY 前改变，所有候选成员都保留冻结目标。
+            verificationTargets.put(unit.anchorIndex, verificationTarget(anchorSlot));
+            if (partnerSlot != null) verificationTargets.put(unit.partnerIndex, verificationTarget(partnerSlot));
             if (!anchorNeeds && !partnerNeeds) {
                 skippedMatchedActions++;
                 recordAction(unit, PlacementActionPlan.ActionKind.SKIP_MATCHED);
@@ -3676,6 +4656,9 @@ public final class ServerProjectionRegistry {
                 placedActions++;
             }
             recordAction(unit, kind);
+            if (unit.partnerIndex >= 0L && !unitPrice(anchorSlot).fluidRequirements().isEmpty()) {
+                throw new IOException("Unsupported grouped fluid unit");
+            }
             addUnitCost(unit.anchorIndex, anchorSlot);
             return true;
         }
@@ -3699,13 +4682,23 @@ public final class ServerProjectionRegistry {
             return true;
         }
 
+        /** 将冻结的流体义务翻译为实际容器需求，供 BUILD、补料和材料读数共用。 */
+        private Map<MaterialRequirement, Long> supplyDemand() {
+            if (demand.fluidAmounts().isEmpty() || fluidRules == null) return demand.amounts();
+            return fluidRules.planFluidSupply(demand.amounts(), demand.fluidAmounts(), projection.getBuffer());
+        }
+
         private void addUnitCost(long anchorIndex, PlacementSlot anchorSlot) throws IOException {
-            RequiredItemStack required =
-                itemCostResolver.resolve(anchorSlot.getContent(), desired(anchorSlot));
-            if (required != null) {
-                segmentRequired.add(required);
-                demand.add(anchorIndex, required);
+            MaterialPrice price = unitPrice(anchorSlot);
+            if (!price.fluidRequirements().isEmpty()) {
+                // 现有容器事务恰好对应一个源单元；不把复合价格降格为空物品价格。
+                if (price.fluidRequirements().size() != 1 || !price.items().isEmpty()) {
+                    throw new IOException("Unsupported composite fluid unit price");
+                }
+                fluidRequirements.put(Long.valueOf(anchorIndex), price.fluidRequirements().get(0));
             }
+            for (RequiredItemStack item : price.items()) segmentRequired.add(item);
+            demand.add(anchorIndex, price);
         }
 
         // ── APPLY ─────────────────────────────────────────────────────────────────────
@@ -3795,7 +4788,31 @@ public final class ServerProjectionRegistry {
             if (!segmentPassesFinished()) {
                 return;
             }
-            enterPhase(Stage.NOTIFY);
+            verificationMembers.addAll(appliedCells);
+            enterPhase(Stage.VERIFY);
+        }
+
+        private EffectivePlacementTarget verificationTarget(PlacementSlot slot) {
+            return new EffectivePlacementTarget(slot.getContent(), new ContentId[0], slot.getComparison());
+        }
+
+        /** 瞬时只读核对只产生 warning；漂移、流走或不可读均不能撤销已确认交付。 */
+        private void verifySegment() {
+            if (cellIndex < verificationMembers.size() && workBudget.tryStartCell()) {
+                long index = verificationMembers.get(Math.toIntExact(cellIndex));
+                int x = worldX(index), y = worldY(index), z = worldZ(index);
+                if (!chunkReady(x, z)) { stalled = true; return; }
+                EffectivePlacementTarget target = verificationTargets.get(index);
+                if (target == null) throw new IllegalStateException("Written member has no verification binding: " + index);
+                boolean matched = club.heiqi.qz_architect.blueprint.placement.PlacementVerification.verifyMember(
+                    worldObservation, PlacementActionPlan.ActionKind.PLACE, new ObservedWorldCell(x, y, z), target);
+                if (!matched) {
+                    verificationWarnings++;
+                    addWarningSample("VERIFY: target changed or unobservable @ " + x + "," + y + "," + z);
+                }
+                cellIndex++;
+            }
+            if (cellIndex >= verificationMembers.size()) enterPhase(Stage.NOTIFY);
         }
 
         /** 几何拥有者未必是规范锚点；任何整组读写之前先登记并等齐两列。 */
@@ -3853,6 +4870,19 @@ public final class ServerProjectionRegistry {
                     : checkEditable(partnerSlot, px, py, pz))) {
                     return false;
                 }
+                if (!unitPrice(anchorSlot).fluidRequirements().isEmpty()) {
+                    if (unit.partnerIndex >= 0L) {
+                        failAt(Status.PLACEMENT_FAILED, new IllegalStateException("Unsupported grouped fluid unit"), ax, ay, az);
+                        return false;
+                    }
+                    if (finalizePass) return true;
+                    if (!fluidTransactions.containsKey(Long.valueOf(unit.anchorIndex))) {
+                        // DYNAMIC 预检匹配后发生漂移：重新登记需求并冻结付款，缺料必须零写退出。
+                        addUnitCost(unit.anchorIndex, anchorSlot);
+                        if (!prepareFluidPayments()) return false;
+                    }
+                    return writeFluidUnit(unit, anchorSlot, ax, ay, az);
+                }
                 if (!pendingUnits.containsKey(Long.valueOf(unit.anchorIndex)) && !chargeUnit(unit, anchorSlot)) {
                     return false;
                 }
@@ -3878,7 +4908,7 @@ public final class ServerProjectionRegistry {
                     settleUnit(unit.anchorIndex, true);
                 }
                 return true;
-            } catch (RuntimeException | LinkageError | StackOverflowError failure) {
+            } catch (IOException | RuntimeException | LinkageError | StackOverflowError failure) {
                 worldBridge.clearObservation();
                 refundVerdict = "decision-exception;actual=unknown";
                 settleUnit(unit.anchorIndex, false);
@@ -3889,12 +4919,111 @@ public final class ServerProjectionRegistry {
             }
         }
 
+        /** 只读冻结整片的容器分配；同一 B 单位不能承诺给两个安装单元。 */
+        private boolean prepareFluidPayments() {
+            if (fluidRequirements.isEmpty()) return true;
+            Map<MaterialIdentity, Long> selected = new LinkedHashMap<>();
+            for (Map.Entry<Long, FluidContainerTransaction> existing : fluidTransactions.entrySet()) {
+                if (demand.contains(existing.getKey())) {
+                    MaterialIdentity identity = existing.getValue().supply();
+                    selected.put(identity, Math.addExact(selected.getOrDefault(identity, 0L), 1L));
+                }
+            }
+            for (Map.Entry<Long, FluidRequirement> requirement : fluidRequirements.entrySet()) {
+                if (fluidTransactions.containsKey(requirement.getKey())) continue;
+                TransferKey key = TransferKey.of("build:" + projection.getId() + ":" + java.util.UUID.randomUUID());
+                FluidContainerTransaction transaction = null;
+                for (MaterialBuffer.Entry entry : projection.getBuffer().entries()) {
+                    MaterialIdentity identity = entry.getKey();
+                    if (projection.getBuffer().availableOf(identity) <= selected.getOrDefault(identity, 0L)) continue;
+                    if (fluidRules == null) {
+                        fail(Status.PLACEMENT_FAILED, new IllegalStateException("Missing fluid container rules"));
+                        return false;
+                    }
+                    club.heiqi.qz_architect.blueprint.adapter.ConversionResult<FluidContainerTransaction> candidate =
+                        fluidRules.freezeFluidContainer(identity, requirement.getValue(), key);
+                    if (candidate.kind() == club.heiqi.qz_architect.blueprint.adapter.ConversionResult.Kind.SUPPORTED) {
+                        transaction = candidate.value();
+                        selected.put(identity, Math.addExact(selected.getOrDefault(identity, 0L), 1L));
+                        break;
+                    }
+                    if (candidate.kind() == club.heiqi.qz_architect.blueprint.adapter.ConversionResult.Kind.FAILED) {
+                        fail(Status.PLACEMENT_FAILED, candidate.cause());
+                        return false;
+                    }
+                }
+                if (transaction == null) {
+                    fail(Status.NOT_ENOUGH_ITEMS, null);
+                    return false;
+                }
+                fluidTransactions.put(requirement.getKey(), transaction);
+            }
+            return true;
+        }
+
+        /** 复用流体事务的唯一世界写点；普通 UnitChargeReceipt 不参与流体付款。 */
+        private boolean writeFluidUnit(Unit unit, PlacementSlot slot, int x, int y, int z) {
+            FluidContainerTransaction transaction = fluidTransactions.get(Long.valueOf(unit.anchorIndex));
+            if (!lifecycle.state().responsibilities().contains("build-fluid-settlement")) {
+                lifecycle.retainResponsibility("build-fluid-settlement");
+            }
+            fluidPersistencePending = true;
+            InventoryEffect effect = new MinecraftFluidPlacementAdapter().applyFluid(transaction.requirement(), transaction,
+                new WorldWriteContext(worldBridge, new ObservedWorldCell(x, y, z),
+                    new EffectivePlacementTarget(slot.getContent(), new ContentId[0], slot.getComparison()),
+                    projection.getInventoryLedger(), () -> {
+                        if (!persistFluidState("fluid attempting")) return false;
+                        return true;
+                    }));
+            if (effect.disposition() == InventoryEffect.Disposition.CHARGED) {
+                demand.resolve(unit.anchorIndex);
+            }
+            worldWriteEntered |= effect.unknown() || !effect.confirmed().isEmpty();
+            if (!effect.confirmed().isEmpty()) {
+                placedBlocks++;
+                appliedCells.add(Long.valueOf(unit.anchorIndex));
+            }
+            boolean saved = persistFluidState("fluid outcome");
+            if (effect.unknown() || !saved) {
+                failAt(Status.PLACEMENT_FAILED, null, x, y, z);
+                return false;
+            }
+            if (!effect.confirmed().isEmpty()) return true;
+            if (effect.disposition() == InventoryEffect.Disposition.ALREADY_SATISFIED) {
+                demand.resolve(unit.anchorIndex);
+                return true;
+            }
+            failAt(effect.disposition() == InventoryEffect.Disposition.AWAITING_MATERIAL
+                ? Status.NOT_ENOUGH_ITEMS : Status.PLACEMENT_FAILED, null, x, y, z);
+            return false;
+        }
+
+        private boolean persistFluidState(String reason) {
+            fluidPersistencePending = true;
+            if (!ServerProjectionRegistry.getInstance().persist(projection, reason)) return false;
+            fluidPersistencePending = false;
+            return true;
+        }
+
+        /** 未知只接受账本中的明确证明；不读取世界，也不把停机或取消当作无效果。 */
+        private boolean drainFluidResponsibility() {
+            PersistentInventoryLedger ledger = projection.getInventoryLedger();
+            boolean credited = ledger.creditReturns();
+            if (credited || fluidPersistencePending || !ledger.hasUnresolvedTransfers()) {
+                if (lifecycle.state().responsibilities().contains("build-fluid-settlement")
+                    && !persistFluidState("fluid settlement")) return false;
+            }
+            if (ledger.hasUnresolvedTransfers()) return false;
+            lifecycle.releaseResponsibility("build-fluid-settlement");
+            return true;
+        }
+
         /** 成员只返回写结果；退款与终态均由单元层统一提交。 */
         private MemberResult writeMember(
             PlacementSlot slot, int x, int y, int z, boolean finalizePass, boolean frozenWrite,
             UnitChargeReceipt receipt, Map<MaterialIdentity, Long> removedMaterials) {
             try {
-                ResolvedState target = desired(slot);
+                ResolvedBlockState target = desired(slot);
                 refundVerdict = "write-call@" + x + "," + y + "," + z;
                 if (!finalizePass && frozenWrite && projection.isForce()
                     && !worldObservation.isAir(x, y, z)) {
@@ -3909,6 +5038,7 @@ public final class ServerProjectionRegistry {
                         mergeMaterials(removedMaterials, removal.materialIdentities());
                     }
                     if (slot.getState().isEmpty()) {
+                        appliedCells.add(Long.valueOf(domainIndex(x, y, z)));
                         return MemberResult.SUCCESS;
                     }
                 }
@@ -3927,8 +5057,7 @@ public final class ServerProjectionRegistry {
                     propertyRestore.restoreProperties(x, y, z, slot.getContent()), receipt, x, y, z);
                 if (!restored.success) return restored;
                 ComponentData data = slot.getContent().getComponent(ComponentData.BLOCK_ENTITY);
-                if (data != null && modeAdapter.restoreTileEntityData(target.getBlock(), target.getMetadata(), data,
-                    classifiedContainer(slot, target))) {
+                if (data != null) {
                     MemberResult applied = acceptEffect(
                         componentApply.applyComponent(x, y, z, ComponentChange.replace(data)), receipt, x, y, z);
                     if (!applied.success) return applied;
@@ -3983,9 +5112,11 @@ public final class ServerProjectionRegistry {
         /** 对写调用已成功的格做 placed 确认（同格 APPLY/FINALIZE 不重复加；零写匹配格不算）。 */
         private void confirmPlaced(Unit unit) {
             if (appliedCells.remove(Long.valueOf(unit.anchorIndex))) {
+                verificationMembers.add(unit.anchorIndex);
                 placedBlocks++;
             }
             if (unit.partnerIndex >= 0L && appliedCells.remove(Long.valueOf(unit.partnerIndex))) {
+                verificationMembers.add(unit.partnerIndex);
                 placedBlocks++;
             }
         }
@@ -3994,7 +5125,12 @@ public final class ServerProjectionRegistry {
 
         private void notifyMember(long index) {
             int x = worldX(index), z = worldZ(index);
-            if (chunks.loaded(x, z)) worldBridge.notifyClient(x, worldY(index), z);
+            if (chunks.loaded(x, z)) {
+                int y = worldY(index);
+                worldBridge.notifyClient(x, y, z);
+                // BUILD 写后局部失效：该格重新观察，不重扫无关区域。
+                ServerProjectionRegistry.getInstance().onBuildCellWritten(projection, x, y, z);
+            }
         }
 
         private void notifySegment() throws IOException {
@@ -4032,6 +5168,10 @@ public final class ServerProjectionRegistry {
                 throw new IllegalStateException("Cannot release unsettled unit charges");
             }
             appliedCells.clear();
+            verificationTargets.clear();
+            verificationMembers.clear();
+            effectiveSlots.clear();
+            effectivePrices.clear();
             releasedSlots += finished.cellCount();
 
             // 本片全部组已结算；按供块记账列序归还整个闭包，未来层可重新登记。
@@ -4080,11 +5220,25 @@ public final class ServerProjectionRegistry {
         /** 终态出口的幂等释放：所有预留回到可用余额（取消 / 接管 / 停机 / 硬失败）。 */
         private void releaseAllReservations() {
             if (purpose == Purpose.PREPARE_DEMAND) return;
-            demand.clear();
+            // 释放的是预留；未消费义务仍供失败后的读数与补料使用。
             MaterialBuffer buffer = projection.getBuffer();
             releaseSegmentReservations();
             // 剩余预留由容器的需求归属账释放，不把精确库存条目当作需求。
             buffer.releaseAllReservations();
+        }
+
+        /** 预留与首写收费共用同一安装单元价格，拒绝结果不能折成免费。 */
+        private MaterialPrice unitPrice(PlacementSlot slot) throws IOException {
+            if (!modeAdapter.requiresMaterials()) return MaterialPrice.free();
+            MaterialPrice cached = effectivePrices.get(slot);
+            if (cached != null) return cached;
+            club.heiqi.qz_architect.blueprint.adapter.ConversionResult<MaterialPrice> result =
+                itemCostResolver.resolve(slot.getContent(), desired(slot));
+            if (result.kind() != club.heiqi.qz_architect.blueprint.adapter.ConversionResult.Kind.SUPPORTED) {
+                throw new IOException("Could not price placement unit: " + result.diagnostic(), result.cause());
+            }
+            effectivePrices.put(slot, result.value());
+            return result.value();
         }
 
         /**
@@ -4093,14 +5247,13 @@ public final class ServerProjectionRegistry {
          * @return false 表示预留不足（零写终结，不透支），调用方立即返回
          */
         private boolean chargeUnit(Unit unit, PlacementSlot anchorSlot) {
-            RequiredItemStack required;
+            MaterialPrice price;
             try {
-                required = itemCostResolver.resolve(anchorSlot.getContent(), desired(anchorSlot));
+                price = unitPrice(anchorSlot);
             } catch (IOException failure) {
                 throw new IllegalStateException("Could not resolve placement item cost", failure);
             }
-            Map<MaterialRequirement, Long> amounts = required == null ? Collections.<MaterialRequirement, Long>emptyMap()
-                : Collections.singletonMap(MaterialIdentities.requirementOf(required), Long.valueOf(1L));
+            Map<MaterialRequirement, Long> amounts = price.requirements();
             UnitChargeReceipt receipt;
             try {
                 receipt = projection.getBuffer().consumeReserved(unit.anchorIndex, amounts);
@@ -4248,14 +5401,40 @@ public final class ServerProjectionRegistry {
             if (!group.isMember()) {
                 return new Unit(index, -1L, false);
             }
+            if (!ownsAssembly(index)) return null;
             if (!cursor.isGroupComplete(index)) {
-                // 裁域后残缺：宽松模式整组跳过并计数，STRICT 硬失败（绝不只写一半）
+                // 能力不足与占位冲突分开：所有模式都跳过不可恢复组。
                 return new Unit(index, -1L, true);
             }
             long partner = cursor.partnerDomainIndex(index);
+            PlacementSlot other = slot(partner);
+            if (!other.isSupported() || !stateAdapter.isCompatibleAssembly(slot.getContent(), other.getContent())) {
+                return new Unit(index, -1L, true);
+            }
             if (segments.compare(x, y, z, worldX(partner), worldY(partner), worldZ(partner)) > 0) return null;
             // 几何上最早的成员拥有安装权；成本与组内写入顺序始终归规范锚点。
             return group.isAnchor() ? new Unit(index, partner, false) : new Unit(partner, index, false);
+        }
+
+        /** 遍历最早的组员记一次跳过；跨段同样使用本轮冻结的遍历顺序。 */
+        private boolean ownsAssembly(long index) throws IOException {
+            long partner = cursor.partnerDomainIndex(index);
+            return partner < 0L || segments.compare(worldX(index), worldY(index), worldZ(index),
+                worldX(partner), worldY(partner), worldZ(partner)) <= 0;
+        }
+
+        private void recordRecoverySkip(long index, PlacementSlot slot, String reason) throws IOException {
+            skippedGroups++;
+            if (warningSamples.size() >= RunWarnings.MAX_SAMPLES) return;
+            club.heiqi.qz_architect.blueprint.placement.PlacementDiagnostic diagnostic = slot.getDiagnostic();
+            if (diagnostic == null && slot.isSupported() && !slot.getState().isEmpty()) {
+                diagnostic = new club.heiqi.qz_architect.blueprint.placement.PlacementDiagnostic(
+                    slot.getState().getType(), cursor.originalIndex(index), cursor.targetIndex(index),
+                    "effective-assembly", "partner=" + cursor.partnerDomainIndex(index), reason);
+            }
+            String sample = diagnostic == null ? reason + " target=" + cursor.targetIndex(index) : diagnostic.toString();
+            addWarningSample(sample);
+            QzArchitect.LOG.warn("Blueprint recovery skipped: " + sample);
         }
 
         // ── 观测 ─────────────────────────────────────────────────────────────────────
@@ -4326,7 +5505,7 @@ public final class ServerProjectionRegistry {
         }
 
         RunWarnings warnings() {
-            return RunWarnings.of(skippedGroups, 0L, warningSamples, null);
+            return RunWarnings.of(skippedGroups, verificationWarnings, warningSamples, null);
         }
 
         private void addWarningSample(String sample) {
@@ -4523,10 +5702,13 @@ public final class ServerProjectionRegistry {
         /** 释放成功才撤销责任；异常保留 DRAINING，后续 tick 继续收敛。 */
         private boolean drainResources() {
             try {
+                if (!drainFluidResponsibility()) return false;
                 releaseAllReservations();
                 lifecycle.releaseResponsibility("build-reservations");
                 if (!releaseDefinition()) return false;
                 chunks.releaseAll();
+                effectiveSlots.clear();
+                effectivePrices.clear();
                 lifecycle.releaseResponsibility("build-window");
                 return lifecycle.state().responsibilities().isEmpty();
             } catch (RuntimeException | LinkageError failure) {
@@ -4596,18 +5778,15 @@ public final class ServerProjectionRegistry {
             if (!slot.isSupported()) {
                 return null;
             }
-            ResolvedState target = desired(slot);
+            ResolvedBlockState target = desired(slot);
             ComponentData data = slot.getContent().getComponent(ComponentData.BLOCK_ENTITY);
             return ExpectedActual.of(
                 describeExpected(slot, target, data),
                 worldBridge.describeActual(detail.getX(), detail.getY(), detail.getZ()));
         }
 
-        private String describeExpected(PlacementSlot slot, ResolvedState target, ComponentData data) throws IOException {
-            boolean restore = data != null
-                && modeAdapter.restoreTileEntityData(target.getBlock(), target.getMetadata(), data,
-                    classifiedContainer(slot, target));
-            return worldBridge.describeExpected(target, data, restore);
+        private String describeExpected(PlacementSlot slot, ResolvedBlockState target, ComponentData data) throws IOException {
+            return worldBridge.describeExpected(target, data, data != null);
         }
 
         /** 段级子相位 → 观测阶段（显式表；{@code DONE} 不是可观测阶段）。 */
@@ -4620,6 +5799,8 @@ public final class ServerProjectionRegistry {
                     return ProgressStage.APPLY;
                 case FINALIZE:
                     return ProgressStage.FINALIZE;
+                case VERIFY:
+                    return ProgressStage.VERIFY;
                 case NOTIFY:
                     return ProgressStage.NOTIFY;
                 case RELEASE:
@@ -4630,7 +5811,7 @@ public final class ServerProjectionRegistry {
             }
         }
 
-        private ResolvedState desired(PlacementSlot slot) {
+        private ResolvedBlockState desired(PlacementSlot slot) {
             try {
                 return stateAdapter.resolve(slot.getContent());
             } catch (IOException failure) {
@@ -4644,10 +5825,6 @@ public final class ServerProjectionRegistry {
             return result;
         }
 
-        private boolean classifiedContainer(PlacementSlot slot, ResolvedState target) {
-            return prepared(slot).isContainer();
-        }
-
         private boolean matchesDesired(PlacementSlot slot, int x, int y, int z, boolean exactTileEntity) {
             worldBridge.clearObservation();
             refundVerdict = "effective-target-readback@" + x + "," + y + "," + z;
@@ -4655,13 +5832,11 @@ public final class ServerProjectionRegistry {
             if (!projection.isForce() && targetState.isEmpty()) {
                 return worldObservation.isEmpty(x, y, z);
             }
-            ComponentData data = slot.getContent().getComponent(ComponentData.BLOCK_ENTITY);
-            ResolvedState target = desired(slot);
-            boolean exact = exactTileEntity
-                && modeAdapter.restoreTileEntityData(target.getBlock(), target.getMetadata(), data,
-                    classifiedContainer(slot, target));
-            return targetProbe.probeTarget(x, y, z, slot.getContent(), exact
-                ? TargetProbePort.Comparison.EXACT_COMPONENT : TargetProbePort.Comparison.COMPONENT_PRESENCE);
+            TargetProbePort.Comparison comparison = slot.getComparison();
+            if (!exactTileEntity && comparison == TargetProbePort.Comparison.EXACT_COMPONENT) {
+                comparison = TargetProbePort.Comparison.COMPONENT_PRESENCE;
+            }
+            return targetProbe.probeTarget(x, y, z, slot.getContent(), comparison);
         }
 
         private int worldX(long index) {
@@ -4732,24 +5907,28 @@ public final class ServerProjectionRegistry {
         }
 
         private PlacementSlot slot(long index) {
+            PlacementSlot cached = effectiveSlots.get(index);
+            if (cached != null) return cached;
             try {
-                return cursor.get(index);
-            } catch (IOException failure) {
-                throw new IllegalStateException("Could not transform blueprint placement state", failure);
-            }
-        }
-
-        private void validateTileEntityData(PlacementSlot slot) {
-            try {
-                for (ComponentData component : slot.getContent().getComponents()) {
-                    if (!MinecraftTileEntityDataAdapter.supports(component)) {
-                        throw new IllegalArgumentException("Unsupported component: " + component.getId());
+                PlacementSlot source = cursor.get(index);
+                PlacementSlot result = source;
+                if (source.isSupported() && purpose != Purpose.REMOVE) {
+                    club.heiqi.qz_architect.blueprint.adapter.ConversionResult<club.heiqi.qz_architect.blueprint.placement.EffectivePlacementTarget> prepared =
+                        targetResolver.prepare(source.getContent(), modeAdapter);
+                    if (prepared.kind() == club.heiqi.qz_architect.blueprint.adapter.ConversionResult.Kind.FAILED) {
+                        throw new IOException("Could not prepare placement target: " + prepared.diagnostic(), prepared.cause());
                     }
+                    result = prepared.kind() == club.heiqi.qz_architect.blueprint.adapter.ConversionResult.Kind.SUPPORTED
+                        ? PlacementSlot.effective(prepared.value())
+                        : PlacementSlot.unsupported(new club.heiqi.qz_architect.blueprint.placement.PlacementDiagnostic(
+                            source.getState().getType(), cursor.originalIndex(index), cursor.targetIndex(index),
+                            "effective-target", "partner=" + cursor.partnerDomainIndex(index),
+                            prepared.kind() + ": " + prepared.diagnostic()));
                 }
-                ComponentData data = slot.getContent().getComponent(ComponentData.BLOCK_ENTITY);
-                PlacementTileEntityValidation.validate(tileEntityAdapter, desired(slot), data);
+                effectiveSlots.put(index, result);
+                return result;
             } catch (IOException failure) {
-                throw new IllegalArgumentException("Blueprint TileEntity NBT is invalid", failure);
+                throw new IllegalStateException("Could not prepare blueprint placement target", failure);
             }
         }
     }

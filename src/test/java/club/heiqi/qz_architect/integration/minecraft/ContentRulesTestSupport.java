@@ -13,17 +13,21 @@ import club.heiqi.qz_architect.blueprint.adapter.AdapterRegistry;
 public final class ContentRulesTestSupport implements AutoCloseable {
     private final List<Runnable> restore = new ArrayList<Runnable>();
     public ContentRulesTestSupport() throws Exception {
+        ContributionRegistry isolated = null;
         for (Field field : MinecraftContributions.class.getDeclaredFields()) {
             if (!Modifier.isStatic(field.getModifiers())) continue;
             field.setAccessible(true);
-            if (field.getType() == ContributionRegistry.class) snapshot(field.get(null), true);
+            if (field.getType() == ContributionRegistry.class) { isolated = (ContributionRegistry) field.get(null); snapshot(isolated, true); }
             else if (!Modifier.isFinal(field.getModifiers())) {
                 Object previous = field.get(null);
                 restore.add(() -> set(field, null, previous));
                 reset(field, null);
             }
         }
-        MinecraftContributions.registerVanilla();
+        HostContentContributor.register(isolated);
+        Field installed = MinecraftContributions.class.getDeclaredField("installed");
+        installed.setAccessible(true);
+        installed.setBoolean(null, true);
     }
     private void snapshot(Object object, boolean clear) throws Exception {
         for (Field field : object.getClass().getDeclaredFields()) {
@@ -62,7 +66,7 @@ public final class ContentRulesTestSupport implements AutoCloseable {
     }
     public static MinecraftContentRules rules() {
         ContributionRegistry registry = new ContributionRegistry();
-        MinecraftContributions.registerVanilla(registry);
+        HostContentContributor.register(registry);
         registry.freeze();
         return new MinecraftContentRules(registry.snapshot());
     }

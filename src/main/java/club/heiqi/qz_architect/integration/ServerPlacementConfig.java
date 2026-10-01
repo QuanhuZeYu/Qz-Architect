@@ -147,6 +147,7 @@ public final class ServerPlacementConfig {
         BlueprintDecodePolicy.DEFAULT_MAX_TILE_ENTITY_PAYLOAD_BYTES;
     private static volatile long maxDecompressedTileEntityPayloadBytes =
         BlueprintDecodePolicy.DEFAULT_MAX_DECOMPRESSED_TILE_ENTITY_PAYLOAD_BYTES;
+    private static volatile long maxManifestEntries = BlueprintDecodePolicy.DEFAULT_MAX_MANIFEST_ENTRIES;
 
     static {
         reload();
@@ -221,6 +222,8 @@ public final class ServerPlacementConfig {
         maxDecompressedTileEntityPayloadBytes = longOrDefault(
             QzArchitectConfigSchema.MAX_DECOMPRESSED_TILE_ENTITY_PAYLOAD_BYTES,
             BlueprintDecodePolicy.DEFAULT_MAX_DECOMPRESSED_TILE_ENTITY_PAYLOAD_BYTES);
+        maxManifestEntries = longOrDefault(QzArchitectConfigSchema.MAX_MANIFEST_ENTRIES,
+            BlueprintDecodePolicy.DEFAULT_MAX_MANIFEST_ENTRIES);
         RefundLimits next = new RefundLimits(
             intOrDefault(QzArchitectConfigSchema.REFUND_FILE_BYTES, MAX_REFUND_FILE_BYTES),
             intOrDefault(QzArchitectConfigSchema.REFUND_QUEUE_RECORDS, MAX_REFUND_QUEUE_RECORDS),
@@ -295,6 +298,11 @@ public final class ServerPlacementConfig {
         return (int) maxDecompressedTileEntityPayloadBytes;
     }
 
+    /** 来源清单条目数量上限：默认 long 域上限，运行态由服务端配置驱动。 */
+    public static long getMaxManifestEntries() {
+        return maxManifestEntries;
+    }
+
     /** 服务器放置请求使用的收紧 decode policy（十项，全部由配置层 12 键驱动）。 */
     public static BlueprintDecodePolicy decodePolicy() {
         return BlueprintDecodePolicy.builder()
@@ -310,6 +318,7 @@ public final class ServerPlacementConfig {
             .maxCellComponentPayloadBytes(maxCellComponentPayloadBytes)
             .maxTileEntityPayloadBytes(maxTileEntityPayloadBytes)
             .maxDecompressedTileEntityPayloadBytes(maxDecompressedTileEntityPayloadBytes)
+            .maxManifestEntries(maxManifestEntries)
             .build();
     }
 

@@ -80,6 +80,20 @@ public class ProjectionProgressStateTest {
         assertTrue(state.effectiveView().getProjections().isEmpty());
     }
 
+    @Test
+    public void effectiveViewRetainsObservationAuthorizationWhenComposingSupplies() {
+        ProjectionReadout row = new ProjectionReadout(3L, "owner", ProjectionState.MARKED,
+            0, 0, 64, 0, null, OrthogonalTransform.identity(), 0L, 0L, false,
+            Collections.<ProjectionReadout.MaterialLine>emptyList())
+            .withObservation(new ProjectionReadout.ObservationSummary(1L, 2L, 3L, 4L, 5L, 6L,
+                0L, 0L, 0L, 0L, 0L, 0L, false, ""));
+        ProjectionProgressState state = new ProjectionProgressState();
+
+        assertTrue(state.updateView(new View(Collections.singletonList(row), 1L)));
+        assertTrue(state.effectiveView().getProjections().get(0).getObservation().isPresent());
+        assertEquals(4L, state.effectiveView().getProjections().get(0).getObservation().getConnectionEpoch());
+    }
+
     private static View budgetView(long revision, BudgetStatus status, long generation, long prefix,
         String material, long amount) throws Exception {
         ProjectionReadout.MaterialLine line = new ProjectionReadout.MaterialLine(

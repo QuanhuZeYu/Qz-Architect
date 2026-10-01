@@ -1,5 +1,6 @@
 package club.heiqi.qz_architect.client;
 
+import java.util.List;
 import java.util.Objects;
 
 import org.lwjgl.opengl.GL11;
@@ -10,6 +11,9 @@ import club.heiqi.qz_architect.client.config.QzArchitectClientConfig;
 import club.heiqi.qz_architect.blueprint.model.StateValue;
 import club.heiqi.qz_architect.client.placement.ClientPlacementSession;
 import club.heiqi.qz_architect.client.placement.PlacementGhostPreview;
+import club.heiqi.qz_architect.client.placement.ProjectionObservationClient;
+import club.heiqi.qz_architect.client.placement.ProjectionTargetView;
+import club.heiqi.qz_architect.blueprint.ghost.TargetRenderState;
 import club.heiqi.qz_architect.client.render.GhostRenderContext;
 import club.heiqi.qz_architect.client.render.PlacementGhostShader;
 import club.heiqi.qz_architect.client.render.PlacementBoundsRenderer;
@@ -68,6 +72,11 @@ public final class BlueprintPreviewRenderer {
      * <p>编译跑在渲染阶段且含 GL 显示列表构建，比扫描贵；同样先取 2 ms 再按实机帧时校准。</p>
      */
     private static final long GHOST_COMPILE_BUDGET_NANOS = 2_000_000L;
+    /** 逐格 marker 以轮转方式绘制，避免投影体积直接变成每帧全量扫描。 */
+    private static final int PROJECTION_MARKERS_PER_FRAME = 256;
+    private int projectionMarkerViewCursor;
+    private PlacementGhostPreview renderedModels;
+    private long authoritativeViewRevision = Long.MIN_VALUE;
 
     private final ClientBlueprintCaptureController controller;
     private final ClientBlueprintPlacementController placementController;
@@ -89,12 +98,18 @@ public final class BlueprintPreviewRenderer {
         FMLCommonHandler.instance().bus().register(this);
     }
 
+    public void unregister() {
+        MinecraftForge.EVENT_BUS.unregister(this);
+        FMLCommonHandler.instance().bus().unregister(this);
+    }
+
     @SubscribeEvent
     public void onClientTick(TickEvent.ClientTickEvent event) {
         if (event.phase != TickEvent.Phase.END) {
             return;
         }
         Minecraft minecraft = Minecraft.getMinecraft();
+        placementController.getProjectionObservationClient().drain(64);
         if (minecraft == null || minecraft.theWorld == null
             || !placementController.hasPreviewFor(minecraft.theWorld)) {
             scanSession = null;
@@ -108,6 +123,7 @@ public final class BlueprintPreviewRenderer {
             scanLastNanos = 0L;
         }
         PlacementGhostPreview preview = ensureGhostPreview();
+        syncAuthoritativeTargetView(preview);
         if (preview != null && minecraft != null && minecraft.theWorld != null
             && placementController.hasPreviewFor(minecraft.theWorld)) {
             try {
@@ -137,6 +153,7 @@ public final class BlueprintPreviewRenderer {
 
     @SubscribeEvent
     public void onRenderWorldLast(RenderWorldLastEvent event) {
+        renderedModels = null;
         Minecraft minecraft = Minecraft.getMinecraft();
         if (minecraft == null || minecraft.theWorld == null || minecraft.thePlayer == null) {
             return;
@@ -157,6 +174,7 @@ public final class BlueprintPreviewRenderer {
                 updatePlacementScan(bounds, session);
                 try {
                     PlacementGhostPreview preview = ensureGhostPreview();
+                    syncAuthoritativeTargetView(preview);
                     if (preview != null) {
                         try {
                             preview.compileUntil(System.nanoTime() + GHOST_COMPILE_BUDGET_NANOS);
@@ -176,6 +194,7 @@ public final class BlueprintPreviewRenderer {
         // 已放置投影的框与"当前会话"无关：提交成功后会话就结束了，而投影留在世界里。
         // 不画的话，玩家唯一的成功凭据就是聊天栏那一句回执。
         renderProjectionBoxes(minecraft);
+        renderProjectionMarkers(minecraft);
     }
 
     /**
@@ -210,6 +229,56 @@ public final class BlueprintPreviewRenderer {
         }
     }
 
+    /**
+     * 逐格动态全息只消费 ProjectionTargetView 的状态位；摘要没有 delta 时全是 pending marker。
+     * 每帧有界轮转，SATISFIED/IGNORED 从 renderable 位集消失。
+     */
+    private int nextProjectionMarkerCell(ProjectionTargetView targetView, int workLimit) {
+        return targetView.nextMarkerCell(index -> renderedModels != null
+            && renderedModels.getAuthoritativeTargetView() == targetView
+            && renderedModels.hasCompiledModelAt(targetView.worldX(index), targetView.worldY(index), targetView.worldZ(index)),
+            workLimit);
+    }
+
+    private void renderProjectionMarkers(Minecraft minecraft) {
+        ProjectionObservationClient observationClient = placementController.getProjectionObservationClient();
+        List<ProjectionTargetView> views = observationClient.visibleViews();
+        if (views.isEmpty()) {
+            projectionMarkerViewCursor = 0;
+            return;
+        }
+        int remaining = PROJECTION_MARKERS_PER_FRAME;
+        int dimension = minecraft.theWorld.provider.dimensionId;
+        double reach = ProjectionVisibility.reachOf(minecraft.gameSettings.renderDistanceChunks);
+        int start = Math.floorMod(projectionMarkerViewCursor, views.size());
+        int cursor = start;
+        int stalledViews = 0;
+        while (remaining > 0 && stalledViews < views.size()) {
+            ProjectionTargetView targetView = views.get(cursor);
+            ProjectionReadout readout = targetView.getReadout();
+            ProjectionBox box = readout == null ? null : readout.getBox();
+            boolean visible = box != null && readout.getDimension() == dimension
+                && ProjectionVisibility.withinReach(box, minecraft.thePlayer.posX, minecraft.thePlayer.posY,
+                    minecraft.thePlayer.posZ, reach);
+            int index = visible ? nextProjectionMarkerCell(targetView, remaining) : -1;
+            if (visible) { remaining -= targetView.getLastMarkerProbeCount(); }
+            if (index < 0) {
+                stalledViews++;
+            } else {
+                stalledViews = 0;
+                TargetRenderState state = targetView.stateAt(index);
+                float[] color = PlacementScanContext.tintOf(state);
+                int x = targetView.worldX(index);
+                int y = targetView.worldY(index);
+                int z = targetView.worldZ(index);
+                renderBox(x, y, z, x + 1, y + 1, z + 1,
+                    color[0], color[1], color[2], false, 1.0F);
+            }
+            cursor = (cursor + 1) % views.size();
+        }
+        projectionMarkerViewCursor = (start + 1) % views.size();
+    }
+
     private static float[] boxColor(ProjectionState state) {
         switch (state) {
             case BUILDING:
@@ -220,6 +289,29 @@ public final class BlueprintPreviewRenderer {
                 return BOX_CLOSING;
             default:
                 return BOX_MARKED;
+        }
+    }
+
+    /** 将当前临时 blueprint mesh 绑定到控制台选中的授权投影；其它投影继续走 marker。 */
+    private void syncAuthoritativeTargetView(PlacementGhostPreview preview) {
+        if (preview == null) {
+            authoritativeViewRevision = Long.MIN_VALUE;
+            return;
+        }
+        ClientPlacementSession session = placementController.getSession();
+        ProjectionObservationClient observationClient = placementController.getProjectionObservationClient();
+        ProjectionTargetView targetView = observationClient.view(observationClient.selectedProjectionId());
+        if (session == null || targetView == null || !session.acceptsProjectionTarget(targetView)) {
+            preview.setAuthoritativeTargetView(null);
+            authoritativeViewRevision = Long.MIN_VALUE;
+            return;
+        }
+        if (preview.getAuthoritativeTargetView() != targetView) {
+            preview.setAuthoritativeTargetView(targetView);
+            authoritativeViewRevision = targetView.getRevision();
+        } else if (authoritativeViewRevision != targetView.getRevision()) {
+            preview.invalidateModels();
+            authoritativeViewRevision = targetView.getRevision();
         }
     }
 
@@ -251,7 +343,7 @@ public final class BlueprintPreviewRenderer {
         RegionBounds bounds,
         ClientPlacementSession session) {
         int atlasTexture = blockAtlasTexture(minecraft);
-        GhostRenderContext context = ghostRenderContext(minecraft, bounds, session);
+        GhostRenderContext context = ghostRenderContext(minecraft, bounds, session, preview);
         try {
             preview.render(
                 RenderManager.renderPosX,
@@ -286,9 +378,11 @@ public final class BlueprintPreviewRenderer {
                 }
             }
         }
+        if (atlasTexture > 0 && QzArchitectClientConfig.blueprintHologramOpacity() > 0.0F) { renderedModels = preview; }
     }
 
     private void failGhostPreview(Throwable failure) {
+        renderedModels = null;
         failedGhostSession = placementController.getSession();
         failedGhostBlueprint = failedGhostSession == null ? null : failedGhostSession.getBlueprint();
         QzArchitect.LOG.error("Blueprint ghost preview was disabled for the current placement session", failure);
@@ -312,7 +406,8 @@ public final class BlueprintPreviewRenderer {
         return texture == null ? 0 : texture.getGlTextureId();
     }
 
-    private GhostRenderContext ghostRenderContext(Minecraft minecraft, RegionBounds bounds, ClientPlacementSession session) {
+    private GhostRenderContext ghostRenderContext(
+        Minecraft minecraft, RegionBounds bounds, ClientPlacementSession session, PlacementGhostPreview preview) {
         if (session == null) return GhostRenderContext.fixedFunction();
         if (ghostShaderWorld != minecraft.theWorld) {
             disposeGhostShader();
@@ -333,7 +428,10 @@ public final class BlueprintPreviewRenderer {
         float scanX = axisX == 0.0F ? 0.0F : (float) (scanCoordinate - RenderManager.renderPosX);
         float scanY = axisY == 0.0F ? 0.0F : (float) (scanCoordinate - RenderManager.renderPosY);
         float scanZ = axisZ == 0.0F ? 0.0F : (float) (scanCoordinate - RenderManager.renderPosZ);
-        return GhostRenderContext.shader(ghostShader, scanX, scanY, scanZ, axisX, axisY, axisZ, 0.75F, 0.85F, RED, GREEN, BLUE);
+        GhostRenderContext context = GhostRenderContext.shader(ghostShader, scanX, scanY, scanZ,
+            axisX, axisY, axisZ, 0.75F, 0.85F, RED, GREEN, BLUE);
+        return preview != null && preview.getAuthoritativeTargetView() != null
+            ? context.withTargetState(TargetRenderState.MISSING) : context;
     }
 
     private void disposeGhostShader() {

@@ -40,12 +40,10 @@ public final class MaterialIdentities {
         return identity(registryName(stack.getItem()), stack.getItemDamage(), stack.getTagCompound());
     }
     public static MaterialRequirement requirementOf(RequiredItemStack required) {
-        NBTTagCompound data = required.getTileEntityNbt();
-        NBTTagCompound root = null;
-        if (data != null) { root = new NBTTagCompound(); root.setTag(RequiredItemStack.BLOCK_ENTITY_TAG, data); }
+        NBTTagCompound root = required.getItemTag();
         MaterialIdentity sample = identity(registryName(required.getItem()), required.getDamage(), root);
-        return data == null ? MaterialRequirement.matching(sample)
-            : MaterialRequirement.matching(sample, BLOCK_ENTITY_TAG);
+        return root == null ? MaterialRequirement.matching(sample)
+            : MaterialRequirement.matching(sample, required.matchesTileEntityOnly() ? BLOCK_ENTITY_TAG : ROOT_TAG);
     }
     /** 创建/还原样本仍由宿主编码器定义，核心不认识损害值或标签字段。 */
     public static MaterialIdentity identity(String name, int damage, NBTTagCompound root) {
@@ -128,7 +126,7 @@ public final class MaterialIdentities {
             return bytes.toByteArray();
         } catch (IOException failure) { throw new IllegalArgumentException("Invalid material NBT", failure); }
     }
-    private static NBTTagCompound decodeTag(byte[] bytes) throws IOException {
+    static NBTTagCompound decodeTag(byte[] bytes) throws IOException {
         // 持久化内容仍是不可信输入，必须先经过同一纯字节深度/体积扫描器。
         int depth = club.heiqi.qz_architect.integration.ServerPlacementConfig.getMaxNbtDepth();
         long maximum = club.heiqi.qz_architect.integration.ServerPlacementConfig.decodePolicy().getMaxDecompressedTileEntityPayloadBytes();

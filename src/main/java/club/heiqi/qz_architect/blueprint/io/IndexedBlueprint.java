@@ -2,6 +2,12 @@ package club.heiqi.qz_architect.blueprint.io;
 
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
+import java.io.InputStream;
+import java.io.FilterInputStream;
+import java.io.BufferedInputStream;
+import java.nio.channels.FileChannel;
+import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.io.RandomAccessFile;
 import java.nio.ByteBuffer;
 import java.util.LinkedHashMap;
@@ -35,7 +41,13 @@ public final class IndexedBlueprint implements CellSource, AutoCloseable {
     private boolean closed;
 
     public IndexedBlueprint(byte[] qzbp, BlueprintDecodePolicy policy) throws IOException {
-        definition = new Definition(qzbp, policy);
+        definition = new Definition(new ArchiveBytes(qzbp), policy);
+    }
+
+    /** 文件由调用方保持只读且存活至最后一份租约关闭；本类只关闭句柄，不删除输入文件。
+     * prefix 用于捕获分片分开存放的 QZBP header；完整档案传空前缀。 */
+    public IndexedBlueprint(Path file, byte[] prefix, BlueprintDecodePolicy policy) throws IOException {
+        definition = new Definition(new ArchiveBytes(file, prefix), policy);
     }
 
     private IndexedBlueprint(Definition definition) {
@@ -112,35 +124,44 @@ public final class IndexedBlueprint implements CellSource, AutoCloseable {
 
         private final BlueprintDecodePolicy policy;
         private final BlueprintHeader header;
-        private final PagedRecordStore<int[]> index;
+        private final PagedRecordStore<long[]> index;
         private final IndexBuilder builder;
         private final PositionalCells cells;
         private final CellCache cache = new CellCache();
-        private byte[] bytes;
+        private final ArchiveBytes archive;
         private int leases = 1;
         private volatile boolean ready;
         private volatile Throwable failure;
 
-        private Definition(byte[] qzbp, BlueprintDecodePolicy policy) throws IOException {
-            // 自有字节快照保证完整性屏障后的随机访问不受调用者修改影响。
-            bytes = Objects.requireNonNull(qzbp, "qzbp").clone();
-            this.policy = Objects.requireNonNull(policy, "policy");
-            index = new PagedRecordStore<int[]>(256, 2, new IndexPages(), new PagedRecordStore.Codec<int[]>() {
+        private Definition(ArchiveBytes archive, BlueprintDecodePolicy policy) throws IOException {
+            this.archive = archive;
+            this.policy = policy;
+            PagedRecordStore<long[]> allocated = null;
+            try {
+                allocated = new PagedRecordStore<long[]>(256, 2, new IndexPages(), new PagedRecordStore.Codec<long[]>() {
                 @Override
-                public byte[] encode(int[] location) {
-                    return ByteBuffer.allocate(8).putInt(location[0]).putInt(location[1]).array();
+                public byte[] encode(long[] location) {
+                    return ByteBuffer.allocate(16).putLong(location[0]).putLong(location[1]).array();
                 }
 
                 @Override
-                public int[] decode(byte[] data) throws IOException {
-                    if (data.length != 8) throw new IOException("Invalid definition index record");
+                public long[] decode(byte[] data) throws IOException {
+                    if (data.length != 16) throw new IOException("Invalid definition index record");
                     ByteBuffer buffer = ByteBuffer.wrap(data);
-                    return new int[] { buffer.getInt(), buffer.getInt() };
+                    return new long[] { buffer.getLong(), buffer.getLong() };
                 }
-            });
-            builder = new IndexBuilder(bytes, this.policy, index);
-            header = builder.header();
-            cells = new PositionalCells(bytes, this.policy, header, index);
+                });
+                index = allocated;
+                builder = new IndexBuilder(archive, Objects.requireNonNull(policy, "policy"), index);
+                header = builder.header();
+                cells = new PositionalCells(archive, this.policy, header, index);
+            } catch (IOException | RuntimeException | Error failure) {
+                try { archive.close(); } catch (IOException cleanup) { failure.addSuppressed(cleanup); }
+                if (allocated != null) {
+                    try { allocated.close(); } catch (IOException cleanup) { failure.addSuppressed(cleanup); }
+                }
+                throw failure;
+            }
         }
 
         /** 构建完成：发布 ready 并释放流与解析器；冻结读取器与缓存继续服务并发读取。 */
@@ -165,26 +186,28 @@ public final class IndexedBlueprint implements CellSource, AutoCloseable {
 
         private void release() throws IOException {
             cache.clear();
-            bytes = null;
             builder.releaseStreams();
-            index.close();
+            IOException failure = null;
+            try { archive.close(); } catch (IOException cleanup) { failure = cleanup; }
+            try { index.close(); } catch (IOException cleanup) {
+                if (failure == null) failure = cleanup; else failure.addSuppressed(cleanup);
+            }
+            if (failure != null) throw failure;
         }
     }
 
     /** 索引构建所有者：顺序流解析并登记定位记录；完成后流与解析器立即释放，只留冻结索引。 */
     private static final class IndexBuilder {
 
-        private final int totalBytes;
-        private final PagedRecordStore<int[]> index;
-        private ByteArrayInputStream input;
+        private final PagedRecordStore<long[]> index;
+        private CountingInput input;
         private QzbpBinaryCodec.CellReader reader;
         private boolean complete;
 
-        private IndexBuilder(byte[] bytes, BlueprintDecodePolicy policy, PagedRecordStore<int[]> index)
+        private IndexBuilder(ArchiveBytes archive, BlueprintDecodePolicy policy, PagedRecordStore<long[]> index)
             throws IOException {
-            this.totalBytes = bytes.length;
             this.index = index;
-            this.input = new ByteArrayInputStream(bytes);
+            this.input = new CountingInput(new BufferedInputStream(archive.open(0, archive.length)));
             this.reader = new QzbpBinaryCodec.CellReader(input, policy);
         }
 
@@ -195,10 +218,10 @@ public final class IndexedBlueprint implements CellSource, AutoCloseable {
         /** 解析并登记下一个 cell 的定位记录（一次一个，调用方带预算调度）。 */
         private void acceptNext(long cellCount) throws IOException {
             if (complete) throw new IllegalStateException("Index construction is complete");
-            int offset = totalBytes - input.available();
+            long offset = input.position;
             reader.readNext();
-            int length = totalBytes - input.available() - offset;
-            index.add(new int[] { offset, length });
+            long length = input.position - offset;
+            index.add(new long[] { offset, length });
             if (index.size() == cellCount) {
                 reader.complete();
                 complete = true;
@@ -223,26 +246,27 @@ public final class IndexedBlueprint implements CellSource, AutoCloseable {
      */
     private static final class PositionalCells {
 
-        private final byte[] bytes;
+        private final ArchiveBytes archive;
         private final BlueprintDecodePolicy policy;
         private final BlueprintHeader header;
-        private final PagedRecordStore<int[]> index;
+        private final PagedRecordStore<long[]> index;
 
-        private PositionalCells(byte[] bytes, BlueprintDecodePolicy policy, BlueprintHeader header,
-            PagedRecordStore<int[]> index) {
-            this.bytes = bytes;
+        private PositionalCells(ArchiveBytes archive, BlueprintDecodePolicy policy, BlueprintHeader header,
+            PagedRecordStore<long[]> index) {
+            this.archive = archive;
             this.policy = policy;
             this.header = header;
             this.index = index;
         }
 
         private CubicCell readAt(long cellIndex) throws IOException {
-            int[] location;
+            long[] location;
             synchronized (index) {
                 location = index.get(cellIndex);
             }
-            return QzbpBinaryCodec.readIndexedCell(new ByteArrayInputStream(
-                bytes, location[0], location[1]), policy, header, cellIndex);
+            try (InputStream input = new BufferedInputStream(archive.open(location[0], location[1]))) {
+                return QzbpBinaryCodec.readIndexedCell(input, policy, header, cellIndex);
+            }
         }
     }
 
@@ -265,6 +289,88 @@ public final class IndexedBlueprint implements CellSource, AutoCloseable {
 
         private synchronized void clear() {
             cells.clear();
+        }
+    }
+
+    /** 顺序解码计数不受底层预读影响，文件偏移保留 long 域。 */
+    private static final class CountingInput extends FilterInputStream {
+        private long position;
+        private CountingInput(InputStream input) { super(input); }
+        @Override public int read() throws IOException {
+            int value = in.read();
+            if (value >= 0) position++;
+            return value;
+        }
+        @Override public int read(byte[] data, int offset, int length) throws IOException {
+            int count = in.read(data, offset, length);
+            if (count > 0) position += count;
+            return count;
+        }
+        @Override public long skip(long count) throws IOException {
+            long skipped = in.skip(count);
+            position += skipped;
+            return skipped;
+        }
+    }
+
+    /** 内联输入自有快照；捕获文件由上层独占保持不变，定位流不改变共享文件指针。 */
+    private static final class ArchiveBytes implements AutoCloseable {
+        private byte[] bytes;
+        private final byte[] prefix;
+        private FileChannel file;
+        private final long length;
+        private ArchiveBytes(byte[] bytes) {
+            this.bytes = Objects.requireNonNull(bytes, "bytes").clone();
+            this.prefix = new byte[0];
+            this.length = bytes.length;
+        }
+        private ArchiveBytes(Path path, byte[] prefix) throws IOException {
+            this.prefix = Objects.requireNonNull(prefix, "prefix").clone();
+            file = FileChannel.open(path, StandardOpenOption.READ);
+            try { length = Math.addExact(file.size(), this.prefix.length); }
+            catch (IOException | RuntimeException failure) {
+                try { file.close(); } catch (IOException cleanup) { failure.addSuppressed(cleanup); }
+                throw failure;
+            }
+        }
+        private InputStream open(long offset, long count) throws IOException {
+            if (offset < 0 || count < 0 || offset > length || count > length - offset) {
+                throw new IOException("Invalid QZBP indexed range");
+            }
+            if (bytes != null) return new ByteArrayInputStream(bytes, Math.toIntExact(offset), Math.toIntExact(count));
+            if (file == null) throw new IOException("QZBP archive is closed");
+            final FileChannel channel = file;
+            return new InputStream() {
+                private long position = offset;
+                private long remaining = count;
+                @Override public int read() throws IOException {
+                    byte[] one = new byte[1];
+                    return read(one, 0, 1) < 0 ? -1 : one[0] & 255;
+                }
+                @Override public int read(byte[] target, int start, int size) throws IOException {
+                    Objects.requireNonNull(target, "target");
+                    if (start < 0 || size < 0 || start > target.length - size) throw new IndexOutOfBoundsException();
+                    if (size == 0) return 0;
+                    if (remaining == 0) return -1;
+                    int requested = (int) Math.min(remaining, size);
+                    int read;
+                    if (position < prefix.length) {
+                        read = (int) Math.min(requested, prefix.length - position);
+                        System.arraycopy(prefix, (int) position, target, start, read);
+                    } else {
+                        read = channel.read(ByteBuffer.wrap(target, start, requested), position - prefix.length);
+                        if (read < 0) throw new java.io.EOFException("QZBP archive was truncated");
+                        if (read == 0) throw new IOException("QZBP archive read made no progress");
+                    }
+                    position += read;
+                    remaining -= read;
+                    return read;
+                }
+            };
+        }
+        @Override public void close() throws IOException {
+            bytes = null;
+            if (file != null) { file.close(); file = null; }
         }
     }
 
@@ -293,8 +399,8 @@ public final class IndexedBlueprint implements CellSource, AutoCloseable {
             if (file == null) throw new IOException("Definition index is unavailable");
             file.seek(offset);
             int length = file.readInt();
-            // 每页固定256条，每条4字节长度及8字节记录，不接受损坏的分配长度。
-            if (length < 256 * 4 || length > 256 * 12) throw new IOException("Invalid definition index page");
+            // 每页固定256条，每条4字节长度及16字节记录，不接受损坏的分配长度。
+            if (length < 256 * 4 || length > 256 * 20) throw new IOException("Invalid definition index page");
             byte[] page = new byte[length];
             file.readFully(page);
             return page;

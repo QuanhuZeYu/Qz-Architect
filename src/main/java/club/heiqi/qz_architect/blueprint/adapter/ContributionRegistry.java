@@ -7,6 +7,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import club.heiqi.qz_architect.blueprint.model.ContentId;
+import club.heiqi.qz_architect.blueprint.model.EnvironmentManifest;
 
 /**
  * 加载期有类型注册、owner 上绑定与原子发布、运行期只读快照。
@@ -24,6 +25,8 @@ public final class ContributionRegistry {
     private final Map<ContentId, Capability<?>> capabilities = new HashMap<ContentId, Capability<?>>();
     private volatile RuleSnapshot published;
     private long bindingGeneration;
+    private EnvironmentManifest sourceEnvironment = EnvironmentManifest.unknown();
+    private EnvironmentManifest targetEnvironment = EnvironmentManifest.unknown();
 
     @FunctionalInterface
     public interface BundleProvider {
@@ -94,18 +97,32 @@ public final class ContributionRegistry {
 
     /** 宿主 owner 在加载窗口末调用；装配歧义拒绝冻结，不发布部分能力。 */
     public synchronized void freeze() {
+        freeze(environmentOrUnknown(sourceEnvironment), environmentOrUnknown(targetEnvironment));
+    }
+
+    /** 在环境事实已冻结时发布第一份规则快照。 */
+    public synchronized void freeze(EnvironmentManifest source, EnvironmentManifest target) {
         if (registrations.isFrozen()) return;
-        RuleSnapshot next = assemble();
+        RuleSnapshot next = assemble(source, target);
         registrations.freeze();
         published = next;
+        sourceEnvironment = source;
+        targetEnvironment = target;
     }
 
     /** 宿主规则变更事件在 owner 调用；绑定失败不覆盖当前运行态快照。 */
     public synchronized void invalidate() {
+        invalidate(environmentOrUnknown(sourceEnvironment), environmentOrUnknown(targetEnvironment));
+    }
+
+    /** 以新的环境事实重绑，旧快照仍保持旧环境与旧规则。 */
+    public synchronized void invalidate(EnvironmentManifest source, EnvironmentManifest target) {
         if (!registrations.isFrozen()) throw new IllegalStateException("Freeze registrations before publishing updates");
         registrations.invalidate();
-        RuleSnapshot next = assemble();
+        RuleSnapshot next = assemble(source, target);
         published = next;
+        sourceEnvironment = source;
+        targetEnvironment = target;
     }
 
     public RuleSnapshot snapshot() {
@@ -116,11 +133,17 @@ public final class ContributionRegistry {
 
     public boolean isFrozen() { return registrations.isFrozen(); }
 
-    private RuleSnapshot assemble() {
+    private static EnvironmentManifest environmentOrUnknown(EnvironmentManifest environment) {
+        return environment == null ? EnvironmentManifest.unknown() : environment;
+    }
+
+    private RuleSnapshot assemble(EnvironmentManifest source, EnvironmentManifest target) {
+        Objects.requireNonNull(source, "source");
+        Objects.requireNonNull(target, "target");
         bindingGeneration++;
         List<BoundContribution<?>> bound = new ArrayList<BoundContribution<?>>();
         for (String key : registrationKeys) bound.add(registrations.lookup(key).bind());
-        return new RuleSnapshot(registrations.revision(), bound);
+        return new RuleSnapshot(registrations.revision(), bound, source, target);
     }
 
     private static final class Registration<T> {

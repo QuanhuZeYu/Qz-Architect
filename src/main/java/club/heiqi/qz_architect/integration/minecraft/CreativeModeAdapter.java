@@ -12,12 +12,9 @@ import net.minecraft.entity.player.EntityPlayerMP;
 import net.minecraft.world.WorldServer;
 
 /**
- * 创造模式放置：自由编辑，材料不受物品栏约束——<b>填充一次到位</b>（用户 2026-09-18 裁定）。
- * TileEntity NBT 完整克隆进世界，包括容器物品栏内容。
- *
- * <p><b>为什么创造也走容器</b>：容器是"这次建造的材料账"，与材料从哪来无关。创造模式若绕过容器，
- * 建造就要分叉出第二条扣减路径（一条从容器、一条什么都不做）。凭空生成的实际量同样记入 S/B，
- * 之后与生存使用同一条收费和退款路径；建造结束不主动清余额。</p>
+ * 创造 BUILD 自由编辑并免材料，完整恢复有效目标中的 TileEntity NBT，包括容器内容。
+ * 源预算仍按生存口径独立计算；BUILD 不因物品不可换算而拒绝恢复，也不虚增 S/B。
+ * 显式供料接口保留原契约，由调用方决定是否请求；BUILD 通过 requiresMaterials 跳过它。
  */
 public final class CreativeModeAdapter implements PlacementModeAdapter {
 
@@ -52,6 +49,9 @@ public final class CreativeModeAdapter implements PlacementModeAdapter {
         // 门控在创造模式下不承担防复制职责。
         return true;
     }
+
+    @Override
+    public boolean requiresMaterials() { return false; }
 
     @Override
     public String modeName() {

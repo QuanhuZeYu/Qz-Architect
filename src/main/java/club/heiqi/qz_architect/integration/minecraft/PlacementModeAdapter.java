@@ -57,6 +57,9 @@ public interface PlacementModeAdapter {
      */
     boolean restoreTileEntityData(Block block, int metadata, ComponentData tileEntityData, boolean classifiedContainer);
 
+    /** BUILD 是否需要材料；源预算与供料信用仍使用各自独立规则。 */
+    default boolean requiresMaterials() { return true; }
+
     String modeName();
 
     /** 材料托管的结果：充足，或一段人类可读的短缺描述。 */

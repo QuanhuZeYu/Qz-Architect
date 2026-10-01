@@ -9,6 +9,8 @@ import club.heiqi.qz_architect.blueprint.execution.OwnerMailbox;
 import club.heiqi.qz_architect.blueprint.execution.PendingRead;
 import club.heiqi.qz_architect.blueprint.execution.ReadCompletion;
 import club.heiqi.qz_architect.blueprint.execution.ReadTicket;
+import club.heiqi.qz_architect.blueprint.model.BlueprintContent;
+import club.heiqi.qz_architect.blueprint.model.SourceManifest;
 import club.heiqi.qz_architect.blueprint.placement.RegionBounds;
 
 /**
@@ -21,11 +23,18 @@ public final class LocalCaptureReadPort implements CaptureReadPort {
 
     private final LocalContentSource source;
     private final OwnerMailbox mailbox;
+    private final SourceManifest expectedSource;
     private final ArrayDeque<Work> queue = new ArrayDeque<Work>();
 
     public LocalCaptureReadPort(LocalContentSource source, OwnerMailbox mailbox) {
+        this(source, mailbox, null);
+    }
+
+    /** 可选地锁定一次捕获的来源代，防止观察过程中混入新环境。 */
+    public LocalCaptureReadPort(LocalContentSource source, OwnerMailbox mailbox, SourceManifest expectedSource) {
         this.source = Objects.requireNonNull(source, "source");
         this.mailbox = Objects.requireNonNull(mailbox, "mailbox");
+        this.expectedSource = expectedSource;
     }
 
     @Override
@@ -56,8 +65,11 @@ public final class LocalCaptureReadPort implements CaptureReadPort {
             if (work == null) break;
             if (work.ticket.isDone()) continue;
             try {
-                work.ticket.succeed(new ObservationResult(work.x, work.y, work.z,
-                    source.readContent(work.x, work.y, work.z), null));
+                BlueprintContent content = source.readContent(work.x, work.y, work.z);
+                if (expectedSource != null && !expectedSource.equals(content.source())) {
+                    throw new IllegalStateException("Observation source generation changed during capture");
+                }
+                work.ticket.succeed(new ObservationResult(work.x, work.y, work.z, content, null));
             } catch (IOException | RuntimeException | LinkageError failure) {
                 work.ticket.fail(failure);
             }

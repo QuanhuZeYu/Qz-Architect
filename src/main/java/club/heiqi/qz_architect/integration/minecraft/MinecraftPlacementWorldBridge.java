@@ -12,9 +12,13 @@ import net.minecraft.block.Block;
 import net.minecraft.item.ItemStack;
 import net.minecraft.world.World;
 
+import club.heiqi.qz_architect.blueprint.fluid.FluidSourceObservation;
 import club.heiqi.qz_architect.blueprint.model.BlueprintContent;
+import club.heiqi.qz_architect.blueprint.model.ContentId;
 import club.heiqi.qz_architect.blueprint.placement.ComponentApplyPort;
 import club.heiqi.qz_architect.blueprint.placement.EffectOutcome;
+import club.heiqi.qz_architect.blueprint.placement.EffectivePlacementTarget;
+import club.heiqi.qz_architect.blueprint.placement.ObservedWorldCell;
 import club.heiqi.qz_architect.blueprint.placement.PlacementObservationPort;
 import club.heiqi.qz_architect.blueprint.placement.PlacementPreparationPort;
 import club.heiqi.qz_architect.blueprint.placement.PreparationResult;
@@ -23,7 +27,7 @@ import club.heiqi.qz_architect.blueprint.placement.StateInstallPort;
 import club.heiqi.qz_architect.blueprint.placement.TargetProbePort;
 import club.heiqi.qz_architect.blueprint.model.ComponentData;
 import club.heiqi.qz_architect.blueprint.model.ComponentChange;
-import club.heiqi.qz_architect.integration.minecraft.LegacyBlockStateAdapter.ResolvedState;
+import club.heiqi.qz_architect.integration.minecraft.ResolvedBlockState;
 
 /**
  * 放置作业的 Minecraft 宿主动作桥；复用状态与 NBT 适配器，集中观察、效果提交及诊断。
@@ -139,7 +143,7 @@ public final class MinecraftPlacementWorldBridge implements PlacementObservation
     @Override
     public PreparationResult prepare(BlueprintContent content) {
         try {
-            ResolvedState target = states.resolve(content);
+            ResolvedBlockState target = states.resolve(content);
             return target == null ? PreparationResult.unsupported()
                 : PreparationResult.supported(states.isLiquid(target), states.isContainer(content, target));
         } catch (IOException failure) {
@@ -147,7 +151,7 @@ public final class MinecraftPlacementWorldBridge implements PlacementObservation
         }
     }
 
-    private ResolvedState resolve(BlueprintContent content) {
+    private ResolvedBlockState resolve(BlueprintContent content) {
         try {
             return states.resolve(content);
         } catch (IOException failure) {
@@ -155,18 +159,93 @@ public final class MinecraftPlacementWorldBridge implements PlacementObservation
         }
     }
 
+    /**
+     * 未经有效目标准备的探测（REMOVE 等）：流动/下落等非源液体目标没有可比较的源语义，答"不匹配"，
+     * 调用方据此跳过该格而不清理现场；{@link #matches} 与写前比较对这类目标仍严格拒绝。
+     */
     @Override
     public boolean probeTarget(int x, int y, int z, BlueprintContent content, Comparison comparison) {
         Objects.requireNonNull(comparison, "comparison");
-        ResolvedState target = resolve(content);
+        ResolvedBlockState target = resolve(content);
         if (target == null) throw new IllegalArgumentException("Unsupported placement target");
+        if (states.isLiquid(target)) {
+            FluidSourceObservation wanted = fluidOf(content.getState().getType(), target);
+            if (wanted == null || !wanted.isReliableSource()) return false;
+        }
+        return matchTarget(x, y, z, content, comparison);
+    }
+
+    /** APPLY 写前比较：只看状态（液体按源语义），不读组件。 */
+    public boolean matchesStateBeforeWrite(ObservedWorldCell cell, EffectivePlacementTarget target) {
+        Objects.requireNonNull(cell, "cell");
+        Objects.requireNonNull(target, "target");
+        return matchTarget(cell.x(), cell.y(), cell.z(), target.getContent(), Comparison.STATE_BEFORE_WRITE);
+    }
+
+    /** VERIFY 与跳过判定的单一入口：按有效目标冻结的比较方式观察该格此刻是否满足。 */
+    @Override
+    public boolean matches(ObservedWorldCell cell, EffectivePlacementTarget target) {
+        Objects.requireNonNull(cell, "cell");
+        Objects.requireNonNull(target, "target");
+        return matchTarget(cell.x(), cell.y(), cell.z(), target.getContent(), target.getComparison());
+    }
+
+    /**
+     * 目标的流体解释：非液体为 null；液体按同一解释快照观察源性质（无判定能力时也为 null）。
+     *
+     * @throws IllegalArgumentException 目标无法解析
+     */
+    public FluidSourceObservation targetFluid(EffectivePlacementTarget target) {
+        BlueprintContent content = Objects.requireNonNull(target, "target").getContent();
+        ResolvedBlockState resolved = resolve(content);
+        if (resolved == null) throw new IllegalArgumentException("Unsupported placement target");
+        return fluidOf(content.getState().getType(), resolved);
+    }
+
+    private boolean matchTarget(int x, int y, int z, BlueprintContent content, Comparison comparison) {
+        Objects.requireNonNull(comparison, "comparison");
+        ResolvedBlockState target = resolve(content);
+        if (target == null) throw new IllegalArgumentException("Unsupported placement target");
+        if (states.isLiquid(target)) {
+            // 液体只有源目标可比较；流动/下落目标本应在准备阶段排除，送到这里即拒绝，不答成"已满足"。
+            FluidSourceObservation wanted = fluidOf(content.getState().getType(), target);
+            if (wanted == null || !wanted.isReliableSource()) {
+                throw new IllegalArgumentException("Non-source fluid target cannot be matched");
+            }
+            return matchesFluidSource(x, y, z, wanted.fluid());
+        }
         return comparison == Comparison.STATE_BEFORE_WRITE ? matchesStateBeforeWrite(x, y, z, target)
             : matches(x, y, z, target, content.getComponent(ComponentData.BLOCK_ENTITY),
-                comparison == Comparison.EXACT_COMPONENT);
+                comparison);
+    }
+
+    /** 世界格按源语义满足目标流体：任何可证明为同一流体源的状态都算（原版流动水的 0 级也是水源）。 */
+    private boolean matchesFluidSource(int x, int y, int z, ContentId fluid) {
+        Block block = world.getBlock(x, y, z);
+        int metadata = world.getBlockMetadata(x, y, z);
+        observedBlock = block;
+        observedMetadata = metadata;
+        observedMetadataKnown = true;
+        if (block == null) return false;
+        ResolvedBlockState actual = new ResolvedBlockState(block, metadata);
+        if (!states.isLiquid(actual)) return false;
+        String name = identities.nameOf(block);
+        if (name == null) return false;
+        FluidSourceObservation seen = fluidOf(ContentId.parse(name), actual);
+        return seen != null && seen.isReliableSource() && seen.fluid().equals(fluid);
+    }
+
+    private FluidSourceObservation fluidOf(ContentId id, ResolvedBlockState state) {
+        if (!states.isLiquid(state)) return null;
+        try {
+            return states.observeFluid(id, state);
+        } catch (IOException failure) {
+            throw new java.io.UncheckedIOException(failure);
+        }
     }
 
     /** APPLY 的事前比较保留两次读取；不与有效目标比较的短路规则混用。 */
-    private boolean matchesStateBeforeWrite(int x, int y, int z, ResolvedState target) {
+    private boolean matchesStateBeforeWrite(int x, int y, int z, ResolvedBlockState target) {
         Block block = world.getBlock(x, y, z);
         int metadata = world.getBlockMetadata(x, y, z);
         observedBlock = block;
@@ -176,7 +255,7 @@ public final class MinecraftPlacementWorldBridge implements PlacementObservation
     }
 
     /** 门控后的比较方式由作业传入；方块不同时不补读 metadata，metadata 不同时不读 TE。 */
-    private boolean matches(int x, int y, int z, ResolvedState target, ComponentData data, boolean exactTileEntity) {
+    private boolean matches(int x, int y, int z, ResolvedBlockState target, ComponentData data, Comparison comparison) {
         Block block = world.getBlock(x, y, z);
         observedBlock = block;
         if (block != target.getBlock()) return false;
@@ -184,8 +263,9 @@ public final class MinecraftPlacementWorldBridge implements PlacementObservation
         observedMetadata = metadata;
         observedMetadataKnown = true;
         return metadata == target.getMetadata()
-            && (exactTileEntity ? matchesTileEntity(x, y, z, data)
-                : (world.getTileEntity(x, y, z) != null) == (data != null));
+            && (comparison == Comparison.EXACT_COMPONENT ? matchesTileEntity(x, y, z, data)
+                : (world.getTileEntity(x, y, z) != null) == (comparison == Comparison.HOST_COMPONENT_PRESENCE
+                    ? target.getBlock().hasTileEntity(target.getMetadata()) : data != null));
     }
 
     @Override
@@ -199,7 +279,7 @@ public final class MinecraftPlacementWorldBridge implements PlacementObservation
     }
 
     private EffectOutcome stateEffect(int x, int y, int z, BlueprintContent content, boolean restore) {
-        ResolvedState target;
+        ResolvedBlockState target;
         try {
             target = states.resolve(content);
             if (target == null) return EffectOutcome.rejected(EffectOutcome.SideEffect.NOT_ENTERED);
@@ -243,7 +323,7 @@ public final class MinecraftPlacementWorldBridge implements PlacementObservation
         world.markBlockForUpdate(x, y, z);
     }
 
-    public String describeExpected(ResolvedState target, ComponentData data, boolean restoreTileEntity)
+    public String describeExpected(ResolvedBlockState target, ComponentData data, boolean restoreTileEntity)
         throws IOException {
         String te = data == null ? "none" : !restoreTileEntity ? "ignored" : tileEntities.describe(data);
         return blockName(target.getBlock()) + "/" + target.getMetadata() + " te=" + te;

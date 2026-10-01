@@ -107,7 +107,8 @@ public class QzbpSchemaTest {
             .maxDiscreteYawSteps(Long.MAX_VALUE).maxComponentsPerPosition(BlueprintDecodePolicy.DEFAULT_MAX_COMPONENTS_PER_POSITION)
             .maxCellComponentPayloadBytes(BlueprintDecodePolicy.DEFAULT_MAX_CELL_COMPONENT_PAYLOAD_BYTES)
             .maxTileEntityPayloadBytes(Integer.MAX_VALUE)
-            .maxDecompressedTileEntityPayloadBytes(Integer.MAX_VALUE).build();
+            .maxDecompressedTileEntityPayloadBytes(Integer.MAX_VALUE)
+            .maxManifestEntries(Long.MAX_VALUE).build();
     }
 
     private static BlueprintState state(SchemaRef schema) {
@@ -116,7 +117,8 @@ public class QzbpSchemaTest {
 
     private static void rejectVersion(byte[] version) throws Exception {
         ByteArrayOutputStream output = new ByteArrayOutputStream();
-        QzbpBinaryCodec.writeLatestHeader(new BlueprintHeader(ContentId.parse("test:bad"), "Bad", 1, 1, 1), output);
+        QzbpBinaryCodec.writeLatestHeader(new BlueprintHeader(ContentId.parse("test:bad"), "Bad", 1, 1, 1),
+            output, BlueprintDecodePolicy.defaultPolicy());
         VarInts.writeVarUInt63(output, 2);
         byte[] format = FORMAT.toString().getBytes(StandardCharsets.UTF_8);
         VarInts.writeVarUInt63(output, format.length);

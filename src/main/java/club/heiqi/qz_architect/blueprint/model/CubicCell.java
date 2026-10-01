@@ -5,6 +5,8 @@ import java.util.HashSet;
 import java.util.Objects;
 import java.util.Set;
 
+import club.heiqi.qz_architect.blueprint.capture.CaptureCell;
+
 /** A self-contained 16-cubed dense cell with a canonical local palette. */
 public final class CubicCell {
 
@@ -15,6 +17,7 @@ public final class CubicCell {
     private final PaletteIdVolume paletteIds;
     private final int[] componentIndices;
     private final ComponentData[][] components;
+    private final CaptureCell[] captureCells;
     private final int hashCode;
 
     public CubicCell(BlueprintState[] palette, PaletteIdVolume paletteIds) {
@@ -26,10 +29,25 @@ public final class CubicCell {
         PaletteIdVolume paletteIds,
         int[] componentIndices,
         ComponentData[][] components) {
+        this(palette, paletteIds, componentIndices, components, new CaptureCell[0]);
+    }
+
+    /**
+     * Constructs a cell while retaining sparse capture states that cannot be represented
+     * by the executable palette. An absent entry means the cell content is observed by
+     * the ordinary palette/component representation; it never means an unobserved cell.
+     */
+    public CubicCell(
+        BlueprintState[] palette,
+        PaletteIdVolume paletteIds,
+        int[] componentIndices,
+        ComponentData[][] components,
+        CaptureCell[] captureCells) {
         Objects.requireNonNull(palette, "palette");
         this.paletteIds = Objects.requireNonNull(paletteIds, "paletteIds");
         Objects.requireNonNull(componentIndices, "componentIndices");
         Objects.requireNonNull(components, "components");
+        Objects.requireNonNull(captureCells, "captureCells");
         if (componentIndices.length != components.length) {
             throw new IllegalArgumentException("Component indices and payload counts must match");
         }
@@ -94,9 +112,24 @@ public final class CubicCell {
             previousIndex = localIndex;
         }
 
+        this.captureCells = captureCells.clone();
+        int previousCaptureIndex = -1;
+        for (CaptureCell capture : this.captureCells) {
+            Objects.requireNonNull(capture, "capture cell");
+            long localIndex = capture.localIndex();
+            if (localIndex <= previousCaptureIndex || localIndex >= VOLUME) {
+                throw new IllegalArgumentException("Capture local indices must be strictly increasing within the cell");
+            }
+            if (capture.kind() == CaptureCell.Kind.UNOBSERVED && paletteIds.get((int) localIndex) != 0) {
+                throw new IllegalArgumentException("UNOBSERVED capture cells must not carry executable content");
+            }
+            previousCaptureIndex = (int) localIndex;
+        }
+
         int result = 31 * Arrays.hashCode(this.palette) + paletteIds.hashCode();
         result = 31 * result + Arrays.hashCode(this.componentIndices);
-        hashCode = 31 * result + Arrays.deepHashCode(this.components);
+        result = 31 * result + Arrays.deepHashCode(this.components);
+        hashCode = 31 * result + Arrays.hashCode(this.captureCells);
     }
 
     public static int localIndex(int x, int y, int z) {
@@ -158,6 +191,29 @@ public final class CubicCell {
         return entry < 0 ? new ComponentData[0] : components[entry].clone();
     }
 
+    public int getCapturePositionCount() { return captureCells.length; }
+
+    public CaptureCell getCaptureByEntry(int entry) { return captureCells[entry]; }
+
+    /** Returns the explicit capture record, or null when the ordinary cell data is authoritative. */
+    public CaptureCell getCaptureCell(int localIndex) {
+        if (localIndex < 0 || localIndex >= VOLUME) {
+            throw new IndexOutOfBoundsException("Cell local index: " + localIndex);
+        }
+        int low = 0;
+        int high = captureCells.length - 1;
+        while (low <= high) {
+            int middle = (low + high) >>> 1;
+            long value = captureCells[middle].localIndex();
+            if (value < localIndex) low = middle + 1;
+            else if (value > localIndex) high = middle - 1;
+            else return captureCells[middle];
+        }
+        return null;
+    }
+
+    public CaptureCell[] getCaptureCells() { return captureCells.clone(); }
+
     @Override
     public boolean equals(Object other) {
         if (this == other) {
@@ -170,7 +226,8 @@ public final class CubicCell {
         return Arrays.equals(palette, that.palette)
             && paletteIds.equals(that.paletteIds)
             && Arrays.equals(componentIndices, that.componentIndices)
-            && Arrays.deepEquals(components, that.components);
+            && Arrays.deepEquals(components, that.components)
+            && Arrays.equals(captureCells, that.captureCells);
     }
 
     @Override

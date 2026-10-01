@@ -18,9 +18,11 @@ public final class Blueprint implements CellSource {
 
     private final BlueprintHeader header;
     private final Map<Long, CubicCell[]> pages;
+    private final SourceManifest source;
 
-    private Blueprint(BlueprintHeader header, Map<Long, CubicCell[]> pages) {
-        this.header = header;
+    private Blueprint(BlueprintHeader header, Map<Long, CubicCell[]> pages, SourceManifest source) {
+        this.source = Objects.requireNonNull(source, "source");
+        this.header = header.withSource(this.source);
         this.pages = Collections.unmodifiableMap(pages);
     }
 
@@ -31,6 +33,11 @@ public final class Blueprint implements CellSource {
     @Override
     public BlueprintHeader getHeader() {
         return header;
+    }
+
+    /** 捕获来源快照；蓝图消费方只能读取，不能反向修改它。 */
+    public SourceManifest getSource() {
+        return source;
     }
 
     @Override
@@ -59,7 +66,7 @@ public final class Blueprint implements CellSource {
             return false;
         }
         Blueprint that = (Blueprint) other;
-        if (!header.equals(that.header)) {
+        if (!header.equals(that.header) || !source.equals(that.source)) {
             return false;
         }
         for (long index = 0; index < header.getCellCount(); index++) {
@@ -72,7 +79,7 @@ public final class Blueprint implements CellSource {
 
     @Override
     public int hashCode() {
-        int result = header.hashCode();
+        int result = 31 * header.hashCode() + source.hashCode();
         for (long index = 0; index < header.getCellCount(); index++) {
             result = 31 * result + getCell(index).hashCode();
         }
@@ -83,11 +90,23 @@ public final class Blueprint implements CellSource {
 
         private final BlueprintHeader header;
         private final Map<Long, CubicCell[]> pages = new HashMap<Long, CubicCell[]>();
+        private SourceManifest source;
         private long size;
         private boolean built;
 
         public Builder(BlueprintHeader header) {
             this.header = Objects.requireNonNull(header, "header");
+            this.source = header.getSource();
+        }
+
+        public Builder source(SourceManifest source) {
+            requireMutable();
+            this.source = Objects.requireNonNull(source, "source");
+            return this;
+        }
+
+        public SourceManifest source() {
+            return source;
         }
 
         public Builder append(CubicCell cell) {
@@ -117,7 +136,7 @@ public final class Blueprint implements CellSource {
                 throw new IllegalStateException("Blueprint must contain every derived cell before build");
             }
             built = true;
-            return new Blueprint(header, pages);
+            return new Blueprint(header, pages, source);
         }
 
         public long size() {

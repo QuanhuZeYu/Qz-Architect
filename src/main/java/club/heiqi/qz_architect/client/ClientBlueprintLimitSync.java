@@ -24,6 +24,11 @@ import net.minecraft.client.Minecraft;
  * 换了连接立即失效（新连接的上限可能不同）。提交前预检与界面展示都用
  * {@link #preflightMaxBytes()}：本地意愿与服务端生效值取更严的一侧；未确认时只用本地意愿，
  * 服务端始终是权威判定方。</p>
+ *
+ * <h3>能力声明随连接提交</h3>
+ * <p>新连接上先发本端内容能力声明（{@link BlueprintPlacementNetwork#sendCapabilityDeclaration()}），
+ * 再发上限请求；服务端未收到可用声明时拒绝创建投影。两者共用同一条「换了连接」判据，不另建连接事件接线，
+ * 但各自记账、各自重试：声明失败不连带上限同步失效，反之亦然。</p>
  */
 public final class ClientBlueprintLimitSync {
 
@@ -42,6 +47,8 @@ public final class ClientBlueprintLimitSync {
     /** 上次提交成功的客户端玩家实例（连接世代判据）。 */
     private Object submittedEndpoint;
     private int submittedMaxBytes = -1;
+    /** 上次成功发出能力声明的客户端玩家实例。 */
+    private Object declaredEndpoint;
 
     /**
      * @param minecraft 客户端实例
@@ -57,6 +64,12 @@ public final class ClientBlueprintLimitSync {
         }
         FMLCommonHandler.instance().bus().register(this);
         registered = true;
+    }
+
+    public synchronized void unregister() {
+        if (!registered) return;
+        FMLCommonHandler.instance().bus().unregister(this);
+        registered = false;
     }
 
     /**
@@ -94,6 +107,15 @@ public final class ClientBlueprintLimitSync {
             forgetConnection();
             return;
         }
+        if (endpoint != declaredEndpoint) {
+            try {
+                // 可靠通道保序：声明一定先于玩家之后发起的创建到达服务端
+                BlueprintPlacementNetwork.sendCapabilityDeclaration();
+                declaredEndpoint = endpoint;
+            } catch (RuntimeException failure) {
+                logFailureThrottled("capability declaration", failure);
+            }
+        }
         int requested = QzArchitectClientConfig.maxBlueprintBytes();
         if (endpoint == submittedEndpoint && requested == submittedMaxBytes) {
             return;
@@ -107,12 +129,13 @@ public final class ClientBlueprintLimitSync {
             submittedEndpoint = endpoint;
             submittedMaxBytes = requested;
         } catch (RuntimeException failure) {
-            logFailureThrottled(failure);
+            logFailureThrottled("blueprint size preference", failure);
         }
     }
 
     /** 连接消失：生效值与提交记账都属于上一个连接，一并作废。 */
     private void forgetConnection() {
+        declaredEndpoint = null;
         if (submittedEndpoint == null) {
             return;
         }
@@ -121,12 +144,12 @@ public final class ClientBlueprintLimitSync {
         effectiveMaxBytes = UNCONFIRMED;
     }
 
-    private static void logFailureThrottled(RuntimeException failure) {
+    private static void logFailureThrottled(String what, RuntimeException failure) {
         long now = System.currentTimeMillis();
         if (now - lastFailureLogMillis < FAILURE_LOG_INTERVAL_MS) {
             return;
         }
         lastFailureLogMillis = now;
-        QzArchitect.LOG.warn("Could not submit the client blueprint size preference; will retry", failure);
+        QzArchitect.LOG.warn("Could not submit the client {}; will retry", what, failure);
     }
 }

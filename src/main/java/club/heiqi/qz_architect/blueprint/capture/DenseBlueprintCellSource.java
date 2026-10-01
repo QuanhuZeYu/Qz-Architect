@@ -75,6 +75,13 @@ public final class DenseBlueprintCellSource implements CellSource {
         return new LocalCaptureReadPort(source, mailbox);
     }
 
+    /** 为同次捕获固定来源代；跨代观察会以失败完成，不会交给执行端。 */
+    public LocalCaptureReadPort observationPort(
+        club.heiqi.qz_architect.blueprint.execution.OwnerMailbox mailbox,
+        club.heiqi.qz_architect.blueprint.model.SourceManifest expectedSource) {
+        return new LocalCaptureReadPort(source, mailbox, expectedSource);
+    }
+
     public final class CellCapture {
         private final club.heiqi.qz_architect.blueprint.execution.WorkSlice slice;
         private final List<BlueprintState> palette = new ArrayList<BlueprintState>();
@@ -85,6 +92,7 @@ public final class DenseBlueprintCellSource implements CellSource {
         private long componentBytes;
         private final long inputLimit;
         private long retainedBytes = club.heiqi.qz_architect.blueprint.execution.CellCost.BASE;
+        private final List<CaptureCell> captures = new ArrayList<CaptureCell>();
         private int index;
 
         private CellCapture(club.heiqi.qz_architect.blueprint.execution.WorkSlice slice, long inputLimit) {
@@ -134,6 +142,12 @@ public final class DenseBlueprintCellSource implements CellSource {
          */
         public void accept(BlueprintContent content) throws IOException {
             if (isComplete()) throw new IllegalStateException("Cell capture is complete");
+            // 明确忽略不是空气、也不是可执行内容（§5.1/§5.2）：走独立分支，绝不取 state()（UNKNOWN 无 state）。
+            if (content != null && content.isUnknown()) {
+                acceptIgnored(content);
+                index++;
+                return;
+            }
             if (content != null) {
                 BlueprintState state = content.getState();
                 if (!state.isEmpty()) {
@@ -173,6 +187,34 @@ public final class DenseBlueprintCellSource implements CellSource {
             index++;
         }
 
+        /**
+         * 明确忽略：位置仍以原始状态占据调色板（设计 §5.1 禁止用空气 palette 代替），
+         * 只保留身份、不保存可恢复的流动块载荷；忽略原因随捕获记录进入 cell，
+         * 由匹配、需求、全息、冲突与清理的消费侧排除（§5.2）。
+         */
+        private void acceptIgnored(BlueprintContent content) throws IOException {
+            BlueprintContent original = content.getReason().originalContent();
+            BlueprintState state = original != null && original.getKind() == BlueprintContent.Kind.CONTENT
+                ? original.getState() : BlueprintState.empty();
+            if (!state.isEmpty()) {
+                long nextCost = Math.addExact(retainedBytes,
+                    club.heiqi.qz_architect.blueprint.execution.CellCost.state(state));
+                if (nextCost > inputLimit) {
+                    throw new club.heiqi.qz_architect.blueprint.io.BlueprintTooLargeException(
+                        "Captured cell exceeds stage input working set");
+                }
+                retainedBytes = nextCost;
+                Integer paletteId = paletteIds.get(state);
+                if (paletteId == null) {
+                    paletteId = Integer.valueOf(palette.size());
+                    paletteIds.put(state, paletteId);
+                    palette.add(state);
+                }
+                ids[index] = paletteId.intValue();
+            }
+            captures.add(CaptureCell.ignored(index, content.getReason()));
+        }
+
         public CubicCell result() {
             if (!isComplete()) throw new IllegalStateException("Cell capture is incomplete");
             PaletteIdVolume.Builder volume = new PaletteIdVolume.Builder(CubicCell.VOLUME, palette.size());
@@ -182,7 +224,8 @@ public final class DenseBlueprintCellSource implements CellSource {
                 componentIndexArray[entry] = componentIndices.get(entry).intValue();
             }
             return new CubicCell(palette.toArray(new BlueprintState[palette.size()]), volume.freeze(),
-                componentIndexArray, components.toArray(new ComponentData[components.size()][]));
+                componentIndexArray, components.toArray(new ComponentData[components.size()][]),
+                captures.toArray(new CaptureCell[captures.size()]));
         }
     }
 }

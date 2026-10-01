@@ -74,6 +74,37 @@ public class ContributionRegistryTest {
             () -> registry.snapshot().select(CAPABILITY, ContentId.parse("test:other"), schema(0)));
     }
 
+    private interface Outcome { ConversionResult<String> read(); }
+    @Test public void rejectionKeepsOwnershipAndCapabilitiesBindTheirOwnClosures() {
+        Capability<Outcome> outcome = new Capability<>(ContentId.parse("test:outcome"), Outcome.class);
+        ContributionRegistry registry = new ContributionRegistry();
+        ContentId owner = ContentId.parse("test:owner");
+        int[] config = { 4 };
+        registry.register(owner, java.util.Arrays.<Capability<?>>asList(CAPABILITY, outcome), () -> {
+            int frozen = config[0];
+            BoundContribution<Outcome> refusal = new BoundContribution<>(new ContributionDescriptor<>(owner, outcome,
+                ContentSelection.indexed(Collections.singletonList(CONTENT)), SchemaRange.exactly(schema(0)), 0,
+                "refusal=" + frozen, ContributionDescriptor.ExecutionDomain.OWNER_THREAD),
+                () -> ConversionResult.unsupported("不能恢复该现场"));
+            return java.util.Arrays.asList(bound(owner, 0, 0, 0, false, frozen), refusal);
+        });
+        ContentId fallback = ContentId.parse("test:fallback");
+        registry.register(fallback, outcome, () -> new BoundContribution<>(new ContributionDescriptor<>(fallback, outcome,
+            ContentSelection.fallback("all", ignored -> true), SchemaRange.exactly(schema(0)), -1, "fallback",
+            ContributionDescriptor.ExecutionDomain.OWNER_THREAD), () -> {
+                throw new AssertionError("明确拒绝不得触发兜底");
+            }));
+        registry.freeze();
+        RuleSnapshot old = registry.snapshot();
+        assertEquals(ConversionResult.Kind.UNSUPPORTED, old.select(outcome, CONTENT, schema(0)).implementation().read().kind());
+        config[0] = 9;
+        registry.invalidate();
+        assertEquals(4, old.select(CAPABILITY, CONTENT, schema(0)).implementation().read());
+        assertEquals(9, registry.snapshot().select(CAPABILITY, CONTENT, schema(0)).implementation().read());
+        assertEquals(ConversionResult.Kind.UNSUPPORTED,
+            registry.snapshot().select(outcome, CONTENT, schema(0)).implementation().read().kind());
+    }
+
     private static SchemaRef schema(int version) { return new SchemaRef(FORMAT, version); }
     private static void register(ContributionRegistry registry, String name, int priority, int first, int last,
         boolean fallback, int value) {

@@ -51,6 +51,22 @@ public final class PlacementFailureText {
         return text.toString();
     }
 
+    /** 只接收已授权、已采纳的全域摘要；显示证据不产生匹配或结算事实。 */
+    public static String observation(
+        club.heiqi.qz_architect.network.BlueprintPlacementProtocol.ProjectionReadout.ObservationSummary summary) {
+        if (summary == null || !summary.isPresent()) {
+            return ClientFeedback.describe("qz_architect.hud.condition.unobserved");
+        }
+        String counts = ClientFeedback.describe("qz_architect.placement.observation.counts",
+            summary.getSatisfied(), summary.getMissing(), summary.getContentPending(), summary.getUnobserved(),
+            summary.getUnsupported(), summary.getIgnored());
+        String identity = ClientFeedback.describe("qz_architect.placement.observation.identity",
+            summary.getTargetGeneration(), summary.getRuleGeneration(), summary.getObservationGeneration(),
+            summary.getConnectionEpoch(), summary.getChunkEpoch(), summary.getBatch());
+        String cause = summary.getDiagnostic();
+        return counts + "\n" + identity + (cause.isEmpty() ? "" : "\n" + cause);
+    }
+
     private static String position(int x, int y, int z) {
         return ClientFeedback.describe("qz_architect.placement.failure.position",
             Integer.valueOf(x), Integer.valueOf(y), Integer.valueOf(z));

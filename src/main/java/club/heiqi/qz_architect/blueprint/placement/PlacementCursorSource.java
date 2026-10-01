@@ -21,6 +21,9 @@ public interface PlacementCursorSource {
     /** @return 线性序总格数 */
     long getVolume();
 
+    /** 原蓝图索引；未变换的实现天然同构。 */
+    default long originalIndex(long linearIndex) { return linearIndex; }
+
     /** @param linearIndex 线性序下标
      *  @return 该格在本地区域内的 X 坐标 */
     long localX(long linearIndex);
