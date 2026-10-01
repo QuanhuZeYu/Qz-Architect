@@ -99,6 +99,49 @@ public class VanillaContentContributorTest {
             assertNull(price.items().get(0).getItemTag());
         }
     }
+    @Test public void naturalTallgrassVariantsCaptureAndResolveThroughTheRealContributor() throws Exception {
+        try (Fixture fixture = new Fixture()) {
+            ContentId id = ContentId.parse("minecraft:tallgrass");
+            Constructor<net.minecraft.block.BlockTallGrass> constructor =
+                net.minecraft.block.BlockTallGrass.class.getDeclaredConstructor();
+            constructor.setAccessible(true);
+            Block block = constructor.newInstance();
+            Item item = new Item();
+            fixture.blocks.put(id, block);
+            Fixture.add(Block.blockRegistry, 31, id.toString(), block);
+            Fixture.add(Item.itemRegistry, 4097, id.toString(), item);
+            ContributionRegistry registry = fixture.registry();
+            registry.freeze();
+            MinecraftContentRules rules = new MinecraftContentRules(registry.snapshot());
+            // 实机草地在合法的非零变体上中断整个捕获；不能只检查 metadata=0。
+            String[] variants = { "dead_bush", "grass", "fern" };
+            for (int metadata : new int[] { 1, 2, 0 }) {
+                BlueprintContent captured;
+                try {
+                    captured = rules.capture(world(block, metadata), 11, 12, 13);
+                } catch (java.io.IOException failure) {
+                    throw new AssertionError("合法草丛变体必须可捕获: " + metadata, failure);
+                }
+                assertEquals(BlueprintContent.Kind.CONTENT, captured.kind());
+                assertEquals(1, captured.getState().getPropertyCount());
+                assertEquals(ContentId.parse("qz_architect:variant"), captured.getState().getPropertyKey(0));
+                assertEquals(variants[metadata], captured.getState().getPropertyValue(0).getToken());
+                assertFalse("不得回退为不解释的 metadata", MetadataStateFamily.hasMetadata(captured.getState()));
+                BlueprintContent rotated = rules.transform(captured, OrthogonalTransform.quarterTurnY()).value();
+                assertSame(block, rules.resolve(rotated).getBlock());
+                assertEquals("草与蕨不能被规范化成枯灌木", metadata, rules.resolve(rotated).getMetadata());
+                MaterialPrice price = rules.cost(rotated, rules.resolve(rotated)).value();
+                assertSame(item, price.items().get(0).getItem());
+                assertEquals(metadata, price.items().get(0).getDamage());
+            }
+            BlueprintState oldZero = BlueprintState.content(VanillaBlockStateEncoding.SCHEMA, id,
+                new ContentId[0], new club.heiqi.qz_architect.blueprint.model.StateValue[0]);
+            assertEquals(0, rules.resolve(new BlueprintContent(oldZero, new ComponentData[0])).getMetadata());
+            assertEquals(club.heiqi.qz_architect.blueprint.model.ConversionResult.Kind.UNSUPPORTED,
+                BasicStateFamily.ruleFor(id).capture(id, 3).kind());
+        }
+    }
+
     @Test public void oldVanillaSchemaNeverFallsBackAndCostCanBeOverriddenAlone() throws Exception {
         try (Fixture fixture = new Fixture()) {
             ContributionRegistry registry = fixture.registry();

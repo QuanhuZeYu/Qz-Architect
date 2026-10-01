@@ -22,6 +22,13 @@ public final class BasicStateFamily extends MetadataStateFamily {
                 new String[] { "powered" }, new club.heiqi.qz_architect.blueprint.model.StateValue[] {
                     club.heiqi.qz_architect.blueprint.model.StateValue.booleanValue(metadata != 0) }));
         }
+        if (id.getPath().equals("tallgrass")) {
+            // 普通草和蕨分别是合法的非零变体，不能只承诺零态或将它们忽略为空气。
+            String variant = metadata == 0 ? "dead_bush" : metadata == 1 ? "grass" : "fern";
+            return club.heiqi.qz_architect.blueprint.model.ConversionResult.supported(semantic(id,
+                new String[] { "variant" }, new club.heiqi.qz_architect.blueprint.model.StateValue[] {
+                    club.heiqi.qz_architect.blueprint.model.StateValue.token(variant) }));
+        }
         if (metadata == 0) {
             // 无额外状态位的合法零态由内容身份本身完整表达；其它 metadata 仍须进入专门状态族。
             return club.heiqi.qz_architect.blueprint.model.ConversionResult.supported(semantic(id,
@@ -32,6 +39,13 @@ public final class BasicStateFamily extends MetadataStateFamily {
 
     @Override protected int semanticMetadata(club.heiqi.qz_architect.blueprint.model.BlueprintState state) {
         if (!id.equals(state.getType())) return -1;
+        if (id.getPath().equals("tallgrass")) {
+            // 已捕获的旧零态没有属性，仍按枯灌木读取；新捕获对所有变体显式声明。
+            if (state.getPropertyCount() == 0) return 0;
+            if (state.getPropertyCount() != 1) return -1;
+            String variant = token(state, "variant");
+            return "dead_bush".equals(variant) ? 0 : "grass".equals(variant) ? 1 : "fern".equals(variant) ? 2 : -1;
+        }
         if (!id.getPath().endsWith("pressure_plate")) return state.getPropertyCount() == 0 ? 0 : -1;
         Boolean powered = bool(state, "powered");
         return powered == null ? -1 : powered.booleanValue() ? 1 : 0;
