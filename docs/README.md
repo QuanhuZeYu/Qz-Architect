@@ -8,6 +8,8 @@
 
 内容存储专题见[内容存储逻辑设计规格](superpowers/specs/2026-10-02-rebuild-content-storage-design.md)，各节已认可，整理稿待用户书面评审。[内容承载、放置与捕获设计记录](superpowers/specs/2026-10-02-rebuild-content-roles-decisions.md)保留分节裁定及捕获、放置边界。
 
+内容捕获专题见[内容捕获逻辑设计规格](superpowers/specs/2026-10-02-rebuild-content-capture-design.md)，各节已认可，整理稿待用户书面评审。覆盖分类快照、部分组合与放置源、实体采集、按批流转和作业收尾；已知资料无法取得标为 corner case。
+
 下文为 main 基线的旧版文档导航与实现记录，供重构参考。
 
 ## 分区
