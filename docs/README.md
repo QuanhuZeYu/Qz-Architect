@@ -10,6 +10,8 @@
 
 内容捕获专题见[内容捕获逻辑设计规格](superpowers/specs/2026-10-02-rebuild-content-capture-design.md)，各节已认可，整理稿待用户书面评审。覆盖分类快照、部分组合与放置源、实体采集、按批流转和作业收尾；已知资料无法取得标为 corner case。
 
+蓝图实体与同步专题见[蓝图实体与内容同步逻辑设计](superpowers/specs/2026-10-02-rebuild-blueprint-entity-content-sync-design.md)，整理稿待书面评审。覆盖多实例实体、宿主接缝、双向内容传输、同步与自动重试；下一专题为实体调整数据业务，预览设计延后。
+
 下文为 main 基线的旧版文档导航与实现记录，供重构参考。
 
 ## 分区
