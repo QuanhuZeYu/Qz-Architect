@@ -12,9 +12,9 @@
 
 蓝图实体与同步专题见[蓝图实体与内容同步逻辑设计](superpowers/specs/2026-10-02-rebuild-blueprint-entity-content-sync-design.md)，整理稿待书面评审。覆盖多实例实体、宿主接缝、双向内容传输、同步与自动重试。
 
-实体调整专题见[蓝图实体调整逻辑设计](superpowers/specs/2026-10-02-rebuild-blueprint-entity-adjustment-design.md)，各节已认可，整理稿待书面评审。覆盖方格对齐变换、固定局部锚点、内容语义转换、操作期间互斥及开始建造的交接；预览继续延后，建造内部流程另立专题。
+实体调整专题见[蓝图实体调整逻辑设计](superpowers/specs/2026-10-02-rebuild-blueprint-entity-adjustment-design.md)，各节已认可，整理稿待书面评审。覆盖方格对齐变换、固定局部锚点、内容语义转换、操作期间互斥及首次需求扫描的交接；预览继续延后，建造内部流程另立专题。
 
-建造专题先整理[建造需求清单](superpowers/specs/2026-10-02-rebuild-construction-requirements.md)，待整体核对后再进入设计。覆盖创造／生存实例、异步扫描、分批供料、建造开关、顺序与切片、持久化和取消返还；对调整阶段交接及完成后行为的修订集中记录在清单中。
+建造专题先整理[建造需求清单](superpowers/specs/2026-10-02-rebuild-construction-requirements.md)，逐项需求与整体核对边界已确认，接下来逐节设计职责与主流程。覆盖创造／生存实例、异步扫描、分批供料、建造开关、顺序与切片、持久化和取消返还；调整阶段交接及完成后行为已同步到关联规格。
 
 下文为 main 基线的旧版文档导航与实现记录，供重构参考。
 
