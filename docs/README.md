@@ -16,7 +16,7 @@
 
 建造专题见[建造需求清单](superpowers/specs/2026-10-02-rebuild-construction-requirements.md)与[建造逻辑设计](superpowers/specs/2026-10-02-rebuild-construction-design.md)。需求及设计各节已在对话中确认，设计整理稿待书面评审。覆盖异步扫描、分批恢复、创造／生存执行、材料结算、顺序与切片、停止取消、持久化及统一反馈；调整阶段交接及完成后行为已同步到关联规格。
 
-建造适配能力专题见[建造适配能力需求清单](superpowers/specs/2026-10-02-rebuild-construction-adapter-requirements.md)，逐项需求及整体汇总已确认，高层逻辑设计随后开展。覆盖适配语义边界、多种供料、配置与内部连接、实例连接开关、能力缺口、工具分阶段接入及实体匹配。
+建造适配能力专题见[需求清单](superpowers/specs/2026-10-02-rebuild-construction-adapter-requirements.md)与[逻辑设计](superpowers/specs/2026-10-02-rebuild-construction-adapter-design.md)。需求及设计各节已确认，设计整理稿待书面评审。覆盖适配职责、扫描目标与执行动作、连接恢复、实体已使用标识集合、多种供料与工具结算，以及统一结果反馈。
 
 下文为 main 基线的旧版文档导航与实现记录，供重构参考。
 
