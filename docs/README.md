@@ -14,7 +14,7 @@
 
 实体调整专题见[蓝图实体调整逻辑设计](superpowers/specs/2026-10-02-rebuild-blueprint-entity-adjustment-design.md)，各节已认可，整理稿待书面评审。覆盖方格对齐变换、固定局部锚点、内容语义转换、操作期间互斥及首次需求扫描的交接；预览继续延后，建造内部流程另立专题。
 
-建造专题先整理[建造需求清单](superpowers/specs/2026-10-02-rebuild-construction-requirements.md)，逐项需求与整体核对边界已确认，接下来逐节设计职责与主流程。覆盖创造／生存实例、异步扫描、分批供料、建造开关、顺序与切片、持久化和取消返还；调整阶段交接及完成后行为已同步到关联规格。
+建造专题见[建造需求清单](superpowers/specs/2026-10-02-rebuild-construction-requirements.md)与[建造逻辑设计](superpowers/specs/2026-10-02-rebuild-construction-design.md)。需求及设计各节已在对话中确认，设计整理稿待书面评审。覆盖异步扫描、分批恢复、创造／生存执行、材料结算、顺序与切片、停止取消、持久化及统一反馈；调整阶段交接及完成后行为已同步到关联规格。
 
 下文为 main 基线的旧版文档导航与实现记录，供重构参考。
 
