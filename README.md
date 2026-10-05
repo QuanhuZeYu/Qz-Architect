@@ -1,5 +1,20 @@
 # Qz-Architect
 
+当前分支正在从零重构，已经建立首个代码增量：服务端捕获普通完整方块与空气 → PNG 卡片保存 → 重新打开文件检查。完整 build 和离线文件链路已验证，游戏内行为尚未验证。后续进度见[实施计划](docs/superpowers/plans/2026-10-02-rebuild-first-milestone.md)。
+
+开发入口需要 JVM 参数 `-Dqz.architect.dev=true`（默认不注册），命令需权限等级 2；捕获由玩家在当前维度发起：
+
+```text
+/qz_capture_dev capture x1 y1 z1 x2 y2 z2 [名称]
+/qz_capture_dev status 作业UUID
+/qz_capture_dev cancel 作业UUID
+/qz_card_dev inspect 蓝图UUID [x1 y1 z1 x2 y2 z2]
+```
+
+卡片位于存档目录的 `qz-architect/cards/<UUID>.png`；inspect 的可选坐标为蓝图内相对位置，省略时查询首个空间页。首轮只运行一个捕获作业；未解释内容保存来源身份、metadata 及可取得的原始资料。大型捕获调度、复杂内容、预览、正式 UI 与网络传输继续按计划实施。
+
+以下是清空源码前的历史使用说明，**不代表本分支当前能力**。
+
 Qz-Architect 是面向 `Minecraft 1.7.10 + Forge 10.13.4.1614 + GTNH` 的**蓝图捕获 / 预览 / 放置**模组：
 客户端框选两个角点，把世界区域采样成 QZBP v2 蓝图并原子落盘到本地；之后在本地蓝图档案中选择一份，
 用 Ghost 精确模型实时预览、调整位置与朝向，再提交给服务器权威事务放置。

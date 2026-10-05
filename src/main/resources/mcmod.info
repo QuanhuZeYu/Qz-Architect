@@ -3,7 +3,7 @@
 	"modList": [{
 		"modid": "${modId}",
 		"name": "${modName}",
-		"description": "Blueprint capture and placement for Minecraft 1.7.10: two-corner world capture into QZBP v3 files over an MC-free CubicCell model, plus a ghost-preview placement console with rotate/mirror transforms and server-authoritative transactional placement.",
+		"description": "Minecraft 1.7.10 蓝图模组。当前重构增量提供开发配置下的服务端捕获、PNG 卡片存储与文件检查入口。",
 		"version": "${modVersion}",
 		"mcversion": "${minecraftVersion}",
 		"url": "",
