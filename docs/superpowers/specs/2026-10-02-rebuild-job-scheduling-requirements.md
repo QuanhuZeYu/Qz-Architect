@@ -4,7 +4,7 @@
 
 ## 1. 目的与范围
 
-统一捕获、建造扫描、建造执行、复查与收尾的推进机会、主线程耗时和区块占用。承接[捕获设计](2026-10-02-rebuild-content-capture-design.md)、[建造设计](2026-10-02-rebuild-construction-design.md)与[建造适配设计](2026-10-02-rebuild-construction-adapter-design.md)。网络传输与客户端预览另行设计，停机与异常恢复见[停机与恢复设计](2026-10-02-rebuild-job-recovery-design.md)。
+统一捕获、建造扫描、建造执行、复查与收尾的推进机会、主线程耗时和区块占用。承接[捕获设计](2026-10-02-rebuild-content-capture-design.md)、[建造设计](2026-10-02-rebuild-construction-design.md)与[建造适配设计](2026-10-02-rebuild-construction-adapter-design.md)。网络传输见[传输设计](2026-10-02-rebuild-content-transfer-design.md)，客户端预览见[预览设计](2026-10-02-rebuild-preview-design.md)，停机与异常恢复见[停机与恢复设计](2026-10-02-rebuild-job-recovery-design.md)。
 
 核心不依赖 Minecraft／Forge 类型、NBT API 或平台 tick。平台提供线程、计时、世界访问与区块加载能力。玩家离线不停止已开启作业。
 

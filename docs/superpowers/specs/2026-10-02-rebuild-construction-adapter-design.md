@@ -6,7 +6,7 @@
 
 依据[建造适配能力需求清单](2026-10-02-rebuild-construction-adapter-requirements.md)，为巨型建筑、工业生产线与大范围地形复制提供内容满足判定、恢复动作、材料与工具解释、连接恢复及实体匹配能力。作业生命周期、扫描与建造并行、顺序、停止取消和异常收尾沿用[建造逻辑设计](2026-10-02-rebuild-construction-design.md)。
 
-核心不依赖 Minecraft／Forge 类型、NBT API 或平台 tick。原版与第三方走同一适配入口。预览与 UI／UX 归后续专题；调度预算见调度专题，停机与异常恢复见[停机与恢复设计](2026-10-02-rebuild-job-recovery-design.md)。
+核心不依赖 Minecraft／Forge 类型、NBT API 或平台 tick。原版与第三方走同一适配入口。预览与交互见[预览设计](2026-10-02-rebuild-preview-design.md)和[客户端交互设计](2026-10-02-rebuild-client-ui-design.md)；调度预算见调度专题，停机与异常恢复见[停机与恢复设计](2026-10-02-rebuild-job-recovery-design.md)。
 
 ## 2. 职责与恢复部分
 
