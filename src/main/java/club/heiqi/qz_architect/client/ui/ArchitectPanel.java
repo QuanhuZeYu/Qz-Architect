@@ -6,13 +6,14 @@ import java.util.List;
 import java.util.UUID;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.GuiScreen;
+import net.minecraft.entity.player.EntityPlayer;
+import net.minecraft.world.World;
 import club.heiqi.qz_architect.client.ClientRuntime;
 import club.heiqi.qz_architect.core.instance.Adjustment;
 import club.heiqi.qz_architect.core.instance.InstanceDirectory.OperationKind;
 import club.heiqi.qz_architect.core.instance.InstanceFacts;
 import club.heiqi.qz_architect.core.instance.InstanceWireCodec.Detail;
 import club.heiqi.qz_architect.core.instance.InstanceWireCodec.Row;
-import club.heiqi.qz_architect.core.library.BlueprintIdentity;
 import club.heiqi.qz_architect.core.space.SpatialTransform;
 import club.heiqi.uilib.ui.reactive.Computed;
 import club.heiqi.uilib.ui.reactive.Signal;
@@ -36,13 +37,22 @@ import club.heiqi.uilib.ui.screen.UiScreenManager;
 /** 正式 UILib scene 面板。世界继续运行；观察只取得事实，本地试调不广播。 */
 public final class ArchitectPanel {
     private ArchitectPanel() {}
-    public static void open(ClientRuntime client) {
+    public static void open(ClientRuntime client) { openAdmin(client); }
+    public static void openSelected(ClientRuntime client,UUID id){open(client,id,false);}
+    public static void openAdmin(ClientRuntime client){open(client,null,true);}
+    private static void open(ClientRuntime client,UUID id,boolean admin) {
         Minecraft mc=Minecraft.getMinecraft();
         if(mc.theWorld==null||mc.thePlayer==null||client.instances()==null)return;
+        if(admin&&(client.tools()==null||!client.tools().ready()||!client.tools().administrator()))return;
+        final GuiScreen origin=mc.currentScreen;final World world=mc.theWorld;final EntityPlayer player=mc.thePlayer;final int dimension=player.dimension;
         UiScreenManager.getInstance().enqueue(()->{
-            if(mc.theWorld==null||mc.thePlayer==null||mc.currentScreen instanceof Screen)return;
-            Surface surface=new Surface(client,mc.thePlayer.getUniqueID());
-            mc.displayGuiScreen(new Screen(mc.currentScreen,surface));
+            // ESC、换页、断线或跨维度后，排队任务不再拥有打开界面的资格。
+            if(mc.currentScreen!=origin||mc.theWorld!=world||mc.thePlayer!=player||player.dimension!=dimension)return;
+            if(mc.currentScreen instanceof Screen)return;
+            // 先关闭旧页解绑单consumer，不能新页挂载后再被旧页dispose清空回调。
+            mc.displayGuiScreen(null);
+            Surface surface=new Surface(client,mc.thePlayer.getUniqueID(),id,admin);
+            mc.displayGuiScreen(new Screen(null,surface));
         });
     }
     private static final class Screen extends McScreenBridge {
@@ -54,12 +64,9 @@ public final class ArchitectPanel {
         private final Signal<Integer> pulse=Signal.create(0);
         private final Signal<String> previewError=Signal.create("");
         private final Signal<Integer> page=Signal.create(0);
-        private final Signal<String> blueprint=Signal.create("");
-        private final Signal<String> hash=Signal.create("");
-        private final Signal<String> x=Signal.create("0"),y=Signal.create("0"),z=Signal.create("0");
+        private final boolean admin;
         private final Signal<String> dx=Signal.create("0"),dy=Signal.create("0"),dz=Signal.create("0");
         private final Signal<String> opacity=Signal.create("0.5");
-        private final Signal<InstanceFacts.Type> type=Signal.create(InstanceFacts.Type.SURVIVAL);
         private final Signal<InstanceFacts.Display> display=Signal.create(InstanceFacts.Display.TERRAIN);
         private final Signal<SpatialTransform.Frame> frame=Signal.create(SpatialTransform.Frame.WORLD);
         private final InstancePanelController model;
@@ -68,21 +75,21 @@ public final class ArchitectPanel {
         private SceneNode root,content;
         private MountHandle mount;
         private boolean disposed;
-        Surface(ClientRuntime client,UUID player){
+        Surface(ClientRuntime client,UUID player,UUID selected,boolean admin){
             super(new LwjglInputSource(new LwjglStateReader()));
-            this.client=client;
+            this.client=client;this.admin=admin;
             model=new InstancePanelController(client.instances(),player,this::changed);
             runtime.__runRoot(()->{
                 root=SceneNode.column();root.setFillParentWidth(true);root.setFillParentHeight(true);root.setPadding(12);root.setGap(8);
-                root.setCrossAxisAlign(CrossAxisAlign.CENTER);surface(root,SceneTheme.Role.PANEL);
-                SceneNode scroll=SceneNode.row(6);scroll.setFillParentWidth(true);scroll.setFillParentHeight(true);scroll.setMaxWidth(760);
+                root.setCrossAxisAlign(admin?CrossAxisAlign.CENTER:CrossAxisAlign.START);
+                SceneNode scroll=SceneNode.row(6);scroll.setFillParentWidth(true);scroll.setFillParentHeight(true);scroll.setMaxWidth(admin?760:420);
                 SceneNode viewport=SceneNode.column();viewport.setFillParentHeight(true);viewport.setFlexGrow(1);viewport.setScrollable(true);viewport.setClipChildren(true);viewport.setPadding(10);
                 surface(viewport,SceneTheme.Role.GROUP);scroll.appendChild(viewport);
                 content=column();viewport.appendChild(content);
                 scroll.appendChild(SceneScrollbar.createDefault(runtime,viewport,SceneScrolls.attach(runtime,viewport)).column());root.appendChild(scroll);
                 runtime.bind(Computed.create(()->pulse.get()+":"+page.get()+":"+runtime.fontEpochSignal().get()),ignored->rebuild());
             });
-            model.run(model::query);
+            model.run(()->{model.query();if(selected!=null)model.select(selected);});
         }
         private void changed(){
             if(disposed)return;
@@ -93,7 +100,7 @@ public final class ArchitectPanel {
         }
         /** 仅变化时投影这个面板的当前用途；不从目录生成全世界实例，不每帧重开内容。 */
         private void syncPreview(){
-            if(disposed)return;
+            if(disposed||admin)return;
             try{projectPreview();}
             catch(IllegalArgumentException|IllegalStateException e){
                 previewError.set("预览未就绪："+e.getMessage());
@@ -141,7 +148,7 @@ public final class ArchitectPanel {
             if(model.client.refreshError()!=null)text(n,model.client.refreshError());
             button(n,"查询当前状态",true,model::query);
             if(model.waiting())button(n,"结束本地等待（不重发修改）",true,model::endWaiting);
-            directory(n);details(n);create(n);return n;
+            if(admin)directory(n);details(n);return n;
         }
         private void directory(SceneNode n){
             text(n,"服务器实例 · 点击只读观察");
@@ -165,6 +172,10 @@ public final class ArchitectPanel {
             if(f.contentProblem!=null)text(n,"蓝图内容不可用："+f.contentProblem);
             if(!model.current())text(n,"详情已过时或正在读取，请查询后再修改");
             text(n,d.operation==null?"编辑空闲":"当前操作者 "+d.operation.player+" · 连接 "+d.operation.connection+" · "+(d.operation.kind==OperationKind.ADJUSTMENT?"调整":"展示编辑"));
+            if(admin){
+                button(n,"管理员删除实例",model.current()&&!model.waiting(),()->model.prepare("admin"));
+                confirmation(n);return;
+            }
             boolean idle=model.current()&&!model.waiting()&&d.operation==null;
             button(n,"开始调整",idle&&f.phase==InstanceFacts.Phase.ADJUSTING,()->model.begin(OperationKind.ADJUSTMENT));
             button(n,"编辑展示",idle,()->{opacity.set(Float.toString(f.opacity));display.set(f.display);model.begin(OperationKind.DISPLAY);});
@@ -173,7 +184,9 @@ public final class ArchitectPanel {
             if(d.operation!=null&&model.editing()==null)button(n,"结束当前查询到的本人编辑",model.current()&&!model.waiting(),model::abandonObserved);
             button(n,f.scan==InstanceFacts.Scan.RUNNING?"停止扫描":f.scan==InstanceFacts.Scan.NOT_REQUESTED?"固定内容并开始扫描":"重新扫描",idle&&f.scan!=InstanceFacts.Scan.STOPPING,()->model.prepare("scan"));
             button(n,"取消实例",model.current()&&!model.waiting(),()->model.prepare("cancel"));
-            button(n,"管理员删除实例",model.current()&&!model.waiting(),()->model.prepare("admin"));
+            confirmation(n);
+        }
+        private void confirmation(SceneNode n){
             String confirmation=model.confirmation();if(!confirmation.isEmpty()){
                 text(n,confirmation);button(n,"确认当前实例状态",true,model::confirm);button(n,"返回",true,model::dismissConfirmation);
             }
@@ -198,13 +211,6 @@ public final class ArchitectPanel {
             input(n,"透明度（0到1）",opacity,true,16);
             button(n,"应用展示设置",enabled,()->model.display(display.get(),Float.parseFloat(opacity.get())));button(n,"放弃展示编辑",enabled,model::abandon);
         }
-        private void create(SceneNode n){
-            text(n,"从服务器已有蓝图创建");text(n,"填写正式蓝图身份。缺失的本体由服务器报告；蓝图库与文件上传入口待接入。");
-            input(n,"蓝图 UUID",blueprint,false,36);input(n,"本体 SHA-256",hash,false,64);
-            input(n,"世界锚点 X",x,true,20);input(n,"世界锚点 Y",y,true,20);input(n,"世界锚点 Z",z,true,20);
-            button(n,"实例类型："+(type.get()==InstanceFacts.Type.SURVIVAL?"生存":"创造")+"（点击切换）",!model.waiting(),()->{type.set(type.get()==InstanceFacts.Type.SURVIVAL?InstanceFacts.Type.CREATIVE:InstanceFacts.Type.SURVIVAL);pulse.set(pulse.get()+1);});
-            button(n,"创建实例",model.client.ready()&&!model.waiting()&&model.editing()==null,()->model.create(new BlueprintIdentity(UUID.fromString(blueprint.get()),parseHash(hash.get())),Long.parseLong(x.get()),Long.parseLong(y.get()),Long.parseLong(z.get()),type.get()));
-        }
         @Override protected SceneNode getRoot(){return root;}
         @Override public void dispose(){
             if(disposed)return;disposed=true;
@@ -223,12 +229,5 @@ public final class ArchitectPanel {
             case STOPPED:return "已停止，待手动重新扫描";
             default:return "扫描器未装配";
         }
-    }
-    private static byte[] parseHash(String text){
-        if(text.length()!=64)throw new IllegalArgumentException("本体哈希须为64位十六进制SHA-256");
-        byte[] bytes=new byte[32];for(int at=0;at<bytes.length;at++){
-            int hi=Character.digit(text.charAt(at*2),16),lo=Character.digit(text.charAt(at*2+1),16);
-            if(hi<0||lo<0)throw new IllegalArgumentException("本体哈希含非十六进制字符");bytes[at]=(byte)((hi<<4)|lo);
-        }return bytes;
     }
 }

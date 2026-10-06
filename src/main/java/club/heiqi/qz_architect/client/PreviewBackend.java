@@ -164,6 +164,30 @@ public final class PreviewBackend {
         });
         }finally{commands.clear();}
     }
+    /** 选区也是纯外观命令，只绘制12条边，不进入原版选框渲染。 */
+    public void selection(long[] first,long[] second,double cx,double cy,double cz){
+        if(first==null)return;
+        state.run(()->{
+            GL11.glDisable(GL11.GL_TEXTURE_2D);GL11.glDisable(GL11.GL_LIGHTING);
+            GL11.glEnable(GL11.GL_DEPTH_TEST);GL11.glDepthMask(false);
+            GL11.glColor4f(.2f,.9f,.6f,1);box(first,first,cx,cy,cz);
+            if(second!=null){
+                GL11.glColor4f(1,.55f,.2f,1);box(second,second,cx,cy,cz);
+                GL11.glColor4f(.3f,.8f,1,1);box(first,second,cx,cy,cz);
+            }
+        });
+    }
+    private static void box(long[] first,long[] second,double cx,double cy,double cz){
+        double[] min=new double[3],max=new double[3],camera={cx,cy,cz};
+        for(int a=0;a<3;a++){min[a]=(double)Math.min(first[a],second[a])-camera[a];max[a]=(double)Math.max(first[a],second[a])+1-camera[a];}
+        GL11.glBegin(GL11.GL_LINES);try{
+            for(int axis=0;axis<3;axis++)for(int bits=0;bits<4;bits++)for(int end=0;end<2;end++){
+                double[] p=new double[3];int bit=0;
+                for(int a=0;a<3;a++)p[a]=a==axis?(end==0?min[a]:max[a]):(((bits>>bit++)&1)==0?min[a]:max[a]);
+                GL11.glVertex3d(p[0],p[1],p[2]);
+            }
+        }finally{GL11.glEnd();}
+    }
     public static final class Mesh {
         final List<Face> faces;public final Map<String,String> reasons;
         private SpatialTransform worldTransform;

@@ -10,6 +10,10 @@ import club.heiqi.qz_architect.client.PreviewDevCommand;
 /** 客户端装配只加载客户端类型，独立服务器仍使用公共proxy。 */
 public final class ClientProxy extends CommonProxy {
     private ClientRuntime client;
+    @Override public void useTool(club.heiqi.qz_architect.platform.forge.ArchitectTools.Kind kind,net.minecraft.entity.player.EntityPlayer player){
+        if(client!=null)client.toolController().use(kind);
+    }
+    @Override public boolean selectionProgress(){return client!=null&&client.toolController()!=null&&client.toolController().progressMode();}
     public void initialize(FMLInitializationEvent event){
         super.initialize(event);
         try{client=new ClientRuntime(Minecraft.getMinecraft().mcDataDir.toPath().resolve("qz-architect-client"));}
@@ -17,7 +21,7 @@ public final class ClientProxy extends CommonProxy {
         client.attachNetwork(instanceNetwork);
         try { client.attachContentNetwork(contentNetwork); }
         catch(IOException e) { throw new IllegalStateException("无法打开客户端内容库", e); }
-        club.heiqi.qz_architect.client.ArchitectKeyBindings.initialize(client);
+        client.attachToolNetwork(toolNetwork);
         if(Boolean.getBoolean("qz.architect.dev"))ClientCommandHandler.instance.registerCommand(new PreviewDevCommand(client));
     }
 }

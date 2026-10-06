@@ -34,8 +34,34 @@ public final class ClientRuntime {
         instances = new club.heiqi.qz_architect.client.network.InstanceClient(network, returned::add);
     }
     public club.heiqi.qz_architect.client.network.InstanceClient instances() { return instances; }
+    private club.heiqi.qz_architect.client.network.ToolClient toolClient;
+    private ToolController toolController;
+    public void attachToolNetwork(club.heiqi.qz_architect.platform.forge.network.ToolNetwork network){
+        toolClient=new club.heiqi.qz_architect.client.network.ToolClient(network,task->{
+            if(!networkMessages.offer(task))throw new IllegalStateException("工具回复队列已满");
+        });
+        toolController=new ToolController(this);
+    }
+    public club.heiqi.qz_architect.client.network.ToolClient tools(){return toolClient;}
+    public ToolController toolController(){return toolController;}
     private volatile club.heiqi.qz_architect.client.network.ContentClient contentClient;
     private final Path contentRoot;
+    private final LocalCards localCards;
+    private final Map<java.util.UUID,club.heiqi.qz_architect.platform.forge.network.ContentMessage> transfers=new LinkedHashMap<>();
+    private final java.util.Set<java.util.UUID> manualTransfers=new java.util.LinkedHashSet<>();
+    public java.util.UUID uploadCard(Path file){return manual(contents().upload(file));}
+    public java.util.UUID downloadCard(club.heiqi.qz_architect.core.library.BlueprintIdentity identity){return manual(contents().download(identity));}
+    private java.util.UUID manual(java.util.UUID token){
+        manualTransfers.add(token);if(manualTransfers.size()>64)manualTransfers.remove(manualTransfers.iterator().next());return token;
+    }
+    public boolean manualTransfer(java.util.UUID token){return manualTransfers.contains(token);}
+    public void releaseManualTransfer(java.util.UUID token){
+        requireManual(token);contents().release(token);manualTransfers.remove(token);transfers.remove(token);
+    }
+    public void retryManualTransfer(java.util.UUID token){requireManual(token);contents().retry(token);}
+    private void requireManual(java.util.UUID token){if(!manualTransfers.contains(token))throw new IllegalArgumentException("该用途属于世界预览，不能在传输页取消");}
+    public LocalCards localCards(){return localCards;}
+    public List<club.heiqi.qz_architect.platform.forge.network.ContentMessage> transferStates(){return java.util.Collections.unmodifiableList(new ArrayList<>(transfers.values()));}
     private final ArrayBlockingQueue<Runnable> networkMessages = new ArrayBlockingQueue<>(128);
     private boolean waitingContentConnection, contentConnectionReady;
     private final Map<java.util.UUID,InstancePreview> instancePreviews=new LinkedHashMap<>();
@@ -50,6 +76,10 @@ public final class ClientRuntime {
         contentClient = new club.heiqi.qz_architect.client.network.ContentClient(
             network, contentRoot, worker, returned::add, request -> networkMessages.offer(request));
         contentClient.listener(message -> {
+            if(message.token!=null){
+                transfers.put(message.token,message);
+                if(transfers.size()>64)transfers.remove(transfers.keySet().iterator().next());
+            }
             if(message.state==club.heiqi.qz_architect.core.transfer.TransferReceiver.State.FAILED)tell("本体取得失败："+message.reason);
         }, (token,path) -> {
             for(InstancePreview view:new ArrayList<>(instancePreviews.values())) {
@@ -128,6 +158,7 @@ public final class ClientRuntime {
                 if(current!=null)current.finishCloseOnWorker();
             }
         };
+        localCards=new LocalCards(contentRoot.resolve("cards"),worker,returned::add);
         ResourceReloadService service=ResourceReloadService.getInstance();
         if(!service.isRegistered())service.registerToClient();service.addListener(reload);
         MinecraftForge.EVENT_BUS.register(this);FMLCommonHandler.instance().bus().register(this);
@@ -172,11 +203,14 @@ public final class ClientRuntime {
     public void configureDistance(double value){if(!Double.isFinite(value)||value<=0||value>512)throw new IllegalArgumentException("展示距离需在(0,512]内");distance=value;}
     public void configureBudget(double ms){if(!Double.isFinite(ms)||ms<=0||ms>50)throw new IllegalArgumentException("准备预算需在(0,50]毫秒内");budgetNanos=(long)(ms*1_000_000);}
     @SubscribeEvent public void connected(FMLNetworkEvent.ClientConnectedToServerEvent event) {
-        returned.add(() -> { if (instances != null) instances.connected(); waitingContentConnection=true; });
+        returned.add(() -> { if (instances != null) instances.connected(); if(toolClient!=null)toolClient.connected(); waitingContentConnection=true; });
     }
     @SubscribeEvent public void disconnect(FMLNetworkEvent.ClientDisconnectionFromServerEvent event){
         returned.add(() -> { if (instances != null) instances.disconnected(); waitingContentConnection=false;
             contentConnectionReady=false;
+            if(toolClient!=null)toolClient.disconnected();
+            transfers.clear();manualTransfers.clear();
+            if(toolController!=null)toolController.disconnected();
             if(contentClient!=null)contentClient.disconnected();
             for(java.util.UUID id:new ArrayList<>(instancePreviews.keySet()))hideInstancePreview(id);
             networkMessages.clear(); closeAll(); });
@@ -194,6 +228,8 @@ public final class ClientRuntime {
         }
         for(InstancePreview view:instancePreviews.values())requestInstanceBody(view);
         if(contentClient!=null)contentClient.pump();
+        if(toolClient!=null&&mc.thePlayer!=null)toolClient.pump();
+        if(toolController!=null)toolController.tick();
         if(mc.theWorld==null||mc.thePlayer==null){if(!sessions.isEmpty())closeAll();return;}
         for(PreviewSession s:new ArrayList<>(sessions.values())){
             if(s.dimension!=mc.thePlayer.dimension){close(s.id);continue;}
@@ -270,7 +306,16 @@ public final class ClientRuntime {
     }
     @SubscribeEvent public void render(RenderWorldLastEvent event){
         EntityLivingBase eye=Minecraft.getMinecraft().renderViewEntity;if(eye==null)return;
-        double t=event.partialTicks;backend.render(sessions.values(),eye.lastTickPosX+(eye.posX-eye.lastTickPosX)*t,
+        double t=event.partialTicks;
+        if(toolController!=null&&Minecraft.getMinecraft().thePlayer!=null){
+            net.minecraft.item.ItemStack held=Minecraft.getMinecraft().thePlayer.getHeldItem();
+            if(held!=null&&held.getItem()==club.heiqi.qz_architect.platform.forge.ArchitectTools.SELECTION){
+                ToolController.Selection selection=toolController.previewSelection();
+                backend.selection(selection.first,selection.second,eye.lastTickPosX+(eye.posX-eye.lastTickPosX)*t,
+                    eye.lastTickPosY+(eye.posY-eye.lastTickPosY)*t,eye.lastTickPosZ+(eye.posZ-eye.lastTickPosZ)*t);
+            }
+        }
+        backend.render(sessions.values(),eye.lastTickPosX+(eye.posX-eye.lastTickPosX)*t,
             eye.lastTickPosY+(eye.posY-eye.lastTickPosY)*t,eye.lastTickPosZ+(eye.posZ-eye.lastTickPosZ)*t);
     }
     public String inspect(int id){PreviewSession s=session(id);return s.id+" "+s.status+" mode="+s.mode+" opacity="+s.opacity;}

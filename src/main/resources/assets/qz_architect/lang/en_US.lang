@@ -1,4 +1,8 @@
 itemGroup.qz_architect=Qz Architect
+item.qz_architect.placement_tool.name=Blueprint Placement Tool
+item.qz_architect.library_tool.name=Blueprint Library
+item.qz_architect.selection_tool.name=Selection Tool
+item.qz_architect.admin_tool.name=Administrator Manager
 config.qz_architect.placementBudgetMillis.label=Placement time budget (ms)
 config.qz_architect.placementBudgetMillis.tooltip=Shared by all placement work each tick; defaults to 10 ms. Runtime changes apply next tick. No per-tick cell limit; individual cells, finite groups and commits cannot be preempted and may overrun the budget.
 item.qz_architect.architect_tool.name=Architect Tool

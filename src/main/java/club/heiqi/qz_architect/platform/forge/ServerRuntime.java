@@ -31,6 +31,8 @@ public final class ServerRuntime {
     private volatile club.heiqi.qz_architect.platform.forge.network.ContentService contentService;
     private club.heiqi.qz_architect.platform.forge.network.ContentNetwork contentNetwork;
     private final Path contentResumes, scanResults;
+    private club.heiqi.qz_architect.platform.forge.network.ToolNetwork toolNetwork;
+    private club.heiqi.qz_architect.platform.forge.network.ToolService toolService;
     private final Map<UUID,club.heiqi.qz_architect.core.construction.ScanJob> scans=new LinkedHashMap<>();
     private final ExecutorService executor = new java.util.concurrent.ThreadPoolExecutor(1, 1, 0,
         java.util.concurrent.TimeUnit.MILLISECONDS, new java.util.concurrent.LinkedBlockingQueue<>(), runnable -> {
@@ -54,6 +56,7 @@ public final class ServerRuntime {
         }
         if (!closed && contentService != null) contentService.pump();
         if (!closed && contentNetwork != null) contentNetwork.pump();
+        if (!closed && toolNetwork != null) toolNetwork.pump();
     });
     private final Map<UUID, CaptureJob> jobs = new LinkedHashMap<>();
     private final Path temporary;
@@ -165,6 +168,14 @@ public final class ServerRuntime {
     public void attachNetwork(club.heiqi.qz_architect.platform.forge.network.InstanceNetwork network) {
         instanceNetwork = network; instances.onChanged(network::changed);
     }
+    public club.heiqi.qz_architect.platform.forge.network.ToolService tools() { return toolService; }
+    public void attachToolNetwork(club.heiqi.qz_architect.platform.forge.network.ToolNetwork network) {
+        toolNetwork=network;toolService=new club.heiqi.qz_architect.platform.forge.network.ToolService(this,library.file(new UUID(0,0)).getParent(),executor,messages::add);
+    }
+    /** 宿主只读活动作业快照，不保存完成历史、不允许页面操作作业。 */
+    public java.util.List<CaptureJob> activeCaptures() {
+        java.util.List<CaptureJob> result=new java.util.ArrayList<>();for(CaptureJob job:jobs.values())if(!job.terminal())result.add(job);return result;
+    }
     public BlueprintLibrary library() { return library; }
     public club.heiqi.qz_architect.platform.forge.instance.ForgeInstanceService instances() { return instances; }
     @cpw.mods.fml.common.eventhandler.SubscribeEvent
@@ -175,6 +186,8 @@ public final class ServerRuntime {
             instanceNetwork.disconnected((net.minecraft.entity.player.EntityPlayerMP) event.player);
         if (!closed && contentNetwork != null && event.player instanceof net.minecraft.entity.player.EntityPlayerMP)
             contentNetwork.disconnected((net.minecraft.entity.player.EntityPlayerMP) event.player);
+        if (!closed && toolNetwork != null && event.player instanceof net.minecraft.entity.player.EntityPlayerMP)
+            toolNetwork.disconnected((net.minecraft.entity.player.EntityPlayerMP) event.player);
     }
     @cpw.mods.fml.common.eventhandler.SubscribeEvent
     public void saving(net.minecraftforge.event.world.WorldEvent.Save event) {
@@ -208,6 +221,8 @@ public final class ServerRuntime {
         if (closed) return; closed = true;
         try {
             networkMessages.clear();
+            if (toolNetwork != null) toolNetwork.serverStopped();
+            if (toolService != null) toolService.close();
             if (instanceNetwork != null) instanceNetwork.serverStopped();
             if (contentNetwork != null) contentNetwork.serverStopped();
             if (contentService != null) contentService.close();

@@ -11,7 +11,11 @@ public class CommonProxy {
     private volatile ServerRuntime runtime;
     protected club.heiqi.qz_architect.platform.forge.network.InstanceNetwork instanceNetwork;
     protected club.heiqi.qz_architect.platform.forge.network.ContentNetwork contentNetwork;
+    protected club.heiqi.qz_architect.platform.forge.network.ToolNetwork toolNetwork;
+    public void useTool(club.heiqi.qz_architect.platform.forge.ArchitectTools.Kind kind,net.minecraft.entity.player.EntityPlayer player) {}
+    public boolean selectionProgress(){return false;}
     public void initialize(FMLInitializationEvent event) {
+        club.heiqi.qz_architect.platform.forge.ArchitectTools.register();
         instanceNetwork = new club.heiqi.qz_architect.platform.forge.network.InstanceNetwork(request -> {
             ServerRuntime current = runtime; if (current != null) current.postNetwork(request);
         }, () -> { ServerRuntime current = runtime; return current == null ? null : current.instances(); });
@@ -22,6 +26,12 @@ public class CommonProxy {
                 ServerRuntime current=runtime;
                 return current==null||!current.instances().ready()?null:current.instances().actor(player).connection;
             });
+        toolNetwork = new club.heiqi.qz_architect.platform.forge.network.ToolNetwork(request -> {
+            ServerRuntime current=runtime;if(current!=null)current.postNetwork(request);
+        },()->{ServerRuntime current=runtime;return current==null?null:current.tools();},player->{
+            ServerRuntime current=runtime;
+            return current==null||!current.instances().ready()?null:current.instances().actor(player).connection;
+        });
     }
     public void starting(FMLServerStartingEvent event) {
         try {
@@ -30,6 +40,7 @@ public class CommonProxy {
         } catch (IOException e) { throw new IllegalStateException("无法打开蓝图库", e); }
         runtime.attachNetwork(instanceNetwork);
         runtime.attachContentNetwork(contentNetwork);
+        runtime.attachToolNetwork(toolNetwork);
         if (Boolean.getBoolean("qz.architect.dev")) {
             event.registerServerCommand(new CaptureDevCommand(runtime));
             event.registerServerCommand(new CardInspectCommand(runtime));

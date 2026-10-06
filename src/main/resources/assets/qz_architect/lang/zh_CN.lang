@@ -1,4 +1,8 @@
 itemGroup.qz_architect=Qz Architect
+item.qz_architect.placement_tool.name=蓝图放置工具
+item.qz_architect.library_tool.name=蓝图库
+item.qz_architect.selection_tool.name=选区工具
+item.qz_architect.admin_tool.name=管理员管理器
 config.qz_architect.placementBudgetMillis.label=放置时间预算（毫秒）
 config.qz_architect.placementBudgetMillis.tooltip=每 tick 全部放置相关任务共享，默认 10 毫秒；运行中修改从下一 tick 生效。不限制每 tick 格数；单格、有限组与提交不可抢占，实际耗时可能超过预算。
 item.qz_architect.architect_tool.name=建筑师工具
