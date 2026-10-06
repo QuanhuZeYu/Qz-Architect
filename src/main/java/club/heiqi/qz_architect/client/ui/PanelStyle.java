@@ -3,6 +3,8 @@ package club.heiqi.qz_architect.client.ui;
 import club.heiqi.uilib.ui.reactive.Signal;
 import club.heiqi.uilib.ui.reactive.ReadableSignal;
 import club.heiqi.uilib.ui.reactive.Computed;
+import club.heiqi.uilib.ui.reactive.Effect;
+import java.util.function.Supplier;
 import club.heiqi.uilib.font.layout.FontSizeLimits;
 import club.heiqi.uilib.ui.scene.layout.LayoutBox;
 import club.heiqi.uilib.ui.scene.control.SceneButton;
@@ -52,7 +54,7 @@ final class PanelStyle {
     }
     private static SceneSurfaceStyle.StateStyle state(SceneSurfaceStyle.StateStyle source,int tint,int edge){return new SceneSurfaceStyle.StateStyle(tint,edge,source.getElevation(),source.getLensFactor());}
     private static int brightness(int color){return (((color>>>16)&255)*299+((color>>>8)&255)*587+(color&255)*114)/1000;}
-    private static ReadableSignal<Integer> ink(SceneRuntime rt,boolean muted){ReadableSignal<Integer> foreground=SceneThemes.foreground(rt);return Computed.create(()->brightness(foreground.get())>=128?(muted?0xFF91A6AE:0xFFEDF1EC):(muted?0xFF526B64:0xFF1D2D23));}
+    private static ReadableSignal<Integer> ink(SceneRuntime rt,boolean muted){ReadableSignal<Integer> foreground=SceneThemes.foreground(rt);return initialized(()->brightness(foreground.get())>=128?(muted?0xFF91A6AE:0xFFEDF1EC):(muted?0xFF526B64:0xFF1D2D23));}
     static SceneNode card(SceneRuntime rt,SceneNode parent){SceneNode n=column().setPadding(10);surface(rt,n,SceneTheme.Role.GROUP);parent.appendChild(n);return n;}
     static SceneNode text(SceneRuntime rt,SceneNode parent,String value,boolean muted){
         SceneNode n=new SceneNode().setText(value).setFillParentWidth(true).setHitTestable(false);
@@ -63,10 +65,16 @@ final class PanelStyle {
         SceneTheme.Role role=variant==SceneButtonVariant.PRIMARY?SceneTheme.Role.BUTTON_PRIMARY:variant==SceneButtonVariant.DANGER?SceneTheme.Role.BUTTON_DANGER:SceneTheme.Role.BUTTON_STANDARD;
         SceneNode n=rt.mount(parent,SceneButton.create(rt,new SceneButton.Props(Signal.create(label),Signal.create(enabled),action,variant,recipe(rt,role,false,false)))).getRoot();wrapButton(rt,n);
     }
+    private static <T> Computed<T> initialized(Supplier<T> derivation){
+        // 控件挂载会同步消费主题：Computed 的无初值工厂在首次 flush 前为 null。
+        // 非追踪求真实初值，避免把依赖登记到正在重建面板的外层 effect；后续仍由派生订阅失效。
+        final java.util.List<T> initial=new java.util.ArrayList<>(1);Effect.untrack(()->initial.add(derivation.get()));
+        return Computed.create(initial.get(0),derivation);
+    }
     static void inputTheme(SceneRuntime rt,Runnable build){
         ReadableSignal<SceneTheme> inherited=SceneThemes.resolve(rt);ReadableSignal<SceneSurfaceStyle> input=recipe(rt,SceneTheme.Role.INPUT,false,false);ReadableSignal<Integer> foreground=ink(rt,false);
         // 输入控件没有独立配方参数；用正式局部主题作用域，控件自身仍是唯一外观写入者。
-        SceneThemes.withTheme(Computed.create(()->inherited.get().toBuilder().surface(SceneTheme.Role.INPUT,input.get()).foreground(foreground.get()).borderFocus(brightness(foreground.get())>=128?0xFFC5DEA0:0xFF405A2A).build()),build);
+        SceneThemes.withTheme(initialized(()->inherited.get().toBuilder().surface(SceneTheme.Role.INPUT,input.get()).foreground(foreground.get()).borderFocus(brightness(foreground.get())>=128?0xFFC5DEA0:0xFF405A2A).build()),build);
     }
     static SceneNode heading(SceneRuntime rt,SceneNode parent,String label){SceneNode n=text(rt,parent,label,false);rt.bind(rt.layoutDoneSignal(),ignored->n.setFontSize(FontSizeLimits.clampFontSize(parent.declaredFontSize()*8/7)));return n;}
     static SceneNode badge(SceneRuntime rt,SceneNode parent,String label){SceneNode n=text(rt,parent,label,false).setPadding(5);surface(rt,n,SceneTheme.Role.INDICATOR);return n;}
@@ -74,7 +82,7 @@ final class PanelStyle {
         SceneNode container=column().setGap(0);parent.appendChild(container);
         SceneNode button=rt.mount(container,SceneButton.create(rt,new SceneButton.Props(Signal.create(label),Signal.create(enabled),action,SceneButtonVariant.STANDARD,recipe(rt,SceneTheme.Role.BUTTON_STANDARD,selected,true)))).getRoot();wrapButton(rt,button);
         SceneNode line=new SceneNode().setFillParentWidth(true).setPreferredHeight(2).setHitTestable(false);container.appendChild(line);
-        ReadableSignal<Integer> foreground=SceneThemes.foreground(rt);rt.bind(Computed.create(()->selected?(brightness(foreground.get())>=128?0xFFC5DEA0:0xFF405A2A):0),line::setBackgroundColor);
+        ReadableSignal<Integer> foreground=SceneThemes.foreground(rt);rt.bind(initialized(()->selected?(brightness(foreground.get())>=128?0xFFC5DEA0:0xFF405A2A):0),line::setBackgroundColor);
     }
     static SceneNode selectedCard(SceneRuntime rt,SceneNode parent,boolean selected,boolean enabled,Runnable action){
         SceneNode n=rt.mount(parent,SceneButton.create(rt,new SceneButton.Props(Signal.create(""),Signal.create(enabled),action,SceneButtonVariant.STANDARD,recipe(rt,SceneTheme.Role.BUTTON_STANDARD,selected,false)))).getRoot();
