@@ -4,7 +4,8 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
 import java.util.function.Consumer;
-import java.util.function.Function;
+import java.util.function.BiFunction;
+import club.heiqi.qz_architect.core.instance.InstanceFacts;
 import club.heiqi.qz_architect.core.instance.InstanceDirectory;
 import club.heiqi.qz_architect.client.network.InstanceClient;
 import net.minecraft.client.Minecraft;
@@ -36,11 +37,11 @@ import club.heiqi.uilib.ui.screen.UiScreenManager;
 public final class ToolPanels {
     private static final org.apache.logging.log4j.Logger LOG=org.apache.logging.log4j.LogManager.getLogger("QzArchitect");
     private ToolPanels() {}
-    public static void openLibrary(ClientRuntime runtime,Function<ToolMessage.LibraryRow,UUID> create){open(runtime,null,"library",create);}
+    public static void openLibrary(ClientRuntime runtime,BiFunction<ToolMessage.LibraryRow,InstanceFacts.Type,UUID> create){open(runtime,null,"library",create);}
     public static void openSelection(ClientRuntime runtime,ToolController controller){open(runtime,controller,"selection",null);}
     public static void openProgress(ClientRuntime runtime){open(runtime,null,"progress",null);}
     public static void openModes(ClientRuntime runtime,ToolController controller){open(runtime,controller,"modes",null);}
-    private static void open(ClientRuntime runtime,ToolController controller,String mode,Function<ToolMessage.LibraryRow,UUID> create){
+    private static void open(ClientRuntime runtime,ToolController controller,String mode,BiFunction<ToolMessage.LibraryRow,InstanceFacts.Type,UUID> create){
         Minecraft mc=Minecraft.getMinecraft();if(mc.theWorld==null||mc.thePlayer==null)return;
         final GuiScreen origin=mc.currentScreen;final World world=mc.theWorld;final EntityPlayer player=mc.thePlayer;final int dimension=player.dimension;
         UiScreenManager.getInstance().enqueue(()->{
@@ -53,14 +54,16 @@ public final class ToolPanels {
         });
     }
     private static final class Screen extends McScreenBridge {
-        Screen(GuiScreen parent,Surface surface){super(parent,surface);}
+        private final Surface surface;
+        Screen(GuiScreen parent,Surface surface){super(parent,surface);this.surface=surface;}
+        @Override public void updateScreen(){super.updateScreen();surface.refreshCreationAuthority();}
         @Override public boolean doesGuiPauseGame(){return false;}
         @Override public void drawDefaultBackground(){if(Minecraft.getMinecraft().theWorld==null)super.drawDefaultBackground();}
     }
     private static final class Surface extends AbstractSceneHostWidget {
         private final ClientRuntime client;
         private final ToolController controller;
-        private final Function<ToolMessage.LibraryRow,UUID> create;
+        private final BiFunction<ToolMessage.LibraryRow,InstanceFacts.Type,UUID> create;
         private final String mode;
         private final Signal<String> search=Signal.create(""),name=Signal.create(""),status=Signal.create(""),dimensions=Signal.create("");
         private final List<UUID> requests=new ArrayList<>();
@@ -72,12 +75,18 @@ public final class ToolPanels {
         private String libraryTab="server";
         private SceneNode root,content;
         private MountHandle mount;
-        private ToolMessage.LibraryRow selected;
+        private ToolMessage.LibraryRow selected,submittedCard;
+        private final Signal<InstanceFacts.Type> creationType=Signal.create(InstanceFacts.Type.SURVIVAL);
+        private InstanceFacts.Type submittedType;
+        private final World placementWorld=Minecraft.getMinecraft().theWorld;
+        private final EntityPlayer placementPlayer=Minecraft.getMinecraft().thePlayer;
+        private final int placementDimension=placementPlayer.dimension;
+        private boolean creativeAllowed=placementPlayer.capabilities.isCreativeMode;
         private UUID cursor,createRequest,cancelRequest;
         private boolean mine=true,closed,busy,submitted;
         private long queryVersion;
         private final List<List<Signal<String>>> coordinateFields=new ArrayList<>();
-        Surface(ClientRuntime client,ToolController controller,String mode,Function<ToolMessage.LibraryRow,UUID> create){
+        Surface(ClientRuntime client,ToolController controller,String mode,BiFunction<ToolMessage.LibraryRow,InstanceFacts.Type,UUID> create){
             super(new LwjglInputSource(new LwjglStateReader()));this.client=client;this.controller=controller;this.mode=mode;this.create=create;LOG.info("ui.open panel={} placement={}",mode,create!=null);
             runtime.__runRoot(()->{
                 root=column().setFillParentHeight(true).setPadding(8).setCrossAxisAlign(mode.equals("library")||mode.equals("modes")?CrossAxisAlign.CENTER:CrossAxisAlign.END);
@@ -89,7 +98,7 @@ public final class ToolPanels {
             if(mode.equals("library")&&create!=null){
                 client.instances().onChanged(this::rebuild);
                 client.instances().onResult(reply->{
-                if(closed)return;
+                if(!creationScope()){LOG.info("ui.create_reply_discard request={} reason=placement_scope_changed",reply.request);return;}
                 LOG.info("ui.create_reply request={} instance={} code={} matchedCreate={} matchedCancel={}",reply.request,reply.detail==null?null:reply.detail.facts.id,reply.code,reply.request.equals(createRequest),reply.request.equals(cancelRequest));
                 if(cancelRequest!=null&&cancelRequest.equals(reply.request)){
                     cancelRequest=null;
@@ -105,6 +114,24 @@ public final class ToolPanels {
                 });
             }
             if(mode.equals("library")||mode.equals("progress"))run(()->query(null));
+        }
+        private boolean creationScope(){Minecraft mc=Minecraft.getMinecraft();return !closed&&mc.theWorld==placementWorld&&mc.thePlayer==placementPlayer&&placementPlayer.dimension==placementDimension;}
+        private void refreshCreationAuthority(){
+            if(create==null||!mode.equals("library")||!creationScope())return;boolean next=placementPlayer.capabilities.isCreativeMode;
+            if(next==creativeAllowed)return;creativeAllowed=next;if(!submitted&&!next)creationType.set(InstanceFacts.Type.SURVIVAL);rebuild();
+        }
+        private void creationChoices(SceneNode parent){
+            if(create==null)return;SceneNode card=PanelStyle.card(runtime,parent);text(card,"创建类型");
+            if(submitted){text(card,submittedType==InstanceFacts.Type.CREATIVE?"创造 · 已提交":"生存 · 已提交");PanelStyle.text(runtime,card,"已提交的蓝图与类型固定；查询状态不会重发创建。",true);return;}
+            SceneNode choices=PanelStyle.row(card);button(PanelStyle.cell(choices),"生存",!busy,creationType.get()==InstanceFacts.Type.SURVIVAL?SceneButtonVariant.PRIMARY:SceneButtonVariant.STANDARD,()->{creationType.set(InstanceFacts.Type.SURVIVAL);rebuild();});
+            if(creativeAllowed)button(PanelStyle.cell(choices),"创造",!busy,creationType.get()==InstanceFacts.Type.CREATIVE?SceneButtonVariant.PRIMARY:SceneButtonVariant.STANDARD,()->{if(!creationScope()||!placementPlayer.capabilities.isCreativeMode)throw new IllegalStateException("当前玩家不能选择创造实例");creationType.set(InstanceFacts.Type.CREATIVE);rebuild();});
+            PanelStyle.text(runtime,card,creationType.get()==InstanceFacts.Type.CREATIVE?"创造实例不消耗材料；实例类型在创建时固定。":"生存实例按材料需求建造；实例类型在创建时固定。",true);
+        }
+        private void submitCreation(ToolMessage.LibraryRow card){
+            if(!creationScope())throw new IllegalStateException("放置场景已改变，请重新使用放置工具");
+            final InstanceFacts.Type type=creationType.get();if(type==InstanceFacts.Type.CREATIVE&&!placementPlayer.capabilities.isCreativeMode){refreshCreationAuthority();throw new IllegalStateException("当前玩家不能创建创造实例，请选择生存");}
+            submittedCard=card;submittedType=type;createRequest=create.apply(card,type);submitted=true;
+            LOG.info("ui.create_type request={} card={} type={}",createRequest,card.identity.id,type);status.set("已请求创建"+(type==InstanceFacts.Type.CREATIVE?"创造":"生存")+"实例，等待服务器确认");rebuild();
         }
         private SceneNode column(){return PanelStyle.column();}
         private SceneNode text(SceneNode parent,String value){return PanelStyle.text(runtime,parent,value,false);}
@@ -169,9 +196,9 @@ public final class ToolPanels {
             if(libraryTab.equals("local")){local(cardsPane,detail);return;}
             if(cards.isEmpty())text(PanelStyle.card(runtime,cardsPane),busy?"正在读取蓝图库…":"没有匹配的蓝图");
             for(int i=0;i<cards.size();i+=narrow()?1:2){SceneNode row=PanelStyle.row(cardsPane);for(int j=i;j<Math.min(cards.size(),i+(narrow()?1:2));j++){ToolMessage.LibraryRow card=cards.get(j);blueprintCard(PanelStyle.cell(row).setPercentWidth(narrow()?100:48),card,selected==card,()->{selected=card;rebuild();});}}
-            if(selected==null){text(PanelStyle.card(runtime,detail),"选择蓝图查看详情");return;}
-            blueprintDetails(detail,selected,"服务端");button(detail,"下载到本地",!busy,()->{client.downloadCard(selected.identity);status.set("已发起下载；关闭蓝图库仍继续");});
-            if(create!=null)button(detail,"在目标位置创建",!busy&&!submitted,SceneButtonVariant.PRIMARY,()->{createRequest=create.apply(selected);submitted=true;status.set("已请求创建，等待服务器确认");rebuild();});else PanelStyle.text(runtime,detail,"使用放置工具选择目标后创建。",true);
+            final ToolMessage.LibraryRow card=submitted?submittedCard:selected;if(card==null){text(PanelStyle.card(runtime,detail),"选择蓝图查看详情");return;}
+            blueprintDetails(detail,card,"服务端");button(detail,"下载到本地",!busy,()->{client.downloadCard(card.identity);status.set("已发起下载；关闭蓝图库仍继续");});creationChoices(detail);
+            if(create!=null)button(detail,"在目标位置创建",!busy&&!submitted,SceneButtonVariant.PRIMARY,()->submitCreation(card));else PanelStyle.text(runtime,detail,"使用放置工具选择目标后创建。",true);
             if(createRequest!=null){InstanceClient.Pending pending=client.instances().pending().get(createRequest);button(detail,"取消当前创建",pending!=null&&pending.creationToken()!=null&&cancelRequest==null,()->{cancelRequest=client.instances().cancelCreation(createRequest);status.set("等待服务器确认取消");rebuild();});if(pending==null||pending.creationToken()==null)PanelStyle.text(runtime,detail,"创建身份尚未确认，可查询当前状态。",true);button(detail,"查询创建状态",true,()->{client.instances().markUnconfirmed(createRequest);client.instances().queryDirectory();status.set("结果未确认，已查询当前实例");});}
         }
         private void blueprintCard(SceneNode parent,ToolMessage.LibraryRow card,boolean active,Runnable select){

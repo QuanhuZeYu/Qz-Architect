@@ -77,11 +77,12 @@ public final class ToolController {
                 if(!current(captured,world))return;pending=null;
                 if(reply.kind!=ToolMessage.Kind.PICKED){ClientRuntime.tell(reply.error);return;}
                 if(reply.picked!=null)ArchitectPanel.openSelected(runtime,reply.picked);
-                else ToolPanels.openLibrary(runtime,card->{
+                else ToolPanels.openLibrary(runtime,(card,type)->{
                     if(Minecraft.getMinecraft().thePlayer==null||Minecraft.getMinecraft().thePlayer.dimension!=world)
                         throw new IllegalStateException("放置时所在维度已改变，请重新使用放置工具");
+                    if(type==InstanceFacts.Type.CREATIVE&&!Minecraft.getMinecraft().thePlayer.capabilities.isCreativeMode)throw new IllegalStateException("当前玩家不能创建创造实例");
                     long[] anchor=WorldInteraction.placementAnchor(card.sizeX,card.sizeY,card.sizeZ,target,direction);
-                    return runtime.instances().create(card.identity,anchor[0],anchor[1],anchor[2],InstanceFacts.Type.SURVIVAL);
+                    return runtime.instances().create(card.identity,anchor[0],anchor[1],anchor[2],type);
                 });
             });
         }catch(IllegalArgumentException|IllegalStateException e){ClientRuntime.tell(e.getMessage());}
