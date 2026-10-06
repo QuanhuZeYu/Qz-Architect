@@ -1,0 +1,207 @@
+package club.heiqi.qz_architect.core.instance;
+
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.DataInputStream;
+import java.io.DataOutputStream;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
+import java.util.Objects;
+import java.util.UUID;
+import club.heiqi.qz_architect.core.library.BlueprintIdentity;
+import club.heiqi.qz_architect.core.space.SpatialTransform;
+
+/** 当前连接的实例事实编码，不编码权限声明、历史回复或蓝图本体。 */
+public final class InstanceWireCodec {
+    public static final int MAX_PACKET=1024*1024, MAX_ROWS=1024, MAX_INTENTS=64, MAX_TEXT=8192;
+    public enum Action { HELLO, DIRECTORY, DETAIL, CREATE, BEGIN, COMMIT, DISPLAY, ABANDON, SCAN, CANCEL, ADMIN_CONFIRM, CANCEL_CREATE }
+    public enum Kind { WELCOME, DIRECTORY, RESULT, ERROR, ACCEPTED }
+    public static final class Request {
+        public final Action action;
+        public final UUID epoch, request, instance, operation;
+        public final long revision, x,y,z;
+        public final BlueprintIdentity content;
+        public final InstanceFacts.Type type;
+        public final InstanceDirectory.OperationKind operationKind;
+        public final InstanceFacts.Display display;
+        public final float opacity;
+        public final List<Adjustment> ordered;
+        public Request(Action action, UUID epoch, UUID request, UUID instance, UUID operation, long revision,
+            long x,long y,long z, BlueprintIdentity content, InstanceFacts.Type type,
+            InstanceDirectory.OperationKind operationKind, InstanceFacts.Display display, float opacity, List<Adjustment> ordered) {
+            this.action=Objects.requireNonNull(action);this.epoch=Objects.requireNonNull(epoch);this.request=Objects.requireNonNull(request);
+            this.instance=instance;this.operation=operation;this.revision=revision;this.x=x;this.y=y;this.z=z;
+            this.content=content;this.type=type;this.operationKind=operationKind;this.display=display;this.opacity=opacity;
+            if(ordered!=null&&ordered.size()>MAX_INTENTS)throw new IllegalArgumentException("调整意图过多");
+            this.ordered=ordered==null?Collections.emptyList():Collections.unmodifiableList(new ArrayList<>(ordered));
+        }
+    }
+    public static final class Row {
+        public final UUID id,owner;public final int dimension;public final long revision;
+        public final InstanceFacts.Type type;public final InstanceFacts.Phase phase;
+        public Row(InstanceFacts f){this(f.id,f.owner,f.dimension,f.revision,f.type,f.phase);}
+        public Row(UUID id,UUID owner,int dimension,long revision,InstanceFacts.Type type,InstanceFacts.Phase phase){
+            if(revision<=0)throw new IllegalArgumentException("非法目录版本");
+            this.id=Objects.requireNonNull(id);this.owner=Objects.requireNonNull(owner);this.dimension=dimension;this.revision=revision;
+            this.type=Objects.requireNonNull(type);this.phase=Objects.requireNonNull(phase);
+        }
+    }
+    public static final class Occupation {
+        public final UUID id,player,connection;public final long revision;public final InstanceDirectory.OperationKind kind;
+        public Occupation(InstanceDirectory.Operation o){this(o.id,o.player,o.connection,o.revision,o.kind);}
+        public Occupation(UUID id,UUID player,UUID connection,long revision,InstanceDirectory.OperationKind kind){
+            this.id=Objects.requireNonNull(id);this.player=Objects.requireNonNull(player);this.connection=Objects.requireNonNull(connection);
+            if(revision<=0)throw new IllegalArgumentException("非法操作版本");this.revision=revision;this.kind=Objects.requireNonNull(kind);
+        }
+    }
+    public static final class Detail {
+        public final InstanceFacts facts;public final Occupation operation;
+        public Detail(InstanceDirectory.Detail d){this(d.facts,d.operation==null?null:new Occupation(d.operation));}
+        public Detail(InstanceFacts facts,Occupation operation){this.facts=Objects.requireNonNull(facts);this.operation=operation;}
+    }
+    public static final class Reply {
+        public final Kind kind;public final UUID epoch,request,changed,token;public final long version;
+        public final List<Row> rows;public final Detail detail;public final InstanceDirectory.Code code;public final String message;
+        public final UUID snapshot;public final long sequence;public final int partIndex,partCount;
+        public Reply(Kind kind,UUID epoch,UUID request,long version,UUID changed,UUID token,List<Row> rows,
+            Detail detail,InstanceDirectory.Code code,String message){
+            this(kind,epoch,request,version,changed,token,rows,detail,code,message,null,0,0,0);
+        }
+        public Reply(Kind kind,UUID epoch,UUID request,long version,UUID changed,UUID token,List<Row> rows,
+            Detail detail,InstanceDirectory.Code code,String message,UUID snapshot,long sequence,int partIndex,int partCount){
+            this.kind=Objects.requireNonNull(kind);this.epoch=Objects.requireNonNull(epoch);this.request=request;
+            if(version<0)throw new IllegalArgumentException("非法目录版本");this.version=version;this.changed=changed;this.token=token;
+            if(rows!=null&&rows.size()>MAX_ROWS)throw new IllegalArgumentException("实例目录超过本包上限");
+            this.rows=rows==null?Collections.emptyList():Collections.unmodifiableList(new ArrayList<>(rows));
+            this.detail=detail;this.code=code;this.message=message;
+            this.snapshot=snapshot;this.sequence=sequence;this.partIndex=partIndex;this.partCount=partCount;
+            if(kind==Kind.DIRECTORY){
+                long maxParts=((long)Integer.MAX_VALUE+MAX_ROWS-1)/MAX_ROWS;
+                if(snapshot==null||sequence<=0||partCount<=0||partCount>maxParts||partIndex<0||partIndex>=partCount)
+                    throw new IllegalArgumentException("非法目录分片身份或范围");
+                if((partIndex<partCount-1&&this.rows.size()!=MAX_ROWS)||(partCount>1&&this.rows.isEmpty()))
+                    throw new IllegalArgumentException("非法目录分片行数");
+                if(detail!=null||code!=null||token!=null||message!=null)throw new IllegalArgumentException("目录片只能含轻量事实");
+            }else if(snapshot!=null||sequence!=0||partIndex!=0||partCount!=0||!this.rows.isEmpty())
+                throw new IllegalArgumentException("非目录回复不得携带目录分片");
+        }
+    }
+    /** 全目录按包大小分片；MAX_ROWS限制单包，绝不限制合法实例总量。 */
+    public static void directoryParts(UUID epoch,UUID request,long version,UUID changed,long sequence,
+        List<Row> rows,java.util.function.Consumer<Reply> sender){
+        UUID snapshot=UUID.randomUUID();int count=(int)Math.max(1,((long)rows.size()+MAX_ROWS-1)/MAX_ROWS);
+        for(int index=0;index<count;index++){
+            int from=index*MAX_ROWS;int to=(int)Math.min(rows.size(),(long)from+MAX_ROWS);
+            sender.accept(new Reply(Kind.DIRECTORY,epoch,request,version,changed,null,rows.subList(from,to),
+                null,null,null,snapshot,sequence,index,count));
+        }
+    }
+    private interface Writer {void write(DataOutputStream out)throws IOException;}
+    private static byte[] encode(Writer writer)throws IOException {
+        ByteArrayOutputStream bytes=new ByteArrayOutputStream();DataOutputStream out=new DataOutputStream(bytes);writer.write(out);out.flush();
+        if(bytes.size()>MAX_PACKET)throw new IOException("实例包过大");return bytes.toByteArray();
+    }
+    public static byte[] encodeRequest(Request r)throws IOException{return encode(o->{
+        o.writeByte(r.action.ordinal());uuid(o,r.epoch);uuid(o,r.request);
+        switch(r.action){
+            case HELLO:case DIRECTORY:break;
+            case DETAIL:uuid(o,r.instance);break;
+            case CREATE:identity(o,r.content);o.writeByte(r.type.ordinal());o.writeLong(r.x);o.writeLong(r.y);o.writeLong(r.z);break;
+            case BEGIN:uuid(o,r.instance);o.writeLong(r.revision);o.writeByte(r.operationKind.ordinal());break;
+            case COMMIT:uuid(o,r.instance);uuid(o,r.operation);o.writeLong(r.revision);o.writeInt(r.ordered.size());for(Adjustment a:r.ordered)adjustment(o,a);break;
+            case DISPLAY:uuid(o,r.instance);uuid(o,r.operation);o.writeLong(r.revision);o.writeByte(r.display.ordinal());o.writeInt(Float.floatToRawIntBits(r.opacity));break;
+            case ABANDON:uuid(o,r.instance);uuid(o,r.operation);break;
+            case SCAN:case ADMIN_CONFIRM:uuid(o,r.instance);o.writeLong(r.revision);break;
+            case CANCEL:uuid(o,r.instance);optional(o,r.operation);o.writeLong(r.revision);break;
+            case CANCEL_CREATE:uuid(o,r.operation);break;
+            default:throw new IOException("未知实例动作");
+        }
+    });}
+    public static Request decodeRequest(byte[] bytes)throws IOException {
+        DataInputStream i=input(bytes);Action a=value(i,Action.values());UUID epoch=uuid(i),req=uuid(i),id=null,op=null;
+        long rev=0,x=0,y=0,z=0;BlueprintIdentity content=null;InstanceFacts.Type type=null;
+        InstanceDirectory.OperationKind operationKind=null;InstanceFacts.Display display=null;float opacity=0;List<Adjustment> ordered=new ArrayList<>();
+        switch(a){
+            case HELLO:case DIRECTORY:break;
+            case DETAIL:id=uuid(i);break;
+            case CREATE:content=identity(i);type=value(i,InstanceFacts.Type.values());x=i.readLong();y=i.readLong();z=i.readLong();break;
+            case BEGIN:id=uuid(i);rev=i.readLong();operationKind=value(i,InstanceDirectory.OperationKind.values());break;
+            case COMMIT:id=uuid(i);op=uuid(i);rev=i.readLong();int count=count(i,MAX_INTENTS);for(int n=0;n<count;n++)ordered.add(adjustment(i));break;
+            case DISPLAY:id=uuid(i);op=uuid(i);rev=i.readLong();display=value(i,InstanceFacts.Display.values());opacity=Float.intBitsToFloat(i.readInt());break;
+            case ABANDON:id=uuid(i);op=uuid(i);break;
+            case SCAN:case ADMIN_CONFIRM:id=uuid(i);rev=i.readLong();break;
+            case CANCEL:id=uuid(i);op=optional(i);rev=i.readLong();break;
+            case CANCEL_CREATE:op=uuid(i);break;
+            default:throw new IOException("未知实例动作");
+        }
+        end(i);return new Request(a,epoch,req,id,op,rev,x,y,z,content,type,operationKind,display,opacity,ordered);
+    }
+    public static byte[] encodeReply(Reply r)throws IOException{return encode(o->{
+        o.writeByte(r.kind.ordinal());uuid(o,r.epoch);optional(o,r.request);o.writeLong(r.version);optional(o,r.changed);optional(o,r.token);
+        if(r.kind==Kind.DIRECTORY){uuid(o,r.snapshot);o.writeLong(r.sequence);o.writeInt(r.partIndex);o.writeInt(r.partCount);}
+        o.writeInt(r.rows.size());for(Row row:r.rows){uuid(o,row.id);uuid(o,row.owner);o.writeInt(row.dimension);o.writeLong(row.revision);o.writeByte(row.type.ordinal());o.writeByte(row.phase.ordinal());}
+        o.writeBoolean(r.detail!=null);if(r.detail!=null)detail(o,r.detail);
+        o.writeByte(r.code==null?255:r.code.ordinal());text(o,r.message);
+    });}
+    public static Reply decodeReply(byte[] bytes)throws IOException{
+        try{
+            DataInputStream i=input(bytes);Kind k=value(i,Kind.values());UUID epoch=uuid(i),req=optional(i);long v=i.readLong();UUID changed=optional(i),token=optional(i);
+            UUID snapshot=null;long sequence=0;int partIndex=0,partCount=0;
+            if(k==Kind.DIRECTORY){snapshot=uuid(i);sequence=i.readLong();partIndex=i.readInt();partCount=i.readInt();}
+            List<Row> rows=new ArrayList<>();int count=count(i,MAX_ROWS);for(int n=0;n<count;n++)rows.add(new Row(uuid(i),uuid(i),i.readInt(),i.readLong(),value(i,InstanceFacts.Type.values()),value(i,InstanceFacts.Phase.values())));
+            Detail detail=i.readBoolean()?detail(i):null;int c=i.readUnsignedByte();InstanceDirectory.Code code=c==255?null:value(c,InstanceDirectory.Code.values());String msg=text(i);
+            end(i);return new Reply(k,epoch,req,v,changed,token,rows,detail,code,msg,snapshot,sequence,partIndex,partCount);
+        }catch(IllegalArgumentException e){throw new IOException("非法实例事实",e);}
+    }
+    private static void detail(DataOutputStream o,Detail d)throws IOException{
+        InstanceFacts f=d.facts;uuid(o,f.id);uuid(o,f.owner);identity(o,f.content);o.writeInt(f.dimension);
+        o.writeLong(f.sizeX);o.writeLong(f.sizeY);o.writeLong(f.sizeZ);o.writeLong(f.revision);
+        o.writeByte(f.type.ordinal());o.writeByte(f.phase.ordinal());o.writeByte(f.scan.ordinal());
+        for(SpatialTransform.Axis a:SpatialTransform.Axis.values())o.writeLong(f.transform.anchor(a));for(int b:f.transform.basis())o.writeByte(b);
+        o.writeByte(f.display.ordinal());o.writeInt(Float.floatToRawIntBits(f.opacity));text(o,f.contentProblem);
+        o.writeBoolean(d.operation!=null);if(d.operation!=null){Occupation p=d.operation;uuid(o,p.id);uuid(o,p.player);uuid(o,p.connection);o.writeLong(p.revision);o.writeByte(p.kind.ordinal());}
+    }
+    private static Detail detail(DataInputStream i)throws IOException{
+        UUID id=uuid(i),owner=uuid(i);BlueprintIdentity content=identity(i);int dim=i.readInt();long sx=i.readLong(),sy=i.readLong(),sz=i.readLong(),rev=i.readLong();
+        InstanceFacts.Type type=value(i,InstanceFacts.Type.values());InstanceFacts.Phase phase=value(i,InstanceFacts.Phase.values());InstanceFacts.Scan scan=value(i,InstanceFacts.Scan.values());
+        long x=i.readLong(),y=i.readLong(),z=i.readLong();int[] basis={i.readByte(),i.readByte(),i.readByte()};
+        SpatialTransform transform=SpatialTransform.restore(sx,sy,sz,x,y,z,basis);InstanceFacts.Display display=value(i,InstanceFacts.Display.values());float alpha=Float.intBitsToFloat(i.readInt());String problem=text(i);
+        InstanceFacts f=new InstanceFacts(id,owner,content,dim,sx,sy,sz,rev,type,phase,scan,transform,display,alpha,problem);
+        Occupation p=i.readBoolean()?new Occupation(uuid(i),uuid(i),uuid(i),i.readLong(),value(i,InstanceDirectory.OperationKind.values())):null;return new Detail(f,p);
+    }
+    private static void adjustment(DataOutputStream o,Adjustment a)throws IOException{
+        o.writeByte(a.kind.ordinal());switch(a.kind){
+            case TRANSLATE:o.writeByte(a.frame.ordinal());o.writeLong(a.x);o.writeLong(a.y);o.writeLong(a.z);break;
+            case MOVE_ANCHOR:o.writeLong(a.x);o.writeLong(a.y);o.writeLong(a.z);break;
+            case ROTATE:o.writeByte(a.frame.ordinal());o.writeByte(a.axis.ordinal());o.writeInt(a.turns);break;
+            case MIRROR:o.writeByte(a.frame.ordinal());o.writeByte(a.axis.ordinal());break;
+            default:throw new IOException("未知调整");
+        }
+    }
+    private static Adjustment adjustment(DataInputStream i)throws IOException{
+        Adjustment.Kind k=value(i,Adjustment.Kind.values());switch(k){
+            case TRANSLATE:SpatialTransform.Frame f=value(i,SpatialTransform.Frame.values());return Adjustment.translate(i.readLong(),i.readLong(),i.readLong(),f);
+            case MOVE_ANCHOR:return Adjustment.move(i.readLong(),i.readLong(),i.readLong());
+            case ROTATE:SpatialTransform.Frame r=value(i,SpatialTransform.Frame.values());return Adjustment.rotate(value(i,SpatialTransform.Axis.values()),i.readInt(),r);
+            case MIRROR:SpatialTransform.Frame m=value(i,SpatialTransform.Frame.values());return Adjustment.mirror(value(i,SpatialTransform.Axis.values()),m);
+            default:throw new IOException("未知调整");
+        }
+    }
+    private static void identity(DataOutputStream o,BlueprintIdentity b)throws IOException{uuid(o,b.id);o.write(b.hash());}
+    private static BlueprintIdentity identity(DataInputStream i)throws IOException{UUID id=uuid(i);byte[] hash=new byte[32];i.readFully(hash);return new BlueprintIdentity(id,hash);}
+    private static void uuid(DataOutputStream o,UUID u)throws IOException{o.writeLong(u.getMostSignificantBits());o.writeLong(u.getLeastSignificantBits());}
+    private static UUID uuid(DataInputStream i)throws IOException{return new UUID(i.readLong(),i.readLong());}
+    private static void optional(DataOutputStream o,UUID u)throws IOException{o.writeBoolean(u!=null);if(u!=null)uuid(o,u);}
+    private static UUID optional(DataInputStream i)throws IOException{return i.readBoolean()?uuid(i):null;}
+    private static void text(DataOutputStream o,String text)throws IOException{if(text==null){o.writeInt(-1);return;}byte[] bytes=text.getBytes(StandardCharsets.UTF_8);if(bytes.length>MAX_TEXT)throw new IOException("实例文本过长");o.writeInt(bytes.length);o.write(bytes);}
+    private static String text(DataInputStream i)throws IOException{int n=i.readInt();if(n==-1)return null;if(n<0||n>MAX_TEXT||n>i.available())throw new IOException("非法文本长度");byte[] b=new byte[n];i.readFully(b);return new String(b,StandardCharsets.UTF_8);}
+    private static int count(DataInputStream i,int max)throws IOException{int n=i.readInt();if(n<0||n>max)throw new IOException("非法记录数量");return n;}
+    private static <T>T value(DataInputStream i,T[] values)throws IOException{return value(i.readUnsignedByte(),values);}
+    private static <T>T value(int n,T[] values)throws IOException{if(n<0||n>=values.length)throw new IOException("未知枚举值");return values[n];}
+    private static DataInputStream input(byte[] b)throws IOException{if(b==null||b.length>MAX_PACKET)throw new IOException("非法包长度");return new DataInputStream(new ByteArrayInputStream(b));}
+    private static void end(DataInputStream i)throws IOException{if(i.available()!=0)throw new IOException("实例包有尾随资料");}
+    private InstanceWireCodec(){}
+}

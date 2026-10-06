@@ -7,7 +7,15 @@ import club.heiqi.qz_architect.core.content.ContentRecord;
 import club.heiqi.qz_architect.core.content.RecordRef;
 
 public interface ContentWriteSession extends Closeable {
+    /** 有界缓存失效后查询本会话磁盘候选，完整身份、属性名、类型和值相等才复用。 */
+    RecordRef findEntry(String identity, club.heiqi.qz_architect.core.content.SemanticValue properties) throws IOException;
     void append(ContentRecord record) throws IOException;
+    RecordRef findComposite(String contract, String key) throws IOException;
+    void beginComposite(String contract, String key, RecordRef ref, int maxParts) throws IOException;
+    void appendCompositePart(RecordRef ref, club.heiqi.qz_architect.core.content.SemanticValue part) throws IOException;
+    void appendAttachment(long x, long y, long z, ContentRecord record) throws IOException;
     void appendPage(long x, long y, long z, RecordRef[] cells) throws IOException;
+    boolean acceptEntity(java.util.UUID source) throws IOException;
+    void appendEntity(double x, double y, double z, ContentRecord record) throws IOException;
     Path finish() throws IOException;
 }

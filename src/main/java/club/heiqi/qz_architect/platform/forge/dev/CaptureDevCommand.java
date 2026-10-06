@@ -21,12 +21,16 @@ public final class CaptureDevCommand extends CommandBase {
     public CaptureDevCommand(ServerRuntime runtime) { this.runtime=runtime; }
     @Override public String getCommandName() { return "qz_capture_dev"; }
     @Override public String getCommandUsage(ICommandSender sender) {
-        return "/qz_capture_dev capture x1 y1 z1 x2 y2 z2 [名称] | status UUID | cancel UUID";
+        return "/qz_capture_dev capture x1 y1 z1 x2 y2 z2 [名称] | status UUID | cancel UUID | budget bytes delayMs";
     }
     @Override public int getRequiredPermissionLevel() { return 2; }
     @Override public void processCommand(ICommandSender sender, String[] args) {
         if (args.length == 0) throw new WrongUsageException(getCommandUsage(sender));
-        if (args[0].equals("capture")) {
+        if (args[0].equals("budget") && args.length == 3) {
+            try { runtime.configureCapture(Long.parseLong(args[1]), Integer.parseInt(args[2])); }
+            catch (IllegalArgumentException e) { throw new CommandException(e.getMessage()); }
+            sender.addChatMessage(new ChatComponentText(runtime.captureConfiguration()));
+        } else if (args[0].equals("capture")) {
             if (args.length < 7) throw new WrongUsageException(getCommandUsage(sender));
             EntityPlayerMP player = getCommandSenderAsPlayer(sender); WorldServer world = (WorldServer) player.worldObj;
             long x1 = parseIntBounded(sender, args[1], -29999999, 29999999);
@@ -50,8 +54,7 @@ public final class CaptureDevCommand extends CommandBase {
             try { id = UUID.fromString(args[1]); } catch (IllegalArgumentException e) { throw new CommandException("非法作业 UUID"); }
             CaptureJob job = runtime.job(id); if (job == null) throw new CommandException("作业不存在");
             if (args[0].equals("cancel")) job.cancel();
-            sender.addChatMessage(new ChatComponentText("作业 " + id + "：" + job.state() + "，批次=" + job.batches()
-                + "，蓝图=" + job.identity() + "，错误=" + job.failureMessage()));
+            sender.addChatMessage(new ChatComponentText("作业 " + id + "：" + job.status()));
         } else throw new WrongUsageException(getCommandUsage(sender));
     }
 }

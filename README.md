@@ -1,6 +1,6 @@
 # Qz-Architect
 
-当前分支正在从零重构，已经建立首个代码增量：服务端捕获普通完整方块与空气 → PNG 卡片保存 → 重新打开文件检查。完整 build 和离线文件链路已验证，游戏内行为尚未验证。后续进度见[实施计划](docs/superpowers/plans/2026-10-02-rebuild-first-milestone.md)。
+当前分支正在从零重构：服务端捕获 → PNG 卡片保存 → 重新打开文件检查。首个增量已 build、部署并由用户实机试跑；后续正在接多作业有界采集、代表内容与文件预览，不能沿用首个增量的实机结论。实际进度与待验场景见[首个里程碑](docs/superpowers/plans/2026-10-02-rebuild-first-milestone.md)，其后沿[规格后续实施](docs/superpowers/plans/2026-10-05-spec-continuation.md)推进。
 
 开发入口需要 JVM 参数 `-Dqz.architect.dev=true`（默认不注册），命令需权限等级 2；捕获由玩家在当前维度发起：
 
@@ -8,10 +8,41 @@
 /qz_capture_dev capture x1 y1 z1 x2 y2 z2 [名称]
 /qz_capture_dev status 作业UUID
 /qz_capture_dev cancel 作业UUID
+/qz_capture_dev budget 字节额度 后台延迟毫秒
 /qz_card_dev inspect 蓝图UUID [x1 y1 z1 x2 y2 z2]
 ```
 
-卡片位于存档目录的 `qz-architect/cards/<UUID>.png`；inspect 的可选坐标为蓝图内相对位置，省略时查询首个空间页。首轮只运行一个捕获作业；未解释内容保存来源身份、metadata 及可取得的原始资料。大型捕获调度、复杂内容、预览、正式 UI 与网络传输继续按计划实施。
+卡片位于存档目录的 `qz-architect/cards/<UUID>.png`；inspect 的可选坐标为蓝图内相对位置，省略时查询首个空间页。允许多个捕获请求排队；共享快照额度与后台会话许可限制同时驻留的资料，status 显示等待原因及计费峰值，数值不是 JVM heap 实测。开发预算命令字节额度至少 512，后台延迟为 0..5000 毫秒；可用低额度和慢后台观察积压，试完恢复 `8388608 0`。未解释内容保存来源身份、metadata 及可取得的原始资料。代表内容、预览、正式 UI 与网络传输继续按计划实施。
+
+客户端文件预览同样只在开发参数启用时注册。把卡片放进游戏目录 `qz-architect-client/imports/`，文件名作为参数即可；每次 open 返回一个预览会话 ID。当前展示完整方块、空气、直楼梯、单箱及床的实际组成；箱子和床使用注明原因的简化材质，楼梯契约未表达邻角。其他内容用占位外观，实体外观尚待接入；未知外观不运行活跃方块或实体。会话初始锚点在玩家位置附近，可独立移动、旋转、镜像、切模式和透明度：
+
+```text
+/qz_preview_dev open 文件名.png
+/qz_preview_dev inspect ID
+/qz_preview_dev move ID x y z
+/qz_preview_dev rotate ID Y 1 LOCAL
+/qz_preview_dev mirror ID X WORLD
+/qz_preview_dev mode ID blocks
+/qz_preview_dev opacity ID 0.5
+/qz_preview_dev budget 2
+/qz_preview_dev distance 96
+/qz_preview_dev close ID
+```
+
+优先人工检查两个会话独立变换、透明度零、首读期间切模式或资源重载、关闭最后会话、离开范围与重新靠近、断线后重新打开，以及外部来源目录删除重建后的文件变化。准备预算为按单格、事件让步的协作式预算，单次平台文件操作不能中途抢占。当前需求限制在相机附近的有界局部，完整距离和视野调度尚待实现。服务端生成的旧卡片仍可只读打开；核心、文件与读取探针通过不等于新预览已完成实机验证。
+
+服务端实例开发入口已接通正式卡片校验、独立实例身份、调整互斥与当前事实保存。使用 `list` 查询目录，`show` 查询详情；创建所需 SHA-256 是本体哈希，可从卡片检查结果取得。
+
+```text
+/qz_instance_dev list
+/qz_instance_dev create 蓝图UUID 本体SHA256 x y z SURVIVAL
+/qz_instance_dev show 实例UUID
+/qz_instance_dev begin 实例UUID revision ADJUSTMENT
+/qz_instance_dev commit 实例UUID operationUUID revision translate:WORLD:1:0:0 rotate:LOCAL:Y:1
+/qz_instance_dev abandon 实例UUID operationUUID
+```
+
+`begin` 后按返回的操作身份和 revision 提交；旧操作、过时确认和断线操作会被拒绝。首次扫描确认会永久固定实例，但实际需求扫描和建造尚未接入。实例事实保存后恢复不保留未提交调整；最终保存失败会记录错误，重新进入尝试读取最后成功的正式文件。正式实例协议已装配，交互面板和本体网络仍在继续接线，当前不能把这些接口当成完整放置能力。
 
 以下是清空源码前的历史使用说明，**不代表本分支当前能力**。
 

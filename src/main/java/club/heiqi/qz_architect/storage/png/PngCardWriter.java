@@ -9,6 +9,7 @@ import java.nio.file.Path;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.util.UUID;
 import java.util.zip.CRC32;
 import java.util.zip.DeflaterOutputStream;
 import club.heiqi.qz_architect.core.capture.CaptureRequest;
@@ -26,9 +27,13 @@ public final class PngCardWriter {
         catch (NoSuchAlgorithmException e) { throw new IllegalStateException(e); }
     }
     public static BlueprintIdentity write(Path body, Path target, CaptureRequest request) throws IOException {
+        return write(body, target, request.id, request.owner, request.name, request.world);
+    }
+    /** 跨端入库保留本体 UUID；所有者由接收边界取得，不能从来件自行授予。 */
+    public static BlueprintIdentity write(Path body, Path target, UUID id, UUID owner, String name, String world) throws IOException {
         MessageDigest hash = sha256(); byte[] buffer = new byte[BLOCK_SIZE];
         try (InputStream in = Files.newInputStream(body)) { int n; while ((n = in.read(buffer)) != -1) hash.update(buffer, 0, n); }
-        BlueprintIdentity identity = new BlueprintIdentity(request.id, hash.digest());
+        BlueprintIdentity identity = new BlueprintIdentity(id, hash.digest());
         ByteArrayOutputStream imageHeader = new ByteArrayOutputStream(); DataOutputStream ihdr = new DataOutputStream(imageHeader);
         ihdr.writeInt(1); ihdr.writeInt(1); ihdr.writeByte(8); ihdr.writeByte(6); ihdr.writeByte(0); ihdr.writeByte(0); ihdr.writeByte(0);
         ByteArrayOutputStream image = new ByteArrayOutputStream();
@@ -36,9 +41,9 @@ public final class PngCardWriter {
             // 无需服务端渲染的 RGBA 占位图。
             compressed.write(new byte[] { 0, 80, 100, 120, (byte) 255 });
         }
-        byte[] preliminary = header(request, identity, Files.size(body), 0);
+        byte[] preliminary = header(owner, name, world, identity, Files.size(body), 0);
         long bodyOffset = 8L + 12 + imageHeader.size() + 12 + image.size() + 12 + preliminary.length;
-        byte[] metadata = header(request, identity, Files.size(body), bodyOffset);
+        byte[] metadata = header(owner, name, world, identity, Files.size(body), bodyOffset);
         if (metadata.length > MAX_HEADER) throw new IOException("卡片说明超过限额");
         try (DataOutputStream out = new DataOutputStream(Files.newOutputStream(target)); InputStream in = Files.newInputStream(body)) {
             out.writeLong(PNG_SIGNATURE); chunk(out, "IHDR", imageHeader.toByteArray(), imageHeader.size());
@@ -54,12 +59,12 @@ public final class PngCardWriter {
         while (used < bytes.length && (n = in.read(bytes, used, bytes.length - used)) != -1) used += n;
         return used;
     }
-    private static byte[] header(CaptureRequest request, BlueprintIdentity identity, long length, long offset) throws IOException {
+    private static byte[] header(UUID owner, String name, String world, BlueprintIdentity identity, long length, long offset) throws IOException {
         ByteArrayOutputStream bytes = new ByteArrayOutputStream(); DataOutputStream out = new DataOutputStream(bytes);
         out.writeLong(identity.id.getMostSignificantBits()); out.writeLong(identity.id.getLeastSignificantBits());
         out.write(identity.hash()); out.writeLong(length); out.writeInt(BLOCK_SIZE); out.writeLong(offset);
-        out.writeLong(request.owner.getMostSignificantBits()); out.writeLong(request.owner.getLeastSignificantBits());
-        ValueCodec.writeText(out, request.name); ValueCodec.writeText(out, request.world); return bytes.toByteArray();
+        out.writeLong(owner.getMostSignificantBits()); out.writeLong(owner.getLeastSignificantBits());
+        ValueCodec.writeText(out, name); ValueCodec.writeText(out, world); return bytes.toByteArray();
     }
     static void chunk(DataOutputStream out, String type, byte[] bytes, int length) throws IOException {
         byte[] name = type.getBytes(StandardCharsets.US_ASCII); CRC32 crc = new CRC32(); crc.update(name); crc.update(bytes, 0, length);

@@ -17,13 +17,21 @@ import club.heiqi.qz_architect.core.storage.ContentWriteSession;
 
 /** 只驻留当前页。记录和页目录追加到临时索引，结束时流式拼入本体。 */
 public final class BodyWriter implements ContentWriteSession {
-    public static final int MAGIC = 0x515a5342;
+    public static final int LEGACY_MAGIC = 0x515a5342;
+    public static final int MAGIC = 0x515a5343;
     public static final int PAGE_SIZE = 8;
-    public static final int HEADER_SIZE = 64;
+    public static final int HEADER_SIZE = 128;
+    public static final int SPATIAL_BUCKETS = SpillSpatialIndex.BUCKETS;
+    public static final int SPATIAL_ROW_SIZE = SpillSpatialIndex.ROW_SIZE;
+    public static final int ENTITY_BUCKET_SIZE = 16;
     public static final int RECORD_INDEX_SIZE = 12;
     public static final int PAGE_INDEX_SIZE = 36;
     private final Path body, recordsPath, pagesPath;
     private final RandomAccessFile out, records, pages;
+    private final SpillEntryLookup entries;
+    private final SpillGroupLookup groups;
+    private final SpillUuidSet entityUuids;
+    private final SpillSpatialIndex attachments, entities;
     private final long sx, sy, sz;
     private long recordCount, pageCount;
     private boolean finished, closed;
@@ -31,29 +39,75 @@ public final class BodyWriter implements ContentWriteSession {
         this.sx = sx; this.sy = sy; this.sz = sz;
         body = directory.resolve("body"); recordsPath = directory.resolve("records.idx"); pagesPath = directory.resolve("pages.idx");
         RandomAccessFile bodyFile = null, recordFile = null, pageFile = null;
+        SpillEntryLookup entryLookup = null;
+        SpillGroupLookup groupLookup = null; SpillUuidSet uuidSet = null; SpillSpatialIndex attachmentIndex = null, entityIndex = null;
         try {
             bodyFile = new RandomAccessFile(body.toFile(), "rw");
             recordFile = new RandomAccessFile(recordsPath.toFile(), "rw");
             pageFile = new RandomAccessFile(pagesPath.toFile(), "rw");
             bodyFile.setLength(0); recordFile.setLength(0); pageFile.setLength(0); bodyFile.seek(HEADER_SIZE);
+            entryLookup = new SpillEntryLookup(directory);
+            groupLookup = new SpillGroupLookup(directory);
+            uuidSet = new SpillUuidSet(directory);
+            attachmentIndex = new SpillSpatialIndex(directory, "attachment");
+            entityIndex = new SpillSpatialIndex(directory, "entity");
         } catch (IOException | RuntimeException failure) {
             // Windows 不能删除仍打开的临时文件；构造失败时会话尚未交出，必须在此释放。
             for (RandomAccessFile file : new RandomAccessFile[] { bodyFile, recordFile, pageFile }) {
                 if (file != null) try { file.close(); } catch (IOException close) { failure.addSuppressed(close); }
             }
+            if (entryLookup != null) try { entryLookup.close(); } catch (IOException close) { failure.addSuppressed(close); }
+            for (java.io.Closeable resource : new java.io.Closeable[] { groupLookup, uuidSet, attachmentIndex, entityIndex })
+                if (resource != null) try { resource.close(); } catch (IOException close) { failure.addSuppressed(close); }
             throw failure;
         }
-        out = bodyFile; records = recordFile; pages = pageFile;
+        out = bodyFile; records = recordFile; pages = pageFile; entries = entryLookup;
+        groups = groupLookup; entityUuids=uuidSet; attachments = attachmentIndex; entities = entityIndex;
     }
     private void writable() { if (finished || closed) throw new IllegalStateException("写入会话已经结束"); }
+    @Override public RecordRef findEntry(String identity, club.heiqi.qz_architect.core.content.SemanticValue properties) throws IOException {
+        writable(); return entries.find(identity, properties);
+    }
     @Override public void append(ContentRecord record) throws IOException {
         writable();
-        if (record.ref.id != recordCount) throw new IllegalArgumentException("记录编号必须按分配顺序追加");
+        if (record.ref.id > recordCount) throw new IllegalArgumentException("记录编号必须按分配顺序追加或回填已预留组合");
+        if (record.ref.id < recordCount) {
+            records.seek(record.ref.id * RECORD_INDEX_SIZE);
+            if (!record.ref.partition.equals(ContentRecord.COMPOSITE) || records.readLong() != 0)
+                throw new IllegalArgumentException("记录只能回填尚未完成的组合槽");
+        }
         ByteArrayOutputStream bytes = new ByteArrayOutputStream();
         DataOutputStream data = new DataOutputStream(bytes);
         writeRef(data, record.ref); ValueCodec.writeText(data, record.contract); ValueCodec.write(data, record.value);
         long offset = out.getFilePointer(); int length = frame(bytes.toByteArray());
-        records.writeLong(offset); records.writeInt(length); recordCount = Math.incrementExact(recordCount);
+        records.seek(record.ref.id * RECORD_INDEX_SIZE); records.writeLong(offset); records.writeInt(length);
+        if (record.ref.id == recordCount) recordCount = Math.incrementExact(recordCount);
+        if (record.ref.partition.equals(ContentRecord.ENTRY)) entries.append(record);
+    }
+    @Override public RecordRef findComposite(String contract, String key) throws IOException { writable(); return groups.find(contract, key); }
+    @Override public void beginComposite(String contract, String key, RecordRef ref, int maxParts) throws IOException {
+        writable();
+        if (!ref.partition.equals(ContentRecord.COMPOSITE) || ref.id != recordCount || groups.find(contract, key) != null)
+            throw new IllegalArgumentException("组合预留编号或key重复");
+        groups.begin(contract, key, ref, maxParts);
+        records.seek(recordCount * RECORD_INDEX_SIZE); records.writeLong(0); records.writeInt(0); recordCount = Math.incrementExact(recordCount);
+    }
+    @Override public void appendCompositePart(RecordRef ref, club.heiqi.qz_architect.core.content.SemanticValue part) throws IOException {
+        writable(); groups.part(ref, part);
+    }
+    @Override public void appendAttachment(long x, long y, long z, ContentRecord record) throws IOException {
+        writable();
+        if (x < 0 || y < 0 || z < 0 || x >= sx || y >= sy || z >= sz || !record.ref.partition.equals(ContentRecord.ANNEX))
+            throw new IllegalArgumentException("附加记录归属越界或分区错误");
+        append(record); attachments.add(x, y, z, record.ref.id);
+    }
+    @Override public boolean acceptEntity(java.util.UUID source) throws IOException { writable(); return entityUuids.add(source); }
+    @Override public void appendEntity(double x, double y, double z, ContentRecord record) throws IOException {
+        writable();
+        if (!Double.isFinite(x) || !Double.isFinite(y) || !Double.isFinite(z) || x<0 || y<0 || z<0 || x>=sx || y>=sy || z>=sz
+            || !record.ref.partition.equals(ContentRecord.ENTITY)) throw new IllegalArgumentException("实体位置越界或分区错误");
+        append(record); entities.add((long)Math.floor(x/ENTITY_BUCKET_SIZE),(long)Math.floor(y/ENTITY_BUCKET_SIZE),
+            (long)Math.floor(z/ENTITY_BUCKET_SIZE),record.ref.id);
     }
     public static void writeRef(java.io.DataOutput out, RecordRef ref) throws IOException {
         ValueCodec.writeText(out, ref.partition); out.writeLong(ref.id);
@@ -96,17 +150,32 @@ public final class BodyWriter implements ContentWriteSession {
         }
     }
     @Override public Path finish() throws IOException {
-        writable(); records.close(); pages.close();
+        writable(); groups.finish(this::append);
+        records.seek(0);
+        for (long i = 0; i < recordCount; i++) {
+            if (records.readLong() == 0 || records.readInt() <= 0) throw new IOException("记录预留槽尚未完成：" + i);
+        }
+        records.close(); pages.close(); attachments.close(); entities.close();
         long recordIndex = out.getFilePointer(); copy(recordsPath);
         long pageIndex = out.getFilePointer(); copy(pagesPath);
+        long attachmentHeads = out.getFilePointer(); copy(attachments.headsPath);
+        long attachmentRows = out.getFilePointer(); copy(attachments.rowsPath);
+        long entityHeads = out.getFilePointer(); copy(entities.headsPath);
+        long entityRows = out.getFilePointer(); copy(entities.rowsPath);
         out.seek(0); out.writeInt(MAGIC); out.writeInt(PAGE_SIZE);
         out.writeLong(sx); out.writeLong(sy); out.writeLong(sz);
         out.writeLong(recordCount); out.writeLong(recordIndex); out.writeLong(pageCount); out.writeLong(pageIndex);
+        out.writeLong(attachments.count); out.writeLong(attachmentHeads); out.writeLong(attachmentRows);
+        out.writeLong(entities.count); out.writeLong(entityHeads); out.writeLong(entityRows);
+        out.writeLong(ENTITY_BUCKET_SIZE); out.writeLong(SPATIAL_BUCKETS);
         out.getFD().sync(); finished = true; close(); return body;
     }
     @Override public void close() throws IOException {
         if (closed) return;
         closed = true;
-        try { out.close(); } finally { try { records.close(); } finally { pages.close(); } }
+        IOException failure = null;
+        for (java.io.Closeable resource : new java.io.Closeable[] { out, records, pages, entries, groups, entityUuids, attachments, entities })
+            try { resource.close(); } catch (IOException e) { if (failure == null) failure=e; else failure.addSuppressed(e); }
+        if (failure != null) throw failure;
     }
 }

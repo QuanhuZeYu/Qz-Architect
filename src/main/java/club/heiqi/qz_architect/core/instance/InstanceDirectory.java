@@ -1,0 +1,175 @@
+package club.heiqi.qz_architect.core.instance;
+
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.UUID;
+import java.util.function.Consumer;
+import club.heiqi.qz_architect.core.library.BlueprintIdentity;
+import club.heiqi.qz_architect.core.space.SpatialTransform;
+import club.heiqi.qz_architect.core.instance.InstanceFacts.Type;
+import club.heiqi.qz_architect.core.instance.InstanceFacts.Phase;
+import club.heiqi.qz_architect.core.instance.InstanceFacts.Scan;
+import club.heiqi.qz_architect.core.instance.InstanceFacts.Display;
+
+/** 宿主线程的权威实例目录。读取没有副作用，后台只收到不可变保存快照。
+ * owner 是创建事实，不是实例私有权限：普通玩家之间不额外限制所有权。 */
+public final class InstanceDirectory {
+    public enum OperationKind { ADJUSTMENT, DISPLAY }
+    public enum Code { OK, NOT_FOUND, FORBIDDEN, OCCUPIED, ENDED_OPERATION, STALE_REVISION, WRONG_PHASE, CONTENT_UNAVAILABLE, INVALID_ADJUSTMENT }
+    public static final class Actor {
+        public final UUID player, connection;
+        public final boolean creative, administrator;
+        public Actor(UUID player, UUID connection, boolean creative, boolean administrator) {
+            this.player=Objects.requireNonNull(player); this.connection=Objects.requireNonNull(connection);
+            this.creative=creative; this.administrator=administrator;
+        }
+    }
+    public static final class Operation {
+        public final UUID id, player, connection;
+        public final long revision;
+        public final OperationKind kind;
+        Operation(Actor actor, OperationKind kind, long revision) {
+            id=UUID.randomUUID(); player=actor.player; connection=actor.connection; this.kind=kind; this.revision=revision;
+        }
+    }
+    public static final class Detail {
+        public final InstanceFacts facts;
+        public final Operation operation;
+        Detail(InstanceFacts facts, Operation operation) { this.facts=facts; this.operation=operation; }
+    }
+    public static final class Entry {
+        public final UUID id;
+        public final long revision;
+        Entry(InstanceFacts facts) { id=facts.id; revision=facts.revision; }
+    }
+    public static final class Result {
+        public final Code code;
+        public final String message;
+        public final Detail detail;
+        Result(Code code, String message, Detail detail) { this.code=code; this.message=message; this.detail=detail; }
+        public boolean success() { return code == Code.OK; }
+    }
+    private final Map<UUID, InstanceFacts> instances = new LinkedHashMap<>();
+    private final Map<UUID, Operation> operations = new LinkedHashMap<>();
+    private Consumer<UUID> listener = id -> {};
+    private long directoryVersion;
+    public void onChanged(Consumer<UUID> listener) { this.listener=Objects.requireNonNull(listener); }
+    public long version() { return directoryVersion; }
+    public List<Entry> directory() {
+        List<Entry> result = new ArrayList<>(); for (InstanceFacts facts : instances.values()) result.add(new Entry(facts));
+        return Collections.unmodifiableList(result);
+    }
+    public Detail detail(UUID id) { InstanceFacts facts=instances.get(id); return facts == null ? null : new Detail(facts, operations.get(id)); }
+    public List<InstanceFacts> snapshot() { return Collections.unmodifiableList(new ArrayList<>(instances.values())); }
+    private void changed(UUID id) { directoryVersion=Math.incrementExact(directoryVersion); listener.accept(id); }
+    private void put(InstanceFacts facts) { instances.put(facts.id, facts); changed(facts.id); }
+    private Result result(UUID id, Code code, String message) { return new Result(code, message, detail(id)); }
+    private Result eligible(UUID id, Actor actor) {
+        InstanceFacts facts=instances.get(id);
+        if (facts == null) return result(id, Code.NOT_FOUND, "实例不存在");
+        if (facts.type == Type.CREATIVE && !actor.creative) return result(id, Code.FORBIDDEN, "生存玩家不能操作创造实例");
+        return null;
+    }
+    /** 创建边界负责先校验正式内容身份与本体；核心只消费已确认的完整尺寸。 */
+    public Result create(Actor actor, BlueprintIdentity content, int dimension, long sx, long sy, long sz,
+        long anchorX, long anchorY, long anchorZ, Type type) {
+        if (type == Type.CREATIVE && !actor.creative) return new Result(Code.FORBIDDEN, "生存玩家不能创建创造实例", null);
+        UUID id=UUID.randomUUID();
+        InstanceFacts facts=new InstanceFacts(id, actor.player, content, dimension, sx, sy, sz, 1, type, Phase.ADJUSTING,
+            Scan.NOT_REQUESTED, SpatialTransform.identity(sx, sy, sz).move(anchorX, anchorY, anchorZ), Display.TERRAIN, 1, null);
+        put(facts); return result(id, Code.OK, "实例已创建");
+    }
+    public void restore(List<InstanceFacts> facts) {
+        if (!instances.isEmpty() || !operations.isEmpty()) throw new IllegalStateException("实例目录已使用，不能覆盖恢复");
+        for (InstanceFacts fact : facts) {
+            if (instances.put(fact.id, fact) != null) throw new IllegalArgumentException("重复实例UUID");
+        }
+        directoryVersion=Math.incrementExact(directoryVersion);
+    }
+    public Result begin(UUID id, Actor actor, long expectedRevision, OperationKind kind) {
+        Result denied=eligible(id, actor); if (denied != null) return denied;
+        InstanceFacts facts=instances.get(id);
+        if (operations.containsKey(id)) return result(id, Code.OCCUPIED, "实例已有操作者");
+        if (facts.revision != expectedRevision) return result(id, Code.STALE_REVISION, "实例状态已变化，请读取当前状态");
+        if (kind == OperationKind.ADJUSTMENT && facts.phase != Phase.ADJUSTING) return result(id, Code.WRONG_PHASE, "首次扫描后永久结束调整");
+        InstanceFacts next=facts.next(facts.transform, facts.phase, facts.scan, facts.display, facts.opacity, facts.contentProblem);
+        operations.put(id, new Operation(actor, kind, next.revision)); put(next); return result(id, Code.OK, "已取得本次操作资格");
+    }
+    private Result current(UUID id, Actor actor, UUID operation) {
+        Result denied=eligible(id, actor); if (denied != null) return denied;
+        Operation active=operations.get(id);
+        if (active == null || !active.id.equals(operation) || !active.player.equals(actor.player) || !active.connection.equals(actor.connection))
+            return result(id, Code.ENDED_OPERATION, "本次操作已结束或不属于当前连接");
+        return null;
+    }
+    private InstanceFacts end(UUID id) {
+        operations.remove(id); InstanceFacts facts=instances.get(id);
+        InstanceFacts next=facts.next(facts.transform, facts.phase, facts.scan, facts.display, facts.opacity, facts.contentProblem);
+        put(next); return next;
+    }
+    public Result commit(UUID id, Actor actor, UUID operation, long expectedRevision, List<Adjustment> ordered) {
+        Result denied=current(id, actor, operation); if (denied != null) return denied;
+        InstanceFacts facts=instances.get(id); Operation active=operations.get(id);
+        if (active.kind != OperationKind.ADJUSTMENT || facts.phase != Phase.ADJUSTING) { end(id); return result(id, Code.WRONG_PHASE, "本次操作不是可提交的调整"); }
+        if (facts.revision != expectedRevision || active.revision != expectedRevision) { end(id); return result(id, Code.STALE_REVISION, "实例状态已变化，未提交调整"); }
+        SpatialTransform next=facts.transform;
+        try { for (Adjustment intention : ordered) next=Objects.requireNonNull(intention).apply(next); }
+        catch (ArithmeticException | IllegalArgumentException | NullPointerException e) {
+            end(id); return result(id, Code.INVALID_ADJUSTMENT, "调整未提交：" + e.getMessage());
+        }
+        operations.remove(id); put(facts.next(next, facts.phase, facts.scan, facts.display, facts.opacity, facts.contentProblem));
+        return result(id, Code.OK, "有序调整已整体提交");
+    }
+    public Result display(UUID id, Actor actor, UUID operation, long expectedRevision, Display display, float opacity) {
+        Result denied=current(id, actor, operation); if (denied != null) return denied;
+        InstanceFacts facts=instances.get(id); Operation active=operations.get(id);
+        if (active.kind != OperationKind.DISPLAY) { end(id); return result(id, Code.WRONG_PHASE, "本次操作不是显示编辑"); }
+        if (facts.revision != expectedRevision || active.revision != expectedRevision) { end(id); return result(id, Code.STALE_REVISION, "实例状态已变化，未提交显示属性"); }
+        if (display == null || !Float.isFinite(opacity) || opacity < 0 || opacity > 1) { end(id); return result(id, Code.INVALID_ADJUSTMENT, "非法显示属性"); }
+        operations.remove(id); put(facts.next(facts.transform, facts.phase, facts.scan, display, opacity, facts.contentProblem));
+        return result(id, Code.OK, "显示属性已提交");
+    }
+    public Result abandon(UUID id, Actor actor, UUID operation) {
+        Result denied=current(id, actor, operation); if (denied != null) return denied;
+        end(id); return result(id, Code.OK, "本次未提交交互已结束");
+    }
+    public Result scan(UUID id, Actor actor, long confirmedRevision) {
+        Result denied=eligible(id, actor); if (denied != null) return denied;
+        InstanceFacts facts=instances.get(id);
+        if (operations.containsKey(id)) return result(id, Code.OCCUPIED, "先结束当前操作再确认扫描");
+        if (facts.revision != confirmedRevision) return result(id, Code.STALE_REVISION, "确认状态已变化，阶段保持不变");
+        if (!facts.contentAvailable()) return result(id, Code.CONTENT_UNAVAILABLE, facts.contentProblem);
+        // 这是实际、永久的阶段迁移；没有扫描器时绝不伪造已运行或已完成的需求扫描。
+        put(facts.next(facts.transform, Phase.FIXED, Scan.AWAITING_IMPLEMENTATION, facts.display, facts.opacity, null));
+        return result(id, Code.OK, "内容和变换已固定；实际需求扫描待接入");
+    }
+    public Result cancel(UUID id, Actor actor, UUID operation, long confirmedRevision, boolean administratorDelete) {
+        if (administratorDelete && !actor.administrator) return result(id, Code.FORBIDDEN, "需要管理员删除权限");
+        if (!administratorDelete) {
+            Result denied=eligible(id, actor); if (denied != null) return denied;
+            Operation active=operations.get(id);
+            if (active != null) { denied=current(id, actor, operation); if (denied != null) return denied; }
+            else if (operation != null) return result(id, Code.ENDED_OPERATION, "旧操作不能取消空闲实例");
+        } else if (!instances.containsKey(id)) return result(id, Code.NOT_FOUND, "实例不存在");
+        if (instances.get(id).revision != confirmedRevision) return result(id, Code.STALE_REVISION, "取消确认已过时，请读取当前状态");
+        // 当前实现尚无容器、扫描器或世界写入；只移除此真实无容器实例，不提供空材料系统替身。
+        operations.remove(id); instances.remove(id); changed(id);
+        return new Result(Code.OK, "无容器实例已移除；蓝图文件和世界内容保留", null);
+    }
+    public void disconnect(UUID player, UUID connection) {
+        List<UUID> ended=new ArrayList<>();
+        for (Map.Entry<UUID, Operation> entry : operations.entrySet())
+            if (entry.getValue().player.equals(player) && entry.getValue().connection.equals(connection)) ended.add(entry.getKey());
+        for (UUID id : ended) end(id);
+    }
+    public void closeInteractions() { for (UUID id : new ArrayList<>(operations.keySet())) end(id); }
+    public void contentAvailability(UUID id, String problem) {
+        InstanceFacts facts=instances.get(id); if (facts == null || Objects.equals(facts.contentProblem, problem)) return;
+        Scan scan=facts.scan == Scan.AWAITING_IMPLEMENTATION && problem != null ? Scan.STOPPED : facts.scan;
+        put(facts.next(facts.transform, facts.phase, scan, facts.display, facts.opacity, problem));
+    }
+}

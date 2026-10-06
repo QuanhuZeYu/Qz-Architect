@@ -23,25 +23,76 @@ import club.heiqi.qz_architect.storage.binary.BodyWriter;
 /** 服务端装配只依赖公共与平台类；开发入口关闭时不会触及客户端。 */
 public final class ServerRuntime {
     public static final Logger LOG = LogManager.getLogger("QzArchitect");
-    private final ExecutorService executor = Executors.newSingleThreadExecutor(runnable -> {
-        Thread thread = new Thread(runnable, "qz-architect-content"); thread.setDaemon(false); return thread;
-    });
+    // 同进程重启时旧 Runtime 的后台可能仍在收尾；构造新 Runtime 不删除它使用的根。
+    private static final Map<Path, ExecutorService> ACTIVE_TEMP_ROOTS = new LinkedHashMap<>();
+    private volatile boolean closed;
+    private final java.util.concurrent.ArrayBlockingQueue<Runnable> networkMessages = new java.util.concurrent.ArrayBlockingQueue<>(128);
+    private club.heiqi.qz_architect.platform.forge.network.InstanceNetwork instanceNetwork;
+    private volatile club.heiqi.qz_architect.platform.forge.network.ContentService contentService;
+    private club.heiqi.qz_architect.platform.forge.network.ContentNetwork contentNetwork;
+    private final Path contentResumes;
+    private final ExecutorService executor = new java.util.concurrent.ThreadPoolExecutor(1, 1, 0,
+        java.util.concurrent.TimeUnit.MILLISECONDS, new java.util.concurrent.LinkedBlockingQueue<>(), runnable -> {
+            Thread thread = new Thread(runnable, "qz-architect-content"); thread.setDaemon(false); return thread;
+        }) {
+        @Override protected void afterExecute(Runnable task, Throwable failure) {
+            super.afterExecute(task, failure);
+            club.heiqi.qz_architect.platform.forge.network.ContentService current = contentService;
+            if (current != null) current.finishCloseOnWorker();
+        }
+    };
     private final JobScheduler scheduler = new JobScheduler();
+    private final club.heiqi.qz_architect.core.capture.SnapshotBudget snapshotBudget =
+        new club.heiqi.qz_architect.core.capture.SnapshotBudget(scheduler, 8L * 1024 * 1024);
+    private volatile int backgroundDelayMillis;
     private final java.util.concurrent.ConcurrentLinkedQueue<Runnable> messages = new java.util.concurrent.ConcurrentLinkedQueue<>();
     private final ForgeJobDriver driver = new ForgeJobDriver(scheduler, () -> {
         Runnable result; while ((result = messages.poll()) != null) result.run();
+        for (int n = 0; n < 32 && !closed && (result = networkMessages.poll()) != null; n++) {
+            try { result.run(); } catch (RuntimeException e) { LOG.error("实例网络请求执行失败", e); }
+        }
+        if (!closed && contentService != null) contentService.pump();
+        if (!closed && contentNetwork != null) contentNetwork.pump();
     });
     private final Map<UUID, CaptureJob> jobs = new LinkedHashMap<>();
     private final Path temporary;
     private final BlueprintLibrary library;
+    private final club.heiqi.qz_architect.platform.forge.instance.ForgeInstanceService instances;
     private final VanillaCaptureAdapter adapter = new VanillaCaptureAdapter();
     public ServerRuntime(Path root) throws IOException {
-        library = new BlueprintLibrary(root.resolve("cards")); temporary = root.resolve("capture-temp");
-        Files.createDirectories(temporary);
-        try (DirectoryStream<Path> children = Files.newDirectoryStream(temporary)) {
-            for (Path child : children) CaptureJob.deleteTemporary(child);
+        club.heiqi.qz_architect.platform.forge.content.GregTechCaptureAdapter.register(adapter.registry());
+        library = new BlueprintLibrary(root.resolve("cards"));
+        contentResumes = root.resolve("content-resumes");
+        Path parent = root.resolve("capture-temp").toAbsolutePath().normalize();
+        synchronized (ACTIVE_TEMP_ROOTS) {
+            Files.createDirectories(parent);
+            try (DirectoryStream<Path> children = Files.newDirectoryStream(parent)) {
+                for (Path child : children) {
+                    ExecutorService owner = ACTIVE_TEMP_ROOTS.get(child);
+                    if (owner != null && !owner.isTerminated()) continue;
+                    if (Files.isDirectory(child)) CaptureJob.deleteTemporary(child); else Files.delete(child);
+                    ACTIVE_TEMP_ROOTS.remove(child);
+                }
+            }
+            temporary = parent.resolve(UUID.randomUUID().toString()); Files.createDirectory(temporary);
+            ACTIVE_TEMP_ROOTS.put(temporary, executor);
         }
-        FMLCommonHandler.instance().bus().register(driver);
+        instances = new club.heiqi.qz_architect.platform.forge.instance.ForgeInstanceService(root, library, executor, messages::add);
+        try {
+            FMLCommonHandler.instance().bus().register(driver);
+            FMLCommonHandler.instance().bus().register(this);
+            net.minecraftforge.common.MinecraftForge.EVENT_BUS.register(this);
+        }
+        catch (RuntimeException e) {
+            instances.close();
+            FMLCommonHandler.instance().bus().unregister(driver);
+            FMLCommonHandler.instance().bus().unregister(this);
+            net.minecraftforge.common.MinecraftForge.EVENT_BUS.unregister(this);
+            executor.shutdown();
+            synchronized (ACTIVE_TEMP_ROOTS) { ACTIVE_TEMP_ROOTS.remove(temporary); }
+            try { CaptureJob.deleteTemporary(temporary); } catch (IOException cleanup) { e.addSuppressed(cleanup); }
+            throw e;
+        }
     }
     public void inspect(Path file, String[] args, net.minecraft.command.ICommandSender sender) {
         String[] fixedArgs = args.clone();
@@ -54,16 +105,55 @@ public final class ServerRuntime {
             messages.add(() -> sender.addChatMessage(new net.minecraft.util.ChatComponentText(message)));
         });
     }
+    public void configureCapture(long bytes, int delayMillis) {
+        if (delayMillis < 0 || delayMillis > 5000) throw new IllegalArgumentException("后台延迟范围为0..5000ms");
+        snapshotBudget.setLimit(bytes); backgroundDelayMillis = delayMillis;
+    }
+    public String captureConfiguration() {
+        return "快照额度bytes=" + snapshotBudget.limit() + "，共享预留bytes=" + snapshotBudget.used()
+            + "，共享预留峰值bytes=" + snapshotBudget.peak() + "，后台延迟ms=" + backgroundDelayMillis;
+    }
+    /** 满载请求不重放；客户端通过显式查询确定当前事实。 */
+    public void postNetwork(Runnable request) { if (!closed) networkMessages.offer(request); }
+    public club.heiqi.qz_architect.platform.forge.network.ContentService contents() { return contentService; }
+    public void attachContentNetwork(club.heiqi.qz_architect.platform.forge.network.ContentNetwork network) {
+        contentNetwork = network;
+        contentService = new club.heiqi.qz_architect.platform.forge.network.ContentService(
+            library, contentResumes, executor, messages::add, network::send);
+    }
+    public void attachNetwork(club.heiqi.qz_architect.platform.forge.network.InstanceNetwork network) {
+        instanceNetwork = network; instances.onChanged(network::changed);
+    }
     public BlueprintLibrary library() { return library; }
+    public club.heiqi.qz_architect.platform.forge.instance.ForgeInstanceService instances() { return instances; }
+    @cpw.mods.fml.common.eventhandler.SubscribeEvent
+    public void disconnected(cpw.mods.fml.common.gameevent.PlayerEvent.PlayerLoggedOutEvent event) {
+        if (!closed && event.player instanceof net.minecraft.entity.player.EntityPlayerMP)
+            instances.playerDisconnected((net.minecraft.entity.player.EntityPlayerMP) event.player);
+        if (!closed && instanceNetwork != null && event.player instanceof net.minecraft.entity.player.EntityPlayerMP)
+            instanceNetwork.disconnected((net.minecraft.entity.player.EntityPlayerMP) event.player);
+        if (!closed && contentNetwork != null && event.player instanceof net.minecraft.entity.player.EntityPlayerMP)
+            contentNetwork.disconnected((net.minecraft.entity.player.EntityPlayerMP) event.player);
+    }
+    @cpw.mods.fml.common.eventhandler.SubscribeEvent
+    public void saving(net.minecraftforge.event.world.WorldEvent.Save event) {
+        if (!closed && event.world instanceof WorldServer && event.world.provider.dimensionId == 0 && instances.ready()) instances.save();
+    }
     public CaptureJob job(UUID id) { return jobs.get(id); }
     public CaptureJob capture(WorldServer world, CaptureRequest request) throws IOException {
-        // 首轮只验证一个作业，完整多作业轮转留任务2；不建立每名玩家的业务限额。
-        for (CaptureJob job : jobs.values()) if (!job.terminal()) throw new IOException("首轮开发链路已有捕获正在执行");
+        if (closed) throw new IOException("服务端运行已关闭");
+        // 各作业共享一个后台线程与字节额度；没有每玩家或全服务端单活跃捕获限制。
         jobs.entrySet().removeIf(entry -> entry.getValue().terminal());
         Path directory = temporary.resolve(request.id.toString()); Files.createDirectory(directory);
-        CaptureJob job = new CaptureJob(request, new ForgeCaptureSource(world, request), adapter,
+        CaptureJob job = new CaptureJob(request, new ForgeCaptureSource(world, request), (batch, assembler) -> {
+                // 仅 dev 命令可调：在真正共享后台上延迟，额度仍被持有，便于人工观察积压。
+                int delay = backgroundDelayMillis;
+                if (delay != 0) try { Thread.sleep(delay); }
+                catch (InterruptedException e) { Thread.currentThread().interrupt(); throw new IOException("后台开发延迟被中断", e); }
+                adapter.accept(batch, assembler);
+            },
             () -> new BodyWriter(directory, request.sizeX(), request.sizeY(), request.sizeZ()),
-            library, directory, executor, scheduler, (changed, failure) -> {
+            library, directory, executor, scheduler, snapshotBudget, (changed, failure) -> {
                 if (failure == null) LOG.info("捕获 {} 阶段={} 批次={} 本体={}", changed.request.id, changed.state(), changed.batches(), changed.identity());
                 else if (changed.identity() != null) LOG.warn("捕获 " + changed.request.id + " 已发布，临时清理失败", failure);
                 else LOG.error("捕获 " + changed.request.id + " 失败", failure);
@@ -74,10 +164,30 @@ public final class ServerRuntime {
         return job;
     }
     public void close() {
-        FMLCommonHandler.instance().bus().unregister(driver);
-        for (CaptureJob job : jobs.values()) {
-            try { job.stop(); } catch (IOException e) { LOG.error("停机清理捕获 " + job.request.id + " 失败", e); }
-        }
-        executor.shutdown(); jobs.clear(); messages.clear();
+        if (closed) return; closed = true;
+        try {
+            networkMessages.clear();
+            if (instanceNetwork != null) instanceNetwork.serverStopped();
+            if (contentNetwork != null) contentNetwork.serverStopped();
+            if (contentService != null) contentService.close();
+            instances.close();
+            FMLCommonHandler.instance().bus().unregister(this);
+            net.minecraftforge.common.MinecraftForge.EVENT_BUS.unregister(this);
+            try { FMLCommonHandler.instance().bus().unregister(driver); }
+            catch (RuntimeException e) { LOG.error("停机注销作业驱动失败", e); }
+            for (CaptureJob job : jobs.values()) {
+                try { job.stop(); } catch (IOException | RuntimeException e) { LOG.error("停机清理捕获 " + job.request.id + " 失败", e); }
+            }
+            // 单线程尾任务排在全部 stop 后；只有旧会话均关闭才删除本 Runtime 的根。
+            try { executor.execute(() -> {
+                try {
+                    CaptureJob.deleteTemporary(temporary);
+                    synchronized (ACTIVE_TEMP_ROOTS) { ACTIVE_TEMP_ROOTS.remove(temporary); }
+                } catch (IOException | RuntimeException e) { LOG.error("停机清理捕获目录失败", e); }
+            }); } catch (java.util.concurrent.RejectedExecutionException e) {
+                // 保留登记直到 executor 终止，下次 Runtime 构造再清残留，不能误删在途资料。
+                LOG.error("停机清理目录任务被拒绝", e);
+            }
+        } finally { executor.shutdown(); jobs.clear(); messages.clear(); }
     }
 }

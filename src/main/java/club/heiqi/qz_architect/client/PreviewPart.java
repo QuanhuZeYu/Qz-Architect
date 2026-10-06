@@ -1,0 +1,44 @@
+package club.heiqi.qz_architect.client;
+
+import java.util.Collections;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import club.heiqi.qz_architect.core.content.ContentRecord;
+
+/** 与存储页无关的局部只读资料；保存halo用于边界面判断，不扩大输出范围。 */
+public final class PreviewPart {
+    public static final int EDGE = 4;
+    public final Key key;
+    public final List<Cell> cells;
+    public final Map<Key, ContentRecord> neighbors;
+    public static final int MAX_ENTITIES=64;
+    public final List<EntityMark> entities;
+    public final String entityReason;
+    PreviewPart(Key key,List<Cell> cells,Map<Key,ContentRecord> neighbors,List<EntityMark> entities,String reason){
+        this.key=key;this.cells=Collections.unmodifiableList(cells);this.neighbors=Collections.unmodifiableMap(neighbors);
+        this.entities=Collections.unmodifiableList(new java.util.ArrayList<>(entities));this.entityReason=reason;
+    }
+    /** 每个标记只保留固定数值及最多256字符的物品身份，不持有实体记录、raw或UUID字符串。
+     * 每局部64、共享缓存128局部，实体资料驻留最多8192个此类小对象。 */
+    public static final class EntityMark {
+        public final long id;public final double x,y,z;public final float yaw,pitch;
+        public final String item;public final boolean droppedItem;
+        public EntityMark(long id,double x,double y,double z,float yaw,float pitch,boolean droppedItem,String item){
+            this.id=id;this.x=x;this.y=y;this.z=z;this.yaw=yaw;this.pitch=pitch;this.droppedItem=droppedItem;this.item=item;
+            if(!Double.isFinite(x)||!Double.isFinite(y)||!Double.isFinite(z)||!Float.isFinite(yaw)||!Float.isFinite(pitch))throw new IllegalArgumentException("实体外观数值不有限");
+            if(item!=null&&item.length()>256)throw new IllegalArgumentException("物品外观身份过长");
+        }
+    }
+    public static final class Cell {
+        public final long x,y,z; public final ContentRecord record;
+        Cell(long x,long y,long z,ContentRecord record) {this.x=x;this.y=y;this.z=z;this.record=record;}
+    }
+    public static final class Key {
+        public final long x,y,z;
+        public Key(long x,long y,long z) {this.x=x;this.y=y;this.z=z;}
+        @Override public boolean equals(Object o) {if (!(o instanceof Key)) return false;Key k=(Key)o;return x==k.x&&y==k.y&&z==k.z;}
+        @Override public int hashCode() {return Objects.hash(x,y,z);}
+        @Override public String toString() {return x+","+y+","+z;}
+    }
+}

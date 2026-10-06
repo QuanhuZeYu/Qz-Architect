@@ -6,6 +6,9 @@ import java.util.Objects;
 public final class ContentRecord {
     public static final String ENTRY = "qz:entry";
     public static final String SOURCE = "qz:source";
+    public static final String COMPOSITE = "qz:composite";
+    public static final String ANNEX = "qz:annex";
+    public static final String ENTITY = "qz:entity";
     public final RecordRef ref;
     public final String contract;
     public final SemanticValue value;

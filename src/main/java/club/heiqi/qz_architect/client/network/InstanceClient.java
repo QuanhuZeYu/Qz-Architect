@@ -1,0 +1,219 @@
+package club.heiqi.qz_architect.client.network;
+
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
+import java.util.UUID;
+import java.util.function.Consumer;
+import club.heiqi.qz_architect.core.instance.Adjustment;
+import club.heiqi.qz_architect.core.instance.InstanceDirectory;
+import club.heiqi.qz_architect.core.instance.InstanceFacts;
+import club.heiqi.qz_architect.core.instance.InstanceWireCodec;
+import club.heiqi.qz_architect.core.instance.InstanceWireCodec.Action;
+import club.heiqi.qz_architect.core.instance.InstanceWireCodec.Detail;
+import club.heiqi.qz_architect.core.instance.InstanceWireCodec.Kind;
+import club.heiqi.qz_architect.core.instance.InstanceWireCodec.Reply;
+import club.heiqi.qz_architect.core.instance.InstanceWireCodec.Request;
+import club.heiqi.qz_architect.core.instance.InstanceWireCodec.Row;
+import club.heiqi.qz_architect.core.library.BlueprintIdentity;
+import club.heiqi.qz_architect.platform.forge.network.InstanceNetwork;
+
+/** 客户端宿主线程上的当前事实端点。没有历史回复、修改重试或断线交互重放。 */
+public final class InstanceClient {
+    public static final int MAX_PENDING=128;
+    public static final class Pending {
+        public final Request request;
+        private UUID creationToken;private boolean unconfirmed;
+        Pending(Request request){this.request=request;}
+        public UUID creationToken(){return creationToken;}
+        public boolean unconfirmed(){return unconfirmed;}
+    }
+    private final Consumer<Request> sender;
+    private final Consumer<Runnable> mailbox;
+    private final Map<UUID,Row> directory=new LinkedHashMap<>();
+    private final Map<UUID,Detail> details=new LinkedHashMap<>();
+    private final Map<UUID,Pending> pending=new LinkedHashMap<>();
+    private final Set<UUID> observed=new LinkedHashSet<>();
+    private final Set<UUID> staleDetails=new HashSet<>(), refreshNeeded=new LinkedHashSet<>();
+    private Assembly assembly;private long directorySequence;private String refreshError;
+    private final Set<UUID> cancelledBegins=new HashSet<>();
+    private static final class Assembly {
+        final Reply first;final Map<Integer,List<Row>> parts=new LinkedHashMap<>();
+        Assembly(Reply first){this.first=first;}
+    }
+    private Consumer<Reply> resultListener=reply -> {};
+    private Runnable changed=()->{};
+    private volatile long generation;
+    private boolean connected;private UUID epoch,hello;private long directoryVersion=-1;
+    public InstanceClient(InstanceNetwork network,Consumer<Runnable> clientHostMailbox){
+        this(Objects.requireNonNull(network)::sendRequest,clientHostMailbox);
+        network.clientReceiver(this::receive);
+    }
+    /** 正式传输/宿主接缝：UI模型只组织当前事实，Forge通道仍由上面的装配入口真实发送。 */
+    public InstanceClient(Consumer<Request> sender,Consumer<Runnable> clientHostMailbox){
+        this.sender=Objects.requireNonNull(sender);mailbox=Objects.requireNonNull(clientHostMailbox);
+    }
+    public void onChanged(Runnable listener){changed=Objects.requireNonNull(listener);}
+    public void onResult(Consumer<Reply> listener){resultListener=Objects.requireNonNull(listener);}
+    public boolean ready(){return connected&&epoch!=null;}
+    public UUID epoch(){return epoch;}
+    public long version(){return directoryVersion;}
+    public boolean directoryUpdating(){return ready()&&(directoryVersion<0||assembly!=null);}
+    public String refreshError(){return refreshError;}
+    public Map<UUID,Row> directory(){return Collections.unmodifiableMap(new LinkedHashMap<>(directory));}
+    public Detail detail(UUID id){return details.get(id);}
+    public boolean detailStale(UUID id){Row row=directory.get(id);Detail d=details.get(id);return row==null||d==null||d.facts.revision<row.revision||staleDetails.contains(id);}
+    public Map<UUID,Pending> pending(){return Collections.unmodifiableMap(new LinkedHashMap<>(pending));}
+    /** 由父连接生命周期在客户端宿主调用，不由回复自行建立连接。 */
+    public void connected(){reset();connected=true;handshake();}
+    public void disconnected(){reset();connected=false;changed.run();}
+    private void reset(){generation++;epoch=null;hello=null;directoryVersion=-1;directory.clear();details.clear();pending.clear();observed.clear();staleDetails.clear();refreshNeeded.clear();assembly=null;directorySequence=0;refreshError=null;cancelledBegins.clear();}
+    /** 服务端还在恢复时，用户再次显式查询可重发只读握手；不恢复任何修改。 */
+    public UUID handshake(){
+        if(!connected)throw new IllegalStateException("连接已结束");
+        if(hello!=null&&pending.containsKey(hello))return hello;
+        UUID request=UUID.randomUUID();hello=request;
+        send(new Request(Action.HELLO,UUID.randomUUID(),request,null,null,0,0,0,0,null,null,null,null,0,null));return request;
+    }
+    public UUID queryDirectory(){if(!ready())return handshake();return request(Action.DIRECTORY,null,null,0,0,0,0,null,null,null,null,0,null);}
+    public UUID queryDetail(UUID id){
+        requireReady();for(Pending p:pending.values())if(p.request.action==Action.DETAIL&&Objects.equals(p.request.instance,id)&&!p.unconfirmed)return p.request.request;
+        return request(Action.DETAIL,id,null,0,0,0,0,null,null,null,null,0,null);
+    }
+    public UUID observe(UUID id){observed.add(Objects.requireNonNull(id));return queryDetail(id);}
+    public void unobserve(UUID id){observed.remove(id);details.remove(id);staleDetails.remove(id);refreshNeeded.remove(id);changed.run();}
+    public UUID create(BlueprintIdentity content,long x,long y,long z,InstanceFacts.Type type){return request(Action.CREATE,null,null,0,x,y,z,content,type,null,null,0,null);}
+    public UUID begin(UUID id,long revision,InstanceDirectory.OperationKind kind){return request(Action.BEGIN,id,null,revision,0,0,0,null,null,kind,null,0,null);}
+    public UUID commit(UUID id,UUID operation,long revision,List<Adjustment> ordered){return request(Action.COMMIT,id,operation,revision,0,0,0,null,null,null,null,0,ordered);}
+    public UUID display(UUID id,UUID operation,long revision,InstanceFacts.Display display,float opacity){return request(Action.DISPLAY,id,operation,revision,0,0,0,null,null,null,display,opacity,null);}
+    public UUID abandon(UUID id,UUID operation){return request(Action.ABANDON,id,operation,0,0,0,0,null,null,null,null,0,null);}
+    /** 界面结束尚在途的BEGIN。确定取得操作身份后只结束该操作，绝不重发BEGIN。 */
+    public void cancelPendingBegin(UUID request){
+        Pending p=pending.get(request);if(p!=null&&p.request.action==Action.BEGIN)cancelledBegins.add(request);
+    }
+    public UUID scan(UUID id,long revision){return request(Action.SCAN,id,null,revision,0,0,0,null,null,null,null,0,null);}
+    public UUID cancel(UUID id,UUID operation,long revision){return request(Action.CANCEL,id,operation,revision,0,0,0,null,null,null,null,0,null);}
+    /** UI必须先展示当前身份/位置及掉落去向的确认；权限仍由service真实actor裁决。 */
+    public UUID adminConfirm(UUID id,long revision){return request(Action.ADMIN_CONFIRM,id,null,revision,0,0,0,null,null,null,null,0,null);}
+    public UUID cancelCreation(UUID createRequest){
+        Pending p=pending.get(createRequest);if(p==null||p.request.action!=Action.CREATE||p.creationToken==null)throw new IllegalStateException("尚未取得当前创建意图身份，请查询目录确认状态");
+        return request(Action.CANCEL_CREATE,null,p.creationToken,0,0,0,0,null,null,null,null,0,null);
+    }
+    /** 通信结果不明是当前交互状态，显式查询只读事实，不重新发起修改。 */
+    public void markUnconfirmed(UUID request){Pending p=pending.get(request);if(p!=null){p.unconfirmed=true;changed.run();}}
+    public void forgetUnconfirmed(UUID request){Pending p=pending.get(request);if(p!=null&&p.unconfirmed){pending.remove(request);cancelledBegins.remove(request);drainRefresh();changed.run();}}
+    private UUID request(Action action,UUID id,UUID operation,long revision,long x,long y,long z,BlueprintIdentity content,
+        InstanceFacts.Type type,InstanceDirectory.OperationKind kind,InstanceFacts.Display display,float opacity,List<Adjustment> ordered){
+        requireReady();UUID request=UUID.randomUUID();send(new Request(action,epoch,request,id,operation,revision,x,y,z,content,type,kind,display,opacity,ordered));return request;
+    }
+    private void requireReady(){if(!ready())throw new IllegalStateException("实例连接尚未握手，先查询目录");}
+    private void send(Request request){
+        if(pending.size()>=MAX_PENDING)throw new IllegalStateException("当前等待回复已满；请显式查询未确认状态后结束等待");
+        Pending p=new Pending(request);pending.put(request.request,p);
+        try{sender.accept(request);}catch(RuntimeException e){p.unconfirmed=true;changed.run();throw e;}changed.run();
+    }
+    public void receive(Reply reply){long receivedGeneration=generation;mailbox.accept(()->{if(receivedGeneration==generation&&connected)apply(reply);});}
+    private void apply(Reply reply){
+        Pending p=reply.request==null?null:pending.get(reply.request);
+        if(reply.kind==Kind.WELCOME){
+            if(p==null||p.request.action!=Action.HELLO||!reply.request.equals(hello))return;
+            pending.remove(reply.request);hello=null;epoch=reply.epoch;changed.run();return;
+        }
+        if(epoch==null){
+            if(reply.kind==Kind.ERROR&&p!=null&&p.request.action==Action.HELLO&&reply.epoch.equals(p.request.epoch)){
+                pending.remove(reply.request);hello=null;resultListener.accept(reply);changed.run();
+            }return;
+        }
+        if(!epoch.equals(reply.epoch))return;
+        if(reply.kind==Kind.DIRECTORY){
+            if(reply.request!=null&&(p==null||p.request.action!=Action.DIRECTORY))return;
+            receiveDirectory(reply);changed.run();return;
+        }
+        if(p==null)return;
+        if(reply.kind==Kind.ACCEPTED){p.creationToken=reply.token;changed.run();return;}
+        pending.remove(reply.request);
+        if(p.request.action==Action.DIRECTORY&&assembly!=null&&Objects.equals(assembly.first.request,reply.request))assembly=null;
+        boolean cleanup=cancelledBegins.remove(reply.request);
+        if(cleanup&&p.request.action==Action.BEGIN&&reply.code==InstanceDirectory.Code.OK&&reply.detail!=null
+            &&p.request.instance.equals(reply.detail.facts.id)&&reply.detail.operation!=null
+            &&epoch.equals(reply.detail.operation.connection)&&p.request.operationKind==reply.detail.operation.kind){
+            // BEGIN回复先释放自己的槽，结束已确定的当前操作优先于自动只读刷新。
+            try{abandon(p.request.instance,reply.detail.operation.id);}
+            catch(RuntimeException e){refreshError="结束交互结果未确认，请查询当前实例："+e.getMessage();}
+        }
+        if(reply.version>=directoryVersion){
+            // 当前回复也建立版本下界，旧目录不能覆盖已经确认的新事实。
+            directoryVersion=reply.version;
+            if(reply.code==InstanceDirectory.Code.NOT_FOUND&&p.request.instance!=null){
+                UUID id=p.request.instance;directory.remove(id);details.remove(id);observed.remove(id);clearInstancePending(id);
+            }else if(reply.detail!=null){
+                Detail d=reply.detail;Row row=directory.get(d.facts.id);Detail prior=details.get(d.facts.id);
+                // 迟到detail不能在新目录移除后重建实例，也不能覆盖已知更新的占用/变换。
+                if(row!=null&&d.facts.revision>=row.revision&&(prior==null||d.facts.revision>=prior.facts.revision)){
+                    directory.put(d.facts.id,new Row(d.facts));if(observed.contains(d.facts.id)){details.put(d.facts.id,d);staleDetails.remove(d.facts.id);}
+                }
+            }
+        }
+        if(p.request.action==Action.CANCEL_CREATE&&reply.code==InstanceDirectory.Code.OK){
+            pending.values().removeIf(waiting->Objects.equals(waiting.creationToken,p.request.operation));
+        }
+        drainRefresh();resultListener.accept(reply);changed.run();
+    }
+    private void receiveDirectory(Reply reply){
+        if(reply.version<directoryVersion||reply.sequence<directorySequence)return;
+        if(reply.sequence>directorySequence){
+            directorySequence=reply.sequence;assembly=new Assembly(reply);
+        }else if(assembly==null||!assembly.first.snapshot.equals(reply.snapshot))return;
+        Reply first=assembly.first;
+        if(first.version!=reply.version||first.partCount!=reply.partCount
+            ||!Objects.equals(first.request,reply.request)||!Objects.equals(first.changed,reply.changed)){
+            refreshError="目录分片身份矛盾，请显式重新查询";assembly=null;return;
+        }
+        if(assembly.parts.containsKey(reply.partIndex))return;
+        assembly.parts.put(reply.partIndex,reply.rows);
+        // 被新完整快照替换的在途快照，其占用通知也不能漏掉；只保存当前观察需求。
+        if(reply.changed!=null&&observed.contains(reply.changed)){
+            staleDetails.add(reply.changed);refreshNeeded.add(reply.changed);
+        }
+        if(assembly.parts.size()!=reply.partCount)return;
+        Map<UUID,Row> complete=new LinkedHashMap<>();
+        for(int index=0;index<reply.partCount;index++)for(Row row:assembly.parts.get(index)){
+            if(complete.put(row.id,row)!=null){refreshError="目录分片含重复实例，请显式重新查询";assembly=null;return;}
+        }
+        assembly=null;
+        if(first.request!=null)pending.remove(first.request);
+        applyDirectory(complete,reply.version);drainRefresh();
+    }
+    private void applyDirectory(Map<UUID,Row> complete,long version){
+        if(version<directoryVersion)return;directoryVersion=version;
+        Set<UUID> previous=new HashSet<>(directory.keySet());directory.clear();directory.putAll(complete);
+        previous.removeAll(directory.keySet());for(UUID id:previous){details.remove(id);observed.remove(id);clearInstancePending(id);}
+        details.keySet().retainAll(directory.keySet());
+        staleDetails.retainAll(directory.keySet());refreshNeeded.retainAll(observed);
+        for(UUID id:observed)if(directory.containsKey(id)&&detailStale(id))refreshNeeded.add(id);
+    }
+    /** 自动只读刷新受当前等待槽限制；满槽只保留需求，回复释放槽后继续。 */
+    private void drainRefresh(){
+        if(!ready()||assembly!=null)return;
+        for(UUID id:new ArrayList<>(refreshNeeded)){
+            if(pending.size()>=MAX_PENDING)break;
+            if(!observed.contains(id)||!directory.containsKey(id)){refreshNeeded.remove(id);continue;}
+            boolean inFlight=false;
+            for(Pending p:pending.values())if(p.request.action==Action.DETAIL&&id.equals(p.request.instance)){inFlight=true;break;}
+            if(inFlight)continue;
+            refreshNeeded.remove(id);
+            try{queryDetail(id);refreshError=null;}
+            catch(RuntimeException e){refreshNeeded.add(id);staleDetails.add(id);refreshError="详情取得未确认："+e.getMessage();break;}
+        }
+    }
+    private void clearInstancePending(UUID id){
+        pending.values().removeIf(p->id.equals(p.request.instance));cancelledBegins.retainAll(pending.keySet());
+        staleDetails.remove(id);refreshNeeded.remove(id);
+    }
+}
