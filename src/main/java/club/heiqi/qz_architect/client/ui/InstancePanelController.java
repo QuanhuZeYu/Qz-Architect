@@ -9,6 +9,7 @@ import club.heiqi.qz_architect.core.instance.Adjustment;
 import club.heiqi.qz_architect.core.instance.InstanceDirectory.Code;
 import club.heiqi.qz_architect.core.instance.InstanceDirectory.OperationKind;
 import club.heiqi.qz_architect.core.instance.InstanceFacts;
+import club.heiqi.qz_architect.core.instance.Materials;
 import club.heiqi.qz_architect.core.instance.InstanceWireCodec;
 import club.heiqi.qz_architect.core.instance.InstanceWireCodec.Detail;
 import club.heiqi.qz_architect.core.instance.InstanceWireCodec.Kind;
@@ -30,11 +31,21 @@ public final class InstancePanelController implements AutoCloseable {
     private String message="选择实例查看；观察不占用编辑权";
     private Confirmation confirmation;
     private boolean closed;
+    private UUID materialMutation;
+    private boolean materialUnknown,materialQueried;
+    private long materialVersion,materialQueriedRevision,materialGeneration;
+    private String materialDescription="";
+    private boolean needsForce;
+    private final java.util.function.BooleanSupplier sourceScope;
+    private boolean sourceCurrent(){return !closed&&sourceScope.getAsBoolean();}
+    private static final org.apache.logging.log4j.Logger LOG=org.apache.logging.log4j.LogManager.getLogger("QzArchitect");
     private static final class Confirmation {
-        final UUID id; final long revision; final String action;
-        Confirmation(UUID id,long revision,String action){this.id=id;this.revision=revision;this.action=action;}
+        final UUID id; final long revision; final String action,text;final boolean hasItems;
+        Confirmation(UUID id,long revision,String action,String text,boolean hasItems){this.id=id;this.revision=revision;this.action=action;this.text=text;this.hasItems=hasItems;}
     }
-    public InstancePanelController(InstanceClient client,UUID player,Runnable changed) {
+    public InstancePanelController(InstanceClient client,UUID player,Runnable changed) {this(client,player,changed,()->true);}
+    public InstancePanelController(InstanceClient client,UUID player,Runnable changed,java.util.function.BooleanSupplier sourceScope) {
+        this.sourceScope=Objects.requireNonNull(sourceScope);
         this.client=Objects.requireNonNull(client);this.player=Objects.requireNonNull(player);this.changed=Objects.requireNonNull(changed);
         client.onChanged(this::sync);client.onResult(this::result);
     }
@@ -44,7 +55,7 @@ public final class InstancePanelController implements AutoCloseable {
     public SpatialTransform trial(){return trial;}
     public int intentCount(){return ordered.size();}
     public OperationKind editing(){return editing;}
-    public boolean waiting(){return mutation!=null||beginRequest!=null;}
+    public boolean waiting(){return mutation!=null||beginRequest!=null||materialMutation!=null;}
     public boolean current(){return client.ready()&&selected!=null&&detail()!=null&&!client.detailStale(selected);}
     public boolean qualified(){
         Detail d=detail();Occupation o=d==null?null:d.operation;
@@ -55,13 +66,14 @@ public final class InstancePanelController implements AutoCloseable {
     private void sync(){
         if(closed)return;
         if(!client.ready()||connectionEpoch!=null&&!Objects.equals(connectionEpoch,client.epoch())){
-            clearEdit();beginRequest=null;mutation=null;confirmation=null;message="连接已变化，请查询当前事实；旧交互已结束";
+            clearEdit();beginRequest=null;mutation=null;materialMutation=null;materialUnknown=false;confirmation=null;message="连接已变化，请查询当前事实；旧交互已结束";
         }
         connectionEpoch=client.epoch();
-        if(selected!=null&&!client.directory().containsKey(selected)){selected=null;clearEdit();confirmation=null;}
+        if(selected!=null&&!client.directory().containsKey(selected)){selected=null;clearEdit();confirmation=null;materialMutation=null;materialUnknown=false;needsForce=false;}
         Detail d=detail();
+        if(materialQueried&&(!current()||d.facts.revision!=materialQueriedRevision))materialQueried=false;
         if(operation!=null&&d!=null&&!client.detailStale(selected)&&!qualified())clearEdit();
-        if(confirmation!=null&&(!current()||d.facts.revision!=confirmation.revision))confirmation=null;
+        if(confirmation!=null&&(!current()||d.facts.revision!=confirmation.revision||d.hasItems!=confirmation.hasItems))confirmation=null;
         signal();
     }
     private void result(Reply reply){
@@ -76,7 +88,7 @@ public final class InstancePanelController implements AutoCloseable {
             message=reply.message;
         }
         if(reply.request!=null&&reply.request.equals(mutation)){
-            mutation=null;clearEdit();message=reply.message;
+            mutation=null;clearEdit();needsForce=reply.code==Code.NEEDS_FORCE;message=reply.code==Code.ACCEPTED?"服务端已接管取消或删除；请查询目录确认完成，尚未确认删除或持久化":reply.message;
             if(reply.code==Code.OK&&reply.detail!=null&&selected==null&&client.directory().containsKey(reply.detail.facts.id))select(reply.detail.facts.id);
         }
         sync();
@@ -85,9 +97,42 @@ public final class InstancePanelController implements AutoCloseable {
     public void select(UUID id){
         if(waiting()||operation!=null)throw new IllegalStateException("请先结束当前编辑或查询未确认结果");
         if(selected!=null)client.unobserve(selected);
-        selected=id;confirmation=null;message="正在读取当前详情";client.observe(id);signal();
+        selected=id;confirmation=null;needsForce=false;message="正在读取当前详情";client.observe(id);signal();
+    }
+    public String materialDescription(){return materialDescription;}
+    public long materialVersion(){return materialVersion;}
+    public void markMaterialUnconfirmed(){if(materialMutation!=null){materialUnknown=true;materialQueried=false;message=materialDescription+" · 已显式查询，旧操作结果未确认；不会重发";LOG.info("ui.material_query_unconfirmed request={} generation={}",materialMutation,materialGeneration);}}
+    public void materialFactsQueried(){if(materialMutation!=null&&materialUnknown){materialQueried=true;materialQueriedRevision=detail().facts.revision;message=materialDescription+" · 已查询当前库存与背包，可显式结束本次等待；历史移动量仍未确认";signal();}}
+    public boolean needsForce(){return needsForce;}
+    public boolean dangerousConfirmation(){return confirmation!=null&&!confirmation.action.equals("scan");}
+    public String confirmationLabel(){return confirmation==null?"确认操作":confirmation.action.equals("admin")?"确认删除":confirmation.action.equals("force")?"确认强制取消":confirmation.action.equals("cancel")?"确认取消":"确认扫描操作";}
+    public boolean materialWaiting(){return materialMutation!=null;}
+    public void deposit(Materials.Page page,Materials.Source source,long amount){
+        requireMaterialPage(page);if(source==null||!page.sources.contains(source))throw new IllegalArgumentException("请重新选择已确认的背包物品");
+        materialDescription="投入 · 实例 "+page.instance+" · 背包槽位 "+source.slot+" · "+source.name+" · 物品 "+source.identity+" · damage "+source.damage+" · 请求数量 "+amount;
+        submitMaterial("deposit",page.instance,callback->client.deposit(page.instance,page.factsRevision,page.containerRevision,source.slot,source.key,amount,callback),amount);
+    }
+    public void withdraw(Materials.Page page,Materials.Row row,long amount){
+        requireMaterialPage(page);if(row==null||!page.rows.contains(row)||row.stored<=0)throw new IllegalArgumentException("请选择有库存的物品");
+        materialDescription="取出 · 实例 "+page.instance+" · 物品 "+row.identity+" · damage "+row.damage+" · 请求数量 "+amount;
+        submitMaterial("withdraw",page.instance,callback->client.withdraw(page.instance,page.factsRevision,page.containerRevision,row.key,amount,callback),amount);
+    }
+    private void requireMaterialPage(Materials.Page page){
+        requireCurrent();if(!sourceCurrent()||waiting()||page==null||!selected.equals(page.instance)||page.factsRevision!=detail().facts.revision||page.locked)throw new IllegalStateException("材料快照已失效、容器锁定或已有请求等待；请查询当前事实");
+        if(detail().operation!=null)throw new IllegalStateException("当前实例有编辑占用，请先结束编辑");
+    }
+    private void submitMaterial(String action,UUID instance,java.util.function.Function<java.util.function.Consumer<Materials.Result>,UUID> send,long amount){
+        if(amount<1)throw new IllegalArgumentException("数量须为正整数");final UUID epoch=client.epoch();final long started=System.nanoTime();final long generation=++materialGeneration;materialUnknown=false;materialQueried=false;
+        materialMutation=send.apply(reply->{
+            if(generation!=materialGeneration||!sourceCurrent()||!Objects.equals(epoch,client.epoch())||!instance.equals(selected)||!instance.equals(reply.instance))return;
+            materialUnknown=reply.code==Materials.Code.UNKNOWN;materialQueried=false;materialVersion++;
+            if(!materialUnknown)materialMutation=null;
+            message=materialUnknown?materialDescription+" · 结果未确认，请刷新材料与背包事实；不自动重发":reply.message+" · 实际移动 "+reply.actualMoved+" / 请求 "+reply.requested;
+            LOG.info("ui.material_result instance={} action={} code={} actualMoved={} requested={} elapsedMs={}",instance,action,reply.code,reply.actualMoved,reply.requested,java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(System.nanoTime()-started));signal();
+        });message=materialDescription+" · 等待服务端实际移动结果";LOG.info("ui.material_submit instance={} action={} request={} amount={}",instance,action,materialMutation,amount);signal();
     }
     public void query(){
+        markMaterialUnconfirmed();
         if(mutation!=null)client.markUnconfirmed(mutation);
         if(beginRequest!=null)client.markUnconfirmed(beginRequest);
         client.queryDirectory();if(selected!=null&&client.ready())client.queryDetail(selected);
@@ -95,6 +140,7 @@ public final class InstancePanelController implements AutoCloseable {
     }
     /** 已显式查询后放下旧等待；不根据当前状态推断一次旧请求的历史结果。 */
     public void endWaiting(){
+        if(materialMutation!=null){if(!sourceCurrent()||!current()||!materialUnknown||!materialQueried||detail().facts.revision!=materialQueriedRevision)throw new IllegalStateException("请先刷新材料与背包事实，再显式结束未知结果等待");materialGeneration++;client.detachMaterialMutation(materialMutation);materialMutation=null;materialUnknown=false;message="已查询当前库存并结束本次等待；历史移动量仍未确认，不会重发存取";signal();return;}
         if(beginRequest!=null||mutation!=null){
             if(beginRequest!=null)client.cancelPendingBegin(beginRequest);
             if(mutation!=null){client.markUnconfirmed(mutation);client.forgetUnconfirmed(mutation);}
@@ -138,16 +184,19 @@ public final class InstancePanelController implements AutoCloseable {
     }
     public void prepare(String action){
         requireCurrent();if(waiting())throw new IllegalStateException("当前修改结果尚未确认");
-        if(!action.equals("scan")&&!action.equals("cancel")&&!action.equals("admin"))throw new IllegalArgumentException("未知确认动作");
+        if(!action.equals("scan")&&!action.equals("cancel")&&!action.equals("admin")&&!action.equals("force"))throw new IllegalArgumentException("未知确认动作");
         if(action.equals("scan")&&detail().operation!=null)throw new IllegalStateException("请先提交或放弃编辑再固定阶段");
-        confirmation=new Confirmation(selected,detail().facts.revision,action);signal();
+        String description=action.equals("scan")?scanConfirmation(detail().facts.scan):action.equals("admin")?"确认以管理员权限删除该实例？":action.equals("force")?"确认强制取消该实例？":"确认取消该实例？";
+        if(!action.equals("scan")){
+            description+=detail().hasItems?(action.equals("cancel")?" 当前容器有物品。普通取消会要求先取空，或另行确认强制取消。":" 当前容器有物品，服务端接管操作时固定你所在的维度和坐标，容器物品将按该位置掉落。"):" 当前容器为空，没有物品需要掉落。";
+            description+=" 蓝图和已建世界内容保留。接管不等于删除完成，请查询目录确认最终状态。";
+        }
+        description+=" 实例："+selected+"，实例维度："+detail().facts.dimension+"，锚点："+position(detail().facts.transform);
+        confirmation=new Confirmation(selected,detail().facts.revision,action,description,detail().hasItems);signal();
     }
     public String confirmation(){
         if(confirmation==null)return "";
-        String position=position(detail().facts.transform);
-        return (confirmation.action.equals("scan")?scanConfirmation(detail().facts.scan):
-            confirmation.action.equals("admin")?"确认以管理员权限删除该实例？当前无材料容器，不涉及物品掉落；蓝图和已建世界内容保留。":
-            "确认取消该实例？当前无材料容器；蓝图和已建世界内容保留。")+" 实例："+confirmation.id+"，位置："+position;
+        return confirmation.text;
     }
     private static String scanConfirmation(InstanceFacts.Scan scan){
         if(scan==InstanceFacts.Scan.NOT_REQUESTED)return "确认永久结束调整并固定内容及位置，然后开始需求扫描？扫描不会自动建造。";
@@ -158,8 +207,12 @@ public final class InstancePanelController implements AutoCloseable {
     public void dismissConfirmation(){confirmation=null;signal();}
     public void confirm(){
         requireCurrent();Confirmation c=confirmation;
-        if(c==null||!c.id.equals(selected)||c.revision!=detail().facts.revision||waiting())throw new IllegalStateException("确认已失效，请查看当前详情后重新确认");
-        if(c.action.equals("scan"))mutation=client.scan(c.id,c.revision);
+        if(c==null||!c.id.equals(selected)||c.revision!=detail().facts.revision||c.hasItems!=detail().hasItems||waiting())throw new IllegalStateException("确认已失效，请查看当前详情后重新确认");
+        if(c.action.equals("force")){
+            final UUID instance=c.id,epoch=client.epoch();final long generation=++materialGeneration;materialDescription=c.text;materialUnknown=false;materialQueried=false;
+            materialMutation=client.forceCancel(c.id,c.revision,reply->{if(generation!=materialGeneration||!sourceCurrent()||!Objects.equals(epoch,client.epoch())||!instance.equals(selected)||!instance.equals(reply.instance))return;materialUnknown=reply.code==Materials.Code.UNKNOWN;if(!materialUnknown)materialMutation=null;needsForce=reply.code==Materials.Code.NEEDS_FORCE;materialVersion++;message=reply.code==Materials.Code.ACCEPTED?"服务端已接管强制取消与物品掉落；尚未确认删除完成，请查询目录":reply.code==Materials.Code.UNKNOWN?"强制取消结果未确认；查询当前事实，不重发":reply.message;LOG.info("ui.force_cancel_result instance={} code={}",instance,reply.code);signal();});
+        }
+        else if(c.action.equals("scan"))mutation=client.scan(c.id,c.revision);
         else if(c.action.equals("admin"))mutation=client.adminConfirm(c.id,c.revision);
         else mutation=client.cancel(c.id,qualified()?operation:null,c.revision);
         confirmation=null;message="已发送确认，等待当前事实";signal();

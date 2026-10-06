@@ -89,6 +89,7 @@ public final class ServerRuntime {
         }
         instances = new club.heiqi.qz_architect.platform.forge.instance.ForgeInstanceService(root, library, executor, messages::add);
         instances.onScanStarted(this::startScan);
+        instances.materials().scheduler(scheduler::add,resultReads);
         instances.onScanStopped(id -> {
             club.heiqi.qz_architect.core.construction.ScanJob job=scans.get(id);
             if(job!=null)job.stop();

@@ -17,9 +17,10 @@ import club.heiqi.qz_architect.core.space.SpatialTransform;
 /** 当前连接的实例事实编码，不编码权限声明、历史回复或蓝图本体。 */
 public final class InstanceWireCodec {
     public static final int MAX_PACKET=1024*1024, MAX_ROWS=1024, MAX_INTENTS=64, MAX_TEXT=8192;
-    public enum Action { HELLO, DIRECTORY, DETAIL, CREATE, BEGIN, COMMIT, DISPLAY, ABANDON, SCAN, CANCEL, ADMIN_CONFIRM, CANCEL_CREATE, SCAN_RESULTS, CANCEL_RESULTS }
-    public enum Kind { WELCOME, DIRECTORY, RESULT, ERROR, ACCEPTED, SCAN_RESULTS }
+    public enum Action { HELLO, DIRECTORY, DETAIL, CREATE, BEGIN, COMMIT, DISPLAY, ABANDON, SCAN, CANCEL, ADMIN_CONFIRM, CANCEL_CREATE, SCAN_RESULTS, CANCEL_RESULTS, MATERIALS, DEPOSIT, WITHDRAW, FORCE_CANCEL }
+    public enum Kind { WELCOME, DIRECTORY, RESULT, ERROR, ACCEPTED, SCAN_RESULTS, MATERIALS, MATERIAL_RESULT }
     public static final class Request {
+        public String materialKey="",keyCursor="",query="";public long amount,containerRevision;public int slot;
         public final Action action;
         public final UUID epoch, request, instance, operation;
         public final long revision, x,y,z;
@@ -66,13 +67,15 @@ public final class InstanceWireCodec {
         }
     }
     public static final class Detail {
-        public final InstanceFacts facts;public final Occupation operation;
-        public Detail(InstanceDirectory.Detail d){this(d.facts,d.operation==null?null:new Occupation(d.operation));}
-        public Detail(InstanceFacts facts,Occupation operation){this.facts=Objects.requireNonNull(facts);this.operation=operation;}
+        public final InstanceFacts facts;public final Occupation operation;public final boolean hasItems;
+        public Detail(InstanceDirectory.Detail d){this(d.facts,d.operation==null?null:new Occupation(d.operation),d.hasItems);}
+        public Detail(InstanceFacts facts,Occupation operation){this(facts,operation,false);}
+        public Detail(InstanceFacts facts,Occupation operation,boolean hasItems){this.facts=Objects.requireNonNull(facts);this.operation=operation;this.hasItems=hasItems;}
     }
     public static final class Reply {
         public final Kind kind;public final UUID epoch,request,changed,token;public final long version;
         public final List<Row> rows;public final Detail detail;public final InstanceDirectory.Code code;public final String message;
+        public Materials.Page materials;public Materials.Result materialResult;
         public final ScanResults.Page scanResults;
         public final UUID snapshot;public final long sequence;public final int partIndex,partCount;
         public Reply(Kind kind,UUID epoch,UUID request,long version,UUID changed,UUID token,List<Row> rows,
@@ -126,6 +129,9 @@ public final class InstanceWireCodec {
             case DETAIL:uuid(o,r.instance);break;
             case SCAN_RESULTS:uuid(o,r.instance);optional(o,r.artifact);o.writeLong(r.cursor);o.writeInt(r.filter);break;
             case CANCEL_RESULTS:uuid(o,r.operation);break;
+            case MATERIALS:uuid(o,r.instance);optional(o,r.artifact);text(o,r.keyCursor);text(o,r.query);break;
+            case DEPOSIT:case WITHDRAW:uuid(o,r.instance);o.writeLong(r.revision);o.writeLong(r.containerRevision);o.writeInt(r.slot);text(o,r.materialKey);o.writeLong(r.amount);break;
+            case FORCE_CANCEL:uuid(o,r.instance);o.writeLong(r.revision);break;
             case CREATE:identity(o,r.content);o.writeByte(r.type.ordinal());o.writeLong(r.x);o.writeLong(r.y);o.writeLong(r.z);break;
             case BEGIN:uuid(o,r.instance);o.writeLong(r.revision);o.writeByte(r.operationKind.ordinal());break;
             case COMMIT:uuid(o,r.instance);uuid(o,r.operation);o.writeLong(r.revision);o.writeInt(r.ordered.size());for(Adjustment a:r.ordered)adjustment(o,a);break;
@@ -142,11 +148,15 @@ public final class InstanceWireCodec {
         UUID artifact=null;long cursor=0;int filter=-1;
         long rev=0,x=0,y=0,z=0;BlueprintIdentity content=null;InstanceFacts.Type type=null;
         InstanceDirectory.OperationKind operationKind=null;InstanceFacts.Display display=null;float opacity=0;List<Adjustment> ordered=new ArrayList<>();
+        String materialKey="",keyCursor="",query="";long amount=0,containerRevision=0;int slot=0;
         switch(a){
             case HELLO:case DIRECTORY:break;
             case DETAIL:id=uuid(i);break;
             case SCAN_RESULTS:id=uuid(i);artifact=optional(i);cursor=i.readLong();filter=i.readInt();break;
             case CANCEL_RESULTS:op=uuid(i);break;
+            case MATERIALS:id=uuid(i);artifact=optional(i);keyCursor=text(i);query=text(i);break;
+            case DEPOSIT:case WITHDRAW:id=uuid(i);rev=i.readLong();containerRevision=i.readLong();slot=i.readInt();materialKey=text(i);amount=i.readLong();break;
+            case FORCE_CANCEL:id=uuid(i);rev=i.readLong();break;
             case CREATE:content=identity(i);type=value(i,InstanceFacts.Type.values());x=i.readLong();y=i.readLong();z=i.readLong();break;
             case BEGIN:id=uuid(i);rev=i.readLong();operationKind=value(i,InstanceDirectory.OperationKind.values());break;
             case COMMIT:id=uuid(i);op=uuid(i);rev=i.readLong();int count=count(i,MAX_INTENTS);for(int n=0;n<count;n++)ordered.add(adjustment(i));break;
@@ -157,7 +167,7 @@ public final class InstanceWireCodec {
             case CANCEL_CREATE:op=uuid(i);break;
             default:throw new IOException("未知实例动作");
         }
-        end(i);return new Request(a,epoch,req,id,op,rev,x,y,z,content,type,operationKind,display,opacity,ordered,artifact,cursor,filter);
+        end(i);Request decoded=new Request(a,epoch,req,id,op,rev,x,y,z,content,type,operationKind,display,opacity,ordered,artifact,cursor,filter);decoded.materialKey=materialKey;decoded.keyCursor=keyCursor;decoded.query=query;decoded.amount=amount;decoded.containerRevision=containerRevision;decoded.slot=slot;return decoded;
     }
     public static byte[] encodeReply(Reply r)throws IOException{byte[] encoded=encode(o->{
         o.writeByte(r.kind.ordinal());uuid(o,r.epoch);optional(o,r.request);o.writeLong(r.version);optional(o,r.changed);optional(o,r.token);
@@ -166,7 +176,8 @@ public final class InstanceWireCodec {
         o.writeBoolean(r.detail!=null);if(r.detail!=null)detail(o,r.detail);
         o.writeByte(r.code==null?255:r.code.ordinal());text(o,r.message);
         if(r.kind==Kind.SCAN_RESULTS)scanPage(o,r.scanResults);
-    });if(r.kind==Kind.SCAN_RESULTS&&encoded.length>ScanResults.MAX_PACKET)throw new IOException("扫描结果包超限");return encoded;}
+        if(r.kind==Kind.MATERIALS)materials(o,r.materials);if(r.kind==Kind.MATERIAL_RESULT)materialResult(o,r.materialResult);
+    });if((r.kind==Kind.SCAN_RESULTS||r.kind==Kind.MATERIALS||r.kind==Kind.MATERIAL_RESULT)&&encoded.length>ScanResults.MAX_PACKET)throw new IOException("扫描结果包超限");return encoded;}
     public static Reply decodeReply(byte[] bytes)throws IOException{
         try{
             DataInputStream i=input(bytes);Kind k=value(i,Kind.values());UUID epoch=uuid(i),req=optional(i);long v=i.readLong();UUID changed=optional(i),token=optional(i);
@@ -175,8 +186,9 @@ public final class InstanceWireCodec {
             List<Row> rows=new ArrayList<>();int count=count(i,MAX_ROWS);for(int n=0;n<count;n++)rows.add(new Row(uuid(i),uuid(i),i.readInt(),i.readLong(),value(i,InstanceFacts.Type.values()),value(i,InstanceFacts.Phase.values())));
             Detail detail=i.readBoolean()?detail(i):null;int c=i.readUnsignedByte();InstanceDirectory.Code code=c==255?null:value(c,InstanceDirectory.Code.values());String msg=text(i);
             ScanResults.Page scan=k==Kind.SCAN_RESULTS?scanPage(i):null;
-            if(scan!=null&&bytes.length>ScanResults.MAX_PACKET)throw new IOException("扫描结果包超限");
-            end(i);return new Reply(k,epoch,req,v,changed,token,rows,detail,code,msg,snapshot,sequence,partIndex,partCount,scan);
+            Materials.Page page=k==Kind.MATERIALS?materials(i):null;Materials.Result result=k==Kind.MATERIAL_RESULT?materialResult(i):null;
+            if((scan!=null||page!=null||result!=null)&&bytes.length>ScanResults.MAX_PACKET)throw new IOException("扫描结果包超限");
+            end(i);Reply decoded=new Reply(k,epoch,req,v,changed,token,rows,detail,code,msg,snapshot,sequence,partIndex,partCount,scan);decoded.materials=page;decoded.materialResult=result;return decoded;
         }catch(IllegalArgumentException e){throw new IOException("非法实例事实",e);}
     }
     private static void detail(DataOutputStream o,Detail d)throws IOException{
@@ -185,7 +197,7 @@ public final class InstanceWireCodec {
         o.writeByte(f.type.ordinal());o.writeByte(f.phase.ordinal());o.writeByte(f.scan.ordinal());
         for(SpatialTransform.Axis a:SpatialTransform.Axis.values())o.writeLong(f.transform.anchor(a));for(int b:f.transform.basis())o.writeByte(b);
         o.writeByte(f.display.ordinal());o.writeInt(Float.floatToRawIntBits(f.opacity));text(o,f.contentProblem);
-        o.writeBoolean(d.operation!=null);if(d.operation!=null){Occupation p=d.operation;uuid(o,p.id);uuid(o,p.player);uuid(o,p.connection);o.writeLong(p.revision);o.writeByte(p.kind.ordinal());}
+        o.writeBoolean(d.hasItems);o.writeBoolean(d.operation!=null);if(d.operation!=null){Occupation p=d.operation;uuid(o,p.id);uuid(o,p.player);uuid(o,p.connection);o.writeLong(p.revision);o.writeByte(p.kind.ordinal());}
     }
     private static Detail detail(DataInputStream i)throws IOException{
         UUID id=uuid(i),owner=uuid(i);BlueprintIdentity content=identity(i);int dim=i.readInt();long sx=i.readLong(),sy=i.readLong(),sz=i.readLong(),rev=i.readLong();
@@ -193,7 +205,7 @@ public final class InstanceWireCodec {
         long x=i.readLong(),y=i.readLong(),z=i.readLong();int[] basis={i.readByte(),i.readByte(),i.readByte()};
         SpatialTransform transform=SpatialTransform.restore(sx,sy,sz,x,y,z,basis);InstanceFacts.Display display=value(i,InstanceFacts.Display.values());float alpha=Float.intBitsToFloat(i.readInt());String problem=text(i);
         InstanceFacts f=new InstanceFacts(id,owner,content,dim,sx,sy,sz,rev,type,phase,scan,transform,display,alpha,problem);
-        Occupation p=i.readBoolean()?new Occupation(uuid(i),uuid(i),uuid(i),i.readLong(),value(i,InstanceDirectory.OperationKind.values())):null;return new Detail(f,p);
+        boolean hasItems=i.readBoolean();Occupation p=i.readBoolean()?new Occupation(uuid(i),uuid(i),uuid(i),i.readLong(),value(i,InstanceDirectory.OperationKind.values())):null;return new Detail(f,p,hasItems);
     }
     private static void adjustment(DataOutputStream o,Adjustment a)throws IOException{
         o.writeByte(a.kind.ordinal());switch(a.kind){
@@ -219,6 +231,20 @@ public final class InstanceWireCodec {
     private static UUID uuid(DataInputStream i)throws IOException{return new UUID(i.readLong(),i.readLong());}
     private static void optional(DataOutputStream o,UUID u)throws IOException{o.writeBoolean(u!=null);if(u!=null)uuid(o,u);}
     private static UUID optional(DataInputStream i)throws IOException{return i.readBoolean()?uuid(i):null;}
+    private static void materials(DataOutputStream out,Materials.Page page)throws IOException{
+        uuid(out,page.instance);optional(out,page.artifact);out.writeLong(page.containerRevision);out.writeLong(page.factsRevision);out.writeByte(page.availability.ordinal());out.writeBoolean(page.needKnown);out.writeBoolean(page.more);out.writeBoolean(page.hasItems);out.writeBoolean(page.locked);
+        boundedText(out,page.nextCursor,64);boundedText(out,page.message,512);boundedText(out,page.persistenceProblem,512);out.writeInt(page.rows.size());
+        for(Materials.Row row:page.rows){boundedText(out,row.key,64);boundedText(out,row.identity,256);out.writeInt(row.damage);out.writeBoolean(row.hasTag);out.writeLong(row.need);out.writeLong(row.stored);}
+        out.writeInt(page.sources.size());for(Materials.Source source:page.sources){out.writeInt(source.slot);boundedText(out,source.key,64);boundedText(out,source.identity,256);out.writeInt(source.damage);out.writeBoolean(source.hasTag);boundedText(out,source.name,128);out.writeInt(source.available);}
+    }
+    private static Materials.Page materials(DataInputStream in)throws IOException{
+        UUID instance=uuid(in),artifact=optional(in);long revision=in.readLong(),facts=in.readLong();ScanResults.Availability availability=value(in,ScanResults.Availability.values());boolean known=in.readBoolean(),more=in.readBoolean(),hasItems=in.readBoolean(),locked=in.readBoolean();String cursor=boundedText(in,64),message=boundedText(in,512),problem=boundedText(in,512);
+        int size=count(in,Materials.MAX_ROWS);List<Materials.Row> rows=new ArrayList<>();for(int i=0;i<size;i++)rows.add(new Materials.Row(boundedText(in,64),boundedText(in,256),in.readInt(),in.readBoolean(),in.readLong(),in.readLong()));
+        size=count(in,Materials.MAX_SOURCES);List<Materials.Source> sources=new ArrayList<>();for(int i=0;i<size;i++)sources.add(new Materials.Source(in.readInt(),boundedText(in,64),boundedText(in,256),in.readInt(),in.readBoolean(),boundedText(in,128),in.readInt()));
+        return new Materials.Page(instance,artifact,revision,facts,availability,known,more,hasItems,locked,cursor,message,problem,rows,sources);
+    }
+    private static void materialResult(DataOutputStream out,Materials.Result result)throws IOException{uuid(out,result.instance);out.writeByte(result.code.ordinal());out.writeLong(result.actualMoved);out.writeLong(result.requested);out.writeLong(result.containerRevision);boundedText(out,result.message,512);}
+    private static Materials.Result materialResult(DataInputStream in)throws IOException{return new Materials.Result(uuid(in),value(in,Materials.Code.values()),in.readLong(),in.readLong(),in.readLong(),boundedText(in,512));}
     private static void scanPage(DataOutputStream out,ScanResults.Page page)throws IOException{
         uuid(out,page.instance);optional(out,page.artifact);out.writeByte(page.availability.ordinal());out.writeLong(page.cursor);out.writeLong(page.nextCursor);out.writeLong(page.totalRows);out.writeBoolean(page.more);
         for(long count:page.counts)out.writeLong(count);boundedText(out,page.message,ScanResults.MAX_REASON);out.writeInt(page.rows.size());

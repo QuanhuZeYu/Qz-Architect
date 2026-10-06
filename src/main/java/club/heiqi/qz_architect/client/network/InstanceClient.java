@@ -13,6 +13,7 @@ import java.util.UUID;
 import java.util.function.Consumer;
 import club.heiqi.qz_architect.core.instance.Adjustment;
 import club.heiqi.qz_architect.core.instance.ScanResults;
+import club.heiqi.qz_architect.core.instance.Materials;
 import club.heiqi.qz_architect.core.instance.InstanceDirectory;
 import club.heiqi.qz_architect.core.instance.InstanceFacts;
 import club.heiqi.qz_architect.core.instance.InstanceWireCodec;
@@ -41,6 +42,8 @@ public final class InstanceClient {
     private final Map<UUID,Detail> details=new LinkedHashMap<>();
     private final Map<UUID,Pending> pending=new LinkedHashMap<>();
     private final Map<UUID,Consumer<ScanResults.Page>> scanCallbacks=new LinkedHashMap<>();
+    private final Map<UUID,Consumer<Materials.Page>> materialPages=new LinkedHashMap<>();
+    private final Map<UUID,Consumer<Materials.Result>> materialActions=new LinkedHashMap<>();
     private final Set<UUID> observed=new LinkedHashSet<>();
     private final Set<UUID> staleDetails=new HashSet<>(), refreshNeeded=new LinkedHashSet<>();
     private Assembly assembly;private long directorySequence;private String refreshError;
@@ -75,7 +78,7 @@ public final class InstanceClient {
     /** 由父连接生命周期在客户端宿主调用，不由回复自行建立连接。 */
     public void connected(){reset();connected=true;handshake();}
     public void disconnected(){reset();connected=false;changed.run();}
-    private void reset(){generation++;epoch=null;hello=null;directoryVersion=-1;directory.clear();details.clear();pending.clear();scanCallbacks.clear();observed.clear();staleDetails.clear();refreshNeeded.clear();assembly=null;directorySequence=0;refreshError=null;cancelledBegins.clear();}
+    private void reset(){generation++;epoch=null;hello=null;directoryVersion=-1;directory.clear();details.clear();pending.clear();scanCallbacks.clear();materialPages.clear();materialActions.clear();observed.clear();staleDetails.clear();refreshNeeded.clear();assembly=null;directorySequence=0;refreshError=null;cancelledBegins.clear();}
     /** 服务端还在恢复时，用户再次显式查询可重发只读握手；不恢复任何修改。 */
     public UUID handshake(){
         if(!connected)throw new IllegalStateException("连接已结束");
@@ -95,6 +98,18 @@ public final class InstanceClient {
     public void detachScanResults(UUID request){
         Consumer<ScanResults.Page> callback=scanCallbacks.remove(request);Pending prior=pending.remove(request);
         if(callback!=null&&prior!=null&&ready())sender.accept(new Request(Action.CANCEL_RESULTS,epoch,UUID.randomUUID(),null,request,0,0,0,0,null,null,null,null,0,null));
+    }
+    public UUID materials(UUID instance,UUID artifact,String cursor,String query,Consumer<Materials.Page> callback){
+        requireReady();UUID id=UUID.randomUUID();Request request=new Request(Action.MATERIALS,epoch,id,Objects.requireNonNull(instance),null,0,0,0,0,null,null,null,null,0,null,artifact,0,-1);request.keyCursor=cursor==null?"":cursor;request.query=query==null?"":query;materialPages.put(id,Objects.requireNonNull(callback));try{send(request);}catch(RuntimeException error){materialPages.remove(id);pending.remove(id);throw error;}return id;
+    }
+    public void detachMaterials(UUID id){if(materialPages.remove(id)!=null){pending.remove(id);if(ready())sender.accept(new Request(Action.CANCEL_RESULTS,epoch,UUID.randomUUID(),null,id,0,0,0,0,null,null,null,null,0,null));}}
+    /** 仅结束本地回调用途；已经接管的真实转移不可撤销，迟到回复不再安装。 */
+    public void detachMaterialMutation(UUID request){materialActions.remove(request);pending.remove(request);}
+    public UUID deposit(UUID instance,long factsRevision,long containerRevision,int slot,String expectedKey,long amount,Consumer<Materials.Result> callback){return materialAction(Action.DEPOSIT,instance,factsRevision,containerRevision,slot,expectedKey,amount,callback);}
+    public UUID withdraw(UUID instance,long factsRevision,long containerRevision,String key,long amount,Consumer<Materials.Result> callback){return materialAction(Action.WITHDRAW,instance,factsRevision,containerRevision,0,key,amount,callback);}
+    public UUID forceCancel(UUID instance,long factsRevision,Consumer<Materials.Result> callback){return materialAction(Action.FORCE_CANCEL,instance,factsRevision,0,0,"",0,callback);}
+    private UUID materialAction(Action action,UUID instance,long factsRevision,long revision,int slot,String key,long amount,Consumer<Materials.Result> callback){
+        requireReady();UUID id=UUID.randomUUID();Request request=new Request(action,epoch,id,instance,null,factsRevision,0,0,0,null,null,null,null,0,null);request.containerRevision=revision;request.slot=slot;request.materialKey=key;request.amount=amount;materialActions.put(id,Objects.requireNonNull(callback));try{send(request);}catch(RuntimeException error){materialActions.remove(id);throw error;}return id;
     }
     public UUID queryDirectory(){if(!ready())return handshake();return request(Action.DIRECTORY,null,null,0,0,0,0,null,null,null,null,0,null);}
     public UUID queryDetail(UUID id){
@@ -151,6 +166,17 @@ public final class InstanceClient {
             receiveDirectory(reply);changed.run();return;
         }
         if(p==null)return;
+        if(p.request.action==Action.MATERIALS){
+            pending.remove(reply.request);Consumer<Materials.Page> callback=materialPages.remove(reply.request);if(callback==null)return;
+            if(reply.kind==Kind.MATERIALS&&p.request.instance.equals(reply.materials.instance)&&directory.containsKey(p.request.instance)){
+                Materials.Page page=reply.materials;Row current=directory.get(p.request.instance);if(current.revision!=page.factsRevision)page=new Materials.Page(page.instance,page.artifact,page.containerRevision,page.factsRevision,ScanResults.Availability.STALE,false,false,page.hasItems,page.locked,page.nextCursor,"材料结果已过时，请刷新",page.persistenceProblem,Collections.emptyList(),Collections.emptyList());callback.accept(page);
+            }else{
+                Row current=directory.get(p.request.instance);callback.accept(new Materials.Page(p.request.instance,p.request.artifact,0,current==null?1:current.revision,current==null?ScanResults.Availability.NOT_FOUND:ScanResults.Availability.FAILED,false,false,false,true,"",reply.message==null?"查询未能取得一致材料快照，请刷新":reply.message,"",Collections.emptyList(),Collections.emptyList()));
+            }return;
+        }
+        if(p.request.action==Action.DEPOSIT||p.request.action==Action.WITHDRAW||p.request.action==Action.FORCE_CANCEL){
+            pending.remove(reply.request);Consumer<Materials.Result> callback=materialActions.remove(reply.request);if(callback!=null)callback.accept(reply.kind==Kind.MATERIAL_RESULT?reply.materialResult:new Materials.Result(p.request.instance,Materials.Code.UNKNOWN,0,p.request.amount,0,reply.message==null?"结果未确认，请查询当前库存":reply.message));return;
+        }
         if(p.request.action==Action.SCAN_RESULTS){
             pending.remove(reply.request);Consumer<ScanResults.Page> callback=scanCallbacks.remove(reply.request);
             if(callback==null)return;
@@ -239,6 +265,7 @@ public final class InstanceClient {
     }
     private void clearInstancePending(UUID id){
         for(Pending p:new ArrayList<>(pending.values()))if(id.equals(p.request.instance)&&p.request.action==Action.SCAN_RESULTS)detachScanResults(p.request.request);
+        for(Pending p:new ArrayList<>(pending.values()))if(id.equals(p.request.instance)){if(p.request.action==Action.MATERIALS)detachMaterials(p.request.request);else materialActions.remove(p.request.request);}
         pending.values().removeIf(p->id.equals(p.request.instance));cancelledBegins.retainAll(pending.keySet());
         staleDetails.remove(id);refreshNeeded.remove(id);
     }

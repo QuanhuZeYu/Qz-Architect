@@ -18,8 +18,8 @@ import club.heiqi.qz_architect.core.instance.InstanceFacts.Display;
 /** 宿主线程的权威实例目录。读取没有副作用，后台只收到不可变保存快照。
  * owner 是创建事实，不是实例私有权限：普通玩家之间不额外限制所有权。 */
 public final class InstanceDirectory {
-    public enum OperationKind { ADJUSTMENT, DISPLAY }
-    public enum Code { OK, NOT_FOUND, FORBIDDEN, OCCUPIED, ENDED_OPERATION, STALE_REVISION, WRONG_PHASE, CONTENT_UNAVAILABLE, INVALID_ADJUSTMENT, SCAN_FAILED }
+    public enum OperationKind { ADJUSTMENT, DISPLAY, MATERIALS }
+    public enum Code { OK, NOT_FOUND, FORBIDDEN, OCCUPIED, ENDED_OPERATION, STALE_REVISION, WRONG_PHASE, CONTENT_UNAVAILABLE, INVALID_ADJUSTMENT, SCAN_FAILED, NEEDS_FORCE, ACCEPTED }
     public static final class Actor {
         public final UUID player, connection;
         public final boolean creative, administrator;
@@ -38,8 +38,8 @@ public final class InstanceDirectory {
     }
     public static final class Detail {
         public final InstanceFacts facts;
-        public final Operation operation;
-        Detail(InstanceFacts facts, Operation operation) { this.facts=facts; this.operation=operation; }
+        public final Operation operation;public final boolean hasItems;
+        Detail(InstanceFacts facts, Operation operation,boolean hasItems) { this.facts=facts; this.operation=operation;this.hasItems=hasItems; }
     }
     public static final class Entry {
         public final UUID id;
@@ -54,6 +54,8 @@ public final class InstanceDirectory {
         public boolean success() { return code == Code.OK; }
     }
     private final Map<UUID, InstanceFacts> instances = new LinkedHashMap<>();
+    private final Map<UUID,MaterialContainer> containers=new LinkedHashMap<>();
+    private final java.util.Set<UUID> deleting=new java.util.HashSet<>();
     private final Map<UUID, Operation> operations = new LinkedHashMap<>();
     private Consumer<UUID> listener = id -> {};
     private long directoryVersion;
@@ -63,7 +65,7 @@ public final class InstanceDirectory {
         List<Entry> result = new ArrayList<>(); for (InstanceFacts facts : instances.values()) result.add(new Entry(facts));
         return Collections.unmodifiableList(result);
     }
-    public Detail detail(UUID id) { InstanceFacts facts=instances.get(id); return facts == null ? null : new Detail(facts, operations.get(id)); }
+    public Detail detail(UUID id) { InstanceFacts facts=instances.get(id); return facts == null ? null : new Detail(facts, operations.get(id),!container(id).empty()); }
     public List<InstanceFacts> snapshot() { return Collections.unmodifiableList(new ArrayList<>(instances.values())); }
     private void changed(UUID id) { directoryVersion=Math.incrementExact(directoryVersion); listener.accept(id); }
     private void put(InstanceFacts facts) { instances.put(facts.id, facts); changed(facts.id); }
@@ -71,6 +73,7 @@ public final class InstanceDirectory {
     private Result eligible(UUID id, Actor actor) {
         InstanceFacts facts=instances.get(id);
         if (facts == null) return result(id, Code.NOT_FOUND, "实例不存在");
+        if(deleting.contains(id))return result(id,Code.OCCUPIED,"实例取消收尾中");
         if (facts.type == Type.CREATIVE && !actor.creative) return result(id, Code.FORBIDDEN, "生存玩家不能操作创造实例");
         return null;
     }
@@ -167,26 +170,26 @@ public final class InstanceDirectory {
         if(facts.scan==Scan.STOPPING&&state==Scan.COMPLETE)return;
         put(facts.next(facts.transform,Phase.FIXED,state,facts.display,facts.opacity,facts.contentProblem));
     }
-    public Result cancel(UUID id, Actor actor, UUID operation, long confirmedRevision, boolean administratorDelete) {
-        if (administratorDelete && !actor.administrator) return result(id, Code.FORBIDDEN, "需要管理员删除权限");
-        if (!administratorDelete) {
-            Result denied=eligible(id, actor); if (denied != null) return denied;
-            Operation active=operations.get(id);
-            if (active != null) { denied=current(id, actor, operation); if (denied != null) return denied; }
-            else if (operation != null) return result(id, Code.ENDED_OPERATION, "旧操作不能取消空闲实例");
-        } else if (!instances.containsKey(id)) return result(id, Code.NOT_FOUND, "实例不存在");
-        if (instances.get(id).revision != confirmedRevision) return result(id, Code.STALE_REVISION, "取消确认已过时，请读取当前状态");
-        // 当前实例没有材料容器或世界写入；移除事实后由宿主停止所属扫描，保留蓝图与世界内容。
-        operations.remove(id); instances.remove(id); changed(id);
-        return new Result(Code.OK, "无容器实例已移除；蓝图文件和世界内容保留", null);
+    public MaterialContainer container(UUID id){if(!instances.containsKey(id))throw new IllegalArgumentException("实例不存在");return containers.computeIfAbsent(id,key->new MaterialContainer());}
+    public void restoreContainers(Map<UUID,MaterialContainer> loaded){for(Map.Entry<UUID,MaterialContainer> entry:loaded.entrySet()){if(!instances.containsKey(entry.getKey()))throw new IllegalArgumentException("孤立容器记录");containers.put(entry.getKey(),entry.getValue());}}
+    public Map<UUID,MaterialContainer> containersSnapshot(){Map<UUID,MaterialContainer> copy=new LinkedHashMap<>();for(UUID id:instances.keySet()){MaterialContainer value=container(id);copy.put(id,new MaterialContainer(value.revision(),value.snapshot()));}return copy;}
+    public boolean deleting(UUID id){return deleting.contains(id);}
+    public Result materialAccess(UUID id,Actor actor,long revision){Result denied=eligible(id,actor);if(denied!=null)return denied;if(operations.containsKey(id))return result(id,Code.OCCUPIED,"实例已有操作者");if(instances.get(id).revision!=revision)return result(id,Code.STALE_REVISION,"实例事实已变化");return result(id,Code.OK,"材料操作资格已确认");}
+    public void inventoryChanged(UUID id){InstanceFacts facts=instances.get(id);if(facts!=null)put(facts.next(facts.transform,facts.phase,facts.scan,facts.display,facts.opacity,facts.contentProblem));}
+    public Result startDeletion(UUID id,Actor actor,UUID operation,long revision,boolean administrator){
+        if(administrator){if(!actor.administrator)return result(id,Code.FORBIDDEN,"需要管理员权限");if(!instances.containsKey(id))return result(id,Code.NOT_FOUND,"实例不存在");}
+        else{Result denied=eligible(id,actor);if(denied!=null)return denied;Operation active=operations.get(id);if(active!=null){denied=current(id,actor,operation);if(denied!=null)return denied;}else if(operation!=null)return result(id,Code.ENDED_OPERATION,"旧操作已结束");}
+        if(deleting.contains(id))return result(id,Code.OCCUPIED,"实例取消已接管");InstanceFacts facts=instances.get(id);if(facts.revision!=revision)return result(id,Code.STALE_REVISION,"取消确认已过时");
+        operations.remove(id);deleting.add(id);Scan scan=facts.scan==Scan.RUNNING?Scan.STOPPING:facts.scan;put(facts.next(facts.transform,facts.phase,scan,facts.display,facts.opacity,facts.contentProblem));return result(id,Code.ACCEPTED,"取消已接管，物品将在接管位置归还");
     }
+    public void endDeletion(UUID id,boolean remove){if(remove&&instances.containsKey(id)&&!container(id).empty())throw new IllegalStateException("不能移除非空容器");deleting.remove(id);if(!instances.containsKey(id))return;if(remove){operations.remove(id);containers.remove(id);instances.remove(id);changed(id);}else inventoryChanged(id);}
     public void disconnect(UUID player, UUID connection) {
         List<UUID> ended=new ArrayList<>();
         for (Map.Entry<UUID, Operation> entry : operations.entrySet())
             if (entry.getValue().player.equals(player) && entry.getValue().connection.equals(connection)) ended.add(entry.getKey());
         for (UUID id : ended) end(id);
     }
-    public void closeInteractions() { for (UUID id : new ArrayList<>(operations.keySet())) end(id); }
+    public void closeInteractions() { deleting.clear(); for (UUID id : new ArrayList<>(operations.keySet())) end(id); }
     public void contentAvailability(UUID id, String problem) {
         InstanceFacts facts=instances.get(id); if (facts == null || Objects.equals(facts.contentProblem, problem)) return;
         Scan scan=facts.scan == Scan.AWAITING_IMPLEMENTATION && problem != null ? Scan.STOPPED : facts.scan;

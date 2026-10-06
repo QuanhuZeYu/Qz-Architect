@@ -64,10 +64,23 @@ public final class ForgeInstanceService implements AutoCloseable {
     private boolean ready;
     private volatile Throwable loadFailure, saveFailure;
     private final Object saveLock=new Object();
-    private List<InstanceFacts> latestSave;
+    private static final class SaveSnapshot {final List<InstanceFacts> facts;final Map<UUID,club.heiqi.qz_architect.core.instance.MaterialContainer> containers;SaveSnapshot(List<InstanceFacts> facts,Map<UUID,club.heiqi.qz_architect.core.instance.MaterialContainer> containers){this.facts=facts;this.containers=containers;}}
+    private SaveSnapshot latestSave;
+    private final ForgeMaterialsService materials;
+    public ForgeMaterialsService materials(){return materials;}
+    InstanceDirectory model(){return directory;}
+    ExecutorService worker(){return executor;}
+    Consumer<Runnable> hostMailbox(){return mailbox;}
+    String persistenceProblem(){return saveFailure==null?"":"库存保存失败，保留内存状态，后续存档重试";}
+    void changedMaterials(UUID id){directory.inventoryChanged(id);}
+    void stopForDeletion(UUID id){scanStopped.accept(id);}
+    boolean scanning(UUID id){Detail detail=directory.detail(id);return detail!=null&&(detail.facts.scan==InstanceFacts.Scan.RUNNING||detail.facts.scan==InstanceFacts.Scan.STOPPING);}
+    void removedAfterMaterials(UUID id){completedScans.remove(id);instanceRemoved.accept(id);}
+
     private boolean saving, finalSaveQueued;
 
     public ForgeInstanceService(Path saveDirectory, BlueprintLibrary library, ExecutorService executor, Consumer<Runnable> hostMailbox) {
+        materials=new ForgeMaterialsService(this);
         this.library=library; this.executor=executor; mailbox=hostMailbox;
         Path root=saveDirectory.toAbsolutePath().normalize(); store=new InstanceFileStore(root);scanRoot=root.resolve("scan-results");
         CompletableFuture<Void> previous;
@@ -125,7 +138,7 @@ public final class ForgeInstanceService implements AutoCloseable {
                 if (closed) { tail.complete(null); return; }
                 mailbox.accept(() -> {
                     if (closed) return;
-                    try { directory.restore(checked);completedScans.putAll(recovered); ready=true; }
+                    try { directory.restore(checked);directory.restoreContainers(store.containers());completedScans.putAll(recovered); ready=true; }
                     catch (RuntimeException e) { failedLoad(e); }
                 });
             } catch (IOException | RuntimeException e) { failedLoad(e); }
@@ -220,13 +233,9 @@ public final class ForgeInstanceService implements AutoCloseable {
         return new Result(result.code,result.message,directory.detail(id));
     }
     public Result cancel(UUID id, Actor actor, UUID operation, long revision, boolean administratorDelete) {
-        requireActor(actor);Result result=directory.cancel(id,actor,operation,revision,administratorDelete);
-        if(result.code==InstanceDirectory.Code.OK){
-            completedScans.remove(id);
-            try{instanceRemoved.accept(id);}catch(RuntimeException e){org.apache.logging.log4j.LogManager.getLogger("QzArchitect").error("实例已删除但扫描清理失败",e);}
-        }
-        return result;
+        requireActor(actor);return materials.cancel(id,actor,operation,revision,administratorDelete,false,players.get(actor.player));
     }
+    public Result forceCancel(UUID id,Actor actor,long revision,EntityPlayerMP player){requireActor(actor);return materials.cancel(id,actor,null,revision,false,true,player);}
     public void refreshContent(UUID id, Consumer<String> reply) {
         requireReady(); Detail detail=directory.detail(id);
         if (detail == null) { reply.accept("实例不存在"); return; }
@@ -249,7 +258,7 @@ public final class ForgeInstanceService implements AutoCloseable {
     private void queueSave(List<InstanceFacts> snapshot, boolean finalSnapshot) {
         // 只保留最新待保存快照，避免每次调整把整份目录都积压到 executor 队列。
         synchronized (saveLock) {
-            latestSave=snapshot;
+            latestSave=new SaveSnapshot(snapshot,directory.containersSnapshot());
             if (finalSnapshot) finalSaveQueued=true;
             if (saving) return;
             saving=true;
@@ -259,7 +268,7 @@ public final class ForgeInstanceService implements AutoCloseable {
     }
     private void savePending() {
         while (true) {
-            List<InstanceFacts> snapshot;
+            SaveSnapshot snapshot;
             synchronized (saveLock) {
                 snapshot=latestSave; latestSave=null;
                 if (snapshot == null) {
@@ -268,7 +277,7 @@ public final class ForgeInstanceService implements AutoCloseable {
                     return;
                 }
             }
-            try { store.save(snapshot); saveFailure=null; }
+            try { store.save(snapshot.facts,snapshot.containers); saveFailure=null; }
             catch (IOException | RuntimeException e) {
                 saveFailure=e;
                 org.apache.logging.log4j.LogManager.getLogger("QzArchitect").error("实例事实保存失败，最后成功文件保留", e);
@@ -276,7 +285,7 @@ public final class ForgeInstanceService implements AutoCloseable {
         }
     }
     @Override public void close() {
-        if (closed) return; closed=true;
+        if (closed) return;materials.close();closed=true;
         creations.clear(); connections.clear(); players.clear();
         if (ready) {
             directory.closeInteractions();

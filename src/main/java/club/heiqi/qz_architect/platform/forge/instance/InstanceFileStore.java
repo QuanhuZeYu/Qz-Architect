@@ -12,6 +12,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
 import club.heiqi.qz_architect.core.instance.InstanceFacts;
+import club.heiqi.qz_architect.core.instance.MaterialContainer;
 import club.heiqi.qz_architect.core.instance.InstanceFacts.Type;
 import club.heiqi.qz_architect.core.instance.InstanceFacts.Phase;
 import club.heiqi.qz_architect.core.instance.InstanceFacts.Scan;
@@ -21,18 +22,20 @@ import club.heiqi.qz_architect.core.space.SpatialTransform;
 
 /** 整份轻量实例目录的当前事实快照。没有请求历史、未提交调整、扫描执行断点或虚构材料账目。 */
 final class InstanceFileStore {
-    private static final int MAGIC = 0x515A4931;
+    private static final int LEGACY_MAGIC = 0x515A4931, MAGIC=0x515A4932;
     private final Path directory, file;
+    private final java.util.Map<UUID,MaterialContainer> containers=new java.util.LinkedHashMap<>();
+    java.util.Map<UUID,MaterialContainer> containers(){return containers;}
     private final java.util.Map<UUID,Path> completed=new java.util.HashMap<>();
     Path completed(UUID id){return completed.get(id);}
     InstanceFileStore(Path directory) { this.directory=directory; file=directory.resolve("instances.dat"); }
     List<InstanceFacts> load() throws IOException {
-        completed.clear();
+        completed.clear();containers.clear();
         List<InstanceFacts> facts = new ArrayList<>();
         java.io.InputStream bytes;
         try { bytes=Files.newInputStream(file); } catch (NoSuchFileException e) { return facts; }
-        try (DataInputStream in = new DataInputStream(bytes)) {
-            if (in.readInt() != MAGIC) throw new IOException("不支持的实例事实格式");
+        try (java.util.zip.CheckedInputStream checked=new java.util.zip.CheckedInputStream(bytes,new java.util.zip.CRC32());DataInputStream in = new DataInputStream(checked)) {
+            int magic=in.readInt();boolean legacy=magic==LEGACY_MAGIC;if(!legacy&&magic!=MAGIC)throw new IOException("不支持的实例事实格式");
             int count=in.readInt();
             if (count < 0 || count > Files.size(file)) throw new IOException("非法实例记录数");
             for (int n=0; n<count; n++) {
@@ -59,7 +62,17 @@ final class InstanceFileStore {
                 }
                 facts.add(restored);
             }
-            if (in.read() != -1) throw new IOException("实例事实文件有多余资料");
+            if(legacy){if(in.read()!=-1)throw new IOException("旧实例事实尾随资料");}
+            else{
+                // 新格式必须带库存与整份CRC；不能把恰好截断在事实尾的损坏快照当成旧空容器。
+                if(in.readInt()!=0x515A4331)throw new IOException("库存扩展格式无效");
+                int containersCount=in.readInt();if(containersCount<0||containersCount>count)throw new IOException("库存实例数无效");java.util.Set<UUID> ids=new java.util.HashSet<>();for(InstanceFacts fact:facts)ids.add(fact.id);
+                for(int n=0;n<containersCount;n++){UUID id=uuid(in);long revision=in.readLong(),entries=in.readLong();if(!ids.contains(id)||entries<0||entries>Files.size(file)||containers.containsKey(id))throw new IOException("库存归属或数量无效");java.util.Map<String,MaterialContainer.Entry> inventory=new java.util.LinkedHashMap<>();
+                    for(long row=0;row<entries;row++){String key=in.readUTF(),identity=in.readUTF();int damage=in.readInt(),length=in.readInt();if(length<-1||length>Files.size(file))throw new IOException("库存标签长度无效");byte[] tag=null;if(length>=0){tag=new byte[length];in.readFully(tag);}long amount=in.readLong();if(tag!=null&&!java.util.Arrays.equals(tag,ForgeMaterialItems.canonicalTag(tag)))throw new IOException("库存标签不是规范NBT");if(!key.equals(ForgeMaterialItems.key(identity,damage,tag)))throw new IOException("库存精确身份校验失败");MaterialContainer.Key item=new MaterialContainer.Key(key,identity,damage,tag);if(inventory.put(key,new MaterialContainer.Entry(item,amount))!=null)throw new IOException("重复库存身份");}
+                    containers.put(id,new MaterialContainer(revision,inventory));
+                }
+                long checksum=checked.getChecksum().getValue();if(in.readLong()!=checksum)throw new IOException("实例库存快照CRC错误");if(in.read()!=-1)throw new IOException("实例库存尾随资料");
+            }
         } catch (IllegalArgumentException | ArithmeticException e) { throw new IOException("实例事实文件无效", e); }
         return facts;
     }
@@ -90,10 +103,11 @@ final class InstanceFileStore {
     }
     private static UUID uuid(DataInputStream in) throws IOException { return new UUID(in.readLong(), in.readLong()); }
     private static void uuid(DataOutputStream out, UUID id) throws IOException { out.writeLong(id.getMostSignificantBits()); out.writeLong(id.getLeastSignificantBits()); }
-    void save(List<InstanceFacts> facts) throws IOException {
+    void save(List<InstanceFacts> facts) throws IOException {save(facts,java.util.Collections.emptyMap());}
+    void save(List<InstanceFacts> facts,java.util.Map<UUID,MaterialContainer> inventory) throws IOException {
         Files.createDirectories(directory); Path temporary=directory.resolve("instances-" + UUID.randomUUID() + ".tmp");
         try {
-            try (FileOutputStream bytes=new FileOutputStream(temporary.toFile()); DataOutputStream out=new DataOutputStream(bytes)) {
+            try (FileOutputStream bytes=new FileOutputStream(temporary.toFile()); java.util.zip.CheckedOutputStream checked=new java.util.zip.CheckedOutputStream(bytes,new java.util.zip.CRC32());DataOutputStream out=new DataOutputStream(checked)) {
                 out.writeInt(MAGIC); out.writeInt(facts.size());
                 for (InstanceFacts f : facts) {
                     uuid(out, f.id); uuid(out, f.owner); uuid(out, f.content.id); out.write(f.content.hash());
@@ -103,7 +117,11 @@ final class InstanceFileStore {
                     out.writeLong(f.transform.anchor(SpatialTransform.Axis.Y)); out.writeLong(f.transform.anchor(SpatialTransform.Axis.Z));
                     for (int axis : f.transform.basis()) out.writeByte(axis);
                 }
-                out.flush(); bytes.getFD().sync();
+                out.writeInt(0x515A4331);out.writeInt(inventory.size());for(java.util.Map.Entry<UUID,MaterialContainer> record:inventory.entrySet()){
+                    uuid(out,record.getKey());MaterialContainer container=record.getValue();out.writeLong(container.revision());java.util.Map<String,MaterialContainer.Entry> entries=container.snapshot();out.writeLong(entries.size());
+                    for(MaterialContainer.Entry entry:entries.values()){out.writeUTF(entry.item.key);out.writeUTF(entry.item.identity);out.writeInt(entry.item.damage);byte[] tag=entry.item.tag();out.writeInt(tag==null?-1:tag.length);if(tag!=null)out.write(tag);out.writeLong(entry.count);}
+                }
+                long checksum=checked.getChecksum().getValue();out.writeLong(checksum);out.flush(); bytes.getFD().sync();
             }
             // 不能完成原子替换就报告失败，旧正式事实文件保留，不退化为先删后写。
             Files.move(temporary, file, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);

@@ -20,6 +20,7 @@ import cpw.mods.fml.relauncher.Side;
 import net.minecraft.entity.player.EntityPlayerMP;
 import club.heiqi.qz_architect.core.instance.InstanceDirectory;
 import club.heiqi.qz_architect.core.instance.ScanResults;
+import club.heiqi.qz_architect.core.instance.Materials;
 import java.util.concurrent.atomic.AtomicBoolean;
 import club.heiqi.qz_architect.core.instance.InstanceWireCodec;
 import club.heiqi.qz_architect.core.instance.InstanceWireCodec.Action;
@@ -101,6 +102,18 @@ public final class InstanceNetwork {
             switch(r.action){
                 case CANCEL_RESULTS:
                     if(r.operation.equals(binding.resultsRequest)){binding.cancelResults();club.heiqi.qz_architect.platform.forge.ServerRuntime.LOG.info("scan_results detach request={} connection={}",r.operation,binding.epoch);}return;
+                case MATERIALS:
+                    if(binding.resultsActive!=null)throw new IllegalStateException("该连接只读结果查询仍在进行，请结束旧查询");
+                    AtomicBoolean materialActive=new AtomicBoolean(true);binding.resultsActive=materialActive;binding.resultsRequest=r.request;
+                    try{submitted.materials().query(r.instance,r.artifact,r.keyCursor,r.query,binding.epoch,materialActive,player,page->{
+                        if(!live(player,binding)||binding.resultsActive!=materialActive||!materialActive.get()||!submitted.actor(player).connection.equals(binding.epoch)){if(binding.resultsActive==materialActive)binding.cancelResults();return;}
+                        binding.cancelResults();Reply reply=new Reply(Kind.MATERIALS,binding.epoch,r.request,submitted.version(),null,null,null,null,null,null);reply.materials=page;send(player,reply);
+                    });}catch(RuntimeException failure){binding.cancelResults();throw failure;}return;
+                case DEPOSIT:case WITHDRAW:
+                    materialResult(player,binding,r,submitted.materials().transfer(r.instance,actor,player,r.revision,r.containerRevision,r.slot,r.materialKey,r.amount,r.action==Action.DEPOSIT));return;
+                case FORCE_CANCEL:
+                    InstanceDirectory.Result cancellation=submitted.forceCancel(r.instance,actor,r.revision,player);
+                    materialResult(player,binding,r,new Materials.Result(r.instance,cancellation.code==InstanceDirectory.Code.ACCEPTED?Materials.Code.ACCEPTED:cancellation.code==InstanceDirectory.Code.OK?Materials.Code.OK:Materials.Code.INVALID,0,0,0,cancellation.message));return;
                 case SCAN_RESULTS:
                     if(binding.resultsActive!=null){scanResult(player,binding,r,ScanResults.unavailable(r.instance,r.artifact,ScanResults.Availability.FAILED,r.cursor,"该连接正在读取结果，请结束旧查询后再试"));return;}
                     if(results==null){scanResult(player,binding,r,ScanResults.unavailable(r.instance,null,ScanResults.Availability.UNAVAILABLE,r.cursor,"扫描结果服务尚未装配"));return;}
@@ -138,6 +151,10 @@ public final class InstanceNetwork {
                 default:throw new IllegalArgumentException("未知实例操作");
             }
         }catch(IllegalArgumentException|IllegalStateException|ArithmeticException e){error(player,binding,r.request,e.getMessage()==null?e.toString():e.getMessage());}
+    }
+    private void materialResult(EntityPlayerMP player,Binding binding,Request request,Materials.Result result){
+        Reply reply=new Reply(Kind.MATERIAL_RESULT,binding.epoch,request.request,binding.service.version(),null,null,null,null,null,null);reply.materialResult=result;
+        club.heiqi.qz_architect.platform.forge.ServerRuntime.LOG.info("materials request_result instance={} request={} action={} status={} actual_moved={}",request.instance,request.request,request.action,result.code,result.actualMoved);send(player,reply);
     }
     private void scanResult(EntityPlayerMP player,Binding binding,Request request,ScanResults.Page page){
         send(player,new Reply(Kind.SCAN_RESULTS,binding.epoch,request.request,binding.service.version(),null,null,null,null,null,null,null,0,0,0,page));

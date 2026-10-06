@@ -13,6 +13,7 @@ import club.heiqi.qz_architect.core.instance.Adjustment;
 import club.heiqi.qz_architect.core.instance.InstanceDirectory.OperationKind;
 import club.heiqi.qz_architect.core.instance.InstanceFacts;
 import club.heiqi.qz_architect.core.instance.ScanResults;
+import club.heiqi.qz_architect.core.instance.Materials;
 import club.heiqi.qz_architect.core.instance.InstanceWireCodec.Detail;
 import club.heiqi.qz_architect.core.instance.InstanceWireCodec.Row;
 import club.heiqi.qz_architect.core.space.SpatialTransform;
@@ -82,13 +83,21 @@ public final class ArchitectPanel {
         private boolean materialsBusy;
         private String materialsMessage="打开材料页以查询扫描结果";
         private InstanceFacts.Scan materialsScan;
+        private boolean problemPage,showSources,summaryBusy;
+        private Materials.Page summary;
+        private Materials.Source source;
+        private Materials.Row stock;
+        private UUID summaryRequest,summaryInstance;
+        private long summaryVersion,summaryFactsRevision,observedMaterialVersion;
+        private String summaryMessage="刷新以查询材料需求与库存";
+        private final Signal<String> materialSearch=Signal.create(""),materialAmount=Signal.create("1");
         private final World scopeWorld=Minecraft.getMinecraft().theWorld;
         private final EntityPlayer scopePlayer=Minecraft.getMinecraft().thePlayer;
         private final int scopeDimension=scopePlayer.dimension;
         Surface(ClientRuntime client,UUID player,UUID selected,boolean admin){
             super(new LwjglInputSource(new LwjglStateReader()));
             this.client=client;this.admin=admin;LOG.info("ui.open panel=instance admin={} instance={}",admin,selected);
-            model=new InstancePanelController(client.instances(),player,this::changed);
+            model=new InstancePanelController(client.instances(),player,this::changed,this::inMaterialScope);
             runtime.__runRoot(()->{
                 root=column().setFillParentHeight(true).setPadding(8).setCrossAxisAlign(admin?CrossAxisAlign.CENTER:CrossAxisAlign.END);
                 content=column().setFillParentHeight(true).setPercentWidth(admin?88:40);content.setFontSizeMetric((node,px)->node.setMaxWidth(px*(admin?84:38)));root.appendChild(content);
@@ -146,20 +155,28 @@ public final class ArchitectPanel {
             if(!admin&&!confirming){SceneNode tabs=null;int tabIndex=0;for(String name:new String[]{"overview","adjust","materials","display"}){if(tabIndex++%(narrow()?2:4)==0){tabs=PanelStyle.row(panel);PanelStyle.fixedChromeHeight(runtime,tabs);}button(PanelStyle.cell(tabs).setPercentWidth(narrow()?48:23),name.equals("overview")?"概览":name.equals("adjust")?"调整":name.equals("materials")?"材料":"显示",true,tab.get().equals(name)?SceneButtonVariant.PRIMARY:SceneButtonVariant.STANDARD,()->selectTab(name));}}
             if(confirming){confirmationText(PanelStyle.scroll(runtime,panel));}
             else if(admin){SceneNode layout=(narrow()?column():SceneNode.row(10).setFillParentWidth(true)).setFlexGrow(1);panel.appendChild(layout);SceneNode left=column().setFillParentHeight(true).setPercentWidth(narrow()?100:42).setFlexGrow(2).setMinWidth(1),right=column().setFillParentHeight(true).setPercentWidth(narrow()?100:56).setFlexGrow(3).setMinWidth(1);layout.appendChild(left);layout.appendChild(right);directory(PanelStyle.scroll(runtime,left));SceneNode detailBody=PanelStyle.scroll(runtime,right);facts(detailBody,detail);}
-            else {SceneNode body=PanelStyle.scroll(runtime,panel);if(detail==null)text(PanelStyle.card(runtime,body),"正在读取所选实例…");else if(tab.get().equals("overview")){facts(body,detail);overview(body,detail);}else if(tab.get().equals("adjust"))adjustPage(body,detail);else if(tab.get().equals("display"))displayPage(body,detail);else materialsPage(body,detail);}
+            else {SceneNode body=PanelStyle.scroll(runtime,panel);if(detail==null)text(PanelStyle.card(runtime,body),"正在读取所选实例…");else if(tab.get().equals("overview")){facts(body,detail);overview(body,detail);}else if(tab.get().equals("adjust"))adjustPage(body,detail);else if(tab.get().equals("display"))displayPage(body,detail);else {SceneNode sections=PanelStyle.row(body);button(PanelStyle.cell(sections),"材料与库存",true,!problemPage?SceneButtonVariant.PRIMARY:SceneButtonVariant.STANDARD,()->switchMaterials(false));button(PanelStyle.cell(sections),"扫描问题明细",true,problemPage?SceneButtonVariant.PRIMARY:SceneButtonVariant.STANDARD,()->switchMaterials(true));if(problemPage)materialsPage(body,detail);else summaryPage(body,detail);}}
             SceneNode footer=PanelStyle.footer(runtime,panel);PanelStyle.text(runtime,footer,model.waiting()?"结果等待中 · 可查询确认":model.editing()==null?"查看中":model.qualified()?"编辑中 · 仅提交后共享":"编辑资格待确认",true);text(footer,model.message());runtime.bind(previewError,text(footer,previewError.get())::setText);if(model.client.refreshError()!=null)text(footer,model.client.refreshError());
             if(!model.confirmation().isEmpty())confirmation(footer);
             else if(admin){button(footer,"删除所选实例…",model.current()&&!model.waiting(),SceneButtonVariant.DANGER,()->model.prepare("admin"));}
             else if(model.editing()!=null){boolean enabled=model.qualified()&&!model.waiting();SceneNode actions=PanelStyle.row(footer);button(PanelStyle.cell(actions),"取消编辑",enabled,model::abandon);button(PanelStyle.cell(actions),"提交修改",enabled,SceneButtonVariant.PRIMARY,()->{if(model.editing()==OperationKind.ADJUSTMENT)model.commit();else model.display(display.get(),Float.parseFloat(opacity.get()));});}
-            if(!confirming&&!admin&&tab.get().equals("materials"))button(footer,materialsBusy?"重新查询 · 结束当前等待":"刷新扫描结果",true,()->queryMaterials(null,0));
-            if(!confirming&&!admin&&tab.get().equals("materials")&&materials!=null&&materials.availability==ScanResults.Availability.READY&&!materialsBusy){final ScanResults.Page snapshot=materials;SceneNode nav=PanelStyle.row(footer);button(PanelStyle.cell(nav),"第一页",snapshot.cursor>0,()->queryMaterials(snapshot.artifact,0));button(PanelStyle.cell(nav),"下一页",snapshot.more,()->queryMaterials(snapshot.artifact,snapshot.nextCursor));}
+            if(!confirming&&!admin&&tab.get().equals("materials")&&problemPage)button(footer,materialsBusy?"重新查询 · 结束当前等待":"刷新扫描结果",true,()->queryMaterials(null,0));
+            if(!confirming&&!admin&&tab.get().equals("materials")&&problemPage&&materials!=null&&materials.availability==ScanResults.Availability.READY&&!materialsBusy){final ScanResults.Page snapshot=materials;SceneNode nav=PanelStyle.row(footer);button(PanelStyle.cell(nav),"第一页",snapshot.cursor>0,()->queryMaterials(snapshot.artifact,0));button(PanelStyle.cell(nav),"下一页",snapshot.more,()->queryMaterials(snapshot.artifact,snapshot.nextCursor));}
+            if(!confirming&&!admin&&tab.get().equals("materials")&&!problemPage){
+                button(footer,summaryBusy?"重新查询材料与背包":"刷新材料与背包",true,()->querySummary(null,""));
+                if(summary!=null&&!summaryBusy){final Materials.Page snapshot=summary;SceneNode nav=PanelStyle.row(footer);button(PanelStyle.cell(nav),"第一页",true,()->querySummary(snapshot.artifact,""));button(PanelStyle.cell(nav),"下一页",snapshot.more,()->querySummary(snapshot.artifact,snapshot.nextCursor));
+                    boolean enabled=model.current()&&!model.waiting()&&!snapshot.locked&&model.detail().operation==null;SceneNode actions=PanelStyle.row(footer);button(PanelStyle.cell(actions),"投入所选背包物品",enabled&&source!=null,SceneButtonVariant.PRIMARY,()->model.deposit(snapshot,source,Long.parseLong(materialAmount.get())));button(PanelStyle.cell(actions),"取出所选库存",enabled&&stock!=null&&stock.stored>0,()->model.withdraw(snapshot,stock,Long.parseLong(materialAmount.get())));
+                }
+            }
             SceneNode query=PanelStyle.row(footer);button(PanelStyle.cell(query),"查询当前状态",true,model::query);if(model.waiting())button(PanelStyle.cell(query),"结束等待",true,model::endWaiting);return panel;
         }
-        private void selectTab(String next){LOG.info("ui.tab panel=instance instance={} from={} to={}",model.selected(),tab.get(),next);tab.set(next);if(next.equals("materials"))queryMaterials(null,0);else stopMaterialsRequest();}
+        private void selectTab(String next){LOG.info("ui.tab panel=instance instance={} from={} to={}",model.selected(),tab.get(),next);tab.set(next);if(next.equals("materials")){if(problemPage)queryMaterials(null,0);else querySummary(null,"");}else{stopMaterialsRequest();stopSummaryRequest();}}
         private boolean inMaterialScope(){Minecraft mc=Minecraft.getMinecraft();return !disposed&&mc.theWorld==scopeWorld&&mc.thePlayer==scopePlayer&&scopePlayer.dimension==scopeDimension;}
         private void stopMaterialsRequest(){materialsVersion++;if(materialsRequest!=null){model.client.detachScanResults(materialsRequest);materialsRequest=null;}materialsBusy=false;}
         private void invalidateMaterials(){
             Detail detail=model.detail();UUID selected=model.selected();
+            if(observedMaterialVersion!=model.materialVersion()){observedMaterialVersion=model.materialVersion();stopSummaryRequest();summary=null;source=null;stock=null;summaryMessage="存取结果已更新，请刷新材料与背包事实";}
+            if(!inMaterialScope()||summaryInstance!=null&&(!summaryInstance.equals(selected)||detail==null||detail.facts.revision!=summaryFactsRevision||!model.current())){stopSummaryRequest();summary=null;source=null;stock=null;summaryInstance=null;summaryMessage="材料事实已变化，请刷新材料与背包";}
             if(!inMaterialScope()||materialsInstance!=null&&(!materialsInstance.equals(selected)||detail==null||detail.facts.scan!=materialsScan||detail.facts.revision!=materialsRevision||!model.current())){
                 stopMaterialsRequest();materials=null;materialsInstance=null;materialsMessage="扫描结果已变化，请刷新当前结果";
             }
@@ -182,7 +199,7 @@ public final class ArchitectPanel {
             });}catch(RuntimeException error){materialsBusy=false;materialsRequest=null;materialsMessage="扫描结果查询失败，请刷新";LOG.error("ui.scan_results_failed instance="+instance+" artifact="+artifact,error);pulse.set(pulse.get()+1);}
         }
         private void materialsPage(SceneNode n,Detail detail){
-            SceneNode overview=PanelStyle.card(runtime,n);text(overview,"扫描结果 · 只读");PanelStyle.text(runtime,overview,"下列数量是扫描结果行数。需求数量不代表库存；材料存取与建造尚未开放。",true);
+            SceneNode overview=PanelStyle.card(runtime,n);text(overview,"扫描结果 · 只读");PanelStyle.text(runtime,overview,"下列数量是扫描结果行数。需求数量不代表库存；材料存取请切换材料与库存页。",true);
             text(overview,"扫描状态："+scanLabel(detail.facts.scan));text(overview,materialsMessage);
             if(materialsBusy){text(n,"正在读取… 可重新查询，关闭或切页结束本页结果用途，不停止扫描。");return;}if(materials==null)return;
             if(materials.availability!=ScanResults.Availability.READY){
@@ -194,6 +211,35 @@ public final class ArchitectPanel {
             for(int i=-1;i<labels.length;i++){final int filter=i;button(filters,i<0?"全部":labels[i],true,materialFilter==filter?SceneButtonVariant.PRIMARY:SceneButtonVariant.STANDARD,()->{materialFilter=filter;queryMaterials(snapshot.artifact,0);});}
             for(ScanResults.Row row:snapshot.rows){SceneNode card=PanelStyle.card(runtime,n);text(card,labels[row.status.ordinal()]+" · 蓝图坐标 "+row.x+", "+row.y+", "+row.z);PanelStyle.pair(runtime,card,"部分",row.part);if(row.reason!=null&&!row.reason.isEmpty())text(card,row.reason);if(row.status.ordinal()==1&&row.material!=null){PanelStyle.pair(runtime,card,"物品需求",row.material.identity+" · damage "+row.material.damage);PanelStyle.pair(runtime,card,"需求数量",Long.toString(row.material.count));}else if(row.status.ordinal()==1)PanelStyle.text(runtime,card,"该结果没有物品需求标识（创造实例可不需要物品）",true);}
             if(snapshot.rows.isEmpty())text(PanelStyle.card(runtime,n),"本次筛选没有结果行");
+        }
+        private void switchMaterials(boolean problems){problemPage=problems;stopMaterialsRequest();stopSummaryRequest();if(problems)queryMaterials(null,0);else querySummary(null,"");}
+        private void stopSummaryRequest(){summaryVersion++;if(summaryRequest!=null){model.client.detachMaterials(summaryRequest);summaryRequest=null;}summaryBusy=false;}
+        private void querySummary(UUID artifact,String cursor){
+            if(!inMaterialScope()||!tab.get().equals("materials")||problemPage)return;model.markMaterialUnconfirmed();stopSummaryRequest();summary=null;source=null;stock=null;summaryInstance=model.selected();Detail detail=model.detail();
+            if(summaryInstance==null||detail==null||!model.current()){summaryMessage="详情尚未确认，请查询当前状态后刷新";pulse.set(pulse.get()+1);return;}
+            final UUID instance=summaryInstance;final long revision=detail.facts.revision;summaryFactsRevision=revision;final long version=summaryVersion;final long started=System.nanoTime();summaryBusy=true;summaryMessage="正在查询材料与背包";pulse.set(pulse.get()+1);
+            try{summaryRequest=model.client.materials(instance,artifact,cursor,materialSearch.get(),result->{
+                if(!inMaterialScope()||version!=summaryVersion||problemPage||!tab.get().equals("materials")||!instance.equals(model.selected())||!instance.equals(result.instance)||!model.current()||model.detail().facts.revision!=revision){LOG.info("ui.materials_discard instance={} version={} current={}",instance,version,summaryVersion);return;}
+                summaryRequest=null;summaryBusy=false;
+                if(result.factsRevision!=revision||artifact!=null&&result.needKnown&&!artifact.equals(result.artifact)){summaryMessage="需求或实例版本已变化，请刷新";}
+                else if(result.availability==ScanResults.Availability.STALE||result.availability==ScanResults.Availability.FAILED||result.availability==ScanResults.Availability.NOT_FOUND){summaryMessage=result.message+" · 请查询当前状态并刷新";}else{summary=result;summaryMessage=result.message;model.materialFactsQueried();}
+                LOG.info("ui.materials_reply instance={} artifact={} containerRevision={} needKnown={} locked={} rows={} sources={} elapsedMs={}",instance,result.artifact,result.containerRevision,result.needKnown,result.locked,result.rows.size(),result.sources.size(),java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(System.nanoTime()-started));pulse.set(pulse.get()+1);
+            });LOG.info("ui.materials_submit request={} instance={} artifact={} version={}",summaryRequest,instance,artifact,version);}catch(RuntimeException error){summaryRequest=null;summaryBusy=false;summaryMessage="材料查询失败，请刷新";LOG.error("ui.materials_failed instance="+instance,error);pulse.set(pulse.get()+1);}
+        }
+        private void summaryPage(SceneNode n,Detail detail){
+            SceneNode information=PanelStyle.card(runtime,n);text(information,"材料与库存");text(information,summaryMessage);
+            input(n,"搜索物品标识",materialSearch,false,256);button(n,"搜索材料",true,()->querySummary(null,""));
+            if(summaryBusy){text(n,"正在读取材料与背包事实…");return;}if(summary==null)return;final Materials.Page snapshot=summary;
+            if(!snapshot.needKnown)PanelStyle.text(runtime,information,"材料需求尚未确认。需求与缺料显示未知，库存为本次查询实际值。",true);
+            if(snapshot.locked)text(information,"容器只读：建造已开启或正在收尾，禁止投入与取出");
+            if(detail.operation!=null)text(information,"当前实例有编辑占用；请先结束编辑再存取");
+            if(!snapshot.persistenceProblem.isEmpty())text(information,"持久化问题："+snapshot.persistenceProblem);
+            for(Materials.Row row:snapshot.rows){SceneNode card=PanelStyle.card(runtime,n);text(card,row.identity+" · damage "+row.damage+(row.hasTag?" · 含附加数据":""));PanelStyle.text(runtime,card,"标识 "+row.key.substring(0,Math.min(12,row.key.length())),true);PanelStyle.pair(runtime,card,"需求",snapshot.needKnown?Long.toString(row.need):"未确认");PanelStyle.pair(runtime,card,"库存",Long.toString(row.stored));PanelStyle.pair(runtime,card,"缺料",snapshot.needKnown?Long.toString(row.missing):"未确认");button(card,row==stock?"已选择库存":"选择库存",row.stored>0,row==stock?SceneButtonVariant.PRIMARY:SceneButtonVariant.STANDARD,()->{stock=row;pulse.set(pulse.get()+1);});}
+            if(snapshot.rows.isEmpty())text(n,snapshot.needKnown?"本页没有匹配的材料或库存":"没有匹配的库存；材料需求尚未确认");
+            input(n,"存取数量（正整数）",materialAmount,true,19);
+            button(n,showSources?"收起背包来源":"选择背包物品投入",true,()->{showSources=!showSources;pulse.set(pulse.get()+1);});
+            if(source!=null)text(n,"投入来源："+source.name+" · 槽位 "+source.slot+" · 可用 "+source.available);
+            if(showSources){PanelStyle.text(runtime,n,"手动投入允许超出需求，或存放非需求物品；服务端核对当前背包并返回实际移动量。",true);for(Materials.Source item:snapshot.sources){SceneNode card=PanelStyle.card(runtime,n);text(card,item.name);PanelStyle.text(runtime,card,item.identity+" · damage "+item.damage+(item.hasTag?" · 含附加数据":""),true);text(card,"槽位 "+item.slot+" · 可用 "+item.available+" · 标识 "+item.key.substring(0,Math.min(12,item.key.length())));button(card,item==source?"已选择":"选择投入来源",true,item==source?SceneButtonVariant.PRIMARY:SceneButtonVariant.STANDARD,()->{source=item;pulse.set(pulse.get()+1);});}if(snapshot.sources.isEmpty())text(n,"本次查询没有可选择的背包物品");}
         }
         private boolean narrow(){return runtime.logicalBox().get().widthPx()<root.getFontSize()*35;}
         private String phase(InstanceFacts f){return f.phase==InstanceFacts.Phase.ADJUSTING?"调整阶段":"已固定";}
@@ -216,7 +262,7 @@ public final class ArchitectPanel {
             button(n,"进入调整",idle&&f.phase==InstanceFacts.Phase.ADJUSTING,SceneButtonVariant.PRIMARY,()->{selectTab("adjust");model.begin(OperationKind.ADJUSTMENT);});
             button(n,f.scan==InstanceFacts.Scan.RUNNING?"停止扫描…":f.scan==InstanceFacts.Scan.NOT_REQUESTED?"开始扫描…":"重新扫描…",idle&&f.scan!=InstanceFacts.Scan.STOPPING,()->model.prepare("scan"));
             PanelStyle.text(runtime,n,"首次扫描会固定内容与变换，此后无法再调整。关闭面板不会停止扫描。",true);
-            if(d.operation!=null&&model.editing()==null)button(n,"结束当前查询到的本人编辑",model.current()&&!model.waiting(),model::abandonObserved);button(n,"取消实例…",model.current()&&!model.waiting(),SceneButtonVariant.DANGER,()->model.prepare("cancel"));
+            if(d.operation!=null&&model.editing()==null)button(n,"结束当前查询到的本人编辑",model.current()&&!model.waiting(),model::abandonObserved);button(n,"取消实例…",model.current()&&!model.waiting(),SceneButtonVariant.DANGER,()->model.prepare("cancel"));if(d.hasItems||model.needsForce())button(n,"强制取消并处理容器物品…",model.current()&&!model.waiting(),SceneButtonVariant.DANGER,()->model.prepare("force"));
         }
         private void adjustPage(SceneNode n,Detail d){
             if(model.editing()==OperationKind.ADJUSTMENT&&model.trial()!=null){adjust(n);return;}
@@ -227,7 +273,7 @@ public final class ArchitectPanel {
         }
         private void confirmationText(SceneNode n){if(!model.confirmation().isEmpty()){SceneNode warning=column().setPadding(10);n.appendChild(warning);PanelStyle.surface(runtime,warning,SceneTheme.Role.OVERLAY);text(warning,admin?"确认删除实例？":"确认当前操作？");text(warning,model.confirmation());}}
         private void confirmation(SceneNode n){
-            String confirmation=model.confirmation();if(!confirmation.isEmpty()){SceneNode actions=PanelStyle.row(n);button(PanelStyle.cell(actions),"返回",true,model::dismissConfirmation);button(PanelStyle.cell(actions),admin?"确认删除":"确认操作",true,admin?SceneButtonVariant.DANGER:SceneButtonVariant.PRIMARY,model::confirm);}
+            String confirmation=model.confirmation();if(!confirmation.isEmpty()){SceneNode actions=PanelStyle.row(n);button(PanelStyle.cell(actions),"返回",true,model::dismissConfirmation);button(PanelStyle.cell(actions),model.confirmationLabel(),true,model.dangerousConfirmation()?SceneButtonVariant.DANGER:SceneButtonVariant.PRIMARY,model::confirm);}
         }
         private void adjust(SceneNode n){
             boolean enabled=model.qualified()&&!model.waiting();SceneNode trial=PanelStyle.card(runtime,n);text(trial,"本次试调 · "+model.intentCount()+" 步");PanelStyle.pair(runtime,trial,"锚点",InstancePanelController.position(model.trial()));text(trial,"方向 "+Arrays.toString(model.trial().basis()));
@@ -248,7 +294,7 @@ public final class ArchitectPanel {
         @Override protected SceneNode getRoot(){return root;}
         @Override public void dispose(){
             if(disposed)return;disposed=true;LOG.info("ui.close panel=instance admin={} instance={} tab={}",admin,model.selected(),tab.get());
-            try{stopMaterialsRequest();model.close();}finally{
+            try{stopMaterialsRequest();stopSummaryRequest();model.close();}finally{
                 try{hidePreview();}finally{if(mount!=null)mount.dispose();super.dispose();}
             }
         }
