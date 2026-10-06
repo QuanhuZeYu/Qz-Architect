@@ -1,6 +1,9 @@
 package club.heiqi.qz_architect.platform.forge;
 
 import java.io.IOException;
+import club.heiqi.qz_architect.core.instance.ScanResults;
+import club.heiqi.qz_architect.core.instance.InstanceFacts;
+import club.heiqi.qz_architect.core.instance.InstanceWireCodec.Request;
 import java.nio.file.Path;
 import java.nio.file.Files;
 import java.nio.file.DirectoryStream;
@@ -58,6 +61,8 @@ public final class ServerRuntime {
         if (!closed && contentNetwork != null) contentNetwork.pump();
         if (!closed && toolNetwork != null) toolNetwork.pump();
     });
+    private final java.util.Set<UUID> resultReads=new java.util.HashSet<>();
+    private final Map<UUID,Long> scanStarted=new LinkedHashMap<>();
     private final Map<UUID, CaptureJob> jobs = new LinkedHashMap<>();
     private final Path temporary;
     private final BlueprintLibrary library;
@@ -118,7 +123,7 @@ public final class ServerRuntime {
                     if(closed||scans.get(facts.id)!=changed)return;
                     if(changed.state()==club.heiqi.qz_architect.core.construction.ScanJob.State.RUNNING)return;
                     club.heiqi.qz_architect.core.instance.InstanceDirectory.Detail current=instances.detail(facts.id);
-                    if(current==null){scans.remove(facts.id);return;}
+                    if(current==null){scans.remove(facts.id);scanStarted.remove(facts.id);return;}
                     // 后台已完成但宿主尚未消费终态时仍可先收到停止；不能让 STOPPING 永久等待已退出的作业。
                     boolean stopping=current.facts.scan==club.heiqi.qz_architect.core.instance.InstanceFacts.Scan.STOPPING;
                     scans.remove(facts.id);
@@ -129,14 +134,58 @@ public final class ServerRuntime {
                         :changed.state()==club.heiqi.qz_architect.core.construction.ScanJob.State.STOPPED
                         ?club.heiqi.qz_architect.core.instance.InstanceFacts.Scan.STOPPED
                         :club.heiqi.qz_architect.core.instance.InstanceFacts.Scan.FAILED;
+                    Long started=scanStarted.remove(facts.id);
+                    LOG.info("scan state instance={} status={} counts={} elapsed_ms={}",facts.id,state,java.util.Arrays.toString(changed.counts()),started==null?0:(System.nanoTime()-started)/1000000);
                     instances.scanState(facts.id,state);
                     if(state==club.heiqi.qz_architect.core.instance.InstanceFacts.Scan.COMPLETE){
                         instances.completedScan(facts.id,changed.artifact());
-                        LOG.info("实例 {} 扫描完成：分类 {}，结果 {}",facts.id,java.util.Arrays.toString(changed.counts()),changed.artifact());
+                        LOG.info("scan complete instance={} artifact={} counts={}",facts.id,artifactId(changed.artifact()),java.util.Arrays.toString(changed.counts()));
                     }else if(changed.failure()!=null)LOG.error("实例 "+facts.id+" 扫描失败",changed.failure());
                 });
-        scans.put(facts.id,job);
-        try{scheduler.add(job);}catch(RuntimeException e){scans.remove(facts.id);job.stop();throw e;}
+        scans.put(facts.id,job);scanStarted.put(facts.id,System.nanoTime());
+        LOG.info("scan start instance={} revision={} dimension={}",facts.id,facts.revision,facts.dimension);
+        try{scheduler.add(job);}catch(RuntimeException e){scans.remove(facts.id);scanStarted.remove(facts.id);job.stop();LOG.warn("scan rejected instance="+facts.id,e);throw e;}
+    }
+    private static UUID artifactId(Path path){
+        if(path==null)return null;String name=path.getFileName().toString();
+        if(!name.endsWith(".scan"))throw new IllegalArgumentException("扫描产物身份无效");return UUID.fromString(name.substring(0,name.length()-5));
+    }
+    private void queryScanResults(Request request,java.util.concurrent.atomic.AtomicBoolean active,java.util.function.Consumer<ScanResults.Page> reply){
+        long started=System.nanoTime();
+        LOG.info("scan_results start instance={} request={} connection={} artifact={} filter={} cursor={}",request.instance,request.request,request.epoch,request.artifact,request.filter,request.cursor);
+        java.util.function.Consumer<ScanResults.Page> finish=page->{
+            LOG.info("scan_results result instance={} request={} artifact={} status={} filter={} cursor={} rows={} counts={} elapsed_ms={} reason={}",request.instance,request.request,page.artifact,page.availability,request.filter,request.cursor,page.rows.size(),java.util.Arrays.toString(page.counts),(System.nanoTime()-started)/1000000,page.message);
+            reply.accept(page);
+        };
+        club.heiqi.qz_architect.core.instance.InstanceDirectory.Detail detail=instances.detail(request.instance);
+        if(closed||detail==null){finish.accept(ScanResults.unavailable(request.instance,null,ScanResults.Availability.NOT_FOUND,request.cursor,"实例已不存在"));return;}
+        if(detail.facts.scan==InstanceFacts.Scan.RUNNING||detail.facts.scan==InstanceFacts.Scan.STOPPING){finish.accept(ScanResults.unavailable(request.instance,null,ScanResults.Availability.RUNNING,request.cursor,"扫描尚在进行或收尾，完成后可查询本轮结果"));return;}
+        Path path=instances.completedScan(request.instance);UUID artifact=artifactId(path);
+        if(detail.facts.scan!=InstanceFacts.Scan.COMPLETE||path==null){finish.accept(ScanResults.unavailable(request.instance,null,detail.facts.scan==InstanceFacts.Scan.FAILED?ScanResults.Availability.FAILED:ScanResults.Availability.UNAVAILABLE,request.cursor,"当前没有已完成的扫描账本"));return;}
+        if((request.artifact==null&&request.cursor!=0)||(request.artifact!=null&&!request.artifact.equals(artifact))){finish.accept(ScanResults.unavailable(request.instance,artifact,ScanResults.Availability.STALE,request.cursor,"本轮扫描结果已变化，请从首页刷新"));return;}
+        if(resultReads.contains(request.epoch)||resultReads.size()>=128){finish.accept(ScanResults.unavailable(request.instance,artifact,ScanResults.Availability.FAILED,request.cursor,"结果读取正在收尾或后台查询已满，请稍后显式查询"));return;}
+        InstanceFacts fixed=detail.facts;resultReads.add(request.epoch);
+        try{executor.execute(()->{
+            ScanResults.Page page;
+            try{
+                if(!active.get()||closed)page=ScanResults.unavailable(request.instance,artifact,ScanResults.Availability.STALE,request.cursor,"结果用途已结束");
+                else page=club.heiqi.qz_architect.storage.construction.ScanResultReader.read(path,artifact,fixed,request.cursor,request.filter,active::get);
+            }catch(IOException|RuntimeException failure){
+                LOG.warn("scan_results failure instance="+request.instance+" request="+request.request+" artifact="+artifact+" filter="+request.filter+" cursor="+request.cursor+" elapsed_ms="+(System.nanoTime()-started)/1000000,failure);
+                page=ScanResults.unavailable(request.instance,artifact,ScanResults.Availability.FAILED,request.cursor,"扫描结果读取或完整性校验失败");
+            }
+            final ScanResults.Page result=page;
+            messages.add(()->{
+                resultReads.remove(request.epoch);
+                if(closed||!active.get()){
+                    LOG.info("scan_results late_drop instance={} request={} artifact={} filter={} cursor={} elapsed_ms={}",request.instance,request.request,artifact,request.filter,request.cursor,(System.nanoTime()-started)/1000000);return;
+                }
+                club.heiqi.qz_architect.core.instance.InstanceDirectory.Detail now=instances.detail(request.instance);
+                if(now==null){finish.accept(ScanResults.unavailable(request.instance,null,ScanResults.Availability.NOT_FOUND,request.cursor,"实例已移除"));return;}
+                if(now.facts.scan!=InstanceFacts.Scan.COMPLETE||!path.equals(instances.completedScan(request.instance))){finish.accept(ScanResults.unavailable(request.instance,null,ScanResults.Availability.STALE,request.cursor,"扫描结果已失效，请刷新本轮结果"));return;}
+                finish.accept(result);
+            });
+        });}catch(RuntimeException rejected){LOG.warn("scan_results rejected instance="+request.instance+" request="+request.request+" artifact="+artifact+" filter="+request.filter+" cursor="+request.cursor+" elapsed_ms="+(System.nanoTime()-started)/1000000,rejected);resultReads.remove(request.epoch);finish.accept(ScanResults.unavailable(request.instance,artifact,ScanResults.Availability.FAILED,request.cursor,"后台未接管结果读取，请稍后查询"));}
     }
     public void inspect(Path file, String[] args, net.minecraft.command.ICommandSender sender) {
         String[] fixedArgs = args.clone();
@@ -166,7 +215,8 @@ public final class ServerRuntime {
             library, contentResumes, executor, messages::add, network::send);
     }
     public void attachNetwork(club.heiqi.qz_architect.platform.forge.network.InstanceNetwork network) {
-        instanceNetwork = network; instances.onChanged(network::changed);
+        instanceNetwork = network;
+        network.scanResultsHandler(this::queryScanResults); instances.onChanged(network::changed);
     }
     public club.heiqi.qz_architect.platform.forge.network.ToolService tools() { return toolService; }
     public void attachToolNetwork(club.heiqi.qz_architect.platform.forge.network.ToolNetwork network) {

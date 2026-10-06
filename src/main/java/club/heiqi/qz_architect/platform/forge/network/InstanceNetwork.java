@@ -19,6 +19,8 @@ import cpw.mods.fml.common.network.simpleimpl.SimpleNetworkWrapper;
 import cpw.mods.fml.relauncher.Side;
 import net.minecraft.entity.player.EntityPlayerMP;
 import club.heiqi.qz_architect.core.instance.InstanceDirectory;
+import club.heiqi.qz_architect.core.instance.ScanResults;
+import java.util.concurrent.atomic.AtomicBoolean;
 import club.heiqi.qz_architect.core.instance.InstanceWireCodec;
 import club.heiqi.qz_architect.core.instance.InstanceWireCodec.Action;
 import club.heiqi.qz_architect.core.instance.InstanceWireCodec.Detail;
@@ -30,6 +32,9 @@ import club.heiqi.qz_architect.platform.forge.instance.ForgeInstanceService;
 
 /** Netty仅解码并交宿主。common接收器无客户端类型，ClientProxy注入真实客户端端点。 */
 public final class InstanceNetwork {
+    public interface ResultsHandler {void query(Request request,AtomicBoolean active,Consumer<ScanResults.Page> reply);}
+    private ResultsHandler results;
+    public void scanResultsHandler(ResultsHandler handler){results=Objects.requireNonNull(handler);}
     private final SimpleNetworkWrapper channel;
     private final Consumer<Runnable> mailbox;
     private final Supplier<ForgeInstanceService> current;
@@ -37,7 +42,8 @@ public final class InstanceNetwork {
     // 只保存当前真实连接的握手，不保存请求或旧回复。
     private final Map<EntityPlayerMP,Binding> bindings=new IdentityHashMap<>();
     private static final class Binding {
-        final ForgeInstanceService service;final UUID epoch;long sequence;
+        final ForgeInstanceService service;final UUID epoch;long sequence;UUID resultsRequest;AtomicBoolean resultsActive;
+        void cancelResults(){if(resultsActive!=null)resultsActive.set(false);resultsActive=null;resultsRequest=null;}
         Binding(ForgeInstanceService service,UUID epoch){this.service=service;this.epoch=epoch;}
     }
     public InstanceNetwork(Consumer<Runnable> serverHostMailbox,Supplier<ForgeInstanceService> currentService){
@@ -49,7 +55,7 @@ public final class InstanceNetwork {
     public void clientReceiver(Consumer<Reply> receiver){clientReceiver=Objects.requireNonNull(receiver);}
     public void sendRequest(Request request){channel.sendToServer(new ClientPacket(request));}
     /** 宿主logout接入；旧player不得影响同UUID新连接。 */
-    public void disconnected(EntityPlayerMP player){bindings.remove(player);}
+    public void disconnected(EntityPlayerMP player){Binding binding=bindings.remove(player);if(binding!=null)binding.cancelResults();}
     /** 宿主onChanged接入。目录全同步只含轻量事实，详情由观察端按需查询。 */
     public void changed(UUID id){
         ForgeInstanceService service=current.get();if(service==null||!service.ready())return;
@@ -58,12 +64,12 @@ public final class InstanceNetwork {
         Iterator<Map.Entry<EntityPlayerMP,Binding>> iterator=bindings.entrySet().iterator();
         while(iterator.hasNext()){
             Map.Entry<EntityPlayerMP,Binding> e=iterator.next();
-            if(e.getValue().service!=service||!open(e.getKey())){iterator.remove();continue;}
+            if(e.getValue().service!=service||!open(e.getKey())){e.getValue().cancelResults();iterator.remove();continue;}
             try{directory(e.getKey(),e.getValue(),null,version,id,rows);}catch(RuntimeException failure){logSend(failure);}
         }
     }
     /** 服务端停止时由宿主清理握手；已排队请求仍检查current及ready。 */
-    public void serverStopped(){bindings.clear();}
+    public void serverStopped(){for(Binding binding:bindings.values())binding.cancelResults();bindings.clear();}
     private static boolean open(EntityPlayerMP player){return player.playerNetServerHandler!=null&&player.playerNetServerHandler.netManager.isChannelOpen();}
     private static List<Row> rows(ForgeInstanceService service){
         List<Row> rows=new ArrayList<>();for(InstanceDirectory.Entry entry:service.directory()){
@@ -81,7 +87,7 @@ public final class InstanceNetwork {
             send(player,new Reply(Kind.ERROR,r.epoch,r.request,0,null,null,null,null,null,submitted.status()));return;
         }
         if(r.action==Action.HELLO){
-            InstanceDirectory.Actor actor=submitted.actor(player);Binding binding=new Binding(submitted,actor.connection);bindings.put(player,binding);
+            InstanceDirectory.Actor actor=submitted.actor(player);Binding binding=new Binding(submitted,actor.connection);Binding previous=bindings.put(player,binding);if(previous!=null)previous.cancelResults();
             try{
                 send(player,new Reply(Kind.WELCOME,binding.epoch,r.request,submitted.version(),null,null,null,null,null,null));
                 directory(player,binding,null,submitted.version(),null,rows(submitted));
@@ -93,6 +99,18 @@ public final class InstanceNetwork {
         if(!actor.connection.equals(binding.epoch)){bindings.remove(player);return;}
         try{
             switch(r.action){
+                case CANCEL_RESULTS:
+                    if(r.operation.equals(binding.resultsRequest)){binding.cancelResults();club.heiqi.qz_architect.platform.forge.ServerRuntime.LOG.info("scan_results detach request={} connection={}",r.operation,binding.epoch);}return;
+                case SCAN_RESULTS:
+                    if(binding.resultsActive!=null){scanResult(player,binding,r,ScanResults.unavailable(r.instance,r.artifact,ScanResults.Availability.FAILED,r.cursor,"该连接正在读取结果，请结束旧查询后再试"));return;}
+                    if(results==null){scanResult(player,binding,r,ScanResults.unavailable(r.instance,null,ScanResults.Availability.UNAVAILABLE,r.cursor,"扫描结果服务尚未装配"));return;}
+                    AtomicBoolean active=new AtomicBoolean(true);binding.resultsActive=active;binding.resultsRequest=r.request;
+                    try{results.query(r,active,page->{
+                        if(!live(player,binding)||binding.resultsActive!=active||!active.get()||!submitted.actor(player).connection.equals(binding.epoch)){
+                            active.set(false);if(binding.resultsActive==active)binding.cancelResults();
+                            club.heiqi.qz_architect.platform.forge.ServerRuntime.LOG.info("scan_results late_drop instance={} request={} artifact={} filter={} cursor={}",r.instance,r.request,page.artifact,r.filter,r.cursor);return;}
+                        binding.cancelResults();scanResult(player,binding,r,page);
+                    });}catch(RuntimeException failure){binding.cancelResults();throw failure;}return;
                 case DIRECTORY:directory(player,binding,r.request,submitted.version(),null,rows(submitted));return;
                 case DETAIL:
                     InstanceDirectory.Detail detail=submitted.detail(r.instance);
@@ -120,6 +138,9 @@ public final class InstanceNetwork {
                 default:throw new IllegalArgumentException("未知实例操作");
             }
         }catch(IllegalArgumentException|IllegalStateException|ArithmeticException e){error(player,binding,r.request,e.getMessage()==null?e.toString():e.getMessage());}
+    }
+    private void scanResult(EntityPlayerMP player,Binding binding,Request request,ScanResults.Page page){
+        send(player,new Reply(Kind.SCAN_RESULTS,binding.epoch,request.request,binding.service.version(),null,null,null,null,null,null,null,0,0,0,page));
     }
     private boolean live(EntityPlayerMP player,Binding binding){return bindings.get(player)==binding&&binding.service==current.get()&&binding.service.ready()&&open(player);}
     private void result(EntityPlayerMP player,Binding binding,UUID request,InstanceDirectory.Result result){

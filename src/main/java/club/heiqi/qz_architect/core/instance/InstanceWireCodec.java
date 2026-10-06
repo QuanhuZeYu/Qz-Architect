@@ -17,8 +17,8 @@ import club.heiqi.qz_architect.core.space.SpatialTransform;
 /** 当前连接的实例事实编码，不编码权限声明、历史回复或蓝图本体。 */
 public final class InstanceWireCodec {
     public static final int MAX_PACKET=1024*1024, MAX_ROWS=1024, MAX_INTENTS=64, MAX_TEXT=8192;
-    public enum Action { HELLO, DIRECTORY, DETAIL, CREATE, BEGIN, COMMIT, DISPLAY, ABANDON, SCAN, CANCEL, ADMIN_CONFIRM, CANCEL_CREATE }
-    public enum Kind { WELCOME, DIRECTORY, RESULT, ERROR, ACCEPTED }
+    public enum Action { HELLO, DIRECTORY, DETAIL, CREATE, BEGIN, COMMIT, DISPLAY, ABANDON, SCAN, CANCEL, ADMIN_CONFIRM, CANCEL_CREATE, SCAN_RESULTS, CANCEL_RESULTS }
+    public enum Kind { WELCOME, DIRECTORY, RESULT, ERROR, ACCEPTED, SCAN_RESULTS }
     public static final class Request {
         public final Action action;
         public final UUID epoch, request, instance, operation;
@@ -29,9 +29,17 @@ public final class InstanceWireCodec {
         public final InstanceFacts.Display display;
         public final float opacity;
         public final List<Adjustment> ordered;
+        public final UUID artifact;public final long cursor;public final int filter;
         public Request(Action action, UUID epoch, UUID request, UUID instance, UUID operation, long revision,
             long x,long y,long z, BlueprintIdentity content, InstanceFacts.Type type,
             InstanceDirectory.OperationKind operationKind, InstanceFacts.Display display, float opacity, List<Adjustment> ordered) {
+            this(action,epoch,request,instance,operation,revision,x,y,z,content,type,operationKind,display,opacity,ordered,null,0,-1);
+        }
+        public Request(Action action, UUID epoch, UUID request, UUID instance, UUID operation, long revision,
+            long x,long y,long z, BlueprintIdentity content, InstanceFacts.Type type, InstanceDirectory.OperationKind operationKind,
+            InstanceFacts.Display display,float opacity,List<Adjustment> ordered,UUID artifact,long cursor,int filter) {
+            if(cursor<0)throw new IllegalArgumentException("扫描结果游标无效");ScanResults.filter(filter);
+            this.artifact=artifact;this.cursor=cursor;this.filter=filter;
             this.action=Objects.requireNonNull(action);this.epoch=Objects.requireNonNull(epoch);this.request=Objects.requireNonNull(request);
             this.instance=instance;this.operation=operation;this.revision=revision;this.x=x;this.y=y;this.z=z;
             this.content=content;this.type=type;this.operationKind=operationKind;this.display=display;this.opacity=opacity;
@@ -65,6 +73,7 @@ public final class InstanceWireCodec {
     public static final class Reply {
         public final Kind kind;public final UUID epoch,request,changed,token;public final long version;
         public final List<Row> rows;public final Detail detail;public final InstanceDirectory.Code code;public final String message;
+        public final ScanResults.Page scanResults;
         public final UUID snapshot;public final long sequence;public final int partIndex,partCount;
         public Reply(Kind kind,UUID epoch,UUID request,long version,UUID changed,UUID token,List<Row> rows,
             Detail detail,InstanceDirectory.Code code,String message){
@@ -72,6 +81,12 @@ public final class InstanceWireCodec {
         }
         public Reply(Kind kind,UUID epoch,UUID request,long version,UUID changed,UUID token,List<Row> rows,
             Detail detail,InstanceDirectory.Code code,String message,UUID snapshot,long sequence,int partIndex,int partCount){
+            this(kind,epoch,request,version,changed,token,rows,detail,code,message,snapshot,sequence,partIndex,partCount,null);
+        }
+        public Reply(Kind kind,UUID epoch,UUID request,long version,UUID changed,UUID token,List<Row> rows,
+            Detail detail,InstanceDirectory.Code code,String message,UUID snapshot,long sequence,int partIndex,int partCount,ScanResults.Page scanResults){
+            if((kind==Kind.SCAN_RESULTS)!=(scanResults!=null))throw new IllegalArgumentException("扫描结果回复字段无效");
+            this.scanResults=scanResults;
             this.kind=Objects.requireNonNull(kind);this.epoch=Objects.requireNonNull(epoch);this.request=request;
             if(version<0)throw new IllegalArgumentException("非法目录版本");this.version=version;this.changed=changed;this.token=token;
             if(rows!=null&&rows.size()>MAX_ROWS)throw new IllegalArgumentException("实例目录超过本包上限");
@@ -109,6 +124,8 @@ public final class InstanceWireCodec {
         switch(r.action){
             case HELLO:case DIRECTORY:break;
             case DETAIL:uuid(o,r.instance);break;
+            case SCAN_RESULTS:uuid(o,r.instance);optional(o,r.artifact);o.writeLong(r.cursor);o.writeInt(r.filter);break;
+            case CANCEL_RESULTS:uuid(o,r.operation);break;
             case CREATE:identity(o,r.content);o.writeByte(r.type.ordinal());o.writeLong(r.x);o.writeLong(r.y);o.writeLong(r.z);break;
             case BEGIN:uuid(o,r.instance);o.writeLong(r.revision);o.writeByte(r.operationKind.ordinal());break;
             case COMMIT:uuid(o,r.instance);uuid(o,r.operation);o.writeLong(r.revision);o.writeInt(r.ordered.size());for(Adjustment a:r.ordered)adjustment(o,a);break;
@@ -122,11 +139,14 @@ public final class InstanceWireCodec {
     });}
     public static Request decodeRequest(byte[] bytes)throws IOException {
         DataInputStream i=input(bytes);Action a=value(i,Action.values());UUID epoch=uuid(i),req=uuid(i),id=null,op=null;
+        UUID artifact=null;long cursor=0;int filter=-1;
         long rev=0,x=0,y=0,z=0;BlueprintIdentity content=null;InstanceFacts.Type type=null;
         InstanceDirectory.OperationKind operationKind=null;InstanceFacts.Display display=null;float opacity=0;List<Adjustment> ordered=new ArrayList<>();
         switch(a){
             case HELLO:case DIRECTORY:break;
             case DETAIL:id=uuid(i);break;
+            case SCAN_RESULTS:id=uuid(i);artifact=optional(i);cursor=i.readLong();filter=i.readInt();break;
+            case CANCEL_RESULTS:op=uuid(i);break;
             case CREATE:content=identity(i);type=value(i,InstanceFacts.Type.values());x=i.readLong();y=i.readLong();z=i.readLong();break;
             case BEGIN:id=uuid(i);rev=i.readLong();operationKind=value(i,InstanceDirectory.OperationKind.values());break;
             case COMMIT:id=uuid(i);op=uuid(i);rev=i.readLong();int count=count(i,MAX_INTENTS);for(int n=0;n<count;n++)ordered.add(adjustment(i));break;
@@ -137,15 +157,16 @@ public final class InstanceWireCodec {
             case CANCEL_CREATE:op=uuid(i);break;
             default:throw new IOException("未知实例动作");
         }
-        end(i);return new Request(a,epoch,req,id,op,rev,x,y,z,content,type,operationKind,display,opacity,ordered);
+        end(i);return new Request(a,epoch,req,id,op,rev,x,y,z,content,type,operationKind,display,opacity,ordered,artifact,cursor,filter);
     }
-    public static byte[] encodeReply(Reply r)throws IOException{return encode(o->{
+    public static byte[] encodeReply(Reply r)throws IOException{byte[] encoded=encode(o->{
         o.writeByte(r.kind.ordinal());uuid(o,r.epoch);optional(o,r.request);o.writeLong(r.version);optional(o,r.changed);optional(o,r.token);
         if(r.kind==Kind.DIRECTORY){uuid(o,r.snapshot);o.writeLong(r.sequence);o.writeInt(r.partIndex);o.writeInt(r.partCount);}
         o.writeInt(r.rows.size());for(Row row:r.rows){uuid(o,row.id);uuid(o,row.owner);o.writeInt(row.dimension);o.writeLong(row.revision);o.writeByte(row.type.ordinal());o.writeByte(row.phase.ordinal());}
         o.writeBoolean(r.detail!=null);if(r.detail!=null)detail(o,r.detail);
         o.writeByte(r.code==null?255:r.code.ordinal());text(o,r.message);
-    });}
+        if(r.kind==Kind.SCAN_RESULTS)scanPage(o,r.scanResults);
+    });if(r.kind==Kind.SCAN_RESULTS&&encoded.length>ScanResults.MAX_PACKET)throw new IOException("扫描结果包超限");return encoded;}
     public static Reply decodeReply(byte[] bytes)throws IOException{
         try{
             DataInputStream i=input(bytes);Kind k=value(i,Kind.values());UUID epoch=uuid(i),req=optional(i);long v=i.readLong();UUID changed=optional(i),token=optional(i);
@@ -153,7 +174,9 @@ public final class InstanceWireCodec {
             if(k==Kind.DIRECTORY){snapshot=uuid(i);sequence=i.readLong();partIndex=i.readInt();partCount=i.readInt();}
             List<Row> rows=new ArrayList<>();int count=count(i,MAX_ROWS);for(int n=0;n<count;n++)rows.add(new Row(uuid(i),uuid(i),i.readInt(),i.readLong(),value(i,InstanceFacts.Type.values()),value(i,InstanceFacts.Phase.values())));
             Detail detail=i.readBoolean()?detail(i):null;int c=i.readUnsignedByte();InstanceDirectory.Code code=c==255?null:value(c,InstanceDirectory.Code.values());String msg=text(i);
-            end(i);return new Reply(k,epoch,req,v,changed,token,rows,detail,code,msg,snapshot,sequence,partIndex,partCount);
+            ScanResults.Page scan=k==Kind.SCAN_RESULTS?scanPage(i):null;
+            if(scan!=null&&bytes.length>ScanResults.MAX_PACKET)throw new IOException("扫描结果包超限");
+            end(i);return new Reply(k,epoch,req,v,changed,token,rows,detail,code,msg,snapshot,sequence,partIndex,partCount,scan);
         }catch(IllegalArgumentException e){throw new IOException("非法实例事实",e);}
     }
     private static void detail(DataOutputStream o,Detail d)throws IOException{
@@ -196,6 +219,26 @@ public final class InstanceWireCodec {
     private static UUID uuid(DataInputStream i)throws IOException{return new UUID(i.readLong(),i.readLong());}
     private static void optional(DataOutputStream o,UUID u)throws IOException{o.writeBoolean(u!=null);if(u!=null)uuid(o,u);}
     private static UUID optional(DataInputStream i)throws IOException{return i.readBoolean()?uuid(i):null;}
+    private static void scanPage(DataOutputStream out,ScanResults.Page page)throws IOException{
+        uuid(out,page.instance);optional(out,page.artifact);out.writeByte(page.availability.ordinal());out.writeLong(page.cursor);out.writeLong(page.nextCursor);out.writeLong(page.totalRows);out.writeBoolean(page.more);
+        for(long count:page.counts)out.writeLong(count);boundedText(out,page.message,ScanResults.MAX_REASON);out.writeInt(page.rows.size());
+        for(ScanResults.Row row:page.rows){out.writeLong(row.index);out.writeLong(row.x);out.writeLong(row.y);out.writeLong(row.z);boundedText(out,row.part,ScanResults.MAX_PART);out.writeByte(row.status.ordinal());boundedText(out,row.reason,ScanResults.MAX_REASON);
+            out.writeBoolean(row.material!=null);if(row.material!=null){boundedText(out,row.material.identity,ScanResults.MAX_IDENTITY);out.writeInt(row.material.damage);out.writeLong(row.material.count);}}
+    }
+    private static ScanResults.Page scanPage(DataInputStream in)throws IOException{
+        UUID id=uuid(in),artifact=optional(in);ScanResults.Availability availability=value(in,ScanResults.Availability.values());long cursor=in.readLong(),next=in.readLong(),total=in.readLong();boolean more=in.readBoolean();
+        long[] counts=new long[4];for(int i=0;i<counts.length;i++)counts[i]=in.readLong();String message=boundedText(in,ScanResults.MAX_REASON);int size=count(in,ScanResults.MAX_ROWS);List<ScanResults.Row> rows=new ArrayList<>(size);
+        for(int i=0;i<size;i++){long index=in.readLong(),x=in.readLong(),y=in.readLong(),z=in.readLong();String part=boundedText(in,ScanResults.MAX_PART);club.heiqi.qz_architect.core.construction.ScanJob.Status status=value(in,club.heiqi.qz_architect.core.construction.ScanJob.Status.values());String reason=boundedText(in,ScanResults.MAX_REASON);
+            club.heiqi.qz_architect.core.construction.ScanJob.Material material=null;if(in.readBoolean())material=new club.heiqi.qz_architect.core.construction.ScanJob.Material(boundedText(in,ScanResults.MAX_IDENTITY),in.readInt(),in.readLong());
+            rows.add(new ScanResults.Row(index,x,y,z,part,status,reason,material));}
+        return new ScanResults.Page(id,artifact,availability,cursor,next,total,more,counts,rows,message);
+    }
+    private static void boundedText(DataOutputStream out,String value,int maximum)throws IOException{
+        byte[] bytes=value.getBytes(StandardCharsets.UTF_8);if(bytes.length>maximum)throw new IOException("扫描结果文本超限");out.writeInt(bytes.length);out.write(bytes);
+    }
+    private static String boundedText(DataInputStream in,int maximum)throws IOException{
+        int size=in.readInt();if(size<0||size>maximum||size>in.available())throw new IOException("扫描结果文本超限");byte[] bytes=new byte[size];in.readFully(bytes);return new String(bytes,StandardCharsets.UTF_8);
+    }
     private static void text(DataOutputStream o,String text)throws IOException{if(text==null){o.writeInt(-1);return;}byte[] bytes=text.getBytes(StandardCharsets.UTF_8);if(bytes.length>MAX_TEXT)throw new IOException("实例文本过长");o.writeInt(bytes.length);o.write(bytes);}
     private static String text(DataInputStream i)throws IOException{int n=i.readInt();if(n==-1)return null;if(n<0||n>MAX_TEXT||n>i.available())throw new IOException("非法文本长度");byte[] b=new byte[n];i.readFully(b);return new String(b,StandardCharsets.UTF_8);}
     private static int count(DataInputStream i,int max)throws IOException{int n=i.readInt();if(n<0||n>max)throw new IOException("非法记录数量");return n;}

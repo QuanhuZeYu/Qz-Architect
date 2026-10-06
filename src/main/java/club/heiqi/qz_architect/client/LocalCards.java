@@ -23,6 +23,7 @@ import club.heiqi.qz_architect.storage.png.PngCardReader;
  * 不持有世界或屏幕；调用者按自己的屏幕epoch丢弃过期结果。
  * 导入复制原PNG，保留封面及包装；只删除自己的临时文件，绝不删除用户来源。 */
 public final class LocalCards {
+    private static final org.apache.logging.log4j.Logger LOG=org.apache.logging.log4j.LogManager.getLogger("QzArchitect");
     private final Path cards;
     private final Executor worker;
     private final Consumer<Runnable> mailbox;
@@ -42,7 +43,7 @@ public final class LocalCards {
         }
     }
     public void read(UUID cursor,String query,Consumer<Page> success,Consumer<String> fail){
-        submit(()->{
+        submit("查询",()->{
             Files.createDirectories(cards);
             ToolMessage request=new ToolMessage(ToolMessage.Kind.LIBRARY,UUID.randomUUID(),UUID.randomUUID());
             request.cursor=cursor;request.name=query==null?"":query;
@@ -52,7 +53,7 @@ public final class LocalCards {
         },success,fail);
     }
     public void importPng(Path source,Consumer<Card> success,Consumer<String> fail){
-        submit(()->{
+        submit("导入",()->{
             Files.createDirectories(cards);Path temp=Files.createTempFile(cards,".import-temp-",".png");
             try{
                 Files.copy(source,temp,StandardCopyOption.REPLACE_EXISTING);
@@ -79,16 +80,18 @@ public final class LocalCards {
         }
     }
     private interface Work<T>{T run()throws IOException;}
-    private <T> void submit(Work<T> work,Consumer<T> success,Consumer<String> fail){
+    private <T> void submit(String operation,Work<T> work,Consumer<T> success,Consumer<String> fail){
         Objects.requireNonNull(success);Objects.requireNonNull(fail);
+        UUID request=UUID.randomUUID();long started=System.nanoTime();LOG.info("本地卡片开始 请求={} 操作={}",request,operation);
         try{
             worker.execute(()->{
                 T result;
                 try{result=work.run();}
-                catch(IOException|RuntimeException e){mailbox.accept(()->fail.accept(message(e)));return;}
+                catch(IOException|RuntimeException e){LOG.error("本地卡片失败 请求="+request+" 操作="+operation+" 耗时毫秒="+(System.nanoTime()-started)/1_000_000L,e);mailbox.accept(()->fail.accept(message(e)));return;}
+                LOG.info("本地卡片完成 请求={} 操作={} 耗时毫秒={}",request,operation,(System.nanoTime()-started)/1_000_000L);
                 mailbox.accept(()->success.accept(result));
             });
-        }catch(RejectedExecutionException e){mailbox.accept(()->fail.accept("文件工作队列已满，请稍后重试"));}
+        }catch(RejectedExecutionException e){LOG.warn("本地卡片请求未受理 请求={} 操作={} 原因=文件工作队列已满",request,operation);mailbox.accept(()->fail.accept("文件工作队列已满，请稍后重试"));}
     }
     private static String message(Exception error){
         String text=error.getMessage();return ToolMessage.bounded(text==null?"本地卡片操作失败":text,1024);

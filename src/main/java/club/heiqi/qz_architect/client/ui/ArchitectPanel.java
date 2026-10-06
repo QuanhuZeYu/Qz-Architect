@@ -12,6 +12,7 @@ import club.heiqi.qz_architect.client.ClientRuntime;
 import club.heiqi.qz_architect.core.instance.Adjustment;
 import club.heiqi.qz_architect.core.instance.InstanceDirectory.OperationKind;
 import club.heiqi.qz_architect.core.instance.InstanceFacts;
+import club.heiqi.qz_architect.core.instance.ScanResults;
 import club.heiqi.qz_architect.core.instance.InstanceWireCodec.Detail;
 import club.heiqi.qz_architect.core.instance.InstanceWireCodec.Row;
 import club.heiqi.qz_architect.core.space.SpatialTransform;
@@ -33,6 +34,7 @@ import club.heiqi.uilib.ui.screen.UiScreenManager;
 
 /** 正式 UILib scene 面板。世界继续运行；观察只取得事实，本地试调不广播。 */
 public final class ArchitectPanel {
+    private static final org.apache.logging.log4j.Logger LOG=org.apache.logging.log4j.LogManager.getLogger("QzArchitect");
     private ArchitectPanel() {}
     public static void open(ClientRuntime client) { openAdmin(client); }
     public static void openSelected(ClientRuntime client,UUID id){open(client,id,false);}
@@ -73,9 +75,19 @@ public final class ArchitectPanel {
         private SceneNode root,content;
         private MountHandle mount;
         private boolean disposed;
+        private UUID materialsRequest,materialsInstance;
+        private ScanResults.Page materials;
+        private int materialFilter=-1;
+        private long materialsVersion,materialsRevision;
+        private boolean materialsBusy;
+        private String materialsMessage="打开材料页以查询扫描结果";
+        private InstanceFacts.Scan materialsScan;
+        private final World scopeWorld=Minecraft.getMinecraft().theWorld;
+        private final EntityPlayer scopePlayer=Minecraft.getMinecraft().thePlayer;
+        private final int scopeDimension=scopePlayer.dimension;
         Surface(ClientRuntime client,UUID player,UUID selected,boolean admin){
             super(new LwjglInputSource(new LwjglStateReader()));
-            this.client=client;this.admin=admin;
+            this.client=client;this.admin=admin;LOG.info("ui.open panel=instance admin={} instance={}",admin,selected);
             model=new InstancePanelController(client.instances(),player,this::changed);
             runtime.__runRoot(()->{
                 root=column().setFillParentHeight(true).setPadding(8).setCrossAxisAlign(admin?CrossAxisAlign.CENTER:CrossAxisAlign.END);
@@ -86,7 +98,7 @@ public final class ArchitectPanel {
         }
         private void changed(){
             if(disposed)return;
-            syncPreview();pulse.set(pulse.get()+1);
+            invalidateMaterials();syncPreview();pulse.set(pulse.get()+1);
         }
         private void hidePreview(){
             if(preview!=null){UUID old=preview;preview=null;client.hideInstancePreview(old);}
@@ -120,7 +132,7 @@ public final class ArchitectPanel {
         private void rebuild(){if(disposed)return;if(mount!=null)mount.dispose();mount=runtime.mount(content,this::buildPage);}
         private SceneNode text(SceneNode parent,String value){return PanelStyle.text(runtime,parent,value,false);}
         private void button(SceneNode parent,String label,boolean enabled,Runnable action){button(parent,label,enabled,SceneButtonVariant.STANDARD,action);}
-        private void button(SceneNode parent,String label,boolean enabled,SceneButtonVariant variant,Runnable action){PanelStyle.button(runtime,parent,label,enabled,variant,()->model.run(action));}
+        private void button(SceneNode parent,String label,boolean enabled,SceneButtonVariant variant,Runnable action){PanelStyle.button(runtime,parent,label,enabled,variant,()->{LOG.info("ui.action panel=instance instance={} tab={} action={}",model.selected(),tab.get(),label);model.run(action);});}
         private void input(SceneNode parent,String label,Signal<String> value,boolean number,int length){
             text(parent,label);
             runtime.mount(parent,SceneTextInput.create(runtime,SceneTextInput.Props.builder(value).maxLength(length)
@@ -131,15 +143,57 @@ public final class ArchitectPanel {
             String identity=model.selected()==null?"尚未选择":"实例 "+PanelStyle.shortId(model.selected());
             PanelStyle.header(runtime,panel,admin?"SERVER INSTANCE MANAGER":"BLUEPRINT INSTANCE",admin?"实例管理器":identity,detail==null?(admin?"查找、查看与清理服务端实例":"正在读取实例详情"):"维度 "+detail.facts.dimension+" · "+phase(detail.facts),()->Minecraft.getMinecraft().displayGuiScreen(null));
             boolean confirming=!model.confirmation().isEmpty();
-            if(!admin&&!confirming){SceneNode tabs=null;int tabIndex=0;for(String name:new String[]{"overview","adjust","materials","display"}){if(tabIndex++%(narrow()?2:4)==0){tabs=PanelStyle.row(panel);PanelStyle.fixedChromeHeight(runtime,tabs);}button(PanelStyle.cell(tabs).setPercentWidth(narrow()?48:23),name.equals("overview")?"概览":name.equals("adjust")?"调整":name.equals("materials")?"材料":"显示",true,tab.get().equals(name)?SceneButtonVariant.PRIMARY:SceneButtonVariant.STANDARD,()->tab.set(name));}}
+            if(!admin&&!confirming){SceneNode tabs=null;int tabIndex=0;for(String name:new String[]{"overview","adjust","materials","display"}){if(tabIndex++%(narrow()?2:4)==0){tabs=PanelStyle.row(panel);PanelStyle.fixedChromeHeight(runtime,tabs);}button(PanelStyle.cell(tabs).setPercentWidth(narrow()?48:23),name.equals("overview")?"概览":name.equals("adjust")?"调整":name.equals("materials")?"材料":"显示",true,tab.get().equals(name)?SceneButtonVariant.PRIMARY:SceneButtonVariant.STANDARD,()->selectTab(name));}}
             if(confirming){confirmationText(PanelStyle.scroll(runtime,panel));}
             else if(admin){SceneNode layout=(narrow()?column():SceneNode.row(10).setFillParentWidth(true)).setFlexGrow(1);panel.appendChild(layout);SceneNode left=column().setFillParentHeight(true).setPercentWidth(narrow()?100:42).setFlexGrow(2).setMinWidth(1),right=column().setFillParentHeight(true).setPercentWidth(narrow()?100:56).setFlexGrow(3).setMinWidth(1);layout.appendChild(left);layout.appendChild(right);directory(PanelStyle.scroll(runtime,left));SceneNode detailBody=PanelStyle.scroll(runtime,right);facts(detailBody,detail);}
-            else {SceneNode body=PanelStyle.scroll(runtime,panel);if(detail==null)text(PanelStyle.card(runtime,body),"正在读取所选实例…");else if(tab.get().equals("overview")){facts(body,detail);overview(body,detail);}else if(tab.get().equals("adjust"))adjustPage(body,detail);else if(tab.get().equals("display"))displayPage(body,detail);else {SceneNode empty=PanelStyle.card(runtime,body);text(empty,"材料清单暂未开放");PanelStyle.text(runtime,empty,"当前版本可调整、扫描与修改显示。材料收集与建造将在后续提供。",true);}}
+            else {SceneNode body=PanelStyle.scroll(runtime,panel);if(detail==null)text(PanelStyle.card(runtime,body),"正在读取所选实例…");else if(tab.get().equals("overview")){facts(body,detail);overview(body,detail);}else if(tab.get().equals("adjust"))adjustPage(body,detail);else if(tab.get().equals("display"))displayPage(body,detail);else materialsPage(body,detail);}
             SceneNode footer=PanelStyle.footer(runtime,panel);PanelStyle.text(runtime,footer,model.waiting()?"结果等待中 · 可查询确认":model.editing()==null?"查看中":model.qualified()?"编辑中 · 仅提交后共享":"编辑资格待确认",true);text(footer,model.message());runtime.bind(previewError,text(footer,previewError.get())::setText);if(model.client.refreshError()!=null)text(footer,model.client.refreshError());
             if(!model.confirmation().isEmpty())confirmation(footer);
             else if(admin){button(footer,"删除所选实例…",model.current()&&!model.waiting(),SceneButtonVariant.DANGER,()->model.prepare("admin"));}
             else if(model.editing()!=null){boolean enabled=model.qualified()&&!model.waiting();SceneNode actions=PanelStyle.row(footer);button(PanelStyle.cell(actions),"取消编辑",enabled,model::abandon);button(PanelStyle.cell(actions),"提交修改",enabled,SceneButtonVariant.PRIMARY,()->{if(model.editing()==OperationKind.ADJUSTMENT)model.commit();else model.display(display.get(),Float.parseFloat(opacity.get()));});}
+            if(!confirming&&!admin&&tab.get().equals("materials"))button(footer,materialsBusy?"重新查询 · 结束当前等待":"刷新扫描结果",true,()->queryMaterials(null,0));
+            if(!confirming&&!admin&&tab.get().equals("materials")&&materials!=null&&materials.availability==ScanResults.Availability.READY&&!materialsBusy){final ScanResults.Page snapshot=materials;SceneNode nav=PanelStyle.row(footer);button(PanelStyle.cell(nav),"第一页",snapshot.cursor>0,()->queryMaterials(snapshot.artifact,0));button(PanelStyle.cell(nav),"下一页",snapshot.more,()->queryMaterials(snapshot.artifact,snapshot.nextCursor));}
             SceneNode query=PanelStyle.row(footer);button(PanelStyle.cell(query),"查询当前状态",true,model::query);if(model.waiting())button(PanelStyle.cell(query),"结束等待",true,model::endWaiting);return panel;
+        }
+        private void selectTab(String next){LOG.info("ui.tab panel=instance instance={} from={} to={}",model.selected(),tab.get(),next);tab.set(next);if(next.equals("materials"))queryMaterials(null,0);else stopMaterialsRequest();}
+        private boolean inMaterialScope(){Minecraft mc=Minecraft.getMinecraft();return !disposed&&mc.theWorld==scopeWorld&&mc.thePlayer==scopePlayer&&scopePlayer.dimension==scopeDimension;}
+        private void stopMaterialsRequest(){materialsVersion++;if(materialsRequest!=null){model.client.detachScanResults(materialsRequest);materialsRequest=null;}materialsBusy=false;}
+        private void invalidateMaterials(){
+            Detail detail=model.detail();UUID selected=model.selected();
+            if(!inMaterialScope()||materialsInstance!=null&&(!materialsInstance.equals(selected)||detail==null||detail.facts.scan!=materialsScan||detail.facts.revision!=materialsRevision||!model.current())){
+                stopMaterialsRequest();materials=null;materialsInstance=null;materialsMessage="扫描结果已变化，请刷新当前结果";
+            }
+        }
+        private void queryMaterials(UUID artifact,long cursor){
+            if(!inMaterialScope()||!tab.get().equals("materials"))return;
+            stopMaterialsRequest();materials=null;materialsInstance=model.selected();Detail detail=model.detail();
+            if(materialsInstance==null||detail==null||!model.current()){materialsMessage="实例详情未确认，请先查询当前状态，再刷新材料页";pulse.set(pulse.get()+1);return;}
+            final UUID instance=materialsInstance;final InstanceFacts.Scan scan=detail.facts.scan;materialsScan=scan;final long revision=detail.facts.revision;materialsRevision=revision;final long version=materialsVersion;final int filter=materialFilter;final long started=System.nanoTime();
+            materialsBusy=true;materialsMessage="正在查询扫描结果";pulse.set(pulse.get()+1);
+            LOG.info("ui.scan_results_submit instance={} artifact={} cursor={} filter={} version={}",instance,artifact,cursor,filter,version);
+            try{materialsRequest=model.client.scanResults(instance,artifact,cursor,filter,result->{
+                if(!inMaterialScope()||version!=materialsVersion||!tab.get().equals("materials")||!instance.equals(model.selected())||!instance.equals(result.instance)||model.detail()==null||model.detail().facts.scan!=scan||model.detail().facts.revision!=revision||!model.current()){
+                    LOG.info("ui.scan_results_discard instance={} artifact={} version={} current={}",instance,result.artifact,version,materialsVersion);return;
+                }
+                materialsRequest=null;materialsBusy=false;
+                if(artifact!=null&&result.availability==ScanResults.Availability.READY&&!artifact.equals(result.artifact)){materials=null;materialsMessage="扫描结果身份已变化，请刷新";}
+                else{materials=result;materialsMessage=result.message;}
+                LOG.info("ui.scan_results_reply instance={} artifact={} availability={} rows={} elapsedMs={}",instance,result.artifact,result.availability,result.rows.size(),java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(System.nanoTime()-started));pulse.set(pulse.get()+1);
+            });}catch(RuntimeException error){materialsBusy=false;materialsRequest=null;materialsMessage="扫描结果查询失败，请刷新";LOG.error("ui.scan_results_failed instance="+instance+" artifact="+artifact,error);pulse.set(pulse.get()+1);}
+        }
+        private void materialsPage(SceneNode n,Detail detail){
+            SceneNode overview=PanelStyle.card(runtime,n);text(overview,"扫描结果 · 只读");PanelStyle.text(runtime,overview,"下列数量是扫描结果行数。需求数量不代表库存；材料存取与建造尚未开放。",true);
+            text(overview,"扫描状态："+scanLabel(detail.facts.scan));text(overview,materialsMessage);
+            if(materialsBusy){text(n,"正在读取… 可重新查询，关闭或切页结束本页结果用途，不停止扫描。");return;}if(materials==null)return;
+            if(materials.availability!=ScanResults.Availability.READY){
+                String state=materials.availability==ScanResults.Availability.RUNNING?"扫描尚未完成，暂不提供完成清单":materials.availability==ScanResults.Availability.STALE?"当前扫描结果已替换，请刷新":materials.availability==ScanResults.Availability.FAILED?"扫描结果读取失败，可刷新重试":"当前没有可读取的扫描结果";text(PanelStyle.card(runtime,n),state);return;
+            }
+            final ScanResults.Page snapshot=materials;String[] labels={"已满足","待恢复","冲突","不支持"};
+            for(int i=0;i<labels.length;i++)PanelStyle.pair(runtime,overview,labels[i],Long.toString(snapshot.counts[i])+" 行");
+            PanelStyle.pair(runtime,overview,"全部结果",snapshot.totalRows+" 行");SceneNode filters=PanelStyle.card(runtime,n);text(filters,"按扫描状态筛选");
+            for(int i=-1;i<labels.length;i++){final int filter=i;button(filters,i<0?"全部":labels[i],true,materialFilter==filter?SceneButtonVariant.PRIMARY:SceneButtonVariant.STANDARD,()->{materialFilter=filter;queryMaterials(snapshot.artifact,0);});}
+            for(ScanResults.Row row:snapshot.rows){SceneNode card=PanelStyle.card(runtime,n);text(card,labels[row.status.ordinal()]+" · 蓝图坐标 "+row.x+", "+row.y+", "+row.z);PanelStyle.pair(runtime,card,"部分",row.part);if(row.reason!=null&&!row.reason.isEmpty())text(card,row.reason);if(row.status.ordinal()==1&&row.material!=null){PanelStyle.pair(runtime,card,"物品需求",row.material.identity+" · damage "+row.material.damage);PanelStyle.pair(runtime,card,"需求数量",Long.toString(row.material.count));}else if(row.status.ordinal()==1)PanelStyle.text(runtime,card,"该结果没有物品需求标识（创造实例可不需要物品）",true);}
+            if(snapshot.rows.isEmpty())text(PanelStyle.card(runtime,n),"本次筛选没有结果行");
         }
         private boolean narrow(){return runtime.logicalBox().get().widthPx()<root.getFontSize()*35;}
         private String phase(InstanceFacts f){return f.phase==InstanceFacts.Phase.ADJUSTING?"调整阶段":"已固定";}
@@ -159,7 +213,7 @@ public final class ArchitectPanel {
         }
         private void overview(SceneNode n,Detail d){
             InstanceFacts f=d.facts;boolean idle=model.current()&&!model.waiting()&&d.operation==null;
-            button(n,"进入调整",idle&&f.phase==InstanceFacts.Phase.ADJUSTING,SceneButtonVariant.PRIMARY,()->{tab.set("adjust");model.begin(OperationKind.ADJUSTMENT);});
+            button(n,"进入调整",idle&&f.phase==InstanceFacts.Phase.ADJUSTING,SceneButtonVariant.PRIMARY,()->{selectTab("adjust");model.begin(OperationKind.ADJUSTMENT);});
             button(n,f.scan==InstanceFacts.Scan.RUNNING?"停止扫描…":f.scan==InstanceFacts.Scan.NOT_REQUESTED?"开始扫描…":"重新扫描…",idle&&f.scan!=InstanceFacts.Scan.STOPPING,()->model.prepare("scan"));
             PanelStyle.text(runtime,n,"首次扫描会固定内容与变换，此后无法再调整。关闭面板不会停止扫描。",true);
             if(d.operation!=null&&model.editing()==null)button(n,"结束当前查询到的本人编辑",model.current()&&!model.waiting(),model::abandonObserved);button(n,"取消实例…",model.current()&&!model.waiting(),SceneButtonVariant.DANGER,()->model.prepare("cancel"));
@@ -193,8 +247,8 @@ public final class ArchitectPanel {
         }
         @Override protected SceneNode getRoot(){return root;}
         @Override public void dispose(){
-            if(disposed)return;disposed=true;
-            try{model.close();}finally{
+            if(disposed)return;disposed=true;LOG.info("ui.close panel=instance admin={} instance={} tab={}",admin,model.selected(),tab.get());
+            try{stopMaterialsRequest();model.close();}finally{
                 try{hidePreview();}finally{if(mount!=null)mount.dispose();super.dispose();}
             }
         }

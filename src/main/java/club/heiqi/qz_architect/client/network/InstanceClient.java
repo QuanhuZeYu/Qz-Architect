@@ -12,6 +12,7 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.function.Consumer;
 import club.heiqi.qz_architect.core.instance.Adjustment;
+import club.heiqi.qz_architect.core.instance.ScanResults;
 import club.heiqi.qz_architect.core.instance.InstanceDirectory;
 import club.heiqi.qz_architect.core.instance.InstanceFacts;
 import club.heiqi.qz_architect.core.instance.InstanceWireCodec;
@@ -39,6 +40,7 @@ public final class InstanceClient {
     private final Map<UUID,Row> directory=new LinkedHashMap<>();
     private final Map<UUID,Detail> details=new LinkedHashMap<>();
     private final Map<UUID,Pending> pending=new LinkedHashMap<>();
+    private final Map<UUID,Consumer<ScanResults.Page>> scanCallbacks=new LinkedHashMap<>();
     private final Set<UUID> observed=new LinkedHashSet<>();
     private final Set<UUID> staleDetails=new HashSet<>(), refreshNeeded=new LinkedHashSet<>();
     private Assembly assembly;private long directorySequence;private String refreshError;
@@ -73,13 +75,26 @@ public final class InstanceClient {
     /** 由父连接生命周期在客户端宿主调用，不由回复自行建立连接。 */
     public void connected(){reset();connected=true;handshake();}
     public void disconnected(){reset();connected=false;changed.run();}
-    private void reset(){generation++;epoch=null;hello=null;directoryVersion=-1;directory.clear();details.clear();pending.clear();observed.clear();staleDetails.clear();refreshNeeded.clear();assembly=null;directorySequence=0;refreshError=null;cancelledBegins.clear();}
+    private void reset(){generation++;epoch=null;hello=null;directoryVersion=-1;directory.clear();details.clear();pending.clear();scanCallbacks.clear();observed.clear();staleDetails.clear();refreshNeeded.clear();assembly=null;directorySequence=0;refreshError=null;cancelledBegins.clear();}
     /** 服务端还在恢复时，用户再次显式查询可重发只读握手；不恢复任何修改。 */
     public UUID handshake(){
         if(!connected)throw new IllegalStateException("连接已结束");
         if(hello!=null&&pending.containsKey(hello))return hello;
         UUID request=UUID.randomUUID();hello=request;
         send(new Request(Action.HELLO,UUID.randomUUID(),request,null,null,0,0,0,0,null,null,null,null,0,null));return request;
+    }
+    /** 返回本轮完成账本，cursor为全部结果的绝对行序号；坐标是蓝图坐标。 */
+    public UUID scanResults(UUID instance,UUID artifact,long cursor,int filter,Consumer<ScanResults.Page> callback){
+        requireReady();Objects.requireNonNull(instance);Objects.requireNonNull(callback);ScanResults.filter(filter);
+        if(pending.size()>=MAX_PENDING)throw new IllegalStateException("当前等待回复已满");
+        UUID request=UUID.randomUUID();Row row=directory.get(instance);long revision=row==null?0:row.revision;
+        Request message=new Request(Action.SCAN_RESULTS,epoch,request,instance,null,revision,0,0,0,null,null,null,null,0,null,artifact,cursor,filter);
+        scanCallbacks.put(request,callback);try{send(message);}catch(RuntimeException failure){scanCallbacks.remove(request);pending.remove(request);throw failure;}return request;
+    }
+    /** 结束只读结果用途；不停止扫描、不取消已接管的业务操作。 */
+    public void detachScanResults(UUID request){
+        Consumer<ScanResults.Page> callback=scanCallbacks.remove(request);Pending prior=pending.remove(request);
+        if(callback!=null&&prior!=null&&ready())sender.accept(new Request(Action.CANCEL_RESULTS,epoch,UUID.randomUUID(),null,request,0,0,0,0,null,null,null,null,0,null));
     }
     public UUID queryDirectory(){if(!ready())return handshake();return request(Action.DIRECTORY,null,null,0,0,0,0,null,null,null,null,0,null);}
     public UUID queryDetail(UUID id){
@@ -136,6 +151,16 @@ public final class InstanceClient {
             receiveDirectory(reply);changed.run();return;
         }
         if(p==null)return;
+        if(p.request.action==Action.SCAN_RESULTS){
+            pending.remove(reply.request);Consumer<ScanResults.Page> callback=scanCallbacks.remove(reply.request);
+            if(callback==null)return;
+            Row current=directory.get(p.request.instance);
+            if(current==null){callback.accept(ScanResults.unavailable(p.request.instance,null,ScanResults.Availability.NOT_FOUND,p.request.cursor,"实例已移除"));return;}
+            ScanResults.Page page=reply.kind==Kind.SCAN_RESULTS?reply.scanResults:ScanResults.unavailable(p.request.instance,p.request.artifact,ScanResults.Availability.FAILED,p.request.cursor,reply.message==null?"扫描结果取得失败":reply.message);
+            if(!p.request.instance.equals(page.instance))return;
+            if(current.revision!=p.request.revision)page=ScanResults.unavailable(p.request.instance,page.artifact,ScanResults.Availability.STALE,p.request.cursor,"实例事实已更新，请刷新详情后重新查询");
+            callback.accept(page);return;
+        }
         if(reply.kind==Kind.ACCEPTED){p.creationToken=reply.token;changed.run();return;}
         pending.remove(reply.request);
         if(p.request.action==Action.DIRECTORY&&assembly!=null&&Objects.equals(assembly.first.request,reply.request))assembly=null;
@@ -213,6 +238,7 @@ public final class InstanceClient {
         }
     }
     private void clearInstancePending(UUID id){
+        for(Pending p:new ArrayList<>(pending.values()))if(id.equals(p.request.instance)&&p.request.action==Action.SCAN_RESULTS)detachScanResults(p.request.request);
         pending.values().removeIf(p->id.equals(p.request.instance));cancelledBegins.retainAll(pending.keySet());
         staleDetails.remove(id);refreshNeeded.remove(id);
     }
