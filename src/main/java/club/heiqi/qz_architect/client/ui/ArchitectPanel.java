@@ -68,6 +68,8 @@ public final class ArchitectPanel {
         private final Signal<String> tab=Signal.create("overview"),search=Signal.create("");
         private final boolean admin;
         private final Signal<String> dx=Signal.create("0"),dy=Signal.create("0"),dz=Signal.create("0");
+        private final Signal<String> anchorX=Signal.create("0"),anchorY=Signal.create("0"),anchorZ=Signal.create("0");
+        private UUID anchorOperation;
         private final Signal<String> opacity=Signal.create("0.5");
         private final Signal<InstanceFacts.Display> display=Signal.create(InstanceFacts.Display.TERRAIN);
         private final Signal<SpatialTransform.Frame> frame=Signal.create(SpatialTransform.Frame.WORLD);
@@ -108,7 +110,19 @@ public final class ArchitectPanel {
         }
         private void changed(){
             if(disposed)return;
-            invalidateMaterials();syncPreview();pulse.set(pulse.get()+1);
+            syncAnchorInputs();invalidateMaterials();syncPreview();pulse.set(pulse.get()+1);
+        }
+        private void syncAnchorInputs(){
+            if(model.editing()!=OperationKind.ADJUSTMENT){anchorOperation=null;return;}
+            if(!model.qualified()||model.trial()==null)return;
+            UUID operation=model.detail().operation.id;
+            // 只有本面板匹配 BEGIN 后的资格可初始化；同一 token 的查询、切页与刷新保留输入。
+            if(!operation.equals(anchorOperation)){anchorOperation=operation;fillAnchorInputs(model.trial());}
+        }
+        private void fillAnchorInputs(SpatialTransform transform){
+            anchorX.set(Long.toString(transform.anchor(SpatialTransform.Axis.X)));
+            anchorY.set(Long.toString(transform.anchor(SpatialTransform.Axis.Y)));
+            anchorZ.set(Long.toString(transform.anchor(SpatialTransform.Axis.Z)));
         }
         private void hidePreview(){
             if(preview!=null){UUID old=preview;preview=null;client.hideInstancePreview(old);}
@@ -296,11 +310,15 @@ public final class ArchitectPanel {
         }
         private void adjust(SceneNode n){
             boolean enabled=model.qualified()&&!model.waiting();SceneNode trial=PanelStyle.card(runtime,n);text(trial,"本次试调 · "+model.intentCount()+" 步");PanelStyle.pair(runtime,trial,"锚点",InstancePanelController.position(model.trial()));text(trial,"方向 "+Arrays.toString(model.trial().basis()));
-            SceneNode move=PanelStyle.card(runtime,n);text(move,"平移参照系");SceneNode frames=PanelStyle.row(move);for(SpatialTransform.Frame value:SpatialTransform.Frame.values())button(PanelStyle.cell(frames),value==SpatialTransform.Frame.WORLD?"世界":"蓝图局部",enabled,frame.get()==value?SceneButtonVariant.PRIMARY:SceneButtonVariant.STANDARD,()->{frame.set(value);pulse.set(pulse.get()+1);});
+            SceneNode position=PanelStyle.card(runtime,n);text(position,"移动到 · 世界锚点");
+            SceneNode anchor=PanelStyle.row(position);input(PanelStyle.cell(anchor),"X",anchorX,true,20);input(PanelStyle.cell(anchor),"Y",anchorY,true,20);input(PanelStyle.cell(anchor),"Z",anchorZ,true,20);
+            button(position,"移动到",enabled,()->model.append(Adjustment.move(Long.parseLong(anchorX.get()),Long.parseLong(anchorY.get()),Long.parseLong(anchorZ.get()))));
+            PanelStyle.text(runtime,position,"指定锚点的世界位置，独立于下方位移参照系；提交前仅本人预览。",true);
+            SceneNode move=PanelStyle.card(runtime,n);text(move,"位移 · 平移参照系");SceneNode frames=PanelStyle.row(move);for(SpatialTransform.Frame value:SpatialTransform.Frame.values())button(PanelStyle.cell(frames),value==SpatialTransform.Frame.WORLD?"世界":"蓝图局部",enabled,frame.get()==value?SceneButtonVariant.PRIMARY:SceneButtonVariant.STANDARD,()->{frame.set(value);pulse.set(pulse.get()+1);});
             SceneNode xyz=PanelStyle.row(move);input(PanelStyle.cell(xyz),"X",dx,true,20);input(PanelStyle.cell(xyz),"Y",dy,true,20);input(PanelStyle.cell(xyz),"Z",dz,true,20);
             button(move,"加入平移",enabled,()->model.append(Adjustment.translate(Long.parseLong(dx.get()),Long.parseLong(dy.get()),Long.parseLong(dz.get()),frame.get())));
             SceneNode rotation=PanelStyle.card(runtime,n);text(rotation,"旋转 · 绕选定轴每次 90°");for(SpatialTransform.Axis axis:SpatialTransform.Axis.values()){SceneNode row=PanelStyle.row(rotation);text(PanelStyle.cell(row).setFlexGrow(20),axis.toString());button(PanelStyle.cell(row).setFlexGrow(38),"↻ +90°",enabled,()->model.append(Adjustment.rotate(axis,1,frame.get())));button(PanelStyle.cell(row).setFlexGrow(38),"↺ −90°",enabled,()->model.append(Adjustment.rotate(axis,-1,frame.get())));}
-            SceneNode mirror=PanelStyle.card(runtime,n);text(mirror,"镜像 · 参照平面");SceneNode axes=PanelStyle.row(mirror);for(SpatialTransform.Axis axis:SpatialTransform.Axis.values())button(PanelStyle.cell(axes),axis==SpatialTransform.Axis.X?"YZ":axis==SpatialTransform.Axis.Y?"XZ":"XY",enabled,()->model.append(Adjustment.mirror(axis,frame.get())));button(n,"重置本次试调",enabled,model::resetTrial);
+            SceneNode mirror=PanelStyle.card(runtime,n);text(mirror,"镜像 · 参照平面");SceneNode axes=PanelStyle.row(mirror);for(SpatialTransform.Axis axis:SpatialTransform.Axis.values())button(PanelStyle.cell(axes),axis==SpatialTransform.Axis.X?"YZ":axis==SpatialTransform.Axis.Y?"XZ":"XY",enabled,()->model.append(Adjustment.mirror(axis,frame.get())));button(n,"重置本次试调",enabled,()->{model.resetTrial();fillAnchorInputs(model.trial());});
         }
         private void showDisplay(SceneNode n){
             boolean enabled=model.qualified()&&!model.waiting();SceneNode modes=PanelStyle.card(runtime,n);text(modes,"渲染模式");for(InstanceFacts.Display mode:InstanceFacts.Display.values()){SceneNode option=PanelStyle.card(runtime,modes);button(option,mode==InstanceFacts.Display.TERRAIN?"地形":"逐方块",enabled,display.get()==mode?SceneButtonVariant.PRIMARY:SceneButtonVariant.STANDARD,()->{display.set(mode);changed();});PanelStyle.text(runtime,option,mode==InstanceFacts.Display.TERRAIN?"剔除内部不可见面，显示完整目标。":"取消相邻面剔除，扫描后隐藏已完成内容。",true);}

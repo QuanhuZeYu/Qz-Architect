@@ -75,7 +75,8 @@ public final class InstancePanelController implements AutoCloseable {
             clearEdit();beginRequest=null;mutation=null;controlRequest=null;controlQuery=null;controlQueried=false;materialMutation=null;materialUnknown=false;confirmation=null;message="连接已变化，请查询当前事实；旧交互已结束";
         }
         connectionEpoch=client.epoch();
-        if(selected!=null&&!client.directory().containsKey(selected)){selected=null;controlRequest=null;controlQuery=null;clearEdit();confirmation=null;materialMutation=null;materialUnknown=false;needsForce=false;}
+        // 发送只读请求也会同步触发 changed；未收到完整目录前，缺行不等于服务端已删除目标。
+        if(selected!=null&&!client.directoryUpdating()&&!client.directory().containsKey(selected)){LOG.info("ui.selection_removed instance={} directoryVersion={}",selected,client.version());selected=null;controlRequest=null;controlQuery=null;clearEdit();confirmation=null;materialMutation=null;materialUnknown=false;needsForce=false;}
         Detail d=detail();
         if(controlQueried&&(!current()||d.facts.revision!=controlQueriedRevision))controlQueried=false;
         if(materialQueried&&(!current()||d.facts.revision!=materialQueriedRevision))materialQueried=false;

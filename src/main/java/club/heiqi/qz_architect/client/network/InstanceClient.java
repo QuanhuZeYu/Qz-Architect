@@ -55,7 +55,7 @@ public final class InstanceClient {
     private Consumer<Reply> resultListener=reply -> {};
     private Runnable changed=()->{};
     private volatile long generation;
-    private boolean connected;private UUID epoch,hello;private long directoryVersion=-1;
+    private boolean connected,directoryKnown;private UUID epoch,hello;private long directoryVersion=-1;
     public InstanceClient(InstanceNetwork network,Consumer<Runnable> clientHostMailbox){
         this(Objects.requireNonNull(network)::sendRequest,clientHostMailbox);
         network.clientReceiver(this::receive);
@@ -69,7 +69,12 @@ public final class InstanceClient {
     public boolean ready(){return connected&&epoch!=null;}
     public UUID epoch(){return epoch;}
     public long version(){return directoryVersion;}
-    public boolean directoryUpdating(){return ready()&&(directoryVersion<0||assembly!=null);}
+    public boolean directoryUpdating(){
+        if(!ready())return true;
+        if(!directoryKnown||assembly!=null)return true;
+        for(Pending request:pending.values())if(request.request.action==Action.DIRECTORY)return true;
+        return false;
+    }
     public String refreshError(){return refreshError;}
     public Map<UUID,Row> directory(){return Collections.unmodifiableMap(new LinkedHashMap<>(directory));}
     public Detail detail(UUID id){return details.get(id);}
@@ -78,7 +83,7 @@ public final class InstanceClient {
     /** 由父连接生命周期在客户端宿主调用，不由回复自行建立连接。 */
     public void connected(){reset();connected=true;handshake();}
     public void disconnected(){reset();connected=false;changed.run();}
-    private void reset(){generation++;epoch=null;hello=null;directoryVersion=-1;directory.clear();details.clear();pending.clear();scanCallbacks.clear();materialPages.clear();materialActions.clear();observed.clear();staleDetails.clear();refreshNeeded.clear();assembly=null;directorySequence=0;refreshError=null;cancelledBegins.clear();}
+    private void reset(){generation++;epoch=null;hello=null;directoryVersion=-1;directoryKnown=false;directory.clear();details.clear();pending.clear();scanCallbacks.clear();materialPages.clear();materialActions.clear();observed.clear();staleDetails.clear();refreshNeeded.clear();assembly=null;directorySequence=0;refreshError=null;cancelledBegins.clear();}
     /** 服务端还在恢复时，用户再次显式查询可重发只读握手；不恢复任何修改。 */
     public UUID handshake(){
         if(!connected)throw new IllegalStateException("连接已结束");
@@ -117,7 +122,12 @@ public final class InstanceClient {
         requireReady();for(Pending p:pending.values())if(p.request.action==Action.DETAIL&&Objects.equals(p.request.instance,id)&&!p.unconfirmed)return p.request.request;
         return request(Action.DETAIL,id,null,0,0,0,0,null,null,null,null,0,null);
     }
-    public UUID observe(UUID id){observed.add(Objects.requireNonNull(id));return queryDetail(id);}
+    public UUID observe(UUID id){
+        observed.add(Objects.requireNonNull(id));
+        // 点选目标来自服务端，但目录可能仍在握手或等待完整快照；保留观察需求，快照安装后只读取得详情。
+        if(directoryUpdating()){refreshNeeded.add(id);return null;}
+        return queryDetail(id);
+    }
     public void unobserve(UUID id){observed.remove(id);details.remove(id);staleDetails.remove(id);refreshNeeded.remove(id);changed.run();}
     public UUID create(BlueprintIdentity content,long x,long y,long z,InstanceFacts.Type type){return request(Action.CREATE,null,null,0,x,y,z,content,type,null,null,0,null);}
     public UUID begin(UUID id,long revision,InstanceDirectory.OperationKind kind){return request(Action.BEGIN,id,null,revision,0,0,0,null,null,kind,null,0,null);}
@@ -208,8 +218,8 @@ public final class InstanceClient {
                 UUID id=p.request.instance;directory.remove(id);details.remove(id);observed.remove(id);clearInstancePending(id);
             }else if(reply.detail!=null){
                 Detail d=reply.detail;Row row=directory.get(d.facts.id);Detail prior=details.get(d.facts.id);
-                // 迟到detail不能在新目录移除后重建实例，也不能覆盖已知更新的占用/变换。
-                if(row!=null&&d.facts.revision>=row.revision&&(prior==null||d.facts.revision>=prior.facts.revision)){
+                // 成功 CREATE 是新实例的权威事实，可先于广播目录到达；普通迟到详情仍不得复活已移除实例。
+                if((row!=null&&d.facts.revision>=row.revision||p.request.action==Action.CREATE&&reply.code==InstanceDirectory.Code.OK)&&(prior==null||d.facts.revision>=prior.facts.revision)){
                     directory.put(d.facts.id,new Row(d.facts));if(observed.contains(d.facts.id)){details.put(d.facts.id,d);staleDetails.remove(d.facts.id);}
                 }
             }
@@ -220,14 +230,16 @@ public final class InstanceClient {
         drainRefresh();resultListener.accept(reply);changed.run();
     }
     private void receiveDirectory(Reply reply){
-        if(reply.version<directoryVersion||reply.sequence<directorySequence)return;
+        if(reply.version<directoryVersion||reply.sequence<directorySequence){
+            retireDirectory(reply.request);drainRefresh();return;
+        }
         if(reply.sequence>directorySequence){
             directorySequence=reply.sequence;assembly=new Assembly(reply);
-        }else if(assembly==null||!assembly.first.snapshot.equals(reply.snapshot))return;
+        }else if(assembly==null||!assembly.first.snapshot.equals(reply.snapshot)){retireDirectory(reply.request);drainRefresh();return;}
         Reply first=assembly.first;
         if(first.version!=reply.version||first.partCount!=reply.partCount
             ||!Objects.equals(first.request,reply.request)||!Objects.equals(first.changed,reply.changed)){
-            refreshError="目录分片身份矛盾，请显式重新查询";assembly=null;return;
+            refreshError="目录分片身份矛盾，请显式重新查询";retireDirectory(first.request);retireDirectory(reply.request);assembly=null;return;
         }
         if(assembly.parts.containsKey(reply.partIndex))return;
         assembly.parts.put(reply.partIndex,reply.rows);
@@ -238,14 +250,20 @@ public final class InstanceClient {
         if(assembly.parts.size()!=reply.partCount)return;
         Map<UUID,Row> complete=new LinkedHashMap<>();
         for(int index=0;index<reply.partCount;index++)for(Row row:assembly.parts.get(index)){
-            if(complete.put(row.id,row)!=null){refreshError="目录分片含重复实例，请显式重新查询";assembly=null;return;}
+            if(complete.put(row.id,row)!=null){refreshError="目录分片含重复实例，请显式重新查询";retireDirectory(first.request);assembly=null;return;}
         }
         assembly=null;
-        if(first.request!=null)pending.remove(first.request);
+        // 新权威完整快照已满足只读目录用途，退休被取代的旧查询，避免它永久阻塞详情。
+        pending.values().removeIf(p->p.request.action==Action.DIRECTORY);
         applyDirectory(complete,reply.version);drainRefresh();
     }
+    private void retireDirectory(UUID request){
+        Pending waiting=pending.get(request);
+        if(waiting!=null&&waiting.request.action==Action.DIRECTORY)pending.remove(request);
+        if(assembly!=null&&Objects.equals(assembly.first.request,request))assembly=null;
+    }
     private void applyDirectory(Map<UUID,Row> complete,long version){
-        if(version<directoryVersion)return;directoryVersion=version;
+        if(version<directoryVersion)return;directoryVersion=version;directoryKnown=true;
         Set<UUID> previous=new HashSet<>(directory.keySet());directory.clear();directory.putAll(complete);
         previous.removeAll(directory.keySet());for(UUID id:previous){details.remove(id);observed.remove(id);clearInstancePending(id);}
         details.keySet().retainAll(directory.keySet());
@@ -254,7 +272,7 @@ public final class InstanceClient {
     }
     /** 自动只读刷新受当前等待槽限制；满槽只保留需求，回复释放槽后继续。 */
     private void drainRefresh(){
-        if(!ready()||assembly!=null)return;
+        if(directoryUpdating())return;
         for(UUID id:new ArrayList<>(refreshNeeded)){
             if(pending.size()>=MAX_PENDING)break;
             if(!observed.contains(id)||!directory.containsKey(id)){refreshNeeded.remove(id);continue;}
