@@ -65,6 +65,58 @@ public final class ForgeMaterialsService {
             return result(id,moved==amount?Materials.Code.OK:Materials.Code.PARTIAL,moved,amount,"已按实际数量转移；随正常存档保存");
         }catch(IOException|RuntimeException failure){if(started)service.changedMaterials(id);ServerRuntime.LOG.error("materials action_failure instance="+id+" action="+(deposit?"deposit":"withdraw")+" elapsed_ms="+(System.nanoTime()-start)/1000000,failure);return result(id,started?Materials.Code.UNKNOWN:Materials.Code.INVALID,moved,amount,started?"结果未确认，请查询库存与真实背包，不要自动重试":"物品或数量校验失败，尚未转移");}
     }
+    public void autoDeposit(UUID id,InstanceDirectory.Actor actor,EntityPlayerMP player,UUID request,long factsRevision,long containerRevision,UUID connection,AtomicBoolean active,java.util.function.BooleanSupplier live,Runnable finished,Consumer<Materials.Result> reply){
+        if(closed||!service.ready())throw new IllegalStateException("材料服务未就绪");
+        InstanceDirectory.Result access=service.model().materialAccess(id,actor,factsRevision);if(!access.success()){reply.accept(result(id,Materials.Code.OCCUPIED,0,0,access.message));return;}
+        if(reading.contains(connection)||reading.size()>=128)throw new IllegalStateException("该连接材料读取尚未收尾或后台查询已满");
+        final InstanceFacts facts=access.detail.facts;final MaterialContainer container=inventory(id);if(container.revision()!=containerRevision){reply.accept(result(id,Materials.Code.STALE,0,0,"库存已变化，请刷新"));return;}
+        final club.heiqi.qz_architect.core.construction.BuildJob job=service.constructionJob(id);
+        final boolean running=job!=null&&job.state()==club.heiqi.qz_architect.core.construction.BuildJob.State.RUNNING;
+        final Path path=running?job.path():service.completedScan(id);final long boundary=running?job.boundary():-1;
+        final long cells=running?job.cells():0;final long[] counts=running?job.counts():null;
+        final club.heiqi.qz_architect.core.construction.RoundProgress progressOwner=service.constructionProgress(id);
+        final club.heiqi.qz_architect.core.construction.RoundProgress.Snapshot progress=progressOwner==null?null:progressOwner.snapshot();
+        if(path==null||facts.round==null||facts.scan!=InstanceFacts.Scan.COMPLETE&&boundary<=0){reply.accept(result(id,Materials.Code.INVALID,0,0,"当前扫描需求未知，请刷新；尚未投入"));return;}
+        final int slots=player.inventory.mainInventory.length;if(slots>Materials.MAX_SOURCES)throw new IllegalStateException("背包来源超限");
+        final MaterialContainer.Key[] keys=new MaterialContainer.Key[slots];final int[] sizes=new int[slots];final java.util.Set<String> wanted=new java.util.LinkedHashSet<>();
+        try{for(int slot=0;slot<slots;slot++){ItemStack stack=player.inventory.mainInventory[slot];if(stack!=null){keys[slot]=key(stack);sizes[slot]=stack.stackSize;wanted.add(keys[slot].key);}}}catch(IOException failure){throw new IllegalStateException("背包来源读取失败",failure);}
+        final long startedAt=System.nanoTime();reading.add(connection);ServerRuntime.LOG.info("materials auto_accept request={} instance={} round={} keys={}",request,id,facts.round,wanted.size());
+        try{service.worker().execute(()->{
+            Map<String,Long> needs=null;Exception error=null;
+            try{needs=club.heiqi.qz_architect.storage.construction.MaterialSummaryReader.needs(path,facts,wanted,material->new MaterialContainer.Key(ForgeMaterialItems.key(material.identity,material.damage,null),material.identity,material.damage,null),active::get,progress,boundary,progress==null?0:progress.rows,cells,counts);}catch(IOException|RuntimeException failure){error=failure;}
+            final Map<String,Long> frozenNeeds=needs;final Exception failure=error;
+            service.hostMailbox().accept(()->{
+                reading.remove(connection);finished.run();if(closed||!service.ready()||!active.get()||!live.getAsBoolean())return;
+                Materials.Result outcome;
+                if(failure!=null){ServerRuntime.LOG.warn("materials auto_needs_failed request="+request+" instance="+id,failure);outcome=result(id,Materials.Code.INVALID,0,0,"需求校验失败，尚未投入；请刷新");}
+                else outcome=settleAuto(id,player,facts,containerRevision,path,job,boundary,cells,counts,progress,keys,sizes,frozenNeeds);
+                ServerRuntime.LOG.info("materials auto_result request={} instance={} round={} keys={} moved={} outcome={} elapsedMs={}",request,id,facts.round,wanted.size(),outcome.actualMoved,outcome.code,(System.nanoTime()-startedAt)/1000000);reply.accept(outcome);
+            });
+        });}catch(RuntimeException failure){reading.remove(connection);throw failure;}
+    }
+    private Materials.Result settleAuto(UUID id,EntityPlayerMP player,InstanceFacts facts,long revision,Path path,club.heiqi.qz_architect.core.construction.BuildJob job,long boundary,long cells,long[] counts,club.heiqi.qz_architect.core.construction.RoundProgress.Snapshot progress,MaterialContainer.Key[] keys,int[] sizes,Map<String,Long> needs){
+        long moved=0,planned=0;boolean started=false;
+        try{
+            InstanceDirectory.Actor currentActor=service.actor(player);InstanceDirectory.Result access=service.model().materialAccess(id,currentActor,facts.revision);
+            if(!access.success())return result(id,Materials.Code.STALE,0,0,"权限、建造锁或实例事实已变化，尚未投入");
+            InstanceFacts now=access.detail.facts;MaterialContainer container=inventory(id);club.heiqi.qz_architect.core.construction.BuildJob currentJob=service.constructionJob(id);
+            boolean running=currentJob!=null&&currentJob.state()==club.heiqi.qz_architect.core.construction.BuildJob.State.RUNNING;
+            Path currentPath=running?currentJob.path():service.completedScan(id);long currentBoundary=running?currentJob.boundary():-1;
+            club.heiqi.qz_architect.core.construction.RoundProgress owner=service.constructionProgress(id);club.heiqi.qz_architect.core.construction.RoundProgress.Snapshot currentProgress=owner==null?null:owner.snapshot();
+            if(container.revision()!=revision||!java.util.Objects.equals(now.round,facts.round)||!java.util.Objects.equals(path,currentPath)||currentBoundary!=boundary||currentJob!=job||running&&(currentJob.cells()!=cells||!java.util.Arrays.equals(currentJob.counts(),counts))||(progress==null)!=(currentProgress==null)||progress!=null&&(currentProgress.revision!=progress.revision||!currentProgress.round.equals(progress.round)))return result(id,Materials.Code.STALE,0,0,"扫描轮次、完成记录或库存已变化，尚未投入");
+            if(player.inventory.mainInventory.length!=keys.length)return result(id,Materials.Code.STALE,0,0,"背包来源已变化，尚未投入");
+            for(int slot=0;slot<keys.length;slot++){ItemStack stack=player.inventory.mainInventory[slot];if(keys[slot]==null){if(stack!=null)return result(id,Materials.Code.STALE,0,0,"背包来源已变化，尚未投入");}else if(stack==null||stack.stackSize!=sizes[slot]||!sameKey(keys[slot],key(stack)))return result(id,Materials.Code.STALE,0,0,"背包来源已变化，尚未投入");}
+            Map<String,Long> remaining=new LinkedHashMap<>(),additions=new LinkedHashMap<>();Map<String,MaterialContainer.Key> items=new LinkedHashMap<>();int[] removals=new int[keys.length];
+            for(Map.Entry<String,Long> need:needs.entrySet()){MaterialContainer.Entry stock=container.entry(need.getKey());long stored=stock==null?0:stock.count;remaining.put(need.getKey(),need.getValue()>stored?Math.subtractExact(need.getValue(),stored):0L);}
+            for(int slot=0;slot<keys.length;slot++)if(keys[slot]!=null&&sizes[slot]>0){String exact=keys[slot].key;long left=remaining.getOrDefault(exact,0L);int count=(int)Math.min(left,sizes[slot]);if(count==0)continue;removals[slot]=count;remaining.put(exact,Math.subtractExact(left,count));additions.put(exact,Math.addExact(additions.getOrDefault(exact,0L),count));items.put(exact,keys[slot]);planned=Math.addExact(planned,count);}
+            for(Map.Entry<String,Long> addition:additions.entrySet())container.checkAdd(items.get(addition.getKey()),addition.getValue());Math.addExact(container.revision(),additions.size());Math.incrementExact(now.revision);
+            if(planned==0)return result(id,Materials.Code.OK,0,0,"当前背包没有可按缺额投入的物品");
+            started=true;for(int slot=0;slot<removals.length;slot++)if(removals[slot]>0){ItemStack stack=player.inventory.mainInventory[slot];stack.stackSize-=removals[slot];if(stack.stackSize==0)player.inventory.mainInventory[slot]=null;}
+            for(Map.Entry<String,Long> addition:additions.entrySet()){container.add(items.get(addition.getKey()),addition.getValue());moved=Math.addExact(moved,addition.getValue());}
+            player.inventory.markDirty();player.inventoryContainer.detectAndSendChanges();service.changedMaterials(id);return result(id,Materials.Code.OK,moved,planned,"已按当前缺额投入背包材料；随正常存档保存");
+        }catch(IOException|RuntimeException failure){if(started)service.changedMaterials(id);ServerRuntime.LOG.error("materials auto_settlement_failed instance="+id,failure);return result(id,started?Materials.Code.UNKNOWN:Materials.Code.INVALID,moved,planned,started?"结果未确认，请查询真实背包与库存；不会自动重试":"物品或数量校验失败，尚未投入");}
+    }
+    private static boolean sameKey(MaterialContainer.Key a,MaterialContainer.Key b){return a.key.equals(b.key)&&a.identity.equals(b.identity)&&a.damage==b.damage&&java.util.Arrays.equals(a.tag(),b.tag());}
     private Materials.Result result(UUID id,Materials.Code code,long moved,long requested,String message){InstanceDirectory.Detail detail=service.detail(id);return new Materials.Result(id,code,moved,requested,detail==null?0:inventory(id).revision(),message);}
     public InstanceDirectory.Result cancel(UUID id,InstanceDirectory.Actor actor,UUID operation,long revision,boolean administrator,boolean force,EntityPlayerMP player){
         if(schedule==null||player==null)return new InstanceDirectory.Result(InstanceDirectory.Code.OCCUPIED,"取消收尾尚未就绪",service.detail(id));InstanceDirectory.Result accepted=service.model().startDeletion(id,actor,operation,revision,administrator);if(accepted.code!=InstanceDirectory.Code.ACCEPTED)return accepted;

@@ -122,6 +122,7 @@ public final class InstancePanelController implements AutoCloseable {
     public boolean dangerousConfirmation(){return confirmation!=null&&!confirmation.action.equals("scan");}
     public String confirmationLabel(){return confirmation==null?"确认操作":confirmation.action.equals("buildOn")?"确认开启建造":confirmation.action.equals("buildOff")?"确认关闭建造":confirmation.action.equals("config")?"确认修改配置":confirmation.action.equals("admin")?"确认删除":confirmation.action.equals("force")?"确认强制取消":confirmation.action.equals("cancel")?"确认取消":"确认扫描操作";}
     public boolean materialWaiting(){return materialMutation!=null;}
+    public void autoDeposit(Materials.Page page){requireMaterialPage(page);if(!page.needKnown)throw new IllegalStateException("当前需求尚未确认，请刷新材料");materialDescription="按缺额投入背包材料 · 实例 "+page.instance;submitMaterial("auto_deposit",page.instance,callback->client.autoDeposit(page.instance,page.factsRevision,page.containerRevision,callback),0);}
     public void deposit(Materials.Page page,Materials.Source source,long amount){
         requireMaterialPage(page);if(source==null||!page.sources.contains(source))throw new IllegalArgumentException("请重新选择已确认的背包物品");
         materialDescription="投入 · 实例 "+page.instance+" · 背包槽位 "+source.slot+" · "+source.name+" · 物品 "+source.identity+" · damage "+source.damage+" · 请求数量 "+amount;
@@ -137,12 +138,12 @@ public final class InstancePanelController implements AutoCloseable {
         if(detail().operation!=null)throw new IllegalStateException("当前实例有编辑占用，请先结束编辑");
     }
     private void submitMaterial(String action,UUID instance,java.util.function.Function<java.util.function.Consumer<Materials.Result>,UUID> send,long amount){
-        if(amount<1)throw new IllegalArgumentException("数量须为正整数");final UUID epoch=client.epoch();final long started=System.nanoTime();final long generation=++materialGeneration;materialUnknown=false;materialQueried=false;
+        if(action.equals("auto_deposit")?amount!=0:amount<1)throw new IllegalArgumentException("数量须为正整数");final UUID epoch=client.epoch();final long started=System.nanoTime();final long generation=++materialGeneration;materialUnknown=false;materialQueried=false;
         materialMutation=send.apply(reply->{
             if(generation!=materialGeneration||!sourceCurrent()||!Objects.equals(epoch,client.epoch())||!instance.equals(selected)||!instance.equals(reply.instance))return;
             materialUnknown=reply.code==Materials.Code.UNKNOWN;materialQueried=false;materialVersion++;
             if(!materialUnknown)materialMutation=null;
-            message=materialUnknown?materialDescription+" · 结果未确认，请刷新材料与背包事实；不自动重发":reply.message+" · 实际移动 "+reply.actualMoved+" / 请求 "+reply.requested;
+            message=materialUnknown?materialDescription+" · 结果未确认，请刷新材料与背包事实；不自动重发":reply.message+" · 实际移动 "+reply.actualMoved+(action.equals("auto_deposit")?" / 服务端计划 ":" / 请求 ")+reply.requested;
             LOG.info("ui.material_result instance={} action={} code={} actualMoved={} requested={} elapsedMs={}",instance,action,reply.code,reply.actualMoved,reply.requested,java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(System.nanoTime()-started));signal();
         });message=materialDescription+" · 等待服务端实际移动结果";LOG.info("ui.material_submit instance={} action={} request={} amount={}",instance,action,materialMutation,amount);signal();
     }

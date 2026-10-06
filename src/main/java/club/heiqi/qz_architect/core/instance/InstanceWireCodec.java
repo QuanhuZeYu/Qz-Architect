@@ -17,7 +17,7 @@ import club.heiqi.qz_architect.core.space.SpatialTransform;
 /** 当前连接的实例事实编码，不编码权限声明、历史回复或蓝图本体。 */
 public final class InstanceWireCodec {
     public static final int MAX_PACKET=1024*1024, MAX_ROWS=1024, MAX_INTENTS=64, MAX_TEXT=8192;
-    public enum Action { HELLO, DIRECTORY, DETAIL, CREATE, BEGIN, COMMIT, DISPLAY, ABANDON, SCAN, CANCEL, ADMIN_CONFIRM, CANCEL_CREATE, SCAN_RESULTS, CANCEL_RESULTS, MATERIALS, DEPOSIT, WITHDRAW, FORCE_CANCEL, BUILD, CONSTRUCTION_CONFIG }
+    public enum Action { HELLO, DIRECTORY, DETAIL, CREATE, BEGIN, COMMIT, DISPLAY, ABANDON, SCAN, CANCEL, ADMIN_CONFIRM, CANCEL_CREATE, SCAN_RESULTS, CANCEL_RESULTS, MATERIALS, DEPOSIT, WITHDRAW, FORCE_CANCEL, BUILD, CONSTRUCTION_CONFIG, AUTO_DEPOSIT }
     public enum Kind { WELCOME, DIRECTORY, RESULT, ERROR, ACCEPTED, SCAN_RESULTS, MATERIALS, MATERIAL_RESULT }
     public static final class Request {
         public boolean buildEnabled;public club.heiqi.qz_architect.core.construction.ConstructionConfig construction;
@@ -132,6 +132,7 @@ public final class InstanceWireCodec {
             case CANCEL_RESULTS:uuid(o,r.operation);break;
             case MATERIALS:uuid(o,r.instance);optional(o,r.artifact);text(o,r.keyCursor);text(o,r.query);break;
             case DEPOSIT:case WITHDRAW:uuid(o,r.instance);o.writeLong(r.revision);o.writeLong(r.containerRevision);o.writeInt(r.slot);text(o,r.materialKey);o.writeLong(r.amount);break;
+            case AUTO_DEPOSIT:if(r.instance==null||r.revision<=0||r.containerRevision<0)throw new IOException("自动投入请求版本无效");uuid(o,r.instance);o.writeLong(r.revision);o.writeLong(r.containerRevision);break;
             case BUILD:uuid(o,r.instance);o.writeLong(r.revision);o.writeBoolean(r.buildEnabled);break;
             case CONSTRUCTION_CONFIG:uuid(o,r.instance);o.writeLong(r.revision);config(o,r.construction);break;
             case FORCE_CANCEL:uuid(o,r.instance);o.writeLong(r.revision);break;
@@ -160,6 +161,7 @@ public final class InstanceWireCodec {
             case CANCEL_RESULTS:op=uuid(i);break;
             case MATERIALS:id=uuid(i);artifact=optional(i);keyCursor=text(i);query=text(i);break;
             case DEPOSIT:case WITHDRAW:id=uuid(i);rev=i.readLong();containerRevision=i.readLong();slot=i.readInt();materialKey=text(i);amount=i.readLong();break;
+            case AUTO_DEPOSIT:id=uuid(i);rev=i.readLong();containerRevision=i.readLong();if(rev<=0||containerRevision<0)throw new IOException("自动投入请求版本无效");break;
             case BUILD:id=uuid(i);rev=i.readLong();enabled=i.readBoolean();break;
             case CONSTRUCTION_CONFIG:id=uuid(i);rev=i.readLong();config=config(i);break;
             case FORCE_CANCEL:id=uuid(i);rev=i.readLong();break;

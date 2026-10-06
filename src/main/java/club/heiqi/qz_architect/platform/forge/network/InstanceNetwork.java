@@ -43,7 +43,7 @@ public final class InstanceNetwork {
     // 只保存当前真实连接的握手，不保存请求或旧回复。
     private final Map<EntityPlayerMP,Binding> bindings=new IdentityHashMap<>();
     private static final class Binding {
-        final ForgeInstanceService service;final UUID epoch;long sequence;UUID resultsRequest;AtomicBoolean resultsActive;
+        final ForgeInstanceService service;final UUID epoch;long sequence;UUID resultsRequest,autoRequest;AtomicBoolean resultsActive,autoActive;
         void cancelResults(){if(resultsActive!=null)resultsActive.set(false);resultsActive=null;resultsRequest=null;}
         Binding(ForgeInstanceService service,UUID epoch){this.service=service;this.epoch=epoch;}
     }
@@ -109,6 +109,12 @@ public final class InstanceNetwork {
                         if(!live(player,binding)||binding.resultsActive!=materialActive||!materialActive.get()||!submitted.actor(player).connection.equals(binding.epoch)){if(binding.resultsActive==materialActive)binding.cancelResults();return;}
                         binding.cancelResults();Reply reply=new Reply(Kind.MATERIALS,binding.epoch,r.request,submitted.version(),null,null,null,null,null,null);reply.materials=page;send(player,reply);
                     });}catch(RuntimeException failure){binding.cancelResults();throw failure;}return;
+                case AUTO_DEPOSIT:
+                    if(binding.resultsActive!=null||binding.autoActive!=null)throw new IllegalStateException("该连接材料读取尚未收尾");
+                    AtomicBoolean autoActive=new AtomicBoolean(true);binding.autoActive=autoActive;binding.autoRequest=r.request;
+                    // 已受理的材料修改独立于可取消的只读查询；关闭视图不撤回投入。
+                    Runnable finishAuto=()->{if(binding.autoActive==autoActive){binding.autoActive=null;binding.autoRequest=null;}};
+                    try{submitted.materials().autoDeposit(r.instance,actor,player,r.request,r.revision,r.containerRevision,binding.epoch,autoActive,()->live(player,binding)&&submitted.actor(player).connection.equals(binding.epoch),finishAuto,result->{finishAuto.run();if(live(player,binding))materialResult(player,binding,r,result);});}catch(RuntimeException failure){finishAuto.run();throw failure;}return;
                 case DEPOSIT:case WITHDRAW:
                     materialResult(player,binding,r,submitted.materials().transfer(r.instance,actor,player,r.revision,r.containerRevision,r.slot,r.materialKey,r.amount,r.action==Action.DEPOSIT));return;
                 case FORCE_CANCEL:
