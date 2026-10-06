@@ -17,9 +17,10 @@ import club.heiqi.qz_architect.core.space.SpatialTransform;
 /** 当前连接的实例事实编码，不编码权限声明、历史回复或蓝图本体。 */
 public final class InstanceWireCodec {
     public static final int MAX_PACKET=1024*1024, MAX_ROWS=1024, MAX_INTENTS=64, MAX_TEXT=8192;
-    public enum Action { HELLO, DIRECTORY, DETAIL, CREATE, BEGIN, COMMIT, DISPLAY, ABANDON, SCAN, CANCEL, ADMIN_CONFIRM, CANCEL_CREATE, SCAN_RESULTS, CANCEL_RESULTS, MATERIALS, DEPOSIT, WITHDRAW, FORCE_CANCEL }
+    public enum Action { HELLO, DIRECTORY, DETAIL, CREATE, BEGIN, COMMIT, DISPLAY, ABANDON, SCAN, CANCEL, ADMIN_CONFIRM, CANCEL_CREATE, SCAN_RESULTS, CANCEL_RESULTS, MATERIALS, DEPOSIT, WITHDRAW, FORCE_CANCEL, BUILD, CONSTRUCTION_CONFIG }
     public enum Kind { WELCOME, DIRECTORY, RESULT, ERROR, ACCEPTED, SCAN_RESULTS, MATERIALS, MATERIAL_RESULT }
     public static final class Request {
+        public boolean buildEnabled;public club.heiqi.qz_architect.core.construction.ConstructionConfig construction;
         public String materialKey="",keyCursor="",query="";public long amount,containerRevision;public int slot;
         public final Action action;
         public final UUID epoch, request, instance, operation;
@@ -131,6 +132,8 @@ public final class InstanceWireCodec {
             case CANCEL_RESULTS:uuid(o,r.operation);break;
             case MATERIALS:uuid(o,r.instance);optional(o,r.artifact);text(o,r.keyCursor);text(o,r.query);break;
             case DEPOSIT:case WITHDRAW:uuid(o,r.instance);o.writeLong(r.revision);o.writeLong(r.containerRevision);o.writeInt(r.slot);text(o,r.materialKey);o.writeLong(r.amount);break;
+            case BUILD:uuid(o,r.instance);o.writeLong(r.revision);o.writeBoolean(r.buildEnabled);break;
+            case CONSTRUCTION_CONFIG:uuid(o,r.instance);o.writeLong(r.revision);config(o,r.construction);break;
             case FORCE_CANCEL:uuid(o,r.instance);o.writeLong(r.revision);break;
             case CREATE:identity(o,r.content);o.writeByte(r.type.ordinal());o.writeLong(r.x);o.writeLong(r.y);o.writeLong(r.z);break;
             case BEGIN:uuid(o,r.instance);o.writeLong(r.revision);o.writeByte(r.operationKind.ordinal());break;
@@ -146,6 +149,7 @@ public final class InstanceWireCodec {
     public static Request decodeRequest(byte[] bytes)throws IOException {
         DataInputStream i=input(bytes);Action a=value(i,Action.values());UUID epoch=uuid(i),req=uuid(i),id=null,op=null;
         UUID artifact=null;long cursor=0;int filter=-1;
+        boolean enabled=false;club.heiqi.qz_architect.core.construction.ConstructionConfig config=null;
         long rev=0,x=0,y=0,z=0;BlueprintIdentity content=null;InstanceFacts.Type type=null;
         InstanceDirectory.OperationKind operationKind=null;InstanceFacts.Display display=null;float opacity=0;List<Adjustment> ordered=new ArrayList<>();
         String materialKey="",keyCursor="",query="";long amount=0,containerRevision=0;int slot=0;
@@ -156,6 +160,8 @@ public final class InstanceWireCodec {
             case CANCEL_RESULTS:op=uuid(i);break;
             case MATERIALS:id=uuid(i);artifact=optional(i);keyCursor=text(i);query=text(i);break;
             case DEPOSIT:case WITHDRAW:id=uuid(i);rev=i.readLong();containerRevision=i.readLong();slot=i.readInt();materialKey=text(i);amount=i.readLong();break;
+            case BUILD:id=uuid(i);rev=i.readLong();enabled=i.readBoolean();break;
+            case CONSTRUCTION_CONFIG:id=uuid(i);rev=i.readLong();config=config(i);break;
             case FORCE_CANCEL:id=uuid(i);rev=i.readLong();break;
             case CREATE:content=identity(i);type=value(i,InstanceFacts.Type.values());x=i.readLong();y=i.readLong();z=i.readLong();break;
             case BEGIN:id=uuid(i);rev=i.readLong();operationKind=value(i,InstanceDirectory.OperationKind.values());break;
@@ -167,7 +173,7 @@ public final class InstanceWireCodec {
             case CANCEL_CREATE:op=uuid(i);break;
             default:throw new IOException("未知实例动作");
         }
-        end(i);Request decoded=new Request(a,epoch,req,id,op,rev,x,y,z,content,type,operationKind,display,opacity,ordered,artifact,cursor,filter);decoded.materialKey=materialKey;decoded.keyCursor=keyCursor;decoded.query=query;decoded.amount=amount;decoded.containerRevision=containerRevision;decoded.slot=slot;return decoded;
+        end(i);Request decoded=new Request(a,epoch,req,id,op,rev,x,y,z,content,type,operationKind,display,opacity,ordered,artifact,cursor,filter);decoded.materialKey=materialKey;decoded.keyCursor=keyCursor;decoded.query=query;decoded.amount=amount;decoded.containerRevision=containerRevision;decoded.slot=slot;decoded.buildEnabled=enabled;decoded.construction=config;return decoded;
     }
     public static byte[] encodeReply(Reply r)throws IOException{byte[] encoded=encode(o->{
         o.writeByte(r.kind.ordinal());uuid(o,r.epoch);optional(o,r.request);o.writeLong(r.version);optional(o,r.changed);optional(o,r.token);
@@ -197,6 +203,7 @@ public final class InstanceWireCodec {
         o.writeByte(f.type.ordinal());o.writeByte(f.phase.ordinal());o.writeByte(f.scan.ordinal());
         for(SpatialTransform.Axis a:SpatialTransform.Axis.values())o.writeLong(f.transform.anchor(a));for(int b:f.transform.basis())o.writeByte(b);
         o.writeByte(f.display.ordinal());o.writeInt(Float.floatToRawIntBits(f.opacity));text(o,f.contentProblem);
+        config(o,f.construction);o.writeBoolean(f.buildOn);o.writeBoolean(f.buildStopping);o.writeBoolean(f.containerLocked);optional(o,f.round);o.writeLong(f.resultRevision);o.writeLong(f.discoveredRows);o.writeLong(f.completedRows);text(o,f.buildProblem);
         o.writeBoolean(d.hasItems);o.writeBoolean(d.operation!=null);if(d.operation!=null){Occupation p=d.operation;uuid(o,p.id);uuid(o,p.player);uuid(o,p.connection);o.writeLong(p.revision);o.writeByte(p.kind.ordinal());}
     }
     private static Detail detail(DataInputStream i)throws IOException{
@@ -204,9 +211,12 @@ public final class InstanceWireCodec {
         InstanceFacts.Type type=value(i,InstanceFacts.Type.values());InstanceFacts.Phase phase=value(i,InstanceFacts.Phase.values());InstanceFacts.Scan scan=value(i,InstanceFacts.Scan.values());
         long x=i.readLong(),y=i.readLong(),z=i.readLong();int[] basis={i.readByte(),i.readByte(),i.readByte()};
         SpatialTransform transform=SpatialTransform.restore(sx,sy,sz,x,y,z,basis);InstanceFacts.Display display=value(i,InstanceFacts.Display.values());float alpha=Float.intBitsToFloat(i.readInt());String problem=text(i);
-        InstanceFacts f=new InstanceFacts(id,owner,content,dim,sx,sy,sz,rev,type,phase,scan,transform,display,alpha,problem);
+        club.heiqi.qz_architect.core.construction.ConstructionConfig config=config(i);boolean enabled=i.readBoolean(),stopping=i.readBoolean(),locked=i.readBoolean();UUID round=optional(i);long resultRevision=i.readLong(),rows=i.readLong(),completed=i.readLong();String buildProblem=text(i);
+        InstanceFacts f=new InstanceFacts(id,owner,content,dim,sx,sy,sz,rev,type,phase,scan,transform,display,alpha,problem,config,enabled,stopping,locked,round,resultRevision,rows,completed,buildProblem);
         boolean hasItems=i.readBoolean();Occupation p=i.readBoolean()?new Occupation(uuid(i),uuid(i),uuid(i),i.readLong(),value(i,InstanceDirectory.OperationKind.values())):null;return new Detail(f,p,hasItems);
     }
+    private static void config(DataOutputStream out,club.heiqi.qz_architect.core.construction.ConstructionConfig config)throws IOException{out.writeByte(config.axis.ordinal());out.writeBoolean(config.reverse);out.writeBoolean(config.chunkSlices);out.writeBoolean(config.force);out.writeBoolean(config.retainConnections);}
+    private static club.heiqi.qz_architect.core.construction.ConstructionConfig config(DataInputStream in)throws IOException{return new club.heiqi.qz_architect.core.construction.ConstructionConfig(value(in,SpatialTransform.Axis.values()),in.readBoolean(),in.readBoolean(),in.readBoolean(),in.readBoolean());}
     private static void adjustment(DataOutputStream o,Adjustment a)throws IOException{
         o.writeByte(a.kind.ordinal());switch(a.kind){
             case TRANSLATE:o.writeByte(a.frame.ordinal());o.writeLong(a.x);o.writeLong(a.y);o.writeLong(a.z);break;

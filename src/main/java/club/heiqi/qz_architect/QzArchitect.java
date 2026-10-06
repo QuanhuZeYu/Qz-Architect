@@ -12,7 +12,10 @@ public final class QzArchitect {
     public static final String MOD_ID = "qz_architect";
     @SidedProxy(clientSide = "club.heiqi.qz_architect.proxy.ClientProxy", serverSide = "club.heiqi.qz_architect.proxy.CommonProxy")
     public static CommonProxy proxy;
-    @Mod.EventHandler public void initializing(FMLInitializationEvent event) { proxy.initialize(event); }
+    @Mod.EventHandler public void initializing(FMLInitializationEvent event) {
+        club.heiqi.qz_architect.platform.forge.construction.ForgeConstructionChunks.initialize(this);
+        proxy.initialize(event);
+    }
     @Mod.EventHandler public void starting(FMLServerStartingEvent event) { proxy.starting(event); }
     @Mod.EventHandler public void stopping(FMLServerStoppingEvent event) { proxy.stopping(); }
 }

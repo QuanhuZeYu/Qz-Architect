@@ -94,6 +94,12 @@ public final class BodyReader implements ContentReader {
         try { return new RecordRef(ValueCodec.readText(in), in.readLong()); }
         catch (IllegalArgumentException e) { throw new IOException("非法记录引用", e); }
     }
+    /** 解码前读取正式帧声明，调用者可先预留共享快照额度；保守涵盖解压与独立语义值。 */
+    public long recordMemoryBytes(RecordRef ref)throws IOException{
+        if(!ref.partition.equals(ContentRecord.ENTRY))throw new IOException("主体内存声明只接受entry记录");long id=ref.id;if(id<0||id>=recordCount)throw new IOException("悬空记录引用");
+        DataInputStream index=input(recordIndex+id*BodyWriter.RECORD_INDEX_SIZE,BodyWriter.RECORD_INDEX_SIZE);long offset=index.readLong();int length=index.readInt();
+        if(length<9||length>ValueCodec.MAX_BYTES+9||offset<headerSize||offset>recordIndex-length)throw new IOException("记录帧范围无效");DataInputStream header=input(offset,9);header.readByte();int raw=header.readInt(),stored=header.readInt();if(raw<0||raw>ValueCodec.MAX_BYTES||stored!=length-9)throw new IOException("记录帧声明无效");return Math.addExact(1024L,Math.multiplyExact(raw,16L));
+    }
     private ContentRecord record(long id) throws IOException {
         if (id < 0 || id >= recordCount) throw new IOException("悬空记录引用：" + id);
         ContentRecord found = cache.get(id); if (found != null) return found;

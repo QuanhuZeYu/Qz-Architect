@@ -147,7 +147,7 @@ public final class InstanceDirectory {
         if (operations.containsKey(id)) return result(id, Code.OCCUPIED, "先结束当前操作再确认扫描");
         if (facts.revision != confirmedRevision) return result(id, Code.STALE_REVISION, "确认状态已变化，阶段保持不变");
         if (!facts.contentAvailable()) return result(id, Code.CONTENT_UNAVAILABLE, facts.contentProblem);
-        if(facts.scan==Scan.RUNNING||facts.scan==Scan.STOPPING)return result(id,Code.WRONG_PHASE,"扫描运行或停止中，不能重复启动");
+        if(facts.scan==Scan.RUNNING||facts.scan==Scan.STOPPING||facts.buildOn||facts.buildStopping||facts.containerLocked)return result(id,Code.WRONG_PHASE,"请先停止扫描与建造并等待收尾，不能重复启动");
         // 首次扫描永久固定；缺少扫描器仍明确报告待接入，失败也不能开放调整。
         Scan next=scannerAvailable?Scan.RUNNING:Scan.AWAITING_IMPLEMENTATION;
         put(facts.next(facts.transform, Phase.FIXED, next, facts.display, facts.opacity, null));
@@ -170,11 +170,25 @@ public final class InstanceDirectory {
         if(facts.scan==Scan.STOPPING&&state==Scan.COMPLETE)return;
         put(facts.next(facts.transform,Phase.FIXED,state,facts.display,facts.opacity,facts.contentProblem));
     }
+    /** 已取消的扫描即使在途后台刚完成文件，也不再发布该轮业务结果。 */
+    public void scanDiscarded(UUID id,boolean failed){InstanceFacts facts=instances.get(id);if(facts!=null)put(facts.next(facts.transform,facts.phase,failed?Scan.FAILED:Scan.STOPPED,facts.display,facts.opacity,facts.contentProblem).construction(facts.construction,false,false,false,null,0,0,0,failed?facts.buildProblem:""));}
     public MaterialContainer container(UUID id){if(!instances.containsKey(id))throw new IllegalArgumentException("实例不存在");return containers.computeIfAbsent(id,key->new MaterialContainer());}
     public void restoreContainers(Map<UUID,MaterialContainer> loaded){for(Map.Entry<UUID,MaterialContainer> entry:loaded.entrySet()){if(!instances.containsKey(entry.getKey()))throw new IllegalArgumentException("孤立容器记录");containers.put(entry.getKey(),entry.getValue());}}
     public Map<UUID,MaterialContainer> containersSnapshot(){Map<UUID,MaterialContainer> copy=new LinkedHashMap<>();for(UUID id:instances.keySet()){MaterialContainer value=container(id);copy.put(id,new MaterialContainer(value.revision(),value.snapshot()));}return copy;}
     public boolean deleting(UUID id){return deleting.contains(id);}
-    public Result materialAccess(UUID id,Actor actor,long revision){Result denied=eligible(id,actor);if(denied!=null)return denied;if(operations.containsKey(id))return result(id,Code.OCCUPIED,"实例已有操作者");if(instances.get(id).revision!=revision)return result(id,Code.STALE_REVISION,"实例事实已变化");return result(id,Code.OK,"材料操作资格已确认");}
+    public Result materialAccess(UUID id,Actor actor,long revision){Result denied=eligible(id,actor);if(denied!=null)return denied;if(operations.containsKey(id)||instances.get(id).containerLocked)return result(id,Code.OCCUPIED,"实例操作或建造锁定容器");if(instances.get(id).revision!=revision)return result(id,Code.STALE_REVISION,"实例事实已变化");return result(id,Code.OK,"材料操作资格已确认");}
+    public Result requestBuild(UUID id,Actor actor,long revision,boolean enabled){
+        Result denied=eligible(id,actor);if(denied!=null)return denied;InstanceFacts facts=instances.get(id);
+        if(operations.containsKey(id)||facts.buildStopping)return result(id,Code.OCCUPIED,"请等待当前操作收尾");if(facts.revision!=revision)return result(id,Code.STALE_REVISION,"建造确认已过时");
+        if(enabled&&(!facts.contentAvailable()||(facts.scan!=Scan.RUNNING&&facts.scan!=Scan.COMPLETE)))return result(id,Code.WRONG_PHASE,"先启动有效扫描再开启建造");
+        put(facts.construction(facts.construction,enabled,!enabled&&facts.containerLocked,enabled||facts.containerLocked,facts.round,facts.resultRevision,facts.discoveredRows,facts.completedRows,""));return result(id,Code.OK,enabled?"建造已开启，容器保持锁定":"建造正在安全关闭");
+    }
+    public Result constructionConfig(UUID id,Actor actor,long revision,club.heiqi.qz_architect.core.construction.ConstructionConfig config){
+        Result denied=eligible(id,actor);if(denied!=null)return denied;InstanceFacts facts=instances.get(id);if(facts.revision!=revision)return result(id,Code.STALE_REVISION,"配置确认已过时");
+        if(operations.containsKey(id)||facts.scan==Scan.RUNNING||facts.scan==Scan.STOPPING||facts.buildOn||facts.buildStopping||facts.containerLocked)return result(id,Code.OCCUPIED,"请先停止扫描与建造并等待收尾");
+        if(facts.type==InstanceFacts.Type.SURVIVAL&&config.force)return result(id,Code.INVALID_ADJUSTMENT,"生存实例不能强制覆盖");if(config.retainConnections!=facts.construction.retainConnections&&facts.scan!=Scan.NOT_REQUESTED){facts=facts.next(facts.transform,facts.phase,Scan.STOPPED,facts.display,facts.opacity,facts.contentProblem).construction(config,false,false,false,null,0,0,0,"保留连接信息已修改，请手动重新扫描");put(facts);}else put(facts.construction(config,false,false,false,facts.round,facts.resultRevision,facts.discoveredRows,facts.completedRows,facts.buildProblem));return result(id,Code.OK,"建造配置已更新");
+    }
+    public void constructionState(UUID id,boolean enabled,boolean stopping,boolean locked,UUID round,long resultRevision,long rows,long completed,String problem){InstanceFacts facts=instances.get(id);if(facts!=null)put(facts.construction(facts.construction,enabled,stopping,locked,round,resultRevision,rows,completed,problem));}
     public void inventoryChanged(UUID id){InstanceFacts facts=instances.get(id);if(facts!=null)put(facts.next(facts.transform,facts.phase,facts.scan,facts.display,facts.opacity,facts.contentProblem));}
     public Result startDeletion(UUID id,Actor actor,UUID operation,long revision,boolean administrator){
         if(administrator){if(!actor.administrator)return result(id,Code.FORBIDDEN,"需要管理员权限");if(!instances.containsKey(id))return result(id,Code.NOT_FOUND,"实例不存在");}

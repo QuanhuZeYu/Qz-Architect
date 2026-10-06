@@ -20,6 +20,9 @@ public final class ScanResultReader {
         return read(path,artifact,facts,cursor,filter,()->true);
     }
     public static ScanResults.Page read(Path path,UUID artifact,InstanceFacts facts,long cursor,int filter,java.util.function.BooleanSupplier active)throws IOException{
+        return read(path,artifact,facts,cursor,filter,active,null);
+    }
+    public static ScanResults.Page read(Path path,UUID artifact,InstanceFacts facts,long cursor,int filter,java.util.function.BooleanSupplier active,club.heiqi.qz_architect.core.construction.RoundProgress.Snapshot progress)throws IOException{
         if(cursor<0)throw new IllegalArgumentException("扫描游标无效");ScanResults.filter(filter);
         try(ScanLedger.Reader reader=new ScanLedger.Reader(path)){
             if(!reader.complete||!reader.instance.equals(facts.id)||!reader.content.equals(facts.content)
@@ -27,17 +30,19 @@ public final class ScanResultReader {
                 ||!Arrays.equals(reader.transform.basis(),facts.transform.basis()))throw new IOException("扫描账本与实例固定事实不符");
             for(SpatialTransform.Axis axis:SpatialTransform.Axis.values())if(reader.transform.anchor(axis)!=facts.transform.anchor(axis))throw new IOException("扫描账本位置不符");
             if(cursor>reader.rows)throw new IOException("扫描结果游标超出当前账本");
-            List<ScanResults.Row> rows=new ArrayList<>(ScanResults.MAX_ROWS);long index=0,next=reader.rows;ScanLedger.Row row;
+            List<ScanResults.Row> rows=new ArrayList<>(ScanResults.MAX_ROWS);long[] counts=new long[4];long index=0,next=reader.rows;ScanLedger.Row row;
             while((row=reader.next())!=null){
                 if(!active.getAsBoolean()||Thread.currentThread().isInterrupted())throw new IOException("扫描结果读取已中断");
-                if(index>=cursor&&(filter<0||row.result.status.ordinal()==filter)&&rows.size()<ScanResults.MAX_ROWS){
+                boolean done=progress!=null&&progress.done(index);club.heiqi.qz_architect.core.construction.ScanJob.Status status=done?club.heiqi.qz_architect.core.construction.ScanJob.Status.SATISFIED:row.result.status;
+                counts[status.ordinal()]++;
+                if(index>=cursor&&(filter<0||status.ordinal()==filter)&&rows.size()<ScanResults.MAX_ROWS){
                     if(row.result.material!=null&&row.result.material.identity.getBytes(StandardCharsets.UTF_8).length>ScanResults.MAX_IDENTITY)throw new IOException("材料身份超过消息长度上限");
-                    rows.add(new ScanResults.Row(index,row.target.x,row.target.y,row.target.z,ScanResults.bounded(row.part,ScanResults.MAX_PART),row.result.status,ScanResults.bounded(row.result.reason,ScanResults.MAX_REASON),row.result.material));next=index+1;
+                    rows.add(new ScanResults.Row(index,row.target.x,row.target.y,row.target.z,ScanResults.bounded(row.part,ScanResults.MAX_PART),status,done?"":ScanResults.bounded(row.result.reason,ScanResults.MAX_REASON),done?null:row.result.material));next=index+1;
                 }
                 index++;
             }
             if(rows.size()<ScanResults.MAX_ROWS)next=reader.rows;
-            return new ScanResults.Page(facts.id,artifact,ScanResults.Availability.READY,cursor,next,reader.rows,next<reader.rows,reader.counts,rows,"");
+            return new ScanResults.Page(facts.id,artifact,ScanResults.Availability.READY,cursor,next,reader.rows,next<reader.rows,counts,rows,"");
         }
     }
 }

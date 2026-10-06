@@ -14,6 +14,7 @@ import club.heiqi.qz_architect.core.instance.InstanceDirectory.OperationKind;
 import club.heiqi.qz_architect.core.instance.InstanceFacts;
 import club.heiqi.qz_architect.core.instance.ScanResults;
 import club.heiqi.qz_architect.core.instance.Materials;
+import club.heiqi.qz_architect.core.construction.ConstructionConfig;
 import club.heiqi.qz_architect.core.instance.InstanceWireCodec.Detail;
 import club.heiqi.qz_architect.core.instance.InstanceWireCodec.Row;
 import club.heiqi.qz_architect.core.space.SpatialTransform;
@@ -165,7 +166,7 @@ public final class ArchitectPanel {
             if(!confirming&&!admin&&tab.get().equals("materials")&&!problemPage){
                 button(footer,summaryBusy?"重新查询材料与背包":"刷新材料与背包",true,()->querySummary(null,""));
                 if(summary!=null&&!summaryBusy){final Materials.Page snapshot=summary;SceneNode nav=PanelStyle.row(footer);button(PanelStyle.cell(nav),"第一页",true,()->querySummary(snapshot.artifact,""));button(PanelStyle.cell(nav),"下一页",snapshot.more,()->querySummary(snapshot.artifact,snapshot.nextCursor));
-                    boolean enabled=model.current()&&!model.waiting()&&!snapshot.locked&&model.detail().operation==null;SceneNode actions=PanelStyle.row(footer);button(PanelStyle.cell(actions),"投入所选背包物品",enabled&&source!=null,SceneButtonVariant.PRIMARY,()->model.deposit(snapshot,source,Long.parseLong(materialAmount.get())));button(PanelStyle.cell(actions),"取出所选库存",enabled&&stock!=null&&stock.stored>0,()->model.withdraw(snapshot,stock,Long.parseLong(materialAmount.get())));
+                    boolean enabled=model.current()&&!model.waiting()&&!snapshot.locked&&!model.detail().facts.containerLocked&&model.detail().operation==null;SceneNode actions=PanelStyle.row(footer);button(PanelStyle.cell(actions),"投入所选背包物品",enabled&&source!=null,SceneButtonVariant.PRIMARY,()->model.deposit(snapshot,source,Long.parseLong(materialAmount.get())));button(PanelStyle.cell(actions),"取出所选库存",enabled&&stock!=null&&stock.stored>0,()->model.withdraw(snapshot,stock,Long.parseLong(materialAmount.get())));
                 }
             }
             SceneNode query=PanelStyle.row(footer);button(PanelStyle.cell(query),"查询当前状态",true,model::query);if(model.waiting())button(PanelStyle.cell(query),"结束等待",true,model::endWaiting);return panel;
@@ -253,6 +254,8 @@ public final class ArchitectPanel {
         private void facts(SceneNode n,Detail d){
             if(d==null){text(PanelStyle.card(runtime,n),"选择实例后显示详情");return;}InstanceFacts f=d.facts;
             SceneNode state=PanelStyle.card(runtime,n);text(state,"实例状态");PanelStyle.pair(runtime,state,"当前阶段",phase(f));PanelStyle.pair(runtime,state,"蓝图本体",f.contentAvailable()?"已就绪":"未就绪");PanelStyle.pair(runtime,state,"扫描",scanLabel(f.scan));PanelStyle.pair(runtime,state,"修改权",d.operation==null?"空闲":d.operation.kind==OperationKind.ADJUSTMENT?"调整中":"显示编辑中");
+            PanelStyle.pair(runtime,state,"建造",f.buildStopping?"关闭中 · 在途动作收尾":f.buildOn?"已开启":"已关闭");PanelStyle.pair(runtime,state,"容器",f.containerLocked?"已锁定 · 禁止玩家存取":"未锁定");
+            SceneNode progress=PanelStyle.card(runtime,n);text(progress,"恢复进度");PanelStyle.pair(runtime,progress,"已发现恢复部分",Long.toString(f.discoveredRows));PanelStyle.pair(runtime,progress,"已完成恢复部分",Long.toString(f.completedRows));PanelStyle.text(runtime,progress,"数量按恢复部分计，不是方块数或物品数。"+(f.scan==InstanceFacts.Scan.COMPLETE?"本轮扫描已结束。":"扫描尚未完成，当前统计仅覆盖已发现内容，不代表全蓝图最终进度。"),true);if(!f.buildProblem.isEmpty())text(progress,f.buildProblem);if(f.buildOn)PanelStyle.text(runtime,progress,"缺料时容器仍锁定。请关闭建造，等待收尾后补料，再重新开启。关闭面板不会停止扫描或建造。",true);
             SceneNode properties=PanelStyle.card(runtime,n);text(properties,"位置与当前属性");PanelStyle.pair(runtime,properties,"锚点",InstancePanelController.position(f.transform));PanelStyle.pair(runtime,properties,"尺寸",f.sizeX+" × "+f.sizeY+" × "+f.sizeZ);PanelStyle.pair(runtime,properties,"渲染模式",f.display==InstanceFacts.Display.TERRAIN?"地形":"逐方块");PanelStyle.pair(runtime,properties,"透明度",Float.toString(f.opacity));
             if(admin){SceneNode identity=PanelStyle.card(runtime,n);text(identity,"实例身份");text(identity,"实例 "+f.id);text(identity,"创建者 "+f.owner);text(identity,"方向 "+Arrays.toString(f.transform.basis()));}
             if(f.contentProblem!=null){SceneNode reason=PanelStyle.card(runtime,n);text(reason,"内容不可用原因");text(reason,f.contentProblem);}if(!model.current())PanelStyle.text(runtime,n,"详情等待确认，请查询后再修改。",true);
@@ -260,9 +263,22 @@ public final class ArchitectPanel {
         private void overview(SceneNode n,Detail d){
             InstanceFacts f=d.facts;boolean idle=model.current()&&!model.waiting()&&d.operation==null;
             button(n,"进入调整",idle&&f.phase==InstanceFacts.Phase.ADJUSTING,SceneButtonVariant.PRIMARY,()->{selectTab("adjust");model.begin(OperationKind.ADJUSTMENT);});
-            button(n,f.scan==InstanceFacts.Scan.RUNNING?"停止扫描…":f.scan==InstanceFacts.Scan.NOT_REQUESTED?"开始扫描…":"重新扫描…",idle&&f.scan!=InstanceFacts.Scan.STOPPING,()->model.prepare("scan"));
-            PanelStyle.text(runtime,n,"首次扫描会固定内容与变换，此后无法再调整。关闭面板不会停止扫描。",true);
+            button(n,f.scan==InstanceFacts.Scan.RUNNING?"停止扫描…":f.scan==InstanceFacts.Scan.NOT_REQUESTED?"开始扫描…":"重新扫描…",idle&&f.scan!=InstanceFacts.Scan.STOPPING&&!f.buildStopping&&(f.scan==InstanceFacts.Scan.RUNNING||!f.buildOn&&!f.containerLocked),()->model.prepare("scan"));
+            button(n,f.buildStopping?"建造关闭收尾中":f.buildOn?"关闭建造…":"开启建造…",idle&&!f.buildStopping&&(f.buildOn||f.contentAvailable()&&(f.scan==InstanceFacts.Scan.RUNNING||f.scan==InstanceFacts.Scan.COMPLETE)),f.buildOn?SceneButtonVariant.STANDARD:SceneButtonVariant.PRIMARY,model::prepareBuild);
+            PanelStyle.text(runtime,n,"首次扫描会固定内容与变换，此后无法再调整。关闭面板不会停止扫描或建造。",true);
+            constructionControls(n,d);
             if(d.operation!=null&&model.editing()==null)button(n,"结束当前查询到的本人编辑",model.current()&&!model.waiting(),model::abandonObserved);button(n,"取消实例…",model.current()&&!model.waiting(),SceneButtonVariant.DANGER,()->model.prepare("cancel"));if(d.hasItems||model.needsForce())button(n,"强制取消并处理容器物品…",model.current()&&!model.waiting(),SceneButtonVariant.DANGER,()->model.prepare("force"));
+        }
+        private void constructionControls(SceneNode n,Detail d){
+            InstanceFacts f=d.facts;ConstructionConfig config=f.construction;SceneNode card=PanelStyle.card(runtime,n);text(card,"建造配置");
+            boolean enabled=model.current()&&!model.waiting()&&d.operation==null&&!f.buildOn&&!f.buildStopping&&!f.containerLocked&&f.scan!=InstanceFacts.Scan.RUNNING&&f.scan!=InstanceFacts.Scan.STOPPING;
+            PanelStyle.pair(runtime,card,"推进方向",config.axis+(config.reverse?" 负向":" 正向"));SceneNode axes=PanelStyle.row(card);
+            for(SpatialTransform.Axis axis:SpatialTransform.Axis.values())button(PanelStyle.cell(axes),axis.toString(),enabled,axis==config.axis?SceneButtonVariant.PRIMARY:SceneButtonVariant.STANDARD,()->model.prepareConfig(new ConstructionConfig(axis,config.reverse,config.chunkSlices,config.force,config.retainConnections)));
+            button(card,config.reverse?"改为正向推进…":"改为负向推进…",enabled,()->model.prepareConfig(new ConstructionConfig(config.axis,!config.reverse,config.chunkSlices,config.force,config.retainConnections)));
+            button(card,config.chunkSlices?"关闭区块切片…":"开启区块切片…",enabled,()->model.prepareConfig(new ConstructionConfig(config.axis,config.reverse,!config.chunkSlices,config.force,config.retainConnections)));
+            if(f.type==InstanceFacts.Type.CREATIVE)button(card,config.force?"关闭创造强制覆盖…":"开启创造强制覆盖…",enabled,config.force?SceneButtonVariant.DANGER:SceneButtonVariant.STANDARD,()->model.prepareConfig(new ConstructionConfig(config.axis,config.reverse,config.chunkSlices,!config.force,config.retainConnections)));
+            button(card,config.retainConnections?"关闭保留连接信息…":"开启保留连接信息…",enabled,()->model.prepareConfig(new ConstructionConfig(config.axis,config.reverse,config.chunkSlices,config.force,!config.retainConnections)));
+            PanelStyle.text(runtime,card,"仅在扫描与建造均停止、收尾完成后修改。权限由服务端核验。保留连接信息改变后须手动重新扫描；强制覆盖可按已有剩余内容继续建造。",true);
         }
         private void adjustPage(SceneNode n,Detail d){
             if(model.editing()==OperationKind.ADJUSTMENT&&model.trial()!=null){adjust(n);return;}

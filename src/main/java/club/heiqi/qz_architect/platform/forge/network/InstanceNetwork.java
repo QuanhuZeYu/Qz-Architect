@@ -141,6 +141,8 @@ public final class InstanceNetwork {
                 case COMMIT:result(player,binding,r.request,submitted.commit(r.instance,actor,r.operation,r.revision,r.ordered));return;
                 case DISPLAY:result(player,binding,r.request,submitted.display(r.instance,actor,r.operation,r.revision,r.display,r.opacity));return;
                 case ABANDON:result(player,binding,r.request,submitted.abandon(r.instance,actor,r.operation));return;
+                case BUILD:result(player,binding,r.request,submitted.build(r.instance,actor,r.revision,r.buildEnabled));return;
+                case CONSTRUCTION_CONFIG:result(player,binding,r.request,submitted.constructionConfig(r.instance,actor,r.revision,r.construction));return;
                 case SCAN:result(player,binding,r.request,submitted.scan(r.instance,actor,r.revision));return;
                 case CANCEL:result(player,binding,r.request,submitted.cancel(r.instance,actor,r.operation,r.revision,false));return;
                 case ADMIN_CONFIRM:result(player,binding,r.request,submitted.cancel(r.instance,actor,null,r.revision,true));return;

@@ -43,13 +43,17 @@ public final class ScanLedger implements Backend {
     private static final int SUMMARY_BYTES=1+6*Long.BYTES;
     private final InstanceFacts facts;private final BlueprintLibrary library;private final ContentRegistry<Capability> registry;
     private final Path partial,complete;private RandomAccessFile out;private BodyReader reader;
+    private final club.heiqi.qz_architect.core.construction.ConstructionOrder order;
     private final long[] totals=new long[4];private long bodyCells,rows,summaryOffset,bx,by,bz;private int metadataCrc;private boolean exhausted;
     public ScanLedger(InstanceFacts facts,BlueprintLibrary library,Path root,ContentRegistry<Capability> registry){
-        this.facts=facts;this.library=library;this.registry=registry;
-        String job=UUID.randomUUID().toString();Path directory=root.resolve(facts.id.toString());
+        this.facts=facts;this.order=new club.heiqi.qz_architect.core.construction.ConstructionOrder(facts);this.library=library;this.registry=registry;
+        String job=(facts.round==null?UUID.randomUUID():facts.round).toString();Path directory=root.resolve(facts.id.toString());
         partial=directory.resolve(job+".partial");complete=directory.resolve(job+".scan");
     }
     public Path partial(){return partial;}
+    public long rows(){return rows;}
+    public long bodyCells(){return bodyCells;}
+    public long boundary()throws IOException{return out==null?Files.size(complete):out.getFilePointer();}
     @Override public void open() throws IOException {
         Path card=library.file(facts.content.id);
         if(!CardValidator.validate(card).equals(facts.content))throw new IOException("扫描蓝图身份冲突");
@@ -70,8 +74,8 @@ public final class ScanLedger implements Backend {
     @Override public List<Target> next(int maximum) throws IOException {
         if(maximum<64)throw new IllegalArgumentException("扫描读取段需容纳4³格");
         if(exhausted)return Collections.emptyList();
-        long x=bx*4,y=by*4,z=bz*4;
-        long ex=x+Math.min(4,facts.sizeX-x),ey=y+Math.min(4,facts.sizeY-y),ez=z+Math.min(4,facts.sizeZ-z);
+        club.heiqi.qz_architect.core.construction.ConstructionOrder.Box box=order.next();if(box==null){exhausted=true;return Collections.emptyList();}
+        long x=box.low[0],y=box.low[1],z=box.low[2],ex=box.high[0]+1,ey=box.high[1]+1,ez=box.high[2]+1;
         List<Target> result=new ArrayList<>();reader.readCells(x,y,z,ex-1,ey-1,ez-1,(cx,cy,cz,record)->result.add(new Target(cx,cy,cz,record.ref)));
         // 实体按不相交半开小段访问，不汇集全量实体或来源UUID。
         reader.readEntities(x,y,z,ex,ey,ez,entity->{
@@ -81,7 +85,7 @@ public final class ScanLedger implements Backend {
             write(new Row(new Target((long)Math.floor(px),(long)Math.floor(py),(long)Math.floor(pz),entity.ref),"entity",
                 Result.of(Status.UNSUPPORTED,"独立实体放置能力尚未支持"),"",0,false,px,py,pz));
         });
-        if(bz<(facts.sizeZ-1)/4)bz++;else{bz=0;if(by<(facts.sizeY-1)/4)by++;else{by=0;if(bx<(facts.sizeX-1)/4)bx++;else exhausted=true;}}
+        result.sort((a,b)->{long[] wa=facts.transform.cell(a.x,a.y,a.z),wb=facts.transform.cell(b.x,b.y,b.z);int axis=facts.construction.axis.ordinal();int comparison=Long.compare(wa[axis],wb[axis]);if(facts.construction.reverse)comparison=-comparison;if(comparison!=0)return comparison;for(int n=1;n<3;n++){comparison=Long.compare(wa[(axis+n)%3],wb[(axis+n)%3]);if(comparison!=0)return comparison;}return 0;});
         return result;
     }
     @Override public void append(List<Actual> actual) throws IOException {
@@ -138,9 +142,11 @@ public final class ScanLedger implements Backend {
     public static final class Reader implements AutoCloseable {
         private final RandomAccessFile in;public final boolean complete;public final long bodyCells,rows,revision,sizeX,sizeY,sizeZ;
         public final UUID instance;public final BlueprintIdentity content;public final int dimension;public final InstanceFacts.Type type;public final SpatialTransform transform;
-        public final long[] counts=new long[4];private final long[] actualCounts=new long[4];private long consumed,actualBodyCells;
-        public Reader(Path path)throws IOException{
-            in=new RandomAccessFile(path.toFile(),"r");
+        public final long[] counts=new long[4];private final long[] actualCounts=new long[4];private long consumed,actualBodyCells;private final long boundary;
+        public Reader(Path path)throws IOException{this(path,-1,0,0,null);}
+        /** 宿主公布完整段边界与冻结汇总，忽略可变summary区，避免finish改头与读查询竞争。 */
+        public Reader(Path path,long boundary,long frozenRows,long frozenCells,long[] frozenCounts)throws IOException{
+            this.boundary=boundary;Path readable=path;if(boundary>=0&&!Files.exists(readable)&&readable.getFileName().toString().endsWith(".partial")){String name=readable.getFileName().toString();readable=readable.resolveSibling(name.substring(0,name.length()-8)+".scan");}in=new RandomAccessFile(readable.toFile(),"r");
             try{byte[] metadata=new byte[METADATA_BYTES];in.readFully(metadata);DataInputStream data=new DataInputStream(new ByteArrayInputStream(metadata));
                 if(data.readInt()!=MAGIC||data.readInt()!=VERSION)throw new IOException("非法扫描ledger版本");
                 int metadataCrc=in.readInt();CRC32 crc=new CRC32();crc.update(metadata);if((int)crc.getValue()!=metadataCrc)throw new IOException("扫描实例metadata CRC错误");
@@ -149,22 +155,34 @@ public final class ScanLedger implements Backend {
                 if(revision<=0||sizeX<=0||sizeY<=0||sizeZ<=0||kind<0||kind>=InstanceFacts.Type.values().length)throw new IOException("扫描头实例事实无效");
                 type=InstanceFacts.Type.values()[kind];long ax=data.readLong(),ay=data.readLong(),az=data.readLong();int[] basis={data.readInt(),data.readInt(),data.readInt()};
                 transform=SpatialTransform.restore(sizeX,sizeY,sizeZ,ax,ay,az,basis);
+                if(boundary>=0){
+                    in.seek(METADATA_BYTES+4L+SUMMARY_BYTES+4L);this.complete=true;this.rows=frozenRows;this.bodyCells=frozenCells;
+                    if(boundary<in.getFilePointer()||boundary>in.length()||frozenRows<0||frozenCells<0||frozenCells>frozenRows||frozenCounts==null||frozenCounts.length!=this.counts.length)throw new IOException("冻结发布边界无效");long sum=0;for(int n=0;n<frozenCounts.length;n++){if(frozenCounts[n]<0)throw new IOException("冻结分类数量无效");this.counts[n]=frozenCounts[n];sum=Math.addExact(sum,frozenCounts[n]);}if(sum!=frozenRows)throw new IOException("冻结发布汇总无效");
+                }else{
                 byte[] summary=new byte[SUMMARY_BYTES];in.readFully(summary);if(in.readInt()!=summaryCrc(summary,metadataCrc))throw new IOException("扫描summary CRC错误");
                 DataInputStream totals=new DataInputStream(new ByteArrayInputStream(summary));int done=totals.readUnsignedByte();if(done>1)throw new IOException("扫描完成标记无效");complete=done==1;
                 bodyCells=totals.readLong();rows=totals.readLong();long sum=0;for(int i=0;i<4;i++){counts[i]=totals.readLong();if(counts[i]<0)throw new IOException("扫描计数无效");sum=Math.addExact(sum,counts[i]);}
                 if(bodyCells<0||rows<bodyCells||sum!=rows)throw new IOException("扫描汇总不一致");
                 if(complete&&bodyCells!=Math.multiplyExact(Math.multiplyExact(sizeX,sizeY),sizeZ))throw new IOException("扫描完成体积不符");
+                }
             }catch(IOException|RuntimeException e){try{in.close();}catch(IOException c){e.addSuppressed(c);}throw e;}
         }
+        /** 仅供先完整CRC验证后的后台顺序索引访问；每行仍按正式长度/CRC解码。 */
+        public Row at(long offset)throws IOException{if(offset<METADATA_BYTES+4L+SUMMARY_BYTES+4L||offset>=(boundary>=0?boundary:in.length()))throw new IOException("恢复行位置越界");consumed=0;actualBodyCells=0;java.util.Arrays.fill(actualCounts,0);in.seek(offset);return next();}
+        public long position()throws IOException{return in.getFilePointer();}
+        /** 后台自身保存的上一完整段检查点；从该处继续逐行CRC并在冻结边界核总数。 */
+        public void resume(long offset,long consumed,long bodyCells,long[] counts)throws IOException{
+            if(offset<METADATA_BYTES+4L+SUMMARY_BYTES+4L||offset>(boundary>=0?boundary:in.length())||consumed<0||bodyCells<0||bodyCells>consumed||counts.length!=actualCounts.length)throw new IOException("账本读取检查点无效");long sum=0;for(int n=0;n<counts.length;n++){if(counts[n]<0)throw new IOException("检查点计数无效");sum=Math.addExact(sum,counts[n]);actualCounts[n]=counts[n];}if(sum!=consumed)throw new IOException("检查点汇总不匹配");this.consumed=consumed;this.actualBodyCells=bodyCells;in.seek(offset);
+        }
         public Row next()throws IOException{
-            long start=in.getFilePointer();if(start==in.length()){
+            long limit=boundary>=0?boundary:in.length();long start=in.getFilePointer();if(start==limit){
                 if(complete){if(consumed!=rows||actualBodyCells!=bodyCells)throw new IOException("扫描真实主体或结果行数不符");
                     for(int i=0;i<counts.length;i++)if(actualCounts[i]!=counts[i])throw new IOException("扫描真实分类汇总不符");}
                 return null;
             }
-            if(in.length()-start<4){if(complete)throw new IOException("扫描结果截断");return null;}
+            if(limit-start<4){if(complete)throw new IOException("扫描结果截断");return null;}
             int length=in.readInt();if(length<0||length>MAX_ROW)throw new IOException("扫描结果行长度无效");
-            if(in.length()-in.getFilePointer()<length+4L){in.seek(start);if(complete)throw new IOException("扫描结果行截断");return null;}
+            if(limit-in.getFilePointer()<length+4L){in.seek(start);if(complete)throw new IOException("扫描结果行截断");return null;}
             byte[] bytes=new byte[length];in.readFully(bytes);CRC32 crc=new CRC32();crc.update(bytes);if(in.readInt()!=(int)crc.getValue())throw new IOException("扫描结果CRC错误");
             DataInputStream data=new DataInputStream(new ByteArrayInputStream(bytes));Target target=new Target(data.readLong(),data.readLong(),data.readLong(),new RecordRef(ValueCodec.readText(data),data.readLong()));
             String part=ValueCodec.readText(data);if(!part.equals("body")&&!part.equals("annex")&&!part.equals("entity"))throw new IOException("扫描部分无效");

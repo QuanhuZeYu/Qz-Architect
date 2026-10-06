@@ -58,13 +58,27 @@ public final class ForgeInstanceService implements AutoCloseable {
     private final Map<UUID, EntityPlayerMP> players=new HashMap<>();
     private Consumer<UUID> listener=id -> {}, scanStopped=id -> {}, instanceRemoved=id -> {};
     private Consumer<InstanceFacts> scanStarted;
+    private Consumer<InstanceFacts> buildChanged;
+    public void onBuildChanged(Consumer<InstanceFacts> listener){buildChanged=java.util.Objects.requireNonNull(listener);}
+    public Result build(UUID id,Actor actor,long revision,boolean enabled){requireActor(actor);if(buildChanged==null)throw new IllegalStateException("建造运行时尚未接入");Result result=directory.requestBuild(id,actor,revision,enabled);if(result.code==InstanceDirectory.Code.OK){buildChanged.accept(result.detail.facts);return new Result(result.code,result.message,directory.detail(id));}return result;}
+    public Result constructionConfig(UUID id,Actor actor,long revision,club.heiqi.qz_architect.core.construction.ConstructionConfig config){requireActor(actor);Result result=directory.constructionConfig(id,actor,revision,config);if(result.code==InstanceDirectory.Code.OK&&result.detail.facts.round==null){constructionProgress.remove(id);completedScans.remove(id);constructionJobs.remove(id);}return result;}
     private final Map<UUID,Path> completedScans=new HashMap<>();
     private final Path scanRoot;
+    private final InstanceRunMarker marker;private final UUID run=UUID.randomUUID();private boolean normalResume;
+    private final Map<UUID,club.heiqi.qz_architect.core.construction.BuildJob> constructionJobs=new HashMap<>();
+    private final Map<UUID,club.heiqi.qz_architect.core.construction.RoundProgress> constructionProgress=new HashMap<>();
+    public club.heiqi.qz_architect.core.instance.MaterialContainer constructionContainer(UUID id){return directory.container(id);}
+    public club.heiqi.qz_architect.core.construction.RoundProgress constructionProgress(UUID id){return constructionProgress.get(id);}
+    public void modelBuildOff(UUID id){Detail detail=directory.detail(id);if(detail!=null){InstanceFacts f=detail.facts;directory.constructionState(id,false,false,false,f.round,f.resultRevision,f.discoveredRows,f.completedRows,f.buildProblem);}}
+    public club.heiqi.qz_architect.core.construction.BuildJob constructionJob(UUID id){return constructionJobs.get(id);}
+    public void constructionJob(UUID id,club.heiqi.qz_architect.core.construction.BuildJob job){constructionJobs.put(id,job);constructionProgress.put(id,job.progress);}
+    public void constructionState(club.heiqi.qz_architect.core.construction.BuildJob job){UUID id=job.facts.id;if(directory.detail(id)==null)return;if(job.scanComplete()){directory.scanState(id,InstanceFacts.Scan.COMPLETE);completedScans.put(id,job.artifact());}if(job.state()==club.heiqi.qz_architect.core.construction.BuildJob.State.CLOSED||job.state()==club.heiqi.qz_architect.core.construction.BuildJob.State.FAILED){if(!job.scanComplete()){directory.scanDiscarded(id,job.failure()!=null);completedScans.remove(id);constructionProgress.remove(id);return;}}club.heiqi.qz_architect.core.construction.RoundProgress.Snapshot p=job.progress.snapshot();directory.constructionState(id,job.buildOn(),job.state()==club.heiqi.qz_architect.core.construction.BuildJob.State.STOPPING,job.locked(),p.round,p.revision,p.rows,p.completed,job.failure()==null?job.reason():describe(job.failure()));}
+    public InstanceFacts freshRound(InstanceFacts facts){club.heiqi.qz_architect.core.construction.RoundProgress progress=new club.heiqi.qz_architect.core.construction.RoundProgress(UUID.randomUUID());constructionProgress.put(facts.id,progress);directory.constructionState(facts.id,false,false,false,progress.snapshot().round,0,0,0,"");return directory.detail(facts.id).facts;}
     private volatile boolean closed, loadFinished;
     private boolean ready;
     private volatile Throwable loadFailure, saveFailure;
     private final Object saveLock=new Object();
-    private static final class SaveSnapshot {final List<InstanceFacts> facts;final Map<UUID,club.heiqi.qz_architect.core.instance.MaterialContainer> containers;SaveSnapshot(List<InstanceFacts> facts,Map<UUID,club.heiqi.qz_architect.core.instance.MaterialContainer> containers){this.facts=facts;this.containers=containers;}}
+    private static final class SaveSnapshot {final List<InstanceFacts> facts;final Map<UUID,club.heiqi.qz_architect.core.instance.MaterialContainer> containers;final Map<UUID,club.heiqi.qz_architect.core.construction.RoundProgress.Snapshot> progress;SaveSnapshot(List<InstanceFacts> facts,Map<UUID,club.heiqi.qz_architect.core.instance.MaterialContainer> containers,Map<UUID,club.heiqi.qz_architect.core.construction.RoundProgress.Snapshot> progress){this.facts=facts;this.containers=containers;this.progress=progress;}}
     private SaveSnapshot latestSave;
     private final ForgeMaterialsService materials;
     public ForgeMaterialsService materials(){return materials;}
@@ -74,7 +88,7 @@ public final class ForgeInstanceService implements AutoCloseable {
     String persistenceProblem(){return saveFailure==null?"":"库存保存失败，保留内存状态，后续存档重试";}
     void changedMaterials(UUID id){directory.inventoryChanged(id);}
     void stopForDeletion(UUID id){scanStopped.accept(id);}
-    boolean scanning(UUID id){Detail detail=directory.detail(id);return detail!=null&&(detail.facts.scan==InstanceFacts.Scan.RUNNING||detail.facts.scan==InstanceFacts.Scan.STOPPING);}
+    boolean scanning(UUID id){club.heiqi.qz_architect.core.construction.BuildJob job=constructionJobs.get(id);if(job!=null)return !job.settled();Detail detail=directory.detail(id);return detail!=null&&(detail.facts.scan==InstanceFacts.Scan.RUNNING||detail.facts.scan==InstanceFacts.Scan.STOPPING);}
     void removedAfterMaterials(UUID id){completedScans.remove(id);instanceRemoved.accept(id);}
 
     private boolean saving, finalSaveQueued;
@@ -82,10 +96,10 @@ public final class ForgeInstanceService implements AutoCloseable {
     public ForgeInstanceService(Path saveDirectory, BlueprintLibrary library, ExecutorService executor, Consumer<Runnable> hostMailbox) {
         materials=new ForgeMaterialsService(this);
         this.library=library; this.executor=executor; mailbox=hostMailbox;
-        Path root=saveDirectory.toAbsolutePath().normalize(); store=new InstanceFileStore(root);scanRoot=root.resolve("scan-results");
+        Path root=saveDirectory.toAbsolutePath().normalize(); store=new InstanceFileStore(root);marker=new InstanceRunMarker(root);scanRoot=root.resolve("scan-results");
         CompletableFuture<Void> previous;
         synchronized (RUN_TAILS) { previous=RUN_TAILS.put(root, tail); }
-        directory.onChanged(id -> { queueSave(directory.snapshot()); listener.accept(id); });
+        directory.onChanged(id -> { listener.accept(id); });
         if (previous == null) startLoad();
         else previous.whenComplete((nothing, failure) -> startLoad());
     }
@@ -122,15 +136,16 @@ public final class ForgeInstanceService implements AutoCloseable {
         if (closed) { loadFinished=true; tail.complete(null); return; }
         try { executor.execute(() -> {
             try {
-                List<InstanceFacts> loaded=store.load(), checked=new ArrayList<>();
+                List<InstanceFacts> loaded=store.load(), checked=new ArrayList<>();InstanceRunMarker.State previous=null;try{previous=marker.read();}catch(IOException corrupt){org.apache.logging.log4j.LogManager.getLogger("QzArchitect").warn("正常停机标记不可用，建造统一关闭",corrupt);}normalResume=previous!=null&&previous.clean&&previous.run.equals(store.snapshotRun());marker.active(run);
                 for (InstanceFacts f : loaded) {
                     String problem=null;
                     try {
                         ContentInfo info=readContent(f.content);
                         if (info.x != f.sizeX || info.y != f.sizeY || info.z != f.sizeZ) problem="蓝图本体尺寸与实例事实不一致";
                     } catch (IOException | RuntimeException e) { problem="蓝图内容不可用：" + describe(e); }
+                    org.apache.logging.log4j.LogManager.getLogger("QzArchitect").info("construction recovery instance={} round={} current_run={} snapshot_run={} clean_resume={} previous_build_on={} resume={} suppressed_reason={}",f.id,f.round,run,store.snapshotRun(),normalResume,f.buildOn,normalResume&&problem==null&&f.scan==InstanceFacts.Scan.COMPLETE&&f.buildOn,problem==null?(normalResume?"":"前次异常退出或快照运行不匹配"):problem);
                     checked.add(new InstanceFacts(f.id, f.owner, f.content, f.dimension, f.sizeX, f.sizeY, f.sizeZ, f.revision,
-                        f.type, f.phase, problem!=null&&f.phase==InstanceFacts.Phase.FIXED?InstanceFacts.Scan.STOPPED:f.scan, f.transform, f.display, f.opacity, problem));
+                        f.type,f.phase,f.scan,f.transform,f.display,f.opacity,problem,f.construction,normalResume&&problem==null&&f.scan==InstanceFacts.Scan.COMPLETE&&f.buildOn,false,false,f.round,f.resultRevision,f.discoveredRows,f.completedRows,problem==null?"":problem));
                 }
                 Map<UUID,Path> recovered=new HashMap<>();
                 for(InstanceFacts facts:checked)if(facts.scan==InstanceFacts.Scan.COMPLETE&&store.completed(facts.id)!=null)recovered.put(facts.id,store.completed(facts.id));
@@ -138,7 +153,7 @@ public final class ForgeInstanceService implements AutoCloseable {
                 if (closed) { tail.complete(null); return; }
                 mailbox.accept(() -> {
                     if (closed) return;
-                    try { directory.restore(checked);directory.restoreContainers(store.containers());completedScans.putAll(recovered); ready=true; }
+                    try { directory.restore(checked);directory.restoreContainers(store.containers());completedScans.putAll(recovered);constructionProgress.putAll(store.progress());ready=true;for(InstanceFacts restored:checked)if(restored.buildOn&&buildChanged!=null)buildChanged.accept(restored); }
                     catch (RuntimeException e) { failedLoad(e); }
                 });
             } catch (IOException | RuntimeException e) { failedLoad(e); }
@@ -258,12 +273,12 @@ public final class ForgeInstanceService implements AutoCloseable {
     private void queueSave(List<InstanceFacts> snapshot, boolean finalSnapshot) {
         // 只保留最新待保存快照，避免每次调整把整份目录都积压到 executor 队列。
         synchronized (saveLock) {
-            latestSave=new SaveSnapshot(snapshot,directory.containersSnapshot());
+            Map<UUID,club.heiqi.qz_architect.core.construction.RoundProgress.Snapshot> savedProgress=new HashMap<>();List<InstanceFacts> consistent=new ArrayList<>();for(InstanceFacts facts:snapshot){club.heiqi.qz_architect.core.construction.RoundProgress progress=constructionProgress.get(facts.id);if(facts.scan==InstanceFacts.Scan.COMPLETE&&progress!=null){club.heiqi.qz_architect.core.construction.RoundProgress.Snapshot p=progress.snapshot();savedProgress.put(facts.id,p);consistent.add(facts.construction(facts.construction,facts.buildOn,false,false,p.round,p.revision,p.rows,p.completed,facts.buildProblem));}else consistent.add(facts);}latestSave=new SaveSnapshot(consistent,directory.containersSnapshot(),savedProgress);
             if (finalSnapshot) finalSaveQueued=true;
             if (saving) return;
             saving=true;
             try { executor.execute(this::savePending); }
-            catch (RuntimeException e) { saving=false; latestSave=null; saveFailure=e; org.apache.logging.log4j.LogManager.getLogger("QzArchitect").error("实例事实保存任务未受理，原文件保留", e); if (finalSaveQueued) tail.complete(null); }
+            catch (RuntimeException e) { saving=false; latestSave=null; saveFailure=e; org.apache.logging.log4j.LogManager.getLogger("QzArchitect").error("实例事实保存任务未受理，原文件保留", e); if(finalSaveQueued){if(saveFailure==null)try{marker.clean(run);}catch(IOException|RuntimeException markerError){saveFailure=markerError;org.apache.logging.log4j.LogManager.getLogger("QzArchitect").error("最终快照成功但正常停机标记失败",markerError);}tail.complete(null);} }
         }
     }
     private void savePending() {
@@ -273,26 +288,38 @@ public final class ForgeInstanceService implements AutoCloseable {
                 snapshot=latestSave; latestSave=null;
                 if (snapshot == null) {
                     saving=false;
-                    if (finalSaveQueued) tail.complete(null);
+                    if(finalSaveQueued){if(saveFailure==null)try{marker.clean(run);}catch(IOException|RuntimeException markerError){saveFailure=markerError;org.apache.logging.log4j.LogManager.getLogger("QzArchitect").error("最终快照成功但正常停机标记失败",markerError);}tail.complete(null);}
                     return;
                 }
             }
-            try { store.save(snapshot.facts,snapshot.containers); saveFailure=null; }
+            try { store.save(snapshot.facts,snapshot.containers,snapshot.progress,run); saveFailure=null; }
             catch (IOException | RuntimeException e) {
                 saveFailure=e;
                 org.apache.logging.log4j.LogManager.getLogger("QzArchitect").error("实例事实保存失败，最后成功文件保留", e);
             }
         }
     }
+    private static InstanceFacts snapshotScan(InstanceFacts facts,InstanceFacts.Scan scan){return new InstanceFacts(facts.id,facts.owner,facts.content,facts.dimension,facts.sizeX,facts.sizeY,facts.sizeZ,facts.revision,facts.type,facts.phase,scan,facts.transform,facts.display,facts.opacity,facts.contentProblem,facts.construction,facts.buildOn,facts.buildStopping,facts.containerLocked,facts.round,facts.resultRevision,facts.discoveredRows,facts.completedRows,facts.buildProblem);}
     @Override public void close() {
         if (closed) return;materials.close();closed=true;
         creations.clear(); connections.clear(); players.clear();
         if (ready) {
             directory.closeInteractions();
-            for(InstanceFacts facts:directory.snapshot())directory.scanState(facts.id,InstanceFacts.Scan.STOPPED);
-            completedScans.clear();
-            // 在同一 saveLock 中交出最后事实并允许完成屏障，不能让先前保存提前释放新 Runtime。
-            queueSave(directory.snapshot(), true);
+            List<java.util.concurrent.CompletableFuture<Void>> endings=new ArrayList<>();for(club.heiqi.qz_architect.core.construction.BuildJob job:constructionJobs.values())endings.add(job.shutdown());
+            SaveSnapshot finalSnapshot; synchronized(saveLock){
+                Map<UUID,club.heiqi.qz_architect.core.construction.RoundProgress.Snapshot> pages=new HashMap<>();List<InstanceFacts> facts=new ArrayList<>();
+                for(InstanceFacts current:directory.snapshot()){
+                    club.heiqi.qz_architect.core.construction.BuildJob job=constructionJobs.get(current.id);
+                    if(job!=null){boolean complete=job.scanComplete();current=snapshotScan(current,complete?InstanceFacts.Scan.COMPLETE:job.failure()==null?InstanceFacts.Scan.STOPPED:InstanceFacts.Scan.FAILED);}
+                    else if(current.scan==InstanceFacts.Scan.RUNNING||current.scan==InstanceFacts.Scan.STOPPING)current=snapshotScan(current,InstanceFacts.Scan.STOPPED);
+                    club.heiqi.qz_architect.core.construction.RoundProgress progress=constructionProgress.get(current.id);
+                    if(current.scan==InstanceFacts.Scan.COMPLETE&&progress!=null){club.heiqi.qz_architect.core.construction.RoundProgress.Snapshot p=progress.snapshot();pages.put(current.id,p);current=current.construction(current.construction,job==null?current.buildOn:job.buildOn(),false,false,p.round,p.revision,p.rows,p.completed,current.buildProblem);}
+                    else current=current.construction(current.construction,false,false,false,null,0,0,0,current.buildProblem);
+                    facts.add(current);
+                }
+                finalSnapshot=new SaveSnapshot(facts,directory.containersSnapshot(),pages);latestSave=null;
+            }
+            try{executor.execute(()->{try{java.util.concurrent.CompletableFuture.allOf(endings.toArray(new java.util.concurrent.CompletableFuture<?>[0])).join();store.save(finalSnapshot.facts,finalSnapshot.containers,finalSnapshot.progress,run);marker.clean(run);saveFailure=null;org.apache.logging.log4j.LogManager.getLogger("QzArchitect").info("construction shutdown_clean run={} instances={} progress_rounds={}",run,finalSnapshot.facts.size(),finalSnapshot.progress.size());}catch(RuntimeException|IOException failed){saveFailure=failed;org.apache.logging.log4j.LogManager.getLogger("QzArchitect").error("最终收尾、快照或正常停机标记失败",failed);}finally{tail.complete(null);}});}catch(RuntimeException rejected){saveFailure=rejected;tail.complete(null);}
         }
         else if (loadFinished) tail.complete(null);
     }

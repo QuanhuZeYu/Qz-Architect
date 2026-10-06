@@ -10,6 +10,7 @@ import club.heiqi.qz_architect.core.instance.InstanceDirectory.Code;
 import club.heiqi.qz_architect.core.instance.InstanceDirectory.OperationKind;
 import club.heiqi.qz_architect.core.instance.InstanceFacts;
 import club.heiqi.qz_architect.core.instance.Materials;
+import club.heiqi.qz_architect.core.construction.ConstructionConfig;
 import club.heiqi.qz_architect.core.instance.InstanceWireCodec;
 import club.heiqi.qz_architect.core.instance.InstanceWireCodec.Detail;
 import club.heiqi.qz_architect.core.instance.InstanceWireCodec.Kind;
@@ -36,6 +37,11 @@ public final class InstancePanelController implements AutoCloseable {
     private long materialVersion,materialQueriedRevision,materialGeneration;
     private String materialDescription="";
     private boolean needsForce;
+    private UUID controlRequest,controlQuery;
+    private boolean controlUnconfirmed,controlQueried;
+    private long controlStarted,controlQueriedRevision;
+    private String controlAction;
+    private ConstructionConfig confirmedConfig;
     private final java.util.function.BooleanSupplier sourceScope;
     private boolean sourceCurrent(){return !closed&&sourceScope.getAsBoolean();}
     private static final org.apache.logging.log4j.Logger LOG=org.apache.logging.log4j.LogManager.getLogger("QzArchitect");
@@ -55,7 +61,7 @@ public final class InstancePanelController implements AutoCloseable {
     public SpatialTransform trial(){return trial;}
     public int intentCount(){return ordered.size();}
     public OperationKind editing(){return editing;}
-    public boolean waiting(){return mutation!=null||beginRequest!=null||materialMutation!=null;}
+    public boolean waiting(){return mutation!=null||beginRequest!=null||materialMutation!=null||controlRequest!=null;}
     public boolean current(){return client.ready()&&selected!=null&&detail()!=null&&!client.detailStale(selected);}
     public boolean qualified(){
         Detail d=detail();Occupation o=d==null?null:d.operation;
@@ -66,11 +72,12 @@ public final class InstancePanelController implements AutoCloseable {
     private void sync(){
         if(closed)return;
         if(!client.ready()||connectionEpoch!=null&&!Objects.equals(connectionEpoch,client.epoch())){
-            clearEdit();beginRequest=null;mutation=null;materialMutation=null;materialUnknown=false;confirmation=null;message="连接已变化，请查询当前事实；旧交互已结束";
+            clearEdit();beginRequest=null;mutation=null;controlRequest=null;controlQuery=null;controlQueried=false;materialMutation=null;materialUnknown=false;confirmation=null;message="连接已变化，请查询当前事实；旧交互已结束";
         }
         connectionEpoch=client.epoch();
-        if(selected!=null&&!client.directory().containsKey(selected)){selected=null;clearEdit();confirmation=null;materialMutation=null;materialUnknown=false;needsForce=false;}
+        if(selected!=null&&!client.directory().containsKey(selected)){selected=null;controlRequest=null;controlQuery=null;clearEdit();confirmation=null;materialMutation=null;materialUnknown=false;needsForce=false;}
         Detail d=detail();
+        if(controlQueried&&(!current()||d.facts.revision!=controlQueriedRevision))controlQueried=false;
         if(materialQueried&&(!current()||d.facts.revision!=materialQueriedRevision))materialQueried=false;
         if(operation!=null&&d!=null&&!client.detailStale(selected)&&!qualified())clearEdit();
         if(confirmation!=null&&(!current()||d.facts.revision!=confirmation.revision||d.hasItems!=confirmation.hasItems))confirmation=null;
@@ -78,6 +85,14 @@ public final class InstancePanelController implements AutoCloseable {
     }
     private void result(Reply reply){
         if(closed)return;
+        if(reply.request!=null&&reply.request.equals(controlQuery)){
+            controlQuery=null;controlQueried=sourceCurrent()&&reply.kind==Kind.RESULT&&reply.code==Code.OK&&reply.detail!=null&&Objects.equals(selected,reply.detail.facts.id)&&current()&&reply.detail.facts.revision==detail().facts.revision;if(controlQueried)controlQueriedRevision=detail().facts.revision;
+        }
+        if(reply.request!=null&&reply.request.equals(controlRequest)){
+            if(!sourceCurrent())return;
+            LOG.info("ui.construction_result instance={} request={} action={} code={} elapsedMs={}",selected,controlRequest,controlAction,reply.code,java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(System.nanoTime()-controlStarted));
+            controlRequest=null;controlQueried=false;message=reply.message;sync();return;
+        }
         if(reply.request!=null&&reply.request.equals(beginRequest)){
             beginRequest=null;
             if(reply.kind==Kind.RESULT&&reply.code==Code.OK&&reply.detail!=null&&reply.detail.operation!=null
@@ -105,7 +120,7 @@ public final class InstancePanelController implements AutoCloseable {
     public void materialFactsQueried(){if(materialMutation!=null&&materialUnknown){materialQueried=true;materialQueriedRevision=detail().facts.revision;message=materialDescription+" · 已查询当前库存与背包，可显式结束本次等待；历史移动量仍未确认";signal();}}
     public boolean needsForce(){return needsForce;}
     public boolean dangerousConfirmation(){return confirmation!=null&&!confirmation.action.equals("scan");}
-    public String confirmationLabel(){return confirmation==null?"确认操作":confirmation.action.equals("admin")?"确认删除":confirmation.action.equals("force")?"确认强制取消":confirmation.action.equals("cancel")?"确认取消":"确认扫描操作";}
+    public String confirmationLabel(){return confirmation==null?"确认操作":confirmation.action.equals("buildOn")?"确认开启建造":confirmation.action.equals("buildOff")?"确认关闭建造":confirmation.action.equals("config")?"确认修改配置":confirmation.action.equals("admin")?"确认删除":confirmation.action.equals("force")?"确认强制取消":confirmation.action.equals("cancel")?"确认取消":"确认扫描操作";}
     public boolean materialWaiting(){return materialMutation!=null;}
     public void deposit(Materials.Page page,Materials.Source source,long amount){
         requireMaterialPage(page);if(source==null||!page.sources.contains(source))throw new IllegalArgumentException("请重新选择已确认的背包物品");
@@ -132,6 +147,7 @@ public final class InstancePanelController implements AutoCloseable {
         });message=materialDescription+" · 等待服务端实际移动结果";LOG.info("ui.material_submit instance={} action={} request={} amount={}",instance,action,materialMutation,amount);signal();
     }
     public void query(){
+        if(controlRequest!=null){controlUnconfirmed=true;controlQueried=false;client.markUnconfirmed(controlRequest);if(selected!=null&&client.ready())controlQuery=client.queryDetail(selected);}
         markMaterialUnconfirmed();
         if(mutation!=null)client.markUnconfirmed(mutation);
         if(beginRequest!=null)client.markUnconfirmed(beginRequest);
@@ -140,6 +156,7 @@ public final class InstancePanelController implements AutoCloseable {
     }
     /** 已显式查询后放下旧等待；不根据当前状态推断一次旧请求的历史结果。 */
     public void endWaiting(){
+        if(controlRequest!=null){if(!sourceCurrent()||!current()||!controlUnconfirmed||!controlQueried||detail().facts.revision!=controlQueriedRevision)throw new IllegalStateException("请先查询成功的当前建造事实，再结束本次等待");UUID old=controlRequest;controlRequest=null;controlQuery=null;client.forgetUnconfirmed(old);message="已结束建造或配置的本地等待；历史结果未确认，不会重发";signal();return;}
         if(materialMutation!=null){if(!sourceCurrent()||!current()||!materialUnknown||!materialQueried||detail().facts.revision!=materialQueriedRevision)throw new IllegalStateException("请先刷新材料与背包事实，再显式结束未知结果等待");materialGeneration++;client.detachMaterialMutation(materialMutation);materialMutation=null;materialUnknown=false;message="已查询当前库存并结束本次等待；历史移动量仍未确认，不会重发存取";signal();return;}
         if(beginRequest!=null||mutation!=null){
             if(beginRequest!=null)client.cancelPendingBegin(beginRequest);
@@ -182,6 +199,18 @@ public final class InstancePanelController implements AutoCloseable {
         if(waiting()||operation!=null)throw new IllegalStateException("请先结束当前交互");
         mutation=client.create(content,x,y,z,type);message="正在校验正式蓝图并创建；缺文件将由服务端报告";signal();
     }
+    public void prepareBuild(){
+        requireCurrent();if(waiting()||detail().operation!=null||detail().facts.buildStopping)throw new IllegalStateException("请先结束当前操作或等待收尾");
+        InstanceFacts f=detail().facts;String action=f.buildOn?"buildOff":"buildOn";
+        String text=f.buildOn?"确认关闭建造？等待在途动作结果记录与材料结算后才解锁容器，保留已建世界内容、需求和完成记录；扫描可以继续。":"确认开启建造？将恢复世界内容，生存实例消耗实例库存；缺料或暂无可执行内容时仍锁定容器。扫描可与建造并行，关闭面板不会停止作业。";
+        confirmation=new Confirmation(selected,f.revision,action,text+" 实例："+selected,detail().hasItems);signal();
+    }
+    public void prepareConfig(ConstructionConfig config){
+        requireCurrent();InstanceFacts f=detail().facts;if(waiting()||detail().operation!=null||f.scan==InstanceFacts.Scan.RUNNING||f.scan==InstanceFacts.Scan.STOPPING||f.buildOn||f.buildStopping||f.containerLocked)throw new IllegalStateException("请先停止扫描与建造并等待收尾");
+        confirmedConfig=config;String text="确认修改建造配置？方向 "+config.axis+(config.reverse?" 负向":" 正向")+"，区块切片 "+config.chunkSlices+"，创造强制覆盖 "+config.force+"，保留连接 "+config.retainConnections+"。";
+        if(config.retainConnections!=f.construction.retainConnections)text+="保留连接信息改变后需手动重新扫描，不撤销已有世界结果。";else text+="保留现有需求与完成记录，按新配置处理剩余内容。";
+        confirmation=new Confirmation(selected,f.revision,"config",text+" 实例："+selected,detail().hasItems);signal();
+    }
     public void prepare(String action){
         requireCurrent();if(waiting())throw new IllegalStateException("当前修改结果尚未确认");
         if(!action.equals("scan")&&!action.equals("cancel")&&!action.equals("admin")&&!action.equals("force"))throw new IllegalArgumentException("未知确认动作");
@@ -200,7 +229,7 @@ public final class InstancePanelController implements AutoCloseable {
     }
     private static String scanConfirmation(InstanceFacts.Scan scan){
         if(scan==InstanceFacts.Scan.NOT_REQUESTED)return "确认永久结束调整并固定内容及位置，然后开始需求扫描？扫描不会自动建造。";
-        if(scan==InstanceFacts.Scan.RUNNING)return "确认停止本轮需求扫描？世界内容不会改变，固定内容和位置保持。";
+        if(scan==InstanceFacts.Scan.RUNNING)return "确认停止本轮需求扫描？同时关闭建造，等待在途动作结果记录和材料结算后丢弃本轮结果与进度。已建世界内容与剩余物品保留，固定内容和位置保持。";
         if(scan==InstanceFacts.Scan.AWAITING_IMPLEMENTATION)return "扫描器尚待接入，确认重新请求扫描？固定内容和位置保持。";
         return "确认手动重新扫描当前需求？扫描不会自动建造，固定内容和位置保持。";
     }
@@ -208,7 +237,12 @@ public final class InstancePanelController implements AutoCloseable {
     public void confirm(){
         requireCurrent();Confirmation c=confirmation;
         if(c==null||!c.id.equals(selected)||c.revision!=detail().facts.revision||c.hasItems!=detail().hasItems||waiting())throw new IllegalStateException("确认已失效，请查看当前详情后重新确认");
-        if(c.action.equals("force")){
+        if(c.action.equals("buildOn")||c.action.equals("buildOff")||c.action.equals("config")){
+            controlStarted=System.nanoTime();controlAction=c.action;controlUnconfirmed=false;controlQueried=false;controlQuery=null;
+            controlRequest=c.action.equals("config")?client.constructionConfig(c.id,c.revision,confirmedConfig):client.build(c.id,c.revision,c.action.equals("buildOn"));
+            LOG.info("ui.construction_submit instance={} request={} action={} revision={}",c.id,controlRequest,c.action,c.revision);
+        }
+        else if(c.action.equals("force")){
             final UUID instance=c.id,epoch=client.epoch();final long generation=++materialGeneration;materialDescription=c.text;materialUnknown=false;materialQueried=false;
             materialMutation=client.forceCancel(c.id,c.revision,reply->{if(generation!=materialGeneration||!sourceCurrent()||!Objects.equals(epoch,client.epoch())||!instance.equals(selected)||!instance.equals(reply.instance))return;materialUnknown=reply.code==Materials.Code.UNKNOWN;if(!materialUnknown)materialMutation=null;needsForce=reply.code==Materials.Code.NEEDS_FORCE;materialVersion++;message=reply.code==Materials.Code.ACCEPTED?"服务端已接管强制取消与物品掉落；尚未确认删除完成，请查询目录":reply.code==Materials.Code.UNKNOWN?"强制取消结果未确认；查询当前事实，不重发":reply.message;LOG.info("ui.force_cancel_result instance={} code={}",instance,reply.code);signal();});
         }

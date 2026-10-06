@@ -127,6 +127,8 @@ public final class InstanceClient {
     public void cancelPendingBegin(UUID request){
         Pending p=pending.get(request);if(p!=null&&p.request.action==Action.BEGIN)cancelledBegins.add(request);
     }
+    public UUID build(UUID instance,long factsRevision,boolean enabled){requireReady();UUID id=UUID.randomUUID();Request message=new Request(Action.BUILD,epoch,id,instance,null,factsRevision,0,0,0,null,null,null,null,0,null);message.buildEnabled=enabled;send(message);return id;}
+    public UUID constructionConfig(UUID instance,long factsRevision,club.heiqi.qz_architect.core.construction.ConstructionConfig config){requireReady();UUID id=UUID.randomUUID();Request message=new Request(Action.CONSTRUCTION_CONFIG,epoch,id,instance,null,factsRevision,0,0,0,null,null,null,null,0,null);message.construction=Objects.requireNonNull(config);send(message);return id;}
     public UUID scan(UUID id,long revision){return request(Action.SCAN,id,null,revision,0,0,0,null,null,null,null,0,null);}
     public UUID cancel(UUID id,UUID operation,long revision){return request(Action.CANCEL,id,operation,revision,0,0,0,null,null,null,null,0,null);}
     /** UI必须先展示当前身份/位置及掉落去向的确认；权限仍由service真实actor裁决。 */
