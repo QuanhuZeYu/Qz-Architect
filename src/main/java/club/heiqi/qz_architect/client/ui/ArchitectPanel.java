@@ -17,9 +17,9 @@ import club.heiqi.qz_architect.core.instance.InstanceWireCodec.Row;
 import club.heiqi.qz_architect.core.space.SpatialTransform;
 import club.heiqi.uilib.ui.reactive.Computed;
 import club.heiqi.uilib.ui.reactive.Signal;
-import club.heiqi.uilib.ui.scene.control.SceneButton;
+import club.heiqi.uilib.ui.scene.control.SceneButtonVariant;
+import club.heiqi.uilib.ui.scene.control.SceneSlider;
 import club.heiqi.uilib.ui.scene.control.SceneInputType;
-import club.heiqi.uilib.ui.scene.control.SceneScrollbar;
 import club.heiqi.uilib.ui.scene.control.SceneTextInput;
 import club.heiqi.uilib.ui.scene.host.AbstractSceneHostWidget;
 import club.heiqi.uilib.ui.scene.host.lwjgl.LwjglInputSource;
@@ -27,10 +27,7 @@ import club.heiqi.uilib.ui.scene.host.lwjgl.LwjglStateReader;
 import club.heiqi.uilib.ui.scene.layout.CrossAxisAlign;
 import club.heiqi.uilib.ui.scene.node.SceneNode;
 import club.heiqi.uilib.ui.scene.runtime.MountHandle;
-import club.heiqi.uilib.ui.scene.runtime.SceneScrolls;
-import club.heiqi.uilib.ui.scene.theme.SceneSurfaceBinder;
 import club.heiqi.uilib.ui.scene.theme.SceneTheme;
-import club.heiqi.uilib.ui.scene.theme.SceneThemes;
 import club.heiqi.uilib.ui.screen.McScreenBridge;
 import club.heiqi.uilib.ui.screen.UiScreenManager;
 
@@ -64,6 +61,7 @@ public final class ArchitectPanel {
         private final Signal<Integer> pulse=Signal.create(0);
         private final Signal<String> previewError=Signal.create("");
         private final Signal<Integer> page=Signal.create(0);
+        private final Signal<String> tab=Signal.create("overview"),search=Signal.create("");
         private final boolean admin;
         private final Signal<String> dx=Signal.create("0"),dy=Signal.create("0"),dz=Signal.create("0");
         private final Signal<String> opacity=Signal.create("0.5");
@@ -80,14 +78,9 @@ public final class ArchitectPanel {
             this.client=client;this.admin=admin;
             model=new InstancePanelController(client.instances(),player,this::changed);
             runtime.__runRoot(()->{
-                root=SceneNode.column();root.setFillParentWidth(true);root.setFillParentHeight(true);root.setPadding(12);root.setGap(8);
-                root.setCrossAxisAlign(admin?CrossAxisAlign.CENTER:CrossAxisAlign.START);
-                SceneNode scroll=SceneNode.row(6);scroll.setFillParentWidth(true);scroll.setFillParentHeight(true);scroll.setMaxWidth(admin?760:420);
-                SceneNode viewport=SceneNode.column();viewport.setFillParentHeight(true);viewport.setFlexGrow(1);viewport.setScrollable(true);viewport.setClipChildren(true);viewport.setPadding(10);
-                surface(viewport,SceneTheme.Role.GROUP);scroll.appendChild(viewport);
-                content=column();viewport.appendChild(content);
-                scroll.appendChild(SceneScrollbar.createDefault(runtime,viewport,SceneScrolls.attach(runtime,viewport)).column());root.appendChild(scroll);
-                runtime.bind(Computed.create(()->pulse.get()+":"+page.get()+":"+runtime.fontEpochSignal().get()),ignored->rebuild());
+                root=column().setFillParentHeight(true).setPadding(8).setCrossAxisAlign(admin?CrossAxisAlign.CENTER:CrossAxisAlign.END);
+                content=column().setFillParentHeight(true).setPercentWidth(admin?88:40);content.setFontSizeMetric((node,px)->node.setMaxWidth(px*(admin?84:38)));root.appendChild(content);
+                runtime.bind(Computed.create(()->pulse.get()+":"+page.get()+":"+tab.get()+":"+runtime.fontEpochSignal().get()+":"+runtime.logicalBox().get()),ignored->rebuild());
             });
             model.run(()->{model.query();if(selected!=null)model.select(selected);});
         }
@@ -123,93 +116,80 @@ public final class ArchitectPanel {
             }
             preview=f.id;client.showInstancePreview(f,transform,mode,alpha);
         }
-        private SceneNode column(){SceneNode n=SceneNode.column();n.setFillParentWidth(true);n.setGap(8);return n;}
-        private void surface(SceneNode n,SceneTheme.Role role){
-            SceneSurfaceBinder.bind(runtime,n,SceneThemes.surface(runtime,role),()->true,runtime.interactionState(n));
-        }
+        private SceneNode column(){return PanelStyle.column();}
         private void rebuild(){if(disposed)return;if(mount!=null)mount.dispose();mount=runtime.mount(content,this::buildPage);}
-        private SceneNode text(SceneNode parent,String value){
-            SceneNode n=new SceneNode();n.setText(value);n.setHitTestable(false);n.setFillParentWidth(true);
-            runtime.bind(SceneThemes.foreground(runtime),n::setTextColor);parent.appendChild(n);return n;
-        }
-        private void button(SceneNode parent,String label,boolean enabled,Runnable action){
-            runtime.mount(parent,SceneButton.create(runtime,new SceneButton.Props(Signal.create(label),Signal.create(enabled),()->model.run(action))));
-        }
+        private SceneNode text(SceneNode parent,String value){return PanelStyle.text(runtime,parent,value,false);}
+        private void button(SceneNode parent,String label,boolean enabled,Runnable action){button(parent,label,enabled,SceneButtonVariant.STANDARD,action);}
+        private void button(SceneNode parent,String label,boolean enabled,SceneButtonVariant variant,Runnable action){PanelStyle.button(runtime,parent,label,enabled,variant,()->model.run(action));}
         private void input(SceneNode parent,String label,Signal<String> value,boolean number,int length){
             text(parent,label);
             runtime.mount(parent,SceneTextInput.create(runtime,SceneTextInput.Props.builder(value).maxLength(length)
                 .inputType(number?SceneInputType.NUMBER:SceneInputType.TEXT).onChange(next->{value.set(next);if(value==opacity)syncPreview();}).build()));
         }
         private SceneNode buildPage(){
-            SceneNode n=column();text(n,"Qz Architect · 实例控制");
-            text(n,model.client.ready()?(model.client.directoryUpdating()?"目录同步中；当前仍显示上次完整目录":"已连接服务器") : "服务器连接／事实恢复握手中");
-            text(n,model.message());
-            runtime.bind(previewError,text(n,previewError.get())::setText);
-            if(model.client.refreshError()!=null)text(n,model.client.refreshError());
-            button(n,"查询当前状态",true,model::query);
-            if(model.waiting())button(n,"结束本地等待（不重发修改）",true,model::endWaiting);
-            if(admin)directory(n);details(n);return n;
+            SceneNode panel=column().setFillParentHeight(true);PanelStyle.surface(runtime,panel,SceneTheme.Role.PANEL);Detail detail=model.detail();
+            String identity=model.selected()==null?"尚未选择":"实例 "+PanelStyle.shortId(model.selected());
+            PanelStyle.header(runtime,panel,admin?"SERVER INSTANCE MANAGER":"BLUEPRINT INSTANCE",admin?"实例管理器":identity,detail==null?(admin?"查找、查看与清理服务端实例":"正在读取实例详情"):"维度 "+detail.facts.dimension+" · "+phase(detail.facts),()->Minecraft.getMinecraft().displayGuiScreen(null));
+            boolean confirming=!model.confirmation().isEmpty();
+            if(!admin&&!confirming){SceneNode tabs=null;int tabIndex=0;for(String name:new String[]{"overview","adjust","materials","display"}){if(tabIndex++%(narrow()?2:4)==0){tabs=PanelStyle.row(panel);PanelStyle.fixedChromeHeight(runtime,tabs);}button(PanelStyle.cell(tabs).setPercentWidth(narrow()?48:23),name.equals("overview")?"概览":name.equals("adjust")?"调整":name.equals("materials")?"材料":"显示",true,tab.get().equals(name)?SceneButtonVariant.PRIMARY:SceneButtonVariant.STANDARD,()->tab.set(name));}}
+            if(confirming){confirmationText(PanelStyle.scroll(runtime,panel));}
+            else if(admin){SceneNode layout=(narrow()?column():SceneNode.row(10).setFillParentWidth(true)).setFlexGrow(1);panel.appendChild(layout);SceneNode left=column().setFillParentHeight(true).setPercentWidth(narrow()?100:42).setFlexGrow(2).setMinWidth(1),right=column().setFillParentHeight(true).setPercentWidth(narrow()?100:56).setFlexGrow(3).setMinWidth(1);layout.appendChild(left);layout.appendChild(right);directory(PanelStyle.scroll(runtime,left));SceneNode detailBody=PanelStyle.scroll(runtime,right);facts(detailBody,detail);}
+            else {SceneNode body=PanelStyle.scroll(runtime,panel);if(detail==null)text(PanelStyle.card(runtime,body),"正在读取所选实例…");else if(tab.get().equals("overview")){facts(body,detail);overview(body,detail);}else if(tab.get().equals("adjust"))adjustPage(body,detail);else if(tab.get().equals("display"))displayPage(body,detail);else {SceneNode empty=PanelStyle.card(runtime,body);text(empty,"材料清单暂未开放");PanelStyle.text(runtime,empty,"当前版本可调整、扫描与修改显示。材料收集与建造将在后续提供。",true);}}
+            SceneNode footer=PanelStyle.footer(runtime,panel);PanelStyle.text(runtime,footer,model.waiting()?"结果等待中 · 可查询确认":model.editing()==null?"查看中":model.qualified()?"编辑中 · 仅提交后共享":"编辑资格待确认",true);text(footer,model.message());runtime.bind(previewError,text(footer,previewError.get())::setText);if(model.client.refreshError()!=null)text(footer,model.client.refreshError());
+            if(!model.confirmation().isEmpty())confirmation(footer);
+            else if(admin){button(footer,"删除所选实例…",model.current()&&!model.waiting(),SceneButtonVariant.DANGER,()->model.prepare("admin"));}
+            else if(model.editing()!=null){boolean enabled=model.qualified()&&!model.waiting();SceneNode actions=PanelStyle.row(footer);button(PanelStyle.cell(actions),"取消编辑",enabled,model::abandon);button(PanelStyle.cell(actions),"提交修改",enabled,SceneButtonVariant.PRIMARY,()->{if(model.editing()==OperationKind.ADJUSTMENT)model.commit();else model.display(display.get(),Float.parseFloat(opacity.get()));});}
+            SceneNode query=PanelStyle.row(footer);button(PanelStyle.cell(query),"查询当前状态",true,model::query);if(model.waiting())button(PanelStyle.cell(query),"结束等待",true,model::endWaiting);return panel;
         }
+        private boolean narrow(){return runtime.logicalBox().get().widthPx()<root.getFontSize()*35;}
+        private String phase(InstanceFacts f){return f.phase==InstanceFacts.Phase.ADJUSTING?"调整阶段":"已固定";}
         private void directory(SceneNode n){
-            text(n,"服务器实例 · 点击只读观察");
-            List<Row> rows=new ArrayList<>(model.client.directory().values());
-            int pages=Math.max(1,(rows.size()+11)/12),index=Math.min(page.get(),pages-1);
-            text(n,"第 "+(index+1)+" / "+pages+" 页，共 "+rows.size()+" 个实例");
-            for(int at=index*12;at<Math.min(rows.size(),index*12+12);at++){
-                Row row=rows.get(at);
-                button(n,(row.id.equals(model.selected())?"● ":"")+row.id+" · 维度 "+row.dimension+" · "+(row.type==InstanceFacts.Type.CREATIVE?"创造":"生存")
-                    +" · "+(row.phase==InstanceFacts.Phase.ADJUSTING?"调整":"已固定"),!model.waiting()&&model.editing()==null,()->model.select(row.id));
-            }
-            button(n,"上一页",index>0,()->page.set(index-1));button(n,"下一页",index+1<pages,()->page.set(index+1));
+            input(n,"搜索 UUID 或维度",search,false,128);button(n,"搜索",true,()->{page.set(0);pulse.set(pulse.get()+1);});
+            List<Row> rows=new ArrayList<>();String needle=search.get().toLowerCase(java.util.Locale.ROOT);for(Row row:model.client.directory().values())if((row.id+" "+row.dimension).toLowerCase(java.util.Locale.ROOT).contains(needle))rows.add(row);
+            int pages=Math.max(1,(rows.size()+11)/12),index=Math.min(page.get(),pages-1);PanelStyle.pair(runtime,n,"服务器实例",rows.size()+" 个 · 第 "+(index+1)+" / "+pages+" 页");
+            for(int at=index*12;at<Math.min(rows.size(),index*12+12);at++){Row row=rows.get(at);SceneNode card=PanelStyle.card(runtime,n);text(card,"实例 "+PanelStyle.shortId(row.id));PanelStyle.text(runtime,card,"维度 "+row.dimension+" · "+(row.phase==InstanceFacts.Phase.ADJUSTING?"调整阶段":"已固定"),true);PanelStyle.text(runtime,card,row.type==InstanceFacts.Type.CREATIVE?"创造实例":"生存实例",true);button(card,row.id.equals(model.selected())?"已选择":"查看详情",!model.waiting()&&model.editing()==null,row.id.equals(model.selected())?SceneButtonVariant.PRIMARY:SceneButtonVariant.STANDARD,()->model.select(row.id));}
+            if(rows.isEmpty())text(PanelStyle.card(runtime,n),"没有匹配的实例");SceneNode nav=PanelStyle.row(n);button(PanelStyle.cell(nav),"上一页",index>0,()->page.set(index-1));button(PanelStyle.cell(nav),"下一页",index+1<pages,()->page.set(index+1));
         }
-        private void details(SceneNode n){
-            Detail d=model.detail();if(d==null){text(n,"选择实例后显示当前详情");return;}
-            InstanceFacts f=d.facts;text(n,"实例 "+f.id);text(n,"创建者 "+f.owner+" · 维度 "+f.dimension);
-            text(n,"尺寸 "+f.sizeX+" × "+f.sizeY+" × "+f.sizeZ+" · 世界锚点 "+InstancePanelController.position(f.transform));
-            text(n,"方向 "+Arrays.toString(f.transform.basis())+" · "+(f.phase==InstanceFacts.Phase.ADJUSTING?"可调整":"内容与变换已永久固定"));
-            text(n,"扫描："+scanLabel(f.scan));
-            text(n,"展示："+(f.display==InstanceFacts.Display.TERRAIN?"地形":"逐方块")+" · 透明度 "+f.opacity);
-            if(f.contentProblem!=null)text(n,"蓝图内容不可用："+f.contentProblem);
-            if(!model.current())text(n,"详情已过时或正在读取，请查询后再修改");
-            text(n,d.operation==null?"编辑空闲":"当前操作者 "+d.operation.player+" · 连接 "+d.operation.connection+" · "+(d.operation.kind==OperationKind.ADJUSTMENT?"调整":"展示编辑"));
-            if(admin){
-                button(n,"管理员删除实例",model.current()&&!model.waiting(),()->model.prepare("admin"));
-                confirmation(n);return;
-            }
-            boolean idle=model.current()&&!model.waiting()&&d.operation==null;
-            button(n,"开始调整",idle&&f.phase==InstanceFacts.Phase.ADJUSTING,()->model.begin(OperationKind.ADJUSTMENT));
-            button(n,"编辑展示",idle,()->{opacity.set(Float.toString(f.opacity));display.set(f.display);model.begin(OperationKind.DISPLAY);});
-            if(model.editing()==OperationKind.ADJUSTMENT)adjust(n);
-            if(model.editing()==OperationKind.DISPLAY)showDisplay(n);
-            if(d.operation!=null&&model.editing()==null)button(n,"结束当前查询到的本人编辑",model.current()&&!model.waiting(),model::abandonObserved);
-            button(n,f.scan==InstanceFacts.Scan.RUNNING?"停止扫描":f.scan==InstanceFacts.Scan.NOT_REQUESTED?"固定内容并开始扫描":"重新扫描",idle&&f.scan!=InstanceFacts.Scan.STOPPING,()->model.prepare("scan"));
-            button(n,"取消实例",model.current()&&!model.waiting(),()->model.prepare("cancel"));
-            confirmation(n);
+        private void facts(SceneNode n,Detail d){
+            if(d==null){text(PanelStyle.card(runtime,n),"选择实例后显示详情");return;}InstanceFacts f=d.facts;
+            SceneNode state=PanelStyle.card(runtime,n);text(state,"实例状态");PanelStyle.pair(runtime,state,"当前阶段",phase(f));PanelStyle.pair(runtime,state,"蓝图本体",f.contentAvailable()?"已就绪":"未就绪");PanelStyle.pair(runtime,state,"扫描",scanLabel(f.scan));PanelStyle.pair(runtime,state,"修改权",d.operation==null?"空闲":d.operation.kind==OperationKind.ADJUSTMENT?"调整中":"显示编辑中");
+            SceneNode properties=PanelStyle.card(runtime,n);text(properties,"位置与当前属性");PanelStyle.pair(runtime,properties,"锚点",InstancePanelController.position(f.transform));PanelStyle.pair(runtime,properties,"尺寸",f.sizeX+" × "+f.sizeY+" × "+f.sizeZ);PanelStyle.pair(runtime,properties,"渲染模式",f.display==InstanceFacts.Display.TERRAIN?"地形":"逐方块");PanelStyle.pair(runtime,properties,"透明度",Float.toString(f.opacity));
+            if(admin){SceneNode identity=PanelStyle.card(runtime,n);text(identity,"实例身份");text(identity,"实例 "+f.id);text(identity,"创建者 "+f.owner);text(identity,"方向 "+Arrays.toString(f.transform.basis()));}
+            if(f.contentProblem!=null){SceneNode reason=PanelStyle.card(runtime,n);text(reason,"内容不可用原因");text(reason,f.contentProblem);}if(!model.current())PanelStyle.text(runtime,n,"详情等待确认，请查询后再修改。",true);
         }
+        private void overview(SceneNode n,Detail d){
+            InstanceFacts f=d.facts;boolean idle=model.current()&&!model.waiting()&&d.operation==null;
+            button(n,"进入调整",idle&&f.phase==InstanceFacts.Phase.ADJUSTING,SceneButtonVariant.PRIMARY,()->{tab.set("adjust");model.begin(OperationKind.ADJUSTMENT);});
+            button(n,f.scan==InstanceFacts.Scan.RUNNING?"停止扫描…":f.scan==InstanceFacts.Scan.NOT_REQUESTED?"开始扫描…":"重新扫描…",idle&&f.scan!=InstanceFacts.Scan.STOPPING,()->model.prepare("scan"));
+            PanelStyle.text(runtime,n,"首次扫描会固定内容与变换，此后无法再调整。关闭面板不会停止扫描。",true);
+            if(d.operation!=null&&model.editing()==null)button(n,"结束当前查询到的本人编辑",model.current()&&!model.waiting(),model::abandonObserved);button(n,"取消实例…",model.current()&&!model.waiting(),SceneButtonVariant.DANGER,()->model.prepare("cancel"));
+        }
+        private void adjustPage(SceneNode n,Detail d){
+            if(model.editing()==OperationKind.ADJUSTMENT&&model.trial()!=null){adjust(n);return;}
+            text(PanelStyle.card(runtime,n),d.facts.phase==InstanceFacts.Phase.ADJUSTING?"进入编辑后可试调锚点与方向。":"内容与变换已固定，无法继续调整。");button(n,"开始调整",model.current()&&!model.waiting()&&d.operation==null&&d.facts.phase==InstanceFacts.Phase.ADJUSTING,SceneButtonVariant.PRIMARY,()->model.begin(OperationKind.ADJUSTMENT));
+        }
+        private void displayPage(SceneNode n,Detail d){
+            if(model.editing()==OperationKind.DISPLAY){showDisplay(n);return;}text(PanelStyle.card(runtime,n),"显示设置只影响本实例的展示。");button(n,"编辑显示",model.current()&&!model.waiting()&&d.operation==null,SceneButtonVariant.PRIMARY,()->{opacity.set(Float.toString(d.facts.opacity));display.set(d.facts.display);model.begin(OperationKind.DISPLAY);});
+        }
+        private void confirmationText(SceneNode n){if(!model.confirmation().isEmpty()){SceneNode warning=column().setPadding(10);n.appendChild(warning);PanelStyle.surface(runtime,warning,SceneTheme.Role.OVERLAY);text(warning,admin?"确认删除实例？":"确认当前操作？");text(warning,model.confirmation());}}
         private void confirmation(SceneNode n){
-            String confirmation=model.confirmation();if(!confirmation.isEmpty()){
-                text(n,confirmation);button(n,"确认当前实例状态",true,model::confirm);button(n,"返回",true,model::dismissConfirmation);
-            }
+            String confirmation=model.confirmation();if(!confirmation.isEmpty()){SceneNode actions=PanelStyle.row(n);button(PanelStyle.cell(actions),"返回",true,model::dismissConfirmation);button(PanelStyle.cell(actions),admin?"确认删除":"确认操作",true,admin?SceneButtonVariant.DANGER:SceneButtonVariant.PRIMARY,model::confirm);}
         }
         private void adjust(SceneNode n){
-            boolean enabled=model.qualified()&&!model.waiting();
-            text(n,"本地试调 · "+model.intentCount()+" 步 · 锚点 "+InstancePanelController.position(model.trial()));
-            text(n,"本地方向 "+Arrays.toString(model.trial().basis())+"；仅提交后共享变更");
-            button(n,"参照系："+(frame.get()==SpatialTransform.Frame.WORLD?"世界":"蓝图局部")+"（点击切换）",enabled,()->{frame.set(frame.get()==SpatialTransform.Frame.WORLD?SpatialTransform.Frame.LOCAL:SpatialTransform.Frame.WORLD);pulse.set(pulse.get()+1);});
-            input(n,"平移 X（整格）",dx,true,20);input(n,"平移 Y（整格）",dy,true,20);input(n,"平移 Z（整格）",dz,true,20);
-            button(n,"加入平移",enabled,()->model.append(Adjustment.translate(Long.parseLong(dx.get()),Long.parseLong(dy.get()),Long.parseLong(dz.get()),frame.get())));
-            for(SpatialTransform.Axis axis:SpatialTransform.Axis.values()){
-                button(n,"绕 "+axis+" 轴 +90°",enabled,()->model.append(Adjustment.rotate(axis,1,frame.get())));
-                button(n,"绕 "+axis+" 轴 -90°",enabled,()->model.append(Adjustment.rotate(axis,-1,frame.get())));
-                button(n,"沿 "+axis+" 轴镜像",enabled,()->model.append(Adjustment.mirror(axis,frame.get())));
-            }
-            button(n,"重置本次试调",enabled,model::resetTrial);button(n,"提交全部试调",enabled,model::commit);button(n,"放弃本次编辑",enabled,model::abandon);
+            boolean enabled=model.qualified()&&!model.waiting();SceneNode trial=PanelStyle.card(runtime,n);text(trial,"本次试调 · "+model.intentCount()+" 步");PanelStyle.pair(runtime,trial,"锚点",InstancePanelController.position(model.trial()));text(trial,"方向 "+Arrays.toString(model.trial().basis()));
+            SceneNode move=PanelStyle.card(runtime,n);text(move,"平移参照系");SceneNode frames=PanelStyle.row(move);for(SpatialTransform.Frame value:SpatialTransform.Frame.values())button(PanelStyle.cell(frames),value==SpatialTransform.Frame.WORLD?"世界":"蓝图局部",enabled,frame.get()==value?SceneButtonVariant.PRIMARY:SceneButtonVariant.STANDARD,()->{frame.set(value);pulse.set(pulse.get()+1);});
+            SceneNode xyz=PanelStyle.row(move);input(PanelStyle.cell(xyz).setPercentWidth(30),"X",dx,true,20);input(PanelStyle.cell(xyz).setPercentWidth(30),"Y",dy,true,20);input(PanelStyle.cell(xyz).setPercentWidth(30),"Z",dz,true,20);
+            button(move,"加入平移",enabled,()->model.append(Adjustment.translate(Long.parseLong(dx.get()),Long.parseLong(dy.get()),Long.parseLong(dz.get()),frame.get())));
+            SceneNode rotation=PanelStyle.card(runtime,n);text(rotation,"旋转 · 90°");for(SpatialTransform.Axis axis:SpatialTransform.Axis.values()){SceneNode row=PanelStyle.row(rotation);text(PanelStyle.cell(row).setPercentWidth(20),axis.toString());button(PanelStyle.cell(row).setPercentWidth(38),"+90°",enabled,()->model.append(Adjustment.rotate(axis,1,frame.get())));button(PanelStyle.cell(row).setPercentWidth(38),"−90°",enabled,()->model.append(Adjustment.rotate(axis,-1,frame.get())));}
+            SceneNode mirror=PanelStyle.card(runtime,n);text(mirror,"镜像");SceneNode axes=PanelStyle.row(mirror);for(SpatialTransform.Axis axis:SpatialTransform.Axis.values())button(PanelStyle.cell(axes).setPercentWidth(30),axis.toString(),enabled,()->model.append(Adjustment.mirror(axis,frame.get())));button(n,"重置本次试调",enabled,model::resetTrial);
         }
         private void showDisplay(SceneNode n){
-            boolean enabled=model.qualified()&&!model.waiting();
-            button(n,"展示模式："+(display.get()==InstanceFacts.Display.TERRAIN?"地形":"逐方块")+"（点击切换）",enabled,()->{display.set(display.get()==InstanceFacts.Display.TERRAIN?InstanceFacts.Display.PER_BLOCK:InstanceFacts.Display.TERRAIN);changed();});
-            input(n,"透明度（0到1）",opacity,true,16);
-            button(n,"应用展示设置",enabled,()->model.display(display.get(),Float.parseFloat(opacity.get())));button(n,"放弃展示编辑",enabled,model::abandon);
+            boolean enabled=model.qualified()&&!model.waiting();SceneNode modes=PanelStyle.card(runtime,n);text(modes,"渲染模式");SceneNode row=PanelStyle.row(modes);for(InstanceFacts.Display mode:InstanceFacts.Display.values())button(PanelStyle.cell(row),mode==InstanceFacts.Display.TERRAIN?"地形":"逐方块",enabled,display.get()==mode?SceneButtonVariant.PRIMARY:SceneButtonVariant.STANDARD,()->{display.set(mode);changed();});
+            SceneNode alpha=PanelStyle.card(runtime,n);text(alpha,"透明度");
+            // 既有滑块轨道宽 200；可用宽不足时用真实数值输入，保证窄窗口仍可操作。
+            int width=Math.min(runtime.logicalBox().get().widthPx()*content.getPercentWidth()/100,root.getFontSize()*38)-64;
+            if(width>=200)runtime.mount(alpha,SceneSlider.create(runtime,new SceneSlider.Props(Computed.create(()->{try{return Double.valueOf(opacity.get());}catch(NumberFormatException ignored){return Double.valueOf(model.detail().facts.opacity);}}),Signal.create(enabled),0,1,0.01,(value,committing)->{opacity.set(Double.toString(value));syncPreview();})));
+            input(alpha,"透明度（0 到 1）",opacity,true,16);PanelStyle.text(runtime,n,"仅调整本实例显示，不改变世界内容。",true);
         }
         @Override protected SceneNode getRoot(){return root;}
         @Override public void dispose(){

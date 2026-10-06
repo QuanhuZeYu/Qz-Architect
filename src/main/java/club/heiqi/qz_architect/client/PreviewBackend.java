@@ -170,10 +170,10 @@ public final class PreviewBackend {
         state.run(()->{
             GL11.glDisable(GL11.GL_TEXTURE_2D);GL11.glDisable(GL11.GL_LIGHTING);
             GL11.glEnable(GL11.GL_DEPTH_TEST);GL11.glDepthMask(false);
-            GL11.glColor4f(.2f,.9f,.6f,1);box(first,first,cx,cy,cz);
+            GL11.glColor4f(230/255f,184/255f,125/255f,1);box(first,first,cx,cy,cz);
             if(second!=null){
-                GL11.glColor4f(1,.55f,.2f,1);box(second,second,cx,cy,cz);
-                GL11.glColor4f(.3f,.8f,1,1);box(first,second,cx,cy,cz);
+                GL11.glColor4f(143/255f,201/255f,229/255f,1);box(second,second,cx,cy,cz);
+                GL11.glColor4f(200/255f,225/255f,165/255f,1);box(first,second,cx,cy,cz);
             }
         });
     }
