@@ -14,6 +14,11 @@ public final class ClientProxy extends CommonProxy {
         if(client!=null)client.toolController().use(kind);
     }
     @Override public boolean selectionProgress(){return client!=null&&client.toolController()!=null&&client.toolController().progressMode();}
+    @Override protected java.nio.file.Path gameRoot(){return Minecraft.getMinecraft().mcDataDir.toPath().toAbsolutePath().normalize();}
+    @Override protected club.heiqi.qz_architect.core.library.BlueprintLibrary singleplayerLibrary(){
+        if(client==null||client.contents()==null)throw new IllegalStateException("单人捕获本地蓝图库尚未初始化");
+        return client.contents().library();
+    }
     public void initialize(FMLInitializationEvent event){
         super.initialize(event);
         try{client=new ClientRuntime(Minecraft.getMinecraft().mcDataDir.toPath().resolve("qz-architect-client"));}

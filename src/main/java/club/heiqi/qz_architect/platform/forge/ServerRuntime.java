@@ -66,11 +66,15 @@ public final class ServerRuntime {
     private final Map<UUID, CaptureJob> jobs = new LinkedHashMap<>();
     private final Path temporary;
     private final BlueprintLibrary library;
+    private final BlueprintLibrary singleplayerLibrary;
     private final club.heiqi.qz_architect.platform.forge.instance.ForgeInstanceService instances;
     private final VanillaCaptureAdapter adapter = new VanillaCaptureAdapter();
-    public ServerRuntime(Path root) throws IOException {
+    /** 实例及作业数据随世界，蓝图库显式注入游戏根；远端与专用服不自动留本地副本。 */
+    public ServerRuntime(Path root,Path libraryRoot,BlueprintLibrary singleplayerLibrary) throws IOException {
         club.heiqi.qz_architect.platform.forge.content.GregTechCaptureAdapter.register(adapter.registry());
-        library = new BlueprintLibrary(root.resolve("cards"));
+        library = new BlueprintLibrary(libraryRoot);
+        this.singleplayerLibrary=singleplayerLibrary;
+        if(singleplayerLibrary!=null&&Files.isSameFile(singleplayerLibrary.file(new UUID(0,0)).getParent(),library.file(new UUID(0,0)).getParent()))throw new IOException("服务端与本地蓝图库必须独立");
         contentResumes = root.resolve("content-resumes");
         scanResults = root.resolve("scan-results");
         Path parent = root.resolve("capture-temp").toAbsolutePath().normalize();
@@ -241,6 +245,7 @@ public final class ServerRuntime {
         // 各作业共享一个后台线程与字节额度；没有每玩家或全服务端单活跃捕获限制。
         jobs.entrySet().removeIf(entry -> entry.getValue().terminal());
         Path directory = temporary.resolve(request.id.toString()); Files.createDirectory(directory);
+        final boolean[] localCopyScheduled={false};
         CaptureJob job = new CaptureJob(request, new ForgeCaptureSource(world, request), (batch, assembler) -> {
                 // 仅 dev 命令可调：在真正共享后台上延迟，额度仍被持有，便于人工观察积压。
                 int delay = backgroundDelayMillis;
@@ -253,11 +258,21 @@ public final class ServerRuntime {
                 if (failure == null) LOG.info("捕获 {} 阶段={} 批次={} 本体={}", changed.request.id, changed.state(), changed.batches(), changed.identity());
                 else if (changed.identity() != null) LOG.warn("捕获 " + changed.request.id + " 已发布，临时清理失败", failure);
                 else LOG.error("捕获 " + changed.request.id + " 失败", failure);
+                // stage与收尾回调都可报告COMPLETE；同一次捕获只受理一个本地副本。
+                if(changed.state()==CaptureJob.State.COMPLETE&&changed.identity()!=null&&singleplayerLibrary!=null&&!localCopyScheduled[0]){localCopyScheduled[0]=true;copySingleplayerCapture(changed.identity(),changed.request.owner);}
             });
         jobs.put(request.id, job); scheduler.add(job);
         LOG.info("捕获 {} 已接管 世界={} 范围=({},{},{})..({},{},{})", request.id, request.world,
             request.minX, request.minY, request.minZ, request.maxX, request.maxY, request.maxZ);
         return job;
+    }
+    private void copySingleplayerCapture(club.heiqi.qz_architect.core.library.BlueprintIdentity identity,UUID owner){
+        try{executor.execute(()->{
+            String result;
+            try{library.copyTo(identity,singleplayerLibrary);result="捕获已发布到全局蓝图库，并已保留独立本地副本";LOG.info("capture local_copy_complete card={} owner={}",identity.id,owner);}
+            catch(IOException|RuntimeException failure){result="捕获已发布到全局蓝图库；本地副本失败，可在服务端蓝图库手动下载";LOG.warn("capture local_copy_failed card="+identity.id+" owner="+owner,failure);}
+            String message=result;messages.add(()->{if(closed)return;for(Object candidate:net.minecraft.server.MinecraftServer.getServer().getConfigurationManager().playerEntityList){net.minecraft.entity.player.EntityPlayerMP player=(net.minecraft.entity.player.EntityPlayerMP)candidate;if(owner.equals(player.getUniqueID()))player.addChatMessage(new net.minecraft.util.ChatComponentText(message));}});
+        });}catch(java.util.concurrent.RejectedExecutionException failure){LOG.warn("捕获已全局发布，本地副本未受理，可手动下载 card="+identity.id,failure);}
     }
     public void close() {
         if (closed) return; closed = true;

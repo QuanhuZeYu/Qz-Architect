@@ -31,18 +31,39 @@ public final class BlueprintLibrary {
         } finally { Files.deleteIfExists(temporary); }
     }
     public BlueprintIdentity publish(Path body, Path temporary, CaptureRequest request) throws IOException {
-        PngCardWriter.write(body, temporary, request);
-        BlueprintIdentity identity = CardValidator.validate(temporary);
+        // 世界临时目录可能与游戏根不在同一文件系统；正式发布的临时PNG始终靠近目标。
+        Path staged=Files.createTempFile(directory,".capture-",".png");
+        try{PngCardWriter.write(body, staged, request);
+        BlueprintIdentity identity = CardValidator.validate(staged);
         synchronized (this) {
             Path target = file(identity.id);
             if (Files.exists(target)) {
                 if (!CardValidator.validate(target).equals(identity)) throw new IOException("同 UUID 不同本体，拒绝覆盖");
-                Files.delete(temporary);
+                Files.delete(staged);
             } else {
-                // 临时目录与正式目录同一存储位置；原子移交后只清理临时资源。
-                Files.move(temporary, target, StandardCopyOption.ATOMIC_MOVE);
+                // 无覆盖发布；同目录重命名公开完整文件，ATOMIC_MOVE不能承诺不覆盖已有目标。
+                Files.move(staged, target);
             }
         }
         return identity;
+        }finally{Files.deleteIfExists(staged);}
+    }
+    /** 仅复制本库已完整发布的受管卡片；远端文件入库仍须走完整验证的publishReceived。 */
+    public synchronized void copyTo(BlueprintIdentity expected,BlueprintLibrary destination)throws IOException{
+        if(destination==this||Files.isSameFile(directory,destination.directory))throw new IOException("副本库必须独立");
+        Path source=file(expected.id);
+        Path staged=Files.createTempFile(destination.directory,".capture-copy-",".png");
+        try{
+            Files.copy(source,staged,StandardCopyOption.REPLACE_EXISTING);
+            // 只完整验证复制后的文件一次，不重复验证源文件；副本失败不撤销源库发布。
+            if(!CardValidator.validate(staged).equals(expected))throw new IOException("捕获副本身份不一致");
+            synchronized(destination){
+                Path target=destination.file(expected.id);
+                if(Files.exists(target)){
+                    // 已有本地副本保留自己的名称与封面；完整验证同本体后复用，不覆写。
+                    if(!CardValidator.validate(target).equals(expected))throw new IOException("本地同UUID不同本体，拒绝覆盖");
+                }else Files.move(staged,target);
+            }
+        }finally{Files.deleteIfExists(staged);}
     }
 }

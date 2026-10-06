@@ -30,6 +30,7 @@ public final class ContentClient {
     private final Consumer<Runnable> mailbox,networkPost;
     private final ContentService service;
     private final Path cards;
+    private final BlueprintLibrary library;
     private final Map<UUID,Purpose> purposes=new LinkedHashMap<>();
     private UUID nonce,epoch,owner;
     private boolean closed;
@@ -37,11 +38,13 @@ public final class ContentClient {
     private BiConsumer<UUID,Path> ready=(token,path)->{};
     public ContentClient(ContentNetwork network,Path root,Executor executor,Consumer<Runnable> mailbox,Consumer<Runnable> networkPost) throws IOException {
         this.network=network;this.executor=executor;this.mailbox=mailbox;this.networkPost=networkPost;
-        cards=root.resolve("cards");BlueprintLibrary library=new BlueprintLibrary(cards);
+        cards=root.resolve("cards");library=new BlueprintLibrary(cards);
         service=new ContentService(library,root.resolve("resumes"),executor,mailbox,(connection,message)->{if(connection.equals(epoch))network.sendRequest(message);});
         service.listener(this::state);
         network.clientReceiver(message->{UUID submitted=nonce;networkPost.accept(()->{if(submitted!=null&&submitted.equals(nonce)&&!closed)receive(message);});});
     }
+    /** 单人捕获副本复用下载发布的同一个受管库及其发布锁。 */
+    public BlueprintLibrary library(){return library;}
     public void listener(Consumer<ContentMessage> status,BiConsumer<UUID,Path> downloaded){this.status=status;ready=downloaded;}
     public void connected(UUID localPlayer){disconnected();owner=localPlayer;nonce=UUID.randomUUID();}
     private boolean helloSent;

@@ -33,10 +33,13 @@ public class CommonProxy {
             return current==null||!current.instances().ready()?null:current.instances().actor(player).connection;
         });
     }
+    /** Forge配置目录的父目录是服务端游戏根，公共侧不加载客户端类型。 */
+    protected java.nio.file.Path gameRoot(){return cpw.mods.fml.common.Loader.instance().getConfigDir().toPath().toAbsolutePath().normalize().getParent();}
+    protected club.heiqi.qz_architect.core.library.BlueprintLibrary singleplayerLibrary(){return null;}
     public void starting(FMLServerStartingEvent event) {
         try {
             runtime = new ServerRuntime(event.getServer().worldServers[0].getSaveHandler().getWorldDirectory()
-                .toPath().resolve("qz-architect"));
+                .toPath().resolve("qz-architect"),gameRoot().resolve("qz-architect/cards"),event.getServer().isSinglePlayer()?singleplayerLibrary():null);
         } catch (IOException e) { throw new IllegalStateException("无法打开蓝图库", e); }
         runtime.attachNetwork(instanceNetwork);
         runtime.attachContentNetwork(contentNetwork);

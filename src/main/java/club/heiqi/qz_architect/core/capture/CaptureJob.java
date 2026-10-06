@@ -37,6 +37,9 @@ public final class CaptureJob implements JobScheduler.Job {
     private final JobScheduler scheduler;
     private final Listener listener;
     private final SnapshotBudget budget;
+    private static final int MAX_SEGMENTS = 256;
+    private volatile long collectedSegments;
+    private volatile int segmentPeak;
     private long minimumBytes = 512;
     private volatile long snapshotBytes, snapshotPeak;
     private String waitingReason = "无";
@@ -64,7 +67,7 @@ public final class CaptureJob implements JobScheduler.Job {
     public void cancel() { cancelled.set(true); budget.forget(this); scheduler.wake(this); }
     public String status() {
         return state + "，批次=" + batches + "，采集=" + source.progress() + "，等待=" + waitingReason
-            + "，快照bytes=" + snapshotBytes + "，快照峰值bytes=" + snapshotPeak
+            + "，采集段=" + collectedSegments + "，每批段峰值=" + segmentPeak + "，快照bytes=" + snapshotBytes + "，快照峰值bytes=" + snapshotPeak
             + "，共享预留bytes=" + budget.used() + "/" + budget.limit() + "，共享预留峰值bytes=" + budget.peak()
             + "，后台页引用bytes=" + (assembler == null ? 0 : assembler.pageReferenceBytes())
             + "，后台会话=" + budget.sessions() + "/" + budget.sessionLimit() + "，会话等待作业=" + budget.sessionWaiting()
@@ -127,8 +130,23 @@ public final class CaptureJob implements JobScheduler.Job {
                 return JobStep.WAIT;
             } catch (IOException | RuntimeException e) { budget.release(reserved); throw e; }
             if (batch == null) { budget.release(reserved); waitingReason = "时间预算"; return JobStep.CONTINUE; }
-            long occupied = batch.occupiedBytes();
-            if (occupied < 0 || occupied > reserved) { batch.release(); budget.release(reserved); throw new IllegalStateException("平台快照超过预留额度"); }
+            long occupied;
+            try{occupied=batch.occupiedBytes();if(occupied<=0||occupied>reserved)throw new IllegalStateException("平台快照超过预留额度");}
+            catch(RuntimeException error){try{batch.release();}catch(RuntimeException cleanup){error.addSuppressed(cleanup);}finally{budget.release(reserved);}throw error;}
+            java.util.List<SnapshotBatch> segments=new java.util.ArrayList<>();segments.add(batch);
+            try{
+                // 页是存储单位，不是宿主推进单位；同一时间/字节预算内顺序收集，仍只交一个在途任务。
+                while(segments.size()<MAX_SEGMENTS&&!cancelled.get()&&!source.finished()&&occupied<reserved&&System.nanoTime()<deadline){
+                    SnapshotBatch next;
+                    try{next=source.collect(deadline,reserved-occupied);}catch(SnapshotSpaceException space){break;}
+                    if(next==null)break;
+                    segments.add(next);long bytes=next.occupiedBytes();
+                    if(bytes<=0||bytes>reserved-occupied)throw new IllegalStateException("平台快照超过剩余预留额度");
+                    occupied=Math.addExact(occupied,bytes);
+                }
+                collectedSegments=Math.addExact(collectedSegments,segments.size());segmentPeak=Math.max(segmentPeak,segments.size());
+            }catch(IOException|RuntimeException error){try{releaseSegments(segments);}catch(RuntimeException cleanup){error.addSuppressed(cleanup);}finally{budget.release(reserved);}throw error;}
+            final long held=occupied;
             snapshotBytes = occupied; snapshotPeak = Math.max(snapshotPeak, occupied);
             budget.release(reserved - occupied); minimumBytes = 512; waitingReason = "后台排队/处理";
             try {
@@ -138,15 +156,15 @@ public final class CaptureJob implements JobScheduler.Job {
                 try {
                     if (!cancelled.get()) {
                         if (writer == null) { writer = factory.open(); assembler = new ContentAssembler(writer); }
-                        interpreter.accept(batch, assembler);
+                        for(SnapshotBatch segment:segments){if(cancelled.get())break;interpreter.accept(segment, assembler);}
                     }
                     return null;
                 } finally {
-                    try { batch.release(); } finally { snapshotBytes = 0; budget.release(occupied); }
+                    try { releaseSegments(segments); } finally { snapshotBytes = 0; budget.release(held); }
                 }
                 });
             } catch (RuntimeException e) {
-                try { batch.release(); } finally { snapshotBytes = 0; budget.release(occupied); }
+                try { releaseSegments(segments); } finally { snapshotBytes = 0; budget.release(held); }
                 throw e;
             }
             return JobStep.WAIT;
@@ -157,6 +175,9 @@ public final class CaptureJob implements JobScheduler.Job {
             }
             return JobStep.CONTINUE;
         }
+    }
+    private static void releaseSegments(java.util.List<SnapshotBatch> segments){
+        RuntimeException failure=null;for(SnapshotBatch segment:segments)try{segment.release();}catch(RuntimeException error){if(failure==null)failure=error;else failure.addSuppressed(error);}segments.clear();if(failure!=null)throw failure;
     }
     /** executor 已拒绝收尾时不能继续回队重试，也不能与仍在途的 I/O 同时关闭。
      * stop 先登记，再复查 Future；其 done 回调与复查用 CAS 竞争唯一清理者。 */
