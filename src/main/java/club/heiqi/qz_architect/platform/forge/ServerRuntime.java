@@ -30,7 +30,8 @@ public final class ServerRuntime {
     private club.heiqi.qz_architect.platform.forge.network.InstanceNetwork instanceNetwork;
     private volatile club.heiqi.qz_architect.platform.forge.network.ContentService contentService;
     private club.heiqi.qz_architect.platform.forge.network.ContentNetwork contentNetwork;
-    private final Path contentResumes;
+    private final Path contentResumes, scanResults;
+    private final Map<UUID,club.heiqi.qz_architect.core.construction.ScanJob> scans=new LinkedHashMap<>();
     private final ExecutorService executor = new java.util.concurrent.ThreadPoolExecutor(1, 1, 0,
         java.util.concurrent.TimeUnit.MILLISECONDS, new java.util.concurrent.LinkedBlockingQueue<>(), runnable -> {
             Thread thread = new Thread(runnable, "qz-architect-content"); thread.setDaemon(false); return thread;
@@ -63,6 +64,7 @@ public final class ServerRuntime {
         club.heiqi.qz_architect.platform.forge.content.GregTechCaptureAdapter.register(adapter.registry());
         library = new BlueprintLibrary(root.resolve("cards"));
         contentResumes = root.resolve("content-resumes");
+        scanResults = root.resolve("scan-results");
         Path parent = root.resolve("capture-temp").toAbsolutePath().normalize();
         synchronized (ACTIVE_TEMP_ROOTS) {
             Files.createDirectories(parent);
@@ -78,6 +80,15 @@ public final class ServerRuntime {
             ACTIVE_TEMP_ROOTS.put(temporary, executor);
         }
         instances = new club.heiqi.qz_architect.platform.forge.instance.ForgeInstanceService(root, library, executor, messages::add);
+        instances.onScanStarted(this::startScan);
+        instances.onScanStopped(id -> {
+            club.heiqi.qz_architect.core.construction.ScanJob job=scans.get(id);
+            if(job!=null)job.stop();
+        });
+        instances.onInstanceRemoved(id -> {
+            club.heiqi.qz_architect.core.construction.ScanJob job=scans.remove(id);
+            if(job!=null)job.stop();
+        });
         try {
             FMLCommonHandler.instance().bus().register(driver);
             FMLCommonHandler.instance().bus().register(this);
@@ -93,6 +104,36 @@ public final class ServerRuntime {
             try { CaptureJob.deleteTemporary(temporary); } catch (IOException cleanup) { e.addSuppressed(cleanup); }
             throw e;
         }
+    }
+    private void startScan(club.heiqi.qz_architect.core.instance.InstanceFacts facts) {
+        if(closed)throw new IllegalStateException("运行时已关闭");
+        if(scans.containsKey(facts.id))throw new IllegalStateException("旧扫描尚未收尾");
+        WorldServer world=net.minecraft.server.MinecraftServer.getServer().worldServerForDimension(facts.dimension);
+        club.heiqi.qz_architect.core.construction.ScanJob job=
+            club.heiqi.qz_architect.platform.forge.construction.ForgeScanFactory.start(
+                facts,world,library,scanResults,executor,scheduler,snapshotBudget,messages::add, changed -> {
+                    if(closed||scans.get(facts.id)!=changed)return;
+                    if(changed.state()==club.heiqi.qz_architect.core.construction.ScanJob.State.RUNNING)return;
+                    club.heiqi.qz_architect.core.instance.InstanceDirectory.Detail current=instances.detail(facts.id);
+                    if(current==null){scans.remove(facts.id);return;}
+                    // 后台已完成但宿主尚未消费终态时仍可先收到停止；不能让 STOPPING 永久等待已退出的作业。
+                    boolean stopping=current.facts.scan==club.heiqi.qz_architect.core.instance.InstanceFacts.Scan.STOPPING;
+                    scans.remove(facts.id);
+                    club.heiqi.qz_architect.core.instance.InstanceFacts.Scan state=
+                        changed.state()==club.heiqi.qz_architect.core.construction.ScanJob.State.COMPLETE
+                        ?(stopping?club.heiqi.qz_architect.core.instance.InstanceFacts.Scan.STOPPED
+                            :club.heiqi.qz_architect.core.instance.InstanceFacts.Scan.COMPLETE)
+                        :changed.state()==club.heiqi.qz_architect.core.construction.ScanJob.State.STOPPED
+                        ?club.heiqi.qz_architect.core.instance.InstanceFacts.Scan.STOPPED
+                        :club.heiqi.qz_architect.core.instance.InstanceFacts.Scan.FAILED;
+                    instances.scanState(facts.id,state);
+                    if(state==club.heiqi.qz_architect.core.instance.InstanceFacts.Scan.COMPLETE){
+                        instances.completedScan(facts.id,changed.artifact());
+                        LOG.info("实例 {} 扫描完成：分类 {}，结果 {}",facts.id,java.util.Arrays.toString(changed.counts()),changed.artifact());
+                    }else if(changed.failure()!=null)LOG.error("实例 "+facts.id+" 扫描失败",changed.failure());
+                });
+        scans.put(facts.id,job);
+        try{scheduler.add(job);}catch(RuntimeException e){scans.remove(facts.id);job.stop();throw e;}
     }
     public void inspect(Path file, String[] args, net.minecraft.command.ICommandSender sender) {
         String[] fixedArgs = args.clone();
@@ -170,7 +211,8 @@ public final class ServerRuntime {
             if (instanceNetwork != null) instanceNetwork.serverStopped();
             if (contentNetwork != null) contentNetwork.serverStopped();
             if (contentService != null) contentService.close();
-            instances.close();
+            for(club.heiqi.qz_architect.core.construction.ScanJob job:scans.values())job.stop();
+            scans.clear();instances.close();
             FMLCommonHandler.instance().bus().unregister(this);
             net.minecraftforge.common.MinecraftForge.EVENT_BUS.unregister(this);
             try { FMLCommonHandler.instance().bus().unregister(driver); }

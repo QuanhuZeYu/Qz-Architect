@@ -9,7 +9,7 @@ import club.heiqi.qz_architect.core.space.SpatialTransform;
 public final class InstanceFacts {
     public enum Type { SURVIVAL, CREATIVE }
     public enum Phase { ADJUSTING, FIXED }
-    public enum Scan { NOT_REQUESTED, AWAITING_IMPLEMENTATION, STOPPED }
+    public enum Scan { NOT_REQUESTED, AWAITING_IMPLEMENTATION, STOPPED, RUNNING, COMPLETE, FAILED, STOPPING }
     public enum Display { TERRAIN, PER_BLOCK }
     public final UUID id, owner;
     public final BlueprintIdentity content;

@@ -23,8 +23,11 @@ import club.heiqi.qz_architect.core.space.SpatialTransform;
 final class InstanceFileStore {
     private static final int MAGIC = 0x515A4931;
     private final Path directory, file;
+    private final java.util.Map<UUID,Path> completed=new java.util.HashMap<>();
+    Path completed(UUID id){return completed.get(id);}
     InstanceFileStore(Path directory) { this.directory=directory; file=directory.resolve("instances.dat"); }
     List<InstanceFacts> load() throws IOException {
+        completed.clear();
         List<InstanceFacts> facts = new ArrayList<>();
         java.io.InputStream bytes;
         try { bytes=Files.newInputStream(file); } catch (NoSuchFileException e) { return facts; }
@@ -42,13 +45,45 @@ final class InstanceFileStore {
                 int[] basis={in.readByte(), in.readByte(), in.readByte()};
                 // 尚未执行/未完成的扫描不在重启后自主恢复；FIXED 阶段仍永久保留。
                 if ((phase == Phase.ADJUSTING) != (scan == Scan.NOT_REQUESTED)) throw new IOException("保存阶段与扫描事实矛盾");
-                if (phase == Phase.FIXED) scan=Scan.STOPPED;
-                facts.add(new InstanceFacts(id, owner, content, dimension, sx, sy, sz, Math.incrementExact(revision), type, phase,
-                    scan, SpatialTransform.restore(sx, sy, sz, x, y, z, basis), display, opacity, "内容待校验"));
+                Scan saved=scan;
+                if (phase == Phase.FIXED&&scan!=Scan.COMPLETE) scan=Scan.STOPPED;
+                InstanceFacts restored=new InstanceFacts(id, owner, content, dimension, sx, sy, sz, Math.incrementExact(revision), type, phase,
+                    scan, SpatialTransform.restore(sx, sy, sz, x, y, z, basis), display, opacity, "内容待校验");
+                if(saved==Scan.COMPLETE){
+                    Path result=findComplete(restored);
+                    if(result!=null)completed.put(id,result);
+                    else{
+                        org.apache.logging.log4j.LogManager.getLogger("QzArchitect").warn("实例 {} 完成扫描结果缺失或不匹配，恢复为停止等待手动扫描",id);
+                        restored=new InstanceFacts(id,owner,content,dimension,sx,sy,sz,restored.revision,type,phase,Scan.STOPPED,restored.transform,display,opacity,"内容待校验");
+                    }
+                }
+                facts.add(restored);
             }
             if (in.read() != -1) throw new IOException("实例事实文件有多余资料");
         } catch (IllegalArgumentException | ArithmeticException e) { throw new IOException("实例事实文件无效", e); }
         return facts;
+    }
+    /** 只读最后成功事实对应的完成结果；流式校验每行和汇总，不删除未知旧任务文件。 */
+    private Path findComplete(InstanceFacts facts){
+        Path folder=directory.resolve("scan-results").resolve(facts.id.toString()),best=null;long revision=0;
+        try(java.nio.file.DirectoryStream<Path> files=Files.newDirectoryStream(folder,"*.scan")){
+            for(Path candidate:files){
+                try(club.heiqi.qz_architect.storage.construction.ScanLedger.Reader reader=new club.heiqi.qz_architect.storage.construction.ScanLedger.Reader(candidate)){
+                    if(!reader.complete||!facts.id.equals(reader.instance)||!facts.content.equals(reader.content)||reader.revision>=facts.revision
+                        ||reader.revision<=revision||reader.dimension!=facts.dimension||reader.type!=facts.type
+                        ||reader.sizeX!=facts.sizeX||reader.sizeY!=facts.sizeY||reader.sizeZ!=facts.sizeZ
+                        ||reader.bodyCells!=Math.multiplyExact(Math.multiplyExact(facts.sizeX,facts.sizeY),facts.sizeZ)
+                        ||!java.util.Arrays.equals(reader.transform.basis(),facts.transform.basis()))continue;
+                    boolean anchors=true;
+                    for(SpatialTransform.Axis axis:SpatialTransform.Axis.values())anchors&=reader.transform.anchor(axis)==facts.transform.anchor(axis);
+                    if(!anchors)continue;
+                    while(reader.next()!=null){/* Reader验证CRC、行数、分类及真实主体格位总量，绝不全量驻留。 */}
+                    best=candidate.toAbsolutePath().normalize();revision=reader.revision;
+                }catch(IOException|RuntimeException e){org.apache.logging.log4j.LogManager.getLogger("QzArchitect").warn("忽略实例扫描结果 {}：{}",candidate,e.toString());}
+            }
+        }catch(java.nio.file.NoSuchFileException e){return null;}
+        catch(IOException|RuntimeException e){org.apache.logging.log4j.LogManager.getLogger("QzArchitect").warn("无法读取实例扫描结果 {}：{}",facts.id,e.toString());}
+        return best;
     }
     private static <E> E value(E[] values, int ordinal) throws IOException {
         if (ordinal >= values.length) throw new IOException("非法实例枚举值"); return values[ordinal];

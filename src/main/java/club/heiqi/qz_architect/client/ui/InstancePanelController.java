@@ -145,9 +145,15 @@ public final class InstancePanelController implements AutoCloseable {
     public String confirmation(){
         if(confirmation==null)return "";
         String position=position(detail().facts.transform);
-        return (confirmation.action.equals("scan")?"确认永久结束调整并固定内容及位置？实际需求扫描尚待接入。":
+        return (confirmation.action.equals("scan")?scanConfirmation(detail().facts.scan):
             confirmation.action.equals("admin")?"确认以管理员权限删除该实例？当前无材料容器，不涉及物品掉落；蓝图和已建世界内容保留。":
             "确认取消该实例？当前无材料容器；蓝图和已建世界内容保留。")+" 实例："+confirmation.id+"，位置："+position;
+    }
+    private static String scanConfirmation(InstanceFacts.Scan scan){
+        if(scan==InstanceFacts.Scan.NOT_REQUESTED)return "确认永久结束调整并固定内容及位置，然后开始需求扫描？扫描不会自动建造。";
+        if(scan==InstanceFacts.Scan.RUNNING)return "确认停止本轮需求扫描？世界内容不会改变，固定内容和位置保持。";
+        if(scan==InstanceFacts.Scan.AWAITING_IMPLEMENTATION)return "扫描器尚待接入，确认重新请求扫描？固定内容和位置保持。";
+        return "确认手动重新扫描当前需求？扫描不会自动建造，固定内容和位置保持。";
     }
     public void dismissConfirmation(){confirmation=null;signal();}
     public void confirm(){

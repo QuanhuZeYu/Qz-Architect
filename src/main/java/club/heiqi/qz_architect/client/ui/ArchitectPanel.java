@@ -160,7 +160,7 @@ public final class ArchitectPanel {
             InstanceFacts f=d.facts;text(n,"实例 "+f.id);text(n,"创建者 "+f.owner+" · 维度 "+f.dimension);
             text(n,"尺寸 "+f.sizeX+" × "+f.sizeY+" × "+f.sizeZ+" · 世界锚点 "+InstancePanelController.position(f.transform));
             text(n,"方向 "+Arrays.toString(f.transform.basis())+" · "+(f.phase==InstanceFacts.Phase.ADJUSTING?"可调整":"内容与变换已永久固定"));
-            text(n,"扫描："+(f.scan==InstanceFacts.Scan.NOT_REQUESTED?"未请求":f.scan==InstanceFacts.Scan.STOPPED?"已停止，待手动继续":"实际需求扫描待接入"));
+            text(n,"扫描："+scanLabel(f.scan));
             text(n,"展示："+(f.display==InstanceFacts.Display.TERRAIN?"地形":"逐方块")+" · 透明度 "+f.opacity);
             if(f.contentProblem!=null)text(n,"蓝图内容不可用："+f.contentProblem);
             if(!model.current())text(n,"详情已过时或正在读取，请查询后再修改");
@@ -171,7 +171,7 @@ public final class ArchitectPanel {
             if(model.editing()==OperationKind.ADJUSTMENT)adjust(n);
             if(model.editing()==OperationKind.DISPLAY)showDisplay(n);
             if(d.operation!=null&&model.editing()==null)button(n,"结束当前查询到的本人编辑",model.current()&&!model.waiting(),model::abandonObserved);
-            button(n,"固定内容并请求扫描",idle&&f.phase==InstanceFacts.Phase.ADJUSTING,()->model.prepare("scan"));
+            button(n,f.scan==InstanceFacts.Scan.RUNNING?"停止扫描":f.scan==InstanceFacts.Scan.NOT_REQUESTED?"固定内容并开始扫描":"重新扫描",idle&&f.scan!=InstanceFacts.Scan.STOPPING,()->model.prepare("scan"));
             button(n,"取消实例",model.current()&&!model.waiting(),()->model.prepare("cancel"));
             button(n,"管理员删除实例",model.current()&&!model.waiting(),()->model.prepare("admin"));
             String confirmation=model.confirmation();if(!confirmation.isEmpty()){
@@ -211,6 +211,17 @@ public final class ArchitectPanel {
             try{model.close();}finally{
                 try{hidePreview();}finally{if(mount!=null)mount.dispose();super.dispose();}
             }
+        }
+    }
+    private static String scanLabel(InstanceFacts.Scan state){
+        switch(state){
+            case NOT_REQUESTED:return "未请求";
+            case RUNNING:return "扫描中";
+            case STOPPING:return "停止收尾中";
+            case COMPLETE:return "需求扫描完成";
+            case FAILED:return "失败，可重新扫描";
+            case STOPPED:return "已停止，待手动重新扫描";
+            default:return "扫描器未装配";
         }
     }
     private static byte[] parseHash(String text){

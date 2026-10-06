@@ -19,7 +19,7 @@ import club.heiqi.qz_architect.core.instance.InstanceFacts.Display;
  * owner 是创建事实，不是实例私有权限：普通玩家之间不额外限制所有权。 */
 public final class InstanceDirectory {
     public enum OperationKind { ADJUSTMENT, DISPLAY }
-    public enum Code { OK, NOT_FOUND, FORBIDDEN, OCCUPIED, ENDED_OPERATION, STALE_REVISION, WRONG_PHASE, CONTENT_UNAVAILABLE, INVALID_ADJUSTMENT }
+    public enum Code { OK, NOT_FOUND, FORBIDDEN, OCCUPIED, ENDED_OPERATION, STALE_REVISION, WRONG_PHASE, CONTENT_UNAVAILABLE, INVALID_ADJUSTMENT, SCAN_FAILED }
     public static final class Actor {
         public final UUID player, connection;
         public final boolean creative, administrator;
@@ -50,7 +50,7 @@ public final class InstanceDirectory {
         public final Code code;
         public final String message;
         public final Detail detail;
-        Result(Code code, String message, Detail detail) { this.code=code; this.message=message; this.detail=detail; }
+        public Result(Code code, String message, Detail detail) { this.code=code; this.message=message; this.detail=detail; }
         public boolean success() { return code == Code.OK; }
     }
     private final Map<UUID, InstanceFacts> instances = new LinkedHashMap<>();
@@ -137,15 +137,35 @@ public final class InstanceDirectory {
         Result denied=current(id, actor, operation); if (denied != null) return denied;
         end(id); return result(id, Code.OK, "本次未提交交互已结束");
     }
-    public Result scan(UUID id, Actor actor, long confirmedRevision) {
+    public Result scan(UUID id, Actor actor, long confirmedRevision) { return scan(id,actor,confirmedRevision,false); }
+    public Result scan(UUID id, Actor actor, long confirmedRevision, boolean scannerAvailable) {
         Result denied=eligible(id, actor); if (denied != null) return denied;
         InstanceFacts facts=instances.get(id);
         if (operations.containsKey(id)) return result(id, Code.OCCUPIED, "先结束当前操作再确认扫描");
         if (facts.revision != confirmedRevision) return result(id, Code.STALE_REVISION, "确认状态已变化，阶段保持不变");
         if (!facts.contentAvailable()) return result(id, Code.CONTENT_UNAVAILABLE, facts.contentProblem);
-        // 这是实际、永久的阶段迁移；没有扫描器时绝不伪造已运行或已完成的需求扫描。
-        put(facts.next(facts.transform, Phase.FIXED, Scan.AWAITING_IMPLEMENTATION, facts.display, facts.opacity, null));
-        return result(id, Code.OK, "内容和变换已固定；实际需求扫描待接入");
+        if(facts.scan==Scan.RUNNING||facts.scan==Scan.STOPPING)return result(id,Code.WRONG_PHASE,"扫描运行或停止中，不能重复启动");
+        // 首次扫描永久固定；缺少扫描器仍明确报告待接入，失败也不能开放调整。
+        Scan next=scannerAvailable?Scan.RUNNING:Scan.AWAITING_IMPLEMENTATION;
+        put(facts.next(facts.transform, Phase.FIXED, next, facts.display, facts.opacity, null));
+        return result(id, Code.OK, scannerAvailable?"内容和变换已固定；扫描已启动":"内容和变换已固定；实际需求扫描待接入");
+    }
+    public Result requestScanStop(UUID id,Actor actor,long confirmedRevision){
+        Result denied=eligible(id,actor);if(denied!=null)return denied;
+        InstanceFacts facts=instances.get(id);
+        if(operations.containsKey(id))return result(id,Code.OCCUPIED,"先结束当前操作再确认停止扫描");
+        if(facts.revision!=confirmedRevision)return result(id,Code.STALE_REVISION,"停止确认已过时，请读取当前状态");
+        if(facts.scan!=Scan.RUNNING)return result(id,Code.WRONG_PHASE,"当前扫描不在运行，不能重复停止");
+        put(facts.next(facts.transform,Phase.FIXED,Scan.STOPPING,facts.display,facts.opacity,facts.contentProblem));
+        return result(id,Code.OK,"正在停止扫描；内容和变换仍永久固定");
+    }
+    /** 仅宿主当前任务回投阶段；不接受玩家协议设置，不产生逐格版本变化。 */
+    public void scanState(UUID id,Scan state){
+        InstanceFacts facts=instances.get(id);if(facts==null||facts.phase!=Phase.FIXED)return;
+        if(facts.scan!=Scan.RUNNING&&facts.scan!=Scan.STOPPING)return;
+        if(state!=Scan.STOPPED&&state!=Scan.FAILED&&state!=Scan.COMPLETE)throw new IllegalArgumentException("非法扫描终态");
+        if(facts.scan==Scan.STOPPING&&state==Scan.COMPLETE)return;
+        put(facts.next(facts.transform,Phase.FIXED,state,facts.display,facts.opacity,facts.contentProblem));
     }
     public Result cancel(UUID id, Actor actor, UUID operation, long confirmedRevision, boolean administratorDelete) {
         if (administratorDelete && !actor.administrator) return result(id, Code.FORBIDDEN, "需要管理员删除权限");
@@ -156,7 +176,7 @@ public final class InstanceDirectory {
             else if (operation != null) return result(id, Code.ENDED_OPERATION, "旧操作不能取消空闲实例");
         } else if (!instances.containsKey(id)) return result(id, Code.NOT_FOUND, "实例不存在");
         if (instances.get(id).revision != confirmedRevision) return result(id, Code.STALE_REVISION, "取消确认已过时，请读取当前状态");
-        // 当前实现尚无容器、扫描器或世界写入；只移除此真实无容器实例，不提供空材料系统替身。
+        // 当前实例没有材料容器或世界写入；移除事实后由宿主停止所属扫描，保留蓝图与世界内容。
         operations.remove(id); instances.remove(id); changed(id);
         return new Result(Code.OK, "无容器实例已移除；蓝图文件和世界内容保留", null);
     }

@@ -56,7 +56,10 @@ public final class ForgeInstanceService implements AutoCloseable {
     private final Map<UUID, Creation> creations=new LinkedHashMap<>();
     private final Map<UUID, UUID> connections=new HashMap<>();
     private final Map<UUID, EntityPlayerMP> players=new HashMap<>();
-    private Consumer<UUID> listener=id -> {};
+    private Consumer<UUID> listener=id -> {}, scanStopped=id -> {}, instanceRemoved=id -> {};
+    private Consumer<InstanceFacts> scanStarted;
+    private final Map<UUID,Path> completedScans=new HashMap<>();
+    private final Path scanRoot;
     private volatile boolean closed, loadFinished;
     private boolean ready;
     private volatile Throwable loadFailure, saveFailure;
@@ -66,7 +69,7 @@ public final class ForgeInstanceService implements AutoCloseable {
 
     public ForgeInstanceService(Path saveDirectory, BlueprintLibrary library, ExecutorService executor, Consumer<Runnable> hostMailbox) {
         this.library=library; this.executor=executor; mailbox=hostMailbox;
-        Path root=saveDirectory.toAbsolutePath().normalize(); store=new InstanceFileStore(root);
+        Path root=saveDirectory.toAbsolutePath().normalize(); store=new InstanceFileStore(root);scanRoot=root.resolve("scan-results");
         CompletableFuture<Void> previous;
         synchronized (RUN_TAILS) { previous=RUN_TAILS.put(root, tail); }
         directory.onChanged(id -> { queueSave(directory.snapshot()); listener.accept(id); });
@@ -74,6 +77,21 @@ public final class ForgeInstanceService implements AutoCloseable {
         else previous.whenComplete((nothing, failure) -> startLoad());
     }
     public void onChanged(Consumer<UUID> listener) { this.listener=java.util.Objects.requireNonNull(listener); }
+    public void onScanStarted(Consumer<InstanceFacts> listener){scanStarted=java.util.Objects.requireNonNull(listener);}
+    public void onScanStopped(Consumer<UUID> listener){scanStopped=java.util.Objects.requireNonNull(listener);}
+    public void onInstanceRemoved(Consumer<UUID> listener){instanceRemoved=java.util.Objects.requireNonNull(listener);}
+    public Path completedScan(UUID id){requireReady();return completedScans.get(id);}
+    public void completedScan(UUID id,Path path){
+        requireReady();Detail current=directory.detail(id);
+        if(current==null||current.facts.scan!=InstanceFacts.Scan.COMPLETE)return;
+        Path normalized=path.toAbsolutePath().normalize();
+        if(!normalized.getParent().equals(scanRoot.resolve(id.toString()))||!normalized.getFileName().toString().endsWith(".scan"))throw new IllegalArgumentException("结果不属于当前实例扫描目录");
+        completedScans.put(id,normalized);
+    }
+    public void scanState(UUID id,InstanceFacts.Scan state){
+        if(!ready())return;directory.scanState(id,state);
+        Detail current=directory.detail(id);if(current==null||current.facts.scan!=InstanceFacts.Scan.COMPLETE)completedScans.remove(id);
+    }
     public boolean ready() { return ready && !closed; }
     public String status() {
         return closed ? "实例服务已关闭" : loadFailure != null ? "实例恢复失败：" + describe(loadFailure)
@@ -99,13 +117,15 @@ public final class ForgeInstanceService implements AutoCloseable {
                         if (info.x != f.sizeX || info.y != f.sizeY || info.z != f.sizeZ) problem="蓝图本体尺寸与实例事实不一致";
                     } catch (IOException | RuntimeException e) { problem="蓝图内容不可用：" + describe(e); }
                     checked.add(new InstanceFacts(f.id, f.owner, f.content, f.dimension, f.sizeX, f.sizeY, f.sizeZ, f.revision,
-                        f.type, f.phase, f.scan, f.transform, f.display, f.opacity, problem));
+                        f.type, f.phase, problem!=null&&f.phase==InstanceFacts.Phase.FIXED?InstanceFacts.Scan.STOPPED:f.scan, f.transform, f.display, f.opacity, problem));
                 }
+                Map<UUID,Path> recovered=new HashMap<>();
+                for(InstanceFacts facts:checked)if(facts.scan==InstanceFacts.Scan.COMPLETE&&store.completed(facts.id)!=null)recovered.put(facts.id,store.completed(facts.id));
                 loadFinished=true;
                 if (closed) { tail.complete(null); return; }
                 mailbox.accept(() -> {
                     if (closed) return;
-                    try { directory.restore(checked); ready=true; }
+                    try { directory.restore(checked);completedScans.putAll(recovered); ready=true; }
                     catch (RuntimeException e) { failedLoad(e); }
                 });
             } catch (IOException | RuntimeException e) { failedLoad(e); }
@@ -183,8 +203,30 @@ public final class ForgeInstanceService implements AutoCloseable {
     public Result commit(UUID id, Actor actor, UUID operation, long revision, List<Adjustment> ordered) { requireActor(actor); return directory.commit(id, actor, operation, revision, ordered); }
     public Result display(UUID id, Actor actor, UUID operation, long revision, Display display, float opacity) { requireActor(actor); return directory.display(id, actor, operation, revision, display, opacity); }
     public Result abandon(UUID id, Actor actor, UUID operation) { requireActor(actor); return directory.abandon(id, actor, operation); }
-    public Result scan(UUID id, Actor actor, long revision) { requireActor(actor); return directory.scan(id, actor, revision); }
-    public Result cancel(UUID id, Actor actor, UUID operation, long revision, boolean administratorDelete) { requireActor(actor); return directory.cancel(id, actor, operation, revision, administratorDelete); }
+    public Result scan(UUID id, Actor actor, long revision) {
+        requireActor(actor);Detail before=directory.detail(id);
+        boolean stop=before!=null&&before.facts.scan==InstanceFacts.Scan.RUNNING;
+        Result result=stop?directory.requestScanStop(id,actor,revision):directory.scan(id,actor,revision,scanStarted!=null);
+        if(result.code!=InstanceDirectory.Code.OK)return result;
+        completedScans.remove(id);
+        try{
+            if(stop)scanStopped.accept(id);
+            else if(scanStarted!=null)scanStarted.accept(result.detail.facts);
+        }catch(RuntimeException e){
+            directory.scanState(id,InstanceFacts.Scan.FAILED);
+            org.apache.logging.log4j.LogManager.getLogger("QzArchitect").error("扫描任务未能启动或停止，固定事实保留",e);
+            return new Result(InstanceDirectory.Code.SCAN_FAILED,"扫描任务失败："+describe(e),directory.detail(id));
+        }
+        return new Result(result.code,result.message,directory.detail(id));
+    }
+    public Result cancel(UUID id, Actor actor, UUID operation, long revision, boolean administratorDelete) {
+        requireActor(actor);Result result=directory.cancel(id,actor,operation,revision,administratorDelete);
+        if(result.code==InstanceDirectory.Code.OK){
+            completedScans.remove(id);
+            try{instanceRemoved.accept(id);}catch(RuntimeException e){org.apache.logging.log4j.LogManager.getLogger("QzArchitect").error("实例已删除但扫描清理失败",e);}
+        }
+        return result;
+    }
     public void refreshContent(UUID id, Consumer<String> reply) {
         requireReady(); Detail detail=directory.detail(id);
         if (detail == null) { reply.accept("实例不存在"); return; }
@@ -238,6 +280,8 @@ public final class ForgeInstanceService implements AutoCloseable {
         creations.clear(); connections.clear(); players.clear();
         if (ready) {
             directory.closeInteractions();
+            for(InstanceFacts facts:directory.snapshot())directory.scanState(facts.id,InstanceFacts.Scan.STOPPED);
+            completedScans.clear();
             // 在同一 saveLock 中交出最后事实并允许完成屏障，不能让先前保存提前释放新 Runtime。
             queueSave(directory.snapshot(), true);
         }
