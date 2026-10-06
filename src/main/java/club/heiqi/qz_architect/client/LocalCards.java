@@ -76,6 +76,31 @@ public final class LocalCards {
         Objects.requireNonNull(identity);ToolMessage.validateRenameName(name);
         submit("改名",()->{synchronized(publication){Path target=cards.resolve(identity.id+".png");BlueprintIdentity rewritten=club.heiqi.qz_architect.storage.png.PngCardRewriter.rename(target,identity,name);return describe(target,rewritten);}},success,fail);
     }
+    public void export(BlueprintIdentity identity,Path destination,Consumer<Path> success,Consumer<String> fail){
+        Objects.requireNonNull(identity);final Path requested=Objects.requireNonNull(destination).toAbsolutePath().normalize();
+        submit("导出 card="+identity.id+" destination="+requested,()->{synchronized(publication){
+            Path source=cards.resolve(identity.id+".png");if(!identity.equals(CardValidator.validate(source)))throw new IOException("蓝图身份已变化，请刷新");
+            if(requested.startsWith(cards))throw new IOException("导出目标不能位于本地托管库内");
+            if(!requested.getFileName().toString().toLowerCase(java.util.Locale.ROOT).endsWith(".png"))throw new IOException("导出目标必须是PNG文件路径");
+            Path parent=requested.getParent().toRealPath();Path target=parent.resolve(requested.getFileName());
+            if(parent.startsWith(cards.toRealPath()))throw new IOException("导出目标不能位于本地托管库内");
+            if(Files.exists(target,java.nio.file.LinkOption.NOFOLLOW_LINKS))throw new IOException("目标文件已存在，请选择新路径");
+            Path temp=Files.createTempFile(parent,".export-temp-",".png");
+            try{
+                // 复制原文件，不重新编码封面或包装；只有完整校验通过才发布。
+                Files.copy(source,temp,StandardCopyOption.REPLACE_EXISTING);if(!identity.equals(CardValidator.validate(temp)))throw new IOException("导出期间蓝图身份变化");
+                if(Files.exists(target,java.nio.file.LinkOption.NOFOLLOW_LINKS))throw new IOException("目标文件已存在，请选择新路径");
+                // ATOMIC_MOVE对已存在目标的行为依平台而异；导出优先保证拒绝覆盖，不使用该选项。
+                Files.move(temp,target);return target;
+            }finally{Files.deleteIfExists(temp);}
+        }},success,fail);
+    }
+    public void delete(BlueprintIdentity identity,Consumer<BlueprintIdentity> success,Consumer<String> fail){
+        Objects.requireNonNull(identity);submit("删除 card="+identity.id,()->{synchronized(publication){
+            Path target=cards.resolve(identity.id+".png");if(!identity.equals(CardValidator.validate(target)))throw new IOException("蓝图身份已变化，请刷新");
+            Files.delete(target);return identity;
+        }},success,fail);
+    }
     private static Card describe(Path path,BlueprintIdentity valid)throws IOException{
         try(PngCardReader card=new PngCardReader(path);BodyReader body=new BodyReader(card)){
             if(!valid.equals(card.identity()))throw new IOException("读取期间卡片身份变化");
