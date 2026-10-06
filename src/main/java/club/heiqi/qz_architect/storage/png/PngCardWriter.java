@@ -59,7 +59,7 @@ public final class PngCardWriter {
         while (used < bytes.length && (n = in.read(bytes, used, bytes.length - used)) != -1) used += n;
         return used;
     }
-    private static byte[] header(UUID owner, String name, String world, BlueprintIdentity identity, long length, long offset) throws IOException {
+    static byte[] header(UUID owner, String name, String world, BlueprintIdentity identity, long length, long offset) throws IOException {
         ByteArrayOutputStream bytes = new ByteArrayOutputStream(); DataOutputStream out = new DataOutputStream(bytes);
         out.writeLong(identity.id.getMostSignificantBits()); out.writeLong(identity.id.getLeastSignificantBits());
         out.write(identity.hash()); out.writeLong(length); out.writeInt(BLOCK_SIZE); out.writeLong(offset);

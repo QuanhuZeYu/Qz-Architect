@@ -6,6 +6,7 @@ import java.util.UUID;
 import java.util.function.Consumer;
 import java.util.function.BiFunction;
 import club.heiqi.qz_architect.core.instance.InstanceFacts;
+import club.heiqi.qz_architect.core.library.BlueprintIdentity;
 import club.heiqi.qz_architect.core.instance.InstanceDirectory;
 import club.heiqi.qz_architect.client.network.InstanceClient;
 import net.minecraft.client.Minecraft;
@@ -84,7 +85,14 @@ public final class ToolPanels {
         private boolean creativeAllowed=placementPlayer.capabilities.isCreativeMode;
         private UUID cursor,createRequest,cancelRequest;
         private boolean mine=true,closed,busy,submitted;
-        private long queryVersion;
+        private long queryVersion,detailVersion,renameGeneration,renameEvidenceVersion;
+        private String renameSource,renameEvidenceName;
+        private boolean renameEvidence;
+        private final Signal<String> renameName=Signal.create("");
+        private BlueprintIdentity nameIdentity,renameTarget;
+        private String nameSource;
+        private UUID renameRequest,authorityRequest;
+        private boolean renamePending,authorityKnown;
         private final List<List<Signal<String>>> coordinateFields=new ArrayList<>();
         Surface(ClientRuntime client,ToolController controller,String mode,BiFunction<ToolMessage.LibraryRow,InstanceFacts.Type,UUID> create){
             super(new LwjglInputSource(new LwjglStateReader()));this.client=client;this.controller=controller;this.mode=mode;this.create=create;LOG.info("ui.open panel={} placement={}",mode,create!=null);
@@ -113,6 +121,7 @@ public final class ToolPanels {
                 }else{status.set(reply.message==null?"创建结果未确认，请查询当前事实":reply.message);submitted=false;rebuild();}
                 });
             }
+            if(mode.equals("library"))run(this::queryAuthority);
             if(mode.equals("library")||mode.equals("progress"))run(()->query(null));
         }
         private boolean creationScope(){Minecraft mc=Minecraft.getMinecraft();return !closed&&mc.theWorld==placementWorld&&mc.thePlayer==placementPlayer&&placementPlayer.dimension==placementDimension;}
@@ -186,7 +195,7 @@ public final class ToolPanels {
         }
         private void libraryToolbar(SceneNode panel){
             SceneNode toolbar=column().setPadding(10);panel.appendChild(toolbar);PanelStyle.fixedChromeHeight(runtime,toolbar);SceneNode tabs=PanelStyle.row(toolbar);
-            for(String tab:new String[]{"local","server","transfers"})button(PanelStyle.cell(tabs),tab.equals("local")?"本地":tab.equals("server")?"服务端":"传输",!busy,libraryTab.equals(tab)?SceneButtonVariant.PRIMARY:SceneButtonVariant.STANDARD,()->{LOG.info("ui.tab panel=library from={} to={}",libraryTab,tab);libraryTab=tab;cursor=null;selected=null;localSelected=null;query(null);});
+            for(String tab:new String[]{"local","server","transfers"})button(PanelStyle.cell(tabs),tab.equals("local")?"本地":tab.equals("server")?"服务端":"传输",!busy,libraryTab.equals(tab)?SceneButtonVariant.PRIMARY:SceneButtonVariant.STANDARD,()->{LOG.info("ui.tab panel=library from={} to={}",libraryTab,tab);detailVersion++;libraryTab=tab;cursor=null;selected=null;localSelected=null;query(null);});
             if(!libraryTab.equals("transfers")){SceneNode searchRow=PanelStyle.row(toolbar);input(PanelStyle.cell(searchRow),"搜索蓝图名称",search,false,ignored->{});button(PanelStyle.cell(searchRow),"搜索",!busy,()->query(null));}
         }
         private void library(SceneNode parent){
@@ -195,15 +204,57 @@ public final class ToolPanels {
             SceneNode cardsPane=column().setMinWidth(1).setFlexGrow(3).setPercentWidth(narrow()?100:60),detail=column().setMinWidth(1).setFlexGrow(2).setPercentWidth(narrow()?100:38);layout.appendChild(cardsPane);layout.appendChild(detail);
             if(libraryTab.equals("local")){local(cardsPane,detail);return;}
             if(cards.isEmpty())text(PanelStyle.card(runtime,cardsPane),busy?"正在读取蓝图库…":"没有匹配的蓝图");
-            for(int i=0;i<cards.size();i+=narrow()?1:2){SceneNode row=PanelStyle.row(cardsPane);for(int j=i;j<Math.min(cards.size(),i+(narrow()?1:2));j++){ToolMessage.LibraryRow card=cards.get(j);blueprintCard(PanelStyle.cell(row).setPercentWidth(narrow()?100:48),card,selected==card,()->{selected=card;rebuild();});}}
+            for(int i=0;i<cards.size();i+=narrow()?1:2){SceneNode row=PanelStyle.row(cardsPane);for(int j=i;j<Math.min(cards.size(),i+(narrow()?1:2));j++){ToolMessage.LibraryRow card=cards.get(j);blueprintCard(PanelStyle.cell(row).setPercentWidth(narrow()?100:48),card,selected==card,()->{detailVersion++;selected=card;rebuild();});}}
             final ToolMessage.LibraryRow card=submitted?submittedCard:selected;if(card==null){text(PanelStyle.card(runtime,detail),"选择蓝图查看详情");return;}
-            blueprintDetails(detail,card,"服务端");button(detail,"下载到本地",!busy,()->{client.downloadCard(card.identity);status.set("已发起下载；关闭蓝图库仍继续");});creationChoices(detail);
-            if(create!=null)button(detail,"在目标位置创建",!busy&&!submitted,SceneButtonVariant.PRIMARY,()->submitCreation(card));else PanelStyle.text(runtime,detail,"使用放置工具选择目标后创建。",true);
+            blueprintDetails(detail,card,"服务端");renameControls(detail,card,"server");button(detail,"下载到本地",!busy,()->{client.downloadCard(card.identity);status.set("已发起下载；关闭蓝图库仍继续");});creationChoices(detail);
+            if(create!=null)button(detail,"在目标位置创建",!busy&&!submitted&&!renamePending,SceneButtonVariant.PRIMARY,()->submitCreation(card));else PanelStyle.text(runtime,detail,"使用放置工具选择目标后创建。",true);
             if(createRequest!=null){InstanceClient.Pending pending=client.instances().pending().get(createRequest);button(detail,"取消当前创建",pending!=null&&pending.creationToken()!=null&&cancelRequest==null,()->{cancelRequest=client.instances().cancelCreation(createRequest);status.set("等待服务器确认取消");rebuild();});if(pending==null||pending.creationToken()==null)PanelStyle.text(runtime,detail,"创建身份尚未确认，可查询当前状态。",true);button(detail,"查询创建状态",true,()->{client.instances().markUnconfirmed(createRequest);client.instances().queryDirectory();status.set("结果未确认，已查询当前实例");});}
         }
         private void blueprintCard(SceneNode parent,ToolMessage.LibraryRow card,boolean active,Runnable select){
             SceneNode tile=PanelStyle.card(runtime,parent);SceneNode cover=PanelStyle.card(runtime,tile);cover.setPreferredHeight(48);PanelStyle.text(runtime,cover,"暂无封面",true);
             text(tile,card.name);PanelStyle.text(runtime,tile,card.sizeX+" × "+card.sizeY+" × "+card.sizeZ+" 格",true);button(tile,active?"已选择":"选择",!busy&&!submitted,active?SceneButtonVariant.PRIMARY:SceneButtonVariant.STANDARD,select);
+        }
+        private void queryAuthority(){
+            if(authorityRequest!=null)return;authorityKnown=false;authorityRequest=client.tools().authority(reply->{requests.remove(reply.request);authorityRequest=null;if(!creationScope())return;authorityKnown=reply.kind==ToolMessage.Kind.AUTHORITY_REPLY;rebuild();});requests.add(authorityRequest);
+        }
+        private void renameControls(SceneNode parent,ToolMessage.LibraryRow row,String source){
+            if(!row.identity.equals(nameIdentity)||!source.equals(nameSource)){nameIdentity=row.identity;nameSource=source;renameName.set(row.name);}
+            SceneNode card=PanelStyle.card(runtime,parent);input(card,"蓝图名称",renameName,false,ignored->{});
+            boolean allowed=source.equals("local")||authorityKnown&&(client.tools().administrator()||placementPlayer.getUniqueID().equals(row.owner));
+            button(card,"保存名称",!busy&&!submitted&&!renamePending&&allowed,()->renameCard(row,source));
+            if(source.equals("server")){button(card,"查询改名权限",authorityRequest==null,this::queryAuthority);if(!allowed)PanelStyle.text(runtime,card,"服务端仅蓝图所有者或管理员/OP可改名；权限由服务器最终核验。",true);}
+            PanelStyle.text(runtime,card,"名称不能仅为空白，UTF-8最多 "+ToolMessage.MAX_NAME+" 字节。改名保留封面、蓝图身份与本体，不重新传输本体。",true);
+            if(renamePending){PanelStyle.text(runtime,card,"改名已提交，等待结果；刷新命中原蓝图后可人工结束本地等待。已受理操作可能仍继续，之后保存是新的明确操作。",true);button(card,"结束本地等待",renameEvidenceCurrent(),this::endRenameWaiting);if(renameEvidenceCurrent())PanelStyle.text(runtime,card,"查询到的当前名称："+renameEvidenceName,true);}
+        }
+        private void recordRenameEvidence(String source,ToolMessage.LibraryRow row,long generation,long version){
+            if(renamePending&&creationScope()&&generation==renameGeneration&&version==detailVersion&&source.equals(libraryTab)&&source.equals(renameSource)&&row.identity.equals(renameTarget)){renameEvidence=true;renameEvidenceVersion=version;renameEvidenceName=row.name;}
+        }
+        private boolean renameEvidenceCurrent(){return renamePending&&renameEvidence&&renameViewCurrent(renameSource,renameTarget,renameEvidenceVersion);}
+        private void endRenameWaiting(){
+            if(!renameEvidenceCurrent())throw new IllegalStateException("请先明确查询成功并选中原改名蓝图的当前名称");
+            UUID old=renameRequest;++renameGeneration;renameRequest=null;renameEvidence=false;renamePending=false;
+            if(old!=null){requests.remove(old);client.tools().detach(old);}status.set("已结束本地等待；历史改名结果未确认，已受理操作可能仍继续，不会重发");rebuild();
+        }
+        private boolean renameViewCurrent(String source,BlueprintIdentity identity,long version){
+            if(!creationScope()||version!=detailVersion||!source.equals(libraryTab))return false;
+            return source.equals("local")?localSelected!=null&&identity.equals(localSelected.row.identity):selected!=null&&identity.equals(selected.identity);
+        }
+        private void renameCard(ToolMessage.LibraryRow row,String source){
+            if(!creationScope()||renamePending||submitted)throw new IllegalStateException("场景已变化或已有修改等待");final String name=renameName.get();ToolMessage.validateRenameName(name);
+            final BlueprintIdentity identity=row.identity;final long version=detailVersion,started=System.nanoTime();renameTarget=identity;renameSource=source;renameEvidence=false;final long generation=++renameGeneration;renamePending=true;
+            status.set("改名已提交，等待文件更新结果");rebuild();
+            if(source.equals("local"))client.localCards().rename(identity,name,card->{
+                if(generation!=renameGeneration)return;renamePending=false;if(!renameViewCurrent(source,identity,version)){if(creationScope())rebuild();return;}renameName.set(card.row.name);localSelected=card;status.set("本地名称已保存");query(null);
+            },error->{if(generation!=renameGeneration)return;renamePending=false;if(!renameViewCurrent(source,identity,version)){if(creationScope())rebuild();return;}status.set(error);rebuild();});
+            else{
+                try{renameRequest=client.tools().rename(identity,name,reply->{
+                    if(generation!=renameGeneration)return;requests.remove(reply.request);renameRequest=null;renamePending=!(reply.kind==ToolMessage.Kind.RENAMED&&identity.equals(reply.identity)||reply.kind==ToolMessage.Kind.FAILURE&&!reply.error.isEmpty());
+                    LOG.info("ui.rename_result request={} card={} outcome={} elapsedMs={}",reply.request,identity.id,reply.kind,java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(System.nanoTime()-started));
+                    if(!renameViewCurrent(source,identity,version)){if(creationScope())rebuild();return;}
+                    if(reply.kind==ToolMessage.Kind.RENAMED&&identity.equals(reply.identity)){renameName.set(reply.name);status.set("服务端名称已保存");query(null);}else{status.set(reply.error.isEmpty()?"改名结果未确认，只查询当前名称，不重发":reply.error);if(reply.error.isEmpty())renamePending=true;rebuild();}
+                });requests.add(renameRequest);LOG.info("ui.rename_submit request={} card={} source={}",renameRequest,identity.id,source);}
+                catch(RuntimeException error){status.set("改名未确认，请查询当前名称；不会重发");throw error;}
+            }
         }
         private void blueprintDetails(SceneNode parent,ToolMessage.LibraryRow row,String source){
             SceneNode card=PanelStyle.card(runtime,parent);text(card,row.name);PanelStyle.pair(runtime,card,"来源",source);PanelStyle.pair(runtime,card,"尺寸",row.sizeX+" × "+row.sizeY+" × "+row.sizeZ);PanelStyle.pair(runtime,card,"捕获者",PanelStyle.shortId(row.owner));PanelStyle.pair(runtime,card,"本体",row.bodyLength+" 字节 · 已校验");
@@ -212,8 +263,8 @@ public final class ToolPanels {
             SceneNode importer=PanelStyle.card(runtime,cardsPane);input(importer,"导入 PNG 文件路径",importPath,false,ignored->{});
             button(importer,"导入 PNG",!busy,()->{busy=true;long version=++queryVersion;rebuild();client.localCards().importPng(Paths.get(importPath.get()),card->{if(closed||version!=queryVersion){LOG.info("ui.reply_discard panel={} version={} current={} closed={}",mode,version,queryVersion,closed);return;}busy=false;status.set("PNG 已校验并导入");query(null);},error->{if(closed||version!=queryVersion){LOG.info("ui.reply_discard panel={} version={} current={} closed={}",mode,version,queryVersion,closed);return;}busy=false;status.set(error);rebuild();});});
             if(localCards.isEmpty())text(PanelStyle.card(runtime,cardsPane),busy?"正在读取本地库…":"本地暂无匹配蓝图");
-            for(int i=0;i<localCards.size();i+=narrow()?1:2){SceneNode row=PanelStyle.row(cardsPane);for(int j=i;j<Math.min(localCards.size(),i+(narrow()?1:2));j++){LocalCards.Card card=localCards.get(j);blueprintCard(PanelStyle.cell(row).setPercentWidth(narrow()?100:48),card.row,localSelected==card,()->{localSelected=card;rebuild();});}}
-            if(localSelected==null){text(PanelStyle.card(runtime,detail),"选择蓝图查看详情");return;}blueprintDetails(detail,localSelected.row,"本地");button(detail,"上传到服务端",!busy,SceneButtonVariant.PRIMARY,()->{client.uploadCard(localSelected.path);status.set("已发起上传，请在传输页查看状态");});if(create!=null)PanelStyle.text(runtime,detail,"上传就绪后，在服务端页选择蓝图并明确创建。",true);
+            for(int i=0;i<localCards.size();i+=narrow()?1:2){SceneNode row=PanelStyle.row(cardsPane);for(int j=i;j<Math.min(localCards.size(),i+(narrow()?1:2));j++){LocalCards.Card card=localCards.get(j);blueprintCard(PanelStyle.cell(row).setPercentWidth(narrow()?100:48),card.row,localSelected==card,()->{detailVersion++;localSelected=card;rebuild();});}}
+            if(localSelected==null){text(PanelStyle.card(runtime,detail),"选择蓝图查看详情");return;}blueprintDetails(detail,localSelected.row,"本地");renameControls(detail,localSelected.row,"local");button(detail,"上传到服务端",!busy&&!renamePending,SceneButtonVariant.PRIMARY,()->{client.uploadCard(localSelected.path);status.set("已发起上传，请在传输页查看状态");});if(create!=null)PanelStyle.text(runtime,detail,"上传就绪后，在服务端页选择蓝图并明确创建。",true);
         }
         private void transfers(SceneNode n){
             text(n,"传输任务");button(n,"刷新传输状态",true,()->{status.set("已刷新当前传输快照");rebuild();});
@@ -233,13 +284,15 @@ public final class ToolPanels {
         private void query(UUID next){
             if(closed||busy)return;
             if(mode.equals("library")&&libraryTab.equals("transfers")){rebuild();return;}
-            busy=true;long version=++queryVersion;status.set("正在查询");rebuild();
+            renameEvidence=false;final long evidenceGeneration=renameGeneration,evidenceDetail=detailVersion;final String evidenceSource=libraryTab;
+            final BlueprintIdentity restore=libraryTab.equals("local")?(localSelected==null?null:localSelected.row.identity):(selected==null?null:selected.identity);
+            busy=true;long version=++queryVersion;status.set(renamePending?"正在查询当前名称；旧改名结果仍未确认，不会重发":"正在查询");rebuild();
             if(mode.equals("library")&&libraryTab.equals("local")){
-                client.localCards().read(next,search.get(),page->{if(closed||version!=queryVersion)return;busy=false;localCards.clear();localCards.addAll(page.cards);cursor=page.more?page.cursor:null;localSelected=null;status.set("已取得校验后的本地卡片摘要");rebuild();},error->{if(closed||version!=queryVersion)return;busy=false;status.set(error);rebuild();});return;
+                client.localCards().read(next,search.get(),page->{if(closed||version!=queryVersion)return;busy=false;localCards.clear();localCards.addAll(page.cards);for(LocalCards.Card card:localCards)recordRenameEvidence(evidenceSource,card.row,evidenceGeneration,evidenceDetail);cursor=page.more?page.cursor:null;localSelected=null;if(restore!=null)for(LocalCards.Card card:localCards)if(restore.equals(card.row.identity)){localSelected=card;break;}status.set(renamePending?"已查询本地名称；旧操作仍在等待，不会重发":"已取得校验后的本地卡片摘要");rebuild();},error->{if(closed||version!=queryVersion)return;busy=false;status.set(error);rebuild();});return;
             }
             Consumer<ToolMessage> response=reply->{
                 requests.remove(reply.request);if(closed||version!=queryVersion)return;busy=false;if(!reply.error.isEmpty()){status.set(reply.error);rebuild();return;}
-                cursor=reply.more?reply.cursor:null;cards.clear();progress.clear();cards.addAll(reply.library);progress.addAll(reply.progress);selected=null;status.set("已取得服务器当前摘要");rebuild();
+                cursor=reply.more?reply.cursor:null;cards.clear();progress.clear();cards.addAll(reply.library);progress.addAll(reply.progress);if(reply.kind==ToolMessage.Kind.LIBRARY_PAGE)for(ToolMessage.LibraryRow card:cards)recordRenameEvidence(evidenceSource,card,evidenceGeneration,evidenceDetail);selected=null;if(restore!=null)for(ToolMessage.LibraryRow card:cards)if(restore.equals(card.identity)){selected=card;break;}status.set(renamePending?"已查询当前名称；旧操作仍在等待，不会重发":"已取得服务器当前摘要");rebuild();
             };
             requests.add(mode.equals("progress")?client.tools().progress(mine,next,response):client.tools().library(next,search.get(),response));
         }

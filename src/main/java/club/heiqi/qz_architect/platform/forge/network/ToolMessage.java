@@ -13,8 +13,9 @@ import club.heiqi.qz_architect.core.library.BlueprintIdentity;
 /** 正式工具只请求捕获、目录及活动作业；请求无owner、dimension或creative字段。 */
 public class ToolMessage implements IMessage {
     public static final int MAX_PACKET=24*1024,MAX_ROWS=4,MAX_NAME=4096;
-    public enum Kind { HELLO, WELCOME, CAPTURE, CAPTURED, LIBRARY, LIBRARY_PAGE, PROGRESS, PROGRESS_PAGE, PICK, PICKED, AUTHORITY, AUTHORITY_REPLY, FAILURE }
+    public enum Kind { HELLO, WELCOME, CAPTURE, CAPTURED, LIBRARY, LIBRARY_PAGE, PROGRESS, PROGRESS_PAGE, PICK, PICKED, AUTHORITY, AUTHORITY_REPLY, FAILURE, LIBRARY_RENAME, RENAMED }
     public Kind kind;
+    public BlueprintIdentity identity;
     public UUID epoch,request,capture,cursor,picked;
     public boolean mine,more,administrator,creative;
     public double[] eye=new double[3],look=new double[3];public double reach,blockDistance;
@@ -46,6 +47,7 @@ public class ToolMessage implements IMessage {
         b.writeLong(x1);b.writeLong(y1);b.writeLong(z1);b.writeLong(x2);b.writeLong(y2);b.writeLong(z2);text(b,name,MAX_NAME);text(b,error,1024);
         b.writeByte(library.size());for(LibraryRow row:library){uuid(b,row.identity.id);b.writeBytes(row.identity.hash());uuid(b,row.owner);text(b,row.name,MAX_NAME);b.writeLong(row.sizeX);b.writeLong(row.sizeY);b.writeLong(row.sizeZ);b.writeLong(row.bodyLength);}
         b.writeByte(progress.size());for(ProgressRow row:progress){uuid(b,row.id);uuid(b,row.owner);text(b,row.name,MAX_NAME);text(b,row.world,256);b.writeByte(row.state.ordinal());text(b,row.status,1024);b.writeLong(row.sizeX);b.writeLong(row.sizeY);b.writeLong(row.sizeZ);}
+        if(kind==Kind.LIBRARY_RENAME||kind==Kind.RENAMED){uuid(b,identity.id);b.writeBytes(identity.hash());}
         if(b.writerIndex()-start>MAX_PACKET)throw new IllegalArgumentException("工具消息超限");
     }
     @Override public void fromBytes(ByteBuf b){
@@ -57,9 +59,12 @@ public class ToolMessage implements IMessage {
         for(int n=0;n<count;n++){UUID id=uuid(b);byte[] hash=new byte[32];b.readBytes(hash);cards.add(new LibraryRow(new BlueprintIdentity(id,hash),uuid(b),text(b,MAX_NAME),b.readLong(),b.readLong(),b.readLong(),b.readLong()));}library=Collections.unmodifiableList(cards);
         count=b.readUnsignedByte();if(count>MAX_ROWS)throw new IllegalArgumentException("进度页超限");List<ProgressRow> jobs=new ArrayList<>(count);
         for(int n=0;n<count;n++){UUID id=uuid(b),owner=uuid(b);String name=text(b,MAX_NAME),world=text(b,256);int s=b.readUnsignedByte();if(s>=CaptureJob.State.values().length)throw new IllegalArgumentException("未知捕获阶段");jobs.add(new ProgressRow(id,owner,name,world,CaptureJob.State.values()[s],text(b,1024),b.readLong(),b.readLong(),b.readLong()));}progress=Collections.unmodifiableList(jobs);
+        if(kind==Kind.LIBRARY_RENAME||kind==Kind.RENAMED){UUID id=uuid(b);byte[] hash=new byte[32];b.readBytes(hash);identity=new BlueprintIdentity(id,hash);}
         if(b.isReadable())throw new IllegalArgumentException("工具消息尾随字段");check();
     }
+    public static void validateRenameName(String name){if(name==null||name.trim().isEmpty())throw new IllegalArgumentException("蓝图名称不能为空或仅为空白");if(name.getBytes(StandardCharsets.UTF_8).length>MAX_NAME)throw new IllegalArgumentException("蓝图名称UTF-8超过"+MAX_NAME+"字节");}
     private void check(){
+        if(kind==Kind.LIBRARY_RENAME||kind==Kind.RENAMED){if(identity==null||identity.id==null)throw new IllegalArgumentException("改名缺少正式蓝图身份");validateRenameName(name);}
         if(eye.length!=3||look.length!=3||!Double.isFinite(reach)||!Double.isFinite(blockDistance)||reach<0||blockDistance<0)throw new IllegalArgumentException("点击射线无效");
         for(double value:eye)if(!Double.isFinite(value))throw new IllegalArgumentException("点击视点无效");
         for(double value:look)if(!Double.isFinite(value))throw new IllegalArgumentException("点击方向无效");

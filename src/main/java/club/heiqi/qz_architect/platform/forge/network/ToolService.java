@@ -68,6 +68,19 @@ public final class ToolService {
                     try{result=libraryPage(cards,request);}catch(IOException|RuntimeException e){ServerRuntime.LOG.error("工具蓝图库页读取失败",e);result=failure(request,"蓝图库读取失败："+e.getMessage());}
                     ToolMessage page=result;mailbox.accept(()->{if(closed||listing.get(player)!=listingToken)return;listing.remove(player);reply.accept(page);});
                 });}catch(java.util.concurrent.RejectedExecutionException e){listing.remove(player);throw new IllegalStateException("蓝图库后台队列已满",e);}return;
+            case LIBRARY_RENAME:
+                ToolMessage.validateRenameName(request.name);final BlueprintIdentity expected=java.util.Objects.requireNonNull(request.identity,"改名缺少蓝图身份");final String newName=request.name;
+                // 受理时冻结执行者与OP资格；已受理的文件修改不因离线撤回，worker不访问玩家或世界。
+                final UUID actor=player.getUniqueID();final boolean operator=player.canCommandSenderUseCommand(2,"qz_tools");final long started=System.nanoTime();
+                ServerRuntime.LOG.info("tool.rename_accept request={} card={} actor={} op={}",request.request,expected.id,actor,operator);
+                try{executor.execute(()->{
+                    ToolMessage outcome;try{
+                        Path target=cards.resolve(expected.id+".png");try(PngCardReader card=new PngCardReader(target)){if(!expected.equals(card.identity()))throw new IOException("蓝图身份已变化，请刷新");if(!operator&&!actor.equals(card.owner()))throw new IOException("仅服务端蓝图所有者或管理员/OP可改名");}
+                        BlueprintIdentity renamed=club.heiqi.qz_architect.storage.png.PngCardRewriter.rename(target,expected,newName);
+                        outcome=response(request,ToolMessage.Kind.RENAMED);outcome.identity=renamed;outcome.name=newName;
+                    }catch(IOException|RuntimeException error){ServerRuntime.LOG.error("tool.rename_failed request="+request.request+" card="+expected.id,error);outcome=failure(request,error instanceof java.nio.file.AccessDeniedException?"文件正在使用或无法替换；结束相关预览、建造或传输后再试":"蓝图改名失败："+error.getMessage());}
+                    ToolMessage result=outcome;ServerRuntime.LOG.info("tool.rename_result request={} card={} actor={} op={} outcome={} elapsedMs={}",request.request,expected.id,actor,operator,result.kind,java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(System.nanoTime()-started));mailbox.accept(()->{if(!closed)reply.accept(result);});
+                });}catch(java.util.concurrent.RejectedExecutionException error){throw new IllegalStateException("蓝图库文件工作队列已满",error);}return;
             case PICK:
                 List<InstanceFacts> facts=new ArrayList<>();for(InstanceDirectory.Entry entry:runtime.instances().directory()){
                     InstanceDirectory.Detail detail=runtime.instances().detail(entry.id);if(detail!=null)facts.add(detail.facts);

@@ -72,6 +72,10 @@ public final class LocalCards {
             }finally{Files.deleteIfExists(temp);}
         },success,fail);
     }
+    public void rename(BlueprintIdentity identity,String name,Consumer<Card> success,Consumer<String> fail){
+        Objects.requireNonNull(identity);ToolMessage.validateRenameName(name);
+        submit("改名",()->{synchronized(publication){Path target=cards.resolve(identity.id+".png");BlueprintIdentity rewritten=club.heiqi.qz_architect.storage.png.PngCardRewriter.rename(target,identity,name);return describe(target,rewritten);}},success,fail);
+    }
     private static Card describe(Path path,BlueprintIdentity valid)throws IOException{
         try(PngCardReader card=new PngCardReader(path);BodyReader body=new BodyReader(card)){
             if(!valid.equals(card.identity()))throw new IOException("读取期间卡片身份变化");
@@ -94,6 +98,7 @@ public final class LocalCards {
         }catch(RejectedExecutionException e){LOG.warn("本地卡片请求未受理 请求={} 操作={} 原因=文件工作队列已满",request,operation);mailbox.accept(()->fail.accept("文件工作队列已满，请稍后重试"));}
     }
     private static String message(Exception error){
+        if(error instanceof java.nio.file.AccessDeniedException)return "文件正在使用或无法替换；结束相关预览、建造或传输后再试";
         String text=error.getMessage();return ToolMessage.bounded(text==null?"本地卡片操作失败":text,1024);
     }
 }

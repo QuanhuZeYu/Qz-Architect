@@ -39,6 +39,7 @@ public final class ToolClient {
         ToolMessage message=request(ToolMessage.Kind.CAPTURE);message.x1=x1;message.y1=y1;message.z1=z1;message.x2=x2;message.y2=y2;message.z2=z2;message.name=name;return send(message,callback);
     }
     public UUID library(UUID cursor,String query,Consumer<ToolMessage> callback){ToolMessage message=request(ToolMessage.Kind.LIBRARY);message.cursor=cursor;message.name=query;return send(message,callback);}
+    public UUID rename(club.heiqi.qz_architect.core.library.BlueprintIdentity identity,String name,Consumer<ToolMessage> callback){ToolMessage.validateRenameName(name);ToolMessage message=request(ToolMessage.Kind.LIBRARY_RENAME);message.identity=java.util.Objects.requireNonNull(identity);message.name=name;return send(message,callback);}
     public UUID progress(boolean mine,UUID cursor,Consumer<ToolMessage> callback){ToolMessage message=request(ToolMessage.Kind.PROGRESS);message.mine=mine;message.cursor=cursor;return send(message,callback);}
     public UUID pick(double[] eye,double[] look,double reach,double blockDistance,Consumer<ToolMessage> callback){
         ToolMessage message=request(ToolMessage.Kind.PICK);message.eye=eye.clone();message.look=look.clone();message.reach=reach;message.blockDistance=blockDistance;return send(message,callback);

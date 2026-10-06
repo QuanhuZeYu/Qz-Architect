@@ -65,7 +65,7 @@ public final class ToolNetwork {
     public static final class ClientPacket extends ToolMessage {public ClientPacket(){}ClientPacket(ToolMessage from){copy(from,this);}}
     public static final class ServerPacket extends ToolMessage {public ServerPacket(){}ServerPacket(ToolMessage from){copy(from,this);}}
     private static void copy(ToolMessage from,ToolMessage to){
-        to.kind=from.kind;to.epoch=from.epoch;to.request=from.request;to.capture=from.capture;to.cursor=from.cursor;to.picked=from.picked;to.mine=from.mine;to.more=from.more;to.administrator=from.administrator;to.creative=from.creative;
+        to.identity=from.identity;to.kind=from.kind;to.epoch=from.epoch;to.request=from.request;to.capture=from.capture;to.cursor=from.cursor;to.picked=from.picked;to.mine=from.mine;to.more=from.more;to.administrator=from.administrator;to.creative=from.creative;
         to.eye=from.eye;to.look=from.look;to.reach=from.reach;to.blockDistance=from.blockDistance;to.x1=from.x1;to.y1=from.y1;to.z1=from.z1;to.x2=from.x2;to.y2=from.y2;to.z2=from.z2;to.name=from.name;to.error=from.error;to.library=from.library;to.progress=from.progress;
     }
     private static final class ServerHandler implements IMessageHandler<ClientPacket,IMessage> {
