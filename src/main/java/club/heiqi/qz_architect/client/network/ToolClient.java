@@ -40,6 +40,8 @@ public final class ToolClient {
     }
     public UUID library(UUID cursor,String query,Consumer<ToolMessage> callback){ToolMessage message=request(ToolMessage.Kind.LIBRARY);message.cursor=cursor;message.name=query;return send(message,callback);}
     public UUID rename(club.heiqi.qz_architect.core.library.BlueprintIdentity identity,String name,Consumer<ToolMessage> callback){ToolMessage.validateRenameName(name);ToolMessage message=request(ToolMessage.Kind.LIBRARY_RENAME);message.identity=java.util.Objects.requireNonNull(identity);message.name=name;return send(message,callback);}
+    public UUID delete(club.heiqi.qz_architect.core.library.BlueprintIdentity identity,String confirmedName,Consumer<ToolMessage> callback){ToolMessage.validateRenameName(confirmedName);ToolMessage message=request(ToolMessage.Kind.LIBRARY_DELETE);message.identity=java.util.Objects.requireNonNull(identity);message.name=confirmedName;return send(message,callback);}
+    public UUID libraryStatus(club.heiqi.qz_architect.core.library.BlueprintIdentity identity,Consumer<ToolMessage> callback){ToolMessage message=request(ToolMessage.Kind.LIBRARY_STATUS);message.identity=java.util.Objects.requireNonNull(identity);return send(message,callback);}
     public UUID progress(boolean mine,UUID cursor,Consumer<ToolMessage> callback){ToolMessage message=request(ToolMessage.Kind.PROGRESS);message.mine=mine;message.cursor=cursor;return send(message,callback);}
     public UUID pick(double[] eye,double[] look,double reach,double blockDistance,Consumer<ToolMessage> callback){
         ToolMessage message=request(ToolMessage.Kind.PICK);message.eye=eye.clone();message.look=look.clone();message.reach=reach;message.blockDistance=blockDistance;return send(message,callback);

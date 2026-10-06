@@ -125,6 +125,19 @@ public final class ServerRuntime {
             if(changed.failure()!=null)LOG.error("实例建造关闭 instance="+facts.id,changed.failure());
         });scans.put(facts.id,job);instances.constructionJob(facts.id,job);scheduler.add(job);
     }
+    /** 服务端卡片删除成功后才使引用失效；在途建造沿原作业收尾，不移除实例或返还库存。 */
+    public void libraryDeleted(club.heiqi.qz_architect.core.library.BlueprintIdentity identity){
+        if(closed||!instances.ready())return;
+        for(club.heiqi.qz_architect.core.instance.InstanceDirectory.Entry entry:instances.directory()){
+            club.heiqi.qz_architect.core.instance.InstanceDirectory.Detail detail=instances.detail(entry.id);
+            if(detail==null||!identity.equals(detail.facts.content))continue;
+            instances.libraryContentUnavailable(entry.id);
+            club.heiqi.qz_architect.core.construction.BuildJob job=scans.get(entry.id);
+            if(job!=null&&!job.settled())job.stop(!job.scanComplete());else instances.modelBuildOff(entry.id);
+            LOG.info("library.deleted_reference card={} instance={} settling={}",identity.id,entry.id,job!=null&&!job.settled());
+        }
+    }
+
     private static UUID artifactId(Path path){
         if(path==null)return null;String name=path.getFileName().toString();
         if(!name.endsWith(".scan"))throw new IllegalArgumentException("扫描产物身份无效");return UUID.fromString(name.substring(0,name.length()-5));

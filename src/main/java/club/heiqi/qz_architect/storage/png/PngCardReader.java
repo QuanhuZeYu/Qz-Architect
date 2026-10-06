@@ -19,16 +19,29 @@ public final class PngCardReader implements BodyByteSource {
     private UUID owner;
     private long bodyLength, bodyOffset;
     private int blockSize;
-    public PngCardReader(Path path) throws IOException {
+    public PngCardReader(Path path) throws IOException { this(path,true); }
+    private PngCardReader(Path path,boolean full) throws IOException {
         file = new RandomAccessFile(path.toFile(), "r");
-        try { scan(); } catch (IOException | RuntimeException e) { try { file.close(); } catch (IOException close) { e.addSuppressed(close); } throw e; }
+        try { scan(full); } catch (IOException | RuntimeException e) { try { file.close(); } catch (IOException close) { e.addSuppressed(close); } throw e; }
     }
     public BlueprintIdentity identity() { return identity; }
     public String name() { return name; }
     public String world() { return world; }
     public UUID owner() { return owner; }
     @Override public long length() { return bodyLength; }
-    private void scan() throws IOException {
+    /** 列表说明只校验外层布局、说明CRC与主体目录描述，不代表主体哈希或语义完整有效。 */
+    public static Summary summary(Path path)throws IOException{
+        try(PngCardReader card=new PngCardReader(path,false);club.heiqi.qz_architect.storage.binary.BodyReader body=new club.heiqi.qz_architect.storage.binary.BodyReader(card)){
+            return new Summary(card.identity,card.owner,card.name,card.world,card.bodyLength,body.sizeX(),body.sizeY(),body.sizeZ());
+        }
+    }
+    public static final class Summary{
+        public final BlueprintIdentity identity;public final UUID owner;public final String name,world;public final long bodyLength,sizeX,sizeY,sizeZ;
+        private Summary(BlueprintIdentity identity,UUID owner,String name,String world,long bodyLength,long sizeX,long sizeY,long sizeZ){
+            this.identity=identity;this.owner=owner;this.name=name;this.world=world;this.bodyLength=bodyLength;this.sizeX=sizeX;this.sizeY=sizeY;this.sizeZ=sizeZ;
+        }
+    }
+    private void scan(boolean full) throws IOException {
         if (file.readLong() != PngCardWriter.PNG_SIGNATURE) throw new IOException("不是 PNG 文件");
         boolean imageHeader = false, imageData = false, imageDataEnded = false, paletteSeen = false, ended = false, bodyEnded = false;
         int colorType = -1;
@@ -47,9 +60,11 @@ public final class PngCardReader implements BodyByteSource {
             if (type.equals("qzHd") && (identity != null || !imageData || bodySeen != 0 || length > PngCardWriter.MAX_HEADER))
                 throw new IOException("非法卡片头位置或长度");
             if (type.equals("qzBd")) {
-                if (identity == null || bodyEnded || position != bodyOffset + (bodySeen / blockSize) * (blockSize + 12L)
+                if(identity==null)throw new IOException("本体段缺少定位头");
+                long expectedPosition;try{expectedPosition=Math.addExact(bodyOffset,Math.multiplyExact(bodySeen/blockSize,blockSize+12L));}catch(ArithmeticException e){throw new IOException("本体段定位溢出",e);}
+                if (identity == null || bodyEnded || bodySeen >= bodyLength || position != expectedPosition
                     || length != Math.min(blockSize, bodyLength - bodySeen)) throw new IOException("本体段定位或长度错误");
-                bodySeen += length;
+                bodySeen = Math.addExact(bodySeen,length);
             } else if (type.equals("IDAT")) {
                 if (identity != null || imageDataEnded || (colorType == 3 && !paletteSeen)) throw new IOException("非法 IDAT 位置或缺少调色板");
                 imageData = true; imageBytes += length;
@@ -67,6 +82,7 @@ public final class PngCardReader implements BodyByteSource {
             } else if ((typeBytes[0] & 32) == 0) throw new IOException("未知 PNG 关键块：" + type);
             CRC32 crc = new CRC32(); crc.update(typeBytes);
             byte[] metadata = type.equals("qzHd") || type.equals("IHDR") ? new byte[length] : null;
+            if(!full&&metadata==null){file.seek(Math.addExact(file.getFilePointer(),length));file.readInt();continue;}
             int used = 0;
             while (used < length) {
                 int n = Math.min(buffer.length, length - used); file.readFully(buffer, 0, n); crc.update(buffer, 0, n);

@@ -96,6 +96,11 @@ public final class ToolPanels {
         private long fileGeneration,deleteVersion;
         private BlueprintIdentity deleteTarget;
         private String deleteName;
+        private BlueprintIdentity serverDeleteConfirm,serverDeleteTarget;
+        private String serverDeleteName,serverDeleteStatus;
+        private long serverDeleteVersion,serverDeleteGeneration,serverStatusVersion,serverStatusQueryVersion;
+        private UUID serverDeleteRequest,serverStatusRequest;
+        private boolean serverDeletePending,serverStatusKnown;
         private final Signal<String> exportPath=Signal.create("");
         private final List<List<Signal<String>>> coordinateFields=new ArrayList<>();
         Surface(ClientRuntime client,ToolController controller,String mode,BiFunction<ToolMessage.LibraryRow,InstanceFacts.Type,UUID> create){
@@ -199,7 +204,7 @@ public final class ToolPanels {
         }
         private void libraryToolbar(SceneNode panel){
             SceneNode toolbar=column().setPadding(10);panel.appendChild(toolbar);PanelStyle.fixedChromeHeight(runtime,toolbar);SceneNode tabs=PanelStyle.row(toolbar);
-            for(String tab:new String[]{"local","server","transfers"})button(PanelStyle.cell(tabs),tab.equals("local")?"本地":tab.equals("server")?"服务端":"传输",!busy,libraryTab.equals(tab)?SceneButtonVariant.PRIMARY:SceneButtonVariant.STANDARD,()->{LOG.info("ui.tab panel=library from={} to={}",libraryTab,tab);deleteTarget=null;detailVersion++;libraryTab=tab;cursor=null;selected=null;localSelected=null;query(null);});
+            for(String tab:new String[]{"local","server","transfers"})button(PanelStyle.cell(tabs),tab.equals("local")?"本地":tab.equals("server")?"服务端":"传输",!busy,libraryTab.equals(tab)?SceneButtonVariant.PRIMARY:SceneButtonVariant.STANDARD,()->{LOG.info("ui.tab panel=library from={} to={}",libraryTab,tab);deleteTarget=null;serverDeleteConfirm=null;detailVersion++;libraryTab=tab;cursor=null;selected=null;localSelected=null;query(null);});
             if(!libraryTab.equals("transfers")){SceneNode searchRow=PanelStyle.row(toolbar);input(PanelStyle.cell(searchRow),"搜索蓝图名称",search,false,ignored->{});button(PanelStyle.cell(searchRow),"搜索",!busy,()->query(null));}
         }
         private void library(SceneNode parent){
@@ -208,10 +213,11 @@ public final class ToolPanels {
             SceneNode cardsPane=column().setMinWidth(1).setFlexGrow(3).setPercentWidth(narrow()?100:60),detail=column().setMinWidth(1).setFlexGrow(2).setPercentWidth(narrow()?100:38);layout.appendChild(cardsPane);layout.appendChild(detail);
             if(libraryTab.equals("local")){local(cardsPane,detail);return;}
             if(cards.isEmpty())text(PanelStyle.card(runtime,cardsPane),busy?"正在读取蓝图库…":"没有匹配的蓝图");
-            for(int i=0;i<cards.size();i+=narrow()?1:2){SceneNode row=PanelStyle.row(cardsPane);for(int j=i;j<Math.min(cards.size(),i+(narrow()?1:2));j++){ToolMessage.LibraryRow card=cards.get(j);blueprintCard(PanelStyle.cell(row).setPercentWidth(narrow()?100:48),card,selected==card,()->{deleteTarget=null;detailVersion++;selected=card;rebuild();});}}
+            for(int i=0;i<cards.size();i+=narrow()?1:2){SceneNode row=PanelStyle.row(cardsPane);for(int j=i;j<Math.min(cards.size(),i+(narrow()?1:2));j++){ToolMessage.LibraryRow card=cards.get(j);blueprintCard(PanelStyle.cell(row).setPercentWidth(narrow()?100:48),card,selected==card,()->{deleteTarget=null;serverDeleteConfirm=null;detailVersion++;selected=card;rebuild();});}}
+            serverDeleteWaiting(detail);
             final ToolMessage.LibraryRow card=submitted?submittedCard:selected;if(card==null){text(PanelStyle.card(runtime,detail),"选择蓝图查看详情");return;}
-            blueprintDetails(detail,card,"服务端");renameControls(detail,card,"server");button(detail,"下载到本地",!busy,()->{client.downloadCard(card.identity);status.set("已发起下载；关闭蓝图库仍继续");});creationChoices(detail);
-            if(create!=null)button(detail,"在目标位置创建",!busy&&!submitted&&!renamePending&&!filePending,SceneButtonVariant.PRIMARY,()->submitCreation(card));else PanelStyle.text(runtime,detail,"使用放置工具选择目标后创建。",true);
+            blueprintDetails(detail,card,"服务端");renameControls(detail,card,"server");serverDeleteControls(detail,card);button(detail,"下载到本地",!busy&&!serverDeletePending,()->{client.downloadCard(card.identity);status.set("已发起下载；关闭蓝图库仍继续");});creationChoices(detail);
+            if(create!=null)button(detail,"在目标位置创建",!busy&&!submitted&&!renamePending&&!filePending&&!serverDeletePending,SceneButtonVariant.PRIMARY,()->submitCreation(card));else PanelStyle.text(runtime,detail,"使用放置工具选择目标后创建。",true);
             if(createRequest!=null){InstanceClient.Pending pending=client.instances().pending().get(createRequest);button(detail,"取消当前创建",pending!=null&&pending.creationToken()!=null&&cancelRequest==null,()->{cancelRequest=client.instances().cancelCreation(createRequest);status.set("等待服务器确认取消");rebuild();});if(pending==null||pending.creationToken()==null)PanelStyle.text(runtime,detail,"创建身份尚未确认，可查询当前状态。",true);button(detail,"查询创建状态",true,()->{client.instances().markUnconfirmed(createRequest);client.instances().queryDirectory();status.set("结果未确认，已查询当前实例");});}
         }
         private void blueprintCard(SceneNode parent,ToolMessage.LibraryRow card,boolean active,Runnable select){
@@ -225,7 +231,7 @@ public final class ToolPanels {
             if(!row.identity.equals(nameIdentity)||!source.equals(nameSource)){nameIdentity=row.identity;nameSource=source;renameName.set(row.name);}
             SceneNode card=PanelStyle.card(runtime,parent);input(card,"蓝图名称",renameName,false,ignored->{});
             boolean allowed=source.equals("local")||authorityKnown&&(client.tools().administrator()||placementPlayer.getUniqueID().equals(row.owner));
-            button(card,"保存名称",!busy&&!submitted&&!renamePending&&!filePending&&allowed,()->renameCard(row,source));
+            button(card,"保存名称",!busy&&!submitted&&!renamePending&&!filePending&&!serverDeletePending&&allowed,()->renameCard(row,source));
             if(source.equals("server")){button(card,"查询改名权限",authorityRequest==null,this::queryAuthority);if(!allowed)PanelStyle.text(runtime,card,"服务端仅蓝图所有者或管理员/OP可改名；权限由服务器最终核验。",true);}
             PanelStyle.text(runtime,card,"名称不能仅为空白，UTF-8最多 "+ToolMessage.MAX_NAME+" 字节。改名保留封面、蓝图身份与本体，不重新传输本体。",true);
             if(renamePending){PanelStyle.text(runtime,card,"改名已提交，等待结果；刷新命中原蓝图后可人工结束本地等待。已受理操作可能仍继续，之后保存是新的明确操作。",true);button(card,"结束本地等待",renameEvidenceCurrent(),this::endRenameWaiting);if(renameEvidenceCurrent())PanelStyle.text(runtime,card,"查询到的当前名称："+renameEvidenceName,true);}
@@ -244,7 +250,7 @@ public final class ToolPanels {
             return source.equals("local")?localSelected!=null&&identity.equals(localSelected.row.identity):selected!=null&&identity.equals(selected.identity);
         }
         private void renameCard(ToolMessage.LibraryRow row,String source){
-            if(!creationScope()||renamePending||filePending||submitted)throw new IllegalStateException("场景已变化或已有修改等待");final String name=renameName.get();ToolMessage.validateRenameName(name);
+            if(!creationScope()||renamePending||filePending||serverDeletePending||submitted)throw new IllegalStateException("场景已变化或已有修改等待");final String name=renameName.get();ToolMessage.validateRenameName(name);
             final BlueprintIdentity identity=row.identity;final long version=detailVersion,started=System.nanoTime();renameTarget=identity;renameSource=source;renameEvidence=false;final long generation=++renameGeneration;renamePending=true;
             status.set("改名已提交，等待文件更新结果");rebuild();
             if(source.equals("local"))client.localCards().rename(identity,name,card->{
@@ -260,23 +266,67 @@ public final class ToolPanels {
                 catch(RuntimeException error){status.set("改名未确认，请查询当前名称；不会重发");throw error;}
             }
         }
+        private void serverDeleteControls(SceneNode parent,ToolMessage.LibraryRow row){
+            boolean allowed=authorityKnown&&(client.tools().administrator()||placementPlayer.getUniqueID().equals(row.owner));
+            button(parent,"删除服务端蓝图…",allowed&&!busy&&!submitted&&!renamePending&&!filePending&&!serverDeletePending,()->{if(!renameViewCurrent("server",row.identity,detailVersion))throw new IllegalStateException("蓝图详情已变化");serverDeleteConfirm=row.identity;serverDeleteName=row.name;serverDeleteVersion=detailVersion;rebuild();});
+            if(serverDeleteConfirm!=null&&serverDeleteConfirm.equals(row.identity)&&renameViewCurrent("server",row.identity,serverDeleteVersion)){
+                SceneNode confirm=PanelStyle.card(runtime,parent);text(confirm,"确认删除“"+serverDeleteName+"”？");PanelStyle.text(runtime,confirm,"删除服务端本体及封面；本地副本与已建世界保留。引用此蓝图的实例可能因内容不可用而停止。",true);
+                button(confirm,"确认删除服务端蓝图",!busy&&!submitted&&!renamePending&&!filePending&&!serverDeletePending,SceneButtonVariant.DANGER,()->submitServerDelete(row));button(confirm,"取消",!serverDeletePending,()->{serverDeleteConfirm=null;rebuild();});
+            }
+        }
+        private void serverDeleteWaiting(SceneNode parent){
+            if(!serverDeletePending)return;SceneNode waiting=PanelStyle.card(runtime,parent);text(waiting,"服务端删除等待："+serverDeleteName);
+            PanelStyle.text(runtime,waiting,"已受理的删除可能继续。查询精确蓝图状态后可人工结束本地等待，不会自动重发。",true);
+            button(waiting,serverStatusRequest==null?"查询此蓝图当前状态":"重新查询此蓝图当前状态",!busy,this::queryServerDeleteStatus);
+            boolean current=serverStatusKnown&&creationScope()&&libraryTab.equals("server")&&serverStatusVersion==detailVersion;
+            if(current)text(waiting,serverDeleteStatus);button(waiting,"结束本地等待",current,this::endServerDeleteWaiting);
+        }
+        private void submitServerDelete(ToolMessage.LibraryRow row){
+            if(serverDeleteConfirm==null||!serverDeleteConfirm.equals(row.identity)||!serverDeleteName.equals(row.name)||!renameViewCurrent("server",row.identity,serverDeleteVersion)||serverDeletePending||renamePending||filePending||busy||submitted)throw new IllegalStateException("删除确认已失效，请重新确认");
+            final BlueprintIdentity identity=serverDeleteConfirm;final String name=serverDeleteName;final long version=serverDeleteVersion,generation=++serverDeleteGeneration;
+            ToolMessage.validateRenameName(name);serverDeleteTarget=identity;serverDeleteConfirm=null;serverDeletePending=true;serverStatusKnown=false;status.set("服务端删除已提交，等待结果");rebuild();
+            try{serverDeleteRequest=client.tools().delete(identity,name,reply->{
+                if(generation!=serverDeleteGeneration)return;requests.remove(reply.request);serverDeleteRequest=null;
+                boolean deleted=reply.kind==ToolMessage.Kind.DELETED&&identity.equals(reply.identity)&&name.equals(reply.name);boolean denied=reply.kind==ToolMessage.Kind.FAILURE&&!reply.error.isEmpty();serverDeletePending=!(deleted||denied);serverStatusKnown=false;
+                LOG.info("ui.server_delete_result request={} card={} outcome={}",reply.request,identity.id,reply.kind);
+                if(!renameViewCurrent("server",identity,version)){if(creationScope())rebuild();return;}
+                if(deleted){selected=null;cards.removeIf(current->identity.equals(current.identity));status.set(reply.error.isEmpty()?"服务端蓝图已删除；本地副本与已建世界保留":reply.error);if(reply.error.isEmpty())query(null);else rebuild();}else{status.set(denied?reply.error:"删除结果未确认，请查询精确蓝图状态；不会重发");rebuild();}
+            });requests.add(serverDeleteRequest);LOG.info("ui.server_delete_submit request={} card={}",serverDeleteRequest,identity.id);}
+            catch(RuntimeException failure){status.set("删除未确认，请查询精确蓝图状态；不会重发");throw failure;}
+        }
+        private void queryServerDeleteStatus(){
+            if(!serverDeletePending||!creationScope()||!libraryTab.equals("server")||busy)throw new IllegalStateException("当前不能查询删除用途");
+            final BlueprintIdentity identity=serverDeleteTarget;final long generation=serverDeleteGeneration,version=detailVersion,queryVersion=++serverStatusQueryVersion;serverStatusKnown=false;
+            // 仅重查只读事实；旧查询失效不改变已受理删除的用途或代际。
+            UUID previous=serverStatusRequest;serverStatusRequest=null;if(previous!=null){requests.remove(previous);client.tools().detach(previous);}
+            serverStatusRequest=client.tools().libraryStatus(identity,reply->{requests.remove(reply.request);if(generation!=serverDeleteGeneration||queryVersion!=serverStatusQueryVersion)return;serverStatusRequest=null;
+                if(!creationScope()||!libraryTab.equals("server")||version!=detailVersion){if(creationScope())rebuild();return;}
+                serverStatusKnown=reply.kind==ToolMessage.Kind.STATUS_REPLY&&identity.equals(reply.identity);serverStatusVersion=version;
+                serverDeleteStatus=serverStatusKnown?(reply.present?"当前服务端仍有此UUID蓝图："+reply.name+(identity.equals(reply.currentIdentity)?"":"（本体身份已变化）"):"当前服务端此UUID蓝图不存在；这不确认历史删除结果"):"精确状态查询未成功，请再次查询";rebuild();
+            });requests.add(serverStatusRequest);rebuild();
+        }
+        private void endServerDeleteWaiting(){
+            if(!serverDeletePending||!serverStatusKnown||!creationScope()||!libraryTab.equals("server")||serverStatusVersion!=detailVersion)throw new IllegalStateException("请先成功查询原蓝图的精确状态");
+            ++serverDeleteGeneration;UUID old=serverDeleteRequest,query=serverStatusRequest;serverDeleteRequest=null;serverStatusRequest=null;serverDeletePending=false;serverStatusKnown=false;
+            if(old!=null){requests.remove(old);client.tools().detach(old);}if(query!=null){requests.remove(query);client.tools().detach(query);}status.set("已结束本地等待；历史结果未确认，已受理删除可能继续，不会重发");rebuild();
+        }
         private void blueprintDetails(SceneNode parent,ToolMessage.LibraryRow row,String source){
-            SceneNode card=PanelStyle.card(runtime,parent);text(card,row.name);PanelStyle.pair(runtime,card,"来源",source);PanelStyle.pair(runtime,card,"尺寸",row.sizeX+" × "+row.sizeY+" × "+row.sizeZ);PanelStyle.pair(runtime,card,"捕获者",PanelStyle.shortId(row.owner));PanelStyle.pair(runtime,card,"本体",row.bodyLength+" 字节 · 已校验");
+            SceneNode card=PanelStyle.card(runtime,parent);text(card,row.name);PanelStyle.pair(runtime,card,"来源",source);PanelStyle.pair(runtime,card,"尺寸",row.sizeX+" × "+row.sizeY+" × "+row.sizeZ);PanelStyle.pair(runtime,card,"捕获者",PanelStyle.shortId(row.owner));PanelStyle.pair(runtime,card,"本体",row.bodyLength+" 字节 · 摘要信息；使用时完整校验");
         }
         private boolean localActionCurrent(BlueprintIdentity identity,long version){return renameViewCurrent("local",identity,version);}
         private void localFileControls(SceneNode parent,ToolMessage.LibraryRow row){
             SceneNode card=PanelStyle.card(runtime,parent);input(card,"导出PNG目标完整路径",exportPath,false,ignored->{});
-            button(card,"导出原PNG",!busy&&!submitted&&!renamePending&&!filePending,()->startLocalFile(row,false));
+            button(card,"导出原PNG",!busy&&!submitted&&!renamePending&&!filePending&&!serverDeletePending,()->startLocalFile(row,false));
             PanelStyle.text(runtime,card,"保留原封面和蓝图信息；目标已存在会拒绝，请选择新路径。",true);
-            button(card,"删除本地副本…",!busy&&!submitted&&!renamePending&&!filePending,()->{if(!localActionCurrent(row.identity,detailVersion))throw new IllegalStateException("当前蓝图已变化");deleteTarget=row.identity;deleteName=row.name;deleteVersion=detailVersion;rebuild();});
+            button(card,"删除本地副本…",!busy&&!submitted&&!renamePending&&!filePending&&!serverDeletePending,()->{if(!localActionCurrent(row.identity,detailVersion))throw new IllegalStateException("当前蓝图已变化");deleteTarget=row.identity;deleteName=row.name;deleteVersion=detailVersion;rebuild();});
             if(deleteTarget!=null&&deleteTarget.equals(row.identity)&&localActionCurrent(deleteTarget,deleteVersion)){
                 SceneNode confirm=PanelStyle.card(runtime,parent);text(confirm,"确认删除“"+deleteName+"”？");PanelStyle.text(runtime,confirm,"仅删除本地库副本；保留原导入文件、服务端蓝图和已建世界。每次删除都需确认。",true);
-                button(confirm,"确认删除本地副本",!busy&&!renamePending&&!filePending,SceneButtonVariant.DANGER,()->{if(deleteTarget==null||!deleteTarget.equals(row.identity)||!localActionCurrent(deleteTarget,deleteVersion))throw new IllegalStateException("删除确认已失效，请重新选择蓝图");startLocalFile(row,true);});button(confirm,"取消",!filePending,()->{deleteTarget=null;rebuild();});
+                button(confirm,"确认删除本地副本",!busy&&!renamePending&&!filePending&&!serverDeletePending,SceneButtonVariant.DANGER,()->{if(deleteTarget==null||!deleteTarget.equals(row.identity)||!localActionCurrent(deleteTarget,deleteVersion))throw new IllegalStateException("删除确认已失效，请重新选择蓝图");startLocalFile(row,true);});button(confirm,"取消",!filePending,()->{deleteTarget=null;rebuild();});
             }
             if(filePending)PanelStyle.text(runtime,card,"本地文件操作已受理，等待结果；关闭页面不会撤回文件操作。",true);
         }
         private void startLocalFile(ToolMessage.LibraryRow row,boolean deleting){
-            if(busy||renamePending||filePending||submitted||!localActionCurrent(row.identity,detailVersion))throw new IllegalStateException("当前蓝图不可操作或已有文件操作等待");
+            if(busy||renamePending||filePending||serverDeletePending||submitted||!localActionCurrent(row.identity,detailVersion))throw new IllegalStateException("当前蓝图不可操作或已有文件操作等待");
             final java.nio.file.Path destination=deleting?null:Paths.get(exportPath.get()).toAbsolutePath().normalize();
             if(!deleting&&exportPath.get().trim().isEmpty())throw new IllegalArgumentException("请填写导出PNG目标完整路径");
             final BlueprintIdentity identity=row.identity;final long version=detailVersion,generation=++fileGeneration;deleteTarget=null;filePending=true;status.set(deleting?"正在删除本地库副本":"正在导出原PNG");rebuild();
@@ -286,10 +336,10 @@ public final class ToolPanels {
         }
         private void local(SceneNode cardsPane,SceneNode detail){
             SceneNode importer=PanelStyle.card(runtime,cardsPane);input(importer,"导入 PNG 文件路径",importPath,false,ignored->{});
-            button(importer,"导入 PNG",!busy&&!renamePending&&!filePending,()->{busy=true;long version=++queryVersion;rebuild();client.localCards().importPng(Paths.get(importPath.get()),card->{if(closed||version!=queryVersion){LOG.info("ui.reply_discard panel={} version={} current={} closed={}",mode,version,queryVersion,closed);return;}busy=false;status.set("PNG 已校验并导入");query(null);},error->{if(closed||version!=queryVersion){LOG.info("ui.reply_discard panel={} version={} current={} closed={}",mode,version,queryVersion,closed);return;}busy=false;status.set(error);rebuild();});});
+            button(importer,"导入 PNG",!busy&&!renamePending&&!filePending&&!serverDeletePending,()->{busy=true;long version=++queryVersion;rebuild();client.localCards().importPng(Paths.get(importPath.get()),card->{if(closed||version!=queryVersion){LOG.info("ui.reply_discard panel={} version={} current={} closed={}",mode,version,queryVersion,closed);return;}busy=false;status.set("PNG 已校验并导入");query(null);},error->{if(closed||version!=queryVersion){LOG.info("ui.reply_discard panel={} version={} current={} closed={}",mode,version,queryVersion,closed);return;}busy=false;status.set(error);rebuild();});});
             if(localCards.isEmpty())text(PanelStyle.card(runtime,cardsPane),busy?"正在读取本地库…":"本地暂无匹配蓝图");
-            for(int i=0;i<localCards.size();i+=narrow()?1:2){SceneNode row=PanelStyle.row(cardsPane);for(int j=i;j<Math.min(localCards.size(),i+(narrow()?1:2));j++){LocalCards.Card card=localCards.get(j);blueprintCard(PanelStyle.cell(row).setPercentWidth(narrow()?100:48),card.row,localSelected==card,()->{deleteTarget=null;detailVersion++;localSelected=card;rebuild();});}}
-            if(localSelected==null){text(PanelStyle.card(runtime,detail),"选择蓝图查看详情");return;}blueprintDetails(detail,localSelected.row,"本地");renameControls(detail,localSelected.row,"local");localFileControls(detail,localSelected.row);button(detail,"上传到服务端",!busy&&!renamePending&&!filePending,SceneButtonVariant.PRIMARY,()->{client.uploadCard(localSelected.path);status.set("已发起上传，请在传输页查看状态");});if(create!=null)PanelStyle.text(runtime,detail,"上传就绪后，在服务端页选择蓝图并明确创建。",true);
+            for(int i=0;i<localCards.size();i+=narrow()?1:2){SceneNode row=PanelStyle.row(cardsPane);for(int j=i;j<Math.min(localCards.size(),i+(narrow()?1:2));j++){LocalCards.Card card=localCards.get(j);blueprintCard(PanelStyle.cell(row).setPercentWidth(narrow()?100:48),card.row,localSelected==card,()->{deleteTarget=null;serverDeleteConfirm=null;detailVersion++;localSelected=card;rebuild();});}}
+            if(localSelected==null){text(PanelStyle.card(runtime,detail),"选择蓝图查看详情");return;}blueprintDetails(detail,localSelected.row,"本地");renameControls(detail,localSelected.row,"local");localFileControls(detail,localSelected.row);button(detail,"上传到服务端",!busy&&!renamePending&&!filePending&&!serverDeletePending,SceneButtonVariant.PRIMARY,()->{client.uploadCard(localSelected.path);status.set("已发起上传，请在传输页查看状态");});if(create!=null)PanelStyle.text(runtime,detail,"上传就绪后，在服务端页选择蓝图并明确创建。",true);
         }
         private void transfers(SceneNode n){
             text(n,"传输任务");button(n,"刷新传输状态",true,()->{status.set("已刷新当前传输快照");rebuild();});
@@ -307,13 +357,13 @@ public final class ToolPanels {
             if(cursor!=null)button(n,"下一页",!busy,()->query(cursor));
         }
         private void query(UUID next){
-            if(closed||busy)return;deleteTarget=null;if(filePending){rebuild();return;}
+            if(closed||busy)return;deleteTarget=null;serverDeleteConfirm=null;if(filePending){rebuild();return;}
             if(mode.equals("library")&&libraryTab.equals("transfers")){rebuild();return;}
             renameEvidence=false;final long evidenceGeneration=renameGeneration,evidenceDetail=detailVersion;final String evidenceSource=libraryTab;
             final BlueprintIdentity restore=libraryTab.equals("local")?(localSelected==null?null:localSelected.row.identity):(selected==null?null:selected.identity);
             busy=true;long version=++queryVersion;status.set(renamePending?"正在查询当前名称；旧改名结果仍未确认，不会重发":"正在查询");rebuild();
             if(mode.equals("library")&&libraryTab.equals("local")){
-                client.localCards().read(next,search.get(),page->{if(closed||version!=queryVersion)return;busy=false;localCards.clear();localCards.addAll(page.cards);for(LocalCards.Card card:localCards)recordRenameEvidence(evidenceSource,card.row,evidenceGeneration,evidenceDetail);cursor=page.more?page.cursor:null;localSelected=null;if(restore!=null)for(LocalCards.Card card:localCards)if(restore.equals(card.row.identity)){localSelected=card;break;}status.set(renamePending?"已查询本地名称；旧操作仍在等待，不会重发":"已取得校验后的本地卡片摘要");rebuild();},error->{if(closed||version!=queryVersion)return;busy=false;status.set(error);rebuild();});return;
+                client.localCards().read(next,search.get(),page->{if(closed||version!=queryVersion)return;busy=false;localCards.clear();localCards.addAll(page.cards);for(LocalCards.Card card:localCards)recordRenameEvidence(evidenceSource,card.row,evidenceGeneration,evidenceDetail);cursor=page.more?page.cursor:null;localSelected=null;if(restore!=null)for(LocalCards.Card card:localCards)if(restore.equals(card.row.identity)){localSelected=card;break;}status.set(renamePending?"已查询本地名称；旧操作仍在等待，不会重发":"已取得本地卡片摘要；使用时完整校验");rebuild();},error->{if(closed||version!=queryVersion)return;busy=false;status.set(error);rebuild();});return;
             }
             Consumer<ToolMessage> response=reply->{
                 requests.remove(reply.request);if(closed||version!=queryVersion)return;busy=false;if(!reply.error.isEmpty()){status.set(reply.error);rebuild();return;}

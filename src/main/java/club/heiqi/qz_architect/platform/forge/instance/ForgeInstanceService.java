@@ -251,6 +251,9 @@ public final class ForgeInstanceService implements AutoCloseable {
         requireActor(actor);return materials.cancel(id,actor,operation,revision,administratorDelete,false,players.get(actor.player));
     }
     public Result forceCancel(UUID id,Actor actor,long revision,EntityPlayerMP player){requireActor(actor);return materials.cancel(id,actor,null,revision,false,true,player);}
+    /** 仅供宿主在服务端卡片删除成功后通知引用失效；文件失败不得调用。 */
+    public void libraryContentUnavailable(UUID id){requireReady();directory.contentAvailability(id,"服务端蓝图已删除，内容不可用");}
+
     public void refreshContent(UUID id, Consumer<String> reply) {
         requireReady(); Detail detail=directory.detail(id);
         if (detail == null) { reply.accept("实例不存在"); return; }
