@@ -4,7 +4,7 @@ dependencies {
     }
 
     // MC 开发宿主与独立核心、字体适配同源消费，均不打入业务 Jar。
-    def uiLib = "4.11.1-refactor-uilib-core.286+9f225230b6-dirty"
+    def uiLib = "4.11.1-refactor-uilib-core.287+3c4f904fd0"
     def uiLibFiles = project.files(
         "libs/qz_uilib-${uiLib}-dev.jar",
         "libs/qz_uilib-${uiLib}-core-java8.jar",
