@@ -16,7 +16,9 @@ import net.minecraft.util.IIcon;
 import org.lwjgl.opengl.GL11;
 import org.lwjgl.opengl.GL13;
 import org.lwjgl.opengl.GL14;
-import club.heiqi.uilib.ui.image.GlStateScope;
+import org.lwjgl.BufferUtils;
+import org.lwjgl.opengl.GL20;
+import java.nio.FloatBuffer;
 import club.heiqi.qz_architect.content.vanilla.VanillaContracts;
 import club.heiqi.qz_architect.core.content.ContentRecord;
 import club.heiqi.qz_architect.core.space.SpatialTransform;
@@ -25,7 +27,7 @@ import club.heiqi.qz_architect.core.space.SpatialTransform;
 public final class PreviewBackend {
     private final Set<String> full=new HashSet<>(Arrays.asList(VanillaContracts.FULL_BLOCKS));
     private final club.heiqi.qz_architect.client.appearance.VanillaAppearance appearance=new club.heiqi.qz_architect.client.appearance.VanillaAppearance();
-    private final GlStateScope state=new GlStateScope();
+    private final StateScope state=new StateScope();
     private final List<DrawFace> commands=new ArrayList<>();
     private static final int[][] STEP={{0,-1,0},{0,1,0},{0,0,-1},{0,0,1},{-1,0,0},{1,0,0}};
     private static final int[][] VERTICES={{0,0,1,1,0,1,1,0,0,0,0,0},{0,1,0,1,1,0,1,1,1,0,1,1},
@@ -187,6 +189,32 @@ public final class PreviewBackend {
                 GL11.glVertex3d(p[0],p[1],p[2]);
             }
         }finally{GL11.glEnd();}
+    }
+    /** 只保护本后端触碰的固定管线状态；查询和恢复都经宿主转换的 LWJGL 入口。 */
+    private static final class StateScope {
+        private final FloatBuffer color=BufferUtils.createFloatBuffer(16),coordinates=BufferUtils.createFloatBuffer(16);
+        void run(Runnable draw){
+            int matrix=GL11.glGetInteger(GL11.GL_MATRIX_MODE),unit=GL11.glGetInteger(GL13.GL_ACTIVE_TEXTURE);
+            int depthFunction=GL11.glGetInteger(GL11.GL_DEPTH_FUNC);
+            int eqRgb=GL11.glGetInteger(GL20.GL_BLEND_EQUATION_RGB),eqAlpha=GL11.glGetInteger(GL20.GL_BLEND_EQUATION_ALPHA);
+            int srcRgb=GL11.glGetInteger(GL14.GL_BLEND_SRC_RGB),dstRgb=GL11.glGetInteger(GL14.GL_BLEND_DST_RGB);
+            int srcAlpha=GL11.glGetInteger(GL14.GL_BLEND_SRC_ALPHA),dstAlpha=GL11.glGetInteger(GL14.GL_BLEND_DST_ALPHA);
+            boolean depth=GL11.glIsEnabled(GL11.GL_DEPTH_TEST),depthWrite=GL11.glGetBoolean(GL11.GL_DEPTH_WRITEMASK);
+            boolean blend=GL11.glIsEnabled(GL11.GL_BLEND),lighting=GL11.glIsEnabled(GL11.GL_LIGHTING),cull=GL11.glIsEnabled(GL11.GL_CULL_FACE),alpha=GL11.glIsEnabled(GL11.GL_ALPHA_TEST);
+            color.clear();GL11.glGetFloat(GL11.GL_CURRENT_COLOR,color);
+            GL13.glActiveTexture(GL13.GL_TEXTURE0);
+            int texture=GL11.glGetInteger(GL11.GL_TEXTURE_BINDING_2D);boolean textured=GL11.glIsEnabled(GL11.GL_TEXTURE_2D);
+            coordinates.clear();GL11.glGetFloat(GL11.GL_CURRENT_TEXTURE_COORDS,coordinates);
+            try{draw.run();}finally{
+                GL13.glActiveTexture(GL13.GL_TEXTURE0);GL11.glBindTexture(GL11.GL_TEXTURE_2D,texture);enable(GL11.GL_TEXTURE_2D,textured);
+                GL11.glTexCoord4f(coordinates.get(0),coordinates.get(1),coordinates.get(2),coordinates.get(3));
+                GL13.glActiveTexture(unit);GL20.glBlendEquationSeparate(eqRgb,eqAlpha);GL14.glBlendFuncSeparate(srcRgb,dstRgb,srcAlpha,dstAlpha);
+                enable(GL11.GL_DEPTH_TEST,depth);GL11.glDepthFunc(depthFunction);GL11.glDepthMask(depthWrite);
+                enable(GL11.GL_BLEND,blend);enable(GL11.GL_LIGHTING,lighting);enable(GL11.GL_CULL_FACE,cull);enable(GL11.GL_ALPHA_TEST,alpha);
+                GL11.glColor4f(color.get(0),color.get(1),color.get(2),color.get(3));GL11.glMatrixMode(matrix);
+            }
+        }
+        private static void enable(int capability,boolean enabled){if(enabled)GL11.glEnable(capability);else GL11.glDisable(capability);}
     }
     public static final class Mesh {
         final List<Face> faces;public final Map<String,String> reasons;

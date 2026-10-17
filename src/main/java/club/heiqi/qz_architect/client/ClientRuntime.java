@@ -25,7 +25,9 @@ import cpw.mods.fml.common.gameevent.TickEvent;
 import cpw.mods.fml.common.network.FMLNetworkEvent;
 import club.heiqi.qz_architect.core.library.SharedContentAccess;
 import club.heiqi.qz_architect.core.space.SpatialTransform;
-import club.heiqi.uilib.resource.ResourceReloadService;
+import club.heiqi.uilib.ui.reactive.ReactiveDomain;
+import net.minecraft.client.resources.IReloadableResourceManager;
+import net.minecraft.client.resources.IResourceManagerReloadListener;
 
 /** 客户端输入/准备/绘制装配。单后台工作者，所有平台材质与GL工作回客户端线程。 */
 public final class ClientRuntime {
@@ -139,7 +141,12 @@ public final class ClientRuntime {
     private final Map<Integer,PreviewSession> sessions=new LinkedHashMap<>();
     private final PreviewPlanner planner=new PreviewPlanner();
     private final PreviewBackend backend=new PreviewBackend();
-    private final ResourceReloadService.Listener reload=epoch->returned.add(()->{for(PreviewSession s:sessions.values())s.invalidate();});
+    private final IResourceManagerReloadListener reload=manager->returned.add(()->{for(PreviewSession s:sessions.values())s.invalidate();});
+    private final ReactiveDomain uiDomain=ReactiveDomain.direct();
+    private final ConcurrentLinkedQueue<Runnable> uiActions=new ConcurrentLinkedQueue<>();
+    public ReactiveDomain uiDomain(){return uiDomain;}
+    /** 延后切页，保持原开页资格核验，并让输入事件先完成自身结算。 */
+    public void enqueueUi(Runnable action){uiActions.add(action);}
     private int nextId,roundRobin;
     private boolean preparing, cacheClearPending;
     private PendingBuilder pendingBuilder;
@@ -159,8 +166,7 @@ public final class ClientRuntime {
             }
         };
         localCards=new LocalCards(contentRoot.resolve("cards"),worker,returned::add);
-        ResourceReloadService service=ResourceReloadService.getInstance();
-        if(!service.isRegistered())service.registerToClient();service.addListener(reload);
+        ((IReloadableResourceManager)Minecraft.getMinecraft().getResourceManager()).registerReloadListener(reload);
         MinecraftForge.EVENT_BUS.register(this);FMLCommonHandler.instance().bus().register(this);
     }
     public int open(Path file){
@@ -217,6 +223,10 @@ public final class ClientRuntime {
     }
     @SubscribeEvent public void tick(TickEvent.ClientTickEvent event){
         if(event.phase!=TickEvent.Phase.END)return;
+        uiDomain.execute(this::advanceClient);
+    }
+    private void advanceClient(){
+        for(int count=uiActions.size();count>0;count--){Runnable action=uiActions.poll();if(action!=null)action.run();}
         long deadline=System.nanoTime()+budgetNanos;submitCacheClear();content.pollChanges(deadline,32);Runnable next;
         while(System.nanoTime()<deadline&&(next=returned.poll())!=null)next.run();
         for(int n=0;n<32&&(next=networkMessages.poll())!=null;n++){
