@@ -204,10 +204,11 @@ public final class ToolPanels {
             for(int axis=0;axis<3;axis++){if(axis>0)result.append(" × ");result.append(Math.addExact(Math.subtractExact(Math.max(a[axis],b[axis]),Math.min(a[axis],b[axis])),1));}dimensions.set(result.toString());
         }
         private void libraryToolbar(SceneNode panel){
-            SceneNode toolbar=column().padding(10);panel.add(toolbar);SceneNode top=(narrow()?column():PanelStyle.row(12));toolbar.add(top);SceneNode tabs=PanelStyle.row(12).size(narrow()?Size.fill(1):Size.natural(),Size.natural());top.add(tabs);
+            // 各组内均含 fill 子项；横排也必须按组分配宽度，natural 会吞掉搜索组的可用空间。
+            SceneNode toolbar=column().padding(10);panel.add(toolbar);SceneNode top=(narrow()?column():PanelStyle.row(12));toolbar.add(top);SceneNode tabs=PanelStyle.row(12).size(Size.fill(3),Size.natural());top.add(tabs);
             for(String tab:new String[]{"local","server","transfers"})PanelStyle.tab(runtime,PanelStyle.cell(tabs),tab.equals("local")?"本地":tab.equals("server")?"服务端":"传输",libraryTab.equals(tab),!busy,()->{LOG.info("ui.tab panel=library from={} to={}",libraryTab,tab);deleteTarget=null;serverDeleteConfirm=null;detailVersion++;libraryTab=tab;cursor=null;selected=null;localSelected=null;query(null);});
-            if(!libraryTab.equals("transfers")){SceneNode searchRow=PanelStyle.row(8).size(Size.fill(1),Size.natural());top.add(searchRow);input(PanelStyle.cell(searchRow),"搜索蓝图名称",search,false,ignored->{});SceneNode controls=column().size(Size.natural(),Size.natural());searchRow.add(controls);button(controls,"搜索",!busy,()->query(null));}
-            if(libraryTab.equals("local")){SceneNode entry=column().size(narrow()?Size.fill(1):Size.natural(),Size.natural());top.add(entry);button(entry,importExpanded?"收起导入 PNG":"导入 PNG…",!busy&&!renamePending&&!filePending&&!serverDeletePending,()->{importExpanded=!importExpanded;rebuild();});if(importExpanded)importControls(toolbar);}
+            if(!libraryTab.equals("transfers")){SceneNode searchRow=PanelStyle.row(8).size(Size.fill(5),Size.natural());top.add(searchRow);input(PanelStyle.cell(searchRow,4),"搜索蓝图名称",search,false,ignored->{});SceneNode controls=column().size(Size.fill(1),Size.natural());searchRow.add(controls);button(controls,"搜索",!busy,()->query(null));}
+            if(libraryTab.equals("local")){SceneNode entry=column().size(Size.fill(2),Size.natural());top.add(entry);button(entry,importExpanded?"收起导入 PNG":"导入 PNG…",!busy&&!renamePending&&!filePending&&!serverDeletePending,()->{importExpanded=!importExpanded;rebuild();});if(importExpanded)importControls(toolbar);}
         }
         private void importControls(SceneNode parent){
             SceneNode importer=PanelStyle.card(runtime,parent);input(importer,"导入 PNG 文件路径",importPath,false,ignored->{});
