@@ -4,6 +4,7 @@ import java.util.IdentityHashMap;
 import java.util.Map;
 import java.util.function.Consumer;
 import club.heiqi.uilib.ui.reactive.Signal;
+import club.heiqi.uilib.ui.reactive.Observation;
 import club.heiqi.uilib.ui.scene.control.SceneButton;
 import club.heiqi.uilib.ui.scene.control.SceneTextField;
 import club.heiqi.uilib.ui.scene.control.SceneTheme;
@@ -81,19 +82,48 @@ final class PanelStyle {
         private static final class Entry {
             final SceneEditState state;
             String current;
-            Entry(ScenePageContext page,String value){state=new SceneEditState(page.domain(),value);current=value;}
+            SceneEditState.Snapshot before;
+            Observation selection;
+            Entry(ScenePageContext page,String value){
+                state=new SceneEditState(page.domain(),value);current=value;
+                // 插入限额只约束新文字，需保留输入前的选区，不能把整串截断而丢掉后文。
+                selection=page.domain().observe(page.scope(),()->{SceneEditState.Snapshot next=state.snapshot().get();if(next.text.equals(current))before=next;},()->selection.refresh());
+                selection.refresh();
+            }
             void external(String next){if(!current.equals(next)){current=next;state.reset(next);}}
+            void accept(SceneEditState.Submission submission,boolean number,int length,Signal<String> value,Consumer<String> changed){
+                SceneEditState.Snapshot previous=before;String next=submission.text;int anchor=-1,caret=-1;
+                if(!next.equals(current)){
+                    int start=Math.min(previous.anchor,previous.caret),end=Math.max(previous.anchor,previous.caret);
+                    String prefix=current.substring(0,start),suffix=current.substring(end);
+                    if(next.length()>=prefix.length()+suffix.length()&&next.startsWith(prefix)&&next.endsWith(suffix)){
+                        String inserted=next.substring(start,next.length()-suffix.length());
+                        int available=Math.max(0,length-current.codePointCount(0,current.length())+current.codePointCount(start,end));
+                        String filtered=filter(inserted,number,available);
+                        if(!inserted.isEmpty()&&filtered.isEmpty()){next=current;anchor=previous.anchor;caret=previous.caret;}
+                        else if(!inserted.equals(filtered)){next=prefix+filtered+suffix;anchor=caret=start+filtered.length();state.select(anchor,caret);}
+                    }
+                }
+                // 这是旧受控字段的输入过滤，不是业务拒绝；可见值和动作读取的 Signal 同时确认。
+                boolean updated=!current.equals(next);current=next;state.accept(submission,next);if(anchor>=0)state.select(anchor,caret);value.set(next);if(updated)changed.accept(next);
+            }
+            private static String filter(String insertion,boolean number,int available){
+                StringBuilder accepted=new StringBuilder();int count=0;
+                for(int at=0;at<insertion.length()&&count<available;){
+                    int cp=insertion.codePointAt(at);at+=Character.charCount(cp);
+                    if(Character.isISOControl(cp)||cp==0x2028||cp==0x2029)continue;
+                    if(number&&!(cp>='0'&&cp<='9'||cp=='.'||cp=='+'||cp=='-'||cp=='e'||cp=='E'))continue;
+                    accepted.appendCodePoint(cp);count++;
+                }
+                return accepted.toString();
+            }
         }
         private final Map<Signal<String>,Entry> states=new IdentityHashMap<>();
         void input(ScenePageContext page,SceneNode parent,Signal<String> value,boolean number,int length,Consumer<String> changed){
             Entry entry=states.computeIfAbsent(value,key->new Entry(page,key.get()));
             entry.external(value.get());SceneEditState state=entry.state;
-            SceneNode field=SceneTextField.create(page,state,()->theme(page,ActionStyle.STANDARD,false),()->false,submission->{
-                String next=submission.text;
-                if(next.length()>length){state.reject(submission,"最多 "+length+" 个字符");return;}
-                if(number&&!next.matches("[+-]?[0-9]*(\\.[0-9]*)?")){state.reject(submission,"请输入数字");return;}
-                state.accept(submission,next);entry.current=next;value.set(next);changed.accept(next);
-            },SceneTextField.SubmitPolicy.INPUT).size(Size.fill(1),Size.natural());
+            SceneNode field=SceneTextField.create(page,state,()->theme(page,ActionStyle.STANDARD,false),()->false,
+                submission->entry.accept(submission,number,length,value,changed),SceneTextField.SubmitPolicy.INPUT).size(Size.fill(1),Size.natural());
             // 此处沿用原受控 Signal：用户输入立即发布，重置锚点等外部命令更新字段基线。
             field.bind(NodeBinding.value(value,(node,next)->entry.external(next)));parent.add(field);
         }
