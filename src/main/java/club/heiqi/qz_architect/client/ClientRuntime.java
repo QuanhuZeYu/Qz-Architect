@@ -223,10 +223,12 @@ public final class ClientRuntime {
     }
     @SubscribeEvent public void tick(TickEvent.ClientTickEvent event){
         if(event.phase!=TickEvent.Phase.END)return;
+        // 切屏位于状态域外：旧页 close 的顶层清理必须完成，才能同步 initGui 取得下一页原生输入桥。
+        // 只消费本轮起点已有的动作，切页或状态回调追加的动作留到下一 tick。
+        for(int count=uiActions.size();count>0;count--){Runnable action=uiActions.poll();if(action!=null)action.run();}
         uiDomain.execute(this::advanceClient);
     }
     private void advanceClient(){
-        for(int count=uiActions.size();count>0;count--){Runnable action=uiActions.poll();if(action!=null)action.run();}
         long deadline=System.nanoTime()+budgetNanos;submitCacheClear();content.pollChanges(deadline,32);Runnable next;
         while(System.nanoTime()<deadline&&(next=returned.poll())!=null)next.run();
         for(int n=0;n<32&&(next=networkMessages.poll())!=null;n++){
