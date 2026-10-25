@@ -14,23 +14,23 @@ Spec：[统一规格](../specs/2026-10-25-projection-interaction-space.md)。
 
 ## 任务一：纯实体空间（runtime-driven-development）
 
-- [ ] 新建 blueprint/interaction 下 ProjectionEntity、ProjectionRay、ProjectionHit、ProjectionEntitySpace。
-- [ ] 接口：ProjectionEntitySpace.replace(Collection<ProjectionEntity>)、entities()、pick(int dimension, ProjectionRay ray, double obstructionDistance)、clear()；pick 返回 ProjectionHit 或 null。
-- [ ] 实体记录 ID/维度/锚点/RegionBounds/OrthogonalTransform/ProjectionState；稳定选择最近前向候选，小体积/ID 决胜，内部回退。
-- [ ] 用实际执行校核几何，并编译生产代码；不增加测试文件。
+- [x] 新建 blueprint/interaction 下 ProjectionEntity、ProjectionRay、ProjectionHit、ProjectionEntitySpace。
+- [x] 接口：ProjectionEntitySpace.replace(Collection<ProjectionEntity>)、entities()、pick(int dimension, ProjectionRay ray, double obstructionDistance)、clear()；pick 返回 ProjectionHit 或 null。
+- [x] 实体记录 ID/维度/锚点/RegionBounds/OrthogonalTransform/ProjectionState；稳定选择最近前向候选，小体积/ID 决胜，内部回退。
+- [x] 执行几何公式数值验算及生产编译；不增加测试文件。
 
 ## 任务二：同步与工具入口（runtime-driven-development）
 
-- [ ] 新建 client/interaction/ClientProjectionEntities：sync(Object world, View acceptedView)、clear()、space()，只在世界或有效清单变化时翻译。
-- [ ] 新建 client/interaction/ClientProjectionInteraction：use(boolean hintOnMiss)，读取实际玩家射线，完整距离世界遮挡查询后向实体空间 pick，命中调用已有选择及 UILib 面板。
-- [ ] 修改 ClientBlueprintPlacementController：getProjectionEntities() 提供世界隔离后的已采纳实体空间，原 reset/unregister 边界同步清空。
-- [ ] 修改 ClientProxy：空气/方块入口委派服务，移除旧视图拾取实现及旧 ProjectionPicking；不改变其他工具。
+- [x] 新建 client/interaction/ClientProjectionEntities：sync(Object world, View acceptedView)、clear()、space()，只在世界或有效清单变化时翻译。
+- [x] 新建 client/interaction/ClientProjectionInteraction：use(boolean hintOnMiss)，读取实际玩家射线，完整距离世界遮挡查询后向实体空间 pick，命中调用已有选择及 UILib 面板。
+- [x] 修改 ClientBlueprintPlacementController：getProjectionEntities() 提供世界隔离后的已采纳实体空间，原 reset/unregister 边界同步清空。
+- [x] 修改 ClientProxy：空气/方块入口委派服务，移除旧视图拾取实现及旧 ProjectionPicking；不改变其他工具。
 
 ## 任务三：同源描边与验证（runtime-driven-development）
 
-- [ ] BlueprintPreviewRenderer 范围描边读取 ProjectionEntity，ProjectionVisibility 复用 RegionBounds 距离判断；逐格渲染保持原职责。
-- [ ] 文档导航链接统一规格；执行完整 build 与 diff 检查。
-- [ ] 独立评审实体生命周期、旧快照隔离、遮挡与输入分派。完成本地提交与保留双方历史的增量合并，明确实机缺口。
+- [x] BlueprintPreviewRenderer 范围描边读取 ProjectionEntity，ProjectionVisibility 复用 RegionBounds 距离判断；逐格渲染保持原职责。
+- [x] 文档导航链接统一规格；执行完整 build 与 diff 检查。
+- [x] 独立评审实体生命周期、旧快照隔离、遮挡与输入分派。完成本地提交与保留双方历史的增量合并，明确实机缺口。
 
 ## 审查焦点
 

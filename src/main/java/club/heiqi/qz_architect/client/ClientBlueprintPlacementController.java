@@ -96,6 +96,8 @@ public final class ClientBlueprintPlacementController {
     private final ProjectionProgressState progressState = new ProjectionProgressState();
     /** 持久投影观察镜像；不随临时蓝图编辑 session 清除。 */
     private final ProjectionObservationClient observationClient = new ProjectionObservationClient();
+    private final club.heiqi.qz_architect.client.interaction.ClientProjectionEntities projectionEntities =
+        new club.heiqi.qz_architect.client.interaction.ClientProjectionEntities();
     private final club.heiqi.qz_architect.client.placement.ProjectionBlueprintSources projectionBlueprintSources =
         new club.heiqi.qz_architect.client.placement.ProjectionBlueprintSources();
     private final club.heiqi.qz_architect.client.ui.ClientState<String> buildProgressLine =
@@ -219,6 +221,7 @@ public final class ClientBlueprintPlacementController {
         clearMoveSession();
         clearSession();
         observationClient.reset();
+        projectionEntities.clear();
         projectionBlueprintSources.clear();
         FMLCommonHandler.instance().bus().unregister(this);
         MinecraftForge.EVENT_BUS.unregister(this);
@@ -1088,7 +1091,7 @@ public final class ClientBlueprintPlacementController {
     }
 
     /**
-     * 投影杖对着空气右键：没有投影实体可交互。
+     * 独立交互查询未命中投影时的瞄准提示；空气本身不代表没有逻辑实体。
      *
      * <p>这里只给方向提示，不替代成"打开投影队列"——队列属于管理台，
      * 工具在世界里的交互对象只能是它真正指向的那一份投影。</p>
@@ -1413,6 +1416,7 @@ public final class ClientBlueprintPlacementController {
             currentProjectionId = 0L;
             hudFocusController.invalidateProjection(invalidatedProjection);
             observationClient.reset();
+            projectionEntities.clear();
             projectionBlueprintSources.clear();
             refreshBuildProgressLine();
             return;
@@ -1424,6 +1428,7 @@ public final class ClientBlueprintPlacementController {
             currentProjectionId = 0L;
             hudFocusController.invalidateProjection(invalidatedProjection);
             observationClient.reset();
+            projectionEntities.clear();
             projectionBlueprintSources.clear();
         }
         // **先采纳、再改任何 UI 缓存与操作目标**：状态类会拒绝迟到的旧清单，而当前目标与 select 目标
@@ -1675,6 +1680,16 @@ public final class ClientBlueprintPlacementController {
         return progressState.effectiveView();
     }
 
+    /** 空间只投影已采纳清单；查询和绘制均在取数前隔离已替换的世界。 */
+    public club.heiqi.qz_architect.blueprint.interaction.ProjectionEntitySpace getProjectionEntities() {
+        if (minecraft.theWorld == null || minecraft.thePlayer == null || progressWorld != minecraft.theWorld) {
+            projectionEntities.clear();
+        } else {
+            projectionEntities.sync(minecraft.theWorld, progressState.effectiveView());
+        }
+        return projectionEntities.space();
+    }
+
     public ProjectionObservationClient getProjectionObservationClient() {
         return observationClient;
     }
@@ -1722,6 +1737,7 @@ public final class ClientBlueprintPlacementController {
             finishBuildOperation();
             hudFocusController.invalidateProjection(invalidatedProjection);
             observationClient.reset();
+            projectionEntities.clear();
             projectionBlueprintSources.clear();
             progressWorld = null;
             setIfChanged(buildProgressStage, "");

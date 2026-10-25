@@ -1,6 +1,7 @@
 package club.heiqi.qz_architect.client.placement;
 
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.ProjectionBox;
+import club.heiqi.qz_architect.blueprint.placement.RegionBounds;
 
 /**
  * "这份投影要不要画"的判据。
@@ -37,8 +38,18 @@ public final class ProjectionVisibility {
      * @return 是否应当画出这个框
      */
     public static boolean withinReach(ProjectionBox box, double x, double y, double z, double reach) {
-        return box.getMaxX() >= x - reach && box.getMinX() <= x + reach
-            && box.getMaxY() >= y - reach && box.getMinY() <= y + reach
-            && box.getMaxZ() >= z - reach && box.getMinZ() <= z + reach;
+        return withinReach(box.getMinX(), box.getMinY(), box.getMinZ(),
+            box.getMaxX(), box.getMaxY(), box.getMaxZ(), x, y, z, reach);
+    }
+
+    public static boolean withinReach(RegionBounds box, double x, double y, double z, double reach) {
+        return withinReach(box.minX(), box.minY(), box.minZ(), box.maxX(), box.maxY(), box.maxZ(), x, y, z, reach);
+    }
+
+    private static boolean withinReach(int minX, int minY, int minZ, int maxX, int maxY, int maxZ,
+        double x, double y, double z, double reach) {
+        return maxX >= x - reach && minX <= x + reach
+            && maxY >= y - reach && minY <= y + reach
+            && maxZ >= z - reach && minZ <= z + reach;
     }
 }

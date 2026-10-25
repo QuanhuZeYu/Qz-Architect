@@ -13,9 +13,8 @@ import club.heiqi.qz_architect.client.runtime.ArchitectRuntimeProbe;
 import club.heiqi.qz_architect.client.screen.BlueprintUi;
 import club.heiqi.qz_architect.client.screen.ManagementHomeScreen;
 import club.heiqi.qz_architect.client.screen.ManagementTasksScreen;
-import club.heiqi.qz_architect.client.screen.ProjectionEntityScreen;
 import club.heiqi.qz_architect.client.ui.ArchitectClientRuntime;
-import club.heiqi.qz_architect.client.placement.ProjectionPicking;
+import club.heiqi.qz_architect.client.interaction.ClientProjectionInteraction;
 import club.heiqi.qz_architect.client.ui.ClientState;
 import club.heiqi.qz_architect.item.ArchitectToolKind;
 import club.heiqi.qz_architect.network.ArchitectTransport;
@@ -36,6 +35,7 @@ import net.minecraft.client.settings.KeyBinding;
 /** 客户端平台接入；页面只借用共享域，服务端类加载不触及本类。 */
 public final class ClientProxy extends CommonProxy {
     private ClientBlueprintPlacementController placementController;
+    private ClientProjectionInteraction projectionInteraction;
     private ClientBlueprintCaptureController captureController;
     private ClientBlueprintLimitSync limitSync;
     private BlueprintPreviewRenderer previewRenderer;
@@ -81,6 +81,7 @@ public final class ClientProxy extends CommonProxy {
         try {
             placementController = new ClientBlueprintPlacementController(mc);
             placementController.register();
+            projectionInteraction = new ClientProjectionInteraction(mc, placementController);
             captureController = new ClientBlueprintCaptureController(mc);
             captureController.attachHudFocusController(placementController.getHudFocusController());
             captureController.register();
@@ -153,6 +154,7 @@ public final class ClientProxy extends CommonProxy {
     private void closeClientRegistrations() {
         active = false;
         RuntimeException failure = null;
+        if (projectionInteraction != null) { projectionInteraction.close(); projectionInteraction = null; }
         if (probe != null) { try { probe.close(); } catch (RuntimeException e) { failure = e; } probe = null; }
         if (hud != null) { try { hud.close(); } catch (RuntimeException e) { failure = merge(failure, e); } hud = null; }
         if (limitSync != null) { try { limitSync.unregister(); } catch (RuntimeException e) { failure = merge(failure, e); } limitSync = null; }
@@ -196,42 +198,11 @@ public final class ClientProxy extends CommonProxy {
                 }
                 return;
             case PROJECTION:
-                // 虚影不参与原版方块命中；右键空气也必须先沿准星拾取投影。
-                if (!openProjectionAtCursor() && placementController != null) placementController.hintAimProjection();
+                if (projectionInteraction != null) projectionInteraction.use(true);
                 return;
             default:
                 throw new IllegalStateException("Unhandled architect tool air intent: " + kind);
         }
-    }
-
-    /**
-     * 投影杖右键的共同入口：无论原版命中空气还是方块，都选取准星指向的那份投影。
-     *
-     * <p>未命中时返回 false 放行原版方块交互——对着箱子 / 门 / 拉杆右键仍然是它们自己的事，
-     * 工具只在真正指向投影时认领这次右键。</p>
-     */
-    private boolean openProjectionAtCursor() {
-        if (placementController == null) return false;
-        Minecraft mc = Minecraft.getMinecraft();
-        if (mc.thePlayer == null || mc.theWorld == null) return false;
-        // 与客户端方块射线使用同一视点；本地玩家 posY 已包含视点偏移，不能再加 getEyeHeight。
-        net.minecraft.util.Vec3 eye = mc.thePlayer.getPosition(1.0f);
-        // 对准方块时以命中点距离为上界：墙后的投影不该被"穿墙"选中。
-        double limit = ProjectionPicking.MAX_DISTANCE;
-        net.minecraft.util.MovingObjectPosition hit = mc.objectMouseOver;
-        if (hit != null && hit.typeOfHit == net.minecraft.util.MovingObjectPosition.MovingObjectType.BLOCK
-            && hit.hitVec != null) {
-            limit = Math.min(limit, eye.distanceTo(hit.hitVec));
-        }
-        long id = ProjectionPicking.pick(
-            placementController.getProjectionObservationClient().visibleViews(), eye, mc.thePlayer.getLookVec(), limit);
-        if (id <= 0L) return false;
-        final ClientBlueprintPlacementController target = placementController;
-        placementController.selectProjection(id);
-        // 输入批次里不换屏：旧页面的输入先自然结束（与其它入口同一约定）
-        ArchitectClientRuntime.post(() -> Minecraft.getMinecraft().displayGuiScreen(
-            new ProjectionEntityScreen(target, id)));
-        return true;
     }
 
     /** 右键方块：按工具身份分派；世界内放置模式只属于管理工具。 */
@@ -246,7 +217,7 @@ public final class ClientProxy extends CommonProxy {
                 if (placementController != null) placementController.toggleWorldMode();
                 return true;
             case PROJECTION:
-                return openProjectionAtCursor();
+                return projectionInteraction != null && projectionInteraction.use(false);
             default:
                 throw new IllegalStateException("Unhandled architect tool block intent: " + kind);
         }

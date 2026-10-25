@@ -29,7 +29,7 @@ import club.heiqi.qz_architect.blueprint.model.Blueprint;
 import club.heiqi.qz_architect.blueprint.projection.ProjectionState;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.ProjectionBox;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.ProjectionReadout;
-import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.View;
+import club.heiqi.qz_architect.blueprint.interaction.ProjectionEntity;
 import cpw.mods.fml.common.FMLCommonHandler;
 import cpw.mods.fml.common.eventhandler.SubscribeEvent;
 import cpw.mods.fml.common.gameevent.TickEvent;
@@ -245,24 +245,20 @@ public final class BlueprintPreviewRenderer {
      * <p>只描边不铺面：它是标记，不是预览内容。铺面会让多份投影叠在一起时糊成一片。</p>
      */
     private void renderProjectionBoxes(Minecraft minecraft) {
-        View view = placementController.getProjectionView();
-        if (view == null) {
-            return;
-        }
         int dimension = minecraft.theWorld.provider.dimensionId;
         double playerX = minecraft.thePlayer.posX;
         double playerY = minecraft.thePlayer.posY;
         double playerZ = minecraft.thePlayer.posZ;
         double reach = ProjectionVisibility.reachOf(minecraft.gameSettings.renderDistanceChunks);
-        for (ProjectionReadout readout : view.getProjections()) {
-            ProjectionBox box = readout.getBox();
-            if (box == null || readout.getDimension() != dimension
+        for (ProjectionEntity entity : placementController.getProjectionEntities().entities()) {
+            RegionBounds box = entity.getBounds();
+            if (entity.getDimension() != dimension
                 || !ProjectionVisibility.withinReach(box, playerX, playerY, playerZ, reach)) {
                 continue;
             }
-            float[] color = boxColor(readout.getState());
+            float[] color = boxColor(entity.getState());
             renderBox(
-                box.getMinX(), box.getMinY(), box.getMinZ(), box.getMaxX(), box.getMaxY(), box.getMaxZ(),
+                box.minX(), box.minY(), box.minZ(), box.maxX(), box.maxY(), box.maxZ(),
                 color[0], color[1], color[2], false, 2.0F);
         }
     }
