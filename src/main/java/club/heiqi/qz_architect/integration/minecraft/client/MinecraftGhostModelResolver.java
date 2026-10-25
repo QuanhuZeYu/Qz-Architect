@@ -22,6 +22,7 @@ import net.minecraft.block.BlockLever;
 import net.minecraft.block.BlockPane;
 import net.minecraft.block.BlockPistonBase;
 import net.minecraft.block.BlockRailBase;
+import net.minecraft.block.BlockRotatedPillar;
 import net.minecraft.block.BlockStairs;
 import net.minecraft.block.BlockWall;
 import net.minecraft.client.Minecraft;
@@ -63,7 +64,15 @@ public final class MinecraftGhostModelResolver implements GhostModelResolver {
             int renderType = block.getRenderType();
             GhostMesh.Builder blockOutput = GhostMesh.builder();
             boolean supported;
-            if (renderType == 0) {
+            if (VanillaTileGhostModels.supports(block)) {
+                supported = VanillaTileGhostModels.append(context, blockOutput, access, block, resolved.getMetadata());
+            } else if (VanillaNaturalGhostModels.supports(block)) {
+                supported = VanillaNaturalGhostModels.append(context, blockOutput, access, block, resolved.getMetadata());
+            } else if (VanillaRedstoneGhostModels.supports(block)) {
+                supported = VanillaRedstoneGhostModels.append(context, blockOutput, access, block, resolved.getMetadata());
+            } else if (VanillaUtilityGhostModels.supports(block)) {
+                supported = VanillaUtilityGhostModels.append(context, blockOutput, access, block, resolved.getMetadata());
+            } else if (renderType == 0) {
                 supported = appendCuboid(context, blockOutput, block);
             } else if (renderType == 1) {
                 supported = appendCrossedSquares(context, blockOutput, block, resolved.getMetadata());
@@ -98,6 +107,8 @@ public final class MinecraftGhostModelResolver implements GhostModelResolver {
             } else if (renderType == 18 && block instanceof BlockPane) {
                 supported = VanillaConnectedGhostModels.appendPane(
                     context, blockOutput, access, (BlockPane) block);
+            } else if (renderType == 31 && block instanceof BlockRotatedPillar) {
+                supported = appendPillar(context, blockOutput, (BlockRotatedPillar) block, resolved.getMetadata());
             } else if (renderType == 32 && block instanceof BlockWall) {
                 supported = VanillaConnectedGhostModels.appendWall(
                     context, blockOutput, access, (BlockWall) block);
@@ -133,7 +144,37 @@ public final class MinecraftGhostModelResolver implements GhostModelResolver {
         }
     }
 
+    /**
+     * 原版柱状模型的低两位由 getIcon(side, metadata) 选择品种，轴位选择端面和树皮走向。
+     * Y 轴与全树皮不旋转；X 轴旋转上下及 Z 两侧，Z 轴旋转 X 两侧。
+     * 只处理已由规则解析成功的 BlockRotatedPillar，不为未知 renderType 猜测立方体。
+     */
+    private boolean appendPillar(
+        GhostModelContext context, GhostMesh.Builder output, BlockRotatedPillar pillar, int metadata) {
+        if (metadata < 0 || metadata > 15) return false;
+        int[] rotations = new int[6];
+        switch (metadata & 12) {
+            case 4:
+                rotations[0] = rotations[1] = rotations[2] = rotations[3] = 1;
+                break;
+            case 8:
+                rotations[4] = rotations[5] = 1;
+                break;
+            case 0: // Y 轴。
+            case 12: // 全树皮没有端面，也没有轴向旋转。
+                break;
+            default:
+                return false;
+        }
+        return appendCuboid(context, output, pillar, metadata, rotations);
+    }
+
     private boolean appendCuboid(GhostModelContext context, GhostMesh.Builder output, Block block) {
+        return appendCuboid(context, output, block, 0, null);
+    }
+
+    private boolean appendCuboid(
+        GhostModelContext context, GhostMesh.Builder output, Block block, int metadata, int[] rotations) {
         int x = Math.toIntExact(context.getLocalX());
         int y = Math.toIntExact(context.getLocalY());
         int z = Math.toIntExact(context.getLocalZ());
@@ -158,7 +199,8 @@ public final class MinecraftGhostModelResolver implements GhostModelResolver {
             IIcon[] icons = new IIcon[6];
             boolean[] visible = new boolean[6];
             for (int side = 0; side < 6; side++) {
-                icons[side] = block.getIcon(access, x, y, z, side);
+                icons[side] = rotations == null ? block.getIcon(access, x, y, z, side)
+                    : block.getIcon(side, metadata);
                 if (icons[side] == null) {
                     return false;
                 }
@@ -186,6 +228,18 @@ public final class MinecraftGhostModelResolver implements GhostModelResolver {
             int cellX = x & 15;
             int cellY = y & 15;
             int cellZ = z & 15;
+            if (rotations != null) {
+                for (int side = 0; side < 6; side++) {
+                    if (!visible[side]) continue;
+                    float shade = side == 0 ? 0.5F : side == 1 ? 1.0F : side < 4 ? 0.8F : 0.6F;
+                    // 共用 helper 的未旋转 X 面以向外观察定 U；柱状端面沿方块自身方向取纹理。
+                    boolean flip = side >= 4 && rotations[side] == 0;
+                    VanillaMechanicalGhostModels.appendFace(output, side, icons[side], cellX, cellY, cellZ,
+                        minX, minY, minZ, maxX, maxY, maxZ, rotations[side], flip,
+                        red * shade, green * shade, blue * shade);
+                }
+                return true;
+            }
             if (visible[0]) {
                 appendY(output, icons[0], cellX, cellY, cellZ, minX, minY, minZ, maxX, maxZ, false,
                     grass ? 0.5F : red * 0.5F,

@@ -161,6 +161,7 @@ public final class BlueprintPreviewRenderer {
     @SubscribeEvent
     public void onTextureStitchPre(TextureStitchEvent.Pre event) {
         if (isBlockAtlas(event.map)) {
+            club.heiqi.qz_architect.integration.minecraft.client.VanillaGhostTextures.register(event.map);
             if (ghostPreview != null) ghostPreview.invalidateModels();
             projectionPreviews.invalidateModels();
             disposeGhostShader();

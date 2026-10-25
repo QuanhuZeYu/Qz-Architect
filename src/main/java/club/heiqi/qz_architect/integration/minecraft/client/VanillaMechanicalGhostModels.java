@@ -255,7 +255,8 @@ final class VanillaMechanicalGhostModels {
         }
     }
 
-    private static void appendFace(
+    /** 共用面几何与 UV 映射；rotation 按各面的局部坐标解释。 */
+    static void appendFace(
         GhostMesh.Builder output,
         int side,
         IIcon icon,

@@ -106,11 +106,13 @@ public final class ProjectionGhostPreviews {
             byTarget.put(target, entry);
             entries.add(entry);
         }
-        if (entry.source != null && (entry.source.getRules() != rules || !entry.source.acceptsProjectionTarget(target))) {
+        // current() 每次返回新的规则包装器；只有 owner 发布的新 RuleSnapshot 才使模型和失败缓存换代。
+        if (entry.source != null && (entry.source.getRules().snapshot() != rules.snapshot()
+            || !entry.source.acceptsProjectionTarget(target))) {
             entry.release();
             entry.failed = false;
         }
-        if (entry.rules != rules) {
+        if (entry.rules == null || entry.rules.snapshot() != rules.snapshot()) {
             entry.failed = false;
             entry.rules = rules;
         }
