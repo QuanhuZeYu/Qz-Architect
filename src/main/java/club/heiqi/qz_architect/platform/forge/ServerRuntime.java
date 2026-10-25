@@ -146,6 +146,40 @@ public final class ServerRuntime {
         if(path==null)return null;String name=path.getFileName().toString();
         if(!name.endsWith(".scan"))throw new IllegalArgumentException("扫描产物身份无效");return UUID.fromString(name.substring(0,name.length()-5));
     }
+    private final java.util.Set<UUID> previewReads=new java.util.HashSet<>();
+    // 同一完成revision的局部请求共享COW快照，避免每个4³局部复制整个完成页目录。
+    private final java.util.Map<UUID,club.heiqi.qz_architect.core.construction.RoundProgress.Snapshot> previewSnapshots=new java.util.LinkedHashMap<UUID,club.heiqi.qz_architect.core.construction.RoundProgress.Snapshot>(16,.75f,true){
+        @Override protected boolean removeEldestEntry(java.util.Map.Entry<UUID,club.heiqi.qz_architect.core.construction.RoundProgress.Snapshot> entry){return size()>128;}
+    };
+    /** 宿主冻结轮次/完成索引，后台只读局部；客户端坐标不能声明完成，也不触发世界读取。 */
+    private void queryPreviewCompletions(Request request,java.util.concurrent.atomic.AtomicBoolean active,java.util.function.Consumer<club.heiqi.qz_architect.core.instance.PreviewCompletions.Page> reply){
+        club.heiqi.qz_architect.core.instance.InstanceDirectory.Detail detail=instances.detail(request.instance);
+        java.util.function.BiConsumer<ScanResults.Availability,String> fail=(availability,reason)->reply.accept(club.heiqi.qz_architect.core.instance.PreviewCompletions.unavailable(request.instance,request.artifact,request.revision,request.x,request.y,request.z,availability,reason));
+        if(closed||detail==null){fail.accept(ScanResults.Availability.NOT_FOUND,"实例已移除");return;}
+        InstanceFacts facts=detail.facts;Path path=instances.completedScan(request.instance);
+        if(facts.scan!=InstanceFacts.Scan.COMPLETE||path==null){fail.accept(ScanResults.Availability.UNAVAILABLE,"当前没有完整扫描账本");return;}
+        club.heiqi.qz_architect.core.construction.RoundProgress owner=instances.constructionProgress(request.instance);
+        club.heiqi.qz_architect.core.construction.RoundProgress.Snapshot cached=previewSnapshots.get(request.instance);
+        if(owner!=null&&(cached==null||cached.revision!=facts.resultRevision||!java.util.Objects.equals(cached.round,facts.round))){cached=owner.snapshot();previewSnapshots.put(request.instance,cached);}
+        final club.heiqi.qz_architect.core.construction.RoundProgress.Snapshot progress=owner==null?null:cached;
+        if(progress==null||!java.util.Objects.equals(request.artifact,progress.round)||request.revision!=progress.revision){fail.accept(ScanResults.Availability.STALE,"完成事实已变化，请按当前轮次重新查询");return;}
+        if(request.x>(facts.sizeX-1)/4||request.y>(facts.sizeY-1)/4||request.z>(facts.sizeZ-1)/4){fail.accept(ScanResults.Availability.FAILED,"局部完成范围越界");return;}
+        if(previewReads.size()>=128){fail.accept(ScanResults.Availability.FAILED,"局部完成读取尚在收尾或后台已满，请显式重试");return;}
+        previewReads.add(request.request);
+        try{executor.execute(()->{
+            club.heiqi.qz_architect.core.instance.PreviewCompletions.Page page;
+            try{page=club.heiqi.qz_architect.storage.construction.PreviewCompletionIndex.read(path,facts,progress,request.x,request.y,request.z,request.cursor,()->active.get()&&!closed);}
+            catch(IOException|RuntimeException e){LOG.warn("preview_completion instance="+request.instance+" request="+request.request,e);page=club.heiqi.qz_architect.core.instance.PreviewCompletions.unavailable(request.instance,progress.round,progress.revision,request.x,request.y,request.z,ScanResults.Availability.FAILED,"局部索引缺失、损坏或读取失败，请显式重试");}
+            final club.heiqi.qz_architect.core.instance.PreviewCompletions.Page result=page;
+            messages.add(()->{previewReads.remove(request.request);if(closed||!active.get())return;
+                club.heiqi.qz_architect.core.instance.InstanceDirectory.Detail now=instances.detail(request.instance);
+                if(now==null){fail.accept(ScanResults.Availability.NOT_FOUND,"实例已移除");return;}
+                club.heiqi.qz_architect.core.construction.RoundProgress current=instances.constructionProgress(request.instance);
+                if(current!=owner||now.facts.resultRevision!=progress.revision||!java.util.Objects.equals(now.facts.round,progress.round)||!path.equals(instances.completedScan(request.instance))){fail.accept(ScanResults.Availability.STALE,"完成事实已变化，请重新查询");return;}
+                reply.accept(result);
+            });
+        });}catch(RuntimeException e){previewReads.remove(request.request);fail.accept(ScanResults.Availability.FAILED,"后台没有接管局部完成读取，请显式重试");}
+    }
     private void queryScanResults(Request request,java.util.concurrent.atomic.AtomicBoolean active,java.util.function.Consumer<ScanResults.Page> reply){
         long started=System.nanoTime();
         LOG.info("scan_results start instance={} request={} connection={} artifact={} filter={} cursor={}",request.instance,request.request,request.epoch,request.artifact,request.filter,request.cursor);
@@ -212,7 +246,7 @@ public final class ServerRuntime {
     }
     public void attachNetwork(club.heiqi.qz_architect.platform.forge.network.InstanceNetwork network) {
         instanceNetwork = network;
-        network.scanResultsHandler(this::queryScanResults); instances.onChanged(network::changed);
+        network.previewHandler(this::queryPreviewCompletions);network.scanResultsHandler(this::queryScanResults); instances.onChanged(network::changed);
     }
     public club.heiqi.qz_architect.platform.forge.network.ToolService tools() { return toolService; }
     public void attachToolNetwork(club.heiqi.qz_architect.platform.forge.network.ToolNetwork network) {
@@ -275,7 +309,7 @@ public final class ServerRuntime {
         });}catch(java.util.concurrent.RejectedExecutionException failure){LOG.warn("捕获已全局发布，本地副本未受理，可手动下载 card="+identity.id,failure);}
     }
     public void close() {
-        if (closed) return; closed = true;
+        if (closed) return; closed = true;previewSnapshots.clear();previewReads.clear();
         try {
             networkMessages.clear();
             if (toolNetwork != null) toolNetwork.serverStopped();

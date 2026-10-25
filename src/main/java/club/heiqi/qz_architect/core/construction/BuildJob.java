@@ -35,6 +35,9 @@ public final class BuildJob implements JobScheduler.Job {
         Segment published()throws IOException;
         void cancel();
         List<ScanJob.Target> nextScan(int maximum)throws IOException;
+        default ScanJob.Prepared prepareScan(List<ScanJob.Target> targets,long available,long cellBytes)throws IOException {
+            List<ScanJob.Target> selected=new ArrayList<>();long bytes=0,minimum=cellBytes;for(ScanJob.Target target:targets){long next=Math.addExact(target.semanticBytes,Math.multiplyExact(cellBytes,1L+target.members.size()));minimum=next;if(next>available-bytes)break;selected.add(target);bytes+=next;}return new ScanJob.Prepared(selected,bytes,minimum);
+        }
         Segment append(List<ScanJob.Actual> actual,long heldBytes)throws IOException;
         Path finishScan()throws IOException;
         Segment unfinished(RoundProgress.Snapshot progress,int maximum)throws IOException;
@@ -51,6 +54,7 @@ public final class BuildJob implements JobScheduler.Job {
     private final ConstructionCapability.Source source;private final Backend backend;private final Materials materials;private final ExecutorService worker;private final JobScheduler scheduler;private final Consumer<Runnable> mailbox;private final Listener listener;
     private long[] publishedCounts=new long[4];private long publishedCells;private final SnapshotBudget budget;private long heldActual;private boolean blockedSegment;
     private FutureTask<Object> pending;private Consumer<Object> accept;
+    private List<ScanJob.Target> preparedTargets=Collections.emptyList();private int preparedCursor;private long snapshotMinimum=512;
     private List<ScanJob.Target> targets=Collections.emptyList();private final List<ScanJob.Actual> actual=new ArrayList<>();private List<Work> work=Collections.emptyList();private int targetCursor,workCursor;
     private static long count(long current,long added){return current>Long.MAX_VALUE-added?Long.MAX_VALUE:current+added;}private long usedMaterials,returnedMaterials;public long usedMaterials(){return usedMaterials;}public long returnedMaterials(){return returnedMaterials;}private boolean dirty;private String reason="";public String reason(){return reason;}
     private boolean backendClosing;private boolean suspended;private boolean opened,scanComplete,buildOn,force,inFlight,discard,scanAppend,repeatable,scanExhausted,closing,reviewMore,cycleConflict,resourcesClosed,sourceClosed;private long boundary;private Path artifact;private State state=State.RUNNING;private Throwable failure;
@@ -99,13 +103,28 @@ public final class BuildJob implements JobScheduler.Job {
             if(!scanComplete&&reviewMore){submit(()->backend.published(),value->segment((Segment)value));return JobStep.WAIT;}
             if(!scanComplete){
                 if(scanExhausted){submit(()->backend.finishScan(),value->{if(!discard){artifact=(Path)value;scanComplete=true;repeatable=true;listener.changed(this);}});return JobStep.WAIT;}
-                if(scanAppend){List<ScanJob.Actual> snapshot=new ArrayList<>(actual);actual.clear();scanAppend=false;long held=heldActual;heldActual=0;submit(()->backend.append(snapshot,held),value->segment((Segment)value));return JobStep.WAIT;}
+                if(scanAppend){List<ScanJob.Actual> snapshot=new ArrayList<>(actual);actual.clear();scanAppend=false;long held=heldActual;heldActual=0;try{submit(()->backend.append(snapshot,held),value->segment((Segment)value));}catch(RuntimeException error){snapshot.clear();budget.release(held);throw error;}return JobStep.WAIT;}
                 if(targetCursor>=targets.size()){
                     submit(()->backend.nextScan(64),value->{@SuppressWarnings("unchecked") List<ScanJob.Target> next=(List<ScanJob.Target>)value;targets=next;targetCursor=0;scanExhausted=next.isEmpty();if(scanExhausted)reviewMore=true;});
                     // nextScan空表示EOF；下一所属轮次提交正式完成产物，期间不改读查询头。
                     return JobStep.WAIT;
                 }
-                long reserved=budget.acquire(this,512);if(reserved==0){if(!actual.isEmpty()){scanAppend=true;return JobStep.CONTINUE;}return JobStep.WAIT;}long occupied=0;try{ScanJob.Target target=targets.get(targetCursor);if(!source.prepare(target))return JobStep.WAIT;ScanJob.Actual value=source.read(target);if(value.bytes()>budget.limit())throw new IOException("单格现场超过共享快照额度");if(value.bytes()>reserved){long extra=budget.acquire(this,value.bytes()-reserved);if(extra==0){if(!actual.isEmpty()){scanAppend=true;return JobStep.CONTINUE;}return JobStep.WAIT;}reserved=Math.addExact(reserved,extra);}occupied=value.bytes();actual.add(value);heldActual=Math.addExact(heldActual,occupied);targetCursor++;scanAppend=targetCursor>=targets.size();}finally{source.release();budget.release(reserved-occupied);}return JobStep.CONTINUE;
+                if(preparedTargets.isEmpty()){
+                    long reserved=budget.acquire(this,snapshotMinimum);if(reserved==0)return JobStep.WAIT;
+                    heldActual=reserved;List<ScanJob.Target> candidates=new ArrayList<>(targets.subList(targetCursor,targets.size()));
+                    submit(()->backend.prepareScan(candidates,reserved,source.maximumCellBytes()),value->{
+                        ScanJob.Prepared prepared=(ScanJob.Prepared)value;budget.release(heldActual-prepared.bytes);heldActual=prepared.bytes;
+                        preparedTargets=prepared.targets;preparedCursor=0;snapshotMinimum=preparedTargets.isEmpty()?prepared.minimum:512;
+                    });return JobStep.WAIT;
+                }
+                ScanJob.Target target=preparedTargets.get(preparedCursor);
+                try{
+                    if(!source.prepare(target))return JobStep.WAIT;ScanJob.Actual value=source.read(target);
+                    long declared=Math.addExact(target.semanticBytes,Math.multiplyExact(1L+target.members.size(),source.maximumCellBytes()));
+                    if(value.bytes()>declared)throw new IOException("平台现场超过已声明的快照上界");
+                    actual.add(value);targetCursor++;preparedCursor++;
+                    if(preparedCursor==preparedTargets.size()){preparedTargets=Collections.emptyList();preparedCursor=0;scanAppend=true;}
+                }finally{source.release();}return JobStep.CONTINUE;
             }
             RoundProgress.Snapshot completion=progress.snapshot();if(buildOn&&completion.completed==completion.rows){reason="";stop(false);return JobStep.CONTINUE;}
             if(buildOn&&(reviewMore||repeatable||cycleConflict)){if(!reviewMore){cycleConflict=false;repeatable=false;}submit(()->backend.unfinished(completion,256),value->segment((Segment)value));return JobStep.WAIT;}
@@ -123,11 +142,11 @@ public final class BuildJob implements JobScheduler.Job {
         if(pending!=null){try{Object value=pending.get();Consumer<Object> continuation=accept;pending=null;accept=null;continuation.accept(value);}catch(InterruptedException e){Thread.currentThread().interrupt();recordFailure(e);}catch(ExecutionException e){recordFailure(e.getCause());}catch(RuntimeException e){recordFailure(e);}}
         state=State.STOPPING;backend.cancel();buildOn=keep&&scanComplete&&failure==null;
         try{source.release();source.close();sourceClosed=true;}catch(IOException|RuntimeException e){recordFailure(e);}
-        clearWork();if(heldActual>0){budget.release(heldActual);heldActual=0;}budget.forget(this);
+        clearWork();actual.clear();preparedTargets=Collections.emptyList();targets=Collections.emptyList();if(heldActual>0){budget.release(heldActual);heldActual=0;}budget.forget(this);
         try{worker.execute(()->{try{if(!closingPending)backend.close(!scanComplete);if(failure!=null)throw new IOException("建造停机存在未成功收尾",failure);if(!sourceClosed)throw new IOException("世界资源收尾未成功");tail.complete(null);}catch(IOException|RuntimeException e){recordFailure(e);tail.completeExceptionally(e);}finally{budget.releaseSession(this);resourcesClosed=sourceClosed;state=failure==null?State.CLOSED:State.FAILED;}});}catch(RuntimeException e){recordFailure(e);tail.completeExceptionally(e);}return tail;
     }
     /** 后台资源关闭已尝试即结束调度责任；保留原异常，世界源失败不伪称已释放。 */
-    private void finishCleanup(){clearWork();if(heldActual>0){budget.release(heldActual);heldActual=0;}budget.forget(this);budget.releaseSession(this);resourcesClosed=sourceClosed;state=failure==null?State.CLOSED:State.FAILED;listener.changed(this);}
+    private void finishCleanup(){clearWork();actual.clear();preparedTargets=Collections.emptyList();targets=Collections.emptyList();if(heldActual>0){budget.release(heldActual);heldActual=0;}budget.forget(this);budget.releaseSession(this);resourcesClosed=sourceClosed;state=failure==null?State.CLOSED:State.FAILED;listener.changed(this);}
     private void clearWork(){for(Work item:work)budget.release(item.bytes);work=Collections.emptyList();}
     private void recordFailure(Throwable error){if(failure==null)failure=error;else if(failure!=error)failure.addSuppressed(error);}
     private void failed(Throwable error){recordFailure(error);buildOn=false;inFlight=false;discard=!scanComplete;state=State.STOPPING;listener.changed(this);scheduler.wake(this);}

@@ -39,3 +39,6 @@ __pycache__/
 /.worktrees/
 /temp/
 /.superpowers/
+
+# UILib 由同源 Maven 消费，不再入库本机预编译件。
+/libs/qz_uilib-*.jar

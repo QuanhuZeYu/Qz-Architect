@@ -35,17 +35,38 @@ public final class ScanJob implements JobScheduler.Job {
     public interface Capability { Result compare(ContentRecord target,Actual actual,InstanceFacts.Type type); }
     public static final class Target {
         public final long x,y,z; public final RecordRef ref;
-        public Target(long x,long y,long z,RecordRef ref){this.x=x;this.y=y;this.z=z;this.ref=ref;}
+        /** 仅运行态解析结果；存储行仍只写坐标与原始ref。成员是实际捕获的格位，不推断选区外内容。 */
+        public final ContentRecord content;public final List<Target> members;public final long semanticBytes;
+        public Target(long x,long y,long z,RecordRef ref){this(x,y,z,ref,null,java.util.Collections.emptyList());}
+        public Target(long x,long y,long z,RecordRef ref,ContentRecord content,List<Target> members){this(x,y,z,ref,content,members,0);}
+        public Target(long x,long y,long z,RecordRef ref,ContentRecord content,List<Target> members,long semanticBytes){
+            if(members.size()>64)throw new IllegalArgumentException("安装组成员超限");
+            this.x=x;this.y=y;this.z=z;this.ref=Objects.requireNonNull(ref);this.content=content;this.members=java.util.Collections.unmodifiableList(new ArrayList<>(members));this.semanticBytes=semanticBytes;
+        }
     }
     public static final class Actual {
         public final Target target;public final String identity;public final int metadata;public final boolean tileEntity;
-        public Actual(Target target,String identity,int metadata,boolean tileEntity){this.target=target;this.identity=Objects.requireNonNull(identity);this.metadata=metadata;this.tileEntity=tileEntity;}
-        public long bytes(){return 192L+identity.length()*2L;}
+        public final List<Actual> members;public final boolean solidSupport;
+        public Actual(Target target,String identity,int metadata,boolean tileEntity){this(target,identity,metadata,tileEntity,true,java.util.Collections.emptyList());}
+        public Actual(Target target,String identity,int metadata,boolean tileEntity,boolean solidSupport,List<Actual> members){this.target=target;this.identity=Objects.requireNonNull(identity);this.metadata=metadata;this.tileEntity=tileEntity;this.solidSupport=solidSupport;this.members=java.util.Collections.unmodifiableList(new ArrayList<>(members));}
+        public long bytes(){long size=Math.addExact(target.semanticBytes,192L+identity.length()*2L);for(Actual member:members)size=Math.addExact(size,member.bytes());return size;}
     }
-    public interface Source extends AutoCloseable { Actual read(Target target) throws IOException; @Override void close() throws IOException; }
+    public interface Source extends AutoCloseable { Actual read(Target target) throws IOException;
+        /** 单个现场值的保守上界；平台注册表变化后，新用途重新声明。 */
+        default long maximumCellBytes(){return 512;}
+        @Override void close() throws IOException;
+    }
+    public static final class Prepared {
+        public final List<Target> targets;public final long bytes,minimum;
+        public Prepared(List<Target> targets,long bytes,long minimum){this.targets=java.util.Collections.unmodifiableList(new ArrayList<>(targets));this.bytes=bytes;this.minimum=minimum;}
+    }
     public interface Backend {
         void open() throws IOException;
         List<Target> next(int maximum) throws IOException;
+        default Prepared prepare(List<Target> targets,long available,long cellBytes)throws IOException {
+            List<Target> selected=new ArrayList<>();long bytes=0,minimum=cellBytes;for(Target target:targets){long next=Math.addExact(target.semanticBytes,Math.multiplyExact(cellBytes,1L+target.members.size()));minimum=next;if(next>available-bytes)break;selected.add(target);bytes+=next;}
+            return new Prepared(selected,bytes,minimum);
+        }
         void append(List<Actual> actual) throws IOException;
         Path finish() throws IOException;
         void abort() throws IOException;
@@ -58,7 +79,8 @@ public final class ScanJob implements JobScheduler.Job {
     private final AtomicBoolean cancelled=new AtomicBoolean(),cleaned=new AtomicBoolean();
     private volatile FutureTask<List<Target>> pending;private volatile State state=State.RUNNING;private volatile Throwable failure;
     private volatile Path artifact;private volatile long scanned;private volatile long[] counts=new long[4];
-    private boolean opened;private List<Target> targets;private int cursor;private long minimumBytes=512;
+    private boolean opened,preparing;private List<Target> targets;private int cursor;private long minimumBytes=512,heldPrepared;
+    private volatile Prepared preparationResult;private List<Target> preparedTargets=java.util.Collections.emptyList();private int preparedCursor;private final List<Actual> snapshot=new ArrayList<>();
     public ScanJob(InstanceFacts facts,Source source,Backend backend,ExecutorService worker,JobScheduler scheduler,
         SnapshotBudget budget,Consumer<Runnable> mailbox,Listener listener){
         if(facts.phase!=InstanceFacts.Phase.FIXED)throw new IllegalArgumentException("扫描必须固定实例变换");
@@ -77,7 +99,7 @@ public final class ScanJob implements JobScheduler.Job {
     private void cleanup(){
         if(!cleaned.compareAndSet(false,true))return;
         try{backend.abort();}catch(IOException|RuntimeException e){fail(e);}
-        finally{budget.forget(this);budget.releaseSession(this);targets=null;state=failure==null?State.STOPPED:State.FAILED;
+        finally{snapshot.clear();preparationResult=null;preparedTargets=java.util.Collections.emptyList();targets=null;if(heldPrepared>0){budget.release(heldPrepared);heldPrepared=0;}budget.forget(this);budget.releaseSession(this);state=failure==null?State.STOPPED:State.FAILED;
             mailbox.accept(()->listener.changed(this));scheduler.wake(this);}
     }
     private void scheduleCleanup(){
@@ -98,7 +120,9 @@ public final class ScanJob implements JobScheduler.Job {
         try{
             if(pending!=null){
                 if(!pending.isDone())return JobStep.WAIT;
-                targets=pending.get();pending=null;cursor=partialCursor;partialCursor=0;counts=backend.counts();listener.changed(this);
+                targets=pending.get();pending=null;cursor=partialCursor;partialCursor=0;
+                if(preparing){preparing=false;Prepared result=preparationResult;preparationResult=null;budget.release(heldPrepared-result.bytes);heldPrepared=result.bytes;preparedTargets=result.targets;preparedCursor=0;minimumBytes=preparedTargets.isEmpty()?result.minimum:512;}
+                counts=backend.counts();listener.changed(this);
                 if(state!=State.RUNNING)return JobStep.DONE;
                 if(cancelled.get())return JobStep.CONTINUE;
             }
@@ -114,26 +138,26 @@ public final class ScanJob implements JobScheduler.Job {
                     targets=null;counts=backend.counts();budget.releaseSession(this);sourceClosedNotification();return null;
                 });return JobStep.WAIT;
             }
-            long reserved=budget.acquire(this,Math.min(minimumBytes,budget.limit()));if(reserved==0)return JobStep.WAIT;
-            List<Actual> snapshot=new ArrayList<>();long occupied=0;
-            try{
-                while(cursor<targets.size()&&System.nanoTime()<deadline&&!cancelled.get()){
-                    // 原注册身份为不可变String；不足时不推进格位，也不跨轮保留未预留的值。
-                    if(reserved-occupied<192)break;
-                    Actual value=source.read(targets.get(cursor));long bytes=value.bytes();
-                    if(bytes>budget.limit())throw new IOException("单格现场身份超过共享快照额度");
-                    if(bytes>reserved-occupied){minimumBytes=bytes;break;}
-                    snapshot.add(value);occupied=Math.addExact(occupied,bytes);cursor++;minimumBytes=512;
-                }
-            }catch(IOException|RuntimeException e){budget.release(reserved);throw e;}
-            budget.release(reserved-occupied);
-            if(snapshot.isEmpty()){budget.release(occupied);return JobStep.CONTINUE;}
-            final long held=occupied;final boolean last=cursor==targets.size();final List<Target> remaining=targets;
-            try{submit(()->{try{if(!cancelled.get()){backend.append(snapshot);scanned=Math.addExact(scanned,snapshot.size());}return last&&!cancelled.get()?backend.next(64):remaining;}
-                finally{snapshot.clear();budget.release(held);}});}
-            catch(RuntimeException e){snapshot.clear();budget.release(held);throw e;}
-            // 下一后台结果只有整段完成才重置cursor。
-            if(!last){final int resume=cursor;partialCursor=resume;}else partialCursor=0;
+            if(preparedTargets.isEmpty()){
+                long reserved=budget.acquire(this,minimumBytes);if(reserved==0)return JobStep.WAIT;
+                heldPrepared=reserved;preparing=true;partialCursor=cursor;final List<Target> remaining=targets;
+                final List<Target> candidates=new ArrayList<>(targets.subList(cursor,targets.size()));
+                submit(()->{preparationResult=backend.prepare(candidates,reserved,source.maximumCellBytes());return remaining;});return JobStep.WAIT;
+            }
+            while(preparedCursor<preparedTargets.size()&&System.nanoTime()<deadline&&!cancelled.get()){
+                Target target=preparedTargets.get(preparedCursor);Actual value=source.read(target);
+                long declared=Math.addExact(target.semanticBytes,Math.multiplyExact(1L+target.members.size(),source.maximumCellBytes()));
+                if(value.bytes()>declared)throw new IOException("平台现场超过已声明的快照上界");
+                snapshot.add(value);cursor++;preparedCursor++;
+            }
+            if(preparedCursor<preparedTargets.size())return JobStep.CONTINUE;
+            preparedTargets=java.util.Collections.emptyList();preparedCursor=0;
+            final List<Actual> batch=new ArrayList<>(snapshot);snapshot.clear();final long held=heldPrepared;heldPrepared=0;
+            final boolean last=cursor==targets.size();final List<Target> remaining=targets;
+            if(!last)partialCursor=cursor;else partialCursor=0;
+            try{submit(()->{try{if(!cancelled.get()){backend.append(batch);scanned=Math.addExact(scanned,batch.size());}return last&&!cancelled.get()?backend.next(64):remaining;}
+                finally{batch.clear();budget.release(held);}});}
+            catch(RuntimeException e){batch.clear();budget.release(held);throw e;}
             return JobStep.WAIT;
         }catch(InterruptedException e){Thread.currentThread().interrupt();fail(e);stop();return JobStep.WAIT;}
         catch(ExecutionException e){pending=null;fail(e.getCause());stop();return JobStep.WAIT;}

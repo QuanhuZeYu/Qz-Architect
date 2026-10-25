@@ -19,6 +19,13 @@ import club.heiqi.qz_architect.core.instance.InstanceWireCodec.Detail;
 import club.heiqi.qz_architect.core.instance.InstanceWireCodec.Row;
 import club.heiqi.qz_architect.core.space.SpatialTransform;
 
+import club.heiqi.uilib.ui.reactive.Owner;
+import club.heiqi.uilib.ui.reactive.ReadableSignal;
+import club.heiqi.uilib.ui.scene.control.SceneDataTable;
+import club.heiqi.uilib.ui.scene.control.SceneVirtualList;
+import club.heiqi.uilib.ui.host.minecraft.control.MinecraftItemList;
+import club.heiqi.uilib.host.client.image.MinecraftItemSource;
+import club.heiqi.uilib.ui.scene.image.ImageSource;
 import club.heiqi.uilib.ui.reactive.ReactiveDomain;
 import club.heiqi.uilib.ui.reactive.Signal;
 import club.heiqi.uilib.ui.scene.control.SceneSlider;
@@ -66,6 +73,7 @@ public final class ArchitectPanel {
         private final Signal<String> anchorX=ReactiveDomain.current().signal("0"),anchorY=ReactiveDomain.current().signal("0"),anchorZ=ReactiveDomain.current().signal("0");
         private UUID anchorOperation;
         private final Signal<String> opacity=ReactiveDomain.current().signal("0.5");
+        private final Signal<Double> acceptedOpacity=ReactiveDomain.current().signal(.5);
         private final Signal<InstanceFacts.Display> display=ReactiveDomain.current().signal(InstanceFacts.Display.TERRAIN);
         private final Signal<SpatialTransform.Frame> frame=ReactiveDomain.current().signal(SpatialTransform.Frame.WORLD);
         private final InstancePanelController model;
@@ -97,7 +105,7 @@ public final class ArchitectPanel {
             model=new InstancePanelController(client.instances(),player,this::changed,this::inMaterialScope);
             content=PanelStyle.full(column());
             root=PanelStyle.frame(runtime,content,admin,admin?92:100,admin?100:30);
-            content.bind(NodeBinding.repeat(()->java.util.Collections.singletonList(pulse.get()+":"+page.get()+":"+tab.get()+":"+runtime.viewportWidth().get()+":"+runtime.viewportHeight().get()+":"+PanelStyle.em(runtime)),key->key,ignored->buildPage()));
+            content.add(buildPage());
             runtime.own(this);runtime.mountOwned(root);
             model.run(()->{model.query();if(selected!=null)model.select(selected);});
         }
@@ -137,36 +145,76 @@ public final class ArchitectPanel {
             SpatialTransform transform=f.transform;
             InstanceFacts.Display mode=f.display;float alpha=f.opacity;
             if(model.qualified()&&model.editing()==OperationKind.ADJUSTMENT&&model.trial()!=null)transform=model.trial();
-            else if(model.qualified()&&model.editing()==OperationKind.DISPLAY){
-                try{
-                    float candidate=Float.parseFloat(opacity.get());
-                    if(Float.isFinite(candidate)&&candidate>=0&&candidate<=1){mode=display.get();alpha=candidate;}
-                }catch(NumberFormatException ignored){/* 未完成数字输入只回到确认展示，不触发世界或实例修改。 */}
-            }
+            else if(model.qualified()&&model.editing()==OperationKind.DISPLAY){mode=display.get();alpha=acceptedOpacity.get().floatValue();}
             preview=f.id;client.showInstancePreview(f,transform,mode,alpha);
         }
         private SceneNode column(){return PanelStyle.column();}
         private SceneNode text(SceneNode parent,String value){return PanelStyle.text(runtime,parent,value,false);}
         private void button(SceneNode parent,String label,boolean enabled,Runnable action){button(parent,label,enabled,PanelStyle.ActionStyle.STANDARD,action);}
-        private void button(SceneNode parent,String label,boolean enabled,PanelStyle.ActionStyle variant,Runnable action){PanelStyle.button(runtime,parent,label,enabled,variant,()->{LOG.info("ui.action panel=instance instance={} tab={} action={}",model.selected(),tab.get(),label);model.run(action);});}
+        private void button(SceneNode parent,String label,boolean enabled,PanelStyle.ActionStyle variant,Runnable action){PanelStyle.button(runtime,parent,label,enabled,variant,()->{LOG.info("ui.action panel=instance instance={} tab={} action={}",model.selected(),tab.get(),label);model.run(()->{inputs.requireReady();action.run();});});}
         private void input(SceneNode parent,String label,Signal<String> value,boolean number,int length){
             text(parent,label);
-            inputs.input(runtime,parent,value,number,length,next->{if(value==opacity)syncPreview();});
+            inputs.input(runtime,parent,value,number,length,next->{if(value==opacity){Double candidate=opacityCandidate();if(candidate!=null)acceptedOpacity.set(candidate);syncPreview();}});
+        }
+        private <T> T read(java.util.function.Supplier<T> value){pulse.get();return value.get();}
+        /** 壳、视口和编辑节点保持身份；仅业务结构切换结束局部子树。 */
+        private SceneNode region(java.util.function.Supplier<String> key,java.util.function.Supplier<SceneNode> create){
+            SceneNode node=column();node.bind(NodeBinding.repeat(()->java.util.Collections.singletonList(key.get()),value->value,ignored->create.get()));return node;
+        }
+        private String contentKey(){
+            pulse.get();if(admin)return "admin:"+model.confirmation().isEmpty();
+            Detail detail=model.detail();String editing=tab.get().equals("adjust")||tab.get().equals("display")?":"+model.editing()+":"+anchorOperation+":"+model.qualified()+":"+model.waiting():"";
+            return tab.get()+":"+model.selected()+":"+(detail!=null)+":"+model.confirmation().isEmpty()+editing;
         }
         private SceneNode buildPage(){
-            SceneNode panel=column().size(Size.fill(1),Size.fill(1));PanelStyle.surface(runtime,panel,PanelStyle.Surface.PANEL);Detail detail=model.detail();
-            String identity=detail==null?"蓝图实例":detail.facts.type==InstanceFacts.Type.CREATIVE?"创造实例":"生存实例";
-            PanelStyle.header(runtime,panel,admin?"SERVER INSTANCE MANAGER":"BLUEPRINT INSTANCE",admin?"实例管理器":identity,detail==null?(admin?"查找、查看与清理服务端实例":"正在读取实例详情"):"维度 "+detail.facts.dimension+" · 实例 "+PanelStyle.shortId(detail.facts.id),()->Minecraft.getMinecraft().displayGuiScreen(null));
-            if(!admin&&detail!=null){SceneNode stage=PanelStyle.row(panel).padding(10);PanelStyle.badge(runtime,stage,phase(detail.facts)+" · "+scanLabel(detail.facts.scan));}
-            boolean confirming=!model.confirmation().isEmpty();
-            if(!admin&&!confirming){SceneNode tabs=null;int tabIndex=0;for(String name:new String[]{"overview","adjust","materials","display"}){if(tabIndex++%(narrow()?2:4)==0){tabs=PanelStyle.row(panel);}PanelStyle.tab(runtime,PanelStyle.cell(tabs),name.equals("overview")?"概览与操作":name.equals("adjust")?"调整":name.equals("materials")?"材料":"显示",tab.get().equals(name),true,()->{LOG.info("ui.action panel=instance instance={} tab={} action=切换页签",model.selected(),name);model.run(()->selectTab(name));});}}
-            if(confirming){confirmationText(PanelStyle.scroll(runtime,panel));}
-            else if(admin){SceneNode layout=PanelStyle.full(narrow()?column():PanelStyle.row(10));panel.add(layout);SceneNode left=PanelStyle.weighted(column(),3,!narrow()),right=PanelStyle.weighted(column(),2,!narrow());layout.add(left);layout.add(right);directory(PanelStyle.scroll(runtime,left));SceneNode detailBody=PanelStyle.scroll(runtime,right);facts(detailBody,detail);if(detail!=null){SceneNode deletion=PanelStyle.card(runtime,detailBody);button(deletion,"删除所选实例…",model.current()&&!model.waiting(),PanelStyle.ActionStyle.DANGER,()->model.prepare("admin"));PanelStyle.text(runtime,deletion,"每次删除均需确认目标；容器物品按服务端确认结果处理。",true);}}
-            else {SceneNode body=PanelStyle.scroll(runtime,panel);if(detail==null)text(PanelStyle.card(runtime,body),"正在读取所选实例…");else if(tab.get().equals("overview")){facts(body,detail);overview(body,detail);}else if(tab.get().equals("adjust"))adjustPage(body,detail);else if(tab.get().equals("display"))displayPage(body,detail);else {SceneNode sections=PanelStyle.row(body);button(PanelStyle.cell(sections),"材料与库存",true,!problemPage?PanelStyle.ActionStyle.PRIMARY:PanelStyle.ActionStyle.STANDARD,()->switchMaterials(false));button(PanelStyle.cell(sections),"扫描问题明细",true,problemPage?PanelStyle.ActionStyle.PRIMARY:PanelStyle.ActionStyle.STANDARD,()->switchMaterials(true));if(problemPage)materialsPage(body,detail);else summaryPage(body,detail);}}
-            SceneNode footer=PanelStyle.footer(runtime,panel);PanelStyle.text(runtime,footer,model.waiting()?"结果等待中 · 可查询确认":model.editing()==null?"查看中":model.qualified()?"编辑中 · 仅提交后共享":"编辑资格待确认",true);text(footer,model.message());text(footer,previewError.get()).bind(NodeBinding.value(previewError,SceneNode::text));if(model.client.refreshError()!=null)text(footer,model.client.refreshError());
+            SceneNode header=column(),footer=column();PanelStyle.surface(runtime,header,PanelStyle.Surface.GROUP);PanelStyle.surface(runtime,footer,PanelStyle.Surface.GROUP);
+            PanelStyle.header(runtime,header,admin?"SERVER INSTANCE MANAGER":"BLUEPRINT INSTANCE",admin?"实例管理器":"蓝图实例",admin?"查找、查看与清理服务端实例":"查看事实 · 本地试调 · 明确提交",()->Minecraft.getMinecraft().displayGuiScreen(null));
+            text(header,"").bind(NodeBinding.value(()->read(()->model.detail()==null?"正在读取实例详情":"维度 "+model.detail().facts.dimension+" · "+phase(model.detail().facts)+" · "+scanLabel(model.detail().facts.scan)),SceneNode::text));
+            if(!admin){
+                SceneNode tabs=club.heiqi.uilib.ui.scene.layout.SceneLayouts.wrap(()->runtime.theme().get().gap);header.add(tabs);
+                for(String name:new String[]{"overview","adjust","materials","display"}){
+                    SceneNode button=club.heiqi.uilib.ui.scene.control.SceneButton.create(runtime,()->name.equals("overview")?"概览与操作":name.equals("adjust")?"调整":name.equals("materials")?"材料":"显示",()->PanelStyle.theme(runtime,tab.get().equals(name)?PanelStyle.ActionStyle.PRIMARY:PanelStyle.ActionStyle.STANDARD,false),()->model.run(()->selectTab(name)));
+                    button.bind(NodeBinding.value(()->read(()->model.confirmation().isEmpty()),SceneNode::enabled));tabs.add(button);
+                }
+            }
+            SceneNode body=PanelStyle.full(region(this::contentKey,()->{
+                SceneNode node=PanelStyle.full(column());
+                if(!model.confirmation().isEmpty()){SceneNode view=PanelStyle.scroll(runtime,node);view.add(region(()->read(model::confirmation),()->{SceneNode text=column();confirmationText(text);return text;}));}
+                else if(admin){
+                    SceneNode left=PanelStyle.full(column()),right=PanelStyle.full(column());
+                    input(left,"搜索 UUID 或维度",search,false,128);button(left,"搜索",true,()->{page.set(0);pulse.set(pulse.get()+1);});
+                    SceneNode list=PanelStyle.scroll(runtime,left);list.add(region(()->pulse.get()+":"+page.get(),()->{SceneNode rows=column();directory(rows);return rows;}));
+                    SceneNode detail=PanelStyle.scroll(runtime,right);detail.add(region(()->Integer.toString(pulse.get()),()->{SceneNode facts=column();facts(facts,model.detail());if(model.detail()!=null)button(facts,"删除所选实例…",model.current()&&!model.waiting(),PanelStyle.ActionStyle.DANGER,()->model.prepare("admin"));return facts;}));
+                    SceneNode layout=PanelStyle.full(PanelStyle.row(10));layout.add(left);layout.add(right);layout.bind(NodeBinding.value(this::narrow,(self,compact)->self.axis(compact?SceneNode.Axis.COLUMN:SceneNode.Axis.ROW)));node.add(layout);
+                }else if(model.detail()==null)text(node,"正在读取所选实例…");
+                else if(tab.get().equals("materials")){
+                    SceneNode sections=PanelStyle.row(node);button(PanelStyle.cell(sections),"材料与库存",true,()->switchMaterials(false));button(PanelStyle.cell(sections),"扫描问题明细",true,()->switchMaterials(true));
+                    node.add(PanelStyle.full(region(()->read(()->Boolean.toString(problemPage)),()->{
+                        SceneNode section=PanelStyle.full(column());
+                        if(problemPage){SceneNode scroll=PanelStyle.scroll(runtime,section);scroll.add(region(()->Integer.toString(pulse.get()),()->{SceneNode results=column();materialsPage(results,model.detail());return results;}));}
+                        else summaryPage(section,model.detail());return section;
+                    })));
+                }else{
+                    SceneNode scroll=PanelStyle.scroll(runtime,node);
+                    if(tab.get().equals("adjust"))adjustPage(scroll,model.detail());
+                    else if(tab.get().equals("display"))displayPage(scroll,model.detail());
+                    else scroll.add(region(()->Integer.toString(pulse.get()),()->{SceneNode facts=column();facts(facts,model.detail());overview(facts,model.detail());return facts;}));
+                }
+                return node;
+            }));
+            footer.bind(NodeBinding.repeat(()->java.util.Collections.singletonList(pulse.get()+":"+tab.get()),value->value,ignored->buildFooter()));
+            SceneNode panel=club.heiqi.uilib.ui.scene.layout.SceneLayouts.frame(header,body,footer);PanelStyle.surface(runtime,panel,PanelStyle.Surface.PANEL);return panel;
+        }
+        private SceneNode buildFooter(){
+            SceneNode footer=column();boolean confirming=!model.confirmation().isEmpty();PanelStyle.text(runtime,footer,model.waiting()?"结果等待中 · 可查询确认":model.editing()==null?"查看中":model.qualified()?"编辑中 · 仅提交后共享":"编辑资格待确认",true);text(footer,model.message());text(footer,previewError.get()).bind(NodeBinding.value(previewError,SceneNode::text));if(model.client.refreshError()!=null)text(footer,model.client.refreshError());
             if(!model.confirmation().isEmpty())confirmation(footer);
             else if(admin){PanelStyle.text(runtime,footer,"管理操作位于所选实例详情底部。",true);}
-            else if(model.editing()!=null){boolean enabled=model.qualified()&&!model.waiting();SceneNode actions=PanelStyle.row(footer);button(PanelStyle.cell(actions),"取消编辑",enabled,model::abandon);button(PanelStyle.cell(actions),"提交修改",enabled,PanelStyle.ActionStyle.PRIMARY,()->{if(model.editing()==OperationKind.ADJUSTMENT)model.commit();else model.display(display.get(),Float.parseFloat(opacity.get()));});}
+            else if(model.editing()!=null){
+                boolean enabled=model.qualified()&&!model.waiting();SceneNode actions=PanelStyle.row(footer);button(PanelStyle.cell(actions),"取消编辑",enabled,model::abandon);
+                SceneNode submit=club.heiqi.uilib.ui.scene.control.SceneButton.create(runtime,()->"提交修改",()->PanelStyle.theme(runtime,PanelStyle.ActionStyle.PRIMARY,false),()->model.run(()->{
+                    inputs.requireReady();if(model.editing()==OperationKind.ADJUSTMENT)model.commit();else{Double candidate=opacityCandidate();if(candidate==null)throw new IllegalArgumentException("透明度须为 0 到 1 的有限数值");model.display(display.get(),candidate.floatValue());}
+                }));submit.bind(NodeBinding.value(()->enabled&&!inputs.composing()&&(model.editing()==OperationKind.ADJUSTMENT||opacityCandidate()!=null),SceneNode::enabled));PanelStyle.cell(actions).add(submit);
+            }
             if(!confirming&&!admin&&tab.get().equals("materials")&&problemPage)button(footer,materialsBusy?"重新查询 · 结束当前等待":"刷新扫描结果",true,()->queryMaterials(null,0));
             if(!confirming&&!admin&&tab.get().equals("materials")&&problemPage&&materials!=null&&materials.availability==ScanResults.Availability.READY&&!materialsBusy){final ScanResults.Page snapshot=materials;SceneNode nav=PanelStyle.row(footer);button(PanelStyle.cell(nav),"第一页",snapshot.cursor>0,()->queryMaterials(snapshot.artifact,0));button(PanelStyle.cell(nav),"下一页",snapshot.more,()->queryMaterials(snapshot.artifact,snapshot.nextCursor));}
             if(!confirming&&!admin&&tab.get().equals("materials")&&!problemPage){
@@ -175,8 +223,9 @@ public final class ArchitectPanel {
                     boolean enabled=model.current()&&!model.waiting()&&!snapshot.locked&&!model.detail().facts.containerLocked&&model.detail().operation==null;button(footer,"按缺额投入背包材料",enabled&&snapshot.needKnown,PanelStyle.ActionStyle.PRIMARY,()->model.autoDeposit(snapshot));SceneNode actions=PanelStyle.row(footer);button(PanelStyle.cell(actions),"投入所选背包物品",enabled&&source!=null,PanelStyle.ActionStyle.PRIMARY,()->model.deposit(snapshot,source,Long.parseLong(materialAmount.get())));button(PanelStyle.cell(actions),"取出所选库存",enabled&&stock!=null&&stock.stored>0,()->model.withdraw(snapshot,stock,Long.parseLong(materialAmount.get())));
                 }
             }
-            SceneNode query=PanelStyle.row(footer);button(PanelStyle.cell(query),"查询当前状态",true,model::query);if(model.waiting())button(PanelStyle.cell(query),"结束等待",true,model::endWaiting);return panel;
+            SceneNode query=PanelStyle.row(footer);button(PanelStyle.cell(query),"查询当前状态",true,this::refreshCurrent);if(model.waiting())button(PanelStyle.cell(query),"结束等待",true,model::endWaiting);return footer;
         }
+        private void refreshCurrent(){UUID selected=model.selected();if(selected!=null)client.retryInstancePreview(selected);model.query();}
         private void selectTab(String next){LOG.info("ui.tab panel=instance instance={} from={} to={}",model.selected(),tab.get(),next);tab.set(next);if(next.equals("materials")){if(problemPage)queryMaterials(null,0);else querySummary(null,"");}else{stopMaterialsRequest();stopSummaryRequest();}}
         private boolean inMaterialScope(){Minecraft mc=Minecraft.getMinecraft();return !disposed&&mc.theWorld==scopeWorld&&mc.thePlayer==scopePlayer&&scopePlayer.dimension==scopeDimension;}
         private void stopMaterialsRequest(){materialsVersion++;if(materialsRequest!=null){model.client.detachScanResults(materialsRequest);materialsRequest=null;}materialsBusy=false;}
@@ -234,26 +283,59 @@ public final class ArchitectPanel {
             });LOG.info("ui.materials_submit request={} instance={} artifact={} version={}",summaryRequest,instance,artifact,version);}catch(RuntimeException error){summaryRequest=null;summaryBusy=false;summaryMessage="材料查询失败，请刷新";LOG.error("ui.materials_failed instance="+instance,error);pulse.set(pulse.get()+1);}
         }
         private void summaryPage(SceneNode n,Detail detail){
-            SceneNode information=PanelStyle.card(runtime,n);text(information,"材料与库存");text(information,summaryMessage);
-            input(n,"搜索物品标识",materialSearch,false,256);button(n,"搜索材料",true,()->querySummary(null,""));
-            if(summaryBusy){text(n,"正在读取材料与背包事实…");return;}if(summary==null)return;final Materials.Page snapshot=summary;
-            if(!snapshot.needKnown)PanelStyle.text(runtime,information,"材料需求尚未确认。需求与缺料显示未知，库存为本次查询实际值。",true);
-            if(snapshot.locked)text(information,"容器只读：建造已开启或正在收尾，禁止投入与取出");
-            if(detail.operation!=null)text(information,"当前实例有编辑占用；请先结束编辑再存取");
-            if(!snapshot.persistenceProblem.isEmpty())text(information,"持久化问题："+snapshot.persistenceProblem);
-            SceneNode table=PanelStyle.card(runtime,n);materialColumns(table,"物品","需求","库存","缺料");
-            for(Materials.Row row:snapshot.rows){SceneNode card=PanelStyle.card(runtime,table);text(card,row.identity+" · damage "+row.damage+(row.hasTag?" · 含附加数据":""));PanelStyle.text(runtime,card,"标识 "+row.key.substring(0,Math.min(12,row.key.length())),true);materialColumns(card,"数量",snapshot.needKnown?Long.toString(row.need):"未确认",Long.toString(row.stored),snapshot.needKnown?Long.toString(row.missing):"未确认");button(card,row==stock?"已选择库存":"选择库存",row.stored>0,row==stock?PanelStyle.ActionStyle.PRIMARY:PanelStyle.ActionStyle.STANDARD,()->{stock=row;pulse.set(pulse.get()+1);});}
-            if(snapshot.rows.isEmpty())text(n,snapshot.needKnown?"本页没有匹配的材料或库存":"没有匹配的库存；材料需求尚未确认");
-            input(n,"存取数量（正整数）",materialAmount,true,19);
-            button(n,showSources?"收起背包来源":"选择背包物品投入",true,()->{showSources=!showSources;pulse.set(pulse.get()+1);});
-            if(source!=null)text(n,"投入来源："+source.name+" · 槽位 "+source.slot+" · 可用 "+source.available);
-            if(showSources){PanelStyle.text(runtime,n,"手动投入允许超出需求，或存放非需求物品；服务端核对当前背包并返回实际移动量。",true);for(Materials.Source item:snapshot.sources){SceneNode card=PanelStyle.card(runtime,n);text(card,item.name);PanelStyle.text(runtime,card,item.identity+" · damage "+item.damage+(item.hasTag?" · 含附加数据":""),true);text(card,"槽位 "+item.slot+" · 可用 "+item.available+" · 标识 "+item.key.substring(0,Math.min(12,item.key.length())));button(card,item==source?"已选择":"选择投入来源",true,item==source?PanelStyle.ActionStyle.PRIMARY:PanelStyle.ActionStyle.STANDARD,()->{source=item;pulse.set(pulse.get()+1);});}if(snapshot.sources.isEmpty())text(n,"本次查询没有可选择的背包物品");}
+            Owner owner=runtime.scope().child();n.own(owner);
+            SceneNode information=PanelStyle.card(runtime,n);text(information,"材料与库存");
+            text(information,"").bind(NodeBinding.value(()->read(()->summaryMessage),SceneNode::text));
+            text(information,"材料需求尚未确认。需求与缺料显示未知，库存为本次查询实际值。")
+                .bind(NodeBinding.value(()->read(()->summary!=null&&!summary.needKnown),SceneNode::visible));
+            text(information,"容器只读：建造已开启或正在收尾，禁止投入与取出")
+                .bind(NodeBinding.value(()->read(()->summary!=null&&summary.locked),SceneNode::visible));
+            text(information,"当前实例有编辑占用；请先结束编辑再存取")
+                .bind(NodeBinding.value(()->read(()->model.detail()!=null&&model.detail().operation!=null),SceneNode::visible));
+            text(information,"").bind(NodeBinding.value(()->read(()->summary==null?"":summary.persistenceProblem),SceneNode::text));
+            SceneNode searchRow=PanelStyle.row(n);input(PanelStyle.cell(searchRow,4),"搜索物品标识",materialSearch,false,256);button(PanelStyle.cell(searchRow),"搜索材料",true,()->querySummary(null,""));
+            ReadableSignal<List<Materials.Row>> rows=runtime.domain().computed(owner,()->read(()->summary==null?java.util.Collections.emptyList():summary.rows));
+            List<SceneDataTable.Column<Materials.Row,String>> columns=new ArrayList<>();
+            columns.add(materialColumn("need","需求",row->read(()->summary!=null&&summary.needKnown?Long.toString(row.need):"未确认")));
+            columns.add(materialColumn("stored","库存",row->Long.toString(row.stored)));
+            columns.add(materialColumn("missing","缺料",row->read(()->summary!=null&&summary.needKnown?Long.toString(row.missing):"未确认")));
+            columns.add(new SceneDataTable.Column<>("select",()->Size.fill(1).bounds(PanelStyle.em(runtime)*5,Integer.MAX_VALUE),()->columnLabel("库存选择"),item->{
+                SceneNode button=club.heiqi.uilib.ui.scene.control.SceneButton.create(runtime,()->read(()->stock==item.get()?"已选择":"选择"),runtime.theme(),()->{stock=item.get();pulse.set(pulse.get()+1);});
+                button.bind(NodeBinding.value(()->read(()->!summaryBusy&&item.get().stored>0),SceneNode::enabled));return button;
+            }));
+            SceneDataTable<Materials.Row,String,String> table=MinecraftItemList.create(runtime,rows,row->row.key,"item",()->"物品",
+                row->materialImage(row.identity,row.damage),row->row.identity+" · damage "+row.damage+(row.hasTag?" · 含附加数据（图标为展示样本）":""),()->columns,
+                ()->new SceneDataTable.Options().columnGap(runtime.theme().get().gap).rows(new SceneVirtualList.Options().overscan(PanelStyle.em(runtime)*6)),runtime.theme());
+            n.add(table.node());
+            text(n,"").bind(NodeBinding.value(()->read(()->summaryBusy?"正在读取材料与背包事实…":summary==null?"请刷新材料与背包":summary.rows.isEmpty()?"本页没有匹配的材料或库存":""),SceneNode::text));
+            SceneNode controls=PanelStyle.row(n);input(PanelStyle.cell(controls,2),"存取数量（正整数）",materialAmount,true,19);
+            SceneNode toggle=club.heiqi.uilib.ui.scene.control.SceneButton.create(runtime,()->read(()->showSources?"收起背包来源":"选择背包物品投入"),runtime.theme(),()->{showSources=!showSources;pulse.set(pulse.get()+1);});PanelStyle.cell(controls).add(toggle);
+            text(n,"").bind(NodeBinding.value(()->read(()->source==null?"未选择投入来源":"投入来源："+source.name+" · 槽位 "+source.slot+" · 可用 "+source.available),SceneNode::text));
+            ReadableSignal<List<Materials.Source>> sources=runtime.domain().computed(owner,()->read(()->summary==null?java.util.Collections.emptyList():summary.sources));
+            List<SceneDataTable.Column<Materials.Source,String>> sourceColumns=new ArrayList<>();
+            sourceColumns.add(materialColumn("slot","槽位",item->Integer.toString(item.slot)));
+            sourceColumns.add(materialColumn("available","可用",item->Integer.toString(item.available)));
+            sourceColumns.add(new SceneDataTable.Column<>("select",()->Size.fill(1).bounds(PanelStyle.em(runtime)*5,Integer.MAX_VALUE),()->columnLabel("投入来源"),item->club.heiqi.uilib.ui.scene.control.SceneButton.create(runtime,()->read(()->source==item.get()?"已选择":"选择"),runtime.theme(),()->{source=item.get();pulse.set(pulse.get()+1);})));
+            SceneDataTable<Materials.Source,Integer,String> sourceTable=MinecraftItemList.create(runtime,sources,item->item.slot,"item",()->"背包物品",
+                item->materialImage(item.identity,item.damage),item->item.name+" · "+item.identity+" · damage "+item.damage+(item.hasTag?" · 含附加数据（展示样本）":""),()->sourceColumns,
+                ()->new SceneDataTable.Options().columnGap(runtime.theme().get().gap),runtime.theme());
+            sourceTable.node().bind(NodeBinding.value(()->read(()->showSources),SceneNode::visible));n.add(sourceTable.node());
         }
-        private void materialColumns(SceneNode parent,String item,String need,String stored,String missing){SceneNode row=PanelStyle.row(parent);text(PanelStyle.cell(row,43),item);text(PanelStyle.cell(row,17),need);text(PanelStyle.cell(row,17),stored);text(PanelStyle.cell(row,17),missing);}
+        private SceneNode columnLabel(String value){SceneNode node=column().text(value);node.bind(NodeBinding.value(()->runtime.theme().get().textStyle,SceneNode::style));return node;}
+        private <T> SceneDataTable.Column<T,String> materialColumn(String id,String label,java.util.function.Function<T,String> value){
+            return new SceneDataTable.Column<>(id,()->Size.fill(1).bounds(PanelStyle.em(runtime)*4,Integer.MAX_VALUE),()->columnLabel(label),item->{
+                SceneNode node=columnLabel("");node.bind(NodeBinding.value(()->value.apply(item.get()),SceneNode::text));return node;
+            });
+        }
+        /** 读模型没有传输 NBT；注册名与 damage 只构造展示样本，不冒充精确材料身份。 */
+        private static ImageSource materialImage(String identity,int damage){
+            Object item=net.minecraft.item.Item.itemRegistry.getObject(identity);
+            return item instanceof net.minecraft.item.Item?new MinecraftItemSource(new net.minecraft.item.ItemStack((net.minecraft.item.Item)item,1,damage))
+                :ImageSource.parse("item:"+identity,MinecraftItemSource::parse);
+        }
         private boolean narrow(){return runtime.viewportWidth().get()<PanelStyle.em(runtime)*35;}
         private String phase(InstanceFacts f){return f.phase==InstanceFacts.Phase.ADJUSTING?"调整阶段":"已固定";}
         private void directory(SceneNode n){
-            input(n,"搜索 UUID 或维度",search,false,128);button(n,"搜索",true,()->{page.set(0);pulse.set(pulse.get()+1);});
             List<Row> rows=new ArrayList<>();String needle=search.get().toLowerCase(java.util.Locale.ROOT);for(Row row:model.client.directory().values())if((row.id+" "+row.dimension).toLowerCase(java.util.Locale.ROOT).contains(needle))rows.add(row);
             int pages=Math.max(1,(rows.size()+11)/12),index=Math.min(page.get(),pages-1);PanelStyle.pair(runtime,n,"服务器实例",rows.size()+" 个 · 第 "+(index+1)+" / "+pages+" 页");
             for(int at=index*12;at<Math.min(rows.size(),index*12+12);at++){Row row=rows.get(at);SceneNode card=PanelStyle.selectedCard(runtime,n,row.id.equals(model.selected()),!model.waiting()&&model.editing()==null,()->{LOG.info("ui.action panel=instance instance={} tab=admin action=查看详情",row.id);model.run(()->model.select(row.id));});text(card,row.type==InstanceFacts.Type.CREATIVE?"创造实例":"生存实例");PanelStyle.text(runtime,card,"实例 "+PanelStyle.shortId(row.id),true);PanelStyle.text(runtime,card,"维度 "+row.dimension+" · "+(row.phase==InstanceFacts.Phase.ADJUSTING?"调整阶段":"已固定"),true);PanelStyle.text(runtime,card,row.type==InstanceFacts.Type.CREATIVE?"创造实例":"生存实例",true);PanelStyle.text(runtime,card,row.id.equals(model.selected())?"已选择 · 右侧查看详情":"选择查看详情",true);}
@@ -293,39 +375,52 @@ public final class ArchitectPanel {
             text(PanelStyle.card(runtime,n),d.facts.phase==InstanceFacts.Phase.ADJUSTING?"进入编辑后可试调锚点与方向。":"内容与变换已固定，无法继续调整。");button(n,"开始调整",model.current()&&!model.waiting()&&d.operation==null&&d.facts.phase==InstanceFacts.Phase.ADJUSTING,PanelStyle.ActionStyle.PRIMARY,()->model.begin(OperationKind.ADJUSTMENT));
         }
         private void displayPage(SceneNode n,Detail d){
-            if(model.editing()==OperationKind.DISPLAY){showDisplay(n);return;}text(PanelStyle.card(runtime,n),"显示设置只影响本实例的展示。");button(n,"编辑显示",model.current()&&!model.waiting()&&d.operation==null,PanelStyle.ActionStyle.PRIMARY,()->{opacity.set(Float.toString(d.facts.opacity));display.set(d.facts.display);model.begin(OperationKind.DISPLAY);});
+            if(model.editing()==OperationKind.DISPLAY){showDisplay(n);return;}
+            text(PanelStyle.card(runtime,n),"显示设置只影响本实例的展示。");
+            button(n,"编辑显示",model.current()&&!model.waiting()&&d.operation==null,PanelStyle.ActionStyle.PRIMARY,()->{acceptedOpacity.set((double)d.facts.opacity);opacity.set(Float.toString(d.facts.opacity));display.set(d.facts.display);model.begin(OperationKind.DISPLAY);});
         }
         private void confirmationText(SceneNode n){if(!model.confirmation().isEmpty()){SceneNode warning=column().padding(10);n.add(warning);PanelStyle.surface(runtime,warning,PanelStyle.Surface.OVERLAY);text(warning,admin?"确认删除实例？":"确认当前操作？");text(warning,model.confirmation());}}
         private void confirmation(SceneNode n){
-            String confirmation=model.confirmation();if(!confirmation.isEmpty()){SceneNode actions=PanelStyle.row(n);button(PanelStyle.cell(actions),"返回",true,model::dismissConfirmation);button(PanelStyle.cell(actions),model.confirmationLabel(),true,model.dangerousConfirmation()?PanelStyle.ActionStyle.DANGER:PanelStyle.ActionStyle.PRIMARY,model::confirm);}
+            if(!model.confirmation().isEmpty()){SceneNode actions=PanelStyle.row(n);button(PanelStyle.cell(actions),"返回",true,model::dismissConfirmation);button(PanelStyle.cell(actions),model.confirmationLabel(),true,model.dangerousConfirmation()?PanelStyle.ActionStyle.DANGER:PanelStyle.ActionStyle.PRIMARY,model::confirm);}
         }
         private void adjust(SceneNode n){
-            boolean enabled=model.qualified()&&!model.waiting();SceneNode trial=PanelStyle.card(runtime,n);text(trial,"本次试调 · "+model.intentCount()+" 步");PanelStyle.pair(runtime,trial,"锚点",InstancePanelController.position(model.trial()));text(trial,"方向 "+Arrays.toString(model.trial().basis()));
+            boolean enabled=model.qualified()&&!model.waiting();SceneNode trial=PanelStyle.card(runtime,n);
+            text(trial,"").bind(NodeBinding.value(()->read(()->"本次试调 · "+model.intentCount()+" 步"),SceneNode::text));
+            text(trial,"").bind(NodeBinding.value(()->read(()->model.trial()==null?"":"锚点 "+InstancePanelController.position(model.trial())),SceneNode::text));
+            text(trial,"").bind(NodeBinding.value(()->read(()->model.trial()==null?"":"方向 "+Arrays.toString(model.trial().basis())),SceneNode::text));
             SceneNode position=PanelStyle.card(runtime,n);text(position,"移动到 · 世界锚点");
             SceneNode anchor=PanelStyle.row(position);input(PanelStyle.cell(anchor),"X",anchorX,true,20);input(PanelStyle.cell(anchor),"Y",anchorY,true,20);input(PanelStyle.cell(anchor),"Z",anchorZ,true,20);
             button(position,"移动到",enabled,()->model.append(Adjustment.move(Long.parseLong(anchorX.get()),Long.parseLong(anchorY.get()),Long.parseLong(anchorZ.get()))));
             PanelStyle.text(runtime,position,"指定锚点的世界位置，独立于下方位移参照系；提交前仅本人预览。",true);
-            SceneNode move=PanelStyle.card(runtime,n);text(move,"位移 · 平移参照系");SceneNode frames=PanelStyle.row(move);for(SpatialTransform.Frame value:SpatialTransform.Frame.values())button(PanelStyle.cell(frames),value==SpatialTransform.Frame.WORLD?"世界":"蓝图局部",enabled,frame.get()==value?PanelStyle.ActionStyle.PRIMARY:PanelStyle.ActionStyle.STANDARD,()->{frame.set(value);pulse.set(pulse.get()+1);});
+            SceneNode move=PanelStyle.card(runtime,n);text(move,"位移 · 平移参照系");SceneNode frames=PanelStyle.row(move);
+            for(SpatialTransform.Frame value:SpatialTransform.Frame.values()){
+                SceneNode choice=club.heiqi.uilib.ui.scene.control.SceneButton.create(runtime,()->value==SpatialTransform.Frame.WORLD?"世界":"蓝图局部",()->PanelStyle.theme(runtime,frame.get()==value?PanelStyle.ActionStyle.PRIMARY:PanelStyle.ActionStyle.STANDARD,false),()->frame.set(value));
+                choice.enabled(enabled);PanelStyle.cell(frames).add(choice);
+            }
             SceneNode xyz=PanelStyle.row(move);input(PanelStyle.cell(xyz),"X",dx,true,20);input(PanelStyle.cell(xyz),"Y",dy,true,20);input(PanelStyle.cell(xyz),"Z",dz,true,20);
             button(move,"加入平移",enabled,()->model.append(Adjustment.translate(Long.parseLong(dx.get()),Long.parseLong(dy.get()),Long.parseLong(dz.get()),frame.get())));
             SceneNode rotation=PanelStyle.card(runtime,n);text(rotation,"旋转 · 绕选定轴每次 90°");for(SpatialTransform.Axis axis:SpatialTransform.Axis.values()){SceneNode row=PanelStyle.row(rotation);text(PanelStyle.cell(row,20),axis.toString());button(PanelStyle.cell(row,38),"↻ +90°",enabled,()->model.append(Adjustment.rotate(axis,1,frame.get())));button(PanelStyle.cell(row,38),"↺ −90°",enabled,()->model.append(Adjustment.rotate(axis,-1,frame.get())));}
             SceneNode mirror=PanelStyle.card(runtime,n);text(mirror,"镜像 · 参照平面");SceneNode axes=PanelStyle.row(mirror);for(SpatialTransform.Axis axis:SpatialTransform.Axis.values())button(PanelStyle.cell(axes),axis==SpatialTransform.Axis.X?"YZ":axis==SpatialTransform.Axis.Y?"XZ":"XY",enabled,()->model.append(Adjustment.mirror(axis,frame.get())));button(n,"重置本次试调",enabled,()->{model.resetTrial();fillAnchorInputs(model.trial());});
         }
         private void showDisplay(SceneNode n){
-            boolean enabled=model.qualified()&&!model.waiting();SceneNode modes=PanelStyle.card(runtime,n);text(modes,"渲染模式");for(InstanceFacts.Display mode:InstanceFacts.Display.values()){SceneNode option=PanelStyle.card(runtime,modes);button(option,mode==InstanceFacts.Display.TERRAIN?"地形":"逐方块",enabled,display.get()==mode?PanelStyle.ActionStyle.PRIMARY:PanelStyle.ActionStyle.STANDARD,()->{display.set(mode);changed();});PanelStyle.text(runtime,option,mode==InstanceFacts.Display.TERRAIN?"剔除内部不可见面，显示完整目标。":"取消相邻面剔除，扫描后隐藏已完成内容。",true);}
+            SceneNode modes=PanelStyle.card(runtime,n);text(modes,"渲染模式");
+            for(InstanceFacts.Display mode:InstanceFacts.Display.values()){
+                SceneNode option=PanelStyle.card(runtime,modes);
+                SceneNode button=club.heiqi.uilib.ui.scene.control.SceneButton.create(runtime,()->mode==InstanceFacts.Display.TERRAIN?"地形":"逐方块",()->PanelStyle.theme(runtime,display.get()==mode?PanelStyle.ActionStyle.PRIMARY:PanelStyle.ActionStyle.STANDARD,false),()->model.run(()->{display.set(mode);syncPreview();}));
+                button.bind(NodeBinding.value(()->read(()->model.qualified()&&!model.waiting()),SceneNode::enabled));option.add(button);
+                PanelStyle.text(runtime,option,mode==InstanceFacts.Display.TERRAIN?"剔除内部不可见面，显示完整目标。":"取消相邻面剔除，按服务端完成事实隐藏已完成内容。",true);
+            }
             SceneNode alpha=PanelStyle.card(runtime,n);SceneNode percent=text(alpha,"透明度");
-            percent.bind(NodeBinding.value(opacity,(node,value)->{try{node.text("透明度 · "+Math.round(Float.parseFloat(value)*100)+"%");}catch(NumberFormatException ignored){node.text("透明度 · 等待有效数值");}}));
-            int width=PanelStyle.panelWidth(runtime,100,30)-64;
-            if(width>=200)alpha.add(SceneSlider.create(runtime,()->new SceneSlider.Model(0,1,.01,opacityValue(),enabled),value->{opacity.set(Double.toString(value));syncPreview();},value->{opacity.set(Double.toString(value));syncPreview();},runtime.theme()));
-            else input(alpha,"透明度（0 到 1）",opacity,true,16);PanelStyle.text(runtime,n,"仅调整本实例显示，不改变世界内容。",true);
-
+            percent.bind(NodeBinding.value(()->{Double candidate=opacityCandidate();return candidate==null?"透明度 · 请输入 0 到 1 的有限数值":"透明度 · "+Math.round(candidate*100)+"%";},SceneNode::text));
+            alpha.add(SceneSlider.create(runtime,()->new SceneSlider.Model(0,1,.01,acceptedOpacity.get(),read(()->model.qualified()&&!model.waiting())),this::setOpacity,this::setOpacity,runtime.theme()));
+            input(alpha,"透明度（0 到 1）",opacity,true,16);PanelStyle.text(runtime,n,"仅调整本实例显示，不改变世界内容。",true);
         }
-        private double opacityValue(){try{return Double.parseDouble(opacity.get());}catch(NumberFormatException ignored){return model.detail().facts.opacity;}}
+        private void setOpacity(double value){acceptedOpacity.set(value);opacity.set(Double.toString(value));syncPreview();}
+        /** 文本可暂时非法；滑块与预览只消费已确认有限值，提交仍重新校验当前文本。 */
+        private Double opacityCandidate(){try{double value=Double.parseDouble(opacity.get());return Double.isFinite(value)&&value>=0&&value<=1?value:null;}catch(NumberFormatException ignored){return null;}}
         @Override public void close(){
             if(disposed)return;disposed=true;LOG.info("ui.close panel=instance admin={} instance={} tab={}",admin,model.selected(),tab.get());
-            try{stopMaterialsRequest();stopSummaryRequest();model.close();}finally{
-                hidePreview();
-            }
+            try{stopMaterialsRequest();stopSummaryRequest();model.close();}finally{hidePreview();}
         }
     }
     private static String scanLabel(InstanceFacts.Scan state){

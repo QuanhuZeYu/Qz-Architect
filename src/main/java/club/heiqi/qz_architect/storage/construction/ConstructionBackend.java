@@ -35,6 +35,7 @@ public final class ConstructionBackend implements BuildJob.Backend {
         else try(ScanLedger.Reader reader=new ScanLedger.Reader(artifact)){if(!reader.complete||!reader.instance.equals(facts.id)||!reader.content.equals(facts.content)||facts.scan==InstanceFacts.Scan.COMPLETE&&reader.rows!=facts.discoveredRows||reader.dimension!=facts.dimension||reader.type!=facts.type||reader.sizeX!=facts.sizeX||reader.sizeY!=facts.sizeY||reader.sizeZ!=facts.sizeZ||!java.util.Arrays.equals(reader.transform.basis(),facts.transform.basis()))throw new IOException("恢复账本不匹配");ScanLedger.Row row;while((row=reader.next())!=null){}rows=reader.rows;cells=reader.bodyCells;counts=reader.counts.clone();boundary=java.nio.file.Files.size(artifact);}
     }
     @Override public List<ScanJob.Target> nextScan(int maximum)throws IOException{return ledger.next(maximum);}
+    @Override public ScanJob.Prepared prepareScan(List<ScanJob.Target> targets,long available,long cellBytes)throws IOException{active();return ScanPreparation.prepare(body,targets,available,cellBytes);}
     @Override public BuildJob.Segment append(List<ScanJob.Actual> actual,long heldBytes)throws IOException{
         try{ledger.append(actual);}finally{actual.clear();budget.release(heldBytes);}return published();
     }
@@ -45,7 +46,27 @@ public final class ConstructionBackend implements BuildJob.Backend {
         return new BuildJob.Segment(published,rows,boundary,publishedOrdinal==rows,cells,counts);
     }
     private BuildJob.Work work(long ordinal,ScanLedger.Row row)throws IOException{
-        long minimum=row.part.equals("body")?body.recordMemoryBytes(row.target.ref):512;if(minimum>budget.limit())throw new IOException("单条恢复内容超过共享快照额度");long reserved=budget.acquire(owner,minimum);if(reserved==0)return null;try{ContentRecord target=row.part.equals("body")?body.record(row.target.ref):null;ScanJob.Capability capability=target!=null?registry.find(target.contract):null;budget.release(reserved-minimum);return new BuildJob.Work(ordinal,row.target,target,row.part,row.result,capability instanceof ConstructionCapability?(ConstructionCapability)capability:null,minimum);}catch(IOException|RuntimeException e){budget.release(reserved);throw e;}
+        long minimum=row.part.equals("body")?body.recordMemoryBytes(row.target.ref):512;
+        long reserved=budget.acquire(owner,minimum);if(reserved==0)return null;
+        try{
+            ContentRecord outer=null;
+            if(row.part.equals("body")){
+                outer=body.record(row.target.ref);
+                if(outer.ref.partition.equals(ContentRecord.COMPOSITE)){
+                    club.heiqi.qz_architect.core.content.SemanticValue parts=outer.value.propertyValues().get("parts");
+                    if(parts!=null&&parts.type==club.heiqi.qz_architect.core.content.SemanticValue.Type.LIST&&parts.list().size()<=club.heiqi.qz_architect.core.construction.ConstructionTargets.MAX_MEMBERS){
+                        for(club.heiqi.qz_architect.core.content.SemanticValue part:parts.list())minimum=Math.addExact(minimum,body.recordMemoryBytes(club.heiqi.qz_architect.core.content.RecordRefs.read(part.propertyValues().get("content"))));
+                    }
+                }
+                if(minimum>reserved){
+                    // 等待整个组所需额度，不能持有半份额度再等待余量造成多作业互锁。
+                    budget.release(reserved);reserved=0;reserved=budget.acquire(owner,minimum);if(reserved==0)return null;
+                }
+            }
+            ScanJob.Target position=row.part.equals("body")?club.heiqi.qz_architect.core.construction.ConstructionTargets.resolve(body,row.target,outer):row.target;
+            ContentRecord target=row.part.equals("body")?(position.content==null?outer:position.content):null;ScanJob.Capability capability=target!=null&&target.ref.partition.equals(ContentRecord.ENTRY)?registry.find(target.contract):null;
+            budget.release(reserved-minimum);return new BuildJob.Work(ordinal,position,target,row.part,row.result,capability instanceof ConstructionCapability?(ConstructionCapability)capability:null,minimum);
+        }catch(IOException|RuntimeException e){budget.release(reserved);throw e;}
     }
     @Override public Path finishScan()throws IOException{artifact=ledger.finish();return artifact;}
     @Override public BuildJob.Segment unfinished(RoundProgress.Snapshot progress,int maximum)throws IOException{
@@ -61,7 +82,7 @@ public final class ConstructionBackend implements BuildJob.Backend {
         IOException failed=null;try{if(ordered!=null)ordered.close();}catch(IOException e){failed=e;}finally{ordered=null;}try{if(remaining!=null)remaining.close();}catch(IOException e){if(failed==null)failed=e;else failed.addSuppressed(e);}finally{remaining=null;deferred=null;}
         try{if(body!=null)body.close();}catch(IOException e){if(failed==null)failed=e;else failed.addSuppressed(e);}finally{body=null;}
         if(ledger!=null&&artifact==null)try{ledger.abort();}catch(IOException e){if(failed==null)failed=e;else failed.addSuppressed(e);}
-        if(discard&&artifact!=null)try{java.nio.file.Files.deleteIfExists(artifact);artifact=null;}catch(IOException e){if(failed==null)failed=e;else failed.addSuppressed(e);}
+        if(discard&&artifact!=null)try{try{PreviewCompletionIndex.delete(artifact);}finally{java.nio.file.Files.deleteIfExists(artifact);}artifact=null;}catch(IOException e){if(failed==null)failed=e;else failed.addSuppressed(e);}
         if(failed!=null)throw failed;
     }
 }

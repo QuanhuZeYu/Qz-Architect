@@ -34,6 +34,9 @@ import club.heiqi.qz_architect.platform.forge.instance.ForgeInstanceService;
 /** Netty仅解码并交宿主。common接收器无客户端类型，ClientProxy注入真实客户端端点。 */
 public final class InstanceNetwork {
     public interface ResultsHandler {void query(Request request,AtomicBoolean active,Consumer<ScanResults.Page> reply);}
+    public interface PreviewHandler {void query(Request request,AtomicBoolean active,Consumer<club.heiqi.qz_architect.core.instance.PreviewCompletions.Page> reply);}
+    private PreviewHandler previews;
+    public void previewHandler(PreviewHandler handler){previews=Objects.requireNonNull(handler);}
     private ResultsHandler results;
     public void scanResultsHandler(ResultsHandler handler){results=Objects.requireNonNull(handler);}
     private final SimpleNetworkWrapper channel;
@@ -44,6 +47,8 @@ public final class InstanceNetwork {
     private final Map<EntityPlayerMP,Binding> bindings=new IdentityHashMap<>();
     private static final class Binding {
         final ForgeInstanceService service;final UUID epoch;long sequence;UUID resultsRequest,autoRequest;AtomicBoolean resultsActive,autoActive;
+        UUID previewRequest;AtomicBoolean previewActive;
+        void cancelPreview(){if(previewActive!=null)previewActive.set(false);previewActive=null;previewRequest=null;}
         void cancelResults(){if(resultsActive!=null)resultsActive.set(false);resultsActive=null;resultsRequest=null;}
         Binding(ForgeInstanceService service,UUID epoch){this.service=service;this.epoch=epoch;}
     }
@@ -56,7 +61,7 @@ public final class InstanceNetwork {
     public void clientReceiver(Consumer<Reply> receiver){clientReceiver=Objects.requireNonNull(receiver);}
     public void sendRequest(Request request){channel.sendToServer(new ClientPacket(request));}
     /** 宿主logout接入；旧player不得影响同UUID新连接。 */
-    public void disconnected(EntityPlayerMP player){Binding binding=bindings.remove(player);if(binding!=null)binding.cancelResults();}
+    public void disconnected(EntityPlayerMP player){Binding binding=bindings.remove(player);if(binding!=null){binding.cancelResults();binding.cancelPreview();}}
     /** 宿主onChanged接入。目录全同步只含轻量事实，详情由观察端按需查询。 */
     public void changed(UUID id){
         ForgeInstanceService service=current.get();if(service==null||!service.ready())return;
@@ -65,12 +70,12 @@ public final class InstanceNetwork {
         Iterator<Map.Entry<EntityPlayerMP,Binding>> iterator=bindings.entrySet().iterator();
         while(iterator.hasNext()){
             Map.Entry<EntityPlayerMP,Binding> e=iterator.next();
-            if(e.getValue().service!=service||!open(e.getKey())){e.getValue().cancelResults();iterator.remove();continue;}
+            if(e.getValue().service!=service||!open(e.getKey())){e.getValue().cancelResults();e.getValue().cancelPreview();iterator.remove();continue;}
             try{directory(e.getKey(),e.getValue(),null,version,id,rows);}catch(RuntimeException failure){logSend(failure);}
         }
     }
     /** 服务端停止时由宿主清理握手；已排队请求仍检查current及ready。 */
-    public void serverStopped(){for(Binding binding:bindings.values())binding.cancelResults();bindings.clear();}
+    public void serverStopped(){for(Binding binding:bindings.values()){binding.cancelResults();binding.cancelPreview();}bindings.clear();}
     private static boolean open(EntityPlayerMP player){return player.playerNetServerHandler!=null&&player.playerNetServerHandler.netManager.isChannelOpen();}
     private static List<Row> rows(ForgeInstanceService service){
         List<Row> rows=new ArrayList<>();for(InstanceDirectory.Entry entry:service.directory()){
@@ -88,7 +93,7 @@ public final class InstanceNetwork {
             send(player,new Reply(Kind.ERROR,r.epoch,r.request,0,null,null,null,null,null,submitted.status()));return;
         }
         if(r.action==Action.HELLO){
-            InstanceDirectory.Actor actor=submitted.actor(player);Binding binding=new Binding(submitted,actor.connection);Binding previous=bindings.put(player,binding);if(previous!=null)previous.cancelResults();
+            InstanceDirectory.Actor actor=submitted.actor(player);Binding binding=new Binding(submitted,actor.connection);Binding previous=bindings.put(player,binding);if(previous!=null){previous.cancelResults();previous.cancelPreview();}
             try{
                 send(player,new Reply(Kind.WELCOME,binding.epoch,r.request,submitted.version(),null,null,null,null,null,null));
                 directory(player,binding,null,submitted.version(),null,rows(submitted));
@@ -100,6 +105,16 @@ public final class InstanceNetwork {
         if(!actor.connection.equals(binding.epoch)){bindings.remove(player);return;}
         try{
             switch(r.action){
+                case CANCEL_PREVIEW_COMPLETIONS:if(r.operation.equals(binding.previewRequest))binding.cancelPreview();return;
+                case PREVIEW_COMPLETIONS:
+                    // 一连接一个独立局部槽，不抢占面板的扫描/材料读取；取消、断线和握手全部退休。
+                    if(binding.previewActive!=null)throw new IllegalStateException("局部完成读取正在进行");
+                    if(previews==null)throw new IllegalStateException("局部完成读取尚未装配");
+                    AtomicBoolean previewActive=new AtomicBoolean(true);binding.previewActive=previewActive;binding.previewRequest=r.request;
+                    try{previews.query(r,previewActive,page->{
+                        if(!live(player,binding)||binding.previewActive!=previewActive||!previewActive.get()||!submitted.actor(player).connection.equals(binding.epoch))return;
+                        binding.cancelPreview();Reply previewReply=new Reply(Kind.PREVIEW_COMPLETIONS,binding.epoch,r.request,submitted.version(),null,null,null,null,null,null);previewReply.previewCompletions=page;send(player,previewReply);
+                    });}catch(RuntimeException failure){binding.cancelPreview();throw failure;}return;
                 case CANCEL_RESULTS:
                     if(r.operation.equals(binding.resultsRequest)){binding.cancelResults();club.heiqi.qz_architect.platform.forge.ServerRuntime.LOG.info("scan_results detach request={} connection={}",r.operation,binding.epoch);}return;
                 case MATERIALS:

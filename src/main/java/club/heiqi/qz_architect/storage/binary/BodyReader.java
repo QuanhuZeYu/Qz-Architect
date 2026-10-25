@@ -96,9 +96,15 @@ public final class BodyReader implements ContentReader {
     }
     /** 解码前读取正式帧声明，调用者可先预留共享快照额度；保守涵盖解压与独立语义值。 */
     public long recordMemoryBytes(RecordRef ref)throws IOException{
-        if(!ref.partition.equals(ContentRecord.ENTRY))throw new IOException("主体内存声明只接受entry记录");long id=ref.id;if(id<0||id>=recordCount)throw new IOException("悬空记录引用");
+        long id=ref.id;if(id<0||id>=recordCount)throw new IOException("悬空记录引用");
         DataInputStream index=input(recordIndex+id*BodyWriter.RECORD_INDEX_SIZE,BodyWriter.RECORD_INDEX_SIZE);long offset=index.readLong();int length=index.readInt();
-        if(length<9||length>ValueCodec.MAX_BYTES+9||offset<headerSize||offset>recordIndex-length)throw new IOException("记录帧范围无效");DataInputStream header=input(offset,9);header.readByte();int raw=header.readInt(),stored=header.readInt();if(raw<0||raw>ValueCodec.MAX_BYTES||stored!=length-9)throw new IOException("记录帧声明无效");return Math.addExact(1024L,Math.multiplyExact(raw,16L));
+        if(length<9||length>ValueCodec.MAX_BYTES+9||offset<headerSize||offset>recordIndex-length)throw new IOException("记录帧范围无效");
+        DataInputStream header=input(offset,9);
+        // 与frame/BodyWriter.frame保持raw(int)、stored(int)、encoding(byte)顺序；
+        // 旧byte/int/int把长度首字节当编码，移位后的长度会让施工工作段在预算预检时被错误拒绝。
+        int raw=header.readInt(),stored=header.readInt(),encoding=header.readUnsignedByte();
+        if(raw<0||raw>ValueCodec.MAX_BYTES||stored!=length-9||encoding>1||encoding==0&&raw!=stored)throw new IOException("记录帧声明无效");
+        return Math.addExact(1024L,Math.multiplyExact(raw,16L));
     }
     private ContentRecord record(long id) throws IOException {
         if (id < 0 || id >= recordCount) throw new IOException("悬空记录引用：" + id);
@@ -169,7 +175,8 @@ public final class BodyReader implements ContentReader {
         DataInputStream index = input(pageIndex + ordinal * BodyWriter.PAGE_INDEX_SIZE, BodyWriter.PAGE_INDEX_SIZE);
         return new Page(index.readLong(), index.readLong(), index.readLong(), index.readLong(), index.readInt());
     }
-    private RecordRef[] cells(Page page) throws IOException {
+    private RecordRef[] cells(Page page) throws IOException {return cells(page,true);}
+    private RecordRef[] cells(Page page,boolean resolve) throws IOException {
         final int count;
         try { count = BodyWriter.cellCount(page.x, page.y, page.z, sx, sy, sz); }
         catch (IllegalArgumentException e) { throw new IOException("非法页坐标", e); }
@@ -179,7 +186,7 @@ public final class BodyReader implements ContentReader {
         RecordRef[] palette = new RecordRef[paletteSize];
         for (int i = 0; i < paletteSize; i++) {
             palette[i] = readRef(data);
-            if (!record(palette[i].id).ref.equals(palette[i])) throw new IOException("引用目标分区不匹配");
+            if (palette[i].id<0||palette[i].id>=recordCount||resolve&&!record(palette[i].id).ref.equals(palette[i])) throw new IOException("引用目标分区不匹配");
         }
         RecordRef[] cells = new RecordRef[count];
         int ny=(int)Math.min(BodyWriter.PAGE_SIZE,sy-page.y*BodyWriter.PAGE_SIZE),nz=(int)Math.min(BodyWriter.PAGE_SIZE,sz-page.z*BodyWriter.PAGE_SIZE);
@@ -187,7 +194,7 @@ public final class BodyReader implements ContentReader {
             int local = paletteSize == 1 ? 0 : data.readUnsignedShort();
             if (local >= paletteSize) throw new IOException("页内编号越界");
             cells[i] = palette[local];
-            if (cells[i].partition.equals(ContentRecord.COMPOSITE)) {
+            if (resolve&&cells[i].partition.equals(ContentRecord.COMPOSITE)) {
                 long x=page.x*BodyWriter.PAGE_SIZE+i/(ny*nz),y=page.y*BodyWriter.PAGE_SIZE+(i/nz)%ny,z=page.z*BodyWriter.PAGE_SIZE+i%nz;
                 boolean actual=false;
                 for (club.heiqi.qz_architect.core.content.SemanticValue part:field(record(cells[i]).value,"parts",club.heiqi.qz_architect.core.content.SemanticValue.Type.LIST).list()) {
@@ -211,6 +218,18 @@ public final class BodyReader implements ContentReader {
             if (compare < 0) low = middle + 1; else high = middle - 1;
         }
         throw new IOException("空间目录缺页");
+    }
+    public interface CellRefConsumer {void accept(long x,long y,long z,RecordRef ref)throws IOException;}
+    /** 已完整验证身份的卡片用于候选枚举；此处仅解页引用，不提前解码主体或组合成员。 */
+    public void readCellRefs(long minX,long minY,long minZ,long maxX,long maxY,long maxZ,CellRefConsumer receiver)throws IOException {
+        if(minX<0||minY<0||minZ<0||maxX>=sx||maxY>=sy||maxZ>=sz||maxX<minX||maxY<minY||maxZ<minZ)throw new IllegalArgumentException("查询范围越界");
+        for(long px=minX/BodyWriter.PAGE_SIZE;px<=maxX/BodyWriter.PAGE_SIZE;px++)for(long py=minY/BodyWriter.PAGE_SIZE;py<=maxY/BodyWriter.PAGE_SIZE;py++)for(long pz=minZ/BodyWriter.PAGE_SIZE;pz<=maxZ/BodyWriter.PAGE_SIZE;pz++){
+            Page page=find(px,py,pz);RecordRef[] refs=cells(page,false);int index=0;
+            long bx=px*BodyWriter.PAGE_SIZE,by=py*BodyWriter.PAGE_SIZE,bz=pz*BodyWriter.PAGE_SIZE;
+            for(long x=bx;x<bx+Math.min(BodyWriter.PAGE_SIZE,sx-bx);x++)for(long y=by;y<by+Math.min(BodyWriter.PAGE_SIZE,sy-by);y++)for(long z=bz;z<bz+Math.min(BodyWriter.PAGE_SIZE,sz-bz);z++){
+                RecordRef ref=refs[index++];if(x>=minX&&x<=maxX&&y>=minY&&y<=maxY&&z>=minZ&&z<=maxZ)receiver.accept(x,y,z,ref);
+            }
+        }
     }
     @Override public void readCells(long minX, long minY, long minZ, long maxX, long maxY, long maxZ, CellConsumer receiver) throws IOException {
         if (minX < 0 || minY < 0 || minZ < 0 || maxX >= sx || maxY >= sy || maxZ >= sz || maxX < minX || maxY < minY || maxZ < minZ)

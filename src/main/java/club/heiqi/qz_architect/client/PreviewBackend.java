@@ -16,9 +16,7 @@ import net.minecraft.util.IIcon;
 import org.lwjgl.opengl.GL11;
 import org.lwjgl.opengl.GL13;
 import org.lwjgl.opengl.GL14;
-import org.lwjgl.BufferUtils;
 import org.lwjgl.opengl.GL20;
-import java.nio.FloatBuffer;
 import club.heiqi.qz_architect.content.vanilla.VanillaContracts;
 import club.heiqi.qz_architect.core.content.ContentRecord;
 import club.heiqi.qz_architect.core.space.SpatialTransform;
@@ -76,19 +74,18 @@ public final class PreviewBackend {
                 if(session.mode==PreviewSession.Mode.TERRAIN&&covered(cell,vertices))continue;
                 for(int i=0;i<4;i++){vertices[i*3]+=cell.x;vertices[i*3+1]+=cell.y;vertices[i*3+2]+=cell.z;}
                 float[] uv=icon==null?null:new float[]{icon.getMinU(),icon.getMaxV(),icon.getMinU(),icon.getMinV(),icon.getMaxU(),icon.getMinV(),icon.getMaxU(),icon.getMaxV()};
-                faces.add(new Face(vertices,uv,icon==null));
+                faces.add(new Face(vertices,uv,icon==null,new PreviewPart.Key(cell.x,cell.y,cell.z),null));
             }
         }
         private void entity(PreviewPart.EntityMark entity){
             String key=entity.droppedItem?(entity.item==null?"item-unknown":"minecraft:item"):"entity-unknown";
             reasons.put(key,club.heiqi.qz_architect.client.appearance.EntityAppearance.reason(entity));
             // 小盒为有理由的纯外观标记，避免以不存在的图集材质冒充原版物品模型。
-            for(int side=0;side<12;side++)faces.add(new Face(club.heiqi.qz_architect.client.appearance.EntityAppearance.face(entity,side),null,true));
+            for(int side=0;side<12;side++)faces.add(new Face(club.heiqi.qz_architect.client.appearance.EntityAppearance.face(entity,side),null,true,null,entity.id));
         }
         private void cell(PreviewPart.Cell cell){
             ContentRecord record=cell.record;
             if("minecraft:air".equals(record.contract))return;
-            if(session.mode==PreviewSession.Mode.BLOCKS && session.completed.contains(new PreviewPart.Key(cell.x,cell.y,cell.z)))return;
             club.heiqi.qz_architect.client.appearance.VanillaAppearance.Model model=appearance.model(record);
             if(model!=null) {
                 if(model.reason!=null)reasons.put(record.contract,model.reason);
@@ -107,7 +104,7 @@ public final class PreviewBackend {
                 double[] vertices=new double[12];for(int i=0;i<4;i++){
                     vertices[i*3]=cell.x+VERTICES[side][i*3];vertices[i*3+1]=cell.y+VERTICES[side][i*3+1];vertices[i*3+2]=cell.z+VERTICES[side][i*3+2];}
                 float[] uv=icon==null?null:new float[]{icon.getMinU(),icon.getMaxV(),icon.getMinU(),icon.getMinV(),icon.getMaxU(),icon.getMinV(),icon.getMaxU(),icon.getMaxV()};
-                faces.add(new Face(vertices,uv,icon==null));
+                faces.add(new Face(vertices,uv,icon==null,new PreviewPart.Key(cell.x,cell.y,cell.z),null));
             }
         }
     }
@@ -120,6 +117,7 @@ public final class PreviewBackend {
             for(Mesh mesh:s.meshes.values()){
                 mesh.world(s.transform);
                 for(DrawFace draw:mesh.worldFaces){
+                    if(s.mode==PreviewSession.Mode.BLOCKS&&(draw.face.cell!=null?s.completed.contains(draw.face.cell):s.completedEntities.contains(draw.face.entity)))continue;
                     double x=draw.cx-cx,y=draw.cy-cy,z=draw.cz-cz;
                     draw.distance=x*x+y*y+z*z;draw.alpha=s.opacity;commands.add(draw);
                 }
@@ -190,31 +188,23 @@ public final class PreviewBackend {
             }
         }finally{GL11.glEnd();}
     }
-    /** 只保护本后端触碰的固定管线状态；查询和恢复都经宿主转换的 LWJGL 入口。 */
+    /** 固定管线状态由attrib栈保存；program不在该栈中，必须单独恢复。 */
     private static final class StateScope {
-        private final FloatBuffer color=BufferUtils.createFloatBuffer(16),coordinates=BufferUtils.createFloatBuffer(16);
         void run(Runnable draw){
             int matrix=GL11.glGetInteger(GL11.GL_MATRIX_MODE),unit=GL11.glGetInteger(GL13.GL_ACTIVE_TEXTURE);
-            int depthFunction=GL11.glGetInteger(GL11.GL_DEPTH_FUNC);
-            int eqRgb=GL11.glGetInteger(GL20.GL_BLEND_EQUATION_RGB),eqAlpha=GL11.glGetInteger(GL20.GL_BLEND_EQUATION_ALPHA);
-            int srcRgb=GL11.glGetInteger(GL14.GL_BLEND_SRC_RGB),dstRgb=GL11.glGetInteger(GL14.GL_BLEND_DST_RGB);
-            int srcAlpha=GL11.glGetInteger(GL14.GL_BLEND_SRC_ALPHA),dstAlpha=GL11.glGetInteger(GL14.GL_BLEND_DST_ALPHA);
-            boolean depth=GL11.glIsEnabled(GL11.GL_DEPTH_TEST),depthWrite=GL11.glGetBoolean(GL11.GL_DEPTH_WRITEMASK);
-            boolean blend=GL11.glIsEnabled(GL11.GL_BLEND),lighting=GL11.glIsEnabled(GL11.GL_LIGHTING),cull=GL11.glIsEnabled(GL11.GL_CULL_FACE),alpha=GL11.glIsEnabled(GL11.GL_ALPHA_TEST);
-            color.clear();GL11.glGetFloat(GL11.GL_CURRENT_COLOR,color);
-            GL13.glActiveTexture(GL13.GL_TEXTURE0);
-            int texture=GL11.glGetInteger(GL11.GL_TEXTURE_BINDING_2D);boolean textured=GL11.glIsEnabled(GL11.GL_TEXTURE_2D);
-            coordinates.clear();GL11.glGetFloat(GL11.GL_CURRENT_TEXTURE_COORDS,coordinates);
-            try{draw.run();}finally{
-                GL13.glActiveTexture(GL13.GL_TEXTURE0);GL11.glBindTexture(GL11.GL_TEXTURE_2D,texture);enable(GL11.GL_TEXTURE_2D,textured);
-                GL11.glTexCoord4f(coordinates.get(0),coordinates.get(1),coordinates.get(2),coordinates.get(3));
-                GL13.glActiveTexture(unit);GL20.glBlendEquationSeparate(eqRgb,eqAlpha);GL14.glBlendFuncSeparate(srcRgb,dstRgb,srcAlpha,dstAlpha);
-                enable(GL11.GL_DEPTH_TEST,depth);GL11.glDepthFunc(depthFunction);GL11.glDepthMask(depthWrite);
-                enable(GL11.GL_BLEND,blend);enable(GL11.GL_LIGHTING,lighting);enable(GL11.GL_CULL_FACE,cull);enable(GL11.GL_ALPHA_TEST,alpha);
-                GL11.glColor4f(color.get(0),color.get(1),color.get(2),color.get(3));GL11.glMatrixMode(matrix);
+            int program=GL11.glGetInteger(GL20.GL_CURRENT_PROGRAM);
+            GL11.glPushAttrib(GL11.GL_ALL_ATTRIB_BITS);
+            try{
+                GL20.glUseProgram(0);
+                // 世界lightmap不能参与自身外观回放；不读取或调用原版渲染器。
+                GL13.glActiveTexture(GL13.GL_TEXTURE1);GL11.glDisable(GL11.GL_TEXTURE_2D);
+                GL13.glActiveTexture(GL13.GL_TEXTURE0);GL11.glTexEnvi(GL11.GL_TEXTURE_ENV,GL11.GL_TEXTURE_ENV_MODE,GL11.GL_MODULATE);
+                GL11.glDisable(GL11.GL_FOG);draw.run();
+            }finally{
+                try{GL20.glUseProgram(program);}
+                finally{try{GL13.glActiveTexture(unit);GL11.glMatrixMode(matrix);}finally{GL11.glPopAttrib();}}
             }
         }
-        private static void enable(int capability,boolean enabled){if(enabled)GL11.glEnable(capability);else GL11.glDisable(capability);}
     }
     public static final class Mesh {
         final List<Face> faces;public final Map<String,String> reasons;
@@ -233,8 +223,8 @@ public final class PreviewBackend {
         }
     }
     private static final class Face {
-        final double[] vertices;final float[] uv;final boolean placeholder;
-        Face(double[] vertices,float[] uv,boolean placeholder){this.vertices=vertices;this.uv=uv;this.placeholder=placeholder;}
+        final double[] vertices;final float[] uv;final boolean placeholder;final PreviewPart.Key cell;final Long entity;
+        Face(double[] vertices,float[] uv,boolean placeholder,PreviewPart.Key cell,Long entity){this.vertices=vertices;this.uv=uv;this.placeholder=placeholder;this.cell=cell;this.entity=entity;}
     }
     private static final class DrawFace {
         final double[] vertices=new double[12];final Face face;

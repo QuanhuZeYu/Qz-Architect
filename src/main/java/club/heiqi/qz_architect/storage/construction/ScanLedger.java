@@ -42,7 +42,7 @@ public final class ScanLedger implements Backend {
     private static final int METADATA_BYTES=2*Integer.BYTES+4*Long.BYTES+32+4*Long.BYTES+2*Integer.BYTES+3*Long.BYTES+3*Integer.BYTES;
     private static final int SUMMARY_BYTES=1+6*Long.BYTES;
     private final InstanceFacts facts;private final BlueprintLibrary library;private final ContentRegistry<Capability> registry;
-    private final Path partial,complete;private RandomAccessFile out;private BodyReader reader;
+    private final Path partial,complete;private RandomAccessFile out;private BodyReader reader;private PreviewCompletionIndex.Writer previewIndex;
     private final club.heiqi.qz_architect.core.construction.ConstructionOrder order;
     private final long[] totals=new long[4];private long bodyCells,rows,summaryOffset,bx,by,bz;private int metadataCrc;private boolean exhausted;
     public ScanLedger(InstanceFacts facts,BlueprintLibrary library,Path root,ContentRegistry<Capability> registry){
@@ -70,13 +70,14 @@ public final class ScanLedger implements Backend {
         byte[] payload=bytes.toByteArray();if(payload.length!=METADATA_BYTES)throw new IOException("扫描头长度不符");
         CRC32 crc=new CRC32();crc.update(payload);metadataCrc=(int)crc.getValue();out.write(payload);out.writeInt(metadataCrc);
         summaryOffset=out.getFilePointer();writeSummary(false);
+        previewIndex=new PreviewCompletionIndex.Writer(partial,facts);
     }
     @Override public List<Target> next(int maximum) throws IOException {
         if(maximum<64)throw new IllegalArgumentException("扫描读取段需容纳4³格");
         if(exhausted)return Collections.emptyList();
         club.heiqi.qz_architect.core.construction.ConstructionOrder.Box box=order.next();if(box==null){exhausted=true;return Collections.emptyList();}
         long x=box.low[0],y=box.low[1],z=box.low[2],ex=box.high[0]+1,ey=box.high[1]+1,ez=box.high[2]+1;
-        List<Target> result=new ArrayList<>();reader.readCells(x,y,z,ex-1,ey-1,ez-1,(cx,cy,cz,record)->result.add(new Target(cx,cy,cz,record.ref)));
+        List<Target> result=new ArrayList<>();reader.readCellRefs(x,y,z,ex-1,ey-1,ez-1,(cx,cy,cz,ref)->result.add(new Target(cx,cy,cz,ref)));
         // 实体按不相交半开小段访问，不汇集全量实体或来源UUID。
         reader.readEntities(x,y,z,ex,ey,ez,entity->{
             double px=Double.longBitsToDouble(entity.value.propertyValues().get("x").bits());
@@ -88,9 +89,10 @@ public final class ScanLedger implements Backend {
         result.sort((a,b)->{long[] wa=facts.transform.cell(a.x,a.y,a.z),wb=facts.transform.cell(b.x,b.y,b.z);int axis=facts.construction.axis.ordinal();int comparison=Long.compare(wa[axis],wb[axis]);if(facts.construction.reverse)comparison=-comparison;if(comparison!=0)return comparison;for(int n=1;n<3;n++){comparison=Long.compare(wa[(axis+n)%3],wb[(axis+n)%3]);if(comparison!=0)return comparison;}return 0;});
         return result;
     }
+    @Override public club.heiqi.qz_architect.core.construction.ScanJob.Prepared prepare(List<Target> targets,long available,long cellBytes)throws IOException {return ScanPreparation.prepare(reader,targets,available,cellBytes);}
     @Override public void append(List<Actual> actual) throws IOException {
         for(Actual value:actual){
-            ContentRecord record=reader.record(value.target.ref);Capability capability=record.ref.partition.equals(ContentRecord.ENTRY)?registry.find(record.contract):null;
+            ContentRecord record=value.target.content==null?reader.record(value.target.ref):value.target.content;Capability capability=record.ref.partition.equals(ContentRecord.ENTRY)?registry.find(record.contract):null;
             Result result=capability==null?Result.of(Status.UNSUPPORTED,"主体契约或来源资料尚无建造解释能力"):
                 capability.compare(record,value,facts.type);
             write(new Row(value.target,"body",result,value.identity,value.metadata,value.tileEntity,Double.NaN,Double.NaN,Double.NaN));
@@ -108,7 +110,8 @@ public final class ScanLedger implements Backend {
         data.writeBoolean(row.result.material!=null);if(row.result.material!=null){ValueCodec.writeText(data,row.result.material.identity);data.writeInt(row.result.material.damage);data.writeLong(row.result.material.count);}
         ValueCodec.writeText(data,row.result.reason);data.flush();byte[] payload=bytes.toByteArray();
         if(payload.length>MAX_ROW)throw new IOException("扫描结果行超限");CRC32 crc=new CRC32();crc.update(payload);
-        out.writeInt(payload.length);out.write(payload);out.writeInt((int)crc.getValue());
+        long rowOffset=out.getFilePointer();out.writeInt(payload.length);out.write(payload);out.writeInt((int)crc.getValue());
+        previewIndex.append(rows,rowOffset,row.target.x,row.target.y,row.target.z,row.part,row.target.ref);
         rows=Math.incrementExact(rows);int status=row.result.status.ordinal();totals[status]=Math.incrementExact(totals[status]);
     }
     @Override public long[] counts(){return totals.clone();}
@@ -130,9 +133,12 @@ public final class ScanLedger implements Backend {
         CRC32 crc=new CRC32();for(int shift=24;shift>=0;shift-=8)crc.update(metadataCrc>>>shift);crc.update(payload);return (int)crc.getValue();
     }
     @Override public void abort() throws IOException {
-        try{closeResources();}finally{try{Files.deleteIfExists(partial);}finally{Files.deleteIfExists(complete);}}
+        try{closeResources();}finally{try{PreviewCompletionIndex.delete(partial);}finally{try{Files.deleteIfExists(partial);}finally{Files.deleteIfExists(complete);}}}
     }
-    private void closeResources() throws IOException {try{if(reader!=null)reader.close();}finally{reader=null;if(out!=null){try{out.close();}finally{out=null;}}}}
+    private void closeResources() throws IOException {
+        try{if(previewIndex!=null)previewIndex.close();}finally{previewIndex=null;
+            try{if(reader!=null)reader.close();}finally{reader=null;if(out!=null){try{out.close();}finally{out=null;}}}}
+    }
     private static void uuid(DataOutput out,UUID id)throws IOException{out.writeLong(id.getMostSignificantBits());out.writeLong(id.getLeastSignificantBits());}
     public static final class Row {
         public final Target target;public final String part,actualIdentity;public final Result result;public final int metadata;public final boolean tileEntity;public final double entityX,entityY,entityZ;

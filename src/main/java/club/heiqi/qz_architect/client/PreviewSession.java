@@ -25,19 +25,40 @@ public final class PreviewSession {
     final Set<PreviewPart.Key> pending=new HashSet<>();
     final Set<PreviewPart.Key> completed=new HashSet<>();
     final Set<String> reportedReasons=new HashSet<>();
+    final Set<Long> completedEntities=new HashSet<>();
+    final Set<PreviewPart.Key> completionReady=new HashSet<>(),completionFailed=new HashSet<>();
+    final Map<PreviewPart.Key,java.util.List<club.heiqi.qz_architect.core.instance.PreviewCompletions.Row>> completionRows=new LinkedHashMap<>();
+    java.util.UUID instance,round;long resultRevision=-1;
+    java.util.List<PreviewPart.Key> demanded=java.util.Collections.emptyList();
+    SpatialTransform demandTransform;double demandX,demandY,demandZ;float demandYaw,demandPitch;
+    void replaceCompleted(PreviewPart.Key part,java.util.List<club.heiqi.qz_architect.core.instance.PreviewCompletions.Row> rows){
+        completionRows.put(part,new java.util.ArrayList<>(rows));rebuildCompletions();
+        completionReady.add(part);
+    }
+    void retainCompletions(Set<PreviewPart.Key> keys){
+        if(completionRows.keySet().retainAll(keys))rebuildCompletions();completionReady.retainAll(keys);completionFailed.retainAll(keys);
+    }
+    private void rebuildCompletions(){completed.clear();completedEntities.clear();for(java.util.List<club.heiqi.qz_architect.core.instance.PreviewCompletions.Row> rows:completionRows.values())for(club.heiqi.qz_architect.core.instance.PreviewCompletions.Row row:rows)if(row.body)completed.add(new PreviewPart.Key(row.x,row.y,row.z));else completedEntities.add(row.entity);}
+    void completionFacts(java.util.UUID nextRound,long revision){
+        if(java.util.Objects.equals(round,nextRound)&&resultRevision==revision)return;
+        round=nextRound;resultRevision=revision;completionRows.clear();completed.clear();completedEntities.clear();completionReady.clear();completionFailed.clear();
+    }
     long generation;
-    boolean closed,active;
+    boolean closed,active,failed;
+    long transformRevision;
+    void transformChanged(){transformRevision++;pending.clear();}
     PreviewSession(int id,int dimension){this.id=id;this.dimension=dimension;}
     void opened(SharedContentAccess.Lease lease,long[] size,long x,long y,long z){
         this.lease=lease;sx=size[0];sy=size[1];sz=size[2];
         transform=SpatialTransform.identity(sx,sy,sz).move(x,y,z);status="局部准备中";
     }
     public void completed(long x,long y,long z,boolean value){
-        PreviewPart.Key key=new PreviewPart.Key(x,y,z);if(value)completed.add(key);else completed.remove(key); invalidate();
+        PreviewPart.Key key=new PreviewPart.Key(x,y,z);if(value)completed.add(key);else completed.remove(key);
     }
     void invalidate(){generation++;meshes.clear();pending.clear();}
     void release() throws IOException {closed=true;invalidate();if(lease!=null){lease.close();lease=null;}}
-    public double distanceSquared(double x,double y,double z){
+    public double distanceSquared(double x,double y,double z){return distanceSquared(transform,sx,sy,sz,x,y,z);}
+    static double distanceSquared(SpatialTransform transform,long sx,long sy,long sz,double x,double y,double z){
         if(transform==null)return 0;
         double[] min={Double.POSITIVE_INFINITY,Double.POSITIVE_INFINITY,Double.POSITIVE_INFINITY};
         double[] max={Double.NEGATIVE_INFINITY,Double.NEGATIVE_INFINITY,Double.NEGATIVE_INFINITY};

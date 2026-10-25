@@ -11,6 +11,11 @@ import club.heiqi.qz_architect.core.instance.InstanceFacts;
 /** 内容适配解释恢复意图；平台在宿主线程提供已加载现场及真实结果，不裁决材料退款。 */
 public interface ConstructionCapability extends ScanJob.Capability {
     enum Disposition { APPLIED, UNCHANGED, UNKNOWN }
+    /** 一个动作内的有界成员；expected只用于执行前防止覆盖已变化的现场。 */
+    final class Placement {
+        public final ScanJob.Target target;public final String identity;public final int metadata;public final boolean tileEntity;public final ScanJob.Actual expected;
+        public Placement(ScanJob.Target target,String identity,int metadata,boolean tileEntity,ScanJob.Actual expected){this.target=Objects.requireNonNull(target);this.identity=Objects.requireNonNull(identity);this.metadata=metadata;this.tileEntity=tileEntity;this.expected=Objects.requireNonNull(expected);}
+    }
     final class Action {
         public final ScanJob.Target target;
         public final String identity;
@@ -18,8 +23,14 @@ public interface ConstructionCapability extends ScanJob.Capability {
         public final ScanJob.Actual expected;
         public final boolean force;
         public final List<ScanJob.Material> materials;
+        public final List<Placement> placements;
         public Action(ScanJob.Target target,String identity,int metadata,ScanJob.Actual expected,boolean force,List<ScanJob.Material> materials){
-            this.target=Objects.requireNonNull(target);this.identity=Objects.requireNonNull(identity);this.metadata=metadata;this.expected=Objects.requireNonNull(expected);this.force=force;this.materials=Collections.unmodifiableList(new ArrayList<>(materials));
+            this(Collections.singletonList(new Placement(target,identity,metadata,false,expected)),force,materials);
+        }
+        public Action(List<Placement> placements,boolean force,List<ScanJob.Material> materials){
+            if(placements.isEmpty()||placements.size()>64)throw new IllegalArgumentException("安装动作成员数无效");
+            this.placements=Collections.unmodifiableList(new ArrayList<>(placements));Placement first=placements.get(0);
+            this.target=first.target;this.identity=first.identity;this.metadata=first.metadata;this.expected=first.expected;this.force=force;this.materials=Collections.unmodifiableList(new ArrayList<>(materials));
         }
     }
     final class Plan {

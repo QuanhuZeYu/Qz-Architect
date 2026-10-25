@@ -27,7 +27,7 @@ final class PanelStyle {
     static SceneNode cell(SceneNode parent,int weight){SceneNode node=column().size(Size.fill(weight).bounds(1,Integer.MAX_VALUE),Size.natural());parent.add(node);return node;}
     static SceneNode full(SceneNode node){return node.size(node.width(),Size.fill(1));}
     static SceneNode weighted(SceneNode node,int weight,boolean horizontal){return node.size(horizontal?Size.fill(weight):Size.fill(1),horizontal?Size.fill(1):Size.fill(weight));}
-    static int em(ScenePageContext page){return page.theme().get().textStyle.size;}
+    static int em(ScenePageContext page){return Math.max(1,Math.round(page.theme().get().textStyle.logicalEm));}
     static int panelWidth(ScenePageContext page,int percent,int ems){return Math.min(Math.max(1,page.viewportWidth().get()*percent/100-2*Math.max(8,em(page)*12/7)),em(page)*ems);}
     /** 根可用空间是正式宿主事实；居中与侧栏留白由普通 ROW 分配，不回读布局盒。 */
     static SceneNode frame(ScenePageContext page,SceneNode content,boolean centered,int percent,int ems){
@@ -41,12 +41,12 @@ final class PanelStyle {
     }
     private static boolean dark(ScenePageContext page){int c=page.theme().get().textStyle.color;return (((c>>>16)&255)*299+((c>>>8)&255)*587+(c&255)*114)/1000>=128;}
     private static int ink(ScenePageContext page,boolean muted){return dark(page)?(muted?0xFF91A6AE:0xFFEDF1EC):(muted?0xFF526B64:0xFF1D2D23);}
-    private static SceneTheme theme(ScenePageContext page,ActionStyle action,boolean selected){
+    static SceneTheme theme(ScenePageContext page,ActionStyle action,boolean selected){
         SceneTheme source=page.theme().get();boolean dark=dark(page);int accent=dark?0xFFC5DEA0:0xFF405A2A;
         int idle=dark?0xFF1A2B34:0xFFE0EAE3,hover=dark?0xFF33494F:0xFFCDDCD1,pressed=dark?0xFF203139:0xFFC1D2C7,text=ink(page,false);
         if(action==ActionStyle.PRIMARY){idle=0xFFBDD593;hover=0xFFD1E7AC;pressed=0xFFABC383;text=0xFF1D2D23;}
         if(action==ActionStyle.DANGER){idle=dark?0xFF412B29:0xFFF0DED7;hover=dark?0xFF593631:0xFFE7C5B8;pressed=dark?0xFF352322:0xFFDBB3A3;text=dark?0xFFE2B0A0:0xFF793D30;}
-        return new SceneTheme(source.textStyle.withColor(text),selected?accent:idle,idle,hover,pressed,accent,idle,source.disabledText,source.tooltip,source.tooltipText,source.padding,source.gap).withMotion(source.feedbackMotion,source.spatialMotion);
+        return source.withColors(selected?accent:idle,idle,hover,pressed,accent,idle,source.disabledText,source.tooltip,source.tooltipText).withTextStyle(source.textStyle.withColor(text));
     }
     static void surface(ScenePageContext page,SceneNode node,Surface surface){
         node.bind(NodeBinding.value(()->surface==Surface.PANEL?(dark(page)?0xF5121D25:0xF5E8F0EB):(dark(page)?0xFF1A2B34:0xFFE0EAE3),SceneNode::background));
@@ -105,7 +105,7 @@ final class PanelStyle {
                     }
                 }
                 // 这是旧受控字段的输入过滤，不是业务拒绝；可见值和动作读取的 Signal 同时确认。
-                boolean updated=!current.equals(next);current=next;state.accept(submission,next);if(anchor>=0)state.select(anchor,caret);value.set(next);if(updated)changed.accept(next);
+                boolean updated=!current.equals(next);String baseline=current;current=next;if(!state.accept(submission,next)){current=baseline;return;}if(anchor>=0)state.select(anchor,caret);value.set(next);if(updated)changed.accept(next);
             }
             private static String filter(String insertion,boolean number,int available){
                 StringBuilder accepted=new StringBuilder();int count=0;
@@ -119,6 +119,8 @@ final class PanelStyle {
             }
         }
         private final Map<Signal<String>,Entry> states=new IdentityHashMap<>();
+        boolean composing(){for(Entry entry:states.values())if(entry.state.snapshot().get().composing)return true;return false;}
+        void requireReady(){if(composing())throw new IllegalStateException("请先完成输入法组字");}
         void input(ScenePageContext page,SceneNode parent,Signal<String> value,boolean number,int length,Consumer<String> changed){
             Entry entry=states.computeIfAbsent(value,key->new Entry(page,key.get()));
             entry.external(value.get());SceneEditState state=entry.state;
