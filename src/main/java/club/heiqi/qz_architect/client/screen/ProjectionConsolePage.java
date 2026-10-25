@@ -130,22 +130,23 @@ final class ProjectionConsolePage implements ScenePage {
             () -> new SceneNotifications.Options(SceneNotifications.Position.TOP_CENTER));
         observe();
         detailOpen.set(selected.get() != null);
-        SceneNode title = BlueprintUi.row(8)
-            .add(style.label(label(entityMode() ? "entity.title" : "section.console"), 1.3f, false)
-                .size(Size.fill(1), Size.natural()))
+        SceneNode tools = SceneLayouts.wrap(8)
+            .add(ArchitectPageLayout.themeToggle(style))
             .add(SceneSwitch.create(page, motion, () -> BlueprintUi.tr("qz_architect.ui.motion"), theme, motion::set))
             .add(style.action(label("console.close"), null,
                 SceneCommand.of(() -> !moving.get(), close), SceneAppearance.Role.GHOST));
+        SceneNode title = ArchitectPageLayout.heading(page, style,
+            label(entityMode() ? "entity.title" : "section.console"),
+            () -> BlueprintUi.tr("qz_architect.ui.projections.description"), tools);
         SceneNode body = entityMode() ? detail()
             : SceneMasterDetail.create(page, queue(), detail(),
                 () -> new SceneMasterDetail.Policy(wide(), detailOpen.get() && selected.get() != null, 2, 5, 1,
                     style.colors.get().border));
-        SceneNode shell = SceneLayouts.frame(title, body, style.label(label("detail.authority"), .78f, true))
-            .bind(NodeBinding.value(() -> theme.get().gap, SceneNode::padding))
+        SceneNode shell = ArchitectPageLayout.frame(page, style, title, body, style.label(label("detail.authority"), .78f, true))
             .bind(NodeBinding.value(() -> !moving.get(), SceneNode::visible));
         SceneNode move = movePage().bind(NodeBinding.value(moving, SceneNode::visible));
         SceneNode root = SceneLayouts.overlay().add(shell).add(move).add(endDialog()).add(notifications.node())
-            .bind(NodeBinding.value(() -> moving.get() ? 0 : theme.get().panel, SceneNode::background))
+            .bind(NodeBinding.value(() -> moving.get() ? 0 : style.colors.get().canvas, SceneNode::background))
             .onEscape(() -> {
                 if (controller.isMoving()) perform(controller::cancelMove);
                 // 实体模式没有队列可退回：Esc 直接离开这个投影
@@ -183,9 +184,14 @@ final class ProjectionConsolePage implements ScenePage {
         SceneNode empty = BlueprintUi.column(6)
             .add(style.label(text(() -> BlueprintUi.tr(P + (view.get() == null ? "console.no_view" : "console.no_rows"))), 1, true))
             .bind(NodeBinding.value(() -> items.get().isEmpty(), SceneNode::visible));
-        return SceneLayouts.frame(style.label(label("projection.none"), .85f, true)
-                .bind(NodeBinding.value(() -> selected.get() == null && !items.get().isEmpty(), SceneNode::visible)),
-            SceneLayouts.overlay().add(rows.node()).add(empty), new SceneNode());
+        SceneNode heading = BlueprintUi.column(6)
+            .add(style.label(() -> BlueprintUi.tr("qz_architect.management.projections"), 1f, false))
+            .add(style.label(label("projection.none"), .85f, true)
+                .bind(NodeBinding.value(() -> selected.get() == null && !items.get().isEmpty(), SceneNode::visible)))
+            .add(style.line());
+        return style.card(SceneLayouts.frame(heading,
+            SceneLayouts.overlay().add(rows.node()).add(SceneLayouts.center(empty)), new SceneNode()))
+            .size(Size.fill(1), Size.fill(1));
     }
 
     private SceneNode detail() {

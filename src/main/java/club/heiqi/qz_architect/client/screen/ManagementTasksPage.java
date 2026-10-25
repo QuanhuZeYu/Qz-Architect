@@ -8,7 +8,7 @@ import club.heiqi.qz_architect.client.ClientBlueprintCaptureController;
 import club.heiqi.uilib.ui.reactive.Owner;
 import club.heiqi.uilib.ui.reactive.ReadableSignal;
 import club.heiqi.uilib.ui.scene.control.SceneAppearance;
-import club.heiqi.uilib.ui.scene.control.SceneButton;
+import club.heiqi.uilib.ui.scene.control.SceneIconButton;
 import club.heiqi.uilib.ui.scene.control.SceneTheme;
 import club.heiqi.uilib.ui.scene.control.SceneVirtualList;
 import club.heiqi.uilib.ui.scene.host.ScenePage;
@@ -50,20 +50,31 @@ final class ManagementTasksPage implements ScenePage {
         SceneVirtualList<TaskRow, Integer> list = SceneVirtualList.create(context, rows, TaskRow::position,
             row -> taskRow(context, style, row),
             context.domain().computed(context.scope(), () -> new SceneVirtualList.Options()
-                .estimatedRowHeight(Math.max(1, Math.round(theme.get().textStyle.logicalEm * 1.6f)))
+                .estimatedRowHeight(ArchitectPageLayout.em(style, 2.4f))
                 .overscan(Math.round(theme.get().textStyle.logicalEm * 4))));
-        SceneNode empty = style.label(() -> BlueprintUi.tr("qz_architect.management.tasks.empty"), .9f, true)
+        SceneNode emptyContent = SceneLayouts.centeredColumn(() -> style.colors.get().source.gap)
+            .add(style.icon(SceneIconButton.Symbol.CHECK_BOX))
+            .add(style.label(() -> BlueprintUi.tr("qz_architect.management.tasks.empty"), .9f, true));
+        SceneNode empty = SceneLayouts.center(emptyContent)
             .bind(NodeBinding.value(() -> rows.get().isEmpty(), SceneNode::visible));
-        SceneNode content = SceneLayouts.overlay().add(list.node()).add(empty);
-        SceneNode title = BlueprintUi.row(8)
-            .add(style.label(() -> BlueprintUi.tr("qz_architect.management.tasks"), 1.3f, false)
-                .size(Size.fill(1), Size.natural()))
-            .add(SceneButton.create(context, () -> BlueprintUi.tr("qz_architect.management.cancel_running"), theme,
-                () -> capture.cancelRunningTask()))
-            .add(SceneButton.create(context, () -> BlueprintUi.tr("qz_architect.management.back"), theme, back));
+        // 卡片与视口均明确填充正文；不让自然高度把虚拟列表测成整份队列。
+        SceneNode content = style.card(SceneLayouts.overlay().add(list.node()).add(empty))
+            .size(Size.fill(1), Size.fill(1));
+        SceneNode actions = SceneLayouts.wrap(() -> style.colors.get().source.gap)
+            .size(Size.natural(), Size.natural())
+            .add(ArchitectPageLayout.themeToggle(style))
+            .add(style.action(() -> BlueprintUi.tr("qz_architect.management.back"), SceneIconButton.Symbol.CHEVRON_LEFT,
+                back, SceneAppearance.Role.OUTLINE));
+        SceneNode title = ArchitectPageLayout.heading(context, style,
+            () -> BlueprintUi.tr("qz_architect.management.tasks"),
+            () -> BlueprintUi.tr("qz_architect.management.tasks.detail"), actions);
+        SceneNode footer = SceneLayouts.split(
+            style.label(() -> BlueprintUi.tr("qz_architect.management.tasks.hint"), .78f, true),
+            style.action(() -> BlueprintUi.tr("qz_architect.management.cancel_running"), SceneIconButton.Symbol.CLOSE,
+                capture::cancelRunningTask, SceneAppearance.Role.OUTLINE),
+            () -> new SceneLayouts.SplitOptions(ArchitectPageLayout.em(style, 18), style.colors.get().source.gap));
         SceneNode root = SceneLayouts.overlay()
-            .add(SceneLayouts.frame(title, content,
-                style.label(() -> BlueprintUi.tr("qz_architect.management.tasks.detail"), .78f, true)))
+            .add(ArchitectPageLayout.frame(context, style, title, content, footer))
             .onEscape(() -> {
                 back.run();
                 return true;
@@ -75,7 +86,10 @@ final class ManagementTasksPage implements ScenePage {
     private static SceneNode taskRow(ScenePageContext context, SceneAppearance style, ReadableSignal<TaskRow> row) {
         Owner owner = context.scope().child();
         ReadableSignal<String> text = context.domain().computed(owner, () -> row.get().text);
-        return style.label(text, .86f, row.get().position > 0).own(owner);
+        return style.label(text, .86f, row.get().position > 0)
+            .size(Size.fill(1), Size.natural())
+            .bind(NodeBinding.value(() -> ArchitectPageLayout.em(style, .5f), SceneNode::padding))
+            .own(owner);
     }
 
     /** 行身份是队列位置：位置不变时行不重建，文本随 revision 刷新。 */

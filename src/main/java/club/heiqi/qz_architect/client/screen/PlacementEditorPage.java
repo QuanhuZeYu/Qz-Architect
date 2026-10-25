@@ -125,10 +125,12 @@ final class PlacementEditorPage implements ScenePage {
             new SceneTabs.Tab<>("pose", label("editor.pose"), editable, () -> animated("pose", this::pose)),
             new SceneTabs.Tab<>("policy", label("editor.policy"), editable, () -> animated("policy", this::policy)));
         SceneNode headerContent = BlueprintUi.column(6)
-            .add(style.label(label("editor.title"), 1.25f, false))
+            .add(style.label(() -> BlueprintUi.tr("itemGroup.qz_architect"), .78f, true))
+            .add(style.label(label("editor.title"), 1.35f, false))
             .add(style.label(text(() -> session() == null ? "" : session().getFileName()), 1, false))
             .add(style.label(text(this::sizeText), .85f, true));
         SceneNode navigation = SceneLayouts.wrap(6)
+            .add(ArchitectPageLayout.themeToggle(style))
             .add(style.action(label("editor.world"), null, command(() -> inspector.set(false)), SceneAppearance.Role.GHOST)
                 .bind(NodeBinding.value(() -> !wide(), SceneNode::visible)))
             .add(style.action(label("editor.close"), null, command(close), SceneAppearance.Role.GHOST));
@@ -149,9 +151,15 @@ final class PlacementEditorPage implements ScenePage {
         SceneNode footer = BlueprintUi.column(6).add(feedback)
             .add(SceneLayouts.wrap(6)
                 .add(style.action(label("editor.cancel"), null, command(() -> cancelOpen.set(true)), SceneAppearance.Role.OUTLINE))
-                .add(SceneButton.create(page, label("submit"), () -> force() ? danger.get() : theme.get(),
-                    command(controller::submitPlacement))));
-        SceneNode panel = style.card(SceneLayouts.frame(header, tabs, footer))
+                .add(SceneAppearance.button(page, label("submit"), theme,
+                    command(controller::submitPlacement), SceneAppearance.Role.PRIMARY)
+                    .bind(NodeBinding.value(() -> !force(), SceneNode::visible)))
+                // 现代中性色板不表达危险色；强制提交保留正式危险主题按钮，资格仍来自同一命令。
+                .add(SceneButton.create(page, label("submit"), danger, command(controller::submitPlacement))
+                    .bind(NodeBinding.value(this::force, SceneNode::visible))));
+        SceneNode panel = style.card(SceneLayouts.frame(
+            BlueprintUi.column(8).add(header).add(style.line()), tabs,
+            BlueprintUi.column(8).add(style.line()).add(footer)))
             .size(Size.fill(1), Size.fill(1))
             .bind(NodeBinding.value(() -> theme.get().gap, SceneNode::padding))
             .bind(SceneMotion.enter(entrance))

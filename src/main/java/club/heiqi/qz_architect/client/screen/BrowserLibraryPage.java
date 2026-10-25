@@ -115,9 +115,7 @@ final class BrowserLibraryPage implements ScenePage {
         }
 
         SceneNode create() {
-            SceneNode header = SceneScrollArea.create(page, header(), SceneScrollArea.Options::new, theme).node()
-                .bind(NodeBinding.value(() -> Math.max(0, Math.min(em(18), page.viewportHeight().get() - em(12))),
-                    (node, maximum) -> node.size(Size.fill(1), Size.natural().bounds(0, maximum))));
+            SceneNode header = header();
             table = table();
             page.own(table.horizontalViewport().observe(viewport -> {
                 // 正式视口只发布呈现宽度，列切换仍由共享声明结算；隐藏/模态期间保留上次有效宽。
@@ -131,13 +129,11 @@ final class BrowserLibraryPage implements ScenePage {
             SceneNode master = SceneLayouts.frame(new SceneNode().size(Size.fill(1), Size.fixed(0)),
                 SceneLayouts.overlay().add(table.node()).add(SceneLayouts.center(empty)), pager());
             SceneNode detail = detail();
-            SceneNode workspace = SceneMasterDetail.create(page, master, detail,
+            SceneNode workspace = SceneMasterDetail.create(page, style.card(master).size(Size.fill(1), Size.fill(1)), detail,
                 () -> new SceneMasterDetail.Policy(split.get(), state.selected() != null && (split.get() || detailActive.get()),
                     5, 3, 1, style.colors.get().border));
             SceneNode body = BlueprintUi.row(16).size(Size.fill(1), Size.fill(1)).add(sidebar()).add(workspace);
-            SceneNode frame = SceneLayouts.frame(header, body, footer())
-                .bind(NodeBinding.value(theme, (node, value) -> node.padding(value.padding * 2)))
-                .bind(NodeBinding.value(style.colors, (node, colors) -> node.background(colors.canvas)))
+            SceneNode frame = ArchitectPageLayout.frame(page, style, header, body, footer())
                 .onEscape(() -> {
                     if (!split.get() && detailActive.get()) { detailActive.set(false); return true; }
                     BlueprintUi.close(null);
@@ -150,14 +146,13 @@ final class BrowserLibraryPage implements ScenePage {
         }
 
         private SceneNode header() {
-            SceneNode heading = BlueprintUi.column(4)
-                .add(style.label(() -> BlueprintUi.tr("qz_architect.placement.browser.title"), 1.4f, false))
-                .add(style.label(() -> BlueprintUi.tr("qz_architect.placement.browser.subtitle_filtered",
-                    state.view.get().matches, state.snapshot.get().entries.size()), .86f, true));
             SceneNode tools = SceneLayouts.wrap(8)
                 .add(action("qz_architect.placement.browser.refresh", () -> !state.busy(), state::refresh, SceneAppearance.Role.OUTLINE))
-                .add(action("qz_architect.placement.browser.clear_selection", () -> !state.checked.get().isEmpty(), state::clearSelection, SceneAppearance.Role.GHOST));
-            SceneNode top = SceneLayouts.split(heading, tools, () -> new SceneLayouts.SplitOptions(em(24), 12));
+                .add(ArchitectPageLayout.themeToggle(style));
+            SceneNode top = ArchitectPageLayout.heading(page, style,
+                () -> BlueprintUi.tr("qz_architect.placement.browser.title"),
+                () -> BlueprintUi.tr("qz_architect.placement.browser.subtitle_filtered",
+                    state.view.get().matches, state.snapshot.get().entries.size()), tools);
             SceneSearchField.View field = SceneSearchField.create(page, search, theme, submission -> {
                 if (search.accept(submission, submission.text)) pageIndex.set(0);
             }, SceneTextField.SubmitPolicy.INPUT, () -> BlueprintUi.tr("qz_architect.placement.browser.search_placeholder"),
@@ -175,7 +170,9 @@ final class BrowserLibraryPage implements ScenePage {
                 .add(action("qz_architect.placement.browser.move_selected", () -> state.ready() && !state.checked.get().isEmpty(),
                     () -> openForm(LibraryState.Operation.MOVE, true), SceneAppearance.Role.OUTLINE))
                 .add(action("qz_architect.placement.browser.delete_selected", () -> state.ready() && !state.checked.get().isEmpty(),
-                    () -> openForm(LibraryState.Operation.DELETE, true), SceneAppearance.Role.OUTLINE));
+                    () -> openForm(LibraryState.Operation.DELETE, true), SceneAppearance.Role.OUTLINE))
+                .add(action("qz_architect.placement.browser.clear_selection", () -> true, state::clearSelection, SceneAppearance.Role.GHOST))
+                .bind(NodeBinding.value(() -> !state.checked.get().isEmpty(), SceneNode::visible));
             SceneNode status = style.label(() -> state.busy() ? BlueprintUi.tr("qz_architect.placement.browser.io_busy")
                 : state.phase.get() == LibraryState.Phase.REFRESHING ? BlueprintUi.tr("qz_architect.placement.browser.refreshing")
                 : state.filtering.get() ? BlueprintUi.tr("qz_architect.placement.browser.filtering") : "", .86f, true)
@@ -184,7 +181,7 @@ final class BrowserLibraryPage implements ScenePage {
                 ? BlueprintUi.tr("qz_architect.placement.browser.stale") : "");
             SceneNode partial = style.label(notice, .86f, true)
                 .bind(NodeBinding.value(() -> !notice.get().isEmpty(), SceneNode::visible));
-            return BlueprintUi.column(10).add(top).add(searchBar).add(batch).add(status).add(stale).add(partial).add(resultBanner()).add(style.line());
+            return BlueprintUi.column(10).add(top).add(searchBar).add(batch).add(status).add(stale).add(partial).add(resultBanner());
         }
 
         private List<SceneSelect.Option<String>> groupOptions() {
@@ -210,12 +207,19 @@ final class BrowserLibraryPage implements ScenePage {
                 value -> style.action(value, style.ellipsis(value, .95f, false), () -> chooseGroup(value.get()),
                     SceneAppearance.Role.ENTRY, () -> value.get().equals(group.get())));
             SceneNode content = BlueprintUi.column(8).size(Size.fill(1), Size.fill(1))
-                .add(action("qz_architect.placement.browser.workspace", () -> true, () -> chooseGroup("*"), SceneAppearance.Role.GHOST))
-                .add(action("qz_architect.placement.browser.root", () -> true, () -> chooseGroup(""), SceneAppearance.Role.GHOST))
+                .add(style.label(() -> BlueprintUi.tr("qz_architect.placement.browser.workspace"), .8f, true))
+                .add(groupEntry("qz_architect.placement.browser.workspace", "*"))
+                .add(groupEntry("qz_architect.placement.browser.root", ""))
                 .add(style.line()).add(groups.node());
             return style.card(content).size(Size.fixed(0), Size.fill(1))
                 .bind(NodeBinding.value(() -> em(12), (node, width) -> node.size(Size.fixed(width), Size.fill(1))))
                 .bind(NodeBinding.value(sidebar, SceneNode::visible));
+        }
+
+        private SceneNode groupEntry(String title, String value) {
+            ReadableSignal<String> name = () -> BlueprintUi.tr(title);
+            return style.action(name, style.label(name, .95f, false), () -> chooseGroup(value),
+                SceneAppearance.Role.ENTRY, () -> value.equals(group.get()));
         }
 
         private SceneDataTable<BlueprintFileLoader.Entry, Path, String> table() {
@@ -319,7 +323,7 @@ final class BrowserLibraryPage implements ScenePage {
                 .add(action("qz_architect.placement.browser.close", () -> true, () -> BlueprintUi.close(null), SceneAppearance.Role.GHOST))
                 .add(action("qz_architect.placement.browser.open_editor", () -> state.ready() && state.selected() != null,
                     () -> { BlueprintFileLoader.Entry entry = state.selected(); if (state.ready() && entry != null) controller.selectBlueprint(entry); }, SceneAppearance.Role.PRIMARY));
-            return BlueprintUi.column(8).add(style.line()).add(actions);
+            return actions;
         }
 
         private void addForms(SceneNode root) {
