@@ -79,6 +79,7 @@ public final class ArchitectHudViews {
 
     public SceneNode card(SceneNode body) {
         return appearance.card(body).focusable(false)
+                .bind(NodeBinding.value(theme, (node, value) -> node.padding(value.padding)))
                 .bind(NodeBinding.value(() -> {
                     SceneTheme value = theme.get();
                     return Math.max(1, Math.min(context.viewportWidth().get(), Math.round(value.textStyle.logicalEm * 20)));

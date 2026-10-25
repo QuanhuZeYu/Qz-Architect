@@ -196,8 +196,8 @@ public final class ClientProxy extends CommonProxy {
                 }
                 return;
             case PROJECTION:
-                // 对着空气没有实体可交互：提示瞄准，不用一个无关面板顶替
-                if (placementController != null) placementController.hintAimProjection();
+                // 虚影不参与原版方块命中；右键空气也必须先沿准星拾取投影。
+                if (!openProjectionAtCursor() && placementController != null) placementController.hintAimProjection();
                 return;
             default:
                 throw new IllegalStateException("Unhandled architect tool air intent: " + kind);
@@ -205,7 +205,7 @@ public final class ClientProxy extends CommonProxy {
     }
 
     /**
-     * 投影杖右键方块：命中哪份投影就预选哪份。
+     * 投影杖右键的共同入口：无论原版命中空气还是方块，都选取准星指向的那份投影。
      *
      * <p>未命中时返回 false 放行原版方块交互——对着箱子 / 门 / 拉杆右键仍然是它们自己的事，
      * 工具只在真正指向投影时认领这次右键。</p>
@@ -214,8 +214,8 @@ public final class ClientProxy extends CommonProxy {
         if (placementController == null) return false;
         Minecraft mc = Minecraft.getMinecraft();
         if (mc.thePlayer == null || mc.theWorld == null) return false;
-        net.minecraft.util.Vec3 eye = net.minecraft.util.Vec3.createVectorHelper(
-            mc.thePlayer.posX, mc.thePlayer.posY + mc.thePlayer.getEyeHeight(), mc.thePlayer.posZ);
+        // 与客户端方块射线使用同一视点；本地玩家 posY 已包含视点偏移，不能再加 getEyeHeight。
+        net.minecraft.util.Vec3 eye = mc.thePlayer.getPosition(1.0f);
         // 对准方块时以命中点距离为上界：墙后的投影不该被"穿墙"选中。
         double limit = ProjectionPicking.MAX_DISTANCE;
         net.minecraft.util.MovingObjectPosition hit = mc.objectMouseOver;

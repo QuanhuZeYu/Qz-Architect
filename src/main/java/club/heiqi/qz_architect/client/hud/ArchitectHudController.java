@@ -240,7 +240,7 @@ public final class ArchitectHudController implements AutoCloseable {
             return value != null && value.isVisible()
                     ? OperationHintModel.builder().kind(OperationHintModel.Kind.BUILD).label("BUILD")
                             .controls(ClientFeedback.describe("qz_architect.hud.operation.build_hint",
-                                    keyName(Minecraft.getMinecraft().gameSettings.keyBindUseItem), value.getTitle())).build()
+                                    keyName(Minecraft.getMinecraft().gameSettings.keyBindUseItem))).build()
                     : OperationHintModel.empty();
         }
     }

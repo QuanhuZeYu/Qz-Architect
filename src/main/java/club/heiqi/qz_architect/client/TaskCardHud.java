@@ -14,21 +14,19 @@ public final class TaskCardHud {
 
     private TaskCardHud() {}
 
-    public static SceneHudPlacement.Anchor defaultAnchor() { return SceneHudPlacement.Anchor.TOP_RIGHT; }
+    public static SceneHudPlacement.Anchor defaultAnchor() { return SceneHudPlacement.Anchor.CENTER_RIGHT; }
 
     public static SceneNode create(ScenePageContext context, ReadableSignal<HudContentModel> content,
             ReadableSignal<HudFocus> focus, ReadableSignal<OperationFocus> activeOperation,
             ReadableSignal<Long> presentationRevision) {
         ArchitectHudViews view = new ArchitectHudViews(context);
-        ReadableSignal<String> label = view.text(content, presentationRevision, TaskCardHud::label);
-        ReadableSignal<String> state = view.text(content, presentationRevision, TaskCardHud::state);
-        ReadableSignal<String> title = view.text(content, presentationRevision, value -> value == null ? "" : value.getTitle());
-        ReadableSignal<String> detail = view.text(content, presentationRevision, value -> value == null ? "" : value.getDetail());
+        ReadableSignal<String> heading = view.text(content, presentationRevision, TaskCardHud::heading);
+        ReadableSignal<String> title = view.text(content, presentationRevision, TaskCardHud::title);
+        ReadableSignal<String> detail = view.text(content, presentationRevision, TaskCardHud::detail);
         ReadableSignal<String> progress = view.text(content, presentationRevision, value -> value == null ? "" : value.getProgressLabel());
         ReadableSignal<String> blocker = view.text(content, presentationRevision, TaskCardHud::blocker);
         SceneNode body = view.column()
-                .add(view.label(label, .78f, true))
-                .add(view.label(state, .78f, colors -> {
+                .add(view.label(heading, .82f, colors -> {
                     HudContentModel value = content.get();
                     return value != null && value.getState() == HudContentModel.State.FAILED ? colors.error : colors.accent;
                 }))
@@ -53,6 +51,22 @@ public final class TaskCardHud {
                 || operation != null && operation.getProjectionId() == projectionId;
     }
 
+    private static String heading(HudContentModel value) {
+        return value == null ? "" : ClientFeedback.describe("qz_architect.hud.task.heading", label(value), state(value));
+    }
+
+    private static String title(HudContentModel value) {
+        return value == null || value.getTitle().equals(label(value)) ? "" : value.getTitle();
+    }
+
+    /** 类别、阶段与目标各表达一次；保留真正不同的请求、阶段和失败信息。 */
+    private static String detail(HudContentModel value) {
+        if (value == null) return "";
+        String detail = value.getDetail();
+        return detail.equals(label(value)) || detail.equals(state(value)) || detail.equals(value.getTitle())
+                || detail.equals(value.getProgressLabel()) ? "" : detail;
+    }
+
     private static String label(HudContentModel value) {
         if (value == null) return "";
         switch (value.getKind()) {
@@ -68,7 +82,7 @@ public final class TaskCardHud {
     }
 
     private static String blocker(HudContentModel value) {
-        return value == null || value.getBlocker().isEmpty() ? ""
+        return value == null || value.getBlocker().isEmpty() || value.getBlocker().equals(value.getProgressLabel()) ? ""
                 : ClientFeedback.describe("qz_architect.hud.blocker", value.getBlocker());
     }
 }

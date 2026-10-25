@@ -7,7 +7,7 @@ import club.heiqi.uilib.ui.reactive.ReadableSignal;
 /** 任务卡片的统一只读内容；完整材料、证据与历史仍由控制台提供。 */
 public final class HudContentModel {
     public enum Kind { CAPTURE, BUILD, MOVE }
-    public enum State { RUNNING, SETTLING, FAILED, COMPLETE }
+    public enum State { READY, REQUESTED, RUNNING, SETTLING, FAILED, COMPLETE }
 
     private final Kind kind;
     private final State state;

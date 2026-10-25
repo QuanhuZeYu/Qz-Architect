@@ -31,10 +31,11 @@ public final class OperationHintHud {
     }
 
     private static String label(OperationHintModel value) {
+        // 建造类别与投影身份由任务卡表达，操作卡只给实际动作。
         if (value == null) return "";
         switch (value.getKind()) {
             case CAPTURE: return ClientFeedback.describe("qz_architect.hud.operation.capture");
-            case BUILD: return ClientFeedback.describe("qz_architect.hud.operation.build");
+            case BUILD: return "";
             case MOVE: return ClientFeedback.describe("qz_architect.hud.operation.move");
             default: return value.getLabel();
         }

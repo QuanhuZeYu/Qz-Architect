@@ -228,7 +228,7 @@ public final class QzArchitectClientConfigSchema {
 
     private static Map<String, SceneHudPlacement> defaultHudPlacements() {
         Map<String, SceneHudPlacement> defaults = new LinkedHashMap<String, SceneHudPlacement>();
-        defaults.put("qz_architect:task_card", new SceneHudPlacement(SceneHudPlacement.Anchor.TOP_RIGHT, -8D, 8D, 1F));
+        defaults.put("qz_architect:task_card", new SceneHudPlacement(SceneHudPlacement.Anchor.CENTER_RIGHT, -8D, 0D, 1F));
         defaults.put("qz_architect:operation_hint", new SceneHudPlacement(SceneHudPlacement.Anchor.BOTTOM_LEFT, 8D, -8D, 1F));
         return Collections.unmodifiableMap(defaults);
     }

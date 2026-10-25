@@ -1505,7 +1505,14 @@ public final class ClientBlueprintPlacementController {
             && !progressState.isAwaiting() && !progressState.isRequestPending()) {
             return HudContentModel.empty();
         }
-        HudContentModel.State state = HudContentModel.State.RUNNING;
+        // 投影存在不代表已经开工；只有运行读数或服务端执行态才能显示“执行中”。
+        HudContentModel.State state = requested ? HudContentModel.State.REQUESTED
+            : reading != null || readout != null
+                && (readout.getState() == club.heiqi.qz_architect.blueprint.projection.ProjectionState.BUILDING
+                    || readout.getState() == club.heiqi.qz_architect.blueprint.projection.ProjectionState.SUPPLYING)
+                ? HudContentModel.State.RUNNING
+                : readout != null && readout.getState() == club.heiqi.qz_architect.blueprint.projection.ProjectionState.COMPLETE
+                    ? HudContentModel.State.COMPLETE : HudContentModel.State.READY;
         String blocker = "";
         if (reading != null && reading.getPhase() == RunPhase.FINALIZING
             || readout != null && readout.getState() == club.heiqi.qz_architect.blueprint.projection.ProjectionState.CLOSING) {
@@ -1547,7 +1554,7 @@ public final class ClientBlueprintPlacementController {
         String detail = requested ? ClientFeedback.describe("qz_architect.placement.progress.requested", projectionId)
             : reading != null ? ClientFeedback.describe(PlacementStatusKeys.runPhaseKey(reading.getPhase()))
             : outcome != null ? ClientFeedback.describe(PlacementStatusKeys.runPhaseKey(outcome.getPhase()))
-            : ClientFeedback.describe("qz_architect.hud.task.build");
+            : "";
         return HudContentModel.builder().kind(HudContentModel.Kind.BUILD).projection(projectionId)
             .state(state).title(ClientFeedback.describe("qz_architect.hud.task.projection", Long.valueOf(projectionId)))
             .detail(detail).blocker(blocker).progress(done, total).progressText(progress).build();
