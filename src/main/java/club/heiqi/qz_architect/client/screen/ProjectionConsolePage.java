@@ -24,6 +24,11 @@ import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.ResultDetail;
 import club.heiqi.qz_architect.blueprint.projection.SupplyMode;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.SupplySnapshot;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.View;
+import net.minecraft.item.Item;
+import net.minecraft.item.ItemStack;
+import club.heiqi.uilib.host.client.image.MinecraftItemSource;
+import club.heiqi.uilib.ui.host.minecraft.control.MinecraftItemList;
+import club.heiqi.uilib.ui.scene.image.ImageSource;
 import club.heiqi.uilib.ui.reactive.Owner;
 import club.heiqi.uilib.ui.reactive.ReadableSignal;
 import club.heiqi.uilib.ui.reactive.Signal;
@@ -221,7 +226,6 @@ final class ProjectionConsolePage implements ScenePage {
 
     private SceneNode materialPage() {
         List<SceneDataTable.Column<MaterialRow, String>> base = new ArrayList<>();
-        base.add(column("material", "console.material", 12, 3, row -> ProjectionConsoleText.materialName(row.line)));
         base.add(column("P", "console.prefix", 4, 1, row -> budgetPrefixKnown() ? Long.toString(row.line.getBudgetPrefix()) : "—"));
         base.add(column("M", "console.budget", 4, 1, row -> selected.get() != null && selected.get().isBudgetEnabled() && selected.get().getBudgetStatus() == BudgetStatus.VALID
             ? Long.toString(row.line.getBudgetTotal()) : "—"));
@@ -235,13 +239,23 @@ final class ProjectionConsolePage implements ScenePage {
             if (!closing()) return base;
             List<SceneDataTable.Column<MaterialRow, String>> all = new ArrayList<>(base); all.add(opening); return all;
         });
-        SceneDataTable<MaterialRow, Integer, String> table = SceneDataTable.create(page, materials,
-            row -> row.index, columns, () -> new SceneDataTable.Options().columnGap(theme.get().gap)
+        SceneDataTable<MaterialRow, Integer, String> table = MinecraftItemList.create(page, materials,
+            row -> row.index, "material", label("console.material"), row -> row.image.source(),
+            row -> ProjectionConsoleText.materialName(row.line), columns,
+            () -> new SceneDataTable.Options().columnGap(theme.get().gap)
                 .rows(new SceneVirtualList.Options().overscan(Math.round(theme.get().textStyle.logicalEm * 6))), theme);
         SceneNode noRows = style.label(label("console.no_materials"), .85f, true)
             .bind(NodeBinding.value(() -> materials.get().isEmpty(), SceneNode::visible));
         // 预算、需求与结算说明归可滚动概览；材料页只把有限视口交给虚拟表格。
         return SceneLayouts.overlay().add(table.node()).add(noRows);
+    }
+
+    /** 读模型只含注册名、damage 和匹配标记；图标为展示样本，不伪造未传输的 NBT。 */
+    private static ImageSource materialImage(MaterialLine line) {
+        Object item = Item.itemRegistry.getObject(line.getName());
+        return item instanceof Item
+            ? new MinecraftItemSource(new ItemStack((Item) item, 1, line.getDamage()))
+            : ImageSource.parse("item:" + line.getName(), MinecraftItemSource::parse);
     }
 
     private SceneDataTable.Column<MaterialRow, String> column(String id, String title, int minEm, int weight,
@@ -382,7 +396,11 @@ final class ProjectionConsolePage implements ScenePage {
                 List<MaterialRow> projected = new ArrayList<>();
                 if (next != null) {
                     int index = 0;
-                    for (MaterialLine line : next.getMaterials()) projected.add(new MaterialRow(index++, line));
+                    List<MaterialRow> previous = materials.get();
+                    for (MaterialLine line : next.getMaterials()) {
+                        projected.add(new MaterialRow(index, line, index < previous.size() ? previous.get(index) : null));
+                        index++;
+                    }
                 }
                 materials.set(Collections.unmodifiableList(projected));
             }
@@ -524,6 +542,22 @@ final class ProjectionConsolePage implements ScenePage {
     private static final class MaterialRow {
         final int index;
         final MaterialLine line;
-        MaterialRow(int index, MaterialLine line) { this.index = index; this.line = line; }
+        final MaterialImage image;
+        MaterialRow(int index, MaterialLine line, MaterialRow previous) {
+            this.index = index; this.line = line;
+            image = previous != null && previous.line.getName().equals(line.getName())
+                && previous.line.getDamage() == line.getDamage() ? previous.image : new MaterialImage(line);
+        }
+    }
+
+    /** 只在进入可见区时创建快照；纯数量更新沿用来源，缓存随材料行移除而释放。 */
+    private static final class MaterialImage {
+        private final MaterialLine sample;
+        private ImageSource source;
+        MaterialImage(MaterialLine sample) { this.sample = sample; }
+        ImageSource source() {
+            if (source == null) source = materialImage(sample);
+            return source;
+        }
     }
 }
