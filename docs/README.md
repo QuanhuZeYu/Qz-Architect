@@ -14,7 +14,6 @@
 | 规划 | **现行规划**（后续实施的依据，会随裁定更新） | [规划/放置系统-规划蓝图-2026-09-18.md](规划/放置系统-规划蓝图-2026-09-18.md)；同分区另有 [规划/创建与放置原语接口-设计-2026-09-22.md](规划/创建与放置原语接口-设计-2026-09-22.md)（现行重构设计，已按其实施顺序施工；落地契约以最近源码注释为准） |
 | 原版适配器设计与实施依据 | 原版贡献者、内容族与恢复诊断已接入；现行接入边界见下文和源码注释，使用与兼容说明见根 README | [设计规格](superpowers/specs/2026-09-26-qz-architect-vanilla-adapters-design.md)；[实施计划](superpowers/plans/2026-09-26-qz-architect-vanilla-adapters.md) |
 | HUD、源流体与动态全息设计与实施计划 | 任务卡片与操作提示、UILib 编辑、仅源流体捕获与生存供料、持久投影动态匹配；核心能力已按统一计划原生落地；运行态与编辑态复用 UILib，观察与结算只消费服务端事实；游戏内视觉、流动与 Mod 容器回调仍待实机验证 | [设计规格](superpowers/specs/2026-09-27-hud-source-fluids-live-holograms-design.md)；[统一实施计划](superpowers/plans/2026-09-27-hud-source-fluids-live-holograms.md) |
-| 现代 UI 设计 | 蓝图库、放置编辑、投影控制台与 Dialog/HUD/设置的统一设计提案；依赖迁移边界待裁定，尚未开始生产实现 | [设计规格](superpowers/specs/2026-10-24-architect-ui-modernization-design.md) |
 | 目的纲领 | 后续一切功能改进的目的驱动参考基准（长期纲领，现行要求） | [历史报告/规划与设计/核心诉求-目的驱动纲领-2026-09-16.md](历史报告/规划与设计/核心诉求-目的驱动纲领-2026-09-16.md) |
 
 ## 文档职责分工
@@ -44,5 +43,5 @@
 - 完整构建（代码改动的交付门槛）：`gradlew.bat build`（Windows）/ `./gradlew build`（Unix），经仓库自带 wrapper 执行，不使用系统 Gradle。
 - 单测入口：`gradlew.bat test`（JUnit 4，测试类位于 `src/test/java`）；代码改动以完整 `build` 作为交付门槛（见 [AGENTS.md](../AGENTS.md)「工作方式与验证」）。实机运行（`runClient`/`runServer`）与发布仍交用户或 CI。
 - **本仓没有配置 git remote，也没有 Actions 运行史：`.github/workflows/` 下的工作流未在本仓实跑**——分支构建（`branch-ci.yml`）与发布（`release-tags.yml`）共用 `.github/actions/verify` 这一份验证定义（`setupCIWorkspace` → `test` → `check` → `build`，外加注入版本的源码与主 JAR 校验）；发布 workflow 保持手动触发，并以守卫步骤明确「发布渠道与仓库所有权未确认，本 run 不代表已发布」。**构建与 CI 结论一律以本机 `gradlew.bat build` 为准**，未执行的工作流不得写成通过。
-- 运行依赖：Qz-UILib 经 `libs/qz_uilib-4.11.0-4-0.40+883888b20e-dirty-dev.jar` 本地文件以 `devOnlyNonPublishable` 消费（该件是 Qz-UILib commit `883888b20e` 的本机构建，4.11.0 tag 之后 40 个提交），不 shadow、不 relocate、不内嵌进产物；运行期由整合包提供。`@Mod` 依赖下界与本件同源，版本区间见[根 README](../README.md)。
+- 运行依赖：Qz-UILib 按同版 Core 与 Minecraft 宿主制品消费（`asia.quanhuzeyu.uilib:core:<uilibVersion>:java8`、`minecraft-host:<uilibVersion>:development-java8`，未发布版本显式传 `-PuilibRepository=<Maven URI>`），不 shadow、不 relocate、不内嵌进产物；运行期由整合包提供。`@Mod` 依赖下界与本件同源，版本区间见[根 README](../README.md)。
 - 实机运行（`runClient`/`runServer`）与发布动作交用户或 CI，agent 不自动执行。

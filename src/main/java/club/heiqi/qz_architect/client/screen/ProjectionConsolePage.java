@@ -52,10 +52,17 @@ import club.heiqi.uilib.ui.scene.motion.SceneMotion;
 import club.heiqi.uilib.ui.scene.node.SceneNode;
 import club.heiqi.uilib.ui.scene.runtime.NodeBinding;
 
-/** 队列和材料均由正式控件虚拟化；业务只组合读模型、意图和独立供料槽。 */
+/**
+ * 投影工作区：队列、材料和动作由正式控件虚拟化，业务只组合读模型、意图和独立供料槽。
+ *
+ * <p>两种入口共用同一份详情构建：控制台从队列进入，可以换目标；投影杖从世界内
+ * 对着投影实体右键进入，只服务那一份投影，没有队列也没有换目标的入口。</p>
+ */
 final class ProjectionConsolePage implements ScenePage {
     private static final String P = "qz_architect.placement.";
     private final ClientBlueprintPlacementController controller;
+    /** 非 0 表示实体模式：页面锁定这一份投影，队列与目标切换都不存在。 */
+    private final long entityId;
     private ScenePageContext page;
     private SceneAppearance style;
     private ReadableSignal<SceneTheme> theme, danger;
@@ -79,7 +86,16 @@ final class ProjectionConsolePage implements ScenePage {
     private ResultDetail feedbackDetail = ResultDetail.none();
     private Owner sectionOwner;
 
-    ProjectionConsolePage(ClientBlueprintPlacementController controller) { this.controller = controller; }
+    ProjectionConsolePage(ClientBlueprintPlacementController controller) { this(controller, 0L); }
+
+    /**
+     * @param entityId 世界内右键命中的投影 id；0 表示从控制台入口进入
+     */
+    ProjectionConsolePage(ClientBlueprintPlacementController controller, long entityId) {
+        this.controller = controller;
+        this.entityId = Math.max(0L, entityId);
+    }
+
     void closeWith(Runnable close) { this.close = close; }
 
     @Override
@@ -115,12 +131,15 @@ final class ProjectionConsolePage implements ScenePage {
         observe();
         detailOpen.set(selected.get() != null);
         SceneNode title = BlueprintUi.row(8)
-            .add(style.label(label("section.console"), 1.3f, false).size(Size.fill(1), Size.natural()))
+            .add(style.label(label(entityMode() ? "entity.title" : "section.console"), 1.3f, false)
+                .size(Size.fill(1), Size.natural()))
             .add(SceneSwitch.create(page, motion, () -> BlueprintUi.tr("qz_architect.ui.motion"), theme, motion::set))
             .add(style.action(label("console.close"), null,
                 SceneCommand.of(() -> !moving.get(), close), SceneAppearance.Role.GHOST));
-        SceneNode body = SceneMasterDetail.create(page, queue(), detail(),
-            () -> new SceneMasterDetail.Policy(wide(), detailOpen.get() && selected.get() != null, 2, 5, 1, style.colors.get().border));
+        SceneNode body = entityMode() ? detail()
+            : SceneMasterDetail.create(page, queue(), detail(),
+                () -> new SceneMasterDetail.Policy(wide(), detailOpen.get() && selected.get() != null, 2, 5, 1,
+                    style.colors.get().border));
         SceneNode shell = SceneLayouts.frame(title, body, style.label(label("detail.authority"), .78f, true))
             .bind(NodeBinding.value(() -> theme.get().gap, SceneNode::padding))
             .bind(NodeBinding.value(() -> !moving.get(), SceneNode::visible));
@@ -129,11 +148,14 @@ final class ProjectionConsolePage implements ScenePage {
             .bind(NodeBinding.value(() -> moving.get() ? 0 : theme.get().panel, SceneNode::background))
             .onEscape(() -> {
                 if (controller.isMoving()) perform(controller::cancelMove);
-                else if (!wide() && detailOpen.get()) detailOpen.set(false);
+                // 实体模式没有队列可退回：Esc 直接离开这个投影
+                else if (!entityMode() && !wide() && detailOpen.get()) detailOpen.set(false);
                 else close.run();
                 return true;
             });
         page.own(() -> { if (page == context) page = null; });
+        // 首帧就用控制器事实填充读模型：实体页的目标是既定的，不能先闪一帧“不存在”
+        observe();
         page.mountOwned(root);
     }
 
@@ -174,7 +196,7 @@ final class ProjectionConsolePage implements ScenePage {
             new SceneTabs.Tab<>("diagnostics", label("diagnostics"), () -> animatedScroll("diagnostics", this::diagnosticsPage)));
         SceneNode header = BlueprintUi.column(6)
             .add(style.action(label("console.back"), null, SceneCommand.of(() -> !moving.get(), () -> detailOpen.set(false)), SceneAppearance.Role.GHOST)
-                .bind(NodeBinding.value(() -> !wide(), SceneNode::visible)))
+                .bind(NodeBinding.value(() -> !wide() && !entityMode(), SceneNode::visible)))
             .add(style.label(text(() -> selected.get() == null ? BlueprintUi.tr(P + "projection.none")
                 : BlueprintUi.tr(P + "console.selected", selected.get().getId(), selected.get().getOwnerName())), 1.25f, false))
             .add(style.label(text(this::identityText), .82f, true))
@@ -183,7 +205,7 @@ final class ProjectionConsolePage implements ScenePage {
         SceneNode detail = SceneLayouts.frame(header, content, actions())
             .bind(NodeBinding.value(() -> theme.get().gap, SceneNode::padding))
             .bind(NodeBinding.value(() -> selected.get() != null, SceneNode::visible));
-        SceneNode empty = style.label(label("projection.none"), 1, true)
+        SceneNode empty = style.label(label(entityMode() ? "entity.missing" : "projection.none"), 1, true)
             .bind(NodeBinding.value(() -> selected.get() == null, SceneNode::visible));
         return SceneLayouts.overlay().add(detail).add(empty);
     }
@@ -318,7 +340,7 @@ final class ProjectionConsolePage implements ScenePage {
     void observe() {
         if (page == null || page.scope().isDisposed()) return;
         View nextView = controller.getProjectionView();
-        long nextId = controller.getCurrentProjectionId();
+        long nextId = entityMode() ? entityId : controller.getCurrentProjectionId();
         View previousView = view.get();
         boolean viewChanged = (previousView == null) != (nextView == null)
             || previousView != null && nextView != null && (previousView.getRevision() != nextView.getRevision()
@@ -397,6 +419,7 @@ final class ProjectionConsolePage implements ScenePage {
             && a.getUnsupported() == b.getUnsupported() && a.getIgnored() == b.getIgnored()
             && a.isComplete() == b.isComplete() && a.getDiagnostic().equals(b.getDiagnostic());
     }
+    private boolean entityMode() { return entityId > 0L; }
     private boolean wide() { return page.viewportWidth().get() >= Math.round(theme.get().textStyle.logicalEm * 64); }
     private boolean closing() { return selected.get() != null && selected.get().getState() == ProjectionState.CLOSING; }
     private boolean canOperate() { return selected.get() != null && !moving.get() && !closing(); }

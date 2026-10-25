@@ -13,6 +13,7 @@ import club.heiqi.qz_architect.client.runtime.ArchitectRuntimeProbe;
 import club.heiqi.qz_architect.client.screen.BlueprintUi;
 import club.heiqi.qz_architect.client.screen.ManagementHomeScreen;
 import club.heiqi.qz_architect.client.screen.ManagementTasksScreen;
+import club.heiqi.qz_architect.client.screen.ProjectionEntityScreen;
 import club.heiqi.qz_architect.client.ui.ArchitectClientRuntime;
 import club.heiqi.qz_architect.client.placement.ProjectionPicking;
 import club.heiqi.qz_architect.client.ui.ClientState;
@@ -195,7 +196,8 @@ public final class ClientProxy extends CommonProxy {
                 }
                 return;
             case PROJECTION:
-                if (placementController != null) placementController.openProjectionConsole();
+                // 对着空气没有实体可交互：提示瞄准，不用一个无关面板顶替
+                if (placementController != null) placementController.hintAimProjection();
                 return;
             default:
                 throw new IllegalStateException("Unhandled architect tool air intent: " + kind);
@@ -224,8 +226,11 @@ public final class ClientProxy extends CommonProxy {
         long id = ProjectionPicking.pick(
             placementController.getProjectionObservationClient().visibleViews(), eye, mc.thePlayer.getLookVec(), limit);
         if (id <= 0L) return false;
+        final ClientBlueprintPlacementController target = placementController;
         placementController.selectProjection(id);
-        placementController.openProjectionConsole();
+        // 输入批次里不换屏：旧页面的输入先自然结束（与其它入口同一约定）
+        ArchitectClientRuntime.post(() -> Minecraft.getMinecraft().displayGuiScreen(
+            new ProjectionEntityScreen(target, id)));
         return true;
     }
 

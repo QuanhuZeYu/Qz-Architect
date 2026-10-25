@@ -8,7 +8,7 @@ import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.ResultDetail;
 import club.heiqi.uilib.ui.host.minecraft.MinecraftSceneScreen;
 
 /** 投影控制台宿主；只接页面生命周期，操作资格和读数由控制器及协议提供。 */
-public final class ProjectionConsoleScreen extends MinecraftSceneScreen {
+public final class ProjectionConsoleScreen extends MinecraftSceneScreen implements ProjectionSurface {
     private final ProjectionConsolePage console;
 
     public ProjectionConsoleScreen(ClientBlueprintPlacementController controller) {
@@ -37,10 +37,12 @@ public final class ProjectionConsoleScreen extends MinecraftSceneScreen {
     public void refresh(String statusKey) { ArchitectClientRuntime.execute(() -> console.refresh(statusKey)); }
 
     /** 操作回执必须携带原目标和载荷；迟到回执不重新归属给当前选择。 */
+    @Override
     public void refresh(String statusKey, long projectionId, ResultDetail detail) {
         ArchitectClientRuntime.execute(() -> console.refresh(statusKey, projectionId, detail));
     }
 
+    @Override
     public void toast(boolean error, String message) {
         ArchitectClientRuntime.execute(() -> console.toast(error, message));
     }

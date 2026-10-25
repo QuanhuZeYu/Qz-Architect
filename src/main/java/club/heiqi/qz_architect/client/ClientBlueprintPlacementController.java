@@ -45,6 +45,7 @@ import club.heiqi.qz_architect.client.screen.BlueprintGroupScreen;
 import club.heiqi.qz_architect.client.screen.BlueprintNameScreen;
 import club.heiqi.qz_architect.client.screen.BlueprintPlacementScreen;
 import club.heiqi.qz_architect.client.screen.ProjectionConsoleScreen;
+import club.heiqi.qz_architect.client.screen.ProjectionSurface;
 import club.heiqi.qz_architect.integration.minecraft.MinecraftContentRules;
 import club.heiqi.qz_architect.integration.minecraft.MinecraftContributions;
 import club.heiqi.qz_architect.integration.ServerPlacementConfig;
@@ -1087,6 +1088,16 @@ public final class ClientBlueprintPlacementController {
     }
 
     /**
+     * 投影杖对着空气右键：没有投影实体可交互。
+     *
+     * <p>这里只给方向提示，不替代成"打开投影队列"——队列属于管理台，
+     * 工具在世界里的交互对象只能是它真正指向的那一份投影。</p>
+     */
+    public void hintAimProjection() {
+        notifyFeedback(true, "qz_architect.placement.entity.aim");
+    }
+
+    /**
      * 投影面板的入口：<b>不要求存在放置会话</b>。
      *
      * <p>它管的是"已经放下的那些蓝图"——列表、材料读数、填充建造、移动、再编辑、移除。这些操作全部
@@ -1381,8 +1392,9 @@ public final class ClientBlueprintPlacementController {
             notifyFeedback(true, key);
         }
         // 回执身份来自原请求；切换选择后不得把旧目标的失败重新贴到新目标或放置草稿。
-        if (minecraft.currentScreen instanceof ProjectionConsoleScreen) {
-            ((ProjectionConsoleScreen) minecraft.currentScreen).refresh(key, receipt.getProjectionId(),
+        ProjectionSurface surface = projectionSurface();
+        if (surface != null) {
+            surface.refresh(key, receipt.getProjectionId(),
                 receipt.getStatus() == Status.SUCCESS ? ResultDetail.none() : receipt.getDetail());
         }
     }
@@ -1958,9 +1970,15 @@ public final class ClientBlueprintPlacementController {
             placementScreen.refresh(statusKey);
             return;
         }
-        if (minecraft.currentScreen instanceof ProjectionConsoleScreen) {
-            ((ProjectionConsoleScreen) minecraft.currentScreen).refresh(statusKey);
+        ProjectionSurface surface = projectionSurface();
+        if (surface != null) {
+            surface.refresh(statusKey, getCurrentProjectionId(), ResultDetail.none());
         }
+    }
+
+    /** @return 当前在屏的投影操作面；没有打开时返回 null */
+    private ProjectionSurface projectionSurface() {
+        return minecraft.currentScreen instanceof ProjectionSurface ? (ProjectionSurface) minecraft.currentScreen : null;
     }
 
     private void finishBuildOperation() {
@@ -2014,7 +2032,7 @@ public final class ClientBlueprintPlacementController {
             QzArchitectClientConfig.showToasts(),
             current instanceof BlueprintPlacementScreen,
             current instanceof BlueprintBrowserScreen,
-            current instanceof ProjectionConsoleScreen);
+            current instanceof ProjectionSurface);
         if (!FeedbackChannel.reachesChat(channel)) {
             // toast 不经过聊天栏：留痕必须显式，否则玩家看到过的失败在日志里不存在（批次 152 的盲区）。
             ClientFeedback.logOnly(error, translationKey, arguments);
@@ -2027,8 +2045,7 @@ public final class ClientBlueprintPlacementController {
                 ((BlueprintBrowserScreen) current).toast(error, ClientFeedback.describe(translationKey, arguments));
                 return;
             case TOAST_PROJECTIONS:
-                ((ProjectionConsoleScreen) current)
-                    .toast(error, ClientFeedback.describe(translationKey, arguments));
+                ((ProjectionSurface) current).toast(error, ClientFeedback.describe(translationKey, arguments));
                 return;
             default:
                 ClientFeedback.chat(minecraft.thePlayer, error, translationKey, arguments);

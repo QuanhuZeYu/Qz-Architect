@@ -8,6 +8,7 @@ import club.heiqi.qz_architect.client.ui.ArchitectClientRuntime;
 import club.heiqi.uilib.ui.reactive.ReadableSignal;
 import club.heiqi.uilib.ui.scene.control.SceneAppearance;
 import club.heiqi.uilib.ui.scene.control.SceneButton;
+import club.heiqi.uilib.ui.scene.control.SceneCommand;
 import club.heiqi.uilib.ui.scene.control.SceneTheme;
 import club.heiqi.uilib.ui.scene.host.ScenePage;
 import club.heiqi.uilib.ui.scene.host.ScenePageContext;
@@ -19,8 +20,10 @@ import net.minecraft.client.Minecraft;
 /**
  * 管理台首页：三个入口只做导航，不复制各页的业务读数。
  *
- * <p>首页不承载状态，是因为"蓝图档案 / 任务 / 放置"各自已经有权威页面；
+ * <p>首页不承载状态，是因为"蓝图档案 / 任务 / 投影 / 放置"各自已经有权威页面；
  * 在这里再画一份读数会立刻产生第二份真相。</p>
+ *
+ * <p>投影队列属于管理台；投影杖在世界里只与它命中的那一份投影交互，两者不互相替代。</p>
  */
 final class ManagementHomePage implements ScenePage {
 
@@ -46,9 +49,10 @@ final class ManagementHomePage implements ScenePage {
                 .size(Size.fill(1), Size.natural()))
             .add(SceneButton.create(context, () -> BlueprintUi.tr("qz_architect.management.close"), theme, close));
         SceneNode body = BlueprintUi.column(6)
-            .add(entry(context, theme, "blueprints", placement::openBrowser))
-            .add(entry(context, theme, "tasks", this::openTasks))
-            .add(entry(context, theme, "placement", placement::openPlacement));
+            .add(entry(context, style, "blueprints", placement::openBrowser))
+            .add(entry(context, style, "tasks", this::openTasks))
+            .add(entry(context, style, "projections", placement::openProjectionConsole))
+            .add(entry(context, style, "placement", placement::openPlacement));
         SceneNode root = SceneLayouts.overlay()
             .add(SceneLayouts.frame(title, body,
                 style.label(() -> BlueprintUi.tr("qz_architect.management.hint"), .78f, true)))
@@ -70,11 +74,17 @@ final class ManagementHomePage implements ScenePage {
             new ManagementHomeScreen(capture, placement)));
     }
 
-    private static SceneNode entry(ScenePageContext context, ReadableSignal<SceneTheme> theme,
+    /**
+     * 一个入口是"标题 + 说明"两行的动作，不再是两个语言键拼成的一行文本。
+     *
+     * <p>层级由 {@link SceneAppearance#action} 表达，换行、字号和点击范围都跟着主题与字体走。</p>
+     */
+    private static SceneNode entry(ScenePageContext context, SceneAppearance style,
                                    String key, Runnable action) {
-        return SceneButton.create(context,
-            () -> BlueprintUi.tr("qz_architect.management." + key) + "  ·  "
-                + BlueprintUi.tr("qz_architect.management." + key + ".detail"),
-            theme, action);
+        SceneNode content = BlueprintUi.column(2)
+            .add(style.label(() -> BlueprintUi.tr("qz_architect.management." + key), 1f, false))
+            .add(style.label(() -> BlueprintUi.tr("qz_architect.management." + key + ".detail"), .82f, true));
+        return style.action(() -> BlueprintUi.tr("qz_architect.management." + key), content,
+            SceneCommand.of(() -> true, action), SceneAppearance.Role.GHOST, () -> Boolean.FALSE);
     }
 }
