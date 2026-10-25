@@ -8,6 +8,10 @@ import java.time.format.DateTimeFormatter;
 import java.util.Locale;
 import java.util.Objects;
 import java.util.UUID;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.function.BiConsumer;
 
 import org.lwjgl.input.Keyboard;
 
@@ -36,8 +40,8 @@ import club.heiqi.qz_architect.network.BlueprintCaptureProtocol.Status;
 import club.heiqi.qz_architect.network.BlueprintCaptureProtocol.SupplyProgress;
 import club.heiqi.qz_architect.network.BlueprintCaptureProtocol;
 import club.heiqi.uilib.ui.reactive.ReadableSignal;
-import club.heiqi.uilib.ui.reactive.Signal;
-import club.heiqi.uilib.ui.screen.UiScreenManager;
+import club.heiqi.qz_architect.client.ui.ClientState;
+import club.heiqi.qz_architect.client.ui.ArchitectClientRuntime;
 import cpw.mods.fml.client.registry.ClientRegistry;
 import cpw.mods.fml.common.FMLCommonHandler;
 import cpw.mods.fml.common.eventhandler.SubscribeEvent;
@@ -49,7 +53,7 @@ import net.minecraft.client.settings.KeyBinding;
 import net.minecraft.util.MovingObjectPosition;
 import net.minecraft.world.chunk.Chunk;
 
-/** Owns the client-only two-corner selection and synchronous blueprint capture flow. */
+/** 客户端选区与捕获生命周期；服务端下载结果的原子保存独立于客户端线程。 */
 public final class ClientBlueprintCaptureController {
 
     private static final DateTimeFormatter FILE_TIME = DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss-SSS", Locale.ROOT)
@@ -57,6 +61,14 @@ public final class ClientBlueprintCaptureController {
     private static final DateTimeFormatter DISPLAY_TIME = DateTimeFormatter
         .ofPattern("yyyy-MM-dd HH:mm:ss 'UTC'", Locale.ROOT)
         .withZone(ZoneOffset.UTC);
+
+    /** 单后台写入、最多等待一份；已受理的原子写不因选区取消而中断。空闲后线程自行退出。 */
+    private static final ThreadPoolExecutor CAPTURE_SAVE_IO = new ThreadPoolExecutor(
+        0, 1, 30L, TimeUnit.SECONDS, new ArrayBlockingQueue<Runnable>(1), runnable -> {
+            Thread thread = new Thread(runnable, "Qz-Architect capture saver");
+            thread.setDaemon(true);
+            return thread;
+        });
 
     private final Minecraft minecraft;
     private HudFocusController hudFocusController;
@@ -82,9 +94,9 @@ public final class ClientBlueprintCaptureController {
     private SupplyProgress lastSupplyProgress;
     private final AtomicBlueprintStore store;
     /** 捕获过程状态行（HUD 用）：空串表示没有进行中的选区，HUD 随之隐藏。 */
-    private final Signal<String> statusLine = Signal.create("");
+    private final ClientState<String> statusLine = ClientState.create("");
     private boolean captureHudActive;
-    private final Signal<HudContentModel.State> captureHudState = Signal.create(HudContentModel.State.RUNNING);
+    private final ClientState<HudContentModel.State> captureHudState = ClientState.create(HudContentModel.State.RUNNING);
     /**
      * 服务端供给读数行（HUD 用）：空串表示没有读数，HUD 的那一段随之隐藏。
      *
@@ -92,9 +104,13 @@ public final class ClientBlueprintCaptureController {
      * 在状态迁移点写，供给读数由服务端每秒推来的观测帧写。合成一条会让「提交后选区已清、下载还没开始」
      * 那段时间（正是最长的供给阶段）没有地方放读数。</p>
      */
-    private final Signal<String> supplyLine = Signal.create("");
+    private final ClientState<String> supplyLine = ClientState.create("");
 
     private WorldClient selectionWorld;
+    /** 选区代际只在客户端线程换代；完成通知不得清理取消后重新创建的草稿。 */
+    private Object selectionToken = new Object();
+    /** 非空即正在保存，和网络下载的 pendingCapture 是相邻且互斥的阶段。 */
+    private PendingCaptureSave pendingSave;
     private int selectionDimension;
     private int firstX;
     private int firstY;
@@ -207,6 +223,7 @@ public final class ClientBlueprintCaptureController {
 
     /** 单键状态机：无选区 → 设第一角；已有第一角 → 进入预览；预览中 → 确认保存。 */
     private void advanceCapture(WorldClient world) {
+        if (pendingSave != null) { notifyPlayer("qz_architect.capture.server_pending"); return; }
         if (localRecovery != null) { notifyPlayer("qz_architect.capture.recovery_checking"); return; }
         if (previewSession.isActive()) {
             confirmPreview(world);
@@ -347,6 +364,7 @@ public final class ClientBlueprintCaptureController {
         if (hudFocusController != null) {
             hudFocusController.beginOperation(OperationFocus.capture(0L));
         }
+        selectionToken = new Object();
         selectionWorld = world;
         selectionDimension = world.provider.dimensionId;
         firstX = hit.blockX;
@@ -415,7 +433,7 @@ public final class ClientBlueprintCaptureController {
         final CaptureRegion region = currentPreview.getRegion();
         final int dimension = world.provider.dimensionId;
 
-        if (pendingCapture != null) {
+        if (pendingCapture != null || pendingSave != null) {
             notifyPlayer("qz_architect.capture.server_pending");
             return;
         }
@@ -424,7 +442,7 @@ public final class ClientBlueprintCaptureController {
         if (hudFocusController != null) hudFocusController.beginOperation(OperationFocus.capture(0L));
         captureHudState.set(HudContentModel.State.RUNNING);
         setStatusKey("qz_architect.hud.saving");
-        UiScreenManager.getInstance().enqueue(new Runnable() {
+        ArchitectClientRuntime.post(new Runnable() {
 
             @Override
             public void run() {
@@ -706,16 +724,53 @@ public final class ClientBlueprintCaptureController {
             notifyPlayer("qz_architect.capture.world_changed");
             return;
         }
+        PendingCaptureSave save = new PendingCaptureSave(selectionToken, requestedWorld, requestedDimension, preview);
+        pendingSave = save;
+        captureHudState.set(HudContentModel.State.RUNNING);
+        setStatusKey("qz_architect.hud.saving");
+        // 下载交付的独占字节与稳定文件名移交后台；大数组复制和 fsync 都由 AtomicBlueprintStore 在后台完成。
+        AtomicBlueprintStore destination = store;
+        String fileStem = "capture-" + identity.token;
+        BiConsumer<Path, Throwable> completion = (saved, saveFailure) -> completeCaptureSave(save, saved, saveFailure);
         try {
-            Path saved = store.saveBytes(qzbp, "capture-" + identity.token);
-            previewSession.confirm();
-            clearSelection();
-            notifyPlayer("qz_architect.capture.saved", relativeDisplayPath(saved));
-        } catch (IOException | RuntimeException failureToSave) {
-            QzArchitect.LOG.error("Could not save server-authoritative blueprint capture", failureToSave);
+            CAPTURE_SAVE_IO.execute(() -> persistDownloadedCapture(destination, qzbp, fileStem, completion));
+        } catch (RuntimeException rejected) {
+            pendingSave = null;
+            QzArchitect.LOG.error("Could not accept server-authoritative blueprint capture save", rejected);
             setCaptureFailure("qz_architect.capture.failed");
             notifyPlayer("qz_architect.capture.failed");
         }
+    }
+
+    /** 后台仅接文件存储、独占字节和文件名；不读取控制器、世界、预览或 Signal。 */
+    private static void persistDownloadedCapture(AtomicBlueprintStore destination, byte[] bytes, String fileStem,
+            BiConsumer<Path, Throwable> completion) {
+        Path saved = null;
+        Throwable failure = null;
+        try { saved = destination.saveBytes(bytes, fileStem); }
+        catch (IOException | RuntimeException saveFailure) { failure = saveFailure; }
+        final Path completedPath = saved;
+        final Throwable completedFailure = failure;
+        ArchitectClientRuntime.postCompletion(() -> completion.accept(completedPath, completedFailure));
+    }
+
+    /** 只有原选区仍然有效时消费完成结果；失效只丢弃 UI 后果，不撤销已受理的原子保存。 */
+    private void completeCaptureSave(PendingCaptureSave save, Path saved, Throwable failure) {
+        if (pendingSave != save) return;
+        pendingSave = null;
+        if (closed || selectionToken != save.selectionToken || selectionWorld != save.world
+            || minecraft.theWorld != save.world || save.world.provider == null
+            || save.world.provider.dimensionId != save.dimension || selectionDimension != save.dimension
+            || previewSession.getPreview() != save.preview || !save.preview.belongsTo(save.world, save.dimension)) return;
+        if (failure != null) {
+            QzArchitect.LOG.error("Could not save server-authoritative blueprint capture", failure);
+            setCaptureFailure("qz_architect.capture.failed");
+            notifyPlayer("qz_architect.capture.failed");
+            return;
+        }
+        previewSession.confirm();
+        clearSelection();
+        notifyPlayer("qz_architect.capture.saved", relativeDisplayPath(saved));
     }
 
     /**
@@ -742,6 +797,10 @@ public final class ClientBlueprintCaptureController {
         CaptureIdentity identity,
         String name) {
         if (closed) return;
+        if (pendingCapture != null || pendingSave != null) {
+            notifyPlayer("qz_architect.capture.server_pending");
+            return;
+        }
         CapturePreview preview = previewSession.getPreview();
         if (preview == null
             || world == null
@@ -807,6 +866,7 @@ public final class ClientBlueprintCaptureController {
     }
 
     private void clearSelection() {
+        selectionToken = new Object();
         if (hudFocusController != null) {
             hudFocusController.finishOperation(OperationFocus.capture(0L));
         }
@@ -926,6 +986,8 @@ public final class ClientBlueprintCaptureController {
     }
 
     private void clearPendingCapture(boolean cancel) {
+        // 保存事务已经独立受理；取消只撤销完成通知的 UI 资格，不中断落盘。
+        if (cancel) pendingSave = null;
         CaptureCall call = pendingCapture;
         pendingCapture = null;
         pendingRequestId = 0L;
@@ -941,6 +1003,20 @@ public final class ClientBlueprintCaptureController {
     private void cancelPreview() {
         clearSelection();
         notifyPlayer("qz_architect.capture.preview_cancelled");
+    }
+
+    /** 只由客户端完成回调读取的身份票据；后台不访问其中的平台引用。 */
+    private static final class PendingCaptureSave {
+        private final Object selectionToken;
+        private final WorldClient world;
+        private final int dimension;
+        private final CapturePreview preview;
+        private PendingCaptureSave(Object selectionToken, WorldClient world, int dimension, CapturePreview preview) {
+            this.selectionToken = selectionToken;
+            this.world = world;
+            this.dimension = dimension;
+            this.preview = preview;
+        }
     }
 
     private static final class CaptureIdentity {

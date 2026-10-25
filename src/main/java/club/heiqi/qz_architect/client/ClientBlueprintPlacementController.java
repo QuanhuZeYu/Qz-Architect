@@ -68,7 +68,7 @@ import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.ResultDetail;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.ShardFrame;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.Status;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol.UploadStatus;
-import club.heiqi.uilib.ui.screen.UiScreenManager;
+import club.heiqi.qz_architect.client.ui.ArchitectClientRuntime;
 import cpw.mods.fml.common.FMLCommonHandler;
 import cpw.mods.fml.common.eventhandler.EventPriority;
 import cpw.mods.fml.common.eventhandler.SubscribeEvent;
@@ -95,16 +95,16 @@ public final class ClientBlueprintPlacementController {
     private final ProjectionProgressState progressState = new ProjectionProgressState();
     /** 持久投影观察镜像；不随临时蓝图编辑 session 清除。 */
     private final ProjectionObservationClient observationClient = new ProjectionObservationClient();
-    private final club.heiqi.uilib.ui.reactive.Signal<String> buildProgressLine =
-        club.heiqi.uilib.ui.reactive.Signal.create("");
-    private final club.heiqi.uilib.ui.reactive.Signal<String> buildProgressStage =
-        club.heiqi.uilib.ui.reactive.Signal.create("");
-    private final club.heiqi.uilib.ui.reactive.Signal<String> buildActionSummary =
-        club.heiqi.uilib.ui.reactive.Signal.create("");
+    private final club.heiqi.qz_architect.client.ui.ClientState<String> buildProgressLine =
+        club.heiqi.qz_architect.client.ui.ClientState.create("");
+    private final club.heiqi.qz_architect.client.ui.ClientState<String> buildProgressStage =
+        club.heiqi.qz_architect.client.ui.ClientState.create("");
+    private final club.heiqi.qz_architect.client.ui.ClientState<String> buildActionSummary =
+        club.heiqi.qz_architect.client.ui.ClientState.create("");
     /** 统一任务 HUD 的关注状态；进度帧不直接写入。 */
     private final HudFocusController hudFocusController = new HudFocusController();
-    private final club.heiqi.uilib.ui.reactive.Signal<Long> hudContentRevision =
-        club.heiqi.uilib.ui.reactive.Signal.create(Long.valueOf(0L));
+    private final club.heiqi.qz_architect.client.ui.ClientState<Long> hudContentRevision =
+        club.heiqi.qz_architect.client.ui.ClientState.create(Long.valueOf(0L));
     private long hudRevision;
     private OperationFocus buildOperationFocus;
     private long buildOperationRequestId;
@@ -112,6 +112,7 @@ public final class ClientBlueprintPlacementController {
     private boolean progressWasStale;
     private String progressLanguage = "";
     private net.minecraft.world.World progressWorld;
+    // 当前放置草稿/CREATE 尝试的诊断；投影操作回执按自身 id 直接送控制台，不能污染新草稿。
     private ResultDetail lastFailureDetail = ResultDetail.none();
     /**
      * 当前投影 id：面板上的「填充建造 / 取消投影」作用于它。
@@ -151,8 +152,8 @@ public final class ClientBlueprintPlacementController {
      * <p>世界内模式不打开面板，面板上那些读数（锚点 / 尺寸 / 层）必须另找出口，否则玩家
      * 会处在"能把蓝图移来移去、却不知道移到了哪"的状态。</p>
      */
-    private final club.heiqi.uilib.ui.reactive.Signal<String> worldModeLine =
-        club.heiqi.uilib.ui.reactive.Signal.create("");
+    private final club.heiqi.qz_architect.client.ui.ClientState<String> worldModeLine =
+        club.heiqi.qz_architect.client.ui.ClientState.create("");
 
     /**
      * 本 tick 的滚轮手势累积（事件推送 → 每 tick 一步）。
@@ -223,22 +224,11 @@ public final class ClientBlueprintPlacementController {
         if (!canStartPlacement()) {
             return;
         }
-        try {
-            final BlueprintFileLoader.Listing listing = fileLoader.list();
-            UiScreenManager.getInstance().enqueue(new Runnable() {
-
-                @Override
-                public void run() {
-                    BlueprintBrowserScreen screen =
-                        new BlueprintBrowserScreen(ClientBlueprintPlacementController.this, listing);
-                    browserScreen = screen;
-                    minecraft.displayGuiScreen(screen);
-                }
-            });
-        } catch (IOException | RuntimeException failure) {
-            QzArchitect.LOG.error("Could not list local blueprint files", failure);
-            notifyPlayer("qz_architect.placement.files_failed");
-        }
+        ArchitectClientRuntime.post(() -> {
+            BlueprintBrowserScreen screen = new BlueprintBrowserScreen(this);
+            browserScreen = screen;
+            minecraft.displayGuiScreen(screen);
+        });
     }
 
     public void selectBlueprint(BlueprintFileLoader.Entry entry) {
@@ -288,7 +278,7 @@ public final class ClientBlueprintPlacementController {
             final GuiScreen source = openScreen;
             final WorldClient sourceWorld = openWorld;
             // 保留归属到 UI 队列实际交付，队列等待期间的 ESC / 世界切换仍能取消。
-            UiScreenManager.getInstance().enqueue(() -> {
+            ArchitectClientRuntime.post(() -> {
                 if (pendingOpen != ready) return;
                 if (minecraft.currentScreen != source || minecraft.theWorld != sourceWorld
                     || !canStartPlacement()) {
@@ -336,7 +326,7 @@ public final class ClientBlueprintPlacementController {
         }
         String currentName = entry.getDisplayName() != null ? entry.getDisplayName() : "";
         final String skipLabel = ClientFeedback.describe("qz_architect.placement.cancel");
-        UiScreenManager.getInstance().enqueue(new Runnable() {
+        ArchitectClientRuntime.post(new Runnable() {
 
             @Override
             public void run() {
@@ -375,7 +365,7 @@ public final class ClientBlueprintPlacementController {
         final List<BlueprintFileLoader.Entry> targets =
             Collections.unmodifiableList(new ArrayList<BlueprintFileLoader.Entry>(entries));
         final List<String> groups = knownGroupNames();
-        UiScreenManager.getInstance().enqueue(new Runnable() {
+        ArchitectClientRuntime.post(new Runnable() {
 
             @Override
             public void run() {
@@ -536,7 +526,7 @@ public final class ClientBlueprintPlacementController {
     public void refreshBrowser() {
         try {
             final BlueprintFileLoader.Listing listing = fileLoader.list();
-            UiScreenManager.getInstance().enqueue(new Runnable() {
+            ArchitectClientRuntime.post(new Runnable() {
 
                 @Override
                 public void run() {
@@ -561,7 +551,7 @@ public final class ClientBlueprintPlacementController {
      * 摆在眼前。</p>
      */
     private void markBrowserStale() {
-        UiScreenManager.getInstance().enqueue(new Runnable() {
+        ArchitectClientRuntime.post(new Runnable() {
 
             @Override
             public void run() {
@@ -1066,7 +1056,7 @@ public final class ClientBlueprintPlacementController {
         }
         final BlueprintPlacementScreen screen = new BlueprintPlacementScreen(this);
         placementScreen = screen;
-        UiScreenManager.getInstance().enqueue(new Runnable() {
+        ArchitectClientRuntime.post(new Runnable() {
 
             @Override
             public void run() {
@@ -1084,7 +1074,7 @@ public final class ClientBlueprintPlacementController {
      */
     public void openProjectionConsole() {
         final ProjectionConsoleScreen screen = new ProjectionConsoleScreen(this);
-        UiScreenManager.getInstance().enqueue(new Runnable() {
+        ArchitectClientRuntime.post(new Runnable() {
 
             @Override
             public void run() {
@@ -1158,7 +1148,7 @@ public final class ClientBlueprintPlacementController {
      * 文本重排——与面板读数同一口径。</p>
      */
     /** 先比值再写信号：读数多数 tick 不变，无谓写入会让文本层每帧重排。 */
-    private static void setIfChanged(club.heiqi.uilib.ui.reactive.Signal<String> signal, String value) {
+    private static void setIfChanged(club.heiqi.qz_architect.client.ui.ClientState<String> signal, String value) {
         if (!value.equals(signal.get())) {
             signal.set(value);
         }
@@ -1359,17 +1349,19 @@ public final class ClientBlueprintPlacementController {
         // 操作回执：只做反馈，不改会话（会话在创建成功时就结束了）
         String key = PlacementStatusKeys.keyOf(receipt.getStatus());
         if (receipt.getStatus() == Status.SUCCESS) {
-            lastFailureDetail = ResultDetail.none();
             // 受理帧与终态帧的成功不是同一件事：前者是"请求已接下"，后者是"这次填充建成了"。
             // 混为一谈会让玩家在按下按钮的瞬间就看到"完成"，而真正的失败结论随后被当成重复帧丢掉。
             notifyFeedback(false, receipt.isSettled()
                 ? PlacementStatusKeys.settledKey(receipt.getOperation())
                 : PlacementStatusKeys.operationKey(receipt.getOperation()));
         } else {
-            lastFailureDetail = receipt.getDetail();
             notifyFeedback(true, key);
         }
-        refreshScreen(key);
+        // 回执身份来自原请求；切换选择后不得把旧目标的失败重新贴到新目标或放置草稿。
+        if (minecraft.currentScreen instanceof ProjectionConsoleScreen) {
+            ((ProjectionConsoleScreen) minecraft.currentScreen).refresh(key, receipt.getProjectionId(),
+                receipt.getStatus() == Status.SUCCESS ? ResultDetail.none() : receipt.getDetail());
+        }
     }
 
     /**

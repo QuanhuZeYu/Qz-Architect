@@ -1,13 +1,13 @@
 package club.heiqi.qz_architect.client;
 
+import club.heiqi.qz_architect.client.ui.ClientState;
 import club.heiqi.uilib.ui.reactive.ReadableSignal;
-import club.heiqi.uilib.ui.reactive.Signal;
 
 /** 客户端 HUD 关注状态机；投影进度只更新内容，不改焦点。 */
 public final class HudFocusController {
-    private final Signal<HudFocus> focus = Signal.create(HudFocus.none());
+    private final ClientState<HudFocus> focus = ClientState.create(HudFocus.none());
     private HudFocus selectedFocus = HudFocus.none();
-    private final Signal<OperationFocus> activeOperationSignal = Signal.create(null);
+    private final ClientState<OperationFocus> activeOperationSignal = ClientState.create(null);
     private OperationFocus activeOperation;
     private HudFocus focusBeforeOperation;
 

@@ -15,6 +15,7 @@ import club.heiqi.qz_architect.network.ConnectionEpoch;
 import cpw.mods.fml.common.FMLCommonHandler;
 import cpw.mods.fml.common.eventhandler.SubscribeEvent;
 import cpw.mods.fml.common.gameevent.PlayerEvent;
+import net.minecraft.entity.player.EntityPlayerMP;
 
 /**
  * 服务端每玩家会话态：连接代与该连接上的能力协商结果。
@@ -189,6 +190,26 @@ public final class ServerSessionRegistry {
             return;
         }
         end(event.player.getUniqueID(), event.player);
+    }
+
+    /**
+     * 重生只更换玩家对象，不更换网络连接。保留该连接的协商结果与代号；
+     * 旧对象的排队帧仍由传输 Peer 的 handler.playerEntity 身份门禁拒绝。
+     */
+    @SubscribeEvent
+    public void onPlayerRespawn(PlayerEvent.PlayerRespawnEvent event) {
+        if (!(event.player instanceof EntityPlayerMP)) return;
+        EntityPlayerMP current = (EntityPlayerMP) event.player;
+        UUID id = current.getUniqueID();
+        sessions.computeIfPresent(id, (key, previous) -> {
+            if (previous.owner == current) return previous;
+            if (!(previous.owner instanceof EntityPlayerMP)) return previous;
+            EntityPlayerMP old = (EntityPlayerMP) previous.owner;
+            if (old.playerNetServerHandler != current.playerNetServerHandler) return previous;
+            Session next = new Session(current, previous.epoch);
+            next.capabilities = previous.capabilities;
+            return next;
+        });
     }
 
     /** 服务端停止：清空全部会话。 */

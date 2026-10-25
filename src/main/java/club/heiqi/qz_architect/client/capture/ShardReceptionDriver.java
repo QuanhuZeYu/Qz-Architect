@@ -74,7 +74,9 @@ public final class ShardReceptionDriver {
     /** 收口回调。 */
     public interface Outcome {
 
-        /** @param bytes 整份 QZBP 字节（header + 全部片载荷） */
+        /**
+         * @param bytes 已通过整体摘要的完整 QZBP 字节；成功暂存仍由调用者持有，实际受理交付后再回收
+         */
         void assembled(byte[] bytes);
 
         /** @param failure 失败原因 */
@@ -228,7 +230,8 @@ public final class ShardReceptionDriver {
     }
 
     /**
-     * 到齐后的收口：整体摘要校验 → 交付并删除暂存；不符或拼接失败则整目录丢弃。
+     * 到齐后的收口：整体摘要校验 → 交出已验证字节；成功暂存由调用者在实际受理交付后回收。
+     * 不符或拼接失败仍整目录丢弃，成功回调尚未被接纳时断线可以从暂存恢复。
      *
      * <p>「不产出半成品档案」的落点就在这里：摘要不符时先 {@code discard()} 再回调失败，交付面永远拿不到
      * 半成品。摘要的算法与比较统一走 {@link BlueprintDigest}（{@code sha256} + {@code matches}）——
@@ -239,18 +242,20 @@ public final class ShardReceptionDriver {
             return;
         }
         finished = true;
+        final byte[] bytes;
         try {
-            byte[] bytes = reception.assemble(headerBytes);
+            bytes = reception.assemble(headerBytes);
             if (!BlueprintDigest.matches(BlueprintDigest.sha256(bytes), digest)) {
                 reception.discard();
                 outcome.failed(new IOException("Assembled blueprint digest does not match"));
                 return;
             }
-            reception.discard();
-            outcome.assembled(bytes);
         } catch (IOException | RuntimeException failure) {
             reception.discard();
             outcome.failed(failure);
+            return;
         }
+        // 成功回调自身抛错也不撤销已验证暂存；回收责任属于持有 reception 的调用者。
+        outcome.assembled(bytes);
     }
 }

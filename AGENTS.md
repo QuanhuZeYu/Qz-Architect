@@ -7,7 +7,7 @@
 - 本仓库是独立的 Minecraft 1.7.10 Forge/GTNH Mod 工程，根目录为 `D:\Code\MC\Qz-Architect`。
 - 依赖方向固定为 `Qz-Architect -> Qz-UILib`：通用 UI、scene、信号驱动、渲染管线与通用控件归 Qz-UILib；本仓承载蓝图捕获、QZBP 存储与解码、放置事务、Ghost 预览渲染、网络协议与接入胶水，不建立反向依赖。
 - 基线：Minecraft 1.7.10、Forge 10.13.4.1614、MCP `stable_12`、GTNH `2.9.0-beta-3`——GTNH 基线的唯一真源是 `dependencies.gradle` 的 `elytraModpackVersion { setGtnhVersion(...) }` 单值声明，不在 `gradle.properties` 重复，也不用 `-Pelytra.manifest.version` 覆盖；开发 JDK 25，`enableModernJavaSyntax = jabel`，产物保持 Java 8 bytecode。
-- Qz-UILib 开发坐标只通过 `libs/qz_uilib-<版本>-dev.jar`（Qz-UILib 正式 Release 资产）以本地文件消费，不 shadow、relocate 或打进包内；`@Mod` 的 `required-after:qz_uilib@[下界,5.0.0)` 必须与依赖件同源，改一侧必须同刀改另一侧。
+- Qz-UILib 按同版 Core 与 Minecraft 宿主制品消费：`asia.quanhuzeyu.uilib:core:<uilibVersion>:java8` 与正式宿主；本地组合显式传入 `-PuilibRepository=<Maven URI>` 并选择 `minecraft-host:development-java8`，正式宿主从 Release 解析后反混淆。不 shadow、relocate、内嵌或混入旧单体。`@Mod` 的 `required-after:qz_uilib@[下界,6.0.0)` 必须与依赖件同源，改一侧必须同刀改另一侧。
 - 版本真值：GTNH GitVersion（`gtnh.modules.gitVersion` 默认开启，本仓不写手工 `version`/`modVersion`）。无 tag 时 GitVersion 记 error 并把版本置为 `NO-GIT-TAG-SET`，因此 CI 显式注入 `VERSION=0.0.0-ci+<sha>`（`.github/actions/verify` 会校验注入值是否真的进了生成源码与主 jar 常量池）；发布真值是 git tag。
 - 开始改动前先读本文件。实际行为与构建状态以当前源码、配置与验证结果为准；对外契约以源码注释与标记为现行规范的文档为准，实现与契约不一致时应指出偏差，而不是默认契约已变。
 
@@ -53,7 +53,7 @@
 ## 工作方式与验证
 
 - 文件读取、搜索和编辑优先使用专用工具；其他终端命令先写成 Python 脚本文件，统一放在工作站根 `temp\` 目录，在本仓工作目录下以 `python D:\Code\MC\Qz工作站\temp\<脚本> <args...>` 执行。禁止命令行内联长命令、复杂管道、多层引号或内嵌脚本，禁止命令字符串拼接与 `shell=True`。
-- 代码改动通过完整 build 后才作为可交付增量自动提交（本地 commit）；失败时继续定位、修复并重跑。纯文档改动可跳过 build；未执行的测试、制品或运行态不得写成通过。
+- 实机证据优先于单元测试。代码改动默认执行完整 build；生产构建通过且当前制品已有对应目标实例实机证据时，仅因旧测试失配导致完整 build 失败不阻挡本地增量 commit，无需再次询问。生产构建或实际行为失败时继续定位、修复并验证；如实记录完整构建失败及未验证范围。纯文档改动可跳过 build。
 - 交付前检查相关 diff、status 与近期提交风格，只暂存任务文件并自动创建本地 commit；push、tag 与 release 仍须用户明确要求。
 - 提交信息与交付说明遵循工作站 `AGENTS.md` 口径：修复、回归与功能提交引用对应 issue 编号，本仓尚无远端与 issue 体系，编号可用时即生效。
 

@@ -8,7 +8,7 @@
 
 把「找蓝图 → 调整空间 → 创建投影 → 供料与建造」组织成连续工作流。采用 shadcn 的中性表面、清晰字阶、细边框和主次按钮；常用动作稳定可达，世界编辑优先保留视野。
 
-推荐在当前 UILib 的正式主题、布局、集合控件和声明式动效 API 上实现。Architect 仍依赖 4.11 单体开发件，完整迁移须另获依赖与兼容边界授权；不把内部动画入口或两代库混用当作替代。
+采用当前 UILib split5 的正式主题、布局、集合控件和声明式动效 API。Architect 从 4.11 单体完整迁到同版 Core、Platform 与 Minecraft 宿主制品，生产消费经显式 Maven 坐标选择；本任务同时完成旧网络与配置接入的归属迁移。
 
 备选是在既有 4.11 上先完成现代视觉与信息重组：可复用主题、Flex、虚拟网格和 Dialog 过渡，但缺少新版 spring/presence 和通用虚拟数据表，不满足完整动效目标。该取舍由使用者决定，不默认降低目标。
 
@@ -60,7 +60,7 @@
 
 命名、重命名、分组与删除共用 Dialog 结构，沿用各自校验与回调：显示名按 UTF-8 字节数校验；分组完全留空表示根目录、纯空白非法；捕获命名 Esc/跳过继续采用调用方既有语义。错误留在字段旁，失败不关闭上下文。
 
-任务卡只保留当前焦点或活动操作的名称、状态、进度与主要阻塞；操作提示按实际模式显示。无任务时收起；正常 HUD 不放业务按钮，布局编辑、锚点和持久化继续归 UILib。
+任务卡只保留当前焦点或活动操作的名称、状态、进度与主要阻塞；操作提示按实际模式显示。无任务时收起；正常 HUD 不放业务按钮。布局、锚点、拖拽与呈现沿 UILib 正式 SceneHud/MinecraftHudEditorScreen；两个稳定 HUD 标识的位置与缩放由 Architect 唯一客户端 ConfigDocument 原子持久化。
 
 设置页沿用现有 Schema 生成框架，统一主题与表单层级。只编辑客户端偏好；默认步长/视角档位仍只影响下次开屏，不覆盖当前临时选档。
 
@@ -68,19 +68,19 @@
 
 Screen/宿主负责平台生命周期和导航；页面声明布局、绑定和业务意图；档案状态、放置草稿、投影权威读数各自拥有唯一事实源。只抽真正复用的对象栏、动作区、位移控件和表单呈现，不再扩大万能 BlueprintUi。
 
-现有依赖可复用 SceneThemes/SceneSurfaceBinder、SceneVirtualGrid、SceneDialog、keyed 有界分页。新版接入则使用 SceneAppearance、SceneLayouts、SceneDataTable/SceneVirtualList、SceneMasterDetail、SceneTabs、SceneAnimatedContent、SceneMotion 与 MinecraftSceneScreen/MinecraftSceneHud；不混用两代对象。右侧编辑栏组合正式布局与层能力，UILib 没有现成 SceneSheet，不自造通用动画或渲染系统。
+新版接入使用 SceneAppearance、SceneLayouts、SceneDataTable/SceneVirtualList、SceneMasterDetail、SceneTabs、SceneAnimatedContent、SceneMotion 与 MinecraftSceneScreen/MinecraftSceneHud。右侧编辑栏组合正式布局与层能力，UILib 没有现成 SceneSheet，不自造通用动画或渲染系统。
 
 主题、密度、窗口/缩放、字体、语言、资源和服务端读数变化必须有失效来源。列表与材料只挂可见项及有限预取；选择、草稿与在途请求不归虚拟行持有。后台只做文件工作并投递结果，UI 更新归所属客户端域；关闭页面释放绑定、监听和输入范围，不终止服务端任务。
 
 ## 迁移边界与实施次序
 
-完整新版实现需要先裁定 Architect 从 4.11 单体迁移到当前 split 5 同版制品。这里不能只替换 jar：旧 UI/HUD/配置宿主需要改接，新版不再提供旧 NetService/NetStream 与 club.heiqi.config；网络与配置接入必须同时有明确归属。旧单体不能与新版 split 并装。
+当前实施采用 Architect 从 4.11 单体完整迁移到 split5 同版制品的路线。UI/HUD 使用正式新宿主；原 NetService/NetStream 的业务门面归 Architect 自有 Forge 传输，配置以 UILib typed ConfigDocument 为唯一文档权威；旧单体退出生产依赖。
 
 依赖坐标、@Mod 兼容区间、相关 AGENTS 条款及网络/配置接入迁移属于需明确授权的范围。UI 设计不授权改变 QZBP、业务协议定义/错误码、安全限额、世界事务、供料结算或版本/发布策略。迁移前须核对并保留完整分片与恢复语义；真实 wire 变化再按该范围裁定，不能隐藏在换皮里。
 
-获准后顺序：确认同版制品及宿主接入 → 收口动态主题/本地化与生命周期 → 蓝图库 → 放置编辑 → 控制台 → 对话框/HUD/设置统一 → 交叉审查与完整 build。生产依赖按 Core → Platform → Minecraft → Architect 验证；代码通过目标仓完整 build 后创建本地提交。
+实施顺序：确认同版制品及宿主接入 → 收口动态主题/本地化与生命周期 → 蓝图库 → 放置编辑 → 控制台 → 对话框/HUD/设置统一 → 交叉审查与完整 build。生产依赖按 Core → Platform → Minecraft → Architect 验证；代码通过目标仓完整 build 后创建本地提交。
 
-未经明确授权不新增、修改或删除测试，不启动游戏，不执行 push/tag/release。视觉原型使用示例数据，仅验证布局和交互提案；不作为 Minecraft 集成或实际动效验收证据。
+用户选择运行时探针与便于实机运行的脚本，并授权部署到 RC2 实例。测试源码保持原样；生产编译、打包、既有测试适用性与真实实例结果分别记录。不执行 push/tag/release。视觉原型使用示例数据，只作为布局和交互提案。
 
 ## 反馈与验收
 

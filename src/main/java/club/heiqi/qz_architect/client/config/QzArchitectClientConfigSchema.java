@@ -3,35 +3,25 @@ package club.heiqi.qz_architect.client.config;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 
-import club.heiqi.config.schema.ConfigSchema;
 import club.heiqi.qz_architect.blueprint.transfer.ShardRetryPolicy;
 import club.heiqi.qz_architect.client.placement.ClientPlacementSession;
+import club.heiqi.qz_architect.integration.ConfigDiskRepair;
+import club.heiqi.uilib.ui.config.ConfigCodec;
+import club.heiqi.uilib.ui.config.ConfigCodecs;
+import club.heiqi.uilib.ui.config.ConfigDocument;
+import club.heiqi.uilib.ui.config.ConfigException;
+import club.heiqi.uilib.ui.config.ConfigKey;
+import club.heiqi.uilib.ui.config.ConfigSchema;
+import club.heiqi.uilib.ui.scene.hud.SceneHudPlacement;
 
 /**
- * Qz-Architect 客户端偏好 Schema（纯配置层，零 MC / LWJGL / UILib UI 依赖）。
- *
- * <p>配置键同属 {@value #SECTION} 区块，全路径为 {@code client.<key>}。落点是<b>独立文件</b>
- * {@code config/qz_architect_client.yaml}，与承载 13 项服务端解码限额的 {@code config/qz_architect.yaml}
- * 分开存储：配置页的保存是「整份草稿写回本文件」，若两个区块同文件，客户端界面的一次保存就会重写服务端
- * 限额文件，既与「运维写入口只有指令 /qz_architect config」的既有契约冲突，也会在联机客户端上把本地那份
- * 无效副本呈现成可编辑的服务端限额；单机时集成服务端与客户端共用同一个 config 目录，分开存储同样更干净
- * （服务端只读自己的文件，客户端偏好改动不触碰限额文件）。理由的完整版见 {@link QzArchitectClientConfig}。</p>
- *
- * <p><b>键类型为什么是 INTEGER / BOOLEAN</b>：三个数值键的语义都是整数（格 / 度 / 字节），
- * UILib 的 INTEGER 落盘就是十进制整数字面量（{@code 8}，不是历史 NUMBER 形态的 {@code 8.0}），与键语义同形。
- * 不选 STRING / CHOICE 的原因：UILib 的 disk 路径按字段类型做严格 NodeType 检查——STRING / CHOICE 键在手改
- * YAML 时漏写引号（{@code defaultMoveStep: 1}）会被判为类型错误并触发整份文件的坏文件恢复链（服务端 18 键
- * 与这里同规）。「是不是整数值」由 UILib 的 {@code IntegerCodec} 判读：整数值形态（{@code 8} / {@code 8.0}，
- * 历史 NUMBER 落盘留下的旧形态）读成同一 {@link Long}，小数 / 超 64 位域判读失败。
- * 面板的档位表由 {@link #ladderWith} 把配置值
- * 并入 {@link #MOVE_STEP_LADDER} / {@link #ANGLE_STEP_LADDER} 得到，因此配置了档位表外的合法步长（例如 4 格）
- * 也不会被静默改写成别的档位。</p>
- *
- * <p>label 用键名本身、helper 写人类可读说明：UILib 配置层没有 label/helper 的语言表通道（label/helper 是
- * 字面量），因此界面上的中英文本由 {@link QzArchitectConfigLocalization} 以代理渲染器覆盖，这里的字面量是
- * 语言键缺失时的兜底。</p>
+ * 客户端独立偏好声明；固定 typed key 实例，文件绝不包含服务端限额。
+ * 数值沿精确 long codec，读取越界只回落该键；提交按本类同源范围拒绝。
+ * 默认步长只作用于下次开屏，合法自定义档位由 ladderWith 并入。
  */
 public final class QzArchitectClientConfigSchema {
 
@@ -138,7 +128,7 @@ public final class QzArchitectClientConfigSchema {
     public static final List<String> ANGLE_STEP_LADDER =
         Collections.unmodifiableList(Arrays.asList("5", "45", "90"));
 
-    /** 配置键名（保序）；{@link #paths()} 与代理渲染器的覆盖集合以此为准。 */
+    /** 配置键名（保序）；{@link #paths()} 与配置页覆盖集合以此为准。 */
     private static final List<String> KEYS = Collections.unmodifiableList(Arrays.asList(
         FOLLOW_PLACEMENT_CAMERA,
         BLUEPRINT_OUTLINE_WIDTH,
@@ -155,103 +145,220 @@ public final class QzArchitectClientConfigSchema {
 
     private QzArchitectClientConfigSchema() {}
 
-    /**
-     * 构建不可变配置 Schema。
-     *
-     * <p>三个数值键声明 {@code range}：本文件的读取路径没有服务端那种「整表 reload 校验」，range 只被配置页
-     * 的草稿校验消费（输入越界即时可见），读取路径另有同源的越界回落（{@link QzArchitectClientConfig}），
-     * 两条路径的边界值都取自本类常量。界都远小于 2^53，INTEGER 以 double 承载 range 不丢精度。</p>
-     *
-     * @return ConfigSchema
-     */
-    public static ConfigSchema create() {
-        return ConfigSchema.builder("qz_architect")
-            .title("Qz Architect 客户端偏好")
-            .section(SECTION)
-                .title("客户端")
-                .bool(FOLLOW_PLACEMENT_CAMERA)
-                    .defaultValue(Boolean.TRUE)
-                    .label(FOLLOW_PLACEMENT_CAMERA)
-                    .helper("打开投影放置面板时，视角跟随蓝图中心")
-                    .build()
-                .integer(BLUEPRINT_OUTLINE_WIDTH)
-                    .defaultValue(Long.valueOf(DEFAULT_OUTLINE_WIDTH))
-                    .range(MIN_OUTLINE_WIDTH, MAX_OUTLINE_WIDTH)
-                    .label(BLUEPRINT_OUTLINE_WIDTH)
-                    .helper("蓝图包围盒与扫描线的宽度（像素）")
-                    .build()
-                .integer(BLUEPRINT_HOLOGRAM_OPACITY)
-                    .defaultValue(Long.valueOf(DEFAULT_HOLOGRAM_OPACITY))
-                    .range(MIN_HOLOGRAM_OPACITY, MAX_HOLOGRAM_OPACITY)
-                    .label(BLUEPRINT_HOLOGRAM_OPACITY)
-                    .helper("蓝图全息模型不透明度（0–100%，默认 70%）；保存后生效，0 隐藏模型，范围框与冲突提示不受影响")
-                    .build()
-                .integer(DEFAULT_MOVE_STEP)
-                    .defaultValue(Long.valueOf(DEFAULT_MOVE_STEP_VALUE))
-                    .range(MIN_MOVE_STEP, MAX_MOVE_STEP)
-                    .label(DEFAULT_MOVE_STEP)
-                    .helper("放置面板「移动步长」的默认档位（格，" + MIN_MOVE_STEP + ".." + MAX_MOVE_STEP
+    public static final ConfigKey<Boolean> FOLLOW_PLACEMENT_CAMERA_KEY =
+        new ConfigKey<Boolean>(path(FOLLOW_PLACEMENT_CAMERA), ConfigCodecs.BOOLEAN, Boolean.TRUE)
+            .withComment("打开投影放置面板时，视角跟随蓝图中心");
+
+    public static final ConfigKey<Long> BLUEPRINT_OUTLINE_WIDTH_KEY =
+        new ConfigKey<Long>(path(BLUEPRINT_OUTLINE_WIDTH), ConfigDiskRepair.INTEGER, Long.valueOf(DEFAULT_OUTLINE_WIDTH))
+            .withComment("蓝图包围盒与扫描线的宽度（像素）");
+
+    public static final ConfigKey<Long> BLUEPRINT_HOLOGRAM_OPACITY_KEY =
+        new ConfigKey<Long>(path(BLUEPRINT_HOLOGRAM_OPACITY), ConfigDiskRepair.INTEGER, Long.valueOf(DEFAULT_HOLOGRAM_OPACITY))
+            .withComment("蓝图全息模型不透明度（0–100%，默认 70%）；保存后生效，0 隐藏模型，范围框与冲突提示不受影响");
+
+    public static final ConfigKey<Long> DEFAULT_MOVE_STEP_KEY =
+        new ConfigKey<Long>(path(DEFAULT_MOVE_STEP), ConfigDiskRepair.INTEGER, Long.valueOf(DEFAULT_MOVE_STEP_VALUE))
+            .withComment("放置面板「移动步长」的默认档位（格，" + MIN_MOVE_STEP + ".." + MAX_MOVE_STEP
                             + "）。只决定下次打开面板时选中哪一档，面板内仍可临时改档；"
-                            + "档位表外的合法值会作为额外一段并入档位表")
-                    .build()
-                .integer(DEFAULT_ANGLE_STEP)
-                    .defaultValue(Long.valueOf(DEFAULT_ANGLE_STEP_VALUE))
-                    .range(MIN_ANGLE_STEP, MAX_ANGLE_STEP)
-                    .label(DEFAULT_ANGLE_STEP)
-                    .helper("放置面板「视角步长」的默认档位（度，" + MIN_ANGLE_STEP + ".." + MAX_ANGLE_STEP
-                            + "）。只决定下次打开面板时选中哪一档，面板内仍可临时改档")
-                    .build()
-                .bool(SHOW_CAPTURE_HUD)
-                    .defaultValue(Boolean.valueOf(DEFAULT_SHOW_CAPTURE_HUD))
-                    .label(SHOW_CAPTURE_HUD)
-                    .helper("关闭后不再显示捕获状态 HUD；捕获流程本身与其聊天栏反馈不受影响")
-                    .build()
-                .bool(SHOW_TOASTS)
-                    .defaultValue(Boolean.valueOf(DEFAULT_SHOW_TOASTS))
-                    .label(SHOW_TOASTS)
-                    .helper("关闭后放置 / 重命名等反馈不再走界面内 toast，改为聊天栏消息")
-                    .build()
-                .bool(WELCOME_SHOWN)
-                    .defaultValue(Boolean.valueOf(DEFAULT_WELCOME_SHOWN))
-                    .label(WELCOME_SHOWN)
-                    .helper("一次性捕获提示是否已经显示过；取消勾选可在下次进入世界时再看一次")
-                    .build()
-                .integer(MAX_BLUEPRINT_BYTES)
-                    .defaultValue(Long.valueOf(DEFAULT_MAX_BLUEPRINT_BYTES))
-                    .range(MIN_MAX_BLUEPRINT_BYTES, MAX_MAX_BLUEPRINT_BYTES)
-                    .label(MAX_BLUEPRINT_BYTES)
-                    .helper("本机愿意发送给服务端的蓝图字节上限（" + MIN_MAX_BLUEPRINT_BYTES + "..）。"
+                            + "档位表外的合法值会作为额外一段并入档位表");
+
+    public static final ConfigKey<Long> DEFAULT_ANGLE_STEP_KEY =
+        new ConfigKey<Long>(path(DEFAULT_ANGLE_STEP), ConfigDiskRepair.INTEGER, Long.valueOf(DEFAULT_ANGLE_STEP_VALUE))
+            .withComment("放置面板「视角步长」的默认档位（度，" + MIN_ANGLE_STEP + ".." + MAX_ANGLE_STEP
+                            + "）。只决定下次打开面板时选中哪一档，面板内仍可临时改档");
+
+    public static final ConfigKey<Boolean> SHOW_CAPTURE_HUD_KEY =
+        new ConfigKey<Boolean>(path(SHOW_CAPTURE_HUD), ConfigCodecs.BOOLEAN, Boolean.valueOf(DEFAULT_SHOW_CAPTURE_HUD))
+            .withComment("关闭后不再显示捕获状态 HUD；捕获流程本身与其聊天栏反馈不受影响");
+
+    public static final ConfigKey<Boolean> SHOW_TOASTS_KEY =
+        new ConfigKey<Boolean>(path(SHOW_TOASTS), ConfigCodecs.BOOLEAN, Boolean.valueOf(DEFAULT_SHOW_TOASTS))
+            .withComment("关闭后放置 / 重命名等反馈不再走界面内 toast，改为聊天栏消息");
+
+    public static final ConfigKey<Boolean> WELCOME_SHOWN_KEY =
+        new ConfigKey<Boolean>(path(WELCOME_SHOWN), ConfigCodecs.BOOLEAN, Boolean.valueOf(DEFAULT_WELCOME_SHOWN))
+            .withComment("一次性捕获提示是否已经显示过；取消勾选可在下次进入世界时再看一次");
+
+    public static final ConfigKey<Long> MAX_BLUEPRINT_BYTES_KEY =
+        new ConfigKey<Long>(path(MAX_BLUEPRINT_BYTES), ConfigDiskRepair.INTEGER, Long.valueOf(DEFAULT_MAX_BLUEPRINT_BYTES))
+            .withComment("本机愿意发送给服务端的蓝图字节上限（" + MIN_MAX_BLUEPRINT_BYTES + "..）。"
                             + "实际生效值取它与服务端 maxQzbpBytes 的更小者，由服务端夹取后回发；"
-                            + "服务端上限本身仍只能用 /qz_architect config 修改")
-                    .build()
-                .integer(SHARD_MAX_ATTEMPTS)
-                    .defaultValue(Long.valueOf(ShardRetryPolicy.DEFAULT_MAX_ATTEMPTS))
-                    .range(MIN_SHARD_MAX_ATTEMPTS, MAX_SHARD_MAX_ATTEMPTS)
-                    .label(SHARD_MAX_ATTEMPTS)
-                    .helper("捕获传输的片级重传上限（" + MIN_SHARD_MAX_ATTEMPTS + ".." + MAX_SHARD_MAX_ATTEMPTS
+                            + "服务端上限本身仍只能用 /qz_architect config 修改");
+
+    public static final ConfigKey<Long> SHARD_MAX_ATTEMPTS_KEY =
+        new ConfigKey<Long>(path(SHARD_MAX_ATTEMPTS), ConfigDiskRepair.INTEGER, Long.valueOf(ShardRetryPolicy.DEFAULT_MAX_ATTEMPTS))
+            .withComment("捕获传输的片级重传上限（" + MIN_SHARD_MAX_ATTEMPTS + ".." + MAX_SHARD_MAX_ATTEMPTS
                             + "，默认 " + ShardRetryPolicy.DEFAULT_MAX_ATTEMPTS
-                            + "）；用尽仍失败则本次捕获以网络失败收口")
-                    .build()
-                .integer(SHARD_BACKOFF_MILLIS)
-                    .defaultValue(Long.valueOf(ShardRetryPolicy.DEFAULT_BACKOFF_BASE_MILLIS))
-                    .range(MIN_SHARD_BACKOFF_MILLIS, MAX_SHARD_BACKOFF_MILLIS)
-                    .label(SHARD_BACKOFF_MILLIS)
-                    .helper("片级重传的退避基数（毫秒，默认 " + ShardRetryPolicy.DEFAULT_BACKOFF_BASE_MILLIS
-                            + "）：第 n 次重试等待 base×2^(n-1)，并封顶在单次超时；0 = 立即重试")
-                    .build()
-                .integer(SHARD_TIMEOUT_MILLIS)
-                    .defaultValue(Long.valueOf(ShardRetryPolicy.DEFAULT_TIMEOUT_MILLIS))
-                    .range(MIN_SHARD_TIMEOUT_MILLIS, MAX_SHARD_TIMEOUT_MILLIS)
-                    .label(SHARD_TIMEOUT_MILLIS)
-                    .helper("片级单次超时（毫秒，默认 " + ShardRetryPolicy.DEFAULT_TIMEOUT_MILLIS
-                            + "），同时是退避等待的封顶")
-                    .build()
-            .endSection()
-            .build();
+                            + "）；用尽仍失败则本次捕获以网络失败收口");
+
+    public static final ConfigKey<Long> SHARD_BACKOFF_MILLIS_KEY =
+        new ConfigKey<Long>(path(SHARD_BACKOFF_MILLIS), ConfigDiskRepair.INTEGER, Long.valueOf(ShardRetryPolicy.DEFAULT_BACKOFF_BASE_MILLIS))
+            .withComment("片级重传的退避基数（毫秒，默认 " + ShardRetryPolicy.DEFAULT_BACKOFF_BASE_MILLIS
+                            + "）：第 n 次重试等待 base×2^(n-1)，并封顶在单次超时；0 = 立即重试");
+
+    public static final ConfigKey<Long> SHARD_TIMEOUT_MILLIS_KEY =
+        new ConfigKey<Long>(path(SHARD_TIMEOUT_MILLIS), ConfigDiskRepair.INTEGER, Long.valueOf(ShardRetryPolicy.DEFAULT_TIMEOUT_MILLIS))
+            .withComment("片级单次超时（毫秒，默认 " + ShardRetryPolicy.DEFAULT_TIMEOUT_MILLIS
+                            + "），同时是退避等待的封顶");
+
+    /** 专用 HUD 编辑器的唯一布局文档键；常规偏好 paths() 不包含此复合字段。 */
+    public static final String HUD_PLACEMENTS = "hudPlacements";
+    public static final Map<String, SceneHudPlacement> DEFAULT_HUD_PLACEMENTS = defaultHudPlacements();
+
+    private static Map<String, SceneHudPlacement> defaultHudPlacements() {
+        Map<String, SceneHudPlacement> defaults = new LinkedHashMap<String, SceneHudPlacement>();
+        defaults.put("qz_architect:task_card", new SceneHudPlacement(SceneHudPlacement.Anchor.TOP_RIGHT, -8D, 8D, 1F));
+        defaults.put("qz_architect:operation_hint", new SceneHudPlacement(SceneHudPlacement.Anchor.BOTTOM_LEFT, 8D, -8D, 1F));
+        return Collections.unmodifiableMap(defaults);
+    }
+
+    private static final ConfigCodec<SceneHudPlacement> HUD_PLACEMENT_CODEC = ConfigCodecs.<SceneHudPlacement>object()
+        .requiredField("anchor", ConfigCodecs.STRING, value -> value.anchor.name())
+        .field("offsetX", ConfigCodecs.DOUBLE, Double.valueOf(0D), value -> Double.valueOf(value.offsetX))
+        .field("offsetY", ConfigCodecs.DOUBLE, Double.valueOf(0D), value -> Double.valueOf(value.offsetY))
+        .field("scale", ConfigCodecs.DOUBLE, Double.valueOf(1D), value -> Double.valueOf(value.scale))
+        .build(values -> new SceneHudPlacement(SceneHudPlacement.Anchor.valueOf((String) values.get("anchor")),
+            ((Double) values.get("offsetX")).doubleValue(), ((Double) values.get("offsetY")).doubleValue(),
+            ((Double) values.get("scale")).floatValue()));
+
+    private static final ConfigCodec<Map<String, SceneHudPlacement>> HUD_LAYOUT_CODEC =
+        new ConfigCodec<Map<String, SceneHudPlacement>>() {
+            private final ConfigCodec<Map<String, SceneHudPlacement>> entries = ConfigCodecs.mapOf(HUD_PLACEMENT_CODEC);
+
+            @Override
+            public Map<String, SceneHudPlacement> read(Object value, String path) {
+                if (value instanceof Map) {
+                    for (Object id : ((Map<?, ?>) value).keySet()) {
+                        requireKnownHud(id, path);
+                    }
+                }
+                return normalizeHudPlacements(entries.read(value, path), path);
+            }
+
+            @Override
+            public Object write(Map<String, SceneHudPlacement> value) {
+                return entries.write(snapshot(value));
+            }
+
+            @Override
+            public Map<String, SceneHudPlacement> snapshot(Map<String, SceneHudPlacement> value) {
+                return entries.snapshot(normalizeHudPlacements(value, path(HUD_PLACEMENTS)));
+            }
+        };
+
+    public static final ConfigKey<Map<String, SceneHudPlacement>> HUD_PLACEMENTS_KEY =
+        new ConfigKey<Map<String, SceneHudPlacement>>(path(HUD_PLACEMENTS), HUD_LAYOUT_CODEC, DEFAULT_HUD_PLACEMENTS)
+            .withComment("HUD 布局：锚点、framebuffer 像素偏移与内容缩放；仅 HUD 编辑器整批保存，未知 HUD 标识拒绝");
+
+    private static Map<String, SceneHudPlacement> normalizeHudPlacements(Map<String, SceneHudPlacement> value, String path) {
+        if (value == null) {
+            throw new ConfigException(path, "HUD 布局不能为空");
+        }
+        Map<String, SceneHudPlacement> normalized = new LinkedHashMap<String, SceneHudPlacement>(DEFAULT_HUD_PLACEMENTS);
+        for (Map.Entry<String, SceneHudPlacement> entry : value.entrySet()) {
+            requireKnownHud(entry.getKey(), path);
+            if (entry.getValue() == null) {
+                throw new ConfigException(path + "." + entry.getKey(), "HUD 位置不能为空");
+            }
+            normalized.put(entry.getKey(), entry.getValue());
+        }
+        return Collections.unmodifiableMap(normalized);
+    }
+
+    private static void requireKnownHud(Object id, String path) {
+        if (!DEFAULT_HUD_PLACEMENTS.containsKey(id)) {
+            throw new ConfigException(path + "." + id, "未知 HUD 标识：" + id);
+        }
+    }
+
+    public static final ConfigSchema SCHEMA = ConfigSchema.of(
+        FOLLOW_PLACEMENT_CAMERA_KEY,
+        BLUEPRINT_OUTLINE_WIDTH_KEY,
+        BLUEPRINT_HOLOGRAM_OPACITY_KEY,
+        DEFAULT_MOVE_STEP_KEY,
+        DEFAULT_ANGLE_STEP_KEY,
+        SHOW_CAPTURE_HUD_KEY,
+        SHOW_TOASTS_KEY,
+        WELCOME_SHOWN_KEY,
+        MAX_BLUEPRINT_BYTES_KEY,
+        SHARD_MAX_ATTEMPTS_KEY,
+        SHARD_BACKOFF_MILLIS_KEY,
+        SHARD_TIMEOUT_MILLIS_KEY,
+        HUD_PLACEMENTS_KEY);
+    private static final Map<String, ConfigKey<?>> DECLARATIONS = declarations();
+    private static final Map<String, Range> RANGES = ranges();
+
+    private static Map<String, ConfigKey<?>> declarations() {
+        Map<String, ConfigKey<?>> result = new LinkedHashMap<String, ConfigKey<?>>();
+        for (ConfigKey<?> key : SCHEMA.keys()) {
+            result.put(key.name(), key);
+        }
+        return Collections.unmodifiableMap(result);
+    }
+
+    private static Map<String, Range> ranges() {
+        Map<String, Range> result = new LinkedHashMap<String, Range>();
+        result.put(path(BLUEPRINT_OUTLINE_WIDTH), new Range(MIN_OUTLINE_WIDTH, MAX_OUTLINE_WIDTH));
+        result.put(path(BLUEPRINT_HOLOGRAM_OPACITY), new Range(MIN_HOLOGRAM_OPACITY, MAX_HOLOGRAM_OPACITY));
+        result.put(path(DEFAULT_MOVE_STEP), new Range(MIN_MOVE_STEP, MAX_MOVE_STEP));
+        result.put(path(DEFAULT_ANGLE_STEP), new Range(MIN_ANGLE_STEP, MAX_ANGLE_STEP));
+        result.put(path(MAX_BLUEPRINT_BYTES), new Range(MIN_MAX_BLUEPRINT_BYTES, MAX_MAX_BLUEPRINT_BYTES));
+        result.put(path(SHARD_MAX_ATTEMPTS), new Range(MIN_SHARD_MAX_ATTEMPTS, MAX_SHARD_MAX_ATTEMPTS));
+        result.put(path(SHARD_BACKOFF_MILLIS), new Range(MIN_SHARD_BACKOFF_MILLIS, MAX_SHARD_BACKOFF_MILLIS));
+        result.put(path(SHARD_TIMEOUT_MILLIS), new Range(MIN_SHARD_TIMEOUT_MILLIS, MAX_SHARD_TIMEOUT_MILLIS));
+        return Collections.unmodifiableMap(result);
+    }
+
+    public static ConfigSchema create() {
+        return SCHEMA;
+    }
+
+    public static ConfigKey<?> keyOfPath(String path) {
+        return DECLARATIONS.get(path);
+    }
+
+    @SuppressWarnings("unchecked")
+    public static ConfigKey<Long> integerKeyOfPath(String path) {
+        ConfigKey<?> key = keyOfPath(path);
+        return key != null && key.codec() == ConfigDiskRepair.INTEGER ? (ConfigKey<Long>) key : null;
+    }
+
+    /** 布尔/未知键返回 null；页面可以据此选择整数控件及展示范围。 */
+    public static Range rangeOfPath(String path) {
+        return RANGES.get(path);
+    }
+
+    /** 仅校验此次写入的键；其它手改越界键继续各自运行态回落，不牵连合法偏好。 */
+    public static void validateUpdates(ConfigDocument candidate, Iterable<ConfigKey<?>> keys) {
+        for (ConfigKey<?> key : keys) {
+            Range range = rangeOfPath(key.name());
+            if (range != null) {
+                Long value = candidate.get(integerKeyOfPath(key.name()));
+                if (!range.contains(value.longValue())) {
+                    throw new ConfigException(key.name(), "数值 " + value + " 超出允许范围 ["
+                        + range.min() + ", " + range.max() + "]");
+                }
+            }
+        }
+    }
+
+    public static final class Range {
+        private final int min;
+        private final int max;
+
+        private Range(int min, int max) {
+            this.min = min;
+            this.max = max;
+        }
+
+        public int min() { return min; }
+        public int max() { return max; }
+        public boolean contains(long value) { return value >= min && value <= max; }
     }
 
     /**
-     * 配置键的全路径（保序，{@code client.<key>}）。
+     * 常规偏好配置页的全路径（保序，{@code client.<key>}），不含专用 HUD 布局字段。
      *
      * @return 不可变全路径列表
      */

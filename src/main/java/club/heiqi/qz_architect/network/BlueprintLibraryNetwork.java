@@ -2,14 +2,8 @@ package club.heiqi.qz_architect.network;
 
 import java.io.IOException;
 import java.nio.file.Path;
-import java.time.Duration;
 import java.util.List;
 import java.util.Objects;
-import java.util.concurrent.Executors;
-import java.util.concurrent.ScheduledExecutorService;
-import java.util.concurrent.ThreadFactory;
-import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicBoolean;
 
 import club.heiqi.qz_architect.QzArchitect;
 import club.heiqi.qz_architect.blueprint.library.BlueprintAccess;
@@ -18,19 +12,11 @@ import club.heiqi.qz_architect.blueprint.library.BlueprintLibrary;
 import club.heiqi.qz_architect.blueprint.library.VisibilityChange;
 import club.heiqi.qz_architect.client.capture.ShardReceptionDriver;
 import club.heiqi.qz_architect.server.ServerBlueprintLibrary;
-import club.heiqi.uilib.net.api.NetBody;
-import club.heiqi.uilib.net.api.NetEndpointId;
-import club.heiqi.uilib.net.api.NetRequest;
-import club.heiqi.uilib.net.api.NetResponse;
-import club.heiqi.uilib.net.api.NetService;
-import club.heiqi.uilib.net.api.NetStreamCall;
-import club.heiqi.uilib.net.api.NetStreamEndpoint;
-import club.heiqi.uilib.net.transport.NetSide;
 import net.minecraft.entity.player.EntityPlayerMP;
 import net.minecraft.world.WorldServer;
 
 /**
- * 库端点（{@code library-v1}）：服务端按 id 提供列表 / 取件 / 逐片 / 可见性切换，客户端按 id 下载
+ * 蓝图库业务路由：服务端按 id 提供列表 / 取件 / 逐片 / 可见性切换，客户端按 id 下载
  * （设计裁定 §四；用户 2026-09-19 裁定 ①②）。
  *
  * <p><b>服务端是唯一真源</b>（不变量 I3）：每一个请求都在服务端用 {@link ServerBlueprintLibrary#viewerOf}
@@ -45,48 +31,17 @@ import net.minecraft.world.WorldServer;
  * <p><b>客户端侧的覆盖面</b>：目前只接「逐片下载」（捕获完成后立刻下载的那条路）。列表与可见性切换的
  * 客户端封装随它们的消费者（库界面批次）一起落地——没有消费者的客户端 API 只是死代码。</p>
  *
- * <p><b>已知边界（永久声明，不再作为发现重复登记）</b>：{@code handleFrame} / {@code replyFailure} /
- * {@code failContext} 与 UILib {@code NetStreamRequestContext} 的活往返无法在纯 JVM 里驱动——障碍不是
- * 它 final（final 构造链仓内已有办法绕开），而是回包要经进程级 {@link NetService} 单例落进 chunk 注册表，
- * 没有替身可用；仓内不打算为测试加生产接缝。可测的那一半已全部抽出来：整请求判定（含「玩家 → 请求方身份」）在 {@link #serve}，逐片结果在
- * {@link #resolveShard}，两者都由 {@code BlueprintLibraryNetworkDispatchTest} 直接驱动。</p>
  */
 public final class BlueprintLibraryNetwork {
 
-    private static final long STREAM_API_MAX_BYTES = 1L << 30;
-
-    /** 片级重试的延迟调度：单线程 daemon；任务内部再投递到客户端主线程执行器。 */
-    private static final ScheduledExecutorService RETRY_SCHEDULER =
-        Executors.newSingleThreadScheduledExecutor(new ThreadFactory() {
-
-            @Override
-            public Thread newThread(Runnable runnable) {
-                Thread thread = new Thread(runnable, "qz-architect-shard-retry");
-                thread.setDaemon(true);
-                return thread;
-            }
-        });
-
-    private static NetStreamEndpoint endpoint;
+    private static boolean registered;
 
     private BlueprintLibraryNetwork() {}
 
     public static synchronized void register() {
-        if (endpoint != null) {
-            return;
-        }
-        endpoint = NetService.getInstance()
-            .stream(NetEndpointId.of(QzArchitect.MODID, "library-v1"))
-            .timeout(Duration.ofMinutes(30L))
-            .maxBytes(STREAM_API_MAX_BYTES)
-            .onRequest(new NetStreamEndpoint.NetStreamHandler() {
-
-                @Override
-                public void onRequest(NetRequest request, NetStreamEndpoint.NetStreamRequestContext context) {
-                    handleRequest(request, context);
-                }
-            })
-            .register();
+        if (registered) return;
+        ArchitectTransport.registerRequest(ArchitectTransport.Route.LIBRARY, BlueprintLibraryNetwork::handleFrame);
+        registered = true;
     }
 
     /**
@@ -102,74 +57,48 @@ public final class BlueprintLibraryNetwork {
      */
     public static void requestShardFrame(
         final String blueprintId, final int shardIndex, final ShardReceptionDriver.Reply reply, long timeoutMillis) {
+        requestShardCall(blueprintId, shardIndex, reply, timeoutMillis);
+    }
+
+    static ArchitectTransport.Call requestShardCall(
+        final String blueprintId, final int shardIndex, final ShardReceptionDriver.Reply reply, long timeoutMillis) {
+        return requestShardCall(blueprintId, shardIndex, reply, timeoutMillis, null);
+    }
+
+    static ArchitectTransport.Call requestShardCall(
+        final String blueprintId, final int shardIndex, final ShardReceptionDriver.Reply reply, long timeoutMillis,
+        ArchitectTransport.Call connection) {
         Objects.requireNonNull(blueprintId, "blueprintId");
         Objects.requireNonNull(reply, "reply");
-        if (endpoint == null) {
-            reply.failure(new IllegalStateException("Architect library stream endpoint is not registered"));
-            return;
+        if (!registered) {
+            reply.failure(new IllegalStateException("Architect library network is not registered"));
+            return null;
         }
-        final AtomicBoolean answered = new AtomicBoolean(false);
-        final ShardReceptionDriver.Reply once = new ShardReceptionDriver.Reply() {
-
-            @Override
-            public void frame(byte[] frame) {
-                if (answered.compareAndSet(false, true)) {
-                    reply.frame(frame);
-                }
-            }
-
-            @Override
-            public void failure(Throwable failure) {
-                if (answered.compareAndSet(false, true)) {
-                    reply.failure(failure);
-                }
-            }
-        };
-        scheduleOnClientThread(timeoutMillis, new Runnable() {
-
-            @Override
-            public void run() {
-                if (answered.compareAndSet(false, true)) {
-                    reply.failure(new IOException("Blueprint shard " + shardIndex
-                        + " timed out after " + timeoutMillis + " ms"));
-                }
-            }
-        });
-        final NetStreamCall call;
+        final ArchitectTransport.Call call;
         try {
-            call = endpoint.call(NetRequest.binary(BlueprintLibraryProtocol.encodeRequest(
-                BlueprintLibraryProtocol.Request.shard(blueprintId, shardIndex))));
+            call = ArchitectTransport.call(ArchitectTransport.Route.LIBRARY,
+                BlueprintLibraryProtocol.encodeRequest(BlueprintLibraryProtocol.Request.shard(blueprintId, shardIndex)),
+                timeoutMillis, CaptureDownloadBudget.shardLimit(), connection);
         } catch (IOException | RuntimeException failure) {
-            // 未检查异常也要收成这一片的失败：逃逸出去会让重试/续收路径静默停摆（异常被 CompletableFuture
-            // 吞掉或退到主线程），该片只能等超时看门狗拉回（第 68 路 O2）。
-            once.failure(failure);
-            return;
+            reply.failure(failure);
+            return null;
         }
+        // 配对、超时与取消共享同一请求状态；正常回执和超时只能完成同一个 future 一次。
         call.future().whenCompleteAsync((response, failure) -> {
             if (failure != null) {
-                once.failure(failure);
+                reply.failure(failure);
                 return;
             }
-            try {
-                if (!response.isOk() || !response.getContentType().isBinary()) {
-                    throw new IOException("Blueprint shard " + shardIndex + " was rejected");
-                }
-                once.frame(response.getBody().getBytes());
-            } catch (IOException | RuntimeException rejected) {
-                once.failure(rejected);
+            if (!response.isOk()) {
+                reply.failure(new IOException("Blueprint shard " + shardIndex + " was rejected: " + response.text()));
+                return;
             }
-        }, NetService.mainThreadExecutor(NetSide.CLIENT));
+            reply.frame(response.body());
+        }, call.clientExecutor());
+        return call;
     }
 
-    private static void handleRequest(NetRequest request, NetStreamEndpoint.NetStreamRequestContext context) {
-        if (request == null || context == null || !request.getContentType().isBinary()) {
-            replyFailure(context, BlueprintLibraryProtocol.Status.INVALID_REQUEST);
-            return;
-        }
-        handleFrame(request.getBody().getBytes(), context);
-    }
-
-    private static void handleFrame(byte[] frame, final NetStreamEndpoint.NetStreamRequestContext context) {
+    private static void handleFrame(byte[] frame, final ArchitectTransport.RequestContext context) {
         if (frame == null || !BlueprintLibraryProtocol.isLibraryRequest(frame)) {
             replyFailure(context, BlueprintLibraryProtocol.Status.INVALID_REQUEST);
             return;
@@ -182,34 +111,25 @@ public final class BlueprintLibraryNetwork {
             replyFailure(context, BlueprintLibraryProtocol.Status.INVALID_REQUEST);
             return;
         }
-        final Object sender = context.getReceiveContext().getSenderPlayer();
-        context.getReceiveContext().runOnMainThread(new Runnable() {
-
-            @Override
-            public void run() {
-                if (!(sender instanceof EntityPlayerMP) || !(((EntityPlayerMP) sender).worldObj instanceof WorldServer)) {
-                    replyFailure(context, BlueprintLibraryProtocol.Status.INVALID_REQUEST);
-                    return;
-                }
-                EntityPlayerMP player = (EntityPlayerMP) sender;
-                try {
-                    WorldServer world = (WorldServer) player.worldObj;
-                    Path worldDirectory = world.getSaveHandler().getWorldDirectory().toPath();
-                    BlueprintLibrary library = ServerBlueprintLibrary.libraryFor(worldDirectory);
-                    LibraryReply reply = serve(request, player, library);
-                    if (reply.status != BlueprintLibraryProtocol.Status.SUCCESS) {
-                        replyFailure(context, reply.status);
-                        return;
-                    }
-                    context.reply(NetResponse.binary(reply.frame));
-                } catch (IOException | RuntimeException failure) {
-                    QzArchitect.LOG.error("Could not serve Architect library request " + request.kind(), failure);
-                    failContext(context, failure instanceof RuntimeException
-                        ? (RuntimeException) failure
-                        : new IllegalStateException(failure));
-                }
+        EntityPlayerMP player = context.player();
+        if (player == null || !(player.worldObj instanceof WorldServer)) {
+            replyFailure(context, BlueprintLibraryProtocol.Status.INVALID_REQUEST);
+            return;
+        }
+        try {
+            WorldServer world = (WorldServer) player.worldObj;
+            Path worldDirectory = world.getSaveHandler().getWorldDirectory().toPath();
+            BlueprintLibrary library = ServerBlueprintLibrary.libraryFor(worldDirectory);
+            LibraryReply reply = serve(request, player, library);
+            if (reply.status != BlueprintLibraryProtocol.Status.SUCCESS) {
+                replyFailure(context, reply.status);
+                return;
             }
-        });
+            context.reply(reply.frame);
+        } catch (IOException | RuntimeException failure) {
+            QzArchitect.LOG.error("Could not serve Architect library request " + request.kind(), failure);
+            failContext(context, failure);
+        }
     }
 
     /**
@@ -353,47 +273,26 @@ public final class BlueprintLibraryNetwork {
         }
     }
 
-    /**
-     * 退避/超时等待的适配：定时器线程等待，任务回到客户端主线程执行。
-     *
-     * <p><b>不该有「执行器拒绝」兜底</b>（第 68 路 F2 实测）：UILib 的主线程执行器是排队派发器，
-     * 对 {@code NetSide.CLIENT} 只在专用服务端上静默丢弃并告警一次，<b>不抛异常</b>；本类的接收侧只在
-     * 客户端使用，因此不存在可捕获的拒绝。</p>
-     *
-     * <p><b>外层 catch 的触发条件如实写明</b>：只有调度器本身已关停（本类无关停调用，属退出竞态）时
-     * {@code schedule} 才抛 {@code RejectedExecutionException}；此时就地执行发生在<b>调用线程</b>——真实
-     * 链路里就是客户端主线程（首次请求来自回执回调，重试来自主线程排空的任务）。保留它的唯一理由是
-     * 终止性：无论调度器发生什么，driver 都必须收到退避任务。</p>
-     */
+    /** 退避只进入当前连接的 tick 延迟队列；换代或关闭会释放全部待执行任务。 */
     static void scheduleOnClientThread(long delayMillis, final Runnable task) {
-        try {
-            RETRY_SCHEDULER.schedule(new Runnable() {
-
-                @Override
-                public void run() {
-                    NetService.mainThreadExecutor(NetSide.CLIENT).execute(task);
-                }
-            }, delayMillis, TimeUnit.MILLISECONDS);
-        } catch (RuntimeException rejected) {
-            task.run();
-        }
+        ArchitectTransport.scheduleClient(delayMillis, task);
     }
 
     private static void replyFailure(
-        NetStreamEndpoint.NetStreamRequestContext context, BlueprintLibraryProtocol.Status status) {
+        ArchitectTransport.RequestContext context, BlueprintLibraryProtocol.Status status) {
         try {
-            context.reply(NetResponse.of(BlueprintLibraryProtocol.errorCode(status), NetBody.text(status.name())));
+            context.reject(BlueprintLibraryProtocol.errorCode(status), status.name());
         } catch (RuntimeException failure) {
             QzArchitect.LOG.error("Could not send library failure " + status, failure);
             failContext(context, failure);
         }
     }
 
-    private static void failContext(NetStreamEndpoint.NetStreamRequestContext context, RuntimeException failure) {
+    private static void failContext(ArchitectTransport.RequestContext context, Throwable failure) {
         try {
             context.fail(failure);
         } catch (RuntimeException failFailure) {
-            QzArchitect.LOG.error("Could not terminate failed library Stream", failFailure);
+            QzArchitect.LOG.error("Could not terminate failed library request", failFailure);
         }
     }
 }

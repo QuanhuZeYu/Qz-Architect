@@ -2,7 +2,6 @@ package club.heiqi.qz_architect.client;
 
 import java.util.Objects;
 
-import club.heiqi.uilib.ui.reactive.Computed;
 import club.heiqi.uilib.ui.reactive.ReadableSignal;
 
 /** 任务卡片的统一只读内容；完整材料、证据与历史仍由控制台提供。 */
@@ -71,12 +70,15 @@ public final class HudContentModel {
 
     public String getLabel() { return kind.name(); }
 
-    /** 活动操作决定内容归属，旧捕获读数不会遮蔽后来启动的移动或建造。 */
+    /**
+     * 活动操作决定内容归属，旧捕获读数不会遮蔽后来启动的移动或建造。
+     * 这里只声明业务派生；需要缓存的宿主以自己的 domain/Owner 包装，不创建无主订阅。
+     */
     public static ReadableSignal<HudContentModel> combine(
         ReadableSignal<HudContentModel> captureContent, ReadableSignal<HudContentModel> buildContent,
         ReadableSignal<String> worldMode, ReadableSignal<HudFocus> focus,
         ReadableSignal<OperationFocus> activeOperation) {
-        return Computed.create(HudContentModel.empty(), () -> {
+        return () -> {
             OperationFocus operation = activeOperation == null ? null : activeOperation.get();
             if (operation != null && operation.getKind() == OperationFocus.Kind.CAPTURE) {
                 HudContentModel capture = captureContent == null ? null : captureContent.get();
@@ -89,7 +91,7 @@ public final class HudContentModel {
             }
             HudContentModel build = buildContent == null ? null : buildContent.get();
             return build == null ? empty() : build;
-        });
+        };
     }
 
     private static String value(ReadableSignal<String> signal) {

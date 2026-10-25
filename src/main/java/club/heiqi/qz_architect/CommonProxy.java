@@ -9,7 +9,13 @@ import club.heiqi.qz_architect.integration.minecraft.gate.ContainerGateAdapters;
 import club.heiqi.qz_architect.integration.minecraft.material.MaterialSources;
 import club.heiqi.qz_architect.integration.minecraft.te.TileEntityCodecs;
 import club.heiqi.qz_architect.item.ArchitectItems;
+import club.heiqi.qz_architect.network.ArchitectTransport;
 import club.heiqi.qz_architect.network.BlueprintCaptureNetwork;
+import cpw.mods.fml.common.FMLCommonHandler;
+import cpw.mods.fml.common.eventhandler.SubscribeEvent;
+import cpw.mods.fml.common.gameevent.TickEvent;
+import cpw.mods.fml.common.gameevent.PlayerEvent;
+import net.minecraft.entity.player.EntityPlayerMP;
 import club.heiqi.qz_architect.network.BlueprintCaptureProtocol;
 import club.heiqi.qz_architect.network.BlueprintLibraryNetwork;
 import club.heiqi.qz_architect.network.BlueprintPlacementNetwork;
@@ -35,6 +41,8 @@ public class CommonProxy {
         ServerPlacementConfig.reload();
         ArchitectItems.register();
         MinecraftContributions.registerVanilla();
+        ArchitectTransport.bootstrap();
+        FMLCommonHandler.instance().bus().register(new NetworkLifecycle());
         BlueprintCaptureNetwork.register();
         BlueprintLibraryNetwork.register();
         BlueprintPlacementNetwork.register();
@@ -53,6 +61,16 @@ public class CommonProxy {
     }
 
     public void postInit(FMLPostInitializationEvent event) {}
+
+    /** 网络解码完成后只向所属主线程推进业务，不在 Netty 回调内访问世界。 */
+    public static final class NetworkLifecycle {
+        @SubscribeEvent public void tick(TickEvent.ServerTickEvent event) {
+            if (event.phase == TickEvent.Phase.END) ArchitectTransport.serverTick();
+        }
+        @SubscribeEvent public void disconnected(PlayerEvent.PlayerLoggedOutEvent event) {
+            if (event.player instanceof EntityPlayerMP) ArchitectTransport.playerDisconnected((EntityPlayerMP) event.player);
+        }
+    }
 
     /**
      * 加载完成：关闭全部扩展点的注册窗口（设计稿 §3.3 的锚点 ③）。
@@ -86,6 +104,7 @@ public class CommonProxy {
 
     /** 注册服务端限额运维指令；权限门槛由原版 getRequiredPermissionLevel() == 4 把关。 */
     public void serverStarting(FMLServerStartingEvent event) {
+        ArchitectTransport.serverStarted();
         event.registerServerCommand(new QzArchitectCommand(ServerConfigMutationService.fromBootstrap()));
         // 清扫上一次运行崩溃 / 强杀留下的溢出账本临时件：它们只在正常终结时删除，
         // 体积与作用域同阶（现上限下约 600 MB 级），留着就是纯垃圾
@@ -97,6 +116,7 @@ public class CommonProxy {
         ServerProjectionRegistry.getInstance().onServerStopping();
         ServerBlueprintLimitRegistry.getInstance().clear();
         ServerSessionRegistry.getInstance().clear();
+        ArchitectTransport.serverStopped();
     }
 
     /**
