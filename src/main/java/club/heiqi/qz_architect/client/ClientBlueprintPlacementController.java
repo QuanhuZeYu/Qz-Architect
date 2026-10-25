@@ -532,6 +532,13 @@ public final class ClientBlueprintPlacementController {
      * 全新界面，分页位置与滚动状态随之丢失。行按**内容指纹**（路径 + 显示名 + 字节数 + 修改时间）做
      * keyed 复用：内容没变的行连节点都不动，变了的才重建。重命名与删除都走这条路径。</p>
      */
+    /** 只在档案页真正在屏时重扫；后台完成事件不应为了看不见的列表去读磁盘。 */
+    public void refreshBrowserIfVisible() {
+        if (browserScreen != null && minecraft.currentScreen == browserScreen) {
+            refreshBrowser();
+        }
+    }
+
     public void refreshBrowser() {
         try {
             final BlueprintFileLoader.Listing listing = fileLoader.list();

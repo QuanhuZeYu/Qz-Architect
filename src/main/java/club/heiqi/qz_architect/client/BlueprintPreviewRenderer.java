@@ -197,6 +197,12 @@ public final class BlueprintPreviewRenderer {
             if (region != null) {
                 renderShell(region.minX(), region.minY(), region.minZ(), region.maxX(), region.maxY(), region.maxZ());
             }
+        } else if (controller.hasLiveSelectionFor(minecraft.theWorld)) {
+            // 第一角之后实时跟随准星：确认前就能看到会形成的盒子，不用先按下去才知道尺寸。
+            CaptureRegion live = controller.getLiveRegion(minecraft.theWorld);
+            if (live != null) {
+                renderShell(live.minX(), live.minY(), live.minZ(), live.maxX(), live.maxY(), live.maxZ());
+            }
         } else if (placementController.hasPreviewFor(minecraft.theWorld)) {
             RegionBounds bounds = placementController.getPreviewBounds();
             if (bounds != null) {

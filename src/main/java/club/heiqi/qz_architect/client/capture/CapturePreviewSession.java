@@ -23,6 +23,19 @@ public final class CapturePreviewSession {
         this.preview = preview;
     }
 
+    /**
+     * 轴向微调：只替换范围，世界与维度沿用当前预览。
+     *
+     * <p>不走 begin/cancel：那会把一次连续调整拆成"取消再建"，中间任何失败都会丢掉已锁定状态。</p>
+     */
+    public void resize(CaptureRegion region) {
+        Objects.requireNonNull(region, "region");
+        if (preview == null) {
+            throw new IllegalStateException("Cannot resize without an active capture preview");
+        }
+        preview = new CapturePreview(preview.worldIdentityOf(), preview.dimensionOf(), region);
+    }
+
     public CapturePreview confirm() {
         return finish("confirm");
     }

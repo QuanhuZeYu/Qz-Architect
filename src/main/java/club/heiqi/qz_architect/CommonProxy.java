@@ -9,6 +9,7 @@ import club.heiqi.qz_architect.integration.minecraft.gate.ContainerGateAdapters;
 import club.heiqi.qz_architect.integration.minecraft.material.MaterialSources;
 import club.heiqi.qz_architect.integration.minecraft.te.TileEntityCodecs;
 import club.heiqi.qz_architect.item.ArchitectItems;
+import club.heiqi.qz_architect.item.ArchitectToolKind;
 import club.heiqi.qz_architect.network.ArchitectTransport;
 import club.heiqi.qz_architect.network.BlueprintCaptureNetwork;
 import cpw.mods.fml.common.FMLCommonHandler;
@@ -165,7 +166,7 @@ public class CommonProxy {
      *
      * <p>common 侧是空实现：供给读数的消费方（HUD 信号）只在 {@code ClientProxy} 进入，
      * 保证 dedicated server 的类加载路径不触碰客户端初始化（与 {@link
-     * #onBlueprintLimitResult(int)}、{@link #onArchitectToolUsed()} 同一口径）。</p>
+     * #onBlueprintLimitResult(int)}、{@link #onArchitectToolUsed(ArchitectToolKind)} 同一口径）。</p>
      *
      * @param progress 供给进度
      */
@@ -187,8 +188,12 @@ public class CommonProxy {
      * <p>common 侧是空实现：物品本体不依赖客户端类型，入口接线只从 {@code ClientProxy} 进入，
      * 保证 dedicated server 的类加载路径不触碰客户端初始化。</p>
      */
-    public void onArchitectToolUsed() {}
+    public void onArchitectToolUsed(ArchitectToolKind kind) {}
 
-    /** 建筑师工具右键命中方块；common 侧同样只保留入口，避免 dedicated server 触碰客户端类。 */
-    public void onArchitectToolUsedOnBlock() {}
+    /**
+     * 建筑师工具右键命中方块；common 侧同样只保留入口，避免 dedicated server 触碰客户端类。
+     *
+     * @return 是否消费这次右键（false 表示放行原版方块交互）
+     */
+    public boolean onArchitectToolUsedOnBlock(ArchitectToolKind kind) { return false; }
 }

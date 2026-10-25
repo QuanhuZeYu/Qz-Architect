@@ -22,4 +22,14 @@ public final class CapturePreview {
     public CaptureRegion getRegion() {
         return region;
     }
+
+    /** 包内身份读取：微调只替换范围，世界与维度必须保持不变。 */
+    Object worldIdentityOf() {
+        return worldIdentity;
+    }
+
+    /** 包内身份读取：微调只替换范围，世界与维度必须保持不变。 */
+    int dimensionOf() {
+        return dimensionId;
+    }
 }

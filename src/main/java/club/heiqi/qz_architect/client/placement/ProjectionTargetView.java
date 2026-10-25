@@ -230,6 +230,14 @@ public final class ProjectionTargetView {
     public int worldY(int index) { return worldCoordinate(index, 1); }
     public int worldZ(int index) { return worldCoordinate(index, 2); }
     public long getProjectionId() { return projectionId; }
+
+    /**
+     * 拾取用的原始包围盒；没有范围时为 {@code null}。
+     *
+     * <p>直接读当前 readout，不缓存：view 会在原地更新 readout（移动投影后范围会变），
+     * 缓存的盒子会让拾取永远指向旧位置。</p>
+     */
+    public ProjectionBox getPickBox() { return readout == null ? null : readout.getBox(); }
     public boolean isAuthorized() { return accepted; }
     public boolean wasLastApplyAccepted() { return lastApplyAccepted; }
     public long getRevision() { return revision; }

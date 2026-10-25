@@ -33,8 +33,8 @@ public class CaptureStatusLineTextTest {
         LocaleFixture locale = new LocaleFixture("zh_CN");
         try {
             assertEquals("渲染结果必须与模板逐字符对应（第 81 路 F81-2 就是在这里出的坏文案）",
-                "第一角 12, 70, -31 · 再按 V 选第二角",
-                ClientBlueprintCaptureController.cornerLine(12, 70, -31, "V"));
+                "第一角 12, 70, -31 · 实时 4 x 5 x 6 · 再按 V 锁定",
+                ClientBlueprintCaptureController.cornerLine(12, 70, -31, 4L, 5L, 6L, "V"));
         } finally {
             locale.restore();
         }
@@ -43,30 +43,30 @@ public class CaptureStatusLineTextTest {
     /**
      * 预览状态行必须渲染出真实文案——<b>第 82 路修的就是这一行</b>。
      *
-     * <p>模板有 5 个占位符（三个尺寸 + 保存键 + 取消键），实参少一个就会被
+     * <p>模板有 7 个占位符（三个尺寸 + 微调轴 + 端点 + 保存键 + 取消键），实参少一个就会被
      * {@code Locale.formatMessage} 吞成 {@code "Format error: 预览 %s x %s …"}。第 83 路 M1 变异实测：
-     * 删掉第 5 个实参时红的就是本方法。</p>
+     * 删掉末尾的键名实参时红的就是本方法。</p>
      */
     @Test
     public void previewLineRendersTheRealTemplate() throws Exception {
         LocaleFixture locale = new LocaleFixture("zh_CN");
         try {
             assertEquals("渲染结果必须与模板逐字符对应",
-                "预览 12 x 5 x 3 · 再按 V 保存 / 潜行 + V 取消",
-                ClientBlueprintCaptureController.previewLine(12L, 5L, 3L, "V"));
+                "预览 12 x 5 x 3 · 轴 Y+ · 滚轮扩缩 / Ctrl 换轴 / Alt 换端 · 再按 V 保存 / 潜行 + V 取消",
+                ClientBlueprintCaptureController.previewLine(12L, 5L, 3L, "Y", "+", "V"));
         } finally {
             locale.restore();
         }
     }
 
-    /** 英文模板同样是 5 个占位符：两个语言文件的实参口径必须一致，改一处要改两处。 */
+    /** 英文模板同样是 7 个占位符：两个语言文件的实参口径必须一致，改一处要改两处。 */
     @Test
     public void previewLineRendersInEnglishToo() throws Exception {
         LocaleFixture locale = new LocaleFixture("en_US");
         try {
             assertEquals("英文渲染同样必须逐字符对应",
-                "Preview 12 x 5 x 3 | press V to save / sneak + V to cancel",
-                ClientBlueprintCaptureController.previewLine(12L, 5L, 3L, "V"));
+                "Preview 12 x 5 x 3 | axis Y+ | wheel resize / Ctrl axis / Alt end | press V to save / sneak + V to cancel",
+                ClientBlueprintCaptureController.previewLine(12L, 5L, 3L, "Y", "+", "V"));
         } finally {
             locale.restore();
         }
@@ -77,8 +77,8 @@ public class CaptureStatusLineTextTest {
     public void bothLinesDegradeInsteadOfThrowingWhenLocalizationIsUnavailable() throws Exception {
         LocaleFixture locale = LocaleFixture.unavailable();
         try {
-            String corner = ClientBlueprintCaptureController.cornerLine(1, 2, 3, "V");
-            String preview = ClientBlueprintCaptureController.previewLine(4L, 5L, 6L, "V");
+            String corner = ClientBlueprintCaptureController.cornerLine(1, 2, 3, 1L, 1L, 1L, "V");
+            String preview = ClientBlueprintCaptureController.previewLine(4L, 5L, 6L, "Y", "+", "V");
 
             assertTrue("降级必须保留语言键：" + corner, corner.contains("qz_architect.hud.corner1"));
             assertTrue("降级必须保留语言键：" + preview, preview.contains("qz_architect.hud.preview"));

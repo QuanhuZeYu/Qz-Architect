@@ -5,6 +5,7 @@ import java.nio.file.Path;
 import java.time.Instant;
 import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
+import java.util.ArrayDeque;
 import java.util.Locale;
 import java.util.Objects;
 import java.util.UUID;
@@ -26,9 +27,11 @@ import club.heiqi.qz_architect.blueprint.model.CellSource;
 import club.heiqi.qz_architect.blueprint.model.ContentId;
 import club.heiqi.qz_architect.client.capture.AtomicBlueprintStore;
 import club.heiqi.qz_architect.client.capture.CapturePreview;
+import club.heiqi.qz_architect.client.capture.CaptureNoticeSink;
 import club.heiqi.qz_architect.client.capture.CapturePreviewSession;
 import club.heiqi.qz_architect.client.capture.CaptureRegion;
 import club.heiqi.qz_architect.client.capture.CaptureSupplyReadout;
+import club.heiqi.qz_architect.client.placement.WorldModeWheelGesture;
 import club.heiqi.qz_architect.client.config.QzArchitectClientConfig;
 import club.heiqi.qz_architect.client.screen.BlueprintNameScreen;
 import club.heiqi.qz_architect.integration.minecraft.MinecraftTileEntityDataAdapter;
@@ -44,6 +47,7 @@ import club.heiqi.qz_architect.client.ui.ClientState;
 import club.heiqi.qz_architect.client.ui.ArchitectClientRuntime;
 import cpw.mods.fml.client.registry.ClientRegistry;
 import cpw.mods.fml.common.FMLCommonHandler;
+import cpw.mods.fml.common.eventhandler.EventPriority;
 import cpw.mods.fml.common.eventhandler.SubscribeEvent;
 import cpw.mods.fml.common.gameevent.TickEvent;
 import net.minecraft.client.Minecraft;
@@ -52,6 +56,8 @@ import net.minecraft.client.multiplayer.WorldClient;
 import net.minecraft.client.settings.KeyBinding;
 import net.minecraft.util.MovingObjectPosition;
 import net.minecraft.world.chunk.Chunk;
+import net.minecraftforge.client.event.MouseEvent;
+import net.minecraftforge.common.MinecraftForge;
 
 /** 客户端选区与捕获生命周期；服务端下载结果的原子保存独立于客户端线程。 */
 public final class ClientBlueprintCaptureController {
@@ -87,6 +93,8 @@ public final class ClientBlueprintCaptureController {
         Keyboard.KEY_NONE,
         "key.categories.qz_architect");
     private static boolean advanceKeyRegistered;
+    /** 队列上限：只排队元数据，16 个足够覆盖一次连续取材；满了拒绝比悄悄丢更清楚。 */
+    private static final int MAX_QUEUED_TASKS = 16;
     private final KeyBinding advanceKey = ADVANCE_KEY;
     private boolean closed;
     private String statusKey;
@@ -107,30 +115,37 @@ public final class ClientBlueprintCaptureController {
     private final ClientState<String> supplyLine = ClientState.create("");
 
     private WorldClient selectionWorld;
-    /** 选区代际只在客户端线程换代；完成通知不得清理取消后重新创建的草稿。 */
-    private Object selectionToken = new Object();
-    /** 非空即正在保存，和网络下载的 pendingCapture 是相邻且互斥的阶段。 */
-    private PendingCaptureSave pendingSave;
     private int selectionDimension;
     private int firstX;
     private int firstY;
     private int firstZ;
     private final CapturePreviewSession previewSession = new CapturePreviewSession();
     private boolean advanceKeyWasPressed;
+    /** 预览态滚轮：逐事件累积，每 tick 取一步（与放置模式同一手势语义）。 */
+    private final WorldModeWheelGesture previewWheel = new WorldModeWheelGesture();
+    /** 微调轴与端：默认 Y 正端，对应"往上长一层"最常见的调整。 */
+    private WheelAxis previewAxis = WheelAxis.Y;
+    private boolean previewPositiveEnd = true;
+    /** 第一角实时跟随的尺寸缓存：同尺寸不重写 HUD 文案。 */
+    private int liveSizeX = -1;
+    private int liveSizeY = -1;
+    private int liveSizeZ = -1;
     private long nextRequestId = 1L;
-    private long pendingRequestId;
-    private CaptureCall pendingCapture;
-    /** 本次捕获的提交时刻（客户端时钟）：供给读数的「预计剩余」据它算已耗时。 */
-    private long pendingSubmittedAtMillis;
-    private CaptureIdentity pendingIdentity;
-    private WorldClient pendingWorld;
-    private club.heiqi.qz_architect.integration.minecraft.CaptureRecoveryInspector localRecovery;
-    private WorldClient localRecoveryWorld;
-    private Path localRecoveryPath;
-    private boolean localRecoveryFinishing;
-    private boolean localRecoveryInterrupted;
-    private boolean localRecoveryFailed;
-    private int pendingDimension;
+    private long nextTaskId = 1L;
+    /**
+     * 已确认的捕获任务：草稿清空后仍在后台排队／执行，不阻塞下一次选区。
+     *
+     * <p>同一时刻至多一个任务在跑——服务端本身就是单 activeJob，客户端串行提交与之天然对齐；
+     * 队列只保留元数据（名称、范围、原点、身份），不缓存方块数据。</p>
+     */
+    private final ArrayDeque<CaptureTask> captureQueue = new ArrayDeque<CaptureTask>();
+    private CaptureTask activeTask;
+    /** 队列变更信号：任务页据此重算，不轮询控制器内部状态。 */
+    private final ClientState<Long> taskRevision = ClientState.create(Long.valueOf(0L));
+    /** 世界内完成通知出口；未接时只保留聊天栏回执。 */
+    private CaptureNoticeSink noticeSink;
+    /** 档案变更出口：新蓝图落盘后让开着的档案页重扫。 */
+    private Runnable libraryInvalidator;
 
     public ClientBlueprintCaptureController(Minecraft minecraft) {
         this.minecraft = Objects.requireNonNull(minecraft, "minecraft");
@@ -139,6 +154,16 @@ public final class ClientBlueprintCaptureController {
 
     public void attachHudFocusController(HudFocusController controller) {
         hudFocusController = controller;
+    }
+
+    /** 接上世界内通知出口（HUD）；传 null 表示退回只发聊天栏。 */
+    public void attachNoticeSink(CaptureNoticeSink sink) {
+        noticeSink = sink;
+    }
+
+    /** 接上档案变更出口；实现方自行判断页面是否在屏。 */
+    public void attachLibraryInvalidator(Runnable invalidator) {
+        libraryInvalidator = invalidator;
     }
 
     public String getAdvanceKeyName() {
@@ -154,20 +179,18 @@ public final class ClientBlueprintCaptureController {
             advanceKeyRegistered = true;
         }
         FMLCommonHandler.instance().bus().register(this);
+        // 滚轮事件在 Forge 总线：预览态接管它，避免一次微调顺带切了快捷栏。
+        MinecraftForge.EVENT_BUS.register(this);
     }
 
     public void unregister() {
         closed = true;
         try {
-            clearPendingCapture(true);
-            if (localRecovery != null) {
-                try { localRecovery.close(); } catch (IOException failure) {
-                    throw new IllegalStateException("捕获恢复资源尚未关闭", failure);
-                }
-                localRecovery = null;
-            }
+            cancelActiveTask();
+            captureQueue.clear();
         } finally {
             clearSelection();
+            MinecraftForge.EVENT_BUS.unregister(this);
             FMLCommonHandler.instance().bus().unregister(this);
         }
     }
@@ -179,6 +202,8 @@ public final class ClientBlueprintCaptureController {
         }
 
         WorldClient world = minecraft.theWorld;
+        // 先丢弃不属于当前世界的任务，再推进恢复：顺序反了会让旧世界任务在丢弃前逐个以"世界已变"失败。
+        dropTasksOutside(world);
         advanceLocalRecovery(world);
         if (selectionWorld != null
             && (selectionWorld != world || world == null || selectionDimension != world.provider.dimensionId)) {
@@ -191,6 +216,14 @@ public final class ClientBlueprintCaptureController {
 
         if (world == null || minecraft.thePlayer == null) {
             return;
+        }
+        // 预览态先吃掉本 tick 的滚轮微调；第一角态刷新实时跟随尺寸。两者都不影响捕获键。
+        if (minecraft.currentScreen == null) {
+            if (previewSession.isActive()) {
+                applyPreviewWheel();
+            } else if (selectionWorld != null) {
+                refreshLiveSelection();
+            }
         }
         announceOnce();
         if (minecraft.currentScreen != null || !advanceEdge) {
@@ -205,10 +238,10 @@ public final class ClientBlueprintCaptureController {
     }
 
     /**
-     * 建筑师工具瞄准方块时的入口（153 方案 A）：与捕获键**共用同一套状态机**——潜行 = 取消，否则推进。
+     * 捕获杖瞄准方块时的入口：与捕获键**共用同一套状态机**——潜行 = 取消，否则推进。
      *
-     * <p>键位从此只是快捷方式，工具才是入口。约束与键位路径一致：不在世界里、界面在屏时都不参与，
-     * 免得在界面里误触选区。归属（世界内放置模式优先）由 {@code ArchitectToolIntent} 判定后再进到这里。</p>
+     * <p>工具拆分后这里不再需要判定"这次右键归谁"：世界内放置模式只属于管理工具，
+     * 捕获杖的右键只有一个含义。约束与键位路径一致：不在世界里、界面在屏时都不参与。</p>
      */
     public void advanceFromTool(WorldClient world) {
         if (world == null || minecraft.thePlayer == null || minecraft.currentScreen != null) {
@@ -221,10 +254,165 @@ public final class ClientBlueprintCaptureController {
         }
     }
 
+    /**
+     * 预览态接管滚轮：滚轮扩缩当前轴，Ctrl 换轴，Alt 换端。
+     *
+     * <p>取消事件与放置模式同一理由：不取消的话，每一次微调都会顺带切换快捷栏物品。
+     * 只在预览态、界面在屏外接管，其余情况滚轮保持原版语义。</p>
+     */
+    @SubscribeEvent(priority = EventPriority.HIGHEST)
+    public void onMouseWheel(MouseEvent event) {
+        if (closed || event == null) {
+            return;
+        }
+        if (!previewSession.isActive() || minecraft.currentScreen != null
+            || minecraft.theWorld == null || minecraft.thePlayer == null) {
+            return;
+        }
+        event.setCanceled(true);
+        previewWheel.add(event.dwheel);
+    }
+
+    /** 取走本 tick 的滚轮步进并落到预览范围。 */
+    private void applyPreviewWheel() {
+        int step = previewWheel.takeStep();
+        if (step == 0) {
+            return;
+        }
+        if (isDown(Keyboard.KEY_LCONTROL) || isDown(Keyboard.KEY_RCONTROL)) {
+            previewAxis = previewAxis.next();
+            refreshPreviewStatus();
+            return;
+        }
+        if (isDown(Keyboard.KEY_LMENU) || isDown(Keyboard.KEY_RMENU)) {
+            previewPositiveEnd = !previewPositiveEnd;
+            refreshPreviewStatus();
+            return;
+        }
+        CapturePreview preview = previewSession.getPreview();
+        if (preview == null) {
+            return;
+        }
+        CaptureRegion region = preview.getRegion();
+        int minX = region.minX();
+        int minY = region.minY();
+        int minZ = region.minZ();
+        int maxX = region.maxX();
+        int maxY = region.maxY();
+        int maxZ = region.maxZ();
+        switch (previewAxis) {
+            case X:
+                if (previewPositiveEnd) maxX = growPositive(maxX, step, minX);
+                else minX = growNegative(minX, step, maxX);
+                break;
+            case Y:
+                if (previewPositiveEnd) maxY = growPositive(maxY, step, minY);
+                else minY = growNegative(minY, step, maxY);
+                break;
+            case Z:
+                if (previewPositiveEnd) maxZ = growPositive(maxZ, step, minZ);
+                else minZ = growNegative(minZ, step, maxZ);
+                break;
+            default:
+                return;
+        }
+        previewSession.resize(CaptureRegion.between(minX, minY, minZ, maxX, maxY, maxZ));
+        refreshPreviewStatus();
+    }
+
+    /** 正端向外扩（step &gt; 0）或向内收（step &lt; 0），不越过对端。 */
+    private static int growPositive(int value, int step, int opposite) {
+        long next = (long) value + step;
+        if (next < opposite) {
+            next = opposite;
+        }
+        if (next > Integer.MAX_VALUE) {
+            next = Integer.MAX_VALUE;
+        }
+        return (int) next;
+    }
+
+    /** 负端向外扩（step &gt; 0）或向内收（step &lt; 0），不越过对端。 */
+    private static int growNegative(int value, int step, int opposite) {
+        long next = (long) value - step;
+        if (next > opposite) {
+            next = opposite;
+        }
+        if (next < Integer.MIN_VALUE) {
+            next = Integer.MIN_VALUE;
+        }
+        return (int) next;
+    }
+
+    private void refreshPreviewStatus() {
+        CapturePreview preview = previewSession.getPreview();
+        if (preview == null) {
+            return;
+        }
+        CaptureRegion region = preview.getRegion();
+        setStatusKey("qz_architect.hud.preview", region.sizeX(), region.sizeY(), region.sizeZ(),
+            axisLabel(), endLabel(), keyName(), keyName());
+    }
+
+    /** 第一角后的实时跟随尺寸：准星换格才重写 HUD。 */
+    private void refreshLiveSelection() {
+        MovingObjectPosition hit = targetedBlock();
+        if (hit == null) {
+            return;
+        }
+        int sizeX = Math.abs(hit.blockX - firstX) + 1;
+        int sizeY = Math.abs(hit.blockY - firstY) + 1;
+        int sizeZ = Math.abs(hit.blockZ - firstZ) + 1;
+        if (sizeX == liveSizeX && sizeY == liveSizeY && sizeZ == liveSizeZ) {
+            return;
+        }
+        liveSizeX = sizeX;
+        liveSizeY = sizeY;
+        liveSizeZ = sizeZ;
+        setStatusKey("qz_architect.hud.corner1", firstX, firstY, firstZ, sizeX, sizeY, sizeZ, keyName());
+    }
+
+    /** 第一角已设、尚未锁定预览时的实时范围；没有瞄准目标时为 null。 */
+    public CaptureRegion getLiveRegion(WorldClient world) {
+        if (!hasLiveSelectionFor(world)) {
+            return null;
+        }
+        MovingObjectPosition hit = targetedBlock();
+        if (hit == null) {
+            return null;
+        }
+        return CaptureRegion.between(firstX, firstY, firstZ, hit.blockX, hit.blockY, hit.blockZ);
+    }
+
+    /** 第一角态（尚未锁定）才画实时跟随框。 */
+    public boolean hasLiveSelectionFor(WorldClient world) {
+        return selectionWorld != null && selectionWorld == world && !previewSession.isActive();
+    }
+
+    private static boolean isDown(int keyCode) {
+        return Keyboard.isKeyDown(keyCode);
+    }
+
+    private String axisLabel() {
+        return previewAxis.name();
+    }
+
+    private String endLabel() {
+        return previewPositiveEnd ? "+" : "-";
+    }
+
+    /** 微调轴：与人类习惯的 X→Y→Z 顺序一致。 */
+    private enum WheelAxis {
+        X, Y, Z;
+
+        WheelAxis next() {
+            return values()[(ordinal() + 1) % values().length];
+        }
+    }
+
     /** 单键状态机：无选区 → 设第一角；已有第一角 → 进入预览；预览中 → 确认保存。 */
     private void advanceCapture(WorldClient world) {
-        if (pendingSave != null) { notifyPlayer("qz_architect.capture.server_pending"); return; }
-        if (localRecovery != null) { notifyPlayer("qz_architect.capture.recovery_checking"); return; }
+        // 草稿推进不受后台队列影响：在跑的任务属于后台，与"现在再框一个"互不阻塞。
         if (previewSession.isActive()) {
             confirmPreview(world);
             return;
@@ -238,10 +426,6 @@ public final class ClientBlueprintCaptureController {
 
     /** 潜行 + 捕获键：取消预览或清除已设的第一角。 */
     private void cancelSelection() {
-        if (localRecovery != null) {
-            localRecoveryInterrupted = true; localRecoveryFinishing = true; localRecoveryFailed = false;
-            return;
-        }
         if (previewSession.isActive()) {
             cancelPreview();
             return;
@@ -285,14 +469,62 @@ public final class ClientBlueprintCaptureController {
         return statusLine;
     }
 
+    /** 任务队列的只读变更信号。 */
+    public ReadableSignal<Long> getTaskRevision() {
+        return taskRevision;
+    }
+
+    /** 任务只读快照：在跑的一行 + 排队中的各一行；没有任务时为空列表。 */
+    public java.util.List<String> taskLines() {
+        java.util.List<String> lines = new java.util.ArrayList<String>();
+        CaptureTask active = activeTask;
+        if (active != null) {
+            lines.add(ClientFeedback.describe("qz_architect.management.task_running",
+                displayName(active), active.region.sizeX(), active.region.sizeY(), active.region.sizeZ()));
+        }
+        for (CaptureTask queued : captureQueue) {
+            lines.add(ClientFeedback.describe("qz_architect.management.task_queued",
+                displayName(queued), queued.region.sizeX(), queued.region.sizeY(), queued.region.sizeZ()));
+        }
+        return lines;
+    }
+
+    private void bumpTaskRevision() {
+        taskRevision.set(Long.valueOf(taskRevision.get().longValue() + 1L));
+    }
+
+    private static String displayName(CaptureTask task) {
+        return task.name == null || task.name.trim().isEmpty()
+            ? BlueprintNameRules.defaultName(task.identity.displayTime)
+            : task.name;
+    }
+
     public HudContentModel buildHudContentSnapshot() {
-        String status = statusLine.get();
+        String draft = statusLine.get();
+        if (draft == null) {
+            draft = "";
+        }
+        // 草稿优先：正在框选时玩家看的是当前选区；后台任务行只在没有草稿时占据同一张卡。
+        String detail = draft.isEmpty() ? taskLine() : draft;
         HudContentModel.State state = captureHudState.get();
         return HudContentModel.builder().kind(HudContentModel.Kind.CAPTURE).state(state)
             .title(ClientFeedback.describe("qz_architect.hud.task.capture"))
-            .detail(status).progressText(supplyLine.get())
-            .blocker(state == HudContentModel.State.FAILED ? status : "")
-            .visible(status != null && !status.trim().isEmpty()).build();
+            .detail(detail).progressText(supplyLine.get())
+            .blocker(state == HudContentModel.State.FAILED ? draft : "")
+            .visible(!detail.trim().isEmpty()).build();
+    }
+
+    /** 后台任务行：当前任务名 + 排队数；没有任务时返回空串。 */
+    private String taskLine() {
+        CaptureTask task = activeTask;
+        int queued = captureQueue.size();
+        if (task == null) {
+            return queued == 0 ? "" : ClientFeedback.describe("qz_architect.hud.capture_queued", queued);
+        }
+        String name = displayName(task);
+        return queued == 0
+            ? ClientFeedback.describe("qz_architect.hud.capture_running", name)
+            : ClientFeedback.describe("qz_architect.hud.capture_running_queued", name, queued);
     }
 
     /**
@@ -324,17 +556,18 @@ public final class ClientBlueprintCaptureController {
      * @param progress 供给进度
      */
     public void onSupplyProgress(SupplyProgress progress) {
-        if (closed || progress == null || pendingCapture == null || progress.getRequestId() != pendingRequestId) {
+        CaptureTask task = activeTask;
+        if (closed || progress == null || task == null || task.call == null
+            || progress.getRequestId() != task.requestId) {
             return;
         }
-        if (pendingSubmittedAtMillis == 0L) {
-            // 没有提交时刻就没有已耗时，「预计剩余」会算成一个荒谬的大数；宁可整段不给
+        if (task.startedAtMillis == 0L) {
             return;
         }
         try {
             lastSupplyProgress = progress;
             setSupplyLine(CaptureSupplyReadout.line(
-                progress, System.currentTimeMillis() - pendingSubmittedAtMillis, ClientFeedback::describe));
+                progress, System.currentTimeMillis() - task.startedAtMillis, ClientFeedback::describe));
         } catch (RuntimeException failure) {
             // describe 的契约已是「永不抛」，所以这条分支目前走不到（第 80 路 M11 实测：删掉它全仓零反应）。
             // 保留它是因为这里是 tick 派发链上的最后一跳：将来任何一处新加的逻辑（换格式化实现、
@@ -364,7 +597,6 @@ public final class ClientBlueprintCaptureController {
         if (hudFocusController != null) {
             hudFocusController.beginOperation(OperationFocus.capture(0L));
         }
-        selectionToken = new Object();
         selectionWorld = world;
         selectionDimension = world.provider.dimensionId;
         firstX = hit.blockX;
@@ -373,7 +605,12 @@ public final class ClientBlueprintCaptureController {
         previewSession.clear();
         notifyPlayer("qz_architect.capture.first_set", firstX, firstY, firstZ);
         captureHudState.set(HudContentModel.State.RUNNING);
-        setStatusKey("qz_architect.hud.corner1", firstX, firstY, firstZ, keyName());
+        liveSizeX = -1;
+        liveSizeY = -1;
+        liveSizeZ = -1;
+        previewAxis = WheelAxis.Y;
+        previewPositiveEnd = true;
+        refreshLiveSelection();
     }
 
     private void enterPreview(WorldClient world) {
@@ -404,7 +641,7 @@ public final class ClientBlueprintCaptureController {
             previewSession.begin(new CapturePreview(world, world.provider.dimensionId, region));
             notifyPlayer("qz_architect.capture.preview_ready", region.sizeX(), region.sizeY(), region.sizeZ());
             captureHudState.set(HudContentModel.State.RUNNING);
-            setStatusKey("qz_architect.hud.preview", region.sizeX(), region.sizeY(), region.sizeZ(), keyName(), keyName());
+            refreshPreviewStatus();
             return;
         } catch (RuntimeException failure) {
             setStatus("");
@@ -432,11 +669,11 @@ public final class ClientBlueprintCaptureController {
         }
         final CaptureRegion region = currentPreview.getRegion();
         final int dimension = world.provider.dimensionId;
+        // 原点在确认这一刻就从草稿快照下来：命名期间玩家若改了选区，任务仍应指向原来的第一角。
+        final long originX = (long) firstX - region.minX();
+        final long originY = (long) firstY - region.minY();
+        final long originZ = (long) firstZ - region.minZ();
 
-        if (pendingCapture != null || pendingSave != null) {
-            notifyPlayer("qz_architect.capture.server_pending");
-            return;
-        }
         final CaptureIdentity identity = CaptureIdentity.create();
         final String defaultName = BlueprintNameRules.defaultName(identity.displayTime);
         if (hudFocusController != null) hudFocusController.beginOperation(OperationFocus.capture(0L));
@@ -457,207 +694,178 @@ public final class ClientBlueprintCaptureController {
 
                         @Override
                         public void onConfirm(String name) {
-                            dispatchNamedCapture(world, region, dimension, identity, name);
+                            dispatchNamedCapture(world, region, dimension, identity, name, originX, originY, originZ);
                         }
 
                         @Override
                         public void onSkip() {
-                            dispatchNamedCapture(world, region, dimension, identity, defaultName);
+                            dispatchNamedCapture(world, region, dimension, identity, defaultName,
+                                originX, originY, originZ);
                         }
                     }));
             }
         });
     }
 
-    private void captureLocally(
-        final WorldClient world,
-        final CaptureRegion region,
-        CaptureIdentity identity,
-        String name) {
-        if (localRecovery != null) {
-            notifyPlayer("qz_architect.capture.recovery_checking");
-            return;
-        }
+    /** 多人服路径：客户端自己读世界并落盘；读世界仍在调用线程，分帧留待后续。 */
+    private void captureLocally(final CaptureTask task) {
         Path saved;
         MinecraftContentRules rules;
         try {
-            if (!allChunksLoaded(world, region)) {
-                setCaptureFailure("qz_architect.capture.chunk_unloaded");
+            if (!allChunksLoaded(task.world, task.region)) {
                 notifyPlayer("qz_architect.capture.chunk_unloaded");
+                completeTask(task, true, failedTitle(), ClientFeedback.describe("qz_architect.capture.chunk_unloaded"));
                 return;
             }
 
             final BlueprintHeader header = new BlueprintHeader(
-                new ContentId(QzArchitect.MODID, "capture/" + identity.token),
-                name,
-                region.sizeX(),
-                region.sizeY(),
-                region.sizeZ(),
-                originX(region),
-                originY(region),
-                originZ(region));
+                new ContentId(QzArchitect.MODID, "capture/" + task.identity.token),
+                task.name,
+                task.region.sizeX(),
+                task.region.sizeY(),
+                task.region.sizeZ(),
+                task.originX,
+                task.originY,
+                task.originZ);
             // 与服务端共用同一个平台实现；坐标仍用带区域范围检查的 region 版本（两端语义有意不同）
             rules = MinecraftContributions.current();
             MinecraftWorldCaptureSource captureSource = new MinecraftWorldCaptureSource(
-                world,
+                task.world,
                 rules,
                 new MinecraftWorldCaptureSource.LocalToWorld() {
 
                     @Override
                     public int x(long localX) {
-                        return region.worldX(localX);
+                        return task.region.worldX(localX);
                     }
 
                     @Override
                     public int y(long localY) {
-                        return region.worldY(localY);
+                        return task.region.worldY(localY);
                     }
 
                     @Override
                     public int z(long localZ) {
-                        return region.worldZ(localZ);
+                        return task.region.worldZ(localZ);
                     }
                 });
             CellSource source = new DenseBlueprintCellSource(header, captureSource, rules.policy());
-            saved = store.save(header, source::getCell, "capture-" + identity.token);
+            saved = store.save(header, source::getCell, "capture-" + task.identity.token);
         } catch (IOException | RuntimeException failure) {
             QzArchitect.LOG.error("Blueprint capture failed", failure);
-            setCaptureFailure("qz_architect.capture.failed");
             notifyPlayer("qz_architect.capture.failed");
+            completeTask(task, true, failedTitle(), ClientFeedback.describe("qz_architect.capture.failed"));
             return;
         } catch (LinkageError failure) {
             QzArchitect.LOG.error("Blueprint capture failed due to an incompatible block implementation", failure);
-            setCaptureFailure("qz_architect.capture.failed");
             notifyPlayer("qz_architect.capture.failed");
+            completeTask(task, true, failedTitle(), ClientFeedback.describe("qz_architect.capture.failed"));
             return;
         }
-        previewSession.confirm();
-        clearSelection();
-        beginLocalRecovery(saved, rules, world);
+        beginLocalRecovery(task, saved, rules);
     }
 
     /** 文件已经原子保存；检查只借用存储，不再次调用活世界来源。检查中断也保留已保存观察。 */
-    private void beginLocalRecovery(Path saved, MinecraftContentRules rules, WorldClient world) {
+    private void beginLocalRecovery(CaptureTask task, Path saved, MinecraftContentRules rules) {
         try {
-            localRecovery = club.heiqi.qz_architect.integration.minecraft.CaptureRecoveryInspector.open(
+            task.recovery = club.heiqi.qz_architect.integration.minecraft.CaptureRecoveryInspector.open(
                 saved, new byte[0], rules,
                 club.heiqi.qz_architect.network.BlueprintPlacementProtocol.RunWarnings.MAX_SAMPLES);
-            localRecoveryWorld = world; localRecoveryPath = saved;
-            localRecoveryFinishing = false; localRecoveryInterrupted = false; localRecoveryFailed = false;
-            setStatusKey("qz_architect.capture.recovery_checking");
+            task.recoveryWorld = task.world;
+            task.recoveryPath = saved;
+            task.recoveryFinishing = false;
+            task.recoveryInterrupted = false;
+            task.recoveryFailed = false;
+            task.state = TaskState.INSPECTING;
         } catch (IOException | RuntimeException | LinkageError failure) {
             QzArchitect.LOG.error("Could not inspect saved capture", failure);
-            setCaptureFailure("qz_architect.capture.recovery_unchecked");
             notifyPlayer("qz_architect.capture.saved", relativeDisplayPath(saved));
             notifyPlayer("qz_architect.capture.recovery_unchecked");
+            completeTask(task, false, doneTitle(), doneDetail(task, saved));
         }
     }
 
     private void advanceLocalRecovery(WorldClient world) {
-        if (localRecovery == null) return;
-        if (world != localRecoveryWorld || minecraft.thePlayer == null) {
-            localRecoveryInterrupted = true; localRecoveryFinishing = true;
+        CaptureTask task = activeTask;
+        if (task == null || task.recovery == null) return;
+        if (world != task.recoveryWorld || minecraft.thePlayer == null) {
+            task.recoveryInterrupted = true;
+            task.recoveryFinishing = true;
         }
-        if (!localRecoveryFinishing) {
+        if (!task.recoveryFinishing) {
             long deadline = System.nanoTime()
                 + club.heiqi.qz_architect.integration.ServerPlacementConfig.getPlacementBudgetNanos();
             try {
-                localRecovery.advance(() -> System.nanoTime() - deadline < 0L);
-                localRecoveryFinishing = localRecovery.isComplete();
+                task.recovery.advance(() -> System.nanoTime() - deadline < 0L);
+                task.recoveryFinishing = task.recovery.isComplete();
             } catch (IOException | RuntimeException | LinkageError failure) {
                 QzArchitect.LOG.error("Saved capture recovery inspection failed", failure);
-                localRecoveryFailed = true;
-                localRecoveryInterrupted = true; localRecoveryFinishing = true;
+                task.recoveryFailed = true;
+                task.recoveryInterrupted = true;
+                task.recoveryFinishing = true;
             }
         }
-        if (!localRecoveryFinishing) return;
+        if (!task.recoveryFinishing) return;
         try {
-            localRecovery.close();
+            task.recovery.close();
         } catch (IOException | RuntimeException failure) {
             QzArchitect.LOG.error("Could not release capture inspection; retaining cleanup responsibility", failure);
-            localRecoveryFailed = true;
-            setCaptureFailure("qz_architect.capture.recovery_unchecked");
+            task.recovery = null;
+            task.recoveryWorld = null;
+            task.recoveryPath = null;
+            // 句柄已不再持有，也不再重试：结束任务并如实报告检查未完成。
+            completeTask(task, true, failedTitle(), ClientFeedback.describe("qz_architect.capture.recovery_unchecked"));
             return;
         }
-        long affected = localRecovery.affectedPositions();
-        for (club.heiqi.qz_architect.blueprint.placement.PlacementDiagnostic diagnostic : localRecovery.diagnostics()) {
+        long affected = task.recovery.affectedPositions();
+        for (club.heiqi.qz_architect.blueprint.placement.PlacementDiagnostic diagnostic : task.recovery.diagnostics()) {
             QzArchitect.LOG.warn(diagnostic.toString());
         }
-        Path saved = localRecoveryPath;
-        boolean notify = world == localRecoveryWorld && minecraft.thePlayer != null;
-        localRecovery = null; localRecoveryWorld = null; localRecoveryPath = null;
-        if (localRecoveryFailed && notify) setCaptureFailure("qz_architect.capture.recovery_unchecked");
-        else setStatus("");
-        if (notify) {
-            notifyPlayer("qz_architect.capture.saved", relativeDisplayPath(saved));
-            if (localRecoveryInterrupted) notifyPlayer("qz_architect.capture.recovery_unchecked");
-            else if (affected > 0) notifyPlayer("qz_architect.capture.recovery_incomplete", affected);
+        Path saved = task.recoveryPath;
+        task.recovery = null;
+        task.recoveryWorld = null;
+        task.recoveryPath = null;
+        notifyPlayer("qz_architect.capture.saved", relativeDisplayPath(saved));
+        if (task.recoveryFailed) {
+            completeTask(task, true, failedTitle(), ClientFeedback.describe("qz_architect.capture.recovery_unchecked"));
+            return;
         }
+        if (task.recoveryInterrupted) notifyPlayer("qz_architect.capture.recovery_unchecked");
+        else if (affected > 0) notifyPlayer("qz_architect.capture.recovery_incomplete", affected);
+        completeTask(task, false, doneTitle(), doneDetail(task, saved));
     }
 
-    /**
-     * 第一角在选区内的局部 X，即「放置原点」的 X。
-     *
-     * <p>原点语义（用户 2026-09-17 裁定）：蓝图希望以自身哪个格子对齐到放置锚点。第一角是捕获者
-     * 亲手指定的参考点（另一角只是拉出的范围），因此它天然就是意图锚点；把它记进蓝图后，
-     * 放置时默认对齐「视线前方 3 格 / 指向的方块」才不会每次都落在 AABB 的角上。</p>
-     *
-     * <p><b>反向拉出也成立</b>：{@link CaptureRegion#between} 对两角取 min/max 归一化，而第一角的
-     * 局部坐标恒为 {@code first − min ∈ [0, size)}（第一角必落在 AABB 的某一角），因此无论用户先点哪一角、
-     * 另一个角往哪个方向拉，这里都得到合法原点；不需要任何夹取（{@link CaptureRegion#worldX(long)}
-     * 反而是越界即抛的实现）。</p>
-     */
-    private long originX(CaptureRegion region) {
-        return (long) firstX - region.minX();
-    }
-
-    /** 第一角在选区内的局部 Y，即放置原点的 Y（见 {@link #originX}）。 */
-    private long originY(CaptureRegion region) {
-        return (long) firstY - region.minY();
-    }
-
-    /** 第一角在选区内的局部 Z，即放置原点的 Z（见 {@link #originX}）。 */
-    private long originZ(CaptureRegion region) {
-        return (long) firstZ - region.minZ();
-    }
-
-    private void requestServerCapture(WorldClient world, CaptureRegion region, CaptureIdentity identity, String name) {
+    private void requestServerCapture(final CaptureTask task) {
         long requestId = nextRequestId++;
         if (requestId <= 0) {
             nextRequestId = 2L;
             requestId = 1L;
         }
         final long submittedRequestId = requestId;
-        pendingRequestId = requestId;
-        pendingSubmittedAtMillis = System.currentTimeMillis();
-        pendingIdentity = identity;
-        pendingWorld = world;
-        pendingDimension = world.provider.dimensionId;
+        task.requestId = requestId;
         try {
-            pendingCapture = BlueprintCaptureNetwork.request(
+            task.call = BlueprintCaptureNetwork.request(
                 new BlueprintCaptureProtocol.Request(
                     requestId,
-                    pendingDimension,
-                    region.minX(),
-                    region.minY(),
-                    region.minZ(),
-                    region.maxX(),
-                    region.maxY(),
-                    region.maxZ(),
-                    QzArchitect.MODID + ":capture/" + identity.token,
-                    name,
-                    originX(region),
-                    originY(region),
-                    originZ(region)),
+                    task.dimension,
+                    task.region.minX(),
+                    task.region.minY(),
+                    task.region.minZ(),
+                    task.region.maxX(),
+                    task.region.maxY(),
+                    task.region.maxZ(),
+                    QzArchitect.MODID + ":capture/" + task.identity.token,
+                    task.name,
+                    task.originX,
+                    task.originY,
+                    task.originZ),
                 // S7-3/S7-4：接收侧暂存会话落在游戏目录下，断线续收据此重建进度
                 Minecraft.getMinecraft().mcDataDir,
-                // 下载进度写进 HUD 状态行：同一行在选区阶段显示角点 / 预览提示，而捕获已提交、选区已清，
-                // 这条状态行正是「后台还在做什么」的显示面（消费者是现成的 CaptureStatusHud）
                 new BlueprintCaptureNetwork.Progress() {
 
                     @Override
                     public void progress(String blueprintId, int received, int total) {
-                        if (!closed && submittedRequestId == pendingRequestId) {
+                        if (!closed && activeTask == task && task.requestId == submittedRequestId) {
                             setStatusKey("qz_architect.hud.downloading", received, total);
                         }
                     }
@@ -671,33 +879,31 @@ public final class ClientBlueprintCaptureController {
                         ResultDetail detail,
                         byte[] qzbp,
                         Throwable failure) {
-                        onServerCaptureResult(completedRequestId, status, detail, qzbp, failure);
+                        onServerCaptureResult(task, completedRequestId, status, detail, qzbp, failure);
                     }
                 });
             notifyPlayer("qz_architect.capture.server_pending");
         } catch (RuntimeException failure) {
-            clearPendingCapture(false);
+            task.call = null;
             QzArchitect.LOG.error("Could not request server-authoritative blueprint capture "
                 + submittedRequestId, failure);
-            setCaptureFailure("qz_architect.capture.server_failed");
             notifyPlayer("qz_architect.capture.server_failed");
+            completeTask(task, true, failedTitle(), ClientFeedback.describe("qz_architect.capture.server_failed"));
         }
     }
 
     private void onServerCaptureResult(
+        CaptureTask task,
         long requestId,
         Status status,
         ResultDetail detail,
         byte[] qzbp,
         Throwable failure) {
-        if (closed || requestId != pendingRequestId) {
+        if (closed || activeTask != task || requestId != task.requestId) {
             return;
         }
-        CaptureIdentity identity = pendingIdentity;
-        WorldClient requestedWorld = pendingWorld;
-        int requestedDimension = pendingDimension;
-        clearPendingCapture(false);
-        // 下载结束只清供给读数；失败保留任务与选区，成功保存后才释放捕获关注。
+        task.call = null;
+        // 下载结束只清供给读数；失败与成功都在这里收尾任务。
         setSupplyLine("");
         if (failure != null || status != Status.SUCCESS || qzbp == null) {
             if (failure != null) {
@@ -706,39 +912,27 @@ public final class ClientBlueprintCaptureController {
                 QzArchitect.LOG.warn("Server-authoritative blueprint capture request {} returned {}",
                     Long.valueOf(requestId), status);
             }
-            setCaptureFailure(CaptureFailureText.messageKey(status),
-                detail != null && detail.getKind() == ResultDetail.Kind.POSITION
-                    ? new Object[] { detail.getX(), detail.getY(), detail.getZ() } : new Object[0]);
             notifyCaptureFailure(status, detail);
+            completeTask(task, true, failedTitle(), failureText(status, detail));
             return;
         }
-        CapturePreview preview = previewSession.getPreview();
-        if (identity == null
-            || requestedWorld == null
-            || minecraft.theWorld != requestedWorld
-            || requestedWorld.provider == null
-            || requestedWorld.provider.dimensionId != requestedDimension
-            || preview == null
-            || !preview.belongsTo(requestedWorld, requestedDimension)) {
-            clearSelection();
+        if (minecraft.theWorld != task.world
+            || task.world.provider == null
+            || task.world.provider.dimensionId != task.dimension) {
             notifyPlayer("qz_architect.capture.world_changed");
+            completeTask(task, true, failedTitle(), ClientFeedback.describe("qz_architect.capture.world_changed"));
             return;
         }
-        PendingCaptureSave save = new PendingCaptureSave(selectionToken, requestedWorld, requestedDimension, preview);
-        pendingSave = save;
-        captureHudState.set(HudContentModel.State.RUNNING);
-        setStatusKey("qz_architect.hud.saving");
         // 下载交付的独占字节与稳定文件名移交后台；大数组复制和 fsync 都由 AtomicBlueprintStore 在后台完成。
         AtomicBlueprintStore destination = store;
-        String fileStem = "capture-" + identity.token;
-        BiConsumer<Path, Throwable> completion = (saved, saveFailure) -> completeCaptureSave(save, saved, saveFailure);
+        String fileStem = "capture-" + task.identity.token;
         try {
-            CAPTURE_SAVE_IO.execute(() -> persistDownloadedCapture(destination, qzbp, fileStem, completion));
+            CAPTURE_SAVE_IO.execute(() -> persistDownloadedCapture(destination, qzbp, fileStem,
+                (saved, saveFailure) -> completeTaskSave(task, saved, saveFailure)));
         } catch (RuntimeException rejected) {
-            pendingSave = null;
             QzArchitect.LOG.error("Could not accept server-authoritative blueprint capture save", rejected);
-            setCaptureFailure("qz_architect.capture.failed");
             notifyPlayer("qz_architect.capture.failed");
+            completeTask(task, true, failedTitle(), ClientFeedback.describe("qz_architect.capture.failed"));
         }
     }
 
@@ -754,23 +948,28 @@ public final class ClientBlueprintCaptureController {
         ArchitectClientRuntime.postCompletion(() -> completion.accept(completedPath, completedFailure));
     }
 
-    /** 只有原选区仍然有效时消费完成结果；失效只丢弃 UI 后果，不撤销已受理的原子保存。 */
-    private void completeCaptureSave(PendingCaptureSave save, Path saved, Throwable failure) {
-        if (pendingSave != save) return;
-        pendingSave = null;
-        if (closed || selectionToken != save.selectionToken || selectionWorld != save.world
-            || minecraft.theWorld != save.world || save.world.provider == null
-            || save.world.provider.dimensionId != save.dimension || selectionDimension != save.dimension
-            || previewSession.getPreview() != save.preview || !save.preview.belongsTo(save.world, save.dimension)) return;
-        if (failure != null) {
-            QzArchitect.LOG.error("Could not save server-authoritative blueprint capture", failure);
-            setCaptureFailure("qz_architect.capture.failed");
-            notifyPlayer("qz_architect.capture.failed");
+    /** 保存回调回到客户端线程；任务已被取消或换世界时只丢弃 UI 后果，不撤销已受理的原子写。 */
+    private void completeTaskSave(CaptureTask task, Path saved, Throwable failure) {
+        if (closed || activeTask != task) {
             return;
         }
-        previewSession.confirm();
-        clearSelection();
+        if (failure != null) {
+            QzArchitect.LOG.error("Could not save server-authoritative blueprint capture", failure);
+            notifyPlayer("qz_architect.capture.failed");
+            completeTask(task, true, failedTitle(), ClientFeedback.describe("qz_architect.capture.failed"));
+            return;
+        }
         notifyPlayer("qz_architect.capture.saved", relativeDisplayPath(saved));
+        completeTask(task, false, doneTitle(), doneDetail(task, saved));
+    }
+
+    private String failureText(Status status, ResultDetail detail) {
+        String key = CaptureFailureText.messageKey(status);
+        if (detail != null && detail.getKind() == ResultDetail.Kind.POSITION) {
+            return ClientFeedback.describe(key,
+                Integer.valueOf(detail.getX()), Integer.valueOf(detail.getY()), Integer.valueOf(detail.getZ()));
+        }
+        return ClientFeedback.describe(key);
     }
 
     /**
@@ -790,17 +989,22 @@ public final class ClientBlueprintCaptureController {
         }
     }
 
+    /**
+     * 确认后的任务入队。
+     *
+     * <p>确认即脱离草稿：原点由确认时刻传入的抓照决定（后续草稿会改写 firstX/Y/Z），
+     * 再清空选区并让任务独立排队。这样"后台在跑"与"再框一个"互不阻塞。</p>
+     */
     private void dispatchNamedCapture(
         WorldClient world,
         CaptureRegion region,
         int dimension,
         CaptureIdentity identity,
-        String name) {
+        String name,
+        long originX,
+        long originY,
+        long originZ) {
         if (closed) return;
-        if (pendingCapture != null || pendingSave != null) {
-            notifyPlayer("qz_architect.capture.server_pending");
-            return;
-        }
         CapturePreview preview = previewSession.getPreview();
         if (preview == null
             || world == null
@@ -812,12 +1016,159 @@ public final class ClientBlueprintCaptureController {
             notifyPlayer("qz_architect.capture.world_changed");
             return;
         }
+        if (captureQueue.size() >= MAX_QUEUED_TASKS) {
+            // 拒绝后不留下"看起来还在保存"的预览：状态必须与事实一致。
+            previewSession.cancel();
+            clearSelection();
+            notifyPlayer("qz_architect.capture.queue_full");
+            return;
+        }
+        CaptureTask task = new CaptureTask(
+            nextTaskId++, name, identity, region, dimension, world, originX, originY, originZ);
+        previewSession.confirm();
+        clearSelection();
+        captureQueue.addLast(task);
+        bumpTaskRevision();
+        pumpQueue();
+    }
+
+    /** 起一个排队中的任务；同一时刻至多一个。 */
+    private void pumpQueue() {
+        if (closed || activeTask != null || captureQueue.isEmpty()) {
+            return;
+        }
+        CaptureTask task = captureQueue.removeFirst();
+        activeTask = task;
+        task.state = TaskState.RUNNING;
+        task.startedAtMillis = System.currentTimeMillis();
+        bumpTaskRevision();
+        if (task.world == null || task.world != minecraft.theWorld
+            || task.world.provider == null || task.world.provider.dimensionId != task.dimension) {
+            completeTask(task, true, failedTitle(), ClientFeedback.describe("qz_architect.capture.world_changed"));
+            return;
+        }
         if (minecraft.isSingleplayer()) {
-            requestServerCapture(world, region, identity, name);
+            requestServerCapture(task);
         } else {
             notifyPlayer("qz_architect.capture.client_fallback");
-            captureLocally(world, region, identity, name);
+            captureLocally(task);
         }
+    }
+
+    /**
+     * 结束当前任务并推进队列。
+     *
+     * <p>先置空 activeTask 再推进：pumpQueue 的"同一时刻一个"判据就是它，
+     * 顺序反了会让下一个任务等一个永远不会空出来的槽。</p>
+     */
+    private void completeTask(CaptureTask task, boolean error, String title, String detail) {
+        if (activeTask != task) {
+            return;
+        }
+        task.state = error ? TaskState.FAILED : TaskState.DONE;
+        activeTask = null;
+        bumpTaskRevision();
+        closeRecovery(task);
+        // 通知与档案刷新都是展示层副作用：它们失败不得卡住队列推进。
+        if (noticeSink != null) {
+            try {
+                noticeSink.captureNotice(error, title, detail);
+            } catch (RuntimeException failure) {
+                QzArchitect.LOG.warn("Could not publish capture notice", failure);
+            }
+        }
+        if (!error && libraryInvalidator != null) {
+            try {
+                libraryInvalidator.run();
+            } catch (RuntimeException failure) {
+                QzArchitect.LOG.warn("Could not refresh the blueprint library after capture", failure);
+            }
+        }
+        pumpQueue();
+    }
+
+    /** 丢弃不属于当前世界的任务；切换世界不是捕获失败，因此不发完成通知。 */
+    private void dropTasksOutside(WorldClient world) {
+        if (world == null) {
+            cancelActiveTask();
+            if (!captureQueue.isEmpty()) {
+                captureQueue.clear();
+                bumpTaskRevision();
+            }
+            return;
+        }
+        CaptureTask active = activeTask;
+        if (active != null && !belongsTo(active, world)) {
+            cancelActiveTask();
+        }
+        boolean removed = false;
+        for (java.util.Iterator<CaptureTask> iterator = captureQueue.iterator(); iterator.hasNext();) {
+            if (!belongsTo(iterator.next(), world)) {
+                iterator.remove();
+                removed = true;
+            }
+        }
+        if (removed) {
+            bumpTaskRevision();
+        }
+    }
+
+    private static boolean belongsTo(CaptureTask task, WorldClient world) {
+        return task.world == world && world.provider != null && world.provider.dimensionId == task.dimension;
+    }
+
+    /** 取消当前正在执行的任务；排队中的任务保留，随后继续推进。 */
+    public void cancelRunningTask() {
+        if (closed || activeTask == null) {
+            return;
+        }
+        cancelActiveTask();
+        pumpQueue();
+    }
+
+    private void cancelActiveTask() {
+        CaptureTask task = activeTask;
+        activeTask = null;
+        if (task == null) {
+            return;
+        }
+        task.state = TaskState.FAILED;
+        if (task.call != null) {
+            task.call.cancel();
+            task.call = null;
+        }
+        bumpTaskRevision();
+        closeRecovery(task);
+        // 供给读数属于被取消的任务，留着会被下一任务的 elapsed 重算成一条错误进度。
+        setSupplyLine("");
+    }
+
+    private void closeRecovery(CaptureTask task) {
+        if (task.recovery == null) {
+            return;
+        }
+        try {
+            task.recovery.close();
+        } catch (IOException | RuntimeException failure) {
+            QzArchitect.LOG.error("Could not release capture inspection", failure);
+        }
+        task.recovery = null;
+        task.recoveryWorld = null;
+        task.recoveryPath = null;
+    }
+
+    private static String failedTitle() {
+        return ClientFeedback.describe("qz_architect.capture.failed_title");
+    }
+
+    private static String doneTitle() {
+        return ClientFeedback.describe("qz_architect.capture.done_title");
+    }
+
+    private String doneDetail(CaptureTask task, Path saved) {
+        return ClientFeedback.describe("qz_architect.capture.done_detail",
+            displayName(task), task.region.sizeX(), task.region.sizeY(), task.region.sizeZ(),
+            relativeDisplayPath(saved));
     }
 
     private MovingObjectPosition targetedBlock() {
@@ -866,19 +1217,22 @@ public final class ClientBlueprintCaptureController {
     }
 
     private void clearSelection() {
-        selectionToken = new Object();
         if (hudFocusController != null) {
             hudFocusController.finishOperation(OperationFocus.capture(0L));
         }
-        clearPendingCapture(true);
         selectionWorld = null;
         previewSession.clear();
+        previewWheel.reset();
+        liveSizeX = -1;
+        liveSizeY = -1;
+        liveSizeZ = -1;
+        // 只清草稿行；供给读数归后台任务，草稿取消不该抹掉正在执行的任务读数。
         setStatus("");
-        setSupplyLine("");
     }
 
     /**
-     * 角点状态行：模板 {@code qz_architect.hud.corner1} 有 4 个占位符，实参必须也是 4 个。
+     * 角点状态行：模板 {@code qz_architect.hud.corner1} 有 7 个占位符（三个坐标 + 三个实时尺寸 + 键名），
+     * 实参必须也是 7 个。
      *
      * <p><b>为什么抽成包内可见的静态方法</b>：文案与实参的配对是「玩家看到什么」的唯一来源，
      * 而它此前只能靠实机点一次捕获键才走得到。抽出来之后，用例可以用真实语言表逐字符断言渲染结果
@@ -888,21 +1242,27 @@ public final class ClientBlueprintCaptureController {
      * @param x       第一角世界坐标 X
      * @param y       第一角世界坐标 Y
      * @param z       第一角世界坐标 Z
+     * @param sizeX   实时选区 X 尺寸
+     * @param sizeY   实时选区 Y 尺寸
+     * @param sizeZ   实时选区 Z 尺寸
      * @param keyName 捕获键的显示名
      * @return 状态行文本
      */
-    static String cornerLine(int x, int y, int z, String keyName) {
+    static String cornerLine(int x, int y, int z, long sizeX, long sizeY, long sizeZ, String keyName) {
         return ClientFeedback.describe(
             "qz_architect.hud.corner1",
             Integer.valueOf(x),
             Integer.valueOf(y),
             Integer.valueOf(z),
+            Long.valueOf(sizeX),
+            Long.valueOf(sizeY),
+            Long.valueOf(sizeZ),
             keyName);
     }
 
     /**
-     * 预览状态行：模板 {@code qz_architect.hud.preview} 有 <b>5</b> 个占位符
-     * （「预览 %s x %s x %s · 再按 %s 保存 / 潜行 + %s 取消」），实参必须也是 5 个。
+     * 预览状态行：模板 {@code qz_architect.hud.preview} 有 <b>7</b> 个占位符
+     * （三个尺寸 + 微调轴 + 端点 + 保存键 + 取消键），实参必须也是 7 个。
      *
      * <p>第 81 路 F81-2 实测的正是这里：此前只传 4 个（少一个键名），
      * {@code String.format} 抛 {@code MissingFormatArgumentException} 后被
@@ -912,15 +1272,19 @@ public final class ClientBlueprintCaptureController {
      * @param sizeX   选区 X 尺寸
      * @param sizeY   选区 Y 尺寸
      * @param sizeZ   选区 Z 尺寸
+     * @param axis    当前微调轴（X / Y / Z）
+     * @param end     当前微调端（+ / -）
      * @param keyName 捕获键的显示名（保存与取消两处各用一次）
      * @return 状态行文本
      */
-    static String previewLine(long sizeX, long sizeY, long sizeZ, String keyName) {
+    static String previewLine(long sizeX, long sizeY, long sizeZ, String axis, String end, String keyName) {
         return ClientFeedback.describe(
             "qz_architect.hud.preview",
             Long.valueOf(sizeX),
             Long.valueOf(sizeY),
             Long.valueOf(sizeZ),
+            axis,
+            end,
             keyName,
             keyName);
     }
@@ -934,11 +1298,6 @@ public final class ClientBlueprintCaptureController {
         return ClientKeyNames.name(advanceKey);
     }
 
-    private void setCaptureFailure(String key, Object... arguments) {
-        captureHudState.set(HudContentModel.State.FAILED);
-        setStatusKey(key, arguments);
-    }
-
     private void setStatusKey(String key, Object... arguments) {
         statusKey = key;
         statusArguments = arguments;
@@ -948,14 +1307,20 @@ public final class ClientBlueprintCaptureController {
     /** 文案意图随环境代际重算；不从旧译文猜测业务阶段。 */
     public void refreshHudText() {
         if (statusKey != null) {
-            if ("qz_architect.hud.corner1".equals(statusKey)) statusArguments[3] = keyName();
-            if ("qz_architect.hud.preview".equals(statusKey)) {
-                statusArguments[3] = keyName(); statusArguments[4] = keyName();
+            // 占位符口径：corner1 = 坐标 x3 + 尺寸 x3 + 键名；preview = 尺寸 x3 + 轴 + 端 + 键名 x2。
+            if ("qz_architect.hud.corner1".equals(statusKey) && statusArguments.length > 6) {
+                statusArguments[6] = keyName();
+            }
+            if ("qz_architect.hud.preview".equals(statusKey) && statusArguments.length > 6) {
+                statusArguments[5] = keyName();
+                statusArguments[6] = keyName();
             }
             writeStatus(ClientFeedback.describe(statusKey, statusArguments));
         }
-        if (lastSupplyProgress != null) {
-            setSupplyLine(CaptureSupplyReadout.line(lastSupplyProgress, System.currentTimeMillis() - pendingSubmittedAtMillis, ClientFeedback::describe));
+        CaptureTask task = activeTask;
+        if (lastSupplyProgress != null && task != null && task.startedAtMillis != 0L) {
+            setSupplyLine(CaptureSupplyReadout.line(lastSupplyProgress,
+                System.currentTimeMillis() - task.startedAtMillis, ClientFeedback::describe));
         }
     }
 
@@ -985,39 +1350,60 @@ public final class ClientBlueprintCaptureController {
         }
     }
 
-    private void clearPendingCapture(boolean cancel) {
-        // 保存事务已经独立受理；取消只撤销完成通知的 UI 资格，不中断落盘。
-        if (cancel) pendingSave = null;
-        CaptureCall call = pendingCapture;
-        pendingCapture = null;
-        pendingRequestId = 0L;
-        pendingSubmittedAtMillis = 0L;
-        pendingIdentity = null;
-        pendingWorld = null;
-        pendingDimension = 0;
-        if (cancel && call != null) {
-            call.cancel();
-        }
-    }
-
     private void cancelPreview() {
         clearSelection();
         notifyPlayer("qz_architect.capture.preview_cancelled");
     }
 
-    /** 只由客户端完成回调读取的身份票据；后台不访问其中的平台引用。 */
-    private static final class PendingCaptureSave {
-        private final Object selectionToken;
-        private final WorldClient world;
-        private final int dimension;
-        private final CapturePreview preview;
-        private PendingCaptureSave(Object selectionToken, WorldClient world, int dimension, CapturePreview preview) {
-            this.selectionToken = selectionToken;
-            this.world = world;
+    /**
+     * 一次已确认的捕获任务：确认即脱离选区，后续只依赖这里的快照。
+     *
+     * <p>{@code origin*} 在确认时按第一角换算好，不能等到执行时再读 {@code firstX/Y/Z}——
+     * 那时玩家可能已经在框下一个选区，草稿字段已被改写。</p>
+     *
+     * <p>原点语义（2026-09-17 裁定）：第一角是捕获者亲手指定的意图锚点，另一角只是拉出的范围；
+     * {@link CaptureRegion#between} 对两角取 min/max 归一化后，第一角的局部坐标恒为
+     * {@code first − min ∈ [0, size)}，反向拉出也落在 AABB 的某个角上，因此不需要夹取。</p>
+     */
+    private static final class CaptureTask {
+
+        final long id;
+        final String name;
+        final CaptureIdentity identity;
+        final CaptureRegion region;
+        final int dimension;
+        final WorldClient world;
+        final long originX;
+        final long originY;
+        final long originZ;
+        /** 任务真正开始执行的时刻；排队等待不计入供给读数的「预计剩余」。 */
+    long startedAtMillis;
+        long requestId;
+        CaptureCall call;
+        club.heiqi.qz_architect.integration.minecraft.CaptureRecoveryInspector recovery;
+        WorldClient recoveryWorld;
+        Path recoveryPath;
+        boolean recoveryFinishing;
+        boolean recoveryInterrupted;
+        boolean recoveryFailed;
+        TaskState state = TaskState.QUEUED;
+
+        CaptureTask(long id, String name, CaptureIdentity identity, CaptureRegion region,
+                    int dimension, WorldClient world, long originX, long originY, long originZ) {
+            this.id = id;
+            this.name = name;
+            this.identity = identity;
+            this.region = region;
             this.dimension = dimension;
-            this.preview = preview;
+            this.world = world;
+            this.originX = originX;
+            this.originY = originY;
+            this.originZ = originZ;
         }
     }
+
+    /** 任务阶段：够 HUD 与完成通知区分"还没开始 / 在跑 / 在检查 / 已结束"。 */
+    private enum TaskState { QUEUED, RUNNING, INSPECTING, DONE, FAILED }
 
     private static final class CaptureIdentity {
 

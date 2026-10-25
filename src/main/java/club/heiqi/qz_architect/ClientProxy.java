@@ -2,7 +2,6 @@ package club.heiqi.qz_architect;
 
 import java.io.File;
 import java.util.Objects;
-import club.heiqi.qz_architect.client.ArchitectToolIntent;
 import club.heiqi.qz_architect.client.BlueprintPreviewRenderer;
 import club.heiqi.qz_architect.client.ClientBlueprintCaptureController;
 import club.heiqi.qz_architect.client.ClientBlueprintLimitSync;
@@ -12,8 +11,12 @@ import club.heiqi.qz_architect.client.config.QzArchitectClientConfig;
 import club.heiqi.qz_architect.client.hud.ArchitectHudController;
 import club.heiqi.qz_architect.client.runtime.ArchitectRuntimeProbe;
 import club.heiqi.qz_architect.client.screen.BlueprintUi;
+import club.heiqi.qz_architect.client.screen.ManagementHomeScreen;
+import club.heiqi.qz_architect.client.screen.ManagementTasksScreen;
 import club.heiqi.qz_architect.client.ui.ArchitectClientRuntime;
+import club.heiqi.qz_architect.client.placement.ProjectionPicking;
 import club.heiqi.qz_architect.client.ui.ClientState;
+import club.heiqi.qz_architect.item.ArchitectToolKind;
 import club.heiqi.qz_architect.network.ArchitectTransport;
 import club.heiqi.qz_architect.network.BlueprintCaptureProtocol;
 import club.heiqi.qz_architect.network.BlueprintPlacementProtocol;
@@ -83,6 +86,8 @@ public final class ClientProxy extends CommonProxy {
             previewRenderer = new BlueprintPreviewRenderer(captureController, placementController);
             previewRenderer.register();
             hud = new ArchitectHudController(captureController, placementController, presentationRevision);
+            captureController.attachNoticeSink(hud::notifyCapture);
+            captureController.attachLibraryInvalidator(placementController::refreshBrowserIfVisible);
             limitSync = new ClientBlueprintLimitSync(mc);
             limitSync.register();
             FMLCommonHandler.instance().bus().register(this);
@@ -169,26 +174,76 @@ public final class ClientProxy extends CommonProxy {
         return hud.layoutScreen(parent);
     }
 
-    @Override public void onArchitectToolUsed() {
-        if (placementController == null) return;
-        Minecraft mc = Minecraft.getMinecraft();
-        boolean sneaking = mc.thePlayer != null && mc.thePlayer.isSneaking();
-        boolean worldMode = placementController.isWorldModeActive();
-        switch (ArchitectToolIntent.ofAir(worldMode, sneaking)) {
-            case OPEN_PROJECTIONS: placementController.openProjectionConsole(); return;
-            case TOGGLE_WORLD_MODE: placementController.toggleWorldMode(); return;
-            default: throw new IllegalStateException("Unhandled architect tool air intent");
+    /**
+     * 右键空气：按工具身份分派。
+     *
+     * <p>潜行不再承担跨工具修饰：每个工具只有一个含义，潜行只在捕获工具内表示取消。</p>
+     */
+    @Override public void onArchitectToolUsed(ArchitectToolKind kind) {
+        if (kind == null) return;
+        switch (kind) {
+            case CAPTURE:
+                if (captureController != null) {
+                    Minecraft.getMinecraft().displayGuiScreen(new ManagementTasksScreen(captureController,
+                        () -> Minecraft.getMinecraft().displayGuiScreen(null)));
+                }
+                return;
+            case MANAGE:
+                if (placementController != null && captureController != null) {
+                    Minecraft.getMinecraft().displayGuiScreen(
+                        new ManagementHomeScreen(captureController, placementController));
+                }
+                return;
+            case PROJECTION:
+                if (placementController != null) placementController.openProjectionConsole();
+                return;
+            default:
+                throw new IllegalStateException("Unhandled architect tool air intent: " + kind);
         }
     }
-    @Override public void onArchitectToolUsedOnBlock() {
+
+    /**
+     * 投影杖右键方块：命中哪份投影就预选哪份。
+     *
+     * <p>未命中时返回 false 放行原版方块交互——对着箱子 / 门 / 拉杆右键仍然是它们自己的事，
+     * 工具只在真正指向投影时认领这次右键。</p>
+     */
+    private boolean openProjectionAtCursor() {
+        if (placementController == null) return false;
         Minecraft mc = Minecraft.getMinecraft();
-        boolean worldMode = placementController != null && placementController.isWorldModeActive();
-        boolean sneaking = mc.thePlayer != null && mc.thePlayer.isSneaking();
-        switch (ArchitectToolIntent.of(worldMode, sneaking)) {
-            case TOGGLE_WORLD_MODE: placementController.toggleWorldMode(); return;
-            case CANCEL_CAPTURE:
-            case ADVANCE_CAPTURE: if (captureController != null) captureController.advanceFromTool(mc.theWorld); return;
-            default: throw new IllegalStateException("Unhandled architect tool intent");
+        if (mc.thePlayer == null || mc.theWorld == null) return false;
+        net.minecraft.util.Vec3 eye = net.minecraft.util.Vec3.createVectorHelper(
+            mc.thePlayer.posX, mc.thePlayer.posY + mc.thePlayer.getEyeHeight(), mc.thePlayer.posZ);
+        // 对准方块时以命中点距离为上界：墙后的投影不该被"穿墙"选中。
+        double limit = ProjectionPicking.MAX_DISTANCE;
+        net.minecraft.util.MovingObjectPosition hit = mc.objectMouseOver;
+        if (hit != null && hit.typeOfHit == net.minecraft.util.MovingObjectPosition.MovingObjectType.BLOCK
+            && hit.hitVec != null) {
+            limit = Math.min(limit, eye.distanceTo(hit.hitVec));
+        }
+        long id = ProjectionPicking.pick(
+            placementController.getProjectionObservationClient().visibleViews(), eye, mc.thePlayer.getLookVec(), limit);
+        if (id <= 0L) return false;
+        placementController.selectProjection(id);
+        placementController.openProjectionConsole();
+        return true;
+    }
+
+    /** 右键方块：按工具身份分派；世界内放置模式只属于管理工具。 */
+    @Override public boolean onArchitectToolUsedOnBlock(ArchitectToolKind kind) {
+        if (kind == null) return false;
+        Minecraft mc = Minecraft.getMinecraft();
+        switch (kind) {
+            case CAPTURE:
+                if (captureController != null) captureController.advanceFromTool(mc.theWorld);
+                return true;
+            case MANAGE:
+                if (placementController != null) placementController.toggleWorldMode();
+                return true;
+            case PROJECTION:
+                return openProjectionAtCursor();
+            default:
+                throw new IllegalStateException("Unhandled architect tool block intent: " + kind);
         }
     }
 
