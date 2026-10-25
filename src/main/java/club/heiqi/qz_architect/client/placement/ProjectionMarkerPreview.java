@@ -42,7 +42,6 @@ public final class ProjectionMarkerPreview {
     private final int cellsZ;
     private int compileCursor;
     private PlacementGhostPreview renderedModels;
-    private long geometryRevision;
     private boolean released;
 
     public ProjectionMarkerPreview(ProjectionTargetView target) {
@@ -91,14 +90,7 @@ public final class ProjectionMarkerPreview {
         }
         if (backend == null) return;
         syncModels(models);
-        long now = System.nanoTime();
-        if (now - deadlineNanos >= 0L) return;
-        long mappingDeadline = now + (deadlineNanos - now) / 2L;
-        while (System.nanoTime() - mappingDeadline < 0L) {
-            int index = target.pollDirtyCell();
-            if (index < 0) break;
-            dirtyMeshes.set(meshCellOf(index));
-        }
+        mapDirtyCells(deadlineNanos);
         while (System.nanoTime() - deadlineNanos < 0L) {
             int cell = dirtyMeshes.nextSetBit(compileCursor);
             if (cell < 0) cell = dirtyMeshes.nextSetBit(0);
@@ -110,12 +102,25 @@ public final class ProjectionMarkerPreview {
         }
     }
 
+    /** 把模型发布与权威状态先交接到本对象的脏位，再独立完成 GPU 替换。 */
+    private void mapDirtyCells(long deadlineNanos) {
+        long now = System.nanoTime();
+        if (now - deadlineNanos >= 0L) return;
+        long mappingDeadline = now + (deadlineNanos - now) / 2L;
+        while (System.nanoTime() - mappingDeadline < 0L) {
+            int modelCell = renderedModels == null ? -1 : renderedModels.pollGeometryDirtyCell();
+            int index = target.pollDirtyCell();
+            if (modelCell < 0 && index < 0) break;
+            if (modelCell >= 0) dirtyMeshes.set(modelCell);
+            if (index >= 0) dirtyMeshes.set(meshCellOf(index));
+        }
+    }
+
     private void syncModels(PlacementGhostPreview models) {
         PlacementGhostPreview nextModels = models != null && models.getAuthoritativeTargetView() == target ? models : null;
-        long nextRevision = nextModels == null ? 0L : nextModels.getGeometryRevision();
-        if (nextModels != renderedModels || geometryRevision != nextRevision) {
+        if (nextModels != renderedModels) {
             renderedModels = nextModels;
-            geometryRevision = nextRevision;
+            // 同一模型只消费成功发布的 cell；换源才需要重新判断整个域的模型可绘性。
             dirtyMeshes.set(0, meshCount);
         }
     }
@@ -156,21 +161,27 @@ public final class ProjectionMarkerPreview {
             for (int z = 0; z < depth; z++) {
                 for (int x = 0; x < width; x++) {
                     int index = ((minY + y) * sizeZ + minZ + z) * sizeX + minX + x;
-                    TargetRenderState state = target.stateAt(index);
-                    // MISSING 是应显示模型的待建目标，不是“无法放置”；等待模型也不能画成整片橙框。
-                    if (state == TargetRenderState.UNSUPPORTED) {
-                        box(mesh, x, y, z, PlacementScanContext.tintOf(state));
-                    } else if (state == TargetRenderState.CONTENT_PENDING || state == TargetRenderState.UNOBSERVED
-                        || state == TargetRenderState.MISSING && renderedModels != null
-                        && renderedModels.needsPositionMarkerAt(target.worldX(index), target.worldY(index), target.worldZ(index))) {
-                        float[] color = PlacementScanContext.tintOf(state);
-                        edge(mesh, x + 0.35F, y + 0.35F, z + 0.5F, x + 0.65F, y + 0.65F, z + 0.5F, color);
-                        edge(mesh, x + 0.35F, y + 0.65F, z + 0.5F, x + 0.65F, y + 0.35F, z + 0.5F, color);
-                    }
+                    appendMarker(mesh, index, x, y, z);
                 }
             }
         }
         return mesh.build();
+    }
+
+    private void appendMarker(GhostMesh.Builder mesh, int index, int x, int y, int z) {
+        TargetRenderState state = target.stateAt(index);
+        boolean modelAvailable = state == TargetRenderState.MISSING && renderedModels != null
+            && renderedModels.hasCompiledModelAt(target.worldX(index), target.worldY(index), target.worldZ(index));
+        ProjectionTargetView.RenderMode mode = target.renderMode(index, modelAvailable, true);
+        if (mode == ProjectionTargetView.RenderMode.NONE || mode == ProjectionTargetView.RenderMode.MODEL) return;
+        float[] color = PlacementScanContext.tintOf(state);
+        if (state == TargetRenderState.UNSUPPORTED) {
+            box(mesh, x, y, z, color);
+        } else {
+            // 缺少来源、模型失败或尚未初编时保留小叉；整格框仅表达 UNSUPPORTED。
+            edge(mesh, x + 0.35F, y + 0.35F, z + 0.5F, x + 0.65F, y + 0.65F, z + 0.5F, color);
+            edge(mesh, x + 0.35F, y + 0.65F, z + 0.5F, x + 0.65F, y + 0.35F, z + 0.5F, color);
+        }
     }
 
     /** 每格只产生十二条边（二十四顶点），满足 GhostMesh 的四顶点对齐。 */

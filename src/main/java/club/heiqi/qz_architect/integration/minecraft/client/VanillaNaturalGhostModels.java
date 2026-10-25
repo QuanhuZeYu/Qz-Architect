@@ -28,33 +28,40 @@ final class VanillaNaturalGhostModels {
 
     private VanillaNaturalGhostModels() { }
 
-    static boolean supports(Block block) {
-        return block == Blocks.fire || block == Blocks.water || block == Blocks.flowing_water
-            || block == Blocks.lava || block == Blocks.flowing_lava || block == Blocks.wheat
-            || block == Blocks.carrots || block == Blocks.potatoes || block == Blocks.nether_wart
-            || block == Blocks.cactus || block == Blocks.pumpkin_stem || block == Blocks.melon_stem
-            || block == Blocks.vine || block == Blocks.waterlily || block == Blocks.cocoa;
+    enum Model {
+        FIRE, LIQUID, CROPS, CACTUS, STEM, VINE, LILY_PAD, COCOA;
+
+        boolean append(GhostModelContext context, GhostMesh.Builder output, BlueprintBlockAccess access,
+            Block block, int metadata) {
+            int x = Math.toIntExact(context.getLocalX());
+            int y = Math.toIntExact(context.getLocalY());
+            int z = Math.toIntExact(context.getLocalZ());
+            switch (this) {
+                case FIRE: appendFire(context, output, access, x, y, z); break;
+                case LIQUID: appendLiquid(context, output, access, block, metadata, x, y, z); break;
+                case CACTUS: appendCactus(context, output, access, block, metadata, x, y, z); break;
+                case STEM: appendStem(context, output, access, (BlockStem) block, metadata, x, y, z); break;
+                case VINE: appendVine(context, output, access, block, metadata, x, y, z); break;
+                case LILY_PAD: appendLilyPad(context, output, block, x, y, z); break;
+                case COCOA: appendCocoa(context, output, (BlockCocoa) block, metadata); break;
+                case CROPS: appendCrops(context, output, block, metadata); break;
+                default: throw new IllegalStateException("Unknown natural ghost model");
+            }
+            // 邻域完全遮住仍是已支持模型，不能误报成适配失败。
+            return true;
+        }
     }
 
-    static boolean append(GhostModelContext context, GhostMesh.Builder output, BlueprintBlockAccess access,
-        Block block, int metadata) {
-        if (!supports(block)) return false;
-        int x = Math.toIntExact(context.getLocalX());
-        int y = Math.toIntExact(context.getLocalY());
-        int z = Math.toIntExact(context.getLocalZ());
-        if (block == Blocks.fire) appendFire(context, output, access, x, y, z);
-        else if (block == Blocks.water || block == Blocks.flowing_water
-            || block == Blocks.lava || block == Blocks.flowing_lava) {
-            appendLiquid(context, output, access, block, metadata, x, y, z);
-        } else if (block == Blocks.cactus) appendCactus(context, output, access, block, metadata, x, y, z);
-        else if (block == Blocks.pumpkin_stem || block == Blocks.melon_stem) {
-            appendStem(context, output, access, (BlockStem) block, metadata, x, y, z);
-        } else if (block == Blocks.vine) appendVine(context, output, access, block, metadata, x, y, z);
-        else if (block == Blocks.waterlily) appendLilyPad(context, output, block, x, y, z);
-        else if (block == Blocks.cocoa) appendCocoa(context, output, (BlockCocoa) block, metadata);
-        else appendCrops(context, output, block, metadata);
-        // 被邻域完全遮住仍是已支持的模型，不能误报成适配失败。
-        return true;
+    static Model select(Block block) {
+        if (block == Blocks.fire) return Model.FIRE;
+        if (block == Blocks.water || block == Blocks.flowing_water || block == Blocks.lava || block == Blocks.flowing_lava) return Model.LIQUID;
+        if (block == Blocks.wheat || block == Blocks.carrots || block == Blocks.potatoes || block == Blocks.nether_wart) return Model.CROPS;
+        if (block == Blocks.cactus) return Model.CACTUS;
+        if (block == Blocks.pumpkin_stem || block == Blocks.melon_stem) return Model.STEM;
+        if (block == Blocks.vine) return Model.VINE;
+        if (block == Blocks.waterlily) return Model.LILY_PAD;
+        if (block == Blocks.cocoa) return Model.COCOA;
+        return null;
     }
 
     private static void appendFire(GhostModelContext context, GhostMesh.Builder output, BlueprintBlockAccess access,
@@ -254,7 +261,7 @@ final class VanillaNaturalGhostModels {
         if (icon == null) throw new IllegalArgumentException("仙人掌模型缺少纹理");
         float brightness = side == 0 ? .5F : side == 1 ? 1F : side < 4 ? .8F : .6F;
         // 仅平移四张侧面，保留整幅 UV 与端面尺寸，不能裁成内缩小方柱。
-        VanillaMechanicalGhostModels.appendFace(output, side, icon,
+        VanillaGhostGeometry.blockFace(output, side, icon,
             context.getLocalX() & 15L, context.getLocalY() & 15L, context.getLocalZ() & 15L,
             side == 4 ? 1.0 / 16 : 0, 0, side == 2 ? 1.0 / 16 : 0,
             side == 5 ? 15.0 / 16 : 1, 1, side == 3 ? 15.0 / 16 : 1,

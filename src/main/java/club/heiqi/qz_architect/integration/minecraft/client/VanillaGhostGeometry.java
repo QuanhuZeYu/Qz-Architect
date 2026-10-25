@@ -22,6 +22,8 @@ final class VanillaGhostGeometry {
     };
     private VanillaGhostGeometry() { }
 
+    static float shade(int side) { return SHADE[side]; }
+
     static void box(GhostModelContext context, GhostMesh.Builder output, Block block, int metadata,
         double minX, double minY, double minZ, double maxX, double maxY, double maxZ) {
         IIcon[] icons = new IIcon[6];
@@ -53,19 +55,83 @@ final class VanillaGhostGeometry {
         double originY = (context.getLocalY() & 15L) + yOffset;
         double originZ = context.getLocalZ() & 15L;
         if (rotation != 0) {
-            VanillaMechanicalGhostModels.appendFace(output, side, icon, originX, originY, originZ,
+            blockFace(output, side, icon, originX, originY, originZ,
                 minX, minY, minZ, maxX, maxY, maxZ, rotation, false, shade, shade, shade);
             return;
         }
+        boundedFace(output, side, icon, originX, originY, originZ,
+            minX, minY, minZ, maxX, maxY, maxZ, shade, shade, shade);
+    }
+
+    /** 按盒边界映射 UV，反向面的取样区间仍属于本盒。 */
+    static void boundedFace(GhostMesh.Builder output, int side, IIcon icon,
+        double originX, double originY, double originZ,
+        double minX, double minY, double minZ, double maxX, double maxY, double maxZ,
+        float red, float green, float blue) {
+        requireIcon(icon);
         for (int[] corner : FACE_CORNERS[side]) {
             double x = corner[0] == 0 ? minX : maxX;
             double y = corner[1] == 0 ? minY : maxY;
             double z = corner[2] == 0 ? minZ : maxZ;
-            // 反向面的贴图区间仍属于本 cuboid；非对称小件不能一律用 1-u 翻转。
+            // 非对称小件不能一律用 1-u 翻转。
             double u = faceU(side, x, z, minX, maxX, minZ, maxZ);
             double v = side < 2 ? z : 1 - y;
             output.vertex((float) (originX + x), (float) (originY + y), (float) (originZ + z),
-                icon.getInterpolatedU(u * 16), icon.getInterpolatedV(v * 16), shade, shade, shade, 1F);
+                icon.getInterpolatedU(u * 16), icon.getInterpolatedV(v * 16), red, green, blue, 1F);
+        }
+    }
+
+    /** 整块纹理坐标的旋转面；床、活塞和柱状端面保留各自的翻转语义。 */
+    static void blockFace(GhostMesh.Builder output, int side, IIcon icon,
+        double originX, double originY, double originZ,
+        double minX, double minY, double minZ, double maxX, double maxY, double maxZ,
+        int rotation, boolean flip, float red, float green, float blue) {
+        requireIcon(icon);
+        for (int[] corner : FACE_CORNERS[side]) {
+            double x = corner[0] == 0 ? minX : maxX;
+            double y = corner[1] == 0 ? minY : maxY;
+            double z = corner[2] == 0 ? minZ : maxZ;
+            double[] uv = blockFaceUv(side, rotation, x, y, z);
+            if (flip && side >= 2) uv[0] = 1.0D - uv[0];
+            output.vertex((float) (originX + x), (float) (originY + y), (float) (originZ + z),
+                icon.getInterpolatedU(uv[0] * 16.0D), icon.getInterpolatedV(uv[1] * 16.0D),
+                red, green, blue, 1.0F);
+        }
+    }
+
+    private static double[] blockFaceUv(int side, int rotation, double x, double y, double z) {
+        if (rotation == 1) return quarterTurnUv(side, x, y, z);
+        if (rotation == 2) return reverseQuarterTurnUv(side, x, y, z);
+        double u;
+        switch (side) {
+            case 2: u = 1.0D - x; break;
+            case 4: u = 1.0D - z; break;
+            case 5: u = z; break;
+            default: u = x;
+        }
+        double v = side < 2 ? z : 1.0D - y;
+        return rotation == 3 ? new double[] { 1.0D - u, 1.0D - v } : new double[] { u, v };
+    }
+
+    private static double[] quarterTurnUv(int side, double x, double y, double z) {
+        switch (side) {
+            case 0: return new double[] { 1.0D - z, x };
+            case 1: return new double[] { z, 1.0D - x };
+            case 2: return new double[] { y, x };
+            case 3: return new double[] { 1.0D - y, 1.0D - x };
+            case 4: return new double[] { 1.0D - y, 1.0D - z };
+            default: return new double[] { y, z };
+        }
+    }
+
+    private static double[] reverseQuarterTurnUv(int side, double x, double y, double z) {
+        switch (side) {
+            case 0: return new double[] { z, 1.0D - x };
+            case 1: return new double[] { 1.0D - z, x };
+            case 2: return new double[] { 1.0D - y, 1.0D - x };
+            case 3: return new double[] { y, x };
+            case 4: return new double[] { y, z };
+            default: return new double[] { 1.0D - y, z };
         }
     }
 
@@ -100,7 +166,7 @@ final class VanillaGhostGeometry {
             color[0], color[1], color[2], 1F);
     }
 
-    private static float[] color(int rgb) {
+    static float[] color(int rgb) {
         float r = (rgb >> 16 & 255) / 255F;
         float g = (rgb >> 8 & 255) / 255F;
         float b = (rgb & 255) / 255F;
@@ -125,6 +191,13 @@ final class VanillaGhostGeometry {
                 mesh.get(vertex, 3), mesh.get(vertex, 4), mesh.get(vertex, 5), mesh.get(vertex, 6),
                 mesh.get(vertex, 7), mesh.get(vertex, 8));
         }
+    }
+
+    static boolean validBounds(double minX, double minY, double minZ, double maxX, double maxY, double maxZ) {
+        return Double.isFinite(minX) && Double.isFinite(minY) && Double.isFinite(minZ)
+            && Double.isFinite(maxX) && Double.isFinite(maxY) && Double.isFinite(maxZ)
+            && minX >= 0 && minY >= 0 && minZ >= 0 && maxX <= 1 && maxY <= 1 && maxZ <= 1
+            && minX < maxX && minY < maxY && minZ < maxZ;
     }
 
     private static void requireIcon(IIcon icon) {

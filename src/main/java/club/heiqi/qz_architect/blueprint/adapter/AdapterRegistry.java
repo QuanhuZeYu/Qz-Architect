@@ -34,6 +34,7 @@ public final class AdapterRegistry<T> {
     private final Map<String, List<Entry<T>>> byType = new LinkedHashMap<String, List<Entry<T>>>();
     private final List<Entry<T>> unindexed = new ArrayList<Entry<T>>();
     private Map<String, Entry<T>> index;
+    private List<T> fallbackSnapshot;
     private boolean frozen;
     private long revision;
     private long fingerprintRevision = -1L;
@@ -182,6 +183,7 @@ public final class AdapterRegistry<T> {
             }
         }
         unindexed.add(new Entry<T>(adapter, null, DEFAULT_PRIORITY));
+        fallbackSnapshot = null;
         // 兜底不参与索引，但失效一次无害且更安全（将来若把兜底也纳入索引不会漏）
         index = null;
         revision++;
@@ -201,11 +203,14 @@ public final class AdapterRegistry<T> {
         if (type == null) {
             return null;
         }
-        Entry<T> indexed = index().get(type);
-        if (indexed != null) {
-            return indexed.adapter;
-        }
-        return unindexed.isEmpty() ? null : unindexed.get(0).adapter;
+        T indexed = lookupIndexed(type);
+        return indexed != null ? indexed : unindexed.isEmpty() ? null : unindexed.get(0).adapter;
+    }
+
+    /** 只查该内容 ID 的最高优先级贡献者；逐个尝试兜底的调用方须与 {@link #fallbacks()} 配合。 */
+    public T lookupIndexed(String type) {
+        Entry<T> indexed = type == null ? null : index().get(type);
+        return indexed == null ? null : indexed.adapter;
     }
 
     /**
@@ -213,16 +218,19 @@ public final class AdapterRegistry<T> {
      *
      * <p>{@link #lookup} 只返回第一个兜底——对"给我一个就行"的调用方足够；需要在第一个兜底拒绝后
      * <b>继续问下一个</b>的调用方（例如幽灵模型解析要在内置原版兜底之后继续问第三方兜底）必须拿到全部。
-     * 返回的是拷贝：查询过程中注册不会让遍历抛 {@code ConcurrentModificationException}。</p>
+     * 快照按兜底注册变更惰性重建；后续注册不会修改已返回的列表。</p>
      *
      * @return 不可变的兜底顺序表
      */
     public List<T> fallbacks() {
-        List<T> ordered = new ArrayList<T>(unindexed.size());
-        for (Entry<T> entry : unindexed) {
-            ordered.add(entry.adapter);
+        if (fallbackSnapshot == null) {
+            List<T> ordered = new ArrayList<T>(unindexed.size());
+            for (Entry<T> entry : unindexed) {
+                ordered.add(entry.adapter);
+            }
+            fallbackSnapshot = Collections.unmodifiableList(ordered);
         }
-        return Collections.unmodifiableList(ordered);
+        return fallbackSnapshot;
     }
 
     /** 冻结注册窗口；之后任何注册都抛错。幂等。 */

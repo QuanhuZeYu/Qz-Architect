@@ -29,37 +29,48 @@ final class VanillaTileGhostModels {
 
     private VanillaTileGhostModels() { }
 
-    static boolean supports(Block block) {
-        return block == Blocks.chest || block == Blocks.trapped_chest || block == Blocks.ender_chest
-            || block == Blocks.standing_sign || block == Blocks.wall_sign || block == Blocks.skull
-            || block == Blocks.enchanting_table || block == Blocks.end_portal || block == Blocks.piston_extension;
+    enum Model {
+        CHEST, SIGN, SKULL, ENCHANTING_TABLE, END_PORTAL, MOVING_PISTON;
+
+        boolean append(GhostModelContext context, GhostMesh.Builder output, BlueprintBlockAccess access,
+            Block block, int metadata, CarriedGhostModel carriedModels) {
+            GhostMesh.Builder model = GhostMesh.builder();
+            switch (this) {
+                case CHEST: appendChest(context, model, access, block, metadata); break;
+                case SIGN: appendSign(context, model, block, metadata); break;
+                case SKULL: appendSkull(context, model, access, metadata); break;
+                case ENCHANTING_TABLE:
+                    // 附魔台继承 renderType 0，必须包含悬浮书后再交付完整模型。
+                    VanillaGhostGeometry.box(context, model, block, metadata, 0, 0, 0, 1, 0.75, 1);
+                    appendBook(context, model);
+                    break;
+                case END_PORTAL: appendEndPortal(context, model); break;
+                case MOVING_PISTON:
+                    if (!appendMovingPiston(context, model, access, carriedModels)) return false;
+                    break;
+                default: throw new IllegalStateException("Unknown tile ghost model");
+            }
+            output.append(model.build());
+            return true;
+        }
     }
 
-    static boolean append(GhostModelContext context, GhostMesh.Builder output, BlueprintBlockAccess access,
-        Block block, int metadata) {
-        if (!supports(block)) return false;
-        GhostMesh.Builder model = GhostMesh.builder();
-        if (block == Blocks.chest || block == Blocks.trapped_chest || block == Blocks.ender_chest) {
-            appendChest(context, model, access, block, metadata);
-        } else if (block == Blocks.standing_sign || block == Blocks.wall_sign) {
-            appendSign(context, model, block, metadata);
-        } else if (block == Blocks.skull) {
-            appendSkull(context, model, access, metadata);
-        } else if (block == Blocks.enchanting_table) {
-            // 附魔台实际继承 renderType 0；必须先于通用方块路径接管，才能包含悬浮书。
-            VanillaGhostGeometry.box(context, model, block, metadata, 0, 0, 0, 1, 0.75, 1);
-            appendBook(context, model);
-        } else if (block == Blocks.end_portal) {
-            // 缓存表达固定星空平面；相机相关的多层投影动画不属于蓝图持久状态。
-            VanillaGhostGeometry.quad(context, model,
-                VanillaGhostTextures.icon("minecraft:textures/entity/end_portal.png"),
-                new double[][] { { 0, 0.75, 0 }, { 0, 0.75, 1 }, { 1, 0.75, 1 }, { 1, 0.75, 0 } },
-                new double[][] { { 0, 0 }, { 0, 1 }, { 1, 1 }, { 1, 0 } }, 0x649BB8, true);
-        } else if (!appendMovingPiston(context, model, access)) {
-            return false;
-        }
-        output.append(model.build());
-        return true;
+    static Model select(Block block) {
+        if (block == Blocks.chest || block == Blocks.trapped_chest || block == Blocks.ender_chest) return Model.CHEST;
+        if (block == Blocks.standing_sign || block == Blocks.wall_sign) return Model.SIGN;
+        if (block == Blocks.skull) return Model.SKULL;
+        if (block == Blocks.enchanting_table) return Model.ENCHANTING_TABLE;
+        if (block == Blocks.end_portal) return Model.END_PORTAL;
+        if (block == Blocks.piston_extension) return Model.MOVING_PISTON;
+        return null;
+    }
+
+    private static void appendEndPortal(GhostModelContext context, GhostMesh.Builder output) {
+        // 缓存表达固定星空平面；相机相关的投影动画不属于蓝图持久状态。
+        VanillaGhostGeometry.quad(context, output,
+            VanillaGhostTextures.icon("minecraft:textures/entity/end_portal.png"),
+            new double[][] { { 0, 0.75, 0 }, { 0, 0.75, 1 }, { 1, 0.75, 1 }, { 1, 0.75, 0 } },
+            new double[][] { { 0, 0 }, { 0, 1 }, { 1, 1 }, { 1, 0 } }, 0x649BB8, true);
     }
 
     private static void appendChest(GhostModelContext context, GhostMesh.Builder output,
@@ -149,7 +160,7 @@ final class VanillaTileGhostModels {
     }
 
     private static boolean appendMovingPiston(GhostModelContext context, GhostMesh.Builder output,
-        BlueprintBlockAccess access) {
+        BlueprintBlockAccess access, CarriedGhostModel carriedModels) {
         NBTTagCompound fields = componentFields(context, access, "Piston");
         if (!fields.hasKey("blockId", 3) || !fields.hasKey("blockData", 3) || !fields.hasKey("facing", 3)
             || !fields.hasKey("progress", 5) || !fields.hasKey("extending", 1)) {
@@ -169,7 +180,7 @@ final class VanillaTileGhostModels {
         }
         // shouldHeadBeRendered 不在原版持久字段中；只表达保存下来的搬运模型，不猜瞬时运动链。
         GhostMesh.Builder moving = GhostMesh.builder();
-        if (!access.appendBlockModel(context, moving, carried, metadata)) return false;
+        if (!carriedModels.append(context, moving, carried, metadata)) return false;
         // 原版进度到 1 后等待方块终结，本帧不再画移动实体。
         if (progress == 1) return true;
         double offset = fields.getBoolean("extending") ? progress - 1.0 : 1.0 - progress;

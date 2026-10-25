@@ -139,19 +139,7 @@ public final class ProjectionGhostPreviews {
         }
     }
 
-    public void scan(WorldClient current, long deadlineNanos) {
-        if (current != world) return;
-        int count = entries.size();
-        for (int i = 0; i < count && System.nanoTime() - deadlineNanos < 0L; i++) {
-            Entry entry = entries.get((cursor + i) % count);
-            if (entry.preview == null || entry.failed) continue;
-            try {
-                entry.preview.scanUntil(current, deadlineNanos);
-            } catch (RuntimeException | LinkageError failure) {
-                entry.fail(failure);
-            }
-        }
-    }
+    // 只消费权威目标的模型 mask；持久工作集不运行没有可见输出的本地冲突扫描。
 
     /** 编译按共享截止时间推进；已编译模型在所有帧提交，与轮转编译起点无关。 */
     public void render(double x, double y, double z, int atlas, long deadlineNanos, PlacementGhostPreview editing) {
@@ -213,9 +201,10 @@ public final class ProjectionGhostPreviews {
         return false;
     }
 
-    public PlacementGhostPreview modelFor(ProjectionTargetView target) {
+    /** 只返回本帧确实提交过的模型；marker 不用尚未绘制的缓存抑制待建标记。 */
+    public PlacementGhostPreview drawnModelFor(ProjectionTargetView target) {
         Entry entry = byTarget.get(target);
-        return entry == null || entry.failed ? null : entry.preview;
+        return entry == null || entry.failed || !entry.drawn ? null : entry.preview;
     }
 
     public void invalidateModels() {

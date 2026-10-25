@@ -50,11 +50,6 @@ final class BlueprintBlockAccess implements IBlockAccess {
         return result;
     }
 
-    boolean appendBlockModel(club.heiqi.qz_architect.blueprint.ghost.GhostModelContext context,
-        club.heiqi.qz_architect.blueprint.ghost.GhostMesh.Builder output, Block block, int metadata) {
-        return CarriedGhostModel.append(stateAdapter, context, output, block, metadata);
-    }
-
     /** 特殊预览只读既有可信组件服务的限额解码结果，不构造世界 TileEntity。 */
     net.minecraft.nbt.NBTTagCompound readComponentFields(
         club.heiqi.qz_architect.blueprint.model.ComponentData data) throws IOException {

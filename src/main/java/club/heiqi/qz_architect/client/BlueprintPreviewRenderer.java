@@ -131,7 +131,6 @@ public final class BlueprintPreviewRenderer {
         if (world != markerWorld) resetProjectionMarkers(world);
         projectionPreviews.update(minecraft, placementController.getProjectionObservationClient().visibleViews(),
             placementController.getProjectionObservationClient().selectedProjectionId());
-        projectionPreviews.scan(world, System.nanoTime() + GHOST_SCAN_BUDGET_NANOS);
         if (minecraft == null || minecraft.theWorld == null
             || !placementController.hasPreviewFor(minecraft.theWorld)) {
             scanSession = null;
@@ -162,8 +161,7 @@ public final class BlueprintPreviewRenderer {
     public void onTextureStitchPre(TextureStitchEvent.Pre event) {
         if (isBlockAtlas(event.map)) {
             club.heiqi.qz_architect.integration.minecraft.client.VanillaGhostTextures.register(event.map);
-            if (ghostPreview != null) ghostPreview.invalidateModels();
-            projectionPreviews.invalidateModels();
+            invalidateGhostModels();
             disposeGhostShader();
             resetProjectionMarkers(markerWorld);
         }
@@ -171,10 +169,16 @@ public final class BlueprintPreviewRenderer {
 
     @SubscribeEvent
     public void onTextureStitchPost(TextureStitchEvent.Post event) {
-        if (isBlockAtlas(event.map) && ghostPreview != null) {
-            ghostPreview.invalidateModels();
-        }
-        if (isBlockAtlas(event.map)) projectionPreviews.invalidateModels();
+        if (!isBlockAtlas(event.map)) return;
+        // 成功完成图集换代后允许本代失败的编辑预览重建，失败代内仍不逐帧重试。
+        failedGhostSession = null;
+        failedGhostBlueprint = null;
+        invalidateGhostModels();
+    }
+
+    private void invalidateGhostModels() {
+        if (ghostPreview != null) ghostPreview.invalidateModels();
+        projectionPreviews.invalidateModels();
     }
 
     @SubscribeEvent
@@ -289,7 +293,7 @@ public final class BlueprintPreviewRenderer {
                 }
                 marker.frame = frame;
                 PlacementGhostPreview models = renderedModels != null
-                    && renderedModels.getAuthoritativeTargetView() == target ? renderedModels : projectionPreviews.modelFor(target);
+                    && renderedModels.getAuthoritativeTargetView() == target ? renderedModels : projectionPreviews.drawnModelFor(target);
                 marker.preview.advance(models, deadline);
                 marker.preview.render(RenderManager.renderPosX, RenderManager.renderPosY, RenderManager.renderPosZ);
             }

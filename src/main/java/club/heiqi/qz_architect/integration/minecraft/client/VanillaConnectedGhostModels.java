@@ -9,7 +9,6 @@ import net.minecraft.block.BlockFence;
 import net.minecraft.block.BlockPane;
 import net.minecraft.block.BlockStainedGlassPane;
 import net.minecraft.block.BlockWall;
-import net.minecraft.client.renderer.EntityRenderer;
 import net.minecraft.util.IIcon;
 import net.minecraftforge.common.util.ForgeDirection;
 
@@ -21,6 +20,30 @@ final class VanillaConnectedGhostModels {
     private static final float ALPHA = 1.0F;
 
     private VanillaConnectedGhostModels() {}
+
+    enum Model {
+        FENCE, PANE, WALL, STAINED_PANE;
+
+        boolean append(GhostModelContext context, GhostMesh.Builder output, BlueprintBlockAccess access, Block block) {
+            switch (this) {
+                case FENCE: return appendFence(context, output, access, (BlockFence) block);
+                case PANE: return appendPane(context, output, access, (BlockPane) block);
+                case WALL: return appendWall(context, output, access, (BlockWall) block);
+                case STAINED_PANE: return appendStainedGlassPane(context, output, access, (BlockPane) block);
+                default: throw new IllegalStateException("Unknown connected ghost model");
+            }
+        }
+    }
+
+    static Model select(Block block) {
+        switch (block.getRenderType()) {
+            case 11: return block instanceof BlockFence ? Model.FENCE : null;
+            case 18: return block instanceof BlockPane ? Model.PANE : null;
+            case 32: return block instanceof BlockWall ? Model.WALL : null;
+            case 41: return block instanceof BlockPane ? Model.STAINED_PANE : null;
+            default: return null;
+        }
+    }
 
     static boolean appendFence(
         GhostModelContext context,
@@ -449,19 +472,7 @@ final class VanillaConnectedGhostModels {
     }
 
     private static float[] color(Block block, BlueprintBlockAccess access, int x, int y, int z) {
-        int value = block.colorMultiplier(access, x, y, z);
-        float red = (value >> 16 & 255) / 255F;
-        float green = (value >> 8 & 255) / 255F;
-        float blue = (value & 255) / 255F;
-        if (EntityRenderer.anaglyphEnable) {
-            float oldRed = red;
-            float oldGreen = green;
-            float oldBlue = blue;
-            red = (oldRed * 30F + oldGreen * 59F + oldBlue * 11F) / 100F;
-            green = (oldRed * 30F + oldGreen * 70F) / 100F;
-            blue = (oldRed * 30F + oldBlue * 70F) / 100F;
-        }
-        return new float[] { red, green, blue };
+        return VanillaGhostGeometry.color(block.colorMultiplier(access, x, y, z));
     }
 
     private static void quad(GhostMesh.Builder out,

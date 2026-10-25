@@ -100,12 +100,11 @@ public final class GhostModelResolvers implements GhostModelResolver {
 
     @Override
     public boolean append(GhostModelContext context, GhostMesh.Builder output) {
-        GhostModelResolver indexed = registry.lookup(context.getState().getType().toString());
+        GhostModelResolver indexed = registry.lookupIndexed(context.getState().getType().toString());
         if (indexed != null && indexed.append(context, output)) {
             return true;
         }
-        // 兜底要按顺序逐个问：AdapterRegistry.lookup 只返回第一个兜底，而模型解析必须在
-        // "第一个兜底也拒绝"时继续问后面的（内置原版排第一，第三方兜底在后）
+        // 精确索引与兜底分开查询；lookup 会回落到首个兜底，再遍历会重复执行它。
         List<GhostModelResolver> fallbacks = registry.fallbacks();
         for (int index = 0; index < fallbacks.size(); index++) {
             if (fallbacks.get(index).append(context, output)) {

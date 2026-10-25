@@ -67,8 +67,9 @@ public final class PlacementGhostPreview {
     private boolean dirtyModelTurn = true;
     private ScopedCellRanges ranges;
     private long modelGeneration = 1L;
-    /** 标记抑制只随实际可绘模型变化失效，不以每帧重新扫描代替信号。 */
-    private long geometryRevision = 1L;
+    /** 成功发布的逻辑 cell；仅由绑定目标的 owning marker 消费，容量受 header 约束。 */
+    private final BitSet geometryDirty = new BitSet();
+    private int geometryDirtyCursor;
     private long conflictGeneration = 1L;
     private int nextModelCell;
     private int nextScanCell;
@@ -191,18 +192,20 @@ public final class PlacementGhostPreview {
         return authoritativeView;
     }
 
-    public long getGeometryRevision() {
-        return geometryRevision;
+    /** 与授权目标共享 AABB 最小点、尺寸和 X/Z/Y 的 cell 索引；切换消费者须先全失效。 */
+    public int pollGeometryDirtyCell() {
+        int cell = geometryDirty.nextSetBit(geometryDirtyCursor);
+        if (cell < 0) cell = geometryDirty.nextSetBit(0);
+        if (cell >= 0) {
+            geometryDirty.clear(cell);
+            geometryDirtyCursor = cell + 1;
+        }
+        return cell;
     }
 
     /** 模型尚未编译到的 MISSING 格仍由 renderer 以 marker 保持可见。 */
     public boolean hasCompiledModelAt(int worldX, int worldY, int worldZ) {
         return compiledModelPresenceAt(worldX, worldY, worldZ) > 0;
-    }
-
-    /** 已成功编译但该位置没有模型时需要位置标记；是否为 MISSING 由调用方判断。 */
-    public boolean needsPositionMarkerAt(int worldX, int worldY, int worldZ) {
-        return compiledModelPresenceAt(worldX, worldY, worldZ) == 0;
     }
 
     /** -1 表示尚无可用编译结果，0 表示无模型，1 表示已有模型。 */
@@ -360,7 +363,7 @@ public final class PlacementGhostPreview {
         GhostMesh diagnostic = VoxelSurfaceMesher.mesh(result.getUnsupported(), result.getRange(), 0xFF26D9, 1.0F);
         backend.compileModel(cell, result.getMesh(), diagnostic, modelGeneration);
         modeledPositions[cell] = result.getModeledPositions();
-        bumpGeometryRevision();
+        geometryDirty.set(cell);
         totalUnsupported -= unsupportedCounts[cell];
         unsupportedCounts[cell] = result.getUnsupportedCount();
         totalUnsupported += unsupportedCounts[cell];
@@ -388,7 +391,7 @@ public final class PlacementGhostPreview {
     }
 
     public void invalidateModels() {
-        bumpGeometryRevision();
+        geometryDirty.set(0, modeledPositions.length);
         modelGeneration++;
         if (modelGeneration == 0L) {
             modelGeneration = 1L;
@@ -406,13 +409,8 @@ public final class PlacementGhostPreview {
         modelQueue.clear();
         modelQueued.clear();
         Arrays.fill(modeledPositions, null);
-        bumpGeometryRevision();
+        geometryDirty.clear();
         backend.dispose();
-    }
-
-    private void bumpGeometryRevision() {
-        geometryRevision++;
-        if (geometryRevision == 0L) geometryRevision = 1L;
     }
 
     /**
@@ -481,7 +479,7 @@ public final class PlacementGhostPreview {
         originX = bounds.minX();
         originY = bounds.minY();
         originZ = bounds.minZ();
-        bumpGeometryRevision();
+        geometryDirty.set(0, modeledPositions.length);
         conflictGeneration++;
         if (conflictGeneration == 0L) {
             conflictGeneration = 1L;
@@ -537,6 +535,8 @@ public final class PlacementGhostPreview {
     }
 
     private boolean compileQueuedConflict() {
+        // 权威目标的提示由 marker 独占，空冲突列表无需逐 cell 编译。
+        if (authoritativeView != null) return false;
         Integer queued = conflictQueue.poll();
         if (queued == null) {
             return false;

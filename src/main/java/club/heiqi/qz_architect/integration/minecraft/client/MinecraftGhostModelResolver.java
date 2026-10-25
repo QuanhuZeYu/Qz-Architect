@@ -15,17 +15,8 @@ import cpw.mods.fml.relauncher.Side;
 import cpw.mods.fml.relauncher.SideOnly;
 import net.minecraft.block.Block;
 import net.minecraft.block.BlockDoublePlant;
-import net.minecraft.block.BlockBed;
-import net.minecraft.block.BlockFence;
-import net.minecraft.block.BlockGrass;
-import net.minecraft.block.BlockLever;
-import net.minecraft.block.BlockPane;
-import net.minecraft.block.BlockPistonBase;
 import net.minecraft.block.BlockRailBase;
 import net.minecraft.block.BlockRotatedPillar;
-import net.minecraft.block.BlockStairs;
-import net.minecraft.block.BlockWall;
-import net.minecraft.client.Minecraft;
 import net.minecraft.client.renderer.EntityRenderer;
 import net.minecraft.init.Blocks;
 import net.minecraft.util.IIcon;
@@ -36,9 +27,6 @@ public final class MinecraftGhostModelResolver implements GhostModelResolver {
 
     // 全息不透明度由绘制阶段统一调制；几何缓存只保存模型自身的 alpha。
     private static final float GHOST_ALPHA = 1.0F;
-    private static final int[] OFFSET_X = { 0, 0, 0, 0, -1, 1 };
-    private static final int[] OFFSET_Y = { -1, 1, 0, 0, 0, 0 };
-    private static final int[] OFFSET_Z = { 0, 0, -1, 1, 0, 0 };
 
     private final Set<BlueprintState> reportedFailures = new HashSet<BlueprintState>();
     /** 已经报过"没有精确适配器"的方块（渲染类型 + 内容 ID，理由见 {@link UnsupportedGhostBlocks}）。 */
@@ -46,9 +34,29 @@ public final class MinecraftGhostModelResolver implements GhostModelResolver {
     private BlueprintBlockAccess access;
     private GhostStateView accessStates;
     private final club.heiqi.qz_architect.integration.minecraft.MinecraftContentRules rules;
+    private final CarriedGhostModel carriedModels;
 
     public MinecraftGhostModelResolver(club.heiqi.qz_architect.integration.minecraft.MinecraftContentRules rules) {
+        this(rules, null);
+    }
+
+    MinecraftGhostModelResolver(club.heiqi.qz_architect.integration.minecraft.MinecraftContentRules rules,
+        GhostModelResolver models) {
         this.rules = java.util.Objects.requireNonNull(rules, "rules");
+        GhostModelResolver boundModels = models == null ? this : models;
+        carriedModels = new CarriedGhostModel(this.rules, (context, output) -> appendCarried(boundModels, context, output));
+    }
+
+    private boolean appendCarried(GhostModelResolver models, GhostModelContext context, GhostMesh.Builder output) {
+        BlueprintBlockAccess parentAccess = access;
+        GhostStateView parentStates = accessStates;
+        try {
+            return models.append(context, output);
+        } finally {
+            // 子模型的单格 view 只属于该次委托，不能挤掉外层蓝图的邻域解析缓存。
+            access = parentAccess;
+            accessStates = parentStates;
+        }
     }
 
     @Override
@@ -61,79 +69,8 @@ public final class MinecraftGhostModelResolver implements GhostModelResolver {
         try {
             ResolvedBlockState resolved = access.resolve(accessStates.content(context.getLocalX(), context.getLocalY(), context.getLocalZ()));
             Block block = resolved.getBlock();
-            int renderType = block.getRenderType();
             GhostMesh.Builder blockOutput = GhostMesh.builder();
-            boolean supported;
-            if (VanillaTileGhostModels.supports(block)) {
-                supported = VanillaTileGhostModels.append(context, blockOutput, access, block, resolved.getMetadata());
-            } else if (VanillaNaturalGhostModels.supports(block)) {
-                supported = VanillaNaturalGhostModels.append(context, blockOutput, access, block, resolved.getMetadata());
-            } else if (VanillaRedstoneGhostModels.supports(block)) {
-                supported = VanillaRedstoneGhostModels.append(context, blockOutput, access, block, resolved.getMetadata());
-            } else if (VanillaUtilityGhostModels.supports(block)) {
-                supported = VanillaUtilityGhostModels.append(context, blockOutput, access, block, resolved.getMetadata());
-            } else if (renderType == 0) {
-                supported = appendCuboid(context, blockOutput, block);
-            } else if (renderType == 1) {
-                supported = appendCrossedSquares(context, blockOutput, block, resolved.getMetadata());
-            } else if (renderType == 2) {
-                supported = appendTorch(context, blockOutput, block, resolved.getMetadata());
-            } else if (renderType == 7) {
-                supported = VanillaShapedGhostModels.appendDoor(
-                    context, blockOutput, access, block);
-            } else if (renderType == 8) {
-                supported = appendLadder(context, blockOutput, block, resolved.getMetadata());
-            } else if (renderType == 9 && block instanceof BlockRailBase) {
-                supported = appendRail(
-                    context,
-                    blockOutput,
-                    (BlockRailBase) block,
-                    resolved.getMetadata());
-            } else if (renderType == 10 && block instanceof BlockStairs) {
-                supported = VanillaShapedGhostModels.appendStairs(
-                    context, blockOutput, access, (BlockStairs) block);
-            } else if (renderType == 11 && block instanceof BlockFence) {
-                supported = VanillaConnectedGhostModels.appendFence(
-                    context, blockOutput, access, (BlockFence) block);
-            } else if (renderType == 12 && block instanceof BlockLever) {
-                supported = VanillaMechanicalGhostModels.appendLever(
-                    context, blockOutput, access, (BlockLever) block, resolved.getMetadata());
-            } else if (renderType == 14 && block instanceof BlockBed) {
-                supported = VanillaMechanicalGhostModels.appendBed(
-                    context, blockOutput, access, (BlockBed) block, resolved.getMetadata());
-            } else if (renderType == 16 && block instanceof BlockPistonBase) {
-                supported = VanillaMechanicalGhostModels.appendPistonBase(
-                    context, blockOutput, access, (BlockPistonBase) block, resolved.getMetadata());
-            } else if (renderType == 18 && block instanceof BlockPane) {
-                supported = VanillaConnectedGhostModels.appendPane(
-                    context, blockOutput, access, (BlockPane) block);
-            } else if (renderType == 31 && block instanceof BlockRotatedPillar) {
-                supported = appendPillar(context, blockOutput, (BlockRotatedPillar) block, resolved.getMetadata());
-            } else if (renderType == 32 && block instanceof BlockWall) {
-                supported = VanillaConnectedGhostModels.appendWall(
-                    context, blockOutput, access, (BlockWall) block);
-            } else if (renderType == 40 && block instanceof BlockDoublePlant) {
-                supported = appendDoublePlant(
-                    context,
-                    blockOutput,
-                    (BlockDoublePlant) block,
-                    resolved.getMetadata());
-            } else if (renderType == 41 && block instanceof BlockPane) {
-                supported = VanillaConnectedGhostModels.appendStainedGlassPane(
-                    context, blockOutput, access, (BlockPane) block);
-            } else {
-                if (reportedUnsupported.firstTime(renderType, state.getType())) {
-                    QzArchitect.LOG.info(
-                        "No exact ghost adapter for render type {} ({});"
-                            + " other states of this block stay silent",
-                        Integer.valueOf(renderType),
-                        state);
-                }
-                return false;
-            }
-            if (!supported) {
-                return false;
-            }
+            if (!appendModel(context, blockOutput, block, resolved.getMetadata())) return false;
             output.append(blockOutput.build());
             return true;
         } catch (RuntimeException | LinkageError failure) {
@@ -144,166 +81,49 @@ public final class MinecraftGhostModelResolver implements GhostModelResolver {
         }
     }
 
-    /**
-     * 原版柱状模型的低两位由 getIcon(side, metadata) 选择品种，轴位选择端面和树皮走向。
-     * Y 轴与全树皮不旋转；X 轴旋转上下及 Z 两侧，Z 轴旋转 X 两侧。
-     * 只处理已由规则解析成功的 BlockRotatedPillar，不为未知 renderType 猜测立方体。
-     */
-    private boolean appendPillar(
-        GhostModelContext context, GhostMesh.Builder output, BlockRotatedPillar pillar, int metadata) {
-        if (metadata < 0 || metadata > 15) return false;
-        int[] rotations = new int[6];
-        switch (metadata & 12) {
-            case 4:
-                rotations[0] = rotations[1] = rotations[2] = rotations[3] = 1;
+    /** 家族选择只发生一次；已接管但拒绝的状态不能再被通用盒模型接管。 */
+    private boolean appendModel(GhostModelContext context, GhostMesh.Builder output, Block block, int metadata) {
+        VanillaTileGhostModels.Model tile = VanillaTileGhostModels.select(block);
+        if (tile != null) return tile.append(context, output, access, block, metadata, carriedModels);
+        VanillaNaturalGhostModels.Model natural = VanillaNaturalGhostModels.select(block);
+        if (natural != null) return natural.append(context, output, access, block, metadata);
+        VanillaRedstoneGhostModels.Model redstone = VanillaRedstoneGhostModels.select(block);
+        if (redstone != null) return redstone.append(context, output, access, block, metadata);
+        VanillaUtilityGhostModels.Model utility = VanillaUtilityGhostModels.select(block);
+        if (utility != null) return utility.append(context, output, access, block, metadata);
+        VanillaConnectedGhostModels.Model connected = VanillaConnectedGhostModels.select(block);
+        if (connected != null) return connected.append(context, output, access, block);
+        VanillaMechanicalGhostModels.Model mechanical = VanillaMechanicalGhostModels.select(block);
+        if (mechanical != null) return mechanical.append(context, output, access, block, metadata);
+        VanillaShapedGhostModels.Model shaped = VanillaShapedGhostModels.select(block);
+        if (shaped != null) return shaped.append(context, output, access, block);
+        int type = block.getRenderType();
+        switch (type) {
+            case 0: return VanillaCuboidGhostModel.append(context, output, access, block);
+            case 1: return appendCrossedSquares(context, output, block, metadata);
+            case 2: return appendTorch(context, output, block, metadata);
+            case 8: return appendLadder(context, output, block, metadata);
+            case 9:
+                if (block instanceof BlockRailBase) return appendRail(context, output, (BlockRailBase) block, metadata);
                 break;
-            case 8:
-                rotations[4] = rotations[5] = 1;
+            case 31:
+                if (block instanceof BlockRotatedPillar) return VanillaCuboidGhostModel.appendPillar(context, output, access, (BlockRotatedPillar) block, metadata);
                 break;
-            case 0: // Y 轴。
-            case 12: // 全树皮没有端面，也没有轴向旋转。
+            case 40:
+                if (block instanceof BlockDoublePlant) return appendDoublePlant(context, output, (BlockDoublePlant) block, metadata);
                 break;
-            default:
-                return false;
+            default: break;
         }
-        return appendCuboid(context, output, pillar, metadata, rotations);
+        return unsupported(context, type);
     }
 
-    private boolean appendCuboid(GhostModelContext context, GhostMesh.Builder output, Block block) {
-        return appendCuboid(context, output, block, 0, null);
-    }
-
-    private boolean appendCuboid(
-        GhostModelContext context, GhostMesh.Builder output, Block block, int metadata, int[] rotations) {
-        int x = Math.toIntExact(context.getLocalX());
-        int y = Math.toIntExact(context.getLocalY());
-        int z = Math.toIntExact(context.getLocalZ());
-        double oldMinX = block.getBlockBoundsMinX();
-        double oldMinY = block.getBlockBoundsMinY();
-        double oldMinZ = block.getBlockBoundsMinZ();
-        double oldMaxX = block.getBlockBoundsMaxX();
-        double oldMaxY = block.getBlockBoundsMaxY();
-        double oldMaxZ = block.getBlockBoundsMaxZ();
-        try {
-            block.setBlockBoundsBasedOnState(access, x, y, z);
-            double minX = block.getBlockBoundsMinX();
-            double minY = block.getBlockBoundsMinY();
-            double minZ = block.getBlockBoundsMinZ();
-            double maxX = block.getBlockBoundsMaxX();
-            double maxY = block.getBlockBoundsMaxY();
-            double maxZ = block.getBlockBoundsMaxZ();
-            if (!validBounds(minX, minY, minZ, maxX, maxY, maxZ)) {
-                return false;
-            }
-
-            IIcon[] icons = new IIcon[6];
-            boolean[] visible = new boolean[6];
-            for (int side = 0; side < 6; side++) {
-                icons[side] = rotations == null ? block.getIcon(access, x, y, z, side)
-                    : block.getIcon(side, metadata);
-                if (icons[side] == null) {
-                    return false;
-                }
-                visible[side] = block.shouldSideBeRendered(
-                    access,
-                    x + OFFSET_X[side],
-                    y + OFFSET_Y[side],
-                    z + OFFSET_Z[side],
-                    side);
-            }
-
-            int color = block.colorMultiplier(access, x, y, z);
-            float red = (color >> 16 & 255) / 255.0F;
-            float green = (color >> 8 & 255) / 255.0F;
-            float blue = (color & 255) / 255.0F;
-            if (EntityRenderer.anaglyphEnable) {
-                float anaglyphRed = (red * 30.0F + green * 59.0F + blue * 11.0F) / 100.0F;
-                float anaglyphGreen = (red * 30.0F + green * 70.0F) / 100.0F;
-                float anaglyphBlue = (red * 30.0F + blue * 70.0F) / 100.0F;
-                red = anaglyphRed;
-                green = anaglyphGreen;
-                blue = anaglyphBlue;
-            }
-            boolean grass = block == Blocks.grass;
-            int cellX = x & 15;
-            int cellY = y & 15;
-            int cellZ = z & 15;
-            if (rotations != null) {
-                for (int side = 0; side < 6; side++) {
-                    if (!visible[side]) continue;
-                    float shade = side == 0 ? 0.5F : side == 1 ? 1.0F : side < 4 ? 0.8F : 0.6F;
-                    // 共用 helper 的未旋转 X 面以向外观察定 U；柱状端面沿方块自身方向取纹理。
-                    boolean flip = side >= 4 && rotations[side] == 0;
-                    VanillaMechanicalGhostModels.appendFace(output, side, icons[side], cellX, cellY, cellZ,
-                        minX, minY, minZ, maxX, maxY, maxZ, rotations[side], flip,
-                        red * shade, green * shade, blue * shade);
-                }
-                return true;
-            }
-            if (visible[0]) {
-                appendY(output, icons[0], cellX, cellY, cellZ, minX, minY, minZ, maxX, maxZ, false,
-                    grass ? 0.5F : red * 0.5F,
-                    grass ? 0.5F : green * 0.5F,
-                    grass ? 0.5F : blue * 0.5F);
-            }
-            if (visible[1]) {
-                appendY(output, icons[1], cellX, cellY, cellZ, minX, maxY, minZ, maxX, maxZ, true,
-                    red, green, blue);
-            }
-            if (visible[2]) {
-                appendZ(output, icons[2], cellX, cellY, cellZ, minX, minY, minZ, maxX, maxY, false,
-                    grass ? 0.8F : red * 0.8F,
-                    grass ? 0.8F : green * 0.8F,
-                    grass ? 0.8F : blue * 0.8F);
-                if (useGrassOverlay(icons[2])) {
-                    appendZ(output, BlockGrass.getIconSideOverlay(), cellX, cellY, cellZ,
-                        minX, minY, minZ, maxX, maxY, false,
-                        red * 0.8F, green * 0.8F, blue * 0.8F);
-                }
-            }
-            if (visible[3]) {
-                appendZ(output, icons[3], cellX, cellY, cellZ, minX, minY, maxZ, maxX, maxY, true,
-                    grass ? 0.8F : red * 0.8F,
-                    grass ? 0.8F : green * 0.8F,
-                    grass ? 0.8F : blue * 0.8F);
-                if (useGrassOverlay(icons[3])) {
-                    appendZ(output, BlockGrass.getIconSideOverlay(), cellX, cellY, cellZ,
-                        minX, minY, maxZ, maxX, maxY, true,
-                        red * 0.8F, green * 0.8F, blue * 0.8F);
-                }
-            }
-            if (visible[4]) {
-                appendX(output, icons[4], cellX, cellY, cellZ, minX, minY, minZ, maxY, maxZ, false,
-                    grass ? 0.6F : red * 0.6F,
-                    grass ? 0.6F : green * 0.6F,
-                    grass ? 0.6F : blue * 0.6F);
-                if (useGrassOverlay(icons[4])) {
-                    appendX(output, BlockGrass.getIconSideOverlay(), cellX, cellY, cellZ,
-                        minX, minY, minZ, maxY, maxZ, false,
-                        red * 0.6F, green * 0.6F, blue * 0.6F);
-                }
-            }
-            if (visible[5]) {
-                appendX(output, icons[5], cellX, cellY, cellZ, maxX, minY, minZ, maxY, maxZ, true,
-                    grass ? 0.6F : red * 0.6F,
-                    grass ? 0.6F : green * 0.6F,
-                    grass ? 0.6F : blue * 0.6F);
-                if (useGrassOverlay(icons[5])) {
-                    appendX(output, BlockGrass.getIconSideOverlay(), cellX, cellY, cellZ,
-                        maxX, minY, minZ, maxY, maxZ, true,
-                        red * 0.6F, green * 0.6F, blue * 0.6F);
-                }
-            }
-            return true;
-        } finally {
-            block.setBlockBounds(
-                (float) oldMinX,
-                (float) oldMinY,
-                (float) oldMinZ,
-                (float) oldMaxX,
-                (float) oldMaxY,
-                (float) oldMaxZ);
+    private boolean unsupported(GhostModelContext context, int renderType) {
+        BlueprintState state = context.getState();
+        if (reportedUnsupported.firstTime(renderType, state.getType())) {
+            QzArchitect.LOG.info("No exact ghost adapter for render type {} ({}); other states of this block stay silent",
+                Integer.valueOf(renderType), state);
         }
+        return false;
     }
 
     private boolean appendCrossedSquares(
@@ -685,133 +505,8 @@ public final class MinecraftGhostModelResolver implements GhostModelResolver {
         return true;
     }
 
-    private static void appendY(
-        GhostMesh.Builder out,
-        IIcon icon,
-        int cellX,
-        int cellY,
-        int cellZ,
-        double minX,
-        double y,
-        double minZ,
-        double maxX,
-        double maxZ,
-        boolean top,
-        float red,
-        float green,
-        float blue) {
-        float u0 = icon.getInterpolatedU(minX * 16.0D);
-        float u1 = icon.getInterpolatedU(maxX * 16.0D);
-        float v0 = icon.getInterpolatedV(minZ * 16.0D);
-        float v1 = icon.getInterpolatedV(maxZ * 16.0D);
-        if (top) {
-            vertex(out, cellX + maxX, cellY + y, cellZ + maxZ, u1, v1, red, green, blue);
-            vertex(out, cellX + maxX, cellY + y, cellZ + minZ, u1, v0, red, green, blue);
-            vertex(out, cellX + minX, cellY + y, cellZ + minZ, u0, v0, red, green, blue);
-            vertex(out, cellX + minX, cellY + y, cellZ + maxZ, u0, v1, red, green, blue);
-        } else {
-            vertex(out, cellX + minX, cellY + y, cellZ + maxZ, u0, v1, red, green, blue);
-            vertex(out, cellX + minX, cellY + y, cellZ + minZ, u0, v0, red, green, blue);
-            vertex(out, cellX + maxX, cellY + y, cellZ + minZ, u1, v0, red, green, blue);
-            vertex(out, cellX + maxX, cellY + y, cellZ + maxZ, u1, v1, red, green, blue);
-        }
-    }
-
-    private static void appendZ(
-        GhostMesh.Builder out,
-        IIcon icon,
-        int cellX,
-        int cellY,
-        int cellZ,
-        double minX,
-        double minY,
-        double z,
-        double maxX,
-        double maxY,
-        boolean south,
-        float red,
-        float green,
-        float blue) {
-        float u0 = icon.getInterpolatedU(minX * 16.0D);
-        float u1 = icon.getInterpolatedU(maxX * 16.0D);
-        float v0 = icon.getInterpolatedV((1.0D - maxY) * 16.0D);
-        float v1 = icon.getInterpolatedV((1.0D - minY) * 16.0D);
-        if (south) {
-            vertex(out, cellX + minX, cellY + maxY, cellZ + z, u0, v0, red, green, blue);
-            vertex(out, cellX + minX, cellY + minY, cellZ + z, u0, v1, red, green, blue);
-            vertex(out, cellX + maxX, cellY + minY, cellZ + z, u1, v1, red, green, blue);
-            vertex(out, cellX + maxX, cellY + maxY, cellZ + z, u1, v0, red, green, blue);
-        } else {
-            vertex(out, cellX + minX, cellY + maxY, cellZ + z, u1, v0, red, green, blue);
-            vertex(out, cellX + maxX, cellY + maxY, cellZ + z, u0, v0, red, green, blue);
-            vertex(out, cellX + maxX, cellY + minY, cellZ + z, u0, v1, red, green, blue);
-            vertex(out, cellX + minX, cellY + minY, cellZ + z, u1, v1, red, green, blue);
-        }
-    }
-
-    private static void appendX(
-        GhostMesh.Builder out,
-        IIcon icon,
-        int cellX,
-        int cellY,
-        int cellZ,
-        double x,
-        double minY,
-        double minZ,
-        double maxY,
-        double maxZ,
-        boolean east,
-        float red,
-        float green,
-        float blue) {
-        float u0 = icon.getInterpolatedU(minZ * 16.0D);
-        float u1 = icon.getInterpolatedU(maxZ * 16.0D);
-        float v0 = icon.getInterpolatedV((1.0D - maxY) * 16.0D);
-        float v1 = icon.getInterpolatedV((1.0D - minY) * 16.0D);
-        if (east) {
-            vertex(out, cellX + x, cellY + minY, cellZ + maxZ, u0, v1, red, green, blue);
-            vertex(out, cellX + x, cellY + minY, cellZ + minZ, u1, v1, red, green, blue);
-            vertex(out, cellX + x, cellY + maxY, cellZ + minZ, u1, v0, red, green, blue);
-            vertex(out, cellX + x, cellY + maxY, cellZ + maxZ, u0, v0, red, green, blue);
-        } else {
-            vertex(out, cellX + x, cellY + maxY, cellZ + maxZ, u1, v0, red, green, blue);
-            vertex(out, cellX + x, cellY + maxY, cellZ + minZ, u0, v0, red, green, blue);
-            vertex(out, cellX + x, cellY + minY, cellZ + minZ, u0, v1, red, green, blue);
-            vertex(out, cellX + x, cellY + minY, cellZ + maxZ, u1, v1, red, green, blue);
-        }
-    }
-
-    private static void vertex(
-        GhostMesh.Builder out,
-        double x,
-        double y,
-        double z,
-        float u,
-        float v,
-        float red,
-        float green,
-        float blue) {
+    private static void vertex(GhostMesh.Builder out, double x, double y, double z, float u, float v,
+        float red, float green, float blue) {
         out.vertex((float) x, (float) y, (float) z, u, v, red, green, blue, GHOST_ALPHA);
-    }
-
-    private static boolean validBounds(
-        double minX,
-        double minY,
-        double minZ,
-        double maxX,
-        double maxY,
-        double maxZ) {
-        return finite(minX) && finite(minY) && finite(minZ) && finite(maxX) && finite(maxY) && finite(maxZ)
-            && minX >= 0.0D && minY >= 0.0D && minZ >= 0.0D
-            && maxX <= 1.0D && maxY <= 1.0D && maxZ <= 1.0D
-            && minX < maxX && minY < maxY && minZ < maxZ;
-    }
-
-    private static boolean finite(double value) {
-        return !Double.isNaN(value) && !Double.isInfinite(value);
-    }
-
-    private static boolean useGrassOverlay(IIcon icon) {
-        return Minecraft.isFancyGraphicsEnabled() && "grass_side".equals(icon.getIconName());
     }
 }

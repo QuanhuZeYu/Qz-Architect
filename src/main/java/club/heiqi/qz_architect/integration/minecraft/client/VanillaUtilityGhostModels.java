@@ -33,25 +33,38 @@ final class VanillaUtilityGhostModels {
 
     private VanillaUtilityGhostModels() { }
 
-    static boolean supports(Block block) {
-        return block == Blocks.cauldron || block == Blocks.brewing_stand || block == Blocks.end_portal_frame
-            || block == Blocks.dragon_egg || block == Blocks.flower_pot || block == Blocks.beacon
-            || block == Blocks.anvil || block == Blocks.hopper || block == Blocks.quartz_block;
+    enum Model {
+        CAULDRON, BREWING_STAND, PORTAL_FRAME, DRAGON_EGG, FLOWER_POT, BEACON, ANVIL, HOPPER, QUARTZ;
+
+        boolean append(GhostModelContext context, GhostMesh.Builder output, BlueprintBlockAccess access,
+            Block block, int metadata) {
+            switch (this) {
+                case CAULDRON: appendCauldron(context, output, metadata); break;
+                case BREWING_STAND: appendBrewingStand(context, output, metadata); break;
+                case PORTAL_FRAME: appendEndPortalFrame(context, output, metadata); break;
+                case DRAGON_EGG: appendDragonEgg(context, output, metadata); break;
+                case FLOWER_POT: appendFlowerPot(context, output, access, metadata); break;
+                case BEACON: appendBeacon(context, output); break;
+                case ANVIL: appendAnvil(context, output, (BlockAnvil) block, metadata); break;
+                case HOPPER: appendHopper(context, output, metadata); break;
+                case QUARTZ: appendQuartz(context, output, access, block, metadata); break;
+                default: throw new IllegalStateException("Unknown utility ghost model");
+            }
+            return true;
+        }
     }
 
-    static boolean append(GhostModelContext context, GhostMesh.Builder output, BlueprintBlockAccess access,
-        Block block, int metadata) {
-        if (!supports(block)) return false;
-        if (block == Blocks.cauldron) appendCauldron(context, output, metadata);
-        else if (block == Blocks.brewing_stand) appendBrewingStand(context, output, metadata);
-        else if (block == Blocks.end_portal_frame) appendEndPortalFrame(context, output, metadata);
-        else if (block == Blocks.dragon_egg) appendDragonEgg(context, output, metadata);
-        else if (block == Blocks.flower_pot) appendFlowerPot(context, output, access, metadata);
-        else if (block == Blocks.beacon) appendBeacon(context, output);
-        else if (block == Blocks.anvil) appendAnvil(context, output, (BlockAnvil) block, metadata);
-        else if (block == Blocks.hopper) appendHopper(context, output, metadata);
-        else appendQuartz(context, output, access, block, metadata);
-        return true;
+    static Model select(Block block) {
+        if (block == Blocks.cauldron) return Model.CAULDRON;
+        if (block == Blocks.brewing_stand) return Model.BREWING_STAND;
+        if (block == Blocks.end_portal_frame) return Model.PORTAL_FRAME;
+        if (block == Blocks.dragon_egg) return Model.DRAGON_EGG;
+        if (block == Blocks.flower_pot) return Model.FLOWER_POT;
+        if (block == Blocks.beacon) return Model.BEACON;
+        if (block == Blocks.anvil) return Model.ANVIL;
+        if (block == Blocks.hopper) return Model.HOPPER;
+        if (block == Blocks.quartz_block) return Model.QUARTZ;
+        return null;
     }
 
     private static void appendCauldron(GhostModelContext context, GhostMesh.Builder output, int metadata) {

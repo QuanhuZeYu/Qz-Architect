@@ -22,6 +22,26 @@ final class VanillaShapedGhostModels {
 
     private VanillaShapedGhostModels() {}
 
+    enum Model {
+        DOOR, STAIRS;
+
+        boolean append(GhostModelContext context, GhostMesh.Builder output, BlueprintBlockAccess access, Block block) {
+            switch (this) {
+                case DOOR: return appendDoor(context, output, access, block);
+                case STAIRS: return appendStairs(context, output, access, (BlockStairs) block);
+                default: throw new IllegalStateException("Unknown shaped ghost model");
+            }
+        }
+    }
+
+    static Model select(Block block) {
+        switch (block.getRenderType()) {
+            case 7: return Model.DOOR;
+            case 10: return block instanceof BlockStairs ? Model.STAIRS : null;
+            default: return null;
+        }
+    }
+
     static boolean appendDoor(
         GhostModelContext context,
         GhostMesh.Builder output,

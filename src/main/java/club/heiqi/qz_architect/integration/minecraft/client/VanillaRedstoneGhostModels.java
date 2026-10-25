@@ -31,35 +31,44 @@ final class VanillaRedstoneGhostModels {
 
     private VanillaRedstoneGhostModels() {}
 
-    static boolean supports(Block block) {
-        return block == Blocks.redstone_wire
-            || block == Blocks.unpowered_repeater || block == Blocks.powered_repeater
-            || block == Blocks.piston_head || block == Blocks.fence_gate
-            || block == Blocks.tripwire_hook || block == Blocks.tripwire
-            || block == Blocks.unpowered_comparator || block == Blocks.powered_comparator;
+    enum Model {
+        WIRE, DIODE, PISTON_HEAD, GATE, HOOK, TRIPWIRE;
+
+        boolean append(GhostModelContext ctx, GhostMesh.Builder out, BlueprintBlockAccess access,
+            Block block, int metadata) {
+            switch (this) {
+                case WIRE: appendWire(ctx, out, access, metadata); break;
+                case PISTON_HEAD: appendPistonHead(ctx, out, block, metadata); break;
+                case TRIPWIRE: appendTripwire(ctx, out, access, block, metadata); break;
+                default:
+                    GhostMesh.Builder local = GhostMesh.builder();
+                    appendHorizontal(ctx, local, access, block, metadata);
+                    VanillaGhostGeometry.rotateY(ctx, out, local.build(), metadata & 3);
+                    break;
+            }
+            return true;
+        }
+
+        private void appendHorizontal(GhostModelContext ctx, GhostMesh.Builder out, BlueprintBlockAccess access,
+            Block block, int metadata) {
+            switch (this) {
+                case GATE: appendGate(ctx, out, access, block, metadata); break;
+                case HOOK: appendHook(ctx, out, access, block, metadata); break;
+                case DIODE: appendDiode(ctx, out, access, block, metadata); break;
+                default: throw new IllegalStateException("Ghost model has no horizontal form");
+            }
+        }
     }
 
-    static boolean append(GhostModelContext ctx, GhostMesh.Builder out, BlueprintBlockAccess access,
-        Block block, int metadata) {
-        if (!supports(block)) return false;
-        if (block == Blocks.redstone_wire) {
-            appendWire(ctx, out, access, metadata);
-        } else if (block == Blocks.piston_head) {
-            appendPistonHead(ctx, out, block, metadata);
-        } else if (block == Blocks.tripwire) {
-            appendTripwire(ctx, out, access, block, metadata);
-        } else {
-            GhostMesh.Builder local = GhostMesh.builder();
-            if (block == Blocks.fence_gate) {
-                appendGate(ctx, local, access, block, metadata);
-            } else if (block == Blocks.tripwire_hook) {
-                appendHook(ctx, local, access, block, metadata);
-            } else {
-                appendDiode(ctx, local, access, block, metadata);
-            }
-            VanillaGhostGeometry.rotateY(ctx, out, local.build(), metadata & 3);
-        }
-        return true;
+    static Model select(Block block) {
+        if (block == Blocks.redstone_wire) return Model.WIRE;
+        if (block == Blocks.unpowered_repeater || block == Blocks.powered_repeater
+            || block == Blocks.unpowered_comparator || block == Blocks.powered_comparator) return Model.DIODE;
+        if (block == Blocks.piston_head) return Model.PISTON_HEAD;
+        if (block == Blocks.fence_gate) return Model.GATE;
+        if (block == Blocks.tripwire_hook) return Model.HOOK;
+        if (block == Blocks.tripwire) return Model.TRIPWIRE;
+        return null;
     }
 
     private static void appendWire(GhostModelContext ctx, GhostMesh.Builder out,

@@ -8,7 +8,6 @@ import net.minecraft.block.Block;
 import net.minecraft.block.BlockBed;
 import net.minecraft.block.BlockLever;
 import net.minecraft.block.BlockPistonBase;
-import net.minecraft.client.renderer.EntityRenderer;
 import net.minecraft.init.Blocks;
 import net.minecraft.util.Direction;
 import net.minecraft.util.IIcon;
@@ -25,6 +24,29 @@ final class VanillaMechanicalGhostModels {
     private static final int[] OFFSET_Z = { 0, 0, -1, 1, 0, 0 };
 
     private VanillaMechanicalGhostModels() {}
+
+    enum Model {
+        LEVER, BED, PISTON;
+
+        boolean append(GhostModelContext context, GhostMesh.Builder output, BlueprintBlockAccess access,
+            Block block, int metadata) {
+            switch (this) {
+                case LEVER: return appendLever(context, output, access, (BlockLever) block, metadata);
+                case BED: return appendBed(context, output, access, (BlockBed) block, metadata);
+                case PISTON: return appendPistonBase(context, output, access, (BlockPistonBase) block, metadata);
+                default: throw new IllegalStateException("Unknown mechanical ghost model");
+            }
+        }
+    }
+
+    static Model select(Block block) {
+        switch (block.getRenderType()) {
+            case 12: return block instanceof BlockLever ? Model.LEVER : null;
+            case 14: return block instanceof BlockBed ? Model.BED : null;
+            case 16: return block instanceof BlockPistonBase ? Model.PISTON : null;
+            default: return null;
+        }
+    }
 
     static boolean appendLever(
         GhostModelContext context,
@@ -70,7 +92,7 @@ final class VanillaMechanicalGhostModels {
             double maxX = bed.getBlockBoundsMaxX();
             double maxY = bed.getBlockBoundsMaxY();
             double maxZ = bed.getBlockBoundsMaxZ();
-            if (!validBounds(minX, minY, minZ, maxX, maxY, maxZ)) return false;
+            if (!VanillaGhostGeometry.validBounds(minX, minY, minZ, maxX, maxY, maxZ)) return false;
             int direction = bed.getBedDirection(access, x, y, z);
             if (direction < 0 || direction > 3) return false;
             boolean foot = bed.isBedFoot(access, x, y, z);
@@ -81,22 +103,19 @@ final class VanillaMechanicalGhostModels {
             double cellY = y & 15;
             double cellZ = z & 15;
 
-            appendFace(output, 0, bottom, cellX, cellY, cellZ,
+            VanillaGhostGeometry.blockFace(output, 0, bottom, cellX, cellY, cellZ,
                 minX, minY + 0.1875D, minZ, maxX, maxY, maxZ, 0, false, 0.5F, 0.5F, 0.5F);
             appendBedTop(output, top, cellX, cellY, cellZ, minX, minZ, maxX, maxY, maxZ, direction);
 
             int omittedSide = Direction.directionToFacing[direction];
             if (foot) omittedSide = Direction.directionToFacing[Direction.rotateOpposite[direction]];
-            int flippedSide = 4;
-            if (direction == 0) flippedSide = 5;
-            else if (direction == 1) flippedSide = 3;
-            else if (direction == 3) flippedSide = 2;
+            int flippedSide = bedFlippedSide(direction);
             for (int side = 2; side < 6; side++) {
                 if (side == omittedSide || !visible(bed, access, x, y, z, side)) continue;
                 IIcon icon = bed.getIcon(access, x, y, z, side);
                 if (icon == null) return false;
                 float shade = side < 4 ? 0.8F : 0.6F;
-                appendFace(output, side, icon, cellX, cellY, cellZ,
+                VanillaGhostGeometry.blockFace(output, side, icon, cellX, cellY, cellZ,
                     minX, minY, minZ, maxX, maxY, maxZ, 0, side == flippedSide, shade, shade, shade);
             }
             return true;
@@ -144,25 +163,7 @@ final class VanillaMechanicalGhostModels {
             { -0.0625D, 0.625D, -0.0625D }, { 0.0625D, 0.625D, -0.0625D },
             { 0.0625D, 0.625D, 0.0625D }, { -0.0625D, 0.625D, 0.0625D }
         };
-        float angle = powered ? (float) Math.PI * 2.0F / 9.0F : -(float) Math.PI * 2.0F / 9.0F;
-        for (double[] vertex : vertices) {
-            vertex[2] += powered ? -0.0625D : 0.0625D;
-            rotateX(vertex, angle);
-            if (orientation == 0 || orientation == 7) rotateZ(vertex, (float) Math.PI);
-            if (orientation == 6 || orientation == 0) rotateY(vertex, (float) Math.PI / 2.0F);
-            if (orientation > 0 && orientation < 5) {
-                vertex[1] -= 0.375D;
-                rotateX(vertex, (float) Math.PI / 2.0F);
-                if (orientation == 3) rotateY(vertex, (float) Math.PI);
-                else if (orientation == 2) rotateY(vertex, (float) Math.PI / 2.0F);
-                else if (orientation == 1) rotateY(vertex, -(float) Math.PI / 2.0F);
-                translate(vertex, x + 0.5D, y + 0.5D, z + 0.5D);
-            } else if (orientation != 0 && orientation != 7) {
-                translate(vertex, x + 0.5D, y + 0.125D, z + 0.5D);
-            } else {
-                translate(vertex, x + 0.5D, y + 0.875D, z + 0.5D);
-            }
-        }
+        positionLeverHandle(vertices, x, y, z, orientation, powered);
 
         int[][] faces = {
             { 0, 1, 2, 3 }, { 7, 6, 5, 4 }, { 1, 0, 4, 5 },
@@ -178,6 +179,41 @@ final class VanillaMechanicalGhostModels {
             handleVertex(output, vertices[face[1]], maxU, maxV);
             handleVertex(output, vertices[face[2]], maxU, minV);
             handleVertex(output, vertices[face[3]], minU, minV);
+        }
+    }
+
+    private static void positionLeverHandle(double[][] vertices, int x, int y, int z, int orientation, boolean powered) {
+        float angle = powered ? (float) Math.PI * 2.0F / 9.0F : -(float) Math.PI * 2.0F / 9.0F;
+        for (double[] vertex : vertices) {
+            vertex[2] += powered ? -0.0625D : 0.0625D;
+            rotateX(vertex, angle);
+            positionLeverVertex(vertex, x, y, z, orientation);
+        }
+    }
+
+    private static void positionLeverVertex(double[] vertex, int x, int y, int z, int orientation) {
+        if (orientation == 0 || orientation == 7) rotateZ(vertex, (float) Math.PI);
+        if (orientation == 6 || orientation == 0) rotateY(vertex, (float) Math.PI / 2.0F);
+        if (orientation > 0 && orientation < 5) {
+            vertex[1] -= 0.375D;
+            rotateX(vertex, (float) Math.PI / 2.0F);
+            if (orientation == 3) rotateY(vertex, (float) Math.PI);
+            else if (orientation == 2) rotateY(vertex, (float) Math.PI / 2.0F);
+            else if (orientation == 1) rotateY(vertex, -(float) Math.PI / 2.0F);
+            translate(vertex, x + 0.5D, y + 0.5D, z + 0.5D);
+        } else if (orientation != 0 && orientation != 7) {
+            translate(vertex, x + 0.5D, y + 0.125D, z + 0.5D);
+        } else {
+            translate(vertex, x + 0.5D, y + 0.875D, z + 0.5D);
+        }
+    }
+
+    private static int bedFlippedSide(int direction) {
+        switch (direction) {
+            case 0: return 5;
+            case 1: return 3;
+            case 3: return 2;
+            default: return 4;
         }
     }
 
@@ -248,94 +284,11 @@ final class VanillaMechanicalGhostModels {
             IIcon icon = override == null ? block.getIcon(access, x, y, z, side) : override;
             if (icon == null) throw new IllegalArgumentException("Mechanical ghost icon is missing");
             float shade = shades[side];
-            appendFace(output, side, icon, x & 15, y & 15, z & 15,
+            VanillaGhostGeometry.blockFace(output, side, icon, x & 15, y & 15, z & 15,
                 box[0], box[1], box[2], box[3], box[4], box[5],
                 rotations == null ? 0 : rotations[side], false,
                 color[0] * shade, color[1] * shade, color[2] * shade);
         }
-    }
-
-    /** 共用面几何与 UV 映射；rotation 按各面的局部坐标解释。 */
-    static void appendFace(
-        GhostMesh.Builder output,
-        int side,
-        IIcon icon,
-        double x,
-        double y,
-        double z,
-        double minX,
-        double minY,
-        double minZ,
-        double maxX,
-        double maxY,
-        double maxZ,
-        int rotation,
-        boolean flip,
-        float red,
-        float green,
-        float blue) {
-        double[][] points;
-        if (side == 0) points = new double[][] {
-            { minX, minY, maxZ }, { minX, minY, minZ }, { maxX, minY, minZ }, { maxX, minY, maxZ }
-        };
-        else if (side == 1) points = new double[][] {
-            { maxX, maxY, maxZ }, { maxX, maxY, minZ }, { minX, maxY, minZ }, { minX, maxY, maxZ }
-        };
-        else if (side == 2) points = new double[][] {
-            { minX, maxY, minZ }, { maxX, maxY, minZ }, { maxX, minY, minZ }, { minX, minY, minZ }
-        };
-        else if (side == 3) points = new double[][] {
-            { minX, maxY, maxZ }, { minX, minY, maxZ }, { maxX, minY, maxZ }, { maxX, maxY, maxZ }
-        };
-        else if (side == 4) points = new double[][] {
-            { minX, maxY, maxZ }, { minX, maxY, minZ }, { minX, minY, minZ }, { minX, minY, maxZ }
-        };
-        else points = new double[][] {
-            { maxX, minY, maxZ }, { maxX, minY, minZ }, { maxX, maxY, minZ }, { maxX, maxY, maxZ }
-        };
-        for (double[] point : points) {
-            double[] uv = faceUv(side, rotation, point[0], point[1], point[2]);
-            if (flip && side >= 2) uv[0] = 1.0D - uv[0];
-            vertex(output, x + point[0], y + point[1], z + point[2],
-                icon.getInterpolatedU(uv[0] * 16.0D), icon.getInterpolatedV(uv[1] * 16.0D), red, green, blue);
-        }
-    }
-
-    private static double[] faceUv(int side, int rotation, double x, double y, double z) {
-        double u;
-        double v;
-        if (side == 0) {
-            u = x;
-            v = z;
-            if (rotation == 1) return new double[] { 1.0D - z, x };
-            if (rotation == 2) return new double[] { z, 1.0D - x };
-        } else if (side == 1) {
-            u = x;
-            v = z;
-            if (rotation == 1) return new double[] { z, 1.0D - x };
-            if (rotation == 2) return new double[] { 1.0D - z, x };
-        } else if (side == 2) {
-            u = 1.0D - x;
-            v = 1.0D - y;
-            if (rotation == 1) return new double[] { y, x };
-            if (rotation == 2) return new double[] { 1.0D - y, 1.0D - x };
-        } else if (side == 3) {
-            u = x;
-            v = 1.0D - y;
-            if (rotation == 1) return new double[] { 1.0D - y, 1.0D - x };
-            if (rotation == 2) return new double[] { y, x };
-        } else if (side == 4) {
-            u = 1.0D - z;
-            v = 1.0D - y;
-            if (rotation == 1) return new double[] { 1.0D - y, 1.0D - z };
-            if (rotation == 2) return new double[] { y, z };
-        } else {
-            u = z;
-            v = 1.0D - y;
-            if (rotation == 1) return new double[] { y, z };
-            if (rotation == 2) return new double[] { 1.0D - y, z };
-        }
-        return rotation == 3 ? new double[] { 1.0D - u, 1.0D - v } : new double[] { u, v };
     }
 
     private static double[] leverBaseBounds(int orientation) {
@@ -379,19 +332,7 @@ final class VanillaMechanicalGhostModels {
     }
 
     private static float[] color(Block block, BlueprintBlockAccess access, int x, int y, int z) {
-        int color = block.colorMultiplier(access, x, y, z);
-        float red = (color >> 16 & 255) / 255.0F;
-        float green = (color >> 8 & 255) / 255.0F;
-        float blue = (color & 255) / 255.0F;
-        if (EntityRenderer.anaglyphEnable) {
-            float convertedRed = (red * 30.0F + green * 59.0F + blue * 11.0F) / 100.0F;
-            float convertedGreen = (red * 30.0F + green * 70.0F) / 100.0F;
-            float convertedBlue = (red * 30.0F + blue * 70.0F) / 100.0F;
-            red = convertedRed;
-            green = convertedGreen;
-            blue = convertedBlue;
-        }
-        return new float[] { red, green, blue };
+        return VanillaGhostGeometry.color(block.colorMultiplier(access, x, y, z));
     }
 
     private static double[] bounds(Block block) {
@@ -399,24 +340,6 @@ final class VanillaMechanicalGhostModels {
             block.getBlockBoundsMinX(), block.getBlockBoundsMinY(), block.getBlockBoundsMinZ(),
             block.getBlockBoundsMaxX(), block.getBlockBoundsMaxY(), block.getBlockBoundsMaxZ()
         };
-    }
-
-    private static boolean validBounds(
-        double minX,
-        double minY,
-        double minZ,
-        double maxX,
-        double maxY,
-        double maxZ) {
-        return finite(minX) && finite(minY) && finite(minZ)
-            && finite(maxX) && finite(maxY) && finite(maxZ)
-            && minX >= 0.0D && minY >= 0.0D && minZ >= 0.0D
-            && maxX <= 1.0D && maxY <= 1.0D && maxZ <= 1.0D
-            && minX < maxX && minY < maxY && minZ < maxZ;
-    }
-
-    private static boolean finite(double value) {
-        return !Double.isNaN(value) && !Double.isInfinite(value);
     }
 
     private static void restoreBounds(Block block, double[] bounds) {
