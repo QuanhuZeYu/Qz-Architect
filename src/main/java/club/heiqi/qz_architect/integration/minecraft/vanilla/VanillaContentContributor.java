@@ -43,7 +43,8 @@ public final class VanillaContentContributor {
                 TrustedComponentServices trusted = services.get();
                 MinecraftRegistryView view = new MinecraftRegistryView();
                 VanillaContentCatalog catalog = catalogs.apply(view, trusted.adapter());
-                String signature = "vanilla-1.7.10-v1:" + view.signature() + ":" + trusted.signature();
+                // @1 命名状态是新的内容契约；签名随 schema 版本上调，避免旧绑定继续命中空配置缓存。
+                String signature = "vanilla-1.7.10-v2:" + view.signature() + ":" + trusted.signature();
                 VanillaFluidSourceAdapter fluidSources = new VanillaFluidSourceAdapter();
                 List<BoundContribution<?>> result = new ArrayList<>();
                 result.add(bound(catalog, signature, MinecraftContentCapabilities.CAPTURE, MinecraftContentCapabilities.OBSERVATION,

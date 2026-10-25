@@ -58,12 +58,13 @@ public final class VanillaMaterialRules {
         return fluidPrice(observation, units);
     }
     public ConversionResult<MaterialPrice> price(BlueprintContent content, ResolvedBlockState resolved) throws IOException {
-        return price(content, resolved, null);
+        throw new IOException("缺少原版状态规则，拒绝按裸 metadata 计价；请重新捕获蓝图");
     }
     public ConversionResult<MaterialPrice> price(BlueprintContent content, ResolvedBlockState resolved, VanillaStateRule states)
         throws IOException {
+        if (states == null) throw new IOException("缺少原版状态规则，拒绝按裸 metadata 计价；请重新捕获蓝图");
         ContentId id = content.getState().getType();
-        int meta = states == null ? VanillaBlockStateEncoding.metadata(content.getState()) : states.metadata(content.getState());
+        int meta = states.metadata(content.getState());
         if (!"minecraft".equals(id.getNamespace()) || meta != resolved.getMetadata()) {
             return ConversionResult.unsupported("原版材料与有效目标状态不一致: " + id);
         }

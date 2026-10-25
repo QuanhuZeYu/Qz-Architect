@@ -46,6 +46,9 @@ public final class VanillaContentDefinition {
             case UNCLAIMED:
                 return club.heiqi.qz_architect.blueprint.model.ConversionResult.unclaimed();
             case UNSUPPORTED:
+                // @1 的唯一路径：声明域与可命名域必须同源。状态族拒绝说明该 metadata 不在本身份
+                // 完整命名域内，不能再退回裸 metadata 保存；旧 @0 蓝图由 RESOLVE/TRANSFORM 能力缺失
+                // 提示重新捕获。
                 return club.heiqi.qz_architect.blueprint.model.ConversionResult.unsupported(state.diagnostic());
             case FAILED:
                 return club.heiqi.qz_architect.blueprint.model.ConversionResult.failed(state.cause());

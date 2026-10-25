@@ -15,5 +15,7 @@ public interface VanillaStateRule {
     ConversionResult<ResolvedBlockState> resolve(BlueprintState state, Block registeredBlock) throws IOException;
     ConversionResult<BlueprintState> transform(BlueprintState state, OrthogonalTransform transform) throws IOException;
     int metadata(BlueprintState state) throws IOException;
+    /** 该身份在当前严格命名域内可捕获的 metadata；与命名域同源，不是另一份声明位图。 */
+    int[] legalMetadata(ContentId id);
     ContentRelations relations();
 }

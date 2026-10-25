@@ -29,7 +29,7 @@ public final class PlacementItemCostResolver {
     public ConversionResult<MaterialPrice> resolve(BlueprintContent content, ResolvedBlockState state) throws IOException {
         return pricing.cost(content, state);
     }
-    static ConversionResult<MaterialPrice> hostPrice(Item item, int damage, ResolvedBlockState state, ComponentData data,
+    public static ConversionResult<MaterialPrice> hostPrice(Item item, int damage, ResolvedBlockState state, ComponentData data,
         MinecraftTileEntityDataAdapter adapter, boolean container) throws IOException {
         // 即使没有可计价物品或模式要省略容器，畸形输入也必须先过可信门禁。
         NBTTagCompound nbt = tileEntityNbtForCost(state.getBlock(), state.getMetadata(), data, adapter, container);

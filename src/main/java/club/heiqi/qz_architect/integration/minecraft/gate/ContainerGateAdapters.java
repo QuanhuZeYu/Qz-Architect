@@ -2,6 +2,9 @@ package club.heiqi.qz_architect.integration.minecraft.gate;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
+
+import club.heiqi.qz_architect.blueprint.model.ContentId;
 
 import net.minecraft.block.Block;
 
@@ -94,6 +97,11 @@ public final class ContainerGateAdapters {
     /** @return 注册窗口是否已关闭 */
     public static synchronized boolean isFrozen() {
         return frozen;
+    }
+
+    /** 在绑定期冻结注册对象与门控并集；在途作业不再读取后续配置变化。 */
+    public static synchronized ContainerGateSnapshot bind(Map<ContentId, Block> blocks) {
+        return new ContainerGateSnapshot(blocks, new ArrayList<>(CONTRIBUTORS), semanticFingerprint());
     }
 
     /**

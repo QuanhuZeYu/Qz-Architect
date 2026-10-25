@@ -270,8 +270,11 @@ public final class MinecraftContentRules implements PlacementStateResolver {
     }
 
     @Override public boolean isContainer(BlueprintContent content, ResolvedBlockState state) throws IOException {
-        return !content.getState().isEmpty() && selected(select(MinecraftContentCapabilities.CLASSIFY, content),
+        if (content.getState().isEmpty()) return false;
+        boolean classified = selected(select(MinecraftContentCapabilities.CLASSIFY, content),
             "classification", content.getState().getType()).isContainer(content, state);
+        // CLASSIFY 只能增加容器身份，不能覆盖该会话已经冻结的安全门。
+        return trusted.isContainer(state) || classified;
     }
 
     public ConversionResult<MaterialPrice> cost(BlueprintContent content, ResolvedBlockState state) throws IOException {

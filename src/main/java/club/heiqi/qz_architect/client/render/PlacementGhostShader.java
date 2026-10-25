@@ -227,12 +227,19 @@ public final class PlacementGhostShader {
     private static int compileShader(int type, String source) {
         int shader = GL20.glCreateShader(type);
         if (shader == 0) throw new IllegalStateException("OpenGL could not allocate a ghost shader");
-        GL20.glShaderSource(shader, source);
-        GL20.glCompileShader(shader);
-        if (GL20.glGetShaderi(shader, GL20.GL_COMPILE_STATUS) == GL11_FALSE) {
-            throw new IllegalStateException("Ghost shader compile failed: " + GL20.glGetShaderInfoLog(shader, 4096));
+        boolean transferred = false;
+        try {
+            GL20.glShaderSource(shader, source);
+            GL20.glCompileShader(shader);
+            if (GL20.glGetShaderi(shader, GL20.GL_COMPILE_STATUS) == GL11_FALSE) {
+                throw new IllegalStateException("Ghost shader compile failed: " + GL20.glGetShaderInfoLog(shader, 4096));
+            }
+            transferred = true;
+            return shader;
+        } finally {
+            // 返回前句柄仍归本方法；编译失败时外层赋值尚未发生，必须在这里释放。
+            if (!transferred) deleteShader(shader);
         }
-        return shader;
     }
 
     private static int requireUniform(int program, String name) {

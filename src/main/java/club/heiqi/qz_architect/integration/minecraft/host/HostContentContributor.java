@@ -1,4 +1,4 @@
-package club.heiqi.qz_architect.integration.minecraft;
+package club.heiqi.qz_architect.integration.minecraft.host;
 
 import java.io.IOException;
 import java.util.Collections;
@@ -16,7 +16,6 @@ import club.heiqi.qz_architect.blueprint.adapter.ContributionDescriptor;
 import club.heiqi.qz_architect.blueprint.adapter.ContributionRegistry;
 import club.heiqi.qz_architect.blueprint.adapter.ConversionResult;
 import club.heiqi.qz_architect.blueprint.adapter.SchemaRange;
-import club.heiqi.qz_architect.blueprint.capture.LegacyBlockStateEncoding;
 import club.heiqi.qz_architect.blueprint.io.BlueprintDecodePolicy;
 import club.heiqi.qz_architect.blueprint.model.BlueprintContent;
 import club.heiqi.qz_architect.blueprint.model.BlueprintState;
@@ -25,7 +24,13 @@ import club.heiqi.qz_architect.blueprint.model.ContentId;
 import club.heiqi.qz_architect.blueprint.model.RelativeOffset;
 import club.heiqi.qz_architect.blueprint.model.SchemaRef;
 import club.heiqi.qz_architect.integration.ServerPlacementConfig;
-import club.heiqi.qz_architect.integration.minecraft.gate.ContainerGateAdapters;
+import club.heiqi.qz_architect.integration.minecraft.MaterialPrice;
+import club.heiqi.qz_architect.integration.minecraft.MinecraftContentCapabilities;
+import club.heiqi.qz_architect.integration.minecraft.MinecraftRegistryView;
+import club.heiqi.qz_architect.integration.minecraft.MinecraftTileEntityDataAdapter;
+import club.heiqi.qz_architect.integration.minecraft.PlacementItemCostResolver;
+import club.heiqi.qz_architect.integration.minecraft.ResolvedBlockState;
+import club.heiqi.qz_architect.integration.minecraft.TrustedComponentServices;
 import club.heiqi.qz_architect.integration.minecraft.te.TileEntityCodecs;
 import club.heiqi.qz_architect.integration.minecraft.te.TileEntityCodec;
 
@@ -67,7 +72,6 @@ public final class HostContentContributor {
         final TrustedComponentServices trusted;
         final LegacyBlockStateAdapter states;
         final Map<Block, MaterialPrice[]> prices = new IdentityHashMap<Block, MaterialPrice[]>();
-        final Map<Block, boolean[]> containers = new IdentityHashMap<Block, boolean[]>();
         final String signature;
         final java.util.Set<ContentId> admitted;
         HostBinding(TrustedComponentServices services) {
@@ -81,7 +85,7 @@ public final class HostContentContributor {
             }
             admitted = Collections.unmodifiableSet(ids);
             trusted = services;
-            states = new LegacyBlockStateAdapter(registry, trusted.adapter);
+            states = new LegacyBlockStateAdapter(registry, trusted.adapter());
             java.util.List<String> facts = new java.util.ArrayList<String>();
             facts.add("host-content-v2:" + registry.signature());
             facts.add(trusted.signature());
@@ -89,20 +93,20 @@ public final class HostContentContributor {
                 Block block = registry.block(id);
                 Item item = registry.placementItem(block);
                 MaterialPrice[] cost = new MaterialPrice[16];
-                boolean[] gate = new boolean[16];
                 for (int metadata = 0; metadata < cost.length; metadata++) {
                     cost[metadata] = item == null ? null
                         : MaterialPrice.of(item, block.damageDropped(metadata));
-                    gate[metadata] = ContainerGateAdapters.isContainer(block, metadata);
-                    facts.add(id + ":" + metadata + ":" + (cost[metadata] == null ? "unsupported" : cost[metadata].items().get(0).getDamage())
-                        + ":container=" + gate[metadata]);
+                    facts.add(id + ":" + metadata + ":" + (cost[metadata] == null ? "unsupported" : cost[metadata].items().get(0).getDamage()));
                 }
                 prices.put(block, cost);
-                containers.put(block, gate);
             }
             signature = club.heiqi.qz_architect.blueprint.projection.BudgetIdentity.fingerprint(facts);
         }
         MinecraftContentCapabilities.Capture capture() {
+            // 实机依据：GTNH 2.9.0-RC-2 的 EndlessIDs 1.7.4 用 M1Low(4 位)+M1High(4 位)+M2(8 位)
+            // 组合 ExtendedBlockStorage metadata，world.getBlockMetadata 可返回 0..65535；
+            // HostContentContributor 曾在 mod 方块路径因 0..15 硬校验让整份蓝图失败。非原版 opaque
+            // 必须保留原始状态，构造/写入资格留给平台侧判断，不能在捕获阶段中断。
             return observation -> ConversionResult.supported(new BlueprintContent(
                 LegacyBlockStateEncoding.opaque(observation.id(), observation.state().getMetadata()),
                 observation.components()));
@@ -110,15 +114,16 @@ public final class HostContentContributor {
         ConversionResult<MaterialPrice> price(BlueprintContent content, ResolvedBlockState state) throws IOException {
             MaterialPrice[] values = prices.get(state.getBlock());
             if (values == null) throw new IOException("Block is absent from bound cost rules");
+            if (state.getMetadata() < 0 || state.getMetadata() >= values.length) {
+                return ConversionResult.unsupported("宿主 metadata 超出冻结计价域: " + state.getMetadata());
+            }
             MaterialPrice base = values[state.getMetadata()];
             return PlacementItemCostResolver.hostPrice(base == null ? null : base.items().get(0).getItem(),
                 base == null ? 0 : base.items().get(0).getDamage(), state, content.getComponent(ComponentData.BLOCK_ENTITY),
-                trusted.adapter, isContainer(state));
+                trusted.adapter(), isContainer(state));
         }
-        boolean isContainer(ResolvedBlockState state) throws IOException {
-            boolean[] values = containers.get(state.getBlock());
-            if (values == null) throw new IOException("Block is absent from bound classification rules");
-            return values[state.getMetadata()];
+        boolean isContainer(ResolvedBlockState state) {
+            return trusted.isContainer(state);
         }
         ContentRelations relations() {
             return new ContentRelations() {

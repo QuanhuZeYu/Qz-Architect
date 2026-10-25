@@ -61,6 +61,8 @@ public final class PlacementGhostPreview {
     private final Queue<Integer> conflictQueue = new ArrayDeque<Integer>();
     private ScopedCellRanges ranges;
     private long modelGeneration = 1L;
+    /** 标记抑制只随实际可绘模型变化失效，不以每帧重新扫描代替信号。 */
+    private long geometryRevision = 1L;
     private long conflictGeneration = 1L;
     private int nextModelCell;
     private int nextScanCell;
@@ -123,6 +125,10 @@ public final class PlacementGhostPreview {
 
     public ProjectionTargetView getAuthoritativeTargetView() {
         return authoritativeView;
+    }
+
+    public long getGeometryRevision() {
+        return geometryRevision;
     }
 
     /** 模型尚未编译到的 MISSING 格仍由 renderer 以 marker 保持可见。 */
@@ -260,6 +266,7 @@ public final class PlacementGhostPreview {
             GhostMesh diagnostic = VoxelSurfaceMesher.mesh(result.getUnsupported(), result.getRange(), 0xFF26D9, 1.0F);
             backend.compileModel(cell, result.getMesh(), diagnostic, modelGeneration);
             modeledPositions[cell] = result.getModeledPositions();
+            bumpGeometryRevision();
             totalUnsupported -= unsupportedCounts[cell];
             unsupportedCounts[cell] = result.getUnsupportedCount();
             totalUnsupported += unsupportedCounts[cell];
@@ -281,6 +288,7 @@ public final class PlacementGhostPreview {
     }
 
     public void invalidateModels() {
+        bumpGeometryRevision();
         modelGeneration++;
         if (modelGeneration == 0L) {
             modelGeneration = 1L;
@@ -290,7 +298,15 @@ public final class PlacementGhostPreview {
     }
 
     public void dispose() {
+        nextModelCell = 0;
+        Arrays.fill(modeledPositions, null);
+        bumpGeometryRevision();
         backend.dispose();
+    }
+
+    private void bumpGeometryRevision() {
+        geometryRevision++;
+        if (geometryRevision == 0L) geometryRevision = 1L;
     }
 
     /**
@@ -358,6 +374,7 @@ public final class PlacementGhostPreview {
         originX = bounds.minX();
         originY = bounds.minY();
         originZ = bounds.minZ();
+        bumpGeometryRevision();
         conflictGeneration++;
         if (conflictGeneration == 0L) {
             conflictGeneration = 1L;

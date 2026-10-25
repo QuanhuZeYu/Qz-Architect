@@ -41,6 +41,23 @@ public final class PlacementBoundsRenderer {
         double maxY = bounds.maxY() + 1.0D - renderY + SURFACE_OFFSET;
         double maxZ = bounds.maxZ() + 1.0D - renderZ + SURFACE_OFFSET;
 
+        renderRelativeBox(minX, minY, minZ, maxX, maxY, maxZ, red, green, blue, true, false, lineWidth);
+    }
+
+    /** 通用世界框的 max 是包含末格的方块坐标；单格必须传 min == max。 */
+    public static void renderBox(
+        int minX, int minY, int minZ, int maxX, int maxY, int maxZ,
+        double renderX, double renderY, double renderZ,
+        float red, float green, float blue, boolean fill, float lineWidth) {
+        renderRelativeBox(minX - renderX - SURFACE_OFFSET, minY - renderY - SURFACE_OFFSET,
+            minZ - renderZ - SURFACE_OFFSET, maxX + 1.0D - renderX + SURFACE_OFFSET,
+            maxY + 1.0D - renderY + SURFACE_OFFSET, maxZ + 1.0D - renderZ + SURFACE_OFFSET,
+            red, green, blue, false, fill, lineWidth);
+    }
+
+    private static void renderRelativeBox(
+        double minX, double minY, double minZ, double maxX, double maxY, double maxZ,
+        float red, float green, float blue, boolean corners, boolean fill, float lineWidth) {
         boolean supportsPrograms = GLContext.getCapabilities().OpenGL20;
         int previousProgram = supportsPrograms ? GL11.glGetInteger(GL20.GL_CURRENT_PROGRAM) : 0;
         int previousTexture = GL11.glGetInteger(GL13.GL_ACTIVE_TEXTURE);
@@ -55,6 +72,8 @@ public final class PlacementBoundsRenderer {
             GL11.glDisable(GL11.GL_LIGHTING);
             GL11.glDisable(GL11.GL_FOG);
             GL11.glDisable(GL11.GL_ALPHA_TEST);
+            GL11.glDisable(GL11.GL_CULL_FACE);
+            GL11.glPolygonMode(GL11.GL_FRONT_AND_BACK, GL11.GL_FILL);
             GL11.glDisable(GL11.GL_LINE_STIPPLE);
             GL11.glDisable(GL11.GL_LINE_SMOOTH);
             GL11.glEnable(GL11.GL_DEPTH_TEST);
@@ -65,10 +84,19 @@ public final class PlacementBoundsRenderer {
             GL11.glBlendFunc(GL11.GL_SRC_ALPHA, GL11.GL_ONE_MINUS_SRC_ALPHA);
             GL11.glLineWidth(lineWidth);
 
-            GL11.glColor4f(red, green, blue, EDGE_ALPHA);
-            drawEdges(minX, minY, minZ, maxX, maxY, maxZ, false);
-            GL11.glColor4f(red, green, blue, CORNER_ALPHA);
-            drawEdges(minX, minY, minZ, maxX, maxY, maxZ, true);
+            if (fill) {
+                GL11.glColor4f(red, green, blue, 0.10F);
+                drawFaces(minX, minY, minZ, maxX, maxY, maxZ);
+            }
+            if (corners) {
+                GL11.glColor4f(red, green, blue, EDGE_ALPHA);
+                drawEdges(minX, minY, minZ, maxX, maxY, maxZ, false, false);
+                GL11.glColor4f(red, green, blue, CORNER_ALPHA);
+                drawEdges(minX, minY, minZ, maxX, maxY, maxZ, true, false);
+            } else {
+                GL11.glColor4f(red, green, blue, 0.90F);
+                drawEdges(minX, minY, minZ, maxX, maxY, maxZ, false, true);
+            }
         } finally {
             try {
                 if (supportsPrograms) GL20.glUseProgram(previousProgram);
@@ -82,10 +110,33 @@ public final class PlacementBoundsRenderer {
         }
     }
 
+    private static void drawFaces(double minX, double minY, double minZ, double maxX, double maxY, double maxZ) {
+        GL11.glBegin(GL11.GL_QUADS);
+        try {
+            quad(minX, minY, minZ, maxX, minY, minZ, maxX, minY, maxZ, minX, minY, maxZ);
+            quad(minX, maxY, minZ, minX, maxY, maxZ, maxX, maxY, maxZ, maxX, maxY, minZ);
+            quad(minX, minY, minZ, minX, maxY, minZ, maxX, maxY, minZ, maxX, minY, minZ);
+            quad(minX, minY, maxZ, maxX, minY, maxZ, maxX, maxY, maxZ, minX, maxY, maxZ);
+            quad(minX, minY, minZ, minX, minY, maxZ, minX, maxY, maxZ, minX, maxY, minZ);
+            quad(maxX, minY, minZ, maxX, maxY, minZ, maxX, maxY, maxZ, maxX, minY, maxZ);
+        } finally {
+            GL11.glEnd();
+        }
+    }
+
+    private static void quad(
+        double x0, double y0, double z0, double x1, double y1, double z1,
+        double x2, double y2, double z2, double x3, double y3, double z3) {
+        GL11.glVertex3d(x0, y0, z0);
+        GL11.glVertex3d(x1, y1, z1);
+        GL11.glVertex3d(x2, y2, z2);
+        GL11.glVertex3d(x3, y3, z3);
+    }
+
     private static void drawEdges(
         double minX, double minY, double minZ,
         double maxX, double maxY, double maxZ,
-        boolean corners) {
+        boolean corners, boolean whole) {
         GL11.glBegin(GL11.GL_LINES);
         try {
             for (int xSide = 0; xSide < 2; xSide++) {
@@ -94,9 +145,9 @@ public final class PlacementBoundsRenderer {
                     double y = ySide == 0 ? minY : maxY;
                     for (int zSide = 0; zSide < 2; zSide++) {
                         double z = zSide == 0 ? minZ : maxZ;
-                        if (xSide == 0) drawEdge(x, y, z, maxX, y, z, corners);
-                        if (ySide == 0) drawEdge(x, y, z, x, maxY, z, corners);
-                        if (zSide == 0) drawEdge(x, y, z, x, y, maxZ, corners);
+                        if (xSide == 0) drawEdge(x, y, z, maxX, y, z, corners, whole);
+                        if (ySide == 0) drawEdge(x, y, z, x, maxY, z, corners, whole);
+                        if (zSide == 0) drawEdge(x, y, z, x, y, maxZ, corners, whole);
                     }
                 }
             }
@@ -108,7 +159,12 @@ public final class PlacementBoundsRenderer {
     private static void drawEdge(
         double x0, double y0, double z0,
         double x1, double y1, double z1,
-        boolean corners) {
+        boolean corners, boolean whole) {
+        if (whole) {
+            GL11.glVertex3d(x0, y0, z0);
+            GL11.glVertex3d(x1, y1, z1);
+            return;
+        }
         // 每条边只沿一个轴正向延伸；两端各占至多四分之一，短边仍留出清晰的中段。
         double dx = x1 - x0;
         double dy = y1 - y0;

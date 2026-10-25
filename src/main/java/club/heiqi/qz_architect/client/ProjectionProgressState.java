@@ -76,6 +76,10 @@ public final class ProjectionProgressState {
      * 只由"被采纳"的行改写。原始清单只参与逐项采纳与名单比对。</p>
      */
     private long viewRevision = -1L;
+    // 实例内只保留当前有效清单，跳过无事件帧的排序、容器分配与行组合；forget/clear 同步释放。
+    // 供料回执和实时读数也会改变组合行，失效不能只依赖服务端 viewRevision。
+    // 目标、本地请求 pending 与发送错误不参与清单，这些更新不使缓存失效。
+    private View cachedView;
     private final Map<Long, Track> tracks = new HashMap<Long, Track>();
     /**
      * 会话墓碑：投影被清单判定"已删除"时的 {@link #viewRevision}。
@@ -131,6 +135,7 @@ public final class ProjectionProgressState {
             // 旧清单：不得清活动显示、不得删运行状态。它"没看见"某份投影，只说明它旧
             return false;
         }
+        cachedView = null;
         viewRevision = next.getRevision();
         long now = System.nanoTime();
         for (ProjectionReadout row : next.getProjections()) {
@@ -310,6 +315,8 @@ public final class ProjectionProgressState {
             }
             track = trackOf(receiptId);
         }
+        // FILL 可能先换代再因旧 requestId 早退，不能只在返回 true 时作废组合清单。
+        cachedView = null;
         if (receipt.getOperation() == Operation.FILL) {
             if (receipt.getRun() != null) { adoptProjectionEpoch(track, receipt.getRun().getEpoch()); }
             Track supply = track.supplies.get(receipt.getSupplyMode());
@@ -403,6 +410,7 @@ public final class ProjectionProgressState {
         if (!adoptReading(track, snapshot, now)) {
             return false;
         }
+        cachedView = null;
         track.sequence = sequence;
         return true;
     }
@@ -446,6 +454,16 @@ public final class ProjectionProgressState {
     public void requestFailed(long projectionId, String key) {
         Track track = tracks.get(Long.valueOf(projectionId));
         if (track != null) { track.localFailureKey = key; track.requestPending = false; }
+    }
+
+    /** 本地发送失败只结束精确的待确认请求，不建立 track、不清掉既有运行事实。 */
+    public void supplyRequestFailed(long projectionId, SupplyMode mode, long requestId, String failureKey) {
+        Track projection = tracks.get(Long.valueOf(projectionId));
+        Track supply = projection == null ? null : projection.supplies.get(mode);
+        if (supply != null && supply.requestPending && supply.requestId == requestId) {
+            supply.requestPending = false;
+            supply.localFailureKey = failureKey;
+        }
     }
 
     /** 动作账只来自服务端快照；旧快照缺扩展时返回 null，绝不把未知显示成零。 */
@@ -523,6 +541,9 @@ public final class ProjectionProgressState {
         if (viewRevision <= 0L) {
             return null;
         }
+        if (cachedView != null) {
+            return cachedView;
+        }
         List<ProjectionReadout> rows = new ArrayList<ProjectionReadout>(tracks.size());
         List<Long> ids = new ArrayList<Long>(tracks.keySet());
         Collections.sort(ids);
@@ -534,7 +555,8 @@ public final class ProjectionProgressState {
                 rows.add(withSupplies(track));
             }
         }
-        return new View(rows, viewRevision);
+        cachedView = new View(rows, viewRevision);
+        return cachedView;
     }
 
     /**
@@ -546,11 +568,12 @@ public final class ProjectionProgressState {
      */
     public void forget(long id) {
         Long key = Long.valueOf(id);
-        tracks.remove(key);
+        if (tracks.remove(key) != null) cachedView = null;
         tombstones.remove(key);
     }
 
     public void clear() {
+        cachedView = null;
         target = 0L;
         viewRevision = -1L;
         tracks.clear();

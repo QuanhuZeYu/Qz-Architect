@@ -1,9 +1,10 @@
 package club.heiqi.qz_architect.client;
 
 import java.util.List;
+import java.util.ArrayList;
+import java.util.IdentityHashMap;
+import java.util.Map;
 import java.util.Objects;
-
-import org.lwjgl.opengl.GL11;
 
 import club.heiqi.qz_architect.QzArchitect;
 import club.heiqi.qz_architect.client.capture.CaptureRegion;
@@ -11,6 +12,7 @@ import club.heiqi.qz_architect.client.config.QzArchitectClientConfig;
 import club.heiqi.qz_architect.blueprint.model.StateValue;
 import club.heiqi.qz_architect.client.placement.ClientPlacementSession;
 import club.heiqi.qz_architect.client.placement.PlacementGhostPreview;
+import club.heiqi.qz_architect.client.placement.ProjectionMarkerPreview;
 import club.heiqi.qz_architect.client.placement.ProjectionObservationClient;
 import club.heiqi.qz_architect.client.placement.ProjectionTargetView;
 import club.heiqi.qz_architect.blueprint.ghost.TargetRenderState;
@@ -72,8 +74,12 @@ public final class BlueprintPreviewRenderer {
      * <p>编译跑在渲染阶段且含 GL 显示列表构建，比扫描贵；同样先取 2 ms 再按实机帧时校准。</p>
      */
     private static final long GHOST_COMPILE_BUDGET_NANOS = 2_000_000L;
-    /** 逐格 marker 以轮转方式绘制，避免投影体积直接变成每帧全量扫描。 */
-    private static final int PROJECTION_MARKERS_PER_FRAME = 256;
+    /** 逐格 marker 按目标常驻；只有脏 cell 的编译预算轮转，绘制不再轮换可见格。 */
+    private final Map<ProjectionTargetView, MarkerPreview> markerByTarget = new IdentityHashMap<>();
+    private final List<MarkerPreview> markerPreviews = new ArrayList<>();
+    private WorldClient markerWorld;
+    private long markerFrame;
+    private boolean markerRenderingFailed;
     private int projectionMarkerViewCursor;
     private PlacementGhostPreview renderedModels;
     private long authoritativeViewRevision = Long.MIN_VALUE;
@@ -101,6 +107,12 @@ public final class BlueprintPreviewRenderer {
     public void unregister() {
         MinecraftForge.EVENT_BUS.unregister(this);
         FMLCommonHandler.instance().bus().unregister(this);
+        releaseProjectionMarkers();
+        disposeGhostShader();
+        if (ghostPreview != null) {
+            ghostPreview.dispose();
+            ghostPreview = null;
+        }
     }
 
     @SubscribeEvent
@@ -110,6 +122,8 @@ public final class BlueprintPreviewRenderer {
         }
         Minecraft minecraft = Minecraft.getMinecraft();
         placementController.getProjectionObservationClient().drain(64);
+        WorldClient world = minecraft == null ? null : minecraft.theWorld;
+        if (world != markerWorld) resetProjectionMarkers(world);
         if (minecraft == null || minecraft.theWorld == null
             || !placementController.hasPreviewFor(minecraft.theWorld)) {
             scanSession = null;
@@ -141,6 +155,7 @@ public final class BlueprintPreviewRenderer {
         if (isBlockAtlas(event.map)) {
             if (ghostPreview != null) ghostPreview.invalidateModels();
             disposeGhostShader();
+            resetProjectionMarkers(markerWorld);
         }
     }
 
@@ -229,54 +244,107 @@ public final class BlueprintPreviewRenderer {
         }
     }
 
-    /**
-     * 逐格动态全息只消费 ProjectionTargetView 的状态位；摘要没有 delta 时全是 pending marker。
-     * 每帧有界轮转，SATISFIED/IGNORED 从 renderable 位集消失。
-     */
-    private int nextProjectionMarkerCell(ProjectionTargetView targetView, int workLimit) {
-        return targetView.nextMarkerCell(index -> renderedModels != null
-            && renderedModels.getAuthoritativeTargetView() == targetView
-            && renderedModels.hasCompiledModelAt(targetView.worldX(index), targetView.worldY(index), targetView.worldZ(index)),
-            workLimit);
-    }
-
+    /** 标记按 cell 增量编译；编译预算轮转，已经编译的几何每帧都绘制。 */
     private void renderProjectionMarkers(Minecraft minecraft) {
-        ProjectionObservationClient observationClient = placementController.getProjectionObservationClient();
-        List<ProjectionTargetView> views = observationClient.visibleViews();
+        if (markerWorld != minecraft.theWorld) resetProjectionMarkers(minecraft.theWorld);
+        if (markerRenderingFailed) return;
+        List<ProjectionTargetView> views = placementController.getProjectionObservationClient().visibleViews();
         if (views.isEmpty()) {
-            projectionMarkerViewCursor = 0;
+            releaseProjectionMarkers();
             return;
         }
-        int remaining = PROJECTION_MARKERS_PER_FRAME;
         int dimension = minecraft.theWorld.provider.dimensionId;
         double reach = ProjectionVisibility.reachOf(minecraft.gameSettings.renderDistanceChunks);
-        int start = Math.floorMod(projectionMarkerViewCursor, views.size());
-        int cursor = start;
-        int stalledViews = 0;
-        while (remaining > 0 && stalledViews < views.size()) {
-            ProjectionTargetView targetView = views.get(cursor);
-            ProjectionReadout readout = targetView.getReadout();
-            ProjectionBox box = readout == null ? null : readout.getBox();
-            boolean visible = box != null && readout.getDimension() == dimension
-                && ProjectionVisibility.withinReach(box, minecraft.thePlayer.posX, minecraft.thePlayer.posY,
-                    minecraft.thePlayer.posZ, reach);
-            int index = visible ? nextProjectionMarkerCell(targetView, remaining) : -1;
-            if (visible) { remaining -= targetView.getLastMarkerProbeCount(); }
-            if (index < 0) {
-                stalledViews++;
-            } else {
-                stalledViews = 0;
-                TargetRenderState state = targetView.stateAt(index);
-                float[] color = PlacementScanContext.tintOf(state);
-                int x = targetView.worldX(index);
-                int y = targetView.worldY(index);
-                int z = targetView.worldZ(index);
-                renderBox(x, y, z, x + 1, y + 1, z + 1,
-                    color[0], color[1], color[2], false, 1.0F);
-            }
-            cursor = (cursor + 1) % views.size();
+        pruneProjectionMarkers(views, minecraft, dimension, reach);
+        if (!withinMarkerDetailBudget(views, minecraft, dimension, reach)) {
+            // 范围与摘要由既有通道继续显示；绝不以轮换子集冒充完整逐格画面。
+            releaseProjectionMarkers();
+            return;
         }
-        projectionMarkerViewCursor = (start + 1) % views.size();
+        long frame = ++markerFrame;
+        long deadline = System.nanoTime() + GHOST_COMPILE_BUDGET_NANOS;
+        int start = Math.floorMod(projectionMarkerViewCursor, views.size());
+        try {
+            for (int offset = 0; offset < views.size(); offset++) {
+                ProjectionTargetView target = views.get((start + offset) % views.size());
+                if (!markerTargetVisible(target, minecraft, dimension, reach)) continue;
+                MarkerPreview marker = markerByTarget.get(target);
+                if (marker == null) {
+                    marker = new MarkerPreview(new ProjectionMarkerPreview(target));
+                    markerByTarget.put(target, marker);
+                    markerPreviews.add(marker);
+                }
+                marker.frame = frame;
+                marker.preview.advance(renderedModels, deadline);
+                marker.preview.render(RenderManager.renderPosX, RenderManager.renderPosY, RenderManager.renderPosZ);
+            }
+            projectionMarkerViewCursor = (start + 1) % views.size();
+        } catch (RuntimeException | LinkageError failure) {
+            markerRenderingFailed = true;
+            QzArchitect.LOG.error("Could not render authoritative projection markers; range outlines remain available", failure);
+            releaseProjectionMarkers();
+        } finally {
+            for (int i = markerPreviews.size() - 1; i >= 0; i--) {
+                MarkerPreview marker = markerPreviews.get(i);
+                if (marker.frame == frame) continue;
+                markerByTarget.remove(marker.preview.target());
+                markerPreviews.remove(i);
+                marker.preview.release();
+            }
+        }
+    }
+
+    private static boolean markerTargetVisible(ProjectionTargetView target, Minecraft minecraft,
+        int dimension, double reach) {
+        ProjectionReadout readout = target.getReadout();
+        ProjectionBox box = readout == null ? null : readout.getBox();
+        return !target.isReleased() && target.getCellCount() > 0 && box != null
+            && readout.getDimension() == dimension
+            && ProjectionVisibility.withinReach(box, minecraft.thePlayer.posX, minecraft.thePlayer.posY,
+                minecraft.thePlayer.posZ, reach);
+    }
+
+    private static boolean withinMarkerDetailBudget(List<ProjectionTargetView> views, Minecraft minecraft,
+        int dimension, double reach) {
+        long remaining = QzArchitectClientConfig.projectionMarkerDetailCells();
+        for (int i = 0; i < views.size(); i++) {
+            ProjectionTargetView target = views.get(i);
+            if (!markerTargetVisible(target, minecraft, dimension, reach)) continue;
+            // 按完整格域预算，不用瞬时 marker 数；旧列表等重编时仍受 24 * 格数的严格上界约束。
+            remaining -= target.getCellCount();
+            if (remaining < 0L) return false;
+        }
+        return true;
+    }
+
+    private void pruneProjectionMarkers(List<ProjectionTargetView> views, Minecraft minecraft, int dimension, double reach) {
+        for (int i = markerPreviews.size() - 1; i >= 0; i--) {
+            MarkerPreview marker = markerPreviews.get(i);
+            ProjectionTargetView target = marker.preview.target();
+            if (views.contains(target) && markerTargetVisible(target, minecraft, dimension, reach)) continue;
+            markerByTarget.remove(target);
+            markerPreviews.remove(i);
+            marker.preview.release();
+        }
+    }
+
+    private void resetProjectionMarkers(WorldClient world) {
+        releaseProjectionMarkers();
+        markerWorld = world;
+        markerRenderingFailed = false;
+    }
+
+    private void releaseProjectionMarkers() {
+        for (int i = 0; i < markerPreviews.size(); i++) markerPreviews.get(i).preview.release();
+        markerPreviews.clear();
+        markerByTarget.clear();
+        projectionMarkerViewCursor = 0;
+    }
+
+    private static final class MarkerPreview {
+        final ProjectionMarkerPreview preview;
+        long frame;
+        MarkerPreview(ProjectionMarkerPreview preview) { this.preview = preview; }
     }
 
     private static float[] boxColor(ProjectionState state) {
@@ -499,125 +567,8 @@ public final class BlueprintPreviewRenderer {
         float blue,
         boolean fill,
         float lineWidth) {
-        double minX = (double) worldMinX - RenderManager.renderPosX;
-        double minY = (double) worldMinY - RenderManager.renderPosY;
-        double minZ = (double) worldMinZ - RenderManager.renderPosZ;
-        double maxX = (double) worldMaxX + 1.0D - RenderManager.renderPosX;
-        double maxY = (double) worldMaxY + 1.0D - RenderManager.renderPosY;
-        double maxZ = (double) worldMaxZ + 1.0D - RenderManager.renderPosZ;
-
-        GL11.glPushAttrib(GL11.GL_ALL_ATTRIB_BITS);
-        try {
-            GL11.glPushClientAttrib(GL11.GL_CLIENT_VERTEX_ARRAY_BIT);
-            try {
-                GL11.glMatrixMode(GL11.GL_MODELVIEW);
-                GL11.glPushMatrix();
-                try {
-                    GL11.glDisable(GL11.GL_TEXTURE_2D);
-                    GL11.glDisable(GL11.GL_LIGHTING);
-                    GL11.glDisable(GL11.GL_CULL_FACE);
-                    GL11.glDisable(GL11.GL_ALPHA_TEST);
-                    GL11.glEnable(GL11.GL_DEPTH_TEST);
-                    GL11.glDisable(GL11.GL_FOG);
-                    GL11.glEnable(GL11.GL_BLEND);
-                    GL11.glBlendFunc(GL11.GL_SRC_ALPHA, GL11.GL_ONE_MINUS_SRC_ALPHA);
-                    GL11.glDepthMask(false);
-                    GL11.glLineWidth(lineWidth);
-
-                    if (fill) {
-                        drawFaces(minX, minY, minZ, maxX, maxY, maxZ, red, green, blue);
-                    }
-                    drawEdges(minX, minY, minZ, maxX, maxY, maxZ, red, green, blue);
-                } finally {
-                    GL11.glPopMatrix();
-                }
-            } finally {
-                GL11.glPopClientAttrib();
-            }
-        } finally {
-            GL11.glPopAttrib();
-        }
-    }
-
-    private static void drawFaces(
-        double minX,
-        double minY,
-        double minZ,
-        double maxX,
-        double maxY,
-        double maxZ,
-        float red,
-        float green,
-        float blue) {
-        GL11.glColor4f(red, green, blue, 0.10F);
-        GL11.glBegin(GL11.GL_QUADS);
-
-        addQuad(minX, minY, minZ, maxX, minY, minZ, maxX, minY, maxZ, minX, minY, maxZ);
-        addQuad(minX, maxY, minZ, minX, maxY, maxZ, maxX, maxY, maxZ, maxX, maxY, minZ);
-        addQuad(minX, minY, minZ, minX, maxY, minZ, maxX, maxY, minZ, maxX, minY, minZ);
-        addQuad(minX, minY, maxZ, maxX, minY, maxZ, maxX, maxY, maxZ, minX, maxY, maxZ);
-        addQuad(minX, minY, minZ, minX, minY, maxZ, minX, maxY, maxZ, minX, maxY, minZ);
-        addQuad(maxX, minY, minZ, maxX, maxY, minZ, maxX, maxY, maxZ, maxX, minY, maxZ);
-
-        GL11.glEnd();
-    }
-
-    private static void drawEdges(
-        double minX,
-        double minY,
-        double minZ,
-        double maxX,
-        double maxY,
-        double maxZ,
-        float red,
-        float green,
-        float blue) {
-        GL11.glColor4f(red, green, blue, 0.90F);
-        GL11.glBegin(GL11.GL_LINES);
-
-        addLine(minX, minY, minZ, maxX, minY, minZ);
-        addLine(maxX, minY, minZ, maxX, minY, maxZ);
-        addLine(maxX, minY, maxZ, minX, minY, maxZ);
-        addLine(minX, minY, maxZ, minX, minY, minZ);
-        addLine(minX, maxY, minZ, maxX, maxY, minZ);
-        addLine(maxX, maxY, minZ, maxX, maxY, maxZ);
-        addLine(maxX, maxY, maxZ, minX, maxY, maxZ);
-        addLine(minX, maxY, maxZ, minX, maxY, minZ);
-        addLine(minX, minY, minZ, minX, maxY, minZ);
-        addLine(maxX, minY, minZ, maxX, maxY, minZ);
-        addLine(maxX, minY, maxZ, maxX, maxY, maxZ);
-        addLine(minX, minY, maxZ, minX, maxY, maxZ);
-
-        GL11.glEnd();
-    }
-
-    private static void addQuad(
-        double x1,
-        double y1,
-        double z1,
-        double x2,
-        double y2,
-        double z2,
-        double x3,
-        double y3,
-        double z3,
-        double x4,
-        double y4,
-        double z4) {
-        GL11.glVertex3d(x1, y1, z1);
-        GL11.glVertex3d(x2, y2, z2);
-        GL11.glVertex3d(x3, y3, z3);
-        GL11.glVertex3d(x4, y4, z4);
-    }
-
-    private static void addLine(
-        double x1,
-        double y1,
-        double z1,
-        double x2,
-        double y2,
-        double z2) {
-        GL11.glVertex3d(x1, y1, z1);
-        GL11.glVertex3d(x2, y2, z2);
+        PlacementBoundsRenderer.renderBox(worldMinX, worldMinY, worldMinZ, worldMaxX, worldMaxY, worldMaxZ,
+            RenderManager.renderPosX, RenderManager.renderPosY, RenderManager.renderPosZ,
+            red, green, blue, fill, lineWidth);
     }
 }

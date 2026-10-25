@@ -64,6 +64,11 @@ public final class DirectGlGhostBackend {
         visibleZ = new double[(int) cellCount];
     }
 
+    /** 标记复用 MODEL cell 存储；调用方每格提交十二条边，颜色和 alpha 来自顶点。 */
+    public void compileMarkers(int cellIndex, GhostMesh mesh, long generation) {
+        replace(cellIndex, MODEL, mesh, true, generation, GL11.GL_LINES);
+    }
+
     public void compileModel(int cellIndex, GhostMesh model, GhostMesh unsupported, long generation) {
         replace(cellIndex, MODEL, model, true, generation);
         replace(cellIndex, UNSUPPORTED, unsupported, false, generation);
@@ -107,6 +112,20 @@ public final class DirectGlGhostBackend {
         GhostRenderContext context,
         long modelGeneration,
         long conflictGeneration) {
+        render(header, originX, originY, originZ, renderX, renderY, renderZ, atlasTexture, force, context,
+            modelGeneration, conflictGeneration, false);
+    }
+
+    public void renderMarkers(BlueprintHeader header, int originX, int originY, int originZ,
+        double renderX, double renderY, double renderZ, long generation) {
+        render(header, originX, originY, originZ, renderX, renderY, renderZ, 0, false,
+            GhostRenderContext.fixedFunction(), generation, generation, true);
+    }
+
+    /** marker 与 ghost 共用可见 cell 和 GL 状态隔离，只切换 MODEL 的无纹理线条通道。 */
+    private void render(BlueprintHeader header, int originX, int originY, int originZ,
+        double renderX, double renderY, double renderZ, int atlasTexture, boolean force,
+        GhostRenderContext context, long modelGeneration, long conflictGeneration, boolean markers) {
         modelViewBuffer.clear();
         projectionBuffer.clear();
         GL11.glGetFloat(GL11.GL_MODELVIEW_MATRIX, modelViewBuffer);
@@ -148,7 +167,7 @@ public final class DirectGlGhostBackend {
 
                 float opacity = QzArchitectClientConfig.blueprintHologramOpacity();
                 // 完全透明时连深度也不提交，避免不可见模型遮挡冲突提示或后续渲染。
-                if (atlasTexture > 0 && opacity > 0.0F) {
+                if (!markers && atlasTexture > 0 && opacity > 0.0F) {
                     GL11.glPolygonMode(GL11.GL_FRONT_AND_BACK, GL11.GL_FILL);
                     GL11.glEnable(GL11.GL_TEXTURE_2D);
                     GL11.glBindTexture(GL11.GL_TEXTURE_2D, atlasTexture);
@@ -198,11 +217,19 @@ public final class DirectGlGhostBackend {
                 GL11.glDisable(GL11.GL_TEXTURE_2D);
                 GL11.glDisable(GL11.GL_CULL_FACE);
                 GL11.glPolygonMode(GL11.GL_FRONT_AND_BACK, GL11.GL_LINE);
-                GL11.glLineWidth(1.8F);
-                renderLayer(UNSUPPORTED, modelGeneration, visibleCount, 1.0F, 0.05F, 0.8F, 0.9F, null);
-                renderLayer(OCCUPIED, conflictGeneration, visibleCount,
-                    1.0F, force ? 0.55F : 0.0F, 0.0F, 0.95F, null);
-                renderLayer(UNKNOWN, conflictGeneration, visibleCount, 1.0F, 0.85F, 0.0F, 0.8F, null);
+                if (markers) {
+                    GL11.glDisable(GL11.GL_LINE_STIPPLE);
+                    GL11.glDisable(GL11.GL_LINE_SMOOTH);
+                    GL11.glColorMask(true, true, true, true);
+                    GL11.glLineWidth(1.0F);
+                    renderLayer(MODEL, modelGeneration, visibleCount, 1.0F, 1.0F, 1.0F, 1.0F, null);
+                } else {
+                    GL11.glLineWidth(1.8F);
+                    renderLayer(UNSUPPORTED, modelGeneration, visibleCount, 1.0F, 0.05F, 0.8F, 0.9F, null);
+                    renderLayer(OCCUPIED, conflictGeneration, visibleCount,
+                        1.0F, force ? 0.55F : 0.0F, 0.0F, 0.95F, null);
+                    renderLayer(UNKNOWN, conflictGeneration, visibleCount, 1.0F, 0.85F, 0.0F, 0.8F, null);
+                }
             } finally {
                 try {
                     if (supportsPrograms) GL20.glUseProgram(previousProgram);
@@ -318,9 +345,13 @@ public final class DirectGlGhostBackend {
     }
 
     private void replace(int cellIndex, int layer, GhostMesh mesh, boolean vertexColor, long generation) {
+        replace(cellIndex, layer, mesh, vertexColor, generation, GL11.GL_QUADS);
+    }
+
+    private void replace(int cellIndex, int layer, GhostMesh mesh, boolean vertexColor, long generation, int primitive) {
         requireCell(cellIndex);
-        delete(cellIndex, layer);
         if (mesh.getVertexCount() == 0) {
+            delete(cellIndex, layer);
             generations[cellIndex][layer] = generation;
             return;
         }
@@ -334,7 +365,7 @@ public final class DirectGlGhostBackend {
             GL11.glNewList(list, GL11.GL_COMPILE);
             listOpen = true;
             try {
-                GL11.glBegin(GL11.GL_QUADS);
+                GL11.glBegin(primitive);
                 try {
                     for (int vertex = 0; vertex < mesh.getVertexCount(); vertex++) {
                         if (vertexColor) {
@@ -352,15 +383,17 @@ public final class DirectGlGhostBackend {
                     listOpen = false;
                 }
             }
+            // 编译成功才交替列表；失败仍由旧 cell 承担绘制，新句柄不能泄漏。
+            delete(cellIndex, layer);
+            lists[cellIndex][layer] = list;
+            drawableCells.set(cellIndex);
+            generations[cellIndex][layer] = generation;
             compiled = true;
         } finally {
             if (!compiled) {
                 GL11.glDeleteLists(list, 1);
             }
         }
-        lists[cellIndex][layer] = list;
-        drawableCells.set(cellIndex);
-        generations[cellIndex][layer] = generation;
     }
 
     private void delete(int cellIndex, int layer) {

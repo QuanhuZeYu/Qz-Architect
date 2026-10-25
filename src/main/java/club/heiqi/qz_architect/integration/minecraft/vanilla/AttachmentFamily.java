@@ -61,9 +61,11 @@ public final class AttachmentFamily extends MetadataStateFamily {
                 return StateValue.discreteYaw(16, meta) == null ? unsupported("告示牌旋转不可表达: " + meta)
                     : supported(id, new String[] { "rotation" }, StateValue.discreteYaw(16, meta));
             case "skull": {
-                Direction facing = meta == 1 ? Direction.UP : meta >= 2 && meta <= 5 ? WALL[meta - 2] : null;
+                int base = meta & 7;
+                Direction facing = base == 1 ? Direction.UP : base >= 2 && base <= 5 ? WALL[base - 2] : null;
                 return facing == null ? unsupported("头颅附着方向含未解释 metadata 位: " + meta)
-                    : supported(id, new String[] { "facing" }, StateValue.direction(facing));
+                    : supported(id, new String[] { "facing", "no_drop" }, StateValue.direction(facing),
+                        StateValue.booleanValue((meta & 8) != 0));
             }
             case "tripwire":
                 return supported(id, new String[] { "attached", "disarmed", "powered", "suspended" },
@@ -110,9 +112,17 @@ public final class AttachmentFamily extends MetadataStateFamily {
             }
             case "skull": {
                 Direction facing = direction(state, "facing");
-                if (facing == Direction.UP) return 1;
-                int wall = directionIndex(WALL, facing);
-                return wall < 0 ? -1 : wall + 2;
+                Boolean noDrop = bool(state, "no_drop");
+                if (facing == null || noDrop == null) return -1;
+                int base;
+                if (facing == Direction.UP) {
+                    base = 1;
+                } else {
+                    int wall = directionIndex(WALL, facing);
+                    if (wall < 0) return -1;
+                    base = wall + 2;
+                }
+                return base | (noDrop.booleanValue() ? 8 : 0);
             }
             case "tripwire": {
                 Boolean attached = bool(state, "attached"), disarmed = bool(state, "disarmed"),

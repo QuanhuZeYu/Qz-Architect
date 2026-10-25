@@ -1,27 +1,17 @@
 package club.heiqi.qz_architect.integration.minecraft.vanilla;
 
-import java.io.IOException;
-import club.heiqi.qz_architect.blueprint.model.BlueprintState;
 import club.heiqi.qz_architect.blueprint.model.ContentId;
 import club.heiqi.qz_architect.blueprint.model.SchemaRef;
-import club.heiqi.qz_architect.blueprint.model.StateValue;
 
-/** 原版存储只记录真实注册身份和完整 metadata；空间语义由内容族临时解释。 */
+/**
+ * 原版 1.7.10 的唯一命名状态格式。
+ *
+ * <p>{@code @1} 只持久化显式命名的语义属性，metadata 仅作为平台观察输入、状态族内部编码与恢复输出，
+ * 不再作为可独立读写的持久属性。旧 {@code @0} 裸 metadata 蓝图没有读取路径，只会得到“请重新捕获蓝图”。</p>
+ */
 public final class VanillaBlockStateEncoding {
-    public static final SchemaRef SCHEMA = new SchemaRef(ContentId.parse("qz_architect:vanilla_1_7_10_block_state"), 0);
-    public static final ContentId METADATA = ContentId.parse("qz_architect:metadata");
+    public static final SchemaRef SCHEMA =
+        new SchemaRef(ContentId.parse("qz_architect:vanilla_1_7_10_block_state"), 1);
+
     private VanillaBlockStateEncoding() {}
-    public static BlueprintState encode(ContentId id, int metadata) {
-        if (metadata < 0 || metadata > 15) throw new IllegalArgumentException("Metadata must be in 0..15");
-        return BlueprintState.content(SCHEMA, id, new ContentId[] { METADATA }, new StateValue[] { StateValue.integer(metadata) });
-    }
-    public static int metadata(BlueprintState state) throws IOException {
-        if (state.isEmpty() || !SCHEMA.equals(state.getSchema()) || state.getPropertyCount() != 1
-            || !METADATA.equals(state.getPropertyKey(0)) || state.getPropertyValue(0).getKind() != StateValue.Kind.INTEGER) {
-            throw new IOException("Expected vanilla 1.7.10 state with exactly one integer metadata property");
-        }
-        int metadata = state.getPropertyValue(0).getInteger();
-        if (metadata < 0 || metadata > 15) throw new IOException("Metadata must be in 0..15");
-        return metadata;
-    }
 }

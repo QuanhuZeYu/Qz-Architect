@@ -219,14 +219,14 @@ final class LibraryState {
                 if (!valid(life, generation)) return;
                 try {
                     Snapshot next = readSnapshot(generation);
-                    ArchitectClientRuntime.post(() -> {
+                    ArchitectClientRuntime.postCompletion(() -> {
                         if (!valid(life, generation)) return;
                         publish(next);
                         phase.set(Phase.READY);
                     });
                 } catch (IOException | RuntimeException failure) {
                     QzArchitect.LOG.error("Could not refresh the blueprint library", failure);
-                    ArchitectClientRuntime.post(() -> {
+                    ArchitectClientRuntime.postCompletion(() -> {
                         if (!valid(life, generation)) return;
                         stale.set(true);
                         phase.set(Phase.READY);
@@ -286,7 +286,7 @@ final class LibraryState {
                 int begin = (int) Math.min(all.size(), (long) page * query.pageSize);
                 int end = (int) Math.min(all.size(), (long) begin + query.pageSize);
                 View next = new View(source.revision, all.subList(begin, end), all.size(), page, pages);
-                ArchitectClientRuntime.post(() -> {
+                ArchitectClientRuntime.postCompletion(() -> {
                     if (!attached || lifetime != life || filterGeneration != generation || snapshot.get() != source) return;
                     view.set(next);
                     filtering.set(false);
@@ -390,7 +390,7 @@ final class LibraryState {
         try { refreshed = readSnapshot(generation); }
         catch (IOException | RuntimeException failure) { QzArchitect.LOG.error("Could not refresh after a blueprint file operation", failure); }
         Snapshot next = refreshed;
-        ArchitectClientRuntime.post(() -> {
+        ArchitectClientRuntime.postCompletion(() -> {
             if (!valid(life, generation)) return;
             Set<Path> retained = new LinkedHashSet<>(checked.get());
             if (operation == Operation.DELETE || operation == Operation.MOVE) retained.removeAll(succeeded);
@@ -415,7 +415,7 @@ final class LibraryState {
                     Desktop.getDesktop().open(loader.getDirectory().toFile());
                 } catch (IOException | RuntimeException | LinkageError failure) {
                     QzArchitect.LOG.error("Could not open the blueprint directory", failure);
-                    ArchitectClientRuntime.post(() -> {
+                    ArchitectClientRuntime.postCompletion(() -> {
                         if (attached && lifetime == life) feedback(true, "qz_architect.placement.browser.folder_failed");
                     });
                 }

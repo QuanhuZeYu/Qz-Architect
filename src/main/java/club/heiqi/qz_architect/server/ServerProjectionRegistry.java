@@ -5634,23 +5634,57 @@ public final class ServerProjectionRegistry {
             }
         }
 
-        /** 收尾只提交已记录的调用结果；未完成恢复的单元退款，不读取或加载世界。 */
+        /** 中止只对未决单元观察整组当前有效目标；已裁定的写入或 FINALIZE 硬失败不得翻案。 */
         private void advanceSettlement(boolean stopping) {
             stalled = false;
             while (!pendingUnits.isEmpty()
                 && (stopping || workBudget.tryStartCell())) {
                 PendingUnit pending = pendingUnits.values().iterator().next();
-                if (pending.result == UnitResult.PENDING) {
-                    // FINALIZE 尚未完成：退款保留现场。不得通过世界回读把未完成的调用补判成功。
-                    worldBridge.clearObservation();
-                    refundVerdict = "installation-incomplete;actual=unknown";
-                    captureRefundDecision(pending);
-                    pending.result = UnitResult.FAILED;
-                }
-                settleUnit(pending.unit.anchorIndex, pending.result == UnitResult.SUCCEEDED);
+                boolean successful = pending.result == UnitResult.SUCCEEDED
+                    || (pending.result == UnitResult.PENDING && pendingTargetMatches(pending.unit));
+                settleUnit(pending.unit.anchorIndex, successful);
             }
             if (pendingUnits.isEmpty()) {
                 complete(settlementStatus, settlementPhase);
+            }
+        }
+
+        /**
+         * 只读本片已冻结的有效目标，不重解释蓝图、不运行安装，也不为结算加载区块。
+         * 缺列或读取失败无法证明整组成功，按未完成单元退款并保留现场；停机不等待未来 tick。
+         */
+        private boolean pendingTargetMatches(Unit unit) {
+            PlacementSlot anchor = effectiveSlots.get(Long.valueOf(unit.anchorIndex));
+            PlacementSlot partner = unit.partnerIndex < 0L ? null
+                : effectiveSlots.get(Long.valueOf(unit.partnerIndex));
+            if (anchor == null || !anchor.isSupported()
+                || (unit.partnerIndex >= 0L && (partner == null || !partner.isSupported()))) {
+                throw new IllegalStateException("Pending unit has no frozen effective target: " + unit.anchorIndex);
+            }
+            int ax = worldX(unit.anchorIndex), ay = worldY(unit.anchorIndex), az = worldZ(unit.anchorIndex);
+            int px = unit.partnerIndex < 0L ? ax : worldX(unit.partnerIndex);
+            int py = unit.partnerIndex < 0L ? ay : worldY(unit.partnerIndex);
+            int pz = unit.partnerIndex < 0L ? az : worldZ(unit.partnerIndex);
+            worldBridge.clearObservation();
+            try {
+                if (!chunks.loaded(ax, az) || (unit.partnerIndex >= 0L && !chunks.loaded(px, pz))) {
+                    refundVerdict = "effective-target-unloaded;actual=unknown";
+                    QzArchitect.LOG.warn("BUILD projection " + projection.getId() + " run " + identity.getEpoch()
+                        + "/" + identity.getAttempt() + " unit " + unit.anchorIndex
+                        + " cannot be observed during settlement: a group member chunk is unloaded");
+                    return false;
+                }
+                boolean matched = matchesDesired(anchor, ax, ay, az, true)
+                    && (partner == null || matchesDesired(partner, px, py, pz, true));
+                refundVerdict = (matched ? "effective-target-match;" : "effective-target-mismatch;") + refundVerdict;
+                return matched;
+            } catch (RuntimeException | LinkageError | StackOverflowError failure) {
+                worldBridge.clearObservation();
+                refundVerdict = "effective-target-readback-failed;actual=unknown";
+                QzArchitect.LOG.warn("Could not observe the effective target of BUILD projection " + projection.getId()
+                    + " run " + identity.getEpoch() + "/" + identity.getAttempt() + " unit " + unit.anchorIndex
+                    + "; the incomplete unit is refunded and its world changes are kept", failure);
+                return false;
             }
         }
 

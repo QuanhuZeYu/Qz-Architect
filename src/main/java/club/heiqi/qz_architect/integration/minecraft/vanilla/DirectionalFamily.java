@@ -24,9 +24,12 @@ public final class DirectionalFamily extends MetadataStateFamily {
     @Override protected club.heiqi.qz_architect.blueprint.model.ConversionResult<BlueprintState> captureState(ContentId id, int meta) {
         String name = id.getPath();
         switch (name) {
-            case "dispenser": case "dropper":
-                return meta <= 5 ? supported(id, new String[] { "facing" }, direction(Direction.fromCode(meta)))
-                    : unsupported("发射器/投掷器包含未解释运行位: " + id + ":" + meta);
+            case "dispenser": case "dropper": {
+                int facing = meta & 7;
+                if (facing > 5) return unsupported("发射器/投掷器朝向含未解释位: " + id + ":" + meta);
+                return supported(id, new String[] { "facing", "triggered" },
+                    direction(Direction.fromCode(facing)), StateValue.booleanValue((meta & 8) != 0));
+            }
             case "hopper": {
                 int facing = meta & 7;
                 return facing != 1 && facing <= 5 ? supported(id, new String[] { "enabled", "facing" },
@@ -40,8 +43,10 @@ public final class DirectionalFamily extends MetadataStateFamily {
                 return meta <= 3 ? supported(id, new String[] { "facing" }, direction(HORIZONTAL[meta]))
                     : unsupported("南瓜朝向含未解释位: " + meta);
             case "fence_gate":
-                return supported(id, new String[] { "facing", "open", "powered" }, direction(HORIZONTAL[meta & 3]),
-                    StateValue.booleanValue((meta & 4) != 0), StateValue.booleanValue((meta & 8) != 0));
+                // BlockFenceGate 只使用 facing(0..1) 与 open(bit 2)，没有独立 powered 位。
+                if (meta > 7) return unsupported("栅栏门含未解释 metadata 位: " + meta);
+                return supported(id, new String[] { "facing", "open" }, direction(HORIZONTAL[meta & 3]),
+                    StateValue.booleanValue((meta & 4) != 0));
             case "unpowered_repeater": case "powered_repeater":
                 return supported(id, new String[] { "delay", "facing" }, StateValue.integer(((meta >> 2) & 3) + 1),
                     direction(HORIZONTAL[meta & 3]));
@@ -70,8 +75,11 @@ public final class DirectionalFamily extends MetadataStateFamily {
         String name = state.getType().getPath();
         Direction facing = direction(state, "facing");
         switch (name) {
-            case "dispenser": case "dropper":
-                return facing == null ? -1 : facing.getCode() <= 5 ? facing.getCode() : -1;
+            case "dispenser": case "dropper": {
+                Boolean triggered = bool(state, "triggered");
+                return facing == null || triggered == null || facing.getCode() > 5 ? -1
+                    : facing.getCode() | (triggered.booleanValue() ? 8 : 0);
+            }
             case "hopper": {
                 if (facing == null || facing == Direction.UP) return -1;
                 Boolean enabled = bool(state, "enabled");
@@ -83,9 +91,8 @@ public final class DirectionalFamily extends MetadataStateFamily {
                 return horizontal(facing);
             case "fence_gate": {
                 int value = horizontal(facing);
-                Boolean open = bool(state, "open"), powered = bool(state, "powered");
-                return value < 0 || open == null || powered == null ? -1 : value | (open.booleanValue() ? 4 : 0)
-                    | (powered.booleanValue() ? 8 : 0);
+                Boolean open = bool(state, "open");
+                return value < 0 || open == null ? -1 : value | (open.booleanValue() ? 4 : 0);
             }
             case "unpowered_repeater": case "powered_repeater": {
                 int value = horizontal(facing);
@@ -141,7 +148,8 @@ public final class DirectionalFamily extends MetadataStateFamily {
                 if (name.equals("end_portal_frame") && meta > 7) return -1;
                 if (name.equals("cocoa") && meta > 11) return -1;
                 int facing = directionIndex(HORIZONTAL, transform.transformDirection(HORIZONTAL[meta & 3]));
-                return facing < 0 ? -1 : (meta & 12) | facing;
+                // 只改朝向低两位；bit 3 还承载中继器延迟、可可果年龄和触发状态，恒等变换也不能丢失。
+                return facing < 0 ? -1 : (meta & ~3) | facing;
         }
     }
 

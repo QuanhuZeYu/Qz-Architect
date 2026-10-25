@@ -42,8 +42,8 @@ public final class MinecraftRegistryView {
     public Map<ContentId, Item> items() { return registeredItems; }
     public Block block(ContentId id) { return blocks.get(id); }
     ContentId name(Block block) { return names.get(block); }
-    Item placementItem(Block block) { return placementItems.get(block); }
-    java.util.Set<ContentId> ids() { return blocks.keySet(); }
+    public Item placementItem(Block block) { return placementItems.get(block); }
+    public java.util.Set<ContentId> ids() { return blocks.keySet(); }
     public String signature() {
         java.util.List<String> facts = new java.util.ArrayList<String>();
         for (Map.Entry<ContentId, Block> entry : blocks.entrySet()) {

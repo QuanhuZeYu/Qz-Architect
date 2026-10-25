@@ -74,7 +74,10 @@ public final class ContentId implements Comparable<ContentId> {
                 || character == '_'
                 || character == '.'
                 || character == '-'
-                || pathSegment && character == '/';
+                // 注册身份必须原样保留：旧版模组使用 BuildCraft|Core、Typesetting Machine、Wood'sGlass 等名称。
+                // 这些是内容身份而非文件路径，不做改名、trim 或跳过；仍拒绝分隔符、控制字符和非 ASCII。
+                || character == '|'
+                || pathSegment && (character == '/' || character == ' ' || character == '\'');
             if (!accepted) {
                 throw new IllegalArgumentException(name + " contains a non-canonical character at index " + index);
             }

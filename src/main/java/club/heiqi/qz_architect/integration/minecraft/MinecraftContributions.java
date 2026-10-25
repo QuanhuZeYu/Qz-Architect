@@ -7,6 +7,7 @@ import club.heiqi.qz_architect.blueprint.io.BlueprintDecodePolicy;
 import club.heiqi.qz_architect.blueprint.model.ContentId;
 import club.heiqi.qz_architect.integration.ServerPlacementConfig;
 import club.heiqi.qz_architect.integration.minecraft.gate.ContainerGateAdapters;
+import club.heiqi.qz_architect.integration.minecraft.host.HostContentContributor;
 import club.heiqi.qz_architect.integration.minecraft.te.TileEntityCodecs;
 
 /** 唯一逐内容能力注册面；原版使用与插件完全相同的 descriptor/Provider 路径。 */

@@ -34,7 +34,7 @@ public final class AxisShapeFamily extends MetadataStateFamily {
         if (name.equals("log") || name.equals("log2")) {
             if (name.equals("log2") && (metadata & 3) > 1) return club.heiqi.qz_architect.blueprint.model.ConversionResult.unsupported("log2 品种未解释: " + metadata);
             String variant = name.equals("log") ? new String[] { "oak", "spruce", "birch", "jungle" }[metadata & 3]
-                : new String[] { "acacia", "dark_oak" }[metadata & 3];
+                : new String[] { "acacia", "big_oak" }[metadata & 3];
             String axis = (metadata & 12) == 0 ? "y" : (metadata & 12) == 4 ? "x" : (metadata & 12) == 8 ? "z" : "none";
             StateValue axisValue = axis.equals("x") ? StateValue.axis(Axis.X) : axis.equals("y") ? StateValue.axis(Axis.Y)
                 : axis.equals("z") ? StateValue.axis(Axis.Z) : StateValue.token("none");
@@ -97,7 +97,7 @@ public final class AxisShapeFamily extends MetadataStateFamily {
             String variant = token(state, "variant");
             StateValue axisValue = property(state, "axis");
             String[] variants = name.equals("log") ? new String[] { "oak", "spruce", "birch", "jungle" }
-                : new String[] { "acacia", "dark_oak" };
+                : new String[] { "acacia", "big_oak" };
             int variantCode = -1;
             for (int i = 0; i < variants.length; i++) if (variants[i].equals(variant)) variantCode = i;
             if (variantCode < 0 || axisValue == null) return -1;

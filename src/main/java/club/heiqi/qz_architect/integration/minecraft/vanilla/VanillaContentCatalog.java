@@ -29,20 +29,31 @@ public final class VanillaContentCatalog {
         Collection<VanillaContentDefinition> definitions = new ArrayList<>();
         for (Map.Entry<ContentId, Block> entry : vanilla.entrySet()) {
             if (entry.getValue() == null) throw new IllegalStateException("Vanilla registry is not ready: " + entry.getKey());
-            VanillaStateRule rule = BasicStateFamily.ruleFor(entry.getKey());
-            if (LiquidStateFamily.contains(entry.getKey())) rule = new LiquidStateFamily();
-            if (AxisShapeFamily.contains(entry.getKey())) rule = new AxisShapeFamily();
-            if (DirectionalFamily.contains(entry.getKey())) rule = new DirectionalFamily();
-            VanillaStateRule attachment = AttachmentFamily.ruleFor(entry.getKey());
-            if (attachment != null) rule = attachment;
-            VanillaStateRule rail = RailFamily.ruleFor(entry.getKey());
-            if (rail != null) rule = rail;
-            VanillaStateRule paired = PairedStructureFamily.ruleFor(entry.getKey());
-            if (paired != null) rule = paired;
-            if (rule == null) throw new IllegalStateException("Missing vanilla state rule: " + entry.getKey());
+            VanillaStateRule rule = uniqueStateRule(entry.getKey());
+            if (rule.legalMetadata(entry.getKey()).length == 0) {
+                throw new IllegalStateException("Vanilla state rule declares no legal metadata: " + entry.getKey());
+            }
             definitions.add(VanillaContentDefinition.withStates(entry.getKey(), entry.getValue(), rule, materials, trusted));
         }
         return definitions;
+    }
+    private static VanillaStateRule uniqueStateRule(ContentId id) {
+        VanillaStateRule[] candidates = {
+            BasicStateFamily.ruleFor(id), VariantStateFamily.ruleFor(id), GrowthStateFamily.ruleFor(id),
+            LiquidStateFamily.contains(id) ? new LiquidStateFamily() : null,
+            AxisShapeFamily.contains(id) ? new AxisShapeFamily() : null,
+            DirectionalFamily.contains(id) ? new DirectionalFamily() : null,
+            AttachmentFamily.ruleFor(id), RailFamily.ruleFor(id), PairedStructureFamily.ruleFor(id)
+        };
+        VanillaStateRule selected = null;
+        for (VanillaStateRule candidate : candidates) {
+            if (candidate == null) continue;
+            if (selected != null) throw new IllegalStateException("Duplicate vanilla state rules: " + id
+                + " (" + selected.getClass().getName() + ", " + candidate.getClass().getName() + ")");
+            selected = candidate;
+        }
+        if (selected == null) throw new IllegalStateException("Missing vanilla state rule: " + id);
+        return selected;
     }
     VanillaContentCatalog(Map<ContentId, Block> vanilla, Map<ContentId, Block> observed,
         Collection<VanillaContentDefinition> entries) {

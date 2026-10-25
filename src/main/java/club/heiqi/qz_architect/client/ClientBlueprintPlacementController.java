@@ -789,13 +789,15 @@ public final class ClientBlueprintPlacementController {
             notifyFeedback(true, "qz_architect.placement.projection.none");
             return;
         }
+        long projectionId = currentProjectionId;
+        long requestId = 0L;
         try {
-            long requestId = Math.max(System.currentTimeMillis(), Math.addExact(lastOperationRequestId, 1L));
+            requestId = Math.max(System.currentTimeMillis(), Math.addExact(lastOperationRequestId, 1L));
             lastOperationRequestId = requestId;
-            progressState.requested(currentProjectionId, operation, mode, requestId);
+            progressState.requested(projectionId, operation, mode, requestId);
             BlueprintPlacementNetwork.sendOperation(operation == Operation.FILL
-                ? OperationRequest.supply(currentProjectionId, requestId, mode)
-                : OperationRequest.build(currentProjectionId, requestId));
+                ? OperationRequest.supply(projectionId, requestId, mode)
+                : OperationRequest.build(projectionId, requestId));
             lastOperationRequestId = requestId;
             if (operation == Operation.BUILD) {
                 buildOperationRequestId = requestId;
@@ -809,9 +811,12 @@ public final class ClientBlueprintPlacementController {
             }
         } catch (RuntimeException failure) {
             if (operation == Operation.BUILD) {
-                progressState.requestFailed(currentProjectionId, "qz_architect.placement.status.send_failed");
+                progressState.requestFailed(projectionId, "qz_architect.placement.status.send_failed");
                 finishBuildOperation();
                 refreshBuildProgressLine();
+            } else {
+                progressState.supplyRequestFailed(projectionId, mode, requestId,
+                    "qz_architect.placement.status.send_failed");
             }
             QzArchitect.LOG.error("Could not send the projection material operation", failure);
             notifyFeedback(true, "qz_architect.placement.status.send_failed");

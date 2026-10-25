@@ -11,6 +11,9 @@ import cpw.mods.fml.relauncher.SideOnly;
 @SideOnly(Side.CLIENT)
 public final class GhostRenderContext {
 
+    private static final GhostRenderContext FIXED_FUNCTION = new GhostRenderContext(
+        null, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 1.0F, 0.75F, 0.0F, 0.10F, 0.78F, 1.0F, null);
+
     private final PlacementGhostShader shader;
     private final float scanOriginX;
     private final float scanOriginY;
@@ -55,8 +58,7 @@ public final class GhostRenderContext {
     }
 
     public static GhostRenderContext fixedFunction() {
-        return new GhostRenderContext(null, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 1.0F,
-            0.75F, 0.0F, 0.10F, 0.78F, 1.0F, null);
+        return FIXED_FUNCTION;
     }
 
     public static GhostRenderContext shader(

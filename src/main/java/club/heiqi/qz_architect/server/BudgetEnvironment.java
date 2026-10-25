@@ -14,7 +14,7 @@ import java.util.UUID;
 import club.heiqi.qz_architect.blueprint.io.BlueprintDecodePolicy;
 import club.heiqi.qz_architect.blueprint.projection.BudgetIdentity;
 import club.heiqi.qz_architect.integration.ServerPlacementConfig;
-import club.heiqi.qz_architect.integration.minecraft.LegacyBlockStateAdapter;
+import club.heiqi.qz_architect.integration.minecraft.host.LegacyBlockStateAdapter;
 import club.heiqi.qz_architect.integration.minecraft.MaterialIdentities;
 import club.heiqi.qz_architect.integration.minecraft.MinecraftTileEntityDataAdapter;
 import club.heiqi.qz_architect.integration.minecraft.PlacementItemCostResolver;
@@ -115,11 +115,11 @@ final class BudgetEnvironment {
             for (String implementation : new String[] { LegacyBlockStateAdapter.class.getName(),
                 PlacementItemCostResolver.class.getName(), MinecraftTileEntityDataAdapter.class.getName(),
                 MaterialIdentities.class.getName(),
-                "club.heiqi.qz_architect.integration.minecraft.HostContentContributor",
+                "club.heiqi.qz_architect.integration.minecraft.host.HostContentContributor",
                 "club.heiqi.qz_architect.integration.minecraft.MinecraftRegistryView",
                 "club.heiqi.qz_architect.integration.minecraft.vanilla.VanillaContentContributor",
                 "club.heiqi.qz_architect.integration.minecraft.vanilla.VanillaIdentities",
-                "club.heiqi.qz_architect.blueprint.capture.LegacyBlockStateEncoding",
+                "club.heiqi.qz_architect.integration.minecraft.host.LegacyBlockStateEncoding",
                 "club.heiqi.qz_architect.integration.minecraft.gate.VanillaContainerGate",
                 "club.heiqi.qz_architect.integration.minecraft.VanillaContainerBlocks",
                 "club.heiqi.qz_architect.integration.minecraft.MinecraftContentRules",
@@ -134,6 +134,8 @@ final class BudgetEnvironment {
                 "club.heiqi.qz_architect.integration.minecraft.vanilla.VanillaTileEntityRules",
                 "club.heiqi.qz_architect.integration.minecraft.vanilla.MetadataStateFamily",
                 "club.heiqi.qz_architect.integration.minecraft.vanilla.BasicStateFamily",
+                "club.heiqi.qz_architect.integration.minecraft.vanilla.VariantStateFamily",
+                "club.heiqi.qz_architect.integration.minecraft.vanilla.GrowthStateFamily",
                 "club.heiqi.qz_architect.integration.minecraft.vanilla.DirectionalFamily",
                 "club.heiqi.qz_architect.integration.minecraft.vanilla.AxisShapeFamily",
                 "club.heiqi.qz_architect.integration.minecraft.vanilla.AttachmentFamily",

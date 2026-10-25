@@ -39,6 +39,11 @@ public final class QzArchitectClientConfigSchema {
     /** 全息模型不透明度：落盘用整数百分比，绘制时统一调制，不烘焙进模型缓存。 */
     public static final String BLUEPRINT_HOLOGRAM_OPACITY = "blueprintHologramOpacity";
     public static final int DEFAULT_HOLOGRAM_OPACITY = 70;
+    /** 近处授权投影合计的详细标记格数预算；超量保留既有范围/摘要。 */
+    public static final String PROJECTION_MARKER_DETAIL_CELLS = "projectionMarkerDetailCells";
+    public static final int DEFAULT_MARKER_DETAIL_CELLS = 16_384;
+    public static final int MAX_MARKER_DETAIL_CELLS =
+        (int) club.heiqi.qz_architect.client.placement.ProjectionObservationClient.MAX_AUTHORIZED_CELLS;
     public static final int MIN_HOLOGRAM_OPACITY = 0;
     public static final int MAX_HOLOGRAM_OPACITY = 100;
     /** 放置面板视角步长的默认档位键。 */
@@ -133,6 +138,7 @@ public final class QzArchitectClientConfigSchema {
         FOLLOW_PLACEMENT_CAMERA,
         BLUEPRINT_OUTLINE_WIDTH,
         BLUEPRINT_HOLOGRAM_OPACITY,
+        PROJECTION_MARKER_DETAIL_CELLS,
         DEFAULT_MOVE_STEP,
         DEFAULT_ANGLE_STEP,
         SHOW_CAPTURE_HUD,
@@ -156,6 +162,11 @@ public final class QzArchitectClientConfigSchema {
     public static final ConfigKey<Long> BLUEPRINT_HOLOGRAM_OPACITY_KEY =
         new ConfigKey<Long>(path(BLUEPRINT_HOLOGRAM_OPACITY), ConfigDiskRepair.INTEGER, Long.valueOf(DEFAULT_HOLOGRAM_OPACITY))
             .withComment("蓝图全息模型不透明度（0–100%，默认 70%）；保存后生效，0 隐藏模型，范围框与冲突提示不受影响");
+
+    public static final ConfigKey<Long> PROJECTION_MARKER_DETAIL_CELLS_KEY =
+        new ConfigKey<Long>(path(PROJECTION_MARKER_DETAIL_CELLS), ConfigDiskRepair.INTEGER,
+            Long.valueOf(DEFAULT_MARKER_DETAIL_CELLS))
+            .withComment("近处投影合计的详细标记格数预算；超过时只画范围框，0 关闭详细标记；不改变状态或建造");
 
     public static final ConfigKey<Long> DEFAULT_MOVE_STEP_KEY =
         new ConfigKey<Long>(path(DEFAULT_MOVE_STEP), ConfigDiskRepair.INTEGER, Long.valueOf(DEFAULT_MOVE_STEP_VALUE))
@@ -276,6 +287,7 @@ public final class QzArchitectClientConfigSchema {
         FOLLOW_PLACEMENT_CAMERA_KEY,
         BLUEPRINT_OUTLINE_WIDTH_KEY,
         BLUEPRINT_HOLOGRAM_OPACITY_KEY,
+        PROJECTION_MARKER_DETAIL_CELLS_KEY,
         DEFAULT_MOVE_STEP_KEY,
         DEFAULT_ANGLE_STEP_KEY,
         SHOW_CAPTURE_HUD_KEY,
@@ -301,6 +313,7 @@ public final class QzArchitectClientConfigSchema {
         Map<String, Range> result = new LinkedHashMap<String, Range>();
         result.put(path(BLUEPRINT_OUTLINE_WIDTH), new Range(MIN_OUTLINE_WIDTH, MAX_OUTLINE_WIDTH));
         result.put(path(BLUEPRINT_HOLOGRAM_OPACITY), new Range(MIN_HOLOGRAM_OPACITY, MAX_HOLOGRAM_OPACITY));
+        result.put(path(PROJECTION_MARKER_DETAIL_CELLS), new Range(0, MAX_MARKER_DETAIL_CELLS));
         result.put(path(DEFAULT_MOVE_STEP), new Range(MIN_MOVE_STEP, MAX_MOVE_STEP));
         result.put(path(DEFAULT_ANGLE_STEP), new Range(MIN_ANGLE_STEP, MAX_ANGLE_STEP));
         result.put(path(MAX_BLUEPRINT_BYTES), new Range(MIN_MAX_BLUEPRINT_BYTES, MAX_MAX_BLUEPRINT_BYTES));

@@ -27,6 +27,7 @@ public final class ProjectionObservationClient {
     public static final long MAX_AUTHORIZED_CELLS = 4L * ProjectionTargetView.MAX_CELLS;
 
     private final Map<Long, ProjectionTargetView> views = new LinkedHashMap<Long, ProjectionTargetView>();
+    private List<ProjectionTargetView> visibleSnapshot = Collections.emptyList();
     private final Set<Long> authorizedProjectionIds = new HashSet<Long>();
     private final ProjectionInvalidationQueue invalidations;
     private long selectedProjectionId;
@@ -123,6 +124,7 @@ public final class ProjectionObservationClient {
             if (view != null) { view.release(); }
             view = new ProjectionTargetView(readout);
             views.put(id, view);
+            visibleSnapshot = null;
         } else {
             authorizedProjectionIds.add(Long.valueOf(id));
         }
@@ -138,10 +140,14 @@ public final class ProjectionObservationClient {
         for (ProjectionTargetView view : views.values()) { total += view.cellCount(); }
         return total;
     }
-    public Collection<ProjectionTargetView> views() {
-        return Collections.unmodifiableCollection(new ArrayList<ProjectionTargetView>(views.values()));
+    public Collection<ProjectionTargetView> views() { return visibleViews(); }
+    /** 集合成员不变时复用只读快照；行内事实仍由目标对象的修订号驱动。 */
+    public List<ProjectionTargetView> visibleViews() {
+        if (visibleSnapshot == null) {
+            visibleSnapshot = Collections.unmodifiableList(new ArrayList<>(views.values()));
+        }
+        return visibleSnapshot;
     }
-    public List<ProjectionTargetView> visibleViews() { return new ArrayList<ProjectionTargetView>(views.values()); }
     public int size() { return views.size(); }
 
     public void select(long projectionId) {
@@ -188,13 +194,17 @@ public final class ProjectionObservationClient {
         invalidations.removeProjection(projectionId);
         authorizedProjectionIds.remove(Long.valueOf(projectionId));
         ProjectionTargetView view = views.remove(projectionId);
-        if (view != null) { view.release(); }
+        if (view != null) {
+            visibleSnapshot = null;
+            view.release();
+        }
         if (selectedProjectionId == projectionId) { selectedProjectionId = 0L; }
     }
 
     public void reset() {
         for (ProjectionTargetView view : views.values()) { view.release(); }
         views.clear();
+        visibleSnapshot = Collections.emptyList();
         authorizedProjectionIds.clear();
         selectedProjectionId = 0L;
         invalidations.reset();
@@ -206,6 +216,7 @@ public final class ProjectionObservationClient {
         released = true;
         for (ProjectionTargetView view : views.values()) { view.release(); }
         views.clear();
+        visibleSnapshot = Collections.emptyList();
         authorizedProjectionIds.clear();
         selectedProjectionId = 0L;
         invalidations.release();
