@@ -180,16 +180,13 @@ public final class ClientProxy extends CommonProxy {
     /**
      * 右键空气：按工具身份分派。
      *
-     * <p>潜行不再承担跨工具修饰：每个工具只有一个含义，潜行只在捕获工具内表示取消。</p>
+     * <p>每个工具只有一个含义；捕获工具的空气与方块右键共用选点 / 草稿交互流程。</p>
      */
     @Override public void onArchitectToolUsed(ArchitectToolKind kind) {
         if (kind == null) return;
         switch (kind) {
             case CAPTURE:
-                if (captureController != null) {
-                    Minecraft.getMinecraft().displayGuiScreen(new ManagementTasksScreen(captureController,
-                        () -> Minecraft.getMinecraft().displayGuiScreen(null)));
-                }
+                if (captureController != null) captureController.advanceFromTool(Minecraft.getMinecraft().theWorld);
                 return;
             case MANAGE:
                 if (placementController != null && captureController != null) {

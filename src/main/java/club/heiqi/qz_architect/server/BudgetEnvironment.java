@@ -124,6 +124,7 @@ final class BudgetEnvironment {
                 "club.heiqi.qz_architect.integration.minecraft.VanillaContainerBlocks",
                 "club.heiqi.qz_architect.integration.minecraft.MinecraftContentRules",
                 "club.heiqi.qz_architect.integration.minecraft.PlacementTargetResolver",
+                MaterialTargetPreparation.class.getName(),
                 "club.heiqi.qz_architect.integration.minecraft.PlacementAssemblyRules",
                 "club.heiqi.qz_architect.integration.minecraft.SurvivalModeAdapter",
                 "club.heiqi.qz_architect.integration.minecraft.TrustedComponentServices",
@@ -158,7 +159,7 @@ final class BudgetEnvironment {
 
     private static String policyFingerprint() {
         BlueprintDecodePolicy policy = ServerPlacementConfig.decodePolicy();
-        return "source-canonical-v2;survival-effective-target-v1;finite-assembly-v1;quantity-price-v1;"
+        return "source-canonical-v2;survival-effective-target-v2;finite-assembly-v1;quantity-price-v1;explicit-material-capability-v1;"
             + ServerPlacementConfig.getMaxNbtDepth() + ";" + policy.getMaxDimension() + ";"
             + policy.getMaxCellCount() + ";" + policy.getMaxStringBytes() + ";"
             + policy.getMaxTotalStringBytes() + ";" + policy.getMaxTotalStates() + ";"

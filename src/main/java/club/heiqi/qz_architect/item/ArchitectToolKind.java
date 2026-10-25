@@ -8,7 +8,7 @@ package club.heiqi.qz_architect.item;
  * 不改任何既有工具的右键语义。</p>
  */
 public enum ArchitectToolKind {
-    /** 捕获：右键方块推进「设第一角 → 锁定预览 → 确认」，潜行取消。 */
+    /** 捕获：选择两点生成草稿，随后右键草稿打开范围与命名面板。 */
     CAPTURE,
     /** 管理：右键空气打开管理面板，右键方块进入/退出世界内放置。 */
     MANAGE,

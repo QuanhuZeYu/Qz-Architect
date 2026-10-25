@@ -3878,11 +3878,10 @@ public final class ServerProjectionRegistry {
         private final TargetProbePort targetProbe;
         private final MinecraftTileEntityDataAdapter tileEntityAdapter;
         private final PlacementModeAdapter modeAdapter;
-        private final club.heiqi.qz_architect.integration.minecraft.PlacementTargetResolver targetResolver;
+        private final MaterialTargetPreparation targetPreparation;
         // 仅保留当前工作片及相邻成对闭包；未决组结算完成后随片释放。
         private final Map<Long, PlacementSlot> effectiveSlots = new LinkedHashMap<Long, PlacementSlot>();
         private final Map<PlacementSlot, MaterialPrice> effectivePrices = new LinkedHashMap<PlacementSlot, MaterialPrice>();
-        private final PlacementItemCostResolver itemCostResolver;
         /** 材料托管端口（每段一次差额托管，见 {@link MaterialEscrow}）。 */
         private final MaterialEscrow escrow;
         /** 终态端口；生产侧接注册表（更新投影状态），用例侧接记录器（见 {@link ProjectionSettled}）。 */
@@ -4058,8 +4057,9 @@ public final class ServerProjectionRegistry {
                 : MinecraftContributions.isFrozen() ? MinecraftContributions.current() : null;
             this.tileEntityAdapter = tileEntityAdapter;
             this.modeAdapter = modeAdapter;
-            this.targetResolver = new club.heiqi.qz_architect.integration.minecraft.PlacementTargetResolver(stateAdapter, tileEntityAdapter);
-            this.itemCostResolver = itemCostResolver;
+            this.targetPreparation = new MaterialTargetPreparation(
+                new club.heiqi.qz_architect.integration.minecraft.PlacementTargetResolver(stateAdapter, tileEntityAdapter),
+                stateAdapter, itemCostResolver);
             this.escrow = escrow;
             this.settled = settled;
             // 片形状在本次运行构造时冻结，防止中途改变 ordinal/组归属。配置每 tick 仍生效，
@@ -5228,17 +5228,12 @@ public final class ServerProjectionRegistry {
         }
 
         /** 预留与首写收费共用同一安装单元价格，拒绝结果不能折成免费。 */
-        private MaterialPrice unitPrice(PlacementSlot slot) throws IOException {
+        private MaterialPrice unitPrice(PlacementSlot slot) {
             if (!modeAdapter.requiresMaterials()) return MaterialPrice.free();
             MaterialPrice cached = effectivePrices.get(slot);
             if (cached != null) return cached;
-            club.heiqi.qz_architect.blueprint.adapter.ConversionResult<MaterialPrice> result =
-                itemCostResolver.resolve(slot.getContent(), desired(slot));
-            if (result.kind() != club.heiqi.qz_architect.blueprint.adapter.ConversionResult.Kind.SUPPORTED) {
-                throw new IOException("Could not price placement unit: " + result.diagnostic(), result.cause());
-            }
-            effectivePrices.put(slot, result.value());
-            return result.value();
+            // 可处理资格与价格在 slot() 同时冻结；缺缓存是编排不变量破坏，不能重新计价或免费放行。
+            throw new IllegalStateException("Supported placement unit has no frozen material price");
         }
 
         /**
@@ -5247,12 +5242,7 @@ public final class ServerProjectionRegistry {
          * @return false 表示预留不足（零写终结，不透支），调用方立即返回
          */
         private boolean chargeUnit(Unit unit, PlacementSlot anchorSlot) {
-            MaterialPrice price;
-            try {
-                price = unitPrice(anchorSlot);
-            } catch (IOException failure) {
-                throw new IllegalStateException("Could not resolve placement item cost", failure);
-            }
+            MaterialPrice price = unitPrice(anchorSlot);
             Map<MaterialRequirement, Long> amounts = price.requirements();
             UnitChargeReceipt receipt;
             try {
@@ -5947,17 +5937,18 @@ public final class ServerProjectionRegistry {
                 PlacementSlot source = cursor.get(index);
                 PlacementSlot result = source;
                 if (source.isSupported() && purpose != Purpose.REMOVE) {
-                    club.heiqi.qz_architect.blueprint.adapter.ConversionResult<club.heiqi.qz_architect.blueprint.placement.EffectivePlacementTarget> prepared =
-                        targetResolver.prepare(source.getContent(), modeAdapter);
+                    club.heiqi.qz_architect.blueprint.adapter.ConversionResult<MaterialTargetPreparation.Prepared> prepared =
+                        targetPreparation.prepare(source.getContent(), modeAdapter);
                     if (prepared.kind() == club.heiqi.qz_architect.blueprint.adapter.ConversionResult.Kind.FAILED) {
                         throw new IOException("Could not prepare placement target: " + prepared.diagnostic(), prepared.cause());
                     }
                     result = prepared.kind() == club.heiqi.qz_architect.blueprint.adapter.ConversionResult.Kind.SUPPORTED
-                        ? PlacementSlot.effective(prepared.value())
+                        ? PlacementSlot.effective(prepared.value().target())
                         : PlacementSlot.unsupported(new club.heiqi.qz_architect.blueprint.placement.PlacementDiagnostic(
                             source.getState().getType(), cursor.originalIndex(index), cursor.targetIndex(index),
                             "effective-target", "partner=" + cursor.partnerDomainIndex(index),
                             prepared.kind() + ": " + prepared.diagnostic()));
+                    if (result.isSupported()) effectivePrices.put(result, prepared.value().price());
                 }
                 effectiveSlots.put(index, result);
                 return result;

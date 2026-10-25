@@ -280,8 +280,18 @@ public final class MinecraftContentRules implements PlacementStateResolver {
     public ConversionResult<MaterialPrice> cost(BlueprintContent content, ResolvedBlockState state) throws IOException {
         if (content.getState().isEmpty() || state.getBlock() == Blocks.air) return ConversionResult.supported(MaterialPrice.free());
         validate(content);
-        ConversionResult<MaterialPrice> result = Objects.requireNonNull(selected(select(MinecraftContentCapabilities.COST, content),
-            "cost", content.getState().getType()).cost(content, state), "cost result");
+        RuleSnapshot.Selection<MinecraftContentCapabilities.Cost> selection = select(MinecraftContentCapabilities.COST, content);
+        switch (selection.kind()) {
+            case UNCLAIMED:
+            case UNSUPPORTED_SCHEMA:
+            case UNSUPPORTED_ENVIRONMENT:
+                return ConversionResult.unsupported("Material cost capability " + selection.kind() + " for " + content.getState().getType());
+            case SELECTED:
+                break;
+            default:
+                throw new IllegalStateException("Unexpected material cost selection: " + selection.kind());
+        }
+        ConversionResult<MaterialPrice> result = Objects.requireNonNull(selection.implementation().cost(content, state), "cost result");
         if (result.kind() != ConversionResult.Kind.SUPPORTED) return result;
         MaterialPrice price = result.value();
         for (RequiredItemStack item : price.items()) {

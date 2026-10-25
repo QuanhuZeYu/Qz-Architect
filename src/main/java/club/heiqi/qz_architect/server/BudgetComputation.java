@@ -24,7 +24,6 @@ import club.heiqi.qz_architect.blueprint.projection.MaterialRequirement;
 import club.heiqi.qz_architect.blueprint.projection.Projection;
 import club.heiqi.qz_architect.blueprint.transform.OrthogonalTransform;
 import club.heiqi.qz_architect.integration.minecraft.MinecraftContentRules;
-import club.heiqi.qz_architect.integration.minecraft.ResolvedBlockState;
 import club.heiqi.qz_architect.blueprint.adapter.ConversionResult;
 import club.heiqi.qz_architect.integration.minecraft.MaterialIdentities;
 import club.heiqi.qz_architect.integration.minecraft.MinecraftTileEntityDataAdapter;
@@ -35,7 +34,7 @@ import club.heiqi.qz_architect.integration.minecraft.MaterialPrice;
  * 与 BUILD 生命周期独立的全域预算任务；片提交同时推进贡献表和规范源序前缀。
  *
  * <p>与 BUILD 共用组闭合判据，固定生存有效目标；组内所有成员预检后只在锚点计完整需求。
- * 不读取世界、权限或玩家供料；不可解释格使本世代 FAILED，绝不 skip 后发布完整预算。
+ * 不读取世界、权限或玩家供料；完整预算只统计可处理单元，语义拒绝跳过，可信校验与内部故障仍失败。
  * 取消位与 Projection 的世代/前缀共同拒绝删除、接管或规则失效后的迟到提交。</p>
  */
 final class BudgetComputation {
@@ -52,7 +51,7 @@ final class BudgetComputation {
     private final MinecraftContentRules states;
     private final club.heiqi.qz_architect.blueprint.model.BlueprintHeader sourceHeader;
     private final club.heiqi.qz_architect.integration.minecraft.PlacementAssemblyRules assemblies;
-    private final club.heiqi.qz_architect.integration.minecraft.PlacementTargetResolver targets;
+    private final MaterialTargetPreparation targets;
     private final BudgetEnvironment environment;
     private final BudgetEnvironment.Snapshot snapshot;
     private final long generation;
@@ -93,7 +92,8 @@ final class BudgetComputation {
         this.states = states;
         this.sourceHeader = blueprint.getHeader();
         this.assemblies = new club.heiqi.qz_architect.integration.minecraft.PlacementAssemblyRules(states);
-        this.targets = new club.heiqi.qz_architect.integration.minecraft.PlacementTargetResolver(states);
+        this.targets = new MaterialTargetPreparation(
+            new club.heiqi.qz_architect.integration.minecraft.PlacementTargetResolver(states), states, new PlacementItemCostResolver(states));
         this.environment = environment;
         this.snapshot = snapshot;
         this.generation = projection.getBudget().getGeneration();
@@ -140,20 +140,18 @@ final class BudgetComputation {
                 return MaterialPrice.free();
             }
         }
-        club.heiqi.qz_architect.blueprint.placement.EffectivePlacementTarget target =
-            recoverable(targets.prepareMaterialBudget(transformed), "prepare budget target");
+        MaterialTargetPreparation.Prepared target = recoverable(
+            targets.prepare(transformed, club.heiqi.qz_architect.integration.minecraft.SurvivalModeAdapter.INSTANCE), "prepare budget target");
         if (target == null) return MaterialPrice.free();
-        BlueprintContent effective = target.getContent();
+        BlueprintContent effective = target.target().getContent();
         if (transformedPartner != null) {
-            club.heiqi.qz_architect.blueprint.placement.EffectivePlacementTarget partner =
-                recoverable(targets.prepareMaterialBudget(transformedPartner), "prepare budget partner");
-            if (partner == null || !assemblies.completePair(effective, partner.getContent())) return MaterialPrice.free();
+            MaterialTargetPreparation.Prepared partner = recoverable(
+                targets.prepare(transformedPartner, club.heiqi.qz_architect.integration.minecraft.SurvivalModeAdapter.INSTANCE), "prepare budget partner");
+            if (partner == null || !assemblies.completePair(effective, partner.target().getContent())) return MaterialPrice.free();
         }
         // 组需求由规范锚点提供；每个成员仍独立过完整的安全、恢复和模式准备校验。
         if (!assemblies.providesGroupPrice(effective)) return MaterialPrice.free();
-        ResolvedBlockState resolved = states.resolve(effective);
-        if (resolved == null) throw new IOException("Unresolved effective budget target");
-        return supported(states.cost(effective, resolved), "price effective budget target");
+        return target.price();
     }
 
     private BlueprintContent companionContent(long x, long y, long z) throws IOException {

@@ -26,14 +26,15 @@ import club.heiqi.qz_architect.blueprint.model.BlueprintState;
 import club.heiqi.qz_architect.blueprint.model.CellSource;
 import club.heiqi.qz_architect.blueprint.model.ContentId;
 import club.heiqi.qz_architect.client.capture.AtomicBlueprintStore;
-import club.heiqi.qz_architect.client.capture.CapturePreview;
+import club.heiqi.qz_architect.client.capture.CaptureDraft;
 import club.heiqi.qz_architect.client.capture.CaptureNoticeSink;
-import club.heiqi.qz_architect.client.capture.CapturePreviewSession;
+import club.heiqi.qz_architect.integration.minecraft.client.ProjectionRaycast;
+import net.minecraft.util.Vec3;
+import net.minecraft.util.MathHelper;
 import club.heiqi.qz_architect.client.capture.CaptureRegion;
 import club.heiqi.qz_architect.client.capture.CaptureSupplyReadout;
-import club.heiqi.qz_architect.client.placement.WorldModeWheelGesture;
 import club.heiqi.qz_architect.client.config.QzArchitectClientConfig;
-import club.heiqi.qz_architect.client.screen.BlueprintNameScreen;
+import club.heiqi.qz_architect.client.screen.CaptureDraftScreen;
 import club.heiqi.qz_architect.integration.minecraft.MinecraftTileEntityDataAdapter;
 import club.heiqi.qz_architect.integration.minecraft.MinecraftWorldCaptureSource;
 import club.heiqi.qz_architect.network.BlueprintCaptureNetwork.CaptureCall;
@@ -47,7 +48,6 @@ import club.heiqi.qz_architect.client.ui.ClientState;
 import club.heiqi.qz_architect.client.ui.ArchitectClientRuntime;
 import cpw.mods.fml.client.registry.ClientRegistry;
 import cpw.mods.fml.common.FMLCommonHandler;
-import cpw.mods.fml.common.eventhandler.EventPriority;
 import cpw.mods.fml.common.eventhandler.SubscribeEvent;
 import cpw.mods.fml.common.gameevent.TickEvent;
 import net.minecraft.client.Minecraft;
@@ -56,8 +56,6 @@ import net.minecraft.client.multiplayer.WorldClient;
 import net.minecraft.client.settings.KeyBinding;
 import net.minecraft.util.MovingObjectPosition;
 import net.minecraft.world.chunk.Chunk;
-import net.minecraftforge.client.event.MouseEvent;
-import net.minecraftforge.common.MinecraftForge;
 
 /** 客户端选区与捕获生命周期；服务端下载结果的原子保存独立于客户端线程。 */
 public final class ClientBlueprintCaptureController {
@@ -79,7 +77,7 @@ public final class ClientBlueprintCaptureController {
     private final Minecraft minecraft;
     private HudFocusController hudFocusController;
     /**
-     * 唯一的捕获键：按一次设第一角 → 再按进入预览（设第二角）→ 再按保存；潜行 + 同键取消。
+     * 捕获键：设第一角 → 确认视线第二角生成草稿 → 命中草稿打开面板；潜行 + 同键取消。
      *
      * <p>Q1 裁定「三键合并为一键」：绑定数从 3 降到 1 是冲突面最小的形态。</p>
      *
@@ -119,17 +117,14 @@ public final class ClientBlueprintCaptureController {
     private int firstX;
     private int firstY;
     private int firstZ;
-    private final CapturePreviewSession previewSession = new CapturePreviewSession();
+    private CaptureDraft draft;
+    private long nextDraftId = 1L;
     private boolean advanceKeyWasPressed;
-    /** 预览态滚轮：逐事件累积，每 tick 取一步（与放置模式同一手势语义）。 */
-    private final WorldModeWheelGesture previewWheel = new WorldModeWheelGesture();
-    /** 微调轴与端：默认 Y 正端，对应"往上长一层"最常见的调整。 */
-    private WheelAxis previewAxis = WheelAxis.Y;
-    private boolean previewPositiveEnd = true;
+    private boolean toolUseLatched;
     /** 第一角实时跟随的尺寸缓存：同尺寸不重写 HUD 文案。 */
-    private int liveSizeX = -1;
-    private int liveSizeY = -1;
-    private int liveSizeZ = -1;
+    private long liveSizeX = -1;
+    private long liveSizeY = -1;
+    private long liveSizeZ = -1;
     private long nextRequestId = 1L;
     private long nextTaskId = 1L;
     /**
@@ -179,8 +174,6 @@ public final class ClientBlueprintCaptureController {
             advanceKeyRegistered = true;
         }
         FMLCommonHandler.instance().bus().register(this);
-        // 滚轮事件在 Forge 总线：预览态接管它，避免一次微调顺带切了快捷栏。
-        MinecraftForge.EVENT_BUS.register(this);
     }
 
     public void unregister() {
@@ -190,7 +183,6 @@ public final class ClientBlueprintCaptureController {
             captureQueue.clear();
         } finally {
             clearSelection();
-            MinecraftForge.EVENT_BUS.unregister(this);
             FMLCommonHandler.instance().bus().unregister(this);
         }
     }
@@ -202,6 +194,7 @@ public final class ClientBlueprintCaptureController {
         }
 
         WorldClient world = minecraft.theWorld;
+        if (!minecraft.gameSettings.keyBindUseItem.getIsKeyPressed()) toolUseLatched = false;
         // 先丢弃不属于当前世界的任务，再推进恢复：顺序反了会让旧世界任务在丢弃前逐个以"世界已变"失败。
         dropTasksOutside(world);
         advanceLocalRecovery(world);
@@ -217,13 +210,8 @@ public final class ClientBlueprintCaptureController {
         if (world == null || minecraft.thePlayer == null) {
             return;
         }
-        // 预览态先吃掉本 tick 的滚轮微调；第一角态刷新实时跟随尺寸。两者都不影响捕获键。
-        if (minecraft.currentScreen == null) {
-            if (previewSession.isActive()) {
-                applyPreviewWheel();
-            } else if (selectionWorld != null) {
-                refreshLiveSelection();
-            }
+        if (minecraft.currentScreen == null && selectionWorld != null && draft == null) {
+            refreshLiveSelection();
         }
         announceOnce();
         if (minecraft.currentScreen != null || !advanceEdge) {
@@ -238,195 +226,72 @@ public final class ClientBlueprintCaptureController {
     }
 
     /**
-     * 捕获杖瞄准方块时的入口：与捕获键**共用同一套状态机**——潜行 = 取消，否则推进。
+     * 捕获工具的统一入口：选择两点生成草稿，命中草稿后打开面板，不使用潜行修饰。
      *
      * <p>工具拆分后这里不再需要判定"这次右键归谁"：世界内放置模式只属于管理工具，
      * 捕获杖的右键只有一个含义。约束与键位路径一致：不在世界里、界面在屏时都不参与。</p>
      */
     public void advanceFromTool(WorldClient world) {
-        if (world == null || minecraft.thePlayer == null || minecraft.currentScreen != null) {
+        if (closed || toolUseLatched || world == null || minecraft.thePlayer == null || minecraft.currentScreen != null) {
             return;
         }
-        if (minecraft.thePlayer.isSneaking()) {
-            cancelSelection();
-        } else {
-            advanceCapture(world);
-        }
-    }
-
-    /**
-     * 预览态接管滚轮：滚轮扩缩当前轴，Ctrl 换轴，Alt 换端。
-     *
-     * <p>取消事件与放置模式同一理由：不取消的话，每一次微调都会顺带切换快捷栏物品。
-     * 只在预览态、界面在屏外接管，其余情况滚轮保持原版语义。</p>
-     */
-    @SubscribeEvent(priority = EventPriority.HIGHEST)
-    public void onMouseWheel(MouseEvent event) {
-        if (closed || event == null) {
-            return;
-        }
-        if (!previewSession.isActive() || minecraft.currentScreen != null
-            || minecraft.theWorld == null || minecraft.thePlayer == null) {
-            return;
-        }
-        event.setCanceled(true);
-        previewWheel.add(event.dwheel);
-    }
-
-    /** 取走本 tick 的滚轮步进并落到预览范围。 */
-    private void applyPreviewWheel() {
-        int step = previewWheel.takeStep();
-        if (step == 0) {
-            return;
-        }
-        if (isDown(Keyboard.KEY_LCONTROL) || isDown(Keyboard.KEY_RCONTROL)) {
-            previewAxis = previewAxis.next();
-            refreshPreviewStatus();
-            return;
-        }
-        if (isDown(Keyboard.KEY_LMENU) || isDown(Keyboard.KEY_RMENU)) {
-            previewPositiveEnd = !previewPositiveEnd;
-            refreshPreviewStatus();
-            return;
-        }
-        CapturePreview preview = previewSession.getPreview();
-        if (preview == null) {
-            return;
-        }
-        CaptureRegion region = preview.getRegion();
-        int minX = region.minX();
-        int minY = region.minY();
-        int minZ = region.minZ();
-        int maxX = region.maxX();
-        int maxY = region.maxY();
-        int maxZ = region.maxZ();
-        switch (previewAxis) {
-            case X:
-                if (previewPositiveEnd) maxX = growPositive(maxX, step, minX);
-                else minX = growNegative(minX, step, maxX);
-                break;
-            case Y:
-                if (previewPositiveEnd) maxY = growPositive(maxY, step, minY);
-                else minY = growNegative(minY, step, maxY);
-                break;
-            case Z:
-                if (previewPositiveEnd) maxZ = growPositive(maxZ, step, minZ);
-                else minZ = growNegative(minZ, step, maxZ);
-                break;
-            default:
-                return;
-        }
-        previewSession.resize(CaptureRegion.between(minX, minY, minZ, maxX, maxY, maxZ));
-        refreshPreviewStatus();
-    }
-
-    /** 正端向外扩（step &gt; 0）或向内收（step &lt; 0），不越过对端。 */
-    private static int growPositive(int value, int step, int opposite) {
-        long next = (long) value + step;
-        if (next < opposite) {
-            next = opposite;
-        }
-        if (next > Integer.MAX_VALUE) {
-            next = Integer.MAX_VALUE;
-        }
-        return (int) next;
-    }
-
-    /** 负端向外扩（step &gt; 0）或向内收（step &lt; 0），不越过对端。 */
-    private static int growNegative(int value, int step, int opposite) {
-        long next = (long) value - step;
-        if (next > opposite) {
-            next = opposite;
-        }
-        if (next < Integer.MIN_VALUE) {
-            next = Integer.MIN_VALUE;
-        }
-        return (int) next;
+        // 宿主会在长按右键时重复调用物品 use；松开前只允许推进一个捕获阶段。
+        toolUseLatched = true;
+        advanceCapture(world);
     }
 
     private void refreshPreviewStatus() {
-        CapturePreview preview = previewSession.getPreview();
-        if (preview == null) {
-            return;
-        }
-        CaptureRegion region = preview.getRegion();
-        setStatusKey("qz_architect.hud.preview", region.sizeX(), region.sizeY(), region.sizeZ(),
-            axisLabel(), endLabel(), keyName(), keyName());
+        if (draft == null) return;
+        CaptureRegion region = draft.getRegion();
+        setStatusKey("qz_architect.hud.capture_draft", region.sizeX(), region.sizeY(), region.sizeZ());
     }
 
-    /** 第一角后的实时跟随尺寸：准星换格才重写 HUD。 */
+    /** 第一角后的尺寸与世界外壳使用同一个视线终点口径；看向空气也有效。 */
     private void refreshLiveSelection() {
-        MovingObjectPosition hit = targetedBlock();
-        if (hit == null) {
-            return;
-        }
-        int sizeX = Math.abs(hit.blockX - firstX) + 1;
-        int sizeY = Math.abs(hit.blockY - firstY) + 1;
-        int sizeZ = Math.abs(hit.blockZ - firstZ) + 1;
-        if (sizeX == liveSizeX && sizeY == liveSizeY && sizeZ == liveSizeZ) {
-            return;
-        }
+        CaptureRegion region = getLiveRegion(minecraft.theWorld);
+        if (region == null) return;
+        long sizeX = region.sizeX(), sizeY = region.sizeY(), sizeZ = region.sizeZ();
+        if (sizeX == liveSizeX && sizeY == liveSizeY && sizeZ == liveSizeZ) return;
         liveSizeX = sizeX;
         liveSizeY = sizeY;
         liveSizeZ = sizeZ;
         setStatusKey("qz_architect.hud.corner1", firstX, firstY, firstZ, sizeX, sizeY, sizeZ, keyName());
     }
 
-    /** 第一角已设、尚未锁定预览时的实时范围；没有瞄准目标时为 null。 */
     public CaptureRegion getLiveRegion(WorldClient world) {
-        if (!hasLiveSelectionFor(world)) {
-            return null;
-        }
-        MovingObjectPosition hit = targetedBlock();
-        if (hit == null) {
-            return null;
-        }
-        return CaptureRegion.between(firstX, firstY, firstZ, hit.blockX, hit.blockY, hit.blockZ);
+        if (!hasLiveSelectionFor(world) || minecraft.thePlayer == null) return null;
+        Vec3 end = secondCorner();
+        return CaptureRegion.between(firstX, firstY, firstZ,
+            MathHelper.floor_double(end.xCoord), MathHelper.floor_double(end.yCoord), MathHelper.floor_double(end.zCoord));
     }
 
-    /** 第一角态（尚未锁定）才画实时跟随框。 */
+    /** 第二点始终位于视线前方，距离采用当前宿主触及距离，不依赖短射线是否命中方块。 */
+    private Vec3 secondCorner() {
+        Vec3 eye = minecraft.thePlayer.getPosition(1.0F);
+        Vec3 look = minecraft.thePlayer.getLookVec();
+        double reach = minecraft.playerController.getBlockReachDistance();
+        return Vec3.createVectorHelper(eye.xCoord + look.xCoord * reach,
+            eye.yCoord + look.yCoord * reach, eye.zCoord + look.zCoord * reach);
+    }
+
     public boolean hasLiveSelectionFor(WorldClient world) {
-        return selectionWorld != null && selectionWorld == world && !previewSession.isActive();
+        return selectionWorld != null && selectionWorld == world && draft == null;
     }
 
-    private static boolean isDown(int keyCode) {
-        return Keyboard.isKeyDown(keyCode);
-    }
-
-    private String axisLabel() {
-        return previewAxis.name();
-    }
-
-    private String endLabel() {
-        return previewPositiveEnd ? "+" : "-";
-    }
-
-    /** 微调轴：与人类习惯的 X→Y→Z 顺序一致。 */
-    private enum WheelAxis {
-        X, Y, Z;
-
-        WheelAxis next() {
-            return values()[(ordinal() + 1) % values().length];
-        }
-    }
-
-    /** 单键状态机：无选区 → 设第一角；已有第一角 → 进入预览；预览中 → 确认保存。 */
+    /** 两点选择完成只生成草稿；后续工具交互打开面板，捕获只能从面板显式发起。 */
     private void advanceCapture(WorldClient world) {
-        // 草稿推进不受后台队列影响：在跑的任务属于后台，与"现在再框一个"互不阻塞。
-        if (previewSession.isActive()) {
-            confirmPreview(world);
-            return;
-        }
-        if (selectionWorld == null) {
+        if (draft != null) {
+            openDraftPanel(world);
+        } else if (selectionWorld == null) {
             setFirstCorner(world);
-            return;
+        } else {
+            enterPreview(world);
         }
-        enterPreview(world);
     }
 
     /** 潜行 + 捕获键：取消预览或清除已设的第一角。 */
     private void cancelSelection() {
-        if (previewSession.isActive()) {
+        if (draft != null) {
             cancelPreview();
             return;
         }
@@ -578,15 +443,11 @@ public final class ClientBlueprintCaptureController {
     }
 
     public boolean hasPreviewFor(WorldClient world) {
-        return previewSession.isActive()
-            && world != null
-            && world.provider != null
-            && previewSession.getPreview().belongsTo(world, world.provider.dimensionId);
+        return draft != null && selectionWorld == world && world != null
+            && world.provider != null && selectionDimension == world.provider.dimensionId;
     }
 
-    public CaptureRegion getPreviewRegion() {
-        return previewSession.getPreview() == null ? null : previewSession.getPreview().getRegion();
-    }
+    public CaptureRegion getPreviewRegion() { return draft == null ? null : draft.getRegion(); }
 
     private void setFirstCorner(WorldClient world) {
         MovingObjectPosition hit = targetedBlock();
@@ -602,14 +463,12 @@ public final class ClientBlueprintCaptureController {
         firstX = hit.blockX;
         firstY = hit.blockY;
         firstZ = hit.blockZ;
-        previewSession.clear();
+        draft = null;
         notifyPlayer("qz_architect.capture.first_set", firstX, firstY, firstZ);
         captureHudState.set(HudContentModel.State.RUNNING);
         liveSizeX = -1;
         liveSizeY = -1;
         liveSizeZ = -1;
-        previewAxis = WheelAxis.Y;
-        previewPositiveEnd = true;
         refreshLiveSelection();
     }
 
@@ -624,21 +483,12 @@ public final class ClientBlueprintCaptureController {
             return;
         }
 
-        MovingObjectPosition hit = targetedBlock();
-        if (hit == null) {
-            notifyPlayer("qz_architect.capture.no_target");
-            return;
-        }
-
         try {
-            CaptureRegion region = CaptureRegion.between(
-                firstX,
-                firstY,
-                firstZ,
-                hit.blockX,
-                hit.blockY,
-                hit.blockZ);
-            previewSession.begin(new CapturePreview(world, world.provider.dimensionId, region));
+            CaptureRegion region = getLiveRegion(world);
+            if (region == null) return;
+            CaptureIdentity identity = CaptureIdentity.create();
+            draft = new CaptureDraft(nextDraftId++, selectionDimension, region,
+                BlueprintNameRules.defaultName(identity.displayTime), firstX, firstY, firstZ);
             notifyPlayer("qz_architect.capture.preview_ready", region.sizeX(), region.sizeY(), region.sizeZ());
             captureHudState.set(HudContentModel.State.RUNNING);
             refreshPreviewStatus();
@@ -657,54 +507,40 @@ public final class ClientBlueprintCaptureController {
     // decodePolicy 拒绝超限档案（BLUEPRINT_TOO_LARGE）。
 
 
-    private void confirmPreview(final WorldClient world) {
-        CapturePreview currentPreview = previewSession.getPreview();
-        if (currentPreview == null) {
+    private void openDraftPanel(WorldClient world) {
+        CaptureDraft selected = draft;
+        if (!isCurrentDraft(selected) || minecraft.currentScreen != null) return;
+        ProjectionRaycast query = ProjectionRaycast.capture(minecraft, 64.0);
+        if (!selected.hit(query.getRay(), query.getObstructionDistance())) {
+            notifyPlayer("qz_architect.capture.aim_draft");
             return;
         }
-        if (!currentPreview.belongsTo(world, world.provider.dimensionId)) {
-            clearSelection();
-            notifyPlayer("qz_architect.capture.world_changed");
-            return;
-        }
-        final CaptureRegion region = currentPreview.getRegion();
-        final int dimension = world.provider.dimensionId;
-        // 原点在确认这一刻就从草稿快照下来：命名期间玩家若改了选区，任务仍应指向原来的第一角。
-        final long originX = (long) firstX - region.minX();
-        final long originY = (long) firstY - region.minY();
-        final long originZ = (long) firstZ - region.minZ();
-
-        final CaptureIdentity identity = CaptureIdentity.create();
-        final String defaultName = BlueprintNameRules.defaultName(identity.displayTime);
-        if (hudFocusController != null) hudFocusController.beginOperation(OperationFocus.capture(0L));
-        captureHudState.set(HudContentModel.State.RUNNING);
-        setStatusKey("qz_architect.hud.saving");
-        ArchitectClientRuntime.post(new Runnable() {
-
-            @Override
-            public void run() {
-                if (closed || minecraft.currentScreen != null) {
-                    return;
-                }
-                minecraft.displayGuiScreen(new BlueprintNameScreen(
-                    null,
-                    defaultName,
-                    ClientFeedback.describe("qz_architect.name.use_default"),
-                    new BlueprintNameScreen.NameCallback() {
-
-                        @Override
-                        public void onConfirm(String name) {
-                            dispatchNamedCapture(world, region, dimension, identity, name, originX, originY, originZ);
-                        }
-
-                        @Override
-                        public void onSkip() {
-                            dispatchNamedCapture(world, region, dimension, identity, defaultName,
-                                originX, originY, originZ);
-                        }
-                    }));
+        ArchitectClientRuntime.post(() -> {
+            if (minecraft.currentScreen == null && isCurrentDraft(selected)) {
+                minecraft.displayGuiScreen(new CaptureDraftScreen(this, selected));
             }
         });
+    }
+
+    public boolean isCurrentDraft(CaptureDraft selected) {
+        return !closed && selected != null && selected == draft && hasPreviewFor(minecraft.theWorld);
+    }
+
+    public void updateDraft(CaptureDraft selected, CaptureRegion region, String name) {
+        if (!isCurrentDraft(selected)) return;
+        selected.update(region, name);
+        refreshPreviewStatus();
+    }
+
+    public void discardDraft(CaptureDraft selected) {
+        if (isCurrentDraft(selected)) cancelPreview();
+    }
+
+    public void startDraftCapture(CaptureDraft selected) {
+        if (!isCurrentDraft(selected)) return;
+        String name = BlueprintNameRules.validate(selected.getName());
+        dispatchNamedCapture(selectionWorld, selected.getRegion(), selectionDimension, CaptureIdentity.create(), name,
+            selected.originX(), selected.originY(), selected.originZ());
     }
 
     /** 多人服路径：客户端自己读世界并落盘；读世界仍在调用线程，分帧留待后续。 */
@@ -1005,27 +841,25 @@ public final class ClientBlueprintCaptureController {
         long originY,
         long originZ) {
         if (closed) return;
-        CapturePreview preview = previewSession.getPreview();
+        CaptureDraft preview = draft;
         if (preview == null
             || world == null
             || minecraft.theWorld != world
             || world.provider == null
             || world.provider.dimensionId != dimension
-            || !preview.belongsTo(world, dimension)) {
+            || selectionWorld != world || selectionDimension != dimension) {
             clearSelection();
             notifyPlayer("qz_architect.capture.world_changed");
             return;
         }
         if (captureQueue.size() >= MAX_QUEUED_TASKS) {
-            // 拒绝后不留下"看起来还在保存"的预览：状态必须与事实一致。
-            previewSession.cancel();
-            clearSelection();
+            // 受理失败保留草稿，玩家稍后可重新打开面板提交。
+            refreshPreviewStatus();
             notifyPlayer("qz_architect.capture.queue_full");
             return;
         }
         CaptureTask task = new CaptureTask(
             nextTaskId++, name, identity, region, dimension, world, originX, originY, originZ);
-        previewSession.confirm();
         clearSelection();
         captureQueue.addLast(task);
         bumpTaskRevision();
@@ -1221,8 +1055,7 @@ public final class ClientBlueprintCaptureController {
             hudFocusController.finishOperation(OperationFocus.capture(0L));
         }
         selectionWorld = null;
-        previewSession.clear();
-        previewWheel.reset();
+        draft = null;
         liveSizeX = -1;
         liveSizeY = -1;
         liveSizeZ = -1;
@@ -1361,9 +1194,8 @@ public final class ClientBlueprintCaptureController {
      * <p>{@code origin*} 在确认时按第一角换算好，不能等到执行时再读 {@code firstX/Y/Z}——
      * 那时玩家可能已经在框下一个选区，草稿字段已被改写。</p>
      *
-     * <p>原点语义（2026-09-17 裁定）：第一角是捕获者亲手指定的意图锚点，另一角只是拉出的范围；
-     * {@link CaptureRegion#between} 对两角取 min/max 归一化后，第一角的局部坐标恒为
-     * {@code first − min ∈ [0, size)}，反向拉出也落在 AABB 的某个角上，因此不需要夹取。</p>
+     * <p>原点保留第一角的意图；面板把范围移走后，使用第一角在最终范围内的最近位置。
+     * 原点在受理时冻结，不读取后续草稿。</p>
      */
     private static final class CaptureTask {
 
