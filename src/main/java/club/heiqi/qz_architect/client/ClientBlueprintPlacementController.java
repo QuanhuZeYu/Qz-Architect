@@ -95,6 +95,8 @@ public final class ClientBlueprintPlacementController {
     private final ProjectionProgressState progressState = new ProjectionProgressState();
     /** 持久投影观察镜像；不随临时蓝图编辑 session 清除。 */
     private final ProjectionObservationClient observationClient = new ProjectionObservationClient();
+    private final club.heiqi.qz_architect.client.placement.ProjectionBlueprintSources projectionBlueprintSources =
+        new club.heiqi.qz_architect.client.placement.ProjectionBlueprintSources();
     private final club.heiqi.qz_architect.client.ui.ClientState<String> buildProgressLine =
         club.heiqi.qz_architect.client.ui.ClientState.create("");
     private final club.heiqi.qz_architect.client.ui.ClientState<String> buildProgressStage =
@@ -216,9 +218,16 @@ public final class ClientBlueprintPlacementController {
         clearMoveSession();
         clearSession();
         observationClient.reset();
+        projectionBlueprintSources.clear();
         FMLCommonHandler.instance().bus().unregister(this);
         MinecraftForge.EVENT_BUS.unregister(this);
     }
+
+    public club.heiqi.qz_architect.client.placement.ProjectionBlueprintSources getProjectionBlueprintSources() {
+        return projectionBlueprintSources;
+    }
+
+    public BlueprintFileLoader getBlueprintFileLoader() { return fileLoader; }
 
     public void openBrowser() {
         if (!canStartPlacement()) {
@@ -1292,6 +1301,8 @@ public final class ClientBlueprintPlacementController {
                 currentProjectionId = 0L;
                 selectProjection(receipt.getProjectionId());
                 lastFailureDetail = ResultDetail.none();
+                // 编辑权已移交；原始内容转给独立可视责任，不能随 clearSession 一起丢弃。
+                projectionBlueprintSources.remember(session.getSourceBlueprint(), session.getBlueprintDigest());
                 session.endSubmit();
                 notifyFeedback(
                     false,
@@ -1383,6 +1394,7 @@ public final class ClientBlueprintPlacementController {
             currentProjectionId = 0L;
             hudFocusController.invalidateProjection(invalidatedProjection);
             observationClient.reset();
+            projectionBlueprintSources.clear();
             refreshBuildProgressLine();
             return;
         }
@@ -1393,6 +1405,7 @@ public final class ClientBlueprintPlacementController {
             currentProjectionId = 0L;
             hudFocusController.invalidateProjection(invalidatedProjection);
             observationClient.reset();
+            projectionBlueprintSources.clear();
         }
         // **先采纳、再改任何 UI 缓存与操作目标**：状态类会拒绝迟到的旧清单，而当前目标与 select 目标
         // 都只能建立在"这份清单被采纳"之后。否则一份被拒的旧空清单会在被拒之前就把目标清零——
@@ -1683,6 +1696,7 @@ public final class ClientBlueprintPlacementController {
             finishBuildOperation();
             hudFocusController.invalidateProjection(invalidatedProjection);
             observationClient.reset();
+            projectionBlueprintSources.clear();
             progressWorld = null;
             setIfChanged(buildProgressStage, "");
             setIfChanged(buildProgressLine, "");

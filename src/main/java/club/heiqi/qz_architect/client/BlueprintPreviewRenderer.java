@@ -13,6 +13,7 @@ import club.heiqi.qz_architect.blueprint.model.StateValue;
 import club.heiqi.qz_architect.client.placement.ClientPlacementSession;
 import club.heiqi.qz_architect.client.placement.PlacementGhostPreview;
 import club.heiqi.qz_architect.client.placement.ProjectionMarkerPreview;
+import club.heiqi.qz_architect.client.placement.ProjectionGhostPreviews;
 import club.heiqi.qz_architect.client.placement.ProjectionObservationClient;
 import club.heiqi.qz_architect.client.placement.ProjectionTargetView;
 import club.heiqi.qz_architect.blueprint.ghost.TargetRenderState;
@@ -87,6 +88,7 @@ public final class BlueprintPreviewRenderer {
     private final ClientBlueprintCaptureController controller;
     private final ClientBlueprintPlacementController placementController;
     private PlacementGhostPreview ghostPreview;
+    private final ProjectionGhostPreviews projectionPreviews;
     private ClientPlacementSession failedGhostSession;
     private Blueprint failedGhostBlueprint;
     private PlacementGhostShader ghostShader;
@@ -97,6 +99,8 @@ public final class BlueprintPreviewRenderer {
         ClientBlueprintPlacementController placementController) {
         this.controller = Objects.requireNonNull(controller, "controller");
         this.placementController = Objects.requireNonNull(placementController, "placementController");
+        projectionPreviews = new ProjectionGhostPreviews(placementController.getProjectionBlueprintSources(),
+            placementController.getBlueprintFileLoader());
     }
 
     public void register() {
@@ -108,6 +112,7 @@ public final class BlueprintPreviewRenderer {
         MinecraftForge.EVENT_BUS.unregister(this);
         FMLCommonHandler.instance().bus().unregister(this);
         releaseProjectionMarkers();
+        projectionPreviews.release();
         disposeGhostShader();
         if (ghostPreview != null) {
             ghostPreview.dispose();
@@ -124,6 +129,9 @@ public final class BlueprintPreviewRenderer {
         placementController.getProjectionObservationClient().drain(64);
         WorldClient world = minecraft == null ? null : minecraft.theWorld;
         if (world != markerWorld) resetProjectionMarkers(world);
+        projectionPreviews.update(minecraft, placementController.getProjectionObservationClient().visibleViews(),
+            placementController.getProjectionObservationClient().selectedProjectionId());
+        projectionPreviews.scan(world, System.nanoTime() + GHOST_SCAN_BUDGET_NANOS);
         if (minecraft == null || minecraft.theWorld == null
             || !placementController.hasPreviewFor(minecraft.theWorld)) {
             scanSession = null;
@@ -154,6 +162,7 @@ public final class BlueprintPreviewRenderer {
     public void onTextureStitchPre(TextureStitchEvent.Pre event) {
         if (isBlockAtlas(event.map)) {
             if (ghostPreview != null) ghostPreview.invalidateModels();
+            projectionPreviews.invalidateModels();
             disposeGhostShader();
             resetProjectionMarkers(markerWorld);
         }
@@ -164,6 +173,7 @@ public final class BlueprintPreviewRenderer {
         if (isBlockAtlas(event.map) && ghostPreview != null) {
             ghostPreview.invalidateModels();
         }
+        if (isBlockAtlas(event.map)) projectionPreviews.invalidateModels();
     }
 
     @SubscribeEvent
@@ -208,6 +218,8 @@ public final class BlueprintPreviewRenderer {
         }
         // 已放置投影的框与"当前会话"无关：提交成功后会话就结束了，而投影留在世界里。
         // 不画的话，玩家唯一的成功凭据就是聊天栏那一句回执。
+        projectionPreviews.render(RenderManager.renderPosX, RenderManager.renderPosY, RenderManager.renderPosZ,
+            blockAtlasTexture(minecraft), System.nanoTime() + GHOST_COMPILE_BUDGET_NANOS, renderedModels);
         renderProjectionBoxes(minecraft);
         renderProjectionMarkers(minecraft);
     }
@@ -275,7 +287,9 @@ public final class BlueprintPreviewRenderer {
                     markerPreviews.add(marker);
                 }
                 marker.frame = frame;
-                marker.preview.advance(renderedModels, deadline);
+                PlacementGhostPreview models = renderedModels != null
+                    && renderedModels.getAuthoritativeTargetView() == target ? renderedModels : projectionPreviews.modelFor(target);
+                marker.preview.advance(models, deadline);
                 marker.preview.render(RenderManager.renderPosX, RenderManager.renderPosY, RenderManager.renderPosZ);
             }
             projectionMarkerViewCursor = (start + 1) % views.size();
@@ -378,7 +392,7 @@ public final class BlueprintPreviewRenderer {
             preview.setAuthoritativeTargetView(targetView);
             authoritativeViewRevision = targetView.getRevision();
         } else if (authoritativeViewRevision != targetView.getRevision()) {
-            preview.invalidateModels();
+            preview.syncAuthoritativeChanges();
             authoritativeViewRevision = targetView.getRevision();
         }
     }

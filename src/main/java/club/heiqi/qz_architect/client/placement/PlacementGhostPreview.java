@@ -6,6 +6,7 @@ import java.util.ArrayDeque;
 import java.util.BitSet;
 import java.util.Arrays;
 import java.util.Queue;
+import java.util.Objects;
 
 import club.heiqi.qz_architect.QzArchitect;
 import club.heiqi.qz_architect.blueprint.ghost.CellGhostMeshCompiler;
@@ -29,7 +30,7 @@ import net.minecraft.client.multiplayer.WorldClient;
 import net.minecraft.world.chunk.Chunk;
 
 /**
- * 持有一个 placement 会话的 cell mesh、冲突扫描和 GPU generation。
+ * 持有一份只读预览来源的 cell mesh、冲突扫描和 GPU generation。
  *
  * <p><b>作用域裁剪</b>：会话的层规格（{@link PlacementScope}）是「服务端实际会遍历与写入的范围」，
  * 因此扫描、可表达性判定、冲突读数与渲染都必须落在同一个域内——域外 cell 不扫描、不编译、不渲染，
@@ -39,7 +40,7 @@ import net.minecraft.world.chunk.Chunk;
 @SideOnly(Side.CLIENT)
 public final class PlacementGhostPreview {
 
-    private final ClientPlacementSession session;
+    private final GhostPreviewSource source;
     private final Blueprint blueprint;
     private final BlueprintHeader header;
     private final CellGhostMeshCompiler compiler;
@@ -59,6 +60,11 @@ public final class PlacementGhostPreview {
     private final int[] unknownCounts;
     private final BitSet reportedScanFailures;
     private final Queue<Integer> conflictQueue = new ArrayDeque<Integer>();
+    /** 仅登记已有首次编译结果的 cell；去重位与队列均受 header 的 cell 数量约束。 */
+    private final Queue<Integer> modelQueue = new ArrayDeque<Integer>();
+    private final BitSet modelQueued = new BitSet();
+    private long authoritativeRevision;
+    private boolean dirtyModelTurn = true;
     private ScopedCellRanges ranges;
     private long modelGeneration = 1L;
     /** 标记抑制只随实际可绘模型变化失效，不以每帧重新扫描代替信号。 */
@@ -75,12 +81,16 @@ public final class PlacementGhostPreview {
     private boolean conflictTurn = true;
 
     public PlacementGhostPreview(ClientPlacementSession session) {
-        this.session = session;
-        resolver = ClientGhostModels.resolvers(session.stateAdapter);
-        blueprint = session.getBlueprint();
+        this((GhostPreviewSource) session);
+    }
+
+    public PlacementGhostPreview(GhostPreviewSource source) {
+        this.source = Objects.requireNonNull(source, "source");
+        resolver = ClientGhostModels.resolvers(source.getRules());
+        blueprint = source.getBlueprint();
         header = blueprint.getHeader();
         compiler = new CellGhostMeshCompiler(blueprint);
-        ranges = ScopedCellRanges.of(session.scope(), header);
+        ranges = ScopedCellRanges.of(source.scope(), header);
         int count = Math.toIntExact(header.getCellCount());
         modeledPositions = new BitSet[count];
         backend = new DirectGlGhostBackend(count);
@@ -92,7 +102,7 @@ public final class PlacementGhostPreview {
         occupiedCounts = new int[count];
         unknownCounts = new int[count];
         reportedScanFailures = new BitSet(count);
-        RegionBounds bounds = session.getBounds();
+        RegionBounds bounds = source.getBounds();
         originX = bounds.minX();
         originY = bounds.minY();
         originZ = bounds.minZ();
@@ -100,12 +110,12 @@ public final class PlacementGhostPreview {
     }
 
     public boolean belongsTo(ClientPlacementSession candidate) {
-        return session == candidate && blueprint == candidate.getBlueprint();
+        return candidate != null && source == candidate && blueprint == candidate.getBlueprint();
     }
 
     public void setAuthoritativeTargetView(ProjectionTargetView view) {
-        if (view != null && !session.acceptsProjectionTarget(view)) {
-            throw new IllegalArgumentException("Target view does not cover the placement session");
+        if (view != null && !source.acceptsProjectionTarget(view)) {
+            throw new IllegalArgumentException("Target view does not belong to the ghost preview source");
         }
         if (authoritativeView == view) { return; }
         authoritativeView = view;
@@ -116,11 +126,65 @@ public final class PlacementGhostPreview {
         conflictQueue.clear();
         reportedScanFailures.clear();
         totalUnsupported = 0;
+        Arrays.fill(unsupportedCounts, 0);
         for (int cell = 0; cell < conflictQueued.length; cell++) {
             conflictDirty[cell] = false;
             conflictQueued[cell] = false;
         }
         initializeUnknown();
+    }
+
+    /**
+     * 普通观察 delta 只重编受影响 cell，保留首次顺序进度和当前 GPU generation。
+     * dirtyCells 只读克隆；marker 继续独占 pollDirtyCell，不在这里消费它的工作。
+     */
+    public void syncAuthoritativeChanges() {
+        syncOrigin();
+        syncScope();
+        if (authoritativeView == null || authoritativeView.isReleased()) return;
+        long revision = authoritativeView.getRevision();
+        if (revision == authoritativeRevision) return;
+        if (nextModelCell > 0) {
+            BitSet dirty = authoritativeView.dirtyCells();
+            if (dirty.isEmpty()) {
+                // marker 已消费过 dirty 时仍有修复通道，只重编已初编 cell，不重启全域。
+                for (int cell = 0; cell < nextModelCell; cell++) markModelDirty(cell);
+            } else {
+                for (int index = dirty.nextSetBit(0); index >= 0; index = dirty.nextSetBit(index + 1)) {
+                    long x = (long) authoritativeView.worldX(index) - originX;
+                    long y = (long) authoritativeView.worldY(index) - originY;
+                    long z = (long) authoritativeView.worldZ(index) - originZ;
+                    markModelNeighborhood(x, y, z);
+                }
+            }
+        }
+        // 未初编 cell 会在自己的顺序位置直接读取最新 mask，无需重复排队。
+        authoritativeRevision = revision;
+    }
+
+    private void markModelNeighborhood(long x, long y, long z) {
+        if (x < 0L || y < 0L || z < 0L
+            || x >= header.getSizeX() || y >= header.getSizeY() || z >= header.getSizeZ()) return;
+        long minX = Math.max(0L, x - 1L) / CubicCell.EDGE;
+        long minY = Math.max(0L, y - 1L) / CubicCell.EDGE;
+        long minZ = Math.max(0L, z - 1L) / CubicCell.EDGE;
+        long maxX = Math.min(header.getSizeX() - 1L, x + 1L) / CubicCell.EDGE;
+        long maxY = Math.min(header.getSizeY() - 1L, y + 1L) / CubicCell.EDGE;
+        long maxZ = Math.min(header.getSizeZ() - 1L, z + 1L) / CubicCell.EDGE;
+        for (long cy = minY; cy <= maxY; cy++) {
+            for (long cz = minZ; cz <= maxZ; cz++) {
+                for (long cx = minX; cx <= maxX; cx++) {
+                    markModelDirty((int) ((cy * header.getCellCountZ() + cz) * header.getCellCountX() + cx));
+                }
+            }
+        }
+    }
+
+    private void markModelDirty(int cell) {
+        if (cell >= nextModelCell || modeledPositions[cell] == null || ranges.range(cell) == null
+            || modelQueued.get(cell)) return;
+        modelQueued.set(cell);
+        modelQueue.add(Integer.valueOf(cell));
     }
 
     public ProjectionTargetView getAuthoritativeTargetView() {
@@ -133,21 +197,33 @@ public final class PlacementGhostPreview {
 
     /** 模型尚未编译到的 MISSING 格仍由 renderer 以 marker 保持可见。 */
     public boolean hasCompiledModelAt(int worldX, int worldY, int worldZ) {
+        return compiledModelPresenceAt(worldX, worldY, worldZ) > 0;
+    }
+
+    /** 已成功编译但该位置没有模型时需要位置标记；是否为 MISSING 由调用方判断。 */
+    public boolean needsPositionMarkerAt(int worldX, int worldY, int worldZ) {
+        return compiledModelPresenceAt(worldX, worldY, worldZ) == 0;
+    }
+
+    /** -1 表示尚无可用编译结果，0 表示无模型，1 表示已有模型。 */
+    private int compiledModelPresenceAt(int worldX, int worldY, int worldZ) {
         long localX = (long) worldX - originX;
         long localY = (long) worldY - originY;
         long localZ = (long) worldZ - originZ;
         if (localX < 0L || localY < 0L || localZ < 0L
             || localX >= header.getSizeX() || localY >= header.getSizeY() || localZ >= header.getSizeZ()) {
-            return false;
+            return -1;
         }
         int cellX = (int) (localX / CubicCell.EDGE);
         int cellY = (int) (localY / CubicCell.EDGE);
         int cellZ = (int) (localZ / CubicCell.EDGE);
         int cell = (int) ((cellY * header.getCellCountZ() + cellZ) * header.getCellCountX() + cellX);
+        if (cell >= nextModelCell || ranges.range(cell) == null || modeledPositions[cell] == null) {
+            return -1;
+        }
         int localIndex = CubicCell.localIndex((int) (localX % CubicCell.EDGE),
             (int) (localY % CubicCell.EDGE), (int) (localZ % CubicCell.EDGE));
-        return cell < nextModelCell && ranges.range(cell) != null && modeledPositions[cell] != null
-            && modeledPositions[cell].get(localIndex);
+        return modeledPositions[cell].get(localIndex) ? 1 : 0;
     }
 
     public void scanNextCell(WorldClient world) {
@@ -255,25 +331,49 @@ public final class PlacementGhostPreview {
         while (nextModelCell < occupied.length && ranges.range(nextModelCell) == null) {
             nextModelCell++;
         }
+        if (dirtyModelTurn && compileQueuedModel()) {
+            dirtyModelTurn = false;
+            conflictTurn = true;
+            return true;
+        }
         if (nextModelCell < occupied.length) {
-            int cell = nextModelCell++;
-            CellRange range = ranges.range(cell);
-            BitSet authoritativeModelMask = authoritativeView == null
-                ? null : missingModelMask(cell, range);
-            Result result = authoritativeModelMask == null
-                ? compiler.compile(cell, resolver, range)
-                : compiler.compile(cell, resolver, range, authoritativeModelMask);
-            GhostMesh diagnostic = VoxelSurfaceMesher.mesh(result.getUnsupported(), result.getRange(), 0xFF26D9, 1.0F);
-            backend.compileModel(cell, result.getMesh(), diagnostic, modelGeneration);
-            modeledPositions[cell] = result.getModeledPositions();
-            bumpGeometryRevision();
-            totalUnsupported -= unsupportedCounts[cell];
-            unsupportedCounts[cell] = result.getUnsupportedCount();
-            totalUnsupported += unsupportedCounts[cell];
+            compileModel(nextModelCell);
+            nextModelCell++;
+            dirtyModelTurn = true;
+            conflictTurn = true;
+            return true;
+        }
+        if (compileQueuedModel()) {
+            dirtyModelTurn = false;
             conflictTurn = true;
             return true;
         }
         return compileQueuedConflict();
+    }
+
+    private void compileModel(int cell) {
+        CellRange range = ranges.range(cell);
+        BitSet authoritativeModelMask = authoritativeView == null ? null : missingModelMask(cell, range);
+        Result result = authoritativeModelMask == null
+            ? compiler.compile(cell, resolver, range)
+            : compiler.compile(cell, resolver, range, authoritativeModelMask);
+        GhostMesh diagnostic = VoxelSurfaceMesher.mesh(result.getUnsupported(), result.getRange(), 0xFF26D9, 1.0F);
+        backend.compileModel(cell, result.getMesh(), diagnostic, modelGeneration);
+        modeledPositions[cell] = result.getModeledPositions();
+        bumpGeometryRevision();
+        totalUnsupported -= unsupportedCounts[cell];
+        unsupportedCounts[cell] = result.getUnsupportedCount();
+        totalUnsupported += unsupportedCounts[cell];
+    }
+
+    private boolean compileQueuedModel() {
+        Integer queued = modelQueue.peek();
+        if (queued == null) return false;
+        // 新列表成功后才解除 dirty，失败保留队首责任与旧可绘模型。
+        compileModel(queued.intValue());
+        modelQueue.remove();
+        modelQueued.clear(queued.intValue());
+        return true;
     }
 
     public void render(double renderX, double renderY, double renderZ, int atlasTexture) {
@@ -284,7 +384,7 @@ public final class PlacementGhostPreview {
         syncOrigin();
         syncScope();
         backend.render(header, originX, originY, originZ, renderX, renderY, renderZ,
-            atlasTexture, session.isForce(), context, modelGeneration, conflictGeneration);
+            atlasTexture, source.isForce(), context, modelGeneration, conflictGeneration);
     }
 
     public void invalidateModels() {
@@ -294,11 +394,17 @@ public final class PlacementGhostPreview {
             modelGeneration = 1L;
         }
         nextModelCell = 0;
+        modelQueue.clear();
+        modelQueued.clear();
+        dirtyModelTurn = true;
+        authoritativeRevision = authoritativeView == null ? 0L : authoritativeView.getRevision();
         Arrays.fill(modeledPositions, null);
     }
 
     public void dispose() {
         nextModelCell = 0;
+        modelQueue.clear();
+        modelQueued.clear();
         Arrays.fill(modeledPositions, null);
         bumpGeometryRevision();
         backend.dispose();
@@ -362,12 +468,13 @@ public final class PlacementGhostPreview {
         backend.compileConflict(
             cell,
             VoxelSurfaceMesher.mesh(occupiedMask, range, 0xFFFFFF, 1.0F),
-            VoxelSurfaceMesher.mesh(unknownMask, range, 0xFFFFFF, 1.0F),
+            // 权威待确认/内容提示统一走 ProjectionMarkerPreview，不能再由旧 UNKNOWN 层画成整格冲突框。
+            VoxelSurfaceMesher.mesh(authoritativeView == null ? unknownMask : new BitSet(), range, 0xFFFFFF, 1.0F),
             conflictGeneration);
     }
 
     private void syncOrigin() {
-        RegionBounds bounds = session.getBounds();
+        RegionBounds bounds = source.getBounds();
         if (originX == bounds.minX() && originY == bounds.minY() && originZ == bounds.minZ()) {
             return;
         }
@@ -399,7 +506,7 @@ public final class PlacementGhostPreview {
      * 排除的层）。</p>
      */
     private void syncScope() {
-        PlacementScope next = session.scope();
+        PlacementScope next = source.scope();
         if (next.equals(ranges.getScope())) {
             return;
         }

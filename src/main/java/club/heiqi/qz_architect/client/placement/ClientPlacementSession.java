@@ -19,7 +19,7 @@ import club.heiqi.qz_architect.integration.minecraft.MinecraftContributions;
 import club.heiqi.qz_architect.integration.minecraft.TransformedBlueprintMaterializer;
 
 /** Client-only transient origin, force and camera state for one already decoded blueprint. */
-public final class ClientPlacementSession {
+public final class ClientPlacementSession implements GhostPreviewSource {
 
     public static final float CAMERA_STEP_DEGREES = 5.0F;
     private static final float MAX_PITCH_OFFSET = 85.0F;
@@ -84,6 +84,20 @@ public final class ClientPlacementSession {
 
     public Blueprint getBlueprint() {
         return previewBlueprint;
+    }
+
+    @Override
+    public MinecraftContentRules getRules() {
+        return stateAdapter;
+    }
+
+    /** 原始定义由来源仓持有；不从已变换预览反推，也不复制 QZBP 重算身份。 */
+    public Blueprint getSourceBlueprint() {
+        return loadedBlueprint.getBlueprint();
+    }
+
+    public String getBlueprintDigest() {
+        return blueprintDigest;
     }
 
     public String getFileName() {

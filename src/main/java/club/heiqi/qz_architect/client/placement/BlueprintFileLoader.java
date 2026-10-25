@@ -58,6 +58,17 @@ public final class BlueprintFileLoader {
     }
 
     public Listing list() throws IOException {
+        return list(true, Long.MAX_VALUE);
+    }
+
+    /** 来源检索只列文件元数据；超限文件不入候选集，所有候选均不打开 QZBP 头部。 */
+    public Listing listForSourceRead(long maximumBytes) throws IOException {
+        if (maximumBytes < 0L) throw new IllegalArgumentException("Source byte limit must not be negative");
+        return list(false, maximumBytes);
+    }
+
+    private Listing list(boolean readHeaders, long maximumBytes) throws IOException {
+        checkSourceReadCancellation(readHeaders);
         if (!Files.exists(directory, LinkOption.NOFOLLOW_LINKS)) {
             return new Listing(
                 Collections.<Entry>emptyList(),
@@ -74,13 +85,14 @@ public final class BlueprintFileLoader {
         }
 
         List<Entry> entries = new ArrayList<Entry>();
-        collectInto(entries, directory);
+        collectInto(entries, directory, readHeaders, maximumBytes);
         // 一层分组：只下探「真实的一层子目录」——符号链接与 Windows junction 都不算（见
         // BlueprintPaths#isRealGroup），也不再更深：分组刻意不做嵌套。
         List<String> unreadableGroups = new ArrayList<String>();
         List<String> skippedGroups = new ArrayList<String>();
         try (DirectoryStream<Path> groups = Files.newDirectoryStream(directory)) {
             for (Path group : groups) {
+                checkSourceReadCancellation(readHeaders);
                 // 「看起来是不是一个分组」三种判据任一成立即算：真实目录（NOFOLLOW 为真）、跟随
                 // 链接后是目录、以及本身就是链接。这样符号链接、junction 与<b>悬空</b>的重解析点都会
                 // 进 skippedGroups，而不是像普通文件那样被默默忽略——把分组用 junction 放到别的盘、
@@ -94,9 +106,10 @@ public final class BlueprintFileLoader {
                     skippedGroups.add(nameOf(group));
                     continue;
                 }
-                collectGroup(entries, group, unreadableGroups);
+                collectGroup(entries, group, unreadableGroups, readHeaders, maximumBytes);
             }
         }
+        checkSourceReadCancellation(readHeaders);
         Collections.sort(entries, ENTRY_ORDER);
         // 两类名单排序后再交出：枚举顺序 JDK 未定义，而界面只列前几个名字——不排序的话，同一状态
         // 两次刷新可能报出不同的名字。
@@ -181,9 +194,10 @@ public final class BlueprintFileLoader {
      * 的 I/O 错误抛的是它，而它继承 {@code ConcurrentModificationException}、是 RuntimeException，
      * 只 catch {@code IOException} 接不住——那正好是本方法要挡的那一类。</p>
      */
-    private void collectGroup(List<Entry> entries, Path group, List<String> unreadableGroups) {
+    private void collectGroup(List<Entry> entries, Path group, List<String> unreadableGroups,
+        boolean readHeaders, long maximumBytes) {
         try {
-            collectInto(entries, group);
+            collectInto(entries, group, readHeaders, maximumBytes);
         } catch (IOException | DirectoryIteratorException failure) {
             unreadableGroups.add(nameOf(group));
             QzArchitect.LOG.warn("Skipping unreadable blueprint group: {}", group, failure);
@@ -201,9 +215,10 @@ public final class BlueprintFileLoader {
      * <p>候选必须落在允许范围内（见 {@link BlueprintPaths}）：一层分组由 {@link #list()} 单独下探，
      * 这里只管「某目录直属的普通文件」，符号链接与非普通文件跳过。</p>
      */
-    private void collectInto(List<Entry> entries, Path parent) throws IOException {
+    private void collectInto(List<Entry> entries, Path parent, boolean readHeaders, long maximumBytes) throws IOException {
         try (DirectoryStream<Path> stream = Files.newDirectoryStream(parent, "*.qzbp")) {
             for (Path candidate : stream) {
+                checkSourceReadCancellation(readHeaders);
                 Path normalized = candidate.toAbsolutePath().normalize();
                 if (!BlueprintPaths.isInside(directory, normalized)
                     || Files.isSymbolicLink(normalized)
@@ -212,13 +227,20 @@ public final class BlueprintFileLoader {
                 }
                 BasicFileAttributes attributes = Files.readAttributes(
                     normalized, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+                if (!readHeaders && (attributes.size() <= 0L || attributes.size() > maximumBytes)) continue;
                 entries.add(new Entry(
                     normalized,
                     attributes.size(),
                     attributes.lastModifiedTime().toMillis(),
                     BlueprintPaths.groupOf(directory, normalized),
-                    readHeaderOrNull(normalized)));
+                    readHeaders ? readHeaderOrNull(normalized) : null));
             }
+        }
+    }
+
+    private static void checkSourceReadCancellation(boolean readHeaders) {
+        if (!readHeaders && Thread.currentThread().isInterrupted()) {
+            throw new java.util.concurrent.CancellationException("Projection source listing cancelled");
         }
     }
 
@@ -405,7 +427,7 @@ public final class BlueprintFileLoader {
         }
 
         /**
-         * 头部快照（含显示名与 {@code sizeX/Y/Z}）；头部读取失败时为 {@code null}。
+         * 头部快照（含显示名与 {@code sizeX/Y/Z}）；头部读取失败或仅列来源元数据时为 {@code null}。
          *
          * <p>为 null 时 UI 必须回退「文件名 + 未知尺寸」，不得把 null 当成空蓝图。</p>
          */

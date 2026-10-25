@@ -40,9 +40,9 @@ public final class ProjectionMarkerPreview {
     private final int sizeZ;
     private final int cellsX;
     private final int cellsZ;
+    private int compileCursor;
     private PlacementGhostPreview renderedModels;
     private long geometryRevision;
-    private int compileCursor;
     private boolean released;
 
     public ProjectionMarkerPreview(ProjectionTargetView target) {
@@ -90,13 +90,7 @@ public final class ProjectionMarkerPreview {
             return;
         }
         if (backend == null) return;
-        PlacementGhostPreview nextModels = models != null && models.getAuthoritativeTargetView() == target ? models : null;
-        long nextRevision = nextModels == null ? 0L : nextModels.getGeometryRevision();
-        if (renderedModels != nextModels || geometryRevision != nextRevision) {
-            renderedModels = nextModels;
-            geometryRevision = nextRevision;
-            dirtyMeshes.set(0, meshCount);
-        }
+        syncModels(models);
         long now = System.nanoTime();
         if (now - deadlineNanos >= 0L) return;
         long mappingDeadline = now + (deadlineNanos - now) / 2L;
@@ -113,6 +107,16 @@ public final class ProjectionMarkerPreview {
             backend.compileMarkers(cell, mesh(cell), GENERATION);
             dirtyMeshes.clear(cell);
             compileCursor = cell + 1 == meshCount ? 0 : cell + 1;
+        }
+    }
+
+    private void syncModels(PlacementGhostPreview models) {
+        PlacementGhostPreview nextModels = models != null && models.getAuthoritativeTargetView() == target ? models : null;
+        long nextRevision = nextModels == null ? 0L : nextModels.getGeometryRevision();
+        if (nextModels != renderedModels || geometryRevision != nextRevision) {
+            renderedModels = nextModels;
+            geometryRevision = nextRevision;
+            dirtyMeshes.set(0, meshCount);
         }
     }
 
@@ -153,13 +157,16 @@ public final class ProjectionMarkerPreview {
                 for (int x = 0; x < width; x++) {
                     int index = ((minY + y) * sizeZ + minZ + z) * sizeX + minX + x;
                     TargetRenderState state = target.stateAt(index);
-                    if (state == TargetRenderState.SATISFIED || state == TargetRenderState.IGNORED) continue;
-                    if (state == TargetRenderState.MISSING && renderedModels != null
-                        && renderedModels.getAuthoritativeTargetView() == target
-                        && renderedModels.hasCompiledModelAt(target.worldX(index), target.worldY(index), target.worldZ(index))) {
-                        continue;
+                    // MISSING 是应显示模型的待建目标，不是“无法放置”；等待模型也不能画成整片橙框。
+                    if (state == TargetRenderState.UNSUPPORTED) {
+                        box(mesh, x, y, z, PlacementScanContext.tintOf(state));
+                    } else if (state == TargetRenderState.CONTENT_PENDING || state == TargetRenderState.UNOBSERVED
+                        || state == TargetRenderState.MISSING && renderedModels != null
+                        && renderedModels.needsPositionMarkerAt(target.worldX(index), target.worldY(index), target.worldZ(index))) {
+                        float[] color = PlacementScanContext.tintOf(state);
+                        edge(mesh, x + 0.35F, y + 0.35F, z + 0.5F, x + 0.65F, y + 0.65F, z + 0.5F, color);
+                        edge(mesh, x + 0.35F, y + 0.65F, z + 0.5F, x + 0.65F, y + 0.35F, z + 0.5F, color);
                     }
-                    box(mesh, x, y, z, PlacementScanContext.tintOf(state));
                 }
             }
         }

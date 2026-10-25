@@ -255,6 +255,7 @@ public final class QzArchitectClientConfig {
     public static int blueprintOutlineWidth() { return snapshot().blueprintOutlineWidth; }
     public static float blueprintHologramOpacity() { return snapshot().blueprintHologramOpacity; }
     public static int projectionMarkerDetailCells() { return snapshot().projectionMarkerDetailCells; }
+    public static int projectionModelCells() { return snapshot().projectionModelCells; }
     public static boolean showCaptureHud() { return snapshot().showCaptureHud; }
     public static boolean showToasts() { return snapshot().showToasts; }
     public static boolean welcomeShown() { return welcomeShownThisSession || snapshot().welcomeShown; }
@@ -360,6 +361,7 @@ public final class QzArchitectClientConfig {
         final int blueprintOutlineWidth;
         final float blueprintHologramOpacity;
         final int projectionMarkerDetailCells;
+        final int projectionModelCells;
         final boolean showCaptureHud;
         final boolean showToasts;
         final boolean welcomeShown;
@@ -375,6 +377,7 @@ public final class QzArchitectClientConfig {
             blueprintOutlineWidth = intOrDefault(document, QzArchitectClientConfigSchema.BLUEPRINT_OUTLINE_WIDTH_KEY);
             blueprintHologramOpacity = intOrDefault(document, QzArchitectClientConfigSchema.BLUEPRINT_HOLOGRAM_OPACITY_KEY) / 100.0F;
             projectionMarkerDetailCells = intOrDefault(document, QzArchitectClientConfigSchema.PROJECTION_MARKER_DETAIL_CELLS_KEY);
+            projectionModelCells = intOrDefault(document, QzArchitectClientConfigSchema.PROJECTION_MODEL_CELLS_KEY);
             showCaptureHud = document.get(QzArchitectClientConfigSchema.SHOW_CAPTURE_HUD_KEY).booleanValue();
             showToasts = document.get(QzArchitectClientConfigSchema.SHOW_TOASTS_KEY).booleanValue();
             welcomeShown = document.get(QzArchitectClientConfigSchema.WELCOME_SHOWN_KEY).booleanValue();
