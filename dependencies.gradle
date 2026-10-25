@@ -3,14 +3,22 @@ dependencies {
         setGtnhVersion("2.9.0-beta-3")
     }
 
-    // MC 开发宿主与独立核心、字体适配同源消费，均不打入业务 Jar。
-    def uiLib = "4.11.1-refactor-uilib-core.287+3c4f904fd0"
-    def uiLibFiles = project.files(
-        "libs/qz_uilib-${uiLib}-dev.jar",
-        "libs/qz_uilib-${uiLib}-core-java8.jar",
-        "libs/qz_uilib-${uiLib}-font-adapter-java8.jar")
-    devOnlyNonPublishable(uiLibFiles)
-    testImplementation(uiLibFiles)
+    // 同版 Core 与 Minecraft 宿主分别消费；不携带旧单体，也不打入业务包。
+    def uilibVersion = providers.gradleProperty("uilibVersion").get()
+    if (uilibVersion.contains("-miner-ui") && !project.hasProperty("uilibRepository")) {
+        throw new GradleException("当前 UILib ${uilibVersion} 尚未发布，须显式提供 -PuilibRepository=<Maven URI>。")
+    }
+    def core = "asia.quanhuzeyu.uilib:core:${uilibVersion}:java8"
+    def host = project.hasProperty("uilibRepository")
+        ? "asia.quanhuzeyu.uilib:minecraft-host:${uilibVersion}:development-java8"
+        : rfg.deobf("qz-uilib-release:qz_uilib:${uilibVersion}")
+    devOnlyNonPublishable(core) { transitive = false }
+    testImplementation(core) { transitive = false }
+    devOnlyNonPublishable(host) { transitive = false }
+    testImplementation(host) { transitive = false }
+    devOnlyNonPublishable("asia.quanhuzeyu.uilib:gl-renderer:${uilibVersion}:java8") { transitive = false }
+    devOnlyNonPublishable("asia.quanhuzeyu.uilib:font-adapter:${uilibVersion}:java8") { transitive = false }
+    runtimeOnlyNonPublishable("asia.quanhuzeyu.uilib:font-adapter:${uilibVersion}:java8") { transitive = false }
 
     testImplementation("junit:junit:4.13.2")
 }

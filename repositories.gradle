@@ -1,6 +1,24 @@
 // Add any additional repositories for your dependencies here.
 
 repositories {
+    mavenCentral()
+    ivy {
+        name = "UILibReleases"
+        url = "https://github.com/QuanhuZeYu/Qz-UILib/releases/download"
+        patternLayout { artifact("[revision]/[artifact]-[revision].[ext]") }
+        metadataSources { artifact() }
+        content { includeGroup("qz-uilib-release") }
+    }
+    if (project.hasProperty("uilibRepository")) {
+        def workspace = maven {
+            name = "UILibWorkspace"
+            url = uri(project.property("uilibRepository"))
+        }
+        exclusiveContent {
+            forRepositories(workspace)
+            filter { includeGroup("asia.quanhuzeyu.uilib") }
+        }
+    }
     maven {
         name = 'JitPack'
         url = 'https://jitpack.io'
