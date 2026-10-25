@@ -22,6 +22,7 @@ import club.heiqi.uilib.ui.scene.control.SceneCheckBox;
 import club.heiqi.uilib.ui.scene.control.SceneCommand;
 import club.heiqi.uilib.ui.scene.control.SceneDataTable;
 import club.heiqi.uilib.ui.scene.control.SceneDialog;
+import club.heiqi.uilib.ui.scene.control.SceneIconButton;
 import club.heiqi.uilib.ui.scene.control.SceneMasterDetail;
 import club.heiqi.uilib.ui.scene.control.SceneScrollArea;
 import club.heiqi.uilib.ui.scene.control.SceneSearchField;
@@ -280,31 +281,67 @@ final class BrowserLibraryPage implements ScenePage {
         }
 
         private SceneNode detail() {
-            SceneNode back = action("qz_architect.placement.browser.back", () -> true, () -> detailActive.set(false), SceneAppearance.Role.GHOST)
+            SceneNode back = action("qz_architect.placement.browser.back", () -> true,
+                () -> detailActive.set(false), SceneAppearance.Role.GHOST)
                 .bind(NodeBinding.value(() -> !split.get(), SceneNode::visible));
-            SceneNode content = SceneAnimatedContent.create(page, state::selected, entry -> LibraryState.identity(entry.getPath()), row -> {
-                SceneNode info = BlueprintUi.column(12)
-                    .add(style.label(() -> name(row.get()), 1.2f, false))
-                    .add(style.label(() -> BlueprintUi.tr("qz_architect.placement.browser.preview.details",
-                        dimensions(row.get()), bytes(row.get()), timestamp(row.get())), .9f, true))
-                    .add(style.label(() -> row.get().getGroup() == null ? BlueprintUi.tr("qz_architect.placement.browser.root") : row.get().getGroup(), .9f, true))
-                    .add(style.label(() -> row.get().getPath().toString(), .8f, true));
-                return info;
-            }, () -> new EntranceOptions(theme.get().spatialMotion, theme.get().feedbackMotion, 12, 0)).size(Size.fill(1), Size.natural());
-            SceneNode actions = SceneLayouts.wrap(8)
-                .add(action("qz_architect.placement.browser.rename", () -> state.ready() && state.selected() != null,
+            SceneNode content = SceneAnimatedContent.create(page, state::selected,
+                entry -> LibraryState.identity(entry.getPath()), row -> {
+                    SceneNode identity = BlueprintUi.column(6)
+                        .add(style.icon(SceneIconButton.Symbol.FILE))
+                        .add(style.label(() -> name(row.get()), 1.25f, false));
+                    SceneNode metadata = BlueprintUi.column(10)
+                        .add(detailField("qz_architect.placement.browser.column.size", () -> dimensions(row.get())))
+                        .add(detailField("qz_architect.placement.browser.column.bytes", () -> bytes(row.get())))
+                        .add(detailField("qz_architect.placement.browser.column.time", () -> timestamp(row.get())))
+                        .add(detailField("qz_architect.placement.browser.column.group", () -> row.get().getGroup() == null
+                            ? BlueprintUi.tr("qz_architect.placement.browser.root") : row.get().getGroup()))
+                        .add(detailField("qz_architect.ui.library.path", () -> row.get().getPath().toString()));
+                    return BlueprintUi.column(12).add(identity)
+                        .add(ArchitectPageLayout.section(style,
+                            () -> BlueprintUi.tr("qz_architect.ui.library.file_details"), () -> "", metadata));
+                }, () -> new EntranceOptions(theme.get().spatialMotion, theme.get().feedbackMotion, 12, 0))
+                .size(Size.fill(1), Size.natural());
+            // 操作节点保持稳定；文件切换只替换只读摘要，焦点不随入退场动画重建。
+            SceneNode management = SceneLayouts.wrap(8)
+                .add(action("qz_architect.placement.browser.rename", this::mayOpenSelected,
                     () -> openForm(LibraryState.Operation.RENAME, false), SceneAppearance.Role.OUTLINE))
-                .add(action("qz_architect.placement.browser.move_selected", () -> state.ready() && state.selected() != null,
+                .add(action("qz_architect.placement.browser.move_selected", this::mayOpenSelected,
                     () -> openForm(LibraryState.Operation.MOVE, false), SceneAppearance.Role.OUTLINE))
-                .add(action("qz_architect.placement.browser.duplicate_selected", () -> state.ready() && state.selected() != null,
-                    () -> state.mutate(LibraryState.Operation.DUPLICATE, state.capture(false), null, result -> { }), SceneAppearance.Role.OUTLINE))
-                .add(action("qz_architect.placement.browser.delete", () -> state.ready() && state.selected() != null,
+                .add(action("qz_architect.placement.browser.duplicate_selected", this::mayOpenSelected,
+                    () -> state.mutate(LibraryState.Operation.DUPLICATE, state.capture(false), null, result -> { }), SceneAppearance.Role.OUTLINE));
+            SceneNode deletion = BlueprintUi.column(8)
+                .add(style.error(() -> BlueprintUi.tr("qz_architect.ui.library.delete_hint")))
+                .add(action("qz_architect.placement.browser.delete", this::mayOpenSelected,
                     () -> openForm(LibraryState.Operation.DELETE, false), SceneAppearance.Role.OUTLINE));
-            return SceneLayouts.frame(BlueprintUi.column(8).add(back).add(style.label(
-                () -> BlueprintUi.tr("qz_architect.placement.browser.preview.title"), .9f, true)),
-                SceneScrollArea.create(page, content, SceneScrollArea.Options::new, theme).node(), actions)
-                .padding(12).initialFocus(back);
+            SceneNode body = BlueprintUi.column(12).add(content)
+                .add(ArchitectPageLayout.section(style,
+                    () -> BlueprintUi.tr("qz_architect.ui.library.organize"),
+                    () -> BlueprintUi.tr("qz_architect.ui.library.organize_hint"), management))
+                .add(ArchitectPageLayout.section(style,
+                    () -> BlueprintUi.tr("qz_architect.ui.library.delete"), () -> "", deletion));
+            SceneNode open = action("qz_architect.placement.browser.open_editor", this::mayOpenSelected,
+                this::openSelected, SceneAppearance.Role.PRIMARY);
+            SceneNode header = BlueprintUi.column(8).add(back)
+                .add(style.label(() -> BlueprintUi.tr("qz_architect.placement.browser.preview.title"), .9f, true))
+                .add(style.line());
+            return SceneLayouts.frame(header,
+                SceneScrollArea.create(page, body, SceneScrollArea.Options::new, theme).node(), open)
+                .bind(NodeBinding.value(() -> theme.get().gap, SceneNode::padding));
         }
+
+        private SceneNode detailField(String key, ReadableSignal<String> value) {
+            return BlueprintUi.column(3)
+                .add(style.label(() -> BlueprintUi.tr(key), .78f, true))
+                .add(style.label(value, .92f, false));
+        }
+
+        private boolean mayOpenSelected() { return state.ready() && state.selected() != null; }
+
+        private void openSelected() {
+            BlueprintFileLoader.Entry entry = state.selected();
+            if (state.ready() && entry != null) controller.selectBlueprint(entry);
+        }
+
 
         private SceneNode resultBanner() {
             return BlueprintUi.column(4)
@@ -320,9 +357,7 @@ final class BrowserLibraryPage implements ScenePage {
         private SceneNode footer() {
             SceneNode actions = SceneLayouts.wrap(8)
                 .add(action("qz_architect.placement.browser.open_folder", () -> true, state::openDirectory, SceneAppearance.Role.OUTLINE))
-                .add(action("qz_architect.placement.browser.close", () -> true, () -> BlueprintUi.close(null), SceneAppearance.Role.GHOST))
-                .add(action("qz_architect.placement.browser.open_editor", () -> state.ready() && state.selected() != null,
-                    () -> { BlueprintFileLoader.Entry entry = state.selected(); if (state.ready() && entry != null) controller.selectBlueprint(entry); }, SceneAppearance.Role.PRIMARY));
+                .add(action("qz_architect.placement.browser.close", () -> true, () -> BlueprintUi.close(null), SceneAppearance.Role.GHOST));
             return actions;
         }
 

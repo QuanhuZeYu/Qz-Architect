@@ -185,47 +185,55 @@ final class PlacementEditorPage implements ScenePage {
     }
 
     private SceneNode position(PlacementStepControls movement) {
-        SceneNode content = BlueprintUi.column(10)
-            .add(style.label(text(this::originText), 1.05f, false))
-            .add(movement.node())
-            .add(SceneSwitch.create(page, () -> {
-                QzArchitectClientConfig.preferenceRevision().get();
-                return QzArchitectClientConfig.followPlacementCamera();
-            }, () -> BlueprintUi.tr("config.qz_architect.followPlacementCamera.label"), theme, this::saveCamera)
-                .bind(NodeBinding.value(() -> editable.get() && !savingCamera.get(), SceneNode::enabled)))
-            .add(style.label(() -> BlueprintUi.tr("config.qz_architect.followPlacementCamera.tooltip"), .8f, true));
-        content.add(preflight());
-        return content;
+        SceneNode follow = SceneSwitch.create(page, () -> {
+            QzArchitectClientConfig.preferenceRevision().get();
+            return QzArchitectClientConfig.followPlacementCamera();
+        }, () -> BlueprintUi.tr("config.qz_architect.followPlacementCamera.label"), theme, this::saveCamera)
+            .bind(NodeBinding.value(() -> editable.get() && !savingCamera.get(), SceneNode::enabled));
+        return BlueprintUi.column(0)
+            .add(ArchitectPageLayout.section(style, label("editor.anchor"), text(this::originText), movement.node()))
+            .add(ArchitectPageLayout.section(style, label("editor.camera_follow"),
+                () -> BlueprintUi.tr("config.qz_architect.followPlacementCamera.tooltip"), follow))
+            .add(preflight())
+            .bind(NodeBinding.value(() -> theme.get().gap, SceneNode::gap));
     }
 
     private SceneNode pose() {
-        SceneNode content = BlueprintUi.column(10).add(style.label(text(this::poseText), .85f, false));
-        String[] labels = {"rotate_x", "rotate_y", "rotate_z", "mirror_x", "mirror_y", "mirror_z"};
-        OrthogonalTransform[] transforms = {OrthogonalTransform.quarterTurnX(), OrthogonalTransform.quarterTurnY(),
-            OrthogonalTransform.quarterTurnZ(), OrthogonalTransform.mirrorX(), OrthogonalTransform.mirrorY(), OrthogonalTransform.mirrorZ()};
-        SceneNode operations = SceneLayouts.wrap(6);
-        for (int i = 0; i < labels.length; i++) {
-            OrthogonalTransform transform = transforms[i];
-            operations.add(style.action(label("transform." + labels[i]), null,
-                command(() -> controller.applyTransform(transform)), SceneAppearance.Role.OUTLINE));
+        String[] axes = {"x", "y", "z"};
+        OrthogonalTransform[] rotations = {OrthogonalTransform.quarterTurnX(), OrthogonalTransform.quarterTurnY(),
+            OrthogonalTransform.quarterTurnZ()};
+        OrthogonalTransform[] mirrors = {OrthogonalTransform.mirrorX(), OrthogonalTransform.mirrorY(), OrthogonalTransform.mirrorZ()};
+        SceneNode rotation = SceneLayouts.wrap(() -> theme.get().gap);
+        SceneNode mirror = SceneLayouts.wrap(() -> theme.get().gap);
+        for (int i = 0; i < axes.length; i++) {
+            OrthogonalTransform turn = rotations[i], reflection = mirrors[i];
+            rotation.add(style.action(label("transform.rotate_" + axes[i]), null,
+                command(() -> controller.applyTransform(turn)), SceneAppearance.Role.OUTLINE));
+            mirror.add(style.action(label("transform.mirror_" + axes[i]), null,
+                command(() -> controller.applyTransform(reflection)), SceneAppearance.Role.OUTLINE));
         }
-        operations.add(style.action(label("transform.reset"), null, command(controller::resetTransform), SceneAppearance.Role.OUTLINE));
-        operations.add(style.action(label("transform.undo"), null, SceneCommand.of(() -> editable.get()
-            && session() != null && session().canUndoTransform(), () -> perform(controller::undoTransform)), SceneAppearance.Role.OUTLINE));
-        content.add(operations).add(style.line());
+        SceneNode history = SceneLayouts.wrap(() -> theme.get().gap)
+            .add(style.action(label("transform.reset"), null, command(controller::resetTransform), SceneAppearance.Role.OUTLINE))
+            .add(style.action(label("transform.undo"), null, SceneCommand.of(() -> editable.get()
+                && session() != null && session().canUndoTransform(), () -> perform(controller::undoTransform)), SceneAppearance.Role.OUTLINE));
         // 临时选档归整页，不随标签卸载丢失；默认值只在本页首次打开时采样。
-        content.add(style.label(label("section.camera"), .95f, false))
-            .add(style.label(text(this::cameraText), .85f, true));
-        SceneNode camera = SceneLayouts.wrap(6);
-        camera.add(style.action(label("camera.yaw_negative"), null, command(() -> controller.adjustYaw(-angleStep.get())), SceneAppearance.Role.OUTLINE));
-        camera.add(style.action(label("camera.yaw_positive"), null, command(() -> controller.adjustYaw(angleStep.get())), SceneAppearance.Role.OUTLINE));
-        camera.add(style.action(label("camera.pitch_negative"), null, command(() -> controller.adjustPitch(-angleStep.get())), SceneAppearance.Role.OUTLINE));
-        camera.add(style.action(label("camera.pitch_positive"), null, command(() -> controller.adjustPitch(angleStep.get())), SceneAppearance.Role.OUTLINE));
-        content.add(camera).add(style.label(label("step.angle"), .85f, true));
-        content.add(SceneSelect.create(page, () -> angleOptions, angleStep,
-            value -> { if (editable.get()) angleStep.set(value); }, theme)
-            .bind(NodeBinding.value(editable, SceneNode::enabled)));
-        return content;
+        SceneNode camera = BlueprintUi.column(6)
+            .add(style.label(label("step.angle"), .85f, true))
+            .add(SceneSelect.create(page, () -> angleOptions, angleStep,
+                value -> { if (editable.get()) angleStep.set(value); }, theme)
+                .bind(NodeBinding.value(editable, SceneNode::enabled)))
+            .add(SceneLayouts.wrap(6)
+                .add(style.action(label("camera.yaw_negative"), null, command(() -> controller.adjustYaw(-angleStep.get())), SceneAppearance.Role.OUTLINE))
+                .add(style.action(label("camera.yaw_positive"), null, command(() -> controller.adjustYaw(angleStep.get())), SceneAppearance.Role.OUTLINE)))
+            .add(SceneLayouts.wrap(6)
+                .add(style.action(label("camera.pitch_negative"), null, command(() -> controller.adjustPitch(-angleStep.get())), SceneAppearance.Role.OUTLINE))
+                .add(style.action(label("camera.pitch_positive"), null, command(() -> controller.adjustPitch(angleStep.get())), SceneAppearance.Role.OUTLINE)));
+        return BlueprintUi.column(0)
+            .add(ArchitectPageLayout.section(style, label("editor.rotation"), text(this::poseText), rotation))
+            .add(ArchitectPageLayout.section(style, label("editor.mirror"), () -> "", mirror))
+            .add(ArchitectPageLayout.section(style, label("editor.history"), () -> "", history))
+            .add(ArchitectPageLayout.section(style, label("section.camera"), text(this::cameraText), camera))
+            .bind(NodeBinding.value(() -> theme.get().gap, SceneNode::gap));
     }
 
     private Signal<Integer> angleStep;
@@ -241,35 +249,30 @@ final class PlacementEditorPage implements ScenePage {
                         ? "layer_order.descending" : "layer_order.ascending")))));
             }
         }
-        return BlueprintUi.column(10)
-            .add(style.label(label("layer_order.title"), .95f, false))
-            .add(SceneSelect.create(page, () -> orders, () -> session() == null ? LayerOrder.DEFAULT : session().getLayerOrder(),
-                order -> { if (editable.get()) perform(() -> controller.setLayerOrder(order.getAxis(),
-                    order.getDirection() == LayerOrder.Direction.DESCENDING)); }, theme)
-                .bind(NodeBinding.value(editable, SceneNode::enabled)))
+        SceneNode layerOrder = SceneSelect.create(page, () -> orders, () -> session() == null ? LayerOrder.DEFAULT : session().getLayerOrder(),
+            order -> { if (editable.get()) perform(() -> controller.setLayerOrder(order.getAxis(),
+                order.getDirection() == LayerOrder.Direction.DESCENDING)); }, theme)
+            .bind(NodeBinding.value(editable, SceneNode::enabled));
+        SceneNode overwrite = BlueprintUi.column(6)
             .add(SceneSwitch.create(page, this::force, label("force"), theme,
                 enabled -> { if (editable.get()) perform(() -> controller.setForce(enabled)); })
                 .bind(NodeBinding.value(editable, SceneNode::enabled)))
-            .add(style.error(text(() -> force() ? BlueprintUi.tr(PREFIX + "force_warning") : "")))
-            .add(style.label(text(() -> force() ? BlueprintUi.tr(PREFIX + "force_tooltip")
-                : BlueprintUi.tr(PREFIX + "policy.normal")), .8f, true))
-            .add(SceneSwitch.create(page, () -> session() != null && session().isSkipUnplaceable(), label("skip_unplaceable"), theme,
-                enabled -> { if (editable.get()) perform(() -> controller.setSkipUnplaceable(enabled)); })
-                .bind(NodeBinding.value(editable, SceneNode::enabled)))
+            .add(style.error(text(() -> force() ? BlueprintUi.tr(PREFIX + "force_warning") : "")));
+        SceneNode unsupported = SceneSwitch.create(page, () -> session() != null && session().isSkipUnplaceable(), label("skip_unplaceable"), theme,
+            enabled -> { if (editable.get()) perform(() -> controller.setSkipUnplaceable(enabled)); })
+            .bind(NodeBinding.value(editable, SceneNode::enabled));
+        return BlueprintUi.column(0)
+            .add(ArchitectPageLayout.section(style, label("layer_order.title"), label("layer_order.hint"), layerOrder))
+            .add(ArchitectPageLayout.section(style, label("editor.overwrite"),
+                text(() -> BlueprintUi.tr(PREFIX + (force() ? "force_tooltip" : "policy.normal"))), overwrite))
+            .add(ArchitectPageLayout.section(style, label("editor.unsupported"), label("policy.skip_unplaceable_hint"), unsupported))
             .add(style.line()).add(style.label(text(this::limitText), .8f, true))
-            .add(style.label(label("detail.authority"), .8f, true));
+            .add(style.label(label("detail.authority"), .8f, true))
+            .bind(NodeBinding.value(() -> theme.get().gap, SceneNode::gap));
     }
 
     private SceneNode preflight() {
         SceneNode content = BlueprintUi.column(6)
-            .add(style.label(label("section.preflight"), 1, false))
-            .add(style.label(text(() -> {
-                revision.get();
-                return seenGhost == null || seenGhost.getTotalCells() <= 0
-                    ? BlueprintUi.tr(PREFIX + "editor.preflight_unknown")
-                    : BlueprintUi.tr(PREFIX + "ghost.summary", seenGhost.getTotalCells(), seenGhost.getOccupiedCells(),
-                        seenGhost.getUnsupportedCells(), seenGhost.getUnknownCells());
-            }), .85f, true))
             .add(SceneSwitch.create(page, diagnostics, label("diagnostics"), theme, diagnostics::set));
         content.add(SceneAnimatedContent.create(page, () -> diagnostics.get() ? Boolean.TRUE : null,
             value -> value, ignored -> section(() -> BlueprintUi.column(6)
@@ -281,7 +284,13 @@ final class PlacementEditorPage implements ScenePage {
                     return detail.isEmpty() ? "" : title + "\n" + detail;
                 })))), entrance)
             .size(Size.fill(1), Size.natural()));
-        return content;
+        return ArchitectPageLayout.section(style, label("section.preflight"), text(() -> {
+            revision.get();
+            return seenGhost == null || seenGhost.getTotalCells() <= 0
+                ? BlueprintUi.tr(PREFIX + "editor.preflight_unknown")
+                : BlueprintUi.tr(PREFIX + "ghost.summary", seenGhost.getTotalCells(), seenGhost.getOccupiedCells(),
+                    seenGhost.getUnsupportedCells(), seenGhost.getUnknownCells());
+        }), content);
     }
 
     private SceneNode cancelDialog() {

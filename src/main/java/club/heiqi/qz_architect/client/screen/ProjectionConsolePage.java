@@ -198,7 +198,10 @@ final class ProjectionConsolePage implements ScenePage {
         Signal<String> tab = page.domain().signal("materials");
         List<SceneTabs.Tab<String>> tabs = Arrays.asList(
             new SceneTabs.Tab<>("materials", label("console.material"), () -> animated("materials", this::materialPage)),
-            new SceneTabs.Tab<>("run", label("section.server"), () -> animatedScroll("run", this::runPage)),
+            new SceneTabs.Tab<>("run", () -> BlueprintUi.tr("qz_architect.ui.projections.supply_run"),
+                () -> animatedScroll("run", this::runPage)),
+            new SceneTabs.Tab<>("actions", () -> BlueprintUi.tr("qz_architect.ui.projections.actions"),
+                () -> animatedScroll("actions", this::operationsPage)),
             new SceneTabs.Tab<>("diagnostics", label("diagnostics"), () -> animatedScroll("diagnostics", this::diagnosticsPage)));
         SceneNode header = BlueprintUi.column(6)
             .add(style.action(label("console.back"), null, SceneCommand.of(() -> !moving.get(), () -> detailOpen.set(false)), SceneAppearance.Role.GHOST)
@@ -208,7 +211,7 @@ final class ProjectionConsolePage implements ScenePage {
             .add(style.label(text(this::identityText), .82f, true))
             .add(style.error(text(() -> closing() ? BlueprintUi.tr(P + "console.closing") : "")));
         SceneNode content = SceneTabs.create(page, () -> tabs, tab, tab::set, theme).node();
-        SceneNode detail = SceneLayouts.frame(header, content, actions())
+        SceneNode detail = SceneLayouts.frame(boundedScroll(header, .14f, 8), content, actions())
             .bind(NodeBinding.value(() -> theme.get().gap, SceneNode::padding))
             .bind(NodeBinding.value(() -> selected.get() != null, SceneNode::visible));
         SceneNode empty = style.label(label(entityMode() ? "entity.missing" : "projection.none"), 1, true)
@@ -235,13 +238,10 @@ final class ProjectionConsolePage implements ScenePage {
         SceneDataTable<MaterialRow, Integer, String> table = SceneDataTable.create(page, materials,
             row -> row.index, columns, () -> new SceneDataTable.Options().columnGap(theme.get().gap)
                 .rows(new SceneVirtualList.Options().overscan(Math.round(theme.get().textStyle.logicalEm * 6))), theme);
-        SceneNode summary = BlueprintUi.column(6)
-            .add(style.label(text(() -> ProjectionConsoleText.budget(selected.get())), .85f, false))
-            .add(style.label(text(() -> ProjectionConsoleText.demand(selected.get())), .85f, true))
-            .add(style.label(text(() -> ProjectionConsoleText.totals(selected.get())), .8f, true));
         SceneNode noRows = style.label(label("console.no_materials"), .85f, true)
             .bind(NodeBinding.value(() -> materials.get().isEmpty(), SceneNode::visible));
-        return SceneLayouts.frame(summary, SceneLayouts.overlay().add(table.node()).add(noRows), new SceneNode());
+        // 预算、需求与结算说明归可滚动概览；材料页只把有限视口交给虚拟表格。
+        return SceneLayouts.overlay().add(table.node()).add(noRows);
     }
 
     private SceneDataTable.Column<MaterialRow, String> column(String id, String title, int minEm, int weight,
@@ -259,48 +259,68 @@ final class ProjectionConsolePage implements ScenePage {
     }
 
     private SceneNode runPage() {
-        return BlueprintUi.column(10)
+        SceneNode summary = BlueprintUi.column(0)
+            .add(ArchitectPageLayout.section(style, label("console.budget"), () -> "",
+                style.label(text(() -> ProjectionConsoleText.budget(selected.get())), .85f, false)))
+            .add(ArchitectPageLayout.section(style, label("console.demand"), () -> "",
+                style.label(text(() -> ProjectionConsoleText.demand(selected.get())), .85f, false)))
+            .add(style.label(text(() -> ProjectionConsoleText.totals(selected.get())), .8f, true))
+            .bind(NodeBinding.value(() -> theme.get().gap, SceneNode::gap));
+        SceneNode build = BlueprintUi.column(6)
             .add(BuildProgressText.create(page, controller.getBuildProgressStage(), controller.getBuildProgressLine())
-            .add(style.label(controller.getBuildActionSummary(), .85f, true)))
-            .add(style.label(text(() -> ProjectionConsoleText.run(selected.get())), .9f, false))
-            .add(style.label(normal.description(), .85f, true))
-            .add(style.label(dynamic.description(), .85f, true))
-            .add(style.label(text(() -> ProjectionConsoleText.observation(selected.get(), observation.get())), .85f, true))
-            .add(style.label(label("detail.authority"), .8f, true));
+                .add(style.label(controller.getBuildActionSummary(), .85f, true)))
+            .add(style.label(text(() -> ProjectionConsoleText.run(selected.get())), .9f, false));
+        return BlueprintUi.column(0)
+            .add(summary)
+            .add(ArchitectPageLayout.section(style, label("build.status_heading"), label("build.hint"), build))
+            .add(supplyCard(normal, "projection.fill_button", "supply.normal_hint"))
+            .add(supplyCard(dynamic, "projection.replenish_button", "supply.replenish_hint"))
+            .bind(NodeBinding.value(() -> theme.get().gap, SceneNode::gap));
+    }
+
+    private SceneNode supplyCard(SupplySlot slot, String title, String hint) {
+        SceneNode content = BlueprintUi.column(6)
+            .add(style.label(slot.description(), .85f, false))
+            .add(SceneLayouts.wrap(() -> theme.get().gap)
+                .add(style.action(label(title), null, slot.command(), SceneAppearance.Role.OUTLINE)
+                    .bind(NodeBinding.value(() -> !closing(), SceneNode::visible))));
+        return ArchitectPageLayout.section(style, label(title), label(hint), content);
     }
 
     private SceneNode diagnosticsPage() {
-        return BlueprintUi.column(10)
+        return ArchitectPageLayout.section(style, label("diagnostics"), () -> "", BlueprintUi.column(6)
             .add(style.label(text(() -> ProjectionConsoleText.observation(selected.get(), observation.get())), .85f, false))
-            .add(style.error(text(() -> BlueprintUi.tr(P + "diagnostics") + "\n" + PlacementFailureText.describe(diagnosticDetail()))))
-            .add(style.label(label("detail.authority"), .8f, true));
+            .add(style.error(text(() -> PlacementFailureText.describe(diagnosticDetail())))));
     }
 
     private SceneNode actions() {
-        SceneNode feedback = scroll(BlueprintUi.column(4)
-            .add(style.label(normal.description(), .78f, true))
-            .add(style.label(dynamic.description(), .78f, true)))
-            .bind(NodeBinding.value(() -> Math.round(page.viewportHeight().get() * .2f),
-                (node, height) -> node.size(Size.fill(1), Size.natural().bounds(0, Math.max(0, height)))));
-        SceneNode supply = BlueprintUi.column(4)
-            .add(feedback)
-            .add(SceneLayouts.wrap(6)
-                .add(style.action(label("projection.fill_button"), null, normal.command(), SceneAppearance.Role.OUTLINE))
-                .add(style.action(label("projection.replenish_button"), null, dynamic.command(), SceneAppearance.Role.OUTLINE))
-                .add(style.action(label("projection.build_button"), null, SceneCommand.of(() -> canOperate()
-                    && selected.get().getState() != ProjectionState.BUILDING, () -> perform(controller::buildProjection)), SceneAppearance.Role.PRIMARY)))
+        ReadableSignal<String> message = text(() -> statusTarget.get().equals(selectedId.get())
+            ? BlueprintUi.tr(status.get()) : "");
+        SceneNode feedback = style.label(message, .85f, false)
+            .bind(NodeBinding.value(() -> !message.get().isEmpty(), SceneNode::visible));
+        SceneNode build = style.action(label("projection.build_button"), null, SceneCommand.of(() -> canOperate()
+            && selected.get().getState() != ProjectionState.BUILDING, () -> perform(controller::buildProjection)), SceneAppearance.Role.PRIMARY)
             .bind(NodeBinding.value(() -> !closing(), SceneNode::visible));
-        SceneNode manipulation = SceneLayouts.wrap(6)
+        // 高频主操作留在紧凑操作区；供料回执、位置调整和终结交给各自内容页。
+        return boundedScroll(SceneLayouts.split(feedback, build,
+            () -> new SceneLayouts.SplitOptions(ArchitectPageLayout.em(style, 12), theme.get().gap)), .10f, 5);
+    }
+
+    private SceneNode operationsPage() {
+        SceneNode manipulation = SceneLayouts.wrap(() -> theme.get().gap)
             .add(style.action(label("projection.move_button"), null, SceneCommand.of(this::mayReposition,
-                () -> perform(controller::beginMove)), SceneAppearance.Role.GHOST))
+                () -> perform(controller::beginMove)), SceneAppearance.Role.OUTLINE))
             .add(style.action(label("console.marked"), null, SceneCommand.of(this::mayReposition,
-                () -> perform(controller::reeditProjection)), SceneAppearance.Role.GHOST))
+                () -> perform(controller::reeditProjection)), SceneAppearance.Role.GHOST));
+        SceneNode position = ArchitectPageLayout.section(style, label("editor.position"), label("console.move_hint"), manipulation)
             .bind(NodeBinding.value(() -> !closing(), SceneNode::visible));
         SceneNode terminate = SceneButton.create(page, text(() -> BlueprintUi.tr(P + (closing() ? "console.end_retry" : "console.end"))), danger,
             SceneCommand.of(() -> selected.get() != null && !moving.get(), () -> endTarget.set(selectedId.get())));
-        return BlueprintUi.column(6)
-            .add(style.label(text(() -> statusTarget.get().longValue() == selectedId.get().longValue() ? BlueprintUi.tr(status.get()) : ""), .85f, false))
-            .add(supply).add(manipulation).add(terminate);
+        return BlueprintUi.column(0)
+            .add(position)
+            .add(ArchitectPageLayout.section(style, label("console.end"), label("console.end_hint"),
+                SceneLayouts.wrap(() -> theme.get().gap).add(terminate)))
+            .bind(NodeBinding.value(() -> theme.get().gap, SceneNode::gap));
     }
 
     private SceneNode movePage() {
@@ -408,6 +428,13 @@ final class ProjectionConsolePage implements ScenePage {
     private SceneNode scroll(SceneNode content) {
         return SceneScrollArea.create(page, content, () -> new SceneScrollArea.Options(), theme).node();
     }
+    /** 页内附属信息可滚动且有界，正文尺寸仍完全由 UILib 的 frame 分配。 */
+    private SceneNode boundedScroll(SceneNode content, float viewportShare, float maximumEm) {
+        return scroll(content).bind(NodeBinding.value(
+            () -> Math.max(0, Math.min(Math.round(page.viewportHeight().get() * viewportShare),
+                ArchitectPageLayout.em(style, maximumEm))),
+            (node, height) -> node.size(Size.fill(1), Size.natural().bounds(0, height))));
+    }
     private SceneNode animatedScroll(String key, Supplier<SceneNode> content) {
         return animated(key, () -> scroll(content.get()));
     }
@@ -484,8 +511,7 @@ final class ProjectionConsolePage implements ScenePage {
                 || !next.getIdentity().sameRun(previous.getIdentity()))) snapshot.set(next);
         }
         ReadableSignal<String> description() {
-            return text(() -> BlueprintUi.tr(P + (mode == SupplyMode.NORMAL ? "projection.fill_button" : "projection.replenish_button"))
-                + " · " + ProjectionConsoleText.supply(pending.get(), receipt.get(), snapshot.get()));
+            return text(() -> ProjectionConsoleText.supply(pending.get(), receipt.get(), snapshot.get()));
         }
         SceneCommand command() {
             // 两个槽只关自己的 pending/活动运行；预算或 D 未知不是全局 busy，等待服务端回执裁决。

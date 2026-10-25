@@ -42,6 +42,19 @@ final class ArchitectPageLayout {
             () -> new SceneLayouts.SplitOptions(em(style, 22), style.colors.get().source.gap));
     }
 
+    /** 自然高内容分组；调用方决定业务内容，卡片沿当前字体与主题度量排列。 */
+    static SceneNode section(SceneAppearance style, ReadableSignal<String> title,
+                             ReadableSignal<String> description, SceneNode content) {
+        SceneNode heading = BlueprintUi.column(4)
+            .add(style.label(title, 1f, false))
+            .add(style.label(description, .82f, true)
+                .bind(NodeBinding.value(() -> !description.get().isEmpty(), SceneNode::visible)));
+        SceneNode body = BlueprintUi.column(0).add(heading).add(content)
+            .bind(NodeBinding.value(() -> style.colors.get().source.gap, SceneNode::gap));
+        return style.card(body)
+            .bind(NodeBinding.value(() -> style.colors.get().source.padding, SceneNode::padding));
+    }
+
     static SceneNode frame(ScenePageContext page, SceneAppearance style, SceneNode header,
                            SceneNode body, SceneNode footer) {
         ReadableSignal<club.heiqi.uilib.ui.scene.control.SceneTheme> theme = () -> style.colors.get().source;
