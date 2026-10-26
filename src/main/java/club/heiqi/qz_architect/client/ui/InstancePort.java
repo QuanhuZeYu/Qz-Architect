@@ -1,0 +1,12 @@
+package club.heiqi.qz_architect.client.ui;
+
+import club.heiqi.qz_architect.core.tool.SingleplayerSession;
+
+/** 一次点选所捕获的宿主身份与调度；实例事实和命令仍由正式会话承担。 */
+interface InstancePort {
+    SingleplayerSession session();
+    int dimension();
+    boolean current();
+    boolean creative();
+    void post(Runnable action);
+}

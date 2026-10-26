@@ -4,6 +4,7 @@ import java.util.UUID;
 import java.util.function.Consumer;
 import club.heiqi.uilib.ui.reactive.ReadableSignal;
 import club.heiqi.uilib.ui.scene.control.SceneAppearance;
+import club.heiqi.uilib.ui.scene.control.SceneDensity;
 import club.heiqi.uilib.ui.scene.control.SceneIconButton;
 import club.heiqi.uilib.ui.scene.control.SceneLabel;
 import club.heiqi.uilib.ui.scene.control.SceneScrollArea;
@@ -22,9 +23,10 @@ final class PanelStyle {
     enum ActionStyle { STANDARD, PRIMARY, DANGER }
     private final ScenePageContext page;
     private final SceneAppearance appearance;
+    private final PanelText text;
 
-    PanelStyle(ScenePageContext page){this.page=page;appearance=new SceneAppearance(page,page.theme());}
-    static SceneNode column(){return new SceneNode().size(Size.fill(1),Size.natural()).gap(SceneAppearance.GAP);}
+    PanelStyle(ScenePageContext page,PanelText text){this.page=page;this.text=java.util.Objects.requireNonNull(text);page.density(()->SceneDensity.COMPACT);appearance=new SceneAppearance(page,page.theme());}
+    static SceneNode column(){return new SceneNode().size(Size.fill(1),Size.natural()).gap(6);}
     // 普通行允许在同一组节点上动态换轴，不安装方向固定的布局控制器。
     static SceneNode row(int gap){return column().axis(SceneNode.Axis.ROW).gap(gap);}
     static SceneNode row(SceneNode parent){SceneNode node=row(8);parent.add(node);return node;}
@@ -62,10 +64,10 @@ final class PanelStyle {
     SceneNode text(SceneNode parent,ReadableSignal<String> text,boolean muted){return attach(parent,nonempty(appearance.label(text,muted?.9f:1,muted),text));}
     SceneNode text(SceneNode parent,String text,boolean muted){return text(parent,()->text,muted);}
     SceneNode ellipsis(SceneNode parent,ReadableSignal<String> text,boolean muted){return attach(parent,nonempty(appearance.ellipsis(text,muted?.9f:1,muted),text));}
-    SceneNode label(SceneNode parent,String key,boolean muted,Object... args){return text(parent,()->ToolText.trackedText(key,args),muted);}
-    SceneNode heading(SceneNode parent,String key){return attach(parent,appearance.label(()->ToolText.trackedText(key),1.1f,false));}
+    SceneNode label(SceneNode parent,String key,boolean muted,Object... args){return text(parent,()->text.text(key,args),muted);}
+    SceneNode heading(SceneNode parent,String key){return attach(parent,appearance.label(()->text.text(key),1.1f,false));}
     SceneNode card(SceneNode parent){
-        SceneNode content=column().gap(10).bind(NodeBinding.value(()->em(page),SceneNode::padding));
+        SceneNode content=column().bind(NodeBinding.value(()->Math.max(4,em(page)/2),SceneNode::padding));
         attach(parent,appearance.card(content,()->appearance.colors.get().surface));return content;
     }
     SceneNode button(SceneNode parent,ReadableSignal<String> text,ActionStyle style,Runnable action){
@@ -84,20 +86,20 @@ final class PanelStyle {
     /** 操作按实际文字宽度换行，兼顾翻译、字号与可用空间，不挤压主动作。 */
     SceneNode actions(SceneNode parent){return attach(parent,SceneLayouts.wrap(8));}
     void header(SceneNode panel,String titleKey,String hintKey,Runnable close){
-        SceneNode header=column().gap(8).bind(NodeBinding.value(()->em(page)*4/3,SceneNode::padding));panel.add(header);
+        SceneNode header=column().gap(4).bind(NodeBinding.value(()->Math.max(6,em(page)*3/4),SceneNode::padding));panel.add(header);
         SceneNode top=row(header),titles=cell(top);
-        attach(titles,appearance.label(()->ToolText.trackedText(titleKey),1.35f,false));
-        SceneNode closeButton=appearance.action(()->ToolText.trackedText("close"),appearance.icon(SceneIconButton.Symbol.CLOSE),close,SceneAppearance.Role.GHOST,()->false);
+        attach(titles,appearance.label(()->text.text(titleKey),1.35f,false));
+        SceneNode closeButton=appearance.action(()->text.text("close"),appearance.icon(SceneIconButton.Symbol.CLOSE),close,SceneAppearance.Role.GHOST,()->false);
         closeButton.bind(NodeBinding.value(()->em(page)*2,(node,size)->node.size(Size.fixed(size),Size.fixed(size))));top.add(closeButton);
-        text(header,()->ToolText.trackedText(hintKey),true);
+        text(header,()->text.text(hintKey),true);
         panel.add(appearance.line());
     }
     SceneNode scroll(SceneNode parent){
-        SceneNode content=column().bind(NodeBinding.value(()->em(page),SceneNode::padding));
+        SceneNode content=column().bind(NodeBinding.value(()->Math.max(6,em(page)*3/4),SceneNode::padding));
         attach(parent,SceneScrollArea.create(page,content).node());return content;
     }
     SceneNode footer(SceneNode parent){
-        SceneNode footer=column().gap(10).bind(NodeBinding.value(()->em(page),SceneNode::padding));
+        SceneNode footer=column().bind(NodeBinding.value(()->Math.max(6,em(page)*3/4),SceneNode::padding));
         footer.add(appearance.line());return attach(parent,footer);
     }
     SceneNode field(SceneEditState state,ReadableSignal<Boolean> readonly,Consumer<SceneEditState.Submission> submit){

@@ -8,6 +8,7 @@ import club.heiqi.uilib.ui.reactive.ReadableSignal;
 import club.heiqi.uilib.ui.scene.edit.SceneEditState;
 import club.heiqi.uilib.ui.scene.host.ScenePageContext;
 import club.heiqi.uilib.ui.scene.node.SceneNode;
+import club.heiqi.uilib.ui.scene.layout.Size;
 import club.heiqi.uilib.ui.scene.runtime.NodeBinding;
 
 /** 字段草稿留在编辑状态，接受范围归工具；关闭只解绑页面，不丢弃工具草稿。 */
@@ -34,20 +35,21 @@ final class CaptureDraftEditor {
         SceneNode region=ui.card(node);ui.heading(region,"capture_region");ui.label(region,"region_hint",true);
         for(int corner=0;corner<2;corner++){
             final int index=corner;SceneNode group=PanelStyle.column();region.add(group);
-            ui.label(group,index==0?"corner_a":"corner_b",false);
+            SceneNode title=ui.actions(group);ui.label(title,index==0?"corner_a":"corner_b",false);
+            ui.button(title,()->ToolText.trackedText("reselect"),PanelStyle.ActionStyle.STANDARD,()->{if(!canEdit())return;controller.reselect(index);leave.run();})
+                .bind(NodeBinding.value(this::canEdit,SceneNode::enabled));
             SceneNode row=PanelStyle.row(group);
             // 窄窗与大字号只改变流向，不替换输入节点或打断组字。
             row.bind(NodeBinding.value(()->PanelStyle.panelWidth(page,94,42)<PanelStyle.em(page)*30?SceneNode.Axis.COLUMN:SceneNode.Axis.ROW,SceneNode::axis));
             for(int axis=0;axis<3;axis++){
                 final int coordinateAxis=axis;SceneEditState state=coordinates[corner][axis];
-                SceneNode cell=PanelStyle.cell(row);ui.text(cell,"XYZ".substring(axis,axis+1),false);cell.add(field(state));
+                SceneNode cell=PanelStyle.cell(row),input=PanelStyle.row(4);cell.add(input);
+                ui.text(input,"XYZ".substring(axis,axis+1),false).size(Size.natural(),Size.natural());input.add(field(state));
                 ui.text(cell,()->{
                     ToolText.track();SceneEditState.Snapshot snapshot=state.snapshot().get();
                     return snapshot.composing?"":controller.coordinateProblem(coordinateAxis,snapshot.text);
                 },true);
             }
-            ui.button(ui.actions(group),()->ToolText.trackedText("reselect"),PanelStyle.ActionStyle.STANDARD,()->{if(!canEdit())return;controller.reselect(index);leave.run();})
-                .bind(NodeBinding.value(this::canEdit,SceneNode::enabled));
         }
         ui.text(region,()->{track();return controller.captureDimensions();},false);
         ui.text(node,()->{track();return composing()?ToolText.trackedText("composing"):"";},true);

@@ -3,3 +3,28 @@ plugins {
     id("com.github.ElytraServers.elytra-conventions") version("v1.1.2")
     id("com.gtnewhorizons.gtnhconvention")
 }
+
+// 桌面入口只借用本仓生产输出；运行依赖独立装配，不继承 Forge/Minecraft classpath。
+val desktop by sourceSets.creating {
+    compileClasspath += sourceSets.main.get().output
+    runtimeClasspath += sourceSets.main.get().output
+}
+val desktopUilibVersion = providers.gradleProperty("uilibVersion").get()
+dependencies {
+    add(desktop.implementationConfigurationName, "asia.quanhuzeyu.uilib:desktop:$desktopUilibVersion")
+}
+tasks.named<JavaCompile>(desktop.compileJavaTaskName) {
+    javaCompiler.set(javaToolchains.compilerFor { languageVersion.set(JavaLanguageVersion.of(21)) })
+    options.release.set(21)
+}
+tasks.register<JavaExec>("runArchitectDesktop") {
+    group = "application"
+    description = "使用 UILib 桌面宿主打开 Architect 真实实例面板与共享设置"
+    classpath = desktop.runtimeClasspath
+    mainClass.set("club.heiqi.qz_architect.client.ui.ArchitectDesktop")
+    javaLauncher.set(javaToolchains.launcherFor { languageVersion.set(JavaLanguageVersion.of(21)) })
+    jvmArgs("-Dfile.encoding=UTF-8", "-Xmx1g")
+    val directory = layout.buildDirectory.dir("architect-desktop").get().asFile
+    workingDir(directory)
+    doFirst { directory.mkdirs() }
+}

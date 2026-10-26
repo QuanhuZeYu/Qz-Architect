@@ -53,7 +53,7 @@ final class LibraryPage {
         private final SceneEditState search;
         private boolean closed,closing;
         Surface(ScenePageContext page,ClientRuntime client,long[] target,double[] look) {
-            this.page=page; this.client=client; ui=new PanelStyle(page); model=new LibraryBrowser(page,client,target,look);
+            this.page=page; this.client=client; ui=new PanelStyle(page,ToolText::trackedText); model=new LibraryBrowser(page,client,target,look);
             instanceTab=page.domain().signal(false); search=new SceneEditState(page.domain(),""); page.own(this);
             SceneNode panel=PanelStyle.full(PanelStyle.column()); ui.surface(panel);
             ui.header(panel,"browser","library_hint",this::leave);

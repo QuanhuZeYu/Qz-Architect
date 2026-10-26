@@ -76,13 +76,13 @@ public final class DiagnosticsPage {
                 debug,next -> edit(debug,next),this::editable,() -> ""));
             content.add(fields.toggle(() -> ToolText.trackedText("settings_efficiency"),() -> ToolText.trackedText("settings_efficiency_hint"),
                 efficiency,next -> edit(efficiency,next),this::editable,() -> ""));
-            PanelStyle ui=new PanelStyle(page);
+            PanelStyle ui=new PanelStyle(page,ToolText::trackedText);
             ui.label(content,"settings_persistence",true);ui.label(content,"settings_draft_hint",true);
             return content;
         }
         private SceneNode feedback(ScenePageContext page) {
             SceneNode status=PanelStyle.column();
-            new PanelStyle(page).text(status,status(),true);
+            new PanelStyle(page,ToolText::trackedText).text(status,status(),true);
             return status;
         }
         private ReadableSignal<String> saveLabel(){

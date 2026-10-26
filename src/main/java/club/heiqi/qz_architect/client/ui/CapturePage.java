@@ -55,7 +55,7 @@ final class CapturePage {
         private boolean ready,closed,closing;
         private String sessionProblem="";
         Surface(ScenePageContext page,ClientRuntime client,ToolController controller){
-            this.page=page;ui=new PanelStyle(page);this.client=client;this.controller=controller;session=client.session();draft=controller.draftId();
+            this.page=page;ui=new PanelStyle(page,ToolText::trackedText);this.client=client;this.controller=controller;session=client.session();draft=controller.draftId();
             revision=page.domain().signal(0);problem=page.domain().signal("");ready=session!=null&&session.ready();page.own(this);
             SceneNode panel=PanelStyle.full(PanelStyle.column());ui.surface(panel);
             ui.header(panel,"capture","capture_hint",this::leave);
