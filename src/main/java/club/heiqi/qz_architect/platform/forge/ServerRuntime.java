@@ -123,6 +123,8 @@ public final class ServerRuntime implements SingleplayerSession.Backend {
     }
     private void pump(long deadline) {
         if (!available()) return;
+        // 配置也可从主菜单保存，开发延迟随统一开关清零，不依赖旧会话的保存回执。
+        if (!ArchitectDiagnostics.debugEnabled()) backgroundDelayMillis=0;
         Runnable message;
         while (System.nanoTime() < deadline && available() && (message = messages.poll()) != null) message.run();
         if (!closed && capturesDirty.getAndSet(false)) publishCaptures();

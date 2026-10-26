@@ -53,24 +53,30 @@ final class InstancePage {
             ui.header(panel,"interaction","interaction_hint",this::leave);
             SceneNode body=ui.scroll(panel);
             SceneNode identity=ui.card(body);ui.heading(identity,"instance_detail");
-            ui.label(identity,"instance",true,PanelStyle.shortId(instance),modelDimension());
-            ui.text(identity,()->{InstanceFacts f=model.facts.get();return f==null?"":ToolText.trackedText("anchor",f.transform.anchor(Axis.X),f.transform.anchor(Axis.Y),f.transform.anchor(Axis.Z));},false);
+            ui.label(identity,"instance",false,PanelStyle.shortId(instance),modelDimension());
+            ui.text(identity,()->{InstanceFacts f=model.facts.get();return f==null?"":ToolText.trackedText("anchor",f.transform.anchor(Axis.X),f.transform.anchor(Axis.Y),f.transform.anchor(Axis.Z));},true);
             ui.text(identity,()->{InstanceFacts f=model.facts.get();return f==null?"":ToolText.trackedText("size",f.sizeX,f.sizeY,f.sizeZ);},true);
             SceneNode order=ui.card(body);ui.heading(order,"order_title");ui.label(order,"order_world_hint",true);
             for(Axis axis:Axis.values()){
-                SceneNode options=responsiveRow(page,order,24);
-                direction(PanelStyle.cell(options),axis,false);
-                direction(PanelStyle.cell(options),axis,true);
+                SceneNode axisGroup=PanelStyle.column();order.add(axisGroup);ui.text(axisGroup,axis.name(),false);
+                SceneNode options=ui.actions(axisGroup);
+                direction(options,axis,false);
+                direction(options,axis,true);
             }
             ui.text(order,()->model.running()||model.constructionBusy()?ToolText.trackedText("order_locked"):"",true);
             SceneNode creative=ui.card(body);ui.heading(creative,"restore_title");ui.label(creative,"restore_warning",false);
             ui.label(creative,"restore_close_hint",true);
-            SceneNode survival=ui.card(body);ui.heading(survival,"survival_title");
-            ui.label(survival,"survival_storage",false);ui.label(survival,"survival_build",true);
-            SceneNode removal=ui.card(body);ui.heading(removal,"interaction_remove_title");ui.label(removal,"interaction_remove_hint",true);
+            SceneNode survival=ui.card(body);ui.heading(survival,"survival_title");ui.label(survival,"survival_unavailable",false);
+            ui.label(survival,"survival_storage",true);ui.label(survival,"survival_build",true);
+            SceneNode removal=ui.card(body);ui.heading(removal,"interaction_danger");ui.label(removal,"interaction_remove_title",false);
+            ui.label(removal,"interaction_remove_hint",true);
             ui.text(removal,()->model.running()||model.constructionBusy()?ToolText.trackedText("interaction_remove_stop_first"):"",false);
+            // 移除入口留在独立危险区；确认与取消仍在固定页脚完成。
+            SceneNode removalEntry=ui.actions(removal);
+            removalEntry.bind(NodeBinding.value(()->!model.confirming(),SceneNode::visible));
+            button(removalEntry,"interaction_remove",PanelStyle.ActionStyle.DANGER,model::canRemove,model::askRemove);
             SceneNode footer=ui.footer(panel);
-            // 状态与确认说明共同限高；所有动作始终位于滚动区外，长错误与大字号不会挤掉按钮。
+            // 状态与确认说明共同限高；主操作与确认操作留在固定页脚，长错误不会挤掉按钮。
             SceneNode feedback=PanelStyle.column();
             SceneNode feedbackViewport=SceneScrollArea.create(page,feedback).node();footer.add(feedbackViewport);
             feedbackViewport.bind(NodeBinding.value(()->Math.max(1,Math.min(PanelStyle.em(page)*8,page.viewportHeight().get()/3)),
@@ -89,32 +95,27 @@ final class InstancePage {
             removeExplanation.bind(NodeBinding.value(model.removeConfirm,SceneNode::visible));
             ui.heading(removeExplanation,"interaction_remove_confirm_title");
             ui.label(removeExplanation,"interaction_remove_confirm_hint",false,PanelStyle.shortId(instance));
-            SceneNode restoreActions=responsiveRow(page,footer,30);
+            SceneNode restoreActions=ui.actions(footer);
             restoreActions.bind(NodeBinding.value(model.confirm,SceneNode::visible));
-            button(PanelStyle.cell(restoreActions),"cancel",PanelStyle.ActionStyle.STANDARD,()->model.confirm.get()&&!model.operating.get(),model::cancelConfirm);
-            button(PanelStyle.cell(restoreActions),"restore_confirm",PanelStyle.ActionStyle.DANGER,()->model.confirm.get()&&model.canStart(),model::start);
-            SceneNode removeActions=responsiveRow(page,footer,30);
+            button(restoreActions,"cancel",PanelStyle.ActionStyle.STANDARD,()->model.confirm.get()&&!model.operating.get(),model::cancelConfirm);
+            button(restoreActions,"restore_confirm",PanelStyle.ActionStyle.DANGER,()->model.confirm.get()&&model.canStart(),model::start);
+            SceneNode removeActions=ui.actions(footer);
             removeActions.bind(NodeBinding.value(model.removeConfirm,SceneNode::visible));
-            button(PanelStyle.cell(removeActions),"cancel",PanelStyle.ActionStyle.STANDARD,()->model.removeConfirm.get()&&!model.operating.get(),model::cancelConfirm);
-            button(PanelStyle.cell(removeActions),"interaction_remove_confirm",PanelStyle.ActionStyle.DANGER,()->model.removeConfirm.get()&&model.canRemove(),model::remove);
-            SceneNode actions=responsiveRow(page,footer,36);
+            button(removeActions,"cancel",PanelStyle.ActionStyle.STANDARD,()->model.removeConfirm.get()&&!model.operating.get(),model::cancelConfirm);
+            button(removeActions,"interaction_remove_confirm",PanelStyle.ActionStyle.DANGER,()->model.removeConfirm.get()&&model.canRemove(),model::remove);
+            SceneNode actions=ui.actions(footer);
             actions.bind(NodeBinding.value(()->!model.confirming(),SceneNode::visible));
-            button(PanelStyle.cell(actions),"restore_start",PanelStyle.ActionStyle.PRIMARY,model::canStart,model::askRestore);
-            button(PanelStyle.cell(actions),"restore_stop",PanelStyle.ActionStyle.STANDARD,model::canStop,model::stop);
-            button(PanelStyle.cell(actions),"interaction_remove",PanelStyle.ActionStyle.DANGER,model::canRemove,model::askRemove);
-            page.mountOwned(PanelStyle.frame(page,panel,false,94,48));poll();
-        }
-        private SceneNode responsiveRow(ScenePageContext page,SceneNode parent,int ems){
-            SceneNode row=PanelStyle.row(parent);
-            row.bind(NodeBinding.value(()->PanelStyle.panelWidth(page,94,48)<PanelStyle.em(page)*ems?SceneNode.Axis.COLUMN:SceneNode.Axis.ROW,SceneNode::axis));
-            return row;
+            button(actions,"restore_start",PanelStyle.ActionStyle.PRIMARY,model::canStart,model::askRestore);
+            button(actions,"restore_stop",PanelStyle.ActionStyle.STANDARD,model::canStop,model::stop);
+            page.mountOwned(PanelStyle.frame(page,panel,true,94,48));poll();
         }
         private void direction(SceneNode parent,Axis axis,boolean reverse){
             String key="order_"+axis.name().toLowerCase(Locale.ROOT)+(reverse?"_negative":"_positive");
-            SceneNode content=PanelStyle.column();ui.label(content,key,false);
+            SceneNode content=PanelStyle.column().size(Size.natural(),Size.natural());ui.label(content,key,false);
             SceneNode option=ui.entry(parent,()->ToolText.trackedText(key),content,()->model.direction(axis,reverse),()->{
                 if(!closed&&!closing&&model.canConfigure())model.configure(axis,reverse);
             });
+            option.size(Size.natural(),Size.natural());
             option.bind(NodeBinding.value(()->!closed&&!closing&&model.canConfigure(),SceneNode::enabled));
         }
         private int modelDimension(){return Minecraft.getMinecraft().thePlayer.dimension;}

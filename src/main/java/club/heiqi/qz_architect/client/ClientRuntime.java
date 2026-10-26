@@ -12,6 +12,7 @@ import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
 import net.minecraft.client.Minecraft;
 import net.minecraft.entity.EntityLivingBase;
 import net.minecraft.util.ChatComponentText;
@@ -23,11 +24,15 @@ import cpw.mods.fml.common.gameevent.TickEvent;
 import cpw.mods.fml.common.network.FMLNetworkEvent;
 import club.heiqi.qz_architect.core.library.SharedContentAccess;
 import club.heiqi.qz_architect.core.space.SpatialTransform;
+import club.heiqi.qz_architect.core.tool.SingleplayerSession.Outcome;
+import club.heiqi.qz_architect.platform.forge.ArchitectDiagnostics;
+import club.heiqi.uilib.ui.reactive.ReadableSignal;
+import club.heiqi.uilib.ui.reactive.Signal;
 import club.heiqi.uilib.ui.reactive.ReactiveDomain;
 import net.minecraft.client.resources.IReloadableResourceManager;
 import net.minecraft.client.resources.IResourceManagerReloadListener;
 
-/** 客户端输入/准备/绘制装配。单后台工作者，所有平台材质与GL工作回客户端线程。 */
+/** 客户端输入/准备/绘制装配。预览与配置各有有界工作者，平台材质与 GL 工作回客户端线程。 */
 public final class ClientRuntime {
     private club.heiqi.qz_architect.core.tool.SingleplayerSession singleplayer;
     private final ToolController toolController=new ToolController(this);
@@ -42,6 +47,25 @@ public final class ClientRuntime {
     public ToolController toolController(){return toolController;}
     /** 后台结果仅排队；UI 状态与节点始终在客户端状态域内更新。 */
     public void post(Runnable action){returned.add(action);}
+    public ReadableSignal<Boolean> diagnosticsSaving(){return diagnosticsSaving;}
+    /** 游戏级配置不借用世界会话；后台只写同一事实源，回执在客户端域释放全局在途状态。 */
+    public void configureDiagnostics(boolean debug,boolean efficiency,Consumer<Outcome<Void>> reply){
+        java.util.Objects.requireNonNull(reply,"诊断配置回执");
+        if(diagnosticsSaving.get())throw new IllegalStateException("诊断配置正在保存，请稍后重试");
+        diagnosticsSaving.set(true);
+        try{settingsWorker.execute(() -> {
+            Outcome<Void> result;
+            try{ArchitectDiagnostics.save(debug,efficiency,() -> true);result=Outcome.ok(null);}
+            catch(IOException|RuntimeException error){
+                org.apache.logging.log4j.LogManager.getLogger("Qz-Architect").error("诊断配置保存失败",error);
+                result=Outcome.failed(error.getMessage()==null?error.getClass().getSimpleName():error.getMessage());
+            }
+            Outcome<Void> fixed=result;
+            post(() -> {diagnosticsSaving.set(false);reply.accept(fixed);});
+        });}catch(RejectedExecutionException error){
+            diagnosticsSaving.set(false);throw new IllegalStateException("后台工作队列繁忙，请稍后重试",error);
+        }
+    }
     private void clearWorldPreviews(){
         for(Integer id:new ArrayList<>(worldPreviews.values()))close(id);
         worldPreviews.clear();instanceSnapshot=java.util.Collections.emptyList();worldDimension=Integer.MIN_VALUE;worldDirty=true;
@@ -91,6 +115,9 @@ public final class ClientRuntime {
     }
     private final SharedContentAccess content;
     private final ThreadPoolExecutor worker;
+    // 小文件保存独立排队，关闭探针无需等待大蓝图预览读取；守护工作者随客户端进程结束。
+    private final ThreadPoolExecutor settingsWorker=new ThreadPoolExecutor(1,1,0,TimeUnit.MILLISECONDS,new ArrayBlockingQueue<>(1),r->{
+        Thread thread=new Thread(r,"Qz-Architect settings writer");thread.setDaemon(true);return thread;});
     private final ConcurrentLinkedQueue<Runnable> returned=new ConcurrentLinkedQueue<>();
     private final Map<Integer,PreviewSession> sessions=new LinkedHashMap<>();
     private final PreviewPlanner planner=new PreviewPlanner();
@@ -98,6 +125,7 @@ public final class ClientRuntime {
     private final ReactiveDomain uiDomain=ReactiveDomain.direct();
     private club.heiqi.uilib.ui.reactive.Signal<Integer> resourceRevision;
     private club.heiqi.uilib.ui.reactive.Signal<Integer> previewRevision;
+    private Signal<Boolean> diagnosticsSaving;
     private final IResourceManagerReloadListener reload=manager->returned.add(()->{
         resourceRevision.set(resourceRevision.get()+1);for(PreviewSession preview:sessions.values())preview.invalidate();
     });
@@ -139,7 +167,7 @@ public final class ClientRuntime {
     public final Path imports;
     public ClientRuntime(Path directory) throws IOException {
         club.heiqi.qz_architect.client.appearance.VanillaBlockAppearance.installTextures();
-        uiDomain.execute(()->{resourceRevision=uiDomain.signal(0);previewRevision=uiDomain.signal(0);});
+        uiDomain.execute(()->{resourceRevision=uiDomain.signal(0);previewRevision=uiDomain.signal(0);diagnosticsSaving=uiDomain.signal(false);});
         Files.createDirectories(directory);imports=directory.resolve("qz-architect/imports");Files.createDirectories(imports);
         content=new SharedContentAccess(directory.resolve("qz-architect/cards"));
         worker=new ThreadPoolExecutor(1,1,0,TimeUnit.MILLISECONDS,new ArrayBlockingQueue<>(16),r->{

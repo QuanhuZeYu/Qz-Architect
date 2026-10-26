@@ -9,6 +9,7 @@ import club.heiqi.qz_architect.core.capture.CaptureJob;
 import club.heiqi.qz_architect.core.tool.SingleplayerSession;
 import club.heiqi.uilib.ui.host.minecraft.MinecraftSceneScreen;
 import club.heiqi.uilib.ui.reactive.Signal;
+import club.heiqi.uilib.ui.scene.control.SceneScrollArea;
 import club.heiqi.uilib.ui.scene.host.ScenePageContext;
 import club.heiqi.uilib.ui.scene.layout.Size;
 import club.heiqi.uilib.ui.scene.node.SceneNode;
@@ -62,18 +63,19 @@ final class CapturePage {
             CaptureDraftEditor editor=new CaptureDraftEditor(page,ui,controller,()->{revision.get();return current()&&!closing&&ready;},this::leave);body.add(editor.node);
             SceneNode footer=ui.footer(panel);
             // 名称与失败详情长度由输入决定，必须限制结果区，给主操作保留空间。
-            SceneNode progress=PanelStyle.column().scrollable(true).clip(true);footer.add(progress);
-            progress.bind(NodeBinding.value(()->Math.max(1,Math.min(PanelStyle.em(page)*8,page.viewportHeight().get()/3)),
+            SceneNode progress=PanelStyle.column();
+            SceneNode progressViewport=SceneScrollArea.create(page,progress).node();footer.add(progressViewport);
+            progressViewport.bind(NodeBinding.value(()->Math.max(1,Math.min(PanelStyle.em(page)*8,page.viewportHeight().get()/3)),
                 (node,height)->node.size(Size.fill(1),Size.natural().bounds(0,height))));
             progress(progress);
             ui.text(progress,this::feedback,true);
-            progress.bind(NodeBinding.value(()->{revision.get();return capture!=null||!controller.captureStatus().isEmpty()||!feedback().isEmpty();},SceneNode::visible));
+            progressViewport.bind(NodeBinding.value(()->{revision.get();return capture!=null||!controller.captureStatus().isEmpty()||!feedback().isEmpty();},SceneNode::visible));
             // 主动作留在固定页脚，长进度文本不会把开始与重新捕获推到滚动区之外。
-            SceneNode actions=PanelStyle.row(footer);
-            button(PanelStyle.cell(actions),"capture_start",PanelStyle.ActionStyle.PRIMARY,()->ready&&editor.ready(),()->{editor.requireReady();problem.set("");controller.captureSelection();});
-            button(PanelStyle.cell(actions),"restart",PanelStyle.ActionStyle.STANDARD,this::canRestart,()->{controller.restart();leave();});
+            SceneNode actions=ui.actions(footer);
+            button(actions,"capture_start",PanelStyle.ActionStyle.PRIMARY,()->ready&&editor.ready(),()->{editor.requireReady();problem.set("");controller.captureSelection();});
+            button(actions,"restart",PanelStyle.ActionStyle.STANDARD,this::canRestart,()->{controller.restart();leave();});
             page.own(controller.observeCapture(()->{if(current())changed();}));
-            page.mountOwned(PanelStyle.frame(page,panel,false,94,42));poll();
+            page.mountOwned(PanelStyle.frame(page,panel,true,94,42));poll();
         }
         private boolean current(){return !closed&&controller.draftCurrent(draft)&&client.session()==session&&(session==null||session.active());}
         private void changed(){if(!closed)revision.set(revision.get()+1);}
@@ -98,7 +100,7 @@ final class CapturePage {
         }
         private String feedback(){revision.get();ToolText.track();return ready?problem.get():ToolController.sessionProblem(session);}
         private void progress(SceneNode parent){
-            SceneNode card=ui.card(parent);
+            SceneNode card=PanelStyle.column();parent.add(card);ui.heading(card,"capture_progress");
             card.bind(NodeBinding.value(()->{revision.get();return capture!=null||!controller.captureStatus().isEmpty();},SceneNode::visible));
             ui.text(card,()->{revision.get();return capture==null?controller.captureStatus():capture.name;},false);
             ui.text(card,()->{revision.get();return capture==null?"":ToolText.trackedText("state_"+capture.state.name().toLowerCase(Locale.ROOT));},false);

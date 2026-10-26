@@ -30,9 +30,7 @@ final class LibraryManagement {
         ui.label(body,"library_delete_hint",true);
         ui.label(body,"library_delete_references",true);
         ui.text(body,()->model.operating.get()?ToolText.trackedText("library_deleting"):model.actionProblem.get(),true);
-        SceneNode footer=PanelStyle.row(8);
-        footer.bind(NodeBinding.value(()->page.viewportWidth().get()>=PanelStyle.em(page)*36,
-            (node,wide)->node.axis(wide?SceneNode.Axis.ROW:SceneNode.Axis.COLUMN)));
+        SceneNode footer=club.heiqi.uilib.ui.scene.layout.SceneLayouts.wrap(8);
         SceneNode cancel=ui.button(footer,()->ToolText.trackedText("cancel"),PanelStyle.ActionStyle.STANDARD,model::cancelDelete);
         cancel.bind(NodeBinding.value(()->!model.operating.get(),SceneNode::enabled));
         SceneNode confirm=ui.button(footer,()->ToolText.trackedText("library_delete_confirm"),PanelStyle.ActionStyle.DANGER,model::delete);

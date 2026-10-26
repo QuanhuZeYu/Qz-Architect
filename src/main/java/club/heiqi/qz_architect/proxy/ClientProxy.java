@@ -10,6 +10,10 @@ import club.heiqi.qz_architect.client.PreviewDevCommand;
 /** 单人客户端只装配输入与展示，世界操作由公共侧的内置服务器会话负责。 */
 public final class ClientProxy extends CommonProxy {
     private ClientRuntime client;
+    public ClientRuntime clientRuntime(){
+        if(client==null)throw new IllegalStateException("客户端尚未初始化");
+        return client;
+    }
     @Override public void useTool(club.heiqi.qz_architect.platform.forge.ArchitectTools.Kind kind, net.minecraft.entity.player.EntityPlayer player){
         if(client!=null)client.toolController().use(kind);
     }

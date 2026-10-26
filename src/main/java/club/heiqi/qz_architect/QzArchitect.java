@@ -7,7 +7,7 @@ import cpw.mods.fml.common.event.FMLServerStartingEvent;
 import cpw.mods.fml.common.event.FMLServerStoppingEvent;
 import club.heiqi.qz_architect.proxy.CommonProxy;
 
-@Mod(modid = QzArchitect.MOD_ID, name = "Qz Architect", version = Tags.VERSION, dependencies = "required-after:qz_uilib@[5.0.0-beta3-miner-ui-r15,6.0.0)")
+@Mod(modid = QzArchitect.MOD_ID, name = "Qz Architect", version = Tags.VERSION, dependencies = "required-after:qz_uilib@[5.0.0-beta3-miner-ui-r15,6.0.0)", guiFactory = "club.heiqi.qz_architect.client.ui.ArchitectConfigGuiFactory")
 public final class QzArchitect {
     public static final String MOD_ID = "qz_architect";
     @SidedProxy(clientSide = "club.heiqi.qz_architect.proxy.ClientProxy", serverSide = "club.heiqi.qz_architect.proxy.CommonProxy")

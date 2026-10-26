@@ -25,31 +25,31 @@ final class CaptureDraftEditor {
         Owner owner=page.scope().child();node=PanelStyle.column().own(owner);
         for(int corner=0;corner<2;corner++)for(int axis=0;axis<3;axis++)coordinates[corner][axis]=new SceneEditState(page.domain(),controller.coordinate(corner,axis));
         name=new SceneEditState(page.domain(),controller.captureName());
+        SceneNode naming=ui.card(node);ui.heading(naming,"name");naming.add(field(name));
+        ui.text(naming,()->{
+            ToolText.track();SceneEditState.Snapshot snapshot=name.snapshot().get();
+            return snapshot.composing?"":controller.nameProblem(snapshot.text);
+        },true);
+        ui.label(naming,"name_hint",true);
+        SceneNode region=ui.card(node);ui.heading(region,"capture_region");ui.label(region,"region_hint",true);
         for(int corner=0;corner<2;corner++){
-            final int index=corner;SceneNode card=ui.card(node),header=PanelStyle.row(card);
-            ui.label(PanelStyle.cell(header),index==0?"corner_a":"corner_b",false);
-            ui.button(PanelStyle.cell(header),()->ToolText.trackedText("reselect"),PanelStyle.ActionStyle.STANDARD,()->{if(!canEdit())return;controller.reselect(index);leave.run();})
-                .bind(NodeBinding.value(this::canEdit,SceneNode::enabled));
-            SceneNode row=PanelStyle.row(card);
+            final int index=corner;SceneNode group=PanelStyle.column();region.add(group);
+            ui.label(group,index==0?"corner_a":"corner_b",false);
+            SceneNode row=PanelStyle.row(group);
             // 窄窗与大字号只改变流向，不替换输入节点或打断组字。
             row.bind(NodeBinding.value(()->PanelStyle.panelWidth(page,94,42)<PanelStyle.em(page)*30?SceneNode.Axis.COLUMN:SceneNode.Axis.ROW,SceneNode::axis));
             for(int axis=0;axis<3;axis++){
                 final int coordinateAxis=axis;SceneEditState state=coordinates[corner][axis];
-                SceneNode cell=PanelStyle.cell(row);ui.text(cell,"XYZ".substring(axis,axis+1),true);cell.add(field(state));
+                SceneNode cell=PanelStyle.cell(row);ui.text(cell,"XYZ".substring(axis,axis+1),false);cell.add(field(state));
                 ui.text(cell,()->{
                     ToolText.track();SceneEditState.Snapshot snapshot=state.snapshot().get();
                     return snapshot.composing?"":controller.coordinateProblem(coordinateAxis,snapshot.text);
                 },true);
             }
+            ui.button(ui.actions(group),()->ToolText.trackedText("reselect"),PanelStyle.ActionStyle.STANDARD,()->{if(!canEdit())return;controller.reselect(index);leave.run();})
+                .bind(NodeBinding.value(this::canEdit,SceneNode::enabled));
         }
-        SceneNode range=ui.card(node);ui.text(range,()->{track();return controller.captureDimensions();},false);
-        ui.label(node,"region_hint",true);
-        ui.label(node,"name",true);node.add(field(name));
-        ui.text(node,()->{
-            ToolText.track();SceneEditState.Snapshot snapshot=name.snapshot().get();
-            return snapshot.composing?"":controller.nameProblem(snapshot.text);
-        },true);
-        ui.label(node,"name_hint",true);
+        ui.text(region,()->{track();return controller.captureDimensions();},false);
         ui.text(node,()->{track();return composing()?ToolText.trackedText("composing"):"";},true);
         observation=page.domain().observe(owner,this::track,()->{observation.refresh();persist();});observation.refresh();persist();
     }
