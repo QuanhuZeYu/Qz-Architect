@@ -148,7 +148,8 @@ final class ForgeCreativeRestoreBackend implements CreativeRestoreJob.Backend {
         if(lease==null||!lease.valid())throw new IOException("恢复期间蓝图来源失效");
         lease.read(reader->null);
         List<CreativeRestoreJob.Operation> operations=new ArrayList<>();long occupied=0,minimum=512;
-        while(stage<paths.length&&operations.size()<256){
+        // 字节额度约束驻留资料；宿主按逐动作截止时间让出执行权。固定条数会让小动作批次反复跨 tick 空等。
+        while(stage<paths.length){
             check();int selected=PHASES[stage];
             ConstructionSliceSpool spool=spools[selected];int length=spool.nextLength();
             if(length<0){spool.close();stage++;if(!operations.isEmpty())break;continue;}

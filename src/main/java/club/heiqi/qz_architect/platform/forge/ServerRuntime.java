@@ -330,6 +330,29 @@ public final class ServerRuntime implements SingleplayerSession.Backend {
             }
         }));
     }
+    @Override public void move(UUID id, long[] anchor, Consumer<Outcome<UUID>> reply) {
+        requireReady(); point(anchor);
+        long[] target=anchor.clone();
+        mutate(() -> {
+            try {
+                InstanceFacts facts=instance(id);authorize(facts);
+                if(restores.running(id)||constructionBusy(facts))throw new IllegalArgumentException("请先停止该实例的建造作业再调整位置");
+                SpatialTransform transform=facts.transform.move(target[0],target[1],target[2]);
+                WorldServer world=world(facts.dimension);
+                long[] first=transform.cell(0,0,0),last=transform.cell(facts.sizeX-1,facts.sizeY-1,facts.sizeZ-1);
+                bounds(world,first[0],first[1],first[2]);bounds(world,last[0],last[1],last[2]);
+                boolean same=true;
+                for(SpatialTransform.Axis axis:SpatialTransform.Axis.values())if(facts.transform.anchor(axis)!=target[axis.ordinal()])same=false;
+                if(same){try{reply.accept(Outcome.ok(id));}finally{nextMutation();}return;}
+                List<InstanceFacts> candidate=new ArrayList<>(instances);
+                candidate.set(candidate.indexOf(facts),facts.move(target[0],target[1],target[2]));
+                save(candidate,id,result -> {
+                    if(result.success())restores.removed(id);
+                    reply.accept(result);
+                });
+            }catch(IllegalArgumentException | ArithmeticException error){try{reply.accept(Outcome.failed(error.getMessage()));}finally{nextMutation();}}
+        });
+    }
     @Override public void remove(UUID instance, Consumer<Outcome<UUID>> reply) {
         requireReady();
         mutate(() -> {

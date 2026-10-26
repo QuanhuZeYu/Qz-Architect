@@ -34,6 +34,19 @@ final class InstancePanel implements AutoCloseable {
         ui.label(identity,"instance",false,PanelStyle.shortId(instance),port.dimension());
         ui.text(identity,()->{InstanceFacts f=model.facts.get();return f==null?"":text.text("anchor",f.transform.anchor(Axis.X),f.transform.anchor(Axis.Y),f.transform.anchor(Axis.Z));},true);
         ui.text(identity,()->{InstanceFacts f=model.facts.get();return f==null?"":text.text("size",f.sizeX,f.sizeY,f.sizeZ);},true);
+        SceneNode position=ui.card(body);ui.heading(position,"position_title");ui.label(position,"position_hint",true);
+        SceneNode coordinates=SceneGrid.create(page,page.domain().computed(owner,()->new SceneGrid.Policy(PanelStyle.em(page)*15,3,6)));position.add(coordinates);
+        for(Axis axis:Axis.values()){
+            SceneNode group=PanelStyle.column();coordinates.add(group);
+            ui.text(group,axis.name(),true);
+            SceneNode steps=PanelStyle.row(group);
+            button(steps,"position_minus",PanelStyle.ActionStyle.STANDARD,model::canMove,()->model.nudge(axis,-1));
+            SceneNode value=PanelStyle.cell(steps);
+            ui.text(value,()->{InstanceFacts f=model.facts.get();return f==null?"—":Long.toString(f.transform.anchor(axis));},false);
+            button(steps,"position_plus",PanelStyle.ActionStyle.STANDARD,model::canMove,()->model.nudge(axis,1));
+        }
+        button(ui.actions(position),"position_grab",PanelStyle.ActionStyle.STANDARD,model::canGrab,model::grab);
+        ui.text(position,()->model.running()||model.constructionBusy()?text.text("position_locked"):"",true);
         SceneNode order=ui.card(body);ui.heading(order,"order_title");ui.label(order,"order_world_hint",true);
         SceneNode directions=SceneGrid.create(page,page.domain().computed(owner,()->new SceneGrid.Policy(PanelStyle.em(page)*7,6,4)));order.add(directions);
         for(Axis axis:Axis.values()){
@@ -92,6 +105,7 @@ final class InstancePanel implements AutoCloseable {
         });
     }
     SceneNode node(){return root;}
+    void feedback(String message){model.problem.set(message);}
     private void direction(SceneNode parent,Axis axis,boolean reverse){
         String key="order_"+axis.name().toLowerCase(Locale.ROOT)+(reverse?"_negative":"_positive");
         SceneNode content=PanelStyle.column().size(Size.natural(),Size.natural());ui.label(content,key,false);

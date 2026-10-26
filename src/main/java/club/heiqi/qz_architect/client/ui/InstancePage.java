@@ -13,21 +13,21 @@ import net.minecraft.world.World;
 /** 游戏入口保留点选身份与屏幕生命周期，呈现复用同一 InstancePanel。 */
 final class InstancePage {
     private InstancePage() {}
-    static void open(ClientRuntime client,UUID instance){
+    static void open(ClientRuntime client,UUID instance,String feedback){
         Minecraft mc=Minecraft.getMinecraft();if(mc.theWorld==null||mc.thePlayer==null)return;
         GuiScreen origin=mc.currentScreen;World world=mc.theWorld;EntityPlayer player=mc.thePlayer;
         int dimension=player.dimension;SingleplayerSession session=client.session();
         client.enqueueUi(()->{
             if(mc.currentScreen!=origin||mc.theWorld!=world||mc.thePlayer!=player||player.dimension!=dimension||client.session()!=session||session==null||!session.ready())return;
-            mc.displayGuiScreen(null);mc.displayGuiScreen(new Screen(client,instance));
+            mc.displayGuiScreen(null);mc.displayGuiScreen(new Screen(client,instance,feedback));
         });
     }
     private static final class Screen extends MinecraftSceneScreen {
         private final ClientRuntime client;
         private final Surface[] surface;
-        Screen(ClientRuntime client,UUID instance){this(client,instance,new Surface[1]);}
-        private Screen(ClientRuntime client,UUID instance,Surface[] surface){
-            super(client.uiDomain(),page->surface[0]=new Surface(page,client,instance));this.client=client;this.surface=surface;
+        Screen(ClientRuntime client,UUID instance,String feedback){this(client,instance,feedback,new Surface[1]);}
+        private Screen(ClientRuntime client,UUID instance,String feedback,Surface[] surface){
+            super(client.uiDomain(),page->surface[0]=new Surface(page,client,instance,feedback));this.client=client;this.surface=surface;
         }
         @Override public void updateScreen(){super.updateScreen();client.post(()->{if(surface[0]!=null)surface[0].poll();});}
         @Override public void onGuiClosed(){if(surface[0]!=null)surface[0].close();super.onGuiClosed();}
@@ -37,9 +37,9 @@ final class InstancePage {
     private static final class Surface implements AutoCloseable {
         private final ClientRuntime client;
         private final InstancePanel panel;
-        Surface(ScenePageContext page,ClientRuntime client,UUID instance){
+        Surface(ScenePageContext page,ClientRuntime client,UUID instance,String feedback){
             this.client=client;panel=new InstancePanel(page,new GamePort(client),instance,ToolText::trackedText,this::leave);
-            page.mountOwned(panel.node());panel.poll();
+            page.mountOwned(panel.node());panel.poll();panel.feedback(feedback);
         }
         void poll(){panel.poll();}
         private void leave(){
@@ -68,5 +68,19 @@ final class InstancePage {
         }
         @Override public boolean creative(){return player.capabilities.isCreativeMode;}
         @Override public void post(Runnable action){client.post(action);}
+        @Override public boolean canGrab(){return current()&&client.toolController().canGrab();}
+        @Override public void grab(UUID instance){
+            Minecraft mc=Minecraft.getMinecraft();GuiScreen origin=mc.currentScreen;
+            client.enqueueUi(()->{
+                if(!current()||mc.currentScreen!=origin)return;
+                try{client.toolController().beginMove(instance);mc.displayGuiScreen(null);}
+                catch(IllegalArgumentException|IllegalStateException error){
+                    client.post(()->{
+                        if(current()&&mc.currentScreen==origin&&origin instanceof Screen&&((Screen)origin).surface[0]!=null)
+                            ((Screen)origin).surface[0].panel.feedback(error.getMessage());
+                    });
+                }
+            });
+        }
     }
 }

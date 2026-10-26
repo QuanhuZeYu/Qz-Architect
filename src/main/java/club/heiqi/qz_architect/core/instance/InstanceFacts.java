@@ -50,5 +50,11 @@ public final class InstanceFacts {
     public InstanceFacts construction(ConstructionConfig config,boolean enabled,boolean stopping,boolean locked,UUID round,long resultRevision,long rows,long completed,String problem){
         return new InstanceFacts(id,owner,content,dimension,sizeX,sizeY,sizeZ,Math.incrementExact(revision),type,phase,scan,transform,display,opacity,contentProblem,config,enabled,stopping,locked,round,resultRevision,rows,completed,problem);
     }
+    /** 位置改变使旧世界扫描与建造进度失效；内容、方向和展示配置保持当前事实。 */
+    public InstanceFacts move(long x,long y,long z) {
+        return new InstanceFacts(id,owner,content,dimension,sizeX,sizeY,sizeZ,Math.incrementExact(revision),type,
+            Phase.ADJUSTING,Scan.NOT_REQUESTED,transform.move(x,y,z),display,opacity,contentProblem,
+            construction,false,false,false,null,0,0,0,"");
+    }
     public boolean contentAvailable() { return contentProblem == null; }
 }

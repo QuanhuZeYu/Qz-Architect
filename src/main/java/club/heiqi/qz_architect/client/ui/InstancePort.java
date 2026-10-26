@@ -9,4 +9,6 @@ interface InstancePort {
     boolean current();
     boolean creative();
     void post(Runnable action);
+    default boolean canGrab(){return false;}
+    default void grab(java.util.UUID instance){throw new IllegalStateException("当前宿主不支持世界抓取");}
 }

@@ -66,7 +66,7 @@ final class InstanceInteraction implements AutoCloseable {
     boolean running(){SingleplayerSession.RestoreStatus status=restore.get();return status!=null&&"RUNNING".equals(status.state);}
     boolean constructionBusy(){
         InstanceFacts item=facts.get();
-        return item!=null&&(item.buildOn||item.buildStopping||item.containerLocked||item.scan==InstanceFacts.Scan.RUNNING||item.scan==InstanceFacts.Scan.STOPPING);
+        return InstanceMovementRules.constructionBusy(item);
     }
     boolean actionable(){return current()&&ready.get()&&facts.get()!=null&&!operating.get();}
     boolean canStart(){InstanceFacts item=facts.get();return actionable()&&creative.get()&&!running()&&!constructionBusy()&&item.contentAvailable();}
@@ -89,6 +89,21 @@ final class InstanceInteraction implements AutoCloseable {
     void start(){poll();if(confirm.get()&&canStart())submit("restore_submitting","",reply->session.restore(id,reply));}
     void stop(){poll();if(canStop())submit("restore_stopping","",reply->session.stopRestore(id,reply));}
     void remove(){poll();if(removeConfirm.get()&&canRemove())submit("interaction_removing","interaction_remove_done",reply->session.remove(id,reply));}
+    boolean canMove(){return canConfigure();}
+    boolean canGrab(){return canMove()&&port.canGrab()&&facts.get().contentAvailable();}
+    void nudge(Axis axis,long delta){
+        poll();if(!canMove())return;
+        InstanceFacts item=facts.get();
+        long[] anchor={item.transform.anchor(Axis.X),item.transform.anchor(Axis.Y),item.transform.anchor(Axis.Z)};
+        try{anchor[axis.ordinal()]=Math.addExact(anchor[axis.ordinal()],delta);}
+        catch(ArithmeticException error){problem.set(text.text("overflow"));return;}
+        submit("position_saving","position_saved",reply->session.move(id,anchor,reply));
+    }
+    void grab(){
+        poll();if(!canGrab())return;
+        try{port.grab(id);}
+        catch(IllegalArgumentException|IllegalStateException error){problem.set(error.getMessage());}
+    }
     void configure(Axis axis,boolean reverse){
         poll();if(!canConfigure()||direction(axis,reverse))return;
         // 方向使用世界轴；其余配置始终从最新服务器事实保留，不以页面默认值覆盖。

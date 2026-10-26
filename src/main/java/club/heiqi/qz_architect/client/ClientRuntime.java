@@ -87,7 +87,7 @@ public final class ClientRuntime {
         Map<java.util.UUID,club.heiqi.qz_architect.core.instance.InstanceFacts> visible=new LinkedHashMap<>();
         for(club.heiqi.qz_architect.core.instance.InstanceFacts fact:facts){
             if(fact.dimension==worldDimension&&fact.contentAvailable()
-                &&PreviewSession.distanceSquared(fact.transform,fact.sizeX,fact.sizeY,fact.sizeZ,mc.thePlayer.posX,mc.thePlayer.posY,mc.thePlayer.posZ)<=distance*distance)
+                &&(toolController.moving(fact.id)||PreviewSession.distanceSquared(fact.transform,fact.sizeX,fact.sizeY,fact.sizeZ,mc.thePlayer.posX,mc.thePlayer.posY,mc.thePlayer.posZ)<=distance*distance))
                 visible.put(fact.id,fact);
         }
         for(java.util.UUID id:new ArrayList<>(worldPreviews.keySet())){
@@ -98,13 +98,28 @@ public final class ClientRuntime {
             }
         }
         for(club.heiqi.qz_architect.core.instance.InstanceFacts fact:visible.values()){
-            if(worldPreviews.containsKey(fact.id))continue;
+            if(worldPreviews.containsKey(fact.id)){
+                previewTransform(fact.id,toolController.moveTransform(fact.id,fact.transform));
+                continue;
+            }
             PreviewSession preview=new PreviewSession(++nextId,fact.dimension);
             preview.source=singleplayer.cardFile(fact.content);preview.expectedContent=fact.content;
             preview.sx=fact.sizeX;preview.sy=fact.sizeY;preview.sz=fact.sizeZ;
-            preview.transform=fact.transform;preview.mode=PreviewSession.Mode.TERRAIN;preview.opacity=fact.opacity;preview.instance=fact.id;
+            preview.transform=toolController.moveTransform(fact.id,fact.transform);preview.mode=PreviewSession.Mode.TERRAIN;preview.opacity=fact.opacity;preview.instance=fact.id;
             sessions.put(preview.id,preview);worldPreviews.put(fact.id,preview.id);
         }
+    }
+    /** 只改变预览变换，复用已有网格，不触碰实例事实与持久化。 */
+    void previewTransform(java.util.UUID instance,SpatialTransform transform){
+        Integer id=worldPreviews.get(instance);PreviewSession preview=id==null?null:sessions.get(id);
+        if(preview!=null)preview.transform=transform;
+    }
+    @SubscribeEvent public void moveMouse(net.minecraftforge.client.event.MouseEvent event){
+        if(event.dwheel!=0&&toolController.moveScroll(event.dwheel))event.setCanceled(true);
+        if(event.button==1&&event.buttonstate&&toolController.moveSubmit())event.setCanceled(true);
+    }
+    @SubscribeEvent public void moveScreen(net.minecraftforge.client.event.GuiOpenEvent event){
+        if(event.gui!=null)toolController.cancelMove();
     }
     /** 文件事件的 stamp 校验也留在后台，客户端帧不做磁盘读取。 */
     private void pollContentChanges(){

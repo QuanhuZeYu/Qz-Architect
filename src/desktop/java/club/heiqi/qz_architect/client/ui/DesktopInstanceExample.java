@@ -49,6 +49,12 @@ final class DesktopInstanceExample implements InstancePort,SingleplayerSession.B
     @Override public void configureConstruction(UUID instance,ConstructionConfig config,Consumer<SingleplayerSession.Outcome<UUID>> reply){
         require(instance);facts=facts.construction(config,false,false,false,null,0,0,0,"");publish();reply.accept(SingleplayerSession.Outcome.ok(id));
     }
+    @Override public void move(UUID instance,long[] anchor,Consumer<SingleplayerSession.Outcome<UUID>> reply){
+        require(instance);
+        if(InstanceMovementRules.locked(facts,session)){reply.accept(SingleplayerSession.Outcome.failed(text.text("position_locked")));return;}
+        facts=facts.move(anchor[0],anchor[1],anchor[2]);publish();
+        session.publishRestores(Collections.emptyList());reply.accept(SingleplayerSession.Outcome.ok(id));
+    }
     @Override public void remove(UUID instance,Consumer<SingleplayerSession.Outcome<UUID>> reply){
         require(instance);facts=null;publish();session.publishRestores(Collections.emptyList());reply.accept(SingleplayerSession.Outcome.ok(id));
     }

@@ -12,6 +12,14 @@ import club.heiqi.qz_architect.core.tool.SingleplayerSession;
 /** 一客户端一选区；右键位置和方向在请求之前复制，等待期间不重新采样。 */
 public final class ToolController {
     private final ClientRuntime runtime;
+    private final InstanceMovement movement;
+    public void beginMove(UUID instance){movement.begin(instance);}
+    public boolean canGrab(){return InstanceMovement.holdingTool();}
+    boolean moving(UUID instance){return movement.holds(instance);}
+    club.heiqi.qz_architect.core.space.SpatialTransform moveTransform(UUID instance,club.heiqi.qz_architect.core.space.SpatialTransform original){return movement.transform(instance,original);}
+    boolean moveScroll(int delta){return movement.scroll(delta);}
+    boolean moveSubmit(){return movement.submit();}
+    void cancelMove(){movement.cancel();}
     private long[] first,second;
     private int dimension=Integer.MIN_VALUE,picking=-1;
     private net.minecraft.world.World draftWorld;
@@ -76,7 +84,7 @@ public final class ToolController {
         return result.toString();
     }
     private UUID captureId;
-    public ToolController(ClientRuntime runtime){this.runtime=runtime;}
+    public ToolController(ClientRuntime runtime){this.runtime=runtime;movement=new InstanceMovement(runtime);}
     public static final class Selection {
         public final long[] first,second;
         Selection(long[] first,long[] second){this.first=first==null?null:first.clone();this.second=second==null?null:second.clone();}
@@ -103,8 +111,9 @@ public final class ToolController {
             captureChanged();
         }));}catch(IllegalStateException error){captureState=CaptureState.EDITING;captureStatus=error.getMessage();captureChanged();throw error;}
     }
-    public void disconnected(){dimension=Integer.MIN_VALUE;draftWorld=null;draftPlayer=null;restart();}
+    public void disconnected(){movement.cancel();dimension=Integer.MIN_VALUE;draftWorld=null;draftPlayer=null;restart();}
     public void tick(){
+        movement.tick();
         Minecraft mc=Minecraft.getMinecraft();
         if(mc.theWorld!=draftWorld||mc.thePlayer!=draftPlayer||mc.thePlayer!=null&&mc.thePlayer.dimension!=dimension){
             restart();draftWorld=mc.theWorld;draftPlayer=mc.thePlayer;dimension=mc.thePlayer==null?Integer.MIN_VALUE:mc.thePlayer.dimension;
@@ -113,6 +122,7 @@ public final class ToolController {
     public void use(ArchitectTools.Kind kind){
         Minecraft mc=Minecraft.getMinecraft();if(mc.thePlayer==null||mc.theWorld==null||mc.currentScreen!=null)return;
         tick();
+        if(movement.active()){movement.submit();return;}
         SingleplayerSession session=runtime.session();
         if(session==null||!session.ready()){ClientRuntime.tell(sessionProblem(session));return;}
         if(kind==ArchitectTools.Kind.CAPTURE){select(mc);return;}
