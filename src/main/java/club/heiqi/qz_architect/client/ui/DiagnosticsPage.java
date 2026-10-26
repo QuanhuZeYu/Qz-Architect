@@ -11,6 +11,7 @@ import club.heiqi.uilib.ui.scene.control.SceneCommand;
 import club.heiqi.uilib.ui.scene.control.SceneIconButton;
 import club.heiqi.uilib.ui.scene.host.ScenePageContext;
 import club.heiqi.uilib.ui.scene.node.SceneNode;
+import club.heiqi.uilib.ui.scene.runtime.NodeBinding;
 import club.heiqi.uilib.ui.settings.SettingsFields;
 import club.heiqi.uilib.ui.settings.SettingsTemplate;
 import net.minecraft.client.Minecraft;
@@ -59,23 +60,24 @@ public final class DiagnosticsPage {
                 .description(() -> ToolText.trackedText("settings_hint"))
                 .labels(() -> ToolText.trackedText("close"),() -> ToolText.trackedText("settings_sections"))
                 .section("diagnostics",() -> ToolText.trackedText("settings_diagnostics"),
-                    () -> ToolText.trackedText("settings_draft_hint"),SceneIconButton.Symbol.SLIDERS,this::diagnostics)
+                    () -> ToolText.trackedText("settings_hint"),SceneIconButton.Symbol.SLIDERS,this::diagnostics)
                 .feedback(this::feedback)
                 .action(() -> ToolText.trackedText("settings_defaults"),SceneCommand.of(this::editable,this::defaults),false)
-                .action(() -> ToolText.trackedText("cancel"),SceneCommand.of(this::editable,this::leave),false)
+                .action(() -> ToolText.trackedText("cancel"),SceneCommand.of(this::current,this::leave),false)
                 .action(saveLabel(),SceneCommand.of(this::editable,this::save),true)
                 .onClose(this::leave);
             page.mountOwned(template.create(page));
         }
-        /** 开关仍是正式字段行；持久化说明作为分类正文，草稿语义由分类说明承担。 */
+        /** 字段与说明进入模板正文；间距随主题字号更新。 */
         private SceneNode diagnostics(ScenePageContext page) {
             SettingsFields fields=new SettingsFields(page);
-            SceneNode content=PanelStyle.column().gap(PanelStyle.em(page));
+            SceneNode content=PanelStyle.column().bind(NodeBinding.value(() -> PanelStyle.em(page),SceneNode::gap));
             content.add(fields.toggle(() -> ToolText.trackedText("settings_debug"),() -> ToolText.trackedText("settings_debug_hint"),
                 debug,next -> edit(debug,next),this::editable,() -> ""));
             content.add(fields.toggle(() -> ToolText.trackedText("settings_efficiency"),() -> ToolText.trackedText("settings_efficiency_hint"),
                 efficiency,next -> edit(efficiency,next),this::editable,() -> ""));
-            new PanelStyle(page).label(content,"settings_persistence",true);
+            PanelStyle ui=new PanelStyle(page);
+            ui.label(content,"settings_persistence",true);ui.label(content,"settings_draft_hint",true);
             return content;
         }
         private SceneNode feedback(ScenePageContext page) {
