@@ -7,26 +7,21 @@ import cpw.mods.fml.common.event.FMLInitializationEvent;
 import club.heiqi.qz_architect.client.ClientRuntime;
 import club.heiqi.qz_architect.client.PreviewDevCommand;
 
-/** 客户端装配只加载客户端类型，独立服务器仍使用公共proxy。 */
+/** 单人客户端只装配输入与展示，世界操作由公共侧的内置服务器会话负责。 */
 public final class ClientProxy extends CommonProxy {
     private ClientRuntime client;
-    @Override public void useTool(club.heiqi.qz_architect.platform.forge.ArchitectTools.Kind kind,net.minecraft.entity.player.EntityPlayer player){
+    @Override public void useTool(club.heiqi.qz_architect.platform.forge.ArchitectTools.Kind kind, net.minecraft.entity.player.EntityPlayer player){
         if(client!=null)client.toolController().use(kind);
     }
-    @Override public boolean selectionProgress(){return client!=null&&client.toolController()!=null&&client.toolController().progressMode();}
-    @Override protected java.nio.file.Path gameRoot(){return Minecraft.getMinecraft().mcDataDir.toPath().toAbsolutePath().normalize();}
-    @Override protected club.heiqi.qz_architect.core.library.BlueprintLibrary singleplayerLibrary(){
-        if(client==null||client.contents()==null)throw new IllegalStateException("单人捕获本地蓝图库尚未初始化");
-        return client.contents().library();
+    @Override protected boolean privateSingleplayer(net.minecraft.server.MinecraftServer server){
+        return server instanceof net.minecraft.server.integrated.IntegratedServer
+            && !((net.minecraft.server.integrated.IntegratedServer)server).getPublic();
     }
-    public void initialize(FMLInitializationEvent event){
+    @Override protected java.nio.file.Path gameRoot(){return Minecraft.getMinecraft().mcDataDir.toPath().toAbsolutePath().normalize();}
+    @Override public void initialize(FMLInitializationEvent event){
         super.initialize(event);
-        try{client=new ClientRuntime(Minecraft.getMinecraft().mcDataDir.toPath().resolve("qz-architect-client"));}
-        catch(IOException e){throw new IllegalStateException("无法打开客户端蓝图库",e);}
-        client.attachNetwork(instanceNetwork);
-        try { client.attachContentNetwork(contentNetwork); }
-        catch(IOException e) { throw new IllegalStateException("无法打开客户端内容库", e); }
-        client.attachToolNetwork(toolNetwork);
+        try{client=new ClientRuntime(gameRoot());}
+        catch(IOException error){throw new IllegalStateException("无法打开单人蓝图库",error);}
         if(Boolean.getBoolean("qz.architect.dev"))ClientCommandHandler.instance.registerCommand(new PreviewDevCommand(client));
     }
 }

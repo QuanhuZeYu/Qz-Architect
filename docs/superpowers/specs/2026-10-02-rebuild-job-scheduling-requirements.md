@@ -1,12 +1,12 @@
 # 重构专题：作业调度、执行预算与区块加载需求
 
-状态：需求已在对话中逐项认可，整理稿待用户书面评审。只确定高层业务规则，不编写实现计划、产品代码或测试。
+本文保留预算、宿主线程、等待和安全收尾原则；建造相关部分暂缓，不要求本轮工具装配建造。现行工具业务见[单人工具规格](2026-10-26-singleplayer-tools-design.md)。
 
 ## 1. 目的与范围
 
-统一捕获、建造扫描、建造执行、复查与收尾的推进机会、主线程耗时和区块占用。承接[捕获设计](2026-10-02-rebuild-content-capture-design.md)、[建造设计](2026-10-02-rebuild-construction-design.md)与[建造适配设计](2026-10-02-rebuild-construction-adapter-design.md)。网络传输见[传输设计](2026-10-02-rebuild-content-transfer-design.md)，客户端预览见[预览设计](2026-10-02-rebuild-preview-design.md)，停机与异常恢复见[停机与恢复设计](2026-10-02-rebuild-job-recovery-design.md)。
+统一捕获、建造扫描、建造执行、复查与收尾的推进机会、主线程耗时和区块占用。承接[捕获设计](2026-10-02-rebuild-content-capture-design.md)、[建造设计](2026-10-02-rebuild-construction-design.md)与[建造适配设计](2026-10-02-rebuild-construction-adapter-design.md)。客户端预览见[预览设计](2026-10-02-rebuild-preview-design.md)，停机与异常恢复见[停机与恢复设计](2026-10-02-rebuild-job-recovery-design.md)。
 
-核心不依赖 Minecraft／Forge 类型、NBT API 或平台 tick。平台提供线程、计时、世界访问与区块加载能力。玩家离线不停止已开启作业。
+核心不依赖 Minecraft／Forge 类型、NBT API 或平台 tick。平台提供线程、计时、世界访问与区块加载能力。当前单人关闭世界时，未发布捕获按取消收尾，实例预览与旧会话释放。
 
 ## 2. 作业与轮转
 

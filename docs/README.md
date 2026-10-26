@@ -1,21 +1,22 @@
 # Qz-Architect 文档导航
 
-当前生产实现采用从零重构的通用语义、PNG 卡片、实例与作业模型。旧版源码、接口和被替代的过程文档由 Git 历史保存，不能用旧实现说明约束当前架构。
+[单人工具闭环](superpowers/specs/2026-10-26-singleplayer-tools-design.md)是当前唯一工具合同：捕获 → 单库保存 → 浏览 → 放置预览实例。建造暂缓；旧多人 UI、传输、请求同步及调整规格已移除。其余专题只维护跨模块原则，不扩张当前入口。
 
 ## 使用与接入
 
-- [根 README](../README.md)：使用入口、构建和运行依赖。
-- [功能现状](使用文档/功能现状.md)：已接入能力与明确限制。
-- [内容贡献者接入](使用文档/内容贡献者接入.md)：捕获、语义、外观与建造职责。
-- [人工验证](实机验证-实例预览与扫描.md)：由用户执行的真实链路步骤。
+- [根 README](../README.md)：使用入口与构建依赖。
+- [功能现状](使用文档/功能现状.md)：本轮范围及验证缺口。
+- [内容贡献者接入](使用文档/内容贡献者接入.md)：语义、捕获与外观职责。
+- [人工验证](实机验证-实例预览与扫描.md)：当前闭环的短步骤，尚非验收结果。
 
-## 现行设计
+## 通用原则
 
-从[通用语义与作业逻辑网络](superpowers/specs/2026-10-02-rebuild-semantic-logic-network-design.md)进入相关专题。裁定按明确业务决定的先后解释，文件日期和整理时间不产生新的业务规则。
-
+- [高层逻辑网络](superpowers/specs/2026-10-02-rebuild-semantic-logic-network-design.md)：职责、内容语义与错误边界。
 - 内容：[存储](superpowers/specs/2026-10-02-rebuild-content-storage-design.md)、[捕获](superpowers/specs/2026-10-02-rebuild-content-capture-design.md)、[贡献契约](superpowers/specs/2026-10-02-rebuild-content-contract-design.md)。
-- 实例：[内容同步](superpowers/specs/2026-10-02-rebuild-blueprint-entity-content-sync-design.md)、[调整](superpowers/specs/2026-10-02-rebuild-blueprint-entity-adjustment-design.md)、[操作请求](superpowers/specs/2026-10-02-rebuild-instance-request-sync-design.md)。
-- 作业：[建造](superpowers/specs/2026-10-02-rebuild-construction-design.md)、[适配能力](superpowers/specs/2026-10-02-rebuild-construction-adapter-design.md)、[调度](superpowers/specs/2026-10-02-rebuild-job-scheduling-design.md)、[恢复](superpowers/specs/2026-10-02-rebuild-job-recovery-design.md)。
-- 客户端：[传输与蓝图库](superpowers/specs/2026-10-02-rebuild-content-transfer-design.md)、[预览](superpowers/specs/2026-10-02-rebuild-preview-design.md)、[交互与 UI](superpowers/specs/2026-10-02-rebuild-client-ui-design.md)、[世界点选](superpowers/specs/2026-10-02-rebuild-world-interaction-design.md)。
+- 运行：[流水线与格式组织](superpowers/specs/2026-10-02-rebuild-first-milestone-design.md)、[调度](superpowers/specs/2026-10-02-rebuild-job-scheduling-design.md)、[只读预览](superpowers/specs/2026-10-02-rebuild-preview-design.md)。
 
-职责和实现意图写在最近的源码注释；旧实施清单只证明当时进度，实际能力与验证范围以当前代码和原始反馈为准。协作与授权边界见[AGENTS](../AGENTS.md)。
+## 暂缓专题
+
+[建造](superpowers/specs/2026-10-02-rebuild-construction-design.md)、[建造适配](superpowers/specs/2026-10-02-rebuild-construction-adapter-design.md)与[作业恢复](superpowers/specs/2026-10-02-rebuild-job-recovery-design.md)保留既有业务原则，待明确恢复该范围时再核对，不约束本轮单人实例文件与工具。
+
+当前施工顺序见[单人实施计划](superpowers/plans/2026-10-26-singleplayer-tools.md)。职责与实现意图写在最近的源码注释，不另积累过程报告。授权策略仍见[AGENTS](../AGENTS.md)。

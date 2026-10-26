@@ -4,7 +4,6 @@ import java.io.Closeable;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardWatchEventKinds;
 import java.nio.file.WatchEvent;
 import java.nio.file.WatchKey;
@@ -21,7 +20,7 @@ import club.heiqi.qz_architect.storage.binary.BodyReader;
 import club.heiqi.qz_architect.storage.png.CardValidator;
 import club.heiqi.qz_architect.storage.png.PngCardReader;
 
-/** 正式客户端库的只读取得服务；源卡片先快照并完整校验，展示不持有来源世界或捕获态。 */
+/** 正式 PNG 的共享只读租约；完整校验后直接打开，不另建客户端副本库。 */
 public final class SharedContentAccess implements Closeable {
     private final Path directory;
     private final WatchService watcher;
@@ -59,49 +58,42 @@ public final class SharedContentAccess implements Closeable {
             }
         }
     }
-    /** 只由有界后台工作队列调用。副本校验后发布；同 UUID 不同本体拒绝覆盖。 */
-    public synchronized Lease importCard(Path source) throws IOException {
+    /** 只由有界后台工作队列调用。发布方不覆盖活跃卡片；外部修改通过 stamp 与文件事件使租约失效。 */
+    public synchronized Lease acquire(Path source) throws IOException {
         if (closed) throw new IOException("内容服务已关闭");
         source = source.toAbsolutePath().normalize();
         Path parent = source.getParent();
         importingParents.add(parent);
-        Path temporary = null;
         try {
             watch(parent);
-            Stamp before = stamp(source);
-            temporary = Files.createTempFile(directory, "import-", ".png");
-            Files.copy(source, temporary, StandardCopyOption.REPLACE_EXISTING);
-            if (!before.equals(stamp(source))) throw new IOException("导入期间原始卡片已变化，请重新打开");
-            BlueprintIdentity identity = CardValidator.validate(temporary);
-            Path target = directory.resolve(identity.id + ".png");
-            if (Files.exists(target)) {
-                Stamp existing = stamp(target);
-                if (!identity.equals(CardValidator.validate(target))) throw new IOException("同 UUID 不同本体，拒绝覆盖");
-                if (!existing.equals(stamp(target))) throw new IOException("校验期间正式文件已变化");
-            } else Files.move(temporary, target, StandardCopyOption.ATOMIC_MOVE);
+            Stamp version = stamp(source);
+            BlueprintIdentity identity = CardValidator.validate(source);
+            if (!version.equals(stamp(source))) throw new IOException("校验期间蓝图已变化，请重新打开");
             Entry current = entries.get(identity);
             if (current != null && !current.invalid) {
                 synchronized (current) {
-                    if (!current.disposed) { current.users++; current.origins.put(source, before); return new Lease(current); }
+                    if (!current.disposed && current.path.equals(source) && current.version.equals(version)) {
+                        current.users++; return new Lease(current);
+                    }
                 }
             }
-            // 校验身份绑定实际打开文件的版本；Windows 下不覆盖已有活跃句柄。
-            Stamp version = stamp(target);
-            PngCardReader png = new PngCardReader(target);
+            PngCardReader png = new PngCardReader(source);
             try {
-                if (!identity.equals(png.identity())) throw new IOException("正式文件身份变化");
+                if (!identity.equals(png.identity())) throw new IOException("蓝图身份已变化");
                 BodyReader reader = new BodyReader(png);
-                if (!version.equals(stamp(target))) { reader.close(); throw new IOException("打开期间正式文件变化"); }
-                Entry entry = new Entry(identity, target, version, reader);
-                entry.origins.put(source, before); entries.put(identity, entry);
+                if (!version.equals(stamp(source))) { reader.close(); throw new IOException("打开期间蓝图已变化"); }
+                Entry entry = new Entry(identity, source, version, reader);
+                entry.origins.put(source, version);
+                // 替换后旧租约不再参与事件枚举，必须先失效，不能留下脱离跟踪的读者。
+                if (current != null) { synchronized (current) { current.invalid=true; disposeIfUnused(current); } }
+                entries.put(identity, entry);
                 return new Lease(entry);
-            } catch (IOException | RuntimeException e) { png.close(); throw e; }
+            } catch (IOException | RuntimeException error) { png.close(); throw error; }
         } finally {
-            importingParents.remove(parent);
-            try { if (temporary != null) Files.deleteIfExists(temporary); } finally { pruneWatches(); }
+            importingParents.remove(parent); pruneWatches();
         }
     }
-    /** 平台观察文件事件；stamp是平台变化检测，不承诺防御保留同一时间/长度的恶意原地写。私有文件由本服务独占发布。 */
+    /** 后台观察文件事件；stamp 用于平台变化检测，正式卡片发布后只读。 */
     public void pollChanges() { pollChanges(System.nanoTime() + 1_000_000, 32); }
     /** 每次只消费有限事件；尚未处理的批次保留游标，不丢掉deadline之后的失效通知。 */
     public void pollChanges(long deadlineNanos, int maxEvents) {
