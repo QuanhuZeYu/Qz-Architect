@@ -9,6 +9,7 @@ import club.heiqi.qz_architect.core.instance.InstanceFacts;
 import club.heiqi.qz_architect.core.tool.SingleplayerSession;
 import club.heiqi.qz_architect.storage.png.PngCardReader;
 import club.heiqi.uilib.ui.reactive.Signal;
+import club.heiqi.uilib.ui.scene.edit.SceneEditState;
 import club.heiqi.uilib.ui.scene.host.ScenePageContext;
 import net.minecraft.client.Minecraft;
 import net.minecraft.entity.player.EntityPlayer;
@@ -23,7 +24,8 @@ final class LibraryBrowser implements AutoCloseable {
     final Signal<Boolean> ready, loading, operating;
     final Signal<String> queryProblem, actionProblem, notice;
     final Signal<Integer> cardPage, instancePage;
-    final Signal<UUID> next;
+    final Signal<UUID> next, deleteConfirm;
+    final SceneEditState name;
     final long[] target;
     private final double[] look;
     private final ClientRuntime client;
@@ -37,7 +39,7 @@ final class LibraryBrowser implements AutoCloseable {
     private UUID requestedCursor;
     private int requestedPage;
     private boolean pending=true, inFlight, closed;
-    private long queryVersion;
+    private long queryVersion, synchronizeNameVersion=-1;
     private UUID placedId;
 
     LibraryBrowser(ScenePageContext page, ClientRuntime client, long[] target, double[] look) {
@@ -47,7 +49,8 @@ final class LibraryBrowser implements AutoCloseable {
         selected=page.domain().signal(null); selectedInstance=page.domain().signal(null); removeConfirm=page.domain().signal(null);
         ready=page.domain().signal(false); loading=page.domain().signal(false); operating=page.domain().signal(false);
         queryProblem=page.domain().signal(""); actionProblem=page.domain().signal(""); notice=page.domain().signal(""); sessionProblem=page.domain().signal("");
-        cardPage=page.domain().signal(0); instancePage=page.domain().signal(0); next=page.domain().signal(null); page.own(this);
+        cardPage=page.domain().signal(0); instancePage=page.domain().signal(0); next=page.domain().signal(null);
+        deleteConfirm=page.domain().signal(null); name=new SceneEditState(page.domain(),""); page.own(this);
     }
 
     boolean current() {
@@ -72,15 +75,21 @@ final class LibraryBrowser implements AutoCloseable {
     }
 
     void search(String text) { requestedSearch=text; request(null,0); }
-    void refresh() { request(null,0); }
+    void refresh() { request(requestedCursor,requestedPage,true); }
+    void firstPage() { request(null,0); }
     void nextPage() { if(!loading.get() && next.get()!=null)request(next.get(),cardPage.get()+1); }
-    private void request(UUID cursor,int index) {
+    private void request(UUID cursor,int index) { request(cursor,index,false); }
+    private void request(UUID cursor,int index,boolean preserveSelection) {
         if(closed)return;
-        requestedCursor=cursor; requestedPage=index; pending=true; queryVersion++;
-        loading.set(true); queryProblem.set(""); selected.set(null); next.set(null); cards.set(Collections.emptyList());
+        requestedCursor=cursor; requestedPage=index; pending=true; queryVersion++; synchronizeNameVersion=-1;
+        loading.set(true); queryProblem.set(""); deleteConfirm.set(null);
+        if(!preserveSelection) { selected.set(null); cards.set(Collections.emptyList()); }
+        next.set(null);
     }
     private void dispatchQuery() {
         long version=queryVersion; UUID cursor=requestedCursor; int index=requestedPage; String search=requestedSearch;
+        // 同步资格只随这次查询消费；失败、抛错或后续请求替换都不能传给普通刷新。
+        boolean synchronizeName=version==synchronizeNameVersion; synchronizeNameVersion=-1;
         pending=false; inFlight=true; loading.set(true);
         try {
             session.library(search,cursor,result->client.post(()->{
@@ -88,13 +97,61 @@ final class LibraryBrowser implements AutoCloseable {
                 inFlight=false;
                 if(version!=queryVersion)return;
                 loading.set(false);
-                if(result.success()) { cards.set(result.value.cards); next.set(result.value.next); cardPage.set(index); }
+                if(result.success()) {
+                    PngCardReader.Summary previous=selected.get(), replacement=null;
+                    if(previous!=null)for(PngCardReader.Summary card:result.value.cards)if(card.identity.id.equals(previous.identity.id)){replacement=card;break;}
+                    cards.set(result.value.cards); next.set(result.value.next); cardPage.set(index); selected.set(replacement);
+                    // 仅保存后的回读接纳服务端规范化名称；普通刷新保留未保存草稿。
+                    if(synchronizeName && replacement!=null)name.reset(replacement.name);
+                }
                 else queryProblem.set(result.error);
             }));
         } catch(IllegalStateException error) { inFlight=false; loading.set(false); queryProblem.set(error.getMessage()); }
     }
 
-    void select(PngCardReader.Summary card) { if(actionable() && !loading.get())selected.set(card); }
+    void select(PngCardReader.Summary card) {
+        if(!actionable() || loading.get())return;
+        PngCardReader.Summary previous=selected.get();
+        selected.set(card); deleteConfirm.set(null); actionProblem.set(""); notice.set("");
+        if(card==null || previous==null || !previous.identity.equals(card.identity))name.reset(card==null?"":card.name);
+    }
+    boolean canRename() {
+        PngCardReader.Summary card=selected.get(); SceneEditState.Snapshot draft=name.snapshot().get();
+        return actionable() && !loading.get() && card!=null && !draft.composing && !draft.text.trim().isEmpty() && !draft.text.equals(card.name);
+    }
+    void rename() {
+        if(!canRename())return;
+        PngCardReader.Summary card=selected.get(); String draft=name.text().get();
+        operating.set(true); actionProblem.set(""); notice.set("library_saving");
+        try {
+            session.renameBlueprint(card.identity,draft,result->client.post(()->{
+                if(!current())return;
+                operating.set(false);
+                if(result.success()) { notice.set("library_saved"); refresh(); synchronizeNameVersion=queryVersion; }
+                else { notice.set(""); actionProblem.set(result.error); }
+            }));
+        } catch(IllegalStateException error) { operating.set(false); notice.set(""); actionProblem.set(error.getMessage()); }
+    }
+    void requestDelete() {
+        if(actionable() && !loading.get() && selected.get()!=null) {
+            actionProblem.set(""); notice.set(""); deleteConfirm.set(selected.get().identity.id);
+        }
+    }
+    boolean deleting() { return selected.get()!=null && selected.get().identity.id.equals(deleteConfirm.get()); }
+    void cancelDelete() { if(!operating.get())deleteConfirm.set(null); }
+    void delete() {
+        if(!actionable() || loading.get() || !deleting())return;
+        PngCardReader.Summary card=selected.get();
+        operating.set(true); actionProblem.set(""); notice.set("library_deleting");
+        try {
+            session.deleteBlueprint(card.identity,result->client.post(()->{
+                if(!current())return;
+                operating.set(false);
+                if(result.success()) { deleteConfirm.set(null); selected.set(null); name.reset(""); notice.set("library_deleted"); refresh(); }
+                else { notice.set(""); actionProblem.set(result.error); }
+            }));
+        } catch(IllegalStateException error) { operating.set(false); notice.set(""); actionProblem.set(error.getMessage()); }
+    }
     void selectInstance(UUID id) { if(actionable()){selectedInstance.set(id); removeConfirm.set(null);} }
     InstanceFacts instance() {
         UUID id=selectedInstance.get();
@@ -139,6 +196,7 @@ final class LibraryBrowser implements AutoCloseable {
     String message() {
         String unavailable=availability(); if(!unavailable.isEmpty())return unavailable;
         if(!actionProblem.get().isEmpty())return actionProblem.get();
+        if(!queryProblem.get().isEmpty())return queryProblem.get();
         String key=notice.get();
         if(key.isEmpty())return "";
         return key.equals("placed")?ToolText.trackedText(key,PanelStyle.shortId(placedId)):ToolText.trackedText(key);

@@ -1,12 +1,10 @@
 package club.heiqi.qz_architect.platform.forge.construction;
 
-import java.io.BufferedOutputStream;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
-import java.io.RandomAccessFile;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -18,6 +16,8 @@ import net.minecraft.nbt.NBTTagDouble;
 import net.minecraft.nbt.NBTTagFloat;
 import net.minecraft.nbt.NBTTagList;
 import club.heiqi.qz_architect.core.construction.CreativeRestoreJob;
+import club.heiqi.qz_architect.core.construction.ConstructionSliceOrder;
+import club.heiqi.qz_architect.core.construction.ConstructionSliceSpool;
 import club.heiqi.qz_architect.core.content.ContentRecord;
 import club.heiqi.qz_architect.core.content.SemanticValue;
 import club.heiqi.qz_architect.core.instance.InstanceFacts;
@@ -25,8 +25,8 @@ import club.heiqi.qz_architect.core.library.BlueprintLibrary;
 import club.heiqi.qz_architect.core.library.SharedContentAccess;
 import club.heiqi.qz_architect.core.storage.ContentReader;
 import club.heiqi.qz_architect.platform.forge.content.NbtSnapshot;
-import club.heiqi.qz_architect.storage.binary.BodyWriter;
 import club.heiqi.qz_architect.storage.binary.ValueCodec;
+import club.heiqi.qz_architect.storage.binary.BodyWriter;
 
 /** 仅后台使用。先验证整份输入并流式分阶段落临时清单，避免缺来源时已破坏现场。
  * 清单是本作业的临时执行资料，不是事务日志，不支持自动重放或回滚。 */
@@ -39,28 +39,40 @@ final class ForgeCreativeRestoreBackend implements CreativeRestoreJob.Backend {
     private SharedContentAccess access;
     private SharedContentAccess.Lease lease;
     private Path directory;
-    private final Path[] paths=new Path[7];
-    private final DataOutputStream[] outputs=new DataOutputStream[7];
-    private RandomAccessFile input;
+    private final Path[] paths=new Path[7],indexes=new Path[7];
+    private final ConstructionSliceSpool[] spools=new ConstructionSliceSpool[7];
+    private final ConstructionSliceOrder order;
     private volatile boolean cancelled;
     private volatile String detail="预检原始恢复资料";
+    // 类型预检先于写世界；实体等方块、TE、光照、更新和核验完成后才生成。
+    private static final int[] PHASES={6,0,1,3,4,5,2};
+    private static final String[] NAMES={"预检来源类型注册","恢复全部方块","恢复全部TE","重建光照","发布世界更新","核验恢复结果","恢复实体"};
     private int stage;
     private long total,available;
     ForgeCreativeRestoreBackend(InstanceFacts facts,BlueprintLibrary library,ForgeCreativeRestoreWorld world){
         this.facts=facts;this.library=library;this.world=world;this.height=world.height();
+        this.order=new ConstructionSliceOrder(facts);
     }
     /** 不通过 Future.cancel 丢掉仍在读写的任务所有权。 */
     private void check(){if(cancelled)throw new java.util.concurrent.CancellationException("创造恢复已取消");}
     @Override public void cancel(){cancelled=true;}
     @Override public String detail(){return detail;}
     @Override public long prepare(long bytes)throws IOException {
-        available=bytes;check();Path card=library.file(facts.content.id);
+        available=bytes;check();
+        // 先验证两端世界边界，避免为不可能执行的实例初始化大型层索引。
+        int[] min=position(0,0,0),max=position(facts.sizeX-1,facts.sizeY-1,facts.sizeZ-1);
+        Path card=library.file(facts.content.id);
         access=new SharedContentAccess(card.getParent());lease=access.acquire(card);
         if(!facts.content.equals(lease.identity()))throw new IOException("创造恢复蓝图身份冲突");
         directory=Files.createTempDirectory("qz-creative-");
-        for(int i=0;i<paths.length;i++){paths[i]=directory.resolve(i+".work");outputs[i]=new DataOutputStream(new BufferedOutputStream(Files.newOutputStream(paths[i])));}
+        for(int i=0;i<paths.length;i++){
+            check();paths[i]=directory.resolve(i+".work");indexes[i]=directory.resolve(i+".heads");
+            spools[i]=new ConstructionSliceSpool(paths[i],indexes[i],i==3||i==6?1:order.count(),ValueCodec.MAX_BYTES,this::check);
+        }
         lease.read(reader->{
             if(reader.sizeX()!=facts.sizeX||reader.sizeY()!=facts.sizeY||reader.sizeZ()!=facts.sizeZ)throw new IOException("实例与来源尺寸不符");
+            // 来源空间页没有解压缓存，必须按页只读一次；方向由磁盘层头索引表达。
+            // 每条编码正文仅追加一次，层内无顺序承诺，后台消费层链而非逐层重读来源。
             int page=BodyWriter.PAGE_SIZE;
             for(long x=0;x<facts.sizeX;x=Math.addExact(x,page))for(long y=0;y<facts.sizeY;y=Math.addExact(y,page))for(long z=0;z<facts.sizeZ;z=Math.addExact(z,page)){
                 check();reader.readCells(x,y,z,Math.min(facts.sizeX-1,x+page-1),Math.min(facts.sizeY-1,y+page-1),Math.min(facts.sizeZ-1,z+page-1),
@@ -68,12 +80,11 @@ final class ForgeCreativeRestoreBackend implements CreativeRestoreJob.Backend {
             }
             check();reader.readEntities(0,0,0,facts.sizeX,facts.sizeY,facts.sizeZ,this::entity);return null;
         });
-        // 光照按区块只重建一次，随后才逐格邻居通知，最后再独立核验所有方块。
-        int[] min=position(0,0,0),max=position(facts.sizeX-1,facts.sizeY-1,facts.sizeZ-1);
+        // 光照按区块只重建一次，随后逐格邻居通知、独立核验，实体最后生成。
         for(int cx=min[0]>>4;cx<=max[0]>>4;cx++)for(int cz=min[2]>>4;cz<=max[2]>>4;cz++){
             check();write(3,cx<<4,0,cz<<4,"",0,null,false);
         }
-        for(int i=0;i<outputs.length;i++){outputs[i].close();outputs[i]=null;}
+        for(ConstructionSliceSpool spool:spools){check();spool.seal();}
         detail="恢复全部方块";return total;
     }
     private int[] position(long x,long y,long z)throws IOException {
@@ -130,7 +141,7 @@ final class ForgeCreativeRestoreBackend implements CreativeRestoreJob.Backend {
         data.writeInt(x);data.writeInt(y);data.writeInt(z);data.writeUTF(identity);data.writeInt(metadata);data.writeBoolean(tile);
         data.writeInt(nbt==null?0:nbt.length);if(nbt!=null)data.write(nbt);data.flush();byte[] payload=bytes.toByteArray();
         if(payload.length>ValueCodec.MAX_BYTES||charge(payload.length)>available)throw new IOException("单条创造恢复资料超过快照额度或片段上限："+payload.length);
-        outputs[phase].writeInt(payload.length);outputs[phase].write(payload);total=Math.incrementExact(total);
+        spools[phase].append(phase==3||phase==6?0:order.slice(x,y,z),payload);total=Math.incrementExact(total);
     }
     @Override public CreativeRestoreJob.Next next(long bytes)throws IOException {
         if(cancelled)return new CreativeRestoreJob.Next(Collections.emptyList(),512,true);
@@ -138,31 +149,33 @@ final class ForgeCreativeRestoreBackend implements CreativeRestoreJob.Backend {
         lease.read(reader->null);
         List<CreativeRestoreJob.Operation> operations=new ArrayList<>();long occupied=0,minimum=512;
         while(stage<paths.length&&operations.size()<256){
-            check();int selected=stage==0?6:stage-1;
-            if(input==null)input=new RandomAccessFile(paths[selected].toFile(),"r");
-            if(input.getFilePointer()==input.length()){input.close();input=null;stage++;continue;}
-            long offset=input.getFilePointer();int length=input.readInt();
-            if(length<=0||length>ValueCodec.MAX_BYTES||length>input.length()-input.getFilePointer())throw new IOException("创造恢复临时清单截断或长度非法");
-            long charged=charge(length);if(charged>bytes-occupied){input.seek(offset);minimum=charged;break;}
-            byte[] payload=new byte[length];input.readFully(payload);DataInputStream data=new DataInputStream(new ByteArrayInputStream(payload));
+            check();int selected=PHASES[stage];
+            ConstructionSliceSpool spool=spools[selected];int length=spool.nextLength();
+            if(length<0){spool.close();stage++;if(!operations.isEmpty())break;continue;}
+            long charged=charge(length);if(charged>bytes-occupied){minimum=charged;break;}
+            byte[] payload=spool.read();DataInputStream data=new DataInputStream(new ByteArrayInputStream(payload));
             int x=data.readInt(),y=data.readInt(),z=data.readInt();String identity=data.readUTF();int metadata=data.readInt();boolean tile=data.readBoolean();int nbtLength=data.readInt();
             if(nbtLength<0||nbtLength>data.available())throw new IOException("恢复NBT长度非法");
             NBTTagCompound tag=null;if(nbtLength!=0){byte[] nbt=new byte[nbtLength];data.readFully(nbt);tag=NbtSnapshot.decode(nbt);}
             if(data.available()!=0)throw new IOException("恢复清单有尾随字段");
             final int phase=selected;final NBTTagCompound captured=tag!=null?tag:tile?new NBTTagCompound():null;
-            operations.add(()->world.apply(phase,x,y,z,identity,metadata,captured));occupied+=charged;
+            operations.add(new CreativeRestoreJob.Operation(){
+                @Override public void apply()throws IOException{world.apply(phase,x,y,z,identity,metadata,captured);}
+                @Override public int phase(){return phase;}
+            });occupied+=charged;
         }
-        String[] names={"预检来源类型注册","恢复全部方块","恢复全部TE","恢复实体","重建光照","发布世界更新","核验恢复结果"};
-        detail=stage<names.length?names[stage]:"恢复清单已消费";
+        int current=operations.isEmpty()?-1:operations.get(0).phase();
+        detail=stage<NAMES.length?NAMES[stage]:"恢复清单已消费";
+        for(int i=0;i<PHASES.length;i++)if(PHASES[i]==current){detail=NAMES[i];break;}
         return new CreativeRestoreJob.Next(operations,operations.isEmpty()?minimum:512,stage==paths.length);
     }
     @Override public void close()throws IOException {
         IOException failure=null;
-        if(input!=null)try{input.close();}catch(IOException error){failure=error;}finally{input=null;}
-        for(int i=0;i<outputs.length;i++)if(outputs[i]!=null)try{outputs[i].close();}catch(IOException error){failure=merge(failure,error);}finally{outputs[i]=null;}
+        for(int i=0;i<spools.length;i++)if(spools[i]!=null)try{spools[i].close();}catch(IOException error){failure=merge(failure,error);}finally{spools[i]=null;}
         if(lease!=null)try{lease.close();}catch(IOException error){failure=merge(failure,error);}finally{lease=null;}
         if(access!=null)try{access.close();}catch(IOException error){failure=merge(failure,error);}finally{access=null;}
         for(Path path:paths)if(path!=null)try{Files.deleteIfExists(path);}catch(IOException error){failure=merge(failure,error);}
+        for(Path path:indexes)if(path!=null)try{Files.deleteIfExists(path);}catch(IOException error){failure=merge(failure,error);}
         if(directory!=null)try{Files.deleteIfExists(directory);}catch(IOException error){failure=merge(failure,error);}
         if(failure!=null)throw failure;
     }

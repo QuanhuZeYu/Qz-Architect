@@ -60,7 +60,21 @@ final class SingleplayerBlueprintStore {
                     sx, sy, sz, revision, type, phase, scan,
                     SpatialTransform.restore(sx, sy, sz, x, y, z, basis), display, opacity, problem));
             }
-            if (in.read() != -1) throw new IOException("单人实例文件存在多余数据");
+            // 可选尾段只承载实例配置；旧文件到此结束时沿用默认值，不改写或丢弃既有实例。
+            int marker=in.read();
+            if(marker!=-1) {
+                if(marker!=0x51 || in.readUnsignedByte()!=0x5a || in.readUnsignedByte()!=0x43 || in.readUnsignedByte()!=0x46)
+                    throw new IOException("单人实例配置尾段无效");
+                if(in.readInt()!=values.size())throw new IOException("实例配置数量不一致");
+                for(int i=0;i<values.size();i++) {
+                    InstanceFacts facts=values.get(i);
+                    if(!uuid(in).equals(facts.id))throw new IOException("实例配置身份不一致");
+                    club.heiqi.qz_architect.core.construction.ConstructionConfig config=new club.heiqi.qz_architect.core.construction.ConstructionConfig(
+                        SpatialTransform.Axis.valueOf(in.readUTF()),in.readBoolean(),in.readBoolean(),in.readBoolean(),in.readBoolean());
+                    values.set(i,new InstanceFacts(facts.id,facts.owner,facts.content,facts.dimension,facts.sizeX,facts.sizeY,facts.sizeZ,facts.revision,facts.type,facts.phase,facts.scan,facts.transform,facts.display,facts.opacity,facts.contentProblem,config,false,false,false,null,0,0,0,""));
+                }
+                if(in.read()!=-1)throw new IOException("单人实例文件存在多余数据");
+            }
         } catch (IllegalArgumentException e) { throw new IOException("单人实例事实损坏", e); }
         return values;
     }
@@ -81,6 +95,11 @@ final class SingleplayerBlueprintStore {
                     for (int axis : f.transform.basis()) out.writeInt(axis);
                     out.writeUTF(f.display.name()); out.writeFloat(f.opacity);
                     out.writeBoolean(f.contentProblem != null); if (f.contentProblem != null) out.writeUTF(f.contentProblem);
+                }
+                out.writeInt(0x515a4346);out.writeInt(values.size());
+                for(InstanceFacts f:values) {
+                    uuid(out,f.id);out.writeUTF(f.construction.axis.name());out.writeBoolean(f.construction.reverse);
+                    out.writeBoolean(f.construction.chunkSlices);out.writeBoolean(f.construction.force);out.writeBoolean(f.construction.retainConnections);
                 }
                 out.flush(); bytes.getFD().sync();
             }

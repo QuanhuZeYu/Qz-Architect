@@ -2,11 +2,15 @@ package club.heiqi.qz_architect.platform.forge.construction;
 
 import java.util.Arrays;
 import java.util.Objects;
+import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.function.Consumer;
 import net.minecraft.world.WorldServer;
 import club.heiqi.qz_architect.core.capture.SnapshotBudget;
 import club.heiqi.qz_architect.core.construction.CreativeRestoreJob;
+import club.heiqi.qz_architect.core.construction.ConstructionMeasurement;
+import club.heiqi.qz_architect.platform.forge.ArchitectDiagnostics;
+import club.heiqi.qz_architect.platform.forge.ServerRuntime;
 import club.heiqi.qz_architect.core.instance.InstanceFacts;
 import club.heiqi.qz_architect.core.job.JobScheduler;
 import club.heiqi.qz_architect.core.library.BlueprintLibrary;
@@ -20,6 +24,16 @@ public final class ForgeCreativeRestoreFactory {
         Objects.requireNonNull(facts);Objects.requireNonNull(library);
         if(!Arrays.equals(facts.transform.basis(),new int[]{1,2,3}))throw new IllegalArgumentException("原始创造恢复只支持恒等朝向和平移，拒绝旋转或镜像");
         ForgeCreativeRestoreWorld access=new ForgeCreativeRestoreWorld(facts,world);
-        return new CreativeRestoreJob(new ForgeCreativeRestoreBackend(facts,library,access),access,worker,scheduler,budget,listener);
+        String context="instance="+facts.id+" round="+UUID.randomUUID()+" direction="+facts.construction.axis
+            +(facts.construction.reverse?"-":"+")+" chunkSlices="+facts.construction.chunkSlices;
+        ConstructionMeasurement measurement=new ConstructionMeasurement(ArchitectDiagnostics::efficiencyEnabled,
+            ArchitectDiagnostics::efficiencyRevision,message->ServerRuntime.LOG.info("[construction-efficiency] "+message),context);
+        if(ArchitectDiagnostics.debugEnabled())ServerRuntime.LOG.info("[construction-debug] start "+context);
+        final String[] previous={""};
+        return new CreativeRestoreJob(new ForgeCreativeRestoreBackend(facts,library,access),access,worker,scheduler,budget,changed->{
+            if(ArchitectDiagnostics.debugEnabled()&&!previous[0].equals(changed.detail()))
+                ServerRuntime.LOG.info("[construction-debug] "+context+" state="+changed.state()+" phase="+changed.detail());
+            previous[0]=changed.detail();listener.accept(changed);
+        },measurement);
     }
 }

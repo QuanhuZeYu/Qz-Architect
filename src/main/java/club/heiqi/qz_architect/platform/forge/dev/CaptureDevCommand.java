@@ -25,6 +25,7 @@ public final class CaptureDevCommand extends CommandBase {
     }
     @Override public int getRequiredPermissionLevel() { return 2; }
     @Override public void processCommand(ICommandSender sender, String[] args) {
+        if (!club.heiqi.qz_architect.platform.forge.ArchitectDiagnostics.debugEnabled()) throw new net.minecraft.command.CommandException("请先在建筑师配置中开启 debug 探针");
         if (args.length == 0) throw new WrongUsageException(getCommandUsage(sender));
         if (args[0].equals("budget") && args.length == 3) {
             try { runtime.configureCapture(Long.parseLong(args[1]), Integer.parseInt(args[2])); }

@@ -24,6 +24,7 @@ public final class CardInspectCommand extends CommandBase {
     }
     @Override public int getRequiredPermissionLevel() { return 2; }
     @Override public void processCommand(ICommandSender sender, String[] args) {
+        if (!club.heiqi.qz_architect.platform.forge.ArchitectDiagnostics.debugEnabled()) throw new net.minecraft.command.CommandException("请先在建筑师配置中开启 debug 探针");
         if ((args.length != 2 && args.length != 8) || !args[0].equals("inspect")) throw new WrongUsageException(getCommandUsage(sender));
         UUID id;
         try { id = UUID.fromString(args[1]); } catch (IllegalArgumentException e) { throw new CommandException("非法蓝图 UUID"); }

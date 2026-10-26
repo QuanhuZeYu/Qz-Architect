@@ -51,6 +51,9 @@ public final class ServerRuntime implements SingleplayerSession.Backend {
     private final ExecutorService executor = Executors.newSingleThreadExecutor(runnable -> {
         Thread thread = new Thread(runnable, "qz-architect-singleplayer"); thread.setDaemon(false); return thread;
     });
+    // 配置不排在大蓝图的准备/读写后面，关闭探针只等待自身的小文件保存。
+    private final ExecutorService settingsExecutor=new java.util.concurrent.ThreadPoolExecutor(1,1,0,java.util.concurrent.TimeUnit.MILLISECONDS,
+        new java.util.concurrent.ArrayBlockingQueue<>(1),runnable -> {Thread thread=new Thread(runnable,"qz-architect-settings");thread.setDaemon(true);return thread;});
     private final ConcurrentLinkedQueue<Runnable> messages = new ConcurrentLinkedQueue<>();
     private final JobScheduler scheduler = new JobScheduler();
     private final SnapshotBudget snapshotBudget = new SnapshotBudget(scheduler, 8L * 1024 * 1024);
@@ -66,6 +69,7 @@ public final class ServerRuntime implements SingleplayerSession.Backend {
     private final java.util.concurrent.atomic.AtomicBoolean capturesDirty = new java.util.concurrent.atomic.AtomicBoolean();
     private BlueprintLibrary library;
     private BlueprintCatalog catalog;
+    private final BlueprintManagement management;
     private boolean changing;
     private volatile boolean closed;
     private volatile int backgroundDelayMillis;
@@ -75,6 +79,7 @@ public final class ServerRuntime implements SingleplayerSession.Backend {
         if (server == null || !server.isSinglePlayer()) throw new IOException("只允许单人内置服务器建立会话");
         this.privateSingleplayer = java.util.Objects.requireNonNull(privateSingleplayer);
         cards = libraryRoot.toAbsolutePath().normalize();
+        management=new BlueprintManagement(cards);
         temporary = root.toAbsolutePath().normalize().resolve("capture-temp").resolve(UUID.randomUUID().toString());
         store = new SingleplayerBlueprintStore(root);
         session = new SingleplayerSession(cards, this::post, this);
@@ -197,6 +202,69 @@ public final class ServerRuntime implements SingleplayerSession.Backend {
         });
     }
 
+    @Override public void renameBlueprint(BlueprintIdentity content, String name, Consumer<Outcome<BlueprintIdentity>> reply) {
+        requireReady();
+        if(content==null || name==null || name.trim().isEmpty() || name.length()>4096)throw new IllegalArgumentException("蓝图名称为空或过长");
+        String fixed=name.trim();
+        mutate(() -> {
+            for(InstanceFacts facts:instances)if(facts.content.id.equals(content.id)&&restores.running(facts.id)){
+                try{reply.accept(Outcome.failed("请先停止引用该蓝图的复原作业再重命名"));}finally{nextMutation();}return;
+            }
+            executor.execute(() -> {
+            Outcome<BlueprintIdentity> result;
+            try { result=Outcome.ok(management.rename(content,fixed)); }
+            catch(IOException | RuntimeException error){LOG.error("蓝图重命名失败 card="+content.id,error);result=Outcome.failed("蓝图重命名失败："+error.getMessage());}
+            Outcome<BlueprintIdentity> fixedResult=result;
+            post(() -> {try{reply.accept(fixedResult);}finally{nextMutation();}});
+        });});
+    }
+    @Override public void deleteBlueprint(BlueprintIdentity content, Consumer<Outcome<UUID>> reply) {
+        requireReady();
+        if(content==null)throw new IllegalArgumentException("未选择蓝图");
+        mutate(() -> {
+            for(InstanceFacts facts:instances)if(facts.content.id.equals(content.id)) {
+                try{reply.accept(Outcome.failed("当前世界仍有实例引用该蓝图，请先移除实例"));}finally{nextMutation();}return;
+            }
+            executor.execute(() -> {
+                Outcome<UUID> result;
+                try {
+                    management.delete(content);result=Outcome.ok(content.id);
+                }catch(IOException | RuntimeException error){LOG.error("删除蓝图失败 card="+content.id,error);result=Outcome.failed("删除蓝图失败："+error.getMessage());}
+                Outcome<UUID> fixed=result;
+                post(() -> {try{reply.accept(fixed);}finally{nextMutation();}});
+            });
+        });
+    }
+    @Override public void configureConstruction(UUID id, club.heiqi.qz_architect.core.construction.ConstructionConfig config, Consumer<Outcome<UUID>> reply) {
+        requireReady(); java.util.Objects.requireNonNull(config);
+        mutate(() -> {
+            try {
+                InstanceFacts facts=instance(id);authorize(facts);
+                if(restores.running(id)||constructionBusy(facts))throw new IllegalArgumentException("请先停止实例建造再修改顺序");
+                List<InstanceFacts> candidate=new ArrayList<>(instances);
+                candidate.set(candidate.indexOf(facts),facts.construction(config,facts.buildOn,facts.buildStopping,facts.containerLocked,facts.round,facts.resultRevision,facts.discoveredRows,facts.completedRows,facts.buildProblem));
+                save(candidate,id,reply);
+            }catch(IllegalArgumentException error){try{reply.accept(Outcome.failed(error.getMessage()));}finally{nextMutation();}}
+        });
+    }
+    private static boolean constructionBusy(InstanceFacts facts) {
+        return facts.buildOn||facts.buildStopping||facts.containerLocked||facts.scan==InstanceFacts.Scan.RUNNING||facts.scan==InstanceFacts.Scan.STOPPING;
+    }
+    private void authorize(InstanceFacts facts) {
+        EntityPlayerMP player=owner();
+        if(!facts.owner.equals(player.getUniqueID())||facts.dimension!=player.dimension)throw new IllegalArgumentException("请在实例所在维度操作自己的实例");
+    }
+    @Override public void configureDiagnostics(boolean debug, boolean efficiency, Consumer<Outcome<UUID>> reply) {
+        requireReady(); owner();
+        try { settingsExecutor.execute(() -> {
+            Outcome<UUID> result;
+            try{ArchitectDiagnostics.save(debug,efficiency,()->!closed);result=Outcome.ok(null);}
+            catch(IOException | RuntimeException error){LOG.error("诊断配置保存失败",error);result=Outcome.failed("诊断配置保存失败："+error.getMessage());}
+            Outcome<UUID> fixed=result;
+            post(() -> {if(fixed.success()&&!debug)backgroundDelayMillis=0;reply.accept(fixed);});
+        }); } catch(java.util.concurrent.RejectedExecutionException busy) { reply.accept(Outcome.failed("诊断配置正在保存，请稍后重试")); }
+    }
+
     // 每次变更持有队首直到保存结果回宿主；下一候选只能基于已成功发布的事实生成。
     private void mutate(Runnable action) {
         mutations.add(action);
@@ -263,19 +331,16 @@ public final class ServerRuntime implements SingleplayerSession.Backend {
     @Override public void remove(UUID instance, Consumer<Outcome<UUID>> reply) {
         requireReady();
         mutate(() -> {
-            if (restores.running(instance)) {
-                try { reply.accept(Outcome.failed("请先停止该实例的创造复原")); } finally { nextMutation(); }
-                return;
-            }
-            List<InstanceFacts> candidate = new ArrayList<>(instances);
-            if (!candidate.removeIf(facts -> facts.id.equals(instance))) {
-                try { reply.accept(Outcome.failed("实例不存在")); } finally { nextMutation(); }
-                return;
-            }
-            save(candidate, instance, result -> {
-                if (result.success()) restores.removed(instance);
-                reply.accept(result);
-            });
+            try {
+                // 排队期间实例和玩家可能变化，执行队首动作时重新裁决。
+                InstanceFacts facts=instance(instance);authorize(facts);
+                if(restores.running(instance)||constructionBusy(facts))throw new IllegalArgumentException("请先停止该实例的建造作业");
+                List<InstanceFacts> candidate=new ArrayList<>(instances);candidate.remove(facts);
+                save(candidate,instance,result -> {
+                    if(result.success())restores.removed(instance);
+                    reply.accept(result);
+                });
+            }catch(IllegalArgumentException error){try{reply.accept(Outcome.failed(error.getMessage()));}finally{nextMutation();}}
         });
     }
 
@@ -340,7 +405,7 @@ public final class ServerRuntime implements SingleplayerSession.Backend {
     public void close() {
         host();
         if (closed) return;
-        closed = true; session.close(); store.close(); messages.clear(); mutations.clear();
+        closed = true; session.close(); store.close(); management.close(); messages.clear(); mutations.clear();
         restores.close();
         FMLCommonHandler.instance().bus().unregister(driver);
         for (CaptureJob job : jobs.values()) {
@@ -351,6 +416,6 @@ public final class ServerRuntime implements SingleplayerSession.Backend {
             try { CaptureJob.deleteTemporary(temporary); }
             catch (IOException | RuntimeException e) { LOG.error("停机清理捕获目录失败：" + temporary, e); }
         });
-        executor.shutdown();
+        executor.shutdown(); settingsExecutor.shutdown();
     }
 }

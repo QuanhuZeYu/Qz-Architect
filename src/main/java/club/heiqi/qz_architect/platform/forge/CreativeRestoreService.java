@@ -69,6 +69,7 @@ final class CreativeRestoreService {
     void removed(UUID instance) { jobs.remove(instance); dirty=true; publish(); }
     void pump() {
         if(active!=null && running(active)) {
+            jobs.get(active).refreshMeasurement();
             EntityPlayerMP player;
             try { player=owner.get(); }
             catch(IllegalArgumentException absent) { jobs.get(active).stop(); if(dirty)publish(); return; }

@@ -16,9 +16,15 @@ import club.heiqi.qz_architect.core.library.BlueprintIdentity;
 public final class PngCardRewriter {
     private PngCardRewriter() {}
 
+    public interface Replacement { void publish(Path staged,Path target) throws IOException; }
+
     /** 原文件和临时产物完整校验通过后才原子替换；不支持原子替换时保留原文件并报错。 */
     public static BlueprintIdentity rename(Path card, BlueprintIdentity expected, String name) throws IOException {
-        Objects.requireNonNull(expected); Objects.requireNonNull(name);
+        return rename(card,expected,name,(staged,target)->Files.move(staged,target,StandardCopyOption.ATOMIC_MOVE,StandardCopyOption.REPLACE_EXISTING));
+    }
+    /** 宿主在最终发布点校验会话所有权；后台重写期间不持有业务锁。 */
+    public static BlueprintIdentity rename(Path card,BlueprintIdentity expected,String name,Replacement replacement) throws IOException {
+        Objects.requireNonNull(expected); Objects.requireNonNull(name); Objects.requireNonNull(replacement);
         if (!expected.equals(CardValidator.validate(card))) throw new IOException("改名蓝图身份不匹配");
         UUID owner; String world; long bodyLength;
         try (PngCardReader original = new PngCardReader(card)) {
@@ -34,7 +40,7 @@ public final class PngCardRewriter {
                 if (!owner.equals(rewritten.owner()) || !world.equals(rewritten.world()) || !name.equals(rewritten.name()) || bodyLength != rewritten.length())
                     throw new IOException("改名产物元数据不匹配");
             }
-            Files.move(temporary, card, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+            replacement.publish(temporary,card);
         } catch (IOException | RuntimeException failure) {
             try { Files.deleteIfExists(temporary); } catch (IOException cleanup) { failure.addSuppressed(cleanup); }
             throw failure;

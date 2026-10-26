@@ -22,6 +22,6 @@ public final class ClientProxy extends CommonProxy {
         super.initialize(event);
         try{client=new ClientRuntime(gameRoot());}
         catch(IOException error){throw new IllegalStateException("无法打开单人蓝图库",error);}
-        if(Boolean.getBoolean("qz.architect.dev"))ClientCommandHandler.instance.registerCommand(new PreviewDevCommand(client));
+        ClientCommandHandler.instance.registerCommand(new PreviewDevCommand(client));
     }
 }

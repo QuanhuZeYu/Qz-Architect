@@ -12,6 +12,7 @@ import club.heiqi.uilib.ui.reactive.Signal;
 import club.heiqi.uilib.ui.scene.edit.SceneEditState;
 import club.heiqi.uilib.ui.scene.host.ScenePageContext;
 import club.heiqi.uilib.ui.scene.layout.Size;
+import club.heiqi.uilib.ui.scene.layout.SceneLayouts;
 import club.heiqi.uilib.ui.scene.node.SceneNode;
 import club.heiqi.uilib.ui.scene.runtime.NodeBinding;
 import net.minecraft.client.Minecraft;
@@ -64,10 +65,12 @@ final class LibraryPage {
                 (node,height)->node.size(Size.fill(1),Size.natural().bounds(0,height))));
             footer.bind(NodeBinding.value(()->!model.message().isEmpty(),SceneNode::visible));
             ui.text(footer,model::message,true);
-            page.mountOwned(PanelStyle.frame(page,panel,true,94,80)); model.poll();
+            SceneNode root=SceneLayouts.overlay().add(PanelStyle.frame(page,panel,true,94,80));
+            root.add(LibraryManagement.confirmation(page,ui,model));
+            page.mountOwned(root); model.poll();
         }
         private boolean wide(){return PanelStyle.panelWidth(page,94,80)>=PanelStyle.em(page)*48;}
-        private boolean interactive(){return !closing && !closed && model.actionable() && !search.snapshot().get().composing;}
+        private boolean interactive(){return !closing && !closed && model.actionable() && !model.deleting() && !search.snapshot().get().composing && !model.name.snapshot().get().composing;}
         private void tab(SceneNode parent,String key,boolean instances) {
             SceneNode content=PanelStyle.column(); ui.label(content,key,false);
             SceneNode node=ui.entry(parent,()->ToolText.trackedText(key),content,()->instanceTab.get()==instances,()->{
@@ -94,6 +97,8 @@ final class LibraryPage {
             }); toolbar.add(field);
             SceneNode refresh=button(toolbar,"refresh",PanelStyle.ActionStyle.STANDARD,()->!model.loading.get(),model::refresh);
             refresh.bind(NodeBinding.value(()->PanelStyle.em(page)*6,(n,width)->n.size(Size.fixed(width),Size.natural())));
+            button(toolbar,"settings",PanelStyle.ActionStyle.STANDARD,()->true,()->DiagnosticsPage.open(client));
+            toolbar.bind(NodeBinding.value(this::wide,(node,value)->node.axis(value?SceneNode.Axis.ROW:SceneNode.Axis.COLUMN)));
             SceneNode results=ui.scroll(list);
             ui.text(results,()->{
                 if(!model.ready.get())return model.availability();
@@ -112,19 +117,21 @@ final class LibraryPage {
                 entry.size(Size.fill(1),Size.natural()).bind(NodeBinding.value(()->interactive() && !model.loading.get(),SceneNode::enabled)); return owner;
             }));
             SceneNode pager=PanelStyle.row(6);list.add(pager);
-            button(pager,"first_page",PanelStyle.ActionStyle.STANDARD,()->!model.loading.get() && model.cardPage.get()>0,model::refresh);
+            button(pager,"first_page",PanelStyle.ActionStyle.STANDARD,()->!model.loading.get() && model.cardPage.get()>0,model::firstPage);
             ui.text(PanelStyle.cell(pager),()->ToolText.trackedText("page",model.cardPage.get()+1),true);
             button(pager,"next_page",PanelStyle.ActionStyle.STANDARD,()->!model.loading.get() && model.next.get()!=null,model::nextPage);
             SceneNode detail=pane(split,()->wide() || model.selected.get()!=null);
-            button(detail,"back_list",PanelStyle.ActionStyle.STANDARD,()->true,()->model.selected.set(null)).bind(NodeBinding.value(()->!wide(),SceneNode::visible));
+            button(detail,"back_list",PanelStyle.ActionStyle.STANDARD,()->true,()->model.select(null)).bind(NodeBinding.value(()->!wide(),SceneNode::visible));
             SceneNode body=ui.scroll(detail);
             ui.heading(body,"blueprint_detail");
             ui.text(body,()->model.selected.get()==null?ToolText.trackedText("select_blueprint"):model.selected.get().name,false);
             ui.text(body,()->model.selected.get()==null?"":size(model.selected.get()),true);
+            LibraryManagement.editor(body,ui,model,this::interactive);
             ui.label(body,"target",true,model.target[0],model.target[1],model.target[2]);
             ui.label(body,"placement_hint",true);
             SceneNode actions=ui.footer(detail);
             button(actions,"place",PanelStyle.ActionStyle.PRIMARY,()->!model.loading.get() && model.selected.get()!=null,model::place);
+            button(actions,"library_delete",PanelStyle.ActionStyle.DANGER,()->!model.loading.get() && model.selected.get()!=null,model::requestDelete);
             button(actions,"view_instances",PanelStyle.ActionStyle.STANDARD,()->!model.instances.get().isEmpty(),()->instanceTab.set(true));
         }
         private void instances(SceneNode panel) {

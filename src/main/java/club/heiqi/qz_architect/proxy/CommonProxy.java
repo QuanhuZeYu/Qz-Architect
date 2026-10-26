@@ -15,6 +15,8 @@ public class CommonProxy {
     public void useTool(club.heiqi.qz_architect.platform.forge.ArchitectTools.Kind kind,
                         net.minecraft.entity.player.EntityPlayer player) {}
     public void initialize(FMLInitializationEvent event) {
+        try { club.heiqi.qz_architect.platform.forge.ArchitectDiagnostics.initialize(gameRoot().resolve("config/qz-architect.properties")); }
+        catch (IOException error) { throw new IllegalStateException("无法加载建筑师诊断配置",error); }
         club.heiqi.qz_architect.platform.forge.ArchitectTools.register();
     }
     protected java.nio.file.Path gameRoot() {
@@ -33,10 +35,8 @@ public class CommonProxy {
                 .toPath().resolve("qz-architect"), gameRoot().resolve("qz-architect/cards"),
                 () -> privateSingleplayer(server));
         } catch (IOException e) { throw new IllegalStateException("无法建立单人蓝图会话", e); }
-        if (Boolean.getBoolean("qz.architect.dev")) {
-            event.registerServerCommand(new CaptureDevCommand(runtime));
-            event.registerServerCommand(new CardInspectCommand(runtime));
-        }
+        event.registerServerCommand(new CaptureDevCommand(runtime));
+        event.registerServerCommand(new CardInspectCommand(runtime));
     }
     public void stopping() {
         ServerRuntime previous = runtime; runtime = null;

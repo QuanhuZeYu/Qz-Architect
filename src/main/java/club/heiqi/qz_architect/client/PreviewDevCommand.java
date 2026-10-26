@@ -14,6 +14,7 @@ public final class PreviewDevCommand extends CommandBase {
     @Override public String getCommandUsage(ICommandSender sender){return "/qz_preview_dev open 文件 | move ID x y z | rotate ID X|Y|Z quarter WORLD|LOCAL | mirror ID X|Y|Z WORLD|LOCAL | mode ID terrain|blocks | opacity ID 0..1 | close ID | inspect ID | distance 值 | budget 毫秒";}
     @Override public int getRequiredPermissionLevel(){return 0;}
     @Override public void processCommand(ICommandSender sender,String[] args){
+        if (!club.heiqi.qz_architect.platform.forge.ArchitectDiagnostics.debugEnabled()) throw new net.minecraft.command.CommandException("请先在建筑师配置中开启 debug 探针");
         try{
             if(args.length==0)throw new IllegalArgumentException(getCommandUsage(sender));
             if(args[0].equals("open")){if(args.length!=2)throw new IllegalArgumentException("open 文件路径");

@@ -170,7 +170,7 @@ public final class ClientRuntime {
                     if(s.closed||sessions.get(s.id)!=s||!acquiredSource.equals(s.source)){retireLease(result);return;}
                     if(!result.valid()){retireLease(result);previewFailed(s,"取得期间文件变化，请在蓝图浏览器重新读取预览");return;}
                     if(s.transform==null)s.opened(result,size,x,y,z);else{s.lease=result;s.status="局部准备中";}
-                    tell("预览 "+s.id+"："+result.identity()+"，范围 "+size[0]+"×"+size[1]+"×"+size[2]);});
+                    debugTell("预览 "+s.id+"："+result.identity()+"，范围 "+size[0]+"×"+size[1]+"×"+size[2]);});
             }catch(Exception e){
                 if(lease!=null){closeLeaseNow(lease);lease=null;}
                 String reason=e.getMessage();org.apache.logging.log4j.LogManager.getLogger("Qz-Architect").error("预览本体打开失败 session="+s.id+" source="+acquiredSource,e);
@@ -213,7 +213,13 @@ public final class ClientRuntime {
         boolean acquired=false;
         for(PreviewSession s:new ArrayList<>(sessions.values())){
             if(s.dimension!=mc.thePlayer.dimension){close(s.id);continue;}
-            if(s.lease!=null&&!s.lease.valid()){s.invalidate();retireLease(s.lease);s.lease=null;previewFailed(s,"蓝图文件已变化，请在蓝图浏览器重新读取预览");s.active=false;continue;}
+            if(s.lease!=null&&!s.lease.valid()){
+                s.invalidate();retireLease(s.lease);s.lease=null;
+                // 名称更新会原子替换外层文件；实例身份仍须经后台重新验证，再恢复同一预览。
+                if(s.expectedContent!=null){s.failed=false;s.status="蓝图文件变化，正在重新验证";}
+                else previewFailed(s,"蓝图文件已变化，请在蓝图浏览器重新读取预览");
+                s.active=false;continue;
+            }
             s.active=s.distanceSquared(mc.thePlayer.posX,mc.thePlayer.posY,mc.thePlayer.posZ)<=distance*distance;
             if(!s.active&&s.lease!=null){s.invalidate();retireLease(s.lease);s.lease=null;s.status="展示距离外";}
             if(!acquired&&s.active&&s.lease==null&&!s.failed&&!s.opening&&(s.transform!=null||s.openingAnchor!=null)){
@@ -268,5 +274,6 @@ public final class ClientRuntime {
         catch(RejectedExecutionException error){/* 保留所有权，下轮优先重试；关闭回执归还前不再取得新租约。 */}
     }
     private static void closeLeaseNow(SharedContentAccess.Lease lease){try{lease.close();}catch(IOException|RuntimeException e){org.apache.logging.log4j.LogManager.getLogger("Qz-Architect").error("关闭蓝图读取失败",e);}}
+    private static void debugTell(String text){if(club.heiqi.qz_architect.platform.forge.ArchitectDiagnostics.debugEnabled())tell(text);}
     static void tell(String text){if(Minecraft.getMinecraft().thePlayer!=null)Minecraft.getMinecraft().thePlayer.addChatMessage(new ChatComponentText(text));}
 }
