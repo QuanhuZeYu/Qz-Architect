@@ -57,14 +57,7 @@ public final class ArchitectDesktop {
                 if(capture)Evidence.run(window,preview,directory);
                 else while(!window.shouldClose())window.frame();
             }
-            if(capture)try(DesktopWindow reopened=DesktopWindow.openWithServices(directory.resolve("desktop.yaml"),
-                    services->preview[0]=new Preview(services,language,directory))){
-                Evidence.await(reopened,reopened.ready());Evidence.resize(reopened,1100,760);
-                Evidence.activate(reopened,preview[0].label("desktop_settings"));Evidence.activate(reopened,"交互");
-                Evidence.save(reopened,preview[0],directory,"wheel-settings-restarted");
-                Evidence.activate(reopened,"返回");Evidence.activate(reopened,preview[0].label("desktop_creative"));
-                Evidence.wheel(reopened,preview[0],directory,"wheel-restarted");
-            }
+
         }
     }
     private static final class Preview implements ScenePage {
@@ -136,15 +129,17 @@ public final class ArchitectDesktop {
             await(window,window.ready());Preview preview=holder[0];
             resize(window,1280,900);save(window,preview,directory,"home");
             activate(window,preview.label("desktop_creative"));save(window,preview,directory,"instance-wide");
-            wheel(window,preview,directory,"wheel-default");
+
             preview.page.domain().execute(()->preview.selectLanguage("en_US"));await(window,preview.languageChange);settle(window);save(window,preview,directory,"instance-english");
             preview.page.domain().execute(()->preview.selectLanguage("zh_CN"));await(window,preview.languageChange);settle(window);
             activate(window,preview.label("order_z_negative"));save(window,preview,directory,"instance-direction");
             activate(window,preview.label("restore_start"));save(window,preview,directory,"restore-confirm");
             activate(window,preview.label("restore_confirm"));save(window,preview,directory,"restore-running");
             activate(window,preview.label("restore_stop"));save(window,preview,directory,"restore-stopped");
+            activate(window,preview.label("tab_manage"));
             activate(window,preview.label("interaction_remove"));save(window,preview,directory,"remove-confirm");
             activate(window,preview.label("cancel"));
+            activate(window,preview.label("tab_position"));
             resize(window,900,650);top(window);save(window,preview,directory,"instance-medium");
             resize(window,520,480);top(window);save(window,preview,directory,"instance-narrow");
             SceneSemanticSnapshot.Entry scrollbar=window.semantics().entries.stream().filter(e->e.enabled
@@ -154,6 +149,11 @@ public final class ArchitectDesktop {
             SceneSemanticRequest.Result scrolled=await(window,window.semantic(SceneSemanticRequest.value(scrollbar.id,scrollbar.values.maximum)));
             if(scrolled!=SceneSemanticRequest.Result.APPLIED)throw new IllegalStateException("滚动语义未接受："+scrolled);
             settle(window);save(window,preview,directory,"instance-narrow-scrolled");
+            resize(window,426,240);top(window);save(window,preview,directory,"instance-small");
+            for(SceneSemanticSnapshot.Entry entry:window.semantics().entries)if(entry.enabled&&entry.values.role==SceneSemantics.Role.SCROLLBAR
+                &&entry.values.maximum!=null&&entry.values.maximum>0&&entry.actions.contains(SceneSemantics.Action.SET_VALUE))
+                await(window,window.semantic(SceneSemanticRequest.value(entry.id,entry.values.maximum)));
+            settle(window);save(window,preview,directory,"instance-small-scrolled");
             activate(window,preview.label("close"));resize(window,1100,760);
             activate(window,preview.label("desktop_survival"));save(window,preview,directory,"instance-survival");
             activate(window,preview.label("close"));
@@ -161,29 +161,12 @@ public final class ArchitectDesktop {
             preview.page.domain().execute(()->preview.selectLanguage("en_US"));await(window,preview.languageChange);settle(window);save(window,preview,directory,"instance-unavailable-english");
             preview.page.domain().execute(()->preview.selectLanguage("zh_CN"));await(window,preview.languageChange);settle(window);activate(window,preview.label("close"));
             activate(window,preview.label("desktop_settings"));save(window,preview,directory,"uilib-settings");
-            activate(window,"交互");save(window,preview,directory,"wheel-settings-default");
-            SceneSemanticSnapshot.Entry field=window.semantics().entries.stream().filter(e->e.enabled&&e.actions.contains(SceneSemantics.Action.SET_TEXT)&&"60".equals(e.values.value)).findFirst().orElseThrow(()->new IllegalStateException("缺少默认60的滚轮字段"));
-            await(window,window.semantic(SceneSemanticRequest.text(field.id,"0")));save(window,preview,directory,"wheel-settings-invalid");
-            await(window,window.semantic(SceneSemanticRequest.text(field.id,"")));save(window,preview,directory,"wheel-settings-empty");
-            await(window,window.semantic(SceneSemanticRequest.text(field.id,"120")));
-            activate(window,"应用全部更改");activate(window,"保存到文件");save(window,preview,directory,"wheel-settings-saved");
-            activate(window,"返回");activate(window,preview.label("desktop_creative"));wheel(window,preview,directory,"wheel-custom");
-            activate(window,preview.label("close"));activate(window,preview.label("desktop_settings"));activate(window,"交互");save(window,preview,directory,"wheel-settings-reopened");
             Files.write(directory.resolve("capture-complete.json"),
                 ("{\"actualGpuPixels\":true,\"sharedInstancePanel\":true,\"semanticActions\":true,\"scrollResult\":\""+scrolled+"\"}\n").getBytes(StandardCharsets.UTF_8));
             System.out.println("ARCHITECT_DESKTOP actualGpuPixels=true sharedInstancePanel=true semanticActions=true output="+directory);
         }
         private static void top(DesktopWindow window)throws Exception {
             for(SceneSemanticSnapshot.Entry entry:window.semantics().entries)if(entry.enabled&&entry.values.role==SceneSemantics.Role.SCROLLBAR&&entry.values.maximum!=null&&entry.values.maximum>0&&entry.actions.contains(SceneSemantics.Action.SET_VALUE))await(window,window.semantic(SceneSemanticRequest.value(entry.id,0)));
-        }
-        private static void wheel(DesktopWindow window,Preview preview,Path directory,String name)throws Exception {
-            SceneSemanticSnapshot.Entry bar=window.semantics().entries.stream().filter(e->e.enabled&&e.values.role==SceneSemantics.Role.SCROLLBAR&&e.values.maximum!=null&&e.values.maximum>200&&e.actions.contains(SceneSemantics.Action.SET_VALUE)).findFirst().orElseThrow();
-            await(window,window.semantic(SceneSemanticRequest.value(bar.id,0)));
-            long handle=glfwGetCurrentContext();
-            org.lwjgl.glfw.GLFWCursorPosCallback cursor=org.lwjgl.glfw.GLFW.glfwSetCursorPosCallback(handle,null);org.lwjgl.glfw.GLFW.glfwSetCursorPosCallback(handle,cursor);
-            org.lwjgl.glfw.GLFWScrollCallback scroll=org.lwjgl.glfw.GLFW.glfwSetScrollCallback(handle,null);org.lwjgl.glfw.GLFW.glfwSetScrollCallback(handle,scroll);
-            int[] width={0},height={0};org.lwjgl.glfw.GLFW.glfwGetWindowSize(handle,width,height);
-            cursor.invoke(handle,width[0]/2.0,height[0]/2.0);scroll.invoke(handle,0,-1);settle(window);save(window,preview,directory,name);
         }
         private static void resize(DesktopWindow window,int width,int height){
             glfwSetWindowSize(glfwGetCurrentContext(),width,height);settle(window);

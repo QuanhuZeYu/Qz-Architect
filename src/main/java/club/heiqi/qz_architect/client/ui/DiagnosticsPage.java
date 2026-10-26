@@ -60,7 +60,9 @@ public final class DiagnosticsPage {
                 .description(() -> ToolText.trackedText("settings_hint"))
                 .labels(() -> ToolText.trackedText("close"),() -> ToolText.trackedText("settings_sections"))
                 .section("diagnostics",() -> ToolText.trackedText("settings_diagnostics"),
-                    () -> ToolText.trackedText("settings_hint"),SceneIconButton.Symbol.SLIDERS,this::diagnostics)
+                    () -> ToolText.trackedText("settings_debug_hint"),SceneIconButton.Symbol.SLIDERS,this::diagnostics)
+                .section("efficiency",() -> ToolText.trackedText("settings_efficiency_section"),
+                    () -> ToolText.trackedText("settings_efficiency_hint"),SceneIconButton.Symbol.SLIDERS,this::efficiency)
                 .feedback(this::feedback)
                 .action(() -> ToolText.trackedText("settings_defaults"),SceneCommand.of(this::editable,this::defaults),false)
                 .action(() -> ToolText.trackedText("cancel"),SceneCommand.of(this::current,this::leave),false)
@@ -74,16 +76,22 @@ public final class DiagnosticsPage {
             SceneNode content=PanelStyle.column().bind(NodeBinding.value(() -> PanelStyle.em(page),SceneNode::gap));
             content.add(fields.toggle(() -> ToolText.trackedText("settings_debug"),() -> ToolText.trackedText("settings_debug_hint"),
                 debug,next -> edit(debug,next),this::editable,() -> ""));
+            PanelStyle ui=new PanelStyle(page,ToolText::trackedText);
+            ui.label(content,"settings_draft_hint",true);
+            return ui.own(content);
+        }
+        private SceneNode efficiency(ScenePageContext page){
+            SettingsFields fields=new SettingsFields(page);
+            SceneNode content=PanelStyle.column();
             content.add(fields.toggle(() -> ToolText.trackedText("settings_efficiency"),() -> ToolText.trackedText("settings_efficiency_hint"),
                 efficiency,next -> edit(efficiency,next),this::editable,() -> ""));
             PanelStyle ui=new PanelStyle(page,ToolText::trackedText);
-            ui.label(content,"settings_persistence",true);ui.label(content,"settings_draft_hint",true);
-            return content;
+            ui.label(content,"settings_persistence",true);return ui.own(content);
         }
         private SceneNode feedback(ScenePageContext page) {
             SceneNode status=PanelStyle.column();
-            new PanelStyle(page,ToolText::trackedText).text(status,status(),true);
-            return status;
+            PanelStyle ui=new PanelStyle(page,ToolText::trackedText);ui.text(status,status(),true);
+            return ui.own(status);
         }
         private ReadableSignal<String> saveLabel(){
             return () -> ToolText.trackedText(client.diagnosticsSaving().get()?"settings_saving":"settings_save");

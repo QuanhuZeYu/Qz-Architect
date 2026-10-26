@@ -22,6 +22,9 @@ final class InstancePage {
             mc.displayGuiScreen(null);mc.displayGuiScreen(new Screen(client,instance,feedback));
         });
     }
+    static InstancePanel panel(ScenePageContext page,ClientRuntime client,UUID instance,Runnable leave){
+        return new InstancePanel(page,new GamePort(client),instance,ToolText::trackedText,leave);
+    }
     private static final class Screen extends MinecraftSceneScreen {
         private final ClientRuntime client;
         private final Surface[] surface;
@@ -38,7 +41,7 @@ final class InstancePage {
         private final ClientRuntime client;
         private final InstancePanel panel;
         Surface(ScenePageContext page,ClientRuntime client,UUID instance,String feedback){
-            this.client=client;panel=new InstancePanel(page,new GamePort(client),instance,ToolText::trackedText,this::leave);
+            this.client=client;panel=InstancePage.panel(page,client,instance,this::leave);
             page.mountOwned(panel.node());panel.poll();panel.feedback(feedback);
         }
         void poll(){panel.poll();}
@@ -69,15 +72,14 @@ final class InstancePage {
         @Override public boolean creative(){return player.capabilities.isCreativeMode;}
         @Override public void post(Runnable action){client.post(action);}
         @Override public boolean canGrab(){return current()&&client.toolController().canGrab();}
-        @Override public void grab(UUID instance){
+        @Override public void grab(UUID instance,java.util.function.Consumer<String> failure){
             Minecraft mc=Minecraft.getMinecraft();GuiScreen origin=mc.currentScreen;
             client.enqueueUi(()->{
                 if(!current()||mc.currentScreen!=origin)return;
                 try{client.toolController().beginMove(instance);mc.displayGuiScreen(null);}
                 catch(IllegalArgumentException|IllegalStateException error){
                     client.post(()->{
-                        if(current()&&mc.currentScreen==origin&&origin instanceof Screen&&((Screen)origin).surface[0]!=null)
-                            ((Screen)origin).surface[0].panel.feedback(error.getMessage());
+                        if(current()&&mc.currentScreen==origin)failure.accept(error.getMessage());
                     });
                 }
             });

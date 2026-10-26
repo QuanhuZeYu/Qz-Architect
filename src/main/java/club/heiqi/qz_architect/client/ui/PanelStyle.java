@@ -20,7 +20,7 @@ import club.heiqi.uilib.ui.scene.runtime.NodeBinding;
 
 /** 页面共用的视觉层级与空间规则；输入、绘制和动效仍由 UILib 标准控件负责。 */
 final class PanelStyle {
-    enum ActionStyle { STANDARD, PRIMARY, DANGER }
+    enum ActionStyle { STANDARD, PRIMARY, DANGER, QUIET }
     private final ScenePageContext page;
     private final SceneAppearance appearance;
     private final PanelText text;
@@ -36,17 +36,17 @@ final class PanelStyle {
     static int em(ScenePageContext page){return Math.max(1,Math.round(page.theme().get().textStyle.logicalEm));}
     private static int inset(ScenePageContext page){return Math.max(8,em(page)*3/2);}
     static int panelWidth(ScenePageContext page,int percent,int ems){return Math.max(1,Math.min(page.viewportWidth().get()*percent/100-2*inset(page),em(page)*ems));}
-    private static int panelHeight(ScenePageContext page,int ems){return Math.max(em(page)*28,Math.min(page.viewportHeight().get()-2*inset(page),em(page)*(ems>=60?42:38)));}
+    private static int panelHeight(ScenePageContext page,int ems){return Math.max(1,Math.min(page.viewportHeight().get()-2*inset(page),em(page)*(ems>=60?38:34)));}
 
-    /** 正常窗口限制工作面板高度；短窗以整页滚动保留正文与操作的可达性。 */
+    /** 正常窗口固定操作栏；极短窗口保留可工作的正文高度，整页滚动保证所有操作可达。 */
     static SceneNode frame(ScenePageContext page,SceneNode content,boolean centered,int percent,int ems){
-        content.bind(NodeBinding.value(()->panelHeight(page,ems),(node,height)->node.size(Size.fill(1),Size.fixed(height))));
+        content.bind(NodeBinding.value(()->Math.max(em(page)*26,panelHeight(page,ems)-2),
+            (node,height)->node.size(Size.fill(1),Size.fixed(height))));
         SceneAppearance appearance=new SceneAppearance(page,page.theme());
-        SceneNode surface=appearance.card(content).padding(1);
+        SceneNode surface=appearance.card(content).padding(1).own(appearance.scope);
         SceneNode viewport=SceneScrollArea.create(page,surface).node();
         viewport.bind(NodeBinding.value(()->panelWidth(page,percent,ems),(node,width)->node.size(Size.fixed(width),node.height())));
-        viewport.bind(NodeBinding.value(()->Math.max(1,Math.min(page.viewportHeight().get()-2*inset(page),panelHeight(page,ems)+2)),
-            (node,height)->node.size(node.width(),Size.fixed(height))));
+        viewport.bind(NodeBinding.value(()->panelHeight(page,ems),(node,height)->node.size(node.width(),Size.fixed(height))));
         viewport.bind(SceneMotion.enter(()->new EntranceOptions(page.theme().get().spatialMotion,page.theme().get().feedbackMotion,0,em(page))));
         SceneNode root=full(column()).gap(0).background(SceneAppearance.MODAL_SCRIM)
             .bind(NodeBinding.value(()->inset(page),SceneNode::padding));
@@ -58,7 +58,8 @@ final class PanelStyle {
     }
     static String shortId(UUID id){String value=id.toString();return value.substring(0,8)+"…"+value.substring(value.length()-4);}
     // 面板背景由 frame 的圆角表面负责，正文不能用方形背景盖住圆角。
-    void surface(SceneNode node){node.gap(0);}
+    void surface(SceneNode node){own(node).gap(0);}
+    SceneNode own(SceneNode node){return node.own(appearance.scope);}
     private SceneNode attach(SceneNode parent,SceneNode node){parent.add(node);return node;}
     private SceneNode nonempty(SceneNode node,ReadableSignal<String> text){return node.bind(NodeBinding.value(()->!text.get().isEmpty(),SceneNode::visible));}
     SceneNode text(SceneNode parent,ReadableSignal<String> text,boolean muted){return attach(parent,nonempty(appearance.label(text,muted?.9f:1,muted),text));}
@@ -75,7 +76,7 @@ final class PanelStyle {
         if(style==ActionStyle.DANGER){
             SceneNode content=SceneLabel.create(page,text,()->appearance.colors.get().theme(1,appearance.colors.get().error,0));
             node=appearance.action(text,content,action,SceneAppearance.Role.OUTLINE,()->false);
-        }else node=appearance.action(text,null,action,style==ActionStyle.PRIMARY?SceneAppearance.Role.PRIMARY:SceneAppearance.Role.OUTLINE);
+        }else node=appearance.action(text,null,action,style==ActionStyle.PRIMARY?SceneAppearance.Role.PRIMARY:style==ActionStyle.QUIET?SceneAppearance.Role.GHOST:SceneAppearance.Role.OUTLINE);
         return attach(parent,node);
     }
     SceneNode entry(SceneNode parent,ReadableSignal<String> name,SceneNode content,ReadableSignal<Boolean> selected,Runnable action){return attach(parent,appearance.action(name,content,action,SceneAppearance.Role.ENTRY,selected));}
@@ -85,6 +86,10 @@ final class PanelStyle {
     }
     /** 操作按实际文字宽度换行，兼顾翻译、字号与可用空间，不挤压主动作。 */
     SceneNode actions(SceneNode parent){return attach(parent,SceneLayouts.wrap(8));}
+    SceneNode section(SceneNode parent,String title,String description){
+        SceneNode section=column().bind(NodeBinding.value(()->Math.max(8,em(page)*3/4),SceneNode::gap));
+        parent.add(section);heading(section,title);if(description!=null)label(section,description,true);return section;
+    }
     void header(SceneNode panel,String titleKey,String hintKey,Runnable close){
         SceneNode header=column().gap(4).bind(NodeBinding.value(()->Math.max(6,em(page)*3/4),SceneNode::padding));panel.add(header);
         SceneNode top=row(header),titles=cell(top);
@@ -104,6 +109,6 @@ final class PanelStyle {
     }
     SceneNode field(SceneEditState state,ReadableSignal<Boolean> readonly,Consumer<SceneEditState.Submission> submit){
         SceneNode editor=SceneTextField.create(page,state,()->appearance.colors.get().editorTheme(),readonly,submit,SceneTextField.SubmitPolicy.INPUT).size(Size.fill(1),Size.natural());
-        return appearance.field(editor);
+        return appearance.field(editor).size(Size.fill(1),Size.natural());
     }
 }

@@ -1,5 +1,8 @@
 package club.heiqi.qz_architect.client.ui;
 
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.List;
 import java.util.Objects;
 import club.heiqi.qz_architect.client.ClientRuntime;
 import club.heiqi.qz_architect.core.instance.InstanceFacts;
@@ -9,6 +12,8 @@ import club.heiqi.qz_architect.storage.png.PngCardReader;
 import club.heiqi.uilib.ui.host.minecraft.MinecraftSceneScreen;
 import club.heiqi.uilib.ui.reactive.ReadableSignal;
 import club.heiqi.uilib.ui.reactive.Signal;
+import club.heiqi.uilib.ui.scene.control.SceneDialog;
+import club.heiqi.uilib.ui.scene.control.SceneTabs;
 import club.heiqi.uilib.ui.scene.edit.SceneEditState;
 import club.heiqi.uilib.ui.scene.host.ScenePageContext;
 import club.heiqi.uilib.ui.scene.layout.Size;
@@ -51,25 +56,34 @@ final class LibraryPage {
         private final LibraryBrowser model;
         private final Signal<Boolean> instanceTab;
         private final SceneEditState search;
+        private final Signal<List<SceneNode>> activeInstance;
+        private final Signal<Boolean> manageBlueprint;
+        private InstancePanel interaction;
         private boolean closed,closing;
         Surface(ScenePageContext page,ClientRuntime client,long[] target,double[] look) {
             this.page=page; this.client=client; ui=new PanelStyle(page,ToolText::trackedText); model=new LibraryBrowser(page,client,target,look);
-            instanceTab=page.domain().signal(false); search=new SceneEditState(page.domain(),""); page.own(this);
+            instanceTab=page.domain().signal(false); search=new SceneEditState(page.domain(),"");
+            activeInstance=page.domain().signal(Collections.emptyList());manageBlueprint=page.domain().signal(false);page.own(this);
             SceneNode panel=PanelStyle.full(PanelStyle.column()); ui.surface(panel);
             ui.header(panel,"browser","library_hint",this::leave);
-            SceneNode navigation=ui.actions(panel).padding(16);
+            SceneNode navigation=ui.actions(panel).padding(12);
             SceneNode tabs=ui.tabs(navigation);
             tab(tabs,"library",false); tab(tabs,"instances",true);
-            button(navigation,"settings",PanelStyle.ActionStyle.STANDARD,()->true,()->DiagnosticsPage.open(client));
+            button(navigation,"settings",PanelStyle.ActionStyle.QUIET,()->true,()->DiagnosticsPage.open(client));
             library(panel); instances(panel);
             SceneNode footer=ui.footer(panel);
             footer.scrollable(true).clip(true).bind(NodeBinding.value(()->Math.max(1,Math.min(PanelStyle.em(page)*5,page.viewportHeight().get()/5)),
                 (node,height)->node.size(Size.fill(1),Size.natural().bounds(0,height))));
             footer.bind(NodeBinding.value(()->!model.message().isEmpty(),SceneNode::visible));
             ui.text(footer,model::message,true);
-            SceneNode root=SceneLayouts.overlay().add(PanelStyle.frame(page,panel,true,94,80));
-            root.add(LibraryManagement.confirmation(page,ui,model));
-            page.mountOwned(root); model.poll();
+            SceneNode browser=SceneLayouts.overlay().add(PanelStyle.frame(page,panel,true,94,80));
+            browser.bind(NodeBinding.value(()->activeInstance.get().isEmpty(),SceneNode::visible));
+            browser.add(LibraryManagement.confirmation(page,ui,model));browser.add(removeConfirmation());
+            browser.onEscape(this::back);
+            SceneNode workspace=PanelStyle.full(PanelStyle.column()).gap(0).bind(NodeBinding.ownedChildren(activeInstance));
+            workspace.bind(NodeBinding.value(()->!activeInstance.get().isEmpty(),SceneNode::visible));
+            page.mountOwned(SceneLayouts.overlay().add(browser).add(workspace));
+            page.domain().effect(page.scope(),()->{if(model.placed.get()!=null)instanceTab.set(true);});model.poll();
         }
         private boolean wide(){return PanelStyle.panelWidth(page,94,80)>=PanelStyle.em(page)*48;}
         private boolean interactive(){return !closing && !closed && model.actionable() && !model.deleting() && !search.snapshot().get().composing && !model.name.snapshot().get().composing;}
@@ -81,7 +95,7 @@ final class LibraryPage {
             node.size(Size.natural(),Size.natural()).bind(NodeBinding.value(this::interactive,SceneNode::enabled));
         }
         private SceneNode section(SceneNode panel,boolean instances) {
-            SceneNode section=PanelStyle.full(PanelStyle.column()).padding(16); panel.add(section);
+            SceneNode section=PanelStyle.full(PanelStyle.column()).padding(12); panel.add(section);
             section.bind(NodeBinding.value(()->instanceTab.get()==instances,SceneNode::visible)); return section;
         }
         private SceneNode split(SceneNode parent) {SceneNode split=PanelStyle.full(PanelStyle.row(12));parent.add(split);return split;}
@@ -100,6 +114,7 @@ final class LibraryPage {
             SceneNode refresh=button(toolbar,"refresh",PanelStyle.ActionStyle.STANDARD,()->!model.loading.get(),model::refresh);
             refresh.bind(NodeBinding.value(()->PanelStyle.em(page)*6,(n,width)->n.size(Size.fixed(width),Size.natural())));
             toolbar.bind(NodeBinding.value(this::wide,(node,value)->node.axis(value?SceneNode.Axis.ROW:SceneNode.Axis.COLUMN)));
+            ui.text(list,()->ToolText.trackedText("library_result_count",model.cards.get().size()),true);
             SceneNode results=ui.scroll(list);
             ui.text(results,()->{
                 if(!model.ready.get())return model.availability();
@@ -123,24 +138,32 @@ final class LibraryPage {
             button(pager,"next_page",PanelStyle.ActionStyle.STANDARD,()->!model.loading.get() && model.next.get()!=null,model::nextPage);
             SceneNode detail=pane(split,()->wide() || model.selected.get()!=null).size(Size.fill(3),Size.fill(1));
             button(detail,"back_list",PanelStyle.ActionStyle.STANDARD,()->true,()->model.select(null)).bind(NodeBinding.value(()->!wide(),SceneNode::visible));
-            SceneNode body=ui.scroll(detail);
-            ui.heading(body,"blueprint_detail");
-            ui.text(body,()->model.selected.get()==null?ToolText.trackedText("select_blueprint"):model.selected.get().name,false);
-            ui.text(body,()->model.selected.get()==null?"":size(model.selected.get()),true);
-            LibraryManagement.editor(body,ui,model,this::interactive);
-            SceneNode placement=ui.card(body);
-            ui.heading(placement,"placement_target");
+            SceneNode identity=PanelStyle.column();detail.add(identity);
+            ui.heading(identity,"blueprint_detail");
+            ui.ellipsis(identity,()->model.selected.get()==null?ToolText.trackedText("select_blueprint"):model.selected.get().name,false);
+            ui.text(identity,()->model.selected.get()==null?"":size(model.selected.get()),true);
+            detail.add(SceneTabs.create(page,()->Arrays.asList(
+                new SceneTabs.Tab<>(false,()->ToolText.trackedText("library_placement"),()->placement()),
+                new SceneTabs.Tab<>(true,()->ToolText.trackedText("tab_manage"),()->blueprintManagement())),
+                manageBlueprint,next->{if(interactive())manageBlueprint.set(next);}).node());
+            SceneNode actions=ui.footer(detail);
+            actions.bind(NodeBinding.value(()->!manageBlueprint.get(),SceneNode::visible));
+            SceneNode buttons=ui.actions(actions);
+            button(buttons,"place",PanelStyle.ActionStyle.PRIMARY,()->!model.loading.get() && model.selected.get()!=null,model::place);
+        }
+        private SceneNode placement(){
+            SceneNode container=PanelStyle.full(PanelStyle.column()),body=ui.scroll(container);
+            SceneNode placement=ui.card(body);ui.heading(placement,"placement_target");
             ui.label(placement,"target",false,model.target[0],model.target[1],model.target[2]);
-            ui.label(placement,"placement_hint",true);
-            SceneNode actions=ui.actions(detail);
-            button(actions,"place",PanelStyle.ActionStyle.PRIMARY,()->!model.loading.get() && model.selected.get()!=null,model::place);
-            button(actions,"view_instances",PanelStyle.ActionStyle.STANDARD,()->!model.instances.get().isEmpty(),()->instanceTab.set(true));
-            SceneNode managed=PanelStyle.column();body.add(managed);
-            managed.bind(NodeBinding.value(()->model.selected.get()!=null,SceneNode::visible));
-            SceneNode management=ui.card(managed);
-            ui.heading(management,"library_manage");
-            ui.label(management,"library_manage_hint",true);
-            button(management,"library_delete",PanelStyle.ActionStyle.DANGER,()->!model.loading.get() && model.selected.get()!=null,model::requestDelete);
+            ui.label(placement,"placement_hint",true);return container;
+        }
+        private SceneNode blueprintManagement(){
+            SceneNode container=PanelStyle.full(PanelStyle.column()),body=ui.scroll(container);
+            LibraryManagement.editor(body,ui,model,this::interactive);
+            SceneNode management=ui.section(body,"library_delete","library_manage_hint");
+            management.bind(NodeBinding.value(()->model.selected.get()!=null,SceneNode::visible));
+            button(ui.actions(management),"library_delete",PanelStyle.ActionStyle.DANGER,
+                ()->!model.loading.get() && model.selected.get()!=null,model::requestDelete);return container;
         }
         private void instances(SceneNode panel) {
             SceneNode section=section(panel,true),split=split(section);
@@ -171,17 +194,44 @@ final class LibraryPage {
             ui.text(body,this::previewProblem,true).bind(NodeBinding.value(()->!previewProblem().isEmpty(),SceneNode::visible));
             button(body,"retry_preview",PanelStyle.ActionStyle.STANDARD,()->model.instance()!=null,()->client.retryPreview(model.instance().id))
                 .bind(NodeBinding.value(()->!previewProblem().isEmpty(),SceneNode::visible));
-            SceneNode actions=ui.footer(detail);
-            button(actions,"remove",PanelStyle.ActionStyle.DANGER,()->model.instance()!=null,()->model.removeConfirm.set(model.selectedInstance.get()))
-                .bind(NodeBinding.value(()->!confirming(),SceneNode::visible));
-            SceneNode confirmation=PanelStyle.column();actions.add(confirmation);
-            confirmation.bind(NodeBinding.value(this::confirming,SceneNode::visible));
-            SceneNode explanation=PanelStyle.column().scrollable(true).clip(true);confirmation.add(explanation);
-            explanation.bind(NodeBinding.value(()->Math.max(1,Math.min(PanelStyle.em(page)*5,page.viewportHeight().get()/4)),(n,h)->n.size(Size.fill(1),Size.natural().bounds(0,h))));
-            ui.label(explanation,"remove_hint",true);
-            SceneNode buttons=ui.actions(confirmation);
-            button(buttons,"cancel",PanelStyle.ActionStyle.STANDARD,()->true,()->model.removeConfirm.set(null));
-            button(buttons,"remove_confirm",PanelStyle.ActionStyle.DANGER,()->model.instance()!=null,model::remove);
+            ui.text(body,()->model.instance()!=null&&!model.currentDimension()?ToolText.trackedText("instance_other_dimension",model.instance().dimension):"",true);
+            SceneNode management=ui.section(body,"interaction_remove_title","interaction_remove_hint");
+            management.bind(NodeBinding.value(()->model.instance()!=null,SceneNode::visible));
+            ui.text(management,()->model.instance()!=null&&!model.canRemove()?ToolText.trackedText("interaction_remove_stop_first"):"",true);
+            button(ui.actions(management),"remove",PanelStyle.ActionStyle.DANGER,model::canRemove,()->model.removeConfirm.set(model.selectedInstance.get()));
+            SceneNode actions=ui.actions(ui.footer(detail));
+            button(actions,"open_instance",PanelStyle.ActionStyle.PRIMARY,model::currentDimension,this::openInstance);
+        }
+        private SceneNode removeConfirmation(){
+            SceneNode header=PanelStyle.column();ui.heading(header,"interaction_remove_confirm_title");
+            SceneNode body=PanelStyle.full(PanelStyle.column()).scrollable(true).clip(true);
+            ui.text(body,()->model.selectedInstance.get()==null?"":ToolText.trackedText("interaction_remove_confirm_hint",PanelStyle.shortId(model.selectedInstance.get())),false);
+            ui.text(body,model::message,true);
+            SceneNode footer=SceneLayouts.wrap(8);
+            SceneNode cancel=ui.button(footer,()->ToolText.trackedText("cancel"),PanelStyle.ActionStyle.STANDARD,()->model.removeConfirm.set(null));
+            cancel.bind(NodeBinding.value(()->!model.operating.get(),SceneNode::enabled));
+            SceneNode confirm=ui.button(footer,()->ToolText.trackedText("remove_confirm"),PanelStyle.ActionStyle.DANGER,model::remove);
+            confirm.bind(NodeBinding.value(model::canRemove,SceneNode::enabled));
+            return SceneDialog.create(page,page.theme(),this::confirming,
+                ()->new SceneDialog.Options(ToolText.trackedText("interaction_remove_confirm_title"),PanelStyle.em(page)*38,
+                    Math.max(1,Math.min(page.viewportHeight().get()-PanelStyle.em(page)*2,PanelStyle.em(page)*24))),
+                new SceneDialog.Content(header,body,footer,cancel,()->{if(!model.operating.get())model.removeConfirm.set(null);}));
+        }
+        private void openInstance(){
+            if(!interactive()||!model.currentDimension())return;
+            interaction=InstancePage.panel(page,client,model.selectedInstance.get(),()->{
+                interaction=null;activeInstance.set(Collections.emptyList());
+            });
+            activeInstance.set(Collections.singletonList(interaction.node()));interaction.poll();
+        }
+        private boolean back(){
+            if(model.deleting()){model.cancelDelete();return true;}
+            if(confirming()){if(!model.operating.get())model.removeConfirm.set(null);return true;}
+            if(!wide()){
+                if(instanceTab.get()&&model.selectedInstance.get()!=null){model.selectedInstance.set(null);return true;}
+                if(!instanceTab.get()&&model.selected.get()!=null){model.select(null);return true;}
+            }
+            leave();return true;
         }
         private boolean confirming(){return model.selectedInstance.get()!=null && Objects.equals(model.selectedInstance.get(),model.removeConfirm.get());}
         private String previewProblem(){client.previewRevision().get();return model.instance()==null?"":client.previewProblem(model.instance().id);}
@@ -193,11 +243,11 @@ final class LibraryPage {
             SceneNode node=ui.button(parent,()->ToolText.trackedText(key),style,()->{if(interactive() && enabled.get())action.run();});
             return node.bind(NodeBinding.value(()->interactive() && enabled.get(),SceneNode::enabled));
         }
-        void poll(){if(closed)return;if(!model.current()){leave();return;}model.poll();}
+        void poll(){if(closed)return;if(!model.current()){leave();return;}model.poll();if(interaction!=null)interaction.poll();}
         private void leave(){
             if(closed || closing)return;closing=true;
             client.enqueueUi(()->{GuiScreen active=Minecraft.getMinecraft().currentScreen;if(active instanceof Screen && ((Screen)active).surface[0]==this)Minecraft.getMinecraft().displayGuiScreen(null);});
         }
-        @Override public void close(){closed=true;}
+        @Override public void close(){closed=true;if(interaction!=null)interaction.close();}
     }
 }

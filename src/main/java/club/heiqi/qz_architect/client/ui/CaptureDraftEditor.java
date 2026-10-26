@@ -8,7 +8,6 @@ import club.heiqi.uilib.ui.reactive.ReadableSignal;
 import club.heiqi.uilib.ui.scene.edit.SceneEditState;
 import club.heiqi.uilib.ui.scene.host.ScenePageContext;
 import club.heiqi.uilib.ui.scene.node.SceneNode;
-import club.heiqi.uilib.ui.scene.layout.Size;
 import club.heiqi.uilib.ui.scene.runtime.NodeBinding;
 
 /** 字段草稿留在编辑状态，接受范围归工具；关闭只解绑页面，不丢弃工具草稿。 */
@@ -26,25 +25,27 @@ final class CaptureDraftEditor {
         Owner owner=page.scope().child();node=PanelStyle.column().own(owner);
         for(int corner=0;corner<2;corner++)for(int axis=0;axis<3;axis++)coordinates[corner][axis]=new SceneEditState(page.domain(),controller.coordinate(corner,axis));
         name=new SceneEditState(page.domain(),controller.captureName());
-        SceneNode naming=ui.card(node);ui.heading(naming,"name");naming.add(field(name));
+        SceneNode naming=ui.section(node,"name",null);naming.add(field(name));
         ui.text(naming,()->{
             ToolText.track();SceneEditState.Snapshot snapshot=name.snapshot().get();
             return snapshot.composing?"":controller.nameProblem(snapshot.text);
         },true);
         ui.label(naming,"name_hint",true);
-        SceneNode region=ui.card(node);ui.heading(region,"capture_region");ui.label(region,"region_hint",true);
+        SceneNode region=ui.section(node,"capture_region","region_hint");
+        SceneNode corners=PanelStyle.row(region);
+        corners.bind(NodeBinding.value(()->PanelStyle.panelWidth(page,94,60)<PanelStyle.em(page)*44?SceneNode.Axis.COLUMN:SceneNode.Axis.ROW,SceneNode::axis));
         for(int corner=0;corner<2;corner++){
-            final int index=corner;SceneNode group=PanelStyle.column();region.add(group);
+            final int index=corner;SceneNode group=ui.card(corners);
             SceneNode title=ui.actions(group);ui.label(title,index==0?"corner_a":"corner_b",false);
-            ui.button(title,()->ToolText.trackedText("reselect"),PanelStyle.ActionStyle.STANDARD,()->{if(!canEdit())return;controller.reselect(index);leave.run();})
+            ui.button(title,()->ToolText.trackedText("reselect"),PanelStyle.ActionStyle.QUIET,()->{if(!canEdit())return;controller.reselect(index);leave.run();})
                 .bind(NodeBinding.value(this::canEdit,SceneNode::enabled));
+            // 改变流向而不替换字段，既保留组字，也避免网格硬最小列宽裁掉窄窗输入。
             SceneNode row=PanelStyle.row(group);
-            // 窄窗与大字号只改变流向，不替换输入节点或打断组字。
-            row.bind(NodeBinding.value(()->PanelStyle.panelWidth(page,94,42)<PanelStyle.em(page)*30?SceneNode.Axis.COLUMN:SceneNode.Axis.ROW,SceneNode::axis));
+            row.bind(NodeBinding.value(()->PanelStyle.panelWidth(page,94,60)<PanelStyle.em(page)*32?SceneNode.Axis.COLUMN:SceneNode.Axis.ROW,SceneNode::axis));
             for(int axis=0;axis<3;axis++){
                 final int coordinateAxis=axis;SceneEditState state=coordinates[corner][axis];
-                SceneNode cell=PanelStyle.cell(row),input=PanelStyle.row(4);cell.add(input);
-                ui.text(input,"XYZ".substring(axis,axis+1),false).size(Size.natural(),Size.natural());input.add(field(state));
+                SceneNode cell=PanelStyle.cell(row);
+                ui.text(cell,"XYZ".substring(axis,axis+1),true);cell.add(field(state));
                 ui.text(cell,()->{
                     ToolText.track();SceneEditState.Snapshot snapshot=state.snapshot().get();
                     return snapshot.composing?"":controller.coordinateProblem(coordinateAxis,snapshot.text);

@@ -19,12 +19,13 @@ import net.minecraft.world.World;
 final class LibraryBrowser implements AutoCloseable {
     final Signal<List<PngCardReader.Summary>> cards;
     final Signal<List<InstanceFacts>> instances;
+    private final Signal<List<SingleplayerSession.RestoreStatus>> restores;
     final Signal<PngCardReader.Summary> selected;
     final Signal<UUID> selectedInstance, removeConfirm;
     final Signal<Boolean> ready, loading, operating;
     final Signal<String> queryProblem, actionProblem, notice;
     final Signal<Integer> cardPage, instancePage;
-    final Signal<UUID> next, deleteConfirm;
+    final Signal<UUID> next, deleteConfirm, placed;
     final SceneEditState name;
     final long[] target;
     private final double[] look;
@@ -46,11 +47,12 @@ final class LibraryBrowser implements AutoCloseable {
         this.client=client; this.target=target.clone(); this.look=look.clone();
         Minecraft mc=Minecraft.getMinecraft(); world=mc.theWorld; player=mc.thePlayer; dimension=player.dimension; session=client.session();
         cards=page.domain().signal(Collections.emptyList()); instances=page.domain().signal(Collections.emptyList());
+        restores=page.domain().signal(Collections.emptyList());
         selected=page.domain().signal(null); selectedInstance=page.domain().signal(null); removeConfirm=page.domain().signal(null);
         ready=page.domain().signal(false); loading=page.domain().signal(false); operating=page.domain().signal(false);
         queryProblem=page.domain().signal(""); actionProblem=page.domain().signal(""); notice=page.domain().signal(""); sessionProblem=page.domain().signal("");
         cardPage=page.domain().signal(0); instancePage=page.domain().signal(0); next=page.domain().signal(null);
-        deleteConfirm=page.domain().signal(null); name=new SceneEditState(page.domain(),""); page.own(this);
+        deleteConfirm=page.domain().signal(null); placed=page.domain().signal(null); name=new SceneEditState(page.domain(),""); page.own(this);
     }
 
     boolean current() {
@@ -63,6 +65,7 @@ final class LibraryBrowser implements AutoCloseable {
 
     void poll() {
         if(!current())return;
+        if(session!=null)restores.set(session.restores());
         boolean wasReady=ready.get(); ready.set(session!=null && session.ready()); sessionProblem.set(session==null?"":session.problem());
         if(session!=null && instanceSnapshot!=session.instances()) {
             instanceSnapshot=session.instances(); instances.set(instanceSnapshot);
@@ -175,14 +178,21 @@ final class LibraryBrowser implements AutoCloseable {
             session.place(card.identity,dimension,target,look,result->client.post(()->{
                 if(!current())return;
                 operating.set(false);
-                if(result.success()){placedId=result.value.id; notice.set("placed"); selectedInstance.set(placedId);}
+                if(result.success()){placedId=result.value.id; notice.set("placed"); selectedInstance.set(placedId); placed.set(placedId);}
                 else {notice.set(""); actionProblem.set(result.error);}
             }));
         } catch(IllegalStateException error) { operating.set(false); notice.set(""); actionProblem.set(error.getMessage()); }
     }
+    boolean currentDimension(){InstanceFacts facts=instance();return facts!=null&&facts.dimension==dimension;}
+    boolean canRemove(){
+        InstanceFacts facts=instance();
+        if(!actionable()||facts==null||InstanceMovementRules.constructionBusy(facts))return false;
+        for(SingleplayerSession.RestoreStatus status:restores.get())if(status.instance.equals(facts.id)&&"RUNNING".equals(status.state))return false;
+        return true;
+    }
     void remove() {
         UUID id=selectedInstance.get();
-        if(!actionable() || id==null || !id.equals(removeConfirm.get()) || instance()==null)return;
+        if(!canRemove() || !id.equals(removeConfirm.get()))return;
         operating.set(true); actionProblem.set(""); notice.set("removing");
         try {
             session.remove(id,result->client.post(()->{

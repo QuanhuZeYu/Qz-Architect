@@ -17,7 +17,7 @@ final class LibraryManagement {
         ui.heading(card,"library_name");
         ui.label(card,"library_name_hint",true);
         card.add(ui.field(model.name,()->!model.actionable() || model.loading.get() || model.deleting(),submission->model.name.accept(submission,submission.text)));
-        SceneNode save=ui.button(card,()->ToolText.trackedText("library_save"),PanelStyle.ActionStyle.PRIMARY,()->{
+        SceneNode save=ui.button(card,()->ToolText.trackedText("library_save"),PanelStyle.ActionStyle.STANDARD,()->{
             if(interactive.get())model.rename();
         });
         save.bind(NodeBinding.value(()->interactive.get() && model.canRename(),SceneNode::enabled));

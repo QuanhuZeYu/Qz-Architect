@@ -101,7 +101,7 @@ final class InstanceInteraction implements AutoCloseable {
     }
     void grab(){
         poll();if(!canGrab())return;
-        try{port.grab(id);}
+        try{port.grab(id,message->{if(current())problem.set(message);});}
         catch(IllegalArgumentException|IllegalStateException error){problem.set(error.getMessage());}
     }
     void configure(Axis axis,boolean reverse){
