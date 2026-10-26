@@ -12,7 +12,7 @@ public final class ForgeJobDriver {
     @SubscribeEvent public void tick(TickEvent.ServerTickEvent event) {
         if (event.phase == TickEvent.Phase.END) {
             // 回执与作业共享本轮预算，不能在预算起算前无界排空消息。
-            long millis = Math.max(1, Long.getLong("qz.architect.captureBudgetMillis", 2L));
+            long millis = Math.max(1, Long.getLong("qz.architect.captureBudgetMillis", 20L));
             long start = System.nanoTime();
             long deadline = start + Math.min(millis, 1000) * 1_000_000L;
             try{receive.accept(deadline);scheduler.advance(deadline);}
