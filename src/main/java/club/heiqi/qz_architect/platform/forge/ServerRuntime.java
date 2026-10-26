@@ -1,7 +1,6 @@
 package club.heiqi.qz_architect.platform.forge;
 
 import java.io.IOException;
-import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayDeque;
@@ -64,6 +63,7 @@ public final class ServerRuntime implements SingleplayerSession.Backend {
     private List<InstanceFacts> instances = Collections.emptyList();
     private List<CaptureStatus> captureSnapshot = Collections.emptyList();
     private BlueprintLibrary library;
+    private BlueprintCatalog catalog;
     private boolean changing;
     private volatile boolean closed;
     private volatile int backgroundDelayMillis;
@@ -84,7 +84,9 @@ public final class ServerRuntime implements SingleplayerSession.Backend {
                 Files.createDirectories(temporary);
                 List<InstanceFacts> restored = Collections.unmodifiableList(new ArrayList<>(store.load()));
                 post(() -> {
-                    library = opened; instances = restored;
+                    library = opened;
+                    catalog = new BlueprintCatalog(cards, opened, () -> !closed);
+                    instances = restored;
                     session.publishInstances(instances); session.ready(true);
                 });
             } catch (IOException | RuntimeException e) {
@@ -182,41 +184,13 @@ public final class ServerRuntime implements SingleplayerSession.Backend {
         String search = query == null ? "" : query.trim().toLowerCase(Locale.ROOT);
         executor.execute(() -> {
             Outcome<LibraryPage> result;
-            try { result = Outcome.ok(readPage(search, cursor)); }
+            try { result = Outcome.ok(catalog.readPage(search, cursor)); }
             catch (IOException | RuntimeException e) {
                 LOG.error("单人蓝图库页读取失败 query=" + search + " cursor=" + cursor, e);
                 result = Outcome.failed("蓝图库页读取失败：" + e.getMessage());
             }
             Outcome<LibraryPage> fixed = result; post(() -> reply.accept(fixed));
         });
-    }
-    private LibraryPage readPage(String query, UUID cursor) throws IOException {
-        List<UUID> ids = new ArrayList<>();
-        try (DirectoryStream<Path> entries = Files.newDirectoryStream(cards, "*.png")) {
-            for (Path file : entries) {
-                String name = file.getFileName().toString();
-                UUID id;
-                try { id = UUID.fromString(name.substring(0, name.length() - 4)); }
-                catch (IllegalArgumentException e) { continue; }
-                if (name.equals(id + ".png") && (cursor == null || id.compareTo(cursor) > 0)) ids.add(id);
-            }
-        }
-        Collections.sort(ids);
-        List<PngCardReader.Summary> selected = new ArrayList<>();
-        for (UUID id : ids) {
-            if (closed) throw new IOException("单人会话已关闭");
-            PngCardReader.Summary summary;
-            try {
-                summary = PngCardReader.summary(library.file(id));
-                if (!summary.identity.id.equals(id)) throw new IOException("文件名与蓝图 UUID 不一致");
-            } catch (IOException | RuntimeException e) { throw new IOException("卡片读取失败：" + id, e); }
-            if (!query.isEmpty() && !summary.name.toLowerCase(Locale.ROOT).contains(query)
-                && !id.toString().contains(query)) continue;
-            // 必须先搜索完整余下目录，不能只筛选未搜索时的第一页。
-            if (selected.size() == 32) return new LibraryPage(selected, selected.get(31).identity.id);
-            selected.add(summary);
-        }
-        return new LibraryPage(selected, null);
     }
 
     // 每次变更持有队首直到保存结果回宿主；下一候选只能基于已成功发布的事实生成。

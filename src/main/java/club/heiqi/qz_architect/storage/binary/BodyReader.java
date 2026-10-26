@@ -62,19 +62,18 @@ public final class BodyReader implements ContentReader {
         byte[] bytes = new byte[length]; source.readFully(offset, bytes, 0, length);
         return new DataInputStream(new ByteArrayInputStream(bytes));
     }
-    private DataInputStream frame(long offset, int length) throws IOException {
-        if (length < 9 || length > ValueCodec.MAX_BYTES + 9 || offset < headerSize || offset > recordIndex - length)
+    private BodyFrameHeader frameHeader(long offset, int length) throws IOException {
+        if (length < BodyFrameHeader.BYTES || length > ValueCodec.MAX_BYTES + BodyFrameHeader.BYTES
+            || offset < headerSize || offset > recordIndex - length)
             throw new IOException("非法片段边界");
-        DataInputStream in = input(offset, length);
-        int rawLength = in.readInt(), storedLength = in.readInt(), encoding = in.readUnsignedByte();
-        if (rawLength < 0 || rawLength > ValueCodec.MAX_BYTES || storedLength != length - 9) throw new IOException("非法片段长度");
-        byte[] stored = new byte[storedLength]; in.readFully(stored);
-        if (encoding == 0) {
-            if (rawLength != storedLength) throw new IOException("原始片段长度错误");
-            return new DataInputStream(new ByteArrayInputStream(stored));
-        }
-        if (encoding != 1) throw new IOException("未知压缩编码");
-        byte[] raw = new byte[rawLength]; Inflater inflater = new Inflater();
+        return BodyFrameHeader.read(input(offset, BodyFrameHeader.BYTES), length);
+    }
+    private DataInputStream frame(long offset, int length) throws IOException {
+        BodyFrameHeader header = frameHeader(offset, length);
+        byte[] stored = new byte[header.storedLength];
+        source.readFully(offset + BodyFrameHeader.BYTES, stored, 0, stored.length);
+        if (header.encoding == 0) return new DataInputStream(new ByteArrayInputStream(stored));
+        byte[] raw = new byte[header.rawLength]; Inflater inflater = new Inflater();
         try {
             inflater.setInput(stored); int done = 0;
             while (done < raw.length) {
@@ -84,7 +83,7 @@ public final class BodyReader implements ContentReader {
             }
             // 多取一字节才能确认声明长度后没有额外解压内容。
             byte[] extra = new byte[1]; int more = inflater.inflate(extra);
-            if (done != rawLength || more != 0 || !inflater.finished() || inflater.getRemaining() != 0)
+            if (done != header.rawLength || more != 0 || !inflater.finished() || inflater.getRemaining() != 0)
                 throw new IOException("DEFLATE 长度或结尾错误");
         } catch (DataFormatException e) { throw new IOException("损坏的 DEFLATE 片段", e); }
         finally { inflater.end(); }
@@ -98,13 +97,8 @@ public final class BodyReader implements ContentReader {
     public long recordMemoryBytes(RecordRef ref)throws IOException{
         long id=ref.id;if(id<0||id>=recordCount)throw new IOException("悬空记录引用");
         DataInputStream index=input(recordIndex+id*BodyWriter.RECORD_INDEX_SIZE,BodyWriter.RECORD_INDEX_SIZE);long offset=index.readLong();int length=index.readInt();
-        if(length<9||length>ValueCodec.MAX_BYTES+9||offset<headerSize||offset>recordIndex-length)throw new IOException("记录帧范围无效");
-        DataInputStream header=input(offset,9);
-        // 与frame/BodyWriter.frame保持raw(int)、stored(int)、encoding(byte)顺序；
-        // 旧byte/int/int把长度首字节当编码，移位后的长度会让施工工作段在预算预检时被错误拒绝。
-        int raw=header.readInt(),stored=header.readInt(),encoding=header.readUnsignedByte();
-        if(raw<0||raw>ValueCodec.MAX_BYTES||stored!=length-9||encoding>1||encoding==0&&raw!=stored)throw new IOException("记录帧声明无效");
-        return Math.addExact(1024L,Math.multiplyExact(raw,16L));
+        BodyFrameHeader header=frameHeader(offset,length);
+        return Math.addExact(1024L,Math.multiplyExact(header.rawLength,16L));
     }
     private ContentRecord record(long id) throws IOException {
         if (id < 0 || id >= recordCount) throw new IOException("悬空记录引用：" + id);

@@ -13,7 +13,6 @@ import club.heiqi.qz_architect.core.instance.InstanceFacts;
 import club.heiqi.qz_architect.core.instance.MaterialContainer;
 import club.heiqi.qz_architect.core.instance.Materials;
 import club.heiqi.qz_architect.core.construction.ScanJob;
-import club.heiqi.qz_architect.core.space.SpatialTransform;
 
 /** 两遍完整CRC验证，仅保留本页候选及计数，不建立整份需求索引。 */
 public final class MaterialSummaryReader {
@@ -54,7 +53,7 @@ public final class MaterialSummaryReader {
     }
     private static void checkActive(BooleanSupplier active)throws IOException{if(!active.getAsBoolean())throw new IOException("材料查询用途已结束");}
     private static void checkReader(ScanLedger.Reader reader,InstanceFacts facts)throws IOException{
-        if(!reader.complete||!reader.instance.equals(facts.id)||!reader.content.equals(facts.content)||reader.dimension!=facts.dimension||reader.type!=facts.type||reader.sizeX!=facts.sizeX||reader.sizeY!=facts.sizeY||reader.sizeZ!=facts.sizeZ||!java.util.Arrays.equals(reader.transform.basis(),facts.transform.basis()))throw new IOException("材料账本固定事实不匹配");
-        for(SpatialTransform.Axis axis:SpatialTransform.Axis.values())if(reader.transform.anchor(axis)!=facts.transform.anchor(axis))throw new IOException("材料账本位置不匹配");
+        if(!reader.complete||!reader.matchesFixedFacts(facts))throw new IOException("材料账本固定事实不匹配");
+        if(!reader.matchesPosition(facts))throw new IOException("材料账本位置不匹配");
     }
 }

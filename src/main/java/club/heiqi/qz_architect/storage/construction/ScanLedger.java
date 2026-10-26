@@ -173,6 +173,18 @@ public final class ScanLedger implements Backend {
                 }
             }catch(IOException|RuntimeException e){try{in.close();}catch(IOException c){e.addSuppressed(c);}throw e;}
         }
+        /** 固定身份、尺寸和朝向不包含修订号与位置；各用途另查完成状态、位置和行数。 */
+        boolean matchesFixedFacts(InstanceFacts facts) {
+            return instance.equals(facts.id) && content.equals(facts.content)
+                && dimension == facts.dimension && type == facts.type
+                && sizeX == facts.sizeX && sizeY == facts.sizeY && sizeZ == facts.sizeZ
+                && java.util.Arrays.equals(transform.basis(), facts.transform.basis());
+        }
+        boolean matchesPosition(InstanceFacts facts) {
+            for (SpatialTransform.Axis axis : SpatialTransform.Axis.values())
+                if (transform.anchor(axis) != facts.transform.anchor(axis)) return false;
+            return true;
+        }
         /** 仅供先完整CRC验证后的后台顺序索引访问；每行仍按正式长度/CRC解码。 */
         public Row at(long offset)throws IOException{if(offset<METADATA_BYTES+4L+SUMMARY_BYTES+4L||offset>=(boundary>=0?boundary:in.length()))throw new IOException("恢复行位置越界");consumed=0;actualBodyCells=0;java.util.Arrays.fill(actualCounts,0);in.seek(offset);return next();}
         public long position()throws IOException{return in.getFilePointer();}

@@ -89,8 +89,8 @@ public final class PreviewCompletionIndex {
             if(nodes<0||rows<0||nodes>rows||root<0||root>nodes||(nodes==0)!=(rows==0)||(nodes==0)!=(root==0)||rows>progress.rows||rows<ledger.bodyCells)
                 throw new IOException("局部索引根节点或计数无效");
             if(tree.length()!=Math.addExact(HEADER,Math.multiplyExact(nodes,NODE))||entries.length()!=Math.multiplyExact(rows,ENTRY))throw new IOException("局部索引长度不一致");
-            if(!ledger.complete||!ledger.instance.equals(facts.id)||!ledger.content.equals(facts.content)||ledger.rows!=progress.rows||ledger.dimension!=facts.dimension||ledger.type!=facts.type||ledger.sizeX!=facts.sizeX||ledger.sizeY!=facts.sizeY||ledger.sizeZ!=facts.sizeZ||!java.util.Arrays.equals(ledger.transform.basis(),facts.transform.basis()))throw new IOException("完成账本不匹配");
-            for(club.heiqi.qz_architect.core.space.SpatialTransform.Axis axis:club.heiqi.qz_architect.core.space.SpatialTransform.Axis.values())if(ledger.transform.anchor(axis)!=facts.transform.anchor(axis))throw new IOException("完成账本位置不匹配");
+            if(!ledger.complete||!ledger.matchesFixedFacts(facts)||ledger.rows!=progress.rows)throw new IOException("完成账本不匹配");
+            if(!ledger.matchesPosition(facts))throw new IOException("完成账本位置不匹配");
             List<PreviewCompletions.Row> result=new ArrayList<>();int cell=(int)(cursor&63),visits=0;long entry=cursor>>>6;
             while(cell<64){
                 if(!active.getAsBoolean()||Thread.currentThread().isInterrupted())throw new IOException("局部完成用途已结束");

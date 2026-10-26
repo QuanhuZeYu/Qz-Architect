@@ -72,67 +72,80 @@ public final class BuildJob implements JobScheduler.Job {
     private JobStep advanceOne(long deadline){
         if(state==State.CLOSED||state==State.FAILED)return JobStep.DONE;
         try{
-            if(pending!=null){if(!pending.isDone())return JobStep.WAIT;Object value=pending.get();Consumer<Object> continuation=accept;pending=null;accept=null;continuation.accept(value);if(blockedSegment&&state==State.RUNNING){blockedSegment=false;return JobStep.WAIT;}if(state==State.CLOSED||state==State.FAILED)return JobStep.DONE;}
-            if(state==State.STOPPING){
-                if(closing){state=State.FAILED;listener.changed(this);return JobStep.DONE;}closing=true;
-                try{source.release();source.close();sourceClosed=true;}catch(IOException|RuntimeException closeError){recordFailure(closeError);}
-                backendClosing=true;submit(()->{backend.close(discard);return null;},value->{backendClosing=false;finishCleanup();});return JobStep.WAIT;
-            }
+            if(pending!=null){JobStep step=consumePending();if(step!=JobStep.CONTINUE)return step;}
+            if(state==State.STOPPING)return beginClose();
             if(suspended)return JobStep.WAIT;
             if(scanComplete&&!buildOn){stop(false);return JobStep.CONTINUE;}
             if(!opened){if(!budget.acquireSession(this))return JobStep.WAIT;submit(()->{backend.open();return null;},value->opened=true);return JobStep.WAIT;}
             if(System.nanoTime()>=deadline)return JobStep.CONTINUE;
-            if(buildOn&&workCursor<work.size()){
-                Work item=work.get(workCursor);if(progress.done(item.ordinal)){workCursor++;return JobStep.CONTINUE;}
-                if(item.result.status==ScanJob.Status.SATISFIED){progress.complete(item.ordinal);workCursor++;dirty=true;return JobStep.CONTINUE;}
-                if(item.capability==null||!item.part.equals("body")||item.result.status==ScanJob.Status.UNSUPPORTED){if(!reason.equals(item.result.reason)){reason=item.result.reason;dirty=true;}workCursor++;return JobStep.CONTINUE;}
-                if(!source.prepare(item.target))return JobStep.WAIT;
-                try{
-                    ScanJob.Actual current=source.read(item.target);ConstructionCapability.Plan plan=item.capability.plan(item.content,current,facts.type,force);
-                    if(plan.result.status==ScanJob.Status.SATISFIED){progress.complete(item.ordinal);dirty=true;}
-                    else if(plan.action!=null&&materials.available(plan.action)){
-                        inFlight=true;materials.debit(plan.action);ConstructionCapability.Outcome outcome=source.execute(plan.action);
-                        if(outcome.disposition==ConstructionCapability.Disposition.UNKNOWN)throw new IOException("世界恢复结果不明："+outcome.reason);
-                        materials.settle(plan.action,outcome);for(ScanJob.Material used:outcome.used)usedMaterials=count(usedMaterials,used.count);long debitCount=0,usedCount=0;for(ScanJob.Material debit:plan.action.materials)debitCount=Math.addExact(debitCount,debit.count);for(ScanJob.Material used:outcome.used)usedCount=Math.addExact(usedCount,used.count);returnedMaterials=count(returnedMaterials,Math.subtractExact(debitCount,usedCount));for(ScanJob.Material returned:outcome.returned)returnedMaterials=count(returnedMaterials,returned.count);if(outcome.completed)progress.complete(item.ordinal);dirty=true;
-                    }else{if(plan.result.status==ScanJob.Status.CONFLICT)cycleConflict=true;String blocked=plan.action!=null?"材料不足，请关闭建造后补料":plan.result.reason;if(!reason.equals(blocked)){reason=blocked;dirty=true;}}
-                    workCursor++;
-                }finally{inFlight=false;source.release();}
-                return JobStep.CONTINUE;
-            }
+            if(buildOn&&workCursor<work.size())return advanceConstruction();
             if(workCursor>=work.size()||!buildOn){clearWork();workCursor=0;}
-            if(!scanComplete&&reviewMore){submit(()->backend.published(),value->segment((Segment)value));return JobStep.WAIT;}
-            if(!scanComplete){
-                if(scanExhausted){submit(()->backend.finishScan(),value->{if(!discard){artifact=(Path)value;scanComplete=true;repeatable=true;listener.changed(this);}});return JobStep.WAIT;}
-                if(scanAppend){List<ScanJob.Actual> snapshot=new ArrayList<>(actual);actual.clear();scanAppend=false;long held=heldActual;heldActual=0;try{submit(()->backend.append(snapshot,held),value->segment((Segment)value));}catch(RuntimeException error){snapshot.clear();budget.release(held);throw error;}return JobStep.WAIT;}
-                if(targetCursor>=targets.size()){
-                    submit(()->backend.nextScan(64),value->{@SuppressWarnings("unchecked") List<ScanJob.Target> next=(List<ScanJob.Target>)value;targets=next;targetCursor=0;scanExhausted=next.isEmpty();if(scanExhausted)reviewMore=true;});
-                    // nextScan空表示EOF；下一所属轮次提交正式完成产物，期间不改读查询头。
-                    return JobStep.WAIT;
-                }
-                if(preparedTargets.isEmpty()){
-                    long reserved=budget.acquire(this,snapshotMinimum);if(reserved==0)return JobStep.WAIT;
-                    heldActual=reserved;List<ScanJob.Target> candidates=new ArrayList<>(targets.subList(targetCursor,targets.size()));
-                    submit(()->backend.prepareScan(candidates,reserved,source.maximumCellBytes()),value->{
-                        ScanJob.Prepared prepared=(ScanJob.Prepared)value;budget.release(heldActual-prepared.bytes);heldActual=prepared.bytes;
-                        preparedTargets=prepared.targets;preparedCursor=0;snapshotMinimum=preparedTargets.isEmpty()?prepared.minimum:512;
-                    });return JobStep.WAIT;
-                }
-                ScanJob.Target target=preparedTargets.get(preparedCursor);
-                try{
-                    if(!source.prepare(target))return JobStep.WAIT;ScanJob.Actual value=source.read(target);
-                    long declared=Math.addExact(target.semanticBytes,Math.multiplyExact(1L+target.members.size(),source.maximumCellBytes()));
-                    if(value.bytes()>declared)throw new IOException("平台现场超过已声明的快照上界");
-                    actual.add(value);targetCursor++;preparedCursor++;
-                    if(preparedCursor==preparedTargets.size()){preparedTargets=Collections.emptyList();preparedCursor=0;scanAppend=true;}
-                }finally{source.release();}return JobStep.CONTINUE;
-            }
-            RoundProgress.Snapshot completion=progress.snapshot();if(buildOn&&completion.completed==completion.rows){reason="";stop(false);return JobStep.CONTINUE;}
-            if(buildOn&&(reviewMore||repeatable||cycleConflict)){if(!reviewMore){cycleConflict=false;repeatable=false;}submit(()->backend.unfinished(completion,256),value->segment((Segment)value));return JobStep.WAIT;}
-            // 缺料/不支持没有正常复查工作，释放文件缓存会话；建造意图和容器锁保留至显式关闭。
-            backendClosing=true;submit(()->{backend.close(false);return null;},value->{backendClosing=false;budget.releaseSession(this);opened=false;suspended=true;});return JobStep.WAIT;
+            if(!scanComplete)return advanceScan();
+            return advanceReview();
         }catch(InterruptedException e){Thread.currentThread().interrupt();failed(e);return JobStep.CONTINUE;}
         catch(ExecutionException e){pending=null;accept=null;if(backendClosing){recordFailure(e.getCause());backendClosing=false;buildOn=false;closing=true;if(!sourceClosed)try{source.release();source.close();sourceClosed=true;}catch(IOException|RuntimeException closeError){recordFailure(closeError);}finishCleanup();return JobStep.DONE;}failed(e.getCause());return JobStep.CONTINUE;}
         catch(IOException|RuntimeException e){if(backendClosing){recordFailure(e);backendClosing=false;buildOn=false;closing=true;finishCleanup();return JobStep.DONE;}failed(e);return JobStep.CONTINUE;}
+    }
+    private JobStep consumePending()throws InterruptedException,ExecutionException{
+        if(!pending.isDone())return JobStep.WAIT;
+        Object value=pending.get();Consumer<Object> continuation=accept;pending=null;accept=null;continuation.accept(value);
+        if(blockedSegment&&state==State.RUNNING){blockedSegment=false;return JobStep.WAIT;}
+        return state==State.CLOSED||state==State.FAILED?JobStep.DONE:JobStep.CONTINUE;
+    }
+    private JobStep beginClose(){
+        if(closing){state=State.FAILED;listener.changed(this);return JobStep.DONE;}closing=true;
+        try{source.release();source.close();sourceClosed=true;}catch(IOException|RuntimeException closeError){recordFailure(closeError);}
+        backendClosing=true;submit(()->{backend.close(discard);return null;},value->{backendClosing=false;finishCleanup();});return JobStep.WAIT;
+    }
+    /** 世界副作用与材料结算仍在同一次宿主机会中完成，失败由外层推进统一收尾。 */
+    private JobStep advanceConstruction()throws IOException{
+        Work item=work.get(workCursor);if(progress.done(item.ordinal)){workCursor++;return JobStep.CONTINUE;}
+        if(item.result.status==ScanJob.Status.SATISFIED){progress.complete(item.ordinal);workCursor++;dirty=true;return JobStep.CONTINUE;}
+        if(item.capability==null||!item.part.equals("body")||item.result.status==ScanJob.Status.UNSUPPORTED){if(!reason.equals(item.result.reason)){reason=item.result.reason;dirty=true;}workCursor++;return JobStep.CONTINUE;}
+        if(!source.prepare(item.target))return JobStep.WAIT;
+        try{
+            ScanJob.Actual current=source.read(item.target);ConstructionCapability.Plan plan=item.capability.plan(item.content,current,facts.type,force);
+            if(plan.result.status==ScanJob.Status.SATISFIED){progress.complete(item.ordinal);dirty=true;}
+            else if(plan.action!=null&&materials.available(plan.action)){
+                inFlight=true;materials.debit(plan.action);ConstructionCapability.Outcome outcome=source.execute(plan.action);
+                if(outcome.disposition==ConstructionCapability.Disposition.UNKNOWN)throw new IOException("世界恢复结果不明："+outcome.reason);
+                materials.settle(plan.action,outcome);for(ScanJob.Material used:outcome.used)usedMaterials=count(usedMaterials,used.count);long debitCount=0,usedCount=0;for(ScanJob.Material debit:plan.action.materials)debitCount=Math.addExact(debitCount,debit.count);for(ScanJob.Material used:outcome.used)usedCount=Math.addExact(usedCount,used.count);returnedMaterials=count(returnedMaterials,Math.subtractExact(debitCount,usedCount));for(ScanJob.Material returned:outcome.returned)returnedMaterials=count(returnedMaterials,returned.count);if(outcome.completed)progress.complete(item.ordinal);dirty=true;
+            }else{if(plan.result.status==ScanJob.Status.CONFLICT)cycleConflict=true;String blocked=plan.action!=null?"材料不足，请关闭建造后补料":plan.result.reason;if(!reason.equals(blocked)){reason=blocked;dirty=true;}}
+            workCursor++;
+        }finally{inFlight=false;source.release();}
+        return JobStep.CONTINUE;
+    }
+    private JobStep advanceScan()throws IOException{
+        if(reviewMore){submit(()->backend.published(),value->segment((Segment)value));return JobStep.WAIT;}
+        if(scanExhausted){submit(()->backend.finishScan(),value->{if(!discard){artifact=(Path)value;scanComplete=true;repeatable=true;listener.changed(this);}});return JobStep.WAIT;}
+        if(scanAppend){List<ScanJob.Actual> snapshot=new ArrayList<>(actual);actual.clear();scanAppend=false;long held=heldActual;heldActual=0;try{submit(()->backend.append(snapshot,held),value->segment((Segment)value));}catch(RuntimeException error){snapshot.clear();budget.release(held);throw error;}return JobStep.WAIT;}
+        if(targetCursor>=targets.size()){
+            submit(()->backend.nextScan(64),value->{@SuppressWarnings("unchecked") List<ScanJob.Target> next=(List<ScanJob.Target>)value;targets=next;targetCursor=0;scanExhausted=next.isEmpty();if(scanExhausted)reviewMore=true;});
+            // nextScan空表示EOF；下一所属轮次提交正式完成产物，期间不改读查询头。
+            return JobStep.WAIT;
+        }
+        if(preparedTargets.isEmpty()){
+            long reserved=budget.acquire(this,snapshotMinimum);if(reserved==0)return JobStep.WAIT;
+            heldActual=reserved;List<ScanJob.Target> candidates=new ArrayList<>(targets.subList(targetCursor,targets.size()));
+            submit(()->backend.prepareScan(candidates,reserved,source.maximumCellBytes()),value->{
+                ScanJob.Prepared prepared=(ScanJob.Prepared)value;budget.release(heldActual-prepared.bytes);heldActual=prepared.bytes;
+                preparedTargets=prepared.targets;preparedCursor=0;snapshotMinimum=preparedTargets.isEmpty()?prepared.minimum:512;
+            });return JobStep.WAIT;
+        }
+        ScanJob.Target target=preparedTargets.get(preparedCursor);
+        try{
+            if(!source.prepare(target))return JobStep.WAIT;ScanJob.Actual value=source.read(target);
+            long declared=Math.addExact(target.semanticBytes,Math.multiplyExact(1L+target.members.size(),source.maximumCellBytes()));
+            if(value.bytes()>declared)throw new IOException("平台现场超过已声明的快照上界");
+            actual.add(value);targetCursor++;preparedCursor++;
+            if(preparedCursor==preparedTargets.size()){preparedTargets=Collections.emptyList();preparedCursor=0;scanAppend=true;}
+        }finally{source.release();}return JobStep.CONTINUE;
+    }
+    private JobStep advanceReview(){
+        RoundProgress.Snapshot completion=progress.snapshot();if(buildOn&&completion.completed==completion.rows){reason="";stop(false);return JobStep.CONTINUE;}
+        if(buildOn&&(reviewMore||repeatable||cycleConflict)){if(!reviewMore){cycleConflict=false;repeatable=false;}submit(()->backend.unfinished(completion,256),value->segment((Segment)value));return JobStep.WAIT;}
+        // 缺料/不支持没有正常复查工作，释放文件缓存会话；建造意图和容器锁保留至显式关闭。
+        backendClosing=true;submit(()->{backend.close(false);return null;},value->{backendClosing=false;budget.releaseSession(this);opened=false;suspended=true;});return JobStep.WAIT;
     }
     /** 正常停机后宿主tick停止：不再提交动作，宿主立即释放世界资源，后台尾排在既有步骤之后。 */
     public java.util.concurrent.CompletableFuture<Void> shutdown(){

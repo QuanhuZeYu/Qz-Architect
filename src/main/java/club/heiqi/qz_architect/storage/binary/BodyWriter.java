@@ -140,8 +140,9 @@ public final class BodyWriter implements ContentWriteSession {
         finally { deflater.end(); }
         byte[] packed = buffer.toByteArray(); boolean useCompressed = packed.length < raw.length;
         byte[] data = useCompressed ? packed : raw;
-        out.writeInt(raw.length); out.writeInt(data.length); out.writeByte(useCompressed ? 1 : 0); out.write(data);
-        return 9 + data.length;
+        BodyFrameHeader header = new BodyFrameHeader(raw.length, data.length, useCompressed ? 1 : 0);
+        header.write(out); out.write(data);
+        return header.frameLength();
     }
     private void copy(Path file) throws IOException {
         try (InputStream in = Files.newInputStream(file)) {
