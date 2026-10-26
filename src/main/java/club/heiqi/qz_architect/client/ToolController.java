@@ -116,7 +116,18 @@ public final class ToolController {
         SingleplayerSession session=runtime.session();
         if(session==null||!session.ready()){ClientRuntime.tell(sessionProblem(session));return;}
         if(kind==ArchitectTools.Kind.CAPTURE){select(mc);return;}
+        if(kind==ArchitectTools.Kind.INTERACT){interact(mc,session);return;}
         ToolPanels.openLibrary(runtime,placementTarget(),look());
+    }
+    private void interact(Minecraft mc,SingleplayerSession session){
+        Vec3 eye=mc.thePlayer.getPosition(1);
+        double reach=mc.playerController.getBlockReachDistance();
+        MovingObjectPosition hit=mc.thePlayer.rayTrace(reach,1);
+        double blockDistance=hit!=null&&hit.typeOfHit==MovingObjectPosition.MovingObjectType.BLOCK?eye.distanceTo(hit.hitVec):reach;
+        UUID instance=club.heiqi.qz_architect.core.space.WorldInteraction.pick(session.instances(),mc.thePlayer.dimension,
+            new double[]{eye.xCoord,eye.yCoord,eye.zCoord},look(),reach,blockDistance);
+        if(instance==null){ClientRuntime.tell(ToolText.text("interaction_no_target"));return;}
+        ToolPanels.openInstance(runtime,instance);
     }
     public static String sessionProblem(SingleplayerSession session){
         if(session!=null&&!session.problem().isEmpty())return session.problem();

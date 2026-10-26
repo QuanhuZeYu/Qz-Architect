@@ -22,7 +22,7 @@ public final class VanillaEntityCapture {
             if (item==null) return false;
             // Pos 使用 Entity 的 posY+ySize 编码，保留该原始字段，不把偏移来源误称为已解释的实际点。
             SemanticValue data=SemanticValue.properties(SemanticValue.property("item",item),
-                SemanticValue.property("source",source(entity,NbtSnapshot.remaining(entity.nbt,"Item","Rotation","UUIDMost","UUIDLeast"))));
+                SemanticValue.property("source",source(entity,entity.nbt)));
             assembler.entity(entity.source,entity.sequence,entity.x,entity.y,entity.z,entity.yaw,entity.pitch,VanillaContracts.DROPPED_ITEM,data);
             return true;
         });

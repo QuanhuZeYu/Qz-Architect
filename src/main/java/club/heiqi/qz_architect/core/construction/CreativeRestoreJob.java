@@ -1,0 +1,145 @@
+package club.heiqi.qz_architect.core.construction;
+
+import java.io.IOException;
+import java.util.Objects;
+import java.util.Collections;
+import java.util.List;
+import java.util.concurrent.Callable;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.ForkJoinPool;
+import java.util.concurrent.FutureTask;
+import java.util.function.Consumer;
+import club.heiqi.qz_architect.core.capture.SnapshotBudget;
+import club.heiqi.qz_architect.core.job.JobScheduler;
+import club.heiqi.qz_architect.core.job.JobStep;
+
+/** 创造恢复的调度与资源责任；核心不解释平台来源，不持有活跃世界对象。
+ * stop 只请求取消；终态必在后台清理结束后发布，已写世界不自动回滚。 */
+public final class CreativeRestoreJob implements JobScheduler.Job {
+    public enum State { RUNNING, COMPLETE, CANCELLED, FAILED }
+    public interface Operation { void apply() throws IOException; }
+    public static final class Next {
+        public final List<Operation> operations;
+        public final long minimum;
+        public final boolean exhausted;
+        public Next(List<Operation> operations,long minimum,boolean exhausted) {
+            this.operations=operations;this.minimum=minimum;this.exhausted=exhausted;
+        }
+    }
+    public interface Backend {
+        long prepare(long available) throws IOException;
+        Next next(long available) throws IOException;
+        String detail();
+        void cancel();
+        void close() throws IOException;
+    }
+    public interface WorldAccess { void close() throws IOException; }
+    private final Backend backend;
+    private final WorldAccess world;
+    private final ExecutorService worker;
+    private final JobScheduler scheduler;
+    private final SnapshotBudget budget;
+    private final Consumer<CreativeRestoreJob> listener;
+    private final Thread host=Thread.currentThread();
+    private volatile State state=State.RUNNING;
+    private volatile boolean stopped;
+    private volatile long completed,total;
+    private volatile String detail="准备原始恢复资料";
+    private volatile Throwable failure;
+    private FutureTask<Object> pending;
+    private Consumer<Object> continuation;
+    private List<Operation> operations=Collections.emptyList();
+    private int cursor;
+    private long held,minimum=512;
+    private boolean prepared,exhausted,closing;
+    private volatile boolean detached;
+
+    public CreativeRestoreJob(Backend backend,WorldAccess world,ExecutorService worker,JobScheduler scheduler,
+        SnapshotBudget budget,Consumer<CreativeRestoreJob> listener) {
+        this.backend=Objects.requireNonNull(backend);this.world=Objects.requireNonNull(world);
+        this.worker=Objects.requireNonNull(worker);this.scheduler=Objects.requireNonNull(scheduler);
+        this.budget=Objects.requireNonNull(budget);this.listener=Objects.requireNonNull(listener);
+    }
+    public State state(){return state;}
+    /** 进度单位是清单中的世界动作，包含最后的更新和核验。准备完成前 total 为零。 */
+    public long completed(){return completed;}
+    public long total(){return total;}
+    public String detail(){return detail;}
+    public Throwable failure(){return failure;}
+    public void stop(){if(state!=State.RUNNING)return;stopped=true;backend.cancel();scheduler.wake(this);}
+    private void submit(Callable<Object> task,Consumer<Object> accept,boolean cleanup) {
+        continuation=accept;
+        pending=new FutureTask<Object>(task){@Override protected void done(){scheduler.wake(CreativeRestoreJob.this);}};
+        try{worker.execute(pending);}catch(RuntimeException rejected){
+            if(cleanup){record(rejected);ForkJoinPool.commonPool().execute(pending);}
+            else{pending=null;continuation=null;throw rejected;}
+        }
+    }
+    @Override public JobStep advance(long deadline) {
+        long beforeCompleted=completed,beforeTotal=total;String beforeDetail=detail;
+        JobStep step;
+        do{step=advanceOne(deadline);}while(step==JobStep.CONTINUE&&System.nanoTime()<deadline);
+        if(state==State.RUNNING&&!detached&&(beforeCompleted!=completed||beforeTotal!=total||!beforeDetail.equals(detail)))listener.accept(this);
+        return step;
+    }
+    private JobStep advanceOne(long deadline) {
+        if(Thread.currentThread()!=host)throw new IllegalStateException("创造恢复只能在服务器宿主线程推进");
+        if(state!=State.RUNNING||detached)return JobStep.DONE;
+        try {
+            if(pending!=null){
+                if(!pending.isDone())return JobStep.WAIT;
+                Object value=pending.get();Consumer<Object> accept=continuation;pending=null;continuation=null;accept.accept(value);
+                if(state!=State.RUNNING||detached)return JobStep.DONE;
+            }
+            if(stopped||failure!=null||(exhausted&&cursor==operations.size()))return beginClose();
+            if(System.nanoTime()>=deadline)return JobStep.CONTINUE;
+            if(!budget.acquireSession(this))return JobStep.WAIT;
+            if(cursor<operations.size()){operations.get(cursor++).apply();completed=Math.incrementExact(completed);if(cursor==operations.size()){operations=Collections.emptyList();cursor=0;release();}return JobStep.CONTINUE;}
+            if(minimum>budget.limit())throw new IOException("单条恢复资料超过当前快照额度："+minimum);
+            held=budget.acquire(this,prepared?minimum:budget.limit());if(held==0)return JobStep.WAIT;
+            final long available=held;
+            if(!prepared){submit(()->backend.prepare(available),value->{total=(Long)value;prepared=true;release();},false);}
+            else submit(()->backend.next(available),value->{
+                Next next=(Next)value;detail=backend.detail();operations=next.operations;cursor=0;exhausted=next.exhausted;
+                minimum=next.minimum; if(operations.isEmpty())release();
+            },false);
+            return JobStep.WAIT;
+        } catch(InterruptedException error){Thread.currentThread().interrupt();record(error);}
+        catch(ExecutionException error){pending=null;continuation=null;if(!(stopped&&error.getCause() instanceof java.util.concurrent.CancellationException))record(error.getCause());if(closing)return finish();}
+        catch(IOException|RuntimeException error){record(error);if(closing)return finish();}
+        operations=Collections.emptyList();cursor=0;release();backend.cancel();return JobStep.CONTINUE;
+    }
+    private JobStep beginClose() {
+        if(closing)return finish();
+        closing=true;operations=Collections.emptyList();cursor=0;release();budget.forget(this);
+        try{world.close();}catch(IOException|RuntimeException error){record(error);}
+        submit(()->{backend.close();return null;},value->finish(),true);
+        return JobStep.WAIT;
+    }
+    private JobStep finish(){
+        release();budget.forget(this);budget.releaseSession(this);
+        if(failure==null&&!stopped&&completed!=total)record(new IOException("恢复清单未完整执行"));
+        state=failure!=null?State.FAILED:stopped?State.CANCELLED:State.COMPLETE;
+        detail=state==State.COMPLETE?"原始资料恢复完成；再次恢复会新增实体":state==State.CANCELLED?"已取消，保留已恢复现场":"恢复失败："+failure.getMessage();
+        listener.accept(this);return JobStep.DONE;
+    }
+    /** 停机专用：宿主立即释放世界，后台排尾关闭，不再依赖调度；不通知已关闭会话。 */
+    public void close(){
+        if(Thread.currentThread()!=host)throw new IllegalStateException("创造恢复关闭必须在宿主线程");
+        if(detached||state!=State.RUNNING)return;
+        detached=true;stopped=true;backend.cancel();operations=Collections.emptyList();cursor=0;
+        try{world.close();}catch(IOException|RuntimeException error){record(error);}
+        final FutureTask<Object> inFlight=pending;pending=null;continuation=null;
+        Runnable cleanup=()->{
+            try{if(inFlight!=null)inFlight.get();}catch(InterruptedException error){Thread.currentThread().interrupt();record(error);}
+            catch(ExecutionException error){if(!(error.getCause() instanceof java.util.concurrent.CancellationException))record(error.getCause());}
+            try{backend.close();}catch(IOException|RuntimeException error){record(error);}
+            release();budget.forget(this);budget.releaseSession(this);
+            state=failure==null?State.CANCELLED:State.FAILED;detail="服务器停机，恢复资源已收尾";
+        };
+        try{worker.execute(cleanup);}catch(RuntimeException rejected){record(rejected);ForkJoinPool.commonPool().execute(cleanup);}
+    }
+    private void release(){if(held!=0){budget.release(held);held=0;}}
+    private void record(Throwable error){if(failure==null)failure=error;else if(failure!=error)failure.addSuppressed(error);}
+}

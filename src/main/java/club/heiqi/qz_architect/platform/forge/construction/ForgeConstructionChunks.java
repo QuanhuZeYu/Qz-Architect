@@ -39,6 +39,21 @@ public final class ForgeConstructionChunks implements AutoCloseable {
             throw failure;
         }
     }
+    /** 保留有界区块矩形，交集继续复用原票据，仅归还离开窗口的占用并申请新增边缘。
+     * 参数是区块坐标；调用方按职责维护滑动窗口，不更改 Forge 的服务器配额。 */
+    public void retainChunks(int minX,int minZ,int maxX,int maxZ)throws IOException {
+        requireHost();
+        long width=(long)maxX-minX+1,depth=(long)maxZ-minZ+1;
+        if(width<=0||depth<=0||width>64||depth>64||width*depth>64)throw new IOException("区块占用窗口超过有界上限");
+        java.util.Iterator<java.util.Map.Entry<ChunkCoordIntPair,Ticket>> iterator=tickets.entrySet().iterator();
+        while(iterator.hasNext()){
+            java.util.Map.Entry<ChunkCoordIntPair,Ticket> entry=iterator.next();ChunkCoordIntPair position=entry.getKey();
+            if(position.chunkXPos<minX||position.chunkXPos>maxX||position.chunkZPos<minZ||position.chunkZPos>maxZ){
+                ForgeChunkManager.releaseTicket(entry.getValue());iterator.remove();
+            }
+        }
+        for(int x=minX;x<=maxX;x++)for(int z=minZ;z<=maxZ;z++)acquire(Math.multiplyExact(x,16),Math.multiplyExact(z,16));
+    }
     @Override public void close(){
         requireHost();RuntimeException failed=null;java.util.Iterator<Ticket> iterator=tickets.values().iterator();
         while(iterator.hasNext()){Ticket held=iterator.next();try{ForgeChunkManager.releaseTicket(held);iterator.remove();}catch(RuntimeException e){if(failed==null)failed=e;else failed.addSuppressed(e);}}

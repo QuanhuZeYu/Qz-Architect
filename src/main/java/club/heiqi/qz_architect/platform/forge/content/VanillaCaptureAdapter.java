@@ -82,6 +82,10 @@ public final class VanillaCaptureAdapter implements CaptureJob.Interpreter {
             ForgeCaptureSource.Cell cell=batch.cells[i]; Capability capability=registry.find(cell.identity);
             RecordRef ref=capability == null ? null : capability.interpret(cell,assembler);
             if (ref == null) ref=assembler.source("forge:block_source",source(cell,cell.nbt));
+            else {
+                // 语义解释服务生存与展示；创造复原独立保留未剥离的现场资料，不能从材料语义反推完整状态。
+                assembler.attachment(cell.x,cell.y,cell.z,"forge:creative_block_source",source(cell,cell.nbt));
+            }
             refs[i]=ref;
         }
         assembler.pagePart(batch.pageX,batch.pageY,batch.pageZ,batch.offset,batch.pageCells,refs);

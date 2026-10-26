@@ -18,6 +18,8 @@ public final class SingleplayerSession {
         void library(String query, UUID cursor, Consumer<Outcome<LibraryPage>> reply);
         void place(BlueprintIdentity content, int dimension, long[] target, double[] look, Consumer<Outcome<InstanceFacts>> reply);
         void remove(UUID instance, Consumer<Outcome<UUID>> reply);
+        void restore(UUID instance, Consumer<Outcome<UUID>> reply);
+        void stopRestore(UUID instance, Consumer<Outcome<UUID>> reply);
     }
     public static final class Outcome<T> {
         public final T value;
@@ -43,6 +45,20 @@ public final class SingleplayerSession {
             this.id=id; this.name=name; this.state=state; this.detail=detail; this.content=content;
         }
     }
+    /** 创造复原独立于材料计算；生存库存继续归实例的 MaterialContainer 边界。 */
+    public static final class RestoreStatus {
+        public final UUID instance;
+        public final String state, detail;
+        public final long completed, total;
+        public RestoreStatus(UUID instance, String state, String detail, long completed, long total) {
+            this.instance=instance; this.state=state; this.detail=detail; this.completed=completed; this.total=total;
+        }
+    }
+    private volatile List<RestoreStatus> restores=Collections.emptyList();
+    public List<RestoreStatus> restores() { return restores; }
+    public void publishRestores(List<RestoreStatus> values) {
+        if(active) restores=Collections.unmodifiableList(new ArrayList<>(values));
+    }
     private final Backend backend;
     private final Consumer<Runnable> serverPost;
     private final Path cards;
@@ -63,7 +79,7 @@ public final class SingleplayerSession {
     public void publishInstances(List<InstanceFacts> values) { if(active) instances=Collections.unmodifiableList(new ArrayList<>(values)); }
     public void publishCaptures(List<CaptureStatus> values) { if(active) captures=Collections.unmodifiableList(new ArrayList<>(values)); }
     public void ready(boolean value) { ready=value; }
-    public void close() { active=false; ready=false; instances=Collections.emptyList(); captures=Collections.emptyList(); }
+    public void close() { active=false; ready=false; instances=Collections.emptyList(); captures=Collections.emptyList(); restores=Collections.emptyList(); }
     private <T> void submit(Consumer<Consumer<Outcome<T>>> action, Consumer<Outcome<T>> reply) {
         if(!ready()) throw new IllegalStateException("单人世界正在准备或已关闭");
         serverPost.accept(()->{
@@ -80,4 +96,6 @@ public final class SingleplayerSession {
         long[] point=target.clone(); double[] direction=look.clone(); submit(done->backend.place(content,dimension,point,direction,done),reply);
     }
     public void remove(UUID instance, Consumer<Outcome<UUID>> reply) { submit(done->backend.remove(instance,done),reply); }
+    public void restore(UUID instance, Consumer<Outcome<UUID>> reply) { submit(done->backend.restore(instance,done),reply); }
+    public void stopRestore(UUID instance, Consumer<Outcome<UUID>> reply) { submit(done->backend.stopRestore(instance,done),reply); }
 }

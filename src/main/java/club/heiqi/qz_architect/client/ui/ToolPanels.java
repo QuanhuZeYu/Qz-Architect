@@ -8,4 +8,5 @@ public final class ToolPanels {
     private ToolPanels() {}
     public static void openSelection(ClientRuntime client,ToolController controller){CapturePage.open(client,controller);}
     public static void openLibrary(ClientRuntime client,long[] target,double[] look){LibraryPage.open(client,target,look);}
+    public static void openInstance(ClientRuntime client,java.util.UUID instance){InstancePage.open(client,instance);}
 }

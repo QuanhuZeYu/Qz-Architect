@@ -41,7 +41,7 @@ import club.heiqi.qz_architect.storage.binary.BodyWriter;
 import club.heiqi.qz_architect.storage.png.CardValidator;
 import club.heiqi.qz_architect.storage.png.PngCardReader;
 
-/** 单人宿主裁决；后台只处理不可变输入与文件，不装配网络、扫描、材料和建造服务。 */
+/** 单人宿主裁决；后台只处理不可变输入与文件，世界捕获和创造复原都由宿主调度。 */
 public final class ServerRuntime implements SingleplayerSession.Backend {
     public static final Logger LOG = LogManager.getLogger("QzArchitect");
     private final MinecraftServer server;
@@ -60,6 +60,7 @@ public final class ServerRuntime implements SingleplayerSession.Backend {
     private final ArrayDeque<Runnable> mutations = new ArrayDeque<>();
     private final SingleplayerBlueprintStore store;
     private final SingleplayerSession session;
+    private final CreativeRestoreService restores;
     private List<InstanceFacts> instances = Collections.emptyList();
     private List<CaptureStatus> captureSnapshot = Collections.emptyList();
     private final java.util.concurrent.atomic.AtomicBoolean capturesDirty = new java.util.concurrent.atomic.AtomicBoolean();
@@ -77,6 +78,7 @@ public final class ServerRuntime implements SingleplayerSession.Backend {
         temporary = root.toAbsolutePath().normalize().resolve("capture-temp").resolve(UUID.randomUUID().toString());
         store = new SingleplayerBlueprintStore(root);
         session = new SingleplayerSession(cards, this::post, this);
+        restores = new CreativeRestoreService(server, session, this::owner, executor, scheduler, snapshotBudget);
         GregTechCaptureAdapter.register(adapter.registry());
         FMLCommonHandler.instance().bus().register(driver);
         executor.execute(() -> {
@@ -119,6 +121,7 @@ public final class ServerRuntime implements SingleplayerSession.Backend {
         Runnable message;
         while (System.nanoTime() < deadline && available() && (message = messages.poll()) != null) message.run();
         if (!closed && capturesDirty.getAndSet(false)) publishCaptures();
+        if (!closed) restores.pump();
     }
     private void publishCaptures() {
         host();
@@ -260,13 +263,35 @@ public final class ServerRuntime implements SingleplayerSession.Backend {
     @Override public void remove(UUID instance, Consumer<Outcome<UUID>> reply) {
         requireReady();
         mutate(() -> {
+            if (restores.running(instance)) {
+                try { reply.accept(Outcome.failed("请先停止该实例的创造复原")); } finally { nextMutation(); }
+                return;
+            }
             List<InstanceFacts> candidate = new ArrayList<>(instances);
             if (!candidate.removeIf(facts -> facts.id.equals(instance))) {
                 try { reply.accept(Outcome.failed("实例不存在")); } finally { nextMutation(); }
                 return;
             }
-            save(candidate, instance, reply);
+            save(candidate, instance, result -> {
+                if (result.success()) restores.removed(instance);
+                reply.accept(result);
+            });
         });
+    }
+
+    private InstanceFacts instance(UUID id) {
+        for (InstanceFacts facts : instances) if (facts.id.equals(id)) return facts;
+        throw new IllegalArgumentException("实例不存在");
+    }
+    @Override public void restore(UUID id, Consumer<Outcome<UUID>> reply) {
+        requireReady();
+        // 未发布的删除候选不能与覆盖作业交错；保存回执之后再允许开始。
+        if (changing) throw new IllegalArgumentException("实例正在保存，请稍后重试");
+        restores.restore(instance(id), library);
+        reply.accept(Outcome.ok(id));
+    }
+    @Override public void stopRestore(UUID id, Consumer<Outcome<UUID>> reply) {
+        requireReady(); restores.stop(instance(id)); reply.accept(Outcome.ok(id));
     }
 
     public BlueprintLibrary library() { requireReady(); return library; }
@@ -316,6 +341,7 @@ public final class ServerRuntime implements SingleplayerSession.Backend {
         host();
         if (closed) return;
         closed = true; session.close(); store.close(); messages.clear(); mutations.clear();
+        restores.close();
         FMLCommonHandler.instance().bus().unregister(driver);
         for (CaptureJob job : jobs.values()) {
             try { job.stop(); } catch (IOException | RuntimeException e) { LOG.error("停机清理捕获失败：" + job.request.id, e); }

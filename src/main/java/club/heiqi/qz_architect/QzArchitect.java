@@ -13,6 +13,7 @@ public final class QzArchitect {
     @SidedProxy(clientSide = "club.heiqi.qz_architect.proxy.ClientProxy", serverSide = "club.heiqi.qz_architect.proxy.CommonProxy")
     public static CommonProxy proxy;
     @Mod.EventHandler public void initializing(FMLInitializationEvent event) {
+        club.heiqi.qz_architect.platform.forge.construction.ForgeConstructionChunks.initialize(this);
         proxy.initialize(event);
     }
     @Mod.EventHandler public void starting(FMLServerStartingEvent event) { proxy.starting(event); }
