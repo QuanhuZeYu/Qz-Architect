@@ -1,0 +1,188 @@
+package club.heiqi.qz_architect.client.ui;
+
+import java.util.Objects;
+import club.heiqi.qz_architect.client.ClientRuntime;
+import club.heiqi.qz_architect.core.instance.InstanceFacts;
+import club.heiqi.qz_architect.core.space.SpatialTransform;
+import club.heiqi.qz_architect.core.tool.SingleplayerSession;
+import club.heiqi.qz_architect.storage.png.PngCardReader;
+import club.heiqi.uilib.ui.host.minecraft.MinecraftSceneScreen;
+import club.heiqi.uilib.ui.reactive.ReadableSignal;
+import club.heiqi.uilib.ui.reactive.Signal;
+import club.heiqi.uilib.ui.scene.edit.SceneEditState;
+import club.heiqi.uilib.ui.scene.host.ScenePageContext;
+import club.heiqi.uilib.ui.scene.layout.Size;
+import club.heiqi.uilib.ui.scene.node.SceneNode;
+import club.heiqi.uilib.ui.scene.runtime.NodeBinding;
+import net.minecraft.client.Minecraft;
+import net.minecraft.client.gui.GuiScreen;
+import net.minecraft.entity.player.EntityPlayer;
+import net.minecraft.world.World;
+
+/** 浏览与实例管理各有独立内容区；选择只更新详情，不重建输入、分页和整页节点。 */
+final class LibraryPage {
+    private LibraryPage() {}
+    static void open(ClientRuntime client,long[] target,double[] look) {
+        Minecraft mc=Minecraft.getMinecraft(); if(mc.theWorld==null || mc.thePlayer==null)return;
+        GuiScreen origin=mc.currentScreen; World world=mc.theWorld; EntityPlayer player=mc.thePlayer;
+        int dimension=player.dimension; SingleplayerSession session=client.session();
+        long[] point=target.clone(); double[] direction=look.clone();
+        client.enqueueUi(()->{
+            if(mc.currentScreen!=origin || mc.theWorld!=world || mc.thePlayer!=player || player.dimension!=dimension || client.session()!=session)return;
+            mc.displayGuiScreen(null); mc.displayGuiScreen(new Screen(client,point,direction));
+        });
+    }
+    private static final class Screen extends MinecraftSceneScreen {
+        private final ClientRuntime client;
+        private final Surface[] surface;
+        Screen(ClientRuntime client,long[] target,double[] look){this(client,target,look,new Surface[1]);}
+        private Screen(ClientRuntime client,long[] target,double[] look,Surface[] surface){
+            super(client.uiDomain(),page->surface[0]=new Surface(page,client,target,look)); this.client=client; this.surface=surface;
+        }
+        @Override public void updateScreen(){super.updateScreen();client.post(()->{if(surface[0]!=null)surface[0].poll();});}
+        @Override public boolean doesGuiPauseGame(){return false;}
+        @Override public void drawDefaultBackground(){if(Minecraft.getMinecraft().theWorld==null)super.drawDefaultBackground();}
+    }
+    private static final class Surface implements AutoCloseable {
+        private final ScenePageContext page;
+        private final ClientRuntime client;
+        private final PanelStyle ui;
+        private final LibraryBrowser model;
+        private final Signal<Boolean> instanceTab;
+        private final SceneEditState search;
+        private boolean closed,closing;
+        Surface(ScenePageContext page,ClientRuntime client,long[] target,double[] look) {
+            this.page=page; this.client=client; ui=new PanelStyle(page); model=new LibraryBrowser(page,client,target,look);
+            instanceTab=page.domain().signal(false); search=new SceneEditState(page.domain(),""); page.own(this);
+            SceneNode panel=PanelStyle.full(PanelStyle.column()); ui.surface(panel);
+            ui.header(panel,"browser","library_hint",this::leave);
+            SceneNode tabs=PanelStyle.row(8).padding(12); panel.add(tabs);
+            tab(tabs,"library",false); tab(tabs,"instances",true);
+            library(panel); instances(panel);
+            SceneNode footer=ui.footer(panel);
+            footer.scrollable(true).clip(true).bind(NodeBinding.value(()->Math.max(1,Math.min(PanelStyle.em(page)*5,page.viewportHeight().get()/5)),
+                (node,height)->node.size(Size.fill(1),Size.natural().bounds(0,height))));
+            footer.bind(NodeBinding.value(()->!model.message().isEmpty(),SceneNode::visible));
+            ui.text(footer,model::message,true);
+            page.mountOwned(PanelStyle.frame(page,panel,true,94,80)); model.poll();
+        }
+        private boolean wide(){return PanelStyle.panelWidth(page,94,80)>=PanelStyle.em(page)*48;}
+        private boolean interactive(){return !closing && !closed && model.actionable() && !search.snapshot().get().composing;}
+        private void tab(SceneNode parent,String key,boolean instances) {
+            SceneNode content=PanelStyle.column(); ui.label(content,key,false);
+            SceneNode node=ui.entry(parent,()->ToolText.trackedText(key),content,()->instanceTab.get()==instances,()->{
+                if(interactive())instanceTab.set(instances);
+            });
+            node.size(Size.fill(1),Size.natural()).bind(NodeBinding.value(this::interactive,SceneNode::enabled));
+        }
+        private SceneNode section(SceneNode panel,boolean instances) {
+            SceneNode section=PanelStyle.full(PanelStyle.column()).padding(12); panel.add(section);
+            section.bind(NodeBinding.value(()->instanceTab.get()==instances,SceneNode::visible)); return section;
+        }
+        private SceneNode split(SceneNode parent) {SceneNode split=PanelStyle.full(PanelStyle.row(12));parent.add(split);return split;}
+        private SceneNode pane(SceneNode split,ReadableSignal<Boolean> visible) {
+            SceneNode pane=PanelStyle.full(PanelStyle.column()); split.add(pane);
+            pane.bind(NodeBinding.value(visible,SceneNode::visible));return pane;
+        }
+        private void library(SceneNode panel) {
+            SceneNode section=section(panel,false), split=split(section);
+            SceneNode list=pane(split,()->wide() || model.selected.get()==null);
+            ui.label(list,"search",true);
+            SceneNode toolbar=PanelStyle.row(8); list.add(toolbar);
+            SceneNode field=ui.field(search,()->model.operating.get(),submission->{
+                search.accept(submission,submission.text); model.search(submission.text);
+            }); toolbar.add(field);
+            SceneNode refresh=button(toolbar,"refresh",PanelStyle.ActionStyle.STANDARD,()->!model.loading.get(),model::refresh);
+            refresh.bind(NodeBinding.value(()->PanelStyle.em(page)*6,(n,width)->n.size(Size.fixed(width),Size.natural())));
+            SceneNode results=ui.scroll(list);
+            ui.text(results,()->{
+                if(!model.ready.get())return model.availability();
+                if(model.loading.get())return ToolText.trackedText("loading");
+                if(!model.queryProblem.get().isEmpty())return model.queryProblem.get();
+                return model.cards.get().isEmpty()?ToolText.trackedText("empty"):"";
+            },true).bind(NodeBinding.value(()->!model.ready.get() || model.loading.get() || !model.queryProblem.get().isEmpty() || model.cards.get().isEmpty(),SceneNode::visible));
+            SceneNode rows=PanelStyle.column();results.add(rows);
+            // 只按蓝图身份协调本页条目；选择、加载和状态变化不再用 revision 销毁整棵内容树。
+            rows.bind(NodeBinding.repeat(model.cards,card->card.identity.id,card->{
+                SceneNode content=PanelStyle.column();
+                ui.ellipsis(content,()->card.get().name,false);
+                ui.text(content,()->size(card.get()),true);
+                SceneNode owner=PanelStyle.column();
+                SceneNode entry=ui.entry(owner,()->card.get().name,content,()->model.selected.get()!=null && model.selected.get().identity.equals(card.get().identity),()->model.select(card.get()));
+                entry.size(Size.fill(1),Size.natural()).bind(NodeBinding.value(()->interactive() && !model.loading.get(),SceneNode::enabled)); return owner;
+            }));
+            SceneNode pager=PanelStyle.row(6);list.add(pager);
+            button(pager,"first_page",PanelStyle.ActionStyle.STANDARD,()->!model.loading.get() && model.cardPage.get()>0,model::refresh);
+            ui.text(PanelStyle.cell(pager),()->ToolText.trackedText("page",model.cardPage.get()+1),true);
+            button(pager,"next_page",PanelStyle.ActionStyle.STANDARD,()->!model.loading.get() && model.next.get()!=null,model::nextPage);
+            SceneNode detail=pane(split,()->wide() || model.selected.get()!=null);
+            button(detail,"back_list",PanelStyle.ActionStyle.STANDARD,()->true,()->model.selected.set(null)).bind(NodeBinding.value(()->!wide(),SceneNode::visible));
+            SceneNode body=ui.scroll(detail);
+            ui.heading(body,"blueprint_detail");
+            ui.text(body,()->model.selected.get()==null?ToolText.trackedText("select_blueprint"):model.selected.get().name,false);
+            ui.text(body,()->model.selected.get()==null?"":size(model.selected.get()),true);
+            ui.label(body,"target",true,model.target[0],model.target[1],model.target[2]);
+            ui.label(body,"placement_hint",true);
+            SceneNode actions=ui.footer(detail);
+            button(actions,"place",PanelStyle.ActionStyle.PRIMARY,()->!model.loading.get() && model.selected.get()!=null,model::place);
+            button(actions,"view_instances",PanelStyle.ActionStyle.STANDARD,()->!model.instances.get().isEmpty(),()->instanceTab.set(true));
+        }
+        private void instances(SceneNode panel) {
+            SceneNode section=section(panel,true),split=split(section);
+            SceneNode list=pane(split,()->wide() || model.selectedInstance.get()==null);
+            ui.text(list,()->ToolText.trackedText("instance_count",model.instances.get().size()),true);
+            SceneNode rows=ui.scroll(list);
+            ui.label(rows,"instances_empty",true).bind(NodeBinding.value(()->model.instances.get().isEmpty(),SceneNode::visible));
+            SceneNode entries=PanelStyle.column(); rows.add(entries);
+            entries.bind(NodeBinding.repeat(model::visibleInstances,facts->facts.id,facts->{
+                SceneNode content=PanelStyle.column();
+                ui.text(content,()->instanceTitle(facts.get()),false);
+                ui.text(content,()->anchor(facts.get()),true);
+                SceneNode owner=PanelStyle.column();
+                SceneNode entry=ui.entry(owner,()->instanceTitle(facts.get()),content,()->facts.get().id.equals(model.selectedInstance.get()),()->model.selectInstance(facts.get().id));
+                entry.size(Size.fill(1),Size.natural()).bind(NodeBinding.value(this::interactive,SceneNode::enabled));return owner;
+            }));
+            SceneNode pager=PanelStyle.row(6);list.add(pager);
+            button(pager,"previous_page",PanelStyle.ActionStyle.STANDARD,()->model.instancePage.get()>0,()->model.turnInstances(-1));
+            ui.text(PanelStyle.cell(pager),()->ToolText.trackedText("page",model.instancePage.get()+1),true);
+            button(pager,"next_page",PanelStyle.ActionStyle.STANDARD,()->(model.instancePage.get()+1)*32<model.instances.get().size(),()->model.turnInstances(1));
+            SceneNode detail=pane(split,()->wide() || model.selectedInstance.get()!=null);
+            button(detail,"back_list",PanelStyle.ActionStyle.STANDARD,()->true,()->{model.selectedInstance.set(null);model.removeConfirm.set(null);}).bind(NodeBinding.value(()->!wide(),SceneNode::visible));
+            SceneNode body=ui.scroll(detail);ui.heading(body,"instance_detail");
+            ui.text(body,()->model.instance()==null?ToolText.trackedText("select_instance"):instanceTitle(model.instance()),false);
+            ui.text(body,()->model.instance()==null?"":anchor(model.instance()),true);
+            ui.text(body,()->model.instance()==null?"":size(model.instance()),true);
+            ui.text(body,()->model.instance()==null || model.instance().contentProblem==null?"":model.instance().contentProblem,true);
+            ui.text(body,this::previewProblem,true).bind(NodeBinding.value(()->!previewProblem().isEmpty(),SceneNode::visible));
+            button(body,"retry_preview",PanelStyle.ActionStyle.STANDARD,()->model.instance()!=null,()->client.retryPreview(model.instance().id))
+                .bind(NodeBinding.value(()->!previewProblem().isEmpty(),SceneNode::visible));
+            SceneNode actions=ui.footer(detail);
+            button(actions,"remove",PanelStyle.ActionStyle.DANGER,()->model.instance()!=null,()->model.removeConfirm.set(model.selectedInstance.get()))
+                .bind(NodeBinding.value(()->!confirming(),SceneNode::visible));
+            SceneNode confirmation=PanelStyle.column();actions.add(confirmation);
+            confirmation.bind(NodeBinding.value(this::confirming,SceneNode::visible));
+            SceneNode explanation=PanelStyle.column().scrollable(true).clip(true);confirmation.add(explanation);
+            explanation.bind(NodeBinding.value(()->Math.max(1,Math.min(PanelStyle.em(page)*5,page.viewportHeight().get()/4)),(n,h)->n.size(Size.fill(1),Size.natural().bounds(0,h))));
+            ui.label(explanation,"remove_hint",true);
+            SceneNode buttons=PanelStyle.row(6);confirmation.add(buttons);
+            button(buttons,"cancel",PanelStyle.ActionStyle.STANDARD,()->true,()->model.removeConfirm.set(null));
+            button(buttons,"remove_confirm",PanelStyle.ActionStyle.DANGER,()->model.instance()!=null,model::remove);
+        }
+        private boolean confirming(){return model.selectedInstance.get()!=null && Objects.equals(model.selectedInstance.get(),model.removeConfirm.get());}
+        private String previewProblem(){client.previewRevision().get();return model.instance()==null?"":client.previewProblem(model.instance().id);}
+        private String size(PngCardReader.Summary card){return ToolText.trackedText("size",card.sizeX,card.sizeY,card.sizeZ);}
+        private String size(InstanceFacts facts){return ToolText.trackedText("size",facts.sizeX,facts.sizeY,facts.sizeZ);}
+        private String instanceTitle(InstanceFacts facts){return ToolText.trackedText("instance",PanelStyle.shortId(facts.id),facts.dimension);}
+        private String anchor(InstanceFacts facts){return ToolText.trackedText("anchor",facts.transform.anchor(SpatialTransform.Axis.X),facts.transform.anchor(SpatialTransform.Axis.Y),facts.transform.anchor(SpatialTransform.Axis.Z));}
+        private SceneNode button(SceneNode parent,String key,PanelStyle.ActionStyle style,ReadableSignal<Boolean> enabled,Runnable action) {
+            SceneNode node=ui.button(parent,()->ToolText.trackedText(key),style,()->{if(interactive() && enabled.get())action.run();});
+            return node.bind(NodeBinding.value(()->interactive() && enabled.get(),SceneNode::enabled));
+        }
+        void poll(){if(closed)return;if(!model.current()){leave();return;}model.poll();}
+        private void leave(){
+            if(closed || closing)return;closing=true;
+            client.enqueueUi(()->{GuiScreen active=Minecraft.getMinecraft().currentScreen;if(active instanceof Screen && ((Screen)active).surface[0]==this)Minecraft.getMinecraft().displayGuiScreen(null);});
+        }
+        @Override public void close(){closed=true;}
+    }
+}
