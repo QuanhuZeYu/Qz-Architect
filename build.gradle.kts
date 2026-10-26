@@ -27,7 +27,7 @@ tasks.register("desktopCheck") {
     description = "编译并检查建筑师桌面预览"
     dependsOn(desktop.classesTaskName, "checkstyleDesktop")
 }
-fun architectDesktopTask(name: String) = tasks.register<JavaExec>(name) {
+tasks.register<JavaExec>("desktopGallery") {
     group = "application"
     description = "打开 Architect 桌面广场：位置圆盘、实例工作面与共享设置"
     classpath = desktop.runtimeClasspath
@@ -38,5 +38,3 @@ fun architectDesktopTask(name: String) = tasks.register<JavaExec>(name) {
     workingDir(directory)
     doFirst { directory.mkdirs() }
 }
-architectDesktopTask("desktopGallery")
-architectDesktopTask("runArchitectDesktop")
