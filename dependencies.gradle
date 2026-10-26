@@ -6,7 +6,7 @@ dependencies {
     // 同版 Core 与 Minecraft 宿主分别消费；不携带旧单体，也不打入业务包。
     def uilibVersion = providers.gradleProperty("uilibVersion").get()
     if (uilibVersion.contains("-miner-ui") && !project.hasProperty("uilibRepository")) {
-        throw new GradleException("当前 UILib ${uilibVersion} 尚未发布，须显式提供 -PuilibRepository=<Maven URI>。")
+        throw new GradleException("当前 UILib ${uilibVersion} 尚未发布，须在 addon.local.gradle 配置 uilibRepository，或传入 -PuilibRepository=<Maven URI>。")
     }
     def core = "asia.quanhuzeyu.uilib:core:${uilibVersion}:java8"
     def host = project.hasProperty("uilibRepository")
