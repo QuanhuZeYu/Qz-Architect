@@ -17,9 +17,9 @@ tasks.named<JavaCompile>(desktop.compileJavaTaskName) {
     javaCompiler.set(javaToolchains.compilerFor { languageVersion.set(JavaLanguageVersion.of(21)) })
     options.release.set(21)
 }
-tasks.register<JavaExec>("runArchitectDesktop") {
+fun architectDesktopTask(name: String) = tasks.register<JavaExec>(name) {
     group = "application"
-    description = "使用 UILib 桌面宿主打开 Architect 真实实例面板与共享设置"
+    description = "打开 Architect 桌面广场：位置圆盘、实例工作面与共享设置"
     classpath = desktop.runtimeClasspath
     mainClass.set("club.heiqi.qz_architect.client.ui.ArchitectDesktop")
     javaLauncher.set(javaToolchains.launcherFor { languageVersion.set(JavaLanguageVersion.of(21)) })
@@ -28,3 +28,5 @@ tasks.register<JavaExec>("runArchitectDesktop") {
     workingDir(directory)
     doFirst { directory.mkdirs() }
 }
+architectDesktopTask("desktopGallery")
+architectDesktopTask("runArchitectDesktop")

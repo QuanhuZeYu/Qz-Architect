@@ -36,17 +36,20 @@ final class PanelStyle {
     static int em(ScenePageContext page){return Math.max(1,Math.round(page.theme().get().textStyle.logicalEm));}
     private static int inset(ScenePageContext page){return Math.max(8,em(page)*3/2);}
     static int panelWidth(ScenePageContext page,int percent,int ems){return Math.max(1,Math.min(page.viewportWidth().get()*percent/100-2*inset(page),em(page)*ems));}
-    private static int panelHeight(ScenePageContext page,int ems){return Math.max(1,Math.min(page.viewportHeight().get()-2*inset(page),em(page)*(ems>=60?38:34)));}
+    private static int panelHeight(ScenePageContext page,int heightEms){return Math.max(1,Math.min(page.viewportHeight().get()-2*inset(page),em(page)*heightEms));}
 
     /** 正常窗口固定操作栏；极短窗口保留可工作的正文高度，整页滚动保证所有操作可达。 */
     static SceneNode frame(ScenePageContext page,SceneNode content,boolean centered,int percent,int ems){
-        content.bind(NodeBinding.value(()->Math.max(em(page)*26,panelHeight(page,ems)-2),
+        return frame(page,content,centered,percent,ems,ems>=60?38:34);
+    }
+    static SceneNode frame(ScenePageContext page,SceneNode content,boolean centered,int percent,int ems,int heightEms){
+        content.bind(NodeBinding.value(()->Math.max(em(page)*26,panelHeight(page,heightEms)-2),
             (node,height)->node.size(Size.fill(1),Size.fixed(height))));
         SceneAppearance appearance=new SceneAppearance(page,page.theme());
         SceneNode surface=appearance.card(content).padding(1).own(appearance.scope);
         SceneNode viewport=SceneScrollArea.create(page,surface).node();
         viewport.bind(NodeBinding.value(()->panelWidth(page,percent,ems),(node,width)->node.size(Size.fixed(width),node.height())));
-        viewport.bind(NodeBinding.value(()->panelHeight(page,ems),(node,height)->node.size(node.width(),Size.fixed(height))));
+        viewport.bind(NodeBinding.value(()->panelHeight(page,heightEms),(node,height)->node.size(node.width(),Size.fixed(height))));
         viewport.bind(SceneMotion.enter(()->new EntranceOptions(page.theme().get().spatialMotion,page.theme().get().feedbackMotion,0,em(page))));
         SceneNode root=full(column()).gap(0).background(SceneAppearance.MODAL_SCRIM)
             .bind(NodeBinding.value(()->inset(page),SceneNode::padding));

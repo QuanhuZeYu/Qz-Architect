@@ -9,6 +9,7 @@ interface InstancePort {
     boolean current();
     boolean creative();
     void post(Runnable action);
+    default HorizontalFacing forward(){return HorizontalFacing.NORTH;}
     default boolean canGrab(){return false;}
     default void grab(java.util.UUID instance,java.util.function.Consumer<String> failure){throw new IllegalStateException("当前宿主不支持世界抓取");}
 }

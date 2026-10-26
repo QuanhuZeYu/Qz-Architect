@@ -59,9 +59,10 @@ final class InstancePage {
         private final World world;
         private final EntityPlayer player;
         private final int dimension;
+        private final HorizontalFacing forward;
         GamePort(ClientRuntime client){
             this.client=client;Minecraft mc=Minecraft.getMinecraft();world=mc.theWorld;player=mc.thePlayer;
-            dimension=player.dimension;session=client.session();
+            dimension=player.dimension;session=client.session();forward=HorizontalFacing.fromYaw(player.rotationYaw);
         }
         @Override public SingleplayerSession session(){return session;}
         @Override public int dimension(){return dimension;}
@@ -71,6 +72,7 @@ final class InstancePage {
         }
         @Override public boolean creative(){return player.capabilities.isCreativeMode;}
         @Override public void post(Runnable action){client.post(action);}
+        @Override public HorizontalFacing forward(){return forward;}
         @Override public boolean canGrab(){return current()&&client.toolController().canGrab();}
         @Override public void grab(UUID instance,java.util.function.Consumer<String> failure){
             Minecraft mc=Minecraft.getMinecraft();GuiScreen origin=mc.currentScreen;

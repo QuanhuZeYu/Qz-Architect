@@ -28,6 +28,7 @@ import club.heiqi.uilib.host.desktop.DesktopWindow;
 import club.heiqi.uilib.ui.reactive.Signal;
 import club.heiqi.uilib.ui.scene.host.ScenePage;
 import club.heiqi.uilib.ui.scene.host.ScenePageContext;
+import club.heiqi.qz_architect.core.space.SpatialTransform.Axis;
 import club.heiqi.uilib.ui.scene.inspection.SceneInspectionSnapshot;
 import club.heiqi.uilib.ui.scene.semantics.SceneSemanticRequest;
 import club.heiqi.uilib.ui.scene.semantics.SceneSemanticSnapshot;
@@ -43,8 +44,10 @@ public final class ArchitectDesktop {
     private ArchitectDesktop(){}
     public static void main(String[] args)throws Exception {
         boolean capture=args.length>0&&"--capture".equals(args[0]);
-        if(args.length>(capture?2:0))throw new IllegalArgumentException("用法：无参数人工预览；--capture [输出目录] 有限取证");
-        Path directory=Paths.get(capture&&args.length>1?args[1]:"architect-preview").toAbsolutePath();
+        boolean profile=args.length>0&&"--profile".equals(args[0]);
+        boolean position=args.length>0&&"--position".equals(args[0]);
+        if(args.length>((capture||profile||position)?2:0))throw new IllegalArgumentException("用法：无参数人工预览；--capture / --position / --profile [输出目录] 有限取证");
+        Path directory=Paths.get((capture||profile||position)&&args.length>1?args[1]:"architect-preview").toAbsolutePath();
         Preview[] preview=new Preview[1];
         Files.createDirectories(directory);
         ClassLoader loader=ArchitectDesktop.class.getClassLoader();
@@ -54,7 +57,9 @@ public final class ArchitectDesktop {
                     if(input==null)throw new java.io.FileNotFoundException("Architect language: "+selected);return input;})){
             try(DesktopWindow window=DesktopWindow.openWithServices(directory.resolve("desktop.yaml"),
                 services->preview[0]=new Preview(services,language,directory))){
-                if(capture)Evidence.run(window,preview,directory);
+                if(position)Evidence.positionRun(window,preview,directory);
+                else if(profile)Evidence.profile(window,preview,directory);
+                else if(capture)Evidence.run(window,preview,directory);
                 else while(!window.shouldClose())window.frame();
             }
 
@@ -85,6 +90,8 @@ public final class ArchitectDesktop {
             SceneNode menu=PanelStyle.full(PanelStyle.column());ui.surface(menu);
             ui.header(menu,"desktop_title","desktop_hint",()->selected.set(Page.HOME));
             SceneNode body=ui.scroll(menu);
+            ui.button(body,()->text.text("desktop_position"),PanelStyle.ActionStyle.PRIMARY,
+                ()->choose(DesktopInstanceExample.Scenario.CREATIVE,InstancePanel.Section.POSITION));
             for(DesktopInstanceExample.Scenario scenario:DesktopInstanceExample.Scenario.values()){
                 String key="desktop_"+scenario.name().toLowerCase(Locale.ROOT);
                 ui.button(body,()->text.text(key),PanelStyle.ActionStyle.STANDARD,()->choose(scenario));
@@ -113,10 +120,11 @@ public final class ArchitectDesktop {
                 if(example!=null){example.refreshLanguage();if(panel!=null)panel.poll();}
             }));
         }
-        private String label(String key){return language.current().format("qz_architect.tools."+key);}
-        private void choose(DesktopInstanceExample.Scenario scenario){
+        private String label(String key,Object... arguments){return language.current().format("qz_architect.tools."+key,arguments);}
+        private void choose(DesktopInstanceExample.Scenario scenario){choose(scenario,InstancePanel.Section.BUILD);}
+        private void choose(DesktopInstanceExample.Scenario scenario,InstancePanel.Section initial){
             if(example!=null)example.close();example=new DesktopInstanceExample(page,directory,scenario,text);
-            panel=new InstancePanel(page,example,example.id,text,this::home);
+            panel=new InstancePanel(page,example,example.id,text,this::home,initial);
             instance.set(Collections.singletonList(panel.node()));selected.set(Page.INSTANCE);panel.poll();
         }
         private void home(){
@@ -125,9 +133,54 @@ public final class ArchitectDesktop {
     }
     /** 有限开发取证只使用正式语义/检查快照；GLFW 调整窗口，GL 只读已呈现像素。 */
     private static final class Evidence {
+        static void profile(DesktopWindow window,Preview[] holder,Path directory)throws Exception {
+            await(window,window.ready());Preview preview=holder[0];resize(window,1280,900);
+            org.lwjgl.glfw.GLFW.glfwSwapInterval(0);
+            try(jdk.jfr.Recording recording=new jdk.jfr.Recording(jdk.jfr.Configuration.getConfiguration("profile"))){
+                recording.start();
+                activate(window,preview.label("desktop_creative"));
+                StringBuilder result=new StringBuilder("{\n  \"width\":1280,\n  \"height\":900,\n  \"vsync\":false,\n  \"gpuSynchronized\":true,\n  \"scenes\":[\n");
+                for(String section:new String[]{"tab_build","tab_position","tab_build","tab_position"}){
+                    activate(window,preview.label(section));top(window);settle(window);
+                    long[] idle=new long[90];
+                    for(int index=0;index<idle.length;index++){glFinish();long start=System.nanoTime();window.frame();glFinish();idle[index]=System.nanoTime()-start;}
+                    if(result.charAt(result.length()-1)!='\n')result.append(",\n");
+                    result.append("    {\"section\":").append(quote(section)).append(",\"idleNanos\":").append(java.util.Arrays.toString(idle));
+                    if("tab_position".equals(section)){
+                        String right=direction(preview,"right","east","X+",1),left=direction(preview,"left","west","X−",1);
+                        club.heiqi.uilib.ui.scene.layout.LayoutBox[] bounds=new club.heiqi.uilib.ui.scene.layout.LayoutBox[2];
+                        for(SceneInspectionSnapshot.Entry entry:inspect(window,preview).entries){
+                            if(right.equals(entry.name))bounds[0]=entry.worldBounds;if(left.equals(entry.name))bounds[1]=entry.worldBounds;
+                        }
+                        if(bounds[0]==null||bounds[1]==null)throw new IllegalStateException("圆盘缺少当前几何");
+                        long[] hover=new long[90];
+                        for(int index=0;index<hover.length;index++){
+                            club.heiqi.uilib.ui.scene.layout.LayoutBox box=bounds[index%2];
+                            glFinish();long start=System.nanoTime();cursor(window,box.x+box.width*.5,box.y+box.height*.5);
+                            window.frame();glFinish();hover[index]=System.nanoTime()-start;
+                        }
+                        long[] moving=new long[60],moveStarts=new long[60];
+                        for(int index=0;index<moving.length;index++){
+                            SceneSemanticSnapshot.Entry entry=find(window,index%2==0?right:left,SceneSemantics.Action.ACTIVATE);
+                            glFinish();moveStarts[index]=System.currentTimeMillis();long start=System.nanoTime();CompletableFuture<SceneSemanticRequest.Result> operation=window.semantic(SceneSemanticRequest.of(entry.id,SceneSemantics.Action.ACTIVATE));
+                            do{window.frame();}while(!operation.isDone());window.frame();glFinish();moving[index]=System.nanoTime()-start;
+                            if(operation.join()!=SceneSemanticRequest.Result.APPLIED)throw new IllegalStateException("连续移动请求未生效");
+                        }
+                        result.append(",\"hoverNanos\":").append(java.util.Arrays.toString(hover)).append(",\"moveRoundtripNanos\":").append(java.util.Arrays.toString(moving))
+                            .append(",\"moveStartMillis\":").append(java.util.Arrays.toString(moveStarts));
+                    }
+                    result.append('}');
+                }
+                result.append("\n  ]\n}\n");Files.write(directory.resolve("frame-profile.json"),result.toString().replace(", ",",\n").getBytes(StandardCharsets.UTF_8));
+                recording.stop();recording.dump(directory.resolve("frames.jfr"));
+            }
+            System.out.println("ARCHITECT_FRAME_PROFILE vsync=false gpuSynchronized=true output="+directory);
+        }
         static void run(DesktopWindow window,Preview[] holder,Path directory)throws Exception {
             await(window,window.ready());Preview preview=holder[0];
             resize(window,1280,900);save(window,preview,directory,"home");
+            activate(window,preview.label("desktop_position"));save(window,preview,directory,"position-wide");
+            activate(window,preview.label("close"));
             activate(window,preview.label("desktop_creative"));save(window,preview,directory,"instance-wide");
             animation(window,preview,directory);
 
@@ -181,6 +234,9 @@ public final class ArchitectDesktop {
                 settle(window);
             }
         }
+        private static void bottom(DesktopWindow window)throws Exception {
+            for(SceneSemanticSnapshot.Entry entry:window.semantics().entries)if(entry.enabled&&entry.values.role==SceneSemantics.Role.SCROLLBAR&&entry.values.maximum!=null&&entry.values.maximum>0&&entry.actions.contains(SceneSemantics.Action.SET_VALUE))await(window,window.semantic(SceneSemanticRequest.value(entry.id,entry.values.maximum)));
+        }
         private static void top(DesktopWindow window)throws Exception {
             for(SceneSemanticSnapshot.Entry entry:window.semantics().entries)if(entry.enabled&&entry.values.role==SceneSemantics.Role.SCROLLBAR&&entry.values.maximum!=null&&entry.values.maximum>0&&entry.actions.contains(SceneSemantics.Action.SET_VALUE))await(window,window.semantic(SceneSemanticRequest.value(entry.id,0)));
         }
@@ -199,6 +255,10 @@ public final class ArchitectDesktop {
             }
             T result=future.get();settle(window);return result;
         }
+        private static SceneSemanticSnapshot.Entry find(DesktopWindow window,String name,SceneSemantics.Action action){
+            return window.semantics().entries.stream().filter(entry->entry.enabled&&name.equals(entry.values.name)&&entry.actions.contains(action))
+                .findFirst().orElseThrow(()->new IllegalStateException("缺少可用控件："+name+" / "+action));
+        }
         private static void activate(DesktopWindow window,String name)throws Exception {
             SceneSemanticSnapshot.Entry entry=window.semantics().entries.stream()
                 .filter(e->e.enabled&&name.equals(e.values.name)&&e.actions.contains(SceneSemantics.Action.ACTIVATE))
@@ -207,13 +267,83 @@ public final class ArchitectDesktop {
             SceneSemanticRequest.Result result=await(window,window.semantic(SceneSemanticRequest.of(entry.id,SceneSemantics.Action.ACTIVATE)));
             if(result!=SceneSemanticRequest.Result.APPLIED)throw new IllegalStateException("控件动作未接受："+name+" / "+result);
         }
-        private static void save(DesktopWindow window,Preview preview,Path directory,String name)throws Exception {
-            settle(window);pixels(window,directory.resolve(name+".png"));
+        private static void positionRun(DesktopWindow window,Preview[] holder,Path directory)throws Exception {
+            await(window,window.ready());Preview preview=holder[0];resize(window,1280,900);
+            save(window,preview,directory,"home");activate(window,preview.label("desktop_position"));save(window,preview,directory,"position-wide");
+            position(window,preview,directory);
+        }
+        private static String direction(Preview preview,String relative,String cardinal,String coordinate,long amount){
+            return preview.label("position_direction_action",preview.label("position_"+relative),preview.label("position_"+cardinal),coordinate,amount);
+        }
+        private static void position(DesktopWindow window,Preview preview,Path directory)throws Exception {
+            setCoordinate(window,preview,"X","129");setCoordinate(window,preview,"X","128");
+            activate(window,preview.label("position_axis_action","X","+",1));anchor(preview,129,64,-256);
+            activate(window,preview.label("position_axis_action","X","+",1));anchor(preview,130,64,-256);
+            setCoordinate(window,preview,"X","140");setCoordinate(window,preview,"Y","70");setCoordinate(window,preview,"Z","-240");
+            activate(window,preview.label("position_apply"));anchor(preview,140,70,-240);
+            activate(window,preview.label("position_step_amount",4));
+            activate(window,direction(preview,"right","east","X+",4));anchor(preview,144,70,-240);
+            activate(window,direction(preview,"front","north","Z−",4));anchor(preview,144,70,-244);
+            activate(window,preview.label("position_vertical_action",preview.label("position_up"),4));anchor(preview,144,74,-244);
+            activate(window,direction(preview,"back","south","Z+",4));activate(window,direction(preview,"left","west","X−",4));
+            activate(window,preview.label("position_vertical_action",preview.label("position_down"),4));anchor(preview,140,70,-240);
+            setCoordinate(window,preview,"X","1.5");save(window,preview,directory,"position-invalid");
+            activate(window,preview.label("position_discard"));anchor(preview,140,70,-240);
+            setCoordinate(window,preview,"X",Long.toString(Long.MAX_VALUE));
+            activate(window,preview.label("position_axis_action","X","+",4));anchor(preview,140,70,-240);
+            save(window,preview,directory,"position-overflow");activate(window,preview.label("position_discard"));
+            setCoordinate(window,preview,"X","128");setCoordinate(window,preview,"Y","64");setCoordinate(window,preview,"Z","-256");
+            activate(window,preview.label("position_apply"));anchor(preview,128,64,-256);
+            activate(window,preview.label("position_step_amount",1));
+            String right=direction(preview,"right","east","X+",1);
+            club.heiqi.uilib.ui.scene.layout.LayoutBox bounds=null;
+            for(SceneInspectionSnapshot.Entry entry:inspect(window,preview).entries)if(right.equals(entry.name)){bounds=entry.worldBounds;break;}
+            if(bounds==null)throw new IllegalStateException("圆盘右键缺少几何");
+            cursor(window,bounds.x+bounds.width*.5,bounds.y+bounds.height*.5);settle(window);
+            preview.page.domain().execute(()->{
+                SceneNode hovered=preview.page.runtime().pointerRouter().hoverTarget().get();
+                if(hovered==null||!right.equals(hovered.text()))throw new IllegalStateException("圆盘文字区域未命中右扇区，实际="+(hovered==null?"null":hovered.text()+" / "+hovered.control().getClass().getName()));
+            });
+            save(window,preview,directory,"position-hover");
+            preview.page.domain().execute(()->preview.selectLanguage("en_US"));await(window,preview.languageChange);settle(window);save(window,preview,directory,"position-english");
+            preview.page.domain().execute(()->preview.selectLanguage("zh_CN"));await(window,preview.languageChange);settle(window);
+            resize(window,900,700);save(window,preview,directory,"position-medium");
+            resize(window,520,480);save(window,preview,directory,"position-narrow");
+            await(window,window.semantic(SceneSemanticRequest.of(find(window,direction(preview,"right","east","X+",1),SceneSemantics.Action.FOCUS).id,SceneSemantics.Action.FOCUS)));
+            save(window,preview,directory,"position-narrow-pad");bottom(window);save(window,preview,directory,"position-narrow-scrolled");
+            resize(window,426,240);top(window);save(window,preview,directory,"position-small");bottom(window);save(window,preview,directory,"position-small-scrolled");
+            resize(window,1280,900);top(window);
+            System.out.println("ARCHITECT_POSITION exact=true editedBackToBaseline=true directions=true vertical=true invalidPreserved=true overflowPreserved=true pointerHover=true");
+        }
+        private static void setCoordinate(DesktopWindow window,Preview preview,String axis,String value)throws Exception {
+            SceneSemanticSnapshot.Entry entry=find(window,preview.label("position_coordinate",axis),SceneSemantics.Action.SET_TEXT);
+            CompletableFuture<SceneSemanticRequest.Result> result=window.semantic(SceneSemanticRequest.text(entry.id,value));await(window,result);settle(window);
+            if(result.join()!=SceneSemanticRequest.Result.APPLIED)throw new IllegalStateException("坐标输入未生效："+axis);
+        }
+        private static void anchor(Preview preview,long x,long y,long z){
+            club.heiqi.qz_architect.core.instance.InstanceFacts facts=preview.example.session().instances().get(0);
+            if(facts.transform.anchor(Axis.X)!=x||facts.transform.anchor(Axis.Y)!=y||facts.transform.anchor(Axis.Z)!=z)
+                throw new IllegalStateException("坐标回执不符合操作目标");
+        }
+        /** 取证可在非前台窗口执行；重放宿主已安装的回调，确保 MOVE 进入同一正式指针通路。 */
+        private static void cursor(DesktopWindow window,double x,double y){
+            long handle=glfwGetCurrentContext();int[] width={0},height={0};org.lwjgl.glfw.GLFW.glfwGetWindowSize(handle,width,height);
+            double clientX=x*width[0]/window.width(),clientY=y*height[0]/window.height();
+            org.lwjgl.glfw.GLFW.glfwSetCursorPos(handle,clientX,clientY);
+            org.lwjgl.glfw.GLFWCursorPosCallback callback=org.lwjgl.glfw.GLFW.glfwSetCursorPosCallback(handle,null);
+            org.lwjgl.glfw.GLFW.glfwSetCursorPosCallback(handle,callback);
+            if(callback==null)throw new IllegalStateException("桌面宿主未安装指针回调");callback.invoke(handle,clientX,clientY);
+        }
+        private static SceneInspectionSnapshot inspect(DesktopWindow window,Preview preview)throws Exception {
             CompletableFuture<SceneInspectionSnapshot> requested=new CompletableFuture<>();
             preview.page.domain().execute(()->preview.page.inspect().whenComplete((snapshot,error)->{
                 if(error==null)requested.complete(snapshot);else requested.completeExceptionally(error);
             }));
-            SceneInspectionSnapshot inspection=await(window,requested);
+            return await(window,requested);
+        }
+        private static void save(DesktopWindow window,Preview preview,Path directory,String name)throws Exception {
+            settle(window);pixels(window,directory.resolve(name+".png"));
+            SceneInspectionSnapshot inspection=inspect(window,preview);
             StringBuilder out=new StringBuilder("{\"width\":").append(window.width()).append(",\"height\":").append(window.height())
                 .append(",\"entries\":[");boolean first=true;
             for(SceneInspectionSnapshot.Entry entry:inspection.entries){
@@ -231,7 +361,7 @@ public final class ArchitectDesktop {
                     .append(",\"minimum\":").append(entry.values.minimum).append(",\"maximum\":").append(entry.values.maximum)
                     .append(",\"current\":").append(entry.values.current).append('}');
             }
-            Files.write(directory.resolve(name+".json"),out.append("]}\n").toString().getBytes(StandardCharsets.UTF_8));
+            Files.write(directory.resolve(name+".json"),out.append("]}\n").toString().replace("},{","},\n{").getBytes(StandardCharsets.UTF_8));
         }
         private static void pixels(DesktopWindow window,Path target)throws Exception {
             int width=window.width(),height=window.height(),previous=glGetInteger(GL_READ_BUFFER);

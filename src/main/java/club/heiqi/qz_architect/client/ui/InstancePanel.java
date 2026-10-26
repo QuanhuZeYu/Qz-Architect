@@ -21,7 +21,7 @@ import club.heiqi.uilib.ui.scene.runtime.NodeBinding;
 
 /** 游戏和桌面共用实例工作面；业务作业独立于页面，确认和返回由正式 scene 层处理。 */
 final class InstancePanel implements AutoCloseable {
-    private enum Section { BUILD, POSITION, MANAGE }
+    enum Section { BUILD, POSITION, MANAGE }
     private final ScenePageContext page;
     private final PanelStyle ui;
     private final InstanceInteraction model;
@@ -31,9 +31,12 @@ final class InstancePanel implements AutoCloseable {
     private boolean closed,closing;
 
     InstancePanel(ScenePageContext page,InstancePort port,UUID instance,PanelText text,Runnable onLeave){
+        this(page,port,instance,text,onLeave,Section.BUILD);
+    }
+    InstancePanel(ScenePageContext page,InstancePort port,UUID instance,PanelText text,Runnable onLeave,Section initial){
         this.page=page;this.text=text;this.onLeave=onLeave;
         ui=new PanelStyle(page,text);model=new InstanceInteraction(page,port,instance,text);
-        Owner owner=page.scope().child();Signal<Section> selected=page.domain().signal(Section.BUILD);
+        Owner owner=page.scope().child();Signal<Section> selected=page.domain().signal(initial);
         SceneNode panel=PanelStyle.full(PanelStyle.column());ui.surface(panel);
         ui.header(panel,"interaction","interaction_hint",this::leave);
         SceneNode identity=PanelStyle.column().padding(12);panel.add(identity);
@@ -45,7 +48,7 @@ final class InstancePanel implements AutoCloseable {
             new SceneTabs.Tab<>(Section.MANAGE,()->text.text("tab_manage"),this::manage)),selected,
             next->{if(!closed&&!closing&&!model.confirming())selected.set(next);}).padding(12));
         footer(panel);
-        root=SceneLayouts.overlay().own(owner).add(PanelStyle.frame(page,panel,true,94,60));
+        root=SceneLayouts.overlay().own(owner).add(PanelStyle.frame(page,panel,true,94,60,44));
         root.add(confirmation(false));root.add(confirmation(true));
         root.onEscape(()->{if(model.confirming())model.cancelConfirm();else leave();return true;});
         root.bind((runtime,node,bindingOwner)->new BindingActivation(){
@@ -72,19 +75,7 @@ final class InstancePanel implements AutoCloseable {
     private SceneNode position(){
         SceneNode container=PanelStyle.full(PanelStyle.column()),body=ui.scroll(container);
         body.padding(0);
-        SceneNode position=PanelStyle.column();body.add(position);
-        SceneNode coordinates=PanelStyle.row(position);
-        coordinates.bind(NodeBinding.value(()->PanelStyle.panelWidth(page,94,60)<PanelStyle.em(page)*44?SceneNode.Axis.COLUMN:SceneNode.Axis.ROW,SceneNode::axis));
-        for(Axis axis:Axis.values()){
-            SceneNode group=ui.card(coordinates);ui.text(group,axis.name(),true);
-            SceneNode steps=PanelStyle.row(group);
-            button(steps,"position_minus",PanelStyle.ActionStyle.STANDARD,model::canMove,()->model.nudge(axis,-1));
-            SceneNode value=PanelStyle.cell(steps);
-            ui.text(value,()->{InstanceFacts f=model.facts.get();return f==null?"—":Long.toString(f.transform.anchor(axis));},false);
-            button(steps,"position_plus",PanelStyle.ActionStyle.STANDARD,model::canMove,()->model.nudge(axis,1));
-        }
-        ui.label(position,"position_nudge_hint",true);
-        ui.text(position,()->model.running()||model.constructionBusy()?text.text("position_locked"):"",true);
+        body.add(new PositionEditor(page,ui,model,text).node);
         SceneNode grab=ui.section(body,"position_grab","position_hint");
         button(ui.actions(grab),"position_grab",PanelStyle.ActionStyle.STANDARD,model::canGrab,model::grab);
         return container;

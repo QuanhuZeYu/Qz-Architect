@@ -14,6 +14,7 @@ import club.heiqi.uilib.ui.scene.host.ScenePageContext;
 /** 页面只持有交互状态；复原作业归服务器，关闭页面不发送停止命令。 */
 final class InstanceInteraction implements AutoCloseable {
     final UUID id;
+    final HorizontalFacing forward;
     final Signal<InstanceFacts> facts;
     final Signal<SingleplayerSession.RestoreStatus> restore;
     final Signal<Boolean> ready,creative,operating,confirm,removeConfirm;
@@ -28,7 +29,7 @@ final class InstanceInteraction implements AutoCloseable {
     private boolean closed;
 
     InstanceInteraction(ScenePageContext page,InstancePort port,UUID id,PanelText text){
-        this.port=port;this.text=text;this.id=id;
+        this.port=port;this.text=text;this.id=id;forward=port.forward();
         dimension=port.dimension();session=port.session();
         facts=page.domain().signal(null);restore=page.domain().signal(null);
         ready=page.domain().signal(false);creative=page.domain().signal(false);operating=page.domain().signal(false);
@@ -91,13 +92,9 @@ final class InstanceInteraction implements AutoCloseable {
     void remove(){poll();if(removeConfirm.get()&&canRemove())submit("interaction_removing","interaction_remove_done",reply->session.remove(id,reply));}
     boolean canMove(){return canConfigure();}
     boolean canGrab(){return canMove()&&port.canGrab()&&facts.get().contentAvailable();}
-    void nudge(Axis axis,long delta){
-        poll();if(!canMove())return;
-        InstanceFacts item=facts.get();
-        long[] anchor={item.transform.anchor(Axis.X),item.transform.anchor(Axis.Y),item.transform.anchor(Axis.Z)};
-        try{anchor[axis.ordinal()]=Math.addExact(anchor[axis.ordinal()],delta);}
-        catch(ArithmeticException error){problem.set(text.text("overflow"));return;}
-        submit("position_saving","position_saved",reply->session.move(id,anchor,reply));
+    void move(long[] anchor,Consumer<SingleplayerSession.Outcome<UUID>> completed){
+        poll();if(!canMove()){completed.accept(SingleplayerSession.Outcome.failed(text.text("position_locked")));return;}
+        submit("position_saving","position_saved",reply->session.move(id,anchor,reply),completed);
     }
     void grab(){
         poll();if(!canGrab())return;
@@ -112,15 +109,20 @@ final class InstanceInteraction implements AutoCloseable {
         submit("order_saving","order_saved",reply->session.configureConstruction(id,next,reply));
     }
     private void submit(String pending,String success,Consumer<Consumer<SingleplayerSession.Outcome<UUID>>> action){
+        submit(pending,success,action,result->{});
+    }
+    private void submit(String pending,String success,Consumer<Consumer<SingleplayerSession.Outcome<UUID>>> action,
+            Consumer<SingleplayerSession.Outcome<UUID>> completed){
         cancelConfirm();operating.set(true);problem.set("");notice.set(pending);
         Consumer<SingleplayerSession.Outcome<UUID>> reply=result->port.post(()->{
             if(!current())return;
             // 只以服务端快照刷新事实，失败不保留乐观选择；页面或世界失效后丢弃回执。
             operating.set(false);poll();notice.set(result.success()?success:"");
             if(!result.success())problem.set(result.error);
+            completed.accept(result);
         });
         try{action.accept(reply);}
-        catch(IllegalArgumentException|IllegalStateException error){operating.set(false);notice.set("");problem.set(error.getMessage());}
+        catch(IllegalArgumentException|IllegalStateException error){operating.set(false);notice.set("");problem.set(error.getMessage());completed.accept(SingleplayerSession.Outcome.failed(error.getMessage()));}
     }
     @Override public void close(){closed=true;}
 }
