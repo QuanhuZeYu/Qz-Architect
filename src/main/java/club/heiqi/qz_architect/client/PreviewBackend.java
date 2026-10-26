@@ -121,6 +121,8 @@ public final class PreviewBackend {
                 GL11.glEnable(GL11.GL_ALPHA_TEST);GL11.glAlphaFunc(GL11.GL_GREATER,0);
                 // 只取得平台注册纹理；几何绘制始终由自身backend执行。
                 Minecraft.getMinecraft().getTextureManager().bindTexture(TextureMap.locationBlocksTexture);
+                // 投影与已建造表面共面；仅将填充片元深度向相机偏移，保留世界遮挡与原始几何。
+                GL11.glEnable(GL11.GL_POLYGON_OFFSET_FILL);GL11.glPolygonOffset(-1f,-1f);
                 boolean begun=false,placeholder=false;
                 try{
                     for(DrawFace draw:commands){
@@ -142,6 +144,7 @@ public final class PreviewBackend {
                         }
                     }
                 }finally{if(begun)GL11.glEnd();}
+                GL11.glDisable(GL11.GL_POLYGON_OFFSET_FILL);
                 GL11.glDisable(GL11.GL_TEXTURE_2D);
                 for(PreviewSession s:sessions)if(s.active&&s.transform!=null&&s.opacity>0){
                     GL11.glColor4f(.3f,.8f,1,s.opacity);
@@ -155,27 +158,42 @@ public final class PreviewBackend {
         });
         }finally{commands.clear();}
     }
-    /** 选区也是纯外观命令，只绘制12条边，不进入原版选框渲染。 */
+    /** 选区由自身 backend 绘制；实线表示可见边，虚线表示地形遮挡后的范围。 */
     public void selection(long[] first,long[] second,double cx,double cy,double cz){
         if(first==null)return;
         state.run(()->{
             GL11.glDisable(GL11.GL_TEXTURE_2D);GL11.glDisable(GL11.GL_LIGHTING);
+            GL11.glDisable(GL11.GL_ALPHA_TEST);GL11.glDisable(GL11.GL_LINE_SMOOTH);
             GL11.glEnable(GL11.GL_DEPTH_TEST);GL11.glDepthMask(false);
-            GL11.glColor4f(230/255f,184/255f,125/255f,1);box(first,first,cx,cy,cz);
-            if(second!=null){
-                GL11.glColor4f(143/255f,201/255f,229/255f,1);box(second,second,cx,cy,cz);
-                GL11.glColor4f(200/255f,225/255f,165/255f,1);box(first,second,cx,cy,cz);
-            }
+            GL11.glEnable(GL11.GL_BLEND);GL14.glBlendEquation(GL14.GL_FUNC_ADD);
+            GL14.glBlendFuncSeparate(GL11.GL_SRC_ALPHA,GL11.GL_ONE_MINUS_SRC_ALPHA,GL11.GL_ONE,GL11.GL_ONE_MINUS_SRC_ALPHA);
+            float scale=Math.max(1f,Minecraft.getMinecraft().displayHeight/720f);
+            if(second!=null)selectionBox(first,second,cx,cy,cz,.55f,1f,.2f,scale);
+            selectionBox(first,first,cx,cy,cz,1f,.75f,.1f,scale);
+            if(second!=null)selectionBox(second,second,cx,cy,cz,.15f,.85f,1f,scale);
         });
     }
+    private static void selectionBox(long[] first,long[] second,double cx,double cy,double cz,float r,float g,float b,float scale){
+        // 遮挡边单独绘制，避免地形吞掉范围；深色衬边保证亮暗背景上的辨识度。
+        GL11.glDepthFunc(GL11.GL_GREATER);GL11.glEnable(GL11.GL_LINE_STIPPLE);
+        GL11.glLineStipple(Math.max(1,Math.round(scale)),(short)0x00FF);
+        GL11.glLineWidth(3f*scale);GL11.glColor4f(.03f,.03f,.03f,.65f);box(first,second,cx,cy,cz);
+        GL11.glLineWidth(1.5f*scale);GL11.glColor4f(r,g,b,.7f);box(first,second,cx,cy,cz);
+        GL11.glDisable(GL11.GL_LINE_STIPPLE);GL11.glDepthFunc(GL11.GL_LEQUAL);
+        GL11.glLineWidth(4f*scale);GL11.glColor4f(.03f,.03f,.03f,1f);box(first,second,cx,cy,cz);
+        GL11.glLineWidth(2f*scale);GL11.glColor4f(r,g,b,1f);box(first,second,cx,cy,cz);
+    }
     private static void box(long[] first,long[] second,double cx,double cy,double cz){
-        double[] min=new double[3],max=new double[3],camera={cx,cy,cz};
-        for(int a=0;a<3;a++){min[a]=(double)Math.min(first[a],second[a])-camera[a];max[a]=(double)Math.max(first[a],second[a])+1-camera[a];}
+        // 边界略微外扩，保证贴着方块表面的选区边稳定；选区坐标与捕获范围保持原值。
+        double minX=(double)Math.min(first[0],second[0])-cx-.002,maxX=(double)Math.max(first[0],second[0])+1-cx+.002;
+        double minY=(double)Math.min(first[1],second[1])-cy-.002,maxY=(double)Math.max(first[1],second[1])+1-cy+.002;
+        double minZ=(double)Math.min(first[2],second[2])-cz-.002,maxZ=(double)Math.max(first[2],second[2])+1-cz+.002;
         GL11.glBegin(GL11.GL_LINES);try{
             for(int axis=0;axis<3;axis++)for(int bits=0;bits<4;bits++)for(int end=0;end<2;end++){
-                double[] p=new double[3];int bit=0;
-                for(int a=0;a<3;a++)p[a]=a==axis?(end==0?min[a]:max[a]):(((bits>>bit++)&1)==0?min[a]:max[a]);
-                GL11.glVertex3d(p[0],p[1],p[2]);
+                double x=(axis==0?end:bits&1)==0?minX:maxX;
+                double y=(axis==1?end:axis==0?bits&1:(bits>>1)&1)==0?minY:maxY;
+                double z=(axis==2?end:(bits>>1)&1)==0?minZ:maxZ;
+                GL11.glVertex3d(x,y,z);
             }
         }finally{GL11.glEnd();}
     }
