@@ -110,7 +110,10 @@ public final class CaptureJob implements JobScheduler.Job {
         }
         try {
             if (cancelled.get() || source.finished()) {
-                budget.forget(this); source.close(); finishing = true; waitingReason = "后台收尾/发布";
+                budget.forget(this);
+                // 宿主源关闭失败也必须进入一次后台收尾，不能反复回队占满每轮预算。
+                try { source.close(); } catch (IOException | RuntimeException error) { recordCleanupFailure(error); cancelled.set(true); }
+                finishing = true; waitingReason = "后台收尾/发布";
                 submit(() -> finishBackground()); return JobStep.WAIT;
             }
             if (!budget.acquireSession(this)) { waitingReason = "共享后台会话许可"; return JobStep.WAIT; }
@@ -202,7 +205,7 @@ public final class CaptureJob implements JobScheduler.Job {
                 assembler.finish(); Path body = writer.finish();
                 if (!cancelled.get()) {
                     // 发布边界一旦开始，不再以取消删除正式文件；成功优先接续为 COMPLETE。
-                    state = State.PUBLISHING;
+                    stage(State.PUBLISHING);
                     published = library.publish(body, temporary.resolve("card.png"), request);
                     identity = published; // 正式文件身份先接续，清理错误不能撤销成功。
                 }

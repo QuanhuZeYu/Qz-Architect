@@ -67,6 +67,14 @@ public final class SharedContentAccess implements Closeable {
         try {
             watch(parent);
             Stamp version = stamp(source);
+            // 已验证且仍活跃的同一文件直接共享；变化检测与每次读取的stamp校验仍然有效。
+            // 避免每个实例都先重做整份哈希与本体遍历，堵住唯一文件工作者。
+            for (Entry entry : entries.values()) {
+                if (!entry.path.equals(source) || !entry.version.equals(version)) continue;
+                synchronized (entry) {
+                    if (!entry.invalid && !entry.disposed) { entry.users++; return new Lease(entry); }
+                }
+            }
             BlueprintIdentity identity = CardValidator.validate(source);
             if (!version.equals(stamp(source))) throw new IOException("校验期间蓝图已变化，请重新打开");
             Entry current = entries.get(identity);

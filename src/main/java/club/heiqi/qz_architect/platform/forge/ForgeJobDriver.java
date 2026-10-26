@@ -6,14 +6,18 @@ import club.heiqi.qz_architect.core.job.JobScheduler;
 
 public final class ForgeJobDriver {
     private final JobScheduler scheduler;
-    private final Runnable receive;
-    public ForgeJobDriver(JobScheduler scheduler, Runnable receive) { this.scheduler=scheduler; this.receive=receive; }
+    private final java.util.function.LongConsumer receive;
+    private long maxHostNanos,hostNanos,ticks;
+    public ForgeJobDriver(JobScheduler scheduler, java.util.function.LongConsumer receive) { this.scheduler=scheduler; this.receive=receive; }
     @SubscribeEvent public void tick(TickEvent.ServerTickEvent event) {
         if (event.phase == TickEvent.Phase.END) {
-            receive.run();
-            // 预算每次读取，允许开发过程中通过属性调整；不累计闲置时间。
+            // 回执与作业共享本轮预算，不能在预算起算前无界排空消息。
             long millis = Math.max(1, Long.getLong("qz.architect.captureBudgetMillis", 2L));
-            scheduler.advance(System.nanoTime() + Math.min(millis, 1000) * 1_000_000L);
+            long start = System.nanoTime();
+            long deadline = start + Math.min(millis, 1000) * 1_000_000L;
+            try{receive.accept(deadline);scheduler.advance(deadline);}
+            finally{long elapsed=System.nanoTime()-start;ticks++;hostNanos+=elapsed;maxHostNanos=Math.max(maxHostNanos,elapsed);}
         }
     }
+    public String describe(){return "宿主机会="+ticks+"，宿主累计ns="+hostNanos+"，最长宿主占用ns="+maxHostNanos;}
 }

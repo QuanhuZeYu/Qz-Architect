@@ -62,6 +62,7 @@ public final class ServerRuntime implements SingleplayerSession.Backend {
     private final SingleplayerSession session;
     private List<InstanceFacts> instances = Collections.emptyList();
     private List<CaptureStatus> captureSnapshot = Collections.emptyList();
+    private final java.util.concurrent.atomic.AtomicBoolean capturesDirty = new java.util.concurrent.atomic.AtomicBoolean();
     private BlueprintLibrary library;
     private BlueprintCatalog catalog;
     private boolean changing;
@@ -113,11 +114,11 @@ public final class ServerRuntime implements SingleplayerSession.Backend {
     private void requireReady() {
         if (!available() || !session.ready()) throw new IllegalArgumentException("单人世界正在准备或会话已关闭");
     }
-    private void pump() {
+    private void pump(long deadline) {
         if (!available()) return;
         Runnable message;
-        while (available() && (message = messages.poll()) != null) message.run();
-        if (!closed && !jobs.isEmpty()) publishCaptures();
+        while (System.nanoTime() < deadline && available() && (message = messages.poll()) != null) message.run();
+        if (!closed && capturesDirty.getAndSet(false)) publishCaptures();
     }
     private void publishCaptures() {
         host();
@@ -272,6 +273,8 @@ public final class ServerRuntime implements SingleplayerSession.Backend {
     public CaptureJob job(UUID id) { requireReady(); return jobs.get(id); }
     public CaptureJob capture(WorldServer world, CaptureRequest request) throws IOException {
         requireReady();
+        // 先公开前一轮终态，再移除旧作业；合并通知不能让新捕获抢先覆盖未发布的完成事实。
+        if(capturesDirty.getAndSet(false))publishCaptures();
         jobs.entrySet().removeIf(entry -> entry.getValue().terminal());
         Path directory = temporary.resolve(request.id.toString());
         CaptureJob job = new CaptureJob(request, new ForgeCaptureSource(world, request), (batch, assembler) -> {
@@ -284,8 +287,8 @@ public final class ServerRuntime implements SingleplayerSession.Backend {
             return new BodyWriter(directory, request.sizeX(), request.sizeY(), request.sizeZ());
         }, library, directory, executor, scheduler, snapshotBudget, (changed, failure) -> {
             if (failure != null) LOG.error("捕获回调失败：" + changed.request.id, failure);
-            // CaptureJob 的回调可能来自后台，作业快照统一排队回宿主读取。
-            post(this::publishCaptures);
+            // 普通状态通知合并标脏；创建和清理边界显式发布，不为每个通知重复扫描作业。
+            capturesDirty.set(true);
         });
         jobs.put(request.id, job); scheduler.add(job); publishCaptures();
         return job;
@@ -307,7 +310,7 @@ public final class ServerRuntime implements SingleplayerSession.Backend {
     public String captureConfiguration() {
         requireReady();
         return "快照额度bytes=" + snapshotBudget.limit() + "，共享预留bytes=" + snapshotBudget.used()
-            + "，共享预留峰值bytes=" + snapshotBudget.peak() + "，后台延迟ms=" + backgroundDelayMillis;
+            + "，共享预留峰值bytes=" + snapshotBudget.peak() + "，后台延迟ms=" + backgroundDelayMillis + "，" + scheduler.describe() + "，" + driver.describe();
     }
     public void close() {
         host();

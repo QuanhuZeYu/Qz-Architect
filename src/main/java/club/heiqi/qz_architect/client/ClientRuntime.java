@@ -113,7 +113,7 @@ public final class ClientRuntime {
         if(singleplayer==null||!singleplayer.ready())throw new IllegalStateException("单人会话已关闭");
         Integer id=worldPreviews.get(instance);PreviewSession preview=id==null?null:sessions.get(id);
         if(preview==null||preview.closed)return;
-        preview.invalidate();if(preview.lease!=null){closeLease(preview.lease);preview.lease=null;}
+        preview.invalidate();if(preview.lease!=null){retireLease(preview.lease);preview.lease=null;}
         preview.failed=false;preview.status="等待准备";previewRevision.set(previewRevision.get()+1);
     }
     private void previewFailed(PreviewSession preview,String reason){
@@ -125,8 +125,13 @@ public final class ClientRuntime {
     /** 延后切页，保持原开页资格核验，并让输入事件先完成自身结算。 */
     public void enqueueUi(Runnable action){uiActions.add(action);}
     private int nextId,roundRobin;
-    private boolean preparing, cacheClearPending;
-    private PendingBuilder pendingBuilder;
+    private boolean cacheClearPending;
+    private PreviewPreparation preparation;
+    private static final int ACQUIRE_LIMIT=16;
+    // 限制新增工作而非可见用途数量；关闭积压最多来自既有租约与已取得任务，不继续扩张。
+    private int acquiringLeases,retiringLeaseCount;
+    private boolean closingLeases;
+    private final java.util.ArrayDeque<SharedContentAccess.Lease> retiringLeases=new java.util.ArrayDeque<>();
     private double distance=96;
     private long budgetNanos=2_000_000;
     public final Path imports;
@@ -136,6 +141,7 @@ public final class ClientRuntime {
         content=new SharedContentAccess(directory.resolve("qz-architect/cards"));
         worker=new ThreadPoolExecutor(1,1,0,TimeUnit.MILLISECONDS,new ArrayBlockingQueue<>(16),r->{
             Thread thread=new Thread(r,"Qz-Architect preview reader");thread.setDaemon(true);return thread;});
+        preparation=new PreviewPreparation(worker,this::post,planner,backend,this::previewFailed);
         club.heiqi.qz_architect.client.ui.ToolText.install(resourcesRevision());
         ((IReloadableResourceManager)Minecraft.getMinecraft().getResourceManager()).registerReloadListener(reload);
         MinecraftForge.EVENT_BUS.register(this);FMLCommonHandler.instance().bus().register(this);
@@ -145,33 +151,38 @@ public final class ClientRuntime {
         if(sessions.size()>=16)throw new IllegalStateException("开发会话上限16，请先关闭会话");
         PreviewSession s=new PreviewSession(++nextId,mc.thePlayer.dimension);s.source=file.toAbsolutePath().normalize();sessions.put(s.id,s);
         long x=(long)Math.floor(mc.thePlayer.posX),y=(long)Math.floor(mc.thePlayer.posY),z=(long)Math.floor(mc.thePlayer.posZ);
-        acquire(s,x,y,z);return s.id;
+        s.openingAnchor=new long[]{x,y,z};acquire(s,x,y,z);return s.id;
     }
     private void acquire(PreviewSession s,long x,long y,long z){
-        if(s.opening)return;s.opening=true;Path acquiredSource=s.source;
+        if(s.opening||acquiringLeases>=ACQUIRE_LIMIT||retiringLeaseCount!=0)return;
+        s.opening=true;acquiringLeases++;Path acquiredSource=s.source;
         try{worker.execute(()->{
             SharedContentAccess.Lease lease=null;
             try{lease=content.acquire(acquiredSource);long[] size=lease.read(r->new long[]{r.sizeX(),r.sizeY(),r.sizeZ()});
                 if(s.expectedContent!=null&&(!s.expectedContent.equals(lease.identity())
                     ||size[0]!=s.sx||size[1]!=s.sy||size[2]!=s.sz))throw new IOException("本体身份或尺寸与实例事实不一致");
                 SharedContentAccess.Lease result=lease;lease=null;
-                returned.add(()->{s.opening=false;
+                returned.add(()->{acquiringLeases--;s.opening=false;
                     // 文件取得不依赖外观代次：mode/reload期间取得成功仍归属同一用途。
-                    if(s.closed||sessions.get(s.id)!=s||!acquiredSource.equals(s.source)){closeLease(result);return;}
-                    if(!result.valid()){closeLease(result);previewFailed(s,"取得期间文件变化，请在蓝图浏览器重新读取预览");return;}
+                    if(s.closed||sessions.get(s.id)!=s||!acquiredSource.equals(s.source)){retireLease(result);return;}
+                    if(!result.valid()){retireLease(result);previewFailed(s,"取得期间文件变化，请在蓝图浏览器重新读取预览");return;}
                     if(s.transform==null)s.opened(result,size,x,y,z);else{s.lease=result;s.status="局部准备中";}
                     tell("预览 "+s.id+"："+result.identity()+"，范围 "+size[0]+"×"+size[1]+"×"+size[2]);});
-            }catch(Exception e){String reason=e.getMessage();org.apache.logging.log4j.LogManager.getLogger("Qz-Architect").error("预览本体打开失败 session="+s.id+" source="+acquiredSource,e);returned.add(()->{s.opening=false;if(!s.closed&&sessions.get(s.id)==s)previewFailed(s,"失败："+reason);});
-            }finally{if(lease!=null)closeLease(lease);}
-        });}catch(RejectedExecutionException e){s.opening=false;s.status="等待准备";}
+            }catch(Exception e){
+                if(lease!=null){closeLeaseNow(lease);lease=null;}
+                String reason=e.getMessage();org.apache.logging.log4j.LogManager.getLogger("Qz-Architect").error("预览本体打开失败 session="+s.id+" source="+acquiredSource,e);
+                returned.add(()->{acquiringLeases--;s.opening=false;if(!s.closed&&sessions.get(s.id)==s)previewFailed(s,"失败："+reason);});
+            }finally{if(lease!=null)closeLeaseNow(lease);}
+        });}catch(RejectedExecutionException e){acquiringLeases--;s.opening=false;s.status="等待准备";}
     }
     public PreviewSession session(int id){PreviewSession s=sessions.get(id);if(s==null)throw new IllegalArgumentException("不存在的预览会话");return s;}
-    public void close(int id){worldDirty=true;PreviewSession s=sessions.remove(id);if(s!=null){try{s.release();}catch(IOException e){tell("释放预览失败："+e.getMessage());}}
+    public void close(int id){worldDirty=true;PreviewSession s=sessions.remove(id);if(s!=null){
+        s.closed=true;s.invalidate();if(s.lease!=null){retireLease(s.lease);s.lease=null;}
+        preparation.discardObsolete();
+    }
         if(sessions.isEmpty()){cacheClearPending=true;submitCacheClear();}
     }
-    private void closeAll(){for(Integer id:new ArrayList<>(sessions.keySet()))close(id);
-        if(pendingBuilder!=null){pendingBuilder=null;preparing=false;}
-    }
+    private void closeAll(){for(Integer id:new ArrayList<>(sessions.keySet()))close(id);preparation.discardObsolete();}
     private void submitCacheClear(){
         if(!cacheClearPending)return;
         try{worker.execute(planner::clear);cacheClearPending=false;}
@@ -190,7 +201,7 @@ public final class ClientRuntime {
         uiDomain.execute(this::advanceClient);
     }
     private void advanceClient(){
-        long deadline=System.nanoTime()+budgetNanos;submitCacheClear();pollContentChanges();Runnable next;
+        long deadline=System.nanoTime()+budgetNanos;submitLeaseClosures();submitCacheClear();pollContentChanges();Runnable next;
         while(System.nanoTime()<deadline&&(next=returned.poll())!=null)next.run();
         Minecraft mc=Minecraft.getMinecraft();
         reconcileWorldPreviews(mc);
@@ -199,27 +210,45 @@ public final class ClientRuntime {
         boolean acquired=false;
         for(PreviewSession s:new ArrayList<>(sessions.values())){
             if(s.dimension!=mc.thePlayer.dimension){close(s.id);continue;}
-            if(s.lease!=null&&!s.lease.valid()){s.invalidate();closeLease(s.lease);s.lease=null;previewFailed(s,"蓝图文件已变化，请在蓝图浏览器重新读取预览");s.active=false;continue;}
+            if(s.lease!=null&&!s.lease.valid()){s.invalidate();retireLease(s.lease);s.lease=null;previewFailed(s,"蓝图文件已变化，请在蓝图浏览器重新读取预览");s.active=false;continue;}
             s.active=s.distanceSquared(mc.thePlayer.posX,mc.thePlayer.posY,mc.thePlayer.posZ)<=distance*distance;
-            if(!s.active&&s.lease!=null){s.invalidate();closeLease(s.lease);s.lease=null;s.status="展示距离外";}
-            if(!acquired&&s.active&&s.lease==null&&s.transform!=null&&!s.failed&&!s.opening){
-                acquired=true;acquire(s,s.transform.anchor(SpatialTransform.Axis.X),s.transform.anchor(SpatialTransform.Axis.Y),s.transform.anchor(SpatialTransform.Axis.Z));
+            if(!s.active&&s.lease!=null){s.invalidate();retireLease(s.lease);s.lease=null;s.status="展示距离外";}
+            if(!acquired&&s.active&&s.lease==null&&!s.failed&&!s.opening&&(s.transform!=null||s.openingAnchor!=null)){
+                acquired=true;
+                if(s.transform==null)acquire(s,s.openingAnchor[0],s.openingAnchor[1],s.openingAnchor[2]);
+                else acquire(s,s.transform.anchor(SpatialTransform.Axis.X),s.transform.anchor(SpatialTransform.Axis.Y),s.transform.anchor(SpatialTransform.Axis.Z));
             }
         }
-        advanceBuilder(deadline);
-        if(preparing||System.nanoTime()>=deadline)return;
+        preparation.discardObsolete();
+        if(System.nanoTime()>=deadline)return;
         List<PreviewSession> list=new ArrayList<>(sessions.values());
-        for(int i=0;i<list.size();i++){
-            PreviewSession s=list.get(Math.floorMod(roundRobin++,list.size()));
+        if(!list.isEmpty())java.util.Collections.rotate(list,-Math.floorMod(roundRobin++,list.size()));
+        // 需求发现最多消费剩余预算的一半，持续移动或多用途不能饿死已经就绪的外观生成。
+        long now=System.nanoTime(),demandDeadline=now+Math.max(0,(deadline-now)/2);
+        for(PreviewSession s:list){
+            if(System.nanoTime()>=demandDeadline)break;
             if(!s.active||s.failed||s.lease==null||!s.lease.valid())continue;
-            List<PreviewPart.Key> demand=demand(s,mc.renderViewEntity==null?mc.thePlayer:mc.renderViewEntity,deadline);
-            if(demand==null)return;
+            List<PreviewPart.Key> demand=demand(s,mc.renderViewEntity==null?mc.thePlayer:mc.renderViewEntity,demandDeadline);
+            if(demand==null)break;
             s.demanded=demand;s.retainCompletions(new HashSet<>(demand));
             s.meshes.keySet().retainAll(new HashSet<>(demand));
-            for(PreviewPart.Key key:demand)if(!s.meshes.containsKey(key)&&!s.pending.contains(key)){
-                schedule(s,key);return;
-            }
         }
+        preparation.discardObsolete();
+        fillPreparation(list,deadline);
+        preparation.advance(deadline,()->fillPreparation(list,deadline));
+    }
+    private void fillPreparation(List<PreviewSession> list,long deadline){
+        // 每轮每用途先取一个，再轮转填满有限前瞻；后台可与当前外观生成重叠。
+        boolean added;
+        do{
+            added=false;
+            for(PreviewSession s:list){
+                if(!preparation.hasRoom()||System.nanoTime()>=deadline)break;
+                if(!s.active||s.failed||s.lease==null||!s.lease.valid())continue;
+                for(PreviewPart.Key key:s.demanded)if(!s.meshes.containsKey(key)&&preparation.request(s,key)){added=true;break;}
+            }
+        }while(added&&preparation.hasRoom()&&System.nanoTime()<deadline);
+        preparation.dispatch();
     }
     private List<PreviewPart.Key> demand(PreviewSession s,EntityLivingBase eye,long deadline){
         if(s.demandTransform==s.transform&&s.demandX==eye.posX&&s.demandY==eye.posY&&s.demandZ==eye.posZ&&s.demandYaw==eye.rotationYaw&&s.demandPitch==eye.rotationPitch)return s.demanded;
@@ -227,52 +256,29 @@ public final class ClientRuntime {
         long px=Math.min((s.sx-1)/PreviewPart.EDGE,Math.max(0,Math.floorDiv(local[0],PreviewPart.EDGE)));
         long py=Math.min((s.sy-1)/PreviewPart.EDGE,Math.max(0,Math.floorDiv(local[1],PreviewPart.EDGE)));
         long pz=Math.min((s.sz-1)/PreviewPart.EDGE,Math.max(0,Math.floorDiv(local[2],PreviewPart.EDGE)));
-        List<PreviewPart.Key> keys=new ArrayList<>();
+        List<ScoredPart> candidates=new ArrayList<>();
+        net.minecraft.util.Vec3 look=eye.getLook(1);
         // 小邻域不断跟随相机；有界驻留，准备优先相机附近与面朝方向。
         for(long x=Math.max(0,px-3);x<=Math.min((s.sx-1)/PreviewPart.EDGE,px+3);x++)
             for(long y=Math.max(0,py-3);y<=Math.min((s.sy-1)/PreviewPart.EDGE,py+3);y++)
                 for(long z=Math.max(0,pz-3);z<=Math.min((s.sz-1)/PreviewPart.EDGE,pz+3);z++){
                     if(System.nanoTime()>=deadline)return null;
-                    keys.add(new PreviewPart.Key(x,y,z));
+                    PreviewPart.Key key=new PreviewPart.Key(x,y,z);
+                    double[] center=s.transform.point(x*PreviewPart.EDGE+2,y*PreviewPart.EDGE+2,z*PreviewPart.EDGE+2);
+                    double dx=center[0]-eye.posX,dy=center[1]-eye.posY,dz=center[2]-eye.posZ;
+                    double score=dx*dx+dy*dy+dz*dz+(dx*look.xCoord+dy*look.yCoord+dz*look.zCoord<0?4096:0);
+                    candidates.add(new ScoredPart(key,score));
                 }
-        net.minecraft.util.Vec3 look=eye.getLook(1);
-        keys.sort(Comparator.comparingDouble(k->{double[] p=s.transform.point(k.x*PreviewPart.EDGE+2,k.y*PreviewPart.EDGE+2,k.z*PreviewPart.EDGE+2);
-            double x=p[0]-eye.posX,y=p[1]-eye.posY,z=p[2]-eye.posZ;double d=x*x+y*y+z*z;
-            return d+(x*look.xCoord+y*look.yCoord+z*look.zCoord<0?4096:0);}));
+        candidates.sort(Comparator.comparingDouble(part->part.score));
+        List<PreviewPart.Key> keys=new ArrayList<>();
+        for(int i=0;i<Math.min(128,candidates.size());i++)keys.add(candidates.get(i).key);
         if(System.nanoTime()>=deadline)return null;
         s.demandTransform=s.transform;s.demandX=eye.posX;s.demandY=eye.posY;s.demandZ=eye.posZ;s.demandYaw=eye.rotationYaw;s.demandPitch=eye.rotationPitch;
-        if(keys.size()>128)return new ArrayList<>(keys.subList(0,128));return keys;
+        return keys;
     }
-    private void schedule(PreviewSession s,PreviewPart.Key key){
-        preparing=true;s.pending.add(key);long generation=s.generation,transformRevision=s.transformRevision;SharedContentAccess.Lease lease=s.lease;
-        try{worker.execute(()->{try{PreviewPart part=planner.prepare(lease,key);returned.add(()->{
-            if(s.closed||generation!=s.generation||transformRevision!=s.transformRevision||lease!=s.lease||!lease.valid()){s.pending.remove(key);preparing=false;return;}
-            pendingBuilder=new PendingBuilder(s,key,generation,transformRevision,lease,backend.begin(part,s));
-        });}catch(Exception e){String reason=e.getMessage();org.apache.logging.log4j.LogManager.getLogger("Qz-Architect").error("预览局部读取失败 session="+s.id+" part="+key,e);returned.add(()->{s.pending.remove(key);preparing=false;if(!s.closed&&generation==s.generation){previewFailed(s,"失败："+reason);}});}});}
-        catch(RejectedExecutionException e){preparing=false;s.pending.remove(key);s.status="准备队列已满，等待下一帧";tell("预览 "+s.id+" "+s.status);}
-    }
-    private void advanceBuilder(long deadline){
-        PendingBuilder pending=pendingBuilder;if(pending==null)return;
-        PreviewSession s=pending.session;
-        if(s.closed||!s.active||pending.generation!=s.generation||pending.transformRevision!=s.transformRevision||pending.lease!=s.lease||!pending.lease.valid()){
-            s.pending.remove(pending.key);pendingBuilder=null;preparing=false;return;
-        }
-        try{
-            if(!pending.builder.advance(deadline))return;
-            PreviewBackend.Mesh mesh=pending.builder.finish();s.meshes.put(pending.key,mesh);
-            s.status="已准备 "+s.meshes.size()+" 个局部";
-            if(!mesh.reasons.isEmpty()&&!s.reportedReasons.containsAll(mesh.reasons.keySet())){
-                s.reportedReasons.addAll(mesh.reasons.keySet());tell("预览 "+s.id+" 占位："+mesh.reasons);
-            }
-        }catch(RuntimeException e){org.apache.logging.log4j.LogManager.getLogger("Qz-Architect").error("预览外观准备失败 session="+s.id+" part="+pending.key,e);previewFailed(s,"外观准备失败："+e.getMessage());}
-        s.pending.remove(pending.key);pendingBuilder=null;preparing=false;
-    }
-    private static final class PendingBuilder {
-        final PreviewSession session;final PreviewPart.Key key;final long generation,transformRevision;
-        final SharedContentAccess.Lease lease;final PreviewBackend.Builder builder;
-        PendingBuilder(PreviewSession session,PreviewPart.Key key,long generation,long transformRevision,SharedContentAccess.Lease lease,PreviewBackend.Builder builder){
-            this.session=session;this.key=key;this.generation=generation;this.transformRevision=transformRevision;this.lease=lease;this.builder=builder;
-        }
+    private static final class ScoredPart {
+        final PreviewPart.Key key;final double score;
+        ScoredPart(PreviewPart.Key key,double score){this.key=key;this.score=score;}
     }
     @SubscribeEvent public void render(RenderWorldLastEvent event){
         EntityLivingBase eye=Minecraft.getMinecraft().renderViewEntity;if(eye==null)return;
@@ -288,7 +294,16 @@ public final class ClientRuntime {
         backend.render(sessions.values(),eye.lastTickPosX+(eye.posX-eye.lastTickPosX)*t,
             eye.lastTickPosY+(eye.posY-eye.lastTickPosY)*t,eye.lastTickPosZ+(eye.posZ-eye.lastTickPosZ)*t);
     }
-    public String inspect(int id){PreviewSession s=session(id);return s.id+" "+s.status+" mode="+s.mode+" opacity="+s.opacity;}
-    private static void closeLease(SharedContentAccess.Lease lease){try{lease.close();}catch(IOException e){org.apache.logging.log4j.LogManager.getLogger("Qz-Architect").error("关闭蓝图读取失败",e);}}
+    public String inspect(int id){PreviewSession s=session(id);return s.id+" "+s.status+" mode="+s.mode+" opacity="+s.opacity+"，"+preparation.inspect();}
+    private void retireLease(SharedContentAccess.Lease lease){retiringLeases.addLast(lease);retiringLeaseCount++;submitLeaseClosures();}
+    private void submitLeaseClosures(){
+        if(closingLeases||retiringLeases.isEmpty())return;
+        List<SharedContentAccess.Lease> closing=new ArrayList<>(retiringLeases);
+        try{worker.execute(()->{try{for(SharedContentAccess.Lease lease:closing)closeLeaseNow(lease);}
+            finally{post(()->{retiringLeaseCount-=closing.size();closingLeases=false;submitLeaseClosures();});}});
+            closingLeases=true;retiringLeases.clear();}
+        catch(RejectedExecutionException error){/* 保留所有权，下轮优先重试；关闭回执归还前不再取得新租约。 */}
+    }
+    private static void closeLeaseNow(SharedContentAccess.Lease lease){try{lease.close();}catch(IOException|RuntimeException e){org.apache.logging.log4j.LogManager.getLogger("Qz-Architect").error("关闭蓝图读取失败",e);}}
     static void tell(String text){if(Minecraft.getMinecraft().thePlayer!=null)Minecraft.getMinecraft().thePlayer.addChatMessage(new ChatComponentText(text));}
 }

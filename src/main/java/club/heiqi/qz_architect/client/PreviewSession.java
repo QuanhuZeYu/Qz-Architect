@@ -1,6 +1,5 @@
 package club.heiqi.qz_architect.client;
 
-import java.io.IOException;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -21,8 +20,8 @@ public final class PreviewSession {
     java.nio.file.Path source;
     club.heiqi.qz_architect.core.library.BlueprintIdentity expectedContent;
     boolean opening;
+    long[] openingAnchor;
     final Map<PreviewPart.Key,PreviewBackend.Mesh> meshes=new LinkedHashMap<>();
-    final Set<PreviewPart.Key> pending=new HashSet<>();
     final Set<PreviewPart.Key> completed=new HashSet<>();
     final Set<String> reportedReasons=new HashSet<>();
     final Set<Long> completedEntities=new HashSet<>();
@@ -46,17 +45,16 @@ public final class PreviewSession {
     long generation;
     boolean closed,active,failed;
     long transformRevision;
-    void transformChanged(){transformRevision++;pending.clear();}
+    void transformChanged(){transformRevision++;}
     PreviewSession(int id,int dimension){this.id=id;this.dimension=dimension;}
     void opened(SharedContentAccess.Lease lease,long[] size,long x,long y,long z){
         this.lease=lease;sx=size[0];sy=size[1];sz=size[2];
-        transform=SpatialTransform.identity(sx,sy,sz).move(x,y,z);status="局部准备中";
+        transform=SpatialTransform.identity(sx,sy,sz).move(x,y,z);openingAnchor=null;status="局部准备中";
     }
     public void completed(long x,long y,long z,boolean value){
         PreviewPart.Key key=new PreviewPart.Key(x,y,z);if(value)completed.add(key);else completed.remove(key);
     }
-    void invalidate(){generation++;meshes.clear();pending.clear();}
-    void release() throws IOException {closed=true;invalidate();if(lease!=null){lease.close();lease=null;}}
+    void invalidate(){generation++;meshes.clear();}
     public double distanceSquared(double x,double y,double z){return distanceSquared(transform,sx,sy,sz,x,y,z);}
     static double distanceSquared(SpatialTransform transform,long sx,long sy,long sz,double x,double y,double z){
         if(transform==null)return 0;
