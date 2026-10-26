@@ -97,6 +97,7 @@ qz_architect.tools.survival_storage=Material storage: planned storage for this i
 qz_architect.tools.survival_build=Material construction: planned consumption of stored materials according to blueprint requirements.
 qz_architect.tools.settings=Settings
 qz_architect.tools.settings_hint=Configure diagnostics and construction efficiency collection.
+qz_architect.tools.settings_sections=Sections
 qz_architect.tools.settings_diagnostics=Diagnostic probes
 qz_architect.tools.settings_debug=Enable debug probes
 qz_architect.tools.settings_debug_hint=Controls developer commands and preview diagnostic messages. Error logs remain enabled.

@@ -5,16 +5,19 @@ import club.heiqi.qz_architect.client.ClientRuntime;
 import club.heiqi.qz_architect.platform.forge.ArchitectDiagnostics;
 import club.heiqi.qz_architect.proxy.ClientProxy;
 import club.heiqi.uilib.ui.host.minecraft.MinecraftSceneScreen;
+import club.heiqi.uilib.ui.reactive.ReadableSignal;
 import club.heiqi.uilib.ui.reactive.Signal;
-import club.heiqi.uilib.ui.scene.control.SceneSwitch;
+import club.heiqi.uilib.ui.scene.control.SceneCommand;
+import club.heiqi.uilib.ui.scene.control.SceneIconButton;
 import club.heiqi.uilib.ui.scene.host.ScenePageContext;
-import club.heiqi.uilib.ui.scene.layout.Size;
 import club.heiqi.uilib.ui.scene.node.SceneNode;
-import club.heiqi.uilib.ui.scene.runtime.NodeBinding;
+import club.heiqi.uilib.ui.settings.SettingsFields;
+import club.heiqi.uilib.ui.settings.SettingsTemplate;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.GuiScreen;
 
-/** 配置草稿归页面；保存独立于世界与页面，回执只能更新仍在前台的同一页。 */
+/** 配置草稿归页面；保存独立于世界与页面，回执只能更新仍在前台的同一页。
+ * 页面外壳采用 UILib 文档式设置模板，正文与操作沿宿主视口排布，不套固定尺寸模态卡。 */
 public final class DiagnosticsPage {
     private DiagnosticsPage() {}
     static void open(ClientRuntime client) {
@@ -52,29 +55,46 @@ public final class DiagnosticsPage {
                     debug.set(ArchitectDiagnostics.debugEnabled());efficiency.set(ArchitectDiagnostics.efficiencyEnabled());
                 }
             });
-            PanelStyle ui=new PanelStyle(page);SceneNode panel=PanelStyle.full(PanelStyle.column());ui.surface(panel);
-            ui.header(panel,"settings","settings_hint",this::leave);
-            SceneNode body=ui.scroll(panel),diagnostics=ui.card(body);ui.heading(diagnostics,"settings_diagnostics");
-            toggle(page,ui,diagnostics,debug,"settings_debug","settings_debug_hint");
-            toggle(page,ui,diagnostics,efficiency,"settings_efficiency","settings_efficiency_hint");
-            ui.label(body,"settings_persistence",true);ui.label(body,"settings_draft_hint",true);
-            SceneNode footer=ui.footer(panel);
-            ui.text(footer,() -> client.diagnosticsSaving().get()?ToolText.trackedText("settings_saving"):
-                message.get().isEmpty()?"":ToolText.trackedText(message.get(),problem),false);
-            SceneNode actions=ui.actions(footer);
-            ui.button(actions,() -> ToolText.trackedText("settings_defaults"),PanelStyle.ActionStyle.STANDARD,this::defaults)
-                .bind(NodeBinding.value(this::editable,SceneNode::enabled));
-            ui.button(actions,() -> ToolText.trackedText("cancel"),PanelStyle.ActionStyle.STANDARD,this::leave);
-            ui.button(actions,() -> ToolText.trackedText(client.diagnosticsSaving().get()?"settings_saving":"settings_save"),PanelStyle.ActionStyle.PRIMARY,this::save)
-                .bind(NodeBinding.value(this::editable,SceneNode::enabled));
-            page.mountOwned(PanelStyle.frame(page,panel,true,94,48).onEscape(() -> {leave();return true;}));
+            SettingsTemplate template=new SettingsTemplate(() -> ToolText.trackedText("settings"))
+                .description(() -> ToolText.trackedText("settings_hint"))
+                .labels(() -> ToolText.trackedText("close"),() -> ToolText.trackedText("settings_sections"))
+                .section("diagnostics",() -> ToolText.trackedText("settings_diagnostics"),
+                    () -> ToolText.trackedText("settings_draft_hint"),SceneIconButton.Symbol.SLIDERS,this::diagnostics)
+                .feedback(this::feedback)
+                .action(() -> ToolText.trackedText("settings_defaults"),SceneCommand.of(this::editable,this::defaults),false)
+                .action(() -> ToolText.trackedText("cancel"),SceneCommand.of(this::editable,this::leave),false)
+                .action(saveLabel(),SceneCommand.of(this::editable,this::save),true)
+                .onClose(this::leave);
+            page.mountOwned(template.create(page));
         }
-        private void toggle(ScenePageContext page,PanelStyle ui,SceneNode parent,Signal<Boolean> value,String key,String hint) {
-            SceneNode row=PanelStyle.row(10).padding(6);parent.add(row);
-            SceneNode description=PanelStyle.cell(row);ui.label(description,key,false);ui.label(description,hint,true);
-            row.add(SceneSwitch.create(page,value,() -> ToolText.trackedText(key),page.theme(),next -> {
-                if(editable()){edited=true;value.set(next);message.set("");}
-            },false).size(Size.natural(),Size.natural()).bind(NodeBinding.value(this::editable,SceneNode::enabled)));
+        /** 开关仍是正式字段行；持久化说明作为分类正文，草稿语义由分类说明承担。 */
+        private SceneNode diagnostics(ScenePageContext page) {
+            SettingsFields fields=new SettingsFields(page);
+            SceneNode content=PanelStyle.column().gap(PanelStyle.em(page));
+            content.add(fields.toggle(() -> ToolText.trackedText("settings_debug"),() -> ToolText.trackedText("settings_debug_hint"),
+                debug,next -> edit(debug,next),this::editable,() -> ""));
+            content.add(fields.toggle(() -> ToolText.trackedText("settings_efficiency"),() -> ToolText.trackedText("settings_efficiency_hint"),
+                efficiency,next -> edit(efficiency,next),this::editable,() -> ""));
+            new PanelStyle(page).label(content,"settings_persistence",true);
+            return content;
+        }
+        private SceneNode feedback(ScenePageContext page) {
+            SceneNode status=PanelStyle.column();
+            new PanelStyle(page).text(status,status(),true);
+            return status;
+        }
+        private ReadableSignal<String> saveLabel(){
+            return () -> ToolText.trackedText(client.diagnosticsSaving().get()?"settings_saving":"settings_save");
+        }
+        private ReadableSignal<String> status(){
+            return () -> {
+                if(client.diagnosticsSaving().get())return ToolText.trackedText("settings_saving");
+                String current=message.get();
+                return current.isEmpty()?"":ToolText.trackedText(current,problem);
+            };
+        }
+        private void edit(Signal<Boolean> value,boolean next){
+            if(editable()){edited=true;value.set(next);message.set("");}
         }
         private boolean current(){
             GuiScreen active=Minecraft.getMinecraft().currentScreen;

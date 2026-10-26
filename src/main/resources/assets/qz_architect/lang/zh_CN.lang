@@ -97,6 +97,7 @@ qz_architect.tools.survival_storage=材料储存：规划用于存放本实例�
 qz_architect.tools.survival_build=材料建造：规划按蓝图需求消耗储存材料。
 qz_architect.tools.settings=配置
 qz_architect.tools.settings_hint=配置诊断与建造效率采集。
+qz_architect.tools.settings_sections=设置分类
 qz_architect.tools.settings_diagnostics=诊断探针
 qz_architect.tools.settings_debug=开启 debug 探针
 qz_architect.tools.settings_debug_hint=控制开发命令与预览诊断消息，错误日志始终保留。
