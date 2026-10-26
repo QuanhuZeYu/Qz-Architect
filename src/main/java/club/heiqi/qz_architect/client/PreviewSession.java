@@ -28,14 +28,18 @@ public final class PreviewSession {
     final Set<PreviewPart.Key> completionReady=new HashSet<>(),completionFailed=new HashSet<>();
     final Map<PreviewPart.Key,java.util.List<club.heiqi.qz_architect.core.instance.PreviewCompletions.Row>> completionRows=new LinkedHashMap<>();
     java.util.UUID instance,round;long resultRevision=-1;
-    java.util.List<PreviewPart.Key> demanded=java.util.Collections.emptyList();
-    SpatialTransform demandTransform;double demandX,demandY,demandZ;float demandYaw,demandPitch;
+    // 全图按层顺序准备；相机移动不改变需求，也不淘汰已经生成的结构。
+    private long nextX,nextY,nextZ;
+    PreviewPart.Key nextPart(){
+        return nextY<partCount(sy)?new PreviewPart.Key(nextX,nextY,nextZ):null;
+    }
+    void partRequested(){
+        if(++nextX>=partCount(sx)){nextX=0;if(++nextZ>=partCount(sz)){nextZ=0;nextY++;}}
+    }
+    private static long partCount(long size){return (size-1)/PreviewPart.EDGE+1;}
     void replaceCompleted(PreviewPart.Key part,java.util.List<club.heiqi.qz_architect.core.instance.PreviewCompletions.Row> rows){
         completionRows.put(part,new java.util.ArrayList<>(rows));rebuildCompletions();
         completionReady.add(part);
-    }
-    void retainCompletions(Set<PreviewPart.Key> keys){
-        if(completionRows.keySet().retainAll(keys))rebuildCompletions();completionReady.retainAll(keys);completionFailed.retainAll(keys);
     }
     private void rebuildCompletions(){completed.clear();completedEntities.clear();for(java.util.List<club.heiqi.qz_architect.core.instance.PreviewCompletions.Row> rows:completionRows.values())for(club.heiqi.qz_architect.core.instance.PreviewCompletions.Row row:rows)if(row.body)completed.add(new PreviewPart.Key(row.x,row.y,row.z));else completedEntities.add(row.entity);}
     void completionFacts(java.util.UUID nextRound,long revision){
@@ -54,7 +58,7 @@ public final class PreviewSession {
     public void completed(long x,long y,long z,boolean value){
         PreviewPart.Key key=new PreviewPart.Key(x,y,z);if(value)completed.add(key);else completed.remove(key);
     }
-    void invalidate(){generation++;meshes.clear();}
+    void invalidate(){generation++;meshes.clear();nextX=nextY=nextZ=0;}
     public double distanceSquared(double x,double y,double z){return distanceSquared(transform,sx,sy,sz,x,y,z);}
     static double distanceSquared(SpatialTransform transform,long sx,long sy,long sz,double x,double y,double z){
         if(transform==null)return 0;

@@ -1,0 +1,104 @@
+package club.heiqi.qz_architect.client.appearance;
+
+import java.io.IOException;
+import java.util.LinkedHashMap;
+import java.util.Map;
+import club.heiqi.qz_architect.core.content.SemanticValue;
+
+/** 只扫描未压缩 NBT 根 compound 的外观标量；未知内容跳过，不构造 NBT 树或按声明长度分配数组。
+ * 长度始终先与实际剩余输入比较，容器嵌套有界；保留字符串最多 64 个字符，其他字符串仍校验 modified UTF。
+ * 解析量受实际输入字节约束，保存字段数量受调用方白名单约束，不接触平台注册表、Block 或图形线程。 */
+final class SourceAppearanceFields {
+    private static final int MAX_DEPTH=64;
+    private static final int MAX_TEXT=64;
+    private static final int[] MIN_PAYLOAD={0,1,2,4,8,4,8,4,2,5,1,4};
+    private final byte[] input;
+    private int position;
+    private SourceAppearanceFields(byte[] input){this.input=input;}
+
+    static SemanticValue read(byte[] input,String expected,String[] bytes,String[] ints,String[] floats)throws IOException{
+        SourceAppearanceFields reader=new SourceAppearanceFields(input);
+        if(reader.u8()!=10)throw reader.invalid("外观 NBT 根标签不是 compound");
+        reader.utf(false);
+        Map<String,SemanticValue> fields=new LinkedHashMap<>();
+        while(true){
+            int type=reader.u8();if(type==0)break;
+            reader.type(type);
+            String key=reader.utf(true);
+            boolean id="id".equals(key),byteField=contains(bytes,key),intField=contains(ints,key),floatField=contains(floats,key);
+            // 与 NBT compound 一致：同名后项覆盖前项，错误类型的后项也不能保留前项标量。
+            if(id||byteField||intField||floatField)fields.remove(key);
+            if(id&&type==8){String value=reader.utf(true);if(value!=null)fields.put(key,SemanticValue.text(value));}
+            else if(byteField&&type==1)fields.put(key,SemanticValue.byteValue((byte)reader.u8()));
+            else if(intField&&type==3)fields.put(key,SemanticValue.intValue(reader.i32()));
+            else if(floatField&&type==5)fields.put(key,SemanticValue.floatBits(reader.i32()));
+            else reader.skip(type,1);
+        }
+        if(reader.position!=input.length)throw reader.invalid("外观 NBT 根 compound 有尾随字节");
+        SemanticValue id=fields.get("id");
+        if(id==null||!expected.equals(id.text()))return null;
+        SemanticValue.Property[] output=new SemanticValue.Property[fields.size()];int cursor=0;
+        for(Map.Entry<String,SemanticValue> field:fields.entrySet())output[cursor++]=SemanticValue.property(field.getKey(),field.getValue());
+        return SemanticValue.properties(output);
+    }
+    private static boolean contains(String[] names,String key){for(String name:names)if(name.equals(key))return true;return false;}
+    private IOException invalid(String reason){return new IOException(reason+"（输入偏移 "+position+"）");}
+    private void require(long count)throws IOException{
+        if(count<0||count>(long)input.length-position)throw invalid("外观 NBT 长度超过实际剩余输入");
+    }
+    private int u8()throws IOException{require(1);return input[position++]&255;}
+    private int u16()throws IOException{return (u8()<<8)|u8();}
+    private int i32()throws IOException{return (u8()<<24)|(u8()<<16)|(u8()<<8)|u8();}
+    private int length()throws IOException{int count=i32();if(count<0)throw invalid("外观 NBT 长度为负数");return count;}
+    private void advance(long count)throws IOException{require(count);position+=(int)count;}
+    private void type(int type)throws IOException{if(type<1||type>11)throw invalid("外观 NBT 标签类型不属于 1.7.10 的 0..11");}
+
+    /** 按 DataInput modified UTF 的字节规则逐字符校验，不按声明长度创建 char 数组。 */
+    private String utf(boolean retain)throws IOException{
+        int count=u16();require(count);int end=position+count;
+        StringBuilder text=retain?new StringBuilder():null;boolean overflow=false;
+        while(position<end){
+            int first=input[position++]&255;int value;
+            if(first<128)value=first;
+            else if((first&224)==192){
+                if(end-position<1)throw invalid("外观 NBT modified UTF 双字节字符被截断");
+                int next=input[position++]&255;
+                if((next&192)!=128)throw invalid("外观 NBT modified UTF 后续字节无效");
+                value=((first&31)<<6)|(next&63);
+            }else if((first&240)==224){
+                if(end-position<2)throw invalid("外观 NBT modified UTF 三字节字符被截断");
+                int second=input[position++]&255,third=input[position++]&255;
+                if((second&192)!=128||(third&192)!=128)throw invalid("外观 NBT modified UTF 后续字节无效");
+                value=((first&15)<<12)|((second&63)<<6)|(third&63);
+            }else throw invalid("外观 NBT modified UTF 首字节无效");
+            if(retain&&!overflow){if(text.length()<MAX_TEXT)text.append((char)value);else overflow=true;}
+        }
+        return retain&&!overflow?text.toString():null;
+    }
+    private void skip(int type,int depth)throws IOException{
+        if(depth>MAX_DEPTH)throw invalid("外观 NBT 嵌套深度超过上限");
+        type(type);
+        switch(type){
+            case 1: advance(1);return;
+            case 2: advance(2);return;
+            case 3: case 5: advance(4);return;
+            case 4: case 6: advance(8);return;
+            case 7: advance(length());return;
+            case 8: utf(false);return;
+            case 9:{
+                int child=u8(),count=length();
+                if(child==0){if(count!=0)throw invalid("外观 NBT 非空 list 不能使用 END 元素类型");return;}
+                type(child);
+                require((long)count*MIN_PAYLOAD[child]);
+                // 固定宽度数值序列直接跳过；变长容器按实际字节推进，不为元素创建对象。
+                if(child>=1&&child<=6){advance((long)count*MIN_PAYLOAD[child]);return;}
+                for(int i=0;i<count;i++)skip(child,depth+1);
+                return;
+            }
+            case 10:
+                while(true){int child=u8();if(child==0)return;type(child);utf(false);skip(child,depth+1);}
+            case 11: advance((long)length()*4);return;
+            default: throw invalid("外观 NBT 不支持的标签类型");
+        }
+    }
+}

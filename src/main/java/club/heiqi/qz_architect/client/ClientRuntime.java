@@ -4,8 +4,6 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
-import java.util.Comparator;
-import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -103,6 +101,10 @@ public final class ClientRuntime {
     private final IResourceManagerReloadListener reload=manager->returned.add(()->{
         resourceRevision.set(resourceRevision.get()+1);for(PreviewSession preview:sessions.values())preview.invalidate();
     });
+    /** stitch 完成后再淘汰旧 UV；资源 reload 的通知可能早于图集重排。 */
+    @SubscribeEvent public void texturesStitched(net.minecraftforge.client.event.TextureStitchEvent.Post event){
+        if(event.map.getTextureType()==0)for(PreviewSession preview:sessions.values())preview.invalidate();
+    }
     public club.heiqi.uilib.ui.reactive.ReadableSignal<Integer> resourcesRevision(){return resourceRevision;}
     public club.heiqi.uilib.ui.reactive.ReadableSignal<Integer> previewRevision(){return previewRevision;}
     public String previewProblem(java.util.UUID instance){
@@ -136,6 +138,7 @@ public final class ClientRuntime {
     private long budgetNanos=2_000_000;
     public final Path imports;
     public ClientRuntime(Path directory) throws IOException {
+        club.heiqi.qz_architect.client.appearance.VanillaBlockAppearance.installTextures();
         uiDomain.execute(()->{resourceRevision=uiDomain.signal(0);previewRevision=uiDomain.signal(0);});
         Files.createDirectories(directory);imports=directory.resolve("qz-architect/imports");Files.createDirectories(imports);
         content=new SharedContentAccess(directory.resolve("qz-architect/cards"));
@@ -223,17 +226,6 @@ public final class ClientRuntime {
         if(System.nanoTime()>=deadline)return;
         List<PreviewSession> list=new ArrayList<>(sessions.values());
         if(!list.isEmpty())java.util.Collections.rotate(list,-Math.floorMod(roundRobin++,list.size()));
-        // 需求发现最多消费剩余预算的一半，持续移动或多用途不能饿死已经就绪的外观生成。
-        long now=System.nanoTime(),demandDeadline=now+Math.max(0,(deadline-now)/2);
-        for(PreviewSession s:list){
-            if(System.nanoTime()>=demandDeadline)break;
-            if(!s.active||s.failed||s.lease==null||!s.lease.valid())continue;
-            List<PreviewPart.Key> demand=demand(s,mc.renderViewEntity==null?mc.thePlayer:mc.renderViewEntity,demandDeadline);
-            if(demand==null)break;
-            s.demanded=demand;s.retainCompletions(new HashSet<>(demand));
-            s.meshes.keySet().retainAll(new HashSet<>(demand));
-        }
-        preparation.discardObsolete();
         fillPreparation(list,deadline);
         preparation.advance(deadline,()->fillPreparation(list,deadline));
     }
@@ -245,40 +237,11 @@ public final class ClientRuntime {
             for(PreviewSession s:list){
                 if(!preparation.hasRoom()||System.nanoTime()>=deadline)break;
                 if(!s.active||s.failed||s.lease==null||!s.lease.valid())continue;
-                for(PreviewPart.Key key:s.demanded)if(!s.meshes.containsKey(key)&&preparation.request(s,key)){added=true;break;}
+                PreviewPart.Key key=s.nextPart();
+                if(key!=null&&preparation.request(s,key)){s.partRequested();added=true;}
             }
         }while(added&&preparation.hasRoom()&&System.nanoTime()<deadline);
         preparation.dispatch();
-    }
-    private List<PreviewPart.Key> demand(PreviewSession s,EntityLivingBase eye,long deadline){
-        if(s.demandTransform==s.transform&&s.demandX==eye.posX&&s.demandY==eye.posY&&s.demandZ==eye.posZ&&s.demandYaw==eye.rotationYaw&&s.demandPitch==eye.rotationPitch)return s.demanded;
-        long[] local=s.transform.inverseCell((long)Math.floor(eye.posX),(long)Math.floor(eye.posY),(long)Math.floor(eye.posZ));
-        long px=Math.min((s.sx-1)/PreviewPart.EDGE,Math.max(0,Math.floorDiv(local[0],PreviewPart.EDGE)));
-        long py=Math.min((s.sy-1)/PreviewPart.EDGE,Math.max(0,Math.floorDiv(local[1],PreviewPart.EDGE)));
-        long pz=Math.min((s.sz-1)/PreviewPart.EDGE,Math.max(0,Math.floorDiv(local[2],PreviewPart.EDGE)));
-        List<ScoredPart> candidates=new ArrayList<>();
-        net.minecraft.util.Vec3 look=eye.getLook(1);
-        // 小邻域不断跟随相机；有界驻留，准备优先相机附近与面朝方向。
-        for(long x=Math.max(0,px-3);x<=Math.min((s.sx-1)/PreviewPart.EDGE,px+3);x++)
-            for(long y=Math.max(0,py-3);y<=Math.min((s.sy-1)/PreviewPart.EDGE,py+3);y++)
-                for(long z=Math.max(0,pz-3);z<=Math.min((s.sz-1)/PreviewPart.EDGE,pz+3);z++){
-                    if(System.nanoTime()>=deadline)return null;
-                    PreviewPart.Key key=new PreviewPart.Key(x,y,z);
-                    double[] center=s.transform.point(x*PreviewPart.EDGE+2,y*PreviewPart.EDGE+2,z*PreviewPart.EDGE+2);
-                    double dx=center[0]-eye.posX,dy=center[1]-eye.posY,dz=center[2]-eye.posZ;
-                    double score=dx*dx+dy*dy+dz*dz+(dx*look.xCoord+dy*look.yCoord+dz*look.zCoord<0?4096:0);
-                    candidates.add(new ScoredPart(key,score));
-                }
-        candidates.sort(Comparator.comparingDouble(part->part.score));
-        List<PreviewPart.Key> keys=new ArrayList<>();
-        for(int i=0;i<Math.min(128,candidates.size());i++)keys.add(candidates.get(i).key);
-        if(System.nanoTime()>=deadline)return null;
-        s.demandTransform=s.transform;s.demandX=eye.posX;s.demandY=eye.posY;s.demandZ=eye.posZ;s.demandYaw=eye.rotationYaw;s.demandPitch=eye.rotationPitch;
-        return keys;
-    }
-    private static final class ScoredPart {
-        final PreviewPart.Key key;final double score;
-        ScoredPart(PreviewPart.Key key,double score){this.key=key;this.score=score;}
     }
     @SubscribeEvent public void render(RenderWorldLastEvent event){
         EntityLivingBase eye=Minecraft.getMinecraft().renderViewEntity;if(eye==null)return;

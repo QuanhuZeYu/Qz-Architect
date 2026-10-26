@@ -12,11 +12,20 @@ public final class PreviewPart {
     public final Key key;
     public final List<Cell> cells;
     public final Map<Key, ContentRecord> neighbors;
+    /** 仅保留模型所需的小型外观字段，不让共享缓存持有完整 TileEntity NBT。 */
+    public final Map<Key, club.heiqi.qz_architect.core.content.SemanticValue> appearanceData;
+    public final Map<Key,String> appearanceProblems;
     public static final int MAX_ENTITIES=64;
     public final List<EntityMark> entities;
     public final String entityReason;
     PreviewPart(Key key,List<Cell> cells,Map<Key,ContentRecord> neighbors,List<EntityMark> entities,String reason){
+        this(key,cells,neighbors,entities,reason,Collections.emptyMap(),Collections.emptyMap());
+    }
+    PreviewPart(Key key,List<Cell> cells,Map<Key,ContentRecord> neighbors,List<EntityMark> entities,String reason,
+        Map<Key,club.heiqi.qz_architect.core.content.SemanticValue> appearanceData,Map<Key,String> appearanceProblems){
         this.key=key;this.cells=Collections.unmodifiableList(cells);this.neighbors=Collections.unmodifiableMap(neighbors);
+        this.appearanceData=Collections.unmodifiableMap(appearanceData);
+        this.appearanceProblems=Collections.unmodifiableMap(appearanceProblems);
         this.entities=Collections.unmodifiableList(new java.util.ArrayList<>(entities));this.entityReason=reason;
     }
     /** 每个标记只保留固定数值及最多256字符的物品身份，不持有实体记录、raw或UUID字符串。

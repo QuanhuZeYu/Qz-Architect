@@ -58,7 +58,10 @@ final class PreviewPreparation {
             }
         }); }
         catch (RejectedExecutionException error) {
-            for (Ticket ticket : submitted) { ticket.cancelled = true; tickets.remove(ticket); }
+            for (Ticket ticket : submitted) {
+                boolean current = ticket.current(); ticket.cancelled = true; tickets.remove(ticket);
+                if (current) failed.accept(ticket.session, "预览准备队列已满，请重试");
+            }
         }
     }
 
@@ -132,7 +135,7 @@ final class PreviewPreparation {
         }
         boolean current() {
             return !cancelled && !session.closed && session.active && !session.failed
-                && generation == session.generation && lease == session.lease && lease.valid() && session.demanded.contains(key);
+                && generation == session.generation && lease == session.lease && lease.valid();
         }
     }
 }

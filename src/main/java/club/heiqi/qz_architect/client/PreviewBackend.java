@@ -1,36 +1,30 @@
 package club.heiqi.qz_architect.client;
 
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
-import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
-import net.minecraft.block.Block;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.renderer.texture.TextureMap;
-import net.minecraft.util.IIcon;
 import org.lwjgl.opengl.GL11;
 import org.lwjgl.opengl.GL13;
 import org.lwjgl.opengl.GL14;
 import org.lwjgl.opengl.GL20;
-import club.heiqi.qz_architect.content.vanilla.VanillaContracts;
-import club.heiqi.qz_architect.core.content.ContentRecord;
 import club.heiqi.qz_architect.core.space.SpatialTransform;
 
 /** CPU外观指令由本仓回放；不进入原版RenderBlocks/TESR/Entity或Tessellator生命周期。 */
 public final class PreviewBackend {
-    private final Set<String> full=new HashSet<>(Arrays.asList(VanillaContracts.FULL_BLOCKS));
-    private final club.heiqi.qz_architect.client.appearance.VanillaAppearance appearance=new club.heiqi.qz_architect.client.appearance.VanillaAppearance();
+    private final club.heiqi.qz_architect.client.appearance.VanillaBlockAppearance appearance=new club.heiqi.qz_architect.client.appearance.VanillaBlockAppearance();
     private final StateScope state=new StateScope();
     private final List<DrawFace> commands=new ArrayList<>();
-    private static final int[][] STEP={{0,-1,0},{0,1,0},{0,0,-1},{0,0,1},{-1,0,0},{1,0,0}};
-    private static final int[][] VERTICES={{0,0,1,1,0,1,1,0,0,0,0,0},{0,1,0,1,1,0,1,1,1,0,1,1},
-        {1,0,0,1,1,0,0,1,0,0,0,0},{0,0,1,0,1,1,1,1,1,1,0,1},
-        {0,0,0,0,1,0,0,1,1,0,0,1},{1,0,1,1,1,1,1,1,0,1,0,0}};
+    private static final int[][] VERTICES={{0,0,0,1,0,0,1,0,1,0,0,1},
+        {0,1,1,1,1,1,1,1,0,0,1,0},
+        {0,0,0,0,1,0,1,1,0,1,0,0},
+        {1,0,1,1,1,1,0,1,1,0,0,1},
+        {0,0,1,0,1,1,0,1,0,0,0,0},
+        {1,0,0,1,1,0,1,1,1,1,0,1}};
     public Builder begin(PreviewPart part,PreviewSession session){return new Builder(part,session);}
     /** 客户端每cell让出；单cell材质解析不可抢占，预算是协作式截止而不是硬实时。 */
     public final class Builder {
@@ -56,27 +50,6 @@ public final class PreviewBackend {
             if(part.entityReason!=null)reasons.put("entity-limit",part.entityReason);
             return new Mesh(faces,reasons);
         }
-        /** 仅落在格位边界的面可被明确完整不透明邻体遮蔽，盒体缩进面不受影响。 */
-        private boolean covered(PreviewPart.Cell cell,double[] vertices){
-            for(int axis=0;axis<3;axis++)for(int edge=0;edge<=1;edge++){
-                boolean boundary=true;for(int i=0;i<4;i++)if(vertices[i*3+axis]!=edge)boundary=false;
-                if(boundary){int dx=axis==0?(edge==0?-1:1):0,dy=axis==1?(edge==0?-1:1):0,dz=axis==2?(edge==0?-1:1):0;
-                    if(opaque(part.neighbors.get(new PreviewPart.Key(cell.x+dx,cell.y+dy,cell.z+dz))))return true;
-                }
-            }return false;
-        }
-        private void shaped(PreviewPart.Cell cell,club.heiqi.qz_architect.client.appearance.VanillaAppearance.Model model){
-            Block block=Block.getBlockFromName(model.texture);
-            for(club.heiqi.qz_architect.client.appearance.VanillaAppearance.Box box:model.boxes)for(int side=0;side<6;side++){
-                IIcon icon=block==null?null:block.getIcon(side,0);
-                if(icon==null)reasons.put(cell.record.contract,"当前资源未提供简化外观材质");
-                double[] vertices=box.face(side,model.facing);
-                if(session.mode==PreviewSession.Mode.TERRAIN&&covered(cell,vertices))continue;
-                for(int i=0;i<4;i++){vertices[i*3]+=cell.x;vertices[i*3+1]+=cell.y;vertices[i*3+2]+=cell.z;}
-                float[] uv=icon==null?null:new float[]{icon.getMinU(),icon.getMaxV(),icon.getMinU(),icon.getMinV(),icon.getMaxU(),icon.getMinV(),icon.getMaxU(),icon.getMaxV()};
-                faces.add(new Face(vertices,uv,icon==null,new PreviewPart.Key(cell.x,cell.y,cell.z),null));
-            }
-        }
         private void entity(PreviewPart.EntityMark entity){
             String key=entity.droppedItem?(entity.item==null?"item-unknown":"minecraft:item"):"entity-unknown";
             reasons.put(key,club.heiqi.qz_architect.client.appearance.EntityAppearance.reason(entity));
@@ -84,32 +57,43 @@ public final class PreviewBackend {
             for(int side=0;side<12;side++)faces.add(new Face(club.heiqi.qz_architect.client.appearance.EntityAppearance.face(entity,side),null,true,null,entity.id));
         }
         private void cell(PreviewPart.Cell cell){
-            ContentRecord record=cell.record;
-            if("minecraft:air".equals(record.contract))return;
-            club.heiqi.qz_architect.client.appearance.VanillaAppearance.Model model=appearance.model(record);
-            if(model!=null) {
-                if(model.reason!=null)reasons.put(record.contract,model.reason);
-                if(!model.boxes.isEmpty()) { shaped(cell,model);return; }
+            PreviewPart.Key key=new PreviewPart.Key(cell.x,cell.y,cell.z);
+            String problem=part.appearanceProblems.get(key);
+            club.heiqi.qz_architect.client.appearance.AppearanceMesh model=null;
+            if(problem==null)try{
+                model=appearance.compile(part,cell,session.mode==PreviewSession.Mode.TERRAIN);
+            }catch(RuntimeException|LinkageError error){
+                // 外观提供者失败必须暴露上下文，同时隔离单格，不能停止整个蓝图。
+                org.apache.logging.log4j.LogManager.getLogger("Qz-Architect").error(
+                    "预览单格外观失败 session="+session.id+" cell="+key+" contract="+cell.record.contract,error);
+                problem="单格外观解释失败，详情见日志";
             }
-            boolean known=record.ref.partition.equals(ContentRecord.ENTRY)&&full.contains(record.contract);
-            Block block=known?Block.getBlockFromName(record.contract):null;
-            if(block==null)known=false;
-            if(!known&&model==null)reasons.put(record.contract,"尚无该契约的外观解释");
-            for(int side=0;side<6;side++){
-                int[] d=STEP[side];ContentRecord neighbor=part.neighbors.get(new PreviewPart.Key(cell.x+d[0],cell.y+d[1],cell.z+d[2]));
-                // 只有明确支持的不透明完整体覆盖面；未知内容/玻璃不能冒充遮蔽体。
-                if(session.mode==PreviewSession.Mode.TERRAIN&&known&&opaque(neighbor))continue;
-                IIcon icon=known?block.getIcon(side,0):null;
-                if(known&&icon==null)reasons.put(record.contract,"当前资源未提供面材质");
-                double[] vertices=new double[12];for(int i=0;i<4;i++){
-                    vertices[i*3]=cell.x+VERTICES[side][i*3];vertices[i*3+1]=cell.y+VERTICES[side][i*3+1];vertices[i*3+2]=cell.z+VERTICES[side][i*3+2];}
-                float[] uv=icon==null?null:new float[]{icon.getMinU(),icon.getMaxV(),icon.getMinU(),icon.getMinV(),icon.getMaxU(),icon.getMinV(),icon.getMaxU(),icon.getMaxV()};
-                faces.add(new Face(vertices,uv,icon==null,new PreviewPart.Key(cell.x,cell.y,cell.z),null));
+            if(model==null){
+                reasons.put(cell.record.contract,problem==null?"尚无该内容状态的外观解释":problem);
+                for(int side=0;side<6;side++){
+                    double[] vertices=new double[12];
+                    for(int i=0;i<4;i++){
+                        vertices[i*3]=cell.x+VERTICES[side][i*3];
+                        vertices[i*3+1]=cell.y+VERTICES[side][i*3+1];
+                        vertices[i*3+2]=cell.z+VERTICES[side][i*3+2];
+                    }
+                    faces.add(new Face(vertices,null,true,key,null));
+                }
+                return;
+            }
+            for(int first=0;first<model.getVertexCount();first+=4){
+                double[] vertices=new double[12];float[] uv=new float[8],colors=new float[16];
+                for(int i=0;i<4;i++){
+                    vertices[i*3]=cell.x+model.get(first+i,0);
+                    vertices[i*3+1]=cell.y+model.get(first+i,1);
+                    vertices[i*3+2]=cell.z+model.get(first+i,2);
+                    uv[i*2]=model.get(first+i,3);uv[i*2+1]=model.get(first+i,4);
+                    for(int c=0;c<4;c++)colors[i*4+c]=model.get(first+i,5+c);
+                }
+                faces.add(new Face(vertices,uv,colors,key,null));
             }
         }
     }
-    private boolean opaque(ContentRecord record){return record!=null&&record.ref.partition.equals(ContentRecord.ENTRY)
-        &&full.contains(record.contract)&&!record.contract.equals("minecraft:air")&&!record.contract.equals("minecraft:glass");}
     public void render(Collection<PreviewSession> sessions,double cx,double cy,double cz){
         commands.clear();
         try{
@@ -132,7 +116,9 @@ public final class PreviewBackend {
                 GL11.glEnable(GL11.GL_DEPTH_TEST);GL11.glDepthFunc(GL11.GL_LEQUAL);GL11.glDepthMask(false);
                 GL11.glEnable(GL11.GL_BLEND);GL14.glBlendEquation(GL14.GL_FUNC_ADD);
                 GL14.glBlendFuncSeparate(GL11.GL_SRC_ALPHA,GL11.GL_ONE_MINUS_SRC_ALPHA,GL11.GL_ONE,GL11.GL_ONE_MINUS_SRC_ALPHA);
-                GL11.glDisable(GL11.GL_LIGHTING);GL11.glDisable(GL11.GL_CULL_FACE);GL11.glDisable(GL11.GL_ALPHA_TEST);
+                GL11.glDisable(GL11.GL_LIGHTING);GL11.glEnable(GL11.GL_CULL_FACE);
+                GL11.glCullFace(GL11.GL_BACK);GL11.glFrontFace(GL11.GL_CCW);
+                GL11.glEnable(GL11.GL_ALPHA_TEST);GL11.glAlphaFunc(GL11.GL_GREATER,0);
                 // 只取得平台注册纹理；几何绘制始终由自身backend执行。
                 Minecraft.getMinecraft().getTextureManager().bindTexture(TextureMap.locationBlocksTexture);
                 boolean begun=false,placeholder=false;
@@ -145,8 +131,13 @@ public final class PreviewBackend {
                             GL11.glBegin(GL11.GL_QUADS);begun=true;
                         }
                         if(placeholder)GL11.glColor4f(1,.15f,.7f,draw.alpha);else GL11.glColor4f(1,1,1,draw.alpha);
-                        for(int i=0;i<4;i++){
-                            if(!placeholder)GL11.glTexCoord2f(draw.face.uv[i*2],draw.face.uv[i*2+1]);
+                        for(int vertex=0;vertex<4;vertex++){
+                            int i=draw.reversed?3-vertex:vertex;
+                            if(!placeholder){
+                                float[] color=draw.face.colors;
+                                GL11.glColor4f(color[i*4],color[i*4+1],color[i*4+2],color[i*4+3]*draw.alpha);
+                                GL11.glTexCoord2f(draw.face.uv[i*2],draw.face.uv[i*2+1]);
+                            }
                             GL11.glVertex3d(draw.vertices[i*3]-cx,draw.vertices[i*3+1]-cy,draw.vertices[i*3+2]-cz);
                         }
                     }
@@ -213,22 +204,33 @@ public final class PreviewBackend {
         Mesh(List<Face> faces,Map<String,String> reasons){this.faces=faces;this.reasons=Collections.unmodifiableMap(reasons);}
         void world(SpatialTransform transform){
             if(worldTransform==transform)return;
+            // 双面模型各提交一份正反面；背面剔除避免重复混合，镜像时同步反转绕序。
+            int[] basis=transform.basis();int parity=1;
+            for(int i=0;i<3;i++){
+                if(basis[i]<0)parity=-parity;
+                for(int j=i+1;j<3;j++)if(Math.abs(basis[i])>Math.abs(basis[j]))parity=-parity;
+            }
             if(worldFaces.isEmpty())for(Face face:faces)worldFaces.add(new DrawFace(face));
             for(DrawFace draw:worldFaces){double x=0,y=0,z=0;
                 for(int i=0;i<4;i++){double[] p=transform.point(draw.face.vertices[i*3],draw.face.vertices[i*3+1],draw.face.vertices[i*3+2]);
                     draw.vertices[i*3]=p[0];draw.vertices[i*3+1]=p[1];draw.vertices[i*3+2]=p[2];x+=p[0];y+=p[1];z+=p[2];}
-                draw.cx=x*.25;draw.cy=y*.25;draw.cz=z*.25;
+                draw.cx=x*.25;draw.cy=y*.25;draw.cz=z*.25;draw.reversed=parity<0;
             }
             worldTransform=transform;
         }
     }
     private static final class Face {
-        final double[] vertices;final float[] uv;final boolean placeholder;final PreviewPart.Key cell;final Long entity;
-        Face(double[] vertices,float[] uv,boolean placeholder,PreviewPart.Key cell,Long entity){this.vertices=vertices;this.uv=uv;this.placeholder=placeholder;this.cell=cell;this.entity=entity;}
+        final double[] vertices;final float[] uv,colors;final boolean placeholder;final PreviewPart.Key cell;final Long entity;
+        Face(double[] vertices,float[] uv,boolean placeholder,PreviewPart.Key cell,Long entity){
+            this.vertices=vertices;this.uv=uv;this.colors=null;this.placeholder=placeholder;this.cell=cell;this.entity=entity;
+        }
+        Face(double[] vertices,float[] uv,float[] colors,PreviewPart.Key cell,Long entity){
+            this.vertices=vertices;this.uv=uv;this.colors=colors;this.placeholder=false;this.cell=cell;this.entity=entity;
+        }
     }
     private static final class DrawFace {
         final double[] vertices=new double[12];final Face face;
-        float alpha;double distance,cx,cy,cz;
+        float alpha;double distance,cx,cy,cz;boolean reversed;
         DrawFace(Face face){this.face=face;}
     }
 }
