@@ -142,10 +142,10 @@ final class LibraryPage {
             ui.heading(identity,"blueprint_detail");
             ui.ellipsis(identity,()->model.selected.get()==null?ToolText.trackedText("select_blueprint"):model.selected.get().name,false);
             ui.text(identity,()->model.selected.get()==null?"":size(model.selected.get()),true);
-            detail.add(SceneTabs.create(page,()->Arrays.asList(
+            detail.add(PanelTabs.create(page,Arrays.asList(
                 new SceneTabs.Tab<>(false,()->ToolText.trackedText("library_placement"),()->placement()),
                 new SceneTabs.Tab<>(true,()->ToolText.trackedText("tab_manage"),()->blueprintManagement())),
-                manageBlueprint,next->{if(interactive())manageBlueprint.set(next);}).node());
+                manageBlueprint,next->{if(interactive())manageBlueprint.set(next);}));
             SceneNode actions=ui.footer(detail);
             actions.bind(NodeBinding.value(()->!manageBlueprint.get(),SceneNode::visible));
             SceneNode buttons=ui.actions(actions);

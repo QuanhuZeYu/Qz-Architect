@@ -129,6 +129,7 @@ public final class ArchitectDesktop {
             await(window,window.ready());Preview preview=holder[0];
             resize(window,1280,900);save(window,preview,directory,"home");
             activate(window,preview.label("desktop_creative"));save(window,preview,directory,"instance-wide");
+            animation(window,preview,directory);
 
             preview.page.domain().execute(()->preview.selectLanguage("en_US"));await(window,preview.languageChange);settle(window);save(window,preview,directory,"instance-english");
             preview.page.domain().execute(()->preview.selectLanguage("zh_CN"));await(window,preview.languageChange);settle(window);
@@ -164,6 +165,21 @@ public final class ArchitectDesktop {
             Files.write(directory.resolve("capture-complete.json"),
                 ("{\"actualGpuPixels\":true,\"sharedInstancePanel\":true,\"semanticActions\":true,\"scrollResult\":\""+scrolled+"\"}\n").getBytes(StandardCharsets.UTF_8));
             System.out.println("ARCHITECT_DESKTOP actualGpuPixels=true sharedInstancePanel=true semanticActions=true output="+directory);
+        }
+        private static void animation(DesktopWindow window,Preview preview,Path directory)throws Exception {
+            Path frames=directory.resolve("tab-animation");Files.createDirectories(frames);
+            int sequence=0;
+            for(String key:new String[]{"tab_manage","tab_position","tab_build"}){
+                SceneSemanticSnapshot.Entry entry=window.semantics().entries.stream().filter(e->e.enabled
+                    &&preview.label(key).equals(e.values.name)&&e.actions.contains(SceneSemantics.Action.ACTIVATE)).findFirst().orElseThrow(
+                        ()->new IllegalStateException("缺少动画取证标签："+key));
+                CompletableFuture<SceneSemanticRequest.Result> changed=window.semantic(SceneSemanticRequest.of(entry.id,SceneSemantics.Action.ACTIVATE));
+                long start=System.nanoTime(),next=start,end=start+700_000_000L;
+                do{window.frame();long now=System.nanoTime();if(now>=next){pixels(window,frames.resolve(String.format(Locale.ROOT,"%03d.png",sequence++)));next=now+45_000_000L;}}
+                    while(System.nanoTime()<end);
+                if(changed.get()!=SceneSemanticRequest.Result.APPLIED)throw new IllegalStateException("标签动画未命中实际切换");
+                settle(window);
+            }
         }
         private static void top(DesktopWindow window)throws Exception {
             for(SceneSemanticSnapshot.Entry entry:window.semantics().entries)if(entry.enabled&&entry.values.role==SceneSemantics.Role.SCROLLBAR&&entry.values.maximum!=null&&entry.values.maximum>0&&entry.actions.contains(SceneSemantics.Action.SET_VALUE))await(window,window.semantic(SceneSemanticRequest.value(entry.id,0)));
