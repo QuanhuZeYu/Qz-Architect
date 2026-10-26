@@ -17,6 +17,16 @@ tasks.named<JavaCompile>(desktop.compileJavaTaskName) {
     javaCompiler.set(javaToolchains.compilerFor { languageVersion.set(JavaLanguageVersion.of(21)) })
     options.release.set(21)
 }
+// 普通 Mod 检查只遍历生产 source set；桌面预览按需编译、检查，不加入 build 的工具链与依赖解析路径。
+val modChecks = sourceSets.matching { it.name != desktop.name }
+extensions.configure<org.gradle.api.plugins.quality.CheckstyleExtension> {
+    setSourceSets(modChecks)
+}
+tasks.register("desktopCheck") {
+    group = "verification"
+    description = "编译并检查建筑师桌面预览"
+    dependsOn(desktop.classesTaskName, "checkstyleDesktop")
+}
 fun architectDesktopTask(name: String) = tasks.register<JavaExec>(name) {
     group = "application"
     description = "打开 Architect 桌面广场：位置圆盘、实例工作面与共享设置"
