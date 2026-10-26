@@ -20,6 +20,7 @@ import club.heiqi.qz_architect.core.instance.InstanceFacts;
 /** 宿主端口仅翻译明确动作；完整组在一次有界宿主机会执行，未知结果不回滚、不补账。 */
 public final class ForgeConstructionWorld implements ConstructionCapability.Source {
     private final Thread host=Thread.currentThread();
+    private final ForgeMetadataStorage metadataStorage = new ForgeMetadataStorage();
     private final InstanceFacts fixed;private final WorldServer world;private final ForgeConstructionChunks chunks;private final long cellBytes;private boolean closed;
     public ForgeConstructionWorld(InstanceFacts fixed,WorldServer world){
         if(world==null||world.isRemote||world.provider.dimensionId!=fixed.dimension)throw new IllegalArgumentException("建造实例世界不符");
@@ -66,7 +67,8 @@ public final class ForgeConstructionWorld implements ConstructionCapability.Sour
             Actual before=at(member.target,p);if(!same(before,member.expected))return unchanged("现场已变化，未发起写入");
             Block target=(Block)Block.blockRegistry.getObject(member.identity);
             if(target==null||!member.identity.equals(Block.blockRegistry.getNameForObject(target)))throw new IOException("目标方块注册身份不可用："+member.identity);
-            if(member.metadata<0||member.metadata>15||target.hasTileEntity(member.metadata)!=member.tileEntity)throw new IOException("目标状态与平台能力不符");
+            metadataStorage.require(member.identity,member.metadata);
+            if(target.hasTileEntity(member.metadata)!=member.tileEntity)throw new IOException("目标状态与平台能力不符");
             if(member.tileEntity&&!member.identity.equals("minecraft:chest")&&!member.identity.equals("minecraft:trapped_chest"))throw new IOException("该方块实体尚无主体安装能力");
             if(member.tileEntity&&before.identity.equals(member.identity)&&!(world.getTileEntity(p[0],p[1],p[2]) instanceof TileEntityChest))return unchanged("箱体现场方块实体类型不支持");
             boolean configuration=member.tileEntity&&before.identity.equals(member.identity)&&before.tileEntity;

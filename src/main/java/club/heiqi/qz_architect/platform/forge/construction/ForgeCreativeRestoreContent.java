@@ -39,7 +39,6 @@ final class ForgeCreativeRestoreContent {
     }
     private static Cell source(SemanticValue value)throws IOException {
         platform(value);int metadata=Math.toIntExact(number(value,"metadata",SemanticValue.Type.INT));
-        if(metadata<0||metadata>15)throw new IOException("来源metadata越界");
         SemanticValue data=optional(value,"data");return new Cell(text(value,"identity"),metadata,data==null?null:raw(data));
     }
     static Cell cell(ContentReader reader,long x,long y,long z,ContentRecord body)throws IOException {

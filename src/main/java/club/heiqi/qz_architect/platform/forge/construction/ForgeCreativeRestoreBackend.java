@@ -35,6 +35,7 @@ final class ForgeCreativeRestoreBackend implements CreativeRestoreJob.Backend {
     private final BlueprintLibrary library;
     private final ForgeCreativeRestoreWorld world;
     private final int height;
+    private final ForgeMetadataStorage metadataStorage = new ForgeMetadataStorage();
     private SharedContentAccess access;
     private SharedContentAccess.Lease lease;
     private Path directory;
@@ -83,6 +84,8 @@ final class ForgeCreativeRestoreBackend implements CreativeRestoreJob.Backend {
     private void cell(ContentReader reader,long x,long y,long z,ContentRecord body)throws IOException {
         check();ForgeCreativeRestoreContent.Cell cell=ForgeCreativeRestoreContent.cell(reader,x,y,z,body);
         int[] p=position(x,y,z);Block block=ForgeCreativeRestoreWorld.block(cell.identity);
+        try { metadataStorage.require(cell.identity,cell.metadata); }
+        catch(IOException error){throw new IOException(error.getMessage()+" @ "+x+","+y+","+z,error);}
         if(block.hasTileEntity(cell.metadata)!=(cell.tag!=null))throw new IOException("原始TE资料与方块能力不符："+cell.identity+" @ "+x+","+y+","+z);
         if(cell.tag!=null){if(!cell.tag.hasKey("id",8))throw new IOException("原始TE缺少类型");cell.tag.setInteger("x",p[0]);cell.tag.setInteger("y",p[1]);cell.tag.setInteger("z",p[2]);}
         if(cell.tag!=null)preflight("tile",cell.tag.getString("id"));
