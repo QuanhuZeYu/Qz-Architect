@@ -124,7 +124,8 @@ public final class ServerRuntime implements SingleplayerSession.Backend {
         int index = 0;
         for (CaptureJob job : jobs.values()) {
             CaptureStatus previous = index < captureSnapshot.size() ? captureSnapshot.get(index) : null;
-            String detail = job.status();
+            // 工具快照只携带用户可处理的失败原因；完整额度与批次诊断仍由开发入口读取。
+            String detail = job.failureMessage();
             boolean same = previous != null && previous.id.equals(job.request.id)
                 && java.util.Objects.equals(previous.name, job.request.name) && previous.state == job.state()
                 && previous.detail.equals(detail) && java.util.Objects.equals(previous.content, job.identity());
@@ -309,7 +310,7 @@ public final class ServerRuntime implements SingleplayerSession.Backend {
             return new BodyWriter(directory, request.sizeX(), request.sizeY(), request.sizeZ());
         }, library, directory, executor, scheduler, snapshotBudget, (changed, failure) -> {
             if (failure != null) LOG.error("捕获回调失败：" + changed.request.id, failure);
-            // CaptureJob 的回调可能来自后台，status() 会访问 Source，只能排队后由宿主读取。
+            // CaptureJob 的回调可能来自后台，作业快照统一排队回宿主读取。
             post(this::publishCaptures);
         });
         jobs.put(request.id, job); scheduler.add(job); publishCaptures();

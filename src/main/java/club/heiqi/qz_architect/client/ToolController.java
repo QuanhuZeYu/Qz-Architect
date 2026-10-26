@@ -140,7 +140,7 @@ public final class ToolController {
         if(picking<0&&first!=null&&second!=null){ToolPanels.openSelection(runtime,this);return;}
         long[] point=aim();
         if(picking>=0){setCorner(picking,point[0],point[1],point[2]);picking=-1;ToolPanels.openSelection(runtime,this);}
-        else if(first==null)setCorner(0,point[0],point[1],point[2]);
+        else if(first==null){setCorner(0,point[0],point[1],point[2]);ClientRuntime.tell(ToolText.text("corner_a_selected",point[0],point[1],point[2]));}
         else{setCorner(1,point[0],point[1],point[2]);ToolPanels.openSelection(runtime,this);}
     }
     private long[] aim(){
@@ -151,6 +151,7 @@ public final class ToolController {
     }
     public Selection previewSelection(){
         Minecraft mc=Minecraft.getMinecraft();if(mc.thePlayer==null||mc.thePlayer.dimension!=dimension)return new Selection(null,null);
+        if(first==null&&picking<0)return new Selection(aim(),null);
         if(first!=null&&(second==null||picking==1))return new Selection(first,aim());
         if(picking==0)return new Selection(aim(),second);
         return selection();

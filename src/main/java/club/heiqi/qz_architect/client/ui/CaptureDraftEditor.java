@@ -35,13 +35,26 @@ final class CaptureDraftEditor {
             PanelStyle.cell(header).add(SceneButton.create(page,()->ToolText.trackedText("reselect"),()->PanelStyle.theme(page,PanelStyle.ActionStyle.STANDARD,false),()->{if(!canEdit())return;controller.reselect(index);leave.run();})
                 .bind(NodeBinding.value(this::canEdit,SceneNode::enabled)));
             SceneNode row=PanelStyle.row(card);
-            for(int axis=0;axis<3;axis++){SceneNode cell=PanelStyle.cell(row);PanelStyle.text(page,cell,"XYZ".substring(axis,axis+1),true);cell.add(field(coordinates[corner][axis]));}
+            // 窄窗与大字号只改变流向，不替换输入节点或打断组字。
+            row.bind(NodeBinding.value(()->PanelStyle.panelWidth(page,55,42)<PanelStyle.em(page)*30?SceneNode.Axis.COLUMN:SceneNode.Axis.ROW,SceneNode::axis));
+            for(int axis=0;axis<3;axis++){
+                final int coordinateAxis=axis;SceneEditState state=coordinates[corner][axis];
+                SceneNode cell=PanelStyle.cell(row);PanelStyle.text(page,cell,"XYZ".substring(axis,axis+1),true);cell.add(field(state));
+                PanelStyle.text(page,cell,"",true).bind(NodeBinding.value(()->{
+                    ToolText.track();SceneEditState.Snapshot snapshot=state.snapshot().get();
+                    return snapshot.composing?"":controller.coordinateProblem(coordinateAxis,snapshot.text);
+                },SceneNode::text));
+            }
         }
         SceneNode range=PanelStyle.card(page,node);PanelStyle.text(page,range,"",false).bind(NodeBinding.value(()->{track();return controller.captureDimensions();},SceneNode::text));
         ToolText.label(page,node,"region_hint",true);
         ToolText.label(page,node,"name",true);node.add(field(name));
+        PanelStyle.text(page,node,"",true).bind(NodeBinding.value(()->{
+            ToolText.track();SceneEditState.Snapshot snapshot=name.snapshot().get();
+            return snapshot.composing?"":controller.nameProblem(snapshot.text);
+        },SceneNode::text));
         ToolText.label(page,node,"name_hint",true);
-        PanelStyle.text(page,node,"",true).bind(NodeBinding.value(()->{track();return problem();},SceneNode::text));
+        PanelStyle.text(page,node,"",true).bind(NodeBinding.value(()->{track();return composing()?ToolText.trackedText("composing"):"";},SceneNode::text));
         observation=page.domain().observe(owner,this::track,()->{observation.refresh();persist();});observation.refresh();persist();
     }
     private SceneNode field(SceneEditState state){
