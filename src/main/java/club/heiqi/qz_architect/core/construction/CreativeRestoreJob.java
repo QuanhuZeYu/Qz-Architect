@@ -44,7 +44,11 @@ public final class CreativeRestoreJob implements JobScheduler.Job {
         void cancel();
         void close() throws IOException;
     }
-    public interface WorldAccess { void close() throws IOException; }
+    public interface WorldAccess {
+        /** 宿主在截止时间内提交已执行的世界动作；返回 false 时下次继续，期间不接收新动作。 */
+        boolean flush(long deadline) throws IOException;
+        void close() throws IOException;
+    }
     private final Backend backend;
     private final WorldAccess world;
     private final ExecutorService worker;
@@ -67,7 +71,7 @@ public final class CreativeRestoreJob implements JobScheduler.Job {
     private List<Operation> operations=Collections.emptyList();
     private int cursor;
     private long held,minimum=512;
-    private boolean prepared,exhausted,closing;
+    private boolean prepared,exhausted,closing,worldDirty,flushing;
     private volatile boolean detached;
     private long reportedErrors;
 
@@ -119,9 +123,27 @@ public final class CreativeRestoreJob implements JobScheduler.Job {
         }
     }
     @Override public JobStep advance(long deadline) {
+        if(Thread.currentThread()!=host)throw new IllegalStateException("创造恢复只能在服务器宿主线程推进");
         long started=measurement.stamp();
         try{return advanceMeasured(deadline);}
-        finally{measurement.host(started);if(state!=State.RUNNING)measurement.finish(state.name());}
+        finally{
+            try{flushWorld(deadline);}
+            finally{measurement.host(started);if(state!=State.RUNNING)measurement.finish(state.name());}
+        }
+    }
+    private boolean flushWorld(long deadline) {
+        if(!worldDirty){flushing=false;return true;}
+        if(state!=State.RUNNING||closing||detached){worldDirty=false;flushing=false;return true;}
+        flushing=true;
+        if(System.nanoTime()>=deadline)return false;
+        try{
+            if(!world.flush(deadline))return false;
+            worldDirty=false;flushing=false;return true;
+        }catch(IOException|RuntimeException error){
+            // 批量提交失败后保留在途后台任务的收尾责任，不重试同批世界副作用。
+            worldDirty=false;flushing=false;
+            record(new IOException("批量世界更新提交失败",error));backend.cancel();scheduler.wake(this);return false;
+        }
     }
     private JobStep advanceMeasured(long deadline) {
         long beforeCompleted=completed,beforeTotal=total;String beforeDetail=detail;
@@ -132,7 +154,6 @@ public final class CreativeRestoreJob implements JobScheduler.Job {
         return step;
     }
     private JobStep advanceOne(long deadline) {
-        if(Thread.currentThread()!=host)throw new IllegalStateException("创造恢复只能在服务器宿主线程推进");
         if(state!=State.RUNNING||detached)return JobStep.DONE;
         try {
             if(pending!=null){
@@ -141,17 +162,29 @@ public final class CreativeRestoreJob implements JobScheduler.Job {
                 Object value=pending.get();Consumer<Object> accept=continuation;pending=null;continuation=null;accept.accept(value);
                 if(state!=State.RUNNING||detached)return JobStep.DONE;
             }
-            if(stopped||failure!=null||(exhausted&&cursor==operations.size()))return beginClose();
+            if(stopped||failure!=null){
+                // 停止仍按截止时间提交已发生的世界副作用，再进入资源收尾，不能整单元阻塞取消 tick。
+                if(worldDirty&&!flushWorld(deadline))return JobStep.CONTINUE;
+                return beginClose();
+            }
+            if(flushing&&!flushWorld(deadline))return JobStep.CONTINUE;
+            if(exhausted&&cursor==operations.size()){
+                if(worldDirty&&!flushWorld(deadline))return JobStep.CONTINUE;
+                return beginClose();
+            }
             if(System.nanoTime()>=deadline)return JobStep.CONTINUE;
             if(!budget.acquireSession(this))return JobStep.WAIT;
             if(cursor<operations.size()){
                 Operation operation=operations.get(cursor++);long started=measurement.stamp();boolean success=false;
-                try{operation.apply();success=true;}
+                try{worldDirty=true;operation.apply();success=true;}
                 catch(IOException|RuntimeException error){backend.problem(error);}
                 finally{completed=Math.incrementExact(completed);measurement.operation(started,operation.phase(),success);}
                 if(cursor==operations.size()){operations=Collections.emptyList();cursor=0;}
                 return JobStep.CONTINUE;
             }
+            // 当前批次先完成世界提交，再把后续清单交给后台；未完刷新与逐格动作共用宿主截止时间。
+            if(worldDirty&&!flushWorld(deadline))return JobStep.CONTINUE;
+            if(System.nanoTime()>=deadline)return JobStep.CONTINUE;
             // 上批结果在后台生成后续清单前仍占额度；复用同一预留，避免释放后带着未记账资料申请下一批。
             final long limit=budget.limit();
             if(held==0)held=budget.acquire(this,prepared?Math.min(minimum,limit):limit);if(held==0)return JobStep.WAIT;

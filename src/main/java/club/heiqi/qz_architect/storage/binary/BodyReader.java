@@ -70,6 +70,11 @@ public final class BodyReader implements ContentReader {
     public long recordCount() { return recordCount; }
     public long pageCount() { return pageCount; }
     public long entityCount() { return entityCount; }
+    /** 按索引行读取单条附件，正文在消费阶段核对实际位置与分区。 */
+    public ContentRecord attachment(long ordinal) throws IOException {
+        if (ordinal < 0 || ordinal >= attachmentCount) throw new IOException("附件序号越界：" + ordinal);
+        return spatialRecord(spatialRow(attachmentRows, attachmentCount, ordinal), ContentRecord.ANNEX);
+    }
     /** 按存储行逐条读取实体，供调用方有界推进并独立处理损坏记录。 */
     public ContentRecord entity(long ordinal) throws IOException {
         if (ordinal < 0 || ordinal >= entityCount) throw new IOException("实体序号越界：" + ordinal);
@@ -167,6 +172,64 @@ public final class BodyReader implements ContentReader {
                 if (row.x == x && row.y == y && row.z == z) receiver.accept(spatialRecord(row, ContentRecord.ANNEX));
             }
             return link == 0;
+        }
+    }
+    public interface AttachmentIndexConsumer {
+        void accept(long x, long y, long z, long ordinal) throws IOException;
+    }
+    /** 闭区间单元只枚举附件索引，正文由 attachment(ordinal) 按需读取。 */
+    public AttachmentRegionCursor attachments(long minX, long minY, long minZ, long maxX, long maxY, long maxZ) throws IOException {
+        if (minX < 0 || minY < 0 || minZ < 0 || maxX >= sx || maxY >= sy || maxZ >= sz || maxX < minX || maxY < minY || maxZ < minZ)
+            throw new IllegalArgumentException("附加资料查询范围越界");
+        try {
+            long cells = Math.multiplyExact(Math.multiplyExact(maxX - minX + 1, maxY - minY + 1), maxZ - minZ + 1);
+            if (cells > 4096) throw new IllegalArgumentException("附加资料查询超过单元体积上限");
+        } catch (ArithmeticException e) { throw new IllegalArgumentException("附加资料查询体积溢出", e); }
+        return new AttachmentRegionCursor(minX, minY, minZ, maxX, maxY, maxZ);
+    }
+    public final class AttachmentRegionCursor {
+        private final long minX, minY, minZ, maxX, maxY, maxZ;
+        private final boolean[] needed = new boolean[BodyWriter.SPATIAL_BUCKETS];
+        private int bucket;
+        private boolean headLoaded;
+        private long link;
+        private AttachmentRegionCursor(long minX, long minY, long minZ, long maxX, long maxY, long maxZ) {
+            this.minX=minX; this.minY=minY; this.minZ=minZ; this.maxX=maxX; this.maxY=maxY; this.maxZ=maxZ;
+            for (long x=minX; x<=maxX; x++) for (long y=minY; y<=maxY; y++) for (long z=minZ; z<=maxZ; z++)
+                needed[SpillSpatialIndex.bucket(x, y, z)] = true;
+            if (attachmentCount == 0) bucket = needed.length;
+        }
+        /** 桶头与每条索引行都计入访问额度；不匹配行也占额度，不读取记录正文。 */
+        public boolean advance(long maxVisitedRows, AttachmentIndexConsumer receiver) throws IOException {
+            if (maxVisitedRows < 0) throw new IllegalArgumentException("附加索引访问上限不能为负");
+            long visited = 0;
+            while (bucket < needed.length) {
+                if (!needed[bucket]) { bucket++; continue; }
+                if (!headLoaded) {
+                    if (visited >= maxVisitedRows) return false;
+                    visited++;
+                    link = input(attachmentHeads + bucket * 8L, 8).readLong();
+                    if (link < 0 || link > attachmentCount) throw new IOException("附加索引桶引用越界");
+                    headLoaded = true;
+                }
+                if (link == 0) { skipBucket(); continue; }
+                if (visited >= maxVisitedRows) return false;
+                visited++;
+                long ordinal = link - 1;
+                SpatialRow row = spatialRow(attachmentRows, attachmentCount, ordinal);
+                if (SpillSpatialIndex.bucket(row.x, row.y, row.z) != bucket) throw new IOException("附加索引桶归属错误");
+                // 索引先推进，接收方失败后继续 advance 不会重复回调当前行。
+                link = row.next;
+                if (row.x >= minX && row.x <= maxX && row.y >= minY && row.y <= maxY && row.z >= minZ && row.z <= maxZ)
+                    receiver.accept(row.x, row.y, row.z, ordinal);
+            }
+            return true;
+        }
+        /** 局部索引损坏时放弃当前桶的余链，下一次推进继续后续必要桶。 */
+        public void skipBucket() {
+            if (bucket < needed.length) bucket++;
+            headLoaded = false;
+            link = 0;
         }
     }
     @Override public void readEntities(double minX,double minY,double minZ,double maxX,double maxY,double maxZ,RecordConsumer receiver) throws IOException {
