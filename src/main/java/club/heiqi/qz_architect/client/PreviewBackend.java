@@ -18,7 +18,7 @@ import club.heiqi.qz_architect.core.space.SpatialTransform;
 public final class PreviewBackend {
     private final club.heiqi.qz_architect.client.appearance.VanillaBlockAppearance appearance=new club.heiqi.qz_architect.client.appearance.VanillaBlockAppearance();
     private final StateScope state=new StateScope();
-    private final List<DrawFace> commands=new ArrayList<>();
+    private final List<Mesh> commands=new ArrayList<>(),drawCommands=new ArrayList<>();
     private final PreviewVertexBatch batch=new PreviewVertexBatch();
     private static final int[][] VERTICES={{0,0,0,1,0,0,1,0,1,0,0,1},
         {0,1,1,1,1,1,1,1,0,0,1,0},
@@ -34,8 +34,11 @@ public final class PreviewBackend {
         private final List<Face> faces=new ArrayList<>();
         private final Map<String,String> reasons=new LinkedHashMap<>();
         private int cursor,entityCursor;
+        private PreviewSection section;
+        private boolean ready;
         private Builder(PreviewPart part,PreviewSession session){this.part=part;this.session=session;}
         public boolean advance(long deadlineNanos){
+            if(ready)return true;
             while(cursor<part.cells.size()){
                 if(System.nanoTime()>=deadlineNanos)return false;
                 cell(part.cells.get(cursor++));
@@ -44,12 +47,13 @@ public final class PreviewBackend {
                 if(System.nanoTime()>=deadlineNanos)return false;
                 entity(part.entities.get(entityCursor++));
             }
-            return true;
+            if(section==null){if(System.nanoTime()>=deadlineNanos)return false;section=new PreviewSection(part.key,faces);}
+            ready=section.build(deadlineNanos);return ready;
         }
         public Mesh finish(){
-            if(cursor!=part.cells.size()||entityCursor!=part.entities.size())throw new IllegalStateException("局部外观尚未完成");
+            if(!ready)throw new IllegalStateException("局部外观尚未完成");
             if(part.entityReason!=null)reasons.put("entity-limit",part.entityReason);
-            return new Mesh(faces,reasons);
+            return new Mesh(faces,reasons,section);
         }
         private void entity(PreviewPart.EntityMark entity){
             String key=entity.droppedItem?(entity.item==null?"item-unknown":"minecraft:item"):"entity-unknown";
@@ -95,25 +99,31 @@ public final class PreviewBackend {
             }
         }
     }
-    public void render(Collection<PreviewSession> sessions,double cx,double cy,double cz){
+    private long renderNanos,maxRenderNanos;
+    private int drawCalls,orderCursor,uploadCursor;
+    public String inspect(){return "分区draw="+drawCalls+"，本帧绘制ns="+renderNanos+"，最长绘制ns="+maxRenderNanos;}
+    void close(){batch.close();}
+    public void render(Collection<PreviewSession> sessions,double cx,double cy,double cz,long budgetNanos){
+        long start=System.nanoTime();drawCalls=0;
         commands.clear();
         try{
         for(PreviewSession s:sessions)if(s.active&&s.transform!=null&&s.opacity>0){
             for(Mesh mesh:s.meshes.values()){
-                mesh.world(s.transform);
-                for(DrawFace draw:mesh.worldFaces){
-                    if(s.mode==PreviewSession.Mode.BLOCKS&&(draw.face.cell!=null?s.completed.contains(draw.face.cell):s.completedEntities.contains(draw.face.entity)))continue;
-                    if(!draw.facing(cx,cy,cz))continue;
-                    double x=draw.cx-cx,y=draw.cy-cy,z=draw.cz-cz;
-                    draw.distance=x*x+y*y+z*z;draw.alpha=s.opacity;commands.add(draw);
-                }
+                mesh.section.prepare(s,cx,cy,cz);
+                commands.add(mesh);
             }
         }
-        commands.sort((a,b)->Double.compare(b.distance,a.distance));
+        long orderDeadline=System.nanoTime()+budgetNanos/2;
+        for(int count=0;count<commands.size()&&System.nanoTime()<orderDeadline;count++){
+            if(orderCursor>=commands.size())orderCursor=0;
+            Mesh mesh=commands.get(orderCursor++);mesh.section.advanceOrder(orderDeadline);
+        }
+        for(Mesh mesh:commands)drawCommands.add(mesh);
+        drawCommands.sort((a,b)->Double.compare(b.section.distance,a.section.distance));
         state.run(()->{
             GL11.glMatrixMode(GL11.GL_MODELVIEW);GL11.glPushMatrix();
             try{
-                // 世界绘制事件已有相机旋转矩阵；顶点已减相机位置，不再叠加来源世界平移。
+                // 世界绘制事件已有相机旋转矩阵；各分区矩阵只叠加相机相对平移及实例基底。
                 GL13.glActiveTexture(GL13.GL_TEXTURE0);
                 GL11.glEnable(GL11.GL_DEPTH_TEST);GL11.glDepthFunc(GL11.GL_LEQUAL);GL11.glDepthMask(false);
                 GL11.glEnable(GL11.GL_BLEND);GL14.glBlendEquation(GL14.GL_FUNC_ADD);
@@ -125,10 +135,14 @@ public final class PreviewBackend {
                 Minecraft.getMinecraft().getTextureManager().bindTexture(TextureMap.locationBlocksTexture);
                 // 投影与已建造表面共面；仅将填充片元深度向相机偏移，保留世界遮挡与原始几何。
                 GL11.glEnable(GL11.GL_POLYGON_OFFSET_FILL);GL11.glPolygonOffset(-1f,-1f);
-                batch.run(()->{
-                    for(DrawFace draw:commands)batch.face(draw.vertices,draw.face.uv,draw.face.colors,draw.reversed,
-                        draw.alpha,draw.face.placeholder,cx,cy,cz);
+                if(!commands.isEmpty())batch.run(()->{
+                    long uploadDeadline=System.nanoTime()+budgetNanos/2;
+                    for(int count=0;count<commands.size()&&System.nanoTime()<uploadDeadline;count++){
+                        if(uploadCursor>=commands.size())uploadCursor=0;commands.get(uploadCursor++).section.upload(uploadDeadline);
+                    }
+                    for(Mesh mesh:drawCommands)if(batch.draw(mesh.section))drawCalls++;
                 });
+                GL20.glUseProgram(0);
                 GL11.glDisable(GL11.GL_POLYGON_OFFSET_FILL);
                 GL11.glDisable(GL11.GL_TEXTURE_2D);
                 for(PreviewSession s:sessions)if(s.active&&s.transform!=null&&s.opacity>0){
@@ -141,7 +155,7 @@ public final class PreviewBackend {
                 }
             }finally{GL11.glPopMatrix();}
         });
-        }finally{commands.clear();}
+        }finally{commands.clear();drawCommands.clear();renderNanos=System.nanoTime()-start;maxRenderNanos=Math.max(maxRenderNanos,renderNanos);}
     }
     /** 选区由自身 backend 绘制；实线表示可见边，虚线表示地形遮挡后的范围。 */
     public void selection(long[] first,long[] second,double cx,double cy,double cz){
@@ -202,61 +216,21 @@ public final class PreviewBackend {
     }
     public static final class Mesh {
         final List<Face> faces;public final Map<String,String> reasons;
-        final java.util.Set<PreviewPart.Key> cells = new java.util.LinkedHashSet<>();
-        private SpatialTransform worldTransform;
-        private final List<DrawFace> worldFaces=new ArrayList<>();
-        Mesh(List<Face> faces,Map<String,String> reasons){
+        final java.util.Set<PreviewPart.Key> cells;
+        final PreviewSection section;
+        Mesh(List<Face> faces,Map<String,String> reasons,PreviewSection section){
             this.faces=faces;this.reasons=Collections.unmodifiableMap(reasons);
-            for(Face face:faces)if(face.cell!=null)cells.add(face.cell);
+            this.section=section;cells=section.cells;
         }
-        void world(SpatialTransform transform){
-            if(worldTransform==transform)return;
-            // 双面模型各提交一份正反面；背面剔除避免重复混合，镜像时同步反转绕序。
-            int[] basis=transform.basis();int parity=1;
-            for(int i=0;i<3;i++){
-                if(basis[i]<0)parity=-parity;
-                for(int j=i+1;j<3;j++)if(Math.abs(basis[i])>Math.abs(basis[j]))parity=-parity;
-            }
-            double[] origin=transform.point(0,0,0);
-            if(worldFaces.isEmpty())for(Face face:faces)worldFaces.add(new DrawFace(face));
-            for(DrawFace draw:worldFaces){double x=0,y=0,z=0;
-                for(int i=0;i<4;i++){
-                    // 带符号轴映射直接写入复用数组，抓取时不为每个顶点分配临时坐标。
-                    for(int axis=0;axis<3;axis++)draw.vertices[i*3+axis]=origin[axis]
-                        +(basis[axis]<0?-1:1)*draw.face.vertices[i*3+Math.abs(basis[axis])-1];
-                    x+=draw.vertices[i*3];y+=draw.vertices[i*3+1];z+=draw.vertices[i*3+2];
-                }
-                draw.cx=x*.25;draw.cy=y*.25;draw.cz=z*.25;draw.reversed=parity<0;draw.normals();
-            }
-            worldTransform=transform;
-        }
+        void close(){section.close();}
     }
-    private static final class Face {
+    static final class Face {
         final double[] vertices;final float[] uv,colors;final boolean placeholder;final PreviewPart.Key cell;final Long entity;
         Face(double[] vertices,float[] uv,boolean placeholder,PreviewPart.Key cell,Long entity){
             this.vertices=vertices;this.uv=uv;this.colors=null;this.placeholder=placeholder;this.cell=cell;this.entity=entity;
         }
         Face(double[] vertices,float[] uv,float[] colors,PreviewPart.Key cell,Long entity){
             this.vertices=vertices;this.uv=uv;this.colors=colors;this.placeholder=false;this.cell=cell;this.entity=entity;
-        }
-    }
-    private static final class DrawFace {
-        final double[] vertices=new double[12];final Face face;
-        float alpha;double distance,cx,cy,cz;boolean reversed;
-        double nx,ny,nz,mx,my,mz;
-        DrawFace(Face face){this.face=face;}
-        void normals(){
-            double ax=vertices[3]-vertices[0],ay=vertices[4]-vertices[1],az=vertices[5]-vertices[2];
-            double bx=vertices[6]-vertices[0],by=vertices[7]-vertices[1],bz=vertices[8]-vertices[2];
-            double dx=vertices[9]-vertices[0],dy=vertices[10]-vertices[1],dz=vertices[11]-vertices[2];
-            int sign=reversed?-1:1;
-            nx=(ay*bz-az*by)*sign;ny=(az*bx-ax*bz)*sign;nz=(ax*by-ay*bx)*sign;
-            mx=(by*dz-bz*dy)*sign;my=(bz*dx-bx*dz)*sign;mz=(bx*dy-by*dx)*sign;
-        }
-        boolean facing(double x,double y,double z){
-            double dx=x-vertices[0],dy=y-vertices[1],dz=z-vertices[2];
-            // 两个三角均背向才丢弃；退化面保留，兼容非平面四边形和双面模型。
-            return nx*dx+ny*dy+nz*dz>=0||mx*dx+my*dy+mz*dz>=0;
         }
     }
 }

@@ -230,7 +230,7 @@ public final class ClientRuntime {
         s.closed=true;s.invalidate();if(s.lease!=null){retireLease(s.lease);s.lease=null;}
         preparation.discardObsolete();
     }
-        if(sessions.isEmpty()){cacheClearPending=true;submitCacheClear();}
+        if(sessions.isEmpty()){backend.close();cacheClearPending=true;submitCacheClear();}
     }
     private void closeAll(){for(Integer id:new ArrayList<>(sessions.keySet()))close(id);preparation.discardObsolete();}
     private void submitCacheClear(){
@@ -312,9 +312,9 @@ public final class ClientRuntime {
             }
         }
         backend.render(sessions.values(),eye.lastTickPosX+(eye.posX-eye.lastTickPosX)*t,
-            eye.lastTickPosY+(eye.posY-eye.lastTickPosY)*t,eye.lastTickPosZ+(eye.posZ-eye.lastTickPosZ)*t);
+            eye.lastTickPosY+(eye.posY-eye.lastTickPosY)*t,eye.lastTickPosZ+(eye.posZ-eye.lastTickPosZ)*t,budgetNanos);
     }
-    public String inspect(int id){PreviewSession s=session(id);return s.id+" "+s.status+" mode="+s.mode+" opacity="+s.opacity+"，"+preparation.inspect();}
+    public String inspect(int id){PreviewSession s=session(id);return s.id+" "+s.status+" mode="+s.mode+" opacity="+s.opacity+"，"+preparation.inspect()+"，"+backend.inspect();}
     private void retireLease(SharedContentAccess.Lease lease){retiringLeases.addLast(lease);retiringLeaseCount++;submitLeaseClosures();}
     private void submitLeaseClosures(){
         if(closingLeases||retiringLeases.isEmpty())return;

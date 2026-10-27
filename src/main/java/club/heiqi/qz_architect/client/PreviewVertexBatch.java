@@ -1,62 +1,61 @@
 package club.heiqi.qz_architect.client;
 
-import java.nio.FloatBuffer;
-import org.lwjgl.BufferUtils;
 import org.lwjgl.opengl.GL11;
 import org.lwjgl.opengl.GL13;
 import org.lwjgl.opengl.GL15;
+import org.lwjgl.opengl.GL20;
 
-/** 固定大小的客户端顶点暂存；仅合并排序后相邻的同类面，保持透明混合顺序。 */
+/** 自有分区绘制作用域；材质和缺失标记共用程序，每个非空分区只有一次 draw。 */
 final class PreviewVertexBatch {
-    private static final int FLOATS = 9;
-    private final FloatBuffer vertices = BufferUtils.createFloatBuffer(4096 * 4 * FLOATS);
-    private final FloatBuffer textureCoordinates = view(0), colors = view(2), positions = view(6);
-    private boolean placeholder;
-    private FloatBuffer view(int offset) {
-        FloatBuffer view = vertices.duplicate(); view.position(offset); return view.slice();
-    }
-    void run(Runnable append) {
-        int binding = GL11.glGetInteger(GL15.GL_ARRAY_BUFFER_BINDING);
-        int texture = GL11.glGetInteger(GL13.GL_CLIENT_ACTIVE_TEXTURE);
+    private int program,opacity;
+    void run(Runnable draw){
+        ensureProgram();
+        int binding=GL11.glGetInteger(GL15.GL_ARRAY_BUFFER_BINDING);
+        int elements=GL11.glGetInteger(GL15.GL_ELEMENT_ARRAY_BUFFER_BINDING);
+        int texture=GL11.glGetInteger(GL13.GL_CLIENT_ACTIVE_TEXTURE);
         GL11.glPushClientAttrib(GL11.GL_CLIENT_VERTEX_ARRAY_BIT);
-        try {
-            GL15.glBindBuffer(GL15.GL_ARRAY_BUFFER, 0);
-            int units = GL11.glGetInteger(GL13.GL_MAX_TEXTURE_UNITS);
-            for (int unit = 0; unit < units; unit++) {
-                GL13.glClientActiveTexture(GL13.GL_TEXTURE0 + unit); GL11.glDisableClientState(GL11.GL_TEXTURE_COORD_ARRAY);
+        try{
+            int units=GL11.glGetInteger(GL13.GL_MAX_TEXTURE_UNITS);
+            for(int unit=0;unit<units;unit++){
+                GL13.glClientActiveTexture(GL13.GL_TEXTURE0+unit);GL11.glDisableClientState(GL11.GL_TEXTURE_COORD_ARRAY);
             }
             GL13.glClientActiveTexture(GL13.GL_TEXTURE0);
-            GL11.glEnableClientState(GL11.GL_VERTEX_ARRAY); GL11.glEnableClientState(GL11.GL_COLOR_ARRAY);
-            GL11.glEnableClientState(GL11.GL_TEXTURE_COORD_ARRAY); GL11.glDisableClientState(GL11.GL_NORMAL_ARRAY);
-            GL11.glDisableClientState(GL11.GL_INDEX_ARRAY); GL11.glDisableClientState(GL11.GL_EDGE_FLAG_ARRAY);
-            GL11.glVertexPointer(3, FLOATS * Float.BYTES, positions);
-            GL11.glColorPointer(4, FLOATS * Float.BYTES, colors);
-            GL11.glTexCoordPointer(2, FLOATS * Float.BYTES, textureCoordinates);
-            vertices.clear(); append.run(); flush();
-        } finally {
-            vertices.clear();
-            try { GL11.glPopClientAttrib(); }
-            finally { GL15.glBindBuffer(GL15.GL_ARRAY_BUFFER, binding); GL13.glClientActiveTexture(texture); }
+            GL11.glEnableClientState(GL11.GL_VERTEX_ARRAY);GL11.glEnableClientState(GL11.GL_COLOR_ARRAY);
+            GL11.glEnableClientState(GL11.GL_TEXTURE_COORD_ARRAY);GL11.glDisableClientState(GL11.GL_NORMAL_ARRAY);
+            GL11.glDisableClientState(GL11.GL_INDEX_ARRAY);GL11.glDisableClientState(GL11.GL_EDGE_FLAG_ARRAY);
+            GL20.glUseProgram(program);draw.run();
+        }finally{
+            try{GL11.glPopClientAttrib();}
+            finally{
+                GL15.glBindBuffer(GL15.GL_ARRAY_BUFFER,binding);GL15.glBindBuffer(GL15.GL_ELEMENT_ARRAY_BUFFER,elements);
+                GL13.glClientActiveTexture(texture);
+            }
         }
     }
-    void face(double[] position, float[] uv, float[] color, boolean reversed, float alpha, boolean missing,
-            double cx, double cy, double cz) {
-        if (vertices.position() != 0 && (missing != placeholder || vertices.remaining() < 4 * FLOATS)) flush();
-        placeholder = missing;
-        for (int vertex = 0; vertex < 4; vertex++) {
-            int i = reversed ? 3 - vertex : vertex;
-            vertices.put(missing ? 0 : uv[i * 2]).put(missing ? 0 : uv[i * 2 + 1]);
-            if (missing) vertices.put(1).put(.15f).put(.7f).put(alpha);
-            else vertices.put(color[i * 4]).put(color[i * 4 + 1]).put(color[i * 4 + 2]).put(color[i * 4 + 3] * alpha);
-            // 先减相机双精度位置，再转 float，保持远离世界原点时的精度。
-            vertices.put((float) (position[i * 3] - cx)).put((float) (position[i * 3 + 1] - cy)).put((float) (position[i * 3 + 2] - cz));
+    void close(){if(program!=0){GL20.glDeleteProgram(program);program=0;}}
+    boolean draw(PreviewSection section){GL20.glUniform1f(opacity,section.opacity);return section.draw();}
+    private void ensureProgram(){
+        if(program!=0)return;
+        int vertex=0,fragment=0,candidate=0;
+        try{
+            vertex=shader(GL20.GL_VERTEX_SHADER,"#version 120\nvarying vec3 uv; varying vec4 tint; void main(){gl_Position=gl_ModelViewProjectionMatrix*gl_Vertex; uv=gl_MultiTexCoord0.xyz; tint=gl_Color;}");
+            fragment=shader(GL20.GL_FRAGMENT_SHADER,"#version 120\nuniform sampler2D atlas; uniform float opacity; varying vec3 uv; varying vec4 tint; void main(){vec4 base=uv.z>0.5?vec4(1.0):texture2D(atlas,uv.xy); gl_FragColor=base*tint; gl_FragColor.a*=opacity;}");
+            candidate=GL20.glCreateProgram();GL20.glAttachShader(candidate,vertex);GL20.glAttachShader(candidate,fragment);GL20.glLinkProgram(candidate);
+            if(GL20.glGetProgrami(candidate,GL20.GL_LINK_STATUS)==GL11.GL_FALSE)throw new IllegalStateException("预览程序链接失败："+GL20.glGetProgramInfoLog(candidate,8192));
+            // sampler 默认绑定 texture unit 0，无需改变调用方程序状态。
+            opacity=GL20.glGetUniformLocation(candidate,"opacity");program=candidate;candidate=0;
+        }finally{
+            if(vertex!=0)GL20.glDeleteShader(vertex);if(fragment!=0)GL20.glDeleteShader(fragment);
+            if(candidate!=0)GL20.glDeleteProgram(candidate);
         }
     }
-    private void flush() {
-        if (vertices.position() == 0) return;
-        vertices.flip();
-        if (placeholder) GL11.glDisable(GL11.GL_TEXTURE_2D); else GL11.glEnable(GL11.GL_TEXTURE_2D);
-        GL11.glDrawArrays(GL11.GL_QUADS, 0, vertices.remaining() / FLOATS);
-        vertices.clear();
+    private static int shader(int type,String source){
+        int shader=GL20.glCreateShader(type);
+        GL20.glShaderSource(shader,source);GL20.glCompileShader(shader);
+        if(GL20.glGetShaderi(shader,GL20.GL_COMPILE_STATUS)==GL11.GL_FALSE){
+            String error=GL20.glGetShaderInfoLog(shader,8192);GL20.glDeleteShader(shader);
+            throw new IllegalStateException("预览着色器编译失败："+error);
+        }
+        return shader;
     }
 }

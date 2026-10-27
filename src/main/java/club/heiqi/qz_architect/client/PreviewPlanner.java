@@ -15,8 +15,9 @@ import club.heiqi.qz_architect.client.appearance.VanillaBlockAppearance;
 
 /** 单后台线程消费；缓存按本体共享，有界且不保存实例变换或绘制条件。 */
 public final class PreviewPlanner {
+    // 分区扩至 16³ 后保留原先约 8192 格的主体缓存容量，避免按局部数量放大驻留。
     private final Map<CacheKey,PreviewPart> cache=new LinkedHashMap<CacheKey,PreviewPart>(128,.75f,true) {
-        @Override protected boolean removeEldestEntry(Map.Entry<CacheKey,PreviewPart> e) {return size()>128;}
+        @Override protected boolean removeEldestEntry(Map.Entry<CacheKey,PreviewPart> e) {return size()>2;}
     };
     public PreviewPart prepare(SharedContentAccess.Lease lease,PreviewPart.Key key) throws IOException {
         CacheKey ck=new CacheKey(lease.identity(),key);
@@ -50,9 +51,14 @@ public final class PreviewPlanner {
                 }
             });
             List<PreviewPart.EntityMark> entities=new ArrayList<>();
-            boolean complete=reader.readEntitiesUntil(x,y,z,ex+1,ey+1,ez+1,PreviewPart.MAX_ENTITIES,4096,record->{
-                entities.add(entity(record));return true;
-            });
+            // 实体读取保留原有小区域与独立访问预算，绘制分区扩大不截断原先可显示的内容。
+            boolean complete=true;
+            for(long ix=x;ix<=ex;ix+=PreviewPart.ENTITY_EDGE)
+                for(long iy=y;iy<=ey;iy+=PreviewPart.ENTITY_EDGE)
+                    for(long iz=z;iz<=ez;iz+=PreviewPart.ENTITY_EDGE)
+                        complete &= reader.readEntitiesUntil(ix,iy,iz,Math.min(ex+1,ix+PreviewPart.ENTITY_EDGE),
+                            Math.min(ey+1,iy+PreviewPart.ENTITY_EDGE),Math.min(ez+1,iz+PreviewPart.ENTITY_EDGE),
+                            PreviewPart.MAX_ENTITIES,4096,record->{entities.add(entity(record));return true;});
             return new PreviewPart(key,cells,halo,entities,complete?null:"该局部实体外观达到数量或索引访问预算，部分实体尚未显示",appearanceData,appearanceProblems);
         });
         cache.put(ck,result);return result;

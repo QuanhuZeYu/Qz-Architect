@@ -41,10 +41,11 @@ public final class PreviewSession {
         completionRows.put(part,new java.util.ArrayList<>(rows));rebuildCompletions();
         completionReady.add(part);
     }
-    private void rebuildCompletions(){completed.clear();completedEntities.clear();for(java.util.List<club.heiqi.qz_architect.core.instance.PreviewCompletions.Row> rows:completionRows.values())for(club.heiqi.qz_architect.core.instance.PreviewCompletions.Row row:rows)if(row.body)completed.add(new PreviewPart.Key(row.x,row.y,row.z));else completedEntities.add(row.entity);}
+    long completionRevision;
+    private void rebuildCompletions(){completionRevision++;completed.clear();completedEntities.clear();for(java.util.List<club.heiqi.qz_architect.core.instance.PreviewCompletions.Row> rows:completionRows.values())for(club.heiqi.qz_architect.core.instance.PreviewCompletions.Row row:rows)if(row.body)completed.add(new PreviewPart.Key(row.x,row.y,row.z));else completedEntities.add(row.entity);}
     void completionFacts(java.util.UUID nextRound,long revision){
         if(java.util.Objects.equals(round,nextRound)&&resultRevision==revision)return;
-        round=nextRound;resultRevision=revision;completionRows.clear();completed.clear();completedEntities.clear();completionReady.clear();completionFailed.clear();
+        completionRevision++;round=nextRound;resultRevision=revision;completionRows.clear();completed.clear();completedEntities.clear();completionReady.clear();completionFailed.clear();
     }
     long generation;
     boolean closed,active,failed;
@@ -56,9 +57,9 @@ public final class PreviewSession {
         transform=SpatialTransform.identity(sx,sy,sz).move(x,y,z);openingAnchor=null;status="局部准备中";
     }
     public void completed(long x,long y,long z,boolean value){
-        PreviewPart.Key key=new PreviewPart.Key(x,y,z);if(value)completed.add(key);else completed.remove(key);
+        PreviewPart.Key key=new PreviewPart.Key(x,y,z);if(value?completed.add(key):completed.remove(key))completionRevision++;
     }
-    void invalidate(){generation++;meshes.clear();nextX=nextY=nextZ=0;}
+    void invalidate(){generation++;for(PreviewBackend.Mesh mesh:meshes.values())mesh.close();meshes.clear();nextX=nextY=nextZ=0;}
     public double distanceSquared(double x,double y,double z){return distanceSquared(transform,sx,sy,sz,x,y,z);}
     static double distanceSquared(SpatialTransform transform,long sx,long sy,long sz,double x,double y,double z){
         if(transform==null)return 0;
