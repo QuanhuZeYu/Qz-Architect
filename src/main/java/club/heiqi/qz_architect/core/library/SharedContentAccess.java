@@ -51,8 +51,8 @@ public final class SharedContentAccess implements Closeable {
                 Map.Entry<Path, WatchKey> watch = iterator.next(); Path parent = watch.getKey();
                 if (parent.equals(directory) || importingParents.contains(parent)) continue;
                 boolean needed = false;
-                for (Entry entry : entries.values()) for (Path origin : entry.origins.keySet())
-                    if (origin.getParent().equals(parent)) { needed = true; break; }
+                for (Entry entry : entries.values())
+                    if (entry.path.getParent().equals(parent)) { needed = true; break; }
                 if (!needed) { watch.getValue().cancel(); iterator.remove(); }
             }
         }
@@ -81,7 +81,6 @@ public final class SharedContentAccess implements Closeable {
                 if (!version.equals(stamp(source))) throw new IOException("打开期间蓝图已变化");
                 Entry current = entries.get(identity);
                 Entry entry = new Entry(identity, source, version, reader);
-                entry.origins.put(source, version);
                 // 替换后旧租约不再参与事件枚举，必须先失效，不能留下脱离跟踪的读者。
                 if (current != null) { synchronized (current) { current.invalid=true; disposeIfUnused(current); } }
                 entries.put(identity, entry);
@@ -109,10 +108,9 @@ public final class SharedContentAccess implements Closeable {
                     for (Entry entry : entries.values()) entry.invalid = true;
                 } else {
                     Path changed = parent.resolve((Path) event.context()).toAbsolutePath().normalize();
-                    for (Entry entry : entries.values()) if (entry.path.equals(changed) || entry.origins.containsKey(changed)) {
+                    for (Entry entry : entries.values()) if (entry.path.equals(changed)) {
                         try {
-                            Stamp expected = entry.path.equals(changed) ? entry.version : entry.origins.get(changed);
-                            if (!expected.equals(stamp(changed))) entry.invalid = true;
+                            if (!entry.version.equals(stamp(changed))) entry.invalid = true;
                         } catch (IOException e) { entry.invalid = true; }
                     }
                 }
@@ -123,7 +121,6 @@ public final class SharedContentAccess implements Closeable {
                     // 被旧需求取消的key不能失效同路径重新注册之后取得的新用途。
                     if (removed) for (Entry entry : entries.values()) {
                         if (entry.path.getParent().equals(parent)) entry.invalid = true;
-                        for (Path origin : entry.origins.keySet()) if (origin.getParent().equals(parent)) entry.invalid = true;
                     }
                 }
                 pendingKey = null; pendingEvents = null; processed++;
@@ -185,7 +182,6 @@ public final class SharedContentAccess implements Closeable {
     private static final class Entry {
         final Object cacheVersion = new Object();
         final BlueprintIdentity identity; final Path path; final Stamp version; final BodyReader reader;
-        final Map<Path, Stamp> origins = new ConcurrentHashMap<>();
         volatile boolean invalid; boolean disposed; int users=1, reads;
         Entry(BlueprintIdentity identity,Path path,Stamp version,BodyReader reader) {
             this.identity=identity; this.path=path; this.version=version; this.reader=reader;

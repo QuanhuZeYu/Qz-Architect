@@ -2,7 +2,7 @@ package club.heiqi.qz_architect.client.ui;
 
 import java.util.Locale;
 import java.util.UUID;
-import java.util.function.BooleanSupplier;
+import club.heiqi.uilib.ui.reactive.ReadableSignal;
 import club.heiqi.qz_architect.client.ClientRuntime;
 import club.heiqi.qz_architect.client.ToolController;
 import club.heiqi.qz_architect.core.capture.CaptureJob;
@@ -10,6 +10,7 @@ import club.heiqi.qz_architect.core.tool.SingleplayerSession;
 import club.heiqi.uilib.ui.host.minecraft.MinecraftSceneScreen;
 import club.heiqi.uilib.ui.reactive.Signal;
 import club.heiqi.uilib.ui.scene.control.SceneScrollArea;
+import club.heiqi.uilib.ui.scene.control.SceneCommand;
 import club.heiqi.uilib.ui.scene.host.ScenePageContext;
 import club.heiqi.uilib.ui.scene.layout.Size;
 import club.heiqi.uilib.ui.scene.node.SceneNode;
@@ -43,7 +44,6 @@ final class CapturePage {
         @Override public void drawDefaultBackground(){if(Minecraft.getMinecraft().theWorld==null)super.drawDefaultBackground();}
     }
     private static final class Surface implements AutoCloseable {
-        private final ScenePageContext page;
         private final PanelStyle ui;
         private final ClientRuntime client;
         private final ToolController controller;
@@ -55,7 +55,7 @@ final class CapturePage {
         private boolean ready,closed,closing;
         private String sessionProblem="";
         Surface(ScenePageContext page,ClientRuntime client,ToolController controller){
-            this.page=page;ui=new PanelStyle(page,ToolText::trackedText);this.client=client;this.controller=controller;session=client.session();draft=controller.draftId();
+            ui=new PanelStyle(page,ToolText::trackedText);this.client=client;this.controller=controller;session=client.session();draft=controller.draftId();
             revision=page.domain().signal(0);problem=page.domain().signal("");ready=session!=null&&session.ready();page.own(this);
             SceneNode panel=PanelStyle.full(PanelStyle.column());ui.surface(panel);
             ui.header(panel,"capture","capture_hint",this::leave);
@@ -91,12 +91,10 @@ final class CapturePage {
                 if(active instanceof Screen&&((Screen)active).surface[0]==this)mc.displayGuiScreen(null);
             });
         }
-        private void button(SceneNode parent,String key,PanelStyle.ActionStyle style,BooleanSupplier enabled,Runnable action){
-            SceneNode node=ui.button(parent,()->ToolText.trackedText(key),style,()->{
-                if(!current()||closing||!enabled.getAsBoolean())return;
-                try{action.run();}catch(IllegalArgumentException|IllegalStateException error){problem.set(error.getMessage());changed();}
-            });
-            node.bind(NodeBinding.value(()->{revision.get();return current()&&!closing&&enabled.getAsBoolean();},SceneNode::enabled));
+        private void button(SceneNode parent,String key,PanelStyle.ActionStyle style,ReadableSignal<Boolean> enabled,Runnable action){
+            ui.button(parent,()->ToolText.trackedText(key),style,SceneCommand.of(
+                ()->{revision.get();return current()&&!closing&&enabled.get();},
+                ()->{try{action.run();}catch(IllegalArgumentException|IllegalStateException error){problem.set(error.getMessage());changed();}}));
         }
         private boolean canRestart(){
             if(controller.captureState()==ToolController.CaptureState.EDITING)return true;

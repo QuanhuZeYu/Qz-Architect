@@ -43,9 +43,9 @@ public final class InstanceFacts {
         this.phase=Objects.requireNonNull(phase); this.scan=Objects.requireNonNull(scan); this.transform=Objects.requireNonNull(transform);
         this.display=Objects.requireNonNull(display); this.opacity=opacity; this.contentProblem=contentProblem;
     }
-    InstanceFacts next(SpatialTransform transform, Phase phase, Scan scan, Display display, float opacity, String problem) {
-        return new InstanceFacts(id, owner, content, dimension, sizeX, sizeY, sizeZ, Math.incrementExact(revision), type,
-            phase, scan, transform, display, opacity, problem,construction,buildOn,buildStopping,containerLocked,round,resultRevision,discoveredRows,completedRows,buildProblem);
+    /** 配置变更保留当前扫描与建造事实，由宿主在提交边界裁决是否允许修改。 */
+    public InstanceFacts construction(ConstructionConfig config) {
+        return construction(config,buildOn,buildStopping,containerLocked,round,resultRevision,discoveredRows,completedRows,buildProblem);
     }
     public InstanceFacts construction(ConstructionConfig config,boolean enabled,boolean stopping,boolean locked,UUID round,long resultRevision,long rows,long completed,String problem){
         return new InstanceFacts(id,owner,content,dimension,sizeX,sizeY,sizeZ,Math.incrementExact(revision),type,phase,scan,transform,display,opacity,contentProblem,config,enabled,stopping,locked,round,resultRevision,rows,completed,problem);
@@ -55,6 +55,10 @@ public final class InstanceFacts {
         return new InstanceFacts(id,owner,content,dimension,sizeX,sizeY,sizeZ,Math.incrementExact(revision),type,
             Phase.ADJUSTING,Scan.NOT_REQUESTED,transform.move(x,y,z),display,opacity,contentProblem,
             construction,false,false,false,null,0,0,0,"");
+    }
+    /** 扫描、建造和容器收尾共用同一互斥事实；复原作业的运行状态归会话维护。 */
+    public boolean constructionBusy() {
+        return buildOn||buildStopping||containerLocked||scan==Scan.RUNNING||scan==Scan.STOPPING;
     }
     public boolean contentAvailable() { return contentProblem == null; }
 }

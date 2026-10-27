@@ -10,6 +10,7 @@ import java.util.Locale;
 import club.heiqi.uilib.host.desktop.DesktopPageServices;
 import club.heiqi.uilib.host.desktop.DesktopWindow;
 import club.heiqi.uilib.ui.reactive.Signal;
+import club.heiqi.uilib.ui.scene.control.SceneCommand;
 import club.heiqi.uilib.ui.scene.host.ScenePage;
 import club.heiqi.uilib.ui.scene.host.ScenePageContext;
 import club.heiqi.uilib.ui.scene.localization.LocalizationBinding;
@@ -62,15 +63,15 @@ public final class ArchitectDesktop {
             ui.header(menu,"desktop_title","desktop_hint",()->selected.set(Page.HOME));
             SceneNode body=ui.scroll(menu);
             ui.button(body,()->text.text("desktop_position"),PanelStyle.ActionStyle.PRIMARY,
-                ()->choose(DesktopInstanceExample.Scenario.CREATIVE,InstancePanel.Section.POSITION));
+                SceneCommand.of(()->!closed,()->choose(DesktopInstanceExample.Scenario.CREATIVE,InstancePanel.Section.POSITION)));
             ui.button(body,()->text.text("desktop_materials"),PanelStyle.ActionStyle.STANDARD,
-                ()->choose(DesktopInstanceExample.Scenario.SURVIVAL,InstancePanel.Section.MATERIALS));
+                SceneCommand.of(()->!closed,()->choose(DesktopInstanceExample.Scenario.SURVIVAL,InstancePanel.Section.MATERIALS)));
             for(DesktopInstanceExample.Scenario scenario:DesktopInstanceExample.Scenario.values()){
                 String key="desktop_"+scenario.name().toLowerCase(Locale.ROOT);
-                ui.button(body,()->text.text(key),PanelStyle.ActionStyle.STANDARD,()->choose(scenario));
+                ui.button(body,()->text.text(key),PanelStyle.ActionStyle.STANDARD,SceneCommand.of(()->!closed,()->choose(scenario)));
             }
-            ui.button(body,()->text.text("desktop_settings"),PanelStyle.ActionStyle.STANDARD,()->selected.set(Page.SETTINGS));
-            ui.button(body,()->"中文 / English",PanelStyle.ActionStyle.STANDARD,()->selectLanguage("zh_CN".equals(languageId.get())?"en_US":"zh_CN"));
+            ui.button(body,()->text.text("desktop_settings"),PanelStyle.ActionStyle.STANDARD,SceneCommand.of(()->!closed,()->selected.set(Page.SETTINGS)));
+            ui.button(body,()->"中文 / English",PanelStyle.ActionStyle.STANDARD,SceneCommand.of(()->!closed,()->selectLanguage("zh_CN".equals(languageId.get())?"en_US":"zh_CN")));
             SceneNode home=PanelStyle.frame(page,menu,true,94,48);home.bind(NodeBinding.value(()->selected.get()==Page.HOME,SceneNode::visible));
             settings=new SettingsPage(services.settings(),this::home);
             SceneNode configuration=settings.create(page);configuration.bind(NodeBinding.value(()->selected.get()==Page.SETTINGS,SceneNode::visible));

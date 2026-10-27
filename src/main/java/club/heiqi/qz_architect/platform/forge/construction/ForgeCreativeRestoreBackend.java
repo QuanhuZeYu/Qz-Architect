@@ -245,6 +245,11 @@ final class ForgeCreativeRestoreBackend implements CreativeRestoreJob.Backend {
         }
         List<CreativeRestoreJob.Operation> operations=new ArrayList<>();List<Work> batchWork=new ArrayList<>();
         long occupied=0,minimum=512;Work first=null;boolean attempted=false;
+        if(stage==0){
+            CreativeRestoreJob.Next next=nextUnit(available,limit,deadline);
+            if(next!=null)return next;
+            attempted=true;
+        }
         while(stage<PHASES.length&&occupied<available&&(!attempted||System.nanoTime()<deadline)){
             attempted=true;
             check();int phase=PHASES[stage];Work work;byte[] payload;long workCharge;
@@ -256,43 +261,6 @@ final class ForgeCreativeRestoreBackend implements CreativeRestoreJob.Backend {
                 }
                 if(workCharge>available-occupied){minimum=workCharge;break;}
                 queuedWork=null;
-            }else if(phase==0){
-                if(unit==null){
-                    ConstructionUnits.Unit bounds=blocksEnded?null:units.next();
-                    if(bounds==null){
-                        blocksEnded=true;
-                        if(!prepared.isEmpty())return publishUnit();
-                        if(outstanding!=0)return empty(512,false,true);
-                        for(ConstructionSliceSpool spool:spools)if(spool!=null)spool.seal(true);
-                        stage++;continue;
-                    }
-                    unit=attachments.open(bounds);
-                }
-                if(!unit.advance(deadline))break;
-                long[] point=deferred==null?unit.bounds.next():deferred;deferred=null;
-                if(point==null){
-                    try{unit.close();}finally{unit=null;}
-                    if(!prepared.isEmpty())return publishUnit();
-                    continue;
-                }
-                try{
-                    work=deferredWork;deferredWork=null;
-                    if(work==null)work=cell(point,deadline);
-                    if(work==null){deferred=point;break;}
-                    payload=work.encode();
-                }catch(ForgeConstructionAttachments.TemporaryIndexFailure error){throw error;}
-                catch(IOException|RuntimeException error){reading=null;check();problem(new IOException("来源格位失败 @ "+point[0]+","+point[1]+","+point[2],error));continue;}
-                long charged=charge(payload.length);
-                if(charged>limit){problem(new IOException("单条创造恢复资料超过快照额度 @ "+point[0]+","+point[1]+","+point[2]));continue;}
-                if(charged>available-preparedBytes){
-                    deferred=point;
-                    // 已解码的单条工作区与原有 reading 一样有片段上限；下一批无需重读已消费的附加流。
-                    deferredWork=work;
-                    if(!prepared.isEmpty())return publishUnit();
-                    minimum=charged;break;
-                }
-                prepared.add(work);preparedBytes+=charged;total=Math.incrementExact(total);
-                continue;
             }else if(phase==3){
                 if(lightsEnded){
                     if(!operations.isEmpty())break;
@@ -303,10 +271,10 @@ final class ForgeCreativeRestoreBackend implements CreativeRestoreJob.Backend {
                 if(charge(payload.length)>limit){
                     if(available-occupied<512){minimum=512;break;}
                     operations.add(rejected(phase,"光照动作超过当前快照额度 @ "+lightX+","+lightZ));occupied+=512;
-                    if(lightZ<maxLightZ)lightZ++;else{lightZ=minLightZ;if(lightX<maxLightX)lightX++;else lightsEnded=true;}total=Math.incrementExact(total);continue;
+                    advanceLight();continue;
                 }
                 if(charge(payload.length)>available-occupied){minimum=charge(payload.length);break;}
-                if(lightZ<maxLightZ)lightZ++;else{lightZ=minLightZ;if(lightX<maxLightX)lightX++;else lightsEnded=true;}total=Math.incrementExact(total);workCharge=charge(payload.length);
+                advanceLight();workCharge=charge(payload.length);
             }else if(phase==2){
                 if(entityOrdinal==reader.entityCount()){
                     if(!operations.isEmpty())break;
@@ -339,10 +307,60 @@ final class ForgeCreativeRestoreBackend implements CreativeRestoreJob.Backend {
             if(first==null)first=work;
             operations.add(work.operation());batchWork.add(work);occupied+=workCharge;
         }
-        unchanged();detail=stage==0?"流式准备16³建造单元（已就绪 "+prepared.size()+" 格）":stage<NAMES.length?NAMES[stage]:"恢复清单已消费";
+        unchanged();detail=stage<NAMES.length?NAMES[stage]:"恢复清单已消费";
         return operations.isEmpty()?empty(minimum,stage==PHASES.length,false):publish(operations,batchWork,occupied);
     }
-    /** 未完成的单元跨后台时间片继续积累，完成单元或用尽快照额度才交接宿主。 */
+    private void advanceLight(){
+        if(lightZ<maxLightZ)lightZ++;
+        else{lightZ=minLightZ;if(lightX<maxLightX)lightX++;else lightsEnded=true;}
+        total=Math.incrementExact(total);
+    }
+    /** 方块阶段独占当前单元与解码工作区；返回 null 表示全部单元已确认，可继续后续阶段。 */
+    private CreativeRestoreJob.Next nextUnit(long available,long limit,long deadline)throws IOException {
+        long minimum=512;boolean attempted=false;
+        while(available>0&&(!attempted||System.nanoTime()<deadline)){
+            attempted=true;check();
+            if(unit==null){
+                ConstructionUnits.Unit bounds=blocksEnded?null:units.next();
+                if(bounds==null){
+                    blocksEnded=true;
+                    if(!prepared.isEmpty())return publishUnit();
+                    if(outstanding!=0)return empty(512,false,true);
+                    for(ConstructionSliceSpool spool:spools)if(spool!=null)spool.seal(true);
+                    stage++;return null;
+                }
+                unit=attachments.open(bounds);
+            }
+            if(!unit.advance(deadline))break;
+            long[] point=deferred==null?unit.bounds.next():deferred;deferred=null;
+            if(point==null){
+                try{unit.close();}finally{unit=null;}
+                if(!prepared.isEmpty())return publishUnit();
+                continue;
+            }
+            Work work;byte[] payload;
+            try{
+                work=deferredWork;deferredWork=null;
+                if(work==null)work=cell(point,deadline);
+                if(work==null){deferred=point;break;}
+                payload=work.encode();
+            }catch(ForgeConstructionAttachments.TemporaryIndexFailure error){throw error;}
+            catch(IOException|RuntimeException error){reading=null;check();problem(new IOException("来源格位失败 @ "+point[0]+","+point[1]+","+point[2],error));continue;}
+            long charged=charge(payload.length);
+            if(charged>limit){problem(new IOException("单条创造恢复资料超过快照额度 @ "+point[0]+","+point[1]+","+point[2]));continue;}
+            if(charged>available-preparedBytes){
+                deferred=point;
+                // 已解码的单条工作区与原有 reading 一样有片段上限；下一批无需重读已消费的附加流。
+                deferredWork=work;
+                if(!prepared.isEmpty())return publishUnit();
+                minimum=charged;break;
+            }
+            prepared.add(work);preparedBytes+=charged;total=Math.incrementExact(total);
+        }
+        unchanged();detail="流式准备16³建造单元（已就绪 "+prepared.size()+" 格）";
+        return empty(minimum,false,false);
+    }
+    /** 完整单元或已达额度的部分交接宿主，当前解码工作区不进入已发布批次。 */
     private CreativeRestoreJob.Next publishUnit()throws IOException {
         unchanged();List<CreativeRestoreJob.Operation> result=new ArrayList<>(prepared.size());
         List<Work> work=new ArrayList<>(prepared);

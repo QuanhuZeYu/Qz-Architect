@@ -13,7 +13,6 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentLinkedQueue;
-import java.util.concurrent.ExecutorService;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BooleanSupplier;
@@ -63,9 +62,6 @@ public final class ServerRuntime implements SingleplayerSession.Backend {
     private final SessionWorker constructionWorker = new SessionWorker("qz-architect-construction", "创造复原", 3, this::workerClosed);
     // 四个查询与失效交接共用六个在途位置；关闭尾任务另有预留位置。
     private final SessionWorker materialWorker = new SessionWorker("qz-architect-material", "材料查询", 6, this::workerClosed);
-    // 配置不排在大蓝图的准备/读写后面，关闭探针只等待自身的小文件保存。
-    private final ExecutorService settingsExecutor=new java.util.concurrent.ThreadPoolExecutor(1,1,0,java.util.concurrent.TimeUnit.MILLISECONDS,
-        new java.util.concurrent.ArrayBlockingQueue<>(1),runnable -> {Thread thread=new Thread(runnable,"qz-architect-settings");thread.setDaemon(true);return thread;});
     private final ConcurrentLinkedQueue<Runnable> messages = new ConcurrentLinkedQueue<>();
     private final JobScheduler scheduler = new JobScheduler();
     private final SnapshotBudget snapshotBudget = new SnapshotBudget(scheduler, 8L * 1024 * 1024);
@@ -292,29 +288,16 @@ public final class ServerRuntime implements SingleplayerSession.Backend {
         mutate(() -> {
             try {
                 InstanceFacts facts=instance(id);authorize(facts);
-                if(restores.running(id)||constructionBusy(facts))throw new IllegalArgumentException("请先停止实例建造再修改顺序");
+                if(restores.running(id)||facts.constructionBusy())throw new IllegalArgumentException("请先停止实例建造再修改顺序");
                 List<InstanceFacts> candidate=new ArrayList<>(instances);
-                candidate.set(candidate.indexOf(facts),facts.construction(config,facts.buildOn,facts.buildStopping,facts.containerLocked,facts.round,facts.resultRevision,facts.discoveredRows,facts.completedRows,facts.buildProblem));
+                candidate.set(candidate.indexOf(facts),facts.construction(config));
                 save(candidate,id,reply);
             }catch(IllegalArgumentException error){try{reply.accept(Outcome.failed(error.getMessage()));}finally{nextMutation();}}
         });
     }
-    private static boolean constructionBusy(InstanceFacts facts) {
-        return facts.buildOn||facts.buildStopping||facts.containerLocked||facts.scan==InstanceFacts.Scan.RUNNING||facts.scan==InstanceFacts.Scan.STOPPING;
-    }
     private void authorize(InstanceFacts facts) {
         EntityPlayerMP player=owner();
         if(!facts.owner.equals(player.getUniqueID())||facts.dimension!=player.dimension)throw new IllegalArgumentException("请在实例所在维度操作自己的实例");
-    }
-    @Override public void configureDiagnostics(boolean debug, boolean efficiency, Consumer<Outcome<UUID>> reply) {
-        requireReady(); owner();
-        try { settingsExecutor.execute(() -> {
-            Outcome<UUID> result;
-            try{ArchitectDiagnostics.save(debug,efficiency,()->!closed);result=Outcome.ok(null);}
-            catch(IOException | RuntimeException error){LOG.error("诊断配置保存失败",error);result=Outcome.failed("诊断配置保存失败："+error.getMessage());}
-            Outcome<UUID> fixed=result;
-            post(() -> {if(fixed.success()&&!debug)backgroundDelayMillis=0;reply.accept(fixed);});
-        }); } catch(java.util.concurrent.RejectedExecutionException busy) { reply.accept(Outcome.failed("诊断配置正在保存，请稍后重试")); }
     }
 
     // 每次变更持有队首直到保存结果回宿主；下一候选只能基于已成功发布的事实生成。
@@ -405,7 +388,7 @@ public final class ServerRuntime implements SingleplayerSession.Backend {
                 InstanceFacts facts=instance(id);authorize(facts);
                 // 以队首事实裁决来源版本，覆盖客户端检查之后和异步保存排队期间的变化。
                 if(facts.revision!=expectedRevision)throw new IllegalArgumentException("实例已变化，请重新调整位置");
-                if(restores.running(id)||constructionBusy(facts))throw new IllegalArgumentException("请先停止该实例的建造作业再调整位置");
+                if(restores.running(id)||facts.constructionBusy())throw new IllegalArgumentException("请先停止该实例的建造作业再调整位置");
                 SpatialTransform transform=facts.transform.move(target[0],target[1],target[2]);
                 WorldServer world=world(facts.dimension);
                 long[] first=transform.cell(0,0,0),last=transform.cell(facts.sizeX-1,facts.sizeY-1,facts.sizeZ-1);
@@ -428,7 +411,7 @@ public final class ServerRuntime implements SingleplayerSession.Backend {
             try {
                 // 排队期间实例和玩家可能变化，执行队首动作时重新裁决。
                 InstanceFacts facts=instance(instance);authorize(facts);
-                if(restores.running(instance)||constructionBusy(facts))throw new IllegalArgumentException("请先停止该实例的建造作业");
+                if(restores.running(instance)||facts.constructionBusy())throw new IllegalArgumentException("请先停止该实例的建造作业");
                 List<InstanceFacts> candidate=new ArrayList<>(instances);candidate.remove(facts);
                 save(candidate,instance,result -> {
                     if(result.success())restores.removed(instance);
@@ -521,7 +504,6 @@ public final class ServerRuntime implements SingleplayerSession.Backend {
             .whenComplete((ignored,failure)->captureWorker.shutdown());
         // 恢复作业可能在在途 Future 完成时才投递收尾；实际完成后才关闭其 owner。
         restoresClosed.whenComplete((ignored, failure) -> constructionWorker.shutdown());
-        settingsExecutor.shutdown();
     }
     private void workerClosed() {
         if (temporaryWorkers.decrementAndGet() != 0) return;

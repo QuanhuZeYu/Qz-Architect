@@ -2,6 +2,7 @@ package club.heiqi.qz_architect.client.ui;
 
 import club.heiqi.uilib.ui.reactive.ReadableSignal;
 import club.heiqi.uilib.ui.scene.control.SceneDialog;
+import club.heiqi.uilib.ui.scene.control.SceneCommand;
 import club.heiqi.uilib.ui.scene.control.SceneField;
 import club.heiqi.uilib.ui.scene.host.ScenePageContext;
 import club.heiqi.uilib.ui.scene.node.SceneNode;
@@ -17,10 +18,8 @@ final class LibraryManagement {
         SceneNode card=ui.card(group);
         card.add(ui.field(model.name,()->new SceneField.Labels(ToolText.trackedText("library_name"),
             ToolText.trackedText("library_name_hint"),PanelStyle.error(model.name)),()->!model.actionable() || model.loading.get() || model.deleting(),submission->model.name.accept(submission,submission.text)));
-        SceneNode save=ui.button(card,()->ToolText.trackedText("library_save"),PanelStyle.ActionStyle.STANDARD,()->{
-            if(interactive.get())model.rename();
-        });
-        save.bind(NodeBinding.value(()->interactive.get() && model.canRename(),SceneNode::enabled));
+        ui.button(card,()->ToolText.trackedText("library_save"),PanelStyle.ActionStyle.STANDARD,
+            SceneCommand.of(()->interactive.get()&&model.canRename(),model::rename));
     }
 
     static SceneNode confirmation(ScenePageContext page,PanelStyle ui,LibraryBrowser model) {
@@ -31,10 +30,10 @@ final class LibraryManagement {
         ui.label(body,"library_delete_references",true);
         ui.text(body,()->model.operating.get()?ToolText.trackedText("library_deleting"):model.actionProblem.get(),true);
         SceneNode footer=club.heiqi.uilib.ui.scene.layout.SceneLayouts.wrap(8);
-        SceneNode cancel=ui.button(footer,()->ToolText.trackedText("cancel"),PanelStyle.ActionStyle.STANDARD,model::cancelDelete);
-        cancel.bind(NodeBinding.value(()->!model.operating.get(),SceneNode::enabled));
-        SceneNode confirm=ui.button(footer,()->ToolText.trackedText("library_delete_confirm"),PanelStyle.ActionStyle.DANGER,model::delete);
-        confirm.bind(NodeBinding.value(()->model.actionable() && !model.loading.get(),SceneNode::enabled));
+        SceneNode cancel=ui.button(footer,()->ToolText.trackedText("cancel"),PanelStyle.ActionStyle.STANDARD,
+            SceneCommand.of(()->!model.operating.get(),model::cancelDelete));
+        ui.button(footer,()->ToolText.trackedText("library_delete_confirm"),PanelStyle.ActionStyle.DANGER,
+            SceneCommand.of(()->model.actionable()&&!model.loading.get(),model::delete));
         return SceneDialog.create(page,page.theme(),model::deleting,
             ()->new SceneDialog.Options(ToolText.trackedText("library_delete_title"),PanelStyle.em(page)*38,
                 Math.max(1,Math.min(page.viewportHeight().get(),PanelStyle.em(page)*26))),

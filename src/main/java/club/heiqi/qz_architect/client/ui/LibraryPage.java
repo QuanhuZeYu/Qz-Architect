@@ -94,10 +94,8 @@ final class LibraryPage {
         private boolean interactive(){return !closing && !closed && model.actionable() && !model.deleting() && !search.snapshot().get().composing && !model.name.snapshot().get().composing;}
         private void tab(SceneNode parent,String key,boolean instances) {
             SceneNode content=PanelStyle.column().size(Size.natural(),Size.natural());ui.label(content,key,false);
-            SceneNode node=ui.entry(parent,()->ToolText.trackedText(key),content,()->instanceTab.get()==instances,()->{
-                if(interactive())instanceTab.set(instances);
-            });
-            node.size(Size.natural(),Size.natural()).bind(NodeBinding.value(this::interactive,SceneNode::enabled));
+            ui.entry(parent,()->ToolText.trackedText(key),content,()->instanceTab.get()==instances,
+                SceneCommand.of(this::interactive,()->instanceTab.set(instances))).size(Size.natural(),Size.natural());
         }
         private SceneNode section(SceneNode panel,boolean instances) {
             SceneNode section=PanelStyle.full(PanelStyle.column()).padding(12); panel.add(section);
@@ -135,8 +133,8 @@ final class LibraryPage {
                 ui.ellipsis(content,()->card.get().name,false);
                 ui.text(content,()->size(card.get()),true);
                 SceneNode owner=PanelStyle.column();
-                SceneNode entry=ui.entry(owner,()->card.get().name,content,()->model.selected.get()!=null && model.selected.get().identity.equals(card.get().identity),()->model.select(card.get()));
-                entry.size(Size.fill(1),Size.natural()).bind(NodeBinding.value(()->interactive() && !model.loading.get(),SceneNode::enabled)); return owner;
+                ui.entry(owner,()->card.get().name,content,()->model.selected.get()!=null && model.selected.get().identity.equals(card.get().identity),
+                    SceneCommand.of(()->interactive()&&!model.loading.get(),()->model.select(card.get()))).size(Size.fill(1),Size.natural()); return owner;
             }));
             list.add(ScenePagination.create(page,page.theme(),()->ToolText.trackedText("page",model.cardPage.get()+1),
                 ()->ToolText.trackedText("first_page"),SceneCommand.of(()->interactive()&&!model.loading.get()&&model.cardPage.get()>0,model::firstPage),
@@ -183,8 +181,8 @@ final class LibraryPage {
                 ui.text(content,()->instanceTitle(facts.get()),false);
                 ui.text(content,()->anchor(facts.get()),true);
                 SceneNode owner=PanelStyle.column();
-                SceneNode entry=ui.entry(owner,()->instanceTitle(facts.get()),content,()->facts.get().id.equals(model.selectedInstance.get()),()->model.selectInstance(facts.get().id));
-                entry.size(Size.fill(1),Size.natural()).bind(NodeBinding.value(this::interactive,SceneNode::enabled));return owner;
+                ui.entry(owner,()->instanceTitle(facts.get()),content,()->facts.get().id.equals(model.selectedInstance.get()),
+                    SceneCommand.of(this::interactive,()->model.selectInstance(facts.get().id))).size(Size.fill(1),Size.natural());return owner;
             }));
             list.add(ScenePagination.create(page,page.theme(),()->ToolText.trackedText("page",model.instancePage.get()+1),
                 ()->ToolText.trackedText("previous_page"),SceneCommand.of(()->interactive()&&model.instancePage.get()>0,()->model.turnInstances(-1)),
@@ -212,10 +210,9 @@ final class LibraryPage {
             ui.text(body,()->model.selectedInstance.get()==null?"":ToolText.trackedText("interaction_remove_confirm_hint",PanelStyle.shortId(model.selectedInstance.get())),false);
             ui.text(body,model::message,true);
             SceneNode footer=SceneLayouts.wrap(8);
-            SceneNode cancel=ui.button(footer,()->ToolText.trackedText("cancel"),PanelStyle.ActionStyle.STANDARD,()->model.removeConfirm.set(null));
-            cancel.bind(NodeBinding.value(()->!model.operating.get(),SceneNode::enabled));
-            SceneNode confirm=ui.button(footer,()->ToolText.trackedText("remove_confirm"),PanelStyle.ActionStyle.DANGER,model::remove);
-            confirm.bind(NodeBinding.value(model::canRemove,SceneNode::enabled));
+            SceneNode cancel=ui.button(footer,()->ToolText.trackedText("cancel"),PanelStyle.ActionStyle.STANDARD,
+                SceneCommand.of(()->!model.operating.get(),()->model.removeConfirm.set(null)));
+            ui.button(footer,()->ToolText.trackedText("remove_confirm"),PanelStyle.ActionStyle.DANGER,SceneCommand.of(model::canRemove,model::remove));
             return SceneDialog.create(page,page.theme(),this::confirming,
                 ()->new SceneDialog.Options(ToolText.trackedText("interaction_remove_confirm_title"),PanelStyle.em(page)*38,
                     Math.max(1,Math.min(page.viewportHeight().get()-PanelStyle.em(page)*2,PanelStyle.em(page)*24))),
@@ -244,8 +241,7 @@ final class LibraryPage {
         private String instanceTitle(InstanceFacts facts){return ToolText.trackedText("instance",PanelStyle.shortId(facts.id),facts.dimension);}
         private String anchor(InstanceFacts facts){return ToolText.trackedText("anchor",facts.transform.anchor(SpatialTransform.Axis.X),facts.transform.anchor(SpatialTransform.Axis.Y),facts.transform.anchor(SpatialTransform.Axis.Z));}
         private SceneNode button(SceneNode parent,String key,PanelStyle.ActionStyle style,ReadableSignal<Boolean> enabled,Runnable action) {
-            SceneNode node=ui.button(parent,()->ToolText.trackedText(key),style,()->{if(interactive() && enabled.get())action.run();});
-            return node.bind(NodeBinding.value(()->interactive() && enabled.get(),SceneNode::enabled));
+            return ui.button(parent,()->ToolText.trackedText(key),style,SceneCommand.of(()->interactive()&&enabled.get(),action));
         }
         void poll(){if(closed)return;if(!model.current()){leave();return;}model.poll();if(interaction!=null)interaction.poll();}
         private void leave(){

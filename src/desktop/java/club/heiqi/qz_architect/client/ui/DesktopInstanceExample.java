@@ -98,7 +98,6 @@ final class DesktopInstanceExample implements InstancePort,SingleplayerSession.B
     @Override public void library(String query,UUID cursor,Consumer<SingleplayerSession.Outcome<SingleplayerSession.LibraryPage>> reply){throw unavailable();}
     @Override public void renameBlueprint(BlueprintIdentity content,String name,Consumer<SingleplayerSession.Outcome<BlueprintIdentity>> reply){throw unavailable();}
     @Override public void deleteBlueprint(BlueprintIdentity content,Consumer<SingleplayerSession.Outcome<UUID>> reply){throw unavailable();}
-    @Override public void configureDiagnostics(boolean debug,boolean efficiency,Consumer<SingleplayerSession.Outcome<UUID>> reply){throw unavailable();}
     @Override public void place(BlueprintIdentity content,int dimension,long[] target,double[] look,Consumer<SingleplayerSession.Outcome<InstanceFacts>> reply){throw unavailable();}
     @Override public void close(){session.close();}
 }

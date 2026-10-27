@@ -4,6 +4,7 @@ import java.util.UUID;
 import java.util.function.Consumer;
 import club.heiqi.uilib.ui.reactive.ReadableSignal;
 import club.heiqi.uilib.ui.scene.control.SceneAppearance;
+import club.heiqi.uilib.ui.scene.control.SceneCommand;
 import club.heiqi.uilib.ui.scene.control.SceneDensity;
 import club.heiqi.uilib.ui.scene.control.SceneIconButton;
 import club.heiqi.uilib.ui.scene.control.SceneLabel;
@@ -75,15 +76,15 @@ final class PanelStyle {
         SceneNode content=column().bind(NodeBinding.value(()->Math.max(4,em(page)/2),SceneNode::padding));
         attach(parent,appearance.card(content,()->appearance.colors.get().surface));return content;
     }
-    SceneNode button(SceneNode parent,ReadableSignal<String> text,ActionStyle style,Runnable action){
+    SceneNode button(SceneNode parent,ReadableSignal<String> text,ActionStyle style,SceneCommand command){
         SceneNode node;
         if(style==ActionStyle.DANGER){
             SceneNode content=SceneLabel.create(page,text,()->appearance.colors.get().theme(1,appearance.colors.get().error,0));
-            node=appearance.action(text,content,action,SceneAppearance.Role.OUTLINE,()->false);
-        }else node=appearance.action(text,null,action,style==ActionStyle.PRIMARY?SceneAppearance.Role.PRIMARY:style==ActionStyle.QUIET?SceneAppearance.Role.GHOST:SceneAppearance.Role.OUTLINE);
+            node=appearance.action(text,content,command,SceneAppearance.Role.OUTLINE,()->false);
+        }else node=appearance.action(text,(SceneIconButton.Symbol)null,command,style==ActionStyle.PRIMARY?SceneAppearance.Role.PRIMARY:style==ActionStyle.QUIET?SceneAppearance.Role.GHOST:SceneAppearance.Role.OUTLINE);
         return attach(parent,node);
     }
-    SceneNode entry(SceneNode parent,ReadableSignal<String> name,SceneNode content,ReadableSignal<Boolean> selected,Runnable action){return attach(parent,appearance.action(name,content,action,SceneAppearance.Role.ENTRY,selected));}
+    SceneNode entry(SceneNode parent,ReadableSignal<String> name,SceneNode content,ReadableSignal<Boolean> selected,SceneCommand command){return attach(parent,appearance.action(name,content,command,SceneAppearance.Role.ENTRY,selected));}
     SceneNode tabs(SceneNode parent){
         SceneNode tabs=SceneLayouts.wrap(4).size(Size.natural(),Size.natural()).padding(4);
         attach(parent,appearance.card(tabs,()->appearance.colors.get().surface).size(Size.natural(),Size.natural()));return tabs;

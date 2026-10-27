@@ -3,6 +3,7 @@ package club.heiqi.qz_architect.client.ui;
 import club.heiqi.qz_architect.core.space.SpatialTransform.Axis;
 import club.heiqi.uilib.ui.reactive.ReadableSignal;
 import club.heiqi.uilib.ui.scene.control.SceneAppearance;
+import club.heiqi.uilib.ui.scene.control.SceneCommand;
 import club.heiqi.uilib.ui.scene.control.SceneTextField;
 import club.heiqi.uilib.ui.scene.control.SceneField;
 import club.heiqi.uilib.ui.scene.edit.SceneEditState;
@@ -57,10 +58,10 @@ final class PositionEditor {
         ui.text(exact,draft::problem,true);
         ui.label(exact,"position_exact_hint",true);
         SceneNode actions=ui.actions(exact);
-        ui.button(actions,()->text.text("position_apply"),PanelStyle.ActionStyle.PRIMARY,()->draft.commit(null,0,null,null))
-            .bind(NodeBinding.value(()->draft.canAdjust()&&draft.dirty(),SceneNode::enabled));
-        ui.button(actions,()->text.text("position_discard"),PanelStyle.ActionStyle.QUIET,draft::reset)
-            .bind(NodeBinding.value(()->draft.canEdit()&&draft.dirty(),SceneNode::enabled));
+        ui.button(actions,()->text.text("position_apply"),PanelStyle.ActionStyle.PRIMARY,
+            SceneCommand.of(()->draft.canAdjust()&&draft.dirty(),()->draft.commit(null,0,null,null)));
+        ui.button(actions,()->text.text("position_discard"),PanelStyle.ActionStyle.QUIET,
+            SceneCommand.of(()->draft.canEdit()&&draft.dirty(),draft::reset));
         SceneNode movement=PanelStyle.cell(columns);ui.heading(movement,"position_planar");
         ui.text(movement,()->text.text("position_reference",text.text("position_"+model.forward.key),model.forward.coordinate()),true);
         ReadableSignal<Boolean> adjustable=draft::canAdjust;

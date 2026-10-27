@@ -41,12 +41,11 @@ final class InstanceInteraction implements AutoCloseable {
     boolean current(){
         return !closed&&port.current()&&session!=null&&session.active();
     }
-    private static <T> void update(Signal<T> signal,T next){if(!Objects.equals(signal.get(),next))signal.set(next);}
     void poll(){
         if(!current())return;
         boolean nextCreative=port.creative();
         if(creative.get()!=nextCreative)cancelConfirm();
-        update(ready,session.ready());update(creative,nextCreative);update(availability,session.problem());
+        ready.set(session.ready());creative.set(nextCreative);availability.set(session.problem());
         List<InstanceFacts> instances=session.instances();
         if(instanceSnapshot!=instances){
             instanceSnapshot=instances;InstanceFacts next=null;
@@ -60,8 +59,8 @@ final class InstanceInteraction implements AutoCloseable {
             for(SingleplayerSession.RestoreStatus item:statuses)if(item.instance.equals(id)){next=item;break;}
             if(!same(restore.get(),next)){restore.set(next);cancelConfirm();}
         }
-        if(!canStart())update(confirm,false);
-        if(!canRemove())update(removeConfirm,false);
+        if(!canStart())confirm.set(false);
+        if(!canRemove())removeConfirm.set(false);
     }
     private static boolean same(SingleplayerSession.RestoreStatus a,SingleplayerSession.RestoreStatus b){
         return a==b||a!=null&&b!=null&&a.instance.equals(b.instance)&&a.state.equals(b.state)&&Objects.equals(a.detail,b.detail)&&a.completed==b.completed&&a.total==b.total;
@@ -69,7 +68,7 @@ final class InstanceInteraction implements AutoCloseable {
     boolean running(){SingleplayerSession.RestoreStatus status=restore.get();return status!=null&&"RUNNING".equals(status.state);}
     boolean constructionBusy(){
         InstanceFacts item=facts.get();
-        return InstanceMovementRules.constructionBusy(item);
+        return item!=null&&item.constructionBusy();
     }
     boolean actionable(){return current()&&ready.get()&&facts.get()!=null&&!operating.get();}
     boolean canStart(){InstanceFacts item=facts.get();return actionable()&&creative.get()&&!running()&&!constructionBusy()&&item.contentAvailable();}
@@ -88,7 +87,7 @@ final class InstanceInteraction implements AutoCloseable {
     }
     void askRestore(){poll();if(canStart()){cancelConfirm();problem.set("");notice.set("");confirm.set(true);}}
     void askRemove(){poll();if(canRemove()){cancelConfirm();problem.set("");notice.set("");removeConfirm.set(true);}}
-    void cancelConfirm(){update(confirm,false);update(removeConfirm,false);}
+    void cancelConfirm(){confirm.set(false);removeConfirm.set(false);}
     void start(){poll();if(confirm.get()&&canStart())submit("restore_submitting","",reply->session.restore(id,reply));}
     void stop(){poll();if(canStop())submit("restore_stopping","",reply->session.stopRestore(id,reply));}
     void remove(){poll();if(removeConfirm.get()&&canRemove())submit("interaction_removing","interaction_remove_done",reply->session.remove(id,reply));}

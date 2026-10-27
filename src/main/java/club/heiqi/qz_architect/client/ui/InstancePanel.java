@@ -3,13 +3,13 @@ package club.heiqi.qz_architect.client.ui;
 import java.util.Arrays;
 import java.util.Locale;
 import java.util.UUID;
-import java.util.function.BooleanSupplier;
+import club.heiqi.uilib.ui.reactive.ReadableSignal;
 import club.heiqi.qz_architect.core.instance.InstanceFacts;
 import club.heiqi.qz_architect.core.space.SpatialTransform.Axis;
 import club.heiqi.qz_architect.core.tool.SingleplayerSession;
-import club.heiqi.uilib.ui.reactive.Owner;
 import club.heiqi.uilib.ui.reactive.Signal;
 import club.heiqi.uilib.ui.scene.control.SceneDialog;
+import club.heiqi.uilib.ui.scene.control.SceneCommand;
 import club.heiqi.uilib.ui.scene.control.SceneScrollArea;
 import club.heiqi.uilib.ui.scene.control.SceneTabs;
 import club.heiqi.uilib.ui.scene.host.ScenePageContext;
@@ -26,7 +26,6 @@ final class InstancePanel implements AutoCloseable {
     private final PanelStyle ui;
     private final InstanceInteraction model;
     private final MaterialDemandModel materials;
-    private final InstancePort port;
     private final Signal<Section> selected;
     private final PanelText text;
     private final Runnable onLeave;
@@ -37,10 +36,10 @@ final class InstancePanel implements AutoCloseable {
         this(page,port,instance,text,onLeave,Section.BUILD);
     }
     InstancePanel(ScenePageContext page,InstancePort port,UUID instance,PanelText text,Runnable onLeave,Section initial){
-        this.page=page;this.text=text;this.onLeave=onLeave;this.port=port;
+        this.page=page;this.text=text;this.onLeave=onLeave;
         ui=new PanelStyle(page,text);model=new InstanceInteraction(page,port,instance,text);
         materials=new MaterialDemandModel(page,model,port);
-        Owner owner=page.scope().child();selected=page.domain().signal(initial);
+        selected=page.domain().signal(initial);
         SceneNode panel=PanelStyle.full(PanelStyle.column());ui.surface(panel);
         ui.header(panel,"interaction","interaction_hint",this::leave);
         SceneNode identity=PanelStyle.column().padding(12);panel.add(identity);
@@ -54,7 +53,7 @@ final class InstancePanel implements AutoCloseable {
             next->{if(!closed&&!closing&&!model.confirming()){selected.set(next);materials.poll(next==Section.MATERIALS);}},
             new SceneTabs.Options().variant(SceneTabs.Variant.SEGMENTED)).node().padding(12));
         footer(panel);
-        root=SceneLayouts.overlay().own(owner).add(PanelStyle.frame(page,panel,true,94,60,44));
+        root=SceneLayouts.overlay().add(PanelStyle.frame(page,panel,true,94,60,44));
         root.add(confirmation(false));root.add(confirmation(true));
         root.onEscape(()->{if(model.confirming())model.cancelConfirm();else leave();return true;});
         root.bind((runtime,node,bindingOwner)->new BindingActivation(){
@@ -137,18 +136,13 @@ final class InstancePanel implements AutoCloseable {
     private void direction(SceneNode parent,Axis axis,boolean reverse){
         String key="order_"+axis.name().toLowerCase(Locale.ROOT)+(reverse?"_negative":"_positive");
         SceneNode content=PanelStyle.column();ui.text(content,axis.name()+(reverse?"−":"+"),false);
-        SceneNode option=ui.entry(parent,()->text.text(key),content,()->model.direction(axis,reverse),()->{
-            if(!closed&&!closing&&model.canConfigure())model.configure(axis,reverse);
-        });
-        option.size(Size.fill(1),Size.natural());
-        option.bind(NodeBinding.value(()->!closed&&!closing&&model.canConfigure(),SceneNode::enabled));
+        ui.entry(parent,()->text.text(key),content,()->model.direction(axis,reverse),
+            SceneCommand.of(()->!closed&&!closing&&model.canConfigure(),()->model.configure(axis,reverse)))
+            .size(Size.fill(1),Size.natural());
     }
-    private SceneNode button(SceneNode parent,String key,PanelStyle.ActionStyle style,BooleanSupplier enabled,Runnable action){
-        SceneNode node=ui.button(parent,()->text.text(key),style,()->{
-            if(closed||closing||!model.current())return;
-            if(enabled.getAsBoolean())action.run();
-        });
-        return node.bind(NodeBinding.value(()->!closed&&!closing&&enabled.getAsBoolean(),SceneNode::enabled));
+    private SceneNode button(SceneNode parent,String key,PanelStyle.ActionStyle style,ReadableSignal<Boolean> enabled,Runnable action){
+        return ui.button(parent,()->text.text(key),style,
+            SceneCommand.of(()->!closed&&!closing&&model.current()&&enabled.get(),action));
     }
     void poll(){if(closed||closing)return;if(!model.current()){leave();return;}model.poll();materials.poll(selected.get()==Section.MATERIALS);}
     private void leave(){if(closed||closing)return;closing=true;materials.close();model.close();onLeave.run();}

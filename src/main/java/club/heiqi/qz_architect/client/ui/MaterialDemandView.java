@@ -25,8 +25,8 @@ final class MaterialDemandView {
         },SceneTextField.SubmitPolicy.INPUT,()->text.text("materials_search"),()->text.text("search_clear"),()->{
             model.search.reset("");model.search("");
         }).node.bind(NodeBinding.value(model::available,SceneNode::enabled)));
-        ui.button(toolbar,()->text.text("refresh"),PanelStyle.ActionStyle.STANDARD,model::first)
-            .bind(NodeBinding.value(()->model.available()&&!model.loading.get(),SceneNode::enabled));
+        ui.button(toolbar,()->text.text("refresh"),PanelStyle.ActionStyle.STANDARD,
+            SceneCommand.of(()->model.available()&&!model.loading.get(),model::first));
         ui.label(container,"materials_scope",true);
         ui.text(container,()->model.known.get()?text.text(model.unresolved.get()>0?"materials_partial":"materials_complete",model.unresolved.get()):"",true);
         SceneNode body=ui.scroll(container);body.padding(0);

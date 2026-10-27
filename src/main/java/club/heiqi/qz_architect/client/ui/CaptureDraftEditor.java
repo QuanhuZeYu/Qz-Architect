@@ -7,6 +7,7 @@ import club.heiqi.uilib.ui.reactive.Owner;
 import club.heiqi.uilib.ui.reactive.ReadableSignal;
 import club.heiqi.uilib.ui.scene.edit.SceneEditState;
 import club.heiqi.uilib.ui.scene.control.SceneField;
+import club.heiqi.uilib.ui.scene.control.SceneCommand;
 import club.heiqi.uilib.ui.scene.host.ScenePageContext;
 import club.heiqi.uilib.ui.scene.node.SceneNode;
 import club.heiqi.uilib.ui.scene.runtime.NodeBinding;
@@ -35,8 +36,8 @@ final class CaptureDraftEditor {
         for(int corner=0;corner<2;corner++){
             final int index=corner;SceneNode group=ui.card(corners);
             SceneNode title=ui.actions(group);ui.label(title,index==0?"corner_a":"corner_b",false);
-            ui.button(title,()->ToolText.trackedText("reselect"),PanelStyle.ActionStyle.QUIET,()->{if(!canEdit())return;controller.reselect(index);leave.run();})
-                .bind(NodeBinding.value(this::canEdit,SceneNode::enabled));
+            ui.button(title,()->ToolText.trackedText("reselect"),PanelStyle.ActionStyle.QUIET,
+                SceneCommand.of(this::canEdit,()->{controller.reselect(index);leave.run();}));
             // 改变流向而不替换字段，既保留组字，也避免网格硬最小列宽裁掉窄窗输入。
             SceneNode row=PanelStyle.row(group);
             row.bind(NodeBinding.value(()->PanelStyle.panelWidth(page,94,60)<PanelStyle.em(page)*32?SceneNode.Axis.COLUMN:SceneNode.Axis.ROW,SceneNode::axis));

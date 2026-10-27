@@ -186,7 +186,7 @@ final class LibraryBrowser implements AutoCloseable {
     boolean currentDimension(){InstanceFacts facts=instance();return facts!=null&&facts.dimension==dimension;}
     boolean canRemove(){
         InstanceFacts facts=instance();
-        if(!actionable()||facts==null||InstanceMovementRules.constructionBusy(facts))return false;
+        if(!actionable()||facts==null||facts.constructionBusy())return false;
         for(SingleplayerSession.RestoreStatus status:restores.get())if(status.instance.equals(facts.id)&&"RUNNING".equals(status.state))return false;
         return true;
     }
