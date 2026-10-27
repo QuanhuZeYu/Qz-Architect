@@ -23,6 +23,10 @@ public final class BodyReader implements ContentReader {
     private final Map<Long, ContentRecord> cache = new LinkedHashMap<Long, ContentRecord>(256, 0.75f, true) {
         @Override protected boolean removeEldestEntry(Map.Entry<Long, ContentRecord> entry) { return size() > cacheLimit; }
     };
+    // 相邻预览局部及 halo 会重复命中同一存储页；只缓存完成引用校验的页，不缓存完整语义正文。
+    private final Map<String, RecordRef[]> decodedPages = new LinkedHashMap<String, RecordRef[]>(32, 0.75f, true) {
+        @Override protected boolean removeEldestEntry(Map.Entry<String, RecordRef[]> entry) { return size() > 32; }
+    };
     public BodyReader(BodyByteSource source) throws IOException { this(source, 256, () -> true); }
     /** 全内容后台处理可关闭语义正文缓存，并在每次索引/片段读取前检查用途是否失效。 */
     public BodyReader(BodyByteSource source, int cacheLimit, java.util.function.BooleanSupplier active) throws IOException {
@@ -188,6 +192,10 @@ public final class BodyReader implements ContentReader {
     }
     private RecordRef[] cells(Page page) throws IOException {return cells(page,true);}
     private RecordRef[] cells(Page page,boolean resolve) throws IOException {
+        if (!active.getAsBoolean() || Thread.currentThread().isInterrupted()) throw new IOException("内容读取用途已结束");
+        String key = page.x + ":" + page.y + ":" + page.z + ":" + page.offset + ":" + page.length;
+        RecordRef[] found = resolve ? decodedPages.get(key) : null;
+        if (found != null) return found;
         final int count;
         try { count = BodyWriter.cellCount(page.x, page.y, page.z, sx, sy, sz); }
         catch (IllegalArgumentException e) { throw new IOException("非法页坐标", e); }
@@ -216,6 +224,7 @@ public final class BodyReader implements ContentReader {
             }
         }
         if (data.available() != 0) throw new IOException("页正文有多余字节");
+        if (resolve) decodedPages.put(key, cells);
         return cells;
     }
     private Page find(long x, long y, long z) throws IOException {
@@ -248,14 +257,14 @@ public final class BodyReader implements ContentReader {
         for (long px = minX / BodyWriter.PAGE_SIZE; px <= maxX / BodyWriter.PAGE_SIZE; px++)
             for (long py = minY / BodyWriter.PAGE_SIZE; py <= maxY / BodyWriter.PAGE_SIZE; py++)
                 for (long pz = minZ / BodyWriter.PAGE_SIZE; pz <= maxZ / BodyWriter.PAGE_SIZE; pz++) {
-                    Page page = find(px, py, pz); RecordRef[] cells = cells(page); int index = 0;
+                    Page page = find(px, py, pz); RecordRef[] cells = cells(page);
                     long bx = px * BodyWriter.PAGE_SIZE, by = py * BodyWriter.PAGE_SIZE, bz = pz * BodyWriter.PAGE_SIZE;
-                    for (long x = bx; x < bx + Math.min(BodyWriter.PAGE_SIZE, sx - bx); x++)
-                        for (long y = by; y < by + Math.min(BodyWriter.PAGE_SIZE, sy - by); y++)
-                            for (long z = bz; z < bz + Math.min(BodyWriter.PAGE_SIZE, sz - bz); z++) {
-                                RecordRef ref = cells[index++];
-                                if (x >= minX && x <= maxX && y >= minY && y <= maxY && z >= minZ && z <= maxZ)
-                                    receiver.accept(x, y, z, record(ref.id));
+                    int ny = (int) Math.min(BodyWriter.PAGE_SIZE, sy - by), nz = (int) Math.min(BodyWriter.PAGE_SIZE, sz - bz);
+                    for (long x = Math.max(minX, bx); x <= Math.min(maxX, bx + BodyWriter.PAGE_SIZE - 1); x++)
+                        for (long y = Math.max(minY, by); y <= Math.min(maxY, by + ny - 1); y++)
+                            for (long z = Math.max(minZ, bz); z <= Math.min(maxZ, bz + nz - 1); z++) {
+                                int index = (int) (((x - bx) * ny + y - by) * nz + z - bz);
+                                receiver.accept(x, y, z, record(cells[index].id));
                             }
                 }
     }
@@ -350,7 +359,7 @@ public final class BodyReader implements ContentReader {
         }
         if (reached!=count) throw new IOException("稀疏索引存在未归桶记录");
     }
-    @Override public void close() throws IOException { cache.clear(); source.close(); }
+    @Override public void close() throws IOException { decodedPages.clear(); cache.clear(); source.close(); }
     private static final class Page {
         final long x, y, z, offset; final int length;
         Page(long x, long y, long z, long offset, int length) { this.x=x; this.y=y; this.z=z; this.offset=offset; this.length=length; }

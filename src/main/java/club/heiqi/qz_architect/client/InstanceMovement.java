@@ -29,6 +29,7 @@ final class InstanceMovement {
         final int dimension,slot;
         final InstanceFacts original;
         double right,up,forward;
+        double offsetX,offsetY,offsetZ;
         SpatialTransform preview;
         boolean waiting;
         Grab(UUID id,SingleplayerSession session,Minecraft mc,InstanceFacts facts){
@@ -61,7 +62,13 @@ final class InstanceMovement {
         if(!item.contentAvailable())throw new IllegalStateException(item.contentProblem);
         cancel();Grab next=new Grab(id,session,mc,item);
         Vec3 eye=next.player.getPosition(1);double[] basis=basis(next.player);
-        double dx=item.transform.anchor(Axis.X)-eye.xCoord,dy=item.transform.anchor(Axis.Y)-eye.yCoord,dz=item.transform.anchor(Axis.Z)-eye.zCoord;
+        double[] point=runtime.grabPoint(id,eye,next.player.getLook(1));
+        if(point==null)point=new double[]{item.transform.anchor(Axis.X),item.transform.anchor(Axis.Y),item.transform.anchor(Axis.Z)};
+        // 相机带动命中格，中心仅保留固定偏移；大实例转头时不再绕远处中心甩动。
+        next.offsetX=item.transform.anchor(Axis.X)-point[0];
+        next.offsetY=item.transform.anchor(Axis.Y)-point[1];
+        next.offsetZ=item.transform.anchor(Axis.Z)-point[2];
+        double dx=point[0]-eye.xCoord,dy=point[1]-eye.yCoord,dz=point[2]-eye.zCoord;
         next.right=dx*basis[0]+dy*basis[1]+dz*basis[2];
         next.up=dx*basis[3]+dy*basis[4]+dz*basis[5];
         next.forward=dx*basis[6]+dy*basis[7]+dz*basis[8];grab=next;
@@ -84,9 +91,9 @@ final class InstanceMovement {
     }
     private void update(Grab value){
         Vec3 eye=value.player.getPosition(1);double[] b=basis(value.player);
-        long x=Math.round(eye.xCoord+b[0]*value.right+b[3]*value.up+b[6]*value.forward);
-        long y=Math.round(eye.yCoord+b[1]*value.right+b[4]*value.up+b[7]*value.forward);
-        long z=Math.round(eye.zCoord+b[2]*value.right+b[5]*value.up+b[8]*value.forward);
+        long x=Math.round(eye.xCoord+b[0]*value.right+b[3]*value.up+b[6]*value.forward+value.offsetX);
+        long y=Math.round(eye.yCoord+b[1]*value.right+b[4]*value.up+b[7]*value.forward+value.offsetY);
+        long z=Math.round(eye.zCoord+b[2]*value.right+b[5]*value.up+b[8]*value.forward+value.offsetZ);
         if(value.preview.anchor(Axis.X)!=x||value.preview.anchor(Axis.Y)!=y||value.preview.anchor(Axis.Z)!=z){
             value.preview=value.original.transform.move(x,y,z);runtime.previewTransform(value.id,value.preview);
         }

@@ -33,6 +33,8 @@ public final class BodyWriter implements ContentWriteSession {
     private final SpillUuidSet entityUuids;
     private final SpillSpatialIndex attachments, entities;
     private final long sx, sy, sz;
+    private final Deflater deflater;
+    private final java.nio.ByteBuffer metadata = java.nio.ByteBuffer.allocate(PAGE_INDEX_SIZE);
     private long recordCount, pageCount;
     private boolean finished, closed;
     public BodyWriter(Path directory, long sx, long sy, long sz) throws IOException {
@@ -63,6 +65,7 @@ public final class BodyWriter implements ContentWriteSession {
         }
         out = bodyFile; records = recordFile; pages = pageFile; entries = entryLookup;
         groups = groupLookup; entityUuids=uuidSet; attachments = attachmentIndex; entities = entityIndex;
+        deflater = new Deflater();
     }
     private void writable() { if (finished || closed) throw new IllegalStateException("写入会话已经结束"); }
     @Override public RecordRef findEntry(String identity, club.heiqi.qz_architect.core.content.SemanticValue properties) throws IOException {
@@ -80,7 +83,7 @@ public final class BodyWriter implements ContentWriteSession {
         DataOutputStream data = new DataOutputStream(bytes);
         writeRef(data, record.ref); ValueCodec.writeText(data, record.contract); ValueCodec.write(data, record.value);
         long offset = out.getFilePointer(); int length = frame(bytes.toByteArray());
-        records.seek(record.ref.id * RECORD_INDEX_SIZE); records.writeLong(offset); records.writeInt(length);
+        records.seek(record.ref.id * RECORD_INDEX_SIZE); writeRecordIndex(offset, length);
         if (record.ref.id == recordCount) recordCount = Math.incrementExact(recordCount);
         if (record.ref.partition.equals(ContentRecord.ENTRY)) entries.append(record);
     }
@@ -90,7 +93,7 @@ public final class BodyWriter implements ContentWriteSession {
         if (!ref.partition.equals(ContentRecord.COMPOSITE) || ref.id != recordCount || groups.find(contract, key) != null)
             throw new IllegalArgumentException("组合预留编号或key重复");
         groups.begin(contract, key, ref, maxParts);
-        records.seek(recordCount * RECORD_INDEX_SIZE); records.writeLong(0); records.writeInt(0); recordCount = Math.incrementExact(recordCount);
+        records.seek(recordCount * RECORD_INDEX_SIZE); writeRecordIndex(0, 0); recordCount = Math.incrementExact(recordCount);
     }
     @Override public void appendCompositePart(RecordRef ref, club.heiqi.qz_architect.core.content.SemanticValue part) throws IOException {
         writable(); groups.part(ref, part);
@@ -124,7 +127,8 @@ public final class BodyWriter implements ContentWriteSession {
         // 固定顺序为 x、y、z，z 最快；单一页省略逐格编号。
         if (palette.size() != 1) for (RecordRef ref : cells) data.writeShort(palette.get(ref));
         long offset = out.getFilePointer(); int length = frame(bytes.toByteArray());
-        pages.writeLong(x); pages.writeLong(y); pages.writeLong(z); pages.writeLong(offset); pages.writeInt(length);
+        metadata.clear(); metadata.putLong(x).putLong(y).putLong(z).putLong(offset).putInt(length);
+        pages.write(metadata.array(), 0, PAGE_INDEX_SIZE);
         pageCount = Math.incrementExact(pageCount);
     }
     public static int cellCount(long x, long y, long z, long sx, long sy, long sz) {
@@ -133,15 +137,22 @@ public final class BodyWriter implements ContentWriteSession {
         return (int) (Math.min(PAGE_SIZE, sx - x * PAGE_SIZE) * Math.min(PAGE_SIZE, sy - y * PAGE_SIZE)
             * Math.min(PAGE_SIZE, sz - z * PAGE_SIZE));
     }
+    // RandomAccessFile 的数值写入会拆成逐字节系统调用；热路径先打包，再整段写入。
+    private void writeRecordIndex(long offset, int length) throws IOException {
+        metadata.clear(); metadata.putLong(offset).putInt(length);
+        records.write(metadata.array(), 0, RECORD_INDEX_SIZE);
+    }
     private int frame(byte[] raw) throws IOException {
         if (raw.length > ValueCodec.MAX_BYTES) throw new IOException("记录超过单片段限额");
-        ByteArrayOutputStream buffer = new ByteArrayOutputStream(); Deflater deflater = new Deflater();
+        ByteArrayOutputStream buffer = new ByteArrayOutputStream();
+        // 每个片段仍是独立 zlib 流；压缩器由写会话拥有，reset 后复用，close 时释放原生资源。
+        deflater.reset();
         try (DeflaterOutputStream compressed = new DeflaterOutputStream(buffer, deflater)) { compressed.write(raw); }
-        finally { deflater.end(); }
         byte[] packed = buffer.toByteArray(); boolean useCompressed = packed.length < raw.length;
         byte[] data = useCompressed ? packed : raw;
         BodyFrameHeader header = new BodyFrameHeader(raw.length, data.length, useCompressed ? 1 : 0);
-        header.write(out); out.write(data);
+        metadata.clear(); metadata.putInt(header.rawLength).putInt(header.storedLength).put((byte) header.encoding);
+        out.write(metadata.array(), 0, BodyFrameHeader.BYTES); out.write(data);
         return header.frameLength();
     }
     private void copy(Path file) throws IOException {
@@ -174,6 +185,7 @@ public final class BodyWriter implements ContentWriteSession {
     @Override public void close() throws IOException {
         if (closed) return;
         closed = true;
+        deflater.end();
         IOException failure = null;
         for (java.io.Closeable resource : new java.io.Closeable[] { out, records, pages, entries, groups, entityUuids, attachments, entities })
             try { resource.close(); } catch (IOException e) { if (failure == null) failure=e; else failure.addSuppressed(e); }

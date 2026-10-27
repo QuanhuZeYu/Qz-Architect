@@ -114,6 +114,10 @@ public final class ClientRuntime {
         Integer id=worldPreviews.get(instance);PreviewSession preview=id==null?null:sessions.get(id);
         if(preview!=null)preview.transform=transform;
     }
+    double[] grabPoint(java.util.UUID instance, net.minecraft.util.Vec3 eye, net.minecraft.util.Vec3 look){
+        Integer id=worldPreviews.get(instance);PreviewSession preview=id==null?null:sessions.get(id);
+        return preview==null?null:PreviewPicking.cell(preview,eye,look);
+    }
     @SubscribeEvent public void moveMouse(net.minecraftforge.client.event.MouseEvent event){
         if(event.dwheel!=0&&toolController.moveScroll(event.dwheel))event.setCanceled(true);
         if(event.button==1&&event.buttonstate&&toolController.moveSubmit())event.setCanceled(true);
@@ -276,7 +280,11 @@ public final class ClientRuntime {
         List<PreviewSession> list=new ArrayList<>(sessions.values());
         if(!list.isEmpty())java.util.Collections.rotate(list,-Math.floorMod(roundRobin++,list.size()));
         fillPreparation(list,deadline);
-        preparation.advance(deadline,()->fillPreparation(list,deadline));
+        preparation.advance(deadline,()->{
+            // 外观生成期间完成的读取立即入流水，避免每批都空等下一个客户端 tick。
+            Runnable ready; while(System.nanoTime()<deadline&&(ready=returned.poll())!=null)ready.run();
+            fillPreparation(list,deadline);
+        });
     }
     private void fillPreparation(List<PreviewSession> list,long deadline){
         // 每轮每用途先取一个，再轮转填满有限前瞻；后台可与当前外观生成重叠。

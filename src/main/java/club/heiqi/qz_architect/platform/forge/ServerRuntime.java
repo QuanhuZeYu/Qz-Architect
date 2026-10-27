@@ -325,20 +325,22 @@ public final class ServerRuntime implements SingleplayerSession.Backend {
         mutate(() -> executor.execute(() -> {
             try {
                 Path file = library.file(content.id);
-                if (!CardValidator.validate(file).equals(content)) throw new IOException("蓝图 UUID 或本体哈希已变化");
-                PngCardReader.Summary summary = PngCardReader.summary(file);
-                if (!summary.identity.equals(content)) throw new IOException("蓝图摘要与已验证身份不一致");
+                final long sx, sy, sz;
+                // 直接复用完整校验的文件句柄及尺寸，避免为摘要再次打开并扫描整张 PNG。
+                try (club.heiqi.qz_architect.storage.binary.BodyReader body = CardValidator.open(file, content, () -> !closed, 256)) {
+                    sx = body.sizeX(); sy = body.sizeY(); sz = body.sizeZ();
+                }
                 post(() -> {
                     try {
                         WorldServer world = world(dimension);
-                        long[] anchor = WorldInteraction.placementAnchor(summary.sizeX, summary.sizeY, summary.sizeZ, fixedTarget, fixedLook);
-                        SpatialTransform transform = SpatialTransform.identity(summary.sizeX, summary.sizeY, summary.sizeZ)
+                        long[] anchor = WorldInteraction.placementAnchor(sx, sy, sz, fixedTarget, fixedLook);
+                        SpatialTransform transform = SpatialTransform.identity(sx, sy, sz)
                             .move(anchor[0], anchor[1], anchor[2]);
                         long[] min = transform.cell(0, 0, 0);
-                        long[] max = transform.cell(summary.sizeX - 1, summary.sizeY - 1, summary.sizeZ - 1);
+                        long[] max = transform.cell(sx - 1, sy - 1, sz - 1);
                         bounds(world, min[0], min[1], min[2]); bounds(world, max[0], max[1], max[2]);
                         InstanceFacts facts = new InstanceFacts(UUID.randomUUID(), owner, content, dimension,
-                            summary.sizeX, summary.sizeY, summary.sizeZ, 1, type, InstanceFacts.Phase.ADJUSTING,
+                            sx, sy, sz, 1, type, InstanceFacts.Phase.ADJUSTING,
                             InstanceFacts.Scan.NOT_REQUESTED, transform, InstanceFacts.Display.TERRAIN, 0.5f, null);
                         List<InstanceFacts> candidate = new ArrayList<>(instances); candidate.add(facts);
                         save(candidate, facts, reply);

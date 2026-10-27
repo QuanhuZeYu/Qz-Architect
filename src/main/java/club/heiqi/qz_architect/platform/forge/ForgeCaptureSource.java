@@ -41,17 +41,23 @@ public final class ForgeCaptureSource implements CaptureJob.Source {
         int total = BodyWriter.cellCount(px, py, pz, request.sizeX(), request.sizeY(), request.sizeZ());
         int start = cursor;
         ArrayList<Cell> cells = new ArrayList<>(); long occupied = 128;
+        net.minecraft.world.chunk.Chunk chunk = null;
+        java.util.Map<Block, String[]> identities = new java.util.IdentityHashMap<>();
         while (cursor < total && System.nanoTime() < deadline) {
             int x = Math.toIntExact(request.minX + px * BodyWriter.PAGE_SIZE + cursor / (ny * nz));
             int y = Math.toIntExact(request.minY + py * BodyWriter.PAGE_SIZE + (cursor / nz) % ny);
             int z = Math.toIntExact(request.minZ + pz * BodyWriter.PAGE_SIZE + cursor % nz);
             // 按当前区块同步申请，现场引用仅限本次宿主调用；不整区加载、不跨 tick 或后台持有区块。
-            net.minecraft.world.chunk.Chunk chunk=world.getChunkFromChunkCoords(x>>4,z>>4);
+            if (chunk == null || chunk.xPosition != (x >> 4) || chunk.zPosition != (z >> 4)) chunk=world.getChunkFromChunkCoords(x>>4,z>>4);
             Block block = chunk.getBlock(x & 15, y, z & 15);
-            String identity = (String) Block.blockRegistry.getNameForObject(block);
-            if (identity == null) throw new IOException("方块没有注册身份：" + x + "," + y + "," + z);
-            ModContainer mod = Loader.instance().getIndexedModList().get(identity.substring(0, identity.indexOf(':')));
-            String version = mod == null ? "unknown" : mod.getVersion();
+            String[] info = identities.get(block);
+            if (info == null) {
+                String name = (String) Block.blockRegistry.getNameForObject(block);
+                if (name == null) throw new IOException("方块没有注册身份：" + x + "," + y + "," + z);
+                ModContainer mod = Loader.instance().getIndexedModList().get(name.substring(0, name.indexOf(':')));
+                info = new String[] { name, mod == null ? "unknown" : mod.getVersion() }; identities.put(block, info);
+            }
+            String identity = info[0], version = info[1];
             int metadata = world.getBlockMetadata(x, y, z); TileEntity tile = world.getTileEntity(x, y, z);
             String machine = club.heiqi.qz_architect.platform.forge.content.GregTechCapture.basicMachineName(tile);
             // 包含 Cell、列表/数组引用和字符串的保守计费；NBT 另计复制与序列化缓冲余量。

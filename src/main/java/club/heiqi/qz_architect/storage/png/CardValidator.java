@@ -12,6 +12,10 @@ public final class CardValidator {
     private CardValidator() {}
     /** 在同一已验证文件句柄上继续后台解算，避免再次完整扫描 PNG 或读入全内容。 */
     public static BodyReader open(Path path, BlueprintIdentity expected, java.util.function.BooleanSupplier active) throws IOException {
+        return open(path, expected, active, 0);
+    }
+    /** 仅校验后取元信息的调用保留有界条目缓存，避免在重复格位中反复解码相同条目。 */
+    public static BodyReader open(Path path, BlueprintIdentity expected, java.util.function.BooleanSupplier active, int cacheLimit) throws IOException {
         PngCardReader card = new PngCardReader(path, active);
         try {
             if (!card.identity().equals(expected)) throw new IOException("蓝图 UUID 或本体哈希已变化");
@@ -21,7 +25,7 @@ public final class CardValidator {
                 card.readFully(offset, bytes, 0, n); digest.update(bytes, 0, n); offset += n;
             }
             if (!Arrays.equals(digest.digest(), expected.hash())) throw new IOException("本体 SHA-256 不匹配");
-            BodyReader body = new BodyReader(card, 0, active); body.validate(); return body;
+            BodyReader body = new BodyReader(card, cacheLimit, active); body.validate(); return body;
         } catch (IOException | RuntimeException failure) {
             try { card.close(); } catch (IOException close) { failure.addSuppressed(close); }
             throw failure;

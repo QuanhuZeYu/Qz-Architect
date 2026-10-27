@@ -19,6 +19,7 @@ public final class PreviewBackend {
     private final club.heiqi.qz_architect.client.appearance.VanillaBlockAppearance appearance=new club.heiqi.qz_architect.client.appearance.VanillaBlockAppearance();
     private final StateScope state=new StateScope();
     private final List<DrawFace> commands=new ArrayList<>();
+    private final PreviewVertexBatch batch=new PreviewVertexBatch();
     private static final int[][] VERTICES={{0,0,0,1,0,0,1,0,1,0,0,1},
         {0,1,1,1,1,1,1,1,0,0,1,0},
         {0,0,0,0,1,0,1,1,0,1,0,0},
@@ -102,6 +103,7 @@ public final class PreviewBackend {
                 mesh.world(s.transform);
                 for(DrawFace draw:mesh.worldFaces){
                     if(s.mode==PreviewSession.Mode.BLOCKS&&(draw.face.cell!=null?s.completed.contains(draw.face.cell):s.completedEntities.contains(draw.face.entity)))continue;
+                    if(!draw.facing(cx,cy,cz))continue;
                     double x=draw.cx-cx,y=draw.cy-cy,z=draw.cz-cz;
                     draw.distance=x*x+y*y+z*z;draw.alpha=s.opacity;commands.add(draw);
                 }
@@ -123,27 +125,10 @@ public final class PreviewBackend {
                 Minecraft.getMinecraft().getTextureManager().bindTexture(TextureMap.locationBlocksTexture);
                 // 投影与已建造表面共面；仅将填充片元深度向相机偏移，保留世界遮挡与原始几何。
                 GL11.glEnable(GL11.GL_POLYGON_OFFSET_FILL);GL11.glPolygonOffset(-1f,-1f);
-                boolean begun=false,placeholder=false;
-                try{
-                    for(DrawFace draw:commands){
-                        if(!begun||placeholder!=draw.face.placeholder){
-                            if(begun){GL11.glEnd();begun=false;}
-                            placeholder=draw.face.placeholder;
-                            if(placeholder)GL11.glDisable(GL11.GL_TEXTURE_2D);else GL11.glEnable(GL11.GL_TEXTURE_2D);
-                            GL11.glBegin(GL11.GL_QUADS);begun=true;
-                        }
-                        if(placeholder)GL11.glColor4f(1,.15f,.7f,draw.alpha);else GL11.glColor4f(1,1,1,draw.alpha);
-                        for(int vertex=0;vertex<4;vertex++){
-                            int i=draw.reversed?3-vertex:vertex;
-                            if(!placeholder){
-                                float[] color=draw.face.colors;
-                                GL11.glColor4f(color[i*4],color[i*4+1],color[i*4+2],color[i*4+3]*draw.alpha);
-                                GL11.glTexCoord2f(draw.face.uv[i*2],draw.face.uv[i*2+1]);
-                            }
-                            GL11.glVertex3d(draw.vertices[i*3]-cx,draw.vertices[i*3+1]-cy,draw.vertices[i*3+2]-cz);
-                        }
-                    }
-                }finally{if(begun)GL11.glEnd();}
+                batch.run(()->{
+                    for(DrawFace draw:commands)batch.face(draw.vertices,draw.face.uv,draw.face.colors,draw.reversed,
+                        draw.alpha,draw.face.placeholder,cx,cy,cz);
+                });
                 GL11.glDisable(GL11.GL_POLYGON_OFFSET_FILL);
                 GL11.glDisable(GL11.GL_TEXTURE_2D);
                 for(PreviewSession s:sessions)if(s.active&&s.transform!=null&&s.opacity>0){
@@ -217,9 +202,13 @@ public final class PreviewBackend {
     }
     public static final class Mesh {
         final List<Face> faces;public final Map<String,String> reasons;
+        final java.util.Set<PreviewPart.Key> cells = new java.util.LinkedHashSet<>();
         private SpatialTransform worldTransform;
         private final List<DrawFace> worldFaces=new ArrayList<>();
-        Mesh(List<Face> faces,Map<String,String> reasons){this.faces=faces;this.reasons=Collections.unmodifiableMap(reasons);}
+        Mesh(List<Face> faces,Map<String,String> reasons){
+            this.faces=faces;this.reasons=Collections.unmodifiableMap(reasons);
+            for(Face face:faces)if(face.cell!=null)cells.add(face.cell);
+        }
         void world(SpatialTransform transform){
             if(worldTransform==transform)return;
             // 双面模型各提交一份正反面；背面剔除避免重复混合，镜像时同步反转绕序。
@@ -228,11 +217,16 @@ public final class PreviewBackend {
                 if(basis[i]<0)parity=-parity;
                 for(int j=i+1;j<3;j++)if(Math.abs(basis[i])>Math.abs(basis[j]))parity=-parity;
             }
+            double[] origin=transform.point(0,0,0);
             if(worldFaces.isEmpty())for(Face face:faces)worldFaces.add(new DrawFace(face));
             for(DrawFace draw:worldFaces){double x=0,y=0,z=0;
-                for(int i=0;i<4;i++){double[] p=transform.point(draw.face.vertices[i*3],draw.face.vertices[i*3+1],draw.face.vertices[i*3+2]);
-                    draw.vertices[i*3]=p[0];draw.vertices[i*3+1]=p[1];draw.vertices[i*3+2]=p[2];x+=p[0];y+=p[1];z+=p[2];}
-                draw.cx=x*.25;draw.cy=y*.25;draw.cz=z*.25;draw.reversed=parity<0;
+                for(int i=0;i<4;i++){
+                    // 带符号轴映射直接写入复用数组，抓取时不为每个顶点分配临时坐标。
+                    for(int axis=0;axis<3;axis++)draw.vertices[i*3+axis]=origin[axis]
+                        +(basis[axis]<0?-1:1)*draw.face.vertices[i*3+Math.abs(basis[axis])-1];
+                    x+=draw.vertices[i*3];y+=draw.vertices[i*3+1];z+=draw.vertices[i*3+2];
+                }
+                draw.cx=x*.25;draw.cy=y*.25;draw.cz=z*.25;draw.reversed=parity<0;draw.normals();
             }
             worldTransform=transform;
         }
@@ -249,6 +243,20 @@ public final class PreviewBackend {
     private static final class DrawFace {
         final double[] vertices=new double[12];final Face face;
         float alpha;double distance,cx,cy,cz;boolean reversed;
+        double nx,ny,nz,mx,my,mz;
         DrawFace(Face face){this.face=face;}
+        void normals(){
+            double ax=vertices[3]-vertices[0],ay=vertices[4]-vertices[1],az=vertices[5]-vertices[2];
+            double bx=vertices[6]-vertices[0],by=vertices[7]-vertices[1],bz=vertices[8]-vertices[2];
+            double dx=vertices[9]-vertices[0],dy=vertices[10]-vertices[1],dz=vertices[11]-vertices[2];
+            int sign=reversed?-1:1;
+            nx=(ay*bz-az*by)*sign;ny=(az*bx-ax*bz)*sign;nz=(ax*by-ay*bx)*sign;
+            mx=(by*dz-bz*dy)*sign;my=(bz*dx-bx*dz)*sign;mz=(bx*dy-by*dx)*sign;
+        }
+        boolean facing(double x,double y,double z){
+            double dx=x-vertices[0],dy=y-vertices[1],dz=z-vertices[2];
+            // 两个三角均背向才丢弃；退化面保留，兼容非平面四边形和双面模型。
+            return nx*dx+ny*dy+nz*dz>=0||mx*dx+my*dy+mz*dz>=0;
+        }
     }
 }
