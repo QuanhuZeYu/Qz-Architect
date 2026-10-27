@@ -7,7 +7,7 @@ import java.nio.file.StandardCopyOption;
 import java.util.HashMap;
 import java.util.Map;
 import club.heiqi.qz_architect.core.library.BlueprintIdentity;
-import club.heiqi.qz_architect.storage.png.CardValidator;
+import club.heiqi.qz_architect.storage.png.PngCardReader;
 import club.heiqi.qz_architect.storage.png.PngCardRewriter;
 
 /** 同一共享目录只有当前会话可发布管理写入；旧后台任务可收尾，不能覆盖新世界的结果。 */
@@ -29,7 +29,11 @@ final class BlueprintManagement {
     }
     void delete(BlueprintIdentity identity) throws IOException {
         Path file=directory.resolve(identity.id+".png");
-        if(!CardValidator.validate(file).equals(identity))throw new IOException("蓝图身份已变化，请刷新列表");
+        synchronized(OWNERS){requireOwner();}
+        // 文件读取不占会话所有权锁，退出世界无需等待来源 I/O；本体损坏不阻止管理清理。
+        try(PngCardReader card=PngCardReader.openStreaming(file,()->true)){
+            if(!card.identity().equals(identity))throw new IOException("蓝图身份已变化，请刷新列表");
+        }
         synchronized(OWNERS){requireOwner();Files.delete(file);}
     }
     void close(){synchronized(OWNERS){closed=true;if(OWNERS.get(directory)==this)OWNERS.remove(directory);}}

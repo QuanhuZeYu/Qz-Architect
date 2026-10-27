@@ -12,7 +12,7 @@ import club.heiqi.qz_architect.core.content.RecordRef;
 import club.heiqi.qz_architect.core.storage.ContentReader;
 import club.heiqi.qz_architect.storage.png.BodyByteSource;
 
-/** 目录驻留磁盘；空间查询二分定位页，解压单片段。一个 reader 由单个读取者使用。 */
+/** 目录驻留磁盘；按坐标定位页，访问时校验并解压单片段。一个 reader 由单个读取者使用。 */
 public final class BodyReader implements ContentReader {
     private final BodyByteSource source;
     private final int cacheLimit;
@@ -52,6 +52,9 @@ public final class BodyReader implements ContentReader {
         if (sx <= 0 || sy <= 0 || sz <= 0 || recordCount < 0 || pageCount <= 0 || recordIndex < headerSize)
             throw new IOException("非法本体描述");
         try {
+            long expectedPages = Math.multiplyExact(Math.multiplyExact((sx - 1) / BodyWriter.PAGE_SIZE + 1,
+                (sy - 1) / BodyWriter.PAGE_SIZE + 1), (sz - 1) / BodyWriter.PAGE_SIZE + 1);
+            if (pageCount != expectedPages) throw new IOException("空间目录未覆盖范围");
             if (Math.addExact(recordIndex, Math.multiplyExact(recordCount, BodyWriter.RECORD_INDEX_SIZE)) != pageIndex
                 || Math.addExact(pageIndex, Math.multiplyExact(pageCount, BodyWriter.PAGE_INDEX_SIZE)) != attachmentHeads
                 || (headerSize != 64 && (Math.addExact(attachmentHeads, BodyWriter.SPATIAL_BUCKETS * 8L) != attachmentRows
@@ -70,8 +73,7 @@ public final class BodyReader implements ContentReader {
     /** 按存储行逐条读取实体，供调用方有界推进并独立处理损坏记录。 */
     public ContentRecord entity(long ordinal) throws IOException {
         if (ordinal < 0 || ordinal >= entityCount) throw new IOException("实体序号越界：" + ordinal);
-        DataInputStream row = input(entityRows + ordinal * BodyWriter.SPATIAL_ROW_SIZE + 32, 8);
-        return record(new RecordRef(ContentRecord.ENTITY, row.readLong()));
+        return spatialRecord(spatialRow(entityRows, entityCount, ordinal), ContentRecord.ENTITY);
     }
     private DataInputStream input(long offset, int length) throws IOException {
         if (!active.getAsBoolean() || Thread.currentThread().isInterrupted()) throw new IOException("内容读取用途已结束");
@@ -126,12 +128,16 @@ public final class BodyReader implements ContentReader {
         try { found = new ContentRecord(ref, contract, ValueCodec.read(data)); }
         catch (IllegalArgumentException e) { throw new IOException("非法内容记录", e); }
         if (ref.id != id || data.available() != 0) throw new IOException("记录索引或正文结尾错误");
+        if (ref.partition.equals(ContentRecord.ANNEX)) position(found.value);
+        if (ref.partition.equals(ContentRecord.ENTITY)) entityPosition(found.value);
         if (cacheLimit != 0 && found.ref.partition.equals(ContentRecord.ENTRY)) cache.put(id, found);
         return found;
     }
     @Override public ContentRecord record(RecordRef ref) throws IOException {
         ContentRecord found = record(ref.id);
         if (!found.ref.equals(ref)) throw new IOException("引用目标分区不匹配");
+        // 先核对调用方声明的分区；组成只能指向主体，损坏引用不能递归进入另一个组合。
+        if (ref.partition.equals(ContentRecord.COMPOSITE)) validateComposite(found);
         return found;
     }
     @Override public void readAttachments(long x, long y, long z, RecordConsumer receiver) throws IOException {
@@ -153,13 +159,12 @@ public final class BodyReader implements ContentReader {
         public boolean advance(long maxVisitedRows, ContentReader.RecordConsumer receiver) throws IOException {
             if (maxVisitedRows < 0) throw new IllegalArgumentException("附加资料访问上限不能为负");
             for (long visited = 0; link != 0 && visited < maxVisitedRows; visited++) {
-                if (link < 0 || link > attachmentCount) throw new IOException("稀疏桶引用越界");
-                DataInputStream row = input(attachmentRows + (link - 1) * BodyWriter.SPATIAL_ROW_SIZE, BodyWriter.SPATIAL_ROW_SIZE);
-                long rx = row.readLong(), ry = row.readLong(), rz = row.readLong(), next = row.readLong(), id = row.readLong();
-                if (next < 0 || next >= link) throw new IOException("稀疏桶链不收敛");
+                SpatialRow row = spatialRow(attachmentRows, attachmentCount, link - 1);
+                if (SpillSpatialIndex.bucket(row.x, row.y, row.z) != SpillSpatialIndex.bucket(x, y, z))
+                    throw new IOException("附加索引桶归属错误");
                 // 已验证的链接先推进，正文或接收方失败后可继续读取后续行。
-                link = next;
-                if (rx == x && ry == y && rz == z) receiver.accept(record(new RecordRef(ContentRecord.ANNEX, id)));
+                link = row.next;
+                if (row.x == x && row.y == y && row.z == z) receiver.accept(spatialRecord(row, ContentRecord.ANNEX));
             }
             return link == 0;
         }
@@ -182,17 +187,15 @@ public final class BodyReader implements ContentReader {
             long link=input(entityHeads+SpillSpatialIndex.bucket(x,y,z)*8L,8).readLong();
             while(link!=0){
                 if(visited>=maxVisitedRows)return false;visited++;
-                if(link<0||link>entityCount)throw new IOException("实体桶引用越界");
-                DataInputStream row=input(entityRows+(link-1)*BodyWriter.SPATIAL_ROW_SIZE,BodyWriter.SPATIAL_ROW_SIZE);
-                long rx=row.readLong(),ry=row.readLong(),rz=row.readLong(),next=row.readLong(),id=row.readLong();
-                if(next<0||next>=link)throw new IOException("实体桶链不收敛");
-                if(rx==x&&ry==y&&rz==z){
-                    ContentRecord content=record(new RecordRef(ContentRecord.ENTITY,id));double[] p=entityPosition(content.value);
+                SpatialRow row=spatialRow(entityRows,entityCount,link-1);
+                if(SpillSpatialIndex.bucket(row.x,row.y,row.z)!=SpillSpatialIndex.bucket(x,y,z))throw new IOException("实体索引桶归属错误");
+                if(row.x==x&&row.y==y&&row.z==z){
+                    ContentRecord content=spatialRecord(row,ContentRecord.ENTITY);double[] p=entityPosition(content.value);
                     if(p[0]>=minX&&p[0]<maxX&&p[1]>=minY&&p[1]<maxY&&p[2]>=minZ&&p[2]<maxZ){
                         accepted++;if(!receiver.accept(content)||accepted>=maxResults)return false;
                     }
                 }
-                link=next;
+                link=row.next;
             }
         }
         return true;
@@ -203,14 +206,38 @@ public final class BodyReader implements ContentReader {
         readExtraRows(entityRows, entityCount, ContentRecord.ENTITY, receiver);
     }
     private void readExtraRows(long rows, long count, String partition, RecordConsumer receiver) throws IOException {
-        for (long ordinal = 0; ordinal < count; ordinal++) {
-            DataInputStream row = input(rows + ordinal * BodyWriter.SPATIAL_ROW_SIZE + 32, 8);
-            receiver.accept(record(new RecordRef(partition, row.readLong())));
+        for (long ordinal = 0; ordinal < count; ordinal++)
+            receiver.accept(spatialRecord(spatialRow(rows, count, ordinal), partition));
+    }
+    private SpatialRow spatialRow(long rows, long count, long ordinal) throws IOException {
+        if (ordinal < 0 || ordinal >= count) throw new IOException("稀疏索引行越界");
+        DataInputStream data = input(rows + ordinal * BodyWriter.SPATIAL_ROW_SIZE, BodyWriter.SPATIAL_ROW_SIZE);
+        SpatialRow row = new SpatialRow(data.readLong(), data.readLong(), data.readLong(), data.readLong(), data.readLong());
+        if (row.next < 0 || row.next > ordinal) throw new IOException("稀疏桶链不收敛");
+        return row;
+    }
+    /** 只解析命中行的记录，并将索引坐标与正文中的实际归属对照。 */
+    private ContentRecord spatialRecord(SpatialRow row, String partition) throws IOException {
+        if (row.id < 0 || row.id >= recordCount) throw new IOException("稀疏索引记录引用越界");
+        ContentRecord content = record(new RecordRef(partition, row.id));
+        if (partition.equals(ContentRecord.ANNEX)) {
+            long[] p = position(content.value);
+            if (p[0] != row.x || p[1] != row.y || p[2] != row.z) throw new IOException("附加索引与记录归属不一致");
+        } else {
+            double[] p = entityPosition(content.value);
+            if ((long) Math.floor(p[0] / entityBucketSize) != row.x || (long) Math.floor(p[1] / entityBucketSize) != row.y
+                || (long) Math.floor(p[2] / entityBucketSize) != row.z) throw new IOException("实体索引与实际位置不一致");
         }
+        return content;
     }
     private Page page(long ordinal) throws IOException {
+        if (ordinal < 0 || ordinal >= pageCount) throw new IOException("空间页序号越界");
         DataInputStream index = input(pageIndex + ordinal * BodyWriter.PAGE_INDEX_SIZE, BodyWriter.PAGE_INDEX_SIZE);
-        return new Page(index.readLong(), index.readLong(), index.readLong(), index.readLong(), index.readInt());
+        Page page = new Page(index.readLong(), index.readLong(), index.readLong(), index.readLong(), index.readInt());
+        long ny = (sy - 1) / BodyWriter.PAGE_SIZE + 1, nz = (sz - 1) / BodyWriter.PAGE_SIZE + 1;
+        if (page.x != ordinal / nz / ny || page.y != ordinal / nz % ny || page.z != ordinal % nz)
+            throw new IOException("空间页顺序或覆盖错误");
+        return page;
     }
     private RecordRef[] cells(Page page) throws IOException {return cells(page,true);}
     private RecordRef[] cells(Page page,boolean resolve) throws IOException {
@@ -225,44 +252,44 @@ public final class BodyReader implements ContentReader {
         int paletteSize = data.readInt();
         if (paletteSize <= 0 || paletteSize > count) throw new IOException("非法页内条目表");
         RecordRef[] palette = new RecordRef[paletteSize];
+        boolean[][] actual = resolve ? new boolean[paletteSize][] : null;
+        int ny=(int)Math.min(BodyWriter.PAGE_SIZE,sy-page.y*BodyWriter.PAGE_SIZE),nz=(int)Math.min(BodyWriter.PAGE_SIZE,sz-page.z*BodyWriter.PAGE_SIZE);
         for (int i = 0; i < paletteSize; i++) {
             palette[i] = readRef(data);
-            if (palette[i].id<0||palette[i].id>=recordCount||resolve&&!record(palette[i].id).ref.equals(palette[i])) throw new IOException("引用目标分区不匹配");
+            if (palette[i].id >= recordCount) throw new IOException("悬空页内引用");
+            if (resolve) {
+                ContentRecord content = record(palette[i]);
+                if (!content.ref.partition.equals(ContentRecord.COMPOSITE)) continue;
+                // 页内只保留组成格位，避免同时驻留整页组合的语义正文。
+                actual[i] = new boolean[count];
+                for (club.heiqi.qz_architect.core.content.SemanticValue part : field(content.value,"parts",
+                    club.heiqi.qz_architect.core.content.SemanticValue.Type.LIST).list()) {
+                    long[] p = position(part);
+                    if (p[0]/BodyWriter.PAGE_SIZE == page.x && p[1]/BodyWriter.PAGE_SIZE == page.y && p[2]/BodyWriter.PAGE_SIZE == page.z) {
+                        int local=(int)(((p[0]%BodyWriter.PAGE_SIZE)*ny+p[1]%BodyWriter.PAGE_SIZE)*nz+p[2]%BodyWriter.PAGE_SIZE);
+                        actual[i][local] = true;
+                    }
+                }
+            }
         }
         RecordRef[] cells = new RecordRef[count];
-        int ny=(int)Math.min(BodyWriter.PAGE_SIZE,sy-page.y*BodyWriter.PAGE_SIZE),nz=(int)Math.min(BodyWriter.PAGE_SIZE,sz-page.z*BodyWriter.PAGE_SIZE);
         for (int i = 0; i < count; i++) {
             int local = paletteSize == 1 ? 0 : data.readUnsignedShort();
             if (local >= paletteSize) throw new IOException("页内编号越界");
             cells[i] = palette[local];
-            if (resolve&&cells[i].partition.equals(ContentRecord.COMPOSITE)) {
-                long x=page.x*BodyWriter.PAGE_SIZE+i/(ny*nz),y=page.y*BodyWriter.PAGE_SIZE+(i/nz)%ny,z=page.z*BodyWriter.PAGE_SIZE+i%nz;
-                boolean actual=false;
-                for (club.heiqi.qz_architect.core.content.SemanticValue part:field(record(cells[i]).value,"parts",club.heiqi.qz_architect.core.content.SemanticValue.Type.LIST).list()) {
-                    long[] position=position(part);
-                    if (position[0]==x && position[1]==y && position[2]==z) actual=true;
-                }
-                if (!actual) throw new IOException("格位引用组合但不是其实际组成");
-            }
+            if (resolve && actual[local] != null && !actual[local][i]) throw new IOException("格位引用组合但不是其实际组成");
         }
         if (data.available() != 0) throw new IOException("页正文有多余字节");
         if (resolve) decodedPages.put(key, cells);
         return cells;
     }
     private Page find(long x, long y, long z) throws IOException {
-        long low = 0, high = pageCount - 1;
-        while (low <= high) {
-            long middle = low + (high - low) / 2; Page page = page(middle);
-            int compare = Long.compare(page.x, x);
-            if (compare == 0) compare = Long.compare(page.y, y);
-            if (compare == 0) compare = Long.compare(page.z, z);
-            if (compare == 0) return page;
-            if (compare < 0) low = middle + 1; else high = middle - 1;
-        }
-        throw new IOException("空间目录缺页");
+        long ny = (sy - 1) / BodyWriter.PAGE_SIZE + 1, nz = (sz - 1) / BodyWriter.PAGE_SIZE + 1;
+        // 构造时已按尺寸核对页数及乘法边界，只读取目标页，损坏不波及无关页。
+        return page((x * ny + y) * nz + z);
     }
     public interface CellRefConsumer {void accept(long x,long y,long z,RecordRef ref)throws IOException;}
-    /** 已完整验证身份的卡片用于候选枚举；此处仅解页引用，不提前解码主体或组合成员。 */
+    /** 候选枚举只解页引用；记录正文及组合归属由实际记录读取核对。 */
     public void readCellRefs(long minX,long minY,long minZ,long maxX,long maxY,long maxZ,CellRefConsumer receiver)throws IOException {
         if(minX<0||minY<0||minZ<0||maxX>=sx||maxY>=sy||maxZ>=sz||maxX<minX||maxY<minY||maxZ<minZ)throw new IllegalArgumentException("查询范围越界");
         for(long px=minX/BodyWriter.PAGE_SIZE;px<=maxX/BodyWriter.PAGE_SIZE;px++)for(long py=minY/BodyWriter.PAGE_SIZE;py<=maxY/BodyWriter.PAGE_SIZE;py++)for(long pz=minZ/BodyWriter.PAGE_SIZE;pz<=maxZ/BodyWriter.PAGE_SIZE;pz++){
@@ -286,31 +313,9 @@ public final class BodyReader implements ContentReader {
                         for (long y = Math.max(minY, by); y <= Math.min(maxY, by + ny - 1); y++)
                             for (long z = Math.max(minZ, bz); z <= Math.min(maxZ, bz + nz - 1); z++) {
                                 int index = (int) (((x - bx) * ny + y - by) * nz + z - bz);
-                                receiver.accept(x, y, z, record(cells[index].id));
+                                receiver.accept(x, y, z, record(cells[index]));
                             }
                 }
-    }
-    /** 入库时完整检查目录、页覆盖与引用；未知契约仅检查共同结构。 */
-    public void validate() throws IOException {
-        for (long id = 0; id < recordCount; id++) {
-            ContentRecord content = record(id);
-            if (content.ref.partition.equals(ContentRecord.COMPOSITE)) validateComposite(content);
-            if (content.ref.partition.equals(ContentRecord.ANNEX)) position(content.value);
-            if (content.ref.partition.equals(ContentRecord.ENTITY)) entityPosition(content.value);
-        }
-        if (headerSize != 64) {
-            validateSpatial(attachmentHeads, attachmentRows, attachmentCount, ContentRecord.ANNEX);
-            validateSpatial(entityHeads, entityRows, entityCount, ContentRecord.ENTITY);
-        }
-        long x = 0, y = 0, z = 0;
-        for (long ordinal = 0; ordinal < pageCount; ordinal++) {
-            Page page = page(ordinal);
-            if (page.x != x || page.y != y || page.z != z) throw new IOException("空间页顺序或覆盖错误");
-            cells(page);
-            if (z < (sz - 1) / BodyWriter.PAGE_SIZE) z++;
-            else { z = 0; if (y < (sy - 1) / BodyWriter.PAGE_SIZE) y++; else { y = 0; x++; } }
-        }
-        if (x != (sx - 1) / BodyWriter.PAGE_SIZE + 1 || y != 0 || z != 0) throw new IOException("空间目录未覆盖范围");
     }
     private static club.heiqi.qz_architect.core.content.SemanticValue field(club.heiqi.qz_architect.core.content.SemanticValue value, String name,
         club.heiqi.qz_architect.core.content.SemanticValue.Type type) throws IOException {
@@ -341,47 +346,28 @@ public final class BodyReader implements ContentReader {
             club.heiqi.qz_architect.core.content.SemanticValue.Type.LIST).list();
         if (parts.isEmpty() || parts.size() > 64) throw new IOException("组合实际组成数量错误");
         java.util.HashSet<String> positions = new java.util.HashSet<>();
+        Page page = null; RecordRef[] refs = null;
         for (club.heiqi.qz_architect.core.content.SemanticValue part : parts) {
             long[] p=position(part); if (!positions.add(p[0]+","+p[1]+","+p[2])) throw new IOException("组合重复组成格位");
             field(part,"role",club.heiqi.qz_architect.core.content.SemanticValue.Type.TEXT);
             RecordRef ref=club.heiqi.qz_architect.core.content.RecordRefs.read(field(part,"content",club.heiqi.qz_architect.core.content.SemanticValue.Type.PROPERTIES));
             if (!ref.partition.equals(ContentRecord.ENTRY) && !ref.partition.equals(ContentRecord.SOURCE)) throw new IOException("实际组成必须引用主体内容");
             record(ref);
-            Page page=find(p[0]/BodyWriter.PAGE_SIZE,p[1]/BodyWriter.PAGE_SIZE,p[2]/BodyWriter.PAGE_SIZE);
+            long px=p[0]/BodyWriter.PAGE_SIZE,py=p[1]/BodyWriter.PAGE_SIZE,pz=p[2]/BodyWriter.PAGE_SIZE;
+            if (page == null || page.x != px || page.y != py || page.z != pz) {
+                page=find(px,py,pz); refs=cells(page,false);
+            }
             int ny=(int)Math.min(BodyWriter.PAGE_SIZE,sy-page.y*BodyWriter.PAGE_SIZE),nz=(int)Math.min(BodyWriter.PAGE_SIZE,sz-page.z*BodyWriter.PAGE_SIZE);
             int local=(int)(((p[0]%BodyWriter.PAGE_SIZE)*ny+p[1]%BodyWriter.PAGE_SIZE)*nz+p[2]%BodyWriter.PAGE_SIZE);
-            // 此处只核对成员反向归属；完整页验证随后统一解析，避免每个成员递归重解整页组合。
-            if (!cells(page,false)[local].equals(group.ref)) throw new IOException("组合实际组成与格位归属不一致");
+            // 反向归属只解原始页引用，不解析页内记录，避免 record→页→record 的递归。
+            if (!refs[local].equals(group.ref)) throw new IOException("组合实际组成与格位归属不一致");
         }
-    }
-    private void validateSpatial(long heads, long rows, long count, String partition) throws IOException {
-        for (long ordinal=0; ordinal<count; ordinal++) {
-            DataInputStream row=input(rows+ordinal*BodyWriter.SPATIAL_ROW_SIZE,BodyWriter.SPATIAL_ROW_SIZE);
-            long x=row.readLong(),y=row.readLong(),z=row.readLong(),next=row.readLong(),id=row.readLong();
-            if (next < 0 || next > ordinal) throw new IOException("稀疏索引链错误");
-            ContentRecord content=record(new RecordRef(partition,id));
-            if (partition.equals(ContentRecord.ANNEX)) {
-                long[] p=position(content.value); if (p[0]!=x || p[1]!=y || p[2]!=z) throw new IOException("附加索引与记录归属不一致");
-            } else {
-                double[] p=entityPosition(content.value);
-                if ((long)Math.floor(p[0]/entityBucketSize)!=x || (long)Math.floor(p[1]/entityBucketSize)!=y || (long)Math.floor(p[2]/entityBucketSize)!=z)
-                    throw new IOException("实体索引与实际位置不一致");
-            }
-        }
-        long reached=0;
-        for (int bucket=0; bucket<BodyWriter.SPATIAL_BUCKETS; bucket++) {
-            long link=input(heads+bucket*8L,8).readLong();
-            while (link!=0) {
-                if (link<0 || link>count) throw new IOException("稀疏索引桶错误");
-                DataInputStream row=input(rows+(link-1)*BodyWriter.SPATIAL_ROW_SIZE,BodyWriter.SPATIAL_ROW_SIZE);
-                long x=row.readLong(),y=row.readLong(),z=row.readLong(),next=row.readLong();
-                if (SpillSpatialIndex.bucket(x,y,z)!=bucket || next<0 || next>=link) throw new IOException("稀疏索引桶链错误");
-                reached=Math.incrementExact(reached); link=next;
-            }
-        }
-        if (reached!=count) throw new IOException("稀疏索引存在未归桶记录");
     }
     @Override public void close() throws IOException { decodedPages.clear(); cache.clear(); source.close(); }
+    private static final class SpatialRow {
+        final long x, y, z, next, id;
+        SpatialRow(long x, long y, long z, long next, long id) { this.x=x; this.y=y; this.z=z; this.next=next; this.id=id; }
+    }
     private static final class Page {
         final long x, y, z, offset; final int length;
         Page(long x, long y, long z, long offset, int length) { this.x=x; this.y=y; this.z=z; this.offset=offset; this.length=length; }

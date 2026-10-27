@@ -3,6 +3,7 @@ package club.heiqi.qz_architect.platform.forge;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -13,7 +14,8 @@ import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import org.apache.logging.log4j.LogManager;
@@ -39,8 +41,8 @@ import club.heiqi.qz_architect.core.tool.SingleplayerSession.LibraryPage;
 import club.heiqi.qz_architect.core.tool.SingleplayerSession.Outcome;
 import club.heiqi.qz_architect.platform.forge.content.GregTechCaptureAdapter;
 import club.heiqi.qz_architect.platform.forge.content.VanillaCaptureAdapter;
+import club.heiqi.qz_architect.storage.binary.BodyReader;
 import club.heiqi.qz_architect.storage.binary.BodyWriter;
-import club.heiqi.qz_architect.storage.png.CardValidator;
 import club.heiqi.qz_architect.storage.png.PngCardReader;
 
 /** 单人宿主裁决；后台只处理不可变输入与文件，世界捕获和创造复原都由宿主调度。 */
@@ -50,9 +52,17 @@ public final class ServerRuntime implements SingleplayerSession.Backend {
     private final Thread host = Thread.currentThread();
     private final BooleanSupplier privateSingleplayer;
     private final Path cards, temporary;
-    private final ExecutorService executor = Executors.newSingleThreadExecutor(runnable -> {
-        Thread thread = new Thread(runnable, "qz-architect-singleplayer"); thread.setDaemon(false); return thread;
-    });
+    private static final int MAX_MUTATIONS = 16, MAX_CAPTURE_JOBS = 8;
+    // 只读头与保存独立于目录扫描、管理、捕获封装和材料解算；各 owner 都不回退到宿主执行。
+    private final AtomicInteger temporaryWorkers = new AtomicInteger(5);
+    private final SessionWorker metadataWorker = new SessionWorker("qz-architect-metadata", "实例元信息与保存", 16, this::workerClosed);
+    private final SessionWorker libraryWorker = new SessionWorker("qz-architect-library", "蓝图库", 8, this::workerClosed);
+    // 每个捕获最多一个在途任务及一个停机收尾，另留当前 Future 已完成但执行壳尚未退出的交接余量。
+    // 建造独占 owner，不排在整图封装后面。
+    private final SessionWorker captureWorker = new SessionWorker("qz-architect-capture", "捕获", MAX_CAPTURE_JOBS * 2 + 1, this::workerClosed);
+    private final SessionWorker constructionWorker = new SessionWorker("qz-architect-construction", "创造复原", 3, this::workerClosed);
+    // 四个查询与失效交接共用六个在途位置；关闭尾任务另有预留位置。
+    private final SessionWorker materialWorker = new SessionWorker("qz-architect-material", "材料查询", 6, this::workerClosed);
     // 配置不排在大蓝图的准备/读写后面，关闭探针只等待自身的小文件保存。
     private final ExecutorService settingsExecutor=new java.util.concurrent.ThreadPoolExecutor(1,1,0,java.util.concurrent.TimeUnit.MILLISECONDS,
         new java.util.concurrent.ArrayBlockingQueue<>(1),runnable -> {Thread thread=new Thread(runnable,"qz-architect-settings");thread.setDaemon(true);return thread;});
@@ -86,11 +96,11 @@ public final class ServerRuntime implements SingleplayerSession.Backend {
         temporary = root.toAbsolutePath().normalize().resolve("capture-temp").resolve(UUID.randomUUID().toString());
         store = new SingleplayerBlueprintStore(root);
         session = new SingleplayerSession(cards, this::post, this);
-        restores = new CreativeRestoreService(server, session, this::owner, executor, scheduler, snapshotBudget);
-        materialDemands = new MaterialDemandService(temporary.resolve("material-demand"), executor, this::post, () -> !closed);
+        restores = new CreativeRestoreService(server, session, this::owner, constructionWorker, scheduler, snapshotBudget);
+        materialDemands = new MaterialDemandService(temporary.resolve("material-demand"), materialWorker, this::post, () -> !closed);
         GregTechCaptureAdapter.register(adapter.registry());
         FMLCommonHandler.instance().bus().register(driver);
-        executor.execute(() -> {
+        metadataWorker.execute(() -> {
             try {
                 BlueprintLibrary opened = new BlueprintLibrary(cards);
                 Files.createDirectories(temporary);
@@ -109,7 +119,14 @@ public final class ServerRuntime implements SingleplayerSession.Backend {
     }
 
     public SingleplayerSession session() { return closed ? null : session; }
-    private void post(Runnable action) { if (!closed) messages.add(action); }
+    private void post(Runnable action) { synchronized (messages) { if (!closed) messages.add(action); } }
+    private <T> void execute(SessionWorker worker, Runnable task, Consumer<Outcome<T>> reply, boolean mutation) {
+        try { worker.execute(() -> { if (!closed) task.run(); }); }
+        catch (RejectedExecutionException busy) {
+            try { reply.accept(Outcome.failed(worker.busyMessage())); }
+            finally { if (mutation) nextMutation(); }
+        }
+    }
     private void host() {
         if (Thread.currentThread() != host) throw new IllegalStateException("业务只能在服务器宿主线程执行");
     }
@@ -197,7 +214,7 @@ public final class ServerRuntime implements SingleplayerSession.Backend {
     @Override public void library(String query, UUID cursor, Consumer<Outcome<LibraryPage>> reply) {
         requireReady();
         String search = query == null ? "" : query.trim().toLowerCase(Locale.ROOT);
-        executor.execute(() -> {
+        execute(libraryWorker, () -> {
             Outcome<LibraryPage> result;
             try { result = Outcome.ok(catalog.readPage(search, cursor)); }
             catch (IOException | RuntimeException e) {
@@ -205,7 +222,7 @@ public final class ServerRuntime implements SingleplayerSession.Backend {
                 result = Outcome.failed("蓝图库页读取失败：" + e.getMessage());
             }
             Outcome<LibraryPage> fixed = result; post(() -> reply.accept(fixed));
-        });
+        }, reply, false);
     }
 
     /** 内容贡献者经同一材料职责注册；每次替换使在途解算和缓存版本失效。 */
@@ -234,13 +251,13 @@ public final class ServerRuntime implements SingleplayerSession.Backend {
             for(InstanceFacts facts:instances)if(facts.content.id.equals(content.id)&&restores.running(facts.id)){
                 try{reply.accept(Outcome.failed("请先停止引用该蓝图的复原作业再重命名"));}finally{nextMutation();}return;
             }
-            executor.execute(() -> {
+            execute(libraryWorker, () -> {
             Outcome<BlueprintIdentity> result;
             try { result=Outcome.ok(management.rename(content,fixed)); materialDemands.invalidate(content.id); }
             catch(IOException | RuntimeException error){LOG.error("蓝图重命名失败 card="+content.id,error);result=Outcome.failed("蓝图重命名失败："+error.getMessage());}
             Outcome<BlueprintIdentity> fixedResult=result;
             post(() -> {try{reply.accept(fixedResult);}finally{nextMutation();}});
-        });});
+        }, reply, true);});
     }
     @Override public void deleteBlueprint(BlueprintIdentity content, Consumer<Outcome<UUID>> reply) {
         requireReady();
@@ -249,14 +266,14 @@ public final class ServerRuntime implements SingleplayerSession.Backend {
             for(InstanceFacts facts:instances)if(facts.content.id.equals(content.id)) {
                 try{reply.accept(Outcome.failed("当前世界仍有实例引用该蓝图，请先移除实例"));}finally{nextMutation();}return;
             }
-            executor.execute(() -> {
+            execute(libraryWorker, () -> {
                 Outcome<UUID> result;
                 try {
                     management.delete(content);materialDemands.invalidate(content.id);result=Outcome.ok(content.id);
                 }catch(IOException | RuntimeException error){LOG.error("删除蓝图失败 card="+content.id,error);result=Outcome.failed("删除蓝图失败："+error.getMessage());}
                 Outcome<UUID> fixed=result;
                 post(() -> {try{reply.accept(fixed);}finally{nextMutation();}});
-            });
+            }, reply, true);
         });
     }
     @Override public void configureConstruction(UUID id, club.heiqi.qz_architect.core.construction.ConstructionConfig config, Consumer<Outcome<UUID>> reply) {
@@ -290,7 +307,10 @@ public final class ServerRuntime implements SingleplayerSession.Backend {
     }
 
     // 每次变更持有队首直到保存结果回宿主；下一候选只能基于已成功发布的事实生成。
+    // 显式重命名/删除也保留该顺序；后台职责隔离不允许后续放置越过尚未完成的管理提交。
     private void mutate(Runnable action) {
+        if (mutations.size() + (changing ? 1 : 0) >= MAX_MUTATIONS)
+            throw new IllegalArgumentException("实例变更队列已满，请稍后重试");
         mutations.add(action);
         if (!changing) nextMutation();
     }
@@ -302,7 +322,7 @@ public final class ServerRuntime implements SingleplayerSession.Backend {
     }
     private <T> void save(List<InstanceFacts> candidate, T value, Consumer<Outcome<T>> reply) {
         List<InstanceFacts> snapshot = Collections.unmodifiableList(new ArrayList<>(candidate));
-        executor.execute(() -> {
+        execute(metadataWorker, () -> {
             Outcome<T> result;
             try { store.save(snapshot); result = Outcome.ok(value); }
             catch (IOException | RuntimeException e) {
@@ -313,7 +333,7 @@ public final class ServerRuntime implements SingleplayerSession.Backend {
                 if (fixed.success()) { instances = snapshot; session.publishInstances(snapshot); }
                 try { reply.accept(fixed); } finally { nextMutation(); }
             });
-        });
+        }, reply, true);
     }
     @Override public void place(BlueprintIdentity content, int dimension, long[] target, double[] look,
                                 Consumer<Outcome<InstanceFacts>> reply) {
@@ -322,14 +342,21 @@ public final class ServerRuntime implements SingleplayerSession.Backend {
         long[] fixedTarget = target.clone(); double[] fixedLook = look.clone();
         EntityPlayerMP player = owner(); UUID owner = player.getUniqueID();
         InstanceFacts.Type type = player.capabilities.isCreativeMode ? InstanceFacts.Type.CREATIVE : InstanceFacts.Type.SURVIVAL;
-        mutate(() -> executor.execute(() -> {
+        mutate(() -> execute(metadataWorker, () -> {
             try {
                 Path file = library.file(content.id);
                 final long sx, sy, sz;
-                // 直接复用完整校验的文件句柄及尺寸，避免为摘要再次打开并扫描整张 PNG。
-                try (club.heiqi.qz_architect.storage.binary.BodyReader body = CardValidator.open(file, content, () -> !closed, 256)) {
+                BasicFileAttributes before = stamp(file);
+                // 实例框只需要来源身份与尺寸；流式头读取不等待整卡、哈希或全部正文遍历。
+                try (PngCardReader card = PngCardReader.openStreaming(file, () -> !closed);
+                     BodyReader body = new BodyReader(card, 0, () -> !closed)) {
+                    if (!content.equals(card.identity())) throw new IOException("蓝图 UUID 或本体身份已变化，请刷新列表");
                     sx = body.sizeX(); sy = body.sizeY(); sz = body.sizeZ();
                 }
+                BasicFileAttributes after = stamp(file);
+                if (before.size() != after.size() || !before.lastModifiedTime().equals(after.lastModifiedTime())
+                    || !before.creationTime().equals(after.creationTime()) || !java.util.Objects.equals(before.fileKey(), after.fileKey()))
+                    throw new IOException("读取实例尺寸期间蓝图来源已变化，请刷新列表");
                 post(() -> {
                     try {
                         WorldServer world = world(dimension);
@@ -349,10 +376,15 @@ public final class ServerRuntime implements SingleplayerSession.Backend {
                     }
                 });
             } catch (IOException | RuntimeException e) {
-                LOG.error("单人放置校验失败 card=" + content.id, e);
-                post(() -> { try { reply.accept(Outcome.failed("蓝图完整校验失败：" + e.getMessage())); } finally { nextMutation(); } });
+                LOG.error("单人放置头读取失败 card=" + content.id, e);
+                post(() -> { try { reply.accept(Outcome.failed("蓝图头读取失败：" + e.getMessage())); } finally { nextMutation(); } });
             }
-        }));
+        }, reply, true));
+    }
+    private static BasicFileAttributes stamp(Path file) throws IOException {
+        BasicFileAttributes attributes = Files.readAttributes(file, BasicFileAttributes.class);
+        if (!attributes.isRegularFile()) throw new IOException("蓝图内容文件不可用");
+        return attributes;
     }
     @Override public void move(UUID id, long expectedRevision, long[] anchor, Consumer<Outcome<UUID>> reply) {
         requireReady(); point(anchor);
@@ -417,6 +449,7 @@ public final class ServerRuntime implements SingleplayerSession.Backend {
         // 先公开前一轮终态，再移除旧作业；合并通知不能让新捕获抢先覆盖未发布的完成事实。
         if(capturesDirty.getAndSet(false))publishCaptures();
         jobs.entrySet().removeIf(entry -> entry.getValue().terminal());
+        if (jobs.size() >= MAX_CAPTURE_JOBS) throw new IllegalArgumentException("捕获作业队列已满，请完成或取消现有作业后重试");
         Path directory = temporary.resolve(request.id.toString());
         CaptureJob job = new CaptureJob(request, new ForgeCaptureSource(world, request), (batch, assembler) -> {
             int delay = backgroundDelayMillis;
@@ -426,7 +459,7 @@ public final class ServerRuntime implements SingleplayerSession.Backend {
         }, () -> {
             Files.createDirectories(directory);
             return new BodyWriter(directory, request.sizeX(), request.sizeY(), request.sizeZ());
-        }, library, directory, executor, scheduler, snapshotBudget, (changed, failure) -> {
+        }, library, directory, captureWorker, scheduler, snapshotBudget, (changed, failure) -> {
             if (failure != null) LOG.error("捕获回调失败：" + changed.request.id, failure);
             // 普通状态通知合并标脏；创建和清理边界显式发布，不为每个通知重复扫描作业。
             capturesDirty.set(true);
@@ -436,12 +469,15 @@ public final class ServerRuntime implements SingleplayerSession.Backend {
     }
     public void inspect(Path file, String[] args, net.minecraft.command.ICommandSender sender) {
         requireReady(); String[] fixed = args.clone();
-        executor.execute(() -> {
+        try { libraryWorker.execute(() -> {
+            if (closed) return;
             String result;
             try { result = club.heiqi.qz_architect.platform.forge.dev.CardInspectCommand.inspect(file, fixed); }
             catch (IOException | RuntimeException e) { LOG.error("卡片检查失败：" + file, e); result = "卡片检查失败：" + e.getMessage(); }
             String message = result; post(() -> sender.addChatMessage(new net.minecraft.util.ChatComponentText(message)));
-        });
+        }); } catch (RejectedExecutionException busy) {
+            sender.addChatMessage(new net.minecraft.util.ChatComponentText(libraryWorker.busyMessage()));
+        }
     }
     public void configureCapture(long bytes, int delayMillis) {
         requireReady();
@@ -456,17 +492,25 @@ public final class ServerRuntime implements SingleplayerSession.Backend {
     public void close() {
         host();
         if (closed) return;
-        closed = true; session.close(); store.close(); management.close(); messages.clear(); mutations.clear();
-        restores.close(); materialDemands.close();
+        closed = true; session.close(); store.close(); management.close();
+        synchronized (messages) { messages.clear(); }
+        mutations.clear();
+        java.util.concurrent.CompletableFuture<Void> restoresClosed = restores.close();
+        materialDemands.close();
         FMLCommonHandler.instance().bus().unregister(driver);
         for (CaptureJob job : jobs.values()) {
             try { job.stop(); } catch (IOException | RuntimeException e) { LOG.error("停机清理捕获失败：" + job.request.id, e); }
         }
-        // 尾任务只清理本 Runtime 的 UUID 临时目录，绝不再次保存实例或接触新世界目录。
-        executor.execute(() -> {
-            try { CaptureJob.deleteTemporary(temporary); }
-            catch (IOException | RuntimeException e) { LOG.error("停机清理捕获目录失败：" + temporary, e); }
-        });
-        executor.shutdown(); settingsExecutor.shutdown();
+        // 先让每个作业在自己的 owner 后台排尾收尾，再关闭队列；宿主不等待文件工作者。
+        metadataWorker.shutdown(); libraryWorker.shutdown(); captureWorker.shutdown();
+        // 恢复作业可能在在途 Future 完成时才投递收尾；实际完成后才关闭其 owner。
+        restoresClosed.whenComplete((ignored, failure) -> constructionWorker.shutdown());
+        settingsExecutor.shutdown();
+    }
+    private void workerClosed() {
+        if (temporaryWorkers.decrementAndGet() != 0) return;
+        // 各 owner 的关闭尾任务都已运行完（含材料 cache.close），最后一个后台尾任务删除本 Runtime 的 UUID 目录。
+        try { CaptureJob.deleteTemporary(temporary); }
+        catch (IOException | RuntimeException e) { LOG.error("停机清理捕获目录失败：" + temporary, e); }
     }
 }

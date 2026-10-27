@@ -17,10 +17,9 @@ import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
 import club.heiqi.qz_architect.core.storage.ContentReader;
 import club.heiqi.qz_architect.storage.binary.BodyReader;
-import club.heiqi.qz_architect.storage.png.CardValidator;
 import club.heiqi.qz_architect.storage.png.PngCardReader;
 
-/** 正式 PNG 的共享只读租约；完整校验后直接打开，不另建客户端副本库。 */
+/** 正式 PNG 的共享按需只读租约；访问时校验本体段与局部结构，文件变化使已有用途失效。 */
 public final class SharedContentAccess implements Closeable {
     private final Path directory;
     private final WatchService watcher;
@@ -67,29 +66,20 @@ public final class SharedContentAccess implements Closeable {
         try {
             watch(parent);
             Stamp version = stamp(source);
-            // 已验证且仍活跃的同一文件直接共享；变化检测与每次读取的stamp校验仍然有效。
-            // 避免每个实例都先重做整份哈希与本体遍历，堵住唯一文件工作者。
+            // 仍活跃且 stamp 相同的文件直接共享；读取前后继续核验 stamp，文件事件负责失效。
             for (Entry entry : entries.values()) {
                 if (!entry.path.equals(source) || !entry.version.equals(version)) continue;
                 synchronized (entry) {
                     if (!entry.invalid && !entry.disposed) { entry.users++; return new Lease(entry); }
                 }
             }
-            BlueprintIdentity identity = CardValidator.validate(source);
-            if (!version.equals(stamp(source))) throw new IOException("校验期间蓝图已变化，请重新打开");
-            Entry current = entries.get(identity);
-            if (current != null && !current.invalid) {
-                synchronized (current) {
-                    if (!current.disposed && current.path.equals(source) && current.version.equals(version)) {
-                        current.users++; return new Lease(current);
-                    }
-                }
-            }
-            PngCardReader png = new PngCardReader(source);
+            // 首批局部不等待整卡哈希、所有内容和页遍历；沿用 PNG 的有界段缓存与访问时 CRC。
+            PngCardReader png = PngCardReader.openStreaming(source, () -> !closed);
             try {
-                if (!identity.equals(png.identity())) throw new IOException("蓝图身份已变化");
-                BodyReader reader = new BodyReader(png);
-                if (!version.equals(stamp(source))) { reader.close(); throw new IOException("打开期间蓝图已变化"); }
+                BlueprintIdentity identity = png.identity();
+                BodyReader reader = new BodyReader(png, 256, () -> !closed);
+                if (!version.equals(stamp(source))) throw new IOException("打开期间蓝图已变化");
+                Entry current = entries.get(identity);
                 Entry entry = new Entry(identity, source, version, reader);
                 entry.origins.put(source, version);
                 // 替换后旧租约不再参与事件枚举，必须先失效，不能留下脱离跟踪的读者。
@@ -146,6 +136,8 @@ public final class SharedContentAccess implements Closeable {
         private volatile boolean released;
         private Lease(Entry entry) { this.entry = entry; }
         public BlueprintIdentity identity() { return entry.identity; }
+        /** 同一活跃来源代次共享；失效或关闭后重新打开不复用旧的局部解码缓存。 */
+        public Object cacheVersion() { return entry.cacheVersion; }
         public boolean valid() { return !released && !entry.invalid && !closed; }
         public <T> T read(ReadOperation<T> operation) throws IOException {
             synchronized (entry) {
@@ -191,6 +183,7 @@ public final class SharedContentAccess implements Closeable {
         @Override public int hashCode() { return Objects.hash(key,size,time); }
     }
     private static final class Entry {
+        final Object cacheVersion = new Object();
         final BlueprintIdentity identity; final Path path; final Stamp version; final BodyReader reader;
         final Map<Path, Stamp> origins = new ConcurrentHashMap<>();
         volatile boolean invalid; boolean disposed; int users=1, reads;

@@ -5,11 +5,13 @@ import java.util.Objects;
 import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.Callable;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.ForkJoinPool;
-import java.util.concurrent.FutureTask;
+import java.util.concurrent.CompletableFuture;
 import java.util.function.Consumer;
+import java.util.function.LongSupplier;
 import club.heiqi.qz_architect.core.capture.SnapshotBudget;
 import club.heiqi.qz_architect.core.job.JobScheduler;
 import club.heiqi.qz_architect.core.job.JobStep;
@@ -50,6 +52,7 @@ public final class CreativeRestoreJob implements JobScheduler.Job {
     private final SnapshotBudget budget;
     private final Consumer<CreativeRestoreJob> listener;
     private final ConstructionMeasurement measurement;
+    private final LongSupplier readBudget;
     private long pendingSubmitted;
     private volatile long pendingReady;
     private final Thread host=Thread.currentThread();
@@ -58,7 +61,8 @@ public final class CreativeRestoreJob implements JobScheduler.Job {
     private volatile long completed,total;
     private volatile String detail="准备原始恢复资料";
     private volatile Throwable failure;
-    private FutureTask<Object> pending;
+    private CompletableFuture<Object> pending;
+    private final CompletableFuture<Void> closedCompletion=new CompletableFuture<>();
     private Consumer<Object> continuation;
     private List<Operation> operations=Collections.emptyList();
     private int cursor;
@@ -68,11 +72,11 @@ public final class CreativeRestoreJob implements JobScheduler.Job {
     private long reportedErrors;
 
     public CreativeRestoreJob(Backend backend,WorldAccess world,ExecutorService worker,JobScheduler scheduler,
-        SnapshotBudget budget,Consumer<CreativeRestoreJob> listener,ConstructionMeasurement measurement) {
+        SnapshotBudget budget,Consumer<CreativeRestoreJob> listener,ConstructionMeasurement measurement,LongSupplier readBudget) {
         this.backend=Objects.requireNonNull(backend);this.world=Objects.requireNonNull(world);
         this.worker=Objects.requireNonNull(worker);this.scheduler=Objects.requireNonNull(scheduler);
         this.budget=Objects.requireNonNull(budget);this.listener=Objects.requireNonNull(listener);
-        this.measurement=Objects.requireNonNull(measurement);
+        this.measurement=Objects.requireNonNull(measurement);this.readBudget=Objects.requireNonNull(readBudget);
     }
     public State state(){return state;}
     /** 进度单位是已尝试的世界动作，包含更新和核验；total 随来源读取累计。 */
@@ -85,15 +89,32 @@ public final class CreativeRestoreJob implements JobScheduler.Job {
     public void stop(){if(state!=State.RUNNING)return;stopped=true;backend.cancel();scheduler.wake(this);}
     private void submit(Callable<Object> task,Consumer<Object> accept,boolean cleanup) {
         continuation=accept;
-        final long queued=measurement.stamp();pendingSubmitted=queued;pendingReady=0;
+        final long submitted=measurement.stamp();pendingSubmitted=submitted;pendingReady=0;
         final int kind=cleanup?2:prepared?1:0;
-        pending=new FutureTask<Object>(()->{
-            long start=measurement.stamp();
-            try{return task.call();}
-            finally{long end=System.nanoTime();measurement.background(queued,start,end,kind);pendingReady=end;}
-        }){@Override protected void done(){scheduler.wake(CreativeRestoreJob.this);}};
-        try{worker.execute(pending);}catch(RuntimeException rejected){
-            if(cleanup){record(rejected);ForkJoinPool.commonPool().execute(pending);}
+        final long available=held;
+        CompletableFuture<Object> result=new CompletableFuture<>();pending=result;
+        result.whenComplete((value,error)->scheduler.wake(CreativeRestoreJob.this));
+        Runnable step=new Runnable(){
+            private long queued=submitted;
+            @Override public void run(){
+                long start=measurement.stamp();Object value=null;Throwable failure=null;
+                try{value=task.call();}catch(Throwable error){failure=error;}
+                finally{measurement.background(queued,start,System.nanoTime(),kind);}
+                // 空片段只表示后台游标尚未产出动作；在同一额度下续读，无须每片往返宿主 tick。
+                // 每次重排仍是有预算的后台步骤，取消检查和单一所有权保持在 backend 内。
+                if(failure==null&&kind==1&&value instanceof Next){
+                    Next next=(Next)value;
+                    if(!next.exhausted&&next.operations.isEmpty()&&next.minimum<=available){
+                        queued=measurement.stamp();
+                        try{worker.execute(this);return;}catch(RuntimeException rejected){failure=rejected;}
+                    }
+                }
+                pendingReady=System.nanoTime();
+                if(failure==null)result.complete(value);else result.completeExceptionally(failure);
+            }
+        };
+        try{worker.execute(step);}catch(RuntimeException rejected){
+            if(cleanup){record(rejected);ForkJoinPool.commonPool().execute(step);}
             else{pending=null;continuation=null;throw rejected;}
         }
     }
@@ -136,12 +157,13 @@ public final class CreativeRestoreJob implements JobScheduler.Job {
             if(held==0)held=budget.acquire(this,prepared?Math.min(minimum,limit):limit);if(held==0)return JobStep.WAIT;
             final long available=held;
             if(!prepared){submit(()->backend.prepare(available),value->{total=(Long)value;prepared=true;release();},false);}
-            else {final long workNanos=Math.max(1,deadline-System.nanoTime());submit(()->backend.next(available,limit,workNanos),value->{
+            else {final long workNanos=Math.max(1,readBudget.getAsLong());submit(()->backend.next(available,limit,workNanos),value->{
                 Next next=(Next)value;total=backend.total();detail=backend.detail();operations=next.operations;cursor=0;exhausted=next.exhausted;
                 minimum=next.minimum; if(operations.isEmpty())release();
             },false);}
             return JobStep.WAIT;
         } catch(InterruptedException error){Thread.currentThread().interrupt();record(error);}
+        catch(CancellationException error){pending=null;continuation=null;if(!stopped)record(error);if(closing)return finish();}
         catch(ExecutionException error){pending=null;continuation=null;if(!(stopped&&error.getCause() instanceof java.util.concurrent.CancellationException))record(error.getCause());if(closing)return finish();}
         catch(RuntimeException error){record(error);if(closing)return finish();}
         operations=Collections.emptyList();cursor=0;backend.cancel();return JobStep.CONTINUE;
@@ -158,31 +180,39 @@ public final class CreativeRestoreJob implements JobScheduler.Job {
         if(failure==null&&!stopped&&completed!=total)record(new IOException("恢复清单未完整执行"));
         state=failure!=null?State.FAILED:stopped?State.CANCELLED:backend.errors()>0?State.COMPLETE_WITH_ERRORS:State.COMPLETE;
         detail=state==State.COMPLETE?"原始资料恢复完成；再次恢复会新增实体":state==State.COMPLETE_WITH_ERRORS?"恢复遍历结束；已记录错误："+backend.errors()+"，保留已恢复现场":state==State.CANCELLED?"已取消，保留已恢复现场":"恢复失败："+failure.getMessage();
-        listener.accept(this);return JobStep.DONE;
+        closedCompletion.complete(null);listener.accept(this);return JobStep.DONE;
     }
     /** 停机专用：宿主立即释放世界，后台排尾关闭，不再依赖调度；不通知已关闭会话。 */
-    public void close(){
+    public CompletableFuture<Void> close(){
         if(Thread.currentThread()!=host)throw new IllegalStateException("创造恢复关闭必须在宿主线程");
-        if(detached||state!=State.RUNNING)return;
+        if(detached||state!=State.RUNNING)return closedCompletion;
         long started=measurement.stamp();
         detached=true;stopped=true;backend.cancel();operations=Collections.emptyList();cursor=0;
         try{world.close();}catch(IOException|RuntimeException error){record(error);}
-        final FutureTask<Object> inFlight=pending;final long inFlightSubmitted=pendingSubmitted;
+        final CompletableFuture<Object> inFlight=pending;final long inFlightSubmitted=pendingSubmitted;
         pending=null;continuation=null;pendingSubmitted=0;
         final long cleanupQueued=measurement.stamp();
         Runnable cleanup=()->{
-            try{if(inFlight!=null)inFlight.get();}catch(InterruptedException error){Thread.currentThread().interrupt();record(error);}
-            catch(ExecutionException error){if(!(error.getCause() instanceof java.util.concurrent.CancellationException))record(error.getCause());}
-            if(inFlight!=null)measurement.accepted(inFlightSubmitted,pendingReady);
-            long cleanupStarted=measurement.stamp();
-            try{backend.close();}catch(IOException|RuntimeException error){record(error);}
-            finally{measurement.background(cleanupQueued,cleanupStarted,System.nanoTime(),2);}
-            release();budget.forget(this);budget.releaseSession(this);
-            state=failure==null?State.CANCELLED:State.FAILED;detail="服务器停机，恢复资源已收尾";
-            measurement.finish(state.name());
+            try{
+                try{if(inFlight!=null)inFlight.get();}
+                catch(InterruptedException error){Thread.currentThread().interrupt();record(error);}
+                catch(CancellationException error){if(!stopped)record(error);}
+                catch(ExecutionException error){if(!(error.getCause() instanceof CancellationException))record(error.getCause());}
+                if(inFlight!=null)measurement.accepted(inFlightSubmitted,pendingReady);
+                long cleanupStarted=measurement.stamp();
+                try{backend.close();}catch(IOException|RuntimeException error){record(error);}
+                finally{measurement.background(cleanupQueued,cleanupStarted,System.nanoTime(),2);}
+            }finally{
+                release();budget.forget(this);budget.releaseSession(this);
+                state=failure==null?State.CANCELLED:State.FAILED;detail="服务器停机，恢复资源已收尾";
+                try{measurement.finish(state.name());}finally{closedCompletion.complete(null);}
+            }
         };
         measurement.host(started);
-        try{worker.execute(cleanup);}catch(RuntimeException rejected){record(rejected);ForkJoinPool.commonPool().execute(cleanup);}
+        // 续读会重新排队，关闭不能在同一工作线程阻塞等待排在自己后面的续读。
+        Runnable enqueue=()->{try{worker.execute(cleanup);}catch(RuntimeException rejected){record(rejected);ForkJoinPool.commonPool().execute(cleanup);}};
+        if(inFlight==null)enqueue.run();else inFlight.whenComplete((value,error)->enqueue.run());
+        return closedCompletion;
     }
     private void release(){if(held!=0){budget.release(held);held=0;}}
     private void record(Throwable error){if(failure==null)failure=error;else if(failure!=error)failure.addSuppressed(error);}

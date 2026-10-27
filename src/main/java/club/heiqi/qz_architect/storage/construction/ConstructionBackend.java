@@ -16,7 +16,6 @@ import club.heiqi.qz_architect.core.instance.InstanceFacts;
 import club.heiqi.qz_architect.core.library.BlueprintLibrary;
 import club.heiqi.qz_architect.storage.binary.BodyReader;
 import club.heiqi.qz_architect.storage.png.PngCardReader;
-import club.heiqi.qz_architect.storage.png.CardValidator;
 
 /** 同一共享后台顺序使用；完整账本不驻内存，剩余项顺序读取且仅保留当前有界段。 */
 public final class ConstructionBackend implements BuildJob.Backend {
@@ -29,7 +28,7 @@ public final class ConstructionBackend implements BuildJob.Backend {
     private BodyReader body;private ScanLedger.Reader remaining;private ConstructionRows ordered;private long[] deferred;private Path artifact;private long boundary,rows,cells,remainingOrdinal,publishedOrdinal;private long[] counts;private long publishedOffset,publishedCells;private final long[] publishedCounts=new long[4];
     public ConstructionBackend(InstanceFacts facts,BlueprintLibrary library,Path root,ContentRegistry<ScanJob.Capability> registry,Path restoredArtifact){this.facts=facts;this.library=library;this.registry=registry;this.ledger=restoredArtifact==null?new ScanLedger(facts,library,root,registry):null;this.artifact=restoredArtifact;}
     @Override public void open()throws IOException{
-        Path card=library.file(facts.content.id);if(!CardValidator.validate(card).equals(facts.content))throw new IOException("建造蓝图引用不匹配");PngCardReader png=new PngCardReader(card);try{body=new BodyReader(png);}catch(IOException|RuntimeException e){try{png.close();}catch(IOException close){e.addSuppressed(close);}throw e;}
+        Path card=library.file(facts.content.id);body=PngCardReader.openBody(card,facts.content,()->!cancelled,256);
         if(body.sizeX()!=facts.sizeX||body.sizeY()!=facts.sizeY||body.sizeZ()!=facts.sizeZ)throw new IOException("建造蓝图尺寸不匹配");
         if(artifact==null){ledger.open();boundary=ledger.boundary();rows=ledger.rows();cells=ledger.bodyCells();counts=ledger.counts();publishedOffset=boundary;}
         else try(ScanLedger.Reader reader=new ScanLedger.Reader(artifact)){if(!reader.complete||!reader.matchesFixedFacts(facts)||facts.scan==InstanceFacts.Scan.COMPLETE&&reader.rows!=facts.discoveredRows)throw new IOException("恢复账本不匹配");ScanLedger.Row row;while((row=reader.next())!=null){}rows=reader.rows;cells=reader.bodyCells;counts=reader.counts.clone();boundary=java.nio.file.Files.size(artifact);}

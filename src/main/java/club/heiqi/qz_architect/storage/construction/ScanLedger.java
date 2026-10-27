@@ -31,7 +31,6 @@ import club.heiqi.qz_architect.core.library.BlueprintIdentity;
 import club.heiqi.qz_architect.core.space.SpatialTransform;
 import club.heiqi.qz_architect.storage.binary.BodyReader;
 import club.heiqi.qz_architect.storage.binary.ValueCodec;
-import club.heiqi.qz_architect.storage.png.CardValidator;
 import club.heiqi.qz_architect.storage.png.PngCardReader;
 
 /** 本轮结果逐条落盘，完成才原子发布；停止仅删本轮文件，不覆盖上轮成功结果。
@@ -56,9 +55,7 @@ public final class ScanLedger implements Backend {
     public long boundary()throws IOException{return out==null?Files.size(complete):out.getFilePointer();}
     @Override public void open() throws IOException {
         Path card=library.file(facts.content.id);
-        if(!CardValidator.validate(card).equals(facts.content))throw new IOException("扫描蓝图身份冲突");
-        PngCardReader png=new PngCardReader(card);
-        try{reader=new BodyReader(png);}catch(IOException|RuntimeException e){try{png.close();}catch(IOException c){e.addSuppressed(c);}throw e;}
+        reader=PngCardReader.openBody(card,facts.content,()->true,256);
         if(reader.sizeX()!=facts.sizeX||reader.sizeY()!=facts.sizeY||reader.sizeZ()!=facts.sizeZ)throw new IOException("实例与蓝图尺寸不符");
         Files.createDirectories(partial.getParent());out=new RandomAccessFile(partial.toFile(),"rw");
         ByteArrayOutputStream bytes=new ByteArrayOutputStream();DataOutputStream metadata=new DataOutputStream(bytes);

@@ -95,8 +95,10 @@ final class CreativeRestoreService {
         }
         if(!same){snapshot=Collections.unmodifiableList(values);session.publishRestores(snapshot);}
     }
-    void close() {
-        for(CreativeRestoreJob job:jobs.values())job.close();
+    java.util.concurrent.CompletableFuture<Void> close() {
+        List<java.util.concurrent.CompletableFuture<Void>> closing=new ArrayList<>();
+        for(CreativeRestoreJob job:jobs.values())closing.add(job.close());
         jobs.clear(); snapshot=Collections.emptyList(); active=null;
+        return java.util.concurrent.CompletableFuture.allOf(closing.toArray(new java.util.concurrent.CompletableFuture<?>[0]));
     }
 }

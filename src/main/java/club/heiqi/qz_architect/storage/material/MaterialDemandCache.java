@@ -23,7 +23,7 @@ import club.heiqi.qz_architect.core.library.BlueprintIdentity;
 import club.heiqi.qz_architect.core.material.MaterialDemand;
 import club.heiqi.qz_architect.core.material.MaterialDemandResolver;
 
-/** 共享文件工作者独占调用。缓存只保存有序小行文件；首次完整校验与解算后，分页不再扫描蓝图。
+/** 材料工作者独占调用。缓存只保存有序小行文件；首次解算沿读取校验，分页不再扫描蓝图。
  * 内容身份、注册版本和文件属性共同约束缓存；LRU 淘汰后的游标明确失败，调用方重新读取首页。 */
 public final class MaterialDemandCache implements AutoCloseable {
     private static final int MAX_CONTENTS = 4;

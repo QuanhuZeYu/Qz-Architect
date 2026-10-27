@@ -11,6 +11,7 @@ import club.heiqi.qz_architect.core.construction.CreativeRestoreJob;
 import club.heiqi.qz_architect.core.construction.ConstructionMeasurement;
 import club.heiqi.qz_architect.platform.forge.ArchitectDiagnostics;
 import club.heiqi.qz_architect.platform.forge.ServerRuntime;
+import club.heiqi.qz_architect.platform.forge.ForgeJobDriver;
 import club.heiqi.qz_architect.core.instance.InstanceFacts;
 import club.heiqi.qz_architect.core.job.JobScheduler;
 import club.heiqi.qz_architect.core.library.BlueprintLibrary;
@@ -34,6 +35,6 @@ public final class ForgeCreativeRestoreFactory {
             if(ArchitectDiagnostics.debugEnabled()&&!previous[0].equals(changed.detail()))
                 ServerRuntime.LOG.info("[construction-debug] "+context+" state="+changed.state()+" phase="+changed.detail());
             previous[0]=changed.detail();listener.accept(changed);
-        },measurement);
+        },measurement,ForgeJobDriver::budgetNanos);
     }
 }

@@ -19,7 +19,7 @@ import club.heiqi.qz_architect.core.material.MaterialDemandResolver.Member;
 import club.heiqi.qz_architect.core.material.MaterialDemandResolver.Resolution;
 import club.heiqi.qz_architect.core.material.MaterialDemandResolver.Unit;
 import club.heiqi.qz_architect.storage.binary.BodyReader;
-import club.heiqi.qz_architect.storage.png.CardValidator;
+import club.heiqi.qz_architect.storage.png.PngCardReader;
 
 /** 只按蓝图实际占位和正式分区计算；组合规范首成员承担一次完整组需求，不建立全量去重集合。 */
 final class MaterialDemandComputation {
@@ -40,7 +40,7 @@ final class MaterialDemandComputation {
     }
     static Result compute(Path card, BlueprintIdentity identity, Path directory,
         MaterialDemandResolver.Snapshot resolver, BooleanSupplier active) throws IOException {
-        try (BodyReader body = CardValidator.open(card, identity, active);
+        try (BodyReader body = PngCardReader.openBody(card, identity, active, 0);
              MaterialDemandRows rows = new MaterialDemandRows(directory, active)) {
             MaterialDemandComputation computation = new MaterialDemandComputation(body, resolver, rows, active);
             body.readCellRefs(0, 0, 0, body.sizeX() - 1, body.sizeY() - 1, body.sizeZ() - 1, computation::cell);

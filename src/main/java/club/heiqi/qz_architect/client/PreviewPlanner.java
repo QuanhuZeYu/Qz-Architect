@@ -8,7 +8,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import club.heiqi.qz_architect.core.library.SharedContentAccess;
-import club.heiqi.qz_architect.core.library.BlueprintIdentity;
 import club.heiqi.qz_architect.core.content.ContentRecord;
 import club.heiqi.qz_architect.core.content.SemanticValue;
 import club.heiqi.qz_architect.client.appearance.VanillaBlockAppearance;
@@ -20,7 +19,7 @@ public final class PreviewPlanner {
         @Override protected boolean removeEldestEntry(Map.Entry<CacheKey,PreviewPart> e) {return size()>2;}
     };
     public PreviewPart prepare(SharedContentAccess.Lease lease,PreviewPart.Key key) throws IOException {
-        CacheKey ck=new CacheKey(lease.identity(),key);
+        CacheKey ck=new CacheKey(lease.cacheVersion(),key);
         PreviewPart found=cache.get(ck); if(found!=null && lease.valid()) return found;
         PreviewPart result=lease.read(reader->{
             long x=key.x*PreviewPart.EDGE,y=key.y*PreviewPart.EDGE,z=key.z*PreviewPart.EDGE;
@@ -105,9 +104,9 @@ public final class PreviewPlanner {
     }
     public void clear() {cache.clear();}
     private static final class CacheKey {
-        final BlueprintIdentity id;final PreviewPart.Key key;
-        CacheKey(BlueprintIdentity id,PreviewPart.Key key){this.id=id;this.key=key;}
-        @Override public boolean equals(Object o){if(!(o instanceof CacheKey))return false;CacheKey k=(CacheKey)o;return id.equals(k.id)&&key.equals(k.key);}
-        @Override public int hashCode(){return Objects.hash(id,key);}
+        final Object version;final PreviewPart.Key key;
+        CacheKey(Object version,PreviewPart.Key key){this.version=version;this.key=key;}
+        @Override public boolean equals(Object o){if(!(o instanceof CacheKey))return false;CacheKey k=(CacheKey)o;return version==k.version&&key.equals(k.key);}
+        @Override public int hashCode(){return Objects.hash(version,key);}
     }
 }

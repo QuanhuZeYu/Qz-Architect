@@ -9,7 +9,6 @@ import net.minecraft.command.ICommandSender;
 import net.minecraft.command.WrongUsageException;
 import net.minecraft.util.ChatComponentText;
 import club.heiqi.qz_architect.platform.forge.ServerRuntime;
-import club.heiqi.qz_architect.storage.png.CardValidator;
 import club.heiqi.qz_architect.storage.png.PngCardReader;
 import club.heiqi.qz_architect.storage.binary.BodyReader;
 import club.heiqi.qz_architect.core.library.BlueprintIdentity;
@@ -29,12 +28,12 @@ public final class CardInspectCommand extends CommandBase {
         UUID id;
         try { id = UUID.fromString(args[1]); } catch (IllegalArgumentException e) { throw new CommandException("非法蓝图 UUID"); }
         Path file = runtime.library().file(id);
-        // inspect 是开发检查入口，完整校验和读取移交后台，禁止在服务端 tick 扫描全文件。
+        // 流式摘要与局部查询移交后台，只校验实际访问的数据。
         runtime.inspect(file, args, sender);
     }
     public static String inspect(Path file, String[] args) throws IOException {
-        BlueprintIdentity identity = CardValidator.validate(file);
-        try (PngCardReader card = new PngCardReader(file); BodyReader body = new BodyReader(card)) {
+        try (PngCardReader card = PngCardReader.openStreaming(file, () -> true); BodyReader body = new BodyReader(card)) {
+            BlueprintIdentity identity = card.identity();
             long[] bounds = { 0, 0, 0, Math.min(7, body.sizeX() - 1), Math.min(7, body.sizeY() - 1), Math.min(7, body.sizeZ() - 1) };
             if (args.length == 8) {
                 try { for (int i = 0; i < bounds.length; i++) bounds[i] = Long.parseLong(args[i + 2]); }
