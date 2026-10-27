@@ -97,7 +97,9 @@ final class ForgeCreativeRestoreBackend implements CreativeRestoreJob.Backend {
         int[] p=position(x,y,z);Block block=ForgeCreativeRestoreWorld.block(cell.identity);
         try { metadataStorage.require(cell.identity,cell.metadata); }
         catch(IOException error){throw new IOException(error.getMessage()+" @ "+x+","+y+","+z,error);}
-        if(block.hasTileEntity(cell.metadata)!=(cell.tag!=null))throw new IOException("原始TE资料与方块能力不符："+cell.identity+" @ "+x+","+y+","+z);
+        if(cell.tag!=null&&!block.hasTileEntity(cell.metadata))throw new IOException("原始TE资料与方块能力不符："+cell.identity+" @ "+x+","+y+","+z);
+        // hasTileEntity 可仅声明整类方块能力；实际格位是否需要 TE 由宿主线程调用工厂确认。
+        if(cell.tag==null&&block.hasTileEntity(cell.metadata))write(6,p[0],p[1],p[2],cell.identity,cell.metadata,null,false);
         if(cell.tag!=null){if(!cell.tag.hasKey("id",8))throw new IOException("原始TE缺少类型");cell.tag.setInteger("x",p[0]);cell.tag.setInteger("y",p[1]);cell.tag.setInteger("z",p[2]);}
         if(cell.tag!=null)preflight("tile",cell.tag.getString("id"));
         write(0,p[0],p[1],p[2],cell.identity,cell.metadata,cell.tag,cell.tag!=null);

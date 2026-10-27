@@ -44,7 +44,14 @@ final class ForgeCreativeRestoreWorld implements CreativeRestoreJob.WorldAccess 
         return block;
     }
     void apply(int stage,int x,int y,int z,String identity,int metadata,NBTTagCompound tag)throws IOException {
-        requireHost();if(stage==6){preflight(identity,metadata,tag);return;}
+        requireHost();if(stage==6){
+            if(tag==null){
+                // Malisis Doors 等提供者对上半部返回 null；接口能力不等于每个 metadata 都有 TE。
+                // 仅确认工厂是否需要来源数据，不安装默认 TE；缺失资料仍须在任何写世界之前失败。
+                if(block(identity).createTileEntity(world,metadata)!=null)throw new IOException("原始TE资料缺失："+identity+" metadata="+metadata+" @ "+x+","+y+","+z);
+            }else preflight(identity,metadata,tag);
+            return;
+        }
         if(!chunks.holds(x,z)){releaseChunk();chunks.acquire(x,z);heldX=x;heldZ=z;}
         try{
             if(stage==0||stage==3||stage==4)ensureLightWindow(x,z);
