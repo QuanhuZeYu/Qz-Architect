@@ -7,109 +7,118 @@ import java.io.DataOutputStream;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.util.ArrayList;
-import java.util.Collections;
 import java.util.List;
+import java.util.Objects;
 import net.minecraft.block.Block;
 import net.minecraft.nbt.NBTTagCompound;
 import net.minecraft.nbt.NBTTagDouble;
 import net.minecraft.nbt.NBTTagFloat;
 import net.minecraft.nbt.NBTTagList;
 import club.heiqi.qz_architect.core.construction.CreativeRestoreJob;
-import club.heiqi.qz_architect.core.construction.ConstructionSliceOrder;
+import club.heiqi.qz_architect.core.construction.ConstructionCursor;
 import club.heiqi.qz_architect.core.construction.ConstructionSliceSpool;
 import club.heiqi.qz_architect.core.content.ContentRecord;
 import club.heiqi.qz_architect.core.content.SemanticValue;
 import club.heiqi.qz_architect.core.instance.InstanceFacts;
 import club.heiqi.qz_architect.core.library.BlueprintLibrary;
-import club.heiqi.qz_architect.core.library.SharedContentAccess;
-import club.heiqi.qz_architect.core.storage.ContentReader;
+import club.heiqi.qz_architect.platform.forge.ServerRuntime;
 import club.heiqi.qz_architect.platform.forge.content.NbtSnapshot;
+import club.heiqi.qz_architect.storage.binary.BodyReader;
 import club.heiqi.qz_architect.storage.binary.ValueCodec;
-import club.heiqi.qz_architect.storage.binary.BodyWriter;
+import club.heiqi.qz_architect.storage.png.PngCardReader;
 
-/** 仅后台使用。先验证整份输入并流式分阶段落临时清单，避免缺来源时已破坏现场。
- * 清单是本作业的临时执行资料，不是事务日志，不支持自动重放或回滚。 */
+/** 后台按需读取当前批次，首放不依赖整份来源遍历或清单生成。
+ * 后续阶段清单随方块流生成；局部错误记录并跳过，文件版本变化与清单 I/O 失败结束作业。 */
 final class ForgeCreativeRestoreBackend implements CreativeRestoreJob.Backend {
+    private static final int[] PHASES={0,1,3,4,5,2};
+    private static final String[] NAMES={"流式恢复方块","恢复全部TE","重建光照","发布世界更新","核验恢复结果","恢复实体"};
     private final InstanceFacts facts;
     private final BlueprintLibrary library;
     private final ForgeCreativeRestoreWorld world;
+    private final ConstructionCursor cursor;
+    private final ForgeMetadataStorage metadataStorage=new ForgeMetadataStorage();
     private final int height;
-    private final ForgeMetadataStorage metadataStorage = new ForgeMetadataStorage();
-    private SharedContentAccess access;
-    private SharedContentAccess.Lease lease;
-    private Path directory;
-    private final Path[] paths=new Path[7],indexes=new Path[7];
-    private final ConstructionSliceSpool[] spools=new ConstructionSliceSpool[7];
-    private final ConstructionSliceOrder order;
+    private final ConstructionSliceSpool[] spools=new ConstructionSliceSpool[6];
+    private final Path[] paths=new Path[6],indexes=new Path[6];
+    private Path card,directory;
+    private BasicFileAttributes version;
+    private BodyReader reader;
     private volatile boolean cancelled;
-    private volatile String detail="预检原始恢复资料";
-    // 类型预检先于写世界；实体等方块、TE、光照、更新和核验完成后才生成。
-    private static final int[] PHASES={6,0,1,3,4,5,2};
-    private static final String[] NAMES={"预检来源类型注册","恢复全部方块","恢复全部TE","重建光照","发布世界更新","核验恢复结果","恢复实体"};
+    private volatile long errors,total;
+    private volatile String detail="打开流式恢复来源";
     private int stage;
-    private long total,available;
+    private long entityOrdinal,lightX,lightZ,minLightX,minLightZ,maxLightX,maxLightZ;
+    private long[] deferred;
+    private CellRead reading;
+    // 上一批结果由宿主标记；下一后台机会只为实际成功方块生成后续动作。
+    private final List<Work> followups=new ArrayList<>();
+    private boolean firstPublished,lightsEnded;
+
     ForgeCreativeRestoreBackend(InstanceFacts facts,BlueprintLibrary library,ForgeCreativeRestoreWorld world){
-        this.facts=facts;this.library=library;this.world=world;this.height=world.height();
-        this.order=new ConstructionSliceOrder(facts);
+        this.facts=facts;this.library=library;this.world=world;height=world.height();cursor=new ConstructionCursor(facts);
     }
-    /** 不通过 Future.cancel 丢掉仍在读写的任务所有权。 */
     private void check(){if(cancelled)throw new java.util.concurrent.CancellationException("创造恢复已取消");}
     @Override public void cancel(){cancelled=true;}
     @Override public String detail(){return detail;}
-    @Override public long prepare(long bytes)throws IOException {
-        available=bytes;check();
-        // 先验证两端世界边界，避免为不可能执行的实例初始化大型层索引。
-        int[] min=position(0,0,0),max=position(facts.sizeX-1,facts.sizeY-1,facts.sizeZ-1);
-        Path card=library.file(facts.content.id);
-        access=new SharedContentAccess(card.getParent());lease=access.acquire(card);
-        if(!facts.content.equals(lease.identity()))throw new IOException("创造恢复蓝图身份冲突");
-        directory=Files.createTempDirectory("qz-creative-");
-        for(int i=0;i<paths.length;i++){
-            check();paths[i]=directory.resolve(i+".work");indexes[i]=directory.resolve(i+".heads");
-            spools[i]=new ConstructionSliceSpool(paths[i],indexes[i],i==3||i==6?1:order.count(),ValueCodec.MAX_BYTES,this::check);
-        }
-        lease.read(reader->{
-            if(reader.sizeX()!=facts.sizeX||reader.sizeY()!=facts.sizeY||reader.sizeZ()!=facts.sizeZ)throw new IOException("实例与来源尺寸不符");
-            // 来源空间页没有解压缓存，必须按页只读一次；方向由磁盘层头索引表达。
-            // 每条编码正文仅追加一次，层内无顺序承诺，后台消费层链而非逐层重读来源。
-            int page=BodyWriter.PAGE_SIZE;
-            for(long x=0;x<facts.sizeX;x=Math.addExact(x,page))for(long y=0;y<facts.sizeY;y=Math.addExact(y,page))for(long z=0;z<facts.sizeZ;z=Math.addExact(z,page)){
-                check();reader.readCells(x,y,z,Math.min(facts.sizeX-1,x+page-1),Math.min(facts.sizeY-1,y+page-1),Math.min(facts.sizeZ-1,z+page-1),
-                    (cx,cy,cz,body)->cell(reader,cx,cy,cz,body));
-            }
-            check();reader.readEntities(0,0,0,facts.sizeX,facts.sizeY,facts.sizeZ,this::entity);return null;
-        });
-        // 光照按区块只重建一次，随后逐格邻居通知、独立核验，实体最后生成。
-        for(int cx=min[0]>>4;cx<=max[0]>>4;cx++)for(int cz=min[2]>>4;cz<=max[2]>>4;cz++){
-            check();write(3,cx<<4,0,cz<<4,"",0,null,false);
-        }
-        for(ConstructionSliceSpool spool:spools){check();spool.seal();}
-        detail="恢复全部方块";return total;
+    @Override public long total(){return total;}
+    @Override public long errors(){return errors;}
+    @Override public void problem(Throwable error){
+        errors=Math.incrementExact(errors);
+        ServerRuntime.LOG.error("创造复原跳过错误 instance="+facts.id+" phase="+PHASES[Math.min(stage,PHASES.length-1)]+" errors="+errors,error);
+    }
+    @Override public long prepare(long available)throws IOException {
+        check();card=library.file(facts.content.id);version=Files.readAttributes(card,BasicFileAttributes.class);
+        PngCardReader png=PngCardReader.openStreaming(card,()->!cancelled);
+        try{
+            if(!facts.content.equals(png.identity()))throw new IOException("创造恢复蓝图身份冲突");
+            reader=new BodyReader(png);
+        }catch(IOException|RuntimeException error){try{png.close();}catch(IOException close){error.addSuppressed(close);}throw error;}
+        if(reader.sizeX()!=facts.sizeX||reader.sizeY()!=facts.sizeY||reader.sizeZ()!=facts.sizeZ)throw new IOException("实例与来源尺寸不符");
+        long[] a=facts.transform.cell(0,0,0),b=facts.transform.cell(facts.sizeX-1,facts.sizeY-1,facts.sizeZ-1);
+        minLightX=Math.floorDiv(Math.min(a[0],b[0]),16);maxLightX=Math.floorDiv(Math.max(a[0],b[0]),16);
+        minLightZ=Math.floorDiv(Math.min(a[2],b[2]),16);maxLightZ=Math.floorDiv(Math.max(a[2],b[2]),16);
+        lightX=minLightX;lightZ=minLightZ;unchanged();return 0;
+    }
+    private void unchanged()throws IOException {
+        check();BasicFileAttributes now=Files.readAttributes(card,BasicFileAttributes.class);
+        if(!now.isRegularFile()||now.size()!=version.size()||!now.lastModifiedTime().equals(version.lastModifiedTime())||!Objects.equals(now.fileKey(),version.fileKey()))throw new IOException("恢复期间蓝图来源已变化");
     }
     private int[] position(long x,long y,long z)throws IOException {
-        long[] p=facts.transform.cell(x,y,z);
-        if(p[0]<-30000000||p[0]>=30000000||p[2]<-30000000||p[2]>=30000000||p[1]<0||p[1]>=height)throw new IOException("创造恢复坐标超出世界范围");
-        return new int[]{Math.toIntExact(p[0]),Math.toIntExact(p[1]),Math.toIntExact(p[2])};
+        if(x< -30000000||x>=30000000||z< -30000000||z>=30000000||y<0||y>=height)throw new IOException("创造恢复坐标超出世界范围："+x+","+y+","+z);
+        return new int[]{Math.toIntExact(x),Math.toIntExact(y),Math.toIntExact(z)};
     }
-    private void cell(ContentReader reader,long x,long y,long z,ContentRecord body)throws IOException {
-        check();ForgeCreativeRestoreContent.Cell cell=ForgeCreativeRestoreContent.cell(reader,x,y,z,body);
-        int[] p=position(x,y,z);Block block=ForgeCreativeRestoreWorld.block(cell.identity);
-        try { metadataStorage.require(cell.identity,cell.metadata); }
-        catch(IOException error){throw new IOException(error.getMessage()+" @ "+x+","+y+","+z,error);}
-        if(cell.tag!=null&&!block.hasTileEntity(cell.metadata))throw new IOException("原始TE资料与方块能力不符："+cell.identity+" @ "+x+","+y+","+z);
-        // hasTileEntity 可仅声明整类方块能力；实际格位是否需要 TE 由宿主线程调用工厂确认。
-        if(cell.tag==null&&block.hasTileEntity(cell.metadata))write(6,p[0],p[1],p[2],cell.identity,cell.metadata,null,false);
-        if(cell.tag!=null){if(!cell.tag.hasKey("id",8))throw new IOException("原始TE缺少类型");cell.tag.setInteger("x",p[0]);cell.tag.setInteger("y",p[1]);cell.tag.setInteger("z",p[2]);}
-        if(cell.tag!=null)preflight("tile",cell.tag.getString("id"));
-        write(0,p[0],p[1],p[2],cell.identity,cell.metadata,cell.tag,cell.tag!=null);
-        if(cell.tag!=null)write(1,p[0],p[1],p[2],cell.identity,cell.metadata,cell.tag,true);
-        write(4,p[0],p[1],p[2],cell.identity,cell.metadata,null,false);
-        write(5,p[0],p[1],p[2],cell.identity,cell.metadata,null,cell.tag!=null);
+    /** 当前格位的附加链按预算跨后台机会续读，工作区只保留解析所需的三类附加资料。
+     * 既有卡片的固定桶索引仍需访问碰撞链，续读限制单次占用，不承诺查询总成本恒定。 */
+    private final class CellRead {
+        final int[] worldPosition;final long[] local;final ContentRecord content;
+        final ForgeCreativeRestoreContent.Attachments parts=new ForgeCreativeRestoreContent.Attachments();
+        final BodyReader.AttachmentCursor attachments;
+        CellRead(long[] point)throws IOException {
+            worldPosition=position(point[0],point[1],point[2]);local=facts.transform.inverseCell(point[0],point[1],point[2]);
+            final ContentRecord[] found={null};reader.readCells(local[0],local[1],local[2],local[0],local[1],local[2],(x,y,z,value)->found[0]=value);content=found[0];
+            attachments=reader.attachments(local[0],local[1],local[2]);
+        }
     }
-    private void entity(ContentRecord record)throws IOException {
+    private Work cell(long[] point,long deadline)throws IOException {
+        if(reading==null)reading=new CellRead(point);
+        boolean complete;
+        do{check();complete=reading.attachments.advance(1,reading.parts::accept);}while(!complete&&System.nanoTime()<deadline);
+        if(!complete)return null;
+        int[] p=reading.worldPosition;long[] local=reading.local;
+        ForgeCreativeRestoreContent.Cell cell=ForgeCreativeRestoreContent.cell(reader,local[0],local[1],local[2],reading.content,reading.parts);reading=null;
+        Block block=ForgeCreativeRestoreWorld.block(cell.identity);metadataStorage.require(cell.identity,cell.metadata);
+        if(cell.tag!=null){
+            if(!block.hasTileEntity(cell.metadata))throw new IOException("原始TE资料与方块能力不符："+cell.identity);
+            if(!cell.tag.hasKey("id",8))throw new IOException("原始TE缺少类型");
+            cell.tag.setInteger("x",p[0]);cell.tag.setInteger("y",p[1]);cell.tag.setInteger("z",p[2]);
+        }
+        return new Work(0,p[0],p[1],p[2],cell.identity,cell.metadata,cell.tag,cell.tag!=null);
+    }
+    private Work entity(ContentRecord record)throws IOException {
         check();NBTTagCompound tag=ForgeCreativeRestoreContent.entity(record);
-        preflight("entity",tag.getString("id"));tag.setInteger("Dimension",facts.dimension);
+        tag.setInteger("Dimension",facts.dimension);
         if(tag.hasKey("Riding")||tag.hasKey("Leash"))throw new IOException("实体关系来源尚无完整恢复能力："+record.ref);
         double x=Double.longBitsToDouble(ForgeCreativeRestoreContent.number(record.value,"x",SemanticValue.Type.DOUBLE));
         double y=Double.longBitsToDouble(ForgeCreativeRestoreContent.number(record.value,"y",SemanticValue.Type.DOUBLE));
@@ -124,7 +133,7 @@ final class ForgeCreativeRestoreBackend implements CreativeRestoreJob.Backend {
         NBTTagList position=new NBTTagList();for(double coordinate:target)position.appendTag(new NBTTagDouble(coordinate));tag.setTag("Pos",position);
         NBTTagList rotation=new NBTTagList();rotation.appendTag(new NBTTagFloat(Float.intBitsToFloat((int)ForgeCreativeRestoreContent.number(record.value,"yaw",SemanticValue.Type.FLOAT))));
         rotation.appendTag(new NBTTagFloat(Float.intBitsToFloat((int)ForgeCreativeRestoreContent.number(record.value,"pitch",SemanticValue.Type.FLOAT))));tag.setTag("Rotation",rotation);
-        write(2,(int)Math.floor(target[0]),(int)Math.floor(target[1]),(int)Math.floor(target[2]),"",0,tag,true);
+        return new Work(2,(int)Math.floor(target[0]),(int)Math.floor(target[1]),(int)Math.floor(target[2]),"",0,tag,true);
     }
     private static void translateHanging(NBTTagCompound tag,double dx,double dy,double dz)throws IOException {
         if(!tag.hasKey("TileX")&&!tag.hasKey("TileY")&&!tag.hasKey("TileZ"))return;
@@ -133,50 +142,118 @@ final class ForgeCreativeRestoreBackend implements CreativeRestoreJob.Backend {
         tag.setInteger("TileY",Math.toIntExact(Math.addExact(tag.getInteger("TileY"),(long)dy)));
         tag.setInteger("TileZ",Math.toIntExact(Math.addExact(tag.getInteger("TileZ"),(long)dz)));
     }
-    private void preflight(String kind,String identity)throws IOException {
-        NBTTagCompound tag=new NBTTagCompound();tag.setString("id",identity);write(6,0,0,0,kind,0,tag,false);
-    }
+
     private static long charge(long length){return Math.addExact(1024,Math.multiplyExact(length,12));}
-    private void write(int phase,int x,int y,int z,String identity,int metadata,NBTTagCompound tag,boolean tile)throws IOException {
-        check();byte[] nbt=tag==null?null:NbtSnapshot.encode(tag);
-        ByteArrayOutputStream bytes=new ByteArrayOutputStream();DataOutputStream data=new DataOutputStream(bytes);
-        data.writeInt(x);data.writeInt(y);data.writeInt(z);data.writeUTF(identity);data.writeInt(metadata);data.writeBoolean(tile);
-        data.writeInt(nbt==null?0:nbt.length);if(nbt!=null)data.write(nbt);data.flush();byte[] payload=bytes.toByteArray();
-        if(payload.length>ValueCodec.MAX_BYTES||charge(payload.length)>available)throw new IOException("单条创造恢复资料超过快照额度或片段上限："+payload.length);
-        spools[phase].append(phase==3||phase==6?0:order.slice(x,y,z),payload);total=Math.incrementExact(total);
-    }
-    @Override public CreativeRestoreJob.Next next(long bytes)throws IOException {
-        if(cancelled)return new CreativeRestoreJob.Next(Collections.emptyList(),512,true);
-        if(lease==null||!lease.valid())throw new IOException("恢复期间蓝图来源失效");
-        lease.read(reader->null);
-        List<CreativeRestoreJob.Operation> operations=new ArrayList<>();long occupied=0,minimum=512;
-        // 字节额度约束驻留资料；宿主按逐动作截止时间让出执行权。固定条数会让小动作批次反复跨 tick 空等。
-        while(stage<paths.length){
-            check();int selected=PHASES[stage];
-            ConstructionSliceSpool spool=spools[selected];int length=spool.nextLength();
-            if(length<0){spool.close();stage++;if(!operations.isEmpty())break;continue;}
-            long charged=charge(length);if(charged>bytes-occupied){minimum=charged;break;}
-            byte[] payload=spool.read();DataInputStream data=new DataInputStream(new ByteArrayInputStream(payload));
-            int x=data.readInt(),y=data.readInt(),z=data.readInt();String identity=data.readUTF();int metadata=data.readInt();boolean tile=data.readBoolean();int nbtLength=data.readInt();
-            if(nbtLength<0||nbtLength>data.available())throw new IOException("恢复NBT长度非法");
-            NBTTagCompound tag=null;if(nbtLength!=0){byte[] nbt=new byte[nbtLength];data.readFully(nbt);tag=NbtSnapshot.decode(nbt);}
-            if(data.available()!=0)throw new IOException("恢复清单有尾随字段");
-            final int phase=selected;final NBTTagCompound captured=tag!=null?tag:tile?new NBTTagCompound():null;
-            operations.add(new CreativeRestoreJob.Operation(){
-                @Override public void apply()throws IOException{world.apply(phase,x,y,z,identity,metadata,captured);}
-                @Override public int phase(){return phase;}
-            });occupied+=charged;
+    private final class Work {
+        final int phase,x,y,z,metadata;final String identity;final NBTTagCompound tag;final boolean tile;
+        boolean applied;
+        Work(int phase,int x,int y,int z,String identity,int metadata,NBTTagCompound tag,boolean tile){
+            this.phase=phase;this.x=x;this.y=y;this.z=z;this.identity=identity;this.metadata=metadata;this.tag=tag;this.tile=tile;
         }
-        int current=operations.isEmpty()?-1:operations.get(0).phase();
-        detail=stage<NAMES.length?NAMES[stage]:"恢复清单已消费";
-        for(int i=0;i<PHASES.length;i++)if(PHASES[i]==current){detail=NAMES[i];break;}
-        return new CreativeRestoreJob.Next(operations,operations.isEmpty()?minimum:512,stage==paths.length);
+        byte[] encode()throws IOException {
+            byte[] nbt=tag==null?null:NbtSnapshot.encode(tag);ByteArrayOutputStream bytes=new ByteArrayOutputStream();DataOutputStream data=new DataOutputStream(bytes);
+            data.writeInt(x);data.writeInt(y);data.writeInt(z);data.writeUTF(identity);data.writeInt(metadata);data.writeBoolean(tile);
+            data.writeInt(nbt==null?0:nbt.length);if(nbt!=null)data.write(nbt);data.flush();byte[] payload=bytes.toByteArray();
+            if(payload.length>ValueCodec.MAX_BYTES)throw new IOException("单条创造恢复资料超过片段上限");return payload;
+        }
+        CreativeRestoreJob.Operation operation(){return new CreativeRestoreJob.Operation(){
+            @Override public void apply()throws IOException {
+                try{
+                    // 只预检当前动作；可选 TE 工厂对当前 metadata 返回 null 时允许无 NBT 格位。
+                    if(phase==0){
+                        if(tag!=null)preflight("tile",tag.getString("id"));
+                        else if(ForgeCreativeRestoreWorld.block(identity).hasTileEntity(metadata))world.apply(6,x,y,z,identity,metadata,null);
+                    }else if(phase==2)preflight("entity",tag.getString("id"));
+                    world.apply(phase,x,y,z,identity,metadata,tag!=null?tag:tile?new NBTTagCompound():null);applied=true;
+                }catch(IOException|RuntimeException error){throw new IOException("恢复动作失败 phase="+phase+" block="+identity+" @ "+x+","+y+","+z,error);}
+            }
+            @Override public int phase(){return phase;}
+        };}
+    }
+    private void preflight(String kind,String identity)throws IOException {
+        NBTTagCompound tag=new NBTTagCompound();tag.setString("id",identity);world.apply(6,0,0,0,kind,0,tag);
+    }
+    private void append(int phase,byte[] payload)throws IOException {
+        if(directory==null)directory=Files.createTempDirectory("qz-creative-");
+        if(spools[phase]==null){paths[phase]=directory.resolve(phase+".work");indexes[phase]=directory.resolve(phase+".heads");
+            // 来源已经按正式建造顺序读取，后续阶段只需单链，不预分配全蓝图层索引。
+            spools[phase]=new ConstructionSliceSpool(paths[phase],indexes[phase],1,ValueCodec.MAX_BYTES,this::check);}
+        spools[phase].append(0,payload);total=Math.incrementExact(total);
+    }
+    private Work decode(int phase,byte[] payload)throws IOException {
+        DataInputStream data=new DataInputStream(new ByteArrayInputStream(payload));
+        int x=data.readInt(),y=data.readInt(),z=data.readInt();String identity=data.readUTF();int metadata=data.readInt();boolean tile=data.readBoolean();int length=data.readInt();
+        if(length<0||length>data.available())throw new IOException("恢复NBT长度非法");NBTTagCompound tag=null;
+        if(length!=0){byte[] nbt=new byte[length];data.readFully(nbt);tag=NbtSnapshot.decode(nbt);}
+        if(data.available()!=0)throw new IOException("恢复清单有尾随字段");return new Work(phase,x,y,z,identity,metadata,tag,tile);
+    }
+    private CreativeRestoreJob.Operation rejected(int phase,String message){return new CreativeRestoreJob.Operation(){
+        @Override public void apply()throws IOException{throw new IOException(message);}
+        @Override public int phase(){return phase;}
+    };}
+    private void flushFollowups()throws IOException {
+        for(Work work:followups){
+            check();if(!work.applied)continue;
+            if(work.tile)append(1,work.encode());
+            byte[] location=new Work(4,work.x,work.y,work.z,work.identity,work.metadata,null,work.tile).encode();
+            append(4,location);append(5,location);
+        }
+        followups.clear();
+    }
+    @Override public CreativeRestoreJob.Next next(long available,long limit,long workNanos)throws IOException {
+        unchanged();flushFollowups();List<CreativeRestoreJob.Operation> operations=new ArrayList<>();long occupied=0,minimum=512;
+        // 沿用调用方本次响应预算的时长；后台从实际开始时起算，不把排队时间误算成工作时间。
+        long deadline=System.nanoTime()+workNanos;boolean attempted=false;
+        while(stage<PHASES.length&&occupied<available&&(!attempted||System.nanoTime()<deadline)){
+            attempted=true;
+            check();int phase=PHASES[stage];Work work;byte[] payload;
+            if(phase==0){
+                long[] point=deferred==null?cursor.next():deferred;deferred=null;
+                // 末批仍须先由宿主执行；下次 flush 结果后才封口，不能让待确认动作写入已封口清单。
+                if(point==null){if(!operations.isEmpty())break;for(ConstructionSliceSpool spool:spools)if(spool!=null)spool.seal(true);stage++;continue;}
+                try{work=cell(point,deadline);if(work==null){deferred=point;break;}payload=work.encode();}
+                catch(IOException|RuntimeException error){reading=null;check();problem(new IOException("来源格位失败 @ "+point[0]+","+point[1]+","+point[2],error));occupied+=512;if(!firstPublished){firstPublished=true;break;}continue;}
+                long charged=charge(payload.length);
+                if(charged>limit){problem(new IOException("单条创造恢复资料超过快照额度 @ "+point[0]+","+point[1]+","+point[2]));occupied+=512;if(!firstPublished){firstPublished=true;break;}continue;}
+                if(charged>available-occupied){deferred=point;minimum=charged;break;}
+                followups.add(work);total=Math.incrementExact(total);
+            }else if(phase==3){
+                if(lightsEnded){stage++;if(!operations.isEmpty())break;continue;}
+                work=new Work(3,Math.toIntExact(lightX*16),0,Math.toIntExact(lightZ*16),"",0,null,false);payload=work.encode();
+                if(charge(payload.length)>limit){
+                    operations.add(rejected(phase,"光照动作超过当前快照额度 @ "+lightX+","+lightZ));occupied+=512;
+                    if(lightZ<maxLightZ)lightZ++;else{lightZ=minLightZ;if(lightX<maxLightX)lightX++;else lightsEnded=true;}total=Math.incrementExact(total);continue;
+                }
+                if(charge(payload.length)>available-occupied){minimum=charge(payload.length);break;}
+                if(lightZ<maxLightZ)lightZ++;else{lightZ=minLightZ;if(lightX<maxLightX)lightX++;else lightsEnded=true;}total=Math.incrementExact(total);
+            }else if(phase==2){
+                if(entityOrdinal==reader.entityCount()){stage++;break;}
+                try{work=entity(reader.entity(entityOrdinal));payload=work.encode();}
+                catch(IOException|RuntimeException error){check();problem(new IOException("实体来源失败 ordinal="+entityOrdinal,error));entityOrdinal++;occupied+=512;continue;}
+                long charged=charge(payload.length);
+                if(charged>limit){problem(new IOException("单条实体资料超过快照额度 ordinal="+entityOrdinal));entityOrdinal++;occupied+=512;continue;}
+                if(charged>available-occupied){minimum=charged;break;}entityOrdinal++;total=Math.incrementExact(total);
+            }else{
+                ConstructionSliceSpool spool=spools[phase];int length=spool==null?-1:spool.nextLength();
+                if(length<0){if(spool!=null)spool.close();stage++;if(!operations.isEmpty())break;continue;}
+                if(charge(length)>limit){
+                    spool.read();operations.add(rejected(phase,"后续动作超过当前快照额度 phase="+phase));occupied+=512;continue;
+                }
+                if(charge(length)>available-occupied){minimum=charge(length);break;}
+                work=decode(phase,spool.read());payload=null;
+                operations.add(work.operation());occupied+=charge(length);continue;
+            }
+            operations.add(work.operation());occupied+=charge(payload.length);
+            // 首条就绪立即交付；后续批次在字节与响应预算内连续工作，避免逐格跨线程往返。
+            if(!firstPublished){firstPublished=true;break;}
+        }
+        unchanged();detail=stage<NAMES.length?NAMES[stage]:"恢复清单已消费";
+        return new CreativeRestoreJob.Next(operations,operations.isEmpty()?minimum:512,stage==PHASES.length);
     }
     @Override public void close()throws IOException {
-        IOException failure=null;
+        reading=null;followups.clear();IOException failure=null;
         for(int i=0;i<spools.length;i++)if(spools[i]!=null)try{spools[i].close();}catch(IOException error){failure=merge(failure,error);}finally{spools[i]=null;}
-        if(lease!=null)try{lease.close();}catch(IOException error){failure=merge(failure,error);}finally{lease=null;}
-        if(access!=null)try{access.close();}catch(IOException error){failure=merge(failure,error);}finally{access=null;}
+        if(reader!=null)try{reader.close();}catch(IOException error){failure=merge(failure,error);}finally{reader=null;}
         for(Path path:paths)if(path!=null)try{Files.deleteIfExists(path);}catch(IOException error){failure=merge(failure,error);}
         for(Path path:indexes)if(path!=null)try{Files.deleteIfExists(path);}catch(IOException error){failure=merge(failure,error);}
         if(directory!=null)try{Files.deleteIfExists(directory);}catch(IOException error){failure=merge(failure,error);}

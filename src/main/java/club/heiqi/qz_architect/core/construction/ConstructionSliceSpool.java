@@ -24,7 +24,7 @@ public final class ConstructionSliceSpool implements AutoCloseable {
     private RandomAccessFile index,input;
     private long position,layer,next,pendingNext;
     private int pendingLength;
-    private boolean sealed;
+    private boolean sealed,forward;
     public ConstructionSliceSpool(Path dataPath,Path indexPath,long slices,int maxRecord,Runnable check)throws IOException{
         if(slices<=0||slices>Long.MAX_VALUE/8)throw new IOException("分层索引尺寸非法");
         this.dataPath=dataPath;this.indexPath=indexPath;this.slices=slices;this.maxRecord=maxRecord;this.check=check;
@@ -57,10 +57,13 @@ public final class ConstructionSliceSpool implements AutoCloseable {
         for(int i=7;i>=0;i--){headBytes[i]=(byte)head;head>>>=8;}
         index.seek(Math.multiplyExact(slice,8));index.write(headBytes);
     }
-    public void seal()throws IOException{
+    public void seal()throws IOException{seal(false);}
+    /** 已按业务顺序追加的流可顺序消费，避免重排已经有序的后续阶段。 */
+    public void seal(boolean forward)throws IOException{
         if(sealed)return;
         for(Map.Entry<Long,Long> entry:heads.entrySet()){check.run();writeHead(entry.getKey(),entry.getValue());}
         heads.clear();output.close();output=null;index.close();index=null;sealed=true;
+        this.forward=forward;if(forward){layer=slices;next=position==0?0:1;}
     }
     /** 仅看下一条长度，不消耗正文；调用方获得足够额度后才 read。-1 表示耗尽。 */
     public int nextLength()throws IOException{
@@ -77,6 +80,7 @@ public final class ConstructionSliceSpool implements AutoCloseable {
         if(next<1||next-1>position-12)throw new IOException("分层链指针越界");
         input.seek(next-1);input.readFully(header);pendingNext=longAt(header,0);pendingLength=intAt(header,8);
         if(pendingNext<0||(pendingNext!=0&&pendingNext>=next)||pendingLength<=0||pendingLength>maxRecord||pendingLength>position-(next-1)-12)throw new IOException("分层清单损坏");
+        if(forward){long end=Math.addExact(next-1,12L+pendingLength);pendingNext=end==position?0:end+1;}
         return pendingLength;
     }
     public byte[] read()throws IOException{

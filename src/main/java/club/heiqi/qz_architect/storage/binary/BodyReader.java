@@ -66,6 +66,13 @@ public final class BodyReader implements ContentReader {
     @Override public long sizeZ() { return sz; }
     public long recordCount() { return recordCount; }
     public long pageCount() { return pageCount; }
+    public long entityCount() { return entityCount; }
+    /** 按存储行逐条读取实体，供调用方有界推进并独立处理损坏记录。 */
+    public ContentRecord entity(long ordinal) throws IOException {
+        if (ordinal < 0 || ordinal >= entityCount) throw new IOException("实体序号越界：" + ordinal);
+        DataInputStream row = input(entityRows + ordinal * BodyWriter.SPATIAL_ROW_SIZE + 32, 8);
+        return record(new RecordRef(ContentRecord.ENTITY, row.readLong()));
+    }
     private DataInputStream input(long offset, int length) throws IOException {
         if (!active.getAsBoolean() || Thread.currentThread().isInterrupted()) throw new IOException("内容读取用途已结束");
         if (offset < 0 || length < 0 || offset > source.length() - length) throw new IOException("本体读取越界");
@@ -128,8 +135,34 @@ public final class BodyReader implements ContentReader {
         return found;
     }
     @Override public void readAttachments(long x, long y, long z, RecordConsumer receiver) throws IOException {
+        attachments(x, y, z).advance(Long.MAX_VALUE, receiver);
+    }
+    /** 桶头只在创建游标时读取，后续按访问行数有界推进。 */
+    public AttachmentCursor attachments(long x, long y, long z) throws IOException {
         if (x < 0 || y < 0 || z < 0 || x >= sx || y >= sy || z >= sz) throw new IllegalArgumentException("附加资料查询越界");
-        if (attachmentCount != 0) spatial(attachmentHeads, attachmentRows, attachmentCount, x, y, z, ContentRecord.ANNEX, receiver);
+        long link = attachmentCount == 0 ? 0 : input(attachmentHeads + SpillSpatialIndex.bucket(x, y, z) * 8L, 8).readLong();
+        return new AttachmentCursor(x, y, z, link);
+    }
+    public final class AttachmentCursor {
+        private final long x, y, z;
+        private long link;
+        private AttachmentCursor(long x, long y, long z, long link) {
+            this.x = x; this.y = y; this.z = z; this.link = link;
+        }
+        /** 返回是否已读完桶链；非匹配行同样计入本次访问额度。 */
+        public boolean advance(long maxVisitedRows, ContentReader.RecordConsumer receiver) throws IOException {
+            if (maxVisitedRows < 0) throw new IllegalArgumentException("附加资料访问上限不能为负");
+            for (long visited = 0; link != 0 && visited < maxVisitedRows; visited++) {
+                if (link < 0 || link > attachmentCount) throw new IOException("稀疏桶引用越界");
+                DataInputStream row = input(attachmentRows + (link - 1) * BodyWriter.SPATIAL_ROW_SIZE, BodyWriter.SPATIAL_ROW_SIZE);
+                long rx = row.readLong(), ry = row.readLong(), rz = row.readLong(), next = row.readLong(), id = row.readLong();
+                if (next < 0 || next >= link) throw new IOException("稀疏桶链不收敛");
+                // 已验证的链接先推进，正文或接收方失败后可继续读取后续行。
+                link = next;
+                if (rx == x && ry == y && rz == z) receiver.accept(record(new RecordRef(ContentRecord.ANNEX, id)));
+            }
+            return link == 0;
+        }
     }
     @Override public void readEntities(double minX,double minY,double minZ,double maxX,double maxY,double maxZ,RecordConsumer receiver) throws IOException {
         readEntitiesUntil(minX,minY,minZ,maxX,maxY,maxZ,Long.MAX_VALUE,Long.MAX_VALUE,record->{receiver.accept(record);return true;});
@@ -163,17 +196,6 @@ public final class BodyReader implements ContentReader {
             }
         }
         return true;
-    }
-    private void spatial(long heads, long rows, long count, long x, long y, long z, String partition, RecordConsumer receiver) throws IOException {
-        long link = input(heads + SpillSpatialIndex.bucket(x, y, z) * 8L, 8).readLong();
-        while (link != 0) {
-            if (link < 0 || link > count) throw new IOException("稀疏桶引用越界");
-            DataInputStream row = input(rows + (link - 1) * BodyWriter.SPATIAL_ROW_SIZE, BodyWriter.SPATIAL_ROW_SIZE);
-            long rx=row.readLong(), ry=row.readLong(), rz=row.readLong(), next=row.readLong(), id=row.readLong();
-            if (next < 0 || next >= link) throw new IOException("稀疏桶链不收敛");
-            if (rx == x && ry == y && rz == z) receiver.accept(record(new RecordRef(partition, id)));
-            link=next;
-        }
     }
     /** 顺序枚举实际存储的附加项和实体，各记录一次；不按格位反复扫描稀疏桶。 */
     public void readExtras(RecordConsumer receiver) throws IOException {

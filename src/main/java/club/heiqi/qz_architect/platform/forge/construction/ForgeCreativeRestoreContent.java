@@ -41,22 +41,31 @@ final class ForgeCreativeRestoreContent {
         platform(value);int metadata=Math.toIntExact(number(value,"metadata",SemanticValue.Type.INT));
         SemanticValue data=optional(value,"data");return new Cell(text(value,"identity"),metadata,data==null?null:raw(data));
     }
-    static Cell cell(ContentReader reader,long x,long y,long z,ContentRecord body)throws IOException {
+    static final class Attachments {
         // 每个位置只保留明确相关的三份引用，附加数量不导致无限队列。
-        SemanticValue[] annex=new SemanticValue[3];String[] unknown=new String[1];
-        reader.readAttachments(x,y,z,record->{int slot;
+        private final SemanticValue[] annex=new SemanticValue[3];
+        private String unknown;
+        void accept(ContentRecord record)throws IOException {int slot;
             if(record.contract.equals("forge:creative_block_source"))slot=0;
             else if(record.contract.equals("forge:block_source"))slot=1;
             else if(record.contract.equals(VanillaContracts.INVENTORY))slot=2;
-            else {unknown[0]=record.contract;return;}
+            else {unknown=record.contract;return;}
             if(annex[slot]!=null)throw new IOException("重复来源或库存附加资料");annex[slot]=field(record.value,"data");
-        });
+        }
+    }
+    static Cell cell(ContentReader reader,long x,long y,long z,ContentRecord body)throws IOException {
+        Attachments attachments=new Attachments();
+        reader.readAttachments(x,y,z,attachments::accept);
+        return cell(reader,x,y,z,body,attachments);
+    }
+    static Cell cell(ContentReader reader,long x,long y,long z,ContentRecord body,Attachments attachments)throws IOException {
+        SemanticValue[] annex=attachments.annex;
         if(annex[0]!=null)return source(annex[0]);
         if(body.ref.partition.equals(ContentRecord.SOURCE)){
             if(!body.contract.equals("forge:block_source"))throw new IOException("未知方块来源契约："+body.contract);
             return source(body.value);
         }
-        if(unknown[0]!=null)throw new IOException("旧来源尚不能重组附加契约："+unknown[0]);
+        if(attachments.unknown!=null)throw new IOException("旧来源尚不能重组附加契约："+attachments.unknown);
         if(body.ref.partition.equals(ContentRecord.COMPOSITE)){
             ContentRecord member=null;
             for(SemanticValue part:field(body.value,"parts").list()){

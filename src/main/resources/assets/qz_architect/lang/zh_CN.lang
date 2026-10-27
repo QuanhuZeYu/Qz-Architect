@@ -34,6 +34,7 @@ qz_architect.tools.state_capturing=正在捕获
 qz_architect.tools.state_writing=正在写入
 qz_architect.tools.state_publishing=正在发布
 qz_architect.tools.state_complete=已完成
+qz_architect.tools.state_complete_with_errors=已结束（有错误）
 qz_architect.tools.state_cancelled=已取消
 qz_architect.tools.state_failed=失败
 qz_architect.tools.draft_changed=捕获草稿已变化或已提交

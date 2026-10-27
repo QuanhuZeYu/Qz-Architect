@@ -20,7 +20,7 @@ public final class ConstructionMeasurement {
     private boolean active,interrupted,finished;
     private long stoppedAt;
     private long hostNanos,maxHostNanos,worldNanos,maxOperationNanos,prepareNanos,readNanos,cleanupNanos;
-    private long queueNanos,readyNanos,handoffNanos;
+    private long queueNanos,readyNanos,handoffNanos,firstBlockNanos;
 
     public ConstructionMeasurement(BooleanSupplier enabled,LongSupplier revision,Consumer<String> log,String context){
         this.enabled=enabled;this.revision=revision;this.log=log;this.context=context;
@@ -41,7 +41,8 @@ public final class ConstructionMeasurement {
     }
     public synchronized void operation(long start,int phase,boolean success){
         if(start==0||!observe())return;
-        long elapsed=System.nanoTime()-start;worldNanos+=elapsed;maxOperationNanos=Math.max(maxOperationNanos,elapsed);
+        long now=System.nanoTime(),elapsed=now-start;worldNanos+=elapsed;maxOperationNanos=Math.max(maxOperationNanos,elapsed);
+        if(phase==0&&success&&firstBlockNanos==0)firstBlockNanos=now-started;
         if(phase>=0&&phase<successful.length){phaseNanos[phase]+=elapsed;if(success)successful[phase]++;}
     }
     public synchronized void background(long queued,long start,long end,int kind){
@@ -71,7 +72,7 @@ public final class ConstructionMeasurement {
             +" successfulActions="+count+" successfulBlocks="+successful[0]+" successfulTiles="+successful[1]
             +" successfulEntities="+successful[2]+" phases(count@ns)="+phases+" hostNs="+hostNanos+" maxHostStepNs="+maxHostNanos
             +" worldNs="+worldNanos+" maxOperationNs="+maxOperationNanos+" prepareNs="+prepareNanos
-            +" readNs="+readNanos+" cleanupNs="+cleanupNanos+" queueNs="+queueNanos+" readyWaitNs="+readyNanos
+            +" firstBlockNs="+firstBlockNanos+" readNs="+readNanos+" cleanupNs="+cleanupNanos+" queueNs="+queueNanos+" readyWaitNs="+readyNanos
             +" handoffNs="+handoffNanos+" actionsPerSecond="+(completeCoverage?rate(count,elapsed):"n/a")
             +" blocksPerSecond="+(completeCoverage?rate(successful[0],elapsed):"n/a"));
     }

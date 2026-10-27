@@ -34,6 +34,7 @@ qz_architect.tools.state_capturing=Capturing
 qz_architect.tools.state_writing=Writing
 qz_architect.tools.state_publishing=Publishing
 qz_architect.tools.state_complete=Complete
+qz_architect.tools.state_complete_with_errors=Finished with errors
 qz_architect.tools.state_cancelled=Cancelled
 qz_architect.tools.state_failed=Failed
 qz_architect.tools.draft_changed=Capture draft changed or was submitted
