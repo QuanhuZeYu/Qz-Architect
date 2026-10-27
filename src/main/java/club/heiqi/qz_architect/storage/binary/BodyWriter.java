@@ -128,6 +128,10 @@ public final class BodyWriter implements ContentWriteSession {
         if (palette.size() != 1) for (RecordRef ref : cells) data.writeShort(palette.get(ref));
         long offset = out.getFilePointer(); int length = frame(bytes.toByteArray());
         metadata.clear(); metadata.putLong(x).putLong(y).putLong(z).putLong(offset).putInt(length);
+        // 采集单元与存储页各自组织；目录按坐标落槽，读取仍沿既有 x/y/z 顺序定位。
+        long ny=(sy-1)/PAGE_SIZE+1,nz=(sz-1)/PAGE_SIZE+1;
+        long ordinal=Math.addExact(Math.multiplyExact(Math.addExact(Math.multiplyExact(x,ny),y),nz),z);
+        pages.seek(Math.multiplyExact(ordinal,PAGE_INDEX_SIZE));
         pages.write(metadata.array(), 0, PAGE_INDEX_SIZE);
         pageCount = Math.incrementExact(pageCount);
     }

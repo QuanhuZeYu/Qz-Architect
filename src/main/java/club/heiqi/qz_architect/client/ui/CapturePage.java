@@ -103,9 +103,18 @@ final class CapturePage {
             SceneNode card=PanelStyle.column();parent.add(card);ui.heading(card,"capture_progress");
             card.bind(NodeBinding.value(()->{revision.get();return capture!=null||!controller.captureStatus().isEmpty();},SceneNode::visible));
             ui.text(card,()->{revision.get();return capture==null?controller.captureStatus():capture.name;},false);
-            ui.text(card,()->{revision.get();return capture==null?"":ToolText.trackedText("state_"+capture.state.name().toLowerCase(Locale.ROOT));},false);
+            ui.text(card,this::capturePhase,false);
+            ui.text(card,()->{revision.get();return capture==null?"":ToolText.trackedText("capture_counts",capture.completedCells,capture.totalCells,capture.capturedEntities);},true);
             ui.text(card,()->{revision.get();return capture==null?"":capture.detail;},true);
             ui.text(card,()->{revision.get();return capture!=null&&capture.state==CaptureJob.State.COMPLETE?ToolText.trackedText("capture_saved"):"";},false);
+        }
+        private String capturePhase(){
+            revision.get();
+            if(capture==null)return "";
+            if(capture.state==CaptureJob.State.COMPLETE||capture.state==CaptureJob.State.CANCELLED
+                ||capture.state==CaptureJob.State.FAILED||capture.state==CaptureJob.State.PUBLISHING||capture.waiting==CaptureJob.Waiting.NONE)
+                return ToolText.trackedText("state_"+capture.state.name().toLowerCase(Locale.ROOT));
+            return ToolText.trackedText("capture_phase_"+capture.waiting.name().toLowerCase(Locale.ROOT));
         }
         void poll(){
             if(closed)return;if(!current()){leave();return;}

@@ -148,6 +148,7 @@ public final class ServerRuntime implements SingleplayerSession.Backend {
         if (!ArchitectDiagnostics.debugEnabled()) backgroundDelayMillis=0;
         Runnable message;
         while (System.nanoTime() < deadline && available() && (message = messages.poll()) != null) message.run();
+        if (!closed) for (CaptureJob job : jobs.values()) job.publishProgress();
         if (!closed && capturesDirty.getAndSet(false)) publishCaptures();
         if (!closed) restores.pump();
     }
@@ -160,15 +161,22 @@ public final class ServerRuntime implements SingleplayerSession.Backend {
             CaptureStatus previous = index < captureSnapshot.size() ? captureSnapshot.get(index) : null;
             // 工具快照只携带用户可处理的失败原因；完整额度与批次诊断仍由开发入口读取。
             String detail = job.failureMessage();
+            CaptureJob.State state = job.state();
+            CaptureJob.Waiting waiting = job.waiting();
+            long completedCells = job.completedCells(), totalCells = job.totalCells(), capturedEntities = job.capturedEntities();
+            BlueprintIdentity content = job.identity();
             boolean same = previous != null && previous.id.equals(job.request.id)
-                && java.util.Objects.equals(previous.name, job.request.name) && previous.state == job.state()
-                && previous.detail.equals(detail) && java.util.Objects.equals(previous.content, job.identity());
+                && java.util.Objects.equals(previous.name, job.request.name) && previous.state == state && previous.waiting == waiting
+                && previous.completedCells == completedCells && previous.totalCells == totalCells && previous.capturedEntities == capturedEntities
+                && previous.detail.equals(detail) && java.util.Objects.equals(previous.content, content);
             if (!same && changed == null) {
                 changed = new ArrayList<>(jobs.size());
                 changed.addAll(captureSnapshot.subList(0, index));
             }
             if (changed != null) changed.add(same ? previous : new CaptureStatus(job.request.id, job.request.name,
-                job.state(), detail, job.identity()));
+                state, waiting, detail, completedCells, totalCells, capturedEntities, content));
+            if ((state == CaptureJob.State.COMPLETE || state == CaptureJob.State.CANCELLED || state == CaptureJob.State.FAILED)
+                && (previous == null || previous.state != state)) LOG.info("[capture-efficiency] " + job.request.id + " " + job.status());
             index++;
         }
         // 完成后详情不变时保留快照身份，避免客户端每 tick 重建页面。

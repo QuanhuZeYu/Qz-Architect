@@ -75,11 +75,15 @@ public final class VanillaCaptureAdapter implements CaptureJob.Interpreter {
         if (nbt != null) assembler.attachment(cell.x,cell.y,cell.z,"forge:block_source",source(cell,nbt));
     }
     @Override public void accept(SnapshotBatch snapshot, ContentAssembler assembler) throws IOException {
+        if (snapshot instanceof ForgeCaptureSource.UnitBatch) {
+            for(ForgeCaptureSource.Batch part:((ForgeCaptureSource.UnitBatch)snapshot).parts)accept(part,assembler);
+            return;
+        }
         if (snapshot instanceof ForgeCaptureSource.EntityBatch) { entities.accept((ForgeCaptureSource.EntityBatch)snapshot,assembler); return; }
         ForgeCaptureSource.Batch batch=(ForgeCaptureSource.Batch)snapshot;
-        RecordRef[] refs=new RecordRef[batch.cells.length];
+        RecordRef[] refs=new RecordRef[batch.count];
         for (int i=0;i<refs.length;i++) {
-            ForgeCaptureSource.Cell cell=batch.cells[i]; Capability capability=registry.find(cell.identity);
+            ForgeCaptureSource.Cell cell=batch.cell(i); Capability capability=registry.find(cell.identity);
             RecordRef ref=capability == null ? null : capability.interpret(cell,assembler);
             if (ref == null) ref=assembler.source("forge:block_source",source(cell,cell.nbt));
             else {

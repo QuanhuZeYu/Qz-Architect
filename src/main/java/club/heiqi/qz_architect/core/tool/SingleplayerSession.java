@@ -47,9 +47,13 @@ public final class SingleplayerSession {
         public final UUID id;
         public final String name, detail;
         public final CaptureJob.State state;
+        public final CaptureJob.Waiting waiting;
+        public final long completedCells, totalCells, capturedEntities;
         public final BlueprintIdentity content;
-        public CaptureStatus(UUID id, String name, CaptureJob.State state, String detail, BlueprintIdentity content) {
-            this.id=id; this.name=name; this.state=state; this.detail=detail; this.content=content;
+        public CaptureStatus(UUID id, String name, CaptureJob.State state, CaptureJob.Waiting waiting, String detail,
+            long completedCells, long totalCells, long capturedEntities, BlueprintIdentity content) {
+            this.id=id; this.name=name; this.state=state; this.waiting=waiting; this.detail=detail; this.content=content;
+            this.completedCells=completedCells; this.totalCells=totalCells; this.capturedEntities=capturedEntities;
         }
     }
     /** 创造复原独立于材料计算；生存库存继续归实例的 MaterialContainer 边界。 */

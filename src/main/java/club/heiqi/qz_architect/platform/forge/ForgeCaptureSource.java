@@ -10,6 +10,10 @@ import net.minecraft.nbt.NBTTagCompound;
 import net.minecraft.nbt.CompressedStreamTools;
 import net.minecraft.tileentity.TileEntity;
 import net.minecraft.world.WorldServer;
+import net.minecraft.world.chunk.Chunk;
+import net.minecraft.world.chunk.storage.ExtendedBlockStorage;
+import net.minecraft.init.Blocks;
+import club.heiqi.qz_architect.platform.forge.construction.ForgeConstructionChunks;
 import cpw.mods.fml.common.Loader;
 import cpw.mods.fml.common.ModContainer;
 import club.heiqi.qz_architect.core.capture.CaptureJob;
@@ -19,37 +23,76 @@ import club.heiqi.qz_architect.storage.binary.BodyWriter;
 import club.heiqi.qz_architect.storage.binary.ValueCodec;
 
 /** 仅服务器线程读取现场；后台拿到身份、数值和原始字节，不持有活跃平台对象。
- * 每轮交出已取得的页内短段，不再跨 tick 保留原始半页，低额度不必容纳整页快照。 */
+ * 选区相对 16³ 单元合批，存储页仍独立；时间/字节不足时交出已有短段，宿主只保留游标和有票据的区块窗口。 */
 public final class ForgeCaptureSource implements CaptureJob.Source {
     private final WorldServer world;
     private final CaptureRequest request;
-    private long px, py, pz, collected;
+    private static final int UNIT_SIZE = 16;
+    private static final int UNIT_PAGES = UNIT_SIZE / BodyWriter.PAGE_SIZE;
+    private final ForgeConstructionChunks chunks;
+    private final Chunk[] window = new Chunk[4];
+    private int windowX, windowZ;
+    private boolean windowOpen;
+    private long ux, uy, uz, px, py, pz, collected;
+    private long chunkLoads, loadNanos, maxLoadNanos, units;
     private int cursor;
     private boolean finished, blocksFinished;
+    private volatile boolean closed;
     private int entityChunkX, entityChunkZ, entitySection;
     private final EntityIdScan entityIds = new EntityIdScan();
     private long entitySequence;
     public ForgeCaptureSource(WorldServer world, CaptureRequest request) {
-        this.world=world; this.request=request;
+        this.world=world; this.request=request; chunks=new ForgeConstructionChunks(world);
         entityChunkX=Math.toIntExact(request.minX)>>4; entityChunkZ=Math.toIntExact(request.minZ)>>4;
     }
     @Override public SnapshotBatch collect(long deadline, long availableBytes) throws IOException {
         if (finished) return null;
         if (blocksFinished) return collectEntities(deadline,availableBytes);
+        int minX=Math.toIntExact(request.minX+ux*UNIT_SIZE)>>4;
+        int minZ=Math.toIntExact(request.minZ+uz*UNIT_SIZE)>>4;
+        openWindow(minX,minZ);
+        long unitX=ux,unitY=uy,unitZ=uz,occupied=128;
+        ArrayList<Batch> parts=new ArrayList<>(UNIT_PAGES*UNIT_PAGES*UNIT_PAGES);
+        while (!blocksFinished && ux==unitX && uy==unitY && uz==unitZ && System.nanoTime()<deadline) {
+            Batch part;
+            try { part=collectPage(deadline,availableBytes-occupied); }
+            catch (CaptureJob.SnapshotSpaceException space) { if(parts.isEmpty())throw space;break; }
+            if(part==null)break;
+            parts.add(part);occupied+=part.occupiedBytes();
+            if(cursor!=part.pageCells)break;
+            cursor=0;advancePage();
+        }
+        return parts.isEmpty()?null:new UnitBatch(parts.toArray(new Batch[0]),occupied);
+    }
+    private Batch collectPage(long deadline,long availableBytes)throws IOException {
         int ny = (int) Math.min(BodyWriter.PAGE_SIZE, request.sizeY() - py * BodyWriter.PAGE_SIZE);
         int nz = (int) Math.min(BodyWriter.PAGE_SIZE, request.sizeZ() - pz * BodyWriter.PAGE_SIZE);
         int total = BodyWriter.cellCount(px, py, pz, request.sizeX(), request.sizeY(), request.sizeZ());
         int start = cursor;
+        // null 分节才代表确定的全空气；isEmpty() 不保证metadata为空，不能据此跳过数据。
+        if(emptyPage(deadline)){
+            ModContainer mod=Loader.instance().getIndexedModList().get("minecraft");
+            String version=mod==null?"unknown":mod.getVersion();
+            long bytes=256L+version.length()*2L;
+            if(bytes>availableBytes)throw tooLarge(Math.toIntExact(request.minX+px*BodyWriter.PAGE_SIZE),Math.toIntExact(request.minY+py*BodyWriter.PAGE_SIZE),Math.toIntExact(request.minZ+pz*BodyWriter.PAGE_SIZE),availableBytes);
+            collected=Math.addExact(collected,total-cursor);cursor=total;
+            return new Batch(px,py,pz,start,total,ny,nz,version,bytes);
+        }
         ArrayList<Cell> cells = new ArrayList<>(); long occupied = 128;
-        net.minecraft.world.chunk.Chunk chunk = null;
+        Chunk chunk = null;
         java.util.Map<Block, String[]> identities = new java.util.IdentityHashMap<>();
         while (cursor < total && System.nanoTime() < deadline) {
             int x = Math.toIntExact(request.minX + px * BodyWriter.PAGE_SIZE + cursor / (ny * nz));
             int y = Math.toIntExact(request.minY + py * BodyWriter.PAGE_SIZE + (cursor / nz) % ny);
             int z = Math.toIntExact(request.minZ + pz * BodyWriter.PAGE_SIZE + cursor % nz);
-            // 按当前区块同步申请，现场引用仅限本次宿主调用；不整区加载、不跨 tick 或后台持有区块。
-            if (chunk == null || chunk.xPosition != (x >> 4) || chunk.zPosition != (z >> 4)) chunk=world.getChunkFromChunkCoords(x>>4,z>>4);
-            Block block = chunk.getBlock(x & 15, y, z & 15);
+            // 仅加载当前格位所在区块，加载后重新检查软预算；窗口最多覆盖当前单元的四个水平区块。
+            if (chunk == null || chunk.xPosition != (x >> 4) || chunk.zPosition != (z >> 4)) {
+                chunk=chunk(x>>4,z>>4);if(System.nanoTime()>=deadline)break;
+            }
+            // 直接使用MC的分节存储入口，保留宿主对ID与metadata的扩展（例如EndlessIDs），不手拆原版位宽。
+            ExtendedBlockStorage[] sections=chunk.getBlockStorageArray();
+            ExtendedBlockStorage section=y>=0&&(y>>4)<sections.length?sections[y>>4]:null;
+            Block block = section==null ? Blocks.air : section.getBlockByExtId(x&15,y&15,z&15);
             String[] info = identities.get(block);
             if (info == null) {
                 String name = (String) Block.blockRegistry.getNameForObject(block);
@@ -58,7 +101,9 @@ public final class ForgeCaptureSource implements CaptureJob.Source {
                 info = new String[] { name, mod == null ? "unknown" : mod.getVersion() }; identities.put(block, info);
             }
             String identity = info[0], version = info[1];
-            int metadata = world.getBlockMetadata(x, y, z); TileEntity tile = world.getTileEntity(x, y, z);
+            int metadata = section==null ? 0 : section.getExtBlockMetadata(x&15,y&15,z&15);
+            // 世界入口保留待安装TE的宿主语义；普通方块不进入重复区块/TE查找。
+            TileEntity tile = block.hasTileEntity(metadata) ? world.getTileEntity(x, y, z) : null;
             String machine = club.heiqi.qz_architect.platform.forge.content.GregTechCapture.basicMachineName(tile);
             // 包含 Cell、列表/数组引用和字符串的保守计费；NBT 另计复制与序列化缓冲余量。
             long base = 160L + identity.length() * 2L + version.length() * 2L + (machine == null ? 0 : machine.length() * 2L);
@@ -83,16 +128,56 @@ public final class ForgeCaptureSource implements CaptureJob.Source {
         }
         if (cells.isEmpty()) return null;
         Batch batch = new Batch(px, py, pz, start, total, cells.toArray(new Cell[0]), occupied);
-        if (cursor == total) {
-            cursor = 0;
-            if (pz < (request.sizeZ() - 1) / BodyWriter.PAGE_SIZE) pz++;
-            else { pz = 0; if (py < (request.sizeY() - 1) / BodyWriter.PAGE_SIZE) py++; else { py = 0; if (px < (request.sizeX() - 1) / BodyWriter.PAGE_SIZE) px++; else blocksFinished = true; } }
-        }
+
         return batch;
+    }
+    private boolean emptyPage(long deadline)throws IOException {
+        int minX=Math.toIntExact(request.minX+px*BodyWriter.PAGE_SIZE),minY=Math.toIntExact(request.minY+py*BodyWriter.PAGE_SIZE),minZ=Math.toIntExact(request.minZ+pz*BodyWriter.PAGE_SIZE);
+        int maxX=Math.toIntExact(Math.min(request.maxX,(long)minX+BodyWriter.PAGE_SIZE-1));
+        int maxY=Math.toIntExact(Math.min(request.maxY,(long)minY+BodyWriter.PAGE_SIZE-1));
+        int maxZ=Math.toIntExact(Math.min(request.maxZ,(long)minZ+BodyWriter.PAGE_SIZE-1));
+        for(int x=minX>>4;x<=maxX>>4;x++)for(int z=minZ>>4;z<=maxZ>>4;z++){
+            if(System.nanoTime()>=deadline)return false;
+            ExtendedBlockStorage[] sections=chunk(x,z).getBlockStorageArray();
+            if(System.nanoTime()>=deadline)return false;
+            for(int y=minY>>4;y<=maxY>>4;y++)if(y>=0&&y<sections.length&&sections[y]!=null)return false;
+        }
+        return true;
+    }
+    /** 单元内先完成存储页，低额度仍只保留一页引用；竖直单元连续处理以复用水平区块占用。 */
+    private void advancePage() {
+        if(pz<Math.min((uz+1)*UNIT_PAGES-1,(request.sizeZ()-1)/BodyWriter.PAGE_SIZE)){pz++;return;}
+        pz=uz*UNIT_PAGES;
+        if(py<Math.min((uy+1)*UNIT_PAGES-1,(request.sizeY()-1)/BodyWriter.PAGE_SIZE)){py++;return;}
+        py=uy*UNIT_PAGES;
+        if(px<Math.min((ux+1)*UNIT_PAGES-1,(request.sizeX()-1)/BodyWriter.PAGE_SIZE)){px++;return;}
+        units++;
+        if(uy<(request.sizeY()-1)/UNIT_SIZE)uy++;
+        else {uy=0;if(uz<(request.sizeZ()-1)/UNIT_SIZE)uz++;
+            else {uz=0;if(ux<(request.sizeX()-1)/UNIT_SIZE)ux++;else blocksFinished=true;}}
+        px=ux*UNIT_PAGES;py=uy*UNIT_PAGES;pz=uz*UNIT_PAGES;
+    }
+    private void openWindow(int x,int z) {
+        if(windowOpen&&windowX==x&&windowZ==z)return;
+        chunks.close();java.util.Arrays.fill(window,null);
+        windowX=x;windowZ=z;windowOpen=true;
+    }
+    private Chunk chunk(int x,int z)throws IOException {
+        int dx=x-windowX,dz=z-windowZ;
+        if(dx<0||dx>1||dz<0||dz>1)throw new IllegalStateException("捕获区块越出当前单元窗口");
+        int index=dx*2+dz;
+        if(window[index]==null){
+            long start=System.nanoTime();
+            try{chunks.acquire(Math.multiplyExact(x,16),Math.multiplyExact(z,16));window[index]=world.getChunkFromChunkCoords(x,z);}
+            finally{long elapsed=System.nanoTime()-start;chunkLoads++;loadNanos+=elapsed;maxLoadNanos=Math.max(maxLoadNanos,elapsed);}
+        }
+        return window[index];
     }
     private SnapshotBatch collectEntities(long deadline,long availableBytes) throws IOException {
         // 每次只看当前 chunk 的原有分层集合，绝不复制整份活跃 Entity 引用列表。
-        net.minecraft.world.chunk.Chunk chunk=world.getChunkFromChunkCoords(entityChunkX,entityChunkZ);
+        openWindow(entityChunkX,entityChunkZ);
+        Chunk chunk=chunk(entityChunkX,entityChunkZ);
+        if(System.nanoTime()>=deadline)return null;
         ArrayList<EntityCell> snapshots=new ArrayList<>(); long occupied=128;
         while (entitySection<chunk.entityLists.length && System.nanoTime()<deadline) {
             java.util.List entities=chunk.entityLists[entitySection];
@@ -154,8 +239,15 @@ public final class ForgeCaptureSource implements CaptureJob.Source {
         byte[] bytes() { return out.toByteArray(); }
     }
     @Override public boolean finished() { return finished; }
-    @Override public String progress() { return "格位=" + collected + "，页=(" + px + "," + py + "," + pz + ")，页内=" + cursor + "，实体="+entitySequence+"，实体区块=("+entityChunkX+","+entityChunkZ+")，采集结束=" + finished; }
-    @Override public void close() { finished = true; entityIds.sectionDone(); }
+    @Override public String progress() { return "格位=" + collected + "，页=(" + px + "," + py + "," + pz + ")，页内=" + cursor + "，单元="+units+"，区块获取="+chunkLoads+"，区块获取ns="+loadNanos+"，最长区块获取ns="+maxLoadNanos+"，实体="+entitySequence+"，实体区块=("+entityChunkX+","+entityChunkZ+")，采集结束=" + finished; }
+    @Override public long completedCells() { return collected; }
+    @Override public long totalCells() { return Math.multiplyExact(Math.multiplyExact(request.sizeX(),request.sizeY()),request.sizeZ()); }
+    @Override public long capturedEntities() { return entitySequence; }
+    @Override public void close() {
+        if(closed)return;
+        finished = true; entityIds.sectionDone();
+        try { chunks.close();closed=true; } finally { java.util.Arrays.fill(window,null);windowOpen=false; }
+    }
     public static final class Cell {
         public final String identity, modVersion, machineName;
         public final long x, y, z;
@@ -186,13 +278,32 @@ public final class ForgeCaptureSource implements CaptureJob.Source {
         @Override public long occupiedBytes() { return bytes; }
         @Override public void release() { entities=null; }
     }
+    /** 同一 16³ 单元中的页短段一次交接；不足整单元时不额外等待后续 tick。 */
+    public static final class UnitBatch implements SnapshotBatch {
+        public Batch[] parts;
+        private final long bytes;
+        UnitBatch(Batch[] parts,long bytes){this.parts=parts;this.bytes=bytes;}
+        @Override public long occupiedBytes(){return bytes;}
+        @Override public void release(){if(parts!=null){for(Batch part:parts)part.release();parts=null;}}
+    }
     public static final class Batch implements SnapshotBatch {
         public final long pageX, pageY, pageZ;
-        public final int offset, pageCells;
+        public final int offset, pageCells, count;
+        private final int ny,nz;
         public Cell[] cells;
         private final long bytes;
         Batch(long x, long y, long z, int offset, int total, Cell[] cells, long bytes) {
-            pageX=x; pageY=y; pageZ=z; this.offset=offset; pageCells=total; this.cells=cells; this.bytes=bytes;
+            pageX=x; pageY=y; pageZ=z; this.offset=offset; pageCells=total; this.cells=cells; this.bytes=bytes;count=cells.length;ny=nz=0;
+        }
+        Batch(long x,long y,long z,int offset,int total,int ny,int nz,String airVersion,long bytes){
+            pageX=x;pageY=y;pageZ=z;this.offset=offset;pageCells=total;count=total-offset;this.ny=ny;this.nz=nz;this.bytes=bytes;
+            cells=new Cell[]{new Cell("minecraft:air",0,null,airVersion,0,0,0,null)};
+        }
+        public Cell cell(int index){
+            if(ny==0)return cells[index];
+            int local=offset+index;
+            return new Cell("minecraft:air",0,null,cells[0].modVersion,pageX*BodyWriter.PAGE_SIZE+local/(ny*nz),
+                pageY*BodyWriter.PAGE_SIZE+(local/nz)%ny,pageZ*BodyWriter.PAGE_SIZE+local%nz,null);
         }
         @Override public long occupiedBytes() { return bytes; }
         @Override public void release() { cells = null; }
