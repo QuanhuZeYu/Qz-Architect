@@ -95,12 +95,13 @@ final class InstanceInteraction implements AutoCloseable {
     boolean canMove(){return canConfigure();}
     boolean canGrab(){return canMove()&&port.canGrab()&&facts.get().contentAvailable();}
     void move(long[] anchor,Consumer<SingleplayerSession.Outcome<UUID>> completed){
-        poll();if(!canMove()){completed.accept(SingleplayerSession.Outcome.failed(text.text("position_locked")));return;}
-        submit("position_saving","position_saved",reply->session.move(id,anchor,reply),completed);
+        InstanceFacts expected=facts.get();
+        poll();if(!canMove()||expected==null){completed.accept(SingleplayerSession.Outcome.failed(text.text("position_locked")));return;}
+        submit("position_saving","position_saved",reply->session.move(id,expected.revision,anchor,reply),completed);
     }
     void grab(){
         poll();if(!canGrab())return;
-        try{port.grab(id,message->{if(current())problem.set(message);});}
+        try{port.grab(id,this::current,message->{if(current())problem.set(message);});}
         catch(IllegalArgumentException|IllegalStateException error){problem.set(error.getMessage());}
     }
     void configure(Axis axis,boolean reverse){

@@ -352,12 +352,14 @@ public final class ServerRuntime implements SingleplayerSession.Backend {
             }
         }));
     }
-    @Override public void move(UUID id, long[] anchor, Consumer<Outcome<UUID>> reply) {
+    @Override public void move(UUID id, long expectedRevision, long[] anchor, Consumer<Outcome<UUID>> reply) {
         requireReady(); point(anchor);
         long[] target=anchor.clone();
         mutate(() -> {
             try {
                 InstanceFacts facts=instance(id);authorize(facts);
+                // 以队首事实裁决来源版本，覆盖客户端检查之后和异步保存排队期间的变化。
+                if(facts.revision!=expectedRevision)throw new IllegalArgumentException("实例已变化，请重新调整位置");
                 if(restores.running(id)||constructionBusy(facts))throw new IllegalArgumentException("请先停止该实例的建造作业再调整位置");
                 SpatialTransform transform=facts.transform.move(target[0],target[1],target[2]);
                 WorldServer world=world(facts.dimension);

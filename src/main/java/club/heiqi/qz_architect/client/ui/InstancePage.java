@@ -45,7 +45,6 @@ final class InstancePage {
             super(client.uiDomain(),page->surface[0]=new Surface(page,client,instance,feedback));this.client=client;this.surface=surface;
         }
         @Override public void updateScreen(){super.updateScreen();client.post(()->{if(surface[0]!=null)surface[0].poll();});}
-        @Override public void onGuiClosed(){if(surface[0]!=null)surface[0].close();super.onGuiClosed();}
         @Override public boolean doesGuiPauseGame(){return false;}
         @Override public void drawDefaultBackground(){if(Minecraft.getMinecraft().theWorld==null)super.drawDefaultBackground();}
     }
@@ -54,7 +53,8 @@ final class InstancePage {
         private final InstancePanel panel;
         Surface(ScenePageContext page,ClientRuntime client,UUID instance,String feedback){
             this.client=client;panel=InstancePage.panel(page,client,instance,this::leave);
-            page.mountOwned(panel.node());panel.poll();panel.feedback(feedback);
+            // 关屏由 scene scope 在状态域内释放；GuiScreen 回调中直接清理会在 Signal 写入时中断关屏。
+            page.own(this);page.mountOwned(panel.node());panel.poll();panel.feedback(feedback);
         }
         void poll(){panel.poll();}
         private void leave(){
@@ -107,10 +107,10 @@ final class InstancePage {
         }
         @Override public HorizontalFacing forward(){return forward;}
         @Override public boolean canGrab(){return current()&&client.toolController().canGrab();}
-        @Override public void grab(UUID instance,java.util.function.Consumer<String> failure){
+        @Override public void grab(UUID instance,java.util.function.BooleanSupplier active,java.util.function.Consumer<String> failure){
             Minecraft mc=Minecraft.getMinecraft();GuiScreen origin=mc.currentScreen;
             client.enqueueUi(()->{
-                if(!current()||mc.currentScreen!=origin)return;
+                if(!active.getAsBoolean()||!current()||mc.currentScreen!=origin)return;
                 try{client.toolController().beginMove(instance);mc.displayGuiScreen(null);}
                 catch(IllegalArgumentException|IllegalStateException error){
                     client.post(()->{

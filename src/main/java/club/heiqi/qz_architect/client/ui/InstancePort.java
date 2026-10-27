@@ -17,5 +17,6 @@ interface InstancePort {
     void post(Runnable action);
     default HorizontalFacing forward(){return HorizontalFacing.NORTH;}
     default boolean canGrab(){return false;}
-    default void grab(java.util.UUID instance,java.util.function.Consumer<String> failure){throw new IllegalStateException("当前宿主不支持世界抓取");}
+    /** 执行延后到宿主边界；执行前重查工作面是否仍接纳该意图。 */
+    default void grab(java.util.UUID instance,java.util.function.BooleanSupplier active,java.util.function.Consumer<String> failure){throw new IllegalStateException("当前宿主不支持世界抓取");}
 }

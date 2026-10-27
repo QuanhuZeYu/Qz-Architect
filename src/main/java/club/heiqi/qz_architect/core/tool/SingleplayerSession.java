@@ -23,7 +23,7 @@ public final class SingleplayerSession {
         void configureConstruction(UUID instance, club.heiqi.qz_architect.core.construction.ConstructionConfig config, Consumer<Outcome<UUID>> reply);
         void configureDiagnostics(boolean debug, boolean efficiency, Consumer<Outcome<UUID>> reply);
         void place(BlueprintIdentity content, int dimension, long[] target, double[] look, Consumer<Outcome<InstanceFacts>> reply);
-        void move(UUID instance, long[] anchor, Consumer<Outcome<UUID>> reply);
+        void move(UUID instance, long expectedRevision, long[] anchor, Consumer<Outcome<UUID>> reply);
         void remove(UUID instance, Consumer<Outcome<UUID>> reply);
         void restore(UUID instance, Consumer<Outcome<UUID>> reply);
         void stopRestore(UUID instance, Consumer<Outcome<UUID>> reply);
@@ -109,8 +109,9 @@ public final class SingleplayerSession {
     public void deleteBlueprint(BlueprintIdentity content, Consumer<Outcome<UUID>> reply) { submit(done->backend.deleteBlueprint(content,done),reply); }
     public void configureConstruction(UUID instance, club.heiqi.qz_architect.core.construction.ConstructionConfig config, Consumer<Outcome<UUID>> reply) { submit(done->backend.configureConstruction(instance,config,done),reply); }
     public void configureDiagnostics(boolean debug, boolean efficiency, Consumer<Outcome<UUID>> reply) { submit(done->backend.configureDiagnostics(debug,efficiency,done),reply); }
-    public void move(UUID instance, long[] anchor, Consumer<Outcome<UUID>> reply) {
-        long[] point=anchor.clone(); submit(done->backend.move(instance,point,done),reply);
+    /** 移动意图绑定来源事实版本；后台排队不能把旧预览覆盖到新实例事实。 */
+    public void move(UUID instance, long expectedRevision, long[] anchor, Consumer<Outcome<UUID>> reply) {
+        long[] point=anchor.clone(); submit(done->backend.move(instance,expectedRevision,point,done),reply);
     }
     public void remove(UUID instance, Consumer<Outcome<UUID>> reply) { submit(done->backend.remove(instance,done),reply); }
     public void restore(UUID instance, Consumer<Outcome<UUID>> reply) { submit(done->backend.restore(instance,done),reply); }
