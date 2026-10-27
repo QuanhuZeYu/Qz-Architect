@@ -48,6 +48,9 @@ final class RegionOverlayRenderer implements Runnable {
             GL11.glDisable(GL11.GL_CULL_FACE);GL11.glDisable(GL11.GL_POLYGON_OFFSET_FILL);GL11.glDisable(GL11.GL_POLYGON_OFFSET_LINE);
             GL11.glDepthFunc(GL11.GL_LEQUAL);GL11.glDisable(GL11.GL_LINE_STIPPLE);
             for(Geometry part:geometry){part.style.color(part.style.fillAlpha);part.fill.draw(GL11.GL_QUADS);}
+            // 仅实例样式启用遮挡填面；保留深度测试、不写深度，框选不产生额外着色。
+            GL11.glDepthFunc(GL11.GL_GREATER);
+            for(Geometry part:geometry)if(part.style.hiddenFillAlpha>0){part.style.color(part.style.hiddenFillAlpha);part.fill.draw(GL11.GL_QUADS);}
             for(Geometry part:geometry){
                 GL11.glDepthFunc(GL11.GL_GREATER);GL11.glEnable(GL11.GL_LINE_STIPPLE);
                 GL11.glLineStipple(Math.max(1,Math.round(scale)),part.style.hiddenPattern);
@@ -67,9 +70,12 @@ final class RegionOverlayRenderer implements Runnable {
         else{GL11.glEnable(GL11.GL_LINE_STIPPLE);GL11.glLineStipple(Math.max(1,Math.round(scale)),style.pattern);}
     }
     static final class Style {
-        final float red,green,blue,fillAlpha;final short pattern,hiddenPattern;
+        final float red,green,blue,fillAlpha,hiddenFillAlpha;final short pattern,hiddenPattern;
         Style(float red,float green,float blue,float fillAlpha,short pattern){
-            this.red=red;this.green=green;this.blue=blue;this.fillAlpha=fillAlpha;this.pattern=pattern;
+            this(red,green,blue,fillAlpha,0,pattern);
+        }
+        Style(float red,float green,float blue,float fillAlpha,float hiddenFillAlpha,short pattern){
+            this.red=red;this.green=green;this.blue=blue;this.fillAlpha=fillAlpha;this.hiddenFillAlpha=hiddenFillAlpha;this.pattern=pattern;
             hiddenPattern=pattern==(short)0xFFFF?(short)0x00FF:pattern==(short)0x1111?(short)0x0101:(short)0x0303;
         }
         void color(float alpha){GL11.glColor4f(red,green,blue,alpha);}
@@ -84,6 +90,34 @@ final class RegionOverlayRenderer implements Runnable {
             face(fill,1,0,0,0,sx,sz);face(fill,1,sy,0,0,sx,sz);
             face(fill,2,0,0,0,sx,sy);face(fill,2,sz,0,0,sx,sy);
             finish(true);
+        }
+        /** 六面格网按轴稀疏化，每面每方向最多 15 条内部线，不随面积或体积无界增长。 */
+        void surfaceGrid(double sx,double sy,double sz){
+            grid.clear();
+            gridFaces(0,sx,sy,sz);gridFaces(1,sy,sx,sz);gridFaces(2,sz,sx,sy);
+            grid.finish();
+        }
+        private void gridFaces(int axis,double extent,double a,double b){
+            // 最小四格、间距按二次幂放大；只在缓存失效时生成，不随相机移动分配或重建。
+            double stepA=gridStep(a),stepB=gridStep(b);
+            for(int side=0;side<2;side++){
+                double fixed=side==0?-.002:extent+.002;
+                for(int i=1;i<16;i++){
+                    double position=i*stepA;
+                    if(position>=a)break;
+                    point(grid,axis,fixed,position,0);point(grid,axis,fixed,position,b);
+                }
+                for(int i=1;i<16;i++){
+                    double position=i*stepB;
+                    if(position>=b)break;
+                    point(grid,axis,fixed,0,position);point(grid,axis,fixed,a,position);
+                }
+            }
+        }
+        private static double gridStep(double extent){
+            double step=4;
+            while(step<extent/16)step*=2;
+            return step;
         }
         void clear(boolean volumes){if(volumes){fill.clear();edges.clear();}grid.clear();}
         void finish(boolean volumes){if(volumes){fill.finish();edges.finish();}grid.finish();}

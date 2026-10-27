@@ -6,7 +6,8 @@ import club.heiqi.qz_architect.core.space.SpatialTransform;
 final class PreviewBounds {
     private final double[] minimum=new double[3],maximum=new double[3];
     private final RegionOverlayRenderer.Geometry geometry=new RegionOverlayRenderer.Geometry(
-        new RegionOverlayRenderer.Style(.3f,.8f,1f,.055f,(short)0xFFFF));
+        // 实例用更清晰的面色与很淡的遮挡面表达体积；捕获框选不启用遮挡填面。
+        new RegionOverlayRenderer.Style(.3f,.8f,1f,.14f,.025f,(short)0xFFFF));
     final RegionOverlayRenderer overlay=new RegionOverlayRenderer(geometry);
     private SpatialTransform transform;
     private long sx,sy,sz;
@@ -20,7 +21,10 @@ final class PreviewBounds {
                 minimum[axis]=Math.min(minimum[axis],point[axis]);maximum[axis]=Math.max(maximum[axis],point[axis]);
             }
         }
-        geometry.box(maximum[0]-minimum[0],maximum[1]-minimum[1],maximum[2]-minimum[2]);
+        double extentX=maximum[0]-minimum[0],extentY=maximum[1]-minimum[1],extentZ=maximum[2]-minimum[2];
+        geometry.box(extentX,extentY,extentZ);
+        // 格网与包围盒共用变换、尺寸失效条件，稳定 render 只读已完成的缓冲。
+        geometry.surfaceGrid(extentX,extentY,extentZ);
         overlay.origin(minimum[0],minimum[1],minimum[2]);
     }
     double scanPosition(int axis,boolean reverse,double phase){

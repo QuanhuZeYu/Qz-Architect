@@ -15,6 +15,9 @@ final class PreviewSection {
     private FloatBuffer vertices;
     private final IntBuffer indices;
     private OrderedFace[] order,scratch;
+    private final OrderedFace[] candidates;
+    private PreviewFaceOcclusion occlusion;
+    private int activeFaces;
     private final List<PreviewBackend.Face> faces;
     private int buildCursor,phase,cursor,width,left,mid,end,i,j,k,pendingCount;
     private double lx,ly,lz,sortX,sortY,sortZ;
@@ -33,17 +36,19 @@ final class PreviewSection {
     double distance;
     float opacity;
 
-    PreviewSection(PreviewPart.Key key,List<PreviewBackend.Face> faces){
+    PreviewSection(PreviewPart.Key key,List<PreviewBackend.Face> faces,PreviewFaceOcclusion occlusion){
+        this.occlusion=occlusion;
         ox=key.x*PreviewPart.EDGE;oy=key.y*PreviewPart.EDGE;oz=key.z*PreviewPart.EDGE;
         vertices=BufferUtils.createFloatBuffer(Math.multiplyExact(faces.size(),40));
         indices=BufferUtils.createIntBuffer(Math.multiplyExact(faces.size(),4));
-        this.faces=faces;order=new OrderedFace[faces.size()];scratch=new OrderedFace[faces.size()];
+        this.faces=faces;candidates=new OrderedFace[faces.size()];
+        order=new OrderedFace[faces.size()];scratch=new OrderedFace[faces.size()];
     }
     boolean build(long deadline){
         while(buildCursor<faces.size()){
             if(System.nanoTime()>=deadline)return false;
             PreviewBackend.Face face=faces.get(buildCursor);
-            order[buildCursor]=new OrderedFace(face,buildCursor);buildCursor++;
+            candidates[buildCursor]=new OrderedFace(face,buildCursor,occlusion==null?null:occlusion.neighbor(face));buildCursor++;
             for(int i=0;i<4;i++){
                 vertices.put(face.placeholder?0:face.uv[i*2]).put(face.placeholder?0:face.uv[i*2+1]).put(face.placeholder?1:0);
                 if(face.placeholder)vertices.put(1).put(.15f).put(.7f).put(1);
@@ -55,7 +60,7 @@ final class PreviewSection {
                 vertices.put((float)x).put((float)y).put((float)z);
             }
         }
-        vertices.flip();return true;
+        vertices.flip();occlusion=null;return true;
     }
 
     void prepare(PreviewSession session,double cx,double cy,double cz){
@@ -92,6 +97,7 @@ final class PreviewSection {
             worldMaximum[0]-cx,worldMaximum[1]-cy,worldMaximum[2]-cz);
     }
     int faceCount(){return faces.size();}
+    int submittedFaceCount(){return indexCount/4;}
     // shader 在分区局部坐标求世界扫描平面；先做 double 差值，远离原点时也保留扫描精度。
     int scanAxis(){return basis[session.construction.axis.ordinal()];}
     float scanOffset(){
@@ -103,35 +109,53 @@ final class PreviewSection {
         if(indicesDirty)return;
         if(phase==0){
             long x=(long)Math.floor(lx),y=(long)Math.floor(ly),z=(long)Math.floor(lz);
-            if(x==cameraX&&y==cameraY&&z==cameraZ&&mode==session.mode
-                &&(mode!=PreviewSession.Mode.BLOCKS||completionRevision==session.completionRevision))return;
-            cameraX=x;cameraY=y;cameraZ=z;mode=session.mode;completionRevision=session.completionRevision;
-            sortX=lx;sortY=ly;sortZ=lz;cursor=0;phase=1;
+            if(x==cameraX&&y==cameraY&&z==cameraZ&&mode==session.mode){
+                if(mode!=PreviewSession.Mode.BLOCKS||completionRevision==session.completionRevision)return;
+                beginFilter();
+            }else{
+                cameraX=x;cameraY=y;cameraZ=z;mode=session.mode;
+                sortX=lx;sortY=ly;sortZ=lz;cursor=0;activeFaces=0;phase=1;
+            }
         }
         while(System.nanoTime()<deadline){
             if(phase==1){
-                if(cursor<order.length){OrderedFace face=order[cursor++];face.distance=squared(face.x-sortX,face.y-sortY,face.z-sortZ);continue;}
+                if(cursor<candidates.length){
+                    OrderedFace face=candidates[cursor++];
+                    // 地形遮挡固定不变；方块模式保留洞壁候选，完成变化只做线性过滤。
+                    if(mode!=PreviewSession.Mode.BLOCKS&&face.occluder!=null)continue;
+                    face.distance=squared(face.x-sortX,face.y-sortY,face.z-sortZ);order[activeFaces++]=face;continue;
+                }
                 width=1;left=0;k=-1;phase=2;
             }
             if(phase==2){
-                if(width>=order.length){indices.clear();cursor=0;phase=3;continue;}
-                if(left>=order.length){OrderedFace[] swap=order;order=scratch;scratch=swap;width*=2;left=0;k=-1;continue;}
-                if(k<0){mid=Math.min(left+width,order.length);end=Math.min(left+width*2,order.length);i=left;j=mid;k=left;}
+                if(width>=activeFaces){beginFilter();continue;}
+                if(left>=activeFaces){OrderedFace[] swap=order;order=scratch;scratch=swap;width*=2;left=0;k=-1;continue;}
+                if(k<0){mid=Math.min(left+width,activeFaces);end=Math.min(left+width*2,activeFaces);i=left;j=mid;k=left;}
                 if(k<end){scratch[k++]=i<mid&&(j>=end||order[i].distance>=order[j].distance)?order[i++]:order[j++];continue;}
                 left=end;k=-1;continue;
             }
             if(phase==3){
-                // 完成事实变化只重做过滤，不丢弃已经完成的距离计算和排序。
-                if(mode!=session.mode||completionRevision!=session.completionRevision){mode=session.mode;completionRevision=session.completionRevision;indices.clear();cursor=0;}
-                if(cursor<order.length){
-                    OrderedFace ordered=order[cursor++];PreviewBackend.Face face=ordered.face;
-                    if(mode==PreviewSession.Mode.BLOCKS&&(face.cell!=null?session.completed.contains(face.cell):session.completedEntities.contains(face.entity)))continue;
+                if(cursor<activeFaces){
+                    OrderedFace ordered=order[cursor++];
+                    if(hidden(ordered))continue;
                     for(int vertex=0;vertex<4;vertex++)indices.put(ordered.index*4+vertex);
                     continue;
                 }
                 indices.flip();pendingCount=indices.remaining();indicesDirty=true;phase=0;return;
             }
         }
+    }
+    private void beginFilter(){
+        // 先完成并发布这一轮；跨帧出现的新事实在下一轮刷新，持续建造不会饿死索引发布。
+        // revision 记录过滤开始时的事实，途中有更新就保留差异，下一轮只重新过滤而不排序。
+        completionRevision=session.completionRevision;indices.clear();cursor=0;phase=3;
+    }
+    private boolean hidden(OrderedFace ordered){
+        if(mode!=PreviewSession.Mode.BLOCKS)return ordered.occluder!=null;
+        PreviewBackend.Face face=ordered.face;
+        if(face.cell==null)return session.completedEntities.contains(face.entity);
+        return session.completed.contains(face.cell)
+            ||ordered.occluder!=null&&!session.completed.contains(ordered.occluder);
     }
     private double local(int axis,double x,double y,double z){
         for(int row=0;row<3;row++)if(Math.abs(basis[row])-1==axis)return (basis[row]<0?-1:1)*(row==0?x:row==1?y:z);
@@ -168,11 +192,12 @@ final class PreviewSection {
     }
     private static final class OrderedFace {
         final PreviewBackend.Face face;
+        final PreviewPart.Key occluder;
         final int index;
         final double x,y,z;
         double distance;
-        OrderedFace(PreviewBackend.Face face,int index){
-            this.face=face;this.index=index;
+        OrderedFace(PreviewBackend.Face face,int index,PreviewPart.Key occluder){
+            this.face=face;this.index=index;this.occluder=occluder;
             x=(face.vertices[0]+face.vertices[3]+face.vertices[6]+face.vertices[9])*.25;
             y=(face.vertices[1]+face.vertices[4]+face.vertices[7]+face.vertices[10])*.25;
             z=(face.vertices[2]+face.vertices[5]+face.vertices[8]+face.vertices[11])*.25;

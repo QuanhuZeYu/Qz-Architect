@@ -57,7 +57,7 @@ public final class PreviewBackend {
                 if(!placeholders.advance(faces,deadlineNanos))return false;
                 placeholders=null;
             }
-            if(section==null){if(System.nanoTime()>=deadlineNanos)return false;section=new PreviewSection(part.key,faces);}
+            if(section==null){if(System.nanoTime()>=deadlineNanos)return false;section=new PreviewSection(part.key,faces,new PreviewFaceOcclusion(part,appearance));}
             ready=section.build(deadlineNanos);return ready;
         }
         public Mesh finish(){
@@ -121,13 +121,13 @@ public final class PreviewBackend {
     private final Runnable sceneDraw=this::drawScene,sectionDraw=this::drawSections;
     private Collection<PreviewSession> renderingSessions;
     private double cameraX,cameraY,cameraZ;
-    private long preparationDeadline,renderNanos,maxRenderNanos,candidateFaces;
+    private long preparationDeadline,renderNanos,maxRenderNanos,candidateFaces,submittedFaces;
     private int drawCalls,prepareCursor,totalSections,culledSections;
     public String inspect(){return "分区draw="+drawCalls+"，可见分区="+(totalSections-culledSections)+"/"+totalSections
-        +"，视锥剔除="+culledSections+"，视锥内候选面="+candidateFaces+"，本帧绘制ns="+renderNanos+"，最长绘制ns="+maxRenderNanos;}
+        +"，视锥剔除="+culledSections+"，视锥内候选面="+candidateFaces+"，提交面="+submittedFaces+"，本帧绘制ns="+renderNanos+"，最长绘制ns="+maxRenderNanos;}
     void close(){batch.close();}
     public void render(Collection<PreviewSession> sessions,double cx,double cy,double cz,long budgetNanos){
-        long start=System.nanoTime(),deadline=start+budgetNanos;drawCalls=totalSections=culledSections=0;candidateFaces=0;
+        long start=System.nanoTime(),deadline=start+budgetNanos;drawCalls=totalSections=culledSections=0;candidateFaces=submittedFaces=0;
         renderingSessions=sessions;cameraX=cx;cameraY=cy;cameraZ=cz;commands.clear();
         try{
             double scanPhase=((start-scanEpoch)%4_000_000_000L)/4_000_000_000.0;
@@ -197,7 +197,7 @@ public final class PreviewBackend {
     private void drawSections(){
         // 上传和绘制共用 batch 的 GL 绑定保存/恢复作用域。
         prepareSections(preparationDeadline);
-        for(Mesh mesh:drawCommands)if(batch.draw(mesh.section))drawCalls++;
+        for(Mesh mesh:drawCommands)if(batch.draw(mesh.section)){drawCalls++;submittedFaces+=mesh.section.submittedFaceCount();}
     }
     private final CaptureSelectionRenderer captureSelection=new CaptureSelectionRenderer();
     /** 准备阶段仅更新 CPU 几何，UI/tick 不触发 GL。 */
