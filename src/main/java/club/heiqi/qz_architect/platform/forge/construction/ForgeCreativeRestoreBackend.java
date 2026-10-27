@@ -55,6 +55,7 @@ final class ForgeCreativeRestoreBackend implements CreativeRestoreJob.Backend {
     private BodyReader reader;
     private volatile boolean cancelled;
     private volatile long errors,total;
+    private long chunkNotReady;
     private volatile String detail="打开流式恢复来源";
     private int stage,outstanding;
     private boolean blocksEnded;
@@ -76,6 +77,14 @@ final class ForgeCreativeRestoreBackend implements CreativeRestoreJob.Backend {
     @Override public long errors(){return errors;}
     @Override public synchronized void problem(Throwable error){
         errors=Math.incrementExact(errors);
+        Throwable cause=error instanceof ForgeConstructionChunks.ChunkNotReadyException?error:error.getCause();
+        // 只汇总已确认的区块就绪缺口；伴随清理异常时仍保留完整堆栈，不能掩盖资源释放失败。
+        if(cause instanceof ForgeConstructionChunks.ChunkNotReadyException&&error.getSuppressed().length==0&&cause.getSuppressed().length==0){
+            chunkNotReady=Math.incrementExact(chunkNotReady);
+            if(chunkNotReady==1)ServerRuntime.LOG.warn("创造复原动作区块尚未就绪 instance="+facts.id
+                +"；同类日志按作业汇总，保留错误计数；首次动作："+error.getMessage()+"；"+cause.getMessage());
+            return;
+        }
         // 前瞻时后台 stage 可能领先宿主；动作错误自身已携带真实 phase 与坐标。
         ServerRuntime.LOG.error("创造复原跳过错误 instance="+facts.id+" errors="+errors,error);
     }
@@ -341,7 +350,13 @@ final class ForgeCreativeRestoreBackend implements CreativeRestoreJob.Backend {
         long bytes=preparedBytes;prepared.clear();preparedBytes=0;detail="合批恢复16³建造单元";
         return publish(result,work,bytes);
     }
+    private synchronized void summarizeChunkNotReady(){
+        if(chunkNotReady==0)return;
+        ServerRuntime.LOG.warn("创造复原动作区块未就绪汇总 instance="+facts.id+" count="+chunkNotReady+" totalErrors="+errors);
+        chunkNotReady=0;
+    }
     @Override public void close()throws IOException {
+        summarizeChunkNotReady();
         reading=null;deferredWork=null;queuedWork=null;prepared.clear();preparedBytes=0;IOException failure=null;
         if(unit!=null)try{unit.close();}catch(IOException error){failure=error;}finally{unit=null;}
         for(int i=0;i<spools.length;i++)if(spools[i]!=null)try{spools[i].close();}catch(IOException error){failure=merge(failure,error);}finally{spools[i]=null;}

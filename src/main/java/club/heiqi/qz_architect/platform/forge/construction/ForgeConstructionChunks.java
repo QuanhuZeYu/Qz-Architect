@@ -22,6 +22,11 @@ public final class ForgeConstructionChunks implements AutoCloseable {
     public ForgeConstructionChunks(WorldServer world){this.world=world;}
     private void requireHost(){if(Thread.currentThread()!=host)throw new IllegalStateException("建造区块占用必须在服务器宿主线程");}
     public boolean holds(int x,int z){requireHost();return tickets.containsKey(new ChunkCoordIntPair(x>>4,z>>4));}
+    /** 已经实机确认的高频区块就绪缺口，由作业日志按类型汇总，避免逐动作重复堆栈。 */
+    static final class ChunkNotReadyException extends IOException {
+        private static final long serialVersionUID=1L;
+        ChunkNotReadyException(ChunkCoordIntPair chunk){super("动作区块尚未就绪 chunk="+chunk.chunkXPos+","+chunk.chunkZPos);}
+    }
     public void acquire(int x,int z)throws IOException{
         requireHost();if(holds(x,z))return;
         if(tickets.size()>=64)throw new IOException("安装组区块占用超限");
@@ -33,7 +38,7 @@ public final class ForgeConstructionChunks implements AutoCloseable {
             ForgeChunkManager.forceChunk(ticket,chunk);
             if(!ticket.getChunkList().contains(chunk))throw new IOException("Forge 未保留动作所需区块占用");
             world.getChunkFromChunkCoords(chunk.chunkXPos,chunk.chunkZPos);
-            if(!world.getChunkProvider().chunkExists(chunk.chunkXPos,chunk.chunkZPos))throw new IOException("动作区块尚未就绪");
+            if(!world.getChunkProvider().chunkExists(chunk.chunkXPos,chunk.chunkZPos))throw new ChunkNotReadyException(chunk);
         }catch(IOException|RuntimeException failure){
             try{close();}catch(RuntimeException cleanup){failure.addSuppressed(cleanup);}
             throw failure;
