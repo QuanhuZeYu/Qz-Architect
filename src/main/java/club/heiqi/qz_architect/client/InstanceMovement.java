@@ -110,8 +110,7 @@ final class InstanceMovement {
         InstanceFacts item=facts(value);
         if(InstanceMovementRules.locked(item,value.session)||item.revision!=value.original.revision){finish(value,ToolText.text("position_changed"));return true;}
         update(value);value.waiting=true;ClientRuntime.tell(ToolText.text("position_saving"));
-        long[] anchor={value.preview.anchor(Axis.X),value.preview.anchor(Axis.Y),value.preview.anchor(Axis.Z)};
-        try{value.session.move(value.id,value.original.revision,anchor,result->runtime.post(()->{
+        try{value.session.transform(value.id,value.original.revision,value.preview,result->runtime.post(()->{
             if(grab!=value)return;
             if(!current(value)){cancel();return;}
             finish(value,result.success()?ToolText.text("position_saved"):result.error);

@@ -6,7 +6,9 @@ import java.util.UUID;
 import java.util.function.Consumer;
 import club.heiqi.qz_architect.core.construction.ConstructionConfig;
 import club.heiqi.qz_architect.core.instance.InstanceFacts;
+import club.heiqi.qz_architect.core.space.SpatialTransform;
 import club.heiqi.qz_architect.core.space.SpatialTransform.Axis;
+import club.heiqi.qz_architect.core.space.SpatialTransform.Frame;
 import club.heiqi.qz_architect.core.tool.SingleplayerSession;
 import club.heiqi.uilib.ui.reactive.Signal;
 import club.heiqi.uilib.ui.scene.host.ScenePageContext;
@@ -20,6 +22,7 @@ final class InstanceInteraction implements AutoCloseable {
     final Signal<SingleplayerSession.RestoreStatus> restore;
     final Signal<Boolean> ready,creative,operating,confirm,removeConfirm;
     final Signal<String> problem,notice;
+    final Signal<Frame> transformFrame;
     private final Signal<String> availability;
     private final InstancePort port;
     private final PanelText text;
@@ -36,6 +39,7 @@ final class InstanceInteraction implements AutoCloseable {
         ready=page.domain().signal(false);creative=page.domain().signal(false);operating=page.domain().signal(false);
         confirm=page.domain().signal(false);removeConfirm=page.domain().signal(false);
         problem=page.domain().signal("");notice=page.domain().signal("");availability=page.domain().signal("");
+        transformFrame=page.domain().signal(Frame.WORLD);
         position=new PositionDraft(page,this,text);poll();
     }
     boolean current(){
@@ -71,7 +75,8 @@ final class InstanceInteraction implements AutoCloseable {
         return item!=null&&item.constructionBusy();
     }
     boolean actionable(){return current()&&ready.get()&&facts.get()!=null&&!operating.get();}
-    boolean canStart(){InstanceFacts item=facts.get();return actionable()&&creative.get()&&!running()&&!constructionBusy()&&item.contentAvailable();}
+    boolean originalOrientation(){InstanceFacts item=facts.get();return item!=null&&item.transform.isTranslation();}
+    boolean canStart(){InstanceFacts item=facts.get();return actionable()&&creative.get()&&!running()&&!constructionBusy()&&item.contentAvailable()&&originalOrientation();}
     boolean canStop(){return actionable()&&running();}
     boolean canConfigure(){return actionable()&&!running()&&!constructionBusy()&&!confirming();}
     boolean canRemove(){return actionable()&&!running()&&!constructionBusy();}
@@ -83,6 +88,7 @@ final class InstanceInteraction implements AutoCloseable {
         if(facts.get()==null)return text.text("interaction_removed");
         if(!problem.get().isEmpty())return problem.get();
         if(!facts.get().contentAvailable())return facts.get().contentProblem;
+        if(creative.get()&&!originalOrientation())return text.text("transform_restore_unavailable");
         return creative.get()?"":text.text("restore_creative_required");
     }
     void askRestore(){poll();if(canStart()){cancelConfirm();problem.set("");notice.set("");confirm.set(true);}}
@@ -96,7 +102,15 @@ final class InstanceInteraction implements AutoCloseable {
     void move(long[] anchor,Consumer<SingleplayerSession.Outcome<UUID>> completed){
         InstanceFacts expected=facts.get();
         poll();if(!canMove()||expected==null){completed.accept(SingleplayerSession.Outcome.failed(text.text("position_locked")));return;}
-        submit("position_saving","position_saved",reply->session.move(id,expected.revision,anchor,reply),completed);
+        submit("position_saving","position_saved",reply->session.transform(id,expected.revision,expected.transform.move(anchor[0],anchor[1],anchor[2]),reply),completed);
+    }
+    void rotate(Axis axis,int turns){orient(transform->transform.rotate(axis,turns,transformFrame.get()));}
+    void mirror(Axis axis){orient(transform->transform.mirror(axis,transformFrame.get()));}
+    void resetOrientation(){orient(SpatialTransform::resetOrientation);}
+    private void orient(java.util.function.UnaryOperator<SpatialTransform> change){
+        poll();if(!canMove())return;
+        InstanceFacts expected=facts.get();
+        submit("transform_saving","transform_saved",reply->session.transform(id,expected.revision,change.apply(expected.transform),reply));
     }
     void grab(){
         poll();if(!canGrab())return;

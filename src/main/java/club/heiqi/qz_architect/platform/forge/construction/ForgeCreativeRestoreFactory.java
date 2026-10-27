@@ -1,6 +1,5 @@
 package club.heiqi.qz_architect.platform.forge.construction;
 
-import java.util.Arrays;
 import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.ExecutorService;
@@ -23,7 +22,8 @@ public final class ForgeCreativeRestoreFactory {
     public static CreativeRestoreJob start(InstanceFacts facts,WorldServer world,BlueprintLibrary library,
         ExecutorService worker,JobScheduler scheduler,SnapshotBudget budget,Consumer<CreativeRestoreJob> listener){
         Objects.requireNonNull(facts);Objects.requireNonNull(library);
-        if(!Arrays.equals(facts.transform.basis(),new int[]{1,2,3}))throw new IllegalArgumentException("原始创造恢复只支持恒等朝向和平移，拒绝旋转或镜像");
+        // 原始 metadata、方块实体内部坐标和实体朝向尚未适配轴变换；预览支持变换不等于原始快照可直接复原。
+        if(!facts.transform.isTranslation())throw new IllegalArgumentException("原始创造恢复只支持恒等朝向和平移，拒绝旋转或镜像");
         ForgeCreativeRestoreWorld access=new ForgeCreativeRestoreWorld(facts,world);
         String context="instance="+facts.id+" round="+UUID.randomUUID()+" direction="+facts.construction.axis
             +(facts.construction.reverse?"-":"+")+" chunkSlices="+facts.construction.chunkSlices;

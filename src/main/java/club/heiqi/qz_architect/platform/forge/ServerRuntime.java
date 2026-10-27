@@ -380,24 +380,25 @@ public final class ServerRuntime implements SingleplayerSession.Backend {
         if (!attributes.isRegularFile()) throw new IOException("蓝图内容文件不可用");
         return attributes;
     }
-    @Override public void move(UUID id, long expectedRevision, long[] anchor, Consumer<Outcome<UUID>> reply) {
-        requireReady(); point(anchor);
-        long[] target=anchor.clone();
+    @Override public void transform(UUID id, long expectedRevision, SpatialTransform requested, Consumer<Outcome<UUID>> reply) {
+        requireReady(); java.util.Objects.requireNonNull(requested);
         mutate(() -> {
             try {
                 InstanceFacts facts=instance(id);authorize(facts);
                 // 以队首事实裁决来源版本，覆盖客户端检查之后和异步保存排队期间的变化。
-                if(facts.revision!=expectedRevision)throw new IllegalArgumentException("实例已变化，请重新调整位置");
-                if(restores.running(id)||facts.constructionBusy())throw new IllegalArgumentException("请先停止该实例的建造作业再调整位置");
-                SpatialTransform transform=facts.transform.move(target[0],target[1],target[2]);
+                if(facts.revision!=expectedRevision)throw new IllegalArgumentException("实例已变化，请重新调整变换");
+                if(restores.running(id)||facts.constructionBusy())throw new IllegalArgumentException("请先停止该实例的建造作业再调整变换");
+                // 局部锚点始终由实例尺寸决定，客户端只提交世界锚点与轴映射。
+                SpatialTransform transform=SpatialTransform.restore(facts.sizeX,facts.sizeY,facts.sizeZ,
+                    requested.anchor(SpatialTransform.Axis.X),requested.anchor(SpatialTransform.Axis.Y),requested.anchor(SpatialTransform.Axis.Z),requested.basis());
                 WorldServer world=world(facts.dimension);
                 long[] first=transform.cell(0,0,0),last=transform.cell(facts.sizeX-1,facts.sizeY-1,facts.sizeZ-1);
                 bounds(world,first[0],first[1],first[2]);bounds(world,last[0],last[1],last[2]);
-                boolean same=true;
-                for(SpatialTransform.Axis axis:SpatialTransform.Axis.values())if(facts.transform.anchor(axis)!=target[axis.ordinal()])same=false;
+                boolean same=java.util.Arrays.equals(facts.transform.basis(),transform.basis());
+                for(SpatialTransform.Axis axis:SpatialTransform.Axis.values())if(facts.transform.anchor(axis)!=transform.anchor(axis))same=false;
                 if(same){try{reply.accept(Outcome.ok(id));}finally{nextMutation();}return;}
                 List<InstanceFacts> candidate=new ArrayList<>(instances);
-                candidate.set(candidate.indexOf(facts),facts.move(target[0],target[1],target[2]));
+                candidate.set(candidate.indexOf(facts),facts.transform(transform));
                 save(candidate,id,result -> {
                     if(result.success())restores.removed(id);
                     reply.accept(result);

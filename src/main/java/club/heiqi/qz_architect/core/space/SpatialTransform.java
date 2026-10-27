@@ -32,6 +32,14 @@ public final class SpatialTransform {
         }
         return new SpatialTransform(base.localAnchor, base.worldAnchor, axes, signs);
     }
+    /** 朝向保持来源基底时只包含平移，原始快照复原沿用这一能力边界。 */
+    public boolean isTranslation() {
+        return axes[0] == 0 && axes[1] == 1 && axes[2] == 2 && signs[0] == 1 && signs[1] == 1 && signs[2] == 1;
+    }
+    /** 恢复来源朝向，保留局部锚点与世界锚点。 */
+    public SpatialTransform resetOrientation() {
+        return new SpatialTransform(localAnchor, worldAnchor, new int[] {0, 1, 2}, new int[] {1, 1, 1});
+    }
     public long anchor(Axis axis) { return worldAnchor[axis.ordinal()]; }
     public SpatialTransform move(long x, long y, long z) {
         return new SpatialTransform(localAnchor, new long[] { x, y, z }, axes, signs);

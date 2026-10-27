@@ -10,6 +10,7 @@ import club.heiqi.qz_architect.core.capture.CaptureJob;
 import club.heiqi.qz_architect.core.instance.InstanceFacts;
 import club.heiqi.qz_architect.core.library.BlueprintIdentity;
 import club.heiqi.qz_architect.core.material.MaterialDemand;
+import club.heiqi.qz_architect.core.space.SpatialTransform;
 import club.heiqi.qz_architect.storage.png.PngCardReader;
 
 /** 一次单人世界会话。客户端只读取不可变快照；业务命令经队列回服务器宿主。 */
@@ -22,7 +23,7 @@ public final class SingleplayerSession {
         void deleteBlueprint(BlueprintIdentity content, Consumer<Outcome<UUID>> reply);
         void configureConstruction(UUID instance, club.heiqi.qz_architect.core.construction.ConstructionConfig config, Consumer<Outcome<UUID>> reply);
         void place(BlueprintIdentity content, int dimension, long[] target, double[] look, Consumer<Outcome<InstanceFacts>> reply);
-        void move(UUID instance, long expectedRevision, long[] anchor, Consumer<Outcome<UUID>> reply);
+        void transform(UUID instance, long expectedRevision, SpatialTransform transform, Consumer<Outcome<UUID>> reply);
         void remove(UUID instance, Consumer<Outcome<UUID>> reply);
         void restore(UUID instance, Consumer<Outcome<UUID>> reply);
         void stopRestore(UUID instance, Consumer<Outcome<UUID>> reply);
@@ -113,9 +114,10 @@ public final class SingleplayerSession {
     public void renameBlueprint(BlueprintIdentity content, String name, Consumer<Outcome<BlueprintIdentity>> reply) { submit(done->backend.renameBlueprint(content,name,done),reply); }
     public void deleteBlueprint(BlueprintIdentity content, Consumer<Outcome<UUID>> reply) { submit(done->backend.deleteBlueprint(content,done),reply); }
     public void configureConstruction(UUID instance, club.heiqi.qz_architect.core.construction.ConstructionConfig config, Consumer<Outcome<UUID>> reply) { submit(done->backend.configureConstruction(instance,config,done),reply); }
-    /** 移动意图绑定来源事实版本；后台排队不能把旧预览覆盖到新实例事实。 */
-    public void move(UUID instance, long expectedRevision, long[] anchor, Consumer<Outcome<UUID>> reply) {
-        long[] point=anchor.clone(); submit(done->backend.move(instance,expectedRevision,point,done),reply);
+    /** 平移、旋转和镜像提交同一不可变变换；来源版本约束覆盖异步排队期间的事实变化。 */
+    public void transform(UUID instance, long expectedRevision, SpatialTransform transform, Consumer<Outcome<UUID>> reply) {
+        java.util.Objects.requireNonNull(transform);
+        submit(done->backend.transform(instance,expectedRevision,transform,done),reply);
     }
     public void remove(UUID instance, Consumer<Outcome<UUID>> reply) { submit(done->backend.remove(instance,done),reply); }
     public void restore(UUID instance, Consumer<Outcome<UUID>> reply) { submit(done->backend.restore(instance,done),reply); }

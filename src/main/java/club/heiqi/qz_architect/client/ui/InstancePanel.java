@@ -74,6 +74,9 @@ final class InstancePanel implements AutoCloseable {
         ui.text(order,()->model.running()||model.constructionBusy()?text.text("order_locked"):"",true);
         SceneNode restore=ui.card(body);ui.heading(restore,"restore_title");
         ui.label(restore,"restore_summary",true);ui.label(restore,"restore_close_hint",true);
+        button(ui.actions(restore),"transform_reset",PanelStyle.ActionStyle.STANDARD,
+            ()->model.canMove()&&!model.originalOrientation(),model::resetOrientation)
+            .bind(NodeBinding.value(()->!model.originalOrientation(),SceneNode::visible));
         ui.text(body,()->model.creative.get()?"":text.text("survival_unavailable_hint"),true);
         return container;
     }
@@ -82,6 +85,7 @@ final class InstancePanel implements AutoCloseable {
         body.padding(0);
         body.add(new PositionEditor(page,ui,model,text).node);
         button(ui.actions(body),"position_grab",PanelStyle.ActionStyle.STANDARD,model::canGrab,model::grab);
+        body.add(new OrientationEditor(page,ui,model,text).node);
         return container;
     }
     private SceneNode manage(){
