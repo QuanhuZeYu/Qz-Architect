@@ -2,6 +2,7 @@ package club.heiqi.qz_architect.client.ui;
 
 import club.heiqi.uilib.ui.reactive.ReadableSignal;
 import club.heiqi.uilib.ui.scene.control.SceneDialog;
+import club.heiqi.uilib.ui.scene.control.SceneField;
 import club.heiqi.uilib.ui.scene.host.ScenePageContext;
 import club.heiqi.uilib.ui.scene.node.SceneNode;
 import club.heiqi.uilib.ui.scene.runtime.NodeBinding;
@@ -14,9 +15,8 @@ final class LibraryManagement {
         SceneNode group=PanelStyle.column(); parent.add(group);
         group.bind(NodeBinding.value(()->model.selected.get()!=null,SceneNode::visible));
         SceneNode card=ui.card(group);
-        ui.heading(card,"library_name");
-        ui.label(card,"library_name_hint",true);
-        card.add(ui.field(model.name,()->!model.actionable() || model.loading.get() || model.deleting(),submission->model.name.accept(submission,submission.text)));
+        card.add(ui.field(model.name,()->new SceneField.Labels(ToolText.trackedText("library_name"),
+            ToolText.trackedText("library_name_hint"),PanelStyle.error(model.name)),()->!model.actionable() || model.loading.get() || model.deleting(),submission->model.name.accept(submission,submission.text)));
         SceneNode save=ui.button(card,()->ToolText.trackedText("library_save"),PanelStyle.ActionStyle.STANDARD,()->{
             if(interactive.get())model.rename();
         });

@@ -15,6 +15,7 @@ import club.heiqi.uilib.ui.scene.host.ScenePageContext;
 final class InstanceInteraction implements AutoCloseable {
     final UUID id;
     final HorizontalFacing forward;
+    final PositionDraft position;
     final Signal<InstanceFacts> facts;
     final Signal<SingleplayerSession.RestoreStatus> restore;
     final Signal<Boolean> ready,creative,operating,confirm,removeConfirm;
@@ -34,7 +35,8 @@ final class InstanceInteraction implements AutoCloseable {
         facts=page.domain().signal(null);restore=page.domain().signal(null);
         ready=page.domain().signal(false);creative=page.domain().signal(false);operating=page.domain().signal(false);
         confirm=page.domain().signal(false);removeConfirm=page.domain().signal(false);
-        problem=page.domain().signal("");notice=page.domain().signal("");availability=page.domain().signal("");poll();
+        problem=page.domain().signal("");notice=page.domain().signal("");availability=page.domain().signal("");
+        position=new PositionDraft(page,this,text);poll();
     }
     boolean current(){
         return !closed&&port.current()&&session!=null&&session.active();
@@ -50,7 +52,7 @@ final class InstanceInteraction implements AutoCloseable {
             instanceSnapshot=instances;InstanceFacts next=null;
             for(InstanceFacts item:instances)if(item.id.equals(id)&&item.dimension==dimension){next=item;break;}
             InstanceFacts previous=facts.get();
-            if(previous==null?next!=null:next==null||previous.revision!=next.revision){facts.set(next);cancelConfirm();}
+            if(previous==null?next!=null:next==null||previous.revision!=next.revision){facts.set(next);position.synchronize();cancelConfirm();}
         }
         List<SingleplayerSession.RestoreStatus> statuses=session.restores();
         if(restoreSnapshot!=statuses){

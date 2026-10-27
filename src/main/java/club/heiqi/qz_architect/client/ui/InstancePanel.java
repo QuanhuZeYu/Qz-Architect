@@ -42,11 +42,12 @@ final class InstancePanel implements AutoCloseable {
         SceneNode identity=PanelStyle.column().padding(12);panel.add(identity);
         ui.text(identity,()->{InstanceFacts f=model.facts.get();return f==null?"":text.text("instance_summary",
             f.transform.anchor(Axis.X),f.transform.anchor(Axis.Y),f.transform.anchor(Axis.Z),f.sizeX,f.sizeY,f.sizeZ);},true);
-        panel.add(PanelTabs.create(page,Arrays.asList(
+        panel.add(SceneTabs.create(page,()->Arrays.asList(
             new SceneTabs.Tab<>(Section.BUILD,()->text.text("tab_build"),this::build),
             new SceneTabs.Tab<>(Section.POSITION,()->text.text("tab_position"),this::position),
             new SceneTabs.Tab<>(Section.MANAGE,()->text.text("tab_manage"),this::manage)),selected,
-            next->{if(!closed&&!closing&&!model.confirming())selected.set(next);}).padding(12));
+            next->{if(!closed&&!closing&&!model.confirming())selected.set(next);},
+            new SceneTabs.Options().variant(SceneTabs.Variant.SEGMENTED)).node().padding(12));
         footer(panel);
         root=SceneLayouts.overlay().own(owner).add(PanelStyle.frame(page,panel,true,94,60,44));
         root.add(confirmation(false));root.add(confirmation(true));

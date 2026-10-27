@@ -6,6 +6,7 @@ import club.heiqi.uilib.ui.reactive.Observation;
 import club.heiqi.uilib.ui.reactive.Owner;
 import club.heiqi.uilib.ui.reactive.ReadableSignal;
 import club.heiqi.uilib.ui.scene.edit.SceneEditState;
+import club.heiqi.uilib.ui.scene.control.SceneField;
 import club.heiqi.uilib.ui.scene.host.ScenePageContext;
 import club.heiqi.uilib.ui.scene.node.SceneNode;
 import club.heiqi.uilib.ui.scene.runtime.NodeBinding;
@@ -25,12 +26,9 @@ final class CaptureDraftEditor {
         Owner owner=page.scope().child();node=PanelStyle.column().own(owner);
         for(int corner=0;corner<2;corner++)for(int axis=0;axis<3;axis++)coordinates[corner][axis]=new SceneEditState(page.domain(),controller.coordinate(corner,axis));
         name=new SceneEditState(page.domain(),controller.captureName());
-        SceneNode naming=ui.section(node,"name",null);naming.add(field(name));
-        ui.text(naming,()->{
-            ToolText.track();SceneEditState.Snapshot snapshot=name.snapshot().get();
-            return snapshot.composing?"":controller.nameProblem(snapshot.text);
-        },true);
-        ui.label(naming,"name_hint",true);
+        SceneNode naming=PanelStyle.column();node.add(naming);
+        naming.add(field(name,()->new SceneField.Labels(ToolText.trackedText("name"),ToolText.trackedText("name_hint"),
+            name.snapshot().get().composing?"":controller.nameProblem(name.text().get()))));
         SceneNode region=ui.section(node,"capture_region","region_hint");
         SceneNode corners=PanelStyle.row(region);
         corners.bind(NodeBinding.value(()->PanelStyle.panelWidth(page,94,60)<PanelStyle.em(page)*44?SceneNode.Axis.COLUMN:SceneNode.Axis.ROW,SceneNode::axis));
@@ -45,19 +43,18 @@ final class CaptureDraftEditor {
             for(int axis=0;axis<3;axis++){
                 final int coordinateAxis=axis;SceneEditState state=coordinates[corner][axis];
                 SceneNode cell=PanelStyle.cell(row);
-                ui.text(cell,"XYZ".substring(axis,axis+1),true);cell.add(field(state));
-                ui.text(cell,()->{
-                    ToolText.track();SceneEditState.Snapshot snapshot=state.snapshot().get();
-                    return snapshot.composing?"":controller.coordinateProblem(coordinateAxis,snapshot.text);
-                },true);
+                cell.add(field(state,()->{
+                    ToolText.track();return new SceneField.Labels("XYZ".substring(coordinateAxis,coordinateAxis+1),"",
+                        state.snapshot().get().composing?"":controller.coordinateProblem(coordinateAxis,state.text().get()));
+                }));
             }
         }
         ui.text(region,()->{track();return controller.captureDimensions();},false);
         ui.text(node,()->{track();return composing()?ToolText.trackedText("composing"):"";},true);
         observation=page.domain().observe(owner,this::track,()->{observation.refresh();persist();});observation.refresh();persist();
     }
-    private SceneNode field(SceneEditState state){
-        return ui.field(state,()->!canEdit(),submission->{
+    private SceneNode field(SceneEditState state,ReadableSignal<SceneField.Labels> labels){
+        return ui.field(state,labels,()->!canEdit(),submission->{
             persist();String error=state==name?controller.nameProblem(submission.text):coordinateProblem(state,submission.text);if(error.isEmpty())state.accept(submission,submission.text);else state.reject(submission,error);
         });
     }

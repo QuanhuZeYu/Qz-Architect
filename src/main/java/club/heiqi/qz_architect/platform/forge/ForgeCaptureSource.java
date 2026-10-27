@@ -91,19 +91,23 @@ public final class ForgeCaptureSource implements CaptureJob.Source {
         while (entitySection<chunk.entityLists.length && System.nanoTime()<deadline) {
             java.util.List entities=chunk.entityLists[entitySection];
             if (!entityIds.scan(entities.size(),i -> ((net.minecraft.entity.Entity)entities.get(i)).getEntityId(),deadline)) break;
+            if (System.nanoTime()>=deadline) break;
             if (!entityIds.hasCandidate()) { entityIds.sectionDone(); entitySection++; continue; }
             int candidate=entityIds.candidate();
             net.minecraft.entity.Entity entity=world.getEntityByID(candidate);
-            // 重新取得活跃对象并核实平台当前归属；排序ID仅作为续点，持久去重仍使用来源UUID。
-            if (entity==null || !entity.addedToChunk || entity.chunkCoordX!=entityChunkX
+            // ID 段只提供候选；重查活跃归属。玩家不属于可生成的蓝图实体，明确排除所有玩家子类。
+            if (entity==null || entity instanceof net.minecraft.entity.player.EntityPlayer
+                || !entity.addedToChunk || entity.chunkCoordX!=entityChunkX
                 || entity.chunkCoordY!=entitySection || entity.chunkCoordZ!=entityChunkZ) { entityIds.advance(); continue; }
             double x=entity.posX-request.minX,y=entity.posY-request.minY,z=entity.posZ-request.minZ;
             // 提前排除明确选区外资料；后台仍以独立位置最终筛选，选区外 UUID 不入去重集合。
             if (entity.isDead || !Double.isFinite(x)||!Double.isFinite(y)||!Double.isFinite(z)
                 || x<0||y<0||z<0||x>=request.sizeX()||y>=request.sizeY()||z>=request.sizeZ()) { entityIds.advance(); continue; }
             String identity=net.minecraft.entity.EntityList.getEntityString(entity);
-            if (identity==null) identity=entity.getClass().getName();
             String sourceClass=entity.getClass().getName();
+            if (identity==null || identity.isEmpty()
+                || net.minecraft.entity.EntityList.stringToClassMapping.get(identity)!=entity.getClass())
+                throw new IOException("实体没有可生成的注册身份：class="+sourceClass+"，UUID="+entity.getUniqueID());
             long base=256L+identity.length()*2L+sourceClass.length()*2L;
             if (base>availableBytes-occupied) {
                 if (!snapshots.isEmpty()) break;
@@ -145,7 +149,7 @@ public final class ForgeCaptureSource implements CaptureJob.Source {
     }
     @Override public boolean finished() { return finished; }
     @Override public String progress() { return "格位=" + collected + "，页=(" + px + "," + py + "," + pz + ")，页内=" + cursor + "，实体="+entitySequence+"，实体区块=("+entityChunkX+","+entityChunkZ+")，采集结束=" + finished; }
-    @Override public void close() { finished = true; }
+    @Override public void close() { finished = true; entityIds.sectionDone(); }
     public static final class Cell {
         public final String identity, modVersion, machineName;
         public final long x, y, z;

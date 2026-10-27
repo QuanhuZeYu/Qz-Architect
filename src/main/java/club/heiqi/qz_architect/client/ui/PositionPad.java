@@ -6,11 +6,10 @@ import club.heiqi.qz_architect.core.space.SpatialTransform.Axis;
 import club.heiqi.uilib.ui.reactive.ReadableSignal;
 import club.heiqi.uilib.ui.scene.control.SceneAppearance;
 import club.heiqi.uilib.ui.scene.control.SceneControl;
+import club.heiqi.uilib.ui.scene.control.SceneCommand;
 import club.heiqi.uilib.ui.scene.geometry.ScenePath;
 import club.heiqi.uilib.ui.scene.geometry.SceneStroke;
 import club.heiqi.uilib.ui.scene.control.SceneVector;
-import club.heiqi.uilib.ui.scene.motion.SceneMotion;
-import club.heiqi.uilib.ui.reactive.Signal;
 import club.heiqi.uilib.ui.scene.host.ScenePageContext;
 import club.heiqi.uilib.ui.scene.layout.ChildPlacements;
 import club.heiqi.uilib.ui.scene.layout.Constraints;
@@ -25,7 +24,7 @@ import club.heiqi.uilib.ui.scene.paint.PaintPlanBuilder;
 import club.heiqi.uilib.ui.scene.runtime.NodeBinding;
 import club.heiqi.uilib.ui.scene.text.SceneTextMeasurer;
 
-/** 扇区使用 UILib 矢量按钮的共同命中，反馈交给 SceneMotion。
+/** 扇区复用 UILib 矢量动作的命中、主题与动效反馈。
  * 不把圆盘作为子树裁剪：r15 每帧会对每条文字/圆角命令求交，真实帧采样曾达 43 ms。 */
 final class PositionPad {
     static SceneNode create(ScenePageContext page,PanelText text,HorizontalFacing forward,
@@ -56,24 +55,13 @@ final class PositionPad {
                 .add(appearance.label(()->text.text("position_"+key),.9f,false))
                 .add(appearance.label(direction::coordinate,.8f,true));
             SceneNode slot=new SceneNode().size(Size.fill(1),Size.fill(1)).control(new Slot(anchors[index][0],anchors[index][1])).add(labels);
-            ScenePath sector=sector(index);Signal<Integer> fill=page.domain().signal(appearance.colors.get().background);
-            SceneNode[] button=new SceneNode[1];
-            ReadableSignal<Boolean> focused=()->{page.runtime().interactionRevision().get();return page.runtime().focusRouter().focusVisible(button[0]);};
-            ReadableSignal<SceneVector.Model> vector=page.domain().computed(appearance.scope,()->new SceneVector.Model(sector,100,100,
-                fill.get()));
-            button[0]=SceneVector.create(page,vector,()->{if(enabled.get())move.accept(direction.axis,step.get()*direction.sign);})
-                .size(Size.fill(1),Size.fill(1)).bind(NodeBinding.value(enabled,SceneNode::enabled))
-                .bind(NodeBinding.value(()->text.text("position_direction_action",text.text("position_"+key),
-                    text.text("position_"+direction.key),direction.coordinate(),step.get()),SceneNode::text));
-            button[0].bind(SceneMotion.color(()->{
-                page.runtime().interactionRevision().get();SceneAppearance.Palette colors=appearance.colors.get();
-                if(!enabled.get())return colors.surface;
-                if(page.runtime().pressed(button[0])||focused.get())return colors.selected;
-                return page.runtime().pointerRouter().hoverTarget().get()==button[0]?colors.hover:colors.background;
-            },()->page.theme().get().feedbackMotion,"sector-fill",(item,color)->fill.set(color)));
-            disc.add(button[0]);
-            disc.add(SceneVector.create(page,page.domain().computed(appearance.scope,()->new SceneVector.Model(sector,100,100,
-                null,focused.get()?appearance.colors.get().muted:appearance.colors.get().border,new SceneStroke(.6)))).size(Size.fill(1),Size.fill(1)));
+            ScenePath sector=sector(index);
+            ReadableSignal<SceneVector.Model> vector=page.domain().computed(appearance.scope,()->new SceneVector.Model(
+                sector,100,100,appearance.colors.get().background,appearance.colors.get().border,new SceneStroke(.6)));
+            disc.add(appearance.vectorAction(()->text.text("position_direction_action",text.text("position_"+key),
+                text.text("position_"+direction.key),direction.coordinate(),step.get()),vector,
+                SceneCommand.of(enabled,()->move.accept(direction.axis,step.get()*direction.sign)))
+                .size(Size.fill(1),Size.fill(1)));
             disc.add(slot);
         }
         SceneNode center=SceneLayouts.centeredColumn(()->0)

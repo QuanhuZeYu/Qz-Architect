@@ -10,6 +10,7 @@ qz_architect.tools.restart=Clear and select again
 qz_architect.tools.corner_a_selected=Corner A selected: %s, %s, %s. Right-click again to select corner B.
 qz_architect.tools.target=Placement target: %s, %s, %s
 qz_architect.tools.search=Search blueprints
+qz_architect.tools.search_clear=Clear search
 qz_architect.tools.refresh=Refresh
 qz_architect.tools.loading=Loading library...
 qz_architect.tools.empty=Clear the search or capture a blueprint to add content.

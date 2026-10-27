@@ -10,6 +10,7 @@ qz_architect.tools.restart=清空并重新选区
 qz_architect.tools.corner_a_selected=角点 A 已选：%s, %s, %s。再次右键选择角点 B。
 qz_architect.tools.target=放置目标：%s, %s, %s
 qz_architect.tools.search=搜索蓝图
+qz_architect.tools.search_clear=清除搜索
 qz_architect.tools.refresh=刷新
 qz_architect.tools.loading=正在读取蓝图库…
 qz_architect.tools.empty=清空搜索或捕获蓝图以添加内容。

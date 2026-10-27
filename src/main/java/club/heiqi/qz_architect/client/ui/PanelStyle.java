@@ -9,6 +9,7 @@ import club.heiqi.uilib.ui.scene.control.SceneIconButton;
 import club.heiqi.uilib.ui.scene.control.SceneLabel;
 import club.heiqi.uilib.ui.scene.control.SceneScrollArea;
 import club.heiqi.uilib.ui.scene.control.SceneTextField;
+import club.heiqi.uilib.ui.scene.control.SceneField;
 import club.heiqi.uilib.ui.scene.edit.SceneEditState;
 import club.heiqi.uilib.ui.scene.host.ScenePageContext;
 import club.heiqi.uilib.ui.scene.layout.SceneLayouts;
@@ -110,8 +111,10 @@ final class PanelStyle {
         SceneNode footer=column().bind(NodeBinding.value(()->Math.max(6,em(page)*3/4),SceneNode::padding));
         footer.add(appearance.line());return attach(parent,footer);
     }
-    SceneNode field(SceneEditState state,ReadableSignal<Boolean> readonly,Consumer<SceneEditState.Submission> submit){
+    static String error(SceneEditState state){String error=state.snapshot().get().error;return error==null?"":error;}
+    SceneNode field(SceneEditState state,ReadableSignal<SceneField.Labels> labels,ReadableSignal<Boolean> readonly,Consumer<SceneEditState.Submission> submit){
         SceneNode editor=SceneTextField.create(page,state,()->appearance.colors.get().editorTheme(),readonly,submit,SceneTextField.SubmitPolicy.INPUT).size(Size.fill(1),Size.natural());
-        return appearance.field(editor).size(Size.fill(1),Size.natural());
+        return SceneField.create(page,page.theme(),labels,new SceneField.Content(appearance.field(editor),editor,null))
+            .size(Size.fill(1),Size.natural());
     }
 }
