@@ -8,7 +8,7 @@ final class PreviewPlaceholderMesh {
     private final long ox,oy,oz;
     private final int[][] corners;
     private final boolean[] occupied=new boolean[VOLUME];
-    // 每个方向按法向切片，再按 v/u 排列；相邻分区未实际解释，边界面保守保留。
+    // 每个方向按法向切片，再按 v/u 排列；合并前使用与普通面相同的邻格遮挡事实。
     private final boolean[][] masks=new boolean[6][VOLUME];
     private int maskCursor,side,cursor;
 
@@ -22,18 +22,18 @@ final class PreviewPlaceholderMesh {
     }
 
     /** 每步只处理一格的六邻面或一个至多 16×16 的矩形；游标跨预算保留。 */
-    boolean advance(List<PreviewBackend.Face> faces,long deadline){
+    boolean advance(List<PreviewBackend.Face> faces,PreviewFaceOcclusion occlusion,long deadline){
         while(maskCursor<VOLUME){
             if(System.nanoTime()>=deadline)return false;
             int at=maskCursor++;
             if(!occupied[at])continue;
             int x=at%EDGE,z=at/EDGE%EDGE,y=at/PLANE;
-            if(y==0||!occupied[index(x,y-1,z)])masks[0][y*PLANE+z*EDGE+x]=true;
-            if(y==EDGE-1||!occupied[index(x,y+1,z)])masks[1][y*PLANE+z*EDGE+x]=true;
-            if(z==0||!occupied[index(x,y,z-1)])masks[2][z*PLANE+y*EDGE+x]=true;
-            if(z==EDGE-1||!occupied[index(x,y,z+1)])masks[3][z*PLANE+y*EDGE+x]=true;
-            if(x==0||!occupied[index(x-1,y,z)])masks[4][x*PLANE+y*EDGE+z]=true;
-            if(x==EDGE-1||!occupied[index(x+1,y,z)])masks[5][x*PLANE+y*EDGE+z]=true;
+            if(!occlusion.opaque(new PreviewPart.Key(ox+x,oy+y-1,oz+z)))masks[0][y*PLANE+z*EDGE+x]=true;
+            if(!occlusion.opaque(new PreviewPart.Key(ox+x,oy+y+1,oz+z)))masks[1][y*PLANE+z*EDGE+x]=true;
+            if(!occlusion.opaque(new PreviewPart.Key(ox+x,oy+y,oz+z-1)))masks[2][z*PLANE+y*EDGE+x]=true;
+            if(!occlusion.opaque(new PreviewPart.Key(ox+x,oy+y,oz+z+1)))masks[3][z*PLANE+y*EDGE+x]=true;
+            if(!occlusion.opaque(new PreviewPart.Key(ox+x-1,oy+y,oz+z)))masks[4][x*PLANE+y*EDGE+z]=true;
+            if(!occlusion.opaque(new PreviewPart.Key(ox+x+1,oy+y,oz+z)))masks[5][x*PLANE+y*EDGE+z]=true;
         }
         while(side<6){
             if(System.nanoTime()>=deadline)return false;

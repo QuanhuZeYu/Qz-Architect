@@ -29,8 +29,9 @@ public final class PreviewPlanner {
             List<PreviewPart.Cell> cells=new ArrayList<>(); Map<PreviewPart.Key,ContentRecord> halo=new HashMap<>();
             Map<PreviewPart.Key,SemanticValue> appearanceData=new HashMap<>();
             Map<PreviewPart.Key,String> appearanceProblems=new HashMap<>();
-            reader.readCells(Math.max(0,x-1),Math.max(0,y-1),Math.max(0,z-1),
-                Math.min(reader.sizeX()-1,ex+1),Math.min(reader.sizeY()-1,ey+1),Math.min(reader.sizeZ()-1,ez+1),(cx,cy,cz,record)->{
+            // 第一层供跨分区面遮挡判断，第二层供这些邻格自身的模型解释读取邻居。
+            reader.readCells(Math.max(0,x-2),Math.max(0,y-2),Math.max(0,z-2),
+                Math.min(reader.sizeX()-1,ex+2),Math.min(reader.sizeY()-1,ey+2),Math.min(reader.sizeZ()-1,ez+2),(cx,cy,cz,record)->{
                 ContentRecord local=ContentRecord.COMPOSITE.equals(record.ref.partition)?resolve(reader,record,cx,cy,cz):record;
                 PreviewPart.Key position=new PreviewPart.Key(cx,cy,cz);
                 // 邻域与实际格位使用同一主体解释，跨局部的床、箱子和楼梯才能正确连接。

@@ -1,19 +1,17 @@
 package club.heiqi.qz_architect.client;
 
-import java.util.HashMap;
 import java.util.Map;
-import club.heiqi.qz_architect.client.appearance.VanillaBlockAppearance;
-import club.heiqi.qz_architect.core.content.ContentRecord;
 
 /** 构建期标记边界面的遮挡邻格；绘制期只随完成事实过滤索引，不重建材质与顶点。 */
 final class PreviewFaceOcclusion {
-    private final PreviewPart part;
-    private final VanillaBlockAppearance appearance;
-    private final Map<ContentRecord,Boolean> opaque=new HashMap<>();
+    private final Map<PreviewPart.Key,Boolean> opaque;
 
-    PreviewFaceOcclusion(PreviewPart part,VanillaBlockAppearance appearance){
-        this.part=part;this.appearance=appearance;
+    /** 遮挡由实际外观解释结果提供：占位是完整盒体，正常模型沿用自身实心属性。 */
+    PreviewFaceOcclusion(Map<PreviewPart.Key,Boolean> opaque){
+        this.opaque=opaque;
     }
+
+    boolean opaque(PreviewPart.Key cell){return Boolean.TRUE.equals(opaque.get(cell));}
 
     PreviewPart.Key neighbor(PreviewBackend.Face face){
         PreviewPart.Key cell=face.cell;
@@ -32,10 +30,7 @@ final class PreviewFaceOcclusion {
             if(normal*direction<=0)continue;
             PreviewPart.Key neighbor=new PreviewPart.Key(cell.x+(axis==0?direction:0),
                 cell.y+(axis==1?direction:0),cell.z+(axis==2?direction:0));
-            if(part.appearanceProblems.containsKey(neighbor))return null;
-            ContentRecord record=part.neighbors.get(neighbor);
-            if(record==null)return null;
-            return opaque.computeIfAbsent(record,appearance::opaque)?neighbor:null;
+            return opaque(neighbor)?neighbor:null;
         }
         return null;
     }

@@ -36,6 +36,9 @@ public final class PreviewBackend {
         // 几何合并不能丢掉内部占位格；交互拾取仍按全部实际格位判断，不从代表面反推。
         private final java.util.Set<PreviewPart.Key> cells=new java.util.LinkedHashSet<>();
         private PreviewPlaceholderMesh placeholders;
+        private final Map<PreviewPart.Key,Boolean> opaque=new java.util.HashMap<>();
+        private final PreviewFaceOcclusion occlusion=new PreviewFaceOcclusion(opaque);
+        private java.util.Iterator<Map.Entry<PreviewPart.Key,club.heiqi.qz_architect.core.content.ContentRecord>> halo;
         private final Map<String,String> reasons=new LinkedHashMap<>();
         private int cursor,entityCursor;
         private PreviewSection section;
@@ -53,11 +56,19 @@ public final class PreviewBackend {
                 if(System.nanoTime()>=deadlineNanos)return false;
                 entity(part.entities.get(entityCursor++));
             }
+            // 邻域也经过实际外观解释；未知内容成为占位后，跨分区边界同样提供遮挡。
+            if(halo==null)halo=part.neighbors.entrySet().iterator();
+            while(halo.hasNext()){
+                if(System.nanoTime()>=deadlineNanos)return false;
+                Map.Entry<PreviewPart.Key,club.heiqi.qz_architect.core.content.ContentRecord> entry=halo.next();
+                PreviewPart.Key key=entry.getKey();
+                if(!opaque.containsKey(key)&&adjacent(key))model(new PreviewPart.Cell(key.x,key.y,key.z,entry.getValue()));
+            }
             if(placeholders!=null){
-                if(!placeholders.advance(faces,deadlineNanos))return false;
+                if(!placeholders.advance(faces,occlusion,deadlineNanos))return false;
                 placeholders=null;
             }
-            if(section==null){if(System.nanoTime()>=deadlineNanos)return false;section=new PreviewSection(part.key,faces,new PreviewFaceOcclusion(part,appearance));}
+            if(section==null){if(System.nanoTime()>=deadlineNanos)return false;section=new PreviewSection(part.key,faces,occlusion);}
             ready=section.build(deadlineNanos);return ready;
         }
         public Mesh finish(){
@@ -65,13 +76,20 @@ public final class PreviewBackend {
             if(part.entityReason!=null)reasons.put("entity-limit",part.entityReason);
             return new Mesh(faces,reasons,section,cells);
         }
+        /** 只解释与本分区共面的第一层邻格；更外层资料仅供模型查询，不推导其遮挡。 */
+        private boolean adjacent(PreviewPart.Key key){
+            long x=key.x-part.key.x*PreviewPart.EDGE,y=key.y-part.key.y*PreviewPart.EDGE,z=key.z-part.key.z*PreviewPart.EDGE;
+            int edge=PreviewPart.EDGE;
+            if(x< -1||x>edge||y< -1||y>edge||z< -1||z>edge)return false;
+            return (x<0||x>=edge?1:0)+(y<0||y>=edge?1:0)+(z<0||z>=edge?1:0)==1;
+        }
         private void entity(PreviewPart.EntityMark entity){
             String key=entity.droppedItem?(entity.item==null?"item-unknown":"minecraft:item"):"entity-unknown";
             reasons.put(key,club.heiqi.qz_architect.client.appearance.EntityAppearance.reason(entity));
             // 小盒为有理由的纯外观标记，避免以不存在的图集材质冒充原版物品模型。
             for(int side=0;side<12;side++)faces.add(new Face(club.heiqi.qz_architect.client.appearance.EntityAppearance.face(entity,side),null,true,null,entity.id));
         }
-        private void cell(PreviewPart.Cell cell){
+        private club.heiqi.qz_architect.client.appearance.AppearanceMesh model(PreviewPart.Cell cell){
             PreviewPart.Key key=new PreviewPart.Key(cell.x,cell.y,cell.z);
             String problem=part.appearanceProblems.get(key);
             club.heiqi.qz_architect.client.appearance.AppearanceMesh model=null;
@@ -83,8 +101,14 @@ public final class PreviewBackend {
                     "预览单格外观失败 session="+session.id+" cell="+key+" contract="+cell.record.contract,error);
                 problem="单格外观解释失败，详情见日志";
             }
+            opaque.put(key,model==null||appearance.opaque(cell.record));
+            if(model==null)reasons.put(cell.record.contract,problem==null?"尚无该内容状态的外观解释":problem);
+            return model;
+        }
+        private void cell(PreviewPart.Cell cell){
+            PreviewPart.Key key=new PreviewPart.Key(cell.x,cell.y,cell.z);
+            club.heiqi.qz_architect.client.appearance.AppearanceMesh model=model(cell);
             if(model==null){
-                reasons.put(cell.record.contract,problem==null?"尚无该内容状态的外观解释":problem);
                 cells.add(key);
                 if(terrain){
                     if(placeholders==null)placeholders=new PreviewPlaceholderMesh(part.key,VERTICES);
