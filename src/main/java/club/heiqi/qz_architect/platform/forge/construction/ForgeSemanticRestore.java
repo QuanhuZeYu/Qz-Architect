@@ -1,79 +1,58 @@
 package club.heiqi.qz_architect.platform.forge.construction;
 
 import java.io.IOException;
-import net.minecraft.nbt.NBTTagCompound;
 import club.heiqi.qz_architect.content.vanilla.VanillaBlockState;
 import club.heiqi.qz_architect.content.vanilla.VanillaContracts;
 import club.heiqi.qz_architect.core.construction.ConstructionTargets;
 import club.heiqi.qz_architect.core.construction.ScanJob;
 import club.heiqi.qz_architect.core.content.ContentRecord;
 import club.heiqi.qz_architect.core.content.ContentRegistry;
+import club.heiqi.qz_architect.core.content.RecordRefs;
 import club.heiqi.qz_architect.core.content.SemanticValue;
 import club.heiqi.qz_architect.core.space.SpatialTransform;
-import club.heiqi.qz_architect.core.content.RecordRefs;
 import club.heiqi.qz_architect.storage.binary.BodyReader;
 import club.heiqi.qz_architect.platform.forge.content.ForgeVanillaStateCodec;
 
-/** 变换后的创造复原按正式契约选择能力；完整来源和残余NBT不参与方向推断。 */
+/** 完整来源负责建造；方向能力只覆盖可表达的正式状态，未解释部分保持来源原值。 */
 final class ForgeSemanticRestore {
-    enum Skip { UNINTERPRETED_BLOCK, UNREPRESENTABLE_STATE, INCOMPLETE_COMPOSITE, UNKNOWN_ATTACHMENT }
-    static final class Selection {
-        final ForgeCreativeRestoreContent.Cell cell;final Skip skip;
-        private Selection(ForgeCreativeRestoreContent.Cell cell,Skip skip){this.cell=cell;this.skip=skip;}
-        static Selection accepted(ForgeCreativeRestoreContent.Cell cell){return new Selection(cell,null);}
-        static Selection skipped(Skip reason){return new Selection(null,reason);}
-    }
     interface Capability {
-        Selection restore(ContentRecord outer,ScanJob.Target target,ForgeCreativeRestoreContent.Attachments parts,SpatialTransform transform)throws IOException;
+        ForgeCreativeRestoreContent.Cell transform(BodyReader reader,long x,long y,long z,ContentRecord outer,
+            ForgeCreativeRestoreContent.Cell source,SpatialTransform transform,long workspaceLimit)throws IOException;
     }
-    private final ContentRegistry<Capability> registry=new ContentRegistry<>("creative-restore:transformed");
+    private final ContentRegistry<Capability> registry=new ContentRegistry<>("creative-restore:orientation");
     ForgeSemanticRestore(){
-        for(String identity:VanillaContracts.FULL_BLOCKS)registry.register(identity,"qz:vanilla",null,this::block);
-        for(String identity:VanillaContracts.STAIRS)registry.register(identity,"qz:vanilla",null,this::block);
-        registry.register(VanillaContracts.CHEST,"qz:vanilla",null,this::chest);
-        registry.register("minecraft:trapped_chest","qz:vanilla",null,this::chest);
-        registry.register(VanillaContracts.BED,"qz:vanilla",null,this::bed);
+        for(String identity:VanillaContracts.FULL_BLOCKS)registry.register(identity,"qz:vanilla",null,this::vanilla);
+        for(String identity:VanillaContracts.STAIRS)registry.register(identity,"qz:vanilla",null,this::vanilla);
+        registry.register(VanillaContracts.CHEST,"qz:vanilla",null,this::vanilla);
+        registry.register("minecraft:trapped_chest","qz:vanilla",null,this::vanilla);
+        registry.register(VanillaContracts.BED,"qz:vanilla",null,this::vanilla);
     }
     ContentRegistry<Capability> registry(){return registry;}
-    Selection restore(BodyReader reader,long x,long y,long z,ContentRecord outer,ForgeCreativeRestoreContent.Attachments parts,SpatialTransform transform,long workspaceLimit)throws IOException{
-        Capability capability=registry.find(outer.contract);if(capability==null)return Selection.skipped(Skip.UNINTERPRETED_BLOCK);
+    ForgeCreativeRestoreContent.Cell transform(BodyReader reader,long x,long y,long z,ContentRecord outer,
+        ForgeCreativeRestoreContent.Cell source,SpatialTransform transform,long workspaceLimit)throws IOException{
+        Capability capability=registry.find(outer.contract);
+        return capability==null?source:capability.transform(reader,x,y,z,outer,source,transform,workspaceLimit);
+    }
+    private ForgeCreativeRestoreContent.Cell vanilla(BodyReader reader,long x,long y,long z,ContentRecord outer,
+        ForgeCreativeRestoreContent.Cell source,SpatialTransform transform,long workspaceLimit)throws IOException{
         if(ContentRecord.COMPOSITE.equals(outer.ref.partition)){
             SemanticValue members=outer.value.propertyValues().get("parts");
-            if(!VanillaContracts.BED.equals(outer.contract)||members==null||members.type!=SemanticValue.Type.LIST||members.list().size()!=2)
-                return Selection.skipped(Skip.INCOMPLETE_COMPOSITE);
+            if(!VanillaContracts.BED.equals(outer.contract)||members==null||members.type!=SemanticValue.Type.LIST||members.list().size()!=2)return source;
             // 限制本次resolve额外持有的两成员工作区；BodyReader已有的局部归属校验与缓存仍独立负责。
             long bytes=reader.recordMemoryBytes(outer.ref);
             for(SemanticValue member:members.list())bytes=Math.addExact(bytes,reader.recordMemoryBytes(RecordRefs.read(member.propertyValues().get("content"))));
-            if(bytes>workspaceLimit)throw new IOException("床组合语义超过当前快照工作区："+bytes);
+            if(bytes>workspaceLimit)return source;
         }
         ScanJob.Target target=ConstructionTargets.resolve(reader,new ScanJob.Target(x,y,z,outer.ref),outer);
-        if(!ContentRecord.ENTRY.equals(target.content.ref.partition))return Selection.skipped(Skip.UNINTERPRETED_BLOCK);
-        return capability.restore(outer,target,parts,transform);
-    }
-    private Selection block(ContentRecord outer,ScanJob.Target target,ForgeCreativeRestoreContent.Attachments parts,SpatialTransform transform)throws IOException{
-        if(!target.members.isEmpty())return Selection.skipped(Skip.INCOMPLETE_COMPOSITE);
-        return state(target.content,parts,transform,false);
-    }
-    private Selection chest(ContentRecord outer,ScanJob.Target target,ForgeCreativeRestoreContent.Attachments parts,SpatialTransform transform)throws IOException{
-        if(!target.members.isEmpty())return Selection.skipped(Skip.INCOMPLETE_COMPOSITE);
-        return state(target.content,parts,transform,true);
-    }
-    private Selection bed(ContentRecord outer,ScanJob.Target target,ForgeCreativeRestoreContent.Attachments parts,SpatialTransform transform)throws IOException{
-        if(!completeBed(outer,target,transform))return Selection.skipped(Skip.INCOMPLETE_COMPOSITE);
-        // 正文完整不构成跨单元事务。分格附件、取消和世界邻居行为仍遵循既有恢复语义。
-        return state(target.content,parts,transform,false);
-    }
-    private Selection state(ContentRecord body,ForgeCreativeRestoreContent.Attachments parts,SpatialTransform transform,boolean chest)throws IOException{
-        SemanticValue state=VanillaBlockState.transform(body,transform);
-        if(state==null)return Selection.skipped(Skip.UNREPRESENTABLE_STATE);
-        if(parts.hasUnknown())return Selection.skipped(Skip.UNKNOWN_ATTACHMENT);
-        int metadata=ForgeVanillaStateCodec.encode(body.contract,state);if(metadata<0)return Selection.skipped(Skip.UNREPRESENTABLE_STATE);
-        SemanticValue inventory=parts.inventory();NBTTagCompound tag=null;
-        if(chest){
-            if(inventory==null)return Selection.skipped(Skip.UNKNOWN_ATTACHMENT);
-            tag=new NBTTagCompound();tag.setString("id","Chest");tag.setTag("Items",ForgeCreativeRestoreContent.inventory(inventory));
-        }else if(inventory!=null)return Selection.skipped(Skip.UNKNOWN_ATTACHMENT);
-        return Selection.accepted(new ForgeCreativeRestoreContent.Cell(body.contract,metadata,tag));
+        if(!ContentRecord.ENTRY.equals(target.content.ref.partition))return source;
+        SemanticValue state=VanillaContracts.BED.equals(outer.contract)
+            ?(completeBed(outer,target,transform)?VanillaBlockState.transform(target.content,transform):null)
+            :(target.members.isEmpty()?VanillaBlockState.transform(target.content,transform):null);
+        if(state==null)return source;
+        int metadata=ForgeVanillaStateCodec.encode(target.content.contract,state);if(metadata<0)return source;
+        if(!source.identity.equals(target.content.contract))throw new IOException("来源与正式方块身份矛盾："+source.identity+" / "+target.content.contract);
+        // 来源TE、库存和未知字段原样保留；方块朝向只来自正式语义，不猜测原始metadata或NBT。
+        return metadata==source.metadata?source:new ForgeCreativeRestoreContent.Cell(source.identity,metadata,source.tag);
     }
     private static boolean completeBed(ContentRecord outer,ScanJob.Target target,SpatialTransform transform){
         if(!VanillaContracts.BED.equals(outer.contract)||target.members.size()!=2)return false;

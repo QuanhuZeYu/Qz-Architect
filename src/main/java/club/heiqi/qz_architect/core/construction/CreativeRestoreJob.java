@@ -19,7 +19,7 @@ import club.heiqi.qz_architect.core.job.JobStep;
  * 两批资料共用一个后台所有者：宿主执行 A 时准备 B，A 提交后优先确认 A。
  * stop 只请求取消；终态必在后台清理结束后发布，已写世界不自动回滚。 */
 public final class CreativeRestoreJob implements JobScheduler.Job {
-    public enum State { RUNNING, COMPLETE, COMPLETE_WITH_SKIPS, COMPLETE_WITH_ERRORS, CANCELLED, FAILED }
+    public enum State { RUNNING, COMPLETE, COMPLETE_WITH_ERRORS, CANCELLED, FAILED }
     public interface Operation {
         void apply() throws IOException;
         /** 0方块、1最终TE、2实体、3光照、4通知、5核验、6类型预检。 */
@@ -52,8 +52,6 @@ public final class CreativeRestoreJob implements JobScheduler.Job {
         /** 已发现的动作总量随流式读取增长；错误只保留计数，具体上下文交平台日志。 */
         long total();
         long errors();
-        /** 缺少语义或目标姿态无法表达的内容；不生成世界动作，不混入错误计数。 */
-        default long skipped(){return 0;}
         void problem(Throwable error);
         void cancel();
         void close() throws IOException;
@@ -91,7 +89,7 @@ public final class CreativeRestoreJob implements JobScheduler.Job {
     private Batch active,preparing,acknowledging;
     private RestoreWorkerLane.Ticket<Long> opening;
     private RestoreWorkerLane.Ticket<Void> cleanup;
-    private long openingHeld,confirmed,reportedErrors,reportedSkipped,prefetchBatches,hostWhileBackgroundSteps;
+    private long openingHeld,confirmed,reportedErrors,prefetchBatches,hostWhileBackgroundSteps;
     private int pipelinePeakSlots;
     private boolean prepared,exhausted,closing,worldDirty,flushing;
 
@@ -107,17 +105,14 @@ public final class CreativeRestoreJob implements JobScheduler.Job {
     /** 进度单位是已尝试的世界动作，包含更新和核验；total 随来源读取累计。 */
     public long completed(){return completed;}
     public long total(){return total;}
-    public String detail(){
-        if(state!=State.RUNNING)return detail;
-        return detail+(backend.errors()>0?"；已记录错误："+backend.errors():"")+(backend.skipped()>0?"；已跳过："+backend.skipped():"");
-    }
+    public String detail(){long errors=backend.errors();return state==State.RUNNING&&errors>0?detail+"；已记录错误："+errors:detail;}
     public Throwable failure(){return failure;}
     /** 宿主等待后台时仍观察热开关与流式来源进度。 */
     public void refreshMeasurement(){
         measurement.stamp();
         if(state==State.RUNNING&&!detached&&!closing&&backgroundPending()){
-            String progress=backend.detail();long errors=backend.errors(),skipped=backend.skipped();
-            if(!progress.equals(detail)||reportedErrors!=errors||reportedSkipped!=skipped){detail=progress;reportedErrors=errors;reportedSkipped=skipped;listener.accept(this);}
+            String progress=backend.detail();long errors=backend.errors();
+            if(!progress.equals(detail)||reportedErrors!=errors){detail=progress;reportedErrors=errors;listener.accept(this);}
         }
     }
     public void stop(){if(state!=State.RUNNING)return;stopped=true;backend.cancel();scheduler.wake(this);}
@@ -129,9 +124,9 @@ public final class CreativeRestoreJob implements JobScheduler.Job {
             long beforeCompleted=completed,beforeTotal=total;String beforeDetail=detail;
             JobStep step;
             do{step=advanceOne(deadline);}while(step==JobStep.CONTINUE&&System.nanoTime()<deadline);
-            long errors=backend.errors(),skipped=backend.skipped();
-            if(state==State.RUNNING&&!detached&&(beforeCompleted!=completed||beforeTotal!=total||!beforeDetail.equals(detail)||reportedErrors!=errors||reportedSkipped!=skipped)){
-                reportedErrors=errors;reportedSkipped=skipped;listener.accept(this);
+            long errors=backend.errors();
+            if(state==State.RUNNING&&!detached&&(beforeCompleted!=completed||beforeTotal!=total||!beforeDetail.equals(detail)||reportedErrors!=errors)){
+                reportedErrors=errors;listener.accept(this);
             }
             return step;
         }finally{
@@ -271,9 +266,8 @@ public final class CreativeRestoreJob implements JobScheduler.Job {
     private JobStep finish(){
         releaseAll();budget.forget(this);budget.releaseSession(this);
         if(failure==null&&!stopped&&completed!=total)record(new IOException("恢复清单未完整执行"));
-        state=failure!=null?State.FAILED:stopped?State.CANCELLED:backend.errors()>0?State.COMPLETE_WITH_ERRORS:backend.skipped()>0?State.COMPLETE_WITH_SKIPS:State.COMPLETE;
-        detail=state==State.COMPLETE?"复原完成":state==State.COMPLETE_WITH_SKIPS?"可处理内容已复原":state==State.COMPLETE_WITH_ERRORS?"恢复遍历结束；已记录错误："+backend.errors()+"，保留已恢复现场":state==State.CANCELLED?"已取消，保留已恢复现场":"恢复失败："+failure.getMessage();
-        if(backend.skipped()>0)detail+="；跳过 "+backend.skipped()+" 项，跳过项未直接写入";
+        state=failure!=null?State.FAILED:stopped?State.CANCELLED:backend.errors()>0?State.COMPLETE_WITH_ERRORS:State.COMPLETE;
+        detail=state==State.COMPLETE?"复原完成":state==State.COMPLETE_WITH_ERRORS?"恢复遍历结束；已记录错误："+backend.errors()+"，保留已恢复现场":state==State.CANCELLED?"已取消，保留已恢复现场":"恢复失败："+failure.getMessage();
         closedCompletion.complete(null);listener.accept(this);return JobStep.DONE;
     }
     /** 停机专用：宿主立即释放世界；等所有票据结束后排尾关闭，不在 worker 中等待自己的续片。 */
