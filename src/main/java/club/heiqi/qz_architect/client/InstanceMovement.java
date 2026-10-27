@@ -94,7 +94,7 @@ final class InstanceMovement {
     boolean scroll(int delta){
         if(grab==null)return false;
         if(!current(grab)){cancel();return false;}
-        if(!grab.waiting){grab.forward-=Integer.signum(delta);update(grab);}return true;
+        if(!grab.waiting){grab.forward+=Integer.signum(delta);update(grab);}return true;
     }
     boolean submit(){
         Grab value=grab;if(value==null)return false;

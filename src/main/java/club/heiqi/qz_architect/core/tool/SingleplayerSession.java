@@ -9,6 +9,7 @@ import java.util.function.Consumer;
 import club.heiqi.qz_architect.core.capture.CaptureJob;
 import club.heiqi.qz_architect.core.instance.InstanceFacts;
 import club.heiqi.qz_architect.core.library.BlueprintIdentity;
+import club.heiqi.qz_architect.core.material.MaterialDemand;
 import club.heiqi.qz_architect.storage.png.PngCardReader;
 
 /** 一次单人世界会话。客户端只读取不可变快照；业务命令经队列回服务器宿主。 */
@@ -16,6 +17,7 @@ public final class SingleplayerSession {
     public interface Backend {
         void capture(int dimension, long[] first, long[] second, String name, Consumer<Outcome<UUID>> reply);
         void library(String query, UUID cursor, Consumer<Outcome<LibraryPage>> reply);
+        void materialDemand(UUID instance, String query, String cursor, Consumer<Outcome<MaterialDemand.Page>> reply);
         void renameBlueprint(BlueprintIdentity content, String name, Consumer<Outcome<BlueprintIdentity>> reply);
         void deleteBlueprint(BlueprintIdentity content, Consumer<Outcome<UUID>> reply);
         void configureConstruction(UUID instance, club.heiqi.qz_architect.core.construction.ConstructionConfig config, Consumer<Outcome<UUID>> reply);
@@ -97,6 +99,9 @@ public final class SingleplayerSession {
         long[] a=first.clone(), b=second.clone(); submit(done->backend.capture(dimension,a,b,name,done),reply);
     }
     public void library(String query, UUID cursor, Consumer<Outcome<LibraryPage>> reply) { submit(done->backend.library(query,cursor,done),reply); }
+    public void materialDemand(UUID instance, String query, String cursor, Consumer<Outcome<MaterialDemand.Page>> reply) {
+        submit(done->backend.materialDemand(instance,query,cursor,done),reply);
+    }
     public void place(BlueprintIdentity content, int dimension, long[] target, double[] look, Consumer<Outcome<InstanceFacts>> reply) {
         long[] point=target.clone(); double[] direction=look.clone(); submit(done->backend.place(content,dimension,point,direction,done),reply);
     }

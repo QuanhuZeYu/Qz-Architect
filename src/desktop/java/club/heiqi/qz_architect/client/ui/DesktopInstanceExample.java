@@ -2,6 +2,14 @@ package club.heiqi.qz_architect.client.ui;
 
 import java.nio.file.Path;
 import java.util.Collections;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Locale;
+import club.heiqi.qz_architect.core.material.MaterialDemand;
+import club.heiqi.uilib.ui.reactive.ReadableSignal;
+import club.heiqi.uilib.ui.scene.control.SceneAppearance;
+import club.heiqi.uilib.ui.scene.layout.SceneLayouts;
+import club.heiqi.uilib.ui.scene.node.SceneNode;
 import java.util.UUID;
 import java.util.function.Consumer;
 import club.heiqi.qz_architect.core.construction.ConstructionConfig;
@@ -39,6 +47,21 @@ final class DesktopInstanceExample implements InstancePort,SingleplayerSession.B
     @Override public boolean current(){return session.active();}
     @Override public boolean creative(){return creative;}
     @Override public void post(Runnable action){page.domain().enqueue(action);}
+    @Override public String materialName(MaterialDemand.Row material){return material.identity;}
+    @Override public SceneNode materialIcon(ScenePageContext page,
+            ReadableSignal<MaterialDemand.Row> material){
+        SceneAppearance style=new SceneAppearance(page,page.theme());
+        return SceneLayouts.center(style.label(()->"▧",1.5f,true)).own(style.scope);
+    }
+    @Override public void materialDemand(UUID instance,String query,String cursor,
+            Consumer<SingleplayerSession.Outcome<MaterialDemand.Page>> reply){
+        require(instance);
+        if(!facts.contentAvailable()){reply.accept(SingleplayerSession.Outcome.failed(facts.contentProblem));return;}
+        List<MaterialDemand.Row> rows=new ArrayList<>();
+        for(String identity:new String[]{"minecraft:stone","minecraft:oak_stairs","minecraft:chest","minecraft:bed"})
+            if(identity.contains(query.toLowerCase(Locale.ROOT)))rows.add(new MaterialDemand.Row(identity,0,64));
+        reply.accept(SingleplayerSession.Outcome.ok(new MaterialDemand.Page(rows,false,null,0)));
+    }
     void refreshLanguage(){
         if(scenario!=Scenario.MISSING||facts==null)return;
         // 本地样例错误随语言重发事实；游戏服务端错误仍保留原文。

@@ -63,6 +63,8 @@ public final class ArchitectDesktop {
             SceneNode body=ui.scroll(menu);
             ui.button(body,()->text.text("desktop_position"),PanelStyle.ActionStyle.PRIMARY,
                 ()->choose(DesktopInstanceExample.Scenario.CREATIVE,InstancePanel.Section.POSITION));
+            ui.button(body,()->text.text("desktop_materials"),PanelStyle.ActionStyle.STANDARD,
+                ()->choose(DesktopInstanceExample.Scenario.SURVIVAL,InstancePanel.Section.MATERIALS));
             for(DesktopInstanceExample.Scenario scenario:DesktopInstanceExample.Scenario.values()){
                 String key="desktop_"+scenario.name().toLowerCase(Locale.ROOT);
                 ui.button(body,()->text.text(key),PanelStyle.ActionStyle.STANDARD,()->choose(scenario));

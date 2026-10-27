@@ -29,6 +29,8 @@ import club.heiqi.qz_architect.core.instance.InstanceFacts;
 import club.heiqi.qz_architect.core.job.JobScheduler;
 import club.heiqi.qz_architect.core.library.BlueprintIdentity;
 import club.heiqi.qz_architect.core.library.BlueprintLibrary;
+import club.heiqi.qz_architect.core.material.MaterialDemand;
+import club.heiqi.qz_architect.core.material.MaterialDemandResolver;
 import club.heiqi.qz_architect.core.space.SpatialTransform;
 import club.heiqi.qz_architect.core.space.WorldInteraction;
 import club.heiqi.qz_architect.core.tool.SingleplayerSession;
@@ -64,6 +66,7 @@ public final class ServerRuntime implements SingleplayerSession.Backend {
     private final SingleplayerBlueprintStore store;
     private final SingleplayerSession session;
     private final CreativeRestoreService restores;
+    private final MaterialDemandService materialDemands;
     private List<InstanceFacts> instances = Collections.emptyList();
     private List<CaptureStatus> captureSnapshot = Collections.emptyList();
     private final java.util.concurrent.atomic.AtomicBoolean capturesDirty = new java.util.concurrent.atomic.AtomicBoolean();
@@ -84,6 +87,7 @@ public final class ServerRuntime implements SingleplayerSession.Backend {
         store = new SingleplayerBlueprintStore(root);
         session = new SingleplayerSession(cards, this::post, this);
         restores = new CreativeRestoreService(server, session, this::owner, executor, scheduler, snapshotBudget);
+        materialDemands = new MaterialDemandService(temporary.resolve("material-demand"), executor, this::post, () -> !closed);
         GregTechCaptureAdapter.register(adapter.registry());
         FMLCommonHandler.instance().bus().register(driver);
         executor.execute(() -> {
@@ -204,6 +208,24 @@ public final class ServerRuntime implements SingleplayerSession.Backend {
         });
     }
 
+    /** 内容贡献者经同一材料职责注册；每次替换使在途解算和缓存版本失效。 */
+    public MaterialDemandResolver materialDemandResolver() { requireReady(); return materialDemands.resolver(); }
+    @Override public void materialDemand(UUID id, String query, String cursor, Consumer<Outcome<MaterialDemand.Page>> reply) {
+        requireReady(); InstanceFacts fixed = instance(id); authorize(fixed);
+        if (fixed.contentProblem != null && !fixed.contentProblem.isEmpty())
+            throw new IllegalArgumentException("实例内容不可用：" + fixed.contentProblem);
+        materialDemands.page(library.file(fixed.content.id), fixed.content, query, cursor, result -> {
+            Outcome<MaterialDemand.Page> checked = result;
+            try {
+                requireReady(); InstanceFacts current = instance(id); authorize(current);
+                if (!fixed.content.equals(current.content)) throw new IllegalArgumentException("实例内容已变化，请刷新材料需求");
+                if (current.contentProblem != null && !current.contentProblem.isEmpty())
+                    throw new IllegalArgumentException("实例内容不可用：" + current.contentProblem);
+            } catch (IllegalArgumentException failure) { checked = Outcome.failed(failure.getMessage()); }
+            reply.accept(checked);
+        });
+    }
+
     @Override public void renameBlueprint(BlueprintIdentity content, String name, Consumer<Outcome<BlueprintIdentity>> reply) {
         requireReady();
         if(content==null || name==null || name.trim().isEmpty() || name.length()>4096)throw new IllegalArgumentException("蓝图名称为空或过长");
@@ -214,7 +236,7 @@ public final class ServerRuntime implements SingleplayerSession.Backend {
             }
             executor.execute(() -> {
             Outcome<BlueprintIdentity> result;
-            try { result=Outcome.ok(management.rename(content,fixed)); }
+            try { result=Outcome.ok(management.rename(content,fixed)); materialDemands.invalidate(content.id); }
             catch(IOException | RuntimeException error){LOG.error("蓝图重命名失败 card="+content.id,error);result=Outcome.failed("蓝图重命名失败："+error.getMessage());}
             Outcome<BlueprintIdentity> fixedResult=result;
             post(() -> {try{reply.accept(fixedResult);}finally{nextMutation();}});
@@ -230,7 +252,7 @@ public final class ServerRuntime implements SingleplayerSession.Backend {
             executor.execute(() -> {
                 Outcome<UUID> result;
                 try {
-                    management.delete(content);result=Outcome.ok(content.id);
+                    management.delete(content);materialDemands.invalidate(content.id);result=Outcome.ok(content.id);
                 }catch(IOException | RuntimeException error){LOG.error("删除蓝图失败 card="+content.id,error);result=Outcome.failed("删除蓝图失败："+error.getMessage());}
                 Outcome<UUID> fixed=result;
                 post(() -> {try{reply.accept(fixed);}finally{nextMutation();}});
@@ -431,7 +453,7 @@ public final class ServerRuntime implements SingleplayerSession.Backend {
         host();
         if (closed) return;
         closed = true; session.close(); store.close(); management.close(); messages.clear(); mutations.clear();
-        restores.close();
+        restores.close(); materialDemands.close();
         FMLCommonHandler.instance().bus().unregister(driver);
         for (CaptureJob job : jobs.values()) {
             try { job.stop(); } catch (IOException | RuntimeException e) { LOG.error("停机清理捕获失败：" + job.request.id, e); }

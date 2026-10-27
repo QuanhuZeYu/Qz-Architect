@@ -14,13 +14,17 @@ import club.heiqi.qz_architect.storage.binary.ValueCodec;
 /** 完整 PNG 边界与 CRC 校验不解码封面；本体读取通过等长段映射。 */
 public final class PngCardReader implements BodyByteSource {
     private final RandomAccessFile file;
+    private final java.util.function.BooleanSupplier active;
     private BlueprintIdentity identity;
     private String name, world;
     private UUID owner;
     private long bodyLength, bodyOffset;
     private int blockSize;
     public PngCardReader(Path path) throws IOException { this(path,true); }
-    private PngCardReader(Path path,boolean full) throws IOException {
+    public PngCardReader(Path path, java.util.function.BooleanSupplier active) throws IOException { this(path, true, active); }
+    private PngCardReader(Path path,boolean full) throws IOException { this(path, full, () -> true); }
+    private PngCardReader(Path path,boolean full,java.util.function.BooleanSupplier active) throws IOException {
+        this.active = java.util.Objects.requireNonNull(active);
         file = new RandomAccessFile(path.toFile(), "r");
         try { scan(full); } catch (IOException | RuntimeException e) { try { file.close(); } catch (IOException close) { e.addSuppressed(close); } throw e; }
     }
@@ -48,6 +52,7 @@ public final class PngCardReader implements BodyByteSource {
         long bodySeen = 0, imageBytes = 0;
         byte[] buffer = new byte[64 * 1024];
         while (!ended) {
+            checkActive();
             long position = file.getFilePointer();
             int length = file.readInt(); byte[] typeBytes = new byte[4]; file.readFully(typeBytes);
             String type = new String(typeBytes, StandardCharsets.US_ASCII);
@@ -85,6 +90,7 @@ public final class PngCardReader implements BodyByteSource {
             if(!full&&metadata==null){file.seek(Math.addExact(file.getFilePointer(),length));file.readInt();continue;}
             int used = 0;
             while (used < length) {
+                checkActive();
                 int n = Math.min(buffer.length, length - used); file.readFully(buffer, 0, n); crc.update(buffer, 0, n);
                 if (metadata != null) System.arraycopy(buffer, 0, metadata, used, n);
                 used += n;
@@ -115,7 +121,11 @@ public final class PngCardReader implements BodyByteSource {
         if (in.available() != 0 || bodyLength < 64 || bodyLength > file.length() || blockSize != PngCardWriter.BLOCK_SIZE
             || bodyOffset != file.getFilePointer()) throw new IOException("非法卡片定位头");
     }
+    private void checkActive() throws IOException {
+        if (!active.getAsBoolean() || Thread.currentThread().isInterrupted()) throw new IOException("卡片读取用途已结束");
+    }
     @Override public void readFully(long offset, byte[] target, int start, int length) throws IOException {
+        checkActive();
         if (offset < 0 || length < 0 || offset > bodyLength - length) throw new IOException("本体读取越界");
         while (length > 0) {
             long segment = offset / blockSize; int local = (int) (offset % blockSize);

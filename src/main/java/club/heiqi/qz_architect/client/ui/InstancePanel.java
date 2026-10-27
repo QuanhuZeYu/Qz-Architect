@@ -21,10 +21,13 @@ import club.heiqi.uilib.ui.scene.runtime.NodeBinding;
 
 /** 游戏和桌面共用实例工作面；业务作业独立于页面，确认和返回由正式 scene 层处理。 */
 final class InstancePanel implements AutoCloseable {
-    enum Section { BUILD, POSITION, MANAGE }
+    enum Section { BUILD, MATERIALS, POSITION, MANAGE }
     private final ScenePageContext page;
     private final PanelStyle ui;
     private final InstanceInteraction model;
+    private final MaterialDemandModel materials;
+    private final InstancePort port;
+    private final Signal<Section> selected;
     private final PanelText text;
     private final Runnable onLeave;
     private final SceneNode root;
@@ -34,9 +37,10 @@ final class InstancePanel implements AutoCloseable {
         this(page,port,instance,text,onLeave,Section.BUILD);
     }
     InstancePanel(ScenePageContext page,InstancePort port,UUID instance,PanelText text,Runnable onLeave,Section initial){
-        this.page=page;this.text=text;this.onLeave=onLeave;
+        this.page=page;this.text=text;this.onLeave=onLeave;this.port=port;
         ui=new PanelStyle(page,text);model=new InstanceInteraction(page,port,instance,text);
-        Owner owner=page.scope().child();Signal<Section> selected=page.domain().signal(initial);
+        materials=new MaterialDemandModel(page,model,port);
+        Owner owner=page.scope().child();selected=page.domain().signal(initial);
         SceneNode panel=PanelStyle.full(PanelStyle.column());ui.surface(panel);
         ui.header(panel,"interaction","interaction_hint",this::leave);
         SceneNode identity=PanelStyle.column().padding(12);panel.add(identity);
@@ -44,9 +48,10 @@ final class InstancePanel implements AutoCloseable {
             f.transform.anchor(Axis.X),f.transform.anchor(Axis.Y),f.transform.anchor(Axis.Z),f.sizeX,f.sizeY,f.sizeZ);},true);
         panel.add(SceneTabs.create(page,()->Arrays.asList(
             new SceneTabs.Tab<>(Section.BUILD,()->text.text("tab_build"),this::build),
+            new SceneTabs.Tab<>(Section.MATERIALS,()->text.text("tab_materials"),()->MaterialDemandView.create(page,ui,text,materials,port)),
             new SceneTabs.Tab<>(Section.POSITION,()->text.text("tab_position"),this::position),
             new SceneTabs.Tab<>(Section.MANAGE,()->text.text("tab_manage"),this::manage)),selected,
-            next->{if(!closed&&!closing&&!model.confirming())selected.set(next);},
+            next->{if(!closed&&!closing&&!model.confirming()){selected.set(next);materials.poll(next==Section.MATERIALS);}},
             new SceneTabs.Options().variant(SceneTabs.Variant.SEGMENTED)).node().padding(12));
         footer(panel);
         root=SceneLayouts.overlay().own(owner).add(PanelStyle.frame(page,panel,true,94,60,44));
@@ -77,8 +82,7 @@ final class InstancePanel implements AutoCloseable {
         SceneNode container=PanelStyle.full(PanelStyle.column()),body=ui.scroll(container);
         body.padding(0);
         body.add(new PositionEditor(page,ui,model,text).node);
-        SceneNode grab=ui.section(body,"position_grab","position_hint");
-        button(ui.actions(grab),"position_grab",PanelStyle.ActionStyle.STANDARD,model::canGrab,model::grab);
+        button(ui.actions(body),"position_grab",PanelStyle.ActionStyle.STANDARD,model::canGrab,model::grab);
         return container;
     }
     private SceneNode manage(){
@@ -146,7 +150,7 @@ final class InstancePanel implements AutoCloseable {
         });
         return node.bind(NodeBinding.value(()->!closed&&!closing&&enabled.getAsBoolean(),SceneNode::enabled));
     }
-    void poll(){if(closed||closing)return;if(!model.current()){leave();return;}model.poll();}
-    private void leave(){if(closed||closing)return;closing=true;model.close();onLeave.run();}
-    @Override public void close(){if(closed)return;closed=true;model.close();}
+    void poll(){if(closed||closing)return;if(!model.current()){leave();return;}model.poll();materials.poll(selected.get()==Section.MATERIALS);}
+    private void leave(){if(closed||closing)return;closing=true;materials.close();model.close();onLeave.run();}
+    @Override public void close(){if(closed)return;closed=true;materials.close();model.close();}
 }

@@ -10,6 +10,23 @@ import club.heiqi.qz_architect.storage.binary.BodyReader;
 /** 发布边界完整检查哈希和结构；业务契约未知不作为损坏。 */
 public final class CardValidator {
     private CardValidator() {}
+    /** 在同一已验证文件句柄上继续后台解算，避免再次完整扫描 PNG 或读入全内容。 */
+    public static BodyReader open(Path path, BlueprintIdentity expected, java.util.function.BooleanSupplier active) throws IOException {
+        PngCardReader card = new PngCardReader(path, active);
+        try {
+            if (!card.identity().equals(expected)) throw new IOException("蓝图 UUID 或本体哈希已变化");
+            MessageDigest digest = PngCardWriter.sha256(); byte[] bytes = new byte[64 * 1024];
+            for (long offset = 0; offset < card.length();) {
+                int n = (int) Math.min(bytes.length, card.length() - offset);
+                card.readFully(offset, bytes, 0, n); digest.update(bytes, 0, n); offset += n;
+            }
+            if (!Arrays.equals(digest.digest(), expected.hash())) throw new IOException("本体 SHA-256 不匹配");
+            BodyReader body = new BodyReader(card, 0, active); body.validate(); return body;
+        } catch (IOException | RuntimeException failure) {
+            try { card.close(); } catch (IOException close) { failure.addSuppressed(close); }
+            throw failure;
+        }
+    }
     public static BlueprintIdentity validate(Path path) throws IOException {
         try (PngCardReader card = new PngCardReader(path)) {
             MessageDigest digest = PngCardWriter.sha256(); byte[] bytes = new byte[64 * 1024];

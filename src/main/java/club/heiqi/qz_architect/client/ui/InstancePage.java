@@ -1,6 +1,18 @@
 package club.heiqi.qz_architect.client.ui;
 
 import java.util.UUID;
+import club.heiqi.qz_architect.core.material.MaterialDemand;
+import club.heiqi.uilib.host.client.image.MinecraftImageServices;
+import club.heiqi.uilib.host.client.image.MinecraftItemSource;
+import club.heiqi.uilib.ui.reactive.Owner;
+import club.heiqi.uilib.ui.reactive.ReadableSignal;
+import club.heiqi.uilib.ui.scene.control.SceneImage;
+import club.heiqi.uilib.ui.scene.image.ImageSource;
+import club.heiqi.uilib.ui.scene.image.ImageOptions;
+import club.heiqi.uilib.ui.scene.layout.Size;
+import club.heiqi.uilib.ui.scene.node.SceneNode;
+import net.minecraft.item.Item;
+import net.minecraft.item.ItemStack;
 import club.heiqi.qz_architect.client.ClientRuntime;
 import club.heiqi.qz_architect.core.tool.SingleplayerSession;
 import club.heiqi.uilib.ui.host.minecraft.MinecraftSceneScreen;
@@ -72,6 +84,27 @@ final class InstancePage {
         }
         @Override public boolean creative(){return player.capabilities.isCreativeMode;}
         @Override public void post(Runnable action){client.post(action);}
+        @Override public String materialName(MaterialDemand.Row material){
+            ToolText.track();ItemStack stack=materialStack(material);
+            return stack==null?material.identity:stack.getDisplayName();
+        }
+        private ItemStack materialStack(MaterialDemand.Row material){
+            Object item=Item.itemRegistry.getObject(material.identity);
+            return item instanceof Item&&material.identity.equals(Item.itemRegistry.getNameForObject(item))
+                ?new ItemStack((Item)item,1,material.damage):null;
+        }
+        @Override public SceneNode materialIcon(ScenePageContext page,
+                ReadableSignal<MaterialDemand.Row> material){
+            Owner owner=page.scope().child();
+            ReadableSignal<ImageSource> source=page.domain().computed(owner,()->{
+                ToolText.track();ItemStack stack=materialStack(material.get());
+                return stack==null?ImageSource.parse("item:"+material.get().identity,null)
+                    :new MinecraftItemSource(stack);
+            });
+            return SceneImage.create(page,
+                MinecraftImageServices.shared().images(),source,
+                ()->ImageOptions.defaults().size(Size.fixed(PanelStyle.em(page)*3),Size.fixed(PanelStyle.em(page)*3)).tooltip(true).alt(materialName(material.get()))).own(owner);
+        }
         @Override public HorizontalFacing forward(){return forward;}
         @Override public boolean canGrab(){return current()&&client.toolController().canGrab();}
         @Override public void grab(UUID instance,java.util.function.Consumer<String> failure){

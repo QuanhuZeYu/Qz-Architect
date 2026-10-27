@@ -1,6 +1,10 @@
 package club.heiqi.qz_architect.client.ui;
 
 import club.heiqi.qz_architect.core.tool.SingleplayerSession;
+import club.heiqi.qz_architect.core.material.MaterialDemand;
+import club.heiqi.uilib.ui.reactive.ReadableSignal;
+import club.heiqi.uilib.ui.scene.host.ScenePageContext;
+import club.heiqi.uilib.ui.scene.node.SceneNode;
 
 /** 一次点选所捕获的宿主身份与调度；实例事实和命令仍由正式会话承担。 */
 interface InstancePort {
@@ -8,6 +12,8 @@ interface InstancePort {
     int dimension();
     boolean current();
     boolean creative();
+    String materialName(MaterialDemand.Row material);
+    SceneNode materialIcon(ScenePageContext page,ReadableSignal<MaterialDemand.Row> material);
     void post(Runnable action);
     default HorizontalFacing forward(){return HorizontalFacing.NORTH;}
     default boolean canGrab(){return false;}

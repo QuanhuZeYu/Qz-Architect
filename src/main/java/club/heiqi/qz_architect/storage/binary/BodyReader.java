@@ -15,14 +15,19 @@ import club.heiqi.qz_architect.storage.png.BodyByteSource;
 /** 目录驻留磁盘；空间查询二分定位页，解压单片段。一个 reader 由单个读取者使用。 */
 public final class BodyReader implements ContentReader {
     private final BodyByteSource source;
+    private final int cacheLimit;
+    private final java.util.function.BooleanSupplier active;
     private final int headerSize;
     private final long sx, sy, sz, recordCount, recordIndex, pageCount, pageIndex;
     private final long attachmentCount, attachmentHeads, attachmentRows, entityCount, entityHeads, entityRows, entityBucketSize;
     private final Map<Long, ContentRecord> cache = new LinkedHashMap<Long, ContentRecord>(256, 0.75f, true) {
-        @Override protected boolean removeEldestEntry(Map.Entry<Long, ContentRecord> entry) { return size() > 256; }
+        @Override protected boolean removeEldestEntry(Map.Entry<Long, ContentRecord> entry) { return size() > cacheLimit; }
     };
-    public BodyReader(BodyByteSource source) throws IOException {
-        this.source = source;
+    public BodyReader(BodyByteSource source) throws IOException { this(source, 256, () -> true); }
+    /** 全内容后台处理可关闭语义正文缓存，并在每次索引/片段读取前检查用途是否失效。 */
+    public BodyReader(BodyByteSource source, int cacheLimit, java.util.function.BooleanSupplier active) throws IOException {
+        if (cacheLimit < 0 || cacheLimit > 256) throw new IllegalArgumentException("内容缓存数量无效");
+        this.source = source; this.cacheLimit = cacheLimit; this.active = java.util.Objects.requireNonNull(active);
         DataInputStream layout = input(0, 8); int magic = layout.readInt();
         if ((magic != BodyWriter.MAGIC && magic != BodyWriter.LEGACY_MAGIC) || layout.readInt() != BodyWriter.PAGE_SIZE)
             throw new IOException("不支持的本体布局");
@@ -58,6 +63,7 @@ public final class BodyReader implements ContentReader {
     public long recordCount() { return recordCount; }
     public long pageCount() { return pageCount; }
     private DataInputStream input(long offset, int length) throws IOException {
+        if (!active.getAsBoolean() || Thread.currentThread().isInterrupted()) throw new IOException("内容读取用途已结束");
         if (offset < 0 || length < 0 || offset > source.length() - length) throw new IOException("本体读取越界");
         byte[] bytes = new byte[length]; source.readFully(offset, bytes, 0, length);
         return new DataInputStream(new ByteArrayInputStream(bytes));
@@ -109,7 +115,7 @@ public final class BodyReader implements ContentReader {
         try { found = new ContentRecord(ref, contract, ValueCodec.read(data)); }
         catch (IllegalArgumentException e) { throw new IOException("非法内容记录", e); }
         if (ref.id != id || data.available() != 0) throw new IOException("记录索引或正文结尾错误");
-        if (found.ref.partition.equals(ContentRecord.ENTRY)) cache.put(id, found);
+        if (cacheLimit != 0 && found.ref.partition.equals(ContentRecord.ENTRY)) cache.put(id, found);
         return found;
     }
     @Override public ContentRecord record(RecordRef ref) throws IOException {
@@ -163,6 +169,17 @@ public final class BodyReader implements ContentReader {
             if (next < 0 || next >= link) throw new IOException("稀疏桶链不收敛");
             if (rx == x && ry == y && rz == z) receiver.accept(record(new RecordRef(partition, id)));
             link=next;
+        }
+    }
+    /** 顺序枚举实际存储的附加项和实体，各记录一次；不按格位反复扫描稀疏桶。 */
+    public void readExtras(RecordConsumer receiver) throws IOException {
+        readExtraRows(attachmentRows, attachmentCount, ContentRecord.ANNEX, receiver);
+        readExtraRows(entityRows, entityCount, ContentRecord.ENTITY, receiver);
+    }
+    private void readExtraRows(long rows, long count, String partition, RecordConsumer receiver) throws IOException {
+        for (long ordinal = 0; ordinal < count; ordinal++) {
+            DataInputStream row = input(rows + ordinal * BodyWriter.SPATIAL_ROW_SIZE + 32, 8);
+            receiver.accept(record(new RecordRef(partition, row.readLong())));
         }
     }
     private Page page(long ordinal) throws IOException {
@@ -302,7 +319,8 @@ public final class BodyReader implements ContentReader {
             Page page=find(p[0]/BodyWriter.PAGE_SIZE,p[1]/BodyWriter.PAGE_SIZE,p[2]/BodyWriter.PAGE_SIZE);
             int ny=(int)Math.min(BodyWriter.PAGE_SIZE,sy-page.y*BodyWriter.PAGE_SIZE),nz=(int)Math.min(BodyWriter.PAGE_SIZE,sz-page.z*BodyWriter.PAGE_SIZE);
             int local=(int)(((p[0]%BodyWriter.PAGE_SIZE)*ny+p[1]%BodyWriter.PAGE_SIZE)*nz+p[2]%BodyWriter.PAGE_SIZE);
-            if (!cells(page)[local].equals(group.ref)) throw new IOException("组合实际组成与格位归属不一致");
+            // 此处只核对成员反向归属；完整页验证随后统一解析，避免每个成员递归重解整页组合。
+            if (!cells(page,false)[local].equals(group.ref)) throw new IOException("组合实际组成与格位归属不一致");
         }
     }
     private void validateSpatial(long heads, long rows, long count, String partition) throws IOException {
