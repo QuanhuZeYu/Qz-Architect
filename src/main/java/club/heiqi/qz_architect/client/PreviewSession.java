@@ -60,7 +60,10 @@ public final class PreviewSession {
         PreviewPart.Key key=new PreviewPart.Key(x,y,z);if(value?completed.add(key):completed.remove(key))completionRevision++;
     }
     void invalidate(){generation++;for(PreviewBackend.Mesh mesh:meshes.values())mesh.close();meshes.clear();nextX=nextY=nextZ=0;}
-    public double distanceSquared(double x,double y,double z){return distanceSquared(transform,sx,sy,sz,x,y,z);}
+    final PreviewBounds bounds=new PreviewBounds();
+    public double distanceSquared(double x,double y,double z){
+        if(transform==null)return 0;bounds.update(transform,sx,sy,sz);return bounds.distanceSquared(x,y,z);
+    }
     static double distanceSquared(SpatialTransform transform,long sx,long sy,long sz,double x,double y,double z){
         if(transform==null)return 0;
         double[] min={Double.POSITIVE_INFINITY,Double.POSITIVE_INFINITY,Double.POSITIVE_INFINITY};

@@ -27,16 +27,22 @@ public final class PreviewBackend {
         {0,0,1,0,1,1,0,1,0,0,0,0},
         {1,0,0,1,1,0,1,1,1,1,0,1}};
     public Builder begin(PreviewPart part,PreviewSession session){return new Builder(part,session);}
-    /** 客户端每cell让出；单cell材质解析不可抢占，预算是协作式截止而不是硬实时。 */
+    /** 客户端每 cell、占位格或合并矩形让出；单 cell 材质解析不可抢占，预算是协作式截止。 */
     public final class Builder {
         private final PreviewPart part;
         private final PreviewSession session;
+        private final boolean terrain;
         private final List<Face> faces=new ArrayList<>();
+        // 几何合并不能丢掉内部占位格；交互拾取仍按全部实际格位判断，不从代表面反推。
+        private final java.util.Set<PreviewPart.Key> cells=new java.util.LinkedHashSet<>();
+        private PreviewPlaceholderMesh placeholders;
         private final Map<String,String> reasons=new LinkedHashMap<>();
         private int cursor,entityCursor;
         private PreviewSection section;
         private boolean ready;
-        private Builder(PreviewPart part,PreviewSession session){this.part=part;this.session=session;}
+        private Builder(PreviewPart part,PreviewSession session){
+            this.part=part;this.session=session;terrain=session.mode==PreviewSession.Mode.TERRAIN;
+        }
         public boolean advance(long deadlineNanos){
             if(ready)return true;
             while(cursor<part.cells.size()){
@@ -47,13 +53,17 @@ public final class PreviewBackend {
                 if(System.nanoTime()>=deadlineNanos)return false;
                 entity(part.entities.get(entityCursor++));
             }
+            if(placeholders!=null){
+                if(!placeholders.advance(faces,deadlineNanos))return false;
+                placeholders=null;
+            }
             if(section==null){if(System.nanoTime()>=deadlineNanos)return false;section=new PreviewSection(part.key,faces);}
             ready=section.build(deadlineNanos);return ready;
         }
         public Mesh finish(){
             if(!ready)throw new IllegalStateException("局部外观尚未完成");
             if(part.entityReason!=null)reasons.put("entity-limit",part.entityReason);
-            return new Mesh(faces,reasons,section);
+            return new Mesh(faces,reasons,section,cells);
         }
         private void entity(PreviewPart.EntityMark entity){
             String key=entity.droppedItem?(entity.item==null?"item-unknown":"minecraft:item"):"entity-unknown";
@@ -66,7 +76,7 @@ public final class PreviewBackend {
             String problem=part.appearanceProblems.get(key);
             club.heiqi.qz_architect.client.appearance.AppearanceMesh model=null;
             if(problem==null)try{
-                model=appearance.compile(part,cell,session.mode==PreviewSession.Mode.TERRAIN);
+                model=appearance.compile(part,cell,terrain);
             }catch(RuntimeException|LinkageError error){
                 // 外观提供者失败必须暴露上下文，同时隔离单格，不能停止整个蓝图。
                 org.apache.logging.log4j.LogManager.getLogger("Qz-Architect").error(
@@ -75,6 +85,12 @@ public final class PreviewBackend {
             }
             if(model==null){
                 reasons.put(cell.record.contract,problem==null?"尚无该内容状态的外观解释":problem);
+                cells.add(key);
+                if(terrain){
+                    if(placeholders==null)placeholders=new PreviewPlaceholderMesh(part.key,VERTICES);
+                    placeholders.add(key);return;
+                }
+                // BLOCKS 保留逐格六面，完成过滤后才能正确显露相邻格的洞壁。
                 for(int side=0;side<6;side++){
                     double[] vertices=new double[12];
                     for(int i=0;i<4;i++){
@@ -86,6 +102,7 @@ public final class PreviewBackend {
                 }
                 return;
             }
+            if(model.getVertexCount()>0)cells.add(key);
             for(int first=0;first<model.getVertexCount();first+=4){
                 double[] vertices=new double[12];float[] uv=new float[8],colors=new float[16];
                 for(int i=0;i<4;i++){
@@ -99,63 +116,89 @@ public final class PreviewBackend {
             }
         }
     }
-    private long renderNanos,maxRenderNanos;
-    private int drawCalls,orderCursor,uploadCursor;
-    public String inspect(){return "分区draw="+drawCalls+"，本帧绘制ns="+renderNanos+"，最长绘制ns="+maxRenderNanos;}
+    private final PreviewFrustum frustum=new PreviewFrustum();
+    private final Runnable sceneDraw=this::drawScene,sectionDraw=this::drawSections;
+    private Collection<PreviewSession> renderingSessions;
+    private double cameraX,cameraY,cameraZ;
+    private long renderBudget,renderNanos,maxRenderNanos,candidateFaces;
+    private int drawCalls,orderCursor,uploadCursor,totalSections,culledSections;
+    public String inspect(){return "分区draw="+drawCalls+"，可见分区="+(totalSections-culledSections)+"/"+totalSections
+        +"，视锥剔除="+culledSections+"，视锥内候选面="+candidateFaces+"，本帧绘制ns="+renderNanos+"，最长绘制ns="+maxRenderNanos;}
     void close(){batch.close();}
     public void render(Collection<PreviewSession> sessions,double cx,double cy,double cz,long budgetNanos){
-        long start=System.nanoTime();drawCalls=0;
-        commands.clear();
+        long start=System.nanoTime();drawCalls=totalSections=culledSections=0;candidateFaces=0;
+        renderingSessions=sessions;cameraX=cx;cameraY=cy;cameraZ=cz;renderBudget=budgetNanos;commands.clear();
         try{
-        for(PreviewSession s:sessions)if(s.active&&s.transform!=null&&s.opacity>0){
-            for(Mesh mesh:s.meshes.values()){
-                mesh.section.prepare(s,cx,cy,cz);
-                commands.add(mesh);
-            }
-        }
-        long orderDeadline=System.nanoTime()+budgetNanos/2;
-        for(int count=0;count<commands.size()&&System.nanoTime()<orderDeadline;count++){
-            if(orderCursor>=commands.size())orderCursor=0;
-            Mesh mesh=commands.get(orderCursor++);mesh.section.advanceOrder(orderDeadline);
-        }
-        for(Mesh mesh:commands)drawCommands.add(mesh);
-        drawCommands.sort((a,b)->Double.compare(b.section.distance,a.section.distance));
-        state.run(()->{
-            GL11.glMatrixMode(GL11.GL_MODELVIEW);GL11.glPushMatrix();
-            try{
-                // 世界绘制事件已有相机旋转矩阵；各分区矩阵只叠加相机相对平移及实例基底。
-                GL13.glActiveTexture(GL13.GL_TEXTURE0);
-                GL11.glEnable(GL11.GL_DEPTH_TEST);GL11.glDepthFunc(GL11.GL_LEQUAL);GL11.glDepthMask(false);
-                GL11.glEnable(GL11.GL_BLEND);GL14.glBlendEquation(GL14.GL_FUNC_ADD);
-                GL14.glBlendFuncSeparate(GL11.GL_SRC_ALPHA,GL11.GL_ONE_MINUS_SRC_ALPHA,GL11.GL_ONE,GL11.GL_ONE_MINUS_SRC_ALPHA);
-                GL11.glDisable(GL11.GL_LIGHTING);GL11.glEnable(GL11.GL_CULL_FACE);
-                GL11.glCullFace(GL11.GL_BACK);GL11.glFrontFace(GL11.GL_CCW);
-                GL11.glEnable(GL11.GL_ALPHA_TEST);GL11.glAlphaFunc(GL11.GL_GREATER,0);
-                // 只取得平台注册纹理；几何绘制始终由自身backend执行。
-                Minecraft.getMinecraft().getTextureManager().bindTexture(TextureMap.locationBlocksTexture);
-                // 投影与已建造表面共面；仅将填充片元深度向相机偏移，保留世界遮挡与原始几何。
-                GL11.glEnable(GL11.GL_POLYGON_OFFSET_FILL);GL11.glPolygonOffset(-1f,-1f);
-                if(!commands.isEmpty())batch.run(()->{
-                    long uploadDeadline=System.nanoTime()+budgetNanos/2;
-                    for(int count=0;count<commands.size()&&System.nanoTime()<uploadDeadline;count++){
-                        if(uploadCursor>=commands.size())uploadCursor=0;commands.get(uploadCursor++).section.upload(uploadDeadline);
-                    }
-                    for(Mesh mesh:drawCommands)if(batch.draw(mesh.section))drawCalls++;
-                });
-                GL20.glUseProgram(0);
-                GL11.glDisable(GL11.GL_POLYGON_OFFSET_FILL);
-                GL11.glDisable(GL11.GL_TEXTURE_2D);
-                for(PreviewSession s:sessions)if(s.active&&s.transform!=null&&s.opacity>0){
-                    GL11.glColor4f(.3f,.8f,1,s.opacity);
-                    GL11.glBegin(GL11.GL_LINES);try{for(int axis=0;axis<3;axis++)for(int bits=0;bits<4;bits++){
-                        double[] a={0,0,0};int j=0;for(int k=0;k<3;k++)if(k!=axis){a[k]=((bits>>j++)&1)==0?0:(k==0?s.sx:k==1?s.sy:s.sz);}
-                        for(int endpoint=0;endpoint<2;endpoint++){a[axis]=endpoint==0?0:(axis==0?s.sx:axis==1?s.sy:s.sz);
-                            double[] p=s.transform.point(a[0],a[1],a[2]);GL11.glVertex3d(p[0]-cx,p[1]-cy,p[2]-cz);}
-                    }}finally{GL11.glEnd();}
+            frustum.capture();
+            for(PreviewSession s:sessions)if(s.active&&s.transform!=null&&s.opacity>0){
+                for(Mesh mesh:s.meshes.values()){
+                    totalSections++;mesh.section.prepare(s,cx,cy,cz);
+                    // 不可见分区不排序、不上传、不提交GPU，转回视野时继续原有有界推进。
+                    if(!mesh.section.visible(frustum,cx,cy,cz)){culledSections++;continue;}
+                    candidateFaces+=mesh.section.faceCount();commands.add(mesh);
                 }
-            }finally{GL11.glPopMatrix();}
-        });
-        }finally{commands.clear();drawCommands.clear();renderNanos=System.nanoTime()-start;maxRenderNanos=Math.max(maxRenderNanos,renderNanos);}
+            }
+            long orderDeadline=System.nanoTime()+budgetNanos/2;
+            for(int count=0;count<commands.size()&&System.nanoTime()<orderDeadline;count++){
+                if(orderCursor>=commands.size())orderCursor=0;
+                commands.get(orderCursor++).section.advanceOrder(orderDeadline);
+            }
+            for(int index=0;index<commands.size();index++)drawCommands.add(commands.get(index));
+            sortCommands();state.run(sceneDraw);
+        }finally{
+            renderingSessions=null;commands.clear();drawCommands.clear();renderNanos=System.nanoTime()-start;maxRenderNanos=Math.max(maxRenderNanos,renderNanos);
+        }
+    }
+    /** 原地最小堆输出远到近顺序，避免每帧TimSort临时数组。 */
+    private void sortCommands(){
+        int size=drawCommands.size();for(int i=size/2-1;i>=0;i--)siftCommands(i,size);
+        for(int end=size-1;end>0;end--){Mesh first=drawCommands.get(0);drawCommands.set(0,drawCommands.get(end));drawCommands.set(end,first);siftCommands(0,end);}
+    }
+    private void siftCommands(int root,int size){
+        Mesh value=drawCommands.get(root);
+        while(root<size/2){
+            int child=root*2+1;
+            if(child+1<size&&drawCommands.get(child+1).section.distance<drawCommands.get(child).section.distance)child++;
+            if(value.section.distance<=drawCommands.get(child).section.distance)break;
+            drawCommands.set(root,drawCommands.get(child));root=child;
+        }
+        drawCommands.set(root,value);
+    }
+    private void drawScene(){
+        GL11.glMatrixMode(GL11.GL_MODELVIEW);GL11.glPushMatrix();
+        try{
+            GL13.glActiveTexture(GL13.GL_TEXTURE0);
+            GL11.glEnable(GL11.GL_DEPTH_TEST);GL11.glDepthFunc(GL11.GL_LEQUAL);GL11.glDepthMask(false);
+            GL11.glEnable(GL11.GL_BLEND);GL14.glBlendEquation(GL14.GL_FUNC_ADD);
+            GL14.glBlendFuncSeparate(GL11.GL_SRC_ALPHA,GL11.GL_ONE_MINUS_SRC_ALPHA,GL11.GL_ONE,GL11.GL_ONE_MINUS_SRC_ALPHA);
+            GL11.glDisable(GL11.GL_LIGHTING);GL11.glEnable(GL11.GL_CULL_FACE);
+            GL11.glCullFace(GL11.GL_BACK);GL11.glFrontFace(GL11.GL_CCW);
+            GL11.glEnable(GL11.GL_ALPHA_TEST);GL11.glAlphaFunc(GL11.GL_GREATER,0);
+            Minecraft.getMinecraft().getTextureManager().bindTexture(TextureMap.locationBlocksTexture);
+            // 投影共面偏移只影响片元深度，保持世界遮挡。
+            GL11.glEnable(GL11.GL_POLYGON_OFFSET_FILL);GL11.glPolygonOffset(-1f,-1f);
+            if(!commands.isEmpty())batch.run(sectionDraw);
+            GL20.glUseProgram(0);GL11.glDisable(GL11.GL_POLYGON_OFFSET_FILL);GL11.glDisable(GL11.GL_TEXTURE_2D);
+            for(PreviewSession s:renderingSessions)if(s.active&&s.transform!=null&&s.opacity>0){
+                s.bounds.update(s.transform,s.sx,s.sy,s.sz);GL11.glColor4f(.3f,.8f,1,s.opacity);
+                GL11.glBegin(GL11.GL_LINES);
+                try{
+                    for(int axis=0;axis<3;axis++)for(int corner=0;corner<8;corner++)if((corner&(1<<axis))==0){
+                        boundVertex(s.bounds,corner);boundVertex(s.bounds,corner|(1<<axis));
+                    }
+                }finally{GL11.glEnd();}
+            }
+        }finally{GL11.glPopMatrix();}
+    }
+    private void drawSections(){
+        long deadline=System.nanoTime()+renderBudget/2;
+        for(int count=0;count<commands.size()&&System.nanoTime()<deadline;count++){
+            if(uploadCursor>=commands.size())uploadCursor=0;commands.get(uploadCursor++).section.upload(deadline);
+        }
+        for(Mesh mesh:drawCommands)if(batch.draw(mesh.section))drawCalls++;
+    }
+    private void boundVertex(PreviewBounds bounds,int corner){
+        GL11.glVertex3d(bounds.coordinate(corner,0)-cameraX,bounds.coordinate(corner,1)-cameraY,bounds.coordinate(corner,2)-cameraZ);
     }
     private final CaptureSelectionRenderer captureSelection=new CaptureSelectionRenderer();
     /** 准备阶段仅更新 CPU 几何，UI/tick 不触发 GL。 */
@@ -190,9 +233,9 @@ public final class PreviewBackend {
         final List<Face> faces;public final Map<String,String> reasons;
         final java.util.Set<PreviewPart.Key> cells;
         final PreviewSection section;
-        Mesh(List<Face> faces,Map<String,String> reasons,PreviewSection section){
+        Mesh(List<Face> faces,Map<String,String> reasons,PreviewSection section,java.util.Set<PreviewPart.Key> cells){
             this.faces=faces;this.reasons=Collections.unmodifiableMap(reasons);
-            this.section=section;cells=section.cells;
+            this.section=section;this.cells=Collections.unmodifiableSet(cells);
         }
         void close(){section.close();}
     }

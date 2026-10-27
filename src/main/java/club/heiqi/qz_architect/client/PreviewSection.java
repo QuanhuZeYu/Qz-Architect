@@ -16,9 +16,11 @@ final class PreviewSection {
     private final IntBuffer indices;
     private OrderedFace[] order,scratch;
     private final List<PreviewBackend.Face> faces;
-    final java.util.Set<PreviewPart.Key> cells=new java.util.LinkedHashSet<>();
     private int buildCursor,phase,cursor,width,left,mid,end,i,j,k,pendingCount;
     private double lx,ly,lz,sortX,sortY,sortZ;
+    private final double[] minimum={Double.POSITIVE_INFINITY,Double.POSITIVE_INFINITY,Double.POSITIVE_INFINITY};
+    private final double[] maximum={Double.NEGATIVE_INFINITY,Double.NEGATIVE_INFINITY,Double.NEGATIVE_INFINITY};
+    private final double[] worldMinimum=new double[3],worldMaximum=new double[3];
     private final FloatBuffer matrix=BufferUtils.createFloatBuffer(16);
     private SpatialTransform transform;
     private PreviewSession session;
@@ -41,13 +43,16 @@ final class PreviewSection {
         while(buildCursor<faces.size()){
             if(System.nanoTime()>=deadline)return false;
             PreviewBackend.Face face=faces.get(buildCursor);
-            if(face.cell!=null)cells.add(face.cell);
             order[buildCursor]=new OrderedFace(face,buildCursor);buildCursor++;
             for(int i=0;i<4;i++){
                 vertices.put(face.placeholder?0:face.uv[i*2]).put(face.placeholder?0:face.uv[i*2+1]).put(face.placeholder?1:0);
                 if(face.placeholder)vertices.put(1).put(.15f).put(.7f).put(1);
                 else for(int c=0;c<4;c++)vertices.put(face.colors[i*4+c]);
-                vertices.put((float)(face.vertices[i*3]-ox)).put((float)(face.vertices[i*3+1]-oy)).put((float)(face.vertices[i*3+2]-oz));
+                double x=face.vertices[i*3]-ox,y=face.vertices[i*3+1]-oy,z=face.vertices[i*3+2]-oz;
+                minimum[0]=Math.min(minimum[0],x);maximum[0]=Math.max(maximum[0],x);
+                minimum[1]=Math.min(minimum[1],y);maximum[1]=Math.max(maximum[1],y);
+                minimum[2]=Math.min(minimum[2],z);maximum[2]=Math.max(maximum[2],z);
+                vertices.put((float)x).put((float)y).put((float)z);
             }
         }
         vertices.flip();return true;
@@ -68,6 +73,11 @@ final class PreviewSection {
             for(int column=0;column<4;column++)for(int row=0;row<4;row++)
                 matrix.put(column<3&&row<3&&Math.abs(basis[row])-1==column?(basis[row]<0?-1:1):column==3&&row==3?1:0);
             matrix.flip();
+            for(int row=0;row<3;row++){
+                int axis=Math.abs(basis[row])-1;double originValue=row==0?wx:row==1?wy:wz;
+                worldMinimum[row]=originValue+(basis[row]<0?-maximum[axis]:minimum[axis]);
+                worldMaximum[row]=originValue+(basis[row]<0?-minimum[axis]:maximum[axis]);
+            }
         }
         double dx=cx-wx,dy=cy-wy,dz=cz-wz;
         lx=local(0,dx,dy,dz)+ox;ly=local(1,dx,dy,dz)+oy;lz=local(2,dx,dy,dz)+oz;
@@ -77,6 +87,11 @@ final class PreviewSection {
         opacity=session.opacity;
         matrix.put(12,(float)(wx-cx));matrix.put(13,(float)(wy-cy));matrix.put(14,(float)(wz-cz));
     }
+    boolean visible(PreviewFrustum frustum,double cx,double cy,double cz){
+        return !faces.isEmpty()&&frustum.intersects(worldMinimum[0]-cx,worldMinimum[1]-cy,worldMinimum[2]-cz,
+            worldMaximum[0]-cx,worldMaximum[1]-cy,worldMaximum[2]-cz);
+    }
+    int faceCount(){return faces.size();}
     /** 重排只修改候选索引；预算耗尽时保留 GPU 上的上一份有效顺序。 */
     void advanceOrder(long deadline){
         if(indicesDirty)return;

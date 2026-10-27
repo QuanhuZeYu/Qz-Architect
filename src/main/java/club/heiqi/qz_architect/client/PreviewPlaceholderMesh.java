@@ -1,0 +1,73 @@
+package club.heiqi.qz_architect.client;
+
+import java.util.List;
+
+/** 仅合并已经由外观解释确认的占位格；不从 contract 或 halo 推断支持情况。 */
+final class PreviewPlaceholderMesh {
+    private static final int EDGE=PreviewPart.EDGE,PLANE=EDGE*EDGE,VOLUME=PLANE*EDGE;
+    private final long ox,oy,oz;
+    private final int[][] corners;
+    private final boolean[] occupied=new boolean[VOLUME];
+    // 每个方向按法向切片，再按 v/u 排列；相邻分区未实际解释，边界面保守保留。
+    private final boolean[][] masks=new boolean[6][VOLUME];
+    private int maskCursor,side,cursor;
+
+    PreviewPlaceholderMesh(PreviewPart.Key part,int[][] corners){
+        ox=part.x*EDGE;oy=part.y*EDGE;oz=part.z*EDGE;this.corners=corners;
+    }
+
+    void add(PreviewPart.Key cell){
+        int x=(int)(cell.x-ox),y=(int)(cell.y-oy),z=(int)(cell.z-oz);
+        occupied[index(x,y,z)]=true;
+    }
+
+    /** 每步只处理一格的六邻面或一个至多 16×16 的矩形；游标跨预算保留。 */
+    boolean advance(List<PreviewBackend.Face> faces,long deadline){
+        while(maskCursor<VOLUME){
+            if(System.nanoTime()>=deadline)return false;
+            int at=maskCursor++;
+            if(!occupied[at])continue;
+            int x=at%EDGE,z=at/EDGE%EDGE,y=at/PLANE;
+            if(y==0||!occupied[index(x,y-1,z)])masks[0][y*PLANE+z*EDGE+x]=true;
+            if(y==EDGE-1||!occupied[index(x,y+1,z)])masks[1][y*PLANE+z*EDGE+x]=true;
+            if(z==0||!occupied[index(x,y,z-1)])masks[2][z*PLANE+y*EDGE+x]=true;
+            if(z==EDGE-1||!occupied[index(x,y,z+1)])masks[3][z*PLANE+y*EDGE+x]=true;
+            if(x==0||!occupied[index(x-1,y,z)])masks[4][x*PLANE+y*EDGE+z]=true;
+            if(x==EDGE-1||!occupied[index(x+1,y,z)])masks[5][x*PLANE+y*EDGE+z]=true;
+        }
+        while(side<6){
+            if(System.nanoTime()>=deadline)return false;
+            if(cursor==VOLUME){side++;cursor=0;continue;}
+            boolean[] mask=masks[side];
+            int at=cursor++;
+            if(!mask[at])continue;
+            int u=at%EDGE,v=at/EDGE%EDGE,slice=at/PLANE;
+            int width=1,height=1;
+            while(u+width<EDGE&&mask[at+width])width++;
+            rows: while(v+height<EDGE){
+                for(int du=0;du<width;du++)if(!mask[at+height*EDGE+du])break rows;
+                height++;
+            }
+            for(int dv=0;dv<height;dv++)for(int du=0;du<width;du++)mask[at+dv*EDGE+du]=false;
+            faces.add(face(side,slice,u,v,width,height));
+        }
+        return true;
+    }
+
+    private PreviewBackend.Face face(int direction,int slice,int u,int v,int width,int height){
+        long x,y,z;int sx,sy,sz;
+        if(direction<2){x=ox+u;y=oy+slice;z=oz+v;sx=width;sy=1;sz=height;}
+        else if(direction<4){x=ox+u;y=oy+v;z=oz+slice;sx=width;sy=height;sz=1;}
+        else{x=ox+slice;y=oy+v;z=oz+u;sx=1;sy=height;sz=width;}
+        double[] vertices=new double[12];
+        for(int i=0;i<4;i++){
+            vertices[i*3]=x+corners[direction][i*3]*sx;
+            vertices[i*3+1]=y+corners[direction][i*3+1]*sy;
+            vertices[i*3+2]=z+corners[direction][i*3+2]*sz;
+        }
+        // 代表格只为面保留定位；Mesh.cells 由 Builder 保存所有实际占位格。
+        return new PreviewBackend.Face(vertices,null,true,new PreviewPart.Key(x,y,z),null);
+    }
+
+    private static int index(int x,int y,int z){return y*PLANE+z*EDGE+x;}
+}
