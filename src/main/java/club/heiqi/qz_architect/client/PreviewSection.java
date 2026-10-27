@@ -92,6 +92,12 @@ final class PreviewSection {
             worldMaximum[0]-cx,worldMaximum[1]-cy,worldMaximum[2]-cz);
     }
     int faceCount(){return faces.size();}
+    // shader 在分区局部坐标求世界扫描平面；先做 double 差值，远离原点时也保留扫描精度。
+    int scanAxis(){return basis[session.construction.axis.ordinal()];}
+    float scanOffset(){
+        int axis=session.construction.axis.ordinal();
+        return (float)((axis==0?wx:axis==1?wy:wz)-session.scanPosition);
+    }
     /** 重排只修改候选索引；预算耗尽时保留 GPU 上的上一份有效顺序。 */
     void advanceOrder(long deadline){
         if(indicesDirty)return;

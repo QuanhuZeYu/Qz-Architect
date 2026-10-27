@@ -116,6 +116,7 @@ public final class PreviewBackend {
             }
         }
     }
+    private final long scanEpoch=System.nanoTime();
     private final PreviewFrustum frustum=new PreviewFrustum();
     private final Runnable sceneDraw=this::drawScene,sectionDraw=this::drawSections;
     private Collection<PreviewSession> renderingSessions;
@@ -129,8 +130,11 @@ public final class PreviewBackend {
         long start=System.nanoTime(),deadline=start+budgetNanos;drawCalls=totalSections=culledSections=0;candidateFaces=0;
         renderingSessions=sessions;cameraX=cx;cameraY=cy;cameraZ=cz;commands.clear();
         try{
+            double scanPhase=((start-scanEpoch)%4_000_000_000L)/4_000_000_000.0;
             frustum.capture();
             for(PreviewSession s:sessions)if(s.active&&s.transform!=null&&s.opacity>0){
+                s.bounds.update(s.transform,s.sx,s.sy,s.sz);
+                s.scanPosition=s.bounds.scanPosition(s.construction.axis.ordinal(),s.construction.reverse,scanPhase);
                 for(Mesh mesh:s.meshes.values()){
                     totalSections++;mesh.section.prepare(s,cx,cy,cz);
                     // 不可见分区不排序、不上传、不提交GPU，转回视野时继续原有有界推进。
@@ -176,13 +180,8 @@ public final class PreviewBackend {
             if(!commands.isEmpty())batch.run(sectionDraw);
             GL20.glUseProgram(0);GL11.glDisable(GL11.GL_POLYGON_OFFSET_FILL);GL11.glDisable(GL11.GL_TEXTURE_2D);
             for(PreviewSession s:renderingSessions)if(s.active&&s.transform!=null&&s.opacity>0){
-                s.bounds.update(s.transform,s.sx,s.sy,s.sz);GL11.glColor4f(.3f,.8f,1,s.opacity);
-                GL11.glBegin(GL11.GL_LINES);
-                try{
-                    for(int axis=0;axis<3;axis++)for(int corner=0;corner<8;corner++)if((corner&(1<<axis))==0){
-                        boundVertex(s.bounds,corner);boundVertex(s.bounds,corner|(1<<axis));
-                    }
-                }finally{GL11.glEnd();}
+                s.bounds.overlay.camera(cameraX,cameraY,cameraZ,Math.max(1f,Minecraft.getMinecraft().displayHeight/720f));
+                s.bounds.overlay.run();
             }
         }finally{GL11.glPopMatrix();}
     }
@@ -199,9 +198,6 @@ public final class PreviewBackend {
         // 上传和绘制共用 batch 的 GL 绑定保存/恢复作用域。
         prepareSections(preparationDeadline);
         for(Mesh mesh:drawCommands)if(batch.draw(mesh.section))drawCalls++;
-    }
-    private void boundVertex(PreviewBounds bounds,int corner){
-        GL11.glVertex3d(bounds.coordinate(corner,0)-cameraX,bounds.coordinate(corner,1)-cameraY,bounds.coordinate(corner,2)-cameraZ);
     }
     private final CaptureSelectionRenderer captureSelection=new CaptureSelectionRenderer();
     /** 准备阶段仅更新 CPU 几何，UI/tick 不触发 GL。 */

@@ -7,5 +7,5 @@ import club.heiqi.qz_architect.core.space.SpatialTransform;
 public final class ConstructionConfig {
     public final SpatialTransform.Axis axis;public final boolean reverse,chunkSlices,force,retainConnections;
     public ConstructionConfig(SpatialTransform.Axis axis,boolean reverse,boolean chunkSlices,boolean force,boolean retainConnections){this.axis=Objects.requireNonNull(axis);this.reverse=reverse;this.chunkSlices=chunkSlices;this.force=force;this.retainConnections=retainConnections;}
-    public static ConstructionConfig defaults(){return new ConstructionConfig(SpatialTransform.Axis.X,false,false,false,false);}
+    public static ConstructionConfig defaults(){return new ConstructionConfig(SpatialTransform.Axis.Y,false,false,false,false);}
 }

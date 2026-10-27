@@ -99,13 +99,15 @@ public final class ClientRuntime {
         }
         for(club.heiqi.qz_architect.core.instance.InstanceFacts fact:visible.values()){
             if(worldPreviews.containsKey(fact.id)){
+                PreviewSession preview=sessions.get(worldPreviews.get(fact.id));
+                preview.construction=fact.construction;preview.opacity=fact.opacity;
                 previewTransform(fact.id,toolController.moveTransform(fact.id,fact.transform));
                 continue;
             }
             PreviewSession preview=new PreviewSession(++nextId,fact.dimension);
             preview.source=singleplayer.cardFile(fact.content);preview.expectedContent=fact.content;
             preview.sx=fact.sizeX;preview.sy=fact.sizeY;preview.sz=fact.sizeZ;
-            preview.transform=toolController.moveTransform(fact.id,fact.transform);preview.mode=PreviewSession.Mode.TERRAIN;preview.opacity=fact.opacity;preview.instance=fact.id;
+            preview.transform=toolController.moveTransform(fact.id,fact.transform);preview.mode=PreviewSession.Mode.TERRAIN;preview.opacity=fact.opacity;preview.instance=fact.id;preview.construction=fact.construction;
             sessions.put(preview.id,preview);worldPreviews.put(fact.id,preview.id);
         }
     }

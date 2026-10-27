@@ -7,7 +7,8 @@ import org.lwjgl.opengl.GL20;
 
 /** 自有分区绘制作用域；材质和缺失标记共用程序，每个非空分区只有一次 draw。 */
 final class PreviewVertexBatch {
-    private int program,opacity;
+    static final float SCAN_BAND=1.5f;
+    private int program,opacity,scanPlane;
     void run(Runnable draw){
         ensureProgram();
         int binding=GL11.glGetInteger(GL15.GL_ARRAY_BUFFER_BINDING);
@@ -33,17 +34,30 @@ final class PreviewVertexBatch {
         }
     }
     void close(){if(program!=0){GL20.glDeleteProgram(program);program=0;}}
-    boolean draw(PreviewSection section){GL20.glUniform1f(opacity,section.opacity);return section.draw();}
+    boolean draw(PreviewSection section){
+        GL20.glUniform1f(opacity,section.opacity);
+        int axis=section.scanAxis(),local=Math.abs(axis)-1;float sign=axis<0?-1:1;
+        GL20.glUniform4f(scanPlane,local==0?sign:0,local==1?sign:0,local==2?sign:0,section.scanOffset());
+        return section.draw();
+    }
     private void ensureProgram(){
         if(program!=0)return;
         int vertex=0,fragment=0,candidate=0;
         try{
-            vertex=shader(GL20.GL_VERTEX_SHADER,"#version 120\nvarying vec3 uv; varying vec4 tint; void main(){gl_Position=gl_ModelViewProjectionMatrix*gl_Vertex; uv=gl_MultiTexCoord0.xyz; tint=gl_Color;}");
-            fragment=shader(GL20.GL_FRAGMENT_SHADER,"#version 120\nuniform sampler2D atlas; uniform float opacity; varying vec3 uv; varying vec4 tint; void main(){vec4 base=uv.z>0.5?vec4(1.0):texture2D(atlas,uv.xy); gl_FragColor=base*tint; gl_FragColor.a*=opacity;}");
+            vertex=shader(GL20.GL_VERTEX_SHADER,"#version 120\n"
+                +"uniform vec4 scanPlane; varying vec3 uv; varying vec4 tint; varying float scanDistance; "
+                +"void main(){gl_Position=gl_ModelViewProjectionMatrix*gl_Vertex; uv=gl_MultiTexCoord0.xyz; tint=gl_Color; "
+                +"scanDistance=dot(gl_Vertex.xyz,scanPlane.xyz)+scanPlane.w;}");
+            fragment=shader(GL20.GL_FRAGMENT_SHADER,"#version 120\n"
+                +"uniform sampler2D atlas; uniform float opacity; varying vec3 uv; varying vec4 tint; varying float scanDistance; "
+                +"void main(){vec4 base=(uv.z>0.5?vec4(1.0):texture2D(atlas,uv.xy))*tint; "
+                +"float highlight=1.0-smoothstep(0.0,"+SCAN_BAND+",abs(scanDistance)); "
+                +"gl_FragColor=vec4(mix(base.rgb,vec3(0.3,0.9,1.0),highlight*0.75),base.a*opacity);}");
             candidate=GL20.glCreateProgram();GL20.glAttachShader(candidate,vertex);GL20.glAttachShader(candidate,fragment);GL20.glLinkProgram(candidate);
             if(GL20.glGetProgrami(candidate,GL20.GL_LINK_STATUS)==GL11.GL_FALSE)throw new IllegalStateException("预览程序链接失败："+GL20.glGetProgramInfoLog(candidate,8192));
             // sampler 默认绑定 texture unit 0，无需改变调用方程序状态。
-            opacity=GL20.glGetUniformLocation(candidate,"opacity");program=candidate;candidate=0;
+            opacity=GL20.glGetUniformLocation(candidate,"opacity");scanPlane=GL20.glGetUniformLocation(candidate,"scanPlane");
+            program=candidate;candidate=0;
         }finally{
             if(vertex!=0)GL20.glDeleteShader(vertex);if(fragment!=0)GL20.glDeleteShader(fragment);
             if(candidate!=0)GL20.glDeleteProgram(candidate);

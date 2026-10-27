@@ -1,11 +1,12 @@
 package club.heiqi.qz_architect.client;
 
-import java.nio.DoubleBuffer;
-import org.lwjgl.BufferUtils;
-import org.lwjgl.opengl.GL11;
-import org.lwjgl.opengl.GL13;
-import org.lwjgl.opengl.GL14;
-import org.lwjgl.opengl.GL15;
+import club.heiqi.qz_architect.client.RegionOverlayRenderer.Geometry;
+import club.heiqi.qz_architect.client.RegionOverlayRenderer.Style;
+import club.heiqi.qz_architect.client.RegionOverlayRenderer.Vertices;
+
+import static club.heiqi.qz_architect.client.RegionOverlayRenderer.edges;
+import static club.heiqi.qz_architect.client.RegionOverlayRenderer.face;
+import static club.heiqi.qz_architect.client.RegionOverlayRenderer.point;
 import club.heiqi.qz_architect.core.capture.CaptureProgress;
 
 /** 捕获空间反馈：tick 准备 CPU 顶点，render 只回放批次；不持有世界或 GPU 资源。 */
@@ -24,8 +25,7 @@ final class CaptureSelectionRenderer implements Runnable {
     private int radius;
     private ToolController.Selection selection;
     private boolean prepared,rebuildRegions;
-    private double cx,cy,cz;
-    private float scale;
+    private final RegionOverlayRenderer overlay=new RegionOverlayRenderer(geometry);
 
     void clear(){selection=null;prepared=false;}
     boolean prepared(){return prepared;}
@@ -100,82 +100,8 @@ final class CaptureSelectionRenderer implements Runnable {
         for(long value=(a+unit-1)/unit*unit;value<=ea;value+=unit){point(target,axis,fixed,value,b);point(target,axis,fixed,value,eb);}
         for(long value=(b+unit-1)/unit*unit;value<=eb;value+=unit){point(target,axis,fixed,a,value);point(target,axis,fixed,ea,value);}
     }
-    private static void face(Vertices target,int axis,double fixed,double a,double b,double ea,double eb){
-        point(target,axis,fixed,a,b);point(target,axis,fixed,ea,b);point(target,axis,fixed,ea,eb);point(target,axis,fixed,a,eb);
+    void camera(double x,double y,double z,float widthScale){
+        overlay.origin(minX,minY,minZ);overlay.camera(x,y,z,widthScale);
     }
-    private static void point(Vertices target,int axis,double fixed,double a,double b){
-        if(axis==0)target.put(fixed,a,b);else if(axis==1)target.put(a,fixed,b);else target.put(a,b,fixed);
-    }
-    private static void edges(Vertices target,double x,double y,double z,double ex,double ey,double ez){
-        for(int axis=0;axis<3;axis++)for(int bits=0;bits<4;bits++)for(int end=0;end<2;end++){
-            double px=(axis==0?end:bits&1)==0?x:ex;
-            double py=(axis==1?end:axis==0?bits&1:(bits>>1)&1)==0?y:ey;
-            double pz=(axis==2?end:(bits>>1)&1)==0?z:ez;target.put(px,py,pz);
-        }
-    }
-    void camera(double x,double y,double z,float widthScale){cx=x;cy=y;cz=z;scale=widthScale;}
-
-    /** 由 PreviewBackend.StateScope 包裹；client array 与矩阵也在自身作用域恢复。 */
-    @Override public void run(){
-        if(!prepared)return;
-        int binding=GL11.glGetInteger(GL15.GL_ARRAY_BUFFER_BINDING),texture=GL11.glGetInteger(GL13.GL_CLIENT_ACTIVE_TEXTURE);
-        GL11.glPushClientAttrib(GL11.GL_CLIENT_VERTEX_ARRAY_BIT);
-        GL11.glMatrixMode(GL11.GL_MODELVIEW);GL11.glPushMatrix();
-        try{
-            GL11.glDisable(GL11.GL_TEXTURE_2D);GL11.glDisable(GL11.GL_LIGHTING);
-            GL11.glDisable(GL11.GL_ALPHA_TEST);GL11.glDisable(GL11.GL_LINE_SMOOTH);
-            GL11.glEnable(GL11.GL_DEPTH_TEST);GL11.glDepthMask(false);
-            GL11.glEnable(GL11.GL_BLEND);GL14.glBlendEquation(GL14.GL_FUNC_ADD);
-            GL14.glBlendFuncSeparate(GL11.GL_SRC_ALPHA,GL11.GL_ONE_MINUS_SRC_ALPHA,GL11.GL_ONE,GL11.GL_ONE_MINUS_SRC_ALPHA);
-            GL11.glTranslated(minX-cx,minY-cy,minZ-cz);GL15.glBindBuffer(GL15.GL_ARRAY_BUFFER,0);
-            int units=GL11.glGetInteger(GL13.GL_MAX_TEXTURE_UNITS);
-            for(int unit=0;unit<units;unit++){GL13.glClientActiveTexture(GL13.GL_TEXTURE0+unit);GL11.glDisableClientState(GL11.GL_TEXTURE_COORD_ARRAY);}
-            GL11.glEnableClientState(GL11.GL_VERTEX_ARRAY);GL11.glDisableClientState(GL11.GL_COLOR_ARRAY);
-            GL11.glDisableClientState(GL11.GL_NORMAL_ARRAY);GL11.glDisableClientState(GL11.GL_INDEX_ARRAY);GL11.glDisableClientState(GL11.GL_EDGE_FLAG_ARRAY);
-            GL11.glDisable(GL11.GL_CULL_FACE);GL11.glDisable(GL11.GL_POLYGON_OFFSET_FILL);GL11.glDisable(GL11.GL_POLYGON_OFFSET_LINE);
-            GL11.glDepthFunc(GL11.GL_LEQUAL);GL11.glDisable(GL11.GL_LINE_STIPPLE);
-            for(Geometry part:geometry){part.style.color(part.style.fillAlpha);part.fill.draw(GL11.GL_QUADS);}
-            for(Geometry part:geometry){
-                GL11.glDepthFunc(GL11.GL_GREATER);GL11.glEnable(GL11.GL_LINE_STIPPLE);
-                GL11.glLineStipple(Math.max(1,Math.round(scale)),part.style.hiddenPattern);
-                GL11.glLineWidth(2.5f*scale);GL11.glColor4f(.025f,.03f,.035f,.5f);part.edges.draw(GL11.GL_LINES);
-                GL11.glLineWidth(1.2f*scale);part.style.color(.6f);part.edges.draw(GL11.GL_LINES);
-                GL11.glDepthFunc(GL11.GL_LEQUAL);lineStyle(part.style);
-                GL11.glLineWidth(3.5f*scale);GL11.glColor4f(.025f,.03f,.035f,.9f);part.edges.draw(GL11.GL_LINES);
-                GL11.glLineWidth(1.8f*scale);part.style.color(.95f);part.edges.draw(GL11.GL_LINES);
-                GL11.glLineWidth(scale);part.style.color(.4f);part.grid.draw(GL11.GL_LINES);
-            }
-        }finally{
-            try{GL11.glPopMatrix();}finally{try{GL11.glPopClientAttrib();}finally{GL15.glBindBuffer(GL15.GL_ARRAY_BUFFER,binding);GL13.glClientActiveTexture(texture);}}
-        }
-    }
-    private void lineStyle(Style style){
-        if(style.pattern==(short)0xFFFF)GL11.glDisable(GL11.GL_LINE_STIPPLE);
-        else{GL11.glEnable(GL11.GL_LINE_STIPPLE);GL11.glLineStipple(Math.max(1,Math.round(scale)),style.pattern);}
-    }
-    private static final class Style {
-        final float red,green,blue,fillAlpha;final short pattern,hiddenPattern;
-        Style(float red,float green,float blue,float fillAlpha,short pattern){
-            this.red=red;this.green=green;this.blue=blue;this.fillAlpha=fillAlpha;this.pattern=pattern;
-            hiddenPattern=pattern==(short)0xFFFF?(short)0x00FF:pattern==(short)0x1111?(short)0x0101:(short)0x0303;
-        }
-        void color(float alpha){GL11.glColor4f(red,green,blue,alpha);}
-    }
-    private static final class Geometry {
-        final Style style;final Vertices fill=new Vertices(),edges=new Vertices(),grid=new Vertices();
-        Geometry(Style style){this.style=style;}
-        void clear(boolean volumes){if(volumes){fill.clear();edges.clear();}grid.clear();}
-        void finish(boolean volumes){if(volumes){fill.finish();edges.finish();}grid.finish();}
-    }
-    /** 同一 CPU 存储反复填充；仅几何容量增长时分配，世界 render 不创建缓冲或顶点对象。 */
-    private static final class Vertices {
-        private DoubleBuffer data=BufferUtils.createDoubleBuffer(256);
-        void clear(){data.clear();}
-        void put(double x,double y,double z){
-            if(data.remaining()<3){DoubleBuffer grown=BufferUtils.createDoubleBuffer(data.capacity()*2);data.flip();grown.put(data);data=grown;}
-            data.put(x).put(y).put(z);
-        }
-        void finish(){data.flip();}
-        void draw(int mode){if(data.hasRemaining()){GL11.glVertexPointer(3,0,data);GL11.glDrawArrays(mode,0,data.remaining()/3);}}
-    }
+    @Override public void run(){if(prepared)overlay.run();}
 }

@@ -15,6 +15,8 @@ public final class PreviewSession {
     public SpatialTransform transform;
     public Mode mode=Mode.TERRAIN;
     public float opacity=.5f;
+    club.heiqi.qz_architect.core.construction.ConstructionConfig construction=club.heiqi.qz_architect.core.construction.ConstructionConfig.defaults();
+    double scanPosition;
     public String status="准备文件中";
     SharedContentAccess.Lease lease;
     java.nio.file.Path source;
