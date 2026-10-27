@@ -38,6 +38,7 @@ final class ForgeCreativeRestoreBackend implements CreativeRestoreJob.Backend {
     private final BlueprintLibrary library;
     private final ForgeCreativeRestoreWorld world;
     private final ConstructionUnits units;
+    private final ForgeSemanticRestore semantics=new ForgeSemanticRestore();
     private ForgeConstructionAttachments attachments;
     private ForgeConstructionAttachments.Unit unit;
     private long lastIndexProgress;
@@ -54,7 +55,9 @@ final class ForgeCreativeRestoreBackend implements CreativeRestoreJob.Backend {
     private BasicFileAttributes version;
     private BodyReader reader;
     private volatile boolean cancelled;
-    private volatile long errors,total;
+    private volatile long errors,total,skipped;
+    private final long[] skippedBlocks=new long[ForgeSemanticRestore.Skip.values().length];
+    private long skippedEntities;
     private long chunkNotReady;
     private volatile String detail="打开流式恢复来源";
     private int stage,outstanding;
@@ -75,6 +78,10 @@ final class ForgeCreativeRestoreBackend implements CreativeRestoreJob.Backend {
     @Override public String diagnostics(){return attachmentDiagnostic;}
     @Override public long total(){return total;}
     @Override public long errors(){return errors;}
+    @Override public long skipped(){return skipped;}
+    private void skip(ForgeSemanticRestore.Skip reason){
+        skippedBlocks[reason.ordinal()]=Math.incrementExact(skippedBlocks[reason.ordinal()]);skipped=Math.incrementExact(skipped);
+    }
     @Override public synchronized void problem(Throwable error){
         errors=Math.incrementExact(errors);
         Throwable cause=error instanceof ForgeConstructionChunks.ChunkNotReadyException?error:error.getCause();
@@ -113,23 +120,30 @@ final class ForgeCreativeRestoreBackend implements CreativeRestoreJob.Backend {
     private final class CellRead {
         final int[] worldPosition;final long[] local;final ContentRecord content;
         final ForgeCreativeRestoreContent.Attachments parts=new ForgeCreativeRestoreContent.Attachments();
+        Work work;
         CellRead(long[] point)throws IOException {
             worldPosition=position(point[0],point[1],point[2]);local=facts.transform.inverseCell(point[0],point[1],point[2]);
             final ContentRecord[] found={null};reader.readCells(local[0],local[1],local[2],local[0],local[1],local[2],(x,y,z,value)->found[0]=value);content=found[0];
         }
     }
-    private Work cell(long[] point,long deadline)throws IOException {
+    /** null仅表示附件预算未完；完成且无work表示正常跳过，不重试该点。 */
+    private CellRead cell(long[] point,long deadline,long workspaceLimit)throws IOException {
         if(reading==null)reading=new CellRead(point);
         if(!unit.read(point,reading.parts,deadline))return null;
-        int[] p=reading.worldPosition;long[] local=reading.local;
-        ForgeCreativeRestoreContent.Cell cell=ForgeCreativeRestoreContent.cell(reader,local[0],local[1],local[2],reading.content,reading.parts);reading=null;
+        CellRead result=reading;reading=null;int[] p=result.worldPosition;long[] local=result.local;
+        ForgeCreativeRestoreContent.Cell cell;
+        if(facts.transform.isTranslation())cell=ForgeCreativeRestoreContent.cell(reader,local[0],local[1],local[2],result.content,result.parts);
+        else{
+            ForgeSemanticRestore.Selection selected=semantics.restore(reader,local[0],local[1],local[2],result.content,result.parts,facts.transform,workspaceLimit);
+            if(selected.skip!=null){skip(selected.skip);return result;}cell=selected.cell;
+        }
         Block block=ForgeCreativeRestoreWorld.block(cell.identity);metadataStorage.require(cell.identity,cell.metadata);
         if(cell.tag!=null){
             if(!block.hasTileEntity(cell.metadata))throw new IOException("原始TE资料与方块能力不符："+cell.identity);
             if(!cell.tag.hasKey("id",8))throw new IOException("原始TE缺少类型");
             cell.tag.setInteger("x",p[0]);cell.tag.setInteger("y",p[1]);cell.tag.setInteger("z",p[2]);
         }
-        return new Work(0,p[0],p[1],p[2],cell.identity,cell.metadata,cell.tag,cell.tag!=null);
+        result.work=new Work(0,p[0],p[1],p[2],cell.identity,cell.metadata,cell.tag,cell.tag!=null);return result;
     }
     private Work entity(ContentRecord record)throws IOException {
         check();NBTTagCompound tag=ForgeCreativeRestoreContent.entity(record);
@@ -276,6 +290,11 @@ final class ForgeCreativeRestoreBackend implements CreativeRestoreJob.Backend {
                 if(charge(payload.length)>available-occupied){minimum=charge(payload.length);break;}
                 advanceLight();workCharge=charge(payload.length);
             }else if(phase==2){
+                if(!facts.transform.isTranslation()&&entityOrdinal<reader.entityCount()){
+                    // 当前实体尚无完整方向/内部坐标的语义变换，保留目标实体现场。
+                    long remaining=reader.entityCount()-entityOrdinal;skippedEntities=Math.addExact(skippedEntities,remaining);
+                    skipped=Math.addExact(skipped,remaining);entityOrdinal=reader.entityCount();
+                }
                 if(entityOrdinal==reader.entityCount()){
                     if(!operations.isEmpty())break;
                     if(outstanding!=0)return empty(512,false,true);
@@ -341,8 +360,11 @@ final class ForgeCreativeRestoreBackend implements CreativeRestoreJob.Backend {
             Work work;byte[] payload;
             try{
                 work=deferredWork;deferredWork=null;
-                if(work==null)work=cell(point,deadline);
-                if(work==null){deferred=point;break;}
+                if(work==null){
+                    CellRead result=cell(point,deadline,limit);
+                    if(result==null){deferred=point;break;}
+                    if(result.work==null)continue;work=result.work;
+                }
                 payload=work.encode();
             }catch(ForgeConstructionAttachments.TemporaryIndexFailure error){throw error;}
             catch(IOException|RuntimeException error){reading=null;check();problem(new IOException("来源格位失败 @ "+point[0]+","+point[1]+","+point[2],error));continue;}
@@ -375,6 +397,8 @@ final class ForgeCreativeRestoreBackend implements CreativeRestoreJob.Backend {
     }
     @Override public void close()throws IOException {
         summarizeChunkNotReady();
+        if(skipped>0)ServerRuntime.LOG.info("创造复原语义跳过 instance="+facts.id+" skipped="+skipped
+            +" blocksByReason="+java.util.Arrays.toString(skippedBlocks)+" entities="+skippedEntities+"；跳过项未直接写入");
         reading=null;deferredWork=null;queuedWork=null;prepared.clear();preparedBytes=0;IOException failure=null;
         if(unit!=null)try{unit.close();}catch(IOException error){failure=error;}finally{unit=null;}
         for(int i=0;i<spools.length;i++)if(spools[i]!=null)try{spools[i].close();}catch(IOException error){failure=merge(failure,error);}finally{spools[i]=null;}

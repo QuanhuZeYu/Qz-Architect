@@ -73,7 +73,7 @@ final class InstancePanel implements AutoCloseable {
         }
         ui.text(order,()->model.running()||model.constructionBusy()?text.text("order_locked"):"",true);
         SceneNode restore=ui.card(body);ui.heading(restore,"restore_title");
-        ui.label(restore,"restore_summary",true);ui.label(restore,"restore_close_hint",true);
+        ui.text(restore,()->text.text(model.originalOrientation()?"restore_summary":"restore_semantic_summary"),true);ui.label(restore,"restore_close_hint",true);
         button(ui.actions(restore),"transform_reset",PanelStyle.ActionStyle.STANDARD,
             ()->model.canMove()&&!model.originalOrientation(),model::resetOrientation)
             .bind(NodeBinding.value(()->!model.originalOrientation(),SceneNode::visible));
@@ -124,8 +124,8 @@ final class InstancePanel implements AutoCloseable {
         String title=remove?"interaction_remove_confirm_title":"restore_confirm_title";
         SceneNode header=PanelStyle.column();ui.heading(header,title);
         SceneNode body=PanelStyle.full(PanelStyle.column()).scrollable(true).clip(true);
-        ui.label(body,remove?"interaction_remove_confirm_hint":"restore_confirm_hint",false,PanelStyle.shortId(model.id));
-        if(!remove)ui.label(body,"restore_warning",true);
+        ui.text(body,()->text.text(remove?"interaction_remove_confirm_hint":model.originalOrientation()?"restore_confirm_hint":"restore_semantic_confirm_hint",PanelStyle.shortId(model.id)),true);
+        if(!remove)ui.text(body,()->text.text(model.originalOrientation()?"restore_warning":"restore_semantic_warning"),true);
         SceneNode actions=SceneLayouts.wrap(8);
         SceneNode cancel=button(actions,"cancel",PanelStyle.ActionStyle.STANDARD,()->!model.operating.get(),model::cancelConfirm);
         button(actions,remove?"interaction_remove_confirm":"restore_confirm",PanelStyle.ActionStyle.DANGER,

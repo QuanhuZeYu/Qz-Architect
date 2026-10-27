@@ -25,7 +25,6 @@ final class ForgeConstructionAttachments implements AutoCloseable {
     private final Runnable check;
     private final Consumer<Throwable> problem;
     private final java.util.Map<Long,ByteBuffer> buffers=new java.util.LinkedHashMap<>();
-    private final long[] origin;
     private final BodyReader.AttachmentScanConsumer receiver=this::append;
     private boolean indexed,sourceDone;
     private long indexedRows,indexNanos,unitRows;
@@ -34,14 +33,14 @@ final class ForgeConstructionAttachments implements AutoCloseable {
         Runnable check,Consumer<Throwable> problem)throws IOException{
         this.facts=facts;this.units=units;this.reader=reader;this.directory=directory;this.check=check;this.problem=problem;
         source=reader.scanAttachments();dataPath=directory.resolve("attachments.work");indexPath=directory.resolve("attachments.heads");
-        // 正式工厂已拒绝旋转/镜像，坐标平移可复用，不逐行构造八角点。
-        origin=facts.transform.cell(0,0,0);
         try{groups=reader.attachmentCount()==0?null:new ConstructionSliceSpool(dataPath,indexPath,units.count(),32*1024,check);}
         catch(IOException|RuntimeException error){IOException cleanup=delete(dataPath,null);cleanup=delete(indexPath,cleanup);if(cleanup!=null)error.addSuppressed(cleanup);throw error;}
         indexed=groups==null;
     }
     private void append(long x,long y,long z,long id)throws IOException{
-        check.run();long wx=x+origin[0],wy=y+origin[1],wz=z+origin[2];
+        check.run();
+        // 附件与正文使用同一格位变换，负轴镜像同样包含方块边界的-1修正。
+        long[] point=facts.transform.cell(x,y,z);long wx=point[0],wy=point[1],wz=point[2];
         long group=units.index(wx,wy,wz);ByteBuffer buffer=buffers.get(group);
         if(buffer==null){
             if(buffers.size()==128){

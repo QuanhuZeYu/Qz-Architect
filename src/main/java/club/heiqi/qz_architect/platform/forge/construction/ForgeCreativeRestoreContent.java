@@ -45,6 +45,8 @@ final class ForgeCreativeRestoreContent {
         // 每个位置只保留明确相关的三份引用，附加数量不导致无限队列。
         private final SemanticValue[] annex=new SemanticValue[3];
         private String unknown;
+        boolean hasUnknown(){return unknown!=null;}
+        SemanticValue inventory(){return annex[2];}
         void accept(ContentRecord record)throws IOException {int slot;
             if(record.contract.equals("forge:creative_block_source"))slot=0;
             else if(record.contract.equals("forge:block_source"))slot=1;
@@ -90,7 +92,7 @@ final class ForgeCreativeRestoreContent {
         if(metadata<0)throw new IOException("宿主版本不能重组正式方块状态："+body.contract);
         return metadata;
     }
-    private static NBTTagList inventory(SemanticValue value)throws IOException {
+    static NBTTagList inventory(SemanticValue value)throws IOException {
         if(number(value,"slots",SemanticValue.Type.INT)!=27)throw new IOException("未知箱体槽数");
         NBTTagList list=new NBTTagList();boolean[] occupied=new boolean[27];
         for(SemanticValue entry:field(value,"items").list()){

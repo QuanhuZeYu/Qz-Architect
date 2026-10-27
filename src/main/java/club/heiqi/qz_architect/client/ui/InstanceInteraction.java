@@ -76,7 +76,7 @@ final class InstanceInteraction implements AutoCloseable {
     }
     boolean actionable(){return current()&&ready.get()&&facts.get()!=null&&!operating.get();}
     boolean originalOrientation(){InstanceFacts item=facts.get();return item!=null&&item.transform.isTranslation();}
-    boolean canStart(){InstanceFacts item=facts.get();return actionable()&&creative.get()&&!running()&&!constructionBusy()&&item.contentAvailable()&&originalOrientation();}
+    boolean canStart(){InstanceFacts item=facts.get();return actionable()&&creative.get()&&!running()&&!constructionBusy()&&item.contentAvailable();}
     boolean canStop(){return actionable()&&running();}
     boolean canConfigure(){return actionable()&&!running()&&!constructionBusy()&&!confirming();}
     boolean canRemove(){return actionable()&&!running()&&!constructionBusy();}
@@ -88,7 +88,6 @@ final class InstanceInteraction implements AutoCloseable {
         if(facts.get()==null)return text.text("interaction_removed");
         if(!problem.get().isEmpty())return problem.get();
         if(!facts.get().contentAvailable())return facts.get().contentProblem;
-        if(creative.get()&&!originalOrientation())return text.text("transform_restore_unavailable");
         return creative.get()?"":text.text("restore_creative_required");
     }
     void askRestore(){poll();if(canStart()){cancelConfirm();problem.set("");notice.set("");confirm.set(true);}}
