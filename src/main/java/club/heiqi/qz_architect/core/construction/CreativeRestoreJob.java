@@ -37,6 +37,8 @@ public final class CreativeRestoreJob implements JobScheduler.Job {
         long prepare(long available) throws IOException;
         Next next(long available,long limit,long workNanos) throws IOException;
         String detail();
+        /** 终态效率数据，只在后台收尾完成后读取。 */
+        default String diagnostics(){return "";}
         /** 已发现的动作总量随流式读取增长；错误只保留计数，具体上下文交平台日志。 */
         long total();
         long errors();
@@ -89,7 +91,12 @@ public final class CreativeRestoreJob implements JobScheduler.Job {
     public String detail(){long errors=backend.errors();return state==State.RUNNING&&errors>0?detail+"；已记录错误："+errors:detail;}
     public Throwable failure(){return failure;}
     /** 宿主仍在等待后台时也观察热开关，不等待读取完成才停止采集。 */
-    public void refreshMeasurement(){measurement.stamp();}
+    public void refreshMeasurement(){
+        measurement.stamp();
+        if(state==State.RUNNING&&!detached&&!closing&&pending!=null){
+            String progress=backend.detail();if(!progress.equals(detail)){detail=progress;listener.accept(this);}
+        }
+    }
     public void stop(){if(state!=State.RUNNING)return;stopped=true;backend.cancel();scheduler.wake(this);}
     private void submit(Callable<Object> task,Consumer<Object> accept,boolean cleanup) {
         continuation=accept;
@@ -128,7 +135,7 @@ public final class CreativeRestoreJob implements JobScheduler.Job {
         try{return advanceMeasured(deadline);}
         finally{
             try{flushWorld(deadline);}
-            finally{measurement.host(started);if(state!=State.RUNNING)measurement.finish(state.name());}
+            finally{measurement.host(started);if(state!=State.RUNNING)measurement.finish(state.name(),backend.diagnostics());}
         }
     }
     private boolean flushWorld(long deadline) {
@@ -238,7 +245,7 @@ public final class CreativeRestoreJob implements JobScheduler.Job {
             }finally{
                 release();budget.forget(this);budget.releaseSession(this);
                 state=failure==null?State.CANCELLED:State.FAILED;detail="服务器停机，恢复资源已收尾";
-                try{measurement.finish(state.name());}finally{closedCompletion.complete(null);}
+                try{measurement.finish(state.name(),backend.diagnostics());}finally{closedCompletion.complete(null);}
             }
         };
         measurement.host(started);

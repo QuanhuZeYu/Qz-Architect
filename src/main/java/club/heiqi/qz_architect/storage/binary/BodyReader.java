@@ -3,6 +3,7 @@ package club.heiqi.qz_architect.storage.binary;
 import java.io.ByteArrayInputStream;
 import java.io.DataInputStream;
 import java.io.IOException;
+import java.nio.ByteBuffer;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.zip.DataFormatException;
@@ -69,6 +70,7 @@ public final class BodyReader implements ContentReader {
     @Override public long sizeZ() { return sz; }
     public long recordCount() { return recordCount; }
     public long pageCount() { return pageCount; }
+    public long attachmentCount() { return attachmentCount; }
     public long entityCount() { return entityCount; }
     /** 按索引行读取单条附件，正文在消费阶段核对实际位置与分区。 */
     public ContentRecord attachment(long ordinal) throws IOException {
@@ -80,9 +82,19 @@ public final class BodyReader implements ContentReader {
         if (ordinal < 0 || ordinal >= entityCount) throw new IOException("实体序号越界：" + ordinal);
         return spatialRecord(spatialRow(entityRows, entityCount, ordinal), ContentRecord.ENTITY);
     }
-    private DataInputStream input(long offset, int length) throws IOException {
+    private void checkActive() throws IOException {
         if (!active.getAsBoolean() || Thread.currentThread().isInterrupted()) throw new IOException("内容读取用途已结束");
+    }
+    private void checkRead(long offset, int length) throws IOException {
+        checkActive();
         if (offset < 0 || length < 0 || offset > source.length() - length) throw new IOException("本体读取越界");
+    }
+    private void readFully(long offset, byte[] bytes, int length) throws IOException {
+        checkRead(offset, length);
+        source.readFully(offset, bytes, 0, length);
+    }
+    private DataInputStream input(long offset, int length) throws IOException {
+        checkRead(offset, length);
         byte[] bytes = new byte[length]; source.readFully(offset, bytes, 0, length);
         return new DataInputStream(new ByteArrayInputStream(bytes));
     }
@@ -176,6 +188,58 @@ public final class BodyReader implements ContentReader {
     }
     public interface AttachmentIndexConsumer {
         void accept(long x, long y, long z, long ordinal) throws IOException;
+    }
+    /** 顺序扫描直接交付记录编号，消费正文时无需重读索引行。 */
+    public interface AttachmentScanConsumer {
+        void accept(long x, long y, long z, long recordId) throws IOException;
+    }
+    public AttachmentScanCursor scanAttachments() { return new AttachmentScanCursor(); }
+
+    /** 按物理行顺序枚举附件索引，缓冲与 PNG 段缓存独立，不读取正文或桶头。 */
+    public final class AttachmentScanCursor {
+        private static final int BLOCK_ROWS = 1024;
+        private final ByteBuffer buffer = ByteBuffer.allocate(BLOCK_ROWS * BodyWriter.SPATIAL_ROW_SIZE);
+        private long ordinal;
+
+        private AttachmentScanCursor() { buffer.limit(0); }
+        /** 已消费的物理行数，包含校验失败行及读取失败后跳过的逻辑块。 */
+        public long position() { return ordinal; }
+
+        /**
+         * 一次至多校验 maxVisitedRows 行；预读固定逻辑块，尾块按剩余行裁切。
+         * 源读取失败先跳至当前逻辑块末，跳过行不计校验额度；单行校验失败只跳该行，再抛 IOException。
+         * 回调前已推进位置；接收方异常原样抛出，不作源失败处理，也不重放当前行。
+         * 返回 true 表示扫完；取消沿 reader/source 的 active 与线程中断检查传播。
+         */
+        public boolean advance(long maxVisitedRows, AttachmentScanConsumer receiver) throws IOException {
+            if (maxVisitedRows < 0) throw new IllegalArgumentException("附加索引访问上限不能为负");
+            java.util.Objects.requireNonNull(receiver);
+            for (long visited = 0; ordinal < attachmentCount && visited < maxVisitedRows; visited++) {
+                checkActive();
+                if (!buffer.hasRemaining()) loadBlock();
+                // 校验和回调均可能失败，先消费当前物理行，后续推进不会重复处理。
+                long current = ordinal++;
+                SpatialRow row = spatialRow(buffer, current, true);
+                receiver.accept(row.x, row.y, row.z, row.id);
+            }
+            return ordinal == attachmentCount;
+        }
+
+        private void loadBlock() throws IOException {
+            long start = ordinal - ordinal % BLOCK_ROWS;
+            int rows = (int) Math.min(BLOCK_ROWS, attachmentCount - start);
+            int length = rows * BodyWriter.SPATIAL_ROW_SIZE;
+            buffer.clear(); buffer.limit(0);
+            try { readFully(attachmentRows + start * BodyWriter.SPATIAL_ROW_SIZE, buffer.array(), length); }
+            catch (IOException failure) {
+                // 取消不属于资料损坏，也不消耗尚未读取的索引行。
+                checkActive();
+                ordinal = start + rows;
+                throw new IOException("附件索引批读取失败：[" + start + "," + ordinal + ")", failure);
+            }
+            buffer.limit(length);
+            buffer.position((int) (ordinal - start) * BodyWriter.SPATIAL_ROW_SIZE);
+        }
     }
     /** 闭区间单元只枚举附件索引，正文由 attachment(ordinal) 按需读取。 */
     public AttachmentRegionCursor attachments(long minX, long minY, long minZ, long maxX, long maxY, long maxZ) throws IOException {
@@ -274,9 +338,20 @@ public final class BodyReader implements ContentReader {
     }
     private SpatialRow spatialRow(long rows, long count, long ordinal) throws IOException {
         if (ordinal < 0 || ordinal >= count) throw new IOException("稀疏索引行越界");
-        DataInputStream data = input(rows + ordinal * BodyWriter.SPATIAL_ROW_SIZE, BodyWriter.SPATIAL_ROW_SIZE);
-        SpatialRow row = new SpatialRow(data.readLong(), data.readLong(), data.readLong(), data.readLong(), data.readLong());
-        if (row.next < 0 || row.next > ordinal) throw new IOException("稀疏桶链不收敛");
+        byte[] bytes = new byte[BodyWriter.SPATIAL_ROW_SIZE];
+        readFully(rows + ordinal * BodyWriter.SPATIAL_ROW_SIZE, bytes, bytes.length);
+        return spatialRow(ByteBuffer.wrap(bytes), ordinal, rows == attachmentRows);
+    }
+    private SpatialRow spatialRow(ByteBuffer data, long ordinal, boolean attachment) throws IOException {
+        SpatialRow row = new SpatialRow(data.getLong(), data.getLong(), data.getLong(), data.getLong(), data.getLong());
+        // next 是从 1 开始的行号，最多等于当前从 0 开始的 ordinal，即只指向之前行。
+        if (row.next < 0 || row.next > ordinal) throw new IOException("稀疏桶链不收敛：" + ordinal);
+        // 实体索引使用桶坐标，附件使用蓝图格位坐标；不混用两种坐标约束。
+        if (attachment) {
+            if (row.x < 0 || row.y < 0 || row.z < 0 || row.x >= sx || row.y >= sy || row.z >= sz)
+                throw new IOException("附件索引坐标越界：" + ordinal);
+            if (row.id < 0 || row.id >= recordCount) throw new IOException("稀疏索引记录引用越界：" + ordinal);
+        }
         return row;
     }
     /** 只解析命中行的记录，并将索引坐标与正文中的实际归属对照。 */

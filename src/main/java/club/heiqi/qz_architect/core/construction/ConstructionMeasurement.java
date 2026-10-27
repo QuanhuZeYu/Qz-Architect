@@ -19,6 +19,7 @@ public final class ConstructionMeasurement {
     private final long[] successful=new long[7],phaseNanos=new long[7];
     private boolean active,interrupted,finished;
     private long stoppedAt;
+    private String diagnostics="";
     private long hostNanos,maxHostNanos,worldNanos,maxOperationNanos,prepareNanos,readNanos,cleanupNanos;
     private long queueNanos,readyNanos,handoffNanos,firstBlockNanos;
 
@@ -54,6 +55,9 @@ public final class ConstructionMeasurement {
         if(queued==0||ready==0||!observe())return;
         long now=System.nanoTime();readyNanos+=now-ready;handoffNanos+=now-queued;
     }
+    public synchronized void finish(String terminal,String diagnostics){
+        this.diagnostics=diagnostics;finish(terminal);
+    }
     public synchronized void finish(String terminal){
         if(finished)return;observe();finished=true;
         if(active){active=false;emit(terminal,System.nanoTime(),true);}
@@ -74,6 +78,6 @@ public final class ConstructionMeasurement {
             +" worldNs="+worldNanos+" maxOperationNs="+maxOperationNanos+" prepareNs="+prepareNanos
             +" firstBlockNs="+firstBlockNanos+" readNs="+readNanos+" cleanupNs="+cleanupNanos+" queueNs="+queueNanos+" readyWaitNs="+readyNanos
             +" handoffNs="+handoffNanos+" actionsPerSecond="+(completeCoverage?rate(count,elapsed):"n/a")
-            +" blocksPerSecond="+(completeCoverage?rate(successful[0],elapsed):"n/a"));
+            +" blocksPerSecond="+(completeCoverage?rate(successful[0],elapsed):"n/a")+(diagnostics.isEmpty()?"":" "+diagnostics));
     }
 }

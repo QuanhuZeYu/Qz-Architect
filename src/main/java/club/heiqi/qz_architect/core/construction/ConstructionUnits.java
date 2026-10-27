@@ -34,6 +34,16 @@ public final class ConstructionUnits {
         }
     }
 
+    /** 分组目录采用坐标编号，与用户选择的遍历轴和正反方向独立。 */
+    public long count(){
+        return Math.multiplyExact(Math.multiplyExact(unitMax[0]-unitMin[0]+1,unitMax[1]-unitMin[1]+1),unitMax[2]-unitMin[2]+1);
+    }
+    public long index(long x,long y,long z){
+        long ux=Math.floorDiv(x,16)-unitMin[0],uy=Math.floorDiv(y,16)-unitMin[1],uz=Math.floorDiv(z,16)-unitMin[2];
+        long nx=unitMax[0]-unitMin[0]+1,ny=unitMax[1]-unitMin[1]+1,nz=unitMax[2]-unitMin[2]+1;
+        if(ux<0||ux>=nx||uy<0||uy>=ny||uz<0||uz>=nz)throw new IllegalArgumentException("建造单元坐标越界");
+        return Math.addExact(Math.multiplyExact(Math.addExact(Math.multiplyExact(ux,ny),uy),nz),uz);
+    }
     /** 返回与蓝图世界包围盒相交的独立单元；结束后持续返回 null。 */
     public Unit next() {
         if (ended) return null;

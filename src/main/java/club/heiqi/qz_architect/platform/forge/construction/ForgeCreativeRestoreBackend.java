@@ -29,7 +29,7 @@ import club.heiqi.qz_architect.storage.binary.BodyReader;
 import club.heiqi.qz_architect.storage.binary.ValueCodec;
 import club.heiqi.qz_architect.storage.png.PngCardReader;
 
-/** 后台按需读取当前批次，首放不依赖整份来源遍历或清单生成。
+/** 后台先顺序整理附件索引，正文按当前单元读取，不预解码整份蓝图。
  * 后续阶段清单随方块流生成；局部错误记录并跳过，文件版本变化与清单 I/O 失败结束作业。 */
 final class ForgeCreativeRestoreBackend implements CreativeRestoreJob.Backend {
     private static final int[] PHASES={0,1,3,4,5,2};
@@ -38,7 +38,10 @@ final class ForgeCreativeRestoreBackend implements CreativeRestoreJob.Backend {
     private final BlueprintLibrary library;
     private final ForgeCreativeRestoreWorld world;
     private final ConstructionUnits units;
-    private UnitRead unit;
+    private ForgeConstructionAttachments attachments;
+    private ForgeConstructionAttachments.Unit unit;
+    private long lastIndexProgress;
+    private String attachmentDiagnostic="";
     private final List<Work> prepared=new ArrayList<>();
     private long preparedBytes;
     private Work deferredWork,queuedWork;
@@ -67,6 +70,7 @@ final class ForgeCreativeRestoreBackend implements CreativeRestoreJob.Backend {
     private void check(){if(cancelled)throw new java.util.concurrent.CancellationException("创造恢复已取消");}
     @Override public void cancel(){cancelled=true;}
     @Override public String detail(){return detail;}
+    @Override public String diagnostics(){return attachmentDiagnostic;}
     @Override public long total(){return total;}
     @Override public long errors(){return errors;}
     @Override public void problem(Throwable error){
@@ -94,83 +98,6 @@ final class ForgeCreativeRestoreBackend implements CreativeRestoreJob.Backend {
         if(x< -30000000||x>=30000000||z< -30000000||z>=30000000||y<0||y>=height)throw new IOException("创造恢复坐标超出世界范围："+x+","+y+","+z);
         return new int[]{Math.toIntExact(x),Math.toIntExact(y),Math.toIntExact(z)};
     }
-    /** 单元内相同哈希桶只查一次，匹配行号落盘按格位分组；正文随实际格位解码。
-     * 单元索引与语义正文分开消费，避免逐格重复扫链及正文/大索引交错导致段缓存反复淘汰。 */
-    private final class UnitRead implements AutoCloseable {
-        final ConstructionUnits.Unit bounds;
-        final BodyReader.AttachmentRegionCursor source;
-        final ConstructionSliceSpool attachments;
-        final Path dataPath,indexPath;
-        boolean indexed;
-        byte[] pending;
-        UnitRead(ConstructionUnits.Unit bounds)throws IOException {
-            this.bounds=bounds;
-            long[] a=facts.transform.inverseCell(bounds.low[0],bounds.low[1],bounds.low[2]);
-            long[] b=facts.transform.inverseCell(bounds.high[0],bounds.high[1],bounds.high[2]);
-            source=reader.attachments(Math.min(a[0],b[0]),Math.min(a[1],b[1]),Math.min(a[2],b[2]),
-                Math.max(a[0],b[0]),Math.max(a[1],b[1]),Math.max(a[2],b[2]));
-            ensureDirectory();dataPath=directory.resolve("unit.attach");indexPath=directory.resolve("unit.attach-heads");
-            try{attachments=new ConstructionSliceSpool(dataPath,indexPath,4096,12,ForgeCreativeRestoreBackend.this::check);}
-            catch(IOException|RuntimeException error){
-                try{Files.deleteIfExists(dataPath);}catch(IOException cleanup){error.addSuppressed(cleanup);}
-                try{Files.deleteIfExists(indexPath);}catch(IOException cleanup){error.addSuppressed(cleanup);}
-                throw error;
-            }
-        }
-        int slot(long[] point){
-            int p=facts.construction.axis.ordinal(),s=(p+1)%3,t=(p+2)%3;
-            long primary=facts.construction.reverse?bounds.high[p]-point[p]:point[p]-bounds.low[p];
-            return Math.toIntExact((primary*(bounds.high[s]-bounds.low[s]+1)+point[s]-bounds.low[s])
-                *(bounds.high[t]-bounds.low[t]+1)+point[t]-bounds.low[t]);
-        }
-        boolean index(long deadline)throws IOException {
-            while(!indexed&&System.nanoTime()<deadline){
-                check();
-                try{indexed=source.advance(64,(x,y,z,ordinal)->{
-                    long[] point=facts.transform.cell(x,y,z);
-                    ByteArrayOutputStream bytes=new ByteArrayOutputStream(12);DataOutputStream out=new DataOutputStream(bytes);
-                    out.writeInt(slot(point));out.writeLong(ordinal);
-                    try{attachments.append(slot(point),bytes.toByteArray());}catch(IOException error){throw new UnitIndexFailure(error);}
-                });}
-                catch(UnitIndexFailure error){throw error;}
-                catch(IOException error){problem(new IOException("单元附加索引读取失败 @ "+bounds.low[0]+","+bounds.low[1]+","+bounds.low[2],error));source.skipBucket();}
-            }
-            if(indexed)attachments.seal();
-            return indexed;
-        }
-        boolean read(long[] point,ForgeCreativeRestoreContent.Attachments parts,long deadline)throws IOException {
-            int current=slot(point);
-            while(true){
-                long ordinal;int next;
-                try{
-                    if(pending==null){if(attachments.nextLength()<0)return true;pending=attachments.read();}
-                    DataInputStream in=new DataInputStream(new ByteArrayInputStream(pending));next=in.readInt();ordinal=in.readLong();
-                }catch(IOException error){throw new UnitIndexFailure(error);}
-                long cells=(bounds.high[0]-bounds.low[0]+1)*(bounds.high[1]-bounds.low[1]+1)*(bounds.high[2]-bounds.low[2]+1);
-                if(next<0||next>=cells)throw new UnitIndexFailure(new IOException("单元附加索引格位越界"));
-                if(next>current)return true;
-                pending=null;
-                if(next==current){
-                    ContentRecord record=reader.attachment(ordinal);
-                    long[] local=facts.transform.inverseCell(point[0],point[1],point[2]);
-                    if(ForgeCreativeRestoreContent.number(record.value,"x",SemanticValue.Type.LONG)!=local[0]
-                        ||ForgeCreativeRestoreContent.number(record.value,"y",SemanticValue.Type.LONG)!=local[1]
-                        ||ForgeCreativeRestoreContent.number(record.value,"z",SemanticValue.Type.LONG)!=local[2])
-                        throw new UnitIndexFailure(new IOException("单元附加索引与实际格位不一致"));
-                    parts.accept(record);
-                }
-                if(System.nanoTime()>=deadline)return false;
-            }
-        }
-        @Override public void close()throws IOException {
-            IOException failure=null;
-            try{attachments.close();}catch(IOException error){failure=error;}
-            try{Files.deleteIfExists(dataPath);}catch(IOException error){failure=merge(failure,error);}
-            try{Files.deleteIfExists(indexPath);}catch(IOException error){failure=merge(failure,error);}
-            if(failure!=null)throw failure;
-        }
-    }
-    private static final class UnitIndexFailure extends IOException {UnitIndexFailure(IOException cause){super("单元临时索引读写失败",cause);}}
     private void ensureDirectory()throws IOException {if(directory==null)directory=Files.createTempDirectory("qz-creative-");}
     private final class CellRead {
         final int[] worldPosition;final long[] local;final ContentRecord content;
@@ -282,6 +209,11 @@ final class ForgeCreativeRestoreBackend implements CreativeRestoreJob.Backend {
         // 沿用调用方本次响应预算的时长；后台从实际开始时起算，不把排队时间误算成工作时间。
         long deadline=System.nanoTime()+workNanos;
         unchanged();if(!flushFollowups(deadline))return new CreativeRestoreJob.Next(new ArrayList<>(),512,false);
+        if(attachments==null){ensureDirectory();attachments=new ForgeConstructionAttachments(facts,units,reader,directory,this::check,this::problem);}
+        if(!attachments.advance(deadline)){
+            long now=System.nanoTime();if(now-lastIndexProgress>=java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(200)){detail=attachments.progress();lastIndexProgress=now;}
+            unchanged();return new CreativeRestoreJob.Next(java.util.Collections.emptyList(),512,false);
+        }
         List<CreativeRestoreJob.Operation> operations=new ArrayList<>();long occupied=0,minimum=512;Work first=null;boolean attempted=false;
         while(stage<PHASES.length&&occupied<available&&(!attempted||System.nanoTime()<deadline)){
             attempted=true;
@@ -298,9 +230,9 @@ final class ForgeCreativeRestoreBackend implements CreativeRestoreJob.Backend {
                         for(ConstructionSliceSpool spool:spools)if(spool!=null)spool.seal(true);
                         stage++;continue;
                     }
-                    unit=new UnitRead(bounds);
+                    unit=attachments.open(bounds);
                 }
-                if(!unit.index(deadline))break;
+                if(!unit.advance(deadline))break;
                 long[] point=deferred==null?unit.bounds.next():deferred;deferred=null;
                 if(point==null){
                     try{unit.close();}finally{unit=null;}
@@ -312,7 +244,7 @@ final class ForgeCreativeRestoreBackend implements CreativeRestoreJob.Backend {
                     if(work==null)work=cell(point,deadline);
                     if(work==null){deferred=point;break;}
                     payload=work.encode();
-                }catch(UnitIndexFailure error){throw error;}
+                }catch(ForgeConstructionAttachments.TemporaryIndexFailure error){throw error;}
                 catch(IOException|RuntimeException error){reading=null;check();problem(new IOException("来源格位失败 @ "+point[0]+","+point[1]+","+point[2],error));continue;}
                 long charged=charge(payload.length);
                 if(charged>limit){problem(new IOException("单条创造恢复资料超过快照额度 @ "+point[0]+","+point[1]+","+point[2]));continue;}
@@ -371,6 +303,8 @@ final class ForgeCreativeRestoreBackend implements CreativeRestoreJob.Backend {
         reading=null;deferredWork=null;queuedWork=null;prepared.clear();preparedBytes=0;followups.clear();IOException failure=null;
         if(unit!=null)try{unit.close();}catch(IOException error){failure=error;}finally{unit=null;}
         for(int i=0;i<spools.length;i++)if(spools[i]!=null)try{spools[i].close();}catch(IOException error){failure=merge(failure,error);}finally{spools[i]=null;}
+        if(attachments!=null)try{attachments.close();}catch(IOException error){failure=merge(failure,error);}
+            finally{attachmentDiagnostic=attachments.diagnostic();attachments=null;}
         if(reader!=null)try{reader.close();}catch(IOException error){failure=merge(failure,error);}finally{reader=null;}
         for(Path path:paths)if(path!=null)try{Files.deleteIfExists(path);}catch(IOException error){failure=merge(failure,error);}
         for(Path path:indexes)if(path!=null)try{Files.deleteIfExists(path);}catch(IOException error){failure=merge(failure,error);}
