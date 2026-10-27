@@ -92,7 +92,7 @@ public final class ScanLedger implements Backend {
             ContentRecord record=value.target.content==null?reader.record(value.target.ref):value.target.content;Capability capability=record.ref.partition.equals(ContentRecord.ENTRY)?registry.find(record.contract):null;
             Result result=capability==null?Result.of(Status.UNSUPPORTED,"主体契约或来源资料尚无建造解释能力"):
                 capability.compare(record,value,facts.type);
-            write(new Row(value.target,"body",result,value.identity,value.metadata,value.tileEntity,Double.NaN,Double.NaN,Double.NaN));
+            write(new Row(value.target,"body",result,value.identity,value.sourceToken,value.tileEntity,Double.NaN,Double.NaN,Double.NaN));
             bodyCells=Math.incrementExact(bodyCells);
             reader.readAttachments(value.target.x,value.target.y,value.target.z,annex->write(new Row(
                 new Target(value.target.x,value.target.y,value.target.z,annex.ref),"annex",Result.of(Status.UNSUPPORTED,"附加资料恢复能力尚未支持"),"",0,false,Double.NaN,Double.NaN,Double.NaN)));
@@ -102,7 +102,7 @@ public final class ScanLedger implements Backend {
     private void write(Row row) throws IOException {
         ByteArrayOutputStream bytes=new ByteArrayOutputStream();DataOutputStream data=new DataOutputStream(bytes);
         data.writeLong(row.target.x);data.writeLong(row.target.y);data.writeLong(row.target.z);ValueCodec.writeText(data,row.target.ref.partition);data.writeLong(row.target.ref.id);
-        ValueCodec.writeText(data,row.part);data.writeByte(row.result.status.ordinal());ValueCodec.writeText(data,row.actualIdentity);data.writeInt(row.metadata);data.writeBoolean(row.tileEntity);
+        ValueCodec.writeText(data,row.part);data.writeByte(row.result.status.ordinal());ValueCodec.writeText(data,row.actualIdentity);data.writeInt(row.sourceToken);data.writeBoolean(row.tileEntity);
         data.writeDouble(row.entityX);data.writeDouble(row.entityY);data.writeDouble(row.entityZ);
         data.writeBoolean(row.result.material!=null);if(row.result.material!=null){ValueCodec.writeText(data,row.result.material.identity);data.writeInt(row.result.material.damage);data.writeLong(row.result.material.count);}
         ValueCodec.writeText(data,row.result.reason);data.flush();byte[] payload=bytes.toByteArray();
@@ -138,8 +138,9 @@ public final class ScanLedger implements Backend {
     }
     private static void uuid(DataOutput out,UUID id)throws IOException{out.writeLong(id.getMostSignificantBits());out.writeLong(id.getLeastSignificantBits());}
     public static final class Row {
-        public final Target target;public final String part,actualIdentity;public final Result result;public final int metadata;public final boolean tileEntity;public final double entityX,entityY,entityZ;
-        Row(Target target,String part,Result result,String identity,int metadata,boolean tileEntity,double x,double y,double z){this.target=target;this.part=part;this.result=result;actualIdentity=identity;this.metadata=metadata;this.tileEntity=tileEntity;entityX=x;entityY=y;entityZ=z;}
+        /** 原整数列只保留来源观测凭证；重建动作重新读取正式目标与现场，不解释这列状态。 */
+        public final Target target;public final String part,actualIdentity;public final Result result;public final int sourceToken;public final boolean tileEntity;public final double entityX,entityY,entityZ;
+        Row(Target target,String part,Result result,String identity,int sourceToken,boolean tileEntity,double x,double y,double z){this.target=target;this.part=part;this.result=result;actualIdentity=identity;this.sourceToken=sourceToken;this.tileEntity=tileEntity;entityX=x;entityY=y;entityZ=z;}
     }
     /** 顺序磁盘消费，不把需求或材料身份全量放入内存。实例保存层持久化完成产物的路径。 */
     public static final class Reader implements AutoCloseable {
@@ -202,12 +203,12 @@ public final class ScanLedger implements Backend {
             DataInputStream data=new DataInputStream(new ByteArrayInputStream(bytes));Target target=new Target(data.readLong(),data.readLong(),data.readLong(),new RecordRef(ValueCodec.readText(data),data.readLong()));
             String part=ValueCodec.readText(data);if(!part.equals("body")&&!part.equals("annex")&&!part.equals("entity"))throw new IOException("扫描部分无效");
             int status=data.readUnsignedByte();if(status>=Status.values().length)throw new IOException("扫描分类无效");
-            String identity=ValueCodec.readText(data);int metadata=data.readInt();boolean te=data.readBoolean();double x=data.readDouble(),y=data.readDouble(),z=data.readDouble();
+            String identity=ValueCodec.readText(data);int sourceToken=data.readInt();boolean te=data.readBoolean();double x=data.readDouble(),y=data.readDouble(),z=data.readDouble();
             Material material=data.readBoolean()?new Material(ValueCodec.readText(data),data.readInt(),data.readLong()):null;
             Result result=new Result(Status.values()[status],material,ValueCodec.readText(data));if(data.available()!=0)throw new IOException("扫描行多余资料");
             consumed=Math.incrementExact(consumed);if(part.equals("body"))actualBodyCells=Math.incrementExact(actualBodyCells);actualCounts[status]=Math.incrementExact(actualCounts[status]);
             if(complete&&(consumed>rows||actualBodyCells>bodyCells))throw new IOException("扫描行超出汇总");
-            return new Row(target,part,result,identity,metadata,te,x,y,z);
+            return new Row(target,part,result,identity,sourceToken,te,x,y,z);
         }
         @Override public void close()throws IOException{in.close();}
     }

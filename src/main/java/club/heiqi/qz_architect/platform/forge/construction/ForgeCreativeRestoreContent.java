@@ -1,7 +1,6 @@
 package club.heiqi.qz_architect.platform.forge.construction;
 
 import java.io.IOException;
-import java.util.Arrays;
 import net.minecraft.item.Item;
 import net.minecraft.nbt.NBTTagCompound;
 import net.minecraft.nbt.NBTTagList;
@@ -11,6 +10,7 @@ import club.heiqi.qz_architect.core.content.RecordRefs;
 import club.heiqi.qz_architect.core.content.SemanticValue;
 import club.heiqi.qz_architect.core.storage.ContentReader;
 import club.heiqi.qz_architect.platform.forge.content.NbtSnapshot;
+import club.heiqi.qz_architect.platform.forge.content.ForgeVanillaStateCodec;
 
 /** 新捕获优先完整来源；旧捕获仅重组明确解释过的原版字段，未知字段绝不猜默认值。 */
 final class ForgeCreativeRestoreContent {
@@ -86,23 +86,9 @@ final class ForgeCreativeRestoreContent {
         return new Cell(body.contract,metadata,tag);
     }
     private static int metadata(ContentRecord body)throws IOException {
-        SemanticValue value=body.value;String id=body.contract;
-        if(Arrays.asList(VanillaContracts.FULL_BLOCKS).contains(id)&&value.propertyValues().isEmpty())return 0;
-        String facing=text(value,"facing");int direction;
-        switch(facing){case "east":direction=0;break;case "west":direction=1;break;case "south":direction=2;break;case "north":direction=3;break;default:throw new IOException("未知朝向");}
-        if(Arrays.asList(VanillaContracts.STAIRS).contains(id)){
-            String half=text(value,"half");if(!half.equals("top")&&!half.equals("bottom"))throw new IOException("未知楼梯半部");
-            if(value.propertyValues().size()!=2)throw new IOException("楼梯存在未知已解释字段");return direction|(half.equals("top")?4:0);
-        }
-        if(id.equals(VanillaContracts.CHEST)||id.equals("minecraft:trapped_chest")){
-            if(value.propertyValues().size()!=1)throw new IOException("箱体存在未知已解释字段");return new int[]{5,4,3,2}[direction];
-        }
-        if(id.equals(VanillaContracts.BED)){
-            String role=text(value,"role");if(!role.equals("head")&&!role.equals("foot"))throw new IOException("未知床组成");
-            long occupied=number(value,"occupied",SemanticValue.Type.BOOLEAN);
-            if(value.propertyValues().size()!=3)throw new IOException("床存在未知已解释字段");return new int[]{3,1,0,2}[direction]|(role.equals("head")?8:0)|(occupied!=0?4:0);
-        }
-        throw new IOException("旧蓝图缺少完整来源且无字段重组能力："+id);
+        int metadata=ForgeVanillaStateCodec.encode(body);
+        if(metadata<0)throw new IOException("宿主版本不能重组正式方块状态："+body.contract);
+        return metadata;
     }
     private static NBTTagList inventory(SemanticValue value)throws IOException {
         if(number(value,"slots",SemanticValue.Type.INT)!=27)throw new IOException("未知箱体槽数");

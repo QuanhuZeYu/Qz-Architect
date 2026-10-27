@@ -16,6 +16,7 @@ import club.heiqi.qz_architect.core.construction.ConstructionCapability.Disposit
 import club.heiqi.qz_architect.core.construction.ScanJob.Actual;
 import club.heiqi.qz_architect.core.construction.ScanJob.Target;
 import club.heiqi.qz_architect.core.instance.InstanceFacts;
+import club.heiqi.qz_architect.platform.forge.content.ForgeVanillaStateCodec;
 
 /** 宿主端口仅翻译明确动作；完整组在一次有界宿主机会执行，未知结果不回滚、不补账。 */
 public final class ForgeConstructionWorld implements ConstructionCapability.Source {
@@ -26,7 +27,7 @@ public final class ForgeConstructionWorld implements ConstructionCapability.Sour
         if(world==null||world.isRemote||world.provider.dimensionId!=fixed.dimension)throw new IllegalArgumentException("建造实例世界不符");
         this.fixed=fixed;this.world=world;this.chunks=new ForgeConstructionChunks(world);
         long longest=0;for(Object block:Block.blockRegistry){String name=(String)Block.blockRegistry.getNameForObject(block);if(name!=null)longest=Math.max(longest,name.length());}
-        this.cellBytes=Math.addExact(192L,Math.multiplyExact(longest,2L));
+        this.cellBytes=Math.addExact(Math.addExact(224L,Math.multiplyExact(longest,2L)),ForgeVanillaStateCodec.maximumStateBytes());
     }
     @Override public long maximumCellBytes(){return cellBytes;}
     private void requireHost()throws IOException{if(Thread.currentThread()!=host)throw new IllegalStateException("建造世界访问必须在服务器宿主线程");if(closed)throw new IOException("建造世界用途已关闭");}
@@ -45,30 +46,34 @@ public final class ForgeConstructionWorld implements ConstructionCapability.Sour
         if(name==null)throw new IOException("现场方块缺少注册身份");
         boolean needsSupport=target.content!=null&&target.content.contract.equals("minecraft:bed");
         boolean support=!needsSupport||p[1]>0&&world.getBlock(p[0],p[1]-1,p[2]).isSideSolid(world,p[0],p[1]-1,p[2],ForgeDirection.UP);
-        return new Actual(target,name,world.getBlockMetadata(p[0],p[1],p[2]),world.getTileEntity(p[0],p[1],p[2])!=null,support,Collections.emptyList());
+        int sourceToken=world.getBlockMetadata(p[0],p[1],p[2]);
+        return new Actual(target,name,ForgeVanillaStateCodec.decode(name,sourceToken),sourceToken,world.getTileEntity(p[0],p[1],p[2])!=null,support,Collections.emptyList());
     }
     @Override public Actual read(Target target)throws IOException{
         requireHost();boolean temporary=false;int[] p=position(target);if(!chunks.holds(p[0],p[2]))temporary=true;
         for(Target member:target.members){int[] q=position(member);if(!chunks.holds(q[0],q[2]))temporary=true;}
         if(temporary)prepare(target);
         try{Actual current=at(target,p);List<Actual> members=new ArrayList<>();for(Target member:target.members)members.add(at(member,position(member)));
-            return new Actual(target,current.identity,current.metadata,current.tileEntity,current.solidSupport,members);
+            return new Actual(target,current.identity,current.state,current.sourceToken,current.tileEntity,current.solidSupport,members);
         }finally{if(temporary)chunks.close();}
     }
-    private static boolean same(Actual a,Actual b){return a.identity.equals(b.identity)&&a.metadata==b.metadata&&a.tileEntity==b.tileEntity&&a.solidSupport==b.solidSupport;}
-    private static boolean matches(Actual value,Placement target){return value.identity.equals(target.identity)&&value.metadata==target.metadata&&value.tileEntity==target.tileEntity;}
+    private static boolean same(Actual a,Actual b){return a.identity.equals(b.identity)&&a.sourceToken==b.sourceToken&&a.tileEntity==b.tileEntity&&a.solidSupport==b.solidSupport;}
+    private static boolean matches(Actual value,Placement target){return value.identity.equals(target.identity)&&target.state.equals(value.state)&&value.tileEntity==target.tileEntity;}
     private static Outcome unchanged(String reason){return new Outcome(Disposition.UNCHANGED,false,Collections.emptyList(),Collections.emptyList(),reason);}
     @Override public Outcome execute(Action action)throws IOException{
         requireHost();if(world.captureBlockSnapshots)return unchanged("世界正在捕获其他动作，未发起写入");
         if(action.force&&fixed.type!=InstanceFacts.Type.CREATIVE)throw new IOException("生存实例不得执行强制覆盖");
         List<int[]> positions=new ArrayList<>();List<Block> blocks=new ArrayList<>();
+        int[] metadata=new int[action.placements.size()];int prepared=0;
         for(Placement member:action.placements){
             int[] p=position(member.target);positions.add(p);if(!chunks.holds(p[0],p[2]))throw new IOException("动作必需区块未持有占用");
             Actual before=at(member.target,p);if(!same(before,member.expected))return unchanged("现场已变化，未发起写入");
             Block target=(Block)Block.blockRegistry.getObject(member.identity);
             if(target==null||!member.identity.equals(Block.blockRegistry.getNameForObject(target)))throw new IOException("目标方块注册身份不可用："+member.identity);
-            metadataStorage.require(member.identity,member.metadata);
-            if(target.hasTileEntity(member.metadata)!=member.tileEntity)throw new IOException("目标状态与平台能力不符");
+            int encoded=ForgeVanillaStateCodec.encode(member.identity,member.state);
+            if(encoded<0)throw new IOException("宿主版本不能编码目标语义状态："+member.identity);
+            metadata[prepared++]=encoded;metadataStorage.require(member.identity,encoded);
+            if(target.hasTileEntity(encoded)!=member.tileEntity)throw new IOException("目标状态与平台能力不符");
             if(member.tileEntity&&!member.identity.equals("minecraft:chest")&&!member.identity.equals("minecraft:trapped_chest"))throw new IOException("该方块实体尚无主体安装能力");
             if(member.tileEntity&&before.identity.equals(member.identity)&&!(world.getTileEntity(p[0],p[1],p[2]) instanceof TileEntityChest))return unchanged("箱体现场方块实体类型不支持");
             boolean configuration=member.tileEntity&&before.identity.equals(member.identity)&&before.tileEntity;
@@ -81,10 +86,10 @@ public final class ForgeConstructionWorld implements ConstructionCapability.Sour
             Placement member=action.placements.get(i);int[] p=positions.get(i);Actual before=at(member.target,p);if(matches(before,member))continue;
             // 已有箱体仅设置朝向，保留当前TE及库存。组合先安装所有成员再通知，避免半床被邻居更新拆掉。
             boolean written;
-            if(member.tileEntity&&before.identity.equals(member.identity)&&before.tileEntity)written=world.setBlockMetadataWithNotify(p[0],p[1],p[2],member.metadata,0);
-            else written=world.setBlock(p[0],p[1],p[2],blocks.get(i),member.metadata,0);
+            if(member.tileEntity&&before.identity.equals(member.identity)&&before.tileEntity)written=world.setBlockMetadataWithNotify(p[0],p[1],p[2],metadata[i],0);
+            else written=world.setBlock(p[0],p[1],p[2],blocks.get(i),metadata[i],0);
             accepted|=written;mutated|=!same(before,at(member.target,p));
-            if(written&&world.getBlock(p[0],p[1],p[2])==blocks.get(i))world.setBlockMetadataWithNotify(p[0],p[1],p[2],member.metadata,0);
+            if(written&&world.getBlock(p[0],p[1],p[2])==blocks.get(i))world.setBlockMetadataWithNotify(p[0],p[1],p[2],metadata[i],0);
         }
         for(int i=0;i<action.placements.size();i++){int[] p=positions.get(i);world.markBlockForUpdate(p[0],p[1],p[2]);world.notifyBlocksOfNeighborChange(p[0],p[1],p[2],blocks.get(i));}
         boolean complete=true,unchanged=true;

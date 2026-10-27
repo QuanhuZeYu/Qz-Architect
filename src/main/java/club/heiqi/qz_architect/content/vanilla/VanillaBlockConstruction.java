@@ -7,18 +7,19 @@ import club.heiqi.qz_architect.core.construction.ScanJob.Material;
 import club.heiqi.qz_architect.core.construction.ScanJob.Result;
 import club.heiqi.qz_architect.core.construction.ScanJob.Status;
 import club.heiqi.qz_architect.core.content.ContentRecord;
+import club.heiqi.qz_architect.core.content.SemanticValue;
 import club.heiqi.qz_architect.core.instance.InstanceFacts;
 import club.heiqi.qz_architect.core.space.SpatialTransform;
 
-/** 单格主体能力；箱子朝向属于可解释配置，修改它不能替换TE或清空已有库存。 */
+/** 主体满足性和动作只依赖正式状态；宿主负责编码，箱子配置保留现场TE与库存。 */
 final class VanillaBlockConstruction implements ConstructionCapability {
-    private final String identity;private final Material material;private final VanillaStateMetadata.Kind kind;private final SpatialTransform transform;
-    VanillaBlockConstruction(String identity,Material material,VanillaStateMetadata.Kind kind,SpatialTransform transform){this.identity=identity;this.material=material;this.kind=kind;this.transform=transform;}
+    private final String identity;private final Material material;private final VanillaBlockState.Kind kind;private final SpatialTransform transform;
+    VanillaBlockConstruction(String identity,Material material,VanillaBlockState.Kind kind,SpatialTransform transform){this.identity=identity;this.material=material;this.kind=kind;this.transform=transform;}
     private Result evaluate(ContentRecord target,ScanJob.Actual actual,InstanceFacts.Type type,boolean force){
-        int metadata=VanillaStateMetadata.metadata(target,kind,transform);boolean te=kind==VanillaStateMetadata.Kind.CHEST;
-        if(metadata<0||!identity.equals(target.contract)||!actual.target.members.isEmpty())return Result.of(Status.UNSUPPORTED,"主体状态或变换不能由本能力表达");
+        SemanticValue state=VanillaBlockState.transform(target,transform);boolean te=kind==VanillaBlockState.Kind.CHEST;
+        if(state==null||!identity.equals(target.contract)||!actual.target.members.isEmpty())return Result.of(Status.UNSUPPORTED,"主体状态或变换不能由本能力表达");
         boolean same=identity.equals(actual.identity)&&actual.tileEntity==te;
-        if(same&&actual.metadata==metadata)return Result.of(Status.SATISFIED,"");
+        if(same&&state.equals(actual.state))return Result.of(Status.SATISFIED,"");
         boolean overwrite=type==InstanceFacts.Type.CREATIVE&&force;
         if(!overwrite&&identity.equals("minecraft:air"))return Result.of(Status.CONFLICT,"目标为空气，现场须由玩家清理");
         boolean configuration=type==InstanceFacts.Type.SURVIVAL&&te&&same;
@@ -31,7 +32,7 @@ final class VanillaBlockConstruction implements ConstructionCapability {
     @Override public Result compare(ContentRecord target,ScanJob.Actual actual,InstanceFacts.Type type){return evaluate(target,actual,type,false);}
     @Override public Plan plan(ContentRecord target,ScanJob.Actual actual,InstanceFacts.Type type,boolean force){
         Result result=evaluate(target,actual,type,force);Action action=null;
-        if(result.status==Status.NEEDED){Placement placement=new Placement(actual.target,identity,VanillaStateMetadata.metadata(target,kind,transform),kind==VanillaStateMetadata.Kind.CHEST,actual);
+        if(result.status==Status.NEEDED){Placement placement=new Placement(actual.target,identity,VanillaBlockState.transform(target,transform),kind==VanillaBlockState.Kind.CHEST,actual);
             action=new Action(Collections.singletonList(placement),type==InstanceFacts.Type.CREATIVE&&force,result.material==null?Collections.emptyList():Collections.singletonList(result.material));}
         return new Plan(result,action);
     }

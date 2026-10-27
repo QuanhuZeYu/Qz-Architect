@@ -1,14 +1,11 @@
 package club.heiqi.qz_architect.client.appearance;
 
 import java.io.IOException;
-import java.util.Arrays;
-import java.util.HashSet;
-import java.util.Set;
 import club.heiqi.qz_architect.client.PreviewPart;
-import club.heiqi.qz_architect.content.vanilla.VanillaContracts;
 import club.heiqi.qz_architect.core.content.ContentRecord;
 import club.heiqi.qz_architect.core.content.SemanticValue;
 import club.heiqi.qz_architect.platform.forge.content.NbtSnapshot;
+import club.heiqi.qz_architect.platform.forge.content.ForgeVanillaStateCodec;
 import cpw.mods.fml.common.eventhandler.SubscribeEvent;
 import net.minecraft.block.Block;
 import net.minecraft.block.BlockDoublePlant;
@@ -24,8 +21,6 @@ import net.minecraftforge.common.MinecraftForge;
  * 来源记录的解释仅赋予外观能力，不成为正式语义、建造或转换能力。 */
 public final class VanillaBlockAppearance {
     private static final float GHOST_ALPHA=1.0F;
-    private static final Set<String> FULL=new HashSet<>(Arrays.asList(VanillaContracts.FULL_BLOCKS));
-    private static final Set<String> STAIRS=new HashSet<>(Arrays.asList(VanillaContracts.STAIRS));
     public interface Renderer {
         AppearanceMesh compile(PreviewPart part,PreviewPart.Cell cell,boolean terrain);
     }
@@ -86,20 +81,7 @@ public final class VanillaBlockAppearance {
         String identity;int metadata=0;
         if(ContentRecord.ENTRY.equals(record.ref.partition)){
             identity=record.contract;
-            if(record.value.type!=SemanticValue.Type.PROPERTIES)return null;
-            if(STAIRS.contains(identity)){
-                String facing=text(record.value,"facing"),half=text(record.value,"half");
-                metadata=direction(facing,new int[]{3,2,1,0});
-                if(metadata<0||!("top".equals(half)||"bottom".equals(half)))return null;
-                if("top".equals(half))metadata|=4;
-            }else if(VanillaContracts.CHEST.equals(identity)||"minecraft:trapped_chest".equals(identity)){
-                metadata=direction(text(record.value,"facing"),new int[]{2,3,4,5});if(metadata<0)return null;
-            }else if(VanillaContracts.BED.equals(identity)){
-                metadata=direction(text(record.value,"facing"),new int[]{2,0,1,3});
-                String role=text(record.value,"role");SemanticValue occupied=property(record.value,"occupied");
-                if(metadata<0||!("head".equals(role)||"foot".equals(role))||occupied==null||occupied.type!=SemanticValue.Type.BOOLEAN)return null;
-                if("head".equals(role))metadata|=8;if(occupied.bits()!=0)metadata|=4;
-            }else if(!FULL.contains(identity)||!record.value.propertyValues().isEmpty())return null;
+            metadata=ForgeVanillaStateCodec.encode(record);if(metadata<0)return null;
         }else{
             SemanticValue value=source(record);if(value==null)return null;
             identity=text(value,"identity");SemanticValue m=property(value,"metadata");
@@ -110,10 +92,6 @@ public final class VanillaBlockAppearance {
         Block block=Block.getBlockFromName(identity);
         if(block==null||block==Blocks.air&&!"minecraft:air".equals(identity))return null;
         return new BlockAccess.State(block,metadata);
-    }
-    private static int direction(String value,int[] metadata){
-        if("north".equals(value))return metadata[0];if("south".equals(value))return metadata[1];
-        if("west".equals(value))return metadata[2];if("east".equals(value))return metadata[3];return -1;
     }
     /** 后台只提取白名单标量，返回值不持有原始 NBT 或实体实例；附件先拆实际 data 包装。 */
     public static SemanticValue snapshot(ContentRecord record)throws IOException{

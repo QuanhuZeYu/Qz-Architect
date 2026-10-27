@@ -64,6 +64,19 @@ public final class SemanticValue {
     private void require(Type expected) {
         if (type != expected) throw new IllegalStateException("值类型：" + type + "，需要：" + expected);
     }
+    /** 快照预算的保守结构估算，包含容器、属性键及子值；不复制BYTES正文。 */
+    public long memoryBytes() {
+        long size=80;
+        if(type==Type.TEXT)return Math.addExact(size,48L+Math.multiplyExact(text.length(),2L));
+        if(type==Type.BYTES)return Math.addExact(size,32L+bytes.length);
+        if(type==Type.LIST){size=Math.addExact(size,48L+Math.multiplyExact(list.size(),8L));for(SemanticValue value:list)size=Math.addExact(size,value.memoryBytes());}
+        if(type==Type.PROPERTIES){
+            size=Math.addExact(size,96);
+            for(Map.Entry<String,SemanticValue> property:properties.entrySet())
+                size=Math.addExact(size,Math.addExact(128L+Math.multiplyExact(property.getKey().length(),2L),property.getValue().memoryBytes()));
+        }
+        return size;
+    }
     @Override public boolean equals(Object other) {
         if (!(other instanceof SemanticValue)) return false;
         SemanticValue value = (SemanticValue) other;

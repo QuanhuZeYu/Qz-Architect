@@ -15,6 +15,7 @@ import java.util.function.Consumer;
 import club.heiqi.qz_architect.core.capture.SnapshotBudget;
 import club.heiqi.qz_architect.core.content.ContentRecord;
 import club.heiqi.qz_architect.core.content.RecordRef;
+import club.heiqi.qz_architect.core.content.SemanticValue;
 import club.heiqi.qz_architect.core.instance.InstanceFacts;
 import club.heiqi.qz_architect.core.job.JobScheduler;
 import club.heiqi.qz_architect.core.job.JobStep;
@@ -45,11 +46,15 @@ public final class ScanJob implements JobScheduler.Job {
         }
     }
     public static final class Actual {
-        public final Target target;public final String identity;public final int metadata;public final boolean tileEntity;
+        public final Target target;public final String identity;public final SemanticValue state;public final boolean tileEntity;
+        /** 同一Source内的原始观测凭证，只用于并发核对和诊断，不参与状态解释或空间变换。 */
+        public final int sourceToken;
         public final List<Actual> members;public final boolean solidSupport;
-        public Actual(Target target,String identity,int metadata,boolean tileEntity){this(target,identity,metadata,tileEntity,true,java.util.Collections.emptyList());}
-        public Actual(Target target,String identity,int metadata,boolean tileEntity,boolean solidSupport,List<Actual> members){this.target=target;this.identity=Objects.requireNonNull(identity);this.metadata=metadata;this.tileEntity=tileEntity;this.solidSupport=solidSupport;this.members=java.util.Collections.unmodifiableList(new ArrayList<>(members));}
-        public long bytes(){long size=Math.addExact(target.semanticBytes,192L+identity.length()*2L);for(Actual member:members)size=Math.addExact(size,member.bytes());return size;}
+        /** state为null表示宿主尚无正式解释；sourceToken仍保留现场变化。 */
+        public Actual(Target target,String identity,SemanticValue state,int sourceToken,boolean tileEntity,boolean solidSupport,List<Actual> members){
+            this.target=target;this.identity=Objects.requireNonNull(identity);this.state=state;this.sourceToken=sourceToken;this.tileEntity=tileEntity;this.solidSupport=solidSupport;this.members=java.util.Collections.unmodifiableList(new ArrayList<>(members));
+        }
+        public long bytes(){long size=Math.addExact(target.semanticBytes,224L+identity.length()*2L);if(state!=null)size=Math.addExact(size,state.memoryBytes());for(Actual member:members)size=Math.addExact(size,member.bytes());return size;}
     }
     public interface Source extends AutoCloseable { Actual read(Target target) throws IOException;
         /** 单个现场值的保守上界；平台注册表变化后，新用途重新声明。 */
