@@ -56,12 +56,13 @@ final class ForgeCreativeRestoreBackend implements CreativeRestoreJob.Backend {
     private volatile boolean cancelled;
     private volatile long errors,total;
     private volatile String detail="打开流式恢复来源";
-    private int stage,followupCursor;
+    private int stage,outstanding;
+    private boolean blocksEnded;
     private long entityOrdinal,lightX,lightZ,minLightX,minLightZ,maxLightX,maxLightZ;
     private long[] deferred;
     private CellRead reading;
-    // 上一批结果由宿主标记；下一后台机会只为实际成功方块生成后续动作。
-    private final List<Work> followups=new ArrayList<>();
+    // prepared 仅归当前 preparing 槽；已发布的 Work 只由各批 Completion 持有。
+    // deferredWork/queuedWork 是既有的单条解码工作区，不会进入两个批次闭包。
     private boolean lightsEnded;
 
     ForgeCreativeRestoreBackend(InstanceFacts facts,BlueprintLibrary library,ForgeCreativeRestoreWorld world){
@@ -73,9 +74,10 @@ final class ForgeCreativeRestoreBackend implements CreativeRestoreJob.Backend {
     @Override public String diagnostics(){return attachmentDiagnostic;}
     @Override public long total(){return total;}
     @Override public long errors(){return errors;}
-    @Override public void problem(Throwable error){
+    @Override public synchronized void problem(Throwable error){
         errors=Math.incrementExact(errors);
-        ServerRuntime.LOG.error("创造复原跳过错误 instance="+facts.id+" phase="+PHASES[Math.min(stage,PHASES.length-1)]+" errors="+errors,error);
+        // 前瞻时后台 stage 可能领先宿主；动作错误自身已携带真实 phase 与坐标。
+        ServerRuntime.LOG.error("创造复原跳过错误 instance="+facts.id+" errors="+errors,error);
     }
     @Override public long prepare(long available)throws IOException {
         check();card=library.file(facts.content.id);version=Files.readAttributes(card,BasicFileAttributes.class);
@@ -195,38 +197,63 @@ final class ForgeCreativeRestoreBackend implements CreativeRestoreJob.Backend {
         @Override public void apply()throws IOException{throw new IOException(message);}
         @Override public int phase(){return phase;}
     };}
-    private boolean flushFollowups(long deadline)throws IOException {
-        while(followupCursor<followups.size()){
-            check();if(System.nanoTime()>=deadline)return false;
-            Work work=followups.get(followupCursor++);if(!work.applied)continue;
-            if(work.tile)append(1,work.encode());
-            byte[] location=new Work(4,work.x,work.y,work.z,work.identity,work.metadata,null,work.tile).encode();
-            append(4,location);append(5,location);
+    /** 后台串行拥有每批游标；宿主 flush 后重新提交任务，才读取 Work.applied。 */
+    private final class BatchCompletion implements CreativeRestoreJob.Completion {
+        private final List<Work> work;
+        private int cursor;
+        private boolean done;
+        BatchCompletion(List<Work> work){this.work=work;outstanding++;}
+        @Override public boolean complete(long workNanos)throws IOException {
+            if(done)return true;
+            long deadline=System.nanoTime()+workNanos;boolean attempted=false;
+            while(cursor<work.size()&&(!attempted||System.nanoTime()<deadline)){
+                attempted=true;check();Work item=work.get(cursor);
+                if(item.phase==0&&item.applied){
+                    if(item.tile)append(1,item.encode());
+                    byte[] location=new Work(4,item.x,item.y,item.z,item.identity,item.metadata,null,item.tile).encode();
+                    append(4,location);append(5,location);
+                }
+                work.set(cursor++,null);
+            }
+            if(cursor<work.size())return false;
+            work.clear();done=true;outstanding--;return true;
         }
-        followups.clear();followupCursor=0;return true;
+    }
+    private CreativeRestoreJob.Next empty(long minimum,boolean exhausted,boolean blockedOnAck){
+        return new CreativeRestoreJob.Next(java.util.Collections.emptyList(),minimum,exhausted,0,blockedOnAck,null);
+    }
+    private CreativeRestoreJob.Next publish(List<CreativeRestoreJob.Operation> operations,List<Work> work,long occupied){
+        return new CreativeRestoreJob.Next(operations,512,false,occupied,false,new BatchCompletion(work));
     }
     @Override public CreativeRestoreJob.Next next(long available,long limit,long workNanos)throws IOException {
         // 沿用调用方本次响应预算的时长；后台从实际开始时起算，不把排队时间误算成工作时间。
         long deadline=System.nanoTime()+workNanos;
-        unchanged();if(!flushFollowups(deadline))return new CreativeRestoreJob.Next(new ArrayList<>(),512,false);
+        unchanged();
         if(attachments==null){ensureDirectory();attachments=new ForgeConstructionAttachments(facts,units,reader,directory,this::check,this::problem);}
         if(!attachments.advance(deadline)){
             long now=System.nanoTime();if(now-lastIndexProgress>=java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(200)){detail=attachments.progress();lastIndexProgress=now;}
-            unchanged();return new CreativeRestoreJob.Next(java.util.Collections.emptyList(),512,false);
+            unchanged();return empty(512,false,false);
         }
-        List<CreativeRestoreJob.Operation> operations=new ArrayList<>();long occupied=0,minimum=512;Work first=null;boolean attempted=false;
+        List<CreativeRestoreJob.Operation> operations=new ArrayList<>();List<Work> batchWork=new ArrayList<>();
+        long occupied=0,minimum=512;Work first=null;boolean attempted=false;
         while(stage<PHASES.length&&occupied<available&&(!attempted||System.nanoTime()<deadline)){
             attempted=true;
             check();int phase=PHASES[stage];Work work;byte[] payload;long workCharge;
             if(queuedWork!=null){
                 work=queuedWork;workCharge=queuedCharge;
+                if(workCharge>limit){
+                    if(available-occupied<512){minimum=512;break;}
+                    queuedWork=null;operations.add(rejected(work.phase,"待交接动作超过当前快照额度 phase="+work.phase));occupied+=512;continue;
+                }
                 if(workCharge>available-occupied){minimum=workCharge;break;}
                 queuedWork=null;
             }else if(phase==0){
                 if(unit==null){
-                    ConstructionUnits.Unit bounds=units.next();
+                    ConstructionUnits.Unit bounds=blocksEnded?null:units.next();
                     if(bounds==null){
-                        if(!prepared.isEmpty())return publishUnit(false);
+                        blocksEnded=true;
+                        if(!prepared.isEmpty())return publishUnit();
+                        if(outstanding!=0)return empty(512,false,true);
                         for(ConstructionSliceSpool spool:spools)if(spool!=null)spool.seal(true);
                         stage++;continue;
                     }
@@ -236,7 +263,7 @@ final class ForgeCreativeRestoreBackend implements CreativeRestoreJob.Backend {
                 long[] point=deferred==null?unit.bounds.next():deferred;deferred=null;
                 if(point==null){
                     try{unit.close();}finally{unit=null;}
-                    if(!prepared.isEmpty())return publishUnit(false);
+                    if(!prepared.isEmpty())return publishUnit();
                     continue;
                 }
                 try{
@@ -252,31 +279,45 @@ final class ForgeCreativeRestoreBackend implements CreativeRestoreJob.Backend {
                     deferred=point;
                     // 已解码的单条工作区与原有 reading 一样有片段上限；下一批无需重读已消费的附加流。
                     deferredWork=work;
-                    if(!prepared.isEmpty())return publishUnit(false);
+                    if(!prepared.isEmpty())return publishUnit();
                     minimum=charged;break;
                 }
                 prepared.add(work);preparedBytes+=charged;total=Math.incrementExact(total);
                 continue;
             }else if(phase==3){
-                if(lightsEnded){stage++;if(!operations.isEmpty())break;continue;}
+                if(lightsEnded){
+                    if(!operations.isEmpty())break;
+                    if(outstanding!=0)return empty(512,false,true);
+                    stage++;continue;
+                }
                 work=new Work(3,Math.toIntExact(lightX*16),0,Math.toIntExact(lightZ*16),"",0,null,false);payload=work.encode();
                 if(charge(payload.length)>limit){
+                    if(available-occupied<512){minimum=512;break;}
                     operations.add(rejected(phase,"光照动作超过当前快照额度 @ "+lightX+","+lightZ));occupied+=512;
                     if(lightZ<maxLightZ)lightZ++;else{lightZ=minLightZ;if(lightX<maxLightX)lightX++;else lightsEnded=true;}total=Math.incrementExact(total);continue;
                 }
                 if(charge(payload.length)>available-occupied){minimum=charge(payload.length);break;}
                 if(lightZ<maxLightZ)lightZ++;else{lightZ=minLightZ;if(lightX<maxLightX)lightX++;else lightsEnded=true;}total=Math.incrementExact(total);workCharge=charge(payload.length);
             }else if(phase==2){
-                if(entityOrdinal==reader.entityCount()){stage++;break;}
+                if(entityOrdinal==reader.entityCount()){
+                    if(!operations.isEmpty())break;
+                    if(outstanding!=0)return empty(512,false,true);
+                    stage++;continue;
+                }
                 try{work=entity(reader.entity(entityOrdinal));payload=work.encode();}
-                catch(IOException|RuntimeException error){check();problem(new IOException("实体来源失败 ordinal="+entityOrdinal,error));entityOrdinal++;occupied+=512;continue;}
+                catch(IOException|RuntimeException error){check();problem(new IOException("实体来源失败 ordinal="+entityOrdinal,error));entityOrdinal++;continue;}
                 long charged=charge(payload.length);
-                if(charged>limit){problem(new IOException("单条实体资料超过快照额度 ordinal="+entityOrdinal));entityOrdinal++;occupied+=512;continue;}
+                if(charged>limit){problem(new IOException("单条实体资料超过快照额度 ordinal="+entityOrdinal));entityOrdinal++;continue;}
                 if(charged>available-occupied){minimum=charged;break;}entityOrdinal++;total=Math.incrementExact(total);workCharge=charged;
             }else{
                 ConstructionSliceSpool spool=spools[phase];int length=spool==null?-1:spool.nextLength();
-                if(length<0){if(spool!=null)spool.close();stage++;if(!operations.isEmpty())break;continue;}
+                if(length<0){
+                    if(!operations.isEmpty())break;
+                    if(outstanding!=0)return empty(512,false,true);
+                    if(spool!=null)spool.close();stage++;continue;
+                }
                 if(charge(length)>limit){
+                    if(available-occupied<512){minimum=512;break;}
                     spool.read();operations.add(rejected(phase,"后续动作超过当前快照额度 phase="+phase));occupied+=512;continue;
                 }
                 if(charge(length)>available-occupied){minimum=charge(length);break;}
@@ -287,20 +328,21 @@ final class ForgeCreativeRestoreBackend implements CreativeRestoreJob.Backend {
                 queuedWork=work;queuedCharge=workCharge;break;
             }
             if(first==null)first=work;
-            operations.add(work.operation());occupied+=workCharge;
+            operations.add(work.operation());batchWork.add(work);occupied+=workCharge;
         }
         unchanged();detail=stage==0?"流式准备16³建造单元（已就绪 "+prepared.size()+" 格）":stage<NAMES.length?NAMES[stage]:"恢复清单已消费";
-        return new CreativeRestoreJob.Next(operations,operations.isEmpty()?minimum:512,stage==PHASES.length);
+        return operations.isEmpty()?empty(minimum,stage==PHASES.length,false):publish(operations,batchWork,occupied);
     }
     /** 未完成的单元跨后台时间片继续积累，完成单元或用尽快照额度才交接宿主。 */
-    private CreativeRestoreJob.Next publishUnit(boolean exhausted)throws IOException {
+    private CreativeRestoreJob.Next publishUnit()throws IOException {
         unchanged();List<CreativeRestoreJob.Operation> result=new ArrayList<>(prepared.size());
-        for(Work work:prepared){result.add(work.operation());followups.add(work);}
-        prepared.clear();preparedBytes=0;detail="合批恢复16³建造单元";
-        return new CreativeRestoreJob.Next(result,512,exhausted);
+        List<Work> work=new ArrayList<>(prepared);
+        for(Work item:work)result.add(item.operation());
+        long bytes=preparedBytes;prepared.clear();preparedBytes=0;detail="合批恢复16³建造单元";
+        return publish(result,work,bytes);
     }
     @Override public void close()throws IOException {
-        reading=null;deferredWork=null;queuedWork=null;prepared.clear();preparedBytes=0;followups.clear();IOException failure=null;
+        reading=null;deferredWork=null;queuedWork=null;prepared.clear();preparedBytes=0;IOException failure=null;
         if(unit!=null)try{unit.close();}catch(IOException error){failure=error;}finally{unit=null;}
         for(int i=0;i<spools.length;i++)if(spools[i]!=null)try{spools[i].close();}catch(IOException error){failure=merge(failure,error);}finally{spools[i]=null;}
         if(attachments!=null)try{attachments.close();}catch(IOException error){failure=merge(failure,error);}

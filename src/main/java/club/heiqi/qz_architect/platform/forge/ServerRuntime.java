@@ -509,11 +509,16 @@ public final class ServerRuntime implements SingleplayerSession.Backend {
         java.util.concurrent.CompletableFuture<Void> restoresClosed = restores.close();
         materialDemands.close();
         FMLCommonHandler.instance().bus().unregister(driver);
+        java.util.List<java.util.concurrent.CompletableFuture<Void>> capturesClosed=new java.util.ArrayList<>();
         for (CaptureJob job : jobs.values()) {
             try { job.stop(); } catch (IOException | RuntimeException e) { LOG.error("停机清理捕获失败：" + job.request.id, e); }
+            capturesClosed.add(job.closedCompletion());
         }
         // 先让每个作业在自己的 owner 后台排尾收尾，再关闭队列；宿主不等待文件工作者。
-        metadataWorker.shutdown(); libraryWorker.shutdown(); captureWorker.shutdown();
+        metadataWorker.shutdown(); libraryWorker.shutdown();
+        // 拒绝后的清理可能移交兜底后台，仍须等待同一作业收尾后再删除 Runtime 目录。
+        java.util.concurrent.CompletableFuture.allOf(capturesClosed.toArray(new java.util.concurrent.CompletableFuture<?>[0]))
+            .whenComplete((ignored,failure)->captureWorker.shutdown());
         // 恢复作业可能在在途 Future 完成时才投递收尾；实际完成后才关闭其 owner。
         restoresClosed.whenComplete((ignored, failure) -> constructionWorker.shutdown());
         settingsExecutor.shutdown();

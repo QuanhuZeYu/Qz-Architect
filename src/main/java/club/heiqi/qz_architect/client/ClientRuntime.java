@@ -258,7 +258,6 @@ public final class ClientRuntime {
         toolController.tick();
         prepareCaptureSelection(mc);
         if(mc.theWorld==null||mc.thePlayer==null){clearWorldPreviews();if(!sessions.isEmpty())closeAll();return;}
-        boolean acquired=false;
         for(PreviewSession s:new ArrayList<>(sessions.values())){
             if(s.dimension!=mc.thePlayer.dimension){close(s.id);continue;}
             if(s.lease!=null&&!s.lease.valid()){
@@ -270,11 +269,6 @@ public final class ClientRuntime {
             }
             s.active=s.distanceSquared(mc.thePlayer.posX,mc.thePlayer.posY,mc.thePlayer.posZ)<=distance*distance;
             if(!s.active&&s.lease!=null){s.invalidate();retireLease(s.lease);s.lease=null;s.status="展示距离外";}
-            if(!acquired&&s.active&&s.lease==null&&!s.failed&&!s.opening&&(s.transform!=null||s.openingAnchor!=null)){
-                acquired=true;
-                if(s.transform==null)acquire(s,s.openingAnchor[0],s.openingAnchor[1],s.openingAnchor[2]);
-                else acquire(s,s.transform.anchor(SpatialTransform.Axis.X),s.transform.anchor(SpatialTransform.Axis.Y),s.transform.anchor(SpatialTransform.Axis.Z));
-            }
         }
         preparation.discardObsolete();
         if(System.nanoTime()>=deadline)return;
@@ -288,13 +282,20 @@ public final class ClientRuntime {
         });
     }
     private void fillPreparation(List<PreviewSession> list,long deadline){
+        // 在途租约和局部槽位各自背压；有空位便补充，不按 tick 限制提交次数。
+        for(PreviewSession s:list){
+            if(System.nanoTime()>=deadline)break;
+            if(s.closed||!s.active||s.lease!=null||s.failed||s.opening||(s.transform==null&&s.openingAnchor==null))continue;
+            if(s.transform==null)acquire(s,s.openingAnchor[0],s.openingAnchor[1],s.openingAnchor[2]);
+            else acquire(s,s.transform.anchor(SpatialTransform.Axis.X),s.transform.anchor(SpatialTransform.Axis.Y),s.transform.anchor(SpatialTransform.Axis.Z));
+        }
         // 每轮每用途先取一个，再轮转填满有限前瞻；后台可与当前外观生成重叠。
         boolean added;
         do{
             added=false;
             for(PreviewSession s:list){
                 if(!preparation.hasRoom()||System.nanoTime()>=deadline)break;
-                if(!s.active||s.failed||s.lease==null||!s.lease.valid())continue;
+                if(s.closed||!s.active||s.failed||s.lease==null||!s.lease.valid())continue;
                 PreviewPart.Key key=s.nextPart();
                 if(key!=null&&preparation.request(s,key)){s.partRequested();added=true;}
             }

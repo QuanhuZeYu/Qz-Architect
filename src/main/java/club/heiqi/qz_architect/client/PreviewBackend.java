@@ -120,14 +120,14 @@ public final class PreviewBackend {
     private final Runnable sceneDraw=this::drawScene,sectionDraw=this::drawSections;
     private Collection<PreviewSession> renderingSessions;
     private double cameraX,cameraY,cameraZ;
-    private long renderBudget,renderNanos,maxRenderNanos,candidateFaces;
-    private int drawCalls,orderCursor,uploadCursor,totalSections,culledSections;
+    private long preparationDeadline,renderNanos,maxRenderNanos,candidateFaces;
+    private int drawCalls,prepareCursor,totalSections,culledSections;
     public String inspect(){return "分区draw="+drawCalls+"，可见分区="+(totalSections-culledSections)+"/"+totalSections
         +"，视锥剔除="+culledSections+"，视锥内候选面="+candidateFaces+"，本帧绘制ns="+renderNanos+"，最长绘制ns="+maxRenderNanos;}
     void close(){batch.close();}
     public void render(Collection<PreviewSession> sessions,double cx,double cy,double cz,long budgetNanos){
-        long start=System.nanoTime();drawCalls=totalSections=culledSections=0;candidateFaces=0;
-        renderingSessions=sessions;cameraX=cx;cameraY=cy;cameraZ=cz;renderBudget=budgetNanos;commands.clear();
+        long start=System.nanoTime(),deadline=start+budgetNanos;drawCalls=totalSections=culledSections=0;candidateFaces=0;
+        renderingSessions=sessions;cameraX=cx;cameraY=cy;cameraZ=cz;commands.clear();
         try{
             frustum.capture();
             for(PreviewSession s:sessions)if(s.active&&s.transform!=null&&s.opacity>0){
@@ -138,11 +138,7 @@ public final class PreviewBackend {
                     candidateFaces+=mesh.section.faceCount();commands.add(mesh);
                 }
             }
-            long orderDeadline=System.nanoTime()+budgetNanos/2;
-            for(int count=0;count<commands.size()&&System.nanoTime()<orderDeadline;count++){
-                if(orderCursor>=commands.size())orderCursor=0;
-                commands.get(orderCursor++).section.advanceOrder(orderDeadline);
-            }
+            preparationDeadline=deadline;
             for(int index=0;index<commands.size();index++)drawCommands.add(commands.get(index));
             sortCommands();state.run(sceneDraw);
         }finally{
@@ -190,11 +186,18 @@ public final class PreviewBackend {
             }
         }finally{GL11.glPopMatrix();}
     }
-    private void drawSections(){
-        long deadline=System.nanoTime()+renderBudget/2;
+    /** 排序与上传共享同一软截止时间，已开始的单次 GL 上传允许自然完成。 */
+    private void prepareSections(long deadline){
+        // 每个分区先提交上轮结果再排序；轮转游标让昂贵分区耗尽预算后仍能继续其它分区。
         for(int count=0;count<commands.size()&&System.nanoTime()<deadline;count++){
-            if(uploadCursor>=commands.size())uploadCursor=0;commands.get(uploadCursor++).section.upload(deadline);
+            if(prepareCursor>=commands.size())prepareCursor=0;
+            PreviewSection section=commands.get(prepareCursor++).section;
+            section.upload(deadline);section.advanceOrder(deadline);section.upload(deadline);
         }
+    }
+    private void drawSections(){
+        // 上传和绘制共用 batch 的 GL 绑定保存/恢复作用域。
+        prepareSections(preparationDeadline);
         for(Mesh mesh:drawCommands)if(batch.draw(mesh.section))drawCalls++;
     }
     private void boundVertex(PreviewBounds bounds,int corner){

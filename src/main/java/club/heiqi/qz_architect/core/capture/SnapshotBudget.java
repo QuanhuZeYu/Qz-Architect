@@ -20,9 +20,14 @@ public final class SnapshotBudget {
     }
     /** 登记等待和检查余量在同一把锁内，释放通知不会落在二者之间丢失。 */
     public synchronized long acquire(JobScheduler.Job job, long minimum) {
-        long available = Math.max(0, limit - used);
-        if (available < minimum) { waiters.put(job, minimum); return 0; }
-        waiters.remove(job); used += available; peak = Math.max(peak, used); return available;
+        return acquire(job,minimum,Long.MAX_VALUE);
+    }
+    /** 前瞻批次只取自身上限，给执行中和待准备的资料共同留在共享额度内。 */
+    public synchronized long acquire(JobScheduler.Job job,long minimum,long maximum) {
+        if(minimum<=0||maximum<minimum)throw new IllegalArgumentException("快照预留范围非法");
+        long available=Math.min(maximum,Math.max(0,limit-used));
+        if(available<minimum){waiters.put(job,minimum);return 0;}
+        waiters.remove(job);used+=available;peak=Math.max(peak,used);return available;
     }
     public synchronized void release(long bytes) {
         if (bytes < 0 || bytes > used) throw new IllegalStateException("快照额度释放不匹配");

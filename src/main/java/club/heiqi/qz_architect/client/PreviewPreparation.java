@@ -57,11 +57,9 @@ final class PreviewPreparation {
                 for (; cursor < submitted.size(); cursor++) { Ticket abandoned = submitted.get(cursor); post.accept(() -> retire(abandoned)); }
             }
         }); }
-        catch (RejectedExecutionException error) {
-            for (Ticket ticket : submitted) {
-                boolean current = ticket.current(); ticket.cancelled = true; tickets.remove(ticket);
-                if (current) failed.accept(ticket.session, "预览准备队列已满，请重试");
-            }
+        catch (RejectedExecutionException busy) {
+            // 有界队列饱和只表示背压，保留原票据占位，下次激活再提交。
+            batch.addAll(submitted);
         }
     }
 
@@ -89,7 +87,10 @@ final class PreviewPreparation {
     /** 在同一客户端预算内连续消费已就绪局部，不为每个局部额外等待一个 tick。 */
     void advance(long deadline, Runnable refill) {
         discardObsolete();
-        while (System.nanoTime() < deadline && !ready.isEmpty()) {
+        while (System.nanoTime() < deadline) {
+            // 空队列也先接收已经完成的后台回执；没有就绪资料才让出，绝不忙等。
+            refill.run();
+            if (System.nanoTime() >= deadline || ready.isEmpty()) return;
             Ticket ticket = ready.peekFirst();
             if (!ticket.current()) { ready.removeFirst(); retire(ticket); continue; }
             long start = System.nanoTime();
@@ -110,7 +111,7 @@ final class PreviewPreparation {
                 long elapsed = System.nanoTime() - start; buildNanos += elapsed;
                 maxBuildStepNanos = Math.max(maxBuildStepNanos, elapsed);
             }
-            ready.removeFirst(); tickets.remove(ticket); refill.run();
+            ready.removeFirst(); tickets.remove(ticket);
         }
     }
 
