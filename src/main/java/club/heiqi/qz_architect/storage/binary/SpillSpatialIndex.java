@@ -3,14 +3,18 @@ package club.heiqi.qz_architect.storage.binary;
 import java.io.Closeable;
 import java.io.IOException;
 import java.io.RandomAccessFile;
+import java.nio.ByteBuffer;
 import java.nio.file.Path;
 
-/** 稀疏归属桶头与链都在磁盘，查询比较完整坐标；不随记录数增长 heap。
- * 固定桶仅筛选候选，业务位置和归属仍由分类记录表达。 */
+/** 稀疏归属链顺序落盘，固定桶头驻留到关闭时批量写出；不随记录数增长 heap。
+ * 固定桶仅筛选候选，业务位置和归属仍由分类记录表达。写入期间没有索引读取者。 */
 final class SpillSpatialIndex implements Closeable {
     static final int BUCKETS = 4096, ROW_SIZE = 40;
     final Path headsPath, rowsPath;
     private final RandomAccessFile heads, rows;
+    private final ByteBuffer headValues = ByteBuffer.allocate(BUCKETS * Long.BYTES);
+    private final ByteBuffer rowBuffer = ByteBuffer.allocate(ROW_SIZE * 1024);
+    private boolean closed;
     long count;
     SpillSpatialIndex(Path directory, String name) throws IOException {
         headsPath = directory.resolve(name + "-heads.idx"); rowsPath = directory.resolve(name + "-rows.idx");
@@ -30,10 +34,29 @@ final class SpillSpatialIndex implements Closeable {
         hash ^= hash >>> 16; return hash & (BUCKETS - 1);
     }
     void add(long x, long y, long z, long id) throws IOException {
-        long bucket = bucket(x, y, z) * 8L; heads.seek(bucket); long previous = heads.readLong();
-        rows.seek(count * ROW_SIZE); rows.writeLong(x); rows.writeLong(y); rows.writeLong(z);
-        rows.writeLong(previous); rows.writeLong(id); count = Math.incrementExact(count);
-        heads.seek(bucket); heads.writeLong(count);
+        if (closed) throw new IOException("稀疏索引已经关闭");
+        long nextCount = Math.incrementExact(count);
+        if (rowBuffer.remaining() < ROW_SIZE) flushRows();
+        int bucket = bucket(x, y, z) * Long.BYTES;
+        // 保持大端 x/y/z/前链/记录编号，桶头仍是从 1 开始的行号。
+        rowBuffer.putLong(x).putLong(y).putLong(z).putLong(headValues.getLong(bucket)).putLong(id);
+        headValues.putLong(bucket, nextCount); count = nextCount;
     }
-    @Override public void close() throws IOException { try { heads.close(); } finally { rows.close(); } }
+    private void flushRows() throws IOException {
+        if (rowBuffer.position() == 0) return;
+        long start = count - rowBuffer.position() / ROW_SIZE;
+        rows.seek(Math.multiplyExact(start, ROW_SIZE));
+        rows.write(rowBuffer.array(), 0, rowBuffer.position()); rowBuffer.clear();
+    }
+    @Override public void close() throws IOException {
+        if (closed) return;
+        closed = true;
+        IOException failure = null;
+        // finish 在关闭成功后才复制索引；取消和失败关闭也释放全部文件句柄。
+        try { flushRows(); heads.seek(0); heads.write(headValues.array()); }
+        catch (IOException e) { failure = e; }
+        for (RandomAccessFile file : new RandomAccessFile[] { heads, rows }) try { file.close(); }
+        catch (IOException e) { if (failure == null) failure = e; else failure.addSuppressed(e); }
+        if (failure != null) throw failure;
+    }
 }

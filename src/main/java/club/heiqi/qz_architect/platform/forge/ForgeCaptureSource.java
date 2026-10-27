@@ -27,14 +27,14 @@ import club.heiqi.qz_architect.storage.binary.ValueCodec;
 public final class ForgeCaptureSource implements CaptureJob.Source {
     private final WorldServer world;
     private final CaptureRequest request;
-    private static final int UNIT_SIZE = 16;
+    private static final int UNIT_SIZE = club.heiqi.qz_architect.core.capture.CaptureProgress.UNIT_SIZE;
     private static final int UNIT_PAGES = UNIT_SIZE / BodyWriter.PAGE_SIZE;
     private final ForgeConstructionChunks chunks;
     private final Chunk[] window = new Chunk[4];
     private int windowX, windowZ;
     private boolean windowOpen;
     private long ux, uy, uz, px, py, pz, collected;
-    private long chunkLoads, loadNanos, maxLoadNanos, units;
+    private long chunkLoads, loadNanos, maxLoadNanos, units,startedUnits;
     private int cursor;
     private boolean finished, blocksFinished;
     private volatile boolean closed;
@@ -54,6 +54,7 @@ public final class ForgeCaptureSource implements CaptureJob.Source {
         long unitX=ux,unitY=uy,unitZ=uz,occupied=128;
         ArrayList<Batch> parts=new ArrayList<>(UNIT_PAGES*UNIT_PAGES*UNIT_PAGES);
         while (!blocksFinished && ux==unitX && uy==unitY && uz==unitZ && System.nanoTime()<deadline) {
+            startedUnits=Math.max(startedUnits,units+1);
             Batch part;
             try { part=collectPage(deadline,availableBytes-occupied); }
             catch (CaptureJob.SnapshotSpaceException space) { if(parts.isEmpty())throw space;break; }
@@ -62,7 +63,7 @@ public final class ForgeCaptureSource implements CaptureJob.Source {
             if(cursor!=part.pageCells)break;
             cursor=0;advancePage();
         }
-        return parts.isEmpty()?null:new UnitBatch(parts.toArray(new Batch[0]),occupied);
+        return parts.isEmpty()?null:new UnitBatch(parts.toArray(new Batch[0]),occupied,units);
     }
     private Batch collectPage(long deadline,long availableBytes)throws IOException {
         int ny = (int) Math.min(BodyWriter.PAGE_SIZE, request.sizeY() - py * BodyWriter.PAGE_SIZE);
@@ -241,6 +242,7 @@ public final class ForgeCaptureSource implements CaptureJob.Source {
     @Override public boolean finished() { return finished; }
     @Override public String progress() { return "格位=" + collected + "，页=(" + px + "," + py + "," + pz + ")，页内=" + cursor + "，单元="+units+"，区块获取="+chunkLoads+"，区块获取ns="+loadNanos+"，最长区块获取ns="+maxLoadNanos+"，实体="+entitySequence+"，实体区块=("+entityChunkX+","+entityChunkZ+")，采集结束=" + finished; }
     @Override public long completedCells() { return collected; }
+    @Override public long startedUnits() { return startedUnits; }
     @Override public long totalCells() { return Math.multiplyExact(Math.multiplyExact(request.sizeX(),request.sizeY()),request.sizeZ()); }
     @Override public long capturedEntities() { return entitySequence; }
     @Override public void close() {
@@ -282,7 +284,9 @@ public final class ForgeCaptureSource implements CaptureJob.Source {
     public static final class UnitBatch implements SnapshotBatch {
         public Batch[] parts;
         private final long bytes;
-        UnitBatch(Batch[] parts,long bytes){this.parts=parts;this.bytes=bytes;}
+        private final long units;
+        UnitBatch(Batch[] parts,long bytes,long units){this.parts=parts;this.bytes=bytes;this.units=units;}
+        @Override public long completedUnits(){return units;}
         @Override public long occupiedBytes(){return bytes;}
         @Override public void release(){if(parts!=null){for(Batch part:parts)part.release();parts=null;}}
     }

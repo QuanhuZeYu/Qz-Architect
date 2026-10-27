@@ -89,7 +89,12 @@ public final class ToolController {
         public final long[] first,second;
         Selection(long[] first,long[] second){this.first=first==null?null:first.clone();this.second=second==null?null:second.clone();}
     }
-    public Selection selection(){return new Selection(first,second);}
+    private Selection cachedSelection=new Selection(null,null);
+    private Selection snapshot(long[] a,long[] b){
+        if(!java.util.Arrays.equals(cachedSelection.first,a)||!java.util.Arrays.equals(cachedSelection.second,b))cachedSelection=new Selection(a,b);
+        return cachedSelection;
+    }
+    public Selection selection(){return snapshot(first,second);}
     public void setCorner(int index,long x,long y,long z){
         if(index<0||index>1)throw new IllegalArgumentException("非法角点");
         long[] point={x,y,z};if(index==0)first=point;else second=point;for(int axis=0;axis<3;axis++)coordinates[index][axis]=Long.toString(point[axis]);
@@ -171,10 +176,10 @@ public final class ToolController {
         return new long[]{(long)Math.floor(eye.xCoord+look.xCoord*3),(long)Math.floor(eye.yCoord+look.yCoord*3),(long)Math.floor(eye.zCoord+look.zCoord*3)};
     }
     public Selection previewSelection(){
-        Minecraft mc=Minecraft.getMinecraft();if(mc.thePlayer==null||mc.thePlayer.dimension!=dimension)return new Selection(null,null);
-        if(first==null&&picking<0)return new Selection(aim(),null);
-        if(first!=null&&(second==null||picking==1))return new Selection(first,aim());
-        if(picking==0)return new Selection(aim(),second);
+        Minecraft mc=Minecraft.getMinecraft();if(mc.thePlayer==null||mc.thePlayer.dimension!=dimension)return snapshot(null,null);
+        if(first==null&&picking<0)return snapshot(aim(),null);
+        if(first!=null&&(second==null||picking==1))return snapshot(first,aim());
+        if(picking==0)return snapshot(aim(),second);
         return selection();
     }
 }

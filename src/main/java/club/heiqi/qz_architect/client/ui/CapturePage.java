@@ -61,6 +61,11 @@ final class CapturePage {
             ui.header(panel,"capture","capture_hint",this::leave);
             SceneNode body=ui.scroll(panel);
             CaptureDraftEditor editor=new CaptureDraftEditor(page,ui,controller,()->{revision.get();return current()&&!closing&&ready;},this::leave);body.add(editor.node);
+            SceneNode legend=ui.section(body,"capture_legend","capture_grid_hint");
+            ui.label(legend,"capture_legend_pending",false);
+            ui.label(legend,"capture_legend_started",false);
+            ui.label(legend,"capture_legend_completed",false);
+            ui.label(legend,"capture_processing_not_saved",true);
             SceneNode footer=ui.footer(panel);
             // 名称与失败详情长度由输入决定，必须限制结果区，给主操作保留空间。
             SceneNode progress=PanelStyle.column();
@@ -105,6 +110,8 @@ final class CapturePage {
             ui.text(card,()->{revision.get();return capture==null?controller.captureStatus():capture.name;},false);
             ui.text(card,this::capturePhase,false);
             ui.text(card,()->{revision.get();return capture==null?"":ToolText.trackedText("capture_counts",capture.completedCells,capture.totalCells,capture.capturedEntities);},true);
+            ui.text(card,()->{revision.get();return capture==null||capture.progress==null?"":ToolText.trackedText("capture_unit_counts",
+                capture.progress.completedUnits,capture.progress.totalUnits,capture.progress.startedUnits);},false);
             ui.text(card,()->{revision.get();return capture==null?"":capture.detail;},true);
             ui.text(card,()->{revision.get();return capture!=null&&capture.state==CaptureJob.State.COMPLETE?ToolText.trackedText("capture_saved"):"";},false);
         }

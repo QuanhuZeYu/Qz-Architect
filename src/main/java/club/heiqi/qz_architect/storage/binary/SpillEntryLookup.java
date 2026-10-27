@@ -1,10 +1,12 @@
 package club.heiqi.qz_architect.storage.binary;
 
+import java.io.ByteArrayOutputStream;
 import java.io.Closeable;
 import java.io.DataOutputStream;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.io.RandomAccessFile;
+import java.nio.ByteBuffer;
 import java.nio.file.Path;
 import java.security.DigestOutputStream;
 import java.security.MessageDigest;
@@ -20,6 +22,7 @@ import club.heiqi.qz_architect.core.content.SemanticValue;
 final class SpillEntryLookup implements Closeable {
     private static final int BUCKETS = 65536;
     private final RandomAccessFile heads, candidates;
+    private final ByteBuffer metadata = ByteBuffer.allocate(Long.BYTES * 2 + 32);
     SpillEntryLookup(Path directory) throws IOException {
         RandomAccessFile h = null, c = null;
         try {
@@ -47,9 +50,10 @@ final class SpillEntryLookup implements Closeable {
     private static long bucket(byte[] digest) { return (((digest[0] & 255) << 8) | (digest[1] & 255)) * 8L; }
     RecordRef find(String identity, SemanticValue value) throws IOException {
         byte[] wanted = digest(identity, value), found = new byte[wanted.length];
-        heads.seek(bucket(wanted)); long link = heads.readLong();
+        heads.seek(bucket(wanted)); heads.readFully(metadata.array(), 0, Long.BYTES); long link = metadata.getLong(0);
         while (link != 0) {
-            candidates.seek(link - 1); long next = candidates.readLong(); candidates.readFully(found); long id = candidates.readLong();
+            candidates.seek(link - 1); candidates.readFully(metadata.array());
+            metadata.clear(); long next = metadata.getLong(); metadata.get(found); long id = metadata.getLong();
             if (Arrays.equals(wanted, found)) {
                 String candidateIdentity = ValueCodec.readText(candidates); SemanticValue candidateValue = ValueCodec.read(candidates);
                 if (identity.equals(candidateIdentity) && value.equals(candidateValue)) return new RecordRef(ContentRecord.ENTRY, id);
@@ -60,10 +64,14 @@ final class SpillEntryLookup implements Closeable {
     }
     void append(ContentRecord record) throws IOException {
         byte[] hash = digest(record.contract, record.value); long bucket = bucket(hash);
-        heads.seek(bucket); long previous = heads.readLong(); long offset = candidates.length(); candidates.seek(offset);
-        candidates.writeLong(previous); candidates.write(hash); candidates.writeLong(record.ref.id);
-        ValueCodec.writeText(candidates, record.contract); ValueCodec.write(candidates, record.value);
-        heads.seek(bucket); heads.writeLong(offset + 1);
+        heads.seek(bucket); heads.readFully(metadata.array(), 0, Long.BYTES); long previous = metadata.getLong(0);
+        long offset = candidates.length();
+        // 候选正文沿既有编码一次打包，避免 DataOutput 数值字段拆成逐字节文件写入。
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream(); DataOutputStream data = new DataOutputStream(bytes);
+        data.writeLong(previous); data.write(hash); data.writeLong(record.ref.id);
+        ValueCodec.writeText(data, record.contract); ValueCodec.write(data, record.value);
+        candidates.seek(offset); candidates.write(bytes.toByteArray());
+        metadata.putLong(0, offset + 1); heads.seek(bucket); heads.write(metadata.array(), 0, Long.BYTES);
     }
     @Override public void close() throws IOException { try { heads.close(); } finally { candidates.close(); } }
 }

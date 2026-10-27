@@ -165,16 +165,19 @@ public final class ServerRuntime implements SingleplayerSession.Backend {
             CaptureJob.Waiting waiting = job.waiting();
             long completedCells = job.completedCells(), totalCells = job.totalCells(), capturedEntities = job.capturedEntities();
             BlueprintIdentity content = job.identity();
+            long completedUnits=job.completedUnits(),startedUnits=job.startedUnits();
             boolean same = previous != null && previous.id.equals(job.request.id)
                 && java.util.Objects.equals(previous.name, job.request.name) && previous.state == state && previous.waiting == waiting
                 && previous.completedCells == completedCells && previous.totalCells == totalCells && previous.capturedEntities == capturedEntities
+                && previous.progress.completedUnits==completedUnits && previous.progress.startedUnits==startedUnits
                 && previous.detail.equals(detail) && java.util.Objects.equals(previous.content, content);
             if (!same && changed == null) {
                 changed = new ArrayList<>(jobs.size());
                 changed.addAll(captureSnapshot.subList(0, index));
             }
             if (changed != null) changed.add(same ? previous : new CaptureStatus(job.request.id, job.request.name,
-                state, waiting, detail, completedCells, totalCells, capturedEntities, content));
+                state, waiting, detail, completedCells, totalCells, capturedEntities, content,
+                new club.heiqi.qz_architect.core.capture.CaptureProgress(job.request,completedUnits,startedUnits)));
             if ((state == CaptureJob.State.COMPLETE || state == CaptureJob.State.CANCELLED || state == CaptureJob.State.FAILED)
                 && (previous == null || previous.state != state)) LOG.info("[capture-efficiency] " + job.request.id + " " + job.status());
             index++;

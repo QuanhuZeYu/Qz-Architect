@@ -24,6 +24,7 @@ public final class CaptureJob implements JobScheduler.Job {
         default long completedCells() { return 0; }
         default long totalCells() { return 0; }
         default long capturedEntities() { return 0; }
+        default long startedUnits() { return 0; }
         boolean finished();
     }
     public interface Interpreter { void accept(SnapshotBatch batch, ContentAssembler assembler) throws IOException; }
@@ -55,7 +56,8 @@ public final class CaptureJob implements JobScheduler.Job {
     private volatile long snapshotBytes, snapshotPeak;
     private volatile Waiting waiting = Waiting.NONE;
     private static final long PROGRESS_INTERVAL_NANOS = java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(100);
-    private volatile long completedCells, totalCells, capturedEntities;
+    private volatile long completedCells, totalCells, capturedEntities, startedUnits, completedUnits;
+    private long notifiedStartedUnits,notifiedCompletedUnits;
     private long notifiedCells, notifiedTotal, notifiedEntities, notifiedAt;
     private Waiting notifiedWaiting = Waiting.NONE;
     private final AtomicBoolean cancelled = new AtomicBoolean();
@@ -80,19 +82,24 @@ public final class CaptureJob implements JobScheduler.Job {
     public long completedCells() { return completedCells; }
     public long totalCells() { return totalCells; }
     public long capturedEntities() { return capturedEntities; }
+    public long startedUnits() { return startedUnits; }
+    public long completedUnits() { return completedUnits; }
     public Waiting waiting() { return waiting; }
     private void sampleProgress() {
         // Source 属于宿主；后台阶段与客户端只读取这里缓存的事实。
         completedCells=source.completedCells(); totalCells=source.totalCells(); capturedEntities=source.capturedEntities();
+        startedUnits=source.startedUnits();
     }
     /** 宿主每轮接续通知；WAIT 期间也能刷出节流窗口内尚未发布的最后进度。 */
     public void publishProgress() {
-        boolean countsChanged=completedCells!=notifiedCells||totalCells!=notifiedTotal||capturedEntities!=notifiedEntities;
+        boolean countsChanged=completedCells!=notifiedCells||totalCells!=notifiedTotal||capturedEntities!=notifiedEntities
+            ||startedUnits!=notifiedStartedUnits||completedUnits!=notifiedCompletedUnits;
         boolean waitingChanged=waiting!=notifiedWaiting;
         if (!countsChanged&&!waitingChanged) return;
         long now=System.nanoTime();
         if (!waitingChanged&&!terminal()&&now-notifiedAt<PROGRESS_INTERVAL_NANOS) return;
         notifiedCells=completedCells; notifiedTotal=totalCells; notifiedEntities=capturedEntities;
+        notifiedStartedUnits=startedUnits;notifiedCompletedUnits=completedUnits;
         notifiedWaiting=waiting; notifiedAt=now; listener.changed(this, null);
     }
     public BlueprintIdentity identity() { return identity; }
@@ -101,7 +108,7 @@ public final class CaptureJob implements JobScheduler.Job {
     public void cancel() { cancelled.set(true); budget.forget(this); scheduler.wake(this); }
     public String status() {
         return state + "，批次=" + batches + "，采集=" + source.progress() + "，等待=" + waiting.diagnostic
-            + "，采集段=" + collectedSegments + "，每批段峰值=" + segmentPeak + "，快照bytes=" + snapshotBytes + "，快照峰值bytes=" + snapshotPeak
+            + "，单元前沿=" + completedUnits + "/" + startedUnits + "，采集段=" + collectedSegments + "，每批段峰值=" + segmentPeak + "，快照bytes=" + snapshotBytes + "，快照峰值bytes=" + snapshotPeak
             + "，共享预留bytes=" + budget.used() + "/" + budget.limit() + "，共享预留峰值bytes=" + budget.peak()
             + "，后台页引用bytes=" + (assembler == null ? 0 : assembler.pageReferenceBytes())
             + "，后台会话=" + budget.sessions() + "/" + budget.sessionLimit() + "，会话等待作业=" + budget.sessionWaiting()
@@ -215,7 +222,11 @@ public final class CaptureJob implements JobScheduler.Job {
                 try {
                     if (!cancelled.get()) {
                         if (writer == null) { writer = factory.open(); assembler = new ContentAssembler(writer); }
-                        for(SnapshotBatch segment:segments){if(cancelled.get())break;interpreter.accept(segment, assembler);}
+                        for(SnapshotBatch segment:segments){
+                            if(cancelled.get())break;
+                            interpreter.accept(segment, assembler);
+                            completedUnits=Math.max(completedUnits,segment.completedUnits());
+                        }
                     }
                     return null;
                 } finally {

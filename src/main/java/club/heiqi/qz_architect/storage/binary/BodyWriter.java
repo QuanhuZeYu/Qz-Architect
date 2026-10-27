@@ -5,6 +5,7 @@ import java.io.DataOutputStream;
 import java.io.IOException;
 import java.io.RandomAccessFile;
 import java.io.InputStream;
+import java.nio.ByteBuffer;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.LinkedHashMap;
@@ -15,7 +16,7 @@ import club.heiqi.qz_architect.core.content.ContentRecord;
 import club.heiqi.qz_architect.core.content.RecordRef;
 import club.heiqi.qz_architect.core.storage.ContentWriteSession;
 
-/** 只驻留当前页。记录和页目录追加到临时索引，结束时流式拼入本体。 */
+/** 只驻留当前页及固定大小索引缓冲。记录和页目录写入临时索引，结束时流式拼入本体。 */
 public final class BodyWriter implements ContentWriteSession {
     public static final int LEGACY_MAGIC = 0x515a5342;
     public static final int MAGIC = 0x515a5343;
@@ -34,8 +35,9 @@ public final class BodyWriter implements ContentWriteSession {
     private final SpillSpatialIndex attachments, entities;
     private final long sx, sy, sz;
     private final Deflater deflater;
-    private final java.nio.ByteBuffer metadata = java.nio.ByteBuffer.allocate(PAGE_INDEX_SIZE);
-    private long recordCount, pageCount;
+    private final ByteBuffer metadata = ByteBuffer.allocate(PAGE_INDEX_SIZE);
+    private final ByteBuffer recordIndexes = ByteBuffer.allocate(RECORD_INDEX_SIZE * 4096);
+    private long recordIndexStart, recordCount, pageCount;
     private boolean finished, closed;
     public BodyWriter(Path directory, long sx, long sy, long sz) throws IOException {
         this.sx = sx; this.sy = sy; this.sz = sz;
@@ -75,15 +77,17 @@ public final class BodyWriter implements ContentWriteSession {
         writable();
         if (record.ref.id > recordCount) throw new IllegalArgumentException("记录编号必须按分配顺序追加或回填已预留组合");
         if (record.ref.id < recordCount) {
+            flushRecordIndexes();
             records.seek(record.ref.id * RECORD_INDEX_SIZE);
-            if (!record.ref.partition.equals(ContentRecord.COMPOSITE) || records.readLong() != 0)
+            records.readFully(metadata.array(), 0, RECORD_INDEX_SIZE);
+            if (!record.ref.partition.equals(ContentRecord.COMPOSITE) || metadata.getLong(0) != 0)
                 throw new IllegalArgumentException("记录只能回填尚未完成的组合槽");
         }
         ByteArrayOutputStream bytes = new ByteArrayOutputStream();
         DataOutputStream data = new DataOutputStream(bytes);
         writeRef(data, record.ref); ValueCodec.writeText(data, record.contract); ValueCodec.write(data, record.value);
         long offset = out.getFilePointer(); int length = frame(bytes.toByteArray());
-        records.seek(record.ref.id * RECORD_INDEX_SIZE); writeRecordIndex(offset, length);
+        writeRecordIndex(record.ref.id, offset, length);
         if (record.ref.id == recordCount) recordCount = Math.incrementExact(recordCount);
         if (record.ref.partition.equals(ContentRecord.ENTRY)) entries.append(record);
     }
@@ -93,7 +97,7 @@ public final class BodyWriter implements ContentWriteSession {
         if (!ref.partition.equals(ContentRecord.COMPOSITE) || ref.id != recordCount || groups.find(contract, key) != null)
             throw new IllegalArgumentException("组合预留编号或key重复");
         groups.begin(contract, key, ref, maxParts);
-        records.seek(recordCount * RECORD_INDEX_SIZE); writeRecordIndex(0, 0); recordCount = Math.incrementExact(recordCount);
+        writeRecordIndex(recordCount, 0, 0); recordCount = Math.incrementExact(recordCount);
     }
     @Override public void appendCompositePart(RecordRef ref, club.heiqi.qz_architect.core.content.SemanticValue part) throws IOException {
         writable(); groups.part(ref, part);
@@ -142,9 +146,39 @@ public final class BodyWriter implements ContentWriteSession {
             * Math.min(PAGE_SIZE, sz - z * PAGE_SIZE));
     }
     // RandomAccessFile 的数值写入会拆成逐字节系统调用；热路径先打包，再整段写入。
-    private void writeRecordIndex(long offset, int length) throws IOException {
-        metadata.clear(); metadata.putLong(offset).putInt(length);
-        records.write(metadata.array(), 0, RECORD_INDEX_SIZE);
+    private void writeRecordIndex(long id, long offset, int length) throws IOException {
+        if (id == recordCount) {
+            if (recordIndexes.remaining() < RECORD_INDEX_SIZE) flushRecordIndexes();
+            if (recordIndexes.position() == 0) recordIndexStart = id;
+            recordIndexes.putLong(offset).putInt(length);
+        } else {
+            // 组合槽回填前已排空顺序缓冲，随机写不会覆盖尚未落盘的目录。
+            records.seek(id * RECORD_INDEX_SIZE);
+            metadata.clear(); metadata.putLong(offset).putInt(length);
+            records.write(metadata.array(), 0, RECORD_INDEX_SIZE);
+        }
+    }
+    private void flushRecordIndexes() throws IOException {
+        if (recordIndexes.position() == 0) return;
+        records.seek(recordIndexStart * RECORD_INDEX_SIZE);
+        records.write(recordIndexes.array(), 0, recordIndexes.position()); recordIndexes.clear();
+    }
+    private void validateRecordIndexes() throws IOException {
+        records.seek(0);
+        ByteBuffer indexes = recordIndexes.duplicate();
+        for (long start = 0; start < recordCount;) {
+            int count = (int) Math.min(recordCount - start, recordIndexes.capacity() / RECORD_INDEX_SIZE);
+            int bytes = count * RECORD_INDEX_SIZE;
+            // 每次读取完整目录项，短读仍由 readFully 报错；所有预留槽逐项校验。
+            records.readFully(recordIndexes.array(), 0, bytes);
+            indexes.clear(); indexes.limit(bytes);
+            for (int i = 0; i < count; i++) {
+                long offset = indexes.getLong(); int length = indexes.getInt();
+                if (offset == 0 || length <= 0) throw new IOException("记录预留槽尚未完成：" + (start + i));
+            }
+            start += count;
+        }
+        recordIndexes.clear();
     }
     private int frame(byte[] raw) throws IOException {
         if (raw.length > ValueCodec.MAX_BYTES) throw new IOException("记录超过单片段限额");
@@ -167,10 +201,7 @@ public final class BodyWriter implements ContentWriteSession {
     }
     @Override public Path finish() throws IOException {
         writable(); groups.finish(this::append);
-        records.seek(0);
-        for (long i = 0; i < recordCount; i++) {
-            if (records.readLong() == 0 || records.readInt() <= 0) throw new IOException("记录预留槽尚未完成：" + i);
-        }
+        flushRecordIndexes(); validateRecordIndexes();
         records.close(); pages.close(); attachments.close(); entities.close();
         long recordIndex = out.getFilePointer(); copy(recordsPath);
         long pageIndex = out.getFilePointer(); copy(pagesPath);
@@ -191,6 +222,7 @@ public final class BodyWriter implements ContentWriteSession {
         closed = true;
         deflater.end();
         IOException failure = null;
+        try { flushRecordIndexes(); } catch (IOException e) { failure = e; }
         for (java.io.Closeable resource : new java.io.Closeable[] { out, records, pages, entries, groups, entityUuids, attachments, entities })
             try { resource.close(); } catch (IOException e) { if (failure == null) failure=e; else failure.addSuppressed(e); }
         if (failure != null) throw failure;

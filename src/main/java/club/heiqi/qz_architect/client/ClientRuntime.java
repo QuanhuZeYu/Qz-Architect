@@ -241,7 +241,7 @@ public final class ClientRuntime {
     public void configureDistance(double value){if(!Double.isFinite(value)||value<=0||value>512)throw new IllegalArgumentException("展示距离需在(0,512]内");distance=value;worldDirty=true;}
     public void configureBudget(double ms){if(!Double.isFinite(ms)||ms<=0||ms>50)throw new IllegalArgumentException("准备预算需在(0,50]毫秒内");budgetNanos=(long)(ms*1_000_000);}
     @SubscribeEvent public void disconnect(FMLNetworkEvent.ClientDisconnectionFromServerEvent event){
-        returned.add(()->{clearWorldPreviews();closeAll();singleplayer=null;toolController.disconnected();});
+        returned.add(()->{clearWorldPreviews();closeAll();singleplayer=null;toolController.disconnected();backend.clearSelection();});
     }
     @SubscribeEvent public void tick(TickEvent.ClientTickEvent event){
         if(event.phase!=TickEvent.Phase.END)return;
@@ -256,6 +256,7 @@ public final class ClientRuntime {
         Minecraft mc=Minecraft.getMinecraft();
         reconcileWorldPreviews(mc);
         toolController.tick();
+        prepareCaptureSelection(mc);
         if(mc.theWorld==null||mc.thePlayer==null){clearWorldPreviews();if(!sessions.isEmpty())closeAll();return;}
         boolean acquired=false;
         for(PreviewSession s:new ArrayList<>(sessions.values())){
@@ -300,17 +301,25 @@ public final class ClientRuntime {
         }while(added&&preparation.hasRoom()&&System.nanoTime()<deadline);
         preparation.dispatch();
     }
+    private void prepareCaptureSelection(Minecraft mc){
+        EntityLivingBase eye=mc.renderViewEntity;
+        if(mc.theWorld==null||mc.thePlayer==null||eye==null){backend.clearSelection();return;}
+        net.minecraft.item.ItemStack held=mc.thePlayer.getHeldItem();
+        boolean selecting=held!=null&&held.getItem()==club.heiqi.qz_architect.platform.forge.ArchitectTools.CAPTURE;
+        if(!selecting&&toolController.captureState()==ToolController.CaptureState.EDITING){backend.clearSelection();return;}
+        club.heiqi.qz_architect.core.capture.CaptureProgress progress=null;
+        java.util.UUID captureId=toolController.captureId();
+        if(singleplayer!=null&&captureId!=null)for(club.heiqi.qz_architect.core.tool.SingleplayerSession.CaptureStatus status:singleplayer.captures())
+            if(captureId.equals(status.id)){progress=status.progress;break;}
+        // 格网窗口沿用可配置预览距离，并跟随宿主可视距离；前缀区域轮廓不按距离丢弃。
+        int range=(int)Math.max(16,Math.min(distance,mc.gameSettings.renderDistanceChunks*16L));
+        backend.prepareSelection(toolController.previewSelection(),progress,eye.posX,eye.posY,eye.posZ,range);
+    }
     @SubscribeEvent public void render(RenderWorldLastEvent event){
         EntityLivingBase eye=Minecraft.getMinecraft().renderViewEntity;if(eye==null)return;
         double t=event.partialTicks;
-        if(toolController!=null&&Minecraft.getMinecraft().thePlayer!=null){
-            net.minecraft.item.ItemStack held=Minecraft.getMinecraft().thePlayer.getHeldItem();
-            if(held!=null&&held.getItem()==club.heiqi.qz_architect.platform.forge.ArchitectTools.CAPTURE){
-                ToolController.Selection selection=toolController.previewSelection();
-                backend.selection(selection.first,selection.second,eye.lastTickPosX+(eye.posX-eye.lastTickPosX)*t,
-                    eye.lastTickPosY+(eye.posY-eye.lastTickPosY)*t,eye.lastTickPosZ+(eye.posZ-eye.lastTickPosZ)*t);
-            }
-        }
+        backend.selection(eye.lastTickPosX+(eye.posX-eye.lastTickPosX)*t,
+            eye.lastTickPosY+(eye.posY-eye.lastTickPosY)*t,eye.lastTickPosZ+(eye.posZ-eye.lastTickPosZ)*t);
         backend.render(sessions.values(),eye.lastTickPosX+(eye.posX-eye.lastTickPosX)*t,
             eye.lastTickPosY+(eye.posY-eye.lastTickPosY)*t,eye.lastTickPosZ+(eye.posZ-eye.lastTickPosZ)*t,budgetNanos);
     }

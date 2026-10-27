@@ -50,10 +50,12 @@ public final class SingleplayerSession {
         public final CaptureJob.Waiting waiting;
         public final long completedCells, totalCells, capturedEntities;
         public final BlueprintIdentity content;
+        public final club.heiqi.qz_architect.core.capture.CaptureProgress progress;
         public CaptureStatus(UUID id, String name, CaptureJob.State state, CaptureJob.Waiting waiting, String detail,
-            long completedCells, long totalCells, long capturedEntities, BlueprintIdentity content) {
+            long completedCells, long totalCells, long capturedEntities, BlueprintIdentity content,
+            club.heiqi.qz_architect.core.capture.CaptureProgress progress) {
             this.id=id; this.name=name; this.state=state; this.waiting=waiting; this.detail=detail; this.content=content;
-            this.completedCells=completedCells; this.totalCells=totalCells; this.capturedEntities=capturedEntities;
+            this.completedCells=completedCells; this.totalCells=totalCells; this.capturedEntities=capturedEntities;this.progress=progress;
         }
     }
     /** 创造复原独立于材料计算；生存库存继续归实例的 MaterialContainer 边界。 */
