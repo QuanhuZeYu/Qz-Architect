@@ -8,17 +8,17 @@ import club.heiqi.uilib.ui.host.minecraft.MinecraftSceneScreen;
 import club.heiqi.uilib.ui.reactive.ReadableSignal;
 import club.heiqi.uilib.ui.reactive.Signal;
 import club.heiqi.uilib.ui.scene.control.SceneCommand;
-import club.heiqi.uilib.ui.scene.control.SceneIconButton;
+import club.heiqi.uilib.ui.scene.control.SceneScrollArea;
 import club.heiqi.uilib.ui.scene.host.ScenePageContext;
+import club.heiqi.uilib.ui.scene.layout.Size;
 import club.heiqi.uilib.ui.scene.node.SceneNode;
 import club.heiqi.uilib.ui.scene.runtime.NodeBinding;
 import club.heiqi.uilib.ui.settings.SettingsFields;
-import club.heiqi.uilib.ui.settings.SettingsTemplate;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.GuiScreen;
 
 /** 配置草稿归页面；保存独立于世界与页面，回执只能更新仍在前台的同一页。
- * 页面外壳采用 UILib 文档式设置模板，正文与操作沿宿主视口排布，不套固定尺寸模态卡。 */
+ * 配置字段沿正式 UILib 控件呈现，与工具页共用视口、透明表面及固定操作区。 */
 public final class DiagnosticsPage {
     private DiagnosticsPage() {}
     static void open(ClientRuntime client) {
@@ -56,42 +56,40 @@ public final class DiagnosticsPage {
                     debug.set(ArchitectDiagnostics.debugEnabled());efficiency.set(ArchitectDiagnostics.efficiencyEnabled());
                 }
             });
-            SettingsTemplate template=new SettingsTemplate(() -> ToolText.trackedText("settings"))
-                .description(() -> ToolText.trackedText("settings_hint"))
-                .labels(() -> ToolText.trackedText("close"),() -> ToolText.trackedText("settings_sections"))
-                .section("diagnostics",() -> ToolText.trackedText("settings_diagnostics"),
-                    () -> ToolText.trackedText("settings_debug_hint"),SceneIconButton.Symbol.SLIDERS,this::diagnostics)
-                .section("efficiency",() -> ToolText.trackedText("settings_efficiency_section"),
-                    () -> ToolText.trackedText("settings_efficiency_hint"),SceneIconButton.Symbol.SLIDERS,this::efficiency)
-                .feedback(this::feedback)
-                .action(() -> ToolText.trackedText("settings_defaults"),SceneCommand.of(this::editable,this::defaults),false)
-                .action(() -> ToolText.trackedText("cancel"),SceneCommand.of(this::current,this::leave),false)
-                .action(saveLabel(),SceneCommand.of(this::editable,this::save),true)
-                .onClose(this::leave);
-            page.mountOwned(template.create(page));
+            PanelStyle ui=new PanelStyle(page,ToolText::trackedText);
+            SceneNode panel=PanelStyle.full(PanelStyle.column());ui.surface(panel);
+            ui.header(panel,"settings","settings_hint",this::leave);
+            SceneNode body=ui.scroll(panel);
+            body.bind(NodeBinding.value(() -> PanelStyle.em(page)*2,SceneNode::gap));
+            ui.section(body,"settings_diagnostics",null).add(diagnostics(page,ui));
+            ui.section(body,"settings_efficiency_section",null).add(efficiency(page,ui));
+            SceneNode footer=ui.footer(panel),feedback=PanelStyle.column();
+            SceneNode feedbackViewport=SceneScrollArea.create(page,feedback).node();footer.add(feedbackViewport);
+            feedbackViewport.bind(NodeBinding.value(() -> Math.max(1,Math.min(PanelStyle.em(page)*4,page.viewportHeight().get()/6)),
+                (node,height) -> node.size(Size.fill(1),Size.natural().bounds(0,height))));
+            ReadableSignal<String> status=status();ui.text(feedback,status,true);
+            feedbackViewport.bind(NodeBinding.value(() -> !status.get().isEmpty(),SceneNode::visible));
+            SceneNode actions=ui.actions(footer);
+            ui.button(actions,() -> ToolText.trackedText("settings_defaults"),PanelStyle.ActionStyle.STANDARD,SceneCommand.of(this::editable,this::defaults));
+            ui.button(actions,() -> ToolText.trackedText("cancel"),PanelStyle.ActionStyle.QUIET,SceneCommand.of(this::current,this::leave));
+            ui.button(actions,saveLabel(),PanelStyle.ActionStyle.PRIMARY,SceneCommand.of(this::editable,this::save));
+            page.mountOwned(PanelStyle.frame(page,panel).onEscape(() -> {leave();return true;}));
         }
-        /** 字段与说明进入模板正文；间距随主题字号更新。 */
-        private SceneNode diagnostics(ScenePageContext page) {
+        /** 字段与说明沿共享正文滚动，间距随主题字号更新。 */
+        private SceneNode diagnostics(ScenePageContext page,PanelStyle ui) {
             SettingsFields fields=new SettingsFields(page);
             SceneNode content=PanelStyle.column().bind(NodeBinding.value(() -> PanelStyle.em(page),SceneNode::gap));
             content.add(fields.toggle(() -> ToolText.trackedText("settings_debug"),() -> ToolText.trackedText("settings_debug_hint"),
                 debug,next -> edit(debug,next),this::editable,() -> ""));
-            PanelStyle ui=new PanelStyle(page,ToolText::trackedText);
             ui.label(content,"settings_draft_hint",true);
             return ui.own(content);
         }
-        private SceneNode efficiency(ScenePageContext page){
+        private SceneNode efficiency(ScenePageContext page,PanelStyle ui){
             SettingsFields fields=new SettingsFields(page);
             SceneNode content=PanelStyle.column();
             content.add(fields.toggle(() -> ToolText.trackedText("settings_efficiency"),() -> ToolText.trackedText("settings_efficiency_hint"),
                 efficiency,next -> edit(efficiency,next),this::editable,() -> ""));
-            PanelStyle ui=new PanelStyle(page,ToolText::trackedText);
             ui.label(content,"settings_persistence",true);return ui.own(content);
-        }
-        private SceneNode feedback(ScenePageContext page) {
-            SceneNode status=PanelStyle.column();
-            PanelStyle ui=new PanelStyle(page,ToolText::trackedText);ui.text(status,status(),true);
-            return ui.own(status);
         }
         private ReadableSignal<String> saveLabel(){
             return () -> ToolText.trackedText(client.diagnosticsSaving().get()?"settings_saving":"settings_save");

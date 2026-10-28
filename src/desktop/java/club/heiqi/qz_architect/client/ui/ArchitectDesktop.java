@@ -72,7 +72,7 @@ public final class ArchitectDesktop {
             }
             ui.button(body,()->text.text("desktop_settings"),PanelStyle.ActionStyle.STANDARD,SceneCommand.of(()->!closed,()->selected.set(Page.SETTINGS)));
             ui.button(body,()->"中文 / English",PanelStyle.ActionStyle.STANDARD,SceneCommand.of(()->!closed,()->selectLanguage("zh_CN".equals(languageId.get())?"en_US":"zh_CN")));
-            SceneNode home=PanelStyle.frame(page,menu,true,94,48);home.bind(NodeBinding.value(()->selected.get()==Page.HOME,SceneNode::visible));
+            SceneNode home=PanelStyle.frame(page,menu);home.bind(NodeBinding.value(()->selected.get()==Page.HOME,SceneNode::visible));
             settings=new SettingsPage(services.settings(),this::home);
             SceneNode configuration=settings.create(page);configuration.bind(NodeBinding.value(()->selected.get()==Page.SETTINGS,SceneNode::visible));
             SceneNode active=PanelStyle.full(PanelStyle.column()).gap(0)

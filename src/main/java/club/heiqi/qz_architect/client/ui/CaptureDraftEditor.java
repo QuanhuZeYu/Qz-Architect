@@ -32,7 +32,7 @@ final class CaptureDraftEditor {
             name.snapshot().get().composing?"":controller.nameProblem(name.text().get()))));
         SceneNode region=ui.section(node,"capture_region","region_hint");
         SceneNode corners=PanelStyle.row(region);
-        corners.bind(NodeBinding.value(()->PanelStyle.panelWidth(page,94,60)<PanelStyle.em(page)*44?SceneNode.Axis.COLUMN:SceneNode.Axis.ROW,SceneNode::axis));
+        corners.bind(NodeBinding.value(()->PanelStyle.panelWidth(page)<PanelStyle.em(page)*44?SceneNode.Axis.COLUMN:SceneNode.Axis.ROW,SceneNode::axis));
         for(int corner=0;corner<2;corner++){
             final int index=corner;SceneNode group=ui.card(corners);
             SceneNode title=ui.actions(group);ui.label(title,index==0?"corner_a":"corner_b",false);
@@ -40,7 +40,7 @@ final class CaptureDraftEditor {
                 SceneCommand.of(this::canEdit,()->{controller.reselect(index);leave.run();}));
             // 改变流向而不替换字段，既保留组字，也避免网格硬最小列宽裁掉窄窗输入。
             SceneNode row=PanelStyle.row(group);
-            row.bind(NodeBinding.value(()->PanelStyle.panelWidth(page,94,60)<PanelStyle.em(page)*32?SceneNode.Axis.COLUMN:SceneNode.Axis.ROW,SceneNode::axis));
+            row.bind(NodeBinding.value(()->PanelStyle.panelWidth(page)<PanelStyle.em(page)*32?SceneNode.Axis.COLUMN:SceneNode.Axis.ROW,SceneNode::axis));
             for(int axis=0;axis<3;axis++){
                 final int coordinateAxis=axis;SceneEditState state=coordinates[corner][axis];
                 SceneNode cell=PanelStyle.cell(row);

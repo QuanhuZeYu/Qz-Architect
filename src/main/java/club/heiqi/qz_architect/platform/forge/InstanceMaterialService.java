@@ -19,7 +19,8 @@ final class InstanceMaterialService {
         MaterialContainer container=data.container(facts.id);int offset=0;
         if(cursor!=null&&!cursor.isEmpty()){
             String[] parts=cursor.split(":",-1);
-            try{if(parts.length!=2||Long.parseLong(parts[0])!=container.revision())throw new IllegalArgumentException("实例库存已变化，请刷新");offset=Integer.parseInt(parts[1]);}
+            // 读取分页允许跨库存版本保留位置；实际转移仍由 current 严格核验版本与精确物品键。
+            try{if(parts.length!=2||Long.parseLong(parts[0])<0)throw new IllegalArgumentException("实例库存游标无效");offset=Integer.parseInt(parts[1]);}
             catch(NumberFormatException error){throw new IllegalArgumentException("实例库存游标无效",error);}
             if(offset<0)throw new IllegalArgumentException("实例库存游标无效");
         }

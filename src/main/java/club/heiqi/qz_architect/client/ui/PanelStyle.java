@@ -36,33 +36,38 @@ final class PanelStyle {
     static SceneNode cell(SceneNode parent,int weight){SceneNode node=column().size(Size.fill(weight).bounds(1,Integer.MAX_VALUE),Size.natural());parent.add(node);return node;}
     static SceneNode full(SceneNode node){return node.size(node.width(),Size.fill(1));}
     static int em(ScenePageContext page){return Math.max(1,Math.round(page.theme().get().textStyle.logicalEm));}
-    private static int inset(ScenePageContext page){return Math.max(8,em(page)*3/2);}
-    static int panelWidth(ScenePageContext page,int percent,int ems){return Math.max(1,Math.min(page.viewportWidth().get()*percent/100-2*inset(page),em(page)*ems));}
-    private static int panelHeight(ScenePageContext page,int heightEms){return Math.max(1,Math.min(page.viewportHeight().get()-2*inset(page),em(page)*heightEms));}
+    // 宿主尺寸为 framebuffer 像素；安全边距同时跟随窗口和字号，所有页面共用同一内容宽度。
+    private static int inset(ScenePageContext page,int available,int percent){
+        return Math.min(available/4,Math.max(Math.max(8,em(page)*3/4),available*percent/100));
+    }
+    static int panelWidth(ScenePageContext page){
+        int width=page.viewportWidth().get();return Math.max(1,width-2*inset(page,width,2));
+    }
+    private static int panelHeight(ScenePageContext page){
+        int height=page.viewportHeight().get();return Math.max(1,height-2*inset(page,height,3));
+    }
+    private static int translucent(int color,int alpha){return (color&0x00FFFFFF)|(alpha<<24);}
+    /** 半透明面只声明一次背景；现代 card 的实心边框底层会把透明填充重新合成为不透明。 */
+    private static SceneNode pane(SceneNode content,ReadableSignal<Integer> color){
+        return column().gap(0).add(content).bind(NodeBinding.value(color,SceneNode::background));
+    }
 
     /** 正常窗口固定操作栏；极短窗口保留可工作的正文高度，整页滚动保证所有操作可达。 */
-    static SceneNode frame(ScenePageContext page,SceneNode content,boolean centered,int percent,int ems){
-        return frame(page,content,centered,percent,ems,ems>=60?38:34);
-    }
-    static SceneNode frame(ScenePageContext page,SceneNode content,boolean centered,int percent,int ems,int heightEms){
-        content.bind(NodeBinding.value(()->Math.max(em(page)*26,panelHeight(page,heightEms)-2),
+    static SceneNode frame(ScenePageContext page,SceneNode content){
+        content.bind(NodeBinding.value(()->Math.max(em(page)*26,panelHeight(page)-2),
             (node,height)->node.size(Size.fill(1),Size.fixed(height))));
         SceneAppearance appearance=new SceneAppearance(page,page.theme());
-        SceneNode surface=appearance.card(content).padding(1).own(appearance.scope);
+        // 只降低表面颜色的 alpha，文字、图标和控件反馈保持各自完整的绘制语义。
+        SceneNode surface=pane(content,()->translucent(appearance.colors.get().background,0xB8))
+            .padding(1).own(appearance.scope);
         SceneNode viewport=SceneScrollArea.create(page,surface).node();
-        viewport.bind(NodeBinding.value(()->panelWidth(page,percent,ems),(node,width)->node.size(Size.fixed(width),node.height())));
-        viewport.bind(NodeBinding.value(()->panelHeight(page,heightEms),(node,height)->node.size(node.width(),Size.fixed(height))));
+        viewport.bind(NodeBinding.value(()->panelWidth(page),(node,width)->node.size(Size.fixed(width),node.height())));
+        viewport.bind(NodeBinding.value(()->panelHeight(page),(node,height)->node.size(node.width(),Size.fixed(height))));
         viewport.bind(SceneMotion.enter(()->new EntranceOptions(page.theme().get().spatialMotion,page.theme().get().feedbackMotion,0,em(page))));
-        SceneNode root=full(column()).gap(0).background(SceneAppearance.MODAL_SCRIM)
-            .bind(NodeBinding.value(()->inset(page),SceneNode::padding));
-        if(centered)root.add(SceneLayouts.center(viewport));
-        else {
-            SceneNode aligned=full(row(0));aligned.add(column().size(Size.fill(1),Size.fill(1)));aligned.add(viewport);root.add(aligned);
-        }
-        return root;
+        return full(column()).gap(0).add(SceneLayouts.center(viewport));
     }
     static String shortId(UUID id){String value=id.toString();return value.substring(0,8)+"…"+value.substring(value.length()-4);}
-    // 面板背景由 frame 的圆角表面负责，正文不能用方形背景盖住圆角。
+    // 主背景统一由 frame 负责；内部 pane 在同一表面上叠加轻量分区。
     void surface(SceneNode node){own(node).gap(0);}
     SceneNode own(SceneNode node){return node.own(appearance.scope);}
     private SceneNode attach(SceneNode parent,SceneNode node){parent.add(node);return node;}
@@ -74,7 +79,7 @@ final class PanelStyle {
     SceneNode heading(SceneNode parent,String key){return attach(parent,appearance.label(()->text.text(key),1.1f,false));}
     SceneNode card(SceneNode parent){
         SceneNode content=column().bind(NodeBinding.value(()->Math.max(4,em(page)/2),SceneNode::padding));
-        attach(parent,appearance.card(content,()->appearance.colors.get().surface));return content;
+        attach(parent,pane(content,()->translucent(appearance.colors.get().surface,0x80)));return content;
     }
     SceneNode button(SceneNode parent,ReadableSignal<String> text,ActionStyle style,SceneCommand command){
         SceneNode node;
@@ -85,9 +90,14 @@ final class PanelStyle {
         return attach(parent,node);
     }
     SceneNode entry(SceneNode parent,ReadableSignal<String> name,SceneNode content,ReadableSignal<Boolean> selected,SceneCommand command){return attach(parent,appearance.action(name,content,command,SceneAppearance.Role.ENTRY,selected));}
+    /** 连续操作保持条目焦点；临时忙碌只影响命令资格，条目消失才结束节点交互资格。 */
+    SceneNode retainedAction(SceneNode parent,ReadableSignal<String> name,SceneNode content,ReadableSignal<Boolean> present,SceneCommand command){
+        return attach(parent,appearance.action(name,content,command::tryExecute,SceneAppearance.Role.ENTRY,()->false)
+            .bind(NodeBinding.value(present,SceneNode::enabled)));
+    }
     SceneNode tabs(SceneNode parent){
         SceneNode tabs=SceneLayouts.wrap(4).size(Size.natural(),Size.natural()).padding(4);
-        attach(parent,appearance.card(tabs,()->appearance.colors.get().surface).size(Size.natural(),Size.natural()));return tabs;
+        attach(parent,pane(tabs,()->translucent(appearance.colors.get().surface,0x80)).size(Size.natural(),Size.natural()));return tabs;
     }
     /** 操作按实际文字宽度换行，兼顾翻译、字号与可用空间，不挤压主动作。 */
     SceneNode actions(SceneNode parent){return attach(parent,SceneLayouts.wrap(8));}

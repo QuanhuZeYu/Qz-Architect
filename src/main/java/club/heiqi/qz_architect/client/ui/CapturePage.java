@@ -80,7 +80,7 @@ final class CapturePage {
             button(actions,"capture_start",PanelStyle.ActionStyle.PRIMARY,()->ready&&editor.ready(),()->{editor.requireReady();problem.set("");controller.captureSelection();});
             button(actions,"restart",PanelStyle.ActionStyle.QUIET,this::canRestart,()->{controller.restart();leave();});
             page.own(controller.observeCapture(()->{if(current())changed();}));
-            page.mountOwned(PanelStyle.frame(page,panel,true,94,60).onEscape(()->{leave();return true;}));poll();
+            page.mountOwned(PanelStyle.frame(page,panel).onEscape(()->{leave();return true;}));poll();
         }
         private boolean current(){return !closed&&controller.draftCurrent(draft)&&client.session()==session&&(session==null||session.active());}
         private void changed(){if(!closed)revision.set(revision.get()+1);}

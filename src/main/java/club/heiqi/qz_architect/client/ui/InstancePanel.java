@@ -28,6 +28,7 @@ final class InstancePanel implements AutoCloseable {
     private final MaterialDemandModel materials;
     private final MaterialSupplyModel supply;
     private final Signal<Section> selected;
+    private final Signal<Boolean> supplySelected;
     private final PanelText text;
     private final Runnable onLeave;
     private final SceneNode root;
@@ -41,7 +42,7 @@ final class InstancePanel implements AutoCloseable {
         ui=new PanelStyle(page,text);model=new InstanceInteraction(page,port,instance,text);
         materials=new MaterialDemandModel(page,model,port);
         supply=new MaterialSupplyModel(page,model,port);
-        selected=page.domain().signal(initial);
+        selected=page.domain().signal(initial);supplySelected=page.domain().signal(true);
         SceneNode panel=PanelStyle.full(PanelStyle.column());ui.surface(panel);
         ui.header(panel,"interaction","interaction_hint",this::leave);
         SceneNode identity=PanelStyle.column().padding(12);panel.add(identity);
@@ -49,13 +50,13 @@ final class InstancePanel implements AutoCloseable {
             f.transform.anchor(Axis.X),f.transform.anchor(Axis.Y),f.transform.anchor(Axis.Z),f.sizeX,f.sizeY,f.sizeZ);},true);
         panel.add(SceneTabs.create(page,()->Arrays.asList(
             new SceneTabs.Tab<>(Section.BUILD,()->text.text("tab_build"),this::build),
-            new SceneTabs.Tab<>(Section.MATERIALS,()->text.text("tab_materials"),()->MaterialDemandView.create(page,ui,text,materials,port,supply)),
+            new SceneTabs.Tab<>(Section.MATERIALS,()->text.text("tab_materials"),()->materials(port)),
             new SceneTabs.Tab<>(Section.POSITION,()->text.text("tab_position"),this::position),
             new SceneTabs.Tab<>(Section.MANAGE,()->text.text("tab_manage"),this::manage)),selected,
-            next->{if(!closed&&!closing&&!model.confirming()){selected.set(next);materials.poll(next==Section.MATERIALS);supply.poll(next==Section.MATERIALS);}},
+            next->{if(!closed&&!closing&&!model.confirming()){selected.set(next);pollMaterials();}},
             new SceneTabs.Options().variant(SceneTabs.Variant.SEGMENTED)).node().padding(12));
         footer(panel);
-        root=SceneLayouts.overlay().add(PanelStyle.frame(page,panel,true,94,60,44));
+        root=SceneLayouts.overlay().add(PanelStyle.frame(page,panel));
         root.add(confirmation(false));root.add(confirmation(true));
         root.onEscape(()->{if(model.confirming())model.cancelConfirm();else leave();return true;});
         root.bind((runtime,node,bindingOwner)->new BindingActivation(){
@@ -63,12 +64,22 @@ final class InstancePanel implements AutoCloseable {
             @Override public void close(){InstancePanel.this.close();}
         });
     }
+    private SceneNode materials(InstancePort port){
+        return SceneTabs.create(page,()->Arrays.asList(
+            new SceneTabs.Tab<>(true,()->text.text("supply_workspace"),()->MaterialSupplyView.create(page,ui,text,supply,port)),
+            new SceneTabs.Tab<>(false,()->text.text("materials_scope"),()->MaterialDemandView.create(page,ui,text,materials,port))),
+            supplySelected,next->{supplySelected.set(next);pollMaterials();}).node();
+    }
+    private void pollMaterials(){
+        boolean active=selected.get()==Section.MATERIALS;
+        materials.poll(active&&!supplySelected.get());supply.poll(active&&supplySelected.get());
+    }
     private SceneNode build(){
         SceneNode container=PanelStyle.full(PanelStyle.column()),body=ui.scroll(container);
         body.padding(0);
         SceneNode order=ui.section(body,"order_title","order_world_hint");
         SceneNode directions=PanelStyle.row(order);
-        directions.bind(NodeBinding.value(()->PanelStyle.panelWidth(page,94,60)<PanelStyle.em(page)*44?SceneNode.Axis.COLUMN:SceneNode.Axis.ROW,SceneNode::axis));
+        directions.bind(NodeBinding.value(()->PanelStyle.panelWidth(page)<PanelStyle.em(page)*44?SceneNode.Axis.COLUMN:SceneNode.Axis.ROW,SceneNode::axis));
         for(Axis axis:Axis.values()){
             SceneNode pair=PanelStyle.row(4);directions.add(pair);
             direction(pair,axis,false);direction(pair,axis,true);
@@ -153,7 +164,7 @@ final class InstancePanel implements AutoCloseable {
         return ui.button(parent,label,style,
             SceneCommand.of(()->!closed&&!closing&&model.current()&&enabled.get(),action));
     }
-    void poll(){if(closed||closing)return;if(!model.current()){leave();return;}model.poll();materials.poll(selected.get()==Section.MATERIALS);supply.poll(selected.get()==Section.MATERIALS);}
+    void poll(){if(closed||closing)return;if(!model.current()){leave();return;}model.poll();pollMaterials();}
     private void leave(){if(closed||closing)return;closing=true;supply.close();materials.close();model.close();onLeave.run();}
     @Override public void close(){if(closed)return;closed=true;supply.close();materials.close();model.close();}
 }

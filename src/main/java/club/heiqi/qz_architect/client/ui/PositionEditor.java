@@ -33,7 +33,7 @@ final class PositionEditor {
             toolbar.add(option);
         }
         SceneNode columns=PanelStyle.row(20);node.add(columns);
-        columns.bind(NodeBinding.value(()->PanelStyle.panelWidth(page,94,60)<PanelStyle.em(page)*48?SceneNode.Axis.COLUMN:SceneNode.Axis.ROW,SceneNode::axis));
+        columns.bind(NodeBinding.value(()->PanelStyle.panelWidth(page)<PanelStyle.em(page)*48?SceneNode.Axis.COLUMN:SceneNode.Axis.ROW,SceneNode::axis));
         SceneNode exact=PanelStyle.cell(columns);ui.heading(exact,"position_exact");
         for(Axis axis:Axis.values()){
             SceneEditState state=draft.coordinates[axis.ordinal()];

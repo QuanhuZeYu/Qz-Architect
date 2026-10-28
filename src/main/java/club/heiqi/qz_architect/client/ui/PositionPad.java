@@ -32,7 +32,7 @@ final class PositionPad {
         SceneAppearance appearance=new SceneAppearance(page,page.theme());
         SceneNode root=PanelStyle.row(14).size(Size.natural(),Size.natural()).own(appearance.scope);
         ReadableSignal<Integer> diameter=page.domain().computed(appearance.scope,
-            ()->Math.max(PanelStyle.em(page)*10,Math.min(PanelStyle.em(page)*13,PanelStyle.panelWidth(page,94,60)-PanelStyle.em(page)*10)));
+            ()->Math.max(PanelStyle.em(page)*10,Math.min(PanelStyle.em(page)*13,PanelStyle.panelWidth(page)-PanelStyle.em(page)*10)));
         SceneNode disc=SceneLayouts.overlay()
             .bind(NodeBinding.value(diameter,(node,size)->node.size(Size.fixed(size),Size.fixed(size))));
         ScenePath circle=ScenePath.ellipse(50,50,49,49);

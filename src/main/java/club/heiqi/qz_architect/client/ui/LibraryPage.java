@@ -81,7 +81,7 @@ final class LibraryPage {
                 (node,height)->node.size(Size.fill(1),Size.natural().bounds(0,height))));
             footer.bind(NodeBinding.value(()->!model.message().isEmpty(),SceneNode::visible));
             ui.text(footer,model::message,true);
-            SceneNode browser=SceneLayouts.overlay().add(PanelStyle.frame(page,panel,true,94,80));
+            SceneNode browser=SceneLayouts.overlay().add(PanelStyle.frame(page,panel));
             browser.bind(NodeBinding.value(()->activeInstance.get().isEmpty(),SceneNode::visible));
             browser.add(LibraryManagement.confirmation(page,ui,model));browser.add(removeConfirmation());
             browser.onEscape(this::back);
@@ -90,7 +90,7 @@ final class LibraryPage {
             page.mountOwned(SceneLayouts.overlay().add(browser).add(workspace));
             page.domain().effect(page.scope(),()->{if(model.placed.get()!=null)instanceTab.set(true);});model.poll();
         }
-        private boolean wide(){return PanelStyle.panelWidth(page,94,80)>=PanelStyle.em(page)*48;}
+        private boolean wide(){return PanelStyle.panelWidth(page)>=PanelStyle.em(page)*48;}
         private boolean interactive(){return !closing && !closed && model.actionable() && !model.deleting() && !search.snapshot().get().composing && !model.name.snapshot().get().composing;}
         private void tab(SceneNode parent,String key,boolean instances) {
             SceneNode content=PanelStyle.column().size(Size.natural(),Size.natural());ui.label(content,key,false);
