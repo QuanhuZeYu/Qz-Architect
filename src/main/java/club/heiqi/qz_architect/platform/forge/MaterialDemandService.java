@@ -61,14 +61,26 @@ final class MaterialDemandService implements AutoCloseable {
     void matching(Path card, BlueprintIdentity identity, List<MaterialDemand.Row> candidates, Consumer<Outcome<MaterialDemand.Page>> reply) {
         read(identity, fixed -> cache.matching(card, identity, fixed, candidates), reply);
     }
-    private interface Query { MaterialDemand.Page read(MaterialDemandResolver.Snapshot fixed) throws IOException; }
-    private void read(BlueprintIdentity identity, Query query, Consumer<Outcome<MaterialDemand.Page>> reply) {
+    /** 工作线程计算不透明精确键，宿主只按键查库存，避免在 tick 内散列完整物品资料。 */
+    static final class PreparedPage {
+        final MaterialDemand.Page demand;
+        final List<String> keys;
+        PreparedPage(MaterialDemand.Page demand){
+            this.demand=demand;keys=new ArrayList<>(demand.rows.size());
+            for(MaterialDemand.Row row:demand.rows)keys.add(club.heiqi.qz_architect.platform.forge.instance.ForgeMaterialItems.key(row.identity,row.damage,row.data()));
+        }
+    }
+    void preparation(Path card,BlueprintIdentity identity,String query,String cursor,Consumer<Outcome<PreparedPage>> reply){
+        read(identity,fixed->new PreparedPage(cache.page(card,identity,fixed,query,cursor)),reply);
+    }
+    private interface Query<T> { T read(MaterialDemandResolver.Snapshot fixed) throws IOException; }
+    private <T> void read(BlueprintIdentity identity, Query<T> query, Consumer<Outcome<T>> reply) {
         if (closed) throw new IllegalArgumentException("材料查询会话已关闭");
         if (pending >= MAX_PENDING) { reply.accept(Outcome.failed("材料查询正在处理，请稍后重试")); return; }
         MaterialDemandResolver.Snapshot fixed = resolver.snapshot();
         long version = contentRevision.get(); pending++;
         try { worker.execute(() -> {
-            Outcome<MaterialDemand.Page> result;
+            Outcome<T> result;
             try {
                 applyInvalidations();
                 if (version != contentRevision.get()) throw new IOException("蓝图内容已变化，请刷新材料需求");
@@ -79,7 +91,7 @@ final class MaterialDemandService implements AutoCloseable {
                 if (!closed && active.getAsBoolean()) ServerRuntime.LOG.error("蓝图材料需求读取失败 content=" + identity.id, failure);
                 result = Outcome.failed("材料需求读取失败：" + failure.getMessage());
             }
-            Outcome<MaterialDemand.Page> outcome = result;
+            Outcome<T> outcome = result;
             post.accept(() -> {
                 pending--;
                 if (!closed && active.getAsBoolean()) reply.accept(fixed.revision != resolver.revision()

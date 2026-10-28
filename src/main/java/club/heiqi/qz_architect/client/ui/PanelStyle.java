@@ -95,6 +95,13 @@ final class PanelStyle {
         }else node=appearance.action(text,(SceneIconButton.Symbol)null,command,style==ActionStyle.PRIMARY?SceneAppearance.Role.PRIMARY:style==ActionStyle.QUIET?SceneAppearance.Role.GHOST:SceneAppearance.Role.OUTLINE);
         return attach(parent,node);
     }
+    SceneNode retainedButton(SceneNode parent,ReadableSignal<String> label,ActionStyle style,ReadableSignal<Boolean> present,SceneCommand command){
+        return attach(parent,appearance.action(label,(SceneIconButton.Symbol)null,command::tryExecute,
+            style==ActionStyle.PRIMARY?SceneAppearance.Role.PRIMARY:SceneAppearance.Role.OUTLINE).bind(NodeBinding.value(present,SceneNode::enabled)));
+    }
+    SceneNode choice(SceneNode parent,ReadableSignal<String> label,ReadableSignal<Boolean> selected,SceneCommand command){
+        return entry(parent,label,appearance.label(label,1,false),selected,command);
+    }
     SceneNode entry(SceneNode parent,ReadableSignal<String> name,SceneNode content,ReadableSignal<Boolean> selected,SceneCommand command){return attach(parent,appearance.action(name,content,command,SceneAppearance.Role.ENTRY,selected));}
     /** 连续操作保持条目焦点；临时忙碌只影响命令资格，条目消失才结束节点交互资格。 */
     SceneNode retainedAction(SceneNode parent,ReadableSignal<String> name,SceneNode content,ReadableSignal<Boolean> present,SceneCommand command){

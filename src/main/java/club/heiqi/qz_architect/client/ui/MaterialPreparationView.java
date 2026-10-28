@@ -1,0 +1,91 @@
+package club.heiqi.qz_architect.client.ui;
+
+import java.util.Locale;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.function.Consumer;
+import club.heiqi.qz_architect.core.instance.Materials;
+import club.heiqi.qz_architect.core.material.MaterialPreparation;
+import club.heiqi.uilib.ui.reactive.ReadableSignal;
+import club.heiqi.uilib.ui.scene.control.SceneCommand;
+import club.heiqi.uilib.ui.scene.control.ScenePagination;
+import club.heiqi.uilib.ui.scene.control.SceneSearchField;
+import club.heiqi.uilib.ui.scene.control.SceneSelect;
+import club.heiqi.uilib.ui.scene.control.SceneTextField;
+import club.heiqi.uilib.ui.scene.control.SceneTooltip;
+import club.heiqi.uilib.ui.scene.host.ScenePageContext;
+import club.heiqi.uilib.ui.scene.layout.Size;
+import club.heiqi.uilib.ui.scene.node.SceneNode;
+import club.heiqi.uilib.ui.scene.runtime.NodeBinding;
+
+/** 一种精确材料对应一张备料卡片，数字与操作就近呈现。 */
+final class MaterialPreparationView {
+    private final MaterialGridView<MaterialPreparation.Item,String> grid;
+    private final SceneNode node;
+    MaterialPreparationView(ScenePageContext page,PanelStyle ui,PanelText text,MaterialPreparationModel model,MaterialSupplyModel supply,InstancePort port,Consumer<MaterialPreparation.Item> choose){
+        node=PanelStyle.full(PanelStyle.column()).gap(4);
+        SceneNode query=PanelStyle.row(6);node.add(query);
+        query.add(SceneSearchField.create(page,model.search,page.theme(),submission->{
+            model.search.accept(submission,submission.text);model.search(submission.text);
+        },SceneTextField.SubmitPolicy.INPUT,()->text.text("materials_search"),()->text.text("search_clear"),()->{
+            model.search.reset("");model.search("");
+        }).node.size(Size.fill(1),Size.natural()).bind(NodeBinding.value(model::available,SceneNode::enabled)));
+        List<SceneSelect.Option<MaterialPreparation.Filter>> filters=new ArrayList<>();
+        for(MaterialPreparation.Filter value:MaterialPreparation.Filter.values())
+            filters.add(new SceneSelect.Option<>(value,()->text.text("preparation_filter_"+value.name().toLowerCase(Locale.ROOT))));
+        query.add(SceneSelect.create(page,()->filters,model.filter,model::filter,()->text.text("preparation_filter_all"),page.theme())
+            .bind(NodeBinding.value(()->PanelStyle.em(page)*10,(self,width)->self.size(Size.fixed(width),Size.natural()))));
+        ui.text(node,()->model.unresolved.get()>0?text.text("materials_partial",model.unresolved.get()):"",true);
+        ui.text(node,()->!model.available()?text.text("materials_unavailable"):!model.problem.get().isEmpty()?model.problem.get():
+            model.loading.get()?text.text("preparation_loading"):model.known.get()&&model.rows.get().isEmpty()?text.text("materials_no_match"):"",true);
+        grid=new MaterialGridView<>(page,model.rows,item->item.key);
+        node.add(grid.create(row->card(page,ui,text,model,supply,port,row,choose)));
+        node.add(ScenePagination.create(page,page.theme(),()->text.text("page",model.index.get()+1),
+            ()->text.text("first_page"),SceneCommand.of(()->model.canRead()&&model.index.get()>0,model::first),
+            ()->text.text("next_page"),SceneCommand.of(()->model.canRead()&&model.next.get()!=null,model::next)));
+    }
+    SceneNode node(){return node;}
+    void focus(String key){grid.focus(key);}
+    private SceneNode card(ScenePageContext page,PanelStyle ui,PanelText text,MaterialPreparationModel model,MaterialSupplyModel supply,InstancePort port,
+            ReadableSignal<MaterialPreparation.Item> row,Consumer<MaterialPreparation.Item> choose){
+        String key=row.get().key;
+        SceneNode holder=PanelStyle.column(),card=ui.card(holder).bind(NodeBinding.value(()->Math.max(4,PanelStyle.em(page)/4),SceneNode::padding));
+        SceneNode content=PanelStyle.column().gap(4);
+        SceneNode heading=PanelStyle.row(8);content.add(heading);
+        heading.add(port.materialIcon(page,()->row.get().material).bind(NodeBinding.value(()->PanelStyle.em(page)*5/2,(node,size)->node.size(Size.fixed(size),Size.fixed(size)))));
+        SceneNode names=PanelStyle.cell(heading).clip(true);
+        ui.ellipsis(names,()->port.materialName(row.get().material),false).size(Size.fill(1),Size.natural());
+        ui.ellipsis(names,()->{String feedback=feedback(text,supply,key);return feedback.isEmpty()?text.text(state(row.get())):feedback;},true).size(Size.fill(1),Size.natural());
+        metrics(ui,text,content,row);
+        SceneNode open=ui.entry(card,()->text.text("preparation_open",port.materialName(row.get().material)),content,
+            ()->model.selected.get()!=null&&key.equals(model.selected.get().key),SceneCommand.of(()->true,()->choose.accept(row.get())))
+            .size(Size.fill(1),Size.natural());
+        grid.track(key,"detail",open);
+        SceneTooltip.attach(page,open,()->SceneTooltip.Content.text(port.materialName(row.get().material)+"\n"+row.get().material.identity+"\n"+
+            MaterialBackpackView.details(text,row.get().material.damage,row.get().material.dataBytes()>0,key)));
+        SceneNode actions=PanelStyle.row(6);card.add(actions);
+        SceneNode load=ui.retainedButton(actions,()->text.text(row.get().missing==0?"preparation_ready":"preparation_load"),PanelStyle.ActionStyle.PRIMARY,
+            ()->row.get().loadable()>0,SceneCommand.of(()->model.canTransfer()&&row.get().loadable()>0,()->model.replenish(row.get(),row.get().missing)))
+            .size(Size.fill(1),Size.natural());
+        grid.track(key,"load",load);
+        grid.track(key,"more",ui.button(actions,()->text.text("preparation_more"),PanelStyle.ActionStyle.QUIET,SceneCommand.of(()->true,()->choose.accept(row.get()))));
+        return holder;
+    }
+    static String state(MaterialPreparation.Item item){return item.missing==0?"preparation_ready":item.available>0?"preparation_can_load":"preparation_missing";}
+    static void metrics(PanelStyle ui,PanelText text,SceneNode parent,ReadableSignal<MaterialPreparation.Item> item){
+        SceneNode first=PanelStyle.row(8),second=PanelStyle.row(8);parent.add(first).add(second);
+        metric(ui,text,first,"preparation_required",()->item.get().material.count);
+        metric(ui,text,first,"preparation_stored",()->item.get().stored);
+        metric(ui,text,second,"preparation_available",()->item.get().available);
+        metric(ui,text,second,"preparation_shortage",()->item.get().missing);
+    }
+    private static void metric(PanelStyle ui,PanelText text,SceneNode parent,String label,ReadableSignal<Long> value){
+        SceneNode cell=PanelStyle.cell(parent);ui.text(cell,()->text.text("preparation_metric",text.text(label),value.get()),false);
+    }
+    static String feedback(PanelText text,MaterialSupplyModel supply,String key){
+        if(!key.equals(supply.operationKey.get()))return "";
+        if(supply.moving.get())return text.text("supply_transferring");
+        if(!supply.problem.get().isEmpty())return supply.problem.get();
+        Materials.Result result=supply.result.get();return result==null?"":text.text(supply.filling.get()?"supply_filled":"supply_withdrawn",result.actualMoved,result.requested);
+    }
+}

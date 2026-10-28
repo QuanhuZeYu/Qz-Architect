@@ -6,6 +6,7 @@ import java.util.List;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import club.heiqi.qz_architect.core.material.MaterialDemand;
+import club.heiqi.qz_architect.core.material.MaterialPreparation;
 import club.heiqi.qz_architect.platform.forge.instance.ForgeMaterialItems;
 import net.minecraft.entity.player.EntityPlayerMP;
 import net.minecraft.item.ItemStack;
@@ -43,6 +44,22 @@ final class InstanceMaterialService {
         String next=more?container.revision()+":"+(offset+rows.size()):"";
         return new Materials.Page(facts.id,null,container.revision(),facts.revision,ScanResults.Availability.READY,false,more,!container.empty(),locked,next,"","",rows,sources);
     }
+    long revision(InstanceFacts facts){return data.container(facts.id).revision();}
+    List<MaterialPreparation.Item> preparation(InstanceFacts facts,EntityPlayerMP player,MaterialDemandService.PreparedPage prepared,MaterialPreparation.Filter filter)throws IOException {
+        MaterialContainer container=data.container(facts.id);
+        Map<String,Long> available=new LinkedHashMap<>();
+        for(ItemStack stack:player.inventory.mainInventory){
+            MaterialContainer.Key item=ForgeStoredItems.key(stack);
+            if(item!=null)available.merge(item.key,(long)stack.stackSize,Math::addExact);
+        }
+        List<MaterialPreparation.Item> rows=new ArrayList<>();
+        for(int i=0;i<prepared.demand.rows.size();i++){
+            String key=prepared.keys.get(i);MaterialContainer.Entry entry=container.entry(key);
+            MaterialPreparation.Item item=new MaterialPreparation.Item(prepared.demand.rows.get(i),key,entry==null?0:entry.count,available.getOrDefault(key,0L));
+            if(filter.accepts(item))rows.add(item);
+        }
+        return rows;
+    }
     private MaterialContainer current(InstanceFacts facts,long revision,boolean locked){
         if(locked)throw new IllegalArgumentException("请先停止实例建造并等待收尾再存取材料");
         MaterialContainer container=data.container(facts.id);
@@ -59,23 +76,32 @@ final class InstanceMaterialService {
         return result(facts,container,moved,moved);
     }
     Materials.Result withdraw(InstanceFacts facts,EntityPlayerMP player,String key,long revision,boolean locked)throws IOException {
+        MaterialContainer.Entry entry=data.container(facts.id).entry(key);
+        if(entry==null)throw new IllegalArgumentException("库存物品已变化，请刷新");
+        ItemStack sample=ForgeStoredItems.restore(entry.item,1);
+        if(sample==null)throw new IllegalArgumentException("物品资料暂缺精确重建能力，保留实例库存");
+        return withdraw(facts,player,key,Math.min(sample.getMaxStackSize(),player.inventory.getInventoryStackLimit()),revision,locked);
+    }
+    Materials.Result withdraw(InstanceFacts facts,EntityPlayerMP player,String key,long amount,long revision,boolean locked)throws IOException {
+        if(amount<=0)throw new IllegalArgumentException("取回数量须为正整数");
         MaterialContainer container=current(facts,revision,locked);MaterialContainer.Entry entry=container.entry(key);
         if(entry==null)throw new IllegalArgumentException("库存物品已变化，请刷新");
         ItemStack sample=ForgeStoredItems.restore(entry.item,1);
         if(sample==null)throw new IllegalArgumentException("物品资料暂缺精确重建能力，保留实例库存");
-        int requested=(int)Math.min(entry.count,Math.min(sample.getMaxStackSize(),player.inventory.getInventoryStackLimit()));
-        if(requested<=0)throw new IllegalArgumentException("物品栈数量上限无效");
-        ItemStack[] replacement=player.inventory.mainInventory.clone();int remaining=requested;
+        int limit=Math.min(sample.getMaxStackSize(),player.inventory.getInventoryStackLimit());
+        if(limit<=0)throw new IllegalArgumentException("物品栈数量上限无效");
+        long requested=Math.min(entry.count,amount),remaining=requested;
+        ItemStack[] replacement=player.inventory.mainInventory.clone();
         // 独立计划先填同类栈、再填空位，确认后统一转移；原版便捷入口在创造模式满背包时会丢弃物品。
         for(int phase=0;phase<2&&remaining>0;phase++)for(int slot=0;slot<replacement.length&&remaining>0;slot++){
             ItemStack stack=replacement[slot];if((phase==0)!=(stack!=null))continue;
             if(stack!=null){MaterialContainer.Key actual=ForgeStoredItems.key(stack);if(actual==null||!key.equals(actual.key)||!stack.isStackable())continue;}
-            int capacity=stack==null?requested:Math.min(stack.getMaxStackSize(),player.inventory.getInventoryStackLimit())-stack.stackSize;
-            int moved=Math.min(remaining,Math.max(0,capacity));if(moved==0)continue;
+            int capacity=stack==null?limit:Math.min(stack.getMaxStackSize(),player.inventory.getInventoryStackLimit())-stack.stackSize;
+            int moved=(int)Math.min(remaining,Math.max(0,capacity));if(moved==0)continue;
             ItemStack next=ForgeStoredItems.restore(entry.item,(stack==null?0:stack.stackSize)+moved);
             if(next==null)throw new IllegalArgumentException("物品资料重建失败，保留原库存");replacement[slot]=next;remaining-=moved;
         }
-        int moved=requested-remaining;
+        long moved=requested-remaining;
         if(moved>0){container.remove(key,moved);System.arraycopy(replacement,0,player.inventory.mainInventory,0,replacement.length);changed(player);}
         return result(facts,container,moved,requested);
     }
@@ -89,12 +115,17 @@ final class InstanceMaterialService {
     }
     /** 整份蓝图需求减精确库存；先完成所有可失败的计划，再统一更新容器和玩家背包。 */
     Materials.Result replenish(InstanceFacts facts,EntityPlayerMP player,long revision,boolean locked,MaterialDemand.Page demand)throws IOException {
+        return replenish(facts,player,revision,locked,demand,null,Long.MAX_VALUE);
+    }
+    Materials.Result replenish(InstanceFacts facts,EntityPlayerMP player,long revision,boolean locked,MaterialDemand.Page demand,String selected,long maximum)throws IOException {
+        if(maximum<=0)throw new IllegalArgumentException("补充数量须为正整数");
         MaterialContainer container=current(facts,revision,locked);
         Map<String,Long> missing=new LinkedHashMap<>();long requested=0;
         for(MaterialDemand.Row row:demand.rows){
             String key=ForgeMaterialItems.key(row.identity,row.damage,row.data());
+            if(selected!=null&&!selected.equals(key))continue;
             MaterialContainer.Entry stored=container.entry(key);
-            long need=Math.max(0,row.count-(stored==null?0:stored.count));
+            long need=Math.min(maximum,Math.max(0,row.count-(stored==null?0:stored.count)));
             if(need>0){missing.put(key,need);requested=Math.addExact(requested,need);}
         }
         ItemStack[] replacement=player.inventory.mainInventory.clone();

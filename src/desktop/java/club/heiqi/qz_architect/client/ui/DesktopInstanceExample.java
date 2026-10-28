@@ -2,13 +2,8 @@ package club.heiqi.qz_architect.client.ui;
 
 import java.nio.file.Path;
 import java.util.Collections;
-import java.util.ArrayList;
-import java.util.List;
-import java.util.Locale;
 import club.heiqi.qz_architect.core.material.MaterialDemand;
-import club.heiqi.qz_architect.core.instance.MaterialContainer;
 import club.heiqi.qz_architect.core.instance.Materials;
-import club.heiqi.qz_architect.core.instance.ScanResults;
 import java.util.UUID;
 import java.util.function.Consumer;
 import club.heiqi.qz_architect.core.construction.ConstructionConfig;
@@ -33,8 +28,7 @@ final class DesktopInstanceExample implements InstancePort,SingleplayerSession.B
     private final Scenario scenario;
     private final PanelText text;
     private InstanceFacts facts;
-    private final MaterialContainer inventory=new MaterialContainer();
-    private final Materials.Source[] backpack=new Materials.Source[Materials.MAX_SOURCES];
+    private final DesktopMaterialExample materials=new DesktopMaterialExample(id);
 
     DesktopInstanceExample(ScenePageContext page,Path directory,Scenario scenario,PanelText text,club.heiqi.uilib.ui.scene.image.ImageService images){
         this.page=page;this.images=images;this.scenario=scenario;this.text=text;creative=scenario!=Scenario.SURVIVAL;
@@ -45,7 +39,7 @@ final class DesktopInstanceExample implements InstancePort,SingleplayerSession.B
             InstanceFacts.Type.CREATIVE,InstanceFacts.Phase.FIXED,InstanceFacts.Scan.COMPLETE,
             SpatialTransform.identity(sx,sy,sz).move(128,64,-256),InstanceFacts.Display.TERRAIN,.75f,
             scenario==Scenario.MISSING?text.text("desktop_missing_detail"):null);
-        seedMaterials();publish();session.ready(true);
+        publish();session.ready(true);
         if(scenario==Scenario.RUNNING)restore(id,result->{});
     }
     @Override public SingleplayerSession session(){return session;}
@@ -60,81 +54,36 @@ final class DesktopInstanceExample implements InstancePort,SingleplayerSession.B
             Consumer<SingleplayerSession.Outcome<MaterialDemand.Page>> reply){
         require(instance);
         if(!facts.contentAvailable()){reply.accept(SingleplayerSession.Outcome.failed(facts.contentProblem));return;}
-        List<MaterialDemand.Row> rows=new ArrayList<>();
-        for(String identity:new String[]{"minecraft:stone","minecraft:oak_stairs","minecraft:chest","minecraft:bed"})
-            if(identity.contains(query.toLowerCase(Locale.ROOT)))rows.add(new MaterialDemand.Row(identity,0,256));
-        reply.accept(SingleplayerSession.Outcome.ok(new MaterialDemand.Page(rows,false,null,0)));
+        reply.accept(SingleplayerSession.Outcome.ok(materials.demand(query,cursor)));
     }
-    /** 初始化样例库存与背包，供正式页面和会话呈现装填、取回与分页。 */
-    private void seedMaterials(){
-        String[] identities={"stone","cobblestone","dirt","sand","gravel","glass","chest","bed","oak_stairs","planks",
-            "log","torch","brick","stonebrick","furnace","ladder","rail","redstone","iron_ingot","gold_ingot"};
-        for(int i=0;i<identities.length;i++){
-            String identity="minecraft:"+identities[i];
-            inventory.add(new MaterialContainer.Key(identity,identity,0,null),128+i);
-        }
-        for(int slot=0;slot<backpack.length;slot++){
-            String identity="minecraft:"+identities[slot%identities.length],key=identity+(slot==12?":tagged":"");
-            backpack[slot]=new Materials.Source(slot,key,identity,0,slot==12,identity,slot%3==0?16:64);
-        }
+    @Override public void materialPreparation(UUID instance,String query,club.heiqi.qz_architect.core.material.MaterialPreparation.Filter filter,String cursor,
+            Consumer<SingleplayerSession.Outcome<club.heiqi.qz_architect.core.material.MaterialPreparation.Page>> reply){
+        require(instance);
+        if(!facts.contentAvailable()){reply.accept(SingleplayerSession.Outcome.failed(facts.contentProblem));return;}
+        reply.accept(SingleplayerSession.Outcome.ok(materials.preparation(query,filter,cursor,materialLocked())));
     }
+    private boolean materialLocked(){return !session.restores().isEmpty()&&"RUNNING".equals(session.restores().get(0).state);}
     @Override public void materials(UUID instance,String cursor,Consumer<SingleplayerSession.Outcome<Materials.Page>> reply){
-        require(instance);int offset=cursor==null||cursor.isEmpty()?0:Integer.parseInt(cursor.split(":")[1]);
-        List<Materials.Row> rows=new ArrayList<>();int visited=0;boolean more=false;
-        for(MaterialContainer.Entry entry:inventory.entries()){
-            if(visited++<offset)continue;
-            if(rows.size()==Materials.MAX_ROWS){more=true;break;}
-            rows.add(new Materials.Row(entry.item.key,entry.item.identity,entry.item.damage,entry.item.hasData(),0,entry.count));
-        }
-        List<Materials.Source> sources=new ArrayList<>();for(Materials.Source source:backpack)if(source!=null)sources.add(source);
-        reply.accept(SingleplayerSession.Outcome.ok(new Materials.Page(id,null,inventory.revision(),facts.revision,
-            ScanResults.Availability.READY,false,more,!inventory.empty(),false,more?inventory.revision()+":"+(offset+rows.size()):"", "","",rows,sources)));
+        require(instance);reply.accept(SingleplayerSession.Outcome.ok(materials.page(cursor,facts.revision,materialLocked())));
+    }
+    private void transfer(UUID instance,java.util.function.Supplier<Materials.Result> action,Consumer<SingleplayerSession.Outcome<Materials.Result>> reply){
+        require(instance);if(materialLocked())throw new IllegalArgumentException("请先停止实例建造并等待收尾再存取材料");
+        reply.accept(SingleplayerSession.Outcome.ok(action.get()));
     }
     @Override public void fillMaterial(UUID instance,int slot,String key,long revision,Consumer<SingleplayerSession.Outcome<Materials.Result>> reply){
-        require(instance);Materials.Source source=backpack[slot];
-        if(revision!=inventory.revision()||source==null||!source.key.equals(key)){
-            reply.accept(SingleplayerSession.Outcome.failed(text.text("supply_changed")));return;
-        }
-        inventory.add(new MaterialContainer.Key(source.key,source.identity,source.damage,source.hasTag?new byte[]{1}:null),source.available);
-        backpack[slot]=null;reply.accept(SingleplayerSession.Outcome.ok(new Materials.Result(id,Materials.Code.OK,
-            source.available,source.available,inventory.revision(),"")));
+        transfer(instance,()->materials.fill(slot,key,revision),reply);
     }
     @Override public void replenishMaterials(UUID instance,long revision,Consumer<SingleplayerSession.Outcome<Materials.Result>> reply){
-        require(instance);
-        if(revision!=inventory.revision()){reply.accept(SingleplayerSession.Outcome.failed(text.text("supply_changed")));return;}
-        materialDemand(instance,"",null,outcome->{
-            if(!outcome.success()){reply.accept(SingleplayerSession.Outcome.failed(outcome.error));return;}
-            long requested=0,moved=0;
-            for(MaterialDemand.Row row:outcome.value.rows){
-                MaterialContainer.Entry stored=inventory.entry(row.identity);
-                long need=Math.max(0,row.count-(stored==null?0:stored.count));requested+=need;
-                for(int slot=0;slot<backpack.length&&need>0;slot++){
-                    Materials.Source source=backpack[slot];
-                    if(source==null||source.hasTag||source.damage!=row.damage||!source.identity.equals(row.identity))continue;
-                    int amount=(int)Math.min(need,source.available);
-                    inventory.add(new MaterialContainer.Key(source.key,source.identity,source.damage,null),amount);
-                    backpack[slot]=amount==source.available?null:new Materials.Source(slot,source.key,source.identity,source.damage,false,source.name,source.available-amount);
-                    need-=amount;moved+=amount;
-                }
-            }
-            reply.accept(SingleplayerSession.Outcome.ok(new Materials.Result(id,moved==requested?Materials.Code.OK:Materials.Code.PARTIAL,
-                moved,requested,inventory.revision(),"")));
-        });
+        transfer(instance,()->materials.replenish(null,Long.MAX_VALUE,revision),reply);
+    }
+    @Override public void replenishMaterial(UUID instance,String key,long amount,long revision,Consumer<SingleplayerSession.Outcome<Materials.Result>> reply){
+        transfer(instance,()->materials.replenish(key,amount,revision),reply);
     }
     @Override public void withdrawMaterial(UUID instance,String key,long revision,Consumer<SingleplayerSession.Outcome<Materials.Result>> reply){
-        require(instance);MaterialContainer.Entry entry=inventory.entry(key);
-        if(revision!=inventory.revision()||entry==null){reply.accept(SingleplayerSession.Outcome.failed(text.text("supply_changed")));return;}
-        int requested=(int)Math.min(64,entry.count),remaining=requested;
-        for(int phase=0;phase<2&&remaining>0;phase++)for(int slot=0;slot<backpack.length&&remaining>0;slot++){
-            Materials.Source source=backpack[slot];
-            if((phase==0)!=(source!=null)||source!=null&&!source.key.equals(key))continue;
-            int amount=Math.min(remaining,64-(source==null?0:source.available));if(amount<=0)continue;
-            backpack[slot]=new Materials.Source(slot,key,entry.item.identity,entry.item.damage,entry.item.hasData(),entry.item.identity,
-                (source==null?0:source.available)+amount);remaining-=amount;
-        }
-        int moved=requested-remaining;if(moved>0)inventory.remove(key,moved);
-        reply.accept(SingleplayerSession.Outcome.ok(new Materials.Result(id,moved==requested?Materials.Code.OK:Materials.Code.PARTIAL,
-            moved,requested,inventory.revision(),"")));
+        withdrawMaterial(instance,key,64,revision,reply);
+    }
+    @Override public void withdrawMaterial(UUID instance,String key,long amount,long revision,Consumer<SingleplayerSession.Outcome<Materials.Result>> reply){
+        transfer(instance,()->materials.withdraw(key,amount,revision),reply);
     }
     @Override public void build(UUID instance,Consumer<SingleplayerSession.Outcome<UUID>> reply){restore(instance,reply);}
     void refreshLanguage(){

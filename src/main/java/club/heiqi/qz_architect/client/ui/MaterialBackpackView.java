@@ -15,14 +15,15 @@ import club.heiqi.uilib.ui.scene.runtime.NodeBinding;
 final class MaterialBackpackView {
     private MaterialBackpackView(){}
 
-    static MinecraftInventory<Materials.Source> create(ScenePageContext page,PanelText text,MaterialSupplyModel model,InstancePort port,ReadableSignal<Integer> availableWidth){
+    static MinecraftInventory<Materials.Source> create(ScenePageContext page,PanelText text,MaterialSupplyModel model,InstancePort port,ReadableSignal<Integer> availableWidth,ReadableSignal<String> selectedKey){
         MaterialItemView.Image[] images=new MaterialItemView.Image[MinecraftInventory.SLOT_COUNT];
         for(int i=0;i<images.length;i++)images[i]=new MaterialItemView.Image();
         Signal<List<MinecraftInventory.Slot<Materials.Source>>> slots=page.domain().signal(Collections.emptyList());
         MinecraftInventory<Materials.Source> inventory=MinecraftInventory.create(page,port.images(),slots,
             ()->options(page,text,availableWidth.get()),
             page.theme(),model::canTransfer,model::fill);
-        inventory.node().bind(NodeBinding.value(model.sources,(node,values)->{
+        inventory.node().bind(NodeBinding.value(()->new Snapshot(model.sources.get(),selectedKey.get()),(node,snapshot)->{
+            List<Materials.Source> values=snapshot.sources;
             List<MinecraftInventory.Slot<Materials.Source>> next=new ArrayList<>();
             boolean[] occupied=new boolean[images.length];
             for(Materials.Source item:values){
@@ -31,7 +32,8 @@ final class MaterialBackpackView {
                 if(itemName.equals(item.identity)&&!item.name.isEmpty())itemName=item.name;
                 next.add(new MinecraftInventory.Slot<>(item.slot,item,images[item.slot].update(port,item.identity,item.damage),item.available,
                     text.text("supply_source_card",item.slot+1,itemName,item.available),
-                    item.identity+"\n"+details(text,item.damage,item.hasTag,item.key),item.hasTag?"*":""));
+                    item.identity+"\n"+details(text,item.damage,item.hasTag,item.key)+(item.key.equals(snapshot.selected)?"\n"+text.text("preparation_match"):""),
+                    (item.key.equals(snapshot.selected)?"✓":"")+(item.hasTag?"*":"")));
             }
             for(int i=0;i<images.length;i++)if(!occupied[i])images[i].clear();
             slots.set(Collections.unmodifiableList(next));
@@ -39,6 +41,10 @@ final class MaterialBackpackView {
         return inventory;
     }
 
+    private static final class Snapshot {
+        final List<Materials.Source> sources;final String selected;
+        Snapshot(List<Materials.Source> sources,String selected){this.sources=sources;this.selected=selected;}
+    }
     private static MinecraftInventory.Options options(ScenePageContext page,PanelText text,int availableWidth){
         float em=page.theme().get().textStyle.logicalEm;
         int gap=Math.round(em/3),side=Math.max(Math.round(em*2.5f),

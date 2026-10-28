@@ -1,0 +1,45 @@
+package club.heiqi.qz_architect.core.material;
+
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
+import java.util.Objects;
+
+/** 备料按蓝图总需对照精确库存；施工剩余量归建造职责，物品键由平台提供。 */
+public final class MaterialPreparation {
+    private MaterialPreparation(){}
+    public enum Filter {
+        ALL, MISSING, AVAILABLE, READY;
+        public boolean accepts(Item item){
+            switch(this){
+                case MISSING:return item.missing>0;
+                case AVAILABLE:return item.missing>0&&item.available>0;
+                case READY:return item.missing==0;
+                default:return true;
+            }
+        }
+    }
+    public static final class Item {
+        public final MaterialDemand.Row material;
+        public final String key;
+        public final long stored,available,missing;
+        public Item(MaterialDemand.Row material,String key,long stored,long available){
+            if(stored<0||available<0)throw new IllegalArgumentException("备料数量无效");
+            this.material=Objects.requireNonNull(material);this.key=Objects.requireNonNull(key);
+            this.stored=stored;this.available=available;missing=material.count>stored?material.count-stored:0;
+        }
+        public long loadable(){return Math.min(missing,available);}
+    }
+    /** 同一页数量在服务器宿主线程取得，转移携带该库存版本，筛选覆盖整个查询。 */
+    public static final class Page {
+        public final List<Item> rows;
+        public final long containerRevision,unresolved;
+        public final boolean locked;
+        public final String nextCursor;
+        public Page(List<Item> rows,long containerRevision,long unresolved,boolean locked,String nextCursor){
+            if(rows.size()>MaterialDemand.MAX_ROWS||containerRevision<0||unresolved<0)throw new IllegalArgumentException("备料页无效");
+            this.rows=Collections.unmodifiableList(new ArrayList<>(rows));this.containerRevision=containerRevision;
+            this.unresolved=unresolved;this.locked=locked;this.nextCursor=nextCursor;
+        }
+    }
+}

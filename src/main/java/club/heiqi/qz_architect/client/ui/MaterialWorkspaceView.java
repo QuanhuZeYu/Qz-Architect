@@ -2,50 +2,59 @@ package club.heiqi.qz_architect.client.ui;
 
 import club.heiqi.qz_architect.core.instance.Materials;
 import club.heiqi.uilib.ui.host.minecraft.control.MinecraftInventory;
-import club.heiqi.uilib.ui.reactive.Owner;
-import club.heiqi.uilib.ui.reactive.ReadableSignal;
-import club.heiqi.uilib.ui.scene.control.SceneScrollArea;
+import club.heiqi.uilib.ui.reactive.Signal;
+import club.heiqi.uilib.ui.scene.control.SceneCommand;
 import club.heiqi.uilib.ui.scene.host.ScenePageContext;
 import club.heiqi.uilib.ui.scene.layout.Size;
 import club.heiqi.uilib.ui.scene.node.SceneNode;
 import club.heiqi.uilib.ui.scene.runtime.NodeBinding;
 
-/** 需求、实例库存和背包同页对照；换轴保留节点与各区滚动状态。 */
+/** 网格是主工作区；小窗按需打开辅助区，大窗并列详情、背包和库存入口。 */
 final class MaterialWorkspaceView {
-    private MaterialWorkspaceView(){}
-    private static int spacing(ScenePageContext page){return Math.max(6,PanelStyle.em(page)*3/4);}
-
-    static SceneNode create(ScenePageContext page,PanelStyle ui,PanelText text,MaterialDemandModel demand,MaterialSupplyModel supply,InstancePort port){
-        Owner owner=page.scope().child();
-        SceneNode container=PanelStyle.full(PanelStyle.column()).own(owner)
-            .bind(NodeBinding.value(()->spacing(page),SceneNode::gap));
-        MinecraftInventory<Materials.Source> slots=MaterialBackpackView.create(page,text,supply,port,
-            ()->Math.max(1,PanelStyle.panelWidth(page)-2*(PanelStyle.shortViewport(page)?6:12)-spacing(page)*2
-                -page.theme().get().metrics(club.heiqi.uilib.ui.scene.control.SceneControlMetrics.Kind.SCROLLBAR).scrollbarThickness*2));
-        ReadableSignal<Integer> backpackWidth=page.domain().computed(owner,()->slots.width().get()+spacing(page)*2);
-        // 800×600 优先对照需求和库存；背包在同页下方。宽度充足时展开为三栏。
-        ReadableSignal<Boolean> wide=page.domain().computed(owner,()->PanelStyle.panelWidth(page)>=backpackWidth.get()+PanelStyle.em(page)*40+spacing(page)*2);
-        ui.label(container,"supply_hint",true).bind(NodeBinding.value(()->!PanelStyle.shortViewport(page),SceneNode::visible));
-        ReadableSignal<Boolean> paired=page.domain().computed(owner,()->PanelStyle.panelWidth(page)>=PanelStyle.em(page)*30+spacing(page)*2);
-        SceneNode lists=PanelStyle.full(PanelStyle.row(0))
-            .add(workspace(page,ui,MaterialDemandView.create(page,ui,text,demand,port)))
-            .add(workspace(page,ui,MaterialSupplyView.inventory(page,ui,text,supply,port)));
-        lists.bind(NodeBinding.value(()->spacing(page),SceneNode::gap));
-        lists.bind(NodeBinding.value(paired,(node,sideBySide)->node.axis(sideBySide?SceneNode.Axis.ROW:SceneNode.Axis.COLUMN)
-            .size(Size.fill(1),wide.get()?Size.fill(1).bounds(PanelStyle.em(page)*12,Integer.MAX_VALUE)
-                :Size.fixed(PanelStyle.em(page)*(sideBySide?16:32)))));
-        SceneNode backpack=workspace(page,ui,MaterialSupplyView.backpack(page,ui,slots.node()));
-        backpack.bind(NodeBinding.value(wide,(node,sideBySide)->node.size(sideBySide?Size.fixed(backpackWidth.get()):Size.fill(1),
-            sideBySide?Size.fill(1):Size.fixed(PanelStyle.em(page)*22))));
-        SceneNode panes=PanelStyle.row(0).add(lists).add(backpack);
-        panes.bind(NodeBinding.value(()->spacing(page),SceneNode::gap));
-        panes.bind(NodeBinding.value(wide,(node,sideBySide)->node.axis(sideBySide?SceneNode.Axis.ROW:SceneNode.Axis.COLUMN)
-            .size(Size.fill(1),sideBySide?Size.fill(1).bounds(PanelStyle.em(page)*12,Integer.MAX_VALUE):Size.natural())));
-        container.add(SceneScrollArea.create(page,panes).node());
-        return container;
+    private enum Auxiliary { DETAIL, BACKPACK, INVENTORY }
+    private final ScenePageContext page;
+    private final MaterialPreparationModel model;
+    private final Signal<Auxiliary> mode;
+    private final Signal<Boolean> auxiliary;
+    private final MaterialPreparationView cards;
+    private final SceneNode node;
+    MaterialWorkspaceView(ScenePageContext page,PanelStyle ui,PanelText text,MaterialPreparationModel model,MaterialSupplyModel supply,InstancePort port){
+        this.page=page;this.model=model;mode=page.domain().signal(Auxiliary.DETAIL);auxiliary=page.domain().signal(false);
+        node=PanelStyle.full(PanelStyle.column()).gap(6);
+        SceneNode actions=ui.actions(node);
+        ui.button(actions,()->text.text("supply_replenish"),PanelStyle.ActionStyle.PRIMARY,SceneCommand.of(supply::canTransfer,supply::replenish));
+        ui.button(actions,()->text.text("refresh"),PanelStyle.ActionStyle.STANDARD,SceneCommand.of(()->supply.canRead()||model.canRead(),()->{
+            if(supply.canRead())supply.refresh();if(model.canRead())model.refresh();
+        }));
+        ui.button(actions,()->text.text("supply_backpack"),PanelStyle.ActionStyle.QUIET,SceneCommand.of(()->true,()->open(Auxiliary.BACKPACK)));
+        ui.button(actions,()->text.text("supply_inventory"),PanelStyle.ActionStyle.QUIET,SceneCommand.of(()->true,()->open(Auxiliary.INVENTORY)));
+        ui.label(node,"preparation_scope_hint",true).bind(NodeBinding.value(()->!PanelStyle.shortViewport(page),SceneNode::visible));
+        cards=new MaterialPreparationView(page,ui,text,model,supply,port,item->{model.select(item);open(Auxiliary.DETAIL);});
+        SceneNode primary=cards.node().bind(NodeBinding.value(()->wide()||!auxiliary.get(),SceneNode::visible));
+        SceneNode side=PanelStyle.full(PanelStyle.column()).gap(6).padding(6);
+        SceneNode sideActions=ui.actions(side);
+        ui.button(sideActions,()->text.text("preparation_back"),PanelStyle.ActionStyle.STANDARD,SceneCommand.of(()->true,this::back))
+            .bind(NodeBinding.value(()->!wide(),SceneNode::visible));
+        for(Auxiliary value:Auxiliary.values())ui.choice(sideActions,()->text.text("preparation_side_"+value.name().toLowerCase(java.util.Locale.ROOT)),
+            ()->mode.get()==value,SceneCommand.of(()->true,()->open(value)));
+        side.add(MaterialDetailView.create(page,ui,text,model,supply,port).bind(NodeBinding.value(()->mode.get()==Auxiliary.DETAIL,SceneNode::visible)));
+        MinecraftInventory<Materials.Source> backpack=MaterialBackpackView.create(page,text,supply,port,
+            ()->(wide()?PanelStyle.em(page)*29:PanelStyle.panelWidth(page))-PanelStyle.em(page)*3,
+            ()->model.selected.get()==null?"":model.selected.get().key);
+        side.add(MaterialSupplyView.backpack(page,ui,backpack.node()).bind(NodeBinding.value(()->mode.get()==Auxiliary.BACKPACK,SceneNode::visible)));
+        side.add(MaterialSupplyView.inventory(page,ui,text,supply,port).bind(NodeBinding.value(()->mode.get()==Auxiliary.INVENTORY,SceneNode::visible)));
+        SceneNode secondary=ui.workspace(side).bind(NodeBinding.value(()->wide()||auxiliary.get(),SceneNode::visible));
+        secondary.bind(NodeBinding.value(this::wide,(self,split)->self.size(split?Size.fixed(PanelStyle.em(page)*29):Size.fill(1),Size.fill(1))));
+        node.add(PanelStyle.full(PanelStyle.row(8)).add(primary).add(secondary));
+        node.add(MaterialSupplyView.status(page,ui,text,supply));
     }
-
-    private static SceneNode workspace(ScenePageContext page,PanelStyle ui,SceneNode content){
-        return ui.workspace(content.bind(NodeBinding.value(()->spacing(page),SceneNode::padding)));
+    SceneNode node(){return node;}
+    private boolean wide(){return PanelStyle.panelWidth(page)>=PanelStyle.em(page)*76;}
+    private void open(Auxiliary value){mode.set(value);auxiliary.set(true);}
+    boolean back(){
+        if(!auxiliary.get()&&model.selected.get()==null)return false;
+        String key=model.selected.get()==null?null:model.selected.get().key;
+        auxiliary.set(false);model.selected.set(null);
+        if(key!=null)cards.focus(key);return true;
     }
 }

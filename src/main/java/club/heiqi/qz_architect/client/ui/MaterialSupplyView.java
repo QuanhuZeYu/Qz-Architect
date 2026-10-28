@@ -29,7 +29,11 @@ final class MaterialSupplyView {
         },false);
         ui.text(status,()->{Materials.Page data=model.snapshot.get();return data==null?"":data.message;},true);
         ui.text(status,()->{Materials.Page data=model.snapshot.get();return data==null?"":data.persistenceProblem;},false);
-        SceneNode feedback=SceneScrollArea.create(page,status).node();
+        SceneNode feedback=SceneScrollArea.create(page,status).node().bind(NodeBinding.value(()->{
+            Materials.Page data=model.snapshot.get();
+            return model.moving.get()||model.loading.get()||!model.available()||model.locked()||!model.problem.get().isEmpty()
+                ||model.result.get()!=null||data!=null&&(!data.message.isEmpty()||!data.persistenceProblem.isEmpty());
+        },SceneNode::visible));
         feedback.bind(NodeBinding.value(()->PanelStyle.shortViewport(page)?PanelStyle.em(page)*3/2:PanelStyle.em(page)*4,(node,height)->node.size(Size.fill(1),Size.fixed(height))));
         return feedback;
     }
@@ -38,26 +42,28 @@ final class MaterialSupplyView {
         ui.label(container,"supply_withdraw_hint",true).bind(NodeBinding.value(()->!PanelStyle.shortViewport(page),SceneNode::visible));
         SceneNode body=PanelStyle.column();container.add(body);
         ui.text(body,()->model.snapshot.get()!=null&&model.rows.get().isEmpty()?text.text("supply_inventory_empty"):"",true);
-        container.add(MaterialListView.create(page,model.rows,row->row.key,row->stored(page,ui,text,model,port,row)));
+        MaterialGridView<Materials.Row,String> grid=new MaterialGridView<>(page,model.rows,row->row.key);
+        container.add(grid.create(row->stored(page,ui,text,model,port,row,grid)));
         container.add(ScenePagination.create(page,page.theme(),()->text.text("page",model.index.get()+1),
             ()->text.text("first_page"),SceneCommand.of(()->model.canRead()&&model.index.get()>0,model::first),
             ()->text.text("next_page"),SceneCommand.of(()->model.canRead()&&model.hasNext(),model::next)));
         return container;
     }
-    private static SceneNode stored(ScenePageContext page,PanelStyle ui,PanelText text,MaterialSupplyModel model,InstancePort port,ReadableSignal<Materials.Row> row){
+    private static SceneNode stored(ScenePageContext page,PanelStyle ui,PanelText text,MaterialSupplyModel model,InstancePort port,ReadableSignal<Materials.Row> row,MaterialGridView<Materials.Row,String> grid){
         Owner owner=page.scope().child();
         ReadableSignal<MaterialDemand.Row> display=page.domain().computed(owner,()->display(row.get().identity,row.get().damage));
         ReadableSignal<String> name=page.domain().computed(owner,()->port.materialName(display.get()));
         SceneNode holder=PanelStyle.column().own(owner),card=ui.card(holder);card.padding(0);
-        SceneNode content=PanelStyle.row(8);
+        SceneNode content=PanelStyle.column();
         content.add(icon(page,port,display));
-        SceneNode names=PanelStyle.cell(content).clip(true);ui.ellipsis(names,name,false).size(Size.fill(1),Size.natural());
+        SceneNode names=PanelStyle.column().clip(true);content.add(names);ui.ellipsis(names,name,false).size(Size.fill(1),Size.natural());
         ui.ellipsis(names,()->details(text,row.get().damage,row.get().hasTag,row.get().key),true).size(Size.fill(1),Size.natural());
-        SceneNode amount=PanelStyle.column().size(Size.natural(),Size.natural());content.add(amount);
+        SceneNode amount=PanelStyle.column();content.add(amount);
         ui.text(amount,()->text.text("supply_stored",row.get().stored),false);
         ui.label(amount,"supply_withdraw",true);
         SceneNode action=ui.retainedAction(card,()->text.text("supply_stored_card",name.get(),row.get().stored),content,()->row.get().stored>0,
             SceneCommand.of(()->model.canTransfer()&&row.get().stored>0,()->model.withdraw(row.get()))).size(Size.fill(1),Size.natural());
+        grid.track(row.get().key,"detail",action);
         SceneTooltip.attach(page,action,()->SceneTooltip.Content.text(name.get()+"\n"+row.get().identity+"\n"
             +details(text,row.get().damage,row.get().hasTag,row.get().key)));
         return holder;

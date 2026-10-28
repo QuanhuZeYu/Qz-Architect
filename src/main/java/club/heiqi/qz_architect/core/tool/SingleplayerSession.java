@@ -11,6 +11,7 @@ import club.heiqi.qz_architect.core.instance.InstanceFacts;
 import club.heiqi.qz_architect.core.instance.Materials;
 import club.heiqi.qz_architect.core.library.BlueprintIdentity;
 import club.heiqi.qz_architect.core.material.MaterialDemand;
+import club.heiqi.qz_architect.core.material.MaterialPreparation;
 import club.heiqi.qz_architect.core.space.SpatialTransform;
 import club.heiqi.qz_architect.storage.png.PngCardReader;
 
@@ -28,7 +29,10 @@ public final class SingleplayerSession {
         void remove(UUID instance, Consumer<Outcome<UUID>> reply);
         void restore(UUID instance, Consumer<Outcome<UUID>> reply);
         void build(UUID instance, Consumer<Outcome<UUID>> reply);
+        void materialPreparation(UUID instance, String query, MaterialPreparation.Filter filter, String cursor, Consumer<Outcome<MaterialPreparation.Page>> reply);
         void materials(UUID instance, String cursor, Consumer<Outcome<Materials.Page>> reply);
+        void replenishMaterial(UUID instance, String key, long amount, long revision, Consumer<Outcome<Materials.Result>> reply);
+        void withdrawMaterial(UUID instance, String key, long amount, long revision, Consumer<Outcome<Materials.Result>> reply);
         void fillMaterial(UUID instance, int slot, String key, long revision, Consumer<Outcome<Materials.Result>> reply);
         void withdrawMaterial(UUID instance, String key, long revision, Consumer<Outcome<Materials.Result>> reply);
         void replenishMaterials(UUID instance, long revision, Consumer<Outcome<Materials.Result>> reply);
@@ -139,6 +143,9 @@ public final class SingleplayerSession {
     public void remove(UUID instance, Consumer<Outcome<UUID>> reply) { submit(done->backend.remove(instance,done),reply); }
     public void restore(UUID instance, Consumer<Outcome<UUID>> reply) { submit(done->backend.restore(instance,done),reply); }
     public void build(UUID instance, Consumer<Outcome<UUID>> reply) { submit(done->backend.build(instance,done),reply); }
+    public void materialPreparation(UUID instance,String query,MaterialPreparation.Filter filter,String cursor,Consumer<Outcome<MaterialPreparation.Page>> reply) { submit(done->backend.materialPreparation(instance,query,filter,cursor,done),reply); }
+    public void replenishMaterial(UUID instance,String key,long amount,long revision,Consumer<Outcome<Materials.Result>> reply) { submit(done->backend.replenishMaterial(instance,key,amount,revision,done),reply); }
+    public void withdrawMaterial(UUID instance,String key,long amount,long revision,Consumer<Outcome<Materials.Result>> reply) { submit(done->backend.withdrawMaterial(instance,key,amount,revision,done),reply); }
     public void materials(UUID instance,String cursor,Consumer<Outcome<Materials.Page>> reply) { submit(done->backend.materials(instance,cursor,done),reply); }
     public void fillMaterial(UUID instance,int slot,String key,long revision,Consumer<Outcome<Materials.Result>> reply) { submit(done->backend.fillMaterial(instance,slot,key,revision,done),reply); }
     public void withdrawMaterial(UUID instance,String key,long revision,Consumer<Outcome<Materials.Result>> reply) { submit(done->backend.withdrawMaterial(instance,key,revision,done),reply); }

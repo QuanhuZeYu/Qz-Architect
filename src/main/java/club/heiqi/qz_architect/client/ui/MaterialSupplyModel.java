@@ -4,6 +4,7 @@ import java.util.Collections;
 import java.util.List;
 import java.util.function.Consumer;
 import club.heiqi.qz_architect.core.instance.Materials;
+import club.heiqi.qz_architect.core.material.MaterialPreparation;
 import club.heiqi.qz_architect.core.tool.SingleplayerSession;
 import club.heiqi.uilib.ui.reactive.Signal;
 import club.heiqi.uilib.ui.scene.host.ScenePageContext;
@@ -15,7 +16,7 @@ final class MaterialSupplyModel implements AutoCloseable {
     final Signal<List<Materials.Source>> sources;
     final Signal<Materials.Result> result;
     final Signal<Boolean> loading,filling,moving;
-    final Signal<String> problem;
+    final Signal<String> problem,operationKey;
     final Signal<Integer> index;
     private final InstanceInteraction instance;
     private final InstancePort port;
@@ -23,14 +24,14 @@ final class MaterialSupplyModel implements AutoCloseable {
     private String cursor,requestedCursor;
     private int requestedIndex;
     private long version;
-    private boolean pending=true,inFlight,active,closed;
+    private boolean pending=true,inFlight,active,closed,constructionBusy;
 
     MaterialSupplyModel(ScenePageContext page,InstanceInteraction instance,InstancePort port){
         this.instance=instance;this.port=port;session=port.session();
         snapshot=page.domain().signal(null);rows=page.domain().signal(Collections.emptyList());
         sources=page.domain().signal(Collections.emptyList());result=page.domain().signal(null);
         loading=page.domain().signal(false);filling=page.domain().signal(false);moving=page.domain().signal(false);
-        problem=page.domain().signal("");index=page.domain().signal(0);
+        problem=page.domain().signal("");operationKey=page.domain().signal("");index=page.domain().signal(0);
     }
     boolean available(){return !closed&&instance.current()&&instance.ready.get()&&instance.facts.get()!=null;}
     boolean canRead(){return available()&&!loading.get()&&!instance.operating.get();}
@@ -39,6 +40,8 @@ final class MaterialSupplyModel implements AutoCloseable {
     boolean hasNext(){Materials.Page page=snapshot.get();return page!=null&&page.more&&page.nextCursor!=null&&!page.nextCursor.isEmpty();}
     void poll(boolean active){
         if(closed)return;
+        boolean busy=instance.running()||instance.constructionBusy();
+        if(busy!=constructionBusy){constructionBusy=busy;requestedCursor=cursor;requestedIndex=index.get();version++;pending=true;loading.set(true);}
         if(active&&!this.active&&!pending){version++;pending=true;loading.set(true);requestedCursor=cursor;requestedIndex=index.get();}
         this.active=active;
         if(active&&available()&&pending&&!inFlight&&!instance.operating.get())dispatch();
@@ -71,17 +74,27 @@ final class MaterialSupplyModel implements AutoCloseable {
     void fill(Materials.Source source){
         instance.poll();if(!canTransfer()||source.available<=0)return;
         Materials.Page page=snapshot.get();
+        operationKey.set(source.key);
         transfer(true,reply->session.fillMaterial(instance.id,source.slot,source.key,page.containerRevision,reply));
     }
     void replenish(){
         instance.poll();if(!canTransfer())return;
-        long revision=snapshot.get().containerRevision;
+        long revision=snapshot.get().containerRevision;operationKey.set("");
         transfer(true,reply->session.replenishMaterials(instance.id,revision,reply));
     }
     void withdraw(Materials.Row row){
         instance.poll();if(!canTransfer()||row.stored<=0)return;
         Materials.Page page=snapshot.get();
+        operationKey.set(row.key);
         transfer(false,reply->session.withdrawMaterial(instance.id,row.key,page.containerRevision,reply));
+    }
+    void replenish(MaterialPreparation.Item item,long revision,long amount){
+        instance.poll();if(!canTransfer())return;operationKey.set(item.key);
+        transfer(true,reply->session.replenishMaterial(instance.id,item.key,amount,revision,reply));
+    }
+    void withdraw(MaterialPreparation.Item item,long revision,long amount){
+        instance.poll();if(!canTransfer())return;operationKey.set(item.key);
+        transfer(false,reply->session.withdrawMaterial(instance.id,item.key,amount,revision,reply));
     }
     private void transfer(boolean fill,Consumer<Consumer<SingleplayerSession.Outcome<Materials.Result>>> action){
         instance.operating.set(true);moving.set(true);filling.set(fill);problem.set("");result.set(null);

@@ -25,7 +25,8 @@ final class InstancePanel implements AutoCloseable {
     private final ScenePageContext page;
     private final PanelStyle ui;
     private final InstanceInteraction model;
-    private final MaterialDemandModel materials;
+    private final MaterialPreparationModel materials;
+    private MaterialWorkspaceView materialWorkspace;
     private final MaterialSupplyModel supply;
     private final Signal<Section> selected;
     private final PanelText text;
@@ -39,8 +40,8 @@ final class InstancePanel implements AutoCloseable {
     InstancePanel(ScenePageContext page,InstancePort port,UUID instance,PanelText text,Runnable onLeave,Section initial){
         this.page=page;this.text=text;this.onLeave=onLeave;
         ui=new PanelStyle(page,text);model=new InstanceInteraction(page,port,instance,text);
-        materials=new MaterialDemandModel(page,model,port);
         supply=new MaterialSupplyModel(page,model,port);
+        materials=new MaterialPreparationModel(page,model,supply,port);
         selected=page.domain().signal(initial);
         SceneNode panel=PanelStyle.full(PanelStyle.column());ui.surface(panel);
         ui.header(panel,"interaction","interaction_hint",this::leave);
@@ -56,30 +57,24 @@ final class InstancePanel implements AutoCloseable {
         footer(panel);
         root=SceneLayouts.overlay().add(PanelStyle.frame(page,panel));
         root.add(confirmation(false));root.add(confirmation(true));
-        root.onEscape(()->{if(model.confirming())model.cancelConfirm();else leave();return true;});
+        root.onEscape(()->{if(model.confirming())model.cancelConfirm();else if(selected.get()!=Section.MATERIALS||materialWorkspace==null||!materialWorkspace.back())leave();return true;});
+        club.heiqi.uilib.ui.reactive.Owner factsOwner=page.scope().child();root.own(factsOwner);
+        // 回读与作业事实变化主动驱动材料页；桌面和游戏宿主沿同一信号闭环。
+        page.domain().effect(factsOwner,()->{
+            selected.get();model.facts.get();model.restore.get();supply.snapshot.get();
+            port.post(()->{if(!closed&&!closing)pollMaterials();});
+        });
         root.bind((runtime,node,bindingOwner)->new BindingActivation(){
             @Override public void refresh(){}
             @Override public void close(){InstancePanel.this.close();}
         });
     }
     private SceneNode materials(InstancePort port){
-        SceneNode container=PanelStyle.full(PanelStyle.column());
-        SceneNode actions=ui.actions(container);
-        ui.button(actions,()->text.text("supply_replenish"),PanelStyle.ActionStyle.PRIMARY,
-            SceneCommand.of(supply::canTransfer,supply::replenish));
-        ui.button(actions,()->text.text("refresh"),PanelStyle.ActionStyle.STANDARD,
-            SceneCommand.of(()->supply.canRead()||materials.canRead(),()->{
-                if(supply.canRead())supply.refresh();
-                if(materials.canRead())materials.first();
-            }));
-        ui.label(container,"supply_replenish_hint",true).bind(NodeBinding.value(()->!PanelStyle.shortViewport(page),SceneNode::visible));
-        container.add(MaterialWorkspaceView.create(page,ui,text,materials,supply,port));
-        container.add(MaterialSupplyView.status(page,ui,text,supply));
-        return container;
+        materialWorkspace=new MaterialWorkspaceView(page,ui,text,materials,supply,port);return materialWorkspace.node();
     }
     private void pollMaterials(){
         boolean active=selected.get()==Section.MATERIALS;
-        materials.poll(active);supply.poll(active);
+        supply.poll(active);materials.poll(active);
     }
     private SceneNode build(){
         SceneNode container=PanelStyle.full(PanelStyle.column()),body=ui.scroll(container);
