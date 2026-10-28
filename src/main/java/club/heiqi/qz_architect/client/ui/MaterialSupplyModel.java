@@ -14,7 +14,7 @@ final class MaterialSupplyModel implements AutoCloseable {
     final Signal<List<Materials.Row>> rows;
     final Signal<List<Materials.Source>> sources;
     final Signal<Materials.Result> result;
-    final Signal<Boolean> loading,filling,moving,backpackSelected;
+    final Signal<Boolean> loading,filling,moving;
     final Signal<String> problem;
     final Signal<Integer> index;
     private final InstanceInteraction instance;
@@ -30,7 +30,7 @@ final class MaterialSupplyModel implements AutoCloseable {
         snapshot=page.domain().signal(null);rows=page.domain().signal(Collections.emptyList());
         sources=page.domain().signal(Collections.emptyList());result=page.domain().signal(null);
         loading=page.domain().signal(false);filling=page.domain().signal(false);moving=page.domain().signal(false);
-        problem=page.domain().signal("");index=page.domain().signal(0);backpackSelected=page.domain().signal(true);
+        problem=page.domain().signal("");index=page.domain().signal(0);
     }
     boolean available(){return !closed&&instance.current()&&instance.ready.get()&&instance.facts.get()!=null;}
     boolean canRead(){return available()&&!loading.get()&&!instance.operating.get();}

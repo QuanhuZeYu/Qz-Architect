@@ -28,7 +28,6 @@ final class InstancePanel implements AutoCloseable {
     private final MaterialDemandModel materials;
     private final MaterialSupplyModel supply;
     private final Signal<Section> selected;
-    private final Signal<Boolean> supplySelected;
     private final PanelText text;
     private final Runnable onLeave;
     private final SceneNode root;
@@ -42,7 +41,7 @@ final class InstancePanel implements AutoCloseable {
         ui=new PanelStyle(page,text);model=new InstanceInteraction(page,port,instance,text);
         materials=new MaterialDemandModel(page,model,port);
         supply=new MaterialSupplyModel(page,model,port);
-        selected=page.domain().signal(initial);supplySelected=page.domain().signal(true);
+        selected=page.domain().signal(initial);
         SceneNode panel=PanelStyle.full(PanelStyle.column());ui.surface(panel);
         ui.header(panel,"interaction","interaction_hint",this::leave);
         SceneNode identity=PanelStyle.column().padding(12);panel.add(identity);
@@ -69,16 +68,13 @@ final class InstancePanel implements AutoCloseable {
         ui.button(actions,()->text.text("supply_replenish"),PanelStyle.ActionStyle.PRIMARY,
             SceneCommand.of(supply::canTransfer,supply::replenish));
         ui.label(container,"supply_replenish_hint",true);
-        container.add(ui.pages(()->Arrays.asList(
-            new SceneTabs.Tab<>(true,()->text.text("supply_workspace"),()->MaterialSupplyView.create(page,ui,text,supply,port)),
-            new SceneTabs.Tab<>(false,()->text.text("materials_scope"),()->MaterialDemandView.create(page,ui,text,materials,port))),
-            supplySelected,next->{supplySelected.set(next);pollMaterials();}));
+        container.add(MaterialWorkspaceView.create(page,ui,text,materials,supply,port));
         container.add(MaterialSupplyView.status(page,ui,text,supply));
         return container;
     }
     private void pollMaterials(){
         boolean active=selected.get()==Section.MATERIALS;
-        materials.poll(active&&!supplySelected.get());supply.poll(active);
+        materials.poll(active);supply.poll(active);
     }
     private SceneNode build(){
         SceneNode container=PanelStyle.full(PanelStyle.column()),body=ui.scroll(container);

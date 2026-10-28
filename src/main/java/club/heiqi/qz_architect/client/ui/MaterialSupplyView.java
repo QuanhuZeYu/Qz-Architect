@@ -1,51 +1,21 @@
 package club.heiqi.qz_architect.client.ui;
 
-import club.heiqi.uilib.ui.host.minecraft.control.MinecraftInventory;
 import club.heiqi.qz_architect.core.instance.Materials;
 import club.heiqi.qz_architect.core.material.MaterialDemand;
 import club.heiqi.uilib.ui.reactive.Owner;
 import club.heiqi.uilib.ui.reactive.ReadableSignal;
-import club.heiqi.uilib.ui.scene.control.SceneAppearance;
 import club.heiqi.uilib.ui.scene.control.SceneCommand;
 import club.heiqi.uilib.ui.scene.control.ScenePagination;
 import club.heiqi.uilib.ui.scene.control.SceneScrollArea;
 import club.heiqi.uilib.ui.scene.control.SceneTooltip;
 import club.heiqi.uilib.ui.scene.host.ScenePageContext;
-import club.heiqi.uilib.ui.scene.layout.SceneLayouts;
 import club.heiqi.uilib.ui.scene.layout.Size;
 import club.heiqi.uilib.ui.scene.node.SceneNode;
 import club.heiqi.uilib.ui.scene.runtime.NodeBinding;
 
-/** 实例库存使用剩余宽度，背包保留九列正方格；两区独立滚动并在窄窗切换。 */
+/** 实例库存与背包各自维护展示和操作；同页排版归材料工作区。 */
 final class MaterialSupplyView {
     private MaterialSupplyView(){}
-    private static int spacing(ScenePageContext page){return Math.max(6,PanelStyle.em(page)*3/4);}
-    static SceneNode create(ScenePageContext page,PanelStyle ui,PanelText text,MaterialSupplyModel model,InstancePort port){
-        Owner owner=page.scope().child();
-        SceneNode container=PanelStyle.full(PanelStyle.column()).own(owner)
-            .bind(NodeBinding.value(()->spacing(page),SceneNode::gap));
-        MinecraftInventory<Materials.Source> slots=MaterialBackpackView.create(page,text,model,port);
-        ReadableSignal<Integer> backpackWidth=page.domain().computed(owner,()->slots.width().get()+spacing(page)*2);
-        ReadableSignal<Boolean> wide=page.domain().computed(owner,()->PanelStyle.panelWidth(page)>=backpackWidth.get()+PanelStyle.em(page)*30);
-        SceneNode heading=PanelStyle.column();ui.label(heading,"supply_hint",true);
-        // 自然宽刷新动作只占自己的文字预算，说明在空间不足时整行换到上方。
-        SceneNode refresh=PanelStyle.column().size(Size.natural(),Size.natural());
-        SceneNode refreshLabel=PanelStyle.column().size(Size.natural(),Size.natural());ui.label(refreshLabel,"refresh",false);
-        ui.retainedAction(refresh,()->text.text("refresh"),refreshLabel,model::available,
-            SceneCommand.of(model::canRead,model::refresh),SceneAppearance.Role.OUTLINE);
-        container.add(SceneLayouts.split(heading,refresh,()->new SceneLayouts.SplitOptions(PanelStyle.em(page)*24,spacing(page))));
-        SceneNode chooser=ui.tabs(container);
-        chooser.parent().bind(NodeBinding.value(()->!wide.get(),SceneNode::visible));
-        choose(ui,text,model,chooser,true);choose(ui,text,model,chooser,false);
-        SceneNode inventory=inventory(page,ui,text,model,port),backpack=backpack(page,ui,model,slots.node());
-        inventory.bind(NodeBinding.value(()->wide.get()||!model.backpackSelected.get(),SceneNode::visible));
-        backpack.bind(NodeBinding.value(()->wide.get()||model.backpackSelected.get(),SceneNode::visible));
-        backpack.bind(NodeBinding.value(()->wide.get()?backpackWidth.get():0,
-            (node,width)->node.size(width>0?Size.fixed(width):Size.fill(1),Size.fill(1))));
-        container.add(PanelStyle.full(PanelStyle.row(0)).add(inventory).add(backpack)
-            .bind(NodeBinding.value(()->spacing(page),SceneNode::gap)));
-        return container;
-    }
     static SceneNode status(ScenePageContext page,PanelStyle ui,PanelText text,MaterialSupplyModel model){
         SceneNode status=PanelStyle.column().gap(2);
         ui.text(status,()->model.moving.get()?text.text("supply_transferring"):model.loading.get()?text.text("supply_loading"):!model.available()?text.text("unavailable"):"",true);
@@ -63,15 +33,7 @@ final class MaterialSupplyView {
         feedback.bind(NodeBinding.value(()->PanelStyle.em(page)*4,(node,height)->node.size(Size.fill(1),Size.fixed(height))));
         return feedback;
     }
-    private static void choose(PanelStyle ui,PanelText text,MaterialSupplyModel model,SceneNode parent,boolean backpack){
-        SceneNode label=PanelStyle.column().size(Size.natural(),Size.natural());ui.label(label,backpack?"supply_backpack":"supply_inventory",false);
-        ui.entry(parent,()->text.text(backpack?"supply_backpack":"supply_inventory"),label,()->model.backpackSelected.get()==backpack,
-            SceneCommand.of(()->true,()->model.backpackSelected.set(backpack)));
-    }
-    private static SceneNode workspace(ScenePageContext page,PanelStyle ui,SceneNode content){
-        return ui.workspace(content.bind(NodeBinding.value(()->spacing(page),SceneNode::padding)));
-    }
-    private static SceneNode inventory(ScenePageContext page,PanelStyle ui,PanelText text,MaterialSupplyModel model,InstancePort port){
+    static SceneNode inventory(ScenePageContext page,PanelStyle ui,PanelText text,MaterialSupplyModel model,InstancePort port){
         SceneNode container=PanelStyle.full(PanelStyle.column());ui.heading(container,"supply_inventory");
         ui.label(container,"supply_withdraw_hint",true);
         SceneNode body=ui.scroll(container);body.padding(0);
@@ -81,7 +43,7 @@ final class MaterialSupplyView {
         container.add(ScenePagination.create(page,page.theme(),()->text.text("page",model.index.get()+1),
             ()->text.text("first_page"),SceneCommand.of(()->model.canRead()&&model.index.get()>0,model::first),
             ()->text.text("next_page"),SceneCommand.of(()->model.canRead()&&model.hasNext(),model::next)));
-        return workspace(page,ui,container);
+        return container;
     }
     private static SceneNode stored(ScenePageContext page,PanelStyle ui,PanelText text,MaterialSupplyModel model,InstancePort port,ReadableSignal<Materials.Row> row){
         Owner owner=page.scope().child();
@@ -101,13 +63,13 @@ final class MaterialSupplyView {
             +details(text,row.get().damage,row.get().hasTag,row.get().key)));
         return holder;
     }
-    private static SceneNode backpack(ScenePageContext page,PanelStyle ui,MaterialSupplyModel model,SceneNode slots){
+    static SceneNode backpack(ScenePageContext page,PanelStyle ui,SceneNode slots){
         SceneNode container=PanelStyle.full(PanelStyle.column());ui.heading(container,"supply_backpack");
         ui.label(container,"supply_fill_hint",true);
-        SceneNode body=PanelStyle.column().bind(NodeBinding.value(()->spacing(page),SceneNode::gap));
+        SceneNode body=PanelStyle.column();
         body.add(slots);
         container.add(SceneScrollArea.create(page,body,new SceneScrollArea.Options().axes(SceneScrollArea.Axes.BOTH)).node());
-        return workspace(page,ui,container);
+        return container;
     }
     private static SceneNode icon(ScenePageContext page,InstancePort port,ReadableSignal<MaterialDemand.Row> display){
         return port.materialIcon(page,display).bind(NodeBinding.value(()->PanelStyle.em(page)*2,(node,size)->node.size(Size.fixed(size),Size.fixed(size))));
