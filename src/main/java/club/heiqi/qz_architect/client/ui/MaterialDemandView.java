@@ -24,30 +24,28 @@ final class MaterialDemandView {
         },SceneTextField.SubmitPolicy.INPUT,()->text.text("materials_search"),()->text.text("search_clear"),()->{
             model.search.reset("");model.search("");
         }).node.bind(NodeBinding.value(model::available,SceneNode::enabled)));
-        ui.button(toolbar,()->text.text("refresh"),PanelStyle.ActionStyle.STANDARD,
-            SceneCommand.of(()->model.available()&&!model.loading.get(),model::first));
-        ui.text(container,()->model.known.get()?text.text(model.unresolved.get()>0?"materials_partial":"materials_complete",model.unresolved.get()):"",true);
-        SceneNode body=ui.scroll(container);body.padding(0);
+        ui.text(container,()->model.known.get()&&(!PanelStyle.shortViewport(page)||model.unresolved.get()>0)
+            ?text.text(model.unresolved.get()>0?"materials_partial":"materials_complete",model.unresolved.get()):"",true);
+        SceneNode body=PanelStyle.column();container.add(body);
         ui.text(body,()->{
             if(!model.available())return text.text("materials_unavailable");
             if(model.loading.get())return text.text("materials_loading");
             if(!model.problem.get().isEmpty())return model.problem.get();
             return model.known.get()&&model.rows.get().isEmpty()?text.text(model.search.text().get().isEmpty()?"materials_empty":"materials_no_match"):"";
         },true);
-        SceneNode rows=PanelStyle.column();body.add(rows);
-        rows.bind(NodeBinding.value(model::available,SceneNode::visible));
-        rows.bind(NodeBinding.repeat(model.rows,MaterialDemand.Row::key,row->card(page,ui,text,port,row)));
+        SceneNode rows=MaterialListView.create(page,model.rows,MaterialDemand.Row::key,row->card(page,ui,text,port,row));
+        rows.bind(NodeBinding.value(model::available,SceneNode::visible));container.add(rows);
         container.add(ScenePagination.create(page,page.theme(),()->text.text("page",model.index.get()+1),
-            ()->text.text("first_page"),SceneCommand.of(()->model.available()&&!model.loading.get()&&model.index.get()>0,model::first),
-            ()->text.text("next_page"),SceneCommand.of(()->model.available()&&!model.loading.get()&&model.next.get()!=null,model::next)));
+            ()->text.text("first_page"),SceneCommand.of(()->model.canRead()&&model.index.get()>0,model::first),
+            ()->text.text("next_page"),SceneCommand.of(()->model.canRead()&&model.next.get()!=null,model::next)));
         return container;
     }
     private static SceneNode card(ScenePageContext page,PanelStyle ui,PanelText text,InstancePort port,ReadableSignal<MaterialDemand.Row> row){
         SceneNode holder=PanelStyle.column();SceneNode card=ui.card(holder);
         SceneNode content=PanelStyle.row(8);card.add(content);
         content.add(port.materialIcon(page,row).bind(NodeBinding.value(()->PanelStyle.em(page)*2,(node,size)->node.size(Size.fixed(size),Size.fixed(size)))));
-        SceneNode names=PanelStyle.cell(content);ui.ellipsis(names,()->port.materialName(row.get()),false);
-        ui.ellipsis(names,()->row.get().identity,true);
+        SceneNode names=PanelStyle.cell(content).clip(true);ui.ellipsis(names,()->port.materialName(row.get()),false).size(Size.fill(1),Size.natural());
+        ui.ellipsis(names,()->row.get().identity,true).size(Size.fill(1),Size.natural());
         SceneNode quantity=PanelStyle.column().size(Size.natural(),Size.natural());content.add(quantity);
         ui.label(quantity,"materials_required",true);
         ui.text(quantity,()->Long.toString(row.get().count),false);

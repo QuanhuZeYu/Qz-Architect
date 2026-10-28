@@ -7,6 +7,7 @@ import club.heiqi.qz_architect.core.instance.Materials;
 import club.heiqi.qz_architect.core.material.MaterialDemand;
 import club.heiqi.uilib.ui.host.minecraft.control.MinecraftInventory;
 import club.heiqi.uilib.ui.reactive.Signal;
+import club.heiqi.uilib.ui.reactive.ReadableSignal;
 import club.heiqi.uilib.ui.scene.host.ScenePageContext;
 import club.heiqi.uilib.ui.scene.runtime.NodeBinding;
 
@@ -14,12 +15,12 @@ import club.heiqi.uilib.ui.scene.runtime.NodeBinding;
 final class MaterialBackpackView {
     private MaterialBackpackView(){}
 
-    static MinecraftInventory<Materials.Source> create(ScenePageContext page,PanelText text,MaterialSupplyModel model,InstancePort port){
+    static MinecraftInventory<Materials.Source> create(ScenePageContext page,PanelText text,MaterialSupplyModel model,InstancePort port,ReadableSignal<Integer> availableWidth){
         MaterialItemView.Image[] images=new MaterialItemView.Image[MinecraftInventory.SLOT_COUNT];
         for(int i=0;i<images.length;i++)images[i]=new MaterialItemView.Image();
         Signal<List<MinecraftInventory.Slot<Materials.Source>>> slots=page.domain().signal(Collections.emptyList());
         MinecraftInventory<Materials.Source> inventory=MinecraftInventory.create(page,port.images(),slots,
-            ()->MinecraftInventory.Options.defaults().labels(text.text("supply_hotbar"),index->text.text("supply_empty_slot",index+1)),
+            ()->options(page,text,availableWidth.get()),
             page.theme(),model::canTransfer,model::fill);
         inventory.node().bind(NodeBinding.value(model.sources,(node,values)->{
             List<MinecraftInventory.Slot<Materials.Source>> next=new ArrayList<>();
@@ -36,6 +37,15 @@ final class MaterialBackpackView {
             slots.set(Collections.unmodifiableList(next));
         })).own(()->{for(MaterialItemView.Image image:images)image.clear();});
         return inventory;
+    }
+
+    private static MinecraftInventory.Options options(ScenePageContext page,PanelText text,int availableWidth){
+        float em=page.theme().get().textStyle.logicalEm;
+        int gap=Math.round(em/3),side=Math.max(Math.round(em*2.5f),
+            Math.min(Math.round(em*3.5f),(availableWidth-gap*(MinecraftInventory.COLUMNS-1))/MinecraftInventory.COLUMNS));
+        // 大字号优先让九列在可用宽度内完整呈现；更窄时沿现有双轴视口显露。
+        return MinecraftInventory.Options.defaults().sizing(side/em,Math.min(2,side/em),1f/3,.75f)
+            .labels(text.text("supply_hotbar"),index->text.text("supply_empty_slot",index+1));
     }
 
     static String details(PanelText text,int damage,boolean hasTag,String key){

@@ -35,6 +35,7 @@ final class MaterialDemandModel implements AutoCloseable {
         search=new SceneEditState(page.domain(),"");
     }
     boolean available(){InstanceFacts facts=instance.facts.get();return !closed&&instance.current()&&instance.ready.get()&&facts!=null&&facts.contentAvailable();}
+    boolean canRead(){return available()&&!loading.get();}
     void poll(boolean active){
         if(closed)return;
         this.active=active;

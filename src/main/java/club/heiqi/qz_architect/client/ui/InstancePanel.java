@@ -44,7 +44,7 @@ final class InstancePanel implements AutoCloseable {
         selected=page.domain().signal(initial);
         SceneNode panel=PanelStyle.full(PanelStyle.column());ui.surface(panel);
         ui.header(panel,"interaction","interaction_hint",this::leave);
-        SceneNode identity=PanelStyle.column().padding(12);panel.add(identity);
+        SceneNode identity=PanelStyle.column().bind(NodeBinding.value(()->PanelStyle.shortViewport(page)?4:12,SceneNode::padding));panel.add(identity);
         ui.text(identity,()->{InstanceFacts f=model.facts.get();return f==null?"":text.text("instance_summary",
             f.transform.anchor(Axis.X),f.transform.anchor(Axis.Y),f.transform.anchor(Axis.Z),f.sizeX,f.sizeY,f.sizeZ);},true);
         panel.add(ui.pages(()->Arrays.asList(
@@ -52,7 +52,7 @@ final class InstancePanel implements AutoCloseable {
             new SceneTabs.Tab<>(Section.MATERIALS,()->text.text("tab_materials"),()->materials(port)),
             new SceneTabs.Tab<>(Section.POSITION,()->text.text("tab_position"),this::position),
             new SceneTabs.Tab<>(Section.MANAGE,()->text.text("tab_manage"),this::manage)),selected,
-            next->{if(!closed&&!closing&&!model.confirming()){selected.set(next);pollMaterials();}}).padding(12));
+            next->{if(!closed&&!closing&&!model.confirming()){selected.set(next);pollMaterials();}}).bind(NodeBinding.value(()->PanelStyle.shortViewport(page)?6:12,SceneNode::padding)));
         footer(panel);
         root=SceneLayouts.overlay().add(PanelStyle.frame(page,panel));
         root.add(confirmation(false));root.add(confirmation(true));
@@ -67,7 +67,12 @@ final class InstancePanel implements AutoCloseable {
         SceneNode actions=ui.actions(container);
         ui.button(actions,()->text.text("supply_replenish"),PanelStyle.ActionStyle.PRIMARY,
             SceneCommand.of(supply::canTransfer,supply::replenish));
-        ui.label(container,"supply_replenish_hint",true);
+        ui.button(actions,()->text.text("refresh"),PanelStyle.ActionStyle.STANDARD,
+            SceneCommand.of(()->supply.canRead()||materials.canRead(),()->{
+                if(supply.canRead())supply.refresh();
+                if(materials.canRead())materials.first();
+            }));
+        ui.label(container,"supply_replenish_hint",true).bind(NodeBinding.value(()->!PanelStyle.shortViewport(page),SceneNode::visible));
         container.add(MaterialWorkspaceView.create(page,ui,text,materials,supply,port));
         container.add(MaterialSupplyView.status(page,ui,text,supply));
         return container;
@@ -115,6 +120,7 @@ final class InstancePanel implements AutoCloseable {
     }
     private void footer(SceneNode panel){
         SceneNode footer=ui.footer(panel),status=ui.actions(footer);
+        status.bind(NodeBinding.value(()->!PanelStyle.shortViewport(page)||selected.get()!=Section.MATERIALS||model.restore.get()!=null,SceneNode::visible));
         ui.text(status,()->{SingleplayerSession.RestoreStatus restore=model.restore.get();return restore==null?text.text("restore_idle"):
             text.text("state_"+restore.state.toLowerCase(Locale.ROOT));},false).size(Size.natural(),Size.natural());
         ui.text(status,()->{SingleplayerSession.RestoreStatus restore=model.restore.get();return restore==null?"":text.text("restore_progress",restore.completed,restore.total);},true)

@@ -43,6 +43,7 @@ final class PanelStyle {
     private static int inset(ScenePageContext page,int available,int percent){
         return Math.min(available/4,Math.max(Math.max(8,em(page)*3/4),available*percent/100));
     }
+    static boolean shortViewport(ScenePageContext page){return page.viewportHeight().get()<em(page)*48;}
     static int panelWidth(ScenePageContext page){
         int width=page.viewportWidth().get();return Math.max(1,width-2*inset(page,width,2));
     }
@@ -114,12 +115,12 @@ final class PanelStyle {
         parent.add(section);heading(section,title);if(description!=null)label(section,description,true);return section;
     }
     void header(SceneNode panel,String titleKey,String hintKey,Runnable close){
-        SceneNode header=column().gap(4).bind(NodeBinding.value(()->Math.max(6,em(page)*3/4),SceneNode::padding));panel.add(header);
+        SceneNode header=column().gap(4).bind(NodeBinding.value(()->shortViewport(page)?6:Math.max(6,em(page)*3/4),SceneNode::padding));panel.add(header);
         SceneNode top=row(header),titles=cell(top);
         attach(titles,appearance.label(()->text.text(titleKey),1.35f,false));
         SceneNode closeButton=appearance.action(()->text.text("close"),appearance.icon(SceneIconButton.Symbol.CLOSE),close,SceneAppearance.Role.GHOST,()->false);
         closeButton.bind(NodeBinding.value(()->em(page)*2,(node,size)->node.size(Size.fixed(size),Size.fixed(size))));top.add(closeButton);
-        text(header,()->text.text(hintKey),true);
+        text(header,()->text.text(hintKey),true).bind(NodeBinding.value(()->!shortViewport(page),SceneNode::visible));
         panel.add(appearance.line());
     }
     SceneNode scroll(SceneNode parent){

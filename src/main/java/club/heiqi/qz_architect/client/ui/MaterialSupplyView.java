@@ -30,16 +30,15 @@ final class MaterialSupplyView {
         ui.text(status,()->{Materials.Page data=model.snapshot.get();return data==null?"":data.message;},true);
         ui.text(status,()->{Materials.Page data=model.snapshot.get();return data==null?"":data.persistenceProblem;},false);
         SceneNode feedback=SceneScrollArea.create(page,status).node();
-        feedback.bind(NodeBinding.value(()->PanelStyle.em(page)*4,(node,height)->node.size(Size.fill(1),Size.fixed(height))));
+        feedback.bind(NodeBinding.value(()->PanelStyle.shortViewport(page)?PanelStyle.em(page)*3/2:PanelStyle.em(page)*4,(node,height)->node.size(Size.fill(1),Size.fixed(height))));
         return feedback;
     }
     static SceneNode inventory(ScenePageContext page,PanelStyle ui,PanelText text,MaterialSupplyModel model,InstancePort port){
         SceneNode container=PanelStyle.full(PanelStyle.column());ui.heading(container,"supply_inventory");
-        ui.label(container,"supply_withdraw_hint",true);
-        SceneNode body=ui.scroll(container);body.padding(0);
+        ui.label(container,"supply_withdraw_hint",true).bind(NodeBinding.value(()->!PanelStyle.shortViewport(page),SceneNode::visible));
+        SceneNode body=PanelStyle.column();container.add(body);
         ui.text(body,()->model.snapshot.get()!=null&&model.rows.get().isEmpty()?text.text("supply_inventory_empty"):"",true);
-        SceneNode rows=PanelStyle.column();body.add(rows);
-        rows.bind(NodeBinding.repeat(model.rows,row->row.key,row->stored(page,ui,text,model,port,row)));
+        container.add(MaterialListView.create(page,model.rows,row->row.key,row->stored(page,ui,text,model,port,row)));
         container.add(ScenePagination.create(page,page.theme(),()->text.text("page",model.index.get()+1),
             ()->text.text("first_page"),SceneCommand.of(()->model.canRead()&&model.index.get()>0,model::first),
             ()->text.text("next_page"),SceneCommand.of(()->model.canRead()&&model.hasNext(),model::next)));
@@ -52,8 +51,8 @@ final class MaterialSupplyView {
         SceneNode holder=PanelStyle.column().own(owner),card=ui.card(holder);card.padding(0);
         SceneNode content=PanelStyle.row(8);
         content.add(icon(page,port,display));
-        SceneNode names=PanelStyle.cell(content);ui.ellipsis(names,name,false);
-        ui.ellipsis(names,()->details(text,row.get().damage,row.get().hasTag,row.get().key),true);
+        SceneNode names=PanelStyle.cell(content).clip(true);ui.ellipsis(names,name,false).size(Size.fill(1),Size.natural());
+        ui.ellipsis(names,()->details(text,row.get().damage,row.get().hasTag,row.get().key),true).size(Size.fill(1),Size.natural());
         SceneNode amount=PanelStyle.column().size(Size.natural(),Size.natural());content.add(amount);
         ui.text(amount,()->text.text("supply_stored",row.get().stored),false);
         ui.label(amount,"supply_withdraw",true);

@@ -38,7 +38,8 @@ final class MaterialItemView {
         Signal<ImageSource> source=page.domain().signal(image.update(port,initial.identity,initial.damage));
         SceneNode icon=SceneImage.create(page,port.images(),source,
             ()->ImageOptions.defaults().size(Size.fill(1),Size.fill(1)).tooltip(true).alt(port.materialName(material.get())));
-        return SceneLayouts.overlay().add(icon).own(image::clear)
+        // 物品视觉限于图标槽；祖先滚动裁剪与槽相交为空时，宿主不会再委托原版物品渲染。
+        return SceneLayouts.overlay().clip(true).add(icon).own(image::clear)
             .bind(NodeBinding.value(material,(node,value)->source.set(image.update(port,value.identity,value.damage))));
     }
 }
