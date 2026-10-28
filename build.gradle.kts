@@ -12,6 +12,7 @@ val desktop by sourceSets.creating {
 val desktopUilibVersion = providers.gradleProperty("uilibVersion").get()
 dependencies {
     add(desktop.implementationConfigurationName, "asia.quanhuzeyu.uilib:desktop:$desktopUilibVersion")
+    add(desktop.implementationConfigurationName, "asia.quanhuzeyu.uilib:minecraft-host:${findProperty("uilibHostVersion") ?: desktopUilibVersion}:development-java8") { isTransitive = false }
 }
 tasks.named<JavaCompile>(desktop.compileJavaTaskName) {
     javaCompiler.set(javaToolchains.compilerFor { languageVersion.set(JavaLanguageVersion.of(21)) })

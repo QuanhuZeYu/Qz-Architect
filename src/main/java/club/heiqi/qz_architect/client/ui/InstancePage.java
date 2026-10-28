@@ -4,13 +4,7 @@ import java.util.UUID;
 import club.heiqi.qz_architect.core.material.MaterialDemand;
 import club.heiqi.uilib.host.client.image.MinecraftImageServices;
 import club.heiqi.uilib.host.client.image.MinecraftItemSource;
-import club.heiqi.uilib.ui.reactive.Owner;
-import club.heiqi.uilib.ui.reactive.ReadableSignal;
-import club.heiqi.uilib.ui.scene.control.SceneImage;
 import club.heiqi.uilib.ui.scene.image.ImageSource;
-import club.heiqi.uilib.ui.scene.image.ImageOptions;
-import club.heiqi.uilib.ui.scene.layout.Size;
-import club.heiqi.uilib.ui.scene.layout.SceneLayouts;
 import club.heiqi.uilib.ui.scene.node.SceneNode;
 import net.minecraft.item.Item;
 import net.minecraft.item.ItemStack;
@@ -94,18 +88,10 @@ final class InstancePage {
             return item instanceof Item&&material.identity.equals(Item.itemRegistry.getNameForObject(item))
                 ?new ItemStack((Item)item,1,material.damage):null;
         }
-        @Override public SceneNode materialIcon(ScenePageContext page,
-                ReadableSignal<MaterialDemand.Row> material){
-            Owner owner=page.scope().child();
-            ReadableSignal<ImageSource> source=page.domain().computed(owner,()->{
-                ToolText.track();ItemStack stack=materialStack(material.get());
-                return stack==null?ImageSource.parse("item:"+material.get().identity,null)
-                    :new MinecraftItemSource(stack);
-            });
-            // 外层由材料视图决定尺寸；图片选项随名称或语言更新时只填满外层，避免覆盖槽位尺寸。
-            return SceneLayouts.overlay().add(SceneImage.create(page,
-                MinecraftImageServices.shared().images(),source,
-                ()->ImageOptions.defaults().size(Size.fill(1),Size.fill(1)).tooltip(true).alt(materialName(material.get())))).own(owner);
+        @Override public club.heiqi.uilib.ui.scene.image.ImageService images(){return MinecraftImageServices.shared().images();}
+        @Override public ImageSource materialImage(MaterialDemand.Row material){
+            ItemStack stack=materialStack(material);
+            return stack==null?ImageSource.parse("item:"+material.identity,null):new MinecraftItemSource(stack);
         }
         @Override public HorizontalFacing forward(){return forward;}
         @Override public boolean canGrab(){return current()&&client.toolController().canGrab();}

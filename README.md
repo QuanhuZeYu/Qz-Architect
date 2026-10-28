@@ -28,7 +28,7 @@ Minecraft 1.7.10 Forge／GTNH 的单人蓝图工具。支持捕获、保存、�
 
 开发使用 JDK 25 与仓库 Gradle Wrapper，Minecraft／GTNH 基线以[依赖配置](dependencies.gradle)为准，产物保持 Java 8 bytecode。版本由 GTNH GitVersion 与 Git 标签确定，不手写发行版本。
 
-Qz-UILib 同版消费 Core、Minecraft 宿主、GL renderer 和 font adapter。当前开发组合由 `uilibVersion` 指定；未发布件须配置本地 Maven。命令行可传入：
+Qz-UILib 的 Core、GL renderer 和 font adapter 由 `uilibVersion` 指定，Minecraft 宿主由 `uilibHostVersion` 指定。宿主可独立更新并消费原上游组合；背包组件需要 r21.2 起的宿主。未发布件须配置本地 Maven，独立宿主仓通过 `uilibHostRepository` 指定，默认沿用 `uilibRepository`。命令行可传入：
 
 ```text
 ./gradlew build -PuilibRepository=<Maven URI>

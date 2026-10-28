@@ -96,7 +96,7 @@ public final class ArchitectDesktop {
         }
         private void choose(DesktopInstanceExample.Scenario scenario){choose(scenario,InstancePanel.Section.BUILD);}
         private void choose(DesktopInstanceExample.Scenario scenario,InstancePanel.Section initial){
-            if(example!=null)example.close();example=new DesktopInstanceExample(page,directory,scenario,text);
+            if(example!=null)example.close();example=new DesktopInstanceExample(page,directory,scenario,text,services.images());
             panel=new InstancePanel(page,example,example.id,text,this::home,initial);
             instance.set(Collections.singletonList(panel.node()));selected.set(Page.INSTANCE);panel.poll();
         }

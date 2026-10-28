@@ -13,7 +13,9 @@ interface InstancePort {
     boolean current();
     boolean creative();
     String materialName(MaterialDemand.Row material);
-    SceneNode materialIcon(ScenePageContext page,ReadableSignal<MaterialDemand.Row> material);
+    club.heiqi.uilib.ui.scene.image.ImageService images();
+    club.heiqi.uilib.ui.scene.image.ImageSource materialImage(MaterialDemand.Row material);
+    default SceneNode materialIcon(ScenePageContext page,ReadableSignal<MaterialDemand.Row> material){return MaterialItemView.create(page,this,material);}
     void post(Runnable action);
     default HorizontalFacing forward(){return HorizontalFacing.NORTH;}
     default boolean canGrab(){return false;}

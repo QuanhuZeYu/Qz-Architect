@@ -1,0 +1,44 @@
+package club.heiqi.qz_architect.client.ui;
+
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
+import club.heiqi.qz_architect.core.instance.Materials;
+import club.heiqi.qz_architect.core.material.MaterialDemand;
+import club.heiqi.uilib.ui.host.minecraft.control.MinecraftInventory;
+import club.heiqi.uilib.ui.reactive.Signal;
+import club.heiqi.uilib.ui.scene.host.ScenePageContext;
+import club.heiqi.uilib.ui.scene.runtime.NodeBinding;
+
+/** 只解释服务端材料快照；背包排版、覆盖层和槽位交互由 Minecraft 宿主组件维护。 */
+final class MaterialBackpackView {
+    private MaterialBackpackView(){}
+
+    static MinecraftInventory<Materials.Source> create(ScenePageContext page,PanelText text,MaterialSupplyModel model,InstancePort port){
+        MaterialItemView.Image[] images=new MaterialItemView.Image[MinecraftInventory.SLOT_COUNT];
+        for(int i=0;i<images.length;i++)images[i]=new MaterialItemView.Image();
+        Signal<List<MinecraftInventory.Slot<Materials.Source>>> slots=page.domain().signal(Collections.emptyList());
+        MinecraftInventory<Materials.Source> inventory=MinecraftInventory.create(page,port.images(),slots,
+            ()->MinecraftInventory.Options.defaults().labels(text.text("supply_hotbar"),index->text.text("supply_empty_slot",index+1)),
+            page.theme(),model::canTransfer,model::fill);
+        inventory.node().bind(NodeBinding.value(model.sources,(node,values)->{
+            List<MinecraftInventory.Slot<Materials.Source>> next=new ArrayList<>();
+            boolean[] occupied=new boolean[images.length];
+            for(Materials.Source item:values){
+                occupied[item.slot]=true;
+                String itemName=port.materialName(new MaterialDemand.Row(item.identity,item.damage,1));
+                if(itemName.equals(item.identity)&&!item.name.isEmpty())itemName=item.name;
+                next.add(new MinecraftInventory.Slot<>(item.slot,item,images[item.slot].update(port,item.identity,item.damage),item.available,
+                    text.text("supply_source_card",item.slot+1,itemName,item.available),
+                    item.identity+"\n"+details(text,item.damage,item.hasTag,item.key),item.hasTag?"*":""));
+            }
+            for(int i=0;i<images.length;i++)if(!occupied[i])images[i].clear();
+            slots.set(Collections.unmodifiableList(next));
+        })).own(()->{for(MaterialItemView.Image image:images)image.clear();});
+        return inventory;
+    }
+
+    static String details(PanelText text,int damage,boolean hasTag,String key){
+        return text.text(hasTag?"supply_tagged":"supply_plain",damage)+(hasTag?" · #"+key.substring(Math.max(0,key.length()-8)):"");
+    }
+}

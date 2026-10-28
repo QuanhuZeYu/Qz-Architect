@@ -14,9 +14,24 @@ repositories {
             name = "UILibWorkspace"
             url = uri(project.property("uilibRepository"))
         }
-        exclusiveContent {
-            forRepositories(workspace)
-            filter { includeGroup("asia.quanhuzeyu.uilib") }
+        if (project.hasProperty("uilibHostRepository")) {
+            def host = maven {
+                name = "UILibMinecraftHost"
+                url = uri(project.property("uilibHostRepository"))
+            }
+            exclusiveContent {
+                forRepositories(host)
+                filter { includeModule("asia.quanhuzeyu.uilib", "minecraft-host") }
+            }
+            exclusiveContent {
+                forRepositories(workspace)
+                filter { includeModuleByRegex("asia[.]quanhuzeyu[.]uilib", '(?!minecraft-host$).+') }
+            }
+        } else {
+            exclusiveContent {
+                forRepositories(workspace)
+                filter { includeGroup("asia.quanhuzeyu.uilib") }
+            }
         }
     }
     maven {

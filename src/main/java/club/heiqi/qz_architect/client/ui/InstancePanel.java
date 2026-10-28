@@ -66,7 +66,7 @@ final class InstancePanel implements AutoCloseable {
     private SceneNode materials(InstancePort port){
         SceneNode container=PanelStyle.full(PanelStyle.column());
         SceneNode actions=ui.actions(container);
-        ui.button(actions,()->text.text(supply.moving.get()?"supply_transferring":"supply_replenish"),PanelStyle.ActionStyle.PRIMARY,
+        ui.button(actions,()->text.text("supply_replenish"),PanelStyle.ActionStyle.PRIMARY,
             SceneCommand.of(supply::canTransfer,supply::replenish));
         ui.label(container,"supply_replenish_hint",true);
         container.add(ui.pages(()->Arrays.asList(

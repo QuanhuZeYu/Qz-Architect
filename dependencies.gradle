@@ -1,4 +1,5 @@
 dependencies {
+    def uilibHostVersion = project.findProperty("uilibHostVersion") ?: providers.gradleProperty("uilibVersion").get()
     elytraModpackVersion {
         setGtnhVersion("2.9.0-beta-3")
     }
@@ -10,8 +11,8 @@ dependencies {
     }
     def core = "asia.quanhuzeyu.uilib:core:${uilibVersion}:java8"
     def host = project.hasProperty("uilibRepository")
-        ? "asia.quanhuzeyu.uilib:minecraft-host:${uilibVersion}:development-java8"
-        : rfg.deobf("qz-uilib-release:qz_uilib:${uilibVersion}")
+        ? "asia.quanhuzeyu.uilib:minecraft-host:${uilibHostVersion}:development-java8"
+        : rfg.deobf("qz-uilib-release:qz_uilib:${uilibHostVersion}")
     devOnlyNonPublishable(core) { transitive = false }
     testImplementation(core) { transitive = false }
     devOnlyNonPublishable(host) { transitive = false }

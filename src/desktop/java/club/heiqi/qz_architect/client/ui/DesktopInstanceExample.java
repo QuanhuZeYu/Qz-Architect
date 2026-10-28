@@ -9,10 +9,6 @@ import club.heiqi.qz_architect.core.material.MaterialDemand;
 import club.heiqi.qz_architect.core.instance.MaterialContainer;
 import club.heiqi.qz_architect.core.instance.Materials;
 import club.heiqi.qz_architect.core.instance.ScanResults;
-import club.heiqi.uilib.ui.reactive.ReadableSignal;
-import club.heiqi.uilib.ui.scene.control.SceneAppearance;
-import club.heiqi.uilib.ui.scene.layout.SceneLayouts;
-import club.heiqi.uilib.ui.scene.node.SceneNode;
 import java.util.UUID;
 import java.util.function.Consumer;
 import club.heiqi.qz_architect.core.construction.ConstructionConfig;
@@ -28,6 +24,11 @@ final class DesktopInstanceExample implements InstancePort,SingleplayerSession.B
     final UUID id=UUID.fromString("42c82bca-606e-4f18-9213-e5ea18ea2201");
     private final SingleplayerSession session;
     private final ScenePageContext page;
+    private final club.heiqi.uilib.ui.scene.image.ImageService images;
+    private static final club.heiqi.uilib.ui.scene.image.ImageSource SAMPLE_ICON=club.heiqi.uilib.ui.scene.image.ImageSource.bitmap(
+        new club.heiqi.uilib.ui.scene.image.ImageContent(2,2,new byte[]{(byte)160,(byte)160,(byte)160,(byte)255,
+            (byte)128,(byte)128,(byte)128,(byte)255,(byte)128,(byte)128,(byte)128,(byte)255,
+            (byte)96,(byte)96,(byte)96,(byte)255}));
     private final boolean creative;
     private final Scenario scenario;
     private final PanelText text;
@@ -35,8 +36,8 @@ final class DesktopInstanceExample implements InstancePort,SingleplayerSession.B
     private final MaterialContainer inventory=new MaterialContainer();
     private final Materials.Source[] backpack=new Materials.Source[Materials.MAX_SOURCES];
 
-    DesktopInstanceExample(ScenePageContext page,Path directory,Scenario scenario,PanelText text){
-        this.page=page;this.scenario=scenario;this.text=text;creative=scenario!=Scenario.SURVIVAL;
+    DesktopInstanceExample(ScenePageContext page,Path directory,Scenario scenario,PanelText text,club.heiqi.uilib.ui.scene.image.ImageService images){
+        this.page=page;this.images=images;this.scenario=scenario;this.text=text;creative=scenario!=Scenario.SURVIVAL;
         session=new SingleplayerSession(directory,page.domain()::enqueue,this);
         BlueprintIdentity content=new BlueprintIdentity(UUID.fromString("25c4a152-4898-4ac8-817e-19795728ebcf"),new byte[32]);
         long sx=24,sy=16,sz=32;
@@ -53,11 +54,8 @@ final class DesktopInstanceExample implements InstancePort,SingleplayerSession.B
     @Override public boolean creative(){return creative;}
     @Override public void post(Runnable action){page.domain().enqueue(action);}
     @Override public String materialName(MaterialDemand.Row material){return material.identity;}
-    @Override public SceneNode materialIcon(ScenePageContext page,
-            ReadableSignal<MaterialDemand.Row> material){
-        SceneAppearance style=new SceneAppearance(page,page.theme());
-        return SceneLayouts.center(style.label(()->"▧",1.5f,true)).own(style.scope);
-    }
+    @Override public club.heiqi.uilib.ui.scene.image.ImageService images(){return images;}
+    @Override public club.heiqi.uilib.ui.scene.image.ImageSource materialImage(MaterialDemand.Row material){return SAMPLE_ICON;}
     @Override public void materialDemand(UUID instance,String query,String cursor,
             Consumer<SingleplayerSession.Outcome<MaterialDemand.Page>> reply){
         require(instance);
